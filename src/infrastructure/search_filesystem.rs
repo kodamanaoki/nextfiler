@@ -1,36 +1,43 @@
-//! 検索結果（`search://`）を供給する疑似 FS（#482, #650）。
+//! The pseudo file system that supplies search results (`search://`) (#482, #650).
 //!
-//! `search://{base}?q={term}...` へのナビゲートで `FileSystemRouter` から解決され、
-//! base フォルダー配下を再帰走査して `SearchQuery` の全条件（名前の部分一致・種類・
-//! 更新日時）を満たす項目を列挙する。メタデータ条件（`width:` 等, #2572）は
-//! [`ItemFilter::matches`] が 1 件ずつ実ファイルを読んで評価する（索引・サーバーへは送らない）。
-//! 結果の `FileItem.path` は実体の絶対パスを保持する。
+//! Navigating to `search://{base}?q={term}...` is resolved by `FileSystemRouter` to this file
+//! system, which recursively walks the base folder and lists the items that satisfy every
+//! condition of the `SearchQuery` (partial name match, type, modified time). The metadata
+//! conditions (`width:` etc., #2572) are evaluated by [`ItemFilter::matches`], which reads the
+//! actual file one item at a time (they are not sent to an index or a server).
+//! The `FileItem.path` of a result keeps the absolute path of the actual item.
 //!
-//! **空フォルダー条件（`empty=folders`, #941）** だけは列挙の形が変わる。「実質空」は配下を
-//! 見終えるまで決まらないため走査は後順になり、結果は**最外殻の空フォルダーだけ**になる
-//! （親が実質空なら、その配下の空フォルダーは列挙しない）。列挙結果をまとめて削除したとき、
-//! 親をゴミ箱へ入れた後に子のパスが消えていて失敗する、という事態を避けるための規約。
+//! Only the **empty-folder condition (`empty=folders`, #941)** changes the shape of the
+//! enumeration. "Effectively empty" is not decided until everything below a folder has been
+//! seen, so the walk is post-order and the result is **only the outermost empty folders** (if the
+//! parent is effectively empty, the empty folders below it are not listed). The convention
+//! avoids a failure when the listed results are deleted together: after the parent has been
+//! moved to the Recycle Bin, the path of the child is gone.
 //!
-//! **path 引数のディスパッチ規約**: `FileSystem` の各メソッドは、渡されたパスが
-//! `search://` の検索ロケーション自身なら合成応答（検索の実行・合成 Directory 項目）、
-//! それ以外（検索結果項目の実体パス）なら `base_fs` へ委譲する。委譲しないと
-//! 「任意のパスに検索全体を返す」ことになり、クロス FS コピーやドラッグの
-//! 再帰列挙（`collect_directory(fs, item_path)`）が無限再帰する。
+//! **Dispatch convention for the path argument**: each method of `FileSystem` answers with a
+//! synthetic response (running the search, a synthetic Directory item) when the given path is
+//! the `search://` search location itself, and delegates to `base_fs` otherwise (the actual path
+//! of a search result item). Without the delegation the file system would return "the whole
+//! search for any path", and a cross-FS copy or the recursive enumeration of a drag
+//! (`collect_directory(fs, item_path)`) would recurse forever.
 //!
-//! 書き込み系能力（`as_writable` 等）も `base_fs` へ委譲する。検索結果は実体の
-//! ローカルパスを持つため、削除・リネーム・コピー元としての操作は Explorer の
-//! 検索結果と同様にそのまま機能する。検索ロケーション自身は実体を持たないため、
-//! 検索結果「への」書き込み（貼り付け先にする等）は presentation 層で事前拒否する。
-//! `as_compressible` は宛先既定が検索 URL になり不定なため委譲しない。
+//! The write capabilities (`as_writable` etc.) are delegated to `base_fs` as well. A search
+//! result has the actual local path, so delete, rename and use as a copy source work as they
+//! are, as in Explorer's search results. The search location itself has no actual item, so a
+//! write "to" a search result (using it as a paste destination, etc.) is rejected in advance by
+//! the presentation layer. `as_compressible` is not delegated because its default destination
+//! would be the search URL, which is undefined.
 //!
-//! 検索結果は通常のロケーションとしてタブ/履歴/登録フォルダーに乗る（Dolphin の
-//! `baloosearch://` / DolphinQuery 相当）。走査は `sink.push_batch` で逐次供給し、
-//! `cancel` で中途キャンセルできる（#533 のストリーミング列挙と同じ契約）。
+//! A search result rides on tabs, history and bookmarks as an ordinary location (equivalent to
+//! Dolphin's `baloosearch://` / DolphinQuery). The walk supplies items incrementally through
+//! `sink.push_batch` and can be canceled midway with `cancel` (the same contract as the
+//! streaming enumeration of #533).
 //!
-//! **基底 FS はローカルとは限らない（#652）。** 走査は `base_fs: Arc<dyn FileSystem>` に対する
-//! `list_directory` の再帰でしかないため、クラウド FS を渡せばクラウドフォルダー配下の検索に
-//! そのままなる。どの基底をどの FS で走査するかはバックエンド
-//! （[`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`] / [`ConnectionSearchBackend`]）が決める。
+//! **The base file system is not necessarily local (#652).** The walk is nothing but a recursion
+//! of `list_directory` on `base_fs: Arc<dyn FileSystem>`, so passing a cloud file system makes
+//! it a search under the cloud folder as it is. Which base is walked with which file system is
+//! decided by the backend ([`RecursiveWalkSearchBackend`] / [`CloudSearchBackend`] /
+//! [`ConnectionSearchBackend`]).
 
 use crate::application::navigator::child_location_of;
 use crate::domain::connection_provider::is_connection_lost;
@@ -57,35 +64,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `search://` 検索ロケーション URL の接頭辞。
+/// The prefix of a `search://` search location URL.
 pub const SEARCH_URL_PREFIX: &str = "search://";
 
-/// 内容検索（`content=`, #800）で 1 ファイルあたり走査する最大バイト数。これを超える
-/// ファイルは開かず（既知サイズ）／途中で打ち切って（陳腐化サイズ）スキップし、巨大ファイルで
-/// 暴走しないようにする。テキスト/コードの内容検索を想定した実用的な上限。
+/// The maximum number of bytes scanned per file by the content search (`content=`, #800). A file
+/// over this is skipped — not opened (known size) or cut off midway (stale size) — so that a huge
+/// file cannot run away. A practical limit assuming a content search of text/code.
 const MAX_CONTENT_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
-/// 渡されたパスが検索ロケーション自身（`search://...`）かどうか。
-/// false なら検索結果項目の実体パスであり、base_fs へ委譲する。
+/// Whether the given path is the search location itself (`search://...`).
+/// If false it is the actual path of a search result item, and it is delegated to base_fs.
 fn is_search_location(path: &Path) -> bool {
     path.to_string_lossy().starts_with(SEARCH_URL_PREFIX)
 }
 
-/// ローカル基底の「場所」列（#653 / #1303）が階層を区切る文字＝Windows のパス区切り。
+/// The character that separates levels in the "Location" column of a local base (#653 / #1303) =
+/// the Windows path separator.
 pub const LOCAL_LOCATION_SEPARATOR: char = '\\';
 
-/// クラウド基底の「場所」列が階層を区切る文字＝URL の区切り。接続型（SFTP / FTP / WebDAV / S3）
-/// もアドレスがサーバー上の `/` 区切りのパスなので同じ文字を使う。
+/// The character that separates levels in the "Location" column of a cloud base = the URL
+/// separator. The connection file systems (SFTP / FTP / WebDAV / S3) use the same character
+/// because their address is also a `/`-separated path on the server.
 pub const CLOUD_LOCATION_SEPARATOR: char = '/';
 
-/// 「場所」列の区切り文字を基底の種別から決める（#1303）。**単一ソース。**
+/// Decides the separator of the "Location" column from the kind of the base (#1303). **The single
+/// source.**
 ///
-/// パンくず・アドレスバーがその場所を見せている書き方に合わせる——ローカルは
-/// `C:\Users\me\docs`、クラウドは `https://.../Documents/docs`、接続型は `sftp://.../docs`。
-/// 列だけ別の流儀にすると、同じ階層が画面の場所によって違う顔で出る。
+/// It matches the notation in which the breadcrumbs and the address bar show that location —
+/// `C:\Users\me\docs` for local, `https://.../Documents/docs` for cloud, `sftp://.../docs` for a
+/// connection file system. If only the column used another style, the same hierarchy would show
+/// a different face depending on the location on screen.
 ///
-/// 1 つの検索結果ビューの基底は 1 つなので、**同じ列に 2 種類が混ざることはない**
-/// （混在して見えるのは基底の違う別タブを見比べたときだけで、それは違って当然）。
+/// The base of one search result view is one, so **the two kinds never mix in the same column**
+/// (they look mixed only when comparing tabs with different bases, and that is expected to
+/// differ).
 fn location_separator(base: &VirtualPath) -> char {
     if base.is_cloud() || base.is_connection() {
         CLOUD_LOCATION_SEPARATOR
@@ -94,42 +106,52 @@ fn location_separator(base: &VirtualPath) -> char {
     }
 }
 
-// 所在へ 1 段下のフォルダー名を足すのは [`RelativeLocation::child`]（#1303 / #1645 / #1947）。
-// かつてはここで表示用の文字列を連結していたが、**連結した文字列は区切りで割り戻せない**
-// ——名前に区切りを置ける FS（Google Drive）で階層再現の宛先を取り違えるため、所在は
-// セグメント列として持ち回り、表示用の値はそこから導く形へ移した。セグメント列でも足りない
-// （`id:name` の対が要る）フラット ID のクラウドのために、正規ロケーションも併せて運ぶ。
+// Adding the name of the folder one level down to a location is [`RelativeLocation::child`]
+// (#1303 / #1645 / #1947). This used to concatenate a string for display here, but **a
+// concatenated string cannot be split back at the separator** — on a file system whose names can
+// contain the separator (Google Drive) it mixed up the destination of a hierarchy-preserving
+// copy, so the location is now carried as a list of segments and the display value is derived
+// from it. For the flat-ID clouds, where even a list of segments is not enough (a pair of
+// `id:name` is needed), the canonical location is carried along as well.
 
-/// 一致項目を集める手段（#1301）。委譲（書き込み・シェル・外部オープン・読み取り）は
-/// どちらでも同じなので、変わるのは検索ロケーション自身を列挙するときだけ。
+/// The means of collecting the matching items (#1301). The delegation (write, shell, external
+/// open, read) is the same for both, so only the enumeration of the search location itself
+/// differs.
 #[derive(Clone)]
 enum SearchStrategy {
-    /// 基底 FS の `list_directory` を深さ優先で再帰する（既定）。
+    /// Recurse depth-first over `list_directory` of the base file system (the default).
     Walk,
-    /// 基底 FS の [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem)
-    /// にサーバーサイド検索を任せ、返った項目をメタデータ条件で再照合する。クラウド
-    /// （[`CloudSearchBackend`]）のほか、ごみ箱（[`RecycleBinSearchBackend`]、シェル越しの
-    /// 1 段列挙で、サーバーは介さない）もこの戦略で集める。
+    /// Leave the server-side search to the base file system's
+    /// [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem), and re-check the
+    /// returned items against the metadata conditions. Besides the clouds
+    /// ([`CloudSearchBackend`]), the Recycle Bin ([`RecycleBinSearchBackend`], a one-level
+    /// enumeration through the shell with no server involved) is also collected with this
+    /// strategy.
     Server,
-    /// 外部索引に任せ、索引が基点を答えられなければ走査へ落ちる（#651）。
+    /// Leave it to an external index, and fall back to a walk if the index cannot answer for the
+    /// origin (#651).
     ///
-    /// `toggle` は「索引を使う」設定の共有スイッチ。**列挙のたびに見る**——検索 FS は
-    /// タブに生きたまま再列挙（F5・タブの再表示）されるので、生成時にだけ見ると、開いた後に
-    /// 設定を切ってもそのタブは索引を使い続ける（PR#2096 のレビュー指摘）。
+    /// `toggle` is the shared switch of the "use the index" setting. **It is checked at every
+    /// enumeration** — a search file system stays alive in a tab and is re-enumerated (F5,
+    /// redisplaying the tab), so if it were checked only at creation, a tab would keep using the
+    /// index even after the setting is turned off after opening it (a review finding on
+    /// PR#2096).
     Index {
         index: Arc<dyn SearchIndex>,
         toggle: SearchIndexToggle,
     },
 }
 
-/// サーバーサイド検索の結果を、メタデータ条件（名前・種類・更新日時）で絞ってから
-/// 本来の sink へ渡す中継（#1301）。
+/// A relay that filters the results of a server-side search by the metadata conditions (name,
+/// type, modified time) before passing them to the real sink (#1301).
 ///
-/// 絞り込みを sink 側に置くのは、バッチが届くたびに——全ページが揃うのを待たずに——
-/// 適用するため。ページごとの逐次表示は残しつつ、条件外の項目が一瞬でも一覧に出ることを防ぐ。
+/// The filtering is placed on the sink side so that it is applied whenever a batch arrives —
+/// without waiting for all the pages. It keeps the page-by-page incremental display while
+/// preventing an item outside the conditions from appearing in the list even for a moment.
 ///
-/// 索引・サーバーの結果は祖先を辿らずに直接得られるので、表示から落ちる祖先（#2338）の配下も
-/// ここで落とす（`ancestors`）。
+/// The results of an index or a server are obtained directly without walking the ancestors, so
+/// what is under an ancestor that drops out of the view (#2338) is also dropped here
+/// (`ancestors`).
 struct FilteringSink<'a, 'm> {
     filter: &'a ItemFilter<'a, 'm>,
     ancestors: VisibleAncestors<'a>,
@@ -141,9 +163,11 @@ impl ListingSink for FilteringSink<'_, '_> {
         let kept: Vec<FileItem> = items
             .into_iter()
             .filter(|item| {
-                // 安い判定（種別・除外・祖先）を先に、I/O を含みうる `matches`（メタデータ条件は
-                // 1 件ごとに実ファイルを読む, #2572）を最後に置く。索引・サーバーの結果は
-                // 捨てる予定の項目が多く、先に読むと落とす行のためにプロパティストアを開く。
+                // Put the cheap checks (type, exclusion, ancestors) first and `matches`, which may
+                // do I/O (the metadata conditions read the actual file one item at a time,
+                // #2572), last. The results of an index or a server have many items that are
+                // going to be discarded, and reading first would open the property store for a
+                // row that is dropped.
                 item.file_type != FileType::ParentDir
                     && !self.filter.excluded_with_ancestors(item)
                     && !item
@@ -159,11 +183,13 @@ impl ListingSink for FilteringSink<'_, '_> {
     }
 }
 
-/// 起点の走査結果に、起点の前置き所在（[`SearchRoot::prefix`]、#1400）を連結する中継。
+/// A relay that concatenates the prefix location of an origin ([`SearchRoot::prefix`], #1400) to
+/// the walk results of that origin.
 ///
-/// 起点が `base` 自身（`prefix` が `None`）なら素通しする——現行（単一起点）の挙動を変えない。
-/// [`FilteringSink`] は条件・除外を**起点から見た所在**（前置き前）で判定する必要があるため、
-/// 連結はその外側（後）で行う。
+/// If the origin is `base` itself (`prefix` is `None`) it passes through — the current behavior
+/// (a single origin) does not change. [`FilteringSink`] must judge the conditions and exclusion
+/// by **the location seen from the origin** (before the prefix), so the concatenation is done
+/// outside (after) it.
 struct PrefixSink<'a> {
     prefix: Option<&'a RelativeLocation>,
     sink: &'a mut dyn ListingSink,
@@ -189,13 +215,15 @@ impl ListingSink for PrefixSink<'_> {
     }
 }
 
-/// `item` の実ファイルからメタデータの値を読む。検索のメタデータ条件（#2572）と、`tag:` が
-/// 引くメタデータ条件つきの自動付与ルール（#2578）が共用する——読み方が食い違うと「バッジは
-/// 出ているのに `tag:` で絞ると消える」になる。
+/// Reads the metadata values from the actual file of `item`. It is shared by the metadata
+/// conditions of the search (#2572) and the auto-assign rules with metadata conditions that
+/// `tag:` looks up (#2578) — if the two read differently, "the badge is shown but it disappears
+/// when filtering with `tag:`" happens.
 ///
-/// 読まずに `None` を返す場合（フォルダーと `..` は値を持たない・絶対パスでない項目は
-/// I/O をしない・シェルで指せない異常名・取り消し後）の理由は [`ItemFilter::metadata_matches`]
-/// の doc を参照。呼ばれたときだけ読む（先に安い条件で絞るのは呼び出し側）。
+/// For the reasons it returns `None` without reading (a folder and `..` have no values, an item
+/// whose path is not absolute does no I/O, an abnormal name the shell cannot address, after
+/// cancellation) see the doc of [`ItemFilter::metadata_matches`]. It reads only when called (the
+/// caller narrows down with the cheap conditions first).
 fn read_metadata_values(
     item: &FileItem,
     cancel: Option<&AtomicBool>,
@@ -213,26 +241,29 @@ fn read_metadata_values(
         .map(|meta| MetadataSortValues::from(Arc::new(meta)))
 }
 
-/// タグ条件（`tag:`, #1319）の照合。
+/// The check of the tag condition (`tag:`, #1319).
 ///
-/// `SearchMatcher` に持たせられないのは、項目 → 同一性キーの導出が application 層
-/// （`item_location` の単一ソース）にあり、domain から呼べないため。domain は条件を
-/// [`SearchMatcher::required_tags`] で渡すところまでを担う（`content` と同じ分担）。
+/// It cannot be put in `SearchMatcher` because the derivation item → identity key lives in the
+/// application layer (the single source in `item_location`) and cannot be called from the
+/// domain. The domain goes as far as passing the condition through
+/// [`SearchMatcher::required_tags`] (the same division as `content`).
 struct TagCondition {
     store: Arc<dyn TagStore>,
-    /// この行が並んでいる一覧のロケーション（`search://{base}?…`）。
+    /// The location of the list this row is in (`search://{base}?…`).
     ///
-    /// キーの導出を**一覧のバッジと同じ関数**（`item_identity_key`）へ通すために持つ。
-    /// 行が持つ `path` は基底 FS の境界パスなので、基点を知らないと復元できない（#1774）。
+    /// Held so that the key is derived through **the same function as the badges of the list**
+    /// (`item_identity_key`). The `path` of a row is a boundary path of the base file system, so
+    /// it cannot be restored without knowing the origin (#1774).
     listing: VirtualPath,
-    /// AND の各要素が OR のタグ名（小文字化済み）。
+    /// The tag names where each element of the AND is an OR (lowercased).
     groups: Vec<Vec<String>>,
 }
 
 impl TagCondition {
-    /// 条件と付与表が揃っているときだけ作る。**タグ機能が配線されていなければ `None` ではなく
-    /// 「常に不一致」側へ倒す**のは呼び出し側（[`ItemFilter::new`]）の役目——条件を黙って
-    /// 落とすと、絞ったつもりの一覧に全件が並ぶ。
+    /// Built only when the condition and the assignment table are both available. **When the tag
+    /// feature is not wired, falling to the "never matches" side instead of `None`** is the job
+    /// of the caller ([`ItemFilter::new`]) — if the condition were dropped silently, every item
+    /// would line up in a list that was supposed to be narrowed.
     fn new(store: Arc<dyn TagStore>, groups: &[Vec<String>], listing: VirtualPath) -> Self {
         Self {
             store,
@@ -244,24 +275,28 @@ impl TagCondition {
         }
     }
 
-    /// `cancel` は取り消し印（[`ItemFilter::with_cancel`]）。メタデータ条件のルール（#2578）が
-    /// 値を要したときの実ファイル読み取りが見る。
+    /// `cancel` is the cancel mark ([`ItemFilter::with_cancel`]). It is what the actual-file read
+    /// looks at when a rule with a metadata condition (#2578) needs the values.
     fn matches(&self, item: &FileItem, cancel: Option<&AtomicBool>) -> bool {
         let Some(key) = crate::application::navigator::item_identity_key(&self.listing, item)
         else {
-            // 同一性キーを作れない場所では「そのタグが付いている」と確かめられない。
-            // 確かめられないものは除外する（[`ItemFilter::unverifiable`] と同じ倒し方）。
+            // At a location where no identity key can be made, it cannot be confirmed that
+            // "that tag is attached". What cannot be confirmed is excluded (the same way of
+            // falling as [`ItemFilter::unverifiable`]).
             return false;
         };
-        // ルールの「場所」の限定は**祖先の証人**で判定する（#1455。同一性キーでは
-        // Google Drive / Box の祖先を辿れず、検索結果では所在も祖先を失う）。ここも一覧の
-        // バッジと同じ導出を通す。
+        // The limit to a rule's "location" is judged by **the ancestor witness** (#1455. The
+        // identity key cannot walk the ancestors of Google Drive / Box, and in a search result
+        // even the location loses the ancestors). This also goes through the same derivation as
+        // the badges of the list.
         let scope = crate::application::navigator::scope_witness(&self.listing, item);
-        // 一覧のバッジと**同じ口**（ルール由来を含む, #1455）。別の口を通すと「バッジが
-        // 出ているのに `tag:` で絞ると消える」という食い違いが起きる。
+        // **The same entry** as the badges of the list (including those from rules, #1455).
+        // Going through another entry causes the mismatch "the badge is shown but it disappears
+        // when filtering with `tag:`".
         //
-        // メタデータ条件を持つルール（#2578）の値は、一覧のように走査済みキーを持たないので
-        // その場でファイルから読む。提供口は安い条件を通った後にだけ、1 項目で高々 1 度呼ばれる。
+        // The values for a rule with a metadata condition (#2578) are read from the file on the
+        // spot, because there are no scanned keys as there are in the list. The provider is
+        // called only after the cheap conditions pass, at most once per item.
         let names: Vec<String> = self
             .store
             .tags_for_item(&key, scope.as_deref(), item, &|| {
@@ -276,28 +311,33 @@ impl TagCondition {
     }
 }
 
-/// 1 項目が結果に載るかの判定を**1 本化する**（#1319）。
+/// **Unifies** the decision whether one item goes into the results (#1319).
 ///
-/// メタデータ条件（[`SearchMatcher::matches`]）とタグ条件は別の層が持つが、呼ぶ場所を
-/// 分けると片方だけ通る経路ができる。`SearchFileSystem` の中では `matcher.matches` を
-/// 直接呼ばず、必ずこれを通す。
+/// The metadata conditions ([`SearchMatcher::matches`]) and the tag condition are owned by
+/// different layers, but calling them in separate places would create a route where only one of
+/// them applies. Inside `SearchFileSystem`, `matcher.matches` is never called directly; always
+/// go through this.
 ///
-/// メタデータ条件（#2572）もここで 1 件ずつ実ファイルを読んで評価する。Everything や
-/// サーバー検索へは送らず後段で絞る（`tag:` と同じ）。
+/// The metadata conditions (#2572) are also evaluated here by reading the actual file one item
+/// at a time. They are not sent to Everything or a server search, and narrow down in a later
+/// stage (the same as `tag:`).
 struct ItemFilter<'a, 'm> {
     matcher: &'a SearchMatcher<'m>,
     tags: Option<TagCondition>,
-    /// タグ条件があるのに付与表が無い（タグ機能が配線されていない）。**全件不一致**にする。
-    /// 条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ——「確かめられないものは
-    /// 除外する」という更新日時の扱い（`matches`）と同じ倒し方。
+    /// There is a tag condition but no assignment table (the tag feature is not wired). Makes
+    /// **every item a mismatch**. If the condition were dropped silently, every item would line
+    /// up in a list that was supposed to be narrowed — the same way of falling as the handling of
+    /// the modified time, "what cannot be confirmed is excluded" (`matches`).
     unverifiable: bool,
-    /// 除外パターン（`exclude:`、#1400）。無指定なら `None`。
+    /// The exclusion patterns (`exclude:`, #1400). `None` if not specified.
     exclude: Option<ExcludePatterns>,
-    /// 一覧の表示の規則（隠し属性・常時非表示パターン、#2338）。列挙の受け取り先
-    /// （[`ListingSink::visibility`]）や差分の呼び出し側から渡る。`None` は規則が無い
-    /// ＝降下を絞らない（規則を持たない受け取り先へ列挙するときの従来の挙動）。
+    /// The display rules of the list (hidden attribute, always-hidden patterns, #2338). They come
+    /// from the receiver of the enumeration ([`ListingSink::visibility`]) or the caller of a
+    /// diff. `None` means there are no rules = descent is not narrowed (the conventional behavior
+    /// when enumerating to a receiver that has no rules).
     visibility: Option<VisibilityFilter>,
-    /// 取り消し印（[`Self::with_cancel`]）。メタデータ条件の I/O の前に見る。
+    /// The cancel mark ([`Self::with_cancel`]). Checked before the I/O of the metadata
+    /// conditions.
     cancel: Option<&'a AtomicBool>,
 }
 
@@ -328,22 +368,24 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         }
     }
 
-    /// 取り消し印を持たせる。立った後の [`Self::metadata_matches`] は**読まずに不一致**を返す。
-    /// 走査（walk）はディレクトリ単位でしか取り消しを見ないので、1 ディレクトリに画像が
-    /// 何千とある間は止まらない——ここで読まなくなれば残りが速く流れて止まる（#2572）。
+    /// Gives it a cancel mark. After it is set, [`Self::metadata_matches`] returns a **mismatch
+    /// without reading**. The walk looks at cancellation only per directory, so it does not stop
+    /// while one directory holds thousands of images — once reading stops here, the rest flows
+    /// fast and stops (#2572).
     fn with_cancel(mut self, cancel: Option<&'a AtomicBool>) -> Self {
         self.cancel = cancel;
         self
     }
 
-    /// `item` が表示の規則で一覧から落ちるか（#2338）。落ちるフォルダーの配下へは降りない
-    /// ——行を落とすのは受け取り先の仕事だが、降下を止めるのは走査する側にしかできない。
+    /// Whether `item` drops out of the list by the display rules (#2338). It does not descend
+    /// below a folder that drops out — dropping the row is the receiver's job, but only the
+    /// walking side can stop the descent.
     fn hidden_from_view(&self, item: &FileItem) -> bool {
         self.visibility.as_ref().is_some_and(|v| !v.admits(item))
     }
 
-    /// 祖先の段を表示の規則で確かめる判定器（#2338）。`stat` / `cancel` の意味は
-    /// [`VisibleAncestors`]。
+    /// A checker that verifies the ancestor levels against the display rules (#2338). For the
+    /// meaning of `stat` / `cancel` see [`VisibleAncestors`].
     fn ancestors<'s>(
         &'s self,
         stat: Option<(&'s dyn FileSystem, &'s Path)>,
@@ -370,24 +412,27 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
                 .is_none_or(|m| self.metadata_matches(item, m))
     }
 
-    /// メタデータ条件（`width:` / `taken:` / `artist:` 等, #2572）を `item` の実ファイルを
-    /// 読んで評価する。安い条件（名前・タグ）を通った項目にだけ呼ばれる——1 件ごとに
-    /// プロパティストアを開くので、先に絞る。
+    /// Evaluates the metadata conditions (`width:` / `taken:` / `artist:` etc., #2572) by reading
+    /// the actual file of `item`. It is called only for an item that passed the cheap conditions
+    /// (name, tag) — it opens the property store for every item, so narrow down first.
     ///
-    /// - フォルダーと `..` は値を持たないので不一致。
-    /// - `item.path` が絶対パスでない（クラウドのフラット ID・URL 形の FS 境界パス）項目は
-    ///   I/O をせず不一致にする。`attr:` と同じく「その起点ではメタデータ条件は 0 件」。
-    ///   相対パスをそのまま Win32 に渡すとカレントディレクトリ基準で別物を読んでしまう。
+    /// - A folder and `..` have no values, so they are a mismatch.
+    /// - An item whose `item.path` is not an absolute path (a cloud flat ID, a URL-shaped FS
+    ///   boundary path) does no I/O and is a mismatch. As with `attr:`, "the metadata conditions
+    ///   match 0 items for that origin". Passing a relative path to Win32 as it is would read a
+    ///   different item relative to the current directory.
     ///
-    /// **ここで [`ComScope`] を張る理由**: 追従（[`SearchFileSystem::rematch`]）は
-    /// `nf-search-rematch`（素の `std::thread`、COM 未初期化）で走る。未初期化だとプロパティ
-    /// ストアが開けず、監視差分のたびに一致すべき行が結果から消える。`ComScope` は既に初期化
-    /// 済みのスレッド（ジョブのワーカー）では `S_FALSE` で釣り合うので無害。
+    /// **Why a [`ComScope`] is set up here**: the follow-up ([`SearchFileSystem::rematch`]) runs
+    /// on `nf-search-rematch` (a bare `std::thread`, COM uninitialized). If uninitialized, the
+    /// property store cannot be opened, and rows that should match vanish from the results at
+    /// every watch diff. `ComScope` is harmless because on a thread that is already initialized
+    /// (a job worker) it is balanced by `S_FALSE`.
     ///
-    /// シェルで指せない異常名（末尾ピリオド・スペース, #1706）も I/O せず不一致にする。
-    /// [`read_item_metadata`](crate::infrastructure::item_metadata::read_item_metadata) は
-    /// 呼び出し側で除外済みの前提で、`a.jpg.` を渡すと Win32 の正規化で別物の `a.jpg` を読む。
-    /// 取り消しが立っていれば（[`Self::with_cancel`]）これも読まずに不一致。
+    /// An abnormal name the shell cannot address (trailing period or space, #1706) also does no
+    /// I/O and is a mismatch. [`read_item_metadata`](crate::infrastructure::item_metadata::read_item_metadata)
+    /// assumes the caller has already excluded them; passing `a.jpg.` would read a different
+    /// `a.jpg` through Win32 normalization. If cancellation is set ([`Self::with_cancel`]) this
+    /// too is a mismatch without reading.
     fn metadata_matches(&self, item: &FileItem, m: &MetadataMatcher) -> bool {
         read_metadata_values(item, self.cancel).is_some_and(|values| m.matches(&values))
     }
@@ -400,27 +445,30 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
         self.matcher.content_needle()
     }
 
-    /// `item` の名前だけで除外パターンに一致するか（#1400）。[`Self::walk`] が名前で
-    /// 再帰を止めるために使う——項目自身が除外対象なら、その配下も出さない。
+    /// Whether `item` matches the exclusion patterns by its name alone (#1400). [`Self::walk`]
+    /// uses it to stop the recursion by name — if the item itself is excluded, what is below it is
+    /// not listed either.
     fn excluded_by_name(&self, item: &FileItem) -> bool {
         self.exclude
             .as_ref()
             .is_some_and(|e| e.excludes(&item.name, item.is_dir()))
     }
 
-    /// 監視イベントの相対パス（[`SearchFileSystem::rematch`]）を段ごとに検証するときの、
-    /// **親の段**の除外判定（#2250）。フォルダーだと分かっている名前 1 段が除外パターンに
-    /// 掛かるか——親は常にフォルダーなので `is_dir = true` 固定で判定する。
+    /// The exclusion check of a **parent level** (#2250), used when the relative path of a watch
+    /// event ([`SearchFileSystem::rematch`]) is verified level by level. Whether one level of a
+    /// name known to be a folder hits the exclusion patterns — a parent is always a folder, so it
+    /// is judged with `is_dir = true` fixed.
     fn excluded_ancestor_segment(&self, name: &str) -> bool {
         self.exclude
             .as_ref()
             .is_some_and(|e| e.excludes(name, true))
     }
 
-    /// `item` の名前、またはその祖先（[`FileItem::relative_dir`] の各セグメント）が除外
-    /// パターンに一致するか（#1400）。サーバーサイド検索・索引の結果は祖先を辿らずに
-    /// 直接得られるため、名前だけの判定（[`Self::excluded_by_name`]）では、除外した
-    /// フォルダーの配下がそのまま漏れ出る——ここで祖先まで確かめて塞ぐ。
+    /// Whether the name of `item`, or its ancestors (each segment of
+    /// [`FileItem::relative_dir`]), match the exclusion patterns (#1400). The results of a
+    /// server-side search or an index are obtained directly without walking the ancestors, so with
+    /// the name-only check ([`Self::excluded_by_name`]) what is under an excluded folder leaks out
+    /// as it is — the ancestors are checked here to close that.
     fn excluded_with_ancestors(&self, item: &FileItem) -> bool {
         let Some(exclude) = self.exclude.as_ref() else {
             return false;
@@ -434,36 +482,45 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
     }
 }
 
-/// 項目の祖先の段に、表示の規則で一覧から落ちるフォルダーがあるか（#2338）。
+/// Whether any ancestor level of an item is a folder that drops out of the list by the display
+/// rules (#2338).
 ///
-/// 走査（[`SearchFileSystem::walk`]）は落ちるフォルダーへ降りないので祖先を問わずに済むが、
-/// 索引・サーバーサイド検索の結果と監視イベントは祖先を辿らずに届く。常時非表示パターンは
-/// 段の名前で判定できるので、名前で落ちる段は引かずに決める。隠し属性は名前に表れないので、
-/// `stat` があれば残りの段を `get_item` で確かめる——索引は同じフォルダーの項目をまとめて
-/// 返すので、段のパスで答えを覚えておく。隠し項目を表示する設定のときは属性を問わないので
-/// 引かない。
+/// The walk ([`SearchFileSystem::walk`]) does not descend into a folder that drops out, so it
+/// need not ask about ancestors, but the results of an index or a server-side search and watch
+/// events arrive without walking the ancestors. The always-hidden patterns can be judged by the
+/// name of a level, so a level that drops out by name is decided without a lookup. The hidden
+/// attribute does not appear in the name, so if there is a `stat` the remaining levels are
+/// checked with `get_item` — an index returns the items of the same folder together, so the
+/// answer is remembered by the path of the level. When the setting shows hidden items the
+/// attribute does not matter, so no lookup is done.
 ///
-/// **費用**: 既定（隠しを出さない）の索引検索では、一致した行の祖先フォルダーの数だけ stat が
-/// 列挙ワーカーで直列に走る（ローカルの属性取得で 1 件あたり数十µs。起点を `C:\` にした広い
-/// 検索で祖先が数万あれば秒の単位になる）。それでも走査（全フォルダーの列挙）より少ない。
-/// 取り消し（`cancel`）が立ったら引くのをやめる——結果はどのみち捨てられる。
+/// **Cost**: in an index search with the default (hidden items not shown), as many stats as the
+/// number of ancestor folders of the matched rows run serially on the enumeration worker (tens of
+/// µs per item for a local attribute fetch; with tens of thousands of ancestors in a wide search
+/// with `C:\` as the origin it comes to seconds). Even so, it is less than a walk (enumerating
+/// every folder). Once the cancel (`cancel`) is set, the lookups stop — the results are discarded
+/// anyway.
 ///
-/// `stat` が `None` は名前だけで判定する。渡すのはサーバーサイド検索の経路で、所在の段を
-/// 持つ行を返すのはクラウド（隠し属性を立てない）だけ——ごみ箱検索もこの経路だが、行は
-/// 平坦で所在の段を持たないので判定する祖先が無い。祖先を読めなかったときは落とさない
-/// ——確かめられないことを理由に消すと、走査なら見える項目が索引の時だけ消える。
+/// `stat` being `None` judges by name alone. It is passed for the server-side search route,
+/// where only the clouds (which do not set a hidden attribute) return rows with location levels
+/// — the Recycle Bin search also takes this route, but its rows are flat and have no location
+/// levels, so there is no ancestor to judge. When an ancestor cannot be read it is not dropped
+/// — dropping for being unable to confirm would make an item that a walk shows vanish only when
+/// an index is used.
 struct VisibleAncestors<'a> {
     visibility: Option<&'a VisibilityFilter>,
-    /// 祖先を引く基底と、段を連結する起点（`relative_dir` の起点＝検索の起点）。
+    /// The base that looks up the ancestors, and the origin that the levels are joined onto (the
+    /// origin of `relative_dir` = the origin of the search).
     stat: Option<(&'a dyn FileSystem, &'a Path)>,
-    /// 立っていたら祖先を引かない（落とさない側へ倒す）。
+    /// If set, the ancestors are not looked up (falls to the side of not dropping).
     cancel: Option<&'a AtomicBool>,
-    /// 段のパス → その段が一覧に出るか。
+    /// The path of a level → whether that level appears in the list.
     memo: HashMap<PathBuf, bool>,
 }
 
 impl VisibleAncestors<'_> {
-    /// 起点から `segments` の順に降りる途中に、一覧から落ちるフォルダーがあるか。
+    /// Whether any folder on the way down from the origin through `segments`, in that order,
+    /// drops out of the list.
     fn hides_any(&mut self, segments: &[Arc<str>]) -> bool {
         if self.visibility.is_none() {
             return false;
@@ -481,7 +538,7 @@ impl VisibleAncestors<'_> {
         false
     }
 
-    /// 名前 `name` のフォルダー `path` が一覧に出るか。
+    /// Whether the folder `path` named `name` appears in the list.
     fn admits_dir(&mut self, path: &Path, name: &str) -> bool {
         let Some(visibility) = self.visibility else {
             return true;
@@ -489,8 +546,8 @@ impl VisibleAncestors<'_> {
         if let Some(&admitted) = self.memo.get(path) {
             return admitted;
         }
-        // まず名前だけで（属性なしの項目として）判定する。常時非表示パターンで落ちる段は
-        // 属性を問わず落ちるので引かない。
+        // First judge by name alone (as an item without attributes). A level that drops out by
+        // the always-hidden patterns drops out regardless of attributes, so no lookup is done.
         let by_name = FileItem::new(
             name.to_string(),
             path.to_path_buf(),
@@ -512,29 +569,33 @@ impl VisibleAncestors<'_> {
     }
 }
 
-/// 複数フォルダー基点検索（`in:`、#1400）の 1 起点。
+/// One origin of a multi-folder-origin search (`in:`, #1400).
 ///
-/// `path` は `base_fs` がそのまま読める形（ローカルは実体の絶対パス）。`prefix` は、この起点
-/// 配下の走査で得た所在（[`RelativeLocation`]）の**前に連結する**所在——`base` から見て
-/// この起点がどこにあるかを表す。起点が `base` 自身と同一なら `None`（＝現行と同じ、素通し）。
+/// `path` is in a form `base_fs` can read as it is (for local, the absolute path of the actual
+/// item). `prefix` is the location that is **concatenated before** the locations
+/// ([`RelativeLocation`]) obtained by the walk under this origin — it expresses where this origin
+/// is as seen from `base`. If the origin is the same as `base` itself it is `None` (= the same as
+/// the current behavior, pass-through).
 ///
-/// 組み立ては [`local_search_roots`] に集約する。
+/// The construction is centralized in [`local_search_roots`].
 #[derive(Clone)]
 pub(crate) struct SearchRoot {
     path: PathBuf,
     prefix: Option<RelativeLocation>,
 }
 
-/// `query.roots`（`in:`）をローカル基底 `base` から解決し、[`SearchRoot`] の列へ組む
-/// （#1400）。[`RecursiveWalkSearchBackend`] と [`EverythingSearchBackend`] の `create` から
-/// 呼ぶ——両者ともローカル基底限定のため、非ローカル起点（クラウド URL）はここで拒否できる。
+/// Resolves `query.roots` (`in:`) from the local base `base` and assembles them into a list of
+/// [`SearchRoot`] (#1400). It is called from `create` of [`RecursiveWalkSearchBackend`] and
+/// [`EverythingSearchBackend`] — both are limited to local bases, so a non-local origin (a cloud
+/// URL) can be rejected here.
 ///
-/// 各起点の `prefix` は [`SearchQuery::resolve_local_roots`] が返した絶対パスと `base` の
-/// 位置関係から組む:
-/// - `base` 自身と同一（大文字小文字無視の成分単位）なら `None`。
-/// - `base` の配下なら、`base` から見た残りの成分をそのままセグメントにする。
-/// - `base` の外なら、頭の成分を「ドライブ `D:` → `D`」「UNC `\\server\share` → `server`,
-///   `share`」に置き換え、以降の通常成分を続ける。
+/// The `prefix` of each origin is built from the positional relation between `base` and the
+/// absolute path returned by [`SearchQuery::resolve_local_roots`]:
+/// - `None` if it is the same as `base` itself (per component, ignoring case).
+/// - If it is under `base`, the remaining components as seen from `base` become the segments as
+///   they are.
+/// - If it is outside `base`, the leading component is replaced as "drive `D:` → `D`" and "UNC
+///   `\\server\share` → `server`, `share`", followed by the ordinary components.
 pub(crate) fn local_search_roots(
     base: &VirtualPath,
     query: &SearchQuery,
@@ -557,7 +618,8 @@ pub(crate) fn local_search_roots(
         .collect())
 }
 
-/// 起点 `root` が基底 `base` から見てどこにあるかを表す所在。`local_search_roots` の実体。
+/// The location that expresses where the origin `root` is as seen from the base `base`. The
+/// substance of `local_search_roots`.
 fn local_root_prefix(base_path: &Path, root: &Path) -> Option<RelativeLocation> {
     if path_components_equal(base_path, root) {
         return None;
@@ -568,7 +630,7 @@ fn local_root_prefix(base_path: &Path, root: &Path) -> Option<RelativeLocation> 
         .map(|r| r.with_location(Some(VirtualPath::Physical(root.to_path_buf()))))
 }
 
-/// `a` と `b` が同じ成分列（大文字小文字無視）か。
+/// Whether `a` and `b` have the same sequence of components (ignoring case).
 fn path_components_equal(a: &Path, b: &Path) -> bool {
     let ac: Vec<_> = a.components().collect();
     let bc: Vec<_> = b.components().collect();
@@ -579,14 +641,16 @@ fn path_components_equal(a: &Path, b: &Path) -> bool {
             .all(|(x, y)| component_eq_ignore_case(x, y))
 }
 
-/// 成分の比較は起点の重複除去（`search_query::path_contains_or_equal`）と**同じ規則**——Unicode の
-/// 小文字化で比べる。ASCII だけで比べると、向こうが同じと見た `C:\Äbc` と `C:\äbc\x` を
-/// こちらが「基点の外」と扱い、「場所」列が `C\äbc\x` になる。
+/// Components are compared by **the same rule** as the deduplication of origins
+/// (`search_query::path_contains_or_equal`) — by Unicode lowercasing. Comparing by ASCII alone
+/// would make this side treat `C:\Äbc` and `C:\äbc\x`, which the other side sees as the same, as
+/// "outside the origin", and the "Location" column would become `C\äbc\x`.
 fn component_eq_ignore_case(a: &std::path::Component<'_>, b: &std::path::Component<'_>) -> bool {
     a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
 }
 
-/// `root` が `base` の配下なら、`base` より下の成分名を返す。配下でなければ `None`。
+/// If `root` is under `base`, returns the component names below `base`. `None` if it is not
+/// under it.
 fn strip_base_components(base: &Path, root: &Path) -> Option<Vec<Arc<str>>> {
     let bc: Vec<_> = base.components().collect();
     let rc: Vec<_> = root.components().collect();
@@ -608,9 +672,9 @@ fn strip_base_components(base: &Path, root: &Path) -> Option<Vec<Arc<str>>> {
     )
 }
 
-/// `base` の外にある起点の頭を、表示専用の頭（ドライブ文字・UNC サーバー／共有）を通常の
-/// セグメントへ置き換えて表す（#1400）。`:` を含むセグメントを作らない——階層再現コピー
-/// （#1645）の宛先フォルダー名になるため。
+/// Expresses an origin outside `base` by replacing its display-only head (drive letter, UNC
+/// server / share) with ordinary segments (#1400). No segment containing `:` is made — it becomes
+/// the name of a destination folder of a hierarchy-preserving copy (#1645).
 fn outside_root_segments(root: &Path) -> Vec<Arc<str>> {
     use std::path::{Component, Prefix};
     let mut segments = Vec::new();
@@ -636,32 +700,36 @@ fn outside_root_segments(root: &Path) -> Vec<Arc<str>> {
 }
 
 pub struct SearchFileSystem {
-    /// 走査・委譲先の基底 FS（ローカル FS またはクラウド FS）
+    /// The base file system to walk and delegate to (the local file system or a cloud file
+    /// system)
     base_fs: Arc<dyn FileSystem>,
-    /// 検索の基点ロケーション。
+    /// The origin location of the search.
     ///
-    /// **`base_path` と `separator` はここから導く**——同じ材料から 2 度導く形にすると、
-    /// 片方だけ更新し忘れる（#1645）。行 → ロケーションの復元（#1774）もこの値を通すため、
-    /// 境界パスだけでは足りない。
+    /// **`base_path` and `separator` are derived from this** — deriving them twice from the same
+    /// material would let one be updated and the other forgotten (#1645). The restoration row →
+    /// location (#1774) also goes through this value, so the boundary path alone is not enough.
     base: VirtualPath,
-    /// 検索対象のルートフォルダーを `base_fs` が読める形で表したもの（ローカルは実体の
-    /// 絶対パス、クラウドは URL または裸の id）。[`base`](Self::base) の写し。
+    /// The root folder to search, expressed in a form `base_fs` can read (for local, the absolute
+    /// path of the actual item; for cloud, a URL or a bare id). A copy of [`base`](Self::base).
     base_path: PathBuf,
-    /// 複数フォルダー基点（`in:`、#1400）の走査対象。既定は `base_path` 自身の 1 要素
-    /// （`prefix: None`）＝現行と同一の挙動。[`with_roots`](Self::with_roots) で差し替える。
+    /// The origins to walk of a multi-folder-origin search (`in:`, #1400). The default is the one
+    /// element `base_path` itself (`prefix: None`) = the same behavior as the current one.
+    /// Replaced with [`with_roots`](Self::with_roots).
     roots: Vec<SearchRoot>,
-    /// 検索条件
+    /// The search conditions
     query: SearchQuery,
-    /// 「場所」列（#1303）が階層を区切る文字。基底の種別で決まる（[`location_separator`]）。
+    /// The character that separates levels in the "Location" column (#1303). Decided by the kind
+    /// of the base ([`location_separator`]).
     separator: char,
-    /// 一致項目の集め方
+    /// How the matching items are collected
     strategy: SearchStrategy,
-    /// タグ絞り込み（`tag:`, #1319）の照合先。タグ機能が配線されていなければ `None`。
+    /// The place to check the tag filter (`tag:`, #1319) against. `None` if the tag feature is
+    /// not wired.
     tags: Option<Arc<dyn TagStore>>,
 }
 
 impl SearchFileSystem {
-    /// 基底 FS を再帰走査する検索 FS。
+    /// A search file system that recursively walks the base file system.
     pub fn new(base_fs: Arc<dyn FileSystem>, base: VirtualPath, query: SearchQuery) -> Self {
         let base_path = base.to_fs_path();
         Self {
@@ -679,15 +747,16 @@ impl SearchFileSystem {
         }
     }
 
-    /// 基底 FS のサーバーサイド検索 API に任せる検索 FS（#1301）。
+    /// A search file system that leaves the search to the server-side search API of the base file
+    /// system (#1301).
     ///
-    /// 呼び出し元（[`CloudSearchBackend`]）は `base_fs.as_searchable()` が
-    /// `supports_search(base_path, query)` に真を返したときだけこちらを使う。
+    /// The caller ([`CloudSearchBackend`]) uses this only when `base_fs.as_searchable()` returns
+    /// true for `supports_search(base_path, query)`.
     ///
-    /// 「場所」列（#1303）の値そのものは**各クラウド FS の `search` 実装が載せる**
-    /// （所在を決めるのは列挙する側、という
-    /// [`FileItem::relative_dir`](crate::domain::file_system::FileItem::relative_dir) の契約）
-    /// ため、`separator` はこちらの経路では使われない。
+    /// The value of the "Location" column (#1303) itself is **supplied by the `search`
+    /// implementation of each cloud file system** (the contract of
+    /// [`FileItem::relative_dir`](crate::domain::file_system::FileItem::relative_dir): the
+    /// enumerating side decides the location), so `separator` is not used on this route.
     pub fn with_server_search(
         base_fs: Arc<dyn FileSystem>,
         base: VirtualPath,
@@ -709,13 +778,15 @@ impl SearchFileSystem {
         }
     }
 
-    /// 外部索引（Everything, #651）に任せる検索 FS。
+    /// A search file system that leaves the search to an external index (Everything, #651).
     ///
-    /// 索引が基点を答えられるかは列挙時（`list_directory`）に [`SearchIndex::covers`] で見る。
-    /// 答えられなければ、この FS が自前で持つ再帰走査（[`Self::walk`]）へその場で落ちる
-    /// ——索引が無いことは結果を変えず、速さだけを変える。
+    /// Whether the index can answer for the origin is checked at enumeration time
+    /// (`list_directory`) with [`SearchIndex::covers`]. If it cannot answer, it falls back on the
+    /// spot to the recursive walk this file system has of its own ([`Self::walk`]) — the absence
+    /// of an index does not change the results, only the speed.
     ///
-    /// `toggle` が切られていれば、索引に聞かずに走査する（設定は再起動なしで既存のタブにも効く）。
+    /// If `toggle` is off, it walks without asking the index (the setting takes effect on existing
+    /// tabs too, without a restart).
     pub fn with_index(
         base_fs: Arc<dyn FileSystem>,
         base: VirtualPath,
@@ -739,35 +810,38 @@ impl SearchFileSystem {
         }
     }
 
-    /// タグ絞り込み（`tag:`, #1319）の照合先を付ける。
+    /// Attaches the place to check the tag filter (`tag:`, #1319) against.
     ///
-    /// `None` を渡せば付かない（タグ機能が配線されていない場合）。そのとき `tag:` を含む
-    /// 検索は**全件不一致**になる——条件を黙って落とすと、絞ったつもりの一覧に全件が並ぶ。
+    /// Passing `None` attaches nothing (when the tag feature is not wired). Then a search that
+    /// contains `tag:` makes **every item a mismatch** — if the condition were dropped silently,
+    /// every item would line up in a list that was supposed to be narrowed.
     pub fn with_tag_store(mut self, tags: Option<Arc<dyn TagStore>>) -> Self {
         self.tags = tags;
         self
     }
 
-    /// 複数フォルダー基点（`in:`、#1400）の走査対象を差し替える。
+    /// Replaces the origins to walk of a multi-folder-origin search (`in:`, #1400).
     ///
-    /// 呼び出し元（[`local_search_roots`]）が `query.roots` から解決した起点を渡す。空の
-    /// `Vec` は渡してはならない（列挙対象が無くなる）——`in:` 無指定は「`base` 自身の 1 要素」
-    /// のままコンストラクタの既定を使う。
+    /// The caller ([`local_search_roots`]) passes the origins it resolved from `query.roots`. An
+    /// empty `Vec` must not be passed (there would be nothing to enumerate) — when `in:` is not
+    /// specified, the constructor default "the one element `base` itself" is used as it is.
     pub(crate) fn with_roots(mut self, roots: Vec<SearchRoot>) -> Self {
         self.roots = roots;
         self
     }
 
-    /// サーバーサイド検索 API に検索を任せ、返った項目を条件で再照合して sink へ流す。
+    /// Leaves the search to the server-side search API, re-checks the returned items against the
+    /// conditions and flows them to the sink.
     ///
-    /// **サーバーの答えをそのまま信じない。** 各サービスの検索構文は [`SearchQuery`] と
-    /// 一致しない（`type:` の拡張子グループを表現できない、`after:` の粒度が違う、語の
-    /// 分かち書きが違う）ため、名前・種類・更新日時は [`SearchMatcher`] で必ず再判定する。
-    /// これが無いと、サーバーが緩く拾った項目がそのまま「条件に一致した」として出る。
+    /// **Do not trust the server's answer as it is.** The search syntax of each service does not
+    /// match [`SearchQuery`] (the extension groups of `type:` cannot be expressed, the granularity
+    /// of `after:` differs, the word segmentation differs), so the name, type and modified time
+    /// are always re-judged by [`SearchMatcher`]. Without this, an item the server picked up
+    /// loosely would appear as it is as "matched the conditions".
     ///
-    /// 内容条件（`content:`）だけは再判定しない。中身の照合はサーバー側の全文索引が答えで、
-    /// ここで確かめ直すと結局「全ファイルをダウンロードする」——サーバーサイド検索を使う
-    /// 理由そのものが消える。
+    /// Only the content condition (`content:`) is not re-judged. The check of the contents is
+    /// answered by the server-side full-text index, and re-checking it here would end up
+    /// "downloading every file" — the very reason to use a server-side search would be gone.
     fn search_via_server(
         &self,
         filter: &ItemFilter<'_, '_>,
@@ -789,28 +863,35 @@ impl SearchFileSystem {
         searchable.search(&self.base_path, &self.query, &mut filtered, cancel)
     }
 
-    /// `dir` 配下を深さ優先で走査し、条件を満たす項目を sink へ流す。
-    /// `is_root` のとき（検索起点 base 自身）の列挙エラーは呼び出し元へ伝播し、
-    /// 配下のエラー（アクセス拒否等）は黙ってスキップして走査を続ける。
+    /// Walks under `dir` depth-first and flows the items that satisfy the conditions to the sink.
+    /// An enumeration error when `is_root` (the search origin `base` itself) propagates to the
+    /// caller, while an error below it (access denied, etc.) is silently skipped and the walk
+    /// continues.
     ///
-    /// `rel` は検索起点から見た `dir` の所在（起点自身は `None`）。このフレームから流す
-    /// 項目すべてに [`FileItem::relative_dir`] として載せ、「場所」列（#653 / #1303）の
-    /// テキストと、階層再現コピー（#1645）の宛先サブフォルダーになる。
-    /// **所在は降りてきた道から組む。** 項目の `path` から復元する形にすると、
-    /// フラット id のクラウド FS（`gdrive://{id}`）では親を辿れず列が出せない。
+    /// `rel` is the location of `dir` as seen from the search origin (`None` for the origin
+    /// itself). It is put as [`FileItem::relative_dir`] on every item flowed from this frame, and
+    /// becomes the text of the "Location" column (#653 / #1303) and the destination subfolder of a
+    /// hierarchy-preserving copy (#1645).
+    /// **The location is built from the route taken down.** If it were restored from the `path`
+    /// of the item, a flat-id cloud file system (`gdrive://{id}`) could not walk to the parent and
+    /// could not produce the column.
     ///
-    /// **名前は連結せずセグメントのまま積む**（#1645）。連結してから区切りで割り直す形は、
-    /// 名前に区切りを置ける FS（Google Drive）で境界を失う。
+    /// **Names are stacked as segments without concatenating** (#1645). Concatenating and then
+    /// splitting again at the separator loses the boundary on a file system whose names can
+    /// contain the separator (Google Drive).
     ///
-    /// **所在には正規ロケーションも併せて載せる**（#1947）。名前の列だけでは Google Drive /
-    /// Box の正規 URL が要求する `id:name` の対を表せず、行から祖先を復元できない——
-    /// 自動付与ルールの場所の限定（#1455）が基点でしか判定できなくなる。ロケーションは
-    /// フレームごとに 1 つ組んで `Arc` で共有するので、費用はフォルダー数に比例する。
+    /// **The canonical location is put on the location as well** (#1947). The list of names alone
+    /// cannot express the `id:name` pair that the canonical URL of Google Drive / Box requires,
+    /// and the ancestors cannot be restored from a row — the location limit of an auto-assign rule
+    /// (#1455) could then be judged only at the origin. One location is built per frame and shared
+    /// by `Arc`, so the cost is proportional to the number of folders.
     ///
-    /// 戻り値は「`dir` が**実質空**か」（#941）。実質空 ＝ ファイルを 1 つも含まず、含む
-    /// サブフォルダーがすべて実質空。空フォルダー条件が無いときも値は返るが使われない。
-    /// 中身を確認できないもの（reparse point・列挙に失敗したサブフォルダー）を含むフォルダーは
-    /// **非空**として扱う。「空」と言えないものを削除候補に出さないための安全側の倒し方。
+    /// The return value is "whether `dir` is **effectively empty**" (#941). Effectively empty =
+    /// contains no file at all, and all the subfolders it contains are effectively empty. The
+    /// value is returned when there is no empty-folder condition too, but it is not used. A folder
+    /// containing anything whose contents cannot be confirmed (a reparse point, a subfolder whose
+    /// enumeration failed) is treated as **non-empty**. It falls to the safe side so that what
+    /// cannot be called "empty" is not offered as a deletion candidate.
     fn walk(
         &self,
         dir: &Path,
@@ -828,79 +909,92 @@ impl SearchFileSystem {
         match self.base_fs.list_directory(dir, &mut dir_sink, cancel) {
             Ok(()) => {}
             Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
-            // 検索起点自身が読めない場合は「0件」と区別するためエラーを返す
+            // If the search origin itself cannot be read, return the error to tell it apart from
+            // "0 items"
             Err(e) if is_root => return Err(e),
-            // 接続型の基点で接続そのものが失われたら、配下でも打ち切る（#1388）。飛ばして続けると
-            // 残りのフォルダーごとにプールが再接続を試み（1 回あたり最大で接続タイムアウト）、
-            // 長く止まった末に**欠けた結果が完了したように**出る。
+            // If the connection itself is lost at a connection file system origin, cut off below it
+            // too (#1388). Skipping and continuing would make the pool try to reconnect for each
+            // remaining folder (up to the connection timeout each time), and after a long stall
+            // **the missing results appear as if completed**.
             Err(e) if self.base.is_connection() && is_connection_lost(&e) => return Err(e),
-            // 読めないフォルダーは中身を確認できない＝空と言い切れないため非空を返す。
+            // A folder that cannot be read has contents that cannot be confirmed = cannot be called
+            // empty, so return non-empty.
             Err(_) => return Ok(false),
         }
 
         let empty_only = filter.empty_folders_only();
         let content_needle = filter.content_needle();
-        // このフレームの項目が共有する所在（#1303）。フォルダーごとに 1 本だけ作り、
-        // 同じフォルダーで見つかった項目は内部の Arc を複製して指す。起点直下は `None`。
+        // The location shared by the items of this frame (#1303). Built once per folder; the items
+        // found in the same folder point to it by duplicating the inner Arc. `None` directly under
+        // the origin.
         let rel_arc: Option<RelativeLocation> = rel.cloned();
         let mut matches: Vec<FileItem> = Vec::new();
         let mut subdirs: Vec<FileItem> = Vec::new();
-        // 自身が実質空になり得ないと確定させる要因（ファイル・reparse point の存在）。
+        // The factors that settle that this folder cannot be effectively empty (the presence of a
+        // file or a reparse point).
         let mut has_blocker = false;
         for item in dir_sink.items {
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            // 結果にも再帰にも回る前に所在を載せる。`subdirs` 経由で後から出る空フォルダー
-            // （#941）も、出す主体はこのフレームなので同じ所在でよい。
+            // Put the location before the item goes to the results or the recursion. For an empty
+            // folder emitted later via `subdirs` (#941) too, the one that emits it is this frame,
+            // so the same location is right.
             let item = item.with_relative_dir(rel_arc.clone());
-            // 除外パターン（`exclude:`、#1400）に名前が一致するなら、結果にも再帰にも出さない
-            // ——配下を辿らないので、除外したフォルダーの中身は最初から候補に上がらない。
-            // 空フォルダー判定（#941）では「除外した中身がある」フォルダーを空と言わない
-            // 安全側の扱いにするため、非空のブロッカーとして数える。
+            // If the name matches the exclusion patterns (`exclude:`, #1400), it goes to neither
+            // the results nor the recursion — nothing below it is walked, so the contents of an
+            // excluded folder never become candidates from the start. For the empty-folder check
+            // (#941), a folder that "has excluded contents" is not called empty, to stay on the safe
+            // side, so it is counted as a non-empty blocker.
             if filter.excluded_by_name(&item) {
                 has_blocker = true;
                 continue;
             }
-            // reparse point（directory junction / symlink / mount point）は再帰しない。
-            // LocalFileSystem は junction も FileType::Directory として返すため、属性で
-            // 判定しないと junction cycle（例: C:\Users\...\Application Data）や volume
-            // mount point へ入り、同じ実体の重複列挙や終了しない検索になる。
-            // 条件に一致すれば項目自体は結果に含める。
+            // A reparse point (directory junction / symlink / mount point) is not recursed into.
+            // LocalFileSystem returns a junction as FileType::Directory too, so without judging by
+            // the attribute the walk would enter a junction cycle (e.g.
+            // C:\Users\...\Application Data) or a volume mount point, causing duplicate
+            // enumeration of the same entity or a search that never ends.
+            // If it matches the conditions, the item itself is included in the results.
             let is_reparse = item.attributes
                 & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
                 != 0;
-            // 表示の規則で一覧から落ちるフォルダー（隠し属性・常時非表示パターン、#2338）へも
-            // 降りない。行は受け取り先が落とすが、配下の隠し属性でない項目は落とせないので、
-            // 降りると `AppData` の中身のようなものが一覧へ出る。
+            // It does not descend into a folder that drops out of the list by the display rules
+            // (hidden attribute, always-hidden patterns, #2338) either. The receiver drops the row,
+            // but it cannot drop the items below that do not have the hidden attribute, so
+            // descending would put things like the contents of `AppData` into the list.
             let walkable = item.file_type == FileType::Directory
                 && !is_reparse
                 && !filter.hidden_from_view(&item);
             if !walkable {
-                // ファイル、中身を辿らない reparse point、表示から落ちるフォルダー。どれも
-                // 「空でない」根拠になる（中身を確かめていないものを空と言わない）。
+                // A file, a reparse point whose contents are not walked, a folder that drops out of
+                // the view. Each is grounds for "not empty" (what has not had its contents
+                // confirmed is not called empty).
                 has_blocker = true;
             }
-            // 空フォルダー条件があるときは、ここでの項目照合を行わない（`empty_only` で短絡）。
-            // 候補はサブフォルダーの走査結果から決まり（後順）、条件の照合はその時点で適用する。
+            // When there is an empty-folder condition, the item check is not done here
+            // (short-circuited by `empty_only`). The candidates are decided from the walk results
+            // of the subfolders (post-order), and the condition check is applied at that point.
             let hit = !empty_only
-                // まずメタデータ条件（名前・種類・更新日時）で絞る。
+                // First narrow down by the metadata conditions (name, type, modified time).
                 && filter.matches(&item)
-                // 内容条件（content）があれば、ファイル中身を読んで追加の AND として照合する。
-                // 読み取りは重いので、ファイルごとにキャンセルを確認して即応する。
+                // If there is a content condition (content), read the contents of the file and
+                // check it as an additional AND. Reading is heavy, so confirm cancellation for
+                // each file and respond immediately.
                 && match content_needle {
                     Some(needle) => {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             return Err(AppError::OperationCancelled);
                         }
-                        // 読み取り中に立ったキャンセルは `Err` で上がってくる（読み取り前の
-                        // 上の確認だけでは、最後の候補の読み取り中に立った分が漏れる）。
+                        // A cancel that is set during the read comes up as `Err` (the check above,
+                        // before the read, alone would miss a cancel set during the read of the
+                        // last candidate).
                         self.content_matches(&item, needle, cancel)?
                     }
                     None => true,
                 };
-            // 再帰する項目は所有権を `subdirs` へ渡す。結果にも載る（＝条件一致した
-            // フォルダー）ときだけ複製する。
+            // An item to recurse into hands its ownership to `subdirs`. It is duplicated only when
+            // it also goes into the results (= a folder that matched the conditions).
             if walkable {
                 if hit {
                     matches.push(item.clone());
@@ -915,28 +1009,31 @@ impl SearchFileSystem {
         }
 
         let mut all_children_empty = true;
-        // 実質空だったサブフォルダー。自身が非空と分かった時点で、これらが「最外殻の空フォルダー」
-        // になる。自身も空なら親へ判断を委ね、ここでは列挙しない（親ごと削除されるため）。
+        // The subfolders that were effectively empty. Once this folder is known to be non-empty,
+        // these become the "outermost empty folders". If this folder is empty too, the decision is
+        // left to the parent and nothing is listed here (the parent is deleted together).
         let mut empty_children: Vec<FileItem> = Vec::new();
-        // このフレームが表しているフォルダーの正規ロケーション（#1947）。起点のフレーム
-        // （`rel` が `None`）は基点そのもの。**`rel` があるのに `location()` が `None` の
-        // ときは基点へ落とさない**——落とすと「基点直下」と嘘をつくことになり、深い項目が
-        // 限定の内側だと誤って言う（過剰付与）。導出できなかったことは `None` のまま伝える。
+        // The canonical location of the folder this frame represents (#1947). The frame of the
+        // origin (`rel` is `None`) is the origin itself. **When there is a `rel` but `location()`
+        // is `None`, do not fall back to the origin** — doing so would lie "directly under the
+        // origin" and wrongly say that a deep item is inside the limit (over-assignment). The fact
+        // that it could not be derived is passed on as `None`.
         let dir_location: Option<&VirtualPath> = match rel {
             None => Some(&self.base),
             Some(rel) => rel.location(),
         };
         for subdir in subdirs {
-            // 降りた先のロケーションを 1 段組む。`child_location_of` が `None` を返す基底では
-            // そこから下が所在ロケーションを失ったまま流れる。
+            // Build the location of the folder descended into, one level. For a base where
+            // `child_location_of` returns `None`, everything below flows on without the location.
             //
-            // **いま `walk` に来る基底はすべて導出を持つ**（`RecursiveWalkSearchBackend` は
-            // 絶対 `Physical` 限定、`CloudSearchBackend` は `is_cloud` 限定、`ConnectionSearchBackend` は
-            // `is_connection` 限定。ごみ箱は
-            // `RecycleBinSearchBackend` がサーバーサイド検索だけで引き受け、走査へ落とさない）。
-            // それでも `None` を伝えるのは、導出を持たない基底が将来 `walk` へ来たときに
-            // **嘘の所在を作らない**ため——`Some(&self.base)` へ倒すと「基点直下」と言うことに
-            // なり、深い項目が限定の内側だと誤って言う（過剰付与）。
+            // **Every base that reaches `walk` now has the derivation** (`RecursiveWalkSearchBackend`
+            // is limited to absolute `Physical`, `CloudSearchBackend` to `is_cloud`,
+            // `ConnectionSearchBackend` to `is_connection`. The Recycle Bin is taken over by
+            // `RecycleBinSearchBackend` with the server-side search only and does not fall back to a
+            // walk). Passing `None` anyway is so that, when a base without the derivation reaches
+            // `walk` in the future, it **does not make a false location** — falling to
+            // `Some(&self.base)` would say "directly under the origin" and wrongly say that a deep
+            // item is inside the limit (over-assignment).
             let child_location =
                 dir_location.and_then(|dir| child_location_of(dir, &subdir.name, &subdir.path));
             let child_rel =
@@ -956,12 +1053,14 @@ impl SearchFileSystem {
         }
         let self_empty = !has_blocker && all_children_empty;
 
-        // 検索起点自身は結果に含めない（列挙対象は配下）。起点が実質空でも、その配下の
-        // 空フォルダーはここで出し切る必要があるため is_root を非空と同じ扱いにする。
+        // The search origin itself is not included in the results (what is enumerated is below it).
+        // Even if the origin is effectively empty, the empty folders below it must be emitted in
+        // full here, so is_root is treated the same as non-empty.
         //
-        // 内容条件（content）との併用は 0 件になる。候補はフォルダーだけで、フォルダーは
-        // 中身照合の対象外（`content_matches` はディレクトリを常に不一致とする）。条件を
-        // 黙って落とさず、AND のまま成立しないことを明示する。
+        // Combining with a content condition (content) gives 0 items. The candidates are folders
+        // only, and folders are outside the content check (`content_matches` always treats a
+        // directory as a mismatch). The condition is not dropped silently; it is made explicit that
+        // it cannot hold as an AND.
         if empty_only && content_needle.is_none() && (!self_empty || is_root) {
             let batch: Vec<FileItem> = empty_children
                 .into_iter()
@@ -974,21 +1073,23 @@ impl SearchFileSystem {
         Ok(self_empty)
     }
 
-    /// 内容条件（`content=`, #800）の照合。項目のファイル中身に `needle_lower`
-    /// （小文字化済み）が部分一致するか（大文字小文字を区別しない literal）。
+    /// The check of the content condition (`content=`, #800). Whether `needle_lower` (already
+    /// lowercased) partially matches the contents of the item's file (a case-insensitive literal).
     ///
-    /// 走査の暴走を防ぐため、以下は不一致（スキップ）として扱う:
-    /// - ディレクトリ（中身を持たない）
-    /// - サイズが [`MAX_CONTENT_SCAN_BYTES`] を超えるファイル（既知サイズで開かずスキップ／
-    ///   陳腐化サイズなら読み取り途中で打ち切ってスキップ）
-    /// - NUL バイトを含むバイナリ
-    /// - 読み取りに失敗したファイル（アクセス拒否等）
+    /// To prevent the walk from running away, the following are treated as a mismatch (skipped):
+    /// - A directory (it has no contents)
+    /// - A file whose size exceeds [`MAX_CONTENT_SCAN_BYTES`] (skipped without opening for a known
+    ///   size / cut off midway through the read and skipped for a stale size)
+    /// - A binary containing a NUL byte
+    /// - A file whose read failed (access denied, etc.)
     ///
-    /// `cancel` は読み口へ渡す（書庫の NAS 再開待ち・tar のエントリ境界で効く、#2108）。
-    /// 読み口が [`AppError::OperationCancelled`] で返したときだけは**不一致に畳まず** `Err` で
-    /// 伝える。ここで `false` にすると、`walk` はトークンを読み取りの**前**にしか見ないため、
-    /// 最後の候補の読み取り中に立ったキャンセルが `list_directory` の `Ok` に化ける
-    /// （逐次処理の境界で見る形は終端に穴が開く、#2109 と同型）。
+    /// `cancel` is passed to the reader (it takes effect at the NAS-resume wait of an archive and
+    /// at the entry boundary of a tar, #2108). Only when the reader returns
+    /// [`AppError::OperationCancelled`] is it conveyed as `Err` **rather than collapsed into a
+    /// mismatch**. Returning `false` here would turn a cancel set during the read of the last
+    /// candidate into an `Ok` of `list_directory`, because `walk` looks at the token only **before**
+    /// a read (a form that looks at the boundary of sequential processing leaves a hole at the end,
+    /// the same shape as #2109).
     fn content_matches(
         &self,
         item: &FileItem,
@@ -998,13 +1099,14 @@ impl SearchFileSystem {
         if item.file_type == FileType::Directory {
             return Ok(false);
         }
-        // 既知サイズが上限超なら開かずにスキップ（速い経路）。
+        // If the known size exceeds the limit, skip without opening (the fast route).
         if item.size > MAX_CONTENT_SCAN_BYTES {
             return Ok(false);
         }
-        // サイズが未知/陳腐化していても上限で必ず打ち切る（+1 で超過を検出）。打ち切りは
-        // 読み側の `take()` ではなく `open_read_bounded()` で効かせる。アーカイブの
-        // `open_read()` はエントリ全体を展開してから返すため、読み側では手遅れ（#1091）。
+        // Even if the size is unknown or stale, always cut off at the limit (+1 detects the
+        // excess). The cut-off is applied with `open_read_bounded()`, not with `take()` on the
+        // reading side. `open_read()` of an archive returns after extracting the whole entry, so
+        // the reading side is too late (#1091).
         let mut reader =
             match self
                 .base_fs
@@ -1012,45 +1114,50 @@ impl SearchFileSystem {
             {
                 Ok(reader) => reader,
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
-                // 接続型の基点で接続そのものを失ったら打ち切る（#1388、`walk` の列挙と同じ規則）。
-                // 不一致に畳むと、後に列挙が無い限り欠けた結果のまま `Ok` で終わる。
+                // If the connection itself is lost at a connection file system origin, cut off (#1388,
+                // the same rule as the enumeration of `walk`). Collapsing it into a mismatch would
+                // end with `Ok` and the results still missing, unless an enumeration follows later.
                 Err(e) if self.base.is_connection() && is_connection_lost(&e) => return Err(e),
                 Err(_) => return Ok(false),
             };
         let mut buf = Vec::new();
         if let Err(e) = reader.read_to_end(&mut buf) {
-            // 読み取り途中の切断も同じ（読み口はストリームなので、ここで初めて切断が見える）。
+            // A disconnection midway through the read is the same (the reader is a stream, so the
+            // disconnection is first seen here).
             let e = AppError::Io(e);
             if self.base.is_connection() && is_connection_lost(&e) {
                 return Err(e);
             }
             return Ok(false);
         }
-        // 実サイズが上限超だった（陳腐化した size でここまで来た）ならスキップ。
+        // If the actual size exceeded the limit (it got here with a stale size), skip.
         if buf.len() as u64 > MAX_CONTENT_SCAN_BYTES {
             return Ok(false);
         }
-        // NUL を含むならバイナリとみなしスキップ。
+        // If it contains a NUL, regard it as binary and skip.
         if buf.contains(&0) {
             return Ok(false);
         }
-        // 大文字小文字を無視した literal 部分一致。非 UTF-8 は lossy 復号で近似する。
+        // A case-insensitive literal partial match. Non-UTF-8 is approximated by lossy decoding.
         Ok(String::from_utf8_lossy(&buf)
             .to_lowercase()
             .contains(needle_lower))
     }
 
-    /// 監視イベント（`Added` / `Modified` / `Renamed` の new_name）1 件を検索条件で再照合し、
-    /// `changes` へ積む（#2250、[`LiveSearchFileSystem::rematch`] の中核）。
+    /// Re-checks one watch event (`Added` / `Modified` / the new_name of `Renamed`) against the
+    /// search conditions and stacks the result onto `changes` (#2250, the core of
+    /// [`LiveSearchFileSystem::rematch`]).
     ///
-    /// `rel` は起点 `root` からの相対パス（`\` 区切り）。所在（[`RelativeLocation`]）は
-    /// [`Self::walk`] と**同じ導出**で組む——起点の `root.prefix` から始め、親の段ごとに
-    /// `child_location_of` → `RelativeLocation::child` を積む。
+    /// `rel` is the relative path from the origin `root` (`\`-separated). The location
+    /// ([`RelativeLocation`]) is built by **the same derivation** as [`Self::walk`] — starting
+    /// from the `root.prefix` of the origin and stacking `child_location_of` →
+    /// `RelativeLocation::child` for each parent level.
     ///
-    /// `descend_into_added_folder` が真（`Added`）のときだけ、一致したフォルダーの配下を
-    /// [`Self::walk`] で辿って `Upsert` を追加で積む。`Modified` では降りない。
-    // 照合の材料（`filter`）と祖先の答えの覚え（`ancestors`）はバッチ全体で共有する別物で、
-    // 束ねる型を作っても呼び出し元は `rematch` の 3 か所だけ。
+    /// Only when `descend_into_added_folder` is true (`Added`) does it walk below a matched folder
+    /// with [`Self::walk`] and stack additional `Upsert`s. It does not descend for `Modified`.
+    // The material for the check (`filter`) and the memory of the ancestors' answers (`ancestors`)
+    // are separate things shared by the whole batch, and even if a type bundling them were made,
+    // the callers would be only the 3 places in `rematch`.
     #[allow(clippy::too_many_arguments)]
     fn rematch_added_or_modified(
         &self,
@@ -1073,8 +1180,8 @@ impl SearchFileSystem {
         };
         let path = root.path.join(rel);
 
-        // 起点の前置き所在から出発し、親の段ごとに 1 段ずつ [`Self::walk`] と同じ手順で
-        // 所在を組む。
+        // Starting from the prefix location of the origin, build the location one level at a time
+        // for each parent level, by the same procedure as [`Self::walk`].
         let mut cur_rel: Option<RelativeLocation> = root.prefix.clone();
         let mut cur_location: Option<VirtualPath> = match &root.prefix {
             Some(p) => p.location().cloned(),
@@ -1090,7 +1197,8 @@ impl SearchFileSystem {
                 return Ok(());
             }
             cur_path.push(seg);
-            // 表示から落ちる祖先（#2338）の配下も、除外した祖先と同じく出さない。
+            // What is below an ancestor that drops out of the view (#2338) is not listed either,
+            // just like below an excluded ancestor.
             if !ancestors.admits_dir(&cur_path, seg) {
                 changes.push(LiveSearchChange::Remove {
                     path,
@@ -1113,7 +1221,8 @@ impl SearchFileSystem {
         match self.base_fs.get_item(&path) {
             Err(AppError::OperationCancelled) => Err(AppError::OperationCancelled),
             Err(_) => {
-                // 既に消えている（取得エラー＝アクセス不可も含め安全側で「消えた」扱い）。
+                // Already gone (a fetch error = including inaccessible, treated as "gone" to stay
+                // on the safe side).
                 changes.push(LiveSearchChange::Remove {
                     path,
                     subtree: true,
@@ -1122,8 +1231,9 @@ impl SearchFileSystem {
             }
             Ok(item) => {
                 let item = item.with_relative_dir(cur_rel.clone());
-                // 表示から落ちる項目は配下ごと除く（#2338）。フォルダーに隠し属性が付いた
-                // （`Modified`）ときに、それまで出ていた配下もここで消える。
+                // An item that drops out of the view is removed along with everything below it
+                // (#2338). When the hidden attribute is set on a folder (`Modified`), what had been
+                // listed below it until then also vanishes here.
                 if filter.excluded_by_name(&item) || filter.hidden_from_view(&item) {
                     changes.push(LiveSearchChange::Remove {
                         path,
@@ -1165,10 +1275,12 @@ impl SearchFileSystem {
         }
     }
 
-    /// この検索結果ロケーション自身（`search://{base}?…`）＝ペインが表示している一覧の場所。
+    /// This search result location itself (`search://{base}?…`) = the location of the list the pane
+    /// is showing.
     ///
-    /// 行 → 同一性キーの導出（#1774）は基点を要るので、`base` と条件から組み直す。ペインの
-    /// カレントと同じ値になり、タグ絞り込みが**一覧のバッジと同じ関数**を通せる。
+    /// The derivation row → identity key (#1774) needs the origin, so it is rebuilt from `base` and
+    /// the conditions. It becomes the same value as the current location of the pane, and the tag
+    /// filter can go through **the same function as the badges of the list**.
     fn listing(&self) -> VirtualPath {
         VirtualPath::Search {
             base: Box::new(self.base.clone()),
@@ -1176,12 +1288,12 @@ impl SearchFileSystem {
         }
     }
 
-    /// 検索ロケーション自身の表示名。条件は Omnibar のトークン文法で見せるため、
-    /// ユーザーが打った表記がそのままタブ名に現れる。
+    /// The display name of the search location itself. The conditions are shown in the token grammar
+    /// of the Omnibar, so the notation the user typed appears as it is in the tab name.
     fn label(&self) -> String {
         if self.query.is_flatten_only() {
-            // flatten だけの条件（#1424）は Omnibar 表記を持たないため、代わりに
-            // 対象フォルダー名を出す。
+            // A condition of flatten only (#1424) has no Omnibar notation, so the name of the
+            // target folder is shown instead.
             let name = self
                 .base
                 .file_name()
@@ -1201,18 +1313,21 @@ impl FileSystem for SearchFileSystem {
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         if !is_search_location(path) {
-            // 検索結果項目（実体パス）の列挙は基底 FS へ委譲する
+            // The enumeration of a search result item (an actual path) is delegated to the base
+            // file system
             return self.base_fs.list_directory(path, sink, cancel);
         }
-        // 条件が 1 つも無ければ何にも一致しない。base 全体の無駄な走査を避けて即終了する。
-        // 「検索語が空」ではなく「全条件が空」で判定する（`type=image` だけの検索も通す）。
+        // With no condition at all, nothing matches. Avoid a useless walk of the whole base and
+        // finish immediately. Judged by "all conditions are empty", not "the search term is empty"
+        // (a search of `type=image` alone also goes through).
         if self.query.is_empty() {
             return Ok(());
         }
         let matcher = self.query.matcher();
-        // 表示の規則は列挙のたびに受け取り先から引く（#2338）。タブの隠しファイル表示トグルや
-        // 常時非表示パターンの一時解除は、この FS を作り直さずに再列挙するだけなので、生成時に
-        // 持たせると切り替えが降下に効かない。
+        // The display rules are fetched from the receiver at every enumeration (#2338). The tab's
+        // hidden-files display toggle and the temporary lifting of the always-hidden patterns only
+        // re-enumerate without rebuilding this file system, so if they were held from creation, a
+        // switch would not take effect on the descent.
         let filter = ItemFilter::new(
             &matcher,
             self.tags.as_ref(),
@@ -1222,9 +1337,9 @@ impl FileSystem for SearchFileSystem {
         )
         .with_cancel(cancel);
         match &self.strategy {
-            // 複数起点（`in:`、#1400）はこの経路には来ない——`CloudSearchBackend::create` と
-            // `RecycleBinSearchBackend::create` が `!query.roots.is_empty()` を事前に拒否するため、
-            // `self.roots` は常に `base` 自身の 1 要素のまま。
+            // Multiple origins (`in:`, #1400) never come to this route — `CloudSearchBackend::create`
+            // and `RecycleBinSearchBackend::create` reject `!query.roots.is_empty()` in advance, so
+            // `self.roots` always stays the one element `base` itself.
             SearchStrategy::Server => {
                 debug_assert_eq!(
                     self.roots.len(),
@@ -1233,8 +1348,9 @@ impl FileSystem for SearchFileSystem {
                 );
                 self.search_via_server(&filter, sink, cancel)
             }
-            // 戻り値（起点が実質空か）は起点の判定であり、列挙対象ではないため捨てる。
-            // 起点の所在は空＝起点直下の項目は「場所」列が空欄になる（#653）。
+            // The return value (whether the origin is effectively empty) is a judgment about the
+            // origin and not an enumerated item, so it is discarded. The location of the origin is
+            // empty = for an item directly under the origin the "Location" column is blank (#653).
             SearchStrategy::Walk => {
                 for root in &self.roots {
                     self.walk(
@@ -1317,7 +1433,7 @@ impl FileSystem for SearchFileSystem {
         Ok(vec![])
     }
 
-    /// タブ名・各種表示で使う名前（例: 「検索: report type:image」）。
+    /// The name used for the tab name and various displays (e.g. "Search: report type:image").
     fn get_display_name(&self, path: &Path) -> Option<String> {
         if is_search_location(path) {
             Some(self.label())
@@ -1346,14 +1462,15 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read(path)
     }
 
-    /// 委譲先へそのまま転送する（#1387）。既定実装（`open_read()`）にすると、委譲先が
-    /// ローカルのときにキャッシュを迂回する読みが使われない。
+    /// Forwarded to the delegate as it is (#1387). With the default implementation
+    /// (`open_read()`), the cache-bypassing read would not be used when the delegate is local.
     fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.base_fs.open_read_for_verify(path)
     }
 
-    /// 委譲先へそのまま転送する（#1091）。既定実装（`open_read()` + `take()`）にしてしまうと、
-    /// `base_fs` がアーカイブのときに委譲先の bounded 実装が使われず、全量展開に戻る。
+    /// Forwarded to the delegate as it is (#1091). With the default implementation (`open_read()` +
+    /// `take()`), the bounded implementation of the delegate would not be used when `base_fs` is an
+    /// archive, and it would go back to extracting everything.
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -1363,8 +1480,9 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read_bounded(path, limit, cancel)
     }
 
-    /// 委譲先へそのまま転送する（#2187）。既定実装（`open_read()`）のままだと、`base_fs` が
-    /// 書庫（コピー元が `archive://`）のときに鍵を尋ねる経路ごと消える。
+    /// Forwarded to the delegate as it is (#2187). With the default implementation (`open_read()`),
+    /// the route that asks for the key would vanish entirely when `base_fs` is an archive (the copy
+    /// source is `archive://`).
     fn open_read_with_password(
         &self,
         path: &Path,
@@ -1373,43 +1491,52 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.open_read_with_password(path, source)
     }
 
-    /// 委譲先へそのまま転送する。検索結果の行は基底 FS の実体を指すので、実体の識別子も基底で引く
-    /// （既定の `None` のままだと、検索結果を起点にした重複検索で別名の畳み込みが効かない）。
+    /// Forwarded to the delegate as it is. The rows of a search result point to the actual items of
+    /// the base file system, so the identifier of the actual item is also looked up in the base
+    /// (with the default `None`, the folding of aliases would not work in a duplicate search that
+    /// starts from a search result).
     fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
         self.base_fs.file_identity(path)
     }
 
-    /// 実パスへの正規化も基底 FS で行う（#2805）。既定の恒等のままだと、検索結果を出所にした
-    /// 同一保存先の転送で出所側だけがリンクを解決されず、`/link` 起点で検索した `/link/a.txt` を
-    /// `/upload`（`/link` → `/upload`）へ運ぶとき出所自身と分からず上書きに進む。
+    /// The normalization to the real path is also done by the base file system (#2805). With the
+    /// default identity, in a transfer to the same storage with a search result as the source only
+    /// the destination side would have its links resolved, and when `/link/a.txt` found by a
+    /// search from `/link` is carried to `/upload` (`/link` → `/upload`), it would not be
+    /// recognized as the source itself and would proceed to an overwrite.
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         self.base_fs.canonicalize_path(path)
     }
 
-    /// 同一性判定でも基底 FS で答える（#1763）。
+    /// The identity check is also answered by the base file system (#1763).
     ///
-    /// 下の `as_*` を委譲している以上、読み書きも OS シェル操作も実際に行うのは基底 FS で、
-    /// この FS は**その入口を検索結果の形で見せているだけ**である。にもかかわらず
-    /// `is_same_filesystem` がこのラッパーの番地で答えていたため、基底がまったく同じ
-    /// ローカル FS でも常に「別の FS」になり、同一 FS を前提にした判断
-    /// ——冗長（no-op）ガード・自己/子孫への move 拒否・D&D の既定 move・ネイティブ転送の
-    /// 振り分け——が検索結果を出所にした途端に軒並み効かなくなっていた。
+    /// Since the `as_*` methods below are delegated, it is the base file system that actually
+    /// does the reading, writing and OS shell operations, and this file system is **merely
+    /// showing that entry point in the shape of search results**. Even so,
+    /// `is_same_filesystem` used to answer with the address of this wrapper, so even when the
+    /// base was exactly the same local file system it was always "another file system", and the
+    /// decisions that presuppose the same file system — the redundant (no-op) guard, the refusal
+    /// of a move into itself / its descendants, the default move of drag & drop, the dispatch of
+    /// native transfers — all stopped working as soon as a search result became the source.
     ///
-    /// 名乗るのは基底 1 つだけで、基底そのものは**すり替えない**。ごみ箱基点の検索（#1586）は
-    /// `ShellFileSystem`、クラウド基点は各クラウド FS を返すので、宛先がローカルなら従来どおり
-    /// 別 FS のままになる（検索結果の**項目パス**から FS を引き直す形にしないのはこのため
-    /// ——ごみ箱の行は `C:\$Recycle.Bin\…` というローカルの物理パスに見える。
-    /// `application::navigator::is_cross_fs_listing` の注記を参照）。
+    /// Only one base is declared, and the base itself is **not swapped**. A search with a Recycle
+    /// Bin base (#1586) returns `ShellFileSystem` and a cloud base returns each cloud file system,
+    /// so if the destination is local it stays "another file system" as before (this is why the
+    /// file system is not looked up again from the **item path** of a search result — a row of the
+    /// Recycle Bin looks like a local physical path `C:\$Recycle.Bin\…`. See the note on
+    /// `application::navigator::is_cross_fs_listing`).
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
         Some(self.base_fs.as_ref())
     }
 
-    /// 名前をどこまで同一視するかも基底 FS の規則（#970 / #2134）。
+    /// How far names are treated as identical also follows the rule of the base file system
+    /// (#970 / #2134).
     ///
-    /// 改名・作成・衝突判定を実際に行うのは基底 FS なので、名前の同一視もそちらに従う。
-    /// 既定（`IgnoreCase`）のままだと、大小を区別する基底（`sftp://` / `ftp://` / `s3://` /
-    /// `webdav://`）の検索結果から開いた一括リネームが `A.TXT` と `a.txt` を同名扱いし、
-    /// 存在しない名前を「既存」と断っていた。
+    /// It is the base file system that actually does renaming, creation and collision checks, so
+    /// the identification of names follows it too. With the default (`IgnoreCase`), a batch rename
+    /// opened from the search results of a case-sensitive base (`sftp://` / `ftp://` / `s3://` /
+    /// `webdav://`) treated `A.TXT` and `a.txt` as the same name and refused a name that does not
+    /// exist as "already existing".
     fn name_equivalence(&self) -> NameEquivalence {
         self.base_fs.name_equivalence()
     }
@@ -1418,7 +1545,7 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.as_writable()
     }
 
-    /// 取得コピーのゾーンも基底 FS の答えに従う（#2896）。
+    /// The zone of a fetched copy also follows the answer of the base file system (#2896).
     fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
         self.base_fs.fetched_copy_zone(path)
     }
@@ -1427,48 +1554,55 @@ impl FileSystem for SearchFileSystem {
         self.base_fs.as_shell_actionable()
     }
 
-    /// 外部オープン能力も基底 FS へ委譲する（#652）。
+    /// The external-open capability is also delegated to the base file system (#652).
     ///
-    /// 実行経路（`FileExecuteController::open_file_item`）は **現在地の FS**、つまり検索中は
-    /// この FS に対して `as_shell_actionable()` → 無ければ `as_web_openable()` の順で能力を
-    /// 尋ねる。基底がローカルなら 1 つ目で決着するのでここまで来ないが、クラウド基底では
-    /// 1 つ目が `None` になる。ここを委譲しないと、検索結果のクラウドファイルを開こうとした
-    /// だけで「開く先が無い」（[`AppError::ExternalOpenUnavailable`]）になる。
+    /// The execution route (`FileExecuteController::open_file_item`) asks **the file system at the
+    /// current location**, i.e. this file system during a search, for the capability in the order
+    /// `as_shell_actionable()` → `as_web_openable()` if that is absent. For a local base the first
+    /// one settles it and it never gets here, but for a cloud base the first one is `None`. Without
+    /// the delegation here, merely trying to open a cloud file from the search results would give
+    /// "nowhere to open it" ([`AppError::ExternalOpenUnavailable`]).
     ///
-    /// 渡るパスは検索結果項目の実体パス（クラウドの URL / id）なので、基底 FS がそのまま
-    /// 解決できる。検索ロケーション自身が開く対象になることはない。
+    /// The path passed is the actual path of the search result item (a cloud URL / id), so the base
+    /// file system can resolve it as it is. The search location itself is never the target of an
+    /// open.
     fn as_web_openable(&self) -> Option<&dyn crate::domain::file_system::WebOpenableFileSystem> {
         self.base_fs.as_web_openable()
     }
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
-        // 圧縮は宛先既定パスが検索ロケーション URL になり実体を持たないため非対応
+        // Compression is unsupported because the default destination path would be the search
+        // location URL, which has no actual item
         None
     }
 
-    /// 変換して書き出す能力も基底 FS へ委譲する（#1874）。
+    /// The capability to convert and write out is also delegated to the base file system (#1874).
     ///
-    /// **検索結果の項目パスは実体の完全なロケーション**（Drive なら `gdrive://{id}`）なので、
-    /// `open_export` はそのまま基底へ通る。委譲しないと、同じ Google ドキュメントが
-    /// **フォルダーから開けば書き出せて、検索結果から開けば #1868 のエラー**という食い違いに
-    /// なる——#1763 で「委譲を書き忘れると、その FS を出所にした途端に能力が消える」を
-    /// 見たのと同じ形。
+    /// **The item path of a search result is the complete location of the actual item** (for
+    /// Drive, `gdrive://{id}`), so `open_export` passes through to the base as it is. Without the
+    /// delegation, the same Google document would give the mismatch **it can be written out when
+    /// opened from a folder, but opened from a search result it gives the error of #1868** — the
+    /// same shape as what was seen in #1763: "forgetting to write the delegation makes the
+    /// capability vanish as soon as that file system becomes the source".
     fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
         self.base_fs.as_exportable()
     }
 
-    /// 走査（`Walk` / `Index`）でローカル基底を追いかける検索だけを追従対象にする（#2250）。
+    /// Only searches that follow a local base by a walk (`Walk` / `Index`) are made the target of
+    /// following (#2250).
     ///
-    /// - `Server` 戦略は不可——サーバーサイド検索の再照合は API 呼び出しであり、監視イベント
-    ///   単発から安価に答えられない。
-    /// - 基底 FS が [`as_watchable`](FileSystem::as_watchable) を持たなければ不可
-    ///   （張る監視が無い）。
-    /// - 条件が空（`self.query.is_empty()`）なら不可——`list_directory` 自体が即 0 件で
-    ///   終える特殊経路であり、追従の意味がない。
-    /// - **空フォルダー条件（`empty=folders`）は対象外。** 実質空の判定は祖先を含む配下
-    ///   全体を見終えるまで決まらず、「最外殻の空フォルダーだけを出す」後順の規約
-    ///   （[`Self::walk`] の doc）が単発イベントの差分では組めない——1 ファイルの増減で
-    ///   祖先チェーンのどこが最外殻かが変わり得るため。
+    /// - The `Server` strategy is not allowed — the re-check of a server-side search is an API
+    ///   call and cannot be answered cheaply from a single watch event.
+    /// - Not allowed if the base file system has no [`as_watchable`](FileSystem::as_watchable)
+    ///   (there is no watch to set up).
+    /// - Not allowed if the conditions are empty (`self.query.is_empty()`) — `list_directory`
+    ///   itself is a special route that finishes immediately with 0 items, and following has no
+    ///   meaning.
+    /// - **The empty-folder condition (`empty=folders`) is out of scope.** The decision of
+    ///   "effectively empty" is not settled until everything below, including the ancestors, has
+    ///   been seen, and the post-order convention of "listing only the outermost empty folders"
+    ///   (the doc of [`Self::walk`]) cannot be built from the diff of a single event — adding or
+    ///   removing one file can change which of the ancestor chain is the outermost.
     fn as_live_search(&self) -> Option<&dyn crate::domain::live_search::LiveSearchFileSystem> {
         let live = matches!(
             self.strategy,
@@ -1510,15 +1644,16 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
             visibility.cloned(),
         )
         .with_cancel(cancel);
-        // 祖先の答えはこのバッチの中で共有する（同じフォルダーのイベントはまとめて届く）。
+        // The answers about ancestors are shared within this batch (the events of the same folder
+        // arrive together).
         let mut ancestors = filter.ancestors(
             Some((self.base_fs.as_ref(), search_root.path.as_path())),
             cancel,
         );
         let mut changes = Vec::new();
         for event in events {
-            // stat は 1 件ごとに I/O なので、イベントの境目でも取り消しを見る（配下走査と
-            // 内容の読み取りは `cancel` を自前で見る）。
+            // A stat is an I/O per item, so cancellation is also checked at the boundary of events
+            // (the walk below and the reading of the contents look at `cancel` by themselves).
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(AppError::OperationCancelled);
             }
@@ -1573,17 +1708,19 @@ impl crate::domain::live_search::LiveSearchFileSystem for SearchFileSystem {
     }
 }
 
-// ─── 検索バックエンドレジストリ（#886）────────────────────────────────────────
+// ─── Search backend registry (#886) ────────────────────────────────────────
 
-/// 既定の検索バックエンド。基底フォルダー配下を深さ優先で再帰走査し、[`SearchQuery`] の
-/// 全条件（照合の正典は `ItemFilter`。`in:` の複数起点は `local_search_roots` が起点へ解く）で
-/// 照合する現行実装（[`SearchFileSystem`]）を供給する。
+/// The default search backend. It supplies the current implementation ([`SearchFileSystem`]) that
+/// recursively walks under the base folder depth-first and checks every condition of
+/// [`SearchQuery`] (the canonical check is `ItemFilter`; the multiple origins of `in:` are
+/// resolved to origins by `local_search_roots`).
 ///
-/// 能力: 基底は**絶対ローカルフォルダー**（`VirtualPath::Physical` かつ `is_absolute()`）のみ。
-/// `is_absolute()` は疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）と相対パス
-/// （CWD 依存になる）の両方を弾く。クエリ条件は全種別に対応するため、対応可否は基底だけで決まる。
+/// Capability: the base must be an **absolute local folder** (`VirtualPath::Physical` with
+/// `is_absolute()`) only. `is_absolute()` rejects both pseudo roots (a `Physical` containing `://`
+/// such as `onedrive-root://`) and relative paths (which would depend on the CWD). All kinds of
+/// query conditions are supported, so whether it is supported is decided by the base alone.
 pub struct RecursiveWalkSearchBackend {
-    /// 走査・委譲先の基底 FS（ローカル FS）。
+    /// The base file system to walk and delegate to (the local file system).
     local_fs: Arc<dyn FileSystem>,
     tags: Arc<dyn TagStoreSource>,
 }
@@ -1622,30 +1759,34 @@ impl SearchBackendProvider for RecursiveWalkSearchBackend {
     }
 }
 
-/// クラウド（Google Drive / OneDrive / SharePoint / Dropbox / Box / pCloud）フォルダーを基底とする
-/// 検索バックエンド（#652 / #1301）。
+/// The search backend whose base is a cloud (Google Drive / OneDrive / SharePoint / Dropbox / Box /
+/// pCloud) folder (#652 / #1301).
 ///
-/// 集め方は 2 通りあり、**基底 FS 自身の宣言だけで決まる**:
+/// There are two ways to collect, and **it is decided by the declaration of the base file system
+/// alone**:
 ///
-/// 1. **サーバーサイド検索**（#1301）。基底 FS が
-///    [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) を公開し、
-///    その `supports_search(base, query)` が真なら、検索 API へ 1 リクエスト（＋ページング）で
-///    投げる。内容検索（`content:`）が成立するのもこの経路だけ。
-/// 2. **再帰走査**（#652）。上が偽なら、既定バックエンドと同じ [`SearchFileSystem`] で
-///    `list_directory` を再帰する。違うのは**どの FS を走査するか**だけで、各クラウド FS は
-///    列挙で返した `FileItem.path` をそのまま `list_directory` へ渡せる形にしている
-///    （フラット id 系は `gdrive://{id}` の接頭辞を provider 側が剥がす）ため再帰が繋がる。
-///    1 フォルダーにつき 1 往復になるが、結果は逐次表示されキャンセルもフォルダー境界で効く。
+/// 1. **Server-side search** (#1301). If the base file system exposes
+///    [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) and its
+///    `supports_search(base, query)` is true, the search is thrown at the search API in one
+///    request (plus paging). The content search (`content:`) holds only on this route.
+/// 2. **Recursive walk** (#652). If the above is false, `list_directory` is recursed with the same
+///    [`SearchFileSystem`] as the default backend. The only difference is **which file system is
+///    walked**, and each cloud file system makes the `FileItem.path` it returns from an enumeration
+///    passable to `list_directory` as it is (for the flat-id kinds, the provider strips the
+///    `gdrive://{id}` prefix), so the recursion connects. It costs one round trip per folder, but
+///    results are displayed incrementally and cancellation works at the folder boundary.
 ///
-/// 能力:
-/// - **基底**: [`VirtualPath::is_cloud`] が真のもの。疑似ルート（`onedrive-root://` 等）は
-///   `Physical` なのでここには来ない（サービスをまたぐ合成ビューであり、走査の起点にならない）。
-/// - **クエリ条件**: 全種別を[`supports`](SearchBackendProvider::supports)で引き受ける。
-///   内容検索が使えるかどうかは基底 FS に尋ねないと分からず、その解決には認証が要る——
-///   `supports` で認証状態を見てはならない以上、ここでは決められない。使えないと分かった
-///   時点（`create` の中）で、条件を黙って落とさずに [`AppError::SearchUnsupported`] を返す。
+/// Capability:
+/// - **Base**: one for which [`VirtualPath::is_cloud`] is true. A pseudo root
+///   (`onedrive-root://` etc.) is `Physical` and never comes here (it is a synthetic view across
+///   services and cannot be the origin of a walk).
+/// - **Query conditions**: all kinds are accepted by [`supports`](SearchBackendProvider::supports).
+///   Whether a content search can be used cannot be known without asking the base file system, and
+///   resolving that needs authentication — since `supports` must not look at the authentication
+///   state, it cannot be decided here. At the point it is found unusable (inside `create`), it
+///   returns [`AppError::SearchUnsupported`] instead of silently dropping the condition.
 pub struct CloudSearchBackend {
-    /// 基底 `VirtualPath` を、認証済みのクラウド FS へ解決する入口。
+    /// The entry that resolves the base `VirtualPath` to an authenticated cloud file system.
     resolver: Arc<dyn LocationFileSystemResolver>,
     tags: Arc<dyn TagStoreSource>,
 }
@@ -1678,24 +1819,27 @@ impl SearchBackendProvider for CloudSearchBackend {
                 .into(),
             ));
         }
-        // 複数起点（`in:`）はクラウド基底では引き受けない（#1400）。クラウド基底には
-        // ローカル FS のような単一 `Path` の親子関係が無く、`local_search_roots` の前置き
-        // 組み立てが使えない。
+        // Multiple origins (`in:`) are not accepted by a cloud base (#1400). A cloud base has no
+        // parent-child relationship of a single `Path` like the local file system, so the prefix
+        // construction of `local_search_roots` cannot be used.
         if !query.roots.is_empty() {
             return Err(AppError::SearchUnsupported(ErrorDetail::key(
                 "search-unsupported-in-location",
             )));
         }
-        // 未ログイン・未設定ならここで、そのフォルダーへ直接ナビゲートしたときと同じ
-        // エラーが返る（認証誘導の見え方を既存経路に合わせる）。
+        // If not signed in or not configured, the same error as when navigating directly to that
+        // folder is returned here (the authentication guidance looks the same as on the existing
+        // route).
         let base_fs = self.resolver.resolve_location(base)?;
-        // 検索の起点は FS 境界の表記（URL 系は URL、フラット id 系は裸 id）。走査でも
-        // サーバーサイド検索でも、基底 FS が読める形はこの 1 つ。ここを正規 URL にすると
-        // 実在しない id を引くことになり、型は通るのに結果が静かに 0 件になる。
+        // The origin of the search is the notation of the FS boundary (a URL for the URL kinds, a
+        // bare id for the flat-id kinds). For both the walk and the server-side search, this is
+        // the one form the base file system can read. Making it a canonical URL would look up a
+        // nonexistent id, and the types would pass while the results silently became 0 items.
         let base_path = base.to_fs_path();
-        // 除外（`exclude:`、#1400）があるときはサーバーサイド検索を使わない——サーバーが
-        // 返す行は祖先フォルダーを持たず、除外した祖先の配下かどうかを確かめられない
-        // （`ItemFilter::excluded_with_ancestors` は `relative_dir` を要る）。
+        // When there is an exclusion (`exclude:`, #1400), the server-side search is not used — the
+        // rows the server returns have no ancestor folders, and whether they are under an excluded
+        // ancestor cannot be confirmed (`ItemFilter::excluded_with_ancestors` needs
+        // `relative_dir`).
         let has_exclude = !query.exclude.is_empty();
         let server_capable = !has_exclude
             && base_fs
@@ -1708,17 +1852,19 @@ impl SearchBackendProvider for CloudSearchBackend {
                     .with_tag_store(self.tags.tag_store()),
             ));
         }
-        // 除外と内容検索の併用は走査でも引き受けられない——内容検索は本来サーバーサイド
-        // 検索の経路でしか成立せず（下の `content` チェック）、除外がその経路を塞いだ以上
-        // 理由を取り違えないよう、こちらを先に判定する。
+        // The combination of exclusion and content search cannot be accepted by a walk either —
+        // a content search holds only on the server-side search route (the `content` check below),
+        // and since the exclusion blocked that route, this is judged first so that the reason is
+        // not mixed up.
         if has_exclude && !query.content.is_empty() {
             return Err(AppError::SearchUnsupported(ErrorDetail::key(
                 "search-unsupported-cloud-exclude-content",
             )));
         }
-        // 走査へ落ちるなら内容検索は引き受けられない。再帰走査での内容照合は「名前・種類・
-        // 更新日時の条件を通った全ファイルを 1 件ずつダウンロードする」ことを意味し、条件
-        // 次第でサブツリー全体の転送になる。黙って条件を落とさず、使えないと伝える。
+        // If it falls back to a walk, the content search cannot be accepted. A content check in a
+        // recursive walk means "downloading, one by one, every file that passed the conditions of
+        // name, type and modified time", which depending on the conditions becomes a transfer of
+        // the whole subtree. The condition is not dropped silently; it is reported as unusable.
         if !query.content.is_empty() {
             return Err(AppError::SearchUnsupported(ErrorDetail::key(
                 "search-unsupported-cloud-content",
@@ -1731,31 +1877,37 @@ impl SearchBackendProvider for CloudSearchBackend {
     }
 }
 
-/// 接続型（SFTP / FTP・FTPS / WebDAV / S3 / Seafile / MEGA / WPD）フォルダーを基底とする検索バックエンド
-/// （#1388）。
+/// The search backend whose base is a connection file system (SFTP / FTP·FTPS / WebDAV / S3 /
+/// Seafile / MEGA / WPD) folder (#1388).
 ///
-/// **再帰走査だけ**で集める（[`SearchFileSystem::new`]）。接続型 FS はサーバーサイド検索 API を
-/// 持たない（`as_searchable` が無い）ので、選択肢が走査一択になる。起点は基底 FS の境界表記
-/// （`to_fs_path()`＝FS へ渡す境界パス。名前のパスとは限らない——MEGA はハンドルの連鎖）で、子は列挙が返した `FileItem.path` をそのまま辿る。
+/// It collects with **the recursive walk only** ([`SearchFileSystem::new`]). A connection file
+/// system has no server-side search API (no `as_searchable`), so the walk is the only choice. The
+/// origin is the boundary notation of the base file system (`to_fs_path()` = the boundary path
+/// passed to the file system. It is not necessarily a path of names — MEGA is a chain of handles),
+/// and the children follow the `FileItem.path` returned by the enumeration as it is.
 ///
-/// 能力:
-/// - **基底**: [`VirtualPath::is_cloud`] ではなく [`VirtualPath::is_connection`] が真のもの。
-///   クエリ条件は見ない（接続の可否は `create` の中の解決で分かる）。
-/// - **`content:` を引き受ける。** クラウドと違い代替の全文検索が無く、断ると手段が無い。
-///   候補は 1 件ずつ読むことになるが、既知サイズが 8MiB 上限を超えるものは開かず、未知サイズでも
-///   `open_read_bounded` で打ち切る（走査バックエンド共通の挙動のまま）。**費用はクラウドで
-///   断っている理由と同じ形で残る**——名前・種類で絞らずに `content:` だけを指定すると、上限以下の
-///   全ファイルを転送する。従量課金の S3 では GET のリクエストと転送量がそのまま課金になる。
-///   それでも引き受けるのは、断っても利用者に別の手段が無く、絞り込みで費用を下げられるため。
-/// - **配下で接続を失ったら打ち切る。** [`SearchFileSystem::walk`] の列挙と内容照合の読み取りが、
-///   `is_connection_lost` のエラーをエラーとして返す（読めないフォルダー・ファイルを飛ばすのは
-///   権限不足などフォルダー／ファイル固有の失敗だけ）。
-/// - **`in:`（複数起点）は断る。** ローカルの親子関係を前提にした `local_search_roots` が使えない
-///   （クラウド基底と同じ理由）。
-/// - **追従（#2250）は自然に外れる。** 接続型 FS は監視を持たないので、`as_live_search` 側で
-///   購読できず、ライブ更新は起きない。
+/// Capability:
+/// - **Base**: one for which [`VirtualPath::is_connection`], not [`VirtualPath::is_cloud`], is
+///   true. The query conditions are not looked at (whether the connection works is known by the
+///   resolution inside `create`).
+/// - **It accepts `content:`.** Unlike the clouds there is no alternative full-text search, and
+///   refusing leaves no means. The candidates are read one by one, but a file whose known size
+///   exceeds the 8MiB limit is not opened, and an unknown size is cut off with
+///   `open_read_bounded` too (the behavior stays common to the walk backends). **The cost remains
+///   in the same shape as the reason for refusing on the clouds** — specifying `content:` alone
+///   without narrowing by name or type transfers every file up to the limit. On pay-per-use S3,
+///   GET requests and the transfer volume are billed as they are. It is still accepted because
+///   refusing leaves the user no other means, and the cost can be reduced by narrowing down.
+/// - **If the connection is lost below, cut off.** The enumeration of [`SearchFileSystem::walk`]
+///   and the reads of the content check return the `is_connection_lost` error as an error (only
+///   failures specific to a folder / file, such as insufficient permission, skip an unreadable
+///   folder or file).
+/// - **`in:` (multiple origins) is refused.** `local_search_roots`, which presupposes the local
+///   parent-child relationship, cannot be used (the same reason as the cloud base).
+/// - **Following (#2250) naturally drops out.** A connection file system has no watch, so it
+///   cannot be subscribed on the `as_live_search` side and no live update happens.
 pub struct ConnectionSearchBackend {
-    /// 基底 `VirtualPath` を、接続型 FS へ解決する入口。
+    /// The entry that resolves the base `VirtualPath` to a connection file system.
     resolver: Arc<dyn LocationFileSystemResolver>,
     tags: Arc<dyn TagStoreSource>,
 }
@@ -1801,25 +1953,28 @@ impl SearchBackendProvider for ConnectionSearchBackend {
     }
 }
 
-/// ごみ箱（シェル名前空間）を基底とする検索バックエンド（#1586）。
+/// The search backend whose base is the Recycle Bin (the shell namespace) (#1586).
 ///
-/// ごみ箱は `VirtualPath::Shell` なので、[`RecursiveWalkSearchBackend`]（絶対ローカル基底）
-/// にも [`CloudSearchBackend`]（クラウド基底）にも当たらず、**検索そのものが
-/// [`AppError::SearchUnsupported`] で終わっていた**——「検索結果に復元の導線が出ない」の前に
-/// 「検索結果が出ない」だったのが #1586 の実態。
+/// The Recycle Bin is a `VirtualPath::Shell`, so it matches neither
+/// [`RecursiveWalkSearchBackend`] (absolute local base) nor [`CloudSearchBackend`] (cloud base),
+/// and **the search itself ended with [`AppError::SearchUnsupported`]** — the reality of #1586
+/// was "no search results appear", before "no route to restore appears in the search results".
 ///
-/// 集め方は基底 FS（`ShellFileSystem`）の
-/// [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) に任せる
-/// （＝ごみ箱を 1 段だけ列挙する）。再帰走査（[`SearchStrategy::Walk`]）に落とさないのは、
-/// 復元できる単位がごみ箱直下の項目だけだから——理由の詳細は
-/// `ShellFileSystem` の `SearchableFileSystem` 実装のコメントを参照。
+/// The collection is left to the
+/// [`SearchableFileSystem`](crate::domain::file_system::SearchableFileSystem) of the base file
+/// system (`ShellFileSystem`) (= the Recycle Bin is enumerated only one level). It does not fall
+/// back to the recursive walk ([`SearchStrategy::Walk`]) because the only unit that can be
+/// restored is an item directly under the Recycle Bin — for the details see the comment of the
+/// `SearchableFileSystem` implementation of `ShellFileSystem`.
 ///
-/// **能力の宣言は基底 FS だけが持つ。** どの条件を引き受けられるかをここに書き写すと、
-/// FS 側の宣言と二重管理になってドリフトする（`SearchableFileSystem` のドキュメント参照）。
-/// このバックエンドは `supports_search` の答えにのみ従い、偽なら**再帰走査へは落とさず**
-/// 理由を返す——ごみ箱では走査という代替手段が無いため。
+/// **Only the base file system holds the declaration of capability.** Copying here which
+/// conditions it can accept would double-manage it with the declaration on the file system side
+/// and drift (see the documentation of `SearchableFileSystem`). This backend follows only the
+/// answer of `supports_search`, and if false it returns the reason **without falling back to the
+/// recursive walk** — because the Recycle Bin has no alternative means such as a walk.
 pub struct RecycleBinSearchBackend {
-    /// 基底 `VirtualPath` を、それを読める FS（`ShellFileSystem`）へ解決する入口。
+    /// The entry that resolves the base `VirtualPath` to a file system that can read it
+    /// (`ShellFileSystem`).
     resolver: Arc<dyn LocationFileSystemResolver>,
     tags: Arc<dyn TagStoreSource>,
 }
@@ -1833,30 +1988,35 @@ impl RecycleBinSearchBackend {
     }
 }
 
-/// 基底が**シェル名前空間としてのごみ箱そのもの**か。[`VirtualPath::is_recycle_bin`] とは
-/// 2 点で違い、どちらの違いにも理由がある。
+/// Whether the base is **the Recycle Bin itself as a shell namespace**. It differs from
+/// [`VirtualPath::is_recycle_bin`] in 2 points, and both differences have a reason.
 ///
-/// - **`Search` を透過しない。** あちらは「ごみ箱の**文脈**にいるか」を答える述語で、
-///   `search://` の基点まで透過する（#1586 の導線判定はそちらを使う）。ここで欲しいのは
-///   **パスの形**——[`create`](RecycleBinSearchBackend::create) が `to_fs_path()` を
-///   `SHCreateItemFromParsingName` へ渡す解析名として使うため、透過する側を使うと
-///   入れ子の `search://search://shell://…`（手打ちでのみ到達）を引き受けてしまい、
-///   基底の解決に失敗して「この場所では検索できません」のトーストではなく
-///   [`AppError::InvalidPath`] のモーダルが出る。
-/// - **配下を受けない。** ごみ箱の中の削除済みフォルダーを基点にすると、列挙されるのはその
-///   フォルダーの中身になるが、`undelete` verb を持つのはごみ箱直下のエントリだけなので
-///   個別には戻せない＝**再帰を止めて防いだ「押せるのに実らない」を、基点を下げる経路から
-///   作ってしまう**（PR#1603 のレビュー指摘）。`::{645FF040-…}\<名前>` という形は現状
-///   シェルが解決せず生成もされないので到達しないが（#1604 の実測）、形の側でも閉じておく。
-///   判定は基底 FS の `supports_search` と同じ [`is_recycle_bin_root_parsing_name`] に集約する。
+/// - **It does not see through `Search`.** That one is a predicate that answers "are we in the
+///   **context** of the Recycle Bin", and it sees through to the origin of `search://` (the route
+///   judgment of #1586 uses that). What is wanted here is **the shape of the path** — because
+///   [`create`](RecycleBinSearchBackend::create) uses `to_fs_path()` as the parsing name passed to
+///   `SHCreateItemFromParsingName`, using the see-through side would accept a nested
+///   `search://search://shell://…` (reachable only by typing it by hand), the resolution of the
+///   base would fail, and an [`AppError::InvalidPath`] modal would appear instead of the toast
+///   "Cannot search from this location".
+/// - **It does not accept anything below.** If a deleted folder inside the Recycle Bin were the
+///   origin, what is enumerated would be the contents of that folder, but only the entries
+///   directly under the Recycle Bin have the `undelete` verb and so cannot be restored
+///   individually = **it would create, by the route of lowering the origin, the "can be pressed
+///   but bears no fruit" that stopping the recursion prevented** (a review finding on PR#1603).
+///   A form like `::{645FF040-…}\<name>` is currently not resolved by the shell and is not even
+///   generated, so it is unreachable (measured in #1604), but it is closed on the side of the
+///   form too. The judgment is centralized in [`is_recycle_bin_root_parsing_name`], the same as
+///   `supports_search` of the base file system.
 fn is_recycle_bin_shell_base(base: &VirtualPath) -> bool {
     matches!(base, VirtualPath::Shell(s) if is_recycle_bin_root_parsing_name(s))
 }
 
 impl SearchBackendProvider for RecycleBinSearchBackend {
-    /// 基底がごみ箱そのもの（ルート）なら引き受ける。配下は受けない（理由は
-    /// `is_recycle_bin_shell_base`）。**クエリ条件はここで見ない**——
-    /// 可否は基底 FS の能力宣言が決めるので、条件で外すと同じ判断が 2 箇所に載る。
+    /// Accepts it if the base is the Recycle Bin itself (the root). Nothing below is accepted (for
+    /// the reason see `is_recycle_bin_shell_base`). **The query conditions are not looked at
+    /// here** — whether it works is decided by the capability declaration of the base file system,
+    /// so excluding by conditions would put the same judgment in 2 places.
     fn supports(&self, base: &VirtualPath, _query: &SearchQuery) -> bool {
         is_recycle_bin_shell_base(base)
     }
@@ -1875,24 +2035,26 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
                 .into(),
             ));
         }
-        // 複数起点（`in:`）はごみ箱では引き受けない（#1400）——ごみ箱はシェル越しの 1 段
-        // 列挙で、`local_search_roots` が前提とするローカル FS の親子関係を持たない。
+        // Multiple origins (`in:`) are not accepted by the Recycle Bin (#1400) — the Recycle Bin is
+        // a one-level enumeration through the shell and does not have the local file system
+        // parent-child relationship that `local_search_roots` presupposes.
         if !query.roots.is_empty() {
             return Err(AppError::SearchUnsupported(ErrorDetail::key(
                 "search-unsupported-in-location",
             )));
         }
         let base_fs = self.resolver.resolve_location(base)?;
-        // シェルの解析名（`::{645FF040-…}`）。ごみ箱は URL 化せずこの形のまま
-        // `SHCreateItemFromParsingName` へ渡る。
+        // The shell parsing name (`::{645FF040-…}`). The Recycle Bin is not turned into a URL and
+        // is passed in this form as it is to `SHCreateItemFromParsingName`.
         let base_path = base.to_fs_path();
         let capable = base_fs
             .as_searchable()
             .is_some_and(|s| s.supports_search(&base_path, query));
         if !capable {
-            // 引き受けられない条件（content / empty:folders）。黙って落とすと、条件を
-            // 満たすと確認できない項目が `SearchMatcher` に落とされ**静かに 0 件**になる。
-            // （`after:` は #1571 で列挙が更新日時を載せるようになり、引き受ける側へ移った）
+            // A condition that cannot be accepted (content / empty:folders). If dropped silently,
+            // items that cannot be confirmed to satisfy the condition are dropped by
+            // `SearchMatcher` and it becomes **silently 0 items**. (`after:` moved to the accepted
+            // side in #1571 when the enumeration started to carry the modified time)
             return Err(AppError::SearchUnsupported(ErrorDetail::key(
                 "search-unsupported-recycle-condition",
             )));
@@ -1904,15 +2066,16 @@ impl SearchBackendProvider for RecycleBinSearchBackend {
     }
 }
 
-/// 検索バックエンドの登録済みレジストリを構築する（先頭一致で評価）。
+/// Builds the registered registry of search backends (evaluated by first match).
 ///
-/// 新バックエンドの追加はこのベクタへ 1 行足すだけで完結する（Everything はこれで入った,
-/// #651）。より特殊なバックエンドを前に、汎用のフォールバック（現状は
-/// [`RecursiveWalkSearchBackend`]）を末尾に置く。
-/// `tags` はタグ絞り込み（`tag:`, #1319）の照合先を**その都度**引く口。値ではなく引き口を
-/// 渡すのは、付与表がアプリの起動途中で差し込まれる（`set_tag_manager`）ため——ここで値を
-/// 固めると、レジストリを組んだ時点の `None` が焼き付く。
-/// `everything` は外部索引（Everything, #651）を使うかどうかの共有スイッチ。
+/// Adding a new backend is completed by adding one line to this vector (Everything came in this
+/// way, #651). Put the more specialized backends first and the generic fallback (currently
+/// [`RecursiveWalkSearchBackend`]) at the end.
+/// `tags` is the handle that looks up the place to check the tag filter (`tag:`, #1319) **each
+/// time**. A handle rather than a value is passed because the assignment table is plugged in
+/// midway through the app's startup (`set_tag_manager`) — fixing the value here would burn in the
+/// `None` of the moment the registry was built.
+/// `everything` is the shared switch for whether to use the external index (Everything, #651).
 pub fn build_search_backends(
     local_fs: Arc<dyn FileSystem>,
     base_resolver: Arc<dyn LocationFileSystemResolver>,
@@ -1940,8 +2103,8 @@ pub fn build_search_backends(
 mod tests {
     use super::*;
 
-    /// タグ機能を配線しない検索（既存テストの前提）。`tag:` を含まないクエリでは
-    /// 挙動に影響しない。
+    /// A search with the tag feature not wired (the premise of the existing tests). It does not
+    /// affect behavior for a query without `tag:`.
     struct NoTags;
     impl TagStoreSource for NoTags {
         fn tag_store(&self) -> Option<Arc<dyn TagStore>> {
@@ -1956,7 +2119,7 @@ mod tests {
     use crate::tests::mocks::file_system_mock::{CallLog, MockFileSystem};
     use std::fs;
 
-    /// 取得コピーのゾーンは基底 FS の答えに従う（#2896）。
+    /// The zone of a fetched copy follows the answer of the base file system (#2896).
     #[test]
     fn fetched_copy_zone_delegates_to_the_base_fs() {
         use crate::domain::zone_identifier::ZoneId;
@@ -1978,7 +2141,7 @@ mod tests {
         );
     }
 
-    /// 名前の部分一致だけで検索する FS。
+    /// A file system that searches by partial name match only.
     fn make_search_fs(base: &Path, term: &str) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
@@ -1987,7 +2150,8 @@ mod tests {
         )
     }
 
-    /// Omnibar のトークン文法（`report type:image`）で条件を組み立てた FS（#650）。
+    /// A file system whose conditions are built with the Omnibar token grammar
+    /// (`report type:image`) (#650).
     fn make_filtered_fs(base: &Path, omnibar_text: &str) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
@@ -1996,18 +2160,18 @@ mod tests {
         )
     }
 
-    /// [`make_filtered_fs`] に加え、`in:` トークンを [`local_search_roots`] で解決して
-    /// 走査対象へ反映する（#1400）。バックエンドの `create` を経由しない直接構築
-    /// （[`SearchFileSystem::new`]）は既定で `roots` が `base` 自身の 1 要素のままなので、
-    /// `in:` の効果を見るテストはこちらを使う。
+    /// In addition to [`make_filtered_fs`], resolves the `in:` token with [`local_search_roots`]
+    /// and reflects it in the walk targets (#1400). A direct construction that does not go through
+    /// the backend's `create` ([`SearchFileSystem::new`]) leaves `roots` by default as the one
+    /// element `base` itself, so tests that look at the effect of `in:` use this.
     fn make_multi_root_fs(base: &Path, omnibar_text: &str) -> SearchFileSystem {
         let base_vp = VirtualPath::Physical(base.to_path_buf());
         let query = SearchQuery::parse_omnibar_text(omnibar_text);
-        let roots = local_search_roots(&base_vp, &query).expect("ローカル起点は解決できるはず");
+        let roots = local_search_roots(&base_vp, &query).expect("local origins should resolve");
         SearchFileSystem::new(Arc::new(LocalFileSystem::new()), base_vp, query).with_roots(roots)
     }
 
-    /// `base` 配下の項目名を昇順で集める。
+    /// Collects the item names under `base` in ascending order.
     fn found_names(search_fs: &SearchFileSystem) -> Vec<String> {
         let mut names: Vec<String> = collect_directory(search_fs, &search_url())
             .unwrap()
@@ -2018,23 +2182,24 @@ mod tests {
         names
     }
 
-    /// 検索ロケーション自身を表すパス（list_directory 等に渡す形）
+    /// The path that represents the search location itself (the form passed to list_directory etc.)
     fn search_url() -> PathBuf {
         PathBuf::from("search://file:///C:/ignored?q=x")
     }
 
-    /// Google Drive のマイドライブを基点に見立てた `VirtualPath`。`to_fs_path()` は裸の id
-    /// （`root`）で、[`VirtualPath::is_cloud`] が真＝「場所」列の区切りは `/` になる。
+    /// A `VirtualPath` imagining My Drive of Google Drive as the origin. `to_fs_path()` is a bare
+    /// id (`root`), and [`VirtualPath::is_cloud`] is true = the separator of the "Location" column
+    /// becomes `/`.
     fn gdrive_root() -> VirtualPath {
         VirtualPath::GoogleDrive {
             segments: vec![("root".to_string(), "Google Drive".to_string())],
         }
     }
 
-    // ===== タグ絞り込み（`tag:`, #1319）=====
+    // ===== Tag filter (`tag:`, #1319) =====
 
-    /// `base` 配下に `names` を作り、`tagged` の各 `(ファイル名, タグ名列)` にタグを付けた
-    /// 付与表を返す。
+    /// Creates `names` under `base` and returns the assignment table where each
+    /// `(file name, list of tag names)` of `tagged` has its tags attached.
     fn tagged_store(base: &Path, tagged: &[(&str, &[&str])]) -> Arc<dyn TagStore> {
         use crate::application::tag_manager::TagManager;
         use crate::domain::tag::{TagColor, TagStore};
@@ -2069,7 +2234,7 @@ mod tests {
         .with_tag_store(store)
     }
 
-    /// カンマ区切りは OR、トークンの繰り返しは AND。
+    /// A comma-separated list is OR, a repeated token is AND.
     #[test]
     fn a_tag_condition_filters_by_and_of_ors() {
         let temp = tempfile::tempdir().unwrap();
@@ -2087,24 +2252,25 @@ mod tests {
             ],
         );
 
-        // 「作業中 か あとで読む」かつ「重要」→ a.txt と b.txt。
+        // "`作業中` or `あとで読む`" and "`重要`" → a.txt and b.txt.
         let fs_and =
             make_tag_filtered_fs(base, "tag:作業中,あとで読む tag:重要", Some(store.clone()));
         assert_eq!(found_names(&fs_and), vec!["a.txt", "b.txt"]);
 
-        // 単独の群は OR だけ。
+        // A single group is OR only.
         let fs_or = make_tag_filtered_fs(base, "tag:作業中,あとで読む", Some(store.clone()));
         assert_eq!(found_names(&fs_or), vec!["a.txt", "b.txt", "c.txt"]);
 
-        // 他の条件（名前）とも AND で重なる。
+        // It also combines by AND with other conditions (the name).
         let fs_mixed = make_tag_filtered_fs(base, "a tag:重要", Some(store));
         assert_eq!(found_names(&fs_mixed), vec!["a.txt"]);
     }
 
-    /// 自動付与ルール（#1455）で付いたタグも `tag:` で絞り込める。
+    /// A tag attached by an auto-assign rule (#1455) can also be filtered with `tag:`.
     ///
-    /// 一覧のバッジと**同じ口**（`tags_for_item`）を通すことがここの要件で、通さないと
-    /// 「バッジは出ているのに `tag:` で絞ると消える」という食い違いになる。
+    /// Going through **the same entry** as the badges of the list (`tags_for_item`) is the
+    /// requirement here; without it, the mismatch "the badge is shown but it disappears when
+    /// filtering with `tag:`" happens.
     #[test]
     fn a_tag_condition_matches_a_rule_granted_tag() {
         use crate::application::tag_manager::TagManager;
@@ -2118,7 +2284,8 @@ mod tests {
         }
         let store = TagManager::new();
         let red = store.create("要整理", TagColor::Red).id;
-        // `c.bak` だけは手でも付けておく。手動とルールが同じ口へ合流することを見る。
+        // Attach it by hand to `c.bak` only. This checks that manual assignment and the rule merge
+        // into the same entry.
         let manual = VirtualPath::Physical(base.join("c.bak")).to_canonical_url();
         crate::domain::tag::TagStore::assign(&store, &manual, &red);
         store.set_rules(vec![TagRule::new(red, "*.bak", "", true)]);
@@ -2127,8 +2294,9 @@ mod tests {
         assert_eq!(found_names(&fs), vec!["a.bak", "c.bak"]);
     }
 
-    /// 無効なルールは `tag:` にも効かない。表示と検索で有効/無効の解釈が割れると、
-    /// 一覧に出ていないものが検索でだけ引ける。
+    /// A disabled rule does not take effect on `tag:` either. If the interpretation of
+    /// enabled/disabled split between display and search, something not shown in the list could be
+    /// found only by search.
     #[test]
     fn a_disabled_rule_does_not_match_a_tag_condition() {
         use crate::application::tag_manager::TagManager;
@@ -2146,15 +2314,17 @@ mod tests {
         assert!(found_names(&fs).is_empty());
     }
 
-    /// **フラット ID のクラウドで、検索基点より深い「場所」の限定が効く**（#1947）。
+    /// **On a flat-ID cloud, a "location" limit deeper than the search origin takes effect**
+    /// (#1947).
     ///
-    /// ルールの限定が `Google Drive/報告` で、検索の基点はその**上**（マイドライブ）。
-    /// 走査が降りた道を運ばない実装では、証人が基点（`gdrive://root:Google%20Drive`）に
-    /// なって限定の配下に入らず、`報告` の中にある項目まで 1 件残らず落ちる。
+    /// The rule's limit is `Google Drive/報告`, and the search origin is **above** it (My Drive).
+    /// In an implementation where the walk does not carry the route taken down, the witness would
+    /// be the origin (`gdrive://root:Google%20Drive`), would not fall under the limit, and every
+    /// item inside `報告` would be dropped without exception.
     ///
-    /// 経路は **producer（`walk` の所在）→ `TagCondition`** で固定する。手組みの所在を
-    /// `TagRuleSet` へ直接渡す形では、列挙が所在を載せ忘れていても通ってしまう
-    /// （PR #1945 で実際に取りこぼした）。
+    /// The route is pinned as **producer (the location of `walk`) → `TagCondition`**. In a form
+    /// that passes a hand-built location directly to `TagRuleSet`, it would pass even if the
+    /// enumeration forgot to put the location (actually missed in PR #1945).
     #[test]
     fn a_location_scoped_rule_matches_below_a_shallower_search_base() {
         use crate::application::tag_manager::TagManager;
@@ -2162,7 +2332,8 @@ mod tests {
         use crate::domain::tag::TagColor;
 
         let mock = Arc::new(MockFileSystem::new(vec![]));
-        // 基点（マイドライブ）の FS 境界表記は裸の id。子は列挙が返す `gdrive://{id}`。
+        // The FS boundary notation of the origin (My Drive) is a bare id. The children are the
+        // `gdrive://{id}` that the enumeration returns.
         mock.set_directory_listing(
             PathBuf::from("root"),
             vec![
@@ -2177,10 +2348,11 @@ mod tests {
 
         let store = TagManager::new();
         let id = store.create("重要", TagColor::Red).id;
-        // 限定は基点より 1 段深い。利用者が「場所」欄へ貼るのと同じ正規 URL の形。
+        // The limit is one level deeper than the origin. The same canonical URL form that a user
+        // would paste into the "Location" field.
         let under = gdrive_root()
             .google_drive_child("fld123", "報告")
-            .expect("Google Drive の子")
+            .expect("a child of Google Drive")
             .to_canonical_url();
         store.set_rules(vec![TagRule::new(id, "", &under, true)]);
 
@@ -2191,15 +2363,16 @@ mod tests {
         )
         .with_tag_store(Some(Arc::new(store)));
 
-        // 限定は「自身を含む配下」なので `報告` フォルダー自身も一致する。基点直下でも
-        // 限定の外にある `圏外.txt` は入らない。
+        // The limit is "itself and what is below", so the `報告` folder itself matches too. Even
+        // directly under the origin, `圏外.txt`, which is outside the limit, does not get in.
         assert_eq!(found_names(&fs), vec!["報告", "資料.txt"]);
     }
 
-    /// 所在を運べても**限定の外へは広げない**（#1947）。
+    /// Even when the location can be carried, it **does not widen beyond the limit** (#1947).
     ///
-    /// 前のテストと対で、基点で代表していた頃の「基点が限定の配下なら全件一致」という
-    /// 粗い判定へ戻っていないことを見る。限定と兄弟のフォルダーは一致してはならない。
+    /// A pair with the previous test, it checks that the coarse judgment from the days when the
+    /// origin stood in as the representative — "if the origin is under the limit, everything
+    /// matches" — has not come back. A folder that is a sibling of the limit must not match.
     #[test]
     fn a_location_scoped_rule_still_excludes_a_sibling_folder() {
         use crate::application::tag_manager::TagManager;
@@ -2227,7 +2400,7 @@ mod tests {
         let id = store.create("重要", TagColor::Red).id;
         let under = gdrive_root()
             .google_drive_child("fld123", "報告")
-            .expect("Google Drive の子")
+            .expect("a child of Google Drive")
             .to_canonical_url();
         store.set_rules(vec![TagRule::new(id, "", &under, true)]);
 
@@ -2238,15 +2411,17 @@ mod tests {
         )
         .with_tag_store(Some(Arc::new(store)));
 
-        // 兄弟（`下書き` とその中身）は 1 件も入らない。
+        // Not one of the sibling (`下書き` and its contents) gets in.
         assert_eq!(found_names(&fs), vec!["報告", "資料.txt"]);
     }
 
-    /// 基点**直下**の項目にも限定が効く（所在が `None` の段, #1947）。
+    /// The limit also takes effect on an item **directly under** the origin (the level where the
+    /// location is `None`, #1947).
     ///
-    /// `relative_dir` が `None` なのは「所在＝起点そのもの」の契約なので、そこでは基点から
-    /// 項目の正規 URL を組む。基点で代表していた頃はここも基点の URL に落ちていて、
-    /// 限定が基点と同じときにだけ偶然一致していた。
+    /// `relative_dir` being `None` is the contract "location = the origin itself", so there the
+    /// canonical URL of the item is built from the origin. In the days when the origin stood in as
+    /// the representative, this also fell to the URL of the origin, and it matched by accident only
+    /// when the limit was the same as the origin.
     #[test]
     fn a_location_scoped_rule_matches_an_item_directly_under_the_base() {
         use crate::application::tag_manager::TagManager;
@@ -2261,7 +2436,7 @@ mod tests {
 
         let store = TagManager::new();
         let id = store.create("重要", TagColor::Red).id;
-        // 限定は基点そのもの。
+        // The limit is the origin itself.
         let under = gdrive_root().to_canonical_url();
         store.set_rules(vec![TagRule::new(id, "", &under, true)]);
 
@@ -2275,22 +2450,25 @@ mod tests {
         assert_eq!(found_names(&fs), vec!["直下.txt"]);
     }
 
-    /// 所在ロケーションを導けない基底では、**基点で代表する側へ倒れる**（#1947）。
+    /// For a base whose location cannot be derived, it **falls to the side where the origin stands
+    /// in as the representative** (#1947).
     ///
-    /// **これは到達性ではなく契約のテスト。** いま `walk` に来る基底はすべて導出を持つ
-    /// （`RecursiveWalkSearchBackend` は絶対 `Physical` 限定、`CloudSearchBackend` は
-    /// `is_cloud` 限定。ごみ箱は `RecycleBinSearchBackend` がサーバーサイド検索だけで
-    /// 引き受け、走査へ落とさない）ので、この構成は実行時には組まれない——ここでは
-    /// `SearchFileSystem::new` を直に呼んで作っている。
+    /// **This is a test of the contract, not of reachability.** Every base that reaches `walk` now
+    /// has the derivation (`RecursiveWalkSearchBackend` is limited to absolute `Physical`,
+    /// `CloudSearchBackend` to `is_cloud`. The Recycle Bin is taken over by
+    /// `RecycleBinSearchBackend` with the server-side search only and does not fall back to a
+    /// walk), so this configuration is not built at runtime — here it is built by calling
+    /// `SearchFileSystem::new` directly.
     ///
-    /// それでも縛るのは、**導出を持たない基底が将来 `walk` へ来たときに嘘の所在を作らない**
-    /// ことが `scope_witness` の 3 分岐の前提だから。`walk` が `Some(&self.base)` へ倒すと
-    /// 「基点直下」と言うことになり、深い項目が限定の内側だと誤って言う（過剰付与）。
+    /// It is pinned anyway because **not making a false location when a base without the
+    /// derivation reaches `walk` in the future** is the premise of the 3 branches of
+    /// `scope_witness`. If `walk` fell to `Some(&self.base)` it would say "directly under the
+    /// origin" and wrongly say that a deep item is inside the limit (over-assignment).
     #[test]
     fn a_base_without_a_derivable_location_carries_no_canonical_location() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
         let base = VirtualPath::from_string(r"shell:::{645FF040-5081-101B-9F08-00AA002F954E}");
-        assert!(base.is_shell(), "ごみ箱はシェル名前空間");
+        assert!(base.is_shell(), "the Recycle Bin is a shell namespace");
         mock.set_directory_listing(
             base.to_fs_path(),
             vec![cloud_item("sub", r"C:\$Recycle.Bin\sub", true)],
@@ -2303,22 +2481,31 @@ mod tests {
         let fs = SearchFileSystem::new(mock, base, SearchQuery::new("報告"));
         let hits = collect_directory(&fs, &search_url()).unwrap();
         assert_eq!(hits.len(), 1);
-        let location = hits[0].relative_dir.as_ref().expect("所在は載る");
-        assert_eq!(location.display(), "sub", "「場所」列は今までどおり出る");
+        let location = hits[0]
+            .relative_dir
+            .as_ref()
+            .expect("the location is attached");
+        assert_eq!(
+            location.display(),
+            "sub",
+            "the \"Location\" column appears as before"
+        );
         assert!(
             location.location().is_none(),
-            "導けない場所ではロケーションを作らない"
+            "no location is made where it cannot be derived"
         );
     }
 
-    /// **`tag:` の照合キーが、通常閲覧で付けたキーと一致する**（#1774）。
+    /// **The matching key of `tag:` equals the key attached during ordinary browsing** (#1774).
     ///
-    /// 行が持つ `path` は基底 FS の境界パス（`/home/alice/a.txt`）で、それを `from_string`
-    /// するだけだと `file:///%2Fhome%2Falice%2Fa.txt` に化ける。付与表が持つのは閲覧中に
-    /// 付けたキー（`sftp://…`）なので、化けると**一致するものが 1 件も無くなる**。
+    /// The `path` of a row is a boundary path of the base file system (`/home/alice/a.txt`), and
+    /// merely passing it to `from_string` turns it into `file:///%2Fhome%2Falice%2Fa.txt`. The
+    /// assignment table holds the key attached during browsing (`sftp://…`), so once garbled,
+    /// **nothing matches at all**.
     ///
-    /// 一覧のバッジと同じ関数（`item_identity_key`）を通すことが要件なので、期待値も
-    /// バッジ側と同じ導出——閲覧中のカレントからの `item_identity_key`——で組む。
+    /// The requirement is to go through the same function as the badges of the list
+    /// (`item_identity_key`), so the expected value is also built by the same derivation as the
+    /// badge side — `item_identity_key` from the current location of the browsing.
     #[test]
     fn a_tag_condition_on_a_connection_fs_base_uses_the_browsing_key() {
         use crate::application::navigator::item_identity_key;
@@ -2345,8 +2532,8 @@ mod tests {
 
         let store = TagManager::new();
         let id = store.create("重要", TagColor::Red).id;
-        // 閲覧中に付けたのと同じキー。`sftp://` のロケーションとして入る。
-        let key = item_identity_key(&base, &hit).expect("閲覧中の項目");
+        // The same key as the one attached during browsing. It goes in as a `sftp://` location.
+        let key = item_identity_key(&base, &hit).expect("an item being browsed");
         assert!(key.starts_with("sftp://"), "{key}");
         store.assign(&key, &id);
 
@@ -2364,12 +2551,17 @@ mod tests {
             .iter()
             .map(|i| i.name.clone())
             .collect();
-        assert_eq!(names, vec!["a.txt"], "境界パスのまま引くと 0 件になる");
+        assert_eq!(
+            names,
+            vec!["a.txt"],
+            "looking up with the boundary path as it is gives 0 items"
+        );
     }
 
-    /// タグ機能が配線されていないと `tag:` は**確かめられない**。条件を黙って落として
-    /// 全件を並べるより、0 件で「効いていない」と分かるほうがましである（更新日時が
-    /// 取れない項目を除外するのと同じ倒し方）。
+    /// If the tag feature is not wired, `tag:` **cannot be confirmed**. Seeing 0 items and knowing
+    /// "it is not taking effect" is better than silently dropping the condition and lining up
+    /// every item (the same way of falling as excluding an item whose modified time cannot be
+    /// obtained).
     #[test]
     fn a_tag_condition_without_a_store_matches_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -2378,7 +2570,8 @@ mod tests {
 
         let without = make_tag_filtered_fs(base, "tag:作業中", None);
         assert!(found_names(&without).is_empty());
-        // タグ条件が無ければ付与表の有無に関わらず従来どおり。
+        // Without a tag condition, it is as before regardless of whether there is an assignment
+        // table.
         let plain = make_tag_filtered_fs(base, "a", None);
         assert_eq!(found_names(&plain), vec!["a.txt"]);
     }
@@ -2399,7 +2592,7 @@ mod tests {
         let mut names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["Annual_Report.docx", "report.txt", "reports"]);
-        // 結果は実体の絶対パスを持つ
+        // A result has the absolute path of the actual item
         for item in &items {
             assert!(item.path.is_absolute());
             assert!(item.path.exists());
@@ -2419,15 +2612,17 @@ mod tests {
 
     #[test]
     fn test_search_empty_query_returns_nothing_without_walk() {
-        // 条件なしは base が存在しなくても走査せず即 0 件を返す
+        // With no condition, it returns 0 items immediately without walking even if base does not
+        // exist
         let search_fs = make_search_fs(Path::new(r"C:\__nextfiler_no_such_dir__"), "");
         let items = collect_directory(&search_fs, &search_url()).unwrap();
         assert!(items.is_empty());
     }
 
-    /// サブフォルダー平坦化（flatten, #1424）。他の条件が無くても全件（フォルダー含む）が
-    /// 出て、各項目の `relative_dir` は元の階層を保つ。flatten が偽なら条件なしと同じく
-    /// 0 件のまま（[`test_search_empty_query_returns_nothing_without_walk`] と同じ規約）。
+    /// Subfolder flattening (flatten, #1424). Even without other conditions every item (including
+    /// folders) is listed, and the `relative_dir` of each item keeps the original hierarchy. If
+    /// flatten is false it stays at 0 items, the same as no conditions (the same convention as
+    /// [`test_search_empty_query_returns_nothing_without_walk`]).
     #[test]
     fn flatten_lists_every_descendant_file_and_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -2462,7 +2657,7 @@ mod tests {
             Some(PathBuf::from("sub").join("deep").display().to_string())
         );
 
-        // flatten 偽（条件なし）は従来どおり 0 件。
+        // With flatten false (no conditions), it is 0 items as before.
         let empty_fs = SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
             VirtualPath::Physical(base.to_path_buf()),
@@ -2475,8 +2670,9 @@ mod tests {
         );
     }
 
-    /// flatten だけの条件の表示名は Omnibar 表記（空文字列）ではなく対象フォルダー名を
-    /// `flatten-result-name` に載せて返す（`op-unknown` を見るテストと同じ流儀、#1424）。
+    /// The display name for a flatten-only condition is not the Omnibar notation (an empty
+    /// string) but the target folder name put into `flatten-result-name` (the same style as the
+    /// test that looks at `op-unknown`, #1424).
     #[test]
     fn flatten_only_display_name_uses_base_folder_name() {
         crate::tests::i18n::init_i18n();
@@ -2496,11 +2692,11 @@ mod tests {
         );
         assert!(
             name == before || name == after,
-            "対象フォルダー名が flatten-result-name へ乗っていない: {name:?}（前 {before:?} / 後 {after:?}）"
+            "the target folder name is not in flatten-result-name: {name:?} (before {before:?} / after {after:?})"
         );
     }
 
-    // ===== 詳細フィルター（#650） =====
+    // ===== Detailed filters (#650) =====
 
     #[test]
     fn test_search_filters_by_type_group() {
@@ -2511,7 +2707,8 @@ mod tests {
         fs::create_dir(base.join("sub")).unwrap();
         fs::write(base.join("sub").join("report.JPG"), b"x").unwrap();
 
-        // 種類は再帰走査の全階層に効き、拡張子の大小も区別しない。
+        // The type takes effect at every level of the recursive walk and does not distinguish the
+        // case of the extension.
         assert_eq!(
             found_names(&make_filtered_fs(base, "report type:image")),
             vec!["report.JPG", "report.png"]
@@ -2525,7 +2722,8 @@ mod tests {
         fs::write(base.join("a.png"), b"x").unwrap();
         fs::write(base.join("a.jpg"), b"x").unwrap();
 
-        // グループ名でない値は生の拡張子指定として扱う（image グループより狭い）。
+        // A value that is not a group name is treated as a raw extension specification (narrower
+        // than the image group).
         assert_eq!(
             found_names(&make_filtered_fs(base, "type:png")),
             vec!["a.png"]
@@ -2534,7 +2732,8 @@ mod tests {
 
     #[test]
     fn test_search_filters_by_type_without_a_term() {
-        // 検索語なし・種類だけの条件でも走査する（空の term で打ち切らない）。
+        // It walks even with no search term and a type-only condition (it does not cut off on an
+        // empty term).
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
         fs::write(base.join("holiday.png"), b"x").unwrap();
@@ -2565,14 +2764,15 @@ mod tests {
         let base = temp.path();
         fs::write(base.join("fresh.txt"), b"x").unwrap();
         fs::write(base.join("stale.txt"), b"x").unwrap();
-        // 作成直後のファイルの更新日時は「今」なので、遠い過去/未来を境に振り分けられる。
+        // The modified time of a just-created file is "now", so files can be sorted out around a
+        // date far in the past / future.
         set_modified(&base.join("stale.txt"), "2020-01-01");
 
         assert_eq!(
             found_names(&make_filtered_fs(base, "after:2026-01-01")),
             vec!["fresh.txt"]
         );
-        // 境界より後の日付を指定すれば、今日更新のファイルも外れる。
+        // Specifying a date after the boundary drops even a file modified today.
         assert!(found_names(&make_filtered_fs(base, "after:2999-01-01")).is_empty());
     }
 
@@ -2580,7 +2780,7 @@ mod tests {
     fn test_search_combines_term_type_and_modified_since() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 3 条件すべてを満たすのは report.png だけ。
+        // Only report.png satisfies all 3 conditions.
         fs::write(base.join("report.png"), b"x").unwrap();
         fs::write(base.join("report.txt"), b"x").unwrap();
         fs::write(base.join("holiday.png"), b"x").unwrap();
@@ -2613,12 +2813,13 @@ mod tests {
             found_names(&make_filtered_fs(base, "attr:hidden")),
             vec!["big_hidden.txt"]
         );
-        // 隠しファイルは読み取り専用ではないので、AND で 0 件になる。
+        // A hidden file is not read-only, so the AND gives 0 items.
         assert!(found_names(&make_filtered_fs(base, "size:>1KB attr:readonly")).is_empty());
     }
 
-    /// メタデータ条件の結果を、ハンドラーの有無で分岐して表明する。ハンドラーが無い環境では
-    /// 値が読めず 0 件になることを表明する（どちらの環境でも素通りしない）。
+    /// Asserts the result of a metadata condition, branching on whether a handler exists. In an
+    /// environment without a handler, it asserts that the values cannot be read and there are 0
+    /// items (so it does not pass vacuously in either environment).
     fn assert_metadata_hits(base: &Path, text: &str, expected: &[&str]) {
         let got = found_names(&make_filtered_fs(base, text));
         if crate::infrastructure::item_metadata::fixtures::handler_registered(".jpg") {
@@ -2626,7 +2827,7 @@ mod tests {
         } else {
             assert!(
                 got.is_empty(),
-                "ハンドラー無しでは 0 件のはず: {text} -> {got:?}"
+                "should be 0 items without a handler: {text} -> {got:?}"
             );
         }
     }
@@ -2680,11 +2881,13 @@ mod tests {
         assert_metadata_hits(base, "taken:2024", &["new.jpg"]);
     }
 
-    /// メタデータ条件のタグルール（#2578）で付いたタグも `tag:` で絞り込める。値は一覧のように
-    /// 走査済みキーを持たないので、その場でファイルから読む（一覧のバッジと同じ値）。
+    /// A tag attached by a tag rule with a metadata condition (#2578) can also be filtered with
+    /// `tag:`. The values are read from the file on the spot, because there are no scanned keys
+    /// as there are in the list (the same values as the badges of the list).
     ///
-    /// 落ちる条件: `tags_for_item` へ値の提供口を渡さない（`None` 固定でルールが一致せず 0 件）。
-    /// ハンドラーの無い環境では値が読めず 0 件になる（`assert_metadata_hits` と同じ分岐）。
+    /// Fails when: no value provider is passed to `tags_for_item` (fixed to `None`, the rule does
+    /// not match and there are 0 items). In an environment without a handler the values cannot be
+    /// read and there are 0 items (the same branch as `assert_metadata_hits`).
     #[test]
     fn a_tag_condition_matches_a_metadata_rule_granted_tag() {
         use crate::application::tag_manager::TagManager;
@@ -2714,12 +2917,16 @@ mod tests {
         if crate::infrastructure::item_metadata::fixtures::handler_registered(".jpg") {
             assert_eq!(got, vec!["big.jpg"]);
         } else {
-            assert!(got.is_empty(), "ハンドラー無しでは 0 件のはず: {got:?}");
+            assert!(
+                got.is_empty(),
+                "should be 0 items without a handler: {got:?}"
+            );
         }
     }
 
-    /// 追従の再照合は COM 未初期化の素のスレッドで走る。`metadata_matches` が自前で
-    /// `ComScope` を張らないと、プロパティストアが開けず一致すべき行が `Remove` になる。
+    /// The re-check of the follow-up runs on a bare thread with COM uninitialized. Unless
+    /// `metadata_matches` sets up a `ComScope` by itself, the property store cannot be opened and
+    /// a row that should match becomes a `Remove`.
     #[test]
     fn rematch_reads_metadata_on_a_thread_without_com() {
         use crate::infrastructure::item_metadata::fixtures::{handler_registered, jpeg_bytes_with};
@@ -2733,7 +2940,7 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             let search_fs = make_filtered_fs(&base, "width:>1900");
-            let live = search_fs.as_live_search().expect("追従対象");
+            let live = search_fs.as_live_search().expect("a following target");
             live.rematch(&base, &[FsEvent::Added("big.jpg".to_string())], None, None)
                 .unwrap()
         });
@@ -2752,7 +2959,8 @@ mod tests {
         }
     }
 
-    /// 絶対パスでない項目（クラウドのフラット ID・URL 形）は I/O をせず不一致。
+    /// An item whose path is not absolute (a cloud flat ID, a URL shape) does no I/O and is a
+    /// mismatch.
     #[test]
     fn non_absolute_paths_skip_metadata_io() {
         let query = SearchQuery::parse_omnibar_text("width:>1");
@@ -2775,12 +2983,14 @@ mod tests {
         assert!(!filter.matches(&item));
     }
 
-    /// 末尾ピリオドの異常名は、Win32 の正規化で別物（`a.jpg`）を読むので I/O をせず不一致。
+    /// An abnormal name with a trailing period would read a different item (`a.jpg`) through Win32
+    /// normalization, so it does no I/O and is a mismatch.
     #[test]
     fn metadata_skips_shell_unaddressable_names() {
         use crate::infrastructure::item_metadata::fixtures::jpeg_bytes_with;
-        // 実在する `a.jpg` を置き、末尾ピリオドの綴りでそれを指す（正規化で `a.jpg` が読める）。
-        // COM を張る: 張らないとガードを外しても「読めずに不一致」で素通りする。
+        // Put an existing `a.jpg` and point to it with the spelling with a trailing period
+        // (normalization makes `a.jpg` readable). Set up COM: without it, even with the guard
+        // removed the test would pass vacuously as "cannot read, so a mismatch".
         let _com = crate::infrastructure::com_scope::ComScope::new();
         let temp = tempfile::tempdir().unwrap();
         fs::write(
@@ -2788,7 +2998,8 @@ mod tests {
             jpeg_bytes_with(2400, 1200, "2024:05:06 07:08:09"),
         )
         .unwrap();
-        // 末尾ピリオドの実体も置く（verbatim 形でしか作れない）。属性の照会はこの実体を指す。
+        // Also put the actual item with the trailing period (it can only be created in verbatim
+        // form). The attribute query points to this actual item.
         fs::write(
             crate::infrastructure::win32_path::exact_path(&temp.path().join("a.jpg.")),
             jpeg_bytes_with(2400, 1200, "2024:05:06 07:08:09"),
@@ -2812,14 +3023,16 @@ mod tests {
             0,
         );
         let matched = filter.matches(&item);
-        // 末尾ピリオドの実体は verbatim 形でしか消せない（`tempdir` の後始末に任せない）。
+        // The actual item with the trailing period can only be deleted in verbatim form (do not
+        // leave it to the cleanup of `tempdir`).
         let _ = fs::remove_file(crate::infrastructure::win32_path::exact_path(
             &temp.path().join("a.jpg."),
         ));
         assert!(!matched);
     }
 
-    /// 取り消しが立った後は、読めば一致するはずの実ファイルでも読まずに不一致を返す。
+    /// After the cancel is set, even an actual file that would match if read returns a mismatch
+    /// without being read.
     #[test]
     fn metadata_reading_stops_after_cancel() {
         use crate::infrastructure::item_metadata::fixtures::{handler_registered, jpeg_bytes_with};
@@ -2832,16 +3045,19 @@ mod tests {
         let listing = VirtualPath::Physical(temp.path().to_path_buf());
         let cancel = AtomicBool::new(false);
 
-        // 対照: 取り消しが立っていなければ、ハンドラーがある環境では一致する。
+        // Control: if the cancel is not set, it matches in an environment with a handler.
         let live = ItemFilter::new(&matcher, None, &listing, None, None).with_cancel(Some(&cancel));
         if handler_registered(".jpg") {
-            assert!(live.matches(&item), "前提: 取り消し前は読めて一致する");
+            assert!(
+                live.matches(&item),
+                "premise: before the cancel it can be read and matches"
+            );
         }
         cancel.store(true, Ordering::Relaxed);
-        assert!(!live.matches(&item), "取り消し後は読まない");
+        assert!(!live.matches(&item), "it does not read after the cancel");
     }
 
-    /// ファイルの更新日時を指定日（ローカル 12:00）に設定する。
+    /// Sets the modified time of a file to the given date (12:00 local).
     fn set_modified(path: &Path, date: &str) {
         let naive = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .unwrap()
@@ -2857,8 +3073,9 @@ mod tests {
 
     #[test]
     fn test_search_nonexistent_base_returns_error() {
-        // 検索起点が存在しない/読めない場合は「0件」でなくエラーになる
-        // （基底 FS のエラー種別は環境依存のため is_err のみ検証する）
+        // If the search origin does not exist / cannot be read, it is an error rather than "0 items"
+        // (the error kind of the base file system depends on the environment, so only is_err is
+        // verified)
         let search_fs = make_search_fs(Path::new(r"C:\__nextfiler_no_such_dir__"), "a");
         let result = collect_directory(&search_fs, &search_url());
         assert!(result.is_err());
@@ -2882,8 +3099,9 @@ mod tests {
         let base = temp.path();
         fs::create_dir(base.join("real")).unwrap();
         fs::write(base.join("real").join("target.txt"), b"x").unwrap();
-        // base\real への directory junction（reparse point）。再帰すると同じ実体を
-        // 二重に列挙してしまう。junction は mklink /J で作成する（管理者権限不要）。
+        // A directory junction (reparse point) to base\real. Recursing would enumerate the same
+        // actual item twice. The junction is created with mklink /J (no administrator rights
+        // needed).
         let status = std::process::Command::new("cmd")
             .arg("/C")
             .arg("mklink")
@@ -2893,18 +3111,18 @@ mod tests {
             .status()
             .unwrap();
         if !status.success() {
-            // junction を作成できない環境ではテストをスキップする
+            // Skip the test in an environment where the junction cannot be created
             return;
         }
 
         let search_fs = make_search_fs(base, "target");
         let items = collect_directory(&search_fs, &search_url()).unwrap();
-        // junction 配下は走査されず、real\target.txt の1件のみ
+        // Below the junction is not walked, and only the 1 item real\target.txt
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, base.join("real").join("target.txt"));
     }
 
-    // ─── 内容検索（content, #800） ─────────────────────────────────────
+    // ─── Content search (content, #800) ─────────────────────────────────────
 
     #[test]
     fn test_content_search_finds_files_by_body_recursively() {
@@ -2915,7 +3133,7 @@ mod tests {
         fs::create_dir(base.join("sub")).unwrap();
         fs::write(base.join("sub").join("deep.rs"), b"use VirtualPath;").unwrap();
 
-        // 内容一致は全階層に効き、名前は問わない。
+        // A content match takes effect at every level and does not care about the name.
         assert_eq!(
             found_names(&make_filtered_fs(base, "content:VirtualPath")),
             vec!["deep.rs", "hit.txt"]
@@ -2937,9 +3155,9 @@ mod tests {
     fn test_content_search_skips_binary_files() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 検索語を含むが NUL バイトを持つ＝バイナリ。スキップされる。
+        // It contains the search term but has a NUL byte = binary. It is skipped.
         fs::write(base.join("bin.dat"), b"needle\0\x01\x02").unwrap();
-        // 同じ語を持つテキストは一致する。
+        // Text with the same word matches.
         fs::write(base.join("text.txt"), b"needle here").unwrap();
 
         assert_eq!(
@@ -2952,11 +3170,12 @@ mod tests {
     fn test_content_search_skips_oversized_files() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 上限超のファイルは（先頭に検索語があっても）開かずスキップする。
+        // A file over the limit is skipped without opening (even if the search term is at its
+        // head).
         let mut big = b"needle".to_vec();
         big.resize((MAX_CONTENT_SCAN_BYTES + 1) as usize, b'a');
         fs::write(base.join("big.txt"), &big).unwrap();
-        // 上限以下のファイルは通常どおり一致する。
+        // A file at or under the limit matches as usual.
         fs::write(base.join("small.txt"), b"needle").unwrap();
 
         assert_eq!(
@@ -2965,11 +3184,11 @@ mod tests {
         );
     }
 
-    /// 上限は `base_fs.open_read_bounded()` に渡す（#1091）。
+    /// The limit is passed to `base_fs.open_read_bounded()` (#1091).
     ///
-    /// `open_read()` してから読み側で `take()` する形では、`base_fs` がアーカイブのときに
-    /// エントリ全体が展開済みで返ってくるので手遅れになる。読めたバイト数では区別できない
-    /// ため、呼び出しそのものを固定する。
+    /// In the form of `open_read()` followed by `take()` on the reading side, when `base_fs` is an
+    /// archive the whole entry comes back already extracted, which is too late. The number of
+    /// bytes read cannot tell them apart, so the call itself is pinned.
     #[test]
     fn content_search_reads_through_bounded_entry_point() {
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
@@ -2998,7 +3217,7 @@ mod tests {
                 c,
                 CallLog::OpenReadBounded(_, limit) if *limit == MAX_CONTENT_SCAN_BYTES + 1
             )),
-            "上限 + 1 を base_fs の入口へ渡すべき: {:?}",
+            "limit + 1 should be passed to the entry point of base_fs: {:?}",
             base.get_calls()
         );
         assert!(
@@ -3006,14 +3225,15 @@ mod tests {
                 .get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenRead(_))),
-            "上限なしの open_read() を使ってはならない: {:?}",
+            "open_read() without a limit must not be used: {:?}",
             base.get_calls()
         );
     }
 
-    /// `walk` から呼ばれる `content_matches` にも `cancel` が入口まで届く（#2108）。
-    /// `list_directory()`（`walk` を通る本番経路）から駆動し、`content_matches` 単体呼び出しの
-    /// 場合（`content_search_reads_through_bounded_entry_point`）と別に固定する。
+    /// `cancel` reaches the entry point also for the `content_matches` called from `walk` (#2108).
+    /// It is driven from `list_directory()` (the production route through `walk`) and pinned
+    /// separately from the case of calling `content_matches` alone
+    /// (`content_search_reads_through_bounded_entry_point`).
     #[test]
     fn content_search_hands_the_cancel_token_to_the_bounded_read() {
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
@@ -3044,19 +3264,22 @@ mod tests {
         assert_eq!(
             *base.open_read_bounded_cancel_supplied.lock().unwrap(),
             vec![true],
-            "walk() は content_matches() へキャンセルトークンを渡すべき"
+            "walk() should pass the cancel token to content_matches()"
         );
     }
 
-    /// **読み取り中**に立ったキャンセルも `list_directory` を `OperationCancelled` で終える
-    /// （#2108）。`walk` はトークンを読み取りの前にしか見ないので、最後の候補の読み取り中に
-    /// 立った分は読み口の `Err(OperationCancelled)` を伝播する以外に拾えない。
-    /// `content_matches` が読み取り失敗を一律「不一致」に畳むと、ここは `Ok` で抜けて
-    /// キャンセルが完了通知にならない。
+    /// A cancel set **during the read** also ends `list_directory` with `OperationCancelled`
+    /// (#2108). `walk` looks at the token only before a read, so a cancel set during the read of
+    /// the last candidate can be picked up only by propagating the reader's
+    /// `Err(OperationCancelled)`. If `content_matches` collapsed every read failure into a
+    /// "mismatch", this would exit with `Ok` and the cancel would not become a completion
+    /// notification.
     #[test]
     fn a_cancellation_raised_inside_the_bounded_read_ends_the_listing_as_cancelled() {
-        /// 読み口の中でトークンを立て、書庫の合流点（`ArchiveFileSystem::open_read_bounded`）と
-        /// 同じく `OperationCancelled` で返す基底 FS。一覧は `MockFileSystem` に委譲する。
+        /// A base file system that sets the token inside the reader and returns
+        /// `OperationCancelled`, as the merge point of archives
+        /// (`ArchiveFileSystem::open_read_bounded`) does. The listing is delegated to
+        /// `MockFileSystem`.
         struct CancelInsideReadFs(Arc<MockFileSystem>);
 
         impl FileSystem for CancelInsideReadFs {
@@ -3084,7 +3307,7 @@ mod tests {
                 cancel: Option<&AtomicBool>,
             ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
                 cancel
-                    .expect("walk は読み口へトークンを渡すはず")
+                    .expect("walk should pass the token to the reader")
                     .store(true, Ordering::Relaxed);
                 Err(AppError::OperationCancelled)
             }
@@ -3113,15 +3336,17 @@ mod tests {
         let result = fs.list_directory(&search_url(), &mut sink, Some(&cancel));
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
-            "読み取り中のキャンセルは OperationCancelled で終わるべき: {result:?}"
+            "a cancel during the read should end with OperationCancelled: {result:?}"
         );
     }
 
-    /// 名前の同一視の規則は基底 FS のもの（#2134）。既定の `IgnoreCase` に落ちると、
-    /// 大小を区別する基底の検索結果から開いた一括リネームが `A.TXT` / `a.txt` を同名扱いする。
+    /// The rule of treating names as identical is the base file system's (#2134). If it fell to the
+    /// default `IgnoreCase`, a batch rename opened from the search results of a case-sensitive
+    /// base would treat `A.TXT` / `a.txt` as the same name.
     #[test]
     fn name_equivalence_follows_the_base_fs() {
-        /// 大小を区別する基底（`sftp://` 等の代役）。一覧は `MockFileSystem` に委譲する。
+        /// A case-sensitive base (a stand-in for `sftp://` etc.). The listing is delegated to
+        /// `MockFileSystem`.
         struct ExactNameFs(Arc<MockFileSystem>);
 
         impl FileSystem for ExactNameFs {
@@ -3155,15 +3380,16 @@ mod tests {
         assert_eq!(
             fs.name_equivalence(),
             NameEquivalence::Exact,
-            "検索結果の FS は基底の名前規則をそのまま返すべき"
+            "the file system of a search result should return the name rule of the base as it is"
         );
     }
 
-    /// 実パスへの正規化は基底 FS のもの（#2805）。
-    /// 落ちる条件: 既定の恒等に落ちて、検索結果を出所にした転送で出所側だけリンクが解決されない。
+    /// The normalization to the real path is the base file system's (#2805).
+    /// Fails when: it falls to the default identity, and in a transfer with a search result as the
+    /// source only the destination side has its links resolved.
     #[test]
     fn canonicalize_path_follows_the_base_fs() {
-        /// `/link` を `/upload` へ解決する基底（SFTP の realpath の代役）。
+        /// A base that resolves `/link` to `/upload` (a stand-in for the realpath of SFTP).
         struct LinkResolvingFs(Arc<MockFileSystem>);
 
         impl FileSystem for LinkResolvingFs {
@@ -3200,16 +3426,17 @@ mod tests {
         assert_eq!(
             fs.canonicalize_path(Path::new("/link/a.txt")),
             PathBuf::from("/upload/a.txt"),
-            "検索結果の FS は基底の正規化をそのまま返すべき"
+            "the file system of a search result should return the normalization of the base as it is"
         );
     }
 
-    /// キャンセル以外の読み取り失敗（アクセス拒否等）は従来どおり「不一致」で、走査は続く
-    /// （#2108 で `OperationCancelled` だけを伝播に変えた際の過剰変換を防ぐ）。
+    /// A read failure other than a cancel (access denied, etc.) is still a "mismatch" as before, and
+    /// the walk continues (this prevents over-conversion when #2108 changed only
+    /// `OperationCancelled` to propagate).
     #[test]
     fn a_plain_read_failure_is_still_a_mismatch_not_an_error() {
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt", "/base/b.txt"]));
-        // a.txt は read_data 未設定＝open_read が失敗する。b.txt は一致する。
+        // a.txt has no read_data set = open_read fails. b.txt matches.
         base.set_read_data(PathBuf::from("/base/b.txt"), b"needle".to_vec());
         base.set_directory_listing(
             PathBuf::from("/base"),
@@ -3240,15 +3467,16 @@ mod tests {
 
         let mut sink = VecSink::default();
         fs.list_directory(&search_url(), &mut sink, Some(&AtomicBool::new(false)))
-            .expect("読めないファイルが 1 件あっても走査は失敗しない");
+            .expect("the walk does not fail even with one unreadable file");
         let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["b.txt"]);
     }
 
-    /// `SearchFileSystem` は `open_read_bounded()` を委譲先へ**転送**する（#1091）。
+    /// `SearchFileSystem` **forwards** `open_read_bounded()` to the delegate (#1091).
     ///
-    /// 既定実装（`open_read()` + `take()`）にしてしまうと、委譲先（アーカイブ）の bounded
-    /// 実装が呼ばれず全量展開に戻る。
+    /// With the default implementation (`open_read()` + `take()`), the bounded implementation of
+    /// the delegate (an archive) would not be called and it would go back to extracting
+    /// everything.
     #[test]
     fn bounded_read_is_forwarded_to_base_fs() {
         let base = Arc::new(MockFileSystem::new(vec!["/base/a.txt"]));
@@ -3267,24 +3495,26 @@ mod tests {
             base.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenReadBounded(_, 3))),
-            "委譲先の open_read_bounded() を呼ぶべき: {:?}",
+            "open_read_bounded() of the delegate should be called: {:?}",
             base.get_calls()
         );
         assert_eq!(
             *base.open_read_bounded_cancel_supplied.lock().unwrap(),
             vec![true],
-            "委譲先へキャンセルトークンも転送すべき"
+            "the cancel token should be forwarded to the delegate too"
         );
     }
 
-    /// `SearchFileSystem` は `open_read_with_password()` を委譲先へ**転送**する（#2187）。
+    /// `SearchFileSystem` **forwards** `open_read_with_password()` to the delegate (#2187).
     ///
-    /// 既定実装（`open_read()`）のままだと、`base_fs` が書庫のときに鍵を尋ねる経路ごと消える
-    /// ——`MockFileSystem` は `open_read_with_password` を上書きしていない（既定のまま）ので、
-    /// 記録には自前の基底 FS を使う。
+    /// With the default implementation (`open_read()`), the route that asks for the key would
+    /// vanish entirely when `base_fs` is an archive — `MockFileSystem` does not override
+    /// `open_read_with_password` (it stays the default), so a base file system of our own is used
+    /// for recording.
     #[test]
     fn open_read_with_password_is_forwarded_to_base_fs() {
-        /// `open_read_with_password` に渡された `source` が `Some` だったかを記録する基底 FS。
+        /// A base file system that records whether the `source` passed to
+        /// `open_read_with_password` was `Some`.
         struct RecordingPasswordFs {
             inner: Arc<MockFileSystem>,
             seen_source: std::sync::Mutex<Option<bool>>,
@@ -3345,7 +3575,7 @@ mod tests {
         assert_eq!(
             *base.seen_source.lock().unwrap(),
             Some(true),
-            "委譲先へ source が Some のまま届いていない"
+            "source did not reach the delegate as Some"
         );
     }
 
@@ -3353,11 +3583,11 @@ mod tests {
     fn test_content_search_combines_with_name_and_type() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // name=report かつ type=rs かつ 内容に TODO を含むのは report.rs だけ。
+        // Only report.rs has name=report, type=rs and contains TODO in its contents.
         fs::write(base.join("report.rs"), b"// TODO: fix").unwrap();
-        fs::write(base.join("report.txt"), b"// TODO: fix").unwrap(); // 種類が違う
-        fs::write(base.join("other.rs"), b"// TODO: fix").unwrap(); // 名前が違う
-        fs::write(base.join("report2.rs"), b"done").unwrap(); // 内容が違う
+        fs::write(base.join("report.txt"), b"// TODO: fix").unwrap(); // different type
+        fs::write(base.join("other.rs"), b"// TODO: fix").unwrap(); // different name
+        fs::write(base.join("report2.rs"), b"done").unwrap(); // different contents
 
         assert_eq!(
             found_names(&make_filtered_fs(base, "report type:rs content:TODO")),
@@ -3369,11 +3599,12 @@ mod tests {
     fn test_content_search_excludes_directories() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 名前にも内容語が現れるフォルダーだが、フォルダーは中身照合の対象外。
+        // A folder whose name also contains the content word, but folders are outside the content
+        // check.
         fs::create_dir(base.join("needle_dir")).unwrap();
         fs::write(base.join("needle_dir").join("f.txt"), b"needle inside").unwrap();
 
-        // 一致するのはファイル f.txt のみ（フォルダー自身は含まれない）。
+        // Only the file f.txt matches (the folder itself is not included).
         assert_eq!(
             found_names(&make_filtered_fs(base, "content:needle")),
             vec!["f.txt"]
@@ -3392,10 +3623,11 @@ mod tests {
         assert!(matches!(result, Err(AppError::OperationCancelled)));
     }
 
-    // ─── 空フォルダー検索（empty, #941） ───────────────────────────────
+    // ─── Empty-folder search (empty, #941) ───────────────────────────────
 
-    /// `base` からの相対パス（`\` 区切り）で結果を集める。空フォルダー検索は階層の位置が
-    /// 本質なので、名前だけでは検証にならない。
+    /// Collects the results as paths relative to `base` (`\`-separated). For an empty-folder
+    /// search the position in the hierarchy is the essence, so names alone do not make a
+    /// verification.
     fn found_relative(search_fs: &SearchFileSystem, base: &Path) -> Vec<String> {
         let mut paths: Vec<String> = collect_directory(search_fs, &search_url())
             .unwrap()
@@ -3403,7 +3635,7 @@ mod tests {
             .map(|i| {
                 i.path
                     .strip_prefix(base)
-                    .expect("結果は base 配下の実体パス")
+                    .expect("a result is an actual path under base")
                     .to_string_lossy()
                     .to_string()
             })
@@ -3416,9 +3648,10 @@ mod tests {
     fn test_empty_search_lists_only_the_outermost_empty_folder() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 空フォルダーだけを含む親も「実質空」。親ごと消せるので子は列挙しない。
+        // A parent containing only empty folders is also "effectively empty". The parent can be
+        // deleted together, so the children are not listed.
         fs::create_dir_all(base.join("outer").join("middle").join("inner")).unwrap();
-        // 兄弟の非空フォルダー（配下にファイルがある）は列挙されない。
+        // A sibling non-empty folder (with a file below it) is not listed.
         fs::create_dir(base.join("kept")).unwrap();
         fs::write(base.join("kept").join("a.txt"), b"x").unwrap();
 
@@ -3432,7 +3665,8 @@ mod tests {
     fn test_empty_search_lists_empty_children_of_a_non_empty_parent() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 親はファイルを持つので非空。その直下の空フォルダーが最外殻になる。
+        // The parent has a file, so it is non-empty. The empty folders directly under it become the
+        // outermost.
         fs::create_dir(base.join("parent")).unwrap();
         fs::write(base.join("parent").join("keep.txt"), b"x").unwrap();
         fs::create_dir(base.join("parent").join("empty_a")).unwrap();
@@ -3451,7 +3685,7 @@ mod tests {
         fs::write(base.join("lonely.txt"), b"").unwrap();
         fs::create_dir(base.join("void")).unwrap();
 
-        // 0 バイトのファイルも「空フォルダー」ではない。
+        // A 0-byte file is not an "empty folder" either.
         assert_eq!(
             found_relative(&make_filtered_fs(base, "empty:folders"), base),
             vec!["void"]
@@ -3462,8 +3696,8 @@ mod tests {
     fn test_empty_search_treats_hidden_files_as_content() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 隠しファイルは FS 層では除外されない（除外は presentation 層 #835）。
-        // これを取りこぼすと、中身のあるフォルダーを削除候補に出してしまう。
+        // Hidden files are not excluded at the FS layer (the exclusion is in the presentation layer,
+        // #835). Missing this would offer a folder with contents as a deletion candidate.
         fs::create_dir(base.join("has_hidden")).unwrap();
         let hidden = base.join("has_hidden").join("desktop.ini");
         fs::write(&hidden, b"x").unwrap();
@@ -3471,13 +3705,14 @@ mod tests {
 
         assert!(
             found_relative(&make_filtered_fs(base, "empty:folders"), base).is_empty(),
-            "隠しファイルを持つフォルダーは空ではない"
+            "a folder with a hidden file is not empty"
         );
     }
 
     #[test]
     fn test_empty_search_excludes_the_search_base_itself() {
-        // base 自身が空でも結果は 0 件（列挙対象は配下であり、起点は消せない）。
+        // Even if base itself is empty the result is 0 items (what is enumerated is below it, and
+        // the origin cannot be deleted).
         let temp = tempfile::tempdir().unwrap();
         assert!(
             found_relative(&make_filtered_fs(temp.path(), "empty:folders"), temp.path()).is_empty()
@@ -3491,8 +3726,8 @@ mod tests {
         fs::create_dir(base.join("void")).unwrap();
         fs::write(base.join("needle.txt"), b"needle").unwrap();
 
-        // 内容条件はフォルダーには成立しない（AND なので 0 件）。空フォルダーだけを返して
-        // content を黙って落とす退行を検出する。
+        // The content condition cannot hold for a folder (an AND, so 0 items). This detects the
+        // regression of returning only the empty folders and silently dropping content.
         assert!(
             found_relative(
                 &make_filtered_fs(base, "content:needle empty:folders"),
@@ -3509,7 +3744,7 @@ mod tests {
         fs::create_dir(base.join("tmp_old")).unwrap();
         fs::create_dir(base.join("keep_me")).unwrap();
 
-        // 名前条件は最外殻の空フォルダーに対して AND で効く。
+        // The name condition takes effect as an AND on the outermost empty folders.
         assert_eq!(
             found_relative(&make_filtered_fs(base, "tmp empty:folders"), base),
             vec!["tmp_old"]
@@ -3522,8 +3757,8 @@ mod tests {
         let base = temp.path();
         fs::create_dir(base.join("real")).unwrap();
         fs::write(base.join("real").join("target.txt"), b"x").unwrap();
-        // `holder` は junction しか持たない。中身は辿らないので「空」と言い切れず、
-        // 削除候補に出してはいけない（junction を消してしまう）。
+        // `holder` has only a junction. Its contents are not walked, so it cannot be called "empty"
+        // and must not be offered as a deletion candidate (it would delete the junction).
         fs::create_dir(base.join("holder")).unwrap();
         let status = std::process::Command::new("cmd")
             .arg("/C")
@@ -3534,15 +3769,15 @@ mod tests {
             .status()
             .unwrap();
         if !status.success() {
-            // junction を作成できない環境ではテストをスキップする
+            // Skip the test in an environment where the junction cannot be created
             return;
         }
 
-        // holder も、その中の junction 自身も列挙されない。
+        // Neither holder nor the junction inside it is listed.
         assert!(found_relative(&make_filtered_fs(base, "empty:folders"), base).is_empty());
     }
 
-    /// ファイルへ `FILE_ATTRIBUTE_HIDDEN` を付ける。
+    /// Sets `FILE_ATTRIBUTE_HIDDEN` on a file.
     fn set_hidden(path: &Path) {
         use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
         let wide: Vec<u16> = path
@@ -3556,7 +3791,7 @@ mod tests {
         }
     }
 
-    // ─── path 引数ディスパッチ（実体パスは base_fs へ委譲）───────────────
+    // ─── Dispatch on the path argument (actual paths are delegated to base_fs) ───────────────
 
     #[test]
     fn test_get_item_delegates_real_paths_to_base_fs() {
@@ -3565,11 +3800,12 @@ mod tests {
         fs::write(&file, b"hello").unwrap();
 
         let search_fs = make_search_fs(temp.path(), "report");
-        // 検索結果項目の実体パス → 実体のファイル情報（Directory ではない）
+        // The actual path of a search result item → the file information of the actual item (not a
+        // Directory)
         let item = search_fs.get_item(&file).unwrap();
         assert_eq!(item.file_type, FileType::File);
         assert_eq!(item.name, "report.txt");
-        // 検索ロケーション自身 → 合成 Directory
+        // The search location itself → a synthetic Directory
         let loc = search_fs.get_item(&search_url()).unwrap();
         assert_eq!(loc.file_type, FileType::Directory);
     }
@@ -3582,9 +3818,9 @@ mod tests {
 
         let search_fs = make_search_fs(temp.path(), "a");
         assert!(search_fs.exists(&file));
-        // 実在しない実体パスは false（base の存在で答えない）
+        // A nonexistent actual path is false (it is not answered by the existence of base)
         assert!(!search_fs.exists(&temp.path().join("no_such_file.txt")));
-        // 検索ロケーション自身は base の存在で答える
+        // The search location itself is answered by the existence of base
         assert!(search_fs.exists(&search_url()));
     }
 
@@ -3596,7 +3832,8 @@ mod tests {
         fs::write(sub.join("child.txt"), b"x").unwrap();
 
         let search_fs = make_search_fs(temp.path(), "sub");
-        // 実体ディレクトリの列挙は base_fs へ委譲され、検索は再実行されない
+        // The enumeration of an actual directory is delegated to base_fs, and the search is not
+        // re-run
         let items = collect_directory(&search_fs, &sub).unwrap();
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert!(names.contains(&"child.txt"));
@@ -3606,45 +3843,51 @@ mod tests {
     fn test_writable_capabilities_delegate_to_base_fs() {
         let temp = tempfile::tempdir().unwrap();
         let search_fs = make_search_fs(temp.path(), "a");
-        // 実体パスへの削除/リネーム等が動くよう base（ローカル）の能力を委譲する
+        // The capability of base (local) is delegated so that delete / rename etc. on an actual path
+        // work
         assert!(search_fs.as_writable().is_some());
-        // 圧縮は宛先が検索 URL になるため非対応のまま
+        // Compression stays unsupported because the destination would be the search URL
         assert!(search_fs.as_compressible().is_none());
     }
 
-    /// 外部オープン能力（`as_web_openable`）も基底 FS へ委譲する（#652）。
+    /// The external-open capability (`as_web_openable`) is also delegated to the base file system
+    /// (#652).
     ///
-    /// 実行経路は現在地の FS へ `as_shell_actionable()` → `as_web_openable()` の順で尋ねる。
-    /// **ローカル基底では 1 つ目で決着するため、この委譲漏れは露見しない。** クラウド基底では
-    /// 1 つ目が `None` になり、ここが `None` だと検索結果のファイルを開こうとしただけで
-    /// 「開く先が無い」通知になる（実機で踏んだ）。
+    /// The execution route asks the file system at the current location in the order
+    /// `as_shell_actionable()` → `as_web_openable()`. **With a local base the first one settles
+    /// it, so a missing delegation does not show.** With a cloud base the first one is `None`, and
+    /// if this is `None` merely trying to open a file from the search results gives the
+    /// "nowhere to open it" notification (hit in in-app verification).
     #[test]
     fn web_open_capability_delegates_to_base_fs() {
-        // クラウド相当: シェル実行は不可、Web URL は出せる。
+        // Cloud equivalent: shell execution is impossible, a Web URL can be produced.
         let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
         let search_fs =
             SearchFileSystem::new(cloud.clone(), gdrive_root(), SearchQuery::new("report"));
         assert!(
             search_fs.as_shell_actionable().is_none(),
-            "クラウド基底ではシェル実行の能力は無い（この前提が崩れると本テストは無意味）"
+            "a cloud base has no shell execution capability (if this premise breaks, this test is meaningless)"
         );
         assert!(
             search_fs.as_web_openable().is_some(),
-            "クラウド基底の検索結果を外部で開けるよう Web URL 能力を委譲すべき"
+            "the Web URL capability should be delegated so that a search result of a cloud base can be opened externally"
         );
 
-        // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
+        // For a base without the capability, it stays None even when delegated (nothing is grown
+        // on its own).
         let plain = Arc::new(MockFileSystem::new(vec![]));
         let plain_search = SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
         assert!(plain_search.as_web_openable().is_none());
     }
 
-    /// 変換して書き出す能力（`as_exportable`）も基底 FS へ委譲する（#1874）。
+    /// The capability to convert and write out (`as_exportable`) is also delegated to the base
+    /// file system (#1874).
     ///
-    /// **委譲漏れはローカル基底では露見しない**（どの項目も変換しないので `None` が正解）。
-    /// クラウド基底で初めて効き、漏れていると**同じ Google ドキュメントが、フォルダーから
-    /// コピーすれば `.docx` で書き出せて、検索結果からコピーすると #1868 のエラーになる**
-    /// ——`as_web_openable` の漏れ（#652）と同じ形の食い違い。
+    /// **A missing delegation does not show with a local base** (no item is converted, so `None`
+    /// is correct). It takes effect for the first time with a cloud base, and if it is missing,
+    /// **the same Google document can be written out as `.docx` when copied from a folder, but
+    /// gives the error of #1868 when copied from a search result** — a mismatch of the same shape
+    /// as the missing `as_web_openable` (#652).
     #[test]
     fn export_capability_delegates_to_base_fs() {
         let cloud = Arc::new(MockFileSystem::new(vec![]).exportable());
@@ -3652,21 +3895,24 @@ mod tests {
             SearchFileSystem::new(cloud.clone(), gdrive_root(), SearchQuery::new("report"));
         assert!(
             search_fs.as_exportable().is_some(),
-            "クラウド基底の検索結果でも変換して書き出せるよう能力を委譲すべき"
+            "the capability should be delegated so that a search result of a cloud base can also be converted and written out"
         );
 
-        // 能力を持たない基底では委譲しても None のまま（勝手に生やさない）。
+        // For a base without the capability, it stays None even when delegated (nothing is grown
+        // on its own).
         let plain = Arc::new(MockFileSystem::new(vec![]));
         let plain_search = SearchFileSystem::new(plain, gdrive_root(), SearchQuery::new("report"));
         assert!(plain_search.as_exportable().is_none());
     }
 
-    /// 同一性判定も基底 FS で答える（#1763）。
+    /// The identity check is also answered by the base file system (#1763).
     ///
-    /// ローカル基点の検索では `base_fs` は**ペインが使うローカル FS そのもの**
-    /// （`scheme_provider` が同じ `Arc` を配る）。ここが剥がれないと、基底がまったく同じでも
-    /// 「別の FS」になり、冗長（no-op）ガード・自己/子孫への move 拒否・D&D の既定 move・
-    /// ネイティブ転送の振り分けが検索結果を出所にした途端に軒並み効かなくなる。
+    /// In a search from a local origin, `base_fs` is **the very local file system the pane uses**
+    /// (`scheme_provider` hands out the same `Arc`). If this is not stripped away, even a
+    /// completely identical base is "another file system", and the redundant (no-op) guard, the
+    /// refusal of a move into itself / its descendants, the default move of drag & drop and the
+    /// dispatch of native transfers all stop working as soon as a search result becomes the
+    /// source.
     #[test]
     fn identity_resolves_to_the_base_fs() {
         let base: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -3678,20 +3924,22 @@ mod tests {
 
         assert!(
             is_same_filesystem(search.as_ref(), base.as_ref()),
-            "検索 FS は基底 FS と同一 FS"
+            "the search file system is the same file system as the base"
         );
         assert!(
             is_same_filesystem(base.as_ref(), search.as_ref()),
-            "向きを変えても同じ"
+            "the same when the direction is swapped"
         );
     }
 
-    /// 基底は**すり替えない**（#1763）。
+    /// The base is **not swapped** (#1763).
     ///
-    /// ごみ箱基点の検索（#1586）は基底が `ShellFileSystem`、クラウド基点は各クラウド FS で、
-    /// どれも宛先のローカル FS とは別インスタンスのまま。検索結果の**項目パス**から FS を
-    /// 引き直す形にしないのもこのためで、ごみ箱の行は `C:\$Recycle.Bin\…` というローカルの
-    /// 物理パスに見える（`application::navigator::is_cross_fs_listing` の注記）。
+    /// The base of a search with a Recycle Bin origin (#1586) is `ShellFileSystem`, and that of a
+    /// cloud origin is each cloud file system, and all of them stay separate instances from the
+    /// local file system of the destination. This is also why the file system is not looked up
+    /// again from the **item path** of a search result: a row of the Recycle Bin looks like a local
+    /// physical path `C:\$Recycle.Bin\…` (the note on
+    /// `application::navigator::is_cross_fs_listing`).
     #[test]
     fn identity_does_not_leak_across_different_bases() {
         let recycle_like: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -3704,14 +3952,15 @@ mod tests {
 
         assert!(
             !is_same_filesystem(search.as_ref(), local.as_ref()),
-            "基底が違う検索は宛先ローカル FS と別 FS のまま"
+            "a search with a different base stays a separate file system from the local destination file system"
         );
         assert!(is_same_filesystem(search.as_ref(), recycle_like.as_ref()));
     }
 
-    /// 2 つの検索タブが同じ基底を走査していれば、互いに同一 FS（#1763）。
-    /// ラッパーは検索条件ごとに作り直されるので、ここがインスタンス同一性のままだと
-    /// 「同じフォルダーを 2 通りに検索しただけ」で別 FS 扱いになる。
+    /// If two search tabs walk the same base, they are the same file system as each other (#1763).
+    /// The wrapper is rebuilt for each search condition, so if this stayed instance identity,
+    /// merely "searching the same folder in two ways" would be treated as different file
+    /// systems.
     #[test]
     fn two_searches_over_the_same_base_are_the_same_filesystem() {
         let base: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -3729,9 +3978,9 @@ mod tests {
         assert!(is_same_filesystem(one.as_ref(), two.as_ref()));
     }
 
-    // ─── 検索バックエンドレジストリ（#886）────────────────────────────────
+    // ─── Search backend registry (#886) ────────────────────────────────
 
-    /// 絶対ローカルフォルダーを表す `Search` の基底。
+    /// The base of a `Search` that represents an absolute local folder.
     fn abs_local_base() -> VirtualPath {
         VirtualPath::Physical(PathBuf::from(r"C:\work"))
     }
@@ -3739,7 +3988,8 @@ mod tests {
     #[test]
     fn recursive_walk_backend_supports_absolute_local_base() {
         let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
-        // 任意のクエリ条件でも、対応可否は絶対ローカル基底かどうかだけで決まる。
+        // Whatever the query conditions, whether it is supported is decided only by whether the
+        // base is an absolute local one.
         assert!(backend.supports(&abs_local_base(), &SearchQuery::new("x")));
         assert!(backend.supports(&abs_local_base(), &SearchQuery::default()));
     }
@@ -3748,15 +3998,15 @@ mod tests {
     fn recursive_walk_backend_rejects_relative_and_pseudo_root_base() {
         let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
         let q = SearchQuery::new("x");
-        // 相対パス（CWD 依存）は非対応。
+        // A relative path (CWD dependent) is unsupported.
         assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from(r"work\sub")), &q));
-        // 疑似ルート（`://` 入り Physical。is_absolute() が false）は非対応。
+        // A pseudo root (a Physical containing `://`; is_absolute() is false) is unsupported.
         assert!(!backend.supports(
             &VirtualPath::Physical(PathBuf::from("onedrive-root://")),
             &q
         ));
-        // 非 Physical バリアント（クラウド等）は引き受けない。クラウドは専用バックエンド
-        // （[`CloudSearchBackend`], #652）が受ける。
+        // A non-Physical variant (cloud, etc.) is not accepted. The clouds are taken by the
+        // dedicated backend ([`CloudSearchBackend`], #652).
         assert!(!backend.supports(
             &VirtualPath::Dropbox {
                 url: "dropbox://root".to_string(),
@@ -3774,7 +4024,7 @@ mod tests {
         let backend = RecursiveWalkSearchBackend::new(Arc::new(LocalFileSystem::new()), no_tags());
         let base = VirtualPath::Physical(temp.path().to_path_buf());
         let search_fs = backend.create(&base, &SearchQuery::new("report")).unwrap();
-        // 生成された FS は現行の SearchFileSystem と同じく検索を実行できる。
+        // The generated file system can run a search, the same as the current SearchFileSystem.
         let items = collect_directory(search_fs.as_ref(), &search_url()).unwrap();
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["report.txt"]);
@@ -3789,7 +4039,7 @@ mod tests {
             },
             &SearchQuery::new("x"),
         );
-        // Arc<dyn FileSystem> は Debug 未実装のため unwrap_err() は使えない。
+        // Arc<dyn FileSystem> does not implement Debug, so unwrap_err() cannot be used.
         assert!(matches!(result, Err(AppError::InvalidPath(_))));
     }
 
@@ -3801,20 +4051,21 @@ mod tests {
             no_tags(),
             SearchIndexToggle::default(),
         );
-        // 既定レジストリには少なくとも再帰走査バックエンドが 1 つ登録されている。
+        // The default registry has at least one recursive-walk backend registered.
         assert!(!backends.is_empty());
         let q = SearchQuery::new("x");
         let base = abs_local_base();
         assert!(
             backends.iter().any(|b| b.supports(&base, &q)),
-            "絶対ローカル基底に対応するバックエンドが登録されているべき"
+            "a backend that supports an absolute local base should be registered"
         );
     }
 
-    // ─── クラウド基底の検索（#652）─────────────────────────────────────────
+    // ─── Search of a cloud base (#652) ─────────────────────────────────────────
 
-    /// テスト用の [`LocationFileSystemResolver`]。`fs` が `None` なら未ログイン相当のエラーを返す。
-    /// 要求された base を記録するので、「何を解決しに行ったか」まで固定できる。
+    /// A [`LocationFileSystemResolver`] for tests. If `fs` is `None` it returns an error equivalent
+    /// to not being signed in. It records the requested base, so even "what it went to resolve"
+    /// can be pinned.
     struct StubBaseResolver {
         fs: Option<Arc<dyn FileSystem>>,
         seen: std::sync::Mutex<Vec<String>>,
@@ -3846,8 +4097,9 @@ mod tests {
         })
     }
 
-    /// クラウド一覧が返す項目。`path` は**その FS がそのまま読める形**（フラット id 系は
-    /// `gdrive://{id}`、URL 系は完全 URL）で、これが再帰の繋ぎ目になる。
+    /// An item that a cloud listing returns. `path` is in **a form that file system can read as it
+    /// is** (`gdrive://{id}` for the flat-id kinds, a full URL for the URL kinds), and this is the
+    /// joint of the recursion.
     fn cloud_item(name: &str, path: &str, dir: bool) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -3863,11 +4115,13 @@ mod tests {
         )
     }
 
-    /// 5 バリアントすべてのクラウド基底を、**条件によらず**引き受ける。
+    /// Accepts the cloud base of all 5 variants **regardless of the conditions**.
     ///
-    /// `content:` の可否は基底 FS の能力宣言に尋ねないと分からず、その解決には認証が要る。
-    /// `supports` で認証を見てはならない以上ここでは決められないので、基底ごと引き受けて
-    /// `create` の中で判断する（[`cloud_backend_rejects_content_search_without_server_search`]）。
+    /// Whether `content:` works cannot be known without asking the capability declaration of the
+    /// base file system, and resolving that needs authentication. Since `supports` must not look at
+    /// authentication, it cannot be decided here, so the base as a whole is accepted and the
+    /// judgment is made inside `create`
+    /// ([`cloud_backend_rejects_content_search_without_server_search`]).
     #[test]
     fn cloud_backend_supports_every_cloud_base_regardless_of_conditions() {
         let backend = CloudSearchBackend::new(stub_resolver(None), no_tags());
@@ -3892,24 +4146,26 @@ mod tests {
         for base in &cloud_bases {
             assert!(
                 backend.supports(base, &q),
-                "クラウド基底を引き受けるべき: {}",
+                "a cloud base should be accepted: {}",
                 base.to_string_lossy()
             );
             assert!(
                 backend.supports(base, &SearchQuery::parse_omnibar_text("content:needle")),
-                "content: 付きでも基底ごと引き受けるべき: {}",
+                "the base as a whole should be accepted even with content: {}",
                 base.to_string_lossy()
             );
         }
-        // ローカル基底は既定バックエンドの領分。
+        // A local base is the domain of the default backend.
         assert!(!backend.supports(&abs_local_base(), &q));
     }
 
-    /// **未ログインは `supports` ではなく `create` で現れる。** ここを `supports` で偽にすると
-    /// 「この場所では検索できません」に化け、フォルダーを直接開いたときの案内と食い違う。
+    /// **Not being signed in shows up in `create`, not in `supports`.** Making `supports` false
+    /// here would turn into "Cannot search from this location" and clash with the guidance shown
+    /// when the folder is opened directly.
     #[test]
     fn cloud_backend_supports_does_not_depend_on_authentication() {
-        // resolver がエラーしか返さない（＝未ログイン）状態でも能力宣言は真。
+        // Even when the resolver returns only errors (= not signed in), the capability declaration
+        // is true.
         let backend = CloudSearchBackend::new(stub_resolver(None), no_tags());
         let base = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home".to_string(),
@@ -3917,18 +4173,19 @@ mod tests {
         assert!(backend.supports(&base, &SearchQuery::new("x")));
 
         let result = backend.create(&base, &SearchQuery::new("x"));
-        // ナビゲーションと同じエラーがそのまま伝わる。
+        // The same error as navigation is propagated as it is.
         assert!(matches!(result, Err(AppError::GoogleDriveError(_))));
     }
 
-    /// フラット id 系（Google Drive / Box）の配下を再帰走査できる。
+    /// The tree below a flat-id kind (Google Drive / Box) can be walked recursively.
     ///
-    /// 観測点は **子の列挙に `item.path` をそのまま渡していること**。ここで裸 id へ加工したり
-    /// 親パスへ join したりすると、実 FS では「1 階層目だけ結果が出て以降は静かに 0 件」になる。
+    /// The observation point is **that `item.path` is passed as it is to the enumeration of a
+    /// child**. Processing it into a bare id or joining it to the parent path here would, on a real
+    /// file system, give "results only for the first level and silently 0 items after that".
     #[test]
     fn cloud_backend_walks_flat_id_tree_using_item_paths() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
-        // base（走査起点）は裸 id、子は `gdrive://{id}`。
+        // base (the origin of the walk) is a bare id, the children are `gdrive://{id}`.
         mock.set_directory_listing(
             PathBuf::from("workid"),
             vec![
@@ -3961,14 +4218,15 @@ mod tests {
             mock.get_calls().iter().any(
                 |c| matches!(c, CallLog::ListDirectory(p) if p == Path::new("gdrive://subid"))
             ),
-            "子フォルダーの列挙は item.path をそのまま渡すべき: {:?}",
+            "the enumeration of a child folder should pass item.path as it is: {:?}",
             mock.get_calls()
         );
     }
 
-    /// 走査の起点は base の**最終セグメントの id**（`to_fs_path()`）。正規 URL
-    /// （`gdrive://root/workid:work`）を渡すと実 FS では存在しない id を引くことになる。
-    /// 取り違えても型は通り、結果が静かに 0 件になるだけなので呼び出しを固定する。
+    /// The origin of the walk is **the id of the last segment** of base (`to_fs_path()`). Passing
+    /// the canonical URL (`gdrive://root/workid:work`) would look up an id that does not exist on a
+    /// real file system. Even if mixed up the types pass and the results merely become silently 0
+    /// items, so the call is pinned.
     #[test]
     fn cloud_backend_walk_root_is_the_fs_boundary_path() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -3987,17 +4245,19 @@ mod tests {
         assert_eq!(
             mock.get_calls(),
             vec![CallLog::ListDirectory(PathBuf::from("workid"))],
-            "走査起点は最終セグメントの id であるべき"
+            "the origin of the walk should be the id of the last segment"
         );
     }
 
-    /// URL 系（OneDrive / SharePoint / Dropbox）の配下も同じ仕組みで走査できる。
+    /// The tree below a URL kind (OneDrive / SharePoint / Dropbox) can be walked by the same
+    /// mechanism.
     ///
-    /// Graph の一覧は先頭に親（`..`）を混ぜてくる。走査側はこれを**結果にも出さない**。
-    /// `..` は `FileItem::is_dir()` が偽になる（`ParentDir` は `Directory` ではない）ので、
-    /// 除外を外すと `type:file` のようなファイル条件に素通りで一致し、開くことも消すことも
-    /// できない `..` が検索結果に並ぶ。ここを `q=` の名前条件で確かめても、`..` という名前は
-    /// 実用的な検索語に一致しないため何も検出できない。
+    /// A Graph listing mixes the parent (`..`) in at the head. The walking side **does not put it
+    /// in the results either**. `..` makes `FileItem::is_dir()` false (`ParentDir` is not
+    /// `Directory`), so without the exclusion it would slip through and match a file condition such
+    /// as `type:file`, and a `..` that can be neither opened nor deleted would line up in the
+    /// search results. Checking it here with a name condition via `q=` would detect nothing,
+    /// because the name `..` does not match any practical search term.
     #[test]
     fn cloud_backend_walks_url_tree_and_never_yields_parent_entries() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -4031,7 +4291,7 @@ mod tests {
         let base = VirtualPath::SharePoint {
             url: base_url.to_string(),
         };
-        // ファイル条件だけで引く。`..` を取りこぼしていればここに並ぶ。
+        // Search with a file condition only. If `..` were missed it would line up here.
         let search_fs = backend
             .create(&base, &SearchQuery::parse_omnibar_text("type:file"))
             .unwrap();
@@ -4043,19 +4303,20 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, vec!["report.txt", "report_2024.pdf"]);
-        // 上へ登らないこと（親を走査すると際限なく遡る）。
+        // It must not climb up (walking the parent would go back endlessly).
         assert!(
             !mock.get_calls().iter().any(|c| matches!(
                 c,
                 CallLog::ListDirectory(p)
                     if p == Path::new("https://contoso.sharepoint.com/sites/Team/Shared%20Documents")
             )),
-            "親（..）へは走査しないべき: {:?}",
+            "it should not walk to the parent (..): {:?}",
             mock.get_calls()
         );
     }
 
-    /// `type:` / `after:` はクラウド基底でもそのまま効く（照合は FS 非依存の `SearchMatcher`）。
+    /// `type:` / `after:` take effect as they are on a cloud base too (the check is the
+    /// FS-independent `SearchMatcher`).
     #[test]
     fn cloud_backend_applies_type_filter() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -4086,7 +4347,8 @@ mod tests {
         let backend = CloudSearchBackend::new(resolver.clone(), no_tags());
         let result = backend.create(&abs_local_base(), &SearchQuery::new("x"));
         assert!(matches!(result, Err(AppError::InvalidPath(_))));
-        // 非対応の基底では解決へ行かない（無用な認証要求を出さない）。
+        // For an unsupported base it does not go to resolution (no needless authentication
+        // request is made).
         assert!(resolver.seen.lock().unwrap().is_empty());
     }
 
@@ -4105,22 +4367,22 @@ mod tests {
             backends
                 .iter()
                 .any(|b| b.supports(&base, &SearchQuery::new("x"))),
-            "クラウド基底に対応するバックエンドが登録されているべき"
+            "a backend that supports a cloud base should be registered"
         );
-        // `content:` 付きでもクラウドバックエンドが引き受ける。使えるかどうかは基底 FS の
-        // 能力宣言次第で、それは `create` の中でしか分からない。
+        // The cloud backend accepts it even with `content:`. Whether it can be used depends on the
+        // capability declaration of the base file system, which is known only inside `create`.
         assert!(
             backends
                 .iter()
                 .any(|b| b.supports(&base, &SearchQuery::parse_omnibar_text("content:needle"))),
-            "クラウド基底は条件によらず引き受けるべき"
+            "a cloud base should be accepted regardless of the conditions"
         );
     }
 
-    // ─── 結果項目の所在＝「場所」列（#1303）───────────────────────────────
+    // ─── Location of a result item = the "Location" column (#1303) ───────────────────────────────
 
-    /// パスごとの列挙を仕込める基底 FS。ローカルでは作れない名前（区切りを含む等）で
-    /// 走査を試すために使う。
+    /// A base file system into which a listing per path can be loaded. Used to try the walk with
+    /// names that cannot be created locally (containing the separator, etc.).
     struct WalkMock {
         listings: std::collections::HashMap<PathBuf, Vec<FileItem>>,
     }
@@ -4148,16 +4410,19 @@ mod tests {
         }
     }
 
-    /// **区切りを含むフォルダー名でも所在の段が割れない**（#1645 レビュー）。
+    /// **A level of the location is not split even for a folder name containing the separator**
+    /// (#1645 review).
     ///
-    /// Google Drive はフォルダー名に `/` を置ける。所在を「区切りで連結した 1 本の文字列」で
-    /// 運んでいた頃は、`2024/Q1` という 1 つのフォルダーが階層再現コピーで `2024` → `Q1` の
-    /// 2 段として作られた——しかも割った各片は実名として妥当なので、後段の検査でも気付けない。
-    /// 走査はセグメントのまま積むので、ここは 1 段のままでなければならない。
+    /// Google Drive allows `/` in a folder name. In the days when the location was carried as "one
+    /// string concatenated with the separator", a single folder `2024/Q1` was created as 2 levels,
+    /// `2024` → `Q1`, by a hierarchy-preserving copy — and since each split piece is valid as a
+    /// real name, even a later check could not notice. The walk stacks the segments as they are, so
+    /// this must stay one level.
     #[test]
     fn a_folder_name_containing_the_separator_stays_one_segment() {
-        // 走査の起点は基点の FS 境界表記＝フラット id では**裸の id**。子は列挙が返した
-        // `item.path` をそのまま辿るので `gdrive://{id}` の形になる。
+        // The origin of the walk is the FS boundary notation of the origin = a **bare id** for flat
+        // ids. The children follow the `item.path` the enumeration returned as it is, so they take
+        // the form `gdrive://{id}`.
         let root = PathBuf::from("root");
         let sub = PathBuf::from("gdrive://sub");
         let mut listings = std::collections::HashMap::new();
@@ -4190,18 +4455,23 @@ mod tests {
             SearchQuery::new("report"),
         );
         let hits = collect_directory(&fs, &search_url()).unwrap();
-        assert_eq!(hits.len(), 1, "配下のファイルが 1 件見つかるべき");
-        let location = hits[0].relative_dir.as_ref().expect("所在を持つ");
+        assert_eq!(hits.len(), 1, "one file below should be found");
+        let location = hits[0].relative_dir.as_ref().expect("it has a location");
         assert_eq!(
             location.segments().len(),
             1,
-            "区切りを含む名前でも 1 段（割れると別の場所へ配置される）"
+            "one level even for a name containing the separator (if split, it is placed in another location)"
         );
         assert_eq!(location.segments()[0].as_ref(), "2024/Q1");
-        assert_eq!(location.display(), "2024/Q1", "表示は名前そのもの");
+        assert_eq!(
+            location.display(),
+            "2024/Q1",
+            "the display is the name itself"
+        );
     }
 
-    /// 結果を `(名前, 所在)` の組で名前昇順に集める。所在は [`FileItem::relative_dir`]。
+    /// Collects the results as `(name, location)` pairs in ascending name order. The location is
+    /// [`FileItem::relative_dir`].
     fn found_locations(fs: &dyn FileSystem) -> Vec<(String, Option<String>)> {
         let mut rows: Vec<(String, Option<String>)> = collect_directory(fs, &search_url())
             .unwrap()
@@ -4217,7 +4487,8 @@ mod tests {
         rows
     }
 
-    /// 所在は検索起点からの名前チェーン。起点直下は `None`（＝「場所」列は空欄）。
+    /// The location is the chain of names from the search origin. Directly under the origin it is
+    /// `None` (= the "Location" column is blank).
     #[test]
     fn results_carry_their_location_relative_to_the_base() {
         let temp = tempfile::tempdir().unwrap();
@@ -4237,13 +4508,14 @@ mod tests {
         );
     }
 
-    /// **フラット id のクラウドでも所在が出る（#1303 の核心）。** 項目の `path` は
-    /// `gdrive://{id}` で親を辿る手段が無く、パスから相対化する実装ではここが空になる。
-    /// 所在を走査が組んでいることの対照として、`path` に祖先が無いことも併せて固定する。
+    /// **The location appears even on a flat-id cloud (the core of #1303).** The `path` of an item
+    /// is `gdrive://{id}` with no means to walk to the parent, and an implementation that
+    /// relativizes from the path would leave this empty. As a control showing that the walk builds
+    /// the location, the fact that `path` has no ancestors is pinned as well.
     ///
-    /// 区切りは **URL の `/`**（ローカル基底の `\` とは違う）。パンくず・アドレスバーが
-    /// クラウドの階層を `/` で見せているので、列だけ `\` にすると同じ階層が画面の場所に
-    /// よって違う顔で出る。
+    /// The separator is **the URL's `/`** (unlike the `\` of a local base). The breadcrumbs and the
+    /// address bar show the cloud hierarchy with `/`, so if only the column used `\`, the same
+    /// hierarchy would show a different face depending on the location on screen.
     #[test]
     fn flat_id_cloud_results_carry_their_location() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -4283,8 +4555,9 @@ mod tests {
                 ("report3.txt".to_string(), Some("sub/deep".to_string())),
             ]
         );
-        // 対照: 所在は `path` からは復元できない。`path` は不透明な id ひとつで、祖先の
-        // 名前（`sub` / `deep`）をどこにも含まない——パスを相対化する実装ならここが空になる。
+        // Control: the location cannot be restored from `path`. `path` is a single opaque id and
+        // contains the names of the ancestors (`sub` / `deep`) nowhere — an implementation that
+        // relativizes the path would leave this empty.
         let deep = collect_directory(search_fs.as_ref(), &search_url())
             .unwrap()
             .into_iter()
@@ -4294,17 +4567,19 @@ mod tests {
         let path_text = deep.path.to_string_lossy();
         assert!(
             !path_text.contains("sub") && !path_text.contains("deep"),
-            "path に祖先の名前は含まれない: {path_text}"
+            "path does not contain the names of the ancestors: {path_text}"
         );
     }
 
-    /// 空フォルダー検索（#941）の結果は**親フレームから流れる**ので、所在は親の所在。
-    /// 自分自身の名前を所在に含めてしまうと、列と名前が同じ語を二重に並べる。
+    /// The results of an empty-folder search (#941) **flow from the parent frame**, so the
+    /// location is the location of the parent. Including its own name in the location would line
+    /// up the same word twice in the column and the name.
     #[test]
     fn empty_folder_hits_carry_the_location_of_their_parent() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // 親はファイルを持つので非空。その直下の空フォルダーが最外殻になる。
+        // The parent has a file, so it is non-empty. The empty folders directly under it become the
+        // outermost.
         fs::create_dir(base.join("parent")).unwrap();
         fs::write(base.join("parent").join("keep.txt"), b"x").unwrap();
         fs::create_dir(base.join("parent").join("hollow")).unwrap();
@@ -4315,8 +4590,9 @@ mod tests {
         );
     }
 
-    /// 区切り文字は**基底の種別**で決まる（#1303）。ローカルは Windows の `\`、クラウド 5 系統は
-    /// URL の `/`。クラウドを 1 つでも取りこぼすと、そのサービスだけ列が別の流儀になる。
+    /// The separator is decided by **the kind of the base** (#1303). Local is the Windows `\`, the 5
+    /// cloud families are the URL `/`. Missing even one cloud would make only that service's
+    /// column use another style.
     #[test]
     fn location_separator_follows_the_base_kind() {
         assert_eq!(location_separator(&abs_local_base()), '\\');
@@ -4341,14 +4617,15 @@ mod tests {
             assert_eq!(
                 location_separator(base),
                 '/',
-                "クラウド基底は URL の区切り: {}",
+                "a cloud base uses the URL separator: {}",
                 base.to_string_lossy()
             );
         }
     }
 
-    /// URL 系クラウド（Dropbox）でも走査が所在を組む。**基底 URL の文字列相対化ではない**——
-    /// 区切りが `/` なのは基底の種別で決めているからで、`path` を切った結果ではない。
+    /// The walk builds the location on a URL-kind cloud (Dropbox) too. **It is not a string
+    /// relativization of the base URL** — the separator is `/` because it is decided by the kind of
+    /// the base, not as the result of cutting `path`.
     #[test]
     fn url_cloud_results_carry_their_location_with_url_separator() {
         let home = "https://www.dropbox.com/home";
@@ -4382,7 +4659,7 @@ mod tests {
         );
     }
 
-    // ─── 接続型（SFTP / FTP / WebDAV / S3）基底（#1388）─────────────────────
+    // ─── Connection file system (SFTP / FTP / WebDAV / S3) base (#1388) ─────────────────────
 
     fn sftp_base(path: &str) -> VirtualPath {
         VirtualPath::Sftp {
@@ -4393,7 +4670,8 @@ mod tests {
         }
     }
 
-    /// `/home/alice` 配下に `report.txt`・`sub/Report2.txt`・`sub/deeper/report3.txt` を持つ接続型 FS。
+    /// A connection file system with `report.txt`, `sub/Report2.txt` and `sub/deeper/report3.txt`
+    /// under `/home/alice`.
     fn sftp_tree_mock() -> Arc<MockFileSystem> {
         let mock = Arc::new(MockFileSystem::new(vec![]));
         mock.set_directory_listing(
@@ -4422,7 +4700,8 @@ mod tests {
         mock
     }
 
-    /// 5 種の接続型基底だけを、条件によらず引き受ける。クラウド・ローカルは別バックエンドの領分。
+    /// Accepts only the 5 kinds of connection base, regardless of the conditions. Cloud and local
+    /// are the domain of other backends.
     #[test]
     fn connection_backend_supports_only_connection_bases() {
         let backend = ConnectionSearchBackend::new(stub_resolver(None), no_tags());
@@ -4465,12 +4744,12 @@ mod tests {
         for base in &connection_bases {
             assert!(
                 backend.supports(base, &q),
-                "接続型基底を引き受けるべき: {}",
+                "a connection base should be accepted: {}",
                 base.to_string_lossy()
             );
             assert!(
                 backend.supports(base, &SearchQuery::parse_omnibar_text("content:needle")),
-                "content: 付きでも引き受けるべき: {}",
+                "it should be accepted even with content: {}",
                 base.to_string_lossy()
             );
         }
@@ -4482,15 +4761,15 @@ mod tests {
             &q
         ));
         assert!(!backend.supports(&gdrive_root(), &q));
-        // 非接続型を create に渡されたら静かに走査せず断る。
+        // If a non-connection base is passed to create, it refuses instead of silently walking.
         assert!(matches!(
             backend.create(&abs_local_base(), &q),
             Err(AppError::InvalidPath(_))
         ));
     }
 
-    /// 本番のレジストリ（`build_search_backends`）に登録されており、SFTP 基点の検索が
-    /// 先頭一致で接続型バックエンドへ届いて走査される。
+    /// It is registered in the production registry (`build_search_backends`), and a search from an
+    /// SFTP origin reaches the connection backend by first match and is walked.
     #[test]
     fn registry_selects_connection_backend_for_sftp_base() {
         let mock = sftp_tree_mock();
@@ -4505,7 +4784,7 @@ mod tests {
         let backend = backends
             .iter()
             .find(|b| b.supports(&base, &q))
-            .expect("接続型基底に対応するバックエンドが登録されているべき");
+            .expect("a backend that supports a connection base should be registered");
         let search_fs = backend.create(&base, &q).unwrap();
         let mut names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
             .unwrap()
@@ -4516,8 +4795,9 @@ mod tests {
         assert_eq!(names, vec!["Report2.txt", "report.txt", "report3.txt"]);
     }
 
-    /// 走査の起点はサーバー上のパス（`to_fs_path()`）。正規 URL（`sftp://…`）を渡すと実 FS では
-    /// 存在しないパスを引き、結果が静かに 0 件になる。
+    /// The origin of the walk is the path on the server (`to_fs_path()`). Passing the canonical URL
+    /// (`sftp://…`) would look up a path that does not exist on a real file system, and the results
+    /// would silently become 0 items.
     #[test]
     fn connection_backend_walk_root_is_the_server_path() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -4531,7 +4811,7 @@ mod tests {
         assert_eq!(
             mock.get_calls(),
             vec![CallLog::ListDirectory(PathBuf::from("/home/alice"))],
-            "起点はサーバー上のパスで列挙するべき: {:?}",
+            "the origin should be enumerated with the path on the server: {:?}",
             mock.get_calls()
         );
     }
@@ -4552,19 +4832,20 @@ mod tests {
         assert_eq!(names, vec!["Report2.txt", "report.txt", "report3.txt"]);
         assert!(
             !names.iter().any(|n| n == ".."),
-            "親への項目は出さない: {names:?}"
+            "no item for the parent is produced: {names:?}"
         );
         assert!(
             mock.get_calls().iter().any(|c| matches!(
                 c,
                 CallLog::ListDirectory(p) if p == Path::new("/home/alice/sub/deeper")
             )),
-            "子フォルダーの列挙は item.path をそのまま渡すべき: {:?}",
+            "the enumeration of a child folder should pass item.path as it is: {:?}",
             mock.get_calls()
         );
     }
 
-    /// 「場所」列の区切りは接続型でも `/`（ローカルのバックスラッシュではない）。
+    /// The separator of the "Location" column is `/` for a connection file system too (not the
+    /// local backslash).
     #[test]
     fn connection_results_location_uses_slash() {
         let mock = sftp_tree_mock();
@@ -4579,7 +4860,8 @@ mod tests {
         assert_eq!(location_separator(&sftp_base("/home/alice")), '/');
     }
 
-    /// `in:`（複数起点）は断る。黙って無視すると、限定したつもりが全体検索になる。
+    /// `in:` (multiple origins) is refused. Ignoring it silently would turn a search that was meant
+    /// to be limited into a search of everything.
     #[test]
     fn connection_backend_refuses_in() {
         let backend =
@@ -4590,12 +4872,13 @@ mod tests {
         );
         match result {
             Err(AppError::SearchUnsupported(_)) => {}
-            Err(e) => panic!("SearchUnsupported になるべき: {e:?}"),
-            Ok(_) => panic!("in: は断るべき"),
+            Err(e) => panic!("it should be SearchUnsupported: {e:?}"),
+            Ok(_) => panic!("in: should be refused"),
         }
     }
 
-    /// `content:` は接続型では走査で引き受ける（クラウドと違い代替の全文検索が無い）。
+    /// `content:` is accepted by a walk on a connection file system (unlike the clouds there is no
+    /// alternative full-text search).
     #[test]
     fn connection_backend_accepts_content_search() {
         let mock = Arc::new(MockFileSystem::new(vec![]));
@@ -4617,7 +4900,7 @@ mod tests {
                 &sftp_base("/home/alice"),
                 &SearchQuery::parse_omnibar_text("content:needle"),
             )
-            .expect("content: は接続型で引き受ける");
+            .expect("content: is accepted on a connection file system");
         let names: Vec<String> = collect_directory(search_fs.as_ref(), &search_url())
             .unwrap()
             .iter()
@@ -4626,7 +4909,8 @@ mod tests {
         assert_eq!(names, vec!["a.txt"]);
     }
 
-    /// 1 つのフォルダーの列挙だけを指定のエラーで失敗させる基底 FS。他は `MockFileSystem` に委譲する。
+    /// A base file system that fails the enumeration of only one folder with a given error. The
+    /// rest is delegated to `MockFileSystem`.
     struct FailingListFs {
         inner: Arc<MockFileSystem>,
         fail_at: PathBuf,
@@ -4656,8 +4940,9 @@ mod tests {
         }
     }
 
-    /// `/base` 直下に `sub`（列挙が失敗する）と、その後ろに `sub2/report2.txt` を持つ木。
-    /// `base` は `/home/alice` 相当のサーバーパスでもローカルパスでも同じ形で使う。
+    /// A tree with `sub` directly under `/base` (its enumeration fails) and `sub2/report2.txt`
+    /// after it. `base` is used in the same form whether it is a server path equivalent to
+    /// `/home/alice` or a local path.
     fn tree_failing_at_sub(base: &str, error: fn() -> AppError) -> (Arc<FailingListFs>, PathBuf) {
         let mock = Arc::new(MockFileSystem::new(vec![]));
         mock.set_directory_listing(
@@ -4694,8 +4979,10 @@ mod tests {
         ))
     }
 
-    /// 接続型の基点で接続が失われたら、配下のフォルダーでも走査を打ち切ってエラーにする（#1388）。
-    /// 飛ばして続けると、残りのフォルダーごとに再接続を待った末、欠けた結果が完了したように出る。
+    /// If the connection is lost at a connection file system origin, the walk is cut off and made
+    /// an error at a folder below it too (#1388). Skipping and continuing would wait for a
+    /// reconnect for each remaining folder, and in the end the missing results would appear as if
+    /// completed.
     #[test]
     fn connection_walk_stops_when_the_connection_is_lost() {
         let (fs, sub2) = tree_failing_at_sub("/home/alice", connection_reset);
@@ -4707,18 +4994,19 @@ mod tests {
         let result = collect_directory(&search_fs, &search_url());
         assert!(
             matches!(result, Err(AppError::Io(_))),
-            "接続の喪失はエラーで返すべき: {result:?}"
+            "the loss of the connection should be returned as an error: {result:?}"
         );
         assert!(
             !fs.inner
                 .get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::ListDirectory(p) if *p == sub2)),
-            "接続を失った後のフォルダーを列挙しに行ってはならない"
+            "it must not go to enumerate a folder after the connection was lost"
         );
     }
 
-    /// フォルダー固有の失敗（権限不足）は接続型でも従来どおり飛ばして続ける。
+    /// A failure specific to a folder (insufficient permission) is skipped and the walk continues
+    /// as before on a connection file system too.
     #[test]
     fn connection_walk_skips_a_folder_it_may_not_read() {
         let (fs, _) = tree_failing_at_sub("/home/alice", || {
@@ -4735,15 +5023,17 @@ mod tests {
         assert_eq!(names, vec!["report.txt", "report2.txt"]);
     }
 
-    /// 内容照合（`content:`）で、指定のファイルの読み取りだけを切断で失敗させる基底 FS。
-    /// `at_open` が真なら開く時点で、偽なら読み口が最初の `read` で切断を返す。
+    /// A base file system that fails, by a disconnection, only the read of a given file in the
+    /// content check (`content:`). If `at_open` is true it fails at the time of opening; if false
+    /// the reader returns the disconnection at the first `read`.
     struct FailingReadFs {
         inner: Arc<MockFileSystem>,
         fail_at: PathBuf,
         at_open: bool,
     }
 
-    /// 最初の `read` で接続断を返す読み口（ストリームの途中で切れた形）。
+    /// A reader that returns a connection loss at the first `read` (the shape of being cut midway
+    /// through the stream).
     struct ResetReader;
 
     impl std::io::Read for ResetReader {
@@ -4792,8 +5082,9 @@ mod tests {
         }
     }
 
-    /// `base` 直下にファイル `a.txt`（読むと切断）と `b.txt`（`needle` を含む）だけを持つ木。
-    /// サブフォルダーが無いので、列挙の側で接続の喪失に気づく機会は無い。
+    /// A tree with only the files `a.txt` (disconnects when read) and `b.txt` (contains `needle`)
+    /// directly under `base`. There is no subfolder, so the enumeration side has no chance to
+    /// notice the loss of the connection.
     fn files_failing_read_at_a(base: &str, at_open: bool) -> Arc<FailingReadFs> {
         let mock = Arc::new(MockFileSystem::new(vec![]));
         mock.set_directory_listing(
@@ -4811,8 +5102,9 @@ mod tests {
         })
     }
 
-    /// 内容照合で開く時点の接続喪失も、接続型の基点ではエラーにする（PR#2431 の指摘）。
-    /// 不一致に畳むと、後に列挙が無いので欠けた結果のまま `Ok` で終わる。
+    /// A loss of the connection at the time of opening in the content check is also made an error
+    /// at a connection file system origin (a finding on PR#2431). Collapsing it into a mismatch
+    /// would end with `Ok` and the results still missing, because no enumeration follows.
     #[test]
     fn connection_content_search_stops_when_open_loses_the_connection() {
         let fs = files_failing_read_at_a("/home/alice", true);
@@ -4824,11 +5116,12 @@ mod tests {
         let result = collect_directory(&search_fs, &search_url());
         assert!(
             matches!(result, Err(AppError::Io(_))),
-            "開く時点の接続喪失はエラーで返すべき: {result:?}"
+            "a loss of the connection at the time of opening should be returned as an error: {result:?}"
         );
     }
 
-    /// 読み取り途中の切断（ストリームで初めて見える）も同じくエラーにする。
+    /// A disconnection midway through the read (first seen in the stream) is made an error in the
+    /// same way.
     #[test]
     fn connection_content_search_stops_when_the_read_loses_the_connection() {
         let fs = files_failing_read_at_a("/home/alice", false);
@@ -4840,11 +5133,12 @@ mod tests {
         let result = collect_directory(&search_fs, &search_url());
         assert!(
             matches!(result, Err(AppError::Io(_))),
-            "読み取り途中の切断はエラーで返すべき: {result:?}"
+            "a disconnection midway through the read should be returned as an error: {result:?}"
         );
     }
 
-    /// ローカル基点では内容照合の読み取り失敗は従来どおり不一致で、走査は続く。
+    /// At a local origin, a read failure in the content check is a mismatch as before, and the walk
+    /// continues.
     #[test]
     fn local_content_search_still_treats_a_failed_read_as_a_mismatch() {
         let fs = files_failing_read_at_a("C:/base", false);
@@ -4861,8 +5155,9 @@ mod tests {
         assert_eq!(names, vec!["b.txt"]);
     }
 
-    /// ローカル基点は切断系のエラーでも従来どおり飛ばす（NAS の一時的な不調で検索全体を
-    /// 止めない）。打ち切りは接続型の基点に限る。
+    /// A local origin skips a folder as before even on a disconnection-type error (a temporary
+    /// glitch of a NAS does not stop the whole search). The cut-off is limited to connection file
+    /// system origins.
     #[test]
     fn local_walk_still_skips_a_disconnected_folder() {
         let (fs, _) = tree_failing_at_sub("C:/base", connection_reset);
@@ -4880,18 +5175,18 @@ mod tests {
         assert_eq!(names, vec!["report.txt", "report2.txt"]);
     }
 
-    // ─── サーバーサイド検索（#1301）───────────────────────────────────────
+    // ─── Server-side search (#1301) ───────────────────────────────────────
 
-    /// サーバーサイド検索を持つ基底 FS のスタブ。`supports_search` の答えと、`search` が
-    /// 受け取った引数・返す項目を差し替えられる。
+    /// A stub of a base file system that has a server-side search. The answer of `supports_search`
+    /// and the arguments `search` received and the items it returns can be swapped.
     struct SearchableMock {
-        /// `supports_search` が返す値。
+        /// The value `supports_search` returns.
         capable: bool,
-        /// `search` が sink へ流す項目（1 バッチ）。
+        /// The items `search` flows to the sink (1 batch).
         results: Vec<FileItem>,
-        /// `search` が受け取った (base, query) の記録。呼ばれなければ空のまま。
+        /// A record of the (base, query) `search` received. Stays empty if never called.
         searched: std::sync::Mutex<Vec<(PathBuf, SearchQuery)>>,
-        /// 走査経路へ落ちたことを検出するための一覧応答。
+        /// The listing response used to detect that it fell to the walk route.
         listing: Vec<FileItem>,
     }
 
@@ -4905,7 +5200,8 @@ mod tests {
             })
         }
 
-        /// 走査経路で列挙される項目を仕込んだスタブ（サーバーサイド検索は非対応）。
+        /// A stub loaded with the items enumerated on the walk route (server-side search is
+        /// unsupported).
         fn walkable(listing: Vec<FileItem>) -> Arc<Self> {
             Arc::new(Self {
                 capable: false,
@@ -4971,10 +5267,12 @@ mod tests {
         }
     }
 
-    /// 基底 FS がサーバーサイド検索を宣言していれば、走査ではなく検索 API を使う。
+    /// If the base file system declares a server-side search, the search API is used instead of a
+    /// walk.
     ///
-    /// 観測点は **`list_directory` が 1 度も呼ばれないこと**。結果だけを見ると、走査経路でも
-    /// 同じ項目が出せてしまい経路の取り違えを検出できない。
+    /// The observation point is **that `list_directory` is never called**. Looking at the results
+    /// alone, the walk route could produce the same items and a mix-up of routes could not be
+    /// detected.
     #[test]
     fn cloud_backend_uses_server_search_when_the_base_fs_declares_it() {
         let mock = SearchableMock::new(
@@ -4995,8 +5293,13 @@ mod tests {
         assert_eq!(items[0].name, "report.txt");
 
         let searched = mock.searched.lock().unwrap();
-        assert_eq!(searched.len(), 1, "検索 API を 1 度だけ呼ぶべき");
-        // 起点は FS 境界の表記（`to_fs_path()`）。正規 URL を渡すと実 FS では別物になる。
+        assert_eq!(
+            searched.len(),
+            1,
+            "the search API should be called exactly once"
+        );
+        // The origin is the FS boundary notation (`to_fs_path()`). Passing the canonical URL would
+        // be a different thing on a real file system.
         assert_eq!(
             searched[0].0,
             PathBuf::from("https://www.dropbox.com/home/Work")
@@ -5004,7 +5307,8 @@ mod tests {
         assert_eq!(searched[0].1, SearchQuery::new("report"));
     }
 
-    /// 宣言が偽なら従来どおり走査へ落ちる（能力の有無だけで経路が決まる）。
+    /// If the declaration is false it falls back to a walk as before (the route is decided by the
+    /// presence of the capability alone).
     #[test]
     fn cloud_backend_falls_back_to_walk_when_server_search_is_unavailable() {
         let mock = SearchableMock::walkable(vec![cloud_item(
@@ -5021,13 +5325,13 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(
             mock.searched.lock().unwrap().is_empty(),
-            "非対応を宣言した FS の検索 API を呼んではいけない"
+            "the search API of a file system that declared it unsupported must not be called"
         );
     }
 
-    /// サーバーサイド検索が使えない基底で `content:` を指定したら、黙って条件を落とさず
-    /// [`AppError::SearchUnsupported`] にする。走査での内容照合は全ファイルのダウンロードに
-    /// なるため引き受けられない。
+    /// If `content:` is specified on a base where the server-side search cannot be used, the
+    /// condition is not dropped silently and the result is [`AppError::SearchUnsupported`]. A
+    /// content check by a walk would mean downloading every file, so it cannot be accepted.
     #[test]
     fn cloud_backend_rejects_content_search_without_server_search() {
         let mock = SearchableMock::walkable(vec![]);
@@ -5043,7 +5347,8 @@ mod tests {
         );
     }
 
-    /// サーバーサイド検索が使えるなら `content:` はそのまま通る（#800 のクラウド分）。
+    /// If the server-side search can be used, `content:` passes through as it is (the cloud part of
+    /// #800).
     #[test]
     fn cloud_backend_accepts_content_search_with_server_search() {
         let mock = SearchableMock::new(true, vec![]);
@@ -5052,25 +5357,27 @@ mod tests {
         let search_fs = backend.create(&dropbox_base(), &query).unwrap();
         collect_directory(search_fs.as_ref(), &search_url()).unwrap();
 
-        // 内容条件は落とさずそのまま FS へ渡る（サーバーの全文索引が答えになる）。
+        // The content condition is not dropped and is passed to the file system as it is (the
+        // server's full-text index becomes the answer).
         assert_eq!(mock.searched.lock().unwrap()[0].1, query);
     }
 
-    /// **サーバーの答えをそのまま信じない。** 検索 API の語義は `SearchQuery` と一致しない
-    /// （`type:` の拡張子グループを表現できない、語の分かち書きが違う）ため、名前・種類・
-    /// 更新日時は `SearchMatcher` で再判定してから出す。
+    /// **Do not trust the server's answer as it is.** The semantics of the search API do not match
+    /// `SearchQuery` (the extension groups of `type:` cannot be expressed, the word segmentation
+    /// differs), so the name, type and modified time are re-judged by `SearchMatcher` before being
+    /// output.
     ///
-    /// 再照合を外すと 3 件すべてが並ぶので、この観測点は落ちる。
+    /// Without the re-check all 3 items would line up, so this observation point fails.
     #[test]
     fn server_search_results_are_rechecked_against_metadata_conditions() {
         let mock = SearchableMock::new(
             true,
             vec![
-                // 条件どおり。
+                // As per the conditions.
                 cloud_item("holiday_report.png", "box://f1", false),
-                // サーバーが名前条件を緩く拾った（term に一致しない）。
+                // The server picked up the name condition loosely (does not match the term).
                 cloud_item("holiday.png", "box://f2", false),
-                // サーバーが種類を絞れなかった（`type:image` に一致しない）。
+                // The server could not narrow by type (does not match `type:image`).
                 cloud_item("report.txt", "box://f3", false),
             ],
         );
@@ -5087,9 +5394,10 @@ mod tests {
         assert_eq!(names, vec!["holiday_report.png"]);
     }
 
-    /// 検索 API が親（`..`）を返してきても結果には出さない。`ParentDir` は `Directory` では
-    /// ないため `type:file` のようなファイル条件に素通りで一致し、開くことも消すこともできない
-    /// 項目が並ぶ（走査経路で同じ罠を踏んだのが #652）。
+    /// Even if the search API returns the parent (`..`), it is not put in the results. `ParentDir`
+    /// is not a `Directory`, so it would slip through and match a file condition such as
+    /// `type:file`, and an item that can be neither opened nor deleted would line up (#652 stepped
+    /// on the same trap on the walk route).
     #[test]
     fn server_search_never_yields_parent_entries() {
         let mock = SearchableMock::new(
@@ -5123,7 +5431,7 @@ mod tests {
         assert_eq!(names, vec!["report.txt"]);
     }
 
-    // ─── ごみ箱基点の検索（#1586）──────────────────────────────────────────
+    // ─── Search from a Recycle Bin origin (#1586) ──────────────────────────────────────────
 
     use crate::domain::file_system::ShellActionFileSystem;
     use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
@@ -5132,28 +5440,31 @@ mod tests {
         VirtualPath::from_shell(RECYCLE_BIN_PARSING_NAME.to_string())
     }
 
-    /// ごみ箱の一覧が返す項目。**`path` は難読化された実体パス**（`SIGDN_DESKTOPABSOLUTEPARSING`）
-    /// で、名前だけが元のファイル名（`SIGDN_PARENTRELATIVEFORUI`）——#1564 の実測どおり。
-    /// この食い違いが「ローカル FS で `$Recycle.Bin` を走査しても目的の物は見つからない」理由。
+    /// An item that the Recycle Bin listing returns. **`path` is an obfuscated actual path**
+    /// (`SIGDN_DESKTOPABSOLUTEPARSING`), and only the name is the original file name
+    /// (`SIGDN_PARENTRELATIVEFORUI`) — as measured in #1564. This mismatch is why "walking
+    /// `$Recycle.Bin` with the local file system does not find the wanted item".
     fn bin_item(name: &str, mangled: &str) -> FileItem {
         FileItem::new(
             name.to_string(),
             PathBuf::from(format!(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\{mangled}")),
             FileType::File,
             4096,
-            // シェルの列挙はサイズと更新日時を載せる（#1571）。**実在しない形を fixture に
-            // 置かない**——0 / `None` のままにすると、この mock を使うテストが「値が無い前提」
-            // でも通ってしまう（#1572 の教訓）。
+            // The shell's enumeration carries the size and the modified time (#1571). **Do not put a
+            // shape that does not exist in the fixture** — leaving 0 / `None` would let a test using
+            // this mock pass even on the premise that "there is no value" (the lesson of #1572).
             Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200)),
             0,
         )
     }
 
-    /// ごみ箱を平坦に列挙し、復元（シェル操作）も引き受ける基底 FS のスタブ。
+    /// A stub of a base file system that enumerates the Recycle Bin flat and also takes the
+    /// restore (a shell operation).
     ///
-    /// `capable` は実 `ShellFileSystem::supports_search` の答えを外から与えるための旗で、
-    /// 判定そのもののテストは実装側（`shell_filesystem.rs`）が持つ。ここで見たいのは
-    /// **バックエンドがその答えにどう従うか**。
+    /// `capable` is a flag for giving, from outside, the answer of the real
+    /// `ShellFileSystem::supports_search`; the tests of the judgment itself are held by the
+    /// implementation side (`shell_filesystem.rs`). What is to be seen here is **how the backend
+    /// follows that answer**.
     struct RecycleBinMock {
         capable: bool,
         listing: Vec<FileItem>,
@@ -5274,19 +5585,21 @@ mod tests {
         }
     }
 
-    /// 基底がごみ箱なら引き受ける。他のシェル名前空間・ローカル・クラウドは引き受けない
-    /// （引き受けてしまうと、PC やネットワークの検索がシェル越しの列挙に化ける）。
+    /// Accepts it if the base is the Recycle Bin. Other shell namespaces, local and cloud are not
+    /// accepted (accepting them would turn a search of This PC or the network into an enumeration
+    /// through the shell).
     #[test]
     fn recycle_bin_backend_supports_only_the_bin() {
         let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
         let q = SearchQuery::new("x");
         assert!(backend.supports(&recycle_bin_base(), &q));
-        // 条件では外さない（可否の宣言は基底 FS が持つ）。
+        // It is not excluded by conditions (the declaration of capability is held by the base file
+        // system).
         assert!(backend.supports(
             &recycle_bin_base(),
             &SearchQuery::parse_omnibar_text("content:needle")
         ));
-        // 別のシェル名前空間（PC）。
+        // Another shell namespace (This PC).
         assert!(!backend.supports(
             &VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
             &q
@@ -5295,15 +5608,18 @@ mod tests {
         assert!(!backend.supports(&dropbox_base(), &q));
     }
 
-    /// ごみ箱**配下**（削除済みフォルダー）を基点にした検索は引き受けない（PR#1603 レビュー P2）。
+    /// A search whose origin is **below** the Recycle Bin (a deleted folder) is not accepted (PR#1603
+    /// review P2).
     ///
-    /// 引き受けると列挙されるのはそのフォルダーの中身で、`undelete` verb を持たない＝復元
-    /// できない——**再帰しない設計で防いだはずの「押せるのに実らない」を、基点を下げる経路から
-    /// 作ってしまう**。引き受けなければ「この場所では検索できません」のトーストへ落ちる。
+    /// If accepted, what is enumerated is the contents of that folder, which has no `undelete` verb
+    /// = cannot be restored — **it would create, by the route of lowering the origin, the "can be
+    /// pressed but bears no fruit" that the no-recursion design was supposed to prevent**. If not
+    /// accepted, it falls to the toast "Cannot search from this location".
     ///
-    /// この形自体は現状シェルが解決せず生成もされない（#1604 の実測）ので、**いま塞いでいるのは
-    /// 到達可能な穴ではなく将来の素通し**。文脈の述語（`is_recycle_bin()`）も #1604 でルート
-    /// 一致へ揃えたため、ここは 2 つの述語が食い違わないことも併せて固定する。
+    /// This shape itself is currently not resolved by the shell and not even generated (measured in
+    /// #1604), so **what is closed now is not a reachable hole but a future pass-through**. The
+    /// context predicate (`is_recycle_bin()`) was also aligned to root matching in #1604, so this
+    /// also pins that the two predicates do not disagree.
     #[test]
     fn recycle_bin_backend_rejects_a_base_below_the_bin_root() {
         let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
@@ -5311,10 +5627,10 @@ mod tests {
         let below = VirtualPath::from_shell(format!(r"{RECYCLE_BIN_PARSING_NAME}\DeletedFolder"));
         assert!(
             !below.is_recycle_bin(),
-            "配下は文脈としてもごみ箱ではない（#1604 で揃えた）"
+            "below the bin is not the Recycle Bin as a context either (aligned in #1604)"
         );
         assert!(!backend.supports(&below, &q));
-        // レジストリ全体でも誰も引き受けない。
+        // Nobody in the whole registry accepts it either.
         let backends = build_search_backends(
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
@@ -5324,13 +5640,14 @@ mod tests {
         assert!(backends.iter().all(|b| !b.supports(&below, &q)));
     }
 
-    /// 引き受けるのは**シェル名前空間としての**ごみ箱だけで、`VirtualPath::is_recycle_bin` の
-    /// 透過（#1586 の導線判定）には乗らない。
+    /// Only the Recycle Bin **as a shell namespace** is accepted, and it does not ride on the
+    /// see-through of `VirtualPath::is_recycle_bin` (the route judgment of #1586).
     ///
-    /// 入れ子の `search://search://shell://…` は手打ちでしか作れない（`search_target` は基点を
-    /// 引き継ぐので入れ子にならない）が、ここで引き受けてしまうと `to_fs_path()` が
-    /// `search://…` を返し、基底の解決が [`AppError::InvalidPath`]（モーダル）で落ちる。
-    /// 引き受けなければ全バックエンドを素通りして「この場所では検索できません」のトーストになる。
+    /// A nested `search://search://shell://…` can only be made by typing it by hand (`search_target`
+    /// inherits the origin, so it does not nest), but if accepted here `to_fs_path()` would return
+    /// `search://…` and the resolution of the base would fail with [`AppError::InvalidPath`] (a
+    /// modal). If not accepted, it passes through every backend and becomes the toast "Cannot
+    /// search from this location".
     #[test]
     fn recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin() {
         let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
@@ -5340,13 +5657,14 @@ mod tests {
         };
         assert!(
             nested.is_recycle_bin(),
-            "文脈としてはごみ箱（この前提が崩れると本テストは無意味）"
+            "it is the Recycle Bin as a context (if this premise breaks, this test is meaningless)"
         );
         assert!(
             !backend.supports(&nested, &SearchQuery::new("outer")),
-            "基点まで透過する述語で引き受けると、解析名でない値をシェルへ渡すことになる"
+            "accepting with the predicate that sees through to the origin would pass a value that is not a parsing name to the shell"
         );
-        // レジストリ全体でも誰も引き受けない＝`SearchUnsupported` のトーストへ落ちる。
+        // Nobody in the whole registry accepts it either = it falls to the `SearchUnsupported`
+        // toast.
         let backends = build_search_backends(
             Arc::new(LocalFileSystem::new()),
             stub_resolver(None),
@@ -5360,9 +5678,10 @@ mod tests {
         );
     }
 
-    /// レジストリはごみ箱基底をこのバックエンドで受ける。**#1586 の実態はここ**——登録前は
-    /// どのバックエンドも `Shell` を引き受けず、検索そのものが「この場所では検索できません」で
-    /// 終わっていた（＝結果一覧が出ないので、導線の判定を直しても届かない）。
+    /// The registry receives the Recycle Bin base with this backend. **This is the reality of
+    /// #1586** — before the registration no backend accepted `Shell`, and the search itself ended
+    /// with "Cannot search from this location" (= no result list appears, so fixing the route
+    /// judgment would not have reached it).
     #[test]
     fn registry_routes_the_recycle_bin_to_the_recycle_bin_backend() {
         let backends = build_search_backends(
@@ -5376,22 +5695,26 @@ mod tests {
         let hit = backends
             .iter()
             .position(|b| b.supports(&base, &q))
-            .expect("ごみ箱基底を引き受けるバックエンドが登録されているべき");
-        // 既存の 2 つ（クラウド・再帰走査）はどちらもごみ箱を引き受けない。先頭一致で
-        // 選ばれたのが専用バックエンドであることを、後続が全て非対応であることで固定する。
+            .expect("a backend that accepts the Recycle Bin base should be registered");
+        // Neither of the existing 2 (cloud, recursive walk) accepts the Recycle Bin. That the one
+        // chosen by first match is the dedicated backend is pinned by all the following ones being
+        // unsupported.
         assert!(
             backends[hit + 1..].iter().all(|b| !b.supports(&base, &q)),
-            "ごみ箱を引き受けるバックエンドは 1 つだけであるべき"
+            "exactly one backend should accept the Recycle Bin"
         );
-        // 逆向き: 絶対ローカル基底がごみ箱バックエンドに先取りされていない（先頭に積んだので
-        // 順序を誤ると通常の検索がすべてシェル越しになる）。
+        // The other way: an absolute local base is not preempted by the Recycle Bin backend (it is
+        // stacked at the head, so a wrong order would turn every ordinary search into one through
+        // the shell).
         assert!(!backends[hit].supports(&abs_local_base(), &q));
     }
 
-    /// 平坦な列挙で答えを出せる条件なら、基底 FS の検索能力へ回す。
+    /// If the condition can be answered by a flat enumeration, it is routed to the search capability
+    /// of the base file system.
     ///
-    /// 観測点は**起点として渡るパスがシェルの解析名であること**。ここが `search://…` や
-    /// 正規 URL になると `SHCreateItemFromParsingName` が解決できず、型は通るのに 0 件になる。
+    /// The observation point is **that the path passed as the origin is the shell parsing name**. If
+    /// this became `search://…` or a canonical URL, `SHCreateItemFromParsingName` could not resolve
+    /// it, and the types would pass while the result became 0 items.
     #[test]
     fn recycle_bin_backend_searches_the_bin_flat_through_the_shell() {
         let mock = RecycleBinMock::new(
@@ -5411,24 +5734,32 @@ mod tests {
         assert_eq!(names, vec!["report.txt"]);
 
         let searched = mock.searched.lock().unwrap();
-        assert_eq!(searched.len(), 1, "ごみ箱を 1 度だけ列挙するべき");
+        assert_eq!(
+            searched.len(),
+            1,
+            "the Recycle Bin should be enumerated exactly once"
+        );
         assert_eq!(searched[0], PathBuf::from(RECYCLE_BIN_PARSING_NAME));
 
-        // 結果の `path` は難読化された実体パスのまま——復元（`undelete` verb）はこの形を取る。
+        // The `path` of the result stays the obfuscated actual path — the restore (the `undelete`
+        // verb) takes this form.
         assert_eq!(
             items[0].path,
             PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R0AK2OO.txt")
         );
     }
 
-    /// 引き受けられない条件（`content:` / `empty:folders`）は、**再帰走査へ落とさず**理由を返す。
+    /// A condition that cannot be accepted (`content:` / `empty:folders`) returns the reason
+    /// **without falling back to a recursive walk**.
     ///
-    /// クラウド（[`CloudSearchBackend`]）は走査という代替手段があるので落とすが、ごみ箱には
-    /// それが無い。黙って引き受けると、条件を満たすと確認できない項目を `SearchMatcher` が
-    /// 全件落とし、**エラーもなく 0 件**になる。
+    /// The cloud ([`CloudSearchBackend`]) falls back because it has the alternative means of a walk,
+    /// but the Recycle Bin has none. Silently accepting would make `SearchMatcher` drop every item
+    /// that cannot be confirmed to satisfy the condition, and it would be **0 items without any
+    /// error**.
     ///
-    /// 条件は**実際に非対応であり続けるもの**を使う。`after:` は #1571 で引き受ける側へ移った
-    /// ので、ここに残すと `capable=false` という実装があり得ない組み合わせを固定することになる。
+    /// Use a condition that **actually stays unsupported**. `after:` moved to the accepted side in
+    /// #1571, so leaving it here would pin a combination, `capable=false`, that the implementation
+    /// cannot produce.
     #[test]
     fn recycle_bin_backend_reports_conditions_it_cannot_answer() {
         let mock = RecycleBinMock::new(false, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
@@ -5444,15 +5775,17 @@ mod tests {
         );
         assert!(
             mock.searched.lock().unwrap().is_empty() && mock.listed.lock().unwrap().is_empty(),
-            "非対応と宣言した基底を走査で舐め直してはいけない"
+            "a base declared unsupported must not be re-scanned by a walk"
         );
     }
 
-    /// 検索結果の FS が**シェル操作の能力を見せる**こと（#1586 の導線の実行側）。
+    /// The file system of a search result **exposes the shell-action capability** (the execution
+    /// side of the route of #1586).
     ///
-    /// 復元（`FileOperationController::handle_restore_items`）は**現在地の FS**へ
-    /// `as_shell_actionable()` を尋ねる。ここが `None` だと、メニューに「元に戻す」が出ても
-    /// 押した瞬間に何も起きない——#1326 が潰した「押せるのに実らない」の再来になる。
+    /// The restore (`FileOperationController::handle_restore_items`) asks **the file system at the
+    /// current location** for `as_shell_actionable()`. If this is `None`, even when "Undo" (Restore)
+    /// appears in the menu nothing happens the moment it is pressed — the return of the "can be
+    /// pressed but bears no fruit" that #1326 stamped out.
     #[test]
     fn recycle_bin_search_results_expose_shell_actions_for_restore() {
         let mock = RecycleBinMock::new(true, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
@@ -5462,13 +5795,13 @@ mod tests {
             .unwrap();
         assert!(
             search_fs.as_shell_actionable().is_some(),
-            "検索結果からも復元できるよう、シェル操作の能力を基底へ委譲すべき"
+            "the shell-action capability should be delegated to the base so that a restore also works from the search results"
         );
     }
 
-    // ─── 外部索引（Everything, #651）─────────────────────────────────────────
+    // ─── External index (Everything, #651) ─────────────────────────────────────────
 
-    /// テスト用の [`SearchIndex`]。`covers` / `hits` / `fail` を固定できる。
+    /// A [`SearchIndex`] for tests. `covers` / `hits` / `fail` can be fixed.
     struct FakeIndex {
         covers: bool,
         hits: Vec<FileItem>,
@@ -5506,10 +5839,12 @@ mod tests {
         }
     }
 
-    /// 基底の絶対性・非ローカル種別・索引で表せない条件が可否に効く（設定のスイッチは効かない）。
-    /// `content:` の非対応は索引の構文（[`EverythingIndex::supports_query`]）が実際に持つ
-    /// 判定なので、常に真を返す `FakeIndex` ではなく実装を使う。**IPC は打たない**
-    /// ——`supports` は `supports_query` しか呼ばず、`covers`/`search` に触れない。
+    /// Whether the base is absolute, its non-local kind, and conditions the index cannot express
+    /// affect whether it is supported (the settings switch does not). The unsupportedness of
+    /// `content:` is a judgment the index syntax ([`EverythingIndex::supports_query`]) actually
+    /// holds, so the real implementation is used rather than a `FakeIndex` that always returns
+    /// true. **No IPC is made** — `supports` calls only `supports_query` and does not touch
+    /// `covers`/`search`.
     #[test]
     fn everything_backend_supports_only_absolute_local_bases_with_representable_conditions() {
         let backend = EverythingSearchBackend::new(
@@ -5522,28 +5857,29 @@ mod tests {
 
         assert!(backend.supports(&abs_local_base(), &q));
 
-        // 相対パス（CWD 依存）は非対応。
+        // A relative path (CWD dependent) is unsupported.
         assert!(!backend.supports(&VirtualPath::Physical(PathBuf::from("rel")), &q));
-        // 疑似ルート（`is_absolute()` が false）は非対応。
+        // A pseudo root (`is_absolute()` is false) is unsupported.
         assert!(!backend.supports(
             &VirtualPath::Physical(PathBuf::from("onedrive-root://")),
             &q
         ));
-        // クラウド基底は非対応。
+        // A cloud base is unsupported.
         assert!(!backend.supports(&gdrive_root(), &q));
-        // シェル名前空間は非対応。
+        // A shell namespace is unsupported.
         assert!(!backend.supports(
             &VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()),
             &q
         ));
-        // 索引で表せない条件（`content:`）は非対応。
+        // A condition the index cannot express (`content:`) is unsupported.
         assert!(!backend.supports(
             &abs_local_base(),
             &SearchQuery::parse_omnibar_text("content:x")
         ));
-        // 設定のスイッチは `supports` では見ない（引き受けたうえで列挙時に走査へ倒す。
-        // `a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing`）。ここで
-        // 見ると、オフの間に開いたタブが走査バックエンドで固まり、オンに戻しても索引を使わない。
+        // The settings switch is not looked at in `supports` (it is accepted and falls to a walk at
+        // enumeration time, `a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing`).
+        // If looked at here, a tab opened while it is off would be fixed to the walk backend and
+        // would not use the index even after it is turned back on.
         let disabled_backend = EverythingSearchBackend::new(
             Arc::new(FakeIndex {
                 covers: true,
@@ -5558,7 +5894,8 @@ mod tests {
         assert!(disabled_backend.supports(&abs_local_base(), &q));
     }
 
-    /// 索引が基点を答えられなければ、`SearchFileSystem` 自前の再帰走査へその場で落ちる。
+    /// If the index cannot answer for the origin, it falls on the spot to the recursive walk
+    /// `SearchFileSystem` has of its own.
     #[test]
     fn an_index_that_does_not_cover_the_base_falls_back_to_walk() {
         let temp = tempfile::tempdir().unwrap();
@@ -5584,19 +5921,21 @@ mod tests {
         assert_eq!(
             searched.load(std::sync::atomic::Ordering::Relaxed),
             0,
-            "索引が基点を答えられないときは索引の search を呼んではいけない"
+            "search of the index must not be called when the index cannot answer for the origin"
         );
     }
 
-    /// 設定のスイッチは**列挙のたびに**見る。開いたままの検索タブは同じ `SearchFileSystem` を
-    /// 再列挙するので、生成時にだけ見ると設定を切った後もそのタブは索引を使い続ける
-    /// （PR#2096 のレビュー指摘）。
+    /// The settings switch is looked at **at every enumeration**. A search tab that stays open
+    /// re-enumerates the same `SearchFileSystem`, so if it were looked at only at creation, the tab
+    /// would keep using the index even after the setting is turned off (a review finding on
+    /// PR#2096).
     #[test]
     fn a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("report-on-disk.txt"), b"x").unwrap();
         let base = temp.path().to_path_buf();
-        // 索引はディスクに無い行を返す＝どちらの集め方が使われたかが名前で分かる。
+        // The index returns a row that is not on disk = which way of collecting was used can be
+        // told by the name.
         let searched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let index = Arc::new(FakeIndex {
             covers: true,
@@ -5625,19 +5964,20 @@ mod tests {
         assert_eq!(
             found_names(&search_fs),
             vec!["report-on-disk.txt"],
-            "切った後の再列挙は走査でなければならない"
+            "the re-enumeration after turning it off must be a walk"
         );
         assert_eq!(
             searched.load(std::sync::atomic::Ordering::Relaxed),
             1,
-            "切った後は索引に聞かない"
+            "after turning it off the index is not asked"
         );
 
         toggle.set(true);
         assert_eq!(found_names(&search_fs), vec!["report-from-index.txt"]);
     }
 
-    /// 索引が返した行も、他の集め方（サーバーサイド検索）と同じくメタデータ条件で再照合する。
+    /// The rows an index returns are also re-checked against the metadata conditions, the same as
+    /// the other way of collecting (server-side search).
     #[test]
     fn index_results_are_rechecked_against_metadata_conditions() {
         let temp = tempfile::tempdir().unwrap();
@@ -5669,8 +6009,8 @@ mod tests {
         assert_eq!(found_names(&search_fs), vec!["report.txt"]);
     }
 
-    /// 途中で返信が途絶えたら、既に流した行があるので走査へは落とさずエラーとして見せる
-    /// （落とすと同じ行が二重に出る）。
+    /// If replies stop midway, rows have already been flowed, so it does not fall back to a walk
+    /// and shows the error instead (falling back would produce the same rows twice).
     #[test]
     fn an_index_that_stops_replying_surfaces_the_error_instead_of_walking() {
         let temp = tempfile::tempdir().unwrap();
@@ -5698,11 +6038,11 @@ mod tests {
         );
         assert!(
             sink.items.is_empty(),
-            "エラーになったときは走査へ落とさず、行を二重に出してはいけない"
+            "on an error it must not fall back to a walk and produce rows twice"
         );
     }
 
-    // ─── 複数フォルダー基点検索（`in:`, #1400）─────────────────────────────
+    // ─── Multi-folder-origin search (`in:`, #1400) ─────────────────────────────
 
     #[test]
     fn multiple_roots_find_items_in_each_root() {
@@ -5721,7 +6061,7 @@ mod tests {
                 ("x.txt".to_string(), Some("a".to_string())),
                 ("x.txt".to_string(), Some("b".to_string())),
             ],
-            "a と b だけが起点になり、c と base 直下は出ないべき"
+            "only a and b should be the origins, and c and directly under base should not appear"
         );
     }
 
@@ -5735,7 +6075,7 @@ mod tests {
         let fs_in = make_multi_root_fs(base, r"report in:a\sub");
         let items = collect_directory(&fs_in, &search_url()).unwrap();
         assert_eq!(items.len(), 1);
-        let loc = items[0].relative_dir.as_ref().expect("所在を持つ");
+        let loc = items[0].relative_dir.as_ref().expect("it has a location");
         assert_eq!(loc.display(), r"a\sub");
     }
 
@@ -5750,18 +6090,21 @@ mod tests {
         let fs_in = make_multi_root_fs(base, &text);
         let items = collect_directory(&fs_in, &search_url()).unwrap();
         assert_eq!(items.len(), 1);
-        let loc = items[0].relative_dir.as_ref().expect("所在を持つ");
-        let first_seg = loc.segments().first().expect("先頭セグメントがあるべき");
+        let loc = items[0].relative_dir.as_ref().expect("it has a location");
+        let first_seg = loc
+            .segments()
+            .first()
+            .expect("there should be a first segment");
         assert_eq!(
             first_seg.len(),
             1,
-            "先頭はドライブ文字 1 字であるべき（`:` を含まない）: {first_seg}"
+            "the head should be a single drive letter (without `:`): {first_seg}"
         );
         assert!(!first_seg.contains(':'));
         assert_eq!(
             loc.location().map(|l| l.to_fs_path()),
             Some(outside.path().to_path_buf()),
-            "所在の正規ロケーションは起点そのもの"
+            "the canonical location of the location is the origin itself"
         );
     }
 
@@ -5773,29 +6116,30 @@ mod tests {
         fs::write(base.join("a").join("item1.txt"), b"x").unwrap();
         fs::write(base.join("a").join("sub").join("item2.txt"), b"x").unwrap();
 
-        // 親を後に書いても（セルフレビュー high）同じ——子を先に残すと親の走査が
-        // `a\sub` 配下をもう一度拾う。
+        // The same even when the parent is written later (self-review high) — if the child were
+        // kept first, the walk of the parent would pick up what is below `a\sub` once more.
         for text in [r"item in:a;a\sub", r"item in:a\sub;a"] {
             let fs_in = make_multi_root_fs(base, text);
             assert_eq!(
                 found_names(&fs_in),
                 vec!["item1.txt", "item2.txt"],
-                "重なる起点は 1 つに畳まれ、配下の項目が重複して出てはいけない: {text}"
+                "overlapping origins are deduplicated into one, and the items below must not appear twice: {text}"
             );
         }
     }
 
-    /// UNC の起点は頭を `server` と `share` の 2 段に置き換える（`\\` や `:` を段に入れない）。
+    /// The head of a UNC origin is replaced by 2 levels, `server` and `share` (`\\` and `:` are not
+    /// put into a level).
     #[test]
     fn a_unc_root_is_prefixed_by_server_and_share() {
         let base = VirtualPath::Physical(PathBuf::from(r"C:\work"));
         let query = SearchQuery::parse_omnibar_text(r"x in:\\nas\share\docs");
-        let roots = local_search_roots(&base, &query).expect("UNC はローカル起点");
+        let roots = local_search_roots(&base, &query).expect("UNC is a local origin");
         assert_eq!(roots.len(), 1);
         let prefix = roots[0]
             .prefix
             .as_ref()
-            .expect("基点の外なので前置きを持つ");
+            .expect("it is outside the origin, so it has a prefix");
         let segments: Vec<&str> = prefix.segments().iter().map(|s| s.as_ref()).collect();
         assert_eq!(segments, vec!["nas", "share", "docs"]);
     }
@@ -5809,7 +6153,7 @@ mod tests {
         let result = fs_in.list_directory(&search_url(), &mut sink, None);
         assert!(
             result.is_err(),
-            "存在しない起点の列挙失敗は 0 件と区別して伝播するべき"
+            "the enumeration failure of a nonexistent origin should propagate, distinguished from 0 items"
         );
     }
 
@@ -5825,7 +6169,7 @@ mod tests {
         );
     }
 
-    // ─── 除外パターン（`exclude:`, #1400）───────────────────────────────
+    // ─── Exclusion patterns (`exclude:`, #1400) ───────────────────────────────
 
     #[test]
     fn excluded_folder_is_not_descended() {
@@ -5834,14 +6178,15 @@ mod tests {
         fs::create_dir_all(base.join("proj").join("node_modules")).unwrap();
         fs::write(base.join("proj").join("node_modules").join("lib.js"), b"x").unwrap();
         fs::create_dir(base.join("other")).unwrap();
-        // ファイル（拡張子無し）の node_modules。dir_only の除外は効かず、結果に残るべき。
+        // A node_modules that is a file (no extension). The dir_only exclusion does not apply, and it
+        // should remain in the results.
         fs::write(base.join("other").join("node_modules"), b"x").unwrap();
 
         let fs_ex = make_filtered_fs(base, "node_modules exclude:node_modules/");
         assert_eq!(
             found_names(&fs_ex),
             vec!["node_modules"],
-            "フォルダーは除外されその配下も出ない。同名のファイルは出る"
+            "the folder is excluded and nothing below it appears. A file of the same name appears"
         );
     }
 
@@ -5866,8 +6211,8 @@ mod tests {
         let fs_ex = make_filtered_fs(base, "empty:folders exclude:*.tmp");
         assert!(
             found_names(&fs_ex).is_empty(),
-            "除外した中身を持つフォルダーは、除外後は空でも「空フォルダー」に出してはいけない \
-             （安全側: 削除候補に挙げない）"
+            "a folder with excluded contents must not appear as an \"empty folder\" even if it is \
+             empty after the exclusion (safe side: not offered as a deletion candidate)"
         );
     }
 
@@ -5920,11 +6265,11 @@ mod tests {
         assert_eq!(
             found_locations(&search_fs),
             vec![("item-keep.txt".to_string(), Some("a".to_string()))],
-            "祖先セグメントに一致する行は落ち、残った行の所在は起点の prefix の下になる"
+            "a row that matches an ancestor segment is dropped, and the location of the remaining row is under the prefix of the origin"
         );
     }
 
-    // ─── クラウド／ごみ箱バックエンドと in: / exclude:（#1400）───────────────
+    // ─── Cloud / Recycle Bin backends and in: / exclude: (#1400) ───────────────
 
     #[test]
     fn cloud_backend_refuses_in() {
@@ -5956,7 +6301,7 @@ mod tests {
         collect_directory(search_fs.as_ref(), &search_url()).unwrap();
         assert!(
             mock.searched.lock().unwrap().is_empty(),
-            "exclude: 併用ではサーバーサイド検索を使ってはいけない（祖先を確かめられない）"
+            "the server-side search must not be used together with exclude: (the ancestors cannot be confirmed)"
         );
     }
 
@@ -5972,7 +6317,7 @@ mod tests {
         match result {
             Err(AppError::SearchUnsupported(detail)) => assert_eq!(
                 detail, expected,
-                "exclude と content の併用は専用の理由で断るべき（cloud-content と取り違えない）"
+                "the combination of exclude and content should be refused with its dedicated reason (not mixed up with cloud-content)"
             ),
             other => panic!("got {:?}", other.err()),
         }
@@ -5992,7 +6337,7 @@ mod tests {
         );
     }
 
-    // ─── ライブ検索の追従（`rematch`, #2250 M2）─────────────────────────────
+    // ─── Following of live search (`rematch`, #2250 M2) ─────────────────────────────
 
     use crate::domain::live_search::LiveSearchChange;
 
@@ -6006,7 +6351,7 @@ mod tests {
         let search_fs = make_filtered_fs(base, "x");
         let live = search_fs
             .as_live_search()
-            .expect("ローカル走査検索は追従対象");
+            .expect("a local walk search is a following target");
 
         let changes = live
             .rematch(
@@ -6022,7 +6367,7 @@ mod tests {
         };
         assert_eq!(item.path, base.join("sub").join("x.txt"));
 
-        // walk と同じ所在（`relative_dir`）を導出すること。
+        // It must derive the same location (`relative_dir`) as walk.
         let listed = collect_directory(&search_fs, &search_url()).unwrap();
         let expected = listed
             .iter()
@@ -6043,7 +6388,8 @@ mod tests {
     fn rematch_drops_a_file_that_stops_matching() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // ".txt" 拡張子は "x" を含んでしまうため、条件外を作るには拡張子ごと変える。
+        // The ".txt" extension contains "x", so to make something outside the condition the
+        // extension itself is changed.
         fs::write(base.join("z.dat"), b"hi").unwrap();
 
         let search_fs = make_filtered_fs(base, "x");
@@ -6055,7 +6401,10 @@ mod tests {
         match &changes[0] {
             LiveSearchChange::Remove { path, subtree } => {
                 assert_eq!(path, &base.join("z.dat"));
-                assert!(!subtree, "項目自身の不一致は subtree を巻き込まない");
+                assert!(
+                    !subtree,
+                    "the mismatch of the item itself does not involve the subtree"
+                );
             }
             other => panic!("got {:?}", other),
         }
@@ -6083,7 +6432,10 @@ mod tests {
         for change in &changes {
             match change {
                 LiveSearchChange::Remove { subtree, .. } => {
-                    assert!(subtree, "消えたパスは配下ごと除くべき")
+                    assert!(
+                        subtree,
+                        "a gone path should be removed with everything below it"
+                    )
                 }
                 other => panic!("got {:?}", other),
             }
@@ -6113,7 +6465,7 @@ mod tests {
         let found = upserted
             .iter()
             .find(|i| i.name == "x.txt")
-            .expect("配下の x.txt が Upsert されるべき");
+            .expect("x.txt below should be upserted");
         assert_eq!(
             found.relative_dir.as_ref().map(|r| r.display()),
             Some("d\\e")
@@ -6137,7 +6489,7 @@ mod tests {
             !changes
                 .iter()
                 .any(|c| matches!(c, LiveSearchChange::Upsert(item) if item.name == "x.txt")),
-            "Modified ではフォルダーの配下へ降りてはいけない: {:?}",
+            "Modified must not descend below the folder: {:?}",
             changes
         );
     }
@@ -6181,7 +6533,7 @@ mod tests {
         let search_fs = make_multi_root_fs(base, &text);
         let live = search_fs
             .as_live_search()
-            .expect("ローカル基点 + 走査は追従対象");
+            .expect("a local origin + walk is a following target");
         assert_eq!(live.watch_roots(), vec![outside.path().to_path_buf()]);
 
         let changes = live
@@ -6196,7 +6548,8 @@ mod tests {
             panic!("got {:?}", changes);
         };
 
-        // 既存項目の list_directory 結果の所在（prefix 付き）と一致すること。
+        // It must match the location (with the prefix) in the list_directory result of an existing
+        // item.
         let listed = collect_directory(&search_fs, &search_url()).unwrap();
         let expected = listed[0].relative_dir.as_ref().unwrap();
         assert_eq!(
@@ -6264,7 +6617,7 @@ mod tests {
         let search_fs = make_multi_root_fs(base, "x in:a;b");
         let live = search_fs
             .as_live_search()
-            .expect("ローカル走査 + in: は追従対象");
+            .expect("a local walk + in: is a following target");
         let mut roots = live.watch_roots();
         roots.sort();
         let mut expected = vec![base.join("a"), base.join("b")];
@@ -6272,8 +6625,10 @@ mod tests {
         assert_eq!(roots, expected);
     }
 
-    /// 平坦化表示（flatten だけの条件、#1424）も追従対象で、足されたフォルダーは配下ごと
-    /// 結果へ入る（条件が空と同じ扱いで外されると、平坦化表示だけが黙って追従しなくなる）。
+    /// The flattened display (a flatten-only condition, #1424) is also a following target, and an
+    /// added folder enters the results along with everything below it (if it were dropped on
+    /// the same footing as an empty condition, only the flattened display would silently stop
+    /// following).
     #[test]
     fn flatten_only_search_is_live_and_descends_into_an_added_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -6289,7 +6644,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let live = search_fs.as_live_search().expect("平坦化表示は追従対象");
+        let live = search_fs
+            .as_live_search()
+            .expect("the flattened display is a following target");
         let changes = live
             .rematch(base, &[FsEvent::Added("new".to_string())], None, None)
             .unwrap();
@@ -6304,8 +6661,9 @@ mod tests {
         assert_eq!(names, vec!["c.txt", "new"]);
     }
 
-    /// 取り消し印が立っていれば、イベントを 1 件も stat せずに取り消しで返る（#2250）。
-    /// 再照合は同じペインの差分適用の引換券を握っているので、検索を離れたら止まる必要がある。
+    /// If the cancel mark is set, it returns canceled without statting a single event (#2250).
+    /// The re-check holds the claim ticket for applying diffs of the same pane, so it needs to stop
+    /// once the search is left.
     #[test]
     fn rematch_stops_when_cancelled() {
         let temp = tempfile::tempdir().unwrap();
@@ -6324,14 +6682,15 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
-            "取り消し済みの再照合は OperationCancelled で返るべき"
+            "a re-check that is already canceled should return OperationCancelled"
         );
     }
 
-    // ─── 表示から落ちるフォルダーの配下（#2338）──────────────────────────────
+    // ─── Below a folder that drops out of the view (#2338) ──────────────────────────────
 
-    /// 表示の規則を持つ受け取り先（一覧の `StreamingSink` の代わり）。行を `admits` で落とし、
-    /// [`ListingSink::visibility`] で規則を FS へ渡す。
+    /// A receiver with display rules (standing in for the `StreamingSink` of the list). It drops
+    /// rows with `admits` and passes the rules to the file system through
+    /// [`ListingSink::visibility`].
     struct VisibleSink {
         items: Vec<FileItem>,
         visibility: VisibilityFilter,
@@ -6356,7 +6715,7 @@ mod tests {
         }
     }
 
-    /// 規則つきの受け取り先へ列挙し、項目名を昇順で返す。
+    /// Enumerates to a receiver with rules and returns the item names in ascending order.
     fn visible_names(search_fs: &SearchFileSystem, visibility: VisibilityFilter) -> Vec<String> {
         let mut sink = VisibleSink {
             items: Vec::new(),
@@ -6381,10 +6740,11 @@ mod tests {
         )
     }
 
-    /// 隠し属性のフォルダーの配下へは、受け取り先の規則が隠し項目を落とすときだけ降りない。
+    /// It does not descend below a folder with the hidden attribute only when the receiver's rules
+    /// drop hidden items.
     ///
-    /// 落ちる条件: 走査が規則を見ずに降りる（`b.txt` が出る）／隠し項目を表示する設定でも
-    /// 降りない（`b.txt` が出ない）。
+    /// Fails when: the walk descends without looking at the rules (`b.txt` appears) / it does not
+    /// descend even with the setting that shows hidden items (`b.txt` does not appear).
     #[test]
     fn walk_does_not_descend_into_a_hidden_folder_the_sink_hides() {
         let temp = tempfile::tempdir().unwrap();
@@ -6406,9 +6766,10 @@ mod tests {
         );
     }
 
-    /// 常時非表示パターンに当たるフォルダーの配下へも降りない（隠し項目の表示とは独立）。
+    /// It does not descend below a folder that hits the always-hidden patterns either
+    /// (independent of the display of hidden items).
     ///
-    /// 落ちる条件: 走査がパターンを見ずに `.git` へ降りる。
+    /// Fails when: the walk descends into `.git` without looking at the patterns.
     #[test]
     fn walk_does_not_descend_into_a_hide_pattern_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -6423,10 +6784,11 @@ mod tests {
         );
     }
 
-    /// 表示から落ちるフォルダーは中身を確かめていないので、それを含む親を空フォルダー
-    /// （#941）と言わない。
+    /// A folder that drops out of the view has not had its contents confirmed, so the parent
+    /// containing it is not called an empty folder (#941).
     ///
-    /// 落ちる条件: 降りなかった隠しフォルダーを「空」と数え、`p` が削除候補に出る。
+    /// Fails when: the hidden folder that was not descended into is counted as "empty", and `p`
+    /// appears as a deletion candidate.
     #[test]
     fn a_hidden_subfolder_keeps_its_parent_out_of_empty_folders() {
         let temp = tempfile::tempdir().unwrap();
@@ -6437,11 +6799,11 @@ mod tests {
         let search_fs = make_filtered_fs(base, "empty:folders");
         assert!(
             visible_names(&search_fs, visibility(false, None)).is_empty(),
-            "隠しフォルダーを含む p は空と言わない"
+            "p, which contains a hidden folder, is not called empty"
         );
     }
 
-    /// `get_item` の回数を数えるローカル FS。
+    /// A local file system that counts the number of `get_item` calls.
     struct CountingFs {
         inner: LocalFileSystem,
         stats: std::sync::atomic::AtomicUsize,
@@ -6469,7 +6831,7 @@ mod tests {
         }
     }
 
-    /// 索引の行に、`base` から見た所在 `segments` を載せる。
+    /// Puts, on a row of the index, the location `segments` as seen from `base`.
     fn index_hit(base: &Path, segments: &[&str], name: &str) -> FileItem {
         let mut rel: Option<RelativeLocation> = None;
         let mut path = base.to_path_buf();
@@ -6488,10 +6850,12 @@ mod tests {
         .with_relative_dir(rel)
     }
 
-    /// 索引の行は祖先を辿らずに届くので、隠し属性の祖先・パターンに当たる祖先の配下を
-    /// 祖先を確かめて落とす。祖先は 1 度だけ引き、隠し項目を表示する設定では引かない。
+    /// The rows of an index arrive without walking the ancestors, so the rows below an ancestor
+    /// with the hidden attribute or one that hits a pattern are dropped by checking the ancestors.
+    /// An ancestor is looked up only once, and not at all with the setting that shows hidden items.
     ///
-    /// 落ちる条件: 索引の行を祖先を見ずに通す／同じ祖先を行ごとに引く／表示する設定でも引く。
+    /// Fails when: an index row passes without looking at the ancestors / the same ancestor is
+    /// looked up for every row / it is looked up even with the setting that shows hidden items.
     #[test]
     fn index_hits_under_a_hidden_ancestor_are_dropped() {
         let temp = tempfile::tempdir().unwrap();
@@ -6532,12 +6896,12 @@ mod tests {
             visible_names(&search_fs, visibility(false, Some(".git"))),
             vec!["a.txt", "a2.txt"]
         );
-        // vis / hid の 2 段（vis は 2 行で 1 回）。hid\deep は hid で落ちるので引かず、.git は
-        // 名前だけで落ちるので引かない。
+        // The 2 levels vis / hid (vis is once for 2 rows). hid\deep drops out at hid so it is not
+        // looked up, and .git drops out by name alone so it is not looked up.
         assert_eq!(
             counting.stats.load(std::sync::atomic::Ordering::Relaxed),
             2,
-            "祖先は段ごとに 1 度だけ、名前で決まらない段だけ引く"
+            "an ancestor is looked up only once per level, and only for levels not decided by name"
         );
 
         counting
@@ -6550,13 +6914,14 @@ mod tests {
         assert_eq!(
             counting.stats.load(std::sync::atomic::Ordering::Relaxed),
             0,
-            "隠し項目を表示する設定では祖先の属性を引かない"
+            "with the setting that shows hidden items the attributes of ancestors are not looked up"
         );
     }
 
-    /// サーバーサイド検索の行も、パターンに当たる祖先の配下を落とす（名前だけで判定する）。
+    /// The rows of a server-side search also drop what is below an ancestor that hits a pattern
+    /// (judged by name alone).
     ///
-    /// 落ちる条件: サーバーの行を祖先を見ずに通す。
+    /// Fails when: a server row passes without looking at the ancestors.
     #[test]
     fn server_hits_under_a_hide_pattern_ancestor_are_dropped() {
         let located = |segments: &[&str], name: &str| {
@@ -6586,9 +6951,11 @@ mod tests {
         );
     }
 
-    /// 隠しフォルダーの中で起きた変更は、配下ごと除く変更になる。
+    /// A change that happens inside a hidden folder becomes a change that removes it along with
+    /// everything below it.
     ///
-    /// 落ちる条件: 再照合が祖先の隠し属性を見ずに `Upsert` する。
+    /// Fails when: the re-check does an `Upsert` without looking at the hidden attribute of the
+    /// ancestors.
     #[test]
     fn rematch_removes_a_path_under_a_hidden_ancestor() {
         let temp = tempfile::tempdir().unwrap();
@@ -6616,7 +6983,7 @@ mod tests {
             "{changes:?}"
         );
 
-        // 規則が隠し項目を表示するなら通常どおり出す。
+        // If the rules show hidden items, it is output as usual.
         let changes = live
             .rematch(
                 base,
@@ -6631,9 +6998,11 @@ mod tests {
         );
     }
 
-    /// フォルダーに隠し属性が付いた（`Modified`）ら、それまで出ていた配下ごと除く。
+    /// When the hidden attribute is set on a folder (`Modified`), it is removed along with
+    /// everything below it that had been listed until then.
     ///
-    /// 落ちる条件: 条件に一致しない項目として自身の行だけを除き、配下が残る。
+    /// Fails when: only its own row is removed, as an item that does not match the conditions, and
+    /// what is below it remains.
     #[test]
     fn rematch_removes_the_subtree_of_a_folder_that_became_hidden() {
         let temp = tempfile::tempdir().unwrap();
@@ -6660,9 +7029,11 @@ mod tests {
         );
     }
 
-    /// 持ち込まれたフォルダーの配下を辿るときも、表示から落ちるフォルダーへは降りない。
+    /// When walking below a folder that was moved in, it does not descend into a folder that drops
+    /// out of the view either.
     ///
-    /// 落ちる条件: 持ち込み時の走査に規則が渡らず、`moved\hid\b.txt` が `Upsert` される。
+    /// Fails when: the rules are not passed to the walk at move-in time, and `moved\hid\b.txt` is
+    /// `Upsert`ed.
     #[test]
     fn rematch_walk_into_an_added_folder_prunes_hidden_subfolders() {
         let temp = tempfile::tempdir().unwrap();
@@ -6691,7 +7062,7 @@ mod tests {
             .collect();
         assert!(
             !upserted.contains(&"b.txt".to_string()),
-            "隠しフォルダーの配下を持ち込んではいけない: {upserted:?}"
+            "what is below a hidden folder must not be brought in: {upserted:?}"
         );
         assert!(upserted.contains(&"a.txt".to_string()), "{upserted:?}");
     }
