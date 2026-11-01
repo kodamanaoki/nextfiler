@@ -270,8 +270,8 @@ impl ArchivePromptState {
     /// Whether the failure of `job` was running since before the settling of the prompt for
     /// `archive` (if it was noted, removes it and returns its outcome).
     ///
-    /// **It does not loop forever because of the job's identity.** A reopen submits a new job, so if
-    /// that fails again it is not in the notes = this time it falls to the asking side. It is
+    /// **It does not loop forever because of the job's identity.** A reopen submits a new job, so
+    /// if that fails again it is not in the notes = this time it falls to the asking side. It is
     /// removed here to drop the spent one early (even if left, [`Self::mark_settled`] sweeps it
     /// next time).
     fn take_settled(
@@ -334,8 +334,8 @@ impl RowDecorators {
     ///
     /// The coloring goes first and the cut dimming after. The `ItemRoles` fields they touch,
     /// `text_color` and `dimmed`, do not overlap (hidden files and cut both only set `dimmed`, so
-    /// they do not cancel each other), so the result does not depend on the order, but it is kept to
-    /// the reading order "base color → the state expression on top of it". The state overlay and
+    /// they do not cancel each other), so the result does not depend on the order, but it is kept
+    /// to the reading order "base color → the state expression on top of it". The state overlay and
     /// the tags touch only `overlays` (and `tags_text`), so they do not interfere with the others
     /// wherever they are placed.
     ///
@@ -750,8 +750,8 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// Saves the confirmed "columns to show (visible columns)" immediately for the current folder of
-    /// the active tab (#836; the same immediate-save policy as #478/#535/#835). Search results
+    /// Saves the confirmed "columns to show (visible columns)" immediately for the current folder
+    /// of the active tab (#836; the same immediate-save policy as #478/#535/#835). Search results
     /// (`search://`) are not saved because the key changes with every search. A no-op if
     /// `config_repository` is unset (tests). `columns` is the set of base columns, and is mapped to
     /// stable strings (`ColumnId::as_str`) for saving.
@@ -777,8 +777,8 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// Saves the confirmed sort immediately for the current folder of the active tab (#478; the same
-    /// immediate-save policy as Pinned and others, for crash resilience). Search results
+    /// Saves the confirmed sort immediately for the current folder of the active tab (#478; the
+    /// same immediate-save policy as Pinned and others, for crash resilience). Search results
     /// (`search://`) are not folders and the key changes with every search, which would bloat the
     /// config, so they are not saved. A no-op if `config_repository` is unset (tests).
     pub(crate) fn persist_sort_for_pane(state: &WindowState, pane_index: usize, spec: SortSpec) {
@@ -832,8 +832,8 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// Assembles the first display at startup (`WM_CREATE`) synchronously into the active tab of the
-    /// given pane (#1956).
+    /// Assembles the first display at startup (`WM_CREATE`) synchronously into the active tab of
+    /// the given pane (#1956).
     ///
     /// Only this is synchronous because at the time of `WM_CREATE` the destination of the
     /// completion notification (`notifier.set_hwnd`) does not exist yet, and a result thrown to the
@@ -936,9 +936,9 @@ impl DirectoryListingController {
             // thrown, so this is swapped for "Loading".
             //
             // The reopen (`NavKind::Replace`) itself does not raise this — the #897 branch of
-            // `request_navigation` shows "Loading" only when "moving to a different place" (to avoid
-            // the list vanishing on a re-listing of the same place). So this is the only place that
-            // can raise it.
+            // `request_navigation` shows "Loading" only when "moving to a different place" (to
+            // avoid the list vanishing on a re-listing of the same place). So this is the only
+            // place that can raise it.
             if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .list_view
@@ -1068,13 +1068,14 @@ impl DirectoryListingController {
                 &mut tab.metadata_scan,
                 state.services.job_manager.as_ref(),
             );
-            // The pattern marks waiting for the scan (#2578) are not thrown away. For a re-listing of
-            // the same folder they are hit by the scan at listing completion, and for a different
-            // place `ensure_metadata_scan` and the application drop them by checking the location.
+            // The pattern marks waiting for the scan (#2578) are not thrown away. For a re-listing
+            // of the same folder they are hit by the scan at listing completion, and for a
+            // different place `ensure_metadata_scan` and the application drop them by checking the
+            // location.
             // #1049: The selection restore hint is used only once. By the time we get here, the
-            // `set_model` of the first streaming batch has collapsed the selection to the first row,
-            // so **it must not be read back from the list** (the collapsed 0 would be mistaken for
-            // the "restore destination" and the cursor would return to `..`). A stale hint has
+            // `set_model` of the first streaming batch has collapsed the selection to the first
+            // row, so **it must not be read back from the list** (the collapsed 0 would be mistaken
+            // for the "restore destination" and the cursor would return to `..`). A stale hint has
             // already been discarded at the entrance of `handle_list_dir_complete`.
             //
             // #1405: If there is no `pending_selection`, use `remembered`, made from the cursor
@@ -1134,11 +1135,11 @@ impl DirectoryListingController {
                     );
                 }
 
-                // Restore the marks and the scroll position (#1407). Apply it **independently of where
-                // the cursor is restored**: a re-listing whose destination the caller names (the
-                // rename following after a watcher buffer overflow #546, the completion of a file
-                // operation) also reopens the same folder, so whether the marks live or die must
-                // not depend on whether the cursor policy is `Restore`.
+                // Restore the marks and the scroll position (#1407). Apply it **independently of
+                // where the cursor is restored**: a re-listing whose destination the caller names
+                // (the rename following after a watcher buffer overflow #546, the completion of a
+                // file operation) also reopens the same folder, so whether the marks live or die
+                // must not depend on whether the cursor policy is `Restore`.
                 //
                 // Place it **before the re-application of the filter**: `set_filter` notes "the
                 // whole selection as if there were no filter" by stable ID (#642), so if the marks
@@ -1187,10 +1188,11 @@ impl DirectoryListingController {
 
         // Filter-mode handling after the model is rebuilt (#644). For a refresh of the same
         // directory (file operation completion, watching), the match term is re-applied to the
-        // unfiltered new model to keep it, and for navigation to a different directory the filter is
-        // dismissed. The filter is a transient narrowing within the current folder (#642). Called
-        // regardless of the active pane — the mode is tied to the pane that started it (#2216), and
-        // which pane's rebuild is relevant is decided by the controller side from the origin.
+        // unfiltered new model to keep it, and for navigation to a different directory the filter
+        // is dismissed. The filter is a transient narrowing within the current folder (#642).
+        // Called regardless of the active pane — the mode is tied to the pane that started it
+        // (#2216), and which pane's rebuild is relevant is decided by the controller side from the
+        // origin.
         crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
             state,
             windows::Win32::Foundation::HWND(std::ptr::null_mut()),
@@ -1904,10 +1906,10 @@ impl DirectoryListingController {
 
         // For an FS with no watching (cloud, connection), when the listing of the displayed folder
         // itself failed with "definitely missing" (#1310). It moves to an ancestor like the local
-        // route above, but the ancestor search is a round trip to the service, so the whole decision
-        // is sent to the background (it does not ride on `handle_self_deletion`, which can settle
-        // on the spot). A network outage or expired authentication falls to `Unknown` and does not
-        // come here, so it becomes an error as before.
+        // route above, but the ancestor search is a round trip to the service, so the whole
+        // decision is sent to the background (it does not ride on `handle_self_deletion`, which can
+        // settle on the spot). A network outage or expired authentication falls to `Unknown` and
+        // does not come here, so it becomes an error as before.
         //
         // **The error notification is suppressed only when the check could be started.** If it
         // could not be started (already checking, root view, etc.) and we stay silent, the failure
@@ -1932,11 +1934,11 @@ impl DirectoryListingController {
         if let Some(lv) = &tab.list_view {
             lv.set_placeholder(placeholder);
         }
-        // Even while a self-deletion check is in progress, **leave the placeholder raised** (only the
-        // notification is suppressed). If it were swapped for "Loading", then when the check turned
-        // out alive or undecidable — for example when the listing got 404 but the `get_item` right
-        // after succeeded — it would end up spinning forever. If it moves to an ancestor, that
-        // listing dismisses it, so it appears only for a moment.
+        // Even while a self-deletion check is in progress, **leave the placeholder raised** (only
+        // the notification is suppressed). If it were swapped for "Loading", then when the check
+        // turned out alive or undecidable — for example when the listing got 404 but the `get_item`
+        // right after succeeded — it would end up spinning forever. If it moves to an ancestor,
+        // that listing dismisses it, so it appears only for a moment.
         if probing_self_deletion {
             return;
         }
@@ -2008,11 +2010,11 @@ impl DirectoryListingController {
             if !matches!(&tab.pending_selection, Some(p) if p.job == job_id) {
                 tab.pending_selection = None;
             }
-            // The cross-boundary landing point (#1408) is dropped by the same rule. If the navigation
-            // that was thrown fails, it never reaches `apply_items_to_pane` and only the landing
-            // point remains, and **the next listing of that tab** eats it and the cursor jumps to
-            // the file at the end. Hijacking (the re-listing derived from watching the old folder
-            // settles first) can be prevented by the same check too.
+            // The cross-boundary landing point (#1408) is dropped by the same rule. If the
+            // navigation that was thrown fails, it never reaches `apply_items_to_pane` and only the
+            // landing point remains, and **the next listing of that tab** eats it and the cursor
+            // jumps to the file at the end. Hijacking (the re-listing derived from watching the old
+            // folder settles first) can be prevented by the same check too.
             if !matches!(&tab.pending_advance_landing, Some(p) if p.job == job_id) {
                 tab.pending_advance_landing = None;
             }
@@ -2024,18 +2026,18 @@ impl DirectoryListingController {
             }
         }
 
-        // If the listing **did not succeed** (failure, cancellation, key inquiry), the cross-boundary
-        // landing point (#1408) is consumed and dropped here. On success `apply_items_to_pane` eats
-        // it, but on failure nobody eats it and it remains — if it remains,
-        // `SlideshowController::advance_in_progress` keeps seeing this mark and, with the display
-        // still showing as running, discards every tick forever (PR#2077 review P2). For a
+        // If the listing **did not succeed** (failure, cancellation, key inquiry), the
+        // cross-boundary landing point (#1408) is consumed and dropped here. On success
+        // `apply_items_to_pane` eats it, but on failure nobody eats it and it remains — if it
+        // remains, `SlideshowController::advance_in_progress` keeps seeing this mark and, with the
+        // display still showing as running, discards every tick forever (PR#2077 review P2). For a
         // slideshow's boundary crossing, the run itself is also stopped (silent, since the error is
-        // shown by `report_listing_failure` below. Leaving it to the next tick would repeat the same
-        // failure on the same neighbor). A landing point that remains at this point passed the
-        // check above = it is only this job's.
-        // What is stopped is **only the run that threw that landing** (`stop_run`). After the user
-        // stops and restarts, the failed listing of the previous run can arrive, and stopping
-        // without checking the run would take the current run along with it.
+        // shown by `report_listing_failure` below. Leaving it to the next tick would repeat the
+        // same failure on the same neighbor). A landing point that remains at this point passed the
+        // check above = it is only this job's. What is stopped is **only the run that threw that
+        // landing** (`stop_run`). After the user stops and restarts, the failed listing of the
+        // previous run can arrive, and stopping without checking the run would take the current run
+        // along with it.
         if result.is_err()
             && let Some(landing) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .pending_advance_landing
@@ -2079,10 +2081,11 @@ impl DirectoryListingController {
                     let missing =
                         crate::presentation::utils::presence_from_app_error(&e).is_missing();
                     let denied = matches!(e.root_cause(), AppError::PermissionDenied(_));
-                    // Delete only if the record is **still the value used for this entry**. If, during
-                    // the listing, another tab moved to a different place on the same drive and
-                    // updated the record, that is a new valid record and is kept (the comparison
-                    // and the deletion are done inside the lock of `forget_drive_dir_if`).
+                    // Delete only if the record is **still the value used for this entry**. If,
+                    // during the listing, another tab moved to a different place on the same drive
+                    // and updated the record, that is a new valid record and is kept (the
+                    // comparison and the deletion are done inside the lock of
+                    // `forget_drive_dir_if`).
                     if missing || denied {
                         state
                             .services
@@ -2112,18 +2115,18 @@ impl DirectoryListingController {
                         return;
                     }
                 }
-                // An attempt was made to open an encrypted archive without a key (or with a wrong key)
-                // (#1397). **This is the only merge point where the result of what the user tried to
-                // open arrives**, so raise the prompt and reopen. The reason the provider side does
-                // not ask is this route; if it asked there, a modal would pop out even from the
-                // scan of the preview or content search.
+                // An attempt was made to open an encrypted archive without a key (or with a wrong
+                // key) (#1397). **This is the only merge point where the result of what the user
+                // tried to open arrives**, so raise the prompt and reopen. The reason the provider
+                // side does not ask is this route; if it asked there, a modal would pop out even
+                // from the scan of the preview or content search.
                 //
                 // The decision is made through [`AppError::root_cause`] (#1802). A tab inside an
                 // archive that was open at the previous exit can be restored without its FS being
-                // resolved — a nested inner archive needs the outer key, so at the time of `resolve`
-                // it becomes `ArchivePasswordRequired`, and that arrives wrapped in a stand-in
-                // (`UnresolvedFileSystem`). If checked while still wrapped, **it ends with an error
-                // without asking for the key**.
+                // resolved — a nested inner archive needs the outer key, so at the time of
+                // `resolve` it becomes `ArchivePasswordRequired`, and that arrives wrapped in a
+                // stand-in (`UnresolvedFileSystem`). If checked while still wrapped, **it ends with
+                // an error without asking for the key**.
                 //
                 // The prompt is **posted** (#1942). This is a context holding `&mut WindowState`,
                 // and running a modal loop would make re-entry overlap that borrow. So that what is
@@ -2155,10 +2158,10 @@ impl DirectoryListingController {
                 // conveyed by a toast. Failures other than "missing", such as permissions or a
                 // network outage, need the user to fix them, so they are reported as before.
                 //
-                // If the transition of an inter-pane command (sync, swap, open in the other) failed,
-                // the reference point is taken again from the actual locations of both panes so that
-                // the place that was not reached is not used as the reference (the way of reporting
-                // stays that of an ordinary failure).
+                // If the transition of an inter-pane command (sync, swap, open in the other)
+                // failed, the reference point is taken again from the actual locations of both
+                // panes so that the place that was not reached is not used as the reference (the
+                // way of reporting stays that of an ordinary failure).
                 use crate::presentation::windows::window_state::tab::NavSyncJobOrigin;
                 let mark = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                     .nav_sync_job
@@ -2198,15 +2201,14 @@ impl DirectoryListingController {
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
         // The mark of a background tab's first listing (`Tab::deferred_settle`, #2054) is dropped
-        // **here, where the listing succeeded**. If it were dropped at the time the request could be
-        // built (`refresh_listing_request`), then after `list_directory` itself fails (NAS outage,
-        // permission error) and exits to the `Err` arm above, the re-listing would be `Replace` and
-        // would never pass the history registration limited to `Push | Settle` (PR#2058 review P2).
-        // The kind does not matter — if this tab has ever settled a listing, it is not "never
-        // listed yet".
-        // Note it before dropping: the completion of a deferred first listing (tab restore, tab set,
-        // a background tab shown for the first time) is not counted in the drive memory (#1350) (see
-        // the record below).
+        // **here, where the listing succeeded**. If it were dropped at the time the request could
+        // be built (`refresh_listing_request`), then after `list_directory` itself fails (NAS
+        // outage, permission error) and exits to the `Err` arm above, the re-listing would be
+        // `Replace` and would never pass the history registration limited to `Push | Settle`
+        // (PR#2058 review P2). The kind does not matter — if this tab has ever settled a listing,
+        // it is not "never listed yet". Note it before dropping: the completion of a deferred first
+        // listing (tab restore, tab set, a background tab shown for the first time) is not counted
+        // in the drive memory (#1350) (see the record below).
         let deferred_first_listing =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle = false;
@@ -2291,8 +2293,8 @@ impl DirectoryListingController {
         // **The case of showing, for the first time, a background tab that was restored at startup
         // (`Settle` of `deferred_first_listing`) is also included** — `kind != Replace` lets
         // `Settle` through too, so there is no need to treat it specially here. When there is a
-        // landing point (#1408), the destination is decided by the file at the end, so the memory is
-        // not looked at.
+        // landing point (#1408), the destination is decided by the file at the end, so the memory
+        // is not looked at.
         //
         // **An empty `target_name` (`Some("")`) looks up the memory as "not named".** The routes
         // that open a folder in the list (Enter / double-click), go to the root with `\`, or open a
@@ -2319,14 +2321,14 @@ impl DirectoryListingController {
 
         if !is_active_tab_in_pane {
             // #1049: There is no UI to restore into (a hidden tab), so the hint is dropped unused. If
-            // it were left, the cursor would jump to an old position when the tab is switched to and
-            // re-listed later.
+            // it were left, the cursor would jump to an old position when the tab is switched to
+            // and re-listed later.
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_selection = None;
             // **The cross-boundary landing point (#1408), on the contrary, is used even in a hidden
             // tab.** `pending_selection` is dropped because it is "a restore hint for when the user
-            // comes back later", and if another re-listing intervenes while hidden it would point to
-            // an old position. The landing point is **this navigation's own destination**, so if it
-            // were dropped here the cursor would stay at the default (mostly `..`), and the user
+            // comes back later", and if another re-listing intervenes while hidden it would point
+            // to an old position. The landing point is **this navigation's own destination**, so if
+            // it were dropped here the cursor would stay at the default (mostly `..`), and the user
             // coming back to the tab would see the parent-directory item instead of the first file
             // of the neighboring folder. Moreover, the entrance of `handle_list_dir_complete` drops
             // it at the next listing as a job mismatch, so **it never lands again**.
@@ -2398,8 +2400,8 @@ impl DirectoryListingController {
                     lv.ensure_visible(index);
                 } else if let Some(remembered) = &remembered {
                     // #1405: Apply the cursor memory only when there is no landing point. After
-                    // `set_model`, at the same position as the landing point (the scroll position is
-                    // restored before the cursor, the same order as #1407).
+                    // `set_model`, at the same position as the landing point (the scroll position
+                    // is restored before the cursor, the same order as #1407).
                     if let Some(offset) = remembered.scroll_offset {
                         lv.set_scroll_offset(offset);
                     }
@@ -2445,8 +2447,8 @@ impl DirectoryListingController {
         use crate::application::navigator::NavKind;
 
         // If this is the active pane, notify all Panels of the URL change. By the diff check, tree
-        // sync and the like run only when the path changed (Push/Back/Forward), and are skipped on a
-        // same-path re-listing (Replace) (equivalent to the old `kind != Replace` guard).
+        // sync and the like run only when the path changed (Push/Back/Forward), and are skipped on
+        // a same-path re-listing (Replace) (equivalent to the old `kind != Replace` guard).
         if is_active_pane {
             PanelHost::url_changed(state, window);
         }
@@ -2455,13 +2457,13 @@ impl DirectoryListingController {
         // navigation is on the inactive side. On a same-path re-listing (Replace),
         // `reattach_watcher` is a no-op.
         DirWatcherController::reattach_watcher(state, window, pane_idx);
-        // While listing (in-flight), `apply_fs_events` skips applying diffs and leaves the events in
-        // the watcher buffer. Reflect the pending ones against the authoritative model after
+        // While listing (in-flight), `apply_fs_events` skips applying diffs and leaves the events
+        // in the watcher buffer. Reflect the pending ones against the authoritative model after
         // completion (#533 / PR #556 re-review P2). On a same-folder refresh, this prevents missing
         // changes made after the scan (deletion of an already listed item, etc.). On a transition
-        // to a different folder, the preceding `reattach_watcher` has replaced the watcher
-        // itself, the old folder's events have already been discarded, and here it only drains the
-        // empty events of the new watcher.
+        // to a different folder, the preceding `reattach_watcher` has replaced the watcher itself,
+        // the old folder's events have already been discarded, and here it only drains the empty
+        // events of the new watcher.
         DirWatcherController::apply_fs_events(state, window, pane_idx);
         // When the re-listing (Replace) of an FS with no watching (cloud, connection) finishes,
         // check in the background whether the displayed folder itself still exists (#1310). The
@@ -2469,8 +2471,8 @@ impl DirectoryListingController {
         //
         // **The success of a re-listing is not proof that "the folder is alive".** Google Drive's
         // listing is the query `'{id}' in parents`, so even for a vanished parent ID it returns 200
-        // + an empty list, and a deleted folder lingers as an "empty folder". The decision needs the
-        // fetch of the item's own metadata.
+        // + an empty list, and a deleted folder lingers as an "empty folder". The decision needs
+        // the fetch of the item's own metadata.
         //
         // It is started after the listing completes because, until `in_flight_listing` is cleared,
         // it would be rejected by the in-flight guard of `apply_fallback` (PR #555 P1). It is not
@@ -2495,9 +2497,10 @@ impl DirectoryListingController {
                 NavKind::Push | NavKind::Back | NavKind::Forward | NavKind::Jump(_)
             )
         {
-            // For navigation that came from a tree operation (the tree had focus just before), leave
-            // the focus on the tree so that the up/down cursor movement can continue. Otherwise
-            // (double-click in the list, address bar, Back/Forward, etc.) go to the list as before.
+            // For navigation that came from a tree operation (the tree had focus just before),
+            // leave the focus on the tree so that the up/down cursor movement can continue.
+            // Otherwise (double-click in the list, address bar, Back/Forward, etc.) go to the list
+            // as before.
             let keep_tree_focus = state.ui.layout_state.last_focused_pane
                 == crate::presentation::windows::window_state::FocusedPane::TreeView
                 && state.ui.layout_state.show_tree_view
@@ -2507,8 +2510,8 @@ impl DirectoryListingController {
                     tv.set_focus();
                 }
             } else {
-                // If the destination is `home://`, the list is hidden. The decision of where to go is
-                // left to `focus_content_view` (focus is not given to a hidden view, #681).
+                // If the destination is `home://`, the list is hidden. The decision of where to go
+                // is left to `focus_content_view` (focus is not given to a hidden view, #681).
                 super::LayoutController::focus_content_view(state, pane_idx);
             }
         }
@@ -2526,9 +2529,9 @@ impl DirectoryListingController {
     /// #2013 / #2054) are registered. Back/Forward are already in the history, and Replace is a
     /// re-listing of the same path.
     ///
-    /// **It registers even if the tab is hidden** (PR#2058 review). All the registration targets are
-    /// state of the whole window and have nothing to do with which tab is visible. If the tab is
-    /// switched before the listing completes, the job survives and the completion reaches the
+    /// **It registers even if the tab is hidden** (PR#2058 review). All the registration targets
+    /// are state of the whole window and have nothing to do with which tab is visible. If the tab
+    /// is switched before the listing completes, the job survives and the completion reaches the
     /// hidden tab, so registering only the visible tab would drop "a place where the user switched
     /// away early" from the history. **The path is taken from `tabs[tab_idx]`** — with
     /// `active_tab()`, the completion of a hidden tab would register the location of a different
@@ -2565,8 +2568,8 @@ impl DirectoryListingController {
         // Reflect it in the taskbar jump list "Recent" (#799). A move that does not change the head
         // of the history falls to the diff check inside, so it is fine to call this every time.
         crate::presentation::windows::window_state::JumpListController::refresh(state);
-        // On successful SharePoint navigation: add to the bookmarks and persist, and add the site to
-        // the tree.
+        // On successful SharePoint navigation: add to the bookmarks and persist, and add the site
+        // to the tree.
         if let VirtualPath::SharePoint { url } = &current_path {
             let url_str = url.clone();
             let already = state
@@ -2728,20 +2731,21 @@ impl DirectoryListingController {
                 ),
             };
             // #897: Dismiss "Loading" at the point the first batch arrives (the Issue's "limited to
-            // the period before the first batch arrives"). The listing is still in progress here, so
-            // do not go as far as saying "empty" and stay silent, leaving the settling of 0 items to
-            // completion (`apply_items_to_pane`).
+            // the period before the first batch arrives"). The listing is still in progress here,
+            // so do not go as far as saying "empty" and stay silent, leaving the settling of 0
+            // items to completion (`apply_items_to_pane`).
             lv.set_placeholder(ViewPlaceholder::None);
-            // The model is replaced with the first batch's, so discard the metadata scan (#1385) for
-            // the old model. Later batches do not start a scan (#533: do not apply values to a model
-            // in the middle of a listing).
+            // The model is replaced with the first batch's, so discard the metadata scan (#1385)
+            // for the old model. Later batches do not start a scan (#533: do not apply values to a
+            // model in the middle of a listing).
             MetadataSortController::cancel_slot(
                 &mut tab.metadata_scan,
                 state.services.job_manager.as_ref(),
             );
-            // The pattern marks waiting for the scan (#2578) are not thrown away. For a re-listing of
-            // the same folder they are hit by the scan at listing completion, and for a different
-            // place `ensure_metadata_scan` and the application drop them by checking the location.
+            // The pattern marks waiting for the scan (#2578) are not thrown away. For a re-listing
+            // of the same folder they are hit by the scan at listing completion, and for a
+            // different place `ensure_metadata_scan` and the application drop them by checking the
+            // location.
             lv.set_model(model);
             // #535: Apply the saved display mode of the destination folder in the first batch
             // (details ⇄ grid). This starts drawing with the correct geometry without waiting for
@@ -2768,21 +2772,22 @@ impl DirectoryListingController {
                 );
             }
             // #834: Apply the saved column widths in the first batch (after the visible columns are
-            // settled and after set_view_mode; effective only for List). None is treated as an empty
-            // map and returns every column to the hard-coded default.
+            // settled and after set_view_mode; effective only for List). None is treated as an
+            // empty map and returns every column to the hard-coded default.
             lv.apply_saved_column_widths(
                 saved_widths
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
-            // Restore the selection after the display mode and column configuration are settled (the
-            // row height for `ensure_visible` is then settled). The search is done in the display
-            // order after the model is applied (the saved sort is applied to the first batch too).
+            // Restore the selection after the display mode and column configuration are settled
+            // (the row height for `ensure_visible` is then settled). The search is done in the
+            // display order after the model is applied (the saved sort is applied to the first
+            // batch too).
             //
             // `ensure_visible` does not notify the parent of a visible-range change (#1116), so
             // submitting for rows that appear after scrolling is handled by the role-resolve seed
-            // below (#1121). The seed reads `viewport_range()` after this point, so there is no need
-            // to call it explicitly here.
+            // below (#1121). The seed reads `viewport_range()` after this point, so there is no
+            // need to call it explicitly here.
             if let Some(index) = restore
                 .as_ref()
                 .and_then(|r| find_row(lv.as_ref(), r.path.as_deref(), r.name.as_deref()))
@@ -2791,12 +2796,12 @@ impl DirectoryListingController {
                 lv.ensure_visible(index);
             }
             tab.streaming_listing = Some(job_id);
-            // The arrival of the first batch is taken as confirmation that the listing succeeded, and
-            // the navigator state (current_path / FS / history) is settled to the destination
+            // The arrival of the first batch is taken as confirmation that the listing succeeded,
+            // and the navigator state (current_path / FS / history) is settled to the destination
             // (#557). This makes "current directory based" operations such as create new and paste
-            // target the displayed folder without waiting for the listing to complete. The final path
-            // was normalized before the listing, so it has the same value as commit_navigation at
-            // completion and does not push twice.
+            // target the displayed folder without waiting for the listing to complete. The final
+            // path was normalized before the listing, so it has the same value as commit_navigation
+            // at completion and does not push twice.
             if let Some(commit) = nav {
                 tab.navigator.begin_navigation(commit);
             }
@@ -2811,16 +2816,16 @@ impl DirectoryListingController {
         // The model was replaced / grew by streaming, so advance the generation (#540 route B P1).
         // This lets an async sort started during the partial listing be detected as stale at
         // completion, preventing the wrong application of an order that lacks the batches that
-        // arrived after the snapshot (dropping of later rows). The first batch also discards the old
-        // folder's in-flight sort.
+        // arrived after the snapshot (dropping of later rows). The first batch also discards the
+        // old folder's in-flight sort.
         tab.bump_sort_generation();
         if is_first {
             tab.in_flight_sort = None;
         }
 
         // #535: Update the thumbnail generation gate to match the display mode applied in the first
-        // batch (mutably borrow roles_updater after releasing the mutable borrow of tab). ON only for
-        // Grid folders. This prevents the old folder's gate from remaining and unnecessary
+        // batch (mutably borrow roles_updater after releasing the mutable borrow of tab). ON only
+        // for Grid folders. This prevents the old folder's gate from remaining and unnecessary
         // thumbnail submissions from continuing for a details folder.
         if let Some(mode) = target_mode {
             let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
@@ -2833,8 +2838,8 @@ impl DirectoryListingController {
         }
         // #1105 / #1373: Likewise, update the resolve gate for the visible columns in the first batch.
         // Without this, the old folder's gate would remain until the listing completes
-        // (`apply_items_to_pane`→seed), and even in a folder that does not show the target column the
-        // shell property store would keep being opened for every visible item (in the opposite
+        // (`apply_items_to_pane`→seed), and even in a folder that does not show the target column
+        // the shell property store would keep being opened for every visible item (in the opposite
         // direction, in a folder that shows the column the cells would stay empty until the listing
         // completes).
         if let Some(roles) = column_roles {
@@ -2843,15 +2848,15 @@ impl DirectoryListingController {
         }
 
         // #1121: Align the role-resolve layer to the model now displayed. The first batch replaced the
-        // model with the new folder's, so **re-seed** (`set_items` cancels the in-flight jobs of the
-        // origin folder and clears `resolved`). Without this, until the listing completes a resolve
-        // job would run against the origin's items every time the visible range changes, and since
-        // `view_id` is tab-specific and unchanged, the old folder's icons would land on unrelated
-        // rows of the new model whose stable IDs match (and a stable ID that had been resolved in
-        // the old folder would be regarded as "resolved" and remain a provisional icon at the
-        // destination). Later batches register only the appended part. Submitting **after** the
-        // thumbnail gate is updated means the kinds that match the display mode settled in the first
-        // batch (Icon only / Icon+Thumbnail) are submitted.
+        // model with the new folder's, so **re-seed** (`set_items` cancels the in-flight jobs of
+        // the origin folder and clears `resolved`). Without this, until the listing completes a
+        // resolve job would run against the origin's items every time the visible range changes,
+        // and since `view_id` is tab-specific and unchanged, the old folder's icons would land on
+        // unrelated rows of the new model whose stable IDs match (and a stable ID that had been
+        // resolved in the old folder would be regarded as "resolved" and remain a provisional icon
+        // at the destination). Later batches register only the appended part. Submitting **after**
+        // the thumbnail gate is updated means the kinds that match the display mode settled in the
+        // first batch (Icon only / Icon+Thumbnail) are submitted.
         if is_first {
             RolesController::seed_role_items_for_pane(state, pane_idx);
         } else if let Some(from) = appended_from {
@@ -2880,10 +2885,10 @@ impl DirectoryListingController {
                 StatusUiController::refresh_address_drive_bar(state, true);
                 // By the first batch the list has been replaced with the destination's. Make the
                 // preview follow here too (#1569). If left only to completion
-                // (`apply_items_to_pane`), in a folder with a long listing **the origin's file would
-                // remain the whole time**, body and details included. If the target changes with
-                // the final selection restore, it is shown again there, and if it does not change
-                // it is rejected.
+                // (`apply_items_to_pane`), in a folder with a long listing **the origin's file
+                // would remain the whole time**, body and details included. If the target changes
+                // with the final selection restore, it is shown again there, and if it does not
+                // change it is rejected.
                 super::PreviewController::update_for_selection(state, pane_idx);
             }
             StatusUiController::update_status_bar(state);
@@ -2942,13 +2947,13 @@ impl SelectionStrategy {
                 });
                 found.unwrap_or(0)
             }
-            // The real path is the first candidate, then the name (#1049). If it can be found by path,
-            // it is not mixed up even when files of the same name from different folders line up in
-            // search results (`search://`). The name is needed for following **after a rename** (the
-            // old path disappears on rename). If neither is found it falls to the position: when it
-            // vanished by deletion, that index points to the **next row** that moved up, and if the
-            // last one vanished it is clamped to the previous row (following Explorer. The same feel
-            // as the differential-application route `apply_diff`).
+            // The real path is the first candidate, then the name (#1049). If it can be found by
+            // path, it is not mixed up even when files of the same name from different folders line
+            // up in search results (`search://`). The name is needed for following **after a
+            // rename** (the old path disappears on rename). If neither is found it falls to the
+            // position: when it vanished by deletion, that index points to the **next row** that
+            // moved up, and if the last one vanished it is clamped to the previous row (following
+            // Explorer. The same feel as the differential-application route `apply_diff`).
             SelectionStrategy::Restore(restore) => {
                 find_row(lv, restore.path.as_deref(), restore.name.as_deref())
                     .unwrap_or_else(|| restore.index.map_or(0, |idx| clamp_index(idx, len)))
@@ -2985,10 +2990,10 @@ fn find_row(
 
 /// Fits `index` into `[0, len - 1]`. `len == 0` returns 0.
 ///
-/// If the upper bound is written plainly as `len as i32 - 1`, then `len == 0` becomes `clamp(0, -1)`
-/// and **panics** (`min > max`). The caller [`SelectionStrategy::determine_index`] rejects an empty
-/// list first, so it is not reached at present, but the upper-bound calculation is saturated here
-/// so as not to depend on that premise.
+/// If the upper bound is written plainly as `len as i32 - 1`, then `len == 0` becomes `clamp(0,
+/// -1)` and **panics** (`min > max`). The caller [`SelectionStrategy::determine_index`] rejects an
+/// empty list first, so it is not reached at present, but the upper-bound calculation is saturated
+/// here so as not to depend on that premise.
 fn clamp_index(index: i32, len: usize) -> i32 {
     index.clamp(0, len.saturating_sub(1) as i32)
 }
@@ -3045,7 +3050,8 @@ mod tests {
         assert!(!skips_self_deletion_probe(&unreachable, false));
     }
 
-    /// Builds a listing of only `..` (ParentDir), the equivalent of an empty folder on the local FS.
+    /// Builds a listing of only `..` (ParentDir), the equivalent of an empty folder on the local
+    /// FS.
     fn parent_dir_item() -> FileItem {
         FileItem::new(
             "..".to_string(),
@@ -6606,7 +6612,8 @@ mod tests {
         );
     }
 
-    // ---- Keeping marks and the scroll position across a refresh (#1407) --------------------------
+    // ---- Keeping marks and the scroll position across a refresh (#1407)
+    // --------------------------
     //
     // A full re-listing swaps the whole model with `set_model`, and there both the check set and
     // the scroll position are lost. They are restored by piggybacking on the restore hint (#1049).

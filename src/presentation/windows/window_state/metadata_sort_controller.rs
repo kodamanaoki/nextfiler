@@ -275,8 +275,9 @@ impl MetadataSortController {
         // If there is a pending mark (#2578), `list_need` is true, so this is a full scan. The wait
         // is applied on this completion. We reach here only when there is no in-flight scan, so the
         // previous wait target either completed (in which case the wait was applied and is gone) or
-        // was canceled (re-listing, reissue) — either way, the wait target is re-pointed to the scan
-        // just issued. If it were left at the old target, no later completion would ever apply it.
+        // was canceled (re-listing, reissue) — either way, the wait target is re-pointed to the
+        // scan just issued. If it were left at the old target, no later completion would ever apply
+        // it.
         if let Some(pending) = tab.pending_metadata_mark.as_mut() {
             pending.awaiting = Some(job_id);
         }
@@ -1450,9 +1451,9 @@ mod tests {
             f.tab().pending_metadata_mark.is_some(),
             "a replacement for the same folder does not discard the wait"
         );
-        // The wait target is re-pointed to the scan issued after the replacement (if it stayed at the
-        // canceled old scan, no later completion would ever apply it, and the wait would never be
-        // resolved when some file keeps being updated).
+        // The wait target is re-pointed to the scan issued after the replacement (if it stayed at
+        // the canceled old scan, no later completion would ever apply it, and the wait would never
+        // be resolved when some file keeps being updated).
         assert_eq!(
             f.tab()
                 .pending_metadata_mark

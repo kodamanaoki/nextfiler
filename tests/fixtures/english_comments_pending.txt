@@ -29,27 +29,6 @@ src/presentation/windows/window_state/transfer_report_controller_tests.rs
 src/presentation/windows/window_state/undo_controller.rs
 src/presentation/windows/window_state/undo_controller/selective.rs
 
-## D4-8 #2866 window_state: navigation and view controllers
-src/presentation/windows/window_state/dir_watcher_controller.rs
-src/presentation/windows/window_state/directory_listing_controller.rs
-src/presentation/windows/window_state/fs_event_stat.rs
-src/presentation/windows/window_state/fs_invalidation_controller.rs
-src/presentation/windows/window_state/home_controller.rs
-src/presentation/windows/window_state/metadata_sort_controller.rs
-src/presentation/windows/window_state/navigation_controller.rs
-src/presentation/windows/window_state/omnibar_controller.rs
-src/presentation/windows/window_state/omnibar_path_completion.rs
-src/presentation/windows/window_state/overlay_controller.rs
-src/presentation/windows/window_state/preview_advance_controller.rs
-src/presentation/windows/window_state/preview_controller.rs
-src/presentation/windows/window_state/preview_controller/floating.rs
-src/presentation/windows/window_state/roles_controller.rs
-src/presentation/windows/window_state/slideshow_controller.rs
-src/presentation/windows/window_state/tag_controller.rs
-src/presentation/windows/window_state/tree_controller.rs
-src/presentation/windows/window_state/view_settings_controller.rs
-src/presentation/windows/window_state/wpd_device_controller.rs
-
 ## D4-9 #2867 the rest of src/presentation/windows
 src/presentation/windows/attention.rs
 src/presentation/windows/file_operation_notifier.rs

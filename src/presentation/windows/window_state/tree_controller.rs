@@ -80,12 +80,12 @@ impl TreeController {
             return matches.first().copied();
         }
         // The same folder can be registered in both the Pinned / synced folder sections and the
-        // real hierarchy (#657. The Desktop and similar default pins also overlap with the one under
-        // Home. #1508: the child `C:\Users\x\OneDrive` of a synced folder also overlaps with the
-        // real hierarchy "Drives -> C: -> Users -> x -> OneDrive").
-        // Depending on the iteration order of a HashMap would make the selection sync jump to a
-        // different node on each run, so the choice is made deterministic in this order:
-        // 1) keep the currently selected node if it matches (so that the re-sync right after a
+        // real hierarchy (#657. The Desktop and similar default pins also overlap with the one
+        // under Home. #1508: the child `C:\Users\x\OneDrive` of a synced folder also overlaps with
+        // the real hierarchy "Drives -> C: -> Users -> x -> OneDrive"). Depending on the iteration
+        // order of a HashMap would make the selection sync jump to a different node on each run, so
+        // the choice is made deterministic in this order: 1) keep the currently selected node if it
+        // matches (so that the re-sync right after a
         //    click on a pin does not move the selection from the pin to the real hierarchy)
         // 2) prefer a node that is not under the Pinned / synced folder sections (the real
         //    hierarchy side)
@@ -284,10 +284,10 @@ impl TreeController {
         if state.ui.tree_view_state.view.is_some() {
             state.ui.tree_view_state.ignore_selection_change = true;
 
-            // The list of VirtualPaths to expand (the topmost ancestor first, the current one last).
-            // The parent walk and the completion of the SharePoint site / cloud root / `cloud://`
-            // heading need the same ordering as the breadcrumbs of the address bar (#676), so they
-            // are gathered into the single pure function `ancestor_chain`.
+            // The list of VirtualPaths to expand (the topmost ancestor first, the current one
+            // last). The parent walk and the completion of the SharePoint site / cloud root /
+            // `cloud://` heading need the same ordering as the breadcrumbs of the address bar
+            // (#676), so they are gathered into the single pure function `ancestor_chain`.
             let paths_to_expand = crate::application::navigator::ancestor_chain(&current_vpath);
 
             // Whether an async load was started (if so, a retry is needed after it completes)
@@ -299,13 +299,13 @@ impl TreeController {
                 } else if crate::domain::virtual_path::unc_server_root(&path.to_path_buf())
                     .is_some()
                 {
-                    // The server `\\HOST` is not among the children of Network (#1489) — it was typed
-                    // as an IP or FQDN, network discovery is disabled, the shell returned another
-                    // spelling (an uppercase NetBIOS name), and so on. Re-fetching Network will most
-                    // likely not make it appear, and a re-fetch involves the shell's Function
-                    // Discovery enumeration (several seconds) and a `set_children` that collapses
-                    // what is under an expanded server. Following does not touch it; the only
-                    // effect is that no highlight is shown.
+                    // The server `\\HOST` is not among the children of Network (#1489) — it was
+                    // typed as an IP or FQDN, network discovery is disabled, the shell returned
+                    // another spelling (an uppercase NetBIOS name), and so on. Re-fetching Network
+                    // will most likely not make it appear, and a re-fetch involves the shell's
+                    // Function Discovery enumeration (several seconds) and a `set_children` that
+                    // collapses what is under an expanded server. Following does not touch it; the
+                    // only effect is that no highlight is shown.
                     continue;
                 } else {
                     // Expand the parent node and add the children (async)
@@ -314,10 +314,10 @@ impl TreeController {
                             Self::find_tree_item_by_virtual_path(state, &parent_path)
                     {
                         // If the parent is **already loaded yet the child of the destination is
-                        // missing**, that child was created after the attachment. A file system with
-                        // directory watching (#537) gets it added by an event, but cloud, connection
-                        // file systems and archives have no watching, and unless it is re-fetched
-                        // here it never appears in the tree (#1306).
+                        // missing**, that child was created after the attachment. A file system
+                        // with directory watching (#537) gets it added by an event, but cloud,
+                        // connection file systems and archives have no watching, and unless it is
+                        // re-fetched here it never appears in the tree (#1306).
                         //
                         // However, some children do not appear even after a re-fetch (for example
                         // when a hidden folder is opened while hidden files are not shown).
@@ -330,10 +330,10 @@ impl TreeController {
                             .view
                             .as_ref()
                             .is_some_and(|tv| tv.is_node_loaded(h_parent));
-                        // The record is consumed **only when re-fetching**. If it were also consumed
-                        // by the first fetch of an unloaded node, a situation that needs a re-fetch
-                        // after that completes (the fetch returned a stale listing, etc.) could
-                        // never re-fetch even once.
+                        // The record is consumed **only when re-fetching**. If it were also
+                        // consumed by the first fetch of an unloaded node, a situation that needs a
+                        // re-fetch after that completes (the fetch returned a stale listing, etc.)
+                        // could never re-fetch even once.
                         let load = if loaded {
                             ChildLoad::Reload
                         } else {
@@ -353,7 +353,8 @@ impl TreeController {
                         async_load_triggered = true;
                     }
 
-                    // When the SharePoint URL is not in item_map: synchronously expand the upper nodes
+                    // When the SharePoint URL is not in item_map: synchronously expand the upper
+                    // nodes
                     if matches!(path, VirtualPath::SharePoint { .. }) {
                         let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
                         if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) {
@@ -384,8 +385,8 @@ impl TreeController {
                         None => continue,
                     }
                 };
-                // Ancestor nodes are expanded to make the target visible, but **the target (current)
-                // node itself is not expanded**.
+                // Ancestor nodes are expanded to make the target visible, but **the target
+                // (current) node itself is not expanded**.
                 // - A destination folder reached by arrow-key movement is not expanded on its own
                 //   (real-machine report #11).
                 // - The startup current folder C:\ does not end up inconsistent, "shown as ▼
@@ -417,10 +418,11 @@ impl TreeController {
                 {
                     tv.expand_node(h_item);
                 }
-                // The expansion of the OneDrive/GD/Dropbox/Box roots and drives is async, so a retry is
-                // set up. "Is it cloud" is drawn from the single definition (is_cloud, #777), while
-                // SharePoint is excluded because it is expanded synchronously above (Box used to be
-                // missed in the enumeration, was not retried, and its load stayed incomplete).
+                // The expansion of the OneDrive/GD/Dropbox/Box roots and drives is async, so a
+                // retry is set up. "Is it cloud" is drawn from the single definition (is_cloud,
+                // #777), while SharePoint is excluded because it is expanded synchronously above
+                // (Box used to be missed in the enumeration, was not retried, and its load stayed
+                // incomplete).
                 if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == ONEDRIVE_ROOT_PATH)
                     || (path.is_cloud() && !matches!(path, VirtualPath::SharePoint { .. }))
                 {
@@ -437,7 +439,8 @@ impl TreeController {
 
             state.ui.tree_view_state.ignore_selection_change = false;
 
-            // If an async load was started, record it so that this function is called again after it completes
+            // If an async load was started, record it so that this function is called again after
+            // it completes
             if async_load_triggered {
                 state.ui.tree_view_state.pending_selection_path = Some(current_vpath);
             }
@@ -447,8 +450,8 @@ impl TreeController {
         Self::reconcile_tree_watchers(state, hwnd);
 
         // The contents of the visible viewport changed through the expansion of ancestors and the
-        // scrolling of `select_node`. If they are not submitted here, rows that first appear through
-        // scrolling stay as provisional icons (#1104). `select_node` does not send
+        // scrolling of `select_node`. If they are not submitted here, rows that first appear
+        // through scrolling stay as provisional icons (#1104). `select_node` does not send
         // `ILVN_VIEWPORT_CHANGED` to the parent, so no chance to resolve them comes until the user
         // scrolls by hand.
         Self::submit_role_resolves_for_visible_tree_nodes(state);
@@ -584,10 +587,11 @@ impl TreeController {
     /// `TreeViewPanel::on_url_changed`). If a child load is submitted from there, the destination
     /// of the completion notification does not exist yet, so it is **discarded with HWND=0**, and
     /// only the entry is left in `in_flight_expansions`. The guard "do not submit again while
-    /// running" then blocks every later submission forever, and the tree stays stuck with
-    /// **only the expansion mark and 0 children** (reproduced on a real machine). This is the same
+    /// running" then blocks every later submission forever, and the tree stays stuck with **only
+    /// the expansion mark and 0 children** (reproduced on a real machine). This is the same
     /// constraint as role resolution, status badges, directory watching and the reopening of the
-    /// initial enumeration being re-issued in `main_window.rs`, and it is aligned to the same place.
+    /// initial enumeration being re-issued in `main_window.rs`, and it is aligned to the same
+    /// place.
     ///
     /// # Start after discarding the ledger
     ///
@@ -652,15 +656,15 @@ impl TreeController {
 
         let mut expanded_any = false;
         let mut keep: Vec<VirtualPath> = Vec::new();
-        // Do not submit the loads; only accumulate the nodes. `load_tree_children` takes
-        // `&mut WindowState`, so it cannot be called while `item_map` and the view are being looked at.
+        // Do not submit the loads; only accumulate the nodes. `load_tree_children` takes `&mut
+        // WindowState`, so it cannot be called while `item_map` and the view are being looked at.
         //
         // **Do not carry the path along.** If an enumeration is submitted with the spelling on the
         // queue side (the config can be written by hand, so `c:\` is possible too), the returned
         // children go into `item_map` in that spelling as is. The save reads from there, so the
         // foreign spelling keeps staying in config, and that branch also drops out of
-        // [`Self::find_tree_item_by_virtual_path`] (URL following), which checks by exact match.
-        // If it is looked up again from `item_map` at submission time, the caller cannot get it wrong.
+        // [`Self::find_tree_item_by_virtual_path`] (URL following), which checks by exact match. If
+        // it is looked up again from `item_map` at submission time, the caller cannot get it wrong.
         let mut loads: Vec<NodeHandle> = Vec::new();
 
         for target in pending {
@@ -687,9 +691,9 @@ impl TreeController {
             if parent_nodes.is_empty() {
                 // The parent has not appeared on the tree yet. Here it is only carried over, and
                 // whether it can be reached is left to the single [`Self::prune_unreachable`] after
-                // the scan. If "was the parent in the original queue" were checked here, **the child
-                // would remain even when the parent is dropped in the same round** (because the
-                // material for the decision is the snapshot at the start of the scan).
+                // the scan. If "was the parent in the original queue" were checked here, **the
+                // child would remain even when the parent is dropped in the same round** (because
+                // the material for the decision is the snapshot at the start of the scan).
                 keep.push(target);
                 continue;
             }
@@ -698,7 +702,8 @@ impl TreeController {
                 .filter(|&node| !tv.is_node_loaded(node))
                 .collect();
             if unloaded.is_empty() {
-                // The parent is loaded. The child is still missing, i.e. that folder no longer exists.
+                // The parent is loaded. The child is still missing, i.e. that folder no longer
+                // exists.
                 continue;
             }
             for node in unloaded {
@@ -966,7 +971,8 @@ impl TreeController {
 
         let mut changed = false;
 
-        // Remove the drives that were detached (the bookkeeping / watching of descendants is also cleaned up).
+        // Remove the drives that were detached (the bookkeeping / watching of descendants is also
+        // cleaned up).
         for (name, node) in &existing {
             if !desired.contains(name.as_str()) {
                 Self::remove_tree_child(state, drives_node, *node);
@@ -987,7 +993,8 @@ impl TreeController {
             changed = true;
         }
 
-        // Re-establish the watching under the expanded subtrees that disappeared with the detachment.
+        // Re-establish the watching under the expanded subtrees that disappeared with the
+        // detachment.
         if changed {
             Self::reconcile_tree_watchers(state, hwnd);
             // Adding or removing a drive moves the rows below up or down (#1104).
@@ -1207,8 +1214,8 @@ impl TreeController {
     {
         // Cancel the old job that came from collapse -> re-expansion and the like, then submit the
         // new job. The completion of the old JobId is discarded at a later stage, so it does not
-        // have to be removed from `in_flight_expansions` immediately here, but it is deleted once so
-        // that a stale JobId does not remain when the submit fails (None).
+        // have to be removed from `in_flight_expansions` immediately here, but it is deleted once
+        // so that a stale JobId does not remain when the submit fails (None).
         let old_id = state.ui.tree_view_state.in_flight_expansions.remove(&node);
         if let (Some(old_id), Some(jm)) = (old_id, state.services.job_manager.as_ref()) {
             jm.request_cancel(old_id);
@@ -1443,8 +1450,8 @@ impl TreeController {
             .in_flight_expansions
             .remove(&h_item);
 
-        // When the result is Err (canceled / I/O failure), treat it as an empty Vec and perform only
-        // the dummy deletion (the same behavior as `Err(_) => Vec::new()` in the old
+        // When the result is Err (canceled / I/O failure), treat it as an empty Vec and perform
+        // only the dummy deletion (the same behavior as `Err(_) => Vec::new()` in the old
         // std::thread::spawn implementation).
         //
         // However, when **re-fetching a node that already has children** (`ChildLoad::Reload` of
@@ -1473,9 +1480,9 @@ impl TreeController {
             return;
         }
 
-        // For ID-based cloud (Google Drive / Box), get the parent VirtualPath directly and carry the
-        // display name over to the child segment (because the path of a child FileItem holds only
-        // the id). "Is it ID-based" is drawn from the single definition of VirtualPath
+        // For ID-based cloud (Google Drive / Box), get the parent VirtualPath directly and carry
+        // the display name over to the child segment (because the path of a child FileItem holds
+        // only the id). "Is it ID-based" is drawn from the single definition of VirtualPath
         // (is_id_based, #777).
         let parent_cloud_vpath: Option<VirtualPath> = state
             .ui
@@ -1514,10 +1521,11 @@ impl TreeController {
             .filter(|d| d.name != "." && d.name != "..")
             .collect();
 
-        // Precompute the VirtualPaths of the children in input order (set_children returns handles in
-        // input order, so they can be zipped). Google Drive / Box register a VirtualPath made by
+        // Precompute the VirtualPaths of the children in input order (set_children returns handles
+        // in input order, so they can be zipped). Google Drive / Box register a VirtualPath made by
         // adding the file_id and the display name to the parent segments (the per-scheme prefix
-        // stripping and the child construction are gathered into VirtualPath::id_based_child, #780).
+        // stripping and the child construction are gathered into VirtualPath::id_based_child,
+        // #780).
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| {
@@ -1529,7 +1537,8 @@ impl TreeController {
             })
             .collect();
 
-        // Attach the children to the model and get the node handles in input order (the old children are replaced).
+        // Attach the children to the model and get the node handles in input order (the old
+        // children are replaced).
         let handles = if let Some(tv) = &state.ui.tree_view_state.view {
             tv.set_children(h_item, children)
         } else {
@@ -1544,8 +1553,8 @@ impl TreeController {
 
         // Attaching the children changed the contents of the visible viewport, so resolve the icons
         // of unresolved nodes asynchronously on the Concurrent lane. The result reaches
-        // `apply_resolved_icon_to_tree` via `AppMessage::RoleResolved` and replaces the icon through
-        // the node handle (#477).
+        // `apply_resolved_icon_to_tree` via `AppMessage::RoleResolved` and replaces the icon
+        // through the node handle (#477).
         Self::submit_role_resolves_for_visible_tree_nodes(state);
 
         // Set up watching on the newly expanded local nodes (#537).
@@ -1574,7 +1583,8 @@ impl TreeController {
 
         // The children have arrived, so advance the expansion restored at startup (#1456) to the
         // next level. Clean up only when something was opened — `reconcile_tree_watchers` already
-        // ran once above, and there is no point in running it a second time when nothing was opened.
+        // ran once above, and there is no point in running it a second time when nothing was
+        // opened.
         if Self::apply_pending_expansions(state, hwnd) {
             Self::on_tree_expansion_changed(state, hwnd);
         }
@@ -1623,7 +1633,8 @@ impl TreeController {
                 file_type: FileType::Directory,
                 name: tv.node_text(node).unwrap_or_default(),
                 is_virtual,
-                // The tree resolves only icons and does not submit thumbnails (#534), so no requested size is needed.
+                // The tree resolves only icons and does not submit thumbnails (#534), so no
+                // requested size is needed.
                 thumb_size: 0,
                 entry_fs: None,
             };
@@ -1650,7 +1661,8 @@ impl TreeController {
     /// visible set changes not only by `ILVN_VIEWPORT_CHANGED` (user scroll/resize) but also by
     /// the following routes:
     ///
-    /// - Attaching children (expansion completion, `refresh_tree_path`, insertion of watching diffs)
+    /// - Attaching children (expansion completion, `refresh_tree_path`, insertion of watching
+    ///   diffs)
     /// - Expansion/collapse. On collapse, the rows below move up into the viewport
     /// - Programmatic scrolling by `select_node` (the following of `sync_tree_with_current_path`)
     ///
@@ -1768,7 +1780,8 @@ impl TreeController {
     ) {
         // The `RoleItem.index` of the role resolution carries the node handle (usize) as is.
         let node: NodeHandle = index;
-        // Remove it from in-flight and add it to the resolved set (ignore if it no longer exists in item_map).
+        // Remove it from in-flight and add it to the resolved set (ignore if it no longer exists in
+        // item_map).
         state.ui.tree_view_state.in_flight_role_jobs.remove(&node);
         if !state.ui.tree_view_state.item_map.contains_key(&node) {
             return;
@@ -1838,8 +1851,8 @@ impl TreeController {
             // Exclude the section headings (`cloud://` / `pinned://` / `drives://` / `wsl://`).
             // Their contents are decided by config and device enumeration and do not change through
             // file operations. Moreover the children are attached in a **fixed order**
-            // (`set_children_ordered`, #656 / #657), and re-fetching through the expansion job would
-            // reorder them by name.
+            // (`set_children_ordered`, #656 / #657), and re-fetching through the expansion job
+            // would reorder them by name.
             if crate::application::navigator::is_section_root(
                 &vpath.to_path_buf().to_string_lossy(),
             ) {
@@ -1862,7 +1875,8 @@ impl TreeController {
             if covered_by_parent {
                 continue;
             }
-            // If not loaded, there are no children to re-fetch (the latest is read when it is expanded).
+            // If not loaded, there are no children to re-fetch (the latest is read when it is
+            // expanded).
             let loaded = state
                 .ui
                 .tree_view_state
@@ -1901,7 +1915,8 @@ impl TreeController {
         }
         // Watching (#537) is provided only by the local FS that has `as_watchable()`, and on the
         // tree that corresponds to the `Physical` node (the same criterion as
-        // `desired_tree_watch_paths`). For those, the diff application picks up deletion and rename.
+        // `desired_tree_watch_paths`). For those, the diff application picks up deletion and
+        // rename.
         if matches!(parent_vpath, VirtualPath::Physical(_)) {
             return None;
         }
@@ -1937,9 +1952,9 @@ impl TreeController {
     }
 
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
-        // The share list of a server-only `\\HOST` (#1489) is a WNet enumeration, and an unknown host
-        // blocks for several seconds. This function is a synchronous enumeration on the UI thread,
-        // so it does not handle it (and the `file_system` below is the local FS, where
+        // The share list of a server-only `\\HOST` (#1489) is a WNet enumeration, and an unknown
+        // host blocks for several seconds. This function is a synchronous enumeration on the UI
+        // thread, so it does not handle it (and the `file_system` below is the local FS, where
         // `FindFirstFileW("\\HOST\*")` returns no shares and would replace the children with an
         // empty set). Only the async load on expansion (`load_tree_children`) fetches the list. The
         // same grounds apply to why no re-fetch from the show-hidden-files toggle is needed: shares
@@ -1958,7 +1973,8 @@ impl TreeController {
         // Delete the descendant entries of path from item_map (the node itself is kept).
         // Compare with a separator-terminated prefix to keep the component boundary.
         let path_str = vpath.to_canonical_url();
-        // The separator of the canonical URL: Shell uses a backslash (derived from the parsing name), others use `/`
+        // The separator of the canonical URL: Shell uses a backslash (derived from the parsing
+        // name), others use `/`
         let sep = match &vpath {
             VirtualPath::Shell(_) => '\\',
             _ => '/',
@@ -1969,9 +1985,9 @@ impl TreeController {
             vp_str == path_str || !vp_str.starts_with(&path_prefix)
         });
 
-        // Fetch the children synchronously and replace them. The provisional icon is assigned by the
-        // model from file_type, and the visible-range role resolution job (#477) replaces it with
-        // the real icon later.
+        // Fetch the children synchronously and replace them. The provisional icon is assigned by
+        // the model from file_type, and the visible-range role resolution job (#477) replaces it
+        // with the real icon later.
         let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
             state.services.shell_fs.clone()
         } else {
@@ -2021,9 +2037,9 @@ impl TreeController {
     /// expanded". Each node is watched non-recursively (`bWatchSubtree=FALSE`) to detect
     /// creation/deletion/rename directly under it. Watching that is no longer needed (collapse,
     /// moving to another root) is stopped by `Drop`, and watching is set up on newly expanded
-    /// nodes. Called from `sync_tree_with_current_path` (URL following) and on expansion completion.
-    /// Computes "the set of target paths of the local directory watching to set up" from the
-    /// current tree state (the pure-function version of the decision logic of
+    /// nodes. Called from `sync_tree_with_current_path` (URL following) and on expansion
+    /// completion. Computes "the set of target paths of the local directory watching to set up"
+    /// from the current tree state (the pure-function version of the decision logic of
     /// [`Self::reconcile_tree_watchers`], #701).
     ///
     /// The targets are only real local directories that "exist on the visible tree (all ancestors
@@ -2172,9 +2188,9 @@ impl TreeController {
         // Set up the newly required watching (non-recursive, a dedicated events queue per watcher).
         // The watch root of each watcher = the parent directory path, so the base name carried by
         // events corresponds directly to the name of the child right under it (#549). Attaching
-        // does not block (#1214): opening the handle is done on the worker side, and an open failure
-        // (a path with no real entity, a temporary network drop, etc.) is recovered by the worker's
-        // own retry (it cannot be observed from here, and the contains_key guard prevents
+        // does not block (#1214): opening the handle is done on the worker side, and an open
+        // failure (a path with no real entity, a temporary network drop, etc.) is recovered by the
+        // worker's own retry (it cannot be observed from here, and the contains_key guard prevents
         // re-attaching). HWND is not Send, so it is captured as isize, restored inside the callback
         // and AppMessage::TreeFsChanged is posted (the infra layer does not know WM_APP, #685).
         let hwnd_raw = window.0 as isize;
@@ -2254,9 +2270,9 @@ impl TreeController {
             return;
         };
 
-        // Drain the events accumulated by each watcher per parent directory (the map key). Also note
-        // the child-attachment generation of that parent (to check, when the result is applied,
-        // that it has not been re-expanded).
+        // Drain the events accumulated by each watcher per parent directory (the map key). Also
+        // note the child-attachment generation of that parent (to check, when the result is
+        // applied, that it has not been re-expanded).
         let mut batches: Vec<fs_event_stat::TreeStatBatch> = state
             .ui
             .tree_watch
@@ -2280,7 +2296,8 @@ impl TreeController {
         // Process shallowest first (ascending component count) so that ancestors are handled first.
         batches.sort_by_key(|b| b.dir.components().count());
 
-        // If no name needs a stat to build the diff, apply on the spot without going to the background.
+        // If no name needs a stat to build the diff, apply on the spot without going to the
+        // background.
         if !batches
             .iter()
             .any(|b| !fs_event_stat::tree_stat_targets(&b.events).is_empty())
@@ -2311,9 +2328,9 @@ impl TreeController {
                     );
                 }
             });
-        // `thread::spawn` panics when creation fails. It is received with `Builder`, and the drained
-        // batches are lost together with the closure, so the nodes in question are fully re-fetched
-        // to restore consistency.
+        // `thread::spawn` panics when creation fails. It is received with `Builder`, and the
+        // drained batches are lost together with the closure, so the nodes in question are fully
+        // re-fetched to restore consistency.
         if let Err(e) = spawned {
             log::warn!("Failed to spawn tree fs event stat worker: {e}");
             Self::refresh_watched_tree_paths(state, hwnd);
@@ -2406,8 +2423,8 @@ impl TreeController {
         let mut applied_any = false;
         let mut refreshed: Vec<PathBuf> = Vec::new();
         for batch in batches {
-            // Skip what is under an ancestor already refreshed by the fallback (the ancestor's refresh
-            // collapses again and covers it).
+            // Skip what is under an ancestor already refreshed by the fallback (the ancestor's
+            // refresh collapses again and covers it).
             if refreshed.iter().any(|a| batch.dir.starts_with(a)) {
                 continue;
             }
@@ -2466,7 +2483,8 @@ impl TreeController {
     /// Applies the [`FsEvent`] queue of the parent directory `dir` to the children of that parent
     /// node as diffs, per kind (#549). Returns `true` if anything changed. In cases where a diff
     /// cannot be applied (Overflow / stat failure / rename of a loaded subtree), it fully
-    /// re-fetches the parent with `refresh_tree_path`, records it in `refreshed` and returns `true`.
+    /// re-fetches the parent with `refresh_tree_path`, records it in `refreshed` and returns
+    /// `true`.
     ///
     /// If the parent node is not "expanded and loaded", nothing is done (the children are
     /// invisible and need no update; they are populated on re-expansion).
@@ -2494,9 +2512,9 @@ impl TreeController {
         if !ready {
             return false;
         }
-        // The enumeration filter (#835 hidden attribute + #1457 always-hidden patterns) is applied to
-        // diffs too, so that a directory dropped on expansion (`TreeExpansionJob`) is not inserted
-        // via a watch event — the resolution is the same single function as for expansion
+        // The enumeration filter (#835 hidden attribute + #1457 always-hidden patterns) is applied
+        // to diffs too, so that a directory dropped on expansion (`TreeExpansionJob`) is not
+        // inserted via a watch event — the resolution is the same single function as for expansion
         // (`resolve_visibility`), once per directory.
         let visibility = DirectoryListingController::resolve_visibility(state, &dir_vpath);
 
@@ -2506,7 +2524,8 @@ impl TreeController {
                 // The tree shows only the name/icon. Changes to the mtime/size/attributes of an
                 // existing entry are irrelevant.
                 FsEvent::Modified(_) => {}
-                // Buffer overflow: information was lost, so the parent falls back to a full re-fetch.
+                // Buffer overflow: information was lost, so the parent falls back to a full
+                // re-fetch.
                 FsEvent::Overflow => {
                     Self::refresh_tree_path(state, dir);
                     refreshed.push(dir.to_path_buf());
@@ -2520,9 +2539,11 @@ impl TreeController {
                             changed = true;
                         }
                     }
-                    // Files, and directories dropped by the enumeration filter, are not shown in the tree.
+                    // Files, and directories dropped by the enumeration filter, are not shown in
+                    // the tree.
                     Some(_) => {}
-                    // stat failure (deleted/moved right afterwards, etc.) -> fall back to a full re-fetch.
+                    // stat failure (deleted/moved right afterwards, etc.) -> fall back to a full
+                    // re-fetch.
                     None => {
                         Self::refresh_tree_path(state, dir);
                         refreshed.push(dir.to_path_buf());
@@ -2562,7 +2583,8 @@ impl TreeController {
                                     changed = true;
                                 }
                                 // It is no longer a directory / became a name caught by the
-                                // enumeration filter / vanished -> remove the old node from the tree.
+                                // enumeration filter / vanished -> remove the old node from the
+                                // tree.
                                 Some(_) => {
                                     Self::remove_tree_child(state, parent, child);
                                     changed = true;
@@ -2574,8 +2596,8 @@ impl TreeController {
                                 }
                             }
                         }
-                        // The old name is not in the tree (it was a file / not shown) -> if the new name
-                        // is a directory to be shown, add it.
+                        // The old name is not in the tree (it was a file / not shown) -> if the new
+                        // name is a directory to be shown, add it.
                         None => {
                             if let Some(item) = stats.get(&dir.join(&new_name))
                                 && item.file_type.is_dir()
@@ -2778,10 +2800,12 @@ impl TreeController {
     }
 
     /// Synchronously inserts the children of the SharePoint parent node.
-    /// - 0 registered sites and not authenticated: prompt for sign-in (the confirmation is a `MessageBox`)
+    /// - 0 registered sites and not authenticated: prompt for sign-in (the confirmation is a
+    ///   `MessageBox`)
     /// - 0 registered sites and authenticated: **post** and open the URL input dialog (#1940)
     /// - Default site (no /sites/): place the libraries directly under SP
-    /// - Ordinary site: insert a site node (sharepoint-site://) and lazily expand the libraries under it
+    /// - Ordinary site: insert a site node (sharepoint-site://) and lazily expand the libraries
+    ///   under it
     pub fn populate_sharepoint_root_children(
         state: &mut WindowState,
         hwnd: HWND,
@@ -3014,7 +3038,8 @@ impl TreeController {
             return;
         };
 
-        // Normalize to the library root URL (deduplicate per library even when a subfolder is registered)
+        // Normalize to the library root URL (deduplicate per library even when a subfolder is
+        // registered)
         let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, &[]);
         let library_root_vpath = VirtualPath::from_string(&library_root_url);
 
@@ -3037,7 +3062,8 @@ impl TreeController {
                 SHAREPOINT_SITE_PREFIX, site_url
             )));
             if let Some(h_site) = Self::find_tree_item_by_virtual_path(state, &site_vpath) {
-                // The site node exists: if expanded (loaded), add the library; if not expanded, do nothing
+                // The site node exists: if expanded (loaded), add the library; if not expanded, do
+                // nothing
                 let site_loaded = if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.is_node_loaded(h_site)
                 } else {
@@ -3096,11 +3122,11 @@ impl TreeController {
             if dup {
                 return;
             }
-            // A pin of a service root gets the brand SVG, a local one gets the real folder icon, and a
-            // cloud subfolder gets the fixed folder icon (the same rule as the pin-child construction
-            // of build_tree_roots). The shell resolution of the display name/icon accesses the real
-            // path, so it is wrapped in FAILCRITICALERRORS so that the UI thread does not block on
-            // the pin of a disconnected drive (#657 review).
+            // A pin of a service root gets the brand SVG, a local one gets the real folder icon,
+            // and a cloud subfolder gets the fixed folder icon (the same rule as the pin-child
+            // construction of build_tree_roots). The shell resolution of the display name/icon
+            // accesses the real path, so it is wrapped in FAILCRITICALERRORS so that the UI thread
+            // does not block on the pin of a disconnected drive (#657 review).
             let (name, icon, resolved) =
                 crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
                     let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(
@@ -3113,9 +3139,9 @@ impl TreeController {
                         Some(res_id) => {
                             (IconRef::plain(tv.custom_icon_from_svg(res_id, None)), true)
                         }
-                        // The share of a WSL distribution does not hand the real UNC to the shell API
-                        // and uses the fixed folder icon (the same rule as `build_tree_roots`. This
-                        // avoids starting the distribution through a 9P mount, #658).
+                        // The share of a WSL distribution does not hand the real UNC to the shell
+                        // API and uses the fixed folder icon (the same rule as `build_tree_roots`.
+                        // This avoids starting the distribution through a 9P mount, #658).
                         None if crate::domain::virtual_path::is_wsl_distro_root(
                             &vpath.to_path_buf(),
                         ) =>
@@ -3130,8 +3156,8 @@ impl TreeController {
                                 true,
                             )
                         }
-                        // Only a pin of a real path can get the shell overlay (#898). The fetch is on
-                        // the UI thread, so it goes through the tuning (#1374).
+                        // Only a pin of a real path can get the shell overlay (#898). The fetch is
+                        // on the UI thread, so it goes through the tuning (#1374).
                         None if matches!(vpath, VirtualPath::Physical(_)) => (
                             crate::infrastructure::system_icon::resolve_icon(
                                 &vpath.to_path_buf(),
@@ -3165,8 +3191,8 @@ impl TreeController {
                 }
             }
         }
-        // Adding a pin moves the rows below down. Resolve the rows that came in from the top edge of
-        // the viewport (#1104).
+        // Adding a pin moves the rows below down. Resolve the rows that came in from the top edge
+        // of the viewport (#1104).
         Self::submit_role_resolves_for_visible_tree_nodes(state);
     }
 
@@ -3311,7 +3337,8 @@ impl TreeController {
             return;
         };
 
-        // The children are drawn from the same source as the list (the synthetic listing of `tag://`).
+        // The children are drawn from the same source as the list (the synthetic listing of
+        // `tag://`).
         let items = crate::infrastructure::tag_aggregate_filesystem::build_tag_children(
             &state.services.cloud_fs.tag_manager(),
         );
@@ -3353,8 +3380,8 @@ impl TreeController {
             // through, a confirmation of the management dialog that changed **only the color**, and
             // a theme switch (`apply_theme_all` goes through this function), would leave icons
             // baked in the old color as they are — the comparison above looks only at names and
-            // destinations, and the color is not part of "the order is the same". The scan amount is
-            // the number of tags, and a color that needs no re-baking is returned by the in-view
+            // destinations, and the color is not part of "the order is the same". The scan amount
+            // is the number of tags, and a color that needs no re-baking is returned by the in-view
             // cache.
             if let Some(tv) = &state.ui.tree_view_state.view {
                 for (node, item) in old_children.iter().zip(&items) {
@@ -3382,7 +3409,8 @@ impl TreeController {
             // `build_tree_roots`.
             let handles = tv.set_children_ordered(h_tag, items.clone());
             for ((node, vpath), item) in handles.iter().zip(vpaths).zip(&items) {
-                // The icon is baked in a **different color per tag** (#1771). One image is not reused.
+                // The icon is baked in a **different color per tag** (#1771). One image is not
+                // reused.
                 let icon =
                     Self::tag_node_icon(tv.as_ref(), &state.ui.tags, &item.path.to_string_lossy());
                 if icon.index >= 0 {
@@ -3541,7 +3569,8 @@ impl TreeController {
         let producer: TreeExpansionProducer = Box::new(move |_token| {
             let mut items: Vec<FileItem> = Vec::new();
 
-            // Personal: if authenticated, the real user name label + real URL; if not signed in, the placeholder
+            // Personal: if authenticated, the real user name label + real URL; if not signed in,
+            // the placeholder
             let (personal_label, personal_path) = if let Some(auth) = personal_auth
                 && auth.is_authenticated().unwrap_or(false)
             {
@@ -3569,7 +3598,8 @@ impl TreeController {
                 0,
             ));
 
-            // Business: if authenticated, fetch the real URL via the API; if not signed in, the placeholder
+            // Business: if authenticated, fetch the real URL via the API; if not signed in, the
+            // placeholder
             let (business_label, business_path) = if let Some(auth) = business_auth
                 && auth.is_authenticated().unwrap_or(false)
             {
@@ -3620,7 +3650,8 @@ impl TreeController {
     /// Calling it after a change of bookmarks makes the latest list be loaded on the next
     /// expansion.
     pub fn refresh_cloud_roots(state: &mut WindowState) {
-        // Return the SharePoint root to collapsed and unloaded (the latest list is loaded on the next expansion).
+        // Return the SharePoint root to collapsed and unloaded (the latest list is loaded on the
+        // next expansion).
         let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
         if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) {
             state.ui.tree_view_state.ignore_selection_change = true;
@@ -3785,11 +3816,13 @@ impl TreeController {
 ///   but renaming a node on the tree is refused until a follow-up Issue; other archives are
 ///   read-only file systems), and search results
 fn is_renamable_tree_node(vpath: &VirtualPath, tree_parent: Option<&VirtualPath>) -> bool {
-    // A root node is a special node such as a section heading or Home, and is not a target of rename.
+    // A root node is a special node such as a section heading or Home, and is not a target of
+    // rename.
     let Some(tree_parent) = tree_parent else {
         return false;
     };
-    // Directly under a heading (drives, cloud roots, Pinned), the node's own path does not match the real entity.
+    // Directly under a heading (drives, cloud roots, Pinned), the node's own path does not match
+    // the real entity.
     if is_pseudo_root_vpath(tree_parent) {
         return false;
     }
