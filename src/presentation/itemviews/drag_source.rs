@@ -1,21 +1,25 @@
-//! NextFiler → 外部（Explorer 等）／別ペインへのドラッグ（#589, #590）。
+//! Drags from NextFiler to the outside (Explorer, etc.) or to the other pane (#589, #590).
 //!
-//! ドラッグ元（アクティブペインの現在ディレクトリ）の `IShellFolder` から選択ファイルの
-//! **シェル製 `IDataObject`** を取得し（`GetUIObjectOf`）、`SHDoDragDrop` で起動する。シェル製の
-//! データオブジェクトは Explorer と同一の挙動（`CF_HDROP` / `Shell IDList Array` / ドラッグ画像
-//! プロトコル）を満たすため、`IDropTargetHelper` による OS 標準ドラッグ画像（アイコン＋ファイル名の
-//! 半透明ゴースト）がドロップ先ビュー切り替え（別ペイン・ビュー外再入）を跨いでも正しく描画される。
+//! Takes the **shell-made `IDataObject`** of the selected files from the `IShellFolder` of the drag
+//! source (the current directory of the active pane) (`GetUIObjectOf`) and starts the drag with
+//! `SHDoDragDrop`. A shell-made data object behaves exactly like Explorer's (`CF_HDROP` / `Shell
+//! IDList Array` / the drag image protocol), so the OS-standard drag image from `IDropTargetHelper`
+//! (a translucent ghost of the icon plus the file name) is drawn correctly even across switches of
+//! the drop target view (to the other pane, re-entering from outside a view).
 //!
-//! 継続判定・フィードバックは [`FileDropSource`]（`IDropSource`）で OS 既定へ委譲する。`SHDoDragDrop`
-//! の戻り `DROPEFFECT` と最適化 move 通知（`CFSTR_PERFORMEDDROPEFFECT`）から、move 完了時に元
-//! ファイルを削除すべきか（`true`）を返す。
+//! The continue decision and the feedback are delegated to the OS defaults by [`FileDropSource`]
+//! (`IDropSource`). From the `DROPEFFECT` returned by `SHDoDragDrop` and the optimized move
+//! notification (`CFSTR_PERFORMEDDROPEFFECT`), it returns whether the source files should be
+//! deleted when a move completes (`true`).
 //!
-//! 本モジュール（シェル製 `IDataObject` / `CF_HDROP`）はローカル FS 限定（呼び出し側
-//! `drag_source_local_paths` で保証）。クラウド／アーカイブ等の非ローカルは遅延レンダリングの
-//! 独自 `IDataObject`（[`super::virtual_data_object`], #597）で外部・内部ドロップを処理する。
+//! This module (the shell-made `IDataObject` / `CF_HDROP`) is limited to the local FS (guaranteed
+//! by the caller, `drag_source_local_paths`). Non-local sources such as cloud / archives handle
+//! external and internal drops with their own lazily rendered `IDataObject`
+//! ([`super::virtual_data_object`], #597).
 //!
-//! 内部（NextFiler 自身のビュー）へのドロップは Phase 2（#588）の登録済み `IDropTarget` が処理し、
-//! move でも `DROPEFFECT_COPY` を返すため、本モジュールの元削除（move 判定）とは二重にならない。
+//! A drop onto the inside (NextFiler's own views) is handled by the `IDropTarget` registered in
+//! Phase 2 (#588), which returns `DROPEFFECT_COPY` even for a move, so it does not double up with
+//! this module's source deletion (the move decision).
 
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
@@ -32,8 +36,9 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEY
 use windows::Win32::UI::Shell::SHDoDragDrop;
 use windows::core::{BOOL, HRESULT, implement, w};
 
-/// 継続判定とフィードバックを OS 既定へ委譲する `IDropSource`。`release_mask` は「離されたらドロップ
-/// 確定」とするボタン（左ドラッグ＝`MK_LBUTTON` / 右ドラッグ＝`MK_RBUTTON`, #590）。
+/// An `IDropSource` that delegates the continue decision and the feedback to the OS defaults.
+/// `release_mask` is the button whose release confirms the drop (left drag = `MK_LBUTTON` / right
+/// drag = `MK_RBUTTON`, #590).
 #[implement(IDropSource)]
 struct FileDropSource {
     release_mask: u32,
@@ -44,7 +49,7 @@ impl IDropSource_Impl for FileDropSource_Impl {
         if fescapepressed.as_bool() {
             DRAGDROP_S_CANCEL
         } else if grfkeystate.0 & self.release_mask == 0 {
-            // 起動ボタン（左 or 右）が離されたらドロップ確定。
+            // The drop is confirmed when the starting button (left or right) is released.
             DRAGDROP_S_DROP
         } else {
             S_OK
@@ -52,27 +57,31 @@ impl IDropSource_Impl for FileDropSource_Impl {
     }
 
     fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
-        // カーソル（コピー／移動／禁止）とドラッグ画像は OS／シェルヘルパーに任せる。
+        // The cursor (copy / move / forbidden) and the drag image are left to the OS / shell
+        // helper.
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
 
-/// 起動ボタン（左 or 右）の解放でドロップ確定する [`FileDropSource`] を `IDropSource` として作る。
-/// 仮想ファイルドラッグ（#597, [`super::virtual_data_object`]）も同じ継続判定を共有する。
+/// Builds a [`FileDropSource`], which confirms the drop on the release of the starting button (left
+/// or right), as an `IDropSource`. The virtual file drag (#597, [`super::virtual_data_object`])
+/// shares the same continue decision.
 pub(crate) fn make_drop_source(right: bool) -> IDropSource {
     let release_mask = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
     FileDropSource { release_mask }.into()
 }
 
-/// 選択ローカルパス群（同一フォルダー内前提）から、その親フォルダーの `IShellFolder` 経由で
-/// シェル製 `IDataObject` を作る。失敗時 `None`。親フォルダーへのバインドと子 PIDL の取得は
-/// シェルコンテキストメニュー（#797）と共通の [`super::shell_binding::shell_ui_object_of`] を使う。
+/// Builds a shell-made `IDataObject` from the selected local paths (assumed to be in the same
+/// folder) via the `IShellFolder` of their parent folder. `None` on failure. Binding to the parent
+/// folder and getting the child PIDLs use [`super::shell_binding::shell_ui_object_of`], shared with
+/// the shell context menu (#797).
 fn create_shell_data_object(paths: &[PathBuf]) -> Option<IDataObject> {
     unsafe { super::shell_binding::shell_ui_object_of::<IDataObject>(paths) }
 }
 
-/// ドロップ先が `SetData` で通知した実効果（`CFSTR_PERFORMEDDROPEFFECT`）を読み取る。最適化 move の
-/// ときは `DROPEFFECT_NONE`（ターゲットが元削除済み）。取得できなければ `None`。
+/// Reads the effect actually performed (`CFSTR_PERFORMEDDROPEFFECT`) that the drop target notified
+/// through `SetData`. For an optimized move it is `DROPEFFECT_NONE` (the target has already deleted
+/// the source). `None` if it cannot be obtained.
 fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
     let cf = unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) } as u16;
     let fmt = FORMATETC {
@@ -97,18 +106,20 @@ fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
     }
 }
 
-/// 「move 完了につき元ファイルを削除すべきか」を判定する。
+/// Decides "should the source files be deleted because the move completed".
 ///
-/// `performed` は `CFSTR_PERFORMEDDROPEFFECT`（ターゲットが `SetData` で実結果を source へ伝える
-/// 権威ある経路）。あればこれを最優先し、無いときだけ `returned`（`SHDoDragDrop` の返却
-/// `DROPEFFECT`）へフォールバックする。`MOVE`（通常 move＝ターゲットがコピー済みで source 削除が
-/// 必要）のときだけ `true`。`NONE`（最適化 move＝ターゲットが元削除済み・またはキャンセル）／
-/// `COPY` は削除しない（誤削除＝データ損失を防ぐ）。内部（NextFiler）へのドロップは `IDropTarget`
-/// が `COPY` を返すため `false`。
+/// `performed` is `CFSTR_PERFORMEDDROPEFFECT` (the authoritative route by which the target tells
+/// the source the actual result through `SetData`). If present it takes top priority, and only
+/// when it is absent does the decision fall back to `returned` (the `DROPEFFECT` returned by
+/// `SHDoDragDrop`). It is `true` only for `MOVE` (a normal move = the target has already copied and
+/// the source must be deleted). `NONE` (an optimized move = the target has already deleted the
+/// source, or a cancel) and `COPY` do not delete (preventing wrongful deletion = data loss). A drop
+/// onto the inside (NextFiler) is `false` because the `IDropTarget` returns `COPY`.
 ///
-/// **`ok_effects` に MOVE が無いドラッグでは何が届いても消さない**（#2447）。移動を許さずに
-/// 始めたのに、規約を守らないドロップ先の MOVE の誤報で出所を消すと、門番（同期ルートは動かせない
-/// 等）を出所側で破ることになる。
+/// **A drag whose `ok_effects` lacks MOVE deletes nothing, whatever arrives** (#2447). If the drag
+/// was started without allowing a move and the source is deleted because of a false MOVE report
+/// from a drop target that does not follow the protocol, the gatekeeper (a synced folder cannot
+/// be moved, etc.) would be broken on the source side.
 fn should_delete_source(
     ok_effects: DROPEFFECT,
     returned: DROPEFFECT,
@@ -117,36 +128,43 @@ fn should_delete_source(
     ok_effects.0 & DROPEFFECT_MOVE.0 != 0 && performed.unwrap_or(returned) == DROPEFFECT_MOVE
 }
 
-/// ドラッグが「何かを運んだ」か（#2463）。マークの控え（#1394）を残すか取り消すかの判定。
+/// Whether the drag "carried something" (#2463). The decision of whether to keep or discard the
+/// note of the marks (#1394).
 ///
-/// `performed`（`CFSTR_PERFORMEDDROPEFFECT`）が届いたなら、値が `NONE` でも転送ありに数える
-/// （最適化 move ではドロップ先が元を消し済みで `NONE` を通知する）。返却が `NONE` で `performed`
-/// も無いのは、Esc・ドロップ先なし・ドロップ先が受理しなかった（自前ドロップ先の右メニューの
-/// キャンセルを含む）ときで、何も運んでいない。ローカル（[`run_file_drag`]）と仮想ドラッグ
-/// （[`super::virtual_data_object`]）の両経路がここを通る。
+/// If `performed` (`CFSTR_PERFORMEDDROPEFFECT`) has arrived, it counts as a transfer even when the
+/// value is `NONE` (in an optimized move the drop target has already deleted the source and
+/// notifies `NONE`). A returned `NONE` with no `performed` either means Esc, no drop target, or a
+/// drop target that did not accept (including a cancel of the right-click menu of our own drop
+/// target), and nothing was carried. Both the local route ([`run_file_drag`]) and the virtual
+/// drag ([`super::virtual_data_object`]) go through here.
 ///
-/// **`performed = NONE` は取り消しでも届きうる**（[`should_delete_source`] の doc のとおり）。
-/// 最適化 move と区別できないので、そのときは残す側（#2463 以前と同じ）へ倒している——取り違えて
-/// 取り消す側へ倒すと、実際に運んだ操作の控えを消すことになる。
+/// **`performed = NONE` can also arrive on a cancel** (as the doc of [`should_delete_source`]
+/// says). It cannot be told apart from an optimized move, so it falls to the keep side (the same as
+/// before #2463) — falling to the discard side by mistake would erase the note of an operation that
+/// actually carried something.
 pub(crate) fn drag_transferred(returned: DROPEFFECT, performed: Option<DROPEFFECT>) -> bool {
     returned != DROPEFFECT_NONE || performed.is_some()
 }
 
-/// [`run_file_drag`] の結果。
+/// The result of [`run_file_drag`].
 #[derive(Debug, PartialEq)]
 pub struct FileDragOutcome {
-    /// move 完了につき元ファイルを削除すべきか（判定は [`should_delete_source`]）。
+    /// Whether the source files should be deleted because the move completed (decided by
+    /// [`should_delete_source`]).
     pub delete_source: bool,
-    /// ドラッグが何かを運んだか（判定は [`drag_transferred`]）。
+    /// Whether the drag carried something (decided by [`drag_transferred`]).
     pub transferred: bool,
 }
 
-/// ファイルのドラッグの `dwOKEffects`（#2447）。ローカル（`CF_HDROP`）と仮想ドラッグ（#597）で共有。`allow_move` が偽（同期フォルダーのルート
-/// など動かせない出所）ならコピーとリンクだけを許す。ドロップ先（Explorer も自前の
-/// `ExternalDropTarget` も）はこの許可で効果を絞るので、既定がコピーになり Shift の移動は不可になる。
+/// The `dwOKEffects` of a file drag (#2447). Shared by the local (`CF_HDROP`) and virtual drags
+/// (#597). If `allow_move` is false (a source that cannot be moved, such as the root of a sync
+/// folder), only copy and link are allowed. The drop target (both Explorer and our own
+/// `ExternalDropTarget`) narrows the effect with this permission, so the default becomes copy and a
+/// Shift move becomes impossible.
 ///
-/// **link は常に含める**（タグノードへのドロップは `DROPEFFECT_LINK` で答える, #1770）。
-/// move を含めるのは、OLE がターゲット効果を `dwOKEffects` でマスクするため（無いと内部 move が NONE）。
+/// **Link is always included** (a drop onto a tag node answers with `DROPEFFECT_LINK`, #1770).
+/// Move is included because OLE masks the target effect with `dwOKEffects` (without it an internal
+/// move becomes NONE).
 pub fn file_drag_ok_effects(allow_move: bool) -> DROPEFFECT {
     if allow_move {
         DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
@@ -155,18 +173,21 @@ pub fn file_drag_ok_effects(allow_move: bool) -> DROPEFFECT {
     }
 }
 
-/// ドロップ先が書くドロップ説明（カーソル脇の「dstA へ移動」, #1431）をドラッグ画像に出せるようにする。
+/// Makes the drop description that the drop target writes (the "Move to dstA" next to the cursor,
+/// #1431) show in the drag image.
 ///
-/// 説明文はドラッグ元が `IDragSourceHelper2::SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT)` を立てて
-/// ドラッグ画像を初期化したときだけ描かれる（エクスプローラーはそうしている）。`SHDoDragDrop` に
-/// 画像の準備を任せるとこのフラグが立たないので、`SHDoDragDrop` が内部でするのと同じ
-/// `InitializeFromWindow`（同じ窓・同じデータ）をフラグ付きで先に済ませる。データに画像が
-/// 載っていれば `SHDoDragDrop` は作り直さない。失敗しても従来どおり `SHDoDragDrop` が画像を作る
-/// （説明文が出ないだけ）ので、結果は捨てる。
+/// The description text is drawn only when the drag source initializes the drag image after setting
+/// `IDragSourceHelper2::SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT)` (Explorer does so). If
+/// `SHDoDragDrop` is left to prepare the image, this flag is not set, so the same
+/// `InitializeFromWindow` that `SHDoDragDrop` does internally (the same window, the same data) is
+/// done first, with the flag. If the data already carries an image, `SHDoDragDrop` does not rebuild
+/// it. Even on failure `SHDoDragDrop` builds the image as before (only the description text does
+/// not appear), so the result is discarded.
 ///
-/// **外部へのドラッグの見た目も変わる。** このフラグはどのドロップ先にも効くので、NextFiler から
-/// エクスプローラーやデスクトップへドラッグしたときも、相手が書く説明（「移動先: …」など）が
-/// 画像の下に出る（エクスプローラー同士のドラッグと同じ）。仮想ドラッグ（#597）はここを通らない。
+/// **The look of drags to the outside changes too.** This flag works for any drop target, so when
+/// dragging from NextFiler to Explorer or the desktop, the description the other side writes ("Move
+/// to: …" and the like) also appears below the image (the same as a drag between Explorer windows).
+/// The virtual drag (#597) does not go through here.
 fn allow_drop_description(hwnd: HWND, data: &IDataObject) {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Shell::{
@@ -189,12 +210,13 @@ fn allow_drop_description(hwnd: HWND, data: &IDataObject) {
     }
 }
 
-/// 選択ローカルパス群で `SHDoDragDrop` を起動する（モーダル）。`ok_effects` はドラッグ元として許す
-/// 効果（[`file_drag_ok_effects`]）。
+/// Starts `SHDoDragDrop` for the selected local paths (modal). `ok_effects` is the effects allowed
+/// as the drag source ([`file_drag_ok_effects`]).
 ///
-/// 戻り値は、ドラッグを始められなかったら `None`（空の選択・シェル製 `IDataObject` を作れない
-/// ＝親フォルダーの違う項目の混在など。呼び出し側は手動の内部 D&D へフォールバックする）、
-/// 始めたら `Some(`[`FileDragOutcome`]`)`。
+/// The return value is `None` if the drag could not be started (an empty selection, or the
+/// shell-made `IDataObject` cannot be built = items with different parent folders are mixed, and so
+/// on; the caller falls back to the manual internal D&D), and `Some(`[`FileDragOutcome`]`)` if it
+/// started.
 pub fn run_file_drag(
     hwnd: HWND,
     paths: &[impl AsRef<Path>],
@@ -206,16 +228,18 @@ pub fn run_file_drag(
     }
     let pathbufs: Vec<PathBuf> = paths.iter().map(|p| p.as_ref().to_path_buf()).collect();
     let data = create_shell_data_object(&pathbufs)?;
-    // 右ボタンドラッグなら右ボタン解放でドロップ確定。ドロップ先がメニュー（コピー/移動/ショートカット）
-    // を出す（外部は Explorer、NextFiler は ExternalDropTarget が表示, #590）。
+    // For a right-button drag, the release of the right button confirms the drop. The drop target
+    // shows the menu (copy / move / shortcut) (Explorer for external, and for NextFiler the
+    // ExternalDropTarget shows it, #590).
     let source = make_drop_source(right);
     allow_drop_description(hwnd, &data);
 
-    // `SHDoDragDrop` の失敗は、ドラッグループの前か後か（＝利用者がもうドロップを終えたか）を
-    // 区別できない。後なら手動の内部 D&D を始めると同じジェスチャーで 2 度ドラッグになるので、
-    // フォールバックさせず「始めたが消さない」で返す（キャンセルは成功 HRESULT で `Ok` 側）。
-    // 転送の有無も判別できない（ドロップ後かもしれない）ので「運んだ」側に倒し、マークの控えを
-    // 取り消さず残す（#2463）。
+    // A failure of `SHDoDragDrop` cannot tell whether it came before or after the drag loop (=
+    // whether the user has already finished the drop). If after, starting the manual internal D&D
+    // would make two drags from the same gesture, so it does not fall back and returns "started but
+    // do not delete" (a cancel is a success HRESULT, on the `Ok` side). Whether anything was
+    // transferred cannot be told either (it may be after the drop), so it falls to the "carried"
+    // side and keeps the note of the marks without discarding it (#2463).
     let Ok(effect) = (unsafe { SHDoDragDrop(Some(hwnd), &data, &source, ok_effects) }) else {
         return Some(FileDragOutcome {
             delete_source: false,
@@ -236,8 +260,9 @@ mod tests {
 
     #[test]
     fn empty_selection_does_not_start_a_drag() {
-        // 選択なしでドラッグ開始要求が来ても `SHDoDragDrop`（モーダル）へ入らずに抜ける。
-        // ここを通すと空のデータオブジェクトで OS のドラッグループが始まってしまう。
+        // Even if a drag start request arrives with no selection, it leaves without entering
+        // `SHDoDragDrop` (modal). If this were let through, the OS drag loop would start with an
+        // empty data object.
         let ok = file_drag_ok_effects(true);
         assert_eq!(
             run_file_drag(HWND::default(), &[] as &[PathBuf], false, ok),
@@ -249,8 +274,9 @@ mod tests {
         );
     }
 
-    /// 受理されたドラッグだけが転送ありになる（#2463）。**落ちる条件**: キャンセル（NONE・performed
-    /// 無し）を転送ありと数える、受理（COPY/MOVE/LINK）を取り消しと数える。
+    /// Only an accepted drag counts as a transfer (#2463). **Fails when**: a cancel (NONE, no
+    /// performed) is counted as a transfer, or an acceptance (COPY/MOVE/LINK) is counted as a
+    /// cancel.
     #[test]
     fn transfer_is_reported_only_when_the_drop_target_accepted() {
         assert!(!drag_transferred(DROPEFFECT_NONE, None));
@@ -259,20 +285,23 @@ mod tests {
         }
     }
 
-    /// 最適化 move は performed が NONE でも転送あり（#2463）。**落ちる条件**: performed を見ない
-    /// （最適化移動のあとで前の世代へ戻ってしまう）。
+    /// An optimized move is a transfer even when performed is NONE (#2463). **Fails when**:
+    /// performed is not looked at (after an optimized move it would go back to the previous
+    /// generation).
     #[test]
     fn optimized_move_counts_as_a_transfer() {
         assert!(drag_transferred(DROPEFFECT_NONE, Some(DROPEFFECT_NONE)));
         assert!(drag_transferred(DROPEFFECT_NONE, Some(DROPEFFECT_MOVE)));
     }
 
-    /// 全許可のドラッグ。既存の削除判定のテストはこの前提で書かれている。
+    /// A drag with everything allowed. The existing tests of the deletion decision are written on
+    /// this premise.
     const ALL: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
 
-    /// 動かせない出所（#2447）のドラッグは COPY|LINK だけを許す。**落ちる条件**: MOVE が混ざる
-    /// （ドロップ先が既定の移動を選べてしまう）、LINK が落ちる（タグノードで禁止カーソルになる）、
-    /// 通常のドラッグから MOVE が落ちる（OLE が内部 move を NONE へマスクする）。
+    /// A drag from an immovable source (#2447) allows only COPY|LINK. **Fails when**: MOVE gets
+    /// mixed in (the drop target can choose the default move), LINK is dropped (the forbidden
+    /// cursor appears on a tag node), or MOVE is dropped from a normal drag (OLE masks the internal
+    /// move to NONE).
     #[test]
     fn immovable_drag_offers_copy_and_link_only() {
         assert_eq!(
@@ -282,8 +311,9 @@ mod tests {
         assert_eq!(file_drag_ok_effects(true), ALL);
     }
 
-    /// 移動を許さずに始めたドラッグは、ドロップ先が MOVE と答えても（返却・performed のどちらでも）
-    /// 出所を消さない（#2447）。**落ちる条件**: 規約を守らないドロップ先の誤報で同期ルートが消える。
+    /// A drag started without allowing a move does not delete the source even if the drop target
+    /// answers MOVE (in either the returned value or performed) (#2447). **Fails when**: a false
+    /// report from a drop target that does not follow the protocol deletes a sync root.
     #[test]
     fn source_is_never_deleted_without_move_permission() {
         let copy_link = file_drag_ok_effects(false);
@@ -302,7 +332,7 @@ mod tests {
 
     #[test]
     fn performed_move_deletes_source() {
-        // 通常 move: ターゲットはコピーしただけなので source 側が消す。
+        // Normal move: the target only copied, so the source side deletes.
         assert!(should_delete_source(
             ALL,
             DROPEFFECT_MOVE,
@@ -312,9 +342,10 @@ mod tests {
 
     #[test]
     fn optimized_move_does_not_delete_source() {
-        // 最適化 move（#589）: ターゲットが元を消し済みで `NONE` を通知する。返却効果が MOVE でも
-        // performed を優先しないと二重削除になる。ここが誤ると「消したはずのファイルをもう一度
-        // 消す」＝別物を巻き込むデータ損失になる。
+        // Optimized move (#589): the target has already deleted the source and notifies `NONE`.
+        // Even if the returned effect is MOVE, not giving priority to performed leads to a double
+        // deletion. If this goes wrong, it "deletes again a file that was supposed to be deleted" =
+        // data loss that drags in something else.
         assert!(!should_delete_source(
             ALL,
             DROPEFFECT_MOVE,
@@ -324,7 +355,8 @@ mod tests {
 
     #[test]
     fn performed_copy_overrides_returned_move() {
-        // performed は返却効果より権威がある。COPY と通知されたら消さない。
+        // performed is more authoritative than the returned effect. If COPY is notified, do not
+        // delete.
         assert!(!should_delete_source(
             ALL,
             DROPEFFECT_MOVE,
@@ -334,8 +366,8 @@ mod tests {
 
     #[test]
     fn returned_effect_is_used_without_performed() {
-        // `CFSTR_PERFORMEDDROPEFFECT` を返さないターゲット（Explorer 以外に多い）向けの
-        // フォールバック。
+        // The fallback for targets that do not return `CFSTR_PERFORMEDDROPEFFECT` (common outside
+        // Explorer).
         assert!(should_delete_source(ALL, DROPEFFECT_MOVE, None));
         assert!(!should_delete_source(ALL, DROPEFFECT_COPY, None));
         assert!(!should_delete_source(ALL, DROPEFFECT_LINK, None));
@@ -344,7 +376,7 @@ mod tests {
 
     #[test]
     fn performed_none_wins_over_returned_copy() {
-        // キャンセル相当。どちらの経路でも削除しない。
+        // Equivalent to a cancel. Nothing is deleted on either route.
         assert!(!should_delete_source(
             ALL,
             DROPEFFECT_COPY,
@@ -352,14 +384,14 @@ mod tests {
         ));
     }
 
-    /// `QueryContinueDrag` を呼ぶ。`buttons` は押下中のボタン（`MK_*`）。
+    /// Calls `QueryContinueDrag`. `buttons` is the buttons being held down (`MK_*`).
     fn query_continue(source: &IDropSource, escape: bool, buttons: u32) -> HRESULT {
         unsafe { source.QueryContinueDrag(escape, MODIFIERKEYS_FLAGS(buttons)) }
     }
 
     #[test]
     fn escape_cancels_the_drag() {
-        // ボタンが押されたままでも Esc が最優先。
+        // Esc takes top priority even while the button is still held down.
         for right in [false, true] {
             let source = make_drop_source(right);
             let held = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
@@ -381,7 +413,8 @@ mod tests {
     fn left_drag_drops_when_left_button_is_released() {
         let source = make_drop_source(false);
         assert_eq!(query_continue(&source, false, 0), DRAGDROP_S_DROP);
-        // 起動ボタン以外（右）が押されていても、左が離れていればドロップ確定。
+        // Even if a button other than the starting one (right) is held, the drop is confirmed once
+        // the left is released.
         assert_eq!(
             query_continue(&source, false, MK_RBUTTON.0),
             DRAGDROP_S_DROP
@@ -390,7 +423,8 @@ mod tests {
 
     #[test]
     fn right_drag_watches_the_right_button() {
-        // 右ドラッグ（#590）は右ボタンの解放で確定する。左が押されていても継続しない。
+        // A right drag (#590) is confirmed by the release of the right button. It does not continue
+        // even if the left is held.
         let source = make_drop_source(true);
         assert_eq!(query_continue(&source, false, MK_RBUTTON.0), S_OK);
         assert_eq!(query_continue(&source, false, 0), DRAGDROP_S_DROP);
@@ -402,7 +436,8 @@ mod tests {
 
     #[test]
     fn feedback_is_delegated_to_the_os() {
-        // カーソルとドラッグ画像は OS／シェルヘルパー任せ（自前描画すると #590 のゴーストと二重になる）。
+        // The cursor and the drag image are left to the OS / shell helper (drawing our own would
+        // double up with the ghost of #590).
         let source = make_drop_source(false);
         for effect in [
             DROPEFFECT_NONE,

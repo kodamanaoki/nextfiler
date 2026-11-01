@@ -1,76 +1,91 @@
-//! `ItemListView` の内部 D&D プロトコル（#587）と、ドラッグ中の自動スクロール・スプリング
-//! ローディング（#590 / #902）。
+//! The internal D&D protocol of `ItemListView` (#587), and the auto-scroll and spring-loaded
+//! navigation during a drag (#590 / #902).
 //!
-//! ソース側（マウスキャプチャ保持・カーソル直下の対象ビュー追跡・ドロップ確定）と対象側
-//! （`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` 受信・ドロップ先ハイライト判定・端ホバー自動スクロール・
-//! フォルダー上滞留での自動展開/画面遷移）の双方をここへ集約する。ローカルは `CF_HDROP`、非ローカルは
-//! 遅延レンダリングの独自 `IDataObject` で OLE ドラッグへ委ね（#597）、いずれも作れない場合だけ手動
-//! 内部 D&D へ落ちる。
+//! Both the source side (holding the mouse capture, tracking the target view under the cursor,
+//! confirming the drop) and the target side (receiving `ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE`,
+//! deciding the drop target highlight, auto-scroll on hovering at an edge, auto-expansion / screen
+//! transition on dwelling over a folder) are gathered here. Local sources hand over to an OLE drag
+//! with `CF_HDROP`, and non-local ones with their own lazily rendered `IDataObject` (#597); only
+//! when neither can be created does it fall to the manual internal D&D.
 //!
-//! ドラッグ進行フラグ・カーソルのプロセスグローバル（`DRAG_IN_PROGRESS` / `DRAG_CURSOR`）と、
-//! 外部 D&D 向けの入口（[`send_external_drag_over`](super::send_external_drag_over) 等）は親モジュール
-//! 側に残す。`wnd_proc` からは `pub(super)` の各ハンドラーを呼ぶ。
+//! The process-global drag progress flag and cursor (`DRAG_IN_PROGRESS` / `DRAG_CURSOR`) and the
+//! entry points for external D&D ([`send_external_drag_over`](super::send_external_drag_over),
+//! etc.) stay on the parent module side. `wnd_proc` calls the `pub(super)` handlers.
 
 use super::*;
 use crate::presentation::components::specs::DragStartPlan;
 
-/// ドラッグ滞留で発火するスプリングローディングの対象（#590 / #902）。`ILVM_DRAG_OVER` で
-/// カーソル直下から求め、変わるたび `SPRING_TIMER_ID` を張り直す。
+/// The target of the spring-loaded navigation that fires on a drag dwelling (#590 / #902). Found
+/// from under the cursor on `ILVM_DRAG_OVER`, and `SPRING_TIMER_ID` is re-armed every time it
+/// changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SpringTarget {
-    /// ツリーの折り畳みフォルダー行を展開する（#590）。値は表示インデックス。
+    /// Expands a collapsed folder row of the tree (#590). The value is the display index.
     TreeExpand(usize),
-    /// List/Grid のフォルダー行（`..` を含む）へ画面遷移する（#902）。値は表示インデックス。
+    /// Navigates the screen to a folder row of List/Grid (including `..`) (#902). The value is the
+    /// display index.
     ListNavigate(usize),
 }
 
-/// 内部/外部 D&D（#587/#588/#590）の進行状態。ドラッグ元（マウスキャプチャ・対象ビュー追跡・
-/// ドロップ確定・右ドラッグ保留）とドロップ先（ハイライト・端ホバー自動スクロール・スプリング
-/// ローディング）の両役割で使うフィールドを 1 箇所へ集約する。`ViewState` から括り出すことで、#838
-/// （ラバーバンド矩形選択）がドラッグ状態と衝突せずここへ状態を追加できる。
+/// The progress state of internal / external D&D (#587/#588/#590). Gathers into one place the
+/// fields used in both roles, the drag source (mouse capture, target view tracking, drop
+/// confirmation, pending right drag) and the drop target (highlight, auto-scroll on hovering at an
+/// edge, spring-loaded navigation). Pulling it out of `ViewState` lets #838 (rubber band
+/// rectangle selection) add state here without colliding with the drag state.
 #[derive(Default)]
 pub(super) struct DndState {
-    /// 内部 D&D（#587）でこのビューがドラッグ元として進行中か。`true` の間はマウスキャプチャを
-    /// 保持し、`WM_MOUSEMOVE`/`WM_LBUTTONUP` をドラッグ処理へ回す。
+    /// Whether this view is in progress as the drag source of an internal D&D (#587). While `true`
+    /// it holds the mouse capture and routes `WM_MOUSEMOVE`/`WM_LBUTTONUP` to the drag handling.
     pub dragging: bool,
-    /// 手動内部 D&D が開始時に取ったマークの控え（#1394）。`finish_drag`/`cancel_drag` が後始末
-    /// する（何も運ばなければ取り消す。#2463）。
+    /// The note of the marks (#1394) that the manual internal D&D took at its start.
+    /// `finish_drag`/`cancel_drag` clean it up (discarded if nothing was carried. #2463).
     pub mark_capture: Option<CaptureUndo>,
-    /// ドラッグ中に最後に `ILVM_DRAG_OVER` を送った対象ビュー（ソース側のみ使用）。対象が変わった
-    /// ら旧対象へ `ILVM_DRAG_LEAVE` を送ってハイライトを消すための追跡。
+    /// The target view to which `ILVM_DRAG_OVER` was last sent during the drag (used only on the
+    /// source side). Tracking so that, when the target changes, `ILVM_DRAG_LEAVE` is sent to the
+    /// old target to clear the highlight.
     pub last_over_view: Option<HWND>,
-    /// このビューが受けているドロップ先ハイライト（対象側で設定・描画）。
+    /// The drop target highlight this view is receiving (set and drawn on the target side).
     pub drop_highlight: DropHighlight,
-    /// ドロップ確定情報（#587）。`WM_LBUTTONUP` で確定し、親が `take_pending_drop` で引き取る。
+    /// The drop confirmation information (#587). Confirmed on `WM_LBUTTONUP`, and the parent takes
+    /// it with `take_pending_drop`.
     pub pending_drop: Option<PendingDrop>,
-    /// 端ホバー自動スクロールの方向（#590）。`-1`＝上 / `+1`＝下 / `0`＝停止。`ILVM_DRAG_OVER`
-    /// で更新し、`AUTOSCROLL_TIMER_ID` の発火で 1 行ずつスクロールする。対象側で使う。
+    /// The direction of auto-scroll on hovering at an edge (#590). `-1` = up / `+1` = down / `0` =
+    /// stopped. Updated on `ILVM_DRAG_OVER`, and scrolls one row at a time when
+    /// `AUTOSCROLL_TIMER_ID` fires. Used on the target side.
     pub autoscroll_dir: i32,
-    /// 自動スクロール発火時にハイライトを再計算するための、最後のドラッグオーバー位置
-    /// （クライアント座標）。スクロールで内容が動いてもカーソル直下の行を追従させる。
+    /// The last drag-over position (client coordinates), for recomputing the highlight when the
+    /// auto-scroll fires. Makes the row under the cursor follow even if the contents move by
+    /// scrolling.
     pub drag_over_pt: POINT,
-    /// スプリングローディングタイマーが狙っている対象（#590 ツリー展開 / #902 リスト遷移）。
-    /// `ILVM_DRAG_OVER` で対象が変わるたびタイマーを張り直す。`SPRING_TIMER_ID` 発火で実行。
+    /// The target the spring-loading timer is aiming at (#590 tree expansion / #902 list
+    /// navigation). The timer is re-armed every time the target changes on `ILVM_DRAG_OVER`.
+    /// Executed when `SPRING_TIMER_ID` fires.
     pub spring_target: Option<SpringTarget>,
-    /// リストのスプリング遷移（#902）を発火したあと、再武装を止めているか。遷移は非同期（列挙
-    /// ジョブ）なので、これが無いと**遷移前の古い一覧**の上で連続発火し、意図しない階層まで
-    /// 潜ってしまう。[`ItemListView::set_model`](super::ItemListView::set_model)（＝遷移先の一覧が
-    /// 届いた）と `ILVM_DRAG_LEAVE` で解除する。
+    /// Whether re-arming is stopped after the list's spring navigation (#902) fired. The navigation
+    /// is asynchronous (an enumeration job), so without this it would fire repeatedly over **the
+    /// stale list from before the navigation** and dive into an unintended level. Released by
+    /// [`ItemListView::set_model`](super::ItemListView::set_model) (= the destination's list
+    /// arrived) and by `ILVM_DRAG_LEAVE`.
     pub spring_disarmed: bool,
-    /// スプリング遷移（#902）の遷移先の表示インデックス。`SPRING_TIMER_ID` 発火で立て、親が
-    /// `ILVN_SPRING_NAVIGATE` 受信時に `take_pending_spring` で引き取る。
+    /// The display index of the destination of the spring navigation (#902). Set when
+    /// `SPRING_TIMER_ID` fires, and the parent takes it with `take_pending_spring` on receiving
+    /// `ILVN_SPRING_NAVIGATE`.
     pub pending_spring: Option<usize>,
-    /// 直近のドラッグオーバー位置がドロップ可能だったか（#590）。自動スクロールはドロップ可否に
-    /// 依らず動くが、ハイライトは可能なときだけ出すため、スクロール中のハイライト再計算で参照する。
+    /// Whether the latest drag-over position was droppable (#590). Auto-scroll runs regardless of
+    /// whether a drop is possible, but the highlight is shown only when it is, so this is consulted
+    /// when recomputing the highlight during scrolling.
     pub drag_over_droppable: bool,
-    /// 右ボタンドラッグの保留状態（#590）。`WM_RBUTTONDOWN` で `(開始スクリーン座標, 掴んだ行)` を
-    /// 立て `SetCapture`、`WM_MOUSEMOVE` で閾値超えなら右ドラッグ開始、`WM_RBUTTONUP` で未移動なら
-    /// 通常の右クリック（コンテキストメニュー）へ。`DragDetect` は左ボタン専用のため自前で検出する。
+    /// The pending state of a right-button drag (#590). `WM_RBUTTONDOWN` sets `(start screen
+    /// coordinates, grabbed row)` and calls `SetCapture`; `WM_MOUSEMOVE` starts the right drag if
+    /// the threshold is exceeded; `WM_RBUTTONUP` with no movement goes to an ordinary right click
+    /// (the context menu). `DragDetect` is for the left button only, so detection is done by
+    /// ourselves.
     pub rdrag: Option<(POINT, usize)>,
 }
 
-/// `(x, y)` がドラッグ開始候補の行か判定し、対象の表示インデックスを返す。チェックボックス /
-/// 展開トグル glyph 上、`..`、行外は対象外（`None`）。
+/// Decides whether `(x, y)` is a drag start candidate row, and returns the display index of the
+/// target. On the checkbox / expand toggle glyph, `..`, and outside a row are out of scope
+/// (`None`).
 pub(super) fn drag_candidate_index(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     let index = state.layouter.hit_test(x, y)?;
     if state.mode == ViewMode::Tree {
@@ -88,8 +103,8 @@ pub(super) fn drag_candidate_index(state: &ViewState, x: i32, y: i32) -> Option<
     if is_parent { None } else { Some(index) }
 }
 
-/// 親（メインウィンドウ）の `WindowState` を `GWLP_USERDATA` 経由で取り出し、親 HWND と共に
-/// クロージャへ渡す。`drop_effect_for` と同じアクセス経路。
+/// Takes out the parent's (main window's) `WindowState` via `GWLP_USERDATA` and hands it to the
+/// closure together with the parent HWND. The same access route as `drop_effect_for`.
 fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R) -> Option<R> {
     unsafe {
         let parent = GetParent(view).ok()?;
@@ -98,24 +113,28 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
     }
 }
 
-/// ドラッグ開始点。スプリング遷移（#902）が残した凍結ドラッグソースを捨て、掴んだノードが
-/// ツリーのピンなら並べ替えの武装を立てる（#1899）。
+/// The drag start point. Discards the frozen drag source left by the spring navigation (#902), and
+/// if the grabbed node is a pin of the tree, arms the reordering (#1899).
 ///
-/// **どちらもドラッグを 1 つ始めるたびにここで決め直す。** 前のドラッグの値が残っていると、
-/// 凍結は別のファイルを転送し、武装は外部からのドラッグを並べ替えに化けさせる。
+/// **Both are decided anew here each time a drag starts.** If the value of the previous drag
+/// remained, the freeze would transfer a different file, and the arming would turn a drag from the
+/// outside into a reorder.
 ///
-/// `allow_pinned_reorder` が偽なら武装せず畳む。右ボタンドラッグ（#590）がそれで、あちらは
-/// ドロップ時にコピー / 移動 / ショートカットのメニューを出す——並べ替えにはその 3 択が無いので、
-/// 「押せるのに何も起きない項目」を見せないためにジェスチャーごと従来の転送に残す。
+/// If `allow_pinned_reorder` is false, it does not arm and disarms. The right-button drag (#590) is
+/// that case: it shows a copy / move / shortcut menu on the drop — reordering has no such three
+/// choices, so to avoid showing "an item that can be pressed but does nothing", the whole gesture
+/// is left to the conventional transfer.
 ///
-/// 戻り値は直前のマークの控え（#1394）の取り消し口。ドラッグが始まらなかったら
-/// [`try_begin_external_drag`] がこれで控えを取り消す（#2448）。控えなかった（ツリーから・
-/// 状態が引けない）ら `None`。
+/// The return value is the cancel handle of the note of the previous marks (#1394). If the drag did
+/// not start, [`try_begin_external_drag`] cancels the note with it (#2448). `None` if no note was
+/// taken (from the tree, or the state cannot be found).
 fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) -> Option<CaptureUndo> {
     with_window_state(view, |_parent, state| {
-        // 一覧からのドラッグもマークを対象に取る操作なので、直前のマークを控える（#1394）。
-        // ツリーも同じ `ItemListView`（tree モード）でここを通るが、運ぶのはツリーのノードで
-        // 一覧のマークではないので控えない——控えると、マークを使っていない操作が前の世代を潰す。
+        // A drag from the list is also an operation that takes the marks as its target, so note the
+        // previous marks (#1394). The tree also passes here through the same `ItemListView` (tree
+        // mode), but what it carries is nodes of the tree, not the marks of the list, so it does
+        // not note them — noting would make an operation that does not use marks crush the previous
+        // generation.
         let from_tree = state
             .ui
             .tree_view_state
@@ -134,10 +153,12 @@ fn begin_drag_source(view: HWND, allow_pinned_reorder: bool) -> Option<CaptureUn
     .flatten()
 }
 
-/// いま掴んでいる行がツリーのピン（＝ドラッグの意味が並べ替えになる行）か（#1899）。
+/// Whether the row being grabbed now is a pin of the tree (= a row whose drag means reordering)
+/// (#1899).
 ///
-/// `WM_LBUTTONDOWN` の `DragDetect` 分岐が既に掴んだ行を単独選択しているので、武装
-/// （[`begin_drag_source`]）とまったく同じ導出＝ビューの選択ノードを読む。
+/// The `DragDetect` branch of `WM_LBUTTONDOWN` has already selected the grabbed row alone, so this
+/// is exactly the same derivation as the arming ([`begin_drag_source`]) = it reads the view's
+/// selected node.
 pub(super) fn grabbed_pinned_row(view: HWND) -> bool {
     with_window_state(view, |_parent, state| {
         FileOperationController::is_pinned_row_selected(state, view)
@@ -145,35 +166,36 @@ pub(super) fn grabbed_pinned_row(view: HWND) -> bool {
     .unwrap_or(false)
 }
 
-/// ドラッグの終端。ピン留めの並べ替えの武装を畳む（#1899）。
+/// The end of a drag. Disarms the arming of pin reordering (#1899).
 fn disarm_pinned_drag(view: HWND) {
     with_window_state(view, |_parent, state| {
         FileOperationController::disarm_pinned_drag(state);
     });
 }
 
-/// NextFiler → 外部ドラッグ（#589 / #597）を試みる。ローカルソースは `CF_HDROP` でシェル製
-/// `IDataObject`、非ローカル（クラウド/アーカイブ）は遅延レンダリングの独自 `IDataObject` で
-/// `DoDragDrop`（モーダル）を起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に
-/// 振り分けさせる。外部 move 確定なら元を削除する（ローカル＝完全削除 / クラウド＝delete ジョブ）。
-/// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
-/// フォールバック）。
+/// Attempts a NextFiler → external drag (#589 / #597). A local source starts `DoDragDrop` (modal)
+/// with the shell-made `IDataObject` via `CF_HDROP`, and a non-local one (cloud / archive) with its
+/// own lazily rendered `IDataObject`, and has the OS / the registered `IDropTarget` dispatch drops
+/// to both the outside and the inside. If an external move is confirmed, the source is deleted
+/// (local = permanent deletion / cloud = a delete job). `true` if an OLE drag was performed,
+/// `false` if nothing could be done (the caller falls back to the manual internal D&D).
 ///
-/// **始まらなかった／何も運ばずに終わったドラッグは直前のマークの控え（#1394）を残さない**
-/// （#2448 / #2463）。控えはモーダルのドロップでマークが変わる前に取る必要があるので先に取り、
-/// 始まらなかった（`false`）か、始まっても何も運ばなかった（Esc・ドロップ先なし・自前ドロップ先の
-/// 右メニューのキャンセル）なら取り消す。始まらなかった右ドラッグはそこで何もせず終わり、左ドラッグは
-/// 続く手動内部 D&D の [`begin_drag`] が控え直す。
+/// **A drag that did not start, or ended without carrying anything, does not leave the note of the
+/// previous marks (#1394)** (#2448 / #2463). The note must be taken before the marks change in the
+/// modal drop, so it is taken first, and discarded if the drag did not start (`false`) or started
+/// but carried nothing (Esc, no drop target, a cancel of the right menu of our own drop target). A
+/// right drag that did not start ends there doing nothing, and a left drag has the following manual
+/// internal D&D's [`begin_drag`] note it again.
 pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
-    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を捨て、ピン留めの
-    // 並べ替え（#1899）を武装する。
+    // The start of a new drag. Discard the frozen source left by the previous drag (#902), and arm
+    // the pin reordering (#1899).
     let mark_capture = begin_drag_source(hwnd, !right);
     let outcome = run_external_drag(hwnd, right);
     let started = !matches!(outcome, ExternalDragOutcome::NotStarted);
     if started {
-        // OLE ドラッグ（`SHDoDragDrop`）はモーダルなので、ここへ戻った時点でドロップまで
-        // 済んでいる＝ドラッグの終端。**`false` のときは畳まない**——手動内部 D&D へ
-        // フォールバックしてドラッグが続くため（そちらは `finish_drag`/`cancel_drag` が畳む）。
+        // The OLE drag (`SHDoDragDrop`) is modal, so by the time we return here the drop is
+        // already done = the end of the drag. **Do not disarm on `false`** — the drag continues by
+        // falling back to the manual internal D&D (which `finish_drag`/`cancel_drag` disarm).
         disarm_pinned_drag(hwnd);
     }
     if let Some(undo) = mark_capture {
@@ -184,37 +206,39 @@ pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     started
 }
 
-/// [`begin_drag_source`] が取ったマークの控え（#1394）の後始末。`keep` は「この控えを直前のマークと
-/// して残すか」。ドラッグが何かを運んだなら残し、始まらなかった／何も運ばずに終わったなら取り消して
-/// 前の世代へ戻す（#2448 / #2463）。
+/// Cleanup of the note of the marks (#1394) taken by [`begin_drag_source`]. `keep` is "whether to
+/// keep this note as the previous marks". If the drag carried something, keep it; if it did not
+/// start or ended without carrying anything, discard it and return to the previous generation
+/// (#2448 / #2463).
 fn settle_mark_capture(state: &mut WindowState, keep: bool, undo: CaptureUndo) {
     if !keep {
         undo.revert(state);
     }
 }
 
-/// [`run_external_drag`] の結果。
+/// The result of [`run_external_drag`].
 #[derive(Clone, Copy, Debug)]
 enum ExternalDragOutcome {
-    /// OLE ドラッグを始められなかった（呼び出し側は手動内部 D&D へフォールバック）。
+    /// The OLE drag could not be started (the caller falls back to the manual internal D&D).
     NotStarted,
-    /// OLE ドラッグを行った。`transferred` は何かを運んだか。
+    /// The OLE drag was performed. `transferred` is whether it carried something.
     Started { transferred: bool },
 }
 
 impl ExternalDragOutcome {
-    /// ドラッグ開始で取ったマークの控え（#1394）を直前のマークとして残すか。始まって何かを
-    /// 運んだときだけ残す（#2448 / #2463）。始まらなかった左ドラッグは続く手動内部 D&D が
-    /// 控え直す。
+    /// Whether to keep the note of the marks (#1394) taken at the drag start as the previous marks.
+    /// Kept only when it started and carried something (#2448 / #2463). For a left drag that did
+    /// not start, the following manual internal D&D notes it again.
     fn keeps_mark_capture(self) -> bool {
         matches!(self, Self::Started { transferred: true })
     }
 }
 
-/// [`try_begin_external_drag`] の本体（武装の管理を除いた部分）。
+/// The body of [`try_begin_external_drag`] (the part excluding the management of arming).
 fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
-    // 運び方（とドラッグ元として許す効果）は選択から決める（#2447。同期ルートはコピーと
-    // リンクだけ）。判断は `drag_start_plan` に集め、ここは従うだけ。
+    // How to carry (and the effects allowed as the drag source) is decided from the selection
+    // (#2447. A sync root allows only copy and link). The judgment is gathered in
+    // `drag_start_plan`, and this only follows it.
     let Some(plan) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_start_plan(state)
     }) else {
@@ -222,10 +246,11 @@ fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
     };
     match plan {
         DragStartPlan::Manual => return ExternalDragOutcome::NotStarted,
-        // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
+        // Local source: start the shell-made IDataObject with `CF_HDROP` (physical paths) (#589).
         DragStartPlan::Local { paths, ok_effects } => {
-            // 始められなかった（親フォルダーの違う項目の混在などでシェル製 `IDataObject` を
-            // 作れない）ら `false` で手動の内部 D&D へ回す。黙って何も起きないよりよい。
+            // If it could not be started (the shell-made `IDataObject` cannot be built, e.g. items
+            // with different parent folders are mixed), go to the manual internal D&D with `false`.
+            // Better than silently doing nothing.
             let Some(outcome) = crate::presentation::itemviews::drag_source::run_file_drag(
                 hwnd, &paths, right, ok_effects,
             ) else {
@@ -241,11 +266,13 @@ fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
         DragStartPlan::Virtual => {}
     }
 
-    // 非ローカルソース（クラウド／アーカイブ）: 遅延レンダリングの独自 IDataObject を起動（#597）。
-    // 内部ペインへのドロップは ExternalDropTarget が自インスタンス由来と認識してクロス FS 転送へ
-    // 合流する。**エントリ列の収集はここでは待たない**（#1521）。フォルダーを含む選択の再帰列挙は
-    // 背景で走り、記述子が要求された時点でドロップ先のスレッドが待ち合わせる。したがってここで
-    // 列挙の失敗を理由に手動内部 D&D へ落ちることはもう無い（失敗はトーストで伝える）。
+    // Non-local source (cloud / archive): start the lazily rendered own IDataObject (#597). A drop
+    // onto an internal pane is recognized by ExternalDropTarget as originating from our own
+    // instance and joins the cross-FS transfer. **The collection of the entry list is not awaited
+    // here** (#1521). The recursive enumeration of a selection that includes folders runs in the
+    // background, and the drop target's thread waits for it when a descriptor is requested.
+    // Therefore it no longer falls to the manual internal D&D here because of an enumeration
+    // failure (the failure is conveyed by a toast).
     if let Some((main_hwnd, Some((fs, entries, items)))) =
         with_window_state(hwnd, |parent, state| {
             (
@@ -254,10 +281,12 @@ fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
             )
         })
     {
-        // move_sources（top-level）は外部 move 完了時の元削除対象。非同期転送なら EndOperation が
-        // AppMessage::VirtualMoveDelete を投函し、同期フォールバックなら**戻り値の対象**をここで
-        // 投入する。戻り値は「消してよい top-level」に絞り込まれている——配下のリンクを省略した
-        // 項目は運びきっていないので含まれない（#1535）。手元の `items` を復元して渡してはいけない。
+        // move_sources (top-level) are the deletion targets when an external move completes. For an
+        // asynchronous transfer, EndOperation posts AppMessage::VirtualMoveDelete, and for the
+        // synchronous fallback **the targets of the return value** are submitted here. The return
+        // value is narrowed to "the top-levels that may be deleted" — an item whose links below it
+        // were omitted was not fully carried, so it is not included (#1535). Do not restore and
+        // pass the `items` at hand.
         let fallback_fs = fs.clone();
         let outcome = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
             main_hwnd, fs, entries, items, right,
@@ -281,11 +310,12 @@ fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
     ExternalDragOutcome::NotStarted
 }
 
-/// 右ボタンドラッグの保留中（`WM_RBUTTONDOWN` で立てた状態）に呼ばれ、閾値を超えていれば右ドラッグを
-/// 開始する（#590）。`SHDoDragDrop` は右ボタン解放で確定し、ドロップ先がコピー/移動/ショートカットの
-/// メニューを出す。非ローカルソースも遅延レンダリングの独自 `IDataObject`（#597）で右ドラッグする。
-/// 始められなかった（運べる項目が無い・データオブジェクトを作れない）か、始めても何も運ばなかった
-/// ら何もせず、マークの控え（#1394）も残さない（#2448 / #2463）。
+/// Called while a right-button drag is pending (the state set by `WM_RBUTTONDOWN`), and starts the
+/// right drag if the threshold is exceeded (#590). `SHDoDragDrop` is confirmed by the release of
+/// the right button, and the drop target shows a copy / move / shortcut menu. A non-local source
+/// also right-drags with the lazily rendered own `IDataObject` (#597). If it could not start (there
+/// is no item that can be carried, or the data object cannot be built) or it started but carried
+/// nothing, nothing is done, and the note of the marks (#1394) is not left either (#2448 / #2463).
 pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
     let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.dnd.rdrag) else {
         return;
@@ -297,7 +327,8 @@ pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
     if !exceeds_drag_threshold(start, cur) {
         return;
     }
-    // 閾値超え: 保留解除・ペイロード確定・キャプチャ解放してから右ドラッグ開始（モーダル）。
+    // Threshold exceeded: release the pending state, fix the payload and release the capture, then
+    // start the right drag (modal).
     if let Some(state) = unsafe { state_mut(hwnd) } {
         state.dnd.rdrag = None;
         if !state.selection.has_any_checked() {
@@ -310,8 +341,8 @@ pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
     let _ = try_begin_external_drag(hwnd, true);
 }
 
-/// スクリーン座標 `start`→`cur` の移動がシステムのドラッグ開始閾値（`SM_CXDRAG`/`SM_CYDRAG`）を
-/// 超えたか。
+/// Whether the move from screen coordinates `start` to `cur` exceeded the system's drag start
+/// threshold (`SM_CXDRAG`/`SM_CYDRAG`).
 fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
     let cx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1);
@@ -319,18 +350,19 @@ fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
     (cur.x - start.x).abs() >= cx || (cur.y - start.y).abs() >= cy
 }
 
-/// 内部 D&D を開始する。チェック集合が空なら掴んだ行 `grabbed` を単独選択してペイロードを固定
-/// （A 案: 既存の「チェック集合＝操作対象」語彙に沿いつつ未チェック行の単独ドラッグを成立させる）。
-/// マウスをキャプチャしドラッグ状態へ入る。
+/// Starts an internal D&D. If the check set is empty, selects the grabbed row `grabbed` alone to
+/// fix the payload (plan A: follows the existing vocabulary "check set = operation target" while
+/// making a single drag of an unchecked row work). Captures the mouse and enters the drag state.
 pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
-    // 新しいドラッグの開始。前のドラッグが残した凍結ソース（#902）を必ず捨て、ピン留めの
-    // 並べ替え（#1899）を武装する（`try_begin_external_drag` が false を返してここへ落ちた
-    // 場合は二重に呼ばれるが冪等）。マークの控え（#1394）は終端（`finish_drag`/`cancel_drag`）
-    // まで持ち越し、何も運ばなければ取り消す（#2463）。
+    // The start of a new drag. Always discard the frozen source left by the previous drag (#902),
+    // and arm the pin reordering (#1899) (if `try_begin_external_drag` returned false and fell here
+    // it is called twice, but it is idempotent). The note of the marks (#1394) is carried over to
+    // the end (`finish_drag`/`cancel_drag`) and discarded if nothing was carried (#2463).
     let mark_capture = begin_drag_source(hwnd, true);
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
-            // ビューの状態が引けずドラッグに入れない。何も運ばないので控えを取り消す。
+            // The view's state cannot be found, so the drag cannot start. Nothing is carried, so
+            // discard the note.
             if let Some(undo) = mark_capture {
                 with_window_state(hwnd, |_p, state| settle_mark_capture(state, false, undo));
             }
@@ -339,8 +371,8 @@ pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
         if !state.selection.has_any_checked() {
             state.selection.select_single(grabbed);
         }
-        // 前のドラッグの控えは `finish_drag`/`cancel_drag` が必ず取り出す（`dragging` を下ろす
-        // のはその 2 つだけ）ので、ここで残っていることはない。
+        // The note of the previous drag is always taken out by `finish_drag`/`cancel_drag` (only
+        // those two lower `dragging`), so none remains here.
         debug_assert!(state.dnd.mark_capture.is_none());
         state.dnd.mark_capture = mark_capture;
         state.dnd.dragging = true;
@@ -352,14 +384,15 @@ pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
         SetCapture(hwnd);
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
-    // ドキュメント推奨どおり、ドラッグ開始時点でカーソルを設定する（キャプチャ中は
-    // WM_SETCURSOR が来ないため、以後は WM_MOUSEMOVE で更新する）。開始直後は移動カーソルを
-    // 仮表示し、最初の WM_MOUSEMOVE で可否連動の正しいカーソルへ更新する。
+    // As the documentation recommends, set the cursor at the moment the drag starts (WM_SETCURSOR
+    // does not arrive during capture, so it is updated by WM_MOUSEMOVE afterwards). Right after the
+    // start, the move cursor is shown provisionally, and on the first WM_MOUSEMOVE it is updated
+    // to the correct cursor linked to whether a drop is possible.
     apply_drag_cursor(hwnd, Some(DropEffectKind::Move));
 }
 
-/// ドラッグ中のマウス移動。カーソル直下のビューを判定し、ハイライト更新メッセージとカーソルを
-/// 更新する。`mk` は `WM_MOUSEMOVE` の wparam（修飾キービット）。
+/// Mouse movement during a drag. Determines the view under the cursor and updates the highlight
+/// update message and the cursor. `mk` is the wparam of `WM_MOUSEMOVE` (modifier key bits).
 pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
     let ctrl = mk & MK_CONTROL_BIT != 0;
     let shift = mk & MK_SHIFT_BIT != 0;
@@ -367,8 +400,9 @@ pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
     unsafe {
         let _ = GetCursorPos(&mut screen);
     }
-    // カーソル直下のビュー（ドロップ可否に依らない）と、そこでの実ドロップ効果（可否連動）を求める。
-    // 効果が無効（None）のときはハイライトを出さず禁止カーソルにする。
+    // Find the view under the cursor (regardless of whether a drop is possible) and the actual drop
+    // effect there (linked to whether a drop is possible). When the effect is invalid (None), show
+    // no highlight and use the forbidden cursor.
     let target = drop_view_at(screen);
     let (effect, client): (Option<DropEffectKind>, Option<POINT>) = match target {
         Some(t) => {
@@ -381,8 +415,8 @@ pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
         None => (None, None),
     };
 
-    // 対象ビュー（可否に依らずカーソル直下のビュー）が変わったら、旧対象のハイライト・自動スクロール／
-    // 展開タイマーを消す。
+    // When the target view (the view under the cursor regardless of whether a drop is possible)
+    // changes, clear the old target's highlight and auto-scroll / expansion timers.
     let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.dnd.last_over_view);
     if prev != target {
         if let Some(p) = prev {
@@ -394,8 +428,9 @@ pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
             state.dnd.last_over_view = target;
         }
     }
-    // カーソルがビュー上にある限り、可否フラグ付き（wparam）で毎回ドラッグ位置を通知する。端の自動
-    // スクロールを可否に依らず継続させ、ハイライト・自動展開だけ可否で出し分ける（#590）。
+    // As long as the cursor is over a view, notify the drag position every time with the
+    // possibility flag (wparam). This keeps the auto-scroll at the edge going regardless of whether
+    // a drop is possible, and only the highlight and auto-expansion are switched by it (#590).
     if let (Some(t), Some(c)) = (target, client) {
         let droppable = effect.is_some();
         unsafe {
@@ -411,9 +446,10 @@ pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
     apply_drag_cursor(hwnd, effect);
 }
 
-/// ソースビューの親（メインウィンドウ）から `WindowState` を取り出し、対象ビュー上の座標での
-/// 実ドロップ効果を判定する（#587 可否連動カーソル）。`Some(Copy/Move)`＝投入可、`None`＝不可。
-/// `key_event_filter` と同じく `GWLP_USERDATA` 経由で `WindowState` を参照する。
+/// Takes the `WindowState` from the source view's parent (the main window) and determines the
+/// actual drop effect at the coordinates on the target view (#587 cursor linked to whether a drop
+/// is possible). `Some(Copy/Move)` = can be submitted, `None` = cannot. As with
+/// `key_event_filter`, it refers to the `WindowState` via `GWLP_USERDATA`.
 fn drop_effect_for(
     source: HWND,
     target: HWND,
@@ -432,8 +468,9 @@ fn drop_effect_for(
     )
 }
 
-/// ドロップ確定。確定情報を保存してドラッグ状態を畳み、ハイライト消去・カーソル復帰の後に
-/// 親へ `ILVN_DROP` を通知する。`mk` は `WM_LBUTTONUP` の wparam（修飾キービット）。
+/// Confirms the drop. Saves the confirmation information, folds up the drag state, and after
+/// clearing the highlight and restoring the cursor notifies the parent with `ILVN_DROP`. `mk` is
+/// the wparam of `WM_LBUTTONUP` (modifier key bits).
 pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     let mut screen = POINT::default();
     unsafe {
@@ -443,8 +480,8 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     let effect = drag_effect_from_modifiers(mk);
     let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.dnd.last_over_view);
 
-    // ReleaseCapture は `WM_CAPTURECHANGED`→`cancel_drag` を誘発するため、先に状態を畳む
-    // （`cancel_drag` は `dragging=false` で no-op になる）。
+    // ReleaseCapture triggers `WM_CAPTURECHANGED`→`cancel_drag`, so fold up the state first
+    // (`cancel_drag` becomes a no-op with `dragging=false`).
     let mut notify = false;
     let mut mark_capture = None;
     if let Some(state) = unsafe { state_mut(hwnd) } {
@@ -479,19 +516,20 @@ pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
     unsafe {
         let _ = ReleaseCapture();
     }
-    // 受理（LRESULT 1）されたときだけ直前のマークの控えを残す。ドロップ先なし・黙殺されたドロップは
-    // 何も運ばなかったので取り消す（#2463）。
+    // Keep the note of the previous marks only when accepted (LRESULT 1). A drop with no drop
+    // target, or one that was silently ignored, carried nothing, so discard it (#2463).
     let accepted = notify && notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_DROP).0 != 0;
     if let Some(undo) = mark_capture {
         with_window_state(hwnd, |_p, state| settle_mark_capture(state, accepted, undo));
     }
-    // ドラッグの終端。`notify_parent` は `SendMessage` なので、ここへ来た時点でドロップの
-    // 処理（並べ替えを含む）は済んでいる（#1899）。
+    // The end of the drag. `notify_parent` is a `SendMessage`, so by the time we get here the drop
+    // handling (including reordering) is already done (#1899).
     disarm_pinned_drag(hwnd);
 }
 
-/// ドラッグを中断する（キャプチャ喪失・Esc）。状態を畳み、ハイライト/カーソルを元へ戻す。
-/// `dragging` でなければ何もしない（`ReleaseCapture` 由来の再入で二重実行されても安全）。
+/// Aborts the drag (capture lost, Esc). Folds up the state and restores the highlight / cursor.
+/// Does nothing unless `dragging` (safe even if executed twice by a re-entry caused by
+/// `ReleaseCapture`).
 pub(super) fn cancel_drag(hwnd: HWND) {
     let prev = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -515,19 +553,19 @@ pub(super) fn cancel_drag(hwnd: HWND) {
         }
     }
     set_default_cursor();
-    // 何も運ばずに終わったので、直前のマークの控えを取り消す（#2463）。
+    // It ended without carrying anything, so discard the note of the previous marks (#2463).
     if let Some(undo) = mark_capture {
         with_window_state(hwnd, |_p, state| settle_mark_capture(state, false, undo));
     }
-    // ドラッグの終端（Esc・キャプチャ喪失）。ドロップに至らなかった経路もここで武装を畳む
-    // ——畳み損ねると次の外部ドラッグが並べ替えに化ける（#1899）。
+    // The end of the drag (Esc, capture lost). Paths that did not reach a drop also disarm here —
+    // if the disarming were missed, the next external drag would turn into a reorder (#1899).
     disarm_pinned_drag(hwnd);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
-/// スクリーン座標直下のウィンドウが NextFiler のアイテムビューならその HWND を返す。
+/// Returns the HWND of the window under the screen coordinates if it is a NextFiler item view.
 fn drop_view_at(screen: POINT) -> Option<HWND> {
     let hwnd = unsafe { WindowFromPoint(screen) };
     if hwnd.0.is_null() || !is_item_list_view(hwnd) {
@@ -537,9 +575,10 @@ fn drop_view_at(screen: POINT) -> Option<HWND> {
     }
 }
 
-/// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。`drop_effect_at` の
-/// カーソル可否判定と同じ優先順位（Ctrl+Shift＝ショートカット作成を最優先）にして、確定時と
-/// ドラッグ中表示の食い違いを防ぐ（#590）。
+/// Decides the D&D operation kind from the modifier key bits (`MK_CONTROL`/`MK_SHIFT`). It uses
+/// the same priority as the cursor possibility check of `drop_effect_at` (Ctrl+Shift = creating a
+/// shortcut takes top priority) to prevent a mismatch between the confirmation and the display
+/// during the drag (#590).
 fn drag_effect_from_modifiers(mk: usize) -> DropEffectKind {
     let ctrl = mk & MK_CONTROL_BIT != 0;
     let shift = mk & MK_SHIFT_BIT != 0;
@@ -554,16 +593,18 @@ fn drag_effect_from_modifiers(mk: usize) -> DropEffectKind {
     }
 }
 
-/// クライアント座標を `LPARAM`（`MAKELPARAM`）へ詰める。
+/// Packs client coordinates into an `LPARAM` (`MAKELPARAM`).
 pub(super) fn pack_point(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
 }
 
-/// 座標からこのビューのドロップ先ハイライトを決める。List はフォルダー行→`Row`、ファイル/余白→
-/// `View`（現在ディレクトリ）。Tree はノード行→`Row`、ノード外→`None`。
+/// Decides this view's drop target highlight from the coordinates. List: folder row → `Row`,
+/// file / margin → `View` (the current directory). Tree: node row → `Row`, outside a node →
+/// `None`.
 fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
     match state.mode {
-        // List/Grid（#535）はコンテンツペイン。フォルダー→Row、ファイル/余白→View（現在ディレクトリ）。
+        // List/Grid (#535) is the content pane. Folder → Row, file / margin → View (the current
+        // directory).
         ViewMode::List | ViewMode::Grid => match list_folder_index_at(state, x, y) {
             Some(i) => DropHighlight::Row(i),
             None => DropHighlight::View,
@@ -575,7 +616,8 @@ fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
     }
 }
 
-/// List/Grid のクライアント座標 `(x, y)` がフォルダー項目なら表示インデックス（`..` 除外, #535）。
+/// If the client coordinates `(x, y)` of List/Grid are a folder item, its display index (`..`
+/// excluded, #535).
 pub(super) fn list_folder_index_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     if !matches!(state.mode, ViewMode::List | ViewMode::Grid) {
         return None;
@@ -589,13 +631,15 @@ pub(super) fn list_folder_index_at(state: &ViewState, x: i32, y: i32) -> Option<
     }
 }
 
-/// ピン留めセクション内の並べ替え（#1899）なら、行の枠ではなく**挿入線**のハイライト。
+/// For a reorder within the pinned section (#1899), the highlight is an **insertion line**, not a
+/// frame around the row.
 ///
-/// 「掴んだのがピンか」はビューが知らない（`WindowState` の武装にしかない）ので、判断は
-/// 可否・投入とまったく同じ述語（`pinned_insertion_row`）へ問い合わせる。
+/// The view does not know "whether what was grabbed is a pin" (it exists only in the arming of
+/// `WindowState`), so the decision is asked of exactly the same predicate as the accept/reject
+/// decision and the submission (`pinned_insertion_row`).
 ///
-/// **`ViewState` を借りる前に呼ぶこと。** この中でツリー自身の `state_mut` を通るため、
-/// 借用を持ったまま呼ぶと同じ `ViewState` への `&mut` が二重になる。
+/// **Call it before borrowing `ViewState`.** It passes through the tree's own `state_mut` inside,
+/// so calling it while holding a borrow would make a double `&mut` to the same `ViewState`.
 fn pinned_insertion_at(view: HWND, x: i32, y: i32) -> Option<DropHighlight> {
     with_window_state(view, |_parent, state| {
         FileOperationController::pinned_insertion_row(state, view, x, y)
@@ -604,7 +648,7 @@ fn pinned_insertion_at(view: HWND, x: i32, y: i32) -> Option<DropHighlight> {
     .map(|(row, below)| DropHighlight::Insertion { row, below })
 }
 
-/// Tree のクライアント座標 `(x, y)` のノードハンドル。
+/// The node handle at the Tree's client coordinates `(x, y)`.
 pub(super) fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     if state.mode != ViewMode::Tree {
         return None;
@@ -618,15 +662,16 @@ pub(super) fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
 }
 
 // ============================================================
-// ドラッグ中の自動スクロール・スプリングローディング（#590 / #902）
+// Auto-scroll and spring-loaded navigation during a drag (#590 / #902)
 // ============================================================
 
-/// 対象ビューが `ILVM_DRAG_OVER` を受けたときの処理。ビュー端ホバーでの自動スクロールはドロップ
-/// 可否に依らず駆動し（`droppable=false` の余白でも端で止まらずスクロールできるようにする, #590）、
-/// ハイライトとスプリングローディングは `droppable` のときだけ行う。タイマー API は `ViewState`
-/// の借用を手放してから呼ぶ。
+/// The handling when the target view receives `ILVM_DRAG_OVER`. The auto-scroll on hovering at the
+/// view edge is driven regardless of whether a drop is possible (so that even a margin with
+/// `droppable=false` can scroll without stopping at the edge, #590), and the highlight and the
+/// spring-loaded navigation are done only when `droppable`. The timer API is called after the
+/// `ViewState` borrow is released.
 pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
-    // ピン留めの並べ替え（#1899）は `WindowState` を読むので `ViewState` の借用より前に求める。
+    // Pin reordering (#1899) reads `WindowState`, so find it before borrowing `ViewState`.
     let insertion = pinned_insertion_at(hwnd, x, y);
     let (start_scroll, stop_scroll, expand_changed, has_candidate) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -646,17 +691,19 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
         state.dnd.drag_over_pt = POINT { x, y };
         state.dnd.drag_over_droppable = droppable;
 
-        // 端ホバーの自動スクロール方向。向きが変わった瞬間だけタイマーを張り直す（滞留中は
-        // 張り直さず連続発火させる）。可否に依らず評価する。
+        // The auto-scroll direction of hovering at an edge. The timer is re-armed only at the
+        // moment the direction changes (while dwelling it is not re-armed and fires continuously).
+        // Evaluated regardless of whether a drop is possible.
         let prev_dir = state.dnd.autoscroll_dir;
         let dir = edge_scroll_dir(state, y);
         state.dnd.autoscroll_dir = dir;
         let start_scroll = dir != 0 && dir != prev_dir;
         let stop_scroll = dir == 0 && prev_dir != 0;
 
-        // スプリング候補（ドロップ可能なときだけ）。候補が変わったらタイマーをリセット。
-        // 挿入線が出ている間はスプリング展開（#590）を止める（#1899）。並べ替えの最中に
-        // ホバー先のピンが展開されると、カーソルの下で行がずれて狙った位置に落とせなくなる。
+        // The spring candidate (only when a drop is possible). Reset the timer when the candidate
+        // changes. While the insertion line is shown, stop the spring expansion (#590) (#1899). If
+        // the hovered pin were expanded in the middle of a reorder, the rows would shift under the
+        // cursor and the intended position could no longer be hit.
         let candidate = spring_candidate_if_armed(state, x, y, droppable && insertion.is_none());
         let changed = candidate != state.dnd.spring_target;
         state.dnd.spring_target = candidate;
@@ -684,8 +731,9 @@ pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
     }
 }
 
-/// クライアント Y 座標がビューの上端／下端の帯にあれば自動スクロール方向（`-1`＝上 / `+1`＝下）を
-/// 返す。スクロール不要（内容が収まる）か帯の外なら `0`。帯幅は 1 行分。
+/// If the client Y coordinate is in the band at the top / bottom edge of the view, returns the
+/// auto-scroll direction (`-1` = up / `+1` = down). `0` if no scrolling is needed (the contents
+/// fit) or it is outside the band. The band width is one row.
 fn edge_scroll_dir(state: &ViewState, y: i32) -> i32 {
     if state.layouter.max_scroll_offset() <= 0 {
         return 0;
@@ -702,9 +750,10 @@ fn edge_scroll_dir(state: &ViewState, y: i32) -> i32 {
     }
 }
 
-/// クライアント座標 `(x, y)` のスプリングローディング候補（#590 / #902）。ヒットテストとロール
-/// 取得だけを担い、判定そのものは純関数 [`spring_target_for`] に委ねる。`ILVM_DRAG_OVER` と自動
-/// スクロールティックの双方がこの 1 経路を通る。
+/// The spring-loaded navigation candidate at client coordinates `(x, y)` (#590 / #902). It is
+/// responsible only for the hit test and fetching the roles, and leaves the decision itself to the
+/// pure function [`spring_target_for`]. Both `ILVM_DRAG_OVER` and the auto-scroll tick pass through
+/// this one route.
 fn spring_candidate_if_armed(
     state: &ViewState,
     x: i32,
@@ -717,16 +766,19 @@ fn spring_candidate_if_armed(
     spring_target_for(state.mode, armed, index, &roles)
 }
 
-/// 行ロールとビューモードからスプリングローディング対象を決める（#590 / #902）。
+/// Decides the spring-loaded navigation target from the row roles and the view mode (#590 / #902).
 ///
-/// Tree は「折り畳み中で展開可能」なノード行だけを展開対象にする（展開済み・葉は `None`）。
-/// List/Grid はフォルダー行を遷移対象にし、**`..` も含める**——含めないとスプリングで潜る一方に
-/// なり、ドラッグを中止せずに戻る手段が無くなる（ツリーは親ノードが見えているのでこの穴が無い）。
-/// アーカイブ行は `is_dir` が false なので対象外（読み取り専用で宛先として意味を持たない）。
+/// The Tree makes only node rows that are "collapsed and expandable" targets for expansion
+/// (already expanded ones and leaves are `None`). List/Grid make folder rows navigation targets and
+/// **include `..` too** — without it, springing could only dive deeper and there would be no way
+/// back without aborting the drag (the tree has no such hole because the parent node is visible).
+/// Archive rows have `is_dir` false, so they are out of scope (read-only and meaningless as a
+/// destination).
 ///
-/// `armed` はドロップ可能（`droppable`）かつ再武装済み（[`DndState::spring_disarmed`] が false）か。
-/// ドロップできない位置で展開・遷移が起きないこと、スプリング遷移の直後に古い一覧の上で連続発火
-/// しないことを、この 1 つの引数で表す。
+/// `armed` is whether a drop is possible (`droppable`) and it is re-armed
+/// ([`DndState::spring_disarmed`] is false). This one argument expresses that no expansion or
+/// navigation happens at a position where a drop is impossible, and that it does not fire
+/// repeatedly over the stale list right after a spring navigation.
 fn spring_target_for(
     mode: ViewMode,
     armed: bool,
@@ -746,8 +798,8 @@ fn spring_target_for(
     }
 }
 
-/// 自動スクロールタイマー発火。方向に応じて 1 行スクロールし、カーソル直下へハイライトと自動展開
-/// 対象を追従させる。
+/// The auto-scroll timer fires. Scrolls one row according to the direction, and makes the
+/// highlight and the auto-expansion target follow to under the cursor.
 pub(super) fn on_autoscroll_tick(hwnd: HWND) {
     let (pt, droppable) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -764,8 +816,8 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
         handle_vscroll(hwnd, state, cmd);
         (state.dnd.drag_over_pt, state.dnd.drag_over_droppable)
     };
-    // ピン留めの並べ替え（#1899）は `WindowState` を読むので `ViewState` の借用の外で求める。
-    // スクロールで内容が動いた**後**に求めること（行が 1 つずれる）。
+    // Pin reordering (#1899) reads `WindowState`, so find it outside the `ViewState` borrow. Find
+    // it **after** the contents moved by scrolling (the rows shift by one).
     let insertion = droppable
         .then(|| pinned_insertion_at(hwnd, pt.x, pt.y))
         .flatten();
@@ -773,15 +825,18 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        // 内容が動いたので、固定のカーソル位置直下の行へハイライトと自動展開対象を更新する（ドロップ
-        // 可能なときだけ。不可の余白でスクロール中にハイライト・展開が起きるのを防ぐ）。スクロール中は
-        // カーソル直下の行が毎ティック変わるため、対象が変わったら自動展開タイマーを張り直して、
-        // カーソルから外れた古い行を展開してしまうのを防ぐ。
+        // The contents moved, so update the highlight and the auto-expansion target to the row
+        // under the fixed cursor position (only when a drop is possible. This prevents the
+        // highlight and expansion from happening while scrolling over an impossible margin). While
+        // scrolling, the row under the cursor changes at every tick, so when the target changes the
+        // auto-expansion timer is re-armed, to prevent expanding an old row that the cursor has
+        // left.
         if droppable {
             state.dnd.drop_highlight =
                 insertion.unwrap_or_else(|| compute_drop_highlight(state, pt.x, pt.y));
         }
-        // 挿入線が出ている間はスプリング展開を止める（`on_drag_over_target` と同じ理由, #1899）。
+        // While the insertion line is shown, stop the spring expansion (for the same reason as
+        // `on_drag_over_target`, #1899).
         let candidate =
             spring_candidate_if_armed(state, pt.x, pt.y, droppable && insertion.is_none());
         let changed = candidate != state.dnd.spring_target;
@@ -797,17 +852,20 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) {
             let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
         }
     }
-    // 自動スクロールも通常スクロールと同じ scroll activity として扱い、ロール解決の pause/resume
-    // （`ILVN_SCROLL_BEGIN`/`END`）に乗せる。80ms ごとに投入/キャンセルが走るのを防ぎ、停止後に
-    // `SCROLL_END_TIMER` 経由で再開させる（借用解放後）。
+    // Treat auto-scroll as scroll activity just like ordinary scrolling, and put it on the pause /
+    // resume of role resolution (`ILVN_SCROLL_BEGIN`/`END`). This prevents submission /
+    // cancellation from running every 80 ms, and resumes after it stops via `SCROLL_END_TIMER`
+    // (after the borrow is released).
     on_scroll_activity(hwnd);
 }
 
-/// スプリングローディングのタイマー発火（一度きり）。
+/// The spring-loading timer fires (only once).
 ///
-/// ツリー（#590）は対象がまだ折り畳みフォルダーなら展開し、子の遅延ロード要求とツリー監視の再追従を
-/// 親へ通知する。List/Grid（#902）は対象がまだフォルダー行なら遷移先を保留に立て、親へ
-/// `ILVN_SPRING_NAVIGATE` を送る（遷移そのものは親が駆動する）。いずれも借用を手放してから通知する。
+/// For the tree (#590), if the target is still a collapsed folder it is expanded, and the parent is
+/// notified of the lazy-load request for the children and the re-following of the tree watch. For
+/// List/Grid (#902), if the target is still a folder row the destination is set pending and
+/// `ILVN_SPRING_NAVIGATE` is sent to the parent (the navigation itself is driven by the parent).
+/// Both notify after releasing the borrow.
 pub(super) fn on_spring_tick(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), SPRING_TIMER_ID) };
     let fired = {
@@ -831,8 +889,8 @@ pub(super) fn on_spring_tick(hwnd: HWND) {
                 SpringTarget::TreeExpand(index)
             }
             SpringTarget::ListNavigate(index) => {
-                // タイマーを張ってから一覧が入れ替わっている可能性があるので、対象がまだフォルダー行か
-                // 確かめてから親へ渡す。
+                // The list may have been swapped since the timer was armed, so check that the
+                // target is still a folder row before handing it to the parent.
                 let still = state
                     .model
                     .as_deref()
@@ -842,8 +900,8 @@ pub(super) fn on_spring_tick(hwnd: HWND) {
                     return;
                 }
                 state.dnd.pending_spring = Some(index);
-                // 遷移先の一覧が届く（`set_model`）まで再武装しない。古い一覧の上で連続発火するのを
-                // 防ぐ唯一のガード。
+                // Do not re-arm until the destination's list arrives (`set_model`). The only guard
+                // against firing repeatedly over the stale list.
                 state.dnd.spring_disarmed = true;
                 SpringTarget::ListNavigate(index)
             }
@@ -860,13 +918,15 @@ pub(super) fn on_spring_tick(hwnd: HWND) {
     }
 }
 
-/// スプリング遷移（#902）の遷移先の表示インデックスを取り出す（取り出すとクリア）。
+/// Takes out the display index of the destination of the spring navigation (#902) (cleared when
+/// taken out).
 pub(super) fn take_pending_spring(state: &mut ViewState) -> Option<usize> {
     state.dnd.pending_spring.take()
 }
 
-/// ドロップ効果に対応するドラッグカーソルを適用し、ビューへ保持する。`effect` が `None` は
-/// ドロップ不可。`SetCursor(None)` はカーソルを消すため、必ず矢印へフォールバックする。
+/// Applies the drag cursor corresponding to the drop effect and keeps it in the view. An `effect`
+/// of `None` means a drop is impossible. `SetCursor(None)` removes the cursor, so always fall back
+/// to the arrow.
 fn apply_drag_cursor(hwnd: HWND, effect: Option<DropEffectKind>) {
     let size = drag_cursor_size(hwnd);
     let cursor =
@@ -880,7 +940,7 @@ fn apply_drag_cursor(hwnd: HWND, effect: Option<DropEffectKind>) {
     set_global_drag_cursor(Some(cursor));
 }
 
-/// 既定の矢印カーソルへ戻す。
+/// Returns to the default arrow cursor.
 fn set_default_cursor() {
     let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
     unsafe {
@@ -888,29 +948,30 @@ fn set_default_cursor() {
     }
 }
 
-// Windows 標準のドラッグカーソル（`ole32.dll` リソース）。Explorer と同一の見た目。
-// 2=Drag(移動: 矢印＋点線枠) / 3=Drag Copy(コピー: 矢印＋枠＋「＋」) /
-// 4=Drag Link(リンク: 矢印＋枠＋曲がり矢印)。不可はストック IDC_NO を使う。
+// The Windows standard drag cursors (`ole32.dll` resources). The same look as Explorer.
+// 2=Drag (move: arrow + dotted frame) / 3=Drag Copy (copy: arrow + frame + "+") /
+// 4=Drag Link (link: arrow + frame + curved arrow). For "not allowed" the stock IDC_NO is used.
 const OLE_CURSOR_MOVE: u16 = 2;
 const OLE_CURSOR_COPY: u16 = 3;
 const OLE_CURSOR_LINK: u16 = 4;
 
-/// ドロップ効果に対応する D&D カーソル。Windows 標準（`ole32.dll`）の本物のドラッグカーソルを
-/// 使い、Explorer と同じ見た目にする。読み込めない場合のみ自作合成カーソル／ストックへフォールバック。
+/// The D&D cursor corresponding to the drop effect. It uses the real Windows standard drag cursors
+/// (`ole32.dll`) to look the same as Explorer. Only when they cannot be loaded does it fall back to
+/// the self-made composite cursor / the stock one.
 ///
-/// 移動のフォールバックに `IDC_ARROW` を使わないのは、ストックの矢印がドラッグ中に表示されない
-/// （通常ポインタと区別できず「消えた」ように見える）ため（#587）。
+/// `IDC_ARROW` is not used as the fallback for move because the stock arrow is not displayed during
+/// a drag (it cannot be told from the ordinary pointer and looks as if it "vanished") (#587).
 fn drag_cursor_for(effect: Option<DropEffectKind>, size: i32) -> Option<HCURSOR> {
     match effect {
-        // 不可: ole32 版は高 DPI でぼやける（高解像度リソースが無い）ため、DPI 対応で鮮明な
-        // ストック IDC_NO（見た目は同じ円スラッシュ）を使う。
+        // Not allowed: the ole32 version blurs at high DPI (there is no high-resolution resource),
+        // so use the stock IDC_NO, which is DPI-aware and sharp (the same circle-slash look).
         None => unsafe { LoadCursorW(None, IDC_NO) }.ok(),
         Some(DropEffectKind::Copy) => load_ole_cursor(OLE_CURSOR_COPY, size)
             .or_else(|| badge_cursor(true))
             .or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok()),
-        // ショートカット作成（#590）とタグの付与（#1770）はどちらもコピー / 移動ではないので
-        // リンクの絵（OLE 経路で OS が出すものと同じ）。合成のフォールバックはリンク用を
-        // 持たないので移動と同じ枠だけのバッジへ落ちる。
+        // Creating a shortcut (#590) and assigning a tag (#1770) are neither a copy nor a move, so
+        // both use the link picture (the same as what the OS shows on the OLE route). The composite
+        // fallback has none for link, so it falls to the frame-only badge, the same as move.
         Some(DropEffectKind::Link) => load_ole_cursor(OLE_CURSOR_LINK, size)
             .or_else(|| badge_cursor(false))
             .or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok()),
@@ -920,7 +981,8 @@ fn drag_cursor_for(effect: Option<DropEffectKind>, size: i32) -> Option<HCURSOR>
     }
 }
 
-/// ウィンドウの DPI に対応するカーソルの一辺（px）。標準カーソルと同じ大きさにする。
+/// The side of the cursor (px) corresponding to the window's DPI. Made the same size as the
+/// standard cursor.
 fn drag_cursor_size(hwnd: HWND) -> i32 {
     use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
     use windows::Win32::UI::WindowsAndMessaging::SM_CXCURSOR;
@@ -928,11 +990,13 @@ fn drag_cursor_size(hwnd: HWND) -> i32 {
     if s > 0 { s } else { 32 }
 }
 
-/// `ole32.dll` のドラッグカーソルリソースを `size` px で読み込む（OLE 初期化済みなら常駐）。失敗時 `None`。
+/// Loads the drag cursor resource of `ole32.dll` at `size` px (resident if OLE is initialized).
+/// `None` on failure.
 ///
-/// `LoadImageW` に DPI 対応の明示サイズ（標準カーソルと同寸）を渡し、その解像度の最適リソースを
-/// 選ばせる。`LoadCursorW` や `LR_DEFAULTSIZE` は基準/別サイズになり高 DPI でぼやけたり大きすぎる
-/// ため使わない（#587）。`LR_SHARED` で共有ハンドル化（毎回呼んでもリーク無し）。
+/// Passes `LoadImageW` an explicit DPI-aware size (the same dimensions as the standard cursor) and
+/// lets it choose the best resource for that resolution. `LoadCursorW` and `LR_DEFAULTSIZE` give
+/// the base / a different size and blur at high DPI or come out too large, so they are not used
+/// (#587). `LR_SHARED` makes it a shared handle (no leak even if called every time).
 fn load_ole_cursor(id: u16, size: i32) -> Option<HCURSOR> {
     use windows::Win32::UI::WindowsAndMessaging::{IMAGE_CURSOR, LR_SHARED, LoadImageW};
     unsafe {
@@ -951,8 +1015,9 @@ fn load_ole_cursor(id: u16, size: i32) -> Option<HCURSOR> {
     }
 }
 
-/// バッジ付きドラッグカーソルを取得する。`with_plus=true` はコピー（矢印＋枠＋「＋」）、`false` は
-/// 移動（矢印＋枠）。初回に合成してスレッドローカルにキャッシュする。失敗時は `None`。
+/// Gets the drag cursor with a badge. `with_plus=true` is copy (arrow + frame + "+"), `false` is
+/// move (arrow + frame). It is composed on the first call and cached thread-locally. `None` on
+/// failure.
 fn badge_cursor(with_plus: bool) -> Option<HCURSOR> {
     let cache = if with_plus {
         &COPY_CURSOR
@@ -972,13 +1037,15 @@ fn badge_cursor(with_plus: bool) -> Option<HCURSOR> {
     })
 }
 
-/// 標準矢印カーソルへ右下にバッジ（白地・黒枠、`with_plus` なら黒「＋」）を合成したドラッグ
-/// カーソルを生成する。コピー＝`with_plus=true`、移動＝`false`。
+/// Generates a drag cursor in which a badge (white ground, black frame, and a black "+" if
+/// `with_plus`) is composited at the lower right of the standard arrow cursor. Copy =
+/// `with_plus=true`, move = `false`.
 ///
-/// 現代の矢印カーソルは 32bit アルファ付き。`GetDIBits` はアルファを落として透明カーソルになる
-/// ため使わず、矢印のカラービットマップを `BitBlt` で 32bit DIB セクションへ**生コピー**して
-/// アルファを保持する。その DIB のメモリへバッジを直接書き込み、`CreateIconIndirect` でアルファ
-/// 付きカーソルを作る。ホットスポットは元矢印を継承。
+/// Modern arrow cursors have a 32-bit alpha. `GetDIBits` drops the alpha and yields a transparent
+/// cursor, so it is not used; instead the arrow's color bitmap is **raw-copied** into a 32-bit DIB
+/// section with `BitBlt` to keep the alpha. The badge is written directly into the memory of that
+/// DIB, and `CreateIconIndirect` makes the cursor with alpha. The hotspot is inherited from the
+/// original arrow.
 unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
     use windows::Win32::Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -1023,7 +1090,7 @@ unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: cx,
-                biHeight: -cy, // トップダウン（row 0 = 最上段）
+                biHeight: -cy, // top-down (row 0 = top row)
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: 0, // BI_RGB
@@ -1041,20 +1108,21 @@ unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
             }
         };
 
-        // 矢印カラービットマップを DIB へ生コピー（BitBlt は 32bit のアルファバイトも保持する）。
+        // Raw-copy the arrow color bitmap into the DIB (BitBlt also keeps the alpha byte of
+        // 32-bit).
         let src_dc = CreateCompatibleDC(Some(screen));
         let dst_dc = CreateCompatibleDC(Some(screen));
         let os = SelectObject(src_dc, ii.hbmColor.into());
         let od = SelectObject(dst_dc, dib.into());
         let _ = BitBlt(dst_dc, 0, 0, cx, cy, Some(src_dc), 0, 0, SRCCOPY);
-        let _ = GdiFlush(); // DIB メモリへの反映を確定させてから直接書き込む。
+        let _ = GdiFlush(); // Commit the result to the DIB memory before writing directly.
         SelectObject(src_dc, os);
         SelectObject(dst_dc, od);
         let _ = DeleteDC(src_dc);
         let _ = DeleteDC(dst_dc);
 
-        // バッジを ARGB（プリマルチプライ済み・不透明）でメモリへ直接書く。
-        // メモリ並びは BGRA。u32(LE) では 0xAARRGGBB。白=0xFFFFFFFF, 黒=0xFF000000。
+        // Write the badge directly to memory as ARGB (premultiplied, opaque). The memory order is
+        // BGRA. As u32 (LE) it is 0xAARRGGBB. White = 0xFFFFFFFF, black = 0xFF000000.
         let px = bits as *mut u32;
         let idx = |x: i32, y: i32| (y * cx + x) as isize;
         let bw = (cx * 5) / 8;
@@ -1069,7 +1137,7 @@ unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
                 *px.offset(idx(x, y)) = if on_border { black } else { white };
             }
         }
-        // コピーのみ黒い「＋」を描く。移動は枠のみ（記号なし）。
+        // Only copy draws the black "+". Move is the frame only (no symbol).
         if with_plus {
             let cxb = (bx0 + cx) / 2;
             let cyb = (by0 + cy) / 2;
@@ -1120,7 +1188,8 @@ mod tests {
         attach_mock_list_view, create_test_state, mk_item,
     };
 
-    /// 一覧に `a.txt` / `b.txt` を並べ、`a.txt` の世代を控えたうえで `b.txt` をマークした状態。
+    /// A state where `a.txt` / `b.txt` are listed, the generation of `a.txt` has been noted, and
+    /// then `b.txt` is marked.
     fn state_with_previous_generation() -> WindowState {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
@@ -1138,7 +1207,7 @@ mod tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("the list exists")
             .set_checks_by_path(&[mk_item(name).path].into_iter().collect());
     }
 
@@ -1147,15 +1216,16 @@ mod tests {
             .ui
             .mark_memory
             .as_ref()
-            .expect("控えがある")
+            .expect("the note exists")
             .paths
             .iter()
             .cloned()
             .collect()
     }
 
-    /// 何も運ばなかったドラッグ（#2448: 始められなかった／#2463: Esc・ドロップ先なし・右メニューの
-    /// キャンセル）は、ドラッグ開始で取った控えを取り消し、前の世代を残す。
+    /// A drag that carried nothing (#2448: could not start / #2463: Esc, no drop target, cancel of
+    /// the right menu) discards the note taken at the drag start and keeps the previous
+    /// generation.
     #[test]
     fn drag_that_transferred_nothing_keeps_the_previous_mark_generation() {
         let mut state = state_with_previous_generation();
@@ -1166,7 +1236,8 @@ mod tests {
         assert_eq!(saved_paths(&state), vec![mk_item("a.txt").path]);
     }
 
-    /// 何かを運んだドラッグはマークを対象に取った操作なので、取った控えを残す（#1394）。
+    /// A drag that carried something is an operation that took the marks as its target, so it
+    /// keeps the note it took (#1394).
     #[test]
     fn drag_that_transferred_keeps_the_new_mark_generation() {
         let mut state = state_with_previous_generation();
@@ -1177,8 +1248,9 @@ mod tests {
         assert_eq!(saved_paths(&state), vec![mk_item("b.txt").path]);
     }
 
-    /// 控えを残すのは「始まって何かを運んだ」OLE ドラッグだけ（#2463）。**落ちる条件**:
-    /// 始まっただけで残す（Esc・ドロップ先なしでも上書きされる）、運んだのに取り消す。
+    /// Only an OLE drag that "started and carried something" keeps the note (#2463). **Fails
+    /// when**: it is kept merely because it started (it would be overwritten even on Esc or with no
+    /// drop target), or it is discarded despite having carried something.
     #[test]
     fn only_a_transferring_ole_drag_keeps_the_mark_capture() {
         assert!(ExternalDragOutcome::Started { transferred: true }.keeps_mark_capture());
@@ -1186,7 +1258,7 @@ mod tests {
         assert!(!ExternalDragOutcome::NotStarted.keeps_mark_capture());
     }
 
-    /// 一覧のファイル行（`is_dir=false`）。
+    /// A file row of the list (`is_dir=false`).
     fn file_row() -> ItemRoles {
         ItemRoles {
             name: "a.txt".to_string(),
@@ -1194,7 +1266,7 @@ mod tests {
         }
     }
 
-    /// 一覧のフォルダー行。
+    /// A folder row of the list.
     fn dir_row() -> ItemRoles {
         ItemRoles {
             name: "sub".to_string(),
@@ -1203,7 +1275,7 @@ mod tests {
         }
     }
 
-    /// 一覧の `..`（親ディレクトリ）行。`FileType::ParentDir` も `is_dir` は真。
+    /// The `..` (parent directory) row of the list. `FileType::ParentDir` also has `is_dir` true.
     fn parent_row() -> ItemRoles {
         ItemRoles {
             name: "..".to_string(),
@@ -1212,7 +1284,7 @@ mod tests {
         }
     }
 
-    /// ツリーの折り畳み中ノード（展開可能）。
+    /// A collapsed node of the tree (expandable).
     fn collapsed_node() -> ItemRoles {
         ItemRoles {
             name: "node".to_string(),
@@ -1223,7 +1295,7 @@ mod tests {
         }
     }
 
-    /// ツリーの展開済みノード。
+    /// An expanded node of the tree.
     fn expanded_node() -> ItemRoles {
         ItemRoles {
             expanded: true,
@@ -1231,7 +1303,7 @@ mod tests {
         }
     }
 
-    /// ツリーの葉ノード（展開できない）。
+    /// A leaf node of the tree (cannot be expanded).
     fn leaf_node() -> ItemRoles {
         ItemRoles {
             expandable: false,
@@ -1239,47 +1311,48 @@ mod tests {
         }
     }
 
-    /// モード × 行種別の全組み合わせ。ツリーは折り畳みノードだけを展開し、List/Grid は
-    /// フォルダー行（`..` 含む）だけを遷移対象にする。
+    /// Every combination of mode × row kind. The tree expands only collapsed nodes, and List/Grid
+    /// make only folder rows (including `..`) navigation targets.
     #[test]
     fn spring_target_for_covers_mode_and_row_kind() {
         let cases: &[(ViewMode, ItemRoles, Option<SpringTarget>, &str)] = &[
-            // ツリー: 折り畳みノードのみ展開する。
+            // Tree: only a collapsed node is expanded.
             (
                 ViewMode::Tree,
                 collapsed_node(),
                 Some(SpringTarget::TreeExpand(3)),
-                "ツリーの折り畳みノード",
+                "collapsed node of the tree",
             ),
             (
                 ViewMode::Tree,
                 expanded_node(),
                 None,
-                "ツリーの展開済みノード",
+                "expanded node of the tree",
             ),
-            (ViewMode::Tree, leaf_node(), None, "ツリーの葉ノード"),
-            // List: フォルダー行と `..` が遷移対象、ファイル行は対象外。
+            (ViewMode::Tree, leaf_node(), None, "leaf node of the tree"),
+            // List: folder rows and `..` are navigation targets, file rows are out of scope.
             (
                 ViewMode::List,
                 dir_row(),
                 Some(SpringTarget::ListNavigate(3)),
-                "List のフォルダー行",
+                "folder row of List",
             ),
             (
                 ViewMode::List,
                 parent_row(),
                 Some(SpringTarget::ListNavigate(3)),
-                "List の `..`（戻る手段なので対象に含める）",
+                "`..` of List (included as a way back)",
             ),
-            (ViewMode::List, file_row(), None, "List のファイル行"),
-            // Grid も List と同じ規則（同じコンテンツを別幾何で見せているだけ）。
+            (ViewMode::List, file_row(), None, "file row of List"),
+            // Grid follows the same rule as List (it only shows the same content with a different
+            // geometry).
             (
                 ViewMode::Grid,
                 dir_row(),
                 Some(SpringTarget::ListNavigate(3)),
-                "Grid のフォルダー行",
+                "folder row of Grid",
             ),
-            (ViewMode::Grid, file_row(), None, "Grid のファイル行"),
+            (ViewMode::Grid, file_row(), None, "file row of Grid"),
         ];
         for (mode, roles, expected, label) in cases {
             assert_eq!(
@@ -1290,8 +1363,8 @@ mod tests {
         }
     }
 
-    /// ツリーの折り畳みノードは `is_dir` でもあるが、モードで対象が排他に決まる
-    /// （ツリーが遷移を、List が展開を起こすことはない）。
+    /// A collapsed node of the tree is also `is_dir`, but the target is decided exclusively by the
+    /// mode (the tree never causes a navigation, and List never causes an expansion).
     #[test]
     fn spring_target_for_never_crosses_modes() {
         let node = collapsed_node();
@@ -1299,12 +1372,13 @@ mod tests {
             spring_target_for(ViewMode::Tree, true, 0, &node),
             Some(SpringTarget::TreeExpand(0))
         );
-        // 同じロールでも List なら遷移側になる。
+        // The same roles become the navigation side in List.
         assert_eq!(
             spring_target_for(ViewMode::List, true, 0, &node),
             Some(SpringTarget::ListNavigate(0))
         );
-        // 逆に、展開済み（＝ツリーでは対象外）でもフォルダー行なら List では遷移対象。
+        // Conversely, even if expanded (= out of scope in the tree), a folder row is a navigation
+        // target in List.
         assert_eq!(
             spring_target_for(ViewMode::Tree, true, 0, &expanded_node()),
             None
@@ -1315,8 +1389,10 @@ mod tests {
         );
     }
 
-    /// `armed=false`（ドロップ不可の位置、またはスプリング遷移直後で再武装前）ではどの行でも
-    /// 発火しない。これが無いと、遷移が非同期なぶん**遷移前の古い一覧**の上で連続発火する。
+    /// With `armed=false` (a position where a drop is impossible, or right after a spring
+    /// navigation and before re-arming) nothing fires on any row. Without this, since the
+    /// navigation is asynchronous it would fire repeatedly over **the stale list from before the
+    /// navigation**.
     #[test]
     fn spring_target_for_is_silent_while_disarmed() {
         for roles in [
@@ -1337,7 +1413,7 @@ mod tests {
         }
     }
 
-    /// 対象は表示インデックスをそのまま持ち回る（タイマー発火時の再確認に使う）。
+    /// The target carries the display index as it is (used for the re-check when the timer fires).
     #[test]
     fn spring_target_for_carries_display_index() {
         assert_eq!(
