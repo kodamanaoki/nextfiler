@@ -776,9 +776,9 @@ impl PreviewController {
         }
     }
 
-    /// フォルダー情報の見出し・アイコンの取得元・行。見出しはサブフォルダーと現在フォルダーの
-    /// 両方を末尾の 1 か所で `safe_title` に通す（#1987, #2919）。分岐ごとに掛けると、
-    /// 片方の分岐だけ偽装名がそのまま出る。
+    /// The heading, icon source and lines of the folder information. The heading of both the
+    /// subfolder and the current folder passes through `safe_title` once, at the end (#1987,
+    /// #2919). Applying it per branch let one branch show a disguised name as is.
     fn folder_info(
         state: &WindowState,
         pane_index: usize,
@@ -2321,8 +2321,8 @@ mod tests {
         assert_eq!(details.title, "photo<U+202E>gnp.exe");
     }
 
-    /// #2919: カーソル下のサブフォルダーの見出しでも双方向制御文字を開く。生の名前のまま
-    /// 渡すと、`photo<U+202E>gnp` が偽装された見た目のまま描かれる。
+    /// #2919: the heading of a subfolder under the cursor opens bidirectional control characters
+    /// too. Passing the raw name draws `photo<U+202E>gnp` with its disguised look.
     #[test]
     fn the_subfolder_heading_opens_bidi_controls() {
         let mut state = create_test_state();
@@ -2330,7 +2330,7 @@ mod tests {
             PreviewController::folder_info(&state, 0, Some(dir_item("photo\u{202E}gnp")));
         assert_eq!(title, "photo<U+202E>gnp");
 
-        // 表示側も同じ見出しを使うこと。`show_folder_info` が名前を組み直すと漏れる。
+        // The display uses the same heading; it leaks if `show_folder_info` rebuilds the name.
         PreviewController::show_folder_info(&mut state, 0, Some(dir_item("photo\u{202E}gnp")));
         assert_eq!(
             state.ui.layout_state.preview_window_title,
