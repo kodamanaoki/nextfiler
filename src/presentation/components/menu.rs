@@ -455,7 +455,7 @@ define_menu_ids! {
     /// Opens the list of keyboard shortcuts (cheat sheet) (#906, `F1`). The list is assembled from
     /// the binding table [`BINDINGS`](crate::presentation::keyboard::binding::BINDINGS) and the
     /// `category` of [`command_registry`](crate::presentation::command_registry), so there is no
-    /// need to follow a change of key assignment by hand.
+    /// need to follow a change of key bindings by hand.
     IDM_HELP_SHORTCUTS;
 
     // Context Menu Specific IDs
@@ -469,7 +469,7 @@ define_menu_ids! {
     // to get there was the Recycle Bin node of the tree, so it could not be reached once the tree
     // was hidden. The following 3 also let "open → restore / empty" through the menu and the
     // command palette.
-    /// Opens the Recycle Bin in the active pane. Has no default key assignment (#1381).
+    /// Opens the Recycle Bin in the active pane. Has no default key binding (#1381).
     IDM_GO_RECYCLE_BIN;
     /// Opens the set-aside folder of the Virtual Trash (#1434) in the active pane. Has no key
     /// assignment.
@@ -517,12 +517,12 @@ define_menu_ids! {
     /// assignment.
     IDM_FILE_SPLIT;
     /// Joins the original file from the first of the selected numbered parts (`.001`) (#868). Has
-    /// no default key assignment.
+    /// no default key binding.
     IDM_FILE_JOIN;
     /// `T`: Updates the timestamps of the selected items.
     IDM_FILE_TIMESTAMP;
     /// Removes the `Zone.Identifier` (Mark of the Web) of the selected items in bulk (#1373). Has
-    /// no default key assignment. Folders are processed recursively beneath them.
+    /// no default key binding. Folders are processed recursively beneath them.
     IDM_FILE_UNBLOCK;
     /// `^` (CARET): Toggles the current folder in Pinned (#657). Pairs with `Q`=bookmark. A
     /// different action from [`IDM_TOGGLE_PINNED_ITEM`] for the item selected in the list (the
@@ -760,7 +760,7 @@ define_menu_ids! {
     /// (#863).
     IDM_COPY_NAME;
     /// Copies the path of the folder the selected items belong to to the clipboard as text (#863).
-    /// Has no default key assignment; it is run from the context menu / menu bar / command
+    /// Has no default key binding; it is run from the context menu / menu bar / command
     /// palette.
     IDM_COPY_PARENT_PATH;
 
@@ -882,7 +882,7 @@ define_menu_ids! {
     IDM_TOOLS_FIND_EMPTY_FOLDERS;
 
     /// Goes back one in the navigation history (#900). Called from the mouse back button
-    /// (`XBUTTON1`) and the command palette. Has no default key assignment (because `Chord` has no
+    /// (`XBUTTON1`) and the command palette. Has no default key binding (because `Chord` has no
     /// `Alt` modifier; #1037).
     IDM_NAV_BACK;
     /// Goes forward one in the navigation history (#900). Called from the mouse forward button
@@ -1824,13 +1824,13 @@ const MENUBAR: &[MenuSection] = &[
             MenuNode::Item(IDM_MAP_NETWORK_DRIVE),
             MenuNode::Item(IDM_DISCONNECT_NETWORK_DRIVE),
             MenuNode::Separator,
-            // Split and join (#868). They have no default key assignment, so this is the only
+            // Split and join (#868). They have no default key binding, so this is the only
             // permanent entry point (the others are arbitrary assignment in the command palette and
             // `[keybindings]`). The less frequent an operation, the less the keys are remembered,
             // so it is put where it can be found from the menu.
             MenuNode::Item(IDM_FILE_SPLIT),
             MenuNode::Item(IDM_FILE_JOIN),
-            // Unblock (#1373). Like split and join it has no default key assignment, so the menu is
+            // Unblock (#1373). Like split and join it has no default key binding, so the menu is
             // the only permanent entry point (the others are the palette and `[keybindings]`).
             MenuNode::Item(IDM_FILE_UNBLOCK),
             MenuNode::Separator,

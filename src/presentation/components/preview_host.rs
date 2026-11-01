@@ -212,7 +212,7 @@ pub enum PreviewFocus {
 ///
 /// "Did not land" is split into two because the caller (`PreviewController::copy_text`) shows a
 /// different message for each cause. The command is `enabled: always`, so it also arrives from the
-/// command palette while an image or a PDF is shown — and being told "Select the text" there is
+/// command palette while an image or a PDF is shown — and being asked to select text there is
 /// no use, since there is no text to select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyTextOutcome {

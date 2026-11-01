@@ -218,7 +218,7 @@ impl Pane {
     /// (#1992).
     ///
     /// **It does not move the selection of the tab bar (`TCM_SETCURSEL`).** Some callers have no
-    /// band (the pane construction at startup), and some have already aligned the band for
+    /// tab bar (the pane construction at startup), and some have already aligned the tab bar for
     /// another reason.
     ///
     /// An out-of-range index is ignored (the history does not move either). Passing the same
@@ -269,9 +269,9 @@ impl Pane {
     /// - The landing after a tab is closed,
     ///   [`CloseTabFocus::Recent`](crate::domain::config::CloseTabFocus::Recent) (#1992). Two
     ///   routes pass this sequence to `tab_ops::next_active_after_close`:
-    ///   `PaneLifecycleController::close_tab`, which closes one tab by a click on the band, and
+    ///   `PaneLifecycleController::close_tab`, which closes one tab by a click on the tab bar, and
     ///   `tab_ops::close_tabs`, where all the other routes (the command / key, the bulk close of
-    ///   the band menu, the automatic close of #1991) merge.
+    ///   the tab bar's context menu, the automatic close of #1991) merge.
     /// - The "last active order" of the tab list popup (`window_state::tab_list`, #1392).
     pub fn activation_history_recent_first(&self) -> impl Iterator<Item = ViewId> + '_ {
         self.activation_history.iter().rev().copied()
@@ -507,7 +507,7 @@ impl Pane {
             return;
         }
         // Build the headings first (`tab_caption` borrows `&self`, so do it before borrowing the
-        // band mutably).
+        // tab bar mutably).
         let rows: Vec<_> = self
             .tabs
             .iter()
@@ -524,10 +524,10 @@ impl Pane {
         if let Some(tc) = self.tab_control.as_mut() {
             for (i, (icon, caption, color, locked)) in rows.into_iter().enumerate() {
                 tc.insert_tab(i, &caption, Some(icon));
-                // `insert_tab` always inserts unlocked. On the startup route that attaches the
-                // band later (`main_window_initializer` / switching to 2 panes), this is the only
-                // place that can pass the restored lock (#1395). For the same reason, the
-                // coloring (#1437) also reaches the band only here.
+                // `insert_tab` always inserts unlocked. On the startup route that attaches the tab
+                // bar later (`main_window_initializer` / switching to 2 panes), this is the only
+                // place that can pass the restored lock (#1395). For the same reason, the coloring
+                // (#1437) also reaches the tab bar only here.
                 tc.set_tab_locked(i, locked);
                 tc.set_tab_color(i, color);
             }
@@ -535,7 +535,7 @@ impl Pane {
         }
     }
 
-    /// The name to show in the tab band (#1437). Returns the custom name (`TabDecorationManager`)
+    /// The name to show in the tab bar (#1437). Returns the custom name (`TabDecorationManager`)
     /// if there is one (after neutralizing suspicious control characters), otherwise the folder
     /// name.
     pub fn tab_caption(&self, tab: &Tab) -> String {
@@ -565,7 +565,7 @@ impl Pane {
     ///
     /// Only when `text_changed` is true is the caption string rewritten (there is no need to
     /// build [`tab_caption`](Self::tab_caption) and call `set_item_text` every time for a
-    /// color-only change). Tabs with a different key are not touched — if the band heading were
+    /// color-only change). Tabs with a different key are not touched — if the tab bar heading were
     /// rebuilt in a way equivalent to [`get_display_name`] (an FS query), the UI would freeze on
     /// an unrelated tab that has an unreachable NAS open (the same reason as the doc of
     /// [`relabel_tab_for_locale`](Self::relabel_tab_for_locale)).
@@ -608,7 +608,7 @@ impl Pane {
         }
     }
 
-    /// Reflects the lock display (#1395) of each tab to the band.
+    /// Reflects the lock display (#1395) of each tab to the tab bar.
     ///
     /// The source is `locked` of
     /// [`Tab::attrs`](crate::presentation::windows::window_state::Tab::attrs). For the same
@@ -618,8 +618,8 @@ impl Pane {
     /// value changes, so a no-op call is cheap.
     ///
     /// The caller is the write entry of the lock (`tab_ops::set_tab_locked`). The restore at
-    /// startup creates the tabs while there is no band yet, so [`sync_tabs`](Self::sync_tabs),
-    /// when the band is attached, pushes the attributes in rather than this. A new tab is always
+    /// startup creates the tabs while there is no tab bar yet, so [`sync_tabs`](Self::sync_tabs),
+    /// when the tab bar is attached, pushes the attributes in rather than this. A new tab is always
     /// created unlocked and the initial value on the tab bar side is also unlocked, so the
     /// ordinary `add_tab`/`add_tab_at` agree without calling this.
     pub fn sync_tab_locks(&mut self) {
@@ -713,14 +713,14 @@ impl Pane {
     ///
     /// **Every route that creates a tab merges here** (both [`add_tab`](Self::add_tab) and
     /// [`add_tab_positioned`](Self::add_tab_positioned) delegate here). This is to keep the
-    /// reflection to the band and the following of the number in one place; if written
+    /// reflection to the tab bar and the following of the number in one place; if written
     /// separately, one of them would drop the shift of
     /// [`active_tab_index`](Self::active_tab_index).
     ///
     /// The active tab **follows by positional relationship, not by index** — if the insertion is
     /// before the displayed tab, its number shifts back by 1. If this is skipped, the displayed
     /// list stays as it is while a different tab is drawn as selected (the same form as
-    /// [`move_tab`](Self::move_tab)). The selection of the band (`selected_index`) is shifted by
+    /// [`move_tab`](Self::move_tab)). The selection of the tab bar (`selected_index`) is shifted by
     /// `TabControlOperation::insert_tab` by the same rule, so `set_current_sel` is not called from
     /// here.
     pub fn add_tab_at(&mut self, path: VirtualPath, index: usize) -> usize {
@@ -765,12 +765,12 @@ impl Pane {
     /// (`NavigationController::open_path_in_new_tab`) and the background tab
     /// (`tab_ops::open_path_in_background_tab`).
     ///
-    /// `anchor` is the base regarded as "opened from that tab" ("next" means its right neighbor).
-    /// Most routes pass the active tab, but **duplicating a tab (#1993) passes the tab that was
-    /// clicked** — the right-click menu can be pressed on an inactive tab, so with the active tab
-    /// as the base the duplicate would sprout away from where it was clicked. The insertion
-    /// destination is aligned with the convention of #1993, which takes the location, history and
-    /// display state from the clicked tab.
+    /// `anchor` is the base regarded as **"opened from that tab"** ("next" means its right
+    /// neighbor). Most routes pass the active tab, but **duplicating a tab (#1993) passes the tab
+    /// that was clicked** — the right-click menu can be pressed on an inactive tab, so with the
+    /// active tab as the base the duplicate would sprout away from where it was clicked. The
+    /// insertion destination is aligned with the convention of #1993, which takes the location,
+    /// history and display state from the clicked tab.
     ///
     /// **The chain ([`adjacent_insert_index`]) is not split by entry point.** A time inserted with
     /// `Adjacent` always updates "the tab last opened from `anchor`" — if any route only reads the
@@ -984,7 +984,7 @@ mod tests {
         );
     }
 
-    /// A tab with a custom name (#1437) writes that name to the band instead of the folder name.
+    /// A tab with a custom name (#1437) writes that name to the tab bar instead of the folder name.
     #[test]
     fn caption_prefers_decoration_label() {
         let pane = create_dummy_pane();
@@ -997,7 +997,7 @@ mod tests {
     }
 
     /// `sync_tabs` pushes `set_tab_color` with the color into a colored tab (#1437).
-    /// At startup the band is attached later, so the color reaches it only here (the same
+    /// At startup the tab bar is attached later, so the color reaches it only here (the same
     /// pattern as #1395).
     #[test]
     fn sync_tabs_pushes_decoration_color() {
@@ -1663,9 +1663,9 @@ mod tests {
         assert_eq!(*bar.selected.lock().unwrap(), 2);
     }
 
-    /// The restore at startup (#1395) puts the lock on the tab before the band is attached. If
-    /// `sync_tabs`, when the band is attached later, does not deliver that lock to the band, no
-    /// padlock appears and the × looks pressable, yet pressing it is rejected with "This tab is
+    /// The restore at startup (#1395) puts the lock on the tab before the tab bar is attached. If
+    /// `sync_tabs`, when the tab bar is attached later, does not deliver that lock to the tab bar,
+    /// no padlock appears and the × looks pressable, yet pressing it is rejected with "This tab is
     /// locked and can't be closed." (because `insert_tab` always inserts unlocked).
     #[test]
     fn sync_tabs_pushes_restored_locks_to_the_bar() {
@@ -1682,7 +1682,7 @@ mod tests {
     }
 
     /// The lock mark (#1395) does not move to another tab on a reorder. It checks that both
-    /// `Tab::attrs` (the model side) and `TabItem.locked` (the band side, observed through the
+    /// `Tab::attrs` (the model side) and `TabItem.locked` (the tab bar side, observed through the
     /// mock) stay attached to the same tab after the move.
     #[test]
     fn move_tab_carries_locked_flag() {
@@ -1896,8 +1896,8 @@ mod tests {
         names.iter().map(|n| vpath(n)).collect()
     }
 
-    /// A pane that has tabs (`C:\` plus `D:\1`..) and shows `active`. The band (a mock) is
-    /// connected too, so that a drift between the model and the band is noticed.
+    /// A pane that has `n` tabs (`C:\` plus `D:\1`..) and shows `active`. The tab bar (a mock) is
+    /// connected too, so that a drift between the model and the tab bar is noticed.
     fn pane_with_tabs(extra: usize, active: usize) -> (Pane, Arc<Mutex<usize>>) {
         let mut pane = create_dummy_pane();
         let mock_tc = Box::new(MockTabControl::new());
@@ -2111,7 +2111,7 @@ mod tests {
     /// before the active one". If the following condition of [`Pane::add_tab_at`] regresses from
     /// `<=` to `<`, `active_tab_index` points to **the new tab itself**, the list that the caller
     /// (`open_path_in_new_tab`) grabs in order to hide it becomes the empty new tab, and the old
-    /// list stays visible. Only the band shifts correctly, so the model and the band disagree
+    /// list stays visible. Only the tab bar shifts correctly, so the model and the tab bar disagree
     /// (self-review medium).
     #[test]
     fn inserting_exactly_at_the_active_index_shifts_it() {
