@@ -1,12 +1,13 @@
-//! ペイン制御の共有基盤（#889）。
+//! The shared foundation of pane control (#889).
 //!
-//! かつてこのファイルはナビ・列挙・表示・監視・バー更新など複数の関心軸を単一の
-//! `PaneController` に同居させていたが、関心軸ごとに別コントローラーへ分割した:
+//! This file used to house several concerns — navigation, listing, display, watching, bar
+//! updates, and so on — in the single `PaneController`, but it has been split into one controller
+//! per concern:
 //! [`NavigationController`] / [`DirectoryListingController`] / [`RolesController`] /
 //! [`DirWatcherController`] / [`StatusUiController`] / [`ViewSettingsController`] /
-//! [`PaneLifecycleController`]。
+//! [`PaneLifecycleController`].
 //!
-//! ここに残るのは、それらが共有する借用ヘルパ [`PaneController::with_pane_mut`] のみ。
+//! All that remains here is the borrow helper [`PaneController::with_pane_mut`] that they share.
 //!
 //! [`NavigationController`]: super::NavigationController
 //! [`DirectoryListingController`]: super::DirectoryListingController
@@ -23,8 +24,9 @@ use crate::presentation::components::pane::Pane;
 pub struct PaneController;
 
 impl PaneController {
-    /// 指定ペインを可変借用してクロージャ `f` を適用する共有ヘルパ。存在しないペイン index は
-    /// `AppError::PathNotFound` にする。分割後の各コントローラー（ナビゲーション等）が共有する基盤。
+    /// A shared helper that mutably borrows the given pane and applies the closure `f`. A pane
+    /// index that does not exist becomes `AppError::PathNotFound`. It is the foundation shared by
+    /// the controllers after the split (navigation and others).
     pub(crate) fn with_pane_mut<T, F>(
         state: &mut WindowState,
         pane_index: usize,

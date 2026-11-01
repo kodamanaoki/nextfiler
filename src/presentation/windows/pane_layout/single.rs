@@ -34,9 +34,10 @@ impl PaneLayoutStrategy for SinglePaneLayout {
                     .unwrap_or(*hdwp);
                 }
             }
-            // ホームビュー（#681）は一覧ビューと**同じ矩形**へ置く。どちらを見せるかは
-            // `HomeController` が可視で切り替えるので、位置は常に両方へ与えておく
-            // （非表示のときに位置を放置すると、表示へ切り替えた瞬間に古い矩形で出る）。
+            // The home view (#681) is placed in the **same rectangle** as the item list view.
+            // `HomeController` switches which one is shown by toggling visibility, so the
+            // position is always given to both (if the position were left alone while hidden,
+            // it would appear at a stale rectangle the moment it is switched to visible).
             let content_rect = (
                 content_x,
                 list_y + tab_height,

@@ -11,19 +11,22 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_SE
 pub struct LayoutController;
 
 impl LayoutController {
-    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）の変更を、**タイマーを張り直す必要が
-    /// あるコントロール**へ配る（#679）。`WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` と、
-    /// アプリ設定 `[theme] animations`（#1421）が変わったときの
-    /// [`apply_theme_all`](Self::apply_theme_all) から呼ぶ。
+    /// Distributes a change of the animation setting (`SPI_GETCLIENTAREAANIMATION`) to the
+    /// **controls that need to re-arm their timers** (#679). Called on
+    /// `WM_SETTINGCHANGE(SPI_SETCLIENTAREAANIMATION)` and from
+    /// [`apply_theme_all`](Self::apply_theme_all) when the app setting `[theme] animations`
+    /// (#1421) changes.
     ///
-    /// システム設定の経路をテーマとは別にしてあるのは、アニメーション可否が配色にもフォントにも
-    /// DPI にも関係せず、こちらのために全コントロールの再構築を走らせる理由が無いため
-    /// （アプリ設定のほうは設定ダイアログ由来なのでテーマ再適用と同時に起きる）。
+    /// The system-setting route is kept separate from the theme because whether animation is
+    /// allowed has nothing to do with colors, fonts or DPI, so there is no reason to rebuild every
+    /// control for it (the app setting comes from the settings dialog, so it happens together with
+    /// the theme re-apply).
     ///
-    /// 購読者はタブバーのスピナーだけ。スピナーは「読み込み中はずっと回り続ける」ので、設定が
-    /// 切り替わった時点でタイマーを止め／再開しないと次の読み込みまで反映されない。hover の
-    /// フェード（#682）は [`motion::animations_enabled`](crate::presentation::motion::animations_enabled)
-    /// を直接見ており、次に hover した時点で新しい値で動くため配る必要が無い。
+    /// The only subscriber is the tab bar's spinner. The spinner "keeps spinning the whole time
+    /// while loading", so unless the timer is stopped / resumed at the moment the setting switches,
+    /// the change is not reflected until the next load. The hover fade (#682) looks at
+    /// [`motion::animations_enabled`](crate::presentation::motion::animations_enabled) directly
+    /// and runs with the new value from the next hover, so it does not need to be notified.
     pub fn refresh_animation_setting(state: &mut WindowState) {
         for pane in state.ui.pane_manager.panes.iter_mut() {
             if let Some(tc) = &mut pane.tab_control {
@@ -32,11 +35,13 @@ impl LayoutController {
         }
     }
 
-    /// セクション見出しの一覧（`cloud://` / `tag://`）を開いている**全タブ**の行アイコンを
-    /// 焼き直す（#1771）。対象外の一覧を開いているタブは行を 1 つも見ずに戻る。
+    /// Re-bakes the row icons of **all tabs** that have a section-heading list (`cloud://` /
+    /// `tag://`) open (#1771). A tab that has a list outside that scope open returns without
+    /// looking at a single row.
     ///
-    /// アクティブタブだけにしないのは、隠れたタブへ切り替えても**再列挙が走らない**ため。
-    /// そこで当て直さないと、テーマを切り替えてからタブを戻した利用者は古い色のアイコンを見る。
+    /// It is not limited to the active tab because switching to a hidden tab **does not trigger a
+    /// re-listing**. Without re-applying here, a user who switches the theme and then goes back to
+    /// the tab sees icons in the old colors.
     fn refresh_section_listing_icons(state: &mut WindowState) {
         let tags = state.ui.tags.clone();
         for pane in state.ui.pane_manager.panes.iter() {
@@ -46,32 +51,34 @@ impl LayoutController {
         }
     }
 
-    /// メタデータ条件のタグ自動付与ルール（#2578）の走査を、タグの色表を組み直した直後に
-    /// 起こし直す（[`apply_theme_all`](Self::apply_theme_all) から呼ぶ）。
+    /// Restarts the scan for the metadata-condition tag auto-assignment rules (#2578) right after
+    /// the tag color table is rebuilt (called from [`apply_theme_all`](Self::apply_theme_all)).
     ///
-    /// タグ機能が有効かの印（色表の `enabled`）は既定が偽で、**起動時は `apply_theme_all` が
-    /// 初めて真にする**。起動時に復元したタブの列挙はそれより先に完了しており、そこでの
-    /// `ensure_metadata_scan` はタグの需要を見ないまま終わっている（設定でタグを有効に戻した
-    /// ときも同じ）。ルールが無ければ回さない。
+    /// The mark for whether the tag feature is enabled (`enabled` of the color table) defaults to
+    /// false, and **at startup `apply_theme_all` is what first makes it true**. The listing of the
+    /// tabs restored at startup completes before that, so the `ensure_metadata_scan` there finishes
+    /// without having seen any demand for tags (the same happens when tags are re-enabled in the
+    /// settings). It is not run when there are no rules.
     pub(crate) fn ensure_tag_rule_scans(state: &mut WindowState) {
         if state.ui.tags.has_metadata_rules() {
             super::TagController::ensure_rule_metadata_scans(state);
         }
     }
 
-    /// 全コントロールに現在のテーマとフォントを適用する
+    /// Applies the current theme and fonts to all controls
     pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
-        // システムのダーク/ライトとアクセントカラーを読み直してカラートークンを再構築する。
-        // WM_SETTINGCHANGE "ImmersiveColorSet" 経由で呼ばれるため、アクセント変更が再起動なしに反映される。
+        // Re-read the system dark/light mode and the accent color, and rebuild the color tokens.
+        // It is called via WM_SETTINGCHANGE "ImmersiveColorSet", so an accent change is reflected
+        // without a restart.
         state.ui.theme_state.theme.refresh_colors();
 
-        // アプリ全体のダークモード設定を更新しメニューのテーマをリフレッシュ
+        // Update the app-wide dark mode setting and refresh the menu themes
         {
             use crate::presentation::dark_mode::{self, app_mode};
             use crate::presentation::theme::ThemeMode;
-            // ハイコントラスト中はメニューも OS のハイコントラストテーマに任せる（#905）。
-            // 設定が Dark でも `FORCE_DARK` を入れると、uxtheme が暗色メニューを描いて
-            // システム配色から外れる。
+            // During high contrast, leave the menus to the OS high-contrast theme as well (#905).
+            // Even if the setting is Dark, passing `FORCE_DARK` makes uxtheme draw dark menus,
+            // which departs from the system colors.
             let preferred = if state.ui.theme_state.theme.is_high_contrast() {
                 app_mode::FORCE_LIGHT
             } else {
@@ -85,37 +92,42 @@ impl LayoutController {
             dark_mode::flush_menu_themes();
         }
 
-        // 拡張子別色分け（#865）の色表を、確定したトークンと現在の設定から組み直す。ここへ相乗り
-        // するのは、テーマ変更（`WM_SETTINGCHANGE`）と設定変更（`AppMessage::SettingsChanged`）が
-        // どちらもこの関数を通るため——フックが 1 か所で済み、片方だけ古い色が残る事故が起きない。
-        // 各モデルの装飾器は `Arc` で同じ表を見ているので、モデルの作り直しは不要
-        // （この関数の末尾で走る再描画に新しい色が乗る）。
+        // Rebuild the color table for per-extension coloring (#865) from the settled tokens and
+        // the current settings. It piggybacks here because both a theme change
+        // (`WM_SETTINGCHANGE`) and a settings change (`AppMessage::SettingsChanged`) go through
+        // this function — one hook is enough, and there is no accident where only one side keeps
+        // stale colors. The decorator of each model looks at the same table through an `Arc`, so
+        // the models do not need to be rebuilt (the new colors ride on the redraw that runs at the
+        // end of this function).
         if let Some(repo) = &state.services.config_repository {
             let config = repo.load();
             state
                 .ui
                 .file_colors
                 .refresh(state.ui.theme_state.theme.colors(), &config);
-            // 状態オーバーレイ（#479）の色表も同じ 1 か所で組み直す。設定でバッジを後から
-            // 有効にした場合はここで走査も起こす（次のフォルダー移動を待たずに出す）。
-            // 無効・ハイコントラストなら色表が空になり、`refresh_all_panes` は何もしない。
+            // The color table of the status overlay (#479) is rebuilt in the same single place.
+            // When badges are enabled later in the settings, the scan is also started here (so they
+            // appear without waiting for the next folder move). When disabled or in high contrast,
+            // the color table is empty and `refresh_all_panes` does nothing.
             state
                 .ui
                 .overlay_badges
                 .refresh_colors(state.ui.theme_state.theme.colors(), &config);
             super::OverlayController::refresh_all_panes(state);
-            // ファイルタグ（#1317）の色表も同じ 1 か所で。付与はメモリ上のストアがそのまま持って
-            // いるので、色を組み直すだけで次の再描画に乗る（メタデータ条件のルールの走査は下で）。
+            // The color table of file tags (#1317) is rebuilt in the same single place. The
+            // assignments are held as they are by the in-memory store, so rebuilding the colors is
+            // enough for them to ride on the next redraw (the scan for the metadata-condition
+            // rules is below).
             state
                 .ui
                 .tags
                 .refresh_colors(state.ui.theme_state.theme.colors(), &config);
-            // 非アクティブペインの減光（#1429）も同じ 1 か所で。設定の ON/OFF と
-            // ハイコントラストへの追随がどちらもここを通る。
+            // The dimming of the inactive pane (#1429) is also handled in the same single place.
+            // Both the setting's ON/OFF and the following of high contrast go through here.
             //
-            // **ハイコントラストでは減光しない**（`docs/dev/specs/ui/theme.md` §2.5.1）。
-            // 「見える／見えない」の 2 値で組まれた配色に半透明を重ねると、区別の手掛かりを
-            // 増やすどころかコントラストを削るだけになる。
+            // **It does not dim in high contrast** (`docs/dev/specs/ui/theme.md` §2.5.1). Laying
+            // translucency over a color scheme built from two values, "visible / invisible", does
+            // not add a cue for telling things apart; it only cuts the contrast.
             let dim_alpha = if state.ui.theme_state.theme.is_high_contrast() {
                 0
             } else {
@@ -124,52 +136,60 @@ impl LayoutController {
             state.ui.pane_manager.set_inactive_dim_alpha(dim_alpha);
         }
 
-        // タグ色を焼いたアイコン（#1771）は**焼き直さないと古い色のまま残る**。行の丸
-        // （バッジ）は装飾器が `Arc` 越しに新しい色表を読むので再描画だけで足りるが、ツリーと
-        // 一覧のアイコンは既にイメージリストへ登録済みの iIcon で、色表を組み直しても
-        // 差し替わらない。**焼き直しの契機はここが唯一**——列挙（`apply_section_listing_icons`）と
-        // タグ定義の変更（`TagController::persist_and_refresh`）は自前の経路を持つが、テーマ・
-        // アクセント・ハイコントラスト・設定の変更はどれもこの関数へ集まる。
+        // Icons with tag colors baked in (#1771) **stay in the old colors unless re-baked**. The
+        // row dot (badge) is enough with a redraw alone, because the decorator reads the new color
+        // table through an `Arc`; but the tree and list icons are iIcon values already registered
+        // in the image list, and they are not replaced even when the color table is rebuilt.
+        // **This is the only trigger for re-baking** — listing (`apply_section_listing_icons`) and
+        // a change of the tag definitions (`TagController::persist_and_refresh`) have routes of
+        // their own, but changes of the theme, accent, high contrast and settings all converge on
+        // this function.
         //
-        // 起動時の最初の 1 回でもある。`build_tree_roots` は `WM_CREATE` の中で、色表が組まれる
-        // 前に走る（そこでは素の値札で焼かれている）。
+        // This is also the very first call at startup. `build_tree_roots` runs inside `WM_CREATE`,
+        // before the color table is built (there they are baked as plain tag icons).
         //
-        // 色表を持たない構成（`config_repository` が無いテスト等）でも通す。そのときは色が
-        // 付かないだけで、当て直す先は同じ絵になる。
+        // It is run even in a configuration without a color table (such as tests without a
+        // `config_repository`). Then no color is applied, and the icons are re-applied as the same
+        // picture.
         super::TreeController::refresh_tag_section(state);
         Self::refresh_section_listing_icons(state);
 
         Self::ensure_tag_rule_scans(state);
 
-        // 詳細タブ（#1507）のタグのチップは色を焼き込んで渡している（`build_info_tags`）ので、
-        // 色表を組み直したあとで組み直さないと古い色のまま残る。
+        // The tag chips of the Details tab (#1507) are handed over with the colors baked in
+        // (`build_info_tags`), so they stay in the old colors unless rebuilt after the color table
+        // is rebuilt.
         super::PreviewController::refresh_info(state);
 
-        // アプリ内アニメーションの手動設定（#1421）を `motion` の写しへ流し込む。ここへ相乗り
-        // するのは、起動時・設定 OK・システム設定変更・DPI 変更がすべてこの関数を通るため
-        // （フェードの購読者は値を直接見るので配線は要らない）。**変わったときだけ**タイマーの
-        // 張り直しが要るスピナーへ配る。
+        // Feed the manual in-app animation setting (#1421) into the copy held by `motion`. It
+        // piggybacks here because startup, settings OK, a system setting change and a DPI change
+        // all go through this function (the fade's subscribers look at the value directly, so no
+        // wiring is needed). **Only when it changes**, it is distributed to the spinner, which
+        // needs its timer re-armed.
         if crate::presentation::motion::set_app_animations(
             state.ui.theme_state.theme.animations_allowed(),
         ) {
             Self::refresh_animation_setting(state);
         }
 
-        // ダイアログ群（#903）はメインウィンドウの `Theme` を持たないため、設定モードと
-        // アクセントをここから流し込む。実効モード（System の解決）はダイアログ側が
-        // 表示のたびに読み直すので、ここでは設定値をそのまま渡せばよい。
+        // The dialogs (#903) do not hold the main window's `Theme`, so the settings mode and the
+        // accent are fed in from here. The dialog side re-reads the effective mode (the resolution
+        // of System) every time it is shown, so the setting value can be passed as it is here.
         crate::presentation::dialogs::dialog_theme::publish(
             state.ui.theme_state.theme.mode,
             state.ui.theme_state.theme.colors().accent,
         );
 
-        // メインウィンドウのフレームへダークモードと Mica を適用（DWM）。帯（#822）へ
-        // Mica を透かすため、ヘッダー帯の高さぶんフレームを延長する。延長できたか（＝Mica
-        // 有効か）を保持し、帯クリア・グラス描画の切替に使う。
+        // Apply dark mode and Mica to the main window's frame (DWM). To let Mica show through the
+        // band (#822), the frame is extended by the height of the header band. Whether the
+        // extension succeeded (= whether Mica is enabled) is kept and used to switch the band
+        // clearing and the glass drawing.
         if !window.0.is_null() {
             let header_height = state.header_band_height();
-            // Omnibar 編集系モード中（#833）は帯を延長せず不透明化する（COMBOBOX の退色防止）。
-            // 戻り値は OS の Mica 受理可否そのものを保持し、実効値は `header_mica_effective()` で導く。
+            // While in an Omnibar edit-type mode (#833), the band is made opaque instead of being
+            // extended (to prevent the COMBOBOX from fading). The return value keeps the OS's
+            // acceptance of Mica as it is, and the effective value is derived by
+            // `header_mica_effective()`.
             let editing = state.ui.ui_components.omnibar_mode.uses_edit_control();
             let mica_active = state.ui.theme_state.theme.apply_window_frame_attributes(
                 window,
@@ -178,10 +198,10 @@ impl LayoutController {
             );
             state.ui.layout_state.header_mica_active = mica_active;
 
-            // 親クライアント領域を明示的に無効化する。WM_PAINT の下地は refresh_colors() 後の
-            // トークンを読むが、子コントロールの再描画では子に覆われていない親の隙間が
-            // 再描画対象にならず、次の偶発的な WM_PAINT（リサイズ・被覆解除など）まで
-            // 旧色が残ってしまう。
+            // Explicitly invalidate the parent client area. The WM_PAINT background reads the
+            // tokens after refresh_colors(), but redrawing the child controls does not make the
+            // gaps of the parent that are not covered by children a redraw target, so the old
+            // colors remain until the next incidental WM_PAINT (resize, uncovering, and so on).
             unsafe {
                 let _ = InvalidateRect(Some(window), None, true);
             }
@@ -194,7 +214,7 @@ impl LayoutController {
         }
         state.ui.theme_state.h_font = state.ui.theme_state.theme.create_font().ok();
 
-        // UIフォントの更新 (システムメニューフォント)
+        // Update the UI font (system menu font)
         if let Some(old_ui_font) = state.ui.theme_state.ui_font {
             unsafe {
                 let _ = DeleteObject(old_ui_font.into());
@@ -202,7 +222,7 @@ impl LayoutController {
         }
         state.ui.theme_state.ui_font = state.ui.theme_state.theme.create_system_menu_font().ok();
 
-        // Caption フォント（ステータスバー等の補助情報用）の更新
+        // Update the Caption font (for auxiliary information such as the status bar)
         if let Some(old_caption_font) = state.ui.theme_state.caption_font {
             unsafe {
                 let _ = DeleteObject(old_caption_font.into());
@@ -220,10 +240,11 @@ impl LayoutController {
         let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let caption_font = state.ui.theme_state.caption_font.unwrap_or_default();
 
-        // アクティブタブの一覧で DPI が変わったか（#883）。テーマ再適用は配色変更でも呼ばれるので、
-        // ロールの再投入は DPI が実際に動いたときだけに絞る（毎回やると accent 変更のたびに
-        // 可視範囲のサムネイルを取り消して再生成することになる）。判定は `apply_theme` が
-        // `state.dpi` を書き換える前に採る。
+        // Whether the DPI changed in the active tab's list (#883). The theme re-apply is also
+        // called on a color scheme change, so re-seeding the roles is limited to when the DPI
+        // actually moved (doing it every time would cancel and regenerate the thumbnails of the
+        // visible range at every accent change). The judgment is taken before `apply_theme`
+        // rewrites `state.dpi`.
         let dpi_before: Vec<Option<u32>> = state
             .ui
             .pane_manager
@@ -239,8 +260,8 @@ impl LayoutController {
                     lv.apply_theme(&state.ui.theme_state.theme, h_font);
                 }
             }
-            // ホームビュー（#681）は配色・DPI・フォント・カード寸法をまとめて取り直す
-            // （寸法が変わるので折り返しも計算し直される）。
+            // The home view (#681) re-acquires the colors, DPI, fonts and card dimensions together
+            // (the dimensions change, so the wrapping is also recalculated).
             if let Some(hv) = &pane.home_view {
                 hv.apply_theme(&state.ui.theme_state.theme);
             }
@@ -250,10 +271,11 @@ impl LayoutController {
             }
         }
 
-        // DPI が変わったペインは、新しい実ピクセルでサムネイルを取り直す（#883）。`apply_theme` が
-        // 旧 DPI のビットマップを破棄済みなので、ここで再 seed しないとプレースホルダーのまま残る。
-        // `seed_role_items_for_pane` は `set_items` 経由で resolved/in-flight ごと作り直すため、
-        // 新しい `RoleItem.thumb_size` で全件投入し直される。
+        // A pane whose DPI changed re-acquires its thumbnails at the new real pixels (#883).
+        // `apply_theme` has already discarded the bitmaps of the old DPI, so unless they are
+        // re-seeded here they remain placeholders. `seed_role_items_for_pane` rebuilds everything,
+        // resolved / in-flight included, via `set_items`, so all items are seeded again with the
+        // new `RoleItem.thumb_size`.
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let after = state.ui.pane_manager.panes[pane_index]
                 .active_tab()
@@ -271,7 +293,7 @@ impl LayoutController {
             tv.apply_theme(&state.ui.theme_state.theme, h_font);
         }
 
-        // StatusBar（補助情報なのでタイプランプの Caption を用いる）
+        // StatusBar (it is auxiliary information, so the type ramp's Caption is used)
         if let Some(sb) = &state.ui.ui_components.status_bar {
             let hwnd = sb.get_handle();
             state.ui.theme_state.theme.apply_dark_mode_to_window(hwnd);
@@ -288,31 +310,37 @@ impl LayoutController {
         // Address Bar
         let is_dark = state.ui.theme_state.theme.get_current_mode()
             == crate::presentation::theme::ThemeMode::Dark;
-        // 編集時の地はパンくずの島（#2609）と同じ導出から取る。2 か所で別々に選ぶと、片方だけ
-        // 直したときに編集モードへの切り替えで面の色が跳ぶ。HC はシステム既定の描画に任せる。
+        // The ground while editing is taken from the same derivation as the breadcrumb island
+        // (#2609). If the two places chose it separately, fixing only one of them would make the
+        // surface color jump on the switch to edit mode. HC is left to the system's default
+        // drawing.
         let crumb = state.ui.theme_state.theme.breadcrumb_colors();
         let ab_field = (!crumb.high_contrast).then_some((crumb.text_color, crumb.field_bg));
         if let Some(ab) = &state.ui.ui_components.address_bar {
             ab.apply_font(ui_font);
-            // COMBOBOX をテーマへ追随させる（#833）。非クライアントは DarkMode_CFD、
-            // EDIT／ドロップダウンのクライアント背景・文字色はサブクラスの WM_CTLCOLOR* で与える。
+            // Make the COMBOBOX follow the theme (#833). The non-client area uses DarkMode_CFD, and
+            // the client background and text color of the EDIT / dropdown are supplied by the
+            // subclass's WM_CTLCOLOR*.
             ab.apply_field_theme(is_dark, ab_field);
         }
 
-        // ヘッダー帯の Mica 実効可否（#822 / #833）。OS 受理可否は上で確定済みだが、Omnibar
-        // 編集中は帯を不透明化するため実効値（編集中は false）を子へ配る。
+        // Whether Mica is effective on the header band (#822 / #833). The OS's acceptance was
+        // settled above, but the band is made opaque while the Omnibar is being edited, so the
+        // effective value (false while editing) is distributed to the children.
         let mica_active = state.header_mica_effective();
 
-        // Breadcrumb Bar（#676）
-        // 自前描画なので配色もここで渡す。ライト/ダーク切替（WM_SETTINGCHANGE）と
-        // DPI 変更（WM_DPICHANGED）の双方がこの経路を通り、再レイアウト＋再描画される。
+        // Breadcrumb Bar (#676)
+        // It is custom-drawn, so the color scheme is also passed from here. Both the light/dark
+        // switch (WM_SETTINGCHANGE) and a DPI change (WM_DPICHANGED) go through this route, and the
+        // bar is re-laid out and redrawn.
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.apply_theme(&state.ui.theme_state.theme, ui_font);
             bc.set_dpi(state.ui.theme_state.theme.dpi);
             bc.set_mica_active(mica_active);
         }
-        // 上の `apply_font`（`WM_SETFONT`）で COMBOBOX の可視部の高さが変わるので、パンくずの
-        // 島をそれに合わせ直す（#2609）。レイアウトを引き直さない呼び出し元もあるため、ここで行う。
+        // The `apply_font` above (`WM_SETFONT`) changes the height of the visible part of the
+        // COMBOBOX, so the breadcrumb island is adjusted to match (#2609). Some callers do not
+        // redo the layout, so it is done here.
         {
             let mut rect = RECT::default();
             unsafe {
@@ -325,9 +353,9 @@ impl LayoutController {
         }
 
         // Command Bar (includes DriveBar)
-        // 帯は自前描画（#677）なので、ダークモードは `SetWindowTheme` ではなくカラートークン
-        // から描き分ける。グリフもここで描き直すため、ライト/ダーク切替（WM_SETTINGCHANGE）と
-        // DPI 変更（WM_DPICHANGED）の双方にこの 1 点で追従する。
+        // The band is custom-drawn (#677), so dark mode is drawn differently by color tokens, not
+        // by `SetWindowTheme`. The glyphs are also redrawn here, so both the light/dark switch
+        // (WM_SETTINGCHANGE) and a DPI change (WM_DPICHANGED) are followed at this one point.
         let bar_colors = state.ui.theme_state.theme.command_bar_colors();
         let drive_colors = state.ui.theme_state.theme.drive_bar_colors();
         let dpi = state.ui.theme_state.theme.dpi;
@@ -338,14 +366,16 @@ impl LayoutController {
             tb.apply_theme(bar_colors, drive_colors, menu_style, dpi, ui_font);
             tb.set_mica_active(mica_active);
         }
-        // フォルダーバー（#1431）。コマンドバーと同じ帯に載るので同じ 1 点で追従する。
+        // The folder bar (#1431). It sits on the same band as the command bar, so it follows at
+        // the same single point.
         if let Some(fb) = &mut state.ui.ui_components.folder_bar {
             fb.apply_theme(&state.ui.theme_state.theme, ui_font, dpi);
             fb.set_mica_active(mica_active);
         }
 
-        // トースト通知（#1108）。自前描画のポップアップなのでここで配色を渡す。表示中の
-        // トーストは作成時の色のまま寿命を終え、次に出るものから新しい配色になる。
+        // Toast notifications (#1108). They are custom-drawn popups, so the color scheme is passed
+        // from here. A toast being shown ends its life in the colors it was created with, and the
+        // new color scheme applies from the next one that appears.
         let toast_colors =
             crate::presentation::components::toast_notification::ToastColors::from_tokens(
                 state.ui.theme_state.theme.colors(),
@@ -354,18 +384,21 @@ impl LayoutController {
             toast.apply_theme(toast_colors);
         }
 
-        // プレビューペインのプレースホルダー（#1109）。自前描画なのでここで配色を渡す。ホストは
-        // 遅延生成されるため、生成時の初期値は `PreviewController::ensure_host` が同じ導出で渡す。
-        // DPI も同じ 1 点で配る（#1126）。ホストは文字サイズだけでなく余白・詳細ストリップ高
-        // （＝内容領域の下端）を DPI から算出するため、追随しないとレイアウトごとずれる。
+        // The placeholder of the preview pane (#1109). It is custom-drawn, so the color scheme is
+        // passed from here. The host is created lazily, so the initial value at creation is passed
+        // by `PreviewController::ensure_host` with the same derivation. The DPI is distributed at
+        // the same single point (#1126). The host computes not only the text size but also the
+        // margins and the details strip height (= the bottom edge of the content area) from the
+        // DPI, so unless it follows, the whole layout drifts.
         let preview_colors =
             crate::presentation::components::preview_host::PreviewColors::from_tokens(
                 state.ui.theme_state.theme.colors(),
                 state.ui.theme_state.theme.is_dark(),
             );
-        // 別窓（#1443）の中なら DPI は別窓のモニターのもの（主窓の `dpi` を配ると、主窓だけを
-        // 別のモニターへ動かしたときに別窓の中の文字が縮む）。別窓のタイトルバーの明暗も
-        // ここで揃える。
+        // Inside the separate window (#1443), the DPI is that of the separate window's monitor
+        // (if the main window's `dpi` were distributed, moving only the main window to another
+        // monitor would shrink the text inside the separate window). The light/dark of the
+        // separate window's title bar is also aligned here.
         let host_dpi = if state.ui.ui_components.preview_window.is_some() {
             super::PreviewController::host_dpi(state, window)
         } else {
@@ -380,16 +413,19 @@ impl LayoutController {
         }
     }
 
-    /// Omnibar 編集モードの出入りで帯の Mica を実効切り替えする（#833）。
+    /// Effectively switches the band's Mica when entering or leaving Omnibar edit mode (#833).
     ///
-    /// OS が Mica 対応でも、編集系モード（Breadcrumb 以外の全モード＝
+    /// Even if the OS supports Mica, in an edit-type mode (every mode other than Breadcrumb, i.e.
+    /// those for which
     /// [`OmnibarMode::uses_edit_control`](crate::presentation::components::omnibar::OmnibarMode::uses_edit_control)
-    /// が真のもの）中はシステム COMBOBOX が延長フレームのグラス上で退色する。そこで編集中は
-    /// フレーム延長を 0 へ畳んで帯を不透明化し、抜けたら帯高さぶんへ戻す。子（パンくず／
-    /// コマンドバーとその上のドライブバー／フォルダーバー）の glass 描画も実効値へ
-    /// 合わせ、親の帯塗りを再描画する。ダーク／バックドロップ属性は変えないため、テーマ変更ほど
-    /// 重くなく、編集の出入りごとに呼べる。非対応 OS（`header_mica_active == false`）では実効値が
-    /// 常に false のため延長 0・不透明のまま変化せず、従来表示を保つ。
+    /// is true) the system COMBOBOX fades on the glass of the extended frame. So while editing,
+    /// the frame extension is reduced to 0 to make the band opaque, and on leaving it is restored
+    /// to the band height. The glass drawing of the children (breadcrumb / command bar and the
+    /// drive bar above it / folder bar) is also aligned to the effective value, and the parent's
+    /// band fill is redrawn. The dark / backdrop attributes are not changed, so it is not as heavy
+    /// as a theme change and can be called on every entry to and exit from editing. On an
+    /// unsupported OS (`header_mica_active == false`) the effective value is always false, so the
+    /// extension stays 0 and opaque without change, keeping the conventional display.
     pub fn apply_header_backdrop(state: &mut WindowState, window: HWND) {
         if window.0.is_null() {
             return;
@@ -403,7 +439,7 @@ impl LayoutController {
             .theme
             .set_header_frame_extension(window, top);
 
-        // 子の glass 描画切替（各 set_mica_active は変化時に自身を再描画する）。
+        // Switch the children's glass drawing (each set_mica_active redraws itself on a change).
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.set_mica_active(effective);
         }
@@ -414,23 +450,25 @@ impl LayoutController {
             fb.set_mica_active(effective);
         }
 
-        // 親クライアント領域（子に覆われない帯の隙間・下地）を塗り直す。子は上で個別に無効化済み。
+        // Repaint the parent client area (the gaps of the band not covered by children, and the
+        // background). The children were invalidated individually above.
         unsafe {
             let _ = InvalidateRect(Some(window), None, true);
         }
     }
 
-    /// `WM_SIZE` の受け側の本体。指定サイズでレイアウトを引き直し、クラウド状態アイコン
-    /// （#1105）をステータスバーの新しい幅へ追随させる。
+    /// The body of the receiving side of `WM_SIZE`. Redoes the layout at the given size and makes
+    /// the cloud status icons (#1105) follow the status bar's new width.
     ///
-    /// **`wnd_proc` の `WM_SIZE` 腕と、レイアウトを能動的に引き直したい呼び出し元が、同じ
-    /// ここを呼ぶ**（#1896）。呼び出し元は既に `&mut WindowState` を持っているので、自窓へ
-    /// `WM_SIZE` を同期送信すると受け側が `GWLP_USERDATA` からもう 1 本の `&mut WindowState`
-    /// を作り、排他参照が重なる。`WM_SIZE` を扱うのは `main_window/layout.rs` の 1 腕だけで
-    /// `DefWindowProc` へも落ちないため、直呼びと送信は等価。
+    /// **The `WM_SIZE` arm of `wnd_proc` and the callers that want to actively redo the layout
+    /// call this same function** (#1896). The caller already holds a `&mut WindowState`, so
+    /// sending `WM_SIZE` synchronously to its own window would make the receiving side create
+    /// another `&mut WindowState` from `GWLP_USERDATA`, and the exclusive references would
+    /// overlap. `WM_SIZE` is handled by only one arm in `main_window/layout.rs` and does not fall
+    /// through to `DefWindowProc` either, so calling directly and sending are equivalent.
     pub fn apply_size(state: &mut WindowState, window: HWND, width: i32, height: i32) {
-        // SAFETY: `MainWindowLayout::layout` は Win32 の配置 API を呼ぶため unsafe。UI スレッド
-        // から呼ばれ、`window` はメインウィンドウ。
+        // SAFETY: `MainWindowLayout::layout` calls Win32 placement APIs, so it is unsafe. It is
+        // called from the UI thread, and `window` is the main window.
         unsafe {
             crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
                 window, state, width, height,
@@ -441,10 +479,11 @@ impl LayoutController {
         }
     }
 
-    /// クライアント領域の実寸で [`Self::apply_size`] を呼ぶ。
+    /// Calls [`Self::apply_size`] with the real size of the client area.
     ///
-    /// サイズ変更を伴わない構成変更（ペイン数・タブ枚数）の後に、`WM_SIZE` を待たずレイアウト
-    /// を引き直したい呼び出し元のための入口（#1896）。
+    /// The entry point for callers that want to redo the layout without waiting for `WM_SIZE`
+    /// after a configuration change that does not involve a size change (the number of panes or
+    /// tabs) (#1896).
     pub fn relayout(state: &mut WindowState, window: HWND) {
         let mut rect = RECT::default();
         unsafe {
@@ -458,13 +497,15 @@ impl LayoutController {
         );
     }
 
-    /// 単一 ⇄ 2 ペイン表示を切り替え（[`IDM_VIEW_SINGLE_PANE`] / [`IDM_VIEW_DUAL_PANE`]）。
-    /// レイアウトを [`Self::relayout`] で引き直し、再描画する。単一化時は（ツリーに
-    /// フォーカスが無ければ）左ペインのリストへフォーカスを戻す。
+    /// Switches between single ⇄ dual pane display ([`IDM_VIEW_SINGLE_PANE`] /
+    /// [`IDM_VIEW_DUAL_PANE`]). Redoes the layout with [`Self::relayout`] and redraws. When
+    /// switching to single, focus is returned to the left pane's list (unless the tree has
+    /// focus).
     ///
-    /// **入口はコマンド 2 つと「もう一方のペインで開く」（#1496）。** かつては `ViewHandler` の
-    /// 私有関数だったが、2 ペイン化を必要とする側が増えたのでここへ出した——`set_dual_mode` を
-    /// 直に呼ぶと、上のレイアウト再計算と再描画が呼び出しごとに書き写される。
+    /// **The entry points are the two commands and "open in the other pane" (#1496).** It used to
+    /// be a private function of `ViewHandler`, but the number of callers that need dual-pane mode
+    /// grew, so it was moved out to here — calling `set_dual_mode` directly would copy the layout
+    /// recalculation and redraw above into every call site.
     ///
     /// [`IDM_VIEW_SINGLE_PANE`]: crate::presentation::components::menu::IDM_VIEW_SINGLE_PANE
     /// [`IDM_VIEW_DUAL_PANE`]: crate::presentation::components::menu::IDM_VIEW_DUAL_PANE
@@ -486,35 +527,40 @@ impl LayoutController {
         }
     }
 
-    /// ツールバー / ステータスバーの表示状態（#1505）を画面へ反映する。
+    /// Reflects the display state of the toolbar / status bar (#1505) on screen.
     ///
-    /// **表示状態を変えたら必ずここを通す**。`show_toolbar` / `show_status_bar` を書き換えるだけ
-    /// では 3 つの追随が漏れる:
+    /// **Whenever the display state is changed, go through here.** Merely rewriting
+    /// `show_toolbar` / `show_status_bar` leaves out three things that must follow:
     ///
-    /// 1. **Mica のフレーム延長量** —— ヘッダー帯が縮んだのに延長したままだと、消えた
-    ///    コマンドバー行のぶんだけコンテンツの上にグラスの帯が残る。
-    /// 2. **トーストの下端余白** —— ステータスバーを隠した後もバー 1 本ぶん浮いたままになる。
-    /// 3. **レイアウトと再描画** —— 帯の高さが変わったので、一覧・ツリー・プレビューの矩形を
-    ///    引き直す。
+    /// 1. **The Mica frame extension amount** — if the header band shrank but the extension is
+    ///    left as is, a glass band remains above the content for the height of the vanished
+    ///    command bar row.
+    /// 2. **The toast bottom margin** — even after the status bar is hidden, the toasts stay
+    ///    floating by the height of one bar.
+    /// 3. **Layout and redraw** — the height of the band changed, so the rectangles of the list,
+    ///    tree and preview are redone.
     ///
-    /// 入口はコマンド 2 つと設定ダイアログの適用。分岐ごとに手続きを写すと、次に入口が増えた
-    /// ときに同じ取り残しができる。
+    /// The entry points are the two commands and the application of the settings dialog. If the
+    /// procedure were copied per branch, the same omission would occur when another entry point is
+    /// added.
     pub fn apply_bar_visibility(state: &mut WindowState, window: HWND) {
         if window.0.is_null() {
             return;
         }
 
-        // トーストの下端余白。バーの生死ではなく設定値から引く（`status_bar_band_height_dip`）。
+        // The toast bottom margin. It is derived from the setting value, not from whether the bar
+        // is alive (`status_bar_band_height_dip`).
         let toast_bottom = state.status_bar_band_height_dip();
         if let Some(tm) = state.ui.toast_manager.as_mut() {
             tm.set_bottom_offset(toast_bottom);
         }
 
-        // Mica の延長量を新しい帯の高さで張り直す。子（パンくず / コマンドバー）の glass 切替と
-        // 親の帯塗りの無効化もここが持つ。
+        // Re-establish the Mica extension amount with the new band height. The glass switching of
+        // the children (breadcrumb / command bar) and the invalidation of the parent's band fill
+        // are also handled here.
         Self::apply_header_backdrop(state, window);
 
-        // レイアウトの引き直し。
+        // Redo the layout.
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(window, &mut rect);
@@ -528,11 +574,11 @@ impl LayoutController {
         }
     }
 
-    /// 現在フォーカスがあるコントロールを考慮してフォーカスを戻す
+    /// Restores focus, taking into account the control that currently has focus
     pub fn restore_focus(state: &WindowState) {
         let focus_hwnd = unsafe { GetFocus() };
 
-        // TreeViewにフォーカスがある、またはTreeView自体がフォーカスされていた場合は維持
+        // Keep it if the TreeView has focus, or if the TreeView itself was focused
         if let Some(tv) = &state.ui.tree_view_state.view
             && focus_hwnd == tv.get_handle()
         {
@@ -540,18 +586,18 @@ impl LayoutController {
             return;
         }
 
-        // それ以外はListViewに戻す
+        // Otherwise return it to the ListView
         Self::restore_active_pane_focus(state);
     }
 
-    /// 保存されたフォーカス状態に基づいてフォーカスを戻す
+    /// Restores focus based on the saved focus state
     pub fn restore_active_pane_focus(state: &WindowState) {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.set_focus();
                 } else {
-                    // TreeViewがない場合はListViewに戻す
+                    // If there is no TreeView, return it to the ListView
                     Self::restore_listview_focus(state);
                 }
             }
@@ -561,44 +607,49 @@ impl LayoutController {
         }
     }
 
-    /// アクティブペインの**コンテンツビュー**へフォーカスを戻す。
+    /// Returns focus to the active pane's **content view**.
     ///
-    /// 一覧とホーム（#681）は同じ矩形に重なり、`home://` を表示している間は一覧が隠れている。
-    /// 常に一覧へ戻すと、ホームをクリックした後にダイアログを閉じる・レイアウトが変わる・
-    /// タブを閉じる等でフォーカスが**見えない一覧**へ移り、ホームの矢印／Enter／Space が
-    /// 効かなくなる。行き先は現在地で決める。
+    /// The list and the home (#681) overlap in the same rectangle, and while `home://` is shown the
+    /// list is hidden. If focus always went back to the list, closing a dialog after clicking the
+    /// home, a layout change, closing a tab and the like would move focus to the **invisible
+    /// list**, and the home's arrow / Enter / Space keys would stop working. The destination is
+    /// decided by the current location.
     pub fn restore_listview_focus(state: &WindowState) {
         Self::focus_content_view(state, state.ui.pane_manager.active_pane_index());
     }
 
-    /// `pane_index` をアクティブ化し、帯（アドレスバー/ツリー等）への通知まで済ませたうえで
-    /// コンテンツビューへフォーカスを移す。
+    /// Activates `pane_index`, completes the notification to the bands (address bar / tree, etc.),
+    /// and then moves focus to the content view.
     ///
-    /// 入口は `Tab` 巡回（`focus_tab_stop` の `TabStop::Pane`）と `focus-other-pane` 系コマンド
-    /// （#1404）の 2 つ。「アクティブ化＋帯通知＋コンテンツビューへ `SetFocus`」を揃えて行う
-    /// 唯一の場所であり、どちらの入口もこの 3 段のどれか 1 つを省いてはいけない。
+    /// There are two entry points: `Tab` cycling (`TabStop::Pane` of `focus_tab_stop`) and the
+    /// `focus-other-pane` commands (#1404). This is the only place that performs "activation +
+    /// band notification + `SetFocus` to the content view" together, and neither entry point may
+    /// omit any one of these three steps.
     ///
-    /// 行き先は現在地で決める（`home://` 表示中はホーム、それ以外は一覧）。一覧へ直に移すと、
-    /// ホームを表示しているペインでは**隠れた一覧**へフォーカスが乗る（#1261）。
+    /// The destination is decided by the current location (the home while `home://` is shown, the
+    /// list otherwise). Moving focus straight to the list would put focus on the **hidden list** in
+    /// a pane that is showing the home (#1261).
     ///
-    /// `pane_index` が範囲外なら何もしない。
+    /// Does nothing if `pane_index` is out of range.
     pub fn focus_pane(state: &mut WindowState, window: HWND, pane_index: usize) {
         if state.ui.pane_manager.panes.get(pane_index).is_none() {
             return;
         }
         state.ui.pane_manager.set_active_pane_index(pane_index);
-        // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+        // Switching panes is also a change of the active URL. Notify all Panels (address bar /
+        // tree).
         crate::presentation::panels::PanelHost::url_changed(state, window);
         Self::focus_content_view(state, pane_index);
     }
 
-    /// `pane_index` のコンテンツビュー（ホーム表示中はホームビュー、それ以外は一覧）へ
-    /// フォーカスを移し、その窓の HWND を返す。
+    /// Moves focus to the content view of `pane_index` (the home view while the home is shown, the
+    /// list otherwise) and returns the HWND of that window.
     ///
-    /// 戻り値はフォーカス追跡（`last_focused_hwnd`）へ載せるためのもので、**行き先を決める
-    /// 規則をここ 1 か所に閉じる**ために返している。呼び出し側で「ホームなら…」をもう一度
-    /// 書くと、片方だけ直された時点で追跡先が実際のフォーカスとずれる。ビューを持たない
-    /// ペイン（生成前）では `None`。
+    /// The return value is to be put into focus tracking (`last_focused_hwnd`), and it is returned
+    /// in order to **confine the rule that decides the destination to this one place**. If the
+    /// caller wrote "if it is the home…" again, the tracked destination would drift from the real
+    /// focus as soon as only one side was fixed. `None` for a pane that has no view (before it is
+    /// created).
     pub fn focus_content_view(state: &WindowState, pane_index: usize) -> Option<HWND> {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         if super::HomeController::is_home(pane.get_current_path())
@@ -631,28 +682,31 @@ impl LayoutController {
                         placement.rcNormalPosition.right - placement.rcNormalPosition.left;
                     config.window.height =
                         placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
-                    // トレイ格納中（非表示）の窓は `showCmd` が `SW_HIDE` になるので、
-                    // 最大化は `WS_MAXIMIZE` スタイル（`IsZoomed`。隠しても残る）でも見る
-                    // （#1441。格納したまま「終了」すると最大化が保存されなかった）。
+                    // A window stored in the tray (hidden) has `showCmd` set to `SW_HIDE`, so
+                    // maximization is also checked through the `WS_MAXIMIZE` style (`IsZoomed`;
+                    // it remains even when hidden) (#1441. Choosing "Exit" while stored did not
+                    // save the maximized state).
                     config.window.is_maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
                         || unsafe { IsZoomed(hwnd) }.as_bool();
                 }
             }
 
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
-            // ツールバー / ステータスバーの表示状態（#1505）。
+            // The display state of the toolbar / status bar (#1505).
             config.window.show_toolbar = state.ui.layout_state.show_toolbar;
             config.window.show_folder_bar = state.ui.layout_state.show_folder_bar;
             config.window.show_status_bar = state.ui.layout_state.show_status_bar;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
-            // ツリー幅（#1420）。ペイン分割比・プレビュー幅と同じ経路で永続化する。
+            // The tree width (#1420). It is persisted by the same route as the pane split ratio and
+            // the preview width.
             config.window.tree_splitter_pos = Some(state.ui.layout_state.tree_splitter_pos);
-            // プレビューペイン（#796）の表示状態/幅（論理px）を永続化する。
+            // Persist the display state / width (logical px) of the preview pane (#796).
             config.window.preview_visible = state.ui.layout_state.preview_visible;
             config.window.preview_width = Some(state.ui.layout_state.preview_width_px);
             config.window.side_pane_tab = state.ui.layout_state.side_pane_tab;
-            // フローティングプレビュー（#1443）。別窓が出ていれば今の矩形、無ければ閉じたときに
-            // 控えた矩形（`PreviewController::dismiss_window`）。
+            // The floating preview (#1443). If the separate window is shown, its current
+            // rectangle; otherwise the rectangle noted when it was closed
+            // (`PreviewController::dismiss_window`).
             config.window.preview_floating = state.ui.layout_state.preview_floating;
             config.window.preview_window_topmost = state.ui.layout_state.preview_window_topmost;
             let preview_bounds = state
@@ -669,14 +723,15 @@ impl LayoutController {
                     width: r.right - r.left,
                     height: r.bottom - r.top,
                 });
-            // 折りたたみ中のセクションだけを保存し、一覧に無いセクションは次回起動で既定＝展開に
-            // なる（全展開なら `Some([])`）。展開中ノードは逆に「展開側」を持つ（#1456）。
-            // ツリーのセクション見出しの折りたたみ状態（#659）と、展開中のフォルダーノード
-            // （#1456）。どちらもツリーの実状態から引き直すので、ビューが無いときは
-            // **書き換えない**。収集関数は状態を読めない場合も空 Vec を返すため、そのまま
-            // 代入すると「読めなかった」と「1 つも無い」を取り違えて保存済みの状態を消す。
-            // 他のフィールドが常に生きている `layout_state` から取るのに対し、ここだけ外部
-            // コンポーネントの生存に依存する。
+            // Only the collapsed sections are saved, and a section that is not in the list becomes
+            // the default = expanded on the next startup (`Some([])` if all are expanded). The
+            // expanded nodes, conversely, hold the "expanded side" (#1456). The collapsed state of
+            // the tree's section headings (#659) and the expanded folder nodes (#1456). Both are
+            // re-read from the tree's real state, so **they are not overwritten** when there is no
+            // view. The collection functions return an empty Vec even when the state cannot be
+            // read, so assigning it as is would confuse "could not read" with "there are none" and
+            // erase the saved state. While the other fields are taken from `layout_state`, which is
+            // always alive, only this depends on the liveness of an external component.
             if state.ui.tree_view_state.view.is_some() {
                 config.window.collapsed_tree_sections =
                     Some(TreeController::collect_collapsed_sections(state));
@@ -730,15 +785,17 @@ impl LayoutController {
                 config.window.is_dual_pane = fields.is_dual_pane;
             }
 
-            // #1405: カーソル記憶。保存の直前に全タブの表示から最新のカーソル位置を記録し直す
-            // ——アクティブタブは離れる操作（`request_navigation`）を経ていないので、直前に
-            // 動かした行がまだ LRU へ入っていない。
+            // #1405: cursor memory. Right before saving, the latest cursor position is recorded
+            // again from the display of all tabs — the active tab has not gone through a leaving
+            // operation (`request_navigation`), so the row moved most recently is not yet in the
+            // LRU.
             //
-            // **アクティブペインのアクティブタブを最後に記録する。** `HistoryManager::record_cursor`
-            // は同じキーを retain で消してから push_front するため、同じフォルダーを開いた
-            // タブが複数あると**最後に記録したものが勝つ**。順序を決めずに回すと、たまたま
-            // ループの後ろ側にあった非アクティブタブの位置が、いま実際に見えているアクティブ
-            // タブの位置を上書きしてしまう。
+            // **The active tab of the active pane is recorded last.**
+            // `HistoryManager::record_cursor` removes the same key with retain and then does
+            // push_front, so when several tabs have the same folder open, **the one recorded last
+            // wins**. If the loop ran without a fixed order, the position of an inactive tab that
+            // happened to come later in the loop would overwrite the position of the active tab
+            // that is actually visible right now.
             {
                 use crate::presentation::windows::window_state::NavigationController;
                 let active_pane_index = state.ui.pane_manager.active_pane_index();
@@ -762,17 +819,17 @@ impl LayoutController {
                 }
             }
 
-            // Save history (失敗時は既存値を維持してログ出力)
+            // Save history (on failure, keep the existing value and log it)
             match state.services.history_manager.to_config() {
                 Ok(mut h) => {
-                    // 書き出すのは**終了時に開いているタブ**のぶんだけ（#1405）。LRU（最大 256
-                    // 件）全体を書くと、開いてすらいないフォルダーの記憶で config.toml が
-                    // 肥大化する（`HistoryManager::to_config` の doc を参照）。
+                    // Only the entries for **the tabs open at exit** are written (#1405). Writing
+                    // the whole LRU (up to 256 entries) would bloat config.toml with memory of
+                    // folders that are not even open (see the doc of `HistoryManager::to_config`).
                     let keys = compute_cursor_memory_keys(state);
                     h.cursor_positions = state.services.history_manager.cursor_positions_for(&keys);
                     config.history = Some(h);
                 }
-                Err(e) => log::error!("履歴のシリアライズに失敗しました: {}", e),
+                Err(e) => log::error!("Failed to serialize history: {}", e),
             }
 
             // Save registered folders
@@ -783,13 +840,14 @@ impl LayoutController {
                 Some(folders)
             };
 
-            // Save pinned folders (#657)。空でも Some([]) を書き出して「全解除状態」を保持し、
-            // 次回起動で既定セットが再 seed されないようにする（None＝未初期化と区別する）。
+            // Save pinned folders (#657). Even when empty, `Some([])` is written to keep the "all
+            // unpinned state", so that the default set is not re-seeded on the next startup (to be
+            // distinguished from None = uninitialized).
             if let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() {
                 config.pinned_folders = Some(mgr.to_vec());
             }
 
-            // Save tab decorations (#1437)。
+            // Save tab decorations (#1437).
             let tab_decorations = state.services.tab_decoration_manager.to_config();
             config.tab_decorations = if tab_decorations.is_empty() {
                 None
@@ -802,9 +860,9 @@ impl LayoutController {
             }
         }
 
-        // フォルダーサイズの永続キャッシュ（#1415）。`config.toml` とは別ファイル
-        // （`folder_sizes.toml`）なので `config_repository` の有無とは独立に保存する。
-        // 変更が無ければ保存自体を省く（`take_dirty` が false のまま）。
+        // The persistent cache of folder sizes (#1415). It is a separate file from `config.toml`
+        // (`folder_sizes.toml`), so it is saved independently of whether `config_repository`
+        // exists. If there is no change, the save itself is skipped (`take_dirty` stays false).
         if let (Some(cache), Some(repo)) = (
             &state.services.folder_size_cache,
             &state.services.folder_size_cache_repository,
@@ -812,35 +870,39 @@ impl LayoutController {
             && let Err(e) = repo.save(&cache.snapshot())
         {
             log::error!("Failed to save folder size cache: {:?}", e);
-            // 次の保存機会で再試行できるよう、下ろした印を立て直す。
+            // Raise again the mark that was lowered, so that it can be retried at the next save
+            // opportunity.
             cache.mark_dirty();
         }
     }
 
-    /// ディスク上の設定・タグから、**メモリ側のホルダーを作り直す**（#1504）。
+    /// **Rebuilds the in-memory holders** from the settings and tags on disk (#1504).
     ///
-    /// [`save_config`](Self::save_config) は `repo.load()` した config の上へ、履歴・登録
-    /// フォルダー・ピン留め・ウィンドウ状態を**メモリ側の値で書き戻して**保存する。つまり
-    /// 設定ファイルを外から差し替えただけでは、これらは次の保存で元へ戻る——設定の読み込み
-    /// （インポート）は、ファイルを置き換えるところまでで終わりにできない。
+    /// [`save_config`](Self::save_config) saves by **writing back the in-memory values** of the
+    /// history, registered folders, pins and window state over the config it got from
+    /// `repo.load()`. In other words, merely swapping the settings file from outside makes these
+    /// revert at the next save — loading settings (import) cannot end at replacing the file.
     ///
-    /// **`save_config` が書き戻すものは、ここで読み直す。** 対応が崩れると「読み込んだのに
-    /// 終了したら元に戻っていた」という形で静かに壊れるので、2 つを隣に置いてある
-    /// （`import_then_save_config_keeps_imported_values` が対応を縛る）。
+    /// **Whatever `save_config` writes back is re-read here.** If the correspondence breaks, it
+    /// breaks silently in the form "I loaded it, but it was back to the old values after exit", so
+    /// the two are placed next to each other (`import_then_save_config_keeps_imported_values` binds
+    /// the correspondence).
     ///
-    /// ウィンドウ位置・タブ・ペイン構成は例外で、意図的に読み直さない。これらは「今そこに
-    /// 開いている窓」の状態であって、実行中のウィンドウを設定ファイルの側へ合わせにいくのは
-    /// 読み込みの仕事ではない（次回起動から効く）。
+    /// The window position, tabs and pane configuration are the exception and are deliberately not
+    /// re-read. These are the state of "the window that is open right now", and making the running
+    /// window conform to the settings file is not the job of loading (it takes effect from the
+    /// next startup).
     ///
-    /// タグ（`tags.toml`）も同じ理由でここに含める。`TagManager` はメモリ上の付与表を持ち、
-    /// タグを 1 つ付け外しするだけで全体を書き直すため、読み直さないと読み込んだタグが消える。
+    /// Tags (`tags.toml`) are included here for the same reason. `TagManager` holds the
+    /// assignment table in memory and rewrites the whole thing just by attaching or detaching a
+    /// single tag, so unless it is re-read, the loaded tags vanish.
     pub fn reload_from_config(state: &WindowState) {
         let Some(repo) = &state.services.config_repository else {
             return;
         };
         let config = repo.load();
 
-        // 履歴（アドレスバーの入力履歴とナビゲーション履歴）。
+        // History (the address bar's input history and the navigation history).
         if let Err(e) = state
             .services
             .history_manager
@@ -849,15 +911,16 @@ impl LayoutController {
             log::warn!("Failed to reload history after import: {e:?}");
         }
 
-        // 登録フォルダー（ブックマーク）。
+        // Registered folders (bookmarks).
         state
             .services
             .registered_folder_manager
             .load_state(config.registered_folders.as_deref().unwrap_or(&[]));
         crate::presentation::windows::window_state::FolderBarController::notify_changed();
 
-        // ピン留め。既定セットの seed 条件まで含めて起動時と同じ判断にする（`None` は
-        // 「まだ一度も触っていない」で、空配列＝「全部外した」とは違う）。
+        // Pins. The decision is the same as at startup, including the seed condition for the
+        // default set (`None` means "never touched yet", which is different from an empty array =
+        // "removed them all").
         if let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() {
             mgr.load_state_or_seed(
                 config.pinned_folders.as_deref(),
@@ -865,24 +928,26 @@ impl LayoutController {
             );
         }
 
-        // タグ。読めなかった原本の退避まで起動時と同じ順序で行う（空のタグ集合を書き戻すと
-        // 手で付けたタグを取り戻せなくなる）。
+        // Tags. Even setting aside the original that could not be read follows the same order as at
+        // startup (writing back an empty tag set would make it impossible to recover the tags
+        // attached by hand).
         if let (Some(repo), Some(store)) = (&state.services.tag_repository, state.ui.tags.store()) {
             let (snapshot, failure) = repo.load();
             repo.preserve_if_unreadable(failure);
             store.load_state(snapshot);
         }
 
-        // タブの色分け・カスタム名（#1437）。
+        // Tab color coding and custom names (#1437).
         state
             .services
             .tab_decoration_manager
             .load_state(config.tab_decorations.as_deref().unwrap_or(&[]));
     }
 
-    /// タブの色分け・カスタム名（#1437）を即時保存する。ディスク上の他の設定を巻き込まない
-    /// よう `repo.load()` した最新の config へ書き戻してから保存する（`file_operation_controller`
-    /// の `persist_pins` と同じ形）。`config_repository` が無い（テスト等）場合は何もしない。
+    /// Saves the tab color coding and custom names (#1437) immediately. To avoid dragging in the
+    /// other settings on disk, it writes back into the latest config obtained from `repo.load()`
+    /// and then saves (the same form as `persist_pins` of `file_operation_controller`). Does
+    /// nothing when there is no `config_repository` (tests and so on).
     pub fn persist_tab_decorations(state: &WindowState) {
         let Some(repo) = &state.services.config_repository else {
             return;
@@ -900,19 +965,23 @@ impl LayoutController {
     }
 }
 
-/// 保存に回すタブ 1 枚ぶん（`Pane::get_tab_paths_with_attrs` の要素、#1395）。パスと属性の組。
+/// One tab's worth sent to saving (an element of `Pane::get_tab_paths_with_attrs`, #1395). A pair
+/// of path and attributes.
 pub(super) type SavedTab = (String, TabAttributes);
 
-/// 開いている全タブから、カーソル記憶（#1405）を書き出すキー（`to_canonical_url()`）を集める。
+/// Collects, from all open tabs, the keys (`to_canonical_url()`) under which the cursor memory
+/// (#1405) is written out.
 ///
-/// **起動時にタブとして復元される場所だけを対象にする**——絞り込みは保存タブの条件
-/// ([`is_kept`]、`Physical` かつ UNC でない)に揃える。書庫内のタブ（`VirtualPath::Archive`）は
-/// `Physical` ではないのでここで自然に落ちる。保存する場所そのもの（`Pane::tab_path_string`）は
-/// 親の書庫ファイルへ変換される（[`filter_local_tabs`] の doc の「Archive パス」注記と同じ変換）
-/// ため、`Archive` のまま `cursor_memory_key` を通しても `NavigationController::cursor_memory_key`
-/// （`VirtualPath::to_canonical_url()`）と綴りが食い違い、再起動後に一度も引けないキーを書き出す
-/// だけになる。クラウド・接続型・`search://`・ホームは条件を満たさない、または
-/// `cursor_memory_key` 自身が弾く（`TagQuery` は合成ビュー扱いで既に `None`）。
+/// **Only the locations that are restored as tabs at startup are targeted** — the narrowing is
+/// aligned with the condition for saved tabs ([`is_kept`]: `Physical` and not UNC). Tabs inside
+/// an archive (`VirtualPath::Archive`) are not `Physical`, so they drop out naturally here. The
+/// location that is actually saved (`Pane::tab_path_string`) is converted to the parent archive
+/// file (the same conversion as the "Archive path" note in the doc of [`filter_local_tabs`]), so
+/// passing an `Archive` through `cursor_memory_key` as it is would have a spelling that disagrees
+/// with `NavigationController::cursor_memory_key` (`VirtualPath::to_canonical_url()`), and would
+/// only write out a key that is never looked up after a restart. Cloud, connection file system,
+/// `search://` and home do not satisfy the condition, or are rejected by `cursor_memory_key`
+/// itself (`TagQuery` is treated as a synthetic view and is already `None`).
 fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
     use crate::presentation::windows::window_state::NavigationController;
 
@@ -932,31 +1001,36 @@ fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
         .collect()
 }
 
-/// ローカル (Physical) パスのみを残すフィルター。
+/// A filter that keeps only local (Physical) paths.
 ///
-/// 除外されるのは「`Physical` に解決されないもの」と「UNC（SMB）」:
-/// クラウド（SharePoint / OneDrive / Google Drive / Dropbox / Box）・接続型
-/// （SFTP / FTP / WebDAV）・`search://`・シェル名前空間（`shell://` / `shell:` /
-/// `::{GUID}` のいずれの表記も [`VirtualPath::is_shell_parsing_name`] で `Shell` に解決される）・
-/// `archive://`、および `\\server\share` 形式。ログインや接続を伴わずに次回起動でそのまま
-/// 開ける場所だけを残す、というのが基準。
+/// What is excluded is "anything that does not resolve to `Physical`" and "UNC (SMB)":
+/// cloud (SharePoint / OneDrive / Google Drive / Dropbox / Box), connection file systems
+/// (SFTP / FTP / WebDAV), `search://`, the shell namespace (`shell://` / `shell:` / `::{GUID}`;
+/// every one of these spellings resolves to `Shell` via [`VirtualPath::is_shell_parsing_name`]),
+/// `archive://`, and the `\\server\share` form. The criterion is to keep only the locations that
+/// can be opened as they are on the next startup without involving login or connection.
 ///
-/// セクション見出しやクラウドのルートを表す疑似パス（`drives://` / `cloud://` / `pinned://` /
-/// `wsl://` / `tag://` / `onedrive-root://` / `sharepoint-root://`）は `VirtualPath::Physical` に
-/// 載る合成ビューなので**残る**。これらは `to_canonical_url()` が `scheme://` 形をそのまま通し、
-/// `from_string()` で往復できるため、復元側は疑似 FS の一覧をそのまま再表示できる。
+/// Pseudo paths that represent section headings and cloud roots (`drives://` / `cloud://` /
+/// `pinned://` / `wsl://` / `tag://` / `onedrive-root://` / `sharepoint-root://`) are synthetic
+/// views carried on `VirtualPath::Physical`, so they are **kept**. `to_canonical_url()` passes the
+/// `scheme://` form through as it is and they round-trip through `from_string()`, so the restoring
+/// side can redisplay the pseudo file system list as it is.
 ///
-/// タグの集約（`tag://{id}`, #1318）も残す。`Physical` ではないが基準は同じ——ログインも接続も
-/// 要らず、付与表はローカルの `tags.toml` なので次回起動でそのまま開ける。`search://` を
-/// 落とすのとは事情が違い、タグは**その場限りの条件ではなく保存された定義**である。
-/// 開き直したときにタグが消えていれば空の一覧になるだけで、実害は無い。
+/// Tag aggregation (`tag://{id}`, #1318) is also kept. It is not `Physical`, but the criterion is
+/// the same — no login or connection is needed, and the assignment table is the local
+/// `tags.toml`, so it can be opened as it is on the next startup. The situation differs from
+/// dropping `search://`: a tag is **a saved definition, not a one-off condition**. If the tag has
+/// disappeared when it is reopened, the list is merely empty, and there is no real harm.
 ///
-/// Archive パスは get_tab_paths() 側で親ディレクトリに変換済みのため、ここでは Physical として扱われる。
+/// An Archive path has already been converted to the parent directory on the get_tab_paths() side,
+/// so it is treated as Physical here.
 ///
-/// `(パス, 属性)` の組で処理する（#1395）——ロック（`TabAttributes::locked`）は保存後の並びに
-/// 対する index で `left_locked_tabs`/`right_locked_tabs` へ書くため、**フィルターで除外された
-/// タブの分だけ詰まった並び**を属性ごと運ぶ必要がある。パスだけを先にフィルターしてから index を
-/// 後付けすると、除外されたタブと詰め直しの対応がここと保存側の 2 か所に分散する。
+/// Processed as `(path, attributes)` pairs (#1395) — the lock (`TabAttributes::locked`) is
+/// written to `left_locked_tabs`/`right_locked_tabs` as an index into the order after saving, so
+/// **the order closed up by the tabs excluded by the filter** has to be carried together with the
+/// attributes. If only the paths were filtered first and the index added afterwards, the
+/// correspondence between the excluded tabs and the closing up would be scattered over two places,
+/// here and the saving side.
 fn filter_local_tabs(tab_paths: &[SavedTab]) -> Vec<SavedTab> {
     tab_paths
         .iter()
@@ -965,20 +1039,21 @@ fn filter_local_tabs(tab_paths: &[SavedTab]) -> Vec<SavedTab> {
         .collect()
 }
 
-/// [`filter_local_tabs`] が残すタブか（判定はここ 1 か所。[`compute_new_active_index`] が
-/// 同じ判定で数える）。
+/// Whether this is a tab that [`filter_local_tabs`] keeps (the judgment is in this one place;
+/// [`compute_new_active_index`] counts with the same judgment).
 fn is_kept((path, _): &SavedTab) -> bool {
     let vp = VirtualPath::from_string(path);
     matches!(vp, VirtualPath::Physical(_) | VirtualPath::TagQuery { .. }) && !vp.is_smb()
 }
 
-/// フィルター後のタブリストに対するアクティブインデックスを算出する。
-/// - 元のアクティブタブがフィルター後も残っていれば、そのインデックスを返す。
-/// - 除外されていれば 0 を返す。
+/// Computes the active index for the tab list after filtering.
+/// - If the original active tab remains after filtering, returns its index.
+/// - If it was excluded, returns 0.
 ///
-/// **位置で数える**（アクティブより前に残るタブの枚数）。パスで引き直すと、同じ場所を 2 枚
-/// 開いて 2 枚目を選んでいたとき 1 枚目を指してしまう——ロック（#1395）の有無はタブごとに
-/// 違いうるので、開き直すと選択中のタブの状態まで変わる（PR #2284 レビュー P2）。
+/// **It counts by position** (the number of tabs remaining before the active one). Looking it up
+/// again by path would point to the first tab when the same location is open in two tabs and the
+/// second one was selected — whether a tab is locked (#1395) can differ per tab, so reopening
+/// would even change the state of the selected tab (PR #2284 review P2).
 fn compute_new_active_index(
     all_tabs: &[SavedTab],
     active_index: usize,
@@ -996,30 +1071,34 @@ fn compute_new_active_index(
     }
 }
 
-/// `save_config` が書き出す `WindowConfig` のペイン関連フィールド（パス・アクティブ index・
-/// ロック（#1395）の左右 3 種 + `is_dual_pane`）。
+/// The pane-related fields of `WindowConfig` that `save_config` writes out (path, active index
+/// and lock (#1395), three kinds for each of left and right, plus `is_dual_pane`).
 ///
-/// `is_dual_pane = false` のときは右側フィールドを必ず `None` に落とす。復元側
-/// （`initialization.rs`）は `is_dual_pane` だけを見るため、右側の値が残っていると
-/// 設定ファイルにだけ古い右ペインが残留し、次にデュアルペインへ戻した瞬間に蘇る。
+/// When `is_dual_pane = false`, the right-side fields are always dropped to `None`. The restoring
+/// side (`initialization.rs`) looks only at `is_dual_pane`, so if the right-side values remained,
+/// a stale right pane would linger only in the settings file and be revived the moment dual-pane
+/// is switched back on.
 #[derive(Debug, PartialEq)]
 pub(super) struct PaneSaveFields {
     pub(super) left_pane_path: Option<String>,
     pub(super) left_tabs: Option<Vec<String>>,
     pub(super) left_active_tab_index: Option<usize>,
-    /// ロックされているタブの index（保存後、フィルターで詰まった `left_tabs` に対する
-    /// index）。1 つも無ければ `None`（#1395。ロックが無ければファイルに現れない）。
+    /// The indices of the locked tabs (after saving, indices into `left_tabs` closed up by the
+    /// filter). `None` if there are none (#1395. If nothing is locked, it does not appear in the
+    /// file).
     pub(super) left_locked_tabs: Option<Vec<usize>>,
     pub(super) right_pane_path: Option<String>,
     pub(super) right_tabs: Option<Vec<String>>,
     pub(super) right_active_tab_index: Option<usize>,
-    /// [`left_locked_tabs`](Self::left_locked_tabs) と同じ規約の右ペイン版。
+    /// The right-pane version, with the same convention as
+    /// [`left_locked_tabs`](Self::left_locked_tabs).
     pub(super) right_locked_tabs: Option<Vec<usize>>,
     pub(super) is_dual_pane: bool,
 }
 
-/// フィルター後の `(パス, 属性)` 列からロック index の集合を取り出す。1 つも無ければ
-/// `None`（#1395。config へ書くのは「ロックがある」ときだけにするため）。
+/// Extracts the set of lock indices from the filtered `(path, attributes)` sequence. `None` if
+/// there are none (#1395. So that something is written to the config only "when there is a
+/// lock").
 fn locked_indices(pairs: &[SavedTab]) -> Option<Vec<usize>> {
     let indices: Vec<usize> = pairs
         .iter()
@@ -1034,18 +1113,20 @@ fn paths_only(pairs: &[SavedTab]) -> Vec<String> {
     pairs.iter().map(|(p, _)| p.clone()).collect()
 }
 
-/// ペインごとの全タブとアクティブインデックスから、保存するペイン構成を決める。
+/// Decides the pane configuration to save from the full set of tabs of each pane and the active
+/// indices.
 ///
-/// 各ペインを [`filter_local_tabs`] でローカルタブへ絞り、その有無で 4 分岐する:
-/// - 両ペインにあり: デュアルペインを維持
-/// - 左のみ: 左を保存してシングルペインへ縮退
-/// - 右のみ: 右の情報を**左として**保存してシングルペインへ縮退（ペインが入れ替わる。
-///   ロック（#1395）も左のフィールドへ一緒に移す）
-/// - どちらも無し: パスを保存せず、次回起動は既定 (`C:\`)
+/// Each pane is narrowed to its local tabs with [`filter_local_tabs`], and the result branches
+/// four ways by their presence:
+/// - Both panes have them: dual pane is kept
+/// - Left only: the left is saved and it degrades to single pane
+/// - Right only: the right's information is saved **as the left** and it degrades to single pane
+///   (the panes are swapped. The lock (#1395) is moved to the left fields together)
+/// - Neither: no path is saved, and the next startup uses the default (`C:\`)
 ///
-/// `right` は右ペインの (全タブ, アクティブインデックス)。右ペイン自体が無い場合は
-/// `None` を渡す。「右ペインはあるがローカルタブが 0 件」と同じ扱い（シングルへ縮退）に
-/// なり、両者を区別する必要はない。
+/// `right` is the right pane's (all tabs, active index). Pass `None` when there is no right pane
+/// itself. It is treated the same as "there is a right pane but it has 0 local tabs" (degrading to
+/// single), and there is no need to distinguish the two.
 pub(super) fn compute_pane_save_fields(
     left_all: &[SavedTab],
     left_active_index: usize,
@@ -1133,7 +1214,8 @@ mod tests {
         paths.iter().map(|s| s.to_string()).collect()
     }
 
-    /// `filter_local_tabs` 系の入力材料。全タブ未ロックの `(パス, 属性)` 列（#1395）。
+    /// Input material for the `filter_local_tabs` family. A `(path, attributes)` sequence with
+    /// every tab unlocked (#1395).
     fn unlocked(paths: &[&str]) -> Vec<SavedTab> {
         paths
             .iter()
@@ -1141,7 +1223,8 @@ mod tests {
             .collect()
     }
 
-    /// `unlocked` に加え、`locked_at` に挙げた index のタブだけロック済みにする（#1395）。
+    /// In addition to `unlocked`, locks only the tabs at the indices listed in `locked_at`
+    /// (#1395).
     fn with_locks(paths: &[&str], locked_at: &[usize]) -> Vec<SavedTab> {
         paths
             .iter()
@@ -1157,10 +1240,10 @@ mod tests {
             .collect()
     }
 
-    /// アニメーション設定の変更は**全ペイン**のタブバーへ届く（#679）。
+    /// A change of the animation setting reaches the tab bars of **all panes** (#679).
     ///
-    /// 子ウィンドウには `WM_SETTINGCHANGE` が来ないので、ここで配り漏らすと 2 ペイン目の
-    /// スピナーだけ設定に追随しなくなる。
+    /// Child windows do not receive `WM_SETTINGCHANGE`, so if the distribution missed one here,
+    /// only the second pane's spinner would stop following the setting.
     #[test]
     fn the_animation_setting_reaches_every_pane() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -1170,7 +1253,7 @@ mod tests {
 
         let mut state = create_test_state();
         push_second_pane(&mut state);
-        assert_eq!(state.ui.pane_manager.panes.len(), 2, "2 ペインで試す");
+        assert_eq!(state.ui.pane_manager.panes.len(), 2, "try with 2 panes");
 
         let calls: Vec<_> = state
             .ui
@@ -1193,16 +1276,16 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|s| s == "refresh_animation_setting"),
-                "ペイン {i} のタブバーへ届いていない"
+                "it did not reach the tab bar of pane {i}"
             );
         }
     }
 
-    /// `focus_pane` がアクティブ化とコンテンツビューへの `SetFocus` を両方行う（#1404）。
+    /// `focus_pane` performs both the activation and the `SetFocus` to the content view (#1404).
     ///
-    /// 移動先のペインだけへ `set_focus` が届き、元のペインには届かないことまで見る——
-    /// アクティブ化だけ行って `focus_content_view` を呼び忘れても `active_pane_index()` の
-    /// アサートは通ってしまうため。
+    /// It also checks that `set_focus` reaches only the destination pane and not the original
+    /// one — because even if the code only activated and forgot to call `focus_content_view`, the
+    /// assert on `active_pane_index()` would still pass.
     #[test]
     fn focus_pane_activates_and_focuses_the_content_view() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -1212,7 +1295,7 @@ mod tests {
 
         let mut state = create_test_state();
         push_second_pane(&mut state);
-        assert_eq!(state.ui.pane_manager.panes.len(), 2, "2 ペインで試す");
+        assert_eq!(state.ui.pane_manager.panes.len(), 2, "try with 2 panes");
 
         let calls: Vec<_> = state
             .ui
@@ -1232,22 +1315,24 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.active_pane_index(),
             1,
-            "ペイン 1 がアクティブになっていない"
+            "pane 1 did not become active"
         );
         assert!(
             calls[1].lock().unwrap().iter().any(|s| s == "set_focus"),
-            "ペイン 1 の一覧へ set_focus が届いていない"
+            "set_focus did not reach the list of pane 1"
         );
         assert!(
             !calls[0].lock().unwrap().iter().any(|s| s == "set_focus"),
-            "ペイン 0 の一覧へ set_focus が届いてはいけない"
+            "set_focus must not reach the list of pane 0"
         );
     }
 
-    /// ツリー幅・ペイン分割比・プレビュー幅が `save_config` で config へ載る（#1420）。
+    /// The tree width, the pane split ratio and the preview width are put into the config by
+    /// `save_config` (#1420).
     ///
-    /// ツリー幅だけ書き忘れていたのが #1420 の中身なので、**3 つまとめて**確認する。片方だけ
-    /// 見るテストにすると、次に幅を足したときに同じ書き忘れを繰り返しても緑のままになる。
+    /// The substance of #1420 was that only the tree width had been forgotten to be written, so
+    /// **all three are checked together**. If the test looked at just one, the same omission
+    /// would stay green even if it were repeated the next time a width is added.
     #[test]
     fn the_splitter_positions_are_written_to_the_config() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -1268,18 +1353,18 @@ mod tests {
         assert_eq!(
             saved.window.tree_splitter_pos,
             Some(0.42),
-            "ツリー幅が保存されていない"
+            "the tree width was not saved"
         );
         assert_eq!(saved.window.splitter_pos, Some(0.37));
         assert_eq!(saved.window.preview_width, Some(456));
         assert_eq!(
             saved.window.side_pane_tab,
             crate::domain::config::SidePaneTab::Details,
-            "サイドペインのタブが保存されていない"
+            "the side pane tab was not saved"
         );
     }
 
-    /// 展開中のフォルダーノードが `save_config` で config へ載る（#1456）。
+    /// The expanded folder nodes are put into the config by `save_config` (#1456).
     #[test]
     fn the_expanded_tree_nodes_are_written_to_the_config() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -1296,15 +1381,16 @@ mod tests {
         assert_eq!(
             saved.window.expanded_tree_nodes,
             Some(vec![r"C:\work".to_string()]),
-            "展開中のノードが保存されていない"
+            "the expanded nodes were not saved"
         );
     }
 
-    /// ツリービューが無いときは、保存済みのツリー状態を**消さない**（#1456 / #659）。
+    /// When there is no tree view, the saved tree state is **not erased** (#1456 / #659).
     ///
-    /// 収集関数はビューを読めないときも空 Vec を返すので、素直に代入すると「読めなかった」と
-    /// 「1 つも展開していない」を取り違えて、前回の状態を空で上書きしてしまう。終了処理の
-    /// 順序でビューが先に落ちるだけで展開状態が消える、という壊れ方をここで止める。
+    /// The collection functions return an empty Vec even when the view cannot be read, so
+    /// assigning it naively would confuse "could not read" with "none is expanded" and overwrite
+    /// the previous state with an empty one. This stops the breakage where the expanded state
+    /// vanishes merely because the view goes down first in the order of the exit processing.
     #[test]
     fn save_config_keeps_the_saved_tree_state_when_the_view_is_gone() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -1316,7 +1402,7 @@ mod tests {
         install_expanded_tree(&mut state, r"C:\work");
         LayoutController::save_config(&state, None);
 
-        // ビューを失った状態で保存し直す。
+        // Save again in a state where the view has been lost.
         state.ui.tree_view_state.view = None;
         LayoutController::save_config(&state, None);
 
@@ -1324,15 +1410,15 @@ mod tests {
         assert_eq!(
             saved.window.expanded_tree_nodes,
             Some(vec![r"C:\work".to_string()]),
-            "ビューが無いだけで保存済みの展開状態が消えてはいけない"
+            "the saved expanded state must not vanish just because there is no view"
         );
     }
 
-    /// カーソル記憶（#1405）は**終了時に開いているタブのぶんだけ**書き出す。閉じている
-    /// フォルダーの記憶や、書庫内のタブ（保存先パス `Pane::tab_path_string` が親の書庫ファイルへ
-    /// 変換されるため `to_canonical_url()` と食い違う）は含まれない。**UNC・クラウドのタブも
-    /// 除く**（起動時にタブとして復元されるのは `Physical` かつ UNC でない場所だけ、#1405
-    /// セルフレビュー）。
+    /// The cursor memory (#1405) is written out **only for the tabs open at exit**. The memory of
+    /// closed folders and of tabs inside an archive (the save destination path
+    /// `Pane::tab_path_string` is converted to the parent archive file, so it disagrees with
+    /// `to_canonical_url()`) are not included. **UNC and cloud tabs are also excluded** (only
+    /// `Physical`, non-UNC locations are restored as tabs at startup; #1405 self-review).
     #[test]
     fn save_config_persists_cursors_only_for_open_tabs() {
         use crate::domain::config::SavedCursorPosition;
@@ -1348,7 +1434,7 @@ mod tests {
         let mut state = create_test_state();
         state.services.config_repository = Some(config_file.shared());
 
-        // 開いているアクティブタブ: フォーカス行が記録されるべき。
+        // The open active tab: the focused row should be recorded.
         attach_mock_list_view_observed(&mut state);
         DirectoryListingController::apply_items_to_pane(
             &mut state,
@@ -1362,7 +1448,8 @@ mod tests {
             .get_current_path()
             .to_canonical_url();
 
-        // 書庫内のタブ。保存先は親フォルダーへ変換されるので、記憶のキーとは食い違う。
+        // A tab inside an archive. The save destination is converted to the parent folder, so it
+        // disagrees with the memory's key.
         let archive_path = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::from_physical(PathBuf::from("C:\\a.zip"))),
             internal_path: PathBuf::from("inner"),
@@ -1378,7 +1465,7 @@ mod tests {
             },
         );
 
-        // 既にどのタブも指していない（閉じた）フォルダーの記憶。
+        // The memory of a (closed) folder that no tab points to any more.
         let closed_key = VirtualPath::from_physical(PathBuf::from("C:\\closed")).to_canonical_url();
         state.services.history_manager.record_cursor(
             closed_key.clone(),
@@ -1389,7 +1476,7 @@ mod tests {
             },
         );
 
-        // UNC のタブ。起動時にタブとして復元されない場所なので除く。
+        // A UNC tab. It is a location that is not restored as a tab at startup, so it is excluded.
         let unc_path = VirtualPath::from_physical(PathBuf::from(r"\\server\share\folder"));
         state.ui.pane_manager.panes[0].add_tab(unc_path.clone());
         let unc_key = unc_path.to_canonical_url();
@@ -1402,7 +1489,7 @@ mod tests {
             },
         );
 
-        // クラウド（SharePoint）のタブ。同じく除く。
+        // A cloud (SharePoint) tab. Likewise excluded.
         let cloud_path = VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/Documents".to_string(),
         };
@@ -1426,30 +1513,31 @@ mod tests {
             .cursor_positions;
         assert!(
             cursor_positions.contains_key(&open_key),
-            "開いているタブの記憶は書き出すべき: {cursor_positions:?}"
+            "the memory of an open tab should be written out: {cursor_positions:?}"
         );
         assert_eq!(cursor_positions.get(&open_key).unwrap().name, "b.txt");
         assert!(
             !cursor_positions.contains_key(&archive_key),
-            "書庫内のタブは保存先パスが食い違うので書き出さないべき: {cursor_positions:?}"
+            "an archive tab's save path disagrees, so do not write it out: {cursor_positions:?}"
         );
         assert!(
             !cursor_positions.contains_key(&closed_key),
-            "閉じているフォルダーの記憶は書き出さないべき: {cursor_positions:?}"
+            "the memory of a closed folder should not be written out: {cursor_positions:?}"
         );
         assert!(
             !cursor_positions.contains_key(&unc_key),
-            "UNC のタブは起動時に復元されないので書き出さないべき: {cursor_positions:?}"
+            "a UNC tab is not restored at startup, so do not write it out: {cursor_positions:?}"
         );
         assert!(
             !cursor_positions.contains_key(&cloud_key),
-            "クラウドのタブは起動時に復元されないので書き出さないべき: {cursor_positions:?}"
+            "a cloud tab is not restored at startup, so do not write it out: {cursor_positions:?}"
         );
     }
 
-    /// カーソル記憶の保存順（#1405 セルフレビュー）: 同じフォルダーを開いたタブが複数あると
-    /// `HistoryManager::record_cursor` は**最後に記録したものが勝つ**。アクティブペインの
-    /// アクティブタブの位置が最後に記録され、そちらが保存されることを確かめる。
+    /// The saving order of the cursor memory (#1405 self-review): when several tabs have the same
+    /// folder open, `HistoryManager::record_cursor` lets **the one recorded last win**. This
+    /// confirms that the position of the active tab of the active pane is recorded last and that
+    /// it is the one saved.
     #[test]
     fn save_config_persists_the_active_tabs_cursor_when_paths_match() {
         use crate::application::item_model::FileItemModel;
@@ -1476,7 +1564,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             1,
-            "前提: 追加した 2 枚目がアクティブ"
+            "precondition: the added second tab is active"
         );
 
         let seed = |state: &mut WindowState, tab_index: usize, focused_name: &str| {
@@ -1504,11 +1592,11 @@ mod tests {
         assert_eq!(
             cursor_positions.get(&key).map(|p| p.name.as_str()),
             Some("b.txt"),
-            "アクティブタブ（tabs[1]）の位置が保存されるべき: {cursor_positions:?}"
+            "the position of the active tab (tabs[1]) should be saved: {cursor_positions:?}"
         );
     }
 
-    /// `path` を単独ルートに持つ展開済みツリーを state へ据える。
+    /// Installs into the state an expanded tree that has `path` as its single root.
     fn install_expanded_tree(state: &mut WindowState, path: &str) {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::domain::virtual_path::VirtualPath;
@@ -1535,14 +1623,15 @@ mod tests {
         state.ui.tree_view_state.view = Some(view);
     }
 
-    /// 設定を外から差し替えたあと `save_config` が走っても、読み込んだ値が生き残る（#1504）。
+    /// Even if `save_config` runs after the settings were swapped from outside, the loaded values
+    /// survive (#1504).
     ///
-    /// `save_config` は履歴・登録フォルダー・ピン留めを**メモリ側の値で書き戻す**ので、
-    /// 設定ファイルを置き換えるだけの読み込みは、アプリを閉じた時点で元へ戻る。
-    /// [`LayoutController::reload_from_config`] を消すとこのテストが落ちる——「ファイルは
-    /// 差し替わったか」だけを見るテストでは、その巻き戻しを拾えない。
-    /// 即時保存（#1437）はディスク上の他の設定を巻き込まず、装飾だけを書き換える。
-    /// 装飾が全部外れたら `tab_decorations` ごと書かない。
+    /// `save_config` **writes back the in-memory values** of the history, registered folders and
+    /// pins, so a load that merely replaces the settings file reverts at the moment the app is
+    /// closed. Removing [`LayoutController::reload_from_config`] makes this test fail — a test
+    /// that only looks at "was the file swapped" cannot catch that revert.
+    /// The immediate save (#1437) does not drag in the other settings on disk and rewrites only the
+    /// decorations. When all decorations are removed, `tab_decorations` itself is not written.
     #[test]
     fn persist_tab_decorations_writes_only_decorations() {
         use crate::domain::config::{AppConfig, ConfigStore};
@@ -1564,8 +1653,10 @@ mod tests {
             .set_color("file:///C:/work", Some(TagColor::Green));
         LayoutController::persist_tab_decorations(&state);
         let saved = repo.load();
-        assert_eq!(saved.window.width, 1234, "他の設定を巻き込んだ");
-        let decorations = saved.tab_decorations.expect("装飾が保存されていない");
+        assert_eq!(saved.window.width, 1234, "dragged in the other settings");
+        let decorations = saved
+            .tab_decorations
+            .expect("the decorations were not saved");
         assert_eq!(decorations.len(), 1);
         assert_eq!(decorations[0].path, "file:///C:/work");
         assert_eq!(decorations[0].color.as_deref(), Some("green"));
@@ -1597,7 +1688,7 @@ mod tests {
             .cloud_fs
             .set_pinned_folder_manager(Arc::new(PinnedFolderManager::new()));
 
-        // 読み込み前の（このセッションが握っている）値。
+        // The values before loading (held by this session).
         state
             .services
             .registered_folder_manager
@@ -1625,7 +1716,7 @@ mod tests {
             .tab_decoration_manager
             .set_color("file:///C:/old", Some(crate::domain::tag::TagColor::Blue));
 
-        // 別マシンから持ち込んだ設定がディスクに置かれた状態を作る。
+        // Create the state where settings brought over from another machine are placed on disk.
         let imported = AppConfig {
             registered_folders: Some(vec![RegisteredFolder::new("D:\\imported".to_string())]),
             pinned_folders: Some(vec!["file:///D:/imported".to_string()]),
@@ -1659,103 +1750,114 @@ mod tests {
         assert_eq!(
             saved_folders,
             vec!["D:\\imported".to_string()],
-            "登録フォルダーが読み込み前の値へ戻っている"
+            "the registered folders have reverted to the values before loading"
         );
         assert_eq!(
             saved.pinned_folders, imported.pinned_folders,
-            "ピン留めが読み込み前の値へ戻っている"
+            "the pins have reverted to the values before loading"
         );
         assert_eq!(
             saved.history.map(|h| h.input_history),
             Some(vec!["imported-input".to_string()]),
-            "入力履歴が読み込み前の値へ戻っている"
+            "the input history has reverted to the values before loading"
         );
         assert_eq!(
             saved.tab_decorations, imported.tab_decorations,
-            "タブの色分け・カスタム名が読み込み前の値へ戻っている"
+            "the tab color coding and custom names have reverted to the values before loading"
         );
     }
 
-    /// 単一パスが保存対象として残るか。
+    /// Whether a single path remains as a target to be saved.
     fn is_kept(path: &str) -> bool {
         !filter_local_tabs(&unlocked(&[path])).is_empty()
     }
 
     // ─── filter_local_tabs ────────────────────────────────────────────────
 
-    /// 保存対象として残るローカル物理パス。
+    /// Local physical paths that remain as save targets.
     ///
-    /// 入力は `Pane::get_tab_paths()` の出力で、**2 表記が混在する**点に注意する:
-    /// 通常のタブは `VirtualPath::to_canonical_url()`（`file:///C:/…` 形）だが、アーカイブの
-    /// タブだけは最外アーカイブの親ディレクトリを**ネイティブ表記**（`C:\…`）で返す。
-    /// どちらの形でも同じ判定になることを押さえる。
+    /// The input is the output of `Pane::get_tab_paths()`, and note that **two spellings are
+    /// mixed**: ordinary tabs use `VirtualPath::to_canonical_url()` (the `file:///C:/…` form),
+    /// but only an archive tab returns the parent directory of the outermost archive in **native
+    /// spelling** (`C:\…`). This pins down that both forms give the same judgment.
     #[test]
     fn test_filter_keeps_local_physical_paths() {
         let kept = [
-            // to_canonical_url 形（通常のタブ）
+            // The to_canonical_url form (ordinary tabs)
             "file:///C:/Users/Public",
             "file:///C:/",
-            // パーセントエンコード済みセグメントもデコードして Physical になる
+            // Percent-encoded segments are also decoded and become Physical
             "file:///C:/Users/My%20Docs",
-            // ネイティブ表記（アーカイブのタブ由来）
+            // Native spelling (from an archive tab)
             "C:\\Users\\Public",
             "C:\\",
             "D:\\Work\\project",
         ];
         for path in kept {
-            assert!(is_kept(path), "残るべきパスが除外された: {path}");
+            assert!(
+                is_kept(path),
+                "a path that should remain was excluded: {path}"
+            );
         }
     }
 
-    /// タグの集約（`tag://{id}`, #1318）は復元対象として残る。`Physical` ではないが、
-    /// ログインも接続も要らず付与表はローカルなので次回起動でそのまま開ける。**その場限りの
-    /// 条件である `search://` とは扱いが違う**ことを、対で固定する。
+    /// Tag aggregation (`tag://{id}`, #1318) remains as a restore target. It is not `Physical`,
+    /// but it needs neither login nor connection and the assignment table is local, so it can be
+    /// opened as it is on the next startup. This pins down as a pair that **it is treated
+    /// differently from `search://`, which is a one-off condition**.
     #[test]
     fn test_filter_keeps_tag_locations_but_not_searches() {
-        assert!(is_kept("tag://t1"), "タグの集約が復元対象から落ちた");
+        assert!(
+            is_kept("tag://t1"),
+            "the tag aggregation dropped out of the restore targets"
+        );
         assert!(
             !is_kept("search://file:///C:/dir?q=foo"),
-            "検索結果が復元対象に残った"
+            "a search result remained in the restore targets"
         );
     }
 
-    /// ローカルでない場所は除外される。ログイン・接続を伴う場所を保存しても
-    /// 次回起動でそのままは開けないため。
+    /// Non-local locations are excluded. Because even if a location that involves login or
+    /// connection were saved, it could not be opened as it is on the next startup.
     #[test]
     fn test_filter_excludes_non_local_paths() {
         let excluded = [
-            // クラウド（URL チェーン系）
+            // Cloud (URL chain type)
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
             "https://contoso-my.sharepoint.com/personal/user/Documents",
             "https://www.dropbox.com/home/Work",
-            // クラウド（ID ベース）
+            // Cloud (ID based)
             "gdrive://root:Google%20Drive",
             "box://0:Box",
             "pcloud://d0:pCloud",
-            // 接続型 FS
+            // Connection file systems
             "sftp://user@example.com:22/home/user",
             "ftp://example.com/pub",
             "ftps://example.com/pub",
             "webdav://example.com/dav",
             "davs://example.com/dav",
-            // 検索結果（search://）は場所ではない
+            // Search results (search://) are not a location
             "search://file:///C:/?q=report",
-            // シェル名前空間（ごみ箱等）はパスとして持ち回れない
+            // The shell namespace (Recycle Bin and the like) cannot be carried around as a path
             "shell://::{645FF040-5081-101B-9F08-00AA002F954E}",
             "::{645FF040-5081-101B-9F08-00AA002F954E}",
             "shell:RecycleBinFolder",
-            // アーカイブ内部。get_tab_paths() が親へ畳むので通常は来ないが、
-            // 来た場合も内部パスを復元先にはしない。
+            // Archive internals. get_tab_paths() folds them into the parent, so they normally do
+            // not arrive, but even if they do, the internal path is not made the restore target.
             "archive:///C:/outer.zip!/dir",
         ];
         for path in excluded {
-            assert!(!is_kept(path), "除外されるべきパスが残った: {path}");
+            assert!(
+                !is_kept(path),
+                "a path that should be excluded remained: {path}"
+            );
         }
     }
 
-    /// UNC（SMB）は `Physical` だが除外される。ネットワーク不通時の復元でウィンドウが
-    /// 出るまで固まるため（#1198）、`file://` 形・ネイティブ形・スラッシュ形の 3 表記すべてで
-    /// 除外されること。WSL のディストリビューションも実体は UNC なのでここに含まれる。
+    /// UNC (SMB) is `Physical` but is excluded. Because restoring while the network is down
+    /// freezes until the window appears (#1198), it must be excluded in all three spellings: the
+    /// `file://` form, the native form and the slash form. A WSL distribution is also a UNC path
+    /// in reality, so it is included here.
     #[test]
     fn test_filter_excludes_unc_paths() {
         let excluded = [
@@ -1765,22 +1867,25 @@ mod tests {
             "\\\\wsl.localhost\\Ubuntu",
         ];
         for path in excluded {
-            assert!(!is_kept(path), "UNC が残った: {path}");
+            assert!(!is_kept(path), "a UNC path remained: {path}");
         }
     }
 
-    /// スキームレジストリ（`scheme_descriptors`）の全ルートについて残存判定を固定する。
+    /// Pins down the keep/drop judgment for every root of the scheme registry
+    /// (`scheme_descriptors`).
     ///
-    /// 期待値は実装から導かず、ルートごとに**独立に**列挙する。網羅検査を併せて置くので、
-    /// レジストリへスキームを足したのにここへ足し忘れると落ちる（＝新しい疑似ルートが
-    /// 黙って保存対象に混ざる／黙って落ちるのを防ぐ）。
+    /// The expected values are not derived from the implementation but enumerated
+    /// **independently** per root. An exhaustiveness check is placed alongside, so adding a
+    /// scheme to the registry without adding it here makes the test fail (= preventing a new
+    /// pseudo root from silently mixing into the save targets / silently dropping out).
     #[test]
     fn test_filter_scheme_registry_roots() {
-        // (ルートパス, 保存対象として残るか)
+        // (root path, whether it remains as a save target)
         //
-        // 疑似ルート（セクション見出し・クラウドのルート）は Physical に載る合成ビューで、
-        // 一覧を出すのに認証が要らず from_string で往復できるため残す。
-        // 一方 URL / ID ベースのクラウドルートは実サービスの場所そのものなので落とす。
+        // Pseudo roots (section headings and cloud roots) are synthetic views carried on
+        // Physical, and are kept because showing the list needs no authentication and they
+        // round-trip through from_string. On the other hand, URL / ID based cloud roots are the
+        // locations of the real services themselves, so they are dropped.
         let expected: [(&str, bool); 14] = [
             (HOME_ROOT_PATH, true),
             (PINNED_ROOT_PATH, true),
@@ -1802,17 +1907,17 @@ mod tests {
             assert_eq!(
                 is_kept(root),
                 should_keep,
-                "レジストリルートの残存判定が想定と違う: {root}"
+                "the keep/drop judgment of the registry root differs from the expectation: {root}"
             );
         }
 
-        // 網羅: レジストリの全記述子が上の表に載っていること。
+        // Exhaustiveness: every descriptor of the registry is listed in the table above.
         for descriptor in scheme_descriptors() {
             assert!(
                 expected
                     .iter()
                     .any(|(root, _)| *root == descriptor.root_path),
-                "スキームレジストリに未検査のルートがある: {} ({:?})",
+                "the scheme registry has an unchecked root: {} ({:?})",
                 descriptor.root_path,
                 match descriptor.kind {
                     SchemeKind::Section => "Section",
@@ -1822,8 +1927,9 @@ mod tests {
         }
     }
 
-    /// 並び順と重複はそのまま保たれ、文字列は正規化されずに元のまま返る
-    /// （復元側 `VirtualPath::from_string` が同じ文字列を読み直す前提）。
+    /// The order and duplicates are kept as they are, and the strings are returned as the
+    /// originals without normalization (on the premise that the restoring side,
+    /// `VirtualPath::from_string`, re-reads the same string).
     #[test]
     fn test_filter_preserves_order_and_strings_verbatim() {
         let all = unlocked(&[
@@ -1854,7 +1960,8 @@ mod tests {
 
     // ─── compute_new_active_index ─────────────────────────────────────────
 
-    /// アクティブタブが残っていれば、除外で前へ詰まった後のインデックスを指す。
+    /// If the active tab remains, it points to the index after the exclusions closed up the gaps
+    /// toward the front.
     #[test]
     fn test_active_index_follows_surviving_tab() {
         let all = unlocked(&[
@@ -1870,7 +1977,7 @@ mod tests {
         assert_eq!(compute_new_active_index(&all, 3, &local), 1);
     }
 
-    /// アクティブタブ自身が除外された場合は先頭へ落とす。
+    /// If the active tab itself was excluded, it falls back to the first.
     #[test]
     fn test_active_index_falls_back_to_first_when_active_excluded() {
         let all = unlocked(&[
@@ -1883,8 +1990,9 @@ mod tests {
         assert_eq!(compute_new_active_index(&all, 1, &local), 0);
     }
 
-    /// ローカルが 1 つも無ければ 0。保存側はこのとき `left_tabs` 自体を書かないので
-    /// この 0 は使われないが、`local_tabs` が空のまま `position` を引かないことを押さえる。
+    /// If there is not a single local tab, 0. The saving side does not write `left_tabs` itself
+    /// in that case, so this 0 is not used, but this pins down that `position` is not looked up
+    /// while `local_tabs` is empty.
     #[test]
     fn test_active_index_zero_when_nothing_survives() {
         let all = unlocked(&["https://www.dropbox.com/home/Work", "sftp://host/srv"]);
@@ -1894,11 +2002,11 @@ mod tests {
         for active in 0..4 {
             assert_eq!(compute_new_active_index(&all, active, &local), 0);
         }
-        // タブ自体が空でも panic せず 0。
+        // Even if there are no tabs at all, 0 without a panic.
         assert_eq!(compute_new_active_index(&[], 0, &[]), 0);
     }
 
-    /// `active_index` が範囲外でも panic せず 0（`get` が None → 一致無し）。
+    /// Even if `active_index` is out of range, 0 without a panic (`get` is None → no match).
     #[test]
     fn test_active_index_out_of_range_falls_back_to_first() {
         let all = unlocked(&["file:///C:/a", "file:///C:/b"]);
@@ -1908,9 +2016,11 @@ mod tests {
         assert_eq!(compute_new_active_index(&all, usize::MAX, &local), 0);
     }
 
-    /// 同一パスのタブが複数あっても、選んでいた**その位置**を指す（パスで引き直さない）。
-    /// ロック（#1395）はタブごとに違いうるので、1 枚目へ寄ると開き直したとき選択中のタブの
-    /// 状態が変わる（PR #2284 レビュー P2）。前に除外されたタブがあれば、その分だけ詰める。
+    /// Even if there are several tabs with the same path, it points to **that very position** that
+    /// was selected (it does not look it up again by path). The lock (#1395) can differ per tab,
+    /// so shifting to the first tab would change the state of the selected tab on reopening (PR
+    /// #2284 review P2). If there are tabs excluded before it, the index is closed up by that
+    /// many.
     #[test]
     fn test_active_index_keeps_position_among_duplicate_paths() {
         let all = with_locks(&["file:///C:/a", "file:///C:/a"], &[1]);
@@ -1926,32 +2036,33 @@ mod tests {
         assert_eq!(compute_new_active_index(&all, 2, &local), 1);
     }
 
-    // ─── 2 関数の組み合わせ（保存 → 復元の不変条件）───────────────────────
+    // ─── The two functions combined (the save → restore invariant) ──────────
 
-    /// 保存された index が復元側でそのまま採用できること。
+    /// The saved index can be adopted as it is by the restoring side.
     ///
-    /// 復元側（`initialization.rs`）は `index < p.tabs.len()` のときだけ index を採用し、
-    /// 外れると黙って先頭タブになる。この 2 関数の出力でそのガードが**発動しない**
-    /// （＝アクティブタブが意図せず先頭へずれない）ことが保存側の責任なので、
-    /// 混在パターン × 全 `active_index`（範囲外込み）で総当たりする。
+    /// The restoring side (`initialization.rs`) adopts the index only when `index < p.tabs.len()`,
+    /// and when it is out of range it silently becomes the first tab. It is the saving side's
+    /// responsibility that this guard is **not triggered** by the output of these two functions
+    /// (= the active tab does not unintentionally shift to the first), so this is tried
+    /// exhaustively over mixed patterns × every `active_index` (out-of-range included).
     #[test]
     fn test_saved_active_index_is_always_restorable() {
         let cases: [&[&str]; 6] = [
-            // 全部ローカル
+            // All local
             &["file:///C:/a", "file:///C:/b", "file:///C:/c"],
-            // 先頭が除外される（前詰めが起きる）
+            // The first is excluded (closing up toward the front occurs)
             &[
                 "https://www.dropbox.com/home/Work",
                 "file:///C:/a",
                 "file:///C:/b",
             ],
-            // 末尾が除外される
+            // The last is excluded
             &["file:///C:/a", "\\\\server\\share"],
-            // 疑似ルートとローカルの混在
+            // A mix of pseudo roots and local
             &[DRIVES_ROOT_PATH, "file:///C:/a", CLOUD_ROOT_PATH],
-            // 1 つも残らない
+            // Not a single one remains
             &["gdrive://root:Google%20Drive", "shell:RecycleBinFolder"],
-            // タブ無し
+            // No tabs
             &[],
         ];
 
@@ -1967,34 +2078,35 @@ mod tests {
                     continue;
                 }
 
-                // 復元側のガードが発動しない＝保存した index がそのまま使われる。
+                // The restoring side's guard is not triggered = the saved index is used as it is.
                 assert!(
                     idx < local.len(),
-                    "保存 index が復元側の範囲外: tabs={tabs:?} active={active} idx={idx}"
+                    "saved index is out of the restore range: tabs={tabs:?} active={active} idx={idx}"
                 );
 
-                // アクティブタブが残っているなら、復元後も同じ場所が選ばれる。
+                // If the active tab remains, the same location is selected after restoring.
                 if let Some(active_path) = all.get(active)
                     && local.contains(active_path)
                 {
                     assert_eq!(
                         &local[idx], active_path,
-                        "アクティブタブがずれた: tabs={tabs:?} active={active}"
+                        "the active tab shifted: tabs={tabs:?} active={active}"
                     );
                 }
             }
         }
     }
 
-    // ─── compute_pane_save_fields（4 分岐）────────────────────────────────
+    // ─── compute_pane_save_fields (four branches) ───────────────────────────
     //
-    // 左右で別ドライブのパスを使い、`PaneSaveFields` 全体を `assert_eq!` で突合する。
-    // 左右の取り違え・右側フィールドの落とし忘れ（`is_dual_pane = false` なのに
-    // `right_tabs` が残る）を、どの分岐でも構造体ごと捕まえるため。
+    // Paths on different drives are used for left and right, and the whole `PaneSaveFields` is
+    // matched with `assert_eq!`. This is to catch, in every branch and with the whole struct, a
+    // mix-up of left and right and a forgotten drop of the right-side fields (`right_tabs`
+    // remaining although `is_dual_pane = false`).
 
-    /// 「右ペインが無い」入力パターン。`panes.len() == 1` 相当の `None` と、
-    /// 「右ペインはあるがローカルタブ 0 件」の 2 通り。どちらも同じ出力になる
-    /// （区別しない）ことをテスト側でも固定する。
+    /// The "there is no right pane" input patterns. Two ways: `None`, equivalent to
+    /// `panes.len() == 1`, and "there is a right pane but it has 0 local tabs". The test side also
+    /// pins down that both give the same output (they are not distinguished).
     fn no_local_right_variants() -> [Option<(Vec<SavedTab>, usize)>; 2] {
         [
             None,
@@ -2005,8 +2117,8 @@ mod tests {
         ]
     }
 
-    /// 両ペインにローカルあり: デュアルペインを維持。左右のフィルター・前詰め後
-    /// インデックスがそれぞれの側に載る。
+    /// Both panes have local tabs: dual pane is kept. The filtered tabs on each side and the
+    /// indices after closing up toward the front go to their respective sides.
     #[test]
     fn test_pane_save_both_local_keeps_dual_pane() {
         let left_all = unlocked(&[
@@ -2020,8 +2132,8 @@ mod tests {
             "file:///D:/right-b",
         ]);
 
-        // 左右のアクティブインデックスは意図的に別の値（0 と 1）へ落とし、
-        // 左右を入れ替える変異でも同値にならないようにする。
+        // The active indices of left and right deliberately settle on different values (0 and 1),
+        // so that even a mutation that swaps left and right does not give equal values.
         let fields = compute_pane_save_fields(&left_all, 1, Some((&right_all, 2)));
 
         assert_eq!(
@@ -2040,8 +2152,8 @@ mod tests {
         );
     }
 
-    /// 左のみローカルあり: 左を保存してシングルペインへ縮退。右ペイン無し／右に
-    /// ローカル 0 件のどちらでも同じ。
+    /// Only the left has local tabs: the left is saved and it degrades to single pane. The same
+    /// whether there is no right pane or the right has 0 local tabs.
     #[test]
     fn test_pane_save_left_only_collapses_to_single() {
         let left_all = unlocked(&["file:///C:/left-a", "file:///C:/left-b"]);
@@ -2071,12 +2183,13 @@ mod tests {
         }
     }
 
-    /// 右のみローカルあり: 右の情報が**左として**保存される（ペインの入れ替わり）。
-    /// 4 分岐で唯一入れ替えを伴うため、インデックスも含めて右ペイン由来の値が
-    /// 左側フィールドへ載ることを固定する。
+    /// Only the right has local tabs: the right's information is saved **as the left** (the panes
+    /// are swapped). It is the only one of the four branches that involves a swap, so this pins
+    /// down that the values derived from the right pane, the index included, go to the left-side
+    /// fields.
     #[test]
     fn test_pane_save_right_only_saves_right_as_left() {
-        // 左はタブ無し／全て非ローカルの 2 通り。どちらも左は捨てられる。
+        // Two ways for the left: no tabs / all non-local. In both, the left is discarded.
         let left_variants: [Vec<SavedTab>; 2] = [
             vec![],
             unlocked(&["https://contoso.sharepoint.com/sites/Team/Docs"]),
@@ -2089,7 +2202,8 @@ mod tests {
             assert_eq!(
                 fields,
                 PaneSaveFields {
-                    // 右ペインのアクティブ（right-b）に追随し、左の active_index(0) ではない
+                    // Follows the right pane's active tab (right-b), not the left's active_index
+                    // (0)
                     left_pane_path: Some("file:///D:/right-a".to_string()),
                     left_tabs: Some(strings(&["file:///D:/right-a", "file:///D:/right-b"])),
                     left_active_tab_index: Some(1),
@@ -2105,8 +2219,9 @@ mod tests {
         }
     }
 
-    /// 右のみローカルあり、かつ右にロックがある場合、ロックも**左のフィールドへ**移る
-    /// （#1395。ペインが入れ替わるので、ロックの index もペインの入れ替えに追随する必要がある）。
+    /// When only the right has local tabs and the right has locks, the locks also move **to the
+    /// left fields** (#1395. The panes are swapped, so the lock indices also have to follow the
+    /// swap of the panes).
     #[test]
     fn test_pane_save_right_only_carries_locks_to_left() {
         let left_all: Vec<SavedTab> = vec![];
@@ -2121,14 +2236,15 @@ mod tests {
             fields.left_tabs,
             Some(strings(&["file:///D:/right-a", "file:///D:/right-b"]))
         );
-        // 右の生インデックス 2（right-b）はフィルターで前に詰まり、左としての
-        // インデックス 1 になる。
+        // The right's raw index 2 (right-b) is closed up toward the front by the filter and becomes
+        // index 1 as the left.
         assert_eq!(fields.left_locked_tabs, Some(vec![1]));
         assert_eq!(fields.right_locked_tabs, None);
         assert!(!fields.is_dual_pane);
     }
 
-    /// どちらにもローカル無し: フィールドすべて既定へ落ち、次回起動は既定の `C:\`。
+    /// Neither has local tabs: all fields fall back to the default, and the next startup uses the
+    /// default `C:\`.
     #[test]
     fn test_pane_save_no_local_clears_all_pane_fields() {
         let left_variants: [Vec<SavedTab>; 2] = [
@@ -2163,11 +2279,11 @@ mod tests {
         }
     }
 
-    /// 保存されたロック index が、SMB/非ローカルタブの除外で詰まった並びに対して正しいこと
-    /// （#1395）。除外されたタブより後ろのロックは index がずれる。
+    /// The saved lock indices are correct against the order closed up by the exclusion of SMB /
+    /// non-local tabs (#1395). The indices of locks after an excluded tab shift.
     #[test]
     fn saved_locks_follow_filtered_tab_order() {
-        // index: 0=SMB(除外) 1=ロック無し 2=ロック有り 3=非ローカル(除外) 4=ロック有り
+        // index: 0=SMB (excluded) 1=unlocked 2=locked 3=non-local (excluded) 4=locked
         let left_all = with_locks(
             &[
                 "\\\\server\\share",
@@ -2185,14 +2301,15 @@ mod tests {
             fields.left_tabs,
             Some(strings(&["file:///C:/a", "file:///C:/b", "file:///C:/c"]))
         );
-        // フィルター後の並びは [a, b, c] なので、元の index 2→1, 4→2 に詰まる。
+        // The order after filtering is [a, b, c], so the original indices close up as 2→1, 4→2.
         assert_eq!(fields.left_locked_tabs, Some(vec![1, 2]));
     }
 
-    // ---- フォルダーサイズの永続キャッシュの保存（#1415） ----
+    // ---- Saving the persistent folder-size cache (#1415) ----
 
-    /// キャッシュとリポジトリ（一時ディレクトリ）を据えた state。`config_repository` は
-    /// 付けない——キャッシュは別ファイルなので、設定の保存先が無くても保存されるべき。
+    /// A state with a cache and a repository (a temporary directory) installed. No
+    /// `config_repository` is attached — the cache is a separate file, so it should be saved even
+    /// when there is no save destination for the settings.
     fn state_with_folder_size_cache() -> (
         WindowState,
         std::sync::Arc<crate::application::folder_size_cache::FolderSizeCache>,
@@ -2228,7 +2345,8 @@ mod tests {
         );
     }
 
-    /// 変更があれば `save_config` がキャッシュを書き出す（`config_repository` が無くても）。
+    /// If there is a change, `save_config` writes out the cache (even without a
+    /// `config_repository`).
     #[test]
     fn save_config_writes_a_changed_folder_size_cache() {
         let (state, cache, path, _dir) = state_with_folder_size_cache();
@@ -2241,13 +2359,16 @@ mod tests {
                 &path,
             )
             .load();
-        assert_eq!(saved.len(), 1, "保存されていない");
+        assert_eq!(saved.len(), 1, "it was not saved");
         assert_eq!(saved[0].bytes, 42);
-        assert!(!cache.take_dirty(), "保存できたら印は下りるはず");
+        assert!(
+            !cache.take_dirty(),
+            "once saved, the mark should be lowered"
+        );
     }
 
-    /// 変更が無ければ書かない（`save_config` は終了時以外の節目でも呼ばれ、そのたびに
-    /// UI スレッドで全件を書き直すことになる）。
+    /// Nothing is written if there is no change (`save_config` is also called at junctures other
+    /// than exit, and each time it would rewrite every entry on the UI thread).
     #[test]
     fn save_config_skips_an_unchanged_folder_size_cache() {
         let (state, cache, path, _dir) = state_with_folder_size_cache();
@@ -2256,14 +2377,16 @@ mod tests {
 
         LayoutController::save_config(&state, None);
 
-        assert!(!path.exists(), "変更が無いのに書いている");
+        assert!(!path.exists(), "it wrote although there was no change");
     }
 
-    /// 保存に失敗したら印を立て直し、次の保存機会で再試行できるようにする。
+    /// If saving fails, the mark is raised again so that it can be retried at the next save
+    /// opportunity.
     #[test]
     fn a_failed_folder_size_cache_save_stays_dirty() {
         let (mut state, cache, _path, dir) = state_with_folder_size_cache();
-        // 存在しないディレクトリの下を保存先にして、書き込みを失敗させる。
+        // Make the write fail by using a location under a nonexistent directory as the save
+        // destination.
         state.services.folder_size_cache_repository = Some(std::sync::Arc::new(
             crate::infrastructure::folder_size_cache_repository::FolderSizeCacheRepository::new(
                 dir.path().join("missing").join("folder_sizes.toml"),
@@ -2273,6 +2396,9 @@ mod tests {
 
         LayoutController::save_config(&state, None);
 
-        assert!(cache.take_dirty(), "失敗したのに印が下りたまま");
+        assert!(
+            cache.take_dirty(),
+            "the mark stayed lowered although it failed"
+        );
     }
 }

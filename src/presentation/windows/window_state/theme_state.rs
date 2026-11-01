@@ -6,7 +6,7 @@ pub struct ThemeState {
     pub language: Option<String>,
     pub h_font: Option<HFONT>,
     pub ui_font: Option<HFONT>,
-    /// ステータスバー等の補助情報用フォント（タイプランプ Caption 12px。#673）
+    /// Font for auxiliary information such as the status bar (type ramp Caption, 12px; #673)
     pub caption_font: Option<HFONT>,
 }
 
