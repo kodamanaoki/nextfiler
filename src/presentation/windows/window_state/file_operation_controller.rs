@@ -7,15 +7,15 @@ mod operations;
 mod pin;
 mod similar_sort;
 
-/// 条件付き削除（#2240）の走査待ち情報。`WindowState` のフィールド型として外からも見える
-/// 必要がある。
+/// Scan-wait information for the conditional delete (#2240). It must be visible from outside as a
+/// field type of `WindowState`.
 pub use filtered_delete::PendingFilteredDelete;
-/// ダイアログを開く前に確定させた材料（#1942）。`AppMessage::ShowModalDialog` が運ぶので、
-/// `operations` の外からも見える必要がある。
+/// Material fixed before the dialog is opened (#1942). `AppMessage::ShowModalDialog` carries it,
+/// so it must be visible from outside `operations`.
 pub use operations::{
     CompressRequest, ExtractRequest, PasteFollowUp, SplitRequest, TransferConfirmRequest,
 };
-/// 自動仕分け（#1368）のプレビューへ連れていく材料。`ModalDialogKind::SimilarSort` が運ぶ。
+/// Material carried to the auto-sort (#1368) preview. `ModalDialogKind::SimilarSort` carries it.
 pub use similar_sort::SimilarSortModal;
 
 use super::file_operation_logic::FileOperationLogic;
@@ -29,55 +29,61 @@ use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 use crate::presentation::windows::window_state::{NavigationController, StatusUiController};
 use windows::Win32::Foundation::HWND;
 
-/// 設定から解いた「転送の振る舞い」（#1583 / #1486）。
+/// The "transfer behavior" resolved from the settings (#1583 / #1486).
 ///
-/// **投入の直前に 1 回だけ引く**。前向きの転送（[`operations`]）と Redo（[`UndoController`]）が
-/// 同じこの 1 本を通るので、片方だけが古い設定や違う倒し方を使うことがない。Undo の戻し転送で
-/// アクセス権はここを通らない——あちらは設定ではなく、前向きのときに控えたスナップショットに
-/// 従う。フォルダーの更新日時にスナップショットは無く、戻し転送でも設定どおりに振る舞う。
+/// **Read exactly once, right before submission.** The forward transfer ([`operations`]) and the
+/// Redo ([`UndoController`]) both go through this one struct, so neither can use a stale setting
+/// or a different fallback. The access rights of an Undo's return transfer do not go through here
+/// — they follow the snapshot noted at forward time, not the settings. Folder modification times
+/// have no snapshot, so a return transfer behaves as the settings say.
 ///
-/// 項目を足すときも**設定を読む場所はこの 1 か所**にする。読む場所を増やすと、同じ操作の
-/// 途中で 2 つの世代の設定が混ざる。
+/// When adding a field, keep **this the only place that reads the settings**. A second reading
+/// place would mix two generations of the settings within one operation.
 pub(super) struct TransferPolicy {
-    /// コピー / 複製先のアクセス権の調整（#1583）。
+    /// Access-rights adjustment for the copy / duplicate destination (#1583).
     pub(super) copy_acl: crate::domain::acl::AclAction,
-    /// 移動先のアクセス権の調整（#1583）。
+    /// Access-rights adjustment for the move destination (#1583).
     pub(super) move_acl: crate::domain::acl::AclAction,
-    /// 作られたフォルダーの更新日時を出所へ揃えるか（#1486）。
+    /// Whether to align the modification time of created folders to the source (#1486).
     pub(super) preserve_dir_timestamps: bool,
-    /// 無人モードの既定動作（#1448）。`None` は衝突のたびに確認する現行挙動。
+    /// Default action of the unattended mode (#1448). `None` is the current behavior of asking at
+    /// every conflict.
     ///
-    /// **前向きの転送にだけ効かせる**。Undo の戻し転送はここを読まず常に `None` を渡す——
-    /// 戻し先に何かあるのは「取り消したい操作が上書きしていた」ときで、その既存を無人の
-    /// 方針で黙って処理すると、取り消しが 2 度目の破壊になる。
+    /// **Applies to the forward transfer only.** The Undo's return transfer never reads this and
+    /// always passes `None` — if something exists at the restore destination, it is because "the
+    /// operation to undo had overwritten it", and silently handling that existing item under an
+    /// unattended policy would make the Undo a second destruction.
     ///
-    /// 宛先入力ダイアログを通る転送では、ここが**コンボの初期値**になり、確定時の選択で
-    /// **この 1 件だけ**上書きされる（#2017）。設定には書き戻さないので、次の転送も Redo も
-    /// また設定の値から始まる。
+    /// For a transfer that goes through the destination-input dialog, this becomes the **initial
+    /// value of the combo** and is overridden for **this one transfer only** by the choice at
+    /// confirmation (#2017). It is not written back to the settings, so the next transfer and the
+    /// Redo start again from the settings value.
     pub(super) unattended: Option<crate::domain::job_ui::UnattendedPolicy>,
-    /// 更新日時を「同時刻」とみなす許容差（#1485）。上書き確認ダイアログの「新しい」印に効く。
+    /// Tolerance within which modification times count as "the same time" (#1485). It affects the
+    /// "newer" marker of the overwrite confirmation dialog.
     ///
-    /// **Undo の戻し転送でも設定どおり**（`unattended` と違う）。無人モードは「何をするか」を
-    /// 決めるので戻し転送では黙らせるが、こちらは「何を新しいと表示するか」で、書き換える
-    /// ものを増やさない。
+    /// **Follows the settings even in the Undo's return transfer** (unlike `unattended`). The
+    /// unattended mode decides "what to do", so it is silenced in a return transfer; this one
+    /// decides "what to display as newer" and does not increase what gets rewritten.
     pub(super) timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
-    /// コピー後に出所と宛先を読み直して照合するか（#1387）。コピーにだけ効く（移動は
-    /// [`verify_move`](Self::verify_move)）。
+    /// Whether to re-read and check the source and destination after a copy (#1387). Affects
+    /// copies only (a move uses [`verify_move`](Self::verify_move)).
     ///
-    /// 宛先入力ダイアログでは初期値になり、確定時の選択で 1 件だけ上書きされる。設定には
-    /// 書き戻さない。
+    /// It becomes the initial value in the destination-input dialog and is overridden for one
+    /// transfer only by the choice at confirmation. It is not written back to the settings.
     pub(super) verify: bool,
-    /// 移動で出所を消す前に出所と宛先を照合するか（#2621）。移動にだけ効く。規約は
-    /// [`verify`](Self::verify) と同じ。
+    /// Whether to check the source against the destination before a move deletes the source
+    /// (#2621). Affects moves only. The convention is the same as [`verify`](Self::verify).
     pub(super) verify_move: bool,
 }
 
 impl TransferPolicy {
-    /// 設定 1 世代から解く。**綴りの解釈は `AppConfig` 側の窓口が持つ**ので、ここは
-    /// 「どのキーを見るか」だけを決める。
+    /// Resolves from one generation of the settings. **The window on the `AppConfig` side owns
+    /// the interpretation of the spelling**, so this only decides "which key to look at".
     ///
-    /// [`transfer_policy`] から切り出してあるのは、`WindowState` を組まずに写像を測れる
-    /// ようにするため——設定が届いていないことは、届いた先を見るテストでは分からない。
+    /// It is split out of [`transfer_policy`] so the mapping can be measured without building a
+    /// `WindowState` — that a setting did not arrive cannot be seen by a test that looks at the
+    /// place it arrived.
     pub(super) fn from_config(config: &crate::domain::config::AppConfig) -> Self {
         Self {
             copy_acl: config.copy_acl_action(),
@@ -90,9 +96,10 @@ impl TransferPolicy {
         }
     }
 
-    /// ジョブ投入用の [`TransferBehavior`] を組む。`acl` だけは転送の向き（コピー / 移動）と
-    /// Undo の戻し転送で変わるので、呼び出し側が渡す。`is_move` は検証の旗をどちらの設定から
-    /// 取るか（移動なら `verify_move`、コピーなら `verify`）を決める。
+    /// Builds the [`TransferBehavior`] for job submission. Only `acl` varies with the transfer
+    /// direction (copy / move) and with the Undo's return transfer, so the caller passes it.
+    /// `is_move` decides which setting the verification flag is taken from (`verify_move` for a
+    /// move, `verify` for a copy).
     ///
     /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
     pub(super) fn behavior(
@@ -114,7 +121,8 @@ impl TransferPolicy {
     }
 }
 
-/// 設定から [`TransferPolicy`] を解く。規約は同型のドキュメントを参照。
+/// Resolves the [`TransferPolicy`] from the settings. See the documentation of the type for the
+/// convention.
 pub(super) fn transfer_policy(state: &WindowState) -> TransferPolicy {
     let config = state
         .services
@@ -125,11 +133,14 @@ pub(super) fn transfer_policy(state: &WindowState) -> TransferPolicy {
     TransferPolicy::from_config(&config)
 }
 
-/// 集中複写 / 集中移動（#1479）で所在を名前へ畳むときの区切り文字。
+/// The separator character used when flatten copy / flatten move (#1479) folds the location into
+/// a name.
 ///
-/// [`TransferPolicy`] へ入れていないのは、あれが**ジョブへ渡す方針**（`TransferBehavior`）に
-/// 落ちる値の束だから。区切り文字はジョブより手前——選択を [`TransferSource`] へ組む時点で
-/// 名前に畳まれて消える——ので、同じ器へ入れると「ジョブまで運ばれる値」に見えてしまう。
+/// It is not put into [`TransferPolicy`] because that is a bundle of values that land in the
+/// **policy handed to the job** (`TransferBehavior`). The separator lives before the job — it is
+/// folded into the name and disappears at the point where the selection is assembled into a
+/// [`TransferSource`] — so putting it into the same container would make it look like "a value
+/// carried all the way to the job".
 ///
 /// [`TransferSource`]: crate::domain::file_system::TransferSource
 pub(super) fn flatten_separator(state: &WindowState) -> char {
@@ -142,8 +153,8 @@ pub(super) fn flatten_separator(state: &WindowState) -> char {
         .flatten_separator()
 }
 
-/// スマートペースト（#1367）の名前書式。未設定は `None`（既定への倒しは
-/// [`paste_file_stem`](crate::application::smart_paste::paste_file_stem) が持つ）。
+/// The name format of the smart paste (#1367). Unset is `None` (falling to the default is owned
+/// by [`paste_file_stem`](crate::application::smart_paste::paste_file_stem)).
 pub(super) fn paste_name_format(state: &WindowState) -> Option<String> {
     state
         .services
@@ -155,7 +166,8 @@ pub(super) fn paste_name_format(state: &WindowState) -> Option<String> {
         .map(str::to_string)
 }
 
-/// クリップボード履歴（#1433）の保持世代数。設定が読めなければ既定。
+/// Number of generations the clipboard history (#1433) keeps. The default if the settings cannot
+/// be read.
 pub(super) fn clipboard_history_size(state: &WindowState) -> usize {
     state
         .services
@@ -169,16 +181,19 @@ pub(super) fn clipboard_history_size(state: &WindowState) -> usize {
 pub struct FileOperationController;
 
 impl FileOperationController {
-    /// 単独リネームの完了時、カーソルの追従先（`select_after_op`）を**実際の宛先の名前**へ
-    /// 差し替える（#2353）。
+    /// When a single rename completes, replaces the cursor's following target
+    /// (`select_after_op`) with the **name of the actual destination** (#2353).
     ///
-    /// 投入時に積むのは利用者が打った名前（計画）だが、ローカルは衝突回避でシェルが `b (2).txt`
-    /// のような別名を付けることがある。計画の名前のままだと再列挙後のカーソルが、衝突した
-    /// **他人のファイル**（`b.txt`）へ乗る。実宛先は完了通知の実績（`transfer_undo`）でしか
-    /// 分からず、再列挙（`refresh_ui_after_op`）はこの後に走るので、その前に差し替える。
+    /// What is queued at submission is the name the user typed (the plan), but locally the shell
+    /// may give an alias such as `b (2).txt` to avoid a conflict. With the planned name left
+    /// as it is, the cursor after the re-listing would land on the conflicting **file of someone
+    /// else** (`b.txt`). The actual destination is known only from the results of the completion
+    /// notification (`transfer_undo`), and the re-listing (`refresh_ui_after_op`) runs after
+    /// this, so the replacement is done before it.
     ///
-    /// 対象は「計画の名前を追従先に持ち、いま計画の親フォルダーを見ている」アクティブタブ
-    /// だけ（別フォルダーへ移ったタブや別の追従先を持つタブには触れない）。
+    /// The target is only the active tab that "has the planned name as its following target and
+    /// is currently viewing the parent folder of the plan" (a tab that moved to another folder or
+    /// has another following target is left alone).
     fn retarget_rename_cursor(
         state: &mut WindowState,
         job_id: crate::application::job_manager::JobId,
@@ -211,8 +226,9 @@ impl FileOperationController {
         };
         for pane in &mut state.ui.pane_manager.panes {
             let tab = pane.active_tab_mut();
-            // 現在地は計画の親そのものか、その祖先（平坦化表示は祖先から配下の項目を並べる。
-            // self-review low）。空の現在地（疑似ルート）は何の祖先とも見なさない。
+            // The current location is the plan's parent itself or an ancestor of it (the flattened
+            // view lists the items beneath from an ancestor; self-review low). An empty current
+            // location (a pseudo root) is not regarded as an ancestor of anything.
             let here = tab.navigator.get_current_path().to_fs_path();
             if tab.select_after_op.as_deref() == Some(planned.as_str())
                 && !here.as_os_str().is_empty()
@@ -237,25 +253,30 @@ impl FileOperationController {
             subjects,
         } = payload;
 
-        // 結果データを専用の `AppMessage` バリアントで運ぶジョブ（`CompletionRoute::Dedicated`）は
-        // 汎用の進捗ダイアログ・processing カウント・`refresh_ui_after_op`
-        // (= refresh_all_panes + sync_tree) には載せない。`run_job` が全ジョブについて必ず
-        // `notify_complete` を呼ぶため、ここが無視ガードになる。
+        // A job that carries its result data in a dedicated `AppMessage` variant
+        // (`CompletionRoute::Dedicated`) is not put on the generic progress dialog, the
+        // processing count, or `refresh_ui_after_op` (= refresh_all_panes + sync_tree). Because
+        // `run_job` always calls `notify_complete` for every job, this is the ignore guard.
         //
-        // ここを抜けると各ジョブの完了で全ペイン再列挙が走り、その再列挙がさらに読み取り系ジョブを
-        // 投入する無限ループに陥る（#477 で `ROLE_RESOLVE` の漏れによりフリッカが発生。プレビューも
-        // refresh→選択リセット→再投入→完了→refresh のループになり得るため #795 で追加）。ループに
-        // ならなくても、背景ソート（#540）は完了ごとに全ペイン再列挙を招き、重いソートを UI
-        // スレッドから外した意図をその再列挙が相殺していた（#1098）。
+        // Falling through here would run an all-pane re-listing on every job completion, and that
+        // re-listing would submit further read-type jobs, ending in an infinite loop (in #477 a
+        // missed `ROLE_RESOLVE` caused flicker; the preview could also become a loop of
+        // refresh -> selection reset -> resubmit -> complete -> refresh, so it was added in #795).
+        // Even without a loop, the background sort (#540) would invite an all-pane re-listing on
+        // every completion, and that re-listing offset the intent of taking the heavy sort off the
+        // UI thread (#1098).
         //
-        // どの操作種別がどちら扱いかは `define_file_ops!`（application 層）が定数と同じ入力から
-        // 宣言する。ここに列挙を持たないので、新しいジョブを足したときの載せ忘れは起きない。
+        // Which operation kind is treated which way is declared by `define_file_ops!` (application
+        // layer) from the same input as the constants. No enumeration is kept here, so a new job
+        // cannot be forgotten to be listed.
         //
-        // ただし**ジョブ本体が panic した**ときだけは、専用メッセージが出ないので待ちが誰にも
-        // 外されない（`in_flight_listing` などが残る, #2646）。そのときも汎用経路へは載せない。
-        // 種別ごとの解き方は `release_dedicated_wait` が持ち、Dedicated の全種別が腕を持つことは
-        // テストで表明する。作り直せる種別は専用メッセージの失敗版を投函し、作り直せない種別は
-        // そこで待ちを直接外す。panic 以外の `Err`（キャンセル等）と `Ok` は従来どおり何もしない。
+        // Only when **the job body panicked**, no dedicated message comes out, so nobody releases
+        // the wait (`in_flight_listing` and the like remain, #2646). Even then it is not put on
+        // the generic route. How to release each kind is owned by `release_dedicated_wait`, and a
+        // test asserts that every Dedicated kind has an arm. A kind that can be rebuilt posts the
+        // failure version of its dedicated message, and a kind that cannot be rebuilt releases the
+        // wait directly there. An `Err` other than a panic (cancellation, etc.) and an `Ok` do
+        // nothing, as before.
         if file_op::completion_route(op_type) == CompletionRoute::Dedicated {
             if let Err(err) = &result
                 && crate::application::job_manager::is_job_panic(err)
@@ -281,85 +302,101 @@ impl FileOperationController {
             return;
         }
 
-        // 内蔵コマンドの列（#1536）へ結末を渡す。次へ進むかの判断はここではしない——完了処理の
-        // 残り（再列挙の投入）が済んでから、配送の出口が見直しを投函する。
+        // Hand the outcome to the built-in command sequence (#1536). Whether to proceed to the next
+        // step is not decided here — after the rest of the completion handling (submitting the
+        // re-listing) is done, the exit of the delivery posts a re-check.
         super::CommandSequenceController::on_job_complete(state, job_id, &result);
 
-        // ツリー由来の操作元の控え（#1306）は**このジョブのぶんだけ**を取り出す。ここで
-        // 必ず取り除くので、再列挙しない完了経路（`GenericNoRefresh`）でもエントリは残らない。
+        // Take out the note of the tree-originated operation source (#1306) for **this job only**.
+        // It is always removed here, so no entry remains even on a completion route that does not
+        // re-list (`GenericNoRefresh`).
         let operated_parent = state
             .ui
             .tree_view_state
             .pending_parent_reloads
             .remove(&job_id);
 
-        // サブツリー一括適用（#485）: 走査ジョブが集めた子孫 URL 群へスナップショットを
-        // この UI スレッドで適用・保存する（config 書き込みを UI スレッド単独に保つ）。成功時のみ
-        // 適用し、キャンセル・エラー時は部分適用を避ける。ダイアログ close・processing カウント
-        // デクリメント・refresh は以降の汎用完了経路に委ねる（早期 return しない）。
+        // Batch application to a subtree (#485): apply and save the snapshot, on this UI thread, to
+        // the group of descendant URLs the scan job collected (keeping config writes on the UI
+        // thread alone). It is applied only on success, avoiding a partial application on
+        // cancellation or error. Closing the dialog, decrementing the processing count and the
+        // refresh are left to the generic completion route that follows (no early return).
         //
-        // 保存失敗は `result` とは別の失敗なので、履歴（#2020）へは**こちらを実効結果として**
-        // 渡す。走査ジョブ自体は `Ok` で返っているため、`result` だけを見ると 1 件も保存されず
-        // 失敗ダイアログが出た操作が履歴で「成功」になる（PR#2065 レビュー P2）。
+        // A save failure is a failure separate from `result`, so **this is passed as the
+        // effective result** to the history (#2020). The scan job itself returned `Ok`, so looking
+        // only at `result` would record an operation for which not one item was saved and a
+        // failure dialog appeared as a "success" in the history (PR#2065 review P2).
         let mut save_failure: Option<AppError> = None;
         if op_type == file_op::APPLY_VIEW_PROPS
             && let Some((collected, snapshot)) = state.ui.pending_apply_view_props.remove(&job_id)
             && result.is_ok()
             && let Err(save_err) = Self::apply_collected_view_props(state, &collected, &snapshot)
         {
-            // 保存失敗（権限不足・ディスク障害・シリアライズ失敗）を握り潰さず明示する。
-            // 握り潰すと 1 件も永続化されていないのに成功扱いで進捗ダイアログが閉じ、ユーザーが
-            // 適用できたと誤認する（#485 レビュー P2）。
+            // Surface the save failure (insufficient permission, disk fault, serialization
+            // failure) instead of swallowing it. Swallowing it would close the progress dialog as
+            // a success although not one item was persisted, and the user would wrongly believe
+            // it was applied (#485 review P2).
             Self::handle_error(window, op_type, &save_err);
             save_failure = Some(save_err);
         }
 
-        // フォルダー同期（#940）の走査完了。プレビューはこの関数の末尾（進捗ダイアログを
-        // 閉じたあと）で出すため、ここでは待ち情報を取り出すだけにする。取り出しはどの結末
-        // （成功・失敗・キャンセル）でも行い、エントリを残さない。
+        // Scan completion of the folder sync (#940). The preview is shown at the end of this
+        // function (after the progress dialog is closed), so only the wait information is taken
+        // out here. It is taken out on every outcome (success, failure, cancellation) and no entry
+        // is left behind.
         let scanned = state.ui.pending_folder_sync.remove(&job_id);
 
-        // ファイル検証（#643）の計算完了。結果ダイアログも同期プレビューと同じ理由で、
-        // 進捗ダイアログを閉じたあと（この関数の末尾）に出す。取り出しはどの結末でも行う。
+        // Completion of the computation of the file verification (#643). For the same reason as
+        // the sync preview, the result dialog is also shown after the progress dialog is closed
+        // (the end of this function). It is taken out on every outcome.
         let hashed = state.ui.pending_file_verify.remove(&job_id);
 
-        // チェックサムファイルの作成・検証（#1391）。トーストと結果ダイアログは進捗ダイアログを
-        // 閉じたあと（この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        // Creation and verification of the checksum file (#1391). The toast and the result dialog
+        // come after the progress dialog is closed (the end of this function). It is taken out on
+        // every outcome and no entry is left behind.
         let checksum_created = state.ui.pending_create_checksum.remove(&job_id);
         let checksum_verified = state.ui.pending_verify_checksum.remove(&job_id);
 
-        // テキストの文字コード変換（#1369）の判定・変換。ダイアログとトーストは進捗ダイアログを
-        // 閉じたあと（この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        // Detection and conversion of the text character encoding (#1369). The dialog and the
+        // toast come after the progress dialog is closed (the end of this function). It is taken
+        // out on every outcome and no entry is left behind.
         let text_analyzed = state.ui.pending_analyze_text.remove(&job_id);
         let text_converted = state.ui.pending_convert_text.remove(&job_id);
 
-        // 画像の回転（#2016）。トーストと再エンコードの確認は進捗ダイアログを閉じたあと
-        // （この関数の末尾）。取り出しはどの結末でも行い、エントリを残さない。
+        // Image rotation (#2016). The toast and the confirmation of re-encoding come after the
+        // progress dialog is closed (the end of this function). It is taken out on every outcome
+        // and no entry is left behind.
         let images_rotated = state.ui.pending_rotate_images.remove(&job_id);
 
-        // 転送で運ばれなかった項目の一覧（#1904）。**取り出しはどの結末でも行い、エントリを
-        // 残さない**——失敗・キャンセルで終わった転送にも一覧は要る（むしろそこでこそ要る）。
-        // 一覧を出すかどうかは完了通知が `transfer_report` を載せてきたかで決まる。
+        // The list of items a transfer did not carry (#1904). **It is taken out on every outcome
+        // and no entry is left behind** — a transfer that ended in failure or cancellation also
+        // needs the list (indeed it is needed most there). Whether to show the list is decided by
+        // whether the completion notification carried a `transfer_report`.
         let transfer_pending = state.ui.pending_transfer_report.remove(&job_id);
 
-        // 重複ファイル検索（#879）の走査完了。同上。
+        // Scan completion of the duplicate file search (#879). Same as above.
         let duplicates = state.ui.pending_duplicate_scan.remove(&job_id);
 
-        // 条件付き削除（#2240）の確認前走査の完了。取り出しはどの結末でも行い、エントリを
-        // 残さない。`FilteredDeleteScanJob` が `Err` を返すのはキャンセルだけ（読めなかった
-        // 起点や枝は `unfinished_count` へ数えて `Ok`）で、確認を出す状況ではない。
+        // Completion of the pre-confirmation scan of the conditional delete (#2240). It is taken
+        // out on every outcome and no entry is left behind. `FilteredDeleteScanJob` returns `Err`
+        // only for cancellation (an origin or branch that could not be read is counted into
+        // `unfinished_count` and returns `Ok`), and that is not a situation in which to show the
+        // confirmation.
         let filtered_delete = state.ui.pending_filtered_delete.remove(&job_id);
 
-        // ブロックの解除（#1373）が実際に消した件数。取り出しはどの結末でも行い、エントリを
-        // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        // The count actually removed by the unblocking (#1373). It is taken out on every outcome
+        // and no entry is left behind. The toast comes after the progress dialog is closed (the
+        // end of this function).
         let unblocked = state.ui.pending_unblock.remove(&job_id);
 
-        // 一覧エクスポート（#1366）の書き出しの完了。取り出しはどの結末でも行い、エントリを
-        // 残さない。トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        // Completion of the write-out of the list export (#1366). It is taken out on every outcome
+        // and no entry is left behind. The toast comes after the progress dialog is closed (the
+        // end of this function).
         let exported = state.ui.pending_export_list.remove(&job_id);
 
-        // 一括フォルダー作成（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
-        // トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        // Result of the batch folder creation (#1365). It is taken out on every outcome and no
+        // entry is left behind. The toast comes after the progress dialog is closed (the end of
+        // this function).
         let create_dirs = state.ui.pending_create_dirs.remove(&job_id).map(|outcome| {
             outcome
                 .lock()
@@ -367,8 +404,9 @@ impl FileOperationController {
                 .clone()
         });
 
-        // ファイル一括作成（#2678）の結果。取り出しはどの結末でも行い、エントリを残さない。
-        // トーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        // Result of the batch file creation (#2678). It is taken out on every outcome and no entry
+        // is left behind. The toast comes after the progress dialog is closed (the end of this
+        // function).
         let create_files = state
             .ui
             .pending_create_files
@@ -380,8 +418,9 @@ impl FileOperationController {
                     .clone()
             });
 
-        // フォルダー構造のコピー（#1365）の結果。取り出しはどの結末でも行い、エントリを残さない。
-        // クリップボードへの設定とトーストは進捗ダイアログを閉じた後（この関数の末尾）。
+        // Result of the folder structure copy (#1365). It is taken out on every outcome and no
+        // entry is left behind. Setting the clipboard and the toast come after the progress dialog
+        // is closed (the end of this function).
         let dir_tree = state
             .ui
             .pending_copy_dir_tree
@@ -393,33 +432,42 @@ impl FileOperationController {
                     .clone()
             });
 
-        // フォルダー比較の内容比較（#1349）の完了。取り出しはどの結末でも行い、エントリを
-        // 残さない。マークは進捗ダイアログを閉じた後（この関数の末尾）。
+        // Completion of the content comparison of the folder comparison (#1349). It is taken out on
+        // every outcome and no entry is left behind. The marks come after the progress dialog is
+        // closed (the end of this function).
         let compared = state.ui.pending_compare_mark.remove(&job_id);
 
-        // 差分ツール用の取得（#1382）の完了。取り出しはどの結末でも行い、エントリを残さない。
-        // 起動（または一時ディレクトリの後始末）は進捗ダイアログを閉じた後（この関数の末尾）。
+        // Completion of the fetch for the diff tool (#1382). It is taken out on every outcome and
+        // no entry is left behind. The launch (or the cleanup of the temporary directory) comes
+        // after the progress dialog is closed (the end of this function).
         let diff_fetched = state.ui.pending_diff_fetch.remove(&job_id);
 
-        // リモート編集（#1458）の取得と書き戻しの完了。取り出しはどの結末でも行い、エントリを
-        // 残さない。エディターの起動と判定への受け渡しは進捗ダイアログを閉じた後（この関数の末尾）。
+        // Completion of the fetch and the write-back of the remote edit (#1458). It is taken out
+        // on every outcome and no entry is left behind. Launching the editor and handing over to
+        // the judgment come after the progress dialog is closed (the end of this function).
         let edit_fetched = state.ui.remote_edits.take_fetch(job_id);
         let edit_uploaded = state.ui.remote_edits.take_upload(job_id);
 
-        // 開くための取得（#2880）の完了。取り出しはどの結末でも行い、エントリを残さない。
-        // 関連付けでの起動（または一時ディレクトリの後始末）は進捗ダイアログを閉じた後（この関数の末尾）。
+        // Completion of the fetch for opening (#2880). It is taken out on every outcome and no
+        // entry is left behind. Launching through the association (or the cleanup of the temporary
+        // directory) comes after the progress dialog is closed (the end of this function).
         let open_fetched = state.ui.remote_opens.take_fetch(job_id);
 
-        // 新規フォルダー作成に続く move（#1412）。**実際に作られた場所**が要るので、
-        // 完了通知が運ぶ生成物のパスをここで取り出す（`transfer_undo` は下の
-        // `UndoController::handle_completion` へ渡すときに消費されるため、その前に読む）。
-        // 取り出しはどの結末でも行い、エントリを残さない。投入は進捗ダイアログを閉じた後
-        // （この関数の末尾）——ここで投入すると、閉じる処理が新しいジョブのダイアログを掴む。
+        // The move that follows a new-folder creation (#1412). The **location actually created**
+        // is needed, so the path of the created item carried by the completion notification is
+        // taken out here (`transfer_undo` is consumed when it is handed to
+        // `UndoController::handle_completion` below, so it is read before that). It is taken out
+        // on every outcome and no entry is left behind. The submission comes after the progress
+        // dialog is closed (the end of this function) — submitting here would make the closing
+        // handling grab the dialog of the new job.
         //
-        // 宛先は**各段の実パスの列**（親に近い順、末尾が作ったフォルダー）。1 項目の階層入力
-        // （#1365）は一括作成のジョブで作り、列は結果が運ぶ。`transfer_undo` の方は Undo の根
-        // （最上位の新しい段）で別物——`a\b` の `a` が既にあれば根は `a\b` だが、`a\b` 自体が
-        // 既にあれば根は無い。単一作成は段が 1 つなので、実績の 1 件がそのまま列になる。
+        // The destination is **the sequence of the real paths of each level** (closest to the
+        // parent first, the created folder last). The hierarchical input of one item (#1365) is
+        // created by the batch creation job, and the sequence is carried by its result. The
+        // `transfer_undo` side is the root of the Undo (the topmost new level) and is a different
+        // thing — if the `a` of `a\b` already exists the root is `a\b`, but if `a\b` itself
+        // already exists there is no root. A single creation has one level, so the one entry of
+        // the results becomes the sequence as it is.
         let created_dir: Option<Vec<std::path::PathBuf>> = match &create_dirs {
             Some(outcome) => outcome.chain.clone(),
             None => transfer_undo
@@ -433,21 +481,23 @@ impl FileOperationController {
             .remove(&job_id)
             .map(|p| (p, created_dir.clone()));
 
-        // 新規フォルダー作成に続く進入（#1483）。生成物のパスが要る理由も、`transfer_undo` を
-        // 消費される前に読む理由も、遷移を末尾まで遅らせる理由も 1 つ上と同じ。移動と違って
-        // **どちらか片方だけでも両方でも成立する**——両方なら移動を投入してからそのフォルダーへ
-        // 入る（中で移動の完了を見る形になる）。
+        // The entry that follows a new-folder creation (#1483). The reason the path of the created
+        // item is needed, the reason `transfer_undo` is read before it is consumed, and the reason
+        // the navigation is delayed to the end are the same as for the one above. Unlike the move,
+        // **either one alone or both works** — with both, the move is submitted and then the
+        // folder is entered (so the completion of the move is seen from inside).
         let enter_created_dir = state
             .ui
             .pending_enter_created_dir
             .remove(&job_id)
             .map(|p| (p, created_dir));
 
-        // クリップボード貼り付け（#873）の move 完了。**全トップレベル項目が実際に move された**
-        // と実績（`transfer_undo`）から確認できたときだけ切り取り元アプリへ
-        // `CFSTR_PERFORMEDDROPEFFECT` を申告する。失敗・キャンセルはもちろん、ジョブ結果が `Ok`
-        // でも競合スキップや部分コピーで残った項目があれば申告しない（元アプリの切り取り状態を
-        // 残し、ユーザーが貼り直せるようにする）。エントリはどの結末でも取り除く。
+        // Move completion of a clipboard paste (#873). `CFSTR_PERFORMEDDROPEFFECT` is declared to
+        // the cut-source app only when it can be confirmed from the results (`transfer_undo`)
+        // that **every top-level item was actually moved**. It is of course not declared on
+        // failure or cancellation, and even when the job result is `Ok`, it is not declared if an
+        // item remains because of a conflict skip or a partial copy (the cut state of the source
+        // app is left so the user can paste again). The entry is removed on every outcome.
         if let Some(pending) = state.ui.pending_paste_move.remove(&job_id)
             && result.is_ok()
             && operations::paste_move_completed(pending.top_level, transfer_undo.as_ref())
@@ -455,8 +505,9 @@ impl FileOperationController {
             Self::finish_paste_move(state, &pending.data, &pending.paths);
         }
 
-        // 他アプリの仮想ファイルの貼り付け（#874）で使った一時ディレクトリを片付ける。転送の
-        // 成否に依らず消す（失敗した転送の残骸を temp に積み上げない）。
+        // Clean up the temporary directory used by the paste of another app's virtual files
+        // (#874). It is deleted whether or not the transfer succeeded (the leftovers of a failed
+        // transfer are not piled up in temp).
         if let Some(temp_dir) = state.ui.pending_paste_temp.remove(&job_id)
             && let Err(e) = std::fs::remove_dir_all(&temp_dir)
         {
@@ -466,38 +517,44 @@ impl FileOperationController {
             );
         }
 
-        // 単独リネームの実宛先へカーソルの追従先を差し替える（#2353）。再列挙はこの後なので
-        // 間に合う。Undo 文脈（pending）を読むので、それを消費する履歴の解決より前に置く。
+        // Replace the cursor's following target with the actual destination of a single rename
+        // (#2353). The re-listing comes after this, so it is in time. It reads the Undo context
+        // (pending), so it is placed before the history resolution that consumes it.
         Self::retarget_rename_cursor(state, job_id, transfer_undo.as_ref());
 
-        // 永続操作ログ（#1449）の出どころ（通常 / 取り消し / やり直し）。Undo 文脈は次の
-        // `handle_completion` が取り除くので、その前に読む。
+        // The source (normal / Undo / Redo) for the persistent operation log (#1449). The Undo
+        // context is removed by the next `handle_completion`, so it is read before that.
         let log_origin = crate::presentation::components::operation_log::origin_of(
             state.ui.undo.pending.get(&job_id),
         );
 
-        // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
-        // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
-        // Opaque を記録し、全操作の厳密逆順を保つ。
+        // Resolution of the Undo history (#541, #560). Besides the stack moves of forward / Undo /
+        // Redo, for copy / move it records a Copy / Move record from `transfer_undo` (the
+        // destination actually created) if reversible, or an Opaque if irreversible, and keeps the
+        // strict reverse order of all operations.
         UndoController::handle_completion(state, job_id, op_type, result.is_ok(), transfer_undo);
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
-        // 完了時アクション（#1460）の台帳へ。全窓が落ち着けば見直しを**投函**する——この後に
-        // 続く投入（新規フォルダーへの移動・同期の実行）や列の次のステップより先に判定しない。
+        // To the ledger of the completion action (#1460). Once all windows settle, a re-check is
+        // **posted** — it is not judged ahead of the submissions that follow (the move into the
+        // new folder, running the sync) or of the next step of the sequence.
         crate::presentation::windows::finish_action::sync_window(state);
         let label = state.ui.pending_op_labels.remove(&job_id);
-        // 完了したジョブをセッション内履歴へ（#2020）。registry は notify_complete の前に消えて
-        // いるので、ここで受けた材料（ラベル・結果・報告）が履歴の全てになる。UI 側で確定した
-        // 失敗（ビュー設定の保存失敗）はジョブの結果より優先する。
+        // Put the completed job into the in-session history (#2020). The registry is gone before
+        // `notify_complete`, so the material received here (label, result, report) is all the
+        // history gets. A failure fixed on the UI side (the save failure of the view properties)
+        // takes priority over the job's result.
         let effective: Result<(), &AppError> = match &save_failure {
             Some(e) => Err(e),
             None => result.as_ref().map(|_| ()),
         };
         let completed =
             Self::completed_job_record(job_id, op_type, label, effective, transfer_report.as_ref());
-        // 永続操作ログ（#1449）へ。セッション内履歴と同じ材料に、ジョブが宣言した対象と出どころを
-        // 足す。対象を宣言しないジョブ（読むだけのもの）は載せない。**記録点はここ 1 か所**
-        // （`tests/operation_log_record_point_test.rs`）。書き込みは専用スレッドで、ここは投函だけ。
+        // To the persistent operation log (#1449). To the same material as the in-session history,
+        // add the subjects the job declared and the source. A job that declares no subjects (a
+        // read-only one) is not recorded. **The recording point is this one place**
+        // (`tests/operation_log_record_point_test.rs`). The write is on a dedicated thread, and
+        // this only posts.
         if let Some(subjects) = subjects {
             use crate::presentation::components::operation_log::{
                 entry_from, record_completed_job,
@@ -507,22 +564,26 @@ impl FileOperationController {
         state.ui.job_history.push(completed);
         StatusUiController::update_status_bar(state);
 
-        // 運ばれなかった項目の一覧（#1904）をこの後に出すなら、**同じことを言うモーダルを
-        // 先に重ねない**。`ItemsNotTransferred` は名前を畳んだ 1 行だが、一覧は同じ項目を
-        // 理由つきで並べ、そこから再試行までできる——厳密に上位の情報なので、2 枚出すと
-        // 「無人運転なのに確認を 2 回押す」ことになり `FOF_NOERRORUI` を足した意味が薄れる。
+        // If the list of items that were not transferred (#1904) is going to be shown afterwards,
+        // **do not stack a modal that says the same thing first**. `ItemsNotTransferred` is one
+        // line with the names folded, but the list shows the same items with reasons and even lets
+        // you retry from there — it is strictly higher-level information, so showing two would
+        // mean "pressing a confirmation twice despite unattended operation", weakening the point
+        // of having added `FOF_NOERRORUI`.
         //
-        // 抑止するのは**一覧を実際に出すときだけ**。報告する先が無ければ従来どおりモーダルを
-        // 出す（黙って飲み込まない）。
+        // Suppression is **only when the list is actually shown**. If there is nowhere to report
+        // to, the modal is shown as before (it is not silently swallowed).
         let report_will_explain = transfer_pending.is_some()
             && transfer_report
                 .as_ref()
                 .is_some_and(|r| !r.unfinished.is_empty());
-        // 一括フォルダー作成（#1365）は項目ごとの失敗を完了トーストが理由つきで伝える
-        // （`toast-create-dirs-partial`）ので、同じ失敗をエラーのモーダルで重ねない。
-        // 項目の失敗が無いのに `Err` のとき（書き込み非対応の FS など）は従来どおりモーダル。
+        // The batch folder creation (#1365) conveys per-item failures with reasons in the
+        // completion toast (`toast-create-dirs-partial`), so the same failure is not stacked with
+        // an error modal. When it is `Err` without any item failure (an FS that does not support
+        // writing, etc.), the modal is shown as before.
         let create_dirs_will_explain = create_dirs.as_ref().is_some_and(|o| !o.failed.is_empty());
-        // ファイル一括作成（#2678）も同じく、項目ごとの失敗は完了トーストが理由つきで伝える。
+        // The batch file creation (#2678) likewise conveys per-item failures with reasons in the
+        // completion toast.
         let create_files_will_explain = create_files.as_ref().is_some_and(|o| !o.failed.is_empty());
         if let Err(error) = &result
             && !matches!(error, AppError::OperationCancelled)
@@ -533,25 +594,27 @@ impl FileOperationController {
             Self::handle_error(window, op_type, error);
         }
 
-        // このジョブが保持していたダイアログのみを閉じる。開いている他のダイアログは、
-        // Exclusive レーンの残り件数が減った可能性があるので、それぞれのラベルを更新する。
+        // Close only the dialog this job held. For the other open dialogs, the remaining count of
+        // the Exclusive lane may have decreased, so update each of their labels.
         Self::close_progress_dialog(state, job_id);
         Self::refresh_progress_dialog_labels(state);
-        // 何も変えないジョブ（`GenericNoRefresh`）では再列挙もツリー再読込もしない（#643 の
-        // レビュー指摘 P2）。走らせても新しい情報は 1 つも得られないのに、両ペインの選択状態が
-        // 揺れ、クラウド FS では不要な一覧 API を叩く。フォーカスだけは戻す——進捗ダイアログを
-        // 閉じた分の後始末で、これは `refresh_ui_after_op` の末尾がやっていた仕事。
+        // A job that changes nothing (`GenericNoRefresh`) does neither the re-listing nor the tree
+        // reload (#643 review finding P2). Running them would gain no new information at all, yet
+        // the selection state of both panes would waver and a cloud FS would hit an unnecessary
+        // listing API. Only the focus is restored — it is the cleanup for closing the progress
+        // dialog, a job that the tail of `refresh_ui_after_op` used to do.
         match file_op::completion_route(op_type) {
             CompletionRoute::GenericNoRefresh => LayoutController::restore_focus(state),
-            // `Dedicated` は冒頭で早期 return 済み。ここへは来ない。
+            // `Dedicated` has already returned early at the top. It never comes here.
             CompletionRoute::Generic | CompletionRoute::Dedicated => {
                 Self::refresh_ui_after_op(state, window, operated_parent.map(|p| (p, op_type)))
             }
         }
 
-        // ブロックの解除（#1373）が成功して終わったら、消した件数をトーストで知らせる。列を
-        // 出していなければ画面上に変化が無く、フォルダーを再帰した結果は選択数からは分からない
-        // ため。失敗・キャンセルはエラー通知／利用者の意思なので数字は出さない。
+        // When the unblocking (#1373) ends in success, report the number removed with a toast.
+        // Unless the column is shown there is no change on the screen, and the result of recursing
+        // into folders cannot be told from the selection count. A failure or cancellation is an
+        // error notification / the user's intent, so no number is shown.
         if let Some(removed) = unblocked
             && result.is_ok()
         {
@@ -565,50 +628,55 @@ impl FileOperationController {
             }
         }
 
-        // 一覧エクスポート（#1366）が書き出した件数を知らせる。成功のときだけ（判断は
-        // `on_complete` の doc）。
+        // Report the count written out by the list export (#1366). Only on success (the judgment
+        // is in the doc of `on_complete`).
         if let Some(pending) = exported {
             super::ListExportController::on_complete(state, pending, &result);
         }
 
-        // フォルダー構造のコピー（#1365）。**成功のときだけ**クリップボードへ載せる——失敗は
-        // エラー通知（汎用経路）が、キャンセルは利用者の意思が表している。
+        // The folder structure copy (#1365). Put on the clipboard **only on success** — a failure
+        // is represented by the error notification (generic route), and a cancellation by the
+        // user's intent.
         if let Some(outcome) = dir_tree
             && result.is_ok()
         {
             Self::finish_copy_dir_tree(state, window, &outcome);
         }
 
-        // 一括フォルダー作成（#1365）の結果を知らせる。キャンセルは利用者の意思なので重ねない。
+        // Report the result of the batch folder creation (#1365). A cancellation is the user's
+        // intent, so nothing is stacked on it.
         if let Some(outcome) = create_dirs
             && !matches!(result, Err(AppError::OperationCancelled))
         {
             Self::show_create_dirs_toast(state, &outcome);
         }
 
-        // ファイル一括作成（#2678）の結果を知らせる。キャンセルは利用者の意思なので重ねない——
-        // ただし**キャンセルの前に失敗した項目があれば知らせる**。キャンセルでは `handle_error`
-        // も黙るので、ここで出さないとその失敗はどこにも現れない。
+        // Report the result of the batch file creation (#2678). A cancellation is the user's
+        // intent, so nothing is stacked on it — but **if an item failed before the cancellation,
+        // report it**. On cancellation `handle_error` is also silent, so unless it is shown here
+        // that failure appears nowhere.
         if let Some(outcome) = create_files
             && (!matches!(result, Err(AppError::OperationCancelled)) || !outcome.failed.is_empty())
         {
             super::BulkCreateController::show_outcome(state, &outcome);
         }
 
-        // 内容比較（#1349）が終わっていればマークする。中止・一覧の変化の扱いは
-        // `on_content_compare_complete` が決める（どちらもマークせずトーストで知らせる）。
+        // If the content comparison (#1349) has finished, mark. How an abort or a change of the
+        // listing is handled is decided by `on_content_compare_complete` (in both cases it does not
+        // mark and reports with a toast).
         if let Some(pending) = compared {
             super::FolderCompareController::on_content_compare_complete(state, pending, &result);
         }
 
-        // 差分ツール用の取得（#1382）が終わっていれば起動する。失敗・キャンセルなら一時
-        // ディレクトリを消す（判断は `on_fetch_complete`）。
+        // If the fetch for the diff tool (#1382) has finished, launch it. On failure or
+        // cancellation, delete the temporary directory (the judgment is in `on_fetch_complete`).
         if let Some(pending) = diff_fetched {
             super::DiffController::on_fetch_complete(window, pending, &result);
         }
 
-        // リモート編集（#1458）: 取得が済めばエディターを起動し、書き戻しが済めば判定へ返す
-        // （次に尋ねる内容・セッションを締めるかは判定が決める）。
+        // Remote edit (#1458): once the fetch is done, launch the editor, and once the
+        // write-back is done, return to the judgment (what to ask next and whether to close the
+        // session are decided by the judgment).
         if let Some(pending) = edit_fetched {
             super::RemoteEditController::on_fetch_complete(state, window, pending, &result);
         }
@@ -616,35 +684,39 @@ impl FileOperationController {
             super::RemoteEditController::on_upload_complete(state, window, id, &result);
         }
 
-        // 開くための取得（#2880）が終わっていれば、取得したコピーを関連付けで開く。失敗・
-        // キャンセルなら一時ディレクトリを消す（判断は `on_fetch_complete`）。
+        // If the fetch for opening (#2880) has finished, open the fetched copy through the
+        // association. On failure or cancellation, delete the temporary directory (the judgment is
+        // in `on_fetch_complete`).
         if let Some(pending) = open_fetched {
             super::RemoteOpenController::on_fetch_complete(state, window, pending, &result);
         }
 
-        // 同期の走査が終わっていればプレビューを出し、承認されたら実行を投入する（#940）。
-        // 進捗ダイアログを閉じた**後**に出す（先に出すと走査の進捗ダイアログの上に重なる）。
-        // 走査が失敗・キャンセルで終わった場合は差分が揃っていないので出さない。
+        // If the sync scan has finished, show the preview, and submit the execution once approved
+        // (#940). It is shown **after** the progress dialog is closed (shown earlier, it would
+        // overlap the progress dialog of the scan). If the scan ended in failure or cancellation,
+        // the differences are incomplete, so it is not shown.
         if let Some(pending) = scanned
             && result.is_ok()
         {
             super::FolderSyncController::on_scan_complete(window, pending);
         }
 
-        // ファイル検証（#643）の計算が終わっていれば結果を出す。同期プレビューと同じく
-        // 進捗ダイアログを閉じた**後**。`FileHashJob` が `Err` を返すのはキャンセルのときだけ
-        // （読めなかったファイルは結果の中に畳まれている）なので、`is_ok()` は「途中で
-        // 止められていない」を意味する——止めた直後に結果ダイアログが出るのは意図に反する。
+        // If the computation of the file verification (#643) has finished, show the result. As with
+        // the sync preview, **after** the progress dialog is closed. `FileHashJob` returns `Err`
+        // only on cancellation (files that could not be read are folded into the result), so
+        // `is_ok()` means "was not stopped midway" — a result dialog appearing right after the
+        // user stopped it goes against the intent.
         if let Some(pending) = hashed
             && result.is_ok()
         {
             super::FileVerifyController::on_hash_complete(window, pending);
         }
 
-        // チェックサムファイル（#1391）。作成は成功のときだけ件数を知らせる（判断は
-        // `on_create_complete`）。検証は `VerifyChecksumJob` が `Err` を返すのがキャンセルだけ
-        // （読めない行・ファイルは結果に畳まれている）なので、ファイル検証と同じく `is_ok()` で
-        // 「止められていない」ときだけ結果を出す。
+        // Checksum file (#1391). Creation reports the count only on success (the judgment is in
+        // `on_create_complete`). For verification, `VerifyChecksumJob` returns `Err` only on
+        // cancellation (lines and files that could not be read are folded into the result), so as
+        // with the file verification the result is shown only when `is_ok()`, i.e. "was not
+        // stopped".
         if let Some(pending) = checksum_created {
             super::ChecksumController::on_create_complete(state, pending, &result);
         }
@@ -654,10 +726,11 @@ impl FileOperationController {
             super::ChecksumController::on_verify_complete(window, pending);
         }
 
-        // テキストの変換（#1369）。判定は `AnalyzeTextJob` が `Err` を返すのがキャンセルだけ
-        // （読めないファイルは結果の行に畳まれている）なので `is_ok()` のときだけダイアログへ進む。
-        // 変換の件数と、書き込み途中の失敗で残した `.bak` の知らせは結末を問わず
-        // `on_convert_complete` が決める。
+        // Text conversion (#1369). For the detection, `AnalyzeTextJob` returns `Err` only on
+        // cancellation (files that could not be read are folded into the result rows), so it
+        // proceeds to the dialog only when `is_ok()`. The count of conversions and the notice of
+        // a `.bak` left by a failure midway through writing are decided by `on_convert_complete`
+        // regardless of the outcome.
         if let Some(pending) = text_analyzed
             && result.is_ok()
         {
@@ -667,34 +740,41 @@ impl FileOperationController {
             super::TextConvertController::on_convert_complete(state, pending, &result);
         }
 
-        // 画像の回転（#2016）。件数の知らせと、無劣化で回せなかった JPEG の再エンコードの確認
-        // （キャンセル以外の結末で、残っていれば）は `on_rotate_complete` が決める。
+        // Image rotation (#2016). The notice of the count and the confirmation of re-encoding the
+        // JPEGs that could not be rotated losslessly (on an outcome other than cancellation, if
+        // any remain) are decided by `on_rotate_complete`.
         if let Some(pending) = images_rotated {
             super::ImageRotateController::on_rotate_complete(state, window, pending, &result);
         }
 
-        // 転送で運ばれなかった項目があれば一覧を出す（#1904）。進捗ダイアログを閉じた**後**
-        // なのは同期プレビュー・ファイル検証と同じ理由。
+        // If there are items a transfer did not carry, show the list (#1904). **After** the
+        // progress dialog is closed, for the same reason as the sync preview and the file
+        // verification.
         //
-        // **`is_ok()` では絞らない。** 一覧を出す条件は「報せることがあるか」だけで、そこは
-        // `transfer_report` が `Some` かどうかがすでに表している（`run_job` が空の報告を
-        // 落としている）。`is_ok()` で絞ると、**取りこぼしがあったからこそ `Err` になった
-        // 転送**——`ItemsNotTransferred` を返す経路そのもの——で一覧が出なくなる。
+        // **Do not narrow by `is_ok()`.** The only condition for showing the list is "is there
+        // something to report", and that is already represented by whether `transfer_report` is
+        // `Some` (`run_job` drops empty reports). Narrowing by `is_ok()` would make the list not
+        // appear for **a transfer that became `Err` precisely because of misses** — the very
+        // route that returns `ItemsNotTransferred`.
         //
-        // **キャンセルだけは例外**。利用者が自分で止めた直後にモーダルを出すのは、止めた操作を
-        // もう一度確認させることになる。止めた時点までにスキップした項目は報せる相手が
-        // 求めていない情報で、ログには残る。
+        // **Only cancellation is an exception.** Showing a modal right after the user stopped it
+        // themselves would make them confirm the operation they stopped once more. The items
+        // skipped up to the point of stopping are information the audience did not ask for, and
+        // they remain in the log.
         //
-        // 取りこぼしが無く、包含マスクの展開が 0 件だっただけ（`nothing_matched`, #2577）なら、一覧
-        // ではなくトーストで知らせる。確認で承認した転送が何もせずに終わるのを黙って見せない
-        // ——メタデータ条件は入口で読めず、確認には名前などで残った件数が出ている。
+        // If there are no misses and the inclusion mask merely expanded to 0 items
+        // (`nothing_matched`, #2577), report with a toast instead of the list. Do not silently let
+        // a transfer approved at the confirmation end up doing nothing — a metadata condition
+        // cannot be read at the entrance, and the confirmation shows the count remaining by name
+        // and the like.
         if let (Some(pending), Some(report)) = (transfer_pending, transfer_report)
             && !matches!(result, Err(AppError::OperationCancelled))
         {
             if report.unfinished.is_empty() && report.nothing_matched {
                 if let Some(toast) = &mut state.ui.toast_manager {
                     use crate::presentation::components::toast_notification::ToastOptions;
-                    // トーストは幅が限られ折り返す（最大 8 行）ので、動詞を載せず読み切れる長さで短く言う。
+                    // A toast has limited width and wraps (at most 8 lines), so it states it
+                    // briefly, at a length that can be read through, without a verb.
                     toast.show(ToastOptions::info(crate::fl!(
                         "toast-transfer-nothing-matched"
                     )));
@@ -704,50 +784,56 @@ impl FileOperationController {
             }
         }
 
-        // 重複ファイル検索（#879）の走査が終わっていれば結果を出す。`is_ok()` の意味は
-        // `FileHashJob` と同じ——`DuplicateScanJob` が `Err` を返すのはキャンセルと、起点
-        // そのものが読めなかったときだけ。どちらも一覧を出す状況ではない（前者は止めた直後に
-        // 結果が出ることになり、後者は「重複はありません」と嘘をつくことになる）。
+        // If the scan of the duplicate file search (#879) has finished, show the result. `is_ok()`
+        // means the same as for `FileHashJob` — `DuplicateScanJob` returns `Err` only on
+        // cancellation and when the origin itself could not be read. Neither is a situation in
+        // which to show a list (the former would show a result right after the user stopped it,
+        // and the latter would lie with "No duplicate files were found").
         if let Some(pending) = duplicates
             && result.is_ok()
         {
             super::DuplicateFinderController::on_scan_complete(window, pending);
         }
 
-        // 条件付き削除（#2240）の走査が終わっていれば対象を確かめ、確認ダイアログへ進む。
-        // `is_ok()` の意味は重複ファイル検索と同じ。
+        // If the scan of the conditional delete (#2240) has finished, check the targets and
+        // proceed to the confirmation dialog. `is_ok()` means the same as for the duplicate file
+        // search.
         if let Some(pending) = filtered_delete
             && result.is_ok()
         {
             Self::on_filtered_delete_scan_complete(state, window, pending);
         }
 
-        // 作成に成功したときだけ、控えておいた選択項目をその中へ移動する（#1412）。失敗・
-        // キャンセルでは宛先が無いので何もしない（材料は上で取り除いてある）。
+        // Only when the creation succeeded, move the noted selected items into it (#1412). On
+        // failure or cancellation there is no destination, so nothing is done (the material was
+        // removed above).
         if let Some((pending, created)) = move_into_new_dir
             && result.is_ok()
         {
             Self::move_into_created_dir(state, window, pending, created);
         }
 
-        // 作成に成功したときだけ、そのフォルダーを開く（#1483）。移動の**後**に行う——
-        // 両方選ばれていたとき、`submit_transfer` が読む選択・進捗ラベルはまだ作成元の
-        // フォルダーのものであるべきで、先に遷移するとその足元が動く。
+        // Only when the creation succeeded, open that folder (#1483). Done **after** the move —
+        // when both were chosen, the selection and progress label that `submit_transfer` reads
+        // must still be those of the creation-source folder, and navigating first would move the
+        // ground under them.
         if let Some((pending, created)) = enter_created_dir
             && result.is_ok()
         {
             Self::enter_created_dir(state, window, pending, created);
         }
 
-        // 取り消し履歴で選んだ段の続き（#1463）。投入は進捗ダイアログを閉じた後（上の移動・
-        // 進入と同じ理由）。履歴の解決（`handle_completion`）が済んだ後なので、いま終わった
-        // 段が Redo へ移ったかをここで見られる。
+        // The continuation of the steps chosen in the Undo history (#1463). The submission comes
+        // after the progress dialog is closed (the same reason as the move and the entry above).
+        // The history resolution (`handle_completion`) is done by now, so here we can see whether
+        // the step that just finished moved to the Redo.
         UndoController::continue_selective_undo(state, window);
     }
 
-    /// フォルダー構造のコピー（#1365）の完了処理。行が無ければクリップボードに触れずに知らせ、
-    /// あれば CRLF 連結でテキストとして載せる。読めなかった枝があれば、その数を添えた警告にする
-    /// （載せた構造は**不完全**で、黙って成功と言ってはいけない）。
+    /// Completion handling of the folder structure copy (#1365). If there are no lines, report
+    /// without touching the clipboard; otherwise put it as text joined with CRLF. If there were
+    /// branches that could not be read, make it a warning with their number attached (the
+    /// structure put on the clipboard is **incomplete**, and it must not silently say success).
     fn finish_copy_dir_tree(
         state: &mut WindowState,
         window: HWND,
@@ -778,8 +864,9 @@ impl FileOperationController {
         }
     }
 
-    /// 一括フォルダー作成（#1365）の完了トースト。失敗が無ければ作成数（スキップがあれば
-    /// その件数も）を情報で、あればエラー寄りのトーストで最初の失敗とその理由を知らせる。
+    /// The completion toast of the batch folder creation (#1365). With no failures, it reports
+    /// the created count (and the skipped count, if any) as information; with failures, it
+    /// reports the first failure and its reason with an error-leaning toast.
     fn show_create_dirs_toast(
         state: &mut WindowState,
         outcome: &crate::application::job_manager::CreateDirsOutcome,
@@ -809,11 +896,12 @@ impl FileOperationController {
         }
     }
 
-    /// 開いている進捗ダイアログ全部の操作ラベルを、現在の残り件数に合わせて再構成する。
+    /// Rebuilds the operation labels of all open progress dialogs to match the current remaining
+    /// count.
     ///
-    /// 投入時（レーンを問わず）・他ジョブ完了時に呼び、開いている全ダイアログの残り件数表示を
-    /// 最新化する。件数そのものは `JobManager` の registry から引く
-    /// （[`Self::queued_exclusive_count`]）。
+    /// Called at submission (whatever the lane) and when another job completes, to bring the
+    /// remaining-count display of every open dialog up to date. The count itself is fetched from
+    /// the registry of `JobManager` ([`Self::queued_exclusive_count`]).
     pub(super) fn refresh_progress_dialog_labels(state: &WindowState) {
         let job_ids: Vec<_> = state.ui.progress_dialogs.keys().copied().collect();
         for job_id in job_ids {
@@ -831,14 +919,16 @@ impl FileOperationController {
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
-    /// 完了したジョブをセッション内履歴（#2020）の 1 件へ組む。
+    /// Assembles a completed job into one entry of the in-session history (#2020).
     ///
-    /// - `operation`: **`op_type` から引いた操作の名詞**（「コピー」「複製」「削除」）。
-    ///   ラベルの動詞（`progress-operation-copy` ＝「コピー中...」）は進捗ダイアログと
-    ///   実行中の一覧のための**進行形**で、終わった行に付けると「コピー中... | 成功」と読める
-    ///   （2026-09-12 の実機検証で実際にそう見えた）。ラベルから取るのは対象の要約だけ。
-    /// - `detail`: キャンセルでなければエラー本文（ロケール解決済み）を 1 行目に、報告が
-    ///   あれば運ばれなかった項目の一覧を続ける。
+    /// - `operation`: **the noun of the operation looked up from `op_type`** ("Copy",
+    ///   "Duplicate", "Delete"). The verb of the label (`progress-operation-copy` = "Copying...")
+    ///   is the **progressive form** for the progress dialog and the list of running jobs, and
+    ///   attached to a finished row it reads "Copying... | Succeeded" (it actually looked that way
+    ///   in the real-machine verification of 2026-09-12). Only the summary of the target is taken
+    ///   from the label.
+    /// - `detail`: unless canceled, the error body (locale-resolved) on the first line, followed
+    ///   by the list of items that were not carried if there is a report.
     fn completed_job_record(
         job_id: crate::application::job_manager::JobId,
         op_type: usize,
@@ -893,7 +983,7 @@ impl FileOperationController {
             error.as_deref(),
             &rows,
             &if report.is_some_and(|r| has_verify_rows(&r.unfinished)) {
-                // 運べたが一致しない行に「運ばれなかった」は合わない（#1387）。
+                // "Not carried" does not fit a row that was carried but does not match (#1387).
                 if is_move {
                     crate::fl!("job-list-detail-unfinished-verify-move", count = rows.len())
                 } else {
@@ -909,7 +999,8 @@ impl FileOperationController {
             id: job_id,
             operation,
             target,
-            // 0 件の報告（`nothing_matched`, #2577）は取りこぼしではないので「一部未転送」にしない。
+            // A report of 0 items (`nothing_matched`, #2577) is not a miss, so it is not made
+            // "Incomplete".
             outcome: outcome_of(result, report.is_some_and(|r| !r.unfinished.is_empty())),
             detail,
             at: chrono::Local::now(),
@@ -931,55 +1022,61 @@ impl FileOperationController {
         operated: Option<(crate::domain::virtual_path::VirtualPath, usize)>,
     ) {
         let _ = NavigationController::refresh_all_panes(state);
-        // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
+        // After a file operation the tree contents can change even if the path is unchanged, so
+        // force a re-sync.
         crate::presentation::panels::PanelHost::reload(state, hwnd);
-        // 再同期はカレントノード自身の子を取り直さない（#659 の規約）。ディレクトリ監視
-        // （#537）のある FS はイベントで差分が入るが、クラウド・接続型 FS には監視が無く、
-        // 作成・削除・移動がツリーへ反映されないままになる（#1306）。監視を持たない FS の
-        // ときだけ、カレントフォルダーの子を非同期で取り直す。
+        // The re-sync does not re-fetch the children of the current node itself (the convention
+        // of #659). An FS with directory watching (#537) gets the difference by events, but cloud
+        // and connection file systems have no watching, so creations, deletions and moves are
+        // left unreflected in the tree (#1306). Only for an FS without watching, re-fetch the
+        // children of the current folder asynchronously.
         super::TreeController::reload_unwatched_current_folders(state, hwnd, operated);
         LayoutController::restore_focus(state);
     }
 
-    /// 現在フォルダーの表示設定を、その配下すべてのサブフォルダーへ再帰適用する（#485・
-    /// Dolphin `ApplyViewPropsJob` 相当）。確認ダイアログの後、開始フォルダーの実効ビュー設定を
-    /// スナップショットし、サブツリー走査ジョブ（Concurrent レーン）を投入する。実際の config
-    /// 書き込みは完了通知を受けて UI スレッド（[`apply_collected_view_props`]）で行う。
+    /// Recursively applies the view settings of the current folder to all the subfolders beneath
+    /// it (#485, equivalent to Dolphin's `ApplyViewPropsJob`). After the confirmation dialog, it
+    /// snapshots the effective view settings of the starting folder and submits a subtree scan
+    /// job (Concurrent lane). The actual config write is done on the UI thread
+    /// ([`apply_collected_view_props`]) upon receiving the completion notification.
     pub fn apply_view_props_to_subtree(state: &mut WindowState, window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let pane = &state.ui.pane_manager.panes[active_idx];
         let current = pane.get_current_path().clone();
         let fs = pane.get_current_fs();
 
-        // 実ディレクトリツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱・
-        // PC のようなファイルシステムでない Shell、`is_non_folder_listing`、#2298）は
-        // 対象外。これらは開始時の疑似 FS が子を列挙できず走査が直下で破綻し、子孫を全置換だけして
-        // サブツリーへ適用しない不整合を起こすため、この入口で必ず弾く（#485 レビュー P1）。
+        // Anything other than a real directory tree (search results, the section pseudo roots
+        // pinned/drives/cloud, the Recycle Bin, a Shell that is not a file system such as This PC;
+        // `is_non_folder_listing`, #2298) is out of scope. For these the starting pseudo FS cannot
+        // enumerate children and the scan breaks down right below, causing an inconsistency that
+        // replaces all the descendants but never applies to the subtree, so they are always
+        // rejected at this entrance (#485 review P1).
         if !crate::presentation::utils::supports_apply_view_props(&current) {
             LayoutController::restore_focus(state);
             return;
         }
 
-        // 確認ダイアログ（警告のみ・件数は事前カウントしない）は**投函して開く**（#1957）。
-        // ここは `dispatch_commands!` の腕から `&mut WindowState` を握ったまま来るので、
-        // `MessageBoxW` の中で再入した `wnd_proc` が作る借用と重なる。**対象は押した時点で
-        // 確定させて連れていく**——モーダル中もナビゲーションは配送されるので、閉じた後に
-        // カレントを引き直すと別のフォルダーへ適用される。
+        // The confirmation dialog (a warning only; the count is not pre-counted) is **posted and
+        // opened** (#1957). This is reached from an arm of `dispatch_commands!` while still
+        // holding `&mut WindowState`, so it would overlap the borrow made by the `wnd_proc`
+        // re-entered inside `MessageBoxW`. **The target is fixed at the moment of the press and
+        // carried along** — navigation is also dispatched during the modal, so re-fetching the
+        // current location after it closes would apply to a different folder.
         Self::post_modal(
             window,
             ModalDialogKind::ApplyViewPropsConfirm { current, fs },
         );
     }
 
-    /// 表示設定のサブツリー適用を確認し、承認されたら走査ジョブを投入する
-    /// （[`ModalDialogKind::ApplyViewPropsConfirm`] の配送先, #1957）。
+    /// Confirms the subtree application of the view settings and, if approved, submits the scan
+    /// job (the delivery destination of [`ModalDialogKind::ApplyViewPropsConfirm`], #1957).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）。門番（対象が実ディレクトリツリーか）は
-    /// [`Self::apply_view_props_to_subtree`] で済んでいる。
+    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper (whether the
+    /// target is a real directory tree) is already done in [`Self::apply_view_props_to_subtree`].
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn confirm_apply_view_props(
         window: HWND,
         current: crate::domain::virtual_path::VirtualPath,
@@ -987,17 +1084,17 @@ impl FileOperationController {
     ) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.services.dialog_service.clone())
         else {
             return;
         };
-        // --- 2. モーダル中: 借用ゼロ ---
+        // --- 2. During the modal: zero borrows ---
         let title = crate::fl!("confirm-apply-viewprops-title");
         let message = crate::fl!("confirm-apply-viewprops-message");
         let confirmed = dialog_service.show_confirm_dialog(Some(window), &title, &message);
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -1008,13 +1105,14 @@ impl FileOperationController {
         Self::start_apply_view_props(state, current, fs);
     }
 
-    /// 承認済みのサブツリー適用を投入する（#485、投函の分割は #1957）。
+    /// Submits an approved subtree application (#485; the split of the post is #1957).
     fn start_apply_view_props(
         state: &mut WindowState,
         current: crate::domain::virtual_path::VirtualPath,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     ) {
-        // 開始フォルダーの実効ビュー設定（folder→defaults 解決）をスナップショットする。
+        // Snapshot the effective view settings of the starting folder (folder -> defaults
+        // resolution).
         let Some(repo) = state.services.config_repository.clone() else {
             return;
         };
@@ -1022,8 +1120,9 @@ impl FileOperationController {
             .load()
             .resolved_view_properties(&current.to_canonical_url());
 
-        // 収集先を走査ワーカーと共有し、投入時に採番された JobId へスナップショットとともに
-        // 紐付ける（完了通知でこのエントリを引いて config へ一括適用する）。
+        // Share the collection destination with the scan worker, and tie it together with the
+        // snapshot to the JobId numbered at submission (the completion notification looks up this
+        // entry and applies it to the config in one batch).
         let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let label = Some(super::OpLabel::new(crate::fl!(
             "progress-operation-apply-viewprops"
@@ -1043,9 +1142,10 @@ impl FileOperationController {
         }
     }
 
-    /// サブツリー走査ジョブ（#485）が集めた子孫フォルダー URL 群へ、スナップショットの
-    /// ビュー設定を UI スレッド上で一括適用・保存する（1 回の load→save）。config は
-    /// ロックを持たず UI スレッド単独書き込みが不変条件のため、走査ワーカーではなくここで書く。
+    /// Applies and saves the snapshot's view settings, in one batch on the UI thread (a single
+    /// load -> save), to the group of descendant folder URLs the subtree scan job (#485)
+    /// collected. The config has no lock and writing from the UI thread alone is the invariant,
+    /// so it is written here rather than in the scan worker.
     fn apply_collected_view_props(
         state: &mut WindowState,
         collected: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -1060,7 +1160,8 @@ impl FileOperationController {
         }
         let mut config = repo.load();
         config.apply_view_properties_to_many(urls, snapshot);
-        // 保存失敗は呼び出し側（完了ハンドラー）へ返し、ユーザーへ明示する。
+        // Return a save failure to the caller (the completion handler) so it is surfaced to the
+        // user.
         repo.save(&config)
             .map_err(|e| AppError::ConfigError(e.to_string()))
     }
@@ -1073,18 +1174,22 @@ impl FileOperationController {
         let job_id = payload.job_id;
         let info = payload.info;
 
-        // 以前はここで「表示中ダイアログと違う JobId の進捗は捨てる」早期 return を持っていた
-        // （Exclusive レーンは直列実行という前提の安全策）。しかし Concurrent レーンのジョブ
-        // （検証・重複検索・同期の走査・ビュー設定のサブツリー適用）は Exclusive のコピーと同時に
-        // 走り得るため、この前提は既に成立していなかった（#2021）。いまはジョブごとに 1 枚持つので
-        // ルーティングは `job_id` そのもので行う。
+        // This used to hold an early return that "discards progress whose JobId differs from the
+        // displayed dialog" (a safety measure on the premise that the Exclusive lane runs
+        // serially). But jobs on the Concurrent lane (verification, duplicate search, the sync
+        // scan, the subtree application of view settings) can run at the same time as an
+        // Exclusive copy, so that premise did not hold already (#2021). Now each job has its own
+        // dialog, so routing is done by the `job_id` itself.
 
-        // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する。
+        // total_items == 0 is the initialization notification of IFileOperation (before the
+        // scan), so it is ignored.
         //
-        // ただし対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）は 0 件でも作る
-        // ——一致がまだ 0 件のまま長く続く収集こそ、何も見えず中断もできない状況になる。この時点の
-        // `total_items` は「それまでに見つかった件数」で最終の件数ではないので、単一ファイル用の窓
-        // （1 件のとき）に固定しないよう複数用を選ばせる。
+        // However, when the collection of targets drags on (`ByteProgressScope::Collecting`,
+        // #2577), the dialog is created even at 0 items — a collection that stays at 0 matches for
+        // a long time is exactly the situation where nothing is visible and it cannot be aborted.
+        // The `total_items` at this point is "the count found so far", not the final count, so the
+        // multi-item variant is chosen so as not to pin it to the single-file window (the case of
+        // 1 item).
         let collecting =
             info.byte_scope == crate::domain::file_system::ByteProgressScope::Collecting;
         if !state.ui.progress_dialogs.contains_key(&job_id) && (info.total_items > 0 || collecting)
@@ -1113,17 +1218,20 @@ impl FileOperationController {
                     verifying: false,
                 },
             );
-            // 窓が開いた＝このジョブは走り出した＝もう順番待ちではない。他の窓の
-            // 「（残り N 件）」はこのジョブを待機として数えたまま止まっているので引き直す
-            // （#1475。並列実行では投入の直後に走り出すジョブがあり、次の投入か完了まで
-            // 隣の窓に「（残り 1 件）」が残った）。直列でも害は無い——走り出せるのは前の
-            // ジョブが完了した後で、そのときは完了側が既に引き直している。
+            // The window opened = this job started running = it is no longer waiting in line. The
+            // "(N queued)" of the other windows is stuck still counting this job as waiting, so
+            // re-fetch it (#1475. Under parallel execution some jobs start running right after
+            // submission, and "(1 queued)" remained in the neighboring window until the next
+            // submission or completion). It does no harm in serial execution either — a job can
+            // start running only after the previous job completed, and by then the completion side
+            // has already re-fetched it.
             Self::refresh_progress_dialog_labels(state);
         }
 
-        // コピーが済んで検証段階（#1387）に入った最初の進捗で、操作名へ「（検証中）」を添え、
-        // 速度推定をやり直す。コピー段階の総量・速度の観測を持ち越すと、総量が急に変わった
-        // 進捗として読まれて最初の推定が狂う。
+        // On the first progress after the copy is done and the verification stage (#1387) begins,
+        // attach "(verifying)" to the operation name and redo the speed estimate. Carrying over
+        // the observations of the total and the speed from the copy stage would be read as
+        // progress whose total suddenly changed, and the first estimate would go wrong.
         if info.byte_scope == crate::domain::file_system::ByteProgressScope::Verify
             && let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id)
             && !entry.verifying
@@ -1136,9 +1244,11 @@ impl FileOperationController {
             }
         }
 
-        // 検証から別の段階へ戻った（#2621）。移動はグループごとに「コピー → 照合 → 削除」を
-        // 繰り返すので、進捗は Job → Verify → Job … と行き来する。「（検証中）」を残したままだと
-        // 次のグループのコピーや削除まで検証中と読める。上と対称に、印を戻して推定をやり直す。
+        // Returned from verification to another stage (#2621). A move repeats "copy -> check ->
+        // delete" per group, so progress goes back and forth as Job -> Verify -> Job ... If
+        // "(verifying)" were left in place, even the copy and the deletion of the next group
+        // would read as verifying. Symmetrically to the above, put the mark back and redo the
+        // estimate.
         if info.byte_scope != crate::domain::file_system::ByteProgressScope::Verify
             && let Some(entry) = state.ui.progress_dialogs.get_mut(&job_id)
             && entry.verifying
@@ -1155,35 +1265,41 @@ impl FileOperationController {
             return;
         };
 
-        // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
-        // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
-        // total_bytes > 0 はファイル転送開始時点で true になるため、バッファ経由 FS でも即座に表示できる。
+        // Show the dialog for the first time when actual processing has begun (processed > 0 or
+        // the file size is known). This lets the progress dialog stay hidden while the overwrite
+        // confirmation dialog is shown first. total_bytes > 0 becomes true at the start of the
+        // file transfer, so it can be shown immediately even for a buffered FS.
         //
-        // 対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）も出す。出さないと
-        // 処理件数 0 のまま何も見えず、キャンセルの手段も無いまま待たせる（メタデータを 1 件ずつ
-        // 読む展開で数分かかりうる）。**トレードオフ**: 一度出したダイアログは、展開の後に来る
-        // 上書き確認の間も表示されたままになる（転送の途中で衝突したときと同じ見え方）。収集が
-        // 0.5 秒を超えたときだけ送られるので、一瞬で終わる展開では従来どおり確認より先に出ない。
+        // It is also shown when the collection of targets drags on
+        // (`ByteProgressScope::Collecting`, #2577). Otherwise nothing is visible at 0 processed
+        // items, and the user is made to wait with no means to cancel (an expansion that reads
+        // metadata one item at a time can take minutes). **Trade-off**: a dialog shown once stays
+        // visible during the overwrite confirmation that comes after the expansion (the same
+        // appearance as a conflict midway through a transfer). It is sent only when the
+        // collection exceeds 0.5 seconds, so an expansion that finishes instantly does not appear
+        // ahead of the confirmation, as before.
         if (info.processed_items > 0 || info.total_bytes > 0 || collecting) && !entry.shown {
             entry.dialog.reveal();
             entry.shown = true;
         }
 
-        // 速度・残り時間は進捗が届いた時刻で推定する（#904）。
+        // The speed and the remaining time are estimated from the time progress arrived (#904).
         let rate_line = Self::rate_line(&mut entry.rate, std::time::Instant::now(), &info);
         entry.dialog.set_progress(&info);
         entry.dialog.set_rate(&rate_line);
     }
 
-    /// 進捗 1 件から「速度・残り時間」の表示行を作る（#904）。
+    /// Builds the display line of "speed / remaining time" from one progress report (#904).
     ///
-    /// まだ推定できない間（観測時間が足りない）と、バイト進捗を持たない転送では
-    /// **空文字**を返す。呼び出し側はそれをそのまま流し、行を空のまま保つ
-    /// （前の値を残すと、止まった転送で古い速度が出たままになる）。
+    /// While it cannot yet be estimated (not enough observation time), and for a transfer with no
+    /// byte progress, it returns an **empty string**. The caller passes it on as it is and keeps
+    /// the line empty (leaving the previous value would keep showing an old speed for a stalled
+    /// transfer).
     ///
-    /// 総量を算出中のあいだ（フォルダーを含むローカル転送, #1234）だけは空にせず
-    /// 「計算中」を出す。バイトバーも速度も動かないまま無言でいると、値が出ない転送と
-    /// 見分けが付かないため。
+    /// Only while the total is being calculated (a local transfer that includes folders, #1234) it
+    /// shows "Calculating size..." instead of leaving it empty. If neither the byte bar nor the
+    /// speed moves and it stays silent, it cannot be told apart from a transfer that yields no
+    /// values.
     fn rate_line(
         estimator: &mut crate::application::transfer_rate::TransferRateEstimator,
         now: std::time::Instant,
@@ -1201,16 +1317,16 @@ impl FileOperationController {
             .unwrap_or_default()
     }
 
-    /// ダイアログに表示する操作ラベルを組み立てる。
+    /// Assembles the operation label to display in the dialog.
     ///
-    /// 投入時に保存した操作ラベルへ、Exclusive レーンで順番待ちしているジョブ数を付記する
-    /// （`進捗の集約` の最小実装）。件数は `JobManager::list_jobs()`（#2018）から
-    /// [`Self::queued_exclusive_count`] で引く。
+    /// To the operation label saved at submission, it appends the number of jobs waiting in line
+    /// on the Exclusive lane (the minimal implementation of "progress aggregation"). The count is
+    /// fetched from `JobManager::list_jobs()` (#2018) through [`Self::queued_exclusive_count`].
     ///
-    /// **`processing_tasks_count` は使わない**（#2022）。あれはステータスバーの「処理中 N 件」の
-    /// 材料で、レーンも状態も区別せずに数える——`processing_tasks_count - 1` を「残り」に
-    /// すると、コピー中に始めた検証（`HASH_FILES`、Concurrent レーンで既に走っている）まで
-    /// 「（残り 1 件）」として出ていた。
+    /// **It does not use `processing_tasks_count`** (#2022). That is the material for the status
+    /// bar's "Processing... (N)" and counts without distinguishing lane or state — taking
+    /// `processing_tasks_count - 1` as the "remaining" made even a verification started during a
+    /// copy (`HASH_FILES`, already running on the Concurrent lane) appear as "(1 queued)".
     fn build_operation_label(
         state: &WindowState,
         job_id: crate::application::job_manager::JobId,
@@ -1235,9 +1351,10 @@ impl FileOperationController {
         Self::compose_operation_label(&base, remaining, verifying)
     }
 
-    /// 操作ラベルを組む唯一の場所。投入時の操作名へ、検証段階なら「（検証中）」（#1387）を、
-    /// 順番待ちがあれば「（残り N 件）」を添える。順番待ちの件数が変わるたびに引き直されるので、
-    /// 検証中の印もここで付けないと次の引き直しで消える。
+    /// The only place that assembles the operation label. To the operation name from submission,
+    /// it attaches "(verifying)" (#1387) in the verification stage and "(N queued)" if jobs are
+    /// waiting in line. It is re-fetched every time the waiting count changes, so unless the
+    /// verifying mark is attached here too, it disappears at the next re-fetch.
     pub(super) fn compose_operation_label(base: &str, remaining: usize, verifying: bool) -> String {
         let operation = if verifying {
             crate::fl!("progress-operation-verifying", operation = base)
@@ -1255,30 +1372,34 @@ impl FileOperationController {
         }
     }
 
-    /// 進捗ダイアログの「残り N 件」に数えるジョブ＝**Exclusive レーンで順番待ちしている**
-    /// もの（#2022）。
+    /// The jobs counted in the progress dialog's "N queued" = those **waiting in line on the
+    /// Exclusive lane** (#2022).
     ///
-    /// `status == Queued` だけで絞ってはいけない。`submit()` は Concurrent ジョブも `Queued`
-    /// で registry に入れ、spawn したスレッドが `run_job` に入ってから `Running` にする。
-    /// 一方、投入直後の `record_job_submission` → `refresh_progress_dialog_labels` は `submit()` と
-    /// 同期で走るので、その瞬間の Concurrent ジョブはまず `Queued` に見える——そしてラベルは
-    /// 次の投入か完了まで更新されない。レーンを見ないと「（残り 1 件）」が検証の終わりまで
-    /// 出続け、Issue の再現手順がそのまま再発する。
+    /// It must not be narrowed by `status == Queued` alone. `submit()` also puts a Concurrent job
+    /// into the registry as `Queued`, and it becomes `Running` only after the spawned thread
+    /// enters `run_job`. Meanwhile `record_job_submission` -> `refresh_progress_dialog_labels`
+    /// right after submission runs synchronously with `submit()`, so at that moment a Concurrent
+    /// job first looks `Queued` — and the label is not updated until the next submission or
+    /// completion. Without looking at the lane, "(1 queued)" keeps showing until the verification
+    /// ends, and the reproduction steps of the Issue recur as they were.
     ///
-    /// 同じ罠が **Exclusive の先頭**にもある。`submit()` は Exclusive ジョブも `Queued` で
-    /// registry に入れて channel へ送った直後に戻り、ワーカーが取り出して `Running` を書くのは
-    /// その後。レーンが空いているときに投入すると、ラベルを組む瞬間の先頭ジョブは `Queued` に
-    /// 見えるが、順番待ちではなく「これから走る」だけ。そのまま数えると、検証（Concurrent）の
-    /// ダイアログへ「（残り 1 件）」が付いて次のイベントまで残る。**Exclusive に `Running` が
-    /// 1 件も無ければ先頭の 1 件を差し引く**——何も走っていなければディスパッチャは必ず先頭を
-    /// 起こすので、先頭は待っていない（完了直後の「A を消した → B を `Running` にする」の隙間も
-    /// 同じ形で、B はまさに走り出すところ）。並列実行（#1475）で走っているジョブがあるときに
-    /// 投入した非競合のジョブも同じく「これから走る」だが、ここでは見分けられない（キーは
-    /// ディスパッチャしか知らない）。そちらは窓が開いた瞬間に全窓のラベルを引き直す
-    /// （`handle_file_op_progress`）ことで消える。
+    /// The same trap exists for **the head of the Exclusive lane**. `submit()` also puts an
+    /// Exclusive job into the registry as `Queued` and returns right after sending it to the
+    /// channel, and the worker takes it out and writes `Running` after that. When submitted while
+    /// the lane is free, the head job at the moment the label is assembled looks `Queued`, but it
+    /// is not waiting in line, merely "about to run". Counted as it is, "(1 queued)" would be
+    /// attached to the verification (Concurrent) dialog and remain until the next event.
+    /// **If the Exclusive lane has not a single `Running` job, subtract the head one** — if
+    /// nothing is running, the dispatcher always wakes the head, so the head is not waiting (the
+    /// gap right after a completion, "removed A -> making B `Running`", has the same shape, and B
+    /// is just about to start running). A non-conflicting job submitted while a job is running
+    /// under parallel execution (#1475) is likewise "about to run", but that cannot be told apart
+    /// here (the key is known only to the dispatcher). That one disappears because the labels of
+    /// all windows are re-fetched the moment a window opens (`handle_file_op_progress`).
     ///
-    /// 中止を頼んだ待機ジョブ（`cancel_requested`）は数える。ワーカーが取り出すまでキューに
-    /// 居るのは変わらないので、「溜まっている」という意味では他の待機ジョブと同じ。
+    /// A waiting job that was asked to stop (`cancel_requested`) is counted. It stays in the queue
+    /// until the worker takes it out, so in the sense of "piled up" it is the same as the other
+    /// waiting jobs.
     pub(super) fn queued_exclusive_count(
         jobs: &[crate::application::job_manager::JobDescriptor],
     ) -> usize {
@@ -1295,11 +1416,12 @@ impl FileOperationController {
         }
     }
 
-    /// 「（残り N 件）」を **Exclusive レーンのジョブのダイアログにだけ**付ける（#2021）。
+    /// Attaches "(N queued)" **only to the dialogs of Exclusive-lane jobs** (#2021).
     ///
-    /// 残り件数は Exclusive の順番待ち（[`Self::queued_exclusive_count`]）なので、Concurrent の
-    /// 検証のダイアログに付けると「検証の後ろに N 件並んでいる」と読める——#2022 が消した
-    /// 誤読の再来になる。`job_id` の記述子が見つからない（registry に無い）ときも 0。
+    /// The remaining count is the Exclusive waiting line ([`Self::queued_exclusive_count`]), so
+    /// attaching it to the dialog of a Concurrent verification would read as "N items are lined
+    /// up behind the verification" — the return of the misreading #2022 removed. It is also 0
+    /// when the descriptor of `job_id` is not found (not in the registry).
     pub(super) fn remaining_for(
         jobs: &[crate::application::job_manager::JobDescriptor],
         job_id: crate::application::job_manager::JobId,
@@ -1311,8 +1433,9 @@ impl FileOperationController {
         }
     }
 
-    /// 開いている進捗ダイアログが使っていない最小のカスケード段（#2021）。
-    /// 先に開いた窓が閉じた後に開く窓は空いた段（親の中央）へ戻る。
+    /// The smallest cascade step not used by the open progress dialogs (#2021).
+    /// A window opened after an earlier-opened window closed goes back to the free step (the
+    /// center of the parent).
     pub(super) fn next_free_slot(used: impl Iterator<Item = usize>) -> usize {
         let used: std::collections::HashSet<usize> = used.collect();
         (0..).find(|slot| !used.contains(slot)).unwrap_or(0)
@@ -1355,7 +1478,7 @@ mod tests {
         }
     }
 
-    /// ジョブ単位の進捗ダイアログ（#2021）向けの最小ペイロード。
+    /// The minimal payload for the per-job progress dialog (#2021).
     fn progress_payload(
         job_id: crate::application::job_manager::JobId,
         total_items: usize,
@@ -1374,10 +1497,11 @@ mod tests {
         }
     }
 
-    /// 包含マスクの展開が 0 件だっただけの報告（`nothing_matched`, #2577）は、履歴で「一部未転送」に
-    /// しない。取りこぼしがあれば従来どおり「一部未転送」。
+    /// A report where the inclusion mask merely expanded to 0 items (`nothing_matched`, #2577) is
+    /// not made "Incomplete" in the history. If there are misses, it is "Incomplete" as before.
     ///
-    /// 落ちる条件: 報告の有無だけで結末を決め、何も取りこぼしていない 0 件の転送を「一部未転送」と記録する。
+    /// Fails when: the outcome is decided by the presence of a report alone, and a 0-item
+    /// transfer that missed nothing is recorded as "Incomplete".
     #[test]
     fn a_nothing_matched_report_is_not_recorded_as_incomplete() {
         use crate::presentation::components::job_history::JobOutcome;
@@ -1410,16 +1534,20 @@ mod tests {
         );
     }
 
-    /// 対象の収集が長引いたとき（`ByteProgressScope::Collecting`, #2577）は、処理件数が 0 でも
-    /// 進捗ダイアログを出し、速度の行に「対象を集めています」を出す。収集でない 0 件の進捗では
-    /// 従来どおり出さない（上書き確認より先に割り込まない）。
+    /// When the collection of targets drags on (`ByteProgressScope::Collecting`, #2577), the
+    /// progress dialog is shown even at 0 processed items, and the speed line shows "Collecting
+    /// items...". For a 0-item progress that is not a collection, it is not shown, as before (it
+    /// does not cut in ahead of the overwrite confirmation).
     ///
-    /// 落ちる条件: 収集中でも隠したまま（何も見えずキャンセルできない）、または 0 件の進捗一般で出す。
-    /// 一致がまだ 0 件・1 件の「収集中」（#2577）でも、ダイアログが無ければ作って出す。作るのは
-    /// 複数ファイル用の窓（収集中の件数は最終の件数ではないので、1 件で単一用に固定しない）。
+    /// Fails when: it stays hidden even while collecting (nothing is visible and it cannot be
+    /// canceled), or it is shown for 0-item progress in general.
+    /// Even for a "collecting" (#2577) with 0 or 1 matches so far, the dialog is created and shown
+    /// if there is none. What is created is the multi-file window (the count while collecting is
+    /// not the final count, so it is not pinned to the single-file one at 1 item).
     ///
-    /// 落ちる条件: `total_items == 0` の収集中を初期化通知として捨てる（一致 0 件のまま長く続く
-    /// 収集で何も見えず中断できない）、または 1 件の収集中で単一ファイル用の窓を選ぶ。
+    /// Fails when: a collecting with `total_items == 0` is discarded as an initialization
+    /// notification (a collection that stays at 0 matches for a long time shows nothing and
+    /// cannot be aborted), or the single-file window is chosen for a collecting with 1 item.
     #[test]
     fn collecting_progress_creates_a_multi_file_dialog_even_with_few_matches() {
         let window = HWND(std::ptr::null_mut());
@@ -1435,13 +1563,13 @@ mod tests {
                 .ui
                 .progress_dialogs
                 .get(&job)
-                .unwrap_or_else(|| panic!("found={found}: ダイアログが作られるべき"));
+                .unwrap_or_else(|| panic!("found={found}: the dialog should be created"));
             assert!(entry.shown, "found={found}");
             let totals = dialog.progress_created_totals.lock().unwrap().clone();
             assert_eq!(totals.len(), 1);
             assert!(
                 totals[0] >= 2,
-                "found={found}: 複数ファイル用を選ぶ（{totals:?}）"
+                "found={found}: the multi-file one is chosen ({totals:?})"
             );
         }
     }
@@ -1460,13 +1588,16 @@ mod tests {
         );
         assert!(
             !state.ui.progress_dialogs[&job].shown,
-            "0 件の進捗では出さない"
+            "not shown for 0-item progress"
         );
 
         let mut collecting = progress_payload(job, 3, 0);
         collecting.info.byte_scope = crate::domain::file_system::ByteProgressScope::Collecting;
         FileOperationController::handle_file_op_progress(&mut state, window, collecting);
-        assert!(state.ui.progress_dialogs[&job].shown, "収集中は出す");
+        assert!(
+            state.ui.progress_dialogs[&job].shown,
+            "shown while collecting"
+        );
 
         let mut estimator = crate::application::transfer_rate::TransferRateEstimator::default();
         let mut info = progress_info(
@@ -1482,10 +1613,11 @@ mod tests {
         );
     }
 
-    /// 検証段階の操作ラベルは「（検証中）」を添え、そうでなければ添えない。順番待ちの件数と併記しても
-    /// 検証中の印は残る。
+    /// The operation label of the verification stage gets "(verifying)" attached, and otherwise
+    /// it does not. The verifying mark remains even when written together with the waiting count.
     ///
-    /// 落ちる条件: 検証中でも印が付かない、検証中でないのに付く、件数付きのラベルで印が落ちる。
+    /// Fails when: the mark is not attached even while verifying, it is attached while not
+    /// verifying, or the mark drops from a label with a count.
     #[test]
     fn operation_label_marks_the_verify_phase() {
         crate::tests::i18n::init_i18n();
@@ -1493,7 +1625,7 @@ mod tests {
         assert!(verifying.contains("BASE"));
         assert_ne!(
             verifying, "BASE",
-            "ID 同士の比較になっている（i18n 未初期化）"
+            "this is comparing IDs with each other (i18n is not initialized)"
         );
 
         assert_eq!(
@@ -1511,10 +1643,12 @@ mod tests {
         assert!(!plain_queued.starts_with(&verifying), "{plain_queued}");
     }
 
-    /// 検証段階の最初の進捗で entry が `verifying` になり、速度推定がコピー段階の観測を捨てる。
-    /// 2 回目以降の検証進捗では推定を捨てない。
+    /// On the first progress of the verification stage the entry becomes `verifying`, and the
+    /// speed estimate discards the observations of the copy stage. On the second and later
+    /// verification progress the estimate is not discarded.
     ///
-    /// 落ちる条件: 印が立たない、推定器をやり直さない、検証進捗のたびにやり直す。
+    /// Fails when: the mark is not set, the estimator is not restarted, or it is restarted at
+    /// every verification progress.
     #[test]
     fn first_verify_progress_marks_the_entry_and_resets_the_rate() {
         use crate::domain::file_system::ByteProgressScope;
@@ -1539,21 +1673,24 @@ mod tests {
         FileOperationController::handle_file_op_progress(&mut state, window, verify(0));
         let entry = &state.ui.progress_dialogs[&job];
         assert!(entry.verifying);
-        // 検証の最初の観測 1 点だけを持つ状態＝コピー段階の観測とは別物。
+        // The state holding only the first single observation of the verification = a different
+        // thing from the observations of the copy stage.
         let after_first = format!("{:?}", entry.rate);
-        assert_ne!(after_first, copy_rate, "推定器がやり直されていない");
+        assert_ne!(after_first, copy_rate, "the estimator was not restarted");
 
         FileOperationController::handle_file_op_progress(&mut state, window, verify(1 << 20));
         let after_second = format!("{:?}", state.ui.progress_dialogs[&job].rate);
         assert_ne!(
             after_second, after_first,
-            "2 回目の観測が積まれていない（毎回やり直している）"
+            "the second observation was not accumulated (it restarts every time)"
         );
     }
 
-    /// ジョブ一覧の詳細は、移動なら移動版の見出しと理由で組まれる（#2621）。
+    /// The details of the job list are assembled with the move version of the heading and reasons
+    /// for a move (#2621).
     ///
-    /// 落ちる条件: 移動の検証の行にコピー用の見出し・理由が出る、移動版の訳が引けない。
+    /// Fails when: the copy heading / reasons appear on a verification row of a move, or the move
+    /// version of the translation cannot be looked up.
     #[test]
     fn move_job_detail_uses_the_move_wording_for_verify_rows() {
         crate::tests::i18n::init_i18n();
@@ -1579,14 +1716,19 @@ mod tests {
         let moved = detail(file_op::MOVE_ITEMS);
         let copied = detail(file_op::COPY_ITEMS);
         assert!(!moved.is_empty());
-        assert_ne!(moved, copied, "移動がコピーと同じ見出し・理由");
+        assert_ne!(
+            moved, copied,
+            "the move has the same heading / reasons as the copy"
+        );
         assert!(!moved.contains("job-list-detail"), "{moved}");
         assert!(!moved.contains("transfer-report-reason"), "{moved}");
     }
 
-    /// 検証から別の段階へ戻ったら印を戻し、推定器をやり直す（#2621）。
+    /// When returning from verification to another stage, put the mark back and restart the
+    /// estimator (#2621).
     ///
-    /// 落ちる条件: 戻さない（「（検証中）」が次のコピーまで残る）、戻すときに推定器をやり直さない。
+    /// Fails when: it is not put back ("(verifying)" remains until the next copy), or the
+    /// estimator is not restarted when putting it back.
     #[test]
     fn verifying_flag_clears_when_copy_progress_resumes() {
         use crate::domain::file_system::ByteProgressScope;
@@ -1620,14 +1762,17 @@ mod tests {
             payload(ByteProgressScope::Job, 100 << 20, 1 << 20),
         );
         let entry = &state.ui.progress_dialogs[&job];
-        assert!(!entry.verifying, "コピー段階へ戻っても検証中のまま");
+        assert!(
+            !entry.verifying,
+            "still verifying even after returning to the copy stage"
+        );
         assert_ne!(
             format!("{:?}", entry.rate),
             verify_rate,
-            "推定器がやり直されていない"
+            "the estimator was not restarted"
         );
 
-        // 戻ったあとの 2 回目の Job 進捗ではやり直さない（毎回捨てない）。
+        // Do not restart on the second Job progress after returning (do not discard every time).
         let after_first = format!("{:?}", entry.rate);
         FileOperationController::handle_file_op_progress(
             &mut state,
@@ -1637,7 +1782,7 @@ mod tests {
         assert_ne!(
             format!("{:?}", state.ui.progress_dialogs[&job].rate),
             after_first,
-            "2 回目の観測が積まれていない（毎回やり直している）"
+            "the second observation was not accumulated (it restarts every time)"
         );
     }
 
@@ -1649,7 +1794,8 @@ mod tests {
 
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
-        // 1 点目は観測時間ゼロ＝まだ推定できない。行は空のままにする。
+        // The first point has zero observation time = it cannot be estimated yet. Keep the line
+        // empty.
         assert_eq!(
             FileOperationController::rate_line(
                 &mut est,
@@ -1658,13 +1804,16 @@ mod tests {
             ),
             ""
         );
-        // 1 秒ぶん観測すれば行が埋まる。
+        // Once one second has been observed, the line is filled in.
         let line = FileOperationController::rate_line(
             &mut est,
             base + Duration::from_secs(1),
             &progress_info(1, 100 << 20, 10 << 20, ByteProgressScope::Job),
         );
-        assert!(!line.is_empty(), "推定できたのに行が空のまま");
+        assert!(
+            !line.is_empty(),
+            "the line stays empty although it could be estimated"
+        );
     }
 
     #[test]
@@ -1673,8 +1822,8 @@ mod tests {
         use crate::domain::file_system::ByteProgressScope;
         use std::time::{Duration, Instant};
 
-        // 件数だけを通知する FS（WebDAV / 簡易 REST 三種 / 接続型）はバイト量を持たない。
-        // いくら時間が経っても速度は出さない。
+        // An FS that notifies only item counts (WebDAV / the three simple REST ones / connection
+        // file systems) has no byte amount. No matter how much time passes, it shows no speed.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         for secs in 0..5 {
@@ -1683,7 +1832,7 @@ mod tests {
                 base + Duration::from_secs(secs),
                 &progress_info(5, 0, 0, ByteProgressScope::Item),
             );
-            assert_eq!(line, "", "{secs} 秒目");
+            assert_eq!(line, "", "at second {secs}");
         }
     }
 
@@ -1693,8 +1842,9 @@ mod tests {
         use crate::domain::file_system::ByteProgressScope;
         use std::time::{Duration, Instant};
 
-        // フォルダーを含むローカル転送は分母の走査中もバイト値が 0 のまま（#1234）。
-        // ここを空欄にすると、値の出ない転送と見分けが付かないまま黙ることになる。
+        // A local transfer that includes folders keeps the byte values at 0 even while the
+        // denominator is being scanned (#1234). Leaving this blank would stay silent, without
+        // being distinguishable from a transfer that yields no values.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let calculating = FileOperationController::rate_line(
@@ -1702,7 +1852,10 @@ mod tests {
             base,
             &progress_info(1, 0, 0, ByteProgressScope::Calculating),
         );
-        assert!(!calculating.is_empty(), "走査中の表示が空のまま");
+        assert!(
+            !calculating.is_empty(),
+            "the display during the scan stays empty"
+        );
         assert_ne!(
             calculating,
             FileOperationController::rate_line(
@@ -1710,10 +1863,10 @@ mod tests {
                 base,
                 &progress_info(5, 0, 0, ByteProgressScope::Item)
             ),
-            "走査中とバイト進捗なしが同じ表示になっている"
+            "the scan and no-byte-progress show the same display"
         );
 
-        // 走査が終われば通常どおり速度へ切り替わる。
+        // When the scan ends, it switches to the speed as usual.
         est.observe(
             base,
             &progress_info(1, 100 << 20, 0, ByteProgressScope::Job),
@@ -1724,11 +1877,15 @@ mod tests {
             &progress_info(1, 100 << 20, 10 << 20, ByteProgressScope::Job),
         );
         assert!(!line.is_empty());
-        assert_ne!(line, calculating, "走査が終わっても計算中のまま");
+        assert_ne!(
+            line, calculating,
+            "still calculating even after the scan ended"
+        );
     }
 
-    /// 単一ソース化 (#625): 1 件を選択状態にした MockListView を作る。items はモデル経由で
-    /// 供給する（`set_model` は選択をリセットするため、チェック設定はその後に行う）。
+    /// Single-sourcing (#625): builds a MockListView with one item in the selected state. The
+    /// items are supplied through the model (`set_model` resets the selection, so the check is
+    /// set after that).
     fn single_selected_lv(
         name: &str,
         path: &str,
@@ -1749,7 +1906,8 @@ mod tests {
         mock_lv
     }
 
-    /// 複数件を選択状態にした MockListView を作る（#935 の一括リネーム導線テスト用）。
+    /// Builds a MockListView with multiple items in the selected state (for the route test of the
+    /// batch rename of #935).
     fn multi_selected_lv(
         entries: &[(&str, &str)],
     ) -> Box<crate::tests::mocks::ui_mock::MockListView> {
@@ -1779,7 +1937,7 @@ mod tests {
         mock_lv
     }
 
-    /// 全件が実行対象（`Ok`）の単純なプランを組む。
+    /// Builds a simple plan where every item is a target of execution (`Ok`).
     fn ok_plan(entries: &[(&str, &str)]) -> crate::application::batch_rename::RenamePlan {
         use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
         RenamePlan {
@@ -2017,36 +2175,37 @@ mod tests {
         );
     }
 
-    /// 選択が無いときの名前変更（`F2` / `R`）は、ダイアログを開かずに何もせず戻る。
+    /// Rename (`F2` / `R`) with no selection returns without opening the dialog and doing
+    /// anything.
     ///
-    /// 旧テストは「落ちない」だけを見ていたため（#894）、ガードが外れてダイアログが開き
-    /// 改名ジョブまで投入されても緑のままだった。ダイアログ結果を**積んでおいて消費されない
-    /// こと**で「開かれていない」を観測する。
+    /// The old test looked only at "does not crash" (#894), so it stayed green even if the guard
+    /// came off, the dialog opened, and even a rename job was submitted. "Not opened" is
+    /// observed by **queuing the dialog result and checking that it is not consumed**.
     #[test]
     fn test_handle_rename_no_selection() {
         let (mut state, dialog_service, _fs) = setup_test_state();
 
-        // 初期ペインは list_view 未設定 ＝ 選択ゼロ。
+        // The initial pane has no list_view set = zero selection.
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
-        // ガードが壊れていればこの結果が消費され、改名ジョブが走る。
+        // If the guard is broken, this result is consumed and a rename job runs.
         dialog_service.push_rename_result(Some("new.txt".to_string()));
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_rename_path(s, w)
         });
 
-        // 単一リネームダイアログは開かれない ＝ 結果キューが手つかずで残る。
+        // The single rename dialog is not opened = the result queue remains untouched.
         assert_eq!(
             dialog_service.rename_results.lock().unwrap().len(),
             1,
-            "選択ゼロでリネームダイアログを開いてはいけない"
+            "the rename dialog must not be opened with zero selection"
         );
-        // 一括リネーム（#935）へも分岐しない。
+        // It does not branch to the batch rename (#935) either.
         assert!(dialog_service.batch_rename_items.lock().unwrap().is_empty());
-        // ジョブも Undo 文脈も生まれない。
+        // Neither a job nor an Undo context is born.
         assert_eq!(state.ui.processing_tasks_count, 0);
         assert!(state.ui.undo.pending.is_empty());
     }
@@ -2079,21 +2238,22 @@ mod tests {
         );
     }
 
-    /// #463: 削除確認ダイアログには、パス由来の `file_name()` ではなく `FileItem.name`
-    /// （実名）が渡る。Google Drive のように path が `gdrive://{id}` で表示名と一致しない
-    /// FS でも、不透明な file_id ではなく実ファイル名が表示されることを保証する。
+    /// #463: the delete confirmation dialog is given `FileItem.name` (the real name), not the
+    /// path-derived `file_name()`. This guarantees that even on an FS such as Google Drive, where
+    /// the path is `gdrive://{id}` and does not match the display name, the real file name is
+    /// shown rather than the opaque file_id.
     #[test]
     fn test_handle_delete_uses_display_name_not_path() {
         let (mut state, dialog_service, _fs) = setup_test_state();
 
-        // Set up selection: 表示名と path が一致しない（GD 相当）アイテム
+        // Set up selection: an item whose display name and path do not match (equivalent to GD)
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view =
             Some(single_selected_lv("real_name.txt", "gdrive://opaqueid123"));
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // キャンセルしてもダイアログ呼び出し時の名前は記録される
+        // Even if canceled, the names at the time of the dialog call are recorded
         dialog_service.push_delete_confirm_result(false);
 
         with_modal_pump(&mut state, |s, w| {
@@ -2104,7 +2264,8 @@ mod tests {
         assert_eq!(names, vec!["real_name.txt".to_string()]);
     }
 
-    /// アクティブペインのカレントを読み取り専用 FS（アーカイブ相当）に差し替える。
+    /// Swaps the current location of the active pane for a read-only FS (equivalent to an
+    /// archive).
     fn make_pane_read_only(state: &mut WindowState) {
         use crate::tests::mocks::MockReadOnlyFs;
         state.ui.pane_manager.panes[0]
@@ -2113,7 +2274,8 @@ mod tests {
             .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
     }
 
-    /// 1 件選択された状態のリストを、読み取り専用ペインに用意する（#1328 のガード検証用）。
+    /// Prepares a list with one item selected in a read-only pane (for verifying the guard of
+    /// #1328).
     fn read_only_pane_with_selection() -> (WindowState, Arc<MockDialogService>) {
         let (mut state, dialog_service, _fs) = setup_test_state();
         state.ui.pane_manager.panes[0].active_tab_mut().list_view =
@@ -2123,11 +2285,13 @@ mod tests {
         (state, dialog_service)
     }
 
-    /// 読み取り専用の場所（アーカイブ等）の削除は、**確認ダイアログを出す前**に弾くこと（#1328）。
+    /// Deletion in a read-only location (an archive, etc.) must be rejected **before the
+    /// confirmation dialog is shown** (#1328).
     ///
-    /// ガードが無いと「削除しますか」に答えたあとでジョブ層まで進み、`Unsupported` の I/O エラーで
-    /// 落ちていた。「はい」を積んだうえでダイアログが 1 度も開かないことを見る——戻り値が消費
-    /// されずに残っていることが、開いていない証拠になる。
+    /// Without the guard, it went on to the job layer after the delete confirmation was answered
+    /// and failed with an `Unsupported` I/O error. After queuing a "Yes", the test checks that the
+    /// dialog is never opened once — that the return value remains unconsumed is the proof that
+    /// it was not opened.
     #[test]
     fn read_only_fs_blocks_delete_before_the_confirm_dialog() {
         let (mut state, dialog_service) = read_only_pane_with_selection();
@@ -2143,7 +2307,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty(),
-            "確認ダイアログを開いてはいけない"
+            "the confirmation dialog must not be opened"
         );
         assert!(
             !dialog_service
@@ -2151,13 +2315,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty(),
-            "積んだ戻り値が消費されていない＝ダイアログは開いていない"
+            "the queued return value is not consumed = the dialog was not opened"
         );
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
 
-    /// 恒久削除（#862）も同じく確認ダイアログの前で弾くこと（#1328）。取り返しがつかない側の
-    /// 入口だけガードが抜ける、を防ぐ。
+    /// Permanent deletion (#862) must likewise be rejected before the confirmation dialog
+    /// (#1328). This prevents the guard from being missing at only the entrance on the
+    /// irreversible side.
     #[test]
     fn read_only_fs_blocks_permanent_delete_before_the_confirm_dialog() {
         let (mut state, dialog_service) = read_only_pane_with_selection();
@@ -2173,11 +2338,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty(),
-            "確認ダイアログを開いてはいけない"
+            "the confirmation dialog must not be opened"
         );
     }
 
-    /// 読み取り専用の場所の名前の変更も、**ダイアログを出す前**に弾くこと（#1328）。
+    /// Renaming in a read-only location must also be rejected **before the dialog is shown**
+    /// (#1328).
     #[test]
     fn read_only_fs_blocks_rename_before_the_dialog() {
         let (mut state, dialog_service) = read_only_pane_with_selection();
@@ -2189,14 +2355,16 @@ mod tests {
 
         assert!(
             dialog_service.rename_calls.lock().unwrap().is_empty(),
-            "リネームダイアログを開いてはいけない"
+            "the rename dialog must not be opened"
         );
     }
 
-    /// ツリーで実階層のフォルダー（`C:\dir\sub`）を選択した状態を作る。
+    /// Builds the state where a folder of the real hierarchy (`C:\dir\sub`) is selected in the
+    /// tree.
     ///
-    /// **親ノードを持たせるのが要点**。ルートノードはセクション見出し等の疑似ノード扱いで
-    /// `is_renamable_tree_node` が偽を返し（#1050）、改名がガードの手前で空振りしてしまう。
+    /// **Giving it a parent node is the point.** A root node is treated as a pseudo node such as a
+    /// section heading and `is_renamable_tree_node` returns false (#1050), so the rename becomes
+    /// a no-op before the guard.
     fn with_selected_tree_node(state: &mut WindowState) {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::domain::virtual_path::VirtualPath;
@@ -2233,21 +2401,23 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
     }
 
-    /// **ツリー**にフォーカスがあるときは、アクティブペインが読み取り専用でも実行側ガードが
-    /// 通すこと（#1328、PR #1543 のレビュー指摘 / #1545）。
+    /// When the **tree** has focus, the execution-side guard must let it through even if the
+    /// active pane is read-only (#1328, review finding of PR #1543 / #1545).
     ///
-    /// ツリーの対象はアクティブペインとは別の場所を指しうる（アーカイブを開いたままツリー上の
-    /// ローカルフォルダーを消す等）。判定に使う FS は**対象ノードのパス**から引く（#1545）ので、
-    /// ここではローカルの書き込み可能な FS になり、ペインの読み取り専用は関係しない。以前は
-    /// 「対象 FS が確定しないから判定を見送る」で同じ結果を得ていたが、それは同時にツリーの
-    /// 読み取り専用ノードも素通ししていた。
+    /// The target in the tree can point to a place different from the active pane (deleting a
+    /// local folder in the tree while an archive stays open, etc.). The FS used for the judgment
+    /// is looked up from the **path of the target node** (#1545), so here it is a local writable
+    /// FS, and the read-only state of the pane is irrelevant. Previously the same result was
+    /// obtained by "skipping the judgment because the target FS is not fixed", but that also let
+    /// read-only nodes of the tree straight through.
     #[test]
     fn read_only_pane_does_not_block_delete_when_the_tree_has_focus() {
         let (mut state, dialog_service, _fs) = setup_test_state();
         with_selected_tree_node(&mut state);
         make_pane_read_only(&mut state);
 
-        // キャンセルを積む（ダイアログまで進むことだけを見て、実際には消さない）。
+        // Queue a cancel (only checking that it proceeds as far as the dialog, without actually
+        // deleting).
         dialog_service.push_delete_confirm_result(false);
 
         with_modal_pump(&mut state, |s, w| {
@@ -2257,17 +2427,18 @@ mod tests {
         assert_eq!(
             dialog_service.delete_confirm_names.lock().unwrap().clone(),
             vec!["sub".to_string()],
-            "ツリー対象の削除は、読み取り専用ペインを開いていても確認ダイアログまで進む"
+            "deleting a tree target proceeds as far as the confirmation dialog even with a read-only pane open"
         );
     }
 
-    /// 逆に、**ツリーのノード自身が読み取り専用**なら、アクティブペインが書き込み可能でも
-    /// 削除は確認ダイアログの手前で止まること（#1545）。
+    /// Conversely, if **the tree node itself is read-only**, deletion must stop before the
+    /// confirmation dialog even if the active pane is writable (#1545).
     ///
-    /// これが #1545 で埋まった穴そのもの。以前は「ツリーフォーカス時は対象 FS が確定しない」と
-    /// して判定ごと見送っていたため、読み取り専用ノードでも確認ダイアログまで進み、答えたあとに
-    /// ジョブが失敗していた（#1328 が消したはずの症状）。対象ノードの FS を引くようになった今は、
-    /// フォーカスの所在に関係なく手前で弾ける。
+    /// This is exactly the hole #1545 filled. Previously the whole judgment was skipped on the
+    /// grounds that "the target FS is not fixed when the tree has focus", so even a read-only node
+    /// proceeded to the confirmation dialog and the job failed after it was answered (the symptom
+    /// that #1328 was supposed to have removed). Now that the FS of the target node is looked up,
+    /// it can be rejected up front regardless of where the focus is.
     #[test]
     fn read_only_tree_node_blocks_delete_even_when_the_pane_is_writable() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -2277,8 +2448,8 @@ mod tests {
 
         let (mut state, dialog_service, _fs) = setup_test_state();
 
-        // 「ドライブ」セクション見出しは実 FS を持たない合成ビューで、書き込みに対応しない。
-        // ペイン側（`C:\`）は書き込み可能なままにしておく。
+        // The "Drives" section heading is a synthetic view with no real FS and does not support
+        // writing. Leave the pane side (`C:\`) writable.
         let section = "drives://";
         let tv = MockTreeView::new(vec![FileItem::new(
             "ドライブ".to_string(),
@@ -2309,23 +2480,25 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty(),
-            "読み取り専用のツリーノードでは確認ダイアログを開いてはいけない"
+            "the confirmation dialog must not be opened for a read-only tree node"
         );
     }
 
-    /// 対象 FS を**明示して**呼ぶ削除（重複ファイル検索 #879 の結果ダイアログ経路）は、
-    /// フォーカスがどこにあっても読み取り専用ガードを適用すること（#1328、PR #1543 レビュー指摘）。
+    /// A deletion called with the target FS **specified explicitly** (the result dialog route of
+    /// the duplicate file search #879) must apply the read-only guard wherever the focus is
+    /// (#1328, review finding of PR #1543).
     ///
-    /// 渡される FS は走査時に捕まえた対象そのものの FS なので、フォーカスで見送る理由が無い。
-    /// 選択由来の入口と同じ扱いにすると、走査中にユーザーがツリーへフォーカスを移しただけで
-    /// 判定が抜け、「確認ダイアログのあとにジョブが失敗する」#1328 の症状が戻る。
+    /// The FS passed in is the FS of the very target captured at scan time, so there is no reason
+    /// to skip by focus. Treating it like the selection-derived entrance would let the judgment
+    /// slip through merely because the user moved the focus to the tree during the scan, and the
+    /// symptom of #1328, "the job fails after the confirmation dialog", would return.
     #[test]
     fn explicit_target_fs_is_guarded_even_when_the_tree_has_focus() {
         use crate::tests::mocks::MockReadOnlyFs;
 
         let (mut state, dialog_service, _fs) = setup_test_state();
-        with_selected_tree_node(&mut state); // フォーカスはツリー
-        // アクティブペインは書き込み可能なまま——見送りが「フォーカス由来」でないことを示す。
+        with_selected_tree_node(&mut state); // The focus is on the tree
+        // The active pane stays writable — this shows the skip is not "focus-derived".
         let scanned_fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
 
         dialog_service.push_delete_confirm_result(true);
@@ -2346,18 +2519,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .is_empty(),
-            "明示された対象 FS が読み取り専用なら、フォーカスに関係なく確認ダイアログを出さない"
+            "if the explicitly specified target FS is read-only, the confirmation dialog is not shown regardless of focus"
         );
     }
 
-    /// 名前の変更も同じく、ツリーフォーカス時はアクティブペインの可否で弾かないこと（#1328）。
+    /// Renaming likewise must not be rejected by whether the active pane allows it when the tree
+    /// has focus (#1328).
     #[test]
     fn read_only_pane_does_not_block_rename_when_the_tree_has_focus() {
         let (mut state, dialog_service, _fs) = setup_test_state();
         with_selected_tree_node(&mut state);
         make_pane_read_only(&mut state);
 
-        dialog_service.push_rename_result(None); // キャンセル
+        dialog_service.push_rename_result(None); // Cancel
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_rename_path(s, w)
         });
@@ -2365,14 +2539,15 @@ mod tests {
         assert_eq!(
             dialog_service.rename_calls.lock().unwrap().clone(),
             vec!["sub".to_string()],
-            "ツリー対象の改名は、読み取り専用ペインを開いていてもダイアログまで進む"
+            "renaming a tree target proceeds as far as the dialog even with a read-only pane open"
         );
     }
 
-    /// 新規フォルダーも、**名前を訊くダイアログを出す前**に弾くこと（#1328）。
+    /// A new folder must also be rejected **before the dialog that asks for the name is shown**
+    /// (#1328).
     ///
-    /// メニュー・コマンドバーは `needs_writable_real_dest` でグレーになるが、`[keybindings]` で
-    /// 割り当てたキーは `WM_COMMAND` を直接投げてここへ来る。
+    /// The menu and the command bar are grayed out by `needs_writable_real_dest`, but a key
+    /// assigned through `[keybindings]` sends `WM_COMMAND` directly and arrives here.
     #[test]
     fn read_only_fs_blocks_new_folder_before_the_input_dialog() {
         let (mut state, dialog_service) = read_only_pane_with_selection();
@@ -2384,13 +2559,13 @@ mod tests {
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "入力ダイアログを開いてはいけない"
+            "the input dialog must not be opened"
         );
     }
 
-    // ─── 新規フォルダー作成 + 選択項目の移動（#1412） ──────────────────────
+    // ─── New folder creation + moving the selected items (#1412) ───────────
 
-    /// ツリーに 1 ノードを置いて選択させる（フォーカスは呼び出し側が切り替える）。
+    /// Places one node in the tree and selects it (the caller switches the focus).
     fn select_tree_node(state: &mut WindowState, path: &str, name: &str) {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::domain::virtual_path::VirtualPath;
@@ -2415,7 +2590,7 @@ mod tests {
             .insert(0, VirtualPath::Physical(PathBuf::from(path)));
     }
 
-    /// 新規フォルダー作成へ、1 件選択された一覧を用意する（ジョブマネージャー込み）。
+    /// Prepares a list with one item selected for the new folder creation (with a job manager).
     fn pane_with_selection_for_create_dir() -> (WindowState, Arc<MockDialogService>) {
         let (mut state, dialog_service, _fs) = setup_test_state();
         state.ui.pane_manager.panes[0].active_tab_mut().list_view =
@@ -2427,12 +2602,13 @@ mod tests {
         (state, dialog_service)
     }
 
-    /// 新規フォルダー作成ダイアログの呼び出し記録から、**移動の行に関する分だけ**を取り出す
-    /// `(移動を提示したか, 移動の初期チェック状態)`。
+    /// From the call record of the new folder creation dialog, extracts **only the part about the
+    /// move row**: `(whether the move was offered, the initial check state of the move)`.
     ///
-    /// 進入の行（#1483）は選択と無関係に常に出るので、移動の提示規則を見るテストがその値まで
-    /// 引き受けると主題がぼやける。進入の初期値は
-    /// [`create_dir_remembers_whether_to_enter_the_new_folder`] が別に見る。
+    /// The entry row (#1483) always appears regardless of the selection, so if a test that looks
+    /// at the presentation rule of the move took on its value as well, the subject would blur.
+    /// The initial value of the entry is checked separately by
+    /// [`create_dir_remembers_whether_to_enter_the_new_folder`].
     fn move_checkbox_calls(
         dialog_service: &crate::tests::mocks::service_mock::MockDialogService,
     ) -> Vec<(bool, bool)> {
@@ -2445,15 +2621,18 @@ mod tests {
             .collect()
     }
 
-    /// 「選択項目をこのフォルダーへ移動する」を提示するのは、**一覧にフォーカスがあり選択が
-    /// あるとき**だけ（#1412）。専用コマンドから開いたときは最初からチェックが入る。
+    /// "Move the selected items into this folder" is offered only **when the list has focus and
+    /// there is a selection** (#1412). When opened from the dedicated command, the check is on
+    /// from the start.
     ///
-    /// ツリーを外す理由は実装コメントのとおり——ツリーの選択は「その場所そのもの」で、
-    /// カレント直下に作ったフォルダーへ自分自身や祖先を入れる形になりうる。提示側と
-    /// `needs_writable_and_list_target`（メニューの可否）が同じ規則であることも併せて押さえる。
+    /// The reason the tree is excluded is as in the implementation comment — the selection in the
+    /// tree is "that place itself", and it could end up putting itself or an ancestor into a
+    /// folder created directly under the current location. It also pins down that the offering
+    /// side and `needs_writable_and_list_target` (whether the menu is enabled) follow the same
+    /// rule.
     #[test]
     fn the_move_checkbox_is_offered_only_for_a_list_selection() {
-        // 一覧に選択がある → 提示する（初期チェックは無し）。
+        // The list has a selection -> offered (no initial check).
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
         with_modal_pump(&mut state, |_, w| {
@@ -2461,7 +2640,7 @@ mod tests {
         });
         assert_eq!(move_checkbox_calls(&dialog_service), [(true, false)]);
 
-        // 専用コマンド（#1340 の提案）→ 最初からチェックが入る。
+        // The dedicated command (proposed in #1340) -> the check is on from the start.
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(None);
         with_modal_pump(&mut state, |_, w| {
@@ -2469,16 +2648,17 @@ mod tests {
         });
         assert_eq!(move_checkbox_calls(&dialog_service), [(true, true)]);
 
-        // ツリーにフォーカス → 提示しない（専用コマンドから開いてもチェックは入らない）。
-        // **ツリー側にも実際にノードを選ばせる**——ここを空のままにすると「対象が無いから
-        // 提示しない」で通ってしまい、フォーカスを見ない実装でも緑になる。
+        // The tree has focus -> not offered (the check is not on even when opened from the
+        // dedicated command). **Also make a node actually selected on the tree side** — leaving
+        // this empty would pass as "not offered because there is no target", and even an
+        // implementation that ignores the focus would go green.
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         select_tree_node(&mut state, "C:\\dir", "dir");
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
         assert!(
             crate::presentation::windows::window_state::TreeController::get_tree_selected_boundary_item(&state)
                 .is_some(),
-            "ツリーの対象が空では検査にならない（`selection_operation_entries` がここを読む）"
+            "an empty tree target makes this no check (`selection_operation_entries` reads this)"
         );
         dialog_service.push_create_dir_result(None);
         with_modal_pump(&mut state, |_, w| {
@@ -2486,7 +2666,7 @@ mod tests {
         });
         assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
 
-        // 選択が空 → 提示しない。
+        // The selection is empty -> not offered.
         let (mut state, dialog_service, _fs) = setup_test_state();
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         dialog_service.push_create_dir_result(None);
@@ -2496,22 +2676,24 @@ mod tests {
         assert_eq!(move_checkbox_calls(&dialog_service), [(false, false)]);
     }
 
-    /// チェックボックスを出す規則は、メニューの可否（`needs_writable_and_list_target`）と
-    /// **食い違ってはいけない**（#1412）。
+    /// The rule for showing the checkbox **must not disagree** with whether the menu is enabled
+    /// (`needs_writable_and_list_target`) (#1412).
     ///
-    /// 2 か所に同型の規則を持つので、片方を直したときにもう片方が取り残される（#1753 の型）。
-    /// ここでは「提示するなら必ずメニューも押せる」を固定する——逆向き（押せるのに提示しない）
-    /// は許す。メニュー側は選択が動くたびに通るホットパスなので `..`（親ディレクトリ）だけの
-    /// フォーカスを除外できず（#1274 の意図的な例外）、実行側のほうが精密になるためである。
+    /// The same kind of rule is held in 2 places, so fixing one leaves the other behind (the
+    /// pattern of #1753). Here "if it is offered, the menu can always be pressed" is pinned — the
+    /// reverse (it can be pressed but is not offered) is allowed. The menu side is a hot path that
+    /// runs every time the selection moves, so it cannot exclude a focus on `..` (the parent
+    /// directory) alone (an intentional exception of #1274), and the execution side is the more
+    /// precise one.
     #[test]
     fn offering_the_checkbox_implies_the_menu_command_is_enabled() {
         use crate::presentation::command_registry::enabled;
         use crate::presentation::components::menu;
 
         let cases: Vec<(&str, WindowState)> = vec![
-            ("一覧に選択がある", pane_with_selection_for_create_dir().0),
+            ("list selection", pane_with_selection_for_create_dir().0),
             ("選択が無い", setup_test_state().0),
-            ("ツリーにフォーカス", {
+            ("the tree has focus", {
                 let (mut s, _) = pane_with_selection_for_create_dir();
                 select_tree_node(&mut s, "C:\\dir", "dir");
                 s.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
@@ -2531,19 +2713,21 @@ mod tests {
             offered_at_least_once |= offered;
             assert!(
                 !offered || menu_enabled,
-                "{why}: チェックボックスを出すのにメニューが押せない"
+                "{why}: the checkbox is offered but the menu cannot be pressed"
             );
         }
         assert!(
             offered_at_least_once,
-            "1 件も提示しない前提では含意の検査にならない"
+            "if nothing is ever offered, this is no check of the implication"
         );
     }
 
-    /// チェックを入れて確定すると、作成ジョブに紐づけて続きの move が控えられる（#1412）。
+    /// Checking the box and confirming notes a follow-up move tied to the creation job (#1412).
     ///
-    /// 控えるのは**投入時に解決した項目列**。完了時に選択を読み直す実装だと、その間に走る
-    /// 再列挙が選択を動かしうるうえ「コマンド起動時に選択されていた項目」でもなくなる。
+    /// What is noted is **the item sequence resolved at submission**. An implementation that
+    /// re-reads the selection at completion could have the selection moved by the re-listing that
+    /// runs in between, and it would also no longer be "the items that were selected when the
+    /// command was launched".
     #[test]
     fn checking_the_move_registers_the_follow_up_transfer() {
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
@@ -2558,7 +2742,7 @@ mod tests {
             .pending_move_into_new_dir
             .values()
             .next()
-            .expect("続きの move が控えられていない");
+            .expect("the follow-up move was not noted");
         assert_eq!(pending.name, "newdir");
         assert_eq!(
             pending
@@ -2569,7 +2753,7 @@ mod tests {
             vec![PathBuf::from("C:\\test.txt")]
         );
 
-        // チェックを入れなければ控えない。
+        // Without the check, nothing is noted.
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some(("newdir", false)));
         with_modal_pump(&mut state, |_, w| {
@@ -2578,10 +2762,11 @@ mod tests {
         assert!(state.ui.pending_move_into_new_dir.is_empty());
     }
 
-    // ─── 一括フォルダー作成の振り分け（#1365） ──────────────────────────────
+    // ─── Dispatch of the batch folder creation (#1365) ──────────────────────
 
-    /// 新規フォルダー作成ダイアログを `(入力, 移動するか)` で閉じた後の、控えの件数
-    /// `(一括作成の結果の受け皿, 続きの move)` を返す。
+    /// Returns the counts of notes after closing the new folder creation dialog with
+    /// `(input, whether to move)`: `(the receiver for the batch creation result, the follow-up
+    /// move)`.
     fn create_dir_routing(typed: &str, move_selection: bool) -> (usize, Vec<String>) {
         let (mut state, dialog_service) = pane_with_selection_for_create_dir();
         dialog_service.push_create_dir_result(Some((typed, move_selection)));
@@ -2599,21 +2784,37 @@ mod tests {
         )
     }
 
-    /// 複数項目・階層を含む入力は一括作成のジョブ 1 本へ、区切りの無い名前は従来の単一作成へ
-    /// 振り分ける（#1365）。区切りの無い名前まで解釈器に通すと、クラウドで作れていた名前
-    /// （`?` を含む等）を弾く退行になるので、単一作成側に残ることも押さえる。
+    /// Input containing multiple items or hierarchy is dispatched to one batch creation job, and a
+    /// name with no separator to the conventional single creation (#1365). Passing even a name
+    /// with no separator through the interpreter would be a regression that rejects names that
+    /// could be created on the cloud (containing `?`, etc.), so it also pins down that they stay
+    /// on the single-creation side.
     #[test]
     fn bulk_input_is_routed_to_one_create_dirs_job() {
-        assert_eq!(create_dir_routing("a|b\\c", false).0, 1, "複数項目");
-        assert_eq!(create_dir_routing("a\\b", false).0, 1, "1 項目の階層");
-        assert_eq!(create_dir_routing("x\r\ny", false).0, 1, "改行区切り");
-        assert_eq!(create_dir_routing("newdir", false).0, 0, "区切りなし");
-        assert_eq!(create_dir_routing(" a |", false).0, 0, "畳むと 1 つの名前");
+        assert_eq!(create_dir_routing("a|b\\c", false).0, 1, "multiple items");
+        assert_eq!(
+            create_dir_routing("a\\b", false).0,
+            1,
+            "hierarchy of one item"
+        );
+        assert_eq!(
+            create_dir_routing("x\r\ny", false).0,
+            1,
+            "newline-separated"
+        );
+        assert_eq!(create_dir_routing("newdir", false).0, 0, "no separator");
+        assert_eq!(
+            create_dir_routing(" a |", false).0,
+            0,
+            "folds into one name"
+        );
     }
 
-    /// 1 項目の階層入力は移動を伴っても一括作成のジョブで作り（段ごとに作るので、名前に `\` を
-    /// 許すクラウドでも 1 つの名前にならない）、移動の控えは同じジョブに階層ごとの名前で付ける
-    /// （#1365）。複数項目で移動を選んだら、移動先が決まらないので**何も作らない**。
+    /// Hierarchical input of one item is created by the batch creation job even when accompanied by
+    /// a move (it creates level by level, so even on a cloud that allows `\` in names it does not
+    /// become one name), and the note of the move is attached to the same job under the
+    /// per-hierarchy name (#1365). If a move is chosen with multiple items, the move destination
+    /// cannot be decided, so **nothing is created**.
     #[test]
     fn moving_the_selection_needs_a_single_bulk_entry() {
         assert_eq!(
@@ -2623,8 +2824,9 @@ mod tests {
         assert_eq!(create_dir_routing("a|b", true), (0, Vec::new()));
     }
 
-    /// 1 項目の階層入力（#1365）の「開く」「移動」の宛先は、1 段ずつその段の実パスで結ぶ。
-    /// `join` へ `a\b` を丸ごと渡す実装だと、接続型 FS では `\` 入りの 1 つの名前の子になる。
+    /// The destination of "open" and "move" for hierarchical input of one item (#1365) is built one
+    /// level at a time from the real path of that level. An implementation that passes `a\b` whole
+    /// to `join` would, on a connection file system, make a child of one name containing `\`.
     #[test]
     fn the_created_location_is_built_one_segment_at_a_time() {
         use crate::domain::virtual_path::VirtualPath;
@@ -2638,12 +2840,14 @@ mod tests {
         let expected = parent
             .join("a")
             .and_then(|a| a.join("b"))
-            .expect("sftp は名前で子を組める");
+            .expect("sftp can build a child by name");
         assert_eq!(got.to_canonical_url(), expected.to_canonical_url());
     }
 
-    /// id ベースのクラウドでは、中間の段も**実 id** で鎖に積む（#1365）。名前を id 欄へ積むと
-    /// `..` やパンくずで戻った先が存在しない id を列挙する（各 provider の補完は 1 段のときだけ）。
+    /// On an id-based cloud, the intermediate levels are also stacked into the chain with their
+    /// **real id** (#1365). Stacking a name into the id field would make the place reached by
+    /// going back with `..` or the breadcrumbs list an id that does not exist (the completion of
+    /// each provider covers only the single-level case).
     #[test]
     fn the_created_location_keeps_the_real_id_of_intermediate_segments() {
         use crate::domain::virtual_path::VirtualPath;
@@ -2657,7 +2861,7 @@ mod tests {
             "a\\b",
         );
         let VirtualPath::GoogleDrive { segments } = got else {
-            panic!("Google Drive の場所であること: {got:?}");
+            panic!("it must be a Google Drive location: {got:?}");
         };
         assert_eq!(
             segments,
@@ -2669,19 +2873,22 @@ mod tests {
         );
     }
 
-    /// 解釈できない入力（`..`・絶対パス）は何も投入しない（#1365）。移動を選んだ形で見るのは、
-    /// 単一作成へ素通しした実装なら移動の控えが残って見分けられるから。
+    /// Input that cannot be interpreted (`..`, an absolute path) submits nothing (#1365). It is
+    /// checked with the move chosen because an implementation that passed straight through to
+    /// the single creation would leave the note of the move and be told apart.
     #[test]
     fn invalid_bulk_input_submits_nothing() {
         assert_eq!(create_dir_routing("a\\..", true), (0, Vec::new()));
         assert_eq!(create_dir_routing("\\abs", true), (0, Vec::new()));
     }
 
-    /// 完了通知が運ぶ**実際に作られた場所**を宛先にする（#1412）。
+    /// The destination is the **location actually created** that the completion notification
+    /// carries (#1412).
     ///
-    /// 合成した `{親}/{名前}` を使うと、ローカルでは正規化前のパス、ID ベースのクラウドでは
-    /// 存在しない ID を宛先にしてしまう（`WritableFileSystem::create_dir` の規約）。ここでは
-    /// FS が入力と**違う**パスを返した体で、そちらが宛先になることを見る。
+    /// Using a synthesized `{parent}/{name}` would make the destination the pre-normalization path
+    /// locally, and an ID that does not exist on an ID-based cloud (the convention of
+    /// `WritableFileSystem::create_dir`). Here, on the premise that the FS returned a path
+    /// **different** from the input, the test checks that it becomes the destination.
     #[test]
     fn the_follow_up_move_targets_the_path_the_filesystem_reported() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -2696,7 +2903,7 @@ mod tests {
             .pending_move_into_new_dir
             .keys()
             .next()
-            .expect("続きの move が控えられていない");
+            .expect("the follow-up move was not noted");
 
         FileOperationController::handle_file_op_complete(
             &mut state,
@@ -2733,7 +2940,7 @@ mod tests {
 
         assert!(
             state.ui.pending_move_into_new_dir.is_empty(),
-            "控えは結末に関わらず取り除く"
+            "the note is removed regardless of the outcome"
         );
         let transfer = state
             .ui
@@ -2744,12 +2951,13 @@ mod tests {
                 JobHistoryContext::ForwardTransfer(pt) => Some(pt),
                 _ => None,
             })
-            .expect("move が投入されていない");
+            .expect("the move was not submitted");
         assert_eq!(transfer.dest_dir, PathBuf::from("C:\\actually-created"));
         assert!(transfer.is_move);
     }
 
-    /// 作成が失敗したら移動はしない（#1412）。宛先が無いので当然だが、控えは取り除く。
+    /// If the creation fails, no move is done (#1412). That is natural since there is no
+    /// destination, but the note is removed.
     #[test]
     fn a_failed_create_drops_the_follow_up_move() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -2782,13 +2990,15 @@ mod tests {
                 .pending
                 .values()
                 .any(|ctx| matches!(ctx, JobHistoryContext::ForwardTransfer(_))),
-            "作成が失敗したのに move が投入された"
+            "a move was submitted although the creation failed"
         );
     }
 
-    /// 成功したのに生成物のパスが載っていなければ、移動は**しない**（#1412）。
+    /// If it succeeded but the path of the created item is not carried, **no** move is done
+    /// (#1412).
     ///
-    /// 合成パスで代用すると ID ベースのクラウドで存在しない場所へ投げることになる。
+    /// Substituting a synthesized path would throw it at a nonexistent location on an ID-based
+    /// cloud.
     #[test]
     fn a_created_dir_without_a_reported_path_does_not_move_anything() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -2820,15 +3030,16 @@ mod tests {
                 .pending
                 .values()
                 .any(|ctx| matches!(ctx, JobHistoryContext::ForwardTransfer(_))),
-            "生成物のパスが無いのに move が投入された"
+            "a move was submitted although there is no path of the created item"
         );
     }
 
-    /// 移動が成立しない選択でも**フォルダーの作成は行う**（#1412）。
+    /// Even for a selection where the move cannot hold, **the folder is still created** (#1412).
     ///
-    /// 選択したフォルダーと同じ名前を打つと、宛先が選択項目自身になる（`IntoSelfOrChild`）。
-    /// 判定は D&D と同じ `evaluate_drop` を通す。ここで作成ごと取りやめると、利用者が打った
-    /// 名前を捨てることになる（部分失敗を自動で巻き戻さない既存方針）。
+    /// Typing the same name as the selected folder makes the destination the selected item itself
+    /// (`IntoSelfOrChild`). The judgment goes through the same `evaluate_drop` as drag and drop.
+    /// Calling off the creation together with it here would throw away the name the user typed
+    /// (the existing policy of not automatically rolling back a partial failure).
     #[test]
     fn a_move_that_cannot_run_still_creates_the_folder() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -2838,7 +3049,8 @@ mod tests {
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
-        // 選択中の `C:\sub` と同じ名前 → 宛先が選択項目自身になる。
+        // The same name as the selected `C:\sub` -> the destination becomes the selected item
+        // itself.
         dialog_service.push_create_dir_result(Some(("sub", true)));
 
         with_modal_pump(&mut state, |_, w| {
@@ -2847,18 +3059,18 @@ mod tests {
 
         assert!(
             state.ui.pending_move_into_new_dir.is_empty(),
-            "自己を宛先にする move を控えてはいけない"
+            "a move whose destination is itself must not be noted"
         );
         assert_eq!(
             state.ui.processing_tasks_count, 1,
-            "作成そのものは投入されるべき"
+            "the creation itself should be submitted"
         );
     }
 
-    /// 「作成後にこのフォルダーを開く」（#1483）まわりのテスト。
+    /// Tests around "open this folder after creation" (#1483).
     ///
-    /// 進入は移動（#1412）と同じ完了通知に相乗りするので、**両方が独立して働くこと**まで
-    /// ここで押さえる。
+    /// The entry rides on the same completion notification as the move (#1412), so this also pins
+    /// down that **both work independently**.
     mod entering_the_created_folder {
         use super::*;
         use crate::application::job_manager::{JobId, JobManager};
@@ -2868,15 +3080,17 @@ mod tests {
         use crate::tests::mocks::CapturingListNotifier;
         use std::sync::mpsc;
 
-        /// 完了通知が運ぶ「実際に作られた場所」。**入力した名前から合成できない綴り**にして
-        /// あるのが要点——`{親}/{名前}` を組み立てる実装だとここで落ちる。
+        /// The "location actually created" that the completion notification carries. The point is
+        /// that it is a **spelling that cannot be synthesized from the typed name** — an
+        /// implementation that assembles `{parent}/{name}` fails here.
         const REPORTED: &str = "C:\\actually-created";
         const TYPED_NAME: &str = "newdir";
 
-        /// 列挙要求のパスを観測できる `JobManager` を据える。
+        /// Installs a `JobManager` that can observe the paths of listing requests.
         ///
-        /// 「遷移したか」はここでしか見られない——`prepare_set_path` は現在パスを書き換えず、
-        /// 列挙の完了を待って初めて確定するため、状態を覗いても遷移は現れない。
+        /// "Whether it navigated" can be seen only here — `prepare_set_path` does not rewrite the
+        /// current path and is fixed only after waiting for the listing to complete, so peeking at
+        /// the state does not show the navigation.
         fn attach_capturing_job_manager(state: &mut WindowState) -> mpsc::Receiver<VirtualPath> {
             let (tx, rx) = mpsc::channel();
             state.services.job_manager = Some(JobManager::new_with_ui_delegate(
@@ -2895,8 +3109,9 @@ mod tests {
             rx
         }
 
-        /// 投入された作成ジョブの `JobId`。控えの有無に依らず引けるよう履歴側から取る
-        /// （進入も移動も選ばなかった対照ケースでも同じ形で書けるようにするため）。
+        /// The `JobId` of the submitted creation job. It is taken from the history side so it can
+        /// be looked up whether or not a note exists (so the control case where neither the entry
+        /// nor the move was chosen can be written in the same form).
         fn submitted_job(state: &WindowState) -> JobId {
             *state
                 .ui
@@ -2904,14 +3119,15 @@ mod tests {
                 .pending
                 .keys()
                 .next()
-                .expect("作成ジョブが投入されていない")
+                .expect("the creation job was not submitted")
         }
 
-        /// 届いた列挙要求をすべて集める。
+        /// Collects all the listing requests that arrived.
         ///
-        /// **送り手を落としてから読み切る**のが要点。`JobManager` を捨てると、走っている列挙が
-        /// 終わり次第チャネルが閉じるので、「もう来ない」を固定の待ちに頼らず確定できる
-        /// （#1689——秒数で切る締切は、書き手の意図と関係なく負荷試験になってしまう）。
+        /// The point is to **drop the sender and then read to the end**. Discarding the
+        /// `JobManager` closes the channel as soon as the running listings finish, so "no more
+        /// will come" can be settled without relying on a fixed wait (#1689 — a deadline cut by
+        /// seconds becomes a load test regardless of what the writer intended).
         fn drain(state: &mut WindowState, rx: &mpsc::Receiver<VirtualPath>) -> Vec<VirtualPath> {
             state.services.job_manager = None;
             rx.iter().collect()
@@ -2963,7 +3179,8 @@ mod tests {
             );
         }
 
-        /// ダイアログで確定 → 作成完了、までを走らせ、投入された列挙要求のパスを集める。
+        /// Runs from confirming in the dialog to the creation completing, and collects the paths of
+        /// the submitted listing requests.
         fn run_create(
             move_selection: bool,
             enter_created: bool,
@@ -2988,80 +3205,89 @@ mod tests {
             (state, seen)
         }
 
-        /// 作成完了は全ペインの再列挙も起こすので、**「その中に在るか」**で見る（件数では見ない）。
+        /// The creation completing also triggers an all-pane re-listing, so look at **"whether it
+        /// is among them"** (not at the count).
         fn entered(listings: &[VirtualPath]) -> bool {
             listings
                 .iter()
                 .any(|p| p.to_path_buf() == Path::new(REPORTED))
         }
 
-        /// 合成した `{親}/{名前}` へ行っていないこと。
+        /// That it did not go to the synthesized `{parent}/{name}`.
         fn used_synthesized_path(listings: &[VirtualPath]) -> bool {
             listings
                 .iter()
                 .any(|p| p.to_path_buf() == PathBuf::from("C:\\").join(TYPED_NAME))
         }
 
-        /// チェックを入れて確定すると、**完了通知が運ぶ実パス**へ遷移する（#1483）。
+        /// Checking the box and confirming navigates to the **real path the completion
+        /// notification carries** (#1483).
         ///
-        /// 合成した `{親}/{名前}` を使うと、ローカルでは正規化前のパス、ID ベースのクラウドでは
-        /// 存在しない ID を開きにいく（`WritableFileSystem::create_dir` の規約）。ここでは FS が
-        /// 入力と**違う**パスを返した体で、そちらが遷移先になることを見る。
+        /// Using a synthesized `{parent}/{name}` would go to open the pre-normalization path
+        /// locally, and an ID that does not exist on an ID-based cloud (the convention of
+        /// `WritableFileSystem::create_dir`). Here, on the premise that the FS returned a path
+        /// **different** from the input, the test checks that it becomes the navigation target.
         #[test]
         fn entering_navigates_to_the_path_the_filesystem_reported() {
             let (state, listings) = run_create(false, true, Some(REPORTED), true);
             assert!(
                 entered(&listings),
-                "報告された実パスへ遷移していない: {listings:?}"
+                "did not navigate to the reported real path: {listings:?}"
             );
             assert!(
                 !used_synthesized_path(&listings),
-                "合成した {{親}}/{{名前}} へ遷移してはいけない"
+                "must not navigate to the synthesized {{parent}}/{{name}}"
             );
             assert!(
                 state.ui.pending_enter_created_dir.is_empty(),
-                "控えは結末に関わらず取り除く"
+                "the note is removed regardless of the outcome"
             );
         }
 
-        /// チェックを入れなければ遷移しない（対照）。
+        /// Without the check, it does not navigate (control).
         #[test]
         fn leaving_the_box_unchecked_stays_put() {
             let (state, listings) = run_create(false, false, Some(REPORTED), true);
             assert!(
                 state.ui.pending_enter_created_dir.is_empty(),
-                "チェックしていないのに控えが積まれた"
+                "a note was queued although the box was not checked"
             );
             assert!(
                 !entered(&listings),
-                "チェックしていないのに遷移した: {listings:?}"
+                "navigated although the box was not checked: {listings:?}"
             );
         }
 
-        /// 作成が失敗したら遷移しない。控えは取り除く。
+        /// If the creation fails, it does not navigate. The note is removed.
         #[test]
         fn a_failed_create_does_not_enter() {
             let (state, listings) = run_create(false, true, None, false);
             assert!(state.ui.pending_enter_created_dir.is_empty());
-            assert!(!entered(&listings), "作成が失敗したのに遷移した");
+            assert!(
+                !entered(&listings),
+                "navigated although the creation failed"
+            );
         }
 
-        /// 成功したのに生成物のパスが載っていなければ遷移しない（#1412 の move と同じ判断）。
-        /// 合成パスで代用すると ID ベースのクラウドで存在しない場所を開きにいく。
+        /// If it succeeded but the path of the created item is not carried, it does not navigate
+        /// (the same judgment as the move of #1412). Substituting a synthesized path would go to
+        /// open a nonexistent location on an ID-based cloud.
         #[test]
         fn a_created_dir_without_a_reported_path_does_not_enter() {
             let (_state, listings) = run_create(false, true, None, true);
             assert!(!entered(&listings));
             assert!(
                 !used_synthesized_path(&listings),
-                "実パスが無いときに合成パスで代用してはいけない"
+                "must not substitute a synthesized path when there is no real path"
             );
         }
 
-        /// 作成を投入したあとにタブが別の場所へ移っていたら、そのペインを引きずらない（#1483）。
+        /// If the tab moved to another location after the creation was submitted, that pane is not
+        /// dragged along (#1483).
         ///
-        /// 作成はジョブなので、クラウドでは完了までに数百 ms〜数秒かかる。その間にタブを
-        /// 切り替えた利用者にとって、`K` を押した覚えのないタブが数秒後に飛ぶのは事故である。
+        /// The creation is a job, so on a cloud it takes from a few hundred ms to a few seconds to
+        /// complete. For a user who switched tabs in the meantime, a tab in which they do not
+        /// remember pressing `K` jumping a few seconds later is an accident.
         #[test]
         fn a_pane_that_moved_away_is_not_dragged_into_the_new_folder() {
             let (mut state, dialog_service) = pane_with_selection_for_create_dir();
@@ -3073,10 +3299,10 @@ mod tests {
             let job_id = submitted_job(&state);
             assert!(
                 !state.ui.pending_enter_created_dir.is_empty(),
-                "控えが無ければ「動いたから行かない」の検査にならない"
+                "without the note this is no check of \"does not go because it moved\""
             );
 
-            // 完了が届く前に別のフォルダーへ移った。
+            // Moved to another folder before the completion arrived.
             state.ui.pane_manager.panes[0]
                 .active_tab_mut()
                 .navigator
@@ -3090,11 +3316,12 @@ mod tests {
             let listings = drain(&mut state, &listings);
             assert!(
                 !entered(&listings),
-                "作成した場所から離れているのに引き戻された: {listings:?}"
+                "was pulled back although it had left the created location: {listings:?}"
             );
         }
 
-        /// 移動（#1412）と進入（#1483）は独立に働き、両方選べば両方起きる。
+        /// The move (#1412) and the entry (#1483) work independently, and if both are chosen both
+        /// happen.
         #[test]
         fn moving_and_entering_can_both_happen() {
             use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -3110,19 +3337,26 @@ mod tests {
                     JobHistoryContext::ForwardTransfer(pt) => Some(pt),
                     _ => None,
                 })
-                .expect("move が投入されていない");
+                .expect("the move was not submitted");
             assert_eq!(transfer.dest_dir, PathBuf::from(REPORTED));
-            assert!(entered(&listings), "移動と一緒に進入も起きるべき");
+            assert!(
+                entered(&listings),
+                "the entry should also happen together with the move"
+            );
         }
 
-        /// チェックの初期値は前回の選択から作られ、確定した値が次回のために保存される（#1483）。
+        /// The initial value of the check is built from the previous choice, and the confirmed
+        /// value is saved for next time (#1483).
         ///
-        /// **両方向を回す**のが要点。片方向だけだと「初期値を設定から引かない」「常に偽/真」と
-        /// 書いた実装がその向きで通ってしまう（#1364 の同型テストで実際に変異が生き残った）。
+        /// The point is to **run both directions**. With one direction only, an implementation
+        /// written as "do not pull the initial value from the settings" or "always false/true"
+        /// would pass in that direction (a mutation actually survived in the same kind of test of
+        /// #1364).
         #[test]
         fn create_dir_remembers_whether_to_enter_the_new_folder() {
             for remembered in [false, true] {
-                // 前回の選択と、今回ダイアログで確定する値は必ず逆にする。
+                // The previous choice and the value confirmed in the dialog this time are always
+                // made opposite.
                 let chosen = !remembered;
 
                 let (mut state, dialog_service) = pane_with_selection_for_create_dir();
@@ -3148,17 +3382,18 @@ mod tests {
                         .map(|(_, _, enter_checked)| *enter_checked)
                         .collect::<Vec<_>>(),
                     vec![remembered],
-                    "チェックの初期値は前回の選択（{remembered}）から作られるべき"
+                    "the initial value of the check should be built from the previous choice ({remembered})"
                 );
                 assert_eq!(
                     config_store.load().last_create_dir_enter_created(),
                     chosen,
-                    "確定した選択（{chosen}）が次回のために保存されるべき"
+                    "the confirmed choice ({chosen}) should be saved for next time"
                 );
             }
         }
 
-        /// キャンセルでは何も覚えない（#1483）。打ちかけのチェックで設定を書き換えない。
+        /// Canceling remembers nothing (#1483). A check made halfway does not rewrite the
+        /// settings.
         #[test]
         fn cancelling_the_dialog_remembers_nothing() {
             let (mut state, dialog_service) = pane_with_selection_for_create_dir();
@@ -3177,7 +3412,7 @@ mod tests {
 
             assert!(
                 config_store.load().last_create_dir_enter_created(),
-                "キャンセルしたのに設定が書き換わった"
+                "the settings were rewritten although it was canceled"
             );
             assert!(state.ui.pending_enter_created_dir.is_empty());
         }
@@ -3210,9 +3445,10 @@ mod tests {
         assert!(dialog_service.rename_results.lock().unwrap().is_empty());
     }
 
-    /// ツリーのその場改名（#1050）の確定は、**ノードハンドル**からパスと現在名を解決して
-    /// ダイアログ経路と同じ改名ジョブ・Undo 登録へ合流する。一覧に残っているフォーカス行
-    /// （無関係なパス）に引きずられないことも併せて押さえる。
+    /// The commit of the tree's edit-in-place rename (#1050) resolves the path and the current
+    /// name from the **node handle** and merges into the same rename job and Undo registration as
+    /// the dialog route. It also pins down that it is not dragged by the focus row remaining in
+    /// the list (an unrelated path).
     #[test]
     fn tree_inline_rename_commit_uses_the_node_not_the_list_row() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -3224,7 +3460,8 @@ mod tests {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
 
-        // 一覧には無関係のフォーカス行が残っている（取り違えるならこの名前が出る）。
+        // An unrelated focus row remains in the list (if they were mixed up, this name would
+        // appear).
         state.ui.pane_manager.panes[0].active_tab_mut().list_view =
             Some(single_selected_lv("list.txt", "C:\\list.txt"));
 
@@ -3267,7 +3504,14 @@ mod tests {
         );
 
         assert_eq!(state.ui.processing_tasks_count, 1);
-        match state.ui.undo.pending.values().next().expect("Undo 文脈が要る") {
+        match state
+            .ui
+            .undo
+            .pending
+            .values()
+            .next()
+            .expect("an Undo context is required")
+        {
             JobHistoryContext::Forward(crate::presentation::windows::window_state::undo_controller::OperationRecord::Rename {
                 old_path,
                 old_name,
@@ -3276,18 +3520,21 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(old_path, &PathBuf::from("C:\\dir\\sub"));
-                assert_eq!(old_name, "sub", "現在名はノードの表示テキストから取る");
+                assert_eq!(
+                    old_name, "sub",
+                    "the current name is taken from the display text of the node"
+                );
                 assert_eq!(new_path, &PathBuf::from("C:\\dir\\renamed"));
                 assert_eq!(new_name, "renamed");
             }
-            _ => panic!("単一リネームの Forward 文脈が登録されるべき"),
+            _ => panic!("the Forward context of a single rename should be registered"),
         }
     }
 
-    // ─── #935 一括リネーム導線 ────────────────────────────────────────────────
+    // ─── #935 route of the batch rename ─────────────────────────────────────
 
-    /// 2 件以上を選択して名前変更（`F2` / `R` = `IDM_EDIT_RENAME`）を実行すると、単一
-    /// リネームダイアログではなく一括リネームダイアログへ分岐する。
+    /// Selecting 2 or more items and running rename (`F2` / `R` = `IDM_EDIT_RENAME`) branches to
+    /// the batch rename dialog instead of the single rename dialog.
     #[test]
     fn test_rename_with_multi_selection_opens_batch_dialog() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -3299,14 +3546,14 @@ mod tests {
         ]));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // 一括ダイアログはキャンセル（None）。単一リネームの結果は積まない。
+        // The batch dialog is canceled (None). The result of a single rename is not queued.
         dialog_service.push_batch_rename_result(None);
 
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_rename_path(s, w)
         });
 
-        // 一括ダイアログに選択 2 件がそのまま渡る。
+        // The 2 selected items are passed to the batch dialog as they are.
         let items = dialog_service.batch_rename_items.lock().unwrap().clone();
         assert_eq!(
             items,
@@ -3315,14 +3562,14 @@ mod tests {
                 (PathBuf::from("C:\\b.txt"), "b.txt".to_string()),
             ]
         );
-        // 単一リネームダイアログは呼ばれない（結果キューが消費されていない）。
+        // The single rename dialog is not called (the result queue is not consumed).
         assert!(dialog_service.rename_results.lock().unwrap().is_empty());
-        // キャンセルなのでジョブは起きない。
+        // It is a cancel, so no job occurs.
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
 
-    /// 一括ダイアログで実行を選ぶとジョブが投入され、1 バッチ = 1 操作の Undo レコードが
-    /// 前向き文脈として登録される。
+    /// Choosing to execute in the batch dialog submits a job, and an Undo record of 1 batch = 1
+    /// operation is registered as the forward context.
     #[test]
     fn test_batch_rename_submits_job_and_registers_undo() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -3345,19 +3592,20 @@ mod tests {
         });
 
         assert_eq!(state.ui.processing_tasks_count, 1);
-        // 2 件分の逆操作を持つ ForwardBatchRename 文脈が 1 件だけ pending 登録される
-        // （実際に積まれるレコードは、完了時に実績と突き合わせて確定する）。
+        // Exactly one ForwardBatchRename context holding the inverse operations for 2 items is
+        // registered as pending (the record actually pushed is fixed at completion by matching
+        // against the results).
         assert_eq!(state.ui.undo.pending.len(), 1);
         let ctx = state.ui.undo.pending.values().next().unwrap();
         match ctx {
             crate::presentation::windows::window_state::undo_controller::JobHistoryContext::ForwardBatchRename(pb) => {
                 assert_eq!(pb.undo.len(), 2)
             }
-            _ => panic!("ForwardBatchRename 文脈が登録されるべき"),
+            _ => panic!("a ForwardBatchRename context should be registered"),
         }
     }
 
-    /// 一括ダイアログをキャンセルしたらジョブも Undo 記録も起きない。
+    /// Canceling the batch dialog causes neither a job nor an Undo record.
     #[test]
     fn test_batch_rename_cancel_does_nothing() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -3379,16 +3627,18 @@ mod tests {
         assert!(state.ui.undo.pending.is_empty());
     }
 
-    /// 名前付きプリセット（#1452）の受け渡し。
+    /// Hand-over of the named presets (#1452).
     mod batch_rename_presets {
         use super::*;
         use crate::domain::config::{AppConfig, BatchRenamePresetConfig, ConfigStore};
 
-        /// 保存回数を数える設定ストア。
+        /// A settings store that counts the number of saves.
         ///
-        /// 「保存しないこと」を**中身の一致**で測ると、同じ値を書き戻す実装が素通りする
-        /// （利用者が触っていないのに毎回 config を書く形になる。#1446 の 1 世代バックアップは
-        /// 起動につき 1 つなので、無用な保存は原本を守る余地を削る）。数えれば区別が付く。
+        /// Measuring "not saving" by **equality of contents** would let an implementation that
+        /// writes back the same value slip through (it would write the config every time even
+        /// though the user touched nothing. The 1-generation backup of #1446 is one per startup,
+        /// so a needless save eats into the room to protect the original). Counting tells them
+        /// apart.
         struct CountingConfigStore {
             config: std::sync::Mutex<AppConfig>,
             saves: std::sync::atomic::AtomicUsize,
@@ -3427,7 +3677,7 @@ mod tests {
             }
         }
 
-        /// 対象 1 件を選択した状態で一括リネームを開ける状態を作る。
+        /// Builds a state where the batch rename can be opened with one target selected.
         fn state_with_selection(
             store: Arc<CountingConfigStore>,
         ) -> (WindowState, Arc<MockDialogService>) {
@@ -3442,7 +3692,7 @@ mod tests {
             (state, dialog_service)
         }
 
-        /// 設定に入っているプリセットがダイアログへ渡る。
+        /// The presets in the settings are passed to the dialog.
         #[test]
         fn saved_presets_reach_the_dialog() {
             let store = Arc::new(CountingConfigStore::with_presets(Some(vec![
@@ -3466,15 +3716,16 @@ mod tests {
             assert_eq!(names, vec!["連番", "空白を詰める"]);
         }
 
-        /// **リネームをキャンセルしてもプリセットは保存される。**
+        /// **The presets are saved even if the rename is canceled.**
         ///
-        /// 保存してからリネーム自体はやめるのは普通の流れで、そこで登録が消えては保存した
-        /// 意味が無い。`plan` を見てから書き戻す実装だとここが落ちる。
+        /// Saving and then abandoning the rename itself is a normal flow, and if the registration
+        /// vanished there, saving would be pointless. An implementation that writes back after
+        /// looking at `plan` fails here.
         #[test]
         fn presets_are_saved_even_when_the_rename_is_cancelled() {
             let store = Arc::new(CountingConfigStore::with_presets(None));
             let (mut state, dialog_service) = state_with_selection(store.clone());
-            dialog_service.push_batch_rename_result(None); // ＝キャンセル
+            dialog_service.push_batch_rename_result(None); // = cancel
             dialog_service.set_batch_rename_presets_out(vec![preset("新しい登録")]);
 
             with_modal_pump(&mut state, |s, w| {
@@ -3484,37 +3735,44 @@ mod tests {
             let saved = store
                 .load()
                 .batch_rename_presets
-                .expect("プリセットが保存されていない");
+                .expect("the presets were not saved");
             assert_eq!(saved.len(), 1);
             assert_eq!(saved[0].name.as_deref(), Some("新しい登録"));
-            // リネーム自体はキャンセルなので、ジョブも Undo も起きない。
+            // The rename itself is canceled, so neither a job nor an Undo occurs.
             assert_eq!(state.ui.processing_tasks_count, 0);
             assert!(state.ui.undo.pending.is_empty());
         }
 
-        /// 利用者がプリセットを触らなかったら設定に**一度も**触らない。
+        /// If the user did not touch the presets, the settings are touched **not even once**.
         #[test]
         fn untouched_presets_do_not_write_the_config() {
             let store = Arc::new(CountingConfigStore::with_presets(Some(vec![preset("元")])));
             let (mut state, dialog_service) = state_with_selection(store.clone());
             dialog_service.push_batch_rename_result(None);
-            // `set_batch_rename_presets_out` を呼ばない＝ダイアログは触っていないと答える。
+            // Do not call `set_batch_rename_presets_out` = the dialog answers that it was not
+            // touched.
 
             with_modal_pump(&mut state, |s, w| {
                 FileOperationController::handle_batch_rename(s, w)
             });
 
-            assert_eq!(store.saves(), 0, "触っていないのに設定を保存した");
-            let kept = store.load().batch_rename_presets.expect("消えている");
+            assert_eq!(
+                store.saves(),
+                0,
+                "the settings were saved although nothing was touched"
+            );
+            let kept = store.load().batch_rename_presets.expect("it has vanished");
             assert_eq!(kept[0].name.as_deref(), Some("元"));
         }
     }
 
-    /// 親ディレクトリ（`..`）は一括リネームの対象にしない（レビュー指摘の blocking）。
+    /// The parent directory (`..`) is not a target of the batch rename (a blocking review
+    /// finding).
     ///
-    /// `..` の `FileItem` は path が親ディレクトリ自身なので、対象に混ざると親フォルダーを
-    /// 改名できてしまう。チェックでは選べないが、チェック 0 件時のフォーカス行フォールバック
-    /// で `get_selected_items` が返し得るため、入口で落とす必要がある。
+    /// The `FileItem` of `..` has the parent directory itself as its path, so if it got mixed
+    /// into the targets, the parent folder could be renamed. It cannot be chosen by the check, but
+    /// `get_selected_items` can return it through the focus-row fallback when there are 0 checked
+    /// items, so it must be dropped at the entrance.
     #[test]
     fn test_batch_rename_excludes_parent_dir_entry() {
         use crate::application::item_model::FileItemModel;
@@ -3522,7 +3780,7 @@ mod tests {
 
         let (mut state, dialog_service, _fs) = setup_test_state();
 
-        // `..`（path = 親ディレクトリ）だけにフォーカスがあり、チェックは 0 件。
+        // Only `..` (path = the parent directory) has focus, and there are 0 checked items.
         let items = vec![crate::domain::file_system::FileItem::new(
             "..".to_string(),
             PathBuf::from("C:\\parent"),
@@ -3533,7 +3791,7 @@ mod tests {
         )];
         let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
         mock_lv.set_model(Box::new(FileItemModel::new(items)));
-        // フォーカス行のみ（チェックは 0 件）。`get_focused_item_index` はこの値を返す。
+        // Only the focus row (0 checked items). `get_focused_item_index` returns this value.
         mock_lv.selected_index.lock().unwrap().replace(0);
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut().list_view = Some(mock_lv);
@@ -3546,15 +3804,15 @@ mod tests {
             FileOperationController::handle_batch_rename(s, w)
         });
 
-        // `..` は除外されて対象が空になるため、ダイアログもジョブも起きない。
+        // `..` is excluded and the targets become empty, so neither a dialog nor a job occurs.
         assert!(
             dialog_service.batch_rename_items.lock().unwrap().is_empty(),
-            "`..` だけの選択で一括リネームダイアログを開いてはならない"
+            "the batch rename dialog must not be opened for a selection of only `..`"
         );
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
 
-    /// 選択が無ければダイアログ自体を開かない。
+    /// If there is no selection, the dialog itself is not opened.
     #[test]
     fn test_batch_rename_without_selection_does_not_open_dialog() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -3642,7 +3900,7 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // 登録フォルダーが空のまま呼び出す
+        // Call it with the bookmarks left empty
         with_modal_pump(&mut state, |s, w| {
             FileOperationController::handle_transfer_to_registered_folder(s, w, false)
         });
@@ -3663,7 +3921,7 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // ダイアログでキャンセル（None を返す）
+        // Cancel in the dialog (returns None)
         dialog_service.push_registered_folder_result((None, false));
 
         with_modal_pump(&mut state, |s, w| {
@@ -3744,24 +4002,25 @@ mod tests {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
 
-        // 初期状態: 登録なし
+        // Initial state: nothing registered
         assert!(state.services.registered_folder_manager.get().is_empty());
 
-        // Q キーでカレントフォルダー（C:\）を登録
+        // Register the current folder (C:\) with the Q key
         FileOperationController::handle_toggle_registered_folder(&mut state, window);
 
         let folders = state.services.registered_folder_manager.get();
         assert_eq!(folders.len(), 1);
-        // 登録フォルダーは canonical URL 形式で保存される
+        // A bookmark is saved in canonical URL form
         assert_eq!(folders[0].path, "file:///C:/");
     }
 
-    // ─── 複製（#1087）───────────────────────────────────────────────────
-    // 一意名の解決は UI スレッドで行わず、Concurrent レーンの `DuplicateNameResolveJob` へ
-    // 出して完了通知でダイアログを開く。ここでは「投入側が FS を触らないこと」と「受信側の
-    // 陳腐化判定・パス組み立て」を見る。
+    // ─── Duplicate (#1087) ───────────────────────────────────────────────
+    // The resolution of the unique name is not done on the UI thread; it is sent out to the
+    // Concurrent lane's `DuplicateNameResolveJob`, and the dialog is opened by the completion
+    // notification. Here we check "that the submitting side does not touch the FS" and "the
+    // staleness judgment and path assembly of the receiving side".
 
-    /// SharePoint 相当の FS 境界パス（URL）。`join_child` の検証に使う。
+    /// The FS boundary path (URL) equivalent to SharePoint. Used for verifying `join_child`.
     const CLOUD_DIR: &str = "https://example.sharepoint.com/Shared%20Documents/Folder1";
 
     fn duplicate_payload(
@@ -3772,8 +4031,8 @@ mod tests {
         duplicate_payload_for(state, job_id, fs, &["foo.txt"])
     }
 
-    /// 解決済みの名前を持つペイロードを組む。`names` の各要素 `foo.txt` に対し、複製元を
-    /// `{CLOUD_DIR}/foo.txt`、解決名を `foo~1.txt` とする（#1427）。
+    /// Builds a payload holding resolved names. For each element `foo.txt` of `names`, the
+    /// duplicate source is `{CLOUD_DIR}/foo.txt` and the resolved name is `foo~1.txt` (#1427).
     fn duplicate_payload_for(
         state: &WindowState,
         job_id: crate::application::job_manager::JobId,
@@ -3804,7 +4063,7 @@ mod tests {
         }
     }
 
-    /// 投入された複製（`ForwardDuplicate`）の項目を取り出す。
+    /// Extracts the items of the submitted duplicate (`ForwardDuplicate`).
     fn pending_duplicate_items(
         state: &WindowState,
     ) -> Vec<crate::application::job_manager::DuplicateItem> {
@@ -3818,13 +4077,14 @@ mod tests {
                 JobHistoryContext::ForwardDuplicate(pd) => Some(pd.items.clone()),
                 _ => None,
             })
-            .expect("複製の pending（ForwardDuplicate）があるべき")
+            .expect("there should be a pending duplicate (ForwardDuplicate)")
     }
 
-    /// #1087: 複製の投入側は一意名を解決しない（＝UI スレッドで FS を触らない）。
+    /// #1087: the submitting side of a duplicate does not resolve the unique name (= does not
+    /// touch the FS on the UI thread).
     ///
-    /// 解決は `exists` / `resolve_existing` の呼び出しで、クラウド FS では同期 HTTP になる。
-    /// ここが FS を叩いていたら、入力ダイアログが出るまでウィンドウが固まる。
+    /// The resolution is calls to `exists` / `resolve_existing`, which become synchronous HTTP on
+    /// a cloud FS. If this hit the FS, the window would freeze until the input dialog appears.
     #[test]
     fn duplicate_submits_resolution_without_touching_fs() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -3841,21 +4101,22 @@ mod tests {
 
         assert!(
             state.ui.in_flight_duplicate_name.is_some(),
-            "解決ジョブを投入して待ちに入るべき"
+            "it should submit a resolution job and enter the wait"
         );
         assert_eq!(
             fs.get_calls().len(),
             calls_before,
-            "投入側で存在判定を行ってはいけない（UI スレッドの同期 HTTP になる）: {:?}",
+            "the submitting side must not do an existence check (it would become synchronous HTTP on the UI thread): {:?}",
             fs.get_calls()
         );
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "名前が決まる前に入力ダイアログを開いてはいけない"
+            "the input dialog must not be opened before the name is decided"
         );
     }
 
-    /// 解決ジョブが UI へ返すペイロードを溜める通知先（#1427）。
+    /// A notification destination that accumulates the payloads the resolution job returns to
+    /// the UI (#1427).
     #[derive(Default)]
     struct CapturingDuplicateNameNotifier(
         std::sync::Mutex<Vec<crate::application::job_manager::DuplicateNameResolvedPayload>>,
@@ -3872,7 +4133,7 @@ mod tests {
         }
     }
 
-    /// 解決ジョブの結果を捕まえられる `JobManager` を state へ据える。
+    /// Installs into the state a `JobManager` that can capture the result of the resolution job.
     fn install_duplicate_name_capture(
         state: &mut WindowState,
     ) -> Arc<CapturingDuplicateNameNotifier> {
@@ -3894,11 +4155,12 @@ mod tests {
         notifier
     }
 
-    /// 解決ジョブが 1 件通知するまで待ち、その項目の `(表示名, 解決名)` を返す。
+    /// Waits until the resolution job notifies once, and returns the `(display name, resolved
+    /// name)` of its items.
     fn wait_for_resolved_items(notifier: &CapturingDuplicateNameNotifier) -> Vec<(String, String)> {
         crate::tests::wait::until(
             || !notifier.0.lock().unwrap().is_empty(),
-            "複製の一意名解決の完了通知",
+            "completion notification of the duplicate unique-name resolution",
         );
         notifier.0.lock().unwrap()[0]
             .items
@@ -3907,17 +4169,18 @@ mod tests {
             .collect()
     }
 
-    /// #1427: 複製の対象は**チェックした項目すべて**。
+    /// #1427: the targets of a duplicate are **all the checked items**.
     ///
-    /// 以前はチェックを見ず常にカーソル行 1 件だったため、複数チェックしていても 1 件しか
-    /// 複製されなかった（本 Issue）。対象の採り方をカーソル固定へ戻すと、解決ジョブへ届く
-    /// 項目が 1 件になってここが赤になる。
+    /// Previously it ignored the checks and always took the one cursor row, so only one item was
+    /// duplicated even with several checked (this Issue). If the way of taking targets is
+    /// reverted to the fixed cursor, the items reaching the resolution job become one and this
+    /// turns red.
     #[test]
     fn duplicate_targets_every_checked_item() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         let pane = &mut state.ui.pane_manager.panes[0];
         let lv = multi_selected_lv(&[("a.txt", "C:\\a.txt"), ("b.txt", "C:\\b.txt")]);
-        // カーソルは 1 件目。チェックは 2 件とも入っている。
+        // The cursor is on the first item. Both items are checked.
         lv.selected_index.lock().unwrap().replace(0);
         pane.active_tab_mut().list_view = Some(lv);
         let notifier = install_duplicate_name_capture(&mut state);
@@ -3930,11 +4193,11 @@ mod tests {
                 ("a.txt".to_string(), "a~1.txt".to_string()),
                 ("b.txt".to_string(), "b~1.txt".to_string()),
             ],
-            "チェックした全項目を対象にすべき"
+            "all the checked items should be the targets"
         );
     }
 
-    /// #1427: チェックが無いときは従来どおりカーソル行 1 件（挙動変更なし）。
+    /// #1427: when nothing is checked, it is the one cursor row as before (no behavior change).
     #[test]
     fn duplicate_falls_back_to_the_cursor_row_when_nothing_is_checked() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
@@ -3950,17 +4213,19 @@ mod tests {
         assert_eq!(
             wait_for_resolved_items(&notifier),
             vec![("b.txt".to_string(), "b~1.txt".to_string())],
-            "チェックが無ければカーソル行 1 件"
+            "one cursor row if nothing is checked"
         );
     }
 
-    /// #1103: 親ディレクトリ（`..`）は複製の対象にしない。
+    /// #1103: the parent directory (`..`) is not a target of a duplicate.
     ///
-    /// `..` の `FileItem` は path が親フォルダー自身なので、通すと親フォルダーを複製する操作に
-    /// なる。しかもローカル FS の `duplicate_item` は `dest_dir` ではなく `src.parent()` から
-    /// 複製先を導出するため、複製物はカレントではなく**祖父フォルダー**に落ちる（実機で確認:
-    /// 自己包含にならないためエラーも出ず完走し、カレントの一覧にも現れない）。解決ジョブを
-    /// 投入する前＝ダイアログが開く前に落ちること。
+    /// The `FileItem` of `..` has the parent folder itself as its path, so letting it through
+    /// would make an operation that duplicates the parent folder. Moreover, the local FS's
+    /// `duplicate_item` derives the duplicate destination from `src.parent()` rather than from
+    /// `dest_dir`, so the duplicate lands not in the current location but in the **grandparent
+    /// folder** (confirmed on a real machine: it is not self-containing, so it ran to completion
+    /// without an error and does not appear in the current listing either). It must be dropped
+    /// before the resolution job is submitted = before the dialog opens.
     #[test]
     fn duplicate_ignores_parent_dir_entry() {
         use crate::application::item_model::FileItemModel;
@@ -3968,7 +4233,7 @@ mod tests {
 
         let (mut state, dialog_service, fs) = setup_test_state();
 
-        // `..`（path = 親ディレクトリ）にフォーカスがある状態。チェックは 0 件。
+        // The state where `..` (path = the parent directory) has focus. There are 0 checked items.
         let items = vec![crate::domain::file_system::FileItem::new(
             "..".to_string(),
             PathBuf::from("C:\\parent"),
@@ -3981,7 +4246,8 @@ mod tests {
         mock_lv.set_model(Box::new(FileItemModel::new(items)));
         mock_lv.selected_index.lock().unwrap().replace(0);
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
-        // JobManager は用意しておく（投入できない状況ではなく、ガードで落ちることを見る）。
+        // Have a JobManager ready (we check it is dropped by the guard, not that it cannot be
+        // submitted).
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
@@ -3991,26 +4257,29 @@ mod tests {
 
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "`..` に対して一意名の解決ジョブを投入してはならない"
+            "a unique-name resolution job must not be submitted for `..`"
         );
         assert_eq!(
             fs.get_calls().len(),
             calls_before,
-            "`..` の複製で FS を触ってはならない: {:?}",
+            "the FS must not be touched when duplicating `..`: {:?}",
             fs.get_calls()
         );
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "`..` に対して複製の入力ダイアログを開いてはならない"
+            "the duplicate input dialog must not be opened for `..`"
         );
     }
 
-    /// #1103（レビュー指摘）: `..` で空振りするときも、直前の名前解決の待ちを破棄する。
+    /// #1103 (review finding): even when it is a no-op on `..`, the wait for the previous name
+    /// resolution is discarded.
     ///
-    /// 残すと `handle_duplicate_name_resolved` の陳腐化判定 2 段（`JobId` 一致・`view_id` 一致）
-    /// を古い結果が素通りする。遅いクラウド FS で通常項目の解決中にカーソルを `..` へ移して複製を
-    /// 押すと、「`..` ではダイアログも開かない」契約を破って**前の項目の**複製ダイアログが後から
-    /// 開いてしまう。待ちを外しておけば判定 1 が `None != Some(job_id)` で捨てる。
+    /// If left, an old result slips through the 2-stage staleness judgment of
+    /// `handle_duplicate_name_resolved` (`JobId` match, `view_id` match). With a slow cloud FS,
+    /// moving the cursor to `..` while a normal item is being resolved and pressing duplicate
+    /// breaks the contract "no dialog opens for `..`" and the duplicate dialog **of the previous
+    /// item** opens later. If the wait is cleared, judgment 1 discards it because
+    /// `None != Some(job_id)`.
     #[test]
     fn duplicate_on_parent_dir_drops_pending_resolution() {
         use crate::application::item_model::FileItemModel;
@@ -4033,7 +4302,7 @@ mod tests {
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
-        // 直前の通常項目の解決がまだ走っている状態。
+        // The state where the resolution of the previous normal item is still running.
         let pending = crate::application::job_manager::JobId::from_raw(42);
         state.ui.in_flight_duplicate_name = Some((0, pending));
 
@@ -4041,13 +4310,14 @@ mod tests {
 
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "`..` で空振りするときも直前の解決の待ちを外すべき（古い結果でダイアログが開く）"
+            "even when it is a no-op on `..`, the wait for the previous resolution should be cleared (an old result would open the dialog)"
         );
     }
 
-    /// #1087: 解決結果を受け取ってからダイアログを開き、初期値に一意名を入れる。
-    /// 確定した名前がそのまま投入されること（生成物のパス組み立て `join_child` はジョブ側の
-    /// 責務なので `job_manager_test::basic_ops_tests` が見る）。
+    /// #1087: after receiving the resolution result, open the dialog and put the unique name as
+    /// the initial value. The confirmed name is submitted as it is (the path assembly of the
+    /// created item, `join_child`, is the job side's responsibility, so
+    /// `job_manager_test::basic_ops_tests` checks it).
     #[test]
     fn duplicate_opens_dialog_with_resolved_name_and_submits_confirmed_name() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4064,18 +4334,25 @@ mod tests {
         });
 
         let calls = dialog_service.input_calls.lock().unwrap().clone();
-        assert_eq!(calls.len(), 1, "解決結果を受けてダイアログを開くべき");
-        assert_eq!(calls[0].1, "foo~1.txt", "初期値は解決した一意名であるべき");
+        assert_eq!(
+            calls.len(),
+            1,
+            "the dialog should be opened on receiving the resolution result"
+        );
+        assert_eq!(
+            calls[0].1, "foo~1.txt",
+            "the initial value should be the resolved unique name"
+        );
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "受理した解決は待ちから外すべき"
+            "an accepted resolution should be removed from the wait"
         );
 
         let items = pending_duplicate_items(&state);
         assert_eq!(items.len(), 1);
         assert_eq!(
             items[0].new_name, "renamed.txt",
-            "ダイアログで確定した名前で投入すべき"
+            "it should be submitted with the name confirmed in the dialog"
         );
         assert_eq!(
             items[0].source,
@@ -4083,10 +4360,12 @@ mod tests {
         );
     }
 
-    /// #1427: 対象が複数のときは名前を訊かず、解決した一意名でそのまま全件投入する。
+    /// #1427: when there are multiple targets, the name is not asked; all items are submitted as
+    /// they are with the resolved unique names.
     ///
-    /// 件数ぶん問いを重ねるのは操作として成り立たず、1 つの名前を訊いても複数の生成物には
-    /// 配れない（リネームが複数選択で一括リネームへ切り替わるのと同じ形）。
+    /// Stacking as many questions as there are items does not work as an operation, and asking
+    /// for one name cannot be distributed to multiple created items (the same shape as rename
+    /// switching to the batch rename on a multiple selection).
     #[test]
     fn duplicate_of_multiple_items_skips_the_dialog_and_submits_all() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4103,20 +4382,25 @@ mod tests {
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "複数選択では名前を訊かない"
+            "the name is not asked on a multiple selection"
         );
-        // #1924: **既定（`before_copy` 未設定）では確認も出さない**。ここを固定しないと、
-        // 新しい門番が「設定を触っていない利用者の複製も止める」側へ倒れても緑のままになる。
+        // #1924: **by default (`before_copy` unset), no confirmation is shown either**. Unless
+        // this is pinned, it would stay green even if the new gatekeeper fell to the side of
+        // "stopping the duplicates of users who have not touched the settings".
         assert!(
             dialog_service.confirm_calls.lock().unwrap().is_empty(),
-            "既定では複製の確認も出さない（現行挙動）"
+            "by default no duplicate confirmation is shown either (current behavior)"
         );
         let items = pending_duplicate_items(&state);
         let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
-        assert_eq!(names, vec!["foo~1.txt", "bar~1.txt"], "全件を投入すべき");
+        assert_eq!(
+            names,
+            vec!["foo~1.txt", "bar~1.txt"],
+            "all the items should be submitted"
+        );
     }
 
-    /// `before_copy = true` を設定した状態を組む（#1924）。
+    /// Builds the state with `before_copy = true` set (#1924).
     fn enable_before_copy(state: &mut WindowState) {
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
 
@@ -4131,16 +4415,19 @@ mod tests {
         state.services.config_repository = Some(config_store);
     }
 
-    /// #1924: `before_copy = true` なら、**複数件の複製でも**始める前に訊く。
+    /// #1924: with `before_copy = true`, **even a duplicate of multiple items** asks before
+    /// starting.
     ///
-    /// 複製は転送の合流点を通らないので、#1484 の門番はここまで届いていなかった。しかも
-    /// 訊かないのは**件数の多い側**——1 件のときは名前入力ダイアログが承認を兼ねるので、
-    /// `before_copy = true` を明示した利用者が複数選択のときだけ無確認で始めていた。
+    /// A duplicate does not go through the merge point of transfers, so the gatekeeper of #1484
+    /// had not reached here. Moreover, the side that did not ask was **the side with more items**
+    /// — with one item the name input dialog doubles as the approval, so a user who explicitly
+    /// set `before_copy = true` had it started without confirmation only on a multiple selection.
     ///
-    /// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録**で見る。モックの既定の
-    /// 戻り値は `false` なので、投入されなかったことだけでは「出して断られた」と「そもそも
-    /// 投入しなかった」を区別できない（`a_retry_from_the_report_still_asks_for_confirmation`
-    /// と同じ作法）。
+    /// The judgment is made not by "the dialog returned `false`" but by the **record of its being
+    /// called**. The mock's default return value is `false`, so from the mere fact that nothing
+    /// was submitted, "it was shown and declined" cannot be told apart from "it was never
+    /// submitted in the first place" (the same practice as
+    /// `a_retry_from_the_report_still_asks_for_confirmation`).
     #[test]
     fn duplicate_of_multiple_items_asks_before_copy_when_enabled() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -4161,7 +4448,7 @@ mod tests {
         assert_eq!(
             dialog_service.confirm_calls.lock().unwrap().len(),
             1,
-            "複数件の複製でも `before_copy` の確認を出すべき"
+            "the `before_copy` confirmation should be shown even for a duplicate of multiple items"
         );
         assert!(
             !state
@@ -4170,11 +4457,12 @@ mod tests {
                 .pending
                 .values()
                 .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
-            "断られたら投入しない"
+            "nothing is submitted if declined"
         );
     }
 
-    /// #1924: 確認を承諾したら、解決済みの名前で**全件**投入する（訊くだけで止まらない）。
+    /// #1924: once the confirmation is accepted, **all** items are submitted with the resolved
+    /// names (it does not stop at merely asking).
     #[test]
     fn duplicate_of_multiple_items_submits_all_after_the_confirmation() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4193,14 +4481,20 @@ mod tests {
 
         let items = pending_duplicate_items(&state);
         let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
-        assert_eq!(names, vec!["foo~1.txt", "bar~1.txt"], "承諾したら全件投入");
+        assert_eq!(
+            names,
+            vec!["foo~1.txt", "bar~1.txt"],
+            "all items are submitted once accepted"
+        );
     }
 
-    /// #1924: **1 件のときは確認を重ねない**。名前入力ダイアログが承認を兼ねるので、
-    /// 展開 / 圧縮に専用トグルを置かないのと同じ理由で同じ問いが 2 回になる。
+    /// #1924: **with one item, the confirmation is not stacked.** The name input dialog doubles
+    /// as the approval, so the same question would be asked twice, for the same reason that no
+    /// dedicated toggle is placed on extraction / compression.
     ///
-    /// 決めているのは件数ではなく「承認を兼ねるダイアログが出るか」なので、ここが崩れると
-    /// 規則の言い分（`confirm_duplicate` の doc）と実装がずれる。
+    /// What decides it is not the count but "whether a dialog that doubles as the approval is
+    /// shown", so if this breaks, the rule's claim (the doc of `confirm_duplicate`) and the
+    /// implementation diverge.
     #[test]
     fn duplicate_of_a_single_item_does_not_stack_the_confirmation() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4220,19 +4514,20 @@ mod tests {
         assert_eq!(
             dialog_service.input_calls.lock().unwrap().len(),
             1,
-            "1 件では名前入力ダイアログが出る"
+            "with one item the name input dialog is shown"
         );
         assert!(
             dialog_service.confirm_calls.lock().unwrap().is_empty(),
-            "名前入力が承認を兼ねるので確認を重ねない"
+            "the name input doubles as the approval, so the confirmation is not stacked"
         );
         let items = pending_duplicate_items(&state);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].new_name, "renamed.txt");
     }
 
-    /// #1427: ダイアログで元の名前のまま確定した／空にした／閉じた場合は何も投入しない
-    /// （「複製先のファイル名が複製元と同じ場合、何もしない」という既存の契約）。
+    /// #1427: if the dialog is confirmed with the original name unchanged, emptied, or closed,
+    /// nothing is submitted (the existing contract "if the duplicate destination's file name is
+    /// the same as the duplicate source, do nothing").
     #[test]
     fn duplicate_submits_nothing_when_the_name_is_unchanged() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -4256,13 +4551,15 @@ mod tests {
                 .pending
                 .values()
                 .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
-            "複製元と同じ名前では投入しない"
+            "nothing is submitted with the same name as the duplicate source"
         );
     }
 
-    /// #2677: 複製数が 2 以上なら、その場で投入せず 2 個目以降の名前を解決するジョブを
-    /// **連番モード**で出す（空きの判定はクラウドで同期 HTTP なので UI スレッドで決めない）。
-    /// 結果は 1 個目がダイアログで確定した名前のまま、`~N` で続き、承認済みの印が付く。
+    /// #2677: if the number of copies is 2 or more, it is not submitted on the spot; a job that
+    /// resolves the names of the 2nd and later copies is issued in **sequential mode** (the
+    /// vacancy check is synchronous HTTP on a cloud, so it is not decided on the UI thread). In
+    /// the result, the 1st keeps the name confirmed in the dialog, continues with `~N`, and
+    /// carries the approved mark.
     #[test]
     fn duplicate_with_a_count_requests_a_series_resolution() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -4289,11 +4586,11 @@ mod tests {
                 .pending
                 .values()
                 .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
-            "名前が揃う前に複製を投入してはいけない"
+            "the duplicate must not be submitted before the names are ready"
         );
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "連番の解決は「ダイアログを開く前の待ち」に載せない（後の操作で捨てられないように）"
+            "the sequential resolution is not put on the \"wait before the dialog opens\" (so it is not discarded by a later operation)"
         );
         let resolved = wait_for_resolved_items(&notifier);
         let names: Vec<&str> = resolved.iter().map(|(_, n)| n.as_str()).collect();
@@ -4301,13 +4598,15 @@ mod tests {
         assert_eq!(
             notifier.0.lock().unwrap()[0].approved_listing.as_ref(),
             Some(state.ui.pane_manager.panes[0].get_current_path()),
-            "連番の結果は承認済みで、承認時点の一覧を運ぶ"
+            "the sequential result is approved and carries the listing at the time of approval"
         );
     }
 
-    /// #2677: 連番の解決結果（承認済み）は確認を通さず全件投入する。`before_copy = true` でも
-    /// 訊かない——1 件の複製は名前と複製数を訊いたダイアログが承認を兼ねる（#1924 の規約）。
-    /// 承認済みの印を見ずに `confirm_duplicate` へ通すと、件数が複数なので確認が重なる。
+    /// #2677: the sequential resolution result (approved) is submitted in full without going
+    /// through the confirmation. It does not ask even with `before_copy = true` — for a
+    /// one-source duplicate, the dialog that asked the name and the number of copies doubles as
+    /// the approval (the convention of #1924). Passing it to `confirm_duplicate` without looking
+    /// at the approved mark would stack the confirmation, since the count is multiple.
     #[test]
     fn a_pre_approved_series_is_submitted_without_the_confirmation() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4334,20 +4633,22 @@ mod tests {
 
         assert!(
             dialog_service.confirm_calls.lock().unwrap().is_empty(),
-            "承認済みの連番に確認を重ねない"
+            "the confirmation is not stacked on an approved sequence"
         );
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "名前も訊き直さない"
+            "the name is not asked again either"
         );
         let items = pending_duplicate_items(&state);
         let names: Vec<&str> = items.iter().map(|i| i.new_name.as_str()).collect();
         assert_eq!(names, vec!["foo~1.txt", "foo~2.txt", "foo~3.txt"]);
     }
 
-    /// #2677: 承認済みの連番は、解決を待つ間にタブを切り替えた・別の複製を始めた後でも投入する。
-    /// ダイアログを開く前の解決と同じ陳腐化判定（`job_id` / `view_id`）にかけると、承認した
-    /// 複製が何の知らせも無く消える（解決ジョブは進捗に出ない）。別の複製の待ちも壊さない。
+    /// #2677: an approved sequence is submitted even after the tab was switched or another
+    /// duplicate was started while waiting for the resolution. Subjecting it to the same staleness
+    /// judgment (`job_id` / `view_id`) as the resolution before the dialog opens would make the
+    /// approved duplicate vanish without any notice (the resolution job does not appear in the
+    /// progress). It does not break the wait of another duplicate either.
     #[test]
     fn an_approved_series_is_submitted_after_a_tab_switch_and_a_new_request() {
         let (mut state, _dialog_service, fs) = setup_test_state();
@@ -4366,7 +4667,8 @@ mod tests {
             })
             .collect();
         payload.approved_listing = Some(state.ui.pane_manager.panes[0].get_current_path().clone());
-        // 別のタブへ移り、別の項目の複製を始めた（その解決を待っている）状態。
+        // The state where it moved to another tab and started a duplicate of another item
+        // (waiting for that resolution).
         payload.view_id = crate::application::roles_updater::ViewId(9999);
         state.ui.in_flight_duplicate_name = Some((0, newer));
 
@@ -4375,15 +4677,16 @@ mod tests {
         });
 
         let items = pending_duplicate_items(&state);
-        assert_eq!(items.len(), 2, "承認済みの連番は投入する");
+        assert_eq!(items.len(), 2, "an approved sequence is submitted");
         assert_eq!(
             state.ui.in_flight_duplicate_name,
             Some((0, newer)),
-            "別の複製の待ちを壊さない"
+            "the wait of another duplicate is not broken"
         );
     }
 
-    /// #2677: 読めない複製数（0・上限超え）ではジョブを起こさない（分割サイズと同じ扱い）。
+    /// #2677: no job is started for an unreadable number of copies (0, over the limit), treated
+    /// the same as the split size.
     #[test]
     fn duplicate_with_an_invalid_count_submits_nothing() {
         use crate::presentation::windows::window_state::undo_controller::JobHistoryContext;
@@ -4406,7 +4709,7 @@ mod tests {
 
             assert!(
                 state.ui.in_flight_duplicate_name.is_none(),
-                "{bad}: 連番の解決を出してはいけない"
+                "{bad}: the sequential resolution must not be issued"
             );
             assert!(
                 !state
@@ -4415,14 +4718,15 @@ mod tests {
                     .pending
                     .values()
                     .any(|ctx| matches!(ctx, JobHistoryContext::ForwardDuplicate(_))),
-                "{bad}: 複製を投入してはいけない"
+                "{bad}: the duplicate must not be submitted"
             );
             assert!(notifier.0.lock().unwrap().is_empty());
         }
     }
 
-    /// #1087: 古い解決結果（より新しい要求が走っている）は捨てる。ダイアログを開くと、待って
-    /// いる新しい解決の結果と二重にダイアログが出る。
+    /// #1087: an old resolution result (a newer request is running) is discarded. Opening the
+    /// dialog would show a second dialog on top of the result of the newer resolution being
+    /// waited for.
     #[test]
     fn stale_duplicate_resolution_is_ignored() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4440,19 +4744,20 @@ mod tests {
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "古い解決でダイアログを開いてはいけない"
+            "the dialog must not be opened by an old resolution"
         );
         assert_eq!(
             state.ui.in_flight_duplicate_name,
             Some((0, newer)),
-            "新しい要求の待ちを壊してはいけない"
+            "the wait of the newer request must not be broken"
         );
     }
 
-    /// #1087: 待ちを捨てるのは**投入元ペインの移動だけ**。待ちは UI 全体で 1 個なので、ペインを
-    /// 見ずに捨てると、ペイン 0 で複製の解決を待っている間にペイン 1 を移動しただけで、ペイン 0 の
-    /// 入力ダイアログが無言で開かなくなる（解決中も UI が応答するようになった #1087 以降、その
-    /// 操作は現実に可能）。
+    /// #1087: the wait is discarded **only by a move of the submitting pane**. The wait is one for
+    /// the whole UI, so discarding it without looking at the pane would make the input dialog of
+    /// pane 0 silently fail to open merely because pane 1 was moved while pane 0 was waiting for
+    /// the duplicate's resolution (since #1087, when the UI began to respond during the
+    /// resolution, that operation is realistically possible).
     #[test]
     fn other_panes_navigation_keeps_pending_duplicate_resolution() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
@@ -4463,7 +4768,7 @@ mod tests {
         let job_id = crate::application::job_manager::JobId::from_raw(1);
         state.ui.in_flight_duplicate_name = Some((0, job_id));
 
-        // ペイン 1 が別フォルダーへ移動する（ペイン 0 のタブは動いていない）。
+        // Pane 1 moves to another folder (the tab of pane 0 has not moved).
         NavigationController::navigate_to_path(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -4474,10 +4779,10 @@ mod tests {
         assert_eq!(
             state.ui.in_flight_duplicate_name,
             Some((0, job_id)),
-            "別ペインの移動で投入元ペインの解決待ちを捨ててはいけない"
+            "a move of another pane must not discard the resolution wait of the submitting pane"
         );
 
-        // 投入元ペインが動いたときは捨てる。
+        // When the submitting pane moved, discard it.
         NavigationController::navigate_to_path(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -4487,13 +4792,14 @@ mod tests {
         );
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "投入元ペインが移動したら解決待ちは捨てるべき"
+            "the resolution wait should be discarded when the submitting pane moves"
         );
     }
 
-    /// #1087: 解決の完了前にタブを切り替えたら結果を適用しない。タブ切替は `refresh_pane()`
-    /// ＝`NavKind::Replace` なのでナビゲーション側のキャンセル対象外で、`JobId` だけで照合すると
-    /// 別のタブを見ているユーザーの前にダイアログが開く。
+    /// #1087: if the tab was switched before the resolution completed, the result is not applied.
+    /// A tab switch is `refresh_pane()` = `NavKind::Replace`, so it is outside the navigation
+    /// side's cancellation, and matching by `JobId` alone would open the dialog in front of a
+    /// user who is looking at another tab.
     #[test]
     fn duplicate_resolution_from_another_tab_is_ignored() {
         let (mut state, dialog_service, fs) = setup_test_state();
@@ -4508,24 +4814,28 @@ mod tests {
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "投入元と別のタブでダイアログを開いてはいけない"
+            "the dialog must not be opened in a tab different from the submitting one"
         );
         assert!(
             state.ui.in_flight_duplicate_name.is_none(),
-            "自分の解決は完了したので待ちからは外すべき"
+            "its own resolution has completed, so it should be removed from the wait"
         );
     }
 
-    // ─── 圧縮形式の選択（#866）─────────────────────────────────────────────
+    // ─── Choice of the compression format (#866) ───────────────────────────
 
-    /// 圧縮ダイアログを開いてから FS へ届くまでの、形式の往復を 1 本で見る。
+    /// Checks in one test the round trip of the format from opening the compress dialog to
+    /// reaching the FS.
     ///
-    /// - 初期選択と既定名は **config の前回値**から作られる
-    /// - 手入力の拡張子は**コンボの選択より優先**される（`resolve_for_name`）
-    /// - 実際に使われた形式が config へ保存され、FS まで届く
+    /// - The initial selection and the default name are built from the **previous value in the
+    ///   config**
+    /// - A manually typed extension **takes priority over the combo selection**
+    ///   (`resolve_for_name`)
+    /// - The format actually used is saved to the config and reaches the FS
     ///
-    /// 手入力（`.tar.gz`）とコンボ（前回値の 7z）を**わざとずらす**。揃えてしまうと、
-    /// どちらを採用していても緑になり調停の実装を検証できない。
+    /// The manual input (`.tar.gz`) and the combo (7z, the previous value) are **deliberately
+    /// made to differ**. If they were aligned, it would be green whichever was adopted, and the
+    /// implementation of the arbitration could not be verified.
     #[test]
     fn compress_resolves_the_format_and_remembers_it() {
         use crate::application::job_manager::file_op;
@@ -4536,7 +4846,7 @@ mod tests {
 
         let (mut state, dialog_service, fs) = setup_test_state();
 
-        // 前回は 7z を選んだ、という状態から始める。
+        // Start from the state where 7z was chosen last time.
         let config_store = Arc::new(RecordingConfigStore::new());
         {
             let mut config = config_store.load();
@@ -4545,7 +4855,8 @@ mod tests {
         }
         state.services.config_repository = Some(config_store.clone());
 
-        // 完了を待てるよう、通知先を自前の Capturing に差し替えてからジョブ基盤を作る。
+        // So that completion can be awaited, swap the notification destination for our own
+        // Capturing one before building the job infrastructure.
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
@@ -4556,7 +4867,8 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // コンボは前回値（7z）のまま、名前欄には `.tar.gz` と手入力した状況。
+        // The situation where the combo stays at the previous value (7z) and `.tar.gz` was typed
+        // by hand in the name field.
         dialog_service.push_compress_result(Some((
             "report.tar.gz".to_string(),
             ArchiveFormat::SevenZ,
@@ -4567,7 +4879,7 @@ mod tests {
             FileOperationController::handle_compress_paths(s, w)
         });
 
-        // 既定名・初期選択は前回値から作られる。
+        // The default name and the initial selection are built from the previous value.
         assert_eq!(
             *dialog_service.compress_calls.lock().unwrap(),
             vec![(
@@ -4575,17 +4887,18 @@ mod tests {
                 ArchiveFormat::SevenZ,
                 CompressionLevel::default()
             )],
-            "既定名の拡張子と初期選択は前回選んだ形式に従うべき"
+            "the extension of the default name and the initial selection should follow the format chosen last time"
         );
 
-        // 手入力の拡張子が勝ち、その形式が記憶される。
+        // The manually typed extension wins, and that format is remembered.
         assert_eq!(
             config_store.load().last_compress_format(),
             ArchiveFormat::TarGz,
-            "保存されるのはコンボの選択ではなく実際に使われた形式"
+            "what is saved is the format actually used, not the combo selection"
         );
 
-        // FS まで同じ形式が届く（宛先パスも入力名で組み立てられる）。
+        // The same format reaches the FS (the destination path is also built from the typed
+        // name).
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
         let calls = fs.get_calls();
         match calls.as_slice() {
@@ -4593,39 +4906,46 @@ mod tests {
                 assert_eq!(srcs, &[PathBuf::from("C:\\report.txt")]);
                 assert_eq!(dest, &PathBuf::from("C:\\report.tar.gz"));
                 assert_eq!(*format, ArchiveFormat::TarGz);
-                assert_eq!(password.as_deref(), None, "空欄は鍵なしとして届くべき");
+                assert_eq!(
+                    password.as_deref(),
+                    None,
+                    "an empty field should arrive as no key"
+                );
                 assert_eq!(
                     *level,
                     CompressionLevel::default(),
-                    "レベルを触らなければ既定のまま届くべき"
+                    "if the level is not touched, it should arrive as the default"
                 );
             }
-            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+            other => panic!("compression should arrive exactly once: {other:?}"),
         }
     }
 
-    // ─── 展開（#1275 / #1364）─────────────────────────────────────────────
+    // ─── Extraction (#1275 / #1364) ─────────────────────────────────────────
 
-    /// 展開ダイアログのチェックが **config から出て FS まで届く**（#1364）。
+    /// The check of the extract dialog **goes out from the config and reaches the FS** (#1364).
     ///
-    /// 初期値は前回の選択から作られ、確定した値が保存され、同じ値がジョブを通って
-    /// `extract_items` の指定として届く——どれか 1 つでも欠けると、チェックは見えているのに
-    /// 何も変わらない（あるいは毎回外れている）という形になる。
+    /// The initial value is built from the previous choice, the confirmed value is saved, and
+    /// the same value reaches, through the job, as the specification of `extract_items` — if any
+    /// one of these is missing, the check is visible yet changes nothing (or is off every time).
     ///
-    /// **初期値と確定値をわざとずらし、しかも両方向を回す。** 揃えるとどちらを運んでいても
-    /// 緑になり、片方向だけだと「常に偽」「常に真」と書いた実装がその向きで通ってしまう
-    /// （最初にこのテストを 1 方向で書いたとき、実際に「初期値を config から引かない」変異が
-    /// 生き残った）。
+    /// **The initial value and the confirmed value are deliberately made to differ, and both
+    /// directions are run.** If aligned, it would be green whichever was carried, and with one
+    /// direction only, an implementation written as "always false" or "always true" would pass in
+    /// that direction (when this test was first written with one direction, a mutation "do not
+    /// pull the initial value from the config" actually survived).
     #[test]
     fn extract_remembers_the_single_root_choice_and_sends_it_to_the_filesystem() {
         for remembered in [false, true] {
-            // 前回の選択と、今回ダイアログで確定する値は必ず逆にする。
+            // The previous choice and the value confirmed in the dialog this time are always made
+            // opposite.
             let chosen = !remembered;
             extract_carries_the_single_root_choice(remembered, chosen);
         }
     }
 
-    /// [`extract_remembers_the_single_root_choice_and_sends_it_to_the_filesystem`] の 1 方向ぶん。
+    /// One direction's worth of
+    /// [`extract_remembers_the_single_root_choice_and_sends_it_to_the_filesystem`].
     fn extract_carries_the_single_root_choice(remembered: bool, chosen: bool) {
         use crate::application::job_manager::file_op;
         use crate::domain::archive_format::ExtractOptions;
@@ -4635,7 +4955,7 @@ mod tests {
 
         let (mut state, dialog_service, fs) = setup_test_state();
 
-        // 前回の選択（`remembered`）から始める。
+        // Start from the previous choice (`remembered`).
         let config_store = Arc::new(RecordingConfigStore::new());
         {
             let mut config = config_store.load();
@@ -4654,7 +4974,7 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("data.zip", "C:\\data.zip"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // 今回はその逆で確定した。
+        // This time it was confirmed with the opposite.
         dialog_service.push_extract_result(Some(("C:\\out", chosen)));
 
         with_modal_pump(&mut state, |s, w| {
@@ -4670,12 +4990,12 @@ mod tests {
                 .map(|(_, checked)| *checked)
                 .collect::<Vec<_>>(),
             vec![remembered],
-            "チェックの初期値は前回の選択（{remembered}）から作られるべき"
+            "the initial value of the check should be built from the previous choice ({remembered})"
         );
         assert_eq!(
             config_store.load().last_extract_skip_single_root(),
             chosen,
-            "確定した選択（{chosen}）が次回のために保存されるべき"
+            "the confirmed choice ({chosen}) should be saved for next time"
         );
 
         notifier.wait_for_completion(file_op::EXTRACT_ITEMS);
@@ -4688,22 +5008,24 @@ mod tests {
                     ExtractOptions {
                         skip_single_root: chosen
                     },
-                    "ダイアログで決めたチェック（{chosen}）が FS まで届くべき"
+                    "the check decided in the dialog ({chosen}) should reach the FS"
                 );
             }
-            other => panic!("展開が 1 回だけ届くはず: {other:?}"),
+            other => panic!("extraction should arrive exactly once: {other:?}"),
         }
     }
 
-    /// **書庫の中を開いていれば、複数選択でも展開できる**（#1364）。
+    /// **While inside an archive, extraction works even on a multiple selection** (#1364).
     ///
-    /// この経路が無かったころは `paths.len() != 1` で黙って戻り、1 件だけ選んでも
-    /// アーカイブ FS が圧縮能力を持たないため「対応していません」で終わっていた。観測点を
-    /// 「コピーが FS へ届いたか」に置くのは、そこが**実際に取り出しが起きた**最初の地点だから。
+    /// When this route did not exist, it silently returned on `paths.len() != 1`, and even with
+    /// just one item selected it ended in "not supported" because the archive FS has no
+    /// compression capability. The observation point is placed at "whether the copy reached the
+    /// FS" because that is the first point where **the extraction actually happened**.
     ///
-    /// 展開先が**尋ねられる**ことも同時に見る（初期値は書庫が置かれているフォルダー）。
-    /// カレント（書庫の中）を初期値にすると、そのまま Enter を押した利用者が書庫の中（ZIP 以外・
-    /// ネストした書庫では読み取り専用）へ書きに行くことになる。
+    /// It also checks at the same time that the extraction destination is **asked** (the initial
+    /// value is the folder where the archive is placed). With the current location (inside the
+    /// archive) as the initial value, a user who just pressed Enter would go to write into the
+    /// archive (read-only for non-ZIP and for nested archives).
     #[test]
     fn extract_inside_an_archive_takes_the_selected_entries_to_a_chosen_destination() {
         use crate::application::job_manager::file_op;
@@ -4745,11 +5067,11 @@ mod tests {
                 .map(|(_, initial)| initial.clone())
                 .collect::<Vec<_>>(),
             vec!["C:\\work".to_string()],
-            "展開先の初期値は書庫が置かれているフォルダーであるべき"
+            "the initial extraction destination should be the folder where the archive is placed"
         );
         assert!(
             dialog_service.extract_calls.lock().unwrap().is_empty(),
-            "部分展開に単一ルートのチェックは出さない（利用者が項目を名指ししている）"
+            "the single-root check is not shown for a partial extraction (the user names the items)"
         );
 
         notifier.wait_for_completion(file_op::COPY_ITEMS);
@@ -4758,25 +5080,28 @@ mod tests {
                 assert_eq!(
                     srcs,
                     &[PathBuf::from("docs\\a.txt"), PathBuf::from("docs\\b.txt")],
-                    "選んだ 2 件がまとめて取り出されるべき"
+                    "the 2 chosen items should be extracted together"
                 );
                 assert_eq!(dest, &PathBuf::from("C:\\out"));
             }
-            other => panic!("コピーが 1 回だけ届くはず: {other:?}"),
+            other => panic!("the copy should arrive exactly once: {other:?}"),
         }
     }
 
-    /// **書庫からの取り出しは、周囲のフォーカスで出所が変わってはいけない**（#1364）。
+    /// **For extraction from an archive, the source must not change with the surrounding
+    /// focus** (#1364).
     ///
-    /// 対象は一覧からしか採らないのに、Undo の戻し先とタグの同一性キー（#1319）だけを
-    /// 「いまフォーカスがある側」から引くと、`last_focused_pane` が `TreeView` のまま呼ばれた
-    /// ときに**運ぶ項目と出所が別の場所を指す**。現状の UI にその入口は無い——コマンドパレットは
-    /// 実行の前に一覧へフォーカスを戻す（#2087、`selection_src_parent_for` の doc）——ので、
-    /// ここで縛るのは「対象と出所を同じ側から引く」規約そのもの。テストは `last_focused_pane`
-    /// を直接 `TreeView` にして、入口の到達性に依らずその規約を見る。
+    /// The targets are taken only from the list, yet if just the Undo's restore destination and
+    /// the tag identity key (#1319) were looked up from "the side that currently has focus", then
+    /// when called with `last_focused_pane` still at `TreeView`, **the carried items and the
+    /// source point to different places**. The current UI has no such entrance — the command
+    /// palette returns the focus to the list before executing (#2087, the doc of
+    /// `selection_src_parent_for`) — so what is pinned here is the convention itself, "look up the
+    /// targets and the source from the same side". The test sets `last_focused_pane` directly to
+    /// `TreeView` and checks that convention regardless of the reachability of the entrance.
     ///
-    /// 対照として周囲のフォーカスで引いた値も見る——揃ってしまう足場だと、固定を外しても
-    /// 緑のままになる。
+    /// As a control, it also looks at the value looked up with the surrounding focus — with a
+    /// scaffold where they coincide, it would stay green even if the pinning were removed.
     #[test]
     fn extracting_from_an_archive_takes_its_source_from_the_list_even_when_the_tree_has_focus() {
         use crate::application::job_manager::file_op;
@@ -4793,7 +5118,8 @@ mod tests {
             .active_tab_mut()
             .navigator
             .set_current_path_for_test(archive.clone());
-        // ツリーは書庫の外（`C:\dir\sub`）を選んだ状態にし、フォーカスもそちらへ移す。
+        // Put the tree in the state of having selected outside the archive (`C:\dir\sub`), and
+        // move the focus there as well.
         with_selected_tree_node(&mut state);
 
         assert_eq!(
@@ -4802,21 +5128,22 @@ mod tests {
                 state.ui.layout_state.last_focused_pane
             ),
             VirtualPath::Physical(PathBuf::from("C:\\dir")),
-            "足場の前提: 周囲のフォーカスで引くとツリーの親になる"
+            "scaffold premise: looking up with the surrounding focus gives the tree's parent"
         );
         assert_eq!(
             FileOperationController::selection_listing_for(&state, FocusedPane::ListView),
             archive,
-            "一覧に固定して引けば、書庫の中の一覧そのものになるべき"
+            "looked up pinned to the list, it should be the listing inside the archive itself"
         );
         assert_ne!(
             FileOperationController::selection_src_parent_for(&state, FocusedPane::ListView),
             FileOperationController::selection_src_parent(&state),
-            "Undo の戻し先も一覧側で決まるべき（周囲のフォーカスと一致してはいけない足場）"
+            "the Undo's restore destination should also be decided on the list side (a scaffold that must not coincide with the surrounding focus)"
         );
 
-        // ここまでは継ぎ目の検査。**実際に投入したときにその継ぎ目を通るか**まで見る
-        // ——通らなければ、周囲のフォーカスへ戻す変更を入れても上の 3 つは緑のままになる。
+        // Up to here is the check of the seam. It also checks **whether the seam is actually
+        // passed through at submission** — if it is not, the 3 above stay green even if a change
+        // reverting to the surrounding focus is made.
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         state.services.file_operation_notifier = notifier.clone();
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
@@ -4833,28 +5160,36 @@ mod tests {
         notifier.wait_for_completion(file_op::COPY_ITEMS);
         match fs.get_calls().as_slice() {
             [crate::tests::mocks::CallLog::CopyItems(srcs, dest)] => {
-                assert_eq!(srcs, &[PathBuf::from("docs\\a.txt")], "運ぶのは一覧の選択");
+                assert_eq!(
+                    srcs,
+                    &[PathBuf::from("docs\\a.txt")],
+                    "what is carried is the selection of the list"
+                );
                 assert_eq!(dest, &PathBuf::from("C:\\out"));
             }
-            other => panic!("コピーが 1 回だけ届くはず: {other:?}"),
+            other => panic!("the copy should arrive exactly once: {other:?}"),
         }
         let pending: Vec<_> = state.ui.undo.pending.values().collect();
         match pending.as_slice() {
             [JobHistoryContext::ForwardTransfer(p)] => assert_ne!(
                 p.src_dir,
                 Some(PathBuf::from("C:\\dir")),
-                "Undo の戻し先がツリー由来（`C:\\dir`）になっている"
+                "the Undo's restore destination is tree-derived (`C:\\dir`)"
             ),
-            other => panic!("前向き転送の文脈が 1 件だけ積まれるはず: {}", other.len()),
+            other => panic!(
+                "exactly one forward transfer context should be queued: {}",
+                other.len()
+            ),
         }
     }
 
-    /// 宛先が入力そのものになる場合はジョブを投入しない（PR#1273 レビュー P1）。
+    /// No job is submitted when the destination is the input itself (PR#1273 review P1).
     ///
-    /// 書き出し側は走査より先に宛先を `File::create` で truncate するため、通せば入力書庫が
-    /// 空になってから読まれる＝中身が消える。**大小違い**（`BACKUP.ZIP` を選んで `backup.zip`
-    /// と打つ）でも塞げることを見る——Windows ローカルでは同じファイルなのに、素の `PathBuf`
-    /// 比較では別物になって素通りする。
+    /// The writing side truncates the destination with `File::create` before the scan, so if it
+    /// were let through, the input archive would be read after it became empty = its contents
+    /// vanish. It checks that it can be blocked even for a **case difference** (selecting
+    /// `BACKUP.ZIP` and typing `backup.zip`) — on local Windows they are the same file, yet a
+    /// plain `PathBuf` comparison sees them as different and lets it through.
     #[test]
     fn compress_refuses_to_write_over_its_own_input() {
         use crate::domain::archive_format::ArchiveFormat;
@@ -4883,19 +5218,21 @@ mod tests {
 
             assert!(
                 fs.get_calls().is_empty(),
-                "{typed}: 入力自身を宛先にした圧縮を投入してはいけない"
+                "{typed}: a compression whose destination is the input itself must not be submitted"
             );
-            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: ジョブ 0 件");
+            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: 0 jobs");
         }
     }
 
-    /// **鍵と形式が噛み合わないならジョブを投入しない**（#1650）。
+    /// **No job is submitted when the key and the format do not fit together** (#1650).
     ///
-    /// パスワード欄は形式コンボに追随して無効化されるが、名前欄へ直接打った拡張子は形式の
-    /// 選択より優先される（`resolve_for_name`）ので、鍵を入れたまま `backup.tar` と打つ経路が
-    /// 残る。ここを通すと**利用者が暗号化したつもりの平文の書庫**ができる。
+    /// The password field is disabled following the format combo, but an extension typed directly
+    /// into the name field takes priority over the format selection (`resolve_for_name`), so a
+    /// route remains where a key is entered and then `backup.tar` is typed. Letting this through
+    /// would produce **a plaintext archive that the user believes is encrypted**.
     ///
-    /// 形式を記憶しないことまで見るのは、拒否した操作の副作用だけが残らないようにするため。
+    /// The test goes as far as checking that the format is not remembered so that only the side
+    /// effects of a rejected operation do not remain.
     #[test]
     fn compress_refuses_a_password_on_a_format_without_encryption() {
         use crate::domain::archive_format::ArchiveFormat;
@@ -4916,7 +5253,8 @@ mod tests {
                 Some(single_selected_lv("report.txt", "C:\\report.txt"));
             state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-            // コンボは ZIP のまま（＝パスワード欄は有効）、名前欄に tar 系を手入力した状況。
+            // The situation where the combo stays at ZIP (= the password field is enabled) and a
+            // tar-family name was typed by hand in the name field.
             dialog_service.push_compress_result(Some((
                 typed.to_string(),
                 ArchiveFormat::Zip,
@@ -4929,18 +5267,19 @@ mod tests {
 
             assert!(
                 fs.get_calls().is_empty(),
-                "{typed}: 鍵を無視して平文の書庫を書いてはいけない"
+                "{typed}: a plaintext archive must not be written ignoring the key"
             );
-            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: ジョブ 0 件");
+            assert_eq!(state.ui.processing_tasks_count, 0, "{typed}: 0 jobs");
             assert_eq!(
                 config_store.load().last_compress_format(),
                 ArchiveFormat::Zip,
-                "{typed}: 拒否した操作の形式を記憶してはいけない"
+                "{typed}: the format of a rejected operation must not be remembered"
             );
         }
     }
 
-    /// 対照: 鍵に対応する形式なら、鍵はそのまま FS まで届く（上の拒否が効きすぎていない）。
+    /// Control: with a format that supports a key, the key reaches the FS as it is (the rejection
+    /// above is not overreaching).
     #[test]
     fn compress_carries_the_password_through_to_the_filesystem() {
         use crate::application::job_manager::file_op;
@@ -4980,19 +5319,23 @@ mod tests {
                     crate::tests::mocks::CallLog::CompressItems(_, dest, format, password, _level),
                 ] => {
                     assert_eq!(dest, &PathBuf::from(format!("C:\\{typed}")));
-                    assert_eq!(*format, expected, "{typed}: 手入力の拡張子が勝つべき");
+                    assert_eq!(
+                        *format, expected,
+                        "{typed}: the manually typed extension should win"
+                    );
                     assert_eq!(
                         password.as_deref(),
                         Some("hunter2"),
-                        "{typed}: 鍵が FS まで届いていない"
+                        "{typed}: the key did not reach the FS"
                     );
                 }
-                other => panic!("{typed}: 圧縮が 1 回だけ届くはず: {other:?}"),
+                other => panic!("{typed}: compression should arrive exactly once: {other:?}"),
             }
         }
     }
 
-    /// 入力と同名にならない宛先は通常どおり通る（上の拒否が効きすぎていないことの対照）。
+    /// A destination that does not share the input's name passes as usual (a control showing the
+    /// rejection above is not overreaching).
     #[test]
     fn compress_still_runs_when_the_destination_differs_from_the_input() {
         use crate::application::job_manager::file_op;
@@ -5022,14 +5365,20 @@ mod tests {
         });
 
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
-        assert_eq!(fs.get_calls().len(), 1, "別名なら通常どおり投入される");
+        assert_eq!(
+            fs.get_calls().len(),
+            1,
+            "with another name it is submitted as usual"
+        );
     }
 
-    /// 個別圧縮（#1478）：チェックが入っていると**選択項目の数だけジョブが出る**。
+    /// Individual compression (#1478): with the check on, **as many jobs as selected items are
+    /// issued**.
     ///
-    /// 宛先は名前欄ではなく**各項目名**から作られ、形式と鍵は全ジョブで共通。名前欄へは
-    /// どの宛先とも重ならない綴り（`bundle.zip`）を入れてある——同じにすると
-    /// 「名前欄を使い続ける」変異を見逃す。
+    /// The destinations are built from **each item name**, not from the name field, and the format
+    /// and the key are common to all jobs. A spelling that overlaps none of the destinations
+    /// (`bundle.zip`) is put in the name field — if made the same, a mutation that "keeps using
+    /// the name field" would be missed.
     #[test]
     fn separate_compress_submits_one_job_per_selected_item() {
         use crate::application::job_manager::file_op;
@@ -5068,15 +5417,19 @@ mod tests {
             .iter()
             .map(|call| match call {
                 crate::tests::mocks::CallLog::CompressItems(srcs, dest, format, password, _) => {
-                    assert_eq!(*format, ArchiveFormat::Zip, "形式は全ジョブで共通");
+                    assert_eq!(
+                        *format,
+                        ArchiveFormat::Zip,
+                        "the format is common to all jobs"
+                    );
                     assert_eq!(
                         password.as_deref(),
                         Some("hunter2"),
-                        "鍵も全ジョブへ届くべき"
+                        "the key should also reach all jobs"
                     );
                     (srcs.clone(), dest.clone())
                 }
-                other => panic!("圧縮以外が届いた: {other:?}"),
+                other => panic!("something other than compression arrived: {other:?}"),
             })
             .collect();
         seen.sort();
@@ -5090,7 +5443,7 @@ mod tests {
                 ),
                 (vec![PathBuf::from("C:\\sub")], PathBuf::from("C:\\sub.zip")),
             ],
-            "1 項目 = 1 書庫で、宛先は各項目名から作られるべき"
+            "1 item = 1 archive, and the destinations should be built from each item name"
         );
         assert_eq!(
             notifier
@@ -5101,13 +5454,14 @@ mod tests {
                 .filter(|(op, _)| *op == file_op::COMPRESS_ITEMS)
                 .count(),
             2,
-            "圧縮のジョブがちょうど 2 本であるべき"
+            "there should be exactly 2 compression jobs"
         );
     }
 
-    /// 対照: チェックが無ければ従来どおり**全選択を 1 つへまとめる**（#1478）。
+    /// Control: without the check, **the whole selection is gathered into one** as before
+    /// (#1478).
     ///
-    /// 上のテストだけだと「常に個別へ分ける」変異が緑で通る。
+    /// With the test above alone, a mutation "always split into individual ones" passes green.
     #[test]
     fn compress_without_the_separate_check_still_bundles_everything() {
         use crate::domain::archive_format::ArchiveFormat;
@@ -5147,16 +5501,19 @@ mod tests {
                 );
                 assert_eq!(dest, &PathBuf::from("C:\\bundle.zip"));
             }
-            other => panic!("まとめて 1 本のはず: {other:?}"),
+            other => panic!("it should be gathered into one: {other:?}"),
         }
     }
 
-    /// 個別圧縮でも**宛先が圧縮対象自身にならない**（#1478）。
+    /// Even with individual compression, **the destination does not become the compression target
+    /// itself** (#1478).
     ///
-    /// `backup.zip` を選んで個別に ZIP へ固めると、素直に組めば宛先がその `backup.zip` 自身に
-    /// なる。書き出しは走査より先に宛先を truncate するので、通すと**選んだ書庫の中身が消える**。
-    /// 同じ基底を持つ `backup.txt` を並べてあるのは**出力名どうしの衝突**も同時に見るため——
-    /// 避ける相手を選択項目だけにすると両方が `backup~1.zip` になり、後のジョブが先の書庫を潰す。
+    /// Selecting `backup.zip` and compressing it individually into a ZIP, built naively the
+    /// destination becomes that `backup.zip` itself. The writing truncates the destination before
+    /// the scan, so letting it through would make **the contents of the chosen archive vanish**.
+    /// `backup.txt`, which has the same base name, is placed alongside to also check **collisions
+    /// among the output names** at the same time — if only the selected items were avoided, both
+    /// would become `backup~1.zip` and the later job would clobber the earlier archive.
     #[test]
     fn separate_compress_keeps_every_destination_clear_of_the_inputs() {
         use crate::domain::archive_format::ArchiveFormat;
@@ -5194,7 +5551,7 @@ mod tests {
             .iter()
             .map(|call| match call {
                 crate::tests::mocks::CallLog::CompressItems(_, dest, ..) => dest.clone(),
-                other => panic!("圧縮以外が届いた: {other:?}"),
+                other => panic!("something other than compression arrived: {other:?}"),
             })
             .collect();
         dests.sort();
@@ -5205,11 +5562,12 @@ mod tests {
                 PathBuf::from("C:\\backup~1.zip"),
                 PathBuf::from("C:\\backup~2.zip")
             ],
-            "宛先は選択項目とも互いとも衝突してはいけない"
+            "the destinations must collide neither with the selected items nor with each other"
         );
     }
 
-    /// 選んだ圧縮レベルが FS まで届き、**次回の初期選択として記憶される**（#1454）。
+    /// The chosen compression level reaches the FS and is **remembered as the initial selection
+    /// for next time** (#1454).
     #[test]
     fn compress_carries_the_level_through_and_remembers_it() {
         use crate::application::job_manager::file_op;
@@ -5249,22 +5607,24 @@ mod tests {
                 assert_eq!(
                     *level,
                     CompressionLevel::Best,
-                    "選んだレベルが FS まで届いていない"
+                    "the chosen level did not reach the FS"
                 );
             }
-            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+            other => panic!("compression should arrive exactly once: {other:?}"),
         }
         assert_eq!(
             config_store.load().last_compress_level(),
             CompressionLevel::Best,
-            "次に開いたときの初期選択として記憶されるべき"
+            "it should be remembered as the initial selection the next time it is opened"
         );
     }
 
-    /// **圧縮を持たない形式で確定したときはレベルを記憶しない**（#1454）。
+    /// **The level is not remembered when confirmed with a format that has no compression**
+    /// (#1454).
     ///
-    /// TAR ではレベル欄が無効なので、そこで確定した値は利用者が選んだものではない。覚えると、
-    /// 次に ZIP を開いたときの初期選択が TAR を作る前の値から勝手に動く。
+    /// With TAR the level field is disabled, so the value confirmed there is not one the user
+    /// chose. If remembered, the initial selection when ZIP is opened next would move on its own
+    /// from the value before TAR was made.
     #[test]
     fn compress_does_not_remember_a_level_the_format_never_offered() {
         use crate::application::job_manager::file_op;
@@ -5279,7 +5639,7 @@ mod tests {
         {
             let mut config = config_store.load();
             config.last_compress_level = Some(CompressionLevel::Good.config_key().to_string());
-            config_store.save(&config).expect("保存できる");
+            config_store.save(&config).expect("it can be saved");
         }
         state.services.config_repository = Some(config_store.clone());
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -5292,7 +5652,8 @@ mod tests {
         pane.active_tab_mut().list_view = Some(single_selected_lv("report.txt", "C:\\report.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // TAR は段階を出さない。無効な欄の値がそのまま返ってくる状況。
+        // TAR does not show a level. The situation where the value of the disabled field comes
+        // back as it is.
         dialog_service.push_compress_result_with_level(Some((
             "report.tar".to_string(),
             ArchiveFormat::Tar,
@@ -5308,16 +5669,17 @@ mod tests {
         assert_eq!(
             config_store.load().last_compress_level(),
             CompressionLevel::Good,
-            "レベルを出さない形式での確定は記憶を動かしてはいけない"
+            "a confirmation with a format that shows no level must not move the remembered value"
         );
         assert_eq!(
             config_store.load().last_compress_format(),
             ArchiveFormat::Tar,
-            "形式のほうは記憶される"
+            "the format side is remembered"
         );
     }
 
-    /// 前回のレベルがダイアログの初期選択として渡る（#1454）。形式と同じ 1 回の読み込みから取る。
+    /// The previous level is passed as the dialog's initial selection (#1454). It is taken from
+    /// the same single read as the format.
     #[test]
     fn compress_offers_the_remembered_level_as_the_initial_selection() {
         use crate::domain::archive_format::{ArchiveFormat, CompressionLevel};
@@ -5331,7 +5693,7 @@ mod tests {
             let mut config = config_store.load();
             config.last_compress_format = Some(ArchiveFormat::SevenZ.config_key().to_string());
             config.last_compress_level = Some(CompressionLevel::Fastest.config_key().to_string());
-            config_store.save(&config).expect("保存できる");
+            config_store.save(&config).expect("it can be saved");
         }
         state.services.config_repository = Some(config_store);
 
@@ -5352,14 +5714,15 @@ mod tests {
                 ArchiveFormat::SevenZ,
                 CompressionLevel::Fastest
             )],
-            "初期選択は前回の形式とレベルの両方に従うべき"
+            "the initial selection should follow both the previous format and level"
         );
     }
 
-    /// 既定のアーカイブ名が選択項目と衝突しない（PR#1273 レビュー P1）。
+    /// The default archive name does not collide with a selected item (PR#1273 review P1).
     ///
-    /// `backup.zip` を選んだ状態で既定名も `backup.zip` になると、そのまま Enter を押す最も
-    /// 自然な操作が上の拒否に当たって何も起きない。既定値の側で避ける。
+    /// If, with `backup.zip` selected, the default name also becomes `backup.zip`, the most
+    /// natural operation of just pressing Enter hits the rejection above and nothing happens.
+    /// It is avoided on the default-value side.
     #[test]
     fn compress_default_name_does_not_collide_with_the_selection() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -5378,15 +5741,17 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].0, "backup~1.zip",
-            "既定名が選択項目そのものになってはいけない"
+            "the default name must not become the selected item itself"
         );
     }
 
-    /// 複数選択で `~1` まで埋まっているときは、空く番号まで進む（PR#1273 レビュー P2）。
+    /// With a multiple selection where up to `~1` is taken, it advances to a free number
+    /// (PR#1273 review P2).
     ///
-    /// `~1` で止まると既定値のまま Enter が宛先チェックに毎回弾かれ、既定値で衝突を避ける
-    /// 意味が無くなる。単一選択の対照（上のテスト）と合わせて、進み方が選択内容で決まる
-    /// ことを固定する。
+    /// Stopping at `~1` would make Enter with the default value get rejected by the destination
+    /// check every time, and avoiding the collision with the default value would be pointless.
+    /// Together with the single-selection control (the test above), this pins down that how far it
+    /// advances is decided by the selection contents.
     #[test]
     fn compress_default_name_skips_suffixes_taken_by_other_selected_items() {
         let (mut state, dialog_service, _fs) = setup_test_state();
@@ -5408,11 +5773,11 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0].0, "backup~2.zip",
-            "`~1` も選択項目なら `~2` まで進むべき"
+            "if `~1` is also a selected item, it should advance to `~2`"
         );
     }
 
-    /// 圧縮ダイアログをキャンセルしたら、ジョブも投入されず前回形式も書き換わらない。
+    /// Canceling the compress dialog submits no job and does not rewrite the previous format.
     #[test]
     fn cancelling_the_compress_dialog_changes_nothing() {
         use crate::domain::config::ConfigStore;
@@ -5439,22 +5804,24 @@ mod tests {
         assert_eq!(
             dialog_service.compress_calls.lock().unwrap().len(),
             1,
-            "ダイアログ自体は開く"
+            "the dialog itself is opened"
         );
-        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブは投入されない");
-        assert!(fs.get_calls().is_empty(), "FS も触らない");
+        assert_eq!(state.ui.processing_tasks_count, 0, "no job is submitted");
+        assert!(fs.get_calls().is_empty(), "the FS is not touched either");
         assert_eq!(
             config_store.load().last_compress_format,
             None,
-            "キャンセルで前回形式を書き換えてはいけない"
+            "canceling must not rewrite the previous format"
         );
     }
 
-    /// ツリーのノードを選んで圧縮すると、対象・宛先の親・FS は**そのノード**から決まる
-    /// （#1545 / #2086）。アクティブペインが別の場所・別の FS を開いていても影響しない。
+    /// When a tree node is selected and compressed, the target, the destination's parent and the
+    /// FS are decided from **that node** (#1545 / #2086). It is unaffected even if the active
+    /// pane has another location or another FS open.
     ///
-    /// 旧形（ペイン FS の門番・ペインのカレントが宛先）では、非圧縮のペイン FS で断られて
-    /// ダイアログが開かず、仮に開いても宛先が別 FS のパスになる。
+    /// In the old form (the gatekeeper on the pane FS, the pane's current location as the
+    /// destination), it is refused by the non-compressible pane FS and the dialog does not open,
+    /// and even if it did, the destination would be a path on another FS.
     #[test]
     fn compress_takes_its_fs_and_destination_from_the_tree_node_not_the_active_pane() {
         use crate::application::job_manager::file_op;
@@ -5490,7 +5857,7 @@ mod tests {
             .item_map
             .insert(0, VirtualPath::from_string(tree_node));
 
-        // アクティブペインは別の場所（非圧縮の別 FS）を開いたまま。
+        // The active pane stays on another location (another, non-compressible FS).
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut()
             .navigator
@@ -5509,15 +5876,19 @@ mod tests {
             FileOperationController::handle_compress_paths(s, w)
         });
 
-        // ダイアログの検査はジョブ完了を待つ**前**に置く——門番がペイン FS を見る旧形では
-        // ジョブが投入されず、`wait_for_completion` の締切まで待ってから落ちることになる。
+        // Put the dialog check **before** waiting for the job to complete — in the old form where
+        // the gatekeeper looks at the pane FS, no job is submitted and it would fail only after
+        // waiting for the deadline of `wait_for_completion`.
         let calls = dialog_service.compress_calls.lock().unwrap();
         assert_eq!(
             calls.len(),
             1,
-            "ノードの FS が圧縮可能なのでダイアログが開くべき"
+            "the node's FS is compressible, so the dialog should open"
         );
-        assert_eq!(calls[0].0, "sub.zip", "既定名はノードの表示名から");
+        assert_eq!(
+            calls[0].0, "sub.zip",
+            "the default name is from the node's display name"
+        );
         drop(calls);
 
         notifier.wait_for_completion(file_op::COMPRESS_ITEMS);
@@ -5527,22 +5898,24 @@ mod tests {
                 assert_eq!(
                     srcs,
                     &vec![PathBuf::from(tree_node)],
-                    "対象はノードそのもの"
+                    "the target is the node itself"
                 );
                 assert_eq!(
                     dest,
                     &PathBuf::from("C:\\dir\\sub.zip"),
-                    "宛先はノードの親であるべき（ペインのカレント C:\\elsewhere ではない）"
+                    "the destination should be the node's parent (not the pane's current C:\\elsewhere)"
                 );
             }
-            other => panic!("圧縮が 1 回だけ届くはず: {other:?}"),
+            other => panic!("compression should arrive exactly once: {other:?}"),
         }
     }
 
-    /// 圧縮不可の門番は**対象の FS**を見る。アクティブペインの FS が圧縮可能でも、
-    /// ツリーで選んだノードの FS が非対応なら断る（#2086）。
+    /// The not-compressible gatekeeper looks at **the target's FS**. Even if the active pane's FS
+    /// is compressible, it refuses if the FS of the node chosen in the tree does not support it
+    /// (#2086).
     ///
-    /// 旧形（ペイン FS の門番）ではペイン FS で通ってダイアログが開いてしまう。
+    /// In the old form (the gatekeeper on the pane FS), it passes on the pane FS and the dialog
+    /// opens.
     #[test]
     fn compress_gate_checks_the_target_fs_not_the_active_pane() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -5568,12 +5941,12 @@ mod tests {
         let vpath = VirtualPath::from_string("https://onedrive.live.com/root/docs");
         assert!(
             matches!(vpath, VirtualPath::OneDrive { .. }),
-            "前提: OneDrive の URL は OneDrive バリアントへ解決される"
+            "premise: a OneDrive URL is resolved to the OneDrive variant"
         );
         state.ui.tree_view_state.item_map.insert(0, vpath);
 
-        // ノードの FS（OneDrive、非圧縮）を注入する。アクティブペインの FS はそのまま
-        // （`setup_test_state` の `MockFileSystem` ＝圧縮可）。
+        // Inject the node's FS (OneDrive, non-compressible). The active pane's FS is left as it is
+        // (the `MockFileSystem` of `setup_test_state` = compressible).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -5585,13 +5958,17 @@ mod tests {
 
         assert!(
             dialog_service.compress_calls.lock().unwrap().is_empty(),
-            "対象の FS が非圧縮なのでダイアログを開いてはいけない"
+            "the target's FS is non-compressible, so the dialog must not be opened"
         );
-        assert!(fs.get_calls().is_empty(), "ペインの FS を触ってはいけない");
+        assert!(
+            fs.get_calls().is_empty(),
+            "the pane's FS must not be touched"
+        );
     }
 
-    /// ツリーのルート級ノード（`C:\`）を圧縮しようとしても、書庫を置く親フォルダーが無い
-    /// （親はセクション疑似ルート `drives://`）ので投入しない（#2086）。
+    /// Even when trying to compress a root-level tree node (`C:\`), there is no parent folder in
+    /// which to place the archive (the parent is the section pseudo root `drives://`), so it is
+    /// not submitted (#2086).
     #[test]
     fn compress_from_a_root_node_has_nowhere_to_put_the_archive() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -5626,12 +6003,13 @@ mod tests {
 
         assert!(
             dialog_service.compress_calls.lock().unwrap().is_empty(),
-            "宛先が無いのでダイアログを開いてはいけない"
+            "there is no destination, so the dialog must not be opened"
         );
-        assert!(fs.get_calls().is_empty(), "FS を触ってはいけない");
+        assert!(fs.get_calls().is_empty(), "the FS must not be touched");
     }
 
-    /// 分割対象 1 件を選択した状態を、内容とフォルダー列挙ごと組み立てる（#868）。
+    /// Builds the state where one split target is selected, together with its contents and the
+    /// folder listing (#868).
     fn setup_split_state(
         name: &str,
         data: Vec<u8>,
@@ -5665,8 +6043,8 @@ mod tests {
             notifier.clone(),
         ));
 
-        // 一覧のサイズが進捗の分母（`total_bytes`）になるので、実データと揃える
-        // （`single_selected_lv` はサイズ 0 固定のためここでは使えない）。
+        // The size in the listing becomes the denominator of progress (`total_bytes`), so align it
+        // with the real data (`single_selected_lv` fixes the size at 0 and cannot be used here).
         use crate::presentation::components::specs::ListViewOperation;
         let lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
         lv.set_model(Box::new(
@@ -5686,11 +6064,14 @@ mod tests {
         (state, dialog_service, fs, notifier)
     }
 
-    /// 分割の導線が端から端まで繋がる（#868）:
+    /// The split route is connected end to end (#868):
     ///
-    /// - ダイアログの既定名は**元ファイルの実名**（拡張子を落とさない）
-    /// - プリセットは**訳文の注記込み**で渡る（そのまま確定値になるので読める綴りであること）
-    /// - サイズ欄の文字列がパースされてジョブへ渡り、パートが書き出される
+    /// - The dialog's default name is the **real name of the original file** (the extension is
+    ///   not dropped)
+    /// - The presets are passed **including the translated annotation** (they become the
+    ///   confirmed value as they are, so the spelling must be readable)
+    /// - The string in the size field is parsed and passed to the job, and the parts are written
+    ///   out
     #[test]
     fn split_parses_the_size_and_writes_the_parts() {
         use crate::application::job_manager::file_op;
@@ -5708,17 +6089,20 @@ mod tests {
 
         {
             let calls = dialog_service.split_calls.lock().unwrap();
-            let (initial_name, initial_size, choices) = calls.first().expect("ダイアログが開く");
-            assert_eq!(initial_name, "report.pdf", "既定名は元ファイルの実名");
+            let (initial_name, initial_size, choices) = calls.first().expect("the dialog opens");
+            assert_eq!(
+                initial_name, "report.pdf",
+                "the default name is the real name of the original file"
+            );
             assert!(
                 parse_split_size(initial_size).is_some(),
-                "初期サイズは読める綴り: {initial_size}"
+                "the initial size is a readable spelling: {initial_size}"
             );
-            assert!(!choices.is_empty(), "プリセットが渡る");
+            assert!(!choices.is_empty(), "the presets are passed");
             for choice in choices {
                 assert!(
                     parse_split_size(choice).is_some(),
-                    "候補はそのまま確定値になるので読めること: {choice}"
+                    "a candidate becomes the confirmed value as it is, so it must be readable: {choice}"
                 );
             }
         }
@@ -5727,13 +6111,17 @@ mod tests {
         let written: Vec<u8> = (1..=3)
             .flat_map(|i| {
                 fs.get_write_data(&PathBuf::from(format!("C:\\report.pdf.{i:03}")))
-                    .unwrap_or_else(|| panic!("パート {i} が書かれている"))
+                    .unwrap_or_else(|| panic!("part {i} is written"))
             })
             .collect();
-        assert_eq!(written, data, "連結すると元のバイト列に戻る");
+        assert_eq!(
+            written, data,
+            "concatenating returns the original byte sequence"
+        );
     }
 
-    /// 読めないサイズはジョブにしない（進捗ダイアログが一瞬開いて失敗するのを避ける）。
+    /// An unreadable size is not made a job (to avoid the progress dialog opening for an instant
+    /// and failing).
     #[test]
     fn split_with_an_unreadable_size_does_not_submit_a_job() {
         let (mut state, dialog_service, fs, _notifier) =
@@ -5745,11 +6133,11 @@ mod tests {
             FileOperationController::handle_split_file(s, w)
         });
 
-        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブは投入されない");
-        assert!(fs.get_calls().is_empty(), "FS も触らない");
+        assert_eq!(state.ui.processing_tasks_count, 0, "no job is submitted");
+        assert!(fs.get_calls().is_empty(), "the FS is not touched either");
     }
 
-    /// 結合の既定の出力名は `.NNN` を剥がした元の名前（#868）。
+    /// The default output name of a merge is the original name with `.NNN` stripped (#868).
     #[test]
     fn join_defaults_the_output_name_to_the_stripped_base() {
         let (mut state, dialog_service, _fs, _notifier) =
@@ -5762,16 +6150,19 @@ mod tests {
         });
 
         let calls = dialog_service.input_calls.lock().unwrap();
-        let (_, initial) = calls.first().expect("ダイアログが開く");
-        assert_eq!(initial, "report.pdf", "拡張子ごと元の名前へ戻す");
+        let (_, initial) = calls.first().expect("the dialog opens");
+        assert_eq!(
+            initial, "report.pdf",
+            "restored to the original name, extension included"
+        );
     }
 
-    /// 検索結果ロケーション（`search://`）では分割・結合を始めない（#868）。
+    /// Split and merge are not started in a search result location (`search://`) (#868).
     ///
-    /// `SearchFileSystem::as_writable()` は基底 FS へ委譲するので**書き込み可否だけでは
-    /// 弾けない**。通すと `search://…/<名前>.001` という無効なパスへ書きに行く。メニューは
-    /// レジストリ側で無効になるが、`[keybindings]` で割り当てたキーは `WM_COMMAND` を
-    /// 直接投げるためここが最後の砦になる。
+    /// `SearchFileSystem::as_writable()` delegates to the base FS, so it **cannot be rejected by
+    /// writability alone**. Letting it through would go and write to an invalid path such as
+    /// `search://…/<name>.001`. The menu is disabled on the registry side, but a key assigned
+    /// through `[keybindings]` sends `WM_COMMAND` directly, so this is the last line of defense.
     #[test]
     fn split_and_join_refuse_a_search_result_location() {
         for open_dialog in [
@@ -5791,14 +6182,18 @@ mod tests {
             assert!(
                 dialog_service.split_calls.lock().unwrap().is_empty()
                     && dialog_service.input_calls.lock().unwrap().is_empty(),
-                "ダイアログを開かない"
+                "the dialog is not opened"
             );
-            assert_eq!(state.ui.processing_tasks_count, 0, "ジョブも投入しない");
-            assert!(fs.get_calls().is_empty(), "FS も触らない");
+            assert_eq!(
+                state.ui.processing_tasks_count, 0,
+                "no job is submitted either"
+            );
+            assert!(fs.get_calls().is_empty(), "the FS is not touched either");
         }
     }
 
-    /// 連番でない名前ではダイアログを開かない（出力名の既定値が作れない）。
+    /// The dialog is not opened for a name that is not sequential (the default output name cannot
+    /// be built).
     #[test]
     fn join_on_a_non_part_name_never_opens_the_dialog() {
         let (mut state, dialog_service, fs, _notifier) =
@@ -5810,17 +6205,21 @@ mod tests {
 
         assert!(
             dialog_service.input_calls.lock().unwrap().is_empty(),
-            "ダイアログを開かない"
+            "the dialog is not opened"
         );
-        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブも投入しない");
-        assert!(fs.get_calls().is_empty(), "FS も触らない");
+        assert_eq!(
+            state.ui.processing_tasks_count, 0,
+            "no job is submitted either"
+        );
+        assert!(fs.get_calls().is_empty(), "the FS is not touched either");
     }
 
-    // ─── 転送の振る舞い（#1583 / #1486 / #1448）─────────────────────────────
-    // 設定はここ 1 か所でしか読まないので、**キーを取り違えても型は通る**。届いた先
-    // （ジョブ・FS）を見るテストは、設定が届いていないことを教えてくれない。
+    // ─── Transfer behavior (#1583 / #1486 / #1448) ──────────────────────────
+    // The settings are read in this one place only, so **the types still pass even if the keys
+    // are mixed up**. A test that looks at where it arrived (the job, the FS) does not tell us
+    // that a setting did not arrive.
 
-    /// 設定に書いた値が [`TransferPolicy`] の各項目へそのまま届く。
+    /// The values written in the settings reach each field of [`TransferPolicy`] as they are.
     #[test]
     fn the_transfer_policy_reads_every_key_it_declares() {
         use crate::domain::acl::AclAction;
@@ -5856,11 +6255,13 @@ mod tests {
         assert_eq!(policy.unattended, Some(UnattendedPolicy::Skip));
     }
 
-    /// 一覧が載せた所在を、配置ごとに**どちらの欄へ写すか**（#1645 / #1479）。
+    /// **Which field** the location carried by the listing is mapped to, per placement
+    /// (#1645 / #1479).
     ///
-    /// 3 つの配置が同じ材料（`FileItem::relative_dir`）から別々の欄を埋める。写す場所は
-    /// [`FileOperationController::apply_placement`] の 1 か所なので、ここが表になる
-    /// ——**通した先（ジョブ・FS）を見るテストは、写し先を取り違えても気付けない**。
+    /// The 3 placements fill separate fields from the same material (`FileItem::relative_dir`).
+    /// The mapping happens in the one place [`FileOperationController::apply_placement`], so this
+    /// is the table — **a test that looks at where it was passed (the job, the FS) cannot notice
+    /// even if the mapping destinations are mixed up**.
     #[test]
     fn each_placement_writes_the_location_into_its_own_field() {
         use crate::domain::file_system::{RelativeLocation, TransferPlacement, TransferSource};
@@ -5870,7 +6271,7 @@ mod tests {
             PathBuf::from("C:\\proj\\src\\a\\x.rs"),
             "x.rs".to_string(),
             RelativeLocation::from_joined("src\\a", '\\'),
-            // ファイル（#1984）。
+            // A file (#1984).
             false,
         )];
         let placed = |placement| {
@@ -5882,39 +6283,45 @@ mod tests {
         let flat = placed(TransferPlacement::Flat);
         assert!(
             flat.rel_dir.is_empty() && flat.dest_name.is_none(),
-            "素の転送は所在を見ない"
+            "a plain transfer does not look at the location"
         );
 
         let keep = placed(TransferPlacement::KeepFolders);
         assert_eq!(
             keep.rel_dir,
             vec!["src", "a"],
-            "階層再現はサブフォルダーの列へ"
+            "hierarchy-preserving copy goes to the subfolder sequence"
         );
-        assert!(keep.dest_name.is_none(), "階層再現は名前を変えない");
+        assert!(
+            keep.dest_name.is_none(),
+            "hierarchy-preserving copy does not change the name"
+        );
 
         let flatten = placed(TransferPlacement::Flatten);
         assert_eq!(
             flatten.dest_name.as_deref(),
             Some("src_a_x.rs"),
-            "集中複写は名前の頭へ"
+            "flatten copy goes to the head of the name"
         );
         assert!(
             flatten.rel_dir.is_empty(),
-            "集中複写はサブフォルダーを切らない"
+            "flatten copy does not cut subfolders"
         );
         assert!(
             flatten.descend.is_none(),
-            "ファイルには降下の指示を載せない（#1984）"
+            "no descent instruction is attached to a file (#1984)"
         );
     }
 
-    /// 集中複写 / 集中移動の降下対象は、マークされた**フォルダーだけ**（#1984）。
+    /// The descent targets of flatten copy / flatten move are **only the marked folders**
+    /// (#1984).
     ///
-    /// ファイルにまで降下の指示を載せると、`is_redundant_transfer` が「決して冗長でない」と
-    /// 扱ってしまい、出所の親を宛先にした素の転送が門番を素通りする。逆に、どの配置でも
-    /// 載らなければ配下全階層の集約自体が動かない。`KeepFolders`（階層再現）はフォルダーへも
-    /// 載せてはいけない——階層再現と降下集約は同時に選べない別の配置。
+    /// If a descent instruction were attached even to files, `is_redundant_transfer` would treat
+    /// it as "never redundant", and a plain transfer with the source's parent as the destination
+    /// would slip past the gatekeeper. Conversely, if it is attached in no placement, the
+    /// aggregation of all the levels beneath would not work at all. `KeepFolders`
+    /// (hierarchy-preserving copy) must not attach it even to folders — hierarchy-preserving copy
+    /// and descent aggregation are separate placements that cannot be chosen together.
     #[test]
     fn apply_placement_marks_only_directories_for_descent() {
         use crate::domain::file_system::{Descend, TransferPlacement, TransferSource};
@@ -5947,41 +6354,50 @@ mod tests {
             let sources = placed(placement);
             assert!(
                 sources.iter().all(|s| s.descend.is_none()),
-                "{placement:?}: フォルダーにも降下の指示を載せてはいけない"
+                "{placement:?}: no descent instruction may be attached even to a folder"
             );
         }
 
         let flatten = placed(TransferPlacement::Flatten);
-        assert_eq!(flatten[0].descend, None, "ファイルには降下の指示を載せない");
+        assert_eq!(
+            flatten[0].descend, None,
+            "no descent instruction is attached to a file"
+        );
         assert_eq!(
             flatten[1].descend,
             Some(Descend::Flatten { separator: '_' }),
-            "フォルダーには降下の指示を載せる"
+            "a descent instruction is attached to a folder"
         );
     }
 
-    /// **完了一覧からの再試行も操作前の確認（#1484）を通る**（PR#1915 レビューの 2 つめの P2）。
+    /// **A retry from the completion list also goes through the pre-operation confirmation
+    /// (#1484)** (the second P2 of the PR#1915 review).
     ///
-    /// 再試行は無人モードだけを外して [`FileOperationController::submit_transfer_with_policy`]
-    /// を直接呼ぶ。確認ゲートを薄い包み（`submit_transfer`）の側に置いていたときは、
-    /// **`before_copy = true` を明示した利用者にも確認なしで再転送が始まっていた**。
+    /// The retry removes only the unattended mode and calls
+    /// [`FileOperationController::submit_transfer_with_policy`] directly. When the confirmation
+    /// gate was placed on the side of the thin wrapper (`submit_transfer`), **a re-transfer
+    /// started without confirmation even for a user who explicitly set `before_copy = true`**.
     ///
-    /// **通常の転送を通すテストではこの回帰を捕まえられない**——あちらは包みから入るので、
-    /// ゲートがどちらに在っても通る。だから再試行が通る関数を直に叩く。
+    /// **A test that goes through the normal transfer cannot catch this regression** — that one
+    /// enters from the wrapper, so it passes wherever the gate is. That is why this directly
+    /// calls the function the retry goes through.
     ///
-    /// 判定は「ダイアログが `false` を返した」ではなく**呼ばれた記録**で見る。モックの既定の
-    /// 戻り値は `false` なので、投入されなかったことだけでは「出して断られた」と「そもそも
-    /// 投入しなかった」を区別できない。
+    /// The judgment is made not by "the dialog returned `false`" but by the **record of its being
+    /// called**. The mock's default return value is `false`, so from the mere fact that nothing
+    /// was submitted, "it was shown and declined" cannot be told apart from "it was never
+    /// submitted in the first place".
     ///
-    /// 貼り付けの後始末（#873 / #874）が、操作前の確認を跨いで**答えのとおりに**解決される
-    /// こと（#1957）。
+    /// The cleanup of the paste (#873 / #874) is resolved **according to the answer** across the
+    /// pre-operation confirmation (#1957).
     ///
-    /// 確認へ回した時点で `JobId` は返らないので、呼び出し元が戻り値を見て分ける形だと
-    /// **`None`＝投入できなかった**と読んでしまう。実体化した一時ディレクトリ（#874）で言えば
-    /// **利用者が答える前に消える**——承諾した転送が出所を失う。切り取りの完了申告（#873）は
-    /// 逆に、承諾したのに控えが積まれず、Explorer の切り取り表示が残る。
+    /// Once routed to the confirmation, no `JobId` is returned, so a form in which the caller
+    /// branches on the return value would read **`None` = could not be submitted**. For the
+    /// materialized temporary directory (#874), that means **it vanishes before the user
+    /// answers** — the accepted transfer loses its source. The cut completion declaration (#873)
+    /// conversely, although accepted, no note is queued and Explorer's cut display remains.
     ///
-    /// **両方の答えを測る**。常に捨てる／常に控える退行は、片側だけ見ていても緑で通る。
+    /// **Both answers are measured.** A regression that always discards / always keeps a note
+    /// passes green if only one side is looked at.
     #[test]
     fn a_paste_follow_up_survives_the_confirmation_and_follows_the_answer() {
         use crate::domain::file_system::TransferSource;
@@ -6005,9 +6421,11 @@ mod tests {
                 state.services.file_operation_notifier.clone(),
             ));
 
-            // 実体化物に見立てた一時ディレクトリ。答えを聞く前に消えないことを見る。
+            // A temporary directory standing in for a materialized item. It checks that it does not
+            // vanish before the answer is heard.
             let temp_dir = std::env::temp_dir().join(format!("nextfiler-1957-{answer}"));
-            std::fs::create_dir_all(&temp_dir).expect("一時ディレクトリを作れるべき");
+            std::fs::create_dir_all(&temp_dir)
+                .expect("the temporary directory should be creatable");
 
             let dest = crate::domain::virtual_path::VirtualPath::from_physical(
                 std::path::PathBuf::from("C:\\dest"),
@@ -6042,37 +6460,40 @@ mod tests {
             assert_eq!(
                 dialog_service.confirm_calls.lock().unwrap().len(),
                 1,
-                "操作前の確認が出ていない（前提が崩れている）: answer={answer}"
+                "the pre-operation confirmation was not shown (the premise is broken): answer={answer}"
             );
             assert_eq!(
                 temp_dir.exists(),
                 kept,
-                "承諾なら実体化物は残し、断ったら消す: answer={answer}"
+                "if accepted keep the materialized item, if declined delete it: answer={answer}"
             );
             assert_eq!(
                 !state.ui.pending_paste_temp.is_empty(),
                 kept,
-                "承諾したときだけ完了時の掃除を控える: answer={answer}"
+                "note the completion-time cleanup only when accepted: answer={answer}"
             );
             let _ = std::fs::remove_dir_all(&temp_dir);
         }
     }
 
-    /// **投入まで行かなかった控えは、明示的に捨てなくても片付く**（PR#1963 レビュー P3）。
+    /// **A note that never reached submission is cleaned up without being explicitly discarded**
+    /// (PR#1963 review P3).
     ///
-    /// `keep` を通らない経路は数え上げられない——投函が `PostMessageW` の失敗で落ちる、配送先が
-    /// `state_of` を取れずに早期 return する、といった「要求ごと捨てられる」形があるため。
-    /// 各所に `discard()` を置く形だとその一覧を人が保つことになるので、`Drop` へ寄せてある。
+    /// The routes that do not go through `keep` cannot be enumerated — there are forms in which
+    /// "the whole request is thrown away", such as the post failing with `PostMessageW`, or the
+    /// delivery destination returning early because it cannot get `state_of`. A form that places
+    /// `discard()` in each spot would leave humans to maintain that list, so it is moved to
+    /// `Drop`.
     ///
-    /// ここでは**要求を作って落とすだけ**（呼び出し経路を一切通さない）で片付くことを見る。
-    /// `keep` を通した側は
-    /// [`a_paste_follow_up_survives_the_confirmation_and_follows_the_answer`] が測る。
+    /// Here it checks that **merely building a request and dropping it** (going through none of
+    /// the calling routes) cleans up. The side that went through `keep` is measured by
+    /// [`a_paste_follow_up_survives_the_confirmation_and_follows_the_answer`].
     #[test]
     fn a_dropped_paste_follow_up_cleans_up_its_temp_dir() {
         use crate::presentation::windows::window_state::file_operation_controller::PasteFollowUp;
 
         let temp_dir = std::env::temp_dir().join("nextfiler-1963-drop");
-        std::fs::create_dir_all(&temp_dir).expect("一時ディレクトリを作れるべき");
+        std::fs::create_dir_all(&temp_dir).expect("the temporary directory should be creatable");
 
         drop(PasteFollowUp {
             declare_move: None,
@@ -6081,7 +6502,7 @@ mod tests {
 
         assert!(
             !temp_dir.exists(),
-            "投入まで行かなかった実体化物が残っている"
+            "the materialized item that never reached submission remains"
         );
     }
 
@@ -6118,12 +6539,13 @@ mod tests {
             fs: fs.clone(),
             rel_dir: Vec::new(),
         }];
-        // 再試行と同じ形——無人モードだけ外し、それ以外は設定どおり。
+        // The same shape as the retry — only the unattended mode is removed, the rest follows the
+        // settings.
         let mut policy = transfer_policy(&state);
         policy.unattended = None;
 
-        // 確認は `ModalDialogKind::TransferConfirm` の投函になった（#1957）ので、配送まで回す。
-        // `window` はここでは使わない——足場が `HWND(null)` を渡す。
+        // The confirmation became a post of `ModalDialogKind::TransferConfirm` (#1957), so run it
+        // through to the delivery. `window` is not used here — the scaffold passes `HWND(null)`.
         let _ = window;
         crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
             FileOperationController::submit_transfer_with_policy(
@@ -6143,19 +6565,21 @@ mod tests {
         assert_eq!(
             dialog_service.confirm_calls.lock().unwrap().len(),
             1,
-            "再試行が操作前の確認を迂回している"
+            "the retry bypasses the pre-operation confirmation"
         );
-        // **戻り値では見ない**（#1957）。確認を出す形になった以上、投函した時点で `None` が
-        // 返るので、`is_none()` は「断られた」の証拠にならない。投入されたときだけ埋まる
-        // 控え（#1904 の再試行用）が空であることで見る。
+        // **Not judged by the return value** (#1957). Since the confirmation is now shown, `None`
+        // is returned at the time of posting, so `is_none()` is no evidence of "declined". It is
+        // judged by the note (for the retry of #1904), which is filled only when submitted, being
+        // empty.
         assert!(
             state.ui.pending_transfer_report.is_empty(),
-            "断られたのに転送が投入された"
+            "the transfer was submitted although it was declined"
         );
     }
 
-    /// 設定の無い利用者は**全項目が現行挙動**。ここが片方でも倒れると、設定を触っていない
-    /// 人の転送が権限を書き換えたり、確認なしで上書きしたりする。
+    /// A user with no settings gets **the current behavior for every field**. If even one of them
+    /// falls to the other side, the transfers of people who have not touched the settings would
+    /// rewrite permissions or overwrite without confirmation.
     #[test]
     fn an_empty_config_keeps_every_current_behaviour() {
         let policy = TransferPolicy::from_config(&crate::domain::config::AppConfig::default());
@@ -6166,8 +6590,8 @@ mod tests {
         assert_eq!(policy.unattended, None);
     }
 
-    /// 解いた方針が [`TransferBehavior`] へそのまま渡る。`acl` だけは呼び出し側が決める
-    /// （コピー / 移動 / Undo の戻し転送で違う）。
+    /// The resolved policy is passed to [`TransferBehavior`] as it is. Only `acl` is decided by
+    /// the caller (it differs between copy / move / the Undo's return transfer).
     ///
     /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
     #[test]
@@ -6205,10 +6629,12 @@ mod tests {
         assert_eq!(behavior.unattended, Some(UnattendedPolicy::KeepNewer));
     }
 
-    /// 更新日時の許容誤差（#1485）も設定 1 世代から解かれ、[`TransferBehavior`] まで届く。
+    /// The tolerance of the modification time (#1485) is also resolved from one generation of the
+    /// settings and reaches [`TransferBehavior`].
     ///
-    /// **既定でない値を置いて測る**——既定（2 秒）で測ると、`from_config` が設定を読まずに
-    /// `Default::default()` を入れていても緑のまま通る。
+    /// **Measure it by placing a non-default value** — measured with the default (2 seconds), it
+    /// would stay green even if `from_config` put `Default::default()` without reading the
+    /// settings.
     ///
     /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
     #[test]
@@ -6247,15 +6673,16 @@ mod tests {
             TimestampTolerance::STRICT
         );
 
-        // セクションごと無い旧 config は既定の 2 秒。
+        // An old config without the whole section gets the default of 2 seconds.
         assert_eq!(
             TransferPolicy::from_config(&AppConfig::default()).timestamp_tolerance,
             TimestampTolerance::default()
         );
     }
 
-    /// コピー後の検証（#1387）も設定 1 世代から解かれ、[`TransferBehavior`] まで届く。
-    /// true / false の両方を見る——片方の値へ固定した実装は、もう片方で落ちる。
+    /// The verification after a copy (#1387) is also resolved from one generation of the settings
+    /// and reaches [`TransferBehavior`]. Both true and false are checked — an implementation
+    /// pinned to one value fails on the other.
     ///
     /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
     #[test]
@@ -6279,12 +6706,13 @@ mod tests {
             );
         }
 
-        // セクションごと無い旧 config は検証しない。
+        // An old config without the whole section does not verify.
         assert!(!TransferPolicy::from_config(&AppConfig::default()).verify);
     }
 
-    /// 移動前の検証（#2621）も設定 1 世代から解かれ、移動の [`TransferBehavior`] まで届く。
-    /// コピー側の設定とは混ざらない——片方だけを立てて、もう片方の向きでは運ばれないことを見る。
+    /// The verification before a move (#2621) is also resolved from one generation of the settings
+    /// and reaches the move's [`TransferBehavior`]. It does not mix with the copy side's setting
+    /// — set only one, and check that it is not carried in the other direction.
     ///
     /// [`TransferBehavior`]: crate::application::job_manager::TransferBehavior
     #[test]
@@ -6306,11 +6734,11 @@ mod tests {
                 policy.behavior(AclAction::SystemDefault, true).verify,
                 value
             );
-            // コピーの向きでは、移動側の設定は運ばれない。
+            // In the copy direction, the move side's setting is not carried.
             assert!(!policy.behavior(AclAction::SystemDefault, false).verify);
         }
 
-        // 逆に、コピー側だけ立てても移動の向きには運ばれない。
+        // Conversely, setting only the copy side is not carried in the move direction.
         let config = AppConfig {
             file_operations: Some(FileOperationsConfig {
                 verify_after_copy: Some(true),
@@ -6322,7 +6750,7 @@ mod tests {
         assert!(policy.behavior(AclAction::SystemDefault, false).verify);
         assert!(!policy.behavior(AclAction::SystemDefault, true).verify);
 
-        // セクションごと無い旧 config は検証しない。
+        // An old config without the whole section does not verify.
         assert!(!TransferPolicy::from_config(&AppConfig::default()).verify_move);
     }
 
@@ -6331,39 +6759,44 @@ mod tests {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
 
-        // 事前に C:\ を canonical URL 形式で登録しておく
+        // Register C:\ beforehand in canonical URL form
         state
             .services
             .registered_folder_manager
             .add("file:///C:/".to_string());
         assert_eq!(state.services.registered_folder_manager.get().len(), 1);
 
-        // 再度 Q キーで登録解除
+        // Unregister with the Q key again
         FileOperationController::handle_toggle_registered_folder(&mut state, window);
 
         assert!(state.services.registered_folder_manager.get().is_empty());
     }
 
-    // ─── 完了通知の振り分け（#1098）─────────────────────────────────────────
-    // `run_job` は全ジョブについて必ず `notify_complete` を呼ぶため、結果を専用の `AppMessage`
-    // で運ぶジョブにも `FileOpComplete` が届く。これを汎用完了経路へ通すと、完了ごとに全ペイン
-    // 再列挙が走り、背景ソート（#540）の目的——重いソートを UI スレッドから外す——を相殺する。
+    // ─── Dispatch of completion notifications (#1098) ───────────────────────
+    // `run_job` always calls `notify_complete` for every job, so `FileOpComplete` also reaches
+    // jobs that carry their result in a dedicated `AppMessage`. Sending that to the generic
+    // completion route would run an all-pane re-listing on every completion, offsetting the
+    // purpose of the background sort (#540) — taking the heavy sort off the UI thread.
 
-    /// 完了通知が汎用経路（processing カウント減算 ＋ 全ペイン再列挙）へ入ったかを、
-    /// `CompletionRoute` の宣言どおりに振り分けているかで確かめる。
+    /// Checks whether a completion notification entered the generic route (decrementing the
+    /// processing count + all-pane re-listing) by whether it is dispatched as `CompletionRoute`
+    /// declares.
     ///
-    /// 再列挙が走ったかは `in_flight_listing`（`request_list_directory` の投入時に**同期で**
-    /// 入る）で見る。`Dedicated` 側だけを見ても、モックが何もしないせいで通ってしまうため
-    /// `Generic` 側を対照に置く（#1049 の教訓）。
+    /// Whether the re-listing ran is seen through `in_flight_listing` (entered **synchronously**
+    /// when `request_list_directory` is submitted). Looking only at the `Dedicated` side would
+    /// pass because the mock does nothing, so the `Generic` side is placed as a control (the
+    /// lesson of #1049).
     #[test]
     fn completion_routing_keeps_dedicated_results_off_the_generic_path() {
         struct Case {
             op_type: usize,
-            /// processing カウントを減算するか（＝汎用完了経路に載るか）。
+            /// Whether the processing count is decremented (= whether it goes on the generic
+            /// completion route).
             counts: bool,
-            /// 全ペイン再列挙が走るか。**`counts` とは独立**——`GenericNoRefresh`（#643）は
-            /// 進捗もカウントも使うが、何も変えないので再列挙だけしない。1 つの真偽値に
-            /// 束ねていると、この区別が付かないまま素通りする。
+            /// Whether the all-pane re-listing runs. **Independent of `counts`** —
+            /// `GenericNoRefresh` (#643) uses progress and the count but changes nothing, so only
+            /// the re-listing is skipped. Bundled into a single boolean, this distinction would
+            /// slip through unnoticed.
             relists: bool,
             why: &'static str,
         }
@@ -6372,31 +6805,31 @@ mod tests {
                 op_type: crate::application::job_manager::file_op::SORT,
                 counts: false,
                 relists: false,
-                why: "背景ソートの結果は SortDone が運ぶ。完了で再列挙してはいけない（#1098）",
+                why: "the result of the background sort is carried by SortDone; completion must not re-list (#1098)",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::LIST_DIR,
                 counts: false,
                 relists: false,
-                why: "列挙の結果は ListDirComplete が運ぶ。再列挙すると無限ループになる",
+                why: "the result of the listing is carried by ListDirComplete; re-listing would make an infinite loop",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::CREATE_DIR,
                 counts: true,
                 relists: true,
-                why: "書き込み系はツリー/一覧が変わるので汎用経路で再列挙する（対照）",
+                why: "a write-type job changes the tree/listing, so it re-lists on the generic route (control)",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::APPLY_VIEW_PROPS,
                 counts: true,
                 relists: true,
-                why: "サブツリー適用は Concurrent レーンでも汎用経路に載せるのが意図（対照）",
+                why: "the subtree application is intended to go on the generic route even on the Concurrent lane (control)",
             },
             Case {
                 op_type: crate::application::job_manager::file_op::HASH_FILES,
                 counts: true,
                 relists: false,
-                why: "ハッシュ計算は進捗・キャンセルを使うが何も変えない。再列挙は選択状態を揺らし、                      クラウドでは無駄な一覧 API を叩くだけ（#643 レビュー P2）",
+                why: "hash computation uses progress and cancellation but changes nothing; a re-listing would waver the selection state and, on a cloud, only hit an unnecessary listing API (#643 review P2)",
             },
         ];
 
@@ -6412,7 +6845,8 @@ mod tests {
             state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
                 state.services.file_operation_notifier.clone(),
             ));
-            // 同時進行のファイル操作が 2 件ある状態にしておく（過剰減算を検出するため）。
+            // Set up the state with 2 file operations in progress at once (to detect an
+            // over-decrement).
             state.ui.processing_tasks_count = 2;
 
             FileOperationController::handle_file_op_complete(
@@ -6432,19 +6866,21 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_some();
-            assert_eq!(relisted, *relists, "全ペイン再列挙: {why}");
+            assert_eq!(relisted, *relists, "all-pane re-listing: {why}");
             assert_eq!(
                 state.ui.processing_tasks_count,
                 if *counts { 1 } else { 2 },
-                "処理中件数: {why}"
+                "processing count: {why}"
             );
         }
     }
 
-    /// **投入の合流点が、完了時アクション（#1460）の台帳へこの窓を「処理中」と書くこと。**
+    /// **The submission merge point writes this window as "busy" into the ledger of the
+    /// completion action (#1460).**
     ///
-    /// こちらが抜けると危ない側に倒れる——カウントダウン中に新しいコピーを始めても台帳は
-    /// 落ち着いたままで、そのコピーの書き込み中に電源を落とす。
+    /// If this is missing, it falls to the dangerous side — even if a new copy is started during
+    /// the countdown, the ledger stays settled, and the power is cut while that copy is being
+    /// written.
     #[test]
     fn submission_marks_the_window_busy_for_the_finish_action() {
         use crate::presentation::windows::finish_action;
@@ -6453,21 +6889,26 @@ mod tests {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         state.ui.main_window = Some(HWND(0x1467 as *mut _));
         finish_action::sync_window(&state);
-        assert!(finish_action::all_idle(), "前提: 何も走っていない");
+        assert!(finish_action::all_idle(), "premise: nothing is running");
 
         FileOperationController::record_job_submission(
             &mut state,
             crate::application::job_manager::JobId::from_raw(1),
             None,
         );
-        assert!(!finish_action::all_idle(), "投入しても処理中にならない");
+        assert!(
+            !finish_action::all_idle(),
+            "it does not become busy even after submission"
+        );
         finish_action::reset_for_test();
     }
 
-    /// 完了の合流点が、完了時アクション（#1460）の台帳へこの窓の「処理中」を書き戻す。
+    /// The completion merge point writes this window's "busy" back into the ledger of the
+    /// completion action (#1460).
     ///
-    /// 書き戻しが抜けると、全窓のジョブが終わっても台帳は処理中のままで、予約した
-    /// シャットダウンが永久に起きない（逆に投入側が抜けると、走っている最中に起きる）。
+    /// If the write-back is missing, the ledger stays busy even after the jobs of all windows
+    /// finish, and the reserved shutdown never happens (conversely, if the submission side is
+    /// missing, it happens while jobs are running).
     #[test]
     fn completion_updates_the_finish_action_ledger() {
         use crate::presentation::windows::finish_action;
@@ -6497,17 +6938,17 @@ mod tests {
             );
         };
         complete(&mut state, 1);
-        assert!(!finish_action::all_idle(), "まだ 1 本走っている");
+        assert!(!finish_action::all_idle(), "one is still running");
         complete(&mut state, 2);
-        assert!(finish_action::all_idle(), "最後の 1 本が終わった");
+        assert!(finish_action::all_idle(), "the last one has finished");
         finish_action::reset_for_test();
     }
 
     // ================================================================
-    // スプリング遷移（#902）のドラッグソース凍結
+    // Freezing the drag source for spring-loaded navigation (#902)
     // ================================================================
 
-    /// 凍結したソースのパス列（凍結できていなければ空）。
+    /// The sequence of paths of the frozen source (empty if it could not be frozen).
     fn frozen_paths(
         frozen: &crate::presentation::windows::window_state::state::FrozenDragSource,
     ) -> Vec<PathBuf> {
@@ -6518,8 +6959,9 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// ペイン 0 を「カレント `current` / 選択 1 件 `(name, path)`」の状態にする。
-    /// スプリング遷移の前後を作り分けるために使う。
+    /// Puts pane 0 into the state "current location `current` / one selected item
+    /// `(name, path)`". Used to build the before and after of the spring-loaded navigation
+    /// separately.
     fn set_pane0(state: &mut WindowState, current: &str, name: &str, path: &str) {
         let pane = &mut state.ui.pane_manager.panes[0];
         pane.active_tab_mut()
@@ -6529,8 +6971,9 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
     }
 
-    /// 凍結はスプリング遷移**前**の選択を捉え、遷移で一覧が作り直されても影響を受けない。
-    /// 凍結が無いと、ドロップ時には遷移後の一覧の選択がソースになってしまう。
+    /// The freeze captures the selection **before** the spring-loaded navigation and is unaffected
+    /// even if the listing is rebuilt by the navigation. Without the freeze, the selection of the
+    /// post-navigation listing would become the source at drop time.
     #[test]
     fn frozen_drag_source_survives_the_listing_replacement() {
         let (mut state, _dialog, _fs) = setup_test_state();
@@ -6538,46 +6981,46 @@ mod tests {
 
         FileOperationController::freeze_drag_source(&mut state);
 
-        // スプリング遷移で一覧・選択が作り直された状況を作る。
+        // Build the situation where the listing and the selection were rebuilt by the
+        // spring-loaded navigation.
         set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
 
-        let frozen = state
-            .ui
-            .frozen_drag_source
-            .as_ref()
-            .expect("凍結されている");
+        let frozen = state.ui.frozen_drag_source.as_ref().expect("it is frozen");
         assert_eq!(
             frozen_paths(frozen),
             vec![PathBuf::from(r"C:\src\a.txt")],
-            "遷移前の選択を保持する"
+            "the pre-navigation selection is kept"
         );
-        assert!(!frozen.contains_root, "通常のファイルはルートでない");
-        // 生の選択は遷移後のものに変わっている（＝凍結が効いていなければ別物を掴む）。
+        assert!(!frozen.contains_root, "a normal file is not a root");
+        // The raw selection has changed to the post-navigation one (= without the freeze in
+        // effect, something else would be grabbed).
         assert_eq!(
             FileOperationController::get_selected_items(&state),
             vec![(PathBuf::from(r"C:\dst\b.txt"), "b.txt".to_string())],
         );
     }
 
-    /// 凍結は 1 ドラッグにつき 1 回。連続スプリングで遷移**後**の選択に上書きされない。
+    /// The freeze happens once per drag. It is not overwritten by the selection **after**
+    /// navigation in consecutive springs.
     #[test]
     fn freeze_drag_source_is_idempotent_within_one_drag() {
         let (mut state, _dialog, _fs) = setup_test_state();
         set_pane0(&mut state, r"C:\src", "a.txt", r"C:\src\a.txt");
         FileOperationController::freeze_drag_source(&mut state);
 
-        // 2 段目のスプリング。遷移後の選択で上書きしてはいけない。
+        // The second-stage spring. It must not be overwritten by the post-navigation selection.
         set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
         FileOperationController::freeze_drag_source(&mut state);
 
         assert_eq!(
             frozen_paths(state.ui.frozen_drag_source.as_ref().unwrap()),
             vec![PathBuf::from(r"C:\src\a.txt")],
-            "最初の凍結が残る"
+            "the first freeze remains"
         );
     }
 
-    /// ドラッグ開始時のクリアが凍結をドラッグ境界で断ち切る（唯一の解放規約）。
+    /// The clear at drag start cuts the freeze at the drag boundary (the only release
+    /// convention).
     #[test]
     fn clear_drag_source_drops_the_freeze() {
         let (mut state, _dialog, _fs) = setup_test_state();
@@ -6588,12 +7031,13 @@ mod tests {
         FileOperationController::clear_drag_source(&mut state);
         assert!(
             state.ui.frozen_drag_source.is_none(),
-            "次のドラッグへ持ち越さない"
+            "it is not carried over to the next drag"
         );
     }
 
-    /// 選択が空なら凍結しない。空の凍結を作ると、以後のドロップが「ソース無し」で黙って
-    /// 何もしなくなる（生の選択を読めば拾えたはずのものを取りこぼす）。
+    /// If the selection is empty, nothing is frozen. Creating an empty freeze would make later
+    /// drops silently do nothing with "no source" (missing what reading the raw selection could
+    /// have picked up).
     #[test]
     fn freeze_drag_source_ignores_empty_selection() {
         let (mut state, _dialog, _fs) = setup_test_state();
@@ -6606,11 +7050,12 @@ mod tests {
         assert!(state.ui.frozen_drag_source.is_none());
     }
 
-    /// 可否判定（カーソル表示）も凍結を読む。読まないと「カーソルは不可を出しているのに投入は
-    /// 通る」／その逆、という食い違いが起きる。
+    /// The allow/deny judgment (cursor display) also reads the freeze. If it did not, a mismatch
+    /// would occur: "the cursor shows not-allowed yet the submission goes through" / the reverse.
     ///
-    /// 遷移後の一覧の選択は宛先と親が一致するので `Redundant`＝不可。凍結された遷移前の選択は
-    /// 宛先と親が違うので投入可。この差でどちらを読んだかが一意に分かる。
+    /// The post-navigation selection has a parent matching the destination, so it is `Redundant`
+    /// = not allowed. The frozen pre-navigation selection has a parent different from the
+    /// destination, so it can be submitted. This difference tells uniquely which one was read.
     #[test]
     fn drop_effect_at_uses_the_frozen_source() {
         let (mut state, _dialog, _fs) = setup_test_state();
@@ -6618,7 +7063,8 @@ mod tests {
         FileOperationController::freeze_drag_source(&mut state);
         set_pane0(&mut state, r"C:\dst", "b.txt", r"C:\dst\b.txt");
 
-        // MockListView の handle は全て NULL なので、宛先はペイン 0（＝カレント C:\dst）に解決する。
+        // The handles of MockListView are all NULL, so the destination resolves to pane 0 (= the
+        // current location C:\dst).
         let target = crate::presentation::components::specs::DropDestination::View {
             view: HWND(std::ptr::null_mut()),
             x: 0,
@@ -6627,24 +7073,25 @@ mod tests {
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, target, false, false),
             Some(crate::presentation::components::specs::DropEffectKind::Move),
-            "凍結された遷移前の選択が宛先へ移動できる"
+            "the frozen pre-navigation selection can be moved to the destination"
         );
 
-        // 凍結を捨てると生の選択を読み、宛先と同じ親なので Redundant＝不可になる。
+        // Discarding the freeze reads the raw selection, whose parent is the same as the
+        // destination's, so it is Redundant = not allowed.
         FileOperationController::clear_drag_source(&mut state);
         assert_eq!(
             FileOperationController::drop_effect_at(&mut state, target, false, false),
             None,
-            "凍結が無ければ遷移後の選択を読む（＝本 Issue で塞いだ穴）"
+            "without the freeze, the post-navigation selection is read (= the hole this Issue closed)"
         );
     }
 
     // ================================================================
-    // ドロップ説明の宛先ラベル（#2745）
+    // Destination label of the drop description (#2745)
     // ================================================================
 
-    /// ペイン 0 の帯を `MockTabControl` にして、タブを 2 枚（`C:\a` = "前面タブ" を表示中、
-    /// `C:\b` = "背面タブ"）にする。
+    /// Makes the strip of pane 0 a `MockTabControl` and gives it 2 tabs (`C:\a` = showing
+    /// `前面タブ`, `C:\b` = `背面タブ`).
     fn pane0_with_two_captioned_tabs(state: &mut WindowState) {
         use crate::presentation::components::specs::TabControlOperation;
         let mut tc = crate::tests::mocks::ui_mock::MockTabControl::new();
@@ -6669,9 +7116,10 @@ mod tests {
         }
     }
 
-    /// タブへのドロップは**そのタブの**見出しを出す。
+    /// A drop onto a tab shows **that tab's** caption.
     ///
-    /// **落ちる条件**: アクティブタブの名前（"前面タブ"）や現在地を出す実装。
+    /// Fails when: an implementation shows the active tab's name (`前面タブ`) or the current
+    /// location.
     #[test]
     fn drop_label_for_a_tab_is_that_tabs_caption() {
         use crate::presentation::components::specs::{DropDestination, DropLabel};
@@ -6689,12 +7137,12 @@ mod tests {
         assert_eq!(label, Some(DropLabel::Into("背面タブ".to_string())));
     }
 
-    /// 一覧の余白はそのペインのアクティブタブの見出し。
+    /// The blank area of the list gets the caption of that pane's active tab.
     ///
-    /// フォルダー行の名前を返す枝は、`MockListView` が `folder_index_at` を実装しておらず
-    /// （常に `None`）、ここでは組み立てられない。
+    /// The branch that returns the name of a folder row cannot be built here, because
+    /// `MockListView` does not implement `folder_index_at` (it is always `None`).
     ///
-    /// **落ちる条件**: 余白で背面タブの名前やパスを出す実装。
+    /// Fails when: an implementation shows the name or path of the back tab on the blank area.
     #[test]
     fn drop_label_for_list_blank_is_the_current_folder() {
         use crate::presentation::components::specs::DropLabel;
@@ -6708,9 +7156,11 @@ mod tests {
         assert_eq!(label, Some(DropLabel::Into("前面タブ".to_string())));
     }
 
-    /// タブバーが無いときは、パスだけから作った末尾名になる（FS の表示名は引かない）。
+    /// When there is no tab bar, it becomes the trailing name built from the path alone (the FS's
+    /// display name is not looked up).
     ///
-    /// **落ちる条件**: 見出しが取れないときに空文字やフルパスを返す実装。
+    /// Fails when: an implementation returns an empty string or the full path when the caption
+    /// cannot be obtained.
     #[test]
     fn drop_label_falls_back_to_the_path_without_a_tab_bar() {
         use crate::presentation::components::specs::DropLabel;
@@ -6728,11 +7178,13 @@ mod tests {
         assert_eq!(label, Some(DropLabel::Into("project".to_string())));
     }
 
-    /// 列挙中のタブは、更新前の帯の見出しではなく現在地（＝宛先）から名前を作る。
+    /// A tab that is being listed builds its name from the current location (= the destination),
+    /// not from the pre-update strip caption.
     ///
-    /// 見出しは列挙完了まで古いまま、現在地は最初のバッチで進む。
+    /// The caption stays old until the listing completes, and the current location advances with
+    /// the first batch.
     ///
-    /// **落ちる条件**: 列挙中でも `caption`（"前面タブ"）を返す実装。
+    /// Fails when: an implementation returns `caption` (`前面タブ`) even during listing.
     #[test]
     fn drop_label_ignores_a_stale_caption_while_listing() {
         use crate::application::job_manager::JobId;
@@ -6750,10 +7202,10 @@ mod tests {
         assert_eq!(
             FileOperationController::drop_label_at(&mut state, null_view_at(0, 0)),
             Some(DropLabel::Into("new".to_string())),
-            "一覧の余白"
+            "the blank area of the list"
         );
 
-        // 背面タブ（Tab 宛先）にも同じ規則が効く。
+        // The same rule applies to the back tab (Tab destination).
         let back = &mut state.ui.pane_manager.panes[0].tabs[1];
         back.in_flight_listing = Some(JobId::from_raw(2));
         assert_eq!(
@@ -6765,13 +7217,13 @@ mod tests {
                 },
             ),
             Some(DropLabel::Into("b".to_string())),
-            "背面タブ"
+            "the back tab"
         );
     }
 
-    /// 一覧のフォルダー行へのドロップは、その行の名前。
+    /// A drop onto a folder row of the list gets that row's name.
     ///
-    /// **落ちる条件**: 行に当たっていてもタブの見出しを返す実装。
+    /// Fails when: an implementation returns the tab's caption even though a row is hit.
     #[test]
     fn drop_label_for_a_folder_row_is_the_row_name() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -6795,9 +7247,11 @@ mod tests {
         assert_eq!(label, Some(DropLabel::Into("dstA".to_string())));
     }
 
-    /// フォルダーバーのボタンは登録フォルダーの表示名。世代が違えば宛先なし。
+    /// A folder bar button gets the bookmark's display name. If the generation differs, there is
+    /// no destination.
     ///
-    /// **落ちる条件**: 表示名でなくパス末尾名を返す実装、古い世代を通す実装。
+    /// Fails when: an implementation returns the trailing path name instead of the display name,
+    /// or lets an old generation through.
     #[test]
     fn drop_label_for_a_registered_folder_is_its_label() {
         use crate::presentation::components::specs::{DropDestination, DropLabel};
@@ -6827,13 +7281,15 @@ mod tests {
                 },
             ),
             None,
-            "世代違いは宛先にしない"
+            "a different generation is not made a destination"
         );
     }
 
-    /// 実体を持たない合成ビュー（検索結果）の余白には宛先が無い。
+    /// The blank area of a synthetic view with no real entity (search results) has no
+    /// destination.
     ///
-    /// **落ちる条件**: `resolve_drop_target` を通さず現在地から名前を作る実装。
+    /// Fails when: an implementation builds the name from the current location without going
+    /// through `resolve_drop_target`.
     #[test]
     fn drop_label_without_a_destination_is_none() {
         use crate::domain::virtual_path::SearchQuery;
@@ -6853,9 +7309,10 @@ mod tests {
         );
     }
 
-    /// ツリーのタグノードへのドロップは、タグ名つきの付与。
+    /// A drop onto a tag node of the tree is an assignment with the tag name.
     ///
-    /// **落ちる条件**: `Into(..)`（転送先として名前を出す）になる実装。
+    /// Fails when: an implementation yields `Into(..)` (showing the name as a transfer
+    /// destination).
     #[test]
     fn drop_label_for_a_tag_node_assigns_that_tag() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -6879,15 +7336,16 @@ mod tests {
             .item_map
             .insert(node, VirtualPath::TagQuery { id: "work".into() });
 
-        // モックのツリーは 1 行 = 2 単位で、y = 0 が先頭行。
+        // The mock tree has 1 row = 2 units, and y = 0 is the first row.
         let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 0));
 
         assert_eq!(label, Some(DropLabel::AssignTag("仕事".to_string())));
     }
 
-    /// 武装したピンを同じセクションの別のピン行へ運ぶと、名前を持たない並べ替え。
+    /// Carrying an armed pin to another pin row of the same section is a reorder with no name.
     ///
-    /// **落ちる条件**: `Into(..)` になる実装（並べ替えのつもりが実フォルダーの移動に見える）。
+    /// Fails when: an implementation yields `Into(..)` (what is meant as a reorder looks like a
+    /// move into a real folder).
     #[test]
     fn drop_label_for_a_pinned_row_is_reorder() {
         use crate::application::pinned_folder_manager::PinnedFolderManager;
@@ -6935,17 +7393,18 @@ mod tests {
             url: urls[0].clone(),
         });
 
-        // 行: 0 = セクション見出し, 1 = p1, 2 = p2（1 行 = 2 単位）。p2 の行へ運ぶ。
+        // Rows: 0 = section heading, 1 = p1, 2 = p2 (1 row = 2 units). Carry it to the row of p2.
         let label = FileOperationController::drop_label_at(&mut state, null_view_at(0, 4));
 
         assert_eq!(label, Some(DropLabel::Reorder));
     }
 
-    /// 進捗ダイアログの操作ラベルは動詞だけ（#2018）。対象の要約（`target`）は
-    /// 高さ 20px の単一行 STATIC に収まらないため、`build_operation_label` は
-    /// `pending_op_labels` から `operation` だけを取り出す。
+    /// The operation label of the progress dialog is the verb only (#2018). The summary of the
+    /// target (`target`) does not fit in a single-line STATIC 20px high, so
+    /// `build_operation_label` takes only `operation` from `pending_op_labels`.
     ///
-    /// **落ちる条件**: 対象の要約を進捗ダイアログへ流してしまう実装。
+    /// Fails when: an implementation lets the summary of the target flow into the progress
+    /// dialog.
     #[test]
     fn the_progress_dialog_label_shows_the_verb_without_the_target() {
         crate::tests::i18n::init_i18n();
@@ -6963,17 +7422,17 @@ mod tests {
 
         assert!(
             !label.contains("D:\\backup") && !label.contains("report.txt"),
-            "進捗ダイアログの操作ラベルに対象の要約が混ざってはいけない: {label:?}"
+            "the summary of the target must not be mixed into the operation label of the progress dialog: {label:?}"
         );
         assert_eq!(
             label,
             crate::fl!("progress-operation-copy"),
-            "残り件数が無ければ動詞そのものになる"
+            "without a remaining count it is the verb itself"
         );
     }
 
     // ================================================================
-    // 「残り N 件」は Exclusive レーンの順番待ちだけを数える（#2022）
+    // "(N queued)" counts only the Exclusive lane's waiting line (#2022)
     // ================================================================
 
     fn descriptor(
@@ -6991,11 +7450,12 @@ mod tests {
         }
     }
 
-    /// Issue の再現そのもの: コピー（Exclusive・実行中）の最中に始めた検証（Concurrent・
-    /// 実行中）は順番待ちではないので「残り」に入らない。
+    /// The very reproduction of the Issue: a verification (Concurrent, running) started in the
+    /// middle of a copy (Exclusive, running) is not waiting in line, so it does not enter the
+    /// "queued" count.
     ///
-    /// **落ちる条件**: レーンを見ずに「自分以外の未完了ジョブ」を数える実装
-    /// （旧 `processing_tasks_count - 1` と同じ間違い）。
+    /// Fails when: an implementation counts "unfinished jobs other than itself" without looking
+    /// at the lane (the same mistake as the old `processing_tasks_count - 1`).
     #[test]
     fn queued_exclusive_count_ignores_running_concurrent_jobs() {
         use crate::application::job_manager::{JobLane, JobStatus};
@@ -7006,16 +7466,18 @@ mod tests {
         assert_eq!(
             FileOperationController::queued_exclusive_count(&jobs),
             0,
-            "並行して走っている検証は順番待ちではない"
+            "a verification running in parallel is not waiting in line"
         );
     }
 
-    /// 投入直後のスナップショット: `submit()` は Concurrent ジョブも `Queued` で registry に
-    /// 入れ、spawn したスレッドが走り出してから `Running` にする。ラベルの更新はその
-    /// `submit()` と同期で走るので、この瞬間の記述子で数えても Concurrent は入ってはいけない。
+    /// Snapshot right after submission: `submit()` also puts a Concurrent job into the registry
+    /// as `Queued`, and it becomes `Running` after the spawned thread starts running. The label
+    /// update runs synchronously with that `submit()`, so a Concurrent job must not be counted
+    /// even when counting with the descriptors of this moment.
     ///
-    /// **落ちる条件**: `status == Queued` だけで絞る実装。投入の瞬間に「（残り 1 件）」が付き、
-    /// 次の投入か完了まで消えない。
+    /// Fails when: an implementation narrows by `status == Queued` alone. "(1 queued)" is
+    /// attached at the moment of submission and does not disappear until the next submission or
+    /// completion.
     #[test]
     fn queued_exclusive_count_ignores_a_concurrent_job_still_marked_queued() {
         use crate::application::job_manager::{JobLane, JobStatus};
@@ -7026,16 +7488,18 @@ mod tests {
         assert_eq!(
             FileOperationController::queued_exclusive_count(&jobs),
             0,
-            "Concurrent は `Queued` に見える瞬間があっても順番待ちではない"
+            "a Concurrent job is not waiting in line even if it looks `Queued` for a moment"
         );
     }
 
-    /// レーンが空いているときに投入した Exclusive ジョブは、ラベルを組む瞬間まだ `Queued`
-    /// だが順番待ちではない（ワーカーがこれから取り出す）。検証（Concurrent）のダイアログが
-    /// 表示中にコピーを投入する、PR レビューで指摘された経路。
+    /// An Exclusive job submitted while the lane is free is still `Queued` at the moment the
+    /// label is assembled, but it is not waiting in line (the worker is about to take it out).
+    /// This is the route pointed out in the PR review: submitting a copy while the dialog of a
+    /// verification (Concurrent) is displayed.
     ///
-    /// **落ちる条件**: `Exclusive && Queued` をそのまま数える実装。検証ダイアログに
-    /// 「（残り 1 件）」が付き、次の投入か完了まで消えない。
+    /// Fails when: an implementation counts `Exclusive && Queued` as it is. "(1 queued)" is
+    /// attached to the verification dialog and does not disappear until the next submission or
+    /// completion.
     #[test]
     fn queued_exclusive_count_does_not_count_the_head_job_when_the_lane_is_idle() {
         use crate::application::job_manager::{JobLane, JobStatus};
@@ -7046,7 +7510,7 @@ mod tests {
         assert_eq!(
             FileOperationController::queued_exclusive_count(&jobs),
             0,
-            "Exclusive に実行中が無ければ先頭の待機ジョブはこれから走る＝順番待ちではない"
+            "with no running job on Exclusive, the head waiting job is about to run = not waiting in line"
         );
         let jobs = vec![
             descriptor(1, JobLane::Concurrent, JobStatus::Running),
@@ -7056,15 +7520,16 @@ mod tests {
         assert_eq!(
             FileOperationController::queued_exclusive_count(&jobs),
             1,
-            "先頭がこれから走るなら、その後ろの 1 件だけが順番待ち"
+            "if the head is about to run, only the one behind it is waiting in line"
         );
     }
 
-    /// 対照: Exclusive レーンで実際に順番待ちしているジョブは全部数える（表示中の自ジョブは
-    /// `Running` なので自然に除かれ、レーンが塞がっているので先頭の差し引きも起きない）。
+    /// Control: all jobs actually waiting in line on the Exclusive lane are counted (the
+    /// displayed own job is `Running` and so is naturally excluded, and since the lane is
+    /// occupied, the subtraction of the head does not happen either).
     ///
-    /// **落ちる条件**: 絞り込みが強すぎて本物の待ち行列まで落とす実装、または自ジョブを
-    /// 引き算し直して 1 少なく出す実装。
+    /// Fails when: an implementation whose narrowing is too strong and drops even the real
+    /// waiting queue, or one that subtracts the own job again and shows one fewer.
     #[test]
     fn queued_exclusive_count_counts_exclusive_jobs_waiting_in_line() {
         use crate::application::job_manager::{JobLane, JobStatus};
@@ -7077,15 +7542,16 @@ mod tests {
         assert_eq!(
             FileOperationController::queued_exclusive_count(&jobs),
             2,
-            "順番待ちの 2 件だけ。実行中の自ジョブと並行ジョブは入らない"
+            "only the 2 waiting in line; the running own job and the parallel job are not included"
         );
     }
 
-    /// 残り件数の出所は `JobManager` の registry であって `processing_tasks_count` ではない。
-    /// registry が空（ジョブ 0 件）なら、処理中カウントが幾つでもサフィックスは付かない。
+    /// The source of the remaining count is the registry of `JobManager`, not
+    /// `processing_tasks_count`. If the registry is empty (0 jobs), no suffix is attached
+    /// whatever the processing count is.
     ///
-    /// **落ちる条件**: `processing_tasks_count - 1` を残す（または併用する）実装。
-    /// 処理中 3 件なら「（残り 2 件）」が付いて赤くなる。
+    /// Fails when: an implementation leaves (or also uses) `processing_tasks_count - 1`. With 3
+    /// processing, "(2 queued)" is attached and this turns red.
     #[test]
     fn the_remaining_count_comes_from_the_job_manager_not_the_processing_count() {
         crate::tests::i18n::init_i18n();
@@ -7107,19 +7573,21 @@ mod tests {
         assert_eq!(
             label,
             crate::fl!("progress-operation-copy"),
-            "registry に待機ジョブが無ければ、処理中カウントが幾つでも残り件数は付かない"
+            "with no waiting job in the registry, no remaining count is attached whatever the processing count is"
         );
     }
 
     // ================================================================
-    // 進捗ダイアログはジョブごとに 1 枚（#2021）
+    // One progress dialog per job (#2021)
     // ================================================================
 
-    /// Concurrent と Exclusive が同時に走ると、後から来た側の進捗は以前は早期 return で
-    /// 捨てられ、ダイアログが 1 枚のまま増えなかった。
+    /// When Concurrent and Exclusive run at the same time, the progress of the side that came
+    /// later used to be dropped by an early return, and the dialog stayed at one and did not
+    /// increase.
     ///
-    /// **落ちる条件**: 「表示中ダイアログと違う JobId の進捗は無視する」早期 return が残って
-    /// いる実装。job2 の `Created` が記録されず、`progress_dialogs.len()` が 1 のままになる。
+    /// Fails when: an implementation still has the early return that "ignores progress whose
+    /// JobId differs from the displayed dialog". The `Created` of job2 is not recorded and
+    /// `progress_dialogs.len()` stays at 1.
     #[test]
     fn progress_for_a_second_job_opens_its_own_dialog_instead_of_being_dropped() {
         let (mut state, dialog, _fs) = setup_test_state();
@@ -7141,7 +7609,7 @@ mod tests {
         assert_eq!(
             state.ui.progress_dialogs.len(),
             2,
-            "ジョブごとに 1 枚開くので 2 枚になっているはず"
+            "one is opened per job, so there should be 2"
         );
         let created: Vec<_> = dialog
             .progress_events
@@ -7163,14 +7631,15 @@ mod tests {
                     slot: 1
                 },
             ],
-            "早期 return が残っていれば job2 の Created が記録されない"
+            "if the early return remains, the Created of job2 is not recorded"
         );
     }
 
-    /// 進捗は自分の `JobId` の窓へだけ届く。
+    /// Progress reaches only the window of its own `JobId`.
     ///
-    /// **落ちる条件**: 単一のダイアログ（または誤った振り分け）へ全ジョブの進捗をまとめて
-    /// 流す実装。job1 の窓にも job2 の `processed_items: 7` が記録されてしまう。
+    /// Fails when: an implementation sends the progress of all jobs together into a single
+    /// dialog (or a wrong routing). The `processed_items: 7` of job2 gets recorded in job1's
+    /// window as well.
     #[test]
     fn progress_is_routed_to_the_dialog_of_its_own_job() {
         let (mut state, dialog, _fs) = setup_test_state();
@@ -7200,22 +7669,22 @@ mod tests {
                 job_id: job2,
                 processed_items: 7
             }),
-            "job2 自身の窓へ進捗が届いているはず: {events:?}"
+            "progress should have reached job2's own window: {events:?}"
         );
         assert!(
             !events.contains(&ProgressEvent::Progress {
                 job_id: job1,
                 processed_items: 7
             }),
-            "job2 の進捗が job1 の窓に混ざってはいけない: {events:?}"
+            "job2's progress must not be mixed into job1's window: {events:?}"
         );
     }
 
-    /// 1 つのジョブの完了は自分のダイアログだけを閉じ、残っているダイアログは
-    /// ラベルを更新する（残り件数が減った可能性があるため）。
+    /// The completion of one job closes only its own dialog, and the remaining dialogs update
+    /// their labels (because the remaining count may have decreased).
     ///
-    /// **落ちる条件**: 完了したジョブと無関係に全ダイアログを閉じる実装、または閉じた後に
-    /// 残りのダイアログのラベルを更新し忘れる実装。
+    /// Fails when: an implementation closes all dialogs regardless of the completed job, or one
+    /// that forgets to update the labels of the remaining dialogs after closing.
     #[test]
     fn completing_one_job_closes_only_its_own_dialog_and_relabels_the_rest() {
         let (mut state, dialog, _fs) = setup_test_state();
@@ -7257,29 +7726,31 @@ mod tests {
         assert_eq!(
             closed,
             vec![ProgressEvent::Closed { job_id: job1 }],
-            "閉じるのは完了した job1 の 1 枚だけ: {events:?}"
+            "only the one of the completed job1 is closed: {events:?}"
         );
         assert!(
             !state.ui.progress_dialogs.contains_key(&job1),
-            "完了した job1 のエントリは取り除かれているはず"
+            "the entry of the completed job1 should have been removed"
         );
         assert!(
             state.ui.progress_dialogs.contains_key(&job2),
-            "job2 のダイアログは残っているはず"
+            "the dialog of job2 should remain"
         );
         assert!(
             events
                 .iter()
                 .any(|e| matches!(e, ProgressEvent::Label { job_id, .. } if *job_id == job2)),
-            "残っている job2 のラベルが更新されているはず: {events:?}"
+            "the label of the remaining job2 should have been updated: {events:?}"
         );
     }
 
-    /// 新しい窓が開いた（＝そのジョブが走り出した）ときは、既に開いている窓のラベルも
-    /// 引き直す（#1475）。並列実行では走っているジョブの隣で投入したジョブが投入の瞬間だけ
-    /// `Queued` に見え、隣の窓の「（残り 1 件）」が次のイベントまで残る。
+    /// When a new window opens (= that job started running), the labels of the windows already
+    /// open are re-fetched as well (#1475). Under parallel execution, a job submitted next to a
+    /// running job looks `Queued` only at the moment of submission, and "(1 queued)" of the
+    /// neighboring window remains until the next event.
     ///
-    /// **落ちる条件**: 窓を作るだけで他の窓のラベルを更新しない実装。
+    /// Fails when: an implementation only creates the window and does not update the labels of
+    /// the other windows.
     #[test]
     fn opening_a_new_dialog_relabels_the_dialogs_already_open() {
         let (mut state, dialog, _fs) = setup_test_state();
@@ -7305,14 +7776,15 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, ProgressEvent::Label { job_id, .. } if *job_id == job1)),
-            "job2 の窓が開いたとき job1 のラベルが引き直されているはず: {events:?}"
+            "when job2's window opened, job1's label should have been re-fetched: {events:?}"
         );
     }
 
-    /// カスケード表示の段は「開いているダイアログが使っていない最小値」（#2021）。
-    /// 閉じたダイアログの段は次の窓が再利用する。
+    /// The cascade step is "the smallest value not used by the open dialogs" (#2021). The step of
+    /// a closed dialog is reused by the next window.
     ///
-    /// **落ちる条件**: 段を常に 0 固定にする実装、または単調増加させて再利用しない実装。
+    /// Fails when: an implementation pins the step at 0 always, or increases it monotonically
+    /// and never reuses it.
     #[test]
     fn new_dialogs_take_the_lowest_free_slot() {
         let (mut state, dialog, _fs) = setup_test_state();
@@ -7373,7 +7845,7 @@ mod tests {
                     slot: 0
                 },
             ],
-            "job1 が閉じた後の job3 は空いた段 0 へ戻るはず"
+            "job3 after job1 closed should go back to the free step 0"
         );
 
         assert_eq!(
@@ -7387,10 +7859,11 @@ mod tests {
         );
     }
 
-    /// 「（残り N 件）」は Exclusive レーンのジョブのダイアログにだけ付ける（#2021）。
+    /// "(N queued)" is attached only to the dialogs of Exclusive-lane jobs (#2021).
     ///
-    /// **落ちる条件**: レーンを見ずに `queued_exclusive_count` をそのまま返す実装。Concurrent
-    /// ジョブ（検証など）のダイアログにも「（残り 2 件）」が付いてしまう。
+    /// Fails when: an implementation returns `queued_exclusive_count` as it is without looking at
+    /// the lane. "(2 queued)" gets attached to the dialog of a Concurrent job (verification,
+    /// etc.) as well.
     #[test]
     fn the_remaining_count_is_appended_only_to_the_exclusive_jobs_label() {
         use crate::application::job_manager::{JobLane, JobStatus};
@@ -7406,7 +7879,7 @@ mod tests {
                 crate::application::job_manager::JobId::from_raw(1)
             ),
             2,
-            "Exclusive のジョブには Exclusive レーンの順番待ちが付く"
+            "an Exclusive job gets the waiting line of the Exclusive lane"
         );
         assert_eq!(
             FileOperationController::remaining_for(
@@ -7414,7 +7887,7 @@ mod tests {
                 crate::application::job_manager::JobId::from_raw(4)
             ),
             0,
-            "Concurrent のジョブには付かない"
+            "it is not attached to a Concurrent job"
         );
         assert_eq!(
             FileOperationController::remaining_for(
@@ -7422,13 +7895,15 @@ mod tests {
                 crate::application::job_manager::JobId::from_raw(99)
             ),
             0,
-            "registry に記述子が無ければ 0"
+            "0 if the registry has no descriptor"
         );
     }
 
-    /// #2353: 単独リネームが衝突回避で別名（`b (2).txt`）になったとき、カーソルの追従先を実名へ
-    /// 差し替える。計画の名前のままだと、再列挙後のカーソルが衝突した他人の `b.txt` へ乗る。
-    /// 差し替えるのは「計画の名前を追従先に持ち、計画の親フォルダーを見ている」タブだけ。
+    /// #2353: when a single rename ends up with an alias (`b (2).txt`) to avoid a conflict, the
+    /// cursor's following target is replaced with the real name. With the planned name left as it
+    /// is, the cursor after the re-listing would land on the conflicting `b.txt` of someone else.
+    /// Only a tab that "has the planned name as its following target and is viewing the plan's
+    /// parent folder" is replaced.
     #[test]
     fn rename_cursor_follows_the_actual_destination() {
         use crate::application::job_manager::{JobId, TransferUndoInfo};
@@ -7485,7 +7960,7 @@ mod tests {
                 .clone()
         };
 
-        // 実名が計画と違う: 差し替わる。
+        // The real name differs from the plan: it is replaced.
         let mut state = setup("b.txt", "C:\\d");
         FileOperationController::retarget_rename_cursor(
             &mut state,
@@ -7494,7 +7969,8 @@ mod tests {
         );
         assert_eq!(after(&state).as_deref(), Some("b (2).txt"));
 
-        // 祖先を見ているタブ（平坦化表示で配下の項目を改名した）も差し替わる。
+        // A tab viewing an ancestor (where an item beneath was renamed in the flattened view) is
+        // also replaced.
         let mut state = setup("b.txt", "C:\\");
         FileOperationController::retarget_rename_cursor(
             &mut state,
@@ -7503,7 +7979,7 @@ mod tests {
         );
         assert_eq!(after(&state).as_deref(), Some("b (2).txt"));
 
-        // 実名が計画どおり / 実績なし: そのまま。
+        // The real name is as planned / no results: left as it is.
         let mut state = setup("b.txt", "C:\\d");
         FileOperationController::retarget_rename_cursor(
             &mut state,
@@ -7514,7 +7990,8 @@ mod tests {
         FileOperationController::retarget_rename_cursor(&mut state, id, None);
         assert_eq!(after(&state).as_deref(), Some("b.txt"));
 
-        // 別フォルダーへ移ったタブ / 別の追従先を持つタブには触れない。
+        // A tab that moved to another folder / a tab with another following target is not
+        // touched.
         let mut state = setup("b.txt", "C:\\elsewhere");
         FileOperationController::retarget_rename_cursor(
             &mut state,
@@ -7531,12 +8008,14 @@ mod tests {
         assert_eq!(after(&state).as_deref(), Some("z.txt"));
     }
 
-    /// 永続操作ログ（#1449）の記録点は、対象を宣言したジョブの完了を 1 件だけ記録し、その
-    /// 出どころを **Undo 文脈が消費される前に**読む。
+    /// The recording point of the persistent operation log (#1449) records exactly one entry for
+    /// the completion of a job that declared its subjects, and reads its source **before the Undo
+    /// context is consumed**.
     ///
-    /// 読み出しを `UndoController::handle_completion` の後ろへ動かすと、文脈は取り除かれた後で
-    /// 取り消し・やり直しがすべて「通常」と記録される（セルフレビュー medium）。走査テストは
-    /// 記録点の数しか見ないので、ここで中身を縛る。
+    /// If the read were moved after `UndoController::handle_completion`, the context would
+    /// already have been removed, and every Undo and Redo would be recorded as "normal"
+    /// (self-review medium). The scan test only looks at the number of recording points, so the
+    /// contents are pinned here.
     #[test]
     fn the_completion_records_one_entry_with_the_undo_origin() {
         use crate::application::operation_log::{LogOrigin, OperationSubjects, SubjectItem};
@@ -7574,16 +8053,20 @@ mod tests {
                 },
             );
         });
-        assert_eq!(recorded.len(), 1, "対象を宣言した完了は 1 件だけ記録する");
+        assert_eq!(
+            recorded.len(),
+            1,
+            "a completion that declared its subjects is recorded exactly once"
+        );
         assert_eq!(recorded[0].origin, LogOrigin::Undo);
         assert_eq!(recorded[0].items[0].path, "C:\\w\\a.txt");
         assert!(
             !state.ui.undo.pending.contains_key(&job_id),
-            "前提: 完了処理が Undo 文脈を消費している（消費の前に読む意味がある）"
+            "premise: the completion handling consumes the Undo context (so reading before the consumption has meaning)"
         );
     }
 
-    /// 対象を宣言しないジョブ（読むだけのもの）の完了は記録しない。
+    /// The completion of a job that declares no subjects (a read-only one) is not recorded.
     #[test]
     fn a_completion_without_subjects_records_nothing() {
         use crate::presentation::components::operation_log::capture_records;
