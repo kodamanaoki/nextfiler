@@ -1,45 +1,53 @@
-//! 閉じたタブの記録（#1343）。
+//! The record of closed tabs (#1343).
 //!
-//! 置き場所は [`super::pane_manager::PaneManager`]（ウィンドウ単位）で、ペインには持たせない
-//! ——ペインが畳まれる（`set_dual_mode(false)` / 帯クリックで最後のタブを消して 1 枚になる）と
-//! ペインごと消えてしまい、その直前まで開いていたタブが復元できなくなるため。
+//! It lives in [`super::pane_manager::PaneManager`] (per window) and is not held by a pane — if a
+//! pane is collapsed (`set_dual_mode(false)` / the last tab removed by a band click leaves one
+//! tab), the record would disappear with the pane, and the tabs that were open right before could
+//! not be restored.
 
 use super::tab::{SelectionRestore, Tab};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::PaneId;
 
-/// 保持する記録の上限。古いものから落ちる（#1343）。セッション内のみで config へは保存しない。
+/// The upper limit of the records kept. The oldest are dropped first (#1343). In-session only; it
+/// is not saved to the config.
 pub const CLOSED_TAB_HISTORY_LIMIT: usize = 20;
 
-/// 閉じたタブ 1 枚の記録（#1343）。
+/// The record of one closed tab (#1343).
 ///
-/// 復元は #1993 のタブ複製が使う `TabSeed` → `NavigationController::open_path_in_new_tab` の
-/// 仕組みをそのまま再利用する。ここへ持つのはその材料一式で、複製が引き継ぐ 3 つ（履歴・
-/// 履歴上の現在位置・表示状態）に、復元先を決めるための `pane_id` / `tab_index` を足した形。
+/// Restoring reuses as it is the mechanism of `TabSeed` →
+/// `NavigationController::open_path_in_new_tab` that the tab duplication of #1993 uses. What is
+/// held here is that set of material: the 3 things the duplication carries over (the history, the
+/// current position in the history, the display state), plus `pane_id` / `tab_index` for deciding
+/// the restore destination.
 pub struct ClosedTab {
-    /// 閉じたときそのタブが居たペインの同一性。復元先が同じペインなら元の位置へ戻す判断に使う。
-    /// ペイン番号でないのは、左ペインの最後の 1 枚を閉じると右ペインが 0 番へ昇格し、
-    /// 1 ペイン→2 ペインで作り直すと同じ番号を別物のペインが使うため（[`PaneId`] のドキュメント）。
+    /// The identity of the pane the tab was in when it was closed. Used to decide to put it back
+    /// at its original position when the restore destination is the same pane. It is not the pane
+    /// number because closing the last tab of the left pane promotes the right pane to number 0,
+    /// and rebuilding from 1 pane to 2 panes makes a different pane use the same number (see the
+    /// documentation of [`PaneId`]).
     pub pane_id: PaneId,
-    /// 閉じたときそのタブが居た表示 index。
+    /// The display index the tab was at when it was closed.
     pub tab_index: usize,
-    /// 閉じたときの場所。
+    /// The location when it was closed.
     pub path: VirtualPath,
-    /// 閉じたときのタブ名（[`Tab::get_name`](super::tab::Tab::get_name)＝フォルダー名）。タブ一覧
-    /// ポップアップ（#1392）が復元前に一覧へ出す表示用で、`Tab` を再構築せずに済ませるためここへ写す。
-    /// カスタム名（#1437）はここへ写さない——一覧が表示のたびに `path` から引き、これは
-    /// 未登録のときの代わりにだけ使う（#2301）。
+    /// The tab name when it was closed ([`Tab::get_name`](super::tab::Tab::get_name) = the folder
+    /// name). It is for display, shown in the list by the tab list popup (#1392) before restoring,
+    /// and is copied here so that the `Tab` need not be rebuilt. The custom name (#1437) is not
+    /// copied here — the list looks it up from `path` every time it is displayed, and this is used
+    /// only as a substitute when none is registered (#2301).
     pub name: String,
-    /// 閉じたときのナビゲーション履歴（スタック）。
+    /// The navigation history (stack) when it was closed.
     pub history: Vec<VirtualPath>,
-    /// 履歴スタック上の現在位置。`history[history_index]` は `path` と一致する。
+    /// The current position in the history stack. `history[history_index]` matches `path`.
     pub history_index: usize,
-    /// 再列挙後に戻す表示状態（カーソル・マーク・スクロール位置）。
+    /// The display state restored after the re-listing (cursor, marks, scroll position).
     pub selection: SelectionRestore,
 }
 
 impl ClosedTab {
-    /// 閉じる**前**の `tab`（`pane_id` のペインの `tab_index` 番目）から記録を採る。
+    /// Takes a record from the `tab` **before** it is closed (the `tab_index`-th tab of the pane
+    /// `pane_id`).
     pub fn capture(pane_id: PaneId, tab_index: usize, tab: &Tab) -> Self {
         let (history, history_index) = tab.navigator.get_history();
         Self {
@@ -54,14 +62,15 @@ impl ClosedTab {
     }
 }
 
-/// 閉じたタブの LIFO 履歴（#1343）。直近に閉じたものから復元する。
+/// The LIFO history of closed tabs (#1343). Restored starting from the most recently closed.
 #[derive(Default)]
 pub struct ClosedTabHistory {
     entries: Vec<ClosedTab>,
 }
 
 impl ClosedTabHistory {
-    /// 記録を 1 件積む。上限（[`CLOSED_TAB_HISTORY_LIMIT`]）を超えたら最古（先頭）を落とす。
+    /// Pushes one record. If it exceeds the limit ([`CLOSED_TAB_HISTORY_LIMIT`]), the oldest (the
+    /// first) is dropped.
     pub fn push(&mut self, tab: ClosedTab) {
         self.entries.push(tab);
         if self.entries.len() > CLOSED_TAB_HISTORY_LIMIT {
@@ -69,21 +78,21 @@ impl ClosedTabHistory {
         }
     }
 
-    /// 直近に閉じた記録を取り出す（LIFO）。
+    /// Takes out the most recently closed record (LIFO).
     pub fn pop(&mut self) -> Option<ClosedTab> {
         self.entries.pop()
     }
 
-    /// 記録を**新しい順**（末尾から）で列挙する（タブ一覧ポップアップ #1392）。返す `usize` は
-    /// `entries` 上の index——[`remove`](Self::remove) や
-    /// [`PaneManager::remove_closed_tab`](super::pane_manager::PaneManager::remove_closed_tab)
-    /// へそのまま渡せる。
+    /// Enumerates the records **newest first** (from the end) (the tab list popup, #1392). The
+    /// returned `usize` is the index in `entries` — it can be passed as it is to
+    /// [`remove`](Self::remove) or
+    /// [`PaneManager::remove_closed_tab`](super::pane_manager::PaneManager::remove_closed_tab).
     pub fn iter_recent_first(&self) -> impl Iterator<Item = (usize, &ClosedTab)> {
         self.entries.iter().enumerate().rev()
     }
 
-    /// `index` 位置の記録を取り出す（タブ一覧ポップアップから直接指定して開き直す #1392）。
-    /// 範囲外なら `None`。
+    /// Takes out the record at position `index` (reopening by specifying it directly from the tab
+    /// list popup, #1392). `None` if out of range.
     pub fn remove(&mut self, index: usize) -> Option<ClosedTab> {
         if index < self.entries.len() {
             Some(self.entries.remove(index))
@@ -92,9 +101,10 @@ impl ClosedTabHistory {
         }
     }
 
-    /// 全記録の `path` と `history` の各要素に `f` を当て、`Some` を返したものを置き換える
-    /// （#2886）。`history_index` は変えない。接続のユーザーを付け替えたとき、閉じたタブの
-    /// 復元先が旧ユーザーのまま残らないようにする。
+    /// Applies `f` to each element of the `path` and `history` of all records and replaces those
+    /// for which it returned `Some` (#2886). `history_index` is not changed. When the user of a
+    /// connection is switched, this keeps the restore destination of a closed tab from remaining
+    /// with the old user.
     pub fn rewrite_paths(&mut self, mut f: impl FnMut(&VirtualPath) -> Option<VirtualPath>) {
         for entry in &mut self.entries {
             if let Some(new) = f(&entry.path) {
@@ -108,12 +118,12 @@ impl ClosedTabHistory {
         }
     }
 
-    /// 記録の件数。
+    /// The number of records.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// 記録が 1 件も無いか。
+    /// Whether there is not a single record.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -124,7 +134,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// テスト用の最小限の記録。`tab_index` だけを目印にして識別する。
+    /// A minimal record for tests. It is identified by `tab_index` alone as the marker.
     fn dummy(tab_index: usize) -> ClosedTab {
         ClosedTab {
             pane_id: PaneId(0),
@@ -137,7 +147,7 @@ mod tests {
         }
     }
 
-    /// 上限を超えて積んだら、最古の記録から落ちる。
+    /// If more than the limit is pushed, the oldest records drop first.
     #[test]
     fn the_history_keeps_only_the_newest_entries() {
         let mut history = ClosedTabHistory::default();
@@ -152,11 +162,11 @@ mod tests {
         }
         assert!(
             !popped.contains(&0),
-            "最初に push した記録（tab_index=0）は上限超過で落ちているべき"
+            "the record pushed first (tab_index=0) should have dropped over the limit"
         );
     }
 
-    /// 直近に閉じたものから復元される（LIFO）。
+    /// Restored starting from the most recently closed (LIFO).
     #[test]
     fn pop_returns_the_most_recently_closed_first() {
         let mut history = ClosedTabHistory::default();
@@ -170,8 +180,9 @@ mod tests {
         assert!(history.pop().is_none());
     }
 
-    /// `remove` は指定した index の記録だけを取り出し、隣の記録は残る（タブ一覧ポップアップ
-    /// #1392）。`iter_recent_first` の順序（新しい順＝末尾の entries index から）もここで固定する。
+    /// `remove` takes out only the record at the specified index, and the neighboring records
+    /// remain (the tab list popup, #1392). The order of `iter_recent_first` (newest first = from
+    /// the last entries index) is also pinned here.
     #[test]
     fn remove_takes_exactly_that_entry() {
         let mut history = ClosedTabHistory::default();
@@ -186,13 +197,16 @@ mod tests {
         assert_eq!(
             recent_first,
             vec![3, 2, 1],
-            "新しい順（末尾から）で並ぶべき"
+            "they should be in newest-first order (from the end)"
         );
 
-        // entries は push 順 [dummy(1), dummy(2), dummy(3)] なので index 1 は dummy(2)。
-        let removed = history.remove(1).expect("index 1 は存在するべき");
-        assert_eq!(removed.tab_index, 2, "指定した index の記録が返るべき");
-        assert_eq!(history.len(), 2, "取り出した 1 件だけ減るべき");
+        // entries are in push order [dummy(1), dummy(2), dummy(3)], so index 1 is dummy(2).
+        let removed = history.remove(1).expect("index 1 should exist");
+        assert_eq!(
+            removed.tab_index, 2,
+            "the record at the specified index should be returned"
+        );
+        assert_eq!(history.len(), 2, "only the one taken out should decrease");
 
         let remaining: Vec<usize> = history
             .iter_recent_first()
@@ -201,16 +215,17 @@ mod tests {
         assert_eq!(
             remaining,
             vec![3, 1],
-            "隣の記録（dummy(1) と dummy(3)）は残るべき"
+            "the neighboring records (dummy(1) and dummy(3)) should remain"
         );
 
         assert!(
             history.remove(5).is_none(),
-            "範囲外の index は None を返すべき"
+            "an out-of-range index should return None"
         );
     }
 
-    /// `path` と `history` の全要素が書き換わり、`history_index` は動かない（#2886）。
+    /// All elements of `path` and `history` are rewritten, and `history_index` does not move
+    /// (#2886).
     #[test]
     fn rewrite_paths_rewrites_path_and_history_of_every_record() {
         let old = |n: &str| VirtualPath::from_string(&format!("sftp://alice@nas.local/{n}"));

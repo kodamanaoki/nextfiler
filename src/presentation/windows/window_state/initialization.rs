@@ -19,12 +19,13 @@ use crate::presentation::theme::Theme;
 use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 
-/// アイテム状態オーバーレイ（#479）の提供元を組む。**登録順が優先順**で、同じ隅を要求した
-/// ときは先に登録した方が勝つ。
+/// Builds the providers of the item state overlay (#479). **The registration order is the
+/// priority order**, and when two request the same corner, the one registered first wins.
 ///
-/// 設定でバッジを切っているときも登録自体は行う（走査を起こすかどうかは
-/// `OverlayBadgeState::is_active` が握る）。起動後に設定を有効へ変えたときに、登録が無いせいで
-/// 再起動まで出ない、という形にしないため。
+/// The registration itself is done even when badges are turned off in the settings (whether to
+/// trigger a scan is held by `OverlayBadgeState::is_active`). This is so that, when the setting
+/// is enabled after startup, it does not end up not appearing until a restart because there was
+/// no registration.
 fn build_overlay_providers() -> crate::application::overlay_provider::OverlayProviderRegistry {
     let mut registry = crate::application::overlay_provider::OverlayProviderRegistry::new();
     registry.register(Arc::new(
@@ -54,9 +55,10 @@ impl Drop for UIState {
 }
 
 impl WindowState {
-    /// 単一窓の互換コンストラクタ。共有サービス群（[`SharedServices`]）をこの場で 1 つ組んで
-    /// [`WindowState::with_shared`] へ渡す。**製品は使わない**（`main` が組んだ共有群を全窓で
-    /// 使う）——残してあるのはテストが 1 窓ぶんの状態を組む口として。
+    /// The compatibility constructor for a single window. Builds one set of shared services
+    /// ([`SharedServices`]) on the spot and hands it to [`WindowState::with_shared`]. **The
+    /// product does not use it** (the shared set that `main` built is used by all windows) — it
+    /// is kept as an entry for tests to build the state of one window.
     ///
     /// [`SharedServices`]: crate::presentation::windows::shared_services::SharedServices
     #[allow(clippy::too_many_arguments)]
@@ -114,7 +116,7 @@ impl WindowState {
                 google_drive: google_drive_fs,
                 dropbox: dropbox_fs,
                 box_storage: box_fs,
-                // 互換コンストラクタ（テスト専用）は pCloud の復元済み FS を受け取らない。
+                // The compatibility constructor (test-only) does not receive a restored pCloud FS.
                 ..CloudSeeds::default()
             },
         ));
@@ -128,18 +130,20 @@ impl WindowState {
             shortcut_resolved: shortcut_resolved_notifier,
             duplicate_name_resolved: duplicate_name_resolved_notifier,
             folder_size: folder_size_notifier,
-            // 互換コンストラクタはテスト専用で、完了通知を窓へ運ぶ必要が無い。
+            // The compatibility constructor is test-only and has no need to carry completion
+            // notifications to a window.
             metadata_scan: Arc::new(crate::application::job_manager::NoopMetadataScanNotifier),
             info_metadata: Arc::new(crate::application::job_manager::NoopInfoMetadataNotifier),
         };
         Self::with_shared(config, shared, notifiers, WindowOpen::Startup)
     }
 
-    /// 窓 1 枚ぶんの状態を、プロセス共有のサービス群から組む（#798）。
+    /// Builds the state of one window from the process-shared set of services (#798).
     ///
-    /// ここで**新しく作る**のは窓の物だけ（ペイン・ツリー・レイアウト・テーマ・監視・Undo …）。
-    /// クラウド FS 保管庫・タグ・接続保管庫は `shared` から `Arc` を複製するだけで、2 枚目の
-    /// 窓を建てても `tags.toml` を読み直したり SFTP へ繋ぎ直したりしない。
+    /// What is **newly created** here is only the window's own (panes, tree, layout, theme,
+    /// watching, Undo …). The cloud FS vault, the tags and the connection vault only have their
+    /// `Arc` cloned from `shared`, so building a second window neither re-reads `tags.toml` nor
+    /// reconnects to SFTP.
     pub fn with_shared(
         config: &AppConfig,
         shared: Arc<crate::presentation::windows::shared_services::SharedServices>,
@@ -159,18 +163,20 @@ impl WindowState {
         let wpd_devices = shared.wpd_devices.clone();
         let factory = shared.archive_factory.clone_box();
         let providers = shared.archive_providers.clone();
-        // 「タグ」セクションと同じ付与表を見る表示側（`TagState`）。別の実体を持たせると、
-        // 付け外しが集約ビューへ反映されないまま行のバッジだけが変わる。
+        // The display side (`TagState`) that looks at the same assignment table as the "Tag"
+        // section. If it were given a separate real entity, attaching and detaching would change
+        // only the badges of the rows without being reflected in the aggregated view.
         let tag_state = crate::presentation::itemviews::tag_badges::TagState::new(
             cloud_fs
                 .tag_manager()
                 .expect("SharedServices always seeds the tag manager"),
         );
 
-        // 起動時に各ペインが開く場所は `startup_tabs` が config だけから決める（#1472）。
-        // 「前回のセッションを復元 / 固定フォルダー / ホーム」の分岐と、復元パスの足切りに
-        // `Path::exists()` を使わない理由（#1198。前回終了時がネットワークドライブだと
-        // `CreateFileW` が数十秒返らず、ウィンドウが出るまで固まる）はそちらに書いてある。
+        // The place each pane opens at startup is decided by `startup_tabs` from the config alone
+        // (#1472). The branches of "restore the previous session / a fixed folder / Home", and the
+        // reason `Path::exists()` is not used for the cut-off of the restored path (#1198; if the
+        // last exit was on a network drive, `CreateFileW` does not return for tens of seconds and
+        // the app hangs until the window appears), are written there.
         let make_pane = |start: &StartupTabs| {
             let mut p = Pane::new(
                 start.tabs[0].path.clone(),
@@ -196,12 +202,14 @@ impl WindowState {
                     t.attrs = tab.attrs;
                 }
             }
-            // 帯（タブバー）はこの時点でまだ無い。ロック（#1395）は帯を付けたときの
-            // `Pane::sync_tabs` が属性ごと押し込む（`main_window_initializer`）。
-            // `startup_tabs` が範囲内へ丸め済み（タブ数はここで変わらない）。
-            // **`set_active_tab_index` ではなく復元用を使う**（#1992）。`Pane::new` が
-            // 先頭タブを履歴に積むが、ここでは先頭タブは画面に出ないまま差し替わるので、
-            // 残すと「直前にアクティブだったタブ」が未表示のタブを指す。
+            // The band (tab bar) does not exist yet at this point. The lock (#1395) is pushed in,
+            // attributes included, by `Pane::sync_tabs` when the band is attached
+            // (`main_window_initializer`). `startup_tabs` has already rounded into range (the
+            // number of tabs does not change here). **Use the restore one, not
+            // `set_active_tab_index`** (#1992). `Pane::new` pushes the first tab onto the
+            // history, but here the first tab is replaced without ever appearing on screen, so
+            // if it were left, "the previously active tab" would point to a tab that was never
+            // displayed.
             p.restore_active_tab_index(start.active_index);
             p
         };
@@ -215,11 +223,12 @@ impl WindowState {
                 )
             });
             let pane = make_pane(&start);
-            // 固定フォルダーは利用者の自由入力なので、書庫を「その場所」として解釈し直す
-            // （#1212 のアドレスバーと同じ規則）。**実体として書庫か**を答えられるのは
-            // ルーターだけで、ルーターはペインを組んで初めて手に入る——だから生のパスで
-            // 一度組み、綴りが変わったときだけ組み直す。ここを飛ばすと `C:\a.zip` を指定した
-            // 起動が「ファイルをディレクトリとして列挙」で必ず失敗する。
+            // A fixed folder is free input by the user, so an archive is reinterpreted as "that
+            // place" (the same rule as the address bar of #1212). Only the router can answer
+            // **whether it is an archive as a real entity**, and the router is available only
+            // after the pane is built — so build once with the raw path, and rebuild only when
+            // the spelling changes. If this is skipped, a startup that specified `C:\a.zip`
+            // always fails with "listing a file as a directory".
             if !matches!(config.startup_location(), StartupLocation::Folder(_)) {
                 return pane;
             }
@@ -233,15 +242,17 @@ impl WindowState {
             make_pane(&StartupTabs::single(resolved))
         };
 
-        // 左ペインだけは開く場所が先に決まっていることがある（#798: 「新しいウィンドウ」と
-        // `--new-window <path>`）。そのときは config の起動時の判断を通さない——復元モードで
-        // 前回セッションのタブ列が新しい窓へ複製される。右ペインは常に config の判断で組む。
+        // Only for the left pane, the place to open may be decided beforehand (#798: "New Window"
+        // and `--new-window <path>`). In that case the config's startup decision is not consulted
+        // — in restore mode the tab list of the previous session would be duplicated into the new
+        // window. The right pane is always built by the config's decision.
         let left = match &open {
             WindowOpen::Startup => build_pane(PaneSide::Left),
             WindowOpen::Tabs(tabs) => {
-                // 固定フォルダーと同じく、書庫を「その場所」として解釈し直す（argv の
-                // `--new-window C:\a.zip` は生の物理パスで届く）。判定にはルーターが要るので
-                // 一度組んでから、綴りが変わったときだけ組み直す（`build_pane` と同じ形）。
+                // As with a fixed folder, an archive is reinterpreted as "that place" (argv's
+                // `--new-window C:\a.zip` arrives as a raw physical path). The decision needs the
+                // router, so build once and rebuild only when the spelling changes (the same form
+                // as `build_pane`).
                 let pane = make_pane(tabs);
                 let resolved: Vec<_> = tabs
                     .tabs
@@ -272,9 +283,10 @@ impl WindowState {
             pane_manager.panes.push(build_pane(PaneSide::Right));
         }
 
-        // 分割比はいずれも**ドラッグと同じ範囲へ丸めてから**載せる（#1420）。既定値は
-        // `LayoutState::default()` から取り、ここへ数値を書かない（起動時とテストで別の値に
-        // なる事故を避ける。#1420 以前はツリー幅がまさにその状態だった）。
+        // Every split ratio is loaded **after being rounded into the same range as dragging**
+        // (#1420). The default values are taken from `LayoutState::default()`, and no numbers are
+        // written here (to avoid the accident of startup and tests having different values; the
+        // tree width was in exactly that state before #1420).
         let layout_defaults = LayoutState::default();
         let layout_state = LayoutState {
             pane_splitter_pos: sanitize_splitter_pos(
@@ -290,13 +302,15 @@ impl WindowState {
                 layout::TREE_SPLITTER_MAX,
             ),
             show_tree_view: config.window.show_tree_view,
-            // ツールバー / ステータスバーの表示状態（#1505）。
+            // The visibility of the toolbar / status bar (#1505).
             show_toolbar: config.window.show_toolbar,
             show_folder_bar: config.window.show_folder_bar,
             show_status_bar: config.window.show_status_bar,
-            // プレビューペイン（#796）の表示状態/幅を config から復元する。幅が未設定なら既定を使う。
+            // Restore the visibility/width of the preview pane (#796) from the config. If the
+            // width is unset, the default is used.
             preview_visible: config.window.preview_visible,
-            // フローティングプレビュー（#1443）。矩形は x/y/width/height から RECT へ戻す。
+            // The floating preview (#1443). The rectangle is turned back into a RECT from
+            // x/y/width/height.
             preview_floating: config.window.preview_floating,
             preview_window_topmost: config.window.preview_window_topmost,
             preview_window_bounds: config.window.preview_window_bounds.map(|b| {
@@ -312,7 +326,8 @@ impl WindowState {
                 .preview_width
                 .unwrap_or(layout_defaults.preview_width_px),
             side_pane_tab: config.window.side_pane_tab,
-            // 自動読み込みの除外（#1471）。設定変更時は `PreviewController::apply_config` が組み直す。
+            // The exclusion of automatic loading (#1471). When the settings change,
+            // `PreviewController::apply_config` rebuilds it.
             preview_exclusion: crate::application::preview_exclusion::PreviewExclusion::from_config(
                 config,
             ),
@@ -324,12 +339,13 @@ impl WindowState {
 
         let tree_view_state = TreeViewState::new(fs.clone());
         let mut ui_components = UIComponents {
-            // 「上へ」でまずフィルターを解除するか（#1442）。設定変更時は `on_settings_changed`
-            // が同じ値を写し直す。
+            // Whether "Go Up" first clears the filter (#1442). When the settings change,
+            // `on_settings_changed` copies the same value again.
             filter_clear_on_go_up: config.filter_clear_on_go_up(),
             ..Default::default()
         };
-        // カーソル移動の 3 トグル（#1482）。`on_settings_changed` も同じ関数で写し直す。
+        // The 3 toggles of cursor movement (#1482). `on_settings_changed` also copies them again
+        // with the same function.
         ui_components.apply_cursor_navigation(config);
         let mut search_state = SearchState::default();
         search_state.set_match_mode(
@@ -338,8 +354,9 @@ impl WindowState {
             ),
         );
 
-        // migemo 辞書（#864）。読み込みは背景スレッドなのでここでは戻りを待たない。
-        // 読み終わるまでインクリメンタルサーチは従来の ASCII 前方一致で動く。
+        // The migemo dictionary (#864). The load runs on a background thread, so the return is not
+        // awaited here. Until it finishes loading, incremental search works with the conventional
+        // ASCII prefix match.
         let migemo = super::migemo_state::MigemoState::default();
         let migemo_config = config.migemo.clone().unwrap_or_default();
         migemo.apply_config(
@@ -347,14 +364,16 @@ impl WindowState {
             migemo_config.dict_path.as_ref().map(std::path::Path::new),
         );
 
-        // ネットワーク到達性プローブの予算（#1376）。列挙の前に読まれるので起動時に張る。
+        // The budget of the network reachability probe (#1376). It is read before a listing, so it
+        // is set at startup.
         crate::infrastructure::network_reachability::set_timeout_ms(
             config.network_reachability_timeout_ms(),
         );
 
-        // アイコン取得のチューニング（#1374）。UI スレッド側（`ui.icons`）と背景の解決器
-        // （`role_resolver` / `thumbnail_resolver`）へ同じ値を配る。複製はタイムアウト由来の
-        // 簡易化を共有するので、どちらが先に遅い共有を踏んでも他方が即座に従う。
+        // The tuning of icon retrieval (#1374). The same value is handed to the UI thread side
+        // (`ui.icons`) and the background resolvers (`role_resolver` / `thumbnail_resolver`). The
+        // clones share the simplification caused by timeouts, so whichever hits a slow share
+        // first, the other follows immediately.
         let icon_tuning = crate::application::icon_tuning::IconTuning::from_config(
             config,
             Arc::new(crate::infrastructure::network_path::Win32NetworkPathProbe),
@@ -417,15 +436,19 @@ impl WindowState {
             ],
             dir_watchers: Vec::new(),
             search_watchers: Vec::new(),
-            // 自動更新のチューニング（#1375）。設定変更時は `on_settings_changed` が
-            // `apply_config` で取り込み直し、変わっていれば監視を張り直す。
+            // The tuning of automatic updates (#1375). When the settings change,
+            // `on_settings_changed` takes it in again with `apply_config`, and re-attaches the
+            // watching if it changed.
             watch: super::watch_state::WatchState::new(config),
             nav_sync: None,
-            // 常時非表示パターン（#1457）。設定変更時は `on_settings_changed` が
-            // `apply_config` で取り込み直し、変わっていれば全ペイン再列挙＋ツリー取り直し。
+            // The always-hidden patterns (#1457). When the settings change, `on_settings_changed`
+            // takes them in again with `apply_config`, and if they changed, all panes are
+            // re-listed and the tree is fetched again.
             global_hide: super::global_hide_state::GlobalHideState::new(config),
-            // 自然順・常時オートフィットの反映済みの値（#2384）。一覧・ツリーのモデルは構築時の
-            // 旗で作られるので、窓を作った時点の旗を起点にする。設定 OK はこの値との差分で反映する。
+            // The already-applied values of natural order and always auto-fit (#2384). The models
+            // of the file list and the tree are built with the flags at construction time, so the
+            // flags at the moment the window is created are the origin. OK in the settings applies
+            // by the difference from this value.
             applied_view: super::applied_view_settings::AppliedViewSettings::from_current_flags(),
             icons: icon_tuning.clone(),
             tree_watch: Default::default(),
@@ -509,11 +532,13 @@ impl WindowState {
     }
 }
 
-/// `startup_tabs` へ渡す存在確認（#1376）。ネットワークパスは確かめずに「在る」を返す。
+/// The existence check passed to `startup_tabs` (#1376). A network path returns "exists" without
+/// being checked.
 ///
-/// 存在確認は `guarded_start_path` が欠けた固定フォルダーを `C:\` へ倒すためのもので、
-/// 到達不能なサーバーへ触ると窓を作る前のメインスレッドが約 21 秒止まる。ネットワーク上の
-/// 欠落は、HWND 確定後の非同期列挙の失敗処理（通知・祖先フォールバック）に任せる。
+/// The existence check is for `guarded_start_path` to fall back from a missing fixed folder to
+/// `C:\`, and touching an unreachable server stalls the main thread for about 21 seconds before
+/// the window is created. An absence on the network is left to the failure handling of the
+/// asynchronous listing after the HWND is settled (notification, ancestor fallback).
 fn startup_path_probe(
     path: &std::path::Path,
     is_network: bool,
@@ -527,11 +552,12 @@ mod startup_probe_tests {
     use super::startup_path_probe;
     use std::path::Path;
 
-    /// ネットワークパスでは `exists` に触らず true、ローカルでは結果をそのまま返す。
+    /// A network path returns true without touching `exists`, and a local path returns the result
+    /// as it is.
     #[test]
     fn startup_probe_keeps_network_path() {
         assert!(startup_path_probe(Path::new(r"\\srv\share"), true, |_| {
-            panic!("ネットワークパスで存在確認を呼んだ")
+            panic!("the existence check was called for a network path")
         }));
         assert!(startup_path_probe(Path::new(r"C:\x"), false, |_| true));
         assert!(!startup_path_probe(Path::new(r"C:\x"), false, |_| false));

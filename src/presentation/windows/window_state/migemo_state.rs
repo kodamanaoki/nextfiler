@@ -1,41 +1,45 @@
-//! migemo 辞書の保持と読み込み状態（#864）。
+//! The holding and load state of the migemo dictionary (#864).
 //!
-//! 辞書は**ワーカースレッドで読む**。実測で 2.6MB / 89,177 エントリの辞書に 180ms
-//! （debug ビルド）かかり、利用者がネットワークドライブへ置けばさらに伸びる。UI スレッドで
-//! 待つと最初のキー入力が固まる（`Path::exists()` が SMB を 47 秒ブロックした #1198 と同型）。
+//! The dictionary is **read on a worker thread**. In measurement a dictionary of 2.6MB / 89,177
+//! entries took 180ms (debug build), and it grows further if the user puts it on a network drive.
+//! Waiting on the UI thread would freeze the first key input (the same type as #1198, where
+//! `Path::exists()` blocked SMB for 47 seconds).
 //!
-//! 読み込みが終わるまでインクリメンタルサーチは従来の ASCII 前方一致で動き、終わった時点から
-//! migemo が効く。「まだ読み込み中」を待つ画面は出さない——インクリメンタルサーチは
-//! 押した瞬間に反応することが値打ちなので、待たせるくらいなら従来動作で通す。
+//! Until the load finishes, incremental search works with the conventional ASCII prefix match, and
+//! migemo takes effect from the moment it finishes. No screen is shown that waits for "still
+//! loading" — the value of incremental search is that it reacts the instant a key is pressed, so
+//! rather than making the user wait, it goes through with the conventional behavior.
 
 use crate::application::migemo::MigemoDictionary;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-/// 辞書の読み込み状態。設定ダイアログの表示にも使う。
+/// The load state of the dictionary. Also used for the display of the settings dialog.
 #[derive(Debug, Clone)]
 pub enum MigemoStatus {
-    /// 設定で無効、または辞書のパスが未設定。
+    /// Disabled in the settings, or the dictionary path is unset.
     Disabled,
-    /// 読み込み中。
+    /// Loading.
     Loading,
-    /// 使用可能。`usize` は登録された読みの数。
+    /// Usable. The `usize` is the number of registered readings.
     Ready(usize),
-    /// 読み込みに失敗した。文字列は理由（設定ダイアログに出す）。
+    /// The load failed. The string is the reason (shown in the settings dialog).
     Failed(String),
 }
 
-/// 世代付きの辞書スロット。
+/// A dictionary slot with a generation.
 ///
-/// 設定ダイアログでパスを変えると読み込みをやり直す。古い読み込みが後から完了しても
-/// 上書きしないよう、要求ごとに世代を進めて**自分が最新のときだけ**書き込む。
-/// 世代を持たずに「最後に書いた者勝ち」にすると、遅い辞書 → 速い辞書の順に切り替えたとき、
-/// 表示は新しい辞書なのに中身が古い辞書という食い違いが残る。
+/// Changing the path in the settings dialog redoes the load. So that an old load that completes
+/// later does not overwrite, the generation is advanced for every request and a write is made
+/// **only when it is the latest**. Without a generation, with "the last writer wins", switching in
+/// the order slow dictionary → fast dictionary would leave a mismatch where the display is the new
+/// dictionary but the content is the old one.
 #[derive(Debug)]
 struct Slot {
     generation: u64,
-    /// 現在読み込んでいる（読み込もうとしている）辞書のパス。無効・未設定は `None`。
-    /// 設定ダイアログは中身を変えずに OK されることも多いので、同じ辞書の読み直しを避ける。
+    /// The path of the dictionary currently being loaded (about to be loaded). `None` for disabled
+    /// or unset. The settings dialog is often OK'd without changing the content, so this avoids
+    /// re-reading the same dictionary.
     source: Option<PathBuf>,
     status: MigemoStatus,
     dictionary: Option<Arc<MigemoDictionary>>,
@@ -52,28 +56,31 @@ impl Default for Slot {
     }
 }
 
-/// migemo 辞書の保持者。`UIState` が 1 つだけ持つ。
+/// The holder of the migemo dictionary. `UIState` holds exactly one.
 #[derive(Debug, Clone, Default)]
 pub struct MigemoState {
     slot: Arc<RwLock<Slot>>,
-    /// 読み込み完了を知らせる先のメインウィンドウ。`HWND` は `Send` でないので
-    /// `isize` で持ち、投函の直前に組み直す（`main.rs` の IPC / 更新チェックと同じ流儀）。
+    /// The main window to tell when the load completes. `HWND` is not `Send`, so it is held as an
+    /// `isize` and rebuilt right before posting (the same style as the IPC / update check of
+    /// `main.rs`).
     ///
-    /// 起動時の `apply_config` はウィンドウ生成より前に走るため、宛先は後から
-    /// [`set_notify_target`](Self::set_notify_target) で入る。それまでに読み込みが終わった
-    /// 場合は通知が飛ばないが、そのときはまだ誰も検索を始められていない。
+    /// `apply_config` at startup runs before the window is created, so the target is filled in
+    /// later by [`set_notify_target`](Self::set_notify_target). If the load finishes before that,
+    /// no notification is sent, but at that point nobody can have started a search yet.
     notify_target: Arc<RwLock<Option<isize>>>,
 }
 
 impl MigemoState {
-    /// 設定を反映する。
+    /// Applies the settings.
     ///
-    /// 有効かつパスがあれば読み込みを開始し、そうでなければ [`MigemoStatus::Disabled`] にする。
-    /// 起動時と、設定ダイアログで設定を保存したとき（`AppMessage::SettingsChanged`）に呼ぶ。
+    /// If enabled and a path exists, it starts the load; otherwise it makes the status
+    /// [`MigemoStatus::Disabled`]. Called at startup and when the settings are saved in the
+    /// settings dialog (`AppMessage::SettingsChanged`).
     ///
-    /// 同じ辞書を指したまま呼ばれても読み直さない——設定ダイアログは migemo と無関係な変更でも
-    /// OK されるので、そのたびに数 MB を読み直すのは無駄。ただし**前回失敗していれば読み直す**
-    /// （辞書を置き直して OK した利用者が、設定を変えずに再試行できる必要がある）。
+    /// It does not re-read even if called while pointing at the same dictionary — the settings
+    /// dialog is OK'd even for changes unrelated to migemo, so re-reading several MB each time
+    /// would be wasteful. However, **it re-reads if the last attempt failed** (a user who put the
+    /// dictionary back and pressed OK must be able to retry without changing the settings).
     pub fn apply_config(&self, enabled: bool, dict_path: Option<&Path>) {
         let requested = match (enabled, dict_path) {
             (true, Some(path)) if !path.as_os_str().is_empty() => Some(path.to_path_buf()),
@@ -108,22 +115,23 @@ impl MigemoState {
         }
     }
 
-    /// 読み込み完了の通知先を確定させる（`WM_CREATE`）。
+    /// Settles the notification target for the load completion (`WM_CREATE`).
     pub fn set_notify_target(&self, hwnd: windows::Win32::Foundation::HWND) {
         if let Ok(mut target) = self.notify_target.write() {
             *target = Some(hwnd.0 as isize);
         }
     }
 
-    /// 使用可能な辞書。読み込み前・失敗時・無効時は `None`。
+    /// The usable dictionary. `None` before loading, on failure, and when disabled.
     ///
-    /// `Arc` を複製して返すので、呼び出し側は `UIState` の他のフィールドを同時に
-    /// 可変借用できる（検索クエリの更新と辞書引きは同じ `state.ui` の中で起きる）。
+    /// It returns a clone of the `Arc`, so the caller can mutably borrow the other fields of
+    /// `UIState` at the same time (updating the search query and looking up the dictionary happen
+    /// inside the same `state.ui`).
     pub fn dictionary(&self) -> Option<Arc<MigemoDictionary>> {
         self.slot.read().ok()?.dictionary.clone()
     }
 
-    /// 読み込み状態。
+    /// The load state.
     pub fn status(&self) -> MigemoStatus {
         self.slot
             .read()
@@ -131,11 +139,12 @@ impl MigemoState {
             .unwrap_or(MigemoStatus::Disabled)
     }
 
-    /// 辞書ファイルをワーカースレッドで読む。
+    /// Reads the dictionary file on a worker thread.
     ///
-    /// `thread::spawn` は生成に失敗すると panic する。ここは UI スレッド（設定適用）から
-    /// 呼ばれるためプロセスごと落ちてしまうので `Builder` で受ける。スレッドを起こせなければ
-    /// migemo を諦める（インクリメンタルサーチ自体は従来動作で動き続ける）。
+    /// `thread::spawn` panics if creation fails. This is called from the UI thread (applying the
+    /// settings), so the whole process would go down, hence it is received with a `Builder`. If
+    /// the thread cannot be started, migemo is given up (incremental search itself keeps working
+    /// with the conventional behavior).
     fn spawn_load(&self, path: PathBuf, generation: u64) {
         let slot = Arc::clone(&self.slot);
         let notify_target = Arc::clone(&self.notify_target);
@@ -149,7 +158,7 @@ impl MigemoState {
                         return;
                     };
                     if slot.generation != generation {
-                        // 後から新しい読み込みが要求されている。この結果は捨てる。
+                        // A newer load was requested afterwards. This result is discarded.
                         return;
                     }
                     match loaded {
@@ -167,9 +176,10 @@ impl MigemoState {
                     }
                 };
 
-                // 検索中に辞書が届いたら、その場で検索をやり直させる（#864）。読み込みは
-                // 数百 ms かかることがあり、その間に打ち終えた利用者は「打ったのに何も
-                // 起きない」まま待つことになる。**ロックを手放してから**投函する。
+                // If the dictionary arrives during a search, have the search redone on the spot
+                // (#864). The load can take several hundred ms, and a user who finished typing
+                // during that time would be left waiting with "I typed but nothing happens". Post
+                // **after releasing the lock**.
                 if ready
                     && let Ok(target) = notify_target.read()
                     && let Some(hwnd_val) = *target
@@ -193,11 +203,12 @@ impl MigemoState {
         }
     }
 
-    /// 読み込み済みの辞書を直接据える（テスト用）。
+    /// Sets an already-loaded dictionary directly (for tests).
     ///
-    /// 読み込み経路そのものは [`apply_config`](Self::apply_config) のテストが見ている。
-    /// インクリメンタルサーチ側の配線テストは「辞書があるとき何が起きるか」だけを見たいので、
-    /// 一時ファイルとワーカースレッドの待ちを挟まずに据えられる口を用意する。
+    /// The load route itself is covered by the tests of [`apply_config`](Self::apply_config). The
+    /// wiring tests on the incremental search side want to see only "what happens when there is a
+    /// dictionary", so an entry is provided that can set it without going through a temporary
+    /// file and waiting for the worker thread.
     #[cfg(test)]
     pub(crate) fn set_dictionary_for_test(&self, dict: MigemoDictionary) {
         if let Ok(mut slot) = self.slot.write() {
@@ -207,10 +218,11 @@ impl MigemoState {
         }
     }
 
-    /// 読み込み中の状態を作る（テスト用）。
+    /// Creates the loading state (for tests).
     ///
-    /// 実際の [`apply_config`](Self::apply_config) はワーカーを起こしてすぐ決着してしまうため、
-    /// 「読み込み中に打ち始める」経路を再現するには状態だけを置ける口が要る。
+    /// The real [`apply_config`](Self::apply_config) wakes the worker and settles right away, so
+    /// reproducing the route "start typing while loading" needs an entry that can place only the
+    /// state.
     #[cfg(test)]
     pub(crate) fn set_loading_for_test(&self) {
         if let Ok(mut slot) = self.slot.write() {
@@ -220,7 +232,7 @@ impl MigemoState {
         }
     }
 
-    /// 読み込み中の辞書パス（テスト用）。
+    /// The path of the dictionary being loaded (for tests).
     #[cfg(test)]
     fn source(&self) -> Option<PathBuf> {
         self.slot.read().ok()?.source.clone()
@@ -246,8 +258,8 @@ mod tests {
         TempFile::with_contents("migemo-dict.txt", contents)
     }
 
-    /// 読み込みはワーカースレッドなので、固定 sleep ではなく状態そのものを観測点にする
-    /// （#1076 / #1143 の型）。
+    /// The load runs on a worker thread, so the observation point is the state itself rather than
+    /// a fixed sleep (the pattern of #1076 / #1143).
     fn wait_until_settled(state: &MigemoState) -> MigemoStatus {
         for _ in 0..600 {
             match state.status() {
@@ -255,7 +267,7 @@ mod tests {
                 settled => return settled,
             }
         }
-        panic!("読み込みが終わらない");
+        panic!("the load does not finish");
     }
 
     #[test]
@@ -269,7 +281,7 @@ mod tests {
 
         assert!(
             matches!(wait_until_settled(&state), MigemoStatus::Ready(1)),
-            "読みが 1 件の辞書として読み込まれる"
+            "it is loaded as a dictionary with 1 reading"
         );
         assert!(state.dictionary().is_some());
     }
@@ -280,14 +292,14 @@ mod tests {
         let state = MigemoState::default();
         state.apply_config(true, Some(file.path()));
         wait_until_settled(&state);
-        assert!(state.dictionary().is_some(), "前提: 読み込めている");
+        assert!(state.dictionary().is_some(), "premise: it is loaded");
 
         state.apply_config(false, Some(file.path()));
 
         assert!(matches!(state.status(), MigemoStatus::Disabled));
         assert!(
             state.dictionary().is_none(),
-            "無効化したら辞書を手放す（有効に見えないのに引き続き当たる状態を作らない）"
+            "disabling releases the dictionary (it must not keep hitting while looking disabled)"
         );
     }
 
@@ -312,36 +324,38 @@ mod tests {
 
         assert!(
             matches!(wait_until_settled(&state), MigemoStatus::Failed(_)),
-            "読めない辞書は失敗として残す（黙って無効にすると原因が分からない）"
+            "an unreadable dictionary stays a failure (silently disabling it would hide the cause)"
         );
         assert!(state.dictionary().is_none());
     }
 
     #[test]
     fn unchanged_path_is_not_reloaded() {
-        // 設定ダイアログは migemo と無関係な変更でも OK される。同じ辞書のまま呼ばれても
-        // 読み直さない（読み直すと `Loading` に戻り、その間 migemo が効かなくなる）。
+        // The settings dialog is OK'd even for changes unrelated to migemo. It does not re-read
+        // even if called with the same dictionary (re-reading would go back to `Loading`, and
+        // migemo would not work in the meantime).
         let file = write_dict("けっさん\t決算\n");
         let state = MigemoState::default();
         state.apply_config(true, Some(file.path()));
         wait_until_settled(&state);
-        let dict = state.dictionary().expect("前提: 読み込めている");
+        let dict = state.dictionary().expect("premise: it is loaded");
 
         state.apply_config(true, Some(file.path()));
 
         assert!(
             matches!(state.status(), MigemoStatus::Ready(_)),
-            "`Loading` へ戻していない"
+            "it did not go back to `Loading`"
         );
         assert!(
             Arc::ptr_eq(&dict, &state.dictionary().unwrap()),
-            "同じ辞書の実体を使い続けている（読み直していない）"
+            "it keeps using the same dictionary entity (it did not re-read)"
         );
     }
 
     #[test]
     fn failed_load_is_retried_on_the_same_path() {
-        // 辞書を置き直して設定ダイアログで OK した利用者が、パスを変えずに再試行できること。
+        // A user who put the dictionary back and pressed OK in the settings dialog must be able
+        // to retry without changing the path.
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("migemo-dict");
 
@@ -349,7 +363,7 @@ mod tests {
         state.apply_config(true, Some(&path));
         assert!(
             matches!(wait_until_settled(&state), MigemoStatus::Failed(_)),
-            "前提: まだ辞書が無いので失敗している"
+            "premise: it failed because there is no dictionary yet"
         );
 
         std::fs::write(&path, "けっさん\t決算\n").expect("write");
@@ -357,7 +371,7 @@ mod tests {
 
         assert!(
             matches!(wait_until_settled(&state), MigemoStatus::Ready(1)),
-            "同じパスでも失敗後なら読み直す"
+            "even with the same path, it re-reads after a failure"
         );
     }
 
@@ -369,18 +383,19 @@ mod tests {
         wait_until_settled(&state);
 
         state.apply_config(false, Some(file.path()));
-        assert_eq!(state.source(), None, "無効化で読み込み元を手放す");
+        assert_eq!(state.source(), None, "disabling releases the load source");
 
         state.apply_config(true, Some(file.path()));
         assert!(
             matches!(wait_until_settled(&state), MigemoStatus::Ready(1)),
-            "再度有効にしたら読み直す"
+            "enabling it again re-reads"
         );
     }
 
     #[test]
     fn newer_request_wins_over_older_one() {
-        // 古い読み込みが後から完了しても、新しい要求の結果を上書きしない。
+        // Even if an old load completes later, it does not overwrite the result of the newer
+        // request.
         let old = write_dict("あ\t亜\nい\t以\n");
         let new = write_dict("けっさん\t決算\n");
 
@@ -391,7 +406,7 @@ mod tests {
         let settled = wait_until_settled(&state);
         assert!(
             matches!(settled, MigemoStatus::Ready(1)),
-            "後から要求した 1 件の辞書が残る: {settled:?}"
+            "the dictionary with 1 reading, requested later, remains: {settled:?}"
         );
     }
 }

@@ -1,13 +1,15 @@
-//! 保存したタブセット（#1396）だけを出すポップアップ。
+//! A popup that shows only the saved tab sets (#1396).
 //!
-//! `tab_sets.toml` に登録した名前付きのタブ構成を、名前の一覧から選んでその場で開く／削除する
-//! ([`saved_filter_menu`](super::saved_filter_menu) と同型のポップアップ)。登録はタブの右クリック
-//! メニュー・コマンドパレットの `tab-set-save` から行う。
+//! Pick a named tab layout registered in `tab_sets.toml` from the list of names and open or
+//! delete it on the spot (a popup of the same type as
+//! [`saved_filter_menu`](super::saved_filter_menu)). Registration is done from the tab's
+//! right-click menu and from `tab-set-save` of the command palette.
 //!
-//! # 借用の区間割り（#1725）
+//! # The division of borrow sections (#1725)
 //!
-//! [`saved_filter_menu`](super::saved_filter_menu) と同じ 3 段——開く前に `repo.load()` で
-//! 読んだ一覧を値で運び（`PopupRequest::with_data`）、選択の解決は閉じた直後のその場で終わらせる。
+//! The same 3 stages as [`saved_filter_menu`](super::saved_filter_menu) — carry the list read
+//! with `repo.load()` before opening by value (`PopupRequest::with_data`), and finish resolving
+//! the selection on the spot right after closing.
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
@@ -18,27 +20,27 @@ use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle, 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use windows::Win32::Foundation::HWND;
 
-/// 呼び出し元ごとの用途。選んだ後にどう使うかだけが違う。
+/// The purpose per caller. Only what is done after choosing differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabSetPurpose {
-    /// 選んだタブセットで**置き換える**（`tab-set-open`）。
+    /// **Replace** with the chosen tab set (`tab-set-open`).
     Open,
-    /// 選んだタブセットを**追記する**（`tab-set-append`）。
+    /// **Append** the chosen tab set (`tab-set-append`).
     Append,
-    /// 選んだタブセットを削除する（`tab-set-delete`）。
+    /// Delete the chosen tab set (`tab-set-delete`).
     Delete,
 }
 
-/// ラベルに載せる 1 件ぶんの最大文字数（数えるのは文字、バイトで切らない。
-/// `saved_filter_menu` と同じ値）。
+/// The maximum number of characters for one entry in the label (counted in characters, not cut at
+/// bytes. The same value as `saved_filter_menu`).
 const MAX_LABEL_CHARS: usize = 64;
 
-/// タブセットのポップアップを開く（#1396）。
+/// Opens the tab set popup (#1396).
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call this from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a
+/// valid `WindowState` (or null).
 pub unsafe fn open(window: HWND, purpose: TabSetPurpose) {
     unsafe {
         popup_host::with_state(
@@ -47,7 +49,7 @@ pub unsafe fn open(window: HWND, purpose: TabSetPurpose) {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let sets = loaded_sets(state);
                 let Some(builder) = build_menu(state, &sets) else {
-                    log::warn!("タブセットのポップアップを作れなかった");
+                    log::warn!("could not build the tab set popup");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor).with_data(sets))
@@ -62,8 +64,9 @@ pub unsafe fn open(window: HWND, purpose: TabSetPurpose) {
                             TabSetController::apply(state, window, set, TabSetMode::Append);
                         }
                         TabSetPurpose::Delete => {
-                            // 削除の確認は投函する（#1940）——ここは `&mut WindowState` を
-                            // 握っている最中で、確認ダイアログのモーダルループはその借用と重なる。
+                            // The delete confirmation is posted (#1940) — this is in the middle
+                            // of holding `&mut WindowState`, and the modal loop of the
+                            // confirmation dialog would overlap with that borrow.
                             use crate::presentation::windows::main_window::app_message::{
                                 AppMessage, ModalDialogKind, post_app_message,
                             };
@@ -82,7 +85,7 @@ pub unsafe fn open(window: HWND, purpose: TabSetPurpose) {
     }
 }
 
-/// 保存済みタブセットの一覧を読む。リポジトリが無ければ空。
+/// Reads the list of saved tab sets. Empty if there is no repository.
 fn loaded_sets(state: &WindowState) -> Vec<TabSet> {
     state
         .services
@@ -92,13 +95,15 @@ fn loaded_sets(state: &WindowState) -> Vec<TabSet> {
         .unwrap_or_default()
 }
 
-/// 選ばれた id に対応するタブセット。**index は開いたときの一覧の中だけで意味を持つ。**
+/// The tab set corresponding to the chosen id. **The index has meaning only within the list at the
+/// time it was opened.**
 fn chosen(sets: &[TabSet], cmd: usize) -> Option<&TabSet> {
     let index = menu::tab_set_cmd_index(cmd)?;
     sets.get(index)
 }
 
-/// 候補をポップアップへ積む。0 件なら無効な 1 行を出す（選べる項目が無いことを知らせる）。
+/// Adds the candidates to the popup. With 0 entries it shows one disabled row (to tell that there
+/// is nothing to choose).
 fn build_menu(state: &WindowState, sets: &[TabSet]) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
@@ -107,7 +112,8 @@ fn build_menu(state: &WindowState, sets: &[TabSet]) -> Option<MenuBuilder> {
         .with_style(MenuPopupStyle::from_theme(theme));
 
     if sets.is_empty() {
-        // 無効項目の id は「何も選ばれなかった」と同じ 0 にする（`saved_filter_menu` と同型）。
+        // The id of the disabled item is 0, the same as "nothing was chosen" (the same type as
+        // `saved_filter_menu`).
         builder = builder.add_disabled_item(0, &crate::fl!("tab-set-menu-empty"));
         return Some(builder);
     }
@@ -124,7 +130,8 @@ fn build_menu(state: &WindowState, sets: &[TabSet]) -> Option<MenuBuilder> {
     Some(builder)
 }
 
-/// 候補から (コマンド id, ラベル) の並びと、**帯に載りきらず落とした件数**を作る。
+/// Builds from the candidates the sequence of (command id, label) and **the number dropped because
+/// they did not fit in the band**.
 fn menu_items(sets: &[TabSet]) -> (Vec<(usize, String)>, usize) {
     let shown = sets.len().min(menu::TAB_SET_CMD_CAPACITY);
     let items = sets[..shown]
@@ -140,7 +147,8 @@ fn menu_items(sets: &[TabSet]) -> (Vec<(usize, String)>, usize) {
     (items, sets.len() - shown)
 }
 
-/// 1 件ぶんのラベル（タブセットの名前）を、載る長さへ詰める（[`MAX_LABEL_CHARS`]）。
+/// Shortens the label of one entry (the name of the tab set) to a length that fits
+/// ([`MAX_LABEL_CHARS`]).
 fn display_label(set: &TabSet) -> String {
     let chars: Vec<char> = set.name.chars().collect();
     if chars.len() <= MAX_LABEL_CHARS {
@@ -163,7 +171,7 @@ mod tests {
         }
     }
 
-    /// 0 件は build_menu が無効な 1 行だけを積む（呼べないことを示す）。
+    /// With 0 entries, build_menu adds only one disabled row (showing that nothing can be called).
     #[test]
     fn zero_sets_yield_no_selectable_ids() {
         let (items, dropped) = menu_items(&[]);
@@ -171,7 +179,8 @@ mod tests {
         assert_eq!(dropped, 0);
     }
 
-    /// N 件は帯の先頭から連番で、選んだ id は往復する。
+    /// N entries are numbered consecutively from the start of the band, and the chosen id
+    /// round-trips.
     #[test]
     fn sets_round_trip_from_the_start_of_the_band() {
         let list = vec![set("作業用"), set("調査")];
@@ -192,13 +201,14 @@ mod tests {
             chosen(&list, menu::TAB_SET_CMD_BASE + 1).map(|s| s.name.as_str()),
             Some("調査")
         );
-        // 帯の中だが登録が無い位置、帯の外。
+        // A position inside the band with no registration, and positions outside the band.
         assert!(chosen(&list, menu::TAB_SET_CMD_BASE + 2).is_none());
         assert!(chosen(&list, 0).is_none());
         assert!(chosen(&list, menu::SAVED_FILTER_CMD_FIRST).is_none());
     }
 
-    /// 帯に載りきらない分は落とし、落とした件数を返す（黙って切らない）。
+    /// The entries that do not fit in the band are dropped, and the dropped count is returned (they
+    /// are not silently cut).
     #[test]
     fn sets_beyond_the_band_are_reported_as_dropped() {
         let many: Vec<TabSet> = (0..menu::TAB_SET_CMD_CAPACITY + 3)
@@ -207,10 +217,10 @@ mod tests {
         let (items, dropped) = menu_items(&many);
         assert_eq!(items.len(), menu::TAB_SET_CMD_CAPACITY);
         assert_eq!(dropped, 3);
-        assert_eq!(items.last().expect("末尾").0, menu::TAB_SET_CMD_LAST);
+        assert_eq!(items.last().expect("last").0, menu::TAB_SET_CMD_LAST);
     }
 
-    /// 長い名前は末尾を省略する（文字単位）。
+    /// A long name is truncated at the end (in units of characters).
     #[test]
     fn a_long_label_is_truncated_at_a_character_boundary() {
         let long = set(&"名".repeat(80));

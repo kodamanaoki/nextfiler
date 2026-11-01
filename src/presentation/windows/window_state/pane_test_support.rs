@@ -1,8 +1,9 @@
-//! ペイン系コントローラー（#889 分割）のテスト共有ヘルパ。
+//! Shared test helpers for the pane controllers (the #889 split).
 //!
-//! 分割前は `pane_controller.rs` の `mod tests` に同居していた `create_test_state` 等を、
-//! 各コントローラーのテストから使えるよう集約する。個々のコントローラーファイルは自分の関心軸の
-//! テストだけを持ち、状態生成やモック差し込みの共通部はここへ寄せる。
+//! `create_test_state` and the like used to live together in the `mod tests` of
+//! `pane_controller.rs` before the split; they are gathered here so that the tests of every
+//! controller can use them. Each controller file keeps only the tests of its own concern, and the
+//! common parts — state creation and mock insertion — are moved here.
 
 #![allow(dead_code)]
 
@@ -29,14 +30,15 @@ use crate::tests::mocks::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// 指定した `MockFileSystem` を Pane / WindowServices の両方に据えたテスト用 `WindowState` を作る。
+/// Creates a test `WindowState` with the given `MockFileSystem` set up in both the Pane and the
+/// WindowServices.
 pub(crate) fn create_test_state_with_fs(fs: Arc<MockFileSystem>) -> WindowState {
     create_test_state_observing_dialogs(fs).0
 }
 
-/// [`create_test_state_with_fs`] と同じ状態を作り、据えた `MockDialogService` も返す。
-/// エラー通知（`ErrorPresenter::notify_parts` は `toast_manager` 未設定ならダイアログへ落ちる）を
-/// 観測したいテスト用。
+/// Creates the same state as [`create_test_state_with_fs`] and also returns the
+/// `MockDialogService` that was set up. For tests that want to observe error notifications
+/// (`ErrorPresenter::notify_parts` falls back to a dialog when `toast_manager` is not set).
 pub(crate) fn create_test_state_observing_dialogs(
     fs: Arc<MockFileSystem>,
 ) -> (WindowState, Arc<MockDialogService>) {
@@ -212,8 +214,8 @@ pub(crate) fn create_test_state_observing_dialogs(
             sync_status_resolver: Arc::new(crate::infrastructure::sync_status::SyncStatusResolver),
             zone_id_resolver: Arc::new(crate::infrastructure::zone_identifier::ZoneIdResolver),
             metadata_resolver: Arc::new(crate::infrastructure::item_metadata::MetadataResolver),
-            // テストのペインでは状態オーバーレイのプロバイダーを登録しない。登録すると
-            // 一覧を組むテストがそのたびに外部プロセスを起こす。
+            // The state overlay providers are not registered for the test panes. If they were,
+            // every test that builds a file list would start an external process.
             overlay_providers: Arc::new(
                 crate::application::overlay_provider::OverlayProviderRegistry::new(),
             ),
@@ -233,11 +235,13 @@ pub(crate) fn create_test_state_observing_dialogs(
     (state, dialog_service)
 }
 
-/// `state` へ 2 つ目のペインを追加する（アクティブは `C:\`、FS は 1 つ目と同じもの）。
+/// Adds a second pane to `state` (the active location is `C:\`, and the FS is the same as the
+/// first pane's).
 ///
-/// 「別ペインの操作が投入元ペインの待ちを巻き込まない」ことを検証するテスト用
-/// （#1087 の複製一意名解決 / #1106 のリンク参照先解決）。単一ペインの状態では、ペインを
-/// 見ないキャンセルと見るキャンセルが区別できず、この種のバグが素通りする。
+/// For tests that verify that "an operation of another pane does not drag in the wait of the
+/// pane it was submitted from" (the duplicate unique-name resolution of #1087 / the link target
+/// resolution of #1106). With a single-pane state, a cancel that ignores the pane and one that
+/// looks at the pane cannot be told apart, and this kind of bug slips through.
 pub(crate) fn push_second_pane(state: &mut WindowState) {
     let pane = Pane::new(
         VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -259,12 +263,13 @@ pub(crate) fn push_second_pane(state: &mut WindowState) {
     state.ui.pane_manager.panes.push(pane);
 }
 
-/// 空の `MockFileSystem` を据えたテスト用 `WindowState` を作る（アクティブは `C:\`）。
+/// Creates a test `WindowState` with an empty `MockFileSystem` set up (the active location is
+/// `C:\`).
 pub(crate) fn create_test_state() -> WindowState {
     create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])))
 }
 
-/// 列挙要求のパスを記録するだけの `ListDirectoryNotifier`。
+/// A `ListDirectoryNotifier` that only records the path of a listing request.
 struct CapturingListNotifier {
     tx: std::sync::Mutex<std::sync::mpsc::Sender<VirtualPath>>,
 }
@@ -275,14 +280,16 @@ impl crate::application::job_manager::ListDirectoryNotifier for CapturingListNot
     }
 }
 
-/// 列挙ジョブを実行する `JobManager` を据え、**投入先パスの受信口**を返す（#977 の定型）。
+/// Sets up a `JobManager` that runs listing jobs and returns **the receiver of the submitted
+/// paths** (the standard pattern of #977).
 ///
-/// テスト用 `WindowState` は `job_manager: None` で始まるため、これが無いと
-/// `NavigationController::request_navigation` がジョブ投入前に return してしまい、
-/// 「どこへ遷移しようとしたか」を観測できない（戻り値だけ見て常に緑になる）。
+/// A test `WindowState` starts with `job_manager: None`, so without this
+/// `NavigationController::request_navigation` returns before submitting the job, and
+/// "where it tried to navigate to" cannot be observed (looking only at the return value, the test
+/// is always green).
 ///
-/// 列挙そのものは失敗してよい（`MockFileSystem` に無いパスでも通知は飛ぶ）。見たいのは
-/// **要求されたパス**であって列挙結果ではない。
+/// The listing itself may fail (the notification is sent even for a path that `MockFileSystem`
+/// does not have). What one wants to see is **the requested path**, not the listing result.
 pub(crate) fn attach_listing_job_manager(
     state: &mut WindowState,
 ) -> std::sync::mpsc::Receiver<VirtualPath> {
@@ -307,7 +314,7 @@ pub(crate) fn attach_listing_job_manager(
     rx
 }
 
-/// `load()` が固定の `AppConfig` を返すテスト用 ConfigStore（保存は破棄）。
+/// A test ConfigStore whose `load()` returns a fixed `AppConfig` (saves are discarded).
 pub(crate) struct FixedConfigStore(pub(crate) crate::domain::config::AppConfig);
 
 impl crate::domain::config::ConfigStore for FixedConfigStore {
@@ -322,11 +329,13 @@ impl crate::domain::config::ConfigStore for FixedConfigStore {
     }
 }
 
-/// 保存された `AppConfig` を覚えるテスト用 ConfigStore。`load()` は**最後に保存された内容**を
-/// 返すため、保存 → 再読込（＝フォルダーを開き直したときの復元）まで 1 つの店子で辿れる。
+/// A test ConfigStore that remembers the saved `AppConfig`. `load()` returns **the content saved
+/// last**, so save → reload (i.e. the restore when a folder is reopened) can be followed with a
+/// single instance.
 ///
-/// [`FixedConfigStore`] は保存を捨てるので「保存されたか」を観測できない。永続化そのものが要件
-/// （#478 系のフォルダー単位設定）のテストはこちらを使う。
+/// [`FixedConfigStore`] discards saves, so "was it saved" cannot be observed with it. Tests whose
+/// requirement is the persistence itself (the per-folder settings of the #478 family) use this
+/// one.
 pub(crate) struct RecordingConfigStore(
     pub(crate) std::sync::Mutex<crate::domain::config::AppConfig>,
 );
@@ -363,15 +372,17 @@ pub(crate) fn mk_item(name: &str) -> FileItem {
     )
 }
 
-/// active タブに観測可能な `MockListView` を差し込み、モデル項目を覗く Arc を返す。
+/// Inserts an observable `MockListView` into the active tab and returns an Arc to peek at the
+/// model items.
 pub(crate) fn attach_mock_list_view(
     state: &mut WindowState,
 ) -> Arc<std::sync::Mutex<Vec<FileItem>>> {
     attach_mock_list_view_observed(state).0
 }
 
-/// [`attach_mock_list_view`] と同じ差し込みを行い、ビュー内プレースホルダー（#897）の状態を
-/// 覗く Arc も返す。列挙のライフサイクルに沿った遷移を検証するテスト用。
+/// Does the same insertion as [`attach_mock_list_view`] and also returns an Arc to peek at the
+/// state of the in-view placeholder (#897). For tests that verify the transitions along the
+/// listing lifecycle.
 pub(crate) fn attach_mock_list_view_observed(
     state: &mut WindowState,
 ) -> (
@@ -381,11 +392,12 @@ pub(crate) fn attach_mock_list_view_observed(
     attach_mock_list_view_observed_on(state, 0)
 }
 
-/// [`attach_mock_list_view_observed`] のペイン指定版（#1961）。
+/// The pane-specified version of [`attach_mock_list_view_observed`] (#1961).
 ///
-/// 左右のペインが**同じ失敗を同時に抱える**形（デュアルペインで同じ暗号化書庫を開く）では、
-/// 逆ペインにもビューが要る——プレースホルダーを立てる側は `list_view` を持つタブにしか
-/// 書けないので、片方だけ差し込むと「逆ペインは何も見せていない」が素通りする。
+/// In the form where the left and right panes **hit the same failure at the same time** (opening
+/// the same encrypted archive in dual pane), the opposite pane needs a view too — the side that
+/// raises the placeholder can only write to a tab that has a `list_view`, so inserting only one
+/// lets "the opposite pane shows nothing" slip through.
 pub(crate) fn attach_mock_list_view_observed_on(
     state: &mut WindowState,
     pane_idx: usize,
@@ -402,15 +414,18 @@ pub(crate) fn attach_mock_list_view_observed_on(
     (model_items, placeholder)
 }
 
-/// ビュー（一覧／ツリー）のビューポート窓＝表示 index の半開区間 `[start, end)` を、
-/// モックへ差し込んだ後も覗くための観測ハンドル（#1104 / #1116）。`None` は窓なし。
+/// An observation handle for peeking, even after it is inserted into the mock, at the viewport
+/// window of a view (file list / tree) — the half-open range `[start, end)` of display indexes
+/// (#1104 / #1116). `None` means no window.
 pub(crate) type ViewportHandle = Arc<std::sync::Mutex<Option<(usize, usize)>>>;
 
-/// [`attach_mock_list_view`] のビューポート付き版（#1116）。先頭 `rows` 行だけが見える
-/// `MockListView` を差し込み、窓の観測ハンドルを返す（`Box` へ入れた後も窓の移動を覗ける）。
+/// The version of [`attach_mock_list_view`] with a viewport (#1116). Inserts a `MockListView`
+/// that shows only the first `rows` rows and returns the observation handle of the window (the
+/// movement of the window can be peeked at even after it is put in a `Box`).
 ///
-/// モデルは呼び出し側が（`apply_items_to_pane` 等で）載せる。窓の行数はモデル件数に依らず
-/// `rows` のままで、`ensure_visible` のプログラム的スクロールで位置だけが動く。
+/// The caller loads the model (with `apply_items_to_pane` etc.). The number of rows of the window
+/// stays `rows` regardless of the number of model items, and only the position moves, by the
+/// programmatic scroll of `ensure_visible`.
 pub(crate) fn attach_mock_list_view_with_viewport(
     state: &mut WindowState,
     rows: usize,
@@ -422,13 +437,14 @@ pub(crate) fn attach_mock_list_view_with_viewport(
     viewport
 }
 
-/// [`attach_mock_list_view_with_viewport`] の**安定 ID ずらし**版（#1121）。安定 ID を
-/// 「表示 index + `stable_id_base`」にして、駆動側がロール解決のキーに表示 index と安定 ID の
-/// どちらを使っているかをテストで固定する。
+/// The **stable ID shifted** version of [`attach_mock_list_view_with_viewport`] (#1121). Makes the
+/// stable ID "display index + `stable_id_base`", so that a test pins whether the driving side
+/// uses the display index or the stable ID as the key of role resolution.
 ///
-/// 実モデルの安定 ID は source index で、保存済みソートの適用後や `append_items` 後は表示 index と
-/// **一致しない**。恒等のままのモックでは、表示 index を安定 ID の代わりに使う取り違え
-/// （解決結果が別の行へ載る #548 の誤適用）が素通りする。
+/// The stable ID of the real model is the source index, and after a saved sort is applied or
+/// after `append_items` it **does not match** the display index. With a mock that stays the
+/// identity, the mix-up of using the display index in place of the stable ID (the misapplication
+/// of #548, where the resolved result lands on a different row) slips through.
 pub(crate) fn attach_mock_list_view_with_viewport_and_stable_base(
     state: &mut WindowState,
     rows: usize,
@@ -442,8 +458,9 @@ pub(crate) fn attach_mock_list_view_with_viewport_and_stable_base(
     viewport
 }
 
-/// Win32（`SHGetFileInfoW` / シェルプロパティ）を呼ばないロール解決バックエンド。関心が
-/// 「どの行へ投入したか」だけのテスト用（#1104 / #1116 / #1105）。解決値は kind ごとに固定でよい。
+/// A role resolution backend that does not call Win32 (`SHGetFileInfoW` / shell properties). For
+/// tests whose only concern is "which row it was submitted to" (#1104 / #1116 / #1105). The
+/// resolved value may be fixed per kind.
 pub(crate) struct StubRoleResolver;
 
 impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
@@ -462,13 +479,14 @@ impl crate::application::roles_updater::RoleResolver for StubRoleResolver {
     }
 }
 
-/// ロール解決ジョブの投入を観測できる状態にする。実 `JobManager`（結果通知は Noop）と
-/// スタブのバックエンドを差し込む。投入は in-flight として記録されるので、ジョブの完了を
-/// 待たずに観測できる（#1104 / #1116）。
+/// Puts the state in a form where the submission of role resolution jobs can be observed. Inserts
+/// a real `JobManager` (result notifications are Noop) and a stub backend. A submission is
+/// recorded as in-flight, so it can be observed without waiting for the job to finish (#1104 /
+/// #1116).
 ///
-/// 同期状態（#1105）・ゾーン（#1373）のバックエンドも差し替える。差し替えないと、テストの
-/// ワーカースレッドが実パスに対してシェルのプロパティストア／`Zone.Identifier` ストリームを
-/// 開きに行く。
+/// The backends of the sync state (#1105) and the zone (#1373) are replaced as well. Without
+/// that, the worker threads of a test would go and open the shell property store / the
+/// `Zone.Identifier` stream against real paths.
 pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.job_manager = Some(crate::application::job_manager::JobManager::new(Arc::new(
         CapturingFileOperationNotifier::new(),
@@ -479,9 +497,11 @@ pub(crate) fn enable_role_resolve_jobs(state: &mut WindowState) {
     state.services.metadata_resolver = Arc::new(StubRoleResolver);
 }
 
-/// 先頭 `rows` 行だけが見える一覧へ `items` を載せ、ロール解決を「その時点の可視範囲で
-/// seed 済み」の状態にする（#1116）。列挙完了の経路（`apply_items_to_pane`）をそのまま通すので、
-/// 投入済みの範囲は実アプリと同じ「可視範囲＋バッファ」になる。返り値は窓の観測ハンドル。
+/// Loads `items` into a file list where only the first `rows` rows are visible, and puts role
+/// resolution in the state "already seeded with the visible range at that moment" (#1116). It
+/// goes through the listing completion route (`apply_items_to_pane`) as it is, so the submitted
+/// range is the same "visible range + buffer" as in the real app. The return value is the
+/// observation handle of the window.
 pub(crate) fn seed_list_with_viewport(
     state: &mut WindowState,
     items: Vec<FileItem>,
@@ -494,7 +514,8 @@ pub(crate) fn seed_list_with_viewport(
     viewport
 }
 
-/// 非同期解決のセルテキスト（#1105）を、モックを `Box` へ入れた後も覗くための観測ハンドル。
+/// An observation handle for peeking at the asynchronously resolved cell text (#1105) even after
+/// the mock is put in a `Box`.
 pub(crate) type CellTextsHandle = Arc<
     std::sync::Mutex<
         std::collections::HashMap<
@@ -504,8 +525,9 @@ pub(crate) type CellTextsHandle = Arc<
     >,
 >;
 
-/// [`seed_list_with_viewport`] のセルテキスト観測付き版（#1105）。`AppMessage::RoleResolved` を
-/// 処理した結果が、どの安定 ID・どの列へ反映されたかを検証するテスト用。
+/// The version of [`seed_list_with_viewport`] with cell text observation (#1105). For tests that
+/// verify to which stable ID and which column the result of processing `AppMessage::RoleResolved`
+/// was applied.
 pub(crate) fn seed_list_with_viewport_observing_cells(
     state: &mut WindowState,
     items: Vec<FileItem>,
@@ -514,23 +536,26 @@ pub(crate) fn seed_list_with_viewport_observing_cells(
     seed_list_with_viewport_observing_measurement(state, items, rows).cells
 }
 
-/// 一覧へ載った計算結果（#39 / #1426）を、モックを `Box` へ入れた後も覗くためのハンドル束。
+/// A bundle of handles for peeking, even after the mock is put in a `Box`, at the computed
+/// results loaded into the file list (#39 / #1426).
 pub(crate) struct MeasurementHandles {
-    /// サイズ列のセルテキスト（`(安定 ID, 列)` → 表示文字列）。**実測**（`apply_resolved_cell_text`）
-    /// で書かれた値だけが載る。
+    /// The cell text of the size column (`(stable ID, column)` → display string). Only values
+    /// written by a **measurement** (`apply_resolved_cell_text`) are loaded.
     pub cells: CellTextsHandle,
-    /// 永続キャッシュ（#1415）から復元された値（`(安定 ID, 列)` → 表示文字列）。
-    /// `apply_cached_cell_text` で書かれた値だけが載り、`cells` とは別のハンドル
-    /// （実ビューの `stale` 印に相当）。
+    /// Values restored from the persistent cache (#1415) (`(stable ID, column)` → display
+    /// string). Only values written by `apply_cached_cell_text` are loaded, and it is a handle
+    /// separate from `cells` (it corresponds to the `stale` mark of the real view).
     pub cached_cells: CellTextsHandle,
-    /// 比較キーへ載せられた `(安定 ID, バイト数)`（#1426）。
+    /// The `(stable ID, byte count)` loaded into the comparison key (#1426).
     pub measured: Arc<std::sync::Mutex<Vec<(usize, u64)>>>,
-    /// 反映で並べ替えが起きる状態にするスイッチ（実ビューはサイズ列で並べ替え中なら並べ替える）。
+    /// A switch that puts the state in a form where applying causes a re-sort (the real view
+    /// re-sorts if it is sorted by the size column).
     pub reorder: Arc<std::sync::Mutex<bool>>,
 }
 
-/// [`seed_list_with_viewport`] の計算結果観測付き版（#1105 / #1426）。表示（セルテキスト）と
-/// 比較キー（数値）のどちらへ、どの安定 ID で反映されたかを検証するテスト用。
+/// The version of [`seed_list_with_viewport`] with computed result observation (#1105 / #1426).
+/// For tests that verify whether it was applied to the display (cell text) or the comparison key
+/// (a number), and with which stable ID.
 pub(crate) fn seed_list_with_viewport_observing_measurement(
     state: &mut WindowState,
     items: Vec<FileItem>,
@@ -551,7 +576,8 @@ pub(crate) fn seed_list_with_viewport_observing_measurement(
     handles
 }
 
-/// アクティブタブの一覧で、安定 ID `index` の行へアイコン解決が投入済みか（#1116）。
+/// Whether icon resolution has been submitted for the row with stable ID `index` in the file list
+/// of the active tab (#1116).
 pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
     let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
     state.ui.roles_updater.is_in_flight(
@@ -561,12 +587,14 @@ pub(crate) fn icon_role_submitted(state: &WindowState, index: usize) -> bool {
     )
 }
 
-/// アクティブタブの一覧で、安定 ID `index` の `kind` に**今投入されている**ジョブ ID（#883）。
+/// The job ID **currently submitted** for the `kind` of stable ID `index` in the file list of the
+/// active tab (#883).
 ///
-/// 完了通知（`RoleResolvedPayload`）を組み立てるテスト用。本番では結果がジョブ自身の ID を
-/// 載せて返り、`mark_resolved` が in-flight と照合する。ID を決め打ちすると照合に落ちて
-/// 「通知が届いても何も起きない」テストになるので、必ずここから採る。投入されていなければ
-/// panic する（テストの前提が崩れていることを黙って通さない）。
+/// For tests that build a completion notification (`RoleResolvedPayload`). In production the
+/// result comes back carrying the job's own ID, and `mark_resolved` checks it against in-flight.
+/// Hard-coding an ID would fail the check and make a test where "nothing happens even when the
+/// notification arrives", so always take it from here. If nothing has been submitted it panics
+/// (a broken premise of the test is not silently passed).
 pub(crate) fn in_flight_job(
     state: &WindowState,
     index: usize,
@@ -577,11 +605,12 @@ pub(crate) fn in_flight_job(
         .ui
         .roles_updater
         .in_flight_job(view_id, index, kind)
-        .unwrap_or_else(|| panic!("安定 ID {index} の {kind:?} が in-flight でない"))
+        .unwrap_or_else(|| panic!("{kind:?} of stable ID {index} is not in-flight"))
 }
 
-/// アクティブタブの一覧で、安定 ID `index` の行へサムネイル生成が投入済みか（#534/#883）。
-/// グリッド表示のフォルダーだけゲートが立つため、詳細表示では偽であること自体が要件。
+/// Whether thumbnail generation has been submitted for the row with stable ID `index` in the file
+/// list of the active tab (#534/#883). The gate is raised only for folders in grid view, so being
+/// false in the Details view is itself the requirement.
 pub(crate) fn thumbnail_role_submitted(state: &WindowState, index: usize) -> bool {
     let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
     state.ui.roles_updater.is_in_flight(
@@ -591,9 +620,10 @@ pub(crate) fn thumbnail_role_submitted(state: &WindowState, index: usize) -> boo
     )
 }
 
-/// アクティブタブの一覧で、安定 ID `index` の行へクラウド同期状態の解決が投入済みか（#1105）。
-/// 「状態」列を出していないフォルダーではここが偽であること自体が要件（無駄なシェル I/O を
-/// 走らせない）なので、真偽どちらの向きでも検証に使う。
+/// Whether cloud sync state resolution has been submitted for the row with stable ID `index` in
+/// the file list of the active tab (#1105). In a folder that does not show the "Status" column,
+/// being false here is itself the requirement (do not run needless shell I/O), so it is used for
+/// verification in both directions, true and false.
 pub(crate) fn sync_status_role_submitted(state: &WindowState, index: usize) -> bool {
     let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
     state.ui.roles_updater.is_in_flight(
@@ -616,12 +646,13 @@ pub(crate) fn nav_commit(
     }
 }
 
-// ─── 監視を持たない FS（クラウド・接続型）の検証用 (#1310) ──────────────────────
+// ─── For verifying file systems that have no watching (cloud, connection) (#1310) ──────────
 
-/// Google Drive の `VirtualPath` を `(id, 表示名)` の連なりから組む。
+/// Builds a Google Drive `VirtualPath` from a sequence of `(id, display name)`.
 ///
-/// フラット ID 系の階層は `VirtualPath` 自身が持つ（`to_path_buf()` は末尾 ID しか返さない、
-/// #1164）ため、祖先を扱うテストは必ずこの形で組み立てる。
+/// The hierarchy of the flat-id kinds is held by the `VirtualPath` itself (`to_path_buf()`
+/// returns only the trailing ID, #1164), so tests that deal with ancestors always build it in
+/// this form.
 pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
     VirtualPath::GoogleDrive {
         segments: segments
@@ -631,33 +662,35 @@ pub(crate) fn gd_path(segments: &[(&str, &str)]) -> VirtualPath {
     }
 }
 
-/// `try_exists` の呼び出しを記録し、`missing` に載せたパスだけ `Ok(false)` を返すテスト用 FS
-/// （#1310。消滅判定が `get_item` ではなく `try_exists` を叩くようになった #2164 で観測点も移した。
-/// `exists` は `try_exists` へ委譲するので同じ観測点に乗り、ゲートでも止まる）。
+/// A test FS that records the calls of `try_exists` and returns `Ok(false)` only for the paths
+/// put in `missing` (#1310. The observation point also moved with #2164, when the disappearance
+/// check began to hit `try_exists` instead of `get_item`. `exists` delegates to `try_exists`, so
+/// it sits on the same observation point and is also stopped by the gate).
 ///
-/// 存在確認は背景スレッドで走るので、「確かめたかどうか」は戻り値では観測できない。観測の向きで
-/// 手段を分ける:
+/// The existence check runs on a background thread, so "whether it was checked" cannot be
+/// observed from a return value. The means is split by the direction of observation:
 ///
-/// - **確かめたこと**は呼び出しをチャネルへ流し、[`next_probe`] で**待ち合わせて**見る
-///   （sleep で待つと遅い環境で flaky になる）。
-/// - **確かめていないこと**はチャネルでは見られない。「まだ届いていない」と「来ない」を
-///   区別できないため、`gate` を握ってワーカーを止め、引換券
-///   （[`folder_existence::is_in_flight`]）で見る。
+/// - **That it was checked** is observed by sending the call into a channel and **waiting for it**
+///   with [`next_probe`] (waiting with sleep becomes flaky in a slow environment).
+/// - **That it was not checked** cannot be seen through the channel. "Has not arrived yet" and
+///   "will not come" cannot be told apart, so the `gate` is held to stop the worker, and it is
+///   seen through the claim ticket ([`folder_existence::is_in_flight`]).
 ///
 /// [`folder_existence::is_in_flight`]: super::folder_existence::is_in_flight
 pub(crate) struct ProbingFileSystem {
     calls: std::sync::Mutex<std::sync::mpsc::Sender<Probe>>,
     missing: Vec<String>,
-    /// 握られている間 `try_exists` を待たせるゲート。
+    /// A gate that makes `try_exists` wait while it is held.
     gate: Arc<std::sync::Mutex<()>>,
 }
 
-/// [`ProbingFileSystem`] が受けた 1 件の存在確認。
+/// One existence check received by [`ProbingFileSystem`].
 ///
-/// `thread` を運ぶのは「**UI スレッドで確かめていない**」を実測するため。呼び出しの有無や
-/// 順序だけを見ていると、判定を同期で走らせる実装（#1198 / #1206 で潰した禁じ手）が緑のまま
-/// 通る——結果の適用は `post_app_message` 越しで、テストの `HWND` は null だから何も起きず、
-/// 状態の差として現れない。
+/// `thread` is carried in order to measure "**it was not checked on the UI thread**". Looking
+/// only at whether a call happened or at the order lets an implementation that runs the check
+/// synchronously (the forbidden move that #1198 / #1206 got rid of) pass while staying green —
+/// applying the result goes through `post_app_message`, and the `HWND` of a test is null, so
+/// nothing happens and it does not show up as a difference in state.
 #[derive(Debug)]
 pub(crate) struct Probe {
     pub(crate) path: PathBuf,
@@ -677,7 +710,8 @@ impl crate::domain::FileSystem for ProbingFileSystem {
         self.try_exists(path).unwrap_or(false)
     }
     fn try_exists(&self, path: &std::path::Path) -> Result<bool, crate::domain::error::AppError> {
-        // ゲートが握られている間は進まない（確認が起きたかを引換券で見るため）。
+        // It does not proceed while the gate is held (so that whether a check happened can be
+        // seen through the claim ticket).
         let _held = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self
             .calls
@@ -697,11 +731,11 @@ impl crate::domain::FileSystem for ProbingFileSystem {
     }
 }
 
-/// 存在確認を止めておくためのゲート。テスト側で `lock()` を握っている間、
-/// [`ProbingFileSystem::try_exists`] は進まない。
+/// A gate for holding back existence checks. While the test side holds `lock()`,
+/// [`ProbingFileSystem::try_exists`] does not proceed.
 pub(crate) type ProbeGate = Arc<std::sync::Mutex<()>>;
 
-/// [`ProbingFileSystem`] と、その `try_exists` 呼び出しを受け取る側、そしてゲートを作る。
+/// Creates a [`ProbingFileSystem`], the side that receives its `try_exists` calls, and the gate.
 pub(crate) fn probing_fs(
     missing: &[&str],
 ) -> (
@@ -722,36 +756,42 @@ pub(crate) fn probing_fs(
     )
 }
 
-/// ワーカーが投げた存在確認を 1 件受け取る。届かなければタイムアウトで落ちる。
+/// Receives one existence check thrown by the worker. If it does not arrive, the test fails on
+/// the timeout.
 pub(crate) fn next_probe(rx: &std::sync::mpsc::Receiver<Probe>) -> Probe {
     rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-        .expect("ワーカーが存在確認を投げるはず")
+        .expect("the worker should throw an existence check")
 }
 
-/// ペイン `pane_index` の存在確認が進行中か（引換券が立っているか）。
+/// Whether an existence check of pane `pane_index` is in progress (whether the claim ticket is
+/// raised).
 pub(crate) fn existence_probe_in_flight(state: &WindowState, pane_index: usize) -> bool {
     super::folder_existence::is_in_flight(&state.ui.folder_existence, pane_index)
 }
 
-/// ペイン `pane_index` の「起こせなかった確認要求」が覚えられているか（#1310 レビュー P2）。
+/// Whether pane `pane_index` remembers a "check request that could not be started" (#1310
+/// review P2).
 pub(crate) fn existence_probe_pending(state: &WindowState, pane_index: usize) -> bool {
     super::folder_existence::is_pending(&state.ui.folder_existence, pane_index)
 }
 
-/// 存在確認の引換券を**テストが握る**（＝そのペインの確認が進行中の状態を作る）。
+/// **The test holds** the claim ticket of the existence check (i.e. creates a state where the
+/// check of that pane is in progress).
 ///
-/// ワーカーを起こさずに「進行中」を作れるので、後から来る確認要求が弾かれる経路を競合なしに
-/// 再現できる。返り値を落とすと印が下りる。
+/// "In progress" can be created without waking the worker, so the route where a check request
+/// arriving later is rejected can be reproduced without a race. Dropping the return value lowers
+/// the mark.
 pub(crate) fn hold_existence_ticket(state: &WindowState, pane_index: usize) -> impl Drop + use<> {
     let mut held = None;
     super::folder_existence::begin_probe(&state.ui.folder_existence, pane_index, |t| {
         held = Some(t);
     });
-    held.expect("確認が進行中でなければ引換券は取れる")
+    held.expect("the claim ticket can be taken unless a check is in progress")
 }
 
-/// ペイン 0 を Google Drive の `segments` 表示にし、`fs` を現在の FS に据える。
-/// あわせてルーターの `gdrive://` 解決先も同じ FS にする（実機のログイン済み状態に相当）。
+/// Makes pane 0 show the Google Drive `segments` and sets `fs` as the current FS. The target the
+/// router resolves `gdrive://` to is also made the same FS (equivalent to the signed-in state on
+/// a real machine).
 pub(crate) fn show_gdrive_folder(
     state: &mut WindowState,
     segments: &[(&str, &str)],
@@ -763,14 +803,17 @@ pub(crate) fn show_gdrive_folder(
     nav.set_current_fs_for_test(fs);
 }
 
-// ─── メタデータ全件走査（#1385）の検証用 ────────────────────────────────────
+// ─── For verifying the full metadata scan (#1385) ────────────────────────────────────
 
-/// メタデータ走査の解決器と完了通知先を兼ねる観測用の差し替え。
+/// An observation stand-in that serves as both the resolver and the completion notification
+/// target of the metadata scan.
 ///
-/// 実 `JobManager` に載せて走らせる（Win32 のプロパティストアは呼ばない）。解決した名前を順に記録し、
-/// 値は名前から決める（`titles` に無い名前は値なし）。`gated` なら `open_gate` まで最初の項目で
-/// 待つ——走査が**飛行中**の状態を作り、その間に一覧の差し替え・タブ閉鎖を起こすため。
-/// 通知は届いた完了をそのまま溜める（本番は `AppMessage::MetadataScanned` で運ぶ）。
+/// It is put on a real `JobManager` and run (the Win32 property store is not called). It
+/// records the resolved names in order, and the value is decided from the name (a name that is
+/// not in `titles` has no value). If `gated`, it waits at the first item until `open_gate` — to
+/// create a state where the scan is **in flight** and cause a file list replacement or a tab
+/// close during that time. The notification accumulates the completions that arrived as they are
+/// (production carries them with `AppMessage::MetadataScanned`).
 pub(crate) struct ScanProbe {
     asked: std::sync::Mutex<Vec<String>>,
     titles: std::collections::HashMap<String, String>,
@@ -791,7 +834,7 @@ impl ScanProbe {
         })
     }
 
-    /// 待たせていた走査を進める。
+    /// Lets the held-back scan proceed.
     pub(crate) fn open_gate(&self) {
         if let Some((open, cv)) = &self.gate {
             *open.lock().unwrap() = true;
@@ -799,22 +842,24 @@ impl ScanProbe {
         }
     }
 
-    /// 走査が `count` 件目の項目の解決に入るまで待つ（上限は共通の `tests::wait::until`）。ゲートで止めた走査を取り消す
-    /// テストは、ジョブが**実際に走り出してから**取り消す——キューにいる間に取り消すと、最初の項目すら
-    /// 読まれず「取り消し後は読まない」を区別できない。
+    /// Waits until the scan enters the resolution of the `count`-th item (the upper limit is the
+    /// common `tests::wait::until`). A test that cancels a scan stopped at the gate cancels
+    /// **after the job has actually started running** — if it cancels while the job is still in
+    /// the queue, not even the first item is read, and "not read after the cancel" cannot be told
+    /// apart.
     pub(crate) fn wait_until_asked(&self, count: usize) {
         crate::tests::wait::until(
             || self.asked.lock().unwrap().len() >= count,
-            "走査の走り出し",
+            "the scan starts running",
         );
     }
 
-    /// これまでに解決を頼まれた名前（頼まれた順）。
+    /// The names that have been asked to resolve so far (in the order asked).
     pub(crate) fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
 
-    /// 溜まった完了通知を取り出す。
+    /// Takes out the accumulated completion notifications.
     pub(crate) fn take_done(&self) -> Vec<crate::application::job_manager::MetadataScanCompletion> {
         std::mem::take(&mut *self.done.lock().unwrap())
     }
@@ -827,7 +872,7 @@ impl crate::application::roles_updater::RoleResolver for ScanProbe {
         kind: crate::application::roles_updater::RoleKind,
     ) -> Result<crate::application::roles_updater::RoleValue, crate::domain::error::AppError> {
         use crate::application::roles_updater::{RoleKind, RoleValue};
-        assert_eq!(kind, RoleKind::Metadata, "走査は Metadata だけを頼む");
+        assert_eq!(kind, RoleKind::Metadata, "the scan asks only for Metadata");
         self.asked.lock().unwrap().push(item.name.clone());
         if let Some((open, cv)) = &self.gate {
             let guard = open.lock().unwrap();
@@ -853,16 +898,18 @@ impl crate::application::job_manager::MetadataScanNotifier for ScanProbe {
     }
 }
 
-/// 実 `JobManager` と [`ScanProbe`] を据え、走査の投入と完了を観測できる状態にする。
+/// Sets up a real `JobManager` and a [`ScanProbe`] so that the submission and completion of a
+/// scan can be observed.
 pub(crate) fn attach_scan_probe(state: &mut WindowState, probe: &Arc<ScanProbe>) {
     enable_role_resolve_jobs(state);
     state.services.metadata_resolver = probe.clone();
     state.services.metadata_scan_notifier = probe.clone();
 }
 
-/// 走らせた背景ジョブがすべて終わるまで待つ（上限は共通の `tests::wait::until`）。ジョブは registry から外れた後に完了を
-/// 告げるので、空になった時点で通知は出揃っている。固定 sleep ではなく状態で待つ。
+/// Waits until all the background jobs that were run have finished (the upper limit is the common
+/// `tests::wait::until`). A job announces its completion after it leaves the registry, so by the
+/// time it is empty the notifications are all in. It waits on the state, not on a fixed sleep.
 pub(crate) fn wait_until_jobs_idle(state: &WindowState) {
     let jm = state.services.job_manager.as_ref().expect("JobManager");
-    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "背景ジョブの完了");
+    crate::tests::wait::until(|| jm.list_jobs().is_empty(), "the background jobs finish");
 }

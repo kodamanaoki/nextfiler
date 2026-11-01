@@ -1,10 +1,11 @@
-//! 起動時に各ペインが最初に開く場所を決める（#1472）。
+//! Decides the place each pane opens first at startup (#1472).
 //!
-//! 「前回のセッションを復元 / 固定フォルダー / ホーム」の 3 モード（[`StartupLocation`]）を
-//! **タブ列 1 つ**へ落とすのがこのモジュールの役目で、[`WindowState::new`] はその結果を
-//! `Pane` へ渡すだけになる。判定をここへ引き出してあるのは、起動時のペイン構築が HWND も
-//! FS も要求する（＝単体で動かせない）のに対し、「どこを開くか」は config だけで決まる純粋な
-//! 判断だから——変異検証でモード分岐を潰せるのはこちら側だけである。
+//! The job of this module is to reduce the 3 modes ([`StartupLocation`]) — "restore the previous
+//! session / a fixed folder / Home" — to **one tab list**, and [`WindowState::new`] only hands
+//! the result to the `Pane`. The decision is pulled out here because building the panes at
+//! startup requires both an HWND and an FS (i.e. it cannot be run on its own), whereas "where to
+//! open" is a pure decision made from the config alone — only on this side can a mutation check
+//! break the mode branches.
 //!
 //! [`StartupLocation`]: crate::domain::config::StartupLocation
 //! [`WindowState::new`]: super::WindowState::new
@@ -15,42 +16,46 @@ use crate::domain::config::{AppConfig, StartupLocation};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 use crate::presentation::windows::window_state::tab::TabAttributes;
 
-/// 窓を建てるときにどのタブ列で始めるか（#798）。
+/// Which tab list to start with when a window is built (#798).
 ///
-/// 起動時の 1 枚目は config（[`startup_tabs`]）から決めるが、2 枚目以降は「今いる場所を
-/// もう 1 枚」や argv の `--new-window <path>` のように、**開く場所が先に決まっている**。
-/// 後者を config の判断へ回すと、復元モードでは前回セッションのタブ列が新しい窓へも
-/// 複製される。
+/// The first window is decided from the config ([`startup_tabs`]), but for the second and later
+/// ones, as with "one more window at the current location" or argv `--new-window <path>`, **the
+/// place to open is decided beforehand**. If the latter were sent to the config's decision, in
+/// restore mode the tab list of the previous session would be duplicated into the new window too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowOpen {
-    /// config の起動時の判断（[`startup_tabs`]）に従う。プロセスの 1 枚目。
+    /// Follows the config's startup decision ([`startup_tabs`]). The first window of the process.
     Startup,
-    /// 左ペインをこのタブ列で開く。右ペインは `config.window.is_dual_pane` のときだけ、
-    /// config の判断（[`startup_tabs`] の `Right`）で組む。
+    /// Opens the left pane with this tab list. The right pane is built by the config's decision
+    /// (`Right` of [`startup_tabs`]) only when `config.window.is_dual_pane` is set.
     Tabs(StartupTabs),
 }
 
-/// 開く場所が決まらなかったときの行き先。復元パスが実在しないときの既定でもある
-/// （#1472 以前からの挙動で、固定フォルダーが実在しないときもここへ倒す）。
+/// The destination when the place to open is not decided. It is also the default when the
+/// restored path does not exist (the behavior from before #1472, and a fixed folder that does not
+/// exist falls back here too).
 pub const FALLBACK_START_PATH: &str = "C:\\";
 
-/// どちらのペインぶんを決めるか。復元モードだけが左右で違う材料（`left_*` / `right_*`）を読む。
+/// Which pane's tabs to decide. Only restore mode reads the material that differs between left
+/// and right (`left_*` / `right_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneSide {
     Left,
     Right,
 }
 
-/// 1 ペインぶんの起動時タブ列。`tabs` は**必ず 1 件以上**。
+/// The startup tab list of one pane. `tabs` has **at least one entry, always**.
 ///
-/// #1396 のタブセットも同じ形で読む（[`saved_tabs`]。適用は実行時の `TabSetController::apply`）。
+/// The tab sets of #1396 are read in the same form ([`saved_tabs`]; applying them at run time is
+/// `TabSetController::apply`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupTabs {
     pub tabs: Vec<StartupTab>,
     pub active_index: usize,
 }
 
-/// [`StartupTabs`] の 1 枚ぶん。場所と、タブ単位の属性（#1395 のロック等）の組。
+/// One tab of [`StartupTabs`]. A pair of the place and the per-tab attributes (the lock of #1395,
+/// etc.).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupTab {
     pub path: VirtualPath,
@@ -58,8 +63,9 @@ pub struct StartupTab {
 }
 
 impl StartupTab {
-    /// 属性を持たない（未ロックの）タブ。復元以外の入口（新規ウィンドウ・argv・IPC）は
-    /// 常にこちらを使う——ロックはそのタブ固有の状態で、開き直しでは引き継がない。
+    /// A tab with no attributes (unlocked). The entry points other than restore (a new window,
+    /// argv, IPC) always use this — the lock is a state specific to that tab and is not carried
+    /// over when reopening.
     pub fn unlocked(path: VirtualPath) -> Self {
         Self {
             path,
@@ -69,7 +75,7 @@ impl StartupTab {
 }
 
 impl StartupTabs {
-    /// タブ 1 枚ぶん（未ロック）。固定フォルダーとホームはこの形になる。
+    /// A single tab (unlocked). A fixed folder and Home take this form.
     pub fn single(path: VirtualPath) -> Self {
         Self {
             tabs: vec![StartupTab::unlocked(path)],
@@ -78,44 +84,49 @@ impl StartupTabs {
     }
 }
 
-/// 起動時に `side` のペインが開くタブ列を決める。
+/// Decides the tab list the pane `side` opens at startup.
 ///
-/// `exists` は物理パスの実在プローブ。`Path::exists()` を直接呼んではいけない——前回終了時が
-/// ネットワークドライブだと `CreateFileW` が数十秒返らず、ウィンドウが出るまで固まる（#1198。
-/// 本番は `presentation::utils::path_probably_exists`）。プローブを引数にしてあるのは、
-/// この判断をファイルシステムに触れずに測れるようにするためでもある。
+/// `exists` is the existence probe for physical paths. Do not call `Path::exists()` directly —
+/// if the last exit was on a network drive, `CreateFileW` does not return for tens of seconds and
+/// the app hangs until the window appears (#1198; production uses
+/// `presentation::utils::path_probably_exists`). The probe is passed as an argument also so that
+/// this decision can be measured without touching the file system.
 ///
-/// 固定フォルダーのアーカイブ解決はここでは**行わない**。「実体としてアーカイブファイルか」は
-/// ルーターしか答えられず、ルーターはペインを組んで初めて手に入るため、
-/// [`resolve_startup_folder`] として分けてある（argv の `classify_paths` と
-/// `virtual_path_from_arg` の分かれ方と同じ）。
+/// The archive resolution of a fixed folder is **not done** here. "Is it an archive file as a
+/// real entity" can only be answered by the router, and the router is available only after the
+/// panes are built, so it is separated as [`resolve_startup_folder`] (the same split as argv's
+/// `classify_paths` and `virtual_path_from_arg`).
 pub fn startup_tabs(
     config: &AppConfig,
     side: PaneSide,
     exists: &dyn Fn(&Path) -> bool,
 ) -> StartupTabs {
     match config.startup_location() {
-        // 綴りは [`HomeController::home_path`] から取る。ホームビューへの入れ替えは
-        // `HomeController::is_home` の一致で決まるので、ここで同じ形を組み直すと、
-        // 表現が変わった日に**ホームで起動したときだけ**一覧が出る形で食い違う。
+        // The spelling is taken from [`HomeController::home_path`]. Switching to the Home view is
+        // decided by a match in `HomeController::is_home`, so rebuilding the same form here would
+        // diverge, on the day the representation changes, in a way where the file list shows
+        // **only when starting at Home**.
         StartupLocation::Home => StartupTabs::single(super::HomeController::home_path()),
-        // 固定フォルダーは左右とも同じ場所を開く。デュアルペインで復元を切った利用者に対し、
-        // 右だけ `C:\` になるより「指定した場所が 2 枚」の方が指定の意味に近い。
+        // A fixed folder opens the same place in both panes. For a user who turned off restore
+        // with dual pane, "the specified place in 2 tabs" is closer to the meaning of the
+        // specification than only the right one becoming `C:\`.
         StartupLocation::Folder(folder) => StartupTabs::single(guarded_start_path(folder, exists)),
         StartupLocation::Restore => restore_tabs(config, side, exists),
     }
 }
 
-/// 固定フォルダー（利用者の自由入力）を「その場所へ入る」規則で解釈し直す（#1212）。
+/// Reinterprets a fixed folder (free input by the user) with the "enter that place" rule (#1212).
 ///
-/// アドレスバーの Enter と同じ [`VirtualPath::from_physical_entering_archives`] を通すので、
-/// `C:\work\src.zip` は**書庫の中身のルート**になる。argv 向けの
-/// `from_physical_resolving_archives`（末尾は分割しない＝「親を開いてその 1 項目を選択する」）
-/// ではないのは、ここが「開く場所」の指定だから。
+/// It goes through [`VirtualPath::from_physical_entering_archives`], the same as Enter in the
+/// address bar, so `C:\work\src.zip` becomes **the root of the archive contents**. It is not the
+/// argv-oriented `from_physical_resolving_archives` (which does not split the end = "open the
+/// parent and select that one item") because this is a specification of "the place to open".
 ///
-/// 対象は疑似ルートでない [`VirtualPath::Physical`] だけ。クラウド・接続型・`tag://` などは
-/// そもそも物理パスの成分を持たない。`is_archive_file` は拡張子で足切りしてから実体を問うので
-/// （[`VirtualPath::from_physical_entering_archives`]）、普通のフォルダー指定で I/O は増えない。
+/// The targets are only a [`VirtualPath::Physical`] that is not a pseudo root. Cloud, connection
+/// file systems, `tag://` and the like have no physical path components to begin with.
+/// `is_archive_file` applies a cut-off by extension before asking about the real entity
+/// ([`VirtualPath::from_physical_entering_archives`]), so a plain folder specification adds no
+/// I/O.
 pub fn resolve_startup_folder(
     path: VirtualPath,
     is_archive_file: impl Fn(&VirtualPath) -> bool,
@@ -128,12 +139,12 @@ pub fn resolve_startup_folder(
     }
 }
 
-/// 前回のセッションを復元する（既定＝#1472 以前からの挙動）。
+/// Restores the previous session (the default = the behavior from before #1472).
 ///
-/// `*_tabs` があればそれを、無ければ `*_pane_path` を、それも無ければ
-/// [`FALLBACK_START_PATH`] を開く。**タブ列は実在を確かめない**——保存側
-/// （`layout_controller::filter_local_tabs`）が「ログインも接続も要らずそのまま開ける場所」
-/// しか書かないうえ、ここで全タブを突いたら起動が遅くなる。
+/// If `*_tabs` exists it opens that, otherwise `*_pane_path`, and if that is missing too,
+/// [`FALLBACK_START_PATH`]. **The tab list is not checked for existence** — the saving side
+/// (`layout_controller::filter_local_tabs`) writes only "places that can be opened as they are,
+/// with no sign-in or connection", and probing every tab here would slow down startup.
 fn restore_tabs(config: &AppConfig, side: PaneSide, exists: &dyn Fn(&Path) -> bool) -> StartupTabs {
     let window = &config.window;
     let (tabs, active_index, pane_path, locked_tabs) = match side {
@@ -167,18 +178,20 @@ fn restore_tabs(config: &AppConfig, side: PaneSide, exists: &dyn Fn(&Path) -> bo
     })
 }
 
-/// 保存されたタブ列（パス文字列・ロック index・アクティブ index）を [`StartupTabs`] へ組む。
-/// タブが 1 枚も無ければ `None`。
+/// Builds a saved tab list (path strings, lock indexes, active index) into [`StartupTabs`].
+/// `None` if there is not a single tab.
 ///
-/// 起動時の復元（`left_tabs` 系）とタブセット（#1396, `tab_sets.toml`）が**同じ規則**で
-/// 読むための 1 か所。どちらも手で編集されうるファイルなので、壊れた index で panic しない:
+/// The single place for the startup restore (the `left_tabs` family) and the tab sets (#1396,
+/// `tab_sets.toml`) to read with **the same rules**. Both are files that can be hand-edited, so
+/// a broken index must not panic:
 ///
-/// - ロック index（#1395）の範囲外は無視する——保存後にタブ数が変わった古い値が残っていても、
-///   他のタブへ波及しない。
-/// - アクティブ index の範囲外は 0 へ倒す（手編集と、保存時の絞り込みでタブが減った場合の両方）。
+/// - A lock index (#1395) that is out of range is ignored — even if a stale value remains from
+///   when the number of tabs changed after saving, it does not spill over to other tabs.
+/// - An active index that is out of range falls to 0 (both for hand edits and for the case where
+///   tabs decreased because of the narrowing at save time).
 ///
-/// **実在は確かめない**（[`restore_tabs`] の doc と同じ理由。保存側が `filter_local_tabs` の
-/// 基準で絞ってある）。
+/// **Existence is not checked** (the same reason as the doc of [`restore_tabs`]; the saving side
+/// has narrowed by the criterion of `filter_local_tabs`).
 pub fn saved_tabs(
     paths: &[String],
     locked: &[usize],
@@ -200,11 +213,12 @@ pub fn saved_tabs(
     Some(StartupTabs { tabs, active_index })
 }
 
-/// 実在しない物理パスを [`FALLBACK_START_PATH`] へ倒す。
+/// Falls back from a physical path that does not exist to [`FALLBACK_START_PATH`].
 ///
-/// プローブを掛けるのは**疑似ルートでない物理パスだけ**。`drives://` や `tag://{id}` は
-/// ファイルシステム上の実体を持たないので、突けば必ず「無い」と答える——素通ししないと、
-/// 指定できるはずの場所が起動のたびに `C:\` へ化ける。
+/// The probe is applied to **physical paths that are not pseudo roots only**. `drives://` and
+/// `tag://{id}` have no real entity on the file system, so probing them always answers "does not
+/// exist" — unless they are passed through, a place that should be specifiable turns into `C:\`
+/// on every startup.
 fn guarded_start_path(raw: &str, exists: &dyn Fn(&Path) -> bool) -> VirtualPath {
     let path = VirtualPath::from_string(raw);
     match &path {
@@ -223,12 +237,13 @@ mod tests {
     };
     use crate::infrastructure::home_root_filesystem::HOME_ROOT_PATH;
 
-    /// 何を渡しても「実在する」と答えるプローブ。実在の足切りが論点でないケース用。
+    /// A probe that answers "exists" whatever it is given. For cases where the existence cut-off
+    /// is not the point.
     fn all_exist(_: &Path) -> bool {
         true
     }
 
-    /// 何を渡しても「無い」と答えるプローブ。
+    /// A probe that answers "does not exist" whatever it is given.
     fn none_exist(_: &Path) -> bool {
         false
     }
@@ -240,7 +255,8 @@ mod tests {
         }
     }
 
-    /// 前回のセッションが残っている状態の config（左右にタブ 2 枚ずつ）。
+    /// A config in the state where the previous session remains (2 tabs on each of left and
+    /// right).
     fn restored_session() -> WindowConfig {
         WindowConfig {
             left_tabs: Some(vec!["C:\\left-a".to_string(), "C:\\left-b".to_string()]),
@@ -258,12 +274,14 @@ mod tests {
         VirtualPath::Physical(PathBuf::from(path))
     }
 
-    /// 未ロックの `StartupTab`。既存の `physical(...)` 比較を `StartupTab` へ薄く包む。
+    /// An unlocked `StartupTab`. Thinly wraps the existing `physical(...)` comparison into a
+    /// `StartupTab`.
     fn unlocked_tab(path: &str) -> StartupTab {
         StartupTab::unlocked(physical(path))
     }
 
-    /// 既定（未設定）は前回のセッションを復元する＝#1472 以前とまったく同じ行き先。
+    /// The default (unset) restores the previous session = exactly the same destination as before
+    /// #1472.
     #[test]
     fn restores_the_previous_session_by_default() {
         let config = config_with(restored_session());
@@ -280,7 +298,7 @@ mod tests {
         assert_eq!(right.active_index, 0);
     }
 
-    /// タブが無ければ `*_pane_path` へ、それも無ければ `C:\` へ落ちる（従来どおり）。
+    /// Without tabs it falls to `*_pane_path`, and without that to `C:\` (as before).
     #[test]
     fn restore_falls_back_to_the_pane_path_then_to_the_default_drive() {
         let config = config_with(WindowConfig {
@@ -299,7 +317,8 @@ mod tests {
         );
     }
 
-    /// 実在しない復元パスは `C:\` へ倒す（#1198 のプローブ経由）。タブ列の側は突かない。
+    /// A restored path that does not exist falls back to `C:\` (via the probe of #1198). The tab
+    /// list side is not probed.
     #[test]
     fn restore_replaces_a_missing_pane_path_but_never_probes_the_tab_list() {
         let missing_pane_path = config_with(WindowConfig {
@@ -311,9 +330,10 @@ mod tests {
             vec![unlocked_tab(FALLBACK_START_PATH)]
         );
 
-        // タブ列があるときは 1 件も突かず、そのまま開く。プローブが呼ばれていないことまで
-        // 見る——「無い」と答えるプローブで結果が変わらないだけでは、突いてから無視している
-        // 実装（起動が遅くなる）と区別が付かない。
+        // When there is a tab list, not one entry is probed and they are opened as they are. It
+        // checks even that the probe was not called — that the result does not change with a
+        // probe that answers "does not exist" cannot be told apart from an implementation that
+        // probes and then ignores the answer (which slows down startup).
         let with_tabs = config_with(restored_session());
         let probed = std::cell::Cell::new(0usize);
         let recording = |_: &Path| {
@@ -322,22 +342,26 @@ mod tests {
         };
         let left = startup_tabs(&with_tabs, PaneSide::Left, &recording);
         assert_eq!(left.tabs.len(), 2);
-        assert_eq!(probed.get(), 0, "復元タブの実在は突かない");
+        assert_eq!(
+            probed.get(),
+            0,
+            "the existence of restored tabs is not probed"
+        );
     }
 
-    /// `*_locked_tabs` が無い（旧 config／ロックを一度も使っていない）とき、全タブ未ロックで
-    /// 復元される（#1395）。
+    /// When `*_locked_tabs` is absent (an old config / the lock was never used), all tabs are
+    /// restored unlocked (#1395).
     #[test]
     fn config_without_locked_tabs_loads_unlocked() {
         let config = config_with(restored_session());
         let left = startup_tabs(&config, PaneSide::Left, &all_exist);
         assert!(
             left.tabs.iter().all(|t| !t.attrs.locked),
-            "left_locked_tabs が無いのにロックされたタブがある"
+            "there is a locked tab although left_locked_tabs is absent"
         );
     }
 
-    /// `*_locked_tabs` に指定した index だけがロックされて復元される（#1395）。
+    /// Only the index specified in `*_locked_tabs` is restored locked (#1395).
     #[test]
     fn startup_tabs_restore_lock_attrs() {
         let config = config_with(WindowConfig {
@@ -345,12 +369,13 @@ mod tests {
             ..restored_session()
         });
         let left = startup_tabs(&config, PaneSide::Left, &all_exist);
-        assert!(!left.tabs[0].attrs.locked, "index 0 はロックしていない");
-        assert!(left.tabs[1].attrs.locked, "index 1 はロックしている");
+        assert!(!left.tabs[0].attrs.locked, "index 0 is not locked");
+        assert!(left.tabs[1].attrs.locked, "index 1 is locked");
     }
 
-    /// 範囲外の index が `*_locked_tabs` に残っていても panic せず、他のタブへも波及しない
-    /// （#1395。手編集や、保存後にタブ数が減った古い値を想定）。
+    /// An out-of-range index remaining in `*_locked_tabs` does not panic and does not spill over
+    /// to other tabs (#1395. Hand edits, and stale values left when the number of tabs decreased
+    /// after saving, are assumed).
     #[test]
     fn out_of_range_locked_index_is_ignored() {
         let config = config_with(WindowConfig {
@@ -360,11 +385,11 @@ mod tests {
         let left = startup_tabs(&config, PaneSide::Left, &all_exist);
         assert!(
             left.tabs.iter().all(|t| !t.attrs.locked),
-            "範囲外の index が他のタブへロックを波及させた"
+            "an out-of-range index spilled the lock over to other tabs"
         );
     }
 
-    /// 保存済みの index が範囲外なら先頭タブへ倒す。
+    /// If the saved index is out of range, it falls to the first tab.
     #[test]
     fn restore_clamps_an_out_of_range_active_index() {
         let config = config_with(WindowConfig {
@@ -378,8 +403,8 @@ mod tests {
         );
     }
 
-    /// どのモードでも**タブは必ず 1 件以上**返る。`WindowState::new` は `tabs[0]` で
-    /// ペインを組むので、空を返した瞬間に起動が panic する。
+    /// In every mode **at least one tab is always** returned. `WindowState::new` builds the pane
+    /// with `tabs[0]`, so the moment an empty list is returned, startup panics.
     #[test]
     fn every_mode_yields_at_least_one_tab() {
         let modes = [
@@ -390,7 +415,7 @@ mod tests {
         ];
         for mode in modes {
             for folder in [None, Some("")] {
-                // 復元の材料も実在するパスも無い、いちばん材料の少ない config。
+                // The config with the least material: no restore material and no existing path.
                 let config = config_with(WindowConfig {
                     startup_location: mode.map(str::to_string),
                     startup_folder: folder.map(str::to_string),
@@ -405,10 +430,12 @@ mod tests {
         }
     }
 
-    /// ホームモードは左右ともタブ 1 枚の `home://`。**復元の材料が残っていても無視する**
-    /// ——ここが効かないと、モードを切り替えても前回のタブが開いたままになる。
+    /// Home mode is a single `home://` tab in both left and right. **It ignores restore material
+    /// even if it remains** — if this does not hold, the previous tabs stay open even after the
+    /// mode is switched.
     ///
-    /// 綴りは `HomeController::is_home`（ホームビューへの入れ替えを決める述語）で確かめる。
+    /// The spelling is checked with `HomeController::is_home` (the predicate that decides the
+    /// switch to the Home view).
     #[test]
     fn home_mode_opens_a_single_home_tab_in_both_panes() {
         let config = config_with(WindowConfig {
@@ -420,7 +447,8 @@ mod tests {
             let result = startup_tabs(&config, side, &all_exist);
             assert_eq!(result.tabs, vec![unlocked_tab(HOME_ROOT_PATH)], "{side:?}");
             assert_eq!(result.active_index, 0, "{side:?}");
-            // 一覧をホームビューへ入れ替える述語が真になる形であること（#681）。
+            // It must be in a form where the predicate that switches the file list to the Home
+            // view is true (#681).
             assert!(
                 super::super::HomeController::is_home(&result.tabs[0].path),
                 "{side:?}"
@@ -428,7 +456,8 @@ mod tests {
         }
     }
 
-    /// 固定フォルダーモードも左右ともタブ 1 枚で、復元の材料を無視する。
+    /// Fixed folder mode is also a single tab in both left and right, and ignores restore
+    /// material.
     #[test]
     fn folder_mode_opens_the_fixed_folder_in_both_panes() {
         let config = config_with(WindowConfig {
@@ -443,10 +472,13 @@ mod tests {
         }
     }
 
-    /// 実在しない固定フォルダーは `C:\` へ倒す（復元パスと同じ足切り）。
+    /// A fixed folder that does not exist falls back to `C:\` (the same cut-off as the restored
+    /// path).
     ///
-    /// 前回のセッションを**残したまま**測る。材料が無い config で測ると、復元へ落ちたときも
-    /// 同じ `C:\` になり、「固定フォルダーの足切り」と「モードごと復元へ落ちた」を区別できない。
+    /// It is measured **with the previous session left in place**. Measured with a config that
+    /// has no material, the fall into restore would also end up as the same `C:\`, and "the
+    /// cut-off of the fixed folder" and "the whole mode fell into restore" could not be told
+    /// apart.
     #[test]
     fn folder_mode_replaces_a_missing_folder_with_the_default_drive() {
         let config = config_with(WindowConfig {
@@ -460,8 +492,9 @@ mod tests {
         );
     }
 
-    /// 疑似ルートを固定フォルダーにしたときは実在プローブを通さない。突けば必ず「無い」と
-    /// 答えるので、素通ししないと指定できるはずの場所が起動のたびに `C:\` へ化ける。
+    /// When a pseudo root is made the fixed folder, it does not go through the existence probe.
+    /// Probing always answers "does not exist", so unless it is passed through, a place that
+    /// should be specifiable turns into `C:\` on every startup.
     #[test]
     fn folder_mode_keeps_pseudo_roots_that_have_no_filesystem_entry() {
         for pseudo in [
@@ -482,8 +515,8 @@ mod tests {
         }
     }
 
-    /// 明示された `"restore"` は既定と同じ（モードを一度切り替えて戻した config が
-    /// 未設定と同じ結果になる）。
+    /// An explicit `"restore"` is the same as the default (a config where the mode was switched
+    /// once and switched back gives the same result as unset).
     #[test]
     fn explicit_restore_matches_the_default() {
         let explicit = config_with(WindowConfig {
@@ -497,7 +530,8 @@ mod tests {
         );
     }
 
-    /// 固定フォルダーが書庫を指していたら、その中身のルートを開く（#1212 の入口規則）。
+    /// If the fixed folder points to an archive, the root of its contents is opened (the entry
+    /// rule of #1212).
     #[test]
     fn resolve_startup_folder_enters_a_trailing_archive() {
         let archive = physical("C:\\work\\src.zip");
@@ -511,18 +545,19 @@ mod tests {
                 assert_eq!(*archive_path, archive);
                 assert_eq!(internal_path, PathBuf::new());
             }
-            other => panic!("書庫の中身へ入るべき: {other:?}"),
+            other => panic!("should enter the archive contents: {other:?}"),
         }
     }
 
-    /// `foo.zip` という名前の**ディレクトリ**は書庫にしない（判定は拡張子でなく実体）。
+    /// A **directory** named `foo.zip` is not made an archive (the decision is by the real entity,
+    /// not the extension).
     #[test]
     fn resolve_startup_folder_keeps_a_directory_named_like_an_archive() {
         let path = physical("C:\\work\\src.zip");
         assert_eq!(resolve_startup_folder(path.clone(), |_| false), path);
     }
 
-    /// 疑似ルートと非物理パスは解釈し直さない（書庫成分を持たない）。
+    /// Pseudo roots and non-physical paths are not reinterpreted (they have no archive component).
     #[test]
     fn resolve_startup_folder_leaves_non_physical_locations_alone() {
         for raw in [
@@ -530,7 +565,8 @@ mod tests {
             HOME_ROOT_PATH,
         ] {
             let path = VirtualPath::from_string(raw);
-            // 述語が全肯定でも触られないことを見る（疑似ルートで足切りされている）。
+            // Check that it is not touched even if the predicate is always true (it is cut off at
+            // the pseudo root).
             assert_eq!(
                 resolve_startup_folder(path.clone(), |_| true),
                 path,
