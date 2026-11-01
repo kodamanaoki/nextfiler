@@ -5,7 +5,7 @@
 //! **the part shown to the user**: making them pick a file, asking for confirmation before
 //! replacing, and reporting the result and failures with i18n texts.
 //!
-//! There are two entry points. The "Export and Import" panel of the settings dialog
+//! There are two entry points. The "Backup" panel of the settings dialog
 //! ([`panel_settings_transfer`](super::settings_dialog::category::panel_settings_transfer)), and
 //! the commands that come from the menu / command palette / key bindings (`IDM_SETTINGS_EXPORT` /
 //! `IDM_SETTINGS_IMPORT`). **They are the same operation, so the flow is a single one too**: if
