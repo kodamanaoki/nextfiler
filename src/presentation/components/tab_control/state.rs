@@ -57,9 +57,9 @@ pub(crate) struct TabLayout {
 pub(crate) struct TabDrag {
     /// Display-order index of the grabbed tab.
     pub(crate) index: usize,
-    /// Holds the cursor x at the time of the grab in **tab strip coordinates** (client coordinates
-    /// + the [`scroll_x`](TabState::scroll_x) at that moment). The amount of movement is the
-    /// difference from this.
+    /// Holds the cursor x at the time of the grab in **tab strip coordinates** (client
+    /// coordinates + the [`scroll_x`](TabState::scroll_x) at that moment). The amount of movement
+    /// is the difference from this.
     ///
     /// In plain client coordinates, when the tab bar is scrolled at the edge (#1257) the grabbed
     /// tab would be left behind by the pointer — the layout shifts left by the scroll amount while

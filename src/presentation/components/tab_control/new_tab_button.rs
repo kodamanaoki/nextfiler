@@ -177,9 +177,9 @@ mod tests {
     /// If [`reserved_width`] is left free the clamp does not occur, and if it is exceeded by even
     /// 1px it does (#1255).
     ///
-    /// Tab width compression relies on this boundary to guarantee that "if compression works, the
-    /// + does not overlap the last tab". If the reserved width is too small the clamp remains; if
-    /// it is too large, even tabs that need no squeezing shrink.
+    /// Tab width compression relies on this boundary to guarantee that "if compression works,
+    /// the + does not overlap the last tab". If the reserved width is too small the clamp remains;
+    /// if it is too large, even tabs that need no squeezing shrink.
     #[test]
     fn reserving_the_button_width_is_exactly_what_avoids_the_clamp() {
         for dpi in [96, 120, 144, 192] {
