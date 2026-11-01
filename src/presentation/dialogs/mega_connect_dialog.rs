@@ -1,7 +1,7 @@
 //! The MEGA connection dialog (#2536).
 //!
 //! Collects the email address, the password, the two-factor authentication code (optional) and
-//! "Save credentials". It has the same structure as `seafile_connect_dialog`:
+//! "Stay signed in (save the session)". It has the same structure as `seafile_connect_dialog`:
 //! `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`, and since the destination is fixed to
 //! `mega.nz`, **there are no fields for the server, the port or HTTPS**.
 //!
@@ -100,7 +100,7 @@ struct DialogState {
     initial_user: String,
     /// `Some` only on a redisplay (after a request for a two-factor authentication code).
     initial_password: Option<String>,
-    /// The initial state of "Save credentials". On reopening, the previous choice
+    /// The initial state of "Stay signed in (save the session)". On reopening, the previous choice
     /// is kept.
     initial_save: bool,
 }
@@ -417,7 +417,7 @@ impl MegaConnectDialog {
     /// address bar `mega://alice@example.com`, or for editing). Passing `initial_password`
     /// restores the password that was already entered and puts the focus on the code field (for
     /// the redisplay after a request for a two-factor authentication code). `initial_save` is the
-    /// initial state of "Save credentials" (`true` the first time; on reopening,
+    /// initial state of "Stay signed in (save the session)" (`true` the first time; on reopening,
     /// the previous choice is passed).
     pub fn show(
         parent: HWND,
