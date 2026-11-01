@@ -30,66 +30,73 @@ mod state;
 pub use state::TabDropTarget;
 use state::{TabItem, TabState};
 
-/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+/// The window class name. The single definition source for registration, creation and the class
+/// check in [`accessible`].
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerTabBar");
 
-/// 読み込み中スピナー（#679）を回す `SetTimer` の ID。
+/// ID of the `SetTimer` that spins the loading spinner (#679).
 const SPINNER_TIMER_ID: usize = 1;
 
-/// ドラッグ中に帯の端で送り続ける（#1257）`SetTimer` の ID。
+/// ID of the `SetTimer` that keeps scrolling at the edge of the tab bar during a drag (#1257).
 const DRAG_SCROLL_TIMER_ID: usize = 2;
 
-/// タブ本体 / + / シェブロンの hover フェード（#682）を進める `SetTimer` の ID。
+/// ID of the `SetTimer` that advances the hover fade (#682) of the tab body / + / chevron.
 const HOVER_FADE_TIMER_ID: usize = 3;
 
-/// × ボタンの hover フェード（#682）を進める `SetTimer` の ID。
+/// ID of the `SetTimer` that advances the hover fade (#682) of the × button.
 ///
-/// タブ本体と分けるのは、× がタブの内側にあり**同時に hover する**ため
-/// （[`TabState::close_hover`](state::TabState::close_hover)）。
+/// It is separate from the tab body because the × sits inside the tab and is **hovered at the same
+/// time** ([`TabState::close_hover`](state::TabState::close_hover)).
 const CLOSE_FADE_TIMER_ID: usize = 4;
 
-/// ファイルドラッグの滞留でタブを自動切替する（#1498）`SetTimer` の ID。
+/// ID of the `SetTimer` that auto-switches tabs on a file-drag dwell (#1498).
 const DRAG_SWITCH_TIMER_ID: usize = 5;
 
-// ---- ファイルドラッグ中に帯を駆動する private メッセージ（#1498 / #1730）----
+// ---- Private messages that drive the tab bar during a file drag (#1498 / #1730) ----
 //
-// 登録した [`IDropTarget`](crate::presentation::itemviews::external_drop_target) が
-// `DragOver` / `DragLeave` を翻訳してこのバーへ送る。COM 側は「ファイルドラッグか」を見て座標を
-// 渡すだけで、当たり判定もタイマーも帯が持つ——一覧が外部 D&D（#588）を `ILVM_DRAG_OVER` へ
-// 合流させているのと同じ作りで、**外から Send して実機検証できる**入口にもなる
-// （OLE ドラッグ自体は合成できない）。
+// The registered [`IDropTarget`](crate::presentation::itemviews::external_drop_target) translates
+// `DragOver` / `DragLeave` and sends them to this bar. The COM side only checks "is it a file
+// drag" and passes the coordinates; the tab bar holds the hit test and the timer — the same
+// structure as the list merging external D&D (#588) into `ILVM_DRAG_OVER`, and it is also an entry
+// point that can be **verified on a real machine by Sending from outside** (the OLE drag itself
+// cannot be synthesized).
 //
-// 接頭辞が `TCM_` でないのは、それが `SysTabControl32` の標準メッセージ（`TCM_FIRST = 0x1300`）の
-// 名前空間だから。この帯はまさにそれを使わない自前実装なので、同じ綴りにすると読み手が標準
-// メッセージと取り違える。`NFTB` は `NextFilerTabBar`（ウィンドウクラス名）から。
-/// ファイルドラッグが帯の上を通過中。`lparam` は帯のクライアント座標（`MAKELPARAM(x, y)`）。
+// The prefix is not `TCM_` because that is the namespace of the standard messages of
+// `SysTabControl32` (`TCM_FIRST = 0x1300`). This tab bar is precisely a self-made implementation
+// that does not use it, so the same spelling would make readers mistake them for the standard
+// messages. `NFTB` comes from `NextFilerTabBar` (the window class name).
+/// A file drag is passing over the tab bar. `lparam` is the tab bar's client coordinates
+/// (`MAKELPARAM(x, y)`).
 ///
-/// 戻り値は `lparam` の下のタブ（#1730 の直接ドロップの宛先）を [`encode_drag_hit`] で
-/// 符号化したもの。**当たり判定を帯の外へ出さない**ための戻り値で、COM 側はこれを
-/// [`drop_destination_at`] 経由でしか読まない。
+/// The return value is the tab under `lparam` (the destination of the direct drop of #1730)
+/// encoded by [`encode_drag_hit`]. It is a return value so that **the hit test does not leave the
+/// tab bar**, and the COM side reads it only via [`drop_destination_at`].
 pub(crate) const NFTB_DRAG_OVER: u32 = WM_USER + 0x100;
-/// ファイルドラッグが帯から外れた / 終わった。滞留と hover を畳む。
+/// A file drag left the tab bar / ended. Dismisses the dwell and the hover.
 pub(crate) const NFTB_DRAG_LEAVE: u32 = WM_USER + 0x101;
 
-// ---- タブのペイン間ドラッグ（#1417）でバー同士がやり取りする private メッセージ ----
+// ---- Private messages the bars exchange during a cross-pane tab drag (#1417) ----
 //
-// 掴んだ側の帯がキャプチャを持ったまま、ポインタの下にある**反対ペインの帯**へ直接 Send する。
-// 相手の当たり判定（+ ボタンか、どのスロットか）は相手の帯が持つ——ファイルドラッグの
-// [`NFTB_DRAG_OVER`] と同じ分け方で、掴んだ側は相手の矩形も並びも知らない。親（メイン
-// ウィンドウ）を経由しないのは、ドラッグ中の目印は帯同士の見た目の話で `WindowState` を
-// 触る理由が無いため。確定（落とした）ときだけ親へ `AppMessage::TabDroppedOnPane` を送る。
+// The grabbing tab bar, while holding the capture, Sends directly to the **opposite pane's tab
+// bar** under the pointer. The other side's hit test (whether it is the + button, or which slot)
+// is held by the other tab bar — the same split as the file drag's [`NFTB_DRAG_OVER`], so the
+// grabbing side knows neither the other's rectangles nor its order. It does not go through the
+// parent (main window) because the marker during the drag is a matter of how the tab bars look
+// and there is no reason to touch `WindowState`. Only on commit (dropped) is
+// `AppMessage::TabDroppedOnPane` sent to the parent.
 
-/// 反対ペインから掴まれたタブが帯の上を通過中。`lparam` は**受け側の**クライアント座標。
+/// A tab grabbed from the opposite pane is passing over the tab bar. `lparam` is **the
+/// receiving side's** client coordinates.
 ///
-/// 戻り値は落とし先を [`encode_cross_drop`] で符号化したもの。受け側は目印（挿入位置の縦線 /
-/// + ボタンの hover）を出す。
+/// The return value is the drop target encoded by [`encode_cross_drop`]. The receiving side shows
+/// a marker (the vertical insertion line / the + button's hover).
 pub(crate) const NFTB_TAB_DRAG_OVER: u32 = WM_USER + 0x102;
-/// 反対ペインから掴まれたタブが帯から外れた / ドラッグが終わった。目印を畳む。
+/// A tab grabbed from the opposite pane left the tab bar / the drag ended. Dismisses the marker.
 pub(crate) const NFTB_TAB_DRAG_LEAVE: u32 = WM_USER + 0x103;
 
-/// [`NFTB_TAB_DRAG_OVER`] の戻り値の符号化。`0` は「落とせない」、`1` は + ボタン、
-/// スロット `i` は `i + 2`。[`encode_drag_hit`] と同じく `LRESULT(0)`（処理しなかった）を
-/// 有効な答えに使わない。
+/// Encoding of the return value of [`NFTB_TAB_DRAG_OVER`]. `0` is "cannot drop", `1` is the +
+/// button, and slot `i` is `i + 2`. As with [`encode_drag_hit`], `LRESULT(0)` (not handled) is not
+/// used as a valid answer.
 fn encode_cross_drop(target: Option<TabDropTarget>) -> isize {
     match target {
         None => 0,
@@ -98,7 +105,7 @@ fn encode_cross_drop(target: Option<TabDropTarget>) -> isize {
     }
 }
 
-/// [`encode_cross_drop`] の逆。
+/// The inverse of [`encode_cross_drop`].
 fn decode_cross_drop(value: isize) -> Option<TabDropTarget> {
     match value {
         v if v <= 0 => None,
@@ -107,10 +114,12 @@ fn decode_cross_drop(value: isize) -> Option<TabDropTarget> {
     }
 }
 
-/// スクリーン座標 `screen_pt` の下にある、`own` と**同じ親を持つ別の**タブバー（#1417）。
+/// The **other** tab bar under the screen coordinates `screen_pt` that **has the same parent** as
+/// `own` (#1417).
 ///
-/// クラス名だけで判定すると、別プロセスの NextFiler（`new-window`）の帯まで拾う——
-/// そちらのペインへは `AppMessage` が届かない。親の一致で同じウィンドウの反対ペインに絞る。
+/// Judging by the class name alone would also pick up the tab bar of a NextFiler in another
+/// process (`new-window`) — an `AppMessage` does not reach that one's panes. Matching the parent
+/// narrows it down to the opposite pane of the same window.
 pub(crate) fn other_tab_bar_at(own: HWND, screen_pt: POINT) -> Option<HWND> {
     use windows::Win32::UI::WindowsAndMessaging::GetParent;
     let under = unsafe { WindowFromPoint(screen_pt) };
@@ -124,8 +133,8 @@ pub(crate) fn other_tab_bar_at(own: HWND, screen_pt: POINT) -> Option<HWND> {
     (parent_of(under).is_some() && parent_of(under) == parent_of(own)).then_some(under)
 }
 
-/// 反対ペインの帯 `bar` に、スクリーン座標 `screen_pt` へ落としたときの行き先を尋ねる
-/// （[`NFTB_TAB_DRAG_OVER`]）。副作用として `bar` は目印を出す。
+/// Asks the opposite pane's tab bar `bar` where a drop at the screen coordinates `screen_pt` would
+/// go ([`NFTB_TAB_DRAG_OVER`]). As a side effect `bar` shows a marker.
 pub(crate) fn query_cross_drop(bar: HWND, screen_pt: POINT) -> Option<TabDropTarget> {
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     let mut pt = screen_pt;
@@ -144,30 +153,31 @@ pub(crate) fn query_cross_drop(bar: HWND, screen_pt: POINT) -> Option<TabDropTar
     decode_cross_drop(answer.0)
 }
 
-/// 反対ペインの帯 `bar` の目印を畳ませる（[`NFTB_TAB_DRAG_LEAVE`]）。
+/// Makes the opposite pane's tab bar `bar` dismiss its marker ([`NFTB_TAB_DRAG_LEAVE`]).
 pub(crate) fn send_cross_leave(bar: HWND) {
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SendMessageW(bar, NFTB_TAB_DRAG_LEAVE, None, None);
     }
 }
 
-/// [`NFTB_DRAG_OVER`] の戻り値の符号化（#1730）。`None`＝タブではない（+ ボタン・シェブロン・
-/// 窓の外）を `0`、タブ `i` を `i + 1` で表す。`LRESULT(0)` は「処理しなかった」とも読める値
-/// なので、**タブ 0 を 0 で返さない**のが要点。
+/// Encoding of the return value of [`NFTB_DRAG_OVER`] (#1730). `None` = not a tab (the + button,
+/// chevrons, outside the viewport) is `0`, and tab `i` is `i + 1`. `LRESULT(0)` can also be read
+/// as "not handled", so the point is **not to return tab 0 as 0**.
 fn encode_drag_hit(hit: Option<usize>) -> isize {
     hit.map_or(0, |i| i as isize + 1)
 }
 
-/// [`encode_drag_hit`] の逆。
+/// The inverse of [`encode_drag_hit`].
 fn decode_drag_hit(value: isize) -> Option<usize> {
     (value > 0).then(|| value as usize - 1)
 }
 
-/// ファイルドラッグの当たり判定を帯へ問い合わせ、ドロップの宛先を得る（#1730）。
+/// Asks the tab bar for the hit test of a file drag and obtains the drop destination (#1730).
 ///
-/// **当たり判定は帯（`tab_at`）が持つ**という #1498 の分け方をそのまま使う——COM 側は
-/// タブの矩形も並び順も知らないまま、点を渡して答えだけを受け取る。副作用として滞留の計測と
-/// hover も進むが、これは `DragOver` のたびに帯へ伝えるべきものなので 1 通で足りる。
+/// It uses as is the split of #1498 that **the tab bar (`tab_at`) holds the hit test** — the COM
+/// side passes a point and receives only the answer, without knowing the tab rectangles or the
+/// order. As a side effect the dwell measurement and the hover also advance, but those should be
+/// conveyed to the tab bar on every `DragOver` anyway, so one message suffices.
 pub(crate) fn drop_destination_at(
     bar: HWND,
     pt: POINT,
@@ -190,26 +200,28 @@ pub(crate) fn drop_destination_at(
     )
 }
 
-/// ファイルドラッグが帯から外れた / 終わったことを伝える（[`NFTB_DRAG_LEAVE`]）。
+/// Tells the tab bar that the file drag left it / ended ([`NFTB_DRAG_LEAVE`]).
 pub(crate) fn send_drag_leave(bar: HWND) {
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SendMessageW(bar, NFTB_DRAG_LEAVE, None, None);
     }
 }
 
-/// `WM_MOUSEWHEEL` の宛先が「カーソル下のタブバー」になるよう振り替える（#1257）。
+/// Redirects the destination of `WM_MOUSEWHEEL` so that it becomes "the tab bar under the cursor"
+/// (#1257).
 ///
-/// **メッセージループ（`MainWindow::run`）から毎メッセージ呼ぶ。** ホイールはフォーカスを持つ
-/// 窓へ届く仕様だが、タブバーは `set_focus` を呼ばれる経路が無く**フォーカスを持たない**ので、
-/// バー側で `WM_MOUSEWHEEL` を処理しても永久に届かない。
+/// **Call this from the message loop (`MainWindow::run`) on every message.** The wheel by design
+/// goes to the window that has focus, but the tab bar has no path on which `set_focus` is called
+/// and **does not hold focus**, so handling `WM_MOUSEWHEEL` on the bar side would never receive it.
 ///
-/// 振り替えるのはカーソル下がタブバーのときだけ。全コントロールをホバー優先にすると、
-/// 編集欄やコンボまで含めた既存の経路の意味が変わる（それは別の判断）。
+/// It redirects only when the tab bar is under the cursor. Making every control hover-first would
+/// change the meaning of existing paths, including edit fields and combo boxes (that is a separate
+/// decision).
 pub(crate) fn retarget_wheel(message: &mut MSG) {
     if message.message != WM_MOUSEWHEEL {
         return;
     }
-    // ホイールの座標はスクリーン座標。
+    // The wheel's coordinates are screen coordinates.
     let pt = POINT {
         x: (message.lParam.0 & 0xFFFF) as i16 as i32,
         y: ((message.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -236,12 +248,12 @@ impl TabControl {
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: h_instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                // WM_ERASEBKGND で自前描画するため背景ブラシは null にする
+                // Self-drawing on WM_ERASEBKGND, so the background brush is null
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
-            RegisterClassExW(&wc); // 既登録エラーは無視
+            RegisterClassExW(&wc); // ignore the already-registered error
 
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -250,9 +262,9 @@ impl TabControl {
                 WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0),
                 0,
                 0,
-                // 生成直後に pane_layout が DPI スケール済みの実サイズを与えるため、
-                // ここは画面に出ないプレースホルダー。定数変更が伝播するよう
-                // リテラルではなくレイアウト定数を使う。
+                // pane_layout gives the DPI-scaled real size right after creation, so this is a
+                // placeholder that never appears on screen. Use the layout constants rather than
+                // literals so that changes to the constants propagate.
                 TAB_MIN_WIDTH,
                 TAB_CONTROL_HEIGHT,
                 Some(parent),
@@ -263,7 +275,7 @@ impl TabControl {
 
             let mut state = Box::<TabState>::default();
 
-            // 状態への生ポインタを GWLP_USERDATA に格納
+            // Store the raw pointer to the state in GWLP_USERDATA
             SetWindowLongPtrW(
                 handle,
                 GWLP_USERDATA,
@@ -272,12 +284,14 @@ impl TabControl {
 
             Self::apply_accessible_name_to(handle);
 
-            // ファイルドラッグの滞留（#1498）とタブへの直接ドロップ（#1730）を受けるため
-            // `IDropTarget` を登録する。一覧・ツリーとまったく同じ COM 実装に**帯という面**を
-            // 渡すだけで、右ドラッグメニュー・仮想ドラッグ（#597）・move の二重削除抑止といった
-            // 門番隣接の規約を書き足さずに共有する。`RegisterDragDrop` が AddRef で COM
-            // オブジェクトを保持するためローカルの `target` は drop してよく、解放は `Drop` の
-            // `RevokeDragDrop`。OleInitialize 済みの UI スレッドで生成される前提（#588 と同じ）。
+            // Register an `IDropTarget` to receive the dwell of a file drag (#1498) and the direct
+            // drop onto a tab (#1730). Just handing **the tab bar as a surface** to exactly the
+            // same COM implementation as the list and the tree shares the gatekeeper-adjacent
+            // conventions — the right-drag menu, virtual drag (#597), suppression of the double
+            // deletion on move — without writing them again. `RegisterDragDrop` holds the COM
+            // object with AddRef, so the local `target` may be dropped, and the release is the
+            // `RevokeDragDrop` in `Drop`. Assumes creation on a UI thread where OleInitialize has
+            // been done (the same as #588).
             let target: windows::Win32::System::Ole::IDropTarget =
                 crate::presentation::itemviews::external_drop_target::ExternalDropTarget::for_tab_bar(
                     handle,
@@ -291,10 +305,10 @@ impl TabControl {
         }
     }
 
-    /// 支援技術向けの名前（#802）を帯へ載せる。個々のタブは自前描画で子ウィンドウを持たない
-    /// ため、タブ単位の公開は後続 Issue。
+    /// Puts the name for assistive technology (#802) on the tab bar. Individual tabs are
+    /// self-drawn and have no child window, so exposing them per tab is a follow-up Issue.
     ///
-    /// **生成時とロケール切替（#1667）の両方がここを通る。**
+    /// **Both creation and the locale switch (#1667) pass through here.**
     fn apply_accessible_name_to(handle: HWND) {
         crate::presentation::accessibility::set_accessible_name(
             handle,
@@ -302,11 +316,12 @@ impl TabControl {
         );
     }
 
-    /// ウィンドウプロシージャ本体。
+    /// The window procedure itself.
     ///
-    /// メッセージ処理そのものは [`Self::dispatch`] が行い、ここでは処理後に支援技術への
-    /// WinEvent を出す（#1222）。タブは別ペインの操作でも切り替わるため、変化させた側に
-    /// 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
+    /// The message handling itself is done by [`Self::dispatch`]; here WinEvents to assistive
+    /// technology are emitted after processing (#1222). Tabs also change through operations on
+    /// another pane, so the side that caused the change is not made to remember the notification;
+    /// after every message the current value is derived and compared with the previous one.
     unsafe extern "system" fn wnd_proc(
         window: HWND,
         message: u32,
@@ -320,8 +335,8 @@ impl TabControl {
 
     unsafe fn dispatch(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
-            // 支援技術からの問い合わせ（#1222）。タブを公開するのは `OBJID_CLIENT` だけで、
-            // ウィンドウ枠は既定の標準オブジェクトに任せる。
+            // A query from assistive technology (#1222). Only `OBJID_CLIENT` exposes the tabs; the
+            // window frame is left to the default standard object.
             if message == WM_GETOBJECT
                 && crate::presentation::accessibility::bar::is_client_object(lparam)
             {
@@ -335,7 +350,7 @@ impl TabControl {
 
             match message {
                 WM_ERASEBKGND => {
-                    // システム側の背景消去を抑止してちらつきを防ぐ
+                    // Suppress the system's background erase to prevent flicker
                     LRESULT(1)
                 }
                 WM_PAINT => renderer::paint(window, &*state_ptr),
@@ -347,8 +362,8 @@ impl TabControl {
                     lparam,
                 ),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
-                // ファイルドラッグの滞留（#1498）。座標は帯のクライアント座標。
-                // 戻り値は `pt` の下のタブ（#1730）。
+                // The dwell of a file drag (#1498). The coordinates are the tab bar's client
+                // coordinates. The return value is the tab under `pt` (#1730).
                 NFTB_DRAG_OVER => {
                     let pt = event_handler::lparam_to_point(lparam);
                     let hit = event_handler::on_drag_over(&mut *state_ptr, window, pt);
@@ -358,7 +373,8 @@ impl TabControl {
                     event_handler::on_drag_leave(&mut *state_ptr, window);
                     LRESULT(0)
                 }
-                // 反対ペインから掴まれたタブの通過（#1417）。座標はこの帯のクライアント座標。
+                // A tab grabbed from the opposite pane passing over (#1417). The coordinates are
+                // this tab bar's client coordinates.
                 NFTB_TAB_DRAG_OVER => {
                     let pt = event_handler::lparam_to_point(lparam);
                     let target = event_handler::on_cross_drag_over(&mut *state_ptr, window, pt);
@@ -372,28 +388,30 @@ impl TabControl {
                     event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
                 WM_LBUTTONUP => event_handler::handle_lbutton_up(&mut *state_ptr, window, lparam),
-                // キャプチャを奪われたらドラッグ並べ替えを中止する（#901）。
+                // When the capture is taken away, cancel the drag reorder (#901).
                 WM_CAPTURECHANGED => event_handler::handle_capture_changed(&mut *state_ptr, window),
                 WM_MBUTTONUP => event_handler::handle_mbutton_up(&*state_ptr, window, lparam),
-                // 帯の横スクロール（#1257）。ここへ届くのは `retarget_wheel` が宛先を
-                // 振り替えた場合だけ（このバーはフォーカスを持たない）。
+                // Horizontal scrolling of the tab bar (#1257). It arrives here only when
+                // `retarget_wheel` redirected the destination (this bar does not hold focus).
                 WM_MOUSEWHEEL => event_handler::handle_mouse_wheel(&mut *state_ptr, window, wparam),
-                // 帯の幅はタブの圧縮量（#1255）と + ボタン（#679）の位置に効くので、
-                // 幅を控えるだけでなく配置も作り直す。クラスに `CS_HREDRAW` があるので
-                // 再描画は OS 側が起こす。
+                // The tab bar width affects the amount of tab compression (#1255) and the position
+                // of the + button (#679), so besides noting the width the layout is rebuilt. The
+                // class has `CS_HREDRAW`, so the OS triggers the redraw.
                 WM_SIZE => {
                     let state = &mut *state_ptr;
                     state.client_width = (lparam.0 & 0xFFFF) as i16 as i32;
                     layout::recompute(state, window);
                     DefWindowProcW(window, message, wparam, lparam)
                 }
-                // ドラッグ中の端送り（#1257）。ポインタが止まっていても進む。
+                // Edge scrolling during a drag (#1257). It advances even while the pointer is
+                // still.
                 WM_TIMER if wparam.0 == DRAG_SCROLL_TIMER_ID => {
                     event_handler::on_drag_scroll_tick(&mut *state_ptr, window);
                     LRESULT(0)
                 }
-                // ファイルドラッグの滞留でタブを切り替える（#1498）。**借用を手放してから送る**
-                // ——親はこの同期通知の中でこのバーの選択を書き換える。
+                // Switch tabs on the dwell of a file drag (#1498). **Release the borrow before
+                // sending** — the parent rewrites this bar's selection inside this synchronous
+                // notification.
                 WM_TIMER if wparam.0 == DRAG_SWITCH_TIMER_ID => {
                     let message = event_handler::take_drag_switch_message(&mut *state_ptr, window);
                     if let Some(message) = message {
@@ -401,7 +419,7 @@ impl TabControl {
                     }
                     LRESULT(0)
                 }
-                // hover のフェードのコマ送り（#682）。
+                // Frame stepping of the hover fade (#682).
                 WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
                     event_handler::on_hover_fade_tick(&mut *state_ptr, window);
                     LRESULT(0)
@@ -410,7 +428,7 @@ impl TabControl {
                     event_handler::on_close_fade_tick(&mut *state_ptr, window);
                     LRESULT(0)
                 }
-                // スピナーのコマ送り（#679）。
+                // Frame stepping of the spinner (#679).
                 WM_TIMER if wparam.0 == SPINNER_TIMER_ID => {
                     let state = &mut *state_ptr;
                     state.spinner_phase = state.spinner_phase.wrapping_add(1);
@@ -429,22 +447,26 @@ impl TabControl {
         }
     }
 
-    /// 押下中／ドラッグ中の index を捨てる（#901）。**並ぶ枚数や順番が変わる操作の前後で必ず呼ぶ。**
+    /// Discards the pressed/dragged index (#901). **Always call this before and after an operation
+    /// that changes the tab count or order.**
     ///
-    /// これらは表示順の index なので、タブが増減・移動すると別のタブを指してしまう。
-    /// マウスで掴んでいる最中でもキーボードやジョブ完了で並びは変わる（ドラッグ中の
-    /// `Ctrl+Insert` など）ため、押したまま並びが変わったら掴み直させる。
+    /// These are indices in display order, so when tabs are added, removed or moved they would
+    /// point at a different tab. Even while grabbing with the mouse, the order can change through
+    /// the keyboard or job completion (such as `Ctrl+Insert` during a drag), so if the order
+    /// changes while pressed, the user is made to grab again.
     ///
-    /// ファイルドラッグの滞留先（#1498）も同じ理由で捨てる——こちらは 700ms 後に**その index の
-    /// タブへ切り替える**ので、持ち越すと並びが変わった先の別のタブが表に出る。次の
-    /// `NFTB_DRAG_OVER` で滞留を数え直させる。
+    /// The dwelling target of a file drag (#1498) is discarded for the same reason — it **switches
+    /// to the tab at that index** after 700ms, so carrying it over would bring a different tab to
+    /// the front where the order changed. The next `NFTB_DRAG_OVER` makes the dwell count again.
     fn forget_press(&mut self) {
-        // 反対ペインへ運んでいる途中なら、相手の目印も畳ませる（#1417）。
+        // If a tab is being carried to the opposite pane, make the other side dismiss its marker
+        // too (#1417).
         event_handler::abandon_cross_drag(&mut self.state);
         self.state.drag = None;
         self.state.pressed_tab_index = None;
         self.state.press_origin = None;
-        // 掴んだ状態を捨てたら端送り（#1257）も止める。残すと帯だけが動き続ける。
+        // When the grabbed state is discarded, stop edge scrolling (#1257) too. If left, only the
+        // tab bar keeps moving.
         event_handler::sync_drag_scroll_timer(&mut self.state, self.handle);
         event_handler::forget_drag_hover(&mut self.state, self.handle);
     }
@@ -454,11 +476,11 @@ impl TabControl {
         self.invalidate();
     }
 
-    /// 表示順 `index` のタブが窓の中へ入るまで帯を送る（#1257）。
+    /// Scrolls the tab bar until the tab at display order `index` is inside the viewport (#1257).
     ///
-    /// **選択が変わる経路から呼ぶ。** 配置を作り直す
-    /// [`layout::recompute`](layout::recompute) では呼ばない — 背景の列挙がキャプションを
-    /// 書き換えるたびに、手で送った位置が巻き戻ってしまう。
+    /// **Call this from the paths where the selection changes.** It is not called from
+    /// [`layout::recompute`](layout::recompute), which rebuilds the layout — every time a
+    /// background listing rewrites a caption, the manually scrolled position would be rolled back.
     fn scroll_into_view(&mut self, index: usize) {
         let delta = scroll::into_view_delta(&self.state.layouts, &self.state.geometry, index);
         let target = self.state.scroll_x + delta;
@@ -467,12 +489,15 @@ impl TabControl {
         }
     }
 
-    /// 読み込み中のタブの有無へタイマーを合わせる（#679）。**`loading` を変えうる操作の後で必ず呼ぶ。**
+    /// Matches the timer to whether any tab is loading (#679). **Always call this after an
+    /// operation that can change `loading`.**
     ///
-    /// アニメーションを切っている環境（`SPI_GETCLIENTAREAANIMATION` が false）ではタイマーを
-    /// 張らない。スピナーはコマ 0 のまま静止して描かれ、「読み込み中である」ことは伝わる。
+    /// In an environment where animation is turned off (`SPI_GETCLIENTAREAANIMATION` is false) the
+    /// timer is not armed. The spinner is drawn still at frame 0, and "it is loading" is still
+    /// conveyed.
     fn sync_spinner_timer(&mut self) {
-        // HWND を持たないダミー（単体テスト）は状態だけ持ち、OS のタイマーには触らない。
+        // A dummy without an HWND (unit tests) holds only the state and does not touch the OS
+        // timer.
         if self.handle.0.is_null() {
             return;
         }
@@ -491,7 +516,7 @@ impl TabControl {
                 );
             } else {
                 let _ = KillTimer(Some(self.handle), SPINNER_TIMER_ID);
-                // 次に読み込みが始まったら真上から回り始める。
+                // When loading next starts, it begins spinning from straight up.
                 self.state.spinner_phase = 0;
             }
         }
@@ -506,9 +531,10 @@ impl TabControlOperation for TabControl {
 
     fn apply_accessible_name(&self) {
         Self::apply_accessible_name_to(self.handle);
-        // タブの名前に入る色名（#1437）も言語で変わる。版数を進めてその場で差分を通知する
-        // ——フォルダーのタブは言語切替でキャプションが書き換わらず、帯にメッセージが届く
-        // 保証も無いので、次のメッセージ後の通知を待たない。
+        // The color name that goes into a tab's name (#1437) also changes with the language.
+        // Advance the version and notify the difference on the spot — a folder tab's caption is
+        // not rewritten by a language switch and there is no guarantee that a message reaches the
+        // tab bar, so do not wait for the notification after the next message.
         let epoch = &self.state.locale_epoch;
         epoch.set(epoch.get().wrapping_add(1));
         accessible::notify_changes(self.handle);
@@ -531,13 +557,15 @@ impl TabControlOperation for TabControl {
             TabItem {
                 caption: text.to_owned(),
                 icon,
-                // 列挙はタブを作ったあとに投入される。立てるのは `set_tab_loading` の仕事。
+                // Listing is submitted after the tab is created. Setting it is the job of
+                // `set_tab_loading`.
                 loading: false,
-                // 新規タブは常に未ロック。復元・複製で既存のロックを持ち込む経路は
-                // `set_tab_locked` を後から呼ぶ（`Pane::sync_tab_locks` 参照）。
+                // A new tab is always unlocked. Paths that carry over an existing lock through
+                // restore or duplication call `set_tab_locked` afterwards (see
+                // `Pane::sync_tab_locks`).
                 locked: false,
-                // 新規タブは常に無色。色を持ち込む経路は `set_tab_color` を後から呼ぶ
-                // （`Pane::sync_tabs` / `Pane::add_tab_at` 参照）。
+                // A new tab is always colorless. Paths that carry over a color call
+                // `set_tab_color` afterwards (see `Pane::sync_tabs` / `Pane::add_tab_at`).
                 color: None,
             },
         );
@@ -546,8 +574,8 @@ impl TabControlOperation for TabControl {
         {
             self.state.selected_index = Some(sel + 1);
         }
-        // 右クリックメニューの対象も同じだけずらす（#1734）。選択と同じく表示 index で
-        // 持っているので、追随させないと目印が別のタブへ移る。
+        // Shift the right-click menu's target by the same amount (#1734). Like the selection it is
+        // held as a display index, so unless it follows, the marker would move to a different tab.
         if let Some(target) = self.state.menu_target
             && insert_at <= target
         {
@@ -578,22 +606,24 @@ impl TabControlOperation for TabControl {
             Some(sel) if sel > index => Some(sel - 1),
             other => other,
         };
-        // 右クリックメニューの対象も追随させる（#1734、PR #1998 レビュー P2）。**対象自身が
-        // 消えたら目印ごと落とす**——選択のように隣へ寄せてはならない。コマンド側は押したタブを
-        // `view_id` で引き直して「消えていたら何もしない」ので、隣へ寄せると*何も起きない操作の
-        // 対象として無関係なタブが光る*。
+        // Make the right-click menu's target follow too (#1734, PR #1998 review P2). **If the
+        // target itself disappeared, drop the marker along with it** — it must not shift to a
+        // neighbor the way the selection does. The command side looks the pressed tab up again by
+        // `view_id` and "does nothing if it is gone", so shifting to a neighbor would make *an
+        // unrelated tab light up as the target of an operation that does nothing*.
         //
-        // 追随が要るのは #1991 の自動クローズが**メニューを開いている間に**タブを減らすため
-        // （監視イベントと存在確認の非同期な結果が起点で、ポップアップのモーダルループが
-        // それを配送する）。目印だけ動かないと、破壊的な項目の唯一の対象表示と実際の対象が
-        // 食い違う。
+        // Following is needed because the auto-close of #1991 reduces tabs **while the menu is
+        // open** (it originates in the asynchronous results of file watching events and existence
+        // checks, and the popup's modal loop dispatches them). If only the marker did not move, the
+        // only target display for the destructive items would disagree with the actual target.
         self.state.menu_target = match self.state.menu_target {
             Some(target) if target == index => None,
             Some(target) if target > index => Some(target - 1),
             other => other,
         };
         self.forget_press();
-        // 読み込み中のタブごと閉じられたら、最後の 1 枚だったときにタイマーを落とす（#679）。
+        // If a loading tab is closed along with it, drop the timer when it was the last one
+        // (#679).
         self.sync_spinner_timer();
         self.update_layout();
     }
@@ -609,21 +639,23 @@ impl TabControlOperation for TabControl {
             .state
             .selected_index
             .map(|sel| drag::follow_index(sel, from, to));
-        // 対象も同一性で追随させる（#1734）。並べ替えは利用者の入力が起点なのでメニューを
-        // 開いている間には起きないが、追随の規則を選択と揃えておく——ここだけ据え置くと、
-        // 将来「入力を伴わない並べ替え」が入ったときに目印だけが取り残される。
+        // Make the target follow by identity too (#1734). A reorder originates from user input, so
+        // it does not happen while the menu is open, but keep the following rule aligned with the
+        // selection — if only this were left in place, then when a "reorder without input" is
+        // introduced in the future, only the marker would be left behind.
         self.state.menu_target = self
             .state
             .menu_target
             .map(|target| drag::follow_index(target, from, to));
-        // 並べ替えでタブの位置が変わるので、押下もホバーも引き直させる。hover のキーは
-        // 表示順 index なので、フェード（#682）も残すと**別のタブ**が光りながら消える。
+        // A reorder changes the tab positions, so make both the press and the hover be redone. The
+        // hover key is a display-order index, so if the fade (#682) were left too, **a different
+        // tab** would light up as it fades away.
         self.forget_press();
         self.state.hover.clear();
         self.state.close_hover.clear();
         self.update_layout();
-        // 動かしたタブは見えるところへ（#1257）。端まで運んで落としたタブが、離した途端に
-        // 窓の外へ消えては何が起きたか分からない。
+        // Bring the moved tab into view (#1257). If a tab carried to the edge and dropped vanished
+        // outside the viewport the moment it was released, it would be unclear what happened.
         self.scroll_into_view(to);
     }
 
@@ -659,7 +691,8 @@ impl TabControlOperation for TabControl {
         }
         item.loading = loading;
         self.sync_spinner_timer();
-        // 幅は変わらない（スピナーはアイコンと同じ矩形を使う）ので再配置は要らない。
+        // The width does not change (the spinner uses the same rectangle as the icon), so no
+        // relayout is needed.
         self.invalidate();
     }
 
@@ -671,8 +704,9 @@ impl TabControlOperation for TabControl {
             return;
         }
         item.locked = locked;
-        // 幅は変わらない（× の絵が錠に替わるだけ）ので再配置は要らないが、再描画は要る
-        // （#1395 M2: × の位置に錠を描き、× の当たり判定もロック中は立てない）。
+        // The width does not change (the × picture merely becomes a padlock), so no relayout is
+        // needed, but a redraw is (#1395 M2: draw the padlock at the × position, and the × hit
+        // area is also not set while locked).
         self.invalidate();
     }
 
@@ -684,15 +718,17 @@ impl TabControlOperation for TabControl {
             return;
         }
         item.color = color;
-        // 幅は変わらない（帯を敷くだけ）ので再配置は要らないが、再描画は要る（#1437）。
+        // The width does not change (a stripe is merely laid), so no relayout is needed, but a
+        // redraw is (#1437).
         self.invalidate();
     }
 
     fn refresh_animation_setting(&mut self) {
         let spinning = self.state.items.iter().any(|i| i.loading);
         self.sync_spinner_timer();
-        // 止めた側はコマ 0 の静止画へ描き直す必要がある（`sync_spinner_timer` がコマ番号を
-        // 戻すだけで、次の再描画は起こさないため）。回っていなければ見た目は変わらない。
+        // The side that was stopped must be redrawn as a still image at frame 0 (because
+        // `sync_spinner_timer` only resets the frame number and does not trigger the next redraw).
+        // If it was not spinning, the look does not change.
         if spinning {
             self.invalidate();
         }
@@ -704,13 +740,15 @@ impl TabControlOperation for TabControl {
 
     fn set_current_sel(&mut self, index: usize) {
         if index < self.state.items.len() {
-            // 送る（#1257）のは選択が**変わった**ときだけ。同じ index の押し直しでも送ると、
-            // `update_active_tab_text` がキャプション更新のたびにこれを呼ぶため、手で送った
-            // 位置が背景の列挙完了で巻き戻る。
+            // Scroll (#1257) only when the selection **changed**. If it scrolled even when the same
+            // index is set again, then since `update_active_tab_text` calls this on every caption
+            // update, the manually scrolled position would be rolled back when a background
+            // listing completes.
             let changed = self.state.selected_index != Some(index);
             self.state.selected_index = Some(index);
             if changed {
-                // キーボード（`Ctrl+Tab` 等）で選ばれたタブが窓の外なら送る。
+                // If a tab chosen with the keyboard (`Ctrl+Tab` etc.) is outside the viewport,
+                // scroll to it.
                 self.scroll_into_view(index);
             }
             self.invalidate();
@@ -729,8 +767,9 @@ impl TabControlOperation for TabControl {
     }
 
     fn hit_test(&self, pt: POINT) -> Option<usize> {
-        // 判定はバー内部のポインタ経路と同じ関門を通す（#1257）。ここを素の矩形走査にすると、
-        // 窓の外で見えていないタブがコンテキストメニューの「閉じる」の対象になる。
+        // The judgment goes through the same gate as the bar's internal pointer path (#1257). If
+        // this were a plain rectangle scan, an invisible tab outside the viewport would become the
+        // target of the context menu's "Close Tab".
         event_handler::tab_at(&self.state, pt)
     }
 
@@ -739,9 +778,10 @@ impl TabControlOperation for TabControl {
             return;
         }
         self.state.menu_target = index;
-        // **同期で塗り直す。** 直後にポップアップがモーダルループへ入るので、`InvalidateRect`
-        // だけだと目印が出るのはメニューが開いたあと（＝重なった後）になりうる。ここで走る
-        // `WM_PAINT` は帯自身の `TabState` しか触らないため、`WindowState` の借用とは無関係。
+        // **Repaint synchronously.** The popup enters its modal loop right after, so with
+        // `InvalidateRect` alone the marker could appear only after the menu opened (= after it
+        // overlapped). The `WM_PAINT` that runs here touches only the tab bar's own `TabState`, so
+        // it has nothing to do with the borrow of `WindowState`.
         self.invalidate();
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::UpdateWindow(self.handle);
@@ -751,30 +791,32 @@ impl TabControlOperation for TabControl {
 
 impl Drop for TabControl {
     fn drop(&mut self) {
-        // GWLP_USERDATA をクリアして、ウィンドウが破棄後に dangling pointer が参照されないようにする
+        // Clear GWLP_USERDATA so that a dangling pointer is not referenced after the window is
+        // destroyed
         unsafe {
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
         }
-        // スピナーのタイマーを落とす（#679）。`DestroyWindow` でも解放されるが、
-        // `GWLP_USERDATA` を消したあとの `WM_TIMER` は state を引けず素通りになるので、
-        // 明示的に止めて対称にしておく。
+        // Drop the spinner's timer (#679). `DestroyWindow` would release it too, but a `WM_TIMER`
+        // after `GWLP_USERDATA` is cleared cannot fetch the state and passes through, so stop it
+        // explicitly to keep things symmetric.
         if self.state.spinner_timer {
             unsafe {
                 let _ = KillTimer(Some(self.handle), SPINNER_TIMER_ID);
             }
             self.state.spinner_timer = false;
         }
-        // hover のフェード（#682）のタイマーも落とす。
+        // Drop the hover fade (#682) timers too.
         self.state.hover.stop(self.handle);
         self.state.close_hover.stop(self.handle);
-        // ドラッグ中の端送り（#1257）も同様に対称へ畳む。
+        // Edge scrolling during a drag (#1257) is likewise wound down symmetrically.
         if self.state.drag_scroll_timer {
             unsafe {
                 let _ = KillTimer(Some(self.handle), DRAG_SCROLL_TIMER_ID);
             }
             self.state.drag_scroll_timer = false;
         }
-        // ファイルドラッグの自動切替（#1498）のタイマーと `IDropTarget` 登録も対称に外す。
+        // The file-drag auto-switch (#1498) timer and the `IDropTarget` registration are removed
+        // symmetrically too.
         if self.state.drag_switch_timer {
             unsafe {
                 let _ = KillTimer(Some(self.handle), DRAG_SWITCH_TIMER_ID);
@@ -784,7 +826,7 @@ impl Drop for TabControl {
         unsafe {
             let _ = windows::Win32::System::Ole::RevokeDragDrop(self.handle);
         }
-        // アイコンを解放
+        // Release the icons
         for item in &mut self.state.items {
             if let Some(icon) = item.icon.take() {
                 unsafe {
@@ -811,15 +853,17 @@ mod tests {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::System::SystemServices::MK_LBUTTON;
 
-    /// ここでのテストが前提にする「余裕のある帯」の幅。タブ数枚が自然幅のまま収まる。
+    /// The width of the "roomy tab bar" that the tests here assume. A few tabs fit at their
+    /// natural width.
     const ROOMY_BAR: i32 = 800;
 
-    /// HWND を必要としないダミーの TabControl を組み立てるヘルパー。
+    /// Helper that assembles a dummy TabControl that needs no HWND.
     ///
-    /// 帯の幅は**余裕のある値**を入れる。実機の初期値（`TabState::default` ＝ 生成時の
-    /// プレースホルダー幅）のままだと、タブ幅圧縮（#1255）が常に下限まで効いてしまい、
-    /// 幅に関係しないテストまで最小幅のタブを見ることになる。帯の狭さそのものを見る
-    /// テストは `state.client_width` を置き換えてから並べ直す。
+    /// The tab bar width is given a **roomy value**. With the real initial value
+    /// (`TabState::default` = the placeholder width at creation), tab width compression (#1255)
+    /// would always take effect down to the lower limit, and even tests unrelated to width would
+    /// see minimum-width tabs. A test that looks at the narrowness of the tab bar itself replaces
+    /// `state.client_width` and then lays the tabs out again.
     fn make_tab_control() -> TabControl {
         let mut state = Box::<TabState>::default();
         state.client_width = ROOMY_BAR;
@@ -829,9 +873,11 @@ mod tests {
         }
     }
 
-    /// `caption` は帯が今表示している見出しを返し、`set_item_text` で更新され、範囲外は `None`。
+    /// `caption` returns the heading the tab bar currently shows, is updated by `set_item_text`,
+    /// and is `None` when out of range.
     ///
-    /// **落ちる条件**: 挿入時の文字列を保持し続ける実装、範囲外で panic する実装。
+    /// **Fails when:** an implementation that keeps holding the string from insertion, or one that
+    /// panics when out of range.
     #[test]
     fn caption_returns_the_current_heading() {
         let mut tc = make_tab_control();
@@ -854,39 +900,39 @@ mod tests {
         assert_eq!(tc.state.layouts.len(), 1);
         let layout = &tc.state.layouts[0];
 
-        // タブ左端は 0 から始まる
+        // The tab's left edge starts at 0
         assert_eq!(layout.tab_rect.left, 0);
 
-        // アイコン矩形の左端 = left_pad
+        // Left edge of the icon rectangle = left_pad
         assert_eq!(layout.icon_rect.left, TAB_LEFT_PADDING);
         assert_eq!(layout.icon_rect.right, TAB_LEFT_PADDING + TAB_ICON_SIZE);
 
-        // テキスト矩形の左端 = アイコン右端 + icon_gap
+        // Left edge of the text rectangle = right edge of the icon + icon_gap
         assert_eq!(
             layout.text_rect.left,
             TAB_LEFT_PADDING + TAB_ICON_SIZE + TAB_ICON_GAP
         );
 
-        // ×ボタン矩形の右端 = タブ右端 - right_pad
+        // Right edge of the × button rectangle = right edge of the tab - right_pad
         assert_eq!(
             layout.close_btn_rect.right,
             layout.tab_rect.right - TAB_RIGHT_PADDING
         );
 
-        // テキスト矩形の右端 = ×ボタン左端 - close_gap
+        // Right edge of the text rectangle = left edge of the × button - close_gap
         assert_eq!(
             layout.text_rect.right,
             layout.close_btn_rect.left - TAB_CLOSE_GAP
         );
 
-        // タブ高さ
+        // Tab height
         assert_eq!(layout.tab_rect.bottom, TAB_CONTROL_HEIGHT);
     }
 
     #[test]
     fn test_tab_min_width_enforced() {
         let mut tc = make_tab_control();
-        // 空文字列タブ → text_width ≒ 0 → min_width が適用されるはず
+        // Empty-string tab → text_width ≈ 0 → min_width should apply
         tc.insert_tab(0, "", None);
 
         let layout = &tc.state.layouts[0];
@@ -904,7 +950,7 @@ mod tests {
         tc.insert_tab(1, "Tab2", None);
 
         assert_eq!(tc.state.layouts.len(), 2);
-        // 2枚目の left = 1枚目の right
+        // left of the 2nd = right of the 1st
         assert_eq!(
             tc.state.layouts[1].tab_rect.left,
             tc.state.layouts[0].tab_rect.right
@@ -919,7 +965,7 @@ mod tests {
         tc.insert_tab(2, "C", None);
         tc.set_current_sel(2);
 
-        // index=1 を削除 → selected が 2→1 にずれる
+        // Delete index=1 → selected shifts from 2 to 1
         tc.delete_tab(1);
         assert_eq!(tc.state.selected_index, Some(1));
         assert_eq!(tc.state.layouts.len(), 2);
@@ -932,18 +978,19 @@ mod tests {
         tc.insert_tab(1, "B", None);
         tc.set_current_sel(1);
 
-        // 選択中タブを削除 → 前のタブ(0)へ
+        // Delete the selected tab → falls back to the previous tab (0)
         tc.delete_tab(1);
         assert_eq!(tc.state.selected_index, Some(0));
     }
 
-    /// 右クリックメニューの対象タブは、**ポインタが載っていなくても** hover の見た目で
-    /// 描かれる（#1734）。
+    /// The right-click menu's target tab is drawn with the hover look **even when the pointer is
+    /// not on it** (#1734).
     ///
-    /// ポップアップがキャプチャを取ると帯には `WM_MOUSELEAVE` が届いて hover が消えるので、
-    /// これが無いと「他 / 左 / 右を閉じる」を選ぶ瞬間に基準タブの目印が 1 つも無くなる。
-    /// **hover が 0 の状態で測る**のが要点——hover が載ったままの足場では、目印を消しても
-    /// 同じ値が返って緑になる。
+    /// When the popup takes the capture, `WM_MOUSELEAVE` reaches the tab bar and the hover
+    /// disappears, so without this, at the moment of choosing "Close Other Tabs" / "Close Tabs to
+    /// the Left" / "Close Tabs to the Right", there would be no marker of the base tab at all.
+    /// The point is to **measure with hover at 0** — with scaffolding where the hover stays
+    /// applied, removing the marker would return the same value and stay green.
     #[test]
     fn the_context_menu_target_is_drawn_as_hovered() {
         use super::renderer::tab_hover_alpha;
@@ -955,37 +1002,41 @@ mod tests {
         assert_eq!(
             tab_hover_alpha(&tc.state, 1),
             0.0,
-            "前提: hover は載っていない"
+            "premise: no hover is applied"
         );
 
         tc.set_menu_target(Some(1));
         assert_eq!(
             tab_hover_alpha(&tc.state, 1),
             1.0,
-            "対象タブは hover 相当で描く"
+            "the target tab is drawn as if hovered"
         );
         assert_eq!(
             tab_hover_alpha(&tc.state, 0),
             0.0,
-            "対象でないタブは変わらない"
+            "a tab that is not the target does not change"
         );
 
-        // 閉じたら倒す。倒し忘れると目印が居座る（`show_tab_context_menu` の `act` が
-        // 選ばれなくても呼ぶ前提で、ここは状態側の受け口だけを確かめる）。
+        // Clear it on close. If forgotten, the marker stays put (on the premise that `act` of
+        // `show_tab_context_menu` is called even when nothing is chosen, this checks only the
+        // state-side receiver).
         tc.set_menu_target(None);
         assert_eq!(tab_hover_alpha(&tc.state, 1), 0.0);
     }
 
-    /// **メニューの対象の目印はタブの増減へ追随する**（#1734、PR #1998 レビュー P2）。
+    /// **The menu target's marker follows tabs being added or removed** (#1734, PR #1998 review
+    /// P2).
     ///
-    /// 目印は選択と同じく表示 index で持っている。#1991 の自動クローズは**メニューを開いて
-    /// いる間に**タブを減らす（監視イベントと存在確認の非同期な結果が起点で、ポップアップの
-    /// モーダルループがそれを配送する）ので、据え置くと目印が別のタブへ移り、破壊的な項目の
-    /// 唯一の対象表示と実際の対象が食い違う。
+    /// The marker is held as a display index, like the selection. The auto-close of #1991 reduces
+    /// tabs **while the menu is open** (it originates in the asynchronous results of file watching
+    /// events and existence checks, and the popup's modal loop dispatches them), so if left in
+    /// place the marker would move to a different tab, and the only target display for the
+    /// destructive items would disagree with the actual target.
     ///
-    /// **対象自身が消えたときだけは隣へ寄せずに落とす。** コマンド側は押したタブを `view_id`
-    /// で引き直して「消えていたら何もしない」ので、寄せると*何も起きない操作の対象として
-    /// 無関係なタブが光る*。
+    /// **Only when the target itself disappears is the marker dropped rather than shifted to a
+    /// neighbor.** The command side looks the pressed tab up again by `view_id` and "does nothing
+    /// if it is gone", so shifting would make *an unrelated tab light up as the target of an
+    /// operation that does nothing*.
     #[test]
     fn the_context_menu_target_follows_tab_changes() {
         use super::renderer::tab_hover_alpha;
@@ -996,30 +1047,38 @@ mod tests {
             tc.insert_tab(at, name, None);
         }
 
-        // C（index 2）を押した状態で、手前の A が自動クローズされた。
+        // With C (index 2) pressed, the preceding A was auto-closed.
         tc.set_menu_target(Some(2));
         tc.delete_tab(0);
-        assert_eq!(tc.state.menu_target, Some(1), "繰り上がって同じタブを指す");
-        assert_eq!(tab_hover_alpha(&tc.state, 1), 1.0, "光るのは C");
+        assert_eq!(
+            tc.state.menu_target,
+            Some(1),
+            "moves up and points at the same tab"
+        );
+        assert_eq!(
+            tab_hover_alpha(&tc.state, 1),
+            1.0,
+            "C is the one that lights up"
+        );
         assert_eq!(
             tab_hover_alpha(&tc.state, 2),
             0.0,
-            "据え置くとここ（D）が光り、実際の対象と食い違う"
+            "if left in place, this (D) would light up and disagree with the actual target"
         );
 
-        // 後ろのタブが消えても対象は動かない。
+        // Even when a later tab disappears, the target does not move.
         tc.delete_tab(2);
         assert_eq!(tc.state.menu_target, Some(1));
 
-        // 手前に増えた分もずれる。
+        // It also shifts by tabs added in front.
         tc.insert_tab(0, "Z", None);
         assert_eq!(tc.state.menu_target, Some(2));
 
-        // 並べ替えは選択と同じ規則で追随する。
+        // A reorder is followed by the same rule as the selection.
         tc.move_tab(2, 0);
         assert_eq!(tc.state.menu_target, Some(0));
 
-        // **対象自身が消えたら落とす**（隣へ寄せない）。
+        // **If the target itself disappears, drop it** (do not shift to a neighbor).
         tc.delete_tab(0);
         assert_eq!(tc.state.menu_target, None);
         assert_eq!(tab_hover_alpha(&tc.state, 0), 0.0);
@@ -1032,21 +1091,21 @@ mod tests {
         tc.insert_tab(1, "Tab2", None);
 
         let right_of_first = tc.state.layouts[0].tab_rect.right;
-        // 1枚目タブ内の点
+        // A point inside the 1st tab
         let pt1 = POINT {
             x: right_of_first - 1,
             y: 1,
         };
         assert_eq!(tc.hit_test(pt1), Some(0));
 
-        // 2枚目タブ内の点
+        // A point inside the 2nd tab
         let pt2 = POINT {
             x: right_of_first + 1,
             y: 1,
         };
         assert_eq!(tc.hit_test(pt2), Some(1));
 
-        // タブ外
+        // Outside the tabs
         let pt_out = POINT {
             x: tc.state.layouts[1].tab_rect.right + 10,
             y: 1,
@@ -1073,7 +1132,7 @@ mod tests {
         let l = &tc.state.layouts[0];
         let icon_h = l.icon_rect.bottom - l.icon_rect.top;
         assert_eq!(icon_h, TAB_ICON_SIZE);
-        // 縦中央揃え: top と bottom が tab_rect 内で対称
+        // Vertically centered: top and bottom are symmetric within tab_rect
         let expected_top = (TAB_CONTROL_HEIGHT - TAB_ICON_SIZE) / 2;
         assert_eq!(l.icon_rect.top, expected_top);
     }
@@ -1095,7 +1154,7 @@ mod tests {
         tc.insert_tab(0, "A", None);
         tc.set_current_sel(0);
 
-        // 選択中タブ(0) の前に挿入 → selected が 1 にずれる
+        // Insert before the selected tab (0) → selected shifts to 1
         tc.insert_tab(0, "B", None);
         assert_eq!(tc.state.selected_index, Some(1));
     }
@@ -1128,9 +1187,9 @@ mod tests {
         tc.insert_tab(0, "A", None);
         tc.insert_tab(1, "B", None);
         tc.insert_tab(2, "C", None);
-        tc.set_current_sel(0); // A を選択
+        tc.set_current_sel(0); // select A
 
-        // 先頭 A を削除 → B が index=0 に繰り上がり、selected は Some(0) のまま
+        // Delete the first, A → B moves up to index=0, and selected stays Some(0)
         tc.delete_tab(0);
         assert_eq!(tc.state.selected_index, Some(0));
         assert_eq!(tc.state.items[0].caption, "B");
@@ -1148,7 +1207,7 @@ mod tests {
         assert_eq!(tc.state.items.len(), 0);
     }
 
-    /// タブ 3 枚（キャプションは A/B/C）のバー。
+    /// A bar with 3 tabs (captions A/B/C).
     fn tab_control_with_abc() -> TabControl {
         let mut tc = make_tab_control();
         for (i, caption) in ["A", "B", "C"].iter().enumerate() {
@@ -1161,32 +1220,32 @@ mod tests {
         tc.state.items.iter().map(|i| i.caption.as_str()).collect()
     }
 
-    /// hover を直接組み立てる（#682）。ダミーの `HWND` ではフェードが即座に終端へ落ちるので、
-    /// これだけで「hover し切った状態」になる。
+    /// Assembles the hover directly (#682). With a dummy `HWND` the fade drops straight to its end,
+    /// so this alone yields the "fully hovered state".
     fn set_hover(tc: &mut TabControl, target: Option<TabHoverTarget>, close: Option<usize>) {
         let hc = tc.state.colors.high_contrast;
         tc.state.hover.set_target(tc.handle, target, hc);
         tc.state.close_hover.set_target(tc.handle, close, hc);
     }
 
-    /// 並べ替えは items だけでなく配置も作り直す（#901）。
-    /// 幅はキャプションで変わるので、動かしたあとのヒットテストが新しい並びを指す。
+    /// A reorder rebuilds not only items but the layout too (#901).
+    /// Widths vary with the caption, so the hit test after the move points at the new order.
     #[test]
     fn test_move_tab_reorders_items_and_layout() {
         let mut tc = tab_control_with_abc();
         tc.set_current_sel(1); // B
 
-        tc.move_tab(0, 2); // A を末尾へ → [B, C, A]
+        tc.move_tab(0, 2); // A to the end → [B, C, A]
 
         assert_eq!(captions(&tc), vec!["B", "C", "A"]);
         assert_eq!(tc.state.layouts.len(), 3);
-        // 先頭タブ内の点は B を指す。
+        // A point inside the first tab points at B.
         let pt = POINT {
             x: tc.state.layouts[0].tab_rect.right - 1,
             y: 1,
         };
         assert_eq!(tc.hit_test(pt), Some(0));
-        // 配置は左詰めで詰め直されている。
+        // The layout has been repacked left-aligned.
         assert_eq!(tc.state.layouts[0].tab_rect.left, 0);
         assert_eq!(
             tc.state.layouts[1].tab_rect.left,
@@ -1194,24 +1253,25 @@ mod tests {
         );
     }
 
-    /// 選択中タブは index ではなく**同一性**で追随する（#901）。
+    /// The selected tab follows by **identity**, not by index (#901).
     #[test]
     fn test_move_tab_selection_follows_the_same_tab() {
-        // 掴んだタブ自身が選択中なら、選択は移動先へ付いていく。
+        // If the grabbed tab itself is selected, the selection goes along to the destination.
         let mut tc = tab_control_with_abc();
         tc.set_current_sel(0);
         tc.move_tab(0, 2);
         assert_eq!(tc.state.selected_index, Some(2));
 
-        // 追い越された側が選択中なら、index がずれて同じタブを指し続ける。
+        // If the tab that was passed is selected, the index shifts and it keeps pointing at the
+        // same tab.
         let mut tc = tab_control_with_abc();
         tc.set_current_sel(1); // B
-        tc.move_tab(2, 0); // C を先頭へ → [C, A, B]
+        tc.move_tab(2, 0); // C to the front → [C, A, B]
         assert_eq!(captions(&tc), vec!["C", "A", "B"]);
-        assert_eq!(tc.state.selected_index, Some(2), "B を指したまま");
+        assert_eq!(tc.state.selected_index, Some(2), "still points at B");
     }
 
-    /// 動かない指定では並びも選択も触らない。
+    /// A specification that moves nothing touches neither the order nor the selection.
     #[test]
     fn test_move_tab_ignores_no_op_and_out_of_range() {
         let mut tc = tab_control_with_abc();
@@ -1225,11 +1285,13 @@ mod tests {
         assert_eq!(tc.state.selected_index, Some(1));
     }
 
-    /// キャプチャを奪われたら、ドラッグだけでなく**押下ごと**畳む（#901, PR#1245 レビュー指摘）。
+    /// When the capture is taken away, dismiss **the whole press**, not only the drag (#901,
+    /// PR#1245 review comment).
     ///
-    /// `drag` だけ消して押下を残すと中止になっていない: 奪った側が解放してポインタが戻れば
-    /// 残った開始点からドラッグを再開でき、そのまま `WM_LBUTTONUP` が届けば通常のクリック経路に
-    /// 入って、中止したはずのタブを選択／クローズしてしまう。
+    /// Clearing only `drag` and leaving the press is not a cancellation: if the taker releases and
+    /// the pointer comes back, the drag can resume from the remaining start point, and if a
+    /// `WM_LBUTTONUP` arrives as is it enters the normal click path and selects/closes the tab
+    /// that was supposed to have been canceled.
     #[test]
     fn test_capture_loss_cancels_the_whole_press() {
         let mut tc = tab_control_with_abc();
@@ -1246,18 +1308,19 @@ mod tests {
 
         event_handler::handle_capture_changed(&mut tc.state, HWND(std::ptr::null_mut()));
 
-        assert!(tc.state.drag.is_none(), "ドラッグが残った");
+        assert!(tc.state.drag.is_none(), "the drag remained");
         assert_eq!(
             tc.state.pressed_tab_index, None,
-            "押下が残ると WM_LBUTTONUP でクリックが成立してしまう"
+            "if the press remains, a click is established on WM_LBUTTONUP"
         );
         assert!(
             tc.state.press_origin.is_none(),
-            "開始点が残るとドラッグを再開できてしまう"
+            "if the start point remains, the drag can resume"
         );
     }
 
-    /// 掴んでいなくても（ドラッグ前の押下だけでも）キャプチャ喪失で押下は消える。
+    /// Even without grabbing (even a mere press before the drag), losing the capture clears the
+    /// press.
     #[test]
     fn test_capture_loss_cancels_a_press_that_never_became_a_drag() {
         let mut tc = tab_control_with_abc();
@@ -1270,10 +1333,11 @@ mod tests {
         assert!(tc.state.press_origin.is_none());
     }
 
-    /// タブが増減したら掴んでいた index も捨てる（#901）。
+    /// When tabs are added or removed, the grabbed index is discarded too (#901).
     ///
-    /// 掴んだままでもキーボードやジョブ完了で並びは変わる（ドラッグ中の `Ctrl+Insert` など）。
-    /// index を持ち越すと、離した時点で**別のタブ**を動かしてしまう。
+    /// Even while grabbing, the order can change through the keyboard or job completion (such as
+    /// `Ctrl+Insert` during a drag). Carrying the index over would move **a different tab** at the
+    /// moment of release.
     #[test]
     fn test_insert_and_delete_forget_an_in_flight_press() {
         for change in ["insert", "delete"] {
@@ -1294,14 +1358,14 @@ mod tests {
                 _ => tc.delete_tab(0),
             }
 
-            assert!(tc.state.drag.is_none(), "{change} でドラッグが残った");
+            assert!(tc.state.drag.is_none(), "the drag remained after {change}");
             assert_eq!(tc.state.pressed_tab_index, None, "{change}");
             assert!(tc.state.press_origin.is_none(), "{change}");
         }
     }
 
-    /// 並べ替えでタブの位置が変わるため、ホバーとドラッグは引き継がない（#901）。
-    /// 引き継ぐと、カーソルの下に無いタブが hover 色で描かれたままになる。
+    /// A reorder changes tab positions, so hover and drag are not carried over (#901).
+    /// Carrying them over would leave a tab that is not under the cursor drawn in the hover color.
     #[test]
     fn test_move_tab_drops_transient_pointer_state() {
         let mut tc = tab_control_with_abc();
@@ -1326,11 +1390,13 @@ mod tests {
         assert!(tc.state.drag.is_none());
     }
 
-    /// ファイルドラッグの滞留先（#1498）も表示順の index なので、タブの増減・並べ替えで捨てる。
+    /// The dwelling target of a file drag (#1498) is also a display-order index, so it is discarded
+    /// when tabs are added, removed or reordered.
     ///
-    /// 持ち越すと 700ms 後に**その index のタブ**へ切り替わる——並びが変わっていれば、
-    /// カーソルの下に無い別のタブが表に出る。押下（#901）と違って離すまで待つ必要が無く、
-    /// 背景のジョブがタブを 1 枚閉じただけでも起きる。
+    /// Carried over, it would switch to **the tab at that index** after 700ms — if the order has
+    /// changed, a different tab that is not under the cursor would come to the front. Unlike a
+    /// press (#901) there is no need to wait for a release, and it can happen even when a
+    /// background job merely closes one tab.
     #[test]
     fn tab_list_changes_forget_the_pending_drag_switch() {
         for change in ["insert", "delete", "move"] {
@@ -1344,12 +1410,18 @@ mod tests {
                 _ => tc.move_tab(0, 2),
             }
 
-            assert_eq!(tc.state.drag_hover_tab, None, "{change} で滞留先が残った");
-            assert!(!tc.state.drag_switch_timer, "{change} でタイマーが残った");
+            assert_eq!(
+                tc.state.drag_hover_tab, None,
+                "the dwelling target remained after {change}"
+            );
+            assert!(
+                !tc.state.drag_switch_timer,
+                "the timer remained after {change}"
+            );
         }
     }
 
-    /// クライアント座標を `WM_LBUTTONDOWN` などの `LPARAM` へ詰める。
+    /// Packs client coordinates into the `LPARAM` of `WM_LBUTTONDOWN` and the like.
     fn lparam_of(pt: POINT) -> LPARAM {
         LPARAM(((pt.y as isize) << 16) | (pt.x as isize & 0xFFFF))
     }
@@ -1361,14 +1433,15 @@ mod tests {
         }
     }
 
-    /// タブ 3 枚を余裕のある幅の帯へ並べたバー（圧縮は効かない）。
+    /// A bar with 3 tabs laid out in a roomy tab bar (compression does not take effect).
     fn wide_bar_with_abc() -> TabControl {
         tab_control_with_abc()
     }
 
-    /// 最小幅まで詰めても収まらない枚数を狭い帯へ並べたバー（#1255 の圧縮が下限で止まる状態）。
+    /// A bar with a tab count that does not fit even at the minimum width, laid out in a narrow
+    /// tab bar (the state where the compression of #1255 stops at its lower limit).
     ///
-    /// この枚数では横スクロール（#1257）へ切り替わり、シェブロンが出る。
+    /// At this count it switches to horizontal scrolling (#1257), and the chevrons appear.
     fn overflowing_bar() -> TabControl {
         let mut tc = make_tab_control();
         tc.state.client_width = 200;
@@ -1377,7 +1450,7 @@ mod tests {
         }
         assert!(
             tc.state.geometry.overflow && tc.state.geometry.max_scroll > 0,
-            "この幅・枚数ではタブ列が窓を超える前提のヘルパー"
+            "a helper that assumes the tab strip exceeds the viewport at this width and count"
         );
         tc
     }
@@ -1390,18 +1463,18 @@ mod tests {
         ))
     }
 
-    /// `WM_MOUSEWHEEL` の `WPARAM`（上位ワードが回転量）。
+    /// The `WPARAM` of `WM_MOUSEWHEEL` (the high word is the rotation amount).
     fn wheel_wparam(delta: i32) -> WPARAM {
         WPARAM((delta as i16 as u16 as usize) << 16)
     }
 
-    /// タブ全体が窓の中に収まっているか。
+    /// Whether the whole tab fits inside the viewport.
     fn fully_visible(tc: &TabControl, index: usize) -> bool {
         let r = tc.state.layouts[index].tab_rect;
         r.left >= tc.state.geometry.viewport_left && r.right <= tc.state.geometry.viewport_right
     }
 
-    /// ▶ を 1 回押す。
+    /// Presses the ▶ once.
     fn click_chevron(tc: &mut TabControl, dir: scroll::ScrollDir) {
         let pt = lparam_of(scroll_button_center(tc, dir));
         unsafe {
@@ -1419,21 +1492,22 @@ mod tests {
         )
     }
 
-    /// 「+」ボタン（#679）は末尾タブの右に出て、タブとは重ならない。
+    /// The "+" button (#679) appears to the right of the last tab and does not overlap the tabs.
     #[test]
     fn the_new_tab_button_sits_after_the_last_tab() {
         let tc = wide_bar_with_abc();
         let plus = new_tab_rect(&tc);
         assert!(
             plus.left >= tc.state.layouts[2].tab_rect.right,
-            "末尾タブの右"
+            "to the right of the last tab"
         );
-        assert!(plus.right <= tc.state.client_width, "帯の内側");
-        // ボタンの上はどのタブでもない。
+        assert!(plus.right <= tc.state.client_width, "inside the tab bar");
+        // Over the button is no tab.
         assert_eq!(tc.hit_test(center(plus)), None);
     }
 
-    /// 「+」の押下はタブを掴まない（#679）。掴むと、そのままドラッグ並べ替え（#901）が始まる。
+    /// Pressing the "+" does not grab a tab (#679). If it grabbed one, a drag reorder (#901) would
+    /// start as is.
     #[test]
     fn pressing_the_new_tab_button_never_grabs_a_tab() {
         let mut tc = wide_bar_with_abc();
@@ -1443,19 +1517,21 @@ mod tests {
             event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(plus));
         }
 
-        assert!(tc.state.pressed_new_tab, "+ の押下として記録される");
+        assert!(tc.state.pressed_new_tab, "recorded as a press of the +");
         assert_eq!(tc.state.pressed_tab_index, None);
         assert!(
             tc.state.press_origin.is_none(),
-            "開始点が残るとしきい値を超えた時点でドラッグが始まる"
+            "if the start point remains, a drag starts once the threshold is exceeded"
         );
         assert!(tc.state.drag.is_none());
     }
 
-    /// 溢れていても + とシェブロンの下にタブは来ない（#1257）。
+    /// Even when overflowing, no tab comes under the + and the chevrons (#1257).
     ///
-    /// #679 の頃はタブ列が帯いっぱいまで伸びて + へ重なり、「重なりでは + を優先する」規則で
-    /// 凌いでいた。横スクロールでは付属物のぶんを窓から外して確保するので、そもそも重ならない。
+    /// In the days of #679 the tab strip stretched to fill the tab bar and overlapped the +, which
+    /// was handled with the rule "prefer the + on overlap". With horizontal scrolling the room for
+    /// the attachments is secured by excluding it from the viewport, so they do not overlap in the
+    /// first place.
     #[test]
     fn the_bar_furniture_never_has_a_tab_underneath() {
         let mut tc = overflowing_bar();
@@ -1472,15 +1548,15 @@ mod tests {
         ));
 
         for (name, pt) in [("+", plus), ("◀", back), ("▶", forward)] {
-            assert_eq!(tc.hit_test(pt), None, "{name} の下でタブが当たった");
+            assert_eq!(tc.hit_test(pt), None, "a tab was hit under the {name}");
             assert_eq!(
                 event_handler::close_target(&tc.state, pt),
                 None,
-                "{name} の中クリックでタブが閉じる"
+                "a middle click on the {name} closes a tab"
             );
         }
 
-        // 押下でもタブを掴まない（掴むとそのままドラッグ並べ替えが始まる, #901）。
+        // A press does not grab a tab either (grabbing would start a drag reorder as is, #901).
         unsafe {
             event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(plus));
         }
@@ -1495,42 +1571,48 @@ mod tests {
         assert!(!tc.state.pressed_new_tab);
     }
 
-    /// 窓の外へ出たタブは掴めないし閉じられない（#1257）。
+    /// A tab that went outside the viewport can be neither grabbed nor closed (#1257).
     ///
-    /// 配置は窓の外まで続いているので、矩形だけで判定すると**見えていないタブ**が
-    /// 中クリックで閉じる。判定は `tab_at` 1 か所へ寄せてある。
+    /// The layout continues beyond the viewport, so judging only by rectangles would let an
+    /// **invisible tab** be closed by a middle click. The judgment is gathered in one place,
+    /// `tab_at`.
     #[test]
     fn tabs_outside_the_viewport_cannot_be_clicked() {
         let mut tc = overflowing_bar();
-        // 末尾まで送る ＝ 先頭タブが窓の左外へ出る。
+        // Scroll to the end = the first tab goes out to the left of the viewport.
         let max = tc.state.geometry.max_scroll;
-        assert!(max > 0, "この幅・枚数では送れる前提のテスト");
+        assert!(
+            max > 0,
+            "a test that assumes scrolling is possible at this width and count"
+        );
         assert!(scroll::set_scroll(&mut tc.state, max));
 
         let first = tc.state.layouts[0].tab_rect;
         assert!(
             first.right <= tc.state.geometry.viewport_left,
-            "窓の外に出た"
+            "went outside the viewport"
         );
         assert_eq!(tc.hit_test(center(first)), None);
         assert_eq!(event_handler::close_target(&tc.state, center(first)), None);
 
-        // 窓の中に居るタブは従来どおり当たる。
+        // A tab inside the viewport is hit as before.
         let last = tc.state.layouts.last().unwrap().tab_rect;
         assert_eq!(tc.hit_test(center(last)), Some(tc.state.items.len() - 1));
     }
 
-    /// 最小幅でも収まらない枚数でも、**マウスだけでどのタブも選べて閉じられる**（受け入れ条件, #1257）。
+    /// Even with a tab count that does not fit at the minimum width, **every tab can be selected
+    /// and closed with the mouse alone** (acceptance condition, #1257).
     ///
-    /// 送った先で当たり判定と×が付いてくることまで見る。矩形が動くだけで判定が追随しなければ、
-    /// 「見えているのに押せないタブ」が残る。
+    /// It checks even that the hit test and the × follow to where it was scrolled. If only the
+    /// rectangles moved and the judgment did not follow, "tabs that are visible but cannot be
+    /// pressed" would remain.
     #[test]
     fn every_tab_becomes_reachable_by_scrolling() {
         let mut tc = overflowing_bar();
         let count = tc.state.items.len();
         assert!(
             (0..count).any(|i| !fully_visible(&tc, i)),
-            "最初から全部見えているなら到達手段を検証できない"
+            "if everything is visible from the start, the means of reaching cannot be verified"
         );
 
         let mut selectable = vec![false; count];
@@ -1548,43 +1630,45 @@ mod tests {
             let before = tc.state.scroll_x;
             click_chevron(&mut tc, scroll::ScrollDir::Right);
             if tc.state.scroll_x == before {
-                break; // 末尾まで送り切った
+                break; // scrolled all the way to the end
             }
         }
 
         assert!(
             selectable.iter().all(|&ok| ok),
-            "選べないタブが残った: {selectable:?}"
+            "tabs that cannot be selected remain: {selectable:?}"
         );
         assert!(
             closable.iter().all(|&ok| ok),
-            "閉じられないタブが残った: {closable:?}"
+            "tabs that cannot be closed remain: {closable:?}"
         );
     }
 
-    /// シェブロン 1 回で、切れていたタブがまるごと見える（#1257）。
+    /// One chevron click makes a previously cut-off tab fully visible (#1257).
     #[test]
     fn one_chevron_click_reveals_the_next_tab() {
         let mut tc = overflowing_bar();
         let cut = (0..tc.state.items.len())
             .find(|&i| !fully_visible(&tc, i))
-            .expect("切れているタブがある前提");
+            .expect("assumes there is a cut-off tab");
 
         click_chevron(&mut tc, scroll::ScrollDir::Right);
-        assert!(fully_visible(&tc, cut), "切れていたタブが出てこない");
+        assert!(fully_visible(&tc, cut), "the cut-off tab did not come out");
 
-        // 戻せば元の位置に戻る（送り量は状態として溜め込むが、行き来は対称）。
+        // Going back returns to the original position (the scroll offset is accumulated as
+        // state, but going and returning is symmetric).
         click_chevron(&mut tc, scroll::ScrollDir::Left);
         assert_eq!(tc.state.scroll_x, 0);
     }
 
-    /// 端のシェブロンは無効 ＝ 押しても動かず、hover でも光らない（#1257）。
+    /// A chevron at the end is disabled = pressing does not move it, and hover does not light it
+    /// up (#1257).
     #[test]
     fn a_chevron_at_the_end_neither_scrolls_nor_lights_up() {
         let mut tc = overflowing_bar();
         let back = lparam_of(scroll_button_center(&tc, scroll::ScrollDir::Left));
 
-        // 先頭では ◀ が無効。
+        // At the start the ◀ is disabled.
         unsafe {
             event_handler::handle_mouse_move(
                 &mut tc.state,
@@ -1594,11 +1678,11 @@ mod tests {
                 back,
             );
         }
-        assert_eq!(tc.state.hover.target(), None, "無効なのに光った");
+        assert_eq!(tc.state.hover.target(), None, "lit up although disabled");
         click_chevron(&mut tc, scroll::ScrollDir::Left);
         assert_eq!(tc.state.scroll_x, 0);
 
-        // 送った後は有効になる。
+        // After scrolling it becomes enabled.
         let max = tc.state.geometry.max_scroll;
         assert!(scroll::set_scroll(&mut tc.state, max));
         unsafe {
@@ -1615,19 +1699,22 @@ mod tests {
             Some(TabHoverTarget::Scroll(scroll::ScrollDir::Left))
         );
 
-        // 末尾では ▶ が無効。
+        // At the end the ▶ is disabled.
         click_chevron(&mut tc, scroll::ScrollDir::Right);
         assert_eq!(tc.state.scroll_x, max);
     }
 
-    /// ホイールで送れて、両端で止まる（#1257）。
+    /// The wheel can scroll, and stops at both ends (#1257).
     #[test]
     fn the_wheel_scrolls_the_strip_and_stops_at_both_ends() {
         let mut tc = overflowing_bar();
         unsafe {
             event_handler::handle_mouse_wheel(&mut tc.state, tc.handle, wheel_wparam(-120));
         }
-        assert!(tc.state.scroll_x > 0, "手前へ回しても送られない");
+        assert!(
+            tc.state.scroll_x > 0,
+            "does not scroll even when turned toward the user"
+        );
 
         for _ in 0..20 {
             unsafe {
@@ -1636,7 +1723,7 @@ mod tests {
         }
         assert_eq!(
             tc.state.scroll_x, tc.state.geometry.max_scroll,
-            "末尾で止まる"
+            "stops at the end"
         );
 
         for _ in 0..20 {
@@ -1644,57 +1731,68 @@ mod tests {
                 event_handler::handle_mouse_wheel(&mut tc.state, tc.handle, wheel_wparam(120));
             }
         }
-        assert_eq!(tc.state.scroll_x, 0, "先頭で止まる");
+        assert_eq!(tc.state.scroll_x, 0, "stops at the start");
     }
 
-    /// 窓の外のタブへ切り替えたら、そのタブが見えるところまで送る（#1257）。
+    /// When switching to a tab outside the viewport, scroll until that tab is visible (#1257).
     ///
-    /// `Ctrl+Tab` のようにキーボードから選ばれた場合の経路。選択だけ動いて帯が動かないと、
-    /// どのタブに居るのか分からなくなる。
+    /// The path taken when it is chosen from the keyboard, as with `Ctrl+Tab`. If only the
+    /// selection moved and the tab bar did not, it would become unclear which tab one is on.
     #[test]
     fn switching_to_a_tab_outside_the_viewport_scrolls_it_into_view() {
         let mut tc = overflowing_bar();
         let last = tc.state.items.len() - 1;
         assert!(
             !fully_visible(&tc, last),
-            "最初から見えていたら検証にならない"
+            "it would not be a verification if it were visible from the start"
         );
 
         tc.set_current_sel(last);
-        assert!(fully_visible(&tc, last), "末尾タブが窓の外のまま");
+        assert!(
+            fully_visible(&tc, last),
+            "the last tab stays outside the viewport"
+        );
 
         tc.set_current_sel(0);
         assert!(fully_visible(&tc, 0));
-        assert_eq!(tc.state.scroll_x, 0, "先頭タブなら送りも先頭へ戻る");
+        assert_eq!(
+            tc.state.scroll_x, 0,
+            "for the first tab the scroll returns to the start too"
+        );
     }
 
-    /// 選択が**変わっていない**押し直しでは送らない（#1257）。
+    /// Setting a selection that has **not changed** again does not scroll (#1257).
     ///
-    /// `update_active_tab_text` はキャプションを差し替えるたびに `set_current_sel` を同じ
-    /// index で呼ぶ。ここで送ると、手で送った位置が背景の列挙完了のたびに巻き戻る。
+    /// `update_active_tab_text` calls `set_current_sel` with the same index every time it swaps a
+    /// caption. Scrolling here would roll back the manually scrolled position every time a
+    /// background listing completes.
     #[test]
     fn re_asserting_the_same_selection_does_not_rewind_the_scroll() {
         let mut tc = overflowing_bar();
         tc.set_current_sel(0);
         assert_eq!(tc.state.scroll_x, 0);
 
-        // 手で末尾まで送る。
+        // Scroll to the end by hand.
         let max = tc.state.geometry.max_scroll;
         assert!(scroll::set_scroll(&mut tc.state, max));
 
-        // キャプション更新の経路（`set_item_text` → `set_current_sel` の押し直し）。
+        // The caption-update path (`set_item_text` → setting `set_current_sel` again).
         tc.set_item_text(0, "Renamed");
         tc.set_current_sel(0);
-        assert_eq!(tc.state.scroll_x, max, "送った位置が巻き戻った");
+        assert_eq!(
+            tc.state.scroll_x, max,
+            "the scrolled position was rolled back"
+        );
 
-        // 選択が動いたときは従来どおり送る。
+        // When the selection moves, it scrolls as before.
         tc.set_current_sel(1);
         assert!(fully_visible(&tc, 1));
     }
 
-    /// 帯が広がって溢れが解消したら、送りは 0 に戻る（#1257）。
+    /// When the tab bar widens and the overflow is resolved, the scroll returns to 0 (#1257).
     ///
-    /// 送り量を溜めたままだと、収まっているのにタブが左へずれて空白が空く。
+    /// If the scroll offset were kept, the tabs would be shifted left and leave a blank even
+    /// though they fit.
     #[test]
     fn widening_the_bar_rewinds_the_scroll() {
         let mut tc = overflowing_bar();
@@ -1704,15 +1802,23 @@ mod tests {
         tc.state.client_width = ROOMY_BAR;
         layout::recompute(&mut tc.state, tc.handle);
 
-        assert!(!tc.state.geometry.overflow, "広げたのに溢れたまま");
+        assert!(
+            !tc.state.geometry.overflow,
+            "still overflowing although widened"
+        );
         assert_eq!(tc.state.scroll_x, 0);
-        assert_eq!(tc.state.layouts[0].tab_rect.left, 0, "左端から並び直す");
+        assert_eq!(
+            tc.state.layouts[0].tab_rect.left, 0,
+            "lines up again from the left edge"
+        );
     }
 
-    /// 端まで運ぶと帯が送られ、掴んだタブはポインタの下に留まる（#1257 × #901）。
+    /// Carrying a tab to the edge scrolls the tab bar, and the grabbed tab stays under the pointer
+    /// (#1257 × #901).
     ///
-    /// 移動量をクライアント座標の差分で持つと、送りで配置が左へずれたぶん掴んだタブだけが
-    /// 帯と一緒に流れていく。開始点をタブ列座標で持つのはこれを打ち消すため。
+    /// If the movement were held as a difference in client coordinates, only the grabbed tab would
+    /// flow along with the tab bar by the amount the layout shifted left. The start point is held
+    /// in tab strip coordinates to cancel this out.
     #[test]
     fn dragging_past_the_edge_scrolls_the_strip_under_the_grabbed_tab() {
         let mut tc = overflowing_bar();
@@ -1722,7 +1828,7 @@ mod tests {
             event_handler::handle_lbutton_down(&mut tc.state, tc.handle, lparam_of(start));
         }
 
-        // 窓の右端より外へ運ぶ。
+        // Carry it past the right edge of the viewport.
         let beyond = POINT {
             x: tc.state.geometry.viewport_right + 20,
             y: start.y,
@@ -1736,27 +1842,42 @@ mod tests {
                 lparam_of(beyond),
             );
         }
-        assert!(tc.state.drag.is_some(), "しきい値を超えたのに掴めていない");
-        assert!(tc.state.drag_scroll_timer, "端に触れたのに送りが始まらない");
+        assert!(
+            tc.state.drag.is_some(),
+            "not grabbed although the threshold was exceeded"
+        );
+        assert!(
+            tc.state.drag_scroll_timer,
+            "scrolling did not start although the edge was touched"
+        );
 
-        // 掴んだタブを描く位置（丸める前）は送りで動かない。
+        // The position at which the grabbed tab is drawn (before clamping) does not move with the
+        // scroll.
         let painted = |tc: &TabControl| {
             let d = tc.state.drag.as_ref().unwrap();
             tc.state.layouts[d.index].tab_rect.left + d.dx
         };
         let before = (tc.state.scroll_x, painted(&tc));
         event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
-        assert!(tc.state.scroll_x > before.0, "送られなかった");
-        assert_eq!(painted(&tc), before.1, "掴んだタブが帯と一緒に流れた");
+        assert!(tc.state.scroll_x > before.0, "did not scroll");
+        assert_eq!(
+            painted(&tc),
+            before.1,
+            "the grabbed tab flowed along with the tab bar"
+        );
 
-        // 末尾まで送ったらタイマーは畳む（帯だけが動き続けない）。
+        // Once scrolled to the end, dismiss the timer (so that only the tab bar does not keep
+        // moving).
         for _ in 0..500 {
             event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
         }
         assert_eq!(tc.state.scroll_x, tc.state.geometry.max_scroll);
-        assert!(!tc.state.drag_scroll_timer, "端でタイマーが残った");
+        assert!(
+            !tc.state.drag_scroll_timer,
+            "the timer remained at the edge"
+        );
 
-        // 末尾まで送ったので、末尾のスロットへ落とせる。
+        // Scrolled to the end, so it can be dropped into the slot at the end.
         let d = tc.state.drag.as_ref().unwrap();
         assert_eq!(
             drag::drop_index(&tc.state.layouts, d.index, d.dx, &tc.state.geometry),
@@ -1764,7 +1885,8 @@ mod tests {
         );
     }
 
-    /// 掴んだ状態を捨てたら端送りも止まる（#1257）。残すと帯だけが動き続ける。
+    /// When the grabbed state is discarded, edge scrolling stops too (#1257). If left, only the tab
+    /// bar keeps moving.
     #[test]
     fn losing_the_press_stops_the_edge_scrolling() {
         for cancel in ["capture", "delete"] {
@@ -1784,7 +1906,7 @@ mod tests {
                     beyond,
                 );
             }
-            assert!(tc.state.drag_scroll_timer, "{cancel}: 前提が崩れた");
+            assert!(tc.state.drag_scroll_timer, "{cancel}: the premise broke");
 
             match cancel {
                 "capture" => {
@@ -1792,11 +1914,15 @@ mod tests {
                 }
                 _ => tc.delete_tab(0),
             }
-            assert!(!tc.state.drag_scroll_timer, "{cancel} で送りが残った");
+            assert!(
+                !tc.state.drag_scroll_timer,
+                "scrolling remained after {cancel}"
+            );
         }
     }
 
-    /// 「+」から外れた位置で離したら発火しない（#679）。押下は必ず畳む。
+    /// Releasing at a position away from the "+" does not fire (#679). The press is always
+    /// dismissed.
     #[test]
     fn releasing_away_from_the_new_tab_button_cancels_it() {
         let mut tc = wide_bar_with_abc();
@@ -1807,14 +1933,18 @@ mod tests {
             event_handler::handle_lbutton_up(&mut tc.state, tc.handle, on_first_tab);
         }
 
-        assert!(!tc.state.pressed_new_tab, "押下が残ると次の離しで発火する");
+        assert!(
+            !tc.state.pressed_new_tab,
+            "if the press remains, it fires on the next release"
+        );
         assert_eq!(
             tc.state.selected_index, None,
-            "+ の押下から抜けた先でタブを選ばない"
+            "no tab is selected where the release landed after leaving the press on the +"
         );
     }
 
-    /// キャプチャを奪われたら + の押下も畳む（#901 と同じ理由, #679）。
+    /// When the capture is taken away, the press of the + is dismissed too (the same reason as
+    /// #901, #679).
     #[test]
     fn capture_loss_cancels_a_new_tab_press() {
         let mut tc = wide_bar_with_abc();
@@ -1825,7 +1955,8 @@ mod tests {
         assert!(!tc.state.pressed_new_tab);
     }
 
-    /// 「+」の hover はタブの hover と排他（#679）。両方点くと重なった位置で二重に光る。
+    /// The hover of the "+" is exclusive with the hover of a tab (#679). If both lit up, they would
+    /// light twice at an overlapping position.
     #[test]
     fn hovering_the_new_tab_button_clears_the_tab_hover() {
         let mut tc = wide_bar_with_abc();
@@ -1846,7 +1977,7 @@ mod tests {
         assert_eq!(tc.state.close_hover.target(), None);
     }
 
-    /// 帯から出たら + の hover も消える（#679）。
+    /// Leaving the tab bar clears the hover of the + too (#679).
     #[test]
     fn leaving_the_bar_clears_the_new_tab_hover() {
         let mut tc = wide_bar_with_abc();
@@ -1859,11 +1990,12 @@ mod tests {
         assert_eq!(tc.state.hover.target(), None);
     }
 
-    /// 読み込み中の印は index ではなく項目に付く（#679）。並べ替え・挿入・削除で追随する。
+    /// The loading mark attaches to the item, not to the index (#679). It follows reorders,
+    /// insertions and deletions.
     #[test]
     fn the_loading_mark_belongs_to_the_tab_not_to_its_position() {
         let mut tc = tab_control_with_abc();
-        tc.set_tab_loading(2, true); // C が列挙中
+        tc.set_tab_loading(2, true); // C is listing
 
         tc.move_tab(2, 0); // [C, A, B]
         assert_eq!(loading_flags(&tc), vec![true, false, false]);
@@ -1872,14 +2004,15 @@ mod tests {
         assert_eq!(
             loading_flags(&tc),
             vec![false, true, false, false],
-            "新しいタブは読み込み中ではなく、C の印は 1 つ右へずれる"
+            "the new tab is not loading, and C's mark shifts one to the right"
         );
 
         tc.delete_tab(0); // [C, A, B]
         assert_eq!(loading_flags(&tc), vec![true, false, false]);
     }
 
-    /// 範囲外の index は黙って捨てる（タブが消えた後に完了通知が届く経路がある）。
+    /// An out-of-range index is silently discarded (there is a path where the completion
+    /// notification arrives after the tab is gone).
     #[test]
     fn setting_loading_out_of_range_is_ignored() {
         let mut tc = tab_control_with_abc();
@@ -1891,17 +2024,18 @@ mod tests {
         tc.state.items.iter().map(|i| i.loading).collect()
     }
 
-    /// タブ列の右端（＝並んでいる全タブの合計幅）。
+    /// The right end of the tab strip (= the total width of all tabs lined up).
     fn strip_width(tc: &TabControl) -> i32 {
         tc.state.layouts.last().map_or(0, |l| l.tab_rect.right)
     }
 
-    /// タブに使える幅（+ ボタンのぶんを除いた帯）。
+    /// The width tabs can use (the tab bar minus the room for the + button).
     fn usable_width(tc: &TabControl) -> i32 {
         tc.state.client_width - new_tab_button::reserved_width(tc.state.dpi)
     }
 
-    /// キャプションの長いタブを `count` 枚並べたバー。既定の帯では 4 枚目あたりから圧縮が効く。
+    /// A bar with `count` tabs with long captions. In the default tab bar, compression takes effect
+    /// from around the 4th tab.
     fn bar_with_long_captions(count: usize) -> TabControl {
         let mut tc = make_tab_control();
         for i in 0..count {
@@ -1910,20 +2044,21 @@ mod tests {
         tc
     }
 
-    /// タブが増えたら幅を詰めて全タブを帯に収める（#1255）。
+    /// As tabs increase, squeeze the widths so that all tabs fit in the tab bar (#1255).
     ///
-    /// 収まっていれば、どのタブもクリックで選択でき、×も押せる。帯との重なりで決まる
-    /// 支援技術への `OFFSCREEN` 報告（#1222）も、これで「見えている」に揃う。
+    /// If they fit, every tab can be selected by a click and the × can be pressed. The `OFFSCREEN`
+    /// report to assistive technology (#1222), which is decided by overlap with the tab bar, is
+    /// thereby also aligned to "visible".
     #[test]
     fn every_tab_stays_reachable_once_they_shrink_to_fit() {
         let tc = bar_with_long_captions(10);
         assert!(
             strip_width(&tc) > usable_width(&tc) / 2,
-            "圧縮が効かないほど短いキャプションでは前提が崩れる"
+            "the premise breaks with captions so short that compression does not take effect"
         );
         assert!(
             strip_width(&tc) <= usable_width(&tc),
-            "タブ列が帯からはみ出した: {} > {}",
+            "the tab strip stuck out of the tab bar: {} > {}",
             strip_width(&tc),
             usable_width(&tc)
         );
@@ -1933,61 +2068,71 @@ mod tests {
             assert_eq!(
                 tc.hit_test(center(l.tab_rect)),
                 Some(i),
-                "{i} 枚目を選べない"
+                "tab {i} cannot be selected"
             );
-            // ×は自分のタブの内側にあり、その上でも同じタブが当たる（閉じる経路）。
+            // The × is inside its own tab, and the same tab is hit over it too (the close path).
             assert!(
                 l.close_btn_rect.left >= l.tab_rect.left,
-                "{i} 枚目の×がタブ外"
+                "the × of tab {i} is outside the tab"
             );
             assert_eq!(
                 event_handler::close_target(&tc.state, center(l.close_btn_rect)),
                 Some(i),
-                "{i} 枚目を閉じられない"
+                "tab {i} cannot be closed"
             );
-            // キャプションを描く余地は残る（`DT_END_ELLIPSIS` で省略される）。
+            // Room to draw the caption remains (it is abbreviated with `DT_END_ELLIPSIS`).
             assert!(
                 l.text_rect.left < l.text_rect.right,
-                "{i} 枚目の文字領域が潰れた"
+                "the text area of tab {i} collapsed"
             );
         }
     }
 
-    /// 帯の幅が変われば詰め直す（`WM_SIZE` が呼ぶのと同じ入口, #1255）。
+    /// If the tab bar width changes, the tabs are repacked (the same entry as the one `WM_SIZE`
+    /// calls, #1255).
     ///
-    /// 圧縮量は状態として溜め込まないので、広げれば自然幅へ戻る。
+    /// The amount of compression is not accumulated as state, so widening returns to the natural
+    /// width.
     #[test]
     fn resizing_the_bar_recomputes_the_widths() {
         let mut tc = bar_with_long_captions(3);
         let roomy = strip_width(&tc);
-        assert!(roomy <= usable_width(&tc), "3 枚なら圧縮せずとも収まる前提");
+        assert!(
+            roomy <= usable_width(&tc),
+            "assumes 3 tabs fit even without compression"
+        );
 
         tc.state.client_width = 400;
         layout::recompute(&mut tc.state, tc.handle);
         let narrow = strip_width(&tc);
-        assert!(narrow < roomy, "狭めたのに詰まらなかった");
-        assert!(narrow <= usable_width(&tc), "狭めた帯からはみ出した");
+        assert!(narrow < roomy, "did not squeeze although narrowed");
+        assert!(
+            narrow <= usable_width(&tc),
+            "stuck out of the narrowed tab bar"
+        );
 
         tc.state.client_width = ROOMY_BAR;
         layout::recompute(&mut tc.state, tc.handle);
-        assert_eq!(strip_width(&tc), roomy, "広げても縮んだまま");
+        assert_eq!(strip_width(&tc), roomy, "still shrunk although widened");
     }
 
-    /// ドラッグ並べ替え（#901）の落とし先は圧縮後の幅で決まる（#1255）。
+    /// The drop target of a drag reorder (#901) is decided by the widths after compression
+    /// (#1255).
     #[test]
     fn dropping_a_tab_uses_the_shrunken_widths() {
         let tc = bar_with_long_captions(8);
-        let w = strip_width(&tc) / 8; // 同じキャプションなので圧縮後は全タブ同じ幅
+        // Same captions, so after compression all tabs have the same width.
+        let w = strip_width(&tc) / 8;
         assert_eq!(
             tc.state.layouts[0].tab_rect.right - tc.state.layouts[0].tab_rect.left,
             w
         );
         assert!(
             w < strip_width(&bar_with_long_captions(1)),
-            "圧縮が効いていない ＝ 自然幅で落とし先を測っているだけになる"
+            "compression not in effect = it only measures the drop target at natural width"
         );
 
-        // 圧縮後の幅の半分を超えて動かせば隣のスロットへ移る。
+        // Moving beyond half of the compressed width moves it to the neighboring slot.
         assert_eq!(
             drag::drop_index(&tc.state.layouts, 0, w / 2 - 1, &tc.state.geometry),
             0
@@ -1996,7 +2141,7 @@ mod tests {
             drag::drop_index(&tc.state.layouts, 0, w / 2 + 1, &tc.state.geometry),
             1
         );
-        // 端まで届く。
+        // It reaches the ends.
         assert_eq!(
             drag::drop_index(&tc.state.layouts, 0, 10_000, &tc.state.geometry),
             7
@@ -2007,14 +2152,25 @@ mod tests {
         );
     }
 
-    /// 圧縮が効いていれば + ボタン（#679）は右端クランプされず、末尾タブへ重ならない（#1255）。
+    /// If compression is in effect, the + button (#679) is not clamped to the right end and does
+    /// not overlap the last tab (#1255).
     #[test]
     fn the_new_tab_button_stops_overlapping_once_tabs_shrink() {
         let tc = bar_with_long_captions(10);
         let plus = new_tab_rect(&tc);
-        assert!(plus.left >= strip_width(&tc), "+ が末尾タブへ重なった");
-        assert!(plus.right <= tc.state.client_width, "+ が帯の外へ出た");
-        assert_eq!(tc.hit_test(center(plus)), None, "+ の下にタブが居る");
+        assert!(
+            plus.left >= strip_width(&tc),
+            "the + overlapped the last tab"
+        );
+        assert!(
+            plus.right <= tc.state.client_width,
+            "the + went outside the tab bar"
+        );
+        assert_eq!(
+            tc.hit_test(center(plus)),
+            None,
+            "there is a tab under the +"
+        );
     }
 
     #[test]
@@ -2026,10 +2182,10 @@ mod tests {
         tc.set_dpi(192); // 200% DPI
         let new_right = tc.state.layouts[0].tab_rect.right;
 
-        // DPI 2x → タブ幅も 2x のはず
+        // DPI 2x → the tab width should be 2x too
         assert!(new_right > old_right);
 
-        // 旧レイアウト外の点が新レイアウトではタブ内に入る
+        // A point outside the old layout falls inside the tab in the new layout
         let pt = POINT {
             x: old_right + 1,
             y: 1,
@@ -2037,10 +2193,11 @@ mod tests {
         assert_eq!(tc.hit_test(pt), Some(0));
     }
 
-    /// `NFTB_DRAG_OVER` の戻り値（#1730）は往復する。
+    /// The return value of `NFTB_DRAG_OVER` (#1730) round-trips.
     ///
-    /// **タブ 0 を `0` で返さない**のが要点——`LRESULT(0)` は「処理しなかった」とも読める値
-    /// なので、素直に index を返すと先頭タブへのドロップが「タブではない」に化ける。
+    /// The point is **not to return tab 0 as `0`** — `LRESULT(0)` can also be read as "not
+    /// handled", so returning the index as is would turn a drop onto the first tab into "not a
+    /// tab".
     #[test]
     fn the_drag_hit_survives_the_round_trip_through_lresult() {
         for hit in [None, Some(0), Some(1), Some(42)] {
@@ -2049,19 +2206,20 @@ mod tests {
         assert_eq!(
             encode_drag_hit(None),
             0,
-            "タブではない＝`LRESULT(0)`（既定の戻り値と同じ側）"
+            "not a tab = `LRESULT(0)` (the same side as the default return value)"
         );
         assert_ne!(
             encode_drag_hit(Some(0)),
             0,
-            "先頭タブは「タブではない」と区別できなければならない"
+            "the first tab must be distinguishable from \"not a tab\""
         );
     }
 
-    // ===== タブのペイン間ドラッグ（#1417）=====
+    // ===== Cross-pane tab drag (#1417) =====
 
-    /// 挿入位置は「x より右に中心があるタブの手前」。幅がまちまちでも両端のスロットへ届く
-    /// （並べ替えの #901 で等幅だけのテストが端の欠陥を見逃した教訓）。
+    /// The insertion position is "in front of the tab whose center is to the right of x". Even
+    /// with varying widths it reaches the slots at both ends (a lesson from #901's reorder, where
+    /// a test with only equal widths missed a defect at the ends).
     #[test]
     fn cross_drop_slot_splits_each_tab_at_its_center_even_with_uneven_widths() {
         let mut tc = wide_bar_with_abc();
@@ -2073,7 +2231,7 @@ mod tests {
             .collect();
         assert!(
             widths[1] > widths[0],
-            "幅が揃っていると境目の検証にならない"
+            "with equal widths the boundary is not verified"
         );
 
         let first = layouts[0].tab_rect;
@@ -2082,37 +2240,38 @@ mod tests {
         assert_eq!(
             drag::cross_drop_slot(layouts, first.left),
             0,
-            "先頭の左半分"
+            "left half of the first"
         );
         assert_eq!(
             drag::cross_drop_slot(layouts, first.right - 1),
             1,
-            "先頭の右半分"
+            "right half of the first"
         );
         assert_eq!(
             drag::cross_drop_slot(layouts, wide.left + 1),
             1,
-            "広いタブの左端"
+            "left end of the wide tab"
         );
         assert_eq!(
             drag::cross_drop_slot(layouts, wide.right - 1),
             2,
-            "広いタブの右端"
+            "right end of the wide tab"
         );
         assert_eq!(
             drag::cross_drop_slot(layouts, last.right - 1),
             3,
-            "末尾の右半分"
+            "right half of the last"
         );
         assert_eq!(
             drag::cross_drop_slot(layouts, last.right + 50),
             3,
-            "タブ列の右の余白"
+            "margin to the right of the tab strip"
         );
-        assert_eq!(drag::cross_drop_slot(&[], 10), 0, "タブが無い帯");
+        assert_eq!(drag::cross_drop_slot(&[], 10), 0, "a tab bar with no tabs");
     }
 
-    /// + ボタンの上は複製、帯のそれ以外は移動のスロット、窓の外は落とせない。
+    /// Over the + button is a duplicate, elsewhere on the tab bar is a move slot, and outside the
+    /// viewport cannot be dropped.
     #[test]
     fn cross_drop_target_distinguishes_the_new_tab_button() {
         let tc = wide_bar_with_abc();
@@ -2138,8 +2297,8 @@ mod tests {
         assert_eq!(event_handler::cross_drop_target(&tc.state, outside), None);
     }
 
-    /// シェブロン（横スクロールの左右ボタン、#1257）の上は落とせない——見えていないタブの
-    /// 位置へ挿すことになるため。
+    /// Over a chevron (the left/right buttons of horizontal scrolling, #1257) cannot be dropped —
+    /// it would insert at the position of an invisible tab.
     #[test]
     fn cross_drop_target_rejects_the_scroll_chevrons() {
         let tc = overflowing_bar();
@@ -2147,7 +2306,7 @@ mod tests {
         assert_eq!(event_handler::cross_drop_target(&tc.state, chevron), None);
     }
 
-    /// 符号化は `LRESULT(0)`（処理しなかった）を有効な答えに使わない。
+    /// The encoding does not use `LRESULT(0)` (not handled) as a valid answer.
     #[test]
     fn cross_drop_encoding_round_trips() {
         for target in [
@@ -2161,7 +2320,7 @@ mod tests {
         assert_ne!(encode_cross_drop(Some(TabDropTarget::Slot(0))), 0);
     }
 
-    /// 受け側の目印は OVER で立ち LEAVE で倒れる。
+    /// The receiving side's marker is set by OVER and cleared by LEAVE.
     #[test]
     fn cross_drag_over_sets_and_leave_clears_the_hint() {
         let mut tc = wide_bar_with_abc();
@@ -2173,7 +2332,8 @@ mod tests {
         assert_eq!(tc.state.cross_drop_hint, None);
     }
 
-    /// 反対ペインの帯の上へ運んでいる間は、窓の外に居ても端送りしない。
+    /// While being carried over the opposite pane's tab bar, there is no edge scrolling even when
+    /// outside the viewport.
     #[test]
     fn edge_scrolling_stops_while_over_the_other_pane() {
         let mut tc = overflowing_bar();
@@ -2186,20 +2346,30 @@ mod tests {
             split: false,
         });
         event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
-        assert!(tc.state.drag_scroll_timer, "前提: 窓の外なら送る");
+        assert!(
+            tc.state.drag_scroll_timer,
+            "premise: it scrolls when outside the viewport"
+        );
 
         tc.state.drag.as_mut().unwrap().cross = Some(state::CrossDrag {
             bar: HWND(std::ptr::null_mut()),
             target: TabDropTarget::Slot(0),
         });
         event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
-        assert!(!tc.state.drag_scroll_timer, "反対ペインの上で送りが残った");
+        assert!(
+            !tc.state.drag_scroll_timer,
+            "scrolling remained over the opposite pane"
+        );
         let before = tc.state.scroll_x;
         event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
-        assert_eq!(tc.state.scroll_x, before, "反対ペインの上で帯が送られた");
+        assert_eq!(
+            tc.state.scroll_x, before,
+            "the tab bar scrolled over the opposite pane"
+        );
     }
 
-    /// 一覧の右端（2 ペイン化の落とし先、#1497）の上に居る間も端送りしない。
+    /// There is no edge scrolling either while over the right edge of the list (the drop target
+    /// for splitting into 2 panes, #1497).
     #[test]
     fn edge_scrolling_stops_while_over_the_split_zone() {
         let mut tc = overflowing_bar();
@@ -2212,17 +2382,27 @@ mod tests {
             split: false,
         });
         event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
-        assert!(tc.state.drag_scroll_timer, "前提: 窓の外なら送る");
+        assert!(
+            tc.state.drag_scroll_timer,
+            "premise: it scrolls when outside the viewport"
+        );
 
         tc.state.drag.as_mut().unwrap().split = true;
         event_handler::sync_drag_scroll_timer(&mut tc.state, tc.handle);
-        assert!(!tc.state.drag_scroll_timer, "右端の上で送りが残った");
+        assert!(
+            !tc.state.drag_scroll_timer,
+            "scrolling remained over the right edge"
+        );
         let before = tc.state.scroll_x;
         event_handler::on_drag_scroll_tick(&mut tc.state, tc.handle);
-        assert_eq!(tc.state.scroll_x, before, "右端の上で帯が送られた");
+        assert_eq!(
+            tc.state.scroll_x, before,
+            "the tab bar scrolled over the right edge"
+        );
     }
 
-    /// ドラッグが終わる経路（キャプチャ喪失・タブの増減）では相手への運搬も畳む。
+    /// On the paths where the drag ends (capture loss, tabs added or removed), the carrying to the
+    /// other side is dismissed too.
     #[test]
     fn ending_the_drag_abandons_the_cross_pane_target() {
         for cancel in ["capture", "delete"] {
@@ -2245,9 +2425,9 @@ mod tests {
                 }
                 _ => tc.delete_tab(0),
             }
-            assert!(tc.state.drag.is_none(), "{cancel} でドラッグが残った");
+            assert!(tc.state.drag.is_none(), "the drag remained after {cancel}");
         }
-        // 運搬中のドラッグだけを捨てる経路の単体。
+        // The unit for the path that discards only a drag in the middle of being carried.
         let mut state = TabState::default();
         state.drag = Some(state::TabDrag {
             index: 0,
@@ -2258,21 +2438,21 @@ mod tests {
                 bar: HWND(std::ptr::null_mut()),
                 target: TabDropTarget::Slot(2),
             }),
-            // 一覧の右端の目印（#1497）も同じ経路で畳む。
+            // The marker at the right edge of the list (#1497) is dismissed on the same path.
             split: true,
         });
         event_handler::abandon_cross_drag(&mut state);
         assert!(
             !state.drag.as_ref().unwrap().split,
-            "2 ペイン化の落とし先が残った"
+            "the drop target for splitting into 2 panes remained"
         );
         assert!(
             state.drag.as_ref().unwrap().cross.is_none(),
-            "運搬先が残った"
+            "the carry destination remained"
         );
     }
 
-    /// 末尾スロットの縦線は最後のタブの右端に引く。
+    /// The vertical line for the last slot is drawn at the right edge of the last tab.
     #[test]
     fn the_last_slot_line_sits_on_the_right_edge_of_the_last_tab() {
         let tc = wide_bar_with_abc();

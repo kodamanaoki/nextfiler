@@ -20,30 +20,31 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
-/// タブ 1 枚を描くのに要る、タブ自身に紐づかない材料。
+/// Material needed to draw one tab that is not tied to the tab itself.
 ///
-/// 配色・フォント・DPI に加えて、GDI+ の描画面（角丸とスピナー）とスピナーのコマ番号を運ぶ。
-/// `WM_PAINT` につき 1 度だけ組み立てて全タブで使い回す（[`AaCanvas`] を行ごとに作ると
-/// 生成コストが乗る）。
+/// In addition to colors, font and DPI, it carries the GDI+ drawing surface (rounded corners and
+/// the spinner) and the spinner's frame number. It is assembled once per `WM_PAINT` and reused for
+/// all tabs (creating an [`AaCanvas`] per row would add creation cost).
 pub(crate) struct DrawContext<'a> {
     pub(crate) colors: &'a TabColors,
     pub(crate) font: HFONT,
     pub(crate) dpi: u32,
-    /// GDI+ が使えないときは `None`。呼び出し側は GDI 描画へフォールバックする。
+    /// `None` when GDI+ is unavailable. The caller falls back to GDI drawing.
     pub(crate) canvas: Option<&'a AaCanvas>,
-    /// 読み込み中スピナーのコマ番号（#679）。
+    /// Frame number of the loading spinner (#679).
     pub(crate) spinner_phase: u32,
 }
 
-/// タブ 1 枚に載せる hover の濃さ（0..=1）。
+/// The strength of hover applied to one tab (0..=1).
 ///
-/// 通常は hover のフェード（#682）だが、**右クリックメニューが対象にしているタブだけは
-/// ポインタが離れていても最大**にする（#1734）。ポップアップがキャプチャを取ると帯には
-/// `WM_MOUSELEAVE` が届いて hover が消えるので、これが無いと「他 / 左 / 右を閉じる」を選ぶ
-/// 瞬間に、どのタブを基準にしているかを示すものが画面上に 1 つも無くなる。
+/// Normally this is the hover fade (#682), but **only the tab targeted by the right-click menu is
+/// held at the maximum even after the pointer has left** (#1734). When the popup takes the
+/// capture, `WM_MOUSELEAVE` reaches the tab bar and the hover disappears, so without this, at the
+/// moment of choosing "Close Other Tabs" / "Close Tabs to the Left" / "Close Tabs to the Right",
+/// nothing on screen would show which tab is the base.
 ///
-/// 選択中のタブに載せても [`draw_tab`] が選択色を優先するので見た目は変わらない——そちらは
-/// 選択の強調そのものが目印になっている。
+/// Applying it to the selected tab changes nothing visible, since [`draw_tab`] prefers the
+/// selection color — there the emphasis of the selection itself is the marker.
 pub(crate) fn tab_hover_alpha(state: &TabState, index: usize) -> f32 {
     if state.menu_target == Some(index) {
         return 1.0;
@@ -51,7 +52,7 @@ pub(crate) fn tab_hover_alpha(state: &TabState, index: usize) -> f32 {
     state.hover.alpha(TabHoverTarget::Tab(index))
 }
 
-/// WM_PAINT ハンドラー。ダブルバッファリングで全タブを描画する。
+/// WM_PAINT handler. Draws all tabs with double buffering.
 pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
     unsafe {
         let mut client_rect = RECT::default();
@@ -62,21 +63,22 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(window, &mut ps);
 
-        // ダブルバッファリング（ちらつき防止）
+        // Double buffering (prevents flicker)
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width, height);
         let old_bmp = SelectObject(mem_dc, bmp.into());
 
-        // 全体背景塗りつぶし
+        // Fill the whole background
         let bg_brush = CreateSolidBrush(state.colors.tab_normal_bg);
         let _ = FillRect(mem_dc, &client_rect, bg_brush);
         let _ = DeleteObject(bg_brush.into());
 
-        // 中身は `mem_dc` を消す前に描き切る。GDI+ の描画面（`AaCanvas`）は HDC に紐づいて
-        // おり、`DeleteDC` の後まで生かすと解放時に無効な DC を触るため、ここで閉じ込める。
+        // Finish drawing the contents before `mem_dc` is deleted. The GDI+ drawing surface
+        // (`AaCanvas`) is tied to the HDC, and keeping it alive past `DeleteDC` would touch an
+        // invalid DC on release, so it is confined here.
         paint_into(mem_dc, state, client_rect);
 
-        // mem_dc → hdc にコピー
+        // Copy mem_dc → hdc
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(bmp.into());
@@ -86,14 +88,16 @@ pub(crate) unsafe fn paint(window: HWND, state: &TabState) -> LRESULT {
     }
 }
 
-/// バッファ DC（`hdc`）へ帯の中身（全タブと帯の付属物）を描く。
+/// Draws the contents of the tab bar (all tabs and the tab bar's attachments) into the buffer DC
+/// (`hdc`).
 ///
-/// タブは**窓の中だけ**に描く。横スクロール（#1257）では窓の外までタブ列が続くので、切らずに
-/// 描くとシェブロンや + ボタンの上へ被さる。付属物はクリップを外してから描く。
+/// Tabs are drawn **only inside the viewport**. With horizontal scrolling (#1257) the tab strip
+/// continues beyond the viewport, so drawing without clipping would cover the chevrons and the +
+/// button. The attachments are drawn after removing the clip.
 unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
     unsafe {
-        // GDI+ の描画面はクリップを**張ってから**作る（`Graphics` は生成時の HDC のクリップを
-        // 引き継ぐので、後から張ってもスピナーの円弧には効かない）。
+        // Create the GDI+ drawing surface **after** setting the clip (`Graphics` inherits the clip
+        // of the HDC at creation time, so setting it later does not affect the spinner's arc).
         let saved = SaveDC(hdc);
         let _ = IntersectClipRect(
             hdc,
@@ -106,7 +110,7 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
         paint_cross_drop_slot(hdc, state, client);
         let _ = RestoreDC(hdc, saved);
 
-        // 帯の付属物（シェブロン #1257 / + ボタン #679）はクリップの外側。
+        // The tab bar's attachments (chevrons #1257 / + button #679) are outside the clip.
         let canvas = AaCanvas::new(hdc);
         let ctx = draw_context(state, canvas.as_ref());
         if state.geometry.overflow {
@@ -129,7 +133,8 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
                 state.client_width,
                 state.dpi,
             ),
-            // 反対ペインのタブを + へ運んでいる間（#1417 の複製）は hover と同じ見た目で示す。
+            // While a tab from the opposite pane is carried onto the + (the duplicate of #1417), it
+            // is shown with the same look as hover.
             if state.cross_drop_hint == Some(TabDropTarget::NewTab) {
                 1.0
             } else {
@@ -140,10 +145,11 @@ unsafe fn paint_into(hdc: HDC, state: &TabState, client: RECT) {
     }
 }
 
-/// 反対ペインから運ばれてきたタブの挿入位置に縦線を引く（#1417）。
+/// Draws a vertical line at the insertion position of a tab carried from the opposite pane
+/// (#1417).
 ///
-/// 並べ替え（#901）でインジケーターを引かないのは掴んだタブが線の上に重なるからで、
-/// ペイン間では掴んだタブはこの帯に居ないので線がそのまま見える。
+/// No indicator is drawn for reordering (#901) because the grabbed tab would overlap the line;
+/// across panes the grabbed tab is not in this tab bar, so the line is visible as is.
 unsafe fn paint_cross_drop_slot(hdc: HDC, state: &TabState, client: RECT) {
     let Some(TabDropTarget::Slot(slot)) = state.cross_drop_hint else {
         return;
@@ -165,8 +171,8 @@ unsafe fn paint_cross_drop_slot(hdc: HDC, state: &TabState, client: RECT) {
     }
 }
 
-/// スロット `slot` の縦線の x（クライアント座標）。末尾なら最後のタブの右端、タブが無ければ
-/// 見えている範囲の左端。
+/// The x (client coordinates) of the vertical line for slot `slot`. At the end, the right edge of
+/// the last tab; with no tabs, the left edge of the visible range.
 pub(crate) fn cross_drop_line_x(state: &TabState, slot: usize) -> Option<i32> {
     match state.layouts.get(slot) {
         Some(layout) => Some(layout.tab_rect.left),
@@ -179,17 +185,19 @@ pub(crate) fn cross_drop_line_x(state: &TabState, slot: usize) -> Option<i32> {
     }
 }
 
-/// 窓の中のタブを描く（クリップは呼び出し側で張ってある）。
+/// Draws the tabs inside the viewport (the caller has set the clip).
 unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
     unsafe {
-        // 角丸バックプレートとスピナーのアンチエイリアス描画面。1 枚だけ作って使い回す。
+        // The anti-aliased drawing surface for the rounded backplate and the spinner. Create just
+        // one and reuse it.
         let canvas = AaCanvas::new(hdc);
         let ctx = draw_context(state, canvas.as_ref());
 
-        // ドラッグ並べ替え中（#901）は、掴んでいないタブを「落とした後の並び」で詰め直し、
-        // 掴んだタブだけをポインタに追従させて最後に（他タブの上へ）描く。
-        // 反対ペインの帯・一覧の右端の上へ運んでいる間（#1417 / #1497）は並べ替えではないので、掴んだタブは元の
-        // 位置へ戻して描く（自分の帯に落とし先があるように見せない）。
+        // During a drag reorder (#901), repack the tabs that are not grabbed into the "order after
+        // the drop", and make only the grabbed tab follow the pointer and draw it last (on top of
+        // the other tabs). While it is carried over the opposite pane's tab bar or the right edge
+        // of the list (#1417 / #1497) it is not a reorder, so the grabbed tab is drawn back at its
+        // original position (so the drop target does not appear to be in its own tab bar).
         let dragging = state
             .drag
             .as_ref()
@@ -203,7 +211,7 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
                 )
             });
 
-        // 各タブ描画
+        // Draw each tab
         for (i, layout) in state.layouts.iter().enumerate() {
             if let Some((dragged, _, _)) = &dragging
                 && *dragged == i
@@ -232,8 +240,9 @@ unsafe fn paint_tabs(hdc: HDC, state: &TabState) {
             && let (Some(layout), Some(item)) =
                 (state.layouts.get(dragged), state.items.get(dragged))
         {
-            // 掴んでいる間は hover 扱いで描き、地から浮いて見えるようにする（選択中タブは
-            // `draw_tab` が選択色を優先するのでそのまま）。×ボタンの hover は出さない。
+            // While grabbed, draw it as hovered so it looks lifted off the background (the selected
+            // tab stays as is, since `draw_tab` prefers the selection color). The hover of the ×
+            // button is not shown.
             draw_tab(
                 hdc,
                 &drag::offset_layout(layout, dx),
@@ -257,11 +266,11 @@ fn draw_context<'a>(state: &'a TabState, canvas: Option<&'a AaCanvas>) -> DrawCo
     }
 }
 
-/// タブ一枚を GDI で描画する。
+/// Draws one tab with GDI.
 ///
-/// - `is_selected`: 選択中タブ（下辺区切り線を描画しない）
-/// - `hover_alpha`: タブ本体に載っている hover の濃さ（0..=1, #682）
-/// - `close_alpha`: ×ボタンに載っている hover の濃さ（0..=1, #682）
+/// - `is_selected`: the selected tab (the bottom separator line is not drawn)
+/// - `hover_alpha`: the strength of hover applied to the tab body (0..=1, #682)
+/// - `close_alpha`: the strength of hover applied to the × button (0..=1, #682)
 pub(crate) unsafe fn draw_tab(
     hdc: HDC,
     layout: &TabLayout,
@@ -274,8 +283,9 @@ pub(crate) unsafe fn draw_tab(
     let (colors, font, dpi) = (ctx.colors, ctx.font, ctx.dpi);
     let is_hovered = hover_alpha > 0.0;
     unsafe {
-        // タブ背景。hover は帯の地から hover 色へ寄せる（#682）。選択タブは hover しても
-        // 選択面のまま（#679 以来の扱い）。
+        // Tab background. Hover moves from the tab bar's background toward the hover color (#682).
+        // The selected tab stays on the selection surface even when hovered (the treatment since
+        // #679).
         let bg_color = if is_selected {
             colors.tab_selected_bg
         } else {
@@ -283,9 +293,11 @@ pub(crate) unsafe fn draw_tab(
         };
         let bg_brush = CreateSolidBrush(bg_color);
 
-        // ハイコントラスト（#905）では上辺の角丸を落とし、hover は面ではなく 1px 枠で示す。
-        // 選択タブだけは面（`COLOR_HIGHLIGHT`）で塗る — 地とレイヤーが同色なので、面を作らないと
-        // どのタブが選択中か分からなくなる。文字と×は `tab_selected_text_color` へ切り替える。
+        // In high contrast (#905) the rounded top corners are dropped, and hover is shown with a
+        // 1px frame instead of a fill. Only the selected tab is painted with a fill
+        // (`COLOR_HIGHLIGHT`) — the background and the layer are the same color, so without
+        // creating a fill it would be impossible to tell which tab is selected. The text and the ×
+        // switch to `tab_selected_text_color`.
         if colors.high_contrast {
             let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
             if is_hovered && !is_selected {
@@ -295,7 +307,8 @@ pub(crate) unsafe fn draw_tab(
                 let _ = DeleteObject(hover_brush.into());
             }
         } else if is_selected || is_hovered {
-            // 上辺のみ角丸: 角丸リージョン + 下部矩形を OR 合成
+            // Rounded corners on the top edge only: OR-combine the rounded region and the bottom
+            // rectangle
             let radius = TAB_CORNER_RADIUS * dpi as i32 / 96;
             let diameter = radius * 2;
             let r = &layout.tab_rect;
@@ -318,7 +331,7 @@ pub(crate) unsafe fn draw_tab(
         }
         let _ = DeleteObject(bg_brush.into());
 
-        // 下辺区切り線（選択中タブには描画しない）
+        // Bottom separator line (not drawn for the selected tab)
         if !is_selected {
             let sep_pen = CreatePen(PS_SOLID, 1, colors.tab_separator_color);
             let old_pen = SelectObject(hdc, sep_pen.into());
@@ -328,9 +341,10 @@ pub(crate) unsafe fn draw_tab(
             let _ = DeleteObject(sep_pen.into());
         }
 
-        // タブの色分け（#1437）。下辺区切り線の**後**に描き、線を覆う。選択中タブにも描く
-        // （選択が色を隠さないように）。ハイコントラストでは `TabColors::accent_for` が
-        // 常に `None` なので描かれない。
+        // Color coding of the tab (#1437). It is drawn **after** the bottom separator line and
+        // covers the line. It is drawn on the selected tab too (so that the selection does not
+        // hide the color). In high contrast `TabColors::accent_for` always returns `None`, so it
+        // is not drawn.
         if let Some(color) = item.color
             && let Some(accent) = colors.accent_for(color)
         {
@@ -346,8 +360,9 @@ pub(crate) unsafe fn draw_tab(
             let _ = DeleteObject(accent_brush.into());
         }
 
-        // 列挙中（#679）はアイコンの代わりにスピナーを描く。フォルダーのアイコンは残したまま
-        // なので、完了して `loading` が下りればそのまま元の絵に戻る。
+        // While listing (#679), draw the spinner instead of the icon. The folder icon is left in
+        // place, so once it completes and `loading` is cleared it returns to the original picture
+        // as is.
         if item.loading {
             draw_spinner(hdc, &layout.icon_rect, ctx);
         } else if let Some(icon) = item.icon
@@ -368,12 +383,13 @@ pub(crate) unsafe fn draw_tab(
             );
         }
 
-        // テキスト描画
+        // Text drawing
         if !font.is_invalid() {
             SelectObject(hdc, font.into());
         }
         let _ = SetBkMode(hdc, TRANSPARENT);
-        // 選択タブは自分の地に合う文字色で描く。ライト/ダークでは通常タブと同値（#905）。
+        // The selected tab is drawn in a text color that suits its own background. In light/dark it
+        // has the same value as a normal tab (#905).
         let text_color = if is_selected {
             colors.tab_selected_text_color
         } else {
@@ -388,17 +404,19 @@ pub(crate) unsafe fn draw_tab(
             DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        // ×ボタン描画。選択タブの上では文字と同じ色に揃える（ハイコントラストで選択面へ沈むのを
-        // 防ぐ。ライト/ダークでは補助色のままにして従来の見た目を保つ, #905）。
+        // Draw the × button. On the selected tab it is aligned to the same color as the text (to
+        // keep it from sinking into the selection surface in high contrast. In light/dark it stays
+        // the auxiliary color to preserve the previous look, #905).
         let close_base = if is_selected && colors.high_contrast {
             colors.tab_selected_text_color
         } else {
             colors.tab_close_normal_color
         };
         if item.locked {
-            // ロック中（#1395）は閉じられないので × の代わりに錠を描く。押しても閉じない
-            // ため、hover による面（バックプレート）も警告色への寄せも出さない——通常時の
-            // × と同じ色で、常に静止して見える。
+            // While locked (#1395) the tab cannot be closed, so draw a padlock instead of the ×.
+            // Pressing it does not close the tab, so neither the hover surface (backplate) nor the
+            // shift toward the warning color is shown — it has the same color as the × in the
+            // normal state and always looks still.
             let size =
                 glyph_icon::round_size(layout.close_btn_rect.right - layout.close_btn_rect.left);
             let font = glyph_icon::icon_font(size);
@@ -414,8 +432,9 @@ pub(crate) unsafe fn draw_tab(
             );
             SelectObject(hdc, old);
         } else {
-            // hover の濃さで警告色へ寄せる（#682）。ハイコントラストではフェードが止まっていて
-            // `close_alpha` は 0 か 1 しか取らないので、補間しても従来の 2 色のままになる。
+            // Shift toward the warning color by the strength of hover (#682). In high contrast the
+            // fade is stopped and `close_alpha` takes only 0 or 1, so even with interpolation it
+            // stays the previous two colors.
             let close_color =
                 motion::lerp_color(close_base, colors.tab_close_hover_color, close_alpha);
             draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
@@ -423,11 +442,12 @@ pub(crate) unsafe fn draw_tab(
     }
 }
 
-/// 新規タブ(+)ボタンを描画する（#679）。
+/// Draws the new-tab (+) button (#679).
 ///
-/// コマンドバーの `AppBarButton`（#677）に倣い、通常時は枠も塗りも描かず帯と一体にする。
-/// hover のときだけ角丸バックプレートを敷き、その上へ Fluent の `Add` グリフを載せる。
-/// ハイコントラスト（#905）では塗りではなく 1px 枠で示す — タブの hover と同じ扱い。
+/// Following the command bar's `AppBarButton` (#677), in the normal state it draws neither frame
+/// nor fill and blends into the tab bar. Only on hover does it lay a rounded backplate and put the
+/// Fluent `Add` glyph on top of it. In high contrast (#905) it is shown with a 1px frame instead of
+/// a fill — the same treatment as tab hover.
 pub(crate) unsafe fn draw_new_tab_button(
     hdc: HDC,
     rect: &RECT,
@@ -447,10 +467,11 @@ pub(crate) unsafe fn draw_new_tab_button(
     }
 }
 
-/// 横スクロールのシェブロン（#1257）を描画する。
+/// Draws a horizontal-scroll chevron (#1257).
 ///
-/// 見た目は + ボタンと同じ作り。これ以上送れない側は淡い色にして、押しても何も起きないことを
-/// 示す（hover のバックプレートも出さない — 呼び出し側が濃さを 0 へ落とす）。
+/// Its look is built the same way as the + button. The side that can scroll no further is drawn in
+/// a faded color to show that pressing does nothing (the hover backplate is not shown either — the
+/// caller drops the strength to 0).
 pub(crate) unsafe fn draw_scroll_button(
     hdc: HDC,
     rect: &RECT,
@@ -481,10 +502,11 @@ pub(crate) unsafe fn draw_scroll_button(
     }
 }
 
-/// 帯の付属ボタン（+ / シェブロン）の共通描画。
+/// Common drawing for the tab bar's attached buttons (+ / chevron).
 ///
-/// 通常時は枠も塗りも描かず帯と一体にし、hover のときだけ角丸バックプレートを敷いてグリフを
-/// 載せる。ハイコントラスト（#905）では塗りではなく 1px 枠 — タブの hover と同じ扱い。
+/// In the normal state it draws neither frame nor fill and blends into the tab bar; only on hover
+/// does it lay a rounded backplate and put the glyph on it. In high contrast (#905) it is a 1px
+/// frame instead of a fill — the same treatment as tab hover.
 unsafe fn draw_bar_button(
     hdc: HDC,
     rect: &RECT,
@@ -502,8 +524,9 @@ unsafe fn draw_bar_button(
                 let _ = FrameRect(hdc, rect, brush);
                 let _ = DeleteObject(brush.into());
             } else {
-                // 帯の地から hover 色へ寄せる（#682）。帯は `tab_normal_bg` で塗り潰されて
-                // いるので、地の色が分かっており補間で足りる（グラスではない）。
+                // Move from the tab bar's background toward the hover color (#682). The tab bar is
+                // filled with `tab_normal_bg`, so the background color is known and interpolation
+                // is enough (it is not glass).
                 let fill =
                     motion::lerp_color(colors.tab_normal_bg, colors.tab_hover_bg, hover_alpha);
                 let radius = TAB_CORNER_RADIUS * ctx.dpi as i32 / 96;
@@ -518,7 +541,8 @@ unsafe fn draw_bar_button(
             }
         }
 
-        // HICON は作らず、アイコンフォントのまま描く（パンくずのシェブロン #676 と同じ）。
+        // No HICON is created; draw with the icon font as is (the same as the breadcrumb chevron
+        // #676).
         let glyph_px = glyph_icon::round_size(glyph_size * ctx.dpi as i32 / 96);
         let old_font = SelectObject(hdc, glyph_icon::icon_font(glyph_px).into());
         let _ = SetBkMode(hdc, TRANSPARENT);
@@ -534,10 +558,10 @@ unsafe fn draw_bar_button(
     }
 }
 
-/// 読み込み中スピナー（#679）を `icon_rect` の中へ描画する。
+/// Draws the loading spinner (#679) inside `icon_rect`.
 ///
-/// GDI+ が使えるときはアンチエイリアス付きの円弧、使えないときは GDI の `AngleArc` で代替する
-/// （角度の向きは GDI+ と揃わないことがあるが、回っていることは伝わる）。
+/// When GDI+ is available it is an anti-aliased arc; when not, GDI's `AngleArc` is the substitute
+/// (the direction of the angle may not match GDI+, but it still conveys that it is spinning).
 unsafe fn draw_spinner(hdc: HDC, icon_rect: &RECT, ctx: &DrawContext) {
     let ring = spinner::ring_rect(icon_rect, ctx.dpi);
     let thickness = spinner::thickness(ctx.dpi);
@@ -567,7 +591,8 @@ unsafe fn draw_spinner(hdc: HDC, icon_rect: &RECT, ctx: &DrawContext) {
             None,
         );
         let old_pen = SelectObject(hdc, pen.into());
-        // `AngleArc` は現在位置から円弧の始点まで線を引くので、始点へ移動してから呼ぶ。
+        // `AngleArc` draws a line from the current position to the start of the arc, so move to
+        // the start point before calling it.
         let radians = start.to_radians();
         let _ = MoveToEx(
             hdc,
@@ -588,10 +613,10 @@ unsafe fn draw_spinner(hdc: HDC, icon_rect: &RECT, ctx: &DrawContext) {
     }
 }
 
-/// ×ボタンを 2 本の斜め線で描画する。
+/// Draws the × button with two diagonal lines.
 pub(crate) unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
     unsafe {
-        // ペン幅: 96dpi で 2px、DPI に比例してスケール
+        // Pen width: 2px at 96dpi, scaled in proportion to DPI
         let pen_width = (dpi as i32 * 2 / 96).max(2);
         let lb = LOGBRUSH {
             lbStyle: BS_SOLID,
@@ -607,8 +632,9 @@ pub(crate) unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, d
         let old_pen = SelectObject(hdc, pen.into());
 
         let m = (rect.right - rect.left) / 4;
-        // BeginPath + StrokePath でパスを定義してから一括描画する。
-        // StrokePath は両端を対称に扱うため LineTo exclusive の非対称問題が生じない。
+        // Define the path with BeginPath + StrokePath and then draw it in one go.
+        // StrokePath treats both ends symmetrically, so the asymmetry problem of LineTo being
+        // exclusive does not arise.
         let _ = BeginPath(hdc);
         let _ = MoveToEx(hdc, rect.left + m, rect.top + m, None);
         let _ = LineTo(hdc, rect.right - m, rect.bottom - m);

@@ -1,33 +1,38 @@
-//! 読み込み中スピナー（#679）の幾何とアニメーション可否。
+//! Geometry and animation eligibility of the loading spinner (#679).
 //!
-//! ディレクトリを列挙している間（`Tab::in_flight_listing`, #533）、タブのアイコンを Win11 の
-//! ProgressRing 風の回転する円弧へ差し替える。ここには Win32 の描画から切り離した計算だけを
-//! 置き、コマ送り（`WM_TIMER`）と描画は [`renderer`](super::renderer) 側が受け持つ。
+//! While a directory is being listed (`Tab::in_flight_listing`, #533), the tab's icon is replaced
+//! with a rotating arc in the style of the Win11 ProgressRing. This file holds only the
+//! calculations separated from Win32 drawing; frame stepping (`WM_TIMER`) and drawing are handled
+//! on the [`renderer`](super::renderer) side.
 
 use crate::presentation::constants::layout::{TAB_SPINNER_INSET, TAB_SPINNER_THICKNESS};
 use windows::Win32::Foundation::RECT;
 
-/// 1 コマあたりの回転角（度）。
+/// Rotation angle per frame (degrees).
 const STEP_DEGREES: f32 = 24.0;
 
-/// 1 回転にかかるコマ数。`TAB_SPINNER_INTERVAL_MS`（100ms）× 15 ＝ 1.5 秒／回転。
+/// Number of frames in one rotation. `TAB_SPINNER_INTERVAL_MS` (100ms) × 15 = 1.5 seconds per
+/// rotation.
 pub(crate) const PHASE_COUNT: u32 = (360.0 / STEP_DEGREES) as u32;
 
-/// 円弧が占める角度（度）。リングの残りは描かない。
+/// Angle covered by the arc (degrees). The rest of the ring is not drawn.
 pub(crate) const SWEEP_DEGREES: f32 = 90.0;
 
-/// コマ番号から円弧の開始角（度）を求める。GDI+ の規約で 3 時方向が 0 度・正の値が時計回り。
+/// Computes the start angle (degrees) of the arc from the frame number. By the GDI+ convention,
+/// the 3 o'clock direction is 0 degrees and positive values go clockwise.
 ///
-/// コマ番号は際限なく増えるので、ここで 1 回転ぶんへ畳む（呼ぶ側に剰余を書かせない）。
+/// The frame number grows without bound, so it is reduced to one rotation here (callers do not
+/// have to write the modulo).
 pub(crate) fn arc_start_degrees(phase: u32) -> f32 {
     (phase % PHASE_COUNT) as f32 * STEP_DEGREES
 }
 
-/// アイコン矩形の中へリングを収めた矩形。
+/// The rectangle that fits the ring inside the icon rectangle.
 ///
-/// GDI+ の円弧は線の**中心**がパスに乗るので、線幅の半分が矩形の外へはみ出す。インセットで
-/// その余地を確保する（[`AaCanvas::draw_arc`](crate::presentation::gdiplus::AaCanvas::draw_arc)
-/// 側でも半幅ぶん内側へ寄せるため、ここは見た目の余白として効く）。
+/// A GDI+ arc puts the **center** of the stroke on the path, so half the line width sticks out of
+/// the rectangle. The inset secures that room (the
+/// [`AaCanvas::draw_arc`](crate::presentation::gdiplus::AaCanvas::draw_arc) side also shifts
+/// inward by half the width, so here it works as a visual margin).
 pub(crate) fn ring_rect(icon_rect: &RECT, dpi: u32) -> RECT {
     let inset = TAB_SPINNER_INSET * dpi as i32 / 96;
     RECT {
@@ -38,20 +43,21 @@ pub(crate) fn ring_rect(icon_rect: &RECT, dpi: u32) -> RECT {
     }
 }
 
-/// リングの線幅（px）。
+/// Line width of the ring (px).
 pub(crate) fn thickness(dpi: u32) -> f32 {
     (TAB_SPINNER_THICKNESS * dpi as i32 / 96).max(1) as f32
 }
 
-/// クライアント領域のアニメーションが有効か（`SPI_GETCLIENTAREAANIMATION`）。
+/// Whether client-area animation is enabled (`SPI_GETCLIENTAREAANIMATION`).
 ///
-/// ユーザーが「Windows でアニメーションを表示する」を切っている、または「視覚効果を減らす」を
-/// 選んでいるときは false。回転を止めるだけで、スピナー自体は静止画として描く（読み込み中で
-/// あることは伝える）。
+/// False when the user has turned off "Show animations in Windows" or chosen to reduce visual
+/// effects. It only stops the rotation; the spinner itself is still drawn as a still image (so
+/// that it conveys that loading is in progress).
 ///
-/// 値の出どころは [`motion::animations_enabled`](crate::presentation::motion::animations_enabled)
-/// 1 か所（#682）。以前はここが直接 `SystemParametersInfo` を叩いていたが、hover のフェードも
-/// 同じ設定を見るようになったため、写しと更新経路をまとめた。
+/// The value comes from a single place,
+/// [`motion::animations_enabled`](crate::presentation::motion::animations_enabled) (#682). This
+/// used to call `SystemParametersInfo` directly, but the hover fade now reads the same setting,
+/// so the copy and the update route were consolidated.
 pub(crate) fn client_area_animation_enabled() -> bool {
     crate::presentation::motion::animations_enabled()
 }
@@ -64,7 +70,7 @@ mod tests {
     fn one_full_cycle_returns_to_the_start() {
         assert_eq!(arc_start_degrees(0), 0.0);
         assert_eq!(arc_start_degrees(PHASE_COUNT), 0.0);
-        // 途中のコマは 1 回転ぶん進めても同じ角度。
+        // A frame in the middle gives the same angle even when advanced by one rotation.
         for phase in 0..PHASE_COUNT {
             assert_eq!(
                 arc_start_degrees(phase),
@@ -73,19 +79,20 @@ mod tests {
         }
     }
 
-    /// 1 回転のあいだ角度は単調に増え、360 度を跨がない。
+    /// During one rotation the angle increases monotonically and does not cross 360 degrees.
     #[test]
     fn the_angle_advances_within_a_single_turn() {
         let mut previous = -1.0f32;
         for phase in 0..PHASE_COUNT {
             let angle = arc_start_degrees(phase);
-            assert!(angle > previous, "phase={phase} で戻った");
-            assert!(angle < 360.0, "phase={phase} が 1 回転を超えた");
+            assert!(angle > previous, "phase={phase} went backward");
+            assert!(angle < 360.0, "phase={phase} exceeded one rotation");
             previous = angle;
         }
     }
 
-    /// コマ番号が u32 の端まで来ても剰余で畳まれる（タイマーは止まるまで数え続ける）。
+    /// Even a frame number at the end of u32 is reduced by the modulo (the timer keeps counting
+    /// until it stops).
     #[test]
     fn a_huge_phase_is_folded_into_one_turn() {
         let angle = arc_start_degrees(u32::MAX);
@@ -106,7 +113,7 @@ mod tests {
         assert_eq!(
             ring.right - ring.left,
             ring.bottom - ring.top,
-            "正方のアイコン矩形からは正円になる"
+            "a square icon rectangle gives a perfect circle"
         );
     }
 
@@ -121,7 +128,7 @@ mod tests {
         let ring = ring_rect(&icon, 192);
         assert_eq!(ring.left, 16 + TAB_SPINNER_INSET * 2);
         assert_eq!(thickness(192), (TAB_SPINNER_THICKNESS * 2) as f32);
-        // 低 DPI へ丸めても線が消えない。
+        // The line does not vanish even when rounded at low DPI.
         assert!(thickness(96) >= 1.0);
     }
 }
