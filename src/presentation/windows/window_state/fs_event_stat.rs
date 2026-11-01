@@ -9,7 +9,7 @@
 //! UI thread.
 //!
 //! On the local FS, `get_item` is `FindFirstFileW` underneath. Taking 29 samples at 1-second
-//! intervals against `L:\pic` on a real mapped network drive (`\\NAS\Share` assigned to `L:`),
+//! intervals against `L:\pic` on a real network drive (`\\NAS\Share` assigned to `L:`),
 //! where it normally takes 0.1-0.3ms, it periodically blocked for **12,319 / 9,546 / 20,593 /
 //! 13,451 ms**.
 //!

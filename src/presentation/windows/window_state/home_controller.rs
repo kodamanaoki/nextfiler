@@ -4,7 +4,7 @@
 //!
 //! Everything the Home screen shows — drive enumeration, pin display-name resolution, Recent
 //! `.lnk` resolution, icon resolution and disk space — **touches the file system and the shell**,
-//! and blocks for seconds on a disconnected mapped drive or an unresponsive network share
+//! and blocks for seconds on a disconnected network drive or an unresponsive network share
 //! (`Path::exists()` was measured waiting up to 47 seconds on SMB, #1198; `GetDiskFreeSpaceExW`
 //! takes 5.8 seconds on a cold NAS, #881). So the whole collection runs on a background thread
 //! and the result is sent back to the UI thread with [`AppMessage::HomeContentLoaded`]. The UI
@@ -260,7 +260,7 @@ impl HomeController {
     /// - Drives and pinned folders go to [`open_pinned_listing_item`], the same as activating an
     ///   item of the `pinned://` listing. It restores the real location string (an absolute path
     ///   for local items, the canonical URL for cloud items) and navigates, and the route is
-    ///   shared right up to showing the login confirmation for a cloud service that is not
+    ///   shared right up to showing the sign-in confirmation for a cloud service that is not
     ///   signed in.
     /// - Recent files go to
     ///   [`FileExecuteController::open_file_item`](super::FileExecuteController::open_file_item),
@@ -390,7 +390,7 @@ fn collect_sources(
 /// Fetch `(free, total capacity)` for each drive (**runs on a background thread**).
 ///
 /// Drives that could not be fetched are left out (i.e. neither the bar nor the numbers are
-/// shown). The dialog / long wait on media that is not ready or a disconnected mapped drive is
+/// shown). The dialog / long wait on media that is not ready or a disconnected network drive is
 /// suppressed by `with_fail_critical_errors`.
 fn probe_capacities(drives: &[crate::domain::FileItem]) -> HashMap<String, (u64, u64)> {
     crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {

@@ -1825,7 +1825,7 @@ mod tests {
         );
     }
 
-    /// The "Date Created" column (#1500) can be shown and hidden from the header menu, and the
+    /// The "Created" column (#1500) can be shown and hidden from the header menu, and the
     /// visible set is saved to the folder. It does not appear by default, so both directions of
     /// showing and hiding are measured.
     ///
@@ -1852,7 +1852,7 @@ mod tests {
         };
         assert!(
             !visible(&state).contains(&columns::CREATED),
-            "the default visible columns have no \"Date Created\" column (precondition)"
+            "the default visible columns have no \"Created\" column (precondition)"
         );
 
         ViewSettingsController::toggle_column(&mut state, columns::CREATED);

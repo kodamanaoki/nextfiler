@@ -40,9 +40,9 @@ pub enum FsInvalidation {
     /// Several can be invalidated by one operation (a disconnect and a delete can be done one
     /// after another while the dialog is open), so they are received together.
     Endpoints(Vec<ConnectionProfile>),
-    /// A cloud service (logout).
+    /// A cloud service (sign-out).
     ///
-    /// When **one operation drops two kinds**, like the Microsoft 365 logout, call it once per
+    /// When **one operation drops two kinds**, like the Microsoft 365 sign-out, call it once per
     /// kind (SharePoint and OneDrive for Business are opened as separate places).
     CloudService(ServiceType),
     /// The release of a drive letter set up with `subst` (#1414). `target` is the real folder
@@ -99,7 +99,7 @@ impl FsInvalidation {
 ///
 /// The basis is a match of identity ([`ConnectionProfile::same_endpoint`]). The exception is a
 /// **path that omits the account** — S3 omitting the access key ID (`s3://host/bucket`, #2877),
-/// Seafile omitting the user (`seafile://host/…`), MEGA omitting the login name (`mega:///…`,
+/// Seafile omitting the user (`seafile://host/…`), MEGA omitting the sign-in name (`mega:///…`,
 /// #2885) — which the holder reads as "if the endpoint has exactly one registration, that one"
 /// (each `resolve`). If only identity were compared here, it would not match depending on whether
 /// the account is present, and that tab alone would slip out of both the set-aside and the
@@ -229,7 +229,7 @@ impl FsInvalidationController {
     ///
     /// If the canceled tab is active, its current location is listed again. If the current
     /// location is a search result (`search://`), the search scan is redone (it lost its listing
-    /// while still showing "Loading", and there is no route to reset the remaining model).
+    /// while still showing "Loading…", and there is no route to reset the remaining model).
     ///
     /// [`Navigator::relocate_without_listing`]:
     ///     crate::application::navigator::Navigator::relocate_without_listing
@@ -286,7 +286,7 @@ impl FsInvalidationController {
                     state, window, pane_index, dest, None,
                 );
             } else if moving_in.contains(&active_index) {
-                // It lost its listing while still showing "Loading", so the current location it
+                // It lost its listing while still showing "Loading…", so the current location it
                 // stayed at is listed again. A background tab is listed by `refresh_pane` when
                 // switched to.
                 NavigationController::navigate_refresh(state, pane_index, None);
@@ -298,10 +298,10 @@ impl FsInvalidationController {
     /// [`invalidate`](Self::invalidate)).
     ///
     /// `SharePoint` **sweeps OneDrive for Business together with it**. One authentication opens
-    /// both, so a logout drops two kinds at once (clearing the cloud FS handles merges them in the
-    /// same way). They are separate things as opened "places", so the judgment is run per kind.
+    /// both, so a sign-out drops two kinds at once (clearing the cloud FS handles merges them in
+    /// the same way). They are separate things as opened "places", so the judgment is run per kind.
     ///
-    /// The merge is put in this one place because there are two logout routes, the menu and a
+    /// The merge is put in this one place because there are two sign-out routes, the menu and a
     /// settings change. If each caller merged on its own, they would drift apart in the form of
     /// one forgetting to sweep OneDrive.
     pub fn invalidate_logged_out(state: &mut WindowState, window: HWND, service: ServiceType) {
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(!registered.matches(&s3("s3.local", "", false)));
     }
 
-    /// **A Seafile path that omits the user and a MEGA path that omits the login name are also
+    /// **A Seafile path that omits the user and a MEGA path that omits the sign-in name are also
     /// targets of the registration for their endpoint** (#2885; the same reason as S3). Another
     /// account, another host and another scheme are not swept in.
     #[test]
@@ -1301,7 +1301,7 @@ mod tests {
     }
 
     /// **The active tab also cancels the move and lists the current location it stayed at again**
-    /// (#2889). Merely discarding the move's listing would leave "Loading" displayed with nothing
+    /// (#2889). Merely discarding the move's listing would leave "Loading…" displayed with nothing
     /// coming.
     #[test]
     fn an_active_tab_moving_into_an_invalidated_endpoint_relists_where_it_is() {
@@ -1337,7 +1337,7 @@ mod tests {
         assert!(Arc::ptr_eq(&current_fs_of(&state, 0), &local_fs));
     }
 
-    /// **A logout also goes through the same sweep entrance** (an acceptance criterion of #1593).
+    /// **A sign-out also goes through the same sweep entrance** (an acceptance criterion of #1593).
     /// If it took a different route from a connection disconnect, only one would be fixed and the
     /// same hole would remain.
     #[test]
@@ -1363,7 +1363,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&current_fs_of(&state, background), &released));
     }
 
-    /// **A Microsoft 365 logout also sweeps the OneDrive for Business tabs.** One authentication
+    /// **A Microsoft 365 sign-out also sweeps the OneDrive for Business tabs.** One authentication
     /// opens both, so sweeping only SharePoint would leave the OneDrive tabs in a place where
     /// nothing can be operated. Personal OneDrive is a separate account, so it is not swept in.
     #[test]

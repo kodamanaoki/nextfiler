@@ -2,8 +2,8 @@
 //!
 //! Resolution of only the visible range (the route where `RolesController` submits
 //! `RoleKind::Metadata`) leaves rows outside the screen without values, so they cannot be ordered
-//! (the same goes for grouping and for an immediate filter with a metadata condition; #2570 /
-//! #2572). When any of the sort specification, the group-by role or the immediate filter reads
+//! (the same goes for grouping and for an instant filter with a metadata condition; #2570 /
+//! #2572). When any of the sort specification, the group-by role or the instant filter reads
 //! metadata, the not-yet-scanned files of the displayed folder are all read in the background by a
 //! `MetadataScanJob` (Concurrent lane), and **only once on completion** the result is received via
 //! [`AppMessage::MetadataScanned`] and distributed to both the comparison keys and the cell
@@ -32,7 +32,7 @@
 //! The only thing that starts a scan is [`MetadataSortController::ensure_metadata_scan`], and its
 //! entries are a sort request (`ViewSettingsController::request_sort`), the group-by setting
 //! (`ViewSettingsController::set_group_role`), listing completion (when the saved sort or group-by
-//! role is metadata), after a batch of watcher differences, and a change of the immediate filter
+//! role is metadata), after a batch of watcher differences, and a change of the instant filter
 //! (#2572) — four places in `OmnibarController`: `on_query_changed`, release of the hold,
 //! `deactivate_inner` and `apply_held_filter` — the wait of a pattern mark (`mark_or_defer` of
 //! `OmnibarController`, #2578), and the editing of tag rules
@@ -121,7 +121,7 @@ impl MetadataSortController {
     /// the values are not all there, submits the not-yet-scanned files to a full scan.
     ///
     /// It submits only when any of the sort specification (primary or secondary key), the group-by
-    /// role, the immediate filter, the pending pattern mark (#2578) and the tag rules with a
+    /// role, the instant filter, the pending pattern mark (#2578) and the tag rules with a
     /// metadata condition (#2578; in this case only the files that fall under the location) reads
     /// metadata, there are not-yet-scanned rows, and that tab has no in-flight scan. If none needs
     /// metadata, the in-flight scan is canceled. It does not submit during a streaming listing.
@@ -178,7 +178,7 @@ impl MetadataSortController {
             return;
         };
         // For the sort, look at the requested one (while a background sort is in flight, the
-        // model's specification is still stale). For grouping and the immediate filter (#2572),
+        // model's specification is still stale). For grouping and the instant filter (#2572),
         // the model's values are correct. If the model's sort were included in the decision, then
         // when the user returned to something other than metadata during the flight, the scan would
         // not stop because of the stale sort.
@@ -370,7 +370,7 @@ impl MetadataSortController {
     /// What is discarded: results where `Tab.metadata_scan` does not match `job_id` (after
     /// navigating away, after the tab was closed, or already canceled), items that were updated
     /// during the scan (the current model's `last_modified` differs from that at submission), and
-    /// IDs not in the current model (rows hidden by the immediate filter are scan targets
+    /// IDs not in the current model (rows hidden by the instant filter are scan targets
     /// regardless of the filter, and their results are applied too). Updated items remain
     /// unscanned and the final [`ensure_metadata_scan`](Self::ensure_metadata_scan) reads them
     /// again.
@@ -466,7 +466,7 @@ impl MetadataSortController {
                 // The display order changed, so re-fetch the order of the resolution layer too
                 // (the same cleanup as `apply_sort_sync`).
                 RolesController::seed_roles_updater_for_pane(state, pane_index);
-                // With the metadata condition of an immediate filter, the visible count changes on
+                // With the metadata condition of an instant filter, the visible count changes on
                 // scan completion (#2572). Re-fetch the status bar's count too.
                 StatusUiController::update_status_bar(state);
             }
@@ -1196,7 +1196,7 @@ mod tests {
         );
     }
 
-    /// Files hidden by the immediate filter are scanned too, get values, and sit in value order
+    /// Files hidden by the instant filter are scanned too, get values, and sit in value order
     /// after the filter is cleared.
     ///
     /// Fails when: the scan targets or the result check are built from the visible rows

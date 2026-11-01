@@ -2737,7 +2737,7 @@ impl TreeController {
     /// Opens the SharePoint site URL input dialog (the delivery target of
     /// [`ModalDialogKind::SharepointSite`], #1940).
     ///
-    /// The borrow has 3 intervals (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take only the font, **by value**.
     /// 2. **During the modal** — zero borrow.
     /// 3. **After closing** — take it again, register and expand again (if canceled, collapse and
@@ -3436,8 +3436,8 @@ impl TreeController {
     /// the vpath alone cannot tell them apart. Looking at "is it a child of the `pinned://`
     /// section" does not mix them up even when the root of a cloud service is pinned.
     ///
-    /// **The one place shared by the context menu (offering "Unpin") and deletion (#1755).** If
-    /// the same kind of rule were kept in 2 places, fixing one would leave the other behind
+    /// **The one place shared by the context menu (offering "Remove Pin") and deletion (#1755).**
+    /// If the same kind of rule were kept in 2 places, fixing one would leave the other behind
     /// (#1753).
     pub fn is_pinned_section_node(state: &WindowState, node: NodeHandle) -> bool {
         Self::is_direct_child_of_section(
@@ -3450,11 +3450,11 @@ impl TreeController {
     /// Whether the node is a **row directly under** the "Synced folders" section (`sync://`,
     /// #1508).
     ///
-    /// The real entity of a sync root is the root of the sync client, and deleting it also deletes
-    /// everything on the cloud side. A user accustomed to "Delete = unpin" in the Pinned section is
-    /// expected to press it, so deletion from this row of the tree is refused (a predicate shared
-    /// by the entry points of deletion). The same folder appearing in the real hierarchy is not a
-    /// target, and the decision is made by structure.
+    /// The real entity of a synced folder is the root of the sync client, and deleting it also
+    /// deletes everything on the cloud side. A user accustomed to "Delete = unpin" in the Pinned
+    /// section is expected to press it, so deletion from this row of the tree is refused (a
+    /// predicate shared by the entry points of deletion). The same folder appearing in the real
+    /// hierarchy is not a target, and the decision is made by structure.
     pub fn is_synced_section_node(state: &WindowState, node: NodeHandle) -> bool {
         Self::is_direct_child_of_section(
             state,
@@ -6647,9 +6647,8 @@ mod tests {
     ///
     /// These two form a pair: unless `drop_effect_at` returns `Move`,
     /// `submit_virtual_internal_drop` does not call `handle_internal_drop` (nothing is submitted
-    /// when the effect is `None`).
-    /// Whichever breaks, the result is "it can be grabbed but nothing happens", so both are
-    /// pinned here.
+    /// when the effect is `None`). Whichever breaks, the result is "it can be grabbed but nothing
+    /// happens", so both are pinned here.
     #[test]
     fn a_cloud_pin_reorders_through_the_internal_drop_path() {
         use crate::presentation::components::specs::{
@@ -9024,7 +9023,7 @@ mod tests {
         (state, roots[0], synced[0], pinned[0], real[0])
     }
 
-    /// The decision for a child of the Synced Folders section is made by **structure** (is it
+    /// The decision for a child of the Synced folders section is made by **structure** (is it
     /// directly under `sync://`) (#1508). The same folder in the real hierarchy, a child of the
     /// Pinned section and the heading itself are false.
     #[test]
@@ -9033,7 +9032,7 @@ mod tests {
 
         // (node, whether it is a child of the synced section, description)
         let cases: &[(NodeHandle, bool, &str)] = &[
-            (synced, true, "directly under Synced Folders: target"),
+            (synced, true, "directly under Synced folders: target"),
             (real, false, "same real-hierarchy folder: not target"),
             (pinned, false, "child of the Pinned section: not target"),
             (section, false, "the section heading itself: not target"),
@@ -9124,7 +9123,7 @@ mod tests {
         assert!(ctx.has_target, "precondition: a pin node is a target");
         assert!(
             !ctx.synced_root_target,
-            "a node of the Pinned section is not a synced root"
+            "a node of the Pinned section is not a synced folder"
         );
         // The Pinned section is not blocked in this PR (deletion is redirected to unpinning;
         // move and the like stay as before).
@@ -9150,7 +9149,7 @@ mod tests {
         // (node, whether it can be renamed, description)
         let cases: &[(NodeHandle, bool, &str)] = &[
             (section, false, "a section heading"),
-            (synced, false, "directly under the Synced Folders section"),
+            (synced, false, "directly under the Synced folders section"),
             (pinned, false, "directly under the Pinned section"),
             (real, true, "a child folder in the real hierarchy"),
         ];

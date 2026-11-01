@@ -192,10 +192,10 @@ impl PreviewController {
         Self::cancel_in_flight(state);
         // The Details tab's metadata read likewise (#1507).
         Self::cancel_info(state);
-        // Closing during generation discards the job and leaves "Loading" in the host. While it is
+        // Closing during generation discards the job and leaves "Loading…" in the host. While it is
         // closed we cannot claim "what is being shown", so the identity is dropped too (#1569). If
         // it were left, then on reopening it would be rejected as the same target and not
-        // resubmitted, and would stay stuck on "Loading" until the selection moves.
+        // resubmitted, and would stay stuck on "Loading…" until the selection moves.
         state.ui.layout_state.preview_shown = None;
         // The Details tab's identity is dropped too (so that it is not rejected as the same target
         // on reopening).
@@ -363,7 +363,7 @@ impl PreviewController {
     ///
     /// Since there are two entrances, it **redraws only when what is shown changes** (comparison
     /// of [`PreviewShown`]). Because the job is not thrown again on a re-listing of the same target
-    /// (F5 / file watching), no "Loading" is interposed, and the manual character-encoding choice
+    /// (F5 / file watching), no "Loading…" is interposed, and the manual character-encoding choice
     /// (#1361) also survives.
     pub fn update_for_selection(state: &mut WindowState, pane_index: usize) {
         if !Self::is_active(state) {
@@ -665,7 +665,7 @@ impl PreviewController {
     /// throwing. **The full-text load (#2002) also goes through here** — the only differences
     /// between the selection-driven first submission and the full-text re-read are the limit the
     /// request holds and carrying over the character encoding; the steps of generation,
-    /// cancellation and the "Loading" display do not change at all.
+    /// cancellation and the "Loading…" display do not change at all.
     ///
     /// `pending_encoding` is the character-encoding choice to restore when the result arrives
     /// (only the full-text load passes it). **It is received as an argument to avoid an
@@ -689,12 +689,12 @@ impl PreviewController {
                 jm.request_preview(target, request, state.services.preview_resolver.clone());
             state.ui.layout_state.preview_in_flight = Some(job_id);
         }
-        // While generating, show "Loading" (to fill the perceived delay of images/text). The
+        // While generating, show "Loading…" (to fill the perceived delay of images/text). The
         // details are kept.
         Self::show_message(state, crate::fl!("preview-loading"));
     }
 
-    /// "Load the entire text" (`IDM_PREVIEW_LOAD_FULL`, #2002).
+    /// "Load the Whole Text" (`IDM_PREVIEW_LOAD_FULL`, #2002).
     ///
     /// Re-reads the file currently shown with [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]. When the text is
     /// not truncated, or something other than text is shown, it returns with a toast — not
@@ -1384,7 +1384,7 @@ impl PreviewController {
     /// interval is counted anew from here.
     ///
     /// At the point it was re-armed at the merge point of `update_for_selection` it was still
-    /// "Loading", and for the cloud or a large image the generation takes longer than the
+    /// "Loading…", and for the cloud or a large image the generation takes longer than the
     /// interval. **Even the moment of acceptance is still too early** — merely placing the full
     /// text into the EDIT uses hundreds of ms of the UI thread (#2002: about 93 ms/MiB), so arming
     /// before placing it would have that time subtracted from the interval. It is placed **after**
@@ -1399,7 +1399,7 @@ impl PreviewController {
     /// (`AppMessage::PreviewHandlerSettled`, #1363).
     ///
     /// For the handler family, the [`Self::content_shown`] that `handle_preview_ready` calls after
-    /// `set_content` is still only the moment "Loading" was shown (the generation continues on the
+    /// `set_content` is still only the moment "Loading…" was shown (the generation continues on the
     /// worker). Unless counting restarts from here, where the actual content has been shown, the
     /// slideshow would show it for a shorter time by the time the generation took, or, if the
     /// generation is longer than the interval, advance to the next before it is shown.
@@ -1818,7 +1818,7 @@ impl PreviewController {
     /// **the number of steps from the right-click to choosing a character encoding increases by
     /// only one**.
     ///
-    /// "Load the entire text" is enabled only when truncated. This is the only place that can see
+    /// "Load the Whole Text" is enabled only when truncated. This is the only place that can see
     /// the state at the time of pressing, and the command (`preview-load-full`) side returns with a
     /// toast so as not to bring the preview's internal state into `CommandContext` (the same
     /// division as #1361).
@@ -1899,10 +1899,10 @@ impl PreviewController {
                                 theme.scale(16),
                             ))
                             .with_style(MenuPopupStyle::from_theme(theme));
-                        // If it is stopped by an exclusion pattern, show "Load" at the top (#1471).
-                        // When it is not stopped, do not show the item at all (a permanent
-                        // disabled item would put a meaningless row for every PDF or folder
-                        // information).
+                        // If it is stopped by an exclusion pattern, show "Load This File" at the
+                        // top (#1471). When it is not stopped, do not show the item at all (a
+                        // permanent disabled item would put a meaningless row for every PDF or
+                        // folder information).
                         let builder = if state.ui.layout_state.preview_deferred.is_some() {
                             builder
                                 .add_item(
@@ -2062,12 +2062,12 @@ impl PreviewController {
         state.ui.layout_state.preview_text_source = None;
         state.ui.layout_state.preview_encoding_override = None;
         // Discard the material for the full-text load (#2002) too. **If only the request were
-        // left, "Load the entire text" after the target changed would go and read the previous
+        // left, "Load the Whole Text" after the target changed would go and read the previous
         // file.**
         state.ui.layout_state.preview_request = None;
         state.ui.layout_state.preview_pending_encoding = None;
-        // The request deferred by exclusion (#1471) is the same. If left, "Load" after the target
-        // changed would go and read the previous file.
+        // The request deferred by exclusion (#1471) is the same. If left, "Load This File" after
+        // the target changed would go and read the previous file.
         state.ui.layout_state.preview_deferred = None;
     }
 
@@ -2194,7 +2194,7 @@ impl PreviewController {
     /// The body to display (up to the "…(truncated …)" note at the end). The initial display and
     /// the redisplay after a character-encoding choice (#1361) go through the same formatting.
     ///
-    /// `can_load_more` is whether more can still be read with "Load the entire text" (#2002).
+    /// `can_load_more` is whether more can still be read with "Load the Whole Text" (#2002).
     /// **The note's wording is split so as not to write "you can read it all" at a dead end** — a
     /// file that is cut off even at the full-text limit stops at the same place however many
     /// times it is re-read.
@@ -2211,7 +2211,7 @@ impl PreviewController {
         body
     }
 
-    /// Whether more can still be read with "Load the entire text" (#2002).
+    /// Whether more can still be read with "Load the Whole Text" (#2002).
     ///
     /// The basis for the decision is **the limit of the request currently submitted**, not whether
     /// it was truncated. If it was read at the full-text limit and is still cut off, re-reading
@@ -2718,7 +2718,7 @@ mod tests {
 
     /// When the target changes, the request is forgotten too.
     ///
-    /// **If only the request were left, "Load the entire text" would go and read the previous
+    /// **If only the request were left, "Load the Whole Text" would go and read the previous
     /// file** — the entrance is blocked by whether the decoding source (`preview_text_source`)
     /// exists, but no combination that can get past that is created.
     #[test]
@@ -2851,7 +2851,7 @@ mod tests {
 
     /// A re-listing with the same target (F5 / file watching) does not rebuild the preview.
     ///
-    /// Rebuilding would interpose "Loading" every time and also release the manual
+    /// Rebuilding would interpose "Loading…" every time and also release the manual
     /// character-encoding choice (#1361). The generation (`preview_generation`) advances on both
     /// generation and invalidation, so its not having advanced is the observation point for "the
     /// job was not thrown again".
@@ -2987,7 +2987,7 @@ mod tests {
         assert_eq!(deferred_name(&state), None);
     }
 
-    /// "Load" throws the deferred request as it is.
+    /// "Load This File" throws the deferred request as it is.
     #[test]
     fn loading_an_excluded_file_submits_the_deferred_request() {
         let mut state = state_with_preview_open();
@@ -3014,8 +3014,8 @@ mod tests {
         );
     }
 
-    /// Moving from an excluded file to another file discards the deferral. If left, a "Load"
-    /// pressed later would go and read the previous file.
+    /// Moving from an excluded file to another file discards the deferral. If left, a "Load This
+    /// File" pressed later would go and read the previous file.
     #[test]
     fn moving_off_an_excluded_file_forgets_the_deferred_request() {
         let mut state = state_with_preview_open();
@@ -3048,7 +3048,7 @@ mod tests {
     }
 
     /// If the settings change does not change the exclusion, it does not re-show (the generation
-    /// does not advance). This prevents "Loading" from being interposed on every unrelated OK such
+    /// does not advance). This prevents "Loading…" from being interposed on every unrelated OK such
     /// as a theme change.
     #[test]
     fn an_unrelated_settings_change_does_not_regenerate_the_preview() {
@@ -3292,7 +3292,8 @@ mod tests {
         );
     }
 
-    /// "Load" when there is no deferred request, or when the pane is closed, throws nothing.
+    /// "Load This File" when there is no deferred request, or when the pane is closed, throws
+    /// nothing.
     #[test]
     fn loading_without_a_held_back_file_submits_nothing() {
         let mut state = state_with_preview_open();
@@ -3379,7 +3380,7 @@ mod tests {
     /// If closed during generation and reopened, the discarded target is resubmitted (PR#1582
     /// review P2).
     ///
-    /// The `cancel_in_flight` on closing only discards the job, and "Loading" remains in the host.
+    /// The `cancel_in_flight` on closing only discards the job, and "Loading…" remains in the host.
     /// If the identity were carried over, the reopening would be rejected by deduplication and stay
     /// stuck until the selection moves.
     #[test]

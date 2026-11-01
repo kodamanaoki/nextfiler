@@ -453,10 +453,10 @@ impl DirWatcherController {
     ///
     /// [`path_presence`]: crate::presentation::utils::path_presence
     pub fn handle_self_deletion(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
-        // Do not dispose of the pane while auto-update is paused (#1375, PR#1640 review P2).
-        // **Even if the watches are dropped at the moment of pausing, an `FsChanged` posted just
-        // before it remains in the queue.** Processing it as it is would make the pane move to an
-        // ancestor on its own after "Paused" has been shown. A change missed is picked up by the
+        // Do not dispose of the pane while auto-update is paused (#1375, PR#1640 review P2). **Even
+        // if the watches are dropped at the moment of pausing, an `FsChanged` posted just before it
+        // remains in the queue.** Processing it as it is would make the pane move to an ancestor on
+        // its own after "Auto update paused" has been shown. A change missed is picked up by the
         // resync on resume.
         if state.ui.watch.is_paused() {
             return false;
@@ -890,10 +890,10 @@ impl DirWatcherController {
         // **A check may have started running before the pause** — the decision can take tens of
         // seconds on a network drive (measured 47.6s in #1198), so even if `panes_to_probe` stops
         // new checks, one already running lands after the pause. Processing it as it is would make
-        // the pane move to an ancestor on its own after "Paused" has been shown. The worker
-        // releases the claim ticket before posting, so there is nothing to release here. A request
-        // that was missed (`mark_pending`) stays as a mark and is picked up again by the check
-        // after resuming.
+        // the pane move to an ancestor on its own after "Auto update paused" has been shown. The
+        // worker releases the claim ticket before posting, so there is nothing to release here. A
+        // request that was missed (`mark_pending`) stays as a mark and is picked up again by the
+        // check after resuming.
         if state.ui.watch.is_paused() {
             return;
         }
@@ -2525,10 +2525,10 @@ mod tests {
     // ---- Completions that started running **before** the pause (PR#1640 review P2) ---------
     //
     // Both the watch and the check stop the moment of pausing, but **what started running before
-    // that lands** — an already posted `FsChanged` remains in the queue, and an existence check
-    // can take tens of seconds on a network drive (measured 47.6s in #1198). Processing a landed
-    // result as it is would make the pane move to an ancestor on its own after "Paused" has been
-    // shown. **Discarding it and leaving it to the resync on resume** is correct.
+    // that lands** — an already posted `FsChanged` remains in the queue, and an existence check can
+    // take tens of seconds on a network drive (measured 47.6s in #1198). Processing a landed result
+    // as it is would make the pane move to an ancestor on its own after "Auto update paused" has
+    // been shown. **Discarding it and leaving it to the resync on resume** is correct.
     //
     // The differential application (`FsEventsStatted` / `TreeFsEventsStatted`) already drops out.
     // For the list, `statted_batch_is_current` checks "whether the same watch target is attached",

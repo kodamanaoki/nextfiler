@@ -36,7 +36,7 @@
 //! (`preview_advance`), and the landing of the destination folder's listing
 //! (`pending_advance_landing`) are all asynchronous, and on a slow FS they take longer than the
 //! interval. Advancing again while one is in progress breaks in two ways: the job being generated
-//! is discarded and the run jumps to the next file while still showing "Loading", or the listing
+//! is discarded and the run jumps to the next file while still showing "Loading…", or the listing
 //! of the same neighbor is thrown again and the preceding navigation is canceled. A tick
 //! **returns without doing anything** while one is in progress, and the side that finishes (the
 //! merge point of `handle_preview_ready` and `update_for_selection`) re-arms the timer and counts
@@ -497,7 +497,7 @@ mod tests {
     ///
     /// **It fails if `preview_in_flight` is removed from `advance_in_progress`** — on a slow FS
     /// the next tick discards the old job without the content ever being shown, and keeps
-    /// skipping files while showing only "Loading" (PR#2077 review P2).
+    /// skipping files while showing only "Loading…" (PR#2077 review P2).
     #[test]
     fn a_tick_while_the_preview_is_still_loading_does_not_advance() {
         let mut state = state_with_items(

@@ -518,7 +518,7 @@ impl NavigationController {
     /// on the destination side and we do not get here (even if we did, it is left alone so as not
     /// to break a listing drawn halfway). The cleanup is the same as when `request_navigation`
     /// stops an old job, and the display is returned to that of the settled location (it is not
-    /// left on "Loading").
+    /// left on "Loading…").
     fn cancel_pending_follow(state: &mut WindowState, pane_index: usize) {
         use super::tab::NavSyncJobOrigin;
 
@@ -1183,7 +1183,7 @@ impl NavigationController {
     /// it to the result of another job, so the duplication source's position would hit an
     /// unrelated listing.
     ///
-    /// "Loading" (#897) is not set by [`request_navigation`](Self::request_navigation) for
+    /// "Loading…" (#897) is not set by [`request_navigation`](Self::request_navigation) for
     /// `Replace`, so it is set here only when the job could be submitted. The list right after
     /// creation is empty, so without it an unexplained blank would show until reading finishes
     /// (the same reason a background tab sets it at creation).
@@ -1556,7 +1556,7 @@ impl NavigationController {
         target_name: Option<String>,
     ) -> SelectionRestore {
         // The queued post-rename name is used up in one go even when it is not used (so that a
-        // follower, unrelated re-listing does not pick it up and jump the cursor to another file).
+        // later, unrelated re-listing does not pick it up and jump the cursor to another file).
         let after_op = state
             .ui
             .pane_manager
@@ -1846,7 +1846,7 @@ impl NavigationController {
         // The three branches below share this distinction. The request is moved below, so note
         // this first.
         //
-        // - #897: "Loading" is shown only for a listing that moves to another place. Showing it
+        // - #897: "Loading…" is shown only for a listing that moves to another place. Showing it
         //   for the same path too would make the display of an empty folder blink "Empty ->
         //   Loading -> Empty".
         // - #1054: discard the in-progress resolution of a link item's target. If the user moves
@@ -1945,7 +1945,7 @@ impl NavigationController {
             tab.in_flight_listing = Some(job_id);
             tab.in_flight_listing_path = Some((job_id, requested_path));
             // Notify only when the job could be submitted. If no job is created, the listing never
-            // starts and "Loading" would stay without ever going away.
+            // starts and "Loading…" would stay without ever going away.
             if moves_elsewhere && let Some(lv) = &tab.list_view {
                 lv.set_placeholder(ViewPlaceholder::Loading);
             }
@@ -3101,7 +3101,7 @@ mod tests {
         );
     }
 
-    /// A listing that moves to another place (Push) shows "Loading" (#897).
+    /// A listing that moves to another place (Push) shows "Loading…" (#897).
     #[test]
     fn request_navigation_announces_loading_for_new_location() {
         use crate::presentation::windows::window_state::pane_test_support::attach_mock_list_view_observed;
@@ -3117,7 +3117,7 @@ mod tests {
     }
 
     /// A same-path re-listing (Replace = manual refresh, refresh after a file operation,
-    /// watcher-originated) does not show "Loading". Showing it would make the display of an empty
+    /// watcher-originated) does not show "Loading…". Showing it would make the display of an empty
     /// folder blink "Empty -> Loading -> Empty" (the flicker condition of #897).
     #[test]
     fn request_navigation_keeps_placeholder_on_same_path_refresh() {

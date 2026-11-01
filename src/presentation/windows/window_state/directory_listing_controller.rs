@@ -100,7 +100,7 @@ fn skips_self_deletion_probe(e: &AppError, displayed_is_network: bool) -> bool {
 /// Whether to **notify** about a listing failure (#1961).
 ///
 /// The list's placeholder (#897) is raised either way — the job of not leaving it stuck on
-/// "Loading" belongs to every tab that holds a failure. Only the message box / toast side can be
+/// "Loading…" belongs to every tab that holds a failure. Only the message box / toast side can be
 /// chosen, and it is used to **narrow the same failure to one notification when several panes hold
 /// it**.
 enum FailureNotice {
@@ -397,7 +397,7 @@ fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceho
 /// Finds the settled state for **what the tab's view is displaying now** (#897).
 ///
 /// Used when a listing fails while trying to move to another place. The navigator is not
-/// committed and the display stays as it was, so the "Loading" that was raised is dismissed here
+/// committed and the display stays as it was, so the "Loading…" that was raised is dismissed here
 /// and the original description is restored. Without dismissing it, if a move fails while an empty
 /// folder is displayed, "Loading…" stays forever.
 ///
@@ -858,7 +858,7 @@ impl DirectoryListingController {
     /// **A network path skips the synchronous listing** (#1376). Listing an unreachable server
     /// blocks the OS for about 21 seconds, and this is inside WM_CREATE (the UI thread), so no
     /// window appears in the meantime. The skip is expressed with the same mark as a failure
-    /// (`initial_listing_failed`) and "Loading" — the reopen checks reachability on the async lane
+    /// (`initial_listing_failed`) and "Loading…" — the reopen checks reachability on the async lane
     /// and lists (a toast on failure), so what is needed is the same outcome, "reopen later by the
     /// ordinary route". The only reader of this mark is the reopen, and nowhere does it matter to
     /// tell "failure" and "skip" apart.
@@ -933,10 +933,10 @@ impl DirectoryListingController {
             // symptom of #1956** — until the reopen lands, the window keeps saying the failure is
             // empty. For a local permission error it is momentary, but if the restored location is
             // a NAS it stays like that for tens of seconds. It is certain that the reopen will be
-            // thrown, so this is swapped for "Loading".
+            // thrown, so this is swapped for "Loading…".
             //
             // The reopen (`NavKind::Replace`) itself does not raise this — the #897 branch of
-            // `request_navigation` shows "Loading" only when "moving to a different place" (to
+            // `request_navigation` shows "Loading…" only when "moving to a different place" (to
             // avoid the list vanishing on a re-listing of the same place). So this is the only
             // place that can raise it.
             if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
@@ -983,8 +983,8 @@ impl DirectoryListingController {
     /// If false, they are sorted here as before (an input route that is unsorted, such as the
     /// synchronous initial display).
     ///
-    /// A wrapper for calls with nowhere to restore the cursor memory (#1405) to (`remembered:
-    /// None`). The body is
+    /// A wrapper for calls with nowhere to restore the cursor memory (#1405) to
+    /// (`remembered: None`). The body is
     /// [`apply_items_to_pane_with_memory`](Self::apply_items_to_pane_with_memory).
     pub fn apply_items_to_pane(
         state: &mut WindowState,
@@ -1112,7 +1112,7 @@ impl DirectoryListingController {
                         &current_path,
                     )
                 });
-                // #897: The listing is settled, so dismiss "Loading" and, if there are 0 items, show
+                // #897: The listing is settled, so dismiss "Loading…" and, if there are 0 items, show
                 // the reason. Decide before items is moved into the model.
                 lv.set_placeholder(placeholder_for_listing(&items, &current_path));
                 lv.set_model(DirectoryListingController::build_list_model(
@@ -1450,7 +1450,7 @@ impl DirectoryListingController {
         let archive_name = archive.display_name();
         // If it cannot be posted, it cannot be asked. **It must not just return** — the caller
         // reads that as "asked" and skips the failure display, so the list would stay stuck on
-        // "Loading" (the shape #897 closed). Have the carried error returned and fall to the same
+        // "Loading…" (the shape #897 closed). Have the carried error returned and fall to the same
         // route as when nothing was asked.
         let posted = try_post_app_message(
             window,
@@ -1483,7 +1483,7 @@ impl DirectoryListingController {
     /// 2. **During the modal loop** — zero borrow.
     /// 3. **After closing** — re-fetch, deposit the key and reopen. **If aborted, fall to the same
     ///    way of showing the failure as when nothing was asked** (this is why `error` is carried
-    ///    along. Returning without raising the placeholder leaves the list stuck on "Loading",
+    ///    along. Returning without raising the placeholder leaves the list stuck on "Loading…",
     ///    #897).
     ///
     /// [`ModalDialogKind::ArchivePassword`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::ArchivePassword
@@ -1875,7 +1875,7 @@ impl DirectoryListingController {
         {
             return;
         }
-        // #897: So as not to stay stuck on "Loading", pass the fact of the failure and its cause to
+        // #897: So as not to stay stuck on "Loading…", pass the fact of the failure and its cause to
         // the view. But show it only **when the failed listing was for the path displayed by that
         // tab** (right after opening in a new tab, or when a re-listing of the displayed folder
         // fails). When it failed while trying to move to a different place, the navigator is not
@@ -1913,7 +1913,7 @@ impl DirectoryListingController {
         //
         // **The error notification is suppressed only when the check could be started.** If it
         // could not be started (already checking, root view, etc.) and we stay silent, the failure
-        // appears nowhere and the list stays stuck on "Loading".
+        // appears nowhere and the list stays stuck on "Loading…".
         let probing_self_deletion = displays_failed_path
             && crate::presentation::utils::presence_from_app_error(&e).is_missing()
             && DirWatcherController::begin_existence_probe(state, window, pane_idx);
@@ -1935,7 +1935,7 @@ impl DirectoryListingController {
             lv.set_placeholder(placeholder);
         }
         // Even while a self-deletion check is in progress, **leave the placeholder raised** (only
-        // the notification is suppressed). If it were swapped for "Loading", then when the check
+        // the notification is suppressed). If it were swapped for "Loading…", then when the check
         // turned out alive or undecidable — for example when the listing got 404 but the `get_item`
         // right after succeeded — it would end up spinning forever. If it moves to an ancestor,
         // that listing dismisses it, so it appears only for a moment.
@@ -2730,7 +2730,7 @@ impl DirectoryListingController {
                     decorators,
                 ),
             };
-            // #897: Dismiss "Loading" at the point the first batch arrives (the Issue's "limited to
+            // #897: Dismiss "Loading…" at the point the first batch arrives (the Issue's "limited to
             // the period before the first batch arrives"). The listing is still in progress here,
             // so do not go as far as saying "empty" and stay silent, leaving the settling of 0
             // items to completion (`apply_items_to_pane`).
@@ -2990,10 +2990,10 @@ fn find_row(
 
 /// Fits `index` into `[0, len - 1]`. `len == 0` returns 0.
 ///
-/// If the upper bound is written plainly as `len as i32 - 1`, then `len == 0` becomes `clamp(0,
-/// -1)` and **panics** (`min > max`). The caller [`SelectionStrategy::determine_index`] rejects an
-/// empty list first, so it is not reached at present, but the upper-bound calculation is saturated
-/// here so as not to depend on that premise.
+/// If the upper bound is written plainly as `len as i32 - 1`, then `len == 0` becomes
+/// `clamp(0, -1)` and **panics** (`min > max`). The caller [`SelectionStrategy::determine_index`]
+/// rejects an empty list first, so it is not reached at present, but the upper-bound calculation
+/// is saturated here so as not to depend on that premise.
 fn clamp_index(index: i32, len: usize) -> i32 {
     index.clamp(0, len.saturating_sub(1) as i32)
 }
@@ -3481,7 +3481,7 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::None);
     }
 
-    /// The arrival of the first streaming batch must clear "Loading" (#897's condition of limiting
+    /// The arrival of the first streaming batch must clear "Loading…" (#897's condition of limiting
     /// it to #533's "first batch not yet arrived" period). The listing is still in progress, so it
     /// does not say "empty".
     #[test]
@@ -3862,7 +3862,7 @@ mod tests {
     /// When it fails **while trying to move to another place**, no error is laid over the
     /// displayed folder. The navigator is not committed and the listing is intact as before, so
     /// showing an error there would give the false impression that "the visible folder is broken".
-    /// At the same time "Loading" is always cleared (if left, "Loading…" would never go away after
+    /// At the same time "Loading…" is always cleared (if left, "Loading…" would never go away after
     /// a failed move while an empty folder is displayed).
     #[test]
     fn handle_list_dir_complete_restores_displayed_state_when_navigation_fails() {
@@ -3907,7 +3907,7 @@ mod tests {
 
     /// The completion notification of a cancellation (a new navigation crushed the old job) must
     /// not touch the placeholder. If it were cleared here, the late-arriving old notification
-    /// would erase the "Loading" that the follower navigation put up.
+    /// would erase the "Loading…" that the later navigation put up.
     #[test]
     fn handle_list_dir_complete_leaves_placeholder_on_cancel() {
         let mut state = create_test_state();
@@ -4470,7 +4470,7 @@ mod tests {
         );
     }
 
-    /// **If aborted, show the error as before.** Returning silently would leave "Loading" with
+    /// **If aborted, show the error as before.** Returning silently would leave "Loading…" with
     /// nothing happening.
     #[test]
     fn cancelling_the_prompt_falls_back_to_the_normal_error() {
@@ -4602,7 +4602,7 @@ mod tests {
         // (`Vec::new()` in `pane_test_support`), so the reopen fails in both the left and the
         // right, and each failure is reported one by one. If the follower were silently dropped,
         // this would be only one, and in the product the opposite pane would stay stuck on
-        // "Loading" (the shape #897 closed).
+        // "Loading…" (the shape #897 closed).
         assert_eq!(
             dialogs.error_calls.lock().unwrap().len(),
             2,
@@ -4612,7 +4612,7 @@ mod tests {
 
     /// **If aborted, show the failure to the waiting pane too. But notify only once** (#1961).
     ///
-    /// Without showing it, the opposite pane would stay stuck on "Loading" (the shape #897
+    /// Without showing it, the opposite pane would stay stuck on "Loading…" (the shape #897
     /// closed). On the other hand, notifying per pane would pop up two message boxes for the same
     /// failure of the same archive.
     #[test]
@@ -7227,7 +7227,7 @@ mod tests {
         );
     }
 
-    /// Rows appended by a follower batch must also be registered in the resolution layer and
+    /// Rows appended by a later batch must also be registered in the resolution layer and
     /// submitted if they are within the visible range (#1121).
     ///
     /// If the appended rows were not registered, `roles_updater`'s items would stay as the first
@@ -7246,7 +7246,7 @@ mod tests {
             job,
             (0..5).map(|i| mk_item(&format!("a{i:02}.txt"))).collect(),
         );
-        // A follower batch, 20 items (nav is carried only on the first).
+        // A later batch, 20 items (nav is carried only on the first).
         DirectoryListingController::handle_list_dir_partial(
             &mut state,
             ListDirPartial {
@@ -7261,7 +7261,7 @@ mod tests {
         // visible range + buffer (0..15).
         assert!(
             icon_role_submitted(&state, 14),
-            "the follower batch's row was not registered in the resolution layer"
+            "the later batch's row was not registered in the resolution layer"
         );
         assert!(
             !icon_role_submitted(&state, 24),
