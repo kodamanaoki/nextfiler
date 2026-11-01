@@ -757,9 +757,9 @@ impl IconSize {
         self.thumb_px() + GRID_CELL_SIDE_PADDING * 2
     }
 
-    /// The height of one grid cell (**real px after scaling**). It is top margin + thumbnail frame
-    /// + gap + label area + bottom margin, and the label area is one line of the measured font
-    /// (`LabelLayout::line_height`, #1624).
+    /// The height of one grid cell (**real px after scaling**). It is top margin + thumbnail
+    /// frame + gap + label area + bottom margin, and the label area is one line of the measured
+    /// font (`LabelLayout::line_height`, #1624).
     ///
     /// Only this one does not return a value at 96 DPI, because the line height cannot be derived
     /// by multiplying by the DPI ([`ViewState`] measures it with
