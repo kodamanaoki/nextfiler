@@ -1,34 +1,36 @@
-//! Windows 11 スタイルの自前ポップアップメニュー（#853 / #678 Phase 2）。
+//! A Windows 11 style custom popup menu (#853 / #678 Phase 2).
 //!
-//! [`MenuBuilder`](super::menu_builder::MenuBuilder) の `show_popup` が `TrackPopupMenu` の
-//! 代わりに使う描画・操作系。標準メニューでは OS が持っていた見た目（角丸 8px・Acrylic・
-//! 広い余白・角丸ホバー）と操作（↑↓/Enter/Esc/アクセラレータ・サブメニュー・スクロール）を
-//! 自前で持ち直す。
+//! The drawing and interaction layer that `show_popup` of
+//! [`MenuBuilder`](super::menu_builder::MenuBuilder) uses instead of `TrackPopupMenu`. It takes
+//! back by itself the look that the OS provided with the standard menu (8px rounded corners,
+//! Acrylic, wide margins, rounded hover) and the interaction (↑↓/Enter/Esc/accelerators,
+//! submenus, scrolling).
 //!
-//! # 責務の分かれ方
+//! # How the responsibilities are divided
 //!
-//! | モジュール | 持つもの |
+//! | Module | Owns |
 //! | --- | --- |
-//! | [`layout`] | 寸法・配置・キーボード送り（**HWND も DC も出てこない純粋ロジック**） |
-//! | [`window`] | ウィンドウクラス・生成/破棄・`WM_PAINT` などの受け口 |
-//! | [`render`] | 1 枚の `WM_PAINT` の中身 |
-//! | [`session`] | ポップアップの入れ子と**自前モーダルループ**（入力の交通整理） |
-//! | [`accessible`] | 支援技術への公開（`WM_GETOBJECT`） |
+//! | [`layout`] | Dimensions, placement, keyboard stepping (**pure logic with no HWND or DC**) |
+//! | [`window`] | The window class, creation/destruction, receivers for `WM_PAINT` and the like |
+//! | [`render`] | The content of one `WM_PAINT` |
+//! | [`session`] | Nesting of popups and the **own modal loop** (traffic control of input) |
+//! | [`accessible`] | Exposure to assistive technology (`WM_GETOBJECT`) |
 //!
-//! # シェルのサブメニューだけは標準メニューのまま
+//! # Only shell submenus stay the standard menu
 //!
-//! `IContextMenu::QueryContextMenu`（#797）はシェル拡張のオーナードロー項目と遅延生成の
-//! サブメニューを `HMENU` へ直接埋め、その描画は**メニューモーダルループが配る**
-//! `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` に依存している。自前ウィンドウでは
-//! これを供給できないため、[`PopupItemKind::OsSubmenu`] だけは `TrackPopupMenu` で開く。
-//! Windows 11 自身も「その他のオプションを表示」で従来メニューへ落とすので、見た目の系譜も
-//! これで揃う。
+//! `IContextMenu::QueryContextMenu` (#797) fills the owner-draw items and lazily created submenus
+//! of shell extensions directly into an `HMENU`, and their drawing depends on
+//! `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM`, which **the menu modal loop
+//! dispatches**. A custom window cannot supply them, so only [`PopupItemKind::OsSubmenu`] is
+//! opened with `TrackPopupMenu`. Windows 11 itself falls back to the legacy menu through "Show
+//! more options", so the visual lineage matches this way too.
 //!
-//! # ハイコントラスト
+//! # High contrast
 //!
-//! 角丸も Acrylic も張らず、地・文字・選択はシステム配色（`COLOR_WINDOW` /
-//! `COLOR_HIGHLIGHT`）で描く。**アイコンは項目の状態に応じて色を変える**ので、静的な 1 色では
-//! 両状態を満たせず #1110 でアイコンごと落とした制約はここで解ける。
+//! Neither rounded corners nor Acrylic are applied; the background, text and selection are drawn
+//! with the system colors (`COLOR_WINDOW` / `COLOR_HIGHLIGHT`). **The icon changes its color
+//! according to the state of the item**, so a single static color could not satisfy both states
+//! — the constraint that made #1110 drop the icons altogether is resolved here.
 
 pub(crate) mod accessible;
 pub(crate) mod layout;
@@ -41,33 +43,36 @@ use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
 use crate::presentation::theme::{ColorTokens, Theme};
 
-/// ポップアップの描画に要るテーマ情報。
+/// The theme information needed to draw a popup.
 ///
-/// [`Theme`] そのものを持ち回さないのは、`MenuBuilder` が `WindowState` を借りずに使われる
-/// ところ（ドライブバー #832 など）があるため。`Copy` なので値のまま各所へ渡せる。
+/// [`Theme`] itself is not carried around because `MenuBuilder` is also used where no
+/// `WindowState` can be borrowed (the drive bar #832, for example). It is `Copy`, so it can be
+/// passed by value everywhere.
 #[derive(Clone, Copy)]
 pub struct MenuPopupStyle {
-    /// 配色トークン（ハイコントラストか否かもここが持つ）。
+    /// Color tokens (they also tell whether high contrast is on).
     pub tokens: ColorTokens,
-    /// 描画先の DPI。寸法はすべてここから導出する。
+    /// The DPI of the drawing target. Every dimension is derived from it.
     pub dpi: u32,
-    /// 実効テーマがダークか。
+    /// Whether the effective theme is dark.
     ///
-    /// **配色トークンとは別に要る。** `DWMSBT_TRANSIENTWINDOW` の Acrylic を DWM が明暗どちらで
-    /// 描くかは `DWMWA_USE_IMMERSIVE_DARK_MODE` で決まり、トークンからは導けない。ここを渡さないと
-    /// ダークテーマでも素材だけライトのまま出て、白い文字がほぼ読めなくなる（実機で確認）。
+    /// **This is needed separately from the color tokens.** Whether the DWM draws the Acrylic of
+    /// `DWMSBT_TRANSIENTWINDOW` light or dark is decided by `DWMWA_USE_IMMERSIVE_DARK_MODE` and
+    /// cannot be derived from the tokens. Without passing it, only the material stays light even
+    /// under the dark theme and the white text becomes almost unreadable (confirmed on a real
+    /// machine).
     pub dark: bool,
-    /// Acrylic（`DWMSBT_TRANSIENTWINDOW`）を要求してよいか（#1421）。
+    /// Whether Acrylic (`DWMSBT_TRANSIENTWINDOW`) may be requested (#1421).
     ///
-    /// メインウィンドウの Mica と**同じ 1 つの判定**（`Theme::backdrop_requested`）から取る。
-    /// 半透明のバックドロップを切る理由（描画不具合・低スペック・リモートデスクトップ）は
-    /// ウィンドウの種類で変わらないので、Mica だけ切れてメニューは透けたまま、という
-    /// 中途半端な状態を作らない。
+    /// It is taken from **the same single decision** as the Mica of the main window
+    /// (`Theme::backdrop_requested`). The reasons to turn off a translucent backdrop (rendering
+    /// defects, low-end machines, Remote Desktop) do not change with the kind of window, so this
+    /// avoids the half-way state where Mica is off but the menu stays translucent.
     pub backdrop: bool,
 }
 
 impl MenuPopupStyle {
-    /// 現在のテーマからスタイルを取る。
+    /// Takes the style from the current theme.
     pub fn from_theme(theme: &Theme) -> Self {
         Self {
             tokens: *theme.colors(),
@@ -78,74 +83,85 @@ impl MenuPopupStyle {
     }
 }
 
-/// ポップアップ 1 項目の中身。
+/// The content of one popup item.
 pub enum PopupItemKind {
-    /// コマンドを返す項目。選ばれると `id` が [`track`] の戻り値になる。
+    /// An item that returns a command. When it is chosen, `id` becomes the return value of
+    /// [`track`].
     Command {
-        /// `MenuBuilder` へ渡されたコマンド id。
+        /// The command id passed to `MenuBuilder`.
         id: usize,
     },
-    /// 自前描画のサブメニュー。
+    /// A submenu drawn by ourselves.
     Submenu(Vec<PopupItem>),
-    /// 中身を OS（`IContextMenu`）が `HMENU` へ埋めたサブメニュー（#797）。
-    /// 開くときだけ `TrackPopupMenu` へ委ねる。
+    /// A submenu whose content the OS (`IContextMenu`) filled into an `HMENU` (#797).
+    /// It is delegated to `TrackPopupMenu` only when it opens.
     OsSubmenu(HMENU),
-    /// 中身を**開くときに** [`LazySubmenuSource`] から引くサブメニュー（#1359）。
+    /// A submenu whose content is fetched from [`LazySubmenuSource`] **when it opens** (#1359).
     ///
-    /// `key` は供給側が振った識別子で、セッションはその意味を知らない。中身は開くたびに
-    /// [`LazySubmenuSource::snapshot`] で引き直し、供給側が「揃った」と知らせてきたら
-    /// （[`WM_POPUP_LAZY_READY`](window::WM_POPUP_LAZY_READY)）開いている階層を描き直す。
+    /// `key` is an identifier assigned by the supplier, and the session does not know its
+    /// meaning. The content is re-fetched with [`LazySubmenuSource::snapshot`] every time it
+    /// opens, and when the supplier reports that it is "ready"
+    /// ([`WM_POPUP_LAZY_READY`](window::WM_POPUP_LAZY_READY)), the open levels are redrawn.
     LazySubmenu {
-        /// 供給側の識別子。
+        /// The identifier of the supplier.
         key: usize,
     },
-    /// 区切り線。選択もホバーもしない。
+    /// A separator line. It is neither selected nor hovered.
     Separator,
 }
 
-/// 遅延サブメニュー（[`PopupItemKind::LazySubmenu`]）の中身を供給する側（#1359）。
+/// The side that supplies the content of a lazy submenu ([`PopupItemKind::LazySubmenu`])
+/// (#1359).
 ///
-/// # なぜ「いまの中身」と「取りに行く」を分けるのか
+/// # Why "the current content" and "go and fetch" are separated
 ///
-/// 中身の取得（フォルダーの列挙など）は遅い FS で数十秒かかりうるので、モーダルループの中で
-/// 待てない（UI スレッドの停止, #1087）。セッションは開く時点の中身（取得中なら「読み込み中」
-/// を含む仮の姿）をすぐ出し、取得の完了をメッセージで受けて描き直す。
+/// Fetching the content (enumerating a folder, for example) can take tens of seconds on a slow
+/// FS, so it cannot be waited for inside the modal loop (UI thread stall, #1087). The session
+/// shows the content at the moment of opening (a provisional form that includes "Loading…" while
+/// the fetch is in progress) at once, receives the completion of the fetch as a message, and
+/// redraws.
 ///
-/// 供給側はモーダルループの間ずっと借りられるので、内部可変（`RefCell` など）で状態を持つ。
+/// The supplier stays borrowed for the whole modal loop, so it keeps its state with interior
+/// mutability (`RefCell` and the like).
 pub trait LazySubmenuSource {
-    /// `key` のいまの中身。取得前・取得中・取得後で変わってよい。空なら開かない。
+    /// The current content of `key`. It may change before, during and after the fetch. If it is
+    /// empty, the submenu does not open.
     fn snapshot(&self, key: usize) -> Vec<PopupItem>;
 
-    /// `key` の中身の取得を始める。**冪等であること**（開き直すたびに呼ばれる）。
+    /// Starts fetching the content of `key`. **It must be idempotent** (it is called every time
+    /// the submenu is reopened).
     ///
-    /// 揃ったら `notify` へ [`WM_POPUP_LAZY_READY`](window::WM_POPUP_LAZY_READY)（`wParam` =
-    /// `key`）を `PostMessageW` すること。`SendMessageW` は使わない——受け取るのは `notify` の
-    /// ウィンドウプロシージャでなく、セッションのモーダルループ（`GetMessageW`）だから。
+    /// When the content is ready, `PostMessageW`
+    /// [`WM_POPUP_LAZY_READY`](window::WM_POPUP_LAZY_READY) (`wParam` = `key`) to `notify`.
+    /// `SendMessageW` is not used — the receiver is not the window procedure of `notify` but the
+    /// modal loop of the session (`GetMessageW`).
     fn request(&self, key: usize, notify: HWND);
 }
 
-/// ポップアップ 1 項目。
+/// One popup item.
 pub struct PopupItem {
-    /// 表示文言。
+    /// The display text.
     pub label: String,
-    /// 左のアイコン列に描く Fluent グリフ（#672）。`None` ならアイコン無し。
+    /// The Fluent glyph drawn in the icon column on the left (#672). With `None` there is no
+    /// icon.
     pub glyph: Option<u16>,
-    /// 選択できるか。偽なら淡色で描き、キーボードでも飛ばす。
+    /// Whether it can be selected. If false, it is drawn dimmed and the keyboard skips it too.
     pub enabled: bool,
-    /// チェック済みか。真ならアイコン列にチェックマークを描く
-    /// （[`glyph`](Self::glyph) より優先。標準メニューの `MF_CHECKED` と同じ位置）。
+    /// Whether it is checked. If true, a check mark is drawn in the icon column
+    /// (it takes precedence over [`glyph`](Self::glyph); the same position as `MF_CHECKED` of the
+    /// standard menu).
     pub checked: bool,
-    /// 種別。
+    /// The kind.
     pub kind: PopupItemKind,
 }
 
 impl PopupItem {
-    /// 区切り線か。
+    /// Whether this is a separator line.
     fn is_separator(&self) -> bool {
         matches!(self.kind, PopupItemKind::Separator)
     }
 
-    /// サブメニュー（自前・OS 問わず）を持つか。
+    /// Whether it has a submenu (custom or OS alike).
     fn has_submenu(&self) -> bool {
         matches!(
             self.kind,
@@ -155,31 +171,34 @@ impl PopupItem {
         )
     }
 
-    /// キーボード／マウスで選べる項目か。
+    /// Whether this is an item that can be chosen with the keyboard / mouse.
     fn selectable(&self) -> bool {
         !self.is_separator() && self.enabled
     }
 }
 
-/// ポップアップを `anchor`（スクリーン座標）へ出し、選ばれたコマンド id を返す。
+/// Shows the popup at `anchor` (screen coordinates) and returns the chosen command id.
 ///
-/// 戻り値は `TrackPopupMenu(TPM_RETURNCMD)` と同じ意味論で、**0 は「何も選ばれなかった」**。
-/// ウィンドウを作れなかったときだけ `None` を返す（呼び出し側は標準メニューへ落とす）。
+/// The return value has the same semantics as `TrackPopupMenu(TPM_RETURNCMD)`: **0 means "nothing
+/// was chosen"**. `None` is returned only when the window could not be created (the caller falls
+/// back to the standard menu).
 ///
-/// `owner` は所有者ウィンドウ。OS のサブメニュー（#797）を開くときの `TrackPopupMenu` の
-/// オーナーにもなるため、シェルメニューを装着しているときはメッセージ転送を受ける
-/// メインウィンドウを渡すこと。
+/// `owner` is the owner window. It also becomes the owner of `TrackPopupMenu` when an OS submenu
+/// (#797) is opened, so when a shell menu is attached, pass the main window that receives the
+/// message forwarding.
 ///
 /// # Safety
 ///
-/// UI スレッドから、有効な `owner` を渡して呼ぶこと。内部で自前のモーダルループを回すため、
-/// 呼び出し元のスタックが戻るのはメニューが閉じたあと（`TrackPopupMenu` と同じ）。
+/// Call it from the UI thread with a valid `owner`. Because it runs its own modal loop inside,
+/// the caller's stack returns only after the menu has closed (the same as `TrackPopupMenu`).
 ///
-/// `lazy` は [`PopupItemKind::LazySubmenu`] の中身の供給側（#1359）。遅延項目を持たない
-/// メニューは `None` を渡す（遅延項目があるのに `None` なら、その項目は開かない）。
+/// `lazy` is the supplier of the content of [`PopupItemKind::LazySubmenu`] (#1359). A menu
+/// without lazy items passes `None` (if there is a lazy item but `None` is passed, that item does
+/// not open).
 ///
-/// `exclude` は覆ってはいけない画面矩形（`TPMPARAMS.rcExclude` 相当、#2558）。押したコントロールの
-/// 下端へ出すドロップダウンが渡す。カーソル位置へ出すメニューは `None`。
+/// `exclude` is a screen rectangle that must not be covered (equivalent to
+/// `TPMPARAMS.rcExclude`, #2558). A dropdown that opens at the bottom edge of the control that
+/// was pressed passes it. A menu that opens at the cursor position passes `None`.
 pub unsafe fn track(
     items: &[PopupItem],
     style: MenuPopupStyle,
@@ -191,47 +210,51 @@ pub unsafe fn track(
     unsafe { session::run(items, style, owner, anchor, exclude, lazy) }
 }
 
-/// 項目の文言を測る／描くときの `DT_*` フラグ。
+/// The `DT_*` flags used when measuring / drawing the text of an item.
 ///
-/// **測定と描画で必ず同じものを使う**（片方だけ `DT_HIDEPREFIX` を落とすと、`&` 1 文字ぶん
-/// 幅がずれて末尾が省略記号で切れる）。
+/// **Always use the same flags for measuring and drawing** (if only one side drops
+/// `DT_HIDEPREFIX`, the width is off by one `&` character and the end is cut with an
+/// ellipsis).
 ///
-/// `DT_HIDEPREFIX` は文言の `&`（`開く(&O)` のアクセラレータ表記）を**消して描く**指定。
-/// Windows 11 の標準メニューも既定ではアクセラレータの下線を出さない（Alt を押すと出る）ため、
-/// これが置き換え前と同じ姿になる。`DT_NOPREFIX` にすると `&` がそのまま表示される。
+/// `DT_HIDEPREFIX` specifies that the `&` of the text (the accelerator notation of `開く(&O)`)
+/// is **drawn erased**. The standard menu of Windows 11 also does not show the accelerator
+/// underline by default (it appears when Alt is pressed), so this gives the same look as before
+/// the replacement. With `DT_NOPREFIX`, the `&` would be displayed as it is.
 pub(crate) const LABEL_TEXT_FLAGS: u32 = {
     use windows::Win32::Graphics::Gdi::{DT_HIDEPREFIX, DT_LEFT, DT_SINGLELINE, DT_VCENTER};
     DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_HIDEPREFIX.0
 };
 
-/// ポップアップの配色。トークンからの導出規則をここ 1 か所に置く。
+/// The popup colors. The derivation rules from the tokens are kept in this one place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MenuColors {
-    /// 地の色。Acrylic が効いているときは塗らない。
+    /// The background color. It is not painted while Acrylic is in effect.
     pub background: COLORREF,
-    /// 外周 1px の枠。
+    /// The 1px outer border.
     pub border: COLORREF,
-    /// 通常項目の文字とアイコン。
+    /// The text and icon of a normal item.
     pub text: COLORREF,
-    /// 無効項目の文字とアイコン。
+    /// The text and icon of a disabled item.
     pub text_disabled: COLORREF,
-    /// ホバー/選択中のバックプレート。
+    /// The backplate of hover / selection.
     pub hover_fill: COLORREF,
-    /// ホバー/選択中の文字とアイコン。
+    /// The text and icon of hover / selection.
     pub hover_text: COLORREF,
-    /// 区切り線。
+    /// The separator line.
     pub separator: COLORREF,
-    /// ハイコントラストか。角丸・Acrylic を張るかの判断に使う。
+    /// Whether this is high contrast. Used to decide whether to apply rounded corners and
+    /// Acrylic.
     pub high_contrast: bool,
 }
 
 impl MenuColors {
-    /// カラートークンから配色を導出する。
+    /// Derives the colors from the color tokens.
     ///
-    /// ライト/ダークのホバーは Fluent の `SubtleFillSecondary`（地の数階調ずれた淡色）で、
-    /// 文字色は据え置き。**ハイコントラストだけは選択の地が `COLOR_HIGHLIGHT` へ跳ぶ**ので
-    /// 文字とアイコンも `COLOR_HIGHLIGHTTEXT` へ差し替える。この出し分けができることが、
-    /// 自前ポップアップにしてハイコントラストでもアイコンを出せるようになった理由（#1110）。
+    /// The hover of light/dark is Fluent's `SubtleFillSecondary` (a light tint a few steps off the
+    /// background), and the text color stays as it is. **Only in high contrast does the
+    /// selection background jump to `COLOR_HIGHLIGHT`**, so the text and icon are also switched to
+    /// `COLOR_HIGHLIGHTTEXT`. Being able to make this distinction is the reason the custom popup
+    /// can show icons in high contrast too (#1110).
     pub fn from_tokens(t: &ColorTokens) -> Self {
         Self {
             background: t.solid_background_base,
@@ -253,7 +276,7 @@ impl MenuColors {
         }
     }
 
-    /// `enabled` / `selected` の組から文字・アイコンの色を選ぶ。
+    /// Chooses the text / icon color from the pair of `enabled` / `selected`.
     pub fn foreground(&self, enabled: bool, selected: bool) -> COLORREF {
         if !enabled {
             self.text_disabled
@@ -270,7 +293,8 @@ mod tests {
     use super::*;
     use crate::presentation::theme::{AccentColors, SystemColors};
 
-    /// ハイコントラスト「砂漠」に近い合成システム配色（`menu_builder` のテストと同じ値）。
+    /// A synthetic system palette close to the high contrast "Desert" theme (the same values as
+    /// the tests of `menu_builder`).
     fn high_contrast_sys() -> SystemColors {
         SystemColors {
             window: COLORREF(0x00_FF_FF_FF),
@@ -282,7 +306,7 @@ mod tests {
         }
     }
 
-    /// `COLORREF`（0x00BBGGRR）の相対輝度。
+    /// The relative luminance of a `COLORREF` (0x00BBGGRR).
     fn luminance(c: COLORREF) -> f64 {
         let channel = |v: u32| {
             let s = (v & 0xFF) as f64 / 255.0;
@@ -298,7 +322,7 @@ mod tests {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
-    /// WCAG のコントラスト比。
+    /// The WCAG contrast ratio.
     fn contrast(a: COLORREF, b: COLORREF) -> f64 {
         let (x, y) = (luminance(a), luminance(b));
         let (hi, lo) = if x > y { (x, y) } else { (y, x) };
@@ -307,9 +331,10 @@ mod tests {
 
     #[test]
     fn high_contrast_flips_the_foreground_with_the_selection() {
-        // 受け入れ条件の核心（#1110 の解消）: ハイコントラストでは選択中の地が
-        // `COLOR_HIGHLIGHT` へ跳ぶので、文字とアイコンも `COLOR_HIGHLIGHTTEXT` へ移す。
-        // ここを 1 色に固定すると、選択中か非選択のどちらかでアイコンが読めなくなる。
+        // The core of the acceptance criterion (resolving #1110): in high contrast the background
+        // of the selected item jumps to `COLOR_HIGHLIGHT`, so the text and icon also move to
+        // `COLOR_HIGHLIGHTTEXT`. If this were fixed to one color, the icon would become unreadable
+        // in either the selected or the unselected state.
         let tokens = ColorTokens::high_contrast(high_contrast_sys());
         let colors = MenuColors::from_tokens(&tokens);
         assert!(colors.high_contrast);
@@ -317,20 +342,21 @@ mod tests {
         assert_eq!(colors.foreground(true, true), tokens.selection_text);
         assert_eq!(colors.hover_fill, tokens.selection_fill);
 
-        // 両状態ともコントラストが確保されていること（4.5:1 = WCAG AA）。
+        // The contrast is ensured in both states (4.5:1 = WCAG AA).
         assert!(
             contrast(colors.foreground(true, false), colors.background) >= 4.5,
-            "非選択"
+            "unselected"
         );
         assert!(
             contrast(colors.foreground(true, true), colors.hover_fill) >= 4.5,
-            "選択中"
+            "selected"
         );
     }
 
     #[test]
     fn light_and_dark_keep_one_foreground_across_states() {
-        // ライト/ダークのホバーは地の数階調ずれた淡色なので、文字色は据え置きで足りる。
+        // The hover of light/dark is a light tint a few steps off the background, so leaving the
+        // text color as it is suffices.
         for is_dark in [false, true] {
             let tokens = ColorTokens::new(is_dark, AccentColors::DEFAULT);
             let colors = MenuColors::from_tokens(&tokens);
@@ -339,7 +365,7 @@ mod tests {
             assert_eq!(colors.foreground(true, true), tokens.text_primary);
             assert_eq!(colors.hover_fill, tokens.subtle_fill_secondary);
 
-            // ホバー地の上でも本文コントラストを保てていること。
+            // The body-text contrast is kept on the hover background too.
             assert!(
                 contrast(colors.foreground(true, true), colors.hover_fill) >= 4.5,
                 "is_dark={is_dark}"
@@ -347,10 +373,11 @@ mod tests {
         }
     }
 
-    /// Acrylic の可否はテーマの 1 つの述語からそのまま運ばれる（#1421）。
+    /// Whether Acrylic is allowed is carried as it is from a single predicate of the theme
+    /// (#1421).
     ///
-    /// `MenuPopupStyle::from_theme` はポップアップのスタイルを作る唯一の口なので、ここが
-    /// 落ちていると「Mica は切れたのにメニューだけ透ける」状態になる。
+    /// `MenuPopupStyle::from_theme` is the only entrance that builds the popup style, so if this
+    /// fails, we get the state "Mica is off but only the menu stays translucent".
     #[test]
     fn the_style_carries_the_backdrop_decision_from_the_theme() {
         use crate::domain::config::ThemeConfig;
@@ -376,7 +403,8 @@ mod tests {
             ColorTokens::high_contrast(high_contrast_sys()),
         ] {
             let colors = MenuColors::from_tokens(&tokens);
-            // 無効項目は選択状態に関わらず淡色（無効項目はそもそも選択できない）。
+            // A disabled item is dimmed regardless of the selection state (a disabled item cannot
+            // be selected in the first place).
             assert_eq!(colors.foreground(false, false), tokens.text_disabled);
             assert_eq!(colors.foreground(false, true), tokens.text_disabled);
         }
