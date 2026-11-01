@@ -1,41 +1,45 @@
-//! 常駐運用（#1441）: タスクトレイ格納・グローバルホットキー・トレイメニュー。
+//! Resident operation (#1441): tray storage, the global hotkey and the tray menu.
 //!
-//! 3 つはどれも**プロセスに 1 つ**の物で、窓の物ではない（多窓 #798 のどの窓が閉じても
-//! 残る）。だから [`window_registry`](super::window_registry) と同じく静的な台帳で持ち、
-//! Win32 の受け口は主窓とは別の**隠しトップレベル窓**（[`host`]、クラス
-//! `NextFilerResidentHost`）1 枚に集める——トレイアイコンの callback・`WM_HOTKEY`・
-//! `TaskbarCreated` はどれも「登録した HWND」へ届くので、主窓に持たせるとその窓を閉じた瞬間に
-//! アイコンもホットキーも消える。
+//! All three are **one per process**, not per window (they survive whichever window of the
+//! multi-window setup, #798, is closed). So, like [`window_registry`](super::window_registry),
+//! they are held in a static ledger, and the Win32 entry point is gathered into one **hidden
+//! top-level window** separate from the main window ([`host`], class `NextFilerResidentHost`) —
+//! the tray icon callback, `WM_HOTKEY` and `TaskbarCreated` are all delivered to the "registered
+//! HWND", so if the main window owned them, both the icon and the hotkey would disappear the
+//! moment that window was closed.
 //!
-//! ## 多窓との整合
+//! ## Consistency with multiple windows
 //!
-//! - **格納**は「窓を `SW_HIDE` する」。台帳には残るので IPC の宛先（`most_recent`）にも
-//!   なりうるが、前面化の合流点 [`bring_to_front`] が非表示を戻すので、隠れた窓へ届いた
-//!   `ShowFolders` もそのまま画面に出る。
-//! - **復帰**（ホットキー / トレイのクリック / 「開く」）は「隠れている窓を全部表示して、
-//!   最後にアクティブだった窓を前面化」（[`activate`]）。
-//! - **ホットキーだけはトグル**（#2192）: 主窓が前面にあるときに押すと、格納が効いていれば
-//!   逆に全窓を格納する（[`on_hotkey`]）。トレイのクリック・「開く」は往復させない——クリックは
-//!   前面がタスクバーへ移った後に届き、「開く」は隠れているときに選ぶ物なので、切り替える
-//!   意味が無い。
-//! - **終了**（メニューバーの「終了」/ トレイの「終了」）は [`quit_all`] 1 か所——先に終了の
-//!   印を立ててから全窓へ `WM_CLOSE` を投函する。印が無いと格納が効いている間は全窓が隠れる
-//!   だけでプロセスが終わらない。
+//! - **Storing** means "`SW_HIDE` the window". It stays in the ledger, so it can still be the IPC
+//!   destination (`most_recent`), but the front-activation junction [`bring_to_front`] undoes the
+//!   hiding, so a `ShowFolders` that reaches a hidden window is shown on screen as it is.
+//! - **Restoring** (hotkey / tray click / "Open") is "show every hidden window, then bring the
+//!   most recently active window to the front" ([`activate`]).
+//! - **Only the hotkey toggles** (#2192): pressed while the main window is in front, it stores
+//!   all windows instead, provided storing is in effect ([`on_hotkey`]). The tray click and
+//!   "Open" do not toggle back and forth — the click arrives after the foreground has moved to
+//!   the taskbar, and "Open" is chosen while the windows are hidden, so switching would make no
+//!   sense.
+//! - **Quitting** ("Exit" in the menu bar / "Exit" in the tray) goes through one place,
+//!   [`quit_all`] — it first raises the quit mark and then posts `WM_CLOSE` to every window.
+//!   Without the mark, while storing is in effect all windows would merely hide and the process
+//!   would not end.
 //!
-//! ## 閉じる入口の合流点
+//! ## Junction of the closing entry points
 //!
-//! × / `Alt+F4`（`DefWindowProc` → `WM_CLOSE`）、`IDM_FILE_EXIT`（`WM_CLOSE` の投函）、
-//! `Esc` の終了確認（`WM_CLOSE` の送信）、最小化（`WM_SYSCOMMAND` / `SC_MINIMIZE`）はすべて
-//! `lifecycle.rs` で [`CloseDisposition::decide`] を引く。ホットキーの往復（#2192）だけは
-//! `app_messages.rs` の `HideToTrayRequested` の腕で同じ判定を引き直して `hide_to_tray` に入る
-//! （壊す側は無い）。ここ以外で `DestroyWindow` を主窓に直接呼ぶ経路を作ると、その経路だけ
-//! 格納をすり抜ける。
+//! The × button / `Alt+F4` (`DefWindowProc` → `WM_CLOSE`), `IDM_FILE_EXIT` (posting `WM_CLOSE`),
+//! the `Esc` quit confirmation (sending `WM_CLOSE`) and minimizing (`WM_SYSCOMMAND` /
+//! `SC_MINIMIZE`) all consult [`CloseDisposition::decide`] in `lifecycle.rs`. Only the hotkey
+//! round trip (#2192) re-consults the same decision in the `HideToTrayRequested` arm of
+//! `app_messages.rs` and then enters `hide_to_tray` (there is no destroying side). A route that
+//! calls `DestroyWindow` directly on the main window anywhere else would slip past storing.
 //!
-//! ## 設定の反映
+//! ## Applying settings
 //!
-//! [`apply`] は起動時（`main`）と設定変更時（`on_settings_changed`、全窓へ配られるので
-//! 窓の数だけ呼ばれる）の両方から呼ばれ、**冪等**——前回適用した状態と比べて差分だけを
-//! OS に反映する。
+//! [`apply`] is called both at startup (`main`) and when settings change
+//! (`on_settings_changed`, which is distributed to all windows and so is called once per
+//! window), and is **idempotent** — it compares with the previously applied state and reflects
+//! only the difference to the OS.
 
 pub mod host;
 pub mod tray_menu;
@@ -50,13 +54,14 @@ use crate::presentation::keyboard::binding::Chord;
 use crate::presentation::keyboard::global_hotkey::{HotkeyRejection, parse_global_hotkey};
 use crate::presentation::windows::shared_services::SharedServices;
 
-/// 「トレイアイコンが**実際に出ている**」。`lifecycle.rs` が `WM_CLOSE` / `SC_MINIMIZE` のたびに
-/// 読む。config の `tray = true` ではなくアイコンの実在に結ぶ——サインイン直後など
-/// `Shell_NotifyIconW(NIM_ADD)` が失敗した状態で隠すと、戻す手段の無い窓を作る。
+/// "The tray icon is **actually showing**". `lifecycle.rs` reads it on every `WM_CLOSE` /
+/// `SC_MINIMIZE`. It is tied to the icon's real existence, not to the config's `tray = true` —
+/// hiding while `Shell_NotifyIconW(NIM_ADD)` has failed (for example right after sign-in) would
+/// create a window with no way to bring it back.
 static TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
-/// [`quit_all`] が立てる。立った後の `WM_CLOSE` は格納せず壊す。
+/// Raised by [`quit_all`]. A `WM_CLOSE` after it is raised destroys instead of storing.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// 前回 [`apply`] で OS に反映した状態。差分判定の基準。
+/// The state last reflected to the OS by [`apply`]. The basis of the difference check.
 static APPLIED: Mutex<Applied> = Mutex::new(Applied {
     tray: false,
     hotkey: None,
@@ -69,21 +74,22 @@ struct Applied {
 }
 
 fn applied() -> std::sync::MutexGuard<'static, Applied> {
-    // 中身は Copy の 2 欄で、途中で panic しうる処理を挟まない。毒化していても健全。
+    // The contents are two `Copy` fields, and nothing that could panic runs in between. Sound even
+    // if poisoned.
     APPLIED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `WM_CLOSE` / 最小化が届いた主窓をどうするか。
+/// What to do with the main window that received `WM_CLOSE` / a minimize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDisposition {
-    /// 隠す（トレイへ格納）。窓は台帳に残り、プロセスは続く。
+    /// Hide it (store it in the tray). The window stays in the ledger and the process continues.
     Hide,
-    /// 壊す（従来どおり）。
+    /// Destroy it (as before).
     Destroy,
 }
 
 impl CloseDisposition {
-    /// 格納が有効で、終了が要求されていないときだけ隠す。
+    /// Hide only when storing is enabled and no quit has been requested.
     pub fn decide(tray_enabled: bool, quit_pending: bool) -> Self {
         if tray_enabled && !quit_pending {
             Self::Hide
@@ -92,7 +98,7 @@ impl CloseDisposition {
         }
     }
 
-    /// 今の設定と終了要求から決める（`lifecycle.rs` の入口）。
+    /// Decides from the current settings and quit request (the entry point for `lifecycle.rs`).
     pub fn current() -> Self {
         Self::decide(
             TRAY_ENABLED.load(Ordering::Relaxed),
@@ -101,22 +107,22 @@ impl CloseDisposition {
     }
 }
 
-/// [`apply`] が OS に反映できなかった項目。呼び出し側がログ / トーストにする。
+/// An item that [`apply`] could not reflect to the OS. The caller turns it into a log / toast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyFailure {
-    /// config の `hotkey` が検証を通らない（登録しない）。
+    /// The config's `hotkey` does not pass validation (it is not registered).
     HotkeyInvalid {
         value: String,
         reason: HotkeyRejection,
     },
-    /// `RegisterHotKey` が失敗した（他のアプリが同じ chord を握っている等）。
+    /// `RegisterHotKey` failed (another app holds the same chord, etc.).
     HotkeyRegisterFailed { chord: String },
-    /// トレイアイコンを出せなかった（`Shell_NotifyIconW` 失敗）。
+    /// The tray icon could not be shown (`Shell_NotifyIconW` failed).
     TrayIconFailed,
 }
 
-/// ホスト窓の所有権。`Drop` でアイコン・ホットキー・窓を片付ける。`main` は
-/// `ui_thread::init` のガードより**後**に宣言する（先に壊れる）。
+/// Ownership of the host window. `Drop` cleans up the icon, the hotkey and the window. `main`
+/// declares it **after** the `ui_thread::init` guard (so it is dropped first).
 pub struct ResidentGuard {
     _private: (),
 }
@@ -131,17 +137,19 @@ impl Drop for ResidentGuard {
     }
 }
 
-/// ホスト窓を建てる。**UI スレッドで、窓を建てる前に 1 回**呼ぶ。トレイメニューの材料
-/// （履歴・ピン留め・設定）は `shared` から引く。
+/// Builds the host window. Call it **once on the UI thread, before building any window**. The
+/// material for the tray menu (history, pins, settings) is drawn from `shared`.
 pub fn init(shared: Arc<SharedServices>) -> ResidentGuard {
     host::create(shared);
     ResidentGuard { _private: () }
 }
 
-/// config の `[resident]` を OS へ反映する（冪等）。返り値は反映できなかった項目。
+/// Reflects the config's `[resident]` to the OS (idempotent). The return value is the items that
+/// could not be reflected.
 ///
-/// トレイを **off** に倒したときは、格納されていた窓を全部表示する——隠れたままだと
-/// 復帰する手段（アイコン）が消えて二度と出せない。
+/// When the tray is switched **off**, all the stored windows are shown — if they stayed hidden,
+/// the means of restoring them (the icon) would be gone and they could never be brought out
+/// again.
 pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
     let mut failures = Vec::new();
     let want_tray = config.tray_enabled();
@@ -161,9 +169,10 @@ pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
 
     let before = *applied();
     let mut after = before;
-    // 「望み」と「出ている」の差分で動く。前回出せなかった（`after.tray` が false のまま）なら
-    // 次の `apply` で出し直す。エクスプローラー再起動後の出し直しは host（`TaskbarCreated`）が
-    // 行い、結果を [`note_tray_icon_shown`] で返す。
+    // It acts on the difference between "wanted" and "showing". If it could not be shown last time
+    // (`after.tray` stayed false), it is shown again on the next `apply`. The re-showing after an
+    // Explorer restart is done by the host (`TaskbarCreated`), which reports the result through
+    // [`note_tray_icon_shown`].
     if want_tray {
         if !before.tray {
             if host::add_tray_icon() {
@@ -173,8 +182,9 @@ pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
             }
         }
     } else {
-        // 出ていなくても「望み」は下ろす（出せずに終わった後で off にしたとき、
-        // `TaskbarCreated` が望みだけを見て出し直さないように）。
+        // Lower the "wanted" flag even if the icon is not showing (so that, when it is switched
+        // off after failing to show, `TaskbarCreated` does not look only at the wanted flag and
+        // show it again).
         host::remove_tray_icon();
         after.tray = false;
         if before.tray {
@@ -190,27 +200,28 @@ pub fn apply(config: &AppConfig) -> Vec<ApplyFailure> {
             if host::register_hotkey(chord) {
                 after.hotkey = Some(chord);
             } else {
-                // `after.hotkey` は `None` のまま——他のアプリが離せば次の `apply`
-                // （設定変更のたび）で通る。意図した再試行。
+                // `after.hotkey` stays `None` — if the other app lets go, it goes through on the
+                // next `apply` (on every settings change). An intended retry.
                 failures.push(ApplyFailure::HotkeyRegisterFailed {
                     chord: crate::presentation::keyboard::binding::parse::format_chord(chord),
                 });
             }
         }
     }
-    // 隠してよいのはアイコンが出ているときだけ。
+    // Hiding is allowed only while the icon is showing.
     TRAY_ENABLED.store(after.tray, Ordering::Relaxed);
     *applied() = after;
     failures
 }
 
-/// host が `TaskbarCreated` でアイコンを出し直せた（あるいは出せなくなった）ことを反映する。
-/// 「隠してよいか」はアイコンの実在に結んであるので、ここを通さないと再起動後の × が
-/// 壊す側（あるいは戻せない側）へ倒れたままになる。
+/// Reflects that the host managed to re-show the icon on `TaskbarCreated` (or that it can no
+/// longer be shown). "May we hide" is tied to the icon's real existence, so without passing
+/// through here the × after a restart would stay stuck on the destroying side (or the side that
+/// cannot be restored).
 ///
-/// 出し直せなかったときは、**再起動前から格納されていた窓を表示する**（トレイを off にした
-/// 経路と同じ）。アイコンが無いのに隠れたままだと、ホットキー未設定なら UI から戻せない
-/// （PR #2185 レビュー）。
+/// When it could not be re-shown, **the windows that were stored from before the restart are
+/// shown** (the same route as switching the tray off). If they stayed hidden without an icon,
+/// they could not be restored from the UI when no hotkey is set (PR #2185 review).
 pub(crate) fn note_tray_icon_shown(shown: bool) {
     TRAY_ENABLED.store(shown, Ordering::Relaxed);
     applied().tray = shown;
@@ -219,21 +230,22 @@ pub(crate) fn note_tray_icon_shown(shown: bool) {
     }
 }
 
-/// トレイアイコンが出ているか（＝格納が効いているか）。
+/// Whether the tray icon is showing (i.e. whether storing is in effect).
 pub fn tray_enabled() -> bool {
     TRAY_ENABLED.load(Ordering::Relaxed)
 }
 
-/// 終了の印を立てる。以後の `WM_CLOSE` は格納せず壊す。
+/// Raises the quit mark. A `WM_CLOSE` from then on destroys instead of storing.
 pub fn request_quit() {
     QUIT_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// プロセスを終える＝**全窓**を閉じる。メニューバーの「終了」とトレイの「終了」の合流点。
+/// Ends the process, i.e. closes **all windows**. The junction of "Exit" in the menu bar and
+/// "Exit" in the tray.
 ///
-/// 台帳に載っている窓へ `WM_CLOSE` を**投函**する（`&mut WindowState` を握っている最中に
-/// `DestroyWindow` を同期で呼ぶと `WM_DESTROY` がその状態を `Box::from_raw` で落とす）。
-/// `extra` は台帳に載っていなくても閉じたい窓（呼び出し元自身）。
+/// **Posts** `WM_CLOSE` to the windows listed in the ledger (calling `DestroyWindow` synchronously
+/// while holding `&mut WindowState` makes `WM_DESTROY` drop that state with `Box::from_raw`).
+/// `extra` is a window that should be closed even if it is not in the ledger (the caller itself).
 pub fn quit_all(extra: Option<HWND>) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -252,8 +264,8 @@ pub fn quit_all(extra: Option<HWND>) {
     }
 }
 
-/// 隠れている窓を全部表示して、最後にアクティブだった窓を前面化する。ホットキー・トレイの
-/// クリック・「開く」の合流点。
+/// Shows every hidden window and brings the most recently active one to the front. The junction
+/// of the hotkey, the tray click and "Open".
 pub fn activate() {
     show_hidden_windows();
     if let Some(hwnd) = super::window_registry::most_recent() {
@@ -261,21 +273,22 @@ pub fn activate() {
     }
 }
 
-/// グローバルホットキーが押されたときの動き（#2192）。
+/// What to do when the global hotkey is pressed (#2192).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
-    /// 隠れている窓を表示して前面化（[`activate`]）。
+    /// Show the hidden windows and bring them to the front ([`activate`]).
     Activate,
-    /// 全窓をトレイへ格納（[`hide_all`]）。
+    /// Store all windows in the tray ([`hide_all`]).
     Hide,
 }
 
 impl HotkeyAction {
-    /// 主窓が前面にあって、かつ格納が効いている（アイコンが出ている）ときだけ隠す。
+    /// Hide only when the main window is in front and storing is in effect (the icon is showing).
     ///
-    /// 格納が効いていないのに隠すと、戻す手段がホットキーしか無い窓を作る（トレイを off に
-    /// 倒したときに `apply` が全窓を表示するのと同じ理由）。前面でないのに隠すと、他のアプリから
-    /// 呼び出したつもりが消える。
+    /// Hiding while storing is not in effect would create a window whose only way back is the
+    /// hotkey (the same reason `apply` shows all windows when the tray is switched off). Hiding
+    /// while the window is not in front would make it vanish when the user meant to call it up
+    /// from another app.
     pub fn decide(main_window_in_front: bool, tray_enabled: bool) -> Self {
         if main_window_in_front && tray_enabled {
             Self::Hide
@@ -285,12 +298,15 @@ impl HotkeyAction {
     }
 }
 
-/// `WM_HOTKEY` の入口。主窓が前面なら格納、そうでなければ前面化（往復、#2192）。
+/// The entry point of `WM_HOTKEY`. Stores if the main window is in front, otherwise brings it to
+/// the front (the round trip, #2192).
 ///
-/// 「前面にある」は `GetForegroundWindow()` が**台帳の主窓そのもの**であること。モーダルダイアログや
-/// ジョブ一覧が前面なら前面化側へ倒す——主窓だけ隠れてダイアログが画面に残る形（`SW_HIDE` は
-/// owned popup へ連鎖しない、#2200）を作らない。前面でない窓がモーダルを出している（多窓）
-/// 場合は、その窓だけ受け側（`HideToTrayRequested` の腕）が `IsWindowEnabled` で除く。
+/// "In front" means `GetForegroundWindow()` is **a main window in the ledger itself**. If a modal
+/// dialog or the job list is in front, it falls to the bring-to-front side — so as not to create
+/// the form where only the main window hides and the dialog is left on screen (`SW_HIDE` does not
+/// cascade to owned popups, #2200). When a window that is not in front is showing a modal
+/// (multiple windows), the receiving side (the `HideToTrayRequested` arm) excludes just that
+/// window with `IsWindowEnabled`.
 pub fn on_hotkey() {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let foreground = unsafe { GetForegroundWindow() };
@@ -307,19 +323,22 @@ pub fn on_hotkey() {
     }
 }
 
-/// 表示中の主窓を全部トレイへ格納する。
+/// Stores every visible main window in the tray.
 ///
-/// 隠すのは主窓自身（`lifecycle.rs` の `hide_to_tray`、config 保存つき）で、ここからは
-/// `AppMessage::HideToTrayRequested` を**投函**する——ホスト窓の wnd_proc は `WindowState` を
-/// 持たず、ポップアップメニューのモーダルループ中に届くこともあるので、同期に主窓の状態を
-/// 触れない（[`quit_all`] と同じ）。受け側が `CloseDisposition` を引き直すので、投函から配達の
-/// 間にアイコンが消えていても（`TaskbarCreated` で出し直せなかった等）隠さない。モーダルに
-/// 押さえられている窓（`IsWindowEnabled` が偽）も受け側が除く——× / 最小化と違って投函は無効化
-/// された窓にも届くので、そのまま隠すとダイアログだけが画面に浮く。
+/// What hides is the main window itself (`hide_to_tray` in `lifecycle.rs`, with a config save),
+/// and from here an `AppMessage::HideToTrayRequested` is **posted** — the host window's wnd_proc
+/// has no `WindowState` and may be reached during the modal loop of a popup menu, so it cannot
+/// touch the main window's state synchronously (the same as [`quit_all`]). The receiving side
+/// re-consults `CloseDisposition`, so it does not hide even if the icon vanished between the
+/// post and the delivery (e.g. it could not be re-shown on `TaskbarCreated`). The receiving side
+/// also excludes windows held down by a modal (`IsWindowEnabled` is false) — unlike × / minimize,
+/// a post also reaches a disabled window, so hiding it as is would leave only the dialog floating
+/// on screen.
 ///
-/// 順は [`window_registry::end_session_save_order`](super::window_registry::end_session_save_order)
-/// （最後にアクティブだった窓が末尾）——`save_config` は後に書いた窓が `[window]` を決めるので、
-/// 「最後に閉じた窓が次回起動の既定」（#798）に合わせる。
+/// The order is
+/// [`window_registry::end_session_save_order`](super::window_registry::end_session_save_order) (the
+/// most recently active window last) — in `save_config` the window written later decides
+/// `[window]`, so this matches "the window closed last is the default for the next launch" (#798).
 fn hide_all() {
     use super::main_window::app_message::{AppMessage, post_app_message};
     use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -330,7 +349,7 @@ fn hide_all() {
     }
 }
 
-/// 格納されていた窓を表示する（前面化はしない）。
+/// Shows the windows that were stored (does not bring them to the front).
 fn show_hidden_windows() {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_SHOW, ShowWindow};
     for hwnd in super::window_registry::all() {
@@ -342,14 +361,16 @@ fn show_hidden_windows() {
     }
 }
 
-/// 主窓を前面化する。格納（非表示）なら表示し、最小化されていれば復元してから最前面へ。
+/// Brings the main window to the front. If it is stored (hidden) it is shown, and if it is
+/// minimized it is restored and then moved to the top.
 ///
-/// IPC の 4 腕（`ShowFolders` / `ShowItems` / `ShowItemProperties` / `Activate`）と
-/// [`activate`] の合流点。**非表示を戻すのはここだけ**——`SetForegroundWindow` は隠れた窓には
-/// 効かないので、ここを通らない前面化はトレイ格納中に無言で空振りする。
+/// The junction of the 4 IPC arms (`ShowFolders` / `ShowItems` / `ShowItemProperties` /
+/// `Activate`) and [`activate`]. **This is the only place that undoes hiding** —
+/// `SetForegroundWindow` has no effect on a hidden window, so a front-activation that does not go
+/// through here silently misses while stored in the tray.
 ///
 /// # Safety
-/// Win32 のウィンドウ操作を行うため unsafe。UI スレッドから呼ぶこと。
+/// Unsafe because it performs Win32 window operations. Call it from the UI thread.
 pub unsafe fn bring_to_front(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
@@ -369,8 +390,9 @@ pub unsafe fn bring_to_front(hwnd: HWND) {
 mod tests {
     use super::*;
 
-    /// 隠すのは「格納が有効」かつ「終了が要求されていない」ときだけ。終了要求の後に隠すと
-    /// 全窓が隠れるだけでプロセスが終わらず、格納が無効なら従来どおり壊す。
+    /// It hides only when "storing is enabled" and "no quit has been requested". Hiding after a
+    /// quit request would merely hide all windows without ending the process, and when storing is
+    /// disabled it destroys as before.
     #[test]
     fn close_hides_only_while_tray_is_on_and_no_quit_is_pending() {
         assert_eq!(
@@ -391,9 +413,10 @@ mod tests {
         );
     }
 
-    /// ホットキーで隠すのは「主窓が前面」かつ「格納が効いている」ときだけ（#2192）。格納が
-    /// 効いていないのに隠すと戻す手段がホットキーしか無い窓を作り、前面でないのに隠すと
-    /// 他のアプリから呼び出したつもりが消える。
+    /// The hotkey hides only when "a main window is in front" and "storing is in effect"
+    /// (#2192). Hiding while storing is not in effect creates a window whose only way back is the
+    /// hotkey, and hiding while it is not in front makes it vanish when the user meant to call it
+    /// up from another app.
     #[test]
     fn hotkey_hides_only_when_a_main_window_is_in_front_and_tray_is_on() {
         assert_eq!(HotkeyAction::decide(true, true), HotkeyAction::Hide);
@@ -402,60 +425,64 @@ mod tests {
         assert_eq!(HotkeyAction::decide(false, false), HotkeyAction::Activate);
     }
 
-    /// **`WM_HOTKEY` の腕は往復する入口（`on_hotkey`）を呼び、格納の要求を受ける腕は
-    /// `CloseDisposition` を引き直してから隠す**（#2192 の配線）。
+    /// **The `WM_HOTKEY` arm calls the round-trip entry point (`on_hotkey`), and the arm that
+    /// receives the store request re-consults `CloseDisposition` before hiding** (the wiring of
+    /// #2192).
     ///
-    /// 前者が `activate()` へ戻ると往復が消えるだけで単体テストは全部通る。後者が引き直しを
-    /// 落とすと、投函から配達の間にアイコンが消えた（`TaskbarCreated` で出し直せなかった）
-    /// 要求が、戻す手段の無い窓を作る——実機でその隙を作らないと見えないので、ここで固定する。
+    /// If the former goes back to `activate()`, only the round trip disappears and every unit test
+    /// still passes. If the latter drops the re-consulting, a request whose icon vanished between
+    /// the post and the delivery (it could not be re-shown on `TaskbarCreated`) creates a window
+    /// with no way back — that gap is invisible without creating it on a real machine, so it is
+    /// pinned here.
     #[test]
     fn the_hotkey_arm_toggles_and_the_hide_request_rechecks_the_disposition() {
         let host = crate::source_of!("resident/host.rs");
         let arm = host
             .find("            WM_HOTKEY => {")
-            .expect("ホスト窓に `WM_HOTKEY` の腕が無い");
+            .expect("the host window has no `WM_HOTKEY` arm");
         let arm_body = &host[arm..];
-        let end = arm_body.find("\n            }\n").expect("腕の終わり");
+        let end = arm_body.find("\n            }\n").expect("end of the arm");
         let arm_body = &arm_body[..end];
         assert!(
             arm_body.contains("super::on_hotkey()"),
-            "`WM_HOTKEY` の腕が `on_hotkey` を呼んでいない（往復しない）"
+            "the `WM_HOTKEY` arm does not call `on_hotkey` (no round trip)"
         );
         assert!(
             !arm_body.contains("activate()"),
-            "`WM_HOTKEY` の腕が `activate` を直に呼んでいる（前面でも隠れない）"
+            "the `WM_HOTKEY` arm calls `activate` directly (it does not hide while in front)"
         );
 
         let handler = crate::source_of!("main_window/app_messages.rs");
         let arm = handler
             .find("AppMessage::HideToTrayRequested =>")
-            .expect("`HideToTrayRequested` の腕が無い");
+            .expect("no `HideToTrayRequested` arm");
         let arm_body = &handler[arm..];
-        let end = arm_body.find("\n            }\n").expect("腕の終わり");
+        let end = arm_body.find("\n            }\n").expect("end of the arm");
         let arm_body = &arm_body[..end];
         let recheck = arm_body.find("CloseDisposition::current()").expect(
-            "`HideToTrayRequested` の腕が `CloseDisposition::current()` を引き直していない",
+            "the `HideToTrayRequested` arm does not re-consult `CloseDisposition::current()`",
         );
         let hide = arm_body
             .find("hide_to_tray(")
-            .expect("`HideToTrayRequested` の腕が `hide_to_tray` を呼んでいない");
+            .expect("the `HideToTrayRequested` arm does not call `hide_to_tray`");
         assert!(
             recheck < hide,
-            "引き直しが `hide_to_tray` より後にある（隠してから見ても遅い）"
+            "the re-consulting comes after `hide_to_tray` (checking after hiding is too late)"
         );
-        // 無効化された窓（モーダルが押さえている）は隠さない。× / 最小化は利用者入力なので
-        // 無効化された窓に届かないが、投函は届く——落とすと多窓でダイアログだけが画面に浮く。
+        // A disabled window (held down by a modal) is not hidden. × / minimize are user input and
+        // do not reach a disabled window, but a post does — dropping this makes only the dialog
+        // float on screen with multiple windows.
         let enabled = arm_body
             .find("IsWindowEnabled(hwnd)")
-            .expect("`HideToTrayRequested` の腕が `IsWindowEnabled` を見ていない");
+            .expect("the `HideToTrayRequested` arm does not look at `IsWindowEnabled`");
         assert!(
             enabled < hide,
-            "`IsWindowEnabled` の判定が `hide_to_tray` より後にある"
+            "the `IsWindowEnabled` check comes after `hide_to_tray`"
         );
     }
 
-    /// ホスト窓が無い（headless）状態でも、config の写しと検証は行われ、不正なホットキーは
-    /// 理由つきで返る。OS への反映は無い。
+    /// Even with no host window (headless), the config copy and validation are performed, and an
+    /// invalid hotkey is returned with its reason. Nothing is reflected to the OS.
     #[test]
     fn apply_reports_an_invalid_hotkey_without_a_host() {
         use crate::domain::config::ResidentConfig;
@@ -474,6 +501,6 @@ mod tests {
                 reason: HotkeyRejection::Reserved,
             }]
         );
-        assert_eq!(applied().hotkey, None, "不正な chord は登録しない");
+        assert_eq!(applied().hotkey, None, "an invalid chord is not registered");
     }
 }

@@ -1,12 +1,14 @@
-//! 常駐運用（#1441）の Win32 側: 隠しホスト窓・トレイアイコン・`RegisterHotKey`・
-//! トレイメニュー。
+//! The Win32 side of resident operation (#1441): the hidden host window, the tray icon,
+//! `RegisterHotKey` and the tray menu.
 //!
-//! ホスト窓は**メッセージ専用窓（`HWND_MESSAGE`）にしない**。トレイアイコンの callback は
-//! シェルが「登録した HWND」へ投函するもので、可視でなくてもよいが普通のトップレベル窓で
-//! あることが確実に効く形。`WS_EX_TOOLWINDOW` でタスクバーには出さず、表示もしない。
+//! The host window is **not made a message-only window (`HWND_MESSAGE`)**. The tray icon's
+//! callback is posted by the shell to the "registered HWND"; it need not be visible, but being an
+//! ordinary top-level window is the form that reliably works. With `WS_EX_TOOLWINDOW` it does not
+//! appear on the taskbar, and it is never shown.
 //!
-//! ここは Win32 の受け口だけを持ち、判断（何を隠す・どこへ届ける）は親モジュール
-//! [`resident`](super) と [`tray_menu`](super::tray_menu) の側にある。
+//! This module holds only the Win32 entry points; the decisions (what to hide, where to deliver)
+//! lie on the side of the parent modules [`resident`](super) and
+//! [`tray_menu`](super::tray_menu).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -34,30 +36,35 @@ use crate::presentation::keyboard::binding::Chord;
 use crate::presentation::keyboard::global_hotkey::to_register_args;
 use crate::presentation::windows::shared_services::SharedServices;
 
-/// ホスト窓のクラス名。実機検証はこのクラス + PID でホストを特定する。
+/// The host window's class name. Real-machine verification identifies the host by this class +
+/// PID.
 const CLASS_NAME: PCWSTR = w!("NextFilerResidentHost");
-/// トレイアイコンの callback メッセージ。ホスト窓だけが受けるので他の `WM_APP` 系と衝突しない。
+/// The tray icon's callback message. Only the host window receives it, so it does not collide with
+/// other `WM_APP`-family messages.
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
-/// トレイアイコンの id（プロセスに 1 個）。実機検証の `Shell_NotifyIconGetRect` もこの値。
+/// The tray icon's id (one per process). The `Shell_NotifyIconGetRect` of real-machine
+/// verification also uses this value.
 pub const TRAY_ICON_ID: u32 = 1;
-/// `RegisterHotKey` の id。
+/// The id of `RegisterHotKey`.
 const HOTKEY_ID: i32 = 1;
-/// キーボードでトレイアイコンを選んだ（`NIN_SELECT` + 1）。windows crate に定数が無い。
+/// The tray icon was selected with the keyboard (`NIN_SELECT` + 1). The windows crate has no
+/// constant for it.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
 static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
-/// ホスト窓の HWND（0 = 未生成 / 破棄済み）。
+/// The host window's HWND (0 = not created / already destroyed).
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// ホスト窓の状態（`GWLP_USERDATA`）。UI スレッドからしか触らない。
+/// The host window's state (`GWLP_USERDATA`). Touched only from the UI thread.
 struct HostState {
     shared: Arc<SharedServices>,
-    /// `TaskbarCreated`（エクスプローラー再起動）の登録済みメッセージ番号。
+    /// The registered message number of `TaskbarCreated` (Explorer restart).
     taskbar_created: u32,
-    /// アイコンがシェルに出ているか。`TaskbarCreated`（エクスプローラー再起動）でシェル側が
-    /// 消えるので、`tray_wanted` と別に持つ。
+    /// Whether the icon is showing in the shell. The shell side loses it on `TaskbarCreated`
+    /// (Explorer restart), so it is kept separately from `tray_wanted`.
     tray_added: bool,
-    /// `apply` がアイコンを望んでいるか。出せなかった／消えたときの出し直しの基準。
+    /// Whether `apply` wants the icon. The basis for re-showing when it could not be shown or
+    /// vanished.
     tray_wanted: bool,
     hotkey_registered: bool,
 }
@@ -68,13 +75,13 @@ fn host() -> Option<HWND> {
 }
 
 /// # Safety
-/// UI スレッドから、`hwnd` がホスト窓であるときに呼ぶこと。
+/// Call it from the UI thread, when `hwnd` is the host window.
 unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a mut HostState> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut HostState;
     unsafe { ptr.as_mut() }
 }
 
-/// ホスト窓を建てる。既にあれば何もしない。
+/// Builds the host window. Does nothing if it already exists.
 pub(super) fn create(shared: Arc<SharedServices>) {
     if host().is_some() {
         return;
@@ -115,15 +122,16 @@ pub(super) fn create(shared: Arc<SharedServices>) {
             Ok(hwnd) => HOST_HWND.store(hwnd.0 as isize, Ordering::Relaxed),
             Err(e) => {
                 log::error!("resident host window could not be created: {e:?}");
-                // 失敗した窓は `WM_DESTROY` を通らないので、`Box` はここで落とす（`WM_NCCREATE`
-                // まで届いていても `GWLP_USERDATA` の写しは壊れた窓ごと消える）。
+                // A failed window does not go through `WM_DESTROY`, so the `Box` is dropped here
+                // (even if it got as far as `WM_NCCREATE`, the copy in `GWLP_USERDATA` goes away
+                // along with the broken window).
                 drop(Box::from_raw(state_ptr));
             }
         }
     }
 }
 
-/// アイコン・ホットキー・窓を片付ける。
+/// Cleans up the icon, the hotkey and the window.
 pub(super) fn teardown() {
     remove_tray_icon();
     unregister_hotkey();
@@ -146,7 +154,8 @@ fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
     data
 }
 
-/// トレイアイコンを出す。成功したら `true`。既に出ていれば何もせず `true`。
+/// Shows the tray icon. Returns `true` on success. If it is already showing, does nothing and
+/// returns `true`.
 pub(super) fn add_tray_icon() -> bool {
     let Some(hwnd) = host() else {
         return false;
@@ -167,14 +176,15 @@ pub(super) fn add_tray_icon() -> bool {
     }
 }
 
-/// `NIM_ADD` + `NIM_SETVERSION`。`TaskbarCreated` の再登録からも呼ぶ。
+/// `NIM_ADD` + `NIM_SETVERSION`. Also called from the re-registration on `TaskbarCreated`.
 fn add_icon_to_shell(hwnd: HWND) -> bool {
     let mut data = notify_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY_CALLBACK;
-    // 通知領域の小アイコンの大きさは主モニターの DPI で引く（#2193）。`GetSystemMetrics` は
-    // システム DPI で、サインイン後に主モニターの拡大率を変えるとずれる。変えた後の
-    // 差し替えは `wnd_proc` の `refresh_tray_icon`。
+    // The size of the notification area's small icon is looked up with the primary monitor's DPI
+    // (#2193). `GetSystemMetrics` uses the system DPI, which goes off when the primary monitor's
+    // scale is changed after sign-in. The swap after a change is `refresh_tray_icon` in
+    // `wnd_proc`.
     data.hIcon = tray_icon();
     for (dst, src) in data
         .szTip
@@ -187,10 +197,11 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
         if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
             return false;
         }
-        // バージョン 4: callback の `lParam` 下位語がイベント、`wParam` がカーソル座標。
-        // 失敗すると callback は旧形式（`lParam` がマウスメッセージ）になり、`NIN_SELECT` /
-        // `WM_CONTEXTMENU` の分岐が一切当たらない＝クリックしても戻せないアイコンになる。
-        // 出ていないのと同じ扱いにして消す。
+        // Version 4: the low word of the callback's `lParam` is the event, and `wParam` is the
+        // cursor coordinates. If it fails, the callback takes the old form (`lParam` is the mouse
+        // message) and the `NIN_SELECT` / `WM_CONTEXTMENU` branches never match, i.e. an icon that
+        // cannot restore the windows when clicked. Treat it the same as not showing, and remove
+        // it.
         if !Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool() {
             log::warn!("Shell_NotifyIconW(NIM_SETVERSION) failed; removing the icon");
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
@@ -200,10 +211,11 @@ fn add_icon_to_shell(hwnd: HWND) -> bool {
     true
 }
 
-/// 通知領域がある主モニターの実効 DPI。
+/// The effective DPI of the primary monitor, where the notification area is.
 ///
-/// ホスト窓は一度も表示しないので、`GetDpiForWindow(host)` は `WM_DPICHANGED` を受け取って
-/// いないと古い値を返しうる。窓の状態に依らずモニターから直接引く。取れなければ 96。
+/// The host window is never shown, so `GetDpiForWindow(host)` may return a stale value unless it
+/// has received `WM_DPICHANGED`. Look it up directly from the monitor, independent of the window's
+/// state. 96 if it cannot be obtained.
 fn primary_monitor_dpi() -> u32 {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
@@ -219,25 +231,28 @@ fn primary_monitor_dpi() -> u32 {
     x
 }
 
-/// トレイに出す `HICON`。アプリアイコン（#2193）を主モニターの DPI での通知領域の小アイコン
-/// （`SM_CXSMICON`）の大きさで引き、引けなければ従来の OS 既定アプリケーションアイコンへ倒す。
+/// The `HICON` shown in the tray. Looks up the app icon (#2193) at the size of the notification
+/// area's small icon (`SM_CXSMICON`) at the primary monitor's DPI, and falls to the OS default
+/// application icon, as before, if it cannot be obtained.
 ///
-/// シェルは `NIM_ADD` / `NIM_MODIFY` で複製するので、ここで返す共有ハンドルの寿命は
-/// 気にしなくてよい（`DestroyIcon` もしない）。
+/// The shell duplicates it on `NIM_ADD` / `NIM_MODIFY`, so the lifetime of the shared handle
+/// returned here need not be a concern (no `DestroyIcon` either).
 fn tray_icon() -> HICON {
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, primary_monitor_dpi()) };
     crate::presentation::icon_helper::app_icon(size)
         .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default())
 }
 
-/// 主モニター（＝通知領域）の DPI が変わったかもしれない。出ているアイコンを今の大きさで
-/// 出し直す（同じ大きさなら同じ絵を `NIM_MODIFY` するだけで害は無い）。
+/// The primary monitor's (i.e. the notification area's) DPI may have changed. Re-shows the
+/// icon that is showing at the current size (at the same size it just does `NIM_MODIFY` with the
+/// same picture, which is harmless).
 ///
-/// シェルは登録時の複製を拡縮して出すので、放置すると 144→96 DPI で 24px を 16px へ
-/// 縮めたぼけた絵になる。引き金は 2 つ: 表示中の窓と同じ `WM_DPICHANGED` と、表示の有無に
-/// 依らず全トップレベル窓へブロードキャストされる `WM_DISPLAYCHANGE`。一度も表示しない
-/// ホスト窓に `WM_DPICHANGED` が配達される保証を Win32 の文書から取れなかったので、
-/// 後者にも載せて片方が来れば足りる形にしてある。
+/// The shell scales the copy made at registration, so left alone it becomes a blurry picture with
+/// 24px shrunk to 16px when going from 144 to 96 DPI. There are two triggers: `WM_DPICHANGED`, as
+/// for a visible window, and `WM_DISPLAYCHANGE`, which is broadcast to all top-level windows
+/// regardless of whether they are shown. The Win32 documentation gave no guarantee that
+/// `WM_DPICHANGED` is delivered to a host window that is never shown, so the latter is wired in as
+/// well, so that it suffices if either one arrives.
 fn refresh_tray_icon(hwnd: HWND, trigger: &str) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
@@ -253,7 +268,7 @@ fn refresh_tray_icon(hwnd: HWND, trigger: &str) {
     }
 }
 
-/// トレイアイコンを消す。出ていなければ何もしない。
+/// Removes the tray icon. Does nothing if it is not showing.
 pub(super) fn remove_tray_icon() {
     let Some(hwnd) = host() else {
         return;
@@ -272,7 +287,8 @@ pub(super) fn remove_tray_icon() {
     state.tray_added = false;
 }
 
-/// `RegisterHotKey`。成功したら `true`。既に登録があれば先に外す。
+/// `RegisterHotKey`. Returns `true` on success. If one is already registered, it is released
+/// first.
 pub(super) fn register_hotkey(chord: Chord) -> bool {
     let Some(hwnd) = host() else {
         return false;
@@ -280,7 +296,8 @@ pub(super) fn register_hotkey(chord: Chord) -> bool {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return false;
     };
-    // 同じ `state` で外す（`unregister_hotkey()` を経由すると同じ状態への `&mut` が重なる）。
+    // Release with the same `state` (going through `unregister_hotkey()` would stack a second
+    // `&mut` to the same state).
     unregister_with(hwnd, state);
     let (modifiers, vk) = to_register_args(chord);
     match unsafe {
@@ -345,7 +362,8 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_HOTKEY => {
-                // 前面なら格納、そうでなければ前面化（往復、#2192）。ログは `on_hotkey` が出す。
+                // Store if in front, otherwise bring to the front (the round trip, #2192). The log
+                // is written by `on_hotkey`.
                 super::on_hotkey();
                 LRESULT(0)
             }
@@ -358,7 +376,7 @@ unsafe extern "system" fn wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TRAY_CALLBACK => {
-                // NOTIFYICON_VERSION_4: lParam 下位語 = イベント、wParam = カーソル座標。
+                // NOTIFYICON_VERSION_4: low word of lParam = event, wParam = cursor coordinates.
                 let event = (lparam.0 & 0xFFFF) as u32;
                 match event {
                     NIN_SELECT | NIN_KEYSELECT => super::activate(),
@@ -372,7 +390,8 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_COMMAND => {
-                // 実機検証・支援技術向けの入口。メニューと同じ id を同じ処理へ通す。
+                // An entry point for real-machine verification and assistive technology. It passes
+                // the same id as the menu to the same handling.
                 let id = (wparam.0 & 0xFFFF) as u32;
                 if let Some(state) = state_of(hwnd) {
                     let model = build_menu_model(state);
@@ -387,12 +406,14 @@ unsafe extern "system" fn wnd_proc(
                     && msg == state.taskbar_created
                     && state.tray_wanted
                 {
-                    // エクスプローラーが（再）起動した。シェル側のアイコンは消えているので
-                    // 出し直す。基準は「出ていたか」でなく「望まれているか」——サインイン直後に
-                    // `NIM_ADD` が失敗した状態（タスクバーがまだ無い）もここで回復する。
-                    // 先に消しておくのは、シェル側に同じ id が残っている状況（再起動でなく
-                    // この通知だけが届いた場合）で `NIM_ADD` が「既にある」で失敗し、出ているのに
-                    // 格納が無効へ倒れるのを避けるため（無ければ失敗するだけで害は無い）。
+                    // Explorer was (re)started. The shell-side icon is gone, so show it again. The
+                    // criterion is "is it wanted", not "was it showing" — the state where
+                    // `NIM_ADD` failed right after sign-in (the taskbar did not exist yet) is also
+                    // recovered here. The deletion comes first to avoid the situation where the
+                    // same id remains on the shell side (only this notification arrived, with no
+                    // restart), `NIM_ADD` fails with "already exists", and storing falls to
+                    // disabled although the icon is showing (if there is none, the deletion merely
+                    // fails, which is harmless).
                     let _ = Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd));
                     state.tray_added = add_icon_to_shell(hwnd);
                     if !state.tray_added {
@@ -407,7 +428,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// ジャンプリストと同じ材料からメニューモデルを組む。
+/// Builds the menu model from the same material as the Jump List.
 fn build_menu_model(state: &HostState) -> TrayMenuModel {
     let shared = &state.shared;
     let pinned = shared
@@ -422,16 +443,18 @@ fn build_menu_model(state: &HostState) -> TrayMenuModel {
     TrayMenuModel::build(&categories)
 }
 
-/// 右クリックメニューを出して、選ばれた操作を実行する。
+/// Shows the right-click menu and executes the chosen operation.
 ///
-/// 主窓のポップアップは `menu_builder.rs` / `popup_host` の合流点を通る（借用の区間割りと
-/// #853 の自前描画のため）が、ホスト窓は `WindowState` を持たないのでそこへは乗れず、素の
-/// `TrackPopupMenuEx` を使う。テーマ（自前描画）は当たらず、`tests/popup_state_borrow_test.rs`
-/// が言う「`TrackPopupMenu` を通る唯一の入口」の外にある 1 か所。
+/// The main window's popup goes through the junction of `menu_builder.rs` / `popup_host` (for the
+/// borrow sections and the #853 self-drawing), but the host window has no `WindowState` and so
+/// cannot ride on it, and uses a bare `TrackPopupMenuEx`. The theme (self-drawing) does not apply,
+/// and it is the one place outside the "only entry point that goes through `TrackPopupMenu`" that
+/// `tests/popup_state_borrow_test.rs` speaks of.
 ///
-/// `SetForegroundWindow(ホスト)` を先に呼ぶのは Win32 の定石——呼ばないとメニューの外を
-/// クリックしても閉じない。閉じた後の `WM_NULL` は、その定石の後半（メニューが 2 度目に
-/// すぐ出なくなる現象を避ける）。
+/// Calling `SetForegroundWindow(host)` first is the Win32 rule of thumb — without it the menu does
+/// not close even when clicking outside it. The `WM_NULL` after closing is the latter half of
+/// that rule of thumb (it avoids the phenomenon where the menu does not appear right away the
+/// second time).
 fn show_context_menu(hwnd: HWND, x: i32, y: i32) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
@@ -459,8 +482,8 @@ fn show_context_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// モデルを Win32 のメニューへ写す。サブメニューは `MF_POPUP` で親に載せる（親の
-/// `DestroyMenu` が子も壊す）。
+/// Maps the model onto a Win32 menu. A submenu is attached to its parent with `MF_POPUP` (the
+/// parent's `DestroyMenu` destroys the children too).
 fn build_hmenu(entries: &[TrayMenuEntry]) -> Option<HMENU> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
@@ -491,8 +514,9 @@ fn build_hmenu(entries: &[TrayMenuEntry]) -> Option<HMENU> {
     }
 }
 
-/// メニュー項目の表示文字列。`&` はアクセラレータの接頭辞として食われるので `&&` に逃がす
-/// （場所の項目は利用者のフォルダー名。`menu_builder.rs` の `numbered_label` と同じ扱い）。
+/// The display string of a menu item. `&` is consumed as the accelerator prefix, so it is
+/// escaped as `&&` (the location items are the user's folder names; the same treatment as
+/// `numbered_label` in `menu_builder.rs`).
 fn menu_text(label: &str) -> Vec<u16> {
     label
         .replace('&', "&&")
@@ -501,8 +525,8 @@ fn menu_text(label: &str) -> Vec<u16> {
         .collect()
 }
 
-/// 選ばれた操作を実行する。窓の側の仕事は `AppMessage` の投函で渡す（ここは主窓の
-/// `WindowState` を持たない）。
+/// Executes the chosen operation. The window-side work is handed over by posting an `AppMessage`
+/// (this side has no main window `WindowState`).
 fn perform(action: TrayAction) {
     use crate::infrastructure::single_instance::IpcCommand;
     use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
@@ -517,8 +541,8 @@ fn perform(action: TrayAction) {
             }
             None => log::warn!("tray: new window requested but no window is open"),
         },
-        // ジャンプリストのクリックと同じ口（`ShowFolders`）。受け側が新規タブで開き、
-        // `bring_to_front` が格納を戻す。
+        // The same mouth as a Jump List click (`ShowFolders`). The receiving side opens it in a
+        // new tab, and `bring_to_front` undoes the storing.
         TrayAction::OpenLocation(argument) => match most_recent() {
             Some(hwnd) => {
                 post_app_message(

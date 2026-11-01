@@ -1,27 +1,29 @@
-//! フォルダーのドライブ文字へのマウントと解除（`subst` 相当、#1414）。
+//! Mounting and unmounting a folder to a drive letter (the equivalent of `subst`, #1414).
 //!
-//! 入口はすべて 1 点ずつに合流する。
+//! All entry points converge on one each.
 //!
-//! - マウント: コマンド → [`DriveMountController::mount_current_folder`] → 空き文字のポップアップ
-//!   → `AppMessage::MountFolderRequested` → [`DriveMountController::mount`]。
-//! - 解除: コマンド → [`DriveMountController::unmount_current_drive`] →
-//!   `AppMessage::UnmountDriveRequested` → [`DriveMountController::unmount`]。
+//! - Mounting: command → [`DriveMountController::mount_current_folder`] → the popup of free letters
+//!   → `AppMessage::MountFolderRequested` → [`DriveMountController::mount`].
+//! - Unmounting: command → [`DriveMountController::unmount_current_drive`] →
+//!   `AppMessage::UnmountDriveRequested` → [`DriveMountController::unmount`].
 //!
-//! `DefineDosDeviceW` / `QueryDosDeviceW`（`infrastructure::dos_device`）は即座に戻るので UI
-//! スレッドから呼んでよい。マウントは NextFiler の終了後も残す（終了時の後始末はしない）。
+//! `DefineDosDeviceW` / `QueryDosDeviceW` (`infrastructure::dos_device`) return immediately, so
+//! they may be called from the UI thread. A mount is left in place after NextFiler exits (no
+//! cleanup at exit).
 //!
-//! # ドライブ表示の再同期
+//! # Resyncing the drive display
 //!
-//! 張る/外すと OS が非同期に `WM_DEVICECHANGE` を流すが、連続操作ではまとめられて届かない
-//! ことがある。そこで操作の後は**自前で全窓のドライブ表示を再同期する**
-//! （[`DriveMountController::drives_changed_everywhere`]）。成功・失敗を問わず行う——失敗でも
-//! 「空き」の見え方が変わっていることがある（直前に別のプロセスが張った等）。
+//! When something is mounted or removed, the OS sends `WM_DEVICECHANGE` asynchronously, but with
+//! consecutive operations it may be coalesced and not arrive. So after an operation, **it resyncs
+//! all windows' drive display on its own** ([`DriveMountController::drives_changed_everywhere`]).
+//! It does this regardless of success or failure — even on failure, how "free" looks may have
+//! changed (another process mounted one just before, etc.).
 //!
-//! # 借用
+//! # Borrowing
 //!
-//! ポップアップはモーダルループなので、`WindowState` を握ったまま開けない
-//! （[`popup_host`] 冒頭）。コマンドの経路は対象のフォルダーを確定して投函するだけで、
-//! 開くのは投函の先（[`DriveMountController::open_letter_popup`]）。
+//! A popup is a modal loop, so it cannot be opened while holding `WindowState` (the top of
+//! [`popup_host`]). The command's route only fixes the target folder and posts, and the opening
+//! happens at the destination of the post ([`DriveMountController::open_letter_popup`]).
 
 use super::popup_host::{self, PopupRequest};
 use super::{FileOperationController, FsInvalidation, FsInvalidationController, WindowState};
@@ -41,11 +43,12 @@ use windows::Win32::Foundation::HWND;
 pub struct DriveMountController;
 
 impl DriveMountController {
-    /// アクティブペインのカレントフォルダーのマウントを始める（コマンドの入口）。
+    /// Starts mounting the active pane's current folder (the command's entry point).
     ///
-    /// カレントがローカルの実体フォルダーでなければ警告トーストで返す。判定はコマンドの有効条件
-    /// （`CommandContext::local_dest`）と同じ 1 か所（`local_physical_dest_ok`）を共有する。
-    /// 満たせば空き文字のポップアップを**投函して**開く（ここは `&mut WindowState` を握っている）。
+    /// If the current location is not a local real folder, it returns with a warning toast. The
+    /// check shares the same single place (`local_physical_dest_ok`) as the command's enabled
+    /// condition (`CommandContext::local_dest`). If satisfied, the popup of free letters is opened
+    /// by **posting** (`&mut WindowState` is held here).
     pub fn mount_current_folder(state: &mut WindowState, window: HWND) {
         let index = state.ui.pane_manager.active_pane_index();
         let folder = if FileOperationController::local_physical_dest_ok(state, index) {
@@ -69,23 +72,25 @@ impl DriveMountController {
         }
     }
 
-    /// 空き文字のポップアップを開く。選ばれた文字は `MountFolderRequested` として投函する
-    /// （その場で `DefineDosDeviceW` を呼ばない。全入口を `AppMessage` 経由に揃える）。
+    /// Opens the popup of free letters. The chosen letter is posted as `MountFolderRequested`
+    /// (`DefineDosDeviceW` is not called on the spot; all entry points are aligned through
+    /// `AppMessage`).
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-    /// `WindowState`（または null）が載っていること。
+    /// Call it from the UI thread. `window` must be the main window, with a valid `WindowState` (or
+    /// null) in `GWLP_USERDATA`.
     pub unsafe fn open_letter_popup(window: HWND, folder: PathBuf) {
         unsafe {
             popup_host::with_state(
                 window,
                 move |state| {
                     let anchor = popup_host::active_list_anchor(state, window);
-                    // 空きは開いた瞬間のスナップショット。選んだ後の `mount` が直前に再確認する。
+                    // The free letters are a snapshot at the moment of opening. `mount`, after the
+                    // choice, re-checks right before.
                     let letters = dos_device::free_drive_letters();
                     let Some(builder) = Self::letter_menu(state, &letters) else {
-                        log::warn!("マウント先の文字のポップアップを作れなかった");
+                        log::warn!("could not build the popup of mount-destination letters");
                         return None;
                     };
                     Some(PopupRequest::new(builder, window, anchor).with_data((folder, letters)))
@@ -105,11 +110,12 @@ impl DriveMountController {
         }
     }
 
-    /// 空き文字を `M:` のラベルで積んだメニュー。`mount_letter_cmd_id` の id を使う。
-    /// 0 件なら無効な 1 行（id 0 ＝「何も選ばれなかった」と同じ）。
+    /// A menu with the free letters added under `M:` labels. It uses the ids of
+    /// `mount_letter_cmd_id`. With 0 letters, one disabled row (id 0 = the same as "nothing was
+    /// chosen").
     ///
-    /// 開く側のポップアップと、一覧の右クリックのサブメニュー（`add_submenu` へ渡す）の両方で
-    /// 共有する。
+    /// Shared by both the opening popup and the file list's right-click submenu (passed to
+    /// `add_submenu`).
     pub fn letter_menu(state: &WindowState, letters: &[char]) -> Option<MenuBuilder> {
         let theme = &state.ui.theme_state.theme;
         let builder = MenuBuilder::new_popup()
@@ -119,7 +125,8 @@ impl DriveMountController {
         Some(Self::add_letter_items(builder, letters))
     }
 
-    /// 右クリックメニューのサブメニュー用。`add_submenu` へ渡す（スタイルは親から引き継ぐ）。
+    /// For the right-click menu's submenu. Passed to `add_submenu` (the style is inherited from the
+    /// parent).
     pub fn letter_submenu(
         icon_style: Option<MenuIconStyle>,
         letters: &[char],
@@ -128,7 +135,8 @@ impl DriveMountController {
         Some(Self::add_letter_items(builder, letters))
     }
 
-    /// 空き文字の項目（`M:`）を積む。0 件なら無効な 1 行。ポップアップとサブメニューの共通部。
+    /// Adds the free-letter items (`M:`). With 0 letters, one disabled row. The part common to the
+    /// popup and the submenu.
     fn add_letter_items(mut builder: MenuBuilder, letters: &[char]) -> MenuBuilder {
         let mut any = false;
         for &letter in letters {
@@ -143,7 +151,7 @@ impl DriveMountController {
         builder
     }
 
-    /// `folder` を `letter:` へマウントする。**マウントの唯一の合流点**。
+    /// Mounts `folder` to `letter:`. **The only junction of mounting.**
     pub fn mount(state: &mut WindowState, hwnd: HWND, folder: PathBuf, letter: char) {
         let label = format!("{}:", letter.to_ascii_uppercase());
         let result = dos_device::mount(letter, &folder);
@@ -157,15 +165,18 @@ impl DriveMountController {
         Self::drives_changed_everywhere(state, hwnd);
     }
 
-    /// `letter:` のマウントを解除する。**解除の唯一の合流点**。誰が張った `subst` でも外せる。
+    /// Unmounts `letter:`. **The only junction of unmounting.** A `subst` can be removed no matter
+    /// who set it.
     ///
-    /// 外したドライブを開いていたタブは、全窓で**実体のフォルダー側の同じ場所**へ据え直す
-    /// （[`on_unmounted`](Self::on_unmounted)）。`subst` の解除は使用中でも必ず成功し、監視は
-    /// 実体のフォルダーを掴んだままなので変更通知も来ない——放っておくと消えたパスの一覧が
-    /// 残り、次の操作で初めて失敗する。そのため実体のパスは**外す前に**読んでおく。
+    /// The tabs that had the removed drive open are re-pointed in all windows to **the same place
+    /// on the real-folder side** ([`on_unmounted`](Self::on_unmounted)). Removing a `subst` always
+    /// succeeds even while in use, and the watching still holds the real folder, so no change
+    /// notification comes either — left alone, the listing of the vanished path would remain and
+    /// fail only at the next operation. For that reason the real path is read **before removing**.
     ///
-    /// 実行中のジョブは止めない。開いたハンドルは実体を指すので書き込み中のファイルは続くが、
-    /// そのジョブがこれから `letter:` のパスで開く項目は失敗し、ジョブの失敗として報告される。
+    /// Running jobs are not stopped. Open handles point at the real entity, so files being written
+    /// continue, but the items that job is about to open by a `letter:` path fail, and are reported
+    /// as the job's failure.
     pub fn unmount(state: &mut WindowState, hwnd: HWND, letter: char) {
         let label = format!("{}:", letter.to_ascii_uppercase());
         let target = dos_device::subst_target(letter);
@@ -197,9 +208,9 @@ impl DriveMountController {
         }
     }
 
-    /// `letter:` が外れた後始末（この窓ぶん）。ドライブ表示を再同期し、そのドライブを開いて
-    /// いたタブを `target` 側の同じ場所へ据え直す（[`AppMessage::DriveUnmounted`] の受け側も
-    /// ここ）。
+    /// Cleanup after `letter:` came off (for this window). Resyncs the drive display and re-points
+    /// the tabs that had that drive open to the same place on the `target` side (the receiving side
+    /// of [`AppMessage::DriveUnmounted`] is also here).
     pub fn on_unmounted(state: &mut WindowState, hwnd: HWND, letter: char, target: PathBuf) {
         refresh_drive_views(state, hwnd);
         FsInvalidationController::invalidate(
@@ -209,11 +220,13 @@ impl DriveMountController {
         );
     }
 
-    /// アクティブペインのカレントがあるドライブの解除を要求する（コマンドの入口）。
+    /// Requests unmounting the drive that holds the active pane's current path (the command's entry
+    /// point).
     ///
-    /// ドライブ文字が取れなければ（クラウド・UNC・疑似ルートなど）警告トースト。取れれば
-    /// `UnmountDriveRequested` を**投函する**——ドライブバーとツリーの右クリックが同じ
-    /// メッセージで合流するので、入口がどれでも `unmount` の前に同じ 1 段（メッセージ）を通る。
+    /// If the drive letter cannot be obtained (cloud, UNC, pseudo roots, etc.), a warning toast. If
+    /// it can, **posts** `UnmountDriveRequested` — the right-clicks of the drive bar and the tree
+    /// converge on the same message, so whichever the entry point, the same single stage (the
+    /// message) is passed before `unmount`.
     pub fn unmount_current_drive(state: &mut WindowState, hwnd: HWND) {
         let letter = state
             .ui
@@ -235,8 +248,9 @@ impl DriveMountController {
         }
     }
 
-    /// ドライブの増減を全窓へ再同期する。自窓は直ちに、他の窓は `DrivesChanged` を投函して
-    /// （`EjectController::reapply_everywhere` と同型）。
+    /// Resyncs the increase or decrease of drives to all windows. This window immediately, and the
+    /// other windows by posting `DrivesChanged` (the same shape as
+    /// `EjectController::reapply_everywhere`).
     pub(crate) fn drives_changed_everywhere(state: &mut WindowState, hwnd: HWND) {
         refresh_drive_views(state, hwnd);
         for other in window_registry::all() {
@@ -253,7 +267,7 @@ impl DriveMountController {
     }
 }
 
-/// トーストの重さ。結果 → 文言キーの対応を純関数で持つための写し。
+/// The severity of a toast. A mirror to hold the result → wording key mapping as a pure function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Level {
     Success,
@@ -273,7 +287,7 @@ impl Level {
     }
 }
 
-/// 結果を知らせるトーストの文言キーと重さ。
+/// The wording key and severity of the toast that reports a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Outcome {
     pub(super) key: &'static str,
@@ -285,13 +299,13 @@ impl Outcome {
         Self { key, level }
     }
 
-    /// 文言キー（ローダーを引かない。本文は [`toast_message`] が作る）。
+    /// The wording key (does not touch the loader; the body is built by [`toast_message`]).
     pub(super) fn message_key(&self) -> &'static str {
         self.key
     }
 }
 
-/// マウントの結果を知らせる文言キーと重さ。
+/// The wording key and severity that report the result of mounting.
 fn mount_outcome(result: &Result<(), MountError>) -> Outcome {
     match result {
         Ok(()) => Outcome::new("toast-mount-done", Level::Success),
@@ -302,7 +316,7 @@ fn mount_outcome(result: &Result<(), MountError>) -> Outcome {
     }
 }
 
-/// 解除の結果を知らせる文言キーと重さ。
+/// The wording key and severity that report the result of unmounting.
 fn unmount_outcome(result: &Result<(), UnmountError>) -> Outcome {
     match result {
         Ok(()) => Outcome::new("toast-unmount-done", Level::Success),
@@ -314,8 +328,8 @@ fn unmount_outcome(result: &Result<(), UnmountError>) -> Outcome {
     }
 }
 
-/// 文言キーを本文へ（`fl!` はリテラルのキーしか取らないため、`eject_message` と同じく
-/// キーごとに書き分ける）。`path` を使うのはマウント完了だけ。
+/// Turns a wording key into the body (`fl!` takes only literal keys, so, like `eject_message`,
+/// each key is written out separately). Only mount completion uses `path`.
 fn toast_message(key: &str, drive: &str, path: &str) -> String {
     match key {
         "toast-mount-done" => crate::fl!("toast-mount-done", drive = drive, path = path),
@@ -328,12 +342,13 @@ fn toast_message(key: &str, drive: &str, path: &str) -> String {
     }
 }
 
-/// 文字帯のメニューで選ばれた id を、マウントする文字へ解決する（ポップアップと一覧の
-/// 右クリックで共有）。
+/// Resolves the id chosen in the letter-band menu to the letter to mount (shared by the popup and
+/// the file list's right-click).
 ///
-/// id は文字そのものを写すので、開いたときの一覧とずれても別の文字へ化けない。それでも
-/// **並べた一覧に無い文字は選ばれなかったことにする**（帯の外・無効項目の 0・帯の内でも
-/// 並べていない文字）——並べていない文字を張る経路を残さない。
+/// The id mirrors the letter itself, so even if it drifts from the list at the time of opening it
+/// does not turn into a different letter. Even so, **a letter not in the listed set is treated as
+/// not chosen** (outside the band, the 0 of a disabled item, and a letter inside the band that was
+/// not listed) — no route is left that mounts a letter that was not listed.
 pub(crate) fn chosen_mount_letter(cmd: usize, letters: &[char]) -> Option<char> {
     menu::mount_letter_of_cmd(cmd).filter(|c| letters.contains(c))
 }
@@ -351,18 +366,19 @@ mod tests {
         assert_eq!(
             chosen_mount_letter(id('N'), &listed),
             None,
-            "並べていない文字"
+            "a letter that was not listed"
         );
         assert_eq!(
             chosen_mount_letter(0, &listed),
             None,
-            "無効項目・キャンセル"
+            "a disabled item / cancel"
         );
         assert_eq!(chosen_mount_letter(menu::IDM_MOUNT_AS_DRIVE, &listed), None);
     }
 
-    /// 結果ごとの文言と重さ。「使用中」を失敗（error）にすると、利用者の操作で直せる状況を
-    /// 異常として見せてしまう。「マウントされていない」は既に望みの状態なので info。
+    /// The wording and severity per result. Making "in use" a failure (error) would present a
+    /// situation the user's own action can fix as abnormal. "Not mounted" is already the desired
+    /// state, so info.
     #[test]
     fn outcomes_map_to_their_toasts() {
         let check = |outcome: Outcome, key: &str, level: Level| {

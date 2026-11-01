@@ -1,20 +1,23 @@
-//! ドライブの安全な取り外し（#1495）。
+//! Safe removal (ejecting) of drives (#1495).
 //!
-//! 取り外しの入口（コマンド、ドライブバー、ツリー）はすべて [`EjectController::start`] 1 点に
-//! 合流する。デバイスの列挙・取り外し要求（`infrastructure::device_eject`）はブロックしうる
-//! I/O なので**背景スレッドでしか呼ばない**。UI スレッドが読むのは、背景が書いた判定結果の
-//! キャッシュ（`application::removable_drives`）だけ。
+//! All entry points of ejecting (the command, the drive bar, the tree) converge on the single
+//! [`EjectController::start`]. Device enumeration and eject requests
+//! (`infrastructure::device_eject`) are I/O that can block, so they are **called only on a
+//! background thread**. What the UI thread reads is only the cache of judgment results
+//! (`application::removable_drives`) that the background wrote.
 //!
-//! # 取り外しの流れ
+//! # The flow of ejecting
 //!
-//! 1. `begin_ejecting` で「取り外し中」を立てる（二重要求を弾く）。
-//! 2. 全窓の監視を張り直す。`WatchState::allows` が取り外し中のドライブ配下を除くので、
-//!    NextFiler 自身が握る監視ハンドルが放される（握ったままだと自分が「使用中」で拒否させる）。
-//! 3. 背景スレッドで少し待ち（監視スレッドの `Drop` は終了を待たないのでハンドルが遅れて閉じる）、
-//!    取り外しを要求する。使用中の拒否は短い間隔で数回だけ再試行する。
-//! 4. 結果を [`AppMessage::DriveEjectFinished`] で戻し、トーストで知らせる。
-//!    成功時は「取り外し中」を残す（ドライブが消えた `WM_DEVICECHANGE` で外れる）。
-//!    失敗時は外して監視を張り直す。
+//! 1. Raise "ejecting" with `begin_ejecting` (this rejects a double request).
+//! 2. Re-establish all windows' watching. `WatchState::allows` excludes what is under a drive being
+//!    ejected, so the watch handles NextFiler itself holds are released (if held, it would make
+//!    itself refuse the eject as "in use").
+//! 3. Wait a little on a background thread (the `Drop` of a watcher thread does not wait for it to
+//!    end, so the handles close late), and request the eject. A refusal for being in use is
+//!    retried only a few times at short intervals.
+//! 4. Return the result with [`AppMessage::DriveEjectFinished`] and report it with a toast.
+//!    On success, "ejecting" is left (it comes off with the `WM_DEVICECHANGE` when the drive
+//!    vanishes). On failure, it is removed and the watching is re-established.
 
 use super::{DirWatcherController, WindowState};
 use crate::application::removable_drives;
@@ -28,30 +31,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
-/// 監視ハンドルが閉じるのを待つ間隔と、使用中の拒否を再試行する間隔。
+/// The interval to wait for the watch handles to close, and the interval to retry a refusal for
+/// being in use.
 const SETTLE: Duration = Duration::from_millis(300);
-/// 使用中（`InUse`）で拒否されたときの再試行回数の上限（初回を除く）。
+/// The upper limit on retries when refused as in use (`InUse`) (not counting the first attempt).
 ///
-/// 実機の USB メモリでは拒否 1 回に約 0.3 秒掛かり、間隔と合わせて 1 回 0.6 秒ほど。3 回なら
-/// 利用者が理由を知るまで約 2 秒で済む（5 回では 3.6 秒待たせた）。
+/// On a real USB stick one refusal takes about 0.3 seconds, and together with the interval about
+/// 0.6 seconds per attempt. With 3 attempts the user learns the reason in about 2 seconds (5
+/// attempts made them wait 3.6 seconds).
 const MAX_RETRIES: u32 = 3;
 
-/// 判定スレッドが走行中か。
+/// Whether the probe thread is running.
 static PROBE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-/// 走行中に再要求が来たか。終了後にもう 1 回走らせる。
+/// Whether a re-request came while it was running. Run once more after it ends.
 static PROBE_RERUN: AtomicBool = AtomicBool::new(false);
 
 pub struct EjectController;
 
 impl EjectController {
-    /// 取り外し可能なドライブの判定を背景で更新する。
+    /// Updates the judgment of ejectable drives in the background.
     ///
-    /// 走行中の再要求は 1 本にまとめる（走行中に来たら終了後にもう 1 回だけ走る）。
+    /// Re-requests during a run are merged into one (if one comes during a run, it runs just once
+    /// more after the end).
     pub fn refresh_ejectable_async() {
-        // 再要求の印は走行中かを見る**前**に立てる。後に立てると、走行中と見えた直後に判定
-        // スレッドが印を下ろして最後の確認まで済ませ、この再要求が誰にも拾われずに消える
-        // （起動時の判定中に挿した USB が次のデバイスイベントまで現れない）。先に立てておけば、
-        // 走行中と見えた以上スレッドの最後の `PROBE_RERUN.swap` がこの印を必ず見る。
+        // The re-request mark is raised **before** looking at whether it is running. If raised
+        // after, right after it looks running the probe thread could lower the mark and finish its
+        // last check, and this re-request would vanish unpicked (a USB stick inserted during the
+        // startup probe would not appear until the next device event). If raised first, since it
+        // looked running, the thread's last `PROBE_RERUN.swap` is guaranteed to see this mark.
         PROBE_RERUN.store(true, Ordering::SeqCst);
         if PROBE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
             return;
@@ -66,7 +73,8 @@ impl EjectController {
                         continue;
                     }
                     PROBE_IN_FLIGHT.store(false, Ordering::SeqCst);
-                    // 印を下ろす直前に来た再要求は、走行中と見えて RERUN だけ立てて戻っている。
+                    // A re-request that arrived just before the mark was lowered saw it as running,
+                    // raised only RERUN and returned.
                     if PROBE_RERUN.swap(false, Ordering::SeqCst)
                         && !PROBE_IN_FLIGHT.swap(true, Ordering::SeqCst)
                     {
@@ -81,8 +89,8 @@ impl EjectController {
         }
     }
 
-    /// アクティブペインのカレントフォルダーのあるドライブの取り外しを始める（コマンドの入口）。
-    /// ローカルのドライブ文字パスでなければ警告トーストで返す。
+    /// Starts ejecting the drive that holds the active pane's current folder (the command's entry
+    /// point). If it is not a local drive-letter path, returns with a warning toast.
     pub fn eject_current_drive(state: &mut WindowState, hwnd: HWND) {
         let letter = state
             .ui
@@ -102,7 +110,7 @@ impl EjectController {
         }
     }
 
-    /// `drive_root`（`E:\`）のドライブの取り外しを始める。取り外しの唯一の入口。
+    /// Starts ejecting the drive of `drive_root` (`E:\`). The only entry point of ejecting.
     pub fn start(state: &mut WindowState, hwnd: HWND, drive_root: PathBuf) {
         let Some(letter) = device_eject::drive_letter_of(&drive_root) else {
             Self::toast(
@@ -112,8 +120,9 @@ impl EjectController {
             return;
         };
         let label = format!("{letter}:");
-        // 同じデバイスにぶら下がる文字（別パーティション・カードリーダーの別スロット）も
-        // まとめて取り外し中にする。1 文字だけだと、別の文字を開いている監視が残って拒否される。
+        // Letters hanging off the same device (another partition, another slot of a card reader)
+        // are also put into ejecting together. With just one letter, the watching that has another
+        // letter open would remain and the eject would be refused.
         let Some(letters) = removable_drives::begin_ejecting(letter) else {
             Self::toast(
                 state,
@@ -124,23 +133,27 @@ impl EjectController {
 
         log::info!("eject of {label} requested (releasing watches on {letters:?})");
 
-        // NextFiler 自身の監視ハンドルを放す。先に張り直さないと自分が「使用中」で拒否させる。
+        // Release NextFiler's own watch handles. Unless re-established first, it would make itself
+        // refuse the eject as "in use".
         Self::reapply_everywhere(state, hwnd, false);
 
-        // HWND は `Send` でないので整数で運ぶ。用途は完了時の宛先の引き直し
-        // （`alive_or_primary`）と `PostMessage` だけで、スレッド側からその窓を操作しない。
-        // 窓が先に閉じても、`alive_or_primary` が生存窓へ振り替えるので無効なハンドルへは投函しない。
+        // HWND is not `Send`, so it is carried as an integer. Its only uses are re-resolving the
+        // destination at completion (`alive_or_primary`) and `PostMessage`, and the thread side
+        // does not operate that window. Even if the window closes first, `alive_or_primary`
+        // switches to a live window, so nothing is posted to an invalid handle.
         let origin = hwnd.0 as isize;
         let root = drive_root.clone();
         let group = letters.clone();
         let spawned = std::thread::Builder::new()
             .name("nf-eject".to_string())
             .spawn(move || {
-                // 監視スレッドの `Drop` は終了を待たないため、ハンドルが遅れて閉じる。
+                // The `Drop` of a watcher thread does not wait for it to end, so the handles close
+                // late.
                 std::thread::sleep(SETTLE);
                 let result = eject_with_retry(&root);
                 let preferred = HWND(origin as *mut _);
-                // 要求元の窓が閉じていれば生存窓へ戻す（結果の通知先を完了時に引き直す）。
+                // If the requesting window has closed, switch to a live window (re-resolve the
+                // result's notification target at completion).
                 if let Some(target) = window_registry::alive_or_primary(preferred) {
                     post_app_message(
                         target,
@@ -163,9 +176,11 @@ impl EjectController {
         }
     }
 
-    /// 取り外し要求の結果を受けて、利用者へ知らせる（[`AppMessage::DriveEjectFinished`]）。
+    /// Receives the result of the eject request and tells the user
+    /// ([`AppMessage::DriveEjectFinished`]).
     ///
-    /// `letters` は [`start`](Self::start) で取り外し中にした文字（同じデバイスの全文字）。
+    /// `letters` are the letters put into ejecting by [`start`](Self::start) (all letters of the
+    /// same device).
     pub fn on_finished(
         state: &mut WindowState,
         hwnd: HWND,
@@ -177,7 +192,8 @@ impl EjectController {
         let label = letter.map_or_else(|| drive.display().to_string(), |c| format!("{c}:"));
         let key = eject_toast_key(&result);
         match &result {
-            // 成功時は「取り外し中」を残す。ドライブが消えた `WM_DEVICECHANGE` で外れる。
+            // On success, "ejecting" is left. It comes off with the `WM_DEVICECHANGE` when the
+            // drive vanishes.
             Ok(()) => log::info!("eject of {label} succeeded"),
             Err(error) => {
                 removable_drives::end_ejecting(letters);
@@ -204,13 +220,15 @@ impl EjectController {
         Self::toast(state, options);
     }
 
-    /// 自窓と他窓の監視を今の方針へ張り直す。
+    /// Re-establishes this window's and the other windows' watching to the current policy.
     ///
-    /// `resync` は除外を**戻す**とき（取り外しの失敗）に立てる。監視を外していた間（再試行を
-    /// 含めて数秒）の変更はイベントとして届かず、張り直しは再列挙しないので、自動更新の再開
-    /// （`toggle_auto_update`）と同じく一覧の再列挙とツリーの再取得で取り込み直す。
+    /// `resync` is raised when the exclusion is **put back** (an eject failure). Changes made while
+    /// the watching was removed (a few seconds, including retries) do not arrive as events, and
+    /// re-establishing does not re-list, so, like resuming auto-update (`toggle_auto_update`), they
+    /// are taken in again by re-listing the file list and re-fetching the tree.
     ///
-    /// ネットワークドライブの切断（#1378, `NetworkDriveController`）も同じ印で監視を放すので共用する。
+    /// Disconnecting a network drive (#1378, `NetworkDriveController`) also releases the watching
+    /// with the same mark, so this is shared.
     pub(crate) fn reapply_everywhere(state: &mut WindowState, hwnd: HWND, resync: bool) {
         DirWatcherController::reapply_watch_policy(state, hwnd);
         if resync {
@@ -230,7 +248,7 @@ impl EjectController {
     }
 }
 
-/// 全ドライブの取り外し可否を調べてキャッシュを丸ごと置き換える（背景スレッド専用）。
+/// Checks whether every drive is ejectable and replaces the whole cache (background thread only).
 fn probe_ejectable_drives() {
     let drives = match crate::infrastructure::local_filesystem::query::list_drives() {
         Ok(drives) => drives,
@@ -239,7 +257,7 @@ fn probe_ejectable_drives() {
             return;
         }
     };
-    // 取り外し対象のノードも控える（同じデバイスの別の文字をまとめて除外するため）。
+    // Also note the eject target's node (to exclude the other letters of the same device together).
     let ejectable: Vec<(char, u32)> = drives
         .iter()
         .filter_map(|root| {
@@ -252,15 +270,18 @@ fn probe_ejectable_drives() {
     removable_drives::set_ejectable(ejectable);
 }
 
-/// 取り外しを要求する。使用中の拒否は短い間隔で再試行する（背景スレッド専用）。
+/// Requests the eject. A refusal for being in use is retried at short intervals (background thread
+/// only).
 ///
-/// アプリ側のハンドルが遅れて閉じる、あるいは一時的な利用（サムネイル生成など）が終わる
-/// のを待てば通ることがあるため。他の分類は待っても変わらないので即返す。
+/// Because it may go through if we wait for the app-side handles to close late, or for a temporary
+/// use (thumbnail generation, etc.) to end. Other classifications do not change by waiting, so they
+/// return at once.
 fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
     let mut retries = 0;
     loop {
-        // 1 回の要求がどれだけ待たされたかを残す。拒否までに長く掛かるドライバー・常駐ソフトが
-        // あると、再試行の回数がそのまま利用者の待ち時間に掛かる。
+        // Record how long one request was kept waiting. If there is a driver or resident software
+        // that takes long to refuse, the number of retries translates directly into the user's
+        // wait time.
         let started = std::time::Instant::now();
         let result = device_eject::request_eject(root);
         log::info!(
@@ -280,7 +301,7 @@ fn eject_with_retry(root: &std::path::Path) -> Result<(), EjectError> {
     }
 }
 
-/// 結果に対応する i18n キー（純粋関数）。
+/// The i18n key corresponding to a result (a pure function).
 fn eject_toast_key(result: &Result<(), EjectError>) -> &'static str {
     match result {
         Ok(()) => "toast-eject-done",
@@ -294,8 +315,8 @@ fn eject_toast_key(result: &Result<(), EjectError>) -> &'static str {
     }
 }
 
-/// [`eject_toast_key`] のキーから文言を作る。`fl!` はキーがリテラルでないと使えないので、
-/// キーごとに展開する。
+/// Builds the wording from the key of [`eject_toast_key`]. `fl!` cannot be used unless the key is
+/// a literal, so it is expanded per key.
 fn eject_message(key: &str, drive: &str, name: &str) -> String {
     match key {
         "toast-eject-done" => crate::fl!("toast-eject-done", drive = drive),
@@ -321,7 +342,8 @@ mod tests {
         })
     }
 
-    /// 結果ごとに出す文言が分かれる。使用中は拒否した相手が分かるときだけ名前入りを選ぶ。
+    /// The wording shown differs per result. For in use, the name-bearing one is chosen only when
+    /// the party that refused is known.
     #[test]
     fn toast_key_follows_the_failure() {
         let cases = [
@@ -343,11 +365,14 @@ mod tests {
         }
     }
 
-    /// 失敗したら開始時に除外した**全文字**の監視を戻し、成功なら除外を残す（ドライブが消えた
-    /// `WM_DEVICECHANGE` で外れる）。成功で外すと、消えかけのドライブへ監視を張り直しに行く。
-    /// 失敗で外し忘れると、そのドライブは以後ずっと自動更新されない。
+    /// On failure, the watching of **all letters** excluded at the start is restored, and on
+    /// success the exclusion is left (it comes off with the `WM_DEVICECHANGE` when the drive
+    /// vanishes). Removing it on success would go and re-establish the watching on a drive that is
+    /// about to vanish. If it were forgotten on failure, that drive would never be auto-refreshed
+    /// afterwards.
     ///
-    /// プロセス全体の状態を使うので、他のテストと重ならない文字（R/S/T/U）を使う。
+    /// It uses process-wide state, so it uses letters (R/S/T/U) that do not overlap with other
+    /// tests.
     #[test]
     fn finishing_releases_the_group_only_on_failure() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -374,7 +399,13 @@ mod tests {
         removable_drives::end_ejecting(&['T', 'U']);
         removable_drives::set_ejectable(std::iter::empty());
 
-        assert!(released, "失敗したら同じデバイスの全文字の除外を外す");
-        assert!(kept, "成功したらドライブが消えるまで除外を残す");
+        assert!(
+            released,
+            "on failure the exclusion of all letters of the same device is removed"
+        );
+        assert!(
+            kept,
+            "on success the exclusion is left until the drive vanishes"
+        );
     }
 }
