@@ -7,13 +7,14 @@ use windows::Win32::Graphics::Gdi::SetTextColor;
 const WM_DPICHANGED: u32 = 0x02E0;
 
 thread_local! {
-    /// 状態の借用中に届いた `WM_CLOSE` の保留（窓ハンドル単位、#2335）。
+    /// Pending `WM_CLOSE`s that arrived while the state was borrowed (per window handle, #2335).
     ///
-    /// 借用に失敗した `WM_CLOSE` を `DefWindowProcW` へ落とすと、既定処理の `DestroyWindow` で
-    /// `on_close` の判断（進捗ダイアログの「× では壊さない」#2037 など）を迂回して窓が壊れる。
-    /// そこで印だけ立て、借用を持っているフレームが末尾で `on_close` に判断させる。
-    /// 自分への再投函にしないのは、入れ子のループ（`MessageBoxW` など）が即座に取り出して
-    /// 借用失敗→再投函を繰り返し、ループの間じゅう空回りするため。
+    /// If a `WM_CLOSE` whose borrow failed is dropped into `DefWindowProcW`, the default
+    /// processing's `DestroyWindow` bypasses the decision of `on_close` (such as the progress
+    /// dialog's "the × does not destroy it", #2037) and the window is destroyed. So only a mark is
+    /// set, and the frame that holds the borrow lets `on_close` decide at its end. It is not
+    /// re-posted to ourselves because a nested loop (such as `MessageBoxW`) would take it out at
+    /// once, fail the borrow and re-post again, spinning idle for the whole time of the loop.
     static PENDING_CLOSE: std::cell::RefCell<std::collections::HashSet<isize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
@@ -22,18 +23,20 @@ fn set_pending_close(window: HWND) {
     PENDING_CLOSE.with(|p| p.borrow_mut().insert(window.0 as isize));
 }
 
-/// 保留を取り下げ、立っていたかを返す。
+/// Withdraws the pending mark and returns whether it was set.
 fn take_pending_close(window: HWND) -> bool {
     PENDING_CLOSE.with(|p| p.borrow_mut().remove(&(window.0 as isize)))
 }
 
-/// 借用中に届いて保留された `WM_CLOSE` を、借用を持っているフレームが戻る直前に処理する
-/// （#2335）。
+/// Handles a `WM_CLOSE` that arrived during a borrow and was held pending, just before the frame
+/// that holds the borrow returns (#2335).
 ///
-/// 通常の `WM_CLOSE` と同じく `on_message` を先に通し、`None` なら `on_close` へ回す——
-/// `on_close` だけを呼ぶと、`on_message` で `WM_CLOSE` を拾うダイアログの判断が保留の経路でだけ
-/// 迂回される。処理の中（入れ子のループ）で再び届くこともあるので、空になるまで回す。
-/// 窓が壊れていれば `WM_NCDESTROY` で保留は取り下げ済みなので、壊れた窓へは呼ばない。
+/// As with a normal `WM_CLOSE`, it goes through `on_message` first and falls to `on_close` if that
+/// returns `None` — if only `on_close` were called, the decision of a dialog that picks up
+/// `WM_CLOSE` in `on_message` would be bypassed only on the pending route. Another one may arrive
+/// again during the handling (in a nested loop), so it loops until the mark is empty. If the
+/// window is destroyed, the pending mark has already been withdrawn at `WM_NCDESTROY`, so it is
+/// not called on a destroyed window.
 fn drain_pending_close<T: DialogHandler>(state: &mut T, window: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_CLOSE};
     while unsafe { IsWindow(Some(window)) }.as_bool() && take_pending_close(window) {
@@ -46,12 +49,12 @@ fn drain_pending_close<T: DialogHandler>(state: &mut T, window: HWND) {
     }
 }
 
-/// `WM_COMMAND` の `wParam` を (コントロール id, 通知コード) へ割る。
+/// Splits the `wParam` of `WM_COMMAND` into (control id, notification code).
 ///
-/// メニュー/アクセラレーターからの `WM_COMMAND` では通知コードがそれぞれ 0 / 1 になり、
-/// ボタンの `BN_CLICKED` も 0 なので、**id だけで分岐している腕は通知コードを見なくても
-/// 従来どおり動く**。見なければならないのは、同じ id で複数の通知が飛ぶコントロール
-/// （LISTBOX・COMBOBOX・EDIT）を拾っている腕だけ。
+/// For a `WM_COMMAND` from a menu / accelerator the notification code is 0 / 1 respectively, and
+/// `BN_CLICKED` of a button is also 0, so **an arm that branches on the id alone keeps working
+/// as before without looking at the notification code**. Only the arms that pick up a control that
+/// sends several notifications under the same id (LISTBOX, COMBOBOX, EDIT) must look at it.
 pub fn command_parts(wparam: WPARAM) -> (i32, u32) {
     let id = (wparam.0 & 0xFFFF) as i32;
     let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -62,44 +65,49 @@ pub trait DialogHandler: Sized {
     fn on_create(&mut self, _window: HWND) -> LRESULT {
         LRESULT(0)
     }
-    /// `WM_COMMAND` を処理する。
+    /// Handles `WM_COMMAND`.
     ///
-    /// `code` は通知コード（`wParam` の HIWORD）。**一覧・コンボ・入力欄の id を拾う腕は
-    /// 必ずこれで絞ること**——絞らないと、`LBN_SETFOCUS` / `LBN_KILLFOCUS` / `LBN_DBLCLK`
-    /// のようにコントロールが選択変更以外の理由で送ってくる通知でも同じ腕が走る。
-    /// 一覧のフォーカスが出入りしただけで編集中の値が選択行の値へ戻る、という形で壊れる
-    /// （#1946）。ボタンとメニューしか拾わない腕は `_code` で無視してよい。
+    /// `code` is the notification code (the HIWORD of `wParam`). **An arm that picks up the id of a
+    /// list, combo box or input field must always narrow by it** — otherwise the same arm also runs
+    /// for notifications that the control sends for reasons other than a selection change, such as
+    /// `LBN_SETFOCUS` / `LBN_KILLFOCUS` / `LBN_DBLCLK`. It breaks in the form where merely having
+    /// the focus enter or leave the list reverts the value being edited to the value of the
+    /// selected row (#1946). An arm that picks up only buttons and menus may ignore it as `_code`.
     fn on_command(&mut self, _window: HWND, _id: i32, _code: u32) -> LRESULT {
         LRESULT(0)
     }
-    /// `WM_CLOSE`（× / Alt+F4）を処理する。既定は窓を閉じる。
+    /// Handles `WM_CLOSE` (× / Alt+F4). The default closes the window.
     ///
-    /// 他のハンドラーが状態を借用している最中（入れ子のメッセージループの中など）に届いた
-    /// `WM_CLOSE` は、その場では呼ばれず、借用しているハンドラーから戻った直後に呼ばれる。
-    /// **1 回の借用の間に何通届いても、まとめて 1 回**になる（その呼び出しの中で改めて届いた
-    /// 分は、もう 1 回）。その時点で窓が既に壊れていれば呼ばれない。`on_message` が
-    /// `WM_CLOSE` に `Some` を返すなら、保留の分もそちらが受ける（#2335）。
+    /// A `WM_CLOSE` that arrives while another handler is borrowing the state (such as inside a
+    /// nested message loop) is not called on the spot, but right after returning from the handler
+    /// that holds the borrow. **However many arrive during one borrow, they are combined into one
+    /// call** (one that arrives anew inside that call makes one more). If the window is already
+    /// destroyed by then, it is not called. If `on_message` returns `Some` for `WM_CLOSE`, the
+    /// pending ones are received there too (#2335).
     fn on_close(&mut self, _window: HWND) -> LRESULT {
         DialogHelper::restore_parent_and_close(_window);
         LRESULT(0)
     }
-    /// 窓が壊れたときに 1 回だけ呼ばれる。どの閉じ方（OK / Enter / Esc / × / 外からの
-    /// `DestroyWindow`）でも届くので、窓と寿命を共にする資源の後始末はここへ書いてよい。
+    /// Called exactly once when the window is destroyed. It arrives whichever way it is closed (OK
+    /// / Enter / Esc / × / a `DestroyWindow` from outside), so the cleanup of resources that share
+    /// the window's lifetime may be written here.
     ///
-    /// **`window` は既に壊れていることがある。** 状態を借用しているハンドラー（`on_command` /
-    /// `on_close` / `on_message` / `on_dpi_changed`）の中から
-    /// [`DialogHelper::restore_parent_and_close`] などで閉じると、同期で届く `WM_DESTROY` は状態を
-    /// 借用できないため、`dialog_wnd_proc` がその借用を返す直前に代わりに呼ぶ。そのときは
-    /// 子コントロールも窓も破棄済みで、`GetDlgItem` や `KillTimer` は失敗する（どちらも
-    /// 破棄と一緒に片付いているので、失敗して構わない書き方にすること）。
+    /// **`window` may already be destroyed.** If it is closed from inside a handler that is
+    /// borrowing the state (`on_command` / `on_close` / `on_message` / `on_dpi_changed`) with
+    /// [`DialogHelper::restore_parent_and_close`] or the like, the synchronously delivered
+    /// `WM_DESTROY` cannot borrow the state, so `dialog_wnd_proc` calls this instead, just before
+    /// it returns that borrow. By then the child controls and the window are already destroyed, and
+    /// `GetDlgItem` and `KillTimer` fail (both are cleaned up together with the destruction, so
+    /// write it in a way that tolerates the failure).
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
         LRESULT(0)
     }
-    /// 個別の処理を持たないメッセージを受ける。`Some` を返せば既定の処理より優先される。
+    /// Receives messages that have no dedicated handling. Returning `Some` takes priority over the
+    /// default handling.
     ///
-    /// **`WM_DESTROY` / `WM_NCDESTROY` は届かない。** 窓の後始末は [`Self::on_destroy`] へ
-    /// 書くこと。ここへ渡していた頃は、`WM_DESTROY` に `Some` を返すと `on_destroy` と
-    /// 非モーダルの状態回収が丸ごと飛ばされる形になっていた（#2334）。
+    /// **`WM_DESTROY` / `WM_NCDESTROY` do not arrive.** Write the window cleanup in
+    /// [`Self::on_destroy`]. When they used to be passed here, returning `Some` for `WM_DESTROY`
+    /// skipped `on_destroy` and the reclaim of the modeless state altogether (#2334).
     fn on_message(
         &mut self,
         _window: HWND,
@@ -125,17 +133,20 @@ pub trait DialogHandler: Sized {
         LRESULT(0)
     }
 
-    /// STATIC コントロール 1 個の文字色を差し替える（#801 の「新しい」「大きい」の強調）。
+    /// Replaces the text color of one STATIC control (the "newer" / "larger" emphasis of #801).
     ///
-    /// `None`（既定）なら共通のテーマ配色で描く。地の色は変えられない——強調は文字色だけの
-    /// 話で、面を塗り分け始めるとダークとハイコントラストの両方で組み直しが要るため。
+    /// With `None` (the default) it is drawn with the common theme colors. The background color
+    /// cannot be changed — the emphasis concerns the text color only, and starting to paint the
+    /// surface differently would require rebuilding both dark and high contrast.
     ///
-    /// **配色は引数で受け取る**（実装側で `palette_for` を呼び直さないこと）。渡されるのは
-    /// `WM_CTLCOLORSTATIC` を受けた側（ダイアログ本体かコンテナ）の配色で、そこにだけ作成時の
-    /// モードが焼き付けられている。素の STATIC にはモードが焼き付いていないため、`ctl` から
-    /// 解決すると現在のシステム設定を読み直してしまい、開いたままテーマやハイコントラストを
-    /// 切り替えたときに、地と通常文字は作成時のまま強調文字だけが新しい配色へ移って読めない
-    /// 組み合わせになる（PR#1149 レビュー指摘）。引数で渡すことでその取り違えを起こせなくする。
+    /// **The palette is received as an argument** (the implementation must not call `palette_for`
+    /// again). What is passed is the palette of the side that received `WM_CTLCOLORSTATIC` (the
+    /// dialog body or a container), and only there is the creation-time mode burned in. A plain
+    /// STATIC has no mode burned in, so resolving from `ctl` re-reads the current system settings,
+    /// and when the theme or high contrast is switched while the dialog stays open, the background
+    /// and normal text stay as at creation while only the emphasized text moves to the new palette,
+    /// giving an unreadable combination (pointed out in the PR#1149 review). Passing it as an
+    /// argument makes that mix-up impossible.
     fn ctl_text_color(
         &self,
         _ctl: HWND,
@@ -153,14 +164,16 @@ pub trait DialogHandler: Sized {
     }
 }
 
-/// `WM_CTLCOLORSTATIC` に対し、ハンドラーが指定した文字色があればそれで応答する（#801）。
+/// Answers `WM_CTLCOLORSTATIC` with the text color the handler specified, if any (#801).
 ///
-/// 地は共通経路と同じものを返す（ダークはテーマのブラシ、ライトは `COLOR_WINDOW`）ので、
-/// ハンドラー側は文字色だけを決めればよい。指定が無ければ `None` を返して共通経路へ落とす。
+/// The background is the same as in the common route (the theme brush in dark, `COLOR_WINDOW` in
+/// light), so the handler only has to decide the text color. If none is specified, it returns
+/// `None` and falls to the common route.
 ///
-/// 配色は**ここで 1 度だけ解決してハンドラーへ渡す**。解決に使えるのはメッセージを受けた
-/// `window`（作成時のモードが焼き付けられている側）だけで、子コントロールの HWND から
-/// 解決すると凍結を無視して現在のシステム設定を読んでしまうため（PR#1149 レビュー指摘）。
+/// The palette is **resolved once here and handed to the handler**. Only the `window` that
+/// received the message (the side where the creation-time mode is burned in) can be used for
+/// resolving; resolving from the HWND of a child control would ignore the freeze and read the
+/// current system settings (pointed out in the PR#1149 review).
 fn handler_text_color<T: DialogHandler>(
     window: HWND,
     wparam: WPARAM,
@@ -188,11 +201,12 @@ fn handler_text_color<T: DialogHandler>(
     Some(LRESULT(dialog_theme::static_bg_brush(&palette).0 as isize))
 }
 
-/// 窓が壊れたときの後始末（`on_destroy` と非モーダルの状態回収）。
+/// Cleanup when the window is destroyed (`on_destroy` and the reclaim of the modeless state).
 ///
-/// 呼ぶのは 2 か所——`WM_DESTROY` を借用できたときと、借用を持ったフレームの中で窓が
-/// 壊されたとき（[`dialog_wnd_proc`] の末尾）。どちらか一方だけが走る。前者が走れた＝
-/// 誰も借用していなかったので、後者の判定をするフレームは存在しない。
+/// It is called from 2 places — when `WM_DESTROY` could borrow the state, and when the window was
+/// destroyed inside a frame that holds the borrow (the end of [`dialog_wnd_proc`]). Only one of
+/// them runs. If the former could run, nobody was borrowing, so no frame exists to make the latter
+/// judgment.
 fn finish_destroy<T: DialogHandler>(
     mut state: std::cell::RefMut<'_, T>,
     state_ptr: *const std::cell::RefCell<T>,
@@ -201,17 +215,17 @@ fn finish_destroy<T: DialogHandler>(
     let res = state.on_destroy(window);
     let is_modal = state.is_modal();
     drop(state);
-    // 所有権の扱いがモーダル／非モーダルで分かれる:
-    // - モーダル: 呼び出し側（run_modal_loop の外）が `Rc` を保持し続けるので、
-    //   ここでは解放しない。GWLP_USERDATA はそのまま生きたポインタを指す。
-    // - 非モーダル: このウィンドウが持つ 1 持ち分を、ここで `Rc::from_raw` して手放す。
-    //   多くのダイアログではこれが唯一の持ち分なので、そのまま解放になる。進捗
-    //   ダイアログのように呼び出し側も持ち分を持つ場合は割り当てが残るが、**窓が
-    //   自分の分を手放すこと自体は変わらない**（#2036）。
-    //   解放後に GWLP_USERDATA を 0 クリアしないと、Win32 が続けて送る WM_NCDESTROY が
-    //   解放済みポインタを読んで try_borrow_mut() を呼ぶ UAF になる（null チェックは
-    //   ポインタ値が残っているため通過してしまう）。窓が既に壊れていればクリアは空振りするが、
-    //   そのときは WM_NCDESTROY も済んでいる。
+    // The handling of ownership splits between modal and modeless:
+    // - Modal: the caller (outside run_modal_loop) keeps holding the `Rc`, so it is not freed
+    //   here. GWLP_USERDATA keeps pointing at the live pointer.
+    // - Modeless: the one share this window holds is given up here with `Rc::from_raw`. In most
+    //   dialogs this is the only share, so it simply becomes a free. When the caller also holds a
+    //   share, as with the progress dialog, the allocation remains, but **the window giving up
+    //   its own share does not change** (#2036).
+    //   If GWLP_USERDATA is not cleared to 0 after freeing, the WM_NCDESTROY that Win32 sends next
+    //   reads the freed pointer and calls try_borrow_mut(), a UAF (the null check passes because
+    //   the pointer value remains). If the window is already destroyed the clear is a no-op, but
+    //   then WM_NCDESTROY is also done.
     if !is_modal {
         unsafe {
             let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
@@ -246,14 +260,17 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
             && let Ok(mut state) = state_ref.try_borrow_mut()
         {
             let res = state.on_create(window);
-            // 各ダイアログは on_create でコントロールを作り切るため、ここが全ダイアログ共通の
-            // 「子が揃った直後」になる。テーマの配布はこの 1 点で済ませる（#903）。
+            // Each dialog finishes creating its controls in on_create, so this is the common
+            // "right after the children are in place" for all dialogs. The distribution of the
+            // theme is done at this single point (#903).
             if res.0 != -1 {
                 drop(state);
                 dialog_theme::apply_to_dialog(window);
-                // `on_create` の入れ子のループの中で届いた `WM_CLOSE` の保留（#2335）。作成途中の
-                // 窓を `on_close` で壊させず、作成が済んでから通常の `WM_CLOSE` として届くよう
-                // 投函し直す（入れ子のループはもう終わっているので、再投函の空回りは起きない）。
+                // The pending `WM_CLOSE` that arrived inside a nested loop of `on_create` (#2335).
+                // So that `on_close` does not destroy a window that is still being created, it is
+                // posted again so that it arrives as a normal `WM_CLOSE` after creation is done
+                // (the nested loop has already ended, so the idle spin of re-posting does not
+                // occur).
                 if take_pending_close(window) {
                     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
                     let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -264,16 +281,19 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         return LRESULT(-1);
     }
 
-    // WM_CTLCOLOR*: ダークテーマでは暗色ブラシを返す（#903）。ライトテーマでもラベル等の
-    // 背景はダイアログ背景色（COLOR_WINDOW）へ統一する（既定処理は COLOR_BTNFACE で灰色の
-    // 帯になる）。明暗の分岐は `dialog_theme::on_ctl_color` が一手に持つ——ここに同じ分岐を
-    // 置くと、コンテナ用サブクラス側と 2 か所へ増えて片方だけ直す事故が起きる（#1263）。
+    // WM_CTLCOLOR*: in the dark theme a dark brush is returned (#903). In the light theme too, the
+    // background of labels and the like is unified to the dialog background color (COLOR_WINDOW)
+    // (the default processing uses COLOR_BTNFACE, which makes a gray band). The light/dark branch
+    // is held entirely by `dialog_theme::on_ctl_color` — putting the same branch here would
+    // multiply it into 2 places together with the container subclass side, and an accident of
+    // fixing only one of them would occur (#1263).
     if matches!(
         message,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
     ) {
-        // ダイアログ固有の文字色（#801）はテーマの一律配色より先に見る。ここを後ろに置くと
-        // ダークでは `on_ctl_color` が先に答えてしまい、強調が効くのがライトだけになる。
+        // The dialog-specific text color (#801) is looked at before the theme's uniform palette.
+        // If this were placed after, `on_ctl_color` would answer first in dark, and the emphasis
+        // would take effect only in light.
         if message == WM_CTLCOLORSTATIC
             && let Some(res) = handler_text_color::<T>(window, wparam, lparam)
         {
@@ -284,8 +304,9 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         }
     }
 
-    // WM_ERASEBKGND: ウィンドウクラスの hbrBackground は COLOR_WINDOW 固定なので、
-    // ダークテーマでは地を自前で塗る（#903）。ライトは従来どおりクラスのブラシに任せる。
+    // WM_ERASEBKGND: the window class's hbrBackground is fixed to COLOR_WINDOW, so in the dark
+    // theme the background is painted by ourselves (#903). Light leaves it to the class brush as
+    // before.
     if message == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
         let palette = dialog_theme::palette_for(window);
         if palette.is_dark {
@@ -302,20 +323,21 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         }
     }
 
-    // 焼き付けたテーマ（`apply_to_dialog`）をウィンドウと一緒に片付ける。
-    // 状態は `WM_DESTROY` で片付け済み（非モーダルなら解放済み）なので、ハンドラーへは渡さない。
+    // Clean up the burned-in theme (`apply_to_dialog`) together with the window.
+    // The state was already cleaned up at `WM_DESTROY` (freed if modeless), so it is not passed to
+    // the handler.
     if message == WM_NCDESTROY {
         dialog_theme::release(window);
-        // 壊れた窓の保留は判断する相手がいない。残すと、同じハンドル値を再利用した別の窓へ
-        // 持ち越される。
+        // A pending mark of a destroyed window has nobody to decide it. If left, it would carry
+        // over to another window that reuses the same handle value.
         take_pending_close(window);
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     }
 
-    // タイトルバーのアプリアイコンを移動先モニターの DPI の大きさへ付け直す（#2193）。
-    // 生成時（`register_and_create_window`）の 1 回だけだと、150% → 100% のモニターへ
-    // 移したダイアログは 24px を 16px に縮めたぼけた絵のまま残る。状態の借用に依らない
-    // ので、`on_dpi_changed` へ渡す前にここで済ませる。
+    // Re-apply the app icon of the title bar at the size for the DPI of the destination monitor
+    // (#2193). If it were done only once at creation (`register_and_create_window`), a dialog moved
+    // from a 150% monitor to a 100% one would stay a blurry picture of 24px shrunk to 16px. It does
+    // not depend on borrowing the state, so it is done here before passing to `on_dpi_changed`.
     if message == WM_DPICHANGED {
         let new_dpi = (wparam.0 & 0xFFFF) as u32;
         unsafe { crate::presentation::icon_helper::apply_app_icon(window, new_dpi) };
@@ -326,8 +348,8 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     if !state_ptr.is_null()
         && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
     {
-        // `on_message` より前に受ける。後ろに置くと、`on_message` が `Some` を返しただけで
-        // `on_destroy` と非モーダルの状態回収が飛ばされる（#2334）。
+        // Receive it before `on_message`. If placed after, merely having `on_message` return `Some`
+        // skips `on_destroy` and the reclaim of the modeless state (#2334).
         if message == WM_DESTROY {
             return finish_destroy(state, state_ptr, window);
         }
@@ -359,8 +381,9 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                             FillRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject,
                         };
                         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-                        // ボタン帯もテーマ配色に従う（#903）。ライトのパレットは従来と同じ
-                        // COLOR_BTNFACE / COLOR_BTNSHADOW なので、ライト時の見た目は変わらない。
+                        // The button row follows the theme palette too (#903). The light palette is
+                        // the same COLOR_BTNFACE / COLOR_BTNSHADOW as before, so the look in light
+                        // does not change.
                         let palette = dialog_theme::palette_for(window);
                         let mut ps = PAINTSTRUCT::default();
                         let hdc = unsafe { BeginPaint(window, &mut ps) };
@@ -369,7 +392,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                             let _ = GetClientRect(window, &mut client_rect);
                         }
 
-                        // ボタンエリアを塗りつぶす
+                        // Fill the button area
                         let button_rect = RECT {
                             left: client_rect.left,
                             top: area_top,
@@ -382,7 +405,7 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
                             let _ = DeleteObject(brush.into());
                         }
 
-                        // 区切り線を描画する
+                        // Draw the separator line
                         let pen = unsafe { CreatePen(PS_SOLID, 1, palette.separator) };
                         let old_pen = unsafe { SelectObject(hdc, pen.into()) };
                         unsafe {
@@ -405,12 +428,13 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
 
         drain_pending_close(&mut *state, window);
 
-        // 借用を持ったまま窓が壊された（`on_command` / `on_close` の中から
-        // `restore_parent_and_close` を呼ぶ、いつもの閉じ方）。同期で届いた `WM_DESTROY` は
-        // 上の `try_borrow_mut` に失敗して `DefWindowProcW` へ落ちているので、`on_destroy` も
-        // 非モーダルの状態回収もまだ誰もしていない。借用を持っているのはこのフレームだけなので、
-        // ここで肩代わりする。`WM_NCDESTROY` の処理中は `IsWindow` がまだ真なので、
-        // 通常の閉じ方で 2 度走ることはない（`destroying_from_outside_runs_on_destroy_once` が縛る）。
+        // The window was destroyed while holding the borrow (the usual way of closing: calling
+        // `restore_parent_and_close` from inside `on_command` / `on_close`). The synchronously
+        // delivered `WM_DESTROY` failed the `try_borrow_mut` above and fell to `DefWindowProcW`, so
+        // nobody has yet run `on_destroy` or the reclaim of the modeless state. Only this frame
+        // holds the borrow, so it takes over here. During the processing of `WM_NCDESTROY`
+        // `IsWindow` is still true, so it never runs twice in the usual way of closing
+        // (`destroying_from_outside_runs_on_destroy_once` pins this).
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
             finish_destroy(state, state_ptr, window);
             return res.unwrap_or(LRESULT(0));
@@ -419,9 +443,10 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
             return res;
         }
     } else if message == WM_CLOSE && !state_ptr.is_null() {
-        // 他のフレームが状態を借用中。`DefWindowProcW` の既定処理は `DestroyWindow` で、
-        // `on_close` の判断を迂回して窓を壊すので落とさない。借用しているフレームが戻る
-        // ときに `on_close` へ回す（#2335）。
+        // Another frame is borrowing the state. The default processing of `DefWindowProcW` is
+        // `DestroyWindow`, which bypasses the decision of `on_close` and destroys the window, so it
+        // is not dropped there. It is handed to `on_close` when the frame holding the borrow
+        // returns (#2335).
         set_pending_close(window);
         return LRESULT(0);
     }
@@ -440,7 +465,7 @@ mod tests {
     };
     use windows::core::w;
 
-    /// 届いた `WM_COMMAND` を (id, 通知コード) のまま記録するだけのハンドラー。
+    /// A handler that only records the `WM_COMMAND`s that arrive, as (id, notification code).
     #[derive(Default)]
     struct RecordingHandler {
         received: Vec<(i32, u32)>,
@@ -453,12 +478,13 @@ mod tests {
         }
     }
 
-    /// `dialog_wnd_proc` に載せた非表示ウィンドウへ `WM_COMMAND` を送り、`on_command` が
-    /// 受け取った (id, 通知コード) を返す。
+    /// Sends `WM_COMMAND` to a hidden window running on `dialog_wnd_proc` and returns the
+    /// (id, notification code) that `on_command` received.
     ///
-    /// 実物と同じ [`DialogHelper::register_and_create_window`] で建てる。テスト側で
-    /// `CreateWindowExW` を組み直すと、`WM_CREATE` での状態ポインタの受け渡しをテストが
-    /// 肩代わりしてしまい、共通経路が壊れていても緑になる（#1667 と同じ形）。
+    /// It is built with the same [`DialogHelper::register_and_create_window`] as the real thing. If
+    /// the test rebuilt `CreateWindowExW` itself, the test would take over the hand-over of the
+    /// state pointer at `WM_CREATE`, and it would stay green even if the common route were broken
+    /// (the same form as #1667).
     fn dispatch(commands: &[(i32, u32)]) -> Vec<(i32, u32)> {
         let state = Rc::new(RefCell::new(RecordingHandler::default()));
         let state_ptr = Rc::into_raw(state.clone());
@@ -475,7 +501,7 @@ mod tests {
             state_ptr: state_ptr as *mut _,
             dpi: 96,
         })
-        .expect("検証用ウィンドウを作れない");
+        .expect("cannot create the verification window");
 
         for (id, code) in commands {
             let wparam = WPARAM(((*code as usize) << 16) | (*id as u16 as usize));
@@ -487,23 +513,27 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(window);
         }
-        // `is_modal` の既定は true なので `WM_DESTROY` は `Rc` を解放しない。ここで戻す。
+        // The default of `is_modal` is true, so `WM_DESTROY` does not free the `Rc`. It is given
+        // back here.
         let state = unsafe { Rc::from_raw(state_ptr) };
         let received = state.borrow().received.clone();
         drop(state);
         received
     }
 
-    /// **`on_create` が `-1` を返した非モーダルの窓では、`WM_DESTROY` 経路が状態を回収する。**
+    /// **In a modeless window whose `on_create` returned `-1`, the `WM_DESTROY` route reclaims the
+    /// state.**
     ///
-    /// Win32 は `WM_CREATE` の `-1` を受けると**窓を破棄してから** `CreateWindowExW` を失敗と
-    /// して返す。その破棄で `WM_DESTROY` が走り、[`dialog_wnd_proc`] の非モーダル分岐が
-    /// `Rc::from_raw` する——つまり**作成の失敗を見た呼び出し側は、もう所有権を持っていない**。
-    /// ここを知らずに呼び出し側が「失敗したのだから自分が戻す」と書くと二重解放になる
-    /// （PR#2035 のレビュー指摘。`job_list_dialog::open` が実際にそう書いていた）。
+    /// When Win32 receives `-1` from `WM_CREATE`, it **destroys the window first** and then returns
+    /// failure from `CreateWindowExW`. That destruction runs `WM_DESTROY`, and the modeless branch
+    /// of [`dialog_wnd_proc`] does `Rc::from_raw` — that is, **a caller that sees the creation
+    /// failure no longer owns it**. If the caller, not knowing this, writes "it failed, so I give
+    /// it back", that is a double free (pointed out in the PR#2035 review; `job_list_dialog::open`
+    /// actually wrote exactly that).
     ///
-    /// 観測は `Weak` で行う。強参照が 0 になっても `Weak` は割り当てを生かしたままなので、
-    /// **解放後に数を読んでも安全**——生ポインタを覗いて確かめることはできない。
+    /// The observation is done with a `Weak`. Even when the strong count reaches 0, a `Weak` keeps
+    /// the allocation alive, so **reading the count after the free is safe** — peeking through a
+    /// raw pointer to check is not possible.
     #[test]
     fn a_failed_on_create_reclaims_the_state_of_a_modeless_dialog() {
         struct FailingHandler;
@@ -535,23 +565,25 @@ mod tests {
 
         assert!(
             result.is_err(),
-            "`on_create` が -1 を返したのに `CreateWindowExW` が成功している。\
-             この前提が崩れると、下の回収の話もろとも変わる"
+            "`CreateWindowExW` succeeded although `on_create` returned -1. \
+             If this premise breaks, the reclaim story below changes along with it"
         );
         assert_eq!(
             ownership.strong_count(),
             0,
-            "非モーダルの `WM_DESTROY` 経路が状態を回収していない。\
-             呼び出し側が「作成に失敗＝所有権は自分にある」と考えて `Rc::from_raw` すると\
-             二重解放になる"
+            "the modeless `WM_DESTROY` route did not reclaim the state. \
+             If the caller thinks \"creation failed = I own it\" and does `Rc::from_raw`, \
+             it is a double free"
         );
-        // 回収済みなので、ここでは戻さない（戻すと二重解放）。
+        // It was already reclaimed, so it is not given back here (giving it back is a double free).
     }
 
-    /// **モーダルでは逆**——`WM_DESTROY` は回収せず、呼び出し側が持ち続ける。
+    /// **For modal it is the reverse** — `WM_DESTROY` does not reclaim, and the caller keeps
+    /// holding it.
     ///
-    /// 同じ失敗でも所有権の行方が真逆なので、非モーダル側の検査だけだと
-    /// 「どちらでも回収される」という誤った読みが通ってしまう。対で置く。
+    /// The same failure sends the ownership in the opposite direction, so a check on the modeless
+    /// side alone would let the wrong reading "it is reclaimed either way" pass. They are placed
+    /// as a pair.
     #[test]
     fn a_failed_on_create_leaves_the_state_to_the_caller_when_modal() {
         struct FailingModalHandler;
@@ -582,19 +614,19 @@ mod tests {
         assert_eq!(
             ownership.strong_count(),
             1,
-            "モーダルなのに `WM_DESTROY` が状態を回収している。\
-             呼び出し側が持ち続ける前提（`is_modal` の doc）が崩れる"
+            "`WM_DESTROY` reclaimed the state although it is modal. \
+             The premise that the caller keeps holding it (the doc of `is_modal`) breaks"
         );
-        // モーダルの規約どおり、呼び出し側であるここが戻す。
-        // SAFETY: 強参照が残っている＝この生ポインタの持ち分は誰にも回収されていない。
+        // As the modal convention says, this place, being the caller, gives it back.
+        // SAFETY: A strong reference remains = nobody has reclaimed the share of this raw pointer.
         unsafe {
             let _ = Rc::from_raw(state_ptr);
         }
         assert_eq!(ownership.strong_count(), 0);
     }
 
-    /// `wParam` を id と通知コードへ割れること。id は `u16` の全域を使うので、0x8000 以上でも
-    /// 上位ビットが通知コード側へ漏れない。
+    /// `wParam` splits into the id and the notification code. The id uses the whole range of
+    /// `u16`, so even at 0x8000 and above the high bit does not leak to the notification code side.
     #[test]
     fn command_parts_splits_id_and_notification_code() {
         assert_eq!(command_parts(WPARAM(0x0001_0065)), (0x65, 1));
@@ -602,12 +634,14 @@ mod tests {
         assert_eq!(command_parts(WPARAM(0xFFFF_8001)), (0x8001, 0xFFFF));
     }
 
-    /// **通知コードが `on_command` まで落ちずに届くこと（#1946）。**
+    /// **The notification code reaches `on_command` without being dropped (#1946).**
     ///
-    /// ここが落ちると、id だけで分岐している一覧の腕が `LBN_SETFOCUS` / `LBN_KILLFOCUS` /
-    /// `LBN_DBLCLK` でも走り、一覧からフォーカスが出入りしただけで編集中の値が選択行の値へ
-    /// 戻る。**焦点は通知を見分けられるかどうか**なので、「選択変更以外が届かない」ではなく
-    /// 「届いた通知が区別できる」ことを測る（絞るのは各ダイアログの腕の側の責務）。
+    /// If this fails, an arm for a list that branches on the id alone also runs for `LBN_SETFOCUS`
+    /// / `LBN_KILLFOCUS` / `LBN_DBLCLK`, and merely having the focus enter or leave the list
+    /// reverts the value being edited to the value of the selected row. **The point is whether the
+    /// notifications can be told apart**, so what is measured is not "nothing other than a
+    /// selection change arrives" but "the notifications that arrive can be distinguished"
+    /// (narrowing is the responsibility of each dialog's arm).
     #[test]
     fn on_command_receives_listbox_notification_code() {
         const ID_LISTBOX: i32 = 101;
@@ -623,12 +657,12 @@ mod tests {
         assert_eq!(
             received,
             sent.to_vec(),
-            "LISTBOX の通知コードが on_command へ届いていない（id だけで分岐すると、フォーカスの出入りでも選択変更と同じ腕が走る）"
+            "the LISTBOX notification code did not reach on_command (branching on the id alone runs the same arm for focus changes as for selection changes)"
         );
     }
 
-    /// ボタンとメニューの従来経路が変わらないこと。`BN_CLICKED` もメニューも通知コードは 0 で、
-    /// id だけを見る腕はそのまま動き続ける。
+    /// The previous route for buttons and menus does not change. Both `BN_CLICKED` and menus have
+    /// notification code 0, and an arm that looks at the id alone keeps working as it is.
     #[test]
     fn on_command_keeps_button_and_menu_dispatch() {
         const ID_OK: i32 = 1;
@@ -640,16 +674,18 @@ mod tests {
         assert_eq!(received, sent.to_vec());
     }
 
-    /// `on_command` の中から閉じ（×は既定の `on_close`）、`on_destroy` の回数を数えるハンドラー。
+    /// A handler that closes from inside `on_command` (the × goes to the default `on_close`) and
+    /// counts the calls of `on_destroy`.
     ///
-    /// ダイアログの大半はこの形で閉じ、`on_destroy` にフォント・アイコン・タイマーの後始末を
-    /// 持つ。
+    /// Most dialogs close in this form and hold the cleanup of fonts, icons and timers in
+    /// `on_destroy`.
     struct ClosingHandler {
         destroyed: Rc<std::cell::Cell<u32>>,
         modal: bool,
-        /// `on_message` で `WM_DESTROY` / `WM_NCDESTROY` に `Some` を返す（#2334）。
+        /// Returns `Some` for `WM_DESTROY` / `WM_NCDESTROY` in `on_message` (#2334).
         swallow_destroy: bool,
-        /// `on_message` が `WM_DESTROY` / `WM_NCDESTROY` を受けた回数（届かないのが契約）。
+        /// How many times `on_message` received `WM_DESTROY` / `WM_NCDESTROY` (not arriving is the
+        /// contract).
         destroy_messages_seen: Rc<std::cell::Cell<u32>>,
     }
 
@@ -682,18 +718,20 @@ mod tests {
         }
     }
 
-    /// 検証用の窓を実物と同じ経路で建て、閉じ方 `close` を当ててから
-    /// (`on_destroy` の回数, 閉じた後に窓が生きているか, 状態の強参照の数) を返す。
+    /// Builds a window for verification by the same route as the real thing, applies the way of
+    /// closing `close`, and returns (the number of `on_destroy` calls, whether the window is alive
+    /// after closing, the strong count of the state).
     ///
-    /// モーダルなら呼び出し側の持ち分をここで戻す（戻した後の強参照は 0 になるのが正しいので、
-    /// 返す数は戻す**前**に読む）。非モーダルは窓の側が回収しているはずなので戻さない。
+    /// For modal, the caller's share is given back here (the strong count after giving back is
+    /// correctly 0, so the number to return is read **before** giving back). For modeless the
+    /// window side should have reclaimed it, so nothing is given back.
     fn close_with(modal: bool, close: impl FnOnce(HWND)) -> (u32, bool, usize) {
         let (destroyed, alive, strong, _) = close_handler_with(modal, false, close);
         (destroyed, alive, strong)
     }
 
-    /// [`close_with`] に、`on_message` が破棄のメッセージを横取りするかを足したもの。
-    /// 4 つ目の値は `on_message` が `WM_DESTROY` / `WM_NCDESTROY` を受けた回数。
+    /// [`close_with`] plus whether `on_message` intercepts the destruction messages.
+    /// The fourth value is how many times `on_message` received `WM_DESTROY` / `WM_NCDESTROY`.
     fn close_handler_with(
         modal: bool,
         swallow_destroy: bool,
@@ -723,16 +761,17 @@ mod tests {
             state_ptr: state_ptr as *mut _,
             dpi: 96,
         })
-        .expect("検証用ウィンドウを作れない");
+        .expect("cannot create the verification window");
 
         close(window);
 
         let alive = unsafe { IsWindow(Some(window)) }.as_bool();
         let strong = ownership.strong_count();
         if modal {
-            // SAFETY: モーダルの規約どおり、呼び出し側であるここの持ち分が残っている
-            // （窓が回収していたら `strong == 0` で各テストの表明が落ちる。ここで条件を付けて
-            // 戻しを飛ばすと、その退行を覆い隠す）。
+            // SAFETY: As the modal convention says, the share of this place, being the caller,
+            // remains (if the window had reclaimed it, the assertions of each test would fail with
+            // `strong == 0`. Adding a condition here to skip the give-back would hide that
+            // regression).
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -746,27 +785,28 @@ mod tests {
         }
     }
 
-    /// **`on_command` の中から閉じても `on_destroy` が 1 回走ること。**
+    /// **Even when closed from inside `on_command`, `on_destroy` runs exactly once.**
     ///
-    /// `restore_parent_and_close` の `DestroyWindow` が同期で送る `WM_DESTROY` は、`on_command`
-    /// を呼んでいるフレームが状態を借用中なので `try_borrow_mut` に失敗して `DefWindowProcW`
-    /// へ落ちる。以前はそこで終わりで、OK / Enter / Esc で閉じるたびに `on_destroy` の後始末
-    /// （DPI 変更で作り直したフォント、上書き確認のアイコン、ジョブ一覧のタイマー）が漏れていた。
+    /// The `WM_DESTROY` that `DestroyWindow` of `restore_parent_and_close` sends synchronously
+    /// fails `try_borrow_mut`, because the frame calling `on_command` is borrowing the state, and
+    /// falls to `DefWindowProcW`. It used to end there, and every time a dialog was closed with OK
+    /// / Enter / Esc the cleanup of `on_destroy` (the font rebuilt on a DPI change, the icon of the
+    /// overwrite confirmation, the timer of the job list) leaked.
     #[test]
     fn closing_from_on_command_runs_on_destroy_once() {
         let (destroyed, alive, strong) = close_with(true, send_ok);
-        assert!(!alive, "前提: on_command の中で窓が壊れている");
+        assert!(!alive, "premise: the window is destroyed inside on_command");
         assert_eq!(
             strong, 1,
-            "モーダルの持ち分を窓が回収した（show() の Rc::from_raw が二重解放になる）"
+            "the window reclaimed the modal's share (the Rc::from_raw of show() becomes a double free)"
         );
         assert_eq!(
             destroyed, 1,
-            "on_command の中から閉じたのに on_destroy が 1 回走っていない（0 なら後始末が漏れる、2 なら二重解放）"
+            "closed from inside on_command but on_destroy did not run exactly once (0 leaks the cleanup, 2 is a double free)"
         );
     }
 
-    /// 既定の `on_close`（× / Alt+F4）も同じ形で閉じる。
+    /// The default `on_close` (× / Alt+F4) closes in the same form.
     #[test]
     fn closing_from_default_on_close_runs_on_destroy_once() {
         use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
@@ -776,25 +816,27 @@ mod tests {
         assert!(!alive);
         assert_eq!(
             destroyed, 1,
-            "既定の on_close で閉じたのに on_destroy が 1 回走っていない"
+            "closed with the default on_close but on_destroy did not run exactly once"
         );
-        assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
+        assert_eq!(strong, 1, "the window reclaimed the modal's share");
     }
 
-    /// 借用の外から壊す従来の経路は `WM_DESTROY` の受け口が受ける。肩代わりの経路と重ならず、
-    /// 1 回のままであること。
+    /// The previous route that destroys from outside the borrow is received by the `WM_DESTROY`
+    /// entry. It must not overlap with the take-over route and must stay at one.
     #[test]
     fn destroying_from_outside_runs_on_destroy_once() {
         let (destroyed, alive, strong) = close_with(true, destroy_from_outside);
         assert!(!alive);
         assert_eq!(destroyed, 1);
-        assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
+        assert_eq!(strong, 1, "the window reclaimed the modal's share");
     }
 
-    /// **非モーダルを `on_command` の中から閉じると、窓の持ち分が回収されること。**
+    /// **When a modeless dialog is closed from inside `on_command`, the window's share is
+    /// reclaimed.**
     ///
-    /// 回収は `WM_DESTROY` の受け口の仕事なので、`on_destroy` と一緒に取りこぼしていた——
-    /// ジョブ一覧を閉じるボタンで閉じるたびに状態がまるごと漏れていた。
+    /// The reclaim is the job of the `WM_DESTROY` entry, so it was missed together with
+    /// `on_destroy` — every time the job list was closed with the close button, the whole state
+    /// leaked.
     #[test]
     fn closing_a_modeless_dialog_from_on_command_reclaims_its_state() {
         let (destroyed, alive, strong) = close_with(false, send_ok);
@@ -802,7 +844,7 @@ mod tests {
         assert_eq!(destroyed, 1);
         assert_eq!(
             strong, 0,
-            "非モーダルの窓が自分の持ち分を手放していない（窓はもう無いので、誰も回収できない）"
+            "the modeless window did not give up its own share (the window is gone, so nobody can reclaim it)"
         );
     }
 
@@ -812,22 +854,23 @@ mod tests {
         }
     }
 
-    /// **`on_message` が `WM_DESTROY` に `Some` を返しても、`on_destroy` が 1 回走ること。**
+    /// **Even when `on_message` returns `Some` for `WM_DESTROY`, `on_destroy` runs exactly once.**
     ///
-    /// 以前は `on_message` を先に呼び、`Some` ならそこで戻っていたので、`WM_DESTROY` の後始末
-    /// （`finish_destroy`）へ届かなかった（#2334）。
+    /// It used to call `on_message` first and return there on `Some`, so it never reached the
+    /// cleanup of `WM_DESTROY` (`finish_destroy`) (#2334).
     #[test]
     fn swallowing_wm_destroy_in_on_message_still_runs_on_destroy() {
         let (destroyed, alive, strong, _) = close_handler_with(true, true, destroy_from_outside);
         assert!(!alive);
         assert_eq!(
             destroyed, 1,
-            "on_message が WM_DESTROY を横取りすると on_destroy が走らない"
+            "if on_message intercepts WM_DESTROY, on_destroy does not run"
         );
-        assert_eq!(strong, 1, "モーダルの持ち分を窓が回収した");
+        assert_eq!(strong, 1, "the window reclaimed the modal's share");
     }
 
-    /// 非モーダルでは、同じ横取りで窓の持ち分の回収まで飛ばされていた（状態がまるごと漏れる）。
+    /// For modeless, the same interception also skipped the reclaim of the window's share (the
+    /// whole state leaks).
     #[test]
     fn swallowing_wm_destroy_in_on_message_still_reclaims_a_modeless_dialog() {
         let (destroyed, alive, strong, _) = close_handler_with(false, true, destroy_from_outside);
@@ -835,50 +878,52 @@ mod tests {
         assert_eq!(destroyed, 1);
         assert_eq!(
             strong, 0,
-            "on_message が WM_DESTROY を横取りすると非モーダルの窓が持ち分を手放さない"
+            "if on_message intercepts WM_DESTROY, the modeless window does not give up its share"
         );
     }
 
-    /// **`on_message` へは `WM_DESTROY` も `WM_NCDESTROY` も届かないこと**（doc の契約）。
+    /// **Neither `WM_DESTROY` nor `WM_NCDESTROY` reaches `on_message`** (the contract of the doc).
     ///
-    /// 状態が `WM_NCDESTROY` まで生きているのはモーダルだけ（非モーダルは `WM_DESTROY` で
-    /// `GWLP_USERDATA` を 0 にする）なので、モーダルで測る。`WM_NCDESTROY` が渡ると、
-    /// `Some` を返しただけで既定処理（`DefWindowProcW`）が飛ばされる。
+    /// Only a modal keeps the state alive until `WM_NCDESTROY` (a modeless one sets
+    /// `GWLP_USERDATA` to 0 at `WM_DESTROY`), so this is measured with a modal. If `WM_NCDESTROY`
+    /// were passed, merely returning `Some` would skip the default processing (`DefWindowProcW`).
     #[test]
     fn on_message_receives_neither_destroy_message() {
         let (destroyed, _, _, seen) = close_handler_with(true, true, destroy_from_outside);
         assert_eq!(destroyed, 1);
         assert_eq!(
             seen, 0,
-            "on_message へ WM_DESTROY / WM_NCDESTROY が渡っている"
+            "WM_DESTROY / WM_NCDESTROY were passed to on_message"
         );
     }
 
-    /// 状態を借用中のハンドラーの中で自分へ `WM_CLOSE` を受け、`on_close` の回数を数える
-    /// ハンドラー（#2335）。入れ子のループの中で `WM_CLOSE` が届く形を、同期の送信で作る。
+    /// A handler that receives `WM_CLOSE` to itself inside a handler that is borrowing the state
+    /// and counts the calls of `on_close` (#2335). The form in which `WM_CLOSE` arrives inside a
+    /// nested loop is made with a synchronous send.
     struct CloseWhileBorrowedHandler {
         opts: CloseWhileBorrowedOpts,
         close_calls: Rc<std::cell::Cell<u32>>,
-        /// `on_message` が `WM_CLOSE` を受けた回数。
+        /// How many times `on_message` received `WM_CLOSE`.
         close_messages_seen: Rc<std::cell::Cell<u32>>,
         destroyed: Rc<std::cell::Cell<u32>>,
-        /// `on_command` の中で `WM_CLOSE` を受けた直後に、窓がまだ生きていたか。
+        /// Whether the window was still alive right after receiving `WM_CLOSE` inside `on_command`.
         alive_after_close: Rc<std::cell::Cell<bool>>,
     }
 
     #[derive(Clone, Copy, Default)]
     struct CloseWhileBorrowedOpts {
-        /// `on_close` で窓を壊さない（進捗ダイアログの × と同じ判断、#2037）。
+        /// `on_close` does not destroy the window (the same decision as the × of the progress
+        /// dialog, #2037).
         keep_open_on_close: bool,
-        /// `WM_CLOSE` を受けた後、`on_command` 自身が窓を閉じる。
+        /// After receiving `WM_CLOSE`, `on_command` itself closes the window.
         close_in_command: bool,
-        /// `on_command` の中で送る `WM_CLOSE` の通数（0 は 1 通として扱う）。
+        /// How many `WM_CLOSE`s are sent inside `on_command` (0 is treated as 1).
         sends_in_command: u32,
-        /// 1 回目の `on_close` の中で、もう 1 通 `WM_CLOSE` を受ける。
+        /// Receives one more `WM_CLOSE` inside the first `on_close`.
         resend_in_first_on_close: bool,
-        /// `on_message` が `WM_CLOSE` に `Some` を返して横取りする。
+        /// `on_message` intercepts `WM_CLOSE` by returning `Some`.
         intercept_in_on_message: bool,
-        /// `on_command` でなく `on_create` の中で `WM_CLOSE` を受ける。
+        /// Receives `WM_CLOSE` inside `on_create` rather than `on_command`.
         send_in_create: bool,
     }
 
@@ -901,8 +946,9 @@ mod tests {
             for _ in 0..self.opts.sends_in_command.max(1) {
                 send_close(window);
             }
-            // 修正前はここで窓が壊れており、戻ったハンドラーは存在しない窓に対して続きを
-            // 処理していた。表明はテスト本体で行う（窓プロシージャ越しの panic は abort になる）。
+            // Before the fix the window was destroyed here, and the handler that returned went on
+            // processing against a window that does not exist. The assertion is done in the test
+            // body (a panic across the window procedure becomes an abort).
             self.alive_after_close
                 .set(unsafe { IsWindow(Some(window)) }.as_bool());
             if self.opts.close_in_command {
@@ -941,22 +987,22 @@ mod tests {
         }
     }
 
-    /// [`close_while_borrowed`] の観測値。
+    /// The observed values of [`close_while_borrowed`].
     struct CloseWhileBorrowed {
         close_calls: u32,
         close_messages_seen: u32,
         destroyed: u32,
-        /// `on_command` の中で `WM_CLOSE` を受けた直後に窓が生きていたか。
+        /// Whether the window was alive right after receiving `WM_CLOSE` inside `on_command`.
         alive_during_command: bool,
-        /// 駆動が済んだ後に窓が生きているか。
+        /// Whether the window is alive after the driving is done.
         alive: bool,
-        /// 保留の印が残っているか。
+        /// Whether the pending mark remains.
         pending: bool,
     }
 
-    /// 検証用の窓を建てて駆動し、観測値を返す。`send_in_create` なら作成後にこのスレッドの
-    /// キューを汲み尽くし、そうでなければ `on_command` を 1 回送る。窓が生きていれば最後に
-    /// 外から壊す。
+    /// Builds and drives a window for verification and returns the observed values. With
+    /// `send_in_create` it drains this thread's queue after creation, otherwise it sends
+    /// `on_command` once. If the window is alive, it is destroyed from outside at the end.
     fn close_while_borrowed(opts: CloseWhileBorrowedOpts) -> CloseWhileBorrowed {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW,
@@ -986,10 +1032,10 @@ mod tests {
             state_ptr: state_ptr as *mut _,
             dpi: 96,
         })
-        .expect("検証用ウィンドウを作れない");
+        .expect("cannot create the verification window");
 
         if opts.send_in_create {
-            // 作成が済んだ時点では、保留の分はまだ `on_close` へ回っていないこと。
+            // At the point creation is done, the pending one must not yet have gone to `on_close`.
             alive_after_close.set(close_calls.get() == 0);
             let mut msg = MSG::default();
             while unsafe { PeekMessageW(&mut msg, Some(window), 0, 0, PM_REMOVE) }.as_bool() {
@@ -1001,7 +1047,7 @@ mod tests {
 
         let alive = unsafe { IsWindow(Some(window)) }.as_bool();
         let pending = PENDING_CLOSE.with(|p| p.borrow().contains(&(window.0 as isize)));
-        // 片付けの `destroy_from_outside` も `on_destroy` を数えるので、その前に読む。
+        // The cleanup `destroy_from_outside` also counts `on_destroy`, so read before it.
         let observed = CloseWhileBorrowed {
             close_calls: close_calls.get(),
             close_messages_seen: close_messages_seen.get(),
@@ -1013,17 +1059,20 @@ mod tests {
         if alive {
             destroy_from_outside(window);
         }
-        // SAFETY: 既定の `is_modal` は true なので、呼び出し側であるここの持ち分が残っている。
+        // SAFETY: The default `is_modal` is true, so the share of this place, being the caller,
+        // remains.
         unsafe {
             let _ = Rc::from_raw(state_ptr);
         }
         observed
     }
 
-    /// **借用中に届いた `WM_CLOSE` は、窓を壊さず `on_close` に判断させること（#2335）。**
+    /// **A `WM_CLOSE` that arrives during a borrow lets `on_close` decide without destroying the
+    /// window (#2335).**
     ///
-    /// 以前は借用に失敗して `DefWindowProcW` へ落ち、既定処理の `DestroyWindow` で窓が
-    /// 壊れていた——`on_close` で「× では壊さない」と決めたダイアログでも。
+    /// It used to fail the borrow and fall to `DefWindowProcW`, and the window was destroyed by the
+    /// `DestroyWindow` of the default processing — even for a dialog whose `on_close` decided "the
+    /// × does not destroy it".
     #[test]
     fn close_while_borrowed_defers_to_on_close() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts {
@@ -1032,39 +1081,47 @@ mod tests {
         });
         assert!(
             r.alive_during_command,
-            "借用中に届いた WM_CLOSE で、on_command の最中に窓が壊れた"
+            "the window was destroyed during on_command by a WM_CLOSE that arrived during the borrow"
         );
         assert!(
             r.alive,
-            "on_close は窓を壊さないと決めたのに、借用中の WM_CLOSE で窓が壊れた"
+            "on_close decided not to destroy the window, but a WM_CLOSE during the borrow destroyed it"
         );
         assert_eq!(
             r.close_calls, 1,
-            "借用中に届いた WM_CLOSE が、借用が解けた後に on_close へ回っていない"
+            "the WM_CLOSE that arrived during the borrow was not handed to on_close after the borrow was released"
         );
         assert_eq!(r.destroyed, 0);
-        assert!(!r.pending, "on_close へ回した後も保留が残っている");
+        assert!(
+            !r.pending,
+            "the pending mark remains even after handing to on_close"
+        );
     }
 
-    /// 既定どおり窓を閉じる `on_close` なら、借用が解けた時点で閉じ、後始末は 1 回だけ走る。
+    /// With an `on_close` that closes the window by default, it closes the moment the borrow is
+    /// released, and the cleanup runs exactly once.
     #[test]
     fn close_while_borrowed_with_closing_on_close_destroys_once() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts::default());
         assert!(
             r.alive_during_command,
-            "借用中に届いた WM_CLOSE で、on_command の最中に窓が壊れた"
+            "the window was destroyed during on_command by a WM_CLOSE that arrived during the borrow"
         );
-        assert!(!r.alive, "on_close が閉じると決めたのに窓が残っている");
+        assert!(
+            !r.alive,
+            "on_close decided to close, but the window remains"
+        );
         assert_eq!(r.close_calls, 1);
         assert_eq!(
             r.destroyed, 1,
-            "保留の on_close で閉じたのに on_destroy が 1 回走っていない"
+            "closed by the pending on_close but on_destroy did not run exactly once"
         );
         assert!(!r.pending);
     }
 
-    /// 借用しているハンドラー自身が窓を閉じたなら、保留は捨てる。壊れた窓へ `on_close` を
-    /// 呼ばず、同じハンドル値を再利用した別の窓へ保留を持ち越さない。
+    /// If the borrowing handler itself closed the window, the pending mark is discarded.
+    /// `on_close` is not called on a destroyed window, and the pending mark is not carried over
+    /// to another window that reuses the same handle value.
     #[test]
     fn pending_close_is_dropped_when_the_borrowing_handler_destroys_the_window() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts {
@@ -1073,16 +1130,23 @@ mod tests {
             ..Default::default()
         });
         assert!(r.alive_during_command);
-        assert!(!r.alive, "前提: on_command の中で窓が壊れている");
-        assert_eq!(r.close_calls, 0, "壊れた窓に対して保留の on_close を呼んだ");
+        assert!(
+            !r.alive,
+            "premise: the window is destroyed inside on_command"
+        );
+        assert_eq!(
+            r.close_calls, 0,
+            "the pending on_close was called on a destroyed window"
+        );
         assert_eq!(r.destroyed, 1);
         assert!(
             !r.pending,
-            "壊れた窓の保留が残っている（ハンドル値の再利用で持ち越される）"
+            "the pending mark of a destroyed window remains (it is carried over by handle reuse)"
         );
     }
 
-    /// 1 回の借用の間に何通届いても `on_close` はまとめて 1 回（`on_close` の doc の約束）。
+    /// However many arrive during one borrow, `on_close` is combined into one call (the promise of
+    /// the doc of `on_close`).
     #[test]
     fn several_closes_during_one_borrow_reach_on_close_once() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts {
@@ -1093,12 +1157,13 @@ mod tests {
         assert!(r.alive);
         assert_eq!(
             r.close_calls, 1,
-            "1 回の借用の間に届いた WM_CLOSE が 1 回にまとまっていない"
+            "the WM_CLOSEs that arrived during one borrow were not combined into one"
         );
         assert!(!r.pending);
     }
 
-    /// 保留の `on_close` の中で改めて届いた分は、もう 1 回回す（取りこぼさない）。
+    /// One that arrives anew inside the pending `on_close` is handled one more time (it is not
+    /// missed).
     #[test]
     fn a_close_arriving_during_the_deferred_on_close_is_handled_too() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts {
@@ -1109,18 +1174,20 @@ mod tests {
         assert!(r.alive);
         assert_eq!(
             r.close_calls, 2,
-            "保留の on_close の最中に届いた WM_CLOSE が取りこぼされた"
+            "the WM_CLOSE that arrived during the pending on_close was missed"
         );
         assert!(
             !r.pending,
-            "保留の on_close の最中に届いた分の保留が残っている"
+            "the pending mark for the one that arrived during the pending on_close remains"
         );
     }
 
-    /// **`on_message` が `WM_CLOSE` を横取りするダイアログでは、保留の分もそちらが受けること。**
+    /// **In a dialog where `on_message` intercepts `WM_CLOSE`, the pending ones are received there
+    /// too.**
     ///
-    /// 保留の経路で `on_close` だけを呼ぶと、通常の `WM_CLOSE` では効く `on_message` の判断が
-    /// 借用中に届いた分だけで迂回される（#2335 と同じ形の迂回）。
+    /// If only `on_close` were called on the pending route, the decision of `on_message`, which
+    /// works for a normal `WM_CLOSE`, would be bypassed only for the ones that arrived during a
+    /// borrow (a bypass of the same form as #2335).
     #[test]
     fn a_deferred_close_goes_through_on_message_first() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts {
@@ -1129,19 +1196,20 @@ mod tests {
         });
         assert_eq!(
             r.close_messages_seen, 1,
-            "保留の WM_CLOSE が on_message を通っていない"
+            "the pending WM_CLOSE did not go through on_message"
         );
         assert_eq!(
             r.close_calls, 0,
-            "on_message が横取りした WM_CLOSE が、保留の経路でだけ on_close へ回った"
+            "the WM_CLOSE that on_message intercepted was handed to on_close only on the pending route"
         );
         assert!(r.alive);
         assert!(!r.pending);
     }
 
-    /// `on_create` の中で届いた `WM_CLOSE` は、作成途中の窓では `on_close` へ回さず、作成が
-    /// 済んでから通常の `WM_CLOSE` として 1 回届くこと（次に借用できた無関係のメッセージの
-    /// ついでに回ると、`on_close` が予期しない時点で走る）。
+    /// A `WM_CLOSE` that arrives inside `on_create` is not handed to `on_close` for a window that
+    /// is still being created, but arrives once as a normal `WM_CLOSE` after creation is done (if
+    /// it were handed over along with the next unrelated message that could borrow, `on_close`
+    /// would run at an unexpected time).
     #[test]
     fn a_close_during_on_create_is_handled_after_creation() {
         let r = close_while_borrowed(CloseWhileBorrowedOpts {
@@ -1151,16 +1219,16 @@ mod tests {
         });
         assert!(
             r.alive_during_command,
-            "作成の途中（on_create の借用中）で on_close が呼ばれた"
+            "on_close was called in the middle of creation (during the on_create borrow)"
         );
         assert_eq!(
             r.close_calls, 1,
-            "on_create の中で届いた WM_CLOSE が、作成後に on_close へ届いていない"
+            "the WM_CLOSE that arrived inside on_create did not reach on_close after creation"
         );
         assert!(r.alive);
         assert!(
             !r.pending,
-            "on_create の中で届いた WM_CLOSE の保留が残っている"
+            "the pending mark of the WM_CLOSE that arrived inside on_create remains"
         );
     }
 }
