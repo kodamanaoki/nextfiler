@@ -13720,8 +13720,8 @@ mod tests {
     }
 
     /// #2496: If the Undo of a move (the return transfer) partially fails, only the items that
-    /// were reverted (items 0 and 2) go to the Redo, and the item that could not be reverted (item
-    /// 1) stays in the Undo. Putting the whole record back into the Undo would make the
+    /// were reverted (items 0 and 2) go to the Redo, and the item that could not be reverted
+    /// (item 1) stays in the Undo. Putting the whole record back into the Undo would make the
     /// pre-submission check of the next `Z` fail on the destinations already reverted and the
     /// whole record would be discarded, so the rest could never be reverted and the reverted ones
     /// could not be redone either.
