@@ -1,4 +1,4 @@
-//! The dialog for adding one key assignment (#1409).
+//! The dialog for adding one key binding (#1409).
 //!
 //! It is opened from the "Key bindings" panel of the settings dialog ([`panel_keybindings`]). It
 //! has the user pick fields that take the pressed key as is (the first stroke and the second
