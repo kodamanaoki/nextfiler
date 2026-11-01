@@ -12,9 +12,10 @@ pub struct StatusBar {
 
 impl StatusBar {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
-        // CCS_NORESIZE: これが無いとステータスバーは自身の WM_SIZE でフォント高さ由来の
-        // 固有高さへ自己再配置し、レイアウトが指定した scale(STATUS_BAR_HEIGHT) を無視する。
-        // その差分がリスト/ツリー下端との隙間になる (#817)。
+        // CCS_NORESIZE: without it the status bar repositions itself on its own WM_SIZE to its
+        // intrinsic height derived from the font height, and ignores the
+        // scale(STATUS_BAR_HEIGHT) the layout specified. The difference becomes a gap against
+        // the bottom edge of the list/tree (#817).
         let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CCS_NORESIZE as u32);
         let handle = unsafe {
             CreateWindowExW(

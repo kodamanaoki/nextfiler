@@ -1,18 +1,20 @@
-//! 日時入力欄の値・書式・編集操作の純ロジック（#996）。
+//! The pure logic of the date-time input field's value, format and editing operations (#996).
 //!
-//! Win32 の描画・入力配線を一切含まないため、フィールド送り・増減・数字入力・
-//! うるう年のクランプを単体テストで固定できる。`SYSTEMTIME` は API 呼び出しを伴わない
-//! ただのフィールド束なので、境界の変換もここに置く。
+//! It contains no Win32 drawing or input wiring at all, so moving between fields,
+//! incrementing and decrementing, digit entry and leap-year clamping can be pinned down by unit
+//! tests. `SYSTEMTIME` is just a bundle of fields that involves no API call, so the conversion
+//! at the boundary is placed here as well.
 
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 
-/// 扱える最小の年。`SYSTEMTIME` → `FILETIME` 変換の下限に合わせる。
+/// The smallest year that can be handled. Matches the lower bound of the `SYSTEMTIME` →
+/// `FILETIME` conversion.
 const MIN_YEAR: u16 = 1601;
-/// 扱える最大の年。`SYSTEMTIME` の上限。
+/// The largest year that can be handled. The upper bound of `SYSTEMTIME`.
 const MAX_YEAR: u16 = 9999;
 
-/// 編集できるフィールド。
+/// The editable fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Year,
@@ -24,12 +26,13 @@ pub enum Field {
 }
 
 impl Field {
-    /// 表示桁数。数字入力で次のフィールドへ送るまでの桁数でもある。
+    /// The number of display digits. It is also the number of digits typed before moving on to
+    /// the next field.
     pub fn width(self) -> usize {
         if matches!(self, Field::Year) { 4 } else { 2 }
     }
 
-    /// 取りうる最小値。
+    /// The smallest possible value.
     pub fn min(self) -> u16 {
         match self {
             Field::Year => MIN_YEAR,
@@ -38,7 +41,8 @@ impl Field {
         }
     }
 
-    /// 取りうる最大値。日は年月に依存するため現在値を受け取る。
+    /// The largest possible value. The day depends on the year and month, so it takes the
+    /// current value.
     pub fn max(self, parts: &DateTimeParts) -> u16 {
         match self {
             Field::Year => MAX_YEAR,
@@ -50,16 +54,17 @@ impl Field {
     }
 }
 
-/// 書式を分解した 1 要素。
+/// One element of a decomposed format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
-    /// 区切り文字など、そのまま描くだけの文字列。
+    /// A string such as a separator that is simply drawn as is.
     Literal(String),
-    /// 編集対象のフィールド。
+    /// A field to be edited.
     Field(Field),
 }
 
-/// 認識する書式トークン。前方一致で長いものから試すため、`yyyy` を先頭に置く。
+/// The format tokens that are recognized. They are tried by prefix match, longest first, so
+/// `yyyy` is placed first.
 const TOKENS: [(&str, Field); 6] = [
     ("yyyy", Field::Year),
     ("MM", Field::Month),
@@ -69,7 +74,8 @@ const TOKENS: [(&str, Field); 6] = [
     ("ss", Field::Second),
 ];
 
-/// 書式文字列をセグメント列へ分解する。未知の文字は直前のリテラルへ足す。
+/// Decomposes a format string into a sequence of segments. An unknown character is appended to
+/// the preceding literal.
 pub fn parse_format(format: &str) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
     let mut rest = format;
@@ -79,7 +85,8 @@ pub fn parse_format(format: &str) -> Vec<Segment> {
             rest = &rest[token.len()..];
             continue;
         }
-        // トークンでない先頭 1 文字はリテラル。マルチバイトも 1 文字単位で送る。
+        // A leading character that is not a token is a literal. Multibyte characters are also
+        // advanced one character at a time.
         let c = match rest.chars().next() {
             Some(c) => c,
             None => break,
@@ -93,12 +100,13 @@ pub fn parse_format(format: &str) -> Vec<Segment> {
     out
 }
 
-/// うるう年か。
+/// Whether it is a leap year.
 fn is_leap_year(year: u16) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
-/// 指定年月の日数。月が範囲外なら 31 を返す（値は常にクランプ済みなので通常到達しない）。
+/// The number of days in the given year and month. Returns 31 if the month is out of range
+/// (the value is always clamped already, so this is normally unreachable).
 fn days_in_month(year: u16, month: u16) -> u16 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -114,7 +122,8 @@ fn days_in_month(year: u16, month: u16) -> u16 {
     }
 }
 
-/// 日時の各要素。常に有効な組み合わせ（日は月末以下）に保たれる。
+/// The elements of a date-time. Always kept a valid combination (the day is at most the last
+/// day of the month).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DateTimeParts {
     pub year: u16,
@@ -139,7 +148,8 @@ impl Default for DateTimeParts {
 }
 
 impl DateTimeParts {
-    /// `SYSTEMTIME` から取り込む。壊れた値が来ても有効な組み合わせへ丸める。
+    /// Takes the value in from a `SYSTEMTIME`. Even a broken value is rounded to a valid
+    /// combination.
     pub fn from_system_time(st: SYSTEMTIME) -> Self {
         let mut parts = Self {
             year: st.wYear.clamp(MIN_YEAR, MAX_YEAR),
@@ -177,8 +187,8 @@ impl DateTimeParts {
         }
     }
 
-    /// フィールドへ値を入れる。年・月を動かしたときは日を月末へ丸める
-    /// （3/31 から月を 4 へ送ると 4/30 になる）。
+    /// Puts a value into a field. When the year or month is changed, the day is rounded to the
+    /// end of the month (moving the month from 3/31 to 4 gives 4/30).
     pub fn set(&mut self, field: Field, value: u16) {
         match field {
             Field::Year => {
@@ -205,13 +215,13 @@ impl DateTimeParts {
         }
     }
 
-    /// フィールドの表示文字列（0 埋め）。
+    /// The display string of a field (zero-padded).
     pub fn text(&self, field: Field) -> String {
         format!("{:0width$}", self.get(field), width = field.width())
     }
 }
 
-/// 入力途中の数字。確定するまで桁を溜める。
+/// Digits typed so far. The digits accumulate until the value is committed.
 #[derive(Debug, Clone, Copy)]
 struct TypedDigits {
     field: Field,
@@ -219,11 +229,13 @@ struct TypedDigits {
     len: usize,
 }
 
-/// 書式・値・選択フィールド・数字入力バッファをまとめた編集モデル。
+/// The editing model that bundles the format, the value, the selected field and the digit-entry
+/// buffer.
 pub struct Editor {
     segments: Vec<Segment>,
     parts: DateTimeParts,
-    /// `segments` の添字。必ず [`Segment::Field`] を指す（フィールドが 1 つも無ければ `None`）。
+    /// An index into `segments`. Always points at a [`Segment::Field`] (`None` if there is no
+    /// field at all).
     selected: Option<usize>,
     typed: Option<TypedDigits>,
 }
@@ -253,7 +265,7 @@ impl Editor {
         self.typed = None;
     }
 
-    /// 書式を差し替える。選択は先頭フィールドへ戻る。
+    /// Replaces the format. The selection returns to the first field.
     pub fn set_format(&mut self, format: &str) {
         self.segments = parse_format(format);
         self.selected = first_field_index(&self.segments);
@@ -271,7 +283,8 @@ impl Editor {
         }
     }
 
-    /// セグメント添字を直接選ぶ（クリック時）。フィールド以外を指す添字は無視する。
+    /// Selects a segment index directly (on click). An index that points at anything other than a
+    /// field is ignored.
     pub fn select_index(&mut self, index: usize) -> bool {
         if !matches!(self.segments.get(index), Some(Segment::Field(_))) {
             return false;
@@ -281,7 +294,8 @@ impl Editor {
         true
     }
 
-    /// 選択を隣のフィールドへ動かす。端では止まる（`SysDateTimePick32` と同じ）。
+    /// Moves the selection to the adjacent field. It stops at the ends (same as
+    /// `SysDateTimePick32`).
     pub fn move_selection(&mut self, delta: i32) -> bool {
         let fields = field_indices(&self.segments);
         let Some(current) = self.selected else {
@@ -299,7 +313,8 @@ impl Editor {
         true
     }
 
-    /// 選択フィールドを増減する。範囲の端では反対側へ回り込む。
+    /// Increments or decrements the selected field. At the ends of the range it wraps around to
+    /// the opposite side.
     pub fn step(&mut self, delta: i32) -> bool {
         let Some(field) = self.selected_field() else {
             return false;
@@ -314,7 +329,7 @@ impl Editor {
         true
     }
 
-    /// 選択フィールドを下限／上限へ飛ばす（Home / End）。
+    /// Jumps the selected field to its lower / upper bound (Home / End).
     pub fn jump_to_bound(&mut self, to_max: bool) -> bool {
         let Some(field) = self.selected_field() else {
             return false;
@@ -329,11 +344,13 @@ impl Editor {
         true
     }
 
-    /// 数字 1 桁を選択フィールドへ入力する。
+    /// Types one digit into the selected field.
     ///
-    /// 桁が埋まるか、次の桁を足すと必ず範囲外になる時点（例: 月に `5` を入れた時点で
-    /// `5x` は 12 を超える）で確定し、次のフィールドへ送る。下限未満の途中値
-    /// （月の `0` など）は確定するまで値へ反映しない。
+    /// The value is committed and the selection moves on to the next field when the digits are
+    /// full, or at the point where adding another digit would always go out of range (for
+    /// example, once `5` is entered for the month, every `5x` exceeds 12). An intermediate value
+    /// below the lower bound (such as `0` for the month) is not reflected in the value until it
+    /// is committed.
     pub fn type_digit(&mut self, digit: u8) -> bool {
         let Some(field) = self.selected_field() else {
             return false;
@@ -353,7 +370,8 @@ impl Editor {
 
         let mut candidate = buffer.value * 10 + digit as u32;
         if buffer.len >= width || candidate > field.max(&self.parts) as u32 {
-            // 入り切らない／範囲外になる入力は、この桁から打ち直したものとして扱う。
+            // Input that does not fit / goes out of range is treated as retyped starting from
+            // this digit.
             buffer = TypedDigits {
                 field,
                 value: 0,
@@ -378,12 +396,12 @@ impl Editor {
         true
     }
 
-    /// 入力途中の桁を捨てる（フォーカス移動時など）。
+    /// Discards the digits typed so far (when the focus moves, for example).
     pub fn reset_typing(&mut self) {
         self.typed = None;
     }
 
-    /// セグメントの表示文字列。
+    /// The display string of a segment.
     pub fn segment_text(&self, index: usize) -> String {
         match self.segments.get(index) {
             Some(Segment::Literal(s)) => s.clone(),
@@ -393,29 +411,32 @@ impl Editor {
     }
 }
 
-/// ホイールの回転量を溜め、`WHEEL_DELTA` に達したぶんだけ段数へ換算する。
+/// Accumulates the wheel rotation and converts it into steps by the amount that reaches
+/// `WHEEL_DELTA`.
 ///
-/// `WM_MOUSEWHEEL` の delta は ±`WHEEL_DELTA` とは限らない。高分解能ホイールは 1 ノッチを
-/// 数回に分けて（+40 × 3 など）送り、速い回転では 1 通知に複数ノッチ（+240）が乗る。
-/// 符号だけを見て ±1 すると前者は 1 ノッチで 3 増え、後者は 2 ノッチで 1 しか増えない。
+/// The delta of `WM_MOUSEWHEEL` is not necessarily ±`WHEEL_DELTA`. A high-resolution wheel sends
+/// one notch in several parts (such as +40 × 3), and with a fast spin one notification carries
+/// several notches (+240). If you look only at the sign and step ±1, the former increments by 3
+/// for one notch, and the latter increments by only 1 for two notches.
 #[derive(Debug, Default)]
 pub struct WheelAccumulator {
-    /// まだ 1 段に満たない端数。
+    /// The remainder that has not yet reached one step.
     remainder: i32,
 }
 
 impl WheelAccumulator {
-    /// 回転量を足し込み、増減すべき段数を返す（1 段に満たなければ 0）。
+    /// Adds the rotation and returns the number of steps to increment or decrement (0 if it has
+    /// not reached one step).
     pub fn accumulate(&mut self, delta: i32) -> i32 {
         let notch = WHEEL_DELTA as i32;
         self.remainder += delta;
-        // 除算は 0 方向へ切り捨てるので、逆回転の端数もそのまま残る。
+        // Division truncates toward 0, so the remainder of a reverse rotation is kept as is.
         let steps = self.remainder / notch;
         self.remainder -= steps * notch;
         steps
     }
 
-    /// 溜めた端数を捨てる（フォーカスが外れたときなど）。
+    /// Discards the accumulated remainder (when the focus is lost, for example).
     pub fn reset(&mut self) {
         self.remainder = 0;
     }
@@ -476,17 +497,19 @@ mod tests {
                 Field::Second
             ]
         );
-        // 区切りは隣接文字をまとめて 1 リテラルにする（"dd HH" の間は " " 1 つ）。
+        // A separator merges adjacent characters into one literal (between "dd HH" there is a
+        // single " ").
         assert_eq!(
             segments[1],
             Segment::Literal("-".to_string()),
-            "年と月の間は区切り 1 つ"
+            "one separator between the year and the month"
         );
     }
 
     #[test]
     fn minute_and_month_tokens_are_case_sensitive() {
-        // "MM" が分に化けると 12 を超える月が入る。大小の取り違えを固定する。
+        // If "MM" were misread as minutes, a month above 12 could be entered. This pins down the
+        // case mix-up.
         let segments = parse_format("MM/mm");
         assert_eq!(segments[0], Segment::Field(Field::Month));
         assert_eq!(segments[2], Segment::Field(Field::Minute));
@@ -503,7 +526,7 @@ mod tests {
     fn selection_starts_at_the_first_field_and_stops_at_both_ends() {
         let mut e = editor();
         assert_eq!(e.selected_field(), Some(Field::Year));
-        assert!(!e.move_selection(-1), "先頭より左へは行かない");
+        assert!(!e.move_selection(-1), "does not go left of the first field");
 
         for expected in [
             Field::Month,
@@ -515,18 +538,18 @@ mod tests {
             assert!(e.move_selection(1));
             assert_eq!(e.selected_field(), Some(expected));
         }
-        assert!(!e.move_selection(1), "末尾より右へは行かない");
+        assert!(!e.move_selection(1), "does not go right of the last field");
     }
 
     #[test]
     fn stepping_wraps_within_the_field_range() {
         let mut e = Editor::new(FORMAT, parts(2026, 12, 1, 23, 0, 0));
-        e.move_selection(1); // 月
+        e.move_selection(1); // month
         e.step(1);
-        assert_eq!(e.parts().month, 1, "12 の次は 1 へ回り込む");
-        assert_eq!(e.parts().year, 2026, "年は繰り上がらない");
+        assert_eq!(e.parts().month, 1, "after 12 it wraps around to 1");
+        assert_eq!(e.parts().year, 2026, "the year does not carry over");
 
-        e.select_index(6); // 時
+        e.select_index(6); // hour
         assert_eq!(e.selected_field(), Some(Field::Hour));
         e.step(1);
         assert_eq!(e.parts().hour, 0);
@@ -537,15 +560,15 @@ mod tests {
     #[test]
     fn day_is_clamped_when_the_month_or_year_moves() {
         let mut e = Editor::new(FORMAT, parts(2024, 3, 31, 0, 0, 0));
-        e.move_selection(1); // 月
+        e.move_selection(1); // month
         e.step(1);
         assert_eq!(
             (e.parts().month, e.parts().day),
             (4, 30),
-            "4/31 は存在しない"
+            "4/31 does not exist"
         );
 
-        // うるう年 2/29 から年を送ると 2/28 になる。
+        // Moving the year from the leap-year 2/29 gives 2/28.
         let mut e = Editor::new(FORMAT, parts(2024, 2, 29, 0, 0, 0));
         e.step(1);
         assert_eq!((e.parts().year, e.parts().day), (2025, 28));
@@ -554,14 +577,19 @@ mod tests {
     #[test]
     fn typing_digits_fills_the_field_and_advances() {
         let mut e = editor();
-        // 年は 4 桁揃うまで送らない。
+        // The year does not advance until all 4 digits are in.
         for d in [2, 0, 2, 7] {
             e.type_digit(d);
         }
         assert_eq!(e.parts().year, 2027);
-        assert_eq!(e.selected_field(), Some(Field::Month), "4 桁で次へ送る");
+        assert_eq!(
+            e.selected_field(),
+            Some(Field::Month),
+            "advances at 4 digits"
+        );
 
-        // 月に 1 を入れた時点では 10..12 の余地があるので送らない。
+        // Right after 1 is entered for the month, 10..12 are still possible, so it does not
+        // advance.
         e.type_digit(1);
         assert_eq!(e.selected_field(), Some(Field::Month));
         e.type_digit(1);
@@ -572,8 +600,8 @@ mod tests {
     #[test]
     fn typing_advances_early_when_no_second_digit_can_fit() {
         let mut e = editor();
-        e.move_selection(1); // 月
-        // 5x はどれも 12 を超えるので、1 桁で確定して次へ送る。
+        e.move_selection(1); // month
+        // Every 5x exceeds 12, so it is committed with one digit and advances.
         e.type_digit(5);
         assert_eq!(e.parts().month, 5);
         assert_eq!(e.selected_field(), Some(Field::Day));
@@ -582,9 +610,13 @@ mod tests {
     #[test]
     fn typing_below_the_minimum_waits_for_the_next_digit() {
         let mut e = Editor::new(FORMAT, parts(2026, 7, 24, 0, 0, 0));
-        e.move_selection(1); // 月
+        e.move_selection(1); // month
         e.type_digit(0);
-        assert_eq!(e.parts().month, 7, "0 月は存在しないので確定まで据え置く");
+        assert_eq!(
+            e.parts().month,
+            7,
+            "month 0 does not exist, so it is held back until committed"
+        );
         e.type_digit(3);
         assert_eq!(e.parts().month, 3);
         assert_eq!(e.selected_field(), Some(Field::Day));
@@ -593,15 +625,16 @@ mod tests {
     #[test]
     fn typing_out_of_range_restarts_the_field() {
         let mut e = editor();
-        e.select_index(6); // 時
+        e.select_index(6); // hour
         e.type_digit(1);
-        // 19 は 23 以下なのでそのまま入る。
+        // 19 is at most 23, so it goes in as is.
         e.type_digit(9);
         assert_eq!(e.parts().hour, 19);
 
         e.select_index(6);
         e.type_digit(2);
-        // 27 は範囲外。打ち直しとして 7 時になる（7x は 23 を超えるので即確定）。
+        // 27 is out of range. It is treated as retyping and becomes hour 7 (every 7x exceeds 23,
+        // so it is committed immediately).
         e.type_digit(7);
         assert_eq!(e.parts().hour, 7);
     }
@@ -609,17 +642,21 @@ mod tests {
     #[test]
     fn arrow_keys_discard_a_half_typed_number() {
         let mut e = editor();
-        e.type_digit(1); // 年の途中入力
+        e.type_digit(1); // half-typed year
         e.step(1);
-        assert_eq!(e.parts().year, 2027, "溜めた桁ではなく現在値から増える");
+        assert_eq!(
+            e.parts().year,
+            2027,
+            "increments from the current value, not from the accumulated digits"
+        );
     }
 
     #[test]
     fn home_and_end_jump_to_the_field_bounds() {
         let mut e = Editor::new(FORMAT, parts(2026, 7, 24, 13, 45, 30));
-        e.select_index(4); // 日
+        e.select_index(4); // day
         e.jump_to_bound(true);
-        assert_eq!(e.parts().day, 31, "7 月の末日");
+        assert_eq!(e.parts().day, 31, "the last day of July");
         e.jump_to_bound(false);
         assert_eq!(e.parts().day, 1);
     }
@@ -650,12 +687,16 @@ mod tests {
 
     #[test]
     fn wheel_accumulates_partial_notches() {
-        // 高分解能ホイール: 40 が 3 回で 1 段。
+        // High-resolution wheel: 40 three times make 1 step.
         let mut w = WheelAccumulator::default();
         assert_eq!(w.accumulate(40), 0);
         assert_eq!(w.accumulate(40), 0);
         assert_eq!(w.accumulate(40), 1);
-        assert_eq!(w.accumulate(40), 0, "端数は持ち越さず 0 から溜め直す");
+        assert_eq!(
+            w.accumulate(40),
+            0,
+            "the remainder is not carried over; accumulation restarts from 0"
+        );
     }
 
     #[test]
@@ -669,7 +710,11 @@ mod tests {
     fn wheel_cancels_out_when_the_direction_reverses() {
         let mut w = WheelAccumulator::default();
         assert_eq!(w.accumulate(80), 0);
-        assert_eq!(w.accumulate(-80), 0, "行って戻れば 1 段にならない");
+        assert_eq!(
+            w.accumulate(-80),
+            0,
+            "going out and back does not make 1 step"
+        );
         assert_eq!(w.accumulate(120), 1);
     }
 

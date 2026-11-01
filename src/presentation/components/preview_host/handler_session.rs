@@ -1,38 +1,45 @@
-//! IPreviewHandler を UI スレッドの外でホストする（#1363）。
+//! Hosts IPreviewHandler outside the UI thread (#1363).
 //!
-//! #849 のホスティングは生成から `DoPreview`・`SetRect`・`Unload` までを UI スレッドの同期 COM
-//! 呼び出しで行っていた。ハンドラーはほぼすべて prevhost.exe（サロゲート）か LocalServer で
-//! 動くので**クラッシュは既に隔離されている**が、**フリーズは隔離されていなかった**——
-//! サロゲートが応答しない間、UI スレッドは STA のモーダルループに入ったままになる。このループは
-//! 送信メッセージには答える（`WM_NULL` は即答し、OS も「応答なし」と判定しない）が、**キーや
-//! マウスの入力を配送しない**ので、利用者から見れば固まっている（prevhost をサスペンドして実測:
-//! 投函した `↓` が 15 秒以上処理されず、再開した直後に処理された）。
+//! The hosting of #849 did everything from creation through `DoPreview`, `SetRect` and `Unload`
+//! as synchronous COM calls on the UI thread. Nearly all handlers run in prevhost.exe (a
+//! surrogate) or a LocalServer, so **a crash is already quarantined**, but **a freeze was not
+//! quarantined** — while the surrogate does not respond, the UI thread stays in the STA's modal
+//! loop. This loop answers sent messages (`WM_NULL` is answered immediately, and the OS does not
+//! judge the window "not responding" either), but it **does not deliver key or mouse input**, so
+//! from the user's point of view it is frozen (measured by suspending prevhost: a posted `↓` was
+//! not processed for 15 seconds or more, and was processed right after resuming).
 //!
-//! そこで COM 呼び出しはすべて**表示 1 回につき 1 本の専用 STA スレッド**で行い、UI スレッドは
-//! 命令を投函するだけで待たない。
+//! So all COM calls are made on **one dedicated STA thread per display**, and the UI thread only
+//! posts commands and does not wait.
 //!
-//! - 生成の完了は [`NFPV_HANDLER_DONE`] でホストへ届く。届くまでの締切を [`SessionTable`] が持ち、
-//!   過ぎたらホストはフォールバックへ切り替えてそのスレッドを**放棄**する（止められないので）。
-//! - 放棄したスレッドのハンドラー（CLSID）は、そのスレッドが戻ってくるまで**隔離**する。
-//!   同じサロゲートは次の生成でもまた止まるので、待たずにフォールバックへ落とし、宙吊りの
-//!   スレッドを積み上げない。戻ってきたら（遅れて完了が届いたら）隔離を解く。
-//! - スレッドは 1 表示ごとに分ける。`Unload` が止まっても次の表示はそれを待たない。
-//! - ただし**同じハンドラー（CLSID）の生成は [`MAX_LOADING_PER_CLSID`] 本までしか並べない**
-//!   （#2482）。超えた要求はスレッドを立てずに 1 枠だけ保留し（後から来た要求が上書きする）、
-//!   先行が戻った時点で始める。隔離は最初の締切まで働かないので、上限が無いと止まった
-//!   サロゲートへ選択を送り続ける間に生成が数十本並び、戻った後もそれらの処理待ちで次の表示が
-//!   10 秒以上遅れた（実測）。
+//! - The completion of creation reaches the host as [`NFPV_HANDLER_DONE`]. [`SessionTable`] holds
+//!   the deadline until it arrives, and once it passes the host switches to the fallback and
+//!   **abandons** that thread (because it cannot be stopped).
+//! - The handler (CLSID) of an abandoned thread is **quarantined** until that thread comes back.
+//!   The same surrogate would hang again on the next creation, so it falls to the fallback without
+//!   waiting, and dangling threads are not piled up. When it comes back (when a late completion
+//!   arrives), the quarantine is lifted.
+//! - Threads are separated per display. Even if `Unload` hangs, the next display does not wait for
+//!   it.
+//! - However, **creations of the same handler (CLSID) are lined up only up to
+//!   [`MAX_LOADING_PER_CLSID`]** (#2482). A request over the limit is held back in a single slot
+//!   without starting a thread (a request that comes later overwrites it), and is started when the
+//!   earlier one returns. The quarantine does not act until the first deadline, so without a limit,
+//!   while selections kept being sent to a hung surrogate dozens of creations lined up, and even
+//!   after it came back the next display was delayed by 10 seconds or more waiting for them to be
+//!   processed (measured).
 //!
-//! holder（ハンドラー窓を収める子ウィンドウ）は**ワーカーが作って所有する**。破棄はワーカーが
-//! 自分で行い、UI 側からは非同期の窓操作（`ShowWindowAsync` / `SWP_ASYNCWINDOWPOS`）だけを
-//! 掛ける。同期の窓操作は、相手のスレッドが止まっていれば UI スレッドも一緒に止まる。
+//! The holder (the child window that contains the handler window) is **created and owned by the
+//! worker**. The worker destroys it itself, and the UI side applies only asynchronous window
+//! operations (`ShowWindowAsync` / `SWP_ASYNCWINDOWPOS`). A synchronous window operation stops the
+//! UI thread together with the other thread if that thread is stopped.
 //!
-//! **隔離できないもの**: サロゲートを持たない in-proc ハンドラーはこのワーカーの中で動くので、
-//! クラッシュはプロセスごと落ちる。そのハンドラーが自前のコードで止まった（メッセージを汲まない）
-//! 場合、holder 越しに UI の窓と結ばれているので、ホストの破棄（ウィンドウを閉じる）は待たされる。
-//! holder を初期化（ファイルの同期 I/O）の**後**に作るのは、NAS で止まる間まで結ばれないため。
-//! out-of-proc のハンドラーが止まっただけなら、ワーカーは COM の待ちの中で送信メッセージを汲むので
-//! UI は待たされない。
+//! **What cannot be quarantined**: an in-proc handler without a surrogate runs inside this worker,
+//! so a crash takes down the whole process. If that handler stalls in its own code (does not pump
+//! messages), it is tied to the UI's window through the holder, so destroying the host (closing
+//! the window) is made to wait. The holder is created **after** the initialization (synchronous
+//! file I/O) so that it is not tied up while that stalls on a NAS. If only an out-of-proc handler
+//! stalls, the worker pumps sent messages while waiting in COM, so the UI is not made to wait.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,90 +55,99 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindowAsync, TranslateMessage, WM_APP, WM_USER,
 };
 
-/// ワーカーが生成を終えた（成否は [`HandlerSession::outcome`]）。`wparam` に [`SessionId`]。
+/// The worker finished creation (success or failure is in [`HandlerSession::outcome`]). The
+/// [`SessionId`] is in `wparam`.
 pub const NFPV_HANDLER_DONE: u32 = WM_USER + 0x129;
 
-/// 締切を見回るタイマーの ID（ホスト窓の `SetTimer`）。
+/// The ID of the timer that watches the deadlines (`SetTimer` on the host window).
 pub const HANDLER_WATCH_TIMER: usize = 0x1363;
 
-/// 見回りの間隔。締切の判定はこの粒度で遅れる。
+/// The watch interval. The judgment of a deadline is delayed by this granularity.
 pub const HANDLER_WATCH_INTERVAL_MS: u32 = 500;
 
-/// 生成（`CoCreateInstance` から `DoPreview` まで）を待つ上限。
+/// The upper limit for waiting for creation (from `CoCreateInstance` to `DoPreview`).
 ///
-/// Office 系のハンドラーは初回に `WINWORD.EXE -Embedding` などを起こすので、数秒は普通に
-/// かかる。それより十分長く、しかし「固まった」と感じる前に打ち切れる値にしてある。
+/// Office-type handlers start things like `WINWORD.EXE -Embedding` the first time, so several
+/// seconds is normal. The value is sufficiently longer than that, yet short enough to cut off
+/// before it feels "frozen".
 pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// 同じハンドラー（CLSID）で同時に走らせる生成の上限（#2482）。
+/// The upper limit of creations run at the same time for the same handler (CLSID) (#2482).
 ///
-/// 1 本にしてある。同じサロゲートの中では生成はほぼ直列にしか進まないので、並べても速くならず、
-/// 止まったときに放棄する本数が増えるだけになる。
+/// It is 1. Within the same surrogate creation proceeds almost only serially, so lining them up
+/// does not make it faster, and only increases the number abandoned when it hangs.
 pub const MAX_LOADING_PER_CLSID: usize = 1;
 
-/// ワーカーを起こすだけのスレッドメッセージ。中身は channel で運ぶ。
+/// A thread message that only wakes the worker. The content is carried by a channel.
 const WM_WAKE: u32 = WM_APP + 0x363;
 
 pub type SessionId = u64;
 
-// ─── 締切と隔離の表（純粋ロジック） ──────────────────────────────────────────
+// ─── The table of deadlines and quarantine (pure logic) ──────────────────────────────
 
-/// 表示を始めようとしたときの答え。
+/// The answer when trying to start a display.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Begin {
-    /// このハンドラーで生成を始めてよい。
+    /// Creation may start with this handler.
     Start(SessionId),
-    /// このハンドラーは前回応答せず、まだ戻ってきていない。待たずにフォールバックへ落とす。
+    /// This handler did not respond last time and has not come back yet. Fall to the fallback
+    /// without waiting.
     Quarantined,
-    /// 同じハンドラーの生成が上限まで走っている。スレッドを立てずに保留する
-    /// （先行が決着したら [`SessionTable::poll_pending`] が答えを出す）。
+    /// Creations of the same handler are running up to the limit. Hold it back without starting a
+    /// thread (when the earlier one settles, [`SessionTable::poll_pending`] gives the answer).
     Deferred,
 }
 
-/// 保留中の要求の行き先（[`SessionTable::poll_pending`]）。
+/// Where a held-back request goes ([`SessionTable::poll_pending`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pending {
-    /// 保留している要求は無い。
+    /// There is no held-back request.
     Idle,
-    /// まだ先行が走っている。待ち続ける。
+    /// The earlier one is still running. Keep waiting.
     Waiting,
-    /// 空いたので始めてよい。
+    /// A slot opened, so it may start.
     Start(SessionId),
-    /// 先行が締切を過ぎてハンドラーが隔離された。待たずにフォールバックへ落とす。
+    /// The earlier one passed its deadline and the handler was quarantined. Fall to the fallback
+    /// without waiting.
     Quarantined,
 }
 
-/// 完了が届いたときに UI がすること。
+/// What the UI does when a completion arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneAction {
-    /// いま映すべきセッションが成功した。holder を見せる。
+    /// The session that should be shown now succeeded. Show the holder.
     Show,
-    /// いま映すべきセッションが失敗した。生成時のフォールバックへ落とす。
+    /// The session that should be shown now failed. Fall to the fallback used at creation.
     Fallback,
-    /// もう映していないセッション（差し替え済み・放棄済み）。何もしない（破棄はワーカーが
-    /// 既に受け取った `Unload` で行う）。
+    /// A session that is no longer shown (already replaced or abandoned). Do nothing (the
+    /// destruction is done by the worker with the `Unload` it has already received).
     Discard,
 }
 
-/// 生成中のセッションの締切と、応答しなかったハンドラーの隔離を持つ。UI スレッドだけが触る。
+/// Holds the deadlines of sessions being created and the quarantine of handlers that did not
+/// respond. Only the UI thread touches it.
 #[derive(Debug, Default)]
 pub struct SessionTable {
     next_id: SessionId,
-    /// いまペインに映すべきセッション。
+    /// The session that should be shown in the pane now.
     current: Option<SessionId>,
-    /// 完了がまだ届いていないセッション → (CLSID, 締切)。差し替えたものも締切まで追う
-    /// （差し替えた側が止まっていれば、同じサロゲートへの次の生成も止まるため）。
+    /// Sessions whose completion has not arrived yet → (CLSID, deadline). Replaced ones are also
+    /// tracked until their deadline (if the replaced side is hung, the next creation for the same
+    /// surrogate will hang too).
     loading: HashMap<SessionId, (u128, Instant)>,
-    /// 締切を過ぎて放棄したセッション → CLSID。完了が届くまで、その CLSID を隔離する。
+    /// Sessions abandoned after passing their deadline → CLSID. That CLSID is quarantined until
+    /// the completion arrives.
     hung: HashMap<SessionId, u128>,
-    /// 上限に当たって保留している、いまペインに映すべき要求の CLSID（#2482）。`current` とは
-    /// 同時に立たない（どちらも「いま映すべきもの」）。
+    /// The CLSID of the request that should be shown in the pane now and is held back because it
+    /// hit the limit (#2482). It is never set at the same time as `current` (both mean "what
+    /// should be shown now").
     pending: Option<u128>,
 }
 
 impl SessionTable {
-    /// `clsid` で新しく表示を始める。隔離中なら始めず、同じハンドラーの生成が上限まで走って
-    /// いれば保留する。いずれにせよ前のセッション（と前の保留）はもう映さない。
+    /// Starts a new display with `clsid`. If it is quarantined it does not start, and if creations
+    /// of the same handler are running up to the limit it is held back. Either way, the previous
+    /// session (and the previous held-back request) is no longer shown.
     pub fn begin(&mut self, clsid: u128, now: Instant) -> Begin {
         self.current = None;
         let begin = self.try_start(clsid, now);
@@ -139,8 +155,9 @@ impl SessionTable {
         begin
     }
 
-    /// 保留している要求を進められるか見る。先行が決着した（[`Self::on_done`] /
-    /// [`Self::on_tick`]）後に呼ぶ。`Start` / `Quarantined` を返したら保留は消える。
+    /// Checks whether the held-back request can proceed. Call it after the earlier one has settled
+    /// ([`Self::on_done`] / [`Self::on_tick`]). When it returns `Start` / `Quarantined`, the
+    /// held-back request is gone.
     pub fn poll_pending(&mut self, now: Instant) -> Pending {
         let Some(clsid) = self.pending else {
             return Pending::Idle;
@@ -156,7 +173,8 @@ impl SessionTable {
         }
     }
 
-    /// 隔離・上限を見て、始められるなら表へ載せていま映すべきセッションにする。
+    /// Checks the quarantine and the limit, and if it can start, puts it into the table and makes
+    /// it the session to be shown now.
     fn try_start(&mut self, clsid: u128, now: Instant) -> Begin {
         if self.is_quarantined(clsid) {
             return Begin::Quarantined;
@@ -172,14 +190,16 @@ impl SessionTable {
         Begin::Start(id)
     }
 
-    /// 映している（映そうとしている）セッションと保留を手放す。内容の差し替え・ペインの破棄。
+    /// Lets go of the session being shown (or about to be shown) and the held-back request. For
+    /// replacing the content and destroying the pane.
     pub fn release_current(&mut self) {
         self.current = None;
         self.pending = None;
     }
 
-    /// 始めたセッションを、ワーカーを立てられなかったので無かったことにする。締切の表に
-    /// 残すと、完了が永遠に届かないまま締切を過ぎ、その CLSID を恒久に隔離してしまう。
+    /// Treats a started session as if it never happened, because the worker could not be started.
+    /// If it were left in the table of deadlines, the completion would never arrive, the deadline
+    /// would pass, and that CLSID would be quarantined permanently.
     pub fn abandon(&mut self, id: SessionId) {
         self.loading.remove(&id);
         if self.current == Some(id) {
@@ -187,14 +207,15 @@ impl SessionTable {
         }
     }
 
-    /// 完了が届いた。
+    /// A completion arrived.
     pub fn on_done(&mut self, id: SessionId, ok: bool) -> DoneAction {
-        // 放棄したものが戻ってきた＝そのサロゲートは動いている。**その CLSID の隔離をまるごと
-        // 解く**——上限（#2482）より前は速く送り続けた間に放棄したセッションが数十本になり、
-        // 全部が戻るのを待つと動いているハンドラーを長く呼ばないままになった（実機: 再開から
-        // 25 秒後も 10 本残った）。上限 1 のいまは同じ CLSID が 2 本並ばないが、上限を上げても
-        // 全部は待たない。
-        // 後から戻る残りは、表に無いので下で `Discard` になる。
+        // An abandoned one came back = that surrogate is running. **Lift the quarantine of that
+        // CLSID entirely** — before the limit (#2482), the sessions abandoned while sending kept
+        // going fast numbered in the dozens, and waiting for all of them to come back left a
+        // running handler uncalled for a long time (on a real machine: 10 were still left 25
+        // seconds after resuming). With the limit at 1 the same CLSID is no longer lined up twice,
+        // but even if the limit is raised we do not wait for all of them.
+        // The rest that come back later are not in the table, so they become `Discard` below.
         if let Some(clsid) = self.hung.remove(&id) {
             self.hung.retain(|_, c| *c != clsid);
             return DoneAction::Discard;
@@ -211,8 +232,8 @@ impl SessionTable {
         }
     }
 
-    /// 締切を過ぎたセッションを放棄する。**いま映すべきセッションが含まれていれば**その ID を
-    /// 返す（UI はフォールバックへ切り替える）。
+    /// Abandons sessions past their deadline. **If the session that should be shown now is
+    /// included**, its ID is returned (the UI switches to the fallback).
     pub fn on_tick(&mut self, now: Instant) -> Option<SessionId> {
         let expired: Vec<SessionId> = self
             .loading
@@ -233,7 +254,7 @@ impl SessionTable {
         current_expired
     }
 
-    /// 締切を見回る必要があるか（タイマーを張り続けるか）。
+    /// Whether the deadlines need watching (whether to keep the timer set).
     pub fn is_watching(&self) -> bool {
         !self.loading.is_empty()
     }
@@ -247,24 +268,24 @@ impl SessionTable {
     }
 }
 
-// ─── ワーカー ────────────────────────────────────────────────────────────────
+// ─── The worker ────────────────────────────────────────────────────────────────
 
-/// ワーカーの中で生きているハンドラーへの操作。**ワーカースレッドでだけ**作られ、呼ばれる
-/// （COM の STA 束縛）。
+/// Operations on the handler that is alive inside the worker. They are created and called **only
+/// on the worker thread** (the STA binding of COM).
 pub trait HostedOps {
     fn set_rect(&self, rc: RECT);
     fn set_focus(&self);
-    /// `Unload` して holder を破棄する。
+    /// `Unload`s and destroys the holder.
     fn unload(self: Box<Self>);
 }
 
-/// ワーカーの中でハンドラーを生成する。`holder` には作った holder を（作った時点で）書く——
-/// 生成が止まっても UI がそれを隠せるように。
+/// Creates the handler inside the worker. The holder that was made is written to `holder` (at the
+/// moment it is made) — so that the UI can hide it even if creation hangs.
 pub trait HandlerLoader: Send + 'static {
     fn load(self: Box<Self>, holder: &AtomicIsize) -> Option<Box<dyn HostedOps>>;
 }
 
-/// 生成の成否。
+/// Success or failure of creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Pending,
@@ -278,7 +299,8 @@ enum Command {
     Unload,
 }
 
-/// UI 側が持つ、1 回の表示ぶんのワーカーへの取っ手。drop しても待たない（[`Self::dispose`]）。
+/// The handle to the worker for one display, held by the UI side. It does not wait even when
+/// dropped ([`Self::dispose`]).
 pub struct HandlerSession {
     id: SessionId,
     tx: Sender<Command>,
@@ -289,11 +311,11 @@ pub struct HandlerSession {
 }
 
 impl HandlerSession {
-    /// ワーカーを起こして生成を始める。**生成を待たずに返る。** 終わると `notify` が
-    /// （ワーカースレッドから）呼ばれる。
+    /// Wakes the worker and starts creation. **It returns without waiting for creation.** When it
+    /// finishes, `notify` is called (from the worker thread).
     ///
-    /// `keep_alive` はハンドラーがファイルを掴んでいる間生かしておくもの（仮想ファイルの一時
-    /// ディレクトリ）。ワーカーが終わるときに一緒に落ちる。
+    /// `keep_alive` is something to keep alive while the handler holds the file (the temporary
+    /// directory of a virtual file). It is dropped together when the worker ends.
     pub fn start<K: Send + 'static>(
         id: SessionId,
         loader: Box<dyn HandlerLoader>,
@@ -303,8 +325,9 @@ impl HandlerSession {
         let (tx, rx) = channel::<Command>();
         let holder = Arc::new(AtomicIsize::new(0));
         let outcome = Arc::new(Mutex::new(Outcome::Pending));
-        // スレッド ID だけはここで待つ（メッセージキューを作り終えた合図。COM はまだ呼ばない
-        // ので一瞬で返る）。キューが無いうちの `PostThreadMessageW` は黙って失敗する。
+        // Only the thread ID is waited for here (the signal that the message queue has been
+        // created; COM is not called yet, so it returns instantly). A `PostThreadMessageW` while
+        // there is no queue fails silently.
         let (tid_tx, tid_rx) = channel::<u32>();
         let w_holder = holder.clone();
         let w_outcome = outcome.clone();
@@ -335,18 +358,19 @@ impl HandlerSession {
         *self.outcome.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// ワーカーが作った holder（まだなら `None`）。
+    /// The holder the worker made (`None` if not yet).
     pub fn holder(&self) -> Option<HWND> {
         let raw = self.holder.load(Ordering::Acquire);
         (raw != 0).then_some(HWND(raw as *mut _))
     }
 
-    /// holder を `rc`（ホストのクライアント座標）へ動かし、ハンドラーへ新しい矩形を伝える。
-    /// どちらも待たない。
+    /// Moves the holder to `rc` (in the host's client coordinates) and tells the handler the new
+    /// rectangle. Neither waits.
     pub fn set_bounds(&self, rc: RECT) {
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
         if let Some(holder) = self.holder() {
-            // SAFETY: holder はワーカー所有の窓。非同期の位置変更は相手を待たない。
+            // SAFETY: the holder is a window owned by the worker. An asynchronous position change
+            // does not wait for the other side.
             unsafe {
                 let _ = SetWindowPos(
                     holder,
@@ -367,10 +391,10 @@ impl HandlerSession {
         }));
     }
 
-    /// holder を見せる（待たない）。
+    /// Shows the holder (does not wait).
     pub fn show(&self) {
         if let Some(holder) = self.holder() {
-            // SAFETY: 非同期の表示切り替え。
+            // SAFETY: an asynchronous visibility change.
             unsafe {
                 let _ = ShowWindowAsync(holder, SW_SHOWNA);
             }
@@ -381,15 +405,16 @@ impl HandlerSession {
         self.send(Command::SetFocus);
     }
 
-    /// 表示をやめる。holder を隠し、ワーカーへ `Unload` を投函する。**ワーカーが止まっていても
-    /// 待たない**——止まっているなら、戻ってきた時点で `Unload` を拾って片付ける。
+    /// Stops the display. Hides the holder and posts `Unload` to the worker. **It does not wait
+    /// even if the worker is hung** — if it is hung, it picks up the `Unload` and cleans up when it
+    /// comes back.
     pub fn dispose(&mut self) {
         if self.disposed {
             return;
         }
         self.disposed = true;
         if let Some(holder) = self.holder() {
-            // SAFETY: 非同期の表示切り替え。
+            // SAFETY: an asynchronous visibility change.
             unsafe {
                 let _ = ShowWindowAsync(holder, SW_HIDE);
             }
@@ -399,7 +424,8 @@ impl HandlerSession {
 
     fn send(&self, cmd: Command) {
         if self.tx.send(cmd).is_ok() {
-            // SAFETY: 起こすだけ。取りこぼしてもワーカーは各命令の後で channel を読み直す。
+            // SAFETY: it only wakes the worker. Even if one is missed, the worker re-reads the
+            // channel after each command.
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_WAKE, WPARAM(0), LPARAM(0));
             }
@@ -413,11 +439,11 @@ impl Drop for HandlerSession {
     }
 }
 
-/// `notify` の実体: ホスト窓へ [`NFPV_HANDLER_DONE`] を投函する。
+/// The real `notify`: posts [`NFPV_HANDLER_DONE`] to the host window.
 pub fn post_done_to(host: HWND, id: SessionId) -> Box<dyn FnOnce() + Send> {
     let host = host.0 as isize;
     Box::new(move || {
-        // SAFETY: 投函だけ。ホストが既に無ければ失敗して捨てられる。
+        // SAFETY: it only posts. If the host is already gone it fails and is discarded.
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(host as *mut _)),
@@ -429,16 +455,16 @@ pub fn post_done_to(host: HWND, id: SessionId) -> Box<dyn FnOnce() + Send> {
     })
 }
 
-/// ワーカーの OLE 初期化（RAII）。UI スレッドと同じく `OleInitialize` にする——in-proc で動く
-/// ハンドラーはこのスレッドで窓を作り、`RegisterDragDrop` や OLE クリップボードを使いうる。
-/// `CoInitializeEx` だけでは、それらが `CO_E_NOTINITIALIZED` で黙って失敗する。
+/// The worker's OLE initialization (RAII). It uses `OleInitialize`, the same as the UI thread — an
+/// in-proc handler creates windows on this thread and may use `RegisterDragDrop` and the OLE
+/// clipboard. With `CoInitializeEx` alone, those fail silently with `CO_E_NOTINITIALIZED`.
 struct OleScope {
     initialized: bool,
 }
 
 impl OleScope {
     fn new() -> Self {
-        // SAFETY: このスレッドを STA + OLE として初期化するだけ。
+        // SAFETY: it only initializes this thread as STA + OLE.
         let initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
         Self { initialized }
     }
@@ -447,7 +473,7 @@ impl OleScope {
 impl Drop for OleScope {
     fn drop(&mut self) {
         if self.initialized {
-            // SAFETY: `new` で成功した初期化と対にする。
+            // SAFETY: paired with the initialization that succeeded in `new`.
             unsafe { windows::Win32::System::Ole::OleUninitialize() };
         }
     }
@@ -462,19 +488,21 @@ fn worker_main(
     notify: Box<dyn FnOnce() + Send>,
 ) {
     let _ole = OleScope::new();
-    // SAFETY: このスレッドのメッセージキューを作るだけ。
+    // SAFETY: it only creates this thread's message queue.
     unsafe {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let _ = tid_tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
     }
-    // ローダーが panic しても完了は必ず届ける。届かないと、締切を過ぎたところでその CLSID が
-    // 恒久に隔離される（戻ってくる見込みが無いので解けない）。
+    // Always deliver the completion even if the loader panics. If it does not arrive, that CLSID
+    // is quarantined permanently once the deadline passes (it cannot be lifted because there is no
+    // prospect of it coming back).
     let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader.load(holder)))
         .ok()
         .flatten();
     if loaded.is_none() {
-        // holder はワーカーが既に壊している。UI がその古い値へ窓操作を投げないよう消す。
+        // The worker has already destroyed the holder. Clear it so that the UI does not throw
+        // window operations at that stale value.
         holder.store(0, Ordering::Release);
     }
     *outcome.lock().unwrap_or_else(|e| e.into_inner()) = if loaded.is_some() {
@@ -488,8 +516,8 @@ fn worker_main(
     };
     let mut ops = Some(ops);
     loop {
-        // 命令を先に全部さばく。COM 呼び出し中のモーダルループが起こし役のメッセージを
-        // 食べても、ここで読み直すので取りこぼさない。
+        // Handle all commands first. Even if the modal loop during a COM call eats the waking
+        // message, it is re-read here, so nothing is missed.
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 Command::SetRect(rc) => {
@@ -511,12 +539,13 @@ fn worker_main(
                 }
             }
         }
-        // SAFETY: このスレッドの窓（holder・in-proc ハンドラーの窓）へメッセージを配る。
+        // SAFETY: dispatches messages to this thread's windows (the holder and the in-proc
+        // handler's windows).
         unsafe {
             let mut msg = MSG::default();
             let r = GetMessageW(&mut msg, None, 0, 0);
             if r.0 == 0 || r.0 == -1 {
-                // WM_QUIT / エラー。取っ手が落ちた後の片付けは drop に任せる。
+                // WM_QUIT / error. The cleanup after the handle has been dropped is left to drop.
                 if let Some(o) = ops.take() {
                     o.unload();
                 }
@@ -531,21 +560,21 @@ fn worker_main(
     }
 }
 
-// ─── 実物のローダー（COM） ───────────────────────────────────────────────────
+// ─── The real loader (COM) ───────────────────────────────────────────────────
 
-/// CLSID からハンドラーを生成し、`host` の子に作った holder の中で `DoPreview` する。
+/// Creates a handler from a CLSID and runs `DoPreview` inside a holder made as a child of `host`.
 pub struct ComLoader {
-    /// ホスト窓（`HWND` は `Send` でないので数値で運ぶ）。
+    /// The host window (carried as a number because `HWND` is not `Send`).
     pub host: isize,
     pub clsid: u128,
     pub file_path: PathBuf,
-    /// holder の初期矩形（ホストのクライアント座標）。
+    /// The initial rectangle of the holder (in the host's client coordinates).
     pub rect: RECT,
 }
 
 impl HandlerLoader for ComLoader {
     fn load(self: Box<Self>, holder_out: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
-        // SAFETY: このワーカーは `ComScope` で STA を初期化済み。
+        // SAFETY: this worker has already initialized the STA with `ComScope`.
         unsafe {
             com::create_hosted_handler(
                 self.host,
@@ -576,7 +605,7 @@ mod com {
     };
     use windows::core::{PCWSTR, w};
 
-    /// ワーカーの中で生きているハンドラーと、それを収める holder。
+    /// The handler alive inside the worker, and the holder that contains it.
     pub struct ComHosted {
         handler: IPreviewHandler,
         holder: HWND,
@@ -584,24 +613,25 @@ mod com {
 
     impl HostedOps for ComHosted {
         fn set_rect(&self, rc: RECT) {
-            // SAFETY: ハンドラーを作ったワーカースレッドから呼ぶ。
+            // SAFETY: called from the worker thread that created the handler.
             unsafe {
                 let _ = self.handler.SetRect(&rc);
             }
         }
 
         fn set_focus(&self) {
-            // SAFETY: 同上。
+            // SAFETY: same as above.
             unsafe {
                 let _ = self.handler.SetFocus();
             }
         }
 
         fn unload(self: Box<Self>) {
-            // まずハンドラーへ Unload を促し、続けて holder を破棄する（#849）。holder は
-            // このスレッドの窓なので DestroyWindow でき、その配下のハンドラー窓（別プロセス窓を
-            // 含む）も一緒に片付く。Unload/Release だけでは孤児のプレビュー窓がペインに残る。
-            // SAFETY: ハンドラーと holder を作ったワーカースレッドから呼ぶ。
+            // First prompt the handler to Unload, then destroy the holder (#849). The holder is a
+            // window of this thread so it can be destroyed with DestroyWindow, and the handler
+            // window under it (including a window of another process) is cleaned up together. With
+            // Unload/Release alone, an orphaned preview window remains in the pane.
+            // SAFETY: called from the worker thread that created the handler and the holder.
             unsafe {
                 let _ = self.handler.Unload();
                 let _ = DestroyWindow(self.holder);
@@ -609,18 +639,20 @@ mod com {
         }
     }
 
-    /// CLSID からプレビューハンドラーを生成し、`host` の子に作った holder の中で `DoPreview`
-    /// する（#849）。
+    /// Creates a preview handler from a CLSID and runs `DoPreview` inside a holder made as a child
+    /// of `host` (#849).
     ///
-    /// ハンドラーを `host` 直下ではなく専用 holder の中でホストするのは、out-of-proc ハンドラー
-    /// （例: Adobe PDF）が `Unload()`/`Release()` してもウィンドウを即座に破棄しないため。
-    /// 破棄時に holder を `DestroyWindow` すれば、その配下のハンドラー窓ごと片付けられる。
+    /// The handler is hosted inside a dedicated holder rather than directly under `host` because
+    /// an out-of-proc handler (e.g. Adobe PDF) does not destroy its window immediately even after
+    /// `Unload()`/`Release()`. If the holder is `DestroyWindow`ed at destruction, the handler
+    /// window under it is cleaned up with it.
     ///
-    /// holder は**非表示で作る**。見せるかどうかは UI が完了を受けてから決める（締切を過ぎて
-    /// 放棄した後に遅れて成功した表示を、ペインへ出さないため）。
+    /// The holder is **created hidden**. Whether to show it is decided by the UI after it receives
+    /// the completion (so that a display that succeeded late, after the deadline passed and it was
+    /// abandoned, is not shown in the pane).
     ///
     /// # Safety
-    /// STA を初期化したワーカースレッドから呼ぶこと。
+    /// Call it from a worker thread that has initialized an STA.
     pub unsafe fn create_hosted_handler(
         host: isize,
         clsid: u128,
@@ -635,11 +667,12 @@ mod com {
 
         unsafe {
             let guid = GUID::from_u128(clsid);
-            // プレビューハンドラーは prevhost.exe サロゲート（LOCAL_SERVER）での隔離実行を
-            // 前提に登録されているものが多く（AppID に DllSurrogate）、in-proc で生成すると
-            // DoPreview が失敗する（例: Adobe PDF Preview Handler は E_FAIL）。Explorer と
-            // 同様にサロゲートを優先し、サロゲート未登録のハンドラーのみ in-proc へ落とす。
-            // **両フラグの同時指定は COM が INPROC を優先するので不可。**
+            // Many preview handlers are registered on the assumption that they run isolated in a
+            // prevhost.exe surrogate (LOCAL_SERVER) (DllSurrogate in the AppID), and creating them
+            // in-proc makes DoPreview fail (e.g. the Adobe PDF Preview Handler gives E_FAIL). As
+            // Explorer does, prefer the surrogate, and fall to in-proc only for handlers with no
+            // surrogate registered. **Specifying both flags at once is not possible, because COM
+            // prefers INPROC.**
             let obj: windows::core::IUnknown =
                 match CoCreateInstance(&guid, None, CLSCTX_LOCAL_SERVER) {
                     Ok(o) => o,
@@ -648,11 +681,14 @@ mod com {
             initialize_handler_object(&obj, file_path)?;
             let handler: IPreviewHandler = obj.cast()?;
 
-            // **holder はここまで済んでから作る。** holder は UI スレッドの窓の子なので、作った
-            // 時点で両スレッドが結ばれ、UI 側の同期の窓操作（ホストの破棄など）がこのスレッドを
-            // 待つようになる。上の初期化はファイルを同期 I/O で開く（NAS なら数十秒止まり、その
-            // 間メッセージを汲まない）ので、その間に結ばれていると UI まで止まる。作った値は
-            // すぐ UI へ見せる——この先（`DoPreview`）で止まっても UI はそれを隠せる。
+            // **Create the holder only after everything up to here is done.** The holder is a child
+            // of a UI-thread window, so the moment it is created the two threads are tied together
+            // and the UI side's synchronous window operations (destroying the host, and so on)
+            // come to wait for this thread. The initialization above opens the file with
+            // synchronous I/O (on a NAS it stalls for tens of seconds, during which messages are
+            // not pumped), so if they were tied during that time the UI would stall too. The value
+            // that was made is shown to the UI immediately — even if it stalls beyond this point
+            // (`DoPreview`), the UI can hide it.
             let holder = CreateWindowExW(
                 Default::default(),
                 w!("Static"),
@@ -688,14 +724,16 @@ mod com {
         }
     }
 
-    /// プレビューハンドラーの COM オブジェクトを、対応する初期化インターフェースで初期化する。
+    /// Initializes the COM object of a preview handler with the initialization interface it
+    /// supports.
     ///
-    /// `IInitializeWithFile`（実ファイルパス）→ `IInitializeWithItem`（`IShellItem`）→
-    /// `IInitializeWithStream`（`IStream`）の順に試し、いずれもハンドラーが実装していなければ
-    /// `E_NOINTERFACE` を返す（Adobe は Stream のみ実装）。すべて読み取り専用（`STGM_READ`）で開く。
+    /// It tries `IInitializeWithFile` (a real file path) → `IInitializeWithItem` (`IShellItem`) →
+    /// `IInitializeWithStream` (`IStream`) in that order, and returns `E_NOINTERFACE` if the
+    /// handler implements none of them (Adobe implements only Stream). Everything is opened
+    /// read-only (`STGM_READ`).
     ///
     /// # Safety
-    /// STA を初期化したスレッドから呼ぶこと。
+    /// Call it from a thread that has initialized an STA.
     unsafe fn initialize_handler_object(
         obj: &windows::core::IUnknown,
         file_path: &Path,
@@ -718,18 +756,18 @@ mod com {
                 .collect();
             let path_pcwstr = PCWSTR(wide.as_ptr());
 
-            // 1. IInitializeWithFile（最も一般的・実ファイルパスを直接渡す）。
+            // 1. IInitializeWithFile (the most common; passes a real file path directly).
             if let Ok(init) = obj.cast::<IInitializeWithFile>() {
                 return init.Initialize(path_pcwstr, STGM_READ.0);
             }
 
-            // 2. IInitializeWithItem（IShellItem 経由）。
+            // 2. IInitializeWithItem (via IShellItem).
             if let Ok(init) = obj.cast::<IInitializeWithItem>() {
                 let item: IShellItem = SHCreateItemFromParsingName(path_pcwstr, None)?;
                 return init.Initialize(&item, STGM_READ.0);
             }
 
-            // 3. IInitializeWithStream（読み取り専用の IStream 経由）。
+            // 3. IInitializeWithStream (via a read-only IStream).
             if let Ok(init) = obj.cast::<IInitializeWithStream>() {
                 let stream = SHCreateStreamOnFileEx(
                     path_pcwstr,
@@ -783,7 +821,7 @@ mod tests {
             panic!("should start")
         };
         t.on_tick(t0 + HANDLER_TIMEOUT);
-        // 遅れて成功しても映さない（既にフォールバックを出している）。
+        // Even if it succeeds late, it is not shown (the fallback is already displayed).
         assert_eq!(t.on_done(id, true), DoneAction::Discard);
         assert!(!t.is_quarantined(A));
         assert!(matches!(t.begin(A, t0), Begin::Start(_)));
@@ -803,14 +841,18 @@ mod tests {
         assert!(t.is_quarantined(A) && t.is_quarantined(B));
 
         assert_eq!(t.on_done(first, false), DoneAction::Discard);
-        assert!(!t.is_quarantined(A), "1 本戻れば A は動いている");
-        assert!(t.is_quarantined(B), "別のハンドラーの隔離は残す");
+        assert!(!t.is_quarantined(A), "once one returns, A is running");
+        assert!(
+            t.is_quarantined(B),
+            "the quarantine of another handler remains"
+        );
         assert_eq!(t.on_done(other, false), DoneAction::Discard);
         assert!(!t.is_quarantined(B));
     }
 
-    /// 同じハンドラーで放棄が複数本あっても、1 本戻れば隔離をまるごと解く。上限 1 のもとでは
-    /// `begin` 経由で 2 本並ばないので、表へ直接積んで押さえる（上限を上げたときの保険）。
+    /// Even with several abandoned sessions for the same handler, once one returns the quarantine
+    /// is lifted entirely. Under a limit of 1, two are not lined up through `begin`, so they are
+    /// pushed into the table directly to pin this down (insurance for when the limit is raised).
     #[test]
     fn one_returning_session_lifts_quarantine_even_with_several_hung() {
         let mut t = SessionTable::default();
@@ -818,7 +860,7 @@ mod tests {
         t.hung.insert(2, A);
         t.hung.insert(3, B);
         assert_eq!(t.on_done(1, true), DoneAction::Discard);
-        assert!(!t.is_quarantined(A), "残りの 1 本を待たない");
+        assert!(!t.is_quarantined(A), "does not wait for the other one");
         assert!(t.is_quarantined(B));
         assert_eq!(t.on_done(2, true), DoneAction::Discard);
     }
@@ -836,7 +878,7 @@ mod tests {
         assert_eq!(t.on_done(first, true), DoneAction::Discard);
         assert_eq!(t.on_done(second, true), DoneAction::Show);
 
-        // 内容が非ハンドラーへ差し替わった後の完了も映さない。
+        // A completion after the content was replaced by a non-handler is not shown either.
         let Begin::Start(third) = t.begin(A, t0) else {
             panic!()
         };
@@ -846,7 +888,8 @@ mod tests {
 
     #[test]
     fn replaced_but_hung_session_still_quarantines() {
-        // 差し替えた側が締切までに戻らなければ、同じサロゲートへの次の生成も止まる。
+        // If the replaced side does not return by the deadline, the next creation for the same
+        // surrogate will hang too.
         let mut t = SessionTable::default();
         let t0 = Instant::now();
         let Begin::Start(_first) = t.begin(A, t0) else {
@@ -859,7 +902,7 @@ mod tests {
         assert_eq!(
             t.on_tick(t0 + HANDLER_TIMEOUT),
             None,
-            "映していないので切り替え不要"
+            "it is not shown, so no switch is needed"
         );
         assert!(t.is_quarantined(A));
         assert!(t.is_quarantined(B));
@@ -867,8 +910,9 @@ mod tests {
 
     #[test]
     fn abandoned_session_never_quarantines() {
-        // ワーカーを立てられなかったセッションは完了が届かない。締切の表に残ると、締切を
-        // 過ぎたところでその CLSID を恒久に隔離してしまう。
+        // A session whose worker could not be started never gets a completion. If it remained in
+        // the table of deadlines, that CLSID would be quarantined permanently once the deadline
+        // passed.
         let mut t = SessionTable::default();
         let t0 = Instant::now();
         let Begin::Start(id) = t.begin(A, t0) else {
@@ -901,12 +945,12 @@ mod tests {
         assert_eq!(t.begin(A, t0 + HANDLER_TIMEOUT), Begin::Quarantined);
         assert!(
             !t.is_watching(),
-            "隔離中は締切を張らない（スレッドを立てない）"
+            "no deadline is set while quarantined (no thread is started)"
         );
         assert!(matches!(t.begin(B, t0), Begin::Start(_)));
     }
 
-    // ─── 同じハンドラーの並行生成の上限（#2482） ───
+    // ─── The limit on concurrent creations of the same handler (#2482) ───
 
     #[test]
     fn second_load_of_same_clsid_is_deferred_until_first_returns() {
@@ -918,23 +962,28 @@ mod tests {
         assert_eq!(
             t.begin(A, t0),
             Begin::Deferred,
-            "先行が走っている間は立てない"
+            "does not start while the earlier one is running"
         );
         assert_eq!(
             t.begin(A, t0),
             Begin::Deferred,
-            "後の要求が保留を上書きする"
+            "a later request overwrites the held-back one"
         );
         assert_eq!(t.current(), None);
         assert_eq!(t.poll_pending(t0), Pending::Waiting);
 
-        // 先行は差し替え済みなので映さないが、空いたので保留が始まる。
+        // The earlier one has been replaced so it is not shown, but a slot opened, so the
+        // held-back request starts.
         assert_eq!(t.on_done(first, true), DoneAction::Discard);
         let Pending::Start(latest) = t.poll_pending(t0) else {
-            panic!("先行が戻れば保留が始まる")
+            panic!("the held-back request starts when the earlier one returns")
         };
         assert_eq!(t.current(), Some(latest));
-        assert_eq!(t.poll_pending(t0), Pending::Idle, "保留は 1 回だけ始まる");
+        assert_eq!(
+            t.poll_pending(t0),
+            Pending::Idle,
+            "the held-back request starts only once"
+        );
         assert_eq!(t.on_done(latest, true), DoneAction::Show);
     }
 
@@ -947,14 +996,15 @@ mod tests {
         assert_eq!(
             t.on_tick(t0 + HANDLER_TIMEOUT),
             None,
-            "映すべきものは保留側なのでセッションの切り替えは無い"
+            "what should be shown is the held-back side, so no session switch"
         );
         assert_eq!(t.poll_pending(t0 + HANDLER_TIMEOUT), Pending::Quarantined);
         assert_eq!(t.poll_pending(t0 + HANDLER_TIMEOUT), Pending::Idle);
         assert!(!t.is_watching());
     }
 
-    /// 止まったハンドラーへ締切まで選択を送り続けても、放棄するのは上限ぶんだけ（受け入れ条件）。
+    /// Even if selections keep being sent to a hung handler until the deadline, only the limit's
+    /// worth is abandoned (the acceptance criterion).
     #[test]
     fn rapid_selection_on_hung_handler_abandons_at_most_cap() {
         let mut t = SessionTable::default();
@@ -964,9 +1014,9 @@ mod tests {
             last = t0 + Duration::from_millis(i * 280);
             t.begin(A, last);
         }
-        assert!(t.loading.len() <= MAX_LOADING_PER_CLSID, "並べていない");
-        // **どの要求の締切も過ぎた時刻**で見回る。最初の締切だけで見ると、上限が無くても
-        // 期限切れは 1 本しか数えられない。
+        assert!(t.loading.len() <= MAX_LOADING_PER_CLSID, "not lined up");
+        // Watch at **a time past the deadline of every request**. Looking only at the first
+        // deadline would count just one expiry even without a limit.
         t.on_tick(last + HANDLER_TIMEOUT);
         assert_eq!(t.hung.len(), MAX_LOADING_PER_CLSID);
         assert!(!t.is_watching());
@@ -990,13 +1040,17 @@ mod tests {
         assert_eq!(t.begin(A, t0), Begin::Deferred);
         t.release_current();
         assert_eq!(t.on_done(first, true), DoneAction::Discard);
-        assert_eq!(t.poll_pending(t0), Pending::Idle, "手放した要求は始めない");
+        assert_eq!(
+            t.poll_pending(t0),
+            Pending::Idle,
+            "a request that was let go is not started"
+        );
         assert!(!t.is_watching());
     }
 
-    // ─── ワーカー ───
+    // ─── The worker ───
 
-    /// 合図が来るまで生成を止めておく偽のローダー。
+    /// A fake loader that holds creation until a signal arrives.
     struct GatedLoader {
         gate: Receiver<bool>,
         unloaded: Arc<AtomicBool>,
@@ -1038,9 +1092,10 @@ mod tests {
         )
     }
 
-    /// 生成を関門で止めたまま `start` が**戻ってくること自体**が「待たない」ことの証明になる
-    /// （待つ実装ならここで永久に止まる）。所要時間は表明しない——負荷の高い機械では
-    /// スレッドの起動だけで数百 ms かかり、遅延の検査に化ける（#1689）。
+    /// With creation held at the gate, **`start` returning at all** is the proof that it "does not
+    /// wait" (an implementation that waits would hang here forever). The elapsed time is not
+    /// asserted — on a heavily loaded machine starting the thread alone takes several hundred ms,
+    /// and that turns it into a check on latency (#1689).
     #[test]
     fn blocking_loader_does_not_block_start() {
         let (gate, loader, _) = gated();
@@ -1057,17 +1112,18 @@ mod tests {
         assert_eq!(
             done_rx.recv_timeout(Duration::from_millis(200)),
             Err(RecvTimeoutError::Timeout),
-            "止まっている間は完了しない"
+            "does not complete while held"
         );
         assert_eq!(session.outcome(), Outcome::Pending);
         gate.send(true).unwrap();
         done_rx
             .recv_timeout(ASYNC_RESULT_TIMEOUT)
-            .expect("合図の後に完了が届く");
+            .expect("the completion arrives after the signal");
         assert_eq!(session.outcome(), Outcome::Ok);
     }
 
-    /// 止まったワーカーの破棄が戻ってくること自体が「待たない」ことの証明（同上）。
+    /// The disposal of a hung worker returning at all is the proof that it "does not wait" (same as
+    /// above).
     #[test]
     fn dispose_of_hung_session_returns_immediately() {
         let (gate, loader, unloaded) = gated();
@@ -1084,10 +1140,12 @@ mod tests {
         session.dispose();
         drop(session);
         assert!(!unloaded.load(Ordering::SeqCst));
-        // 戻ってきたら、先に投函しておいた Unload を拾って片付ける。
+        // When it comes back, it picks up the Unload posted earlier and cleans up.
         gate.send(true).unwrap();
-        done_rx.recv_timeout(ASYNC_RESULT_TIMEOUT).expect("完了");
-        crate::tests::wait::until(|| unloaded.load(Ordering::SeqCst), "戻った後の Unload");
+        done_rx
+            .recv_timeout(ASYNC_RESULT_TIMEOUT)
+            .expect("completion");
+        crate::tests::wait::until(|| unloaded.load(Ordering::SeqCst), "Unload after returning");
     }
 
     #[test]
@@ -1104,7 +1162,9 @@ mod tests {
         )
         .expect("spawn");
         gate.send(false).unwrap();
-        done_rx.recv_timeout(ASYNC_RESULT_TIMEOUT).expect("完了");
+        done_rx
+            .recv_timeout(ASYNC_RESULT_TIMEOUT)
+            .expect("completion");
         assert_eq!(session.outcome(), Outcome::Failed);
     }
 }

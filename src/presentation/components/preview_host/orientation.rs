@@ -1,56 +1,61 @@
-//! 画像プレビューの向き（回転と反転、#1488）。
+//! The orientation of the image preview (rotation and flipping, #1488).
 //!
-//! Win32 に触れない純粋な計算だけを置く。ホスト（[`super`]）は向きが変わったときにだけ
-//! [`Orientation::transform_pbgra`] で並べ替えた DIB を 1 枚作り、以降の `WM_PAINT` は
-//! その DIB を今までどおり `AlphaBlend` するだけになる。
+//! This holds only pure computation that does not touch Win32. The host ([`super`]) builds one
+//! rearranged DIB with [`Orientation::transform_pbgra`] only when the orientation changes, and
+//! every later `WM_PAINT` just `AlphaBlend`s that DIB as before.
 //!
-//! ## なぜ「描くときに回す」ではなく「1 枚作り直す」なのか
+//! ## Why "rebuild one DIB" rather than "rotate while drawing"
 //!
-//! 描画は `AlphaBlend`（`AC_SRC_ALPHA`）の 1 呼び出しで、透過 PNG をホストの地へ正しく重ねる
-//! ことがこの API を選んでいる理由である。ところが `AlphaBlend` は**負の幅（＝反転）も回転も
-//! 受け付けない**——`StretchBlt` の負の幅も `SetWorldTransform` も効かない。回した絵を出す道は
-//! 「元のピクセルを並べ替えた DIB をもう 1 枚持つ」しかなく、それは向きを変えた瞬間にだけ
-//! 走る操作なので、毎フレームの費用にはならない。
+//! Drawing is a single `AlphaBlend` call (`AC_SRC_ALPHA`), and compositing a transparent PNG
+//! correctly over the host's background is the reason this API was chosen. But `AlphaBlend`
+//! accepts **neither a negative width (= flipping) nor rotation** — a negative width in
+//! `StretchBlt` and `SetWorldTransform` do not work either. The only way to show a rotated image
+//! is to keep one more DIB with the original pixels rearranged, and that operation runs only at
+//! the moment the orientation changes, so it is not a per-frame cost.
 //!
-//! 並べ替えた DIB は幅と高さが**実際に入れ替わっている**ので、[`super::image_view::ImageView`]
-//! （倍率・パン・フィット・クランプ）は 1 行も変えずにそのまま正しく動く。向きを知っている
-//! 必要があるのはこのモジュールと、DIB を作り直すところだけになる。
+//! The rearranged DIB has its width and height **actually swapped**, so
+//! [`super::image_view::ImageView`] (zoom, pan, fit, clamp) keeps working correctly without
+//! changing a single line. Only this module and the place that rebuilds the DIB need to know the
+//! orientation.
 //!
-//! ## 状態は「四半回転の回数」と「鏡像かどうか」の 2 つ
+//! ## The state is two things: "the number of quarter turns" and "whether it is mirrored"
 //!
-//! 回転 4 通り × 反転の有無で 8 通り、これは正方形の対称性（二面体群 D4）そのものである。
-//! 「左右反転フラグ」と「上下反転フラグ」を別々に持つと、90 度回した後の左右反転が上下反転に
-//! なる（回転と鏡像が可換でない）ことを表せず、操作の順番で結果が食い違う。ここでは
+//! 4 rotations × with or without flipping give 8 orientations, which is exactly the symmetry of a
+//! square (the dihedral group D4). Holding a "horizontal flip flag" and a "vertical flip flag"
+//! separately cannot express that a horizontal flip after a 90-degree turn becomes a vertical flip
+//! (rotation and mirroring do not commute), and the result would differ with the order of
+//! operations. Here everything is reduced to a single convention:
 //!
-//! > **元画像へ、まず鏡像（[`Orientation::mirrored`] のとき）を適用し、
-//! > 次に時計回りへ [`Orientation::turns`] 回だけ四半回転する**
+//! > **Apply the mirror to the original image first (when [`Orientation::mirrored`]), then
+//! > rotate it clockwise by [`Orientation::turns`] quarter turns**
 //!
-//! という 1 つの規約に畳んである。利用者の操作（右回転・左回転・左右反転・上下反転）は
-//! すべて「今の向きの**出力**へさらに変換を掛ける」ものなので、この表現へ落とすときに
-//! 反交換関係（`H ∘ R = R⁻¹ ∘ H`）が効く。各メソッドの式はそこから導いた。
+//! The user's operations (rotate right, rotate left, flip horizontally, flip vertically) all
+//! "apply a further transform to the **output** of the current orientation", so the
+//! anti-commutation relation (`H ∘ R = R⁻¹ ∘ H`) comes into play when they are reduced to this
+//! representation. The formula in each method was derived from it.
 
-/// 画像プレビューの向き。[`Orientation::IDENTITY`] が元のままを表す。
+/// The orientation of the image preview. [`Orientation::IDENTITY`] means unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Orientation {
-    /// 時計回りの四半回転の回数（0〜3）。**鏡像を適用した後に**掛ける。
+    /// The number of clockwise quarter turns (0 to 3). Applied **after the mirror**.
     turns: u8,
-    /// 左右の鏡像。**回転より先に**適用する。
+    /// The horizontal mirror. Applied **before the rotation**.
     mirrored: bool,
 }
 
 impl Orientation {
-    /// 元画像のままの向き。
+    /// The orientation of the original image, unchanged.
     pub const IDENTITY: Self = Self {
         turns: 0,
         mirrored: false,
     };
 
-    /// 元画像のままか（＝並べ替えた DIB を作る必要が無いか）。
+    /// Whether the image is unchanged (= whether no rearranged DIB needs to be built).
     pub fn is_identity(self) -> bool {
         self == Self::IDENTITY
     }
 
-    /// 表示中の絵を時計回りへ 90 度回す。
+    /// Rotates the displayed image 90 degrees clockwise.
     pub fn rotate_cw(self) -> Self {
         Self {
             turns: (self.turns + 1) % 4,
@@ -58,7 +63,7 @@ impl Orientation {
         }
     }
 
-    /// 表示中の絵を反時計回りへ 90 度回す。
+    /// Rotates the displayed image 90 degrees counterclockwise.
     pub fn rotate_ccw(self) -> Self {
         Self {
             turns: (self.turns + 3) % 4,
@@ -66,10 +71,11 @@ impl Orientation {
         }
     }
 
-    /// 表示中の絵を左右反転する。
+    /// Flips the displayed image horizontally.
     ///
-    /// 出力へ水平鏡像 `H` を掛けるので `H ∘ Rᵗ ∘ Mᵐ` になる。`H ∘ Rᵗ = R⁻ᵗ ∘ H` で `H` を
-    /// 右へ送ると `R⁻ᵗ ∘ Mᵐ⁺¹`——**回転の向きが裏返り、鏡像が反転する**。
+    /// The horizontal mirror `H` is applied to the output, giving `H ∘ Rᵗ ∘ Mᵐ`. Moving `H` to
+    /// the right with `H ∘ Rᵗ = R⁻ᵗ ∘ H` gives `R⁻ᵗ ∘ Mᵐ⁺¹` — **the direction of the rotation
+    /// is reversed and the mirror is toggled**.
     pub fn flip_horizontal(self) -> Self {
         Self {
             turns: (4 - self.turns) % 4,
@@ -77,9 +83,10 @@ impl Orientation {
         }
     }
 
-    /// 表示中の絵を上下反転する。
+    /// Flips the displayed image vertically.
     ///
-    /// 垂直鏡像は `V = R² ∘ H` なので、[`Self::flip_horizontal`] の式へさらに半回転が乗る。
+    /// The vertical mirror is `V = R² ∘ H`, so a further half turn is added to the formula of
+    /// [`Self::flip_horizontal`].
     pub fn flip_vertical(self) -> Self {
         Self {
             turns: (6 - self.turns) % 4,
@@ -87,7 +94,8 @@ impl Orientation {
         }
     }
 
-    /// この向きで出力される寸法。四半回転が奇数回なら幅と高さが入れ替わる。
+    /// The dimensions output in this orientation. An odd number of quarter turns swaps the width
+    /// and the height.
     pub fn output_size(self, width: i32, height: i32) -> (i32, i32) {
         if self.turns % 2 == 1 {
             (height, width)
@@ -96,14 +104,16 @@ impl Orientation {
         }
     }
 
-    /// 32bpp のピクセル列（トップダウン・行の詰め物なし）をこの向きへ並べ替える。
+    /// Rearranges a 32bpp pixel array (top-down, no row padding) into this orientation.
     ///
-    /// 画素の値には触れないので、呼び出し側が渡すのが PBGRA なら戻り値も PBGRA のまま
-    /// （`AlphaBlend` にそのまま渡せる）。戻り値の長さは常に `width * height` で、
-    /// 並びは [`Self::output_size`] の寸法に対するトップダウンになる。
+    /// It does not touch the pixel values, so if the caller passes PBGRA the return value is
+    /// still PBGRA (it can be passed to `AlphaBlend` as is). The length of the return value is
+    /// always `width * height`, and the order is top-down for the dimensions of
+    /// [`Self::output_size`].
     ///
-    /// `src` が `width * height` に満たないときは空を返す（呼び出し側で扱えない DIB を
-    /// 掴んだときに、ここで境界外を読まないための門）。
+    /// When `src` is shorter than `width * height` it returns an empty vector (a gate so that
+    /// this function does not read out of bounds when the caller has grabbed a DIB it cannot
+    /// handle).
     pub fn transform_pbgra(self, src: &[u32], width: i32, height: i32) -> Vec<u32> {
         let (w, h) = (width.max(0) as usize, height.max(0) as usize);
         if w == 0 || h == 0 || src.len() < w * h {
@@ -114,10 +124,12 @@ impl Orientation {
         let mut dst = vec![0u32; w * h];
         for y in 0..h {
             for x in 0..w {
-                // 鏡像は回転より先。ここで x を折り返してから、下の式へ入れる。
+                // The mirror comes before the rotation. Reflect x here, then feed it to the
+                // formula below.
                 let mx = if self.mirrored { w - 1 - x } else { x };
-                // 四半回転を回数ぶん畳んだ閉じた式（1 回ずつ回すループと同じ結果）。
-                // 奇数回では出力の幅が h になるので、`ow` を使って添字を組む。
+                // A closed form that collapses the quarter turns into one expression (the same
+                // result as a loop that rotates once at a time). With an odd count the output width
+                // is h, so the index is built with `ow`.
                 let (dx, dy) = match self.turns {
                     0 => (mx, y),
                     1 => (h - 1 - y, mx),
@@ -135,7 +147,8 @@ impl Orientation {
 mod tests {
     use super::*;
 
-    /// 2×3（幅 2・高さ 3）の既知パターン。値そのものが「元の位置」を表す。
+    /// A known 2×3 pattern (width 2, height 3). The value itself represents the "original
+    /// position".
     ///
     /// ```text
     /// 0 1
@@ -148,7 +161,7 @@ mod tests {
         (0..6).collect()
     }
 
-    /// 見やすさのため、変換結果を行ごとの `Vec` にして返す。
+    /// For readability, returns the transform result as one `Vec` per row.
     fn rows(o: Orientation) -> Vec<Vec<u32>> {
         let out = o.transform_pbgra(&src(), W, H);
         let (ow, oh) = o.output_size(W, H);
@@ -169,7 +182,8 @@ mod tests {
 
     #[test]
     fn rotate_cw_and_ccw_are_inverses() {
-        // 8 通りすべてから往復して戻ることを見る（片方向だけ実装がずれていると落ちる）。
+        // Check that a round trip from all 8 orientations comes back (this fails if the
+        // implementation is off in just one direction).
         for o in all_orientations() {
             assert_eq!(o.rotate_cw().rotate_ccw(), o, "{o:?}");
             assert_eq!(o.rotate_ccw().rotate_cw(), o, "{o:?}");
@@ -184,19 +198,22 @@ mod tests {
         }
     }
 
-    /// **回転と反転は可換でない。** 「左右反転フラグ」と「上下反転フラグ」を回転と独立に持つ
-    /// 実装はこの 2 つを同じ向きにしてしまう（90 度回した後の左右反転は、回す前の左右反転とは
-    /// 別物で、見た目には上下反転になる）。
+    /// **Rotation and flipping do not commute.** An implementation that holds a "horizontal flip
+    /// flag" and a "vertical flip flag" independently of the rotation makes these two the same
+    /// orientation (a horizontal flip after a 90-degree turn is not the same as a horizontal
+    /// flip before the turn, and it looks like a vertical flip).
     #[test]
     fn a_flip_after_a_quarter_turn_is_not_the_same_as_before_it() {
         let after = Orientation::IDENTITY.rotate_cw().flip_horizontal();
         let before = Orientation::IDENTITY.flip_horizontal().rotate_cw();
         assert_ne!(after, before);
-        // 実際の見え方でも別物であることを画素で押さえる（表現だけの違いではない）。
+        // Pin down with pixels that they also look different (not just a difference in
+        // representation).
         assert_ne!(rows(after), rows(before));
     }
 
-    /// 上下反転は「半回転 ＋ 左右反転」と同じ。式の導出（`V = R² ∘ H`）を固定する。
+    /// A vertical flip is the same as "half turn + horizontal flip". This pins down the derivation
+    /// of the formula (`V = R² ∘ H`).
     #[test]
     fn a_vertical_flip_is_a_half_turn_plus_a_horizontal_flip() {
         for o in all_orientations() {
@@ -215,50 +232,52 @@ mod tests {
         assert_eq!(o.rotate_cw().output_size(W, H), (3, 2));
         assert_eq!(o.rotate_cw().rotate_cw().output_size(W, H), (2, 3));
         assert_eq!(o.rotate_ccw().output_size(W, H), (3, 2));
-        // 鏡像だけでは入れ替わらない。
+        // A mirror alone does not swap them.
         assert_eq!(o.flip_horizontal().output_size(W, H), (2, 3));
     }
 
-    /// 8 通りすべての行き先を既知パターンで固定する。
+    /// Pins down the destination of all 8 orientations with a known pattern.
     ///
-    /// **転置と鏡像の取り違え**——「時計回り 90 度」のつもりが左右反転になっている、という
-    /// この種の実装で最も出やすい間違いは、ここでしか捕まらない（群の法則はどちらでも成り立つ）。
+    /// **Confusing a transpose with a mirror** — "rotate 90 degrees clockwise" that turns out to
+    /// be a horizontal flip, the mistake this kind of implementation makes most easily — is caught
+    /// only here (the group laws hold either way).
     #[test]
     fn transform_pbgra_moves_the_corner_pixel_to_the_expected_corner() {
         let id = Orientation::IDENTITY;
         assert_eq!(rows(id), vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
-        // 時計回り 90 度: 左下（4）が左上へ来る。
+        // 90 degrees clockwise: the bottom left (4) comes to the top left.
         assert_eq!(rows(id.rotate_cw()), vec![vec![4, 2, 0], vec![5, 3, 1]]);
-        // 180 度。
+        // 180 degrees.
         assert_eq!(
             rows(id.rotate_cw().rotate_cw()),
             vec![vec![5, 4], vec![3, 2], vec![1, 0]]
         );
-        // 反時計回り 90 度: 右上（1）が左上へ来る。
+        // 90 degrees counterclockwise: the top right (1) comes to the top left.
         assert_eq!(rows(id.rotate_ccw()), vec![vec![1, 3, 5], vec![0, 2, 4]]);
-        // 左右反転。
+        // Horizontal flip.
         assert_eq!(
             rows(id.flip_horizontal()),
             vec![vec![1, 0], vec![3, 2], vec![5, 4]]
         );
-        // 上下反転。
+        // Vertical flip.
         assert_eq!(
             rows(id.flip_vertical()),
             vec![vec![4, 5], vec![2, 3], vec![0, 1]]
         );
-        // 左右反転してから時計回り 90 度（＝転置）。
+        // Horizontal flip, then 90 degrees clockwise (= transpose).
         assert_eq!(
             rows(id.flip_horizontal().rotate_cw()),
             vec![vec![5, 3, 1], vec![4, 2, 0]]
         );
-        // 左右反転してから反時計回り 90 度。
+        // Horizontal flip, then 90 degrees counterclockwise.
         assert_eq!(
             rows(id.flip_horizontal().rotate_ccw()),
             vec![vec![0, 2, 4], vec![1, 3, 5]]
         );
     }
 
-    /// 並べ替えなので、出てくる画素の多重集合は必ず元と一致する（落とさない・重複させない）。
+    /// It is a rearrangement, so the multiset of output pixels always equals the original (none
+    /// dropped, none duplicated).
     #[test]
     fn transform_pbgra_preserves_every_pixel_value() {
         for o in all_orientations() {
@@ -276,20 +295,22 @@ mod tests {
         }
     }
 
-    /// 寸法と実データが食い違う DIB を掴んだときに、境界外を読まずに空で返す。
+    /// When a DIB whose dimensions and actual data disagree is grabbed, it returns empty without
+    /// reading out of bounds.
     #[test]
     fn a_short_or_degenerate_source_yields_nothing() {
         let o = Orientation::IDENTITY.rotate_cw();
         assert!(
             o.transform_pbgra(&[0, 1], W, H).is_empty(),
-            "画素が足りない"
+            "not enough pixels"
         );
         assert!(o.transform_pbgra(&src(), 0, 3).is_empty());
         assert!(o.transform_pbgra(&src(), 2, 0).is_empty());
         assert!(o.transform_pbgra(&src(), -1, 3).is_empty());
     }
 
-    /// 8 通りの向きを、操作の合成だけで（内部表現を直に組まずに）並べる。
+    /// Lists the 8 orientations by composing operations only (without building the internal
+    /// representation directly).
     fn all_orientations() -> Vec<Orientation> {
         let mut v = Vec::new();
         for mirrored in [false, true] {
@@ -305,10 +326,10 @@ mod tests {
             }
         }
         assert_eq!(v.len(), 8);
-        // 8 つが互いに異なる（＝表現が潰れていない）。
+        // The 8 are all different from each other (= the representation has not collapsed).
         for i in 0..v.len() {
             for j in (i + 1)..v.len() {
-                assert_ne!(v[i], v[j], "{i} と {j} が同じ向きになっている");
+                assert_ne!(v[i], v[j], "{i} and {j} are the same orientation");
             }
         }
         v

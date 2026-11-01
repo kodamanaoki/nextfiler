@@ -15,18 +15,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// セグメント間に置く Fluent のシェブロン（ChevronRight）。
+/// Fluent's chevron (ChevronRight) placed between segments.
 const GLYPH_CHEVRON_RIGHT: u16 = 0xE76C;
 
-/// 幅不足で先頭側を省略したときに描く記号。
+/// The mark drawn when leading segments are omitted for lack of width.
 const OVERFLOW_MARK: &str = "…";
 
-/// WM_PAINT ハンドラー。ダブルバッファリングで全セグメントを描画する。
+/// The WM_PAINT handler. Draws all the segments with double buffering.
 ///
-/// Mica 帯（#822）が有効なときは、帯の地を塗らずに 32bpp DIB（[`GlassBuffer`]）へ描き、
-/// 入力欄の島（#2609）だけを不透明化して載せる（島の外周と角丸の隅は Mica を透かす）。
-/// テキストは `DrawThemeTextEx`（アルファ保持）で島の上へ載せる。無効なときは
-/// 従来どおり DDB＋GDI の不透明描画へフォールバックする。
+/// When the Mica band (#822) is enabled, it draws into a 32bpp DIB ([`GlassBuffer`]) without
+/// painting the band's background, and puts only the input field's island (#2609) on it made
+/// opaque (the island's outer rim and the rounded corners let Mica show through). The text is
+/// placed over the island with `DrawThemeTextEx` (which preserves alpha). When disabled, it falls
+/// back to the opaque DDB + GDI drawing as before.
 pub(crate) unsafe fn paint(window: HWND, state: &BreadcrumbState) -> LRESULT {
     unsafe {
         let mut client_rect = RECT::default();
@@ -37,17 +38,19 @@ pub(crate) unsafe fn paint(window: HWND, state: &BreadcrumbState) -> LRESULT {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(window, &mut ps);
 
-        // Mica 有効時は 32bpp DIB へ描いて Mica を透かす。DIB 生成に失敗、または非 Mica の
-        // ときは下の従来 DDB 描画へフォールバックする。
+        // When Mica is enabled, draw into a 32bpp DIB to let Mica show through. If creating the DIB
+        // fails, or when not on Mica, fall back to the conventional DDB drawing below.
         if state.mica_active
             && let Some(buf) = GlassBuffer::begin(hdc, width, height)
         {
             paint_into(buf.hdc(), &client_rect, state, true);
-            // 島の領域を不透明化する（角丸の外周はアルファ 0 のまま Mica を透かす）。
+            // Make the island's area opaque (the rounded outer rim stays at alpha 0 and lets Mica
+            // show through).
             //
-            // GDI+ の塗りはアルファ 255 を自分で書くので通常経路では冗長だが、GDI+ が
-            // 使えない環境のフォールバック（GDI の `FillRect`）は書かない。島が透けると
-            // 文字が読めなくなるため、経路によらずここで立てる（DriveBar の paint と同型）。
+            // A GDI+ fill writes alpha 255 itself, so this is redundant on the normal route, but
+            // the fallback for environments where GDI+ is unavailable (GDI's `FillRect`) does not.
+            // If the island were see-through the text would become unreadable, so it is set here
+            // regardless of the route (the same shape as DriveBar's paint).
             let (field, radius) = field_layout(client_rect, state.dpi, state.colors.high_contrast);
             buf.opacify_round_rect(field, radius);
             buf.commit(hdc);
@@ -55,7 +58,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &BreadcrumbState) -> LRESULT {
             return LRESULT(0);
         }
 
-        // 従来の DDB ダブルバッファ（非 Mica、またはフォールバック）。
+        // The conventional DDB double buffer (non-Mica, or the fallback).
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width, height);
         let old_bmp = SelectObject(mem_dc, bmp.into());
@@ -69,19 +72,20 @@ pub(crate) unsafe fn paint(window: HWND, state: &BreadcrumbState) -> LRESULT {
     }
 }
 
-/// バッファ DC（`hdc`）へ帯の中身を描く。`glass` のときは帯の地を塗らず（Mica を残す）、
-/// 島の上へテキストをアルファ付きで描く。島の不透明化（アルファ）は呼び出し側が
-/// `opacify_round_rect` で行う。
+/// Draws the contents of the bar into the buffer DC (`hdc`). When `glass`, the bar's background is
+/// not painted (Mica is left in place) and the text is drawn over the island with alpha. Making
+/// the island opaque (alpha) is done by the caller with `opacify_round_rect`.
 unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glass: bool) {
     unsafe {
         if !glass {
-            // 非 Mica は従来どおり不透明背景を敷く。
+            // Non-Mica lays down an opaque background as before.
             let bg_brush = CreateSolidBrush(state.colors.bg);
             let _ = FillRect(hdc, client_rect, bg_brush);
             let _ = DeleteObject(bg_brush.into());
         }
 
-        // hover / pressed バックプレートと同じ GDI+ の描画面。島もこれで描く。
+        // The same GDI+ drawing surface as the hover / pressed backplate. The island is drawn with
+        // it too.
         let canvas = AaCanvas::new(hdc);
         let (field, radius) = field_layout(*client_rect, state.dpi, state.colors.high_contrast);
         draw_field(
@@ -95,10 +99,12 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glas
 
         let _ = SetBkMode(hdc, TRANSPARENT);
 
-        // グラス時はテーマハンドルを 1 枚だけ開いて全テキストで使い回す（非グラス時は使わない）。
+        // On glass, open just one theme handle and reuse it for all the text (not used when not on
+        // glass).
         let text_theme = if glass { Some(TextTheme::open()) } else { None };
 
-        // hover / pressed バックプレートはアンチエイリアス角丸で描く（グラス上でもアルファ 255）。
+        // The hover / pressed backplates are drawn with anti-aliased rounded corners (alpha 255 on
+        // glass too).
         if state.overflow_rect.is_some() {
             draw_overflow_mark(hdc, canvas.as_ref(), state, text_theme.as_ref());
         }
@@ -119,8 +125,9 @@ unsafe fn paint_into(hdc: HDC, client_rect: &RECT, state: &BreadcrumbState, glas
     }
 }
 
-/// 島の (面, 枠) の色。非 HC は面を `field_bg` から `field_hover_bg` へ `hover_alpha` で補間し、
-/// HC（#905）は面を変えず、hover 中だけ枠を `hover_stroke` にする（DriveBar と同じ規則）。
+/// The (surface, border) colors of the island. Non-HC interpolates the surface from `field_bg` to
+/// `field_hover_bg` by `hover_alpha`; HC (#905) leaves the surface unchanged and makes the border
+/// `hover_stroke` only while hovered (the same rule as DriveBar).
 fn field_paint_colors(colors: &BreadcrumbColors, hover_alpha: f32) -> (COLORREF, COLORREF) {
     if colors.high_contrast {
         let border = if hover_alpha > 0.0 {
@@ -137,11 +144,12 @@ fn field_paint_colors(colors: &BreadcrumbColors, hover_alpha: f32) -> (COLORREF,
     }
 }
 
-/// 入力欄の島（#2609）を描く。面は `field_bg`、縁は `field_border` の 1px 枠。
+/// Draws the input field's island (#2609). The surface is `field_bg` and the edge is a 1px frame of
+/// `field_border`.
 ///
-/// グラス上でもアルファ 255 で載るよう GDI+ の角丸塗りを使う（無いときは GDI 矩形で、
-/// 不透明化は呼び出し側の `opacify_round_rect` が担う）。帯全体への hover は
-/// `hover_alpha`（0..=1）で面（HC では枠）の色へ反映する。
+/// To sit at alpha 255 on glass too, it uses GDI+'s rounded fill (without it, a GDI rectangle,
+/// and making it opaque is the job of the caller's `opacify_round_rect`). Hover over the whole bar
+/// is reflected into the color of the surface (the border in HC) by `hover_alpha` (0..=1).
 unsafe fn draw_field(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -169,14 +177,15 @@ unsafe fn draw_field(
     }
 }
 
-/// hover / 押下のバックプレートを描く。
+/// Draws the hover / pressed backplate.
 ///
-/// 角丸はリスト/ツリーの選択（#675）と揃えて 2px。グラス上でもアルファ 255 で載るよう、
-/// GDI の `FillRgn` ではなく GDI+ の角丸塗りを使う（GDI+ が使えないフォールバック時のみ
-/// GDI 矩形へ落ちる）。
+/// The rounded corners are 2px, matching the list / tree selection (#675). To sit at alpha 255 on
+/// glass too, it uses GDI+'s rounded fill rather than GDI's `FillRgn` (only in the fallback where
+/// GDI+ is unavailable does it drop to a GDI rectangle).
 ///
-/// ハイコントラスト（#905）では角丸を落とし、塗りの代わりに `hover_stroke` の 1px 枠で
-/// 示す。ラベルは地の文字色のまま読めるので、面を作らないほうが確実。
+/// In high contrast (#905) the rounded corners are dropped and, instead of a fill, it is shown
+/// with a 1px frame of `hover_stroke`. The label stays readable in the background's text color, so
+/// not creating a surface is safer.
 unsafe fn draw_backplate(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -187,7 +196,8 @@ unsafe fn draw_backplate(
 ) {
     unsafe {
         let colors = &state.colors;
-        // 押下は手応えなので待たせない。hover だけを濃さで表す（#682）。
+        // A press is tactile feedback, so it is not made to wait. Only hover is expressed by
+        // density (#682).
         let alpha = if is_pressed { 1.0 } else { hover_alpha };
         if alpha <= 0.0 {
             return;
@@ -209,8 +219,9 @@ unsafe fn draw_backplate(
             return;
         }
         let radius = BREADCRUMB_CORNER_RADIUS * state.dpi as i32 / 96;
-        // バックプレートは島（`field_bg`、不透明）の上に載る。GDI+ が使えるならアルファ付きで
-        // 重ね、無いときだけ島の面との補間へ落とす（`alpha == 1` で従来の不透明塗りに一致する）。
+        // The backplate sits on top of the island (`field_bg`, opaque). If GDI+ is available it is
+        // overlaid with alpha, and only when it is not does it fall to interpolating with the
+        // island's surface (at `alpha == 1` this matches the conventional opaque fill).
         match canvas {
             Some(c) => c.fill_round_rect_alpha(rect, radius, bg, (alpha * 255.0).round() as u8),
             None => {
@@ -222,10 +233,10 @@ unsafe fn draw_backplate(
     }
 }
 
-/// 省略記号を帯の左端へ描く。
+/// Draws the ellipsis at the left end of the bar.
 ///
-/// 「左に続きがある」ことを示すとともに、クリックで省略された祖先のフライアウトを出す
-/// 入口でもある（#825）ため、hover / 押下のバックプレートを持つ。
+/// It indicates that "there is more to the left" and is also the entry point that shows the
+/// flyout of the omitted ancestors on click (#825), so it has hover / pressed backplates.
 unsafe fn draw_overflow_mark(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -260,7 +271,7 @@ unsafe fn draw_overflow_mark(
     }
 }
 
-/// セグメント 1 つ（バックプレート + ラベル + 直後のシェブロン）を描画する。
+/// Draws one segment (backplate + label + the chevron right after it).
 unsafe fn draw_segment(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -283,7 +294,7 @@ unsafe fn draw_segment(
             state,
         );
 
-        // ラベル
+        // The label
         if !state.font.is_invalid() {
             SelectObject(hdc, state.font.into());
         }
@@ -302,10 +313,12 @@ unsafe fn draw_segment(
             }
         }
 
-        // 直後のシェブロン。HICON を都度作らず、アイコンフォントのまま描く。
+        // The chevron right after it. No HICON is created each time; it is drawn with the icon font
+        // as it is.
         if let Some(chevron_rect) = layout.chevron_rect {
-            // 押せる要素（子フォルダーのフライアウト, #825）なので hover / 押下を返す。
-            // 子一覧の取得待ち（`pending_chevron`）も押下として描き、待っていることを見せる。
+            // It is a pressable element (the child folders' flyout, #825), so it responds to hover
+            // / press. Waiting for the child list to be fetched (`pending_chevron`) is also drawn
+            // as pressed, to show that it is waiting.
             let chevron_zone = HitZone::Chevron(layout.index);
             let chevron_pressed =
                 state.pressed == Some(chevron_zone) || state.pending_chevron == Some(layout.index);
@@ -374,12 +387,16 @@ mod tests {
         let c = BreadcrumbColors::from_tokens(&ColorTokens::high_contrast(sys));
         assert_eq!(field_paint_colors(&c, 0.0), (c.field_bg, c.field_border));
         assert_eq!(field_paint_colors(&c, 0.3), (c.field_bg, c.hover_stroke));
-        assert_ne!(c.hover_stroke, c.field_border, "前提: 枠色が切り替わる");
+        assert_ne!(
+            c.hover_stroke, c.field_border,
+            "premise: the border color switches"
+        );
     }
 
-    /// Mica の島（#2609）: 描いて不透明化すると、島の中央はアルファ 255・角丸の隅は 0（Mica を
-    /// 透かす）になる。GDI+ 経路と GDI フォールバック経路の両方で同じ結果になること
-    /// （後者は描画がアルファを書かないので `opacify_round_rect` が無いと中央も 0 に落ちる）。
+    /// The Mica island (#2609): after drawing and making it opaque, the island's center has alpha
+    /// 255 and the rounded corners have 0 (letting Mica show through). The result must be the same
+    /// on both the GDI+ route and the GDI fallback route (the latter's drawing does not write
+    /// alpha, so without `opacify_round_rect` even the center would fall to 0).
     #[test]
     fn the_mica_field_is_opaque_inside_and_clear_at_the_corners() {
         let token = gdiplus::startup();
@@ -400,7 +417,7 @@ mod tests {
                     None
                 };
                 if use_gdiplus {
-                    assert!(canvas.is_some(), "GDI+ が使えない");
+                    assert!(canvas.is_some(), "GDI+ is unavailable");
                 }
                 draw_field(buf.hdc(), canvas.as_ref(), field, radius, &colors, 0.0);
                 buf.opacify_round_rect(field, radius);
@@ -410,11 +427,11 @@ mod tests {
             unsafe { buf.commit(HDC::default()) };
             assert_eq!(
                 center.3, 0xFF,
-                "use_gdiplus={use_gdiplus}: 島の中央が透ける"
+                "use_gdiplus={use_gdiplus}: the island's center is see-through"
             );
             assert_eq!(
                 corner.3, 0,
-                "use_gdiplus={use_gdiplus}: 角丸の隅が塗られている"
+                "use_gdiplus={use_gdiplus}: the rounded corner is painted"
             );
         }
         if let Some(t) = token {

@@ -1,17 +1,18 @@
-//! コマンドバー（#677）の項目を支援技術へ公開する（#1222）。
+//! Exposes the items of the command bar (#677) to assistive technology (#1222).
 //!
-//! COM の作法・child id の規約・WinEvent の送出は
-//! [`accessibility::bar`](crate::presentation::accessibility::bar) が持つ。ここが担うのは
-//! 「今どんなボタンが、どんな状態で並んでいるか」を数え上げることだけ。
+//! The COM conventions, the child id rules and the sending of WinEvents belong to
+//! [`accessibility::bar`](crate::presentation::accessibility::bar). All this module does is
+//! enumerate "which buttons are laid out now, and in what state".
 //!
-//! # child id は**宣言順**（配置順ではない）
+//! # The child id follows the **declaration order** (not the layout order)
 //!
-//! 帯の幅が足りないと後ろのボタンから落ちるため、実際に並べた配置（`layouts`）の添字は幅で
-//! 動く。これを child id にすると、ウィンドウ幅を変えただけで支援技術のキャッシュが別のボタンを
-//! 指す。そこで child id は実効構成の主ボタン列（`state.buttons`、#2604）の**宣言順 + 「…」**で
-//! 固定し、配置との
-//! 対応は [`layout_index_of`] / [`item_index_of`] が写す。両者は幅が足りているときしか
-//! 一致しない（`overflow_index` が `buttons.len()` とずれるのと同じ理由）。
+//! When the bar is too narrow, buttons drop from the back, so the index into the layout actually
+//! laid out (`layouts`) moves with the width. If that were the child id, merely changing the window
+//! width would make assistive technology's cache point at a different button. So the child id is
+//! fixed to the **declaration order + "…"** of the primary button list of the effective
+//! configuration (`state.buttons`, #2604), and the correspondence with the layout is mapped by
+//! [`layout_index_of`] / [`item_index_of`]. The two coincide only when the width is sufficient
+//! (the same reason `overflow_index` differs from `buttons.len()`).
 
 use super::state::CommandBarState;
 use super::{CLASS_NAME, commands, event_handler};
@@ -24,18 +25,18 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
 
-/// このバーの実装を共通プロバイダーへ渡す口。
+/// The hook that hands this bar's implementation to the common provider.
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
     focus_item: None,
 };
 
-/// 生きているコマンドバーの状態。既に無ければ `None`。
+/// The state of the live command bar. `None` if it no longer exists.
 ///
 /// # Safety
 ///
-/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+/// Assumes a single UI thread and no reentrancy, and is used only in short scopes.
 unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut CommandBarState> {
     if !bar::is_class(hwnd, CLASS_NAME) {
         return None;
@@ -43,11 +44,14 @@ unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut CommandBarState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CommandBarState).as_mut() }
 }
 
-/// 宣言順の項目インデックスを、実際に並べた配置（`layouts`）の添字へ写す。
+/// Maps an item index in declaration order to the index into the layout actually laid out
+/// (`layouts`).
 ///
-/// - 幅が足りずに落ちたボタンは配置を持たない（`None`）
-/// - 「…」は宣言順では末尾だが、配置では**並べた主ボタンの次**に来る
-/// - 1 個も並べられない幅では「…」も置かれない（`laid_out == 0`）
+/// - A button that dropped for lack of width has no layout (`None`)
+/// - The "…" is last in declaration order, but in the layout it comes **right after the primary
+///   buttons that were laid out**
+/// - At a width where not even one button can be laid out, the "…" is not placed either
+///   (`laid_out == 0`)
 fn layout_index_of(
     item: usize,
     primary_count: usize,
@@ -63,10 +67,11 @@ fn layout_index_of(
     (item < primary_shown).then_some(item)
 }
 
-/// [`layout_index_of`] の逆。配置の添字を宣言順の項目インデックスへ戻す。
+/// The inverse of [`layout_index_of`]. Maps an index into the layout back to an item index in
+/// declaration order.
 ///
-/// hover / 押下 / フォーカスはすべて配置の添字で持たれているため、通知（child id）へ載せる
-/// 前にこれで戻す。
+/// Hover / pressed / focus are all held as indices into the layout, so they are mapped back with
+/// this before being put into a notification (the child id).
 fn item_index_of(layout: usize, primary_count: usize, primary_shown: usize) -> Option<usize> {
     if layout == primary_shown {
         Some(primary_count)
@@ -77,11 +82,12 @@ fn item_index_of(layout: usize, primary_count: usize, primary_shown: usize) -> O
     }
 }
 
-/// 宣言順 `index` の項目の読み上げ名。
+/// The spoken name of the item at declaration order `index`.
 ///
-/// ツールチップ（`tooltip_text`）と同じく [`commands::label`] から引くが、ショートカットは
-/// 併記しない（読み上げでは `accKeyboardShortcut` が別に扱う領分）。並びは帯が実際に持つ
-/// ボタン列（`[command_bar]` を反映した実効構成、#2604）。
+/// Like the tooltip (`tooltip_text`), it is looked up from [`commands::label`], but the shortcut
+/// is not appended (in speech, `accKeyboardShortcut` handles it separately). The order is the
+/// button list the bar actually holds (the effective configuration reflecting `[command_bar]`,
+/// #2604).
 fn item_name(state: &CommandBarState, index: usize) -> String {
     if index == state.buttons.len() {
         return crate::fl!("cmd-overflow");
@@ -93,7 +99,7 @@ fn item_name(state: &CommandBarState, index: usize) -> String {
         .unwrap_or_default()
 }
 
-/// 現在並んでいるボタンを数え上げる。
+/// Enumerates the buttons currently laid out.
 fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     let state = unsafe { live_state(hwnd) }?;
     let bar_focused = bar::has_focus(hwnd);
@@ -110,9 +116,10 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
             } else {
                 state.buttons[index].enabled
             };
-            // 配置を持たない（幅で落ちた）ボタンは、どこからも実行できない。「…」の
-            // オーバーフローメニューに載るのは実効構成の `overflow` 列で、
-            // 落ちた主ボタンはそこに含まれない。「押せます」と言わないほうが害が小さい。
+            // A button with no layout (dropped for width) cannot be run from anywhere. What goes on
+            // the "…" overflow menu is the `overflow` list of the effective configuration, and
+            // the dropped primary buttons are not included in it. It does less harm not to say
+            // "can be pressed".
             let available = enabled && layout.is_some();
             BarItem {
                 name: item_name(state, index),
@@ -123,8 +130,9 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                 },
                 state: bar::item_state(ItemStateInput {
                     focusable: true,
-                    // `focused` / `pressed` は配置の添字で持たれている。配置を持たない項目と
-                    // 「どれも押されていない（None）」を取り違えないよう、先に存在を確かめる。
+                    // `focused` / `pressed` are held as indices into the layout. To avoid confusing
+                    // an item with no layout with "nothing is pressed (None)", check existence
+                    // first.
                     focused: layout.is_some() && state.focused == layout,
                     bar_focused,
                     available,
@@ -133,10 +141,10 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                     bar_visible,
                     ..Default::default()
                 }),
-                // 配置は `get` で引く。`layout_index_of` が返す添字の妥当性は
-                // 「`layouts.len() == primary_shown + 1`」という `recompute_layout` の不変条件に
-                // 依存しており、添字アクセスだとそこが崩れた瞬間に支援技術の問い合わせで
-                // パニックする（＝アプリが落ちる）。
+                // The layout is looked up with `get`. The validity of the index `layout_index_of`
+                // returns depends on the invariant of `recompute_layout`, "`layouts.len() ==
+                // primary_shown + 1`", and with indexing, the moment that breaks a query from
+                // assistive technology would panic (= the app crashes).
                 rect: layout.and_then(|l| state.layouts.get(l)).map(|l| l.rect),
                 action: available.then(|| action.clone()),
             }
@@ -146,13 +154,13 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     Some(BarSnapshot {
         role: ROLE_SYSTEM_TOOLBAR,
         extra_state: 0,
-        // フォーカスは Win32 のもの（クリックで受け取る帯）。
+        // Focus belongs to Win32 (a bar that receives it by click).
         focus_authority: None,
         items,
     })
 }
 
-/// 宣言順 `index` のボタンを押す。
+/// Presses the button at declaration order `index`.
 fn do_default_action(hwnd: HWND, index: usize) -> bool {
     let activation = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
@@ -168,7 +176,8 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
         };
         unsafe { event_handler::activation_for(state, hwnd, layout) }
     };
-    // 借用を手放してから実行する（実行は親へ同期送信し、親はこのバーを読み返す）。
+    // Release the borrow before running it (running sends synchronously to the parent, and the
+    // parent reads this bar back).
     match activation {
         Some(activation) => {
             unsafe { event_handler::perform(hwnd, activation) };
@@ -178,12 +187,13 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
     }
 }
 
-/// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。
+/// The response to `WM_GETOBJECT` (`OBJID_CLIENT`).
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     bar::on_get_object(hwnd, wparam, ACCESS)
 }
 
-/// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
+/// Sends a WinEvent if anything changed since the last notification. Assumed to be called after
+/// every message.
 pub(super) fn notify_changes(hwnd: HWND) {
     let events = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
@@ -191,10 +201,11 @@ pub(super) fn notify_changes(hwnd: HWND) {
         };
         let primary_count = state.buttons.len();
         let current = BarSignature {
-            // 版数の目的は「child id の指す先が変わったか」なので、名前ではなく**コマンド id**の
-            // 並びで見る。名前で見ると、この関数は毎メッセージ呼ばれる（＝マウスを動かすたびに
-            // ボタンの数だけ Fluent を引く）うえ、言語切替という child id の対応を変えない事象で
-            // REORDER が飛ぶ。
+            // The purpose of the version is "did what a child id points at change", so it is judged
+            // by the sequence of **command ids**, not names. Judged by names, this function is
+            // called on every message (= it would look up Fluent for every button each time the
+            // mouse moves), and a language switch, which does not change the child id
+            // correspondence, would also fire REORDER.
             structure: bar::digest(
                 state
                     .buttons
@@ -202,8 +213,9 @@ pub(super) fn notify_changes(hwnd: HWND) {
                     .chain(std::iter::once(&state.overflow))
                     .map(|b| b.id),
             ),
-            // ボタンは選択に応じて可否が入れ替わる。名前も並びも変わらないので、これを
-            // 見ていないと支援技術が古い可否を保持したままになる。
+            // Buttons switch between enabled and disabled depending on the selection. Neither the
+            // names nor the order change, so without watching this, assistive technology would
+            // keep a stale availability.
             states: bar::digest(
                 state
                     .buttons
@@ -211,19 +223,19 @@ pub(super) fn notify_changes(hwnd: HWND) {
                     .map(|b| b.enabled)
                     .chain(std::iter::once(state.overflow.enabled)),
             ),
-            // 主ボタン + 「…」。可否が変わったときの通知先。
+            // The primary buttons + "…". The target of the notification when availability changes.
             item_count: primary_count + 1,
             focused: state
                 .focused
                 .and_then(|l| item_index_of(l, primary_count, state.primary_shown)),
-            // ボタンに選択の概念は無い。
+            // Buttons have no concept of selection.
             selected: None,
             bar_focused: bar::has_focus(hwnd),
         };
         bar::events_for(current, &mut state.last_a11y)
     };
-    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
-    // クライアントがこのバーを読み返しても状態を二重借用しない。
+    // Release the borrow before sending. A WinEvent hook can run synchronously in-process, so even
+    // if a client reads this bar back, the state is not borrowed twice.
     bar::emit(hwnd, events);
 }
 
@@ -231,7 +243,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
 mod tests {
     use super::*;
 
-    /// 主ボタン 5 個 + 「…」で、全部並んでいる状態。
+    /// The state with 5 primary buttons + the "…", all laid out.
     const PRIMARY: usize = 5;
 
     #[test]
@@ -242,7 +254,7 @@ mod tests {
                 Some(item)
             );
         }
-        // 「…」は宣言順の末尾で、配置でも末尾。
+        // The "…" is last in declaration order, and last in the layout too.
         assert_eq!(
             layout_index_of(PRIMARY, PRIMARY, PRIMARY, PRIMARY + 1),
             Some(PRIMARY)
@@ -251,18 +263,18 @@ mod tests {
 
     #[test]
     fn dropped_buttons_have_no_slot_but_the_overflow_moves_up() {
-        // 幅が足りず 3 個しか並んでいない（配置は 3 + 「…」= 4）。
+        // Only 3 are laid out for lack of width (the layout is 3 + "…" = 4).
         let shown = 3;
         let laid_out = shown + 1;
         assert_eq!(layout_index_of(2, PRIMARY, shown, laid_out), Some(2));
         assert_eq!(
             layout_index_of(3, PRIMARY, shown, laid_out),
             None,
-            "落ちたボタンは配置を持たない"
+            "a dropped button has no layout"
         );
         assert_eq!(layout_index_of(4, PRIMARY, shown, laid_out), None);
-        // 「…」は宣言順では 5 番目だが、配置では 3 番目に繰り上がる。ここを
-        // `buttons.len()` で引くと別のボタンを押してしまう。
+        // The "…" is 5th in declaration order, but moves up to 3rd in the layout. Looking it up
+        // by `buttons.len()` here would press a different button.
         assert_eq!(
             layout_index_of(PRIMARY, PRIMARY, shown, laid_out),
             Some(shown)
@@ -271,7 +283,8 @@ mod tests {
 
     #[test]
     fn nothing_is_reachable_when_the_bar_is_too_narrow_to_lay_out_anything() {
-        // 主ボタンが 1 個も入らない幅では「…」も置かない（`recompute_layout` の早期 return）。
+        // At a width where not even one primary button fits, the "…" is not placed either (the
+        // early return of `recompute_layout`).
         for item in 0..=PRIMARY {
             assert_eq!(layout_index_of(item, PRIMARY, 0, 0), None, "item {item}");
         }
@@ -295,7 +308,7 @@ mod tests {
 
     #[test]
     fn slots_beyond_the_overflow_map_back_to_nothing() {
-        // 配置は「主ボタン shown 個 + 「…」」しかない。それより後ろの添字は項目を持たない。
+        // The layout is only "`shown` primary buttons + the '…'". Indices beyond that have no item.
         assert_eq!(item_index_of(4, PRIMARY, 3), None);
     }
 }

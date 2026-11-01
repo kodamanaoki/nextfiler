@@ -1,100 +1,117 @@
-//! Omnibar（統合入力欄）のモード定義（#644）。
+//! Mode definitions of the Omnibar (the unified input field; #644).
 //!
-//! アドレスバー行の単一 COMBOBOX を、状態に応じて「パス入力」「フィルター」等へ切り替える。
-//! 従来は別コントロール（`filter_input` EDIT）を重ねてモードを表現していたが、コントロール
-//! 実体を COMBOBOX 一本へ統一し、モードは本 enum で明示的に保持する（表示状態からの
-//! 暗黙導出を廃止）。将来 #42 コマンド・#482 検索を同一コントロールへモード追加する。
+//! Switches the single COMBOBOX of the address bar row between "path input", "filter" and so on,
+//! depending on the state. Formerly the mode was expressed by overlaying a separate control (the
+//! `filter_input` EDIT); the control itself is now unified into the one COMBOBOX, and the mode is
+//! held explicitly in this enum (the implicit derivation from the display state is abolished).
+//! Later, #42 (commands) and #482 (search) will add modes to the same control.
 //!
-//! モードは相互排他（同時に1つだけ有効）。切替に伴う「どの入力を意味とし、どの背景更新を
-//! 許すか」は各モードで決まる。特にフィルターモード中は現在パスの背景 refresh を抑止し、
-//! 照合語が上書きされないようにする（[#531] と同型の再発防止）。
+//! The modes are mutually exclusive (only one is active at a time). Which input counts as
+//! meaningful and which background updates are allowed on a switch is decided per mode. In
+//! particular, while in filter mode the background refresh of the current path is suppressed so
+//! the matching word is not overwritten (the same recurrence prevention as [#531]).
 //!
-//! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
+//! [#531]: the problem of an automatic refresh overwriting the text being typed into the address
+//! bar.
 
-/// Omnibar の入力モード。
+/// The input modes of the Omnibar.
 ///
-/// [`Breadcrumb`](OmnibarMode::Breadcrumb) と [`Edit`](OmnibarMode::Edit) は「同じ帯の 2 つの姿」
-/// で、前者はパンくずコントロール、後者は COMBOBOX が可視になる（#676）。可視状態から
-/// モードを導出せず、常に本 enum を単一の真実とする。
+/// [`Breadcrumb`](OmnibarMode::Breadcrumb) and [`Edit`](OmnibarMode::Edit) are "two forms of the
+/// same bar": in the former the breadcrumb control is visible, in the latter the COMBOBOX is
+/// (#676). The mode is not derived from the visibility state; this enum is always the single
+/// source of truth.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum OmnibarMode {
-    /// パンくずモード（既定, #676）。パスを階層セグメントで表示し、クリックで移動する。
-    /// COMBOBOX は隠れ、パンくずコントロールが可視になる。
+    /// Breadcrumb mode (the default, #676). Shows the path as hierarchical segments and navigates
+    /// on click. The COMBOBOX is hidden and the breadcrumb control is visible.
     #[default]
     Breadcrumb,
-    /// パス編集モード。COMBOBOX が可視になり現在パスを表示、確定でナビゲートする。
-    /// パンくずの空白部クリック、`Tab` / `Shift+Tab` の巡回での立ち寄り（#1532）、コマンド
-    /// `focus-address-bar`（既定キー無し、コマンドパレットから起動できる。#1526）で入り、
-    /// Escape / フォーカス喪失で
-    /// [`Breadcrumb`](OmnibarMode::Breadcrumb) へ戻る。
+    /// Path edit mode. The COMBOBOX is visible and shows the current path; accepting navigates.
+    /// It is entered by a click on the blank space of the breadcrumb, by stopping over during the
+    /// `Tab` / `Shift+Tab` cycle (#1532), or by the command `focus-address-bar` (no default key;
+    /// it can be run from the command palette, #1526), and returns to
+    /// [`Breadcrumb`](OmnibarMode::Breadcrumb) on Escape or loss of focus.
     Edit,
-    /// 即時フィルターモード（#642）。入力で表示中リストを絞り込む。背景 refresh はパスを
-    /// 書き込まない（照合語の上書き防止）。
+    /// Instant filter mode (#642). Filters the displayed list by the input. The background
+    /// refresh does not write the path (prevents overwriting the matching word).
     Filter,
-    /// コマンドパレットモード（#42）。`:` で起動。COMBOBOX の EDIT へコマンド照合語を入力し、
-    /// ドロップダウンにファジー絞り込みしたコマンド候補を出す。確定で `WM_COMMAND` を送出する。
-    /// フィルター同様、背景 refresh はパスを書き込まない。
+    /// Command palette mode (#42). Started with `:`. The command matching word is typed into the
+    /// COMBOBOX's EDIT, and the dropdown shows command candidates filtered fuzzily. Accepting
+    /// sends `WM_COMMAND`. Like the filter, the background refresh does not write the path.
     Command,
-    /// 検索モード（#649）。`S` で起動。COMBOBOX の EDIT へ検索語を入力し、確定で
-    /// `search://{現在フォルダー}?q={入力語}` を組み立ててナビゲートする（#482 基盤へ合流）。
-    /// フィルター同様、背景 refresh はパスを書き込まない。
+    /// Search mode (#649). Started with `S`. The search word is typed into the COMBOBOX's EDIT,
+    /// and accepting builds `search://{current folder}?q={input word}` and navigates (it joins the
+    /// #482 foundation). Like the filter, the background refresh does not write the path.
     Search,
-    /// パターン一括マークモード（#860）。`G` で起動。COMBOBOX の EDIT へワイルドカード
-    /// パターンを入力し、確定で該当行をまとめてマークする。照合規則は
-    /// [`Filter`](OmnibarMode::Filter) と共通。フィルター同様、背景 refresh はパスを書き込まない。
+    /// Batch pattern mark mode (#860). Started with `G`. A wildcard pattern is typed into the
+    /// COMBOBOX's EDIT, and accepting marks the matching rows together. The matching rules are
+    /// shared with [`Filter`](OmnibarMode::Filter). Like the filter, the background refresh does
+    /// not write the path.
     ///
-    /// フィルターと違い打鍵ごとには適用しない（マークは表示の絞り込みと違って
-    /// 打ち間違いが選択状態を壊すため、Enter の確定を挟む）。
+    /// Unlike the filter, it is not applied on every keystroke (unlike narrowing the display, a
+    /// typo in a mark would break the selection state, so the confirmation with Enter is
+    /// interposed).
     Mark,
-    /// タブ一覧モード（#1392）。コマンド `tab-list`（既定キー `Ctrl+↓`）で起動。COMBOBOX の
-    /// EDIT へ照合語を入力し、ドロップダウンに開いているタブ（最終アクティブ順）と閉じたタブ
-    /// （#1343）をファジー絞り込みで出す。確定でそのタブへ切り替える／閉じたタブを開き直す。
-    /// 器も打鍵の扱いも [`Command`](OmnibarMode::Command) と同じ（`CommandInputKeyHandler` を共用）。
+    /// Tab list mode (#1392). Started with the command `tab-list` (default key `Ctrl+↓`). The
+    /// matching word is typed into the COMBOBOX's EDIT, and the dropdown shows the open tabs (in
+    /// last-active order) and the closed tabs (#1343) with fuzzy filtering. Accepting switches to
+    /// that tab / reopens the closed tab. The container and the keystroke handling are the same
+    /// as [`Command`](OmnibarMode::Command) (`CommandInputKeyHandler` is shared).
     Tabs,
-    /// ツリー絞り込みモード（#1447）。ツリーにフォーカスがあるとき `/` で起動。入力でツリーの
-    /// ノードを絞り込む（一致ノードとその祖先だけを表示）。照合規則は
-    /// [`Filter`](OmnibarMode::Filter) と共通。器も打鍵の扱いも Filter と同じ。
-    /// フィルター同様、背景 refresh はパスを書き込まない。
+    /// Tree filter mode (#1447). Started with `/` while the tree has focus. Filters the tree's
+    /// nodes by the input (only the matching nodes and their ancestors are shown). The matching
+    /// rules are shared with [`Filter`](OmnibarMode::Filter). The container and the keystroke
+    /// handling are the same as Filter. Like the filter, the background refresh does not write the
+    /// path.
     ///
-    /// Filter / Search / Mark と違って**一覧の起点（`omnibar_origin`）を持たない**——ツリーは窓に
-    /// 1 本の共有ビューなので、ペインを移っても起点の再構築・消失があっても畳まない。
+    /// Unlike Filter / Search / Mark it **has no list origin (`omnibar_origin`)** — the tree is one
+    /// view shared by the window, so it is not dismissed when moving between panes or when the
+    /// origin is rebuilt or lost.
     TreeFilter,
-    /// 場所へ移動モード（#1425）。コマンド `go-to-place`（既定キー無し）で起動。COMBOBOX の
-    /// EDIT へ照合語を入力し、ドロップダウンに登録フォルダー・ピン留め・ドライブ・定番フォルダー・
-    /// 訪問履歴を合流させた候補をファジー絞り込みで出す。確定でその場所へ移動する。
-    /// 器も打鍵の扱いも [`Tabs`](OmnibarMode::Tabs) と同じ（`CommandInputKeyHandler` を共用）。
+    /// Go to place mode (#1425). Started with the command `go-to-place` (no default key). The
+    /// matching word is typed into the COMBOBOX's EDIT, and the dropdown shows candidates that
+    /// merge bookmarks, Pinned, drives, standard folders and the visit history, with fuzzy
+    /// filtering. Accepting navigates to that place. The container and the keystroke handling are
+    /// the same as [`Tabs`](OmnibarMode::Tabs) (`CommandInputKeyHandler` is shared).
     Go,
 }
 
 impl OmnibarMode {
-    /// COMBOBOX（編集欄）を可視にするモードか。偽ならパンくずが可視になる（#676）。
+    /// Whether the mode makes the COMBOBOX (the edit field) visible. When false the breadcrumb is
+    /// visible (#676).
     ///
-    /// パンくず以外は入力を伴うため、すべて COMBOBOX を使う。可視の切り替えを 1 箇所で
-    /// 決めることで、モード追加時に「どちらを出すか」の判断漏れを防ぐ。
+    /// Every mode other than the breadcrumb involves input, so all of them use the COMBOBOX.
+    /// Deciding the visibility switch in one place prevents the oversight of "which one to show"
+    /// when a mode is added.
     pub fn uses_edit_control(self) -> bool {
         !matches!(self, Self::Breadcrumb)
     }
 
-    /// 帯が**現在地そのもの**を表しているモードか。
+    /// Whether the mode is one where the bar shows **the current location itself**.
     ///
-    /// [`Breadcrumb`](Self::Breadcrumb)（見る姿）と [`Edit`](Self::Edit)（打ち直す姿）は同じ
-    /// 現在地の 2 つの姿。残る Filter / TreeFilter / Command / Search / Mark / Tabs / Go は、ビューから呼び出して用が
-    /// 済んだら畳む**一時的な入力モード**で、帯は現在地を表していない。
+    /// [`Breadcrumb`](Self::Breadcrumb) (the form for looking) and [`Edit`](Self::Edit) (the form
+    /// for retyping) are two forms of the same current location. The remaining Filter /
+    /// TreeFilter / Command / Search / Mark / Tabs / Go are **temporary input modes** that are
+    /// called up from a view and dismissed once they have served their purpose, and the bar does
+    /// not show the current location.
     ///
-    /// この線引きは「現在パスを書いてよいか」（[`allows_path_refresh`](Self::allows_path_refresh)）
-    /// と「`Tab` 巡回の立ち寄り先として振る舞うか」（#1532）の両方が使う。
+    /// This dividing line is used by both "may the current path be written"
+    /// ([`allows_path_refresh`](Self::allows_path_refresh)) and "does it behave as a stopover of
+    /// the `Tab` cycle" (#1532).
     pub fn shows_current_path(self) -> bool {
         matches!(self, Self::Breadcrumb | Self::Edit)
     }
 
-    /// 現在パスの背景 refresh が Omnibar へ書き込んでよいモードか。
+    /// Whether the mode is one where the background refresh of the current path may write to the
+    /// Omnibar.
     ///
-    /// Filter / TreeFilter / Command / Search / Mark / Tabs / Go は入力中の照合語を保持する必要があるため偽
-    /// （[#531] と同型の上書き防止）。判定は
-    /// [`shows_current_path`](Self::shows_current_path) と同一 ―― 現在地を表していない帯へ
-    /// 現在地を書き込む理由が無いため。
+    /// False for Filter / TreeFilter / Command / Search / Mark / Tabs / Go, because they must
+    /// keep the matching word being typed (the same overwrite prevention as [#531]). The decision
+    /// is identical to [`shows_current_path`](Self::shows_current_path) — there is no reason to
+    /// write the current location into a bar that does not show it.
     ///
-    /// [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
+    /// [#531]: the problem of an automatic refresh overwriting the text being typed into the
+    /// address bar.
     pub fn allows_path_refresh(self) -> bool {
         self.shows_current_path()
     }
@@ -104,17 +121,18 @@ impl OmnibarMode {
 mod tests {
     use super::OmnibarMode;
 
-    /// 帯の 3 つの述語を全モードぶん 1 枚の表で押さえる。
+    /// Pins the bar's three predicates for every mode in one table.
     ///
-    /// `shows_current_path` は「アドレスバーからの `Tab` が巡回へ合流するか、呼び出し元の
-    /// ビューへ戻るか」（#1532、`KeyboardHandler::handle_tab_key`）と「背景 refresh が現在パスを
-    /// 書き込んでよいか」（#531）の**両方**を決める。モードを足したとき、ここに行を足さずに
-    /// 済ませられないようにしておく。
+    /// `shows_current_path` decides **both** "whether `Tab` from the address bar joins the cycle
+    /// or returns to the calling view" (#1532, `KeyboardHandler::handle_tab_key`) and "whether the
+    /// background refresh may write the current path" (#531). When a mode is added, it must not be
+    /// possible to get by without adding a row here.
     #[test]
     fn each_mode_declares_what_the_bar_currently_is() {
         use OmnibarMode::{Breadcrumb, Command, Edit, Filter, Go, Mark, Search, Tabs, TreeFilter};
 
-        // (モード, COMBOBOX を出す, 現在地を表している, パスの背景 refresh を許す)
+        // (mode, shows the COMBOBOX, shows the current location, allows the background refresh
+        // of the path)
         let cases: &[(OmnibarMode, bool, bool, bool)] = &[
             (Breadcrumb, false, true, true),
             (Edit, true, true, true),

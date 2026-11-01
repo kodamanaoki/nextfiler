@@ -9,38 +9,36 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 pub(crate) struct TabItem {
     pub(crate) caption: String,
     pub(crate) icon: Option<HICON>,
-    /// このタブがディレクトリを列挙中か（#679）。立っている間はアイコンの代わりに
-    /// スピナーを描く。値の出どころは `Tab::in_flight_listing`（#533）で、
-    /// [`set_tab_loading`](crate::presentation::components::specs::TabControlOperation::set_tab_loading)
-    /// が押し込む。
+    /// Whether this tab is listing a directory (#679). While set, the spinner is drawn instead of
+    /// the icon. The value comes from `Tab::in_flight_listing` (#533) and is pushed in by
+    /// [`set_tab_loading`](crate::presentation::components::specs::TabControlOperation::set_tab_loading).
     ///
-    /// **index ではなく項目に持たせる**のは、タブの増減・並べ替え（#901）で
-    /// [`items`](TabState::items) ごと動いてほしいため。別の Vec に持つと `move_tab` の
-    /// たびに同じ追随を書く羽目になる。
+    /// It is kept **on the item, not by index**, because it should move together with
+    /// [`items`](TabState::items) when tabs are added, removed or reordered (#901). Kept in a
+    /// separate Vec, the same following would have to be written on every `move_tab`.
     pub(crate) loading: bool,
-    /// タブロック（#1395）の表示状態。`loading` と同じ理由で**項目に持たせる**——
-    /// 別の Vec に持つと挿入・削除・並べ替えのたびに追随を書く羽目になる。値の出どころは
-    /// `Tab::attrs.locked` で、
-    /// [`set_tab_locked`](crate::presentation::components::specs::TabControlOperation::set_tab_locked)
-    /// が押し込む。
+    /// Display state of the tab lock (#1395). It is kept **on the item** for the same reason as
+    /// `loading` — in a separate Vec, the following would have to be written on every insertion,
+    /// removal and reorder. The value comes from `Tab::attrs.locked` and is pushed in by
+    /// [`set_tab_locked`](crate::presentation::components::specs::TabControlOperation::set_tab_locked).
     pub(crate) locked: bool,
-    /// タブの色分け（#1437）。`locked` と同じ理由で**項目に持たせる**——別の Vec に持つと
-    /// 挿入・削除・並べ替えのたびに追随を書く羽目になる。値の出どころは
-    /// `TabDecorationManager`（キーはタブが開いているパスの正規 URL）で、
-    /// [`set_tab_color`](crate::presentation::components::specs::TabControlOperation::set_tab_color)
-    /// が押し込む。
+    /// Color coding of the tab (#1437). It is kept **on the item** for the same reason as
+    /// `locked` — in a separate Vec, the following would have to be written on every insertion,
+    /// removal and reorder. The value comes from `TabDecorationManager` (the key is the canonical
+    /// URL of the path the tab has open) and is pushed in by
+    /// [`set_tab_color`](crate::presentation::components::specs::TabControlOperation::set_tab_color).
     pub(crate) color: Option<crate::domain::tag::TagColor>,
 }
 
-/// 帯の上で hover し得るもの（#682）。× ボタンだけは
-/// [`TabState::close_hover`] が別に追う（タブ本体と同時に hover するため）。
+/// What can be hovered on the tab bar (#682). Only the × button is tracked separately, by
+/// [`TabState::close_hover`] (because it is hovered at the same time as the tab body).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabHoverTarget {
-    /// 表示順 `index` のタブ本体。
+    /// The tab body at display order `index`.
     Tab(usize),
-    /// 新規タブ(+)ボタン（#679）。
+    /// The new-tab (+) button (#679).
     NewTab,
-    /// 横スクロールのシェブロン（#1257）。
+    /// The chevron for horizontal scrolling (#1257).
     Scroll(ScrollDir),
 }
 
@@ -51,165 +49,192 @@ pub(crate) struct TabLayout {
     pub(crate) close_btn_rect: RECT,
 }
 
-/// 進行中のドラッグ並べ替え（#901）。
+/// A drag reorder in progress (#901).
 ///
-/// 開始は「左ボタンを押したままタブ上を `SM_CXDRAG`/`SM_CYDRAG` より大きく動かしたとき」。
-/// 進行中は [`layouts`](TabState::layouts) を作り直さず、掴んだタブだけを描画時に平行移動する。
+/// It starts "when the mouse moves over a tab by more than `SM_CXDRAG`/`SM_CYDRAG` with the left
+/// button held down". While in progress, [`layouts`](TabState::layouts) is not rebuilt; only the
+/// grabbed tab is translated at drawing time.
 pub(crate) struct TabDrag {
-    /// 掴んだタブの表示順 index。
+    /// Display-order index of the grabbed tab.
     pub(crate) index: usize,
-    /// 掴んだ時点のカーソル x を**タブ列座標**（クライアント座標 + そのときの
-    /// [`scroll_x`](TabState::scroll_x)）で持つ。移動量はここからの差分で求める。
+    /// Holds the cursor x at the time of the grab in **tab strip coordinates** (client
+    /// coordinates + the [`scroll_x`](TabState::scroll_x) at that moment). The amount of movement
+    /// is the difference from this.
     ///
-    /// クライアント座標のままだと、端で帯が送られた（#1257）ときに掴んだタブがポインタから
-    /// 置いていかれる — 配置が送りぶん左へずれるのに、差分は変わらないため。タブ列座標なら
-    /// 送りが差分へそのまま乗るので、配置のずれと打ち消し合ってポインタの下に留まる。
+    /// In plain client coordinates, when the tab bar is scrolled at the edge (#1257) the grabbed
+    /// tab would be left behind by the pointer — the layout shifts left by the scroll amount while
+    /// the difference does not change. In tab strip coordinates the scroll adds straight into the
+    /// difference, cancels out the layout shift and keeps the tab under the pointer.
     pub(crate) origin_x: i32,
-    /// 現在の移動量（丸める前の生の差分。窓への収まりは
-    /// [`clamp_offset`](super::drag::clamp_offset) が受け持つ）。
+    /// The current amount of movement (the raw difference before rounding; fitting it within the
+    /// window is handled by [`clamp_offset`](super::drag::clamp_offset)).
     pub(crate) dx: i32,
-    /// 直近のカーソル x（クライアント座標）。端での送り（#1257）は `WM_TIMER` で進むので、
-    /// ポインタが止まったままでも位置が要る。
+    /// The most recent cursor x (client coordinates). The scrolling at the edge (#1257) advances
+    /// on `WM_TIMER`, so the position is needed even while the pointer stays still.
     pub(crate) pointer_x: i32,
-    /// ポインタが**反対ペインのタブバー**の上にあるとき、その帯と落とし先（#1417）。
+    /// When the pointer is over the **tab bar of the opposite pane**, that tab bar and the drop
+    /// target (#1417).
     ///
-    /// 立っている間は並べ替えではなくペイン間移動の途中なので、端送り（#1257）を止め、掴んだ
-    /// タブは元の位置へ戻して描く（自分の帯の中に落とし先があるように見せない）。帯が
-    /// 変わったとき・外れたとき・ドラッグが終わる全経路で、相手の帯へ
-    /// [`NFTB_TAB_DRAG_LEAVE`](super::NFTB_TAB_DRAG_LEAVE) を送って目印を畳ませる。
+    /// While set, a move across panes is in progress rather than a reorder, so edge scrolling
+    /// (#1257) stops and the grabbed tab is drawn back at its original position (so the drop
+    /// target does not appear to be inside its own tab bar). On every path where the tab bar
+    /// changes, the pointer leaves, or the drag ends,
+    /// [`NFTB_TAB_DRAG_LEAVE`](super::NFTB_TAB_DRAG_LEAVE) is sent to the other tab bar to make it
+    /// dismiss the marker.
     pub(crate) cross: Option<CrossDrag>,
-    /// ポインタが**一覧の右端の 2 ペイン化の落とし先**の上にあるか（#1497）。
+    /// Whether the pointer is over the **drop target for splitting into 2 panes at the right edge
+    /// of the list** (#1497).
     ///
-    /// 親（メインウィンドウ）が `AppMessage::TabSplitHover` で答えた値で、立っている間は
-    /// 親が新しいペインの範囲を目印（`split_drop_overlay`）で示している。ドラッグが終わる
-    /// 全経路で目印を消す（`event_handler::abandon_cross_drag`）。
+    /// The value the parent (main window) answered with `AppMessage::TabSplitHover`; while set, the
+    /// parent shows the extent of the new pane with a marker (`split_drop_overlay`). The marker is
+    /// removed on every path where the drag ends (`event_handler::abandon_cross_drag`).
     pub(crate) split: bool,
 }
 
 impl TabDrag {
-    /// 自分の帯の外（反対ペインの帯 #1417・一覧の右端 #1497）へ運び出している最中か。
+    /// Whether the tab is currently being carried out of its own tab bar (the opposite pane's tab
+    /// bar #1417, the right edge of the list #1497).
     ///
-    /// 運び出している間は並べ替えではないので、端送り（#1257）を止め、掴んだタブは元の位置へ
-    /// 戻して描く（自分の帯に落とし先があるように見せない）。
+    /// While carried out it is not a reorder, so edge scrolling (#1257) stops and the grabbed tab
+    /// is drawn back at its original position (so the drop target does not appear to be in its
+    /// own tab bar).
     pub(crate) fn is_carried_out(&self) -> bool {
         self.cross.is_some() || self.split
     }
 }
 
-/// ペインをまたぐタブドラッグの相手（#1417）。[`TabDrag::cross`] を参照。
+/// The counterpart of a tab drag across panes (#1417). See [`TabDrag::cross`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CrossDrag {
-    /// ポインタの下にある反対ペインのタブバー。
+    /// The tab bar of the opposite pane under the pointer.
     pub(crate) bar: windows::Win32::Foundation::HWND,
-    /// その帯が答えた落とし先。
+    /// The drop target that tab bar answered with.
     pub(crate) target: TabDropTarget,
 }
 
-/// ペインをまたいで落としたタブの行き先（#1417）。
+/// The destination of a tab dropped across panes (#1417).
 ///
-/// 相手の帯が自分の当たり判定から答える（[`NFTB_TAB_DRAG_OVER`](super::NFTB_TAB_DRAG_OVER)）。
-/// + ボタン（#679）の上なら複製、それ以外の帯の上なら移動（One Commander と同じ規則）。
+/// The other tab bar answers from its own hit test
+/// ([`NFTB_TAB_DRAG_OVER`](super::NFTB_TAB_DRAG_OVER)). Over the + button (#679) it is a
+/// duplicate; anywhere else on the tab bar it is a move (the same rule as One Commander).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabDropTarget {
-    /// 相手の帯の表示 index `0..=len` の位置へ挿す（移動）。
+    /// Insert at display index `0..=len` of the other tab bar (move).
     Slot(usize),
-    /// 相手の帯の + ボタンの上（複製）。
+    /// Over the + button of the other tab bar (duplicate).
     NewTab,
 }
 
-/// `wnd_proc` から参照するタブバーの状態。
-/// `Box<TabState>` として heap に確保し、生ポインタを `GWLP_USERDATA` に格納する。
+/// State of the tab bar referenced from `wnd_proc`.
+/// It is allocated on the heap as a `Box<TabState>`, and the raw pointer is stored in
+/// `GWLP_USERDATA`.
 pub(crate) struct TabState {
     pub(crate) items: Vec<TabItem>,
     pub(crate) layouts: Vec<TabLayout>,
     pub(crate) selected_index: Option<usize>,
-    /// 帯の上で今 hover しているもの（タブ本体 / + ボタン / シェブロン）と、そこへ出入りする
-    /// フェード（#682）。3 つは幾何的に排他（[`tab_at`](super::event_handler::tab_at) が付属物を
-    /// 避ける）なので 1 本にまとめられる。
+    /// What is currently hovered on the tab bar (tab body / + button / chevron), and the fade in
+    /// and out of it (#682). The three are geometrically exclusive
+    /// ([`tab_at`](super::event_handler::tab_at) avoids the attachments), so they can be merged
+    /// into one.
     pub(crate) hover: WindowHoverFade<TabHoverTarget>,
-    /// × ボタンの hover とフェード（#682）。
+    /// Hover and fade of the × button (#682).
     ///
-    /// [`hover`](Self::hover) と分けてあるのは、× がタブ本体の内側にあり**同時に hover する**
-    /// ため。1 本の追跡に混ぜると、× へ入った瞬間にタブ本体の面が消えてしまう。
+    /// It is separate from [`hover`](Self::hover) because the × sits inside the tab body and is
+    /// **hovered at the same time**. Mixed into a single tracker, the surface of the tab body would
+    /// vanish the moment the pointer enters the ×.
     pub(crate) close_hover: WindowHoverFade<usize>,
     pub(crate) pressed_tab_index: Option<usize>,
-    /// 左ボタンを押した位置（#901）。ドラッグ開始のしきい値判定にだけ使う。
+    /// Position where the left button was pressed (#901). Used only for the threshold check that
+    /// starts a drag.
     pub(crate) press_origin: Option<POINT>,
-    /// 進行中のドラッグ並べ替え（#901）。
+    /// The drag reorder in progress (#901).
     pub(crate) drag: Option<TabDrag>,
-    /// 帯の幅（クライアント座標, #679）。`WM_SIZE` で更新する。
+    /// Width of the tab bar (client coordinates, #679). Updated on `WM_SIZE`.
     ///
-    /// 新規タブ(+)ボタンの位置は末尾タブだけでなく**帯の右端**にも依存する（はみ出したら
-    /// 右端へ留める）ため、描画と入力の両方から同じ値を引けるようここに持つ。タブ幅圧縮
-    /// （#1255）もここを収まり先にするので、更新したら
-    /// [`layout::recompute`](super::layout::recompute) で配置を作り直す。
+    /// The position of the new-tab (+) button depends not only on the last tab but also on the
+    /// **right end of the tab bar** (it is pinned to the right end when it would stick out), so it
+    /// is held here so that drawing and input can read the same value. Tab width compression
+    /// (#1255) also uses this as the space to fit into, so after updating it, rebuild the layout
+    /// with [`layout::recompute`](super::layout::recompute).
     pub(crate) client_width: i32,
-    /// タブ列を左へ送った量（#1257）。0 が先頭。
+    /// Amount the tab strip has been scrolled to the left (#1257). 0 is the start.
     ///
-    /// [`layouts`](Self::layouts) には**焼き込み済み**なので、矩形を読む側がここを足す必要は
-    /// 無い。書き換える入口は [`scroll::set_scroll`](super::scroll::set_scroll) 1 つだけ。
+    /// It is **baked into** [`layouts`](Self::layouts), so whoever reads the rectangles does not
+    /// need to add it. The only entry point that rewrites it is
+    /// [`scroll::set_scroll`](super::scroll::set_scroll).
     pub(crate) scroll_x: i32,
-    /// タブを見せる範囲と送り量の上限（#1257）。
-    /// [`layout::recompute`](super::layout::recompute) が作り直す。
+    /// The range in which tabs are shown and the upper limit of the scroll amount (#1257).
+    /// Rebuilt by [`layout::recompute`](super::layout::recompute).
     pub(crate) geometry: StripGeometry,
-    /// 横スクロールのシェブロンを押下中か（#1257）。+ ボタンと同じく、押したボタンの上で
-    /// 離したときだけ発火させる。
+    /// Whether a horizontal-scroll chevron is being pressed (#1257). As with the + button, it
+    /// fires only when released over the button that was pressed.
     pub(crate) pressed_scroll: Option<ScrollDir>,
-    /// ホイールの端数（#1257）。高分解能ホイールの `WHEEL_DELTA` 未満の回転を溜める。
+    /// Remainder of the wheel (#1257). Accumulates rotation below `WHEEL_DELTA` from
+    /// high-resolution wheels.
     pub(crate) wheel_accum: i32,
-    /// ドラッグ中の端送り（#1257）用に `SetTimer` を張っているか。
+    /// Whether a `SetTimer` is set for edge scrolling during a drag (#1257).
     pub(crate) drag_scroll_timer: bool,
-    /// ファイルドラッグが今どのタブの上に滞留しているか（#1498）。`NFTB_DRAG_OVER` で更新し、
-    /// **変わったときだけ**自動切替タイマーを張り直す（同じタブに留まっている間は数え続ける）。
+    /// Over which tab a file drag is currently dwelling (#1498). Updated on `NFTB_DRAG_OVER`, and
+    /// the auto-switch timer is re-armed **only when it changes** (while it stays on the same tab,
+    /// the count continues).
     ///
-    /// 選択中のタブは対象にしない（[`hover_switch_target`](super::event_handler::hover_switch_target)）
-    /// ため、1 度切り替わると同じ位置では二度と発火しない ＝ 連続発火の歯止めも兼ねる。
+    /// The selected tab is not a target
+    /// ([`hover_switch_target`](super::event_handler::hover_switch_target)), so once switched it
+    /// never fires again at the same position = it also serves as a brake on repeated firing.
     pub(crate) drag_hover_tab: Option<usize>,
-    /// 自動切替（#1498）用に `SetTimer` を張っているか。
+    /// Whether a `SetTimer` is set for the auto-switch (#1498).
     pub(crate) drag_switch_timer: bool,
-    /// 滞留している位置（帯のクライアント座標, #1498）。`NFTB_DRAG_OVER` のたびに更新する。
+    /// The dwelling position (client coordinates of the tab bar, #1498). Updated on every
+    /// `NFTB_DRAG_OVER`.
     ///
-    /// **タイマーを張ってから配置が動くことがある**（キャプション更新・リサイズ・DPI 変更は
-    /// タブの増減を伴わないので `forget_press` を通らない）。ポインタが静止していると次の
-    /// `DragOver` も来ないため、index だけを持っていると**カーソルの下に無いタブへ切り替わる**。
-    /// 発火時にこの点を引き直して確かめる（[`take_drag_switch_message`]）。
+    /// **The layout can move after the timer is set** (caption updates, resizes and DPI changes do
+    /// not add or remove tabs, so they do not pass through `forget_press`). With the pointer still,
+    /// the next `DragOver` does not come either, so holding only the index would **switch to a tab
+    /// that is not under the cursor**. At firing time this point is looked up again to check
+    /// ([`take_drag_switch_message`]).
     ///
     /// [`take_drag_switch_message`]: super::event_handler::take_drag_switch_message
     pub(crate) drag_hover_pt: POINT,
-    /// 新規タブ(+)ボタンを押下中か（#679）。押下したボタンの上で離したときだけ発火させる。
+    /// Whether the new-tab (+) button is being pressed (#679). It fires only when released over the
+    /// button that was pressed.
     pub(crate) pressed_new_tab: bool,
-    /// 開いている右クリックメニューが対象にしているタブ（#1734）。
+    /// The tab targeted by the open right-click menu (#1734).
     ///
-    /// **破壊的な項目（他 / 左 / 右を閉じる）の基準を目に見えるようにするためだけにある。**
-    /// メニューは押したタブを対象に取るが、選択もアクティブ化もしない設計なので、これが
-    /// 無いと「どのタブを基準に閉じようとしているか」を確かめる手段が画面上に 1 つも無い
-    /// ——ポインタの hover はポップアップがキャプチャを取った時点で消える。
+    /// **It exists only to make the base of the destructive items (close others / left / right)
+    /// visible.** The menu takes the pressed tab as its target but is designed not to select or
+    /// activate it, so without this there is no way on screen to check "which tab the close is
+    /// relative to" — the pointer hover disappears the moment the popup takes the capture.
     ///
-    /// 立てるのはメニューを開く直前、倒すのは閉じた直後（[`MainWindowActions`] の 1 往復）。
-    /// 選択とは別の状態にしてあるのは、表に出ているタブを動かさないため。
+    /// It is set right before the menu opens and cleared right after it closes (one round trip of
+    /// [`MainWindowActions`]). It is a state separate from the selection so that the tab on display
+    /// is not moved.
     ///
     /// [`MainWindowActions`]: crate::presentation::windows::main_window_actions::MainWindowActions
     pub(crate) menu_target: Option<usize>,
-    /// 反対ペインから運ばれてきたタブの落とし先の目印（#1417）。`NFTB_TAB_DRAG_OVER` で立ち、
-    /// `NFTB_TAB_DRAG_LEAVE` で倒れる。スロットなら挿入位置に縦線を、+ ボタンならその hover を描く。
+    /// Marker for the drop target of a tab carried from the opposite pane (#1417). Set on
+    /// `NFTB_TAB_DRAG_OVER` and cleared on `NFTB_TAB_DRAG_LEAVE`. For a slot it draws a vertical
+    /// line at the insertion position; for the + button it draws its hover.
     pub(crate) cross_drop_hint: Option<TabDropTarget>,
-    /// スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える。剰余は
-    /// [`spinner::arc_start_degrees`](super::spinner::arc_start_degrees) が畳む。
+    /// Frame number of the spinner (#679). Increases by 1 on every `WM_TIMER`. The modulo is
+    /// reduced by [`spinner::arc_start_degrees`](super::spinner::arc_start_degrees).
     pub(crate) spinner_phase: u32,
-    /// スピナー用の `SetTimer` を張っているか（#679）。読み込み中のタブが 1 枚も無くなったら
-    /// 落とす。アニメーション無効設定（`SPI_GETCLIENTAREAANIMATION`）では最初から張らない。
+    /// Whether the `SetTimer` for the spinner is set (#679). Dropped once no tab is loading any
+    /// more. It is not set in the first place when animation is disabled
+    /// (`SPI_GETCLIENTAREAANIMATION`).
     pub(crate) spinner_timer: bool,
     pub(crate) font: HFONT,
     pub(crate) dpi: u32,
     pub(crate) colors: TabColors,
     pub(crate) tracking_mouse: bool,
-    /// 最後に支援技術へ WinEvent を送ったときの状態（#1222）。
-    /// [`accessible::notify_changes`](super::accessible::notify_changes) だけが読み書きする。
+    /// The state when a WinEvent was last sent to assistive technology (#1222).
+    /// Read and written only by [`accessible::notify_changes`](super::accessible::notify_changes).
     pub(crate) last_a11y: BarSignature,
-    /// 言語切替（#1667）の版数（#1437）。タブの支援技術向け名前は色名を**今のロケールで**
-    /// 訳すが、変化検知の digest は訳す前の材料（キャプションと色）しか畳まないので、言語だけが
-    /// 変わっても値が動かない。`apply_accessible_name`（言語切替の入口）がこれを進めて digest に
-    /// 混ぜる。`&self` の口から進めるので `Cell`。
+    /// Version number of the language switch (#1667) (#1437). The accessible name of a tab
+    /// translates the color name **in the current locale**, but the change-detection digest folds
+    /// in only the pre-translation material (caption and color), so the value would not move if
+    /// only the language changed. `apply_accessible_name` (the entry point of the language switch)
+    /// advances this and mixes it into the digest. It is a `Cell` because it is advanced through a
+    /// `&self` entry.
     pub(crate) locale_epoch: std::cell::Cell<u32>,
 }
 
@@ -224,8 +249,8 @@ impl Default for TabState {
             pressed_tab_index: None,
             press_origin: None,
             drag: None,
-            // 生成時のプレースホルダー幅（`TabControl::new` が `CreateWindowExW` へ渡す値）。
-            // 実寸は最初の `WM_SIZE` で入る。
+            // Placeholder width at creation (the value `TabControl::new` passes to
+            // `CreateWindowExW`). The real size arrives with the first `WM_SIZE`.
             client_width: crate::presentation::constants::layout::TAB_MIN_WIDTH,
             scroll_x: 0,
             geometry: StripGeometry::default(),
@@ -241,8 +266,8 @@ impl Default for TabState {
             spinner_phase: 0,
             spinner_timer: false,
             font: HFONT::default(),
-            // 実 DPI は生成直後に `set_dpi` が与える。0 だとレイアウトが潰れるので
-            // 等倍（96）から始める。
+            // The real DPI is given by `set_dpi` right after creation. 0 would collapse the layout,
+            // so start from 100% scale (96).
             dpi: 96,
             colors: TabColors::default(),
             tracking_mouse: false,

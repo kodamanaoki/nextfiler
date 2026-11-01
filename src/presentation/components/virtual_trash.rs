@@ -1,27 +1,34 @@
-//! 仮想ごみ箱の復元画面（#2714）の行と、選択から操作への写し。
+//! The rows of the Virtual Trash restore screen (#2714), and the mapping from a selection to
+//! operations.
 //!
-//! 材料は [`list_entries`](crate::application::virtual_trash_catalog::list_entries) が読んだ
-//! 退避単位の写し（[`TrashEntry`]）。行は**退避した項目 1 つにつき 1 行**で、manifest が読めない
-//! 退避単位だけは単位ごとに 1 行（中身が分からないので項目に割れない）。manifest だけが残った
-//! 単位（項目 0 件）は行を出さない——「すべて空にする」の対象には入る（[`empty_all_targets`]）。
+//! The material is the snapshot of set-aside units ([`TrashEntry`]) that
+//! [`list_entries`](crate::application::virtual_trash_catalog::list_entries) read. There is
+//! **one row per set-aside item**; only a set-aside unit whose manifest cannot be read gets one
+//! row per unit (its contents are unknown, so it cannot be split into items). A unit where only
+//! the manifest remains (0 items) gets no row — but it is included in the targets of "Empty all"
+//! ([`empty_all_targets`]).
 //!
-//! Win32 に触れない純関数だけを置く。画面は `dialogs::virtual_trash_dialog`。
+//! Only pure functions that do not touch Win32 live here. The screen is
+//! `dialogs::virtual_trash_dialog`.
 
 use crate::application::virtual_trash_catalog::TrashEntry;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// 行の状態。［元に戻す］を押せるかはこれで決まる。
+/// The state of a row. It decides whether [Restore] can be pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStatus {
-    /// 元の場所が分かり、戻せる。
+    /// The original location is known and the item can be restored.
     Ready,
-    /// 出所の削除が途中で止まったフォルダー（配下の一部だけ消えた）。戻すと元の場所に残った
-    /// フォルダーとの結合になる。戻せる。
+    /// A folder whose deletion at the source stopped halfway (only some of what was under it
+    /// disappeared). Restoring it merges it with the folder left at the original location. It
+    /// can be restored.
     Partial,
-    /// 元の場所（接続先）を引き当てられない（旧形式の manifest で、接続型 FS の項目）。
+    /// The original location (the connection target) cannot be resolved (an item of a connection
+    /// file system, in an old-format manifest).
     Unresolvable,
-    /// manifest が無い／読めない退避単位。中身は［フォルダーを開く］で手で見るしかない。
+    /// A set-aside unit whose manifest is missing or unreadable. Its contents can only be
+    /// inspected by hand with [Open folder].
     Unreadable,
 }
 
@@ -31,21 +38,23 @@ impl RowStatus {
     }
 }
 
-/// 一覧の 1 行。
+/// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualTrashRow {
-    /// 退避単位（`entries` の添字）。
+    /// The set-aside unit (an index into `entries`).
     pub entry: usize,
-    /// 退避単位の中の項目（`entries[entry].items` の添字）。読めない単位の行は `None`。
+    /// The item inside the set-aside unit (an index into `entries[entry].items`). `None` for the
+    /// row of an unreadable unit.
     pub item: Option<usize>,
     pub time: String,
     pub name: String,
-    /// 元の場所（親フォルダー）の表示。
+    /// The display of the original location (the parent folder).
     pub location: String,
     pub status: RowStatus,
 }
 
-/// 退避単位の写しから行を組む。`format_time` は削除時刻の表示（ロケール・時差は呼ぶ側）。
+/// Builds the rows from the snapshot of set-aside units. `format_time` renders the deletion time
+/// (the caller owns the locale and the time zone).
 pub fn trash_rows(
     entries: &[TrashEntry],
     format_time: &dyn Fn(Option<SystemTime>) -> String,
@@ -96,7 +105,7 @@ pub fn trash_rows(
     rows
 }
 
-/// 元パスの文字列から親の部分（表示用）。`/` と `\` のどちらの区切りでも切る。
+/// The parent part of an original-path string (for display). Cuts at either `/` or `\`.
 fn parent_text(original: &str) -> String {
     let trimmed = original.trim_end_matches(['/', '\\']);
     match trimmed.rfind(['/', '\\']) {
@@ -106,19 +115,22 @@ fn parent_text(original: &str) -> String {
     }
 }
 
-/// 戻す単位。退避単位 1 つ（＝削除のときの FS 1 つ）ごとに 1 本のジョブにする。
+/// A unit to restore. Each set-aside unit (= one file system at the time of deletion) becomes one
+/// job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreGroup {
-    /// 元の FS を引き当てる場所（その単位の最初の項目の戻し先）。
+    /// The location used to resolve the original file system (the restore destination of the
+    /// first item of the unit).
     pub location: crate::domain::virtual_path::VirtualPath,
-    /// `(元の FS の境界パス, 退避先のローカルパス)`。
+    /// `(boundary path in the original file system, local path of the set-aside destination)`.
     pub items: Vec<(PathBuf, PathBuf)>,
-    /// 項目の表示名（エラーの文言用。`items` と同順）。
+    /// The display names of the items (for error messages; in the same order as `items`).
     pub names: Vec<String>,
 }
 
-/// 選んだ行から戻す単位を組む。戻せない行（[`RowStatus::is_restorable`] が偽）は含めない。
-/// 単位の順は行の出現順。
+/// Builds the restore units from the selected rows. Rows that cannot be restored
+/// ([`RowStatus::is_restorable`] is false) are left out. Units are in the order their rows first
+/// appear.
 pub fn restore_groups(
     entries: &[TrashEntry],
     rows: &[VirtualTrashRow],
@@ -153,8 +165,9 @@ pub fn restore_groups(
     groups.into_iter().map(|(_, g)| g).collect()
 }
 
-/// 選んだ行を完全に削除するときの対象。項目の行は退避先の実体、読めない単位の行は単位の
-/// フォルダー。空になった単位はジョブが片付ける。名前は確認ダイアログに出す。
+/// The targets when the selected rows are permanently deleted. An item row targets the real entity
+/// at the set-aside destination; the row of an unreadable unit targets the unit's folder. A unit
+/// that became empty is cleaned up by the job. The names are shown in the confirmation dialog.
 pub fn discard_targets(
     entries: &[TrashEntry],
     rows: &[VirtualTrashRow],
@@ -177,9 +190,10 @@ pub fn discard_targets(
     (paths, names)
 }
 
-/// 「すべて空にする」の対象。**画面を開いたときの写しにある退避単位だけ**——開いた後に別の
-/// 削除が作った単位や、利用者が置いた物（写しに入らない）は消さない。名前は確認ダイアログ用で、
-/// 行の名前（項目名・読めない単位の名前）を並べる。
+/// The targets of "Empty all". **Only the set-aside units in the snapshot taken when the screen
+/// was opened** — units that another deletion created after it was opened, and things the user
+/// put there (which are not in the snapshot), are not removed. The names are for the confirmation
+/// dialog and list the names of the rows (item names and the names of unreadable units).
 pub fn empty_all_targets(
     entries: &[TrashEntry],
     rows: &[VirtualTrashRow],
@@ -234,7 +248,8 @@ mod tests {
                 items: Vec::new(),
                 unreadable: true,
             },
-            // manifest だけが残った単位。行は出さないが「すべて空にする」には入る。
+            // A unit where only the manifest remains. It gets no row, but it is included in
+            // "Empty all".
             TrashEntry {
                 dir: PathBuf::from(r"C:\vt\20261016-120000-00000003"),
                 deleted_at: None,
@@ -248,8 +263,8 @@ mod tests {
         trash_rows(entries, &|_| "t".into())
     }
 
-    /// 状態の取り違え（部分削除を通常扱い・戻せない行を戻せる扱い）と、読めない単位の行の
-    /// 欠落で落ちる。
+    /// Fails when the states are mixed up (a partial deletion treated as normal, an unrestorable
+    /// row treated as restorable) or when the row of an unreadable unit is missing.
     #[test]
     fn rows_show_status_for_partial_and_unresolvable() {
         let entries = entries();
@@ -268,14 +283,18 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].location, sftp("/home/u").address_bar_path());
-        assert_eq!(rows[2].location, "/home/u", "戻せない行も元の場所は見せる");
+        assert_eq!(
+            rows[2].location, "/home/u",
+            "unrestorable rows show the original location too"
+        );
         assert!(!RowStatus::Unresolvable.is_restorable());
         assert!(!RowStatus::Unreadable.is_restorable());
         assert!(RowStatus::Partial.is_restorable());
     }
 
-    /// 戻せない行を混ぜても、戻せる行だけが退避単位ごとにまとまる。元の FS の境界パスと
-    /// 退避先の対が崩れると落ちる。
+    /// Even with unrestorable rows mixed in, only the restorable rows are grouped per set-aside
+    /// unit. Fails when the pairing of the original file system's boundary path and the
+    /// set-aside destination breaks.
     #[test]
     fn restore_groups_by_entry_and_skips_unrestorable_rows() {
         let entries = entries();
@@ -300,7 +319,8 @@ mod tests {
         assert!(restore_groups(&entries, &rows, &[2, 3]).is_empty());
     }
 
-    /// 項目の行は退避先の実体、読めない単位の行は単位のフォルダーを指す。
+    /// An item row points at the real entity at the set-aside destination; the row of an
+    /// unreadable unit points at the unit's folder.
     #[test]
     fn discard_targets_point_at_items_or_unreadable_entries() {
         let entries = entries();
@@ -316,7 +336,7 @@ mod tests {
         assert_eq!(names, vec!["old.txt", "20261017-120000-00000002"]);
     }
 
-    /// 「すべて空にする」は写しの単位だけ（manifest だけの単位も含む）。
+    /// "Empty all" covers only the units in the snapshot (including units with only a manifest).
     #[test]
     fn empty_all_targets_only_snapshot_entries() {
         let entries = entries();

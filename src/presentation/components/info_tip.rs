@@ -1,17 +1,21 @@
-//! ファイル項目 hover のインフォチップ（#896）。
+//! The info chip for hovering over a file item (#896).
 //!
-//! Explorer の infotip 相当。一覧の行にマウスを止めると、名前（省略なしの全文）と
-//! 種類 / サイズ / 更新日時をポップアップで示す。画像・動画のファイルなら、その上にサムネイルを
-//! 添える（#1435）。サムネイルは非同期に作るので、届くまではテキストだけで出し、届いたら同じ
-//! 位置で出し直す。
+//! The equivalent of Explorer's infotip. When the mouse rests on a row of the list, a popup shows
+//! the name (the full text, not abbreviated) and the type / size / modified time. For an image or
+//! video file, a thumbnail is attached above it (#1435). The thumbnail is made asynchronously, so
+//! until it arrives the chip is shown with text only, and when it arrives the chip is shown again
+//! at the same position.
 //!
-//! 既存の [`Tooltip`](super::tooltip::Tooltip) は `TOOLTIPS_CLASS` に「矩形ごとツールを事前登録」
-//! する形で、ツール数が固定のツールバー向け。数万件を仮想スクロールする一覧には使えないため、
-//! ここは自前描画のポップアップウィンドウ（[`super::toast_notification`] と同型）にしている。
-//! 自前描画にすることで [`ColorTokens`] 由来の配色がそのまま効き、ダークモードに確実に追随する。
+//! The existing [`Tooltip`](super::tooltip::Tooltip) is of the form that "pre-registers a tool for
+//! each rectangle" with `TOOLTIPS_CLASS` and is meant for toolbars with a fixed number of tools.
+//! It cannot be used for a list that virtual-scrolls tens of thousands of items, so this is a
+//! self-drawn popup window (the same type as [`super::toast_notification`]). Drawing it ourselves
+//! lets the colors derived from [`ColorTokens`] take effect as they are and reliably follow dark
+//! mode.
 //!
-//! マウスは奪わない（`WM_NCHITTEST` で `HTTRANSPARENT` を返す）。チップがカーソル下に出て
-//! 一覧が `WM_MOUSELEAVE` を受け、チップが消えてまた出る……というちらつきループを避けるため。
+//! It does not take the mouse (`WM_NCHITTEST` returns `HTTRANSPARENT`). This is to avoid a
+//! flicker loop in which the chip appears under the cursor, the list receives `WM_MOUSELEAVE`,
+//! the chip disappears and appears again, and so on.
 
 use std::rc::Rc;
 use std::sync::Once;
@@ -38,33 +42,35 @@ use crate::application::preview::{PreviewCategory, classify_ext};
 use crate::application::roles_updater::ThumbBitmap;
 use crate::presentation::theme::{ColorTokens, TextStyle, typography};
 
-// ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
-/// 内容の左右パディング。
+// ---- Layout constants (logical pixel values at 96 DPI) ----
+/// The left and right padding of the content.
 const PAD_X: i32 = 10;
-/// 内容の上下パディング。
+/// The top and bottom padding of the content.
 const PAD_Y: i32 = 8;
-/// 詳細行どうしの行間。
+/// The spacing between detail lines.
 const LINE_GAP: i32 = 2;
-/// 名前行と詳細行の間隔。
+/// The spacing between the name line and the detail lines.
 const NAME_GAP: i32 = 4;
-/// 内容（パディングを除く）の最大幅。これを超える名前は折り返す。
+/// The maximum width of the content (excluding the padding). A name longer than this wraps.
 const MAX_CONTENT_WIDTH: i32 = 420;
-/// カーソルからチップ左上へのオフセット。カーソル本体に重ならない位置へ置く。
+/// The offset from the cursor to the top-left of the chip. It is placed where it does not overlap
+/// the cursor itself.
 const CURSOR_OFFSET_X: i32 = 16;
 const CURSOR_OFFSET_Y: i32 = 22;
-/// 画面下端で上へ反転させたときの、カーソルとの間隔。
+/// The gap from the cursor when the chip is flipped upward at the bottom edge of the screen.
 const FLIP_GAP: i32 = 8;
-/// サムネイル（#1435）を収める正方枠の一辺。生成の要求サイズもこれを DPI 換算した値。
-/// グリッドの最大段（192）より大きくし、グリッド表示でもチップが「より大きく見る」面になるように
-/// している。
+/// The side of the square frame that holds the thumbnail (#1435). The requested size for
+/// generation is also this converted by the DPI. It is made larger than the largest step of the
+/// grid (192) so that the chip is a surface for "looking larger" even in the grid view.
 pub const TIP_THUMB_PX: i32 = 256;
-/// サムネイルと名前行の間隔。
+/// The spacing between the thumbnail and the name line.
 const IMAGE_GAP: i32 = 8;
-/// チップのサムネイルを覚えておく件数。往復して見比べる程度の数で足りる。
+/// The number of chip thumbnails to remember. A number enough to go back and forth comparing is
+/// sufficient.
 const TIP_THUMB_CACHE_CAPACITY: usize = 16;
 
-/// サムネイルを添える動画の拡張子（小文字・ドットなし）。画像は [`classify_ext`] の分類に従う。
-/// `ts` は TypeScript と衝突するので入れない。
+/// The extensions of videos that get a thumbnail (lowercase, no dot). Images follow the
+/// classification of [`classify_ext`]. `ts` is not included because it collides with TypeScript.
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mov", "avi", "wmv", "asf", "mkv", "webm", "mpg", "mpeg", "m2ts", "mts", "3gp",
     "3g2", "flv",
@@ -74,24 +80,24 @@ static TIP_CLASS_ONCE: Once = Once::new();
 const TIP_CLASS: windows::core::PCWSTR = w!("NextFilerInfoTip");
 
 // ============================================================
-// 公開 API
+// Public API
 // ============================================================
 
-/// インフォチップの配色（`COLORREF` = 0x00BBGGRR）。
+/// The colors of the info chip (`COLORREF` = 0x00BBGGRR).
 #[derive(Clone, Copy)]
 pub struct TipPalette {
-    /// 本体背景。
+    /// The body background.
     pub bg: COLORREF,
-    /// 外周 1px の枠線。
+    /// The 1px border on the outer edge.
     pub border: COLORREF,
-    /// 名前・値のテキスト。
+    /// The text of the name and the values.
     pub text: COLORREF,
-    /// 「種類」等のラベルのテキスト（一段淡い）。
+    /// The text of labels such as "Type" (one step lighter).
     pub label: COLORREF,
 }
 
 impl TipPalette {
-    /// カラートークンからチップ配色を導出する。ダーク/ライトの差はトークン側が持つ。
+    /// Derives the chip colors from the color tokens. The tokens hold the dark/light difference.
     pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             bg: tokens.solid_background_base,
@@ -102,13 +108,14 @@ impl TipPalette {
     }
 }
 
-/// チップに添えるサムネイル（#1435）。キャッシュ（[`TipThumbCache`]）とチップの描画状態が共有し、
-/// 最後に手放した側の drop で `HBITMAP` が解放される。キャッシュから外れた直後でも、表示中の
-/// チップが描き直すハンドルは生きている。
+/// The thumbnail attached to the chip (#1435). The cache ([`TipThumbCache`]) and the chip's
+/// drawing state share it, and the `HBITMAP` is freed by the drop of whichever side lets go last.
+/// Even right after it leaves the cache, the handle that the displayed chip redraws is alive.
 pub type TipImage = Rc<Box<dyn ThumbBitmap>>;
 
-/// この名前の項目にサムネイルを添えるか（#1435）。画像（[`PreviewCategory::Image`]）と動画の
-/// 拡張子だけが対象で、フォルダーは対象外。判定は拡張子だけで中身は見ない。
+/// Whether to attach a thumbnail to the item of this name (#1435). Only images
+/// ([`PreviewCategory::Image`]) and video extensions are targets; folders are not. The judgment
+/// uses the extension only and does not look at the contents.
 pub fn wants_thumbnail(name: &str, is_dir: bool) -> bool {
     if is_dir {
         return false;
@@ -123,9 +130,9 @@ pub fn wants_thumbnail(name: &str, is_dir: bool) -> bool {
         || VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
-/// 画素寸法 `(sw, sh)` の画像を一辺 `max` の正方枠へアスペクト比を保って収めた寸法。
-/// **拡大はしない**——小さなアイコン画像やドット絵を枠いっぱいに引き伸ばすと、ぼやけて元の
-/// 見た目が分からなくなる。各辺は 1 以上。
+/// The dimensions of an image of pixel size `(sw, sh)` fitted into a square frame of side `max`
+/// while keeping the aspect ratio. **It is not enlarged** — stretching a small icon image or
+/// pixel art to fill the frame blurs it until the original look is lost. Each side is 1 or more.
 pub fn fit_image(sw: i32, sh: i32, max: i32) -> (i32, i32) {
     if sw <= 0 || sh <= 0 || max <= 0 {
         return (0, 0);
@@ -140,11 +147,13 @@ pub fn fit_image(sw: i32, sh: i32, max: i32) -> (i32, i32) {
     )
 }
 
-/// チップを出すときのサムネイルの扱い（#1435）。`wants` は [`wants_thumbnail`] の結果、`cached`
-/// は [`TipThumbCache::get`] の結果。戻り値は（添える画像, 生成を頼むか）。
+/// How the thumbnail is handled when the chip is shown (#1435). `wants` is the result of
+/// [`wants_thumbnail`], and `cached` is the result of [`TipThumbCache::get`]. The return value is
+/// (the image to attach, whether to request generation).
 ///
-/// 手元に絵があれば最初から添え、「作れなかった」記録なら頼み直さない。未記録なら絵なしで出し、
-/// 生成を頼む。
+/// If a picture is at hand it is attached from the start, and if the record says "could not be
+/// made" it is not requested again. If there is no record, the chip is shown without a picture
+/// and generation is requested.
 pub fn plan_tip_image(wants: bool, cached: Option<Option<TipImage>>) -> (Option<TipImage>, bool) {
     match (wants, cached) {
         (false, _) => (None, false),
@@ -153,35 +162,39 @@ pub fn plan_tip_image(wants: bool, cached: Option<Option<TipImage>>) -> (Option<
     }
 }
 
-/// ビューが最後に生成を頼んだ項目（#1435）。届いた結果がこれと合うときだけ受け取る。
+/// The item for which the view last requested generation (#1435). A delivered result is accepted
+/// only when it matches this.
 ///
-/// 親のジョブ ID の照合だけでは足りない。ナビゲーションではタブの `view_id` が変わらず、
-/// 安定 ID も新しい一覧で振り直されるので、移動前に頼んだ結果が移動先の同じ安定 ID の別の項目へ
-/// 付いてしまう。差分（内容の更新・改名）の前に頼んだ結果も古い絵になり、DPI 変更の前に頼んだ結果は
-/// 小さすぎる。一覧の差し替え・DPI 変更・差分で
-/// [`forget`](Self::forget) し、受け取りは [`accept`](Self::accept) で 1 回だけ通す。
+/// Matching the parent's job ID alone is not enough. On navigation the tab's `view_id` does not
+/// change and stable IDs are also reassigned in the new list, so a result requested before the
+/// move attaches to a different item with the same stable ID at the destination. A result
+/// requested before a differential update (a content update or a rename) is also a stale
+/// picture, and a result requested before a DPI change is too small. So the request is dropped
+/// with [`forget`](Self::forget) on a list replacement, a DPI change and a differential update,
+/// and acceptance passes through [`accept`](Self::accept) only once.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct TipThumbRequest(Option<usize>);
 
 impl TipThumbRequest {
-    /// `source_id` の生成を頼んだ。前に頼んでいたものは受け取らなくなる。
+    /// Generation was requested for `source_id`. What was requested before is no longer accepted.
     pub fn ask(&mut self, source_id: usize) {
         self.0 = Some(source_id);
     }
 
-    /// 頼んだ記録を捨てる（一覧の差し替え）。
+    /// Discards the record of the request (a list replacement).
     pub fn forget(&mut self) {
         self.0 = None;
     }
 
-    /// `source_id` を頼んでいたら捨てる（その項目の差分）。
+    /// Discards it if `source_id` was the one requested (a differential update of that item).
     pub fn forget_if(&mut self, source_id: usize) {
         if self.0 == Some(source_id) {
             self.0 = None;
         }
     }
 
-    /// 届いた結果を受け取るか。頼んでいた項目なら `true` を返して記録を消す。
+    /// Whether to accept a delivered result. If it is the requested item, returns `true` and
+    /// clears the record.
     pub fn accept(&mut self, source_id: usize) -> bool {
         if self.0 == Some(source_id) {
             self.0 = None;
@@ -192,15 +205,18 @@ impl TipThumbRequest {
     }
 }
 
-/// チップのサムネイルのキャッシュ（安定 ID キー・LRU, #1435）。値の `None` は「作れなかった」の
-/// 記録で、同じ項目に止まるたびに生成を頼み直さないために持つ。
+/// The cache of chip thumbnails (keyed by stable ID, LRU, #1435). A value of `None` is the record
+/// of "could not be made", kept so that generation is not requested again every time the cursor
+/// rests on the same item.
 ///
-/// グリッドの [`ThumbnailCache`](crate::presentation::itemviews::thumbnail_cache::ThumbnailCache)
-/// とは別に持つ。要求サイズが違い（こちらは [`TIP_THUMB_PX`] 固定）、混ぜるとグリッドに大きすぎる
-/// 画像が、チップに小さすぎる画像が出る。
+/// It is kept separate from the grid's
+/// [`ThumbnailCache`](crate::presentation::itemviews::thumbnail_cache::ThumbnailCache). The
+/// requested sizes differ (this one is fixed at [`TIP_THUMB_PX`]), and mixing them would give the
+/// grid images that are too large and the chip images that are too small.
 pub struct TipThumbCache {
     capacity: usize,
-    /// 使用順（先頭＝最古 / 末尾＝最新）。容量は十数件なので線形探索で足りる。
+    /// In order of use (front = oldest / back = newest). The capacity is a dozen or so, so a
+    /// linear search is enough.
     entries: Vec<(usize, Option<TipImage>)>,
 }
 
@@ -212,8 +228,8 @@ impl TipThumbCache {
         }
     }
 
-    /// `source_id` の記録を引き、最新として扱う。未記録なら `None`、作れなかった記録なら
-    /// `Some(None)`。
+    /// Looks up the record of `source_id` and treats it as the newest. `None` if there is no
+    /// record, and `Some(None)` if the record says it could not be made.
     pub fn get(&mut self, source_id: usize) -> Option<Option<TipImage>> {
         let pos = self.entries.iter().position(|(k, _)| *k == source_id)?;
         let entry = self.entries.remove(pos);
@@ -222,7 +238,8 @@ impl TipThumbCache {
         Some(value)
     }
 
-    /// `source_id` の結果を記録する。`None` は作れなかった記録。容量を超えたら最古から外す。
+    /// Records the result for `source_id`. `None` is a record that it could not be made. When the
+    /// capacity is exceeded, the oldest is removed.
     pub fn insert(&mut self, source_id: usize, thumb: Option<Box<dyn ThumbBitmap>>) {
         self.remove(source_id);
         self.entries.push((source_id, thumb.map(Rc::new)));
@@ -235,7 +252,8 @@ impl TipThumbCache {
         self.entries.retain(|(k, _)| *k != source_id);
     }
 
-    /// 全件破棄する。一覧の差し替え（安定 ID が別物になる）と DPI 変更（要求サイズが変わる）で呼ぶ。
+    /// Discards everything. Called on a list replacement (stable IDs become different things) and
+    /// on a DPI change (the requested size changes).
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -255,22 +273,27 @@ impl Default for TipThumbCache {
     }
 }
 
-/// チップに表示する内容。
+/// The content shown in the chip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoTipContent {
-    /// 先頭に太字で出す名前。一覧で省略（…）されていても、ここは常に全文（幅上限で
-    /// 折り返すだけで、行数は切らない）。
+    /// The name shown in bold at the top. Even if it is abbreviated (…) in the list, this is
+    /// always the full text (it only wraps at the width limit and the number of lines is not
+    /// cut).
     pub name: String,
-    /// 2 行目以降の「ラベル」「値」。空になることはない（[`build_content`] が `None` を返す）。
+    /// The "label" and "value" of the second line onward. It is never empty ([`build_content`]
+    /// returns `None`).
     pub details: Vec<(String, String)>,
 }
 
-/// 表示ロールからチップ内容を組み立てる。出す情報が名前しかない項目は `None`。
+/// Builds the chip content from the display roles. `None` for an item whose only information is
+/// the name.
 ///
-/// - 種類・更新日時は空（`..` の親ディレクトリ行など）ならその行を出さない。
-/// - サイズはディレクトリでは出さない（値が `<DIR>` のプレースホルダーで情報量が無いため）。
-/// - 詳細行が 1 本も無ければチップ自体を出さない。名前だけのチップは、一覧に見えている
-///   情報の反復にしかならない。
+/// - Type and modified time are not shown as a line when empty (such as the parent directory row
+///   `..`).
+/// - Size is not shown for a directory (the value is the `<DIR>` placeholder and carries no
+///   information).
+/// - If there is not a single detail line, the chip itself is not shown. A chip with only a name
+///   would just repeat information already visible in the list.
 pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
     let mut details = Vec::new();
     if !roles.type_text.is_empty() {
@@ -288,17 +311,19 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
             roles.modified_text.clone(),
         ));
     }
-    // 付いているタグ（#1317）。タグのバッジは `label_key` を持てない——名前は利用者が付けるので
-    // 静的なメッセージ ID では表せない——ため、下のループでは文字にならない。色の丸だけで
-    // 終わらせないよう、ここで名前を出す。列を出していなくてもホバーで読める。
+    // The attached tags (#1317). A tag badge cannot hold a `label_key` — the name is given by the
+    // user, so it cannot be expressed by a static message ID — so it does not become text in the
+    // loop below. To avoid ending with a colored dot alone, the name is shown here. It can be
+    // read on hover even when the column is not shown.
     if !roles.tags_text.is_empty() {
         details.push((
             crate::infrastructure::i18n::tr("label-col-tags"),
             roles.tags_text.clone(),
         ));
     }
-    // 状態オーバーレイ（#479）の意味。色の丸だけでは何を表すか伝わらないので、名前を出せる
-    // バッジはここで文字にする。ラベルを持たないバッジ（タグ・フォルダー比較マーク等）は飛ばす。
+    // The meaning of the state overlays (#479). A colored dot alone does not convey what it
+    // stands for, so badges that can show a name are turned into text here. Badges that have no
+    // label (tags, folder-comparison marks, etc.) are skipped.
     for overlay in &roles.overlays {
         if let Some(key) = overlay.label_key {
             details.push((
@@ -311,29 +336,31 @@ pub fn build_content(roles: &ItemRoles) -> Option<InfoTipContent> {
         return None;
     }
     Some(InfoTipContent {
-        // チップは折り返して名前を全部見せる面なので、一覧で切れた尻尾がここで初めて読める。
-        // 一覧と同じ綴りで出す（#1987）。
+        // The chip is a surface that wraps and shows the whole name, so the tail cut off in the
+        // list can be read here for the first time. It is shown with the same spelling as the
+        // list (#1987).
         name: crate::domain::suspicious_name::display_safe(&roles.name).into_owned(),
         details,
     })
 }
 
-/// インフォチップのポップアップ。ビュー 1 つにつき 1 個保持し、表示のたびに使い回す。
+/// The info chip popup. One is held per view and reused on every display.
 ///
-/// ウィンドウは初回 [`show`](Self::show) まで作らない。ツリーペインのようにチップを使わない
-/// ビューでは、ウィンドウを 1 つも作らずに済む。
+/// The window is not created until the first [`show`](Self::show). A view that does not use the
+/// chip, such as the tree pane, gets by without creating any window.
 #[derive(Default)]
 pub struct InfoTip {
-    /// ポップアップの HWND。未生成なら `None`。
+    /// The HWND of the popup. `None` if not created yet.
     hwnd: Option<HWND>,
 }
 
 impl InfoTip {
-    /// `owner` を所有者としてチップを `anchor`（スクリーン座標。通常はカーソル位置）の近くへ出す。
-    /// `image` があれば名前の上に添える（#1435）。
+    /// Shows the chip near `anchor` (screen coordinates; normally the cursor position), with
+    /// `owner` as its owner. If there is an `image`, it is attached above the name (#1435).
     ///
-    /// 画面（`anchor` のあるモニター）の作業領域からはみ出す場合は内側へ寄せ、下端で入らない
-    /// ときはカーソルの上へ反転させる。
+    /// If it would protrude from the work area of the screen (the monitor containing `anchor`),
+    /// it is pulled inward, and if it does not fit at the bottom edge, it is flipped above the
+    /// cursor.
     pub fn show(
         &mut self,
         owner: HWND,
@@ -350,7 +377,8 @@ impl InfoTip {
 
         let name_font = typography::create_font(TextStyle::BodyStrong, dpi, None, None);
         let detail_font = typography::create_font(TextStyle::Caption, dpi, None, None);
-        // 寸法が取れない画像は無いものとして組む（枠だけ空いたチップにしない）。
+        // An image whose size cannot be obtained is laid out as if absent (so the chip does not
+        // end up with an empty frame only).
         let image = image.and_then(|img| {
             crate::presentation::paint::bitmap_size(img.hbitmap()).map(|size| (img, size))
         });
@@ -362,7 +390,7 @@ impl InfoTip {
             dpi,
         );
 
-        // 旧状態のフォントを解放してから差し替える。
+        // Free the fonts of the old state, then replace it.
         let state = Box::new(TipWindowState {
             content: content.clone(),
             image: image.map(|(img, _)| img),
@@ -392,12 +420,13 @@ impl InfoTip {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-            // 表示直後に同期描画する。ここを溜めると、内容の無いポップアップが一瞬見える。
+            // Paint synchronously right after showing. If this is deferred, a popup with no content
+            // is visible for a moment.
             let _ = UpdateWindow(hwnd);
         }
     }
 
-    /// 表示中なら隠す。ウィンドウは次回のために残す。
+    /// Hides it if shown. The window is kept for next time.
     pub fn hide(&mut self) {
         if let Some(hwnd) = self.hwnd {
             unsafe {
@@ -406,7 +435,7 @@ impl InfoTip {
         }
     }
 
-    /// ポップアップを生成（初回のみ）してハンドルを返す。生成に失敗したら `None`。
+    /// Creates the popup (first time only) and returns the handle. `None` if creation fails.
     fn ensure_window(&mut self, owner: HWND) -> Option<HWND> {
         if let Some(hwnd) = self.hwnd
             && unsafe { IsWindow(Some(hwnd)) }.as_bool()
@@ -450,19 +479,20 @@ impl Drop for InfoTip {
 }
 
 // ============================================================
-// 内部実装
+// Internal implementation
 // ============================================================
 
-/// ポップアップが `GWLP_USERDATA` に持つ描画状態。
+/// The drawing state the popup holds in `GWLP_USERDATA`.
 struct TipWindowState {
     content: InfoTipContent,
-    /// 添えるサムネイル（#1435）。描き直しのたびに使うので、表示中はここが参照を持ち続ける。
+    /// The attached thumbnail (#1435). It is used on every redraw, so while shown this keeps
+    /// holding the reference.
     image: Option<TipImage>,
     layout: TipLayout,
     palette: TipPalette,
-    /// 名前行のフォント（この状態が所有・破棄する）。
+    /// The font of the name line (owned and destroyed by this state).
     name_font: HFONT,
-    /// 詳細行のフォント（この状態が所有・破棄する）。
+    /// The font of the detail lines (owned and destroyed by this state).
     detail_font: HFONT,
 }
 
@@ -475,16 +505,16 @@ impl Drop for TipWindowState {
     }
 }
 
-/// 測定済みのレイアウト（device px・クライアント左上原点）。
+/// The measured layout (device px, origin at the top-left of the client area).
 struct TipLayout {
-    /// ウィンドウ全体の幅・高さ。
+    /// The width and height of the whole window.
     width: i32,
     height: i32,
-    /// サムネイルを描く矩形（#1435）。画像が無ければ `None`。
+    /// The rectangle where the thumbnail is drawn (#1435). `None` if there is no image.
     image: Option<RECT>,
-    /// 名前行の矩形。
+    /// The rectangle of the name line.
     name: RECT,
-    /// 詳細行の（ラベル矩形, 値矩形）。
+    /// The (label rectangle, value rectangle) of the detail lines.
     details: Vec<(RECT, RECT)>,
 }
 
@@ -492,8 +522,8 @@ fn scale(dpi: u32, px: i32) -> i32 {
     px * dpi as i32 / 96
 }
 
-/// 内容を測定してレイアウトを決める。呼び出し側がフォントの所有権を持つ。`image` は添える
-/// サムネイルの画素寸法（#1435）。
+/// Measures the content and decides the layout. The caller owns the fonts. `image` is the pixel
+/// size of the thumbnail to attach (#1435).
 fn measure(
     content: &InfoTipContent,
     image: Option<(i32, i32)>,
@@ -511,15 +541,18 @@ fn measure(
         let hdc = GetDC(None);
 
         let old = SelectObject(hdc, name_font.into());
-        // 幅は 1 行として測り（折り返し時は上限幅に張り付く）、高さは折り返し後の実測を
-        // そのまま使う。行数は切らない — 名前を省略なしで見せることがこのチップの目的
-        // （#896 受け入れ条件）で、上限を設けると幅広文字が続く名前で再び省略されてしまう。
-        // ファイル名長は有限（NTFS で 255 文字）なので、折り返しても高さは知れている。
+        // The width is measured as one line (when wrapping, it sticks to the maximum width), and
+        // the height uses the measurement after wrapping as is. The number of lines is not cut —
+        // showing the name without abbreviation is the purpose of this chip (the acceptance
+        // criterion of #896), and setting a limit would abbreviate it again for a name with a
+        // run of wide characters. The file name length is finite (255 characters on NTFS), so
+        // even wrapped, the height is bounded.
         let (name_w, _) = measure_text(hdc, &content.name, max_w, false);
         let (_, name_h) = measure_text(hdc, &content.name, max_w, true);
 
         SelectObject(hdc, detail_font.into());
-        // ラベル幅・値幅を個別に測る（ラベルは淡色、値は通常色で 2 回に分けて描くため）。
+        // Measure the label width and the value width separately (because the label is drawn
+        // in a lighter color and the value in the normal color, in two separate draws).
         let measured: Vec<(i32, i32, i32)> = content
             .details
             .iter()
@@ -544,7 +577,8 @@ fn measure(
             .min(max_w);
 
         let mut y = pad_y;
-        // サムネイルは内容幅の中で水平中央に置く。名前のほうが広ければ名前の幅に合わせて中央。
+        // The thumbnail is placed horizontally centered within the content width. If the name is
+        // wider, it is centered to the width of the name.
         let image = image_size.map(|(w, h)| {
             let left = pad_x + (content_w - w) / 2;
             let rect = RECT {
@@ -596,9 +630,9 @@ fn measure(
     }
 }
 
-/// 現在 `hdc` に選択されているフォントで `text` を測る。`wrap` なら `max_w` で折り返す。
+/// Measures `text` with the font currently selected into `hdc`. If `wrap`, it wraps at `max_w`.
 ///
-/// 戻り値は (幅, 高さ)。空文字列は (0, 0)。
+/// The return value is (width, height). An empty string gives (0, 0).
 unsafe fn measure_text(hdc: HDC, text: &str, max_w: i32, wrap: bool) -> (i32, i32) {
     if text.is_empty() {
         return (0, 0);
@@ -620,16 +654,17 @@ unsafe fn measure_text(hdc: HDC, text: &str, max_w: i32, wrap: bool) -> (i32, i3
     ((rc.right - rc.left).min(max_w), rc.bottom - rc.top)
 }
 
-/// ラベルに区切りを付けた表示文字列（`種類` → `種類: `）。
+/// The display string of a label with its separator added (`Type` → `Type: `).
 fn label_text(label: &str) -> String {
     format!("{label}: ")
 }
 
-/// 詳細 1 行のうちラベルが取る幅を決める。
+/// Decides the width the label takes within one detail line.
 ///
-/// ラベルと値が内容幅に収まるならラベルは実測どおり（値は残り全部）。収まらないのは
-/// 内容幅が [`MAX_CONTENT_WIDTH`] で切られた行だけで、そのときはラベルが行を占め切って値が
-/// 消えないよう、値へ内容幅の 1/3 を残す。
+/// If the label and the value fit in the content width, the label is as measured (the value gets
+/// all the rest). The ones that do not fit are only lines whose content width was cut at
+/// [`MAX_CONTENT_WIDTH`], and then 1/3 of the content width is left to the value so that the
+/// label does not take over the line and make the value disappear.
 fn split_label_width(label_w: i32, value_w: i32, content_w: i32) -> i32 {
     if label_w + value_w <= content_w {
         label_w
@@ -638,8 +673,9 @@ fn split_label_width(label_w: i32, value_w: i32, content_w: i32) -> i32 {
     }
 }
 
-/// `anchor` のあるモニターの作業領域（スクリーン座標）。取得に失敗したら仮想画面全体扱いで
-/// クランプが効かない広い矩形を返す。
+/// The work area (screen coordinates) of the monitor containing `anchor`. If it cannot be
+/// obtained, it treats the whole virtual screen as the area and returns a wide rectangle for
+/// which the clamp has no effect.
 fn work_area(anchor: POINT) -> RECT {
     unsafe {
         let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
@@ -660,8 +696,9 @@ fn work_area(anchor: POINT) -> RECT {
     }
 }
 
-/// チップ左上のスクリーン座標を決める。カーソルの右下へ置き、作業領域からはみ出すぶんを
-/// 内側へ寄せる。下端で入らないときはカーソルの上へ反転させる。
+/// Decides the screen coordinates of the top-left of the chip. It is placed to the lower right of
+/// the cursor, and the part protruding from the work area is pulled inward. When it does not fit
+/// at the bottom edge, it is flipped above the cursor.
 fn place(anchor: POINT, width: i32, height: i32, work: RECT, dpi: u32) -> (i32, i32) {
     let mut x = anchor.x + scale(dpi, CURSOR_OFFSET_X);
     let mut y = anchor.y + scale(dpi, CURSOR_OFFSET_Y);
@@ -673,7 +710,7 @@ fn place(anchor: POINT, width: i32, height: i32, work: RECT, dpi: u32) -> (i32, 
         x = work.left;
     }
     if y + height > work.bottom {
-        // 下に入らないならカーソルの上へ。
+        // If it does not fit below, put it above the cursor.
         y = anchor.y - scale(dpi, FLIP_GAP) - height;
     }
     if y < work.top {
@@ -682,7 +719,8 @@ fn place(anchor: POINT, width: i32, height: i32, work: RECT, dpi: u32) -> (i32, 
     (x, y)
 }
 
-/// Windows 11 の角丸を要求する。それ以前の OS では属性が未知で失敗するだけ（直角のまま）。
+/// Requests the rounded corners of Windows 11. On earlier OSes the attribute is unknown and the
+/// call just fails (the corners stay square).
 fn apply_rounded_corners(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
@@ -702,8 +740,9 @@ fn ensure_class_registered() {
     TIP_CLASS_ONCE.call_once(|| unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSW {
-            // ドロップシャドウと背景退避はネイティブツールチップと同じ（点いたり消えたりする
-            // ポップアップで背後を描き直させない）。
+            // The drop shadow and the saved background are the same as the native tooltip (so
+            // that a popup that keeps appearing and disappearing does not make the area behind it
+            // be repainted).
             style: CS_DROPSHADOW | CS_SAVEBITS,
             lpfnWndProc: Some(tip_wnd_proc),
             hInstance: instance.into(),
@@ -727,13 +766,14 @@ unsafe extern "system" fn tip_wnd_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            // カーソルはこのチップを素通りして背後の一覧へ届く（同一 UI スレッド）。
-            // `WS_EX_TRANSPARENT` は本来 sibling 間の描画順を決める style で、トップレベルの
-            // ポップアップを hit-test から外すことは保証されない。ここで明示的に
-            // `HTTRANSPARENT` を返さないと、カーソルがチップへ入った時点でチップがマウス
-            // ターゲットになり、一覧が `WM_MOUSELEAVE` を受けてチップを畳む→行が再び hover
-            // され 500ms 後に再表示、という消滅/再表示ループになる（チップ上のクリックも
-            // 一覧へ届かなくなる）。
+            // The cursor passes through this chip and reaches the list behind it (same UI
+            // thread). `WS_EX_TRANSPARENT` is originally a style that decides the drawing order
+            // among siblings, and it is not guaranteed to take a top-level popup out of
+            // hit-testing. Unless `HTTRANSPARENT` is returned explicitly here, the chip becomes
+            // the mouse target as soon as the cursor enters it, the list receives
+            // `WM_MOUSELEAVE` and dismisses the chip → the row is hovered again and the chip is
+            // shown again 500ms later, which makes a disappear/reappear loop (clicks on the chip
+            // would also stop reaching the list).
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_PAINT => {
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TipWindowState;
@@ -778,8 +818,8 @@ fn paint_tip(hwnd: HWND, hdc: HDC, state: &TipWindowState) {
 
         let old = SelectObject(hdc, state.name_font.into());
         SetTextColor(hdc, state.palette.text);
-        // 名前は省略しない（`DT_END_ELLIPSIS` を付けない）。矩形は折り返し後の実測高で、
-        // 全行が収まる。
+        // The name is not abbreviated (no `DT_END_ELLIPSIS`). The rectangle has the measured
+        // height after wrapping, so all lines fit.
         draw_text(
             hdc,
             &state.content.name,
@@ -837,9 +877,10 @@ mod tests {
         }
     }
 
-    /// 状態バッジ（#479）の意味がチップへ文字で出ること。色の丸だけでは何を表すか伝わらず、
-    /// 色を区別しづらい利用者には手掛かりが残らない（ホバーは合成入力が自前描画のビューへ
-    /// 届かないため実機で自動検証できない。ここが唯一の門になる）。
+    /// The meaning of the state badges (#479) appears in the chip as text. A colored dot alone
+    /// does not convey what it stands for, and leaves no clue for users who have trouble telling
+    /// colors apart (hover cannot be verified automatically in the running app, because
+    /// synthetic input does not reach the self-drawn view; this is the only gate).
     #[test]
     fn overlay_badges_add_their_meaning_as_a_row() {
         use crate::application::item_model::{OverlayCorner, OverlayKind, RowOverlay};
@@ -850,27 +891,28 @@ mod tests {
             corner: OverlayCorner::BottomRight,
             label_key: Some(crate::domain::overlay_state::OverlayState::Modified.label_key()),
         });
-        // ラベルを持たないバッジ（フォルダー比較マーク #861 等）は行を増やさない。
+        // A badge that has no label (such as the folder comparison mark, #861) does not add a
+        // row.
         r.overlays.push(RowOverlay {
             kind: OverlayKind::Dot { color: 0 },
             corner: OverlayCorner::TopLeft,
             label_key: None,
         });
 
-        let content = build_content(&r).expect("チップを出す");
+        let content = build_content(&r).expect("a chip is shown");
         assert_eq!(
             content.details.len(),
             4,
-            "状態の行がちょうど 1 本増えること: {:?}",
+            "exactly one state row must be added: {:?}",
             content.details
         );
     }
 
-    /// 付いているタグ（#1317）がチップへ文字で出ること。
+    /// The attached tags (#1317) appear in the chip as text.
     ///
-    /// タグのバッジは `label_key` を持てない（名前は利用者が付けるので静的なメッセージ ID では
-    /// 表せない）ため、上のバッジ経路では 1 行も増えない。ここが無いと、タグの丸は色以外の
-    /// 手掛かりを持たないまま残る。
+    /// A tag badge cannot hold a `label_key` (the name is given by the user, so it cannot be
+    /// expressed by a static message ID), so the badge route above adds no row at all. Without
+    /// this, the tag's dot would remain with no clue other than its color.
     #[test]
     fn assigned_tags_add_a_row_even_though_their_badges_have_no_label_key() {
         use crate::application::item_model::{OverlayCorner, OverlayKind, RowOverlay};
@@ -883,11 +925,11 @@ mod tests {
             label_key: None,
         });
 
-        let content = build_content(&r).expect("チップを出す");
+        let content = build_content(&r).expect("a chip is shown");
         assert_eq!(
             content.details.len(),
             4,
-            "タグの行がちょうど 1 本増えること: {:?}",
+            "exactly one tag row must be added: {:?}",
             content.details
         );
         assert!(
@@ -900,11 +942,11 @@ mod tests {
         );
     }
 
-    /// タグが付いていなければ行は増えない。
+    /// Without tags, no row is added.
     #[test]
     fn no_tags_means_no_tag_row() {
         let content = build_content(&roles("a.txt", "3", "TXT", "2026/07/26 10:00", false))
-            .expect("チップを出す");
+            .expect("a chip is shown");
         assert_eq!(content.details.len(), 3);
     }
 
@@ -917,7 +959,7 @@ mod tests {
             "2026/07/26 10:00",
             false,
         ))
-        .expect("ファイルはチップを出す");
+        .expect("a file shows a chip");
         assert_eq!(content.name, "report.txt");
         let values: Vec<&str> = content.details.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(
@@ -926,11 +968,12 @@ mod tests {
         );
     }
 
-    /// #1987: チップの名前も一覧と同じ綴りで出す。
+    /// #1987: the name in the chip is also shown with the same spelling as the list.
     ///
-    /// チップは名前を**折り返して全部見せる**唯一の面で、列幅で切れた尻尾がここで初めて
-    /// 読める。ここだけ素の名前を出すと、「一覧では開いているのにチップでは反転している」
-    /// という一番紛らわしい形になる。
+    /// The chip is the only surface that **wraps and shows the whole name**, and the tail cut off
+    /// by the column width can be read here for the first time. If only this showed the raw name,
+    /// it would take the most confusing form: "neutralized in the list but reversed in the
+    /// chip".
     #[test]
     fn the_tip_opens_bidi_controls_in_the_name() {
         let content = build_content(&roles(
@@ -940,7 +983,7 @@ mod tests {
             "2026/07/26 10:00",
             false,
         ))
-        .expect("ファイルはチップを出す");
+        .expect("a file shows a chip");
         assert_eq!(content.name, "photo<U+202E>gnp.exe");
     }
 
@@ -953,37 +996,38 @@ mod tests {
             "2026/07/26 10:00",
             true,
         ))
-        .expect("フォルダーもチップを出す");
+        .expect("a folder shows a chip too");
         let values: Vec<&str> = content.details.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(values, vec!["ファイルフォルダー", "2026/07/26 10:00"]);
     }
 
     #[test]
     fn parent_dir_row_has_no_tip() {
-        // `..` は種類・更新日時が空。名前だけのチップは出さない。
+        // `..` has an empty type and modified time. A chip with only a name is not shown.
         assert!(build_content(&roles("..", "", "", "", true)).is_none());
     }
 
     #[test]
     fn empty_size_text_is_skipped() {
         let content = build_content(&roles("a.bin", "   ", "BIN ファイル", "", false))
-            .expect("種類だけでもチップを出す");
+            .expect("a chip is shown even with only a type");
         let values: Vec<&str> = content.details.iter().map(|(_, v)| v.as_str()).collect();
         assert_eq!(values, vec!["BIN ファイル"]);
     }
 
     #[test]
     fn label_keeps_measured_width_when_line_fits() {
-        // 収まる行はラベルを削らない。内容幅の半分を超えるラベルでも実測どおり。
+        // A line that fits does not trim the label. Even a label wider than half the content
+        // width is as measured.
         assert_eq!(split_label_width(70, 30, 200), 70);
         assert_eq!(split_label_width(52, 8, 60), 52);
     }
 
     #[test]
     fn label_yields_a_third_to_the_value_when_line_overflows() {
-        // 上限で切られた行だけラベルを削り、値に 1/3 を残す。
+        // Only a line cut at the maximum trims the label, leaving 1/3 to the value.
         assert_eq!(split_label_width(300, 200, 420), 420 - 140);
-        // 削っても実測幅を超えては広げない。
+        // Even when trimming, it is not widened beyond the measured width.
         assert_eq!(split_label_width(100, 400, 420), 100);
     }
 
@@ -1014,7 +1058,8 @@ mod tests {
 
     #[test]
     fn never_leaves_work_area_when_too_large() {
-        // 作業領域より大きいチップでも左上に収める（負座標へはみ出させない）。
+        // Even a chip larger than the work area is fitted to the top-left (it is not let protrude
+        // into negative coordinates).
         let (x, y) = place(POINT { x: 100, y: 200 }, 3000, 2000, WORK, 96);
         assert_eq!((x, y), (0, 0));
     }
@@ -1028,7 +1073,7 @@ mod tests {
         );
     }
 
-    // ---- サムネイル（#1435）----
+    // ---- Thumbnails (#1435) ----
 
     #[test]
     fn wants_thumbnail_for_images_and_videos_only() {
@@ -1037,26 +1082,27 @@ mod tests {
         ] {
             assert!(wants_thumbnail(name, false), "{name}");
         }
-        // 画像・動画でない拡張子、拡張子なし、TypeScript と衝突する .ts、フォルダー。
+        // Extensions that are neither image nor video, no extension, .ts which collides with
+        // TypeScript, and folders.
         for name in ["a.txt", "b.pdf", "README", ".gitignore", "c.ts", "d.exe"] {
             assert!(!wants_thumbnail(name, false), "{name}");
         }
         assert!(
             !wants_thumbnail("photos.png", true),
-            "フォルダーは名前が画像風でも対象外"
+            "a folder is excluded even if its name looks like an image"
         );
     }
 
     #[test]
     fn fit_image_keeps_aspect_and_never_upscales() {
-        // 横長・縦長は長辺を枠に合わせ、比率を保つ。
+        // Wide and tall images fit the long side to the frame and keep the ratio.
         assert_eq!(fit_image(1024, 512, 256), (256, 128));
         assert_eq!(fit_image(300, 600, 256), (128, 256));
-        // 枠より小さい画像は拡大しない。
+        // An image smaller than the frame is not enlarged.
         assert_eq!(fit_image(48, 32, 256), (48, 32));
-        // 極端な比率でも辺が 0 にならない。
+        // Even with an extreme ratio, a side does not become 0.
         assert_eq!(fit_image(10_000, 1, 256), (256, 1));
-        // 寸法不正は空。
+        // Invalid dimensions give empty.
         assert_eq!(fit_image(0, 10, 256), (0, 0));
     }
 
@@ -1095,13 +1141,13 @@ mod tests {
     fn tip_thumb_cache_remembers_images_and_failures() {
         let freed = Freed::default();
         let mut cache = TipThumbCache::new(4);
-        assert!(cache.get(1).is_none(), "未記録");
+        assert!(cache.get(1).is_none(), "no record");
         cache.insert(1, thumb(11, &freed));
         cache.insert(2, None);
         assert_eq!(cache.get(1).unwrap().unwrap().hbitmap(), 11);
         assert!(
             matches!(cache.get(2), Some(None)),
-            "作れなかった記録は「未記録」と区別して返る（頼み直さないため）"
+            "a 'could not be made' record differs from 'no record' (so it is not re-requested)"
         );
     }
 
@@ -1111,25 +1157,26 @@ mod tests {
         let mut cache = TipThumbCache::new(2);
         cache.insert(1, thumb(11, &freed));
         cache.insert(2, thumb(12, &freed));
-        // 1 を引いて最新にする → 次の挿入で外れるのは 2。
+        // Look up 1 to make it the newest → the one removed by the next insertion is 2.
         let _ = cache.get(1);
         cache.insert(3, thumb(13, &freed));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(2).is_none(), "最古（2）が外れる");
+        assert!(cache.get(2).is_none(), "the oldest (2) is removed");
         assert!(cache.get(1).is_some());
-        assert_eq!(freed_count(&freed), 1, "外れた分は解放");
+        assert_eq!(freed_count(&freed), 1, "the removed one is freed");
     }
 
     #[test]
     fn tip_image_outlives_eviction_while_shown() {
-        // 表示中のチップが持つ参照は、キャッシュから外れても解放されない。手放して初めて解放。
+        // The reference held by the displayed chip is not freed even when it leaves the cache. It
+        // is freed only once it is let go.
         let freed = Freed::default();
         let mut cache = TipThumbCache::new(1);
         cache.insert(1, thumb(11, &freed));
         let shown = cache.get(1).unwrap().unwrap();
         cache.insert(2, thumb(12, &freed));
         cache.clear();
-        assert_eq!(freed_count(&freed), 1, "2 だけ解放");
+        assert_eq!(freed_count(&freed), 1, "only 2 is freed");
         assert_eq!(shown.hbitmap(), 11);
         drop(shown);
         assert_eq!(freed_count(&freed), 2);
@@ -1139,46 +1186,59 @@ mod tests {
     fn plan_requests_only_unrecorded_media() {
         let freed = Freed::default();
         let image: TipImage = Rc::new(thumb(5, &freed).unwrap());
-        // 対象外は記録があっても絵も要求も無し。
+        // A non-target gets neither a picture nor a request, even if there is a record.
         assert!(matches!(
             plan_tip_image(false, Some(Some(image.clone()))),
             (None, false)
         ));
-        // 手元の絵はそのまま添え、頼み直さない。
+        // A picture at hand is attached as is and not requested again.
         let (img, request) = plan_tip_image(true, Some(Some(image)));
         assert_eq!(img.map(|i| i.hbitmap()), Some(5));
         assert!(!request);
-        // 「作れなかった」記録は頼み直さない。
+        // A "could not be made" record is not requested again.
         assert!(matches!(plan_tip_image(true, Some(None)), (None, false)));
-        // 未記録なら頼む。
+        // With no record, request it.
         assert!(matches!(plan_tip_image(true, None), (None, true)));
     }
 
     #[test]
     fn request_accepts_only_the_latest_ask_once() {
         let mut req = TipThumbRequest::default();
-        assert!(!req.accept(1), "頼んでいない結果は受け取らない");
+        assert!(
+            !req.accept(1),
+            "a result that was not requested is not accepted"
+        );
         req.ask(1);
         req.ask(2);
-        assert!(!req.accept(1), "置き換えた前の要求は受け取らない");
+        assert!(
+            !req.accept(1),
+            "the earlier request that was replaced is not accepted"
+        );
         assert!(req.accept(2));
-        assert!(!req.accept(2), "受け取りは 1 回だけ");
+        assert!(!req.accept(2), "it is accepted only once");
     }
 
     #[test]
     fn request_is_forgotten_on_list_change_and_on_its_diff() {
         let mut req = TipThumbRequest::default();
-        // 一覧の差し替え（ナビゲーション）: 移動先の同じ安定 ID の項目へ付けない。
+        // A list replacement (navigation): it must not attach to the item with the same stable ID
+        // at the destination.
         req.ask(1);
         req.forget();
         assert!(!req.accept(1));
-        // 差分は当の項目だけ捨てる。
+        // A differential update discards only the item concerned.
         req.ask(3);
         req.forget_if(4);
-        assert!(req.accept(3), "別の項目の差分では捨てない");
+        assert!(
+            req.accept(3),
+            "a differential update of another item does not discard it"
+        );
         req.ask(3);
         req.forget_if(3);
-        assert!(!req.accept(3), "内容が変わった項目の古い結果は受け取らない");
+        assert!(
+            !req.accept(3),
+            "a stale result for an item whose content changed is not accepted"
+        );
     }
 
     #[test]

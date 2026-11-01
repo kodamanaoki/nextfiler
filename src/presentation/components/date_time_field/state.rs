@@ -1,16 +1,16 @@
 use super::model::{DateTimeParts, Editor, WheelAccumulator};
 use windows::Win32::Graphics::Gdi::HFONT;
 
-/// ウィンドウ 1 個ぶんの状態。`GWLP_USERDATA` へ生ポインタで置く。
+/// The state of one window. Stored as a raw pointer in `GWLP_USERDATA`.
 pub(crate) struct FieldState {
     pub editor: Editor,
-    /// `WM_SETFONT` で受け取ったフォント。所有はしない（ダイアログ側が破棄する）。
+    /// The font received with `WM_SETFONT`. Not owned (the dialog side destroys it).
     pub font: HFONT,
     pub focused: bool,
     pub enabled: bool,
-    /// 押下中のスピンボタン（`1` = 上 / `-1` = 下）。
+    /// The spin button being pressed (`1` = up / `-1` = down).
     pub spin_pressed: Option<i32>,
-    /// ホイールの端数。
+    /// The wheel remainder.
     pub wheel: WheelAccumulator,
 }
 

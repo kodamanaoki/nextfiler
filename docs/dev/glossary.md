@@ -227,3 +227,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 据え付け口 | install point | `install_metrics` | The single function through which new column metrics reach the item view, so that a change of columns is always noticed (#1829). |
 | 凍結ドラッグソース | frozen drag source | `FrozenDragSource` | The drag source kept unchanged after a spring transition replaced the list under it, so that the drop still carries the original items (#902). |
 | マークの控え | note of the marks | | The marks saved before a file operation (such as a drag) so that *Restore marks* can bring them back (#1394); a drag that carried nothing discards it (#2463). |
+| 島 | island | | An opaque surface laid on the Mica or Acrylic backdrop, such as the field of the breadcrumb and the address bar or a menu on its translucent backing (#2609). |
+| 隔離 | quarantine | `handler_session` | Refusing to run a preview handler (by CLSID) again while an earlier call of it has not come back, and showing the fallback instead. |
+| タブ列 | tab strip | | The row of tabs inside the tab bar, as opposed to the new-tab button and the chevron next to it. |
+| 端送り | edge scrolling | | Scrolling the tab bar while a drag is held near its edge (#1257). |
+| 滞留 | dwell | | A file drag staying over a tab; after a while it switches to that tab. |

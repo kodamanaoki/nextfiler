@@ -1,9 +1,11 @@
-//! 登録フォルダー常設バー（#1431）の項目を支援技術へ公開する（#1222 の共通部品を使う）。
+//! Exposes the items of the persistent bookmark folder bar (#1431) to assistive technology (using
+//! the common parts of #1222).
 //!
-//! 公開順は「登録フォルダー全件 → 「»」」。child id は登録の index 由来で、**入りきらず
-//! 「»」へ回ったボタンも `OFFSCREEN` で並べる**——実行は登録の index で送るので、画面に
-//! 出ていなくても開ける（パンくずの省略された祖先と同じ考え方）。「»」は溢れがあるときだけ
-//! 有効。
+//! The exposure order is "all bookmarks → the "»"". The child id derives from the bookmark
+//! index, and **buttons that did not fit and went into the "»" are also listed as
+//! `OFFSCREEN`** — execution is sent by the bookmark index, so they can be opened even when
+//! not on screen (the same idea as the collapsed ancestors of the breadcrumb). The "»" is
+//! enabled only when there is overflow.
 
 use super::CLASS_NAME;
 use super::event_handler::activate;
@@ -23,7 +25,8 @@ const ACCESS: BarAccess = BarAccess {
     focus_item: None,
 };
 
-/// 公開順 `index` が指す項目。登録数ちょうどの位置が「»」。
+/// The item that exposure-order `index` points at. The position exactly at the number of
+/// bookmarks is the "»".
 fn zone_of(state: &FolderBarState, index: usize) -> Option<HitZone> {
     match index.cmp(&state.items.len()) {
         std::cmp::Ordering::Less => Some(HitZone::Button(index)),
@@ -99,7 +102,8 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
     };
     match zone_of(state, index) {
         Some(HitZone::Chevron) if state.chevron_rect.is_none() => false,
-        // 投函するだけなので借用したまま呼んでよい（親はこの通知を後で処理する）。
+        // It only posts, so it may be called while the borrow is held (the parent handles this
+        // notification later).
         Some(zone) => {
             activate(state, hwnd, zone, false);
             true

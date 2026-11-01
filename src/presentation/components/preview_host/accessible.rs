@@ -1,16 +1,19 @@
-//! 詳細ペインのタブ帯とタグチップを支援技術へ公開する（#2612）。
+//! Exposes the tab bar and the tag chips of the details pane to assistive technology (#2612).
 //!
-//! COM の作法・child id の規約・WinEvent の送出は
-//! [`accessibility::bar`](crate::presentation::accessibility::bar) が持つ。ここが担うのは
-//! 「今どの項目が、どんな状態で並んでいるか」を数え上げることだけ。
+//! The COM conventions, the child id rules and the sending of WinEvents belong to
+//! [`accessibility::bar`](crate::presentation::accessibility::bar). All this module does is
+//! enumerate "which items are lined up right now, in what state".
 //!
-//! 自前 provider を返すのは**［詳細］タブの間だけ**。［プレビュー］タブのホストは子ウィンドウ
-//! （本文 EDIT・検索バー・ハンドラーの holder）を持ち、自前 provider を返すとそれらが MSAA の木から
-//! 消えるため、`WM_GETOBJECT` は従来どおり `DefWindowProcW` へ流す。
+//! Its own provider is returned **only while the [Details] tab is shown**. The host of the
+//! [Preview] tab has child windows (the body EDIT, the find bar, the handler's holder), and
+//! returning its own provider would make them disappear from the MSAA tree, so `WM_GETOBJECT` is
+//! passed on to `DefWindowProcW` as before.
 //!
-//! child id は**宣言順**（[`item_kinds`]）。チップの配置はペインの幅で動くので、配置順を child id に
-//! すると幅を変えただけで支援技術のキャッシュが別のボタンを指す。配置から落ちたチップは
-//! `OFFSCREEN` で報告し、アクションは残す（開く／外すはタグ ID で投函するので画面外でも実行できる）。
+//! The child id follows the **declaration order** ([`item_kinds`]). The placement of the chips
+//! moves with the width of the pane, so if the placement order were the child id, merely changing
+//! the width would make the assistive technology's cache point at a different button. A chip that
+//! has dropped out of the placement is reported as `OFFSCREEN` and keeps its action (open / remove
+//! is posted by tag ID, so it can run even when off screen).
 
 use super::info_view::{self, ChipKind, ChipRect, InfoTagSection};
 use super::{CLASS_NAME, HostState, post_info_pane_chip, post_info_pane_select};
@@ -24,29 +27,31 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetWindowLongPtrW};
 
-/// このバーの実装を共通プロバイダーへ渡す口。
+/// The entry through which this bar's implementation is handed to the common provider.
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
     focus_item: Some(focus_item),
 };
 
-/// child id が指す項目の種類。
+/// The kind of item a child id points at.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum ItemKind {
-    /// タブ帯のタブ。
+    /// A tab of the tab bar.
     Tab(SidePaneTab),
-    /// `InfoTagSection::tags` の添字のタグのチップ本体（開く）。
+    /// The chip body (open) of the tag at the index in `InfoTagSection::tags`.
     Chip(usize),
-    /// 同じタグの「×」（外す）。`removable` なタグだけ。
+    /// The "×" (remove) of the same tag. Only for `removable` tags.
     Remove(usize),
-    /// 末尾の「＋」（タグの追加）。
+    /// The trailing "+" (add a tag).
     Add,
 }
 
-/// 公開する項目の並び（宣言順）。**数え上げ・既定アクション・件数はすべてここから作る。**
+/// The list of exposed items (declaration order). **The enumeration, the default actions and the
+/// counts are all built from here.**
 ///
-/// タブ 2 枚、タグごとにチップ（と外せるなら「×」）、タグ欄があれば末尾に「＋」。配置には依らない。
+/// Two tabs, a chip per tag (and a "×" if it can be removed), and a "+" at the end if there is a
+/// tag section. It does not depend on the placement.
 fn item_kinds(section: Option<&InfoTagSection>) -> Vec<ItemKind> {
     let mut kinds = vec![
         ItemKind::Tab(SidePaneTab::Details),
@@ -64,7 +69,7 @@ fn item_kinds(section: Option<&InfoTagSection>) -> Vec<ItemKind> {
     kinds
 }
 
-/// 項目に対応するチップ配置上の種類。タブは `None`。
+/// The kind in the chip placement that corresponds to an item. `None` for a tab.
 fn chip_kind_of(kind: ItemKind) -> Option<ChipKind> {
     match kind {
         ItemKind::Tab(_) => None,
@@ -74,22 +79,24 @@ fn chip_kind_of(kind: ItemKind) -> Option<ChipKind> {
     }
 }
 
-/// キーで選んでいる停止点に対応する項目の添字。停止点が無ければ `None`。
+/// The index of the item that corresponds to the stop selected by key. `None` if there is no stop.
 ///
-/// `chip_focus` は使うたびに停止点の数へ丸める（ホストのキー処理と同じ規則）。
+/// `chip_focus` is clamped to the number of stops every time it is used (the same rule as the
+/// host's key handling).
 fn focused_item(kinds: &[ItemKind], stops: &[ChipRect], chip_focus: usize) -> Option<usize> {
     let stop = stops.get(chip_focus.min(stops.len().checked_sub(1)?))?;
     let target = match stop.kind {
         ChipKind::Open(i) => ItemKind::Chip(i),
         ChipKind::Add => ItemKind::Add,
-        // 「×」はキーの停止点ではない（`chip_stops` が除く）。
+        // The "×" is not a key stop (`chip_stops` excludes it).
         ChipKind::Remove(_) => return None,
     };
     kinds.iter().position(|k| *k == target)
 }
 
-/// 項目 `index` に対応するキーの停止点の位置（[`focused_item`] の逆）。停止点でない項目
-/// （タブ・「×」・配置から落ちたチップ）は `None`。
+/// The position of the key stop that corresponds to item `index` (the inverse of
+/// [`focused_item`]). `None` for an item that is not a stop (a tab, the "×", a chip that dropped
+/// out of the placement).
 fn focus_stop_of(kinds: &[ItemKind], stops: &[ChipRect], index: usize) -> Option<usize> {
     let want = match kinds.get(index)? {
         ItemKind::Chip(i) => ChipKind::Open(*i),
@@ -99,11 +106,11 @@ fn focus_stop_of(kinds: &[ItemKind], stops: &[ChipRect], index: usize) -> Option
     stops.iter().position(|c| c.kind == want)
 }
 
-/// 生きているホストの状態。既に無ければ `None`。
+/// The state of a live host. `None` if it is already gone.
 ///
 /// # Safety
 ///
-/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+/// Assumes a single UI thread and no re-entrancy, and is used only in short scopes.
 unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut HostState> {
     if !bar::is_class(hwnd, CLASS_NAME) {
         return None;
@@ -111,16 +118,17 @@ unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a mut HostState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState).as_mut() }
 }
 
-/// 項目の並びと、それぞれの配置・フォーカスを現在の状態から導いたもの。
+/// The list of items and the placement and focus of each, derived from the current state.
 struct Gathered {
     kinds: Vec<ItemKind>,
-    /// `kinds` と 1:1 の画面上の矩形。配置に無ければ `None`。
+    /// The on-screen rectangles, 1:1 with `kinds`. `None` if not in the placement.
     placed: Vec<Option<RECT>>,
-    /// キーで選んでいる項目。
+    /// The item selected by key.
     focused: Option<usize>,
 }
 
-/// 詳細タブの状態から [`Gathered`] を作る。タグ欄があるときだけチップ配置（`GetDC`）を測る。
+/// Builds a [`Gathered`] from the state of the Details tab. The chip placement (`GetDC`) is
+/// measured only when there is a tag section.
 fn gather(hwnd: HWND, state: &HostState) -> Gathered {
     let section = state.info.as_ref().and_then(|info| info.tags.as_ref());
     let kinds = item_kinds(section);
@@ -158,7 +166,7 @@ fn gather(hwnd: HWND, state: &HostState) -> Gathered {
     }
 }
 
-/// 項目 1 件の組み立てに要る、項目に依らない値。
+/// The values needed to assemble one item that do not depend on the item.
 #[derive(Copy, Clone)]
 struct ItemContext {
     current_tab: SidePaneTab,
@@ -167,7 +175,7 @@ struct ItemContext {
     bar_visible: bool,
 }
 
-/// 項目の表示名。「×」だけは言語ごとの文言になる。
+/// The display name of an item. Only the "×" gets wording that differs per language.
 fn item_name(kind: ItemKind, state: &HostState) -> String {
     let tag_name = |i: usize| {
         state
@@ -186,8 +194,8 @@ fn item_name(kind: ItemKind, state: &HostState) -> String {
     }
 }
 
-/// 項目 1 件の [`BarItem`]。`placed` が `None`（配置から落ちた）なら `OFFSCREEN`・矩形なしだが、
-/// 利用可能・アクションありのまま。
+/// The [`BarItem`] for one item. If `placed` is `None` (dropped out of the placement) it is
+/// `OFFSCREEN` with no rectangle, but stays available and keeps its action.
 fn build_item(kind: ItemKind, name: String, placed: Option<RECT>, ctx: ItemContext) -> BarItem {
     let (role, action) = match kind {
         ItemKind::Tab(_) => (ROLE_SYSTEM_PAGETAB, crate::fl!("acc-action-switch")),
@@ -202,10 +210,11 @@ fn build_item(kind: ItemKind, name: String, placed: Option<RECT>, ctx: ItemConte
             selected: tab == ctx.current_tab,
             ..Default::default()
         },
-        // 「×」はキーの停止点ではない（Delete で外す）ので focusable を立てない。
+        // The "×" is not a key stop (removal is by Delete), so focusable is not set.
         ItemKind::Remove(_) => ItemStateInput::default(),
-        // 配置から落ちたチップは停止点に入らない（`chip_stops`）＝キーでも選べないので、
-        // FOCUSABLE を名乗らない。名乗ると支援技術はそこへフォーカスを移せると解釈する。
+        // A chip that dropped out of the placement is not a stop (`chip_stops`) = it cannot be
+        // selected by key either, so it does not claim FOCUSABLE. If it did, assistive
+        // technology would interpret it as being able to move focus there.
         ItemKind::Chip(_) | ItemKind::Add => ItemStateInput {
             focusable: placed.is_some(),
             focused: ctx.focused,
@@ -227,7 +236,8 @@ fn build_item(kind: ItemKind, name: String, placed: Option<RECT>, ctx: ItemConte
     }
 }
 
-/// 現在並んでいる項目を数え上げる。［詳細］タブ以外は `None`（既定の標準オブジェクトに任せる）。
+/// Enumerates the items lined up right now. `None` except on the [Details] tab (left to the
+/// default standard object).
 fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     let state = unsafe { live_state(hwnd) }?;
     if state.tab != SidePaneTab::Details {
@@ -258,7 +268,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     })
 }
 
-/// 表示順 `index` の項目の既定アクションを実行する。投函のみ（同期送信しない）。
+/// Runs the default action of the item at display order `index`. Post only (no synchronous
+/// send).
 fn do_default_action(hwnd: HWND, index: usize) -> bool {
     let Some(state) = (unsafe { live_state(hwnd) }) else {
         return false;
@@ -281,7 +292,7 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
             let Some(chip_kind) = chip_kind_of(other) else {
                 return false;
             };
-            // 配置から落ちていても、タグ ID で投函するので実行できる。
+            // Even if it dropped out of the placement, it can run because it is posted by tag ID.
             let rect = gathered.placed[index].unwrap_or_default();
             post_info_pane_chip(
                 hwnd,
@@ -296,8 +307,9 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
     }
 }
 
-/// 支援技術の `accSelect(TAKEFOCUS)`：キーの選択位置（`chip_focus`）を項目 `index` へ移す。
-/// 停止点でない項目なら `false`。枠の再描画（`WM_PAINT`）の後の通知が FOCUS を送る。
+/// Assistive technology's `accSelect(TAKEFOCUS)`: moves the key selection position
+/// (`chip_focus`) to item `index`. `false` for an item that is not a stop. The notification after
+/// the frame is repainted (`WM_PAINT`) sends FOCUS.
 fn focus_item(hwnd: HWND, index: usize) -> bool {
     let Some(state) = (unsafe { live_state(hwnd) }) else {
         return false;
@@ -323,13 +335,13 @@ fn focus_item(hwnd: HWND, index: usize) -> bool {
     true
 }
 
-/// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。
+/// The response to `WM_GETOBJECT` (`OBJID_CLIENT`).
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     bar::on_get_object(hwnd, wparam, ACCESS)
 }
 
-/// ［プレビュー］タブの間の固定の署名。［詳細］の署名（常に 2 件以上の項目）と構造の版数が必ず
-/// 異なるので、切り替えで `reorder` が立つ。
+/// The fixed signature while the [Preview] tab is shown. Its structure version always differs from
+/// that of [Details] (which always has 2 or more items), so switching sets `reorder`.
 fn preview_signature() -> BarSignature {
     BarSignature {
         structure: bar::digest(std::iter::empty::<u8>()),
@@ -337,11 +349,12 @@ fn preview_signature() -> BarSignature {
     }
 }
 
-/// ［詳細］タブの署名。
+/// The signature of the [Details] tab.
 fn details_signature(hwnd: HWND, state: &HostState) -> BarSignature {
     let gathered = gather(hwnd, state);
-    // 名前の列は言語に依らない材料で畳む（「×」は対応するタグ名）。言語切替はタブ見出し
-    // （`tab_labels`）が変わるので構造の版数にも現れる。
+    // The sequence of names is reduced to a digest from material that does not depend on the
+    // language (the "×" uses the corresponding tag name). A language switch changes the tab
+    // headings (`tab_labels`), so it also shows up in the structure version.
     let names = gathered.kinds.iter().map(|kind| {
         let name = match kind {
             ItemKind::Remove(_) | ItemKind::Add => String::new(),
@@ -362,7 +375,7 @@ fn details_signature(hwnd: HWND, state: &HostState) -> BarSignature {
     }
 }
 
-/// 種類を区別する digest 用の識別子（タグの添字も含める）。
+/// An identifier for the digest that distinguishes kinds (including the tag index).
 fn kind_tag(kind: ItemKind) -> (u8, usize) {
     match kind {
         ItemKind::Tab(SidePaneTab::Details) => (0, 0),
@@ -373,10 +386,11 @@ fn kind_tag(kind: ItemKind) -> (u8, usize) {
     }
 }
 
-/// ［プレビュー］側へ入ったときに出す事象を `reorder` だけにする。
+/// Limits the events emitted when entering the [Preview] side to `reorder` only.
 ///
-/// ［プレビュー］の間は provider を返さず標準オブジェクトに任せるので、項目の選択・フォーカス・
-/// 状態変化を詳細側の child id で通知しても指す先が無い。
+/// While [Preview] is shown no provider is returned and the standard object is used, so notifying
+/// selection, focus and state changes of items with the Details side's child ids would point at
+/// nothing.
 fn filter_for_tab(events: PendingEvents, tab: SidePaneTab) -> PendingEvents {
     match tab {
         SidePaneTab::Details => events,
@@ -387,7 +401,8 @@ fn filter_for_tab(events: PendingEvents, tab: SidePaneTab) -> PendingEvents {
     }
 }
 
-/// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
+/// Sends WinEvents if anything changed since the previous notification. Assumed to be called after
+/// every message.
 pub(super) fn notify_changes(hwnd: HWND) {
     let events = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
@@ -400,8 +415,8 @@ pub(super) fn notify_changes(hwnd: HWND) {
         let events = bar::events_for(current, &mut state.last_a11y);
         filter_for_tab(events, state.tab)
     };
-    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
-    // クライアントがこのホストを読み返しても状態を二重借用しない。
+    // Send after releasing the borrow. A WinEvent hook can run synchronously in-process, so even
+    // if a client reads this host back, the state is not borrowed twice.
     bar::emit(hwnd, events);
 }
 
@@ -464,7 +479,7 @@ mod tests {
                 ItemKind::Add,
             ]
         );
-        // タグ欄が無ければタブ 2 枚だけ。
+        // Without a tag section there are only the two tabs.
         assert_eq!(
             item_kinds(None),
             vec![
@@ -472,7 +487,7 @@ mod tests {
                 ItemKind::Tab(SidePaneTab::Preview)
             ]
         );
-        // タグが 0 件でも「＋」は残る。
+        // Even with 0 tags the "+" remains.
         assert_eq!(
             item_kinds(Some(&section(vec![]))).last(),
             Some(&ItemKind::Add)
@@ -494,12 +509,12 @@ mod tests {
         assert_eq!(item.state & STATE_SYSTEM_UNAVAILABLE.0, 0);
         assert!(item.action.is_some());
         assert!(item.rect.is_none());
-        // 停止点に入らない（キーで選べない）ので FOCUSABLE は名乗らない。
+        // It is not a stop (cannot be selected by key), so it does not claim FOCUSABLE.
         assert_eq!(item.state & STATE_SYSTEM_FOCUSABLE.0, 0);
         let remove = build_item(ItemKind::Remove(0), "x".into(), None, ctx());
         assert_ne!(remove.state & STATE_SYSTEM_OFFSCREEN.0, 0);
         assert!(remove.action.is_some());
-        // 配置にあれば OFFSCREEN ではない。
+        // If it is in the placement it is not OFFSCREEN.
         let placed = build_item(
             ItemKind::Chip(0),
             "alpha".into(),
@@ -529,8 +544,9 @@ mod tests {
         assert_eq!(focused_item(&kinds, &[], 0), None);
     }
 
-    /// `accSelect(TAKEFOCUS)` の行き先（PR#2617 のレビュー P2）。項目から停止点の位置へ写し、
-    /// [`focused_item`] と往復すること。停止点でない項目は拒む。
+    /// The destination of `accSelect(TAKEFOCUS)` (review P2 of PR#2617). It maps an item to the
+    /// position of a stop and round-trips with [`focused_item`]. An item that is not a stop is
+    /// rejected.
     #[test]
     fn take_focus_maps_items_to_key_stops() {
         let s = section(vec![
@@ -539,7 +555,7 @@ mod tests {
             tag("c", "gamma", false),
         ]);
         let kinds = item_kinds(Some(&s));
-        // タグ c（添字 2）は配置から落ちた想定。
+        // Tag c (index 2) is assumed to have dropped out of the placement.
         let stops = [
             stop(ChipKind::Open(0)),
             stop(ChipKind::Open(1)),
@@ -577,7 +593,7 @@ mod tests {
         };
         let mut last = details;
         let events = bar::events_for(preview_signature(), &mut last);
-        // 素の差分では選択・フォーカス・状態変化も立つ。
+        // With the plain difference, selection, focus and state change are also set.
         assert!(events.reorder && events.selection.is_some() && events.state_change.is_some());
         let filtered = filter_for_tab(events, SidePaneTab::Preview);
         assert_eq!(
@@ -587,7 +603,7 @@ mod tests {
                 ..Default::default()
             }
         );
-        // 詳細側では落とさない。
+        // On the Details side nothing is dropped.
         assert_eq!(filter_for_tab(events, SidePaneTab::Details), events);
     }
 
@@ -624,8 +640,8 @@ mod tests {
                 None,
             )
         }
-        .expect("親ウィンドウ");
-        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("プレビューホスト");
+        .expect("parent window");
+        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("preview host");
         host.set_tab_labels("Details".into(), "Preview".into());
         host.set_info(Some(InfoView {
             title: "t".into(),
@@ -638,10 +654,10 @@ mod tests {
         host.set_tab(SidePaneTab::Details);
         let hwnd = host.hwnd;
         unsafe {
-            MoveWindow(hwnd, 0, 0, 300, 600, false).expect("サイズ変更");
+            MoveWindow(hwnd, 0, 0, 300, 600, false).expect("resize");
         }
 
-        let snap = snapshot(hwnd).expect("詳細タブでは公開する");
+        let snap = snapshot(hwnd).expect("exposed on the Details tab");
         assert_eq!(snap.role, ROLE_SYSTEM_PANE);
         let names: Vec<&str> = snap.items.iter().map(|i| i.name.as_str()).collect();
         let remove_name = crate::fl!("acc-name-info-tag-remove", name = "alpha");
@@ -679,10 +695,12 @@ mod tests {
         let _ = unsafe { DestroyWindow(parent) };
     }
 
-    /// 通知の版数の性質（#2612）。child id は宣言順なので、**幅や高さが変わってチップが配置から
-    /// 落ちても `structure` は変わらず `states` だけが変わる**（REORDER を出さず STATECHANGE で
-    /// 済ませる）。構造の材料に配置を混ぜると、ペインを動かすたびに支援技術のキャッシュが捨てられる。
-    /// あわせて、キーでのチップ選択の移動（`chip_focus`）が `focused` に現れること。
+    /// A property of the notification versions (#2612). The child id follows the declaration order,
+    /// so **even when the width or height changes and a chip drops out of the placement,
+    /// `structure` does not change and only `states` does** (STATECHANGE is enough, without
+    /// emitting REORDER). If the placement were mixed into the material of the structure, the
+    /// assistive technology's cache would be discarded every time the pane moves. Also, a move of
+    /// the chip selection by key (`chip_focus`) must show up in `focused`.
     #[test]
     fn layout_changes_touch_states_not_structure_and_chip_focus_moves_focused() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -705,8 +723,8 @@ mod tests {
                 None,
             )
         }
-        .expect("親ウィンドウ");
-        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("プレビューホスト");
+        .expect("parent window");
+        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("preview host");
         host.set_tab_labels("Details".into(), "Preview".into());
         let tags = (0..30)
             .map(|i| tag(&format!("t{i}"), &format!("tag-{i}"), i % 2 == 0))
@@ -719,39 +737,44 @@ mod tests {
         host.set_tab(SidePaneTab::Details);
         let hwnd = host.hwnd;
         let sig = || {
-            let state = unsafe { live_state(hwnd) }.expect("生きたホスト");
+            let state = unsafe { live_state(hwnd) }.expect("live host");
             details_signature(hwnd, state)
         };
 
-        unsafe { MoveWindow(hwnd, 0, 0, 400, 2000, false) }.expect("サイズ変更");
+        unsafe { MoveWindow(hwnd, 0, 0, 400, 2000, false) }.expect("resize");
         let tall = sig();
-        unsafe { MoveWindow(hwnd, 0, 0, 400, 160, false) }.expect("サイズ変更");
+        unsafe { MoveWindow(hwnd, 0, 0, 400, 160, false) }.expect("resize");
         let short = sig();
         assert_eq!(
             tall.structure, short.structure,
-            "配置で構造の版数を動かさない"
+            "the placement does not move the structure version"
         );
         assert_eq!(tall.item_count, short.item_count);
         assert_ne!(
             tall.states, short.states,
-            "落ちたチップは状態の版数に現れる"
+            "a dropped chip shows up in the state version"
         );
 
-        unsafe { MoveWindow(hwnd, 0, 0, 400, 2000, false) }.expect("サイズ変更");
+        unsafe { MoveWindow(hwnd, 0, 0, 400, 2000, false) }.expect("resize");
         let first = sig().focused;
         unsafe { (*host.state).chip_focus = 1 };
         let second = sig().focused;
         assert!(first.is_some() && second.is_some());
-        assert_ne!(first, second, "チップの選択の移動が focused に現れる");
+        assert_ne!(
+            first, second,
+            "a move of the chip selection shows up in focused"
+        );
 
         drop(host);
         let _ = unsafe { DestroyWindow(parent) };
     }
 
-    /// ペインの名前は映しているタブに従う（#2618）。生成直後は［プレビュー］、`set_tab` で切り替え、
-    /// ロケール切替の載せ直し（`apply_accessible_name`, #1667）も**今のタブの名前**で載せる——
-    /// 固定のキーで載せ直すと、［詳細］表示中に言語を変えただけで「プレビュー」へ戻る。
-    /// `EVENT_OBJECT_NAMECHANGE` は名前が実際に変わったときだけ送る（同じタブでは読み上げ直させない）。
+    /// The pane's name follows the tab being shown (#2618). Right after creation it is [Preview],
+    /// `set_tab` switches it, and the re-application on a locale switch (`apply_accessible_name`,
+    /// #1667) also applies **the name of the current tab** — if it were re-applied with a fixed
+    /// key, merely changing the language while [Details] is shown would revert to "Preview".
+    /// `EVENT_OBJECT_NAMECHANGE` is sent only when the name actually changes (the same tab does
+    /// not make the screen reader read it again).
     #[test]
     fn pane_name_follows_tab_and_survives_locale_reapply() {
         use crate::presentation::accessibility::{accessible_name, set_accessible_name};
@@ -776,8 +799,8 @@ mod tests {
                 None,
             )
         }
-        .expect("親ウィンドウ");
-        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("プレビューホスト");
+        .expect("parent window");
+        let mut host = PreviewHost::create(parent, TEST_COLORS).expect("preview host");
         let hwnd = host.hwnd;
         let preview = crate::fl!("acc-name-preview-pane");
         let details = crate::fl!("acc-name-info-pane");
@@ -785,7 +808,8 @@ mod tests {
 
         let sent = || super::super::NAME_CHANGES_SENT.with(|n| n.get());
         assert_eq!(accessible_name(hwnd), preview);
-        // 同じタブへの `set_tab`（起動時の復元・開き直し）では名前が変わらないので送らない。
+        // `set_tab` to the same tab (restore at startup, reopening) does not change the name, so
+        // nothing is sent.
         let before = sent();
         host.set_tab(SidePaneTab::Preview);
         assert_eq!(sent(), before);
@@ -794,12 +818,13 @@ mod tests {
         assert_eq!(
             sent(),
             before + 1,
-            "名前が変わったら NAMECHANGE を 1 回送る"
+            "send NAMECHANGE once when the name changes"
         );
         host.set_tab(SidePaneTab::Details);
         assert_eq!(sent(), before + 1);
 
-        // 旧ロケールの名前が残っている状態を作り、載せ直しで今のタブの名前へ戻ることを見る。
+        // Create a state where the name of the old locale remains, and check that re-applying
+        // returns it to the current tab's name.
         set_accessible_name(hwnd, "stale");
         host.apply_accessible_name();
         assert_eq!(accessible_name(hwnd), details);

@@ -1,11 +1,12 @@
-//! ホームビュー（#681）の入力処理とスクロール。
+//! The input handling and scrolling of the home view (#681).
 //!
-//! カードは**シングルクリックで開く**（Issue #681 の受け入れ条件「ワンクリックで開ける」）。
-//! 一覧のダブルクリック起動とは意図的に違う——ホームのカードはファイル項目ではなく
-//! 「行き先ボタン」で、選択して何かする対象ではないため。
+//! A card is **opened with a single click** (the acceptance criterion of Issue #681, "can be
+//! opened with one click"). This deliberately differs from the double-click launch of the
+//! list — a card on the home is not a file item but a "destination button", and not something
+//! to select and then act on.
 //!
-//! 押下と解放が**同じカードの上**で起きたときだけ活性化する（押し間違えてカードの外へ
-//! ずらせば取り消せる、という普通のボタンの作法）。
+//! A card is activated only when the press and the release happen **on the same card** (the
+//! usual button etiquette: a mistaken press can be canceled by sliding off the card).
 
 use super::state::HomeViewState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -21,23 +22,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SIF_RANGE,
 };
 
-/// ホイール 1 ノッチあたりのスクロール量（96 DPI 基準の論理 px）。カード 1 枚ぶんは動かさない
-/// （行き過ぎる）。`WHEEL_DELTA` 単位で按分する。
+/// The scroll amount per wheel notch (logical px at the 96 DPI baseline). It does not move by a
+/// whole card (that overshoots). Apportioned in units of `WHEEL_DELTA`.
 const WHEEL_STEP: i32 = 60;
-/// 矢印キー・スクロールバーの 1 段あたりの移動量（論理 px）。
+/// The movement per step of the arrow keys and the scrollbar (logical px).
 const LINE_STEP: i32 = 40;
 
-/// 再描画を要求する。
+/// Requests a redraw.
 pub(crate) fn invalidate(window: HWND) {
     unsafe {
         let _ = InvalidateRect(Some(window), None, false);
     }
 }
 
-/// 縦スクロールバーの範囲・ページ・位置を今の状態へ合わせる。
+/// Matches the range, page and position of the vertical scrollbar to the current state.
 ///
-/// 中身が収まりきるときは範囲を 0 にしてつまみを消す。`SetScrollInfo` を毎回呼ぶのは、
-/// リサイズ・モデル差し替えのどちらでも総高とページ高が同時に変わるため。
+/// When the contents fit entirely, the range is set to 0 and the thumb is removed.
+/// `SetScrollInfo` is called every time because both a resize and a model swap change the total
+/// height and the page height at the same time.
 pub(crate) fn update_scrollbar(window: HWND, state: &HomeViewState) {
     let content_height = state.layout.borrow().content_height;
     let page = state.client_height.get().max(0);
@@ -55,7 +57,7 @@ pub(crate) fn update_scrollbar(window: HWND, state: &HomeViewState) {
     }
 }
 
-/// スクロール量を設定し、動いたら再描画とスクロールバー同期を行う。
+/// Sets the scroll amount, and if it moved, redraws and synchronizes the scrollbar.
 fn scroll_to(window: HWND, state: &HomeViewState, offset: i32) {
     if state.set_scroll(offset) {
         update_scrollbar(window, state);
@@ -63,19 +65,19 @@ fn scroll_to(window: HWND, state: &HomeViewState, offset: i32) {
     }
 }
 
-/// 論理 px を実 px へ。
+/// Logical px to actual px.
 fn scaled(state: &HomeViewState, value: i32) -> i32 {
     value * state.dpi.get() as i32 / 96
 }
 
-/// マウス座標（クライアント）を lparam から取り出す。
+/// Extracts the mouse coordinates (client) from lparam.
 fn point_of(lparam: LPARAM) -> POINT {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     POINT { x, y }
 }
 
-/// hover を更新する。変化したら再描画。
+/// Updates the hover. Redraws if it changed.
 pub(crate) fn handle_mouse_move(state: &HomeViewState, window: HWND, lparam: LPARAM) -> LRESULT {
     if !state.tracking_mouse.get() {
         let mut tme = TRACKMOUSEEVENT {
@@ -97,20 +99,21 @@ pub(crate) fn handle_mouse_move(state: &HomeViewState, window: HWND, lparam: LPA
     LRESULT(0)
 }
 
-/// カーソルが出たら hover を落とす。
+/// Clears the hover when the cursor leaves.
 pub(crate) fn handle_mouse_leave(state: &HomeViewState, window: HWND) -> LRESULT {
     state.tracking_mouse.set(false);
     state.set_hover(window, None);
     LRESULT(0)
 }
 
-/// hover のフェード（#682）のコマ送り（`WM_TIMER`）。
+/// The frame-by-frame advance (`WM_TIMER`) of the hover fade (#682).
 pub(crate) fn on_hover_fade_tick(state: &HomeViewState, window: HWND) -> LRESULT {
     state.tick_hover(window);
     LRESULT(0)
 }
 
-/// 押下。フォーカスを取り、押したカードをフォーカス位置にする（活性化は解放で）。
+/// Press. Takes focus and makes the pressed card the focus position (activation happens on
+/// release).
 pub(crate) fn handle_lbutton_down(state: &HomeViewState, window: HWND, lparam: LPARAM) -> LRESULT {
     unsafe {
         let _ = SetFocus(Some(window));
@@ -127,7 +130,7 @@ pub(crate) fn handle_lbutton_down(state: &HomeViewState, window: HWND, lparam: L
     LRESULT(0)
 }
 
-/// 解放。押下と同じカードの上なら活性化する（`Some(card_index)` を返す）。
+/// Release. Activates if it is on the same card as the press (returns `Some(card_index)`).
 pub(crate) fn handle_lbutton_up(state: &HomeViewState, lparam: LPARAM) -> Option<usize> {
     let pt = point_of(lparam);
     let hit = state
@@ -137,7 +140,7 @@ pub(crate) fn handle_lbutton_up(state: &HomeViewState, lparam: LPARAM) -> Option
     (state.focused_card.get() == Some(hit)).then_some(hit)
 }
 
-/// ホイール。`WHEEL_DELTA` 単位で按分してスクロールする。
+/// Wheel. Scrolls, apportioned in units of `WHEEL_DELTA`.
 pub(crate) fn handle_mouse_wheel(state: &HomeViewState, window: HWND, wparam: WPARAM) -> LRESULT {
     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let step = scaled(state, WHEEL_STEP) * delta / 120;
@@ -145,7 +148,7 @@ pub(crate) fn handle_mouse_wheel(state: &HomeViewState, window: HWND, wparam: WP
     LRESULT(0)
 }
 
-/// スクロールバー。
+/// The scrollbar.
 pub(crate) fn handle_vscroll(state: &HomeViewState, window: HWND, wparam: WPARAM) -> LRESULT {
     let code = (wparam.0 & 0xFFFF) as i32;
     let pos = ((wparam.0 >> 16) & 0xFFFF) as i32;
@@ -166,20 +169,20 @@ pub(crate) fn handle_vscroll(state: &HomeViewState, window: HWND, wparam: WPARAM
     LRESULT(0)
 }
 
-/// キー入力の結果、親へ活性化を通知すべきカード。
+/// The result of key input: the card whose activation should be notified to the parent.
 pub(crate) enum KeyOutcome {
-    /// このビューが処理した（再描画済み）。
+    /// This view handled it (already redrawn).
     Handled,
-    /// カードを活性化する。
+    /// Activate the card.
     Activate(usize),
-    /// 処理しない（`DefWindowProcW` へ）。
+    /// Not handled (to `DefWindowProcW`).
     Ignored,
 }
 
-/// 矢印・Enter・Space・Home/End・PageUp/Down を処理する。
+/// Handles the arrows, Enter, Space, Home/End and PageUp/Down.
 ///
-/// フォーカスカードが未設定の状態で矢印を押したら先頭を選ぶ（キーボードだけで
-/// 触り始められるようにする, #802）。
+/// If an arrow is pressed while no focus card is set, the first one is selected (so that it can
+/// be started with the keyboard alone, #802).
 pub(crate) fn handle_key_down(state: &HomeViewState, window: HWND, wparam: WPARAM) -> KeyOutcome {
     let count = state.card_count();
     if count == 0 {
@@ -239,7 +242,7 @@ pub(crate) fn handle_key_down(state: &HomeViewState, window: HWND, wparam: WPARA
     KeyOutcome::Handled
 }
 
-/// フォーカスカードが見えるところまでスクロールする。
+/// Scrolls until the focus card is visible.
 pub(crate) fn ensure_visible(window: HWND, state: &HomeViewState, card_index: usize) {
     let offset = state.layout.borrow().reveal_offset(
         card_index,
@@ -250,12 +253,13 @@ pub(crate) fn ensure_visible(window: HWND, state: &HomeViewState, card_index: us
     scroll_to(window, state, offset);
 }
 
-/// 矢印キーと Space を自分で処理するため、ダイアログマネージャーへ「全部渡してくれ」と答える。
+/// It handles the arrow keys and Space itself, so it answers the dialog manager "pass them all
+/// to me".
 pub(crate) fn handle_getdlgcode() -> LRESULT {
     LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize)
 }
 
-/// クライアント寸法の変化を取り込み、配置とスクロールバーを作り直す。
+/// Takes in the change of the client dimensions and rebuilds the layout and the scrollbar.
 pub(crate) fn handle_size(state: &HomeViewState, window: HWND) -> LRESULT {
     let mut client = RECT::default();
     unsafe {
@@ -267,7 +271,8 @@ pub(crate) fn handle_size(state: &HomeViewState, window: HWND) -> LRESULT {
     }
     state.client_width.set(width);
     state.client_height.set(height);
-    // 幅が変われば折り返しが変わる。高さだけの変化でもスクロール範囲は変わる。
+    // If the width changes, the wrapping changes. Even a change in height alone changes the
+    // scroll range.
     state.relayout();
     update_scrollbar(window, state);
     invalidate(window);

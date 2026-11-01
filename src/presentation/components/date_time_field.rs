@@ -1,20 +1,23 @@
-//! 日時入力欄（#996）。
+//! A date-time input field (#996).
 //!
-//! `SysDateTimePick32` の置き換え。OS の DTP はダークテーマを一切持たず
-//! （`DarkMode_*` のテーマクラスが無い・`WM_CTLCOLOR*` を親へ送らない・`NM_CUSTOMDRAW`
-//! 非対応）、#903 の共通経路では暗くできなかった。かといって DTP をサブクラスして
-//! `WM_PAINT` だけ奪うと、選択中フィールドを知る公開 API が無いためハイライトが失われる。
+//! A replacement for `SysDateTimePick32`. The OS DTP has no dark theme at all (there is no
+//! `DarkMode_*` theme class, it does not send `WM_CTLCOLOR*` to its parent, and it does not
+//! support `NM_CUSTOMDRAW`), so the common route of #903 could not darken it. Subclassing the
+//! DTP and stealing only `WM_PAINT` would lose the highlight, because there is no public API to
+//! learn which field is selected.
 //!
-//! そこで値・書式・選択フィールドを自前で持ち、`dialog_theme` の配色で描く子ウィンドウを
-//! 用意した。フィールド送り（←→）・増減（↑↓・ホイール・スピンボタン）・数字入力・
-//! クリック選択という DTP の操作は保ったまま、明暗（将来は #905 のハイコントラストも）へ
-//! 追随できる。
+//! So we provide a child window that holds the value, the format and the selected field itself
+//! and draws with the colors of `dialog_theme`. It keeps the DTP operations — moving between
+//! fields (←→), incrementing and decrementing (↑↓, the wheel, the spin button), digit entry and
+//! click selection — and can follow light and dark (and, in the future, #905's high contrast).
 //!
-//! 状態は `tab_control` / `breadcrumb_bar` と同じく `GWLP_USERDATA` に置いた
-//! `Box<FieldState>` の生ポインタで参照する。ただし所有は向こうと異なり、`Box::into_raw` で
-//! ウィンドウへ手放し、`WM_NCDESTROY` で解放してポインタを消す（向こうはラッパー構造体が
-//! `Box` を持ち続け、`Drop` でポインタを外すだけ）。破棄後のメッセージで解放済みメモリを
-//! 触らないため、解放より先にポインタを消す点は共通（#997 と同じ理由）。
+//! The state is referenced through a raw pointer to a `Box<FieldState>` placed in
+//! `GWLP_USERDATA`, the same as `tab_control` / `breadcrumb_bar`. Ownership differs from those,
+//! however: the box is released to the window with `Box::into_raw`, and freed and the pointer
+//! cleared at `WM_NCDESTROY` (there the wrapper struct keeps holding the `Box` and `Drop` only
+//! detaches the pointer). What they share is that the pointer is cleared before the free, so
+//! that messages arriving after destruction do not touch freed memory (the same reason as
+//! #997).
 
 use crate::presentation::components::specs::DateTimeFieldOperation;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
@@ -40,12 +43,12 @@ mod state;
 use model::DateTimeParts;
 use state::FieldState;
 
-/// 既定の書式。`set_format` が来るまでこれで描く。
+/// The default format. It is used for drawing until `set_format` arrives.
 const DEFAULT_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
 
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerDateTimeField");
 
-/// 自前描画の日時入力欄。
+/// A self-drawn date-time input field.
 pub struct DateTimeField {
     handle: HWND,
 }
@@ -67,12 +70,12 @@ impl DateTimeField {
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: h_instance.into(),
                 hCursor: LoadCursorW(None, IDC_IBEAM)?,
-                // 背景は WM_PAINT で塗るためブラシは持たせない。
+                // The background is painted in WM_PAINT, so no brush is given.
                 hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
-            RegisterClassExW(&wc); // 既登録エラーは無視（2 個目以降の生成）
+            RegisterClassExW(&wc); // Ignore the already-registered error (creation of the second and later fields)
 
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -96,7 +99,7 @@ impl DateTimeField {
         }
     }
 
-    /// 状態へ触る。ウィンドウ破棄後は `None`。
+    /// Accesses the state. `None` after the window is destroyed.
     fn with_state<R>(&self, f: impl FnOnce(&mut FieldState) -> R) -> Option<R> {
         unsafe {
             let ptr = GetWindowLongPtrW(self.handle, GWLP_USERDATA) as *mut FieldState;
@@ -119,7 +122,7 @@ impl DateTimeField {
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             if message == WM_NCDESTROY {
-                // 生ポインタを先に外してから解放する。以後のメッセージは素通しになる。
+                // Detach the raw pointer first, then free it. Later messages pass straight through.
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
                 return DefWindowProcW(window, message, wparam, lparam);
@@ -129,8 +132,8 @@ impl DateTimeField {
             match message {
                 WM_ERASEBKGND => LRESULT(1),
                 WM_PAINT => renderer::paint(window, state),
-                // ←→↑↓ と数字はこのコントロールが使う。TAB / ENTER / ESC は
-                // ダイアログマネージャへ残す（DLGC_WANTALLKEYS は返さない）。
+                // This control uses ←→↑↓ and the digits. TAB / ENTER / ESC are left to the
+                // dialog manager (DLGC_WANTALLKEYS is not returned).
                 WM_GETDLGCODE => LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize),
                 WM_SETFOCUS => {
                     state.focused = true;
@@ -162,8 +165,8 @@ impl DateTimeField {
                 WM_CHAR => on_char(window, state, wparam),
                 WM_LBUTTONDOWN => on_lbutton_down(window, state, lparam),
                 WM_LBUTTONUP => on_lbutton_up(window, state),
-                // キャプチャを他所へ奪われると WM_LBUTTONUP は来ない。押下表示のまま
-                // 固まらないよう、ここでも解除する。
+                // If the capture is taken away elsewhere, WM_LBUTTONUP never arrives. Release
+                // here too, so that the pressed display does not stay stuck.
                 WM_CAPTURECHANGED => {
                     if state.spin_pressed.take().is_some() {
                         redraw(window);
@@ -261,7 +264,7 @@ fn on_mouse_wheel(window: HWND, state: &mut FieldState, wparam: WPARAM) -> LRESU
         return LRESULT(0);
     }
     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-    // delta は ±WHEEL_DELTA とは限らないので、1 段ぶん溜まってから動かす。
+    // delta is not necessarily ±WHEEL_DELTA, so move only once a full step has accumulated.
     let steps = state.wheel.accumulate(delta);
     if steps != 0 && state.editor.step(steps) {
         redraw(window);

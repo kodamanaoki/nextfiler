@@ -1,14 +1,17 @@
-//! パス入力のサブフォルダー補完（#1377）の純粋な規則。
+//! The pure rules of subfolder completion for path input (#1377).
 //!
-//! 入力を「親」と「打ちかけの末尾セグメント」に分け、親の子フォルダー名を照合して候補を並べる。
-//! 子の列挙（I/O）と COMBOBOX への投入は呼び出し側（Omnibar の `Edit` モード）の責務で、ここは
-//! 文字列と [`VirtualPath`] だけを扱う。移動先ダイアログなど別の入力欄へ広げるときも、この規則を
-//! そのまま使う。
+//! Splits the input into the "parent" and the "partly typed last segment", and lists candidates by
+//! matching the child folder names of the parent. Enumerating the children (I/O) and feeding them
+//! to the COMBOBOX is the responsibility of the caller (the Omnibar's `Edit` mode); this module
+//! handles only strings and [`VirtualPath`]. When it is extended to another input field such as
+//! the destination dialog, these rules are used as they are.
 //!
-//! 候補の文字列は**利用者が打った親の綴り＋フォルダー名**で作る。表示形（`address_bar_path`）へ
-//! 組み直さないのは、利用者の綴りを書き換えずに済むから。ただし URL 型の親（`sftp://` など）では
-//! 解析がセグメントをパーセントデコードするので、名前は表示形の書き出しと同じ
-//! [`encode_segment`] で符号化してから継ぐ（生で継ぐと `a%20b` という名前が `a b` を指す）。
+//! The candidate string is built from **the parent's spelling as the user typed it plus the folder
+//! name**. It is not rebuilt into the display form (`address_bar_path`) because that way the
+//! user's spelling does not have to be rewritten. For a URL-style parent (`sftp://` and so on),
+//! however, parsing percent-decodes the segments, so the name is encoded with [`encode_segment`],
+//! the same function the display form uses to write it out, before it is appended (appended raw, a
+//! name `a%20b` would point at `a b`).
 
 use crate::domain::FileItem;
 use crate::domain::error::AppError;
@@ -17,32 +20,38 @@ use crate::domain::virtual_path::{
 };
 use std::path::{Component, Path, Prefix};
 
-/// 候補として並べる上限。
+/// The upper limit of candidates to list.
 ///
-/// 照合語を打ち足せば絞れるので、超過分を示す行は置かない（COMBOBOX の行は選ぶとそのまま
-/// EDIT へ写るため、「他 N 件」の行は選べる偽の候補になる）。
+/// Typing more of the matching word narrows them, so no row showing the overflow is placed (a
+/// COMBOBOX row is copied into the EDIT as it is when chosen, so an "N more" row would be a fake
+/// candidate that can be chosen).
 pub const CANDIDATE_LIMIT: usize = 500;
 
-/// 入力を `(親の綴り, 打ちかけの部分)` に分ける。
+/// Splits the input into `(the parent's spelling, the partly typed part)`.
 ///
-/// 親は最後の区切り（`\` / `/`）までを含む。スキーム付きの入力では `scheme://` の内側で
-/// 分けない（`sftp://ho` はホスト名を打っている途中で、親は無い）。区切りが無ければ `None`。
+/// The parent includes everything up to the last separator (`\` / `/`). For an input with a
+/// scheme it does not split inside `scheme://` (`sftp://ho` is in the middle of typing the host
+/// name and has no parent). `None` when there is no separator.
 pub fn split_input(text: &str) -> Option<(&str, &str)> {
     let body_start = url_scheme(text).map_or(0, |scheme| scheme.len() + 3);
     let sep = text[body_start..].rfind(['\\', '/'])? + body_start;
     Some((&text[..=sep], &text[sep + 1..]))
 }
 
-/// 親の綴りを、子を列挙してよい場所へ解決する。補完しない親なら `None`。
+/// Resolves the parent's spelling to a place whose children may be enumerated. `None` for a
+/// parent that is not completed.
 ///
-/// 補完するのは**名前を継ぎ足せば辿れる場所**だけ——絶対の物理パス（ドライブか共有名つきの
-/// UNC）と、パス型の接続先（SFTP / FTP / WebDAV / S3 / Seafile のライブラリ内）。MEGA は全階層で補完しない。ID ベースのクラウド
-/// （Google Drive / Box）や URL 型のクラウド・シェル・検索結果は、名前を継いでもどこも指さない
-/// ので対象外にする。
+/// Only **places reachable by appending a name** are completed — an absolute physical path (a
+/// drive, or a UNC with a share name) and path-style connection targets (SFTP / FTP / WebDAV / S3
+/// / inside a Seafile library). MEGA is not completed at any level. ID-based clouds (Google Drive
+/// / Box), URL-style clouds, the shell and search results are excluded, because appending a name
+/// points nowhere.
 ///
-/// 書庫（`archive://`）も対象外。書庫の FS は**解決そのもの**が書庫を開く（入れ子なら内側を一時
-/// ファイルへ展開する）同期処理で、呼び出し側は UI スレッドで解決するため、区切りを打つたびに
-/// 画面が止まる。`\\server\` 止まり（共有の列挙）も外す。
+/// Archives (`archive://`) are excluded too. For an archive's file system **the resolution
+/// itself** opens the archive (extracting the inner one to a temporary file when nested), which is
+/// synchronous, and the caller resolves on the UI thread, so the screen would freeze at every
+/// separator typed. A parent that stops at `\\server\` (enumerating the shares) is left out as
+/// well.
 pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
     let trimmed = parent_text.trim_start();
     if let Some(scheme) = url_scheme(trimmed) {
@@ -61,14 +70,16 @@ pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
             {
                 Some(location)
             }
-            // Seafile はライブラリの**中**だけ。ルート（ライブラリ一覧）の子は表示名がライブラリ名で
-            // 境界パスの区間が repo_id（#2537）なので、名前を継ぐと repo_id でない区間を組んで 404 に
-            // なる。ライブラリ内は名前と区間が一致する。
+            // Seafile only **inside** a library. A child of the root (the library list) has the
+            // library name as its display name while the segment of the boundary path is the
+            // repo_id (#2537), so appending a name builds a segment that is not a repo_id and
+            // gets a 404. Inside a library the name and the segment match.
             VirtualPath::Seafile {
                 ref host, ref path, ..
             } if !host.is_empty() && !path.trim_matches('/').is_empty() => Some(location),
-            // MEGA は**全階層で**補完しない。子の表示名を継ぐと、区間がノードハンドルの境界パスに
-            // ハンドルでない区間を組んでしまう（#2536。Seafile はルート直下だけ）。
+            // MEGA is **not completed at any level**. Appending a child's display name builds a
+            // segment that is not a handle into a boundary path whose segments are node handles
+            // (#2536; Seafile is only directly under the root).
             VirtualPath::Mega { .. } => None,
             _ => None,
         };
@@ -76,7 +87,7 @@ pub fn parent_location(parent_text: &str) -> Option<VirtualPath> {
     is_absolute_local_parent(Path::new(trimmed)).then(|| VirtualPath::Physical(trimmed.into()))
 }
 
-/// ドライブのルート以下か、共有名まで揃った UNC か。
+/// Whether it is under a drive root, or a UNC that has the share name.
 fn is_absolute_local_parent(path: &Path) -> bool {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
@@ -90,13 +101,15 @@ fn is_absolute_local_parent(path: &Path) -> bool {
     }
 }
 
-/// 親の綴りがフォルダーエイリアス（`/名前\` `~\`、#1461）の形をしているか。登録一覧を
-/// 見ない文字の形だけの判定で、一覧を持たない入力欄の状態機械（ダイアログ側）が
-/// 「主窓へ列挙を頼む価値があるか」を決めるのに使う。展開できるかは主窓側が
-/// [`resolve_parent`] で決める。
+/// Whether the parent's spelling has the form of a folder alias (`/name\`, `~\`, #1461). A
+/// judgment on the shape of the characters alone, without looking at the registered list, used by
+/// the state machine of an input field that has no list (on the dialog side) to decide "whether
+/// it is worth asking the main window to enumerate". Whether it can be expanded is decided by the
+/// main window with [`resolve_parent`].
 ///
-/// `/$ラベル` は含めない——ラベルの照合はボリュームの列挙（ドライブへの問い合わせ）を伴い、
-/// 打鍵を引き金にしない。`//srv`（UNC 風）・`/` 単独も含めない。
+/// `/$label` is not included — matching a label involves enumerating volumes (a query to the
+/// drives) and must not be triggered by keystrokes. `//srv` (UNC-like) and a lone `/` are not
+/// included either.
 pub fn is_alias_parent_form(parent_text: &str) -> bool {
     if parent_text.starts_with("~\\") || parent_text.starts_with("~/") {
         return true;
@@ -105,11 +118,13 @@ pub fn is_alias_parent_form(parent_text: &str) -> bool {
     chars.next() == Some('/') && chars.next().is_some_and(|c| !matches!(c, '/' | '\\' | '$'))
 }
 
-/// 親の綴りを、子を列挙してよい場所へ解決する。[`parent_location`] に加えて、エイリアスの
-/// 親（[`is_alias_parent_form`]）は展開してから同じ判定に掛ける。
+/// Resolves the parent's spelling to a place whose children may be enumerated. In addition to
+/// [`parent_location`], an alias parent ([`is_alias_parent_form`]) is expanded and then put
+/// through the same judgment.
 ///
-/// 候補の文字列は利用者の綴り（`/proj\名前`）のまま作るので（[`candidate_text`]）、展開は
-/// 列挙する場所を決めるためだけに使う。確定（Enter）でもう一度展開される。
+/// The candidate string is built in the user's spelling as it is (`/proj\name`,
+/// [`candidate_text`]), so the expansion is used only to decide the place to enumerate. It is
+/// expanded once more on accept (Enter).
 pub fn resolve_parent(
     parent_text: &str,
     sources: &impl crate::application::location_alias::AliasSources,
@@ -127,11 +142,13 @@ pub fn resolve_parent(
     }
 }
 
-/// 列挙結果からフォルダー名の一覧を取り出す。
+/// Extracts the list of folder names from an enumeration result.
 ///
-/// 列挙には親を指す `..`（と `.`）が混ざるので名前で除く（実機で `C:\Windows\..` が候補に並び、
-/// `Tab` で親へ戻る偽の「子フォルダー」になった）。失敗は空一覧として持つ——打っている最中の
-/// 入力欄へ割り込むほどの事象ではなく、確定して移動すればそこで通常のエラーとして出る。
+/// The enumeration includes `..` (and `.`) pointing at the parent, so they are removed by name
+/// (on a real machine `C:\Windows\..` was listed as a candidate and became a fake "child folder"
+/// that goes back to the parent on `Tab`). A failure is held as an empty list — it is not an
+/// event that warrants interrupting the input field while the user is typing, and if the user
+/// accepts and navigates, it surfaces there as an ordinary error.
 pub fn folder_names(result: Result<Vec<FileItem>, AppError>) -> Vec<String> {
     result
         .map(|items| {
@@ -144,13 +161,14 @@ pub fn folder_names(result: Result<Vec<FileItem>, AppError>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 子フォルダー名を照合して候補の順に並べる（大文字小文字は区別しない）。
+/// Matches the child folder names and arranges them in candidate order (case-insensitive).
 ///
-/// - 打ちかけが空 … 全部。
-/// - 1 文字 … 前方一致だけ（1 文字の部分一致はほぼ全件に当たって絞れない）。
-/// - 2 文字以上 … 前方一致を先に、続けて部分一致。
+/// - Partly typed part empty … everything.
+/// - 1 character … prefix matches only (a 1-character partial match hits nearly every entry and
+///   does not narrow).
+/// - 2 or more characters … prefix matches first, then partial matches.
 ///
-/// 群の中は名前の大文字小文字を無視した順。`limit` 件で切る。
+/// Within each group, in order of the names ignoring case. Cut at `limit` entries.
 pub fn rank(names: &[String], partial: &str, limit: usize) -> Vec<String> {
     let needle = partial.to_lowercase();
     let mut prefix = Vec::new();
@@ -173,7 +191,8 @@ pub fn rank(names: &[String], partial: &str, limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// 候補の文字列（EDIT へ写る形）。親の綴りへ名前を継ぐ（URL 型の親なら名前を符号化して）。
+/// The candidate string (the form copied into the EDIT). Appends the name to the parent's
+/// spelling (encoding the name for a URL-style parent).
 pub fn candidate_text(parent_text: &str, name: &str) -> String {
     if url_scheme(parent_text.trim_start()).is_some() {
         format!("{parent_text}{}", encode_segment(name))
@@ -182,7 +201,8 @@ pub fn candidate_text(parent_text: &str, name: &str) -> String {
     }
 }
 
-/// 候補を確定した後の文字列。末尾へ親と同じ種類の区切りを足し、次の階層の補完へ続ける。
+/// The string after a candidate is accepted. Adds a separator of the same kind as the parent's
+/// at the end, to continue into the completion of the next level.
 pub fn accept_text(parent_text: &str, name: &str) -> String {
     let sep = parent_text
         .chars()
@@ -209,7 +229,7 @@ mod tests {
             (r"\\nas\share\Doc", Some((r"\\nas\share\", "Doc"))),
             ("sftp://h/a/b", Some(("sftp://h/a/", "b"))),
             ("archive://C:/x.zip!/d", Some(("archive://C:/x.zip!/", "d"))),
-            // スキームの内側では分けない（ホスト名の入力途中）。
+            // Does not split inside the scheme (in the middle of typing the host name).
             ("sftp://ho", None),
             ("foo", None),
             ("C:", None),
@@ -244,12 +264,14 @@ mod tests {
             parent_location("sftp://user@host/home/"),
             Some(VirtualPath::Sftp { .. })
         ));
-        // 書庫は解決が書庫を開く同期処理なので、打鍵を引き金にしない。
+        // For an archive the resolution is a synchronous process that opens the archive, so it is
+        // not triggered by keystrokes.
         assert!(parent_location("archive://C:/x.zip!/dir/").is_none());
         assert!(parent_location("archive://C:/").is_none());
     }
 
-    /// URL 型の親へ継ぐ名前は、解析（パーセントデコード）を通って同じ名前へ戻る形で継ぐ。
+    /// A name appended to a URL-style parent is appended in a form that returns to the same name
+    /// after going through parsing (percent-decoding).
     #[test]
     fn names_under_url_parents_round_trip_through_the_parser() {
         for name in ["a%20b", "My Docs", "x!y", "100%"] {
@@ -261,12 +283,13 @@ mod tests {
             };
             assert_eq!(path, format!("/home/{name}"), "{text}");
         }
-        // 物理パスは生のまま継ぐ。
+        // A physical path is appended raw.
         assert_eq!(candidate_text("C:\\", "a%20b"), "C:\\a%20b");
     }
 
-    /// Seafile のルート（ライブラリ一覧）は補完しない。子の表示名（ライブラリ名）を継ぐと
-    /// repo_id でない区間になり 404 になる（#2537、PR レビュー P2）。ライブラリ内は補完する。
+    /// The Seafile root (the library list) is not completed. Appending a child's display name (the
+    /// library name) makes a segment that is not a repo_id and gets a 404 (#2537, PR review P2).
+    /// Inside a library it is completed.
     #[test]
     fn seafile_completes_inside_a_library_but_not_at_the_library_list() {
         assert!(parent_location("seafile://u@example.com@host:443/").is_none());
@@ -285,8 +308,9 @@ mod tests {
         ));
     }
 
-    /// MEGA は**全階層で**補完しない。子の表示名を継ぐと、区間がノードハンドルの境界パスに
-    /// ハンドルでない区間を組んでしまう（#2536。Seafile はルート直下だけ）。
+    /// MEGA is **not completed at any level**. Appending a child's display name builds a segment
+    /// that is not a handle into a boundary path whose segments are node handles (#2536; Seafile
+    /// is only directly under the root).
     #[test]
     fn mega_never_completes() {
         assert!(parent_location("mega://alice@example.com/").is_none());
@@ -294,7 +318,7 @@ mod tests {
         assert!(parent_location("mega://alice@example.com/AbCd1234/EfGh5678/").is_none());
     }
 
-    /// ID ベースのクラウドは名前を継いでもどこも指さない（#1366 と同じ理由）。
+    /// An ID-based cloud points nowhere even if a name is appended (the same reason as #1366).
     #[test]
     fn id_based_cloud_parent_is_not_completable() {
         assert!(parent_location("gdrive://root/").is_none());
@@ -331,7 +355,7 @@ mod tests {
         assert_eq!(rank(&all, "", 2), names(&["A", "b"]));
     }
 
-    /// `..` / `.` は除き、失敗（`Err`）は空一覧として持つ。
+    /// `..` / `.` are removed, and a failure (`Err`) is held as an empty list.
     #[test]
     fn folder_names_drops_dot_entries_and_errors() {
         let item = |name: &str| {
@@ -362,7 +386,8 @@ mod tests {
         assert_eq!(accept_text("sftp://h/a/", "b"), "sftp://h/a/b/");
     }
 
-    /// エイリアスの供給元。`proj` → `C:\p`、ホーム → `C:\Users\u`。ボリュームは列挙させない。
+    /// The source of aliases. `proj` → `C:\p`, home → `C:\Users\u`. Volumes are not allowed to be
+    /// enumerated.
     struct AliasFake;
 
     impl crate::application::location_alias::AliasSources for AliasFake {
@@ -379,11 +404,12 @@ mod tests {
                 .then(|| r"C:\Users\u".to_string())
         }
         fn volumes(&self) -> Vec<crate::application::location_alias::Volume> {
-            panic!("打鍵の補完でボリュームを列挙してはいけない")
+            panic!("volumes must not be enumerated in keystroke completion")
         }
     }
 
-    /// エイリアスの親（#1461）は展開した先を列挙の親にし、候補は利用者の綴りのまま継ぐ。
+    /// An alias parent (#1461) uses the expanded destination as the parent to enumerate, and the
+    /// candidates are appended in the user's spelling as it is.
     #[test]
     fn alias_parent_resolves_to_the_expanded_location() {
         use std::path::PathBuf;
@@ -391,7 +417,8 @@ mod tests {
         assert_eq!(at(r"/proj\"), Some(PathBuf::from(r"C:\p")));
         assert_eq!(at("/PROJ/sub/"), Some(PathBuf::from(r"C:\p\sub")));
         assert_eq!(at("~/"), Some(PathBuf::from(r"C:\Users\u")));
-        // 通常の親はそのまま。展開できない・ラベル・UNC 風は補完しない。
+        // An ordinary parent is used as it is. One that cannot be expanded, a label, or a
+        // UNC-like one is not completed.
         assert_eq!(at(r"C:\"), Some(PathBuf::from(r"C:\")));
         for text in [r"/nope\", "/", r"/$USB\", r"//srv\", r"~user\"] {
             assert_eq!(at(text), None, "{text}");
