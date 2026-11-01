@@ -7,10 +7,10 @@
 //!
 //! ## Choosing the container
 //!
-//! It goes on the same route as the existing 19 kinds, [`DialogHelper::register_and_create_window`]
-//! + [`dialog_wnd_proc`]. `dialog_theme::apply_to_dialog` runs right after `WM_CREATE`, so
-//! following dark mode (#903) and high contrast (#905) comes without writing anything for this
-//! screen.
+//! It goes on the same route as the existing 19 kinds,
+//! [`DialogHelper::register_and_create_window`] + [`dialog_wnd_proc`].
+//! `dialog_theme::apply_to_dialog` runs right after `WM_CREATE`, so following dark mode (#903) and
+//! high contrast (#905) comes without writing anything for this screen.
 //!
 //! ## Separating the content from the container
 //!

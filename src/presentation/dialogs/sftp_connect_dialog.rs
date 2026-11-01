@@ -1,10 +1,10 @@
 //! The SFTP connection dialog (#539 Phase 2d, #949).
 //!
 //! Collects host / port / user and the authentication method (password / private key file / SSH
-//! agent). It has the same structure as `smb_connect_dialog`: `ControlBuilder` + `DialogHandler`
-//! + `dialog_wnd_proc`. The authentication method is switched with three radio buttons, which
-//! enable / disable the corresponding input fields (an extension of the `set_cred_fields_enabled`
-//! pattern of SMB).
+//! agent). It has the same structure as `smb_connect_dialog`:
+//! `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc`. The authentication method is switched
+//! with three radio buttons, which enable / disable the corresponding input fields (an extension
+//! of the `set_cred_fields_enabled` pattern of SMB).
 //!
 //! A COMBOBOX is not used to choose the method because the system COMBOBOX does not follow the
 //! dark theme automatically and needs subclassing and theme application (#833), whereas the

@@ -7,11 +7,11 @@
 //!
 //! ## Choosing the container
 //!
-//! As with the other 19 kinds, it goes on the route of [`DialogHelper::register_and_create_window`]
-//! + [`dialog_wnd_proc`]. That way `dialog_theme::apply_to_dialog` runs right after `WM_CREATE`,
-//! and following dark mode (#903) and high contrast (#905) comes **without writing anything for
-//! this screen** (including the darkening of the `SysListView32` and the header's
-//! `DarkMode_ItemsView`).
+//! As with the other 19 kinds, it goes on the route of
+//! [`DialogHelper::register_and_create_window`] + [`dialog_wnd_proc`]. That way
+//! `dialog_theme::apply_to_dialog` runs right after `WM_CREATE`, and following dark mode (#903)
+//! and high contrast (#905) comes **without writing anything for this screen** (including the
+//! darkening of the `SysListView32` and the header's `DarkMode_ItemsView`).
 //!
 //! The category headings are shown with the ListView's **group view** (`LVM_ENABLEGROUPVIEW`). If a
 //! heading were substituted by a "dummy row with an empty key column", the row height, the
