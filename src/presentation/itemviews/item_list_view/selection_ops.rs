@@ -1,44 +1,51 @@
-//! `ItemListView` の選択 / フォーカス / チェックの公開 API。
+//! The public API of `ItemListView` for selection / focus / checks.
 //!
-//! 元「選択 / フォーカス / チェックの公開 API」節（#480 Phase G-1）。実アプリ
-//! （pane_controller / command_handler / keyboard）が現行ネイティブ ListView の
-//! `ListViewOperation` 相当を呼べるよう、`SelectionManager` への操作を公開する。意味論は
-//! `SelectionManager` の二系統語彙に従う（selected = ハイライト選択 / checked = チェック集合）。
+//! Formerly the "public API for selection / focus / checks" section (#480 Phase G-1). It exposes
+//! operations on `SelectionManager` so that the real app (pane_controller / command_handler /
+//! keyboard) can call the equivalent of the current native ListView's `ListViewOperation`. The
+//! semantics follow the two-system vocabulary of `SelectionManager` (selected = highlighted
+//! selection / checked = check set).
 
 use super::*;
 use crate::presentation::utils::{SelectionSummary, summarize_selection};
 
 impl ItemListView {
-    /// ハイライト選択されている表示順インデックス（昇順）。
+    /// The display-order indices that are highlighted-selected (ascending).
     pub fn selected_indices(&self) -> Vec<usize> {
         unsafe { state_mut(self.handle) }.map_or_else(Vec::new, |s| s.selection.selected_indices())
     }
 
-    /// フォーカス行（現在行）。未確定なら `None`。
+    /// The focused row (the current row). `None` if it is not settled yet.
     pub fn focused_index(&self) -> Option<usize> {
         unsafe { state_mut(self.handle) }.and_then(|s| s.selection.current())
     }
 
-    /// 操作対象の要約（件数 / ファイルのみのサイズ合計 / ファイルを含むか, #680 / #2424）。
+    /// A summary of the operation target (count / total size of files only / whether it contains
+    /// a file, #680 / #2424).
     ///
-    /// **数えるのは操作の対象と同じ集合**——チェック（マーク）が 1 件でもあればチェック集合、
-    /// 無ければフォーカス行（カーソル行）の 1 件。コピー・削除などが実際に受け取る
-    /// [`Pane::get_selected_file_items`] と同じ規則で、`..` はどちらでも数えない。かつては
-    /// ハイライト選択を数えていたが、ハイライトは実質カーソル行の 1 件なので、5 行マークしても
-    /// 「1 個選択」と出て、削除の確認で件数を読まずに承認する事故の一因になった（#2424）。
+    /// **What is counted is the same set as the operation target**: if there is even one check
+    /// (mark), the check set; otherwise the single focused row (the cursor row). This is the same
+    /// rule as [`Pane::get_selected_file_items`], which copy, delete and the like actually
+    /// receive, and `..` is not counted in either case. It used to count the highlighted
+    /// selection, but the highlight is in effect the single cursor row, so even with 5 rows
+    /// marked it showed "1 selected", which contributed to accidents where a delete was approved
+    /// without reading the count in the confirmation (#2424).
     ///
-    /// ステータスバーが選択変更のたびに呼ぶ経路のため、次の 2 段で総件数にもマーク件数にも
-    /// 引きずられないようにしている:
+    /// Because the status bar calls this path on every selection change, the following two
+    /// measures keep it from being dragged by either the total count or the mark count:
     ///
-    /// - 集計そのものは `item_at` の複製も `checked_indices` の `Vec` 確保もせず、モデル上の
-    ///   参照だけで畳み込む（走査量はマーク件数ぶんで、一覧の総件数には依存しない）。
-    /// - マークがあるときはチェック集合の `check_epoch` をキーにキャッシュする。
-    ///   `ILVN_COMMAND_TARGET_CHANGED` はフォーカスが動くだけでも発火するため、10 万件をマークした
-    ///   まま矢印で focus だけを動かすようなケースでは、キャッシュに当たって再集計自体が起きない。
-    ///   一覧の差し替え・差分適用・フィルター・並べ替えも `set_count` / `remap` でチェック集合へ
-    ///   書き込むので、内容が変わったときは自然に無効化される。
-    /// - マークが無いときのカーソル行 1 件は O(1) なのでキャッシュしない（フォーカスの移動を
-    ///   キーに含めると、マークありの側までフォーカス移動のたびに再集計することになる）。
+    /// - The aggregation itself neither clones `item_at` nor allocates the `Vec` of
+    ///   `checked_indices`; it folds over references on the model alone (the scan is
+    ///   proportional to the mark count and does not depend on the total count of the list).
+    /// - When there are marks, the result is cached keyed by the `check_epoch` of the check set.
+    ///   `ILVN_COMMAND_TARGET_CHANGED` fires even when only the focus moves, so in a case like
+    ///   moving only the focus with the arrow keys while 100,000 items stay marked, the cache
+    ///   hits and no re-aggregation happens at all. Replacing the list, applying a differential
+    ///   update, filtering and sorting also write into the check set through `set_count` /
+    ///   `remap`, so the cache is invalidated naturally when the content changes.
+    /// - The single cursor row when there are no marks is O(1), so it is not cached (if the focus
+    ///   movement were included in the key, even the side with marks would re-aggregate on every
+    ///   focus movement).
     ///
     /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
     pub fn selection_summary(&self) -> SelectionSummary {
@@ -76,45 +83,46 @@ impl ItemListView {
         summary
     }
 
-    /// ハイライト選択されている先頭インデックス。ネイティブ ListView の
-    /// `get_selected_item_index`（最初の `LVNI_SELECTED`）相当。
+    /// The first index that is highlighted-selected. Equivalent to the native ListView's
+    /// `get_selected_item_index` (the first `LVNI_SELECTED`).
     pub fn selected_index(&self) -> Option<usize> {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.selection.selected_indices().first().copied())
     }
 
-    /// `index` がハイライト選択されているか。
+    /// Whether `index` is highlighted-selected.
     pub fn is_selected(&self, index: usize) -> bool {
         unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.is_selected(index))
     }
 
-    /// `index` がチェックされているか。ネイティブ ListView の `is_selected`（実体はチェック判定）
-    /// 相当。ファイル操作の対象収集（`Pane::get_selected_items`）が使う。
+    /// Whether `index` is checked. Equivalent to the native ListView's `is_selected` (which in
+    /// substance is the check test). Used by the collection of file-operation targets
+    /// (`Pane::get_selected_items`).
     pub fn is_checked(&self, index: usize) -> bool {
         unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.is_checked(index))
     }
 
-    /// アイテム総数。
+    /// The total number of items.
     pub fn item_count(&self) -> usize {
         unsafe { state_mut(self.handle) }.map_or(0, |s| s.selection.count())
     }
 
-    /// チェックが 1 つでもあるか。
+    /// Whether there is even one check.
     pub fn has_any_checked(&self) -> bool {
         unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.has_any_checked())
     }
 
-    /// チェックがちょうど 1 件のとき、その表示順インデックス（#1501）。`Vec` を確保しない。
+    /// The display-order index when exactly one item is checked (#1501). Does not allocate a `Vec`.
     pub fn single_checked_index(&self) -> Option<usize> {
         unsafe { state_mut(self.handle) }.and_then(|s| s.selection.single_checked_index())
     }
 
-    /// チェックされている表示順インデックス（昇順）。
+    /// The display-order indices that are checked (ascending).
     pub fn checked_indices(&self) -> Vec<usize> {
         unsafe { state_mut(self.handle) }.map_or_else(Vec::new, |s| s.selection.checked_indices())
     }
 
-    /// `index` 単独をハイライト選択し、フォーカスを置く（他の選択は解除）。
+    /// Highlight-selects `index` alone and puts the focus on it (other selections are cleared).
     pub fn set_selected(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -123,7 +131,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 全チェック / 全チェック解除（トグルではない）。`..` は常にチェックしない。
+    /// Check all / uncheck all (not a toggle). `..` is never checked.
     pub fn select_all(&self, select: bool) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -135,21 +143,23 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// パターンに該当する行のチェックを `spec` の動作どおりに動かす（#860 / #1487、`G` の確定）。
-    /// 既定（スイッチ無し）は加算的な付与で、既存のチェックは保持する。
+    /// Moves the checks of the rows that match the pattern as `spec` prescribes (#860 / #1487,
+    /// the confirmation of `G`). The default (no switch) is an additive grant that keeps the
+    /// existing checks.
     pub fn mark_by_pattern(&self, spec: &MarkPatternSpec) {
         self.with_spec(spec, ItemListController::on_mark_by_pattern);
     }
 
-    /// パターンに該当する行のチェックをトグルする（#860、`mark-pattern-toggle`）。該当が全てチェック済みなら
-    /// 解除、そうでなければ付与。`spec` の動作スイッチは見ない。
+    /// Toggles the checks of the rows that match the pattern (#860, `mark-pattern-toggle`). If all
+    /// the matches are already checked, they are unchecked; otherwise they are checked. The
+    /// operation switches of `spec` are not consulted.
     pub fn toggle_mark_by_pattern(&self, spec: &MarkPatternSpec) {
         self.with_spec(spec, ItemListController::on_toggle_mark_by_pattern);
     }
 
     /// [`mark_by_pattern`](Self::mark_by_pattern) /
-    /// [`toggle_mark_by_pattern`](Self::toggle_mark_by_pattern) の共通部。モデルとともに
-    /// コントローラーの `op` へ渡して再描画する。
+    /// [`toggle_mark_by_pattern`](Self::toggle_mark_by_pattern). The shared part: passes the model
+    /// along to the controller's `op` and repaints.
     fn with_spec(
         &self,
         spec: &MarkPatternSpec,
@@ -165,8 +175,8 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 逆ペインとの比較で `criteria` に該当する行をまとめてチェックする（#861、`compare-mark`）。
-    /// 既存のチェックは保持する（付与は加算的）。
+    /// Checks at once the rows that match `criteria` in a comparison with the opposite pane (#861,
+    /// `compare-mark`). The existing checks are kept (the grant is additive).
     pub fn mark_by_compare(&self, other: &FolderIndex, criteria: CompareCriteria) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -178,16 +188,17 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// チェック中の行の実体パス（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを
-    /// 持ち越すための採取口で、復元は [`set_checks_by_path`](Self::set_checks_by_path) が受ける。
+    /// The real paths of the checked rows (display order, #1407). The collection point for
+    /// carrying marks across a re-enumeration of the same folder; the restore is received by
+    /// [`set_checks_by_path`](Self::set_checks_by_path).
     ///
-    /// 即時フィルター（#642）で隠れているチェックは含まない（`filter_sel_backup` にある分は
-    /// モデルの表示 index を持たず、パスを引く手段が無い）。
+    /// Checks hidden by the instant filter (#642) are not included (those in `filter_sel_backup`
+    /// have no display index in the model and there is no way to look up their paths).
     pub fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
-        // チェックが 1 つも無いのが通常なので、モデルを引く前に打ち切る。
+        // Normally there is no check at all, so cut off before consulting the model.
         if !state.selection.has_any_checked() {
             return Vec::new();
         }
@@ -197,7 +208,8 @@ impl ItemListView {
         ItemListController::checked_paths(&state.selection, model)
     }
 
-    /// パスで指定された行だけをチェックした状態にする（#1407）。指定外の行のチェックは落とす。
+    /// Leaves only the rows given by path checked (#1407). The checks of rows not given are
+    /// dropped.
     pub fn set_checks_by_path(&self, paths: &std::collections::HashSet<std::path::PathBuf>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -209,7 +221,8 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// チェック中の行の名前（表示順, #1459 M3）。逆ペインへのマーク転写用の採取口。
+    /// The names of the checked rows (display order, #1459 M3). The collection point for copying
+    /// marks over to the opposite pane.
     pub fn checked_names(&self) -> Vec<String> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
@@ -223,8 +236,9 @@ impl ItemListView {
         ItemListController::checked_names(&state.selection, model)
     }
 
-    /// `keys` に名前キーが載っている表示中の行を加算でチェックする（#1459 M3、逆ペインへの
-    /// マーク転写）。既存のチェックは保持する。戻り値は該当した行数。
+    /// Additively checks the displayed rows whose name key is in `keys` (#1459 M3, copying marks
+    /// over to the opposite pane). The existing checks are kept. The return value is the number of
+    /// rows that matched.
     pub fn mark_by_names(
         &self,
         keys: &std::collections::HashSet<String>,
@@ -243,8 +257,9 @@ impl ItemListView {
         matched
     }
 
-    /// `indices` に載っている表示順インデックスの行を加算でチェックする（#2293、検索中の
-    /// 全マーク）。既存のチェックは保持する。戻り値は該当した（保護行を除いた）行数。
+    /// Additively checks the rows whose display-order index is in `indices` (#2293, mark-all
+    /// during a search). The existing checks are kept. The return value is the number of rows
+    /// that matched (excluding protected rows).
     pub fn mark_indices(&self, indices: &[usize]) -> usize {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return 0;
@@ -259,7 +274,7 @@ impl ItemListView {
         matched
     }
 
-    /// `..` を除く全行のチェックを反転する（#860、`Shift+Home`）。
+    /// Inverts the checks of all rows except `..` (#860, `Shift+Home`).
     pub fn invert_checks(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -271,8 +286,8 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// カーソル以降をマーク（#1346）。表示中の行のうちカーソル行から末尾までを加算でマーク
-    /// する（`..` を除く）。既存のマークは保持する。
+    /// Marks from the cursor onward (#1346). Of the displayed rows, additively marks those from
+    /// the cursor row to the end (excluding `..`). The existing marks are kept.
     pub fn mark_to_end(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -284,7 +299,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// カーソル以前をマーク（#1346）。[`Self::mark_to_end`] と逆方向。
+    /// Marks up to the cursor (#1346). The opposite direction of [`Self::mark_to_end`].
     pub fn mark_to_start(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -296,7 +311,8 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 直前のマーク位置からの範囲マーク（#1346）。起点が無ければ何もせず `false` を返す。
+    /// Range mark from the previous mark position (#1346). If there is no anchor, does nothing and
+    /// returns `false`.
     pub fn mark_range_from_anchor(&self) -> bool {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -311,8 +327,9 @@ impl ItemListView {
         applied
     }
 
-    /// 同種マーク（#1459 M2）。カーソル行と `kind` の基準で同種の表示中の行をまとめて加算で
-    /// マークする（`..` は除外）。カーソルが無い・カーソルが `..` のときは `None`。
+    /// Same-kind mark (#1459 M2). Additively marks at once the displayed rows of the same kind as
+    /// the cursor row by the criterion `kind` (`..` is excluded). `None` when there is no cursor
+    /// or the cursor is on `..`.
     pub fn mark_similar(
         &self,
         kind: crate::presentation::itemviews::controller::SimilarKind,
@@ -327,7 +344,7 @@ impl ItemListView {
         matched
     }
 
-    /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
+    /// Inverts the check of `index` (no selection accompanies it). `..` is not inverted.
     pub fn toggle_selection(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -339,7 +356,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ハイライト選択とフォーカスをすべて解除する（チェックは保持）。
+    /// Clears all of the highlighted selection and the focus (the checks are kept).
     pub fn clear_selection_and_focus(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -348,7 +365,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// `index` 単独をハイライト選択・フォーカスから外す（チェックは保持）。
+    /// Removes `index` alone from the highlighted selection and the focus (the checks are kept).
     pub fn remove_selection_and_focus(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -357,11 +374,12 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// `index` 行全体が見えるようにスクロールする。
+    /// Scrolls so that the whole row `index` is visible.
     ///
-    /// 親への `ILVN_VIEWPORT_CHANGED` は送らない。呼び出し側の責務は
+    /// Does not send `ILVN_VIEWPORT_CHANGED` to the parent. For the caller's responsibility, see
+    /// the doc of
     /// [`ListViewOperation::ensure_visible`](crate::presentation::components::specs::ListViewOperation::ensure_visible)
-    /// の doc を参照（#1116）。
+    /// (#1116).
     pub fn ensure_visible(&self, index: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -369,18 +387,19 @@ impl ItemListView {
         let offset = state.layouter.offset_to_reveal(index);
         if offset != state.layouter.scroll_offset() {
             state.layouter.set_scroll_offset(offset);
-            sync_scroll_pos(self.handle, state); // スクロールバー反映＋再描画
+            sync_scroll_pos(self.handle, state); // reflect on the scroll bar + repaint
         }
     }
 
-    /// 現在のスクロール位置（px, #1407）。同一フォルダーの再列挙をまたいで見た目を保つための
-    /// 採取口で、復元は [`set_scroll_offset`](Self::set_scroll_offset) が受ける。
+    /// The current scroll position (px, #1407). The collection point for keeping the appearance
+    /// across a re-enumeration of the same folder; the restore is received by
+    /// [`set_scroll_offset`](Self::set_scroll_offset).
     pub fn scroll_offset(&self) -> i32 {
         unsafe { state_mut(self.handle) }.map_or(0, |s| s.layouter.scroll_offset())
     }
 
-    /// スクロール位置を戻す（px, #1407）。件数が減って行き過ぎになる値は `Layouter` 側で
-    /// `[0, 最大]` へクランプされる。
+    /// Restores the scroll position (px, #1407). A value that overshoots because the count has
+    /// shrunk is clamped to `[0, max]` on the `Layouter` side.
     pub fn set_scroll_offset(&self, offset: i32) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -389,15 +408,18 @@ impl ItemListView {
             return;
         }
         state.layouter.set_scroll_offset(offset);
-        sync_scroll_pos(self.handle, state); // スクロールバー反映＋再描画
+        sync_scroll_pos(self.handle, state); // reflect on the scroll bar + repaint
     }
 
-    /// 先頭/末尾へのカーソル移動を自ビューへポストする（`Ctrl+Home` / `Ctrl+End` 等, #1390）。
+    /// Posts a cursor move to the top / end to its own view (`Ctrl+Home` / `Ctrl+End` etc.,
+    /// #1390).
     ///
+    /// Called from the production implementations of
     /// [`ListViewOperation::navigate_to_edge`](crate::presentation::components::specs::ListViewOperation::navigate_to_edge)
-    /// / [`TreeViewOperation::navigate_to_edge`](crate::presentation::components::specs::TreeViewOperation::navigate_to_edge)
-    /// の本番実装から呼ばれる。実際の適用は `ILVM_NAV_EDGE` の受け口
-    /// （`input::handle_edge_nav`）が実キー押下と同じ経路で行う。
+    /// and
+    /// [`TreeViewOperation::navigate_to_edge`](crate::presentation::components::specs::TreeViewOperation::navigate_to_edge).
+    /// The actual application is done by the receiver of `ILVM_NAV_EDGE`
+    /// (`input::handle_edge_nav`), through the same route as a real key press.
     pub fn post_nav_edge(&self, to_end: bool, extend: bool) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -420,8 +442,8 @@ mod tests {
     };
     use windows::core::{PCWSTR, w};
 
-    /// 先頭に `..`、続いて `item1`〜`item{n-1}`（サイズ = 番号）を持つ実ビューを作る。
-    /// 戻り値のホストは呼び出し側で `DestroyWindow` する。
+    /// Creates a real view that has `..` first, followed by `item1` to `item{n-1}` (size =
+    /// number). The caller calls `DestroyWindow` on the returned host.
     fn view_with_items(n: usize) -> (HWND, ItemListView) {
         let host = unsafe {
             CreateWindowExW(
@@ -439,9 +461,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the verification window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let items: Vec<FileItem> = (0..n)
             .map(|i| {
                 if i == 0 {
@@ -470,12 +492,13 @@ mod tests {
     }
 
     fn with_selection(view: &ItemListView, f: impl FnOnce(&mut SelectionManager)) {
-        let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+        let state = unsafe { state_mut(view.handle) }.expect("the view has no state");
         f(&mut state.selection);
     }
 
-    /// 「N 個選択」はマーク（チェック）を数え、ハイライト（＝カーソル行）は数えない（#2424）。
-    /// 旧実装（ハイライトを畳み込む）だとカーソル行の 1 件になって落ちる。
+    /// "N selected" counts the marks (checks) and does not count the highlight (i.e. the cursor
+    /// row) (#2424). With the old implementation (which folds in the highlight) it would come out
+    /// as the single cursor row and fail.
     #[test]
     fn selection_summary_counts_the_marks_not_the_highlight() {
         let (host, view) = view_with_items(30);
@@ -498,8 +521,8 @@ mod tests {
         }
     }
 
-    /// マークが無ければ操作の対象はカーソル行 1 件（`Pane::get_selected_file_items` と同じ）。
-    /// カーソルが `..` なら数えない。
+    /// Without marks, the operation target is the single cursor row (the same as
+    /// `Pane::get_selected_file_items`). If the cursor is on `..`, it is not counted.
     #[test]
     fn selection_summary_falls_back_to_the_cursor_row_without_marks() {
         let (host, view) = view_with_items(30);
@@ -519,8 +542,9 @@ mod tests {
         }
     }
 
-    /// カーソルを動かさずにマークだけを変えても、キャッシュが古い値を返さない。キャッシュキーを
-    /// ハイライトの `epoch` に戻すと、マーク追加・反転が表示へ届かず落ちる。
+    /// Even when only the marks change without moving the cursor, the cache does not return a
+    /// stale value. If the cache key were reverted to the highlight's `epoch`, adding and
+    /// inverting marks would not reach the display, and this test fails.
     #[test]
     fn selection_summary_follows_mark_changes_without_moving_the_cursor() {
         let (host, view) = view_with_items(10);
@@ -534,11 +558,11 @@ mod tests {
         assert_eq!(view.selection_summary().count, 2);
         assert_eq!(view.selection_summary().size, 2 + 4);
 
-        // マーク反転（`..` を除く 9 行のうち 2 行マーク済み → 7 行）。
+        // Invert the marks (of the 9 rows excluding `..`, 2 are already marked → 7 rows).
         view.invert_checks();
         assert_eq!(view.selection_summary().count, 7);
 
-        // マークを全部外すとカーソル行（1）へ戻る。
+        // Removing all the marks returns to the cursor row (1).
         with_selection(&view, |s| s.clear_checks());
         assert_eq!(
             view.selection_summary(),
@@ -553,35 +577,45 @@ mod tests {
         }
     }
 
-    /// マークが既にあり、フォーカスもハイライト件数も変わらずにマークだけが増えたときも、
-    /// コマンド対象の要約が変わる（＝`ILVN_COMMAND_TARGET_CHANGED` が飛び、ステータスバーが
-    /// 追随する）。要約から `check_epoch` を外すと、`has_checked` が真のままなので落ちる。
+    /// Even when marks already exist and only the marks increase, with neither the focus nor the
+    /// highlight count changing, the command-target summary changes (i.e.
+    /// `ILVN_COMMAND_TARGET_CHANGED` is sent and the status bar follows). If `check_epoch` were
+    /// removed from the summary, this test fails because `has_checked` stays true.
     #[test]
     fn command_target_summary_changes_when_only_the_marks_change() {
         let (host, view) = view_with_items(10);
         let summary_now = || {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let state = unsafe { state_mut(view.handle) }.expect("the view has no state");
             super::super::command_target_summary(state)
         };
-        // マーク 0 件なら、チェック集合へ書き込むだけの件数更新（ストリーミング列挙のバッチ追加・
-        // 差分適用が通る）では要約が変わらない＝通知を増やさない。
+        // With 0 marks, a count update that merely writes into the check set (which a batch
+        // append of streaming enumeration and a differential update go through) does not change
+        // the summary, i.e. it does not add notifications.
         with_selection(&view, |s| s.select_single(1));
         let before = summary_now();
         with_selection(&view, |s| s.set_count(10));
         assert_eq!(
             summary_now(),
             before,
-            "マーク 0 件の件数更新で要約が変わった"
+            "the summary changed on a count update with 0 marks"
         );
 
         with_selection(&view, |s| s.set_checked(2, true));
         let before = summary_now();
         with_selection(&view, |s| s.set_checked(5, true));
-        assert_ne!(summary_now(), before, "マークの追加で要約が変わらない");
+        assert_ne!(
+            summary_now(),
+            before,
+            "the summary did not change on adding a mark"
+        );
 
         let before = summary_now();
         view.invert_checks();
-        assert_ne!(summary_now(), before, "マーク反転で要約が変わらない");
+        assert_ne!(
+            summary_now(),
+            before,
+            "the summary did not change on inverting marks"
+        );
         unsafe {
             let _ = DestroyWindow(host);
         }

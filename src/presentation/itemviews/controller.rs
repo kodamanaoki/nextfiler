@@ -1,12 +1,13 @@
-//! マウス・キーボード入力を選択状態の変更へ変換する `ItemListController`
-//! （Dolphin の `KItemListController` 相当）。
+//! `ItemListController`, which converts mouse and keyboard input into changes of the selection
+//! state (the equivalent of Dolphin's `KItemListController`).
 //!
-//! [`ItemListView`](crate::presentation::itemviews::item_list_view) の `WndProc` が受け取った
-//! 入力（ヒットテスト済みのインデックスと修飾キー状態）を、[`SelectionManager`] と [`ItemModel`]
-//! に対する操作へ落とし込む。Win32 のメッセージ・仮想キーコードには依存せず、ビュー側が
-//! [`NavKey`] などの抽象入力に変換して渡す前提にすることで単体テスト可能にしている。
+//! It turns the input that the `WndProc` of
+//! [`ItemListView`](crate::presentation::itemviews::item_list_view) received (a hit-tested index
+//! and the modifier key state) into operations on [`SelectionManager`] and [`ItemModel`]. It does
+//! not depend on Win32 messages or virtual key codes; on the premise that the view side converts
+//! them into abstract input such as [`NavKey`] before passing them in, it is made unit-testable.
 //!
-//! `..`（親フォルダー, 表示順 0）は **チェック対象から除外**する。
+//! `..` (the parent folder, display order 0) is **excluded from the check targets**.
 
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::ItemModel;
@@ -16,95 +17,106 @@ use crate::presentation::itemviews::selection_manager::{
     ItemChanges, SelectionManager, SelectionSnapshot,
 };
 
-/// フォーカス移動を伴うキー入力の抽象。ビューが仮想キーコードから変換する。
+/// An abstraction of key input that involves moving the focus. The view converts it from virtual
+/// key codes.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum NavKey {
-    /// ↑。
+    /// ↑.
     Up,
-    /// ↓。
+    /// ↓.
     Down,
-    /// ←（グリッドで前の項目, #535）。
+    /// ← (the previous item in the grid, #535).
     Left,
-    /// →（グリッドで次の項目, #535）。
+    /// → (the next item in the grid, #535).
     Right,
-    /// Home（先頭へ）。
+    /// Home (to the start).
     Home,
-    /// End（末尾へ）。
+    /// End (to the end).
     End,
-    /// PageUp。
+    /// PageUp.
     PageUp,
-    /// PageDown。
+    /// PageDown.
     PageDown,
 }
 
-/// 同種マーク（#1459 M2）が何を基準にカーソル行と比較するか。
+/// What the same-kind mark (#1459 M2) uses as the criterion to compare with the cursor row.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SimilarKind {
-    /// 同じ種別（ファイル/フォルダー）かつ同じ拡張子
-    /// （[`extension_str`](crate::domain::file_system::FileItem::extension_str) で判定）。
+    /// The same kind (file / folder) and the same extension (decided by
+    /// [`extension_str`](crate::domain::file_system::FileItem::extension_str)).
     Extension,
-    /// 同じベース名（`Path::file_stem`）。種別は問わない。
+    /// The same base name (`Path::file_stem`). The kind does not matter.
     BaseName,
 }
 
-/// 入力処理の結果。ビューはこれを見て再描画とスクロール追従を行う。
+/// The result of input handling. The view looks at it and does the repaint and scroll following.
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct InputOutcome {
-    /// 描き直す範囲（#1695）。**表示が変わった項目だけ**か、全面か、不要か。
+    /// The range to repaint (#1695). **Only the items whose display changed**, the whole area, or
+    /// nothing needed.
     pub repaint: ItemChanges,
-    /// 可視範囲に収めたいインデックス（あれば）。
+    /// The index to bring into the visible range (if any).
     pub ensure_visible: Option<usize>,
 }
 
-/// `..`（親フォルダー）は表示順 0 にのみ現れる前提で、チェック保護対象かを判定する。
+/// On the premise that `..` (the parent folder) appears only at display order 0, decides whether
+/// it is a check-protected target.
 ///
-/// この規約の**唯一の定義元**。利用者操作の経路（[`ItemListController::on_toggle_check`] /
-/// [`ItemListController::on_checkbox_click`]）だけでなく、支援技術からの Toggle
-/// （`item_list_view::uia`）もここを通す。別に書くと、支援技術の経路からだけ `..` を操作対象に
-/// できてしまう（#1223 レビュー）。
+/// The **only source of definition** of this rule. Not just the route of user operations
+/// ([`ItemListController::on_toggle_check`] / [`ItemListController::on_checkbox_click`]) but also
+/// the Toggle from assistive technology (`item_list_view::uia`) goes through here. If it were
+/// written separately, `..` could become an operation target only through the assistive
+/// technology route (the #1223 review).
 pub(crate) fn is_protected(model: &dyn ItemModel, index: usize) -> bool {
     index == 0 && model.data(0).is_some_and(|r| r.name == "..")
 }
 
-/// Shift クリック相当: アンカー〜`index` のハイライト範囲に合わせてチェックを置き換える
-/// （範囲外の既存チェックはクリアし、ハイライトとチェックを一致させる）。`..` は除外する。
+/// Equivalent to a Shift click: replaces the checks to match the highlight range from the anchor
+/// to `index` (existing checks outside the range are cleared, making the highlight and the checks
+/// agree). `..` is excluded.
 ///
-/// [`ItemListController::on_row_click`] の Shift 分岐と
-/// [`ItemListController::on_accessible_select`] の `Extend`（`link_checks` 時）が共有する。
+/// Shared by the Shift branch of [`ItemListController::on_row_click`] and the `Extend` of
+/// [`ItemListController::on_accessible_select`] (when `link_checks`).
 fn shift_select_replace_checks(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
     sel.select_range_to(index);
-    // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。全消しの直後に
-    // 範囲チェックで付けるのは、土台（空）と適用済み範囲を残すため（#1423）。個別に
-    // `set_checked` で付けると土台が捨てられ、続く Shift+矢印がこのクリックのチェックを
-    // 「範囲の外から来たマーク」として取り込むので、縮めても外れない。
+    // Replace the checks to match the highlight range (.. is excluded). The reason for applying
+    // them with a range check right after clearing all is to leave the base (empty) and the
+    // applied range in place (#1423). If they were applied individually with `set_checked`, the
+    // base would be discarded, and the following Shift+arrow would take the checks of this click
+    // in as "marks that came from outside the range", so they would not come off even when
+    // shrinking.
     sel.clear_checks();
     sel.extend_checks_over_range(|i| is_protected(model, i));
 }
 
-/// Ctrl クリック相当: `index` の選択を反転し、選択 On なら現在ハイライト中の行をすべて
-/// チェックし（`..` は除外、無関係な既存チェックは保持）、選択 Off なら `index` のチェックも外す。
+/// Equivalent to a Ctrl click: inverts the selection of `index`; if the selection is now On,
+/// checks all the rows currently highlighted (`..` is excluded, unrelated existing checks are
+/// kept); if the selection is now Off, also removes the check of `index`.
 ///
-/// [`ItemListController::on_row_click`] の Ctrl 分岐と
-/// [`ItemListController::on_accessible_select`] の `Add`（`link_checks` 時、未選択から選択へ
-/// 変わった場合のみ）が共有する。
+/// Shared by the Ctrl branch of [`ItemListController::on_row_click`] and the `Add` of
+/// [`ItemListController::on_accessible_select`] (when `link_checks`, only when it changed from
+/// unselected to selected).
 fn ctrl_toggle_select_sync_checks(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
     sel.toggle_select(index);
     if sel.is_selected(index) {
-        // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
-        // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
+        // Additive selection: check all the rows currently highlighted, including the row that
+        // was the single highlight until just before (.. is excluded, unrelated existing checks
+        // are kept).
         check_all_highlighted(sel, model);
     } else {
-        // 選択解除した行はチェックも外す。
+        // The check of a row whose selection was cleared is also removed.
         sel.set_checked(index, false);
     }
 }
 
-/// 現在ハイライト中の行をすべてチェックする（`..` は除外、無関係な既存チェックは保持）。
+/// Checks all the rows currently highlighted (`..` is excluded, unrelated existing checks are
+/// kept).
 ///
-/// 選択へ「加える」操作の共通規約。Ctrl クリックの追加（[`ctrl_toggle_select_sync_checks`]）と
-/// 支援技術の範囲の追加（[`AccessibleSelect::ExtendAdd`]）が共有する。加えた行だけをチェック
-/// すると、それ以前から単独でハイライトされていた行（チェック無し）が取り残され、チェックが
-/// 1 件以上あるために操作対象から黙って漏れる。
+/// The common rule for operations that "add" to the selection. Shared by the addition by Ctrl
+/// click ([`ctrl_toggle_select_sync_checks`]) and the addition of a range by assistive technology
+/// ([`AccessibleSelect::ExtendAdd`]). If only the added rows were checked, a row that had been
+/// highlighted alone from before (with no check) would be left behind, and because there is at
+/// least one check it would silently drop out of the operation target.
 fn check_all_highlighted(sel: &mut SelectionManager, model: &dyn ItemModel) {
     for i in sel.selected_indices() {
         if !is_protected(model, i) {
@@ -113,20 +125,22 @@ fn check_all_highlighted(sel: &mut SelectionManager, model: &dyn ItemModel) {
     }
 }
 
-/// 支援技術からの選択要求 `req` を `index` へ適用した結果が、単独選択（0 件か 1 件）に収まるか。
+/// Whether the result of applying the selection request `req` from assistive technology to
+/// `index` fits within a single selection (0 or 1 items).
 ///
-/// ツリーは選択が常に 1 つという契約を公開している（MSAA のコンテナ状態に `MULTISELECTABLE` を
-/// 立てず、UIA ルートの `CanSelectMultiple` も偽）。MSAA `accSelect` と UIA `SelectionItemPattern`
-/// の両方が、モードの判定と合わせた
-/// [`ViewMode::accepts_accessible_select`](crate::presentation::itemviews::item_list_view::ViewMode::accepts_accessible_select)
-/// 経由でこの述語を呼ぶ（#2238）。
+/// The tree publishes the contract that the selection is always one (the MSAA container state
+/// does not set `MULTISELECTABLE`, and the UIA root's `CanSelectMultiple` is also false). Both
+/// MSAA `accSelect` and UIA `SelectionItemPattern` call this predicate via
+/// [`ViewMode::accepts_accessible_select`](crate::presentation::itemviews::item_list_view::ViewMode::accepts_accessible_select),
+/// which is combined with the mode check (#2238).
 ///
-/// **前提: `sel` の選択は 1 件以下**（単独選択ビューの不変条件）。この前提のもとで「適用後に
-/// 1 件以下か」と一致する。`Take` / `Remove` / `ExtendRemove` を無条件に通すのはこの前提による
-/// （選択が 3 件ある一覧で 1 件外しても 2 件残る）ので、複数選択のビューで流用しない。
+/// **Premise: the selection of `sel` is at most 1 item** (the invariant of a single-selection
+/// view). Under this premise it agrees with "is it at most 1 item after applying". Letting `Take`
+/// / `Remove` / `ExtendRemove` through unconditionally relies on this premise (in a list with 3
+/// selected, removing 1 still leaves 2), so do not reuse it for a multi-selection view.
 ///
-/// 範囲はアンカー〜`index`（アンカーが無ければ `index` だけ）で、
-/// [`SelectionManager::select_range_to`] / [`SelectionManager::extend_range_to`] と同じ意味で読む。
+/// The range is the anchor to `index` (only `index` if there is no anchor), and is read with the
+/// same meaning as [`SelectionManager::select_range_to`] / [`SelectionManager::extend_range_to`].
 pub fn accessible_select_keeps_single(
     sel: &SelectionManager,
     index: usize,
@@ -142,49 +156,57 @@ pub fn accessible_select_keeps_single(
     }
 }
 
-/// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求。
+/// A selection request from assistive technology (MSAA `accSelect` / UIA
+/// `SelectionItemPattern`).
 ///
-/// 単独選択のビュー（ツリー）では、適用前に [`accessible_select_keeps_single`] で断る（#2238）。
+/// In a single-selection view (the tree), it is rejected before application by
+/// [`accessible_select_keeps_single`] (#2238).
 ///
-/// MSAA の `SELFLAG_*` は `TAKESELECTION` を除き組み合わせ可能だが、実際に使われる組は
-/// 以下の6通りに限られる（`item_list_view::accessible` / `item_list_view::uia` で配線）。
+/// MSAA's `SELFLAG_*` can be combined except for `TAKESELECTION`, but the combinations actually
+/// used are limited to the following 6 (wired in `item_list_view::accessible` /
+/// `item_list_view::uia`).
 ///
-/// | バリアント     | MSAA SELFLAG                          | UIA SelectionItemPattern       |
+/// | Variant        | MSAA SELFLAG                          | UIA SelectionItemPattern       |
 /// |----------------|----------------------------------------|---------------------------------|
-/// | `Take`         | `TAKESELECTION`                         | `Select`（既存選択を単独へ置換） |
-/// | `Extend`       | `EXTENDSELECTION`                       | （UIA には直接の対応なし）       |
-/// | `ExtendAdd`    | `EXTENDSELECTION \| ADDSELECTION`       | （同上）                         |
-/// | `ExtendRemove` | `EXTENDSELECTION \| REMOVESELECTION`    | （同上）                         |
+/// | `Take`         | `TAKESELECTION`                         | `Select` (replaces the existing selection with a single one) |
+/// | `Extend`       | `EXTENDSELECTION`                       | (no direct equivalent in UIA)    |
+/// | `ExtendAdd`    | `EXTENDSELECTION \| ADDSELECTION`       | (same as above)                  |
+/// | `ExtendRemove` | `EXTENDSELECTION \| REMOVESELECTION`    | (same as above)                  |
 /// | `Add`          | `ADDSELECTION`                          | `AddToSelection`                 |
 /// | `Remove`       | `REMOVESELECTION`                       | `RemoveFromSelection`            |
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum AccessibleSelect {
-    /// 単独選択へ置き換える（無修飾クリック相当）。
+    /// Replaces with a single selection (equivalent to an unmodified click).
     Take,
-    /// アンカー〜`index` の範囲で選択を置き換える（Shift クリック相当）。
+    /// Replaces the selection with the range from the anchor to `index` (equivalent to a Shift
+    /// click).
     Extend,
-    /// アンカー〜`index` の範囲を、既存の選択を保ったまま選択へ加える（Ctrl+Shift クリック相当）。
+    /// Adds the range from the anchor to `index` to the selection while keeping the existing
+    /// selection (equivalent to a Ctrl+Shift click).
     ExtendAdd,
-    /// アンカー〜`index` の範囲を選択から外す。
+    /// Removes the range from the anchor to `index` from the selection.
     ExtendRemove,
-    /// `index` を選択に加える（Ctrl クリックで選択 On になる場合相当）。
+    /// Adds `index` to the selection (equivalent to the case where a Ctrl click turns the
+    /// selection On).
     Add,
-    /// `index` を選択から外す。
+    /// Removes `index` from the selection.
     Remove,
 }
 
-/// 入力をまとめて選択状態へ反映する。状態を持たない純粋な変換器。
+/// Reflects input into the selection state. A pure converter that holds no state.
 pub struct ItemListController;
 
 impl ItemListController {
-    /// 選択操作 `op` を、**表示が変わった項目を記録しながら**実行する（#1695）。`op` が返した
-    /// インデックスがそのまま [`InputOutcome::ensure_visible`] になる（不要なら `None`）。
+    /// Runs the selection operation `op` **while recording the items whose display changed**
+    /// (#1695). The index that `op` returned becomes [`InputOutcome::ensure_visible`] as it is
+    /// (`None` if not needed).
     ///
-    /// [`InputOutcome`] を返す経路は**すべてここを通す**。どの項目の見た目が変わるかを知って
-    /// いるのは [`SelectionManager`] のミューテーターなので、記録もそちらに置いてある
-    /// （[`SelectionManager::track_changes`]）。ここで囲うだけにしておけば、分岐が増えても
-    /// 「記録し忘れ」が起きない——分岐ごとに集合を書き起こす形だと、忘れても症状は
-    /// 「古いハイライトが画面に残る」だけで、単体テストは緑のまま通る。
+    /// **Every route that returns an [`InputOutcome`] goes through here.** What knows which items'
+    /// appearance changes is the mutators of [`SelectionManager`], so the recording is placed there
+    /// ([`SelectionManager::track_changes`]). If it is only bracketed here, "forgetting to record"
+    /// cannot occur even as branches increase — in a form where the set is written out per branch,
+    /// even if one forgets, the symptom is only "a stale highlight remains on screen", and the
+    /// unit tests stay green.
     fn tracked(
         sel: &mut SelectionManager,
         op: impl FnOnce(&mut SelectionManager) -> Option<usize>,
@@ -197,16 +219,20 @@ impl ItemListController {
         }
     }
 
-    /// 行（アイコン・ラベル領域）のクリック。修飾キーで単独 / トグル / 範囲を切り替える。
+    /// A click on a row (the icon / label area). The modifier keys switch between single / toggle /
+    /// range.
     ///
-    /// Shift / Ctrl クリックではハイライト選択に**チェックマークも連動**させる（#600）。
-    /// 単独クリックは従来どおりチェック非連動。`..`（親フォルダー）は連動でもチェックしない。
+    /// With a Shift / Ctrl click, the **check marks are also linked** to the highlighted selection
+    /// (#600). A single click is not linked to checks, as before. `..` (the parent folder) is not
+    /// checked even by the linkage.
     ///
-    /// - **Shift**: アンカー〜`index` のハイライト範囲に合わせてチェックを置き換える
-    ///   （範囲外の既存チェックはクリアし、ハイライトとチェックを一致させる）。
-    /// - **Ctrl**: `index` を追加選択したときは、直前まで単独ハイライトだった行も含め
-    ///   **現在ハイライト中の行をすべてチェック**する（既存の無関係なチェックは保持する加算的更新）。
-    ///   `index` を選択解除したときはその行のチェックも外す。
+    /// - **Shift**: replaces the checks to match the highlight range from the anchor to `index`
+    ///   (existing checks outside the range are cleared, making the highlight and the checks
+    ///   agree).
+    /// - **Ctrl**: when `index` is added to the selection, **checks all the rows currently
+    ///   highlighted**, including the row that was the single highlight until just before (an
+    ///   additive update that keeps existing unrelated checks). When `index` is deselected, the
+    ///   check of that row is also removed.
     pub fn on_row_click(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -226,27 +252,33 @@ impl ItemListController {
         })
     }
 
-    /// 修飾キー付きダブルクリックでコマンドを実行する直前に、対象を揃え直す（#1737）。
+    /// Realigns the target right before running a command from a double click with a modifier key
+    /// (#1737).
     ///
-    /// 1 打目の `WM_LBUTTONDOWN` は [`Self::on_row_click`] を通っており、Ctrl はトグル・Shift は
-    /// 範囲で**チェックまで**書き換えている（#600）。ファイル操作の対象はチェック集合なので、
-    /// ハイライトだけ単独にしても対象は変わらない——Ctrl なら直前の単独ハイライト行、Shift なら
-    /// アンカーからの範囲まで巻き込み、既にチェック済みの行を Ctrl でダブルクリックすると
-    /// その行だけが対象から外れる。
+    /// The `WM_LBUTTONDOWN` of the first hit has gone through [`Self::on_row_click`], and Ctrl
+    /// toggles and Shift ranges **down to the checks** (#600). The target of a file operation is
+    /// the check set, so making only the highlight single does not change the target — with Ctrl it
+    /// drags in the row that was the single highlight just before, with Shift the range from the
+    /// anchor, and if a row that is already checked is double-clicked with Ctrl, only that row
+    /// drops out of the target.
     ///
-    /// そこで `before`（1 打目の直前に控えた状態）へ戻してから対象を決める:
+    /// So the target is decided after returning to `before` (the state kept just before the first
+    /// hit):
     ///
-    /// - ダブルクリックした行が**クリック前にチェック済み**なら、そのチェック集合が対象
-    ///   （チェックは残し、行を単独ハイライトするだけ）。
-    /// - チェックの**外**の行なら、チェックを外してその行 1 件を対象にする。
+    /// - If the double-clicked row was **already checked before the click**, that check set is the
+    ///   target (the checks remain and the row is merely highlighted alone).
+    /// - If the row is **outside** the checks, the checks are removed and that one row becomes the
+    ///   target.
     ///
-    /// 対象は必ず「指した行を含む」。キー操作と同じく「チェックがあればチェックが対象」にすると、
-    /// 対象の取り方がコマンドで違う（新しいタブで開く等はフォーカス、プロパティ・削除等は
-    /// チェック）ため、B・C を Ctrl クリックで選んでから D を Ctrl＋ダブルクリックしたとき、
-    /// 開くのは D なのに削除されるのは B・C、という割れ方をする（実機確認で判明）。
+    /// The target always "includes the row pointed at". If, as with key operations, "if there are
+    /// checks, the checks are the target" were applied, then since the way of taking the target
+    /// differs by command (opening in a new tab etc. uses the focus; properties, delete etc. use
+    /// the checks), when B and C are chosen with Ctrl clicks and then D is Ctrl+double-clicked, it
+    /// would split so that D is opened but B and C are deleted (found by checking on a real
+    /// machine).
     ///
-    /// `before` が無い（控えられなかった・並びが変わって無効）ときは、今のチェック状態で
-    /// 同じ判定をする。
+    /// When there is no `before` (it could not be kept, or it is invalid because the order
+    /// changed), the same decision is made with the current check state.
     pub fn on_modifier_dblclick_command(
         sel: &mut SelectionManager,
         before: Option<&SelectionSnapshot>,
@@ -264,25 +296,30 @@ impl ItemListController {
         })
     }
 
-    /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求を、利用者操作
-    /// （[`Self::on_row_click`]）と同じ選択・チェック連動規約へ落とし込む（#2231）。
+    /// Turns a selection request from assistive technology (MSAA `accSelect` / UIA
+    /// `SelectionItemPattern`) into the same selection / check linkage rules as a user operation
+    /// ([`Self::on_row_click`]) (#2231).
     ///
-    /// `link_checks` が偽（ツリーモードなど、チェックの概念が無いビュー）ならチェックには
-    /// 一切触れない。真なら以下の規約で連動する。
+    /// If `link_checks` is false (a view with no concept of checks, such as tree mode), the checks
+    /// are not touched at all. If true, they are linked by the following rules.
     ///
-    /// - [`AccessibleSelect::Take`]: `index` 単独へ置換（無修飾クリック相当）。チェック不変。
-    /// - [`AccessibleSelect::Extend`]: Shift クリックと同じ規約（`link_checks` のときのみ
-    ///   チェックも置換。偽ならハイライトのみ）。
-    /// - [`AccessibleSelect::Add`]: 既に選択済みなら [`SelectionManager::set_focus`] のみ
-    ///   （反転させない、チェックも不変）。未選択なら Ctrl クリックと同じ規約でトグルする。
-    /// - [`AccessibleSelect::Remove`]: [`SelectionManager::deselect`]（`toggle_select` ではなく、
-    ///   フォーカスも落とす）。連動時は `index` のチェックも外す。
+    /// - [`AccessibleSelect::Take`]: replaces with `index` alone (equivalent to an unmodified
+    ///   click). The checks are unchanged.
+    /// - [`AccessibleSelect::Extend`]: the same rule as a Shift click (the checks are replaced too
+    ///   only when `link_checks`; if false, only the highlight).
+    /// - [`AccessibleSelect::Add`]: if already selected, only [`SelectionManager::set_focus`] (no
+    ///   inversion, the checks are also unchanged). If unselected, toggles by the same rule as a
+    ///   Ctrl click.
+    /// - [`AccessibleSelect::Remove`]: [`SelectionManager::deselect`] (not `toggle_select`; it
+    ///   also drops the focus). When linked, the check of `index` is also removed.
     /// - [`AccessibleSelect::ExtendAdd`] / [`AccessibleSelect::ExtendRemove`]:
-    ///   [`SelectionManager::extend_range_to`]（積み上げ型）。連動時、加えるなら `Add` と同じく
-    ///   ハイライト中の行をすべてチェックし（区間の外で単独ハイライトだった行も含む）、外すなら
-    ///   動かした区間のチェックを外す。[`SelectionManager::extend_checks_over_range`]（置換型）は
-    ///   使わない——範囲を縮めると土台へ戻すので、`extend_range_to` の積み上げ型ハイライトと
-    ///   意味がずれる（範囲を縮めてもハイライトは残るのに、チェックだけ縮んでしまう）。
+    ///   [`SelectionManager::extend_range_to`] (the accumulating type). When linked, adding checks
+    ///   all the rows being highlighted as with `Add` (including a row that was the single
+    ///   highlight outside the section), and removing removes the checks of the section that was
+    ///   moved. [`SelectionManager::extend_checks_over_range`] (the replacing type) is not used —
+    ///   shrinking the range returns to the base, so its meaning drifts from the accumulating
+    ///   highlight of `extend_range_to` (even if the range is shrunk the highlight remains, yet
+    ///   only the checks would shrink).
     pub fn on_accessible_select(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -335,10 +372,10 @@ impl ItemListController {
         })
     }
 
-    /// チェックボックス領域のクリック。`..` 以外で、行を単独選択しつつチェックを反転する。
+    /// A click on the checkbox area. Except for `..`, selects the row alone and inverts the check.
     ///
-    /// 現行ネイティブ ListView と同じく、チェックアイコンのクリックは行の選択（フォーカス）も
-    /// 伴う。`..` はチェック不可かつ選択不可のため何もしない。
+    /// As with the current native ListView, a click on the check icon also involves the selection
+    /// (focus) of the row. `..` can be neither checked nor selected, so nothing is done.
     pub fn on_checkbox_click(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -355,7 +392,8 @@ impl ItemListController {
         })
     }
 
-    /// 余白（行のない領域）のクリック。ハイライト選択とチェックをすべて解除する。
+    /// A click on the margin (the area with no rows). Clears all of the highlighted selection and
+    /// the checks.
     pub fn on_empty_click(sel: &mut SelectionManager) -> InputOutcome {
         Self::tracked(sel, |sel| {
             sel.clear_selection();
@@ -364,21 +402,26 @@ impl ItemListController {
         })
     }
 
-    /// ラバーバンド（余白からのドラッグ矩形）による選択（#838）。`rect_indices` は
+    /// Selection by the rubber band (a rectangle dragged from the margin) (#838). `rect_indices`
+    /// are the display-order indices that intersect the rectangle, returned by
     /// [`Layouter::indices_in_rect`](crate::presentation::itemviews::layouter::Layouter::indices_in_rect)
-    /// が返す、矩形と交差する表示順インデックス（昇順）。
+    /// (ascending).
     ///
-    /// `base` は Ctrl 併用（加算）のときだけ `Some`：ドラッグ開始時点の選択・チェックへ矩形を
-    /// **加える**。`None`（無修飾）なら矩形の内容で置き換える。ドラッグ中は毎回この関数で
-    /// 「開始時点 + 現在の矩形」を作り直すため、矩形を縮めて外れた行は元の状態へ戻る。
+    /// `base` is `Some` only with Ctrl (additive): the rectangle is **added** to the selection and
+    /// checks at the start of the drag. With `None` (unmodified), it is replaced with the content
+    /// of the rectangle. During the drag, "the start state + the current rectangle" is rebuilt by
+    /// this function every time, so rows that fall out when the rectangle shrinks return to their
+    /// original state.
     ///
-    /// チェック（＝ファイル操作の対象集合）は Shift / Ctrl クリック（#600・[`Self::on_row_click`]）と
-    /// 同じくハイライト選択へ連動させる。連動させないと、矩形で囲んだ行が選択表示されているのに
-    /// コピー・削除の対象にならない（対象が空でフォーカス 1 件へ落ちる）。`..` は連動でもチェック
-    /// しない。
+    /// The checks (i.e. the set of file-operation targets) are linked to the highlighted selection
+    /// just as with Shift / Ctrl clicks (#600, [`Self::on_row_click`]). If they were not linked,
+    /// the rows enclosed by the rectangle would be shown as selected yet not be the target of copy
+    /// or delete (the target would be empty and fall to the one focused item). `..` is not checked
+    /// even by the linkage.
     ///
-    /// フォーカス・アンカーは矩形の先頭行へ置く（矩形が空なら、無修飾のときだけ解除）。ドラッグ中に
-    /// スクロールを起こしたくないため `ensure_visible` は返さない。
+    /// The focus and anchor are put on the first row of the rectangle (if the rectangle is empty,
+    /// cleared only when unmodified). `ensure_visible` is not returned, because scrolling is not
+    /// wanted during a drag.
     pub fn on_rubber_band(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -386,14 +429,16 @@ impl ItemListController {
         base: Option<&SelectionSnapshot>,
     ) -> InputOutcome {
         Self::tracked(sel, |sel| {
-            // ハイライト選択: 加算なら開始時点との和、置換なら矩形のみ。
+            // Highlighted selection: for additive, the union with the start state; for replacing,
+            // the rectangle only.
             let mut selected = rect_indices.to_vec();
             if let Some(base) = base {
                 selected.extend(base.selected.iter().copied());
             }
             sel.replace_selection(selected);
 
-            // チェックも同じ規則で作り直す（加算のベースは開始時点のチェック集合）。
+            // Rebuild the checks by the same rule (the base of the addition is the check set at the
+            // start).
             sel.clear_checks();
             if let Some(base) = base {
                 for &i in &base.checked {
@@ -408,8 +453,9 @@ impl ItemListController {
 
             match rect_indices.first() {
                 Some(&first) => sel.set_focus(first),
-                // 矩形が空になった無修飾ドラッグは余白クリックと同じ状態（選択もフォーカスも無し）へ。
-                // 加算中は開始時点のフォーカスを保つ。
+                // An unmodified drag whose rectangle became empty goes to the same state as a click
+                // on the margin (neither selection nor focus). While additive, the focus at the
+                // start is kept.
                 None if base.is_none() => sel.clear_selection(),
                 None => {}
             }
@@ -417,20 +463,23 @@ impl ItemListController {
         })
     }
 
-    /// 矢印・Home・End・PageUp/Down によるフォーカス移動。
+    /// Focus movement by the arrows, Home, End and PageUp/Down.
     ///
-    /// `page_rows` は 1 ページ分の（セル）行数（PageUp/Down 用）。`columns` は 1 行あたりの項目数で、
-    /// 行ベース（details/tree）は 1、グリッド（#535）は列数を渡す。上下は `columns` 刻み、左右は 1
-    /// 刻みで移動する（`columns == 1` の行ベースでは上下＝±1 で従来と一致し、左右は使わない）。
-    /// `shift` 併用で範囲を広げる。
+    /// `page_rows` is the number of (cell) rows in one page (for PageUp/Down). `columns` is the
+    /// number of items per row; pass 1 for row-based (details/tree) and the column count for the
+    /// grid (#535). Up/down move in steps of `columns` and left/right in steps of 1 (in a row-based
+    /// view with `columns == 1`, up/down = ±1 agrees with before, and left/right are not used).
+    /// With `shift`, the range is widened.
     ///
-    /// Shift 併用時はチェック（＝ファイル操作の対象）も連動させる（#1423 M2、#600 Shift クリック・
-    /// #838 ラバーバンドと同じ理由——連動させないと反転表示されているのに操作対象にならない）。
-    /// ただし Shift クリック（[`Self::on_row_click`]）と異なり範囲外の既存チェックは**消さない**
-    /// （[`SelectionManager::extend_checks_over_range`] が範囲開始時点のチェックへ加算する）。
-    /// キーボードでの範囲選択は Space と併用して個々の行のマークを足し引きする使い方を想定して
-    /// いるため、Shift で伸ばしただけで無関係なマークが消えると Space での積み上げが壊れる。
-    /// 無修飾（`shift == false`）はマークに一切触れない——カーソルを動かすだけ。
+    /// With Shift, the checks (i.e. the file-operation targets) are also linked (#1423 M2; the same
+    /// reason as the Shift click of #600 and the rubber band of #838 — if not linked, they would be
+    /// shown inverted yet not be operation targets). However, unlike a Shift click
+    /// ([`Self::on_row_click`]), existing checks outside the range are **not erased**
+    /// ([`SelectionManager::extend_checks_over_range`] adds to the checks at the start of the
+    /// range). Range selection by keyboard is expected to be used together with Space to add and
+    /// subtract the marks of individual rows, so if unrelated marks vanished merely by extending
+    /// with Shift, the accumulation with Space would break. Unmodified (`shift == false`) does not
+    /// touch the marks at all — it merely moves the cursor.
     pub fn on_nav(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -447,8 +496,9 @@ impl ItemListController {
             let last = count - 1;
             let page = page_rows.max(1);
             let cols = columns.max(1);
-            // フォーカス未確定（empty クリック後など）からの最初の方向キーは先頭/末尾へ向かう。
-            // 相対移動キーは「先頭の手前」を起点とみなし row 0 を選ぶ（現行ネイティブ LV と同じ）。
+            // The first direction key from an undetermined focus (such as after an empty click)
+            // heads to the start / end. A relative-movement key regards "just before the start" as
+            // the anchor and selects row 0 (the same as the current native LV).
             let target = match key {
                 NavKey::Home => 0,
                 NavKey::End => last,
@@ -467,14 +517,16 @@ impl ItemListController {
         })
     }
 
-    /// 行き先が幾何から決まっているフォーカス移動（#1291 のグリッド・グループ表示）。
+    /// Focus movement whose destination is decided by the geometry (the grid and group display of
+    /// #1291).
     ///
-    /// [`Self::on_nav`] が可視 index の算術で行き先を出すのに対し、こちらは呼び出し側
-    /// （`Layouter`）が解いた `target` をそのまま適用する。**選択状態を変える経路を
-    /// コントローラーへ寄せるため**にここへ置く——ビュー側で `SelectionManager` を直接
-    /// 触ると [`Self::tracked`] の囲いから外れ、変更の記録が漏れる（#1695）。
+    /// Whereas [`Self::on_nav`] derives the destination by arithmetic on the visible index, this
+    /// applies as it is the `target` resolved by the caller (`Layouter`). It is placed here **to
+    /// gather the routes that change the selection state into the controller** — if the view side
+    /// touched `SelectionManager` directly, it would fall outside the bracket of [`Self::tracked`]
+    /// and the recording of changes would leak (#1695).
     ///
-    /// Shift 併用時のチェック連動は [`Self::on_nav`] と同じ（#1423 M2）。
+    /// The check linkage with Shift is the same as [`Self::on_nav`] (#1423 M2).
     pub fn on_move_to(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -490,9 +542,11 @@ impl ItemListController {
         })
     }
 
-    /// Space。フォーカス行のチェックを反転し（`..` は不可）、フォーカスを次行へ送る。
+    /// Space. Inverts the check of the focused row (not allowed for `..`) and moves the focus to
+    /// the next row.
     ///
-    /// 現行 `handle_space_key` と等価: チェックを切り替えてから 1 行下を単独選択する。
+    /// Equivalent to the current `handle_space_key`: toggles the check and then single-selects the
+    /// row below.
     pub fn on_space(sel: &mut SelectionManager, model: &dyn ItemModel) -> InputOutcome {
         Self::tracked(sel, |sel| {
             let index = sel.current()?;
@@ -510,9 +564,10 @@ impl ItemListController {
         })
     }
 
-    /// Ctrl+A（全選択トグル）。1 つでもチェックがあれば全解除、無ければ `..` 以外を全チェック。
+    /// Ctrl+A (toggle select-all). If there is even one check, clears all; if none, checks
+    /// everything except `..`.
     ///
-    /// 現行 `handle_home_key`（`has_any_checked` で反転）と等価。
+    /// Equivalent to the current `handle_home_key` (inverting by `has_any_checked`).
     pub fn on_toggle_check_all(sel: &mut SelectionManager, model: &dyn ItemModel) -> InputOutcome {
         Self::tracked(sel, |sel| {
             if sel.has_any_checked() {
@@ -528,7 +583,7 @@ impl ItemListController {
         })
     }
 
-    /// 全チェック / 全チェック解除（トグルではない）。`..` は常にチェックしない。
+    /// Check all / uncheck all (not a toggle). `..` is never checked.
     pub fn on_select_all(sel: &mut SelectionManager, model: &dyn ItemModel, select: bool) {
         for index in 0..sel.count() {
             if select && is_protected(model, index) {
@@ -538,7 +593,7 @@ impl ItemListController {
         }
     }
 
-    /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
+    /// Inverts the check of `index` (no selection accompanies it). `..` is not inverted.
     pub fn on_toggle_check(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
         if is_protected(model, index) {
             return;
@@ -547,8 +602,8 @@ impl ItemListController {
         sel.set_mark_anchor(model.stable_id(index));
     }
 
-    /// `lo..=hi`（両端含む）の表示行をまとめてマークする（加算・`..` は除外）。範囲マーク
-    /// 3 関数（#1346 M1）の共通部。
+    /// Marks the displayed rows `lo..=hi` (both ends included) at once (additive; `..` is
+    /// excluded). The shared part of the 3 range-mark functions (#1346 M1).
     fn mark_range(sel: &mut SelectionManager, model: &dyn ItemModel, lo: usize, hi: usize) {
         for index in lo..=hi {
             if !is_protected(model, index) {
@@ -557,8 +612,9 @@ impl ItemListController {
         }
     }
 
-    /// カーソル以降をマーク（#1346 M1）。カーソル行〜末尾（両端含む・`..` は除外）を既存マークへ
-    /// 加算し、起点をカーソル行へ更新する。カーソルが無ければ何もしない。
+    /// Marks from the cursor onward (#1346 M1). Adds the cursor row to the end (both ends included;
+    /// `..` is excluded) to the existing marks and updates the anchor to the cursor row. If there
+    /// is no cursor, does nothing.
     pub fn on_mark_to_end(sel: &mut SelectionManager, model: &dyn ItemModel) {
         let Some(cursor) = sel.current() else {
             return;
@@ -567,8 +623,9 @@ impl ItemListController {
         sel.set_mark_anchor(model.stable_id(cursor));
     }
 
-    /// カーソル以前をマーク（#1346 M1）。先頭〜カーソル行（両端含む・`..` は除外）を既存マークへ
-    /// 加算し、起点をカーソル行へ更新する。カーソルが無ければ何もしない。
+    /// Marks up to the cursor (#1346 M1). Adds the start to the cursor row (both ends included;
+    /// `..` is excluded) to the existing marks and updates the anchor to the cursor row. If there
+    /// is no cursor, does nothing.
     pub fn on_mark_to_start(sel: &mut SelectionManager, model: &dyn ItemModel) {
         let Some(cursor) = sel.current() else {
             return;
@@ -577,11 +634,12 @@ impl ItemListController {
         sel.set_mark_anchor(model.stable_id(cursor));
     }
 
-    /// 直前マーク位置（起点）からカーソル行までを範囲マーク（#1346 M1、どちら向きでも両端含む・
-    /// `..` は除外）。起点は安定 ID で持つため（[`SelectionManager::mark_anchor`]）、
-    /// [`ItemModel::visible_index_of`] で解決できない（未記録・フィルターで隠れた等）場合は
-    /// 起点なし扱いで何もせず `false` を返す。カーソルが無い場合も同様。適用したら起点を
-    /// カーソル行へ更新して `true` を返す。
+    /// Range-marks from the previous mark position (the anchor) to the cursor row (#1346 M1; both
+    /// ends included in either direction; `..` is excluded). The anchor is held as a stable ID
+    /// ([`SelectionManager::mark_anchor`]), so if it cannot be resolved by
+    /// [`ItemModel::visible_index_of`] (not recorded, hidden by a filter, etc.), it is treated as
+    /// having no anchor, does nothing and returns `false`. The same when there is no cursor. If
+    /// applied, updates the anchor to the cursor row and returns `true`.
     pub fn on_mark_range_from_anchor(sel: &mut SelectionManager, model: &dyn ItemModel) -> bool {
         let Some(cursor) = sel.current() else {
             return false;
@@ -599,16 +657,18 @@ impl ItemListController {
         true
     }
 
-    /// 同種マーク（#1459 M2、Directory Opus の Select SIMILAR / SIMILARBASE 相当）。カーソル行と
-    /// `kind` の基準で同種の**表示中**の行をまとめて加算でマークする（`..` は除外）。
+    /// Same-kind mark (#1459 M2, the equivalent of Directory Opus's Select SIMILAR / SIMILARBASE).
+    /// Additively marks at once the **displayed** rows of the same kind as the cursor row by the
+    /// criterion `kind` (`..` is excluded).
     ///
-    /// `kind` が [`SimilarKind::Extension`] なら「同じ種別（ファイル/フォルダー）かつ同じ拡張子」、
-    /// [`SimilarKind::BaseName`] なら「同じベース名」（種別は問わない）を基準にする。名前の比較は
-    /// `case`（アクティブペインの FS が返す [`NameEquivalence`]）に従い、呼び出し側は独自に
-    /// 大文字小文字を畳まない（#970 の規約）。
+    /// If `kind` is [`SimilarKind::Extension`], the criterion is "the same kind (file / folder) and
+    /// the same extension"; if [`SimilarKind::BaseName`], "the same base name" (the kind does not
+    /// matter). The name comparison follows `case` (the [`NameEquivalence`] returned by the active
+    /// pane's FS), and the caller does not fold case on its own (the convention of #970).
     ///
-    /// カーソルが無い・カーソル行が `..` のときは何もせず `None` を返す。それ以外は該当した行数
-    /// （カーソル行自身・既にマーク済みの行を含む）を `Some` で返す。範囲マークの起点は動かさない。
+    /// When there is no cursor or the cursor row is `..`, does nothing and returns `None`.
+    /// Otherwise returns the number of matching rows (including the cursor row itself and rows
+    /// already marked) as `Some`. The anchor of the range mark is not moved.
     pub fn on_mark_similar(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -649,15 +709,17 @@ impl ItemListController {
         Some(matched)
     }
 
-    /// パターン一括マーク（#860、`G` の確定）。該当行のチェックを `spec` の動作どおりに動かす。
+    /// Pattern bulk mark (#860, the confirmation of `G`). Moves the checks of the matching rows as
+    /// `spec` prescribes.
     ///
-    /// 既定（スイッチ無し）は**必ずチェックする**で、既存のチェックは保持したまま該当分を足す
-    /// （`*.txt` に続けて `*.bak` と打てば両方がマークされる）。`-U` は該当行のチェックを外し、
-    /// `-!` は該当行を**行ごとに反転**する（#1487）。
+    /// The default (no switch) is to **always check**, adding the matches while keeping the
+    /// existing checks (typing `*.bak` after `*.txt` marks both). `-U` removes the checks of the
+    /// matching rows, and `-!` **inverts row by row** the matching rows (#1487).
     ///
-    /// `-!` の反転は [`on_toggle_mark_by_pattern`](Self::on_toggle_mark_by_pattern) の**集合**
-    /// トグルとは別物である。あちらは「該当行が全部チェック済みなら解除、そうでなければ付与」で、
-    /// 該当行のチェック状態を揃える方向へ動く。
+    /// The inversion of `-!` is a different thing from the **set** toggle of
+    /// [`on_toggle_mark_by_pattern`](Self::on_toggle_mark_by_pattern). That one is "if all the
+    /// matching rows are already checked, clear; otherwise grant", and moves in the direction of
+    /// aligning the check state of the matching rows.
     pub fn on_mark_by_pattern(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -672,18 +734,20 @@ impl ItemListController {
         }
     }
 
-    /// パターン一括マークのトグル（#860、`mark-pattern-toggle`）。該当行が**全てチェック済みなら解除**、
-    /// そうでなければ付与する。該当が 0 件なら何もしない。
+    /// The toggle of the pattern bulk mark (#860, `mark-pattern-toggle`). If the matching rows are
+    /// **all already checked, clear them**; otherwise grant. If there are 0 matches, does nothing.
     ///
-    /// 全チェックトグル（[`on_toggle_check_all`](Self::on_toggle_check_all)）が「1 つでも
-    /// あれば全解除」なのと判定が逆なのは意図的で、こちらは該当行が部分的にチェック済みの
-    /// 状態では**不足分を埋める側**へ倒す（直前に付けたマークの取り消しが主用途で、
-    /// 手作業で外した 1 行のせいで全部消える方が驚きが大きいため）。
+    /// That the decision is the opposite of the check-all toggle
+    /// ([`on_toggle_check_all`](Self::on_toggle_check_all)), which is "if there is even one, clear
+    /// all", is intentional: when the matching rows are partially checked, this falls to **the side
+    /// that fills in the shortfall** (the main use is to undo the marks just applied, and it would
+    /// be more surprising for everything to vanish because of one row removed by hand).
     ///
-    /// **`spec` の動作スイッチ（`-U` / `-!`）は見ない**（#1487）。このコマンドの意味は「直前の
-    /// パターンで付けたマークを畳む / 戻す」で、動作はコマンドの側が決めている——`-U` を含む
-    /// 入力を確定したあとにこれを押したとき「解除の解除」が何を指すかは決められない。対象の
-    /// 絞り込み（`-D` / `-F` と照合器）だけを引き継ぐ。
+    /// **The operation switches of `spec` (`-U` / `-!`) are not consulted** (#1487). The meaning of
+    /// this command is "fold / restore the marks applied by the previous pattern", and the
+    /// operation is decided by the command side — when this is pressed after confirming an input
+    /// that contains `-U`, it cannot be decided what "clearing the clear" would mean. Only the
+    /// narrowing of the target (`-D` / `-F` and the matcher) is carried over.
     pub fn on_toggle_mark_by_pattern(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -699,7 +763,7 @@ impl ItemListController {
         }
     }
 
-    /// チェック反転（#860、`Shift+Home`）。`..` を除く全行のチェックを各々反転する。
+    /// Invert checks (#860, `Shift+Home`). Inverts the check of each row except `..`.
     pub fn on_invert_checks(sel: &mut SelectionManager, model: &dyn ItemModel) {
         for index in 0..sel.count() {
             if !is_protected(model, index) {
@@ -708,15 +772,17 @@ impl ItemListController {
         }
     }
 
-    /// フォルダー比較マーク（#861、`compare-mark`）。逆ペインの索引 `other` と突き合わせ、`criteria` に
-    /// 該当する行をチェックする。
+    /// Folder compare mark (#861, `compare-mark`). Matches against the opposite pane's index
+    /// `other` and checks the rows that satisfy `criteria`.
     ///
-    /// 付与は加算的で、既存のチェックも該当しなかった行のチェックも外さない（パターン一括マーク
-    /// [`on_mark_by_pattern`](Self::on_mark_by_pattern) と同じ意味論）。条件を変えて 2 回実行すれば
-    /// 和集合が得られ、取り消しは `Home`（全マークトグル）が担う。
+    /// The grant is additive, and neither existing checks nor the checks of rows that did not match
+    /// are removed (the same semantics as the pattern bulk mark
+    /// [`on_mark_by_pattern`](Self::on_mark_by_pattern)). Running twice with different conditions
+    /// yields the union, and removal is handled by `Home` (the all-mark toggle).
     ///
-    /// 照合対象は**表示中の行だけ**（[`matched_indices`] と同じ理由で、即時フィルターに隠れている
-    /// 行はマークしない）。`..` は常に対象外。
+    /// The matching target is **only the displayed rows** (for the same reason as
+    /// [`matched_indices`], rows hidden by the instant filter are not marked). `..` is always
+    /// excluded.
     pub fn on_mark_by_compare(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -736,20 +802,24 @@ impl ItemListController {
         }
     }
 
-    /// チェック中の行の**実体パス**を表示順に集める（#1407、再列挙をまたぐマークの持ち越し）。
+    /// Collects the **real paths** of the checked rows in display order (#1407, carrying marks
+    /// across a re-enumeration).
     ///
-    /// 再列挙では安定 ID が引き継がれない（新しいモデルは列挙結果から番号を振り直す）ので、
-    /// 持ち越しには内容由来のキーが要る。そこで**パス**を使う——名前では足りない: 検索結果
-    /// （`search://`）は複数フォルダーを平坦化するため**別の場所の同名ファイルが同時に並び得る**。
-    /// 名前で戻すと、片方だけマークしていたのに再列挙で両方へ広がり、その後の削除・移動が
-    /// 意図より多くのファイルへ向く（PR#1648 レビュー P2）。カーソルの復帰（#1049）が
-    /// 実体パスを第一候補にしているのと同じ理由。
+    /// A re-enumeration does not carry over stable IDs (the new model renumbers from the
+    /// enumeration result), so carrying over needs a key derived from the content. So the **path**
+    /// is used — a name is not enough: search results (`search://`) flatten multiple folders, so
+    /// **files of the same name from different places can be lined up at the same time**. If it
+    /// were restored by name, a mark on only one of them would spread to both by the
+    /// re-enumeration, and the subsequent delete / move would be directed at more files than
+    /// intended (the PR#1648 review P2). The same reason that the restoration of the cursor (#1049)
+    /// takes the real path as the first candidate.
     ///
-    /// 名前へのフォールバックは**置かない**。カーソルはリネーム追従のために名前で引き直すが、
-    /// マークで同じことをすると上の広がりが戻る。リネームされた項目のマークは落ちる（狭い側）。
+    /// **No fallback to the name is provided.** The cursor is looked up again by name in order to
+    /// follow a rename, but doing the same with marks would bring back the spreading above. The
+    /// mark of a renamed item is dropped (the narrow side).
     ///
-    /// 集めるのは**モデルが今チェックとして持っている行だけ**。即時フィルター（#642）で隠れて
-    /// いるチェックはビュー側のバックアップにあり、ここからは見えない。
+    /// What is collected is **only the rows the model currently holds as checked**. Checks hidden
+    /// by the instant filter (#642) are in the view side's backup and cannot be seen from here.
     pub fn checked_paths(sel: &SelectionManager, model: &dyn ItemModel) -> Vec<std::path::PathBuf> {
         sel.checked_indices()
             .into_iter()
@@ -757,12 +827,13 @@ impl ItemListController {
             .collect()
     }
 
-    /// `paths` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
-    /// **落とす**（加算ではなく置き換え）。`..` は常にチェックしない。
+    /// Leaves only the rows in `paths` checked (#1407). The checks of rows not in it are
+    /// **dropped** (a replacement, not an addition). `..` is never checked.
     ///
-    /// 加算にしないのは、これが「再列挙の前の状態へ戻す」ための入口だから。加算だと、呼ぶ前に
-    /// 何かがチェックされていた場合に持ち越したはずの集合より広くなる——マークはファイル操作の
-    /// 対象なので、広い側へ倒してはいけない。
+    /// It is not additive because this is the entry point for "returning to the state before the
+    /// re-enumeration". If additive, then when something was checked before the call, the set would
+    /// become wider than the one that should have been carried over — marks are the target of file
+    /// operations, so it must not fall to the wide side.
     pub fn on_set_checks_by_path(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -777,16 +848,19 @@ impl ItemListController {
         }
     }
 
-    /// チェック中の行の**名前**（表示順, #1459 M3）。逆ペインへのマーク転写で、名前を照合キーに
-    /// 使うための採取口。
+    /// The **names** of the checked rows (display order, #1459 M3). The collection point for using
+    /// names as the collation key when copying marks over to the opposite pane.
     ///
-    /// [`checked_paths`](Self::checked_paths) がパスを使うのは同一フォルダーの再列挙をまたぐ
-    /// ためだが、ここは**逆ペインへ**渡すのでパスは意味を持たない（別ペインのパスは指す実体が
-    /// 違い、クラウド（Google Drive / Box）ではパスが ID なので照合キーにできない）。名前で
-    /// 引き、名前の同一性は呼び出し側が両ペインの FS から決めて渡す（#970 の規約）。
+    /// [`checked_paths`](Self::checked_paths) uses paths in order to carry across a re-enumeration
+    /// of the same folder, but here the result is handed **to the opposite pane**, so a path has no
+    /// meaning (a path in the other pane points at a different real entity, and in the cloud
+    /// (Google Drive / Box) the path is an ID and cannot serve as a collation key). It looks up by
+    /// name, and the identity of names is decided by the caller from the FS of both panes and
+    /// passed in (the convention of #970).
     ///
-    /// 集めるのは**モデルが今チェックとして持っている行だけ**。即時フィルターで隠れているチェック
-    /// はビュー側のバックアップにあり、ここからは見えない。`..` は含まない。
+    /// What is collected is **only the rows the model currently holds as checked**. Checks hidden
+    /// by the instant filter are in the view side's backup and cannot be seen from here. `..` is
+    /// not included.
     pub fn checked_names(sel: &SelectionManager, model: &dyn ItemModel) -> Vec<String> {
         sel.checked_indices()
             .into_iter()
@@ -794,12 +868,13 @@ impl ItemListController {
             .collect()
     }
 
-    /// `keys` に名前キーが載っている**表示中**の行を加算でチェックする（#1459 M3、逆ペインへの
-    /// マーク転写）。既存のチェックは保持する（他のマーク系コマンドと同じ意味論）。`..` は常に
-    /// チェックしない。
+    /// Additively checks the **displayed** rows whose name key is in `keys` (#1459 M3, copying
+    /// marks over to the opposite pane). The existing checks are kept (the same semantics as the
+    /// other mark-type commands). `..` is never checked.
     ///
-    /// `keys` は呼び出し側が [`NameEquivalence::name_key`] 済みのものを渡すこと（判定側で独自に
-    /// 大文字小文字を畳まない、#970 の規約）。戻り値は該当した行数（既にチェック済みの行を含む）。
+    /// The caller must pass `keys` already processed by [`NameEquivalence::name_key`] (the deciding
+    /// side does not fold case on its own, the convention of #970). The return value is the number
+    /// of matching rows (including rows already checked).
     pub fn on_mark_by_names(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -822,14 +897,15 @@ impl ItemListController {
         matched
     }
 
-    /// `indices` に載っている**表示順インデックス**の行を加算でチェックする（#2293、検索中の
-    /// 全マーク）。既存のチェックは保持する（他のマーク系コマンドと同じ意味論）。`..` は常に
-    /// チェックしない。範囲外の index は無視する。
+    /// Additively checks the rows whose **display-order index** is in `indices` (#2293, mark-all
+    /// during a search). The existing checks are kept (the same semantics as the other mark-type
+    /// commands). `..` is never checked. Out-of-range indices are ignored.
     ///
-    /// [`on_mark_by_names`](Self::on_mark_by_names) と違い名前でなく index で判定するのは、
-    /// `search://` のように複数フォルダーを平坦化するビューでは同名の非該当行まで名前照合で
-    /// 拾ってしまうため——呼び出し側が行単位の該当判定を済ませた index 集合をそのまま渡す。
-    /// 戻り値は該当した（保護行を除いた）行数。
+    /// Unlike [`on_mark_by_names`](Self::on_mark_by_names), it decides by index rather than by name
+    /// because, in a view that flattens multiple folders like `search://`, name matching would also
+    /// pick up non-matching rows of the same name — the caller passes the set of indices for which
+    /// the per-row match decision is already done, as it is. The return value is the number of rows
+    /// that matched (excluding protected rows).
     pub fn on_mark_indices(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -848,15 +924,17 @@ impl ItemListController {
     }
 }
 
-/// 同種マーク（#1459 M2、[`ItemListController::on_mark_similar`]）のベース名比較用に、
-/// ファイル名から最後の `.` より前を取り出す。
+/// For the base-name comparison of the same-kind mark (#1459 M2,
+/// [`ItemListController::on_mark_similar`]), takes out of a file name the part before the last
+/// `.`.
 ///
-/// `Path::file_stem` は使わない——**表示名の中の `/` `\` を区切りとして読んでしまう**ため
-/// （`file_stem` は `Path` の最終コンポーネントを取り出してから拡張子を外す仕様で、名前に
-/// パス区切りと同じ文字が入っていると途中から千切れる）。ここは文字列としてだけ扱い、最後の
-/// `.` を境に前後を分ける。先頭の `.` だけの名前（`.gitignore`）は `rsplit_once` が
-/// `("", "gitignore")` を返すが、空の stem を採らず名前全体を使う（従来の `file_stem` の
-/// 挙動と同じ）。
+/// `Path::file_stem` is not used — because it **reads a `/` or `\` inside the display name as a
+/// separator** (`file_stem` is specified to take out the last component of the `Path` and then
+/// strip the extension, so if the name contains the same characters as a path separator, it gets
+/// torn off partway). Here it is handled purely as a string, splitting before and after the last
+/// `.`. For a name that has only a leading `.` (`.gitignore`), `rsplit_once` returns
+/// `("", "gitignore")`, but the empty stem is not taken and the whole name is used (the same as
+/// the behavior of the previous `file_stem`).
 fn base_name(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
@@ -864,14 +942,17 @@ fn base_name(name: &str) -> &str {
     }
 }
 
-/// `spec` に該当する行（`..` を除く）の表示順インデックス（#860 / #1487 / #1459）。
+/// The display-order indices of the rows that match `spec` (excluding `..`) (#860 / #1487 /
+/// #1459).
 ///
-/// 照合対象は**表示中の行だけ**（即時フィルターで隠れている行は該当しない）。見えていない行が
-/// マークされると、その後のファイル操作の対象が画面から読み取れなくなるため。
+/// The matching target is **only the displayed rows** (rows hidden by the instant filter do not
+/// match). If a row that is not visible were marked, the target of the subsequent file operation
+/// could no longer be read off the screen.
 ///
-/// 照合器（[`MarkPatternSpec::matcher`]）は走査の前に 1 回だけ組む——項目ごとに組むと
-/// `ItemCondition` 側の小文字化・日付のタイムゾーン解決が項目数ぶん繰り返される。サイズ・
-/// 日付・属性の条件は実体（`FileItem`）を要求するため、[`ItemModel::item_at`] から引く。
+/// The matcher ([`MarkPatternSpec::matcher`]) is built only once before the scan — if built per
+/// item, the lowercasing and the date time-zone resolution on the `ItemCondition` side would be
+/// repeated as many times as there are items. The conditions on size, date and attributes require
+/// the entity (`FileItem`), so it is looked up from [`ItemModel::item_at`].
 fn matched_indices(
     sel: &SelectionManager,
     model: &dyn ItemModel,
@@ -893,7 +974,7 @@ mod tests {
     use super::*;
     use crate::application::item_model::{ItemRoles, SortRole};
 
-    /// `..`＋通常行 n 件を表す最小モデル。表示順 0 が `..`。
+    /// A minimal model representing `..` plus n ordinary rows. Display order 0 is `..`.
     struct TestModel {
         count: usize,
     }
@@ -933,8 +1014,9 @@ mod tests {
             false
         }
         fn set_expanded(&mut self, _index: usize, _expanded: bool) {}
-        // `stable_id` は既定（恒等）のまま。範囲マーク（#1346 M1）のテストが起点を解決できる
-        // よう、既定で `None` を返す `visible_index_of` だけ恒等に合わせて上書きする。
+        // `stable_id` stays the default (identity). So that the tests of the range mark (#1346 M1)
+        // can resolve the anchor, only `visible_index_of`, which returns `None` by default, is
+        // overridden to match the identity.
         fn visible_index_of(&self, id: usize) -> Option<usize> {
             (id < self.count).then_some(id)
         }
@@ -946,22 +1028,25 @@ mod tests {
         (sel, TestModel { count })
     }
 
-    /// `..` を先頭に、任意の名前と種別を並べたモデル（パターン一括マーク #860 / #1487 / #1459 の
-    /// 照合用）。サイズ条件（#1459）の照合には実体 `FileItem` が要るため、行は文字列と種別では
-    /// なく `FileItem` そのものを持つ（[`item_at`](ItemModel::item_at) を実装する）。
+    /// A model with `..` first, followed by arbitrary names and kinds (for matching the pattern
+    /// bulk mark #860 / #1487 / #1459). Matching the size condition (#1459) needs the entity
+    /// `FileItem`, so a row holds the `FileItem` itself rather than a string and a kind (implements
+    /// [`item_at`](ItemModel::item_at)).
     struct NamedModel {
         rows: Vec<crate::domain::file_system::FileItem>,
-        /// 行ごとのメタデータ（#2578）。既定は全行未走査。`..` は先頭の `Scanned(None)`。
+        /// The metadata per row (#2578). By default all rows are unscanned. `..` is the leading
+        /// `Scanned(None)`.
         metas: Vec<crate::application::item_model::MetadataKey>,
     }
 
     impl NamedModel {
-        /// 表示順 0 に `..` を足したモデルを作る。名前だけを与えた行はすべてファイル扱い。
+        /// Builds a model with `..` added at display order 0. Rows given only a name are all
+        /// treated as files.
         fn new(names: &[&str]) -> Self {
             Self::with_kinds(&names.iter().map(|n| (*n, false)).collect::<Vec<_>>())
         }
 
-        /// 種別（`is_dir`）まで指定して作る（#1487 の `-D` / `-F`）。
+        /// Builds it specifying even the kind (`is_dir`) (`-D` / `-F` of #1487).
         fn with_kinds(rows: &[(&str, bool)]) -> Self {
             let mut all = vec![Self::item("..", true, 0)];
             all.extend(rows.iter().map(|(n, d)| Self::item(n, *d, 0)));
@@ -983,7 +1068,8 @@ mod tests {
             Self { rows, metas }
         }
 
-        /// 走査済みの幅（`None` は未走査）まで指定して作る（#2578 の `width:` 条件）。全行ファイル扱い。
+        /// Builds it specifying even the scanned width (`None` is unscanned) (the `width:`
+        /// condition of #2578). All rows are treated as files.
         fn with_widths(rows: &[(&str, Option<u32>)]) -> Self {
             use crate::application::item_model::MetadataKey;
             use crate::domain::item_metadata::{ItemMetadata, MetadataSortValues};
@@ -1001,7 +1087,8 @@ mod tests {
             model
         }
 
-        /// サイズまで指定して作る（#1459 の `size:` 条件）。全行ファイル扱い。
+        /// Builds it specifying even the size (the `size:` condition of #1459). All rows are
+        /// treated as files.
         fn with_sizes(rows: &[(&str, u64)]) -> Self {
             let mut all = vec![Self::item("..", true, 0)];
             all.extend(rows.iter().map(|(n, size)| Self::item(n, false, *size)));
@@ -1059,12 +1146,12 @@ mod tests {
         with_model(NamedModel::new(names))
     }
 
-    /// 種別まで指定した一覧で始める（#1487）。
+    /// Starts with a list that specifies even the kind (#1487).
     fn setup_kinds(rows: &[(&str, bool)]) -> (SelectionManager, NamedModel) {
         with_model(NamedModel::with_kinds(rows))
     }
 
-    /// サイズまで指定した一覧で始める（#1459）。
+    /// Starts with a list that specifies even the size (#1459).
     fn setup_sizes(rows: &[(&str, u64)]) -> (SelectionManager, NamedModel) {
         with_model(NamedModel::with_sizes(rows))
     }
@@ -1076,7 +1163,7 @@ mod tests {
     }
 
     fn matcher(pattern: &str) -> MarkPatternSpec {
-        MarkPatternSpec::parse(pattern).expect("空でないパターン")
+        MarkPatternSpec::parse(pattern).expect("a non-empty pattern")
     }
 
     #[test]
@@ -1084,10 +1171,10 @@ mod tests {
         let (mut sel, m) = setup(10);
         ItemListController::on_row_click(&mut sel, &m, 2, false, false);
         assert_eq!(sel.selected_indices(), vec![2]);
-        // Ctrl で追加。
+        // Add with Ctrl.
         ItemListController::on_row_click(&mut sel, &m, 5, true, false);
         assert_eq!(sel.selected_indices(), vec![2, 5]);
-        // Shift で 5..=7（アンカーは直前の 5）。
+        // 5..=7 with Shift (the anchor is the preceding 5).
         ItemListController::on_row_click(&mut sel, &m, 7, false, true);
         assert_eq!(sel.selected_indices(), vec![5, 6, 7]);
     }
@@ -1096,7 +1183,7 @@ mod tests {
     fn single_click_does_not_touch_checks() {
         let (mut sel, m) = setup(10);
         sel.set_checked(3, true);
-        // 修飾なし単独クリックはチェックに連動しない（既存チェックも保持）。
+        // An unmodified single click is not linked to checks (existing checks are kept too).
         ItemListController::on_row_click(&mut sel, &m, 5, false, false);
         assert_eq!(sel.selected_indices(), vec![5]);
         assert_eq!(sel.checked_indices(), vec![3]);
@@ -1105,14 +1192,14 @@ mod tests {
     #[test]
     fn ctrl_click_syncs_check_with_selection() {
         let (mut sel, m) = setup(10);
-        // Ctrl クリックで選択 On → チェックも On。
+        // A Ctrl click turns the selection On → the check is On too.
         ItemListController::on_row_click(&mut sel, &m, 2, true, false);
         assert_eq!(sel.selected_indices(), vec![2]);
         assert_eq!(sel.checked_indices(), vec![2]);
-        // さらに別行を Ctrl クリックで追加。
+        // Add another row with a further Ctrl click.
         ItemListController::on_row_click(&mut sel, &m, 5, true, false);
         assert_eq!(sel.checked_indices(), vec![2, 5]);
-        // 同じ行を再度 Ctrl クリックで選択 Off → チェックも Off。
+        // Ctrl-clicking the same row again turns the selection Off → the check is Off too.
         ItemListController::on_row_click(&mut sel, &m, 2, true, false);
         assert_eq!(sel.selected_indices(), vec![5]);
         assert_eq!(sel.checked_indices(), vec![5]);
@@ -1121,11 +1208,11 @@ mod tests {
     #[test]
     fn ctrl_click_also_checks_previously_highlighted() {
         let (mut sel, m) = setup(10);
-        // 単独クリックはハイライトのみ（チェックしない）。
+        // A single click only highlights (does not check).
         ItemListController::on_row_click(&mut sel, &m, 2, false, false);
         assert_eq!(sel.selected_indices(), vec![2]);
         assert!(!sel.has_any_checked());
-        // Ctrl+クリックで追加選択すると、直前のハイライト(2)も一緒にチェックされる。
+        // Adding to the selection with a Ctrl+click also checks the preceding highlight (2).
         ItemListController::on_row_click(&mut sel, &m, 5, true, false);
         assert_eq!(sel.selected_indices(), vec![2, 5]);
         assert_eq!(sel.checked_indices(), vec![2, 5]);
@@ -1154,7 +1241,7 @@ mod tests {
         assert_eq!(sel_a.selected_indices(), sel_b.selected_indices());
         assert_eq!(sel_a.checked_indices(), sel_b.checked_indices());
 
-        // `..`（index 0）は範囲に含めてもチェックされない。
+        // `..` (index 0) is not checked even if included in the range.
         let (mut sel_dot, m2) = setup(10);
         ItemListController::on_accessible_select(
             &mut sel_dot,
@@ -1225,13 +1312,14 @@ mod tests {
         assert_eq!(sel.checked_indices(), expected);
     }
 
-    /// 区間の外で単独ハイライトだった行も、範囲を加えた時点でチェックされる（`Add` と同じ
-    /// 加算規約）。区間にだけ付けると、行 2 は反転表示のまま操作対象から黙って漏れる。
+    /// A row that was the single highlight outside the section is also checked at the moment the
+    /// range is added (the same additive rule as `Add`). If checks were applied only to the
+    /// section, row 2 would silently drop out of the operation target while still shown inverted.
     #[test]
     fn accessible_extend_add_checks_highlight_outside_the_range() {
         let (mut sel, m) = setup(15);
         ItemListController::on_accessible_select(&mut sel, &m, 2, AccessibleSelect::Take, true);
-        // フォーカスだけを動かす（MSAA の SELFLAG_TAKEFOCUS 単独）とアンカーも 7 へ移る。
+        // Moving only the focus (MSAA's SELFLAG_TAKEFOCUS alone) also moves the anchor to 7.
         sel.set_focus(7);
         ItemListController::on_accessible_select(
             &mut sel,
@@ -1244,7 +1332,7 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2, 7, 8, 9]);
     }
 
-    /// 範囲を加えても `..`（表示順 0）はチェックしない。
+    /// Even when a range is added, `..` (display order 0) is not checked.
     #[test]
     fn accessible_extend_add_skips_parent_entry() {
         let (mut sel, m) = setup(10);
@@ -1317,18 +1405,20 @@ mod tests {
 
     #[test]
     fn accessible_keeps_single_allows_requests_that_end_single() {
-        // 何も選ばれていない（アンカーも無い）状態からは、どの要求も 1 件以下に収まる。
+        // From a state where nothing is selected (and there is no anchor either), any request fits
+        // within 1 item or fewer.
         let (sel, _) = setup(10);
         for req in ALL_ACCESSIBLE_SELECTS {
             assert!(accessible_select_keeps_single(&sel, 4, req), "{req:?}");
         }
-        // 自分だけが選ばれている（アンカーも自分）なら、加える・広げるも単独のまま。
+        // If only itself is selected (and the anchor is itself too), adding and extending also stay
+        // single.
         let (mut sel, _) = setup(10);
         sel.select_single(4);
         for req in ALL_ACCESSIBLE_SELECTS {
             assert!(accessible_select_keeps_single(&sel, 4, req), "{req:?}");
         }
-        // 他のノードが選ばれていても、置き換え・外す要求は受ける。
+        // Even if another node is selected, replace and remove requests are accepted.
         for req in [
             AccessibleSelect::Take,
             AccessibleSelect::Remove,
@@ -1349,8 +1439,9 @@ mod tests {
         ] {
             assert!(!accessible_select_keeps_single(&sel, 5, req), "{req:?}");
         }
-        // フォーカスだけを動かす（`SELFLAG_TAKEFOCUS` 単独）とアンカーも移り、選択(2)と離れる。
-        // 範囲はアンカー起点で読むので、アンカーへの置換範囲は単独・アンカー以外へは 2 件以上。
+        // Moving only the focus (`SELFLAG_TAKEFOCUS` alone) also moves the anchor, away from the
+        // selection (2). The range is read from the anchor, so the replacement range to the anchor
+        // is single, and to anything other than the anchor it is 2 or more items.
         sel.set_focus(5);
         assert_eq!(sel.selected_indices(), vec![2]);
         assert!(accessible_select_keeps_single(
@@ -1363,7 +1454,7 @@ mod tests {
             7,
             AccessibleSelect::Extend
         ));
-        // 選ばれている 2 が残るので、アンカー上でも加える要求は断る。
+        // The selected 2 remains, so an add request is rejected even on the anchor.
         assert!(!accessible_select_keeps_single(
             &sel,
             5,
@@ -1376,8 +1467,9 @@ mod tests {
         ));
     }
 
-    /// 述語は「実際に適用した結果が 1 件以下か」と一致する（#2238）。ツリーで到達しうる状態
-    /// （空・単独選択・選択を外した後・フォーカスだけ動かした後）と全要求・全行で突き合わせる。
+    /// The predicate agrees with "is the actually applied result at most 1 item" (#2238). Matched
+    /// against the states reachable in the tree (empty, single selection, after removing the
+    /// selection, after moving only the focus) with all requests and all rows.
     #[test]
     fn accessible_keeps_single_matches_the_applied_result() {
         const N: usize = 4;
@@ -1403,7 +1495,8 @@ mod tests {
             for req in ALL_ACCESSIBLE_SELECTS {
                 for index in 0..N {
                     let expected = accessible_select_keeps_single(start, index, req);
-                    // SelectionManager は Clone できないので、同じ手順を snapshot から戻して適用する。
+                    // SelectionManager cannot be cloned, so restore from the snapshot and apply the
+                    // same steps.
                     let mut sel = SelectionManager::new();
                     sel.set_count(N);
                     sel.restore(&start.snapshot());
@@ -1411,7 +1504,7 @@ mod tests {
                     assert_eq!(
                         expected,
                         sel.selected_count() <= 1,
-                        "{label} / {req:?} → {index}: 適用後 {:?}",
+                        "{label} / {req:?} → {index}: after applying {:?}",
                         sel.selected_indices()
                     );
                 }
@@ -1422,18 +1515,18 @@ mod tests {
     #[test]
     fn ctrl_click_preserves_unrelated_checks() {
         let (mut sel, m) = setup(10);
-        // チェックボックス由来などの、ハイライトと無関係な既存チェック。
+        // An existing check unrelated to the highlight, such as one that came from a checkbox.
         sel.set_checked(8, true);
         ItemListController::on_row_click(&mut sel, &m, 2, false, false);
         ItemListController::on_row_click(&mut sel, &m, 5, true, false);
-        // 既存の 8 は保持しつつ、ハイライト 2,5 を加算的にチェックする。
+        // Keeping the existing 8, additively check the highlights 2 and 5.
         assert_eq!(sel.checked_indices(), vec![2, 5, 8]);
     }
 
     #[test]
     fn ctrl_click_on_parent_dir_does_not_check() {
         let (mut sel, m) = setup(5);
-        // ".." は Ctrl クリックでハイライトはされてもチェックはされない。
+        // ".." is highlighted by a Ctrl click but not checked.
         ItemListController::on_row_click(&mut sel, &m, 0, true, false);
         assert_eq!(sel.selected_indices(), vec![0]);
         assert!(!sel.has_any_checked());
@@ -1442,20 +1535,23 @@ mod tests {
     #[test]
     fn shift_click_replaces_checks_over_range() {
         let (mut sel, m) = setup(10);
-        // 範囲外に既存チェックを置いておく。
+        // Place an existing check outside the range.
         sel.set_checked(8, true);
-        // アンカーを 3 に置いてから Shift クリックで 3..=6 を範囲選択。
+        // Put the anchor at 3, then range-select 3..=6 with a Shift click.
         ItemListController::on_row_click(&mut sel, &m, 3, false, false);
         ItemListController::on_row_click(&mut sel, &m, 6, false, true);
         assert_eq!(sel.selected_indices(), vec![3, 4, 5, 6]);
-        // チェックはハイライト範囲に置き換わり、範囲外の既存チェックは消える。
+        // The checks are replaced by the highlight range, and the existing check outside the range
+        // disappears.
         assert_eq!(sel.checked_indices(), vec![3, 4, 5, 6]);
     }
 
-    /// Shift クリックで作った範囲を Shift+↑ で縮めると、外れた行のチェックも外れる（#1423）。
+    /// When a range made by a Shift click is shrunk with Shift+↑, the checks of the rows that fall
+    /// out are also removed (#1423).
     ///
-    /// Shift クリックがチェックを範囲チェック以外の経路で付けると土台が捨てられ、続く Shift+↑ は
-    /// クリックで付けた 6 を土台として取り込む——反転表示から外れた行が操作対象に残る。
+    /// If the Shift click applied the checks through a route other than range checking, the base
+    /// would be discarded, and the following Shift+↑ would take in the 6 applied by the click as
+    /// the base — a row that fell out of the inverted display would remain in the operation target.
     #[test]
     fn shift_nav_shrinks_a_range_made_by_shift_click() {
         let (mut sel, m) = setup(10);
@@ -1470,10 +1566,10 @@ mod tests {
     #[test]
     fn shift_click_range_excludes_parent_dir() {
         let (mut sel, m) = setup(5);
-        // アンカーを 0(".." ) に置き、Shift で 0..=2 を範囲選択。
+        // Put the anchor at 0 (".."), and range-select 0..=2 with Shift.
         ItemListController::on_row_click(&mut sel, &m, 0, false, false);
         ItemListController::on_row_click(&mut sel, &m, 2, false, true);
-        // ハイライトは ".." を含むが、チェックは ".." を除外する。
+        // The highlight includes "..", but the checks exclude "..".
         assert_eq!(sel.selected_indices(), vec![0, 1, 2]);
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
@@ -1481,11 +1577,11 @@ mod tests {
     #[test]
     fn checkbox_click_skips_parent_dir() {
         let (mut sel, m) = setup(5);
-        // ".." はチェック不可・選択不可。
+        // ".." can be neither checked nor selected.
         ItemListController::on_checkbox_click(&mut sel, &m, 0);
         assert!(!sel.has_any_checked());
         assert_eq!(sel.current(), None);
-        // 通常行はチェックをトグルしつつ単独選択する。
+        // An ordinary row toggles the check and is single-selected.
         ItemListController::on_checkbox_click(&mut sel, &m, 2);
         assert_eq!(sel.checked_indices(), vec![2]);
         assert_eq!(sel.selected_indices(), vec![2]);
@@ -1494,8 +1590,8 @@ mod tests {
         assert!(!sel.has_any_checked());
     }
 
-    /// カーソル以降をマーク（#1346 M1）。既存マーク（カーソルより上）は保持し、カーソルより
-    /// 上の未マーク行は増えない。
+    /// Marks from the cursor onward (#1346 M1). Existing marks (above the cursor) are kept, and
+    /// unmarked rows above the cursor do not increase.
     #[test]
     fn mark_to_end_adds_from_cursor_keeps_existing() {
         let (mut sel, m) = setup(10);
@@ -1505,7 +1601,7 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 5, 6, 7, 8, 9]);
     }
 
-    /// カーソル以前をマーク（#1346 M1）。`..`（index 0）はマークされず 1..=cursor が付く。
+    /// Marks up to the cursor (#1346 M1). `..` (index 0) is not marked, and 1..=cursor are marked.
     #[test]
     fn mark_to_start_skips_parent_dir() {
         let (mut sel, m) = setup(10);
@@ -1514,27 +1610,28 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2, 3, 4]);
     }
 
-    /// 直前マーク位置から範囲マーク（#1346 M1）。on_space で起点を記録したあとカーソルを動かし、
-    /// 範囲マークで両端含む区間がマークされる。逆方向（カーソルが起点より上）も同様。
+    /// Range mark from the previous mark position (#1346 M1). After on_space records the anchor,
+    /// the cursor is moved, and the range mark marks the section with both ends included. The same
+    /// for the opposite direction (the cursor above the anchor).
     #[test]
     fn mark_range_from_anchor_after_space() {
         let (mut sel, m) = setup(10);
         sel.select_single(2);
-        ItemListController::on_space(&mut sel, &m); // 2 をトグル、起点=2、カーソル→3。
+        ItemListController::on_space(&mut sel, &m); // toggles 2, anchor = 2, cursor → 3.
         assert_eq!(sel.checked_indices(), vec![2]);
         sel.select_single(6);
         let applied = ItemListController::on_mark_range_from_anchor(&mut sel, &m);
         assert!(applied);
         assert_eq!(sel.checked_indices(), vec![2, 3, 4, 5, 6]);
 
-        // 逆方向: 起点(6) からカーソル(1) へ。
+        // Opposite direction: from the anchor (6) to the cursor (1).
         sel.select_single(1);
         let applied = ItemListController::on_mark_range_from_anchor(&mut sel, &m);
         assert!(applied);
         assert_eq!(sel.checked_indices(), vec![1, 2, 3, 4, 5, 6]);
     }
 
-    /// 起点が無ければ範囲マークは何もしない（`false`・チェック不変）。
+    /// Without an anchor, the range mark does nothing (`false`, checks unchanged).
     #[test]
     fn mark_range_without_anchor_is_noop() {
         let (mut sel, m) = setup(10);
@@ -1545,25 +1642,34 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![5]);
     }
 
-    /// on_checkbox_click / on_toggle_check は起点を記録するが、`..` への操作では記録しない
-    /// （#1346 M1）。
+    /// on_checkbox_click / on_toggle_check record the anchor, but do not record it for an operation
+    /// on `..` (#1346 M1).
     #[test]
     fn checkbox_click_and_toggle_check_set_anchor() {
         let (mut sel, m) = setup(10);
         assert_eq!(sel.mark_anchor(), None);
         ItemListController::on_checkbox_click(&mut sel, &m, 0);
-        assert_eq!(sel.mark_anchor(), None, "`..` では起点を記録しない");
+        assert_eq!(
+            sel.mark_anchor(),
+            None,
+            "the anchor is not recorded for `..`"
+        );
         ItemListController::on_checkbox_click(&mut sel, &m, 3);
         assert_eq!(sel.mark_anchor(), Some(3));
 
         sel.set_mark_anchor(None);
         ItemListController::on_toggle_check(&mut sel, &m, 0);
-        assert_eq!(sel.mark_anchor(), None, "`..` では起点を記録しない");
+        assert_eq!(
+            sel.mark_anchor(),
+            None,
+            "the anchor is not recorded for `..`"
+        );
         ItemListController::on_toggle_check(&mut sel, &m, 4);
         assert_eq!(sel.mark_anchor(), Some(4));
     }
 
-    /// 3 つの範囲マーク操作は、実行後に起点をカーソル行の安定 ID へ更新する（#1346 M1）。
+    /// The 3 range-mark operations update the anchor to the stable ID of the cursor row after
+    /// running (#1346 M1).
     #[test]
     fn range_commands_move_anchor_to_cursor() {
         let (mut sel, m) = setup(10);
@@ -1580,9 +1686,9 @@ mod tests {
         assert_eq!(sel.mark_anchor(), Some(6));
     }
 
-    /// 同種マーク・拡張子基準（#1459 M2）は種別も揃える。カーソル `a.txt`（ファイル）に対し、
-    /// 同じ種別・拡張子の `b.txt` はマークされ、拡張子違いの `c.log`、種別違いの
-    /// フォルダー `d.txt` はマークされない。
+    /// The same-kind mark by extension (#1459 M2) also matches the kind. For the cursor `a.txt` (a
+    /// file), `b.txt` of the same kind and extension is marked, while `c.log` with a different
+    /// extension and the folder `d.txt` of a different kind are not marked.
     #[test]
     fn mark_same_extension_same_kind_only() {
         let (mut sel, m) = setup_kinds(&[
@@ -1602,8 +1708,8 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
-    /// 同種マーク・拡張子基準は名前同一性規則に従う（#970）。`IgnoreCase` では両方、`Exact` では
-    /// カーソル自身だけがマークされる。
+    /// The same-kind mark by extension follows the name identity rule (#970). With `IgnoreCase`
+    /// both are marked, and with `Exact` only the cursor itself is marked.
     #[test]
     fn mark_same_extension_follows_name_equivalence() {
         let (mut sel, m) = setup_kinds(&[("a.txt", false), ("B.TXT", false)]);
@@ -1629,8 +1735,9 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1]);
     }
 
-    /// 拡張子なし同士も同じ扱い（#1459 M2）。カーソル `README`（拡張子なし）に対し、拡張子なしの
-    /// `LICENSE` はマークされ、拡張子ありの `x.txt` はマークされない。
+    /// Files with no extension are treated alike (#1459 M2). For the cursor `README` (no
+    /// extension), `LICENSE`, which has no extension, is marked, while `x.txt`, which has one, is
+    /// not marked.
     #[test]
     fn mark_same_extension_without_extension() {
         let (mut sel, m) = setup_kinds(&[("README", false), ("LICENSE", false), ("x.txt", false)]);
@@ -1645,8 +1752,8 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
-    /// 同種マーク・ベース名基準（#1459 M2）は種別を問わない。カーソル `a.psd` に対し、
-    /// `a.png`（ファイル）とフォルダー `a` はマークされ、`ab.png` はマークされない。
+    /// The same-kind mark by base name (#1459 M2) does not care about the kind. For the cursor
+    /// `a.psd`, `a.png` (a file) and the folder `a` are marked, while `ab.png` is not marked.
     #[test]
     fn mark_same_basename_crosses_kinds() {
         let (mut sel, m) = setup_kinds(&[
@@ -1666,10 +1773,11 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
     }
 
-    /// ベース名比較は名前を文字列としてだけ扱い、`/` `\` を区切りとして読まない
-    /// （セルフレビュー #1459: `Path::file_stem` は `Path` の最終コンポーネントを取ってから
-    /// 拡張子を外すため、名前に区切りと同じ文字が入っていると途中から千切れていた）。
-    /// `2024/b.txt` のベース名は `2024/b` で、`b.png`（ベース名 `b`）はマークされない。
+    /// The base-name comparison handles a name purely as a string and does not read `/` `\` as a
+    /// separator (self-review #1459: `Path::file_stem` takes the last component of the `Path` and
+    /// then strips the extension, so if the name contained the same characters as a separator it
+    /// got torn off partway). The base name of `2024/b.txt` is `2024/b`, and `b.png` (base name
+    /// `b`) is not marked.
     #[test]
     fn base_name_does_not_split_on_slashes() {
         let (mut sel, m) = setup_kinds(&[
@@ -1688,15 +1796,16 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2]);
         assert!(
             !sel.checked_indices().contains(&3),
-            "`b.png` はベース名 `b` で `2024/b` とは別物"
+            "`b.png` has the base name `b`, which is different from `2024/b`"
         );
     }
 
-    /// 同種マークは加算で、無関係な既存マークは残り、`..` はマークされない（#1459 M2）。
+    /// The same-kind mark is additive, unrelated existing marks remain, and `..` is not marked
+    /// (#1459 M2).
     #[test]
     fn mark_similar_is_additive_and_skips_parent() {
         let (mut sel, m) = setup_kinds(&[("a.txt", false), ("b.txt", false), ("c.log", false)]);
-        sel.set_checked(3, true); // c.log を無関係に先にマーク
+        sel.set_checked(3, true); // mark c.log first, unrelated
         sel.select_single(1); // a.txt
         let matched = ItemListController::on_mark_similar(
             &mut sel,
@@ -1706,10 +1815,11 @@ mod tests {
         );
         assert_eq!(matched, Some(2));
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
-        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+        assert!(!sel.checked_indices().contains(&0), "`..` is not marked");
     }
 
-    /// カーソルが `..`（親フォルダー）のときは何もマークせず `None`（#1459 M2）。
+    /// When the cursor is on `..` (the parent folder), nothing is marked and `None` is returned
+    /// (#1459 M2).
     #[test]
     fn mark_similar_on_parent_dir_is_none() {
         let (mut sel, m) = setup_kinds(&[("a.txt", false)]);
@@ -1742,26 +1852,26 @@ mod tests {
         let out = ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(1));
         assert_eq!(out.ensure_visible, Some(1));
-        // End → 末尾。
+        // End → the end.
         ItemListController::on_nav(&mut sel, &m, NavKey::End, false, 3, 1);
         assert_eq!(sel.current(), Some(4));
-        // Down は末尾で止まる。
+        // Down stops at the end.
         ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
         assert_eq!(sel.current(), Some(4));
-        // Home → 先頭。
+        // Home → the start.
         ItemListController::on_nav(&mut sel, &m, NavKey::Home, false, 3, 1);
         assert_eq!(sel.current(), Some(0));
-        // PageDown は page_rows ぶん進み末尾で止まる。
+        // PageDown advances by page_rows and stops at the end.
         ItemListController::on_nav(&mut sel, &m, NavKey::PageDown, false, 3, 1);
         assert_eq!(sel.current(), Some(3));
     }
 
     #[test]
     fn nav_from_no_focus_lands_on_edge() {
-        // フォーカス未確定（empty クリック後など）からの最初の方向キー。
+        // The first direction key from an undetermined focus (such as after an empty click).
         let (mut sel, m) = setup(5);
         ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
-        assert_eq!(sel.current(), Some(0)); // 1 ではなく先頭。
+        assert_eq!(sel.current(), Some(0)); // the start, not 1.
 
         sel.clear_selection();
         ItemListController::on_nav(&mut sel, &m, NavKey::Up, false, 3, 1);
@@ -1769,7 +1879,7 @@ mod tests {
 
         sel.clear_selection();
         ItemListController::on_nav(&mut sel, &m, NavKey::End, false, 3, 1);
-        assert_eq!(sel.current(), Some(4)); // End は末尾。
+        assert_eq!(sel.current(), Some(4)); // End is the end.
 
         sel.clear_selection();
         ItemListController::on_nav(&mut sel, &m, NavKey::PageDown, false, 3, 1);
@@ -1785,8 +1895,9 @@ mod tests {
         assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
     }
 
-    /// Shift+↓ で伸びたハイライトは、チェック（＝操作対象）にも連動する（#1423 M2）。
-    /// `extend_checks_over_range` の呼び出しを外すと checked が空のまま落ちる。
+    /// A highlight extended with Shift+↓ is also linked to the checks (i.e. the operation target)
+    /// (#1423 M2). If the call to `extend_checks_over_range` were removed, checked would stay empty
+    /// and this test fails.
     #[test]
     fn shift_nav_marks_the_passed_range() {
         let (mut sel, m) = setup(10);
@@ -1796,8 +1907,9 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
     }
 
-    /// 範囲の外で先に付いていたチェックは、キーボードでの範囲選択では消えない
-    /// （Shift クリックの「範囲外を消す」とは異なる。Space との併用を壊さないため）。
+    /// A check that was applied earlier outside the range does not vanish with range selection by
+    /// keyboard (unlike the Shift click's "erase outside the range"; so as not to break combined
+    /// use with Space).
     #[test]
     fn shift_nav_keeps_marks_made_before_the_range() {
         let (mut sel, m) = setup(10);
@@ -1808,8 +1920,9 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2, 3, 4, 8]);
     }
 
-    /// 範囲を縮めると、[`SelectionManager::extend_checks_over_range`] の差分適用により
-    /// 縮めた側のチェックが土台（範囲開始時点の状態）へ戻る。
+    /// When the range is shrunk, the differential application of
+    /// [`SelectionManager::extend_checks_over_range`] returns the checks on the shrunk side to the
+    /// base (the state at the start of the range).
     #[test]
     fn shift_nav_retracting_restores_the_base_state() {
         let (mut sel, m) = setup(10);
@@ -1820,7 +1933,8 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2, 3]);
     }
 
-    /// `..`（親フォルダー）はハイライト範囲には入るが、チェック連動では常に除外される。
+    /// `..` (the parent folder) enters the highlight range but is always excluded from the check
+    /// linkage.
     #[test]
     fn shift_nav_never_marks_parent_dir() {
         let (mut sel, m) = setup(10);
@@ -1831,7 +1945,8 @@ mod tests {
         assert!(!sel.checked_indices().contains(&0));
     }
 
-    /// 範囲選択の後、修飾なしの矢印キーはカーソルを動かすだけでマークには触れない。
+    /// After a range selection, an unmodified arrow key only moves the cursor and does not touch
+    /// the marks.
     #[test]
     fn plain_nav_after_a_range_keeps_the_marks() {
         let (mut sel, m) = setup(10);
@@ -1843,8 +1958,9 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
     }
 
-    /// Shift での範囲拡張の合間に付けた個別のマーク（Space 相当）は、次の Shift+↓ で
-    /// 上書きされない（キーボードの範囲選択は加算的で、Shift クリックの置換とは違う）。
+    /// An individual mark made between steps of range extension with Shift (the equivalent of
+    /// Space) is not overwritten by the next Shift+↓ (keyboard range selection is additive, unlike
+    /// the replacement of the Shift click).
     #[test]
     fn a_mark_between_shift_steps_is_not_overwritten() {
         let (mut sel, m) = setup(10);
@@ -1857,34 +1973,34 @@ mod tests {
 
     #[test]
     fn grid_nav_moves_by_columns_and_ones() {
-        // 3 列グリッド（columns=3）を模す。10 件。
+        // Imitates a 3-column grid (columns=3). 10 items.
         let (mut sel, m) = setup(10);
         sel.select_single(0);
-        // → は 1 刻み。
+        // → moves in steps of 1.
         ItemListController::on_nav(&mut sel, &m, NavKey::Right, false, 2, 3);
         assert_eq!(sel.current(), Some(1));
-        // ↓ は列数（3）刻み。1 → 4。
+        // ↓ moves in steps of the column count (3). 1 → 4.
         ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 2, 3);
         assert_eq!(sel.current(), Some(4));
-        // ← は 1 刻み。4 → 3。
+        // ← moves in steps of 1. 4 → 3.
         ItemListController::on_nav(&mut sel, &m, NavKey::Left, false, 2, 3);
         assert_eq!(sel.current(), Some(3));
-        // ↑ は列数刻み。3 → 0。
+        // ↑ moves in steps of the column count. 3 → 0.
         ItemListController::on_nav(&mut sel, &m, NavKey::Up, false, 2, 3);
         assert_eq!(sel.current(), Some(0));
-        // ← は先頭で 0 に留まる（飽和）。
+        // ← stays at 0 at the start (saturates).
         ItemListController::on_nav(&mut sel, &m, NavKey::Left, false, 2, 3);
         assert_eq!(sel.current(), Some(0));
     }
 
     #[test]
     fn grid_nav_down_clamps_to_last_on_partial_row() {
-        // 10 件・3 列 → 最終行は index 9 のみ。index 8 から ↓ は末尾 9 で止まる。
+        // 10 items, 3 columns → the last row has only index 9. ↓ from index 8 stops at the end, 9.
         let (mut sel, m) = setup(10);
         sel.select_single(8);
         ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 2, 3);
         assert_eq!(sel.current(), Some(9));
-        // PageDown は page_rows(2)*cols(3)=6 刻み。9 のまま（末尾）。
+        // PageDown moves in steps of page_rows(2)*cols(3)=6. Stays at 9 (the end).
         ItemListController::on_nav(&mut sel, &m, NavKey::PageDown, false, 2, 3);
         assert_eq!(sel.current(), Some(9));
     }
@@ -1895,7 +2011,7 @@ mod tests {
         sel.select_single(1);
         let out = ItemListController::on_space(&mut sel, &m);
         assert_eq!(sel.checked_indices(), vec![1]);
-        // フォーカスは次行へ。
+        // The focus moves to the next row.
         assert_eq!(sel.current(), Some(2));
         assert_eq!(out.ensure_visible, Some(2));
     }
@@ -1913,9 +2029,9 @@ mod tests {
     fn toggle_check_all_skips_parent_then_clears() {
         let (mut sel, m) = setup(4);
         ItemListController::on_toggle_check_all(&mut sel, &m);
-        // ".."(0) 以外。
+        // Everything except ".." (0).
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
-        // もう一度で全解除。
+        // Doing it once more clears all.
         ItemListController::on_toggle_check_all(&mut sel, &m);
         assert!(!sel.has_any_checked());
     }
@@ -1924,9 +2040,9 @@ mod tests {
     fn select_all_checks_all_but_parent_and_clears() {
         let (mut sel, m) = setup(4);
         ItemListController::on_select_all(&mut sel, &m, true);
-        // ".."(0) 以外を全チェック。
+        // Check everything except ".." (0).
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
-        // 解除は `..` 含め全件対象（保護は select 時のみ）。
+        // Clearing targets all items including `..` (protection applies only when selecting).
         ItemListController::on_select_all(&mut sel, &m, false);
         assert!(!sel.has_any_checked());
     }
@@ -1936,18 +2052,18 @@ mod tests {
         let (mut sel, m) = setup(5);
         ItemListController::on_toggle_check(&mut sel, &m, 2);
         assert_eq!(sel.checked_indices(), vec![2]);
-        // 選択（フォーカス）は伴わない。
+        // No selection (focus) accompanies it.
         assert_eq!(sel.current(), None);
         assert!(sel.selected_indices().is_empty());
-        // もう一度で外れる。
+        // Doing it once more removes it.
         ItemListController::on_toggle_check(&mut sel, &m, 2);
         assert!(!sel.has_any_checked());
-        // ".." は反転しない。
+        // ".." is not inverted.
         ItemListController::on_toggle_check(&mut sel, &m, 0);
         assert!(!sel.has_any_checked());
     }
 
-    // ─── パターン一括マーク（#860） ───────────────────────────────────────────
+    // ─── Pattern bulk mark (#860) ───────────────────────────────────────────
 
     #[test]
     fn mark_by_pattern_adds_to_the_existing_marks() {
@@ -1955,7 +2071,8 @@ mod tests {
         let (mut sel, m) = setup_named(&["a.txt", "b.txt", "c.bak"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
         assert_eq!(sel.checked_indices(), vec![1, 2]);
-        // 続けて別のパターンを確定しても既存のマークは残る（付与は加算的）。
+        // Even if another pattern is confirmed next, the existing marks remain (the grant is
+        // additive).
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.bak"));
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
     }
@@ -1964,14 +2081,15 @@ mod tests {
     fn mark_by_pattern_is_idempotent_and_never_unmarks() {
         let (mut sel, m) = setup_named(&["a.txt", "b.txt"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
-        // 同じパターンを 2 度確定しても解除にはならない（解除は End のトグルの役目）。
+        // Confirming the same pattern twice does not unmark (unmarking is the job of the End
+        // toggle).
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
     #[test]
     fn mark_by_pattern_never_marks_the_parent_dir() {
-        // `*` は `..` にも一致するが、親フォルダーはマーク対象外。
+        // `*` also matches `..`, but the parent folder is not a mark target.
         let (mut sel, m) = setup_named(&["a.txt"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*"));
         assert_eq!(sel.checked_indices(), vec![1]);
@@ -1979,7 +2097,8 @@ mod tests {
 
     #[test]
     fn mark_by_pattern_uses_the_shared_matcher_rules() {
-        // 大小無視・マスクの全体一致・`;` の OR は NameMatcher（フィルターと共通）に従う。
+        // Case insensitivity, whole-match of the mask, and the OR of `;` follow NameMatcher (shared
+        // with the filter).
         let (mut sel, m) = setup_named(&["Photo.JPG", "notes.txt", "shot.png"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.jpg;*.PNG"));
         assert_eq!(sel.checked_indices(), vec![1, 3]);
@@ -1989,17 +2108,18 @@ mod tests {
     fn toggle_unmarks_when_every_match_is_already_marked() {
         let (mut sel, m) = setup_named(&["a.txt", "b.txt", "c.bak"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
-        // 該当が全てマーク済み → 解除（1 回目で付けたものを取り消す）。
+        // All the matches are already marked → clear (undoes what the first round applied).
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
         assert!(!sel.has_any_checked());
-        // もう一度で付き直す。
+        // Doing it once more applies them again.
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
     #[test]
     fn toggle_fills_in_when_matches_are_partially_marked() {
-        // 混在時は「不足分を埋める」側へ倒す（全チェックトグルの Home とは判定が逆）。
+        // When mixed, it falls to the side that "fills in the shortfall" (the decision is the
+        // opposite of Home, the check-all toggle).
         let (mut sel, m) = setup_named(&["a.txt", "b.txt"]);
         sel.set_checked(1, true);
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
@@ -2009,10 +2129,10 @@ mod tests {
     #[test]
     fn toggle_keeps_marks_outside_the_pattern() {
         let (mut sel, m) = setup_named(&["a.txt", "c.bak"]);
-        sel.set_checked(2, true); // c.bak を手でマーク
+        sel.set_checked(2, true); // mark c.bak by hand
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("*.txt"));
-        // *.txt だけが外れ、無関係な c.bak は残る。
+        // Only *.txt comes off, and the unrelated c.bak remains.
         assert_eq!(sel.checked_indices(), vec![2]);
     }
 
@@ -2024,7 +2144,7 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1]);
     }
 
-    // ─── スイッチ（#1487） ─────────────────────────────────────────────────
+    // ─── Switches (#1487) ─────────────────────────────────────────────────
 
     #[test]
     fn the_kind_switch_limits_which_rows_are_touched() {
@@ -2045,15 +2165,15 @@ mod tests {
         ItemListController::on_select_all(&mut sel, &m, true);
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-U *.txt"));
-        // 該当分だけが外れ、無関係な c.bak は残る。
+        // Only the matches come off, and the unrelated c.bak remains.
         assert_eq!(sel.checked_indices(), vec![3]);
     }
 
     #[test]
     fn the_invert_switch_flips_each_matching_row_on_its_own() {
-        // 半分マーク済みの状態に当てると、付いていた分と付いていなかった分が入れ替わる。
-        // 集合トグル（`on_toggle_mark_by_pattern`）はここで「不足分を埋める」側へ倒すので、
-        // この 2 つは同じ入力に対して別の結果になる。
+        // Applied to a half-marked state, the part that was marked and the part that was not swap
+        // places. The set toggle (`on_toggle_mark_by_pattern`) falls to the side that "fills in the
+        // shortfall" here, so these two give different results for the same input.
         let (mut sel, m) = setup_named(&["a.txt", "b.txt", "c.bak"]);
         sel.set_checked(1, true);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-! *.txt"));
@@ -2067,21 +2187,24 @@ mod tests {
 
     #[test]
     fn no_switch_can_reach_the_parent_dir() {
-        // `..` はフォルダーなので `-D` の対象に見えるが、チェック対象からは常に外れる。
+        // `..` is a folder, so it looks like a target of `-D`, but it is always excluded from the
+        // check targets.
         let (mut sel, m) = setup_kinds(&[("docs", true)]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-D *"));
         assert_eq!(sel.checked_indices(), vec![1]);
-        // 反転でも解除でも同じ（`..` は一度もマークされないので外しようもない）。
+        // The same for inversion and for clearing (`..` is never marked, so there is nothing to
+        // remove).
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("-! *"));
         assert!(!sel.has_any_checked());
     }
 
-    // ─── 条件トークン（#1459） ────────────────────────────────────────────
+    // ─── Condition tokens (#1459) ────────────────────────────────────────────
 
-    /// メタデータ条件のマークは、モデルが返す走査済みの値で評価する（未走査の行は不一致）。
+    /// A mark by a metadata condition is evaluated with the scanned values the model returns
+    /// (unscanned rows do not match).
     ///
-    /// 落ちる条件: `matched_indices` が `metadata_at` を照合器へ渡さない（全行不一致）／未走査を
-    /// 通す／`..` や条件を満たさない行まで付く。
+    /// Fails when: `matched_indices` does not pass `metadata_at` to the matcher (no row matches) /
+    /// lets unscanned rows through / marks even `..` or rows that do not satisfy the condition.
     #[test]
     fn mark_by_metadata_uses_scanned_values() {
         let m = NamedModel::with_widths(&[
@@ -2099,13 +2222,14 @@ mod tests {
         // 0: ".." / 1: small.txt(100B) / 2: big.txt(5000B)
         let (mut sel, m) = setup_sizes(&[("small.txt", 100), ("big.txt", 5000)]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("size:>1KB"));
-        // 該当行だけがマークされ、`..` はマークしない。
+        // Only the matching rows are marked, and `..` is not marked.
         assert_eq!(sel.checked_indices(), vec![2]);
     }
 
     #[test]
     fn a_regex_pattern_marks_by_the_untouched_name() {
-        // 小文字化済みの名前で照合していたら `(?-i)` の区別が作れない（#1487）。
+        // If matching were done on the already-lowercased name, the distinction of `(?-i)` could
+        // not be made (#1487).
         let (mut sel, m) = setup_named(&["IMG_0001.jpg", "img_0002.jpg", "notes.txt"]);
         ItemListController::on_mark_by_pattern(&mut sel, &m, &matcher("m/(?-i)^IMG_/"));
         assert_eq!(sel.checked_indices(), vec![1]);
@@ -2113,13 +2237,19 @@ mod tests {
 
     #[test]
     fn the_last_pattern_toggle_ignores_the_action_switch_but_keeps_the_target() {
-        // 動作（付与 / 解除 / 反転）はコマンドの側が決めるが、対象の絞り込みは引き継ぐ。
+        // The action (grant / clear / invert) is decided by the command side, but the narrowing of
+        // the target is carried over.
         let rows = &[("docs", true), ("a.txt", false)];
         let (mut sel, m) = setup_kinds(rows);
-        // `-U` を含む入力でも、トグルは「該当が全部マーク済みでなければ付与」で動く。
+        // Even with input that contains `-U`, the toggle works as "grant unless all the matches are
+        // already marked".
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("-D -U *"));
-        assert_eq!(sel.checked_indices(), vec![1], "`-D` の絞り込みは効く");
-        // 該当が全部マーク済みになったので、次は解除。
+        assert_eq!(
+            sel.checked_indices(),
+            vec![1],
+            "the narrowing by `-D` takes effect"
+        );
+        // All the matches are now marked, so next it clears.
         ItemListController::on_toggle_mark_by_pattern(&mut sel, &m, &matcher("-D -U *"));
         assert!(!sel.has_any_checked());
     }
@@ -2130,17 +2260,18 @@ mod tests {
         sel.set_checked(2, true);
         ItemListController::on_invert_checks(&mut sel, &m);
         assert_eq!(sel.checked_indices(), vec![1, 3]);
-        // 2 度で元に戻る。`..` は一度もマークされない。
+        // Twice returns to the original. `..` is never marked.
         ItemListController::on_invert_checks(&mut sel, &m);
         assert_eq!(sel.checked_indices(), vec![2]);
     }
 
-    // ---- フォルダー比較マーク（#861）----
+    // ---- Folder compare mark (#861) ----
     //
-    // 比較の判定そのものは application 層（[`FolderIndex`]）の単体テストが担う。ここでは
-    // 「判定結果をチェック集合へどう反映するか」＝ `..` の保護・加算的な付与・非該当行の
-    // 据え置きだけを固定する。判定に本物の `FileItem` が要るため、モデルは名前だけのスタブ
-    // ではなく実物の `FileItemModel` を使う。
+    // The comparison decision itself is covered by the unit tests of the application layer
+    // ([`FolderIndex`]). Here only "how the decision result is reflected into the check set" is
+    // pinned down, i.e. the protection of `..`, the additive grant, and leaving non-matching rows
+    // as they are. The decision needs a real `FileItem`, so the model uses the real
+    // `FileItemModel` rather than a stub with names only.
 
     use crate::application::item_model::FileItemModel;
     use crate::domain::file_system::{FileItem, FileType};
@@ -2158,7 +2289,8 @@ mod tests {
         )
     }
 
-    /// 表示順 0 に `..` を置いた実モデルと、その件数に合わせた選択状態。
+    /// A real model with `..` placed at display order 0, and a selection state matched to its
+    /// count.
     fn setup_compare(items: &[FileItem]) -> (SelectionManager, FileItemModel) {
         let mut all = vec![FileItem::new(
             "..".to_string(),
@@ -2185,41 +2317,42 @@ mod tests {
         index
     }
 
-    /// 既定条件（欠落＋新しい）。
+    /// The default criteria (missing + newer).
     fn default_criteria() -> CompareCriteria {
         CompareCriteria::default()
     }
 
-    /// 範囲マークの起点（安定 ID）は並べ替えを挟んでも同じ項目を指し続け（#1346 M1）、
-    /// `on_mark_range_from_anchor` はその項目からカーソルまでを正しくマークする。
+    /// The anchor of the range mark (a stable ID) keeps pointing at the same item across a sort
+    /// (#1346 M1), and `on_mark_range_from_anchor` correctly marks from that item to the cursor.
     #[test]
     fn mark_anchor_follows_sort_by_stable_id() {
-        // 名前順の初期配置: .. , a.txt(50,100), b.txt(10,300), c.txt(30,200)
+        // Initial arrangement in name order: .. , a.txt(50,100), b.txt(10,300), c.txt(30,200)
         let (mut sel, mut m) = setup_compare(&[
             cmp_file("a.txt", 50, 100),
             cmp_file("b.txt", 10, 300),
             cmp_file("c.txt", 30, 200),
         ]);
-        // 起点を b.txt（表示 index 2）に記録する。
+        // Record the anchor at b.txt (display index 2).
         sel.select_single(2);
         sel.set_mark_anchor(m.stable_id(2));
-        let anchor_id = sel.mark_anchor().expect("起点を記録済み");
+        let anchor_id = sel.mark_anchor().expect("the anchor is already recorded");
 
-        // サイズ順に並べ替え: b(10) < c(30) < a(50) → 新しい並びは .., b, c, a。
+        // Sort by size: b(10) < c(30) < a(50) → the new order is .., b, c, a.
         m.set_sort_role(SortRole::Size);
         let b_index = m
             .visible_index_of(anchor_id)
-            .expect("並べ替え後も解決できる");
+            .expect("it can be resolved even after sorting");
         assert_eq!(
             m.data(b_index).unwrap().name,
             "b.txt",
-            "起点は同じ項目を指す"
+            "the anchor points at the same item"
         );
 
-        // カーソルを並べ替え後の a.txt の位置へ置き、起点(b)〜カーソル(a) を範囲マークする。
+        // Put the cursor at the position of a.txt after sorting, and range-mark from the anchor (b)
+        // to the cursor (a).
         let a_index = (0..m.count())
             .find(|&i| m.data(i).unwrap().name == "a.txt")
-            .expect("a.txt を探す");
+            .expect("look for a.txt");
         sel.select_single(a_index);
         assert!(ItemListController::on_mark_range_from_anchor(&mut sel, &m));
 
@@ -2228,9 +2361,10 @@ mod tests {
         assert_eq!(sel.mark_anchor(), m.stable_id(a_index));
     }
 
-    /// 起点の項目が即時フィルターで隠れていれば範囲マークは起点なし扱い（#1346）。
-    /// `false` を返し、マークは 1 つも増えない——隠れた起点を最寄りの行へ読み替えると、
-    /// 利用者に見えていない位置から範囲が伸びる。
+    /// If the anchor's item is hidden by the instant filter, the range mark is treated as having no
+    /// anchor (#1346). It returns `false` and no mark is added — if a hidden anchor were
+    /// reinterpreted as the nearest row, the range would extend from a position the user cannot
+    /// see.
     #[test]
     fn mark_range_with_filtered_out_anchor_is_noop() {
         let (mut sel, mut m) = setup_compare(&[
@@ -2238,7 +2372,7 @@ mod tests {
             cmp_file("banana.txt", 1, 1),
             cmp_file("cherry.txt", 1, 1),
         ]);
-        // 起点を banana.txt に記録する。
+        // Record the anchor at banana.txt.
         let banana = (0..m.count())
             .find(|&i| m.data(i).unwrap().name == "banana.txt")
             .unwrap();
@@ -2248,7 +2382,7 @@ mod tests {
         sel.set_count(m.count());
         let apple = (0..m.count())
             .find(|&i| m.data(i).unwrap().name == "apple.txt")
-            .expect("apple.txt は表示中");
+            .expect("apple.txt is displayed");
         sel.select_single(apple);
 
         assert!(!ItemListController::on_mark_range_from_anchor(&mut sel, &m));
@@ -2257,7 +2391,8 @@ mod tests {
 
     #[test]
     fn compare_marks_missing_and_newer_items() {
-        // 1: only.txt（逆側に無い）/ 2: new.txt（逆側より新しい）/ 3: same.txt（同一）
+        // 1: only.txt (not on the opposite side) / 2: new.txt (newer than the opposite side) / 3:
+        // same.txt (identical)
         let (mut sel, m) = setup_compare(&[
             cmp_file("only.txt", 10, 100),
             cmp_file("new.txt", 10, 300),
@@ -2270,7 +2405,8 @@ mod tests {
 
     #[test]
     fn compare_never_marks_the_parent_dir() {
-        // `..` は逆ペインに同名が無い＝欠落だが、マーク対象にしてはならない。
+        // `..` has no same-named entry in the opposite pane, i.e. it is missing, but it must not be
+        // a mark target.
         let (mut sel, m) = setup_compare(&[cmp_file("a.txt", 10, 100)]);
         let other = folder_index(&[cmp_file("a.txt", 10, 100)]);
         ItemListController::on_mark_by_compare(&mut sel, &m, &other, default_criteria());
@@ -2279,25 +2415,26 @@ mod tests {
 
     #[test]
     fn compare_adds_to_existing_marks_and_keeps_non_matching_ones() {
-        // 1: same.txt（同一・手でマーク済み）/ 2: only.txt（欠落）
+        // 1: same.txt (identical, already marked by hand) / 2: only.txt (missing)
         let (mut sel, m) =
             setup_compare(&[cmp_file("same.txt", 10, 100), cmp_file("only.txt", 10, 100)]);
         sel.set_checked(1, true);
         let other = folder_index(&[cmp_file("same.txt", 10, 100)]);
         ItemListController::on_mark_by_compare(&mut sel, &m, &other, default_criteria());
-        // 非該当の手動マークは外さず、該当分を足すだけ（付与は加算的）。
+        // Manual marks on non-matches are not removed; the matches are merely added (the grant is
+        // additive).
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
     #[test]
     fn compare_honors_the_selected_criteria() {
-        // 1: only.txt（欠落）/ 2: resized.txt（同時刻でサイズ違い）
+        // 1: only.txt (missing) / 2: resized.txt (same time, different size)
         let (mut sel, m) = setup_compare(&[
             cmp_file("only.txt", 10, 100),
             cmp_file("resized.txt", 20, 100),
         ]);
         let other = folder_index(&[cmp_file("resized.txt", 10, 100)]);
-        // サイズ相違だけを選ぶと、欠落は対象外。
+        // If only size difference is chosen, missing items are out of scope.
         ItemListController::on_mark_by_compare(
             &mut sel,
             &m,
@@ -2314,13 +2451,14 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2]);
     }
 
-    // ─── 修飾キー付きダブルクリックの対象（#1737） ─────────────────────
+    // ─── The target of a double click with a modifier key (#1737) ─────────────────────
     //
-    // 1 打目の修飾クリックはチェックまで書き換える（#600）。コマンドの直前に控えへ戻さないと、
-    // 対象（＝チェック集合）がダブルクリックした行とずれる。
+    // The modifier click of the first hit rewrites even the checks (#600). Unless it is returned to
+    // the kept state right before the command, the target (i.e. the check set) drifts from the
+    // double-clicked row.
 
-    /// 行 `index` を修飾付きで 1 打クリックし、そのダブルクリックでコマンドを起動したときの
-    /// 選択状態を作る（控え → 1 打目 → 揃え直し）。
+    /// Builds the selection state for when row `index` is clicked once with a modifier and the
+    /// command is launched by that double click (keep → first hit → realign).
     fn modifier_dblclick(
         sel: &mut SelectionManager,
         m: &TestModel,
@@ -2333,7 +2471,8 @@ mod tests {
         ItemListController::on_modifier_dblclick_command(sel, Some(&before), index);
     }
 
-    /// 直前に単独ハイライトしていた行が、Ctrl の 1 打目でチェックされて対象に混ざらない。
+    /// The row that was single-highlighted just before is not checked by the first hit with Ctrl
+    /// and does not get mixed into the target.
     #[test]
     fn ctrl_dblclick_command_targets_only_the_clicked_row() {
         let (mut sel, m) = setup(6);
@@ -2344,13 +2483,13 @@ mod tests {
         assert_eq!(sel.current(), Some(4));
     }
 
-    /// 既にチェック済みの行を Ctrl でダブルクリックすると、その行を含むチェック集合が対象
-    /// （1 打目のトグルでその行だけが外れない）。
+    /// Double-clicking an already checked row with Ctrl targets the check set that includes that
+    /// row (the first hit's toggle does not remove only that row).
     #[test]
     fn ctrl_dblclick_on_a_checked_row_keeps_the_checks() {
         let (mut sel, m) = setup(6);
-        // Ctrl クリックで 1〜3 をハイライト＋チェック（#600）。この状態で 2 を Ctrl で押すと、
-        // 1 打目のトグルで 2 のハイライトとチェックが外れる。
+        // Highlight and check 1 to 3 with Ctrl clicks (#600). In this state, pressing 2 with Ctrl
+        // removes the highlight and check of 2 through the first hit's toggle.
         ItemListController::on_row_click(&mut sel, &m, 1, false, false);
         ItemListController::on_row_click(&mut sel, &m, 2, true, false);
         ItemListController::on_row_click(&mut sel, &m, 3, true, false);
@@ -2360,7 +2499,8 @@ mod tests {
         assert_eq!(sel.current(), Some(2));
     }
 
-    /// Shift の 1 打目が作った範囲（ハイライトもチェックも）が対象に残らない。
+    /// The range made by the first hit with Shift (both the highlight and the checks) does not
+    /// remain in the target.
     #[test]
     fn shift_dblclick_command_does_not_target_the_range() {
         let (mut sel, m) = setup(6);
@@ -2371,9 +2511,10 @@ mod tests {
         assert_eq!(sel.anchor(), Some(4));
     }
 
-    /// チェックの外の行を Ctrl でダブルクリックすると、既存のチェックを外してその行 1 件が
-    /// 対象（実機確認で判明: チェックを残すと、プロパティ・削除など対象をチェックから取る
-    /// コマンドが指していない B・C に効く）。
+    /// Double-clicking a row outside the checks with Ctrl removes the existing checks and targets
+    /// that one row (found by checking on a real machine: if the checks remained, commands that
+    /// take their target from the checks, such as properties and delete, would act on B and C,
+    /// which were not pointed at).
     #[test]
     fn ctrl_dblclick_outside_the_checks_targets_only_the_clicked_row() {
         let (mut sel, m) = setup(6);
@@ -2386,7 +2527,8 @@ mod tests {
         assert_eq!(sel.current(), Some(4));
     }
 
-    /// 控えが無いときは今のチェック状態で判定する。チェック外の行ならチェックを外す。
+    /// When there is no kept state, the decision is made with the current check state. For a row
+    /// outside the checks, the checks are removed.
     #[test]
     fn modifier_dblclick_without_snapshot_judges_by_current_checks() {
         let (mut sel, _m) = setup(6);
@@ -2401,22 +2543,24 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![0, 3]);
     }
 
-    // ─── ラバーバンド矩形選択（#838） ───────────────────────────────
+    // ─── Rubber band rectangle selection (#838) ───────────────────────────────
     //
-    // 幾何（矩形 → インデックス）は `Layouter::indices_in_rect` 側のテストが持つ。ここは
-    // 「交差したインデックス」を選択・チェック・フォーカスへどう反映するかだけを固定する。
+    // The geometry (rectangle → indices) is held by the tests on the `Layouter::indices_in_rect`
+    // side. Here only how "the intersecting indices" are reflected into the selection, checks and
+    // focus is pinned down.
 
     #[test]
     fn rubber_band_replaces_the_selection_and_mirrors_it_to_checks() {
         let (mut sel, m) = setup(6);
         let outcome = ItemListController::on_rubber_band(&mut sel, &m, &[2, 3, 4], None);
         assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
-        // チェック（＝ファイル操作の対象）はハイライト選択へ連動する（#600 のクリック規約と同じ）。
+        // The checks (i.e. the file-operation targets) are linked to the highlighted selection (the
+        // same as the click rule of #600).
         assert_eq!(sel.checked_indices(), vec![2, 3, 4]);
-        // フォーカス・アンカーは矩形の先頭行。
+        // The focus and anchor are the first row of the rectangle.
         assert_eq!(sel.current(), Some(2));
         assert_eq!(sel.anchor(), Some(2));
-        // ドラッグ中にスクロールを起こさないため可視追従は要求しない。
+        // Following into view is not requested, so as not to cause scrolling during a drag.
         assert_eq!(
             outcome,
             InputOutcome {
@@ -2430,7 +2574,8 @@ mod tests {
     fn rubber_band_shrinking_drops_rows_that_left_the_rect() {
         let (mut sel, m) = setup(6);
         ItemListController::on_rubber_band(&mut sel, &m, &[1, 2, 3], None);
-        // 矩形を縮める（毎回作り直すので、外れた行は選択・チェックとも落ちる）。
+        // Shrink the rectangle (it is rebuilt every time, so rows that fell out lose both selection
+        // and check).
         ItemListController::on_rubber_band(&mut sel, &m, &[1], None);
         assert_eq!(sel.selected_indices(), vec![1]);
         assert_eq!(sel.checked_indices(), vec![1]);
@@ -2439,7 +2584,7 @@ mod tests {
     #[test]
     fn rubber_band_never_checks_the_parent_entry() {
         let (mut sel, m) = setup(6);
-        // 表示順 0 は `..`。ハイライトはされるがチェックはされない。
+        // Display order 0 is `..`. It is highlighted but not checked.
         ItemListController::on_rubber_band(&mut sel, &m, &[0, 1], None);
         assert_eq!(sel.selected_indices(), vec![0, 1]);
         assert_eq!(sel.checked_indices(), vec![1]);
@@ -2448,7 +2593,7 @@ mod tests {
     #[test]
     fn rubber_band_with_ctrl_adds_to_the_starting_selection() {
         let (mut sel, m) = setup(8);
-        // ドラッグ開始前に 5 を選択・チェックしておく。
+        // Select and check 5 before the drag starts.
         ItemListController::on_row_click(&mut sel, &m, 5, false, false);
         sel.set_checked(5, true);
         let base = sel.snapshot();
@@ -2457,11 +2602,12 @@ mod tests {
         assert_eq!(
             sel.selected_indices(),
             vec![1, 2, 5],
-            "開始時点の選択に加わる"
+            "it is added to the selection at the start"
         );
         assert_eq!(sel.checked_indices(), vec![1, 2, 5]);
 
-        // 矩形を縮めても、開始時点の 5 は残る（矩形から外れた 2 だけが戻る）。
+        // Even if the rectangle shrinks, the 5 from the start remains (only the 2 that fell out of
+        // the rectangle goes back).
         ItemListController::on_rubber_band(&mut sel, &m, &[1], Some(&base));
         assert_eq!(sel.selected_indices(), vec![1, 5]);
         assert_eq!(sel.checked_indices(), vec![1, 5]);
@@ -2470,7 +2616,8 @@ mod tests {
     #[test]
     fn rubber_band_with_ctrl_keeps_base_checks_outside_the_rect() {
         let (mut sel, m) = setup(8);
-        // 手で付けたチェック（ハイライト選択とは独立）も加算のベースとして保たれる。
+        // A check applied by hand (independent of the highlighted selection) is also kept as the
+        // base of the addition.
         sel.set_checked(6, true);
         let base = sel.snapshot();
         ItemListController::on_rubber_band(&mut sel, &m, &[1], Some(&base));
@@ -2483,7 +2630,7 @@ mod tests {
         let (mut sel, m) = setup(6);
         ItemListController::on_row_click(&mut sel, &m, 3, false, false);
         sel.set_checked(3, true);
-        // 行に触れない余白だけのドラッグ＝余白クリックと同じ状態へ。
+        // A drag over the margin only, touching no row, goes to the same state as a margin click.
         ItemListController::on_rubber_band(&mut sel, &m, &[], None);
         assert!(sel.selected_indices().is_empty());
         assert!(sel.checked_indices().is_empty());
@@ -2500,18 +2647,20 @@ mod tests {
         ItemListController::on_rubber_band(&mut sel, &m, &[], Some(&base));
         assert_eq!(sel.selected_indices(), vec![3]);
         assert_eq!(sel.checked_indices(), vec![3]);
-        // 加算中はフォーカスも開始時点のまま。
+        // While additive, the focus also stays as it was at the start.
         assert_eq!(sel.current(), Some(3));
     }
 
-    // ---- 再列挙をまたぐマークの持ち越し (#1407) ----------------------------------
+    // ---- Carrying marks across a re-enumeration (#1407) ----------------------------------
     //
-    // 照合キーは安定 ID でも名前でもなく**実体パス**。判定材料が本物と食い違うと意味が無いので、
-    // モデルはここだけ実物（`FileItemModel`）を据える（`NamedModel` の `item_at` は #1459 の
-    // パターン一括マーク用に `C:\dir\<名前>` を組んだだけの器で、フォルダーを跨いだ実運用の
-    // パスとは別物）。
+    // The collation key is neither a stable ID nor a name but the **real path**. It is meaningless
+    // if the material for the decision differs from the real thing, so only here is the model
+    // seated with the real one (`FileItemModel`) (the `item_at` of `NamedModel` is merely a
+    // container that assembles `C:\dir\<name>` for the pattern bulk mark of #1459, and is different
+    // from the paths of real operation across folders).
 
-    /// `..` を先頭に、`C:\dir\<名前>` の並びで実モデルを組む（通常のフォルダー表示）。
+    /// Builds a real model with `..` first, followed by `C:\dir\<name>` entries (an ordinary folder
+    /// display).
     fn real_model(
         names: &[&str],
     ) -> (
@@ -2525,8 +2674,9 @@ mod tests {
         model_of(&rows)
     }
 
-    /// `..` を先頭に、`(名前, パス)` の並びで実モデルを組む。検索結果（`search://`）のように
-    /// **別の場所の同名ファイルが並ぶ**一覧を作るために名前とパスを分けて渡せるようにしてある。
+    /// Builds a real model with `..` first, followed by `(name, path)` entries. The name and path
+    /// can be passed separately so as to build a list like search results (`search://`) where
+    /// **files of the same name from different places are lined up**.
     fn model_of(
         rows: &[(&str, String)],
     ) -> (
@@ -2577,8 +2727,9 @@ mod tests {
         );
     }
 
-    /// パスで戻すと、**並び順が変わっても同じファイルがマークされたまま**になる。index で
-    /// 持ち越すとここで別のファイルへマークが移る（＝ファイル操作の対象がずれる）。
+    /// Restoring by path keeps **the same files marked even if the order changes**. If carried over
+    /// by index, the marks would move to different files here (i.e. the file-operation target
+    /// would drift).
     #[test]
     fn checks_restore_by_path_across_a_reordered_listing() {
         let (mut sel, m) = real_model(&["c.txt", "a.txt", "b.txt"]);
@@ -2590,11 +2741,11 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![2, 3]);
     }
 
-    /// **別フォルダーの同名ファイルへ広がらない**（PR#1648 レビュー P2）。
+    /// **It does not spread to a same-named file in another folder** (the PR#1648 review P2).
     ///
-    /// 検索結果（`search://`）は複数フォルダーを平坦化するので、`report.txt` が 2 つ並ぶ。
-    /// 名前を照合キーにすると、片方だけマークして再列挙しただけで両方がチェックされ、
-    /// その後の削除・移動が意図より多くのファイルへ向く。
+    /// Search results (`search://`) flatten multiple folders, so two `report.txt` are lined up. If
+    /// the name were the collation key, merely marking one of them and re-enumerating would check
+    /// both, and the subsequent delete / move would be directed at more files than intended.
     #[test]
     fn checks_restore_does_not_spread_to_same_named_rows_elsewhere() {
         let (mut sel, m) = model_of(&[
@@ -2609,11 +2760,12 @@ mod tests {
         assert_eq!(
             sel.checked_indices(),
             vec![2],
-            "マークしたのは 2026 の 1 件だけ。2025 側へ広げてはいけない"
+            "only the one in 2026 was marked; it must not spread to the 2025 side"
         );
     }
 
-    /// 消えた項目のマークはパスが見つからず自然に落ちる（残存項目のぶんだけ戻る）。
+    /// The mark of an item that is gone drops naturally because its path is not found (only the
+    /// part for surviving items is restored).
     #[test]
     fn checks_restore_drops_paths_that_are_gone() {
         let (mut sel, m) = real_model(&["a.txt", "c.txt"]);
@@ -2625,11 +2777,11 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
-    /// リネームされた項目のマークは落ちる（名前へのフォールバックを置いていない）。
+    /// The mark of a renamed item drops (no fallback to the name is provided).
     ///
-    /// カーソルはリネームを追う（#1049）が、マークで同じことをすると上の
-    /// [`checks_restore_does_not_spread_to_same_named_rows_elsewhere`] の広がりが戻る。
-    /// マークは狭い側へ倒す。
+    /// The cursor follows a rename (#1049), but doing the same with marks would bring back the
+    /// spreading of [`checks_restore_does_not_spread_to_same_named_rows_elsewhere`] above. Marks
+    /// fall to the narrow side.
     #[test]
     fn checks_restore_drops_a_renamed_row() {
         let (mut sel, m) = real_model(&["z.txt"]);
@@ -2637,7 +2789,8 @@ mod tests {
         assert!(sel.checked_indices().is_empty());
     }
 
-    /// 逆ペインへのマーク転写（#1459 M3）の名前採取口。表示順・`..` 除外。
+    /// The name collection point for copying marks over to the opposite pane (#1459 M3). Display
+    /// order, `..` excluded.
     #[test]
     fn checked_names_lists_visible_checked_rows_without_parent() {
         let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
@@ -2653,12 +2806,12 @@ mod tests {
         v.iter().map(|s| case.name_key(s)).collect()
     }
 
-    /// 名前キーで加算マークする（#1459 M3）。既存のチェックは保持し、`..` はマークしない。
-    /// 戻り値は該当した表示中の行数。
+    /// Additively marks by name key (#1459 M3). Existing checks are kept and `..` is not marked.
+    /// The return value is the number of displayed rows that matched.
     #[test]
     fn mark_by_names_is_additive_and_skips_parent() {
         let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
-        sel.set_checked(3, true); // c.txt を無関係に先にマーク
+        sel.set_checked(3, true); // mark c.txt first, unrelated
         let matched = ItemListController::on_mark_by_names(
             &mut sel,
             &m,
@@ -2667,11 +2820,11 @@ mod tests {
         );
         assert_eq!(matched, 1);
         assert_eq!(sel.checked_indices(), vec![1, 3]);
-        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+        assert!(!sel.checked_indices().contains(&0), "`..` is not marked");
     }
 
-    /// 名前キーの照合はアクティブペインの FS の同一性規則に従う（#970）。`IgnoreCase` では
-    /// 大文字小文字違いの行にも当たり、`Exact` では当たらない。
+    /// The matching of name keys follows the identity rule of the active pane's FS (#970). With
+    /// `IgnoreCase` it also hits rows that differ in case, and with `Exact` it does not.
     #[test]
     fn mark_by_names_follows_name_equivalence() {
         let (mut sel, m) = real_model(&["A.TXT"]);
@@ -2695,20 +2848,24 @@ mod tests {
         assert!(sel.checked_indices().is_empty());
     }
 
-    /// index で加算マークする（#2293、検索中の全マーク）。既存のチェックは保持し、`..` は
-    /// マークしない。戻り値は該当した（保護行を除いた）行数。
+    /// Additively marks by index (#2293, mark-all during a search). Existing checks are kept and
+    /// `..` is not marked. The return value is the number of rows that matched (excluding
+    /// protected rows).
     #[test]
     fn mark_indices_is_additive_and_skips_parent() {
         let (mut sel, m) = real_model(&["a.txt", "b.txt", "c.txt"]);
-        sel.set_checked(3, true); // c.txt を無関係に先にマーク
-        // index 0 は `..`（保護行）。b.txt(2) は対象外のまま。
+        sel.set_checked(3, true); // mark c.txt first, unrelated
+        // Index 0 is `..` (a protected row). b.txt (2) stays out of scope.
         let matched = ItemListController::on_mark_indices(&mut sel, &m, &[0, 1]);
-        assert_eq!(matched, 1, "`..` は除外され、実際にマークしたのは 1 件");
+        assert_eq!(
+            matched, 1,
+            "`..` is excluded, and only 1 item was actually marked"
+        );
         assert_eq!(sel.checked_indices(), vec![1, 3]);
-        assert!(!sel.checked_indices().contains(&0), "`..` はマークしない");
+        assert!(!sel.checked_indices().contains(&0), "`..` is not marked");
     }
 
-    /// 範囲外の index は無視する（落ちない）。
+    /// An out-of-range index is ignored (it does not panic).
     #[test]
     fn mark_indices_ignores_out_of_range() {
         let (mut sel, m) = real_model(&["a.txt"]);
@@ -2717,18 +2874,20 @@ mod tests {
         assert!(sel.checked_indices().is_empty());
     }
 
-    /// 復元は加算ではなく**置き換え**。呼ぶ前に付いていたチェックは、持ち越し集合に無ければ
-    /// 落ちる。加算にすると「再列挙の前より広い集合」が出来上がり、マークを対象に取る削除・
-    /// 移動が意図より多くのファイルへ向く。
+    /// The restore is a **replacement**, not an addition. A check that was applied before the call
+    /// drops if it is not in the carried-over set. If additive, "a set wider than before the
+    /// re-enumeration" would result, and delete / move, which take the marks as their target, would
+    /// be directed at more files than intended.
     #[test]
     fn checks_restore_replaces_rather_than_adds() {
         let (mut sel, m) = real_model(&["a.txt", "b.txt"]);
-        sel.set_checked(2, true); // b.txt を先に付けておく
+        sel.set_checked(2, true); // apply b.txt beforehand
         ItemListController::on_set_checks_by_path(&mut sel, &m, &paths_of(&["C:\\dir\\a.txt"]));
         assert_eq!(sel.checked_indices(), vec![1]);
     }
 
-    /// `..` はパスが一致してもマークしない（チェック対象からの除外はここでも効く）。
+    /// `..` is not marked even if the path matches (the exclusion from the check targets takes
+    /// effect here too).
     #[test]
     fn checks_restore_never_marks_the_parent_row() {
         let (mut sel, m) = real_model(&["a.txt"]);
@@ -2740,18 +2899,18 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1]);
     }
 
-    // ─── 再描画の範囲（#1695） ─────────────────────────────────────
+    // ─── The repaint range (#1695) ─────────────────────────────────────
     //
-    // 集合そのものの正しさは `SelectionManager` の総当たりテストが持つ。ここは
-    // **入力 1 回ぶんが `InputOutcome` に載って出てくる**ことと、絞れない入力が全面へ
-    // 倒れることを固定する。
+    // The correctness of the set itself is held by the brute-force tests of `SelectionManager`.
+    // Here only two things are pinned down: **one input's worth comes out carried in the
+    // `InputOutcome`**, and an input that cannot be narrowed falls to the whole area.
 
     #[test]
     fn nav_repaints_only_the_two_rows_involved() {
         let (mut sel, m) = setup(200);
         sel.select_single(10);
         let out = ItemListController::on_nav(&mut sel, &m, NavKey::Down, false, 3, 1);
-        // 矢印キー 1 打鍵で描き直すのは移動元と移動先だけ。
+        // One arrow key stroke repaints only the move source and the move destination.
         assert_eq!(out.repaint, ItemChanges::Items(vec![10, 11]));
     }
 
@@ -2759,13 +2918,14 @@ mod tests {
     fn grid_group_nav_repaints_only_the_two_cells_involved() {
         let (mut sel, m) = setup(200);
         sel.select_single(10);
-        // 行き先を幾何から解いて渡す経路（#1291）も同じ器に載る。
+        // The route that resolves the destination from the geometry and passes it in (#1291) rides
+        // the same container too.
         let out = ItemListController::on_move_to(&mut sel, &m, 16, false);
         assert_eq!(out.repaint, ItemChanges::Items(vec![10, 16]));
     }
 
-    /// グリッドのグループ表示（#1291）で見出しを跨ぐ経路 `on_move_to` でも、Shift 併用は
-    /// チェック連動を伴う（#1423 M2、`on_nav` と同じ規則）。
+    /// Also on `on_move_to`, the route that crosses headings in the grid's group display (#1291),
+    /// Shift involves the check linkage (#1423 M2, the same rule as `on_nav`).
     #[test]
     fn grid_group_shift_move_marks_too() {
         let (mut sel, m) = setup(10);
@@ -2780,7 +2940,8 @@ mod tests {
         let (mut sel, m) = setup(500);
         sel.select_single(0);
         let out = ItemListController::on_nav(&mut sel, &m, NavKey::End, true, 3, 1);
-        // 上限を超える範囲拡張は全面へ倒す（判定は `SelectionManager` の記録器 1 か所）。
+        // A range extension that exceeds the limit falls to the whole area (the decision is in one
+        // place, the recorder of `SelectionManager`).
         assert_eq!(out.repaint, ItemChanges::Full);
     }
 
@@ -2803,11 +2964,12 @@ mod tests {
     #[test]
     fn an_input_that_changes_nothing_repaints_nothing() {
         let (mut sel, m) = setup(100);
-        // `..`（表示順 0）のチェックボックスは操作できないので描き直すものが無い。
+        // The checkbox of `..` (display order 0) cannot be operated, so there is nothing to
+        // repaint.
         let out = ItemListController::on_checkbox_click(&mut sel, &m, 0);
         assert_eq!(out.repaint, ItemChanges::None);
         assert_eq!(out.ensure_visible, None);
-        // 空の一覧での矢印キーも同じ。
+        // The same for an arrow key in an empty list.
         let (mut empty, _m) = setup(0);
         let out = ItemListController::on_nav(&mut empty, &m, NavKey::Down, false, 3, 1);
         assert_eq!(out.repaint, ItemChanges::None);
@@ -2817,7 +2979,7 @@ mod tests {
     fn toggle_check_all_repaints_per_row_in_a_small_folder_and_fully_in_a_large_one() {
         let (mut small, m) = setup(4);
         let out = ItemListController::on_toggle_check_all(&mut small, &m);
-        // `..` を除く 3 行。
+        // The 3 rows excluding `..`.
         assert_eq!(out.repaint, ItemChanges::Items(vec![1, 2, 3]));
 
         let (mut large, m) = setup(500);
@@ -2830,7 +2992,7 @@ mod tests {
         let (mut sel, m) = setup(100);
         sel.select_single(1);
         let out = ItemListController::on_space(&mut sel, &m);
-        // チェックを反転した行と、フォーカスが移った次の行。
+        // The row whose check was inverted, and the next row to which the focus moved.
         assert_eq!(out.repaint, ItemChanges::Items(vec![1, 2]));
     }
 }
