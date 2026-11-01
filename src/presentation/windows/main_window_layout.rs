@@ -13,26 +13,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub struct MainWindowLayout;
 
-/// プレビューペインの最小幅（96 DPI 論理px）。splitter でこれ未満には縮められない（#796）。
+/// Minimum width of the preview pane (96 DPI logical px). The splitter cannot shrink it below
+/// this (#796).
 const PREVIEW_MIN_WIDTH_PX: i32 = 220;
 
-/// ヘッダーとステータスバーに挟まれた領域を横に割る境界。**layout と splitter のヒットテストは
-/// この 1 つの計算だけを見る**（#1747）。
+/// The boundaries that split horizontally the region between the header and the status bar.
+/// **The layout and the splitter hit test look at this one calculation only** (#1747).
 ///
-/// どの境界にも、左右の子ウィンドウの間に**親のクライアント画素を `gap` ぶん露出させる**。
-/// 境界に独立した splitter ウィンドウを置かず親のマウスメッセージでヒットテストする形（#796）
-/// なので、子が隙間なく接すると `WM_MOUSEMOVE` も `WM_LBUTTONDOWN` も親へ届かず、判定コードが
-/// 在っても**実マウスからは到達不能**になる。プレビュー境界がまさにそれで、幅は永続化されるのに
-/// ドラッグで変えられなかった（#1747）。ツリー境界は `content_x = tree_width + gap` で初めから
-/// 露出していたため機能していた。
+/// At every boundary, **`gap` worth of the parent's client pixels is exposed** between the
+/// left and right child windows. The boundary has no independent splitter window; it is hit
+/// tested with the parent's mouse messages (#796), so if the children touch with no gap, neither
+/// `WM_MOUSEMOVE` nor `WM_LBUTTONDOWN` reaches the parent, and even though the hit-test code
+/// exists it is **unreachable from a real mouse**. The preview boundary was exactly that: the
+/// width is persisted but could not be changed by dragging (#1747). The tree boundary worked
+/// because it was exposed from the start by `content_x = tree_width + gap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ContentSplit {
-    /// プレビューペインの実効幅。0 なら非表示（境界も無い）。
+    /// Effective width of the preview pane. 0 means hidden (and there is no boundary).
     preview_width: i32,
-    /// プレビュー境界の x ＝ プレビューホストの左端。露出帯は `preview_split_x - gap` から
-    /// `preview_split_x` の手前まで。
+    /// The x of the preview boundary = the left edge of the preview host. The exposed band runs
+    /// from `preview_split_x - gap` up to just before `preview_split_x`.
     preview_split_x: i32,
-    /// ツリーと一覧が使える幅（プレビュー幅と境界の余白を除いた残り）。
+    /// The width available to the tree and the file list (what remains after excluding the
+    /// preview width and the boundary margin).
     work_width: i32,
     tree_width: i32,
     content_x: i32,
@@ -40,7 +43,8 @@ struct ContentSplit {
 }
 
 impl ContentSplit {
-    /// 唯一の作り方。Win32 に触れないので単体テストできる。`gap` / `preview_width` は物理px。
+    /// The only way to build it. It does not touch Win32, so it can be unit tested. `gap` /
+    /// `preview_width` are in physical px.
     fn new(
         width: i32,
         gap: i32,
@@ -49,8 +53,8 @@ impl ContentSplit {
         tree_splitter_pos: f32,
     ) -> Self {
         let preview_split_x = width - preview_width;
-        // プレビューが出ているときだけ、境界のぶん作業幅を削る。非表示のときに削ると
-        // 右端に使い道の無い帯が残る。
+        // Trim the working width by the boundary only while the preview is shown. Trimming it
+        // when hidden would leave a useless band at the right edge.
         let work_width = if preview_width > 0 {
             (preview_split_x - gap).max(0)
         } else {
@@ -62,8 +66,8 @@ impl ContentSplit {
         } else {
             0
         };
-        // ツリーが無いときは境界も無いので余白を取らない（レイアウトとヒットテストで
-        // 食い違っていた・#1747）。
+        // When there is no tree there is no boundary either, so no margin is taken (the layout
+        // and the hit test had disagreed, #1747).
         let content_x = if show_tree_view { tree_width + gap } else { 0 };
         let content_width = (work_width - content_x).max(0);
 
@@ -77,22 +81,25 @@ impl ContentSplit {
         }
     }
 
-    /// 2 ペイン時のペイン境界の x。
+    /// The x of the pane boundary in dual-pane mode.
     fn pane_split_x(&self, pane_splitter_pos: f32) -> i32 {
         self.content_x + (pane_splitter_pos * self.content_width as f32) as i32
     }
 }
 
 impl MainWindowLayout {
-    /// プレビューペインが確保する実効物理幅。表示 ON かつホスト生成済みのときだけ幅を返し、
-    /// それ以外は 0。**現在のクライアント幅 `total_width` に対して毎回再クランプする**（#796）:
-    /// 上限は幅の 70%、下限は 220 論理px（利用可能な範囲で）。保存した幅が大きい／広い窓で広げた後に
-    /// 縮めた／小さいモニターで復元した場合でも `preview_width > width` にならず、ホスト x が負・
-    /// `work_width` が 0 になってツリーと一覧が消える事故を防ぐ。layout と splitter ヒットテストは
-    /// この同じ実効幅を共有するので、境界が画面外に出て splitter で戻せなくなることもない。
+    /// The effective physical width that the preview pane reserves. Returns a width only when the
+    /// display is ON and the host has been created; otherwise 0. **It is re-clamped every time
+    /// against the current client width `total_width`** (#796): the upper limit is 70% of the
+    /// width and the lower limit is 220 logical px (as far as available). Even if the saved
+    /// width is large, or the window was widened and then shrunk, or it is restored on a small
+    /// monitor, `preview_width > width` does not occur, which prevents the accident where the
+    /// host x goes negative and `work_width` becomes 0 so that the tree and the file list
+    /// disappear. The layout and the splitter hit test share this same effective width, so the
+    /// boundary cannot go off screen and become impossible to bring back with the splitter.
     fn preview_pane_width(state: &WindowState, total_width: i32) -> i32 {
-        // 別窓で出しているとき（#1443）はドックを取らない——ホストは別窓の中にあり、
-        // 一覧は主窓の幅いっぱいを使う。
+        // When shown in a separate window (#1443), no dock is reserved — the host is inside the
+        // separate window, and the file list uses the full width of the main window.
         if !(state.ui.layout_state.preview_visible && state.ui.ui_components.preview_host.is_some())
             || state.ui.layout_state.preview_floating
         {
@@ -105,7 +112,8 @@ impl MainWindowLayout {
         desired.clamp(lo, hi)
     }
 
-    /// 現在の状態とクライアント幅から境界を引く。layout もヒットテストもここを通す（#1747）。
+    /// Draws the boundaries from the current state and the client width. Both the layout and the
+    /// hit test go through here (#1747).
     fn content_split(state: &WindowState, width: i32) -> ContentSplit {
         let preview_width = Self::preview_pane_width(state, width);
         let theme = &state.ui.theme_state.theme;
@@ -131,19 +139,22 @@ impl MainWindowLayout {
 
         let _ = unsafe { EndDeferWindowPos(hdwp) };
 
-        // COMBOBOX の高さは配置の確定（`EndDeferWindowPos`）で決まるので、パンくずはその後で
-        // 合わせる（#2609）。
+        // The COMBOBOX height is settled when the placement is committed (`EndDeferWindowPos`),
+        // so the breadcrumb is fitted after that (#2609).
         Self::sync_breadcrumb_height(state, width);
     }
 
-    /// パンくずバーを、編集モードで入れ替わる COMBOBOX の可視部と同じ高さで置き直す（#2609）。
+    /// Places the breadcrumb bar again at the same height as the visible part of the COMBOBOX
+    /// that it swaps with in edit mode (#2609).
     ///
-    /// **COMBOBOX の可視部は `CB_SETITEMHEIGHT` の指定値どおりにならない。** 配置中は
-    /// 指定値＋枠（144dpi で 39＋6＝45）を返すが、`EndDeferWindowPos` の確定とフォントの
-    /// 差し替え（`WM_SETFONT`）で文字の高さ由来の値（32＋6＝38）へ戻る（実測）。そのため
-    /// 確定後に実寸を読む。呼び出し元はレイアウトの末尾と、アドレスバーのフォントを差し替える
-    /// テーマ適用（`apply_theme_all`）の 2 つ。同じ矩形でも配置とレイアウト計算を引き直す
-    /// （どちらも呼び出しの頻度が低く、比較で省く手間に見合わない）。
+    /// **The visible part of the COMBOBOX does not match the value given to
+    /// `CB_SETITEMHEIGHT`.** During placement it returns the given value plus the border (39+6=45
+    /// at 144dpi), but when `EndDeferWindowPos` commits and the font is swapped (`WM_SETFONT`) it
+    /// goes back to a value derived from the text height (32+6=38) (measured). So the real size
+    /// is read after committing. The callers are the end of the layout and the theme application
+    /// (`apply_theme_all`) that swaps the address bar font. Even with the same rectangle, the
+    /// placement and the layout calculation are redone (both are called infrequently, and it is
+    /// not worth the trouble of skipping them with a comparison).
     pub(crate) fn sync_breadcrumb_height(state: &mut WindowState, width: i32) {
         let theme = &state.ui.theme_state.theme;
         let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - layout::ADDRESS_BAR_INNER_TRIM);
@@ -172,24 +183,27 @@ impl MainWindowLayout {
         let top_margin = theme.scale(layout::TOP_MARGIN);
         let side_margin = theme.scale(layout::SIDE_MARGIN);
 
-        // 基準となる各パーツの「実効的な高さ」を定義。定数と合算式は Mica のフレーム延長
-        // （#822）と共有するため `constants::layout` に集約している。
+        // Define the "effective height" of each reference part. The constants and the summing
+        // formula are consolidated in `constants::layout` because they are shared with the Mica
+        // frame extension (#822).
         let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - layout::ADDRESS_BAR_INNER_TRIM);
         let tb_height = theme.scale(layout::TOOLBAR_HEIGHT - layout::TOOLBAR_INNER_TRIM);
 
         let bridge_gap = theme.scale(layout::HEADER_ROW_GAP);
 
-        // 各コンポーネントのY座標を順番に確定（累積誤差を防ぐ）
+        // Fix the Y coordinate of each component in order (to prevent accumulated error)
         let ab_y = top_margin;
         let tb_y = ab_y + ab_height + bridge_gap;
 
-        // 帯の総高さ。`WindowState` のアクセサを通す（ツールバー非表示ぶんの縮みを、帯の塗り・
-        // Mica の延長量と同じ 1 つの式から引くため。#1505）。
+        // The total height of the band. It goes through the `WindowState` accessor (so that the
+        // shrinkage when the toolbar is hidden is derived from the same single formula as the
+        // band's fill and the Mica extension amount; #1505).
         let show_toolbar = state.ui.layout_state.show_toolbar;
         let total_header_height = state.header_band_height();
 
-        // フォルダーバー行（#1431）のY座標。コマンドバーを出していないときはその行ごと詰める
-        // （`header_band_height` が行間ごと落とすのと同じ）。
+        // The Y coordinate of the folder bar row (#1431). When the command bar is not shown, the
+        // whole row is closed up (the same as `header_band_height` dropping it together with the
+        // row spacing).
         let show_folder_bar = state.ui.layout_state.show_folder_bar;
         let fb_y = if show_toolbar {
             tb_y + tb_height + bridge_gap
@@ -218,20 +232,23 @@ impl MainWindowLayout {
             };
         }
 
-        // 1b. Breadcrumb Bar（#676）はアドレスバーと同じ矩形に重ねる。高さを COMBOBOX の
-        // 実寸に合わせるため、配置の確定後に [`Self::sync_breadcrumb_height`] で置く（#2609）。
-        // どちらを表示するかは OmnibarMode が決めるため、ここでは可視状態に触れない。
+        // 1b. The Breadcrumb Bar (#676) is overlaid on the same rectangle as the address bar. To
+        // match its height to the real size of the COMBOBOX, it is placed by
+        // [`Self::sync_breadcrumb_height`] after the placement is committed (#2609). Which of the
+        // two is shown is decided by OmnibarMode, so the visibility is not touched here.
 
-        // 2. Toolbar（#1505 で表示/非表示）
+        // 2. Toolbar (shown / hidden since #1505)
         //
-        // ツリー（`layout_content`）と同じく、可視の切替はここで `ShowWindow` する。非表示の
-        // ときは配置もしない——帯の外へ動かす必要は無く、隠したまま位置だけ動かすと次に出した
-        // ときに一瞬前の場所へ出る。隠す対象は [`Self::band_windows`]（DriveBar を取りこぼす
-        // のを防ぐため名前のある関数にしてある）。
+        // As with the tree (`layout_content`), the visibility switch is done here with
+        // `ShowWindow`. When hidden, it is not placed either — there is no need to move it out of
+        // the band, and moving only the position while hidden makes it appear for a moment at the
+        // previous place the next time it is shown. The windows to hide are
+        // [`Self::band_windows`] (a named function so that DriveBar is not missed).
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
             let cmd = if show_toolbar { SW_SHOW } else { SW_HIDE };
             let targets = Self::band_windows(tb.as_ref());
-            // 出すときは先に配置してから見せる（前の位置で 1 コマ出さない）。
+            // When showing, place first and then show (so that one frame is not shown at the
+            // old position).
             if show_toolbar {
                 tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
             }
@@ -240,8 +257,8 @@ impl MainWindowLayout {
             }
         }
 
-        // 3. フォルダーバー（#1431）。ツールバーと同じ作法: 出すときは先に配置してから見せ、
-        // 隠すときは配置しない。
+        // 3. The folder bar (#1431). Same practice as the toolbar: when showing, place first and
+        // then show, and when hiding, do not place.
         if let Some(fb) = &mut state.ui.ui_components.folder_bar {
             if show_folder_bar {
                 fb.resize(side_margin, fb_y, width - side_margin * 2, fb_height);
@@ -252,19 +269,21 @@ impl MainWindowLayout {
         total_header_height
     }
 
-    /// ツールバーの表示切替（#1505）で `ShowWindow` する窓。
+    /// The windows that get `ShowWindow` when the toolbar's visibility is toggled (#1505).
     ///
-    /// **帯だけ隠しても DriveBar は消えない。** DriveBar（#832）はコマンドバーの子ではなく
-    /// **親（メインウィンドウ）の子＝帯の兄弟**で、帯の上に重ねて置いてある
-    /// （`Toolbar::new` が `DriveBar::new(parent, ..)` で作る。帯へ Mica を通すために GDI の
-    /// 子を帯の内側へ置けない、という #822 の制約から来ている）。帯だけを隠すと、縮んだ帯の
-    /// 上にドライブのコンボだけが取り残されてアドレスバー行へ重なる（#1505 の実機検証で実際に
-    /// 出た）。
+    /// **Hiding only the band does not make DriveBar disappear.** DriveBar (#832) is not a child
+    /// of the command bar but a **child of the parent (the main window) = a sibling of the
+    /// band**, laid over the band (`Toolbar::new` creates it with `DriveBar::new(parent, ..)`.
+    /// This comes from the constraint of #822 that, to pass Mica through to the band, a GDI
+    /// child cannot be placed inside the band). If only the band is hidden, just the drive combo
+    /// is left behind on the shrunken band and overlaps the address bar row (this actually
+    /// happened in the real-machine verification of #1505).
     ///
-    /// 委譲を `ToolbarOperation` の既定メソッドへ入れないのは `apply_accessible_name` と同じ
-    /// 理由——委譲自体が実装側（本番とモックの両方）へ写ると、呼び出し側で落とせなくなる。
-    /// 代わりにここを名前のある関数にして、**両方が対象に入っていること**を
-    /// `the_band_hides_the_drive_bar_too` が押さえる。
+    /// The delegation is not put in a default method of `ToolbarOperation` for the same reason as
+    /// `apply_accessible_name` — if the delegation itself is mapped to the implementation side
+    /// (both production and the mock), the caller can no longer drop it. Instead this is made a
+    /// named function, and `the_band_hides_the_drive_bar_too` ensures that **both are included
+    /// in the target**.
     pub(crate) fn band_windows(tb: &dyn ToolbarOperation) -> [Option<HWND>; 2] {
         [
             Some(tb.get_handle()),
@@ -279,7 +298,7 @@ impl MainWindowLayout {
         height: i32,
     ) -> i32 {
         let theme = &state.ui.theme_state.theme;
-        // 非表示（#1505）なら 0。コンテンツはその分だけ下へ伸びる。
+        // 0 if hidden (#1505). The content extends downward by that amount.
         let sb_height = state.status_bar_band_height();
         let visible = state.ui.layout_state.show_status_bar;
         if let Some(sb) = &state.ui.ui_components.status_bar {
@@ -288,13 +307,15 @@ impl MainWindowLayout {
                 windows::Win32::UI::WindowsAndMessaging::ShowWindow(sb.get_handle(), cmd)
             };
 
-            // 非表示のあいだは区画の組み直しも配置もしない（隠したまま位置だけ動かすと、
-            // 次に出したときに一瞬前の場所へ出る）。
+            // While hidden, neither the rebuilding of the parts nor the placement is done (moving
+            // only the position while hidden makes it appear for a moment at the previous place
+            // the next time it is shown).
             if visible {
-                // 右端にクラウドアイコン表示領域を確保。
-                // 必要幅はアイコン数に応じて cloud_status_icons 側で算出する（px）。
-                // 最終パートの SB_GETRECT.right はサイズグリップ幅を除いた値を返すため、
-                // その分も上乗せして確保しないと最左アイコンが見切れる。
+                // Reserve the cloud icon display area at the right edge.
+                // The required width is calculated on the cloud_status_icons side according to
+                // the number of icons (px). SB_GETRECT.right of the last part returns a value
+                // that excludes the size grip width, so unless that amount is added to the
+                // reservation, the leftmost icon is cut off.
                 let grip = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi) };
                 let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
                 let mut pt0 = width - icon_area;
@@ -338,20 +359,24 @@ impl MainWindowLayout {
             0
         };
 
-        // #795: 右端にプレビューペインを確保する。表示 ON かつホスト生成済みのときだけ幅を取り、
-        // ツリー/一覧はプレビュー分と境界の余白を差し引いた作業幅（`work_width`）に収める。幅は
-        // 現在のクライアント幅に対して再クランプ済み（#796・`preview_pane_width`）。ホストの配置と
-        // 表示切替はここで直接行う（DeferWindowPos バッチとは独立した子ウィンドウ）。
+        // #795: Reserve the preview pane at the right edge. A width is taken only when the display
+        // is ON and the host has been created, and the tree / file list are fitted into the
+        // working width (`work_width`) after subtracting the preview and the boundary margin. The
+        // width has already been re-clamped against the current client width (#796,
+        // `preview_pane_width`). The placement and the visibility switch of the host are done
+        // directly here (a child window independent of the DeferWindowPos batch).
         //
-        // **隠すときはフォーカスを引き取る（#1362）。** ペインは #1362 でフォーカスを持てるように
-        // なったので、本文をクリックした状態でプレビューを閉じる／スプリッターで幅 0 まで潰すと、
-        // フォーカスを持ったウィンドウが `SW_HIDE` されて**誰にも渡らない**（`GetFocus()` が NULL に
-        // なり、次にどこかをクリックするまでキーが届かない）。ここが「隠す」の合流点なので、
-        // トグルとスプリッターの両方をこの 1 か所で拾う。`set_pane_mode` が閉じるペインから
-        // 一覧へ戻すのと同じ扱い。
+        // **When hiding, take the focus back (#1362).** Since #1362 the pane can hold focus, so if
+        // the preview is closed while the body is clicked, or crushed to width 0 with the
+        // splitter, the window holding the focus gets `SW_HIDE` and the focus goes to **no one**
+        // (`GetFocus()` becomes NULL, and keys do not arrive until somewhere is clicked next).
+        // This is the merge point of "hide", so both the toggle and the splitter are caught in
+        // this one place. It is handled the same way as `set_pane_mode` returning from a closing
+        // pane to the file list.
         //
-        // **別窓に付け替えている間（#1443）は触らない。** ホストの親は別窓で、配置は別窓の
-        // `WM_SIZE` が担う。ここで隠すと別窓の中身が消える。
+        // **Do not touch it while it is moved to a separate window (#1443).** The host's parent is
+        // the separate window, and the placement is handled by that window's `WM_SIZE`. Hiding it
+        // here would make the content of the separate window disappear.
         let mut hand_back_focus = false;
         let floating = state.ui.ui_components.preview_window.is_some();
         if let Some(host) = state
@@ -420,8 +445,9 @@ impl MainWindowLayout {
                 list_height,
             );
         }
-        // タブを右端へ運んで 2 ペイン化する落とし先（#1497）。ペインの配置
-        // （`SinglePaneLayout` / `DualPaneLayout`）と同じく、タブ帯の高さぶん下げた面。
+        // The drop target for carrying a tab to the right edge to make it dual-pane (#1497). As
+        // with the pane placement (`SinglePaneLayout` / `DualPaneLayout`), it is the surface
+        // lowered by the height of the tab band.
         let tab_height = state.ui.theme_state.theme.scale(layout::TAB_CONTROL_HEIGHT);
         state.ui.layout_state.pane_content_rect = RECT {
             left: split.content_x,
@@ -431,11 +457,13 @@ impl MainWindowLayout {
         };
     }
 
-    /// タブを運んできた点 `pt`（クライアント座標）が、2 ペイン化の落とし先（#1497）か。
+    /// Whether the point `pt` (client coordinates) to which a tab was carried is the drop target
+    /// for making it dual-pane (#1497).
     ///
-    /// 一覧面 `area` の**右端 1/4**。新しいペインは必ず右に出る（ペインの左右は ID で固定）ので
-    /// 右端だけを受ける。幅を半分にしないのは、並べ替えのつもりで帯から下へ滑らせただけの
-    /// ドラッグをペイン化に取らないため。
+    /// The **right 1/4** of the file list surface `area`. A new pane always appears on the right
+    /// (the left and right of the panes are fixed by ID), so only the right edge accepts it. The
+    /// width is not halved so that a drag that merely slid down from the band, meant as a
+    /// reorder, is not taken as making it dual-pane.
     pub(crate) fn split_drop_zone(area: RECT, pt: windows::Win32::Foundation::POINT) -> bool {
         let width = area.right - area.left;
         if width <= 0 || area.bottom <= area.top {
@@ -445,9 +473,10 @@ impl MainWindowLayout {
         (zone_left..area.right).contains(&pt.x) && (area.top..area.bottom).contains(&pt.y)
     }
 
-    /// 2 ペイン化したときに新しい（右の）ペインの**一覧**が占める範囲（#1497 の目印）。
-    /// 左端は `DualPaneLayout` の右ペインと同じ式（[`ContentSplit::pane_split_x`] ＋ 境界の
-    /// 余白 `gap`）、上端はタブ帯の下。`area` は [`LayoutState::pane_content_rect`]。
+    /// The range that the **file list** of the new (right) pane occupies when made dual-pane (the
+    /// mark of #1497). The left edge uses the same formula as the right pane of `DualPaneLayout`
+    /// ([`ContentSplit::pane_split_x`] + the boundary margin `gap`), and the top edge is below
+    /// the tab band. `area` is [`LayoutState::pane_content_rect`].
     ///
     /// [`LayoutState::pane_content_rect`]:
     ///     crate::presentation::windows::window_state::LayoutState::pane_content_rect
@@ -459,8 +488,8 @@ impl MainWindowLayout {
         }
     }
 
-    /// 境界の余白（物理 px）。[`Self::split_preview_rect`] の `gap` に渡す。配置
-    /// （`content_split` / `DualPaneLayout`）と同じ値。
+    /// The boundary margin (physical px). Passed to `gap` of [`Self::split_preview_rect`]. The
+    /// same value as the placement (`content_split` / `DualPaneLayout`).
     pub(crate) fn pane_gap(state: &WindowState) -> i32 {
         state.ui.theme_state.theme.scale(layout::SIDE_MARGIN)
     }
@@ -501,7 +530,7 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        // 境界は layout_content と同じ計算から引く（#1747）。
+        // The boundary is derived from the same calculation as layout_content (#1747).
         let split = Self::content_split(state, width);
         let tolerance = state
             .ui
@@ -509,7 +538,7 @@ impl MainWindowLayout {
             .theme
             .scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
 
-        // Check Preview Splitter（右端プレビューペインの左境界・#796）。
+        // Check Preview Splitter (the left boundary of the preview pane at the right edge, #796).
         if split.preview_width > 0 && (x - split.preview_split_x).abs() < tolerance {
             state.ui.layout_state.is_dragging_preview_splitter = true;
             unsafe {
@@ -578,7 +607,7 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        // 境界は layout_content と同じ計算から引く（#1747）。
+        // The boundary is derived from the same calculation as layout_content (#1747).
         let split = Self::content_split(state, width);
         let theme = &state.ui.theme_state.theme;
         let dpi = theme.dpi() as i32;
@@ -613,7 +642,8 @@ impl MainWindowLayout {
         // Handle Tree Resize
         if state.ui.layout_state.is_dragging_tree_splitter && split.work_width > 0 {
             let mut new_pos = x as f32 / split.work_width as f32;
-            // 上限 50%（ツリーが一覧を押し潰さないように）。範囲は config からの復元と共有する（#1420）。
+            // Upper limit 50% (so that the tree does not crush the file list). The range is
+            // shared with the restore from config (#1420).
             new_pos = new_pos.clamp(layout::TREE_SPLITTER_MIN, layout::TREE_SPLITTER_MAX);
             state.ui.layout_state.tree_splitter_pos = new_pos;
             unsafe {
@@ -641,9 +671,10 @@ impl MainWindowLayout {
             }
         }
 
-        // Handle Preview Resize（#796）: 右端から x までを幅とし、論理px で保持する。境界 x の
-        // 定義（`ContentSplit::preview_split_x` ＝ `width - preview_width`）の逆算。ウィンドウ幅の
-        // 70% を上限、`PREVIEW_MIN_WIDTH_PX` を下限にクランプする。
+        // Handle Preview Resize (#796): the width is taken from the right edge to x and held in
+        // logical px. This is the inverse of the definition of the boundary x
+        // (`ContentSplit::preview_split_x` = `width - preview_width`). It is clamped with 70% of
+        // the window width as the upper limit and `PREVIEW_MIN_WIDTH_PX` as the lower limit.
         if state.ui.layout_state.is_dragging_preview_splitter && width > 0 {
             let max_phys = (width * 7 / 10).max(1);
             let new_phys = (width - x).clamp(0, max_phys);
@@ -660,8 +691,9 @@ impl MainWindowLayout {
     }
 }
 
-/// パンくずバーの高さ（#2609）。COMBOBOX の可視部の実高さがあればそれに合わせ、行の高さ
-/// （`ab_height`）を超える値は行からはみ出さないよう切り詰める。取れなければ行の高さ。
+/// The height of the breadcrumb bar (#2609). If the real height of the COMBOBOX's visible part is
+/// available, it matches that, and a value exceeding the row height (`ab_height`) is truncated so
+/// that it does not stick out of the row. If it cannot be obtained, the row height.
 fn breadcrumb_height(ab_height: i32, combo_visible: Option<i32>) -> i32 {
     combo_visible
         .filter(|&h| h > 0)
@@ -685,11 +717,11 @@ mod tests {
         windows::Win32::Foundation::POINT { x, y }
     }
 
-    /// 落とし先は一覧面の右端 1/4 だけ（#1497）。左 3/4・面の外・タブ帯の高さ（面の上）は
-    /// 受けない。
+    /// The drop target is only the right 1/4 of the file list surface (#1497). The left 3/4,
+    /// outside the surface, and the height of the tab band (above the surface) are not accepted.
     #[test]
     fn split_drop_zone_accepts_only_the_right_quarter() {
-        // 幅 400 の 1/4 = 100 → x は 400..500。
+        // 1/4 of width 400 = 100 → x is 400..500.
         assert!(MainWindowLayout::split_drop_zone(area(), pt(400, 60)));
         assert!(MainWindowLayout::split_drop_zone(area(), pt(499, 449)));
         assert!(!MainWindowLayout::split_drop_zone(area(), pt(399, 200)));
@@ -702,7 +734,8 @@ mod tests {
         ));
     }
 
-    /// 目印は 2 ペイン時の右ペインの左端（`pane_split_x` ＋ 余白）から右端まで。
+    /// The mark runs from the left edge of the right pane in dual-pane mode (`pane_split_x` + the
+    /// margin) to the right edge.
     #[test]
     fn split_preview_rect_starts_at_pane_split() {
         let rect = MainWindowLayout::split_preview_rect(area(), 0.5, 2);
@@ -723,25 +756,28 @@ mod tests {
             )
             .left,
             split.pane_split_x(0.37),
-            "ペイン境界と同じ式であるべき"
+            "should be the same formula as the pane boundary"
         );
     }
 
     #[test]
     fn breadcrumb_height_follows_the_combobox_visible_height() {
-        // 144dpi の実測（39 指定で可視部 38）。島の下端を COMBOBOX とそろえる。
+        // Measured at 144dpi (visible part 38 with 39 specified). Align the bottom of the island
+        // with the COMBOBOX.
         assert_eq!(breadcrumb_height(39, Some(38)), 38);
-        // 取れないときは行の高さ。
+        // When it cannot be obtained, the row height.
         assert_eq!(breadcrumb_height(39, None), 39);
         assert_eq!(breadcrumb_height(39, Some(0)), 39);
-        // 行より高い COMBOBOX（大きいフォント）でも帯の下の行へはみ出さない。
+        // Even a COMBOBOX taller than the row (large font) does not stick out into the row below
+        // the band.
         assert_eq!(breadcrumb_height(39, Some(45)), 39);
     }
 
-    /// ツールバーを隠す対象に DriveBar が入っていること（#1505）。
+    /// DriveBar is included in the targets that hide the toolbar (#1505).
     ///
-    /// DriveBar は帯の子ではなく**兄弟**なので、`tb.get_handle()` だけを隠すと縮んだ帯の上に
-    /// ドライブのコンボが取り残される。実機で一度やった事故なので、ここで固定する。
+    /// DriveBar is a **sibling** of the band, not its child, so hiding only `tb.get_handle()`
+    /// leaves the drive combo behind on the shrunken band. This accident happened once on a real
+    /// machine, so it is pinned down here.
     #[test]
     fn the_band_hides_the_drive_bar_too() {
         use crate::tests::mocks::MockToolbar;
@@ -760,11 +796,12 @@ mod tests {
         assert_eq!(
             targets,
             vec![bar, drive],
-            "帯と DriveBar の両方が表示切替の対象であること（DriveBar は帯の兄弟）"
+            "both the band and DriveBar are targets of the visibility switch (DriveBar is a sibling of the band)"
         );
     }
 
-    /// DriveBar を持たない実装（生成に失敗した場合）でも帯だけは対象に残る（#1505）。
+    /// Even an implementation without DriveBar (when its creation failed) keeps the band alone as
+    /// a target (#1505).
     #[test]
     fn the_band_still_hides_itself_without_a_drive_bar() {
         use crate::presentation::components::specs::DriveBarOperation;
@@ -813,7 +850,8 @@ mod tests {
         assert_eq!(targets, vec![bar]);
     }
 
-    /// `Theme::scale`（`theme.rs`）と同じ換算。DPI を振って境界を組み立てるために置く。
+    /// The same conversion as `Theme::scale` (`theme.rs`). Provided to build boundaries while
+    /// varying the DPI.
     fn scaled(value: i32, dpi: i32) -> i32 {
         value * dpi / 96
     }
@@ -830,27 +868,30 @@ mod tests {
 
     const DPIS: [i32; 4] = [96, 120, 144, 192];
 
-    /// プレビュー境界に**親ウィンドウのクライアント画素が露出する**（#1747 の中身）。
+    /// **The parent window's client pixels are exposed** at the preview boundary (the substance of
+    /// #1747).
     ///
-    /// 一覧の右端がホストの左端と同じ x だと、その帯には子ウィンドウしか居らず親へ
-    /// `WM_MOUSEMOVE` / `WM_LBUTTONDOWN` が届かない＝ヒットテストのコードが在っても実マウスから
-    /// 到達できない。**幅の値ではなく「隙間が空いているか」を見る**のはそのため。
+    /// If the right edge of the file list is at the same x as the left edge of the host, only
+    /// child windows are in that band and neither `WM_MOUSEMOVE` nor `WM_LBUTTONDOWN` reaches the
+    /// parent, i.e. even though the hit-test code exists it cannot be reached from a real mouse.
+    /// That is why this **looks at "whether a gap is open", not at the width value**.
     #[test]
     fn the_preview_boundary_exposes_a_band_of_the_parent_window() {
         for dpi in DPIS {
             let gap = scaled(layout::SIDE_MARGIN, dpi);
             let split = split_at(dpi, 1600, scaled(320, dpi), true);
 
-            assert!(gap > 0, "dpi={dpi}: 余白が 0 では帯が作れない");
+            assert!(gap > 0, "dpi={dpi}: a gap of 0 cannot make a band");
             assert_eq!(
                 split.content_x + split.content_width,
                 split.preview_split_x - gap,
-                "dpi={dpi}: 一覧の右端がプレビュー境界に接している（親へマウスが届かない）"
+                "dpi={dpi}: the file list's right edge touches the preview boundary (the mouse does not reach the parent)"
             );
         }
     }
 
-    /// 露出帯のどの x でも境界のヒット判定に入る（帯が広すぎて掴めない x が無い）。
+    /// Every x in the exposed band falls within the boundary's hit test (there is no x that cannot
+    /// be grabbed because the band is too wide).
     #[test]
     fn every_x_in_the_exposed_band_hits_the_preview_splitter() {
         for dpi in DPIS {
@@ -861,13 +902,14 @@ mod tests {
             for x in (split.preview_split_x - gap)..split.preview_split_x {
                 assert!(
                     (x - split.preview_split_x).abs() < tolerance,
-                    "dpi={dpi}: 露出帯の x={x} が判定範囲の外（掴めない画素が残る）"
+                    "dpi={dpi}: x={x} of the exposed band is outside the hit range (pixels that cannot be grabbed remain)"
                 );
             }
         }
     }
 
-    /// ツリー境界の露出帯は従来どおり `SIDE_MARGIN`（プレビュー側を直した巻き添えで消えない）。
+    /// The tree boundary's exposed band is `SIDE_MARGIN` as before (it does not disappear as
+    /// collateral of fixing the preview side).
     #[test]
     fn the_tree_boundary_keeps_its_exposed_band() {
         for dpi in DPIS {
@@ -877,12 +919,13 @@ mod tests {
             assert_eq!(
                 split.content_x - split.tree_width,
                 gap,
-                "dpi={dpi}: ツリー境界の帯が変わった"
+                "dpi={dpi}: the tree boundary's band changed"
             );
         }
     }
 
-    /// プレビュー非表示なら境界そのものが無いので、右端に余白を取らない。
+    /// If the preview is hidden there is no boundary at all, so no margin is taken at the right
+    /// edge.
     #[test]
     fn a_hidden_preview_pane_takes_no_margin() {
         let split = split_at(144, 1600, 0, true);
@@ -891,10 +934,11 @@ mod tests {
         assert_eq!(split.content_x + split.content_width, 1600);
     }
 
-    /// ツリー非表示なら一覧は左端から始まる。
+    /// If the tree is hidden, the file list starts at the left edge.
     ///
-    /// ヒットテスト側だけ `tree_width + gap`（ツリーが無くても `gap`）を使っており、ペイン境界の
-    /// 判定が layout と食い違っていた。境界の計算を 1 つにしたので値も一致する（#1747）。
+    /// Only the hit-test side used `tree_width + gap` (`gap` even without a tree), so the pane
+    /// boundary determination disagreed with the layout. The boundary calculation is now a single
+    /// one, so the values agree too (#1747).
     #[test]
     fn a_hidden_tree_view_starts_the_content_at_the_left_edge() {
         let split = split_at(144, 1600, scaled(320, 144), false);
@@ -904,19 +948,24 @@ mod tests {
         assert_eq!(split.content_width, split.work_width);
     }
 
-    /// ドラッグで指した x に境界が戻る（`handle_mouse_move` の逆算 `width - x` と往復する）。
+    /// Dragging puts the boundary back on the x that was pointed at (it round-trips with the
+    /// inverse `width - x` in `handle_mouse_move`).
     #[test]
     fn dragging_to_an_x_puts_the_boundary_back_on_that_x() {
         let width = 1600;
         for x in [500, 900, 1277] {
-            let preview_width = width - x; // handle_mouse_move の new_phys
+            let preview_width = width - x; // new_phys in handle_mouse_move
             let split = ContentSplit::new(width, 3, preview_width, true, 0.25);
 
-            assert_eq!(split.preview_split_x, x, "境界がドラッグ位置とずれる");
+            assert_eq!(
+                split.preview_split_x, x,
+                "the boundary is off the drag position"
+            );
         }
     }
 
-    /// 上限（クライアント幅の 70%）までプレビューを広げても、一覧が消えない。
+    /// Even widening the preview to the upper limit (70% of the client width) does not make the
+    /// file list disappear.
     #[test]
     fn the_widest_preview_pane_still_leaves_room_for_the_list() {
         for dpi in DPIS {
@@ -925,12 +974,13 @@ mod tests {
 
             assert!(
                 split.content_width > 0,
-                "dpi={dpi}: 一覧の幅が無くなった（掴む相手も消える）"
+                "dpi={dpi}: the file list has no width left (nothing to grab either)"
             );
         }
     }
 
-    /// 別窓で出している間（#1443）はドックを取らない。落ちる＝別窓にしても一覧が狭いまま。
+    /// While shown in a separate window (#1443), no dock is reserved. Fails when: the file list
+    /// stays narrow even with the separate window.
     #[test]
     fn the_dock_has_no_width_while_floating() {
         use crate::presentation::components::preview_host::{PreviewColors, PreviewHost};
@@ -957,12 +1007,12 @@ mod tests {
                 None,
             )
         }
-        .expect("message-only な親ウィンドウ");
+        .expect("message-only parent window");
         let colors =
             PreviewColors::from_tokens(&ColorTokens::new(false, AccentColors::DEFAULT), false);
         let mut state = create_test_state();
         state.ui.ui_components.preview_host =
-            Some(PreviewHost::create(parent, colors).expect("プレビューホスト"));
+            Some(PreviewHost::create(parent, colors).expect("preview host"));
         state.ui.layout_state.preview_visible = true;
 
         assert!(MainWindowLayout::preview_pane_width(&state, 1600) > 0);
