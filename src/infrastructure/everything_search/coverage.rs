@@ -120,7 +120,7 @@ impl IndexSettings {
         s
     }
 
-    /// Whether everything under the base `base_prefix` (in the form `C:\base\`;
+    /// Whether **everything** under the base `base_prefix` (in the form `C:\base\`;
     /// [`super::syntax::base_prefix`]) can be said to be in the index. If not, returns the reason
     /// (an English sentence for the log).
     pub fn covers_fully(&self, base_prefix: &str) -> Result<(), String> {

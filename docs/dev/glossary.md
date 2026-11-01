@@ -185,7 +185,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 起動先 | launch target | | The program a launcher starts (a terminal, an external application, a user command). |
 | 番兵 | sentinel | | A value placed to mark the end or the absence of something, so that a check can tell it from a real value. |
 | 被覆 | coverage | `everything_search::coverage` | Whether Everything's index covers the whole base of a search, which decides whether the search may be answered from it. |
-| 世代 (backup) | generation | `.bak` | One of the kept copies of the settings file, written before an overwrite so that a broken save can be rolled back. |
+| 世代 | generation | `.bak` | One of the kept copies of the settings file, written before an overwrite so that a broken save can be rolled back. Not the *generation guard*. |
 | フラット id 系 / パスベース | flat-id kinds / path-based kinds | `CloudProvider` | Cloud services that address an item by an id with no path (Google Drive, Box) versus by a path (Dropbox). |
 | 基準タブ | reference tab | | The tab a tab command acts on: the tab that was right-clicked, or the active tab when run as a command. |
 | 照合語 | matching word | | The text typed into an instant filter, matched against item names. |
