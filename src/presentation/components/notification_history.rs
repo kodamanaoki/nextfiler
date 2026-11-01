@@ -1,33 +1,38 @@
-//! トースト通知の履歴（#1411）。
+//! The history of toast notifications (#1411).
 //!
-//! トーストは既定 3 秒で自動消去され、消えた後に内容を確かめる手段が無かった。ここは
-//! [`ToastManager::show`] が出した通知を種別・本文・発生時刻の組で溜めておく固定長の
-//! リングバッファで、[`notification_history_dialog`] が一覧に出す。
+//! A toast is dismissed automatically after 3 seconds by default, and once it was gone there was
+//! no way to check what it had said. This is a fixed-length ring buffer that accumulates the
+//! notifications [`ToastManager::show`] issued as (kind, body, time of occurrence) triples, and
+//! [`notification_history_dialog`] lists them.
 //!
-//! # 記録点は 1 つ
+//! # There is one recording point
 //!
-//! トーストのウィンドウを作るのは [`ToastManager::show`] の `CreateWindowExW` だけで、
-//! ウィンドウクラス `NextFilerToast` もそのモジュールに閉じている。約 50 か所ある
-//! 呼び出し元はすべて `show()` を通るので、記録もそこ 1 か所で足りる——入口の数だけ
-//! 記録を散らすと、次に足された呼び出し元が黙って履歴から漏れる。
+//! The only place that creates a toast window is the `CreateWindowExW` in
+//! [`ToastManager::show`], and the window class `NextFilerToast` is also confined to that
+//! module. All of the roughly 50 callers go through `show()`, so recording at that one place is
+//! enough — scattering the recording over as many entry points as there are would let the next
+//! caller that gets added silently drop out of the history.
 //!
-//! # 履歴に載らないもの
+//! # What does not appear in the history
 //!
-//! `UIState::toast_manager` は親 `HWND` の確定後に初期化されるため、それより前の通知は
-//! `show()` を通らない。`ErrorPresenter` の通知はその状態ではモーダルダイアログへ
-//! フォールバックし、更新通知（#803）と設定フォールバック通知（#1290）はログだけ残して
-//! 返る。**トーストとして出なかったものは履歴にも載らない**——履歴は「消えたトーストの
-//! 控え」であって、通知の全記録ではない（永続的な操作ログは #1449 の担当）。
+//! `UIState::toast_manager` is initialized after the parent `HWND` is settled, so notifications
+//! before that do not go through `show()`. In that state the notifications of `ErrorPresenter`
+//! fall back to a modal dialog, and the update notification (#803) and the settings fallback
+//! notification (#1290) only leave a log entry and return. **What was not shown as a toast does
+//! not appear in the history either** — the history is "a note of the toasts that went away",
+//! not a full record of notifications (a persistent operation log is #1449's job).
 //!
-//! # 本文は記録時のロケールで凍る
+//! # The body is frozen in the locale at the time of recording
 //!
-//! 溜めるのは解決済みの文字列で、キーと引数は持たない（[`ToastOptions`] が受け取るのが
-//! `String` のため）。表示中のトーストが作成時の配色を凍結する（#1108）のと同じ扱いで、
-//! ロケールを切り替えても既に積んだ行の言語は変わらない。
+//! What is accumulated is the resolved string; the key and the arguments are not kept
+//! ([`ToastOptions`] receives a `String`). It is handled the same way as a displayed toast
+//! freezing its colors at creation (#1108): switching the locale does not change the language of
+//! rows that are already stacked.
 //!
-//! [`ToastOptions::click_uri`] も控えない。更新通知（#803）と設定フォールバック通知（#1290）は
-//! クリックで開く先（リリースページ／退避先フォルダー）を持つが、**履歴からはそこへ行けない**
-//! ——読めるのは本文だけ。
+//! [`ToastOptions::click_uri`] is not noted either. The update notification (#803) and the
+//! settings fallback notification (#1290) have a destination that opens on click (the release
+//! page / the set-aside folder), but **the history cannot take you there** — only the body can be
+//! read.
 //!
 //! [`ToastOptions::click_uri`]: super::toast_notification::ToastOptions::click_uri
 //!
@@ -41,36 +46,38 @@ use chrono::{DateTime, Local};
 
 use super::toast_notification::ToastKind;
 
-/// 保持する通知の上限件数。
+/// The maximum number of notifications kept.
 ///
-/// 固定値から始める（#1411 の提案どおり）。設定にしないのは、増やしたいという要望が
-/// 出てから足すほうが、使われない設定項目を 1 つ増やすより安いため。
+/// Start with a fixed value (as #1411 proposed). It is not a setting because adding one after
+/// someone asks to raise it is cheaper than adding one more setting item that nobody uses.
 pub const NOTIFICATION_HISTORY_CAPACITY: usize = 50;
 
-/// 一覧に出す時刻の書式。
+/// The format of the time shown in the list.
 ///
-/// アプリ全体の日時表示（更新日時の列・プロパティ・プレビュー）は `%Y/%m/%d %H:%M` で
-/// 揃えてあるが、ここだけ**秒まで**出す。同じ 1 分の中に複数のトーストが出るのは普通で、
-/// 分までだと同時刻の行が並んで前後関係が読めなくなる。
+/// The date-time display across the app (the modified-time column, properties, preview) is
+/// aligned on `%Y/%m/%d %H:%M`, but only here it goes **down to the seconds**. Several toasts
+/// appearing within the same minute is normal, and with minutes only, rows of the same time
+/// would line up and their order could not be read.
 const TIME_FORMAT: &str = "%Y/%m/%d %H:%M:%S";
 
-/// 履歴 1 件。
+/// One history entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRecord {
-    /// トーストの種別（一覧の「種別」列）。
+    /// The kind of toast (the "Kind" column of the list).
     pub kind: ToastKind,
-    /// 表示した本文（解決済み）。
+    /// The body that was shown (resolved).
     pub message: String,
-    /// 発生時刻。
+    /// The time of occurrence.
     pub at: DateTime<Local>,
 }
 
-/// 直近 [`NOTIFICATION_HISTORY_CAPACITY`] 件の通知を保持するリングバッファ。
+/// A ring buffer that keeps the latest [`NOTIFICATION_HISTORY_CAPACITY`] notifications.
 ///
-/// 永続化はしない（セッション内のみ）。
+/// Not persisted (within the session only).
 #[derive(Default)]
 pub struct NotificationHistory {
-    /// 古い順。上限を超えたら先頭（最古）から落とす。
+    /// Oldest first. When the capacity is exceeded, entries are dropped from the front (the
+    /// oldest).
     entries: VecDeque<NotificationRecord>,
 }
 
@@ -79,18 +86,20 @@ impl NotificationHistory {
         Self::default()
     }
 
-    /// いま出した通知を記録する。
+    /// Records the notification that was just shown.
     pub fn push(&mut self, kind: ToastKind, message: impl Into<String>) {
         self.push_at(kind, message, Local::now());
     }
 
-    /// 時刻を指定して記録する。
+    /// Records with a given time.
     ///
-    /// 実運用では [`push`](Self::push) が `Local::now()` を渡す。時刻を引数に出しておくのは、
-    /// 並び順と書式を**現在時刻に依存せず**単体テストで固定できるようにするため。
+    /// In production [`push`](Self::push) passes `Local::now()`. The time is exposed as an
+    /// argument so that the order and the format can be pinned in unit tests **without depending
+    /// on the current time**.
     pub fn push_at(&mut self, kind: ToastKind, message: impl Into<String>, at: DateTime<Local>) {
-        // 上限に達していたら最古から落とす。`while` なのは上限を下げる改修が入っても
-        // 溢れたぶんを 1 回で吐けるようにするため（`if` だと 1 件ずつしか減らない）。
+        // When the capacity is reached, drop from the oldest. It is a `while` so that even if a
+        // change lowers the capacity, the overflow is drained in one go (an `if` would reduce
+        // the count by only one at a time).
         while self.entries.len() >= NOTIFICATION_HISTORY_CAPACITY {
             self.entries.pop_front();
         }
@@ -101,14 +110,14 @@ impl NotificationHistory {
         });
     }
 
-    /// 新しい順に走査する（一覧の並び順）。
+    /// Iterates newest first (the order of the list).
     pub fn newest_first(&self) -> impl DoubleEndedIterator<Item = &NotificationRecord> {
         self.entries.iter().rev()
     }
 }
 
-/// 種別の表示名。i18n の解決は呼び出し側で済ませてここへ渡す
-/// （`transfer_report_controller::ReportLabels` と同じ形）。
+/// The display names of the kinds. The caller resolves the i18n and passes the result here (the
+/// same shape as `transfer_report_controller::ReportLabels`).
 pub struct KindLabels<'a> {
     pub info: &'a str,
     pub success: &'a str,
@@ -117,7 +126,7 @@ pub struct KindLabels<'a> {
 }
 
 impl KindLabels<'_> {
-    /// 種別に対応する表示名。
+    /// The display name for a kind.
     pub fn of(&self, kind: ToastKind) -> &str {
         match kind {
             ToastKind::Info => self.info,
@@ -128,7 +137,7 @@ impl KindLabels<'_> {
     }
 }
 
-/// 一覧の 1 行（「時刻 / 種別 / 内容」）。
+/// One row of the list ("Time / Kind / Message").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryRow {
     pub time: String,
@@ -136,11 +145,11 @@ pub struct HistoryRow {
     pub message: String,
 }
 
-/// 一覧の行を**新しい順**に組む。
+/// Builds the rows of the list **newest first**.
 ///
-/// Win32 のコントロールを作らずに並びと書式を単体テストで押さえられるよう、ダイアログ本体
-/// から切り離した純粋関数にしてある（`transfer_report_dialog` / `sync_preview_dialog` /
-/// `file_verify_dialog` と同じ形）。
+/// It is a pure function separated from the dialog body so that the order and the format can be
+/// pinned in unit tests without creating Win32 controls (the same shape as
+/// `transfer_report_dialog` / `sync_preview_dialog` / `file_verify_dialog`).
 pub fn history_rows(history: &NotificationHistory, labels: &KindLabels<'_>) -> Vec<HistoryRow> {
     history
         .newest_first()
@@ -157,12 +166,13 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// テスト用の固定時刻。`Local::now()` を使うと書式の検査が実行時刻に依存する。
+    /// A fixed time for tests. With `Local::now()` the format check would depend on the time of
+    /// the run.
     fn at(second: u32) -> DateTime<Local> {
         Local
             .with_ymd_and_hms(2026, 8, 30, 9, 5, second)
             .single()
-            .expect("固定の日時がローカル時間で一意に決まらない")
+            .expect("the fixed date and time are not unique in local time")
     }
 
     fn labels() -> KindLabels<'static> {
@@ -174,7 +184,7 @@ mod tests {
         }
     }
 
-    /// 上限までは 1 件も落とさない。
+    /// Nothing is dropped up to the capacity.
     #[test]
     fn it_keeps_every_entry_up_to_the_capacity() {
         let mut history = NotificationHistory::new();
@@ -183,11 +193,11 @@ mod tests {
         }
         let rows = history_rows(&history, &labels());
         assert_eq!(rows.len(), NOTIFICATION_HISTORY_CAPACITY);
-        // 最古（"0"）がまだ居る＝上限ちょうどでは落とさない。
+        // The oldest ("0") is still there = nothing is dropped at exactly the capacity.
         assert_eq!(rows.last().map(|r| r.message.as_str()), Some("0"));
     }
 
-    /// 上限を超えたら**最古から**落ちる。件数は増えない。
+    /// Once the capacity is exceeded, entries drop **from the oldest**. The count does not grow.
     #[test]
     fn it_drops_the_oldest_entry_once_the_capacity_is_exceeded() {
         let mut history = NotificationHistory::new();
@@ -201,20 +211,20 @@ mod tests {
         assert_eq!(
             messages.len(),
             NOTIFICATION_HISTORY_CAPACITY,
-            "上限を超えても件数は上限のまま"
+            "the count stays at the capacity even when it is exceeded"
         );
         assert!(
             !messages.contains(&"0".to_string()),
-            "最古の 1 件が落ちていない: {messages:?}"
+            "the oldest entry was not dropped: {messages:?}"
         );
         assert!(
             messages.contains(&NOTIFICATION_HISTORY_CAPACITY.to_string()),
-            "最新の 1 件が入っていない: {messages:?}"
+            "the newest entry is missing: {messages:?}"
         );
     }
 
-    /// 一覧は新しい順。積んだ順のまま出すと、直近の通知を見るのに毎回いちばん下まで
-    /// スクロールすることになる。
+    /// The list is newest first. If it were shown in the order stacked, seeing the latest
+    /// notification would mean scrolling to the very bottom every time.
     #[test]
     fn rows_are_listed_newest_first() {
         let mut history = NotificationHistory::new();
@@ -227,7 +237,8 @@ mod tests {
         assert_eq!(messages, vec!["3 番目", "2 番目", "1 番目"]);
     }
 
-    /// 時刻は秒まで出す。分までだと同じ 1 分に出た通知の前後関係が読めない。
+    /// The time goes down to the seconds. With minutes only, the order of notifications shown
+    /// within the same minute cannot be read.
     #[test]
     fn the_time_column_carries_seconds() {
         let mut history = NotificationHistory::new();
@@ -238,8 +249,8 @@ mod tests {
         assert_eq!(rows[0].time, "2026/08/30 09:05:07");
     }
 
-    /// 種別は 4 つとも別々のラベルへ写る。1 つでも取り違えると、エラーが情報に化けて
-    /// 「見逃すと困る通知」が一覧の中で埋もれる。
+    /// All four kinds map to separate labels. If even one is mixed up, an error turns into
+    /// information and a "notification that must not be missed" gets buried in the list.
     #[test]
     fn every_kind_maps_to_its_own_label() {
         let labels = labels();
@@ -255,7 +266,8 @@ mod tests {
         assert_eq!(mapped, vec!["I", "S", "W", "E"]);
     }
 
-    /// 種別は行にもそのまま載る（`of` が正しくても行の組み立てで落とせば意味がない）。
+    /// The kind also lands in the row as is (it is pointless for `of` to be right if building the
+    /// row drops it).
     #[test]
     fn rows_carry_the_kind_label() {
         let mut history = NotificationHistory::new();
@@ -265,7 +277,8 @@ mod tests {
         assert_eq!(rows[0].kind, "E");
     }
 
-    /// 空の履歴は 0 行。ダイアログ側の空表示はこれを見て切り替える。
+    /// An empty history produces 0 rows. The dialog switches to its empty display by looking at
+    /// this.
     #[test]
     fn an_empty_history_produces_no_rows() {
         let history = NotificationHistory::new();

@@ -1,27 +1,27 @@
-//! ジョブ一覧の行組み立て（#2019）。
+//! Building the rows of the job list (#2019).
 //!
-//! [`JobManager::list_jobs`] が返す記述子（#2018）と、UI 側が投入時に控えた操作ラベル
-//! （[`OpLabel`]）を突き合わせて、一覧の 1 行を作る純粋な部分。Win32 のコントロールを
-//! 作らずに、絞り込み・並び・書式をユニットテストで押さえられる
-//! （`notification_history::history_rows` と同じ形）。
+//! The pure part that makes one row of the list by matching the descriptors returned by
+//! [`JobManager::list_jobs`] (#2018) with the operation labels ([`OpLabel`]) the UI side noted at
+//! submission. Filtering, order and format can be pinned by unit tests without creating Win32
+//! controls (the same shape as `notification_history::history_rows`).
 //!
-//! 器のほうは [`job_list_dialog`](crate::presentation::dialogs::job_list_dialog)。
+//! The container is [`job_list_dialog`](crate::presentation::dialogs::job_list_dialog).
 //!
-//! # 内部の読み取りジョブは載せない
+//! # Internal read jobs are not listed
 //!
-//! `list_jobs()` は**未完了のジョブを全部**返すので、ディレクトリ列挙・ツリー展開・
-//! ロール解決・背景ソート・プレビュー生成といった、利用者が起こしたのではない読み取り
-//! ジョブまで含まれる。これらはナビゲーションのたびに出入りするため、そのまま並べると
-//! 一覧が数百 ms ごとに湧いては消える行で埋まり、「いま何を待っているのか」という
-//! 一覧の目的が失われる。
+//! `list_jobs()` returns **all unfinished jobs**, so it includes read jobs the user did not
+//! start: directory listing, tree expansion, role resolution, background sorting and preview
+//! generation. They come and go on every navigation, so listing them as they are would fill the
+//! list with rows that spring up and vanish every few hundred ms, and the list would lose its
+//! purpose of showing "what am I waiting for right now".
 //!
-//! 絞り込みは [`is_user_visible`] が [`completion_route`] だけで決める。
-//! **op 種別を列挙しない**——`define_file_ops!` が完了通知の扱いを宣言する単一ソースなので、
-//! そこから引けば新しい op を足しても分類が自動で付く（列挙を書くと、足した op が
-//! どちらにも入らないまま黙って落ちる）。境目は
-//! [`CompletionRoute::Dedicated`]（結果を専用メッセージで運び、進捗ダイアログも
-//! processing カウントも使わないもの）で、これは `processing_tasks_count` が数える集合の
-//! 補集合でもある。
+//! [`is_user_visible`] decides the filtering from [`completion_route`] alone. **It does not
+//! enumerate op types** — `define_file_ops!` is the single source that declares how a completion
+//! notification is handled, so deriving from it classifies a new op automatically (if an
+//! enumeration were written, an added op would silently drop out without falling into either
+//! class). The boundary is [`CompletionRoute::Dedicated`] (those that carry their result in a
+//! dedicated message and use neither the progress dialog nor the processing count), which is
+//! also the complement of the set that `processing_tasks_count` counts.
 //!
 //! [`JobManager::list_jobs`]: crate::application::job_manager::JobManager::list_jobs
 //! [`completion_route`]: crate::application::job_manager::file_op::completion_route
@@ -35,85 +35,96 @@ use crate::application::job_manager::{JobDescriptor, JobId, JobStatus};
 use crate::presentation::components::job_history::CompletedRow;
 use crate::presentation::windows::window_state::OpLabel;
 
-/// 投入時刻の書式。
+/// The format of the submission time.
 ///
-/// 通知履歴（`notification_history`）が `%Y/%m/%d %H:%M:%S` なのに対し、ここは**時刻だけ**に
-/// する。一覧に載るのは未完了のジョブ——投入から数秒〜数分のものだけ——なので日付は常に
-/// 同じ値になり、列幅を食うだけで何も区別しない。
+/// Whereas the notification history (`notification_history`) uses `%Y/%m/%d %H:%M:%S`, this one
+/// uses **the time only**. The list shows unfinished jobs — only ones a few seconds to a few
+/// minutes past submission — so the date is always the same value, takes up column width and
+/// distinguishes nothing.
 const TIME_FORMAT: &str = "%H:%M:%S";
 
-/// 一覧に出す 1 行。
+/// One row shown in the list.
 ///
-/// 文字列はすべて解決済み。同じ内容の再構築を検出して貼り直しを省くため（[`PartialEq`]）、
-/// 器の側は前回の行と等値比較してから ListView を触る。
+/// All strings are resolved. To detect a rebuild with the same content and skip the re-paste
+/// ([`PartialEq`]), the container compares for equality with the previous rows before touching
+/// the ListView.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobRow {
-    /// キャンセルの宛先。**行番号ではなくこれで選択を復元する**——更新のたびに行は入れ替わる
-    /// ので、番号で覚えると別のジョブを中止しうる。
+    /// The target of cancellation. **The selection is restored with this, not with the row
+    /// number** — rows are swapped on every update, so remembering by number could cancel a
+    /// different job.
     pub id: JobId,
-    /// 種別（「コピー」「削除」…）。
+    /// The kind ("Copy", "Delete", …).
     pub operation: String,
-    /// 対象の要約（「report.txt ほか 3 件 → D:\backup」）。持たない操作では空。
+    /// A summary of the target ("report.txt and 3 more → D:\backup"). Empty for an operation
+    /// that has none.
     pub target: String,
-    /// 投入時刻（[`TIME_FORMAT`]）。
+    /// The submission time ([`TIME_FORMAT`]).
     pub submitted: String,
-    /// 待機中か実行中か。
+    /// Whether it is waiting or running.
     pub status: String,
 }
 
-/// 一覧が 1 回の更新で受け取る全部（#2020）。
+/// Everything the list receives in one update (#2020).
 ///
-/// 実行中・待機中の区画と完了の区画は**材料が違う**——前者は `JobManager::list_jobs()` と
-/// `pending_op_labels`、後者は `UIState::job_history`——が、器の側は 400ms のタイマー 1 本で
-/// 両方を取りに来るので、1 つの値にまとめて運ぶ。器は区画ごとに前回と等値比較して、変わった
-/// 側の ListView だけを貼り直す（完了が 1 件増えただけで実行中の選択が飛ばないように）。
+/// The running/waiting section and the completed section have **different material** — the
+/// former comes from `JobManager::list_jobs()` and `pending_op_labels`, the latter from
+/// `UIState::job_history` — but the container fetches both with a single 400ms timer, so they
+/// are carried together as one value. The container compares each section with the previous one
+/// for equality and re-pastes only the ListView that changed (so that the selection among the
+/// running jobs does not jump just because one completed job was added).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct JobListSnapshot {
-    /// 実行中・待機中（投入順）。
+    /// Running and waiting (in submission order).
     pub active: Vec<JobRow>,
-    /// 完了（新しい順）。
+    /// Completed (newest first).
     pub completed: Vec<CompletedRow>,
 }
 
-/// 状態列の表示名。i18n の解決は呼び出し側で済ませてここへ渡す
-/// （`notification_history::KindLabels` と同じ形）。
+/// The display names of the status column. The caller resolves the i18n and passes the result
+/// here (the same shape as `notification_history::KindLabels`).
 pub struct JobListLabels<'a> {
     pub queued: &'a str,
     pub running: &'a str,
-    /// 中止を頼んだが、まだ終わっていないジョブ。**`status` の 2 値とは別の軸**なので
-    /// 独立した文言を持つ（[`job_rows`] の doc を参照）。
+    /// A job whose cancellation was requested but has not finished yet. It is **an axis separate
+    /// from the two values of `status`**, so it has its own text (see the doc of [`job_rows`]).
     pub cancelling: &'a str,
 }
 
-/// この操作種別を一覧に出すか。
+/// Whether this operation type is shown in the list.
 ///
-/// 判断は [`completion_route`] 1 つに委ねる（モジュールコメント参照）。未知の値は
-/// `completion_route` の既定どおり `Generic` として扱われ、**出す側**へ倒れる——
-/// 分類し忘れた op が黙って消えるより、余分に出て気づくほうが直しやすい。
+/// The decision is left to [`completion_route`] alone (see the module comment). An unknown value
+/// is treated as `Generic` per the default of `completion_route` and falls to the **shown**
+/// side — an op that was forgotten in the classification is easier to fix when it shows up as an
+/// extra than when it silently disappears.
 pub fn is_user_visible(op_type: usize) -> bool {
     !matches!(completion_route(op_type), CompletionRoute::Dedicated)
 }
 
-/// 記述子と操作ラベルから一覧の行を組む。
+/// Builds the rows of the list from the descriptors and the operation labels.
 ///
-/// 並びは `jobs` の順そのまま。[`JobManager::list_jobs`] が `JobId` 昇順＝投入順で返すので、
-/// ここで並べ替えない（`submitted_at` で並べ直すと、同じ時刻に投入された 2 件の順が
-/// システムクロックの分解能次第で揺れる）。
+/// The order is exactly that of `jobs`. [`JobManager::list_jobs`] returns it in ascending
+/// `JobId` = submission order, so it is not re-sorted here (if re-sorted by `submitted_at`, the
+/// order of two jobs submitted at the same time would wobble depending on the resolution of the
+/// system clock).
 ///
-/// 状態の列は 3 値で、**中止の要求が最優先**になる。`JobStatus` は待機中か実行中かしか
-/// 持たず、`request_cancel` はトークンを立てるだけで registry を変えないので、旗を先に見ないと
-/// 中止を頼んだ行が「待機中」のまま何時間も居座る（先頭の転送が終わるまで）。
+/// The status column has three values, and **a cancellation request takes priority**.
+/// `JobStatus` has only waiting or running, and `request_cancel` only raises the token without
+/// changing the registry, so unless the flag is checked first, a row whose cancellation was
+/// requested stays "waiting" for hours (until the transfer at the head finishes).
 ///
-/// ラベルが無いジョブ（[`OpLabel`] を持たずに投入された経路）でも行は落とさない。種別は
-/// `op_type` から引ける（[`FileOperationLogic::get_operation_name`]）ので、**一覧から
-/// 消えるより名前だけでも出る**ほうがよい——キャンセルの入口はこの一覧しか無い。
+/// A job without a label (one submitted by a route that carries no [`OpLabel`]) is not dropped
+/// either. The kind can be looked up from `op_type`
+/// ([`FileOperationLogic::get_operation_name`]), and **showing just the name is better than
+/// vanishing from the list** — this list is the only entrance to cancellation.
 ///
-/// **文言の解決は引数で受ける**（`report_rows` と同じ形）。この関数の中で `fl!` を引くと、
-/// 同じテストバイナリの中で `i18n::init` を呼ぶテストが並行して走ったとき、2 回の
-/// 呼び出しの合間にローダーが差し替わって同じ入力から別の行ができる（#1663 と同じ型。
-/// `rows_compare_equal_when_nothing_changed` がフル `cargo test` で稀に落ちていた）。
-/// `operation_name_of` には本番なら [`FileOperationLogic::get_operation_name`] を渡し、
-/// テストでは純粋な閉包を渡す。
+/// **The resolution of text is received as an argument** (the same shape as `report_rows`). If
+/// `fl!` were looked up inside this function, then when tests that call `i18n::init` run in
+/// parallel in the same test binary, the loader would be swapped between two calls and different
+/// rows would come from the same input (the same type as #1663;
+/// `rows_compare_equal_when_nothing_changed` occasionally failed in the full `cargo test`). Pass
+/// [`FileOperationLogic::get_operation_name`] as `operation_name_of` in production, and a pure
+/// closure in tests.
 ///
 /// [`JobManager::list_jobs`]: crate::application::job_manager::JobManager::list_jobs
 /// [`FileOperationLogic::get_operation_name`]: crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic::get_operation_name
@@ -135,9 +146,10 @@ pub fn job_rows(
             let submitted = DateTime::<Local>::from(job.submitted_at)
                 .format(TIME_FORMAT)
                 .to_string();
-            // 中止の要求は `status` の 2 値の**外側**にある。待機中のジョブを中止しても
-            // registry は `Queued` のままなので（ワーカーが取り出すまで何も起きない）、
-            // ここで旗を先に見ないと「押しても何も起きないボタン」になる。
+            // A cancellation request is **outside** the two values of `status`. Even if a waiting
+            // job is canceled, the registry stays `Queued` (nothing happens until a worker takes
+            // it out), so unless the flag is checked first here, it becomes "a button that does
+            // nothing when pressed".
             let status = if job.cancel_requested {
                 status_labels.cancelling
             } else {
@@ -172,9 +184,10 @@ mod tests {
         }
     }
 
-    /// ラベルが無いジョブの種別名。**i18n を引かない**純粋な写像にしておく——`fl!` で
-    /// 引くと、同じバイナリ内で `i18n::init` を呼ぶテストの進み具合で期待値が揺れる。
-    /// `op_type` を綴りに含めるので、どの種別から引かれたかも読める。
+    /// The kind name for a job without a label. Keep it a pure mapping that **does not look up
+    /// i18n** — if looked up with `fl!`, the expected value would wobble with the progress of the
+    /// tests that call `i18n::init` in the same binary. It includes `op_type` in its spelling, so
+    /// which kind it was looked up from can also be read.
     fn op_name(op_type: usize) -> String {
         format!("op#{op_type}")
     }
@@ -201,10 +214,10 @@ mod tests {
         }
     }
 
-    /// 利用者が起こしたのではない読み取りジョブは一覧に出ない。
+    /// Read jobs that the user did not start do not appear in the list.
     ///
-    /// ここが緩むと、ナビゲーション・スクロール・選択変更のたびに湧いては消える行で
-    /// 一覧が埋まり、「いま何を待っているのか」が読めなくなる。
+    /// If this loosens, the list fills with rows that spring up and vanish on every navigation,
+    /// scroll and selection change, and "what am I waiting for right now" can no longer be read.
     #[test]
     fn dedicated_jobs_are_not_listed() {
         for op_type in [
@@ -219,7 +232,7 @@ mod tests {
         ] {
             assert!(
                 !is_user_visible(op_type),
-                "op_type={op_type} は内部の読み取りジョブなので一覧に出してはいけない"
+                "op_type={op_type} is an internal read job and must not be listed"
             );
         }
 
@@ -228,14 +241,16 @@ mod tests {
             descriptor(2, op::COPY_ITEMS, JobStatus::Queued),
         ];
         let rows = build_rows(&jobs, &HashMap::new());
-        assert_eq!(rows.len(), 1, "内部ジョブが行として残っている: {rows:?}");
+        assert_eq!(rows.len(), 1, "an internal job remains as a row: {rows:?}");
         assert_eq!(rows[0].id, JobId::from_raw(2));
     }
 
-    /// 利用者が起こした操作は、Concurrent レーンで走るものも含めて一覧に出る。
+    /// Operations the user started appear in the list, including those that run in the
+    /// Concurrent lane.
     ///
-    /// `HASH_FILES` / `FIND_DUPLICATES` / `SYNC_SCAN` / `APPLY_VIEW_PROPS` は Concurrent だが
-    /// 進捗ダイアログとキャンセルを使う＝待たされる対象なので、レーンで絞ると落ちる。
+    /// `HASH_FILES` / `FIND_DUPLICATES` / `SYNC_SCAN` / `APPLY_VIEW_PROPS` are Concurrent but use
+    /// the progress dialog and cancellation = things the user waits for, so filtering by lane
+    /// fails.
     #[test]
     fn user_visible_jobs_are_listed() {
         for op_type in [
@@ -267,26 +282,29 @@ mod tests {
         ] {
             assert!(
                 is_user_visible(op_type),
-                "op_type={op_type} は利用者が起こした操作なので一覧に出すこと"
+                "op_type={op_type} is an operation the user started, so it must be listed"
             );
         }
     }
 
-    /// **絞り込みが `completion_route` から導かれていること。**
+    /// **The filtering is derived from `completion_route`.**
     ///
-    /// op 種別を手で列挙する実装へ戻ると、宣言済みの範囲を外れた値（＝将来足される op）で
-    /// 食い違う。`completion_route` の未知値は `Generic` なので、列挙型の実装はそこを
-    /// 「出さない」側へ倒して落ちる。
+    /// If it goes back to an implementation that enumerates op types by hand, it disagrees on
+    /// values outside the declared range (= ops added in the future). An unknown value of
+    /// `completion_route` is `Generic`, so an enumerating implementation falls to the "not shown"
+    /// side there and fails.
     ///
-    /// 陽性対照を 2 つ置く——走査する範囲が宣言済みの op をすべて覆っていること
-    /// （上限が `FIND_DUPLICATES` より下だと、範囲内が全部同じ分類でも緑になる）と、
-    /// 覆った範囲に**両方の分類が現れる**こと（片側しか無ければ何も区別していない）。
+    /// Two positive controls are placed — that the scanned range covers every declared op (if
+    /// the upper bound is below `FIND_DUPLICATES`, it stays green even when everything in the
+    /// range has the same classification), and that **both classes appear** in the covered range
+    /// (if only one side exists, nothing is being distinguished).
     #[test]
     fn the_filter_is_derived_from_completion_route() {
         const UPPER: usize = 64;
-        // 宣言済みの op が走査範囲に収まっていること。`define_file_ops!` は宣言順に採番する
-        // ので、最後に宣言された op が上限より下なら全部入っている。定数どうしの比較なので
-        // コンパイル時に確かめる（範囲を広げ忘れたまま足された op は、この行で止まる）。
+        // The declared ops fit in the scanned range. `define_file_ops!` numbers in declaration
+        // order, so if the last declared op is below the upper bound, all of them are inside. It
+        // is a comparison of constants, so it is checked at compile time (an op added without
+        // widening the range stops at this line).
         const { assert!(op::DISCARD_VIRTUAL_TRASH < UPPER) };
 
         let mut visible = 0usize;
@@ -296,8 +314,8 @@ mod tests {
             assert_eq!(
                 is_user_visible(op_type),
                 expected,
-                "op_type={op_type} の分類が completion_route と食い違っている\
-                 （op 種別を手で列挙していないか）"
+                "the classification of op_type={op_type} disagrees with completion_route \
+                 (are the op types enumerated by hand?)"
             );
             if expected {
                 visible += 1;
@@ -307,69 +325,73 @@ mod tests {
         }
         assert!(
             visible > 0 && hidden > 0,
-            "走査範囲に片方の分類しか現れていない（visible={visible}, hidden={hidden}）"
+            "only one class appears in the scanned range (visible={visible}, hidden={hidden})"
         );
     }
 
-    /// **絞り込みが op 種別を列挙していないこと。**
+    /// **The filtering does not enumerate op types.**
     ///
-    /// [`the_filter_is_derived_from_completion_route`] は「出す側」を列挙した実装なら
-    /// 落とせるが、**「隠す側」を列挙した実装は素通りする**——今日の宣言に対しては
-    /// `completion_route` と同じ答えを返すため。素通りしたときに壊れるのは
-    /// *次に足される `Dedicated` の op* で、そのときこの一覧に内部ジョブが漏れ出す。
-    /// 未来の op を値では書けないので、**書き方**のほうを縛る。
+    /// [`the_filter_is_derived_from_completion_route`] can catch an implementation that
+    /// enumerates the "shown side", but **an implementation that enumerates the "hidden side"
+    /// slips through** — it returns the same answer as `completion_route` for today's
+    /// declarations. What breaks when it slips through is *the next `Dedicated` op that gets
+    /// added*, and then internal jobs leak into this list. A future op cannot be written as a
+    /// value, so this binds **how it is written**.
     ///
     /// [`the_filter_is_derived_from_completion_route`]: Self::the_filter_is_derived_from_completion_route
     #[test]
     fn the_filter_does_not_enumerate_op_types() {
-        // 改行は `source_of!` が LF に均す（#2039）。
+        // `source_of!` normalizes line breaks to LF (#2039).
         let source = crate::source_of!("job_list.rs");
         let source: &str = &source;
         const HEAD: &str = "pub fn is_user_visible(op_type: usize) -> bool {";
 
         let start = source
             .find(HEAD)
-            .expect("is_user_visible の定義が見つからない（署名を変えたらここも直すこと）");
+            .expect("is_user_visible definition not found (update this if the signature changes)");
         let body = &source[start + HEAD.len()..];
         let end = body
             .find("\n}\n")
-            .expect("is_user_visible の本体の終わりが見つからない");
+            .expect("the end of the is_user_visible body was not found");
         let body = &body[..end];
 
         assert!(
             body.contains("completion_route"),
-            "is_user_visible が completion_route を引いていない: {body:?}"
+            "is_user_visible does not look up completion_route: {body:?}"
         );
         for forbidden in ["op::", "file_op::", "LIST_DIR", "PREVIEW", "COPY_ITEMS"] {
             assert!(
                 !body.contains(forbidden),
-                "is_user_visible が op 種別（{forbidden}）を名指ししている。\
-                 列挙すると、次に足される op がどちらの分類にも入らないまま黙って落ちる: {body:?}"
+                "is_user_visible names an op type ({forbidden}). \
+                 If enumerated, the next op to be added silently drops out without falling into \
+                 either class: {body:?}"
             );
         }
     }
 
-    /// ラベルを持たずに投入されたジョブでも、種別は `op_type` から引いて出す。
+    /// Even a job submitted without a label shows its kind, looked up from `op_type`.
     ///
-    /// 行を落とすと**キャンセルの入口ごと消える**——一覧が唯一の入口なので。
+    /// If the row were dropped, **the entrance to cancellation would vanish with it** — since
+    /// this list is the only entrance.
     #[test]
     fn rows_fall_back_to_the_op_name_without_a_label() {
         let jobs = vec![descriptor(1, op::DELETE_ITEMS, JobStatus::Running)];
         let rows = build_rows(&jobs, &HashMap::new());
 
-        assert_eq!(rows.len(), 1, "ラベルが無い行が落とされている");
+        assert_eq!(rows.len(), 1, "the row without a label was dropped");
         assert_eq!(
             rows[0].operation,
             op_name(op::DELETE_ITEMS),
-            "種別が op_type から引かれていない"
+            "the kind was not looked up from op_type"
         );
-        assert!(rows[0].target.is_empty(), "対象が空になっていない");
+        assert!(rows[0].target.is_empty(), "the target is not empty");
     }
 
-    /// 空文字のラベルも「持っていない」として扱う。
+    /// An empty-string label is also treated as "has none".
     ///
-    /// `build_operation_label` の `unwrap_or_default()` で空文字が入った経路（#2018 が
-    /// 埋める前の 9 経路）が残っていても、種別の列だけは空にしない。
+    /// Even if routes that put an empty string in through `unwrap_or_default()` of
+    /// `build_operation_label` remain (the 9 routes before #2018 filled them in), at least the
+    /// kind column is not left empty.
     #[test]
     fn an_empty_operation_label_falls_back_to_the_op_name() {
         let mut map = HashMap::new();
@@ -381,11 +403,11 @@ mod tests {
         assert_eq!(
             rows[0].operation,
             op_name(op::COPY_ITEMS),
-            "空文字のラベルがそのまま種別の列に出ている"
+            "the empty-string label appears as is in the kind column"
         );
     }
 
-    /// ラベルの動詞と対象が、それぞれの列へ分かれて載ること。
+    /// The verb and the target of the label land split into their own columns.
     #[test]
     fn rows_split_the_label_into_operation_and_target() {
         let mut map = HashMap::new();
@@ -401,10 +423,11 @@ mod tests {
         assert_eq!(rows[0].target, "report.txt → D:\\backup");
     }
 
-    /// 並びは `list_jobs()` が返した順（＝投入順）のまま。
+    /// The order stays as `list_jobs()` returned it (= submission order).
     ///
-    /// `submitted_at` で並べ直すと、同じ時刻に投入された 2 件の順がクロックの分解能で揺れる。
-    /// ここでは 3 件すべてに同じ時刻を与えて、それでも順が保たれることを見る。
+    /// If re-sorted by `submitted_at`, the order of two jobs submitted at the same time would
+    /// wobble with the clock resolution. Here all three are given the same time, and the test
+    /// checks that the order is still kept.
     #[test]
     fn rows_keep_the_submission_order() {
         let jobs = vec![
@@ -418,7 +441,7 @@ mod tests {
         assert_eq!(ids, vec![3, 5, 9]);
     }
 
-    /// 状態の訳し分けが呼び出し側の指定どおりに入ること（入れ替わっていないこと）。
+    /// The status texts are filled in as the caller specified (they are not swapped).
     #[test]
     fn status_labels_are_resolved_by_the_caller() {
         let jobs = vec![
@@ -431,11 +454,13 @@ mod tests {
         assert_eq!(rows[1].status, "待機中");
     }
 
-    /// **中止を頼んだ行は、状態が変わらなくても見た目が変わること。**
+    /// **A row whose cancellation was requested looks different even though its status has not
+    /// changed.**
     ///
-    /// 待機中のジョブを中止しても registry は `Queued` のまま——ワーカーがそのジョブを
-    /// 取り出すまで何も起きない。旗を見ずに `status` だけで描くと、中止ボタンが
-    /// **押しても何も起きないボタン**になる（2026-09-09 の実機検証でそう見えた）。
+    /// Even if a waiting job is canceled, the registry stays `Queued` — nothing happens until a
+    /// worker takes that job out. If it is drawn from `status` alone without looking at the flag,
+    /// the cancel button becomes **a button that does nothing when pressed** (that is how it
+    /// looked in the in-app verification of 2026-09-09).
     #[test]
     fn a_cancelled_job_is_shown_as_cancelling_even_while_it_is_still_queued() {
         let jobs = vec![cancelling(1, op::COPY_ITEMS, JobStatus::Queued)];
@@ -444,12 +469,13 @@ mod tests {
         assert_eq!(
             rows.len(),
             1,
-            "中止を頼んだ行が消えている（まだ待ち行列に居る）"
+            "the row whose cancellation was requested vanished (it is still in the queue)"
         );
         assert_eq!(rows[0].status, "中止しています");
     }
 
-    /// 実行中のジョブでも同じ（進捗ダイアログの中止ボタンを押した直後がこれ）。
+    /// The same for a running job (this is the state right after pressing the cancel button of
+    /// the progress dialog).
     #[test]
     fn a_cancelled_running_job_is_shown_as_cancelling() {
         let jobs = vec![cancelling(1, op::COPY_ITEMS, JobStatus::Running)];
@@ -457,8 +483,9 @@ mod tests {
         assert_eq!(rows[0].status, "中止しています");
     }
 
-    /// 旗が立っていない行まで「中止しています」にしないこと（旗を無視して全部同じにする
-    /// 実装で緑にならないよう、同じ一覧の中に立っている行と立っていない行を混ぜる）。
+    /// Rows without the flag must not become "cancelling" too (so that an implementation that
+    /// ignores the flag and makes everything the same does not stay green, rows with the flag
+    /// raised and rows without it are mixed in the same list).
     #[test]
     fn only_the_cancelled_rows_change_their_status() {
         let jobs = vec![
@@ -472,7 +499,8 @@ mod tests {
         assert_eq!(statuses, vec!["実行中", "中止しています", "待機中"]);
     }
 
-    /// 内容が同じなら行も等しいこと。器はこの等値比較で貼り直しを省く（選択が飛ばない）。
+    /// Rows are equal when the content is the same. The container skips the re-paste with this
+    /// equality comparison (so the selection does not jump).
     #[test]
     fn rows_compare_equal_when_nothing_changed() {
         let jobs = vec![descriptor(1, op::COPY_ITEMS, JobStatus::Running)];
@@ -484,7 +512,7 @@ mod tests {
         assert_ne!(
             first,
             build_rows(&moved, &HashMap::new()),
-            "状態が変わったのに等値と判定されている（一覧が更新されなくなる）"
+            "judged equal even though the status changed (the list would stop updating)"
         );
     }
 }
