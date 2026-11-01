@@ -2325,10 +2325,17 @@ mod tests {
     /// 渡すと、`photo<U+202E>gnp` が偽装された見た目のまま描かれる。
     #[test]
     fn the_subfolder_heading_opens_bidi_controls() {
-        let state = create_test_state();
+        let mut state = create_test_state();
         let (title, _, _) =
             PreviewController::folder_info(&state, 0, Some(dir_item("photo\u{202E}gnp")));
         assert_eq!(title, "photo<U+202E>gnp");
+
+        // 表示側も同じ見出しを使うこと。`show_folder_info` が名前を組み直すと漏れる。
+        PreviewController::show_folder_info(&mut state, 0, Some(dir_item("photo\u{202E}gnp")));
+        assert_eq!(
+            state.ui.layout_state.preview_window_title,
+            "photo<U+202E>gnp"
+        );
     }
     use crate::presentation::windows::window_state::pane_test_support::{
         attach_mock_list_view, create_test_state, mk_item, push_second_pane,
