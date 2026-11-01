@@ -3,28 +3,32 @@ use super::WindowState;
 use crate::domain::virtual_path::VirtualPath;
 use std::path::Path;
 
-/// ロール解決（アイコン／サムネイル）で **実パスをシェル API に渡さない** 項目か
-/// （[`RoleItem::is_virtual`](crate::application::roles_updater::RoleItem::is_virtual)）。
+/// Whether role resolution (icon / thumbnail) must **not hand the real path to the shell API** for
+/// an item
+/// ([`RoleItem::is_virtual`](crate::application::roles_updater::RoleItem::is_virtual)).
 ///
-/// 真なら `get_file_icon_index_virtual`（種別＋名前ベース）で解決し、`SHGetFileInfoW` /
-/// `IShellItemImageFactory` は呼ばない。対象は 4 種:
+/// If true, it is resolved with `get_file_icon_index_virtual` (based on kind + name), and
+/// `SHGetFileInfoW` / `IShellItemImageFactory` are not called. There are 4 kinds of targets:
 ///
-/// - クラウドの URL / ID アドレス（`https://` / `gdrive://`）— そもそもローカル実体が無い
-/// - **WSL のディストリビューション共有ルート**（`\\wsl.localhost\Ubuntu`）— 絶対パスだが
-///   シェル解決すると 9P マウントが起きてディストリビューションが起動する（#658）。可視項目
-///   ごとに走るため、`wsl://` 一覧を開くだけで `docker-desktop` まで立ち上がってしまう。
-///   共有ルート**ちょうど**だけが対象で、配下（`…\Ubuntu\home`）は列挙時点で既にマウント
-///   済みなので通常どおり実アイコンを解決する
-/// - 相対パス（アーカイブ内など）— シェルパースネーム（`::{GUID}`）は実解決できるので除く
-/// - **異常名を含むパス**（末尾ピリオド / スペース・裸の予約デバイス名。#1706 / #1719）—
-///   シェルはこの名前を指せないので `SHGetFileInfoW` は失敗する。戻り値を見ずにゼロ値の
-///   `SHFILEINFOW` を使うと**索引 0 のアイコンが一律に並ぶ**（`AUX` フォルダーの中身で
-///   実際にそうなっていた）。種別＋拡張子ベースへ落とせば普通のアイコンが出る。
-///   末尾スペースの祖先を持つ項目だけは実アイコンも引けるが、**判定を 2 通り持たない**
-///   （同じ一覧の中で行によって経路が変わるのを避ける）。
+/// - Cloud URL / ID addresses (`https://` / `gdrive://`) — there is no local real entity at all
+/// - **The share root of a WSL distribution** (`\\wsl.localhost\Ubuntu`) — an absolute path, but
+///   resolving it through the shell triggers a 9P mount and starts the distribution (#658). Since
+///   this runs for every visible item, merely opening a `wsl://` listing would even start
+///   `docker-desktop`. Only the share root **exactly** is the target; anything under it
+///   (`…\Ubuntu\home`) is already mounted by the time of listing, so the real icon is resolved
+///   as usual
+/// - Relative paths (inside an archive, etc.) — shell parsing names (`::{GUID}`) can be really
+///   resolved, so they are excluded
+/// - **Paths containing an abnormal name** (trailing period / space, bare reserved device name.
+///   #1706 / #1719) — the shell cannot point at such a name, so `SHGetFileInfoW` fails. If a
+///   zero-valued `SHFILEINFOW` is used without looking at the return value, **icon index 0 lines
+///   up uniformly** (this is what actually happened inside an `AUX` folder). Falling back to
+///   kind + extension gives an ordinary icon. An item that has an ancestor with a trailing space
+///   could also fetch the real icon, but **the decision is not kept in two ways** (to avoid the
+///   route changing per row within the same listing).
 ///
-/// `seed_roles_updater_for_pane` から切り出した純粋関数。判定漏れがそのまま
-/// 「意図せず実パスへ触る」バグになるため、ここを直接テストする。
+/// A pure function carved out of `seed_roles_updater_for_pane`. A miss in the decision becomes
+/// the bug "unintentionally touches the real path" as it is, so it is tested directly here.
 pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
     let path_str = path.to_string_lossy();
     path_str.starts_with("https://")
@@ -34,11 +38,12 @@ pub(crate) fn resolves_as_virtual(path: &Path) -> bool {
         || crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
 }
 
-/// 1 項目のメタデータ（#1385）を、6 列すべてのセルテキスト側テーブルへ配る。値の無い列は空文字で、
-/// エントリを作らない扱いの空セルになる。
+/// Distributes one item's metadata (#1385) to the cell-text-side table of all 6 columns. A column
+/// with no value gets an empty string, which is treated as an empty cell that creates no entry.
 ///
-/// 可視範囲の解決結果（[`RolesController::handle_role_resolved`]）と全件走査の結果
-/// （`MetadataSortController::handle_scanned`）が**同じ関数を通る**ための共有点。
+/// The shared point so that the result of resolving the visible range
+/// ([`RolesController::handle_role_resolved`]) and the result of the whole-list scan
+/// (`MetadataSortController::handle_scanned`) **pass through the same function**.
 pub(crate) fn apply_metadata_cells(
     lv: &dyn crate::presentation::components::specs::ListViewOperation,
     stable_id: usize,
@@ -49,23 +54,27 @@ pub(crate) fn apply_metadata_cells(
     }
 }
 
-/// ビューの 1 行から、解決層へ登録する [`RoleItem`](crate::application::roles_updater::RoleItem)
-/// を作る。セクション見出しの一覧（クラウド `cloud://` #656 / タグ `tag://` #1318）の行は
-/// SVG アイコン適用済みなので `None`（解決対象外。フォルダーアイコンで上書きされるのを防ぐ）。
-/// 対象の判定は表示側と同じ
-/// [`section_listing_svg_id`](crate::presentation::utils::section_listing_svg_id)。
+/// Builds, from one row of the view, the [`RoleItem`](crate::application::roles_updater::RoleItem)
+/// to register with the resolution layer. A row of a section-heading listing (cloud `cloud://`
+/// #656 / tag `tag://` #1318) already has an SVG icon applied, so it is `None` (not a resolution
+/// target; this prevents it from being overwritten by a folder icon). The decision of the target
+/// is the same as the display side,
+/// [`section_listing_svg_id`](crate::presentation::utils::section_listing_svg_id).
 ///
-/// 列挙完了時の全件 seed（[`RolesController::seed_role_items_for_pane`]）とストリーミング後続
-/// バッチの追記（[`RolesController::append_role_items_for_pane`]）が**同じ規則で登録する**ための
-/// 共有点。ここが分かれると、同じ一覧の中で行によって `is_virtual` の判定が変わり、一部の行だけ
-/// 実パスをシェル API へ渡してしまう。
+/// The shared point so that the whole-list seed at the end of listing
+/// ([`RolesController::seed_role_items_for_pane`]) and the appending of streaming follow-up
+/// batches ([`RolesController::append_role_items_for_pane`]) **register by the same rule**. If
+/// this were split, the decision of `is_virtual` would change per row within the same listing,
+/// and only some rows would hand the real path to the shell API.
 ///
-/// `thumb_size` はこのビューのサムネイル要求サイズ（実 px, #883）。同じ一覧の中でサイズが混ざると
-/// 行ごとに解像度が変わるため、`is_virtual` と同じくここを唯一の決定点にする。
+/// `thumb_size` is the thumbnail request size of this view (actual px, #883). If sizes were mixed
+/// within the same listing, the resolution would change per row, so, as with `is_virtual`, this
+/// is the only decision point.
 ///
-/// `fs` は現在地の FS。`RoleItem::entry_fs` は「`current` が `VirtualPath::Archive`・`item` が
-/// ファイル・`fs` が `Some`」のときだけここで載せる（書庫内の画像を読んでサムネイルにするため,
-/// #1445）。それ以外は `None`——`entry_fs` を `Some` にするのはこの関数だけ。
+/// `fs` is the FS of the current location. `RoleItem::entry_fs` is set here only when `current`
+/// is a `VirtualPath::Archive`, `item` is a file, and `fs` is `Some` (to read an image inside an
+/// archive and make it a thumbnail, #1445). Otherwise it is `None` — this function is the only
+/// one that makes `entry_fs` `Some`.
 pub(crate) fn build_role_item(
     stable_id: usize,
     item: &crate::domain::FileItem,
@@ -98,19 +107,21 @@ pub(crate) fn build_role_item(
     })
 }
 
-/// 投入中のインフォチップ用サムネイル生成（#1435）。
+/// Thumbnail generation for the info chip that has been submitted (#1435).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TipThumbJob {
     pub job_id: crate::application::job_manager::JobId,
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 生成している項目の安定 ID。
+    /// Stable ID of the item being generated.
     pub source_id: usize,
 }
 
-/// ペインのアクティブタブが今サムネイルを要求すべきサイズ（正方・**実ピクセル**, #883）。
+/// The size (square, in **actual pixels**, #883) at which the pane's active tab should now request
+/// thumbnails.
 ///
-/// ビューのアイコンサイズ段を DPI 換算した値。ビューが無い（テスト等）ときは既定サイズ。
-/// グリッド以外でも値としては返す（詳細表示ではサムネイル自体が投入されないため影響しない）。
+/// The view's icon-size step converted by DPI. When there is no view (tests, etc.) it is the
+/// default size. It is returned as a value outside the grid too (it has no effect, since no
+/// thumbnails are submitted in the details view).
 pub(crate) fn thumb_size_for_pane(state: &WindowState, pane_index: usize) -> i32 {
     let lv = state
         .ui
@@ -126,11 +137,12 @@ pub(crate) fn thumb_size_for_pane(state: &WindowState, pane_index: usize) -> i32
     (size.thumb_px() * dpi as i32 / 96).max(1)
 }
 
-/// 投入する `RoleKind` ごとの解決バックエンドの束（#534/#1105）。
+/// The bundle of resolution backends for each `RoleKind` to submit (#534/#1105).
 ///
-/// submitter クロージャは `state` を再借用できない（`roles_updater` の可変借用と衝突する）ため、
-/// 投入前に `state.services` から必要な `Arc` をまとめて取り出しておく。種別が増えるたびに
-/// クロージャへ渡す引数が増えないよう、選択も [`Self::for_kind`] に閉じ込める。
+/// The submitter closure cannot re-borrow `state` (it would conflict with the mutable borrow of
+/// `roles_updater`), so the needed `Arc`s are taken out of `state.services` together before
+/// submission. So that the arguments passed to the closure do not grow every time a kind is
+/// added, the selection is also confined to [`Self::for_kind`].
 struct RoleResolvers {
     icon: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
     thumbnail: std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
@@ -165,12 +177,15 @@ impl RoleResolvers {
     }
 }
 
-/// 可視列（`ColumnDef.resolved_role`）が要求する解決ロールの集合（#1105 / #1373）。
+/// The set of resolution roles requested by the visible columns (`ColumnDef.resolved_role`)
+/// (#1105 / #1373).
 ///
-/// 列を持つのは詳細（List）モードだけなので、可視集合に非同期解決列が入っていてもグリッド/
-/// ツリーでは投入しない。列を出していないフォルダーで 1 アイテムごとのシェル I/O を走らせない
-/// ためのゲートで、ここが甘いと「見えない列のために全項目のプロパティストアを開く」状態になる。
-/// 表示モードと可視集合だけから決まる純粋関数にして、ビュー無しで直接テストできるようにしている。
+/// Only the details (List) mode has columns, so nothing is submitted in grid / tree mode even if
+/// the visible set contains asynchronously resolved columns. This is the gate that keeps
+/// per-item shell I/O from running in a folder that shows no such columns; if it is lax, the
+/// state becomes "opening the property store of every item for columns that cannot be seen". It
+/// is a pure function determined only by the view mode and the visible set, so that it can be
+/// tested directly without a view.
 pub(crate) fn column_roles_wanted(
     mode: crate::presentation::itemviews::item_list_view::ViewMode,
     visible_columns: &[crate::presentation::itemviews::columns::ColumnId],
@@ -179,8 +194,9 @@ pub(crate) fn column_roles_wanted(
     if mode != ViewMode::List {
         return Vec::new();
     }
-    // 6 つのメタデータ列（#1385）は同じ `RoleKind::Metadata` を要求する。重複したまま渡すと
-    // 同じ種別が何度も並ぶので、最初の出現の順を保ったまま除く。
+    // The 6 metadata columns (#1385) request the same `RoleKind::Metadata`. Passing them with the
+    // duplicates would line up the same kind many times, so deduplicate while keeping the order
+    // of first appearance.
     let mut wanted = Vec::new();
     for kind in visible_columns
         .iter()
@@ -193,10 +209,11 @@ pub(crate) fn column_roles_wanted(
     wanted
 }
 
-/// 解決済みの同期状態を「状態」列のセルテキストへ整形する（#1105）。
+/// Formats the resolved sync status into the cell text of the "Status" column (#1105).
 ///
-/// 未知の状態値・同期状態を持たない項目（非クラウド・仮想パス・`..`）は空文字＝空セル。誤った
-/// ラベルを出すより無表示にする。ラベルは列ヘッダーと同じく動的キー解決（`fl!` はリテラル専用）。
+/// An unknown status value or an item with no sync status (non-cloud, virtual path, `..`) gives
+/// an empty string, i.e. an empty cell. Showing nothing is preferred to showing a wrong label.
+/// The label is resolved by a dynamic key, as with the column header (`fl!` is for literals only).
 pub(crate) fn sync_status_cell_text(
     status: Option<crate::domain::sync_status::SyncStatus>,
 ) -> String {
@@ -206,20 +223,21 @@ pub(crate) fn sync_status_cell_text(
         .unwrap_or_default()
 }
 
-/// 解決済みのゾーンを「ゾーン」列のセルテキストへ整形する（#1373）。
+/// Formats the resolved zone into the cell text of the "Zone" column (#1373).
 ///
-/// `None`（ストリームを持たない項目）は空文字＝空セル。ラベルは列ヘッダーと同じく動的キー解決
-/// （`fl!` はリテラル専用）。
+/// `None` (an item with no stream) gives an empty string, i.e. an empty cell. The label is
+/// resolved by a dynamic key, as with the column header (`fl!` is for literals only).
 pub(crate) fn zone_cell_text(zone: Option<crate::domain::zone_identifier::ZoneId>) -> String {
     zone.map(|z| crate::infrastructure::i18n::tr(z.label_key()))
         .unwrap_or_default()
 }
 
-/// 解決済みのメタデータを、メタデータ列 `field` のセルテキストへ整形する（#1385）。
+/// Formats the resolved metadata into the cell text of the metadata column `field` (#1385).
 ///
-/// 値の無いフィールド（`None` やフィールドが空）は空文字＝空セル。日時は更新日時列と同じ書式
-/// （`%Y/%m/%d %H:%M`）のローカル時刻。画像サイズは幅と高さが**両方**あるときだけ
-/// `{w} × {h}`（U+00D7）、アーティストは複数値を `"; "` で連ねる。
+/// A field with no value (`None`, or an empty field) gives an empty string, i.e. an empty cell.
+/// The date-time is local time in the same format as the "Modified" column
+/// (`%Y/%m/%d %H:%M`). The image size is `{w} × {h}` (U+00D7) only when **both** width and height
+/// exist, and the artist joins multiple values with `"; "`.
 pub(crate) fn metadata_cell_text(
     field: crate::domain::item_metadata::MetadataField,
     m: Option<&crate::domain::item_metadata::ItemMetadata>,
@@ -250,15 +268,18 @@ pub(crate) fn metadata_cell_text(
 pub struct RolesController;
 
 impl RolesController {
-    /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
-    /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
+    /// Registers the items of the pane's active tab with `roles_updater`, reflects the ListView's
+    /// current visible range, and submits role-resolution jobs.
     pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
-        // #535/#836: このフォルダーの保存済み表示モード（詳細/グリッド）と可視カラムを解決する。
-        // config 解決には state 不変借用が要るため、下の `pane` 借用より前に済ませる。表示モードは
-        // 保存が無ければ詳細（List）へ、可視カラムは無ければ全列。検索結果（search://）や config
-        // 未設定は表示モード None ＝ 詳細・可視カラム既定＝全列になる。
-        // #834: 保存済み列幅も同じく pane 借用前に解決する（無ければ None＝ハードコード既定）。
-        // #883: アイコンサイズ段も同じく事前に解決する（無ければ既定＝中）。
+        // #535/#836: Resolve this folder's saved view mode (details/grid) and visible columns.
+        // Config resolution needs an immutable borrow of state, so do it before the `pane` borrow
+        // below. If nothing is saved, the view mode is details (List) and the visible columns are
+        // all columns. For search results (search://) or when config is unset, the view mode is
+        // None = details and the visible columns default = all columns.
+        // #834: The saved column widths are likewise resolved before the pane borrow (None if
+        // absent = hard-coded defaults).
+        // #883: The icon-size step is likewise resolved in advance (the default = medium if
+        // absent).
         let (target_mode, target_columns, saved_widths, target_icon_size) = {
             let path = state
                 .ui
@@ -286,26 +307,34 @@ impl RolesController {
             return;
         };
         let view_id = pane.active_tab().view_id;
-        // #1105 / #1373: 可視列が要求する解決ロール。列適用後のビューの実効集合から採る
-        // （保存値は正規化前で、Name 必須化や既定へのフォールバックを経ていないため）。
+        // #1105 / #1373: The resolution roles requested by the visible columns. Taken from the
+        // view's effective set after the columns are applied (the saved value is before
+        // normalization and has not gone through making Name mandatory or the fallback to the
+        // default).
         let mut column_roles = Vec::new();
         if let Some(lv) = pane.active_tab().list_view.as_ref() {
-            // #535: このフォルダーの保存済みモードをビューへ適用する（詳細⇄グリッド）。以降の
-            // viewport_range はグリッドなら多列基準になるため、role 投入範囲の算出前に適用する。
-            // 同一モードなら set_view_mode は no-op（スクロール・選択は保持）。
+            // #535: Apply this folder's saved mode to the view (details <-> grid). Since
+            // viewport_range from here on is multi-column based in grid mode, apply it before
+            // computing the role submission range. With the same mode, set_view_mode is a no-op
+            // (scroll and selection are kept).
             lv.set_view_mode(target_mode);
-            // #883: 保存済みのアイコンサイズ段を適用する（グリッドならセル幾何へ即反映）。
-            // 破棄されたサムネイルの安定 ID は、この直後の `seed_role_items_for_pane` が
-            // `set_items` で解決状態ごと作り直すため個別に戻す必要がない。
+            // #883: Apply the saved icon-size step (in grid mode it is reflected immediately in the
+            // cell geometry). The stable IDs of discarded thumbnails need not be restored one by
+            // one, since the `seed_role_items_for_pane` right after this rebuilds them together
+            // with the resolution state via `set_items`.
             let _ = lv.set_icon_size(target_icon_size);
-            // #836: 保存済みの可視カラムを適用する（詳細モードのみ列構成へ反映・Grid/Tree は記憶のみ）。
-            // 解決値は正準順・Name 必須へビュー側で正規化される。検索結果の場所列（#653）は別軸で維持。
+            // #836: Apply the saved visible columns (only details mode reflects them in the column
+            // layout; Grid/Tree only remember them). The resolved value is normalized by the view
+            // side into canonical order with Name mandatory. The Location column of search results
+            // (#653) is maintained on a separate axis.
             if let Some(columns) = target_columns {
                 lv.set_visible_columns(Some(columns));
             }
-            // #834: 保存済み列幅を適用する（可視カラム確定後・set_view_mode で列が作り直されうるため後に）。
-            // 上書きはビュー側 ViewState に保持され、以降の mode 切替・DPI 変更・列トグルでも維持される。
-            // None は空マップ扱いで全列ハードコード既定へ戻す（別フォルダーの幅が残らない）。
+            // #834: Apply the saved column widths (after the visible columns are settled, and
+            // after set_view_mode since it may rebuild the columns). The override is held in the
+            // view-side ViewState and is kept through later mode switches, DPI changes, and column
+            // toggles. None is treated as an empty map and returns all columns to the hard-coded
+            // defaults (the widths of another folder do not remain).
             lv.apply_saved_column_widths(
                 saved_widths
                     .as_ref()
@@ -313,16 +342,18 @@ impl RolesController {
             );
             column_roles = column_roles_wanted(target_mode, &lv.visible_columns());
         }
-        // #535: グリッド表示のフォルダーだけサムネイル生成ゲートを ON にする。以降の
-        // submit_role_jobs / update_viewport が可視範囲へ Thumbnail を投入する（詳細は Icon のみ）。
+        // #535: Turn the thumbnail-generation gate ON only for a folder in grid view. From here on,
+        // submit_role_jobs / update_viewport submit Thumbnail for the visible range (details view
+        // has Icon only).
         let want_thumbnails =
             target_mode == crate::presentation::itemviews::item_list_view::ViewMode::Grid;
         state
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, want_thumbnails);
-        // #1105 / #1373: 可視列が要求する解決ロールだけをゲートに置く。列が無いのに投入すると、
-        // 可視アイテムごとにシェルのプロパティストアを開く I/O が無駄に走る。
+        // #1105 / #1373: Put only the resolution roles requested by the visible columns in the
+        // gate. Submitting without such columns would needlessly run the I/O of opening the
+        // shell's property store for every visible item.
         state
             .ui
             .roles_updater
@@ -330,15 +361,17 @@ impl RolesController {
         RolesController::seed_role_items_for_pane(state, pane_index);
     }
 
-    /// 当該ペインのアクティブタブの一覧を表示順に走査して `roles_updater` へ**全件登録し直し**、
-    /// 現在の可視範囲へ解決ジョブを投入する。`set_items` 経由なので、遷移元フォルダーの in-flight
-    /// ジョブはキャンセルされ `resolved` もクリアされる。
+    /// Scans the list of the pane's active tab in display order, **re-registers all items** with
+    /// `roles_updater`, and submits resolution jobs for the current visible range. Since it goes
+    /// through `set_items`, the in-flight jobs of the folder navigated from are canceled and
+    /// `resolved` is cleared as well.
     ///
-    /// 保存済み表示設定（表示モード／可視カラム／列幅）の適用とサムネイルゲートは**含まない**。
-    /// 列挙完了経路は [`Self::seed_roles_updater_for_pane`] がそれらを適用したうえでここを呼び、
-    /// ストリーミング初回バッチ（`handle_list_dir_partial`）は `ensure_visible` より前に自分で
-    /// 適用済みなのでここだけを呼ぶ（#1121）。どちらも投入範囲はこの時点の `viewport_range()`
-    /// ＝プログラム的スクロール後の可視範囲になる。
+    /// It does **not include** applying the saved view settings (view mode / visible columns /
+    /// column widths) or the thumbnail gate. The listing-completion route calls this after
+    /// [`Self::seed_roles_updater_for_pane`] has applied them, and the first streaming batch
+    /// (`handle_list_dir_partial`) has already applied them itself before `ensure_visible`, so it
+    /// calls only this (#1121). In both cases the submission range is this moment's
+    /// `viewport_range()` = the visible range after programmatic scrolling.
     pub(crate) fn seed_role_items_for_pane(state: &mut WindowState, pane_index: usize) {
         let Some((view_id, role_items, viewport)) = Self::collect_role_items(state, pane_index)
         else {
@@ -347,15 +380,19 @@ impl RolesController {
         RolesController::submit_role_jobs(state, view_id, Some(role_items), viewport);
     }
 
-    /// グループ表示（#880）で**可視集合と表示順だけ**が変わったときに `roles_updater` を追従させる。
+    /// Makes `roles_updater` follow when **only the visible set and the display order** change in
+    /// group view (#880).
     ///
-    /// `entry.items` の位置がそのまま可視 index として解決対象の選択に使われるため、グループ基準の
-    /// 変更や見出しの折りたたみで表示順が変わったのにここを更新しないと、画面上の行と
-    /// Icon / Thumbnail / SyncStatus の解決対象がずれる（新しく可視になった行は未解決のまま残り、
-    /// 画面外の旧位置へジョブが飛ぶ）。ソート経路が `roles_updater.reorder` を通すのと同じ役割。
+    /// The positions in `entry.items` are used as-is as visible indexes for choosing resolution
+    /// targets, so if this is not updated when the display order changes through a change of the
+    /// group basis or a collapse of a heading, the rows on screen and the resolution targets of
+    /// Icon / Thumbnail / SyncStatus drift apart (newly visible rows stay unresolved, and jobs
+    /// fly to the old off-screen positions). Its role is the same as the sort route passing
+    /// through `roles_updater.reorder`.
     ///
-    /// `seed_role_items_for_pane` ではなく [`set_visible_items`] を使うのは、解決済み状態を捨てない
-    /// ため。畳んで開くたびに全件が未解決へ戻ると、アイコンとサムネイルが毎回仮画像へ落ちる。
+    /// It uses [`set_visible_items`] rather than `seed_role_items_for_pane` so as not to discard
+    /// the resolved state. If all items returned to unresolved every time a heading is collapsed
+    /// and expanded, icons and thumbnails would fall back to placeholder images every time.
     ///
     /// [`set_visible_items`]: crate::application::roles_updater::ViewportRolesUpdater::set_visible_items
     pub(crate) fn resync_role_items_for_pane(state: &mut WindowState, pane_index: usize) {
@@ -370,16 +407,19 @@ impl RolesController {
         RolesController::submit_role_jobs(state, view_id, None, viewport);
     }
 
-    /// アクティブタブのモデルを表示順に走査して `RoleItem` 列と現在の可視範囲を組む。
+    /// Scans the active tab's model in display order and builds the `RoleItem` list and the
+    /// current visible range.
     ///
-    /// `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
-    /// 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
-    /// モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）や
-    /// グループ表示（#880）の後は安定 ID が表示順とは別物（source index）になるため、表示順は
-    /// 走査順 i、安定キーは `for_each_item` が渡す stable_id を使う。
+    /// `entry.items` is held in display order, and each `RoleItem.index` is the stable ID (source
+    /// index). The resolved results' `apply_resolved_icon` / icon_overrides are looked up by the
+    /// same stable ID (#548). On a fresh listing the model's order is the identity (display
+    /// index == source index). After a column-header re-sort (#540 Phase 2) or group view (#880),
+    /// the stable ID is distinct from the display order (it is the source index), so the display
+    /// order is the scan order i and the stable key is the stable_id passed by `for_each_item`.
     ///
-    /// 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
-    /// 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+    /// Single source (#625): items are scanned from the model in display order. `for_each_item`
+    /// passes the stable ID as an argument, so `lv.stable_id` need not be called inside the
+    /// closure (avoiding a double borrow).
     fn collect_role_items(
         state: &WindowState,
         pane_index: usize,
@@ -388,7 +428,7 @@ impl RolesController {
         Vec<crate::application::roles_updater::RoleItem>,
         crate::application::roles_updater::ViewportRange,
     )> {
-        // 全行に載せるサムネイル要求サイズ（#883）。pane 借用より前に解決する。
+        // The thumbnail request size set on every row (#883). Resolved before the pane borrow.
         let thumb_size = thumb_size_for_pane(state, pane_index);
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let tab = pane.active_tab();
@@ -410,21 +450,24 @@ impl RolesController {
         Some((view_id, role_items, viewport))
     }
 
-    /// ストリーミング列挙（#533）の後続バッチで**末尾へ追記された行**（表示位置
-    /// `from_display_index` 以降）を解決層へ登録し、現在の可視範囲へ投入する（#1121）。
+    /// Registers with the resolution layer the **rows appended at the end** by a follow-up batch
+    /// of streaming listing (#533) (display position `from_display_index` onward) and submits
+    /// them for the current visible range (#1121).
     ///
-    /// 再 seed（`set_items`）ではなく追記なのは、初回バッチ以降に解決済み／投入済みになった行を
-    /// 保つため。毎バッチ全件 seed し直すと、解決済みの行まで取り消して投入し直すことになる
-    /// （ローカル FS は 256 件ごとに 1 バッチ）。
+    /// It appends rather than re-seeding (`set_items`) so as to keep the rows that became resolved
+    /// / submitted after the first batch. Re-seeding all items on every batch would cancel and
+    /// resubmit even the resolved rows (the local FS delivers one batch per 256 items).
     ///
-    /// `FlatItemModel::append_items` は即時フィルター（#642）が有効でも可視ビューの末尾へ足すため、
-    /// 追記分は必ず `from_display_index` 以降に並ぶ。
+    /// `FlatItemModel::append_items` adds to the end of the visible view even when the instant
+    /// filter (#642) is active, so the appended rows always line up at `from_display_index` or
+    /// later.
     pub(crate) fn append_role_items_for_pane(
         state: &mut WindowState,
         pane_index: usize,
         from_display_index: usize,
     ) {
-        // 追記分にも既存行と同じ要求サイズを載せる（#883）。混ざると行ごとに解像度が変わる。
+        // Set the same request size on the appended rows as on the existing rows (#883). If mixed,
+        // the resolution changes per row.
         let thumb_size = thumb_size_for_pane(state, pane_index);
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -436,8 +479,9 @@ impl RolesController {
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
-        // `lv` の借用（＝`state` の不変借用）を抱えたまま `roles_updater` を可変借用できないため、
-        // 追記分を `(表示位置, RoleItem)` で先に集めてから登録する。
+        // `roles_updater` cannot be mutably borrowed while holding the borrow of `lv` (= an
+        // immutable borrow of `state`), so first collect the appended rows as
+        // `(display position, RoleItem)` and then register them.
         let count = lv.get_item_count().max(0) as usize;
         let mut appended: Vec<(usize, crate::application::roles_updater::RoleItem)> = Vec::new();
         for i in from_display_index..count {
@@ -456,9 +500,9 @@ impl RolesController {
         RolesController::submit_role_jobs(state, view_id, None, viewport);
     }
 
-    /// 列ヘッダーソートを **同期で** 適用する（#540 Phase 2b 経路B）。小さい一覧と、背景ソートが
-    /// 陳腐化した場合の同期フォールバックで使う。モデルの order を並べ替え、`roles_updater` を
-    /// 新表示順で再 seed する。
+    /// Applies the column-header sort **synchronously** (#540 Phase 2b route B). It is used for
+    /// small listings and as the synchronous fallback when a background sort has gone stale. It
+    /// reorders the model's order and re-seeds `roles_updater` in the new display order.
     pub(crate) fn apply_sort_sync(
         state: &mut WindowState,
         pane_index: usize,
@@ -472,15 +516,18 @@ impl RolesController {
             lv.set_sort(spec);
         }
         RolesController::seed_roles_updater_for_pane(state, pane_index);
-        // #478: 確定したソートをこのフォルダーへ即保存する（同期経路・stale フォールバック共通）。
+        // #478: Save the settled sort to this folder immediately (common to the synchronous route
+        // and the stale fallback).
         DirectoryListingController::persist_sort_for_pane(state, pane_index, spec);
     }
 
-    /// 背景ソートジョブ完了（`AppMessage::SortDone`、#540 Phase 2b 経路B）。算出された新しい表示順を
-    /// 適用する。`view_id` でアクティブタブを照合し、`in_flight_sort == job_id` かつ世代一致のときだけ
-    /// `order` を適用する。世代不一致（ソート中にファイル監視差分等でモデルが変化）なら破棄して
-    /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄（後者は
-    /// そのタブに残る要求も捨てる、[`Self::forget_discarded_sort`]）。
+    /// Background sort job completion (`AppMessage::SortDone`, #540 Phase 2b route B). Applies the
+    /// computed new display order. The active tab is checked by `view_id`, and `order` is applied
+    /// only when `in_flight_sort == job_id` and the generation matches. On a generation mismatch
+    /// (the model changed during the sort through a file-watch diff, etc.) it is discarded and
+    /// re-sorted synchronously. Old / overwritten (job_id mismatch) results and a tab that is no
+    /// longer active are discarded (in the latter case the request remaining on that tab is also
+    /// dropped, [`Self::forget_discarded_sort`]).
     pub fn handle_sort_done(
         state: &mut WindowState,
         completion: crate::application::job_manager::SortDoneCompletion,
@@ -493,8 +540,8 @@ impl RolesController {
             order,
         } = completion;
 
-        // view_id が一致する「アクティブな」タブを探す。非アクティブ化していれば破棄
-        // （ユーザーが他タブ/他フォルダーへ移った）。
+        // Find the "active" tab whose view_id matches. If it is no longer active, discard (the user
+        // moved to another tab / another folder).
         let target = state
             .ui
             .pane_manager
@@ -508,7 +555,7 @@ impl RolesController {
         };
 
         let tab = state.ui.pane_manager.panes[pane_idx].active_tab_mut();
-        // 上書き済み/キャンセル済み（再クリックで in_flight_sort が別 job_id）なら破棄。
+        // Discard if overwritten / canceled (a re-click made in_flight_sort a different job_id).
         if tab.in_flight_sort != Some(job_id) {
             return;
         }
@@ -516,13 +563,15 @@ impl RolesController {
         let stale = tab.sort_generation != generation;
 
         if stale {
-            // ソート中にモデルが変化（差分/再列挙）。陳腐化した order は使えないので同期で再ソートする。
+            // The model changed during the sort (diff / re-listing). The stale order is unusable,
+            // so re-sort synchronously.
             RolesController::apply_sort_sync(state, pane_idx, spec);
             return;
         }
 
-        // 世代一致＝モデル不変。算出された order をそのまま適用（O(1)）。`roles_updater` は
-        // 新表示順へ並べ替え（全件再構築せず move のみ）、可視範囲を再投入する。
+        // Generation match = the model is unchanged. Apply the computed order as-is (O(1)).
+        // `roles_updater` is reordered to the new display order (moves only, without rebuilding
+        // everything), and the visible range is resubmitted.
         state.ui.roles_updater.reorder(view_id, &order);
         if let Some(lv) = state.ui.pane_manager.panes[pane_idx]
             .active_tab()
@@ -532,16 +581,19 @@ impl RolesController {
             lv.apply_sorted_order(spec, order);
         }
         RolesController::update_roles_viewport_for_active_tab(state, pane_idx);
-        // #478: 背景ソート（世代一致）で確定したソートをこのフォルダーへ即保存する。
-        // stale 経路は apply_sort_sync 側で保存されるため、ここは世代一致経路のみ担う。
+        // #478: Save the sort settled by the background sort (generation match) to this folder
+        // immediately. The stale route is saved on the apply_sort_sync side, so this handles only
+        // the generation-match route.
         DirectoryListingController::persist_sort_for_pane(state, pane_idx, spec);
     }
 
-    /// 非アクティブになったタブ宛ての背景ソートの結果を捨てるとき、そのタブに残る要求も捨てる
-    /// （#1480）。要求だけが残ると、タブへ戻ったときにメニュー / パレットのチェック（要求値を
-    /// 読む）が古い並びのままの一覧と食い違い、ヘッダーのトグル基準もずれる。`in_flight_sort` が
-    /// この `job_id` でない（上書き済み）なら、残っている要求は後続ジョブのものなので触らない。
-    /// panic で完了が届かなかった背景ソート（#2646）の後始末にも使う。
+    /// When discarding the result of a background sort addressed to a tab that is no longer
+    /// active, also drops the request remaining on that tab (#1480). If only the request remained,
+    /// then on returning to the tab the menu / palette check (which reads the requested value)
+    /// would disagree with the listing still in the old order, and the header's toggle basis would
+    /// drift too. If `in_flight_sort` is not this `job_id` (it was overwritten), the remaining
+    /// request belongs to a later job, so it is left alone. It is also used for the cleanup of a
+    /// background sort whose completion never arrived because of a panic (#2646).
     pub(super) fn forget_discarded_sort(
         state: &mut WindowState,
         view_id: crate::application::roles_updater::ViewId,
@@ -566,9 +618,9 @@ impl RolesController {
         }
     }
 
-    /// `roles_updater` への登録と viewport 投入を 1 か所にまとめる。
-    /// `items` が `Some` なら `set_items` を呼んで in-flight をリセットする。
-    /// `None` ならスクロール時の `update_viewport` だけを行う。
+    /// Puts the registration with `roles_updater` and the viewport submission in one place.
+    /// If `items` is `Some`, it calls `set_items` and resets in-flight.
+    /// If `None`, it performs only the `update_viewport` of scrolling.
     pub(crate) fn submit_role_jobs(
         state: &mut WindowState,
         view_id: crate::application::roles_updater::ViewId,
@@ -578,11 +630,11 @@ impl RolesController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        // kind ごとに解決バックエンドを選ぶ（#534/#1105）: Icon は既定リゾルバ、Thumbnail は生成器、
-        // SyncStatus はシェルプロパティ読み。クロージャ内で state.services を再借用できないため
-        // 先にまとめて取り出す。
+        // Choose the resolution backend per kind (#534/#1105): Icon uses the default resolver,
+        // Thumbnail the generator, and SyncStatus the shell property read. state.services cannot be
+        // re-borrowed inside the closure, so take them all out beforehand.
         let resolvers = RoleResolvers::from_state(state);
-        // JobManager は `&self` メソッドなので参照だけ借りる。
+        // JobManager methods take `&self`, so only a reference is borrowed.
         if let Some(items) = items {
             state
                 .ui
@@ -599,15 +651,19 @@ impl RolesController {
         );
     }
 
-    /// アイコン取得のチューニング（#1374）を設定から取り込み直す。**引き直しが要るなら `true`**。
+    /// Re-imports the icon-fetch tuning (#1374) from the settings. **Returns `true` if a re-fetch
+    /// is needed.**
     ///
-    /// 解決済みのアイコンは引き直さない限り古い方針のまま残る（自動更新の監視を張り直すのと
-    /// 同じ理由, #1375）。取り込み先は 3 つ——UI スレッド側の `ui.icons` と、背景の
-    /// `role_resolver` / `thumbnail_resolver`。**3 つとも入れ替える**のがこの関数の責務で、
-    /// 片方だけ差し替えると「一覧は簡易なのにツリーは実解決」のような食い違いが残る。
+    /// Already resolved icons stay under the old policy unless they are fetched again (the same
+    /// reason as re-establishing the watch for auto refresh, #1375). There are 3 destinations —
+    /// the UI-thread side `ui.icons` and the background `role_resolver` / `thumbnail_resolver`.
+    /// **Swapping all three** is the responsibility of this function; swapping only one would
+    /// leave a mismatch such as "the listing is simplified but the tree is really resolved".
     ///
-    /// タイムアウト由来の簡易化（学習結果）は新しいチューニングでは白紙に戻る。設定を変えた
-    /// 利用者は「今の設定で測り直した結果」を見たいはずで、前の設定で落ちた共有を引きずらない。
+    /// The simplification derived from a timeout (a learned result) is reset to blank under the
+    /// new tuning. A user who changed the settings wants to see "the result measured again under
+    /// the current settings", so a share that failed under the previous settings is not dragged
+    /// along.
     pub fn apply_icon_tuning(
         state: &mut WindowState,
         config: &crate::domain::config::AppConfig,
@@ -629,16 +685,18 @@ impl RolesController {
         true
     }
 
-    /// インフォチップ用のサムネイル生成を投入する（`ILVN_TIP_THUMBNAIL_WANTED`、#1435）。
+    /// Submits thumbnail generation for the info chip (`ILVN_TIP_THUMBNAIL_WANTED`, #1435).
     ///
-    /// 対象は通知元ペインのアクティブタブがチップに出している項目。要求は一覧の行と同じ
-    /// [`build_role_item`] で組む（`is_virtual` と書庫内の `entry_fs` の判定を行ごとに変えない）。
-    /// サイズはチップの枠（[`TIP_THUMB_PX`]）の実 px。リゾルバは本物のサムネイルだけを返す派生で、
-    /// 作れない項目はアイコンへ落ち、それを「絵なし」と読む。
+    /// The target is the item that the notifying pane's active tab is showing in the chip. The
+    /// request is built with the same [`build_role_item`] as the listing's rows (the decisions of
+    /// `is_virtual` and the in-archive `entry_fs` do not change per row). The size is the actual
+    /// px of the chip's frame ([`TIP_THUMB_PX`]). The resolver is a variant that returns only real
+    /// thumbnails; an item that cannot be made falls to an icon, which is read as "no picture".
     ///
-    /// 結果は [`Self::handle_role_resolved`] がジョブ ID で振り分ける。`roles_updater` には登録
-    /// しない——可視範囲の解決とは別物で、スクロールで取り消されたり、グリッドの同じ安定 ID の
-    /// サムネイルと解決済みの印を食い合ったりしないようにするため。
+    /// The result is dispatched by job ID in [`Self::handle_role_resolved`]. It is not registered
+    /// with `roles_updater` — it is separate from resolving the visible range, so that it is not
+    /// canceled by scrolling and does not fight over the resolved mark with the grid thumbnail of
+    /// the same stable ID.
     ///
     /// [`TIP_THUMB_PX`]: crate::presentation::components::info_tip::TIP_THUMB_PX
     pub(crate) fn request_tip_thumbnail(state: &mut WindowState, pane_index: usize) {
@@ -657,7 +715,8 @@ impl RolesController {
         let Some((index, source_id)) = lv.take_pending_tip_thumbnail() else {
             return;
         };
-        // 通知は同期なので行がずれていることは無いはずだが、別の項目を生成しないよう確かめる。
+        // The notification is synchronous, so the row should not have shifted, but check so that a
+        // different item is not generated.
         if lv.stable_id(index) != Some(source_id) {
             return;
         }
@@ -676,10 +735,11 @@ impl RolesController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        // 走っているジョブは、同じ (view, 安定 ID) でも取り消して置き換える。ナビゲーションでは
-        // `view_id` が変わらず安定 ID も振り直されるので、「同じ項目」はこの 2 つでは判定できない
-        // （移動前の結果を移動先の別の項目へ付けることになる）。ビューが頼むのはチップを出す
-        // ときだけなので、置き換えの費用は止まり直し 1 回ぶんで済む。
+        // A running job is canceled and replaced even for the same (view, stable ID). On
+        // navigation `view_id` does not change and the stable IDs are reassigned, so "the same
+        // item" cannot be decided by these two (the result from before the move would be attached
+        // to a different item at the destination). The view asks only when it shows the chip, so
+        // the cost of replacement is one restart.
         if let Some(old) = state.ui.tip_thumb_job.take() {
             jm.request_cancel(old.job_id);
         }
@@ -701,11 +761,13 @@ impl RolesController {
         });
     }
 
-    /// インフォチップ用のジョブ（#1435）の結果なら、そのビューへ渡して `true`。
+    /// If this is the result of the info-chip job (#1435), hands it to that view and returns
+    /// `true`.
     ///
-    /// ジョブ ID だけで照合する。`(view_id, index, kind)` で見ると、グリッドで同じ項目の
-    /// サムネイル（可視範囲の解決）が同時に走っていたときに取り違える（#883 と同じ型）。
-    /// 取り消し済みのジョブの遅れた結果は ID が合わず、従来どおり `mark_resolved` で捨てられる。
+    /// It is matched by job ID alone. Looking at `(view_id, index, kind)` would mix up results
+    /// when the thumbnail of the same item (visible-range resolution) is running at the same
+    /// time in the grid (the same pattern as #883). The late-arriving result of a canceled job
+    /// does not match the ID and is discarded by `mark_resolved` as before.
     fn route_tip_thumbnail(
         state: &mut WindowState,
         job_id: crate::application::job_manager::JobId,
@@ -717,7 +779,7 @@ impl RolesController {
         state.ui.tip_thumb_job = None;
         let thumb = match value.take() {
             Some(crate::application::roles_updater::RoleValue::Thumbnail(thumb)) => Some(thumb),
-            // アイコンへのフォールバックは「作れなかった」。
+            // A fallback to an icon means "could not be made".
             _ => None,
         };
         let lv = state
@@ -734,7 +796,7 @@ impl RolesController {
         true
     }
 
-    /// `AppMessage::RoleResolved` を受けて 1 アイテムのアイコンを更新する。
+    /// Receives `AppMessage::RoleResolved` and updates the icon of one item.
     pub fn handle_role_resolved(
         state: &mut WindowState,
         payload: crate::application::job_manager::RoleResolvedPayload,
@@ -755,12 +817,12 @@ impl RolesController {
             return;
         };
 
-        // TreeView 用は roles_updater を介さず直接 spawn しているため、TREE_VIEW_ID なら
-        // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
-        // in-flight 管理されているので `mark_resolved` で stale 判定する。
+        // The TreeView ones are spawned directly without going through roles_updater, so for
+        // TREE_VIEW_ID the result is forwarded as-is to the icon swap of the HTREEITEM. The LV ones
+        // are managed as in-flight via roles_updater, so staleness is decided by `mark_resolved`.
         if view_id == crate::application::roles_updater::TREE_VIEW_ID {
-            // ツリーはアイコンのみ解決対象（サムネイルは投入しない）。Thumbnail が届いた場合は
-            // ここで value が drop され自動解放される（#534）。
+            // The tree resolves only icons (thumbnails are not submitted). If a Thumbnail arrives,
+            // value is dropped here and released automatically (#534).
             if let (
                 crate::application::roles_updater::RoleKind::Icon,
                 crate::application::roles_updater::RoleValue::Icon(icon),
@@ -771,9 +833,9 @@ impl RolesController {
             return;
         }
 
-        // `mark_resolved` が false（既にキャンセル/上書き済み、または別ジョブの結果）なら UI 更新
-        // せず破棄する。`job_id` の照合で、取り消し済みジョブの遅れた通知が同じキーの新ジョブを
-        // 食い潰すのを防ぐ（#883）。
+        // If `mark_resolved` is false (already canceled / overwritten, or the result of a different
+        // job), discard without updating the UI. The `job_id` check prevents a late-arriving
+        // notification of a canceled job from consuming the new job of the same key (#883).
         if !state
             .ui
             .roles_updater
@@ -782,7 +844,7 @@ impl RolesController {
             return;
         }
 
-        // view_id から (pane, tab) を逆引きする。LV 用 ViewId は Tab.view_id と一致する。
+        // Reverse-look-up (pane, tab) from view_id. The LV ViewId matches Tab.view_id.
         let target = state
             .ui
             .pane_manager
@@ -800,11 +862,12 @@ impl RolesController {
         };
         let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
         if tab_idx != active_tab_idx {
-            // 非アクティブタブ: 描画は次回 active 時に列挙→再投入されるためここでは破棄。
+            // Inactive tab: drawing is re-listed and resubmitted the next time it becomes active,
+            // so discard here.
             return;
         }
-        // lv の借用（state 不変借用）を閉じてから roles_updater を可変借用するため、退避キーは
-        // ブロックの戻り値で受け取る。
+        // The borrow of lv (an immutable borrow of state) must be closed before roles_updater is
+        // mutably borrowed, so the evicted keys are received as the block's return value.
         let evicted_thumbs: Vec<usize> = {
             let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
                 return;
@@ -817,15 +880,16 @@ impl RolesController {
                     lv.apply_resolved_icon(index, icon);
                     Vec::new()
                 }
-                // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画は
-                // グリッド（#535）だけで、ビュー側が可視ならそのセルを部分再描画する（#1661）。
-                // 容量超過で退避されたキーを受け取る。
+                // Store the generated thumbnail in the view-side LRU slot (#534 Phase 3). Actual
+                // drawing is only in the grid (#535), and if the view side is visible, that cell
+                // is partially redrawn (#1661). Receives the keys evicted by exceeding capacity.
                 (
                     crate::application::roles_updater::RoleKind::Thumbnail,
                     crate::application::roles_updater::RoleValue::Thumbnail(thumb),
                 ) => lv.apply_resolved_thumbnail(index, thumb),
-                // クラウド同期状態（#1105）をビュー側のセルテキスト側テーブルへ格納する。
-                // 「状態」列が可視ならその行だけ部分再描画され、不可視なら値だけ保持される。
+                // Store the cloud sync status (#1105) in the view-side cell-text table. If the
+                // "Status" column is visible, only that row is partially redrawn; if not, only the
+                // value is kept.
                 (
                     crate::application::roles_updater::RoleKind::SyncStatus,
                     crate::application::roles_updater::RoleValue::SyncStatus(status),
@@ -837,7 +901,7 @@ impl RolesController {
                     );
                     Vec::new()
                 }
-                // Zone.Identifier のゾーン（#1373）をビュー側のセルテキスト側テーブルへ格納する。
+                // Store the Zone.Identifier zone (#1373) in the view-side cell-text table.
                 (
                     crate::application::roles_updater::RoleKind::ZoneId,
                     crate::application::roles_updater::RoleValue::ZoneId(zone),
@@ -849,8 +913,9 @@ impl RolesController {
                     );
                     Vec::new()
                 }
-                // 項目メタデータ（#1385）。1 回の読み取り結果を 6 列すべてのセルテキスト側テーブルへ
-                // 配る。値の無い列は空文字で、エントリを作らない扱いの空セルになる。
+                // Item metadata (#1385). Distributes the result of one read to the cell-text table
+                // of all 6 columns. A column with no value gets an empty string, which is treated
+                // as an empty cell that creates no entry.
                 (
                     crate::application::roles_updater::RoleKind::Metadata,
                     crate::application::roles_updater::RoleValue::Metadata(metadata),
@@ -858,12 +923,13 @@ impl RolesController {
                     apply_metadata_cells(lv.as_ref(), index, metadata.as_deref());
                     Vec::new()
                 }
-                // kind と value の不整合（フォールバック等）は破棄。
+                // A mismatch between kind and value (a fallback, etc.) is discarded.
                 _ => Vec::new(),
             }
         };
-        // LRU から退避されたサムネイルは解決層でも未解決へ戻す。これをしないと再可視化時に
-        // 「解決済み」として再投入が抑止され、キャッシュ miss のまま二度と復元できない（#534）。
+        // A thumbnail evicted from the LRU is returned to unresolved in the resolution layer too.
+        // Without this, resubmission is suppressed as "resolved" when it becomes visible again,
+        // and it can never be restored, staying a cache miss (#534).
         for evicted_id in evicted_thumbs {
             state.ui.roles_updater.mark_unresolved(
                 view_id,
@@ -873,16 +939,18 @@ impl RolesController {
         }
     }
 
-    /// 指定 `view_id`（LV 用 Tab.view_id）に紐づくロール解決状態と in-flight ジョブを破棄する。
-    /// タブ/ペイン削除前に呼び、解決状態の蓄積と背景ジョブの取りこぼしを防ぐ (#477 PR レビュー指摘 2)。
+    /// Discards the role-resolution state and in-flight jobs tied to the given `view_id` (the LV
+    /// Tab.view_id). Called before a tab/pane is deleted, to prevent the accumulation of
+    /// resolution state and missed background jobs (#477 PR review finding 2).
     pub fn cleanup_roles_for_view(
         state: &mut WindowState,
         view_id: crate::application::roles_updater::ViewId,
     ) {
-        // メタデータ全件走査（#1385）も同じタブの後始末。タブが既に取り除かれた経路では呼び出し側が
-        // 取り除く前に `cancel_for_view` を呼ぶ。
+        // The metadata whole-list scan (#1385) is also cleaned up for the same tab. On a route
+        // where the tab has already been removed, the caller calls `cancel_for_view` before
+        // removing it.
         super::MetadataSortController::cancel_for_view(state, view_id);
-        // インフォチップ用のサムネイル（#1435）も、このタブのものなら取り消す。
+        // The info-chip thumbnail (#1435) is also canceled if it belongs to this tab.
         let tip_job = state.ui.tip_thumb_job.take_if(|job| job.view_id == view_id);
         let Some(jm) = state.services.job_manager.as_ref() else {
             state.ui.roles_updater.clear(view_id, |_| {});
@@ -897,8 +965,8 @@ impl RolesController {
             .clear(view_id, |id| jm.request_cancel(id));
     }
 
-    /// ListView 可視範囲変化（スクロール中・リサイズ）: 現在の可視範囲で `update_viewport` する。
-    /// `ILVN_VIEWPORT_CHANGED` を受けて呼ぶ。
+    /// ListView visible-range change (during scrolling, resize): runs `update_viewport` with the
+    /// current visible range. Called on receiving `ILVN_VIEWPORT_CHANGED`.
     pub fn update_roles_viewport_for_active_tab(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -913,7 +981,7 @@ impl RolesController {
         RolesController::submit_role_jobs(state, view_id, None, viewport);
     }
 
-    /// ListView スクロール開始: 新規ロール解決投入を止める。
+    /// ListView scroll start: stops submitting new role resolution.
     pub fn pause_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -922,7 +990,7 @@ impl RolesController {
         state.ui.roles_updater.pause(view_id);
     }
 
-    /// ListView スクロール停止: 現在の可視範囲で再投入する。
+    /// ListView scroll stop: resubmits with the current visible range.
     pub fn resume_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -938,7 +1006,7 @@ impl RolesController {
             return;
         };
         let resolvers = RoleResolvers::from_state(state);
-        // resume は viewport も渡して内部で update_viewport を呼ぶ。
+        // resume also takes the viewport and calls update_viewport internally.
         state.ui.roles_updater.resume(
             view_id,
             |item, kind| {
@@ -946,8 +1014,8 @@ impl RolesController {
             },
             |id| jm.request_cancel(id),
         );
-        // resume 内部の sync は最後に保存された viewport を使うが、スクロール中に viewport が
-        // 変わっている可能性があるため最新値で明示的に update する。
+        // The sync inside resume uses the last saved viewport, but the viewport may have changed
+        // during scrolling, so update explicitly with the latest value.
         state.ui.roles_updater.update_viewport(
             view_id,
             viewport,
@@ -966,7 +1034,7 @@ mod tests {
     use crate::presentation::itemviews::item_list_view::ViewMode;
     use std::path::PathBuf;
 
-    // ---- インフォチップのサムネイル（#1435）----
+    // ---- Info-chip thumbnails (#1435) ----
 
     #[derive(Debug)]
     struct StubThumb(isize);
@@ -977,7 +1045,8 @@ mod tests {
         }
     }
 
-    /// 一覧へ `items` を載せ、チップの要求口と受け口の観測ハンドルを返す。
+    /// Loads `items` into the listing and returns the observation handles for the chip's request
+    /// entrance and receiver.
     fn seed_tip_list(
         state: &mut WindowState,
         items: Vec<crate::domain::FileItem>,
@@ -1004,10 +1073,12 @@ mod tests {
         (0..n).map(|i| mk_item(&format!("p{i}.png"))).collect()
     }
 
-    /// チップの要求はウィンドウあたり 1 本で、可視範囲の解決（`roles_updater`）には載らない。
-    /// 同じ項目でも頼み直せば置き換える——ナビゲーションでは `view_id` が変わらず安定 ID も
-    /// 振り直されるので、(view, 安定 ID) が同じでも別の項目でありうる（重複抑止で弾くと、移動先の
-    /// 項目のジョブが投入されず移動前の結果が付く）。
+    /// The chip's request is one per window and does not go on the visible-range resolution
+    /// (`roles_updater`). Asking again replaces it even for the same item — on navigation
+    /// `view_id` does not change and the stable IDs are reassigned, so the same (view, stable ID)
+    /// can still be a different item (if it were rejected by duplicate suppression, the job for
+    /// the destination's item would not be submitted and the result from before the move would
+    /// be attached).
     #[test]
     fn tip_thumbnail_request_runs_one_job_outside_the_roles_updater() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -1019,31 +1090,35 @@ mod tests {
 
         *pending.lock().unwrap() = Some((2, 2));
         RolesController::request_tip_thumbnail(&mut state, 0);
-        let first = state.ui.tip_thumb_job.expect("投入される");
+        let first = state.ui.tip_thumb_job.expect("should be submitted");
         assert_eq!((first.view_id, first.source_id), (view_id, 2));
-        assert!(pending.lock().unwrap().is_none(), "要求は取り出される");
+        assert!(
+            pending.lock().unwrap().is_none(),
+            "the request should be taken out"
+        );
         assert!(
             !thumbnail_role_submitted(&state, 2),
-            "詳細表示の可視範囲の解決にサムネイルは載らない（チップは別口）"
+            "no thumbnail goes on details-view visible-range resolution (the chip is separate)"
         );
 
-        // 同じ (view, 安定 ID) でも置き換える。
+        // Replaced even for the same (view, stable ID).
         *pending.lock().unwrap() = Some((2, 2));
         RolesController::request_tip_thumbnail(&mut state, 0);
-        let again = state.ui.tip_thumb_job.expect("置き換わる");
+        let again = state.ui.tip_thumb_job.expect("should be replaced");
         assert_eq!(again.source_id, 2);
         assert_ne!(again.job_id, first.job_id);
 
-        // 別の項目なら置き換わる。
+        // Replaced for a different item too.
         *pending.lock().unwrap() = Some((3, 3));
         RolesController::request_tip_thumbnail(&mut state, 0);
-        let second = state.ui.tip_thumb_job.expect("置き換わる");
+        let second = state.ui.tip_thumb_job.expect("should be replaced");
         assert_eq!(second.source_id, 3);
         assert_ne!(second.job_id, first.job_id);
     }
 
-    /// 結果はジョブ ID で振り分けてビューの `apply_tip_thumbnail` へ届け、取り消し済み（置き換え
-    /// 済み）のジョブの遅れた結果は届けない。アイコンへのフォールバックは「作れなかった」。
+    /// The result is dispatched by job ID and delivered to the view's `apply_tip_thumbnail`, and
+    /// the late-arriving result of a canceled (replaced) job is not delivered. A fallback to an
+    /// icon means "could not be made".
     #[test]
     fn tip_thumbnail_result_routes_by_job_id() {
         use crate::application::job_manager::RoleResolvedPayload;
@@ -1073,7 +1148,7 @@ mod tests {
         );
         assert!(
             tips.lock().unwrap().is_empty(),
-            "置き換え済みの結果は届かない"
+            "the result of a replaced job should not arrive"
         );
 
         RolesController::handle_role_resolved(
@@ -1081,7 +1156,10 @@ mod tests {
             payload(live, 2, RoleValue::Thumbnail(Box::new(StubThumb(22)))),
         );
         assert_eq!(*tips.lock().unwrap(), vec![(2, Some(22))]);
-        assert_eq!(state.ui.tip_thumb_job, None, "届いたら待ちを外す");
+        assert_eq!(
+            state.ui.tip_thumb_job, None,
+            "the wait should be cleared on arrival"
+        );
 
         *pending.lock().unwrap() = Some((3, 3));
         RolesController::request_tip_thumbnail(&mut state, 0);
@@ -1093,7 +1171,7 @@ mod tests {
         assert_eq!(tips.lock().unwrap().last(), Some(&(3, None)));
     }
 
-    /// タブの後始末で、そのタブのチップ用ジョブも外す（届け先が無くなるため）。
+    /// Cleaning up a tab also drops that tab's chip job (since the destination is gone).
     #[test]
     fn cleanup_drops_the_tip_job_of_the_view() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -1107,8 +1185,9 @@ mod tests {
         assert_eq!(state.ui.tip_thumb_job, None);
     }
 
-    /// 列の解決ゲートは **詳細（List）モードで列が可視のとき** だけ立つ（#1105 / #1373）。
-    /// グリッド／ツリーには列そのものが無いので、可視集合に残っていても投入しない。
+    /// The column resolution gate opens only **when a column is visible in details (List) mode**
+    /// (#1105 / #1373). Grid / tree have no columns at all, so nothing is submitted even if the
+    /// visible set still holds them.
     #[test]
     fn column_roles_are_wanted_only_for_the_list_mode_with_the_status_column() {
         use crate::application::roles_updater::RoleKind;
@@ -1126,7 +1205,8 @@ mod tests {
                 "{mode:?}"
             );
         }
-        // 複数の非同期解決列が可視なら、可視順にすべて要求される（#1373）。
+        // If multiple asynchronously resolved columns are visible, all are requested in visible
+        // order (#1373).
         let with_status_and_zone = [columns::NAME, columns::STATUS, columns::ZONE];
         assert_eq!(
             column_roles_wanted(ViewMode::List, &with_status_and_zone),
@@ -1134,8 +1214,9 @@ mod tests {
         );
     }
 
-    /// 既知の状態はラベルへ、未知値・状態なしは空セルへ落ちる（#1105）。未知値にラベルを当てると、
-    /// 実測していない状態を断定して表示することになる。
+    /// A known status falls to a label, and an unknown value or no status falls to an empty cell
+    /// (#1105). Assigning a label to an unknown value would present a status that was never
+    /// measured as if it were certain.
     #[test]
     fn sync_status_cell_text_maps_known_states_and_blanks_the_rest() {
         use crate::domain::sync_status::SyncStatus;
@@ -1148,34 +1229,33 @@ mod tests {
         ] {
             assert!(
                 !sync_status_cell_text(Some(s)).is_empty(),
-                "{s:?} にはラベルが要る"
+                "{s:?} needs a label"
             );
         }
         assert_eq!(sync_status_cell_text(Some(SyncStatus::Unknown(7))), "");
         assert_eq!(sync_status_cell_text(None), "");
     }
 
-    /// 全ゾーン値（`ZoneId::Unknown` を含む）はラベルへ、ストリームを持たない項目（`None`）は
-    /// 空セルへ落ちる（#1373）。`SyncStatus` と違い `ZoneId::Unknown` にも「不明なゾーン」の
-    /// ラベルがあるので、空セルになるのは `None` だけ。
+    /// Every zone value (including `ZoneId::Unknown`) falls to a label, and an item with no stream
+    /// (`None`) falls to an empty cell (#1373). Unlike `SyncStatus`, `ZoneId::Unknown` also has
+    /// the label "Unknown zone", so only `None` becomes an empty cell.
     #[test]
     fn zone_cell_text_maps_every_zone_and_blanks_none() {
         use crate::domain::zone_identifier::ZoneId;
         for z in ZoneId::ALL {
-            assert!(
-                !zone_cell_text(Some(*z)).is_empty(),
-                "{z:?} にはラベルが要る"
-            );
+            assert!(!zone_cell_text(Some(*z)).is_empty(), "{z:?} needs a label");
         }
         assert_eq!(zone_cell_text(None), "");
     }
 
-    /// 「状態」列のラベルキーが en/ja 双方の ftl に定義されていること（#1105）。
+    /// The label keys of the "Status" column are defined in both the en and ja ftl (#1105).
     ///
-    /// 列ラベルも状態値も動的キー解決（[`crate::infrastructure::i18n::tr`]）なので、キーが無くても
-    /// **ビルドは通り、実行時に ID 文字列がそのまま画面へ出る**（`columns.rs` が明記しているのと
-    /// 同じトレードオフ）。i18n ローダーはテストで未初期化＝`tr` が常に ID を返すため、解決結果では
-    /// 検出できない。ftl の中身を直接見る。
+    /// Both the column label and the status values use dynamic key resolution
+    /// ([`crate::infrastructure::i18n::tr`]), so even with a missing key **the build passes and
+    /// the ID string appears on screen as-is at run time** (the same trade-off that `columns.rs`
+    /// states explicitly). The i18n loader is uninitialized in tests = `tr` always returns the ID,
+    /// so it cannot be detected from the resolved result. Look at the contents of the ftl
+    /// directly.
     #[test]
     fn status_column_labels_exist_in_both_catalogs() {
         use crate::domain::sync_status::SyncStatus;
@@ -1183,7 +1263,7 @@ mod tests {
         const JA: &str = include_str!("../../../../assets/i18n/ja/nextfiler.ftl");
         let mut keys: Vec<&str> = vec![
             columns::column_def(columns::STATUS)
-                .expect("状態列がレジストリに在ること")
+                .expect("the Status column should be in the registry")
                 .label_key,
         ];
         keys.extend(
@@ -1203,15 +1283,15 @@ mod tests {
                     catalog
                         .lines()
                         .any(|l| l.trim_start().starts_with(&format!("{key} ="))),
-                    "{lang} の ftl に `{key}` が無い"
+                    "the {lang} ftl lacks `{key}`"
                 );
             }
         }
     }
 
-    /// 「ゾーン」列のラベルキーと全ゾーン値のラベルキーが en/ja 双方の ftl に定義されていること
-    /// （#1373）。理由は `status_column_labels_exist_in_both_catalogs` と同じ
-    /// （動的キー解決なのでビルドは通ってしまう）。
+    /// The label key of the "Zone" column and the label keys of all zone values are defined in
+    /// both the en and ja ftl (#1373). The reason is the same as
+    /// `status_column_labels_exist_in_both_catalogs` (dynamic key resolution lets the build pass).
     #[test]
     fn every_zone_label_key_exists_in_both_catalogs() {
         use crate::domain::zone_identifier::ZoneId;
@@ -1219,7 +1299,7 @@ mod tests {
         const JA: &str = include_str!("../../../../assets/i18n/ja/nextfiler.ftl");
         let mut keys: Vec<&str> = vec![
             columns::column_def(columns::ZONE)
-                .expect("ゾーン列がレジストリに在ること")
+                .expect("the Zone column should be in the registry")
                 .label_key,
         ];
         keys.extend(ZoneId::ALL.iter().map(|z| z.label_key()));
@@ -1229,14 +1309,15 @@ mod tests {
                     catalog
                         .lines()
                         .any(|l| l.trim_start().starts_with(&format!("{key} ="))),
-                    "{lang} の ftl に `{key}` が無い"
+                    "the {lang} ftl lacks `{key}`"
                 );
             }
         }
     }
 
-    /// `AppMessage::RoleResolved` の同期状態が、**安定 ID と「状態」列**をキーにビューへ届く
-    /// （#1105）。表示 index をキーにすると、ソート後や差分適用後に別の行へ値が載る（#548 の型）。
+    /// The sync status of `AppMessage::RoleResolved` reaches the view keyed by the **stable ID and
+    /// the "Status" column** (#1105). Keying by the display index would put the value on a
+    /// different row after a sort or after applying a diff (the pattern of #548).
     #[test]
     fn resolved_sync_status_reaches_the_view_keyed_by_stable_id_and_column() {
         use crate::application::job_manager::RoleResolvedPayload;
@@ -1270,13 +1351,17 @@ mod tests {
         assert_eq!(
             cells.get(&(3, columns::STATUS)).map(String::as_str),
             Some(sync_status_cell_text(Some(SyncStatus::OnlineOnly)).as_str()),
-            "安定 ID 3 の「状態」列へローカライズ済みラベルが載ること"
+            "the localized label should land in the \"Status\" column of stable ID 3"
         );
-        assert_eq!(cells.len(), 1, "他の行・他の列へは載らないこと");
+        assert_eq!(
+            cells.len(),
+            1,
+            "nothing should land in other rows or columns"
+        );
     }
 
-    /// 状態を持たない項目（非クラウド等）は空セル＝エントリを作らない（#1105）。
-    /// 空文字で埋めるとサイドテーブルが全項目分に膨らむ。
+    /// An item with no status (non-cloud, etc.) gets an empty cell = no entry is created (#1105).
+    /// Filling with an empty string would inflate the side table to every item.
     #[test]
     fn resolved_sync_status_of_none_leaves_the_cell_empty() {
         use crate::application::job_manager::RoleResolvedPayload;
@@ -1307,9 +1392,10 @@ mod tests {
         assert!(cells.lock().unwrap().is_empty());
     }
 
-    /// メタデータ列を複数出していても、要求されるロール種別は 1 つだけ（#1385）。6 列が同じ
-    /// `RoleKind::Metadata` を要求するため、重複を除かないと同じ種別が列の数だけ並ぶ。他の
-    /// 非同期解決列との並びは可視順（最初の出現）を保つ。
+    /// Even when several metadata columns are shown, only one role kind is requested (#1385). The
+    /// 6 columns request the same `RoleKind::Metadata`, so without deduplication the same kind
+    /// would line up as many times as there are columns. The order relative to other
+    /// asynchronously resolved columns keeps the visible order (first appearance).
     #[test]
     fn column_roles_wanted_dedups_metadata_kind() {
         use crate::application::roles_updater::RoleKind;
@@ -1327,12 +1413,13 @@ mod tests {
         assert_eq!(
             column_roles_wanted(ViewMode::Grid, &cols),
             Vec::new(),
-            "グリッドには列が無い"
+            "the grid has no columns"
         );
     }
 
-    /// 各フィールドの整形（#1385）。日時は更新日時列と同じ `%Y/%m/%d %H:%M` のローカル時刻、
-    /// 画像サイズは両方そろったときだけ `16 × 8`、アーティストは `; ` 連結、値なしは空文字。
+    /// Formatting of each field (#1385). The date-time is local time in the same
+    /// `%Y/%m/%d %H:%M` as the "Modified" column, the image size is `16 × 8` only when both are
+    /// present, the artist is joined with `; `, and no value is an empty string.
     #[test]
     fn metadata_cell_text_formats_each_field() {
         use crate::domain::item_metadata::{ItemMetadata, MetadataField};
@@ -1359,7 +1446,8 @@ mod tests {
         assert_eq!(text(MetadataField::Album), "アルバムX");
         assert_eq!(text(MetadataField::PageCount), "7");
 
-        // 幅だけでは画像サイズを出さない。値なし・メタデータなしはすべて空文字。
+        // Width alone does not produce an image size. No value and no metadata are all empty
+        // strings.
         let width_only = ItemMetadata {
             width: Some(16),
             ..Default::default()
@@ -1378,8 +1466,9 @@ mod tests {
         }
     }
 
-    /// `AppMessage::RoleResolved` のメタデータが、**安定 ID と 6 つのメタデータ列**をキーにビューへ
-    /// 届く（#1385）。値を持つフィールドの列だけにエントリができ、他の行・列へは載らない。
+    /// The metadata of `AppMessage::RoleResolved` reaches the view keyed by the **stable ID and the
+    /// 6 metadata columns** (#1385). Entries are created only for the columns of fields that have
+    /// a value, and nothing lands in other rows or columns.
     #[test]
     fn resolved_metadata_reaches_all_six_columns_keyed_by_stable_id() {
         use crate::application::job_manager::RoleResolvedPayload;
@@ -1428,10 +1517,15 @@ mod tests {
                 "{column:?}"
             );
         }
-        assert_eq!(cells.len(), 6, "他の行・他の列へは載らないこと");
+        assert_eq!(
+            cells.len(),
+            6,
+            "nothing should land in other rows or columns"
+        );
     }
 
-    /// 値を持たない項目（`None`）は 6 列とも空セル＝エントリを作らない（#1385）。
+    /// An item with no value (`None`) gets empty cells in all 6 columns = no entry is created
+    /// (#1385).
     #[test]
     fn resolved_metadata_of_none_leaves_every_cell_empty() {
         use crate::application::job_manager::RoleResolvedPayload;
@@ -1462,8 +1556,9 @@ mod tests {
         assert!(cells.lock().unwrap().is_empty());
     }
 
-    /// `AppMessage::RoleResolved` のゾーンが、**安定 ID と「ゾーン」列**をキーにビューへ届く
-    /// （#1373）。`resolved_sync_status_reaches_the_view_keyed_by_stable_id_and_column` と同形。
+    /// The zone of `AppMessage::RoleResolved` reaches the view keyed by the **stable ID and the
+    /// "Zone" column** (#1373). Same shape as
+    /// `resolved_sync_status_reaches_the_view_keyed_by_stable_id_and_column`.
     #[test]
     fn resolved_zone_id_reaches_the_view_keyed_by_stable_id_and_column() {
         use crate::application::job_manager::RoleResolvedPayload;
@@ -1497,13 +1592,18 @@ mod tests {
         assert_eq!(
             cells.get(&(3, columns::ZONE)).map(String::as_str),
             Some(zone_cell_text(Some(ZoneId::Internet)).as_str()),
-            "安定 ID 3 の「ゾーン」列へローカライズ済みラベルが載ること"
+            "the localized label should land in the \"Zone\" column of stable ID 3"
         );
-        assert_eq!(cells.len(), 1, "他の行・他の列へは載らないこと");
+        assert_eq!(
+            cells.len(),
+            1,
+            "nothing should land in other rows or columns"
+        );
     }
 
-    /// WSL のディストリビューション共有ルートは virtual 扱い＝シェル API に渡さない
-    /// （#658 レビュー P1）。`wsl://` セクション一覧とピン留め一覧の両方がこの判定を通る。
+    /// The share root of a WSL distribution is treated as virtual = not handed to the shell API
+    /// (#658 review P1). Both the `wsl://` section listing and the pinned listing pass through
+    /// this decision.
     #[test]
     fn wsl_distribution_share_root_resolves_as_virtual() {
         for p in [
@@ -1516,9 +1616,9 @@ mod tests {
         }
     }
 
-    /// 共有ルート**配下**は実アイコンを解決する。ここまで virtual にすると WSL 内の
-    /// ファイルが全部同じ汎用アイコンになってしまう（既に列挙でマウント済みなので
-    /// シェル解決の追加コストも無い）。
+    /// **Under** the share root, the real icon is resolved. Making these virtual too would give
+    /// all files inside WSL the same generic icon (they are already mounted by listing, so
+    /// there is no additional cost of shell resolution either).
     #[test]
     fn paths_inside_a_distribution_resolve_for_real() {
         for p in [
@@ -1529,38 +1629,41 @@ mod tests {
         }
     }
 
-    /// 異常名を含むパスは virtual 扱い＝シェル API に渡さない（#1719）。
+    /// A path containing an abnormal name is treated as virtual = not handed to the shell API
+    /// (#1719).
     ///
-    /// `SHGetFileInfoW` はこの名前で失敗し、戻り値を見ない `get_file_icon` はゼロ値の
-    /// `SHFILEINFOW` から**索引 0 のアイコン**を作る。判定に入れておけば種別＋拡張子ベースの
-    /// 普通のアイコンが出る。**葉だけでなく祖先も見る**——`dotdir.` の中身は全部シェルで
-    /// 指せない。
+    /// `SHGetFileInfoW` fails on such a name, and `get_file_icon`, which does not look at the
+    /// return value, makes the **icon at index 0** from the zero-valued `SHFILEINFOW`. If the
+    /// decision covers it, an ordinary icon based on kind + extension appears. **Not only the
+    /// leaf but also the ancestors are checked** — everything inside `dotdir.` cannot be pointed
+    /// at by the shell.
     #[test]
     fn paths_with_abnormal_names_resolve_as_virtual() {
         for p in [
             r"C:\dir\dot.",
             "C:\\dir\\space ",
             r"C:\dir\CON",
-            // 祖先が異常名なら配下も指せない
+            // If an ancestor has an abnormal name, what is under it cannot be pointed at either
             r"C:\dotdir.\child.txt",
             r"C:\AUX\sub\deep.txt",
         ] {
             assert!(resolves_as_virtual(&PathBuf::from(p)), "{p}");
         }
-        // 予約名 + 拡張子は普通のファイル（#1706 の粒度をここでも崩さない）。
+        // A reserved name + extension is an ordinary file (do not break the granularity of #1706
+        // here either).
         for p in [r"C:\dir\CON.txt", r"C:\dir\a.b", "C:\\dir\\a b"] {
             assert!(!resolves_as_virtual(&PathBuf::from(p)), "{p}");
         }
     }
 
-    /// 既存の判定（クラウド URL / ID・相対パス・シェルパースネーム・ローカル実パス）を
-    /// 変えていないこと。
+    /// The existing decisions (cloud URL / ID, relative path, shell parsing name, local real path)
+    /// are unchanged.
     #[test]
     fn existing_classification_is_unchanged() {
         for virtual_path in [
             "https://contoso.sharepoint.com/sites/Team",
             "gdrive://abc123",
-            r"folder\file.txt", // アーカイブ内などの相対パス
+            r"folder\file.txt", // a relative path such as inside an archive
         ] {
             assert!(
                 resolves_as_virtual(&PathBuf::from(virtual_path)),
@@ -1570,8 +1673,8 @@ mod tests {
         for real_path in [
             r"C:\Users\foo",
             r"C:\",
-            r"\\server\share", // WSL 以外の UNC は従来どおり実解決
-            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // シェルパースネーム
+            r"\\server\share", // a UNC path other than WSL is really resolved as before
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", // a shell parsing name
         ] {
             assert!(
                 !resolves_as_virtual(&PathBuf::from(real_path)),
@@ -1580,9 +1683,9 @@ mod tests {
         }
     }
 
-    /// `entry_fs` が載るのは「書庫の現在地・ファイル行・FS あり」のときだけ（#1445）。
-    /// 実パス、ディレクトリ、FS なしのどれかで載ると、書庫外の項目を読みに行く／中身のない行を
-    /// 読むことになる。
+    /// `entry_fs` is set only for "an archive's current location, a file row, with an FS" (#1445).
+    /// If it were set for a real path, a directory, or no FS, an item outside the archive would be
+    /// read or a row without content would be read.
     #[test]
     fn build_role_item_attaches_entry_fs_only_inside_archive() {
         use crate::domain::FileItem;

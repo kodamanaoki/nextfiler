@@ -1,26 +1,29 @@
-//! プレビューを次/前の「ファイル」へ送る（#1408 M1）。
+//! Advances the preview to the next/previous "file" (#1408 M1).
 //!
-//! プレビューペインは一覧のカーソルへ追随する設計（[`PreviewController`]）なので、「送る」の
-//! 実体は一覧のカーソル移動でしかない。この器は
+//! The preview pane is designed to follow the list's cursor ([`PreviewController`]), so what
+//! "advance" really does is only move the list's cursor. This controller combines the three steps
 //!
-//! 1. 送り先の行を決める（ディレクトリと `..` を飛ばす）
-//! 2. カーソル（ハイライト）だけを動かす（チェック集合は触らない）
-//! 3. プレビューを送り先へ追随させる
+//! 1. decide the destination row (skipping directories and `..`)
+//! 2. move only the cursor (the highlight; the check set is not touched)
+//! 3. make the preview follow to the destination
 //!
-//! の 3 手を 1 つの動詞にまとめる。#2 の後始末で [`PreviewController::update_for_selection`]
-//! を**明示的に呼ぶ**のは、`set_selected_item` がビューの外から呼ぶ操作だから。実機でも
-//! `ILVN_COMMAND_TARGET_CHANGED` はその場では飛ばず、`invalidate()` が起こす次の `WM_PAINT`
-//! の出口（`item_list_view.rs::wnd_proc` → `notify_command_target_if_changed`）でようやく
-//! 飛ぶ。モックのビューにはメッセージループが無いのでこの経路は永久に飛ばない。合流点を
-//! 直接呼べば実機でもテストでも決定的に追随する。二重に呼ばれても `update_for_selection` は
-//! `preview_shown` の比較で弾くので害はない。
+//! into a single verb. The cleanup of step 2 **explicitly calls**
+//! [`PreviewController::update_for_selection`] because `set_selected_item` is an operation called
+//! from outside the view. On a real machine too, `ILVN_COMMAND_TARGET_CHANGED` is not sent on the
+//! spot; it is finally sent at the exit of the next `WM_PAINT` that `invalidate()` raises
+//! (`item_list_view.rs::wnd_proc` → `notify_command_target_if_changed`). The mock view has no
+//! message loop, so this route is never sent there. Calling the merge point directly makes the
+//! preview follow deterministically on a real machine and in tests alike. Even if it is called
+//! twice, `update_for_selection` rejects the second call by comparing `preview_shown`, so there is
+//! no harm.
 //!
-//! **プレビューを明示的に追随させるのはここが最初である。** ビューの外からカーソルを動かす
-//! 既存の経路（`SearchController::perform_search_and_jump` / `toggle_selection_and_advance`）が
-//! 明示的に呼んでいるのは `RolesController::update_roles_viewport_for_active_tab`（#1116）
-//! だけで、プレビュー側は次の `WM_PAINT` に任せている——あちらはカーソルを動かすことが目的で、
-//! プレビューは付随だからである。ここは**プレビューを動かすことが目的**なので、同じ経路に
-//! 任せると「送ったのに変わらない」がテストから見えない。
+//! **This is the first place that makes the preview follow explicitly.** The existing routes that
+//! move the cursor from outside the view (`SearchController::perform_search_and_jump` /
+//! `toggle_selection_and_advance`) explicitly call only
+//! `RolesController::update_roles_viewport_for_active_tab` (#1116), and leave the preview side to
+//! the next `WM_PAINT` — for them moving the cursor is the purpose and the preview is incidental.
+//! Here **moving the preview is the purpose**, so leaving it to the same route would hide
+//! "I advanced but nothing changed" from the tests.
 
 use super::layout_state::PendingAdvance;
 use super::tab::PendingAdvanceLanding;
@@ -34,42 +37,48 @@ use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use windows::Win32::Foundation::HWND;
 
-/// 送りの向き。
+/// The direction of the advance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceDirection {
     Next,
     Prev,
 }
 
-/// 誰が送りを起こしたか（#2015）。
+/// Who triggered the advance (#2015).
 ///
-/// 送りの規則はどちらでも同じで、違うのは**越境の待ちの寿命**だけ——スライドショーが起こした
-/// 越境は、スライドショーを止めた時点で待っている列挙ごと捨てる（[`PendingAdvance::origin`]）。
+/// The advance rules are the same for both; the only difference is the **lifetime of the
+/// cross-boundary wait** — a crossing triggered by the slideshow is discarded, along with the
+/// enumeration it is waiting on, at the moment the slideshow is stopped
+/// ([`PendingAdvance::origin`]).
 ///
 /// [`PendingAdvance::origin`]: super::layout_state::PendingAdvance::origin
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceOrigin {
-    /// 利用者の操作（コマンド・右クリック・束縛）。
+    /// A user operation (a command, a right click, a binding).
     User,
-    /// スライドショーの tick。どの走行かを一緒に運ぶ（非同期の完了が届いたとき、その走行が
-    /// まだ走っているかを突き合わせる。前の走行の失敗で今の走行を止めないため）。
+    /// A slideshow tick. It carries which run it belongs to (when an asynchronous completion
+    /// arrives, it is checked whether that run is still running, so that a failure of a previous
+    /// run does not stop the current run).
     Slideshow(super::SlideshowRunId),
 }
 
-/// 隣のフォルダーへ越えたあと、カーソルをどちらの端へ置くか（#1408）。
+/// Which end the cursor is placed at after crossing into a neighboring folder (#1408).
 ///
-/// **「先頭/末尾の行」ではなく「先頭/末尾の**ファイル**」である。** 素直に index 0 へ置くと
-/// `..` にカーソルが乗り、送ったのにプレビューがフォルダー情報になる。
+/// **It is not "the first/last row" but "the first/last **file**".** Placing it naively at index 0
+/// puts the cursor on `..`, and the preview becomes folder information even though the user
+/// advanced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvanceLanding {
-    /// 次のフォルダーへ進んだ（`Next`）ので、そのフォルダーの最初のファイルから読み始める。
+    /// It advanced into the next folder (`Next`), so reading starts from that folder's first
+    /// file.
     FirstFile,
-    /// 前のフォルダーへ戻った（`Prev`）ので、そのフォルダーの最後のファイルから読み戻る。
+    /// It went back into the previous folder (`Prev`), so reading goes back from that folder's
+    /// last file.
     LastFile,
 }
 
 impl AdvanceLanding {
-    /// この向きで越えたときの着地点。
+    /// The landing point when crossing in this direction.
     pub fn for_direction(dir: AdvanceDirection) -> Self {
         match dir {
             AdvanceDirection::Next => Self::FirstFile,
@@ -81,14 +90,16 @@ impl AdvanceLanding {
 pub struct PreviewAdvanceController;
 
 impl PreviewAdvanceController {
-    /// 端に達したことを知らせる唯一の出口（#2015）。
+    /// The only exit that reports that the end was reached (#2015).
     ///
-    /// スライドショー中は tick のたびに `advance` を叩き続けるので、端で送りを続けられない
-    /// ことをここで止めておかないと、次の tick でまた同じ端へぶつかってトーストが積み上がる
-    /// （3 つの出口それぞれで個別に止めると、非同期の越境失敗（`on_siblings_ready` の 2 か所）
-    /// だけ止め忘れて毎 tick トーストが出続ける、という穴が再発しやすい）。停止できたときは
-    /// スライドショー側のトースト（`toast-preview-slideshow-ended`）だけを出し、通常の
-    /// 「端に達した」トーストは出さない——**1 枚だけ**にするため。
+    /// During a slideshow `advance` keeps being hit on every tick, so unless the fact that the
+    /// advance cannot continue at the end is stopped here, the next tick runs into the same end
+    /// again and toasts pile up (if each of the three exits stopped it individually, the hole
+    /// where only the asynchronous cross-boundary failure (the two places in `on_siblings_ready`)
+    /// forgets to stop it, so a toast keeps appearing every tick, is easy to reintroduce). When
+    /// the slideshow could be stopped, only the slideshow's toast
+    /// (`toast-preview-slideshow-ended`) is shown and the ordinary "reached the end" toast is not
+    /// — so that there is **only one**.
     fn report_no_more(state: &mut WindowState) {
         use super::{SlideshowController, StopReason};
         use crate::presentation::components::toast_notification::ToastOptions;
@@ -103,15 +114,16 @@ impl PreviewAdvanceController {
         }
     }
 
-    /// `preview-next` / `preview-prev` の本体。
+    /// The body of `preview-next` / `preview-prev`.
     ///
-    /// プレビューが非表示のとき（[`PreviewController::is_active`] が false）はカーソルを動かさず
-    /// トースト（`toast-preview-advance-unavailable`）で返る。
+    /// When the preview is hidden ([`PreviewController::is_active`] is false) it returns with a
+    /// toast (`toast-preview-advance-unavailable`) without moving the cursor.
     ///
-    /// その方向にもうファイル行が無いときは**フォルダーの端**である。設定
-    /// [`AppConfig::preview_advance_across_folders`] が on なら隣のフォルダーへ続け
-    /// （[`cross_to_sibling`](Self::cross_to_sibling)）、off（既定）ならカーソルを動かさず
-    /// [`report_no_more`](Self::report_no_more) で返る。
+    /// When there is no more file row in that direction, it is the **end of the folder**. If the
+    /// setting [`AppConfig::preview_advance_across_folders`] is on, it continues into the
+    /// neighboring folder ([`cross_to_sibling`](Self::cross_to_sibling)); if it is off (the
+    /// default), it returns via [`report_no_more`](Self::report_no_more) without moving the
+    /// cursor.
     ///
     /// [`AppConfig::preview_advance_across_folders`]:
     ///     crate::domain::config::AppConfig::preview_advance_across_folders
@@ -119,8 +131,8 @@ impl PreviewAdvanceController {
         Self::advance_from(state, dir, AdvanceOrigin::User);
     }
 
-    /// [`advance`](Self::advance) の本体。`origin` は越境の待ち（[`PendingAdvance`]）に控える
-    /// だけで、送りの規則そのものは変えない（#2015）。
+    /// The body of [`advance`](Self::advance). `origin` is only noted in the cross-boundary wait
+    /// ([`PendingAdvance`]) and does not change the advance rules themselves (#2015).
     pub fn advance_from(state: &mut WindowState, dir: AdvanceDirection, origin: AdvanceOrigin) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -158,35 +170,42 @@ impl PreviewAdvanceController {
             lv.set_selected_item(index as i32);
             lv.ensure_visible(index as i32);
         }
-        // ビューの借用を手放した後に呼ぶ（プログラム的スクロールは親へ通知されないため、
-        // #1116 と同じ手当て）。
+        // Call this after releasing the borrow of the view (a programmatic scroll is not notified
+        // to the parent, so this is the same remedy as #1116).
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
-        // 上のモジュール doc のとおり、合流点を明示的に呼ぶ。マークが 2 件以上残っていても
-        // ダイジェストではなく送り先を出す（#2430）。
+        // As in the module doc above, call the merge point explicitly. Even when two or more
+        // marks remain, show the destination rather than the digest (#2430).
         PreviewController::follow_cursor(state, pane_index);
     }
 
-    /// フォルダーの端に達した。設定が on なら隣のフォルダーへ続ける（#1408）。
+    /// The end of the folder was reached. If the setting is on, continue into the neighboring
+    /// folder (#1408).
     ///
-    /// **親フォルダーを列挙するのは非同期**（ワーカーのレーンへ投げ、`AppMessage::
-    /// TreeExpandComplete` で戻る）。ここで同期に読むと、SMB / クラウドでは UI スレッドが
-    /// 数十秒止まる（#881）。列挙が返ってきたところが [`on_siblings_ready`](Self::on_siblings_ready)。
+    /// **Enumerating the parent folder is asynchronous** (it is thrown to the worker's lane and
+    /// comes back via `AppMessage::TreeExpandComplete`). Reading it synchronously here would stall
+    /// the UI thread for tens of seconds on SMB / cloud (#881). The place where the enumeration
+    /// comes back is [`on_siblings_ready`](Self::on_siblings_ready).
     ///
-    /// 越えられない場所は先に弾く:
+    /// Places that cannot be crossed are rejected first:
     ///
-    /// - 設定が off（既定）——ここが「端で止まる」の実装そのもの。
-    /// - 検索結果（`search://`）・合成一覧（`tag://` などの疑似ルート）——行が「現在地の子」では
-    ///   ないので、親の一覧に「いま居るフォルダー」が現れない。隣という概念が無い。
-    /// - 親が無い（ドライブ直下・書庫のルート・疑似ルートそのもの）。
+    /// - The setting is off (the default) — this is the implementation of "stop at the end"
+    ///   itself.
+    /// - Search results (`search://`) and synthetic listings (pseudo roots such as `tag://`) —
+    ///   the rows are not "children of the current location", so the "folder we are in now" does
+    ///   not appear in the parent's listing. The concept of a neighbor does not exist.
+    /// - There is no parent (directly under a drive, the root of an archive, a pseudo root
+    ///   itself).
     ///
-    /// 既に別の越境を待っているときは投げ直さない（連打で列挙が積み上がらないように）。
+    /// When another crossing is already being waited on, it is not thrown again (so that repeated
+    /// key presses do not pile up enumerations).
     fn cross_to_sibling(
         state: &mut WindowState,
         pane_index: usize,
         dir: AdvanceDirection,
         origin: AdvanceOrigin,
     ) {
-        // 端に達したときだけ読む（選択が動くたびに走る経路ではない）ので `load` でよい。
+        // It is read only when the end is reached (this is not a route that runs every time the
+        // selection moves), so `load` is fine.
         let allowed = state
             .services
             .config_repository
@@ -202,7 +221,8 @@ impl PreviewAdvanceController {
             return;
         };
 
-        // 待っている最中の連打では投げ直さない（先の要求の結果で越える）。
+        // Repeated key presses while waiting do not throw it again (the crossing uses the result
+        // of the earlier request).
         if state.ui.layout_state.preview_advance.is_some() {
             return;
         }
@@ -229,11 +249,14 @@ impl PreviewAdvanceController {
         });
     }
 
-    /// 越境の投入に要る材料。越えられない場所なら `None`（判定を 1 か所へ集める）。
+    /// The material needed to submit a crossing. `None` for a place that cannot be crossed (the
+    /// decision is gathered in one place).
     ///
-    /// 返すのは（親を列挙する FS・親のパス・いま居るフォルダーの名前・列挙フィルタ）。
-    /// フィルタの解決は一覧・ツリー・パンくずと同じ 1 本（#835 / #1457）を
-    /// 通す——ここだけ別の基準で読むと、一覧に出ていないフォルダーへ送りが飛ぶ。
+    /// What it returns is (the FS that enumerates the parent, the parent's path, the name of the
+    /// folder we are in now, the enumeration filter). The filter is resolved through the same
+    /// single path as the list, the tree and the breadcrumbs (#835 / #1457) — if only this place
+    /// read it by a different criterion, the advance would jump to a folder that is not shown in
+    /// the list.
     fn sibling_scan_request(
         state: &WindowState,
         pane_index: usize,
@@ -255,13 +278,15 @@ impl PreviewAdvanceController {
         Some((fs, parent, from_folder_name, visibility))
     }
 
-    /// 親フォルダーの列挙が返ってきた（`AppMessage::TreeExpandComplete` の
-    /// [`ExpansionTarget::PreviewSibling`] 宛）。隣のフォルダーを選んでそこへ移る。
+    /// The enumeration of the parent folder came back (addressed to
+    /// [`ExpansionTarget::PreviewSibling`] in `AppMessage::TreeExpandComplete`). It picks the
+    /// neighboring folder and moves there.
     ///
-    /// 受理の条件は 2 つ。**`job_id`** が待っているものと一致すること（より新しい要求が
-    /// 出ていれば古い結果は捨てる）と、**`view_id`** が今のアクティブタブと一致すること
-    /// （列挙を待つ間にタブやペインを切り替えられる。照合しないと、利用者が見ている別のタブが
-    /// 勝手に移動する）。
+    /// There are two conditions for acceptance. **`job_id`** must match the one being waited on
+    /// (if a newer request has been issued, the old result is discarded), and **`view_id`** must
+    /// match the current active tab (tabs and panes can be switched while waiting for the
+    /// enumeration; without the check, a different tab the user is looking at would move on its
+    /// own).
     pub fn on_siblings_ready(
         state: &mut WindowState,
         window: HWND,
@@ -272,23 +297,27 @@ impl PreviewAdvanceController {
             return;
         };
         if pending.job_id != job_id {
-            // より新しい要求が待っている。取り出した控えを戻して古い結果を捨てる。
+            // A newer request is waiting. Put back the note that was taken out and discard the old
+            // result.
             state.ui.layout_state.preview_advance = Some(pending);
             return;
         }
 
         let pane_index = state.ui.pane_manager.active_pane_index();
-        // **プレビューを閉じていたら、もう送りの結果は要らない。**
+        // **If the preview has been closed, the result of the advance is no longer needed.**
         //
-        // 世代（下）では捕まえられない。`PreviewController::toggle` の OFF 分岐は
-        // `preview_shown` を落としてジョブを取り消すだけで `bump_generation` を通らない
-        // （世代が進むのは `submit_preview` と `invalidate` だけ）ので、閉じても世代は
-        // 一致したままになる。ここを欠くと「`F3` で閉じたのに、遅れて届いた送りの結果だけが
-        // 現在地を隣のフォルダーへ動かす」——利用者から見れば、閉じた機能が場所を書き換える。
+        // The generation (below) cannot catch this. The OFF branch of `PreviewController::toggle`
+        // only clears `preview_shown` and cancels the job, and does not go through
+        // `bump_generation` (the generation advances only in `submit_preview` and `invalidate`),
+        // so the generation still matches after closing. Without this check, "although it was
+        // closed with `F3`, only the late-arriving result of the advance moves the current
+        // location to the neighboring folder" — from the user's point of view, a feature that was
+        // closed rewrites the location.
         //
-        // 判定を**結果の適用側**へ置くのは、閉じる経路が増えても効かせるため。`toggle` の
-        // OFF 分岐で `preview_advance` を落とす手もあるが、それだと閉じ方が増えるたびに
-        // 落とし忘れの穴が空く。
+        // The check is placed on the **side that applies the result** so that it keeps working
+        // even if the ways of closing increase. One could instead clear `preview_advance` in the
+        // OFF branch of `toggle`, but then a hole for forgetting to clear it opens every time a
+        // way of closing is added.
         let still_here = PreviewController::is_active(state)
             && state
                 .ui
@@ -296,19 +325,20 @@ impl PreviewAdvanceController {
                 .panes
                 .get(pane_index)
                 .is_some_and(|pane| {
-                // タブが入れ替わっていないこと。
+                // The tab must not have been swapped.
                 if pane.active_tab().view_id != pending.view_id {
                     return false;
                 }
-                // **かつ、そのタブがまだ送りを起こしたフォルダーに居ること。** `view_id` は
-                // タブごとに 1 度採番されるだけで移動しても変わらないので、これを欠くと
-                // 「待っている間に同じタブで別の場所へ移った」が素通りし、古い親の一覧から
-                // 選んだ隣へ飛ぶ。
+                // **And that tab must still be in the folder that triggered the advance.**
+                // `view_id` is numbered only once per tab and does not change when it navigates,
+                // so without this "it moved to another place in the same tab while waiting" slips
+                // through, and it jumps to the neighbor picked from the old parent's listing.
                 //
-                // **親だけでは足りない。** 待っている間に同じ親の下の別のフォルダーへ移ると
-                // （`work\sub` の送り中に `work\other` を開く）親は一致してしまい、利用者が
-                // 今開いたばかりの場所から引き剥がされる。起点のフォルダー名まで見る。名前は
-                // どちらも同じ `current.file_name()` から採っているので、綴りの揺れは無い。
+                // **The parent alone is not enough.** If it moves to another folder under the same
+                // parent while waiting (opening `work\other` while `work\sub` is advancing), the
+                // parent still matches, and the user is pulled away from the place they just
+                // opened. The origin folder's name is checked too. Both names are taken from the
+                // same `current.file_name()`, so there is no variation in spelling.
                 let current = pane.get_current_path();
                 let same_parent = current
                     .parent()
@@ -316,14 +346,15 @@ impl PreviewAdvanceController {
                 let same_folder = current.file_name().as_deref() == Some(&pending.from_folder_name);
                 same_parent && same_folder
             })
-            // **かつ、プレビューが映しているものが変わっていないこと。** 場所の照合だけだと、
-            // 同じフォルダーに居たまま別のファイルを選んだ利用者を隣のフォルダーへ連れて行く
-            // ——待ちが長い FS ほど「送りをやめて別のものを見る」操作と競合する。
+            // **And what the preview is showing must not have changed.** With only the location
+            // check, a user who stayed in the same folder but picked a different file would be
+            // taken to the neighboring folder — the longer the wait on the FS, the more it
+            // competes with the operation "stop advancing and look at something else".
             && state.ui.layout_state.preview_generation == pending.generation;
         if !still_here {
-            // 待っている間に別のタブ／ペインへ移った、あるいは同じタブで別の場所へ移った。
-            // **黙って捨てる**——トーストも出さない（利用者はもう別の場所を見ており、そこで
-            // 何かが起きたと読めてしまう）。
+            // It moved to another tab/pane while waiting, or moved to another place in the same
+            // tab. **Discard silently** — no toast either (the user is already looking at a
+            // different place, and it could be read as if something happened there).
             return;
         }
 
@@ -334,12 +365,15 @@ impl PreviewAdvanceController {
                 return;
             }
         };
-        // 隣の順は**表示順**で決める。`TreeExpansionJob::new_for_directory` はディレクトリだけを
-        // 残して `name.cmp` で並べて返すが、あれは**自然順の設定（#1357）を見ない**素の比較なので、
-        // 一覧で `file2` → `file10` に見える利用者に対して隣の順だけ `file10` → `file2` になる。
+        // The order of neighbors is decided by the **display order**.
+        // `TreeExpansionJob::new_for_directory` returns only the directories, sorted with
+        // `name.cmp`, but that is a plain comparison that **does not look at the natural-order
+        // setting (#1357)**, so for a user who sees `file2` → `file10` in the list, only the
+        // neighbor order would become `file10` → `file2`.
         //
-        // ここで揃うのは自然順までで、**そのフォルダーに保存された並べ替え（#478）は見ない**
-        // ——隣の順は常に名前順である（仕様。`docs/dev/specs/operations/commands.md`）。
+        // What is aligned here goes only as far as natural order, and **the sort saved for that
+        // folder (#478) is not looked at** — the neighbor order is always by name (a spec:
+        // `docs/dev/specs/operations/commands.md`).
         crate::application::item_model::sort_in_display_order(&mut items);
 
         let Some(sibling) = Self::pick_sibling(&items, &pending.from_folder_name, pending.dir)
@@ -348,14 +382,16 @@ impl PreviewAdvanceController {
             return;
         };
 
-        // 行から行き先を組むのは `child_for_listing_item` の 1 本へ通す（#1715 / #1774 の規則を
-        // 書き写さない）。基点は**列挙を投げたときの親**——現在地から取り直すと、上の照合を
-        // すり抜けた場合に古い隣を新しい親の鎖へ継ぐことになる。
+        // Building the destination from a row goes through the single `child_for_listing_item`
+        // (the rules of #1715 / #1774 are not copied). The base is **the parent at the time the
+        // enumeration was thrown** — re-fetching it from the current location would, if it slipped
+        // past the check above, splice an old neighbor onto the new parent's chain.
         let destination = pending
             .parent
             .child_for_listing_item(&sibling.path.to_string_lossy(), &sibling.name);
 
-        // 投げる**前**の列挙ジョブを控える。下で「変わったか」を見るために要る。
+        // Note the enumeration job from **before** throwing. It is needed to see below whether it
+        // "changed".
         let before = state
             .ui
             .pane_manager
@@ -365,16 +401,18 @@ impl PreviewAdvanceController {
 
         NavigationController::navigate_to_path(state, window, pane_index, destination, None);
 
-        // 着地点は**投げたあと**に、その列挙ジョブへ結びつけて預ける（#1049 の
-        // `pending_selection` と同じ形）。投げる前に置くと、ナビゲーションが失敗して列挙が
-        // 始まらなかったときに着地点だけが残り、そのタブの次の列挙が食う。
+        // The landing point is stored **after** throwing, bound to that enumeration job (the same
+        // form as `pending_selection` of #1049). If it were placed before throwing, then when the
+        // navigation fails and the enumeration never starts, only the landing point would remain
+        // and the tab's next enumeration would consume it.
         //
-        // **`in_flight_listing` が「変わったとき」だけ結ぶ。** `navigate_to_path` は行き先を
-        // 解決できないと（クラウド未認証・接続断・書庫の鍵）エラーを出して**帰るだけ**で、
-        // `in_flight_listing` に触らない。そのときファイル監視由来の再列挙が走っていれば
-        // 値は Some のままなので、素直に読むと**旧フォルダーの再列挙**へ着地点が結ばれ、
-        // 完了時に先頭のファイルへカーソルとプレビューが飛ぶ（エラー通知と同時に、頼んで
-        // いない場所へ移る）。
+        // **Bind only when `in_flight_listing` has "changed".** When `navigate_to_path` cannot
+        // resolve the destination (cloud not authenticated, connection dropped, archive key), it
+        // shows an error and **just returns**, without touching `in_flight_listing`. If a
+        // re-listing caused by file watching is running at that time, the value is still `Some`,
+        // so read naively, the landing point would be bound to the **re-listing of the old
+        // folder**, and on completion the cursor and the preview would jump to the first file
+        // (moving to a place that was not asked for, at the same time as the error notification).
         let landing = AdvanceLanding::for_direction(pending.dir);
         let mut bound = false;
         if let Some(tab) = state
@@ -393,23 +431,26 @@ impl PreviewAdvanceController {
             });
             bound = true;
         }
-        // 隣へ**移れなかった**（`navigate_to_path` がエラーを出して帰った）のがスライドショーの
-        // 越境なら、ここで止める（#2015）。続けると次の tick がまた同じ隣へ向かい、間隔ごとに
-        // 同じエラーを出し続ける。エラーはナビゲーション側が既に出しているので無言でよい。
+        // If the slideshow's crossing **could not move** to the neighbor (`navigate_to_path` showed
+        // an error and returned), stop it here (#2015). If it continued, the next tick would head
+        // for the same neighbor again and keep showing the same error at every interval. The
+        // navigation side has already shown the error, so staying silent is fine.
         if !bound && let AdvanceOrigin::Slideshow(run) = pending.origin {
             super::SlideshowController::stop_run(state, run, super::StopReason::Silent);
         }
     }
 
-    /// 親の一覧から隣のフォルダーを選ぶ純関数（#1408）。
+    /// A pure function that picks the neighboring folder from the parent's listing (#1408).
     ///
-    /// `items` は**表示順**（`sort_in_display_order` 済み）。`from` は今居るフォルダーの名前で、
-    /// その行から向きの側にある**最初のディレクトリ**を返す。ファイルは隣の候補にしない
-    /// （送りが移れるのはフォルダーだけ）。`..` も候補にしない。
+    /// `items` is in **display order** (already through `sort_in_display_order`). `from` is the
+    /// name of the folder we are in now, and it returns the **first directory** on the side of the
+    /// direction from that row. Files are not candidates for a neighbor (the advance can only move
+    /// to folders). `..` is not a candidate either.
     ///
-    /// 起点が見つからない（親の一覧に今居るフォルダーが無い＝消された／権限で見えない）ときは
-    /// `None`。**そこで「先頭から」に倒さない**——押した人にとっては「隣へ 1 つ」であって、
-    /// 知らない場所へ飛ぶ操作ではない。
+    /// When the origin is not found (the folder we are in now is not in the parent's listing,
+    /// i.e. it was deleted or is not visible because of permissions), it returns `None`. **It does
+    /// not fall back to "from the start" there** — for the person who pressed it, it is "one
+    /// folder over", not an operation that jumps to an unknown place.
     pub(crate) fn pick_sibling<'a>(
         items: &'a [FileItem],
         from: &str,
@@ -417,12 +458,15 @@ impl PreviewAdvanceController {
     ) -> Option<&'a FileItem> {
         let is_folder =
             |item: &FileItem| item.file_type == crate::domain::file_system::FileType::Directory;
-        // 起点は**まず完全一致で、無ければ大小を無視して**引く。`from` はナビゲーターが持つ
-        // パスの綴りで、正規化（`PathResolver::normalize`）は大小を畳まない——アドレスバーや
-        // コマンドラインで `C:\work\SUB` と打って入ると、親の列挙が返す実際の綴り `sub` と
-        // 一致せず、越境が黙って効かない（#1456 の「引き当てキーと I/O の実引数を同じ変数で
-        // 兼ねない」と同型）。完全一致を先に見るので、大小だけが違う 2 つが並ぶ FS
-        // （クラウド・SFTP）でも正しい方を選ぶ。
+        // The origin is looked up **by exact match first, and ignoring case if there is none**.
+        // `from` is the spelling of the path the navigator holds, and normalization
+        // (`PathResolver::normalize`) does not collapse case — if the user enters by typing
+        // `C:\work\SUB` in the address bar or on the command line, it does not match the actual
+        // spelling `sub` that the parent's enumeration returns, and the crossing silently has no
+        // effect (the same type as #1456's "do not use the same variable for both the lookup key
+        // and the actual I/O argument"). Because the exact match is checked first, the right one
+        // is chosen even on an FS (cloud, SFTP) where two entries that differ only in case sit
+        // side by side.
         let at = items
             .iter()
             .position(|item| is_folder(item) && item.name == from)
@@ -437,11 +481,12 @@ impl PreviewAdvanceController {
         }
     }
 
-    /// 送り先の行を決める純関数。
+    /// A pure function that decides the destination row.
     ///
-    /// `from` は現在のカーソル行（無ければ `None`）。`is_file(i)` は i 行目が「送りの対象になる
-    /// ファイル」か（ディレクトリと `..` は false）。`from` 自身は含めずその次/前から走査し、
-    /// 折り返しはしない（端に達したら `None`）。
+    /// `from` is the current cursor row (`None` if there is none). `is_file(i)` says whether row i
+    /// is a "file that is a target of the advance" (false for directories and `..`). It scans from
+    /// the next/previous row without including `from` itself, and does not wrap around (`None`
+    /// when the end is reached).
     pub(crate) fn next_file_index(
         len: usize,
         from: Option<usize>,
@@ -492,7 +537,7 @@ mod tests {
         )
     }
 
-    /// プレビューを開いた状態で `items` を一覧へ載せ、`target` の行へカーソルを置く。
+    /// Puts `items` in the list with the preview open, and places the cursor on the `target` row.
     fn state_with_items(items: Vec<FileItem>, target: &str) -> WindowState {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
@@ -510,44 +555,45 @@ mod tests {
             .get_focused_item_index()
     }
 
-    /// チェック（マーク）が付いている行の実体パス。
+    /// The real-entity paths of the rows that are checked (marked).
     ///
-    /// **`get_selected_item_indices()` は使わない。** あれは実ビューではハイライト選択を返し
-    /// （`ports.rs` が `selected_indices()` へ委譲する）、`MockListView` ではチェック集合を
-    /// 返す——意味がモックと実物で食い違うので、チェックを見る道具にはならない。
+    /// **`get_selected_item_indices()` is not used.** On the real view it returns the highlight
+    /// selection (`ports.rs` delegates to `selected_indices()`), and on `MockListView` it returns
+    /// the check set — the meaning differs between the mock and the real thing, so it is no tool
+    /// for looking at checks.
     fn checked_paths(state: &WindowState) -> Vec<std::path::PathBuf> {
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("the list exists")
             .checked_paths()
     }
 
-    /// 送りがフォルダー行を飛ばして次のファイルへ進むこと。
+    /// The advance skips folder rows and proceeds to the next file.
     ///
-    /// **`..` の取りこぼしはここでは見えない。** `..` は必ず表示順の先頭にあり、Next の走査は
-    /// カーソルの次から始まるので一度も評価されない。`..` を踏むのは Prev で先頭まで戻るとき
-    /// だけなので、そちらは
+    /// **A miss on `..` is not visible here.** `..` is always at the head of the display order,
+    /// and the Next scan starts after the cursor, so it is never evaluated. `..` is stepped on only
+    /// when Prev goes back to the head, so that is covered by
     /// [`advancing_backwards_stops_at_the_first_file`](self::advancing_backwards_stops_at_the_first_file)
-    /// が見る（`FileItem::is_dir` を使った誤実装を入れて、落ちるのがあちらだけであることを
-    /// 確認済み）。
+    /// (it was confirmed that, with a wrong implementation using `FileItem::is_dir` put in, only
+    /// that one fails).
     #[test]
     fn advancing_skips_folders_and_the_parent_entry() {
         let mut state = state_with_items(
             vec![
                 parent_dir_item(),     // 0: ..
-                dir_item("folder-a"),  // 1: フォルダー
-                mk_item("first.txt"),  // 2: ファイル
-                dir_item("folder-b"),  // 3: フォルダー
-                mk_item("second.txt"), // 4: ファイル
+                dir_item("folder-a"),  // 1: folder
+                mk_item("first.txt"),  // 2: file
+                dir_item("folder-b"),  // 3: folder
+                mk_item("second.txt"), // 4: file
             ],
             "first.txt",
         );
         assert_eq!(
             focused_index(&state),
             Some(2),
-            "前提: first.txt にカーソルがある"
+            "premise: the cursor is on first.txt"
         );
 
         PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
@@ -555,7 +601,7 @@ mod tests {
         assert_eq!(
             focused_index(&state),
             Some(4),
-            "フォルダーを飛ばして次のファイル行へ進むこと"
+            "it should skip the folder and advance to the next file row"
         );
     }
 
@@ -576,23 +622,25 @@ mod tests {
         assert_eq!(
             focused_index(&state),
             Some(2),
-            "末尾のファイルからさらに Next してもカーソルは動かないこと"
+            "the cursor should not move even on a further Next from the last file"
         );
     }
 
-    /// 先頭のファイルより前へは行かないこと。**`..` を飛ばすかを実際に見る唯一のテスト。**
+    /// It does not go before the first file. **The only test that actually checks whether `..` is
+    /// skipped.**
     ///
-    /// 並びの先頭に `..`、その次にフォルダーを置き、最初のファイルから Prev する。判定に
-    /// `FileItem::is_dir`（`FileType::Directory` としか比較せず、`ParentDir` に false を返す）を
-    /// 使った実装だと、`..` を「ファイル」と読んで index 0 へカーソルが飛ぶ。Next 方向の
-    /// テストではこの誤りは捕まらない（`..` は先頭にしか無く、前へ走査しないと踏まない）。
+    /// Put `..` at the head of the order, then a folder after it, and Prev from the first file.
+    /// An implementation that uses `FileItem::is_dir` for the decision (it compares only with
+    /// `FileType::Directory` and returns false for `ParentDir`) would read `..` as a "file" and
+    /// the cursor would jump to index 0. A test in the Next direction does not catch this mistake
+    /// (`..` exists only at the head, and it is not stepped on unless the scan goes backwards).
     #[test]
     fn advancing_backwards_stops_at_the_first_file() {
         let mut state = state_with_items(
             vec![
                 parent_dir_item(),     // 0: ..
-                dir_item("folder-a"),  // 1: フォルダー
-                mk_item("first.txt"),  // 2: 最初のファイル
+                dir_item("folder-a"),  // 1: folder
+                mk_item("first.txt"),  // 2: the first file
                 mk_item("second.txt"), // 3
             ],
             "first.txt",
@@ -600,7 +648,7 @@ mod tests {
         assert_eq!(
             focused_index(&state),
             Some(2),
-            "前提: 最初のファイルにカーソルがある"
+            "premise: the cursor is on the first file"
         );
 
         PreviewAdvanceController::advance(&mut state, AdvanceDirection::Prev);
@@ -608,16 +656,16 @@ mod tests {
         assert_eq!(
             focused_index(&state),
             Some(2),
-            "`..` もフォルダーもファイルではないので、カーソルは動かないこと"
+            "neither `..` nor the folder is a file, so the cursor should not move"
         );
     }
 
-    /// 送りが動かすのは**カーソル（ハイライト）だけ**で、チェック（マーク）は残ること。
+    /// The advance moves **only the cursor (the highlight)**, and the checks (marks) remain.
     ///
-    /// 見るのは `checked_paths()` である。`get_selected_item_indices()` は**実ビューでは
-    /// ハイライトを返す**（`ports.rs` は `selected_indices()` へ委譲する）のに、`MockListView`
-    /// はチェック集合を返す——つまりあちらを「チェック」として読むテストは、モックの上でしか
-    /// 成り立たない主張になる。`checked_paths()` は両方でチェック集合を指す。
+    /// What it looks at is `checked_paths()`. `get_selected_item_indices()` **returns the
+    /// highlight on the real view** (`ports.rs` delegates to `selected_indices()`), whereas
+    /// `MockListView` returns the check set — so a test that reads it as "checks" would make a
+    /// claim that holds only on the mock. `checked_paths()` points at the check set on both.
     #[test]
     fn advancing_moves_the_highlight_without_touching_the_checks() {
         let mut state = state_with_items(
@@ -633,22 +681,23 @@ mod tests {
             lv.toggle_selection(2);
         }
         let before = checked_paths(&state);
-        assert_eq!(before.len(), 2, "前提: 2 件チェック済み: {before:?}");
+        assert_eq!(before.len(), 2, "premise: 2 items are checked: {before:?}");
 
         PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
 
-        assert_eq!(focused_index(&state), Some(1), "カーソルは動く");
+        assert_eq!(focused_index(&state), Some(1), "the cursor moves");
         assert_eq!(
             checked_paths(&state),
             before,
-            "送ってもチェック集合は変わらないこと"
+            "the check set should not change even after advancing"
         );
     }
 
-    /// 送った後に `preview_shown` が送り先のファイルを指していること。
+    /// After advancing, `preview_shown` points at the destination file.
     ///
-    /// **`update_for_selection` の明示呼び出しを外すと落ちる**（モックのビューには
-    /// `WM_PAINT` を起こすメッセージループが無いので、それに乗る通知経路は永久に飛ばない）。
+    /// **It fails if the explicit call to `update_for_selection` is removed** (the mock view has
+    /// no message loop that raises `WM_PAINT`, so a notification route that rides on it is never
+    /// sent).
     #[test]
     fn advancing_updates_the_preview_without_waiting_for_a_paint() {
         let mut state = state_with_items(
@@ -663,20 +712,22 @@ mod tests {
             .layout_state
             .preview_shown
             .as_ref()
-            .expect("プレビュー表示中なら対象が決まっているはず");
+            .expect("the target should be decided while the preview is shown");
         assert!(
             matches!(shown, crate::presentation::windows::window_state::layout_state::PreviewShown::File { name, .. } if name == "second.txt"),
-            "送り先（second.txt）を映していること: {shown:?}"
+            "it should show the destination (second.txt): {shown:?}"
         );
     }
 
-    /// 2 件以上マークしたままでも、送ると送り先のファイルを映すこと（#2430）。マークがあると
-    /// プレビューはダイジェストを出すが、送りはマークを残すので、ダイジェストのままだと
-    /// 「送ったのに変わらない」（スライドショーも見えないまま末尾まで進む）。
+    /// Even with two or more marks left, advancing shows the destination file (#2430). When there
+    /// are marks the preview shows a digest, but the advance leaves the marks, so if it stayed on
+    /// the digest it would be "I advanced but nothing changed" (the slideshow too would advance to
+    /// the end without anything being visible).
     ///
-    /// 送りの後に遅れて届く通知（実機では次の `WM_PAINT` の出口で `ILVN_COMMAND_TARGET_CHANGED`
-    /// が飛び、通常の `update_for_selection` を呼ぶ）でも送り先を保ち、カーソルが別の行へ
-    /// 動いたらダイジェストへ戻ることまで見る。
+    /// It also checks that the destination is kept under a notification that arrives late after
+    /// the advance (on a real machine `ILVN_COMMAND_TARGET_CHANGED` is sent at the exit of the
+    /// next `WM_PAINT` and calls the ordinary `update_for_selection`), and that it returns to the
+    /// digest once the cursor moves to another row.
     #[test]
     fn advancing_with_marks_left_shows_the_destination_instead_of_the_digest() {
         use crate::presentation::windows::window_state::layout_state::PreviewShown;
@@ -690,57 +741,59 @@ mod tests {
                 .layout_state
                 .preview_shown
                 .clone()
-                .expect("プレビュー表示中なら対象が決まっているはず")
+                .expect("the target should be decided while the preview is shown")
         };
         {
             let lv = state.ui.pane_manager.panes[0]
                 .active_tab()
                 .list_view
                 .as_ref()
-                .expect("一覧がある");
+                .expect("the list exists");
             lv.toggle_selection(0);
             lv.toggle_selection(1);
         }
         PreviewController::update_for_selection(&mut state, 0);
         assert!(
             matches!(shown(&state), PreviewShown::Multi { count: 2, .. }),
-            "前提: 2 件マークでダイジェスト"
+            "premise: two marks give the digest"
         );
 
         PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
         assert!(
             matches!(shown(&state), PreviewShown::File { ref name, .. } if name == "b.txt"),
-            "マークが残っていても送り先（b.txt）を映すこと: {:?}",
+            "it should show the destination (b.txt) even with the marks left: {:?}",
             shown(&state)
         );
 
-        // 遅れて届く選択通知でダイジェストへ戻らないこと。
+        // A selection notification that arrives late must not return it to the digest.
         PreviewController::update_for_selection(&mut state, 0);
         assert!(
             matches!(shown(&state), PreviewShown::File { ref name, .. } if name == "b.txt"),
-            "送りの後の通知でも送り先を保つこと: {:?}",
+            "the destination should be kept even under a notification after the advance: {:?}",
             shown(&state)
         );
 
-        // カーソルを別の行へ動かすとマーク基準のダイジェストへ戻る。
+        // Moving the cursor to another row returns to the mark-based digest.
         state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("the list exists")
             .set_selected_item(2);
         PreviewController::update_for_selection(&mut state, 0);
         assert!(
             matches!(shown(&state), PreviewShown::Multi { count: 2, .. }),
-            "カーソルが着地行を離れたらダイジェストへ戻ること: {:?}",
+            "it should return to the digest once the cursor leaves the landing row: {:?}",
             shown(&state)
         );
     }
 
-    /// 送りの着地の例外は**送り元のビュー**だけに効くこと（#2430 PR レビュー）。左右で同じ
-    /// フォルダーを開き、右で 2 件マークしてカーソルを `b.txt` に置いた状態で、左の送りを
-    /// `b.txt` に着地させてから右を見ると、右は送っていないのでダイジェストのままであること。
-    /// 印をパスだけで照合すると、右でもダイジェストが消えて単一プレビューになる。
+    /// The exception for the advance's landing applies only to **the view that advanced** (#2430
+    /// PR review). With the same folder open on the left and right, two marks on the right and the
+    /// cursor on `b.txt`, after landing the left's advance on `b.txt` and then looking at the
+    /// right, the right should still show the digest because it did not advance. If the mark were
+    /// checked by path alone, the digest would disappear on the right too and become a single
+    /// preview.
     #[test]
     fn the_advance_exception_does_not_leak_into_another_pane_on_the_same_folder() {
         use crate::presentation::windows::window_state::layout_state::PreviewShown;
@@ -762,27 +815,31 @@ mod tests {
                 .active_tab()
                 .list_view
                 .as_ref()
-                .expect("一覧がある");
+                .expect("the list exists");
             right.toggle_selection(0);
             right.toggle_selection(2);
             right.set_selected_item(1);
         }
 
-        // 左（ペイン 0）で送り、b.txt へ着地させる。
+        // Advance on the left (pane 0) and land on b.txt.
         PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
-        assert_eq!(focused_index(&state), Some(1), "前提: 左の着地は b.txt");
+        assert_eq!(
+            focused_index(&state),
+            Some(1),
+            "premise: the left lands on b.txt"
+        );
 
-        // 右（ペイン 1, カーソルも b.txt）へフォーカスを移したときの追随。
+        // Following when the focus moves to the right (pane 1, whose cursor is also on b.txt).
         PreviewController::update_for_selection(&mut state, 1);
         let shown = state
             .ui
             .layout_state
             .preview_shown
             .clone()
-            .expect("プレビュー表示中なら対象が決まっているはず");
+            .expect("the target should be decided while the preview is shown");
         assert!(
             matches!(shown, PreviewShown::Multi { count: 2, .. }),
-            "送っていない右ペインはマーク基準のダイジェストのままであること: {shown:?}"
+            "the right pane, which did not advance, should stay on the mark-based digest: {shown:?}"
         );
     }
 
@@ -799,15 +856,15 @@ mod tests {
         assert_eq!(
             focused_index(&state),
             Some(0),
-            "プレビュー非表示ならカーソルを動かさないこと"
+            "the cursor should not move while the preview is hidden"
         );
     }
 
-    // ─── `next_file_index`（純関数）───────────────────────────────────────
+    // ─── `next_file_index` (pure function) ────────────────────────────────
 
     #[test]
     fn next_file_index_from_none_finds_the_first_file_forward() {
-        let is_file = |i: usize| i != 0; // index 0 だけディレクトリ相当
+        let is_file = |i: usize| i != 0; // only index 0 is directory-like
         assert_eq!(
             PreviewAdvanceController::next_file_index(3, None, AdvanceDirection::Next, &is_file),
             Some(1)
@@ -816,7 +873,7 @@ mod tests {
 
     #[test]
     fn next_file_index_from_none_finds_the_last_file_backward() {
-        let is_file = |i: usize| i != 2; // index 2 だけディレクトリ相当
+        let is_file = |i: usize| i != 2; // only index 2 is directory-like
         assert_eq!(
             PreviewAdvanceController::next_file_index(3, None, AdvanceDirection::Prev, &is_file),
             Some(1)
@@ -836,10 +893,10 @@ mod tests {
         );
     }
 
-    // ─── 隣のフォルダーへ続ける（#1408 の越境）─────────────────────────────
+    // ─── Continuing into the neighboring folder (#1408 crossing) ───────────
 
-    /// 親フォルダーの一覧（表示順）。`..` とファイル行を混ぜてあるのは、どちらも隣の候補に
-    /// しないことを見るため。
+    /// The parent folder's listing (display order). `..` and a file row are mixed in to check that
+    /// neither becomes a candidate for a neighbor.
     fn parent_listing() -> Vec<FileItem> {
         vec![
             parent_dir_item(),
@@ -857,7 +914,7 @@ mod tests {
         assert_eq!(
             picked.map(|item| item.name.as_str()),
             Some("ccc"),
-            "間に挟まるファイル行は隣の候補にしないこと"
+            "a file row in between should not be a candidate for a neighbor"
         );
     }
 
@@ -868,7 +925,7 @@ mod tests {
         assert_eq!(
             picked.map(|item| item.name.as_str()),
             Some("aaa"),
-            "`..` を隣のフォルダーとして選ばないこと"
+            "`..` should not be picked as a neighboring folder"
         );
     }
 
@@ -877,18 +934,19 @@ mod tests {
         let items = parent_listing();
         assert!(
             PreviewAdvanceController::pick_sibling(&items, "ccc", AdvanceDirection::Next).is_none(),
-            "最後のフォルダーの先には進まない"
+            "it does not go past the last folder"
         );
         assert!(
             PreviewAdvanceController::pick_sibling(&items, "aaa", AdvanceDirection::Prev).is_none(),
-            "最初のフォルダーより前には戻らない"
+            "it does not go back before the first folder"
         );
     }
 
-    /// 起点が親の一覧に無い（消された／権限で見えない）ときは `None`。
+    /// `None` when the origin is not in the parent's listing (deleted, or not visible because of
+    /// permissions).
     ///
-    /// **「見つからないなら先頭から」に倒さない。** 押した人にとっては「隣へ 1 つ」であって、
-    /// 知らない場所へ飛ぶ操作ではない。
+    /// **It does not fall back to "from the start if not found".** For the person who pressed it,
+    /// it is "one folder over", not an operation that jumps to an unknown place.
     #[test]
     fn picking_a_sibling_without_the_starting_folder_returns_none() {
         let items = parent_listing();
@@ -898,10 +956,11 @@ mod tests {
         );
     }
 
-    /// 越境は既定オフ。端に達しても親の列挙を投げない。
+    /// Crossing is off by default. Even when the end is reached, it does not throw the parent's
+    /// enumeration.
     ///
-    /// 設定を読む前に投げる実装（あるいは既定を on と読む実装）だと、`preview_advance` に
-    /// 控えが立って落ちる。
+    /// An implementation that throws before reading the setting (or one that reads the default as
+    /// on) would set a note in `preview_advance` and fail.
     #[test]
     fn crossing_is_off_by_default_so_the_boundary_does_not_scan_the_parent() {
         let mut state = state_with_items(vec![mk_item("only.txt")], "only.txt");
@@ -910,14 +969,16 @@ mod tests {
 
         assert!(
             state.ui.layout_state.preview_advance.is_none(),
-            "既定では親フォルダーを列挙しないこと"
+            "it should not enumerate the parent folder by default"
         );
     }
 
-    /// 設定を on にすれば端で親を列挙し、**待っている間は投げ直さない**。
+    /// With the setting on, it enumerates the parent at the end and **does not throw again while
+    /// waiting**.
     ///
-    /// 再入の関門を落とすと、送りを連打したぶんだけ列挙が積み上がる（NAS では 1 回が数秒
-    /// 掛かる経路なので、押した回数だけ往復が残る）。
+    /// If the re-entry gate is removed, enumerations pile up by as many as the repeated advances
+    /// (on a NAS this is a route where one takes several seconds, so as many round trips remain as
+    /// the number of presses).
     #[test]
     fn crossing_scans_the_parent_once_while_it_is_waiting() {
         use crate::domain::config::{AppConfig, PreviewConfig};
@@ -947,7 +1008,10 @@ mod tests {
             .preview_advance
             .as_ref()
             .map(|pending| pending.job_id);
-        assert!(first.is_some(), "端で親フォルダーの列挙を投げること");
+        assert!(
+            first.is_some(),
+            "it should throw the parent folder's enumeration at the end"
+        );
 
         PreviewAdvanceController::advance(&mut state, AdvanceDirection::Next);
         let second = state
@@ -956,16 +1020,19 @@ mod tests {
             .preview_advance
             .as_ref()
             .map(|pending| pending.job_id);
-        assert_eq!(second, first, "待っている間は投げ直さないこと");
+        assert_eq!(second, first, "it should not throw again while waiting");
     }
 
-    /// `C:\work\sub` を開いた状態。親（`C:\work`）があるので越境の対象になる。
+    /// The state with `C:\work\sub` open. It has a parent (`C:\work`), so it is a target for
+    /// crossing.
     ///
-    /// **列挙ジョブを回す `JobManager` を必ず据える**（返り値の 2 つ目が投入先パスの受信口）。
-    /// これが無いと `navigate_to_path` はジョブ投入の手前で return し、`in_flight_listing` が
-    /// 立たないので**着地点が常に預けられない**——つまり「捨てるべき結果を捨てたか」を見る
-    /// テストが、捨てたからではなく**そもそも何も起きないから**緑になる（実際にそうなっていて、
-    /// 照合を消す変異が 4 本とも素通りした）。
+    /// **Always set up a `JobManager` that runs the enumeration job** (the second return value is
+    /// the receiver of the submitted paths). Without it, `navigate_to_path` returns before
+    /// submitting the job and `in_flight_listing` is not set, so **the landing point can never be
+    /// stored** — that is, a test that checks "whether a result that should be discarded was
+    /// discarded" goes green not because it was discarded but **because nothing happens at all**
+    /// (that is actually what happened, and all four mutations that remove the check slipped
+    /// through).
     fn state_in_subfolder() -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
         use crate::presentation::windows::window_state::pane_test_support::{
             attach_listing_job_manager, create_test_state_with_fs,
@@ -987,17 +1054,18 @@ mod tests {
             .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
                 "C:\\work\\sub",
             )))
-            .expect("起点のフォルダーを開けること");
+            .expect("the origin folder should open");
         let requested = attach_listing_job_manager(&mut state);
         (state, requested)
     }
 
-    /// 親の一覧の行として渡すフォルダー。**パスは相対**にしてある。
+    /// A folder passed as a row of the parent's listing. **The path is made relative.**
     ///
-    /// 絶対パスにすると `child_for_listing_item` が先頭の「絶対パスならそのまま」分岐で抜け、
-    /// **基点を一切見ない**——基点を取り違える実装でも同じ行き先になるので、行き先を突き合わせる
-    /// テストが何も守らなくなる。相対なら `join(display_name)` に落ち、基点が効く（ID ベースの
-    /// クラウドで `id_based_child` が効くのと同じ位置）。
+    /// With an absolute path, `child_for_listing_item` exits at the leading "an absolute path is
+    /// used as it is" branch and **does not look at the base at all** — an implementation that
+    /// mixes up the base ends at the same destination, so a test that matches the destination
+    /// would guard nothing. With a relative path it falls to `join(display_name)` and the base
+    /// takes effect (the same position where `id_based_child` takes effect on ID-based clouds).
     fn sibling_row(name: &str) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -1023,12 +1091,14 @@ mod tests {
         });
     }
 
-    /// スライドショーの越境で、隣へのナビゲーションが**始まらなかった**ら走行を止めること。
+    /// When the navigation to the neighbor in the slideshow's crossing **did not start**, the run
+    /// stops.
     ///
-    /// `JobManager` を据えない `state` では `navigate_to_path` がジョブ投入の手前で帰るので、
-    /// `in_flight_listing` が変わらない＝「移れなかった」の形が作れる。**`on_siblings_ready` の
-    /// 末尾の `!bound` の分岐を外すと落ちる**——次の tick がまた同じ隣へ向かい、間隔ごとに同じ
-    /// エラーを出し続ける（PR#2077 レビュー P2）。利用者の越境（`User`）では止めるものが無い。
+    /// In a `state` without a `JobManager`, `navigate_to_path` returns before submitting the job,
+    /// so `in_flight_listing` does not change — this makes the "could not move" shape. **It fails
+    /// if the `!bound` branch at the end of `on_siblings_ready` is removed** — the next tick would
+    /// head for the same neighbor again and keep showing the same error at every interval (PR#2077
+    /// review P2). For a user's crossing (`User`) there is nothing to stop.
     #[test]
     fn a_crossing_that_cannot_navigate_ends_the_slideshow() {
         use crate::presentation::windows::window_state::SlideshowRun;
@@ -1050,7 +1120,7 @@ mod tests {
             .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
                 "C:\\work\\sub",
             )))
-            .expect("起点のフォルダーを開けること");
+            .expect("the origin folder should open");
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         let run = crate::presentation::windows::window_state::SlideshowRunId(1);
         state.ui.layout_state.slideshow = Some(SlideshowRun {
@@ -1065,14 +1135,14 @@ mod tests {
             .layout_state
             .preview_advance
             .as_mut()
-            .expect("待ちを置いた")
+            .expect("the wait was put in place")
             .origin = AdvanceOrigin::Slideshow(run);
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "前提: 列挙ジョブは投入されない（JobManager が無い）"
+            "premise: the enumeration job is not submitted (there is no JobManager)"
         );
 
         PreviewAdvanceController::on_siblings_ready(
@@ -1084,9 +1154,12 @@ mod tests {
 
         assert!(
             state.ui.layout_state.slideshow.is_none(),
-            "隣へ移れなかったスライドショーは止まること"
+            "a slideshow that could not move to the neighbor should stop"
         );
-        assert!(landing(&state).is_none(), "着地点は預けられていないこと");
+        assert!(
+            landing(&state).is_none(),
+            "the landing point should not have been stored"
+        );
     }
 
     fn landing(state: &WindowState) -> Option<AdvanceLanding> {
@@ -1096,12 +1169,14 @@ mod tests {
             .map(|pending| pending.landing)
     }
 
-    /// 隣が決まったら、**その隣へナビゲートし、着地点をその列挙ジョブへ結びつける**こと。
+    /// Once the neighbor is decided, it **navigates to that neighbor and binds the landing point
+    /// to that enumeration job**.
     ///
-    /// 見るのは 2 つ。**行き先**（控えた親を基点に組むこと。現在地から親を取り直す実装だと、
-    /// 上の照合をすり抜けた場合に古い隣を新しい親の鎖へ継ぐ）と、**着地点がジョブに結ばれて
-    /// いること**（結ばないと、ナビゲーションが失敗したときに置き去りになり、そのタブの次の
-    /// 列挙が食う）。
+    /// It checks two things. The **destination** (built from the noted parent as the base; an
+    /// implementation that re-fetches the parent from the current location would, if it slipped
+    /// past the check above, splice an old neighbor onto the new parent's chain), and **that the
+    /// landing point is bound to the job** (if it were not bound, it would be left behind when the
+    /// navigation fails, and the tab's next enumeration would consume it).
     #[test]
     fn crossing_navigates_to_the_sibling_and_binds_the_landing_to_that_listing() {
         let (mut state, requested) = state_in_subfolder();
@@ -1117,17 +1192,17 @@ mod tests {
 
         let went_to = requested
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("隣のフォルダーへの列挙が投入されること");
+            .expect("the enumeration of the neighboring folder should be submitted");
         assert_eq!(
             went_to.to_canonical_url(),
             VirtualPath::from_physical(std::path::PathBuf::from("C:\\work\\tail"))
                 .to_canonical_url(),
-            "控えた親（C:\\work）を基点に隣を組むこと"
+            "the neighbor should be built from the noted parent (C:\\work) as the base"
         );
         assert_eq!(
             landing(&state),
             Some(AdvanceLanding::FirstFile),
-            "次のフォルダーの最初のファイルへ着地すると預けること"
+            "it should store that it lands on the first file of the next folder"
         );
         let bound = state.ui.pane_manager.panes[0]
             .active_tab()
@@ -1138,20 +1213,22 @@ mod tests {
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing,
-            "着地点を、いま投げた列挙ジョブへ結びつけること"
+            "the landing point should be bound to the enumeration job just thrown"
         );
     }
 
-    /// 待っている間に**同じタブで別の場所へ移った**結果は捨てる。
+    /// A result for which the tab **moved to another place in the same tab** while waiting is
+    /// discarded.
     ///
-    /// `view_id` はタブごとに 1 度採番されるだけで移動しても変わらないので、タブの照合だけ
-    /// では通ってしまう。通すと、古い親の一覧から選んだ隣へタブが飛ぶ。
+    /// `view_id` is numbered only once per tab and does not change when it navigates, so the tab
+    /// check alone lets it through. If let through, the tab would jump to the neighbor picked from
+    /// the old parent's listing.
     #[test]
     fn a_sibling_scan_for_a_folder_we_have_left_is_dropped() {
         let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
-        // 待っている間に別の場所（親が `C:\` になる場所）へ移った。
+        // It moved to another place while waiting (a place whose parent is `C:\`).
         let _ = state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -1166,13 +1243,18 @@ mod tests {
             Ok(vec![dir_item("sub"), dir_item("tail")]),
         );
 
-        assert_eq!(landing(&state), None, "離れた場所の結果で動かさないこと");
+        assert_eq!(
+            landing(&state),
+            None,
+            "it should not move based on a result for a place we have left"
+        );
     }
 
-    /// より新しい要求が待っているときに届いた古い結果は捨て、**控えは残す**。
+    /// An old result that arrives while a newer request is waiting is discarded, and **the note is
+    /// kept**.
     ///
-    /// 控えごと捨てると、あとから届く新しい結果が「待っていない」と見なされて無視され、
-    /// 越境が二度と起きなくなる。
+    /// If the note were discarded with it, the new result that arrives later would be regarded as
+    /// "not waiting" and ignored, and the crossing would never happen again.
     #[test]
     fn a_stale_sibling_scan_is_dropped_without_losing_the_pending_one() {
         let (mut state, _requested) = state_in_subfolder();
@@ -1187,27 +1269,29 @@ mod tests {
 
         assert!(
             state.ui.layout_state.preview_advance.is_some(),
-            "待っている要求を捨てないこと"
+            "the request being waited on should not be discarded"
         );
-        assert_eq!(landing(&state), None, "古い結果で移動しないこと");
+        assert_eq!(landing(&state), None, "it should not move on an old result");
     }
 
-    /// 待っている間に**プレビューを閉じて**いたら、その結果では動かさない。
+    /// If **the preview was closed** while waiting, it does not move based on that result.
     ///
-    /// 世代の照合では捕まえられない穴である。`PreviewController::toggle` の OFF 分岐は
-    /// `bump_generation` を通らないので、閉じても世代は一致したまま——「`F3` で閉じたのに、
-    /// 遅れて届いた送りの結果だけが現在地を隣のフォルダーへ動かす」が起きる。
+    /// This is a hole that the generation check cannot catch. The OFF branch of
+    /// `PreviewController::toggle` does not go through `bump_generation`, so the generation still
+    /// matches after closing — "although it was closed with `F3`, only the late-arriving result of
+    /// the advance moves the current location to the neighboring folder" happens.
     #[test]
     fn a_sibling_scan_is_dropped_when_the_preview_was_closed() {
         let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
-        // 待っている間に `F3` で閉じた（世代は進まない）。
+        // It was closed with `F3` while waiting (the generation does not advance).
         let before = state.ui.layout_state.preview_generation;
         state.ui.layout_state.preview_visible = false;
         assert_eq!(
             state.ui.layout_state.preview_generation, before,
-            "前提: 閉じても世代は進まない（進むなら世代の照合だけで足りてしまう）"
+            "premise: the generation does not advance on closing (if it did, the generation check \
+             alone would suffice)"
         );
 
         PreviewAdvanceController::on_siblings_ready(
@@ -1220,37 +1304,39 @@ mod tests {
         assert_eq!(
             landing(&state),
             None,
-            "閉じたあとに現在地を書き換えないこと"
+            "it should not rewrite the current location after closing"
         );
     }
 
-    /// 待っている間に**同じ親の下の別のフォルダー**へ移っていたら、その結果では動かさない。
+    /// If it moved to **another folder under the same parent** while waiting, it does not move
+    /// based on that result.
     ///
-    /// 親だけを照合する実装だと、`work\sub` の送りを待つ間に `work\other` を開いた利用者が、
-    /// 開いたばかりの場所から `sub` の隣へ引き剥がされる（親はどちらも `work` なので通る）。
-    /// 起点のフォルダー名まで見て初めて捨てられる。
+    /// With an implementation that checks only the parent, a user who opened `work\other` while
+    /// waiting for the advance of `work\sub` is pulled away from the place just opened to the
+    /// neighbor of `sub` (the parent is `work` in both, so it passes). It is discarded only when
+    /// the origin folder's name is checked as well.
     #[test]
     fn a_sibling_scan_for_a_folder_we_left_for_its_sibling_is_dropped() {
         let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
-        // 待っている間に、同じ親の下の別のフォルダーを開いた。
+        // While waiting, another folder under the same parent was opened.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
             .set_path(VirtualPath::from_physical(std::path::PathBuf::from(
                 "C:\\work\\other",
             )))
-            .expect("隣のフォルダーへ移れること");
-        // **前提を明示する。** ここが `sub` のままだと、照合から起点名を落とす変異を入れても
-        // 緑のまま通る（実際に一度そうなった）。
+            .expect("it should be able to move to the neighboring folder");
+        // **State the premise explicitly.** If this stays `sub`, a mutation that drops the origin
+        // name from the check still passes green (that actually happened once).
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .get_current_path()
                 .file_name()
                 .as_deref(),
             Some("other"),
-            "前提: 別のフォルダーへ移っている"
+            "premise: it has moved to another folder"
         );
 
         PreviewAdvanceController::on_siblings_ready(
@@ -1263,25 +1349,27 @@ mod tests {
         assert_eq!(
             landing(&state),
             None,
-            "開いたばかりの隣のフォルダーから引き剥がさないこと"
+            "it should not pull away from the neighboring folder just opened"
         );
     }
 
-    /// ナビゲーションが列挙を始めなかったときは、**着地点を結ばない**。
+    /// When the navigation did not start an enumeration, **the landing point is not bound**.
     ///
-    /// `navigate_to_path` は行き先を解決できないとエラーを出して帰るだけで `in_flight_listing`
-    /// に触らない。そこにファイル監視由来の再列挙が走っていると、素直に読む実装は**その旧
-    /// フォルダーの列挙**へ着地点を結び、完了時に先頭のファイルへカーソルが飛ぶ。
+    /// When `navigate_to_path` cannot resolve the destination, it just shows an error and returns
+    /// without touching `in_flight_listing`. If a re-listing caused by file watching is running
+    /// there, an implementation that reads it naively binds the landing point to **that old
+    /// folder's enumeration**, and on completion the cursor jumps to the first file.
     ///
-    /// 「投げても列挙が始まらない」は、`JobManager` を外して作る（`state_in_subfolder` は
-    /// 既定で据えるので、ここだけ明示的に落とす）。
+    /// "The enumeration does not start even though it was thrown" is made by removing the
+    /// `JobManager` (`state_in_subfolder` sets it up by default, so it is explicitly dropped only
+    /// here).
     #[test]
     fn a_landing_is_not_bound_to_a_listing_that_was_already_running() {
         let (mut state, _requested) = state_in_subfolder();
         state.services.job_manager = None;
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
-        // 送りとは無関係の再列挙が進行中。
+        // A re-listing unrelated to the advance is in progress.
         let unrelated = JobId::from_raw(42);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -1297,21 +1385,23 @@ mod tests {
         assert_eq!(
             landing(&state),
             None,
-            "自分が始めたのではない列挙へ着地点を結ばないこと"
+            "the landing point should not be bound to an enumeration it did not start"
         );
     }
 
-    /// 待っている間に**同じフォルダーの別のファイルを選んで**いたら、その結果では動かさない。
+    /// If **a different file in the same folder was selected** while waiting, it does not move
+    /// based on that result.
     ///
-    /// 場所の照合しか無い実装だと、タブもフォルダーも変わっていないので通ってしまい、送りを
-    /// やめて別のものを見ようとした利用者が隣のフォルダーへ連れて行かれる。プレビューの世代は
-    /// 「出すものが変わったときだけ」進むので、これを照合に足すと検出できる。
+    /// With an implementation that only checks the location, neither the tab nor the folder has
+    /// changed, so it passes, and a user who stopped advancing to look at something else is taken
+    /// to the neighboring folder. The preview's generation advances "only when what is shown
+    /// changes", so adding it to the check detects this.
     #[test]
     fn a_sibling_scan_is_dropped_when_the_preview_moved_to_another_file() {
         let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
-        // 待っている間に別のファイルを選んだ＝プレビューが差し替わった。
+        // A different file was selected while waiting = the preview was replaced.
         state.ui.layout_state.preview_generation = crate::application::preview::PreviewTarget(
             state.ui.layout_state.preview_generation.0 + 1,
         );
@@ -1326,13 +1416,15 @@ mod tests {
         assert_eq!(
             landing(&state),
             None,
-            "送りをやめて別のものを選んだ利用者を連れて行かないこと"
+            "a user who stopped advancing and picked something else should not be taken along"
         );
     }
 
-    /// 列挙を待つ間に別のタブ／ペインへ移っていたら、その結果では動かさない。
+    /// If it moved to another tab/pane while waiting for the enumeration, it does not move based
+    /// on that result.
     ///
-    /// `view_id` を見ないと、利用者がいま見ている別の場所が勝手に移動する。
+    /// Without checking `view_id`, a different place the user is looking at now would move on its
+    /// own.
     #[test]
     fn a_sibling_scan_that_belongs_to_another_tab_is_dropped() {
         use crate::application::roles_updater::ViewId;
@@ -1340,7 +1432,7 @@ mod tests {
         let (mut state, _requested) = state_in_subfolder();
         let job_id = JobId::from_raw(7);
         waiting_for_siblings(&mut state, job_id);
-        // 待っている間にタブが入れ替わった（別のビューが表に出た）。
+        // The tab was swapped while waiting (another view came to the front).
         if let Some(pending) = state.ui.layout_state.preview_advance.as_mut() {
             pending.view_id = ViewId(u64::MAX);
         }
@@ -1352,6 +1444,6 @@ mod tests {
             Ok(vec![dir_item("sub"), dir_item("tail")]),
         );
 
-        assert_eq!(landing(&state), None, "別のタブを動かさないこと");
+        assert_eq!(landing(&state), None, "it should not move another tab");
     }
 }

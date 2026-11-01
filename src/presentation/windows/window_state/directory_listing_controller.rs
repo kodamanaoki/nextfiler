@@ -21,116 +21,131 @@ use crate::presentation::windows::main_window::app_message::{
 };
 use windows::Win32::Foundation::HWND;
 
-/// 書庫の鍵を尋ねる前（区間 0）に確定させた材料（#1942）。
+/// The material fixed before asking for an archive's key (stage 0) (#1942).
 ///
-/// **失敗したエラーごと連れていく。** 入力を中断されたら「尋ねなかったとき」と同じ失敗の
-/// 見せ方へ落とす必要があり、そこは `AppError` を要る（[`DirectoryListingController::report_listing_failure`]）。
+/// **It carries the failed error along.** If the input is aborted, the failure has to be shown the
+/// same way as when nothing was asked, and that needs the `AppError`
+/// ([`DirectoryListingController::report_listing_failure`]).
 pub struct ArchivePasswordRequest {
-    /// 鍵を預ける先＝開こうとしている書庫の**同一性**
-    /// （[`identity_of`](crate::application::archive_password::identity_of), #1972）。
+    /// Where the key is deposited = the **identity** of the archive being opened
+    /// ([`identity_of`](crate::application::archive_password::identity_of), #1972).
     ///
-    /// ネストなら内側の成分まで含む。根の物理書庫まで畳むと、内側の書庫の鍵が
-    /// provider へ届かない。
+    /// For a nested archive it includes the inner components. If it were collapsed to the root
+    /// physical archive, the key of the inner archive would never reach the provider.
     archive: crate::domain::archive_identity::ArchiveIdentity,
-    /// ダイアログに出す書庫のファイル名。
+    /// The file name of the archive shown in the dialog.
     archive_name: String,
-    /// 「尋ねた答えが違った」側の文言にするか。
+    /// Whether to use the wording for "the answer that was given was wrong".
     retry: bool,
-    /// この失敗を出した列挙が、**鍵が預けられた時点で既に走っていた**か（#1961）。
+    /// Whether the listing that raised this failure was **already running when the key was
+    /// deposited** (#1961).
     ///
-    /// 走っていたなら、その列挙は預けられる前の鍵（多くは鍵なし）で走り切っている
-    /// ——**尋ね直す必要はなく、今の預かりで開き直せばよい**。同じ書庫を先に尋ねた
-    /// 別のペインが答えたぶんが、こちらの列挙に間に合わなかっただけである。
+    /// If it was, that listing ran to the end with the key from before the deposit (mostly no key)
+    /// — **there is no need to ask again; it is enough to reopen with the current custody**. The
+    /// answer of another pane that asked about the same archive first simply did not arrive in time
+    /// for this listing.
     ///
-    /// **「今どんな鍵が預かられているか」では判断できない。** 列挙が実際にどの鍵で走ったかは
-    /// UI から見えないので、答えの後に預かりを読むと「たった今預けられた鍵で失敗した」と
-    /// 誤読する——そして正しい鍵を捨ててもう一度尋ねることになる（PR#1971 レビュー P1）。
-    /// 判定材料は預かりの値ではなく、**鍵を預けた瞬間に走っていた列挙のジョブ**
-    /// （[`ArchivePromptState::mark_stale`]）。
+    /// **It cannot be decided from "which keys are in custody now".** Which key a listing actually
+    /// ran with is invisible from the UI, so reading the custody after the answer misreads it as
+    /// "failed with the key that was just deposited" — and then throws away the correct key and
+    /// asks again (PR#1971 review P1). The material for the decision is not the custody value but
+    /// **the job of the listing that was running at the moment the key was deposited**
+    /// ([`ArchivePromptState::mark_stale`]).
     predates_answer: bool,
     pane_idx: usize,
-    /// 失敗した列挙を出したタブの**安定 ID**（#1942 レビュー P2）。
+    /// The **stable ID** of the tab that raised the failed listing (#1942 review P2).
     ///
-    /// 添字（`tab_idx`）は連れていけない。投函はキューの末尾に積まれるので、先に待っていた
-    /// タブの切替・閉鎖が先に処理されうるし、モーダルループ中も `AppMessage` は配送される。
-    /// 閉じられていれば添字は**別のタブを指すか範囲外**になり、アクティブが変わっていれば
-    /// `navigate_to_path`（ペインのアクティブタブを動かす）が別のタブを書庫へ飛ばす。
-    /// 開く直前と閉じた後に、この ID で引き直す。
+    /// The index (`tab_idx`) cannot be carried. The post is appended to the end of the queue, so a
+    /// tab switch or close that was waiting earlier may be processed first, and `AppMessage`s are
+    /// delivered even during a modal loop. If the tab was closed, the index **points to a different
+    /// tab or is out of range**, and if the active tab changed, `navigate_to_path` (which moves the
+    /// pane's active tab) sends a different tab to the archive. Look the tab up again by this ID
+    /// right before opening and after the dialog closes.
     view_id: crate::application::roles_updater::ViewId,
-    /// 鍵が入ったら開き直す先。
+    /// Where to reopen once the key is entered.
     requested_path: VirtualPath,
-    /// 中断されたときに見せる失敗。
+    /// The failure to show when the prompt is aborted.
     error: AppError,
 }
 
-/// `view_id` で引き直したタブの居場所（#1942 レビュー P2）。
+/// The whereabouts of the tab looked up again by `view_id` (#1942 review P2).
 ///
-/// 「居るか」と「アクティブか」を分けるのは、鍵のプロンプトで扱いが違うため——アクティブ
-/// でないなら尋ねられない（`navigate_to_path` が動かすのはアクティブタブ）が、失敗の表示は
-/// そのタブへ出せる。
+/// "Present" and "active" are separated because the key prompt treats them differently — if the
+/// tab is not active it cannot be asked (`navigate_to_path` moves the active tab), but the failure
+/// can still be shown on that tab.
 enum TabLookup {
-    /// そのペインのアクティブタブとして健在。
+    /// Alive as the active tab of that pane.
     Active(usize),
-    /// 健在だがアクティブではない。
+    /// Alive but not active.
     Inactive(usize),
-    /// ペインごと、またはタブが閉じられた。
+    /// The pane as a whole, or the tab, was closed.
     Gone,
 }
 
-/// 列挙失敗の後処理で、表示中パスの自己消失判定（`handle_self_deletion`）を飛ばすか（#1376）。
+/// Whether the cleanup of a listing failure skips the self-deletion check of the displayed path
+/// (`handle_self_deletion`) (#1376).
 ///
-/// 到達不能（`Unresolved` の包みは剥がして見る）で、かつ表示中パスがネットワーク越しのとき。
-/// 判定の `GetFileAttributesW` が UI スレッドで到達不能共有へ掛かり、SMB の否定キャッシュが
-/// 冷えていると約 21 秒止まる。
+/// When it is unreachable (the `Unresolved` wrapper is stripped before looking) and the displayed
+/// path is across the network. The check's `GetFileAttributesW` hits the unreachable share on the
+/// UI thread, and with a cold SMB negative cache it blocks for about 21 seconds.
 ///
-/// 判定が見るのは**表示中**のパスで、エラーは**移動先**のもの。表示中がローカルなら判定は
-/// 速いので飛ばさない——消えたローカルフォルダーから到達不能な共有へ移ろうとしたとき、
-/// 祖先へのフォールバックがその回だけ省かれないように。
+/// The check looks at the **displayed** path, while the error belongs to the **destination**. If
+/// the displayed path is local the check is fast, so it is not skipped — so that the fallback to an
+/// ancestor is not omitted just that once when moving from a vanished local folder to an
+/// unreachable share.
 fn skips_self_deletion_probe(e: &AppError, displayed_is_network: bool) -> bool {
     displayed_is_network && matches!(e.root_cause(), AppError::NetworkUnreachable { .. })
 }
 
-/// 列挙の失敗を**知らせるか**（#1961）。
+/// Whether to **notify** about a listing failure (#1961).
 ///
-/// 一覧のプレースホルダー（#897）はどちらでも立てる——「読み込み中」のまま固まらせない役目は
-/// 失敗を抱えたタブすべてにある。選べるのはメッセージボックス／トーストの側だけで、
-/// **同じ失敗を複数のペインが抱えているときに 1 件へ絞る**ために使う。
+/// The list's placeholder (#897) is raised either way — the job of not leaving it stuck on
+/// "Loading…" belongs to every tab that holds a failure. Only the message box / toast side can be
+/// chosen, and it is used to **narrow the same failure to one notification when several panes hold
+/// it**.
 enum FailureNotice {
-    /// 表示に加えて知らせる（既定）。
+    /// Notify in addition to the display (the default).
     Notify,
-    /// 表示だけ。同じ失敗を先に知らせた相手が居るとき。
+    /// Display only. When another party already notified about the same failure.
     PlaceholderOnly,
 }
 
-/// 同じ書庫について**尋ねるのは 1 回**にするための、鍵のプロンプトの進行状況（#1961）。
+/// The progress of the key prompt, so that the same archive is **asked about only once** (#1961).
 ///
-/// # 配送の直前に見るだけでは足りない
+/// # Looking just before delivery is not enough
 ///
-/// 失敗はペインごとに独立して届き、[`DirectoryListingController::begin_password_prompt`] が
-/// ペインごとに 1 件ずつ投函する。起動時の固定フォルダーは左右とも同じ場所を開く（#1472）ので、
-/// デュアルペインで暗号化書庫を指すと 2 件が**同時に積まれる**。そして 1 枚目のモーダルループは
-/// 未消費のメッセージを `DispatchMessageW` で配送する（`DialogHelper::run_modal_loop`）ため、
-/// **1 枚目が鍵を預ける前に 2 枚目が開く**。「開く前に預かり済みかを見る」だけでは取りこぼす。
+/// Failures arrive independently per pane, and
+/// [`DirectoryListingController::begin_password_prompt`] posts one per pane. The fixed folders at
+/// startup open the same place on both sides (#1472), so pointing at an encrypted archive in dual
+/// pane **stacks two at the same time**. And the first modal loop delivers unconsumed messages with
+/// `DispatchMessageW` (`DialogHelper::run_modal_loop`), so **the second one opens before the first
+/// has deposited the key**. Just "checking whether it is already in custody before opening" misses
+/// it.
 ///
-/// そこで、尋ね始めた書庫をここに控え、開いている間に届いた同じ書庫の要求は**後続として積む**。
-/// 答えが出たらまとめて捌く（鍵が入れば開き直し、中断なら失敗の表示）。
+/// So the archive being asked about is noted here, and a request for the same archive that arrives
+/// while the prompt is open is **queued as a follower**. When the answer comes out they are handled
+/// together (reopen if a key was entered, show the failure if it was aborted).
 #[derive(Default)]
 pub struct ArchivePromptState {
-    /// 今開いているプロンプト（外側から内側の順）。同時に開くのは通常 1 つだが、別の書庫の
-    /// 要求がモーダル中に配送されれば入れ子になりうるので、上書きせず積む。
+    /// The prompts currently open (outermost first). Normally only one is open at a time, but a
+    /// request for another archive delivered during the modal loop can nest, so they are stacked
+    /// rather than overwritten.
     open: Vec<OpenArchivePrompt>,
-    /// **プロンプトが決着した瞬間に走っていた列挙**と、その書庫・結末の組
-    /// （PR#1971 レビュー P1）。
+    /// Pairs of **the listing that was running at the moment the prompt was settled** with its
+    /// archive and outcome (PR#1971 review P1).
     ///
-    /// その列挙は決着より前の鍵（多くは鍵なし）で走り切っているので、失敗して戻ってきても
-    /// 同じ問いを立て直してはいけない。結末ごとの扱いは [`PromptOutcome`]。
+    /// That listing ran to the end with the key from before the settling (mostly no key), so even
+    /// if it fails and comes back the same question must not be raised again. How each outcome is
+    /// handled is in [`PromptOutcome`].
     ///
-    /// 判定材料をここに持つのは、**預かりの値からは判断できない**ため——列挙が実際にどの鍵で
-    /// 走ったかは UI から見えず、答えの後に読むと「たった今預けた鍵で失敗した」と誤読して、
-    /// その鍵を捨ててもう一度尋ねてしまう。
+    /// The material for the decision is held here because **it cannot be decided from the custody
+    /// value** — which key a listing actually ran with is invisible from the UI, and reading it
+    /// after the answer misreads it as "failed with the key that was just deposited", throwing that
+    /// key away and asking again.
     ///
-    /// 伸び続けない: 積むのはプロンプトが決着したときだけで、そのたびに**走り終わったぶんを
-    /// 落とす**（[`Self::mark_settled`]）。上限はタブ数程度。
+    /// It does not grow without bound: entries are pushed only when a prompt is settled, and each
+    /// time **the ones that finished running are dropped** ([`Self::mark_settled`]). The upper
+    /// bound is about the number of tabs.
     settled: Vec<(
         crate::application::job_manager::JobId,
         crate::domain::archive_identity::ArchiveIdentity,
@@ -138,36 +153,39 @@ pub struct ArchivePromptState {
     )>,
 }
 
-/// 決着した鍵のプロンプトの結末（#1961 / PR#1971 レビュー P1）。
+/// The outcome of a settled key prompt (#1961 / PR#1971 review P1).
 ///
-/// **どちらの結末でも、そのとき走っていた同じ書庫の列挙は決着済みとして扱う。** 決着を
-/// 引き継がせないと、遅れて届いた失敗が同じ問いをもう一度立ててしまう。
+/// **With either outcome, the listing of the same archive that was running at that time is
+/// treated as settled.** If the settling were not handed on, a failure that arrives late would
+/// raise the same question again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptOutcome {
-    /// 鍵が入力された。遅れて届いた失敗は、その鍵で開き直す。
+    /// A key was entered. A failure that arrives late reopens with that key.
     Answered,
-    /// 中断された。遅れて届いた失敗は、**尋ね直さず表示だけ**にする——利用者は既に「要らない」
-    /// と答えており、知らせるのも中断したその 1 回きりでよい。
+    /// It was aborted. A failure that arrives late is **only displayed, without asking again** —
+    /// the user has already answered "not needed", and notifying once, at the abort, is enough.
     Declined,
 }
 
-/// 開いている鍵のプロンプト 1 つぶん（#1961）。
+/// One open key prompt (#1961).
 struct OpenArchivePrompt {
-    /// 今尋ねている書庫。
+    /// The archive being asked about now.
     archive: crate::domain::archive_identity::ArchiveIdentity,
-    /// 開いている間に届いた、同じ書庫の後続。
+    /// Followers for the same archive that arrived while it was open.
     waiting: Vec<ArchivePasswordRequest>,
 }
 
 impl ArchivePromptState {
-    /// `archive` のプロンプトが開いていれば、`request` を後続として積む。
+    /// If the prompt for `archive` is open, queues `request` as a follower.
     ///
-    /// 積んだなら `None`。積む先が無ければ **`request` をそのまま返す**（呼び出し元が続きへ
-    /// 進めるよう、値を落とさない。`modal_pump::capture` と同じ形）。
+    /// Returns `None` if it was queued. If there is nowhere to queue it, **returns `request` as it
+    /// is** (the value is not dropped, so that the caller can proceed; the same shape as
+    /// `modal_pump::capture`).
     ///
-    /// 照合は預かり所と**同じ比較器**で行う（[`same_archive_identity`]。根は Windows の規則で
-    /// 大文字小文字を畳み、書庫の中の成分は区別する——ここだけ規則が違うと、鍵は別々に
-    /// 預かられるのに尋ねるのは 1 回に畳まる（またはその逆）。
+    /// The check uses **the same comparator** as the custodian ([`same_archive_identity`]. The root
+    /// is case-folded by Windows rules, while the components inside the archive are distinguished —
+    /// if only this place had a different rule, the keys would be held separately while the asking
+    /// is merged into one (or the reverse).
     ///
     /// [`same_archive_identity`]: crate::application::archive_password::same_archive_identity
     #[must_use]
@@ -187,7 +205,7 @@ impl ArchivePromptState {
         }
     }
 
-    /// `archive` を尋ね始めた印を付ける。
+    /// Marks that asking about `archive` has begun.
     fn begin(&mut self, archive: &crate::domain::archive_identity::ArchiveIdentity) {
         self.open.push(OpenArchivePrompt {
             archive: archive.clone(),
@@ -195,7 +213,7 @@ impl ArchivePromptState {
         });
     }
 
-    /// `archive` のプロンプトを閉じ、待っていた後続を返す。
+    /// Closes the prompt for `archive` and returns the followers that were waiting.
     fn finish(
         &mut self,
         archive: &crate::domain::archive_identity::ArchiveIdentity,
@@ -212,17 +230,19 @@ impl ArchivePromptState {
         self.open.remove(at).waiting
     }
 
-    /// `archive` のプロンプトが決着した——**そのとき走っていた列挙**（`in_flight`）へ結末を
-    /// 引き継がせる（PR#1971 レビュー P1）。
+    /// The prompt for `archive` has settled — hands the outcome on to **the listings that were
+    /// running at that time** (`in_flight`) (PR#1971 review P1).
     ///
-    /// **鍵が入力された回だけでなく、中断された回にも呼ぶ。** 中断で呼び忘れると、遅れて
-    /// 届いた失敗が同じ問いをもう一度立て、エラーの知らせも 2 回になる。
+    /// **Call it not only when a key was entered but also when it was aborted.** If the call is
+    /// forgotten on an abort, a failure that arrives late raises the same question again, and the
+    /// error is also notified twice.
     ///
-    /// 控えるのは決着の**直前**の顔ぶれで、開き直しで投入し直したジョブは含めない（あちらは
-    /// 新しい鍵で走るので、失敗したなら本当に尋ね直すしかない）。
+    /// What is noted is the lineup **right before** the settling; jobs resubmitted by the reopen
+    /// are not included (those run with the new key, so if they fail there is nothing to do but
+    /// really ask again).
     ///
-    /// 呼ばれるたびに、走り終わったぶん（`in_flight` に居ないもの）を落とす。ここでしか
-    /// 増えないので、これだけで伸び続けない。
+    /// Each call drops the ones that finished running (those not in `in_flight`). Entries grow only
+    /// here, so this alone keeps it from growing without bound.
     fn mark_settled(
         &mut self,
         archive: &crate::domain::archive_identity::ArchiveIdentity,
@@ -238,20 +258,22 @@ impl ArchivePromptState {
                 .iter()
                 .position(|(j, a, _)| j == job && same_archive_identity(a, archive));
             match at {
-                // 同じジョブ・同じ書庫の控えは**後の決着で上書きする**（中断のあとに尋ね直して
-                // 答えた回など。古い結末を残すと、遅着分が既に覆った判断で動く）。
+                // A note for the same job and the same archive is **overwritten by the later
+                // settling** (e.g. when it was asked again after an abort and answered). If the
+                // old outcome were kept, a late arrival would act on a decision already overturned.
                 Some(at) => self.settled[at].2 = outcome,
                 None => self.settled.push((*job, archive.clone(), outcome)),
             }
         }
     }
 
-    /// `job` の失敗が `archive` のプロンプトの決着より前から走っていたか（控えていれば
-    /// 取り除いてその結末を返す）。
+    /// Whether the failure of `job` was running since before the settling of the prompt for
+    /// `archive` (if it was noted, removes it and returns its outcome).
     ///
-    /// **無限に回らないのはジョブの同一性による。** 開き直しは新しいジョブを投入するので、
-    /// それがまた失敗しても控えには載っていない＝今度は尋ねる側へ落ちる。ここで取り除くのは
-    /// 用済みを早く落とすため（残しても [`Self::mark_settled`] が次に掃除する）。
+    /// **It does not loop forever because of the job's identity.** A reopen submits a new job, so
+    /// if that fails again it is not in the notes = this time it falls to the asking side. It is
+    /// removed here to drop the spent one early (even if left, [`Self::mark_settled`] sweeps it
+    /// next time).
     fn take_settled(
         &mut self,
         job: crate::application::job_manager::JobId,
@@ -267,31 +289,36 @@ impl ArchivePromptState {
     }
 }
 
-/// 一覧モデルへ差す行装飾器（#887 の拡張点）一式。
+/// The set of row decorators (the extension point of #887) attached to a list model.
 ///
-/// 装飾器は `state` から取り出すが、モデルを組む時点では pane を可変借用している。まとめて
-/// 先に取り出しておくための入れ物で、**装飾器を足すときはここだけを直せば
-/// [`build_list_model`](DirectoryListingController::build_list_model) の全呼び出しに行き渡る**
-/// （呼び出しごとに引数を足すと、増やすたびに 4 か所を直すことになり、片方を忘れると
-/// 「あるフォルダーの開き方でだけ装飾が効かない」形で静かに壊れる）。
+/// The decorators are taken from `state`, but by the time the model is built the pane is mutably
+/// borrowed. This is a container for taking them all out beforehand, and **when a decorator is
+/// added, fixing only this place reaches every call of
+/// [`build_list_model`](DirectoryListingController::build_list_model)** (adding an argument per
+/// call would mean fixing 4 places each time, and forgetting one would break silently as "the
+/// decoration works only for one way of opening a folder").
 struct RowDecorators {
-    /// 切り取り中の項目を薄表示にする（#872）。
+    /// Dims the items being cut (#872).
     cut: crate::presentation::itemviews::clipboard::CutDecorator,
-    /// 拡張子グループごとの文字色と、隠しファイルの淡色表示（#865）。偽装ファイル名の
-    /// 警告色（#1372）も同じ装飾器が持つ——警告と拡張子色は同じ `text_color` を奪い合うため、
-    /// 優先度をこの `Vec` の並び順ではなく装飾器の内側で解決している。更新日時の経過時間色
-    /// （#1416）も同居するが、こちらは `modified_color` を触るので優先度の関係を持たない。
+    /// The text color per extension group and the faded display of hidden files (#865). The warning
+    /// color of disguised file names (#1372) is also held by the same decorator — the warning and
+    /// the extension color fight over the same `text_color`, so the priority is resolved inside the
+    /// decorator rather than by the order of this `Vec`. The elapsed-time color of the modified
+    /// date (#1416) lives there too, but it touches `modified_color`, so it has no priority
+    /// relationship.
     file_colors: crate::presentation::itemviews::file_colors::FileColorDecorator,
-    /// アイテム状態オーバーレイ（#479）。表示するフォルダーが決まらないと装飾器を作れないため、
-    /// ここでは共有ハンドルだけ持ち、[`into_vec`](RowDecorators::into_vec) で組み立てる。
+    /// The item state overlay (#479). The decorator cannot be made until the folder to display is
+    /// decided, so only the shared handle is held here and it is assembled in
+    /// [`into_vec`](RowDecorators::into_vec).
     overlay_badges: crate::presentation::itemviews::overlay_badges::OverlayBadgeState,
-    /// ファイルタグ（#1317）。表示するロケーションから行の正規 URL を組むため、状態
-    /// オーバーレイと同じく共有ハンドルだけ持つ。
+    /// File tags (#1317). The canonical URL of a row is built from the location being displayed, so
+    /// like the state overlay only the shared handle is held.
     tags: crate::presentation::itemviews::tag_badges::TagState,
 }
 
 impl RowDecorators {
-    /// pane を可変借用する前に、`state` から共有ハンドルを取り出す（いずれも `Arc` の clone）。
+    /// Takes the shared handles out of `state` before the pane is mutably borrowed (all are clones
+    /// of an `Arc`).
     fn collect(state: &WindowState) -> Self {
         Self {
             cut: state.ui.clipboard.decorator(),
@@ -301,18 +328,21 @@ impl RowDecorators {
         }
     }
 
-    /// [`FileItemModel::set_decorators`] へ渡す形へ畳む。`path` はこのモデルが表示する
-    /// フォルダーで、状態オーバーレイ（#479）が自分の走査結果を引くキーになる。
+    /// Assembles them into the form passed to [`FileItemModel::set_decorators`]. `path` is the
+    /// folder this model displays, and is the key by which the state overlay (#479) looks up its
+    /// own scan result.
     ///
-    /// 色分けを先、切り取り薄表示を後に置く。両者が触る `ItemRoles` のフィールドは
-    /// `text_color` と `dimmed` で重ならない（隠しファイルと切り取りはどちらも `dimmed` を
-    /// 立てるだけで、消し合わない）ため結果は順序に依らないが、「地の色 → その上の状態表現」
-    /// という読み順に合わせておく。状態オーバーレイとタグは `overlays`（と `tags_text`）しか
-    /// 触らないので、どこへ置いても他と干渉しない。
+    /// The coloring goes first and the cut dimming after. The `ItemRoles` fields they touch,
+    /// `text_color` and `dimmed`, do not overlap (hidden files and cut both only set `dimmed`, so
+    /// they do not cancel each other), so the result does not depend on the order, but it is kept
+    /// to the reading order "base color → the state expression on top of it". The state overlay and
+    /// the tags touch only `overlays` (and `tags_text`), so they do not interfere with the others
+    /// wherever they are placed.
     ///
-    /// **タグを状態オーバーレイより先に積む**。両者は別の隅を使うので重ならないが、renderer は
-    /// 同じ隅のバッジを「先頭が最前面」で描く。タグ同士が重なったときに前へ出るのは定義順の
-    /// 先頭であってほしいので、積む順も定義順に合わせておく。
+    /// **Stack the tags before the state overlay.** They use different corners so they do not
+    /// overlap, but the renderer draws badges in the same corner "first one on top". When tags
+    /// overlap each other, the one that should come to the front is the first in definition order,
+    /// so the stacking order is also matched to the definition order.
     fn into_vec(
         self,
         path: &VirtualPath,
@@ -328,10 +358,11 @@ impl RowDecorators {
     }
 }
 
-/// 列挙が確定した一覧 `items` と表示先 `path` から、ビュー内プレースホルダー（#897）の状態を決める。
+/// Decides the state of the in-view placeholder (#897) from the settled listing `items` and the
+/// destination `path`.
 ///
-/// 中身の有無は `..`（ParentDir）を除いて数える。ローカル FS の一覧は空フォルダーでも `..` を
-/// 1 件含むため、`items.is_empty()` では「空フォルダー」を判定できない。
+/// Whether there is content is counted excluding `..` (ParentDir). A local file system listing
+/// contains one `..` even for an empty folder, so `items.is_empty()` cannot decide "empty folder".
 fn placeholder_for_listing(items: &[FileItem], path: &VirtualPath) -> ViewPlaceholder {
     let has_content = items
         .iter()
@@ -339,36 +370,40 @@ fn placeholder_for_listing(items: &[FileItem], path: &VirtualPath) -> ViewPlaceh
     placeholder_for_content(has_content, path)
 }
 
-/// 「列挙は確定した」前提で、中身の有無と表示先 `path` から状態を決める（#897）。
-/// [`placeholder_for_listing`] と [`placeholder_for_displayed`] が空/検索の場合分けを共有する。
+/// Decides the state from whether there is content and the destination `path`, on the premise that
+/// "the listing is settled" (#897). [`placeholder_for_listing`] and [`placeholder_for_displayed`]
+/// share the empty/search case split.
 fn placeholder_for_content(has_content: bool, path: &VirtualPath) -> ViewPlaceholder {
     if has_content {
         ViewPlaceholder::None
     } else if path.search_base().is_some() {
-        // 検索結果（`search://`）の 0 件は「空フォルダー」ではなく「ヒットなし」。
+        // Zero search results (`search://`) are "no hits", not an "empty folder".
         ViewPlaceholder::NoSearchResults
     } else if matches!(path, VirtualPath::Shell(s) if s == crate::domain::virtual_path::NETWORK_SHELL_PARSING_NAME)
     {
-        // シェルの「ネットワーク」の 0 件は「空フォルダー」ではなく「見つからない」（#1489）。
+        // Zero items in the shell's "Network" are "not found", not an "empty folder" (#1489).
         ViewPlaceholder::NoNetworkHosts
     } else if path.is_wpd() && path.is_root_location() {
-        // WPD のデバイスのルートの 0 件は、画面ロック中に挿した端末がストレージを見せない
-        // 状態かもしれない（#2766）。「空です」と言わず、解除と F5 を案内する。
-        // ストレージ配下（`/内部共有ストレージ/…`）は `is_root_location` が偽なので従来どおり。
+        // Zero items at the root of a WPD device may mean a device plugged in while the screen was
+        // locked is not showing its storage (#2766). Instead of saying "empty", it guides the user
+        // to unlock and press F5. Under a storage (`/内部共有ストレージ/…`) `is_root_location` is
+        // false, so it behaves as before.
         ViewPlaceholder::NoDeviceStorage
     } else {
         ViewPlaceholder::EmptyFolder
     }
 }
 
-/// タブのビューが**今表示している内容**に対する確定状態を求める（#897）。
+/// Finds the settled state for **what the tab's view is displaying now** (#897).
 ///
-/// 別の場所へ移ろうとして列挙が失敗したときに使う。navigator はコミットされず表示は元のまま
-/// なので、立てた「読み込み中」をここで畳んで元の説明へ戻す。畳まないと、空フォルダーを
-/// 表示中に移動が失敗すると「読み込み中…」が永久に残る。
+/// Used when a listing fails while trying to move to another place. The navigator is not
+/// committed and the display stays as it was, so the "Loading…" that was raised is dismissed here
+/// and the original description is restored. Without dismissing it, if a move fails while an empty
+/// folder is displayed, "Loading…" stays forever.
 ///
-/// 件数は `..` を除いて数える（ステータスバーと同じ O(1) の数え方）。フィルター中に 0 件なら
-/// ビュー側が `EmptyFolder` よりフィルター由来のメッセージを優先するため、ここでは考慮不要。
+/// The count excludes `..` (counted in O(1), the same way as the status bar). If there are 0 items
+/// while a filter is active, the view side prefers the filter-derived message over `EmptyFolder`,
+/// so it need not be considered here.
 pub(super) fn placeholder_for_displayed(
     tab: &crate::presentation::windows::window_state::tab::Tab,
 ) -> ViewPlaceholder {
@@ -387,15 +422,18 @@ pub(super) fn placeholder_for_displayed(
 pub struct DirectoryListingController;
 
 impl DirectoryListingController {
-    /// 一覧 `items` と表示対象パス `path` からリストモデルを構築する。検索結果（`search://`）
-    /// のときは「場所」列（#653）を有効にし、各項目が持つ所在（`FileItem::relative_dir`,
-    /// #1303）を表示させる。それ以外は通常の一覧モデル。ビュー（`ItemListView`）は
-    /// `set_model` 時に `ItemModel::has_location()` を見て場所列の有無を自動で切り替える。
+    /// Builds the list model from the listing `items` and the target path `path`. For search
+    /// results (`search://`) the "Location" column (#653) is enabled and shows the location each
+    /// item carries (`FileItem::relative_dir`, #1303). Otherwise it is an ordinary list model. The
+    /// view (`ItemListView`) looks at `ItemModel::has_location()` on `set_model` and switches the
+    /// location column on or off automatically.
     ///
-    /// `saved_sort`（#478）はこのフォルダーの保存済みソート（フォルダー個別 → グローバル既定で
-    /// 解決済み）。`Some` かつハードコード既定（Name 昇順）と異なるときだけモデル生成直後に
-    /// [`set_sort`](ItemModel::set_sort) を適用する。`items` は列挙ワーカー／`sort_in_display_order`
-    /// により Name 昇順（表示順）で来るため、Name 昇順・`None` のときは再ソート不要でそのまま使う。
+    /// `saved_sort` (#478) is the saved sort of this folder (already resolved as per-folder →
+    /// global default). Only when it is `Some` and differs from the hard-coded default (Name
+    /// ascending) is [`set_sort`](ItemModel::set_sort) applied right after the model is created.
+    /// `items` arrives in Name ascending order (display order) from the listing worker /
+    /// `sort_in_display_order`, so for Name ascending or `None` it is used as it is, with no need
+    /// to re-sort.
     fn build_list_model(
         items: Vec<FileItem>,
         path: &VirtualPath,
@@ -403,32 +441,36 @@ impl DirectoryListingController {
         saved_group: Option<SortRole>,
         decorators: RowDecorators,
     ) -> Box<dyn ItemModel> {
-        // 「場所」列を出すのは**実体を持たない合成ビュー**（検索結果 #482 / タグ集約 #1318）か
-        // 否かだけで決まる（#1303）。基底が実体パスを持つか（＝ローカルか）は見ない——所在の
-        // 値は列挙側が項目へ載せて来るので、クラウド基底でもそのまま出せる。
+        // Whether to show the "Location" column is decided only by whether this is a **synthetic
+        // view with no real entity** (search results #482 / tag aggregation #1318) (#1303). Whether
+        // the base has a real path (= is local) is not looked at — the listing side puts the
+        // location value on each item, so it can be shown as it is even on a cloud base.
         //
-        // 検索の所在は起点からの相対、タグ集約の所在は絶対だが、列としては同じ「どこにあるか」
-        // で、表示側は載っている値を出すだけ（`file_item_roles`）。
+        // The location of a search is relative to the origin and that of a tag aggregation is
+        // absolute, but as a column it is the same "where it is", and the display side just shows
+        // the value that is carried (`file_item_roles`).
         let mut model = FileItemModel::with_location(items, path.is_synthetic_view());
         if let Some(spec) = saved_sort {
-            // presorted は Name 昇順表示順。既定（Name 昇順の単一キー）と一致するなら再ソート不要。
+            // presorted is in Name ascending display order. If it matches the default (a single
+            // Name-ascending key), no re-sort is needed.
             if spec != SortSpec::default() {
                 model.set_sort(spec);
             }
         }
-        // #880: グループ表示の基準。ソートを適用した後に設定する（グループ化はソート済みの
-        // 表示順を安定に再分配する後段の射影なので、順序が逆だと再ソートで作り直しになる）。
+        // #880: the reference of the group display. Set it after applying the sort (grouping is a
+        // later projection that stably redistributes the sorted display order, so in the reverse
+        // order it would be rebuilt by the re-sort).
         if let Some(role) = saved_group {
             model.set_group_role(Some(role));
         }
-        // 行の装飾（切り取りの薄表示 #872 / 拡張子別の色分け #865）。
+        // Row decoration (dimming of cut items #872 / per-extension coloring #865).
         model.set_decorators(decorators.into_vec(path));
         Box::new(model)
     }
 
-    /// `repo` から `path` の保存済みグループ基準を解決する純粋ヘルパ（#880）。
-    /// [`Self::resolve_sort_from_repo`] と同じく、pane を可変借用中の経路から呼べるよう
-    /// `state` を借用しない形にしてある。
+    /// A pure helper that resolves the saved group reference of `path` from `repo` (#880).
+    /// Like [`Self::resolve_sort_from_repo`], it is shaped not to borrow `state`, so that it can be
+    /// called from a route that holds the pane mutably borrowed.
     fn resolve_group_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortRole> {
         if path.search_base().is_some() {
             return None;
@@ -438,16 +480,16 @@ impl DirectoryListingController {
         SortRole::from_config_str(&role_str)
     }
 
-    /// このフォルダー `path` の保存済みソートを解決する（#478）。フォルダー個別 → グローバル既定の
-    /// 順にフォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`。
+    /// Resolves the saved sort of this folder `path` (#478). Falls back in the order per-folder →
+    /// global default, and returns `None` if neither has one (or if `config_repository` is unset).
     fn resolve_saved_sort(state: &WindowState, path: &VirtualPath) -> Option<SortSpec> {
         let repo = state.services.config_repository.as_ref()?;
         DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), path)
     }
 
-    /// `repo` から `path` の保存済みソートを解決する純粋ヘルパ（`state` を借用しないので、
-    /// pane を可変借用中の経路（`apply_items_to_pane`）から `config_repository` の Arc clone
-    /// 越しに呼べる）。
+    /// A pure helper that resolves the saved sort of `path` from `repo` (it does not borrow
+    /// `state`, so it can be called through an Arc clone of `config_repository` from a route that
+    /// holds the pane mutably borrowed (`apply_items_to_pane`)).
     fn resolve_sort_from_repo(repo: &dyn ConfigStore, path: &VirtualPath) -> Option<SortSpec> {
         let config = repo.load();
         let (role_str, descending, then) = config.resolved_sort(&path.to_canonical_url())?;
@@ -455,18 +497,21 @@ impl DirectoryListingController {
             .map(|role| SortSpec::from_config(role, descending, &then))
     }
 
-    /// このフォルダー `path` の保存済み表示モード（詳細/グリッド）を解決する（#535）。フォルダー
-    /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
-    /// 未設定なら）`None`（呼び出し側でハードコード既定＝詳細表示）。検索結果（`search://`）は一時
-    /// ビューのため保存対象外で、常に `None`（＝詳細）になる。
+    /// Resolves the saved display mode (details/grid) of this folder `path` (#535). Falls back in
+    /// the order per-folder → global default, and returns `None` if neither has one (or if
+    /// `config_repository` is unset) (the caller uses the hard-coded default = details view).
+    /// Search results (`search://`) are a temporary view and not saved, so this is always `None`
+    /// (= details).
     pub(crate) fn resolve_saved_view_mode(
         state: &WindowState,
         path: &VirtualPath,
     ) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
-        // 検索結果（`search://`）は一時ビューで保存対象外（`persist_view_mode_for_pane` も早期
-        // return する）。ここで `resolved_view_mode` を呼ぶと `view_defaults.view_mode = "grid"` が
-        // 設定されているときグローバル既定 Grid が返り、検索結果の「場所」列（#653）が消え、保存
-        // されない一時ビューにサムネイル生成ゲートまで有効化されてしまう。常に既定=詳細へ。
+        // Search results (`search://`) are a temporary view and not saved
+        // (`persist_view_mode_for_pane` also returns early). If `resolved_view_mode` were called
+        // here, then with `view_defaults.view_mode = "grid"` set the global default Grid would be
+        // returned, the "Location" column (#653) of the search results would disappear, and even
+        // the thumbnail generation gate would be enabled for a temporary view that is not saved.
+        // Always use the default = details.
         if path.search_base().is_some() {
             return None;
         }
@@ -476,11 +521,11 @@ impl DirectoryListingController {
         crate::presentation::itemviews::item_list_view::ViewMode::from_config_str(&mode_str)
     }
 
-    /// このフォルダー `path` の保存済みグループ表示の基準を解決する（#880）。フォルダー個別 →
-    /// グローバル既定の順にフォールバックし、どちらにも無い（または保存文字列が未知＝
-    /// [`GROUP_ROLE_NONE`](crate::domain::config::GROUP_ROLE_NONE)）なら `None`＝グループ化しない。
-    /// 検索結果（`search://`）は一時ビューで保存対象外のため常に `None`
-    /// （[`Self::resolve_saved_view_mode`] と同じ理由）。
+    /// Resolves the saved group display reference of this folder `path` (#880). Falls back in the
+    /// order per-folder → global default, and if neither has one (or the saved string is unknown =
+    /// [`GROUP_ROLE_NONE`](crate::domain::config::GROUP_ROLE_NONE)) it is `None` = no grouping.
+    /// Search results (`search://`) are a temporary view and not saved, so this is always `None`
+    /// (for the same reason as [`Self::resolve_saved_view_mode`]).
     pub(crate) fn resolve_saved_group_role(
         state: &WindowState,
         path: &VirtualPath,
@@ -493,11 +538,12 @@ impl DirectoryListingController {
         SortRole::from_config_str(&role_str)
     }
 
-    /// このフォルダー `path` の保存済みアイコンサイズ段を解決する（#883）。フォルダー個別 →
-    /// グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
-    /// 未設定・保存文字列が未知なら）`None`（呼び出し側でハードコード既定＝中サイズ）。
-    /// 検索結果（`search://`）は一時ビューで保存対象外のため常に `None`
-    /// （[`Self::resolve_saved_view_mode`] と同じ理由）。
+    /// Resolves the saved icon size tier of this folder `path` (#883). Falls back in the order
+    /// per-folder → global default, and returns `None` if neither has one (or if
+    /// `config_repository` is unset or the saved string is unknown) (the caller uses the
+    /// hard-coded default = medium size). Search results (`search://`) are a temporary view and
+    /// not saved, so this is always `None` (for the same reason as
+    /// [`Self::resolve_saved_view_mode`]).
     pub(crate) fn resolve_saved_icon_size(
         state: &WindowState,
         path: &VirtualPath,
@@ -510,17 +556,19 @@ impl DirectoryListingController {
         crate::presentation::itemviews::item_list_view::IconSize::from_config_str(&size_str)
     }
 
-    /// 列挙フィルタ一式（#835 隠し属性 + #1457 常時非表示パターン）を `path` で解決する。
-    /// ツリー・パンくずフライアウト・プレビュー送り・監視由来の差分がここを通る。タブの一時上書きは
-    /// 見ない（一覧のペイン以外には無い）。
+    /// Resolves the whole set of listing filters (#835 hidden attribute + #1457 always-hidden
+    /// patterns) for `path`. The tree, the breadcrumb flyout, preview advance and watcher-derived
+    /// diffs go through here. The tab's temporary override is not looked at (it exists only for the
+    /// list's pane).
     pub(crate) fn resolve_visibility(state: &WindowState, path: &VirtualPath) -> VisibilityFilter {
         Self::visibility_source(state, None).resolve(path)
     }
 
-    /// ペイン `pane_index` のアクティブタブを一覧するときの材料（タブの一時上書きを含む）を
-    /// **まだ引かずに**集める（#2265）。一覧のナビゲーション（`request_navigation`）は確定パスが
-    /// 列挙の直前まで決まらないので、これを要求へ載せてワーカー側で引く。メニューのチェック表示
-    /// （`ViewSettingsController::current_show_hidden`）も同じ材料から引く。
+    /// Gathers the material for listing the active tab of pane `pane_index` (including the tab's
+    /// temporary override) **without resolving it yet** (#2265). The list's navigation
+    /// (`request_navigation`) does not decide the final path until right before the listing, so
+    /// this is put on the request and resolved on the worker side. The check mark of the menu
+    /// (`ViewSettingsController::current_show_hidden`) is also resolved from the same material.
     pub(crate) fn tab_visibility_source(
         state: &WindowState,
         pane_index: usize,
@@ -549,19 +597,22 @@ impl DirectoryListingController {
         }
     }
 
-    /// このフォルダー `path` の保存済み「表示する列（可視カラム）」を解決する（#836）。フォルダー
-    /// 個別 → グローバル既定の順にフォールバックし、どちらにも無ければ（または `config_repository`
-    /// 未設定なら）ハードコード既定＝既定表示の列（Name/Size/Type/Modified）。「状態」列（#1105）は
-    /// トグル可能だが既定非表示なので、ここには入らずユーザーが選んだときだけ保存値から復元される。
-    /// 保存文字列のうち未知の列名は読み飛ばす。結果が実質空（Name のみへ潰れる等）にならないよう、
-    /// ビュー側 `set_visible_columns` が Name 必須・正準順へ再正規化する。検索結果の「場所」列
-    /// （#653）は別軸のため含めない。
+    /// Resolves the saved "columns to show (visible columns)" of this folder `path` (#836). Falls
+    /// back in the order per-folder → global default, and if neither has one (or if
+    /// `config_repository` is unset) it is the hard-coded default = the default displayed columns
+    /// (Name/Size/Type/Modified). The "Status" column (#1105) can be toggled but is hidden by
+    /// default, so it does not come in here and is restored from the saved value only when the user
+    /// chose it. Unknown column names in the saved string are skipped. So that the result does not
+    /// become effectively empty (collapsing to Name only, etc.), the view side's
+    /// `set_visible_columns` renormalizes it to require Name and to the canonical order. The search
+    /// results' "Location" column (#653) is on a separate axis and is not included.
     pub(crate) fn resolve_saved_visible_columns(
         state: &WindowState,
         path: &VirtualPath,
     ) -> Vec<crate::presentation::itemviews::columns::ColumnId> {
         use crate::presentation::itemviews::columns;
-        // 既定＝レジストリの既定表示列（Name/Size/Type/Modified）を正準順で。
+        // Default = the registry's default displayed columns (Name/Size/Type/Modified) in
+        // canonical order.
         let defaults = || columns::default_columns().collect::<Vec<_>>();
         let Some(repo) = state.services.config_repository.as_ref() else {
             return defaults();
@@ -572,20 +623,22 @@ impl DirectoryListingController {
                 let cols: Vec<columns::ColumnId> = names
                     .iter()
                     .filter_map(|s| columns::column_by_config_str(s))
-                    // 場所列（#653）は自動制御の別軸のため保存値にあっても無視する。
+                    // The location column (#653) is on a separate, automatically controlled axis,
+                    // so it is ignored even if it is in the saved value.
                     .filter(|c| *c != columns::LOCATION)
                     .collect();
-                // 保存値が全て未知でひとつも残らなければ既定へ倒す。
+                // If the saved values are all unknown and none remains, fall to the default.
                 if cols.is_empty() { defaults() } else { cols }
             }
             None => defaults(),
         }
     }
 
-    /// このフォルダー `path` の保存済み列幅（#834）を解決する。フォルダー個別 → グローバル既定の
-    /// 順に列単位フォールバックし、どちらにも無ければ（または `config_repository` 未設定なら）`None`
-    /// （呼び出し側でハードコード既定＝`build_metrics` の `COL_*_WIDTH`）。検索結果（`search://`）は
-    /// 一時ビューで保存対象外のため常に `None`。値は列 config キー → 96dpi 論理 px。
+    /// Resolves the saved column widths (#834) of this folder `path`. Falls back per column in the
+    /// order per-folder → global default, and returns `None` if neither has one (or if
+    /// `config_repository` is unset) (the caller uses the hard-coded default = `COL_*_WIDTH` of
+    /// `build_metrics`). Search results (`search://`) are a temporary view and not saved, so this
+    /// is always `None`. The values are column config key → 96 dpi logical px.
     pub(crate) fn resolve_saved_column_widths(
         state: &WindowState,
         path: &VirtualPath,
@@ -597,9 +650,10 @@ impl DirectoryListingController {
         repo.load().resolved_column_widths(&path.to_canonical_url())
     }
 
-    /// 確定した表示モードを、アクティブタブの現在フォルダーへ即保存する（#535・#478 と同じ即時保存
-    /// 方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが変わるため保存しない。
-    /// `config_repository` 未設定（テスト）なら no-op。`Tree` は写像を持たないため保存しない。
+    /// Saves the confirmed display mode immediately for the current folder of the active tab (#535;
+    /// the same immediate-save policy as #478). Search results (`search://`) are not folders and
+    /// the key changes with every search, so they are not saved. A no-op if `config_repository` is
+    /// unset (tests). `Tree` has no mapping, so it is not saved.
     pub(crate) fn persist_view_mode_for_pane(
         state: &WindowState,
         pane_index: usize,
@@ -624,9 +678,10 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 確定したアイコンサイズ段を、アクティブタブの現在フォルダーへ即保存する（#883・#478/#535 と
-    /// 同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わるため保存しない。
-    /// `config_repository` 未設定（テスト）なら no-op。
+    /// Saves the confirmed icon size tier immediately for the current folder of the active tab
+    /// (#883; the same immediate-save policy as #478/#535). Search results (`search://`) are not
+    /// saved because the key changes with every search. A no-op if `config_repository` is unset
+    /// (tests).
     pub(crate) fn persist_icon_size_for_pane(
         state: &WindowState,
         pane_index: usize,
@@ -648,10 +703,11 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 確定したグループ表示の基準を、アクティブタブの現在フォルダーへ即保存する（#880・#478/#535 と
-    /// 同じ即時保存方針）。`None`（グループ化しない）も明示的に保存する（グローバル既定で
-    /// グループ化しているとき、キーを消す実装だと解除が効かない）。検索結果（`search://`）は毎検索で
-    /// キーが変わるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    /// Saves the confirmed group display reference immediately for the current folder of the active
+    /// tab (#880; the same immediate-save policy as #478/#535). `None` (no grouping) is also saved
+    /// explicitly (when the global default groups, an implementation that deleted the key would not
+    /// let the user turn grouping off). Search results (`search://`) are not saved because the key
+    /// changes with every search. A no-op if `config_repository` is unset (tests).
     pub(crate) fn persist_group_role_for_pane(
         state: &WindowState,
         pane_index: usize,
@@ -673,9 +729,10 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 確定した「隠しファイル表示」を、アクティブタブの現在フォルダーへ即保存する（#835・#478/#535 と
-    /// 同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わり config を肥大させるため保存
-    /// しない。`config_repository` 未設定（テスト）なら no-op。
+    /// Saves the confirmed "show hidden files" immediately for the current folder of the active tab
+    /// (#835; the same immediate-save policy as #478/#535). Search results (`search://`) are not
+    /// saved because the key changes with every search and would bloat the config. A no-op if
+    /// `config_repository` is unset (tests).
     pub(crate) fn persist_show_hidden_for_pane(state: &WindowState, pane_index: usize, show: bool) {
         let Some(repo) = &state.services.config_repository else {
             return;
@@ -693,10 +750,11 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 確定した「表示する列（可視カラム）」を、アクティブタブの現在フォルダーへ即保存する（#836・
-    /// #478/#535/#835 と同じ即時保存方針）。検索結果（`search://`）は毎検索でキーが変わるため保存
-    /// しない。`config_repository` 未設定（テスト）なら no-op。`columns` は基本列の集合で、安定
-    /// 文字列（`ColumnId::as_str`）に写して保存する。
+    /// Saves the confirmed "columns to show (visible columns)" immediately for the current folder
+    /// of the active tab (#836; the same immediate-save policy as #478/#535/#835). Search results
+    /// (`search://`) are not saved because the key changes with every search. A no-op if
+    /// `config_repository` is unset (tests). `columns` is the set of base columns, and is mapped to
+    /// stable strings (`ColumnId::as_str`) for saving.
     pub(crate) fn persist_visible_columns_for_pane(
         state: &WindowState,
         pane_index: usize,
@@ -719,9 +777,10 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 確定したソートを、アクティブタブの現在フォルダーへ即保存する（#478・クラッシュ耐性のため
-    /// ピン留め等と同じ即時保存方針）。検索結果（`search://`）はフォルダーではなく毎検索でキーが
-    /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
+    /// Saves the confirmed sort immediately for the current folder of the active tab (#478; the
+    /// same immediate-save policy as Pinned and others, for crash resilience). Search results
+    /// (`search://`) are not folders and the key changes with every search, which would bloat the
+    /// config, so they are not saved. A no-op if `config_repository` is unset (tests).
     pub(crate) fn persist_sort_for_pane(state: &WindowState, pane_index: usize, spec: SortSpec) {
         let Some(repo) = &state.services.config_repository else {
             return;
@@ -730,7 +789,7 @@ impl DirectoryListingController {
             return;
         };
         let path = pane.active_tab().navigator.get_current_path();
-        // 検索結果は一時ビューのため永続化しない。
+        // Search results are a temporary view, so they are not persisted.
         if path.search_base().is_some() {
             return;
         }
@@ -746,10 +805,12 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 確定した列幅を、アクティブタブの現在フォルダーへ即保存する（#834・#478/#535/#835 と同じ即時
-    /// 保存方針）。`widths` は列 config キー → 96dpi 論理 px。検索結果（`search://`）は毎検索でキーが
-    /// 変わり config を肥大させるため保存しない。`config_repository` 未設定（テスト）なら no-op。
-    /// `listview_notify_handler` が `ILVN_COLUMN_RESIZED` 受信時に呼ぶため `pub(crate)`。
+    /// Saves the confirmed column widths immediately for the current folder of the active tab
+    /// (#834; the same immediate-save policy as #478/#535/#835). `widths` is column config key →
+    /// 96 dpi logical px. Search results (`search://`) are not saved because the key changes with
+    /// every search and would bloat the config. A no-op if `config_repository` is unset (tests).
+    /// It is `pub(crate)` because `listview_notify_handler` calls it on receiving
+    /// `ILVN_COLUMN_RESIZED`.
     pub(crate) fn persist_column_widths_for_pane(
         state: &WindowState,
         pane_index: usize,
@@ -771,18 +832,22 @@ impl DirectoryListingController {
         let _ = repo.save(&config);
     }
 
-    /// 起動時（`WM_CREATE`）の初回表示を、指定ペインのアクティブタブへ同期で組み立てる（#1956）。
+    /// Assembles the first display at startup (`WM_CREATE`) synchronously into the active tab of
+    /// the given pane (#1956).
     ///
-    /// ここだけ同期なのは、`WM_CREATE` の時点では完了通知の宛先（`notifier.set_hwnd`）がまだ
-    /// 無く、Concurrent レーンへ投げた結果が `HWND=0` で破棄されるため。
+    /// Only this is synchronous because at the time of `WM_CREATE` the destination of the
+    /// completion notification (`notifier.set_hwnd`) does not exist yet, and a result thrown to the
+    /// Concurrent lane would be discarded with `HWND=0`.
     ///
-    /// **列挙に失敗したら、空の一覧を「そのフォルダーの中身」として確定させてはいけない。**
-    /// この経路は [`Tab::in_flight_listing`] を持たないので
-    /// [`handle_list_dir_complete`](Self::handle_list_dir_complete) の `Err` 腕——暗号化書庫の
-    /// パスワードプロンプト（#1397）・エラー通知・消失フォルダーの祖先フォールバック（#552）
-    /// ——を通らず、握り潰すと**プロンプトもエラーも出ないまま 0 項目**になる。失敗は
-    /// [`Tab::initial_listing_failed`] に持ち越し、HWND 確定後に
-    /// [`NavigationController::retry_failed_initial_listings`] が通常の再列挙で開き直す。
+    /// **If the listing fails, an empty list must not be settled as "the contents of that
+    /// folder".** This route has no [`Tab::in_flight_listing`], so it does not go through the `Err`
+    /// arm of [`handle_list_dir_complete`](Self::handle_list_dir_complete) — the password prompt
+    /// for an encrypted archive (#1397), the error notification and the ancestor fallback of a
+    /// vanished folder (#552) — and if the failure were swallowed it would become **0 items with
+    /// neither a prompt nor an error**. The failure is carried over in
+    /// [`Tab::initial_listing_failed`], and after the HWND is settled
+    /// [`NavigationController::retry_failed_initial_listings`] reopens with an ordinary
+    /// re-listing.
     ///
     /// [`Tab::in_flight_listing`]: crate::presentation::windows::window_state::Tab::in_flight_listing
     /// [`Tab::initial_listing_failed`]:
@@ -790,27 +855,30 @@ impl DirectoryListingController {
     /// [`NavigationController::retry_failed_initial_listings`]:
     ///     crate::presentation::windows::window_state::NavigationController::retry_failed_initial_listings
     ///
-    /// **ネットワークパスは同期列挙を見送る**（#1376）。到達不能なサーバーへの列挙は OS が
-    /// 約 21 秒ブロックし、ここは WM_CREATE の中（UI スレッド）なので、その間ウィンドウが出ない。
-    /// 見送りは失敗と同じ印（`initial_listing_failed`）と「読み込み中」で表す——開き直しが
-    /// 非同期レーンで到達性を確かめて列挙する（失敗ならトースト）ので、必要なのは「あとで
-    /// 通常経路で開き直す」という同じ結末だから。この印の読み手は開き直しだけで、
-    /// 「失敗」と「見送り」を区別して困る箇所は無い。
+    /// **A network path skips the synchronous listing** (#1376). Listing an unreachable server
+    /// blocks the OS for about 21 seconds, and this is inside WM_CREATE (the UI thread), so no
+    /// window appears in the meantime. The skip is expressed with the same mark as a failure
+    /// (`initial_listing_failed`) and "Loading…" — the reopen checks reachability on the async lane
+    /// and lists (a toast on failure), so what is needed is the same outcome, "reopen later by the
+    /// ordinary route". The only reader of this mark is the reopen, and nowhere does it matter to
+    /// tell "failure" and "skip" apart.
     pub fn apply_initial_listing(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
         let tab = pane.active_tab();
-        // 初期同期表示は list_current_visible で未整列のため通常は presorted=false
-        // （apply_items_to_pane 側で表示順ソート）。ただし固定配置の合成リスティング
-        // （drives:// / cloud://, #656）は FS が既に意図した並びで返すため、
-        // preserves_listing_order な FS のときは再ソートを抑止する（セッション復元でこれらを
-        // 表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
+        // The initial synchronous display is unsorted from list_current_visible, so normally
+        // presorted=false (the display-order sort happens on the apply_items_to_pane side).
+        // However, fixed-layout synthetic listings (drives:// / cloud://, #656) are returned by the
+        // FS already in the intended order, so for an FS with preserves_listing_order the re-sort
+        // is suppressed (this prevents the order from being broken for just the first frame when
+        // these are displayed on session restore).
         let presorted = tab.navigator.get_current_fs().preserves_listing_order();
-        // この経路は `StreamingSink` を通らないので、列挙フィルタ（#835 / #1457）を sink 経由で
-        // ここに掛ける。掛けないと、復元先に `Thumbs.db` があれば起動直後だけ見えて最初の
-        // 再列挙で消える。規則を sink に載せる（`list_current_visible`）のは、再帰する列挙
-        // （検索・平坦化）の降下も同じ規則で絞るため（#2338）。
+        // This route does not go through `StreamingSink`, so the listing filter (#835 / #1457) is
+        // applied here via the sink. Without it, a `Thumbs.db` in the restored location would be
+        // visible only right after startup and vanish at the first re-listing. The rule is put on
+        // the sink (`list_current_visible`) so that the descent of recursive listings (search,
+        // flattening) is narrowed by the same rule (#2338).
         let listed = if Self::defers_initial_listing(tab.navigator.get_current_path()) {
             None
         } else {
@@ -822,7 +890,7 @@ impl DirectoryListingController {
             Some(Ok(items)) => items,
             None => {
                 log::info!(
-                    "ネットワークパスなので起動時の同期列挙を見送る（HWND 確定後に開き直す）"
+                    "Network path, so the synchronous listing at startup is skipped (reopen after the HWND is settled)"
                 );
                 state.ui.pane_manager.panes[pane_index]
                     .active_tab_mut()
@@ -830,7 +898,9 @@ impl DirectoryListingController {
                 Vec::new()
             }
             Some(Err(e)) => {
-                log::warn!("起動時の初回列挙に失敗（HWND 確定後に開き直す）: {e}");
+                log::warn!(
+                    "Initial listing at startup failed (reopen after the HWND is settled): {e}"
+                );
                 state.ui.pane_manager.panes[pane_index]
                     .active_tab_mut()
                     .initial_listing_failed = true;
@@ -840,9 +910,10 @@ impl DirectoryListingController {
         let failed = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .initial_listing_failed;
-        // #1405: 失敗した起動（開き直しへ引き継ぐ）ではカーソル記憶を引かない——`items` は空で
-        // 戻す位置が無く、開き直しの列挙（`NavKind::Replace`）が改めてここを通ることもない
-        // （`handle_list_dir_complete` の記憶読み出しは `Replace` を除外している）。
+        // #1405: A failed startup (handed over to the reopen) does not look up the cursor memory —
+        // `items` is empty so there is no position to restore, and the reopen's listing
+        // (`NavKind::Replace`) will not pass through here again (the memory read in
+        // `handle_list_dir_complete` excludes `Replace`).
         let remembered = if failed {
             None
         } else {
@@ -857,15 +928,17 @@ impl DirectoryListingController {
             state, pane_index, items, None, presorted, remembered,
         );
         if failed {
-            // 空の一覧を流したので [`apply_items_to_pane`](Self::apply_items_to_pane) が
-            // 「このフォルダーは空です」を確定させている（`placeholder_for_listing`）。**それは
-            // #1956 の症状そのもの**——開き直しが着地するまでの間、ウィンドウは失敗を空だと
-            // 言い続ける。ローカルの権限エラーなら一瞬だが、復元先が NAS なら数十秒その顔で
-            // 居座る。開き直しを投げることは確定しているので「読み込み中」へ差し替える。
+            // An empty list was fed in, so [`apply_items_to_pane`](Self::apply_items_to_pane) has
+            // settled "This folder is empty" (`placeholder_for_listing`). **That is exactly the
+            // symptom of #1956** — until the reopen lands, the window keeps saying the failure is
+            // empty. For a local permission error it is momentary, but if the restored location is
+            // a NAS it stays like that for tens of seconds. It is certain that the reopen will be
+            // thrown, so this is swapped for "Loading…".
             //
-            // 開き直し（`NavKind::Replace`）自身はこれを立てない——`request_navigation` の
-            // #897 の分岐は「別の場所へ移る」ときだけ「読み込み中」にする（同じ場所の再列挙で
-            // 一覧が消えるのを避けるため）。だからここで立てるしかない。
+            // The reopen (`NavKind::Replace`) itself does not raise this — the #897 branch of
+            // `request_navigation` shows "Loading…" only when "moving to a different place" (to
+            // avoid the list vanishing on a re-listing of the same place). So this is the only
+            // place that can raise it.
             if let Some(lv) = &state.ui.pane_manager.panes[pane_index]
                 .active_tab()
                 .list_view
@@ -875,7 +948,8 @@ impl DirectoryListingController {
         }
     }
 
-    /// 起動時の同期列挙を見送るか（#1376）。疑似ルートでない物理パスのネットワーク越しのみ。
+    /// Whether to skip the synchronous listing at startup (#1376). Only for a physical path across
+    /// the network that is not a pseudo root.
     fn defers_initial_listing(path: &VirtualPath) -> bool {
         match path {
             VirtualPath::Physical(p) => {
@@ -886,8 +960,8 @@ impl DirectoryListingController {
         }
     }
 
-    /// ナビゲーション成功時に取得済みの items を使って描画する。
-    /// `refresh_pane` と異なり `list_current()` を呼ばないため二重取得を防ぐ。
+    /// Draws using the items already fetched when navigation succeeded.
+    /// Unlike `refresh_pane`, it does not call `list_current()`, so a double fetch is avoided.
     pub fn apply_items_to_active_pane(
         state: &mut WindowState,
         items: Vec<crate::domain::FileItem>,
@@ -902,14 +976,16 @@ impl DirectoryListingController {
         )
     }
 
-    /// 指定ペインに取得済みの items を描画する（再取得なし）。
+    /// Draws the items already fetched into the given pane (no re-fetch).
     ///
-    /// `presorted` が真なら items は既に [`sort_in_display_order`] 済みとして再整列を省く
-    /// （#540 Phase 2b: 非同期列挙はワーカースレッドで整列済み）。偽なら従来どおりここで整列する
-    /// （同期初期表示など、未整列の入力経路）。
+    /// If `presorted` is true, the items are treated as already [`sort_in_display_order`]-ed and
+    /// the re-sort is skipped (#540 Phase 2b: the async listing is sorted on the worker thread).
+    /// If false, they are sorted here as before (an input route that is unsorted, such as the
+    /// synchronous initial display).
     ///
-    /// カーソル記憶（#1405）を戻す先は無い呼び出し（`remembered: None`）へのラッパー。本体は
-    /// [`apply_items_to_pane_with_memory`](Self::apply_items_to_pane_with_memory)。
+    /// A wrapper for calls with nowhere to restore the cursor memory (#1405) to
+    /// (`remembered: None`). The body is
+    /// [`apply_items_to_pane_with_memory`](Self::apply_items_to_pane_with_memory).
     pub fn apply_items_to_pane(
         state: &mut WindowState,
         pane_index: usize,
@@ -927,14 +1003,16 @@ impl DirectoryListingController {
         )
     }
 
-    /// [`apply_items_to_pane`](Self::apply_items_to_pane) の本体。`remembered` はカーソル記憶
-    /// （#1405）から作った復帰ヒントで、`pending_selection`（越境の着地・再列挙のヒント）が
-    /// 無いときの候補として使う。
+    /// The body of [`apply_items_to_pane`](Self::apply_items_to_pane). `remembered` is a restore
+    /// hint made from the cursor memory (#1405), used as the candidate when there is no
+    /// `pending_selection` (the hint for a cross-boundary landing or a re-listing).
     ///
-    /// **`pending_selection` を優先する。** あちらは「この列挙を投入する前」の表示から採った
-    /// ヒントで、同じフォルダーへ戻ってきた再列挙（refresh・複製したタブの初回列挙）に効く。
-    /// `remembered` は「以前このフォルダーを訪れたときの記憶」で、別の場所から入ってきた列挙に
-    /// しか渡らない——実際には両方が同時に埋まることは無いが、優先順はここで決めておく。
+    /// **`pending_selection` takes priority.** That one is a hint taken from the display "before
+    /// this listing was submitted", and works for a re-listing that returns to the same folder
+    /// (refresh, the first listing of a duplicated tab). `remembered` is "the memory from the last
+    /// time this folder was visited", and is passed only to a listing that came in from a different
+    /// place — in practice both are never filled at the same time, but the priority order is
+    /// decided here.
     pub fn apply_items_to_pane_with_memory(
         state: &mut WindowState,
         pane_index: usize,
@@ -943,53 +1021,66 @@ impl DirectoryListingController {
         presorted: bool,
         remembered: Option<SelectionRestore>,
     ) -> Result<(), windows::core::Error> {
-        // FileItemModel を表示順に正規化する（全モデル構築のチョークポイント）。ローカル列挙は
-        // FindFirstFileW 順（混在）のため、`..` 先頭・ディレクトリ優先・名前順へ整列し、差分挿入の
-        // 二分探索前提も満たす (#538)。非同期列挙はワーカー側で整列済み（`presorted`）なので、
-        // ここでは省いて UI スレッドのブロックを避ける。
+        // Normalize the FileItemModel to display order (the choke point of every model build). A
+        // local listing is in FindFirstFileW order (mixed), so it is sorted into `..` first,
+        // directories first, then name order, which also satisfies the binary-search premise of
+        // differential insertion (#538). The async listing is already sorted on the worker side
+        // (`presorted`), so it is skipped here to avoid blocking the UI thread.
         if !presorted {
             crate::application::item_model::sort_in_display_order(&mut items);
         }
-        // #478: 保存済みソートの解決には config_repository（＝state 不変借用）が要るが、直後に
-        // pane を可変借用するため、Arc を先に clone して借用を切っておく（clone は refcount++ で安価）。
+        // #478: Resolving the saved sort needs config_repository (= an immutable borrow of state),
+        // but the pane is mutably borrowed right after, so clone the Arc first to cut the borrow
+        // (the clone is cheap, a refcount++).
         let config_repo = state.services.config_repository.clone();
-        // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）も、pane を可変借用する前に
-        // 取り出しておく。
+        // #887: The row decorators (cut dimming #872 / extension colors #865) are also taken out
+        // before the pane is mutably borrowed.
         let decorators = RowDecorators::collect(state);
-        // #1771: セクション見出しの一覧の行アイコンはタグの色表を読む。装飾器と同じく
-        // pane を可変借用する前に写しを取る（`Arc` の clone で実体は 1 つ）。
+        // #1771: The row icons of a section-heading listing read the tag color table. Like the
+        // decorators, take a copy before the pane is mutably borrowed (an `Arc` clone, so there is
+        // one real object).
         let tag_state = state.ui.tags.clone();
-        // #1415: フォルダーサイズの永続キャッシュ。set_model 直後に復元へ使うため、
-        // pane を可変借用する前に Arc を clone しておく（config_repo と同じ理由）。
+        // #1415: The persistent cache of folder sizes. It is used for restoring right after
+        // set_model, so clone the Arc before the pane is mutably borrowed (the same reason as
+        // config_repo).
         let folder_size_cache = state.services.folder_size_cache.clone();
-        // #2327: 復元で当たった行。一覧を確定し終えたあとで背景の陳腐化確認へ渡す。
+        // #2327: The rows hit by the restore. Handed to the background staleness check after the
+        // list is finished being settled.
         let mut cached_size_hits = Vec::new();
-        // モデルの差し替えとカーソルの復帰は**即時フィルターの再適用を挟んで**前後に分かれる
-        // （#1407）。カーソルの復帰位置は「フィルター後の表示順」で決めなければならない——
-        // ヒントの `index` はフィルター後の表示から採っているので、未フィルターのモデルへ当てると
-        // カーソル項目が消えたときに別の行を指し、直後の再適用でその行が隠れれば**カーソルごと
-        // 落ちる**。差し替え側で決めた方針をここへ持ち出して、フィルターのあとで当てる。
+        // Replacing the model and restoring the cursor are split before and after, **with the
+        // re-application of the instant filter in between** (#1407). The cursor's restore position
+        // must be decided in "the display order after filtering" — the hint's `index` was taken
+        // from the display after filtering, so applying it to the unfiltered model points to a
+        // different row when the cursor item has vanished, and if that row is hidden by the
+        // re-application right after, **the cursor falls off entirely**. The policy decided on the
+        // replacing side is carried out to here and applied after the filter.
         let pending_cursor = if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
-            // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
-            // 世代を進めて完了通知を破棄させ、in_flight_sort もクリアする（ジョブは結果破棄で十分）。
+            // The list is replaced with a new model, so the background sort in progress becomes
+            // stale (#540 route B). Advance the generation so the completion notification is
+            // discarded, and also clear in_flight_sort (discarding the job's result is enough).
             tab.bump_sort_generation();
             tab.in_flight_sort = None;
-            // メタデータ全件走査（#1385）も同じ理由で捨てる。結果の安定 ID は旧モデルのもので、
-            // 新モデルでは別の項目を指す。
+            // The whole-metadata scan (#1385) is also thrown away for the same reason. The stable
+            // IDs of its result belong to the old model and point to different items in the new
+            // one.
             MetadataSortController::cancel_slot(
                 &mut tab.metadata_scan,
                 state.services.job_manager.as_ref(),
             );
-            // 走査を待つパターンマーク（#2578）は捨てない。同じフォルダーの再列挙なら列挙完了の
-            // 走査で当たり、別の場所なら `ensure_metadata_scan` と適用が場所の照合で捨てる。
-            // #1049: 選択復帰ヒントは 1 回だけ使う。ここへ来るまでにストリーミング初回バッチの
-            // `set_model` が選択を先頭行へ潰しているため、**一覧から読み直してはいけない**
-            // （潰れた 0 を「復帰先」と誤認して `..` にカーソルが戻る）。陳腐化したヒントは
-            // `handle_list_dir_complete` の入口で既に捨てられている。
+            // The pattern marks waiting for the scan (#2578) are not thrown away. For a re-listing
+            // of the same folder they are hit by the scan at listing completion, and for a
+            // different place `ensure_metadata_scan` and the application drop them by checking the
+            // location.
+            // #1049: The selection restore hint is used only once. By the time we get here, the
+            // `set_model` of the first streaming batch has collapsed the selection to the first
+            // row, so **it must not be read back from the list** (the collapsed 0 would be mistaken
+            // for the "restore destination" and the cursor would return to `..`). A stale hint has
+            // already been discarded at the entrance of `handle_list_dir_complete`.
             //
-            // #1405: `pending_selection` が無ければ、カーソル記憶から作った `remembered` を
-            // 使う（呼び出し側の優先順は [`apply_items_to_pane_with_memory`] の doc を参照）。
+            // #1405: If there is no `pending_selection`, use `remembered`, made from the cursor
+            // memory (for the caller-side priority order, see the doc of
+            // [`apply_items_to_pane_with_memory`]).
             let restore = tab
                 .pending_selection
                 .take()
@@ -997,28 +1088,32 @@ impl DirectoryListingController {
                 .or(remembered)
                 .unwrap_or_default();
             if let Some(lv) = &tab.list_view {
-                // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。items は
-                // 複製せずそのままモデルへ渡す（旧 current_items への二重保持・全件クローンを廃止）。
+                // Single source (#625): the only holder of the list is the view's FileItemModel.
+                // items is handed to the model as it is, without copying (the old double holding in
+                // current_items and the full clone are removed).
                 let is_empty = items.is_empty();
 
-                // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
-                // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
-                // (`RoleResolveJob`) が完了したら `AppMessage::RoleResolved` 経由で実アイコンへ
-                // 差し替える（#477）。検索結果（`search://`）なら「場所」列（#653）を有効化する。
+                // The formatting of the display roles (name/size/type/date/provisional icon) is
+                // gathered in the ItemModel layer (#480). Right after the listing it is drawn first
+                // with provisional icons, and when the role-resolve job (`RoleResolveJob`) for the
+                // visible range completes, they are swapped for real icons via
+                // `AppMessage::RoleResolved` (#477). For search results (`search://`) the
+                // "Location" column (#653) is enabled.
                 let current_path = tab.navigator.get_current_path().clone();
-                // #478: このフォルダーの保存済みソートを解決して初期適用する（無ければ Name 昇順）。
+                // #478: Resolve the saved sort of this folder and apply it initially (Name
+                // ascending if there is none).
                 let saved_sort = config_repo.as_ref().and_then(|repo| {
                     DirectoryListingController::resolve_sort_from_repo(repo.as_ref(), &current_path)
                 });
-                // #880: グループ表示の基準も同じ経路で復元する。
+                // #880: The group display reference is also restored by the same route.
                 let saved_group = config_repo.as_ref().and_then(|repo| {
                     DirectoryListingController::resolve_group_from_repo(
                         repo.as_ref(),
                         &current_path,
                     )
                 });
-                // #897: 列挙が確定したので「読み込み中」を畳み、0 件なら理由を出す。items が
-                // モデルへ move される前に判定する。
+                // #897: The listing is settled, so dismiss "Loading…" and, if there are 0 items, show
+                // the reason. Decide before items is moved into the model.
                 lv.set_placeholder(placeholder_for_listing(&items, &current_path));
                 lv.set_model(DirectoryListingController::build_list_model(
                     items,
@@ -1028,9 +1123,10 @@ impl DirectoryListingController {
                     decorators,
                 ));
 
-                // #1415: 永続キャッシュに載っている値をフォルダー行へ復元する（stale 表示）。
-                // `seed_roles_updater_for_pane`（後段）より前——並べ替えが起きても、その後の
-                // ロール解決の再 seed が今の並びを見て投入される。
+                // #1415: Restore the values in the persistent cache to the folder rows (stale
+                // display). Before `seed_roles_updater_for_pane` (later) — even if a reorder
+                // happens, the later re-seed of role resolution is submitted looking at the current
+                // order.
                 if let Some(cache) = folder_size_cache.as_ref() {
                     cached_size_hits = super::FolderSizeController::apply_cached_sizes(
                         lv.as_ref(),
@@ -1039,15 +1135,17 @@ impl DirectoryListingController {
                     );
                 }
 
-                // マークとスクロール位置を戻す（#1407）。**カーソルをどこへ戻すかとは独立**に効かせる:
-                // 呼び出し側が行き先を名指しする再列挙（監視バッファ溢れのリネーム追従 #546・
-                // ファイル操作の完了）も同じフォルダーを開き直しているので、カーソル方針が
-                // `Restore` かどうかでマークの生き死にが変わってはいけない。
+                // Restore the marks and the scroll position (#1407). Apply it **independently of
+                // where the cursor is restored**: a re-listing whose destination the caller names
+                // (the rename following after a watcher buffer overflow #546, the completion of a
+                // file operation) also reopens the same folder, so whether the marks live or die
+                // must not depend on whether the cursor policy is `Restore`.
                 //
-                // **フィルターの再適用より前**に置く: `set_filter` は「フィルターが無いものとした
-                // 全選択」を安定 ID で控える（#642）ので、未フィルターのモデルへ先に戻しておけば、
-                // 絞り込みで隠れる行のマークも控えに乗り、解除したときに戻ってくる。あとから戻すと
-                // 見えている行のぶんしか復元できない。
+                // Place it **before the re-application of the filter**: `set_filter` notes "the
+                // whole selection as if there were no filter" by stable ID (#642), so if the marks
+                // are restored to the unfiltered model first, the marks of rows hidden by the
+                // narrowing are also in the note and come back when the filter is cleared. If they
+                // were restored afterwards, only the visible rows could be restored.
                 if !restore.checked_paths.is_empty() {
                     lv.set_checks_by_path(&restore.checked_paths);
                 }
@@ -1055,10 +1153,12 @@ impl DirectoryListingController {
                     lv.set_scroll_offset(offset);
                 }
 
-                // カーソルの行き先を決める（`restore` の実体パス・名前・位置はここで使い切る）。
+                // Decide where the cursor goes (the real path, name and position in `restore` are
+                // used up here).
                 //
-                // 越境の着地（#1408）が最優先。あちらは「隣のフォルダーへ送った」結果なので、
-                // 行き先は端の**ファイル**で決まっており、名前でも位置でも表せない。
+                // The cross-boundary landing (#1408) has top priority. It is the result of "sending
+                // to the neighboring folder", so the destination is decided by the **file** at the
+                // end, and cannot be expressed by a name or a position.
                 let strategy = if let Some(pending) = tab.pending_advance_landing.take() {
                     match pending.landing {
                         AdvanceLanding::FirstFile => SelectionStrategy::FirstFile,
@@ -1074,7 +1174,7 @@ impl DirectoryListingController {
                     SelectionStrategy::Restore(restore)
                 };
 
-                // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
+                // A section-heading listing (cloud #656 / tags #1318) puts SVGs into the row icons.
                 DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
 
                 pane.update_active_tab_text();
@@ -1086,20 +1186,23 @@ impl DirectoryListingController {
             None
         };
 
-        // モデル再構築後のフィルターモード処理（#644）。同一ディレクトリの refresh（ファイル操作
-        // 完了・監視）なら未フィルターの新モデルへ照合語を再適用して維持し、別ディレクトリへの
-        // ナビゲーションなら畳む。フィルターは現フォルダー内の transient な絞り込み（#642）。
-        // アクティブペインに限らず呼ぶ——モードは始めたペインに結びついていて（#2216）、
-        // どのペインの再構築が関係するかはコントローラー側が起点で決める。
+        // Filter-mode handling after the model is rebuilt (#644). For a refresh of the same
+        // directory (file operation completion, watching), the match term is re-applied to the
+        // unfiltered new model to keep it, and for navigation to a different directory the filter
+        // is dismissed. The filter is a transient narrowing within the current folder (#642).
+        // Called regardless of the active pane — the mode is tied to the pane that started it
+        // (#2216), and which pane's rebuild is relevant is decided by the controller side from the
+        // origin.
         crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
             state,
             windows::Win32::Foundation::HWND(std::ptr::null_mut()),
             pane_index,
         );
 
-        // カーソルの復帰は**フィルター再適用後の表示順**で決める（#1049 / #1407）。保存済みソート
-        // （#478）は `build_list_model` がモデルへ適用するため、列挙側の items（Name 昇順）で
-        // 決めると非既定ソートのフォルダーで別の行を選んでしまう（PR #1053 レビュー P2）。
+        // The cursor restore is decided in **the display order after the filter is re-applied**
+        // (#1049 / #1407). The saved sort (#478) is applied to the model by `build_list_model`, so
+        // deciding by the listing side's items (Name ascending) would select a different row in a
+        // folder with a non-default sort (PR #1053 review P2).
         if let Some((strategy, is_empty)) = &pending_cursor
             && !*is_empty
             && let Some(lv) = state
@@ -1119,8 +1222,9 @@ impl DirectoryListingController {
             StatusUiController::update_status_bar(state);
         }
 
-        // ホーム（`home://`, #681）かどうかでビューを入れ替える。ナビゲーション・refresh は
-        // すべてここを通るので、遷移で表示が食い違わない唯一の同期点になる。
+        // Swap the view depending on whether this is Home (`home://`, #681). Navigation and refresh
+        // all pass through here, so this is the only sync point where the display does not
+        // diverge across a transition.
         super::HomeController::sync(
             state,
             state
@@ -1130,14 +1234,15 @@ impl DirectoryListingController {
             pane_index,
         );
 
-        // 可視範囲ロール解決（アイコン）に当タブの items を登録し、
-        // 現在の viewport で先頭の解決ジョブを投入する。タブが非アクティブで
-        // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、
-        // 後でアクティブ化したタイミングで実際の可視範囲が `update_viewport` 経由で投入される。
+        // Register this tab's items with the visible-range role resolution (icons), and submit the
+        // first resolve job with the current viewport. Even if the tab is inactive and the
+        // ListView is hidden, only set_items is done with ViewportRange::default() (empty), and
+        // when it is activated later the actual visible range is submitted via `update_viewport`.
         RolesController::seed_roles_updater_for_pane(state, pane_index);
 
-        // 保存済みのソート指定がメタデータなら、列挙が確定したここで未走査分の全件走査を起こす
-        // （#1385）。ストリーミングの途中バッチでは起こさない（#533）。
+        // If the saved sort specification is metadata, start the whole scan of the unscanned part
+        // here, where the listing is settled (#1385). It is not started in intermediate streaming
+        // batches (#533).
         if let Some(tab_index) = state
             .ui
             .pane_manager
@@ -1148,14 +1253,15 @@ impl DirectoryListingController {
             MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         }
 
-        // アイテム状態オーバーレイ（#479）を背景で集め直す。列挙が確定したここで起こすので、
-        // ナビゲーション・F5・ファイル操作後の再列挙のいずれでも新しい状態になる
-        // （ソートや絞り込みのようにモデルを組み直すだけの経路では走らせない——フォルダーの
-        // 中身が変わっていないのに `git` を起こす理由が無い）。
+        // Re-gather the item state overlay (#479) in the background. It is started here, where the
+        // listing is settled, so the state is fresh after navigation, F5, or a re-listing after a
+        // file operation (it is not run on routes that merely rebuild the model, such as sorting or
+        // filtering — there is no reason to start `git` when the folder's contents have not
+        // changed).
         super::OverlayController::refresh_for_pane(state, pane_index);
 
-        // #2327: `≈` で復元した行が今も正しいかを背景の直接 stat で確かめる（当たりが無ければ
-        // 前の確認を止めるだけ）。
+        // #2327: Check by a direct stat in the background whether the rows restored with `≈` are
+        // still correct (if there is no hit, it just stops the previous check).
         if let Some(tab_index) = state
             .ui
             .pane_manager
@@ -1171,13 +1277,15 @@ impl DirectoryListingController {
             );
         }
 
-        // 一覧が入れ替わったのでプレビューを新しい一覧の対象へ合わせ直す（#1569）。選択の移動で
-        // 飛ぶ `ILVN_COMMAND_TARGET_CHANGED` は表示 index の差分でしか飛ばず、`IDM_NAV_UP` の
-        // ように移動前後で index が一致すると 1 度も飛ばない＝移動前のファイルのプレビューが残る。
-        // 出すものが変わらなければ `update_for_selection` 側で弾かれるので、同じフォルダーの
-        // 再列挙（F5 / ファイル監視）でジョブを投げ直すことはない。
+        // The list was replaced, so realign the preview to the target of the new list (#1569).
+        // `ILVN_COMMAND_TARGET_CHANGED`, which fires on a selection move, fires only on a change of
+        // the display index, and when the index is the same before and after the move, as with
+        // `IDM_NAV_UP`, it never fires = the preview of the file from before the move remains. If
+        // what to show does not change, it is rejected on the `update_for_selection` side, so a
+        // re-listing of the same folder (F5 / file watching) does not resubmit the job.
         //
-        // アクティブペインに限るのは、背景ペインの再列挙にプレビューを奪わせないため。
+        // It is limited to the active pane so that the re-listing of a background pane does not
+        // steal the preview.
         if pane_index == state.ui.pane_manager.active_pane_index() {
             super::PreviewController::update_for_selection(state, pane_index);
         }
@@ -1185,25 +1293,29 @@ impl DirectoryListingController {
         Ok(())
     }
 
-    /// セクション見出しの一覧（クラウド `cloud://` #656 / タグ `tag://` #1318）に、行アイコンの
-    /// SVG を直接適用する。疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと
-    /// 同じ SVG を当てる（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
+    /// Applies the SVG of the row icons directly to a section-heading listing (cloud `cloud://`
+    /// #656 / tags `tag://` #1318). A pseudo path would fall to the generic folder icon under role
+    /// resolution, so the same SVG as the tree is applied (`seed_roles_updater_for_pane` removes
+    /// the matching items from the resolution targets).
     ///
-    /// どの行にどの絵をどの色で当てるかは
-    /// [`section_listing_icon`](crate::presentation::utils::section_listing_icon) が唯一の
-    /// 決定点で、**ツリーの「タグ」節の子（`TreeController::tag_node_icon`）と同じ答えを見る**
-    /// （#1771）。解決層の除外判定はその中の `section_listing_svg_id` を共有する。
+    /// Which picture goes on which row in which color is decided only by
+    /// [`section_listing_icon`](crate::presentation::utils::section_listing_icon), and it **looks
+    /// at the same answer as the children of the tree's "Tags" section
+    /// (`TreeController::tag_node_icon`)** (#1771). The exclusion check of the resolution layer
+    /// shares the `section_listing_svg_id` inside it.
     ///
-    /// `tags` はタグの色表（#1771）。ペインを借用する前に呼び出し側が写しを取る。
-    /// **テーマが変わったら呼び直しが要る**——ここで登録した iIcon は焼き付けた色のままで、
-    /// 色表を組み直しても差し替わらない（`LayoutController::apply_theme_all` が通す）。
+    /// `tags` is the tag color table (#1771). The caller takes a copy before borrowing the pane.
+    /// **It must be called again when the theme changes** — the iIcon registered here keeps its
+    /// baked-in color and is not swapped even if the color table is rebuilt
+    /// (`LayoutController::apply_theme_all` goes through it).
     pub(super) fn apply_section_listing_icons(
         tab: &crate::presentation::windows::window_state::tab::Tab,
         tags: &crate::presentation::itemviews::tag_badges::TagState,
     ) {
         let current = tab.navigator.get_current_path().clone();
-        // 対象の一覧でなければ行を 1 つも見ない。ここは列挙のたびに走るので、通常のフォルダー
-        // （10 万件ありうる）で全行を舐めさせない（#1266 のホットパス規律）。
+        // If this is not a target listing, no row is looked at. This runs on every listing, so a
+        // normal folder (possibly 100,000 items) must not have all its rows walked (the hot-path
+        // discipline of #1266).
         if !crate::presentation::utils::is_section_listing(&current) {
             return;
         }
@@ -1221,10 +1333,11 @@ impl DirectoryListingController {
             }
         });
         for (stable_id, spec) in targets {
-            // 同一リソース・同一色はビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
+            // The same resource in the same color is cached in the view and registered only once
+            // (it does not grow).
             let icon = lv.custom_icon_from_svg(spec.res_id, spec.tint);
             if icon >= 0 {
-                // カスタム（SVG）アイコンにシェルのオーバーレイは付かない（#898）。
+                // A custom (SVG) icon gets no shell overlay (#898).
                 lv.apply_resolved_icon(
                     stable_id,
                     crate::application::item_model::IconRef::plain(icon),
@@ -1233,41 +1346,46 @@ impl DirectoryListingController {
         }
     }
 
-    /// 暗号化書庫を鍵なしで開けなかった列挙に対し、鍵を尋ねる**唯一の場所**（#1397）。
+    /// The **only place** that asks for a key for a listing that could not open an encrypted
+    /// archive without a key (#1397).
     ///
-    /// 開き直しを起こしたなら `Ok(())`（呼び出し元はエラー表示へ進まない）。対象の書庫に
-    /// たどり着けなかったときは `Err` で受け取ったエラーをそのまま返し、従来どおりの
-    /// エラー表示へ落とす。
-    /// 鍵を尋ねるべきなら、プロンプトを**投函して** `Ok(())`。尋ねないなら `Err(e)` で
-    /// エラーをそのまま返す（呼び出し元が通常の失敗として処理する）。
+    /// Returns `Ok(())` if it triggered a reopen (the caller does not proceed to the error
+    /// display). If the target archive could not be reached, it returns the received error as it
+    /// is with `Err`, and falls to the error display as before.
+    /// If a key should be asked for, it **posts** the prompt and returns `Ok(())`. If not, it
+    /// returns the error as it is with `Err(e)` (the caller handles it as an ordinary failure).
     ///
-    /// **ここでは開かない**（#1942）。呼び出し元（[`Self::handle_list_dir_complete`]）は
-    /// `&mut WindowState` を握っており、プロンプトのモーダルループはその借用と重なる。
-    /// 開くのは [`Self::open_archive_password`]。
+    /// **It does not open here** (#1942). The caller ([`Self::handle_list_dir_complete`]) holds
+    /// `&mut WindowState`, and the prompt's modal loop would overlap that borrow. What opens it is
+    /// [`Self::open_archive_password`].
     ///
-    /// # 通る鍵か分かる前に預ける
+    /// # Deposit before knowing whether the key works
     ///
-    /// 展開側（`with_archive_password`）は**通った鍵しか預けない**が、こちらは預けてから
-    /// 開き直すしかない——鍵を試す手段が「もう 1 度列挙する」ことそのものだからである。
-    /// 打ち間違いが残らないのは、次の失敗が [`AppError::ArchivePasswordIncorrect`] で戻り、
-    /// **尋ねる直前に預かりを捨てる**ため。捨てないと、間違えた鍵がその書庫に貼り付いて
-    /// 一覧もプレビューも失敗し続ける。
+    /// The extraction side (`with_archive_password`) **deposits only a key that worked**, but here
+    /// there is no choice but to deposit and then reopen — because the only way to try a key is to
+    /// list once more. A typo does not remain because the next failure comes back as
+    /// [`AppError::ArchivePasswordIncorrect`] and **the custody is discarded right before asking**.
+    /// Without discarding it, the wrong key would stick to that archive and both the listing and
+    /// the preview would keep failing.
     ///
-    /// **捨てるのはここではなく [`Self::open_archive_password`]**（#1961）。ここで捨てると、
-    /// 同じ書庫を先に尋ねた別ペインの正しい鍵まで消える——左右の再列挙が前後してずれた回に、
-    /// 遅れて戻った側の失敗が「たった今預けられた鍵」を巻き添えにする。
+    /// **What discards it is [`Self::open_archive_password`], not here** (#1961). If it were
+    /// discarded here, even the correct key of another pane that asked about the same archive first
+    /// would vanish — when the left and right re-listings come out of step, the failure of the side
+    /// that returns late would take "the key that was just deposited" along with it.
     ///
-    /// # ループしない
+    /// # It does not loop
     ///
-    /// 1 回の失敗につきプロンプトは 1 回で、開き直すのは利用者が入力を確定したときだけ。
-    /// 間違え続ければ何度でも訊かれるが、毎回クリックを挟むので自動では回らない。
+    /// One prompt per failure, and the reopen happens only when the user confirms the input. If the
+    /// user keeps getting it wrong they are asked any number of times, but each time involves a
+    /// click, so it does not spin automatically.
     ///
-    /// # 失敗したタブがそのペインのアクティブでなければ何もしない
+    /// # Nothing happens unless the failed tab is the active one of its pane
     ///
-    /// 開き直しに使う [`NavigationController::navigate_to_path`] が動かすのは**そのペインの
-    /// アクティブタブ**で、失敗した `tab_idx` を指定して投げ直す入口は無い（PR#1649 レビュー P2）。
-    /// タブ A で暗号化書庫を開き、列挙中にタブ B へ切り替えると、A の失敗で出したプロンプトの
-    /// 答えで **B が A の行き先へ飛ぶ**。鍵は預かるので、そのタブへ戻って開き直せば効く。
+    /// [`NavigationController::navigate_to_path`], used for the reopen, moves **the active tab of
+    /// that pane**, and there is no entry that resubmits specifying the failed `tab_idx` (PR#1649
+    /// review P2). If an encrypted archive is opened in tab A and the user switches to tab B during
+    /// the listing, the answer to the prompt raised by A's failure makes **B jump to A's
+    /// destination**. The key is deposited, so going back to that tab and reopening will work.
     fn begin_password_prompt(
         state: &mut WindowState,
         window: HWND,
@@ -1280,22 +1398,24 @@ impl DirectoryListingController {
         let VirtualPath::Archive { archive_path, .. } = requested_path else {
             return Err(error);
         };
-        // **鍵は書庫 1 つずつ違う**ので、キーは「根の物理書庫」ではなく開こうとしている書庫の
-        // 同一性（#1972）。根で預けると、内側の書庫の鍵が provider へ届かないうえ、外側の鍵と
-        // 内側の鍵が同じ書庫として畳まれ（#1961 の重複排除）、プロンプトに出る名前も最外殻に
-        // なる。エンコーディング（#1502）が根で正しいのとは用途が違う。
+        // **The key differs from archive to archive**, so the key is not "the root physical
+        // archive" but the identity of the archive being opened (#1972). If deposited at the root,
+        // the key of the inner archive would not reach the provider, and the outer and inner keys
+        // would be merged as the same archive (the deduplication of #1961), and the name shown in
+        // the prompt would also be the outermost archive. The use differs from the encoding
+        // (#1502), which is correct at the root.
         let Some(archive) = crate::application::archive_password::identity_of(archive_path) else {
             return Err(error);
         };
 
-        // **この列挙は、同じ書庫のプロンプトが決着した時点で既に走っていたか**
-        // （PR#1971 レビュー P1）。走っていたなら決着より前の鍵で走り切っているので、同じ問いを
-        // 立て直してはいけない。判定に預かりの値を使わない理由は
-        // [`ArchivePasswordRequest::predates_answer`] に書いたとおり。
+        // **Was this listing already running when the prompt for the same archive was settled?**
+        // (PR#1971 review P1). If it was, it ran to the end with the key from before the settling,
+        // so the same question must not be raised again. The reason the custody value is not used
+        // for the decision is as written in [`ArchivePasswordRequest::predates_answer`].
         let predates_answer = match state.ui.archive_prompt.take_settled(job_id, &archive) {
-            // 中断された直後。**尋ね直さず表示だけ**にする——利用者は既に「要らない」と答えて
-            // おり、知らせるのも中断したその 1 回きりでよい。アクティブでないタブにも見せる
-            // ので、下の「アクティブか」の判定より前に済ませる。
+            // Right after an abort. **Only display, without asking again** — the user has already
+            // answered "not needed", and notifying once, at the abort, is enough. It is also shown
+            // to a tab that is not active, so it is done before the "is it active" check below.
             Some(PromptOutcome::Declined) => {
                 Self::report_listing_failure_with(
                     state,
@@ -1316,18 +1436,22 @@ impl DirectoryListingController {
             return Err(error);
         }
 
-        // 「まだ尋ねていない」と「尋ねた答えが違った」で文言を変える。同じ文言のまま出し直すと、
-        // 入力が届いていないのか間違っていたのかを区別できない。判定は呼び出し元と同じく
-        // [`AppError::root_cause`] 越しに行う（#1802。片方だけ剥がすと文言が入れ替わる）。
+        // The wording changes between "not asked yet" and "the answer that was given was wrong". If
+        // it were shown again with the same wording, one could not tell whether the input did not
+        // arrive or was wrong. The decision is made through [`AppError::root_cause`], as the caller
+        // does (#1802. Stripping on only one side would swap the wording).
         let retry = matches!(error.root_cause(), AppError::ArchivePasswordIncorrect(_));
-        // 通らなかった鍵を捨てるのは配送側（尋ねる直前）で、ここでは捨てない——ここで捨てると、
-        // **同じ書庫を先に尋ねた別ペインの正しい鍵まで消える**。左右の再列挙が前後してずれた回に
-        // 起こり、消えたぶんは尋ね直しになるうえ、まだ開いていなかった側の開き直しも鍵を失う。
+        // Discarding the key that did not work is done on the delivery side (right before asking),
+        // not here — if it were discarded here, **even the correct key of another pane that asked
+        // about the same archive first would vanish**. This happens when the left and right
+        // re-listings come out of step, and the lost key means asking again, and the reopen of the
+        // side that had not yet opened would also lose its key.
 
         let archive_name = archive.display_name();
-        // 投函できなければ尋ねられない。**そのまま戻ってはいけない**——呼び出し元は「尋ねた」
-        // と解して失敗の表示を飛ばすので、一覧が「読み込み中」のまま固まる（#897 が塞いだ形）。
-        // 載せたエラーを返してもらい、尋ねなかったときと同じ経路へ落とす。
+        // If it cannot be posted, it cannot be asked. **It must not just return** — the caller
+        // reads that as "asked" and skips the failure display, so the list would stay stuck on
+        // "Loading…" (the shape #897 closed). Have the carried error returned and fall to the same
+        // route as when nothing was asked.
         let posted = try_post_app_message(
             window,
             AppMessage::ShowModalDialog(ModalDialogKind::ArchivePassword {
@@ -1351,42 +1475,46 @@ impl DirectoryListingController {
         Ok(())
     }
 
-    /// 書庫の鍵を尋ね、入力されたら開き直す（[`ModalDialogKind::ArchivePassword`] の配送先,
-    /// #1942）。
+    /// Asks for an archive's key and reopens once it is entered (the delivery target of
+    /// [`ModalDialogKind::ArchivePassword`], #1942).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——ダイアログサービスを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して、鍵を預けて開き直す。**中断されたら、尋ねなかったときと
-    ///    同じ失敗の見せ方へ落とす**（`error` を連れてきているのはこのため。プレースホルダーを
-    ///    立てずに戻ると「読み込み中」のまま固まる, #897）。
+    /// The borrow has 3 stages (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the dialog service **by value**.
+    /// 2. **During the modal loop** — zero borrow.
+    /// 3. **After closing** — re-fetch, deposit the key and reopen. **If aborted, fall to the same
+    ///    way of showing the failure as when nothing was asked** (this is why `error` is carried
+    ///    along. Returning without raising the placeholder leaves the list stuck on "Loading…",
+    ///    #897).
     ///
     /// [`ModalDialogKind::ArchivePassword`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::ArchivePassword
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub(crate) unsafe fn open_archive_password(window: HWND, request: ArchivePasswordRequest) {
         use crate::presentation::windows::window_state::NavigationController;
 
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        // **同じ書庫を今尋ねている最中なら、その答えを待つ**（#1961）。デュアルペインで左右とも
-        // 同じ暗号化書庫を開くと 2 件が同時に積まれ、1 枚目のモーダルループが 2 件目をその場で
-        // 配送する——ここで待たせないと、同じ書庫の同じ鍵を 2 回入力させることになる。
+        // **If the same archive is being asked about right now, wait for that answer** (#1961). If
+        // both sides of dual pane open the same encrypted archive, 2 requests are stacked at the
+        // same time, and the first modal loop delivers the second on the spot — without making it
+        // wait here, the user would be made to enter the same key for the same archive twice.
         //
-        // **どのタブへ見せるかの判断より先に**待たせる。答えが出るまでにタブは動きうるし、
-        // 動いていたときの見せ方（`settle_waiting`）は答えが出てからでないと決められない。
+        // Make it wait **before deciding which tab to show it to**. The tab can move before the
+        // answer comes out, and how to show it if it did (`settle_waiting`) cannot be decided until
+        // the answer is out.
         let Some(request) = state.ui.archive_prompt.enqueue(request) else {
             return;
         };
 
-        // 投函してから配送されるまでの間にタブが動きうる（#1942 レビュー P2）。**尋ねてよいのは
-        // 失敗した当のタブが今もそのペインのアクティブであるときだけ**——`navigate_to_path` が
-        // 動かすのはペインのアクティブタブなので、切り替わっていれば別のタブを書庫へ飛ばす。
-        // 尋ねられないなら、尋ねなかったときと同じ失敗の見せ方へ落とす。
+        // The tab can move between posting and delivery (#1942 review P2). **Asking is allowed only
+        // if the failed tab itself is still the active one of its pane** — `navigate_to_path` moves
+        // the pane's active tab, so if it has switched, a different tab would be sent to the
+        // archive. If it cannot be asked, fall to the same way of showing the failure as when
+        // nothing was asked.
         match Self::active_tab_by_view_id(state, request.pane_idx, request.view_id) {
             TabLookup::Active(_) => {}
             TabLookup::Inactive(tab_idx) => {
@@ -1400,19 +1528,22 @@ impl DirectoryListingController {
                 );
                 return;
             }
-            // タブごと閉じられた。見せる相手が居ないので黙って畳む（鍵も預からない
-            // ——利用者はまだ 1 文字も入力していない）。
+            // The tab itself was closed. There is nobody to show it to, so quietly drop it (and no
+            // key is deposited — the user has not entered a single character yet).
             TabLookup::Gone => return,
         }
 
-        // **鍵が預けられた時点で既に走っていた列挙の失敗なら、尋ねずに開き直す**（#1961）。
-        // それは同じ書庫を先に尋ねた別ペインが答えたぶんに間に合わなかっただけで、尋ね直すのは
-        // 同じ鍵を 2 回入力させることに他ならない。展開側（`JobArchivePassword::password`）の
-        // 「覚えている鍵があるあいだは尋ねない」と同じ規律を、一覧の側にも通す。
+        // **If this is the failure of a listing that was already running when the key was
+        // deposited, reopen without asking** (#1961). It merely did not arrive in time for the
+        // answer of another pane that asked about the same archive first, and asking again would be
+        // nothing but making the user enter the same key twice. The same discipline as the
+        // extraction side's (`JobArchivePassword::password`) "do not ask while there is a key being
+        // remembered" is applied to the listing side too.
         //
-        // 判定に**預かりの値を使わない**理由は [`ArchivePasswordRequest::predates_answer`] に
-        // 書いたとおり（PR#1971 レビュー P1）。印は 1 度使うと消えるので、開き直した先がまた
-        // 失敗すれば——そちらは新しい鍵で走ったジョブなので——今度は尋ねる側へ落ちる。
+        // The reason the **custody value is not used** for the decision is as written in
+        // [`ArchivePasswordRequest::predates_answer`] (PR#1971 review P1). The mark disappears once
+        // used, so if the reopened one fails again — that is a job that ran with the new key — it
+        // falls to the asking side this time.
         if request.predates_answer
             && state
                 .services
@@ -1445,20 +1576,23 @@ impl DirectoryListingController {
             error,
             ..
         } = request;
-        // **通らなかった鍵は捨ててから尋ねる**（#1397 の規律。捨てる場所を投函時からここへ移した
-        // のは #1961）。捨てないと、間違えた鍵がその書庫に貼り付いて一覧もプレビューも失敗し
-        // 続ける。ここへ来た `retry` の要求は**預けられた後に走った列挙**の失敗なので（前から
-        // 走っていたぶんは上で開き直している）、今の預かりがその通らなかった鍵そのものである。
+        // **Discard the key that did not work, then ask** (the discipline of #1397; it was #1961
+        // that moved the place of discarding from posting time to here). Without discarding it, the
+        // wrong key would stick to that archive and both the listing and the preview would keep
+        // failing. A `retry` request that reaches here is the failure of a **listing that ran after
+        // the deposit** (the ones that had been running from before are reopened above), so the
+        // current custody is exactly that key that did not work.
         if retry {
             state.services.archive_password.set(&archive, None);
         }
-        // ここから先は**開く**。控えるのは開く直前で、上の早期 return には印を残さない
-        // （残すと、尋ねていないプロンプトを後続が待ち続ける）。
+        // From here on it **opens**. The note is made right before opening, and no mark is left at
+        // the early returns above (if one were left, followers would keep waiting for a prompt that
+        // was never asked).
         state.ui.archive_prompt.begin(&archive);
         let dialog_service = state.services.dialog_service.clone();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
-        // h_font に null を渡すとダイアログ側が既定フォント（Body 14px）を作る。
+        // --- 2. During the modal loop: zero borrow of `WindowState` ---
+        // Passing null for h_font makes the dialog side create the default font (Body 14px).
         let prompt = if retry {
             crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
         } else {
@@ -1471,14 +1605,15 @@ impl DirectoryListingController {
             windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
         );
 
-        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        // --- 3. After closing: re-fetch, then carry on ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
-        // 開いている間に届いた同じ書庫の後続を引き取る（#1961）。**取り出しはここ 1 か所**で、
-        // 以下のどの結末でも同じ答えを配る。
+        // Take over the followers for the same archive that arrived while it was open (#1961).
+        // **This is the only place that takes them out**, and whichever outcome follows below, the
+        // same answer is handed out.
         let waiting = state.ui.archive_prompt.finish(&archive);
-        // モーダルループも `AppMessage` を配送するので、ここでも引き直す。
+        // The modal loop also delivers `AppMessage`s, so look it up again here too.
         let lookup = Self::active_tab_by_view_id(state, pane_idx, view_id);
         let Some(password) = password else {
             if let TabLookup::Active(tab_idx) | TabLookup::Inactive(tab_idx) = lookup {
@@ -1494,20 +1629,24 @@ impl DirectoryListingController {
             for follower in waiting {
                 Self::settle_waiting(state, window, follower, false);
             }
-            // **中断も決着である**（PR#1971 レビュー P1）。まだ走っている同じ書庫の列挙へ
-            // 引き継がせないと、遅れて届いた失敗が同じ問いをもう一度立て、知らせも 2 回になる。
+            // **An abort is also a settling** (PR#1971 review P1). If it is not handed on to the
+            // listings of the same archive that are still running, a failure that arrives late
+            // raises the same question again, and the notification happens twice.
             Self::mark_settled_for(state, &archive, PromptOutcome::Declined);
             return;
         };
-        // **鍵は預ける。** 開き直せなくても、そのタブへ戻ったときや他の入口（プレビュー・
-        // 内容検索）でそのまま効く（`begin_password_prompt` の「通る鍵か分かる前に預ける」）。
+        // **The key is deposited.** Even if the reopen is not possible, it works as it is when the
+        // user returns to that tab or through other entry points (preview, content search) (see
+        // "Deposit before knowing whether the key works" in `begin_password_prompt`).
         state
             .services
             .archive_password
             .set(&archive, Some(password));
-        // **預けた瞬間に走っていた列挙を控える**（PR#1971 レビュー P1）。それらは預けられる前の
-        // 鍵で走り切っているので、遅れて失敗が届いても尋ね直さない。控えるのは開き直しを投入
-        // する**前**——投入し直したジョブは新しい鍵で走るので、失敗したなら本当に尋ねるしかない。
+        // **Note the listings that were running at the moment of the deposit** (PR#1971 review P1).
+        // They ran to the end with the key from before the deposit, so even if a failure arrives
+        // late, no one asks again. The note is made **before** the reopen is submitted — a job
+        // submitted again runs with the new key, so if it fails there is nothing to do but really
+        // ask.
         Self::mark_settled_for(state, &archive, PromptOutcome::Answered);
         if matches!(lookup, TabLookup::Active(_)) {
             NavigationController::navigate_to_path_as_fallback(
@@ -1523,13 +1662,14 @@ impl DirectoryListingController {
         }
     }
 
-    /// 明示コマンド（#2177）が `archive` の鍵を尋ね始める印を付ける。
+    /// Marks that an explicit command (#2177) has begun asking for the key of `archive`.
     ///
-    /// 列挙の失敗から来るプロンプト（[`Self::open_archive_password`]）と**同じ台帳**
-    /// （`ArchivePromptState`）に載せるのは、開いている間に同じ書庫の列挙が失敗して届いても
-    /// 2 枚目を開かず後続として積ませるため（#1961 と同じ形）。閉じるのは
-    /// [`Self::settle_explicit_prompt`] で、**必ず対で呼ぶ**——開いたままにすると、その書庫の
-    /// 失敗が永久に後続へ積まれて誰にも配られない。
+    /// It goes into the **same ledger** (`ArchivePromptState`) as the prompt that comes from a
+    /// listing failure ([`Self::open_archive_password`]) so that, even if a listing of the same
+    /// archive fails and arrives while it is open, a second prompt is not opened and is queued as a
+    /// follower instead (the same shape as #1961). It is closed by
+    /// [`Self::settle_explicit_prompt`], and **the two must always be called as a pair** — if left
+    /// open, failures of that archive would be queued as followers forever and never handed out.
     pub(crate) fn begin_explicit_prompt(
         state: &mut WindowState,
         archive: &crate::domain::archive_identity::ArchiveIdentity,
@@ -1537,16 +1677,20 @@ impl DirectoryListingController {
         state.ui.archive_prompt.begin(archive);
     }
 
-    /// 明示コマンド（#2177）の鍵の入力が決着した——列挙の失敗から来るプロンプトと**同じ
-    /// 後始末**をする。
+    /// The key input of an explicit command (#2177) has settled — does **the same cleanup** as the
+    /// prompt that comes from a listing failure.
     ///
-    /// 1. 台帳を閉じて、開いている間に届いた同じ書庫の後続を引き取る。
-    /// 2. **決着した瞬間に走っていた列挙**へ結末を引き継がせる（[`Self::mark_settled_for`]）。
-    ///    鍵が入ったなら、その列挙は預けられる前の鍵で走り切っているだけなので、失敗が届いても
-    ///    尋ね直さず今の預かりで開き直す。中断なら尋ね直さず表示だけにする。
-    /// 3. 後続を答えのとおりに捌く（[`Self::settle_waiting`]）。
+    /// 1. Close the ledger and take over the followers for the same archive that arrived while it
+    ///    was open.
+    /// 2. Hand the outcome on to **the listings that were running at the moment of settling**
+    ///    ([`Self::mark_settled_for`]). If a key was entered, those listings merely ran to the end
+    ///    with the key from before the deposit, so even if a failure arrives they reopen with the
+    ///    current custody without asking again. If it was aborted, they only display, without
+    ///    asking again.
+    /// 3. Handle the followers according to the answer ([`Self::settle_waiting`]).
     ///
-    /// 呼ぶ順は**鍵を預けた後**（`answered` のとき）。先に呼ぶと、後続の開き直しが鍵なしで走る。
+    /// The order of the calls is **after the key is deposited** (when `answered`). If called
+    /// earlier, the followers' reopen would run without a key.
     pub(crate) fn settle_explicit_prompt(
         state: &mut WindowState,
         window: HWND,
@@ -1565,12 +1709,13 @@ impl DirectoryListingController {
         }
     }
 
-    /// `archive` のプロンプトの決着を、**今まだ走っている列挙**へ引き継がせる
-    /// （PR#1971 レビュー P1）。
+    /// Hands the settling of the prompt for `archive` on to **the listings that are still running
+    /// now** (PR#1971 review P1).
     ///
-    /// 呼ぶのは決着した 2 か所（鍵が入力された／中断された）だけ。**どちらも呼ぶ**——中断側で
-    /// 呼び忘れると、遅れて届いた失敗が同じ問いをもう一度立てる。明示コマンド（#2177）の決着は
-    /// [`Self::settle_explicit_prompt`] 経由でここへ来る。
+    /// It is called from only the 2 places where it settles (a key was entered / aborted). **Call
+    /// it in both** — if the call is forgotten on the abort side, a failure that arrives late
+    /// raises the same question again. The settling of an explicit command (#2177) comes here via
+    /// [`Self::settle_explicit_prompt`].
     fn mark_settled_for(
         state: &mut WindowState,
         archive: &crate::domain::archive_identity::ArchiveIdentity,
@@ -1590,16 +1735,18 @@ impl DirectoryListingController {
             .mark_settled(archive, &in_flight, outcome);
     }
 
-    /// 答えの出たプロンプトを待っていた後続 1 件を捌く（#1961）。
+    /// Handles one follower that was waiting for the prompt whose answer has come out (#1961).
     ///
-    /// 見せ方は尋ねた 1 件と揃える——鍵が入ったなら開き直し、中断されたなら
-    /// [`Self::report_listing_failure`] と同じ失敗の表示へ落とす。タブの引き直しも同じで、
-    /// アクティブでなければ開き直さない（`navigate_to_path` が動かすのはアクティブタブ）。
+    /// The way of showing is matched to the one that asked — reopen if a key was entered, and if
+    /// aborted fall to the same failure display as [`Self::report_listing_failure`]. The lookup of
+    /// the tab is the same too, and if it is not active it is not reopened (`navigate_to_path`
+    /// moves the active tab).
     ///
-    /// # 知らせるのは尋ねた 1 件だけ
+    /// # Only the one that asked notifies
     ///
-    /// 後続は**一覧のプレースホルダーだけ**を立てる。同じ書庫の同じ失敗なのでメッセージ
-    /// ボックスがペインの数だけ出る意味は無く、実測でも 2 枚出ていた（#1961）。
+    /// A follower raises **only the list's placeholder**. It is the same failure of the same
+    /// archive, so there is no point in showing as many message boxes as there are panes, and 2
+    /// were measured to appear (#1961).
     fn settle_waiting(
         state: &mut WindowState,
         window: HWND,
@@ -1630,7 +1777,7 @@ impl DirectoryListingController {
                 tab_idx
             }
             TabLookup::Inactive(tab_idx) => tab_idx,
-            // タブごと閉じられた。見せる相手が居ない。
+            // The tab itself was closed. There is nobody to show it to.
             TabLookup::Gone => return,
         };
         Self::report_listing_failure_with(
@@ -1644,10 +1791,11 @@ impl DirectoryListingController {
         );
     }
 
-    /// `view_id` のタブを引き直す（#1942 レビュー P2）。
+    /// Looks up the tab of `view_id` again (#1942 review P2).
     ///
-    /// モーダルを跨いだ後の添字は信用できない——タブが閉じられていれば**別のタブを指すか
-    /// 範囲外**になる。ID で引き直したうえで、そのペインのアクティブかどうかまで返す。
+    /// An index after crossing a modal cannot be trusted — if the tab was closed it **points to a
+    /// different tab or is out of range**. After looking it up again by ID, it also returns whether
+    /// it is the active one of that pane.
     fn active_tab_by_view_id(
         state: &WindowState,
         pane_idx: usize,
@@ -1666,11 +1814,11 @@ impl DirectoryListingController {
         }
     }
 
-    /// 列挙の失敗を画面へ出す（#552 / #897 / #1310）。
+    /// Shows a listing failure on screen (#552 / #897 / #1310).
     ///
-    /// [`Self::handle_list_dir_complete`] の失敗分岐そのもの。書庫の鍵を尋ねて中断されたときも
-    /// ここへ落とす（[`Self::open_archive_password`]）ので、**尋ねた場合と尋ねなかった場合で
-    /// 見え方が変わらない**。
+    /// This is the failure branch of [`Self::handle_list_dir_complete`] itself. When asking for an
+    /// archive's key was aborted it also falls here ([`Self::open_archive_password`]), so **it
+    /// looks the same whether it was asked or not**.
     fn report_listing_failure(
         state: &mut WindowState,
         window: HWND,
@@ -1690,8 +1838,8 @@ impl DirectoryListingController {
         );
     }
 
-    /// [`Self::report_listing_failure`] の本体。知らせるかどうかだけを呼び出し元に選ばせる
-    /// （#1961。同じ失敗を複数のペインが抱えているとき、知らせるのは 1 件だけにする）。
+    /// The body of [`Self::report_listing_failure`]. Lets the caller choose only whether to notify
+    /// (#1961. When several panes hold the same failure, only one notifies).
     fn report_listing_failure_with(
         state: &mut WindowState,
         window: HWND,
@@ -1701,13 +1849,15 @@ impl DirectoryListingController {
         e: AppError,
         notice: FailureNotice,
     ) {
-        // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
-        // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
-        // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
-        // どおりエラー表示する。
-        // ただし到達不能の失敗では呼ばない（#1376）。これは UI スレッドで表示中パスに
-        // `GetFileAttributesW` を掛けるので、プローブで速く失敗させても SMB の否定キャッシュは
-        // 冷えたままで、ここで初回約 21 秒 UI が止まる。到達不能は「消えた」の根拠にもならない。
+        // If the listing failure comes from "the displayed local folder itself having vanished",
+        // fall back to the nearest ancestor without showing an error dialog (#552). For example the
+        // case of trying to move to an already deleted parent with BackSpace. Otherwise (the
+        // display source is alive and the cause is permissions, the network, etc.) show the error
+        // as before.
+        // However, it is not called for an unreachable failure (#1376). It applies
+        // `GetFileAttributesW` to the displayed path on the UI thread, so even if the probe fails
+        // fast the SMB negative cache stays cold, and the UI stops here for about 21 seconds the
+        // first time. Unreachable is not grounds for "vanished" either.
         let displayed_is_network = state
             .ui
             .pane_manager
@@ -1725,17 +1875,19 @@ impl DirectoryListingController {
         {
             return;
         }
-        // #897: 「読み込み中」のまま固まらないよう、失敗の事実と要因をビューへ渡す。
-        // ただし出すのは**失敗した列挙がそのタブの表示中パスのものだったとき**だけ
-        // （新規タブで開いた直後・表示中フォルダーの再列挙が失敗した場合）。別の場所へ
-        // 移ろうとして失敗したケースでは navigator をコミットしないので表示中の一覧は
-        // 健在で、そこへエラーを重ねると「見えているフォルダーが壊れた」と誤解させる。
-        // 実害のある取り違えなので、パス一致を条件にする。同定は config 層と同じ
-        // canonical URL で行う（`VirtualPath` の直接比較はドライブ相対表記などで
-        // 取りこぼす, #958）。
-        // ここは失敗分岐の合流点で、**モーダルを跨いだ後にも呼ばれる**（#1942 の鍵のプロンプト）。
-        // 呼び出し元は `view_id` で引き直した添字を渡すが、範囲外を添字して落ちる形は残さない
-        // ——見せる相手が居ないなら畳む。
+        // #897: So as not to stay stuck on "Loading…", pass the fact of the failure and its cause to
+        // the view. But show it only **when the failed listing was for the path displayed by that
+        // tab** (right after opening in a new tab, or when a re-listing of the displayed folder
+        // fails). When it failed while trying to move to a different place, the navigator is not
+        // committed and the displayed list is alive, and layering an error on it would mislead the
+        // user into thinking "the folder I can see is broken". It is a mix-up that does real harm,
+        // so a path match is made the condition. Identification is done with the canonical URL, the
+        // same as the config layer (a direct comparison of `VirtualPath` misses on things like
+        // drive-relative notation, #958).
+        // This is the merge point of the failure branch, and **it is also called after crossing a
+        // modal** (the key prompt of #1942). The caller passes the index looked up again by
+        // `view_id`, but no shape that crashes by indexing out of range is left — if there is
+        // nobody to show it to, drop it.
         if state
             .ui
             .pane_manager
@@ -1752,41 +1904,46 @@ impl DirectoryListingController {
             .to_canonical_url()
             == requested_path.to_canonical_url();
 
-        // 監視を持たない FS（クラウド・接続型）で、表示中フォルダー自身の列挙が
-        // 「確かに無い」で失敗したとき (#1310)。上のローカル経路と同じく祖先へ移るが、
-        // 祖先探索がサービスへの往復になるため判定ごと背景へ出す（その場で畳める
-        // `handle_self_deletion` には乗らない）。通信断・認証切れは `Unknown` に倒れて
-        // ここへ来ないので、従来どおりエラーになる。
+        // For an FS with no watching (cloud, connection), when the listing of the displayed folder
+        // itself failed with "definitely missing" (#1310). It moves to an ancestor like the local
+        // route above, but the ancestor search is a round trip to the service, so the whole
+        // decision is sent to the background (it does not ride on `handle_self_deletion`, which can
+        // settle on the spot). A network outage or expired authentication falls to `Unknown` and
+        // does not come here, so it becomes an error as before.
         //
-        // **エラー通知を伏せるのは確認を起こせたときだけ。** 起こせなかった（既に確認中・
-        // ルート表示など）のに黙ると、失敗が何処にも出ないまま「読み込み中」で固まる。
+        // **The error notification is suppressed only when the check could be started.** If it
+        // could not be started (already checking, root view, etc.) and we stay silent, the failure
+        // appears nowhere and the list stays stuck on "Loading…".
         let probing_self_deletion = displays_failed_path
             && crate::presentation::utils::presence_from_app_error(&e).is_missing()
             && DirWatcherController::begin_existence_probe(state, window, pane_idx);
 
         let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
         let placeholder = if displays_failed_path {
-            // 解決済みの文字列ではなくキーと引数を渡す（#1652）。プレースホルダーは
-            // 再描画のたびに読まれるので、ここで解決すると言語切り替えに追随しない。
+            // Pass the key and arguments, not a resolved string (#1652). The placeholder is read on
+            // every repaint, so resolving it here would not follow a language switch.
             ViewPlaceholder::Error {
                 key: e.message_key(),
                 args: e.message_args(),
             }
         } else {
-            // 移動失敗。表示は元のフォルダーのままなので、その確定状態へ戻す。
+            // The move failed. The display stays on the original folder, so return to its settled
+            // state.
             placeholder_for_displayed(tab)
         };
         if let Some(lv) = &tab.list_view {
             lv.set_placeholder(placeholder);
         }
-        // 自己削除の確認中でも**プレースホルダーは立てたまま**にする（伏せるのは通知だけ）。
-        // 「読み込み中」に差し替えると、確認が健在・判定不能に転んだとき——例えば列挙は
-        // 404 でも直後の `get_item` が通ってしまった場合——回転し続けて終わる。祖先へ移れば
-        // その列挙が畳むので、出るのは一瞬。
+        // Even while a self-deletion check is in progress, **leave the placeholder raised** (only
+        // the notification is suppressed). If it were swapped for "Loading…", then when the check
+        // turned out alive or undecidable — for example when the listing got 404 but the `get_item`
+        // right after succeeded — it would end up spinning forever. If it moves to an ancestor,
+        // that listing dismisses it, so it appears only for a moment.
         if probing_self_deletion {
             return;
         }
-        // 同じ失敗を先に知らせた相手が居るなら、ここは表示だけで終える（#1961）。
+        // If another party already notified about the same failure, finish with only the display
+        // here (#1961).
         if matches!(notice, FailureNotice::PlaceholderOnly) {
             return;
         }
@@ -1794,11 +1951,12 @@ impl DirectoryListingController {
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, &e);
     }
 
-    /// `AppMessage::ListDirComplete` を受けて、対象タブに列挙結果を反映する。
+    /// Receives `AppMessage::ListDirComplete` and reflects the listing result in the target tab.
     ///
-    /// `Tab.in_flight_listing == Some(job_id)` のタブを全ペイン/タブから特定し、
-    /// 一致が無ければ古い結果として破棄する (タブ削除済み・別ジョブで上書き・キャンセル後通知)。
-    /// 成功時のみ Navigator の状態をコミットし、active tab なら ListView を再描画する。
+    /// Identifies the tab with `Tab.in_flight_listing == Some(job_id)` among all panes/tabs, and if
+    /// there is no match discards it as a stale result (tab already deleted, overwritten by another
+    /// job, notification after cancellation). Only on success is the Navigator's state committed,
+    /// and if it is the active tab the ListView is redrawn.
     pub fn handle_list_dir_complete(
         state: &mut WindowState,
         window: HWND,
@@ -1811,7 +1969,7 @@ impl DirectoryListingController {
             ..
         } = completion;
 
-        // 全 pane/tab を走査し、in_flight_listing == Some(job_id) のタブを特定する。
+        // Scan all panes/tabs and identify the tab with in_flight_listing == Some(job_id).
         let target = state
             .ui
             .pane_manager
@@ -1828,50 +1986,58 @@ impl DirectoryListingController {
             return;
         };
 
-        // ストリーミング初回バッチで navigator を既に確定済みか (#557)。`streaming_listing`
-        // はアクティブ可視タブで初回バッチを描画したときのみ立つため、これが立っていれば
-        // `begin_navigation` も実行済み。クリア前に捕捉する。
+        // Whether the navigator was already committed by the first streaming batch (#557).
+        // `streaming_listing` is raised only when the first batch was drawn in the active visible
+        // tab, so if it is raised `begin_navigation` has also been executed. Capture it before
+        // clearing.
         let early_committed =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing == Some(job_id);
 
-        // in_flight をクリアしてから結果処理へ進む。逐次表示の追跡もここで終える
-        // （成功時は apply_items_to_pane が全件で最終モデルを作り直す, #533）。
+        // Clear in_flight, then proceed to result processing. The tracking of progressive display
+        // also ends here (on success apply_items_to_pane rebuilds the final model with all items,
+        // #533).
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing = None;
-        // タブのスピナー（#679）を止める。成否・キャンセルに関わらず列挙はここで終わる。
+        // Stop the tab's spinner (#679). The listing ends here regardless of success, failure or
+        // cancellation.
         state.ui.pane_manager.panes[pane_idx].sync_tab_loading();
 
-        // #1049: 選択復帰ヒントはこのジョブに紐づいたものだけが有効。別ジョブのもの（refresh を
-        // 投入した直後に別フォルダーへ遷移した等）はここで捨て、`apply_items_to_pane` が
-        // 遷移先で誤って復帰させないようにする。
+        // #1049: Only the selection restore hint tied to this job is valid. One from another job
+        // (e.g. a transition to a different folder right after a refresh was submitted) is dropped
+        // here so that `apply_items_to_pane` does not wrongly restore it at the destination.
         {
             let tab = &mut state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if !matches!(&tab.pending_selection, Some(p) if p.job == job_id) {
                 tab.pending_selection = None;
             }
-            // 越境の着地点（#1408）も同じ規則で捨てる。投げたナビゲーションが失敗すると
-            // `apply_items_to_pane` へ到達しないまま着地点だけが残り、**そのタブの次の列挙**が
-            // それを食ってカーソルが端のファイルへ飛ぶ。横取り（旧フォルダーの監視由来の
-            // 再列挙が先に確定する）も同じ照合で防げる。
+            // The cross-boundary landing point (#1408) is dropped by the same rule. If the
+            // navigation that was thrown fails, it never reaches `apply_items_to_pane` and only the
+            // landing point remains, and **the next listing of that tab** eats it and the cursor
+            // jumps to the file at the end. Hijacking (the re-listing derived from watching the old
+            // folder settles first) can be prevented by the same check too.
             if !matches!(&tab.pending_advance_landing, Some(p) if p.job == job_id) {
                 tab.pending_advance_landing = None;
             }
-            // ドライブ記憶（#1350）の退避印も同じ規則で捨てる。別ジョブの完了（このタブへ
-            // 先に別の遷移が投入された等）が紐づいたジョブでなければ陳腐化として捨てる。
+            // The fallback mark of the drive memory (#1350) is dropped by the same rule. If the
+            // completion of another job (e.g. another transition was submitted to this tab earlier)
+            // is not the tied job, it is dropped as stale.
             if !matches!(&tab.pending_drive_fallback, Some(p) if p.job == job_id) {
                 tab.pending_drive_fallback = None;
             }
         }
 
-        // 列挙が**成功しなかった**（失敗・取消・鍵の問い合わせ）なら、越境の着地点（#1408）は
-        // ここで消費して落とす。成功時は `apply_items_to_pane` が食うが、失敗時は誰も食わず
-        // 残る——残ると `SlideshowController::advance_in_progress` がこの印を見続け、走行中の
-        // 表示のまま全 tick を永久に捨てる（PR#2077 レビュー P2）。スライドショーの越境なら
-        // 走行そのものも止める（エラーは下の `report_listing_failure` が出すので無言。次の tick
-        // に任せると同じ隣へ同じ失敗を繰り返す）。この時点で残っている着地点は上の照合を通った
-        // ＝このジョブのものだけ。
-        // 止めるのは**その着地を投げた走行**だけ（`stop_run`）。利用者が止めて始め直した後に
-        // 前の走行の列挙が失敗して届くことがあり、走行を照合せずに止めると今の走行が巻き添えになる。
+        // If the listing **did not succeed** (failure, cancellation, key inquiry), the
+        // cross-boundary landing point (#1408) is consumed and dropped here. On success
+        // `apply_items_to_pane` eats it, but on failure nobody eats it and it remains — if it
+        // remains, `SlideshowController::advance_in_progress` keeps seeing this mark and, with the
+        // display still showing as running, discards every tick forever (PR#2077 review P2). For a
+        // slideshow's boundary crossing, the run itself is also stopped (silent, since the error is
+        // shown by `report_listing_failure` below. Leaving it to the next tick would repeat the
+        // same failure on the same neighbor). A landing point that remains at this point passed the
+        // check above = it is only this job's. What is stopped is **only the run that threw that
+        // landing** (`stop_run`). After the user stops and restarts, the failed listing of the
+        // previous run can arrive, and stopping without checking the run would take the current run
+        // along with it.
         if result.is_err()
             && let Some(landing) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .pending_advance_landing
@@ -1884,25 +2050,29 @@ impl DirectoryListingController {
         let prepared = match result {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => {
-                // ドライブ記憶（#1350）の退避印は、取消では使わずただ捨てる（次のジョブへ
-                // 引き継がない。上の照合ブロックは別ジョブしか落とさないため、このジョブの
-                // ぶんはここで明示的に落とす）。
+                // The fallback mark of the drive memory (#1350) is not used on cancellation but
+                // simply dropped (not handed on to the next job. The check block above drops only
+                // other jobs' marks, so this job's own is dropped explicitly here).
                 state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_drive_fallback = None;
                 return;
             }
             Err(e) => {
-                // ドライブ記憶（#1350）: 記憶先が**確かに無い**（`PathNotFound`）なら、記憶を
-                // 消してルートへ退避する。パスワードプロンプト（#1397）より前に判定する。
+                // Drive memory (#1350): if the remembered destination is **definitely missing**
+                // (`PathNotFound`), delete the memory and fall back to the root. Decide this before
+                // the password prompt (#1397).
                 //
-                // 退避するのは「確かに無い」ときだけ。切断された NAS・一時的な権限エラー等で
-                // 退避すると、ルートの列挙でもう一度タイムアウトを待たせたうえ（最悪 47 秒×2）、
-                // 一時的な断で記憶まで失う。それらは印を捨てて下の通常のエラー通知へ進み、
-                // 記憶は残す。
+                // Fall back only when it is "definitely missing". If it fell back on a disconnected
+                // NAS, a transient permission error, etc., the root's listing would make the user
+                // wait for a timeout once more (at worst 47 seconds x 2), and a transient outage
+                // would even lose the memory. For those, drop the mark and proceed to the ordinary
+                // error notification below, keeping the memory.
                 //
-                // ただし `PermissionDenied` は**記憶だけ消す**（退避はせず通常のエラー通知）。
-                // ACL の変更で恒久的に入れなくなった記憶先を残すと、ドライブバー・巡回・カード
-                // からの入場が毎回そこで失敗し、別ドライブからは抜け出す手段が無い。消しても
-                // 失うのは「次の入場がルートになる」だけで、入れない場所を覚え続けるより軽い。
+                // However, for `PermissionDenied` **only the memory is deleted** (no fallback, the
+                // ordinary error notification). If a remembered destination that has become
+                // permanently inaccessible through an ACL change were kept, entering from the drive
+                // bar, cycling or a card would fail there every time, with no way out except from
+                // another drive. What is lost by deleting it is only "the next entry becomes the
+                // root", which is lighter than keeping a memory of a place that cannot be entered.
                 if let Some(fallback) = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                     .pending_drive_fallback
                     .take()
@@ -1911,9 +2081,11 @@ impl DirectoryListingController {
                     let missing =
                         crate::presentation::utils::presence_from_app_error(&e).is_missing();
                     let denied = matches!(e.root_cause(), AppError::PermissionDenied(_));
-                    // 消すのは記録が**まだこの入場で使った値のとき**だけ。列挙の最中に別のタブが
-                    // 同じドライブの別の場所へ移って記録を更新していれば、それは新しい有効な
-                    // 記録なので残す（比較と消去は `forget_drive_dir_if` のロック内で行う）。
+                    // Delete only if the record is **still the value used for this entry**. If,
+                    // during the listing, another tab moved to a different place on the same drive
+                    // and updated the record, that is a new valid record and is kept (the
+                    // comparison and the deletion are done inside the lock of
+                    // `forget_drive_dir_if`).
                     if missing || denied {
                         state
                             .services
@@ -1922,13 +2094,15 @@ impl DirectoryListingController {
                     }
                     let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
                     let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index();
-                    // `navigate_to_path_as_fallback` はアクティブタブにしか効かない
-                    // （`prepare_set_path` を呼ぶのは `pane.active_tab_mut()`）。隠れたタブでの
-                    // 失敗はここへ倒せないので、下の通常のエラー通知へ進む。
+                    // `navigate_to_path_as_fallback` works only on the active tab (it is
+                    // `pane.active_tab_mut()` that calls `prepare_set_path`). A failure in a hidden
+                    // tab cannot be sent down this path, so it proceeds to the ordinary error
+                    // notification below.
                     //
-                    // ロック中（#1395）も退避しない。列挙中にロックされたタブはまだ元の場所に
-                    // 居る（記憶先はコミット前）ので、ロックを越えて動かす理由が無い——
-                    // `navigate_to_path_as_fallback` はロックを見ない。
+                    // It does not fall back while locked (#1395) either. A tab that was locked
+                    // during the listing is still at its original place (the remembered destination
+                    // is before the commit), so there is no reason to move it past the lock —
+                    // `navigate_to_path_as_fallback` does not look at the lock.
                     if missing && tab_idx == active_tab_idx && !tab.attrs.locked {
                         use crate::presentation::windows::window_state::NavigationController;
                         NavigationController::navigate_to_path_as_fallback(
@@ -1941,21 +2115,23 @@ impl DirectoryListingController {
                         return;
                     }
                 }
-                // 暗号化書庫を鍵なし（または違う鍵）で開こうとした（#1397）。**ここは利用者が
-                // 開こうとした結果が届く唯一の合流点**なので、プロンプトを出して開き直す。
-                // provider 側で尋ねないのはこの経路があるからで、あちらで尋ねるとプレビューや
-                // 内容検索の走査からもモーダルが飛び出す。
+                // An attempt was made to open an encrypted archive without a key (or with a wrong
+                // key) (#1397). **This is the only merge point where the result of what the user
+                // tried to open arrives**, so raise the prompt and reopen. The reason the provider
+                // side does not ask is this route; if it asked there, a modal would pop out even
+                // from the scan of the preview or content search.
                 //
-                // 判定は [`AppError::root_cause`] 越しに行う（#1802）。前回終了時に開いていた
-                // 書庫内のタブは、FS を解決できないまま復元されうる——ネストした内側書庫は外側の
-                // 鍵が要るので `resolve` の時点で `ArchivePasswordRequired` になり、それが埋め草
-                // （`UnresolvedFileSystem`）に包まれて届く。包んだまま照合すると**鍵を尋ねずに
-                // エラーで終わる**。
+                // The decision is made through [`AppError::root_cause`] (#1802). A tab inside an
+                // archive that was open at the previous exit can be restored without its FS being
+                // resolved — a nested inner archive needs the outer key, so at the time of
+                // `resolve` it becomes `ArchivePasswordRequired`, and that arrives wrapped in a
+                // stand-in (`UnresolvedFileSystem`). If checked while still wrapped, **it ends with
+                // an error without asking for the key**.
                 //
-                // プロンプトは**投函**する（#1942）。ここは `&mut WindowState` を握った文脈で、
-                // モーダルループを回すとその借用と再入が重なる。中断された場合に見えるものが
-                // 変わらないよう、`e` は投函へ載せて配送先から下の
-                // [`Self::report_listing_failure`] へ戻す。
+                // The prompt is **posted** (#1942). This is a context holding `&mut WindowState`,
+                // and running a modal loop would make re-entry overlap that borrow. So that what is
+                // seen does not change if it is aborted, `e` is put on the post and returned from
+                // the delivery target to [`Self::report_listing_failure`] below.
                 let e = if matches!(
                     e.root_cause(),
                     AppError::ArchivePasswordRequired(_) | AppError::ArchivePasswordIncorrect(_)
@@ -1975,14 +2151,17 @@ impl DirectoryListingController {
                 } else {
                     e
                 };
-                // 継続的パス同期（#1432）の追従が「反対側に対応するフォルダーが無い」で失敗した
-                // なら、エラーとしては知らせない（元の側の移動のたびに出る）。表示は元の場所へ
-                // 戻し、同期は保ったまま、追従しなかったことだけをトーストで伝える。権限・通信断
-                // など「無い」以外の失敗は、利用者が直す必要があるので従来どおり知らせる。
+                // If the following of continuous path sync (#1432) failed with "there is no
+                // corresponding folder on the opposite side", it is not reported as an error (it
+                // would appear on every move of the source side). The display is returned to the
+                // original place and, with the sync kept, only the fact that it did not follow is
+                // conveyed by a toast. Failures other than "missing", such as permissions or a
+                // network outage, need the user to fix them, so they are reported as before.
                 //
-                // ペイン間コマンド（同期・交換・もう一方で開く）の遷移が失敗したなら、辿り着かな
-                // かった場所を基準にしないよう、両ペインの実際の場所で基準点を取り直す（知らせ方は
-                // 通常の失敗のまま）。
+                // If the transition of an inter-pane command (sync, swap, open in the other)
+                // failed, the reference point is taken again from the actual locations of both
+                // panes so that the place that was not reached is not used as the reference (the
+                // way of reporting stays that of an ordinary failure).
                 use crate::presentation::windows::window_state::tab::NavSyncJobOrigin;
                 let mark = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                     .nav_sync_job
@@ -2018,71 +2197,82 @@ impl DirectoryListingController {
             }
         };
 
-        // 状態コミット (current_fs / current_path / history) と成功時後処理。
+        // State commit (current_fs / current_path / history) and post-success processing.
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
-        // 背景タブの初回列挙の印（`Tab::deferred_settle`, #2054）は**列挙が成功したここ**で落とす。
-        // 要求を組めた時点（`refresh_listing_request`）で落とすと、`list_directory` 自体の失敗
-        // （NAS 障害・権限エラー）で上の `Err` 腕へ抜けた後の再列挙が `Replace` になり、
-        // `Push | Settle` に限った履歴登録を永久に通らない（PR#2058 レビュー P2）。種別は問わない
-        // ——このタブが一度でも列挙を確定したなら「まだ一度も列挙していない」ではない。
-        // 落とす前に控えておく: 遅延初回（タブ復元・タブセット・背景タブを初めて表示した）の
-        // 完了はドライブ記憶（#1350）に数えない（下の記録を参照）。
+        // The mark of a background tab's first listing (`Tab::deferred_settle`, #2054) is dropped
+        // **here, where the listing succeeded**. If it were dropped at the time the request could
+        // be built (`refresh_listing_request`), then after `list_directory` itself fails (NAS
+        // outage, permission error) and exits to the `Err` arm above, the re-listing would be
+        // `Replace` and would never pass the history registration limited to `Push | Settle`
+        // (PR#2058 review P2). The kind does not matter — if this tab has ever settled a listing,
+        // it is not "never listed yet". Note it before dropping: the completion of a deferred first
+        // listing (tab restore, tab set, a background tab shown for the first time) is not counted
+        // in the drive memory (#1350) (see the record below).
         let deferred_first_listing =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle;
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].deferred_settle = false;
-        // ワーカーが整列してからここへ届くまでの間に、設定ダイアログで自然順（#1357）が
-        // 切り替わっていることがある。`None`（固定配置の合成リスティング）は元から名前順では
-        // ないので触らない。
+        // Between the worker sorting and the result reaching here, natural order (#1357) may have
+        // been switched in the settings dialog. `None` (a fixed-layout synthetic listing) is not in
+        // name order to begin with, so it is not touched.
         let stale_sort_mode = prepared.sorted_natural.is_some_and(|sorted_with| {
             sorted_with != crate::application::name_sort::natural_sort_enabled()
         });
         let mut items = if early_committed {
-            // ストリーミング初回バッチで `begin_navigation` 済み。navigator 状態は確定パスで
-            // 確定済みのため再コミットせず（履歴の二重 push を避ける, #557）、最終ソート用の
-            // 全件 items だけ取り出す。
+            // `begin_navigation` was already done by the first streaming batch. The navigator state
+            // is already settled with the final path, so it is not committed again (to avoid a
+            // double push into the history, #557), and only the full items for the final sort are
+            // taken out.
             prepared.items
         } else {
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .navigator
                 .commit_navigation(prepared)
         };
-        // 旧モードで整列された items をそのままモデルへ渡すと、並びは旧モード・照合キーは新モード
-        // という食い違ったモデルになり、差分挿入の二分探索の前提（`order` が現在の比較関数で
-        // 整列済み）が崩れる。**タブの可視/不可視で分岐する前に**ここで並べ替え直す
-        // （非アクティブタブは `apply_items_to_pane` を通らず `build_list_model` へ直行し、
-        // かつ `build_list_model` は保存済みソートが既定 Name 昇順なら再ソートしない）。
+        // If items sorted in the old mode were handed to the model as they are, the model would be
+        // inconsistent — order in the old mode, collation keys in the new mode — and the premise of
+        // the binary search of differential insertion (`order` is sorted by the current comparison
+        // function) would break. Re-sort here, **before branching on whether the tab is visible**
+        // (an inactive tab does not go through `apply_items_to_pane` and goes straight to
+        // `build_list_model`, and `build_list_model` does not re-sort if the saved sort is the
+        // default Name ascending).
         if stale_sort_mode {
             crate::application::item_model::sort_in_display_order(&mut items);
         }
         let items = items;
 
-        // 訪れた場所の登録（アドレス履歴・ジャンプリスト・SharePoint）は**タブの可視に関係なく**
-        // ここで行う（PR#2058 レビュー）。下の隠れたタブの分岐より前に置くのが要点——Settle を
-        // 投入した背景タブから完了前に別タブへ切り替えると完了は隠れたタブへ届き、その分岐で
-        // return する。印（`deferred_settle`）は上で落ちているので、そこで登録しないと二度と
-        // 登録されない。
+        // The registration of the visited location (address history, jump list, SharePoint) is done
+        // here **regardless of whether the tab is visible** (PR#2058 review). The key point is to
+        // place it before the hidden-tab branch below — if the user switches to another tab before
+        // completion from a background tab that submitted a Settle, the completion reaches the
+        // hidden tab and returns in that branch. The mark (`deferred_settle`) has been dropped
+        // above, so if it is not registered there it is never registered.
         Self::register_visited_location(state, pane_idx, tab_idx, kind);
 
-        // 継続的パス同期（#1432）。場所が確定したここが全ナビゲーションの完了の合流点なので、
-        // 反対ペインの追従はここから起こす（起点にするかの判定は呼び先）。早期確定
-        // （`early_committed`）の時点では起こさない——その後に列挙が失敗すると、元の側は
-        // 進んだまま反対側だけが動いた食い違いが残る。
+        // Continuous path sync (#1432). Here, where the location is settled, is the merge point of
+        // the completion of all navigation, so the following of the opposite pane is started from
+        // here (whether to make it the origin is decided by the callee). It is not started at the
+        // time of the early commit (`early_committed`) — if the listing fails afterward, a
+        // divergence remains where the source side stayed advanced while only the opposite side
+        // moved.
         {
             use crate::presentation::windows::window_state::NavigationController;
             NavigationController::follow_nav_sync(state, window, pane_idx, tab_idx, job_id, kind);
         }
 
-        // ドライブ記憶（#1350）。成功したのでこのジョブの退避印はもう使わない
-        // （記憶先へたどり着けたので `root` へ戻す必要が無い）。
+        // Drive memory (#1350). It succeeded, so this job's fallback mark is no longer used (the
+        // remembered destination was reached, so there is no need to return to `root`).
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_drive_fallback = None;
-        // 記録は**設定がオフでも行う**——安価で、後で設定をオンへ戻したときにすぐ使える。
-        // 同一パスの再列挙（`Replace`）では記録しない: 記憶したいのは「そのドライブへ入って
-        // 辿り着いた場所」であって、既にそこに居続けているだけの再列挙で上書きし続ける意味が
-        // 無い。タブの切り替え（`refresh_pane` の再列挙）もこれに当たるので、切り替えて眺めた
-        // だけのタブは「最後に訪れた」に数えない。背景タブを**初めて**表示したときの遅延初回
-        // （`deferred_settle` の `Settle`）も同じく切り替えて眺めただけなので数えない——数えると
-        // 同じタブで初回の切り替えだけが記憶を上書きする非対称になる。
+        // The record is made **even when the setting is off** — it is cheap, and can be used right
+        // away when the setting is turned back on later. It is not recorded on a re-listing of the
+        // same path (`Replace`): what we want to remember is "the place reached by entering that
+        // drive", and there is no point in overwriting it continually with a re-listing that merely
+        // stays where it already is. A tab switch (the re-listing of `refresh_pane`) falls under
+        // this too, so a tab that was only switched to and looked at is not counted as "last
+        // visited". The deferred first listing when a background tab is shown **for the first
+        // time** (`Settle` of `deferred_settle`) is likewise only switching and looking, so it is
+        // not counted — if it were, an asymmetry would arise in which only the first switch of the
+        // same tab overwrites the memory.
         if kind != crate::application::navigator::NavKind::Replace && !deferred_first_listing {
             use crate::presentation::windows::window_state::NavigationController;
             let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
@@ -2098,17 +2288,20 @@ impl DirectoryListingController {
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
         let is_active_pane = state.ui.pane_manager.active_pane_index() == pane_idx;
 
-        // #1405: 別の場所へ着いた列挙（`target_name` も越境の着地点も無い）なら、その場所に
-        // 記憶したカーソル位置を引く。**起動時に復元した背景タブを初めて表示したとき
-        // （`deferred_first_listing` の `Settle`）も対象に含める**——`kind != Replace` は
-        // `Settle` も通すので、ここで特別扱いする必要は無い。着地点（#1408）が有るときは
-        // 行き先がファイルの端で決まっているので記憶を見ない。
+        // #1405: For a listing that arrived at a different place (with neither a `target_name` nor a
+        // cross-boundary landing point), look up the cursor position remembered for that place.
+        // **The case of showing, for the first time, a background tab that was restored at startup
+        // (`Settle` of `deferred_first_listing`) is also included** — `kind != Replace` lets
+        // `Settle` through too, so there is no need to treat it specially here. When there is a
+        // landing point (#1408), the destination is decided by the file at the end, so the memory
+        // is not looked at.
         //
-        // **空の `target_name`（`Some("")`）は「名指しなし」として記憶を引く。** 一覧でフォルダーを
-        // 開く（Enter / ダブルクリック）・`\` でルートへ・クラウドの項目を開く経路は、「先頭を
-        // 選ぶ」という既存の規約で `Some(String::new())` を渡す。これを「名指しあり」と数えると、
-        // 最もよく使う入り方で記憶が一度も効かない（実機検証で判明）。名前を名指しした
-        // `target_name`（「上へ」の元フォルダー名など）は従来どおり記憶より優先する。
+        // **An empty `target_name` (`Some("")`) looks up the memory as "not named".** The routes
+        // that open a folder in the list (Enter / double-click), go to the root with `\`, or open a
+        // cloud item pass `Some(String::new())` under the existing convention "select the first".
+        // If this were counted as "named", the memory would never take effect in the most commonly
+        // used way of entering (found in in-app verification). A `target_name` that names a name
+        // (such as the source folder name of "go up") takes priority over the memory as before.
         let unnamed_target = target_name.as_deref().is_none_or(str::is_empty);
         let remembered = if kind != crate::application::navigator::NavKind::Replace
             && unnamed_target
@@ -2127,25 +2320,29 @@ impl DirectoryListingController {
         };
 
         if !is_active_tab_in_pane {
-            // #1049: 復帰させる UI が無い（隠れたタブ）ので、ヒントは使わず捨てる。残すと、
-            // 後でこのタブへ切り替えて再列挙したときに古い位置へカーソルが飛ぶ。
+            // #1049: There is no UI to restore into (a hidden tab), so the hint is dropped unused. If
+            // it were left, the cursor would jump to an old position when the tab is switched to
+            // and re-listed later.
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].pending_selection = None;
-            // **越境の着地点（#1408）は逆に、隠れたタブでも使う。** `pending_selection` を捨てる
-            // のはあれが「後で戻ったときの復帰ヒント」で、隠れている間に別の再列挙が挟まると
-            // 古い位置を指すからである。着地点は**このナビゲーション自身の行き先**なので、
-            // ここで捨てるとカーソルが既定（多くは `..`）のまま残り、タブへ戻った利用者は隣の
-            // フォルダーの先頭ファイルではなく親ディレクトリ項目を見ることになる。しかも
-            // `handle_list_dir_complete` の入口が次の列挙で job 不一致として捨てるので、
-            // **二度と着地しない**。
+            // **The cross-boundary landing point (#1408), on the contrary, is used even in a hidden
+            // tab.** `pending_selection` is dropped because it is "a restore hint for when the user
+            // comes back later", and if another re-listing intervenes while hidden it would point
+            // to an old position. The landing point is **this navigation's own destination**, so if
+            // it were dropped here the cursor would stay at the default (mostly `..`), and the user
+            // coming back to the tab would see the parent-directory item instead of the first file
+            // of the neighboring folder. Moreover, the entrance of `handle_list_dir_complete` drops
+            // it at the next listing as a job mismatch, so **it never lands again**.
             let landing = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .pending_advance_landing
                 .take()
                 .filter(|pending| pending.job == job_id)
                 .map(|pending| pending.landing);
-            // 非アクティブタブ: 隠れた ListView のモデルだけ更新する（単一ソース化 #625）。
-            // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
-            // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
-            // #478: 保存済みソートを解決してから tab を借用する（両方 state 不変借用で共存可）。
+            // Inactive tab: update only the hidden ListView's model (single source #625). items is
+            // already sorted on the worker side (list_for_request), so no re-sort is needed (#540
+            // Phase 2b). The consistency of index access and the premise of differential insertion
+            // (sorted in display order) are kept as they are (#538).
+            // #478: Resolve the saved sort, then borrow the tab (both are immutable borrows of state
+            // and can coexist).
             let current_path = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
                 .navigator
                 .get_current_path()
@@ -2154,22 +2351,25 @@ impl DirectoryListingController {
             let saved_group =
                 DirectoryListingController::resolve_saved_group_role(state, &current_path);
             let decorators = RowDecorators::collect(state);
-            // #1771: 行アイコンの色表。隠れたタブでも当てておく——切り替えて戻るときに
-            // 再列挙は走らないので、ここで当てないと素の値札のまま残る。
+            // #1771: The color table of the row icons. Apply it in a hidden tab too — no
+            // re-listing runs when the user switches back, so if it is not applied here they remain
+            // plain, uncolored tag icons.
             let tag_state = state.ui.tags.clone();
-            // #1415: 永続キャッシュ。隠れたタブでも set_model 直後に復元しておく（アクティブ側と
-            // 同じ理由）。
+            // #1415: The persistent cache. Restore it right after set_model in a hidden tab too (the
+            // same reason as the active side).
             let folder_size_cache = state.services.folder_size_cache.clone();
-            // #2327: 隠れたタブでも背景の陳腐化確認を起こす（アクティブ側と同じ）。
+            // #2327: Start the background staleness check in a hidden tab too (the same as the
+            // active side).
             let mut cached_size_hits = Vec::new();
-            // 隠れたタブのモデルも差し替わるので、飛行中のメタデータ走査（#1385）を捨てる。
+            // The hidden tab's model is also replaced, so discard the in-flight metadata scan
+            // (#1385).
             MetadataSortController::cancel_for_tab(state, pane_idx, tab_idx);
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
-                // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
-                // navigator は確定パスを指す。
-                // #897: 非アクティブタブでも状態を揃えておく（後でこのタブへ切り替えたとき、
-                // 空フォルダーが説明無しの空白に見えないように）。
+                // For search results (`search://`), enable the "Location" column (#653).
+                // commit_navigation is done and the navigator points to the final path.
+                // #897: Align the state in an inactive tab too (so that when the tab is switched to
+                // later, an empty folder does not look like a blank with no explanation).
                 lv.set_placeholder(placeholder_for_listing(&items, &current_path));
                 let model = DirectoryListingController::build_list_model(
                     items,
@@ -2179,7 +2379,8 @@ impl DirectoryListingController {
                     decorators,
                 );
                 lv.set_model(model);
-                // #1415: 永続キャッシュに載っている値をフォルダー行へ復元する（stale 表示）。
+                // #1415: Restore the values in the persistent cache to the folder rows (stale
+                // display).
                 if let Some(cache) = folder_size_cache.as_ref() {
                     cached_size_hits = super::FolderSizeController::apply_cached_sizes(
                         lv.as_ref(),
@@ -2187,8 +2388,8 @@ impl DirectoryListingController {
                         cache,
                     );
                 }
-                // 越境の着地点を隠れたタブのモデルへも反映する（#1408）。`set_model` が選択を
-                // 潰した**後**に置く。
+                // Reflect the cross-boundary landing point in the hidden tab's model too (#1408).
+                // Place it **after** `set_model` has collapsed the selection.
                 if let Some(landing) = landing {
                     let strategy = match landing {
                         AdvanceLanding::FirstFile => SelectionStrategy::FirstFile,
@@ -2198,8 +2399,9 @@ impl DirectoryListingController {
                     lv.set_selected_item(index);
                     lv.ensure_visible(index);
                 } else if let Some(remembered) = &remembered {
-                    // #1405: 着地点が無いときに限りカーソル記憶を当てる。`set_model` の後、
-                    // 着地点と同じ位置（スクロール位置はカーソルより先に戻す、#1407 と同じ順序）。
+                    // #1405: Apply the cursor memory only when there is no landing point. After
+                    // `set_model`, at the same position as the landing point (the scroll position
+                    // is restored before the cursor, the same order as #1407).
                     if let Some(offset) = remembered.scroll_offset {
                         lv.set_scroll_offset(offset);
                     }
@@ -2208,7 +2410,7 @@ impl DirectoryListingController {
                     lv.set_selected_item(index);
                     lv.ensure_visible(index);
                 }
-                // セクション見出しの一覧（クラウド #656 / タグ #1318）は SVG を行アイコンへ。
+                // A section-heading listing (cloud #656 / tags #1318) puts SVGs into the row icons.
                 DirectoryListingController::apply_section_listing_icons(tab, &tag_state);
             }
             super::FolderSizeController::begin_stale_check(
@@ -2217,21 +2419,22 @@ impl DirectoryListingController {
                 tab_idx,
                 cached_size_hits,
             );
-            // 隠れたタブでも、保存済みのソート指定がメタデータなら未走査分を読んでおく（#1385）。
+            // In a hidden tab too, if the saved sort specification is metadata, read the unscanned
+            // part beforehand (#1385).
             MetadataSortController::ensure_metadata_scan(state, pane_idx, tab_idx);
             return;
         }
 
-        // 描画 + UI 状態更新。items はワーカー側（list_for_request）で整列済み、モードが陳腐化して
-        // いれば直前でここが並べ替え直しているので、いずれにせよ `presorted`。`remembered`
-        // （#1405）は `pending_selection` が無いときだけ効く
-        // （[`apply_items_to_pane_with_memory`] の優先順）。
+        // Drawing + UI state update. items was sorted on the worker side (list_for_request), and if
+        // the mode had gone stale it was re-sorted just before here, so it is `presorted` either
+        // way. `remembered` (#1405) takes effect only when there is no `pending_selection` (the
+        // priority order of [`apply_items_to_pane_with_memory`]).
         let _ = DirectoryListingController::apply_items_to_pane_with_memory(
             state,
             pane_idx,
             items,
-            // 記憶が引けたときは空の `target_name`（先頭を選ぶ）を渡さない——渡すと
-            // `SelectionStrategy::Index(0)` が記憶より先に勝つ。
+            // When the memory was found, do not pass the empty `target_name` (select the first) —
+            // if passed, `SelectionStrategy::Index(0)` wins before the memory.
             if remembered.is_some() {
                 None
             } else {
@@ -2243,53 +2446,61 @@ impl DirectoryListingController {
 
         use crate::application::navigator::NavKind;
 
-        // active pane なら全 Panel へ URL 変更を通知する。差分判定により、パスが変わった
-        // (Push/Back/Forward) ときのみツリー同期等が走り、同パス再列挙 (Replace) では
-        // スキップされる（旧 `kind != Replace` ガードと等価）。
+        // If this is the active pane, notify all Panels of the URL change. By the diff check, tree
+        // sync and the like run only when the path changed (Push/Back/Forward), and are skipped on
+        // a same-path re-listing (Replace) (equivalent to the old `kind != Replace` guard).
         if is_active_pane {
             PanelHost::url_changed(state, window);
         }
-        // ナビ完了したペイン（アクティブタブ）の表示フォルダーへ監視を張り替える (#536)。
-        // 2ペイン時は非アクティブ側のナビでも各々のフォルダーを監視する。同一パス再列挙
-        // (Replace) では `reattach_watcher` 側で no-op になる。
+        // Re-attach the watcher to the displayed folder of the pane (active tab) whose navigation
+        // completed (#536). With two panes, the folder of each is watched even when the
+        // navigation is on the inactive side. On a same-path re-listing (Replace),
+        // `reattach_watcher` is a no-op.
         DirWatcherController::reattach_watcher(state, window, pane_idx);
-        // 列挙中（in-flight）は `apply_fs_events` が差分適用を見送りイベントを watcher バッファに
-        // 残している。完了後の権威的モデルに対して保留分を反映する (#533 / PR #556 再レビュー P2)。
-        // 同一フォルダー refresh ではスキャン後に起きた変更（列挙済み項目の削除等）の取りこぼしを
-        // 防ぐ。別フォルダー遷移では直前の `reattach_watcher` が watcher ごと差し替えており、
-        // 旧フォルダーのイベントは既に破棄済みで、ここでは新 watcher の空イベントを drain するだけ。
+        // While listing (in-flight), `apply_fs_events` skips applying diffs and leaves the events
+        // in the watcher buffer. Reflect the pending ones against the authoritative model after
+        // completion (#533 / PR #556 re-review P2). On a same-folder refresh, this prevents missing
+        // changes made after the scan (deletion of an already listed item, etc.). On a transition
+        // to a different folder, the preceding `reattach_watcher` has replaced the watcher itself,
+        // the old folder's events have already been discarded, and here it only drains the empty
+        // events of the new watcher.
         DirWatcherController::apply_fs_events(state, window, pane_idx);
-        // 監視を持たない FS（クラウド・接続型）の再列挙 (Replace) が終わったら、表示中フォルダー
-        // 自身がまだ在るかを背景で確かめる (#1310)。ファイル操作の完了時（`refresh_ui_after_op`）と
-        // F5 がここを通る。
+        // When the re-listing (Replace) of an FS with no watching (cloud, connection) finishes,
+        // check in the background whether the displayed folder itself still exists (#1310). The
+        // completion of a file operation (`refresh_ui_after_op`) and F5 pass through here.
         //
-        // **再列挙の成功は「フォルダーが健在」の証明にならない。** Google Drive の列挙は
-        // `'{id}' in parents` というクエリなので、消えた親 ID でも 200 + 空リストが返り、削除済みの
-        // フォルダーが「空のフォルダー」として居座る。判定には項目自身のメタデータ取得が要る。
+        // **The success of a re-listing is not proof that "the folder is alive".** Google Drive's
+        // listing is the query `'{id}' in parents`, so even for a vanished parent ID it returns 200
+        // + an empty list, and a deleted folder lingers as an "empty folder". The decision needs
+        // the fetch of the item's own metadata.
         //
-        // 起こすのを列挙完了後にしているのは、`in_flight_listing` が下りてからでないと
-        // `apply_fallback` の in-flight ガード（PR #555 P1）に弾かれるため。通常のナビゲーション
-        // (Push/Back/Forward) では起こさないので、往復が増えるのは再列挙のときだけ。
+        // It is started after the listing completes because, until `in_flight_listing` is cleared,
+        // it would be rejected by the in-flight guard of `apply_fallback` (PR #555 P1). It is not
+        // started on ordinary navigation (Push/Back/Forward), so the round trips increase only on a
+        // re-listing.
         if kind == NavKind::Replace {
             DirWatcherController::begin_existence_probe(state, window, pane_idx);
         }
-        // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
+        // Adjust focus only when the path moved (Push/Back/Forward).
         //
-        // `Settle`（新規タブ #2013・背景タブの初回列挙 #2054）は含めない。どちらもフォーカスは
-        // 開いた時点／活性化した時点で決まっている——特に背景タブの活性化には
-        // `TabFocus::KeepUnlessHidden`（#1712 の合流・#1498 のドラッグ滞留）が通り、「アドレス欄や
-        // ツリーに手を置いたまま」を守っている。ここで一覧へ寄せると列挙完了の瞬間にそれが
-        // 壊れる。`Replace` と同じく、タブ切替の各経路が「完了時にも focus を置かない」前提で
-        // 組まれている（`tab_ops::close_tabs` / `PaneLifecycleController::close_tab`）。
+        // `Settle` (a new tab #2013, the first listing of a background tab #2054) is not included.
+        // For both, focus is already decided at the time of opening / activation — in particular
+        // the activation of a background tab goes through `TabFocus::KeepUnlessHidden` (the merge
+        // of #1712, the drag dwell of #1498), which protects "keeping the hand on the address field
+        // or the tree". Pulling it to the list here would break that at the moment the listing
+        // completes. As with `Replace`, each route of tab switching is built on the premise that
+        // "focus is not placed on completion either" (`tab_ops::close_tabs` /
+        // `PaneLifecycleController::close_tab`).
         if is_active_pane
             && matches!(
                 kind,
                 NavKind::Push | NavKind::Back | NavKind::Forward | NavKind::Jump(_)
             )
         {
-            // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
-            // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
-            // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
+            // For navigation that came from a tree operation (the tree had focus just before),
+            // leave the focus on the tree so that the up/down cursor movement can continue.
+            // Otherwise (double-click in the list, address bar, Back/Forward, etc.) go to the list
+            // as before.
             let keep_tree_focus = state.ui.layout_state.last_focused_pane
                 == crate::presentation::windows::window_state::FocusedPane::TreeView
                 && state.ui.layout_state.show_tree_view
@@ -2299,28 +2510,32 @@ impl DirectoryListingController {
                     tv.set_focus();
                 }
             } else {
-                // 遷移先が `home://` なら一覧は隠れている。行き先の判断は
-                // `focus_content_view` に委ねる（隠れたビューへフォーカスしない, #681）。
+                // If the destination is `home://`, the list is hidden. The decision of where to go
+                // is left to `focus_content_view` (focus is not given to a hidden view, #681).
                 super::LayoutController::focus_content_view(state, pane_idx);
             }
         }
 
-        // 一覧が落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。ここより前だと
-        // 直後の `apply_fs_events`（作成イベントの遅延適用）が差分でモデルを触って編集を畳む。
+        // **Last**, once the list has settled, start edit-in-place for the newly created item
+        // (#884). Before this point, the `apply_fs_events` right after (the deferred application of
+        // the creation event) would touch the model with a diff and close the edit.
         FileOperationController::try_begin_pending_inline_rename(state, pane_idx);
     }
 
-    /// 列挙が確定した場所を「訪れた場所」として登録する——アドレスバーの履歴プルダウン・
-    /// タスクバーのジャンプリスト（#799）・SharePoint の登録フォルダー。
+    /// Registers the location whose listing was settled as a "visited location" — the address
+    /// bar's history pull-down, the taskbar jump list (#799), and SharePoint bookmarks.
     ///
-    /// 登録するのは `Push`（新規ナビ）と `Settle`（新規タブ・背景タブの初回列挙, #2013 / #2054）
-    /// だけ。Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
+    /// Only `Push` (new navigation) and `Settle` (the first listing of a new tab / background tab,
+    /// #2013 / #2054) are registered. Back/Forward are already in the history, and Replace is a
+    /// re-listing of the same path.
     ///
-    /// **タブが隠れていても登録する**（PR#2058 レビュー）。登録先はどれもウィンドウ全体の状態で、
-    /// どのタブが見えているかとは無関係。列挙の完了前にタブを切り替えるとジョブは生き残って
-    /// 完了が隠れたタブへ届くので、可視のタブだけ登録すると「切り替えるのが早かった場所」が
-    /// 履歴から抜ける。**パスは `tabs[tab_idx]` から採る**——`active_tab()` だと隠れたタブの完了で
-    /// 別のタブの場所を登録する。
+    /// **It registers even if the tab is hidden** (PR#2058 review). All the registration targets
+    /// are state of the whole window and have nothing to do with which tab is visible. If the tab
+    /// is switched before the listing completes, the job survives and the completion reaches the
+    /// hidden tab, so registering only the visible tab would drop "a place where the user switched
+    /// away early" from the history. **The path is taken from `tabs[tab_idx]`** — with
+    /// `active_tab()`, the completion of a hidden tab would register the location of a different
+    /// tab.
     fn register_visited_location(
         state: &mut WindowState,
         pane_idx: usize,
@@ -2336,7 +2551,7 @@ impl DirectoryListingController {
         let (canonical, display, current_path) = {
             let nav = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].navigator;
             let p = nav.get_current_path();
-            // 履歴表示名: ホーム/セクション（#656）は固定ローカライズ名を使う。
+            // History display name: Home / sections (#656) use a fixed localized name.
             (
                 p.to_canonical_url(),
                 crate::presentation::utils::display_path(p),
@@ -2350,10 +2565,11 @@ impl DirectoryListingController {
         if let Some(ab) = &state.ui.ui_components.address_bar {
             ab.add_history_display(&display, &canonical);
         }
-        // タスクバーのジャンプリスト「最近」へ反映する（#799）。履歴の先頭が変わらない
-        // 移動では中で差分判定に落ちるので、ここで毎回呼んでよい。
+        // Reflect it in the taskbar jump list "Recent" (#799). A move that does not change the head
+        // of the history falls to the diff check inside, so it is fine to call this every time.
         crate::presentation::windows::window_state::JumpListController::refresh(state);
-        // SharePoint ナビ成功時: 登録フォルダーへ追加して永続化・ツリー site 追加。
+        // On successful SharePoint navigation: add to the bookmarks and persist, and add the site
+        // to the tree.
         if let VirtualPath::SharePoint { url } = &current_path {
             let url_str = url.clone();
             let already = state
@@ -2379,12 +2595,14 @@ impl DirectoryListingController {
         }
     }
 
-    /// `AppMessage::ListDirPartial` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
+    /// Receives `AppMessage::ListDirPartial` and progressively displays a batch from the middle of
+    /// the listing scan (#533).
     ///
-    /// `job_id` で対象タブを照合し（complete と同一ロジック）、そのタブが**アクティブ可視タブ**
-    /// のときのみ描画する（非可視タブは完了時に一括反映）。初回バッチでモデルを到着順の新規
-    /// モデルへ差し替え（旧フォルダー表示をクリア）、以降は末尾へ append する。確定（最終ソート・
-    /// 履歴・監視・フォーカス）は `handle_list_dir_complete` 側で行う。
+    /// Matches the target tab by `job_id` (the same logic as complete), and draws only when that
+    /// tab is the **active visible tab** (invisible tabs are reflected all at once on completion).
+    /// The first batch replaces the model with a new arrival-order model (clearing the old folder
+    /// display), and afterwards batches are appended to the end. The settling (final sort,
+    /// history, watching, focus) is done on the `handle_list_dir_complete` side.
     pub fn handle_list_dir_partial(
         state: &mut WindowState,
         partial: crate::application::job_manager::ListDirPartial,
@@ -2393,7 +2611,7 @@ impl DirectoryListingController {
             job_id, items, nav, ..
         } = partial;
 
-        // in_flight_listing == job_id のタブを特定。古い/キャンセル済みは破棄。
+        // Identify the tab with in_flight_listing == job_id. Stale / canceled ones are discarded.
         let target = state
             .ui
             .pane_manager
@@ -2410,7 +2628,8 @@ impl DirectoryListingController {
             return;
         };
 
-        // アクティブ可視タブのみ逐次描画する（背景タブは完了時にモデルへ一括反映）。
+        // Draw progressively only for the active visible tab (a background tab is reflected in the
+        // model all at once on completion).
         if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index() {
             return;
         }
@@ -2418,12 +2637,16 @@ impl DirectoryListingController {
         let is_first =
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
 
-        // #478/#535/#836: 初回バッチで新規モデルを作る前に、確定先フォルダーの保存済みソート・表示
-        // モード・可視カラム・列幅を解決する（pane を可変借用する前に state 不変借用で済ませる）。確定
-        // パスは nav（NavCommit）優先、refresh 系（nav=None）は現在パス。後続バッチは append のみで
-        // モデルを作らないため不要。表示モード・可視カラム・列幅を初回バッチで適用しないと、設定の異なる
-        // フォルダー間の移動で列挙完了（apply_items_to_pane→seed）まで旧フォルダーの構成のまま表示される
-        // （#535/#836 レビュー）。クラウドや大量項目では全列挙完了まで旧構成が長く残るため初回で揃える。
+        // #478/#535/#836: Before creating the new model in the first batch, resolve the saved sort,
+        // display mode, visible columns and column widths of the destination folder (done with an
+        // immutable borrow of state before the pane is mutably borrowed). The final path prefers
+        // nav (NavCommit); the refresh kinds (nav=None) use the current path. Later batches only
+        // append and do not create a model, so it is not needed for them. If the display mode,
+        // visible columns and column widths were not applied in the first batch, moving between
+        // folders with different settings would keep showing the old folder's configuration until
+        // the listing completes (apply_items_to_pane→seed) (#535/#836 review). With cloud or very
+        // many items the old configuration would remain for a long time until the whole listing
+        // completes, so it is aligned in the first batch.
         let (saved_sort, saved_group, target_mode, target_columns, saved_widths) = if is_first {
             let path_for_sort = match nav.as_ref() {
                 Some(commit) => commit.path.clone(),
@@ -2433,16 +2656,19 @@ impl DirectoryListingController {
                     .clone(),
             };
             let sort = DirectoryListingController::resolve_saved_sort(state, &path_for_sort);
-            // #880: グループ基準も初回バッチから適用する。完了時まで待つと、列挙中だけ
-            // グループ無しで並び、完了の瞬間に全行が組み替わって見える。
+            // #880: The group reference is also applied from the first batch. If we waited until
+            // completion, the rows would be arranged without groups only during the listing, and at
+            // the moment of completion all rows would appear to be rearranged.
             let group = DirectoryListingController::resolve_saved_group_role(state, &path_for_sort);
-            // 保存が無ければ既定＝詳細（List）。search:// は resolve 側で常に None＝詳細。
+            // If nothing is saved, the default = details (List). For search:// the resolve side
+            // always returns None = details.
             let mode = DirectoryListingController::resolve_saved_view_mode(state, &path_for_sort)
                 .unwrap_or(crate::presentation::itemviews::item_list_view::ViewMode::List);
-            // 保存が無ければ既定＝全列（#836）。
+            // If nothing is saved, the default = all columns (#836).
             let columns =
                 DirectoryListingController::resolve_saved_visible_columns(state, &path_for_sort);
-            // #834: 保存済み列幅も初回バッチで適用し、列挙完了を待たず正しい列幅で描画を始める。
+            // #834: The saved column widths are also applied in the first batch, so drawing starts
+            // with the correct column widths without waiting for the listing to complete.
             let widths =
                 DirectoryListingController::resolve_saved_column_widths(state, &path_for_sort);
             (sort, group, Some(mode), Some(columns), widths)
@@ -2450,8 +2676,8 @@ impl DirectoryListingController {
             (None, None, None, None, None)
         };
 
-        // #887: 行装飾器（切り取り薄表示 #872 / 拡張子色 #865）を、pane を可変借用する前に
-        // 取り出しておく。
+        // #887: Take out the row decorators (cut dimming #872 / extension colors #865) before the
+        // pane is mutably borrowed.
         let decorators = RowDecorators::collect(state);
         let pane = &mut state.ui.pane_manager.panes[pane_idx];
         let tab = &mut pane.tabs[tab_idx];
@@ -2459,10 +2685,12 @@ impl DirectoryListingController {
             return;
         };
 
-        // #1049: 初回バッチの `set_model` は選択を先頭行へ潰す。復帰したい行がこのバッチに既に
-        // 含まれていれば、その場で取り戻してカーソルの往復を見せない。ここは到着順の部分列挙
-        // なので **index による復帰は別のアイテムを指す**（使わない）。パス/名前がまだ現れて
-        // いなければ沈黙し、完了時（`apply_items_to_pane`）の最終モデルで確定させる。
+        // #1049: The first batch's `set_model` collapses the selection to the first row. If the row
+        // to be restored is already contained in this batch, take it back on the spot so that the
+        // cursor's round trip is not shown. This is a partial listing in arrival order, so
+        // **restoring by index would point to a different item** (it is not used). If the path /
+        // name has not appeared yet, stay silent and settle it in the final model at completion
+        // (`apply_items_to_pane`).
         let restore = if is_first {
             tab.pending_selection
                 .as_ref()
@@ -2472,17 +2700,20 @@ impl DirectoryListingController {
             None
         };
 
-        // 後続バッチで追記された行が並び始める表示位置（#1121）。初回バッチは `None`。
+        // The display position where the rows appended in a later batch start to line up (#1121).
+        // `None` for the first batch.
         let mut appended_from: Option<usize> = None;
-        // 初回バッチで確定した可視列が要求する解決ロール（#1105 / #1373）。`lv` の借用を手放した後に
-        // `roles_updater` のゲートへ反映するため、ここで控える。後続バッチは `None`（不変）。
+        // The resolve roles required by the visible columns settled in the first batch (#1105 /
+        // #1373). Noted here to reflect them in the `roles_updater` gate after the borrow of `lv` is
+        // released. `None` (unchanged) for later batches.
         let mut column_roles: Option<Vec<crate::application::roles_updater::RoleKind>> = None;
 
         if is_first {
-            // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
-            // （単一ソース化 #625: 一覧の保持先はモデルのみ）。検索結果（`search://`）なら「場所」列
-            // （#653）を有効化する。確定パスは begin_navigation 前のため NavCommit から引く（navigator
-            // はまだ遷移元を指す, #557）。nav が無い refresh 系は現在パスへフォールバックする。
+            // First batch: clear the old folder display and start drawing with a new arrival-order
+            // model (single source #625: the only holder of the list is the model). For search
+            // results (`search://`), enable the "Location" column (#653). The final path is taken
+            // from NavCommit because it is before begin_navigation (the navigator still points to
+            // the origin, #557). The refresh kinds with no nav fall back to the current path.
             let model = match nav.as_ref() {
                 Some(commit) => DirectoryListingController::build_list_model(
                     items,
@@ -2499,31 +2730,39 @@ impl DirectoryListingController {
                     decorators,
                 ),
             };
-            // #897: 初回バッチが着いた時点で「読み込み中」を畳む（Issue の「初回バッチ未着の
-            // 期間に限定」）。ここではまだ列挙途中なので「空です」とは言い切らず沈黙し、
-            // 0 件の確定は完了時（`apply_items_to_pane`）に任せる。
+            // #897: Dismiss "Loading…" at the point the first batch arrives (the Issue's "limited to
+            // the period before the first batch arrives"). The listing is still in progress here,
+            // so do not go as far as saying "empty" and stay silent, leaving the settling of 0
+            // items to completion (`apply_items_to_pane`).
             lv.set_placeholder(ViewPlaceholder::None);
-            // 初回バッチのモデルへ差し替わるので、旧モデル向けのメタデータ走査（#1385）を捨てる。
-            // 後続バッチでは走査を起こさない（#533: 列挙の途中のモデルへ値を当てない）。
+            // The model is replaced with the first batch's, so discard the metadata scan (#1385)
+            // for the old model. Later batches do not start a scan (#533: do not apply values to a
+            // model in the middle of a listing).
             MetadataSortController::cancel_slot(
                 &mut tab.metadata_scan,
                 state.services.job_manager.as_ref(),
             );
-            // 走査を待つパターンマーク（#2578）は捨てない。同じフォルダーの再列挙なら列挙完了の
-            // 走査で当たり、別の場所なら `ensure_metadata_scan` と適用が場所の照合で捨てる。
+            // The pattern marks waiting for the scan (#2578) are not thrown away. For a re-listing
+            // of the same folder they are hit by the scan at listing completion, and for a
+            // different place `ensure_metadata_scan` and the application drop them by checking the
+            // location.
             lv.set_model(model);
-            // #535: 確定先フォルダーの保存済み表示モードを初回バッチで適用する（詳細⇄グリッド）。
-            // これで列挙完了を待たず正しい幾何で描画が始まる。gate は下でこのモードに合わせる。
+            // #535: Apply the saved display mode of the destination folder in the first batch
+            // (details ⇄ grid). This starts drawing with the correct geometry without waiting for
+            // the listing to complete. The gate is matched to this mode below.
             if let Some(mode) = target_mode {
                 lv.set_view_mode(mode);
             }
-            // #836: 確定先フォルダーの保存済み可視カラムを初回バッチで適用する（詳細モードのみ列構成へ
-            // 反映）。これで設定の異なるフォルダーへ移っても、列挙完了を待たず正しい列構成で描画が始まる。
+            // #836: Apply the saved visible columns of the destination folder in the first batch
+            // (reflected in the column configuration only in details mode). This starts drawing
+            // with the correct column configuration without waiting for the listing to complete,
+            // even when moving to a folder with different settings.
             if let Some(columns) = target_columns {
                 lv.set_visible_columns(Some(columns));
             }
-            // #1105 / #1373: 確定した表示モードと可視カラムから解決ゲートに置くロールを決める。
-            // 正規化後の実効集合をビューから読む（保存値は Name 必須化・既定フォールバック前）。
+            // #1105 / #1373: Decide the roles to put on the resolve gate from the settled display
+            // mode and visible columns. Read the effective set after normalization from the view
+            // (the saved value is before Name is made mandatory and before the default fallback).
             if let Some(mode) = target_mode {
                 column_roles = Some(
                     crate::presentation::windows::window_state::roles_controller::column_roles_wanted(
@@ -2532,19 +2771,23 @@ impl DirectoryListingController {
                     ),
                 );
             }
-            // #834: 保存済み列幅を初回バッチで適用する（可視カラム確定後・set_view_mode 後・List のみ
-            // 効果）。None は空マップ扱いで全列ハードコード既定へ戻す。
+            // #834: Apply the saved column widths in the first batch (after the visible columns are
+            // settled and after set_view_mode; effective only for List). None is treated as an
+            // empty map and returns every column to the hard-coded default.
             lv.apply_saved_column_widths(
                 saved_widths
                     .as_ref()
                     .unwrap_or(&std::collections::BTreeMap::new()),
             );
-            // 表示モード・列構成が確定してから選択を戻す（`ensure_visible` の行高が確定する）。
-            // 探索はモデル反映後の表示順で行う（保存済みソートは初回バッチにも適用される）。
+            // Restore the selection after the display mode and column configuration are settled
+            // (the row height for `ensure_visible` is then settled). The search is done in the
+            // display order after the model is applied (the saved sort is applied to the first
+            // batch too).
             //
-            // `ensure_visible` は親へ可視範囲変化を通知しない（#1116）ので、スクロール後に現れた行
-            // への投入は下のロール解決 seed（#1121）が担う。seed はここより後で `viewport_range()`
-            // を読むため、ここで明示的に呼ぶ必要はない。
+            // `ensure_visible` does not notify the parent of a visible-range change (#1116), so
+            // submitting for rows that appear after scrolling is handled by the role-resolve seed
+            // below (#1121). The seed reads `viewport_range()` after this point, so there is no
+            // need to call it explicitly here.
             if let Some(index) = restore
                 .as_ref()
                 .and_then(|r| find_row(lv.as_ref(), r.path.as_deref(), r.name.as_deref()))
@@ -2553,32 +2796,37 @@ impl DirectoryListingController {
                 lv.ensure_visible(index);
             }
             tab.streaming_listing = Some(job_id);
-            // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
-            // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の
-            // 「現在ディレクトリ基準」操作が表示中フォルダーを対象にする。確定パスは列挙前に
-            // 正規化済みのため、完了時の commit_navigation と同一値になり二重 push しない。
+            // The arrival of the first batch is taken as confirmation that the listing succeeded,
+            // and the navigator state (current_path / FS / history) is settled to the destination
+            // (#557). This makes "current directory based" operations such as create new and paste
+            // target the displayed folder without waiting for the listing to complete. The final
+            // path was normalized before the listing, so it has the same value as commit_navigation
+            // at completion and does not push twice.
             if let Some(commit) = nav {
                 tab.navigator.begin_navigation(commit);
             }
         } else {
-            // 後続バッチ: 末尾へ追記する（モデルのみ, #625）。追記分をロール解決層へ登録するため、
-            // 追記前の件数＝新しい行が並び始める表示位置を控える（#1121）。
+            // Later batch: append to the end (model only, #625). To register the appended part with
+            // the role-resolve layer, note the count before appending = the display position where
+            // the new rows start to line up (#1121).
             appended_from = Some(lv.get_item_count().max(0) as usize);
             lv.append_streaming_batch(items);
         }
 
-        // ストリーミングでモデルが差し替わった/増えたので世代を進める（#540 経路B P1）。これにより
-        // partial 列挙中に開始した async ソートが完了時に陳腐化検出され、snapshot 後に到着した
-        // バッチを欠いた order の誤適用（後続行の脱落）を防ぐ。初回バッチは旧フォルダーの in-flight
-        // sort も破棄する。
+        // The model was replaced / grew by streaming, so advance the generation (#540 route B P1).
+        // This lets an async sort started during the partial listing be detected as stale at
+        // completion, preventing the wrong application of an order that lacks the batches that
+        // arrived after the snapshot (dropping of later rows). The first batch also discards the
+        // old folder's in-flight sort.
         tab.bump_sort_generation();
         if is_first {
             tab.in_flight_sort = None;
         }
 
-        // #535: 初回バッチで適用した表示モードに合わせてサムネイル生成ゲートを更新する（tab の
-        // 可変借用を手放した後に roles_updater を可変借用する）。Grid のフォルダーだけ ON。これで
-        // 旧フォルダーの gate が残って詳細フォルダーへ不要なサムネイル投入が続くのを防ぐ。
+        // #535: Update the thumbnail generation gate to match the display mode applied in the first
+        // batch (mutably borrow roles_updater after releasing the mutable borrow of tab). ON only
+        // for Grid folders. This prevents the old folder's gate from remaining and unnecessary
+        // thumbnail submissions from continuing for a details folder.
         if let Some(mode) = target_mode {
             let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
             let want_thumbnails =
@@ -2588,23 +2836,27 @@ impl DirectoryListingController {
                 .roles_updater
                 .set_thumbnails_enabled(view_id, want_thumbnails);
         }
-        // #1105 / #1373: 同様に可視列の解決ゲートも初回バッチで更新する。これを欠くと、旧フォルダーの
-        // gate が列挙完了（`apply_items_to_pane`→seed）まで残り、対象列を出していないフォルダー
-        // でも可視アイテムごとにシェルのプロパティストアを開き続ける（逆向きなら、列を出している
-        // フォルダーで列挙完了まで空セルのままになる）。
+        // #1105 / #1373: Likewise, update the resolve gate for the visible columns in the first batch.
+        // Without this, the old folder's gate would remain until the listing completes
+        // (`apply_items_to_pane`→seed), and even in a folder that does not show the target column
+        // the shell property store would keep being opened for every visible item (in the opposite
+        // direction, in a folder that shows the column the cells would stay empty until the listing
+        // completes).
         if let Some(roles) = column_roles {
             let view_id = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].view_id;
             state.ui.roles_updater.set_column_roles(view_id, roles);
         }
 
-        // #1121: ロール解決層を今表示しているモデルへ揃える。初回バッチはモデルを新フォルダーへ
-        // 差し替えたので **seed し直す**（`set_items` が遷移元フォルダーの in-flight ジョブを
-        // キャンセルし `resolved` をクリアする）。これを欠くと、列挙完了までのあいだ可視範囲が
-        // 変わるたびに遷移元の items へ解決ジョブが走り、`view_id` はタブ固有で不変なので安定 ID が
-        // 一致する新モデルの無関係な行へ旧フォルダーのアイコンが載る（かつ旧フォルダーで解決済み
-        // だった安定 ID は「解決済み」と見なされ、遷移先では仮アイコンのまま残る）。後続バッチは
-        // 追記分だけ登録する。サムネイルゲートを更新した**後**に投入することで、初回バッチで
-        // 確定した表示モードに応じた種別（Icon のみ / Icon+Thumbnail）が投入される。
+        // #1121: Align the role-resolve layer to the model now displayed. The first batch replaced the
+        // model with the new folder's, so **re-seed** (`set_items` cancels the in-flight jobs of
+        // the origin folder and clears `resolved`). Without this, until the listing completes a
+        // resolve job would run against the origin's items every time the visible range changes,
+        // and since `view_id` is tab-specific and unchanged, the old folder's icons would land on
+        // unrelated rows of the new model whose stable IDs match (and a stable ID that had been
+        // resolved in the old folder would be regarded as "resolved" and remain a provisional icon
+        // at the destination). Later batches register only the appended part. Submitting **after**
+        // the thumbnail gate is updated means the kinds that match the display mode settled in the
+        // first batch (Icon only / Icon+Thumbnail) are submitted.
         if is_first {
             RolesController::seed_role_items_for_pane(state, pane_idx);
         } else if let Some(from) = appended_from {
@@ -2612,10 +2864,12 @@ impl DirectoryListingController {
         }
 
         if is_first {
-            // ストリーミング初回バッチは apply_items_to_pane を経ないため、一時モードの処理を
-            // ここでも明示的に通す（#644）。起点の一覧が別ディレクトリへ移ったなら畳んでアドレス
-            // バーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。どのペインの
-            // 再構築かはコントローラーが起点で決める（#2216）ので、背景ペインでも呼ぶ。
+            // The first streaming batch does not go through apply_items_to_pane, so the temporary
+            // mode handling is also explicitly passed here (#644). If the origin list moved to a
+            // different directory, dismiss it and sync the address bar to the new path, and for a
+            // refresh of the same directory re-apply the match term. Which pane's rebuild it is is
+            // decided by the controller from the origin (#2216), so it is called for a background
+            // pane too.
             crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
                 state,
                 windows::Win32::Foundation::HWND(std::ptr::null_mut()),
@@ -2624,14 +2878,17 @@ impl DirectoryListingController {
         }
         if pane_idx == state.ui.pane_manager.active_pane_index() {
             if is_first {
-                // 早期確定したアドレスバー表示を遷移先へ同期する（入力中でも force=true で確実に
-                // 更新, #557。背景ペインでは active 表示を乱さない）。一時モードが残っていれば
-                // `allows_path_refresh` が照合語の上書きを止める。
+                // Sync the address bar display, committed early, to the destination (force=true
+                // reliably updates it even while typing, #557. It does not disturb the active
+                // display in a background pane). If a temporary mode remains,
+                // `allows_path_refresh` stops the match term from being overwritten.
                 StatusUiController::refresh_address_drive_bar(state, true);
-                // 初回バッチで一覧は遷移先のものへ差し替わっている。プレビューもここで追随させる
-                // （#1569）。完了時（`apply_items_to_pane`）だけに任せると、列挙の長いフォルダー
-                // では**その間ずっと遷移元のファイル**が本文と詳細ごと残る。最終的な選択の復帰で
-                // 対象が変わればそこで出し直され、変わらなければ弾かれる。
+                // By the first batch the list has been replaced with the destination's. Make the
+                // preview follow here too (#1569). If left only to completion
+                // (`apply_items_to_pane`), in a folder with a long listing **the origin's file
+                // would remain the whole time**, body and details included. If the target changes
+                // with the final selection restore, it is shown again there, and if it does not
+                // change it is rejected.
                 super::PreviewController::update_for_selection(state, pane_idx);
             }
             StatusUiController::update_status_bar(state);
@@ -2643,20 +2900,21 @@ impl DirectoryListingController {
 enum SelectionStrategy {
     Name(String),
     Index(i32),
-    /// 越境の着地（#1408）: 表示順で**最初のファイル**行。
+    /// Cross-boundary landing (#1408): the **first file** row in display order.
     FirstFile,
-    /// 越境の着地（#1408）: 表示順で**最後のファイル**行。
+    /// Cross-boundary landing (#1408): the **last file** row in display order.
     LastFile,
-    /// 再列挙前の表示から採ったヒントでカーソルを戻す（#1049）。
+    /// Restore the cursor with the hint taken from the display before the re-listing (#1049).
     Restore(SelectionRestore),
 }
 
 impl SelectionStrategy {
-    /// 選択する行を、**モデル反映後の表示順**で決める。
+    /// Decides the row to select in **the display order after the model is applied**.
     ///
-    /// 判定材料をビューから引くのが要点。保存済みソート（#478）は `build_list_model` がモデルへ
-    /// 適用するので、列挙側の `items`（Name 昇順）で index を決めると、Size/日時順や降順の
-    /// フォルダーでは別の行を指してしまう（PR #1053 レビュー P2）。
+    /// The key point is to take the material for the decision from the view. The saved sort (#478)
+    /// is applied to the model by `build_list_model`, so deciding the index by the listing side's
+    /// `items` (Name ascending) would point to a different row in a folder sorted by Size / date or
+    /// in descending order (PR #1053 review P2).
     fn resolve_in_view(
         &self,
         lv: &dyn crate::presentation::components::specs::ListViewOperation,
@@ -2671,10 +2929,11 @@ impl SelectionStrategy {
                 find_row(lv, None, Some(name)).unwrap_or(0) // Default to 0 if not found
             }
             SelectionStrategy::Index(idx) => clamp_index(*idx, len),
-            // 越境の着地（#1408）。**行の端ではなくファイルの端**を探す——`Index(0)` に倒すと
-            // `..` にカーソルが乗り、隣のフォルダーへ送ったのにプレビューがフォルダー情報に
-            // なる。ファイルが 1 つも無いフォルダーへ着いたときだけ 0 へ落ちる（そこは
-            // `..` かフォルダー行で、送りをもう一度押せば次の隣へ進む）。
+            // Cross-boundary landing (#1408). Look for **the end of the files, not the end of the
+            // rows** — if it fell to `Index(0)`, the cursor would sit on `..`, and although it was
+            // sent to the neighboring folder the preview would become folder information. It falls
+            // to 0 only when it lands in a folder with no files at all (that is `..` or a folder
+            // row, and pressing advance once more moves on to the next neighbor).
             SelectionStrategy::FirstFile | SelectionStrategy::LastFile => {
                 let want_last = matches!(self, SelectionStrategy::LastFile);
                 let mut found: Option<i32> = None;
@@ -2688,11 +2947,13 @@ impl SelectionStrategy {
                 });
                 found.unwrap_or(0)
             }
-            // 実体パスが第一候補、次に名前（#1049）。パスで引ければ、検索結果（`search://`）に
-            // 別フォルダー由来の同名ファイルが並んでいても取り違えない。名前は**リネーム後**の
-            // 追従に要る（改名で旧パスは消えるため）。どちらも見つからなければ位置へ落ちる:
-            // 削除で消えた場合、その index は繰り上がった**次の行**を指し、末尾が消えていれば
-            // 直前の行へクランプされる（Explorer 準拠。差分適用経路 `apply_diff` と同じ操作感）。
+            // The real path is the first candidate, then the name (#1049). If it can be found by
+            // path, it is not mixed up even when files of the same name from different folders line
+            // up in search results (`search://`). The name is needed for following **after a
+            // rename** (the old path disappears on rename). If neither is found it falls to the
+            // position: when it vanished by deletion, that index points to the **next row** that
+            // moved up, and if the last one vanished it is clamped to the previous row (following
+            // Explorer. The same feel as the differential-application route `apply_diff`).
             SelectionStrategy::Restore(restore) => {
                 find_row(lv, restore.path.as_deref(), restore.name.as_deref())
                     .unwrap_or_else(|| restore.index.map_or(0, |idx| clamp_index(idx, len)))
@@ -2701,10 +2962,11 @@ impl SelectionStrategy {
     }
 }
 
-/// 表示順の一覧から `path`（優先）または `name` に一致する行を 1 パスで探す。
+/// Finds, in one pass, the row in the display-order list that matches `path` (preferred) or `name`.
 ///
-/// 一覧は巨大になり得るので、パス用と名前用で 2 回走査しない。`path` が一致した行が見つかれば
-/// それを返し、無ければ最初に `name` が一致した行を返す。
+/// The list can be huge, so it is not scanned twice, once for the path and once for the name. If a
+/// row matching `path` is found it is returned, and otherwise the first row matching `name` is
+/// returned.
 fn find_row(
     lv: &dyn crate::presentation::components::specs::ListViewOperation,
     path: Option<&std::path::Path>,
@@ -2726,11 +2988,12 @@ fn find_row(
     by_path.or(by_name)
 }
 
-/// `index` を `[0, len - 1]` へ収める。`len == 0` は 0 を返す。
+/// Fits `index` into `[0, len - 1]`. `len == 0` returns 0.
 ///
-/// 上限を `len as i32 - 1` と素直に書くと `len == 0` で `clamp(0, -1)` になり **panic する**
-/// （`min > max`）。呼び出し元の [`SelectionStrategy::determine_index`] は空一覧を先に弾いて
-/// いるので現状は到達しないが、上限計算をここで飽和させて前提に依存しないようにする。
+/// If the upper bound is written plainly as `len as i32 - 1`, then `len == 0` becomes
+/// `clamp(0, -1)` and **panics** (`min > max`). The caller [`SelectionStrategy::determine_index`]
+/// rejects an empty list first, so it is not reached at present, but the upper-bound calculation
+/// is saturated here so as not to depend on that premise.
 fn clamp_index(index: i32, len: usize) -> i32 {
     index.clamp(0, len.saturating_sub(1) as i32)
 }
@@ -2753,7 +3016,7 @@ mod tests {
     use std::sync::Arc;
     use windows::Win32::Foundation::HWND;
 
-    /// ネットワークパスの Physical だけが起動時の同期列挙を見送られる。
+    /// Only a Physical network path has its synchronous listing deferred at startup.
     #[test]
     fn startup_defers_network_listing() {
         let d = |s: &str| {
@@ -2782,12 +3045,13 @@ mod tests {
             &AppError::Io(std::io::Error::other("x")),
             true
         ));
-        // 表示中がローカルなら判定は速いので飛ばさない（消えたローカルからの移動失敗で
-        // 祖先へのフォールバックを落とさない）。
+        // If the displayed folder is local, the check is fast, so it is not skipped (a failed
+        // move out of a vanished local folder must not lose the fallback to an ancestor).
         assert!(!skips_self_deletion_probe(&unreachable, false));
     }
 
-    /// `..`（ParentDir）のみの一覧を作る（ローカル FS の空フォルダー相当）。
+    /// Builds a listing of only `..` (ParentDir), the equivalent of an empty folder on the local
+    /// FS.
     fn parent_dir_item() -> FileItem {
         FileItem::new(
             "..".to_string(),
@@ -2810,10 +3074,11 @@ mod tests {
         )
     }
 
-    /// 越境の着地（#1408）で `landing` を預けた状態の一覧を作り、カーソルが落ちた行を返す。
+    /// Builds a listing with `landing` deposited for a cross-boundary landing (#1408) and returns
+    /// the row the cursor landed on.
     ///
-    /// `target_name` も渡せる——**着地は名前指定より優先する**という順序を、片方だけ渡す
-    /// テストでは固定できないため。
+    /// `target_name` can be passed too — because a test that passes only one of them cannot pin
+    /// down the order in which **the landing wins over the name specification**.
     fn land_with_target(
         landing: AdvanceLanding,
         items: Vec<FileItem>,
@@ -2846,26 +3111,29 @@ mod tests {
         land_with_target(landing, items, None).0
     }
 
-    /// 隣のフォルダーへ進んだ着地は、**最初のファイル**であって最初の行ではない（#1408）。
+    /// A landing after advancing to the neighboring folder is the **first file**, not the first row
+    /// (#1408).
     ///
-    /// `SelectionStrategy::Index(0)` に倒すと `..` にカーソルが乗り、送ったのにプレビューが
-    /// フォルダー情報になる。先頭にフォルダーが並ぶ（`..` → ディレクトリ → ファイルの表示順）
-    /// のは普通なので、飛ばす対象は `..` だけではない。
+    /// If it fell back to `SelectionStrategy::Index(0)`, the cursor would sit on `..` and the
+    /// preview would show folder information even though the user advanced. Folders lining up at
+    /// the top (the display order `..` → directories → files) is normal, so what gets skipped is
+    /// not only `..`.
     #[test]
     fn landing_on_the_first_file_skips_the_parent_entry_and_folders() {
         let landed = land_with(
             AdvanceLanding::FirstFile,
             vec![
                 parent_dir_item(),     // 0: ..
-                folder_item("sub"),    // 1: フォルダー
-                mk_item("first.txt"),  // 2: 最初のファイル
+                folder_item("sub"),    // 1: folder
+                mk_item("first.txt"),  // 2: first file
                 mk_item("second.txt"), // 3
             ],
         );
         assert_eq!(landed, Some(2));
     }
 
-    /// 前のフォルダーへ戻った着地は**最後のファイル**。末尾に並ぶ行がファイルとは限らない。
+    /// A landing after going back to the previous folder is the **last file**. The row at the end
+    /// is not necessarily a file.
     #[test]
     fn landing_on_the_last_file_takes_the_last_file_not_the_last_row() {
         let landed = land_with(
@@ -2875,11 +3143,12 @@ mod tests {
         assert_eq!(landed, Some(2));
     }
 
-    /// 着地は `target_name` より**優先する**（#1408）。
+    /// A landing **wins over** `target_name` (#1408).
     ///
-    /// 分岐の順を入れ替える変異を、片方だけ渡すテストは捕まえない。越境のナビゲーションは
-    /// `target_name: None` で投げるので実運用で両方が立つことはないが、順序を決めているのは
-    /// この分岐なので、その決めを固定しておく。
+    /// A test that passes only one of them does not catch a mutation that swaps the order of the
+    /// branches. A cross-boundary navigation is thrown with `target_name: None`, so both are never
+    /// set in real use, but it is this branch that decides the order, so that decision is pinned
+    /// down here.
     #[test]
     fn the_landing_wins_over_the_target_name() {
         let (focused, _) = land_with_target(
@@ -2891,13 +3160,18 @@ mod tests {
             ],
             Some("named.txt"),
         );
-        assert_eq!(focused, Some(1), "名前指定ではなく最初のファイルへ着くこと");
+        assert_eq!(
+            focused,
+            Some(1),
+            "should land on the first file, not the name specification"
+        );
     }
 
-    /// 着地は**1 回だけ**使い切る（#1408）。
+    /// A landing is used up **only once** (#1408).
     ///
-    /// `take()` を `as_ref().copied()` にする変異は、消費後も残った着地を次の列挙が食う
-    /// （置き去り）ことを意味するが、着地そのものを見るテストでは緑のまま通る。
+    /// A mutation that turns `take()` into `as_ref().copied()` means the next listing eats the
+    /// landing that remained after consumption (left behind), but a test that only looks at the
+    /// landing itself stays green.
     #[test]
     fn the_landing_is_consumed_once() {
         let (_, left_over) = land_with_target(
@@ -2905,23 +3179,25 @@ mod tests {
             vec![parent_dir_item(), mk_item("first.txt")],
             None,
         );
-        assert_eq!(left_over, None, "使った着地を残さないこと");
+        assert_eq!(left_over, None, "the used landing must not be left");
     }
 
-    /// 越境の着地点は**それを載せた列挙ジョブのものだけ**が有効（#1408。#1049 の
-    /// `pending_selection` と同じ規則）。
+    /// A cross-boundary landing point is valid **only for the listing job that carries it**
+    /// (#1408; the same rule as `pending_selection` of #1049).
     ///
-    /// job で結ばないと 2 通り壊れる。投げたナビゲーションが失敗して `apply_items_to_pane` へ
-    /// 届かなかった着地点がタブに残り、**そのタブの次の列挙**が食ってカーソルが端のファイルへ
-    /// 飛ぶ（置き去り）。逆に、着地より先に旧フォルダーの監視由来の再列挙が確定すると、そちらが
-    /// 着地点を横取りする。どちらも「別のジョブの完了で捨てる」で塞がる。
+    /// Without tying it to the job, it breaks in two ways. A landing point that never reached
+    /// `apply_items_to_pane` because the thrown navigation failed stays on the tab, and **the
+    /// next listing of that tab** eats it, so the cursor jumps to the file at the end (left
+    /// behind). Conversely, if a re-listing derived from watching the old folder is committed
+    /// before the landing, that re-listing steals the landing point. Both are closed by "drop it
+    /// on the completion of another job".
     #[test]
     fn a_landing_is_dropped_when_another_listing_completes_first() {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
         let window = HWND(std::ptr::null_mut());
 
-        // 越境が job 5 の列挙へ着地点を預けた。
+        // The boundary crossing deposited the landing point on the listing of job 5.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .pending_advance_landing = Some(PendingAdvanceLanding {
@@ -2930,7 +3206,7 @@ mod tests {
             origin: AdvanceOrigin::User,
         });
 
-        // ところが別の列挙（job 6）が先に確定する。
+        // But another listing (job 6) is committed first.
         let other = JobId::from_raw(6);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -2951,18 +3227,19 @@ mod tests {
                 .active_tab()
                 .pending_advance_landing
                 .is_none(),
-            "別の列挙の完了で着地点を捨てること"
+            "the landing point must be dropped on the completion of another listing"
         );
     }
 
-    /// 逆に、**自分が載せたジョブの完了なら着地点は生き残って使われる**（上の破棄が広すぎない
-    /// こと）。
+    /// Conversely, **on the completion of the job that carries it, the landing point survives and
+    /// is used** (the drop above is not too broad).
     ///
-    /// 生き残ったことは**カーソルが着地点の行に落ちたか**で見る。以前はキャンセル終了で
-    /// 「消費されずに残る」形で見ていたが、失敗／取消の完了は着地点を落とすようになった
-    /// （PR#2077 レビュー P2。残すとスライドショーの `advance_in_progress` が永久に待つ）ので、
-    /// 成功の完了で「食われて効いた」を見る形へ改めた。照合を広げて自分のジョブの着地点まで
-    /// 捨てる実装だと、カーソルは既定の先頭行（`..`）に留まる。
+    /// That it survived is seen from **whether the cursor landed on the landing point's row**.
+    /// It used to be seen as "remains unconsumed" on a canceled finish, but a failed/canceled
+    /// completion now drops the landing point (PR#2077 review P2; if it stayed, the slideshow's
+    /// `advance_in_progress` would wait forever), so it was changed to see "it was eaten and took
+    /// effect" on a successful completion. An implementation that widens the check and drops even
+    /// its own job's landing point leaves the cursor on the default first row (`..`).
     #[test]
     fn a_landing_survives_the_completion_of_its_own_listing() {
         let mut state = create_test_state();
@@ -3009,19 +3286,21 @@ mod tests {
         assert_eq!(
             selected(&state),
             Some(2),
-            "自分の列挙の完了では着地点を捨てず、最初のファイルへ着地すること"
+            "the completion of its own listing must not drop the landing point; it must land on \
+             the first file"
         );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .pending_advance_landing
                 .is_none(),
-            "使った着地点を残さないこと"
+            "the used landing point must not be left"
         );
     }
 
-    /// ファイルが 1 つも無いフォルダーへ着いたときだけ先頭へ落ちる（そこから送りを押せば
-    /// 次の隣へ進む）。**panic せず、範囲外の index も返さない**。
+    /// Only when it arrives at a folder with no files at all does it fall to the first row
+    /// (pressing advance from there moves on to the next neighbor). **It does not panic and does
+    /// not return an out-of-range index.**
     #[test]
     fn landing_in_a_folder_without_files_falls_back_to_the_first_row() {
         let landed = land_with(
@@ -3031,7 +3310,7 @@ mod tests {
         assert_eq!(landed, Some(0));
     }
 
-    /// シェルの「ネットワーク」の 0 件は、空フォルダーではなく探索の案内になる（#1489）。
+    /// Zero items in the shell's "Network" give a discovery guide, not an empty folder (#1489).
     #[test]
     fn placeholder_for_listing_of_empty_network_explains_discovery() {
         let network =
@@ -3044,7 +3323,7 @@ mod tests {
             placeholder_for_listing(&[folder_item("NAS")], &network),
             ViewPlaceholder::None
         );
-        // 他のシェルフォルダー（ごみ箱）の 0 件は従来どおり空フォルダー。
+        // Zero items in other shell folders (Recycle Bin) are an empty folder as before.
         let recycle =
             VirtualPath::Shell(crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string());
         assert_eq!(
@@ -3053,7 +3332,8 @@ mod tests {
         );
     }
 
-    /// WPD のデバイスのルートの 0 件は案内になり、ストレージ配下の空フォルダーは「空です」のまま（#2766）。
+    /// Zero items at the root of a WPD device give a guide, while an empty folder under the
+    /// storage stays "empty" (#2766).
     #[test]
     fn placeholder_for_listing_of_empty_device_root_explains_lock() {
         let root = VirtualPath::Wpd {
@@ -3078,8 +3358,8 @@ mod tests {
         );
     }
 
-    /// 空フォルダーの判定は `..` を数えない。`items.is_empty()` で判定すると、`..` を 1 件
-    /// 含むローカル FS の空フォルダーが「空でない」と誤判定される。
+    /// The empty-folder check does not count `..`. If it were decided by `items.is_empty()`, an
+    /// empty folder on the local FS that contains one `..` would be misjudged as "not empty".
     #[test]
     fn placeholder_for_listing_ignores_parent_dir() {
         let folder = VirtualPath::from_physical(PathBuf::from("C:\\empty"));
@@ -3097,29 +3377,30 @@ mod tests {
         );
     }
 
-    /// 検索結果（`search://`）の 0 件は「空フォルダー」ではなく「ヒットなし」。
+    /// Zero search results (`search://`) mean "no hits", not "empty folder".
     #[test]
     fn placeholder_for_listing_distinguishes_search() {
         let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
         assert!(
             search.search_base().is_some(),
-            "search:// を構築できていること"
+            "search:// must be constructed"
         );
         assert_eq!(
             placeholder_for_listing(&[], &search),
             ViewPlaceholder::NoSearchResults
         );
-        // ヒットがあれば通常どおり沈黙する。
+        // With hits, it stays silent as usual.
         assert_eq!(
             placeholder_for_listing(&[mk_item("report.txt")], &search),
             ViewPlaceholder::None
         );
     }
 
-    /// 「場所」列（#653）は**クラウド基底の検索でも出る**（#1303）。
+    /// The "Location" column (#653) **also appears in a search on a cloud base** (#1303).
     ///
-    /// 以前は検索起点の実体パス（`as_physical_path()`）を必要としたため、クラウド基底では
-    /// 列ごと消えていた。所在は項目が持って来るので、列を出すか否かは「検索結果か」だけで決まる。
+    /// It used to need the real path of the search origin (`as_physical_path()`), so on a cloud
+    /// base the whole column disappeared. The location is brought by the item, so whether to show
+    /// the column is decided only by "is it a search result".
     #[test]
     fn location_column_is_enabled_for_cloud_search_bases_too() {
         let state = create_test_state();
@@ -3132,7 +3413,7 @@ mod tests {
             let path = VirtualPath::from_string(url);
             assert!(
                 path.search_base().is_some(),
-                "search:// を構築できていること: {url}"
+                "search:// must be constructed: {url}"
             );
             let model = DirectoryListingController::build_list_model(
                 vec![mk_item("report.txt")],
@@ -3141,9 +3422,13 @@ mod tests {
                 None,
                 RowDecorators::collect(&state),
             );
-            assert!(model.has_location(), "場所列が有効になるべき: {url}");
+            assert!(
+                model.has_location(),
+                "the Location column should be enabled: {url}"
+            );
         }
-        // 通常のフォルダー一覧では出ない（＝検索結果限定の自動軸のまま）。
+        // It does not appear in an ordinary folder listing (i.e. it stays an automatic axis
+        // limited to search results).
         let folder = VirtualPath::from_physical(PathBuf::from(r"C:\pics"));
         let model = DirectoryListingController::build_list_model(
             vec![mk_item("report.txt")],
@@ -3155,7 +3440,8 @@ mod tests {
         assert!(!model.has_location());
     }
 
-    /// 列挙完了で 0 件だったら、ビューへ「このフォルダーは空です」を出すよう伝わること。
+    /// When a listing completes with zero items, the view must be told to show "This folder is
+    /// empty".
     #[test]
     fn apply_items_to_pane_reports_empty_folder() {
         let mut state = create_test_state();
@@ -3173,7 +3459,8 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
     }
 
-    /// 項目があれば、直前に立っていた状態（読み込み中等）が確実に畳まれること。
+    /// When there are items, the state that was up just before (loading, etc.) must reliably be
+    /// cleared.
     #[test]
     fn apply_items_to_pane_clears_placeholder_when_items_arrive() {
         let mut state = create_test_state();
@@ -3194,8 +3481,9 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::None);
     }
 
-    /// ストリーミング初回バッチの到着で「読み込み中」が畳まれること（#533 の「初回バッチ未着」
-    /// 期間に限定する、という #897 の条件）。列挙途中なので「空です」とは言わない。
+    /// The arrival of the first streaming batch must clear "Loading…" (#897's condition of limiting
+    /// it to #533's "first batch not yet arrived" period). The listing is still in progress, so it
+    /// does not say "empty".
     #[test]
     fn handle_list_dir_partial_clears_loading_on_first_batch() {
         let mut state = create_test_state();
@@ -3223,11 +3511,13 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::None);
     }
 
-    /// 起動時の初回同期列挙が失敗したら、印を残して HWND 確定後の開き直しへ引き継ぐ（#1956）。
+    /// When the first synchronous listing at startup fails, it leaves a mark and hands over to the
+    /// reopen after the HWND is established (#1956).
     ///
-    /// 現在地が「鍵が要って解決できなかった書庫」＝埋め草 FS の状態を作る。以前はこの経路が
-    /// `unwrap_or_default()` でエラーを空リストへ潰しており、`in_flight_listing` も立たないため
-    /// パスワードプロンプトにもエラー通知にも**一度も届かなかった**。
+    /// Builds the state where the current location is "an archive that needed a key and could not
+    /// be resolved", i.e. the stand-in FS. This route used to collapse the error into an empty
+    /// list with `unwrap_or_default()`, and since `in_flight_listing` was not set either, it
+    /// **never reached** the password prompt or the error notification.
     #[test]
     fn apply_initial_listing_marks_the_tab_when_the_listing_fails() {
         let mut state = create_test_state();
@@ -3247,21 +3537,24 @@ mod tests {
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .initial_listing_failed,
-            "失敗した初回列挙は印を残し、空の一覧を中身として確定させてはいけない"
+            "a failed first listing must leave a mark and must not commit an empty list as the \
+             contents"
         );
-        // #1956 の軸は「利用者に何が見えているか」。印だけ見ていると、開き直しが着地するまで
-        // 「このフォルダーは空です」を掲げ続ける状態を誰も検査しないままになる。
+        // The axis of #1956 is "what the user can see". If only the mark were checked, nobody
+        // would inspect the state that keeps showing "This folder is empty" until the reopen
+        // lands.
         assert_eq!(
             *placeholder.lock().unwrap(),
             ViewPlaceholder::Loading,
-            "開き直しを待つ間は「空です」ではなく「読み込み中」"
+            "while waiting for the reopen it must be \"Loading\", not \"empty\""
         );
     }
 
-    /// 起動時の同期列挙も列挙フィルタ（常時非表示パターン #1457）を通る。
+    /// The synchronous listing at startup also goes through the listing filter (always-hide
+    /// patterns, #1457).
     ///
-    /// この経路は `StreamingSink` を通らないので、ここで落とさないと復元先の `Thumbs.db` が
-    /// 起動直後だけ見える。
+    /// This route does not pass through `StreamingSink`, so unless it is dropped here, the
+    /// restored folder's `Thumbs.db` is visible only right after startup.
     #[test]
     fn apply_initial_listing_applies_the_global_hide_patterns() {
         use crate::domain::config::{AppConfig, FilterConfig};
@@ -3293,11 +3586,13 @@ mod tests {
         assert!(names.contains(&"keep.txt".to_string()), "{names:?}");
         assert!(
             !names.contains(&"Thumbs.db".to_string()),
-            "起動時の同期列挙でも常時非表示パターンが効く: {names:?}"
+            "the always-hide patterns also take effect in the synchronous listing at startup: \
+             {names:?}"
         );
     }
 
-    /// 列挙できた起動では印が立たない＝HWND 確定後の開き直しが走らない（#1956）。
+    /// A startup whose listing succeeded sets no mark, i.e. the reopen after the HWND is
+    /// established does not run (#1956).
     #[test]
     fn apply_initial_listing_leaves_the_tab_unmarked_on_success() {
         let mut state =
@@ -3313,24 +3608,25 @@ mod tests {
                 .active_tab()
                 .initial_listing_failed
         );
-        // `MockFileSystem` は列挙できたフォルダーへ `dummy.txt` を 1 件返す。
+        // `MockFileSystem` returns one `dummy.txt` for a folder that could be listed.
         assert!(
             items.lock().unwrap().iter().any(|i| i.name == "dummy.txt"),
-            "成功した初回列挙はそのまま描画される"
+            "a successful first listing is drawn as it is"
         );
         assert_eq!(
             *placeholder.lock().unwrap(),
             ViewPlaceholder::None,
-            "成功した起動に「読み込み中」を残さない"
+            "a successful startup must not leave \"Loading\""
         );
     }
 
-    /// 越境の着地（#1408）を預けた列挙が**失敗**したら、着地点は落ち、スライドショー（#2015）の
-    /// 越境なら走行も止まること。
+    /// When a listing that carries a cross-boundary landing (#1408) **fails**, the landing point
+    /// is dropped, and for a slideshow (#2015) boundary crossing the run is stopped too.
     ///
-    /// **`handle_list_dir_complete` の `result.is_err()` の分岐を外すと落ちる**——着地点が
-    /// 残り、`advance_in_progress` がそれを見続けて走行中の表示のまま全 tick を捨て続ける
-    /// （PR#2077 レビュー P2）。取消（`OperationCancelled`）も同じ経路なので後半で見る。
+    /// **It fails if the `result.is_err()` branch of `handle_list_dir_complete` is removed** — the
+    /// landing point remains, and `advance_in_progress` keeps seeing it and keeps discarding every
+    /// tick while the display stays as in a running state (PR#2077 review P2). A cancellation
+    /// (`OperationCancelled`) takes the same route, so it is checked in the second half.
     #[test]
     fn a_failed_landing_listing_drops_the_marker_and_ends_the_slideshow() {
         use crate::presentation::windows::window_state::SlideshowRun;
@@ -3376,21 +3672,22 @@ mod tests {
                     .active_tab()
                     .pending_advance_landing
                     .is_none(),
-                "失敗した列挙の着地点は残らないこと"
+                "the landing point of a failed listing must not remain"
             );
             assert!(
                 state.ui.layout_state.slideshow.is_none(),
-                "スライドショーの越境が着地できなかったら走行を止めること"
+                "if the slideshow's boundary crossing could not land, the run must be stopped"
             );
         }
     }
 
-    /// **前の走行**が投げた着地の列挙が失敗しても、始め直した**今の走行**は止めないこと
-    /// （着地点だけ落ちる）。
+    /// Even if the listing of a landing thrown by the **previous run** fails, the **current run**
+    /// that was started again must not be stopped (only the landing point is dropped).
     ///
-    /// 形は「A を開始 → 越境の列挙中に A を停止（着地点は残る）→ B を開始 → A の列挙が失敗して
-    /// 届く」。**`handle_list_dir_complete` の停止を `stop_run` でなく `stop` にすると落ちる**
-    /// （PR#2077 レビュー P2 の 3 回目）。
+    /// The shape is "start A → stop A during the cross-boundary listing (the landing point
+    /// remains) → start B → A's listing arrives as a failure". **It fails if the stop in
+    /// `handle_list_dir_complete` is `stop` instead of `stop_run`** (the third round of the
+    /// PR#2077 review P2).
     #[test]
     fn a_failed_landing_of_a_previous_run_does_not_end_the_current_run() {
         use crate::presentation::windows::window_state::SlideshowController;
@@ -3407,15 +3704,10 @@ mod tests {
         )
         .expect("apply should succeed");
 
-        // A を開始し、A の tick が越境してナビゲーションを投げた（着地待ち）状況を作る。
+        // Start A and build the situation where A's tick crossed the boundary and threw a
+        // navigation (waiting for the landing).
         SlideshowController::toggle(&mut state);
-        let run_a = state
-            .ui
-            .layout_state
-            .slideshow
-            .as_ref()
-            .expect("A が走る")
-            .id;
+        let run_a = state.ui.layout_state.slideshow.as_ref().expect("A runs").id;
         let job = JobId::from_raw(11);
         {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
@@ -3426,26 +3718,21 @@ mod tests {
                 origin: AdvanceOrigin::Slideshow(run_a),
             });
         }
-        // 利用者が A を止め（着地待ちは仕様どおり残る）、すぐ B を始める。
+        // The user stops A (the wait for the landing remains, as specified) and starts B right
+        // away.
         SlideshowController::toggle(&mut state);
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .pending_advance_landing
                 .is_some(),
-            "前提: 着地待ちは停止で消えない"
+            "premise: the wait for the landing does not disappear on stop"
         );
         SlideshowController::toggle(&mut state);
-        let run_b = state
-            .ui
-            .layout_state
-            .slideshow
-            .as_ref()
-            .expect("B が走る")
-            .id;
+        let run_b = state.ui.layout_state.slideshow.as_ref().expect("B runs").id;
         assert_ne!(run_a, run_b);
 
-        // A の列挙が失敗して届く。
+        // A's listing arrives as a failure.
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -3462,17 +3749,17 @@ mod tests {
                 .active_tab()
                 .pending_advance_landing
                 .is_none(),
-            "A の着地点は落ちること"
+            "A's landing point must be dropped"
         );
         assert_eq!(
             state.ui.layout_state.slideshow.as_ref().map(|run| run.id),
             Some(run_b),
-            "A の失敗で B を止めないこと"
+            "A's failure must not stop B"
         );
     }
 
-    /// 利用者の越境（`User`）の着地が失敗しても、走行中のスライドショーは巻き込まないこと
-    /// （着地点だけ落ちる）。
+    /// Even if the landing of the user's boundary crossing (`User`) fails, a running slideshow
+    /// must not be dragged along (only the landing point is dropped).
     #[test]
     fn a_failed_manual_landing_does_not_end_a_running_slideshow() {
         use crate::presentation::windows::window_state::SlideshowRun;
@@ -3515,12 +3802,12 @@ mod tests {
         );
         assert!(
             state.ui.layout_state.slideshow.is_some(),
-            "手動の越境の失敗でスライドショーは止めないこと"
+            "the failure of a manual boundary crossing must not stop the slideshow"
         );
     }
 
-    /// 表示中フォルダー自身の再列挙が失敗したら、要因つきのエラー状態がビューへ渡ること。
-    /// ナビゲーション自体は従来どおりコミットされない。
+    /// When the re-listing of the displayed folder itself fails, an error state with its cause
+    /// must be passed to the view. The navigation itself is not committed, as before.
     #[test]
     fn handle_list_dir_complete_reports_error_cause_for_displayed_path() {
         let mut state = create_test_state();
@@ -3534,7 +3821,8 @@ mod tests {
         if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
             lv.set_placeholder(ViewPlaceholder::Loading);
         }
-        // 失敗した列挙が「今表示しているフォルダー」のものである状況を作る。
+        // Build the situation where the failed listing is that of "the folder currently
+        // displayed".
         let displayed = state.ui.pane_manager.panes[0]
             .active_tab()
             .navigator
@@ -3552,16 +3840,16 @@ mod tests {
             },
         );
 
-        // 要因つきのエラー状態になっている（文言は i18n 未初期化ならキー、初期化済みなら訳文
-        // だが、いずれにせよ空でない要因が載る）。
+        // It is in an error state with a cause (the wording is the key if i18n is uninitialized
+        // and the translated text if initialized, but either way a non-empty cause is carried).
         match &*placeholder.lock().unwrap() {
             ViewPlaceholder::Error { key, args } => assert!(
                 !key.is_empty() && !args.is_empty(),
-                "エラー要因が空だと「読み込み中」との区別が付かない"
+                "an empty error cause cannot be told apart from \"Loading\""
             ),
             other => panic!("expected Error placeholder, got {other:?}"),
         }
-        // 失敗時はナビゲーションをコミットしない（従来どおり）。
+        // On failure the navigation is not committed (as before).
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
@@ -3571,17 +3859,18 @@ mod tests {
         );
     }
 
-    /// **別の場所へ移ろうとして**失敗したときは、表示中フォルダーへエラーを重ねない。
-    /// navigator はコミットされず一覧は元のまま健在なので、そこへエラーを出すと
-    /// 「見えているフォルダーが壊れた」と誤解させる。同時に「読み込み中」は必ず畳む
-    /// （残すと空フォルダー表示中の移動失敗で「読み込み中…」が消えなくなる）。
+    /// When it fails **while trying to move to another place**, no error is laid over the
+    /// displayed folder. The navigator is not committed and the listing is intact as before, so
+    /// showing an error there would give the false impression that "the visible folder is broken".
+    /// At the same time "Loading…" is always cleared (if left, "Loading…" would never go away after
+    /// a failed move while an empty folder is displayed).
     #[test]
     fn handle_list_dir_complete_restores_displayed_state_when_navigation_fails() {
         let mut state = create_test_state();
         let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
         let window = HWND(std::ptr::null_mut());
 
-        // 表示中フォルダーは「`..` のみ＝空」。ここから別の場所へ移ろうとして失敗する。
+        // The displayed folder is "only `..` = empty". From here, a move to another place fails.
         DirectoryListingController::apply_items_to_pane(
             &mut state,
             0,
@@ -3612,12 +3901,13 @@ mod tests {
             },
         );
 
-        // エラーではなく、表示中フォルダーの確定状態（空フォルダー）へ戻っている。
+        // It is back to the committed state of the displayed folder (empty folder), not an error.
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
     }
 
-    /// キャンセル（新ナビが旧ジョブを潰した）の完了通知でプレースホルダーを触らないこと。
-    /// ここで畳むと、後続ナビが立てた「読み込み中」を遅延到着した旧通知が消してしまう。
+    /// The completion notification of a cancellation (a new navigation crushed the old job) must
+    /// not touch the placeholder. If it were cleared here, the late-arriving old notification
+    /// would erase the "Loading…" that the later navigation put up.
     #[test]
     fn handle_list_dir_complete_leaves_placeholder_on_cancel() {
         let mut state = create_test_state();
@@ -3646,25 +3936,29 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
     }
 
-    // ─── 監視を持たない FS の自己削除フォールバック配線（#1310） ────────────────
+    // ─── Wiring of the self-deletion fallback for an FS without watching (#1310) ────────────
     //
-    // 判定と祖先探索そのものは `dir_watcher_controller` 側で固定している。ここで見るのは
-    // **列挙の完了がその確認へ繋がっているか**（#708 の教訓: 実装のテストと配線のテストは別物）。
-    // 起こす条件を間違えると、実機では何も起きないか、逆にナビゲーションのたびにクラウドへ
-    // 余計な往復が増える。
+    // The check and the ancestor search themselves are pinned down on the
+    // `dir_watcher_controller` side. What is checked here is **whether the completion of a
+    // listing is connected to that check** (the lesson of #708: a test of the implementation and a
+    // test of the wiring are different things). If the condition that triggers it is wrong,
+    // nothing happens on a real machine, or conversely every navigation adds a needless round trip
+    // to the cloud.
 
-    /// 削除される側のフォルダー（`Google Drive/Folder1/Folder3`）。
+    /// The folder on the side being deleted (`Google Drive/Folder1/Folder3`).
     const FOLDER3: &[(&str, &str)] = &[
         ("root", "Google Drive"),
         ("id1", "Folder1"),
         ("id3", "Folder3"),
     ];
 
-    /// 再列挙 (Replace) が**成功**しても、表示中フォルダー自身の健在を確かめること。
+    /// Even when a re-listing (Replace) **succeeds**, the displayed folder itself must be checked
+    /// to still exist.
     ///
-    /// Google Drive の列挙は `'{id}' in parents` というクエリなので、**消えた親 ID でも
-    /// 200 + 空リスト**が返る。列挙の成否だけを見ていると、削除済みフォルダーが「空のフォルダー」
-    /// として居座る（Issue #1310 の実機症状そのもの）。
+    /// Google Drive's listing is the query `'{id}' in parents`, so **even a vanished parent ID
+    /// returns 200 + an empty list**. If only the success of the listing were looked at, a deleted
+    /// folder would stay put as an "empty folder" (the very symptom on a real machine in Issue
+    /// #1310).
     #[test]
     fn an_unwatched_pane_checks_itself_after_a_successful_refresh() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -3704,12 +3998,14 @@ mod tests {
         assert_eq!(
             next_probe(&rx).path,
             PathBuf::from("id3"),
-            "空の一覧が返っただけでは健在の証明にならないので、項目自身を確かめる"
+            "an empty listing coming back does not prove the folder exists, so the item itself is \
+             checked"
         );
     }
 
-    /// 通常のナビゲーション (Push) では確かめない。移った先は今まさに列挙できた場所なので、
-    /// 1 往復増やす理由がない（クラウドは往復がそのまま API クォータになる）。
+    /// An ordinary navigation (Push) does not check. The place moved to is somewhere that has just
+    /// been listed, so there is no reason to add a round trip (on a cloud, a round trip counts
+    /// directly against the API quota).
     #[test]
     fn an_unwatched_pane_does_not_check_itself_on_ordinary_navigation() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -3719,8 +4015,8 @@ mod tests {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         attach_mock_list_view(&mut state);
-        // ゲートを握ってワーカーを止めておく。「確認が起きていない」はチャネルの空振りでは
-        // 見られない（まだ届いていないだけかもしれない）ので、引換券で見る。
+        // Hold the gate to keep the worker stopped. "No check has happened" cannot be seen from an
+        // empty channel (it may simply not have arrived yet), so it is seen by the claim ticket.
         let (probe, _rx, gate) = probing_fs(&["id3"]);
         let held = gate.lock().unwrap();
         let fs: Arc<dyn crate::domain::FileSystem> = probe;
@@ -3751,14 +4047,14 @@ mod tests {
 
         assert!(
             !existence_probe_in_flight(&state, 0),
-            "移動のたびに往復を増やさない"
+            "a round trip must not be added on every move"
         );
         drop(held);
     }
 
-    // ── 暗号化書庫を開けなかったときの再試行（#1397）─────────────────────
+    // ── Retry when an encrypted archive could not be opened (#1397) ─────────────────────
 
-    /// `C:\secret.7z` の中を指す `archive://` パス。
+    /// An `archive://` path pointing inside `C:\secret.7z`.
     fn encrypted_archive_path() -> VirtualPath {
         VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::from_physical(PathBuf::from(r"C:\secret.7z"))),
@@ -3766,12 +4062,13 @@ mod tests {
         }
     }
 
-    /// 列挙が失敗したとき、`(尋ねられた内容, 預かっている鍵, 出されたエラー文言)` を返す。
+    /// When a listing fails, returns `(what was asked, the stored key, the error text shown)`.
     ///
-    /// エラーは**件数ではなく文言**で見る。尋ね直しに成功すると同じ場所へ開き直すが、テスト用の
-    /// 状態は provider を 1 つも持たない（`pane_test_support` の `Vec::new()`）ため、その
-    /// 開き直しが別のエラーを出す。件数で見るとそれを数えてしまい、**尋ね直したのに落ちた**と
-    /// 読めてしまう。見たいのは「元の失敗をそのまま報告していないこと」なので、そこを直接見る。
+    /// The errors are checked by **text, not by count**. When asking again succeeds, it reopens
+    /// the same place, but the test state has no provider at all (`Vec::new()` in
+    /// `pane_test_support`), so that reopen raises another error. Checking by count would count
+    /// that and read as **it failed even though it asked again**. What is wanted is "the original
+    /// failure is not reported as it is", so that is checked directly.
     fn complete_with(
         error: AppError,
         stored: Option<&str>,
@@ -3804,7 +4101,7 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        // 鍵のプロンプトは投函されるので、配送まで回す（#1942）。
+        // The key prompt is posted, so pump until it is delivered (#1942).
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -3833,10 +4130,11 @@ mod tests {
         (asked, stored, errors)
     }
 
-    /// **鍵が要る書庫を開こうとして失敗したら、尋ねて開き直す。**
+    /// **When opening an archive that needs a key fails, ask and reopen.**
     ///
-    /// ここは利用者が開こうとした結果が届く唯一の合流点。エラーを出して終わると、
-    /// ヘッダーを暗号化した 7z は**開く手段がまったく無くなる**。
+    /// This is the only merge point where the result of what the user tried to open arrives. If it
+    /// ended by showing an error, a 7z with encrypted headers would have **no way to be opened at
+    /// all**.
     #[test]
     fn a_password_protected_archive_prompts_instead_of_alerting() {
         let original = AppError::ArchivePasswordRequired("secret.7z".to_string());
@@ -3849,22 +4147,23 @@ mod tests {
                 "secret.7z".to_string(),
                 crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
             )],
-            "書庫名つき・初回として尋ねられていない"
+            "it was not asked with the archive name, as a first-time prompt"
         );
         assert_eq!(
             stored,
             Some("hunter2".to_string()),
-            "入力された鍵が預かられていない（開き直しても同じ失敗になる）"
+            "the entered key is not stored (reopening would fail the same way)"
         );
         assert!(
             !errors.contains(&reported),
-            "尋ね直せたのに元の失敗をそのまま報告している: {errors:?}"
+            "the original failure is reported as it is even though it could ask again: {errors:?}"
         );
     }
 
-    /// **間違っていた場合は、預かりを捨ててから「再入力」として尋ねる。**
+    /// **If it was wrong, drop the stored key and then ask as a "re-entry".**
     ///
-    /// 捨てないと、間違えた鍵がその書庫に貼り付いたまま一覧もプレビューも失敗し続ける。
+    /// If it were not dropped, the wrong key would stay stuck to that archive and both the listing
+    /// and the preview would keep failing.
     #[test]
     fn an_incorrect_password_is_dropped_before_asking_again() {
         let original = AppError::ArchivePasswordIncorrect("secret.7z".to_string());
@@ -3877,28 +4176,31 @@ mod tests {
                 "secret.7z".to_string(),
                 crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Retry
             )],
-            "「再入力」として尋ねられていない"
+            "it was not asked as a \"re-entry\""
         );
         assert_eq!(
             stored,
             Some("hunter2".to_string()),
-            "間違えた鍵が残っている（次の一覧も同じ鍵で失敗し続ける）"
+            "the wrong key remains (the next listing would keep failing with the same key)"
         );
         assert!(
             !errors.contains(&reported),
-            "尋ね直せたのに元の失敗をそのまま報告している: {errors:?}"
+            "the original failure is reported as it is even though it could ask again: {errors:?}"
         );
     }
 
-    /// **解決できないまま復元されたタブから届いた失敗でも尋ねる**（#1802）。
+    /// **It asks even for a failure that arrived from a tab restored without being resolved**
+    /// (#1802).
     ///
-    /// 前回終了時に書庫の中を開いていたタブは、FS を解決できないまま復元されうる——ネストした
-    /// 内側書庫は外側の鍵が要るので `resolve` の時点で `ArchivePasswordRequired` になり、それが
-    /// 埋め草（`UnresolvedFileSystem`）に包まれて届く。**包みはバリアントで振り分ける判定を
-    /// 素通りさせる**ので、剥がさずに照合すると鍵を尋ねずにエラーで終わる。
+    /// A tab that had the inside of an archive open at the previous exit can be restored without
+    /// its FS being resolved — a nested inner archive needs the outer key, so it becomes
+    /// `ArchivePasswordRequired` at the time of `resolve`, and that arrives wrapped in the
+    /// stand-in (`UnresolvedFileSystem`). **The wrapper lets the variant-based dispatch check pass
+    /// straight through**, so checking without stripping it ends with an error without asking for
+    /// the key.
     ///
-    /// 「再入力」の出し分けも同じ包み越しで決まることを、鍵違いの側で一緒に固定する（片方だけ
-    /// 剥がすと文言が入れ替わる）。
+    /// That the choice of "re-entry" is also decided through the same wrapper is pinned down
+    /// together on the wrong-key side (stripping only one of them would swap the wording).
     #[test]
     fn a_wrapped_password_failure_still_prompts() {
         for (inner, expect_retry, stored_before) in [
@@ -3924,21 +4226,23 @@ mod tests {
             assert_eq!(
                 asked,
                 vec![("secret.7z".to_string(), expect_prompt)],
-                "包まれた失敗で尋ねられていない（または初回/再入力の出し分けが逆）"
+                "it was not asked for a wrapped failure (or the choice between first-time and \
+                 re-entry is reversed)"
             );
             assert_eq!(
                 stored,
                 Some("hunter2".to_string()),
-                "入力された鍵が預かられていない"
+                "the entered key is not stored"
             );
         }
     }
 
-    /// **失敗したタブがアクティブでなければ尋ねない**（PR#1649 レビュー P2）。
+    /// **It does not ask if the failed tab is not the active one** (PR#1649 review P2).
     ///
-    /// 開き直しに使う `navigate_to_path` が動かすのは**そのペインのアクティブタブ**なので、
-    /// タブ A の列挙中に B へ切り替えていると、A の失敗で出したプロンプトの答えで **B が
-    /// A の行き先へ飛ぶ**。尋ねずに従来のエラーへ落とし、そのタブへ戻ってから開き直させる。
+    /// What `navigate_to_path`, used for the reopen, moves is **the active tab of that pane**, so
+    /// if the user switches to B during A's listing, the answer to the prompt shown for A's
+    /// failure makes **B jump to A's destination**. It falls to the conventional error without
+    /// asking, and lets the user reopen after returning to that tab.
     #[test]
     fn a_background_tab_failure_never_prompts() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -3949,13 +4253,13 @@ mod tests {
         attach_mock_list_view(&mut state);
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
 
-        // タブ A（index 0）で列挙中に、タブ B（index 1）へ切り替える。
+        // During the listing in tab A (index 0), switch to tab B (index 1).
         let job = JobId::from_raw(1);
         state.ui.pane_manager.panes[0].tabs[0].in_flight_listing = Some(job);
         let added = state.ui.pane_manager.panes[0]
             .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
         state.ui.pane_manager.panes[0].set_active_tab_index(added);
-        assert_ne!(added, 0, "タブが増えていない（この検査が空回りする）");
+        assert_ne!(added, 0, "no tab was added (this check would be vacuous)");
 
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
@@ -3970,7 +4274,8 @@ mod tests {
 
         assert!(
             dialogs.archive_password_calls.lock().unwrap().is_empty(),
-            "非アクティブタブの失敗でプロンプトが出ている（答えが別タブを動かす）"
+            "a prompt was shown for the failure of an inactive tab (the answer would move another \
+             tab)"
         );
         assert!(
             state
@@ -3981,12 +4286,13 @@ mod tests {
         );
     }
 
-    /// **ネストした書庫は、根の物理書庫ではなく自分自身の名前で尋ね、自分自身へ預ける**
-    /// （#1972）。
+    /// **A nested archive asks under its own name, not the root physical archive's, and stores the
+    /// key for itself** (#1972).
     ///
-    /// 根まで畳むと 3 つ同時に壊れる——(1) 預けた鍵が provider の引き当てに現れず、確定する
-    /// たびに同じプロンプトが出続ける (2) 外側の鍵と内側の鍵が同じ書庫として畳まれる
-    /// （#1961 の重複排除）(3) `inner.7z` の鍵を訊きながら `outer.zip` と表示する。
+    /// Collapsing it to the root breaks three things at once — (1) the stored key does not show up
+    /// in the provider's lookup, so the same prompt keeps appearing every time it is committed (2)
+    /// the outer key and the inner key are merged as the same archive (the deduplication of
+    /// #1961) (3) it displays `outer.zip` while asking for the key of `inner.7z`.
     #[test]
     fn a_nested_archive_asks_and_stores_for_the_inner_archive() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -3997,7 +4303,7 @@ mod tests {
         attach_mock_list_view(&mut state);
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
 
-        // `C:\outer.zip` の中の `inner.7z` のルート。
+        // The root of `inner.7z` inside `C:\outer.zip`.
         let nested = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::from_archive(
                 PathBuf::from(r"C:\outer.zip"),
@@ -4030,17 +4336,17 @@ mod tests {
                 "inner.7z".to_string(),
                 crate::presentation::dialogs::archive_password_dialog::ArchivePasswordPrompt::Required
             )],
-            "訊いている書庫の名前が最外殻になっている"
+            "the name of the archive being asked about is the outermost archive"
         );
-        let inner_identity =
-            crate::application::archive_password::identity_of(&nested).expect("内側の書庫の同一性");
+        let inner_identity = crate::application::archive_password::identity_of(&nested)
+            .expect("identity of the inner archive");
         assert_eq!(
             state
                 .services
                 .archive_password
                 .password_for_identity(&inner_identity),
             Some("hunter2".to_string()),
-            "内側の書庫の鍵が、その書庫の同一性へ預けられていない"
+            "the inner archive's key is not stored under that archive's identity"
         );
         assert_eq!(
             state
@@ -4048,21 +4354,22 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\outer.zip")),
             None,
-            "内側の書庫の鍵が最外殻の書庫の鍵として預けられている"
+            "the inner archive's key is stored as the key of the outermost archive"
         );
-        // **平坦化したパスでは引けない**（PR#1976 レビュー P1 の 2 件目）。物理の根と書庫の
-        // 中の成分では比較規則が違うので、1 本に繋いだ綴りは別物として扱う。
+        // **It cannot be looked up by a flattened path** (the second item of PR#1976 review P1).
+        // The comparison rules differ between the physical root and the components inside the
+        // archive, so a spelling joined into one path is treated as something different.
         assert_eq!(
             state
                 .services
                 .archive_password
                 .password_for(Path::new(r"C:\outer.zip\inner.7z")),
             None,
-            "平坦化したパスが内側の書庫の鍵を引き当てている"
+            "a flattened path looks up the inner archive's key"
         );
     }
 
-    /// 鍵のプロンプトを開く材料を、失敗したタブの `view_id` 付きで組む。
+    /// Builds the material for opening the key prompt, with the `view_id` of the failed tab.
     fn password_request(
         state: &WindowState,
         pane_idx: usize,
@@ -4082,10 +4389,12 @@ mod tests {
         }
     }
 
-    /// **投函してから配送されるまでにタブが閉じられていたら、尋ねずに畳む**（#1942 レビュー P2）。
+    /// **If the tab was closed between posting and delivery, dismiss without asking** (#1942
+    /// review P2).
     ///
-    /// 投函はキューの末尾に積まれるので、先に待っていたタブ閉鎖が先に処理されうる。控えた
-    /// 添字をそのまま使うと**別のタブを指すか範囲外**になり、失敗表示の側で落ちる。
+    /// A post is appended to the end of the queue, so a tab closure that was waiting earlier can be
+    /// processed first. Using the noted index as it is **points at another tab or out of range**,
+    /// and the failure display side crashes.
     #[test]
     fn a_closed_tab_drops_the_password_prompt() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -4096,7 +4405,8 @@ mod tests {
         attach_mock_list_view(&mut state);
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
 
-        // 失敗したのは 2 枚目のタブ。要求を組んでから閉じる（＝配送までに閉じられた形）。
+        // The one that failed is the second tab. Build the request and then close it (i.e. the
+        // shape of being closed before delivery).
         let tab_idx = state.ui.pane_manager.panes[0].add_tab(encrypted_archive_path());
         let request = password_request(&state, 0, tab_idx);
         assert!(state.ui.pane_manager.panes[0].remove_tab(tab_idx));
@@ -4108,11 +4418,11 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             0,
-            "閉じられたタブのために鍵を尋ねてはいけない"
+            "must not ask for a key on behalf of a closed tab"
         );
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "見せる相手が居ないのにエラーを出している"
+            "an error is shown even though there is no one to show it to"
         );
         assert!(
             state
@@ -4120,14 +4430,14 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z"))
                 .is_none(),
-            "尋ねていないのに鍵を預かっている"
+            "a key is stored even though nothing was asked"
         );
     }
 
-    /// **アクティブでないタブには尋ねず、失敗の表示へ落とす**（#1942 レビュー P2）。
+    /// **Do not ask an inactive tab; fall to the failure display** (#1942 review P2).
     ///
-    /// 開き直しに使う `navigate_to_path` が動かすのは**ペインのアクティブタブ**なので、
-    /// 切り替わったあとに尋ねると、答えた鍵で別のタブが書庫へ飛ぶ。
+    /// What `navigate_to_path`, used for the reopen, moves is **the pane's active tab**, so asking
+    /// after the switch would make another tab jump to the archive with the key that was answered.
     #[test]
     fn a_backgrounded_tab_gets_the_failure_instead_of_the_prompt() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -4138,7 +4448,7 @@ mod tests {
         attach_mock_list_view(&mut state);
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
 
-        // 失敗したのは 2 枚目。要求を組んだあとで 1 枚目へ切り替える。
+        // The one that failed is the second tab. Build the request, then switch to the first.
         let tab_idx = state.ui.pane_manager.panes[0].add_tab(encrypted_archive_path());
         let request = password_request(&state, 0, tab_idx);
         state.ui.pane_manager.panes[0].switch_tab(0);
@@ -4150,16 +4460,18 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             0,
-            "アクティブでないタブのために鍵を尋ねてはいけない"
+            "must not ask for a key on behalf of an inactive tab"
         );
         assert_eq!(
             dialogs.error_calls.lock().unwrap().len(),
             1,
-            "尋ねないなら、尋ねなかったときと同じ失敗の見せ方へ落とすこと"
+            "if it does not ask, it must fall to the same way of showing the failure as when it \
+             did not ask"
         );
     }
 
-    /// **中断したら従来どおりエラーを出す。** 黙って戻ると「読み込み中」のまま何も起きない。
+    /// **If aborted, show the error as before.** Returning silently would leave "Loading…" with
+    /// nothing happening.
     #[test]
     fn cancelling_the_prompt_falls_back_to_the_normal_error() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -4195,7 +4507,7 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z"))
                 .is_none(),
-            "中断したのに鍵が預かられている"
+            "a key is stored even though it was aborted"
         );
         let reported: Vec<String> = dialogs
             .error_calls
@@ -4210,15 +4522,16 @@ mod tests {
                     &AppError::ArchivePasswordRequired("secret.7z".to_string())
                 )
             ),
-            "中断したら従来どおり失敗を知らせるべき: {reported:?}"
+            "if aborted, the failure should be reported as before: {reported:?}"
         );
     }
 
-    /// 左右のペインが同じ暗号化書庫で失敗した状態（#1961 の到達条件）。
+    /// The state where the left and right panes both failed on the same encrypted archive (the
+    /// reachability condition of #1961).
     ///
-    /// 起動時の固定フォルダーは左右とも同じ場所を開く（#1472）ので、そこが暗号化書庫だと
-    /// **同じ書庫の失敗がペインごとに独立して届く**。両ペインにビューを差し込むのは、
-    /// 逆ペインが何を見せられたかまで見るため。
+    /// The pinned folder at startup opens the same place in both panes (#1472), so if that is an
+    /// encrypted archive, **the failure for the same archive arrives independently per pane**.
+    /// Views are plugged into both panes in order to look even at what the opposite pane was shown.
     fn dual_pane_password_state() -> (
         WindowState,
         Arc<crate::tests::mocks::MockDialogService>,
@@ -4238,7 +4551,8 @@ mod tests {
         (state, dialogs, other_placeholder)
     }
 
-    /// 鍵のプロンプトを**投函**する（配送は呼び出し側の `with_modal_pump` / 表示中フック）。
+    /// **Posts** the key prompt (delivery is up to the caller's `with_modal_pump` / the on-show
+    /// hook).
     fn post_password_prompt(window: HWND, request: ArchivePasswordRequest) {
         let posted = crate::presentation::windows::main_window::app_message::try_post_app_message(
             window,
@@ -4246,23 +4560,25 @@ mod tests {
                 request: Box::new(request),
             }),
         );
-        assert!(posted.is_ok(), "足場が投函を捕まえていない");
+        assert!(posted.is_ok(), "the scaffold did not capture the post");
     }
 
-    /// **同じ書庫について尋ねるのは 1 回**（#1961）。
+    /// **Ask about the same archive only once** (#1961).
     ///
-    /// 2 件は同時に積まれており、1 枚目のモーダルループが 2 件目をその場で配送する。つまり
-    /// 「開く前に預かり済みかを見る」だけでは取りこぼす——1 枚目はまだ鍵を預けていない。
-    /// ここは表示中フックでその形（開いている最中に 2 件目が届く）を作って固定する。
+    /// The two are queued at the same time, and the first modal loop delivers the second one on
+    /// the spot. That means merely "checking before opening whether the key is already stored"
+    /// misses it — the first has not stored the key yet. Here the on-show hook builds that shape
+    /// (the second arrives while the first is open) and pins it down.
     #[test]
     fn the_same_archive_is_asked_about_once_across_panes() {
         let (mut state, dialogs, _) = dual_pane_password_state();
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
-        // 1 枚目が開いている最中に、溜まっている投函を配送する（製品のモーダルループと同じ）。
+        // While the first is open, deliver the accumulated posts (the same as the product's modal
+        // loop).
         dialogs.set_archive_password_on_show(crate::tests::modal_pump::deliver_pending);
 
         with_modal_pump(&mut state, |state, window| {
-            // 右ペインぶんを先に積んでおく（＝左を開いている最中に届く）。
+            // Queue the right pane's one first (i.e. it arrives while the left is open).
             let other = password_request(state, 1, 0);
             post_password_prompt(window, other);
             let mine = password_request(state, 0, 0);
@@ -4272,7 +4588,7 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "同じ書庫の同じ鍵を 2 回入力させている"
+            "the same key for the same archive is being entered twice"
         );
         assert_eq!(
             state
@@ -4280,30 +4596,33 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z")),
             Some("hunter2".to_string()),
-            "入力された鍵が預かられていない"
+            "the entered key is not stored"
         );
-        // **待っていたペインも開き直している。** このテスト状態は書庫 provider を 1 つも持たない
-        // （`pane_test_support` の `Vec::new()`）ので、開き直しは左右どちらでも失敗し、その失敗が
-        // 1 件ずつ報告される。後続を黙って捨てるとここは 1 件にしかならず、製品では逆ペインが
-        // 「読み込み中」のまま固まる（#897 が塞いだ形）。
+        // **The waiting pane is reopened too.** This test state has no archive provider at all
+        // (`Vec::new()` in `pane_test_support`), so the reopen fails in both the left and the
+        // right, and each failure is reported one by one. If the follower were silently dropped,
+        // this would be only one, and in the product the opposite pane would stay stuck on
+        // "Loading…" (the shape #897 closed).
         assert_eq!(
             dialogs.error_calls.lock().unwrap().len(),
             2,
-            "待っていたペインが開き直されていない"
+            "the waiting pane was not reopened"
         );
     }
 
-    /// **中断したら、待っていたペインにも失敗を見せる。ただし知らせるのは 1 回**（#1961）。
+    /// **If aborted, show the failure to the waiting pane too. But notify only once** (#1961).
     ///
-    /// 見せないと逆ペインが「読み込み中」のまま固まる（#897 が塞いだ形）。かといって
-    /// ペインごとに知らせると、同じ書庫の同じ失敗でメッセージボックスが 2 枚出る。
+    /// Without showing it, the opposite pane would stay stuck on "Loading…" (the shape #897
+    /// closed). On the other hand, notifying per pane would pop up two message boxes for the same
+    /// failure of the same archive.
     #[test]
     fn cancelling_the_shared_prompt_shows_both_panes_but_notifies_once() {
         let (mut state, dialogs, other_placeholder) = dual_pane_password_state();
         dialogs.push_archive_password_result(None);
         dialogs.set_archive_password_on_show(crate::tests::modal_pump::deliver_pending);
-        // 逆ペインが**その書庫を表示しようとしている**形にする（起動時の固定フォルダーと同じ
-        // ——失敗したパスと表示中パスが一致してはじめてエラーの表示へ差し替わる, #897）。
+        // Make the opposite pane a shape that is **trying to display that archive** (the same as
+        // the pinned folder at startup — it switches to the error display only when the failed
+        // path matches the displayed path, #897).
         show_archive_in_pane(&mut state, 1);
 
         with_modal_pump(&mut state, |state, window| {
@@ -4316,34 +4635,38 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "中断したのに 2 回尋ねている"
+            "it asked twice even though it was aborted"
         );
         assert_eq!(
             dialogs.error_calls.lock().unwrap().len(),
             1,
-            "同じ書庫の同じ失敗をペインの数だけ知らせている"
+            "the same failure of the same archive is notified once per pane"
         );
         assert!(
             matches!(
                 &*other_placeholder.lock().unwrap(),
                 ViewPlaceholder::Error { .. }
             ),
-            "待っていたペインが「読み込み中」のまま置き去りになっている"
+            "the waiting pane is left behind on \"Loading\""
         );
     }
 
-    /// **答えに間に合わなかった列挙の失敗は、尋ねずに開き直す**（#1961 / PR#1971 レビュー P1）。
+    /// **The failure of a listing that missed the answer reopens without asking** (#1961 /
+    /// PR#1971 review P1).
     ///
-    /// 逆ペインの列挙は左と同時に走り出しているので、鍵なしのまま走り切る。その失敗の配送だけが
-    /// 入力確定の後になった回でも、尋ね直せば同じ鍵を 2 回入力させることになる。
+    /// The opposite pane's listing started running at the same time as the left's, so it runs to
+    /// the end without the key. Even when only the delivery of that failure came after the input
+    /// was committed, asking again would make the user enter the same key twice.
     ///
-    /// **入口から通す**（`handle_list_dir_complete` → 投函 → 配送）。配送だけを叩くと、
-    /// 「鍵を預けた瞬間に走っていたか」を判定する材料がどこで作られるかを見ないまま緑になる。
+    /// **Go through from the entry point** (`handle_list_dir_complete` → post → delivery). If only
+    /// the delivery were hit, it would stay green without looking at where the material that
+    /// decides "was it running at the moment the key was stored" is built.
     #[test]
     fn a_listing_that_missed_the_answer_reopens_without_asking() {
         let (mut state, dialogs, _) = dual_pane_password_state();
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
-        // 右ペインの列挙は左と同時に走り出しており、答えの時点でもまだ走っている。
+        // The right pane's listing started at the same time as the left's and is still running at
+        // the time of the answer.
         let left = JobId::from_raw(1);
         let right = JobId::from_raw(2);
         state.ui.pane_manager.panes[0]
@@ -4353,7 +4676,7 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(right);
 
-        // 左が先に失敗 → プロンプト → `hunter2` を確定。
+        // The left fails first → prompt → `hunter2` is committed.
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -4369,10 +4692,10 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "前提: 左で 1 回だけ尋ねられている"
+            "premise: it was asked only once, on the left"
         );
 
-        // 右の失敗はここで戻る（鍵なしで走り切ったぶん）。
+        // The right's failure comes back here (the one that ran to the end without the key).
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -4389,7 +4712,7 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "答えに間に合わなかった列挙のために、同じ鍵をもう一度尋ねている"
+            "the same key is asked again for a listing that missed the answer"
         );
         assert_eq!(
             state
@@ -4397,25 +4720,28 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z")),
             Some("hunter2".to_string()),
-            "遅れて戻った失敗が、正しい鍵を巻き添えで消している"
+            "the late-returning failure collaterally erases the correct key"
         );
     }
 
-    /// **中断も決着である**（#1961 / PR#1971 レビュー P1）。
+    /// **An abort is also a settlement** (#1961 / PR#1971 review P1).
     ///
-    /// 中断した時点でまだ走っている同じ書庫の列挙は、中断より前の鍵で走り切っている。その失敗が
-    /// 遅れて届いたときに同じ問いを立て直すと、利用者は一度「要らない」と答えたのにもう一度
-    /// 訊かれ、断ればエラーの知らせも 2 回出る（#1961 の症状そのもの）。**尋ね直さず表示だけ**へ
-    /// 落とす。
+    /// A listing of the same archive that is still running at the moment of the abort has run to
+    /// the end with the key from before the abort. If the same question were raised again when
+    /// that failure arrives late, the user who once answered "not needed" would be asked again,
+    /// and on declining the error notification would also appear twice (the very symptom of
+    /// #1961). It falls to **display only, without asking again**.
     ///
-    /// モーダル中に届いた後続（`waiting` へ積まれる側）とは**別の経路**なので、そちらを見る
-    /// `cancelling_the_shared_prompt_shows_both_panes_but_notifies_once` では固定できない。
+    /// This is a **different route** from the follower that arrived during the modal (the side
+    /// queued into `waiting`), so it cannot be pinned down by
+    /// `cancelling_the_shared_prompt_shows_both_panes_but_notifies_once`, which looks at that one.
     #[test]
     fn a_listing_that_missed_the_cancellation_is_shown_without_asking_again() {
         let (mut state, dialogs, other_placeholder) = dual_pane_password_state();
         dialogs.push_archive_password_result(None);
-        // 逆ペインも**その書庫を表示しようとしている**形（失敗した列挙が表示中パスのもので
-        // ないと、エラーの表示へ差し替わらない, #897）。
+        // The opposite pane is also a shape that is **trying to display that archive** (unless the
+        // failed listing is for the displayed path, it does not switch to the error display,
+        // #897).
         show_archive_in_pane(&mut state, 1);
 
         let left = JobId::from_raw(1);
@@ -4427,7 +4753,7 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(right);
 
-        // 左が失敗 → プロンプト → 中断。右のジョブはまだ走っている。
+        // The left fails → prompt → abort. The right's job is still running.
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -4443,15 +4769,15 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "前提: 左で 1 回だけ尋ねて中断した"
+            "premise: it asked only once, on the left, and was aborted"
         );
         assert_eq!(
             dialogs.error_calls.lock().unwrap().len(),
             1,
-            "前提: 中断の知らせは 1 回"
+            "premise: the abort was notified once"
         );
 
-        // 右の失敗が遅れて届く。
+        // The right's failure arrives late.
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -4468,35 +4794,39 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "中断した後なのに、遅れて届いた失敗が同じ書庫の鍵をもう一度尋ねている"
+            "even though it was aborted, the late-arriving failure asks for the same archive's key \
+             again"
         );
         assert_eq!(
             dialogs.error_calls.lock().unwrap().len(),
             1,
-            "同じ書庫の同じ失敗を 2 回知らせている"
+            "the same failure of the same archive is notified twice"
         );
         assert!(
             matches!(
                 &*other_placeholder.lock().unwrap(),
                 ViewPlaceholder::Error { .. }
             ),
-            "遅れて届いたペインが「読み込み中」のまま置き去りになっている"
+            "the pane that was reached late is left behind on \"Loading\""
         );
     }
 
-    /// **開き直した先がまた「鍵が要る」で戻ったら、今度は尋ねる**（#1961）。
+    /// **If the reopened destination comes back with "key required" again, ask this time**
+    /// (#1961).
     ///
-    /// ここが無条件の使い回しになると、鍵を預かったまま `ArchivePasswordRequired` が戻り続ける
-    /// 形——空の鍵は正当な預かり値だが provider へ渡せば「鍵が要る」で戻る——で列挙と開き直しが
-    /// **無限に回る**。止まるのはジョブの同一性による: 控えてあるのは鍵を預けた瞬間に走っていた
-    /// ジョブだけで、開き直しが投入する新しいジョブは載っていない。
+    /// If this were an unconditional reuse, in the shape where `ArchivePasswordRequired` keeps
+    /// coming back while a key is stored — an empty key is a legitimate stored value, but handed
+    /// to the provider it comes back as "key required" — the listing and the reopen would **loop
+    /// forever**. What stops it is job identity: what is noted is only the job that was running at
+    /// the moment the key was stored, and the new job the reopen submits is not on it.
     ///
-    /// **入口から通す**（`handle_list_dir_complete`）。印を直に立てて配送だけを叩くと、
-    /// 何が印を消しているのかを一度も通らないまま緑になる。
+    /// **Go through from the entry point** (`handle_list_dir_complete`). If the mark were set
+    /// directly and only the delivery hit, it would stay green without ever passing through what
+    /// clears the mark.
     #[test]
     fn the_reopen_that_fails_again_is_asked_about() {
         let (mut state, dialogs, _) = dual_pane_password_state();
-        // 1 枚目（左）と、開き直しが失敗したあとの 2 枚目（右）で 2 回ぶん。
+        // Two rounds' worth: the first (left) and the second (right) after the reopen fails.
         dialogs.push_archive_password_result(Some(String::new()));
         dialogs.push_archive_password_result(Some("hunter2".to_string()));
         let left = JobId::from_raw(1);
@@ -4509,8 +4839,8 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(right);
 
-        // 左が失敗 → プロンプト → 空の鍵を確定（預かるが、provider は「鍵が要る」で戻す鍵）。
-        // 右のジョブが控えられる。
+        // The left fails → prompt → an empty key is committed (it is stored, but the provider
+        // returns "key required" for it). The right's job is noted.
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -4524,7 +4854,7 @@ mod tests {
             )
         });
 
-        // 右の失敗（控えてあるぶん）→ 尋ねずに開き直す。
+        // The right's failure (the noted one) → reopen without asking.
         with_modal_pump(&mut state, |state, window| {
             DirectoryListingController::handle_list_dir_complete(
                 state,
@@ -4540,10 +4870,11 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "前提: 控えてあるぶんは尋ねずに開き直している"
+            "premise: the noted one is reopened without asking"
         );
 
-        // その開き直しのジョブがまた「鍵が要る」で戻る。**ここは尋ねなければ止まらない。**
+        // That reopen's job comes back with "key required" again. **Unless it asks here, it does
+        // not stop.**
         state.ui.pane_manager.panes[1]
             .active_tab_mut()
             .in_flight_listing = Some(reopened);
@@ -4563,18 +4894,21 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             2,
-            "開き直しの失敗まで使い回している（尋ねる機会が来ないまま回り続ける）"
+            "even the failure of the reopen is reused (it keeps looping without a chance to ask)"
         );
     }
 
-    /// **鍵違いで尋ね直すときは、通らなかった鍵を捨ててから尋ねる**（#1397 の規律）。
+    /// **When asking again after a wrong key, drop the key that did not pass and then ask** (the
+    /// discipline of #1397).
     ///
-    /// 捨てないと、間違えた鍵がその書庫に貼り付いて一覧もプレビューも失敗し続ける。捨てる場所を
-    /// 投函時から尋ねる直前へ移した（#1961）ので、ここで固定する。
+    /// If it were not dropped, the wrong key would stick to that archive and both the listing and
+    /// the preview would keep failing. The place where it is dropped was moved from the time of
+    /// posting to just before asking (#1961), so it is pinned down here.
     #[test]
     fn the_rejected_password_is_dropped_just_before_asking_again() {
         let (mut state, dialogs, _) = dual_pane_password_state();
-        // 中断して終わる（答えると預かりが上書きされて、捨てたかどうかが見えない）。
+        // It ends with an abort (if it were answered, the stored key would be overwritten and
+        // whether it was dropped could not be seen).
         dialogs.push_archive_password_result(None);
         state.services.archive_password.set(
             &crate::domain::archive_identity::ArchiveIdentity::physical(PathBuf::from(
@@ -4592,7 +4926,7 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "前提: 尋ねている"
+            "premise: it is asking"
         );
         assert!(
             state
@@ -4600,15 +4934,16 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z"))
                 .is_none(),
-            "通らなかった鍵が預かりに残っている"
+            "the key that did not pass remains in the stored keys"
         );
     }
 
-    /// **投函の時点では捨てない**（#1961）。
+    /// **Do not drop it at the time of posting** (#1961).
     ///
-    /// 捨ててしまうと、同じ書庫を先に尋ねた別ペインの**正しい鍵**まで消える——左右の再列挙が
-    /// 前後してずれた回に、遅れて戻った側の失敗が巻き添えにする。消えれば尋ね直しになるうえ、
-    /// まだ開き直していなかった側も鍵を失って失敗する。
+    /// If it were dropped, even the **correct key** of another pane that asked about the same
+    /// archive first would be erased — when the re-listings of the left and right come out of
+    /// step, the failure on the side that returned late collaterally erases it. Once erased, it
+    /// becomes an ask-again, and the side that had not yet reopened also loses its key and fails.
     #[test]
     fn a_late_retry_failure_keeps_the_password_another_pane_just_stored() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -4617,7 +4952,7 @@ mod tests {
             crate::tests::mocks::MockFileSystem::new(vec![]),
         ));
         attach_mock_list_view(&mut state);
-        // 先に別ペインが答えた鍵が預かられている状態。
+        // The state where the key that another pane answered earlier is stored.
         state.services.archive_password.set(
             &crate::domain::archive_identity::ArchiveIdentity::physical(PathBuf::from(
                 r"C:\secret.7z",
@@ -4630,7 +4965,8 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        // 遅れて戻った「鍵違い」の失敗。**投函だけ**を見るので配送は回さない。
+        // A late-returning "wrong key" failure. Only the **post** is looked at, so delivery is not
+        // pumped.
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             HWND(std::ptr::null_mut()),
@@ -4648,17 +4984,18 @@ mod tests {
                 .archive_password
                 .password_for(Path::new(r"C:\secret.7z")),
             Some("right".to_string()),
-            "先に答えられた鍵が、遅れて戻った失敗に巻き添えで消されている"
+            "the key answered earlier is collaterally erased by the late-returning failure"
         );
         assert!(
             dialogs.archive_password_calls.lock().unwrap().is_empty(),
-            "前提: ここは投函だけで、まだ尋ねていない"
+            "premise: this is only a post, and nothing has been asked yet"
         );
     }
 
-    /// **書庫の同一性は預かり所と同じ比較器で見る**（#958 / #1961）。
+    /// **Archive identity is compared with the same comparator as the custodian** (#958 / #1961).
     ///
-    /// `PathBuf` の `==` に戻すと綴り違いで別物になり、同じ書庫なのに 2 回尋ねる。
+    /// If it went back to `PathBuf`'s `==`, a different spelling would make it a different thing,
+    /// and the same archive would be asked about twice.
     #[test]
     fn the_same_archive_spelled_differently_still_waits_for_the_open_prompt() {
         let (mut state, dialogs, _) = dual_pane_password_state();
@@ -4678,12 +5015,12 @@ mod tests {
         assert_eq!(
             dialogs.archive_password_calls.lock().unwrap().len(),
             1,
-            "綴りが違うだけの同じ書庫を別物として扱っている"
+            "the same archive that differs only in spelling is treated as a different one"
         );
     }
 
-    /// **対照: 別の書庫は別に尋ねる。** 畳みすぎると、2 つ目の書庫が鍵を尋ねられないまま
-    /// 開けなくなる。
+    /// **Contrast: a different archive is asked separately.** If merged too much, the second
+    /// archive could not be opened without ever being asked for a key.
     #[test]
     fn a_different_archive_still_gets_its_own_prompt() {
         let (mut state, dialogs, _) = dual_pane_password_state();
@@ -4712,14 +5049,16 @@ mod tests {
         assert_eq!(
             asked,
             vec!["secret.7z".to_string(), "another.7z".to_string()],
-            "別の書庫まで畳んでいる（鍵を尋ねられないまま開けなくなる）"
+            "even a different archive is merged (it could not be opened without being asked for a \
+             key)"
         );
     }
 
-    /// `pane_idx` のアクティブタブが暗号化書庫を**表示しようとしている**状態にする。
+    /// Puts the active tab of `pane_idx` into a state where it is **trying to display** the
+    /// encrypted archive.
     ///
-    /// 失敗の表示（#897）は「失敗した列挙が表示中パスのものだったとき」だけ差し替わるので、
-    /// ここを揃えないとプレースホルダーの検査が空回りする。
+    /// The failure display (#897) switches only "when the failed listing was for the displayed
+    /// path", so unless this is aligned, the placeholder check would be vacuous.
     fn show_archive_in_pane(state: &mut WindowState, pane_idx: usize) {
         state.ui.pane_manager.panes[pane_idx]
             .active_tab_mut()
@@ -4727,8 +5066,9 @@ mod tests {
             .set_current_path_for_test(encrypted_archive_path());
     }
 
-    /// **対照: 書庫でない場所の失敗では尋ねない。** 述語が広すぎると、ローカルフォルダーの
-    /// 権限エラーにまでパスワード入力が出る。
+    /// **Contrast: a failure at a place that is not an archive does not ask.** If the predicate
+    /// were too broad, even a permission error on a local folder would bring up a password
+    /// prompt.
     #[test]
     fn a_non_archive_failure_never_prompts() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state_observing_dialogs;
@@ -4757,13 +5097,14 @@ mod tests {
 
         assert!(
             dialogs.archive_password_calls.lock().unwrap().is_empty(),
-            "書庫でない失敗でパスワードを尋ねている"
+            "a password is asked for a failure that is not an archive's"
         );
     }
 
-    /// 表示中のクラウドフォルダーの列挙が「確かに無い」で失敗したら、**エラーを出さずに**
-    /// 祖先へ移る確認を起こす。Graph / Dropbox / Box / WebDAV / SFTP / FTP は削除済み
-    /// フォルダーの列挙が 404 相当で失敗するため、現状はここでモーダルが出ていた。
+    /// When the listing of the displayed cloud folder fails with "certainly does not exist", it
+    /// triggers the check for moving to an ancestor **without showing an error**. On Graph /
+    /// Dropbox / Box / WebDAV / SFTP / FTP, listing a deleted folder fails with the equivalent of
+    /// a 404, so a modal used to appear here at present.
     #[test]
     fn a_missing_cloud_folder_falls_back_instead_of_alerting() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -4798,12 +5139,14 @@ mod tests {
         assert_eq!(next_probe(&rx).path, PathBuf::from("id3"));
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "自分が消えただけならエラーは出さず祖先へ移る"
+            "if it is merely that the folder itself vanished, no error is shown and it moves to an \
+             ancestor"
         );
     }
 
-    /// 対照: **判定不能**（認証切れ・通信断）では従来どおりエラーを出し、確認も起こさない。
-    /// ここを一緒に伏せると、トークンが切れただけで「無反応のまま何も起きない」ことになる。
+    /// Contrast: for **undeterminable** cases (expired authentication, lost connection), the error
+    /// is shown as before and no check is triggered. If this were suppressed too, merely an
+    /// expired token would mean "no response, nothing happens".
     #[test]
     fn an_auth_failure_on_a_cloud_folder_still_alerts() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -4825,7 +5168,8 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        // 通知は `AppMessage::NotifyUser` の投函になった（#1957）ので、配送まで回して観測する。
+        // The notification became a post of `AppMessage::NotifyUser` (#1957), so pump until it is
+        // delivered and observe.
         crate::tests::modal_pump::with_modal_pump(&mut state, |s, w| {
             DirectoryListingController::handle_list_dir_complete(
                 s,
@@ -4841,18 +5185,19 @@ mod tests {
 
         assert!(
             !dialogs.error_calls.lock().unwrap().is_empty(),
-            "判定不能は失敗として知らせる"
+            "undeterminable is notified as a failure"
         );
         assert!(
             !existence_probe_in_flight(&state, 0),
-            "判定不能では表示中フォルダーから動かさない"
+            "when undeterminable, it does not move away from the displayed folder"
         );
         drop(held);
     }
 
-    /// 一覧のナビゲーションが要求へ載せる材料（#2265）は、設定とアクティブタブの一時上書きの
-    /// **両方**を運ぶ。落ちる条件: 上書きを落とす（検索結果の「隠しファイルを表示」トグルが
-    /// 再列挙で効かなくなる）／設定を落とす（フォルダー別の設定が一覧に効かなくなる）。
+    /// The material that a listing navigation puts on the request (#2265) carries **both** the
+    /// settings and the active tab's temporary override. Fails when: the override is dropped (the
+    /// search results' "Show hidden files" toggle stops taking effect on a re-listing) / the
+    /// settings are dropped (per-folder settings stop taking effect on the listing).
     #[test]
     fn tab_visibility_source_carries_config_and_tab_override() {
         let mut state = create_test_state();
@@ -4870,11 +5215,11 @@ mod tests {
         let source = DirectoryListingController::tab_visibility_source(&state, 0);
         assert!(
             source.resolve(&search).show_hidden,
-            "アクティブタブの一時上書きが材料に載っていない"
+            "the active tab's temporary override is not on the material"
         );
         assert!(
             source.resolve(&folder).show_hidden,
-            "フォルダー別の設定が材料に載っていない"
+            "the per-folder settings are not on the material"
         );
     }
 
@@ -4882,7 +5227,7 @@ mod tests {
     fn resolve_saved_view_mode_skips_search_even_with_global_default_grid() {
         use crate::presentation::itemviews::item_list_view::ViewMode;
         let mut state = create_test_state();
-        // グローバル既定を Grid にする（#535 レビュー: search:// にこれを適用してはならない）。
+        // Make the global default Grid (#535 review: this must not be applied to search://).
         let config = crate::domain::config::AppConfig {
             view_defaults: Some(crate::domain::config::ViewProperties {
                 view_mode: Some("grid".to_string()),
@@ -4892,17 +5237,18 @@ mod tests {
         };
         state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
 
-        // 通常フォルダーはグローバル既定 Grid を受ける。
+        // An ordinary folder receives the global default Grid.
         let folder = VirtualPath::from_physical(PathBuf::from("C:\\pics"));
         assert_eq!(
             DirectoryListingController::resolve_saved_view_mode(&state, &folder),
             Some(ViewMode::Grid)
         );
-        // search:// は一時ビューのため既定 Grid を適用せず常に None（＝詳細・場所列/ゲートを乱さない）。
+        // search:// is a temporary view, so the default Grid is not applied and it is always None
+        // (i.e. it does not disturb Details / the Location column / the gate).
         let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
         assert!(
             search.search_base().is_some(),
-            "search:// を構築できていること"
+            "search:// must be constructed"
         );
         assert_eq!(
             DirectoryListingController::resolve_saved_view_mode(&state, &search),
@@ -4910,11 +5256,12 @@ mod tests {
         );
     }
 
-    /// 保存済み可視カラムに「状態」列を持つフォルダーへ移ると、**ストリーミング初回バッチの
-    /// 時点で**同期状態の解決ゲートが立つ（#1105）。
+    /// When moving to a folder whose saved visible columns include the "Status" column, the sync
+    /// status resolution gate goes up **at the time of the first streaming batch** (#1105).
     ///
-    /// 列挙完了（`apply_items_to_pane`→`seed_roles_updater_for_pane`）まで待つと、その間ずっと
-    /// 空セルのままになる。サムネイルゲート（#535）を初回バッチで更新しているのと同じ理由。
+    /// If it waited until the listing completes (`apply_items_to_pane` →
+    /// `seed_roles_updater_for_pane`), the cells would stay empty the whole time. It is the same
+    /// reason the thumbnail gate (#535) is updated on the first batch.
     #[test]
     fn handle_list_dir_partial_enables_sync_status_gate_for_a_folder_with_the_status_column() {
         let mut state = create_test_state();
@@ -4945,26 +5292,29 @@ mod tests {
 
         assert!(
             sync_status_role_submitted(&state, 0),
-            "初回バッチの時点で「状態」列の解決が投入されること"
+            "the resolution of the \"Status\" column must be submitted at the time of the first \
+             batch"
         );
     }
 
-    /// 逆向き: 「状態」列を持たないフォルダーへ移ると、初回バッチの時点でゲートが下りる（#1105）。
-    /// 旧フォルダーのゲートが残ると、列が無いのに可視アイテムごとのシェル I/O が走り続ける。
+    /// The other direction: when moving to a folder without the "Status" column, the gate goes
+    /// down at the time of the first batch (#1105). If the old folder's gate remained, shell I/O
+    /// per visible item would keep running even though there is no column.
     #[test]
     fn handle_list_dir_partial_disables_sync_status_gate_for_a_folder_without_the_status_column() {
         let mut state = create_test_state();
         attach_mock_list_view_with_viewport(&mut state, 5);
         enable_role_resolve_jobs(&mut state);
         let fs = state.services.file_system.clone();
-        // 遷移元フォルダーでゲートが立っていた状態を作る。
+        // Build the state where the gate was up in the source folder.
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         state.ui.roles_updater.set_column_roles(
             view_id,
             vec![crate::application::roles_updater::RoleKind::SyncStatus],
         );
 
-        // 保存設定なし＝既定表示（「状態」列は含まない）のフォルダーへ移る。
+        // Move to a folder with no saved settings = default display (which does not include the
+        // "Status" column).
         let job = JobId::from_raw(1);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -4981,16 +5331,17 @@ mod tests {
 
         assert!(
             icon_role_submitted(&state, 0),
-            "アイコン解決は従来どおり投入される（ゲート判定の前提確認）"
+            "icon resolution is submitted as before (confirming the premise of the gate check)"
         );
         assert!(
             !sync_status_role_submitted(&state, 0),
-            "列が無いフォルダーでは初回バッチの時点で投入しない"
+            "for a folder without the column, nothing is submitted at the time of the first batch"
         );
     }
 
-    /// job_id が一致する初回バッチは navigator を早期確定し（`begin_navigation`）、
-    /// `streaming_listing` を立ててモデルを差し替える。照合の識別能（＝正常経路）を示す。
+    /// A first batch whose job_id matches commits the navigator early (`begin_navigation`), sets
+    /// `streaming_listing`, and swaps the model. It shows the discriminating power of the check
+    /// (i.e. the normal route).
     #[test]
     fn handle_list_dir_partial_first_batch_early_commits() {
         let mut state = create_test_state();
@@ -5013,14 +5364,15 @@ mod tests {
         );
 
         let tab = state.ui.pane_manager.panes[0].active_tab();
-        // 初回バッチ到着で navigator が遷移先へ早期確定している (#557)。
+        // On the arrival of the first batch the navigator has been committed early to the
+        // destination (#557).
         assert_eq!(
             tab.navigator.get_current_path().as_physical_path().unwrap(),
             &PathBuf::from("C:\\target")
         );
-        // streaming 追跡が当該 job で立つ。
+        // The streaming tracking is set for that job.
         assert_eq!(tab.streaming_listing, Some(job));
-        // モデルがバッチ内容へ差し替わっている。
+        // The model has been swapped to the batch contents.
         let names: Vec<_> = model_items
             .lock()
             .unwrap()
@@ -5030,15 +5382,15 @@ mod tests {
         assert_eq!(names, vec!["a.txt".to_string(), "b.txt".to_string()]);
     }
 
-    /// 旧 job のバッチが新ナビゲーション開始後に遅延到着しても破棄され、navigator も
-    /// モデルも汚染されないこと（split-brain 回帰の中核）。
+    /// Even if an old job's batch arrives late after a new navigation started, it is discarded and
+    /// neither the navigator nor the model is polluted (the core of the split-brain regression).
     #[test]
     fn handle_list_dir_partial_discards_stale_job() {
         let mut state = create_test_state();
         let model_items = attach_mock_list_view(&mut state);
         let fs = state.services.file_system.clone();
 
-        // 現在は新ジョブ job_new を待っている状態（旧ジョブ job_old は差し替え済み）。
+        // It is currently waiting for the new job job_new (the old job job_old has been replaced).
         let job_old = JobId::from_raw(1);
         let job_new = JobId::from_raw(2);
         state.ui.pane_manager.panes[0]
@@ -5051,7 +5403,7 @@ mod tests {
             .get_current_path()
             .clone();
 
-        // 旧ジョブ job_old のバッチが遅れて到着する。
+        // The batch of the old job job_old arrives late.
         DirectoryListingController::handle_list_dir_partial(
             &mut state,
             ListDirPartial {
@@ -5063,17 +5415,18 @@ mod tests {
         );
 
         let tab = state.ui.pane_manager.panes[0].active_tab();
-        // navigator は旧パスへ早期確定していない（現在パス不変）。
+        // The navigator has not been committed early to the old path (current path unchanged).
         assert_eq!(tab.navigator.get_current_path(), &path_before);
-        // streaming 追跡は立たない（旧ジョブは破棄された）。
+        // The streaming tracking is not set (the old job was discarded).
         assert_eq!(tab.streaming_listing, None);
-        // in_flight は新ジョブのまま。
+        // in_flight stays the new job.
         assert_eq!(tab.in_flight_listing, Some(job_new));
-        // モデルへ stale 項目が入っていない。
+        // No stale items went into the model.
         assert!(model_items.lock().unwrap().is_empty());
     }
 
-    /// 旧 job の完了通知が遅延到着しても破棄され、navigator が旧結果へコミットされないこと。
+    /// Even if an old job's completion notification arrives late, it is discarded and the
+    /// navigator is not committed to the old result.
     #[test]
     fn handle_list_dir_complete_discards_stale_job() {
         let mut state = create_test_state();
@@ -5092,7 +5445,7 @@ mod tests {
             .get_current_path()
             .clone();
 
-        // 旧ジョブ job_old の完了結果（遷移先 C:\stale）が遅れて到着する。
+        // The completion result of the old job job_old (destination C:\stale) arrives late.
         let stale_path = VirtualPath::from_physical(PathBuf::from("C:\\stale"));
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
@@ -5113,15 +5466,17 @@ mod tests {
         );
 
         let tab = state.ui.pane_manager.panes[0].active_tab();
-        // 旧結果は破棄され、navigator は現在パスのまま・in_flight も新ジョブのまま。
+        // The old result is discarded; the navigator stays at the current path and in_flight stays
+        // the new job.
         assert_eq!(tab.navigator.get_current_path(), &path_before);
         assert_eq!(tab.in_flight_listing, Some(job_new));
     }
 
-    /// 新規タブの初回列挙（`NavKind::Settle`）もアドレス履歴へ登録すること（#2013）。
+    /// The first listing of a new tab (`NavKind::Settle`) must also be registered in the address
+    /// history (#2013).
     ///
-    /// 登録判定を `Push` だけに絞ったままだと、新規タブで開いた場所がアドレスバーの
-    /// 履歴プルダウンに一度も載らない。
+    /// If the registration check stayed narrowed to `Push` only, a place opened in a new tab would
+    /// never appear in the address bar's history dropdown.
     #[test]
     fn handle_list_dir_complete_registers_a_settled_tab_in_the_address_history() {
         let mut state = create_test_state();
@@ -5143,7 +5498,8 @@ mod tests {
                 .get_history()
                 .unwrap()
                 .contains(&canonical),
-            "登録前から含まれていると、この完了で登録されたと確かめられない"
+            "if it is already included before registration, it cannot be confirmed that this \
+             completion registered it"
         );
 
         DirectoryListingController::handle_list_dir_complete(
@@ -5171,16 +5527,19 @@ mod tests {
                 .get_history()
                 .unwrap()
                 .contains(&canonical),
-            "Settle（新規タブの初回列挙）もアドレス履歴へ登録されること"
+            "Settle (the first listing of a new tab) must also be registered in the address history"
         );
     }
 
-    /// 隠れたタブへ届いた `Settle` の完了もアドレス履歴へ登録する（PR#2058 レビュー）。
+    /// The completion of a `Settle` that reached a hidden tab is also registered in the address
+    /// history (PR#2058 review).
     ///
-    /// 背景タブを活性化して Settle を投入し、完了前に別タブへ切り替えるとジョブは生き残り、
-    /// 完了は隠れたタブへ届く。可視のタブだけ登録すると、印は落ちているのにその場所が履歴に
-    /// 載らず、再活性化しても `Replace` で二度と登録されない。登録するのは**そのタブの**場所で、
-    /// 見えているタブの場所ではない。
+    /// If a background tab is activated and a Settle is submitted, and the user switches to
+    /// another tab before it completes, the job survives and the completion reaches the hidden
+    /// tab. If only a visible tab were registered, the mark would be dropped but that place would
+    /// not appear in the history, and even on reactivation it would never be registered because
+    /// it is a `Replace`. What is registered is **that tab's** location, not the location of the
+    /// visible tab.
     #[test]
     fn handle_list_dir_complete_registers_a_settled_listing_that_lands_on_a_hidden_tab() {
         let mut state = create_test_state();
@@ -5192,7 +5551,7 @@ mod tests {
         assert_ne!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             hidden,
-            "前提: 足したタブは隠れている"
+            "premise: the added tab is hidden"
         );
         let job = JobId::from_raw(1);
         {
@@ -5227,21 +5586,23 @@ mod tests {
         let history = state.services.history_manager.get_history().unwrap();
         assert!(
             history.contains(&hidden_path.to_canonical_url()),
-            "隠れたタブへ届いた Settle の完了も、そのタブの場所を履歴へ載せる"
+            "the completion of a Settle that reached a hidden tab also puts that tab's location \
+             in the history"
         );
         assert!(
             !history.contains(&visible_canonical),
-            "登録するのは完了したタブの場所であって、見えているタブの場所ではない"
+            "what is registered is the location of the completed tab, not the location of the \
+             visible tab"
         );
         assert!(
             !state.ui.pane_manager.panes[0].tabs[hidden].deferred_settle,
-            "登録まで済んだので印は落ちる"
+            "registration is done, so the mark is dropped"
         );
     }
 
-    /// 背景タブの印 `deferred_settle`（#2054）は列挙が**成功したとき**に落とし、失敗では残す
-    /// （PR#2058 レビュー P2）。失敗で落とすと、NAS 障害の後の F5 が `Replace` になって
-    /// その場所が履歴に載らないまま終わる。
+    /// The background tab's mark `deferred_settle` (#2054) is dropped **when the listing
+    /// succeeds** and kept on failure (PR#2058 review P2). If it were dropped on failure, the F5
+    /// after a NAS outage would become a `Replace` and that place would end up not in the history.
     #[test]
     fn handle_list_dir_complete_drops_the_deferred_settle_mark_only_on_success() {
         fn mark_after(result: Result<(), AppError>) -> bool {
@@ -5277,20 +5638,22 @@ mod tests {
 
         assert!(
             mark_after(Err(AppError::PermissionDenied("C:\\bg".to_string()))),
-            "失敗では印を残す（次の再列挙が履歴登録の再試行になる）"
+            "on failure the mark is kept (the next re-listing becomes a retry of the history \
+             registration)"
         );
         assert!(
             !mark_after(Ok(())),
-            "成功したら印を落とす（以後の F5 は Replace）"
+            "on success the mark is dropped (later F5s are Replace)"
         );
     }
 
-    /// `Settle` の完了ではフォーカスを動かさない（#2054）。対照として `Push` は動かす。
+    /// The completion of a `Settle` does not move the focus (#2054). By contrast, a `Push` does.
     ///
-    /// 背景タブの活性化は `TabFocus::KeepUnlessHidden`（#1712 の合流・#1498 のドラッグ滞留）で
-    /// 「アドレス欄やツリーに手を置いたまま」を守っている。初回列挙が `Settle` になったことで
-    /// `kind != Replace` の条件がそれを列挙完了の瞬間に一覧へ引き寄せてしまうので、
-    /// フォーカス調整は場所が動いた `Push | Back | Forward` に限る。
+    /// Activating a background tab protects "keeping the hand on the address field or the tree"
+    /// with `TabFocus::KeepUnlessHidden` (the merge of #1712 and the drag dwell of #1498). Because
+    /// the first listing became a `Settle`, the `kind != Replace` condition would pull it to the
+    /// list at the very moment the listing completes, so focus adjustment is limited to
+    /// `Push | Back | Forward`, where the location moved.
     #[test]
     fn handle_list_dir_complete_leaves_focus_alone_for_a_settled_listing() {
         fn set_focus_calls_after(kind: NavKind) -> usize {
@@ -5333,18 +5696,20 @@ mod tests {
         assert_eq!(
             set_focus_calls_after(NavKind::Push),
             1,
-            "対照: 場所が動いた Push は完了時に一覧へフォーカスを寄せる"
+            "contrast: a Push, where the location moved, pulls the focus to the list on completion"
         );
         assert_eq!(
             set_focus_calls_after(NavKind::Settle),
             0,
-            "Settle は開いた時点／活性化時点のフォーカス（KeepUnlessHidden）を上書きしない"
+            "Settle does not overwrite the focus at the time of opening / activation \
+             (KeepUnlessHidden)"
         );
     }
 
-    // ─── ドライブ記憶（#1350） ────────────────────────────────────────────
+    // ─── Drive memory (#1350) ────────────────────────────────────────────
 
-    /// 通常のナビゲーション（`Push`）が確定したら、そのタブの現在パスのドライブへ記録すること。
+    /// When an ordinary navigation (`Push`) is committed, it must be recorded for the drive of
+    /// that tab's current path.
     #[test]
     fn ok_completion_records_drive_dir() {
         let mut state = create_test_state();
@@ -5381,8 +5746,9 @@ mod tests {
         );
     }
 
-    /// 隠れたタブへ届いた完了でも、そのタブの場所のドライブへ記録すること
-    /// （[`register_visited_location`] が可視・不可視を問わないのと同じ規約）。
+    /// Even for a completion that reached a hidden tab, it must be recorded for the drive of that
+    /// tab's location (the same convention as [`register_visited_location`], which does not care
+    /// whether the tab is visible).
     #[test]
     fn ok_completion_records_drive_dir_for_hidden_tab() {
         let mut state = create_test_state();
@@ -5418,9 +5784,10 @@ mod tests {
         );
     }
 
-    /// 背景タブの遅延初回（タブ復元・タブセット・背景で開いたタブを初めて表示した
-    /// `deferred_settle` の `Settle`）は記録しない。切り替えて眺めただけで、同じタブの 2 回目
-    /// 以降の切り替え（`Replace`）と扱いを揃える。
+    /// The deferred first listing of a background tab (the `Settle` of `deferred_settle`, when a
+    /// tab from tab restore, a tab set, or one opened in the background is displayed for the first
+    /// time) is not recorded. The user only switched to look, and this keeps it in line with the
+    /// second and later switches of the same tab (`Replace`).
     #[test]
     fn deferred_first_listing_does_not_record_drive_dir() {
         let mut state = create_test_state();
@@ -5461,12 +5828,12 @@ mod tests {
         assert_eq!(
             state.services.history_manager.drive_dir('C'),
             Some(r"C:\Work".to_string()),
-            "遅延初回は記憶を上書きしない"
+            "the deferred first listing does not overwrite the memory"
         );
     }
 
-    /// 同一パスの再列挙（`Replace`）では記録しない。既に記録済みの値を再列挙のたびに
-    /// なぞるだけで、意味のある更新が無い。
+    /// A re-listing of the same path (`Replace`) is not recorded. It would only retrace the
+    /// already recorded value on every re-listing, with no meaningful update.
     #[test]
     fn replace_completion_does_not_record() {
         let mut state = create_test_state();
@@ -5500,9 +5867,10 @@ mod tests {
         assert_eq!(state.services.history_manager.drive_dir('C'), None);
     }
 
-    /// 印つきジョブが `PathNotFound` で失敗したら記憶を消し、アクティブタブをルートへ退避させる
-    /// （エラー通知は出ない）。退避先は投入された列挙要求のパスで確かめる——「何かが投入された」
-    /// だけでは、記憶先へもう一度向かう退行を見逃す。
+    /// When a marked job fails with `PathNotFound`, the memory is erased and the active tab is set
+    /// aside to the root (no error notification is shown). The set-aside destination is checked by
+    /// the path of the submitted listing request — "something was submitted" alone would miss a
+    /// regression that heads for the remembered place again.
     #[test]
     fn failed_drive_memory_listing_falls_back_to_root() {
         let mut state = create_test_state();
@@ -5544,32 +5912,35 @@ mod tests {
         assert_eq!(
             state.services.history_manager.drive_dir('C'),
             None,
-            "壊れた記憶は消える"
+            "the broken memory is erased"
         );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "ルートへの退避ナビゲーションが投入される（エラー表示に落ちない）"
+            "the set-aside navigation to the root is submitted (it does not fall to the error \
+             display)"
         );
         let path = requested
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("退避の列挙が投入されるべき");
-        assert_eq!(path, root, "退避先はドライブのルート");
+            .expect("the set-aside listing should be submitted");
+        assert_eq!(path, root, "the set-aside destination is the drive's root");
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .pending_drive_fallback
                 .is_none(),
-            "印は消費済み"
+            "the mark has been consumed"
         );
     }
 
-    /// 退避印の付いた記憶先（`L:\share`）の列挙を `err` で失敗させ、(記憶の残り, 退避の
-    /// 列挙が投入されたか) を返す。`hidden` なら印の付いたタブを隠れたタブにし、`locked` なら
-    /// そのタブをロック（#1395）しておく。`memory_now` は失敗が届いた時点の記録の値で、
-    /// `L:\share` 以外なら列挙の最中に別のタブが記録を更新した状況になる。
+    /// Fails the listing of the remembered place with a set-aside mark (`L:\share`) with `err`,
+    /// and returns (what remains of the memory, whether the set-aside listing was submitted). If
+    /// `hidden`, the marked tab is made a hidden tab, and if `locked`, that tab is locked (#1395).
+    /// `memory_now` is the value of the record at the time the failure arrived; if it is anything
+    /// other than `L:\share`, it is the situation where another tab updated the record during the
+    /// listing.
     fn fail_marked_drive_listing(
         err: AppError,
         hidden: bool,
@@ -5617,27 +5988,30 @@ mod tests {
         );
 
         let tab = &state.ui.pane_manager.panes[0].tabs[tab_idx];
-        assert!(tab.pending_drive_fallback.is_none(), "印は消費される");
+        assert!(tab.pending_drive_fallback.is_none(), "the mark is consumed");
         (
             state.services.history_manager.drive_dir('L'),
             tab.in_flight_listing.is_some(),
         )
     }
 
-    /// 退避の条件の表。退避（ルートへの再列挙）は「確かに無い・アクティブ・ロックされていない」
-    /// ときだけ。記憶を消すのは「確かに無い」と「権限が無い」（恒久的に入れない記憶先に
-    /// 閉じ込められないため）。通信断など確かに無いと言えない失敗では、ルートの列挙でもう一度
-    /// タイムアウトを待たせないよう退避せず、一時的な断で記憶も失わない。
+    /// The table of set-aside conditions. The set-aside (a re-listing at the root) happens only
+    /// when "certainly missing, active, and not locked". The memory is erased for "certainly
+    /// missing" and "no permission" (so as not to be trapped in a remembered place that can
+    /// permanently not be entered). For a failure where one cannot say it is certainly missing,
+    /// such as a lost connection, it does not set aside so as not to make the user wait for a
+    /// timeout again in the root's listing, and the memory is not lost over a transient drop.
     ///
-    /// 消すのは記録が**まだ試した値のとき**だけ。列挙の最中に別のタブが同じドライブで記録を
-    /// 更新していれば（「別タブが更新済み」）、それは新しい有効な記録なので残す（PR#2287 P2）。
+    /// It is erased only **when the record is still the value that was tried**. If another tab
+    /// updated the record on the same drive during the listing ("updated by another tab"), that is
+    /// a new valid record, so it is kept (PR#2287 P2).
     #[test]
     fn failed_drive_memory_listing_falls_back_only_when_missing_active_and_unlocked() {
         let not_found = || AppError::PathNotFound(r"L:\share".to_string());
         let tried = r"L:\share";
         let cases = [
             (
-                "通信断",
+                "lost connection",
                 AppError::Io(std::io::Error::other("network name is no longer available")),
                 false,
                 false,
@@ -5646,7 +6020,7 @@ mod tests {
                 false,
             ),
             (
-                "権限なし",
+                "no permission",
                 AppError::PermissionDenied(r"L:\share".to_string()),
                 false,
                 false,
@@ -5654,11 +6028,11 @@ mod tests {
                 None,
                 false,
             ),
-            ("隠れたタブ", not_found(), true, false, tried, None, false),
-            ("ロック中", not_found(), false, true, tried, None, false),
-            ("確かに無い", not_found(), false, false, tried, None, true),
+            ("hidden tab", not_found(), true, false, tried, None, false),
+            ("locked", not_found(), false, true, tried, None, false),
+            ("missing", not_found(), false, false, tried, None, true),
             (
-                "別タブが更新済み",
+                "updated by another tab",
                 not_found(),
                 false,
                 false,
@@ -5670,12 +6044,16 @@ mod tests {
         for (label, err, hidden, locked, memory_now, memory, fell_back) in cases {
             let (actual_memory, actual_fell_back) =
                 fail_marked_drive_listing(err, hidden, locked, memory_now);
-            assert_eq!(actual_memory, memory, "{label}: 記憶");
-            assert_eq!(actual_fell_back, fell_back, "{label}: ルートへの退避");
+            assert_eq!(actual_memory, memory, "{label}: memory");
+            assert_eq!(
+                actual_fell_back, fell_back,
+                "{label}: set-aside to the root"
+            );
         }
     }
 
-    /// 印の無い失敗は退避せず、従来どおりエラー通知の経路（列挙を再投入しない）に進む。
+    /// A failure without the mark does not set aside and proceeds, as before, to the error
+    /// notification route (no listing is resubmitted).
     #[test]
     fn failed_listing_without_marker_reports_as_before() {
         let mut state = create_test_state();
@@ -5687,9 +6065,10 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        // 失敗した列挙が**表示中パス自身**のものでないと `report_listing_failure` は
-        // エラー表示に倒れない（別の場所へ移ろうとして失敗しただけなら、表示中の一覧は
-        // 健在なので重ねない）。既定のタブは `C:\` を表示中なのでそこ宛の失敗にする。
+        // Unless the failed listing is for **the displayed path itself**, `report_listing_failure`
+        // does not fall to the error display (if it merely failed while trying to move to another
+        // place, the displayed listing is intact, so nothing is laid over it). The default tab is
+        // displaying `C:\`, so the failure is addressed to it.
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             window,
@@ -5706,7 +6085,7 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "退避しないので新しい列挙は投入されない"
+            "it does not set aside, so no new listing is submitted"
         );
         match &*placeholder.lock().unwrap() {
             ViewPlaceholder::Error { .. } => {}
@@ -5714,11 +6093,11 @@ mod tests {
         }
     }
 
-    // ─── 選択復帰（#1049） ────────────────────────────────────────────────
+    // ─── Selection restore (#1049) ────────────────────────────────────────────────
 
     use crate::presentation::windows::window_state::tab::PendingSelection;
 
-    /// アクティブタブの現在の選択行。
+    /// The currently selected row of the active tab.
     fn selected(state: &WindowState) -> Option<i32> {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -5727,7 +6106,7 @@ mod tests {
             .and_then(|lv| lv.get_selected_item_index())
     }
 
-    /// ヒントを `job` に紐づけてアクティブタブへ据える。
+    /// Ties the hint to `job` and sets it on the active tab.
     fn set_hint(state: &mut WindowState, job: JobId, name: Option<&str>, index: Option<i32>) {
         set_hint_restore(
             state,
@@ -5747,8 +6126,9 @@ mod tests {
             .pending_selection = Some(PendingSelection { job, restore });
     }
 
-    /// `items` をモデルとして持つ観測可能なビューを作る。復帰先の同定は**モデル反映後の表示順**で
-    /// 行うため、判定は素の `Vec` ではなくモデル越しに確かめる。
+    /// Builds an observable view that holds `items` as its model. The restore target is identified
+    /// by the **display order after the model is applied**, so the check is made through the model
+    /// rather than the bare `Vec`.
     fn lv_with(items: Vec<FileItem>) -> crate::tests::mocks::MockListView {
         let lv = crate::tests::mocks::MockListView::new();
         crate::presentation::components::specs::ListViewOperation::set_model(
@@ -5767,18 +6147,20 @@ mod tests {
         }
     }
 
-    /// 名前は index より優先される。並び順が変わっても同じアイテムへ戻る（リネーム後の追従の核）。
+    /// The name takes priority over the index. Even if the sort order changes, it returns to the
+    /// same item (the core of following after a rename).
     #[test]
     fn restore_prefers_name_over_index() {
         let lv = lv_with(vec![mk_item("a.txt"), mk_item("m.txt"), mk_item("z.txt")]);
-        // 位置は改名前のもの（先頭）で、名前の側と食い違っている。
+        // The position is the one from before the rename (the top) and disagrees with the name.
         let strategy = SelectionStrategy::Restore(restore_of(None, Some("z.txt"), Some(0)));
         assert_eq!(strategy.resolve_in_view(&lv), 2);
     }
 
-    /// 同名行が複数あるとき（`search://` の再帰検索結果）は、**実体パス**で同定する。名前だけで
-    /// 引くと最初の一致へ飛び、2 件目を選んでいたカーソルが 1 件目へ移ってしまう
-    /// （PR #1053 レビュー P2）。
+    /// When there are several rows with the same name (the recursive search results of
+    /// `search://`), it is identified by the **real path**. Looking up by name alone jumps to the
+    /// first match, and a cursor that had the second item selected would move to the first
+    /// (PR #1053 review P2).
     #[test]
     fn restore_disambiguates_same_name_rows_by_path() {
         let mut first = mk_item("report.txt");
@@ -5795,37 +6177,41 @@ mod tests {
         assert_eq!(
             strategy.resolve_in_view(&lv),
             1,
-            "2 件目（パスが一致する行）に留まること"
+            "it must stay on the second item (the row whose path matches)"
         );
     }
 
-    /// パスが消えていても名前で引ければ追従する（リネーム。改名で旧パスは消える）。
+    /// Even if the path is gone, it follows if it can be found by name (a rename; the old path
+    /// disappears on renaming).
     #[test]
     fn restore_falls_back_to_name_when_path_is_gone() {
         let lv = lv_with(vec![parent_dir_item(), mk_item("a.txt"), mk_item("z.txt")]);
-        // `b.txt` を `z.txt` へ改名した直後: 旧パスは消え、ヒントの名前は改名後のもの。
+        // Right after `b.txt` was renamed to `z.txt`: the old path is gone, and the hint's name is
+        // the one after the rename.
         let strategy =
             SelectionStrategy::Restore(restore_of(Some("C:\\b.txt"), Some("z.txt"), Some(1)));
         assert_eq!(strategy.resolve_in_view(&lv), 2);
     }
 
-    /// パスも名前も消えていたら位置へ落ちる。削除された行の index は繰り上がった**次の行**を
-    /// 指すので、Explorer と同じ「次の行が選ばれる」になる。
+    /// If both the path and the name are gone, it falls to the position. The index of the deleted
+    /// row points at the **next row** that moved up, so it becomes "the next row is selected",
+    /// the same as Explorer.
     #[test]
     fn restore_falls_back_to_next_row_when_row_is_gone() {
-        // 削除前は [a, b, c]。`b.txt`（index 1）を削除した後の一覧。
+        // Before the deletion it was [a, b, c]. The listing after `b.txt` (index 1) is deleted.
         let lv = lv_with(vec![mk_item("a.txt"), mk_item("c.txt")]);
         let strategy =
             SelectionStrategy::Restore(restore_of(Some("C:\\b.txt"), Some("b.txt"), Some(1)));
         assert_eq!(
             strategy.resolve_in_view(&lv),
             1,
-            "繰り上がった次の行 (c.txt) が選ばれること"
+            "the next row that moved up (c.txt) must be selected"
         );
     }
 
-    /// 末尾の行を削除したら直前の行へクランプする。旧実装は範囲外 index を 0 に落としていたため、
-    /// 末尾削除で先頭（`..`）まで飛んでいた。
+    /// If the last row is deleted, it clamps to the row just before. The old implementation
+    /// dropped an out-of-range index to 0, so deleting the last row jumped all the way to the top
+    /// (`..`).
     #[test]
     fn restore_clamps_to_last_row_when_tail_is_gone() {
         let lv = lv_with(vec![parent_dir_item(), mk_item("a.txt")]);
@@ -5833,7 +6219,7 @@ mod tests {
         assert_eq!(strategy.resolve_in_view(&lv), 1);
     }
 
-    /// ヒントが空（初期表示など）なら従来どおり先頭。
+    /// If the hint is empty (initial display, etc.), it is the top as before.
     #[test]
     fn restore_defaults_to_first_row_without_hint() {
         let lv = lv_with(vec![parent_dir_item(), mk_item("a.txt")]);
@@ -5843,12 +6229,14 @@ mod tests {
         );
     }
 
-    /// #1049 の核: ストリーミング初回バッチの `set_model` が選択を先頭行へ潰しても、最終的な
-    /// カーソルは復帰ヒントの名前の行に落ち着くこと。
+    /// The core of #1049: even if the `set_model` of the first streaming batch collapses the
+    /// selection to the first row, the final cursor must settle on the row of the restore hint's
+    /// name.
     ///
-    /// 投入前に採ったヒントを使う実装でなければ通らない。完了時に一覧から選択を読み直す実装
-    /// （旧 `Restore(lv.get_selected_item_index())`）では、初回バッチで 0 に潰れた値を「元の位置」
-    /// と誤認して `..` にカーソルが戻る。
+    /// It passes only with an implementation that uses the hint taken before submission. With an
+    /// implementation that re-reads the selection from the listing on completion (the old
+    /// `Restore(lv.get_selected_item_index())`), the value collapsed to 0 by the first batch is
+    /// mistaken for the "original position" and the cursor returns to `..`.
     #[test]
     fn selection_survives_streaming_set_model() {
         let mut state = create_test_state();
@@ -5857,13 +6245,15 @@ mod tests {
         let window = HWND(std::ptr::null_mut());
         let job = JobId::from_raw(7);
 
-        // `b.txt` にカーソルを置いた状態から refresh を投入した、という状況を作る。
+        // Build the situation where a refresh was submitted from a state with the cursor on
+        // `b.txt`.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .in_flight_listing = Some(job);
         set_hint(&mut state, job, Some("b.txt"), Some(2));
 
-        // 初回バッチ（到着順・部分列挙）。`set_model` がここで選択を先頭へ潰す。
+        // The first batch (arrival order, partial listing). `set_model` collapses the selection to
+        // the top here.
         DirectoryListingController::handle_list_dir_partial(
             &mut state,
             ListDirPartial {
@@ -5873,14 +6263,16 @@ mod tests {
                 nav: None,
             },
         );
-        // 潰れたまま放置せず、バッチ内に居る `b.txt`（到着順で index 1）へ戻している。
+        // It is not left collapsed; it is put back on `b.txt` in the batch (index 1 in arrival
+        // order).
         assert_eq!(
             selected(&state),
             Some(1),
-            "初回バッチで潰れた選択をその場で取り戻すこと"
+            "the selection collapsed by the first batch must be regained on the spot"
         );
 
-        // 列挙完了。最終モデルは表示順に整列済み: [.., b.txt, c.txt]。
+        // The listing completes. The final model is already sorted in display order: [.., b.txt,
+        // c.txt].
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             window,
@@ -5899,8 +6291,8 @@ mod tests {
             },
         );
 
-        assert_eq!(selected(&state), Some(1), "`b.txt` の行に留まること");
-        // ヒントは 1 回で使い切る。
+        assert_eq!(selected(&state), Some(1), "must stay on the row of `b.txt`");
+        // The hint is used up in one go.
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
@@ -5909,14 +6301,15 @@ mod tests {
         );
     }
 
-    /// リネーム後は並び順が変わる。改名後の名前で引き直せていれば、行が移動しても追従する。
+    /// After a rename the sort order changes. If it can be looked up again by the name after the
+    /// rename, it follows even if the row moves.
     #[test]
     fn restore_follows_renamed_row_across_reorder() {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
         let job = JobId::from_raw(8);
 
-        // `b.txt`（改名前は index 1）を `z.txt` へ改名した直後の再列挙。
+        // The re-listing right after `b.txt` (index 1 before the rename) was renamed to `z.txt`.
         set_hint(&mut state, job, Some("z.txt"), Some(1));
 
         DirectoryListingController::apply_items_to_pane(
@@ -5931,20 +6324,22 @@ mod tests {
         assert_eq!(
             selected(&state),
             Some(2),
-            "改名後の名前の行へ移っていること"
+            "it must have moved to the row of the name after the rename"
         );
     }
 
-    /// **非既定ソートのフォルダーでも正しい行へ戻す**（PR #1053 レビュー P2）。
+    /// **Return to the correct row even in a folder with a non-default sort** (PR #1053 review
+    /// P2).
     ///
-    /// `apply_items_to_pane` に来る items は列挙側の Name 昇順だが、`build_list_model` は保存済み
-    /// ソート（#478）をモデルへ適用して表示順を変える。復帰先を items の側で決めると、Size 昇順の
-    /// ような並びでは別の行を選んでしまう。
+    /// The items that come to `apply_items_to_pane` are in the listing side's Name ascending
+    /// order, but `build_list_model` applies the saved sort (#478) to the model and changes the
+    /// display order. If the restore target were decided on the items' side, an order such as Size
+    /// ascending would select a different row.
     #[test]
     fn restore_uses_display_order_under_non_default_sort() {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
-        // このフォルダーは「サイズ昇順」で表示する設定。
+        // This folder is set to be displayed in "size ascending" order.
         let config = crate::domain::config::AppConfig {
             view_defaults: Some(crate::domain::config::ViewProperties {
                 sort_role: Some("size".to_string()),
@@ -5955,7 +6350,8 @@ mod tests {
         };
         state.services.config_repository = Some(Arc::new(FixedConfigStore(config)));
 
-        // Name 昇順（列挙順）: a(100), b(1), c(50) / サイズ昇順（表示順）: b, c, a
+        // Name ascending (listing order): a(100), b(1), c(50) / size ascending (display order):
+        // b, c, a
         let sized = |name: &str, size: u64| {
             FileItem::new(
                 name.to_string(),
@@ -5976,18 +6372,21 @@ mod tests {
         DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
             .expect("apply should succeed");
 
-        // 表示順では `b.txt` は先頭。items 側の index（1）で決めると `c.txt` を選んでしまう。
+        // In display order `b.txt` is at the top. Deciding by the items-side index (1) would
+        // select `c.txt`.
         assert_eq!(
             selected(&state),
             Some(0),
-            "サイズ昇順の表示で `b.txt` の行（先頭）が選ばれること"
+            "in the size-ascending display the row of `b.txt` (the top) must be selected"
         );
     }
 
-    /// 保存済みのグループ基準がメタデータのフォルダーは、ソートが名前でも**列挙完了**で全件走査が出る（#2570）。
+    /// For a folder whose saved group criterion is metadata, a full scan is issued on **listing
+    /// completion** even if the sort is by name (#2570).
     ///
-    /// 落ちる条件: 列挙完了の経路がグループ基準を見ない（ソートだけで判定すると、保存済みの
-    /// グループ化で開いても全件が「値なし」のまま固まる）。
+    /// Fails when: the listing-completion route does not look at the group criterion (if it
+    /// decided by the sort alone, even opening with a saved grouping would leave every item stuck
+    /// at "no value").
     #[test]
     fn listing_with_saved_metadata_group_submits_scan() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -6036,23 +6435,26 @@ mod tests {
             tab.list_view
                 .as_ref()
                 .is_some_and(|lv| !lv.current_sort().has_metadata_role()),
-            "前提: ソートはメタデータではない"
+            "premise: the sort is not by metadata"
         );
         assert!(
             tab.metadata_scan.is_some(),
-            "列挙完了でグループ化用の走査が出る"
+            "a scan for grouping is issued on listing completion"
         );
         wait_until_jobs_idle(&state);
         let mut asked = probe.asked();
         asked.sort();
-        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` は読まない");
+        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` is not read");
     }
 
-    /// 保存済みのソート指定がメタデータのフォルダーは、**列挙完了**で未走査分の全件走査が投入される。
-    /// ストリーミングの途中バッチ（到着順の部分列挙）では投入しない（#1385 / #533）。
+    /// For a folder whose saved sort specification is metadata, a full scan of the not-yet-scanned
+    /// items is submitted on **listing completion**. It is not submitted on an intermediate
+    /// streaming batch (a partial listing in arrival order) (#1385 / #533).
     ///
-    /// 落ちる条件: 列挙完了の経路が `ensure_metadata_scan` を呼ばない（保存済みソートで開いても
-    /// 値が揃わず並ばない）／途中バッチでも呼ぶ（列挙の途中のモデルへ走査し、次のバッチで捨てる）。
+    /// Fails when: the listing-completion route does not call `ensure_metadata_scan` (even opening
+    /// with a saved sort leaves the values incomplete and the items unsorted) / it is called on
+    /// intermediate batches too (it scans the model in the middle of the listing and discards it
+    /// on the next batch).
     #[test]
     fn saved_metadata_sort_scans_on_listing_completion() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -6079,7 +6481,7 @@ mod tests {
             .active_tab_mut()
             .in_flight_listing = Some(job);
 
-        // 初回バッチ: 保存済みソート（メタデータ）のモデルができるが、走査は起こさない。
+        // First batch: a model with the saved sort (metadata) is built, but no scan is triggered.
         DirectoryListingController::handle_list_dir_partial(
             &mut state,
             ListDirPartial {
@@ -6095,15 +6497,15 @@ mod tests {
                 .list_view
                 .as_ref()
                 .is_some_and(|lv| lv.current_sort().has_metadata_role()),
-            "前提: 途中バッチのモデルは保存済みのメタデータソート"
+            "premise: the intermediate batch's model has the saved metadata sort"
         );
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab().metadata_scan,
             None,
-            "ストリーミングの途中では走査しない"
+            "no scan in the middle of streaming"
         );
 
-        // 列挙完了。
+        // The listing completes.
         DirectoryListingController::handle_list_dir_complete(
             &mut state,
             window,
@@ -6126,16 +6528,16 @@ mod tests {
                 .active_tab()
                 .metadata_scan
                 .is_some(),
-            "列挙完了で未走査分の全件走査が投入される"
+            "a full scan of the not-yet-scanned items is submitted on listing completion"
         );
         wait_until_jobs_idle(&state);
         let mut asked = probe.asked();
         asked.sort();
-        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` は読まない");
+        assert_eq!(asked, vec!["b.txt", "c.txt"], "`..` is not read");
     }
 
-    /// config の `group_role` にメタデータのロール（`artist` 等）が書かれていれば、そのロールで
-    /// グループ化する（#2570）。落ちる条件: 解決関数がメタデータのロールを `None` へ落とす。
+    /// If config's `group_role` names a metadata role (`artist`, etc.), it groups by that role
+    /// (#2570). Fails when: the resolver function drops a metadata role to `None`.
     #[test]
     fn a_metadata_group_role_in_config_resolves_to_that_role() {
         let mk = |role: &str| {
@@ -6168,8 +6570,10 @@ mod tests {
         );
     }
 
-    /// 保存済みの副キー（#1462 `sort_then`）は、開き直しで作るモデルへ副キーごと戻る。主キーが
-    /// 既定（名前昇順）でも副キーがあれば既定の並びではないので、適用を省いてはいけない。
+    /// The saved secondary keys (#1462 `sort_then`) come back, secondary keys included, into the
+    /// model built on reopening. Even if the primary key is the default (name ascending), the
+    /// order is not the default when a secondary key exists, so the application must not be
+    /// skipped.
     #[test]
     fn saved_secondary_sort_keys_are_restored_into_the_model() {
         let state = create_test_state();
@@ -6196,20 +6600,25 @@ mod tests {
 
         let expected = SortSpec::single(SortRole::Name, false).toggled_secondary(SortRole::Size);
         let expected = expected.toggled_secondary(SortRole::Size);
-        assert_eq!(saved, Some(expected), "設定から副キーまで解決すること");
+        assert_eq!(
+            saved,
+            Some(expected),
+            "the secondary keys must be resolved from the settings"
+        );
         assert_eq!(
             model.sort_spec(),
             expected,
-            "モデルへ副キーまで適用すること"
+            "the secondary keys must be applied to the model"
         );
     }
 
-    // ---- 更新をまたぐマークとスクロール位置の維持 (#1407) --------------------------
+    // ---- Keeping marks and the scroll position across a refresh (#1407)
+    // --------------------------
     //
-    // フル再列挙は `set_model` でモデルごと差し替わり、そこでチェック集合もスクロール位置も
-    // 落ちる。復帰ヒント（#1049）へ相乗りして戻す。
+    // A full re-listing swaps the whole model with `set_model`, and there both the check set and
+    // the scroll position are lost. They are restored by piggybacking on the restore hint (#1049).
 
-    /// アクティブタブのチェック中の行の実体パス（表示順）。
+    /// The real paths of the checked rows of the active tab (in display order).
     fn checked_paths(state: &WindowState) -> Vec<PathBuf> {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -6219,7 +6628,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// `mk_item` が作る行のパス（`C:\<名前>`）でマークを組んだヒント。
+    /// A hint whose marks are built from the paths of the rows `mk_item` makes (`C:\<name>`).
     fn restore_with_marks(marks: &[&str], index: Option<i32>) -> SelectionRestore {
         SelectionRestore {
             index,
@@ -6231,13 +6640,13 @@ mod tests {
         }
     }
 
-    /// 同一フォルダーの再列挙ではマークが残る。**残存項目のぶんだけ**戻り、消えた項目のマークは
-    /// 名前が見つからず落ちる。
+    /// Marks remain on a re-listing of the same folder. They come back **only for the items that
+    /// remain**, and the marks of vanished items are dropped because their names are not found.
     #[test]
     fn marks_survive_a_same_folder_refresh() {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
-        // 再列挙の前は [a, b, c] をマークしていて、`b.txt` は外部で消えた。
+        // Before the re-listing, [a, b, c] were marked, and `b.txt` vanished externally.
         set_hint_restore(
             &mut state,
             JobId::from_raw(1),
@@ -6256,16 +6665,18 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             vec![PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")],
-            "残っている項目のマークは保つ／消えた項目のマークは落とす"
+            "keep the marks of remaining items / drop the marks of vanished items"
         );
     }
 
-    /// 検索結果の再列挙で、**別の場所の同名ファイルへマークが広がらない**（PR#1648 レビュー P2）。
+    /// On a re-listing of search results, **marks do not spread to a same-named file in another
+    /// place** (PR#1648 review P2).
     ///
-    /// `search://` は複数フォルダーを平坦化するので同名の行が並ぶ。持ち越しのキーを名前にすると、
-    /// 片方だけマークして F5 しただけで両方がチェックされ、その後の削除・移動が意図より多くの
-    /// ファイルへ向く。純粋部（`checks_restore_does_not_spread_to_same_named_rows_elsewhere`）と
-    /// 対にして、ヒントの往復まで含めた経路でも固定する。
+    /// `search://` flattens several folders, so rows with the same name line up. If the carry-over
+    /// key were the name, marking just one and pressing F5 would check both, and the following
+    /// delete/move would target more files than intended. It is pinned down together with the
+    /// pure part (`checks_restore_does_not_spread_to_same_named_rows_elsewhere`) on the route that
+    /// includes the round trip of the hint too.
     #[test]
     fn marks_do_not_spread_to_same_named_rows_on_a_search_refresh() {
         let mut state = create_test_state();
@@ -6300,16 +6711,17 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             vec![PathBuf::from("C:\\docs\\2026\\report.txt")],
-            "マークしたのは 2026 の 1 件だけ。2025 側へ広げてはいけない"
+            "only the one of 2026 was marked. It must not spread to the 2025 side"
         );
     }
 
-    /// 呼び出し側が行き先を名指しする再列挙でもマークは残る（#1407）。
+    /// Marks also remain on a re-listing where the caller names the destination (#1407).
     ///
-    /// 監視バッファ溢れのリネーム追従（#546）とファイル操作の完了は `target_name` を載せて
-    /// `refresh_pane` を呼ぶので、カーソル方針は `Restore` ではなく `Name` になる。**マークの
-    /// 復元をカーソル方針にぶら下げるとこの経路だけ落ちる**——同じフォルダーを開き直している
-    /// ことに変わりはないので、両者は独立に効かなければならない。
+    /// The rename following on a watch-buffer overflow (#546) and the completion of a file
+    /// operation call `refresh_pane` with a `target_name`, so the cursor policy is `Name` rather
+    /// than `Restore`. **If the mark restoration hung off the cursor policy, only this route
+    /// would fail** — it is still the same folder being reopened, so the two must work
+    /// independently.
     #[test]
     fn marks_survive_a_refresh_that_names_its_cursor_target() {
         let mut state = create_test_state();
@@ -6320,7 +6732,7 @@ mod tests {
             restore_with_marks(&["a.txt"], Some(1)),
         );
 
-        // `b.txt` → `z.txt` のリネームを追った再列挙（行き先は名指し）。
+        // A re-listing that followed the rename `b.txt` → `z.txt` (the destination is named).
         DirectoryListingController::apply_items_to_pane(
             &mut state,
             0,
@@ -6330,24 +6742,31 @@ mod tests {
         )
         .expect("apply should succeed");
 
-        assert_eq!(selected(&state), Some(2), "カーソルは名指しされた行へ");
+        assert_eq!(
+            selected(&state),
+            Some(2),
+            "the cursor goes to the named row"
+        );
         assert_eq!(
             checked_paths(&state),
             vec![PathBuf::from("C:\\a.txt")],
-            "マークはカーソル方針に関わらず残ること"
+            "marks must remain regardless of the cursor policy"
         );
     }
 
-    /// **ヒントを持たない再列挙（別フォルダーへの遷移）ではマークを持ち越さない。**
+    /// **A re-listing without a hint (a transition to another folder) does not carry marks
+    /// over.**
     ///
-    /// 持ち越しの採取は `navigate_refresh`（同一フォルダー）だけが行うので、遷移では
-    /// `pending_selection` が無く、`set_model` が落としたチェックはそのまま。ここが崩れると、
-    /// 遷移先の同名ファイルへユーザーが付けていないマークが載る（ファイル操作の対象がずれる）。
+    /// Only `navigate_refresh` (same folder) takes the carry-over, so on a transition there is no
+    /// `pending_selection`, and the checks that `set_model` dropped stay dropped. If this breaks,
+    /// marks the user never made would land on same-named files at the destination (the target of
+    /// file operations would shift).
     #[test]
     fn marks_are_not_carried_without_a_hint() {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
-        // 遷移前にマークが付いていた状態を作る（ヒントは据えない＝ Push/Back/Forward 相当）。
+        // Build the state where marks were set before the transition (no hint is set, equivalent
+        // to Push/Back/Forward).
         DirectoryListingController::apply_items_to_pane(
             &mut state,
             0,
@@ -6360,7 +6779,7 @@ mod tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("差し込んだビュー")
+            .expect("the plugged-in view")
             .toggle_selection(1);
         assert_eq!(checked_paths(&state), vec![PathBuf::from("C:\\a.txt")]);
 
@@ -6375,16 +6794,18 @@ mod tests {
 
         assert!(
             checked_paths(&state).is_empty(),
-            "ヒントの無い再列挙ではマークを戻さないこと"
+            "a re-listing without a hint must not restore the marks"
         );
     }
 
-    /// スクロール位置も戻す。戻さないと、カーソル行は正しくても `ensure_visible` が
-    /// **offset 0 からの最小スクロール**になり、カーソル行が画面の端へ貼り付く。
+    /// The scroll position is restored too. If it were not, even with the cursor row correct,
+    /// `ensure_visible` would become a **minimal scroll from offset 0**, and the cursor row would
+    /// stick to the edge of the screen.
     #[test]
     fn scroll_position_survives_a_same_folder_refresh() {
         let mut state = create_test_state();
-        // 5 行だけ見える窓。カーソルは 12 行目で、窓は 10..15（カーソルは窓の中ほど）。
+        // A window that shows only 5 rows. The cursor is on row 12, and the window is 10..15 (the
+        // cursor is in the middle of the window).
         let viewport = attach_mock_list_view_with_viewport(&mut state, 5);
         *viewport.lock().unwrap() = Some((10, 15));
 
@@ -6405,26 +6826,34 @@ mod tests {
         DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
             .expect("apply should succeed");
 
-        assert_eq!(selected(&state), Some(12), "カーソルは同じファイルの行");
+        assert_eq!(
+            selected(&state),
+            Some(12),
+            "the cursor is on the row of the same file"
+        );
         assert_eq!(
             *viewport.lock().unwrap(),
             Some((10, 15)),
-            "窓も再列挙の前と同じ位置に留まること（戻さないと 8..13＝カーソルが下端）"
+            "the window must also stay at the same position as before the re-listing (if not \
+             restored, it would be 8..13 = the cursor at the bottom edge)"
         );
     }
 
-    /// 即時フィルター（#642）が掛かっているときの**順序の契約**（#1407）。
+    /// **The ordering contract** while an instant filter (#642) is applied (#1407).
     ///
-    /// - マークとスクロールの復元は**フィルターの再適用より前**。`set_filter` は「フィルターが
-    ///   無いものとした全選択」を安定 ID で控えるので、先に戻しておけば絞り込みで隠れる行の
-    ///   マークも控えに乗る。あとから戻すと見えている行のぶんしか復元できない。
-    /// - カーソルの復帰は**フィルターの再適用より後**。ヒントの `index` はフィルター後の表示から
-    ///   採っているので、未フィルターのモデルへ当てるとカーソル項目が消えたときに別の行を指し、
-    ///   直後の再適用でその行が隠れればカーソルごと落ちる。
+    /// - The restoration of marks and scroll comes **before the filter is re-applied**.
+    ///   `set_filter` notes "the full selection as if there were no filter" by stable ID, so if
+    ///   they are restored first, the marks of rows hidden by the narrowing also get onto the
+    ///   note. If restored afterward, only the visible rows' worth can be restored.
+    /// - The restoration of the cursor comes **after the filter is re-applied**. The hint's
+    ///   `index` was taken from the post-filter display, so applying it to the unfiltered model
+    ///   points at a different row when the cursor item has vanished, and if that row is hidden by
+    ///   the re-application right after, the cursor itself is lost.
     ///
-    /// 順序そのものを見るのは、モックの `set_filter` が**行を隠さない**（フラグを立てるだけ）
-    /// ため。結果の index を見る形にすると、実ビューでは食い違う 2 つの index 空間がモック越しに
-    /// 一致してしまい、順序を入れ替えても緑のままになる。
+    /// The order itself is checked because the mock's `set_filter` **does not hide rows** (it only
+    /// sets a flag). If the check looked at the resulting index, the two index spaces that differ
+    /// in the real view would coincide through the mock, and it would stay green even if the order
+    /// were swapped.
     #[test]
     fn filter_is_reapplied_between_the_marks_and_the_cursor() {
         use crate::presentation::windows::window_state::OmnibarController;
@@ -6435,7 +6864,8 @@ mod tests {
         let calls = lv.calls.clone();
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
 
-        // 現在のフォルダーで即時フィルターを掛けている状態にする（照合語は `a`）。
+        // Put it in a state where an instant filter is applied in the current folder (the match
+        // term is `a`).
         let address_bar = MockAddressBar::new();
         state.ui.ui_components.address_bar = Some(Box::new(address_bar.clone()));
         OmnibarController::activate(&mut state, HWND(std::ptr::null_mut()));
@@ -6467,28 +6897,29 @@ mod tests {
             calls
                 .iter()
                 .position(|c| c.starts_with(needle))
-                .unwrap_or_else(|| panic!("`{needle}` が呼ばれていない: {calls:?}"))
+                .unwrap_or_else(|| panic!("`{needle}` was not called: {calls:?}"))
         };
         assert!(
             at("set_model") < at("set_checks_by_path"),
-            "マークの復元はモデル差し替えの後: {calls:?}"
+            "the mark restoration comes after the model swap: {calls:?}"
         );
         assert!(
             at("set_checks_by_path") < at("set_filter"),
-            "マークの復元はフィルター再適用より前: {calls:?}"
+            "the mark restoration comes before the filter re-application: {calls:?}"
         );
         assert!(
             at("set_filter") < at("set_selected_item"),
-            "カーソルの復帰はフィルター再適用より後: {calls:?}"
+            "the cursor restoration comes after the filter re-application: {calls:?}"
         );
     }
 
-    /// 越境の着地点（#1408）は**非アクティブタブでも**反映する。
+    /// The cross-boundary landing point (#1408) is reflected **even on an inactive tab**.
     ///
-    /// 非アクティブタブは `apply_items_to_pane` を通らないので、着地点を消費する経路がそこに
-    /// しか無いと、隣のフォルダーへ移った直後にタブを切り替えた利用者はカーソルが `..` に
-    /// 乗ったままのタブへ戻ることになる（しかも次の列挙で job 不一致として捨てられ、二度と
-    /// 着地しない）。`pending_selection` を隠れたタブで捨てるのとは**逆の扱い**である。
+    /// An inactive tab does not go through `apply_items_to_pane`, so if the route that consumes
+    /// the landing point existed only there, a user who switches tabs right after moving to the
+    /// neighboring folder would return to a tab whose cursor is still on `..` (and moreover, at
+    /// the next listing it would be discarded as a job mismatch and never land). This is the
+    /// **opposite treatment** of dropping `pending_selection` on a hidden tab.
     #[test]
     fn a_hidden_tab_still_lands_on_the_first_file_after_crossing() {
         use crate::presentation::windows::window_state::tab::PendingAdvanceLanding;
@@ -6503,7 +6934,7 @@ mod tests {
         assert_ne!(
             hidden,
             state.ui.pane_manager.panes[0].active_tab_index(),
-            "2 枚目のタブは非アクティブである前提"
+            "premise: the second tab is inactive"
         );
         let mock = MockListView::new();
         state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
@@ -6547,40 +6978,45 @@ mod tests {
         assert_eq!(
             focused,
             Some(2),
-            "隠れたタブでも最初の**ファイル**（`..` でもフォルダーでもない行）へ着地すること"
+            "even on a hidden tab it must land on the first **file** (a row that is neither `..` \
+             nor a folder)"
         );
         assert!(
             state.ui.pane_manager.panes[0].tabs[hidden]
                 .pending_advance_landing
                 .is_none(),
-            "使った着地点を残さないこと"
+            "the used landing point must not be left"
         );
     }
 
-    /// 列挙中に自然順（#1357）が切り替わったら、**非アクティブタブでも**並べ替え直す。
+    /// If the natural sort (#1357) is switched during a listing, it re-sorts **even on an
+    /// inactive tab**.
     ///
-    /// 非アクティブタブは `apply_items_to_pane` を通らず `build_list_model` へ直行し、
-    /// `build_list_model` は保存済みソートが既定（Name 昇順）なら再ソートしない。ここで
-    /// 並べ替えないと「並びは旧モード・照合キーは新モード」のモデルになり、表示が誤るだけで
-    /// なく後続の差分挿入が依存する整列済み前提（`order` が現在の比較関数で整列済み）も崩れる。
+    /// An inactive tab does not go through `apply_items_to_pane` and goes straight to
+    /// `build_list_model`, and `build_list_model` does not re-sort when the saved sort is the
+    /// default (Name ascending). Unless it is re-sorted here, the model becomes "order from the
+    /// old mode, check keys from the new mode", which not only displays wrongly but also breaks
+    /// the sorted-state premise that the subsequent differential insertion depends on (`order` is
+    /// sorted by the current comparison function).
     #[test]
     fn hidden_tab_resorts_when_the_natural_sort_mode_changed_mid_listing() {
         use crate::application::name_sort::NaturalSortGuard;
         use crate::tests::mocks::ui_mock::MockListView;
 
-        // 受け取り時点は自然順 ON。ワーカーは OFF で整列した、という食い違いを作る。
+        // At the time of receipt natural sort is ON. Build the mismatch that the worker sorted
+        // with it OFF.
         let _guard = NaturalSortGuard::set(true);
         let mut state = create_test_state();
         let fs = state.services.file_system.clone();
         let window = HWND(std::ptr::null_mut());
 
-        // 2 枚目のタブ（非アクティブ）へモックを差す。
+        // Plug the mock into the second tab (inactive).
         let dest = VirtualPath::from_physical(PathBuf::from("C:\\dest"));
         let hidden = state.ui.pane_manager.panes[0].add_tab(dest.clone());
         assert_ne!(
             hidden,
             state.ui.pane_manager.panes[0].active_tab_index(),
-            "2 枚目のタブは非アクティブである前提"
+            "premise: the second tab is inactive"
         );
         let mock = MockListView::new();
         let model_items = mock.model_items.clone();
@@ -6599,7 +7035,7 @@ mod tests {
                 result: Ok(PreparedListing {
                     path: dest,
                     fs,
-                    // 自然順 OFF（素の辞書順）で整列された並び。
+                    // An order sorted with natural sort OFF (plain lexicographic order).
                     items: vec![
                         parent_dir_item(),
                         mk_item("img1.png"),
@@ -6622,12 +7058,13 @@ mod tests {
         assert_eq!(
             names,
             vec!["..", "img1.png", "img2.png", "img10.png"],
-            "受け取り時点のモード（自然順 ON）で並べ替え直す"
+            "it must re-sort in the mode at the time of receipt (natural sort ON)"
         );
     }
 
-    /// 別ジョブのヒントは完了通知の入口で捨てる。refresh を投入した直後に別フォルダーへ
-    /// 移った場合、遷移先で「元フォルダーの位置」へカーソルを飛ばしてはならない。
+    /// A hint from another job is discarded at the entrance of the completion notification. If the
+    /// user moved to another folder right after a refresh was submitted, the cursor must not be
+    /// sent to "the original folder's position" at the destination.
     #[test]
     fn stale_hint_is_discarded_on_completion() {
         let mut state = create_test_state();
@@ -6637,7 +7074,8 @@ mod tests {
 
         let job_refresh = JobId::from_raw(1);
         let job_nav = JobId::from_raw(2);
-        // refresh のヒントが残ったまま、別フォルダーへの遷移ジョブを待っている状態。
+        // A state where the refresh's hint remains while waiting for the transition job to another
+        // folder.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .in_flight_listing = Some(job_nav);
@@ -6662,7 +7100,8 @@ mod tests {
             },
         );
 
-        // 遷移先では先頭から。同名の `b.txt` があっても、そこへ飛ばない。
+        // At the destination it starts from the top. Even if a same-named `b.txt` exists, it does
+        // not jump there.
         assert_eq!(selected(&state), Some(0));
         assert!(
             state.ui.pane_manager.panes[0]
@@ -6672,10 +7111,11 @@ mod tests {
         );
     }
 
-    // ─── ストリーミング列挙中のロール解決（#1121） ───────────────────────────
+    // ─── Role resolution during a streaming listing (#1121) ───────────────────────────
 
-    /// 遷移元フォルダーの一覧を `rows` 行だけ見える状態で表示し、ロール解決を seed 済みにする。
-    /// 続けて `job` の初回バッチを流すテストの共通前提。返り値は可視範囲の窓の観測ハンドル。
+    /// Displays the source folder's listing with only `rows` rows visible and leaves the role
+    /// resolution already seeded. The common premise of the tests that then stream the first batch
+    /// of `job`. The return value is an observation handle for the visible-range window.
     fn seeded_previous_folder(state: &mut WindowState, rows: usize) -> ViewportHandle {
         let items: Vec<FileItem> = (0..50)
             .map(|i| mk_item(&format!("old_{i:02}.txt")))
@@ -6683,7 +7123,7 @@ mod tests {
         seed_list_with_viewport(state, items, rows)
     }
 
-    /// 遷移先の初回バッチ（`items` 件）を流す。
+    /// Streams the destination's first batch (`items`).
     fn stream_first_batch(state: &mut WindowState, job: JobId, items: Vec<FileItem>) {
         let fs = state.services.file_system.clone();
         state.ui.pane_manager.panes[0]
@@ -6700,54 +7140,57 @@ mod tests {
         );
     }
 
-    /// #1121 の核（前半）: 初回バッチで `set_model` した時点でロール解決層も seed し直し、
-    /// **遷移元フォルダーの in-flight ジョブを取り消す**こと。
+    /// The core of #1121 (first half): at the time of the first batch's `set_model`, the role
+    /// resolution layer must also be re-seeded and **the source folder's in-flight jobs canceled**.
     ///
-    /// 残したままだと、`view_id` はタブ固有で不変なので旧フォルダーの解決結果が届いたときに
-    /// `mark_resolved` が true を返し、安定 ID の一致する新モデルの無関係な行へ
-    /// `apply_resolved_icon` が走る（新モデルに存在しない行の投入も生き続ける）。
+    /// If they were left, `view_id` is per-tab and unchanging, so when the old folder's resolution
+    /// result arrives `mark_resolved` returns true, and `apply_resolved_icon` runs on an unrelated
+    /// row of the new model whose stable ID matches (submissions for rows that do not exist in the
+    /// new model also stay alive).
     #[test]
     fn streaming_first_batch_cancels_roles_of_the_previous_folder() {
         let mut state = create_test_state();
         let _viewport = seeded_previous_folder(&mut state, 5);
         assert!(
             icon_role_submitted(&state, 10),
-            "遷移元で可視範囲＋バッファ（0..15）が投入済みである前提"
+            "premise: the visible range + buffer (0..15) has been submitted for the source"
         );
 
-        // 遷移先の初回バッチは 3 件だけ。
+        // The destination's first batch is only 3 items.
         stream_first_batch(
             &mut state,
             JobId::from_raw(7),
             (0..3).map(|i| mk_item(&format!("new_{i}.txt"))).collect(),
         );
 
-        // 新モデルに存在しない安定 ID の投入は 1 つも残っていない。
+        // Not a single submission for a stable ID that does not exist in the new model remains.
         for stale in 3..15 {
             assert!(
                 !icon_role_submitted(&state, stale),
-                "遷移元フォルダーの in-flight（安定 ID {stale}）が残っている"
+                "the source folder's in-flight (stable ID {stale}) remains"
             );
         }
-        // 新しい行には投入されている。
+        // Submissions have been made for the new rows.
         for fresh in 0..3 {
             assert!(
                 icon_role_submitted(&state, fresh),
-                "初回バッチの行（安定 ID {fresh}）へ投入されていない"
+                "nothing was submitted for the first batch's row (stable ID {fresh})"
             );
         }
     }
 
-    /// #1121 の核（後半）: 初回バッチで遷移元の `resolved` もクリアすること。
+    /// The core of #1121 (second half): the first batch must also clear the source's `resolved`.
     ///
-    /// 残ると、遷移先の同じ安定 ID は「もう解決済み」と見なされて投入が抑止され、列挙完了時の
-    /// 再 seed までずっと仮アイコンのまま固定される（誤アイコンと対になるもう半分の実害）。
+    /// If it remained, the same stable ID at the destination would be regarded as "already
+    /// resolved" and submission suppressed, and the placeholder icon would stay fixed until the
+    /// re-seed at listing completion (the other half of the harm, paired with the wrong icon).
     #[test]
     fn streaming_first_batch_clears_resolved_of_the_previous_folder() {
         let mut state = create_test_state();
         let _viewport = seeded_previous_folder(&mut state, 5);
 
-        // 遷移元で安定 ID 1 の解決が完了した状態を作る（in-flight → resolved）。
+        // Build the state where the resolution of stable ID 1 completed at the source (in-flight →
+        // resolved).
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         let job_id = crate::presentation::windows::window_state::pane_test_support::in_flight_job(
             &state,
@@ -6768,7 +7211,7 @@ mod tests {
         );
         assert!(
             !icon_role_submitted(&state, 1),
-            "解決済みは in-flight から外れている前提"
+            "premise: a resolved one is out of in-flight"
         );
 
         stream_first_batch(
@@ -6779,14 +7222,17 @@ mod tests {
 
         assert!(
             icon_role_submitted(&state, 1),
-            "遷移元で解決済みだった安定 ID が遷移先で再投入されていない（resolved が残っている）"
+            "the stable ID that was resolved at the source was not re-submitted at the destination \
+             (resolved remains)"
         );
     }
 
-    /// 後続バッチで追記された行も解決層へ登録し、可視範囲に入っていれば投入すること（#1121）。
+    /// Rows appended by a later batch must also be registered in the resolution layer and
+    /// submitted if they are within the visible range (#1121).
     ///
-    /// 追記分を登録しないと `roles_updater` の items は初回バッチのままで、`padded_range` が
-    /// items 件数でクランプされるため、末尾側の行はどれだけスクロールしても投入されない。
+    /// If the appended rows were not registered, `roles_updater`'s items would stay as the first
+    /// batch, and since `padded_range` is clamped by the item count, rows on the tail side would
+    /// never be submitted no matter how far one scrolls.
     #[test]
     fn streaming_appended_rows_get_roles_submitted() {
         let mut state = create_test_state();
@@ -6794,13 +7240,13 @@ mod tests {
         enable_role_resolve_jobs(&mut state);
         let job = JobId::from_raw(3);
 
-        // 初回バッチ 5 件。
+        // The first batch, 5 items.
         stream_first_batch(
             &mut state,
             job,
             (0..5).map(|i| mk_item(&format!("a{i:02}.txt"))).collect(),
         );
-        // 後続バッチ 20 件（nav は初回のみ載る）。
+        // A later batch, 20 items (nav is carried only on the first).
         DirectoryListingController::handle_list_dir_partial(
             &mut state,
             ListDirPartial {
@@ -6811,32 +7257,35 @@ mod tests {
             },
         );
 
-        // 窓は先頭 5 行のままなので、追記直後に投入されるのは可視範囲＋バッファ（0..15）。
+        // The window is still the top 5 rows, so what is submitted right after the append is the
+        // visible range + buffer (0..15).
         assert!(
             icon_role_submitted(&state, 14),
-            "後続バッチの行が解決層へ登録されていない"
+            "the later batch's row was not registered in the resolution layer"
         );
         assert!(
             !icon_role_submitted(&state, 24),
-            "バッファ外はまだ投入しない"
+            "outside the buffer is not submitted yet"
         );
 
-        // 末尾までスクロールすれば、そこも投入される（追記分が items に居ることの裏付け）。
+        // Scrolling to the end submits there too (evidence that the appended rows are in items).
         *viewport.lock().unwrap() = Some((20, 25));
         RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
         assert!(
             icon_role_submitted(&state, 24),
-            "スクロールで現れた追記分の行へ投入されていない"
+            "nothing was submitted for the appended row that appeared by scrolling"
         );
     }
 
-    /// 追記分の登録は**安定 ID** をキーにすること（#1121）。表示 index で代用すると、保存済み
-    /// ソート適用後や `append_items` 後（実モデルの安定 ID ＝ source index は表示 index と一致
-    /// しない）に、解決結果が別の行へ適用される（#548 が避けた誤適用）。
+    /// The registration of appended rows must be keyed by the **stable ID** (#1121). If the
+    /// display index were substituted, after the saved sort is applied or after `append_items`
+    /// (the real model's stable ID = source index does not match the display index), the
+    /// resolution result would be applied to a different row (the misapplication #548 avoided).
     #[test]
     fn streaming_appended_rows_are_keyed_by_stable_id() {
         let mut state = create_test_state();
-        // 安定 ID を表示 index + 1000 にして、両者の取り違えが観測できるようにする。
+        // Make the stable ID the display index + 1000 so that a mix-up between the two can be
+        // observed.
         let _viewport = attach_mock_list_view_with_viewport_and_stable_base(&mut state, 5, 1000);
         enable_role_resolve_jobs(&mut state);
         let job = JobId::from_raw(4);
@@ -6856,22 +7305,25 @@ mod tests {
             },
         );
 
-        // 可視範囲＋バッファ（表示 0..15）の追記行は安定 ID 1000..1015 で登録される。
+        // The appended rows of the visible range + buffer (display 0..15) are registered under
+        // stable IDs 1000..1015.
         assert!(
             icon_role_submitted(&state, 1014),
-            "追記分が安定 ID で登録されていない"
+            "the appended rows were not registered under stable IDs"
         );
         assert!(
             !icon_role_submitted(&state, 14),
-            "安定 ID の代わりに表示 index をキーにしている"
+            "the display index is used as the key instead of the stable ID"
         );
     }
 
-    /// 初回バッチの選択復帰（#1049）が起こすプログラム的スクロールの先にも投入されること。
+    /// Submission must also happen at the destination of the programmatic scroll caused by the
+    /// first batch's selection restore (#1049).
     ///
-    /// #1116 では「ストリーミング中の `roles_updater` は遷移元を指している」ため、ここでの投入を
-    /// **意図的に避けていた**（`docs/dev/specs/ui/listview.md` の例外）。#1121 で初回バッチが seed し直す
-    /// ようになり、その例外が不要になったことの回帰テスト。
+    /// In #1116, because "`roles_updater` during streaming points at the source", submission here
+    /// was **deliberately avoided** (an exception in `docs/dev/specs/ui/listview.md`). A
+    /// regression test that, since #1121 the first batch re-seeds, that exception is no longer
+    /// needed.
     #[test]
     fn streaming_first_batch_submits_roles_after_selection_scroll() {
         let mut state = create_test_state();
@@ -6879,7 +7331,8 @@ mod tests {
         enable_role_resolve_jobs(&mut state);
         let job = JobId::from_raw(9);
 
-        // 復帰したい行は初回バッチの末尾（到着順 29 番目）。`ensure_visible` で窓が末尾へ動く。
+        // The row to restore is at the end of the first batch (29th in arrival order).
+        // `ensure_visible` moves the window to the end.
         set_hint(&mut state, job, Some("a29.txt"), None);
         stream_first_batch(
             &mut state,
@@ -6890,15 +7343,15 @@ mod tests {
         assert_eq!(
             *viewport.lock().unwrap(),
             Some((25, 30)),
-            "選択復帰のスクロールで窓が末尾へ動いていること"
+            "the window must have moved to the end by the selection-restore scroll"
         );
         assert!(
             icon_role_submitted(&state, 29),
-            "スクロール後に現れた復帰先の行へ投入されていない"
+            "nothing was submitted for the restore-target row that appeared after the scroll"
         );
     }
 
-    /// カーソル記憶（#1405）を読み出す側の振る舞い。
+    /// The behavior of the side that reads out the cursor memory (#1405).
     mod cursor_memory {
         use super::*;
         use crate::domain::config::{AppConfig, NavigationConfig, SavedCursorPosition};
@@ -6907,7 +7360,7 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from(path))
         }
 
-        /// 記憶した名前の項目を返す `SelectionRestore`。
+        /// A `SelectionRestore` that returns the item of the remembered name.
         fn remember(state: &WindowState, path: &VirtualPath, name: &str, index: Option<i32>) {
             state.services.history_manager.record_cursor(
                 path.to_canonical_url(),
@@ -6933,11 +7386,12 @@ mod tests {
                 .name
         }
 
-        /// 別の場所から入ってきた列挙（Push/Back 相当）は、記憶した名前の行へカーソルを戻す。
+        /// A listing entered from another place (equivalent to Push/Back) returns the cursor to the
+        /// row of the remembered name.
         ///
-        /// **既定ソート・先頭一致では通らない配置にしてある。** アイテムは既定（名前昇順）で
-        /// `a.txt` が先頭になるため、記憶が効かず index 0（`a.txt`）へ落ちる変異はこのテストで
-        /// 落ちる。
+        /// **The layout is arranged so that the default sort / first-match does not pass.** The
+        /// items have `a.txt` at the top in the default (name ascending), so a mutation where the
+        /// memory has no effect and it falls to index 0 (`a.txt`) fails this test.
         #[test]
         fn back_restores_the_remembered_cursor() {
             let mut state = create_test_state();
@@ -6971,8 +7425,8 @@ mod tests {
             assert_eq!(focused_name(&state), "b.txt");
         }
 
-        /// 記憶した項目が消えていれば、記憶した index へクランプする（既存の `Restore` の
-        /// フォールバックがそのまま効く）。
+        /// If the remembered item has vanished, it clamps to the remembered index (the existing
+        /// `Restore` fallback takes effect as it is).
         #[test]
         fn missing_item_falls_back_to_remembered_index() {
             let mut state = create_test_state();
@@ -7006,11 +7460,12 @@ mod tests {
             assert_eq!(
                 focused_name(&state),
                 "c.txt",
-                "記憶した名前が見つからないので index 2 へクランプされるべき"
+                "the remembered name is not found, so it should clamp to index 2"
             );
         }
 
-        /// `target_name`（越境先の明示指定など）は記憶より優先する。
+        /// `target_name` (an explicit specification such as for a cross-boundary destination) takes
+        /// priority over the memory.
         #[test]
         fn go_up_target_name_wins_over_memory() {
             let mut state = create_test_state();
@@ -7044,16 +7499,18 @@ mod tests {
             assert_eq!(
                 focused_name(&state),
                 "a.txt",
-                "target_name が指定されていれば記憶より優先する"
+                "if target_name is specified it takes priority over the memory"
             );
         }
 
-        /// 空の `target_name`（一覧でフォルダーを開く経路が渡す「先頭を選ぶ」）は名指しでは
-        /// ないので、記憶が勝つ。記憶が無ければ従来どおり先頭。
+        /// An empty `target_name` (the "select the top" that the route for opening a folder from
+        /// the listing passes) is not a naming, so the memory wins. With no memory, it is the top
+        /// as before.
         ///
-        /// 落ちる条件: 空の `target_name` を「名指しあり」と数えて記憶を引かない（実機検証で
-        /// 判明した退行。最もよく使う入り方＝一覧からの Enter / ダブルクリックで記憶が一度も
-        /// 効かなかった）、または記憶を引いても `Index(0)` が先に勝つ。
+        /// Fails when: an empty `target_name` is counted as "named" and the memory is not looked
+        /// up (a regression found in verification on a real machine; with the most commonly used
+        /// way in — Enter / double-click from the listing — the memory never took effect), or the
+        /// memory is looked up but `Index(0)` wins first.
         #[test]
         fn empty_target_name_yields_to_memory() {
             for (remembered, expected) in [(true, "b.txt"), (false, "a.txt")] {
@@ -7090,12 +7547,14 @@ mod tests {
                 assert_eq!(
                     focused_name(&state),
                     expected,
-                    "記憶あり={remembered}: 空の target_name は記憶に譲り、無ければ先頭"
+                    "remembered={remembered}: an empty target_name yields to the memory, and without \
+                     it, the top"
                 );
             }
         }
 
-        /// 同一パスの再列挙（`Replace`）は記憶を見ない（`pending_selection` の対象外）。
+        /// A re-listing of the same path (`Replace`) does not look at the memory (it is outside
+        /// the scope of `pending_selection`).
         #[test]
         fn replace_ignores_memory() {
             let mut state = create_test_state();
@@ -7129,11 +7588,12 @@ mod tests {
             assert_eq!(
                 focused_name(&state),
                 "a.txt",
-                "Replace は記憶を見ないので既定（先頭行）へ落ちるべき"
+                "Replace does not look at the memory, so it should fall to the default (the first \
+                 row)"
             );
         }
 
-        /// 設定 `remember_cursor_positions` がオフなら記憶を無視する。
+        /// If the setting `remember_cursor_positions` is off, the memory is ignored.
         #[test]
         fn disabled_setting_ignores_memory() {
             let mut state = create_test_state();
@@ -7177,11 +7637,13 @@ mod tests {
             assert_eq!(
                 focused_name(&state),
                 "a.txt",
-                "設定オフなら記憶を無視して既定（先頭行）へ落ちるべき"
+                "if the setting is off, the memory should be ignored and it should fall to the \
+                 default (the first row)"
             );
         }
 
-        /// 隠れたタブへ届いた完了（背景タブの初回列挙・切替前の完了）にも記憶を適用する。
+        /// The memory is also applied to a completion that reached a hidden tab (the first listing
+        /// of a background tab, a completion before switching).
         #[test]
         fn hidden_tab_completion_applies_memory() {
             let mut state = create_test_state();
@@ -7191,7 +7653,7 @@ mod tests {
             assert_ne!(
                 state.ui.pane_manager.panes[0].active_tab_index(),
                 hidden,
-                "前提: 足したタブは隠れている"
+                "premise: the added tab is hidden"
             );
             let lv = crate::tests::mocks::MockListView::new();
             state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(lv));
@@ -7229,11 +7691,12 @@ mod tests {
                     .expect("index should resolve")
                     .name,
                 "b.txt",
-                "隠れたタブでも記憶したカーソルを適用するべき"
+                "the remembered cursor should be applied even on a hidden tab"
             );
         }
 
-        /// 起動時の同期初回列挙（`apply_initial_listing`）も記憶したカーソルへ復帰する。
+        /// The synchronous first listing at startup (`apply_initial_listing`) also returns to the
+        /// remembered cursor.
         #[test]
         fn apply_initial_listing_restores_remembered_cursor() {
             let fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec!["C:\\"]));

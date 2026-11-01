@@ -7,12 +7,13 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListDiff;
 use windows::Win32::Foundation::HWND;
 
-/// フォルダーサイズの永続キャッシュ（#1415）を、監視イベントの対象へ無効化する。
+/// Invalidate the persistent folder-size cache (#1415) for the targets of the watch events.
 ///
-/// `dir` 自身と祖先は常に無効化する（配下の変更は祖先の合計にも効く）。イベントが指す子は
-/// 配下ごと無効化する——リネームは旧名・新名の両方（旧名側は既に存在しないが、キーが残って
-/// いると二度と上書きされない）。`overflow`（情報欠落）のときはどの子が変わったか分からない
-/// ので、`dir` の配下すべてを無効化する。
+/// `dir` itself and its ancestors are always invalidated (a change underneath also affects the
+/// ancestors' totals). The children the events point at are invalidated together with everything
+/// under them — for a rename, both the old name and the new name (the old name no longer exists,
+/// but if its key remained it would never be overwritten). On `overflow` (information lost) it is
+/// unknown which child changed, so everything under `dir` is invalidated.
 fn invalidate_folder_size_cache_for_events(
     cache: &crate::application::folder_size_cache::FolderSizeCache,
     dir: &std::path::Path,
@@ -42,25 +43,29 @@ fn invalidate_folder_size_cache_for_events(
 pub struct DirWatcherController;
 
 impl DirWatcherController {
-    /// 指定ペインの現在パスに合わせてローカルフォルダー監視 (#536) を張り替える。
+    /// Re-attach the local-folder watch (#536) to match the specified pane's current path.
     ///
-    /// `Physical` フォルダーなら（未監視 or 監視先が異なるとき）`DirectoryWatcher` を生成し、
-    /// 監視中だった旧フォルダーは `Drop` で停止させる。非ローカル（クラウド/アーカイブ/Shell）
-    /// なら監視を解除する。同一パスへの再装着は no-op（refresh での無駄な張り替えを防ぐ）。
+    /// For a `Physical` folder (when it is not yet watched, or the watched target differs), create
+    /// a `DirectoryWatcher` and stop the previously watched old folder via `Drop`. For a non-local
+    /// location (cloud / archive / Shell), remove the watch. Re-attaching to the same path is a
+    /// no-op (this avoids a pointless re-attach on refresh).
     ///
-    /// ここは UI スレッド（ナビ完了・タブ切替・ペイン増減）から呼ばれるが、`watch()` の装着も
-    /// 旧監視の `Drop` もブロックしない (#1214)。ハンドルのオープン/クローズはワーカー側で行われ、
-    /// オープン失敗（実体のないパス・一時的なネットワーク断等）はワーカー自身がリトライで回復する
-    /// （ここからは観測できず、同一パスガードで再装着もされないため）。
+    /// This is called from the UI thread (navigation complete, tab switch, pane count change), but
+    /// neither attaching with `watch()` nor the `Drop` of the old watch blocks (#1214). Opening and
+    /// closing the handle is done on the worker side, and an open failure (a path with no real
+    /// entity, a temporary network drop, etc.) is recovered by the worker itself through retries
+    /// (it cannot be observed from here, and the same-path guard prevents re-attaching).
     ///
-    /// **自動更新のチューニング (#1375) は「監視したいパス」を潰す形で効かせる。** 一時停止中・
-    /// 除外パターン該当・項目数が閾値以上のときは `None` に倒れ、非ローカル表示と同じ経路で
-    /// 監視が外れる。同一パスガードの**手前**で潰れるので、既に張ってある監視も方針が変わった
-    /// 時点で落ちる（閾値を超えるまで増えたフォルダーがそのまま監視され続ける、という穴が
-    /// 構造的に生じない）。
+    /// **The auto-update tuning (#1375) takes effect by squashing the "path we want to watch".**
+    /// While paused, when an exclusion pattern matches, or when the item count is at or above the
+    /// threshold, it falls to `None` and the watch is removed through the same route as a
+    /// non-local display. Because it is squashed **before** the same-path guard, a watch that is
+    /// already attached also drops the moment the policy changes (structurally, there is no hole
+    /// where a folder that has grown past the threshold keeps being watched).
     pub fn reattach_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
-        // 監視は FileSystem のケイパビリティ経由で張る (#693)。Win32 watcher へ直接依存せず、
-        // `as_watchable()` が返す実装（ローカルは ReadDirectoryChangesW ラッパー）に委ねる。
+        // The watch is attached through the FileSystem capability (#693). Without depending on the
+        // Win32 watcher directly, it relies on the implementation `as_watchable()` returns (for the
+        // local file system, a ReadDirectoryChangesW wrapper).
         let fs = state.services.file_system.clone();
         let new_path = state
             .ui
@@ -72,14 +77,15 @@ impl DirWatcherController {
                     .navigator
                     .get_current_path()
                     .as_physical_path()
-                    // 疑似 Physical パス（onedrive-root:// 等）は is_absolute=false。実ローカル
-                    // ディレクトリではなく ReadDirectoryChangesW で監視できないため非ローカル
-                    // 扱いにする（ツリー監視 reconcile_tree_watchers と同じガード）。
+                    // A pseudo Physical path (onedrive-root:// etc.) has is_absolute=false. It is
+                    // not a real local directory and cannot be watched with
+                    // ReadDirectoryChangesW, so it is treated as non-local (the same guard as the
+                    // tree watch reconcile_tree_watchers).
                     .filter(|p| p.is_absolute())
             })
             .cloned();
-        // 自動更新のチューニング (#1375)。項目数は**このペインが今そのフォルダーを表示している
-        // ときだけ**分かるので、判定材料も同じ組から取る。
+        // Auto-update tuning (#1375). The item count is known **only while this pane is currently
+        // showing that folder**, so the material for the decision is taken from the same pair.
         let new_path = new_path.filter(|path| {
             state
                 .ui
@@ -87,7 +93,8 @@ impl DirWatcherController {
                 .allows(path, Self::watched_item_count(state, pane_index))
         });
 
-        // `dir_watchers` をペイン数に追従させる（縮小時に消えた要素は Drop で停止）。
+        // Make `dir_watchers` follow the pane count (elements that disappear on shrinking are
+        // stopped by Drop).
         let pane_count = state.ui.pane_manager.panes.len();
         state.ui.dir_watchers.resize_with(pane_count, || None);
         let Some(slot) = state.ui.dir_watchers.get_mut(pane_index) else {
@@ -96,16 +103,17 @@ impl DirWatcherController {
 
         match new_path {
             Some(path) => {
-                // 同一パスを既に監視中なら何もしない。
+                // Do nothing if the same path is already being watched.
                 if let Some(active) = slot
                     && active.path == path
                 {
                     return;
                 }
-                // 旧監視を停止してから新規装着する（生成失敗時は監視なしへフォールバック）。
+                // Stop the old watch before attaching the new one (on creation failure, fall back
+                // to no watch).
                 *slot = None;
-                // HWND は Send でないため isize でキャプチャし、コールバック内で復元して
-                // AppMessage::FsChanged を post する（infra 層は WM_APP を知らない, #685）。
+                // HWND is not Send, so capture it as an isize and restore it inside the callback
+                // to post AppMessage::FsChanged (the infra layer does not know WM_APP, #685).
                 let hwnd_raw = window.0 as isize;
                 let on_fs_changed = move || {
                     crate::presentation::windows::main_window::app_message::post_app_message(
@@ -115,12 +123,14 @@ impl DirWatcherController {
                         },
                     );
                 };
-                // リスト差分更新 (#548): 監視スレッドが FsEvent を蓄積する共有列を渡す。
+                // Differential list update (#548): pass the shared sequence in which the watch
+                // thread accumulates FsEvents.
                 let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                // 監視非対応 FS（`as_watchable()==None`）はここに到達しない（表示は常にローカル
-                // Physical）。到達しても監視なしへフォールバックする。
-                // デバウンス窓は監視ごとに渡し切り (#1375)。設定変更で変わったときは
-                // `on_settings_changed` が全監視を張り直す。
+                // A file system that does not support watching (`as_watchable()==None`) does not
+                // reach here (the display is always local Physical). Even if it does, fall back
+                // to no watch.
+                // The debounce window is handed over once per watch (#1375). When it changes
+                // through a settings change, `on_settings_changed` re-attaches all watches.
                 let debounce = state.ui.watch.debounce();
                 let watch_result = fs.as_watchable().map(|w| {
                     w.watch(
@@ -132,9 +142,10 @@ impl DirWatcherController {
                 });
                 match watch_result {
                     Some(Ok(watcher)) => {
-                        // 親ディレクトリにも監視を張り、表示フォルダー自身の削除/リネームでも通知が
-                        // 飛ぶようにする (#552)。`events=None` で「変化あり」通知のみ。生成失敗（親が
-                        // 無いドライブルート等）は親監視なしへフォールバックする。
+                        // Also watch the parent directory so that a notification is sent when the
+                        // displayed folder itself is deleted or renamed (#552). With `events=None`
+                        // it only gives the "something changed" notification. On creation failure
+                        // (a drive root with no parent, etc.), fall back to no parent watch.
                         let parent_watcher = path.parent().and_then(|parent| {
                             fs.as_watchable().and_then(|w| {
                                 w.watch(
@@ -171,32 +182,35 @@ impl DirWatcherController {
                 }
             }
             None => {
-                // 非ローカル表示: このペインの監視は解除する。
+                // Non-local display: remove this pane's watch.
                 *slot = None;
             }
         }
 
-        // 検索結果一覧（`search://`）の追従 (#2250)。監視を張る入口はここ 1 か所に閉じる。
+        // Following the search result listing (`search://`) (#2250). The entrance that attaches
+        // watches is confined to this one place.
         DirWatcherController::reattach_search_watcher(state, window, pane_index);
     }
 
-    /// 検索結果一覧（`search://`）の起点ごとの再帰監視を張り替える (#2250)。
+    /// Re-attach the recursive watch for each origin of the search result listing (`search://`)
+    /// (#2250).
     ///
-    /// 張る条件は次のすべて:
-    /// - ペインのカレントが `VirtualPath::Search { .. }`
-    /// - 自動更新が一時停止中でない
-    /// - `navigator.get_current_fs().as_live_search()` が `Some`（Walk/Index 戦略のローカル
-    ///   検索のみ。空フォルダー条件・サーバーサイド検索は対象外）
+    /// It is attached only when all of the following hold:
+    /// - The pane's current location is `VirtualPath::Search { .. }`.
+    /// - Auto-update is not paused.
+    /// - `navigator.get_current_fs().as_live_search()` is `Some` (only a local search with the
+    ///   Walk/Index strategy; the empty-folder condition and server-side search are excluded).
     ///
-    /// 起点は [`LiveSearchFileSystem::watch_roots`] のうち `state.ui.watch.allows` が真のものだけ。
-    /// **項目数の閾値は適用しない**——再帰監視の負荷は結果件数ではなく起点配下の規模で決まり、
-    /// それは走査しないと分からない。分からなければ張る側へ倒す
-    /// （`docs/dev/architecture/directory_watcher.md` と同じ非対称）。起点が 1 つも残らなければ
-    /// 張らない。
+    /// The origins are only those of [`LiveSearchFileSystem::watch_roots`] for which
+    /// `state.ui.watch.allows` is true. **The item-count threshold is not applied** — the load of a
+    /// recursive watch is decided not by the number of results but by the size under the origin,
+    /// which cannot be known without scanning. When it cannot be known, we fall to the side of
+    /// attaching (the same asymmetry as `docs/dev/architecture/directory_watcher.md`). If no
+    /// origin remains, nothing is attached.
     ///
-    /// 監視は `state.services.file_system.as_watchable()`（ローカル FS。ペインの
-    /// `navigator.get_current_fs()` は `SearchFileSystem` そのもので `as_watchable()` は持たない）
-    /// を通す——ローカルフォルダー監視 (#536) と同じ経路。
+    /// The watch goes through `state.services.file_system.as_watchable()` (the local file system;
+    /// the pane's `navigator.get_current_fs()` is the `SearchFileSystem` itself and has no
+    /// `as_watchable()`) — the same route as the local-folder watch (#536).
     ///
     /// [`LiveSearchFileSystem::watch_roots`]: crate::domain::live_search::LiveSearchFileSystem::watch_roots
     fn reattach_search_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
@@ -218,8 +232,9 @@ impl DirWatcherController {
             clear(state, pane_index);
             return;
         };
-        // 自動更新の一時停止中は張らない（`allows` の中でも見られるが、起点解決や FS ケイパビリティ
-        // 問い合わせ自体を省くためここでも明示的に見る）。
+        // Do not attach while auto-update is paused (`allows` also checks it, but it is checked
+        // explicitly here too in order to skip the origin resolution and the FS capability query
+        // themselves).
         if !matches!(listing, VirtualPath::Search { .. }) || state.ui.watch.is_paused() {
             clear(state, pane_index);
             return;
@@ -239,9 +254,10 @@ impl DirWatcherController {
             return;
         }
 
-        // 同一 listing かつ同一起点列で、どの監視もまだ動いているなら何もしない。起点フォルダーが
-        // 消えると監視は黙って終わる（#572）ので、生死まで見ないと F5 でも張り直されない
-        // （セルフレビュー medium）。張り直した監視は起点が戻るまでオープンを再試行する（#1214）。
+        // Do nothing if the listing is the same, the origin sequence is the same, and every watch
+        // is still running. When an origin folder disappears the watch silently ends (#572), so
+        // unless liveness is checked too, even F5 does not re-attach it (self-review medium). A
+        // re-attached watch retries the open until the origin comes back (#1214).
         if let Some(Some(active)) = state.ui.search_watchers.get(pane_index)
             && active.listing == listing
             && active.roots.len() == roots.len()
@@ -254,7 +270,7 @@ impl DirWatcherController {
             return;
         }
 
-        // 旧監視を停止してから新規装着する。
+        // Stop the old watch before attaching the new one.
         clear(state, pane_index);
 
         let watch_fs = state.services.file_system.clone();
@@ -311,13 +327,14 @@ impl DirWatcherController {
         }
     }
 
-    /// 自動更新（ディレクトリ監視）の一時停止をトグルする (#1375)。切り替え**後**に停止中なら
-    /// `true` を返す。
+    /// Toggle the pause of auto-update (directory watching) (#1375). Returns `true` if it is
+    /// paused **after** the toggle.
     ///
-    /// 停止では一覧・親・ツリーの監視をすべて落とし、存在確認タイマーも空回りさせる
-    /// （[`Self::check_panes_self_deletion`]）。再開では監視を張り直したうえで、
-    /// **止めていた間に起きた変更を取り込み直す**——張り直すだけでは、停止中の作成/削除は
-    /// イベントが二度と来ないため一覧もツリーも古いまま残る。
+    /// Pausing drops all the list, parent and tree watches, and also makes the existence-check
+    /// timer idle ([`Self::check_panes_self_deletion`]). Resuming re-attaches the watches and then
+    /// **takes in again the changes that happened while it was stopped** — merely re-attaching
+    /// would leave both the list and the tree stale, because no event ever arrives for a
+    /// creation/deletion that happened while paused.
     pub fn toggle_auto_update(state: &mut WindowState, window: HWND) -> bool {
         let paused = state.ui.watch.toggle_paused();
         Self::reapply_watch_policy(state, window);
@@ -328,14 +345,16 @@ impl DirWatcherController {
         paused
     }
 
-    /// 今の方針（一時停止・除外・閾値・デバウンス窓）へ全監視を合わせ直す (#1375)。
+    /// Realign all watches to the current policy (pause, exclusions, threshold, debounce window)
+    /// (#1375).
     ///
-    /// **いったん全部落としてから張り直す。** 張り替えは「同一パスなら何もしない」ガードを
-    /// 持つため、パスが変わらない変更（デバウンス窓・除外の追加・閾値の変更）は落とさないと
-    /// 反映されない。ここを通るのは一時停止のトグル・設定変更・ドライブの取り外し
-    /// （#1495）・ネットワークドライブの切断（#1378）の 4 経路（後の 2 本は
-    /// `EjectController::reapply_everywhere` と `AppMessage::ReapplyWatchPolicy` 経由）で、
-    /// どれも利用者の明示的な操作なので、張り直しのコストは問題にならない。
+    /// **Drop everything once, then re-attach.** The re-attach has a "do nothing for the same
+    /// path" guard, so changes that do not change the path (the debounce window, an added
+    /// exclusion, a changed threshold) are not reflected unless the watches are dropped first. It
+    /// is passed through by 4 routes: the pause toggle, a settings change, drive ejection (#1495)
+    /// and network drive disconnection (#1378) (the latter two via
+    /// `EjectController::reapply_everywhere` and `AppMessage::ReapplyWatchPolicy`), all of which
+    /// are explicit user operations, so the cost of re-attaching is not a problem.
     pub fn reapply_watch_policy(state: &mut WindowState, window: HWND) {
         state.ui.dir_watchers.clear();
         state.ui.search_watchers.clear();
@@ -344,11 +363,12 @@ impl DirWatcherController {
         TreeController::reconcile_tree_watchers(state, window);
     }
 
-    /// 自動更新を再開したときに、止めていた間の変更を取り込み直す (#1375)。
+    /// When auto-update resumes, take in again the changes from while it was stopped (#1375).
     ///
-    /// 一覧は全ペインを再列挙し（アクティブでないペインも止まっていたので同じだけ古い）、
-    /// ツリーは監視対象と同じノードの子を取り直す。どちらも既存の非同期経路
-    /// （列挙ジョブ / 展開ジョブ）に乗せるので UI スレッドは止まらない。
+    /// The lists re-list all panes (a pane that is not active was also stopped, so it is just as
+    /// stale), and the tree re-fetches the children of the same nodes that are watched. Both ride
+    /// on the existing asynchronous routes (listing job / expansion job), so the UI thread does
+    /// not stall.
     pub(crate) fn resync_after_resume(state: &mut WindowState, window: HWND) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let _ = NavigationController::refresh_pane(state, pane_index, None);
@@ -356,9 +376,10 @@ impl DirWatcherController {
         TreeController::reload_watched_nodes(state, window);
     }
 
-    /// 全ペインの監視を現在の表示フォルダーへ張り替える (#536)。ペインの追加・削除や
-    /// 左ペイン削除による index ずれ（pane 1 → 0 昇格）が起きたときに呼び、各 index の
-    /// 監視先を正しく対応させ直す。余剰スロットは `resize_with` で切り詰められ Drop で停止する。
+    /// Re-attach every pane's watch to the currently displayed folder (#536). Called when panes
+    /// are added or removed, or when closing the left pane shifts the indexes (pane 1 → 0
+    /// promotion), to map each index's watch target correctly again. Surplus slots are truncated
+    /// by `resize_with` and stopped by Drop.
     pub fn reattach_all_watchers(state: &mut WindowState, window: HWND) {
         let pane_count = state.ui.pane_manager.panes.len();
         state.ui.dir_watchers.resize_with(pane_count, || None);
@@ -368,11 +389,13 @@ impl DirWatcherController {
         }
     }
 
-    /// ペインが表示中の**実ローカルディレクトリ**（存在確認・監視の対象になるパス）。
+    /// The **real local directory** the pane is showing (the path that is the target of the
+    /// existence check and the watch).
     ///
-    /// 疑似 Physical パス（`onedrive-root://` 等）は `is_absolute=false` で、実ローカル
-    /// ディレクトリではなく `ReadDirectoryChangesW` でも監視できないため非ローカル扱いにする
-    /// （ツリー監視 `reconcile_tree_watchers` と同じガード）。クラウド/アーカイブ/Shell も `None`。
+    /// A pseudo Physical path (`onedrive-root://` etc.) has `is_absolute=false`; it is not a real
+    /// local directory and cannot be watched with `ReadDirectoryChangesW` either, so it is treated
+    /// as non-local (the same guard as the tree watch `reconcile_tree_watchers`). Cloud / archive
+    /// / Shell are also `None`.
     fn watched_local_path(state: &WindowState, pane_index: usize) -> Option<std::path::PathBuf> {
         state
             .ui
@@ -389,15 +412,18 @@ impl DirWatcherController {
             .cloned()
     }
 
-    /// 項目数の閾値 (#1375) に渡す「このペインが表示中のフォルダーの項目数」。
+    /// The "item count of the folder this pane is showing" passed to the item-count threshold
+    /// (#1375).
     ///
-    /// 列挙が進行中の間は `None`（＝分からない）を返す。ストリーミング中のモデルは途中までしか
-    /// 積まれておらず、その件数で判定すると**大きいフォルダーほど「まだ少ない」と見えて**
-    /// 閾値を素通りする。列挙完了時に `handle_list_dir_complete` が本関数の呼び出し元
-    /// （`reattach_watcher`）を通るので、確定した件数での判定はそこで必ず行われる。
+    /// While a listing is in progress this returns `None` (i.e. unknown). A streaming model has
+    /// only been filled partway, and deciding on that count would make **the larger the folder,
+    /// the more it looks "still small"**, slipping past the threshold. When the listing completes,
+    /// `handle_list_dir_complete` goes through this function's caller (`reattach_watcher`), so the
+    /// decision with the settled count is always made there.
     ///
-    /// 件数はステータスバーの表示と同じ「モデルが唯一の保持先」(#625) から引く。フィルターで
-    /// 隠れている行も監視イベントは飛んでくるので、可視件数ではなく**全件**を使う。
+    /// The count is taken from the same "the model is the only holder" (#625) as the status bar's
+    /// display. Watch events also arrive for rows hidden by a filter, so **all** items are used,
+    /// not the visible count.
     fn watched_item_count(state: &WindowState, pane_index: usize) -> Option<usize> {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let tab = pane.active_tab();
@@ -407,39 +433,46 @@ impl DirWatcherController {
         tab.list_view.as_ref().map(|lv| lv.total_item_count())
     }
 
-    /// 表示中ローカルフォルダー自身が外部で削除/リネームされていないか確認し、消えていれば
-    /// 最寄りの存在する祖先へナビゲートする (#552)。フォールバックした場合は `true` を返し、
-    /// 呼び出し側（`AppMessage::FsChanged` ハンドラー）は差分適用をスキップする。
+    /// Check whether the displayed local folder itself was deleted/renamed externally, and if it
+    /// is gone, navigate to the nearest existing ancestor (#552). Returns `true` when it fell
+    /// back, and the caller (the `AppMessage::FsChanged` handler) skips the differential
+    /// application.
     ///
-    /// 親ディレクトリ監視 (#552) は self-watcher が報告できない自身の削除/リネームでも通知を
-    /// 飛ばすが、通知はあくまで「再確認のきっかけ」であり、存在確認が真の判定。これにより親通知の
-    /// 取りこぼし（深い階層の一括削除等）にも頑健になる。非ローカル表示やフォルダーが健在な場合は
-    /// `false`（従来の差分適用へ進む）。
+    /// The parent directory watch (#552) sends a notification even for the folder's own
+    /// deletion/rename, which the self-watcher cannot report, but the notification is only a
+    /// "trigger to re-check" and the existence check is the real decision. This also makes it
+    /// robust against a missed parent notification (a bulk deletion in a deep hierarchy, etc.).
+    /// For a non-local display, or when the folder is alive, it returns `false` (proceeding to the
+    /// conventional differential application).
     ///
-    /// **判定は [`path_presence`] を使い、`Path::exists()` は使わない (#1198)。** 後者は
-    /// `CreateFileW` でハンドルを開くため、ネットワークドライブでは数十秒返らないことがある。
-    /// ここは差分適用の可否をその場で決める同期経路なので、判定自体が軽くなければならない。
-    /// 周期タイマーからの確認は同期では呼ばず [`Self::check_panes_self_deletion`] を通す。
+    /// **The decision uses [`path_presence`] and not `Path::exists()` (#1198).** The latter opens
+    /// a handle with `CreateFileW`, so on a network drive it can fail to return for tens of
+    /// seconds. This is a synchronous route that decides on the spot whether to apply the diff, so
+    /// the decision itself must be light. The check from the periodic timer is not called
+    /// synchronously but goes through [`Self::check_panes_self_deletion`].
     ///
     /// [`path_presence`]: crate::presentation::utils::path_presence
     pub fn handle_self_deletion(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
-        // 自動更新の一時停止中は畳まない (#1375、PR#1640 レビュー P2)。**停止した瞬間に監視を
-        // 落としても、直前に投函された `FsChanged` はキューに残っている。** それをそのまま
-        // 処理すると、「停止中」と出したあとでペインが祖先へ勝手に移動する。取りこぼした変更は
-        // 再開時の resync が拾う。
+        // Do not dispose of the pane while auto-update is paused (#1375, PR#1640 review P2). **Even
+        // if the watches are dropped at the moment of pausing, an `FsChanged` posted just before it
+        // remains in the queue.** Processing it as it is would make the pane move to an ancestor on
+        // its own after "Auto update paused" has been shown. A change missed is picked up by the
+        // resync on resume.
         if state.ui.watch.is_paused() {
             return false;
         }
-        // 非ローカル表示は対象外（クラウド/アーカイブ/Shell）。
+        // A non-local display is out of scope (cloud / archive / Shell).
         let Some(current) = DirWatcherController::watched_local_path(state, pane_index) else {
             return false;
         };
-        // 「確かに消えている」ときだけ畳む。ネットワーク断など判定不能は健在扱い（#1198）。
+        // Dispose only when it is "definitely gone". Cases where it cannot be determined, such as
+        // a network drop, are treated as alive (#1198).
         if !crate::presentation::utils::path_presence(&current).is_missing() {
             return false;
         }
-        // 最寄りの存在する祖先へフォールバックする。祖先探索はここで初めて走る（消えていると
-        // 分かったときだけの経路なので、健在時のコストはゼロ）。
+        // Fall back to the nearest existing ancestor. The ancestor search runs only here for the
+        // first time (it is a route taken only when it is known to be gone, so the cost while it
+        // is alive is zero).
         DirWatcherController::apply_fallback(state, window, pane_index, || {
             nearest_existing_ancestor(&current, |p| {
                 !crate::presentation::utils::path_presence(p).is_missing()
@@ -449,7 +482,7 @@ impl DirWatcherController {
         true
     }
 
-    /// ペインが表示中の場所（ローカル・非ローカルを問わない）。
+    /// The location the pane is showing (local or non-local alike).
     fn current_pane_path(state: &WindowState, pane_index: usize) -> Option<VirtualPath> {
         state
             .ui
@@ -459,31 +492,35 @@ impl DirWatcherController {
             .map(|p| p.get_current_path().clone())
     }
 
-    /// 「消えている」と判定されたペインを畳む (#552)。同期経路
-    /// （[`Self::handle_self_deletion`]）と背景確認の完了（[`Self::handle_existence_probed`]）で
-    /// **判定後の振る舞いを 1 か所に揃える**ための共有点。ローカルと非ローカル、監視あり
-    /// （周期タイマー）と監視なし（列挙後の 1 回）の 4 経路がすべてここへ入る。
+    /// Dispose of a pane judged to be "gone" (#552). This is the shared point that **aligns the
+    /// behavior after the judgment in one place** for the synchronous route
+    /// ([`Self::handle_self_deletion`]) and the completion of the background check
+    /// ([`Self::handle_existence_probed`]). All 4 routes — local and non-local, with a watch
+    /// (periodic timer) and without one (once after a listing) — enter here.
     ///
-    /// `ancestor` を遅延で受けるのは、下の in-flight ガードに掛かるときに祖先探索の
-    /// ファイルシステム問い合わせごと省くため。
+    /// `ancestor` is received lazily so that, when the in-flight guard below applies, even the
+    /// file system queries of the ancestor search are skipped.
     ///
-    /// **畳み方は 2 つあり、選ぶのは設定だけ (#1991)。** 既定は従来どおり祖先へ移り、
-    /// `watch.on_folder_gone = "close-tab"` ならそのタブを閉じる。**どちらを選んでも「いつ
-    /// 畳むか」は変わらない**——判定（`Missing` だけを消滅とみなす・一時停止中は動かない・
-    /// 列挙中は見送る・祖先が全滅なら何もしない）はここより上のまま共有で、設定が差し替えるのは
-    /// 動詞だけ。とくに**祖先が求まったときにしか閉じない**ので、リムーバブルの取り外しや
-    /// マップ解除（#661）はフォールバック先ごと消えて「何もしない」に落ち、閉じるための条件を
-    /// 別に設けずに済んでいる。
+    /// **There are two ways to dispose, and only the setting chooses (#1991).** By default it
+    /// moves to an ancestor as before, and with `watch.on_folder_gone = "close-tab"` it closes the
+    /// tab. **Whichever is chosen, "when to dispose" does not change** — the judgment (only
+    /// `Missing` counts as gone, nothing moves while paused, it is deferred during a listing, and
+    /// nothing happens if every ancestor is gone) stays shared above this point, and the setting
+    /// replaces only the verb. In particular, because **it closes only when an ancestor was
+    /// found**, removing a removable drive or unmapping (#661) disappears together with the
+    /// fallback destination and falls to "do nothing", so no separate condition for closing is
+    /// needed.
     fn apply_fallback(
         state: &mut WindowState,
         window: HWND,
         pane_index: usize,
         ancestor: impl FnOnce() -> Option<VirtualPath>,
     ) {
-        // 消えているが、既にこのペインで列挙が進行中ならフォールバックを再投入しない
-        // (#552 PR #555 P1)。削除済みフォルダーは列挙完了まで `current_path` が更新されない
-        // ため、存在確認タイマーが毎秒 `request_navigation` を再実行すると in-flight の祖先列挙を
-        // キャンセルし続け、低速 FS（ネットワーク/巨大ディレクトリ）でフォールバックが完了しない。
+        // It is gone, but if a listing is already in progress in this pane, do not resubmit the
+        // fallback (#552 PR #555 P1). A deleted folder's `current_path` is not updated until the
+        // listing completes, so if the existence-check timer re-ran `request_navigation` every
+        // second it would keep canceling the in-flight ancestor listing, and on a slow FS
+        // (network / huge directory) the fallback would never complete.
         if state
             .ui
             .pane_manager
@@ -493,13 +530,15 @@ impl DirWatcherController {
         {
             return;
         }
-        // 祖先が全滅（理論上ドライブ消失）なら何もしない（残骸は残るが無理に遷移先を作らない）。
+        // If every ancestor is gone (in theory the drive vanished), do nothing (the leftovers
+        // remain, but a destination is not forced).
         let Some(ancestor) = ancestor() else {
             return;
         };
-        // 設定は畳むたびに読む（`tab_ops` の新規タブ経路と同じ規約で、設定ダイアログで変えた
-        // 直後の 1 回目から効かせるため）。ここは「確かに消えている」と分かったときにしか通らない
-        // 稀な経路なので、TOML の解析を挟んでも体感に出ない。
+        // The setting is read every time a pane is disposed of (the same convention as the new-tab
+        // route in `tab_ops`, so that it takes effect from the first time right after it is
+        // changed in the settings dialog). This is a rare route taken only when the folder is
+        // known to be definitely gone, so parsing the TOML is not noticeable.
         let closes_tab = state
             .services
             .config_repository
@@ -515,25 +554,31 @@ impl DirWatcherController {
         );
     }
 
-    /// 消えたフォルダーを表示していたタブを閉じる (#1991)。実際に閉じたら `true`。
+    /// Close the tab that was showing the vanished folder (#1991). Returns `true` if it actually
+    /// closed.
     ///
-    /// 閉じるのは [`tab_ops::close_tabs`] へ委譲する——タブを閉じる後始末（ホームとの入れ替え・
-    /// 再列挙・監視の張り替え・Panel 通知・フォーカス復元・レイアウト）は #1428 でそこへ 1 本化
-    /// してあり、ここで書き直すと片方だけ落とす。
+    /// The closing is delegated to [`tab_ops::close_tabs`] — the cleanup after closing a tab
+    /// (swapping with Home, re-listing, re-attaching watches, Panel notification, focus
+    /// restoration, layout) was unified there in #1428, and rewriting it here would drop one of
+    /// them.
     ///
-    /// **最後の 1 枚は閉じない**（`close_tabs` の規則）。そのとき `false` を返して呼び出し元の
-    /// 祖先への移動へ落ちるのが「落とし先」で、枚数によってペインを畳んだり `home://` へ飛ばしたり
-    /// はしない——落とし先が枚数で変わると、同じ設定なのに起きることが説明できなくなる。
+    /// **The last tab is not closed** (a rule of `close_tabs`). In that case `false` is returned
+    /// and the caller falls to moving to an ancestor, which is the "fallback destination"; it
+    /// neither disposes of the pane nor jumps to `home://` depending on the tab count — if the
+    /// fallback destination changed with the count, what happens could not be explained for the
+    /// same setting.
     ///
-    /// 閉じたことはトーストで知らせる。祖先へ移った場合はアドレスバーとツリーに移動の痕跡が残るが、
-    /// タブが消えると画面に何も残らない。名前は [`display_safe`] を通す (#1987)——消えたのが
-    /// `photo\u{202E}gnp.exe` のような名前でも、綴りをそのまま出さない。
+    /// The closing is announced with a toast. When it moves to an ancestor, a trace of the move
+    /// remains in the address bar and the tree, but when a tab disappears nothing remains on the
+    /// screen. The name goes through [`display_safe`] (#1987) — even if the vanished name is
+    /// something like `photo\u{202E}gnp.exe`, its spelling is not shown as it is.
     ///
-    /// **閉じたタブの記録（#1343）には残さない。** `close_tabs` は 1 枚ぶんを積むが、ここで閉じる
-    /// のは「確かに消えている」と判定した場所——記録に残すと、「閉じたタブを開き直す」がその場所を
-    /// 開いて列挙に失敗し、同じ判定でまた閉じて**同じ記録が先頭へ戻り続ける**（セルフレビュー
-    /// high）。その下にある、利用者が自分で閉じたタブへは二度と届かない。閉じた直後に積まれた
-    /// 1 件を取り出して捨てる。
+    /// **It is not left in the closed-tab record (#1343).** `close_tabs` pushes one entry, but
+    /// what is closed here is a location judged "definitely gone" — if it stayed in the record,
+    /// "reopen closed tab" would open that location and fail to list it, then close it again with
+    /// the same judgment, and **the same entry would keep returning to the top** (self-review
+    /// high). The tab the user closed on their own, lying beneath it, could never be reached. The
+    /// one entry pushed right after closing is taken out and discarded.
     ///
     /// [`tab_ops::close_tabs`]: crate::presentation::keyboard::tab_ops::close_tabs
     /// [`display_safe`]: crate::domain::suspicious_name::display_safe
@@ -544,7 +589,7 @@ impl DirWatcherController {
             return false;
         };
         let active = pane.active_tab_index();
-        // 名前は閉じる前に採る（閉じたあとの `pane` は別のタブを指している）。
+        // Take the name before closing (after closing, `pane` points at a different tab).
         let name = gone_display_name(pane.get_current_path());
 
         if !unsafe {
@@ -552,8 +597,8 @@ impl DirWatcherController {
         } {
             return false;
         }
-        // 消えた場所は開き直せない（上の解説）。`close_tabs` が `&[active]` で積むのは
-        // ちょうど 1 件なので、その 1 件を捨てる。
+        // A vanished location cannot be reopened (see the explanation above). `close_tabs` pushes
+        // exactly one entry with `&[active]`, so that one entry is discarded.
         let _ = state.ui.pane_manager.pop_closed_tab();
 
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -565,21 +610,24 @@ impl DirWatcherController {
         true
     }
 
-    /// 全ペインの表示中**ローカル**フォルダーが健在かを**背景スレッドで**確かめ始める
-    /// (#552 / #1198)。親より上の階層の外部削除は監視で検知できないため、存在確認タイマー
-    /// (`WM_TIMER`) から毎秒呼ばれる。
+    /// Start verifying, **on a background thread**, that the **local** folders all panes are
+    /// showing are alive (#552 / #1198). An external deletion at a level above the parent cannot
+    /// be detected by the watch, so this is called every second from the existence-check timer
+    /// (`WM_TIMER`).
     ///
-    /// **UI スレッドはここでファイルシステム API を一切呼ばない。** 判定を軽い
-    /// `GetFileAttributesW` へ移してもなお、ネットワーク越しの問い合わせを毎秒 UI スレッドで
-    /// 回すのは #1192 で踏んだのと同じ賭けになる。結果は
-    /// `AppMessage::FolderExistenceProbed` として戻り、[`Self::handle_existence_probed`] が
-    /// 受ける。ワーカーはペインごとに 1 本だけ（`folder_existence` の引換券）。
+    /// **The UI thread calls no file system API at all here.** Even after moving the decision to
+    /// the light `GetFileAttributesW`, running a query over the network on the UI thread every
+    /// second is the same gamble that was lost in #1192. The result comes back as
+    /// `AppMessage::FolderExistenceProbed` and [`Self::handle_existence_probed`] receives it.
+    /// There is only one worker per pane (the `folder_existence` claim ticket).
     ///
-    /// **非ローカル表示（クラウド・接続型 FS・アーカイブ）はここでは見ない (#1310)。** 判定手段が
-    /// `GetFileAttributesW` ではなくサービスへの 1 往復になるため、毎秒回すとペインの数だけ
-    /// API を叩き続けることになる（クォータ・課金・レート制限）。監視を持たない FS は代わりに
-    /// **列挙が終わった直後**に一度だけ確かめる（[`Self::begin_existence_probe`]）。監視の有無で
-    /// 起こし方だけが違い、判定と祖先探索は同じ経路を通る。
+    /// **A non-local display (cloud, connection file system, archive) is not looked at here
+    /// (#1310).** The means of decision is one round trip to a service rather than
+    /// `GetFileAttributesW`, so running it every second would keep hitting the API once per pane
+    /// (quota, billing, rate limits). A file system without a watch is instead verified only once,
+    /// **right after the listing finishes** ([`Self::begin_existence_probe`]). Only how it is
+    /// triggered differs by whether there is a watch; the decision and the ancestor search take
+    /// the same route.
     pub fn check_panes_self_deletion(state: &mut WindowState, window: HWND) {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, post_app_message,
@@ -595,11 +643,13 @@ impl DirWatcherController {
                     let spawned = std::thread::Builder::new()
                         .name("nf-folder-exists".to_string())
                         .spawn(move || {
-                            // 祖先探索も含めてワーカー側で済ませる。祖先を辿る分だけ
-                            // ファイルシステムを叩くので、UI スレッドへ戻してからでは遅い。
+                            // Finish the ancestor search too on the worker side. It hits the file
+                            // system once per ancestor traversed, so going back to the UI thread
+                            // first would be too late.
                             let fallback = DirWatcherController::probe_fallback(&probe_path)
                                 .map(VirtualPath::from_physical);
-                            // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
+                            // Clear the mark first. Notify only after the UI can receive the
+                            // result and trigger the next check.
                             drop(ticket);
                             if hwnd_raw != 0 {
                                 post_app_message(
@@ -612,8 +662,9 @@ impl DirWatcherController {
                                 );
                             }
                         });
-                    // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なので
-                    // プロセスごと落ちる）。`Builder` で受けて次のタイマーに委ねる。
+                    // `thread::spawn` panics on a creation failure (this is a route from the UI
+                    // thread, so the whole process would go down). Receive it with `Builder` and
+                    // leave it to the next timer.
                     if let Err(e) = spawned {
                         log::warn!("Failed to spawn folder existence probe: {e}");
                     }
@@ -622,20 +673,25 @@ impl DirWatcherController {
         }
     }
 
-    /// 周期タイマーで存在確認を起こすペインと、その確認先パス。
+    /// The panes for which the periodic timer triggers an existence check, and the paths to check.
     ///
-    /// [`Self::check_panes_self_deletion`] の判定部を分けてあるのは、**起こさない条件を
-    /// テストから確かめられるようにする**ため。確認は背景スレッドへ出て即座に終わりうるので、
-    /// 「ワーカーが起きたか」を後から観測すると速いマシンでだけ緑になる（起きた痕跡が消える）。
-    /// 判定だけを純粋関数にしておけば、条件は状態から決定的に確かめられる。
+    /// The decision part of [`Self::check_panes_self_deletion`] is separated in order to **make
+    /// the conditions for not triggering verifiable from tests**. The check goes out to a
+    /// background thread and can finish immediately, so observing "did the worker wake up" after
+    /// the fact would be green only on a fast machine (the trace of it waking up is gone). If only
+    /// the decision is made a pure function, the conditions can be verified deterministically from
+    /// the state.
     ///
-    /// 除くのは 3 つ:
+    /// Three are excluded:
     ///
-    /// - **自動更新の一時停止中**（#1375）。監視だけ止めてここを回し続けると、止めているつもりの
-    ///   ペインが**勝手に祖先へ移動する**（この確認は消えていれば遷移まで行う）。毎秒ペインの数だけ
-    ///   背景スレッドを起こすコストも止まる。
-    /// - **非ローカル表示**（クラウド・接続型 FS・アーカイブ）。#1310 の別経路が受け持つ。
-    /// - **列挙が進行中のペイン**。フォールバックできない（PR #555 P1）ので確認ごと省く。
+    /// - **While auto-update is paused** (#1375). If only the watches were stopped and this kept
+    ///   running, a pane that was meant to be stopped would **move to an ancestor on its own**
+    ///   (this check goes as far as navigating if the folder is gone). The cost of waking up as
+    ///   many background threads as there are panes every second also stops.
+    /// - **A non-local display** (cloud, connection file system, archive). The separate route of
+    ///   #1310 handles it.
+    /// - **A pane with a listing in progress.** It cannot fall back (PR #555 P1), so the check
+    ///   is skipped altogether.
     fn panes_to_probe(state: &WindowState) -> Vec<(usize, std::path::PathBuf)> {
         if state.ui.watch.is_paused() {
             return Vec::new();
@@ -658,8 +714,9 @@ impl DirWatcherController {
             .collect()
     }
 
-    /// 背景スレッドで走る存在確認の本体 (#1198)。`path` が確かに消えていれば遡るべき祖先を返し、
-    /// 健在・判定不能・祖先も全滅なら `None`（何もしない）。
+    /// The body of the existence check that runs on a background thread (#1198). If `path` is
+    /// definitely gone, it returns the ancestor to go back to; if it is alive, cannot be
+    /// determined, or every ancestor is gone too, it returns `None` (do nothing).
     fn probe_fallback(path: &std::path::Path) -> Option<std::path::PathBuf> {
         use crate::presentation::utils::path_presence;
         if !path_presence(path).is_missing() {
@@ -668,43 +725,51 @@ impl DirWatcherController {
         nearest_existing_ancestor(path, |p| !path_presence(p).is_missing())
     }
 
-    /// 監視を持たない FS（クラウド・接続型・アーカイブ）のペインについて、表示中フォルダーが
-    /// 健在かを**背景スレッドで**一度だけ確かめ始める (#1310)。
+    /// For a pane whose file system has no watch (cloud, connection, archive), start verifying
+    /// **on a background thread**, only once, that the displayed folder is alive (#1310).
     ///
-    /// ローカルとの違いは 2 点だけで、判定後の振る舞い（[`Self::apply_fallback`]）も結果の受け口
-    /// （[`Self::handle_existence_probed`]）も共有する:
+    /// There are only two differences from the local case, and both the behavior after the
+    /// decision ([`Self::apply_fallback`]) and the receiver of the result
+    /// ([`Self::handle_existence_probed`]) are shared:
     ///
-    /// - **判定手段**: `GetFileAttributesW` ではなく `FileSystem::try_exists`（#2164。それ以前は
-    ///   `get_item` の失敗を振り分けていた）。「確かに無い」（`Ok(false)`）は各 FS が
-    ///   [`AppError::PathNotFound`] から写しており、通信断・認証切れは `Err` のまま上がって
-    ///   [`presence_from_app_error`] が `Unknown` ＝在る側に倒すので、ネットワークが切れただけで
-    ///   表示中フォルダーから飛ばされることはない。
-    /// - **起こす頻度**: 周期タイマーではなく、**列挙が終わった直後に 1 回だけ**
-    ///   （呼び出し元は [`DirectoryListingController::handle_list_dir_complete`]）。1 秒周期で
-    ///   サービスを叩き続けないための制約であると同時に、`in_flight_listing` が下りた後に
-    ///   起こすことで [`Self::apply_fallback`] の in-flight ガードと競合しない。
+    /// - **Means of decision**: `FileSystem::try_exists` rather than `GetFileAttributesW` (#2164;
+    ///   before that, a `get_item` failure was sorted out). "Definitely absent" (`Ok(false)`) is
+    ///   mapped by each file system from [`AppError::PathNotFound`], while a communication loss or
+    ///   expired authentication rises as an `Err` and [`presence_from_app_error`] makes it
+    ///   `Unknown`, i.e. falls to the "exists" side, so merely losing the network never bounces
+    ///   the user out of the displayed folder.
+    /// - **Frequency of triggering**: not the periodic timer but **only once, right after the
+    ///   listing finishes** (the caller is
+    ///   [`DirectoryListingController::handle_list_dir_complete`]). This is a constraint so as not
+    ///   to keep hitting the service every second, and by triggering after `in_flight_listing` is
+    ///   cleared it does not conflict with the in-flight guard of [`Self::apply_fallback`].
     ///
-    /// 対象外にするものが 2 つある:
+    /// Two things are excluded:
     ///
-    /// - **ルート**（サービスのトップ・セクション見出し）。中身は config とデバイス列挙から決まる
-    ///   もので、ファイル操作では消えない。
-    /// - **シェル名前空間に根ざす場所**（`shell://` のごみ箱等と、それを基底にした検索結果、
-    ///   [`is_rooted_in_shell_namespace`]）。`ShellFileSystem` の存在確認は
-    ///   `SHCreateItemFromParsingName`＝**COM を初期化したスレッドでしか成功しない**呼び出しで、
-    ///   ここで起こすワーカーは初期化していない。しかも `try_exists` を上書きしておらず既定の
-    ///   `Ok(exists())` が失敗を `false` に畳むため、そのまま通すと**健在の名前空間を「確かに
-    ///   無い」と読んで**しまう。ごみ箱基点の検索（#1586）は `search://` 自身が基底の
-    ///   `try_exists` へ委譲する（#2164）ので、基底まで見て除外する。
+    /// - **Roots** (the top of a service, section headings). Their content is determined by the
+    ///   config and device enumeration, and does not disappear through file operations.
+    /// - **Locations rooted in the shell namespace** (the Recycle Bin etc. of `shell://`, and
+    ///   search results based on it, [`is_rooted_in_shell_namespace`]). The existence check of
+    ///   `ShellFileSystem` is `SHCreateItemFromParsingName`, a call that **succeeds only on a
+    ///   thread that has initialized COM**, and the worker triggered here has not. Moreover, it
+    ///   does not override `try_exists`, and the default `Ok(exists())` collapses a failure into
+    ///   `false`, so passing it through as is would **read an alive namespace as "definitely
+    ///   absent"**. A search based on the Recycle Bin (#1586) is delegated by `search://` itself
+    ///   to the base's `try_exists` (#2164), so the base is looked at too for exclusion.
     ///
-    /// 残るアーカイブと検索結果・タグ集約は通す。`try_exists` が測るのは書庫内のエントリ・検索の
-    /// 基底フォルダー・タグ定義の実在で（#2164）、どれも消えていれば祖先へ移ってよい場所であり、
-    /// 読めなかった失敗は `Err`（`ArchiveError` / 基底 FS の理由）のまま `Unknown` に倒れる。
-    /// 祖先探索は書庫ルートで打ち切る（[`nearest_existing_ancestor_vpath`]、#2174）——その上は
-    /// 書庫 FS では確かめられない。
+    /// The remaining archives, search results and tag aggregations are let through. What
+    /// `try_exists` measures is the existence of an entry inside an archive, the base folder of a
+    /// search, and a tag definition (#2164); in every case it is a place where moving to an
+    /// ancestor is fine if it is gone, and a failure to read falls to `Unknown` as an `Err`
+    /// (`ArchiveError` / the reason of the base file system). The ancestor search is cut off at
+    /// the archive root ([`nearest_existing_ancestor_vpath`], #2174) — above it cannot be verified
+    /// by the archive file system.
     ///
-    /// 確認を起こしたら `true`。ローカル表示・ルート・列挙が進行中・確認が既に走っている、の
-    /// いずれかで起こさなかったときは `false`。列挙失敗の経路はこの戻り値でエラー通知を伏せるか
-    /// 決めるので、**起こさなかったのに黙る**ということが構造的に起きない。
+    /// Returns `true` if a check was triggered. Returns `false` when it was not triggered because
+    /// of any of: a local display, a root, a listing in progress, or a check already running. The
+    /// listing-failure route decides from this return value whether to suppress the error
+    /// notification, so **staying silent although it did not trigger** cannot structurally
+    /// happen.
     ///
     /// [`presence_from_app_error`]: crate::presentation::utils::presence_from_app_error
     /// [`AppError::PathNotFound`]: crate::domain::error::AppError::PathNotFound
@@ -716,14 +781,16 @@ impl DirWatcherController {
         };
         use crate::presentation::windows::window_state::folder_existence;
 
-        // ローカル表示は周期タイマー（`check_panes_self_deletion`）の担当。二重に確かめない。
+        // A local display is the periodic timer's job (`check_panes_self_deletion`). Do not check
+        // twice.
         if DirWatcherController::watched_local_path(state, pane_index).is_some() {
             return false;
         }
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
         };
-        // 列挙が進行中のペインはフォールバックできない（PR #555 P1）ので確認ごと省く。
+        // A pane with a listing in progress cannot fall back (PR #555 P1), so the check is skipped
+        // altogether.
         if pane.active_tab().in_flight_listing.is_some() {
             return false;
         }
@@ -739,11 +806,13 @@ impl DirWatcherController {
             let spawned = std::thread::Builder::new()
                 .name("nf-folder-exists".to_string())
                 .spawn(move || {
-                    // 祖先探索も含めてワーカー側で済ませる。祖先 1 段ごとにサービスへ 1 往復
-                    // するので、UI スレッドへ戻してからでは遅い。
+                    // Finish the ancestor search too on the worker side. It makes one round trip
+                    // to the service per ancestor level, so going back to the UI thread first
+                    // would be too late.
                     let fallback =
                         DirWatcherController::probe_fallback_vpath(fs.as_ref(), &current);
-                    // 先に印を下ろす。UI が結果を受けて次の確認を起こせるようにしてから通知する。
+                    // Clear the mark first. Notify only after the UI can receive the result and
+                    // trigger the next check.
                     drop(ticket);
                     if hwnd_raw != 0 {
                         post_app_message(
@@ -756,27 +825,30 @@ impl DirWatcherController {
                         );
                     }
                 });
-            // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なので
-            // プロセスごと落ちる）。`Builder` で受けて次の列挙完了に委ねる。
+            // `thread::spawn` panics on a creation failure (this is a route from the UI thread, so
+            // the whole process would go down). Receive it with `Builder` and leave it to the next
+            // listing completion.
             match spawned {
                 Ok(_) => started = true,
                 Err(e) => log::warn!("Failed to spawn folder existence probe: {e}"),
             }
         });
         if !started {
-            // ここまで来て起こせなかったのは「同じペインの確認が既に進行中」か「スレッドを
-            // 起こせなかった」のどちらか。**要求を落としたままにしない**（レビュー P2）。
-            // 監視を持たない FS には周期タイマーが無いので、この 1 回を逃すと二度と確かめ
-            // られない。引換券が空く瞬間（[`Self::handle_existence_probed`]）に拾い直す。
+            // Reaching here without starting means either "a check for the same pane is already
+            // in progress" or "the thread could not be spawned". **Do not leave the request
+            // dropped** (review P2). A file system without a watch has no periodic timer, so
+            // missing this one chance means it can never be verified. Pick it up again at the
+            // moment the claim ticket frees up ([`Self::handle_existence_probed`]).
             folder_existence::mark_pending(&state.ui.folder_existence, pane_index);
         }
         started
     }
 
-    /// 監視を持たない FS 向けの存在確認本体 (#1310)。背景スレッドで走る。
-    /// `path` が確かに消えていれば遡るべき祖先を返し、健在・判定不能・祖先全滅なら `None`。
-    /// 祖先は `path` と同じ `fs` で確かめるので、探索はその `fs` の天井（書庫ルート）を越えない
-    /// （#2174）。
+    /// The body of the existence check for a file system without a watch (#1310). Runs on a
+    /// background thread. If `path` is definitely gone, it returns the ancestor to go back to; if
+    /// it is alive, cannot be determined, or every ancestor is gone, it returns `None`. The
+    /// ancestors are verified with the same `fs` as `path`, so the search does not go beyond that
+    /// `fs`'s ceiling (the archive root) (#2174).
     fn probe_fallback_vpath(
         fs: &dyn crate::domain::file_system::FileSystem,
         path: &VirtualPath,
@@ -788,20 +860,23 @@ impl DirWatcherController {
         nearest_existing_ancestor_vpath(path, |p| fs_path_presence(fs, p))
     }
 
-    /// 背景の存在確認（#1198 / #1310）の結果を受け取る。
+    /// Receive the result of the background existence check (#1198 / #1310).
     ///
-    /// 確認中にそのペインが別の場所へ移っていれば捨てる（今いる場所と無関係な祖先へ飛ばさない）。
-    /// `fallback` が `None` なのは健在・判定不能・祖先全滅のいずれかで、どれも何もしないのが正しい。
+    /// If the pane moved to another location during the check, discard it (do not bounce it to an
+    /// ancestor unrelated to where the user is now). `fallback` is `None` when it is alive, cannot
+    /// be determined, or every ancestor is gone, and in all of those doing nothing is correct.
     ///
-    /// 同定は canonical URL で行う。`VirtualPath` / `PathBuf` の直接比較はドライブ相対表記や
-    /// フラット ID の表記ゆれで取りこぼす（#958 / #1164）。
+    /// Identification is done by the canonical URL. Comparing `VirtualPath` / `PathBuf` directly
+    /// misses because of drive-relative notation and spelling variations of flat IDs (#958 /
+    /// #1164).
     ///
-    /// **結果は捨てても、確認の要求は捨てない**（レビュー P2）。ここは引換券が空いた直後に呼ばれる
-    /// 唯一の UI スレッド地点なので、進行中の確認に阻まれて起こせなかった要求
-    /// （`folder_existence::mark_pending`）を拾い直す場所も兼ねる。監視を持たない FS には周期
-    /// タイマーが無いため、ここで拾わないとその場所は二度と確かめられない — タブ切替は
-    /// `NavKind::Replace` の再列挙を起こす（`tab_ops::switch_tab`）ので、確認中のタブ切替で
-    /// 現実に踏む。
+    /// **Even when the result is discarded, the request for a check is not** (review P2). This is
+    /// the only UI-thread point called right after the claim ticket frees up, so it also serves as
+    /// the place to pick up again a request that could not be triggered because an in-progress
+    /// check blocked it (`folder_existence::mark_pending`). A file system without a watch has no
+    /// periodic timer, so if it is not picked up here that location can never be verified — a tab
+    /// switch triggers a `NavKind::Replace` re-listing (`tab_ops::switch_tab`), so a tab switch
+    /// during a check really runs into this.
     pub fn handle_existence_probed(
         state: &mut WindowState,
         window: HWND,
@@ -811,12 +886,14 @@ impl DirWatcherController {
     ) {
         use crate::presentation::windows::window_state::folder_existence;
 
-        // 自動更新の一時停止中は結果ごと捨てる (#1375、PR#1640 レビュー P2)。**確認は停止の前に
-        // 走り出していることがある**——判定はネットワークドライブで数十秒かかりうるので
-        // （#1198 の実測 47.6s）、`panes_to_probe` で新規の確認を止めても、走行中のものが
-        // 停止後に着地する。そのまま処理すると「停止中」と出したあとでペインが祖先へ勝手に
-        // 移動する。引換券はワーカーが投函前に落としているのでここで解放するものは無い。
-        // 取りこぼした要求（`mark_pending`）は印のまま残し、再開後の確認で拾い直す。
+        // While auto-update is paused, discard the result altogether (#1375, PR#1640 review P2).
+        // **A check may have started running before the pause** — the decision can take tens of
+        // seconds on a network drive (measured 47.6s in #1198), so even if `panes_to_probe` stops
+        // new checks, one already running lands after the pause. Processing it as it is would make
+        // the pane move to an ancestor on its own after "Auto update paused" has been shown. The
+        // worker releases the claim ticket before posting, so there is nothing to release here. A
+        // request that was missed (`mark_pending`) stays as a mark and is picked up again by the
+        // check after resuming.
         if state.ui.watch.is_paused() {
             return;
         }
@@ -825,8 +902,9 @@ impl DirWatcherController {
             .is_some_and(|current| current.to_canonical_url() == path.to_canonical_url());
 
         if probed_current {
-            // 今の場所を確かめた結果。取りこぼした要求はもう意味を持たないので印を落とす
-            // （落とさないと、確認済みの場所へ無駄な往復をもう 1 回投げることになる）。
+            // This is the result of checking the current location. A missed request no longer
+            // has meaning, so clear the mark (otherwise one more pointless round trip would be
+            // sent to an already verified location).
             folder_existence::take_pending(&state.ui.folder_existence, pane_index);
             if fallback.is_some() {
                 DirWatcherController::apply_fallback(state, window, pane_index, || fallback);
@@ -834,23 +912,26 @@ impl DirWatcherController {
             return;
         }
 
-        // 確認中に移動していた。結果は捨てるが、移動先の確認が「既に確認中」で弾かれていたなら
-        // ここで起こし直す。
+        // The pane moved during the check. The result is discarded, but if the check of the
+        // destination had been rejected as "already checking", trigger it again here.
         if folder_existence::take_pending(&state.ui.folder_existence, pane_index) {
             DirWatcherController::begin_existence_probe(state, window, pane_index);
         }
     }
 
-    /// `AppMessage::FsChanged` 受信時にペインの監視イベントをドレインし、リストへ差分適用する (#548)。
+    /// On receiving `AppMessage::FsChanged`, drain the pane's watch events and apply them to the
+    /// list as a diff (#548).
     ///
-    /// Overflow（バッファ溢れ）や監視先とアクティブタブの不一致、stat 不能な場合はフル再列挙
-    /// （[`refresh_pane`](Self::refresh_pane)）へフォールバックして #536 の経路を温存する。
+    /// On Overflow (buffer overflow), a mismatch between the watch target and the active tab, or
+    /// when stat is impossible, it falls back to a full re-listing
+    /// ([`refresh_pane`](Self::refresh_pane)) to preserve the #536 route.
     ///
-    /// **per-item stat は UI スレッドで走らせない (#1206)。** 差分を組むには `get_item`
-    /// （ローカルでは `FindFirstFileW`）が要るが、ネットワークドライブで実測 12〜20 秒ブロックする。
-    /// ドレイン後は stat が要る名前を集めて背景スレッドへ出し、結果が `AppMessage::FsEventsStatted`
-    /// で戻ってから [`Self::handle_fs_events_statted`] が判定ロジックを回す。stat が 1 件も要らない
-    /// バッチ（削除のみ）はファイルシステムに触らないのでその場で適用する。
+    /// **A per-item stat is not run on the UI thread (#1206).** Building the diff needs
+    /// `get_item` (`FindFirstFileW` for local), which was measured blocking for 12 to 20 seconds
+    /// on a network drive. After draining, the names that need a stat are gathered and sent to a
+    /// background thread, and once the result comes back as `AppMessage::FsEventsStatted`,
+    /// [`Self::handle_fs_events_statted`] runs the decision logic. A batch that needs no stat at
+    /// all (deletions only) does not touch the file system, so it is applied on the spot.
     pub fn apply_fs_events(state: &mut WindowState, window: HWND, pane_index: usize) {
         use crate::domain::watcher::FsEvent;
         use crate::presentation::windows::main_window::app_message::{
@@ -858,16 +939,20 @@ impl DirWatcherController {
         };
         use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
 
-        // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用しない (#533)。
-        // この間の表示 model は遷移先の部分列挙で `append_items` により未ソート（到着順）であり、
-        // ソート済みを前提とする `apply_diff`/`insert_item` を適用すると不変条件を破って panic /
-        // モデル破損を招く。また commit 前は `current_path`/watcher が旧フォルダーを指す。
+        // While a listing job is in flight (during streaming display or a refresh), do not apply
+        // diffs (#533). The model displayed in the meantime is the partial listing of the
+        // destination, unsorted (arrival order) because of `append_items`, and applying
+        // `apply_diff`/`insert_item`, which assume a sorted model, would break the invariant and
+        // cause a panic / model corruption. Also, before the commit `current_path`/the watcher
+        // point at the old folder.
         //
-        // ここではイベントを**ドレインせず watcher のバッファに残す**。`handle_list_dir_complete`
-        // が列挙完了後（in-flight クリア・モデル再構築・watcher 張り替え後）に本関数を再度呼んで
-        // 保留分を処理する。別フォルダーへ遷移した場合は完了時の `reattach_watcher` が watcher ごと
-        // 差し替えて旧イベントを破棄し、同一フォルダー refresh（Replace）の場合は watcher 据え置きの
-        // ため保留イベントが取りこぼしなく反映される（PR #556 再レビュー P2）。
+        // Here the events are **left in the watcher's buffer without being drained**.
+        // `handle_list_dir_complete` calls this function again after the listing completes (after
+        // the in-flight is cleared, the model rebuilt, and the watcher re-attached) to process the
+        // held events. When navigating to a different folder, `reattach_watcher` at completion
+        // replaces the watcher itself and discards the old events, and in the case of a refresh
+        // (Replace) of the same folder the watcher is kept, so the held events are reflected
+        // without being missed (PR #556 re-review P2).
         if state
             .ui
             .pane_manager
@@ -878,24 +963,27 @@ impl DirWatcherController {
             return;
         }
 
-        // 背景 stat の結果待ちの間も**ドレインしない** (#1206)。ここで取り出すと、待っている間に
-        // 届いた後続イベントが先に適用されて順序が入れ替わる（`Added(a)` の stat を待つ間に
-        // `Removed(a)` が追い越すと、消えたはずの行が残る）。結果の適用後に本関数へ再入して
-        // 保留分を処理するので、取りこぼしはない。
+        // Also **do not drain** while waiting for the result of the background stat (#1206). If the
+        // events were taken out here, later events that arrived during the wait would be applied
+        // first and the order would be swapped (if `Removed(a)` overtakes while waiting for the
+        // stat of `Added(a)`, a row that should be gone remains). This function is re-entered
+        // after the result is applied to process the held events, so nothing is missed.
         //
-        // 引換券はドレインの**前**に取る。取れなければ結果待ち、取れればこの先で背景へ出すか
-        // （スコープを抜けて）落ちるかのどちらかになり、「取れないのに既にドレイン済み」という
-        // 戻せない状態が構造的に起きない。
+        // Take the claim ticket **before** draining. If it cannot be taken, we are waiting for a
+        // result; if it is taken, it is either sent to the background further on or dropped (by
+        // leaving the scope), so the irreversible state of "could not take it although already
+        // drained" cannot structurally occur.
         let Some(ticket) =
             fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(pane_index))
         else {
             return;
         };
 
-        // 検索結果一覧（`search://`）の追従 (#2250) はここで分岐する。ローカルフォルダー監視
-        // （`dir_watchers`）は検索ペインでは `None`（`as_physical_path` が `None` のため）なので、
-        // ここで振り分けないと下のドレインがそのまま空振りして戻ってしまい、検索側の
-        // `search_watchers` のイベントが一切ドレインされない。
+        // Following the search result listing (`search://`) (#2250) branches off here. The
+        // local-folder watch (`dir_watchers`) is `None` in a search pane (because
+        // `as_physical_path` is `None`), so without dispatching here the drain below would miss
+        // and simply return, and none of the events of the search side's `search_watchers` would
+        // ever be drained.
         if state
             .ui
             .search_watchers
@@ -906,7 +994,7 @@ impl DirWatcherController {
             return;
         }
 
-        // 監視スレッドが蓄積したイベントをドレインする。
+        // Drain the events the watch thread accumulated.
         let events = {
             let Some(Some(w)) = state.ui.dir_watchers.get(pane_index) else {
                 return;
@@ -920,7 +1008,8 @@ impl DirWatcherController {
             return;
         }
 
-        // アクティブタブの表示フォルダーと監視先パス。非ローカルや不一致ならフル再列挙。
+        // The active tab's displayed folder and the watch target path. A full re-listing if it is
+        // non-local or they do not match.
         let dir = state
             .ui
             .pane_manager
@@ -931,9 +1020,10 @@ impl DirWatcherController {
                     .navigator
                     .get_current_path()
                     .as_physical_path()
-                    // 疑似 Physical パス（onedrive-root:// 等）は is_absolute=false。実ローカル
-                    // ディレクトリではなく ReadDirectoryChangesW で監視できないため非ローカル
-                    // 扱いにする（ツリー監視 reconcile_tree_watchers と同じガード）。
+                    // A pseudo Physical path (onedrive-root:// etc.) has is_absolute=false. It is
+                    // not a real local directory and cannot be watched with
+                    // ReadDirectoryChangesW, so it is treated as non-local (the same guard as the
+                    // tree watch reconcile_tree_watchers).
                     .filter(|p| p.is_absolute())
             })
             .cloned();
@@ -945,10 +1035,12 @@ impl DirWatcherController {
             .map(|w| w.path.clone());
         let overflow = events.iter().any(|e| matches!(e, FsEvent::Overflow));
 
-        // #1415: フォルダーサイズの永続キャッシュを、このバッチの対象へ無効化する。イベントの
-        // 名前は**監視先**からの相対なので、基点は表示中のフォルダーでなく `watch_path`。
-        // 下の「表示中と監視先の食い違い」でフル再列挙へ倒す経路でも、変わった場所自体は
-        // 分かっているので先に済ませる（ここを飛ばすと、移動前のフォルダーの祖先に古い値が残る）。
+        // #1415: Invalidate the persistent folder-size cache for the targets of this batch. The
+        // names in the events are relative to the **watch target**, so the base is `watch_path`,
+        // not the displayed folder. Even on the route below that falls to a full re-listing on
+        // "the displayed folder and the watch target disagree", the place that changed is itself
+        // known, so this is done first (skipping it here would leave stale values in the
+        // ancestors of the folder before the move).
         if let (Some(cache), Some(watch_path)) = (
             state.services.folder_size_cache.as_ref(),
             watch_path.as_ref(),
@@ -956,9 +1048,10 @@ impl DirWatcherController {
             invalidate_folder_size_cache_for_events(cache, watch_path, &events, overflow);
         }
 
-        // 非ローカル / 監視先不一致は「イベントの監視元」と「現在表示中ディレクトリ」が異なる
-        // 防御経路。別ディレクトリに溜まった rename target を現在側へ適用すると誤選択になるため、
-        // ここではリネーム追従名を使わず None でフル再列挙する。
+        // Non-local / watch target mismatch is a defensive route where "the source the events were
+        // watched from" and "the directory currently displayed" differ. Applying a rename target
+        // accumulated for a different directory to the current one would select the wrong item,
+        // so here the rename-following name is not used and a full re-listing is done with None.
         let (Some(dir), Some(watch_path)) = (dir, watch_path) else {
             let _ = NavigationController::refresh_pane(state, pane_index, None);
             return;
@@ -968,10 +1061,12 @@ impl DirWatcherController {
             return;
         }
 
-        // ここから先は dir == watch_path 確定。overflow / stat 失敗でフル再列挙へフォールバック
-        // する際の選択追従名 (#546)。フル再列挙は既定で選択を index 復元するため、リネームで
-        // 名前が動くと同じ index が別ファイルを指してしまう。フォーカス中アイテムがこのバッチで
-        // リネームされていれば、その新名を載せて追従する（非リネーム時は None で従来動作を温存）。
+        // From here on, dir == watch_path is certain. The selection-following name (#546) for when
+        // it falls back to a full re-listing on overflow / stat failure. A full re-listing
+        // restores the selection by index by default, so if a rename moves a name, the same index
+        // points at a different file. If the focused item was renamed in this batch, follow it by
+        // supplying its new name (when there is no rename, None preserves the conventional
+        // behavior).
         let focused_name =
             NavigationController::get_focused_item(state, pane_index).map(|i| i.name.clone());
         let fallback_target = rename_follow_target(focused_name.as_deref(), &events);
@@ -982,8 +1077,9 @@ impl DirWatcherController {
             return;
         }
 
-        // 差分を組むのに stat が要る名前（追加/更新/リネームの新名）。削除だけのバッチなら
-        // ファイルシステムに触らずに済むので、背景へ出さずその場で適用する。
+        // The names that need a stat to build the diff (added / updated / the new name of a
+        // rename). A batch of only deletions does not need to touch the file system, so it is
+        // applied on the spot without going to the background.
         let targets = fs_event_stat::list_stat_targets(&events);
         if targets.is_empty() {
             drop(ticket);
@@ -1003,9 +1099,11 @@ impl DirWatcherController {
             .name("nf-fs-event-stat".to_string())
             .spawn(move || {
                 let stats = fs_event_stat::collect(&fs, &probe_dir, &targets);
-                // 印は下ろさずメッセージへ載せる。ここで下ろすと、下ろしてから投函するまでの
-                // 隙間に UI スレッドが次のバッチの stat を起こせてしまい、そちらが先に完了・
-                // 投函されるとイベント順序が入れ替わる。受信側が差分適用を終えてから落とす。
+                // Do not clear the mark; carry it in the message. If it were cleared here, in the
+                // gap between clearing it and posting, the UI thread could start the stat of the
+                // next batch, and if that one completed and was posted first the event order
+                // would be swapped. The receiving side drops it after finishing the differential
+                // application.
                 if hwnd_raw != 0 {
                     post_app_message(
                         HWND(hwnd_raw as *mut _),
@@ -1021,9 +1119,10 @@ impl DirWatcherController {
                     );
                 }
             });
-        // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路なのでプロセスごと落ちる）。
-        // `Builder` で受ける。ドレイン済みのイベントはクロージャごと落ちて失われるため、
-        // 取りこぼしを残さないようフル再列挙へ倒す（引換券も一緒に落ちて印は下りる）。
+        // `thread::spawn` panics on a creation failure (this is a route from the UI thread, so the
+        // whole process would go down). Receive it with `Builder`. The drained events are dropped
+        // together with the closure and lost, so fall to a full re-listing so as not to leave a
+        // miss (the claim ticket is dropped too, so the mark is cleared).
         if let Err(e) = spawned {
             log::warn!("Failed to spawn fs event stat worker: {e}");
             let _ =
@@ -1031,11 +1130,13 @@ impl DirWatcherController {
         }
     }
 
-    /// 背景 stat（#1206）の完了を受けて、ドレイン済みのバッチを一覧へ差分適用する。
+    /// On the completion of the background stat (#1206), apply the drained batch to the list as a
+    /// diff.
     ///
-    /// stat 中にペインが移動・再列挙していれば結果ごと捨てる（[`Self::statted_batch_is_current`]）。
-    /// 適用の可否によらず、**待っている間に溜まった保留分の処理**と**新規作成物のその場編集**
-    /// （#884）へ必ず進む。
+    /// If the pane moved or was re-listed during the stat, discard the result altogether
+    /// ([`Self::statted_batch_is_current`]). Whether or not it was applied, it always proceeds to
+    /// **processing the held events that accumulated while waiting** and **the in-place editing of
+    /// the created item** (#884).
     pub fn handle_fs_events_statted(
         state: &mut WindowState,
         window: HWND,
@@ -1059,16 +1160,19 @@ impl DirWatcherController {
         ) {
             DirWatcherController::apply_list_events(state, pane_index, &dir, events, &stats);
         }
-        // このバッチを当て終えてから印を下ろす。ここまでは次の stat を始めさせない。
+        // Clear the mark after finishing applying this batch. Until then, the next stat is not
+        // allowed to start.
         drop(ticket);
-        // stat 中は見送っていた分をここでドレインする（新たな stat が要ればまた背景へ出る）。
+        // Drain here what was deferred during the stat (if a new stat is needed it goes to the
+        // background again).
         DirWatcherController::apply_fs_events(state, window, pane_index);
-        // モデルが落ち着いた**最後**に、新規作成物（#884）のその場編集を始める。列挙完了時点
-        // （`handle_list_dir_complete` の末尾）では stat 待ちのため見送っている。
+        // **Last**, once the model has settled, start the in-place editing of the created item
+        // (#884). At the time the listing completed (the end of `handle_list_dir_complete`) it was
+        // deferred because it was waiting for the stat.
         super::FileOperationController::try_begin_pending_inline_rename(state, pane_index);
     }
 
-    /// 背景 stat の結果を今の表示へ当ててよいか (#1206)。
+    /// Whether the result of the background stat may be applied to the current display (#1206).
     fn statted_batch_is_current(
         state: &WindowState,
         pane_index: usize,
@@ -1080,27 +1184,30 @@ impl DirWatcherController {
             return false;
         };
         let tab = pane.active_tab();
-        // 後から始まった全列挙のほうが新しい。ドレイン済みのイベントは捨ててそちらに委ねる
-        // （列挙は stat より後に走ったので、これらの変更は結果に織り込まれている）。
+        // The full listing that started later is newer. Discard the drained events and leave it to
+        // that (the listing ran after the stat, so these changes are already folded into its
+        // result).
         if tab.in_flight_listing.is_some() {
             return false;
         }
-        // 別のタブがアクティブになっていれば当てない（`view_id` はタブ生成時に発行され、
-        // 再列挙では変わらない＝ここが捕まえるのはタブ切替）。
+        // Do not apply if a different tab has become active (`view_id` is issued when the tab is
+        // created and does not change on a re-listing, i.e. what this catches is a tab switch).
         if tab.view_id != view_id {
             return false;
         }
-        // stat 中に再列挙が挟まっていれば当てない（PR#1213 レビュー指摘）。場所とタブだけでは
-        // `A → B → A` の往復や同一フォルダーの refresh を見逃し、権威的な一覧へ古い `FileItem`
-        // を Insert して**存在しない行を復活させる**。世代は新規列挙で必ず進む。
+        // Do not apply if a re-listing intervened during the stat (PR#1213 review finding). The
+        // location and the tab alone would miss a round trip `A → B → A` or a refresh of the same
+        // folder, and Insert a stale `FileItem` into an authoritative list, **resurrecting a row
+        // that does not exist**. The generation always advances on a new listing.
         if tab.sort_generation != sort_generation {
             return false;
         }
-        // stat 中に移動していれば、今いる場所と無関係な差分を当てない。
+        // If it moved during the stat, do not apply a diff unrelated to where the user is now.
         if DirWatcherController::watched_local_path(state, pane_index).as_deref() != Some(dir) {
             return false;
         }
-        // 監視の張り替え途中なら当てない（ドレイン元と当て先を揃える）。
+        // Do not apply while the watch is in the middle of being re-attached (align the drain
+        // source with the apply destination).
         state
             .ui
             .dir_watchers
@@ -1109,11 +1216,13 @@ impl DirWatcherController {
             .is_some_and(|w| w.path.as_path() == dir)
     }
 
-    /// ドレイン済みのイベント列を、先に取っておいた stat 結果で一覧へ差分適用する (#548 / #1206)。
+    /// Apply the drained sequence of events to the list as a diff, using the stat results taken
+    /// beforehand (#548 / #1206).
     ///
-    /// `stats` に結果が無い項目（stat 失敗＝リネーム直後の削除/移動などで対象が既に消えた等）は
-    /// 差分適用不能なので、このバッチを中断してフル再列挙へフォールバックする（古いエントリが
-    /// 残らないよう #536 経路に委ねる）。
+    /// An item with no result in `stats` (stat failure, i.e. the target is already gone because of
+    /// a deletion/move right after a rename, etc.) cannot be applied as a diff, so this batch is
+    /// aborted and it falls back to a full re-listing (leaving it to the #536 route so that no
+    /// stale entry remains).
     fn apply_list_events(
         state: &mut WindowState,
         pane_index: usize,
@@ -1126,17 +1235,20 @@ impl DirWatcherController {
         };
         let view_id = pane.active_tab().view_id;
 
-        // stat 失敗でフル再列挙へ倒す際の選択追従名 (#546)。フル再列挙は既定で選択を index 復元
-        // するため、リネームで名前が動くと同じ index が別ファイルを指してしまう。フォーカス中
-        // アイテムがこのバッチでリネームされていれば、その新名を載せて追従する。
+        // The selection-following name (#546) for when it falls to a full re-listing on a stat
+        // failure. A full re-listing restores the selection by index by default, so if a rename
+        // moves a name, the same index points at a different file. If the focused item was renamed
+        // in this batch, follow it by supplying its new name.
         let focused_name =
             NavigationController::get_focused_item(state, pane_index).map(|i| i.name.clone());
         let fallback_target = rename_follow_target(focused_name.as_deref(), &events);
 
-        // 列挙フィルタ（#835 隠し属性 + #1457 常時非表示パターン）は差分にも掛ける。列挙
-        // （`StreamingSink`）だけで落としても、監視イベントで挿入される項目は stat 結果を
-        // そのまま持ち込むので、`Thumbs.db` や `~$*.docx` が作られた瞬間に一覧へ現れて次の
-        // 再列挙まで居座る。解決は列挙と同じ 1 本（`resolve_visibility`）をバッチにつき 1 回。
+        // The listing filter (#835 hidden attributes + #1457 always-hidden patterns) is applied to
+        // the diff too. Even if items are dropped only in the listing (`StreamingSink`), an item
+        // inserted by a watch event carries the stat result in as it is, so the moment `Thumbs.db`
+        // or `~$*.docx` is created it appears in the list and stays until the next re-listing. The
+        // resolution is the same single route as the listing (`resolve_visibility`), once per
+        // batch.
         let visibility = super::DirectoryListingController::resolve_visibility(
             state,
             &VirtualPath::from_string(&dir.to_string_lossy()),
@@ -1158,7 +1270,8 @@ impl DirWatcherController {
             DirWatcherController::apply_one_list_diff(state, pane_index, view_id, diff, item);
         }
 
-        // 新規に可視となったアイテムのロール解決を投入する（既存の解決済みは安定キーで保持）。
+        // Submit the role resolution for the items that newly became visible (already resolved
+        // ones are kept by their stable key).
         let viewport = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .list_view
@@ -1167,8 +1280,8 @@ impl DirWatcherController {
             .unwrap_or_default();
         RolesController::submit_role_jobs(state, view_id, None, viewport);
 
-        // 差分で増えた・更新されたファイルは未走査として入る。メタデータで並べているなら、バッチの
-        // 後に 1 回だけ走査を起こす（1 件ごとには起こさない, #1385）。
+        // Files added or updated by the diff enter as unscanned. If sorting by metadata, trigger
+        // the scan only once after the batch (not once per item, #1385).
         if let Some(tab_index) = state
             .ui
             .pane_manager
@@ -1185,7 +1298,7 @@ impl DirWatcherController {
         }
     }
 
-    /// 1 件の [`ListDiff`] を View（モデル）と `roles_updater` へ整合的に適用する。
+    /// Apply one [`ListDiff`] consistently to the View (model) and `roles_updater`.
     fn apply_one_list_diff(
         state: &mut WindowState,
         pane_index: usize,
@@ -1193,7 +1306,8 @@ impl DirWatcherController {
         diff: ListDiff,
         item: Option<crate::domain::FileItem>,
     ) {
-        // View（モデル）へ適用。表示位置・安定 ID を得る。対象不在等で None ならスキップ。
+        // Apply to the View (model). Obtain the display position and the stable ID. Skip on None
+        // (target absent, etc.).
         let applied = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return;
@@ -1207,16 +1321,19 @@ impl DirWatcherController {
             return;
         };
 
-        // モデルが変化したので世代を進める（#540 経路B）。実行中の背景ソートがあれば、その snapshot は
-        // この差分を含まないため完了時に陳腐化として破棄され、同期で再ソートされる。
+        // The model changed, so advance the generation (#540 route B). If a background sort is
+        // running, its snapshot does not include this diff, so on completion it is discarded as
+        // stale and a synchronous re-sort is done.
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             pane.active_tab_mut().bump_sort_generation();
         }
 
-        // 単一ソース化 (#625): 一覧はモデルが唯一の保持先。差分は上の apply_diff でモデルへ
-        // 適用済みのため、ここで別途の更新は不要（旧 current_items への二重 remove/insert を廃止）。
+        // Single source (#625): the model is the only holder of the list. The diff was already
+        // applied to the model by apply_diff above, so no separate update is needed here (the
+        // double remove/insert to the old current_items was removed).
 
-        // roles_updater をモデルと同じ位置で増分更新する（resolved/in_flight は安定キーで不変）。
+        // Incrementally update roles_updater at the same position as the model (resolved/in_flight
+        // are unchanged by the stable key).
         if let Some(old) = applied.old_pos {
             if let Some(jm) = state.services.job_manager.as_ref() {
                 state
@@ -1236,11 +1353,13 @@ impl DirWatcherController {
                 path: it.path.clone(),
                 file_type: it.file_type,
                 name: it.name.clone(),
-                // ローカル監視 (#548) と検索結果一覧の追従 (#2250) のみ。どちらも実ローカル
-                // パスなので常に偽（`resolves_as_virtual` はクラウド URL 等のみ真）。
+                // Only the local watch (#548) and the following of the search result listing
+                // (#2250). Both are real local paths, so this is always false
+                // (`resolves_as_virtual` is true only for cloud URLs and the like).
                 is_virtual: false,
-                // 差分で増えた行にも既存行と同じ要求サイズを載せる（#883）。ここを既定のままに
-                // すると、大/特大表示中に追加されたファイルだけ低解像度のサムネイルになる。
+                // Give the rows added by the diff the same requested size as existing rows (#883).
+                // If this were left at the default, only files added while in Large/Extra Large
+                // view would get a low-resolution thumbnail.
                 thumb_size: super::roles_controller::thumb_size_for_pane(state, pane_index),
                 entry_fs: None,
             };
@@ -1251,14 +1370,16 @@ impl DirWatcherController {
         }
     }
 
-    /// `AppMessage::FsChanged` 受信時、このペインが検索結果一覧（`search://`）の追従 (#2250) を
-    /// 持つ場合にドレイン・背景再照合へ回す。[`Self::apply_fs_events`] からのみ呼ぶ
-    /// （in-flight ガードと引換券の取得は呼び出し元と共用する）。
+    /// On receiving `AppMessage::FsChanged`, if this pane has the following of the search result
+    /// listing (`search://`) (#2250), route it to the drain and the background re-matching. Called
+    /// only from [`Self::apply_fs_events`] (the in-flight guard and the acquisition of the claim
+    /// ticket are shared with the caller).
     ///
-    /// `get_item` の代わりに
+    /// Apart from running
     /// [`LiveSearchFileSystem::rematch`](crate::domain::live_search::LiveSearchFileSystem::rematch)
-    /// を背景スレッドで回す点以外は [`Self::apply_fs_events`] と同じ形（ドレイン・overflow・
-    /// スレッド生成失敗の扱い）。
+    /// on a background thread instead of `get_item`, it has the same shape as
+    /// [`Self::apply_fs_events`] (the drain, overflow, and the handling of a thread creation
+    /// failure).
     fn apply_search_fs_events(
         state: &mut WindowState,
         window: HWND,
@@ -1282,8 +1403,9 @@ impl DirWatcherController {
                 };
                 std::mem::take(&mut *g)
             };
-            // 監視しないフォルダー（#1375 の `[watch] excludes`）は起点だけでなく配下のイベントにも
-            // 効かせる。起点を `C:\` にした検索でも、除外した騒がしい場所の変更は拾わない。
+            // Apply the folders that are not watched (`[watch] excludes` of #1375) not only to the
+            // origin but also to the events beneath it. Even for a search whose origin is `C:\`,
+            // changes in an excluded noisy place are not picked up.
             let drained: Vec<FsEvent> = drained
                 .into_iter()
                 .filter(|ev| search_event_is_watched(&state.ui.watch, &rw.root, ev))
@@ -1293,11 +1415,12 @@ impl DirWatcherController {
             }
         }
         if per_root.is_empty() {
-            return; // ticket はここで drop されて印が下りる。
+            return; // The ticket is dropped here and the mark is cleared.
         }
 
-        // Overflow（情報欠落）と、差分で当てるには多すぎるバッチは全体の再列挙へ倒す。イベント数で
-        // 先に切るのは、多すぎると分かっているバッチに再照合（stat・内容の読み取り）を払わないため。
+        // Overflow (information lost) and a batch too large to apply as a diff fall to a full
+        // re-listing. The cut is made first by the event count so that the re-matching (stat,
+        // reading contents) is not paid for a batch already known to be too large.
         let overflow = per_root
             .iter()
             .any(|(_, evs)| evs.iter().any(|e| matches!(e, FsEvent::Overflow)))
@@ -1351,8 +1474,9 @@ impl DirWatcherController {
         }
     }
 
-    /// [`AppMessage::SearchEventsRematched`] の受信ハンドラー。[`Self::handle_fs_events_statted`]
-    /// と同じ形——現在性を確認できたときだけ適用し、可否によらず保留分のドレインへ進む。
+    /// The receive handler of [`AppMessage::SearchEventsRematched`]. The same shape as
+    /// [`Self::handle_fs_events_statted`] — apply only when currency could be confirmed, and
+    /// proceed to draining the held events whether or not it was applied.
     pub fn handle_search_events_rematched(
         state: &mut WindowState,
         window: HWND,
@@ -1388,15 +1512,17 @@ impl DirWatcherController {
                 );
             }
         }
-        // このバッチを当て終えてから印を下ろす。
+        // Clear the mark after finishing applying this batch.
         drop(ticket);
-        // 結果待ちの間に溜まった保留分をここでドレインする。
+        // Drain here the held events that accumulated while waiting for the result.
         DirWatcherController::apply_fs_events(state, window, pane_index);
     }
 
-    /// 背景再照合の結果を今の表示へ当ててよいか (#2250)。[`Self::statted_batch_is_current`] の
-    /// 検索版——場所・タブ・世代の照合に加え、`search_watchers[pane]` が同じ `listing` を
-    /// 監視中であることまで見る（監視の張り替え途中に届いた結果を当てない）。
+    /// Whether the result of the background re-matching may be applied to the current display
+    /// (#2250). The search version of [`Self::statted_batch_is_current`] — in addition to checking
+    /// the location, tab and generation, it also checks that `search_watchers[pane]` is watching
+    /// the same `listing` (a result that arrives while the watch is being re-attached is not
+    /// applied).
     fn search_batch_is_current(
         state: &WindowState,
         pane_index: usize,
@@ -1428,10 +1554,12 @@ impl DirWatcherController {
             .is_some_and(|w| &w.listing == listing)
     }
 
-    /// 検索結果一覧の再照合と適用に使う表示の規則（#2338）。一覧を列挙したときと同じ材料
-    /// （タブの一時上書き `show_hidden_override` を含む, #2265）で解決する。上書きを見ない
-    /// `resolve_visibility` だと、タブで隠しファイルを出している一覧へ差分で入る行だけが既定の
-    /// 規則で弾かれ、隠しフォルダーの配下への降下も一覧と食い違う。
+    /// The display rule used for re-matching and applying a search result listing (#2338). It is
+    /// resolved from the same material as when the listing was enumerated (including the tab's
+    /// temporary override `show_hidden_override`, #2265). With `resolve_visibility`, which does
+    /// not look at the override, only the rows entering by diff into a listing that shows hidden
+    /// files in the tab would be rejected by the default rule, and the descent beneath hidden
+    /// folders would also disagree with the listing.
     fn search_rematch_visibility(
         state: &WindowState,
         pane_index: usize,
@@ -1440,10 +1568,11 @@ impl DirWatcherController {
         super::DirectoryListingController::tab_visibility_source(state, pane_index).resolve(listing)
     }
 
-    /// [`LiveSearchChange`](crate::domain::live_search::LiveSearchChange) の列を検索結果一覧へ
-    /// 適用する (#2250)。[`Self::apply_list_events`] と同様、列挙フィルタ（#835 / #1457）は
-    /// バッチにつき 1 つ（再照合に使った `visibility`）で、1 件ずつ [`Self::apply_one_list_diff`]
-    /// を通して roles_updater の増分更新・sort_generation の更新を共有する。
+    /// Apply a sequence of [`LiveSearchChange`](crate::domain::live_search::LiveSearchChange) to
+    /// the search result listing (#2250). As in [`Self::apply_list_events`], there is one listing
+    /// filter (#835 / #1457) per batch (the `visibility` used for the re-matching), and each item
+    /// goes through [`Self::apply_one_list_diff`], sharing the roles_updater incremental update
+    /// and the sort_generation update.
     fn apply_search_changes(
         state: &mut WindowState,
         pane_index: usize,
@@ -1453,9 +1582,11 @@ impl DirWatcherController {
     ) {
         use crate::domain::live_search::LiveSearchChange;
 
-        // 連続する `Remove` はまとめて 1 回の走査で配下を引く（`paths_under_any`）。フォルダーの
-        // 一括削除は配下 1 件ごとに `Removed` が来るので、1 件ずつ全行を走査すると UI スレッドが
-        // 「件数 × 行数」回まわる。`Upsert` が挟まったら順序を守るためそこで吐き出す。
+        // Consecutive `Remove`s look up what is beneath them together in a single scan
+        // (`paths_under_any`). A bulk deletion of a folder delivers a `Removed` for every item
+        // beneath it, so scanning all rows one item at a time would make the UI thread loop
+        // "item count × row count" times. When an `Upsert` intervenes, flush at that point to
+        // preserve the order.
         let mut exact: Vec<std::path::PathBuf> = Vec::new();
         let mut subtrees: std::collections::HashSet<std::path::PathBuf> =
             std::collections::HashSet::new();
@@ -1476,7 +1607,8 @@ impl DirWatcherController {
                     }
                     subtrees.clear();
                 }
-                // 同じ行を 2 度除こうとしても 2 度目は空振りするだけだが、無駄な差分を当てない。
+                // Trying to remove the same row twice only misses the second time, but do not apply
+                // a pointless diff.
                 let mut seen = std::collections::HashSet::new();
                 for p in targets {
                     if seen.insert(p.clone()) {
@@ -1524,7 +1656,8 @@ impl DirWatcherController {
         }
         flush(state, &mut exact, &mut subtrees);
 
-        // 新規に可視となったアイテムのロール解決を投入する（既存の解決済みは安定キーで保持）。
+        // Submit the role resolution for the items that newly became visible (already resolved
+        // ones are kept by their stable key).
         let viewport = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .list_view
@@ -1533,8 +1666,8 @@ impl DirWatcherController {
             .unwrap_or_default();
         RolesController::submit_role_jobs(state, view_id, None, viewport);
 
-        // 差分で増えた・更新されたファイルは未走査として入る。メタデータで並べているなら、バッチの
-        // 後に 1 回だけ走査を起こす（1 件ごとには起こさない, #1385）。
+        // Files added or updated by the diff enter as unscanned. If sorting by metadata, trigger
+        // the scan only once after the batch (not once per item, #1385).
         if let Some(tab_index) = state
             .ui
             .pane_manager
@@ -1552,19 +1685,22 @@ impl DirWatcherController {
     }
 }
 
-/// 検索結果一覧の追従（#2250）で、1 バッチを差分として当てる上限。これを超える変更は全体の
-/// 再列挙へ倒す（[`DirWatcherController::apply_search_fs_events`] の注記）。
+/// The upper limit of one batch applied as a diff in following the search result listing (#2250).
+/// Changes beyond it fall to a full re-listing (the note in
+/// [`DirWatcherController::apply_search_fs_events`]).
 const MAX_SEARCH_CHANGES_PER_BATCH: usize = 512;
 
-/// 検索結果一覧の起点ごとのイベント列を背景で再照合する（#2250）。戻り値は（一覧へ当てる変更、
-/// 全体を再列挙すべきか）。
+/// Re-match the sequence of events for each origin of the search result listing in the
+/// background (#2250). The return value is (the changes to apply to the listing, whether
+/// everything should be re-listed).
 ///
-/// `visibility` は一覧を列挙したときと同じ表示の規則（#2338）。渡さないと、隠しフォルダーの
-/// 中で起きた変更だけが行として一覧へ入る。
+/// `visibility` is the same display rule as when the listing was enumerated (#2338). If it is not
+/// passed, only the changes that happened inside a hidden folder enter the listing as rows.
 ///
-/// 1 件ずつの差分適用は UI スレッドで件数に比例する固定費（選択の退避・再配置・レイアウト同期）を
-/// 払う。大きなバッチ（大きなフォルダーの持ち込み・一括削除）は全体の再列挙のほうが速く、UI も
-/// 止めない（列挙は背景で逐次表示される）。
+/// Applying diffs one item at a time pays, on the UI thread, a fixed cost proportional to the
+/// count (setting aside the selection, repositioning, layout synchronization). For a large batch
+/// (bringing in a large folder, a bulk deletion), a full re-listing is faster and does not stall
+/// the UI either (the listing is displayed incrementally in the background).
 fn rematch_search_roots(
     fs: &dyn crate::domain::file_system::FileSystem,
     per_root: Vec<(std::path::PathBuf, Vec<crate::domain::watcher::FsEvent>)>,
@@ -1596,9 +1732,10 @@ fn rematch_search_roots(
     (changes, needs_refresh)
 }
 
-/// 検索の起点 `root` で観測したイベントのうち、監視しないフォルダー（#1375 の除外）の外にある
-/// パスを 1 つでも含むか（#2250）。改名は旧名・新名のどちらかが外にあれば残す——除外の内側から
-/// 外へ出たファイルは追う必要がある。
+/// Whether, among the events observed at the search origin `root`, there is at least one path
+/// outside the folders that are not watched (the exclusions of #1375) (#2250). A rename is kept
+/// if either the old name or the new name is outside — a file that moved from inside an
+/// exclusion to the outside must be tracked.
 fn search_event_is_watched(
     watch: &super::watch_state::WatchState,
     root: &std::path::Path,
@@ -1613,26 +1750,33 @@ fn search_event_is_watched(
     }
 }
 
-/// 監視イベント 1 件を一覧へ当てる差分に変換した結果（[`list_diff_for_event`]）。
+/// The result of converting one watch event into a diff to apply to the list
+/// ([`list_diff_for_event`]).
 ///
-/// イベントごとに作ってその場で消費する一時値なので、`Apply` の中身を `Box` へ逃がして
-/// 大きさを揃える意味は無い（割り当てが 1 件ごとに増えるだけ）。
+/// It is a temporary value created per event and consumed on the spot, so there is no point in
+/// moving the contents of `Apply` into a `Box` to even out the size (it would only add one
+/// allocation per item).
 #[allow(clippy::large_enum_variant)]
 enum EventDiff {
-    /// この差分を当てる。`FileItem` は roles_updater の増分更新用（削除は `None`）。
+    /// Apply this diff. The `FileItem` is for the roles_updater incremental update (`None` for a
+    /// deletion).
     Apply(ListDiff, Option<crate::domain::FileItem>),
-    /// 列挙フィルタで見せない項目なので何もしない。
+    /// An item the listing filter hides, so do nothing.
     Skip,
-    /// stat 結果が無い（対象が既に消えた等）ので、このバッチを中断してフル再列挙へ倒す。
+    /// There is no stat result (the target is already gone, etc.), so abort this batch and fall
+    /// to a full re-listing.
     Fallback,
 }
 
-/// 監視イベント 1 件を、列挙フィルタ（#835 / #1457）を通した一覧の差分へ変換する。
+/// Convert one watch event into a list diff that has passed through the listing filter
+/// (#835 / #1457).
 ///
-/// 列挙で落とす項目は差分でも落とす——`Added` は挿入しない、`Modified` / `Renamed` で
-/// フィルタに掛かるようになった項目は削除にする（一覧に無ければ削除は素通りする）。逆向き
-/// （フィルタに掛かっていた名前からの改名）は `Rename` のまま渡し、旧名が一覧に無ければ
-/// ビュー側が挿入として扱う（`ItemListView::apply_diff`）。
+/// Items dropped in the listing are dropped in the diff too — `Added` is not inserted, and an
+/// item that has come to be caught by the filter through `Modified` / `Renamed` becomes a
+/// deletion (if it is not in the list, the deletion passes through). In the opposite direction (a
+/// rename from a name that was caught by the filter) it is passed as `Rename` as it is, and if the
+/// old name is not in the list the view side treats it as an insertion
+/// (`ItemListView::apply_diff`).
 fn list_diff_for_event(
     ev: crate::domain::watcher::FsEvent,
     dir: &std::path::Path,
@@ -1641,7 +1785,7 @@ fn list_diff_for_event(
 ) -> EventDiff {
     use crate::domain::watcher::FsEvent;
     match ev {
-        FsEvent::Overflow => EventDiff::Skip, // 呼び出し側で除外済みだが防御的に。
+        FsEvent::Overflow => EventDiff::Skip, // Already excluded by the caller, but defensive.
         FsEvent::Removed(name) => EventDiff::Apply(ListDiff::Remove(name), None),
         FsEvent::Added(name) => match stats.get(&dir.join(&name)) {
             Some(item) if !visibility.admits(item) => EventDiff::Skip,
@@ -1677,10 +1821,11 @@ fn list_diff_for_event(
     }
 }
 
-/// フォールバック再列挙時に選択を追従させる名前を決める純粋関数 (#546)。`focused` は
-/// フォーカス中アイテムの名前、`events` はこのデバウンスバッチの `FsEvent` 列。focused が
-/// このバッチでリネームされていれば、連鎖を辿った最終的な新名を返す（best-effort）。
-/// リネームが無い／focused が対象でない場合は `None` を返し、既存の index 復元動作に委ねる。
+/// A pure function that decides the name for the selection to follow on a fallback re-listing
+/// (#546). `focused` is the name of the focused item, and `events` is the sequence of `FsEvent`s
+/// of this debounce batch. If focused was renamed in this batch, it returns the final new name
+/// after following the chain (best-effort). If there is no rename, or focused is not the target,
+/// it returns `None` and leaves it to the existing index-restoring behavior.
 fn rename_follow_target(
     focused: Option<&str>,
     events: &[crate::domain::watcher::FsEvent],
@@ -1699,9 +1844,10 @@ fn rename_follow_target(
     renamed.then_some(cur)
 }
 
-/// `path` の祖先のうち、`exists` 判定で最初に存在するものを返す (#552)。`path` 自身は除外し、
-/// 親→祖父→…の順に遡る。表示フォルダーが外部削除された際のフォールバック先を求めるのに使う。
-/// 存在判定を引数で受けることで I/O に依存せず単体テストできる。
+/// Return the first ancestor of `path` that exists according to the `exists` check (#552). `path`
+/// itself is excluded, and it goes back in the order parent → grandparent → …. It is used to find
+/// the fallback destination when the displayed folder was deleted externally. Because the
+/// existence check is received as an argument, it can be unit-tested without depending on I/O.
 fn nearest_existing_ancestor(
     path: &std::path::Path,
     exists: impl Fn(&std::path::Path) -> bool,
@@ -1712,18 +1858,22 @@ fn nearest_existing_ancestor(
         .map(|p| p.to_path_buf())
 }
 
-/// その場所の存在確認がシェル名前空間（`ShellFileSystem`）へ届くか（#1310 / #2164）。
+/// Whether the existence check of that location reaches the shell namespace
+/// (`ShellFileSystem`) (#1310 / #2164).
 ///
-/// [`DirWatcherController::begin_existence_probe`] が確認ワーカーを起こさない条件。シェル
-/// 自身（ごみ箱等）に加えて、**シェルを基底にした検索結果**も真——`search://` の `try_exists`
-/// は基底の `try_exists` へ委譲する（#2164 で消滅判定がそちらを見るようになった）ので、
-/// `is_shell()` だけで弾くと、ごみ箱基点の検索（#1586）の列挙完了で COM を初期化していない
-/// ワーカーが `SHCreateItemFromParsingName` を叩き、失敗を `false`＝「確かに無い」と読む。
+/// This is the condition under which [`DirWatcherController::begin_existence_probe`] does not
+/// start a check worker. In addition to the shell itself (the Recycle Bin etc.), **a search
+/// result based on the shell** is also true — `try_exists` of `search://` delegates to the base's
+/// `try_exists` (since #2164 the vanish decision looks there), so if it were rejected by
+/// `is_shell()` alone, at the listing completion of a search based on the Recycle Bin (#1586) a
+/// worker that has not initialized COM would call `SHCreateItemFromParsingName` and read the
+/// failure as `false`, i.e. "definitely absent".
 ///
-/// 基底の判定は再帰にしない。検索結果を基底にした検索は `RecycleBinSearchBackend` が引き
-/// 受けず（`recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin`）、ここで
-/// 見るべき入れ子は 1 段だけ。`is_recycle_bin()` を使わないのは、ごみ箱に限らず
-/// シェル名前空間全体が同じ理由（COM 初期化）で対象外だから。
+/// The decision on the base is not made recursive. `RecycleBinSearchBackend` does not take on a
+/// search whose base is a search result
+/// (`recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin`), so the nesting to look at
+/// here is only one level. `is_recycle_bin()` is not used because not only the Recycle Bin but the
+/// whole shell namespace is excluded for the same reason (COM initialization).
 fn is_rooted_in_shell_namespace(path: &VirtualPath) -> bool {
     match path {
         VirtualPath::Shell(_) => true,
@@ -1732,34 +1882,42 @@ fn is_rooted_in_shell_namespace(path: &VirtualPath) -> bool {
     }
 }
 
-/// [`nearest_existing_ancestor`] の `VirtualPath` 版 (#1310)。監視を持たない FS
-/// （クラウド・接続型・アーカイブ）でフォールバック先を求めるのに使う。
+/// The `VirtualPath` version of [`nearest_existing_ancestor`] (#1310). Used to find the fallback
+/// destination for file systems without a watch (cloud, connection, archive).
 ///
-/// ローカル版と違って **1 段ごとにサービスへ 1 往復する**ため、`ancestors()` を全部舐めて
-/// 述語を当てる形にはできない。段ごとに 3 値で受けて早く打ち切る:
+/// Unlike the local version, it **makes one round trip to the service per level**, so it cannot
+/// take the form of walking all of `ancestors()` and applying a predicate. It receives a
+/// three-valued answer per level and cuts off early:
 ///
-/// - `Present` … そこへ移る。
-/// - `Missing` … さらに上へ遡る。
-/// - `Unknown`（通信断・認証切れ）… **`None` を返して動かさない。** 判定不能なまま遡り続けると、
-///   一時的な障害で階層をいくつも駆け上がることになる。
+/// - `Present` … move there.
+/// - `Missing` … go back further up.
+/// - `Unknown` (communication loss, expired authentication) … **return `None` and do not move.**
+///   If it kept going back while undeterminable, a temporary failure would make it run up several
+///   levels of the hierarchy.
 ///
-/// ルート（サービスのトップ・セクション見出し）に達したら**確かめずにそこを行き先にする**。
-/// ルートより上は別の FS が持つ場所で、この FS では確かめようがない。ルート自身は config と
-/// デバイス列挙から決まるのでファイル操作では消えない。
+/// On reaching a root (the top of a service, section headings), **make it the destination without
+/// verifying**. What lies above the root belongs to a different file system and cannot be
+/// verified by this one. The root itself is determined by the config and device enumeration, so
+/// it does not disappear through file operations.
 ///
-/// **書庫ルート（[`VirtualPath::is_archive_root`]）も天井だが、確かめずには行かない**（#2174）。
-/// `VirtualPath::parent()` が FS 境界を跨ぐのはここだけで、書庫ルートの親は書庫ファイルの
-/// 置き場所（物理フォルダー、ネストなら親書庫内のフォルダー）——`presence` の `fs` は書庫 FS
-/// なので、そのパスを渡すと provider が**書庫内の内部パス**として探して `Missing` を返し、
-/// 探索がドライブルートまで駆け上がる。一方でサービスのルートと違い、書庫ファイル自身は
-/// ファイル操作で消えるので「確かめずに行き先にする」わけにもいかない。書庫ルートは他の祖先と
-/// 同じく確かめ、`Present` ならそこへ、`Missing` ならその上は確かめようがないので `Unknown` と
-/// 同じ側に倒して `None`。provider の `exists("")` が `Ok(true)` を返す契約（#1397 / #2127）に
-/// 「到達しない」根拠を預けない。他の境界（`C:\` → `drives://`、GD ルート → `cloud://`、
-/// `tag://{id}` → `tag://`）は `is_root_location` が手前で止め、`search://` の親＝基底は
-/// `SearchFileSystem::try_exists` が基底へ委譲するので同じ `fs` から正しく届く。
+/// **An archive root ([`VirtualPath::is_archive_root`]) is also a ceiling, but it is not gone to
+/// without verifying** (#2174). This is the only place where `VirtualPath::parent()` crosses an
+/// FS boundary, and the parent of an archive root is where the archive file is located (a
+/// physical folder, or for a nested one a folder inside the parent archive) — the `fs` of
+/// `presence` is the archive FS, so passing that path makes the provider look for it as an
+/// **archive-internal path** and return `Missing`, and the search runs up to the drive root. On
+/// the other hand, unlike a service root, the archive file itself disappears through file
+/// operations, so it cannot be made "the destination without verifying" either. The archive root
+/// is verified like the other ancestors; if `Present`, move there, and if `Missing`, what lies
+/// above it cannot be verified, so it falls to the same side as `Unknown` and returns `None`. The
+/// reason "it is never reached" is not entrusted to the contract that the provider's `exists("")`
+/// returns `Ok(true)` (#1397 / #2127). The other boundaries (`C:\` → `drives://`, a GD root →
+/// `cloud://`, `tag://{id}` → `tag://`) are stopped beforehand by `is_root_location`, and for
+/// `search://` the parent = base is delegated to the base by `SearchFileSystem::try_exists`, so
+/// it is reached correctly from the same `fs`.
 ///
-/// 存在判定を引数で受けることで I/O に依存せず単体テストできる（ローカル版と同じ形）。
+/// Because the existence check is received as an argument, it can be unit-tested without
+/// depending on I/O (the same shape as the local version).
 fn nearest_existing_ancestor_vpath(
     path: &VirtualPath,
     presence: impl Fn(&VirtualPath) -> crate::presentation::utils::PathPresence,
@@ -1767,7 +1925,8 @@ fn nearest_existing_ancestor_vpath(
     use crate::presentation::utils::PathPresence;
     let mut current = path.clone();
     loop {
-        // この `fs` の天井。上は別の FS の管轄で `presence` では確かめられない。
+        // The ceiling of this `fs`. Above it is the jurisdiction of a different FS and cannot be
+        // verified with `presence`.
         if current.is_archive_root() {
             return None;
         }
@@ -1783,18 +1942,19 @@ fn nearest_existing_ancestor_vpath(
     }
 }
 
-/// 消えたフォルダーをトーストで名指すときの綴り (#1991)。
+/// The spelling used when the toast names the vanished folder (#1991).
 ///
-/// トーストは本物のウィンドウを作るのでテストの足場から回せず、`fl!` もロケールの読み込みが
-/// 済んでいない単体テストではキーをそのまま返す。**知らせる材料を組むところだけ**を純関数に
-/// しておけば、綴りの規則は決定的に固定できる（#1987 の `display_items` と同じ形）。
+/// A toast creates a real window, so it cannot be run from the test scaffolding, and `fl!` returns
+/// the key as is in a unit test where the locale has not been loaded. If **only the part that
+/// builds the material to announce** is made a pure function, the spelling rules can be pinned
+/// deterministically (the same shape as `display_items` of #1987).
 ///
-/// 名前は [`display_safe`] を通す (#1987)。消えたのが `photo\u{202E}gnp.exe` のような名前でも、
-/// 綴りをそのままトーストへ出さない——ここは「何が消えたか」を伝える唯一の場所なので、
-/// 見た目が実体と違ってはいけない。
+/// The name goes through [`display_safe`] (#1987). Even if the vanished name is something like
+/// `photo\u{202E}gnp.exe`, its spelling is not put into the toast as it is — this is the only
+/// place that tells "what vanished", so the appearance must not differ from the real entity.
 ///
-/// 末端の名前が取れない場所（ドライブ直下・疑似ルート）はアドレスバーと同じ綴りへ落とす。
-/// `C:\` を「名前なし」と出しても何が閉じたのか分からない。
+/// A location whose last name cannot be obtained (directly under a drive, a pseudo root) falls to
+/// the same spelling as the address bar. Showing `C:\` as "no name" would not tell what closed.
 ///
 /// [`display_safe`]: crate::domain::suspicious_name::display_safe
 fn gone_display_name(gone: &VirtualPath) -> String {
@@ -1811,23 +1971,27 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    /// 表示中フォルダーが消えていても、周期タイマーの経路は **UI スレッドでは畳まない** (#1198)。
+    /// Even if the displayed folder is gone, the periodic timer's route **does not dispose of the
+    /// pane on the UI thread** (#1198).
     ///
-    /// 存在確認は背景スレッドへ出すので、`check_panes_self_deletion` から戻った直後には
-    /// まだ何も起きていないのが正しい。同期実装ならローカル FS は 0ms で「無い」と答えるため
-    /// **必ずその場でフォールバックの列挙が投入される**＝速いドライブでも非同期性を検出できる
-    /// （#1192 の「直後に値が `None`」と同じ型のテスト）。
+    /// The existence check goes out to a background thread, so it is correct that nothing has
+    /// happened yet right after returning from `check_panes_self_deletion`. A synchronous
+    /// implementation would have the local FS answer "absent" in 0 ms, so **the fallback listing
+    /// would always be submitted on the spot** — that is, the asynchrony can be detected even on a
+    /// fast drive (the same type of test as "the value is `None` right after" in #1192).
     ///
-    /// 対照として、差分適用の可否をその場で決める同期経路（`AppMessage::FsChanged` 由来）は
-    /// 従来どおりその場で畳むことも見る。両者が同じ判定に基づいて別の起こし方をしている、という
-    /// のがこの修正の要なので、片方だけでは配線の取り違えを捕まえられない。
+    /// As a control, it also checks that the synchronous route that decides on the spot whether to
+    /// apply the diff (from `AppMessage::FsChanged`) disposes of the pane on the spot as before.
+    /// The crux of this fix is that the two trigger differently on the same decision, so checking
+    /// only one of them would not catch a mixed-up wiring.
     #[test]
     fn periodic_existence_check_does_not_fall_back_synchronously() {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
 
-        // 実在しないローカルパスを表示中にする。祖先の `C:\` は実在するのでフォールバック先はある。
+        // Make a nonexistent local path the displayed one. The ancestor `C:\` exists, so there is
+        // a fallback destination.
         let gone = PathBuf::from("C:\\nextfiler-1198-does-not-exist");
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -1840,33 +2004,37 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "周期タイマーの存在確認は背景で走るべきで、その場ではフォールバックしない"
+            "the periodic timer's existence check should run in the background and not fall back \
+             on the spot"
         );
 
         assert!(
             DirWatcherController::handle_self_deletion(&mut state, window, 0),
-            "同期経路は「消えている」と判定すべき"
+            "the synchronous route should judge it \"gone\""
         );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "同期経路はその場で祖先への列挙を投入する"
+            "the synchronous route submits the listing of the ancestor on the spot"
         );
     }
 
-    /// 背景確認の結果は、**確認中に移動していれば捨てる** (#1198)。
+    /// The result of a background check is **discarded if the pane moved during the check**
+    /// (#1198).
     ///
-    /// 数十秒かかりうる確認なので、戻ってきた頃には別の場所を見ていることがある。照合しないと
-    /// 「今いる場所と無関係な祖先へ勝手に飛ぶ」ことになる。
+    /// The check can take tens of seconds, so by the time it comes back the pane may be looking at
+    /// a different location. Without the comparison, it would "jump on its own to an ancestor
+    /// unrelated to where the user is now".
     #[test]
     fn existence_probe_result_is_dropped_when_pane_moved_away() {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
 
-        // 確認したのは `C:\gone` だが、今は `C:\` を見ている（= create_test_state の初期パス）。
+        // What was checked is `C:\gone`, but it is now looking at `C:\` (= the initial path of
+        // create_test_state).
         DirWatcherController::handle_existence_probed(
             &mut state,
             window,
@@ -1880,21 +2048,22 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "確認中に移動していれば結果は捨てるべき"
+            "the result should be discarded if the pane moved during the check"
         );
     }
 
-    // ---- 表示中フォルダーが消えたときの動作 (#1991) -----------------------------
+    // ---- Behavior when the displayed folder vanishes (#1991) -----------------------------
     //
-    // 判定（`Missing` だけを消滅とみなす・一時停止中は動かない・列挙中は見送る）は上の #552 /
-    // #1198 の経路が持っており、ここで見るのは **`apply_fallback` が選ぶ動詞**だけ。祖先は
-    // クロージャで渡せるので、ファイルシステムに触らず決定的に回せる。
+    // The decision (only `Missing` counts as gone, nothing moves while paused, it is deferred
+    // during a listing) is held by the #552 / #1198 routes above, and what is checked here is only
+    // **the verb `apply_fallback` chooses**. The ancestor can be passed as a closure, so this runs
+    // deterministically without touching the file system.
 
-    /// `[watch] on_folder_gone` を据えたテスト状態。タブは `C:\`（`Pane::new` の初期タブ）に
-    /// `D:\one` を足した 2 枚で、アクティブは 2 枚目。
+    /// A test state with `[watch] on_folder_gone` set. The tabs are two: `C:\` (the initial tab of
+    /// `Pane::new`) plus `D:\one`, and the active one is the second.
     ///
-    /// 帯（`MockTabControl`）を挿すのは、挿すまで UI 追随の行が 1 度も実行されないため
-    /// （#1428 のレビュー指摘）。
+    /// The strip (`MockTabControl`) is plugged in because until it is, the UI-following lines are
+    /// never executed even once (#1428 review finding).
     fn state_with_action(action: Option<&str>) -> WindowState {
         use crate::presentation::windows::window_state::pane_test_support::{
             FixedConfigStore, create_test_state,
@@ -1932,10 +2101,10 @@ mod tests {
         Some(VirtualPath::from_physical(PathBuf::from("C:\\")))
     }
 
-    /// 既定（設定なし）は従来どおり**祖先へ移る**。タブは 1 枚も減らない。
+    /// The default (no setting) **moves to the ancestor** as before. Not a single tab is lost.
     ///
-    /// `close-tab` 側の対照。これが無いと「閉じた」ことだけを見て、既定まで閉じるように
-    /// なっていても緑になる。
+    /// The control for the `close-tab` side. Without it, only "it closed" is checked, and it would
+    /// stay green even if the default had come to close too.
     #[test]
     fn the_default_moves_to_the_ancestor_without_closing_the_tab() {
         let mut state = state_with_action(None);
@@ -1943,19 +2112,24 @@ mod tests {
 
         DirWatcherController::apply_fallback(&mut state, window, 0, ancestor);
 
-        assert_eq!(tab_paths(&state).len(), 2, "既定ではタブを閉じない");
+        assert_eq!(
+            tab_paths(&state).len(),
+            2,
+            "the tab is not closed by default"
+        );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "既定では祖先への列挙が投入される"
+            "by default the listing of the ancestor is submitted"
         );
     }
 
-    /// `"close-tab"` なら**そのタブが閉じ**、祖先への移動は起きない。
+    /// With `"close-tab"`, **that tab closes** and no move to the ancestor happens.
     ///
-    /// 残った 1 枚をパスで確かめる。枚数だけ見ると、閉じたのが別のタブでも通ってしまう。
+    /// The remaining one is checked by its path. Checking only the count would pass even if a
+    /// different tab had been closed.
     #[test]
     fn close_tab_closes_the_gone_tab_instead_of_moving_to_the_ancestor() {
         use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
@@ -1966,23 +2140,24 @@ mod tests {
         DirWatcherController::apply_fallback(&mut state, window, 0, ancestor);
 
         let paths = tab_paths(&state);
-        assert_eq!(paths.len(), 1, "消えたフォルダーのタブが閉じる");
+        assert_eq!(paths.len(), 1, "the tab of the vanished folder closes");
         assert_eq!(
             paths[0],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
-            "残るのは消えていない側のタブ（閉じたのは `D:\\one` の 1 枚）"
+            "what remains is the tab that did not vanish (the one closed is `D:\\one`)"
         );
     }
 
-    /// **ロック中のタブ（#1395）は自動でも閉じない。** `close_tabs` がロック中の対象を除外して
-    /// 空になり `false` を返すので、`close_gone_tab` も `false` を返し、呼び出し元
-    /// （`apply_fallback`）は「閉じられなかった」場合の分岐——祖先への移動——へ流れる。
+    /// **A locked tab (#1395) is not closed even automatically.** `close_tabs` excludes the locked
+    /// target, ends up empty and returns `false`, so `close_gone_tab` also returns `false`, and the
+    /// caller (`apply_fallback`) flows into the branch for "could not be closed" — moving to the
+    /// ancestor.
     #[test]
     fn gone_folder_on_locked_tab_falls_back_to_ancestor() {
         use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
 
         let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
-        // アクティブタブ（消えた `D:\one`）をロックする。
+        // Lock the active tab (the vanished `D:\one`).
         state.ui.pane_manager.panes[0].tabs[1].attrs.locked = true;
 
         DirWatcherController::apply_fallback(&mut state, HWND(std::ptr::null_mut()), 0, ancestor);
@@ -1990,22 +2165,23 @@ mod tests {
         assert_eq!(
             tab_paths(&state).len(),
             2,
-            "ロック中のタブは閉じられないので枚数は変わらない"
+            "a locked tab cannot be closed, so the count does not change"
         );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "閉じられないぶん、祖先への列挙が投入される"
+            "since it cannot be closed, the listing of the ancestor is submitted"
         );
     }
 
-    /// 自動で閉じたタブは**閉じたタブの記録（#1343）に残らない**。
+    /// A tab closed automatically **is not left in the closed-tab record (#1343)**.
     ///
-    /// 残すと「開き直す」→ 列挙失敗 → 同じ判定でまた閉じる → 同じ記録が先頭へ戻る、の空転に
-    /// なり、その下の記録へ届かない。対照として、同じ足場で利用者が閉じたときは記録される
-    /// ことを先に見る——これが無いと「そもそも記録されない」変異と区別できない。
+    /// If it were left, it would spin in the loop "reopen" → listing fails → closed again by the
+    /// same decision → the same entry returns to the top, and the records beneath it could not be
+    /// reached. As a control, it first checks that a close by the user on the same scaffolding is
+    /// recorded — without that, it could not be told apart from a "not recorded at all" mutation.
     #[test]
     fn a_tab_closed_because_its_folder_is_gone_is_not_recorded_for_reopening() {
         use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
@@ -2020,20 +2196,24 @@ mod tests {
         assert_eq!(
             by_user.ui.pane_manager.closed_tabs().len(),
             1,
-            "対照: 利用者が閉じれば記録される"
+            "control: it is recorded when the user closes it"
         );
 
         let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
         DirWatcherController::apply_fallback(&mut state, HWND(std::ptr::null_mut()), 0, ancestor);
 
-        assert_eq!(tab_paths(&state).len(), 1, "前提: 自動で閉じている");
+        assert_eq!(
+            tab_paths(&state).len(),
+            1,
+            "precondition: it was closed automatically"
+        );
         assert!(
             state.ui.pane_manager.closed_tabs().is_empty(),
-            "消えた場所は開き直せないので記録に残さない"
+            "a vanished location cannot be reopened, so it is not left in the record"
         );
     }
 
-    /// 未知の綴りは既定へ倒す。`"ancestor"` を明示した場合も同じ。
+    /// An unknown spelling falls to the default. The same when `"ancestor"` is given explicitly.
     #[test]
     fn unknown_and_explicit_ancestor_both_keep_the_tab() {
         use crate::domain::config::WATCH_ON_FOLDER_GONE_ANCESTOR;
@@ -2049,49 +2229,52 @@ mod tests {
             assert_eq!(
                 tab_paths(&state).len(),
                 2,
-                "`{action}` はタブを閉じないべき"
+                "`{action}` should not close the tab"
             );
-            // 枚数だけでは「何もしなくなった」変異と区別できない。既定は**祖先へ移る**まで見る。
+            // The count alone cannot be told apart from a "does nothing now" mutation. Check up to
+            // the default **moving to the ancestor**.
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .in_flight_listing
                     .is_some(),
-                "`{action}` は既定（祖先へ移る）として読むべき"
+                "`{action}` should be read as the default (move to the ancestor)"
             );
         }
     }
 
-    /// **最後の 1 枚は閉じられない**（`close_tabs` の規則）ので、そのときは祖先へ移る。
+    /// **The last tab cannot be closed** (a rule of `close_tabs`), so in that case it moves to the
+    /// ancestor.
     ///
-    /// 落とし先が枚数で変わる（ペインを畳む・`home://` へ飛ばす）形にしていないことの固定。
+    /// This pins that the fallback destination was not made to change with the tab count (disposing
+    /// of the pane, jumping to `home://`).
     #[test]
     fn close_tab_falls_back_to_the_ancestor_for_the_last_tab() {
         use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
 
         let mut state = state_with_action(Some(WATCH_ON_FOLDER_GONE_CLOSE_TAB));
-        // 2 枚目を捨てて 1 枚だけにする。
+        // Discard the second tab so that only one remains.
         state.ui.pane_manager.panes[0].remove_tab(0);
-        assert_eq!(tab_paths(&state).len(), 1, "前提: タブは 1 枚");
+        assert_eq!(tab_paths(&state).len(), 1, "precondition: there is one tab");
 
         DirWatcherController::apply_fallback(&mut state, HWND(std::ptr::null_mut()), 0, ancestor);
 
-        assert_eq!(tab_paths(&state).len(), 1, "最後の 1 枚は閉じない");
+        assert_eq!(tab_paths(&state).len(), 1, "the last tab is not closed");
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "閉じられないぶん、従来どおり祖先への列挙が投入される"
+            "since it cannot be closed, the listing of the ancestor is submitted as before"
         );
     }
 
-    /// **祖先が全滅なら `"close-tab"` でも何もしない** (#661)。
+    /// **If no ancestor survives, nothing happens even with `"close-tab"`** (#661).
     ///
-    /// リムーバブルの取り外し・ネットワークドライブのマップ解除では、表示中フォルダーも
-    /// その祖先も一緒に `Missing` になる。閉じる条件をフォールバック先の有無に相乗りさせて
-    /// あるので、ここは「動かさない」に落ちる——閉じるための条件を別に設けると、抜いただけで
-    /// タブが消える。
+    /// When a removable drive is removed or a network drive is unmapped, both the displayed folder
+    /// and its ancestors become `Missing` together. The closing condition piggybacks on whether
+    /// there is a fallback destination, so here it falls to "do not move" — if a separate
+    /// condition for closing were introduced, the tab would vanish just from unplugging.
     #[test]
     fn nothing_happens_when_no_ancestor_survives() {
         use crate::domain::config::WATCH_ON_FOLDER_GONE_CLOSE_TAB;
@@ -2101,18 +2284,22 @@ mod tests {
 
         DirWatcherController::apply_fallback(&mut state, window, 0, || None);
 
-        assert_eq!(tab_paths(&state).len(), 2, "祖先が無ければタブは閉じない");
+        assert_eq!(
+            tab_paths(&state).len(),
+            2,
+            "the tab is not closed if there is no ancestor"
+        );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "祖先が無ければ移動もしない"
+            "it does not move either if there is no ancestor"
         );
     }
 
-    /// トーストで名指す綴りは [`display_safe`] を通す (#1987)。末端の名前が取れない場所は
-    /// アドレスバーと同じ綴りへ落とす。
+    /// The spelling used to name the folder in the toast goes through [`display_safe`] (#1987). A
+    /// location whose last name cannot be obtained falls to the same spelling as the address bar.
     ///
     /// [`display_safe`]: crate::domain::suspicious_name::display_safe
     #[test]
@@ -2122,27 +2309,28 @@ mod tests {
                 "C:\\work\\photo\u{202E}gnp"
             ))),
             "photo<U+202E>gnp",
-            "双方向制御文字は綴りへ開くべき"
+            "bidirectional control characters should be expanded into the spelling"
         );
         assert_eq!(
             gone_display_name(&VirtualPath::from_physical(PathBuf::from("C:\\work\\docs"))),
             "docs",
-            "普通の名前はそのまま"
+            "an ordinary name is left as is"
         );
         assert!(
             gone_display_name(&VirtualPath::from_physical(PathBuf::from("C:\\"))).contains("C:"),
-            "名前の取れない場所はアドレスバーの綴りへ落とすべき"
+            "a location whose name cannot be obtained should fall to the address bar's spelling"
         );
     }
 
-    // ---- 自動更新のチューニング (#1375) ----------------------------------------
+    // ---- Auto-update tuning (#1375) ----------------------------------------
     //
-    // 装着の可否は `reattach_watcher` に閉じている。**張らなかったときもスロットは `None`**
-    // なので、「張らなかった」ことは呼び出し側の状態だけでは「そもそも監視非対応の FS だった」と
-    // 区別できない。監視能力を持つモック（`MockFileSystem::watchable`）を据え、要求そのものを
-    // 数えて確かめる。
+    // Whether to attach is confined to `reattach_watcher`. **The slot is `None` also when nothing
+    // was attached**, so "nothing was attached" cannot be told apart, from the caller's state
+    // alone, from "the file system did not support watching in the first place". A mock with
+    // watch capability (`MockFileSystem::watchable`) is installed and the requests themselves are
+    // counted to verify.
 
-    /// 監視能力を持つ FS を据えたテスト状態と、その FS（要求の観測用）。
+    /// A test state with a watch-capable FS installed, and that FS (for observing requests).
     fn watchable_state() -> (
         WindowState,
         std::sync::Arc<crate::tests::mocks::MockFileSystem>,
@@ -2156,12 +2344,13 @@ mod tests {
         (state, fs)
     }
 
-    /// ペイン 0 に監視が張られているか。
+    /// Whether pane 0 has a watch attached.
     fn has_watcher(state: &WindowState) -> bool {
         state.ui.dir_watchers.first().is_some_and(Option::is_some)
     }
 
-    /// ペイン 0 の一覧へ `count` 件の項目を据える（項目数閾値の判定材料）。
+    /// Install `count` items into pane 0's list (the material for the item-count threshold
+    /// decision).
     fn show_items(state: &mut WindowState, count: usize) {
         let mock = crate::tests::mocks::MockListView::new();
         let unfiltered = mock.unfiltered_items.clone();
@@ -2176,7 +2365,7 @@ mod tests {
         }
     }
 
-    /// `[watch]` を差し替えて監視を張り直す。
+    /// Replace `[watch]` and re-attach the watches.
     fn apply_watch_config(
         state: &mut WindowState,
         window: HWND,
@@ -2188,15 +2377,17 @@ mod tests {
         };
         assert!(
             state.ui.watch.apply_config(&config),
-            "前提: この設定はチューニングを変える"
+            "precondition: this setting changes the tuning"
         );
         DirWatcherController::reapply_watch_policy(state, window);
     }
 
-    /// 監視は設定されたデバウンス窓で張られ、設定変更では**張り直される** (#1375)。
+    /// The watch is attached with the configured debounce window, and a settings change
+    /// **re-attaches it** (#1375).
     ///
-    /// デバウンス窓は監視スレッド生成時に渡し切りなので、張り直さないと次のナビゲーションまで
-    /// 古い窓のまま効き続ける（設定ダイアログで変えても何も起きないように見える）。
+    /// The debounce window is handed over once when the watch thread is created, so without
+    /// re-attaching, the old window would keep taking effect until the next navigation (it would
+    /// look as if changing it in the settings dialog does nothing).
     #[test]
     fn watch_uses_the_configured_debounce_and_is_reattached_on_change() {
         use crate::application::watch_tuning::DEFAULT_DEBOUNCE_MS;
@@ -2212,7 +2403,7 @@ mod tests {
                 PathBuf::from("C:\\"),
                 std::time::Duration::from_millis(DEFAULT_DEBOUNCE_MS as u64)
             )],
-            "既定は現行挙動（150ms）のまま"
+            "the default stays at the current behavior (150ms)"
         );
 
         apply_watch_config(
@@ -2226,28 +2417,28 @@ mod tests {
         assert_eq!(
             fs.watch_requests().last().map(|(_, d)| *d),
             Some(std::time::Duration::from_millis(400)),
-            "設定変更では張り直して新しい窓を渡す"
+            "a settings change re-attaches and hands over the new window"
         );
     }
 
-    /// 一時停止で監視が外れ、再開で戻る (#1375)。
+    /// Pausing detaches the watch and resuming brings it back (#1375).
     #[test]
     fn pausing_detaches_the_watcher_and_resuming_reattaches_it() {
         let (mut state, _fs) = watchable_state();
         let window = HWND(std::ptr::null_mut());
         DirWatcherController::reattach_watcher(&mut state, window, 0);
-        assert!(has_watcher(&state), "前提: 監視が張られている");
+        assert!(has_watcher(&state), "precondition: the watch is attached");
 
         assert!(DirWatcherController::toggle_auto_update(&mut state, window));
-        assert!(!has_watcher(&state), "一時停止では監視を落とす");
+        assert!(!has_watcher(&state), "pausing drops the watch");
 
         assert!(!DirWatcherController::toggle_auto_update(
             &mut state, window
         ));
-        assert!(has_watcher(&state), "再開で張り直す");
+        assert!(has_watcher(&state), "resuming re-attaches it");
     }
 
-    /// 除外パターンに掛かるフォルダーには監視を張らない (#1375)。
+    /// No watch is attached to a folder that matches an exclusion pattern (#1375).
     #[test]
     fn an_excluded_folder_is_not_watched() {
         let (mut state, _fs) = watchable_state();
@@ -2262,15 +2453,19 @@ mod tests {
         );
 
         DirWatcherController::reattach_watcher(&mut state, window, 0);
-        assert!(!has_watcher(&state), "除外されたパスには張らない");
+        assert!(
+            !has_watcher(&state),
+            "no watch is attached to an excluded path"
+        );
     }
 
-    /// **項目数が閾値を超えたら、パスが変わっていなくても監視が外れる** (#1375)。
+    /// **When the item count exceeds the threshold, the watch is dropped even though the path has
+    /// not changed** (#1375).
     ///
-    /// 張り替えは「同一パスなら何もしない」ガードを持つので、方針の判定がそのガードより**後ろ**に
-    /// あると、開いたときは少なかったフォルダーが増え続けても監視されたままになる（閾値が
-    /// 効くのは「閾値を超えた状態で開き直したとき」だけ、という穴）。判定がガードの手前にある
-    /// ことをここで固定する。
+    /// The re-attach has a "do nothing for the same path" guard, so if the policy decision were
+    /// **after** that guard, a folder that was small when opened would stay watched however much it
+    /// kept growing (the hole where the threshold takes effect only "when reopened in a state
+    /// above the threshold"). This pins that the decision is before the guard.
     #[test]
     fn a_folder_crossing_the_threshold_loses_its_watcher_without_moving() {
         let (mut state, _fs) = watchable_state();
@@ -2284,27 +2479,34 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(has_watcher(&state), "前提: 閾値未満なら張られている");
+        assert!(
+            has_watcher(&state),
+            "precondition: it is attached below the threshold"
+        );
 
-        // 同じフォルダーのまま項目が増えて閾値に達する（外部での大量作成に相当）。
+        // The same folder, but the items grow and reach the threshold (equivalent to a mass
+        // creation from outside).
         show_items(&mut state, 3);
         DirWatcherController::reattach_watcher(&mut state, window, 0);
         assert!(
             !has_watcher(&state),
-            "閾値に達したら、パスが同じでも監視を落とす"
+            "on reaching the threshold, the watch is dropped even if the path is the same"
         );
 
-        // 減れば戻る（片道の判定になっていないこと）。
+        // It comes back if the count falls (it is not a one-way decision).
         show_items(&mut state, 2);
         DirWatcherController::reattach_watcher(&mut state, window, 0);
-        assert!(has_watcher(&state), "閾値を下回れば張り直す");
+        assert!(
+            has_watcher(&state),
+            "it is re-attached once below the threshold"
+        );
     }
 
-    /// 列挙が進行中の間は項目数で判定しない (#1375)。
+    /// The item count is not used for the decision while a listing is in progress (#1375).
     ///
-    /// ストリーミング中のモデルは途中までしか積まれていないので、その件数で判定すると
-    /// **大きいフォルダーほど「まだ少ない」と見えて**閾値を素通りする。確定した件数での判定は
-    /// 列挙完了時の張り替えが行う。
+    /// A streaming model has only been filled partway, so deciding on that count would make **the
+    /// larger the folder, the more it looks "still small"** and slip past the threshold. The
+    /// decision with the settled count is made by the re-attach at listing completion.
     #[test]
     fn the_threshold_is_not_judged_from_a_partial_listing() {
         let (mut state, _fs) = watchable_state();
@@ -2316,32 +2518,37 @@ mod tests {
         assert_eq!(
             DirWatcherController::watched_item_count(&state, 0),
             None,
-            "列挙中は件数を「分からない」として扱う"
+            "during a listing the count is treated as \"unknown\""
         );
     }
 
-    // ---- 一時停止の**前に**走り出した完了（PR#1640 レビュー P2）--------------------
+    // ---- Completions that started running **before** the pause (PR#1640 review P2) ---------
     //
-    // 停止した瞬間に監視も確認も止まるが、**それ以前に走り出したものは着地する**——投函済みの
-    // `FsChanged` はキューに残り、存在確認はネットワークドライブで数十秒かかりうる（#1198 の
-    // 実測 47.6s）。着地した結果をそのまま処理すると、「停止中」と出したあとでペインが祖先へ
-    // 勝手に移動する。**捨てて再開時の resync に委ねる**のが正しい。
+    // Both the watch and the check stop the moment of pausing, but **what started running before
+    // that lands** — an already posted `FsChanged` remains in the queue, and an existence check can
+    // take tens of seconds on a network drive (measured 47.6s in #1198). Processing a landed result
+    // as it is would make the pane move to an ancestor on its own after "Auto update paused" has
+    // been shown. **Discarding it and leaving it to the resync on resume** is correct.
     //
-    // 差分適用（`FsEventsStatted` / `TreeFsEventsStatted`）は既に落ちる。一覧は
-    // `statted_batch_is_current` が「同じ監視先が張られているか」を見ており、停止で監視が
-    // 落ちた時点で当たらない。ツリーは子取り付け世代が監視と一緒に落ちるため世代照合で外れる。
-    // ここではペインを動かす 2 経路だけを塞ぐ。
+    // The differential application (`FsEventsStatted` / `TreeFsEventsStatted`) already drops out.
+    // For the list, `statted_batch_is_current` checks "whether the same watch target is attached",
+    // so it does not apply once the watch is dropped by the pause. For the tree, the child-attach
+    // generation is dropped together with the watch, so it is rejected by the generation check.
+    // Here only the 2 routes that move a pane are blocked.
 
-    /// 停止中に届いた存在確認の結果でペインを動かさない (#1375)。
+    /// The result of an existence check that arrives during the pause does not move the pane
+    /// (#1375).
     ///
-    /// 対照（停止していなければ祖先へ移る）と対にして見る。片方だけだと、そもそも移動しない
-    /// 設定になっているだけの「何も起きないから緑」を掴む。
+    /// View it paired with the control (if not paused, it moves to the ancestor). With only one of
+    /// them, it would catch a "green because nothing happens" that is merely a configuration that
+    /// does not move in the first place.
     #[test]
     fn a_probe_result_landing_after_the_pause_does_not_move_the_pane() {
         let ancestor = VirtualPath::from_physical(PathBuf::from("C:\\"));
         let gone = PathBuf::from("C:\\nextfiler-1375-gone");
 
-        // 対照: 停止していなければ、消えていた場所の結果で祖先への列挙が投入される。
+        // Control: if not paused, the listing of the ancestor is submitted from the result for the
+        // location that was gone.
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
@@ -2358,10 +2565,10 @@ mod tests {
         );
         assert!(
             in_flight_listing(&state),
-            "前提: 停止していなければ祖先へ移る"
+            "precondition: if not paused, it moves to the ancestor"
         );
 
-        // 本題: 一時停止中は同じ結果でも動かない。
+        // The point: while paused, it does not move even for the same result.
         let mut paused = create_test_state();
         enable_role_resolve_jobs(&mut paused);
         paused.ui.watch.toggle_paused();
@@ -2378,18 +2585,20 @@ mod tests {
         );
         assert!(
             !in_flight_listing(&paused),
-            "停止中に着地した確認結果でペインを動かしてはいけない"
+            "a check result that landed during the pause must not move the pane"
         );
     }
 
-    /// 停止中に届いた `FsChanged` で自己削除を畳まない (#1375)。
+    /// An `FsChanged` that arrives during the pause does not dispose of the pane for
+    /// self-deletion (#1375).
     ///
-    /// 監視は停止時に落ちるが、**その直前に投函された通知はキューに残る**。
+    /// The watch is dropped on pausing, but **a notification posted just before it remains in the
+    /// queue**.
     #[test]
     fn a_fs_changed_landing_after_the_pause_does_not_fold_the_pane() {
         let gone = PathBuf::from("C:\\nextfiler-1375-does-not-exist");
 
-        // 対照: 停止していなければ、消えている表示フォルダーは畳まれる。
+        // Control: if not paused, the vanished displayed folder is disposed of.
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
@@ -2399,10 +2608,11 @@ mod tests {
             .set_current_path_for_test(VirtualPath::from_physical(gone.clone()));
         assert!(
             DirWatcherController::handle_self_deletion(&mut state, window, 0),
-            "前提: 停止していなければ消えた表示フォルダーは畳まれる"
+            "precondition: if not paused, the vanished displayed folder is disposed of"
         );
 
-        // 本題: 一時停止中は畳まない（取りこぼしは再開時の resync が拾う）。
+        // The point: do not dispose of it while paused (a miss is picked up by the resync on
+        // resume).
         let mut paused = create_test_state();
         enable_role_resolve_jobs(&mut paused);
         paused.ui.watch.toggle_paused();
@@ -2412,16 +2622,18 @@ mod tests {
             .set_current_path_for_test(VirtualPath::from_physical(gone));
         assert!(
             !DirWatcherController::handle_self_deletion(&mut paused, window, 0),
-            "停止中に着地した通知でペインを動かしてはいけない"
+            "a notification that landed during the pause must not move the pane"
         );
         assert!(!in_flight_listing(&paused));
     }
 
-    /// 停止中に届いた stat 結果は一覧へ当たらない (#1375、PR#1640 レビュー P2)。
+    /// A stat result that arrives during the pause is not applied to the list (#1375, PR#1640
+    /// review P2).
     ///
-    /// これは専用のガードではなく、`statted_batch_is_current` の「同じ監視先が張られているか」が
-    /// 停止（＝監視が落ちる）で外れることによる。**その性質に依存していることを固定する**ため、
-    /// stat 失敗＝本来ならフル再列挙へ倒れる結果を使う（当たっていれば `in_flight_listing` が立つ）。
+    /// This is not a dedicated guard; it is because `statted_batch_is_current`'s "whether the same
+    /// watch target is attached" fails on pausing (i.e. the watch is dropped). To **pin that it
+    /// depends on that property**, it uses a stat failure — a result that would otherwise fall to a
+    /// full re-listing (if it had been applied, `in_flight_listing` would be set).
     #[test]
     fn a_statted_batch_landing_after_the_pause_is_dropped() {
         let mut state = create_test_state();
@@ -2430,12 +2642,12 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         let result = statted_result(&state, "C:\\", view_id);
 
-        // 停止して監視を落とす（本番と同じ経路）。
+        // Pause and drop the watch (the same route as production).
         state.ui.watch.toggle_paused();
         DirWatcherController::reapply_watch_policy(&mut state, HWND(std::ptr::null_mut()));
         assert!(
             state.ui.dir_watchers.first().is_some_and(Option::is_none),
-            "前提: 停止で監視が落ちている"
+            "precondition: the watch is dropped by the pause"
         );
 
         DirWatcherController::handle_fs_events_statted(
@@ -2445,36 +2657,41 @@ mod tests {
         );
         assert!(
             !in_flight_listing(&state),
-            "停止中に着地した stat 結果は当てない（フォールバックの再列挙も起こさない）"
+            "a stat result that landed during the pause is not applied (and no fallback re-listing is triggered either)"
         );
-        assert!(!stat_in_flight(&state), "捨てる場合も印は下ろす");
+        assert!(
+            !stat_in_flight(&state),
+            "the mark is cleared even when discarding"
+        );
     }
 
-    /// 一時停止中は表示中フォルダーの存在確認も起こさない (#1375)。
+    /// While paused, the existence check of the displayed folder is not triggered either (#1375).
     ///
-    /// 監視だけ止めてこの確認を回し続けると、止めているつもりのペインが**勝手に祖先へ移動する**。
-    /// 判定を純粋関数として見るのは、確認が背景スレッドへ出て即座に終わりうるため——
-    /// 「ワーカーが起きたか」を後から観測すると、速いマシンでだけ緑になる。
+    /// If only the watches were stopped and this check kept running, a pane that was meant to be
+    /// stopped would **move to an ancestor on its own**. The decision is looked at as a pure
+    /// function because the check goes out to a background thread and can finish immediately —
+    /// observing "did the worker wake up" after the fact would be green only on a fast machine.
     #[test]
     fn the_periodic_existence_check_is_skipped_while_paused() {
         let (mut state, _fs) = watchable_state();
         assert_eq!(
             DirWatcherController::panes_to_probe(&state),
             vec![(0, PathBuf::from("C:\\"))],
-            "前提: 通常は表示中のローカルフォルダーを確認する"
+            "precondition: normally the displayed local folder is checked"
         );
 
         state.ui.watch.toggle_paused();
         assert!(
             DirWatcherController::panes_to_probe(&state).is_empty(),
-            "一時停止中は 1 ペインも確認しない"
+            "while paused, not a single pane is checked"
         );
     }
 
-    // ---- 監視イベントも列挙フィルタを通る (#1457) ----------------------------------
+    // ---- Watch events also pass through the listing filter (#1457) ----------------------
 
-    /// `dir` 直下の `names` を stat 済みにした結果を組む（`MockFileSystem` の `get_item` は
-    /// 任意のパスに成功し、属性はすべて 0）。`gone.txt` だけは stat 失敗にする。
+    /// Build a result in which the `names` directly under `dir` have been stat-ed (`get_item` of
+    /// `MockFileSystem` succeeds for any path, and the attributes are all 0). Only `gone.txt` is
+    /// made a stat failure.
     fn stats_for(
         dir: &str,
         names: &[&str],
@@ -2502,17 +2719,19 @@ mod tests {
         }
     }
 
-    /// 列挙で落とす名前は、監視イベント経由でも一覧へ入らない（#1457）。
+    /// Names dropped in the listing do not enter the list through watch events either (#1457).
     ///
-    /// `Thumbs.db` や `~$report.docx` は「作られた瞬間」にパターンへ一致するので、差分適用が
-    /// フィルタを素通しすると、この機能の主用途がいちばん多い経路で破れる。
+    /// `Thumbs.db` and `~$report.docx` match the pattern "the moment they are created", so if the
+    /// differential application let the filter pass through, the main use of this feature would
+    /// break on the route where it occurs most.
     #[test]
     fn watcher_diffs_skip_names_the_global_hide_patterns_reject() {
         let dir = std::path::Path::new("C:\\p");
         let stats = stats_for("C:\\p", &["Thumbs.db", "keep.txt", "old.txt", "a.tmp"]);
         let v = hiding("thumbs.db;*.tmp");
 
-        // Added: 一致する名前は挿入しない。一致しない名前は従来どおり挿入。
+        // Added: a matching name is not inserted. A name that does not match is inserted as
+        // before.
         assert!(matches!(
             list_diff_for_event(FsEvent::Added("Thumbs.db".into()), dir, &stats, &v),
             EventDiff::Skip
@@ -2521,7 +2740,8 @@ mod tests {
             list_diff_for_event(FsEvent::Added("keep.txt".into()), dir, &stats, &v),
             EventDiff::Apply(ListDiff::Insert(_), Some(_))
         ));
-        // Renamed: 一致する名前へ改名されたら旧名を消す（一覧に旧名が無ければ削除は素通り）。
+        // Renamed: if renamed to a matching name, remove the old name (if the old name is not in
+        // the list, the deletion passes through).
         assert!(matches!(
             list_diff_for_event(
                 FsEvent::Renamed {
@@ -2534,24 +2754,25 @@ mod tests {
             ),
             EventDiff::Apply(ListDiff::Remove(ref old), None) if old == "old.txt"
         ));
-        // Modified: 一致する名前は（一覧に居れば）消す。
+        // Modified: a matching name is removed (if it is in the list).
         assert!(matches!(
             list_diff_for_event(FsEvent::Modified("a.tmp".into()), dir, &stats, &v),
             EventDiff::Apply(ListDiff::Remove(ref n), None) if n == "a.tmp"
         ));
-        // stat 失敗はフィルタに関係なくフォールバック。
+        // A stat failure falls back regardless of the filter.
         assert!(matches!(
             list_diff_for_event(FsEvent::Added("gone.txt".into()), dir, &stats, &v),
             EventDiff::Fallback
         ));
     }
 
-    /// メタデータで並べている一覧へ監視差分で増えたファイルは、**バッチの後に 1 本だけ**走査へ
-    /// 投入される（#1385）。
+    /// Files added by a watch diff to a list sorted by metadata are submitted to the scan **as a
+    /// single one after the batch** (#1385).
     ///
-    /// 落ちる条件: 差分の後で走査を起こさない（増えたファイルが未走査のまま末尾に並ぶ）／1 件ごとに
-    /// 起こす（最初の 1 件だけで走査が出て、残りは飛行中の判定に弾かれて次の機会まで読まれない——
-    /// 走査が 1 本・対象 2 件になっていることを完了通知の件数で見る）。
+    /// Fails when: no scan is triggered after the diff (the added files line up at the end
+    /// unscanned) / one is triggered per item (a scan goes out for just the first item, and the
+    /// rest are rejected by the in-flight check and not read until the next opportunity — it
+    /// checks from the count in the completion notification that there is 1 scan with 2 targets).
     #[test]
     fn watcher_diff_triggers_rescan_of_new_files() {
         use crate::application::item_model::{SortRole, SortSpec};
@@ -2568,20 +2789,23 @@ mod tests {
         let host = attach_real_list_view(&mut state, vec![mk_item("a.txt"), mk_item("b.txt")]);
         let title = SortRole::Metadata(MetadataField::Title);
 
-        // メタデータで並べる。最初の走査で既存の 2 件を走査済みにする。
+        // Sort by metadata. The first scan makes the existing 2 items scanned.
         ViewSettingsController::request_sort(&mut state, 0, SortSpec::single(title, false));
         wait_until_jobs_idle(&state);
-        let first = probe.take_done().pop().expect("最初の走査の完了");
+        let first = probe
+            .take_done()
+            .pop()
+            .expect("completion of the first scan");
         crate::presentation::windows::window_state::MetadataSortController::handle_scanned(
             &mut state, first,
         );
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab().metadata_scan,
             None,
-            "前提: 既存の 2 件は走査済み"
+            "precondition: the existing 2 items are scanned"
         );
 
-        // 監視差分で 2 件増える。
+        // 2 items are added by the watch diff.
         let stats = stats_for("C:\\", &["c.txt", "d.txt"]);
         DirWatcherController::apply_list_events(
             &mut state,
@@ -2598,14 +2822,18 @@ mod tests {
                 .active_tab()
                 .metadata_scan
                 .is_some(),
-            "差分のバッチの後で走査が投入される"
+            "a scan is submitted after the diff batch"
         );
         wait_until_jobs_idle(&state);
         let done = probe.take_done();
-        assert_eq!(done.len(), 1, "走査は 1 本だけ");
+        assert_eq!(done.len(), 1, "only one scan");
         let mut names: Vec<String> = probe.asked().into_iter().skip(2).collect();
         names.sort();
-        assert_eq!(names, vec!["c.txt", "d.txt"], "増えた 2 件をまとめて読む");
+        assert_eq!(
+            names,
+            vec!["c.txt", "d.txt"],
+            "the 2 added items are read together"
+        );
         assert_eq!(done[0].results.len(), 2);
 
         unsafe {
@@ -2613,9 +2841,10 @@ mod tests {
         }
     }
 
-    // ---- 監視イベントの per-item stat を UI スレッドから外す (#1206) ----------
+    // ---- Take the per-item stat of watch events off the UI thread (#1206) ----------
 
-    /// 実 watcher（`ReadDirectoryChangesW`）を張らずに `ActiveDirWatcher` を組み立てるためのスタブ。
+    /// A stub for building an `ActiveDirWatcher` without attaching a real watcher
+    /// (`ReadDirectoryChangesW`).
     struct StubWatch;
 
     impl crate::domain::watcher::DirectoryWatch for StubWatch {
@@ -2624,8 +2853,8 @@ mod tests {
         }
     }
 
-    /// ペイン 0 の表示フォルダー（`create_test_state` の初期パス `C:\`）へ、`events` を溜めた
-    /// 監視を装着する。
+    /// Attach a watch with `events` accumulated to pane 0's displayed folder (the initial path
+    /// `C:\` of `create_test_state`).
     fn attach_watcher(state: &mut WindowState, events: Vec<FsEvent>) {
         state.ui.dir_watchers = vec![Some(
             crate::presentation::windows::window_state::state::ActiveDirWatcher {
@@ -2637,8 +2866,9 @@ mod tests {
         )];
     }
 
-    /// ペイン 0 の背景 stat が「`dir` の `a.txt` を stat したが取れなかった」形で戻ってきた結果。
-    /// 引換券も本番と同じく握ったまま（結果の適用まで印は下りない）。
+    /// The result of pane 0's background stat coming back in the form "stat-ed `a.txt` of `dir` but
+    /// could not obtain it". The claim ticket is also held, as in production (the mark is not
+    /// cleared until the result is applied).
     fn statted_result(
         state: &WindowState,
         dir: &str,
@@ -2655,7 +2885,7 @@ mod tests {
             events: vec![FsEvent::Added("a.txt".into())],
             stats: Default::default(),
             ticket: fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0))
-                .expect("stat が進行中でない状態なら取れる"),
+                .expect("can be taken when no stat is in progress"),
         }
     }
 
@@ -2671,11 +2901,12 @@ mod tests {
             .is_some()
     }
 
-    /// 差分適用の per-item stat は **UI スレッドで走らせない** (#1206)。
+    /// The per-item stat of the differential application **is not run on the UI thread** (#1206).
     ///
-    /// FS を失敗させておくので、**同期実装ならその場で stat が失敗し必ずフル再列挙が投入される**
-    /// ＝ローカルの速い FS でも非同期性を検出できる（#1192 の「直後に値が `None`」と同じ型の
-    /// テスト）。背景へ出していれば、戻った直後には何も起きていないのが正しい。
+    /// The FS is made to fail, so **a synchronous implementation would fail the stat on the spot
+    /// and always submit a full re-listing** — that is, the asynchrony can be detected even on a
+    /// fast local FS (the same type of test as "the value is `None` right after" in #1192). If it
+    /// went out to the background, it is correct that nothing has happened right after returning.
     #[test]
     fn list_diff_does_not_stat_on_ui_thread() {
         let fs = std::sync::Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
@@ -2691,14 +2922,16 @@ mod tests {
 
         assert!(
             !in_flight_listing(&state),
-            "stat は背景で走るべきで、その場でフォールバック列挙は投入されない"
+            "the stat should run in the background, and the fallback listing is not submitted on the spot"
         );
     }
 
-    /// stat 結果が得られなかった項目は、**結果を受けた側で**フル再列挙へ倒す (#536 経路の温存)。
+    /// An item whose stat result could not be obtained falls to a full re-listing **on the side
+    /// that receives the result** (preserving the #536 route).
     ///
-    /// 背景化で「失敗時にフォールバックする」配線ごと落ちていないかを見る。上のテストだけだと
-    /// 「何も起きない」実装が緑になってしまう。
+    /// This checks that moving to the background did not drop the wiring of "fall back on
+    /// failure" altogether. With only the test above, an implementation that "does nothing" would
+    /// be green.
     #[test]
     fn statted_batch_falls_back_to_refresh_when_stat_failed() {
         let mut state = create_test_state();
@@ -2706,7 +2939,7 @@ mod tests {
         attach_watcher(&mut state, Vec::new());
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
 
-        // stats が空＝`C:\a.txt` の stat に失敗した、という結果。
+        // Empty stats = the result that the stat of `C:\a.txt` failed.
         let result = statted_result(&state, "C:\\", view_id);
         DirWatcherController::handle_fs_events_statted(
             &mut state,
@@ -2716,18 +2949,20 @@ mod tests {
 
         assert!(
             in_flight_listing(&state),
-            "stat 失敗は差分適用不能なのでフル再列挙へ倒すべき"
+            "a stat failure cannot be applied as a diff, so it should fall to a full re-listing"
         );
         assert!(
             !stat_in_flight(&state),
-            "適用を終えたら印は下りる（下ろし損ねるとこのペインは二度と差分適用されない）"
+            "the mark is cleared once applying finishes (if it fails to be cleared, this pane never gets diffs applied again)"
         );
     }
 
-    /// 背景 stat の結果は、**stat 中に移動していれば捨てる** (#1206)。
+    /// The result of a background stat is **discarded if the pane moved during the stat**
+    /// (#1206).
     ///
-    /// 十数秒かかりうるので、戻ってきた頃には別の場所を見ていることがある。照合しないと
-    /// 今いる場所と無関係な差分（やそのフォールバック再列挙）を当ててしまう。
+    /// It can take more than ten seconds, so by the time it comes back the pane may be looking at
+    /// a different location. Without the comparison, a diff unrelated to where the user is now
+    /// (or its fallback re-listing) would be applied.
     #[test]
     fn statted_batch_is_dropped_when_pane_moved_away() {
         let mut state = create_test_state();
@@ -2735,7 +2970,7 @@ mod tests {
         attach_watcher(&mut state, Vec::new());
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
 
-        // stat したのは `C:\other` だが、今は `C:\` を見ている。
+        // What was stat-ed is `C:\other`, but it is now looking at `C:\`.
         let result = statted_result(&state, "C:\\other", view_id);
         DirWatcherController::handle_fs_events_statted(
             &mut state,
@@ -2745,20 +2980,22 @@ mod tests {
 
         assert!(
             !in_flight_listing(&state),
-            "stat 中に移動していれば結果ごと捨てるべき（フォールバックも起こさない）"
+            "if it moved during the stat, the result should be discarded altogether (and no fallback is triggered either)"
         );
         assert!(
             !stat_in_flight(&state),
-            "捨てる場合も印は下ろす（下ろし損ねるとこのペインは二度と差分適用されない）"
+            "the mark is cleared even when discarding (if it fails to be cleared, this pane never gets diffs applied again)"
         );
     }
 
-    /// 背景 stat の結果は、**stat 中に再列挙が挟まっていれば捨てる**（PR#1213 レビュー指摘）。
+    /// The result of a background stat is **discarded if a re-listing intervened during the
+    /// stat** (PR#1213 review finding).
     ///
-    /// 同じタブで `A → B → A` と往復したり同一フォルダーを refresh したりすると、場所も
-    /// `view_id` も監視先も元に戻るので、それらの照合だけでは間に挟まった列挙を見逃す。列挙後の
-    /// 一覧は権威的（stat 後に消えたファイルも織り込み済み）なので、そこへ古い `FileItem` を
-    /// Insert すると存在しない行が復活する。
+    /// If the same tab goes back and forth `A → B → A`, or the same folder is refreshed, the
+    /// location, `view_id` and watch target all return to the original, so checking only those
+    /// would miss the listing that intervened. The list after a listing is authoritative (files
+    /// that vanished after the stat are already folded in), so Inserting a stale `FileItem` into
+    /// it would resurrect a row that does not exist.
     #[test]
     fn statted_batch_is_dropped_when_listing_intervened() {
         let mut state = create_test_state();
@@ -2767,7 +3004,8 @@ mod tests {
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         let result = statted_result(&state, "C:\\", view_id);
 
-        // stat 中に再列挙が完了した（`apply_items_to_pane` / ストリーミングが進める世代）。
+        // A re-listing completed during the stat (the generation that `apply_items_to_pane` /
+        // streaming advances).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .bump_sort_generation();
@@ -2779,15 +3017,20 @@ mod tests {
 
         assert!(
             !in_flight_listing(&state),
-            "間に列挙が挟まっていれば結果ごと捨てるべき（フォールバックも起こさない）"
+            "if a listing intervened, the result should be discarded altogether (and no fallback is triggered either)"
         );
-        assert!(!stat_in_flight(&state), "捨てる場合も印は下ろす");
+        assert!(
+            !stat_in_flight(&state),
+            "the mark is cleared even when discarding"
+        );
     }
 
-    /// 新規作成物（#884）のその場編集は、**背景 stat の結果待ちの間は始めない** (#1206)。
+    /// The in-place editing of a created item (#884) is **not started while waiting for the
+    /// result of the background stat** (#1206).
     ///
-    /// 差分適用は `apply_diff` でインライン編集を畳む。列挙完了の時点で始めてしまうと、遅れて
-    /// 届く stat 結果の差分に踏み潰される。結果を受けた側が差分適用の**後**に呼び直す。
+    /// The differential application dismisses the inline edit in `apply_diff`. If it were started
+    /// at the time the listing completes, it would be trampled by the diff of the stat result that
+    /// arrives late. The side that receives the result calls again **after** applying the diff.
     #[test]
     fn pending_inline_rename_waits_for_background_stat() {
         use crate::presentation::windows::window_state::fs_event_stat::{self, StatKey};
@@ -2808,14 +3051,15 @@ mod tests {
             ),
         );
 
-        // stat 進行中の印を立てたまま呼ぶ（引換券を持ち続ける＝ワーカーが走っている状態）。
+        // Call it with the stat-in-progress mark kept set (keep holding the claim ticket = the
+        // state in which the worker is running).
         let ticket = fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0));
         assert!(ticket.is_some());
         super::super::FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
 
         assert!(
             inline_rename_at.lock().unwrap().is_none(),
-            "stat 待ちの間はその場編集を始めない（差分に踏み潰されるため）"
+            "in-place editing is not started while waiting for the stat (it would be trampled by the diff)"
         );
         assert_eq!(
             state.ui.pane_manager.panes[0]
@@ -2824,10 +3068,10 @@ mod tests {
                 .as_ref()
                 .map(|p| p.name.as_str()),
             Some("new.txt"),
-            "保留値は使い切らず、stat 完了後に始め直せるよう残す"
+            "the pending value is not used up, and is kept so it can be restarted after the stat completes"
         );
 
-        // 印が下りれば従来どおり始まる。
+        // Once the mark is cleared, it starts as before.
         drop(ticket);
         super::super::FileOperationController::try_begin_pending_inline_rename(&mut state, 0);
         assert_eq!(*inline_rename_at.lock().unwrap(), Some(0));
@@ -2852,13 +3096,13 @@ mod tests {
     #[test]
     fn rename_follow_target_ignores_unrelated_rename() {
         let events = vec![renamed("other.txt", "renamed.txt")];
-        // フォーカス中アイテムが対象でなければ None（index 復元動作を温存）。
+        // None if the focused item is not the target (preserving the index-restoring behavior).
         assert_eq!(rename_follow_target(Some("a.txt"), &events), None);
     }
 
     #[test]
     fn rename_follow_target_follows_chain() {
-        // デバウンス窓内で連鎖した場合は最終新名まで辿る。
+        // If renames chain within the debounce window, follow them to the final new name.
         let events = vec![renamed("a.txt", "b.txt"), renamed("b.txt", "c.txt")];
         assert_eq!(
             rename_follow_target(Some("a.txt"), &events),
@@ -2873,7 +3117,7 @@ mod tests {
             FsEvent::Removed("y.txt".into()),
         ];
         assert_eq!(rename_follow_target(Some("a.txt"), &events), None);
-        // focused 自体が無い場合も None。
+        // None also when there is no focused item at all.
         assert_eq!(
             rename_follow_target(None, &[renamed("a.txt", "b.txt")]),
             None
@@ -2882,7 +3126,7 @@ mod tests {
 
     #[test]
     fn nearest_existing_ancestor_skips_self_and_missing_parents() {
-        // C:\a\b\c が表示中で a だけが残っている（b, c は削除済み）→ C:\a へ遡る。
+        // C:\a\b\c is displayed and only a remains (b and c are deleted) → go back to C:\a.
         let existing: std::collections::HashSet<PathBuf> =
             [PathBuf::from("C:\\a"), PathBuf::from("C:\\")]
                 .into_iter()
@@ -2897,14 +3141,14 @@ mod tests {
     #[test]
     fn nearest_existing_ancestor_returns_immediate_parent_when_present() {
         let path = PathBuf::from("C:\\foo\\bar");
-        // 親 C:\foo が健在ならそれを返す（自身 bar は除外）。
+        // If the parent C:\foo is alive, return it (bar itself is excluded).
         assert_eq!(
             nearest_existing_ancestor(&path, |p| p == std::path::Path::new("C:\\foo")),
             Some(PathBuf::from("C:\\foo"))
         );
     }
 
-    // ---- フォルダーサイズの永続キャッシュの無効化 (#1415) ----------------------
+    // ---- Invalidation of the persistent folder-size cache (#1415) ----------------------
 
     fn cache_url(path: &std::path::Path) -> String {
         VirtualPath::from_physical(path.to_path_buf()).to_canonical_url()
@@ -2926,8 +3170,9 @@ mod tests {
         );
     }
 
-    /// `dir` 自身・祖先・イベントが指す子（配下ごと）が消え、兄弟は残る。リネームは
-    /// 旧名・新名の両方が消える。
+    /// `dir` itself, its ancestors and the children the events point at (with everything under
+    /// them) are gone, and siblings remain. For a rename, both the old name and the new name are
+    /// gone.
     #[test]
     fn watcher_events_invalidate_dir_and_ancestors() {
         let cache = crate::application::folder_size_cache::FolderSizeCache::new();
@@ -2964,41 +3209,42 @@ mod tests {
 
         assert!(
             cache.lookup(&cache_url(&dir), None).is_none(),
-            "dir 自身は消えるはず"
+            "dir itself should be gone"
         );
         assert!(
             cache.lookup(&cache_url(&ancestor), None).is_none(),
-            "祖先は消えるはず"
+            "the ancestor should be gone"
         );
         assert!(
             cache.lookup(&cache_url(&root), None).is_none(),
-            "ルートまで祖先は消えるはず"
+            "the ancestors up to the root should be gone"
         );
         assert!(
             cache.lookup(&cache_url(&sibling), None).is_some(),
-            "兄弟フォルダーは残るはず"
+            "the sibling folder should remain"
         );
         assert!(
             cache.lookup(&cache_url(&changed_child), None).is_none(),
-            "イベントが指す子は消えるはず"
+            "the child the event points at should be gone"
         );
         assert!(
             cache
                 .lookup(&cache_url(&descendant_of_changed), None)
                 .is_none(),
-            "イベントが指す子の配下も消えるはず"
+            "everything under the child the event points at should be gone too"
         );
         assert!(
             cache.lookup(&cache_url(&renamed_old), None).is_none(),
-            "リネーム旧名も消えるはず"
+            "the old name of the rename should be gone too"
         );
         assert!(
             cache.lookup(&cache_url(&renamed_new), None).is_none(),
-            "リネーム新名も消えるはず"
+            "the new name of the rename should be gone too"
         );
     }
 
-    /// overflow（情報欠落）は `dir` の配下すべてを無効化する（どの子が変わったか分からないため）。
+    /// overflow (information lost) invalidates everything under `dir` (because it is unknown which
+    /// child changed).
     #[test]
     fn watcher_overflow_invalidates_the_whole_subtree() {
         let cache = crate::application::folder_size_cache::FolderSizeCache::new();
@@ -3017,16 +3263,17 @@ mod tests {
         assert!(cache.lookup(&cache_url(&ancestor), None).is_none());
         assert!(
             cache.lookup(&cache_url(&descendant), None).is_none(),
-            "overflow は配下も無効化するはず"
+            "overflow should invalidate everything under it too"
         );
         assert!(
             cache.lookup(&cache_url(&sibling), None).is_some(),
-            "兄弟フォルダーは残るはず"
+            "the sibling folder should remain"
         );
     }
 
-    /// `apply_fs_events` が無効化へ**配線されている**こと（上の 2 本は補助関数を直接呼ぶので、
-    /// 呼び出しを消しても緑のまま）。削除だけのバッチはその場で適用される経路を通る。
+    /// `apply_fs_events` is **wired** to the invalidation (the 2 tests above call the helper
+    /// directly, so they would stay green even if the call were removed). A batch of only
+    /// deletions goes through the route applied on the spot.
     #[test]
     fn apply_fs_events_invalidates_the_folder_size_cache() {
         let fs =
@@ -3050,20 +3297,21 @@ mod tests {
 
         assert!(
             cache.lookup(&cache_url(&watched), None).is_none(),
-            "監視先の値が残っている"
+            "the value of the watch target remains"
         );
         assert!(
             cache.lookup(&cache_url(&removed), None).is_none(),
-            "消えた子の値が残っている"
+            "the value of the vanished child remains"
         );
         assert!(
             cache.lookup(&cache_url(&untouched), None).is_some(),
-            "イベントに無い子まで消してはならない"
+            "a child that is not in the events must not be removed"
         );
     }
 
-    /// 表示中と監視先が食い違ってフル再列挙へ倒す経路でも、**監視先**を基点に無効化する
-    /// （イベントの名前は監視先からの相対）。
+    /// Even on the route that falls to a full re-listing because the displayed folder and the
+    /// watch target disagree, the invalidation is based on the **watch target** (the names in the
+    /// events are relative to the watch target).
     #[test]
     fn a_watch_path_mismatch_still_invalidates_around_the_watched_folder() {
         let fs =
@@ -3089,7 +3337,7 @@ mod tests {
         assert!(cache.lookup(&cache_url(&watched), None).is_none());
         assert!(
             cache.lookup(&cache_url(&child), None).is_none(),
-            "イベントの子は監視先からの相対で解決するはず"
+            "the event's child should be resolved relative to the watch target"
         );
         assert!(cache.lookup(&cache_url(&sibling), None).is_some());
     }
@@ -3100,14 +3348,15 @@ mod tests {
         assert_eq!(nearest_existing_ancestor(&path, |_| false), None);
     }
 
-    // ---- 監視を持たない FS（クラウド・接続型）の自己削除フォールバック (#1310) ----------
+    // ---- Self-deletion fallback for file systems without a watch (#1310) ----------
 
     use crate::presentation::utils::PathPresence;
     use crate::presentation::windows::window_state::pane_test_support::{
         existence_probe_in_flight, gd_path, next_probe, probing_fs, show_gdrive_folder,
     };
 
-    /// `Folder1/Folder3` を開いている状態の 3 段。`Folder3` が削除される側。
+    /// The 3 levels of the state in which `Folder1/Folder3` is open. `Folder3` is the one that is
+    /// deleted.
     const FOLDER3: &[(&str, &str)] = &[
         ("root", "Google Drive"),
         ("id1", "Folder1"),
@@ -3137,7 +3386,8 @@ mod tests {
         }
     }
 
-    /// 親が健在ならそこへ。自身は除外する（ローカル版と同じ規約）。
+    /// If the parent is alive, go there. The item itself is excluded (the same convention as the
+    /// local version).
     #[test]
     fn ancestor_walk_stops_at_the_first_living_parent() {
         assert_eq!(
@@ -3146,8 +3396,9 @@ mod tests {
         );
     }
 
-    /// 親も消えていれば祖父まで遡る。祖父がサービスのルートなら**確かめずに**そこへ。
-    /// ルートは config とデバイス列挙から決まり、ファイル操作では消えない。
+    /// If the parent is gone too, go back to the grandparent. If the grandparent is the service
+    /// root, go there **without verifying**. The root is determined by the config and device
+    /// enumeration, and does not disappear through file operations.
     #[test]
     fn ancestor_walk_climbs_past_missing_parents_to_the_service_root() {
         assert_eq!(
@@ -3156,29 +3407,30 @@ mod tests {
         );
     }
 
-    /// **判定不能（通信断・認証切れ）では動かさない。** ここを「無い側」に倒すと、ネットワークが
-    /// 一瞬切れただけで階層を駆け上がることになる。
+    /// **Do not move when it cannot be determined (communication loss, expired authentication).**
+    /// If this fell to the "absent" side, the walk would run up the hierarchy just because the
+    /// network dropped for a moment.
     #[test]
     fn ancestor_walk_gives_up_when_a_step_is_unknown() {
-        // id1 はどちらの一覧にも無い＝ Unknown。
+        // id1 is in neither list = Unknown.
         assert_eq!(
             nearest_existing_ancestor_vpath(&gd_folder3(), presence_of(&["id3"], &[])),
             None
         );
     }
 
-    /// 親を 1 段も持たない場所（`parent()` が `None`）では何も返さない。
+    /// Nothing is returned for a location that has no parent at all (`parent()` is `None`).
     #[test]
     fn ancestor_walk_returns_none_without_a_parent() {
         let orphan = VirtualPath::Shell("no-separator".to_string());
-        assert!(orphan.parent().is_none(), "前提: 親を持たない");
+        assert!(orphan.parent().is_none(), "precondition: it has no parent");
         assert_eq!(
             nearest_existing_ancestor_vpath(&orphan, |_| PathPresence::Missing),
             None
         );
     }
 
-    // ---- 書庫ルート＝書庫 FS の天井 (#2174) --------------------------------------------
+    // ---- The archive root = the ceiling of the archive FS (#2174) --------------------
 
     fn zip_path(archive: VirtualPath, internal: &str) -> VirtualPath {
         VirtualPath::Archive {
@@ -3194,12 +3446,13 @@ mod tests {
         )
     }
 
-    /// `C:\o.zip` の中の `x/in.zip` を開いた、内側の書庫のパス。
+    /// The path of the inner archive, opened from `x/in.zip` inside `C:\o.zip`.
     fn nested_zip(internal: &str) -> VirtualPath {
         zip_path(inner_zip_as_outer_item(), internal)
     }
 
-    /// 外側の書庫 `C:\o.zip` の中の項目 `x/in.zip`（＝内側の書庫を項目として指す外側のパス）。
+    /// The item `x/in.zip` inside the outer archive `C:\o.zip` (= the outer path that points at the
+    /// inner archive as an item).
     fn inner_zip_as_outer_item() -> VirtualPath {
         zip_path(
             VirtualPath::from_physical(PathBuf::from(r"C:\o.zip")),
@@ -3207,9 +3460,10 @@ mod tests {
         )
     }
 
-    /// 書庫内のサブフォルダーが消えていれば書庫ルートへ。書庫ルートは他の祖先と同じく**確かめて**
-    /// 行き先にする（サービスのルートと違い、書庫ファイル自身はファイル操作で消える）。
-    /// 書庫ルートを確かめずに `None` へ倒す変異で落ちる。
+    /// If a subfolder inside the archive is gone, go to the archive root. The archive root is made
+    /// the destination after **verifying** it, like the other ancestors (unlike a service root,
+    /// the archive file itself disappears through file operations). Fails on a mutation that falls
+    /// to `None` without verifying the archive root.
     #[test]
     fn ancestor_walk_stops_at_the_archive_root_when_it_is_present() {
         assert_eq!(
@@ -3218,13 +3472,16 @@ mod tests {
         );
     }
 
-    /// 書庫ルートも `Missing` なら **`None`**。その上（書庫ファイルの置き場所）は別の FS の管轄で、
-    /// 書庫 FS の `presence` に物理フォルダーや親書庫内のフォルダーを渡してはいけない——provider は
-    /// それを書庫内の内部パスとして探して `Missing` を返し、探索がドライブルートへ駆け上がる。
+    /// If the archive root is `Missing` too, **`None`**. Above it (where the archive file is
+    /// located) is the jurisdiction of a different FS, and a physical folder or a folder inside the
+    /// parent archive must not be passed to the archive FS's `presence` — the provider would look
+    /// for it as an archive-internal path and return `Missing`, and the search would run up to the
+    /// drive root.
     ///
-    /// `presence` に渡ったパスを記録し、**書庫の外のパスが 1 件も無い**ことまで見る。
-    /// `parent()` をそのまま辿る形へ戻す変異は、物理書庫では `Some(C:\)` を返し、ネスト書庫では
-    /// 親書庫内のフォルダー `Archive{o.zip, "x"}` を内側の書庫 FS で測るので、どちらも落ちる。
+    /// It records the paths passed to `presence` and also checks that **there is not a single path
+    /// outside the archive**. A mutation that goes back to following `parent()` as is returns
+    /// `Some(C:\)` for a physical archive, and for a nested archive it measures the folder inside
+    /// the parent archive `Archive{o.zip, "x"}` with the inner archive FS, so both fail.
     #[test]
     fn ancestor_walk_does_not_leave_the_archive_when_its_root_is_missing() {
         let asked = std::cell::RefCell::new(Vec::new());
@@ -3233,14 +3490,15 @@ mod tests {
             PathPresence::Missing
         };
 
-        // 物理書庫: sub → ルート("") まで確かめ、C:\d へは出ない。
+        // Physical archive: verifies sub → the root ("") and does not go out to C:\d.
         assert_eq!(
             nearest_existing_ancestor_vpath(&physical_zip("sub"), record_all_missing),
             None
         );
         assert_eq!(asked.borrow().as_slice(), &[physical_zip("")]);
 
-        // ネスト書庫: 内側のルートで止まり、外側の書庫内フォルダー `x` を内側の FS で測らない。
+        // Nested archive: stops at the inner root and does not measure the outer archive's folder
+        // `x` with the inner FS.
         asked.borrow_mut().clear();
         assert_eq!(
             nearest_existing_ancestor_vpath(&nested_zip("sub"), record_all_missing),
@@ -3248,7 +3506,8 @@ mod tests {
         );
         assert_eq!(asked.borrow().as_slice(), &[nested_zip("")]);
 
-        // 表示中の場所が書庫ルート自身なら、1 段も確かめずに `None`。
+        // If the displayed location is the archive root itself, `None` without verifying even one
+        // level.
         asked.borrow_mut().clear();
         assert_eq!(
             nearest_existing_ancestor_vpath(&physical_zip(""), record_all_missing),
@@ -3256,13 +3515,14 @@ mod tests {
         );
         assert!(
             asked.borrow().is_empty(),
-            "書庫ルートの親は別 FS。確かめない"
+            "the parent of the archive root is a different FS. Do not verify it"
         );
     }
 
-    /// 本体経由でも同じ（helper を迂回して `parent()` を辿る変異を本体で捕まえる。#2164 SR low の型）。
-    /// `try_exists` に渡された内部パスは `sub` と `""`（書庫ルート）だけで、書庫ファイルの
-    /// 置き場所 `C:\d` を書庫 FS に尋ねない。
+    /// The same through the body (a mutation that bypasses the helper and follows `parent()` is
+    /// caught in the body; the type of #2164 SR low). The only internal paths passed to
+    /// `try_exists` are `sub` and `""` (the archive root), and the archive file's location `C:\d`
+    /// is not asked of the archive FS.
     #[test]
     fn fallback_probe_never_asks_the_archive_fs_about_the_archive_file_location() {
         let (fs, rx, _gate) = probing_fs(&["sub", ""]);
@@ -3273,17 +3533,21 @@ mod tests {
         assert_eq!(asked, vec![PathBuf::from("sub"), PathBuf::new()]);
     }
 
-    /// 確認ワーカーを起こさないのはシェル自身と**シェルを基底にした検索結果**（#2164）。
-    /// `ShellFileSystem` は `try_exists` を上書きしておらず、COM を初期化していないワーカーでは
-    /// `SHCreateItemFromParsingName` の失敗が `Ok(false)`＝「確かに無い」に化ける。
-    /// `search://` の `try_exists` は基底へ委譲するので、`is_shell()` だけで弾く形へ戻す変異は
-    /// ごみ箱基点の検索の行で落ちる。ローカル基点の検索・書庫・クラウドは通す（消えていれば
-    /// 祖先へ移ってよい場所）。
+    /// The check worker is not started for the shell itself and **a search result based on the
+    /// shell** (#2164). `ShellFileSystem` does not override `try_exists`, and in a worker that has
+    /// not initialized COM, a failure of `SHCreateItemFromParsingName` turns into `Ok(false)` =
+    /// "definitely absent". `try_exists` of `search://` delegates to the base, so a mutation that
+    /// goes back to rejecting by `is_shell()` alone fails on the line for the search based on the
+    /// Recycle Bin. A search based on a local folder, an archive and the cloud are let through
+    /// (places where moving to an ancestor is fine if they are gone).
     #[test]
     fn existence_probe_skips_places_rooted_in_the_shell_namespace() {
         use crate::domain::virtual_path::SearchQuery;
         let recycle_bin = VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".into());
-        assert!(recycle_bin.is_shell(), "前提: ごみ箱はシェル名前空間");
+        assert!(
+            recycle_bin.is_shell(),
+            "precondition: the Recycle Bin is the shell namespace"
+        );
         assert!(is_rooted_in_shell_namespace(&recycle_bin));
 
         let search_over_bin = VirtualPath::Search {
@@ -3292,7 +3556,7 @@ mod tests {
         };
         assert!(
             is_rooted_in_shell_namespace(&search_over_bin),
-            "ごみ箱基点の検索の存在確認は ShellFileSystem へ届く"
+            "the existence check of a search based on the Recycle Bin reaches ShellFileSystem"
         );
 
         let search_over_local = VirtualPath::Search {
@@ -3309,14 +3573,17 @@ mod tests {
         assert!(!is_rooted_in_shell_namespace(&gd_folder3()));
     }
 
-    /// クラウドの存在確認は **UI スレッドで走らせない**（#1198 / #1206 と同じ禁じ手）。
+    /// The cloud existence check is **not run on the UI thread** (the same forbidden move as
+    /// #1198 / #1206).
     ///
-    /// 判定も祖先探索もワーカー側で終える。**問い合わせを実行したスレッドを直接見る。**
-    /// `in_flight_listing` の空だけを見ていても足りない——結果の適用は `post_app_message` 越しで、
-    /// テストの `HWND` は null なので、同期に走らせる実装でも状態の差として現れない（実測）。
+    /// Both the decision and the ancestor search finish on the worker side. **It looks directly at
+    /// the thread that executed the query.** Looking only at `in_flight_listing` being empty is not
+    /// enough — the result is applied via `post_app_message`, and the test's `HWND` is null, so
+    /// even an implementation that runs synchronously shows no difference in state (measured).
     ///
-    /// あわせて **消えた自分 → 親 の順に問い合わせて打ち切る**ことも見る（「何も起きない」実装や
-    /// 祖先探索を UI スレッドへ戻す実装が緑になるのを防ぐ）。
+    /// It also checks that **it queries the vanished item itself → the parent, in that order, and
+    /// then cuts off** (to keep a "does nothing" implementation, or one that moves the ancestor
+    /// search back to the UI thread, from being green).
     #[test]
     fn cloud_existence_probe_walks_ancestors_on_a_worker() {
         let mut state = create_test_state();
@@ -3327,32 +3594,35 @@ mod tests {
 
         assert!(
             DirWatcherController::begin_existence_probe(&mut state, window, 0),
-            "非ローカル表示では確認を起こす"
+            "a check is started for a non-local display"
         );
         assert!(
             !in_flight_listing(&state),
-            "その場でフォールバック列挙は投入されない"
+            "the fallback listing is not submitted on the spot"
         );
 
         let ui_thread = std::thread::current().id();
         let own = next_probe(&rx);
-        assert_eq!(own.path, PathBuf::from("id3"), "まず自分を確かめる");
-        assert_ne!(own.thread, ui_thread, "判定を UI スレッドで走らせない");
+        assert_eq!(own.path, PathBuf::from("id3"), "it verifies itself first");
+        assert_ne!(
+            own.thread, ui_thread,
+            "the decision is not run on the UI thread"
+        );
 
         let parent = next_probe(&rx);
         assert_eq!(
             parent.path,
             PathBuf::from("id1"),
-            "消えていたら祖先探索も続ける"
+            "if it is gone, the ancestor search continues"
         );
         assert_ne!(
             parent.thread, ui_thread,
-            "祖先探索も UI スレッドへ戻さない（1 段ごとにサービスへ往復する）"
+            "the ancestor search is not moved back to the UI thread either (one round trip to the service per level)"
         );
     }
 
-    /// ローカル表示では起こさない。周期タイマー（`check_panes_self_deletion`）の担当で、
-    /// 二重に確かめる意味がない。
+    /// It is not started for a local display. That is the periodic timer's job
+    /// (`check_panes_self_deletion`), and there is no point in checking twice.
     #[test]
     fn cloud_existence_probe_is_not_started_for_local_panes() {
         let mut state = create_test_state();
@@ -3362,7 +3632,7 @@ mod tests {
             .active_tab_mut()
             .navigator
             .set_current_fs_for_test(fs);
-        // 表示中パスは `create_test_state` の初期値 `C:\`（ローカル）。
+        // The displayed path is the initial value of `create_test_state`, `C:\` (local).
 
         assert!(!DirWatcherController::begin_existence_probe(
             &mut state,
@@ -3371,13 +3641,14 @@ mod tests {
         ));
         assert!(
             !existence_probe_in_flight(&state, 0),
-            "ローカルは Win32 の軽い判定に任せる（FS へは問い合わせない）"
+            "local is left to Win32's light decision (the FS is not queried)"
         );
         drop(held);
     }
 
-    /// サービスのルートやセクション見出しは確かめない。中身は config とデバイス列挙から決まり、
-    /// ファイル操作では消えないので、毎回の再列挙ごとに 1 往復増やす意味がない。
+    /// A service root or a section heading is not verified. Its content is determined by the
+    /// config and device enumeration and does not disappear through file operations, so there is
+    /// no point in adding one round trip on every re-listing.
     #[test]
     fn cloud_existence_probe_is_not_started_for_roots() {
         let mut state = create_test_state();
@@ -3394,18 +3665,20 @@ mod tests {
         drop(held);
     }
 
-    /// シェル名前空間（ごみ箱等）と、それを基底にした検索結果は確かめない（#2164）。
+    /// The shell namespace (the Recycle Bin etc.) and a search result based on it are not verified
+    /// (#2164).
     ///
-    /// `ShellFileSystem` の存在確認は `SHCreateItemFromParsingName`＝COM を初期化したスレッドで
-    /// しか成功しない呼び出しで、確認ワーカーは初期化していない。しかも `try_exists` を上書き
-    /// しておらず既定の `Ok(exists())` が失敗を `false` に畳むので、通すと**健在のごみ箱を
-    /// 「確かに無い」と読んで**しまう。`search://` の `try_exists` は基底へ委譲するので、
-    /// ごみ箱基点の検索（#1586）も同じ理由で入口から外す——ガードを `is_shell()` に戻す変異は
-    /// 2 つ目の場所で落ちる。
+    /// The existence check of `ShellFileSystem` is `SHCreateItemFromParsingName`, a call that
+    /// succeeds only on a thread that has initialized COM, and the check worker has not. Moreover,
+    /// it does not override `try_exists`, and the default `Ok(exists())` collapses a failure into
+    /// `false`, so letting it through would **read an alive Recycle Bin as "definitely absent"**.
+    /// `try_exists` of `search://` delegates to the base, so a search based on the Recycle Bin
+    /// (#1586) is also kept out at the entrance for the same reason — a mutation that returns the
+    /// guard to `is_shell()` fails at the second place.
     #[test]
     fn cloud_existence_probe_is_not_started_for_shell_namespaces() {
         use crate::domain::virtual_path::SearchQuery;
-        // ごみ箱の parsing name。
+        // The parsing name of the Recycle Bin.
         let recycle_bin =
             VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".to_string());
         let search_over_bin = VirtualPath::Search {
@@ -3435,10 +3708,12 @@ mod tests {
         }
     }
 
-    /// 確認結果が届いたら、クラウドのペインが**実際に**祖先へ移ること（Issue #1310 の完了条件）。
+    /// When the check result arrives, the cloud pane **actually** moves to the ancestor (the
+    /// completion condition of Issue #1310).
     ///
-    /// 判定と祖先探索が正しくても、結果を受けて遷移が投入されなければ実機では何も起きない
-    /// （#708 の教訓: 実装のテストと配線のテストは別物）。
+    /// Even if the decision and the ancestor search are correct, nothing happens on a real machine
+    /// unless a navigation is submitted on receiving the result (the lesson of #708: a test of the
+    /// implementation and a test of the wiring are different things).
     #[test]
     fn cloud_existence_probe_result_moves_the_pane_to_the_ancestor() {
         let mut state = create_test_state();
@@ -3456,12 +3731,13 @@ mod tests {
 
         assert!(
             in_flight_listing(&state),
-            "確かに消えていたら最寄りの祖先への列挙を投入する"
+            "if it is definitely gone, the listing of the nearest ancestor is submitted"
         );
     }
 
-    /// 確認中にそのペインが別のクラウド階層へ移っていれば結果は捨てる。同定は canonical URL で
-    /// 行うので、末尾 ID しか返さない `to_path_buf()` で比べて取りこぼすことがない（#1164）。
+    /// If the pane moved to a different cloud hierarchy during the check, the result is discarded.
+    /// Identification is done by the canonical URL, so there is no miss from comparing with
+    /// `to_path_buf()`, which returns only the trailing ID (#1164).
     #[test]
     fn cloud_existence_probe_result_is_dropped_when_pane_moved_away() {
         let mut state = create_test_state();
@@ -3469,7 +3745,8 @@ mod tests {
         let (fs, _rx, _gate) = probing_fs(&[]);
         show_gdrive_folder(&mut state, FOLDER3, fs);
 
-        // 確認したのは別階層の `id9`。今見ているのは `Folder3`。
+        // What was checked is `id9` in a different hierarchy. What it is looking at now is
+        // `Folder3`.
         let elsewhere = gd_path(&[
             ("root", "Google Drive"),
             ("id9", "Other"),
@@ -3485,19 +3762,21 @@ mod tests {
 
         assert!(
             !in_flight_listing(&state),
-            "確認中に移動していれば結果は捨てるべき（末尾 ID だけを見ると取り違える）"
+            "if it moved during the check, the result should be discarded (looking only at the trailing ID would mix them up)"
         );
     }
 
-    /// **進行中の確認に阻まれて起こせなかった要求を落とさない**（レビュー P2）。
+    /// **A request that could not be triggered because an in-progress check blocked it is not
+    /// dropped** (review P2).
     ///
-    /// 引換券は `pane_index` だけをキーにしているので、タブ A の確認中に同じペインでタブ B へ
-    /// 切り替わると、B の `Replace` 列挙が完了しても確認が起動されない。そのあと A の結果は
-    /// パス不一致で捨てられ、非ローカルには周期タイマーも無いため **B は二度と確かめられない**
-    /// ——Google Drive なら削除済みフォルダーが空のまま居座る。
+    /// The claim ticket is keyed only by `pane_index`, so if the same pane switches to tab B while
+    /// tab A is being checked, the check is not started even when B's `Replace` listing completes.
+    /// After that, A's result is discarded because the paths do not match, and a non-local
+    /// location has no periodic timer either, so **B can never be verified** — on Google Drive, a
+    /// deleted folder would stay in place, empty.
     ///
-    /// 引換券が空く瞬間（結果の受け取り）に拾い直すこと、そのとき確かめるのが**移動先**の場所で
-    /// あることを見る。
+    /// It checks that the request is picked up again at the moment the claim ticket frees up
+    /// (receiving the result), and that what is verified then is the **destination** location.
     #[test]
     fn a_probe_request_refused_while_another_is_in_flight_is_re_armed() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -3507,7 +3786,8 @@ mod tests {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
-        // 移動先（タブ B 相当）の場所。`id9` が消えている＝確かめれば祖先へ移るべき場所。
+        // The destination (equivalent to tab B). `id9` is gone = a place that should move to an
+        // ancestor once verified.
         let elsewhere = gd_path(&[
             ("root", "Google Drive"),
             ("id1", "Folder1"),
@@ -3516,24 +3796,27 @@ mod tests {
         let (fs, rx, _gate) = probing_fs(&["id9"]);
         show_gdrive_folder(&mut state, FOLDER3, fs);
 
-        // タブ A の確認が進行中（ワーカーは起こさず引換券だけ握る＝競合なしに再現できる）。
+        // Tab A's check is in progress (no worker is started and only the claim ticket is held =
+        // it can be reproduced without a race).
         let ticket = hold_existence_ticket(&state, 0);
 
-        // ペインが B の場所へ移り、その `Replace` 完了が確認を起こそうとして弾かれる。
+        // The pane moves to B's location, and the completion of its `Replace` tries to trigger a
+        // check and is rejected.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
             .set_current_path_for_test(elsewhere.clone());
         assert!(
             !DirWatcherController::begin_existence_probe(&mut state, window, 0),
-            "前提: 進行中の確認に阻まれて起こせない"
+            "precondition: it cannot be started because an in-progress check blocks it"
         );
         assert!(
             existence_probe_pending(&state, 0),
-            "起こせなかった要求を覚えておくこと（ここで落とすと二度と確かめられない）"
+            "the request that could not be started must be remembered (if dropped here it can never be verified)"
         );
 
-        // A の確認が終わり（引換券が空き）、その結果が届く。今の場所とは一致しないので捨てられる。
+        // A's check finishes (the claim ticket frees up) and its result arrives. It does not match
+        // the current location, so it is discarded.
         drop(ticket);
         DirWatcherController::handle_existence_probed(
             &mut state,
@@ -3546,16 +3829,17 @@ mod tests {
         assert_eq!(
             next_probe(&rx).path,
             PathBuf::from("id9"),
-            "捨てた要求を拾い直し、**移動先**の場所を確かめること"
+            "the discarded request must be picked up again and the **destination** location verified"
         );
         assert!(
             !existence_probe_pending(&state, 0),
-            "拾い直した印は使い切る（溜め込まない）"
+            "the mark that was picked up again is used up (not accumulated)"
         );
     }
 
-    /// 逆向き: 今の場所を確かめた結果が届いたら、覚えていた要求は**用済みとして捨てる**。
-    /// 残すと、確認済みの場所へ無駄な往復をもう 1 回投げることになる。
+    /// The opposite direction: when the result of checking the current location arrives, the
+    /// remembered request is **discarded as no longer needed**. If it were kept, one more
+    /// pointless round trip would be sent to an already verified location.
     #[test]
     fn a_pending_request_is_dropped_once_the_current_place_was_probed() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -3565,8 +3849,9 @@ mod tests {
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         let window = HWND(std::ptr::null_mut());
-        // ゲートを握っておく。拾い直しが起きた場合はワーカーが引換券を握ったまま止まるので、
-        // 「起きていない」を引換券で競合なしに見分けられる（チャネルの空振りでは見られない）。
+        // Hold the gate. If a pick-up happens, the worker stops while holding the claim ticket, so
+        // "it did not happen" can be told by the claim ticket without a race (it cannot be seen
+        // from the channel missing).
         let (fs, _rx, gate) = probing_fs(&[]);
         let held = gate.lock().unwrap();
         show_gdrive_folder(&mut state, FOLDER3, fs);
@@ -3575,28 +3860,33 @@ mod tests {
         assert!(!DirWatcherController::begin_existence_probe(
             &mut state, window, 0
         ));
-        assert!(existence_probe_pending(&state, 0), "前提: 印が立っている");
+        assert!(
+            existence_probe_pending(&state, 0),
+            "precondition: the mark is set"
+        );
 
-        // 移動していない（確認したのは今いる `Folder3`）。健在だったので fallback は None。
+        // It has not moved (what was checked is the current `Folder3`). It was alive, so the
+        // fallback is None.
         drop(ticket);
         DirWatcherController::handle_existence_probed(&mut state, window, 0, gd_folder3(), None);
 
         assert!(
             !existence_probe_pending(&state, 0),
-            "今の場所を確かめた結果が来たら印は落とす"
+            "when the result of checking the current location arrives, the mark is cleared"
         );
         assert!(
             !existence_probe_in_flight(&state, 0),
-            "拾い直しの確認を起こさない（印を落とすだけ）"
+            "no pick-up check is triggered (only the mark is cleared)"
         );
         drop(held);
     }
 
-    // ---- 検索結果一覧（`search://`）の追従 (#2250 M3) ---------------------------------
+    // ---- Following the search result listing (`search://`) (#2250 M3) --------------
 
-    /// ペイン 0 のカレントを検索結果一覧にする。`base_fs` を基底にした `SearchFileSystem` を
-    /// 組み、`omnibar_text` の `in:` トークンを [`local_search_roots`] で解決して起点へ反映する
-    /// （#1400 と同じ組み立て）。返り値は据えた `listing`（`VirtualPath::Search`）。
+    /// Make pane 0's current location a search result listing. Build a `SearchFileSystem` based
+    /// on `base_fs`, resolve the `in:` tokens of `omnibar_text` with [`local_search_roots`] and
+    /// reflect them in the origins (the same construction as #1400). The return value is the
+    /// installed `listing` (`VirtualPath::Search`).
     fn show_search_listing(
         state: &mut WindowState,
         base_fs: std::sync::Arc<crate::tests::mocks::MockFileSystem>,
@@ -3608,8 +3898,8 @@ mod tests {
 
         let base_vp = VirtualPath::Physical(base);
         let query = SearchQuery::parse_omnibar_text(omnibar_text);
-        let roots =
-            local_search_roots(&base_vp, &query).expect("ローカル起点は解決できるはず（前提）");
+        let roots = local_search_roots(&base_vp, &query)
+            .expect("local origins should resolve (precondition)");
         let search_fs: std::sync::Arc<dyn crate::domain::FileSystem> = std::sync::Arc::new(
             SearchFileSystem::new(base_fs, base_vp.clone(), query.clone()).with_roots(roots),
         );
@@ -3623,8 +3913,8 @@ mod tests {
         listing
     }
 
-    /// `in:` で 2 起点を持つ検索結果一覧を張ると、起点ごとに 1 回ずつ `watch_subtree` が
-    /// 要求される（#2250）。
+    /// When a search result listing with 2 origins from `in:` is watched, `watch_subtree` is
+    /// requested once per origin (#2250).
     #[test]
     fn search_listing_gets_one_subtree_watch_per_root() {
         let (mut state, fs) = watchable_state();
@@ -3649,15 +3939,16 @@ mod tests {
         expected.sort();
         assert_eq!(
             requested, expected,
-            "in: の 2 起点それぞれへ再帰監視が要求されるべき"
+            "a recursive watch should be requested for each of the 2 origins of in:"
         );
         assert!(
             state.ui.search_watchers[0].is_some(),
-            "スロットへ検索監視が据わるべき"
+            "the search watch should be installed in the slot"
         );
     }
 
-    /// 一時停止中は張らない。除外パターンに掛かる起点も同じ扱い（#2250）。
+    /// Nothing is attached while paused. An origin that matches an exclusion pattern is treated
+    /// the same way (#2250).
     #[test]
     fn search_watch_is_not_attached_while_paused_or_for_excluded_root() {
         let (mut state, fs) = watchable_state();
@@ -3670,17 +3961,18 @@ mod tests {
             r"x in:C:\root1 in:C:\root2",
         );
 
-        // 一時停止中は張らない。
+        // Nothing is attached while paused.
         state.ui.watch.toggle_paused();
         DirWatcherController::reattach_watcher(&mut state, window, 0);
         assert!(
             state.ui.search_watchers[0].is_none(),
-            "一時停止中は検索監視も張らないべき"
+            "the search watch should not be attached while paused"
         );
         assert!(fs.watch_subtree_requests().is_empty());
         state.ui.watch.toggle_paused();
 
-        // 除外パターンに掛かる起点は除いた残りだけへ張る。
+        // Attach only to what remains after excluding the origins that match an exclusion
+        // pattern.
         let config = crate::domain::config::AppConfig {
             watch: Some(crate::domain::config::WatchConfig {
                 excludes: Some(vec![r"C:\root1".to_string()]),
@@ -3698,15 +3990,15 @@ mod tests {
             .collect();
         assert!(
             requested.iter().all(|p| p != &PathBuf::from(r"C:\root1")),
-            "除外された起点は監視要求に現れないべき: {requested:?}"
+            "an excluded origin should not appear in the watch requests: {requested:?}"
         );
         assert!(
             requested.iter().any(|p| p == &PathBuf::from(r"C:\root2")),
-            "除外されていない起点は監視されるべき: {requested:?}"
+            "an origin that is not excluded should be watched: {requested:?}"
         );
     }
 
-    /// 検索結果から離れる（別の場所へ移る）と監視は落ちる（#2250）。
+    /// Leaving the search result (moving to another location) drops the watch (#2250).
     #[test]
     fn search_watch_is_dropped_when_leaving_the_search() {
         let (mut state, fs) = watchable_state();
@@ -3721,10 +4013,10 @@ mod tests {
         DirWatcherController::reattach_watcher(&mut state, window, 0);
         assert!(
             state.ui.search_watchers[0].is_some(),
-            "前提: 検索監視が張られている"
+            "precondition: the search watch is attached"
         );
 
-        // 通常のローカルフォルダーへ戻る。
+        // Go back to an ordinary local folder.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -3733,14 +4025,15 @@ mod tests {
 
         assert!(
             state.ui.search_watchers[0].is_none(),
-            "検索結果を離れたら検索監視は落ちるべき"
+            "the search watch should be dropped after leaving the search result"
         );
     }
 
-    /// ペイン 0 へ実 `ItemListView`（ホスト窓つき）を据え、`items` を初期モデルとして載せる。
-    /// `MockListView` は `apply_diff` / `paths_under` が既定 no-op で反映を観測できないため、
-    /// 実際にモデルへ反映されるかを見るテストではこちらを使う。返り値のホスト窓は
-    /// テスト終端で `DestroyWindow` すること。
+    /// Install a real `ItemListView` (with a host window) in pane 0 and load `items` as the
+    /// initial model. `MockListView` has default no-op `apply_diff` / `paths_under` and the
+    /// effect cannot be observed, so this is used in tests that check whether it is actually
+    /// reflected in the model. The returned host window must be `DestroyWindow`ed at the end of
+    /// the test.
     fn attach_real_list_view(state: &mut WindowState, items: Vec<crate::domain::FileItem>) -> HWND {
         use crate::presentation::itemviews::item_list_view::ItemListView;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -3764,9 +4057,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
-        let view =
-            ItemListView::new(host, 1, &state.ui.theme_state.theme).expect("一覧ビューを作れない");
+        .expect("cannot create the verification window");
+        let view = ItemListView::new(host, 1, &state.ui.theme_state.theme)
+            .expect("cannot create the list view");
         view.set_model(Box::new(
             crate::application::item_model::FileItemModel::with_location(items, true),
         ));
@@ -3774,7 +4067,8 @@ mod tests {
         host
     }
 
-    /// ペイン 0 へ `changes` を再照合結果として届ける [`SearchRematchResult`] を組む。
+    /// Build a [`SearchRematchResult`] that delivers `changes` to pane 0 as the re-matching
+    /// result.
     fn search_rematch_result(
         state: &WindowState,
         listing: VirtualPath,
@@ -3792,14 +4086,14 @@ mod tests {
             needs_refresh: false,
             visibility,
             ticket: fs_event_stat::begin_stat(&state.ui.fs_event_stat, StatKey::List(0))
-                .expect("stat が進行中でない状態なら取れる"),
+                .expect("can be taken when no stat is in progress"),
         }
     }
 
-    /// 間に列挙が挟まった（`sort_generation` 不一致）バッチは捨てる（#2250）。
+    /// A batch in which a listing intervened (`sort_generation` mismatch) is discarded (#2250).
     ///
-    /// 空モデルへ `Upsert` を当てるので、適用されれば件数が 1 へ増える——「常に適用する」
-    /// mutant はこの増加で赤くなる。
+    /// An `Upsert` is applied to an empty model, so if applied the count rises to 1 — an "always
+    /// apply" mutant turns red on this increase.
     #[test]
     fn rematched_batch_is_dropped_when_listing_intervened() {
         use crate::domain::live_search::LiveSearchChange;
@@ -3820,7 +4114,7 @@ mod tests {
 
         let mut result =
             search_rematch_result(&state, listing, vec![LiveSearchChange::Upsert(item)]);
-        // 間に列挙が挟まった体で世代をずらす。
+        // Shift the generation as if a listing intervened.
         result.sort_generation = result.sort_generation.wrapping_add(1);
 
         DirWatcherController::handle_search_events_rematched(&mut state, window, result);
@@ -3833,14 +4127,14 @@ mod tests {
         assert_eq!(
             lv.total_item_count(),
             0,
-            "世代が食い違うバッチは適用されないべき"
+            "a batch with a mismatched generation should not be applied"
         );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// stat 中にペインが別の場所へ移っていればバッチは捨てる（#2250）。
+    /// A batch is discarded if the pane moved to a different location during the stat (#2250).
     #[test]
     fn rematched_batch_is_dropped_when_pane_moved_away() {
         use crate::domain::live_search::LiveSearchChange;
@@ -3861,7 +4155,7 @@ mod tests {
 
         let result = search_rematch_result(&state, listing, vec![LiveSearchChange::Upsert(item)]);
 
-        // stat 中に別の場所（`C:\`）へ移った。
+        // It moved to a different location (`C:\`) during the stat.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -3877,18 +4171,20 @@ mod tests {
         assert_eq!(
             lv.total_item_count(),
             0,
-            "移動後に届いたバッチは適用されないべき"
+            "a batch that arrived after the move should not be applied"
         );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// `Remove { subtree: false }` と `Upsert` を、同名の 2 行があるモデルに当てると、
-    /// **path で指した方だけ**が変わる（#2250）。名前キーだと落ちるテスト。
+    /// Applying `Remove { subtree: false }` and `Upsert` to a model that has 2 rows with the same
+    /// name changes **only the one pointed at by path** (#2250). A test that fails with a name
+    /// key.
     ///
-    /// 実際に一覧モデルへ反映されることまで見るため、`MockListView`（`apply_diff` は既定 no-op）
-    /// ではなく実 `ItemListView`（ホスト窓つき）を据える。
+    /// To check that it is actually reflected in the list model, a real `ItemListView` (with a
+    /// host window) is installed instead of `MockListView` (whose `apply_diff` is a default
+    /// no-op).
     #[test]
     fn rematched_changes_upsert_and_remove_by_path() {
         use crate::domain::FileItem;
@@ -3906,7 +4202,7 @@ mod tests {
         );
         DirWatcherController::reattach_watcher(&mut state, window, 0);
 
-        // 同名 "a.txt" が別フォルダーに 2 行。
+        // Two rows with the same name "a.txt" in different folders.
         let path1 = PathBuf::from(r"C:\root1\dir1\a.txt");
         let path2 = PathBuf::from(r"C:\root1\dir2\a.txt");
         let item1 = FileItem::new(
@@ -3927,7 +4223,7 @@ mod tests {
         );
         let host = attach_real_list_view(&mut state, vec![item1, item2]);
 
-        // path1 を消し、path2 を更新する。
+        // Remove path1 and update path2.
         let updated2 = FileItem::new(
             "a.txt".to_string(),
             path2.clone(),
@@ -3955,13 +4251,15 @@ mod tests {
         assert_eq!(
             lv.total_item_count(),
             1,
-            "path1 の行は除かれ、path2 の行だけが残るべき"
+            "the row of path1 should be removed and only the row of path2 should remain"
         );
-        let remaining = lv.item_at(0).expect("残った 1 行が読めるはず");
-        assert_eq!(remaining.path, path2, "残る行は path2 であるべき");
+        let remaining = lv
+            .item_at(0)
+            .expect("the one remaining row should be readable");
+        assert_eq!(remaining.path, path2, "the remaining row should be path2");
         assert_eq!(
             remaining.size, 999,
-            "path2 の行は Upsert の内容で更新されるべき"
+            "the row of path2 should be updated with the content of the Upsert"
         );
 
         unsafe {
@@ -3969,9 +4267,10 @@ mod tests {
         }
     }
 
-    /// 起点ごとの監視に溜まったイベントを、`FsChanged` の受け口（`apply_fs_events`）が
-    /// 検索側へ振り分けてドレインする（#2250）。振り分けが無いと、検索ペインでは通常の
-    /// フォルダー監視が `None` なのでドレインされずに溜まり続ける。
+    /// The events accumulated in the per-origin watches are dispatched to the search side and
+    /// drained by the receiver of `FsChanged` (`apply_fs_events`) (#2250). Without the dispatch,
+    /// the ordinary folder watch is `None` in a search pane, so they would not be drained and
+    /// would keep accumulating.
     #[test]
     fn fs_changed_on_a_search_pane_drains_the_root_events() {
         let (mut state, fs) = watchable_state();
@@ -3990,12 +4289,12 @@ mod tests {
 
         assert!(
             events.lock().unwrap().is_empty(),
-            "検索ペインのイベントは FsChanged の受け口でドレインされるべき"
+            "the events of a search pane should be drained by the receiver of FsChanged"
         );
     }
 
-    /// 起点の監視が情報を落とした（Overflow）バッチ、および差分で当てるには大きすぎるバッチは
-    /// 全体の再列挙へ倒す（#2250）。
+    /// A batch in which an origin's watch lost information (Overflow), and a batch too large to
+    /// apply as a diff, fall to a full re-listing (#2250).
     #[test]
     fn search_overflow_and_oversized_batches_fall_back_to_a_full_relisting() {
         for events in [
@@ -4020,12 +4319,12 @@ mod tests {
 
             assert!(
                 in_flight_listing(&state),
-                "{len} 件のバッチ（Overflow を含む／上限超え）はフル再列挙へ倒すべき"
+                "a batch of {len} items (containing Overflow / over the limit) should fall to a full re-listing"
             );
         }
     }
 
-    /// 再照合が失敗した（`needs_refresh`）結果は全体の再列挙へ倒す（#2250）。
+    /// A result whose re-matching failed (`needs_refresh`) falls to a full re-listing (#2250).
     #[test]
     fn a_rematch_that_needs_refresh_relists_the_search() {
         let (mut state, fs) = watchable_state();
@@ -4041,13 +4340,16 @@ mod tests {
 
         assert!(
             in_flight_listing(&state),
-            "needs_refresh はフル再列挙へ倒すべき"
+            "needs_refresh should fall to a full re-listing"
         );
-        assert!(!stat_in_flight(&state), "適用を終えたら印は下りるべき");
+        assert!(
+            !stat_in_flight(&state),
+            "the mark should be cleared once applying finishes"
+        );
     }
 
-    /// `Remove { subtree: true }` はそのフォルダーの配下の行をすべて除き、区切り境界の無い
-    /// 兄弟（`d` に対する `dx`）は残す（#2250）。
+    /// `Remove { subtree: true }` removes all the rows beneath that folder, and keeps a sibling
+    /// without a separator boundary (`dx` relative to `d`) (#2250).
     #[test]
     fn a_subtree_removal_drops_descendants_and_keeps_siblings() {
         use crate::domain::FileItem;
@@ -4086,19 +4388,24 @@ mod tests {
             .list_view
             .as_ref()
             .unwrap();
-        assert_eq!(lv.total_item_count(), 1, "d の配下 2 行が除かれるべき");
+        assert_eq!(
+            lv.total_item_count(),
+            1,
+            "the 2 rows under d should be removed"
+        );
         assert_eq!(
             lv.item_at(0).unwrap().path,
             PathBuf::from(r"C:\root1\dx\x3.txt"),
-            "兄弟 dx の行は残るべき"
+            "the row of the sibling dx should remain"
         );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// 列挙で見せない項目（隠し属性）になった行は、`Upsert` でも挿入・更新せず一覧から除く
-    /// （#2250。列挙フィルタ #835 と同じ規則）。
+    /// A row that has become an item the listing does not show (hidden attribute) is neither
+    /// inserted nor updated by an `Upsert` but removed from the list (#2250. The same rule as the
+    /// listing filter #835).
     #[test]
     fn an_upsert_the_listing_would_hide_removes_the_row() {
         use crate::domain::FileItem;
@@ -4144,15 +4451,16 @@ mod tests {
         assert_eq!(
             lv.total_item_count(),
             0,
-            "隠し属性になった行は一覧から除かれるべき"
+            "a row that became hidden should be removed from the list"
         );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// 止まった監視（起点フォルダーが消えると監視は終わる, #572）は、同じ検索・同じ起点でも
-    /// 張り直す（#2250）。生死を見ないと F5 でも二度と追従しない。
+    /// A stopped watch (the watch ends when the origin folder disappears, #572) is re-attached
+    /// even for the same search and the same origin (#2250). Without checking liveness, even F5
+    /// would never follow again.
     #[test]
     fn a_dead_search_watch_is_attached_again() {
         struct DeadWatch;
@@ -4176,12 +4484,12 @@ mod tests {
         DirWatcherController::reattach_watcher(&mut state, window, 0);
         assert_eq!(fs.watch_subtree_requests().len(), 1);
 
-        // 生きている間は張り替えない。
+        // It is not re-attached while alive.
         DirWatcherController::reattach_watcher(&mut state, window, 0);
         assert_eq!(
             fs.watch_subtree_requests().len(),
             1,
-            "同じ検索・同じ起点で監視が生きていれば張り替えないべき"
+            "it should not be re-attached if the watch is alive for the same search and the same origin"
         );
 
         state.ui.search_watchers[0].as_mut().unwrap().roots[0].watcher = Box::new(DeadWatch);
@@ -4190,12 +4498,13 @@ mod tests {
         assert_eq!(
             fs.watch_subtree_requests().len(),
             2,
-            "止まった監視は張り直されるべき"
+            "a stopped watch should be re-attached"
         );
     }
 
-    /// 検索を離れると、走っている再照合へ取り消しが届く（#2250）。再照合は同じペインの差分適用の
-    /// 引換券を握っているので、取り消さないと移動先の自動更新が再照合の終わりまで止まる。
+    /// Leaving the search sends a cancellation to the running re-matching (#2250). The re-matching
+    /// holds the claim ticket of the same pane's differential application, so without canceling,
+    /// the auto-update of the destination would be stalled until the re-matching ends.
     #[test]
     fn leaving_the_search_cancels_its_rematch() {
         let (mut state, fs) = watchable_state();
@@ -4213,12 +4522,13 @@ mod tests {
 
         assert!(
             cancel.load(std::sync::atomic::Ordering::Relaxed),
-            "検索監視が外れたら再照合の取り消し印が立つべき"
+            "once the search watch is detached, the cancel mark of the re-matching should be set"
         );
     }
 
-    /// 監視しないフォルダー（`[watch] excludes`）の配下のイベントは、起点が除外されていなくても
-    /// 再照合へ回さない（#2250）。改名は外へ出た側を追うため残す。
+    /// Events beneath a folder that is not watched (`[watch] excludes`) are not routed to the
+    /// re-matching even if the origin is not excluded (#2250). A rename is kept because it follows
+    /// the side that moved outside.
     #[test]
     fn search_events_under_an_excluded_folder_are_ignored() {
         let (mut state, _fs) = watchable_state();
@@ -4253,10 +4563,11 @@ mod tests {
         ));
     }
 
-    /// 背景の再照合は、受け取った表示の規則を検索 FS の `rematch` へ渡す（#2338）。
+    /// The background re-matching hands the received display rule to the search FS's `rematch`
+    /// (#2338).
     ///
-    /// 落ちる条件: 規則を渡さずに（`None` で）再照合し、隠しフォルダーの中で起きた変更が
-    /// `Upsert` として一覧へ入る。
+    /// Fails when: it re-matches without passing the rule (with `None`), and a change that
+    /// happened inside a hidden folder enters the list as an `Upsert`.
     #[test]
     fn rematch_search_roots_hands_the_visibility_to_the_rematch() {
         use crate::application::visibility_filter::VisibilityFilter;
@@ -4303,7 +4614,7 @@ mod tests {
         assert_eq!(
             upserts(&changes),
             0,
-            "隠しフォルダーの中の変更を入れた: {changes:?}"
+            "a change inside a hidden folder was let in: {changes:?}"
         );
 
         let showing = VisibilityFilter {
@@ -4314,21 +4625,23 @@ mod tests {
         assert_eq!(
             upserts(&changes),
             1,
-            "隠しを表示する規則なら入る: {changes:?}"
+            "it is let in under a rule that shows hidden items: {changes:?}"
         );
     }
 
-    /// 再照合の規則はタブの一時上書き（検索結果の隠しファイル表示トグル）を見る（#2338）。
+    /// The re-matching rule looks at the tab's temporary override (the hidden-file display toggle
+    /// of search results) (#2338).
     ///
-    /// 落ちる条件: 上書きを見ない `resolve_visibility` で引き、トグルで隠しを出している
-    /// 検索一覧でも再照合だけが隠しフォルダーの配下を落とす。
+    /// Fails when: it is resolved with `resolve_visibility`, which does not look at the override,
+    /// and even in a search listing that shows hidden items through the toggle, only the
+    /// re-matching drops what is beneath hidden folders.
     #[test]
     fn search_rematch_visibility_follows_the_tab_override() {
         let (mut state, fs) = watchable_state();
         let listing = show_search_listing(&mut state, fs, PathBuf::from(r"C:\base"), "x");
         assert!(
             !DirWatcherController::search_rematch_visibility(&state, 0, &listing).show_hidden,
-            "前提: 上書きが無ければ既定（隠しを出さない）"
+            "precondition: with no override, the default (hidden items are not shown)"
         );
 
         state.ui.pane_manager.panes[0]
@@ -4336,7 +4649,7 @@ mod tests {
             .show_hidden_override = Some((listing.to_canonical_url(), true));
         assert!(
             DirWatcherController::search_rematch_visibility(&state, 0, &listing).show_hidden,
-            "タブの一時上書きを見ていない"
+            "it is not looking at the tab's temporary override"
         );
     }
 }

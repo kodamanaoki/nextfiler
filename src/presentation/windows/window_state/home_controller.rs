@@ -1,22 +1,24 @@
-//! ホーム画面（`home://`, #681）の表示切り替えと中身の読み込み。
+//! Switching the display to the Home screen (`home://`, #681) and loading its content.
 //!
-//! # UI スレッドで集めないこと
+//! # Do not gather on the UI thread
 //!
-//! ホームの中身はドライブ列挙・ピンの表示名解決・Recent の `.lnk` 解決・アイコン解決・
-//! ディスク容量とすべて**ファイルシステムとシェルへ触る**もので、切断済みマップドライブや
-//! 応答しないネットワーク共有では秒単位でブロックする（`Path::exists()` が SMB で最大 47 秒
-//! 待った実測がある #1198、`GetDiskFreeSpaceExW` はコールドの NAS で 5.8 秒 #881）。
-//! そこで収集は丸ごと背景スレッドで行い、結果を [`AppMessage::HomeContentLoaded`] で
-//! UI スレッドへ戻す。UI スレッドは受け取った内容をビューへ渡すだけ。
+//! Everything the Home screen shows — drive enumeration, pin display-name resolution, Recent
+//! `.lnk` resolution, icon resolution and disk space — **touches the file system and the shell**,
+//! and blocks for seconds on a disconnected network drive or an unresponsive network share
+//! (`Path::exists()` was measured waiting up to 47 seconds on SMB, #1198; `GetDiskFreeSpaceExW`
+//! takes 5.8 seconds on a cold NAS, #881). So the whole collection runs on a background thread
+//! and the result is sent back to the UI thread with [`AppMessage::HomeContentLoaded`]. The UI
+//! thread only hands the received content to the view.
 //!
-//! 読み込み中はビューが前回の内容（初回は空のプレースホルダー）を出したままにする。空へ
-//! 潰してから入れ直すと、ホームを開くたびに一瞬ちらつく。
+//! While loading, the view keeps showing the previous content (an empty placeholder the first
+//! time). Collapsing it to empty and refilling it makes the screen flicker for a moment every
+//! time Home is opened.
 //!
-//! # 同時 1 本
+//! # One load at a time
 //!
-//! ホームへの遷移・タブ切り替え・再表示は連続して起きうるので、ペインごとに**進行中の読み
-//! 込みは 1 本**に絞る（[`HomeLoadState`]）。絞らないと遅い環境でワーカーが積み上がる
-//! （ステータスバーのディスク容量 #1192 と同じ作法）。
+//! Navigating to Home, switching tabs and re-showing can happen in quick succession, so each
+//! pane is limited to **one load in flight** ([`HomeLoadState`]). Without the limit, workers pile
+//! up on a slow machine (the same practice as the status bar's disk space, #1192).
 
 use super::WindowState;
 use super::roles_controller::resolves_as_virtual;
@@ -31,27 +33,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::HWND;
 
-/// 「最近のファイル」に出すカードの上限。Recent フォルダーには数百件たまるので、表示しない
-/// ぶんまで `.lnk` を解決しないための足切り。2 行ぶん（幅の広い画面で 4 枚 × 2 行）が目安。
+/// Upper limit of cards shown under "Recent Files". The Recent folder accumulates hundreds of
+/// entries, so this cut-off avoids resolving `.lnk` files for entries that are not displayed.
+/// Two rows' worth (4 cards × 2 rows on a wide screen) is the target.
 const MAX_RECENT_CARDS: usize = 8;
 
-/// ペインごとの読み込み状態。進行中の 1 本を印で表す。
+/// Per-pane load state. The single load in flight is represented by a mark.
 #[derive(Default)]
 pub struct HomeLoadState {
-    /// 読み込み中なら `true`。ワーカーの完了通知（成功・失敗どちらでも）で落ちる。
+    /// `true` while loading. Cleared by the worker's completion notification (on success or
+    /// failure alike).
     in_flight: Arc<AtomicBool>,
-    /// 収集中に届いた更新要求。完了後に**もう一度だけ**読み直す。
+    /// A refresh request that arrived during collection. Reload **exactly once more** after it
+    /// completes.
     ///
-    /// ドライブのホットプラグ（#661）やピンの増減は収集中にも起こる。要求を捨てると、
-    /// ちょうど読み込み中だった一回だけ更新が落ちて、離脱して戻るまで古いカードが残る。
-    /// 何回要求が来ても再ロードは 1 回で足りる（毎回その時点の全体を集め直すため）。
+    /// Drive hot-plug (#661) and pin additions/removals can also happen during collection. If
+    /// the request were dropped, the update would be lost just for the one load that happened to
+    /// be in progress, and stale cards would remain until the user leaves and comes back.
+    /// However many requests arrive, one reload is enough (each load re-gathers the whole
+    /// content as of that moment).
     pending: bool,
 }
 
 impl HomeLoadState {
-    /// 収集を始めてよいか。始められるなら印を立てて `true`。
+    /// Whether collection may start. If it may, set the mark and return `true`.
     ///
-    /// **既に走っていれば要求を覚えて `false`**（[`Self::take_resume`] が完了後に返す）。
+    /// **If one is already running, remember the request and return `false`**
+    /// ([`Self::take_resume`] returns it after completion).
     fn begin(&mut self) -> bool {
         if self.in_flight.swap(true, Ordering::SeqCst) {
             self.pending = true;
@@ -61,15 +69,17 @@ impl HomeLoadState {
         true
     }
 
-    /// スレッドを起こせなかったときに印を下ろす。残すと二度と読み込めなくなる。
+    /// Clear the mark when the thread could not be spawned. If it stayed set, loading would never
+    /// work again.
     fn cancel(&mut self) {
         self.in_flight.store(false, Ordering::SeqCst);
     }
 
-    /// 収集が終わっていて、かつ収集中に要求が来ていたか。`true` なら読み直す（1 回だけ）。
+    /// Whether collection has finished and a request arrived during it. If `true`, reload (once
+    /// only).
     ///
-    /// **収集中（＝これが 1 通目の通知）には `true` を返さない。** 返すと、2 通目を待たずに
-    /// もう 1 本走らせてしまう。
+    /// **Do not return `true` during collection (i.e. for the first notification).** Doing so
+    /// would start another load without waiting for the second notification.
     fn take_resume(&mut self) -> bool {
         let resume = self.pending && !self.in_flight.load(Ordering::SeqCst);
         if resume {
@@ -82,21 +92,23 @@ impl HomeLoadState {
 pub struct HomeController;
 
 impl HomeController {
-    /// `path` がホーム（`home://`）か。
+    /// Whether `path` is Home (`home://`).
     pub fn is_home(path: &VirtualPath) -> bool {
         matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == HOME_ROOT_PATH)
     }
 
-    /// ホーム（`home://`）の [`VirtualPath`]。[`Self::is_home`] が `true` を返す唯一の形。
+    /// The [`VirtualPath`] of Home (`home://`). The only form for which [`Self::is_home`] returns
+    /// `true`.
     pub fn home_path() -> VirtualPath {
         VirtualPath::Physical(std::path::PathBuf::from(HOME_ROOT_PATH))
     }
 
-    /// アクティブタブの現在地に合わせて、ペインのホームビューと一覧ビューの可視を入れ替える。
+    /// Swap the visibility of the pane's Home view and list view to match the active tab's
+    /// current location.
     ///
-    /// ホームなら中身の読み込みも起こす。**ナビゲーション完了・タブ切り替え・ペイン再構築の
-    /// あとに必ず通る場所から呼ぶ**こと（片方だけだと、タブを切り替えたときに前のタブの
-    /// 表示が残る）。
+    /// If it is Home, this also triggers loading the content. **Call it from a place that is
+    /// always passed through after navigation completes, a tab switch and a pane rebuild** (if
+    /// only one of them calls it, the previous tab's display remains after switching tabs).
     pub fn sync(state: &mut WindowState, window: HWND, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -113,17 +125,18 @@ impl HomeController {
         }
     }
 
-    /// **ホームを表示中のペインに、中身の読み直しを要求する。**
+    /// **Request a content reload from the panes that are showing Home.**
     ///
-    /// ホームの中身（ドライブ構成・ピン）は、ホームの外の出来事で変わる:
+    /// The content of Home (drive configuration and pins) changes because of events outside
+    /// Home:
     ///
-    /// - ドライブのホットプラグ（`WM_DEVICECHANGE` #661）。既存経路はツリーの
-    ///   「ドライブ」セクションと DriveBar しか更新しない。
-    /// - ピンの追加／解除。既存の `refresh_pinned_listings` は `pinned://` を表示中の
-    ///   ペインしか再列挙しない。
+    /// - Drive hot-plug (`WM_DEVICECHANGE` #661). The existing route updates only the tree's
+    ///   "Drives" section and the DriveBar.
+    /// - Adding or removing a pin. The existing `refresh_pinned_listings` re-lists only the panes
+    ///   that are showing `pinned://`.
     ///
-    /// どちらもホームのカードには届かないため、両方からここを呼ぶ。ホームを表示していない
-    /// ペインには何もしない（次に開いたときに [`sync`](Self::sync) が読む）。
+    /// Neither reaches the Home cards, so both call this. Panes that are not showing Home are left
+    /// alone ([`sync`](Self::sync) loads when they next open Home).
     pub fn request_reload(state: &mut WindowState, window: HWND) {
         let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
             .filter(|&i| Self::is_home(state.ui.pane_manager.panes[i].get_current_path()))
@@ -133,28 +146,31 @@ impl HomeController {
         }
     }
 
-    /// ホームの中身を背景スレッドで集める。
+    /// Gather the Home content on a background thread.
     ///
-    /// 進行中なら**要求を覚えておくだけ**にして戻る（[`HomeLoadState::pending`]）。覚えずに
-    /// 捨てると、収集中に起きたドライブ/ピンの変化がその 1 回だけ反映されない。
+    /// If one is in progress, **only remember the request** and return
+    /// ([`HomeLoadState::pending`]). If it were dropped without being remembered, a drive/pin
+    /// change that happened during collection would not be reflected for that one load.
     fn load(state: &mut WindowState, window: HWND, pane_index: usize) {
         let entry = state.ui.home_load.entry(pane_index).or_default();
         if !entry.begin() {
-            return; // 既に 1 本走っている。完了後に読み直す。
+            return; // One is already running. Reload after it completes.
         }
         let in_flight = entry.in_flight.clone();
 
         let local_fs = state.services.file_system.clone();
         let pinned = state.services.cloud_fs.pinned_folder_manager();
-        // カードのアイコンも取得チューニング（#1374）を通す。ここは背景スレッドだが、
-        // 判定と学習（タイムアウト由来の簡易化）を UI スレッド側と共有するために複製を渡す。
+        // The card icons also go through the fetch tuning (#1374). This is a background thread,
+        // but a clone is passed so that the decision and the learning (simplification caused by
+        // a timeout) are shared with the UI thread side.
         let icon_tuning = state.ui.icons.clone();
         let hwnd_raw = window.0 as isize;
 
         let spawned = std::thread::Builder::new()
             .name("nf-home-load".to_string())
             .spawn(move || {
-                // `.lnk` の解決（`IShellLinkW`）とシェル表示名の取得に COM が要る。
+                // Resolving `.lnk` files (`IShellLinkW`) and fetching shell display names need
+                // COM.
                 let _com = crate::infrastructure::com_scope::ComScope::new();
                 let post = |content: HomeContent| {
                     if hwnd_raw != 0 {
@@ -168,18 +184,22 @@ impl HomeController {
                     }
                 };
 
-                // 1 通目: 容量抜きのカード。**容量を待たない。**
-                // `GetDiskFreeSpaceExW` はコールドの NAS で実測 5.8 秒（#881）かかり、
-                // 揃うまで出さないとその間ホームが「読み込み中…」のままになる（実機で 9 秒
-                // 待っても出ないことがあった）。カードは先に出し、バーだけ遅れて載せる。
+                // First message: the cards without capacity. **Do not wait for the capacity.**
+                // `GetDiskFreeSpaceExW` was measured taking 5.8 seconds on a cold NAS (#881),
+                // and if nothing were shown until everything was ready, Home would stay at
+                // "Loading…" in the meantime (on a real machine it sometimes did not appear even
+                // after 9 seconds). The cards are shown first and only the bars are added later.
                 let sources = collect_sources(&local_fs, &pinned, &icon_tuning);
                 post(sources.to_content(&HashMap::new()));
 
-                // 2 通目: 容量入り。並びは変わらないので、ビューはスクロール位置を保つ。
+                // Second message: with the capacity. The order does not change, so the view
+                // keeps its scroll position.
                 //
-                // **容量が 1 件も取れなくても必ず送る。** UI スレッドは 2 通目の受信で
-                // 「収集が終わった」と判断し、収集中に来た更新要求（`pending`）を処理する。
-                // 省くと、容量を取れない構成でその要求が置き去りになる。
+                // **Always send it, even if not a single capacity could be fetched.** The UI
+                // thread decides on receiving the second message that "collection has finished"
+                // and handles the refresh request that arrived during collection (`pending`).
+                // If it were skipped, that request would be left behind on a configuration whose
+                // capacity cannot be fetched.
                 let capacities = probe_capacities(&sources.drives);
                 in_flight.store(false, Ordering::SeqCst);
                 post(sources.to_content(&capacities));
@@ -190,12 +210,15 @@ impl HomeController {
         }
     }
 
-    /// 背景で集めた中身をビューへ載せる（[`AppMessage::HomeContentLoaded`]）。
+    /// Put the content gathered in the background into the view
+    /// ([`AppMessage::HomeContentLoaded`]).
     ///
-    /// 読み込み中にホーム以外へ移動していたら**捨てる**。今いる場所と無関係な中身を
-    /// 裏で差し替えても意味が無く、次にホームへ戻ったときに読み直される。
+    /// If the user navigated away from Home during loading, **discard it**. Swapping in content
+    /// unrelated to the current location behind the scenes is pointless, and it is reloaded the
+    /// next time the user returns to Home.
     ///
-    /// 収集が終わっている（＝これが 2 通目）ときは、収集中に届いた更新要求を処理する。
+    /// When collection has finished (i.e. this is the second message), the refresh request that
+    /// arrived during collection is handled.
     pub fn handle_loaded(
         state: &mut WindowState,
         window: HWND,
@@ -203,10 +226,11 @@ impl HomeController {
         content: HomeContent,
     ) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
-            // 収集中にペインごと消えた（2 ペイン → 1 ペイン、左ペインを閉じての昇格）。
-            // ワーカーは投入時のペイン番号を握ったままなので、この通知は宛先を失っている。
-            // 読み込み状態も一緒に片付ける（`entry().or_default()` で作り直すと、消えた
-            // ペインのゴミが残り続ける）。昇格側は `sync` が改めて読み直している。
+            // The pane itself disappeared during collection (2 panes → 1 pane, promotion after
+            // closing the left pane). The worker still holds the pane number from when it was
+            // submitted, so this notification has lost its destination. The load state is
+            // cleaned up together (re-creating it with `entry().or_default()` would leave the
+            // vanished pane's garbage behind). On the promotion side, `sync` re-reads it anyway.
             state.ui.home_load.remove(&pane_index);
             return;
         };
@@ -215,8 +239,9 @@ impl HomeController {
             hv.set_content(content);
         }
 
-        // 収集中に来た更新要求（ホットプラグ・ピン増減）を、収集が終わってから 1 度だけ拾う。
-        // 途中で移動していた（`is_home == false`）なら次にホームを開いたときに読むので捨てる。
+        // Pick up the refresh request that arrived during collection (hot-plug, pin changes)
+        // exactly once, after collection has finished. If the user navigated away in the meantime
+        // (`is_home == false`), it is discarded because it is loaded the next time Home is opened.
         let resume = state
             .ui
             .home_load
@@ -228,19 +253,21 @@ impl HomeController {
         }
     }
 
-    /// カードが活性化された（`HVN_ITEM_ACTIVATED`）。行き先を開く。
+    /// A card was activated (`HVN_ITEM_ACTIVATED`). Open its destination.
     ///
-    /// **開き方は一覧の既存経路をそのまま使う。**
+    /// **Open it through the list's existing route as is.**
     ///
-    /// - ドライブ／ピン留め（フォルダー）は `pinned://` 一覧の項目起動と同じ
-    ///   [`open_pinned_listing_item`] へ。実体ロケーション文字列（ローカルは絶対パス、
-    ///   クラウドは正規 URL）を復元して遷移し、未ログインのクラウドサービスなら
-    ///   ログイン確認を出すところまで共通になる。
-    /// - 最近のファイルは Enter／ダブルクリックと同じ
-    ///   [`FileExecuteController::open_file_item`](super::FileExecuteController::open_file_item) へ。
+    /// - Drives and pinned folders go to [`open_pinned_listing_item`], the same as activating an
+    ///   item of the `pinned://` listing. It restores the real location string (an absolute path
+    ///   for local items, the canonical URL for cloud items) and navigates, and the route is
+    ///   shared right up to showing the sign-in confirmation for a cloud service that is not
+    ///   signed in.
+    /// - Recent files go to
+    ///   [`FileExecuteController::open_file_item`](super::FileExecuteController::open_file_item),
+    ///   the same as Enter / double-click.
     ///
-    /// ここに独自の分岐を書くと、ショートカット解決やクラウドの外部オープン（#857 / #1055）の
-    /// 判断がもう 1 か所できてしまう。
+    /// Writing a separate branch here would create one more place that decides shortcut
+    /// resolution and cloud external open (#857 / #1055).
     ///
     /// [`open_pinned_listing_item`]: crate::presentation::windows::listview_notify_handler::open_pinned_listing_item
     pub fn handle_activation(state: &mut WindowState, window: HWND, pane_index: usize) {
@@ -254,7 +281,7 @@ impl HomeController {
         else {
             return;
         };
-        // 起動元のペインを操作対象にする（既存経路はアクティブペインを見るため）。
+        // Make the originating pane the target (the existing route looks at the active pane).
         state.ui.pane_manager.set_active_pane_index(pane_index);
         if card.is_file {
             super::FileExecuteController::open_file_item(
@@ -275,19 +302,20 @@ impl HomeController {
     }
 }
 
-/// 3 つの供給元から集めた素材（**背景スレッドで実行される**）。
+/// Material gathered from the three sources (**runs on a background thread**).
 ///
-/// 容量の有無だけが違う内容を 2 度組み立てるため、素材は 1 度だけ集めて持ち回る。
+/// The content that differs only in whether capacity is present is built twice, so the material
+/// is gathered once and carried around.
 struct HomeSources {
     drives: Vec<crate::domain::FileItem>,
     pinned: Vec<crate::domain::FileItem>,
     recent: Vec<crate::domain::FileItem>,
-    /// カードの通し番号順（レイアウトのフラット順と同じ）のアイコン索引。
+    /// Icon indexes in the cards' sequential order (the same as the layout's flat order).
     icons: Vec<i32>,
 }
 
 impl HomeSources {
-    /// 与えた容量表で表示内容を組み立てる。
+    /// Build the display content with the given capacity table.
     fn to_content(&self, capacities: &HashMap<String, (u64, u64)>) -> HomeContent {
         HomeContent {
             loaded: true,
@@ -297,16 +325,17 @@ impl HomeSources {
     }
 }
 
-/// カード 1 枚のアイコン解決へ渡す `(種別, 表示名)`（#1374 レビュー指摘）。
+/// The `(kind, display name)` passed to the icon resolution of one card (#1374 review finding).
 ///
-/// **「最近」のカードは実ファイル**なので、種別と名前をそのまま渡す。全カードを
-/// `FileType::Directory` と空名で解決すると、簡易アイコンへ落ちる経路
-/// （`simple` モード・タイムアウト由来の簡易化）で**ファイルがフォルダーのアイコンになり**、
-/// 拡張子指定（`simple_extensions`）もディレクトリ判定で常に外れる。通常モードでは
-/// `SHGetFileInfoW` が実体を見るため差が出ず、簡易側だけが壊れる形だった。
+/// **A "Recent" card is a real file**, so its kind and name are passed as they are. If every
+/// card were resolved as `FileType::Directory` with an empty name, then on the routes that fall
+/// to the simple icon (`simple` mode, simplification caused by a timeout) **a file would get the
+/// folder icon**, and the extension setting (`simple_extensions`) would always miss because of
+/// the directory check. In normal mode `SHGetFileInfoW` looks at the real entity, so no
+/// difference shows up and only the simple side was broken.
 ///
-/// ドライブとピン留めはフォルダーとして解決する（ドライブの簡易アイコンはドライブ絵ではなく
-/// フォルダーになるが、これは簡易アイコン全般の代償と同じ）。
+/// Drives and pinned items are resolved as folders (a drive's simple icon becomes the folder
+/// icon rather than the drive picture, which is the same cost as for simple icons in general).
 fn card_icon_input(card: &crate::application::home_model::HomeCard) -> (FileType, &str) {
     match card.kind {
         crate::application::home_model::HomeCardKind::File { .. } => {
@@ -316,7 +345,8 @@ fn card_icon_input(card: &crate::application::home_model::HomeCard) -> (FileType
     }
 }
 
-/// 3 つの供給元とアイコンを集める（**背景スレッドで実行される**）。容量は含まない。
+/// Gather the three sources and the icons (**runs on a background thread**). Capacity is not
+/// included.
 fn collect_sources(
     local_fs: &Arc<dyn crate::domain::FileSystem>,
     pinned: &Option<Arc<crate::application::pinned_folder_manager::PinnedFolderManager>>,
@@ -330,8 +360,8 @@ fn collect_sources(
     let pinned_items = build_pinned_children(pinned);
     let recent = list_recent_files(MAX_RECENT_CARDS);
 
-    // アイコンは容量に依らないので 1 度だけ解決する。順序はカードの通し番号順
-    // （＝ `build_home_model` が並べる順）でなければならない。
+    // The icons do not depend on capacity, so they are resolved only once. The order must be the
+    // cards' sequential order (i.e. the order `build_home_model` arranges them in).
     let icons = build_home_model(&drives, &HashMap::new(), &pinned_items, &recent)
         .sections
         .iter()
@@ -357,10 +387,11 @@ fn collect_sources(
     }
 }
 
-/// ドライブごとの `(空き, 総容量)` を取る（**背景スレッドで実行される**）。
+/// Fetch `(free, total capacity)` for each drive (**runs on a background thread**).
 ///
-/// 取れなかったドライブは載せない（＝バーも数値も出さない）。未準備メディア・切断済み
-/// マップドライブでのダイアログ／長い待ちは `with_fail_critical_errors` が抑える。
+/// Drives that could not be fetched are left out (i.e. neither the bar nor the numbers are
+/// shown). The dialog / long wait on media that is not ready or a disconnected network drive is
+/// suppressed by `with_fail_critical_errors`.
 fn probe_capacities(drives: &[crate::domain::FileItem]) -> HashMap<String, (u64, u64)> {
     crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
         drives
@@ -377,16 +408,18 @@ fn probe_capacities(drives: &[crate::domain::FileItem]) -> HashMap<String, (u64,
 mod tests {
     use super::*;
 
-    /// ワーカーの完了（2 通目の直前に `in_flight` が落ちる）を模す。
+    /// Simulates the worker's completion (`in_flight` is cleared just before the second
+    /// message).
     fn finish(load: &HomeLoadState) {
         load.in_flight.store(false, Ordering::SeqCst);
     }
 
-    /// 「最近」のカードはファイルとして解決する（#1374 レビュー指摘）。
+    /// "Recent" cards are resolved as files (#1374 review finding).
     ///
-    /// 全カードをフォルダー扱いにすると、簡易アイコンへ落ちる経路でだけ**ファイルが
-    /// フォルダーのアイコンになり**、拡張子指定もディレクトリ判定で常に外れる。通常モードは
-    /// `SHGetFileInfoW` が実体を見るため差が出ないので、**種別と名前をここで固定する**。
+    /// If every card were treated as a folder, then only on the routes that fall to the simple
+    /// icon **a file would get the folder icon**, and the extension setting would always miss
+    /// because of the directory check. Normal mode shows no difference because `SHGetFileInfoW`
+    /// looks at the real entity, so **the kind and the name are pinned down here**.
     #[test]
     fn recent_cards_resolve_as_files_with_their_name() {
         use crate::application::home_model::{HomeCard, HomeCardKind};
@@ -401,7 +434,7 @@ mod tests {
         };
         assert_eq!(card_icon_input(&recent), (FileType::File, "report.xlsx"));
 
-        // ドライブとピン留めはフォルダーとして解決する（名前は使わない）。
+        // Drives and pinned items are resolved as folders (the name is not used).
         let drive = HomeCard {
             title: "Windows (C:)".to_string(),
             target: PathBuf::from(r"C:\"),
@@ -416,8 +449,8 @@ mod tests {
         assert_eq!(card_icon_input(&pinned), (FileType::Directory, ""));
     }
 
-    /// クラウドのピンは実パスをシェルへ渡さない。判定は一覧と同じ
-    /// [`resolves_as_virtual`] に委ね、ここに 2 つ目の規則を作らない。
+    /// A cloud pin does not pass its real path to the shell. The decision is delegated to the same
+    /// [`resolves_as_virtual`] as the listing, so no second rule is created here.
     #[test]
     fn cloud_pins_are_resolved_as_virtual() {
         use std::path::Path;
@@ -430,40 +463,53 @@ mod tests {
         assert!(!resolves_as_virtual(Path::new(r"C:\Users\foo\Documents")));
     }
 
-    /// 収集は同時 1 本。ホームへの遷移・タブ切り替え・再表示は連続して起きるため、
-    /// 絞らないと遅い環境でワーカーが積み上がる。
+    /// Collection is one at a time. Navigating to Home, switching tabs and re-showing happen in
+    /// quick succession, so without the limit workers pile up on a slow machine.
     #[test]
     fn only_one_collection_runs_at_a_time() {
         let mut load = HomeLoadState::default();
-        assert!(load.begin(), "1 本目は開始できる");
-        assert!(!load.begin(), "進行中に 2 本目を開始している");
+        assert!(load.begin(), "the first one can start");
+        assert!(
+            !load.begin(),
+            "a second one is started while one is in progress"
+        );
 
         finish(&load);
-        assert!(load.begin(), "完了後は再び開始できる");
+        assert!(load.begin(), "can start again after completion");
     }
 
-    /// **収集中に来た更新要求は捨てず、完了後に 1 度だけ読み直す。**
+    /// **A refresh request that arrives during collection is not dropped; reload exactly once
+    /// after completion.**
     ///
-    /// ドライブのホットプラグ（#661）やピンの増減は収集中にも起こる。捨てると、ちょうど
-    /// 読み込み中だった一回だけ更新が落ちて、離脱して戻るまで古いカードが残る。
+    /// Drive hot-plug (#661) and pin additions/removals can also happen during collection. If the
+    /// request were dropped, the update would be lost just for the one load that happened to be
+    /// in progress, and stale cards would remain until the user leaves and comes back.
     #[test]
     fn a_request_during_collection_is_replayed_once() {
         let mut load = HomeLoadState::default();
         assert!(load.begin());
 
-        // 収集中の更新要求（複数回来ても再ロードは 1 回で足りる）。
+        // Refresh requests during collection (one reload is enough however many arrive).
         assert!(!load.begin());
         assert!(!load.begin());
 
-        // 1 通目の通知の時点ではまだ収集中。ここで読み直すと 2 通目を待たず 2 本目が走る。
-        assert!(!load.take_resume(), "収集中に読み直しを始めようとしている");
+        // At the time of the first notification, collection is still in progress. Reloading here
+        // would start a second load without waiting for the second message.
+        assert!(
+            !load.take_resume(),
+            "a reload is about to start during collection"
+        );
 
         finish(&load);
-        assert!(load.take_resume(), "完了後の読み直しが起きていない");
-        assert!(!load.take_resume(), "1 回の要求で 2 度読み直そうとしている");
+        assert!(
+            load.take_resume(),
+            "the reload after completion did not happen"
+        );
+        assert!(!load.take_resume(), "reloading twice for a single request");
     }
 
-    /// 更新要求が無ければ読み直さない（完了通知のたびに読み直すと止まらなくなる）。
+    /// Do not reload if there is no refresh request (reloading on every completion notification
+    /// would never stop).
     #[test]
     fn no_request_means_no_reload() {
         let mut load = HomeLoadState::default();
@@ -472,12 +518,16 @@ mod tests {
         assert!(!load.take_resume());
     }
 
-    /// スレッドを起こせなかったときは印が残らない。残るとそのペインは二度と読み込めない。
+    /// The mark does not remain when the thread could not be spawned. If it remained, that pane
+    /// could never load again.
     #[test]
     fn a_cancelled_start_releases_the_mark() {
         let mut load = HomeLoadState::default();
         assert!(load.begin());
         load.cancel();
-        assert!(load.begin(), "起こせなかった収集の印が残っている");
+        assert!(
+            load.begin(),
+            "the mark of the collection that could not start remains"
+        );
     }
 }

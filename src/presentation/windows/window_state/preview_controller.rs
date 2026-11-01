@@ -1,28 +1,34 @@
-//! プレビューペインの制御（#795 Phase B）。
+//! Control of the preview pane (#795 Phase B).
 //!
-//! 選択ファイル → 非同期プレビュー生成（[`crate::application::preview`]）→ ホスト描画
-//! （[`crate::presentation::components::preview_host::PreviewHost`]）を仲介する。選択が変わるたびに
-//! 世代を進めて旧ジョブをキャンセルし、遅延到着した結果を破棄する（サムネイルの
-//! `ViewportRolesUpdater` と同じ陳腐化戦略を単一ターゲット向けに簡約したもの）。
+//! Mediates between the selected file → asynchronous preview generation
+//! ([`crate::application::preview`]) → host rendering
+//! ([`crate::presentation::components::preview_host::PreviewHost`]). Every time the selection
+//! changes it advances the generation, cancels the old job and discards late-arriving results (a
+//! simplification, for a single target, of the same staleness strategy as the thumbnails'
+//! `ViewportRolesUpdater`).
 //!
-//! 表示面は右ドッキングペイン。幅/ON-OFF は `WindowConfig` へ永続化し（#796）、単一ファイル選択時は
-//! 内容プレビューの下に詳細情報（名前/種類/サイズ/更新日時/属性）を併記する。複数マーク・非選択は
-//! ダイジェスト/フォルダー情報を表示する。
+//! The display surface is the right docked pane. The width and ON/OFF are persisted to
+//! `WindowConfig` (#796), and when a single file is selected the detail information
+//! (name/type/size/modified time/attributes) is shown alongside, below the content preview.
+//! Multiple marks and no selection show the digest/folder information.
 //!
-//! ## 表示面は右ペインだけ（#1531）
+//! ## The display surface is only the right pane (#1531)
 //!
-//! かつては Quick Look ポップアップ（#40）という第 2 の器があり、開いている間はそちらへ描いて右ペインを
-//! 休止させていた（[`PreviewContent`] は画像の DIB ハンドルや IPreviewHandler の一時ディレクトリ
-//! guard を所有していて複製できず、2 面へ同時に配れないため）。**器が 2 つあっても内容の生成元は
-//! ここ 1 つだけで、差は器だけだった**ので、#1531 で右ペインへ一本化した。描画先の切り替え・休止の
-//! 断り・復帰処理はまとめて無くなり、生成した内容の宛先は
-//! `ui_components.preview_host` 一択になっている。
+//! There used to be a second container, the Quick Look popup (#40), and while it was open the
+//! content was drawn there and the right pane was put to rest ([`PreviewContent`] owns an image's
+//! DIB handle and the IPreviewHandler's temporary-directory guard and cannot be duplicated, so it
+//! cannot be handed to two surfaces at once). **Even with two containers the source that generates
+//! the content was only this one place, and the only difference was the container**, so #1531
+//! unified it into the right pane. The switching of the drawing target, the refusal while resting
+//! and the restore handling all went away together, and the destination of the generated content
+//! is now solely `ui_components.preview_host`.
 //!
-//! ## 器は 2 つ、ホストは 1 つ（#1443）
+//! ## Two containers, one host (#1443)
 //!
-//! 右ドックのほかにフローティングの別窓（[`floating`]）で出せる。#40 と違い**ホストは増やさず**、
-//! 同じ `preview_host` を `SetParent` で別窓へ付け替える。宛先は `preview_host` 一択のままで、
-//! 内容の生成経路（[`Self::show_file`] 以下）はどちらの器へ描いているかを知らない。
+//! Besides the right dock, it can be shown in a floating window ([`floating`]). Unlike #40, it
+//! **does not add hosts**; the same `preview_host` is re-parented to the floating window with
+//! `SetParent`. The destination remains solely `preview_host`, and the content generation route
+//! (from [`Self::show_file`] on) does not know which container it is drawing into.
 
 mod floating;
 
@@ -47,14 +53,15 @@ use crate::presentation::windows::window_state::layout_state::{
 use crate::presentation::windows::window_state::popup_host::{self, PopupRequest};
 use windows::Win32::Foundation::HWND;
 
-/// 砂時計カーソルを出し、落ちるときに元へ戻す guard（#2002）。
+/// A guard that shows the hourglass cursor and restores the original when dropped (#2002).
 ///
-/// UI スレッドを数百 ms 塞ぐ区間（全文を読み込んだ本文の `SetWindowTextW`）で使う。**塞いで
-/// いる間は `WM_SETCURSOR` が処理されない**ので、その区間だけカーソルの見た目が残る——逆に
-/// 言えば、塞がない区間でこれを使ってもマウスが動いた瞬間に消える。
+/// It is used in a stretch that blocks the UI thread for hundreds of ms (`SetWindowTextW` of a
+/// body that loaded the full text). **While it is blocked, `WM_SETCURSOR` is not processed**, so
+/// the cursor's appearance stays only for that stretch — conversely, using it in a stretch that
+/// does not block would make it disappear the moment the mouse moves.
 ///
-/// `SetCursor(None)` はカーソルを消してしまうので、取れなかったハンドルは渡さない
-/// （`menu_builder` と同じ扱い）。
+/// `SetCursor(None)` would erase the cursor, so a handle that could not be obtained is not passed
+/// (the same treatment as `menu_builder`).
 struct WaitCursor {
     previous: Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR>,
 }
@@ -62,12 +69,12 @@ struct WaitCursor {
 impl WaitCursor {
     fn show() -> Self {
         use windows::Win32::UI::WindowsAndMessaging::{IDC_WAIT, LoadCursorW, SetCursor};
-        // SAFETY: システムカーソルの読み込みと設定だけ。UI スレッドから呼ぶ。
+        // SAFETY: Only loads and sets a system cursor. Called from the UI thread.
         let previous = unsafe {
             LoadCursorW(None, IDC_WAIT)
                 .ok()
                 .map(|wait| SetCursor(Some(wait)))
-                // 直前のカーソルが無い（誰も設定していない）ときは null が返る。
+                // When there is no previous cursor (nobody has set one), null is returned.
                 .filter(|prev| !prev.is_invalid())
         };
         Self { previous }
@@ -77,9 +84,10 @@ impl WaitCursor {
 impl Drop for WaitCursor {
     fn drop(&mut self) {
         use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, SetCursor};
-        // SAFETY: `show` と同じ。
+        // SAFETY: Same as `show`.
         unsafe {
-            // 直前のカーソルが取れていなければ矢印へ戻す（砂時計のまま残さない）。
+            // If the previous cursor could not be obtained, return to the arrow (do not leave the
+            // hourglass).
             let restore = self.previous.or_else(|| LoadCursorW(None, IDC_ARROW).ok());
             if let Some(cursor) = restore {
                 SetCursor(Some(cursor));
@@ -88,19 +96,21 @@ impl Drop for WaitCursor {
     }
 }
 
-/// サイドペインを開閉するコマンド（#1507）。`F3` は [`Preview`](Self::Preview)、
-/// 詳細ペインのコマンドは [`Details`](Self::Details)。
+/// The command that opens/closes the side pane (#1507). `F3` is [`Preview`](Self::Preview), and
+/// the Details pane command is [`Details`](Self::Details).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePaneCmd {
     Preview,
     Details,
 }
 
-/// サイドペインの開閉を決める純関数（#1507）。`(開いているか, 映すタブ)` から次の
-/// `(開いているか, 映すタブ)` を返す。
+/// A pure function that decides opening/closing the side pane (#1507). From
+/// `(whether it is open, the tab shown)` it returns the next `(whether it is open, the tab
+/// shown)`.
 ///
-/// 規則は 1 本：**コマンドのタブをいま映して開いているなら閉じる**（タブは保つ——開き直したとき
-/// 同じタブで出る）。それ以外（閉じている・別のタブを映している）はコマンドのタブで開く。
+/// There is one rule: **if it is open and showing the command's tab right now, close it** (the tab
+/// is kept — it comes up on the same tab when reopened). Otherwise (closed, or showing another
+/// tab) it opens on the command's tab.
 pub fn side_pane_command(visible: bool, tab: SidePaneTab, cmd: SidePaneCmd) -> (bool, SidePaneTab) {
     let cmd_tab = match cmd {
         SidePaneCmd::Preview => SidePaneTab::Preview,
@@ -113,37 +123,39 @@ pub fn side_pane_command(visible: bool, tab: SidePaneTab, cmd: SidePaneCmd) -> (
     }
 }
 
-/// 詳細タブの対象（[`PreviewController::build_info`] の入力）。
+/// The target of the Details tab (the input of [`PreviewController::build_info`]).
 enum InfoTarget<'a> {
-    /// カーソル行の 1 件。`location` は所在の表示文字列。
+    /// The one item on the cursor row. `location` is the display string of the location.
     Item {
         item: &'a FileItem,
         location: String,
     },
-    /// マーク 2 件以上（ステータスバーと同じ要約）。
+    /// Two or more marks (the same summary as the status bar).
     Multi(SelectionSummary),
-    /// 何も選んでいない／`..`。現在のフォルダー。
+    /// Nothing selected, or `..`. The current folder.
     Folder { name: String, location: String },
 }
 
 pub struct PreviewController;
 
 impl PreviewController {
-    /// プレビューペインの表示/非表示をトグルする（`IDM_VIEW_PREVIEW`）。
+    /// Toggles showing/hiding the preview pane (`IDM_VIEW_PREVIEW`).
     ///
-    /// ON にすると（未生成なら）ホストを生成し、レイアウトし直して現在の選択で初回生成を投入する。
-    /// OFF にすると in-flight ジョブをキャンセルし、レイアウトでホストを隠す。詳細タブを映して
-    /// いるときは閉じずにプレビュータブへ切り替える（[`side_pane_command`]）。
+    /// Turning it ON creates the host (if not yet created), lays out again and submits the first
+    /// generation for the current selection. Turning it OFF cancels the in-flight job and hides
+    /// the host in the layout. While the Details tab is shown, it switches to the Preview tab
+    /// without closing ([`side_pane_command`]).
     pub fn toggle(state: &mut WindowState, window: HWND) {
         Self::apply_side_pane_cmd(state, window, SidePaneCmd::Preview);
     }
 
-    /// 詳細ペインの表示/非表示をトグルする（`IDM_VIEW_INFO_PANE`, #1507）。
+    /// Toggles showing/hiding the Details pane (`IDM_VIEW_INFO_PANE`, #1507).
     pub fn toggle_info_pane(state: &mut WindowState, window: HWND) {
         Self::apply_side_pane_cmd(state, window, SidePaneCmd::Details);
     }
 
-    /// `F3` と詳細ペインのコマンドの共通の本体。開閉と映すタブは [`side_pane_command`] が決める。
+    /// The common body of `F3` and the Details pane command. Opening/closing and the tab shown are
+    /// decided by [`side_pane_command`].
     fn apply_side_pane_cmd(state: &mut WindowState, window: HWND, cmd: SidePaneCmd) {
         let (now_on, tab) = side_pane_command(
             state.ui.layout_state.preview_visible,
@@ -157,7 +169,8 @@ impl PreviewController {
         }
     }
 
-    /// サイドペインを `tab` で開く（右ドックか別窓かは `preview_floating` が決める, #1443）。
+    /// Opens the side pane on `tab` (whether in the right dock or a floating window is decided by
+    /// `preview_floating`, #1443).
     fn show(state: &mut WindowState, window: HWND, tab: SidePaneTab) {
         state.ui.layout_state.preview_visible = true;
         Self::ensure_host(state, window);
@@ -167,27 +180,31 @@ impl PreviewController {
         Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
 
-    /// サイドペインを閉じる。別窓で出していれば別窓も閉じる（#1443）。
+    /// Closes the side pane. If it was shown in a floating window, the floating window is closed
+    /// too (#1443).
     fn hide(state: &mut WindowState, window: HWND) {
         state.ui.layout_state.preview_visible = false;
-        // スライドショー（#2015）は**閉じたその場で**止める。次の tick に任せると、間隔が
-        // 長いときに閉じて開き直しただけで元のタイマーが生きたまま勝手に再開する（右クリックの
-        // チェックも走行中のまま）。閉じたのは利用者自身なので無言。
+        // Stop the slideshow (#2015) **on the spot when closing**. Leaving it to the next tick
+        // would, when the interval is long, let the original timer silently resume on its own just
+        // by closing and reopening (the right-click check also stays as running). The user closed
+        // it themselves, so it is silent.
         super::SlideshowController::stop(state, super::StopReason::Silent);
         Self::cancel_in_flight(state);
-        // 詳細タブのメタデータ読み取りも同様（#1507）。
+        // The Details tab's metadata read likewise (#1507).
         Self::cancel_info(state);
-        // 生成中に閉じるとジョブは捨てられ、ホストには「読み込み中」が残ったままになる。
-        // 閉じているあいだ「何を出しているか」は主張できないので同一性も落とす（#1569）。
-        // 残すと、開き直したときに同じ対象として弾かれて投入し直されず、選択が動くまで
-        // 「読み込み中」のまま固まる。
+        // Closing during generation discards the job and leaves "Loading…" in the host. While it is
+        // closed we cannot claim "what is being shown", so the identity is dropped too (#1569). If
+        // it were left, then on reopening it would be rejected as the same target and not
+        // resubmitted, and would stay stuck on "Loading…" until the selection moves.
         state.ui.layout_state.preview_shown = None;
-        // 詳細タブの同一性も落とす（開き直したとき、同じ対象として弾かれないように）。
+        // The Details tab's identity is dropped too (so that it is not rejected as the same target
+        // on reopening).
         state.ui.layout_state.info_shown = None;
-        // 派生キャッシュを手放す（検索の照合表 #2002 と、回転した画像の DIB #1488）。
-        // **閉じるのは `set_content` を通らない**ので、ここで落とさないと `Esc` を押さずに
-        // `F3` で閉じた場合に残り続ける（8MiB の本文なら表が 64MB、回転した画像は元画像と
-        // 同じ大きさ）。次に開いて内容が入るまで解放されない。
+        // Release the derived caches (the search's matching table #2002 and a rotated image's DIB
+        // #1488). **Closing does not go through `set_content`**, so unless they are dropped here
+        // they remain when it is closed with `F3` without pressing `Esc` (for an 8MiB body the
+        // table is 64MB, and a rotated image is the same size as the original image). They are not
+        // released until it is opened next and content goes in.
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.release_derived_caches();
         }
@@ -195,8 +212,8 @@ impl PreviewController {
         Self::relayout(state, window);
     }
 
-    /// タブ帯のクリック（`AppMessage::InfoPaneAction`, #1507）。開いているときだけ、違うタブへ
-    /// 切り替えて現在の選択で出し直す。
+    /// A click on the tab strip (`AppMessage::InfoPaneAction`, #1507). Only while it is open, it
+    /// switches to the different tab and re-shows for the current selection.
     pub fn select_tab(state: &mut WindowState, window: HWND, tab: SidePaneTab) {
         if !Self::is_active(state) || state.ui.layout_state.side_pane_tab == tab {
             return;
@@ -206,8 +223,8 @@ impl PreviewController {
         Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
 
-    /// 開いているサイドペインのタブを入れ替える（`IDM_VIEW_SWITCH_SIDE_PANE_TAB`, #2611）。
-    /// 開閉はしない——閉じていれば [`select_tab`](Self::select_tab) が何もしない。
+    /// Swaps the tab of the open side pane (`IDM_VIEW_SWITCH_SIDE_PANE_TAB`, #2611). It does not
+    /// open or close — if it is closed, [`select_tab`](Self::select_tab) does nothing.
     pub fn switch_tab(state: &mut WindowState, window: HWND) {
         let other = match state.ui.layout_state.side_pane_tab {
             SidePaneTab::Details => SidePaneTab::Preview,
@@ -216,24 +233,28 @@ impl PreviewController {
         Self::select_tab(state, window, other);
     }
 
-    /// 映すタブを切り替える（状態とホストの両方）。出し直し（`update_for_selection`）は呼び出し側。
+    /// Switches the tab shown (both the state and the host). Re-showing (`update_for_selection`)
+    /// is up to the caller.
     ///
-    /// - **詳細へ**: プレビューのジョブを取り消し（世代も進めて遅延結果を捨てる）、スライドショーを
-    ///   止め、ホストが抱えていた内容（IPreviewHandler の holder・本文の EDIT・検索バー・画像）を
-    ///   手放す——詳細に重ねて残らないように。`set_content` が旧ハンドラーを `Unload` し、検索を
-    ///   閉じ、EDIT を隠す。
-    /// - **プレビューへ**: 同一性を落として、同じファイルでも出し直させる（詳細の間はジョブを
-    ///   投入していないので、残していると「同じ対象」として弾かれて空のまま固まる）。
+    /// - **To Details**: cancels the preview job (also advancing the generation to discard
+    ///   late-arriving results), stops the slideshow, and releases the content the host was
+    ///   holding (the IPreviewHandler holder, the body's EDIT, the search bar, the image) — so
+    ///   that it does not remain overlaid on Details. `set_content` `Unload`s the old handler,
+    ///   closes the search and hides the EDIT.
+    /// - **To Preview**: drops the identity so that even the same file is shown again (no job is
+    ///   submitted while on Details, so if it were left it would be rejected as the "same target"
+    ///   and stay empty).
     pub(crate) fn apply_tab(state: &mut WindowState, tab: SidePaneTab) {
         state.ui.layout_state.side_pane_tab = tab;
         state.ui.layout_state.preview_shown = None;
-        // 詳細の組み直しを強制する（開き直し・タブの切替でホストの中身が消えているため）。
+        // Force Details to be rebuilt (because the host's contents are gone after reopening or a
+        // tab switch).
         state.ui.layout_state.info_shown = None;
         match tab {
             SidePaneTab::Details => {
                 super::SlideshowController::stop(state, super::StopReason::Silent);
                 Self::invalidate(state);
-                // 除外で預けた要求は、詳細の間に読み込ませない。
+                // A request deferred by exclusion is not allowed to load while on Details.
                 state.ui.layout_state.preview_deferred = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
                     host.set_details(None);
@@ -243,7 +264,8 @@ impl PreviewController {
                 }
             }
             SidePaneTab::Preview => {
-                // 詳細を離れるので、メタデータの読み取りを取り消し、世代を進めて遅延結果を捨てる（#1507）。
+                // Leaving Details, so cancel the metadata read and advance the generation to
+                // discard late-arriving results (#1507).
                 Self::cancel_info(state);
                 state.ui.layout_state.info_metadata = None;
                 if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
@@ -255,8 +277,8 @@ impl PreviewController {
         }
     }
 
-    /// ロケール切替（#1667）で、タブ見出しと詳細の行を載せ直す。どちらも文字列を**置いてくる**
-    /// 方式なので、放っておくと旧言語が残る。
+    /// On a locale switch (#1667), re-applies the tab headings and the Details rows. Both work by
+    /// **placing** strings, so if left alone the old language remains.
     pub fn reapply_locale(state: &mut WindowState) {
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_tab_labels(
@@ -267,14 +289,16 @@ impl PreviewController {
         Self::refresh_info(state);
     }
 
-    /// プレビュー送り（#1408）・スライドショー（#2015）の着地点で呼ぶ。カーソル行を出し、
-    /// カーソルがその行に居るあいだはマークが 2 件以上あってもダイジェストへ戻さない（#2430）。
+    /// Called at the landing point of the preview advance (#1408) and the slideshow (#2015). It
+    /// shows the cursor row, and while the cursor is on that row it does not return to the digest
+    /// even if there are two or more marks (#2430).
     ///
-    /// 送りは「カーソルだけを動かし、チェック集合は触らない」ので、マーク基準のダイジェストの
-    /// ままだと送っても表示が変わらず、スライドショーは見えないまま末尾まで進んで終わる。
-    /// 印（`preview_advanced_to`）を状態に置くのは、送りの後に遅れて届く
-    /// `ILVN_COMMAND_TARGET_CHANGED` が通常の [`update_for_selection`](Self::update_for_selection)
-    /// を呼んでも着地行を保つため。
+    /// The advance "moves only the cursor and does not touch the check set", so if it stayed on
+    /// the mark-based digest the display would not change when advancing, and the slideshow would
+    /// advance to the end and finish without anything being visible. The mark
+    /// (`preview_advanced_to`) is put in the state so that the landing row is kept even when the
+    /// `ILVN_COMMAND_TARGET_CHANGED` that arrives late after the advance calls the ordinary
+    /// [`update_for_selection`](Self::update_for_selection).
     pub fn follow_cursor(state: &mut WindowState, pane_index: usize) {
         if pane_index >= state.ui.pane_manager.panes.len() {
             return;
@@ -292,45 +316,55 @@ impl PreviewController {
         Self::update_for_selection(state, pane_index);
     }
 
-    /// 選択・一覧が変わったときに呼ぶ。プレビュー表示中なら選択状態に応じて表示を切り替える（#796）:
-    /// - 2 件以上マーク（チェック）→ 「N 個選択・合計サイズ」ダイジェスト。
-    /// - マーク 0〜1 件でカーソルがファイル → 内容プレビュー（非同期）＋詳細情報（同期）。
-    /// - カーソルがフォルダー/対象なし → フォルダー情報（アイコン＋名前＋項目数）。
+    /// Called when the selection or the list changes. While the preview is shown, it switches the
+    /// display according to the selection state (#796):
+    /// - Two or more marks (checks) → the "N selected, total size" digest.
+    /// - 0 to 1 marks and the cursor is on a file → the content preview (asynchronous) plus the
+    ///   detail information (synchronous).
+    /// - The cursor is on a folder / there is no target → the folder information (icon + name +
+    ///   item count).
     ///
-    /// ## ダイジェストはステータスバーと同じ要約から作る（#2430）
+    /// ## The digest is built from the same summary as the status bar (#2430)
     ///
-    /// 件数と合計サイズは [`selection_summary`] をそのまま使う。ステータスバーの「N 個選択」と
-    /// 同じ値（マークがあればマーク、無ければカーソル行。`..` は数えない＝操作の対象と同じ集合,
-    /// #2424）なので、両者の基準が割れない。以前はハイライト選択（`get_selected_item_indices`）を
-    /// 集めており、ハイライトは実質カーソル行 1 件なので、何行マークしてもダイジェストにならな
-    /// かった。要約は実ビューでマークの世代ごとにキャッシュされ、カーソル移動のたびに呼んでも
-    /// 一覧の総件数を走査しない。
+    /// The count and total size use [`selection_summary`] as it is. They are the same values as the
+    /// status bar's "N selected" (the marks if there are any, otherwise the cursor row; `..` is
+    /// not counted = the same set as the target of the operation, #2424), so the two criteria do
+    /// not diverge. Previously it collected the highlight selection
+    /// (`get_selected_item_indices`), and since the highlight is effectively the one cursor row,
+    /// the digest never appeared however many rows were marked. The summary is cached per
+    /// generation of marks on the real view, so calling it on every cursor move does not scan the
+    /// total item count of the list.
     ///
-    /// マークが 1 件のときはダイジェストにせず**カーソル行**を出す。マーク行に固定すると、1 件
-    /// マークした後はカーソルを動かしてもプレビューが追随しなくなる。
+    /// When there is one mark, it does not make the digest but shows the **cursor row**. If it were
+    /// fixed on the marked row, then after marking one item the preview would stop following even
+    /// when the cursor moves.
     ///
-    /// **モック越しのテストはハイライトとマークを区別できない**（`MockListView` の
-    /// `get_selected_item_indices` はチェック集合を返す）。テストは `selection_summary` を読んだこと
-    /// で集合の出どころを固定している。
+    /// **A test through the mock cannot distinguish the highlight from the marks**
+    /// (`MockListView`'s `get_selected_item_indices` returns the check set). The tests pin down
+    /// where the set comes from by reading `selection_summary`.
     ///
-    /// 例外は**プレビュー送り・スライドショーの着地行**で、カーソルがそこに居るあいだはマークが
-    /// 残っていてもその行を出す（[`follow_cursor`](Self::follow_cursor)）。
+    /// The exception is **the landing row of the preview advance / slideshow**: while the cursor
+    /// is there, that row is shown even if marks remain ([`follow_cursor`](Self::follow_cursor)).
     ///
     /// [`selection_summary`]: crate::presentation::components::specs::ListViewOperation::selection_summary
     ///
-    /// ## 呼び出し元は 2 系統ある（#1569）
+    /// ## There are two kinds of callers (#1569)
     ///
-    /// 1. **選択の移動**: `ILVN_COMMAND_TARGET_CHANGED` / `ILVN_GOT_FOCUS`。
-    /// 2. **一覧の差し替え**: フォルダー移動の確定点（`DirectoryListingController`）。
+    /// 1. **Moving the selection**: `ILVN_COMMAND_TARGET_CHANGED` / `ILVN_GOT_FOCUS`.
+    /// 2. **Replacing the list**: the commit point of a folder navigation
+    ///    (`DirectoryListingController`).
     ///
-    /// 2 が要るのは、1 の通知が `CommandTargetSummary` の**差分**でしか飛ばず、その要約が
-    /// 表示 index しか持たない＝**どの一覧を見ているかを持たない**ため。`IDM_NAV_UP` のように
-    /// 移動前後でカーソル index が一致すると要約が変わらず、通知が 1 度も飛ばないまま
-    /// **移動前のファイルのプレビューが残る**（#1569。実機で 2/2 回再現）。
+    /// 2 is needed because the notification of 1 is sent only on a **difference** in
+    /// `CommandTargetSummary`, and that summary holds only the display index = **it does not hold
+    /// which list is being viewed**. When the cursor index is the same before and after a
+    /// navigation, as with `IDM_NAV_UP`, the summary does not change, and the notification is
+    /// never sent, so **the preview of the file from before the move remains** (#1569; reproduced
+    /// 2 out of 2 times on a real machine).
     ///
-    /// 入口が 2 つになるので、**出すものが変わったときだけ描き直す**
-    /// （[`PreviewShown`] の比較）。同じ対象への再列挙（F5 / ファイル監視）でジョブを投げ直さない
-    /// ため、「読み込み中」が挟まらず、文字コードの手動指定（#1361）も生き残る。
+    /// Since there are two entrances, it **redraws only when what is shown changes** (comparison
+    /// of [`PreviewShown`]). Because the job is not thrown again on a re-listing of the same target
+    /// (F5 / file watching), no "Loading…" is interposed, and the manual character-encoding choice
+    /// (#1361) also survives.
     pub fn update_for_selection(state: &mut WindowState, pane_index: usize) {
         if !Self::is_active(state) {
             return;
@@ -338,43 +372,48 @@ impl PreviewController {
         if pane_index >= state.ui.pane_manager.panes.len() {
             return;
         }
-        // 詳細タブ（#1507）ではプレビューを作らない。**ジョブを投入する経路はこの先にしか無い**
-        // ので、ここ 1 か所で分岐すれば全ての呼び出し元（選択移動・フォルダー移動・再列挙・
-        // パスワード入力後）が詳細へ流れる。詳細は一覧が持つ値だけで組む（I/O 無し）。同じものを
-        // 出しているなら `show_info` が（`InfoShown` の比較で）何もしない。
+        // The Details tab (#1507) does not build a preview. **The route that submits a job exists
+        // only beyond this point**, so branching in this one place sends all callers (selection
+        // move, folder move, re-listing, after password entry) to Details. Details is built only
+        // from values the list holds (no I/O). If the same thing is already shown, `show_info` does
+        // nothing (by the `InfoShown` comparison).
         if state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
             Self::show_info(state, pane_index);
             return;
         }
 
-        // 操作対象の要約とフォーカスを確定する（詳細タブと共通。送りの着地行の扱いもここ）。
+        // Fix the summary of the operation target and the focus (shared with the Details tab; the
+        // handling of the advance's landing row is also here).
         let (summary, focused) = Self::selection_target(state, pane_index);
 
-        // いま出すべきものを 1 値に確定し、直前に出したものと同じなら何もしない（#1569）。
+        // Fix what should be shown now as a single value, and do nothing if it is the same as what
+        // was shown just before (#1569).
         let shown = Self::desired_content(state, pane_index, summary, focused.as_ref());
         if state.ui.layout_state.preview_shown.as_ref() == Some(&shown) {
             return;
         }
         state.ui.layout_state.preview_shown = Some(shown);
-        // 出すものが変わった＝スライドショーの間隔をここから数え直す（#2015）。手動送り・矢印・
-        // 越境の着地のどれもここを通る。
+        // What is shown changed = restart counting the slideshow's interval from here (#2015).
+        // Manual advance, arrow keys and the landing of a crossing all pass through here.
         super::SlideshowController::on_preview_changed(state);
 
-        // 2 件以上マーク → ダイジェスト。旧要求は無効化して遅延結果の混入を防ぐ。
+        // Two or more marks → the digest. Invalidate the old request to prevent a late-arriving
+        // result from getting mixed in.
         if summary.count >= 2 {
             Self::invalidate(state);
             Self::show_multi_digest(state, summary);
             return;
         }
 
-        // マーク 0〜1 件はフォーカス項目を対象にする。
+        // With 0 to 1 marks, the focused item is the target.
         match focused {
-            // 単一ファイル: 内容＋詳細を表示する。
+            // A single file: show the content + details.
             Some(item) if !item.file_type.is_dir() => {
                 Self::show_file(state, pane_index, item);
             }
-            // フォルダー or 対象なし → フォルダー情報。旧要求を無効化してから差し替える
-            // （直前ファイルのジョブ完了で古い内容に上書きされるのを防ぐ）。
+            // A folder or no target → the folder information. Invalidate the old request before
+            // replacing (to prevent the previous file's job completion from overwriting with old
+            // content).
             other => {
                 Self::invalidate(state);
                 Self::show_folder_info(state, pane_index, other);
@@ -382,8 +421,9 @@ impl PreviewController {
         }
     }
 
-    /// この選択状態で出すべき内容の同一性（#1569）。分岐は `update_for_selection` の描画側と
-    /// **同じ順序**でなぞる（2 件以上マーク → 単一ファイル → フォルダー/対象なし）。
+    /// The identity of the content that should be shown for this selection state (#1569). The
+    /// branches are traced in the **same order** as the drawing side of `update_for_selection`
+    /// (two or more marks → a single file → a folder / no target).
     fn desired_content(
         state: &WindowState,
         pane_index: usize,
@@ -396,8 +436,9 @@ impl PreviewController {
                 total_size: summary.size,
             };
         }
-        // どの一覧を見ているかも鍵に含める。項目の `path` だけでは、接続情報を持たない FS
-        // （SFTP/FTP のリモート絶対パス）で別ホストの同名同サイズのファイルと衝突する。
+        // Which list is being viewed is also included in the key. With the item's `path` alone, on
+        // an FS that holds no connection information (the remote absolute path of SFTP/FTP) it
+        // would collide with a file of the same name and size on another host.
         let pane = &state.ui.pane_manager.panes[pane_index];
         let folder_url = pane.get_current_path().to_canonical_url();
         match focused {
@@ -422,9 +463,10 @@ impl PreviewController {
         }
     }
 
-    /// 現在フォルダーの項目数（`..` を除く）。`..` があれば必ず先頭なので、総数から先頭分だけ
-    /// 差し引く（O(1)）。表示（[`show_folder_info`](Self::show_folder_info)）と同一性
-    /// （[`desired_content`](Self::desired_content)）で同じ値を使うための単一ソース。
+    /// The item count of the current folder (excluding `..`). If `..` exists it is always at the
+    /// head, so only the head one is subtracted from the total (O(1)). The single source so that
+    /// the display ([`show_folder_info`](Self::show_folder_info)) and the identity
+    /// ([`desired_content`](Self::desired_content)) use the same value.
     fn current_folder_item_count(pane: &crate::presentation::components::pane::Pane) -> usize {
         pane.active_tab()
             .list_view
@@ -440,8 +482,9 @@ impl PreviewController {
             .unwrap_or(0)
     }
 
-    /// 起動時の復元（#796）。config で ON だった場合、ホストを生成してレイアウトし直し、現在の
-    /// 選択で初回内容を投入する（`toggle` の ON 分岐と同手順。可視フラグは復元済み）。
+    /// Restoration at startup (#796). If it was ON in the config, it creates the host, lays out
+    /// again and submits the first content for the current selection (the same procedure as the
+    /// ON branch of `toggle`; the visibility flag has already been restored).
     pub fn restore_after_init(state: &mut WindowState, window: HWND) {
         if !state.ui.layout_state.preview_visible {
             return;
@@ -452,9 +495,11 @@ impl PreviewController {
         Self::update_for_selection(state, state.ui.pane_manager.active_pane_index());
     }
 
-    /// 単一ファイル: 詳細情報を同期表示し、内容プレビューを非同期生成する（#795 の投入経路）。
+    /// A single file: shows the detail information synchronously and generates the content
+    /// preview asynchronously (the submission route of #795).
     fn show_file(state: &mut WindowState, pane_index: usize, item: FileItem) {
-        // 詳細情報は選択項目から即座に組み立てられる（UI ブロックなし）。内容とは独立に表示する。
+        // The detail information can be built immediately from the selected item (no UI blocking).
+        // It is shown independently of the content.
         let details = Self::build_details(&item);
         Self::set_window_title(state, safe_title(item.name.clone()));
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
@@ -474,14 +519,17 @@ impl PreviewController {
             file_type: item.file_type,
             size: item.size,
             is_virtual,
-            // 選択が動くたびに払う経路なので既定の上限で読む（#2002）。全文は利用者が明示的に
-            // 頼んだときだけ（[`load_full_text`](Self::load_full_text)）。
+            // This is a route paid on every selection move, so it reads with the default limit
+            // (#2002). The full text only when the user explicitly asks
+            // ([`load_full_text`](Self::load_full_text)).
             text_limit: TEXT_PREVIEW_LIMIT_BYTES,
         };
 
-        // 除外パターン（#1471）に当たるなら投げずに預ける。詳細は上で出してある（一覧が持つ
-        // 値だけで組むので I/O は無い）。**旧要求の無効化は投げる場合と同じく要る**——直前の
-        // ファイルのジョブが後から届いて、案内文を古い本文で上書きするのを防ぐ。
+        // If it matches an exclusion pattern (#1471), do not throw it but defer it. The details
+        // have already been shown above (built only from values the list holds, so there is no
+        // I/O). **Invalidating the old request is needed just as when throwing** — to prevent the
+        // previous file's job, arriving later, from overwriting the guidance text with the old
+        // body.
         let folder = state.ui.pane_manager.panes[pane_index].get_current_path();
         if Self::holds_back(
             &state.ui.layout_state.preview_exclusion,
@@ -495,25 +543,29 @@ impl PreviewController {
             return;
         }
 
-        // 文字コードの手動指定（#1361）は表示対象が変わった時点で解除する——指定は「いま
-        // 化けているこのファイルを読み直す」ための救済であって、以後のすべてのファイルへ
-        // 効かせる設定ではない。だから初回投入は引き継ぎ無し（`None`）で投げる。
+        // The manual character-encoding choice (#1361) is released the moment the displayed target
+        // changes — the choice is a rescue for "re-reading this file that is garbled right now",
+        // not a setting to apply to all later files. So the first submission is thrown without
+        // carrying it over (`None`).
         Self::submit_preview(state, request, None);
     }
 
-    /// `folder` に並ぶファイル（`path` / `name`）の自動読み込みを `exclusion` が止めるか（#1471）。
+    /// Whether `exclusion` stops the automatic loading of the file (`path` / `name`) listed in
+    /// `folder` (#1471).
     ///
-    /// **書庫の中は書庫ファイルの場所でも照合する。** 書庫のエントリの `path` は書庫内の相対
-    /// パス（`inner/a.png`）なので、それだけだと `L:\*` のような場所のパターンに当たらない——
-    /// 中のファイルを選ぶと、ドライブごと外したはずの NAS 上の書庫を開いて展開しに行く。
-    /// ネストした書庫も最外の実体ファイルで照合する。
+    /// **Inside an archive, it is also checked against the location of the archive file.** An
+    /// archive entry's `path` is a relative path inside the archive (`inner/a.png`), so with that
+    /// alone it would not match a location pattern like `L:\*` — selecting a file inside would go
+    /// and open and extract an archive on the NAS whose whole drive was supposed to be excluded.
+    /// A nested archive is also checked against the outermost real-entity file.
     ///
-    /// **接続型 FS（SFTP / FTP / WebDAV / S3）は行の URL でも照合する（#2435）。** 行の `path` は
-    /// サーバー上の絶対パス（`/home/alice/a.txt`）で接続先を含まないので、それだけだと
-    /// `sftp://*@nas.local:*` のようなサーバー単位のパターンが書けない。所在はカレント（検索結果
-    /// なら基点）から [`row_location_of`] で組み、照合にはアドレスバーと「パスのコピー」が見せる
-    /// デコード済みの形（`address_bar_path`）を使う——正規 URL はパーセントエンコード済みで、
-    /// 利用者が見たまま書いた `/写真` が当たらない。
+    /// **A connection file system (SFTP / FTP / WebDAV / S3) is also checked against the row's
+    /// URL (#2435).** The row's `path` is an absolute path on the server (`/home/alice/a.txt`) and
+    /// does not include the connection target, so with that alone a per-server pattern such as
+    /// `sftp://*@nas.local:*` could not be written. The location is built from the current
+    /// location (the base for search results) with [`row_location_of`], and the check uses the
+    /// decoded form that the address bar and "Copy Path" show (`address_bar_path`) — the canonical
+    /// URL is percent-encoded, so a `/写真` that the user wrote as they saw it would not match.
     ///
     /// [`row_location_of`]: crate::application::navigator::row_location_of
     fn holds_back(
@@ -538,11 +590,12 @@ impl PreviewController {
             })
     }
 
-    /// 除外パターン（#1471）で止めたファイルを読み込む（`IDM_PREVIEW_LOAD_EXCLUDED`）。
+    /// Loads a file that was stopped by an exclusion pattern (#1471) (`IDM_PREVIEW_LOAD_EXCLUDED`).
     ///
-    /// 預けておいた要求をそのまま投げる。止めていない（除外に当たっていない・ペインが閉じて
-    /// いる）ときはトーストで返す——`Command::enabled` で塞がないのは #2002 と同じ理由で、
-    /// `CommandContext` にプレビューの内部状態を持ち込まないため。
+    /// Throws the deferred request as it is. When nothing was stopped (it does not match an
+    /// exclusion, or the pane is closed) it returns with a toast — not blocking it with
+    /// `Command::enabled` is for the same reason as #2002, so as not to bring the preview's
+    /// internal state into `CommandContext`.
     pub fn load_excluded(state: &mut WindowState) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -560,25 +613,28 @@ impl PreviewController {
         Self::submit_preview(state, request, None);
     }
 
-    /// 設定変更（`on_settings_changed`）で除外パターン（#1471）を取り込む。
+    /// Takes in the exclusion patterns (#1471) on a settings change (`on_settings_changed`).
     ///
-    /// いま映しているファイルの判定が変わったときだけ出し直す。同一性（[`PreviewShown`]）は
-    /// 除外の有無を含まないので、落とさないと「同じ対象」として弾かれ、選び直すまで古い
-    /// 判定のまま（読み込まない / 読み込んだまま）残る。
+    /// It re-shows only when the decision for the file currently shown changes. The identity
+    /// ([`PreviewShown`]) does not include whether it is excluded, so unless it is dropped it is
+    /// rejected as the "same target" and stays on the old decision (not loaded / left loaded)
+    /// until it is selected again.
     ///
-    /// **判定が変わらないなら出し直さない。** 無関係なパターン（`*.iso`）を足しただけで、
-    /// 文字コードの手動指定（#1361）・全文読み込み（#2002）・「このファイルを読み込む」で
-    /// 開いた本文が消えるのは、利用者から見て設定と関係の無い取り消しになる。比べるのは
-    /// 旧除外と新除外の**判定どうし**で、預けているかどうかではない（手で読み込んだファイルは
-    /// 預けていないが、旧除外でも当たっている）。
+    /// **If the decision does not change, it does not re-show.** Having the manual
+    /// character-encoding choice (#1361), the full-text load (#2002) and a body opened with "Load
+    /// this file" vanish just because an unrelated pattern (`*.iso`) was added would be, from the
+    /// user's side, a reset unrelated to the setting. What is compared is **the decisions** of the
+    /// old exclusion and the new exclusion, not whether it is deferred (a file loaded by hand is
+    /// not deferred, but it also matched the old exclusion).
     pub fn apply_config(state: &mut WindowState, config: &crate::domain::config::AppConfig) {
         let next = crate::application::preview_exclusion::PreviewExclusion::from_config(config);
         if next == state.ui.layout_state.preview_exclusion {
             return;
         }
-        // 判定材料は**映している対象の同一性**から取る。要求（`preview_request`）は画像・PDF
-        // などテキスト以外の結果が届いた時点で `forget_text_source` が消すので、それを見ると
-        // 表示を終えたファイルが「ファイルを映していない」扱いになり、無関係な変更で消える。
+        // Take the material for the decision from the **identity of the target being shown**. The
+        // request (`preview_request`) is erased by `forget_text_source` when a non-text result
+        // such as an image or a PDF arrives, so looking at it would treat a file whose display has
+        // finished as "no file shown", and it would vanish on an unrelated change.
         let layout = &state.ui.layout_state;
         let shown_file = match layout.preview_shown.as_ref() {
             Some(PreviewShown::File { path, name, .. }) => Some((path.clone(), name.clone())),
@@ -591,8 +647,9 @@ impl PreviewController {
                 Self::holds_back(&layout.preview_exclusion, folder, &path, &name)
                     != Self::holds_back(&next, folder, &path, &name)
             }
-            // ファイルを映していない（フォルダー情報・複数選択）。出し直しはジョブを投げないので
-            // 判定を比べずに描き直す（フォルダーのアイコンを引くかどうかが変わりうる）。
+            // No file is shown (folder information, multiple selection). Re-showing does not throw
+            // a job, so redraw without comparing the decisions (whether the folder's icon is
+            // looked up can change).
             None => true,
         };
         state.ui.layout_state.preview_exclusion = next;
@@ -602,15 +659,18 @@ impl PreviewController {
         }
     }
 
-    /// プレビュー生成ジョブを投入する（#795 の投入経路の共通部）。
+    /// Submits a preview generation job (the common part of the submission route of #795).
     ///
-    /// 世代を進め、旧ジョブをキャンセルし、復号元を忘れてから投げる。**全文読み込み（#2002）も
-    /// ここを通す**——選択由来の初回投入と全文の読み直しで違うのは要求が持つ上限と文字コードの
-    /// 引き継ぎだけで、世代・キャンセル・「読み込み中」表示の手順は 1 つも変わらない。
+    /// It advances the generation, cancels the old job and forgets the decoding source before
+    /// throwing. **The full-text load (#2002) also goes through here** — the only differences
+    /// between the selection-driven first submission and the full-text re-read are the limit the
+    /// request holds and carrying over the character encoding; the steps of generation,
+    /// cancellation and the "Loading…" display do not change at all.
     ///
-    /// `pending_encoding` は結果が届いたときに戻す文字コード指定（全文読み込みだけが渡す）。
-    /// **引数で受けるのは順序の事故を避けるため**——`forget_text_source` が現在の指定を捨てる
-    /// ので、呼び出し側が先に預ける形にすると預けた値ごと消える。
+    /// `pending_encoding` is the character-encoding choice to restore when the result arrives
+    /// (only the full-text load passes it). **It is received as an argument to avoid an
+    /// ordering accident** — `forget_text_source` discards the current choice, so if the caller
+    /// stored it beforehand, the stored value would vanish with it.
     fn submit_preview(
         state: &mut WindowState,
         request: PreviewRequest,
@@ -619,8 +679,9 @@ impl PreviewController {
         let target = Self::bump_generation(state);
         Self::cancel_in_flight(state);
         Self::forget_text_source(state);
-        // 全文読み込みで同じ要求を投げ直せるよう、投入した要求そのものを憶えておく（#2002）。
-        // `forget_text_source` の**後**に置く（あちらが要求も忘れる側なので、前に置くと消える）。
+        // Remember the submitted request itself so that the full-text load can throw the same
+        // request again (#2002). Place it **after** `forget_text_source` (that one also forgets
+        // the request, so placing it before would erase it).
         state.ui.layout_state.preview_request = Some(request.clone());
         state.ui.layout_state.preview_pending_encoding = pending_encoding;
         if let Some(jm) = state.services.job_manager.as_ref() {
@@ -628,24 +689,28 @@ impl PreviewController {
                 jm.request_preview(target, request, state.services.preview_resolver.clone());
             state.ui.layout_state.preview_in_flight = Some(job_id);
         }
-        // 生成中は「読み込み中」を出す（画像/テキストの体感遅延を埋める）。詳細は保持される。
+        // While generating, show "Loading…" (to fill the perceived delay of images/text). The
+        // details are kept.
         Self::show_message(state, crate::fl!("preview-loading"));
     }
 
-    /// 「本文をすべて読み込む」（`IDM_PREVIEW_LOAD_FULL`, #2002）。
+    /// "Load the Whole Text" (`IDM_PREVIEW_LOAD_FULL`, #2002).
     ///
-    /// いま映しているファイルを [`TEXT_PREVIEW_FULL_LIMIT_BYTES`] で読み直す。打ち切られて
-    /// いないテキストや、テキスト以外を映しているときはトーストで返す——`Command::enabled` で
-    /// 塞がないのは #1361 と同じ理由で、`CommandContext` にプレビューの内部状態を持ち込まない
-    /// ため（右クリックのメニューでは項目そのものを無効にしてある）。
+    /// Re-reads the file currently shown with [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]. When the text is
+    /// not truncated, or something other than text is shown, it returns with a toast — not
+    /// blocking it with `Command::enabled` is for the same reason as #1361, so as not to bring the
+    /// preview's internal state into `CommandContext` (in the right-click menu the item itself is
+    /// disabled).
     ///
-    /// **文字コードの手動指定は引き継ぐ。** 同じファイルの読み直しなので、Shift_JIS を選んだ
-    /// 直後に全文を読んだだけで自動判別へ戻るのは指定の取り消しに見える。
+    /// **The manual character-encoding choice is carried over.** It is a re-read of the same file,
+    /// so returning to automatic detection just by reading the full text right after choosing
+    /// Shift_JIS would look like the choice being reset.
     pub fn load_full_text(state: &mut WindowState) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        // 打ち切られたテキストを映しているときだけ意味がある。復号元が無い（テキスト以外 /
-        // 何も映していない）か、既に全部読めている場合は何もしない。
+        // It is meaningful only while truncated text is shown. When there is no decoding source
+        // (something other than text / nothing shown) or everything has already been read, do
+        // nothing.
         let truncated = Self::is_active(state)
             && state
                 .ui
@@ -664,8 +729,9 @@ impl PreviewController {
         let Some(mut request) = state.ui.layout_state.preview_request.clone() else {
             return;
         };
-        // 既に全文で読んだうえで打ち切られている（＝全文の上限も超えるファイル）なら、読み直しても
-        // 同じところで切れる。読み直しの費用だけ払って何も変わらないので、外部ビューアーへ案内する。
+        // If it was already read as the full text and still truncated (= a file that also exceeds
+        // the full-text limit), re-reading would cut at the same place. It would pay the cost of
+        // the re-read for no change, so guide the user to an external viewer.
         if request.text_limit >= TEXT_PREVIEW_FULL_LIMIT_BYTES {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
@@ -679,8 +745,9 @@ impl PreviewController {
         Self::submit_preview(state, request, keep_encoding);
     }
 
-    /// 複数マークのダイジェスト（件数＋合計サイズ）を中央表示する。詳細ストリップは消す。
-    /// 合計サイズはファイルのみ（フォルダーはサイズを持たない。[`SelectionSummary::size`]）。
+    /// Shows the digest of multiple marks (count + total size) in the center. The details strip is
+    /// cleared. The total size is for files only (a folder has no size;
+    /// [`SelectionSummary::size`]).
     fn show_multi_digest(state: &mut WindowState, summary: SelectionSummary) {
         let msg = crate::fl!(
             "preview-multi",
@@ -694,11 +761,12 @@ impl PreviewController {
         }
     }
 
-    /// フォルダー情報（対象フォルダー or 現在フォルダー）をメタ表示する。詳細ストリップは消す。
+    /// Shows the folder information (the target folder or the current folder) as meta. The details
+    /// strip is cleared.
     fn show_folder_info(state: &mut WindowState, pane_index: usize, folder: Option<FileItem>) {
         let pane = &state.ui.pane_manager.panes[pane_index];
         let (title, icon_path, lines) = if let Some(dir) = folder {
-            // フォーカス中のサブフォルダー: 名前＋種類＋更新日時。
+            // The focused subfolder: name + type + modified time.
             let icon_path = Self::folder_icon_path(state, &dir.path);
             let mut lines = vec![crate::fl!("file-type-dir")];
             if let Some(m) = dir.last_modified {
@@ -707,7 +775,7 @@ impl PreviewController {
             }
             (dir.name, icon_path, lines)
         } else {
-            // 対象なし → 現在フォルダー: 名前＋種類＋項目数（`..` を除く）。
+            // No target → the current folder: name + type + item count (excluding `..`).
             let current = pane.get_current_path().clone();
             let title = safe_title(
                 current
@@ -734,16 +802,18 @@ impl PreviewController {
         }
     }
 
-    /// フォルダー情報に描くシステムアイコンの取得元。仮想パスと、除外パターン（#1471）の
-    /// 場所に当たるフォルダーは `None`——アイコンは描画のたびに `SHGetFileInfoW` で引くので、
-    /// 低速な共有を外したつもりでもここで UI スレッドが待たされる。
+    /// The source of the system icon drawn in the folder information. A virtual path and a folder
+    /// matching a location of an exclusion pattern (#1471) give `None` — the icon is looked up with
+    /// `SHGetFileInfoW` on every draw, so even if a slow share was meant to be excluded, the UI
+    /// thread would be made to wait here.
     fn folder_icon_path(state: &WindowState, path: &std::path::Path) -> Option<std::path::PathBuf> {
         let skip = Self::path_is_virtual(path)
             || state.ui.layout_state.preview_exclusion.excludes_place(path);
         (!skip).then(|| path.to_path_buf())
     }
 
-    /// 選択ファイルの詳細情報行（種類/サイズ/更新日時/属性）を i18n 済みで組み立てる（#796）。
+    /// Builds the selected file's detail information rows (type/size/modified time/attributes),
+    /// already localized (#796).
     fn build_details(item: &FileItem) -> PreviewDetails {
         let rows = vec![
             (crate::fl!("preview-details-type"), Self::type_text(item)),
@@ -763,13 +833,14 @@ impl PreviewController {
         }
     }
 
-    /// 操作対象の要約とカーソル行（`..` 除く）。プレビューと詳細タブが**同じ判定**で対象を決める
-    /// ための共用口（#1507）。
+    /// The summary of the operation target and the cursor row (excluding `..`). The shared entry so
+    /// that the preview and the Details tab decide the target with the **same decision** (#1507).
     ///
-    /// 送りの着地行（`preview_advanced_to`, #2430）にカーソルが居るあいだは、マークが 2 件以上
-    /// 残っていても要約を空にして、カーソル行を出させる。カーソルが離れたら印を落とす。
-    /// 印はウィンドウ共通なので、送り元のビューも照合する。パスだけだと、同じフォルダーを開いた
-    /// 逆ペイン・別タブへフォーカスを移したとき、送っていない側でダイジェストが消える。
+    /// While the cursor is on the advance's landing row (`preview_advanced_to`, #2430), the summary
+    /// is emptied even if two or more marks remain, so that the cursor row is shown. When the
+    /// cursor leaves, the mark is dropped. The mark is window-wide, so the view that advanced is
+    /// also checked. With the path alone, when the focus moves to the opposite pane or another tab
+    /// that has the same folder open, the digest would vanish on the side that did not advance.
     fn selection_target(
         state: &mut WindowState,
         pane_index: usize,
@@ -779,7 +850,7 @@ impl PreviewController {
         let mut summary = SelectionSummary::default();
         let mut focused: Option<FileItem> = None;
         if let Some(lv) = tab.list_view.as_ref() {
-            // ステータスバーと同じ要約（マーク、無ければカーソル行。#2430）。
+            // The same summary as the status bar (the marks, otherwise the cursor row; #2430).
             summary = lv.selection_summary();
             focused = lv
                 .get_focused_item_index()
@@ -795,7 +866,8 @@ impl PreviewController {
         (summary, focused)
     }
 
-    /// カーソル行が送りの着地行（`preview_advanced_to`, #2430）か。`view_id` は見ているビュー。
+    /// Whether the cursor row is the advance's landing row (`preview_advanced_to`, #2430).
+    /// `view_id` is the view being looked at.
     fn is_advanced_row(
         state: &WindowState,
         view_id: crate::application::roles_updater::ViewId,
@@ -811,9 +883,10 @@ impl PreviewController {
             })
     }
 
-    /// ペインのカーソルが送りの着地行に居るか（読むだけ。印は落とさない）。このあいだ詳細タブは
-    /// マークが 2 件以上あっても着地行を出すので、タグの対象（`TagController::details_targets`）も
-    /// これで揃える（PR#2610 レビュー P2）。
+    /// Whether the pane's cursor is on the advance's landing row (read-only; the mark is not
+    /// dropped). In the meantime the Details tab shows the landing row even with two or more
+    /// marks, so the tag target (`TagController::details_targets`) is aligned with this too
+    /// (PR#2610 review P2).
     pub(crate) fn on_advanced_row(state: &WindowState, pane_index: usize) -> bool {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return false;
@@ -826,9 +899,10 @@ impl PreviewController {
         Self::is_advanced_row(state, tab.view_id, focused.as_ref())
     }
 
-    /// 詳細タブを組み直させる（#1507）。同一性を落としてから出し直す。タグの付け外し・テーマ・
-    /// ロケール・メタデータの到着のように、**選択が同じでも内容が変わる**経路の共用口。
-    /// 詳細タブを映していなければ何もしない（同一性だけは落とす）。
+    /// Has the Details tab rebuilt (#1507). It drops the identity and then re-shows. The shared
+    /// entry for routes where **the content changes even though the selection is the same**, such
+    /// as attaching/detaching tags, the theme, the locale, and the arrival of metadata. If the
+    /// Details tab is not shown, it does nothing (only the identity is dropped).
     pub fn refresh_info(state: &mut WindowState) {
         state.ui.layout_state.info_shown = None;
         if Self::is_active(state) && state.ui.layout_state.side_pane_tab == SidePaneTab::Details {
@@ -836,7 +910,8 @@ impl PreviewController {
         }
     }
 
-    /// 詳細タブの「場所」の基点。検索結果（`search://`）は検索の起点、それ以外は現在のパス。
+    /// The base of the Details tab's "Location". For search results (`search://`) it is the
+    /// search's origin; otherwise it is the current path.
     fn location_base(current: &VirtualPath) -> &VirtualPath {
         match current {
             VirtualPath::Search { base, .. } => base,
@@ -844,11 +919,14 @@ impl PreviewController {
         }
     }
 
-    /// 検索結果・再帰列挙の項目の「場所」: 基点の表示に、列挙側が決めた相対ディレクトリをつなぐ。
-    /// 区切りは基点が URL 形（`://` を含む）なら `/`、それ以外は `\`。末尾に区切りがあれば重ねない。
+    /// The "Location" of an item in search results or a recursive enumeration: joins the
+    /// relative directory decided by the enumeration side onto the base's display. The separator
+    /// is `/` if the base is URL-shaped (contains `://`), otherwise `\`. If there is already a
+    /// separator at the end, it is not doubled.
     ///
-    /// 絶対所在（`root` を持つ。タグ横断ビューなど起点を持たない一覧, #1772）は、それ自体が場所の
-    /// 全体なので基点とはつながない。
+    /// An absolute location (one that has a `root`; a list without an origin such as the
+    /// cross-tag view, #1772) is the whole of the location itself, so it is not joined with the
+    /// base.
     fn joined_location(
         base_text: &str,
         relative_dir: Option<&crate::domain::file_system::RelativeLocation>,
@@ -860,7 +938,7 @@ impl PreviewController {
         }
     }
 
-    /// [`joined_location`](Self::joined_location) の文字列結合の部分（純粋）。
+    /// The string-joining part of [`joined_location`](Self::joined_location) (pure).
     fn join_location_text(base_text: &str, relative: &str) -> String {
         if relative.is_empty() {
             return base_text.to_string();
@@ -873,11 +951,14 @@ impl PreviewController {
         }
     }
 
-    /// 詳細タブ（#1507）の内容を組んでホストへ渡す。一覧が持つ値だけを使い、I/O はしない
-    /// （`Path::exists()` 等は NAS で数十秒止まる）。
+    /// Builds the content of the Details tab (#1507) and hands it to the host. It uses only values
+    /// the list holds and does no I/O (`Path::exists()` and the like stall for tens of seconds on a
+    /// NAS).
     pub(super) fn show_info(state: &mut WindowState, pane_index: usize) {
-        // 出すものの同一性が前回と同じなら何もしない。比較キーは行を走査せずに作る（マークは世代で
-        // 見る）ので、2 件以上マーク中にカーソルを動かしても全マーク行の走査とタグ照合は走らない。
+        // Do nothing if the identity of what is shown is the same as last time. The comparison key
+        // is built without scanning the rows (the marks are looked at by generation), so moving the
+        // cursor while two or more are marked runs neither a scan of all marked rows nor a tag
+        // check.
         let (summary, focused) = Self::selection_target(state, pane_index);
         let pane = &state.ui.pane_manager.panes[pane_index];
         let mark_epoch = pane
@@ -909,7 +990,7 @@ impl PreviewController {
             return;
         }
 
-        // メタデータを読む対象（カーソル行 1 件のローカル実ファイルだけ）。
+        // The target to read metadata for (only a local real file on the one cursor row).
         let info_target = if summary.count >= 2 {
             None
         } else {
@@ -921,14 +1002,16 @@ impl PreviewController {
 
         let pane = &state.ui.pane_manager.panes[pane_index];
         let metadata = state.ui.layout_state.info_metadata.as_ref().map(|(_, m)| m);
-        // 検索結果（`search://…`）は URL でなく起点の表示を基点にする。
+        // For search results (`search://…`) the base is the origin's display, not the URL.
         let base = Self::location_base(pane.get_current_path());
         let base_text = Self::current_location_text(base);
         let mut view = if summary.count >= 2 {
             Self::build_info(InfoTarget::Multi(summary), None)
         } else if let Some(item) = focused.as_ref() {
-            // 所在は列挙側が決めた相対ディレクトリ（検索結果・再帰列挙）を基点につなぐ。無ければ基点。
-            // `item.path.parent()` は使わない——GD/Box のフラット ID ではパスが場所を表さない。
+            // The location joins the relative directory decided by the enumeration side (search
+            // results, recursive enumeration) onto the base; the base if there is none.
+            // `item.path.parent()` is not used — with GD/Box flat IDs the path does not represent
+            // the location.
             let location = Self::joined_location(&base_text, item.relative_dir.as_ref());
             Self::build_info(InfoTarget::Item { item, location }, metadata)
         } else {
@@ -952,8 +1035,9 @@ impl PreviewController {
         }
     }
 
-    /// 詳細タブのタグのセクション（#1507）。対象は [`TagController::details_targets`]（詳細が出している
-    /// 対象と同じ）で、空（タグ機能が使えない・フォルダー表示）ならセクションごと出さない。
+    /// The Details tab's tag section (#1507). The targets are [`TagController::details_targets`]
+    /// (the same as the target the details are showing), and if empty (the tag feature is
+    /// unavailable, or a folder is displayed) the whole section is not shown.
     fn build_info_tags(state: &WindowState, pane_index: usize) -> Option<InfoTagSection> {
         use super::TagController;
         let targets = TagController::details_targets(state, pane_index);
@@ -977,9 +1061,10 @@ impl PreviewController {
         })
     }
 
-    /// 詳細タブがメタデータを読む対象か。実ファイルだけで、ディレクトリ・仮想パス（クラウド・
-    /// アーカイブ等）は対象外——列の解決（`MetadataResolver`）が除外するものと揃える。
-    /// 同一性の鍵（[`InfoKey`]）と、ジョブへ渡す `RoleItem` を返す。
+    /// Whether the Details tab reads metadata for it. Only real files; directories and virtual
+    /// paths (cloud, archive, etc.) are out of scope — aligned with what the column resolution
+    /// (`MetadataResolver`) excludes. Returns the identity key ([`InfoKey`]) and the `RoleItem` to
+    /// hand to the job.
     fn info_metadata_target(
         pane: &crate::presentation::components::pane::Pane,
         item: &FileItem,
@@ -1001,10 +1086,13 @@ impl PreviewController {
         Some((key, role))
     }
 
-    /// 詳細タブのメタデータの状態を対象に合わせる。**投入はここだけ**（`show_info` から来る）。
+    /// Aligns the Details tab's metadata state with the target. **This is the only place that
+    /// submits** (it comes from `show_info`).
     ///
-    /// 読み終えた対象・結果待ちの対象と同じなら何もしない（再描画のたびに投入し直さない）。
-    /// 違う対象なら旧ジョブを取り消して世代を進め、新しく投入する。対象外なら読んだ値も捨てる。
+    /// If it is the same as the target already read or the target awaiting a result, nothing
+    /// happens (it does not resubmit on every redraw). If it is a different target, it cancels the
+    /// old job, advances the generation and submits anew. If there is no target, the value that
+    /// was read is discarded too.
     fn sync_info_metadata(
         state: &mut WindowState,
         target: Option<(InfoKey, crate::application::roles_updater::RoleItem)>,
@@ -1039,8 +1127,8 @@ impl PreviewController {
         }
     }
 
-    /// 詳細タブのメタデータ読み取りを取り消す。ジョブを止め、世代を進めて遅延結果を捨てる。
-    /// 何も投入していなければ何もしない。
+    /// Cancels the Details tab's metadata read. It stops the job and advances the generation to
+    /// discard late-arriving results. If nothing was submitted, it does nothing.
     fn cancel_info(state: &mut WindowState) {
         let layout = &mut state.ui.layout_state;
         let in_flight = layout.info_in_flight.take();
@@ -1056,8 +1144,9 @@ impl PreviewController {
         }
     }
 
-    /// `AppMessage::InfoMetadataReady` 受信（#1507）。世代が一致する結果だけ採用し、詳細タブを
-    /// 映していれば描き直す。描き直し（`show_info`）は鍵が一致するので再投入しない。
+    /// Receipt of `AppMessage::InfoMetadataReady` (#1507). Only a result whose generation matches
+    /// is adopted, and if the Details tab is shown it is redrawn. The redraw (`show_info`) does not
+    /// resubmit because the key matches.
     pub fn handle_info_metadata_ready(
         state: &mut WindowState,
         payload: crate::application::job_manager::InfoMetadataPayload,
@@ -1072,14 +1161,14 @@ impl PreviewController {
         let Some(key) = layout.info_pending.take() else {
             return;
         };
-        // 値が無かった（`None`）場合も「読み終えた」として空の値を持つ。持たないと描き直しのたびに
-        // 鍵が不一致になり、再投入が続く。
+        // Even when there was no value (`None`), hold an empty value as "finished reading". Without
+        // it, the key would mismatch on every redraw and resubmission would continue.
         layout.info_metadata = Some((key, payload.metadata.unwrap_or_default()));
         Self::refresh_info(state);
     }
 
-    /// 現在のフォルダーの表示用の場所。アドレスバーと同じ組み立て（#2415）だが、Shell の表示名
-    /// 問い合わせ（I/O）は渡さない。
+    /// The location of the current folder for display. It is built the same as the address bar
+    /// (#2415), but the Shell display-name query (I/O) is not passed.
     fn current_location_text(current: &VirtualPath) -> String {
         crate::presentation::breadcrumb::address_bar_view(
             current,
@@ -1090,7 +1179,7 @@ impl PreviewController {
         .text
     }
 
-    /// 詳細タブの見出しと行を i18n 済みで組み立てる（純粋。I/O 無し）。
+    /// Builds the Details tab's heading and rows, already localized (pure; no I/O).
     fn build_info(
         target: InfoTarget,
         metadata: Option<&crate::domain::item_metadata::ItemMetadata>,
@@ -1104,11 +1193,12 @@ impl PreviewController {
                         crate::domain::suspicious_name::display_safe(&location).into_owned(),
                     ),
                 ];
-                // フォルダーはサイズを持たない（一覧の `size` は 0）ので省く。
+                // A folder has no size (the list's `size` is 0), so omit it.
                 if !item.file_type.is_dir() {
                     rows.push((crate::fl!("preview-details-size"), format_size(item.size)));
                 }
-                // 作成日時を持たない FS／項目は行ごと省く（「不明」を並べない）。
+                // An FS / item with no creation time omits the whole row (do not line up
+                // "Unknown").
                 if let Some(created) = item.created {
                     let dt: chrono::DateTime<chrono::Local> = created.into();
                     rows.push((
@@ -1152,9 +1242,10 @@ impl PreviewController {
         }
     }
 
-    /// メタデータの行（撮影日時・画像サイズ・タイトル等）。**値のあるフィールドだけ**を行にする
-    /// （値の有無はフィールド単位。項目単位で判定すると値の無い行が並ぶ, #1385）。書式は列表示と
-    /// 同じ `metadata_cell_text`、ラベルも列見出しと同じ。
+    /// The metadata rows (date taken, image dimensions, title, etc.). **Only fields that have a
+    /// value** become rows (whether there is a value is per field; deciding per item would line up
+    /// rows with no value, #1385). The format is the same `metadata_cell_text` as the column
+    /// display, and the labels are the same as the column headings.
     fn metadata_rows(
         metadata: &crate::domain::item_metadata::ItemMetadata,
     ) -> Vec<(String, String)> {
@@ -1175,14 +1266,16 @@ impl PreviewController {
                 let text = super::roles_controller::metadata_cell_text(field, Some(metadata));
                 (
                     crate::infrastructure::i18n::tr(label_key),
-                    // タイトル等はファイル内の文字列で、制御文字・双方向制御を含みうる。
+                    // The title and the like are strings inside the file and may contain control
+                    // characters and bidirectional controls.
                     crate::domain::suspicious_name::display_safe(&text).into_owned(),
                 )
             })
             .collect()
     }
 
-    /// 種類ラベル（`file_item_roles` と同じ規則）。ディレクトリ/拡張子あり/拡張子なしを出し分ける。
+    /// The type label (the same rule as `file_item_roles`). It distinguishes directory / with an
+    /// extension / without an extension.
     fn type_text(item: &FileItem) -> String {
         if item.file_type.is_dir() {
             crate::fl!("file-type-dir")
@@ -1196,7 +1289,8 @@ impl PreviewController {
         }
     }
 
-    /// 更新日時ラベル（`file_item_roles` と同じ書式 `%Y/%m/%d %H:%M`）。未取得は「不明」。
+    /// The modified-time label (the same format as `file_item_roles`, `%Y/%m/%d %H:%M`). When not
+    /// obtained it is "Unknown".
     fn modified_text(item: &FileItem) -> String {
         if let Some(m) = item.last_modified {
             let dt: chrono::DateTime<chrono::Local> = m.into();
@@ -1206,8 +1300,8 @@ impl PreviewController {
         }
     }
 
-    /// Win32 属性ビットを読み取り専用/隠し/システムのラベルへ展開する。該当なし（クラウド/
-    /// アーカイブの `0` を含む）は「—」。
+    /// Expands the Win32 attribute bits into the read-only/hidden/system labels. When none apply
+    /// (including a `0` from cloud/archive) it is "—".
     fn attributes_text(attrs: u32) -> String {
         const READONLY: u32 = 0x1;
         const HIDDEN: u32 = 0x2;
@@ -1229,8 +1323,8 @@ impl PreviewController {
         }
     }
 
-    /// パスが仮想（クラウド/アーカイブ等でシステムアイコンを引けない）かの判定
-    /// （`pane_controller` と同じヒューリスティック）。
+    /// Decides whether a path is virtual (the system icon cannot be looked up, as with
+    /// cloud/archive) (the same heuristic as `pane_controller`).
     fn path_is_virtual(path: &std::path::Path) -> bool {
         let s = path.to_string_lossy();
         s.starts_with("https://")
@@ -1238,36 +1332,40 @@ impl PreviewController {
             || (path.is_relative() && !VirtualPath::is_shell_parsing_name(&s))
     }
 
-    /// `WM_APP` PreviewReady 受信（#795）。世代が一致する結果のみ採用してホストへ描画する。
+    /// Receipt of `WM_APP` PreviewReady (#795). Only a result whose generation matches is adopted
+    /// and drawn to the host.
     pub fn handle_preview_ready(
         state: &mut WindowState,
         payload: crate::application::job_manager::PreviewReadyPayload,
     ) {
-        // 世代不一致（選択が既に移動）なら破棄する。
+        // If the generation mismatches (the selection has already moved), discard it.
         if payload.target != state.ui.layout_state.preview_generation {
             return;
         }
         if state.ui.layout_state.preview_in_flight == Some(payload.job_id) {
             state.ui.layout_state.preview_in_flight = None;
         }
-        // テキストだけは別扱いにする。復号元のバイト列を憶えておき、文字コードの指定（#1361）で
-        // 読み直さずに復号し直せるようにするため。
+        // Text alone is handled separately. The decoding source's bytes are remembered so that it
+        // can be decoded again with a character-encoding choice (#1361) without re-reading.
         if let PreviewResult::Text(text) = payload.result {
-            // 全文読み込み（#2002）が預けた指定。`preview_encoding_override` とは別のフィールド
-            // なので、この 2 行に順序の制約は無い（`forget_text_source` が**両方**を消すのとは
-            // 違う）。`take` するのは、一度使った引き継ぎを次の表示へ持ち越さないため。
+            // The choice stored by the full-text load (#2002). It is a different field from
+            // `preview_encoding_override`, so these two lines have no ordering constraint (unlike
+            // `forget_text_source`, which erases **both**). It is `take`n so that a carry-over,
+            // once used, is not carried into the next display.
             let keep = state.ui.layout_state.preview_pending_encoding.take();
             state.ui.layout_state.preview_encoding_override = None;
             state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
                 raw: text.raw.clone(),
                 truncated: text.truncated,
                 encoding: text.encoding,
-                // 届いた時点の結論がそのまま「自動判別ならこうなる」の値になる。
+                // The conclusion at the time of arrival becomes, as it is, the value of "this is
+                // what automatic detection would give".
                 detected: text.encoding,
             });
             match keep {
-                // 同じファイルを読み直しただけなので、手で選んだ文字コードのまま出す（#2002）。
-                // 復号し直す経路は指定のとき（#1361）と同じものを使う。
+                // It is only a re-read of the same file, so show it with the character encoding
+                // chosen by hand (#2002). The route that decodes again is the same one as for a
+                // choice (#1361).
                 Some(encoding) => Self::apply_encoding(state, Some(encoding)),
                 None => Self::show_text(state, text),
             }
@@ -1282,32 +1380,35 @@ impl PreviewController {
         Self::content_shown(state);
     }
 
-    /// 届いた内容をホストへ**載せ終えた**あとに呼ぶ（#2015）。スライドショーの間隔をここから
-    /// 数え直す。
+    /// Called **after the arrived content has been placed** on the host (#2015). The slideshow's
+    /// interval is counted anew from here.
     ///
-    /// `update_for_selection` の合流点で張り直した時点ではまだ「読み込み中」で、クラウドや
-    /// 大きい画像では生成に間隔以上かかる。**受理した時点でもまだ早い**——全文テキストは EDIT へ
-    /// 載せるだけで UI スレッドを数百 ms 使う（#2002: 約 93 ms/MiB）ので、載せる前に張ると
-    /// その時間が間隔から差し引かれる。`show_text` / `set_content` の**後**に置き、載せ終えて
-    /// から数え始める（描画の `WM_PAINT` は `WM_TIMER` より先に配送されるので、次の tick は
-    /// 必ず映った後になる）。
+    /// At the point it was re-armed at the merge point of `update_for_selection` it was still
+    /// "Loading…", and for the cloud or a large image the generation takes longer than the
+    /// interval. **Even the moment of acceptance is still too early** — merely placing the full
+    /// text into the EDIT uses hundreds of ms of the UI thread (#2002: about 93 ms/MiB), so arming
+    /// before placing it would have that time subtracted from the interval. It is placed **after**
+    /// `show_text` / `set_content`, and counting starts once placing has finished (the drawing's
+    /// `WM_PAINT` is delivered before `WM_TIMER`, so the next tick always comes after it has been
+    /// shown).
     fn content_shown(state: &mut WindowState) {
         super::SlideshowController::on_preview_changed(state);
     }
 
-    /// プレビューホストが IPreviewHandler の生成の決着を知らせてきた
-    /// （`AppMessage::PreviewHandlerSettled`、#1363）。
+    /// The preview host reported the settlement of the IPreviewHandler's generation
+    /// (`AppMessage::PreviewHandlerSettled`, #1363).
     ///
-    /// `handle_preview_ready` が `set_content` の後に呼ぶ [`Self::content_shown`] は、ハンドラー
-    /// 系ではまだ「読み込み中」を映した時点でしかない（生成はワーカーで続く）。実際の内容が
-    /// 映ったここから数え直さないと、スライドショーは生成にかかった時間ぶん短く映すか、
-    /// 生成が間隔より長ければ映る前に次へ送ってしまう。
+    /// For the handler family, the [`Self::content_shown`] that `handle_preview_ready` calls after
+    /// `set_content` is still only the moment "Loading…" was shown (the generation continues on the
+    /// worker). Unless counting restarts from here, where the actual content has been shown, the
+    /// slideshow would show it for a shorter time by the time the generation took, or, if the
+    /// generation is longer than the interval, advance to the next before it is shown.
     pub fn on_handler_settled(state: &mut WindowState) {
         Self::content_shown(state);
     }
 
-    /// プレビューがまだ IPreviewHandler の生成を待っているか（#1363）。スライドショーは
-    /// その間は次へ送らない。
+    /// Whether the preview is still waiting for the IPreviewHandler's generation (#1363). The
+    /// slideshow does not advance to the next during that time.
     pub fn awaiting_handler(state: &WindowState) -> bool {
         state
             .ui
@@ -1317,19 +1418,22 @@ impl PreviewController {
             .is_some_and(|h| h.is_awaiting_handler())
     }
 
-    // ─── 文字コードの手動指定（#1361）─────────────────────────────────────
+    // ─── Manual character-encoding choice (#1361) ─────────────────────────
 
-    /// 「文字コードを指定して再表示」（`IDM_PREVIEW_ENCODING`）。候補のポップアップを出し、
-    /// 選ばれた文字コードで**読み直さずに**復号し直す。
+    /// "Re-display with a specified character encoding" (`IDM_PREVIEW_ENCODING`). It shows the
+    /// candidates popup and decodes again with the chosen character encoding **without
+    /// re-reading**.
     ///
-    /// テキストを表示していないときはトーストで返す。有効条件（`Command::enabled`）で塞がないのは
-    /// #867 と同じ理由で、`CommandContext` にプレビューの内部状態を持ち込まないため。
+    /// When text is not being shown, it returns with a toast. Not blocking it with the enabled
+    /// condition (`Command::enabled`) is for the same reason as #867, so as not to bring the
+    /// preview's internal state into `CommandContext`.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（ポップアップのモーダルループを
-    /// 回すため `WindowState` を引数に取らない, #1725。コマンドディスパッチは `&mut WindowState`
-    /// を握ったまま呼ぶので、`AppMessage::ShowPopupMenu` で投函してから来る）。
+    /// `window` is the main window, and this must be called from the UI thread (it does not take
+    /// `WindowState` as an argument because it runs the popup's modal loop, #1725. Command dispatch
+    /// calls while holding `&mut WindowState`, so it arrives after posting with
+    /// `AppMessage::ShowPopupMenu`).
     pub unsafe fn open_encoding_menu(window: HWND) {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::components::popup_menu::MenuPopupStyle;
@@ -1339,9 +1443,9 @@ impl PreviewController {
             popup_host::with_state(
                 window,
                 |state| {
-                    // 右ペインが非表示なら、復号元が残っていても指定のしようがない。ペインを
-                    // 閉じても `preview_text_source` はそのままなので、ここを見ないと「メニューは
-                    // 開くのに何も起きない」になる。
+                    // If the right pane is hidden, there is no way to specify even if the decoding
+                    // source remains. Closing the pane leaves `preview_text_source` as it is, so
+                    // without looking here it becomes "the menu opens but nothing happens".
                     let source = Self::is_active(state)
                         .then(|| state.ui.layout_state.preview_text_source.clone())
                         .flatten();
@@ -1364,7 +1468,8 @@ impl PreviewController {
                         ))
                         .with_style(MenuPopupStyle::from_theme(theme));
                     let builder = Self::build_encoding_menu(builder, &source, current);
-                    // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
+                    // Carry over the preview at the time of opening (see
+                    // `apply_preview_menu_choice`).
                     let opened_at = state.ui.layout_state.preview_generation;
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
@@ -1376,33 +1481,38 @@ impl PreviewController {
         }
     }
 
-    /// プレビューのポップアップで選ばれた項目を、**開いた時点と同じプレビューに対してだけ**
-    /// 実行する（PR#2008 レビュー P2）。
+    /// Runs the item chosen in the preview's popup **only against the same preview as at the time
+    /// it was opened** (PR#2008 review P2).
     ///
-    /// ポップアップはモーダルループで、開いている間 `AppMessage` は普通に再入する（#1725）。
-    /// つまりメニューを出してから閉じるまでの間に、ファイル監視由来の一覧差し替えや遅れて
-    /// 届いた列挙結果でプレビューの対象が**別のファイルへ入れ替わりうる**。`with_state` が
-    /// 閉じた後に取り直すのは「現在の」状態なので、素通しすると
-    /// **A の右クリックで選んだ操作が B に効く**——「本文をすべて読み込む」なら B を 8MiB まで
-    /// 読み直す I/O と UI 停止が、頼んでいないファイルに対して起きる。
+    /// The popup is a modal loop, and while it is open `AppMessage` re-enters normally (#1725).
+    /// So between showing the menu and closing it, a list replacement caused by file watching or
+    /// a late-arriving enumeration result can **swap the preview's target for a different file**.
+    /// What is re-fetched after `with_state` closes is the "current" state, so if let straight
+    /// through, **the operation chosen in A's right-click takes effect on B** — for "Load the
+    /// entire text", the I/O of re-reading B up to 8MiB and the UI stall would happen to a file
+    /// that was not asked for.
     ///
-    /// 同一性は [`PreviewTarget`](crate::application::preview::PreviewTarget)（プレビュー要求の
-    /// 世代）で見る。表示中のファイル名ではなく世代なのは、**同じファイルの読み直しも別物**
-    /// だからである（読み直しの最中は復号元が入れ替わっており、開いた時点の打ち切り位置や
-    /// 文字コードの判別結果はもう当たらない）。世代は `submit_preview` と `invalidate` でしか
-    /// 進まず、どちらも「いま映しているものを差し替える」意味しか持たない。
+    /// The identity is looked at by [`PreviewTarget`](crate::application::preview::PreviewTarget)
+    /// (the generation of the preview request). It is the generation rather than the displayed
+    /// file name because **a re-read of the same file is also a different thing** (during a
+    /// re-read the decoding source has been swapped, and the truncation position and the
+    /// character-encoding detection result from the time of opening no longer apply). The
+    /// generation advances only in `submit_preview` and `invalidate`, and both only mean
+    /// "replacing what is shown now".
     ///
-    /// 引数だけで完結する関数にしてあるのは、モーダルループを回さずに関門を測れるようにする
-    /// ため（ポップアップの中に書くと、経路ごと再現しないと 1 行も実行されない）。
+    /// It is made a function that is self-contained in its arguments so that the gate can be
+    /// measured without running the modal loop (if it were written inside the popup, not a single
+    /// line would run unless the whole route were reproduced).
     fn apply_preview_menu_choice(
         state: &mut WindowState,
         window: HWND,
         cmd: usize,
         opened_at: crate::application::preview::PreviewTarget,
     ) {
-        // スライドショーの開始 / 停止（#2015）は世代の関門より前。走行中は tick のたびに世代が
-        // 進むので、関門の後ろに置くと右クリックから止められない。開始 / 停止は「いま映している
-        // もの」に依らない。
+        // Starting / stopping the slideshow (#2015) comes before the generation gate. While it is
+        // running the generation advances on every tick, so placing it after the gate would make it
+        // impossible to stop from the right-click. Starting / stopping does not depend on "what is
+        // shown now".
         if cmd == menu::IDM_PREVIEW_SLIDESHOW {
             super::SlideshowController::toggle(state);
             return;
@@ -1437,11 +1547,12 @@ impl PreviewController {
         }
     }
 
-    /// コマンド id を画像操作へ写す（#1488）。知らない id は `None`。
+    /// Maps a command id to an image operation (#1488). An unknown id gives `None`.
     ///
-    /// **純関数にしてあるのは、この表が「押した項目と違う操作が走る」ずれの発生源だから。**
-    /// 右回転のつもりが上下反転になる、という壊れ方は実機でしか気づけない（どの項目も
-    /// 「何かは起きる」ので、押して初めて違うと分かる）。
+    /// **It is a pure function because this table is the source of the mismatch where "an
+    /// operation different from the pressed item runs".** A failure such as meaning to rotate
+    /// right but flipping vertically can only be noticed on a real machine (every item "does
+    /// something", so it is only on pressing that one finds it differs).
     fn image_op_for_command(cmd: usize) -> Option<ImageOp> {
         Some(match cmd {
             c if c == menu::IDM_PREVIEW_ROTATE_LEFT => ImageOp::RotateLeft,
@@ -1454,20 +1565,23 @@ impl PreviewController {
         })
     }
 
-    /// プレビュー中の画像の向き・倍率を変える（#1488）。
+    /// Changes the orientation / zoom of the image in the preview (#1488).
     ///
-    /// 変えるのは**表示だけ**で、ファイルの中身は書き換えない（選択が動けば元の向きへ戻る）。
-    /// 対象が無い（画像を映していない / ペインを閉じている）ときはトーストで返す——#1361・
-    /// #2002 と同じ切り分けで、`CommandContext` にプレビューの内部状態を持ち込まないため
-    /// コマンドの有効条件は常に真にしてある。
+    /// What changes is **only the display**; the file's contents are not rewritten (the original
+    /// orientation returns if the selection moves). When there is no target (no image is shown /
+    /// the pane is closed), it returns with a toast — the same division as #1361 and #2002: the
+    /// command's enabled condition is always true so as not to bring the preview's internal state
+    /// into `CommandContext`.
     pub fn image_op(state: &mut WindowState, op: ImageOp) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        // 向きを変える操作は UI スレッドで画像 1 枚を 3 回走査する（元 DIB の読み出し →
-        // 並べ替え → 新しい DIB への書き込み）。デコード後の上限は 4000 万画素（元 160MB）
-        // なので、大きな絵では体感できる時間になる。#2002 の全文読み込みと同じ扱いで砂時計を
-        // 出す。**倍率だけの操作（等倍・フィット）は状態を 1 つ書き換えるだけ**なので出さない
-        // ——塞がない区間で砂時計を出しても、マウスが動いた瞬間に消えるだけで意味が無い。
+        // An operation that changes the orientation scans one image three times on the UI thread
+        // (reading the original DIB → rearranging → writing to the new DIB). The post-decode limit
+        // is 40 million pixels (160MB original), so for a large picture it takes a noticeable
+        // time. The hourglass is shown, treated the same as the full-text load of #2002. **An
+        // operation of zoom only (actual size, fit) just rewrites one piece of state**, so it is
+        // not shown — showing the hourglass in a stretch that does not block would only make it
+        // vanish the moment the mouse moves, which is pointless.
         let _wait = op.rebuilds_bitmap().then(WaitCursor::show);
         let applied = Self::is_active(state)
             && state
@@ -1483,16 +1597,19 @@ impl PreviewController {
         }
     }
 
-    /// プレビュー中の画像を、**見えている向きのまま**クリップボードへコピーする（#1488）。
+    /// Copies the image in the preview to the clipboard **in the orientation it is seen**
+    /// (#1488).
     ///
-    /// 回転・反転した後にコピーすると回った絵が載る（元の向きではない）。プレビューで整えて
-    /// から貼る、という流れがこの機能の主な使い道だからで、元の向きが要るなら回転を戻して
-    /// からコピーすればよい。
+    /// Copying after rotating/flipping puts the rotated picture on the clipboard (not the original
+    /// orientation). The main use of this feature is the flow of adjusting in the preview and then
+    /// pasting, and if the original orientation is needed, one can undo the rotation and then
+    /// copy.
     pub fn copy_image(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
         use crate::presentation::itemviews::clipboard;
 
-        // 複製と `CF_DIB` の組み立ても画像 1 枚ぶんの走査が 2 回走る（[`image_op`] と同じ理由）。
+        // The duplication and the assembly of `CF_DIB` also run two scans over one image (the same
+        // reason as [`image_op`]).
         let _wait = WaitCursor::show();
         let snapshot = Self::is_active(state)
             .then(|| {
@@ -1522,24 +1639,27 @@ impl PreviewController {
         }
     }
 
-    /// プレビュー本文の選択範囲（矩形が優先、無ければ線形）をクリップボードへコピーする
-    /// （#1362/#2003）。右クリック・コマンドパレット・そして矩形があるときの `Ctrl+C`
-    /// （キーのレーンが `IDM_PREVIEW_COPY_TEXT` へ変えて送る）がすべてここへ来る。
+    /// Copies the preview body's selection range (the rectangle takes priority, otherwise the
+    /// linear one) to the clipboard (#1362/#2003). The right-click, the command palette, and
+    /// `Ctrl+C` when there is a rectangle (the key lane changes it to `IDM_PREVIEW_COPY_TEXT` and
+    /// sends it) all come here.
     ///
-    /// `copy_image`（[`Self::copy_image`]）と違って**成功時は無言**——`Ctrl+C` で何度も
-    /// 押しうる操作（EDIT の通常コピーと同じ）なので、毎回トーストが出ると手数のたびに
-    /// 邪魔になる。載らなかったときだけトーストで知らせ、**文言は原因ごとに分ける**
-    /// （ペインが閉じている／テキストを映していない／選択が無い／書き込みに失敗）。
-    /// コマンドは `enabled: always` なので、どの状態からでもパレットから届く。
+    /// Unlike `copy_image` ([`Self::copy_image`]) it is **silent on success** — it is an operation
+    /// that can be pressed many times with `Ctrl+C` (the same as the EDIT's ordinary copy), so a
+    /// toast every time would get in the way at every step. It notifies with a toast only when
+    /// nothing was placed, and **the wording is split by cause** (the pane is closed / text is not
+    /// shown / there is no selection / the write failed). The command is `enabled: always`, so it
+    /// is reachable from the palette in any state.
     pub fn copy_text(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::preview_host::CopyTextOutcome;
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        // `window` は `copy_image` と型を揃えるために取るが、クリップボードへの書き込みは
-        // ホスト自身が持つ hwnd で行うのでここでは使わない。
+        // `window` is taken to match the signature of `copy_image`, but the write to the clipboard
+        // is done with the hwnd the host itself holds, so it is not used here.
         let _ = window;
         let message = if !Self::is_active(state) {
-            // 閉じているペインに選択は無い。文言は送り（#1408）と同じ「先に表示して」。
+            // A closed pane has no selection. The wording is the same "Show it first" as the
+            // advance (#1408).
             Some(crate::fl!("toast-preview-advance-unavailable"))
         } else {
             let outcome = state
@@ -1564,13 +1684,15 @@ impl PreviewController {
         }
     }
 
-    /// ポップアップの並び順 index を指定へ写す（#1361）。
+    /// Maps the popup's order index to a choice (#1361).
     ///
-    /// 先頭は「自動判別へ戻す」なので `Some(None)`、以降が [`TextEncoding::MENU_CANDIDATES`] の並び。
-    /// 範囲外（帯は取れたが候補が無い）は `None` で、何もしない。
+    /// The first is "return to automatic detection", so it is `Some(None)`, and what follows is
+    /// the order of [`TextEncoding::MENU_CANDIDATES`]. Out of range (the band was obtained but
+    /// there is no candidate) gives `None`, and nothing happens.
     ///
-    /// 純関数にしてあるのは、この対応こそが「選んだのと違う文字コードで読み直す」ずれの
-    /// 発生源だから（帯 → index は `menu::encoding_cmd_index` が別に見張っている）。
+    /// It is a pure function because this correspondence is the very source of the mismatch of
+    /// "re-reading with a character encoding different from the one chosen" (band → index is
+    /// watched separately by `menu::encoding_cmd_index`).
     fn encoding_for_index(index: usize) -> Option<Option<TextEncoding>> {
         match index {
             0 => Some(None),
@@ -1578,13 +1700,15 @@ impl PreviewController {
         }
     }
 
-    /// 画像プレビューの右クリックに並べる項目を積む（#1488）。
+    /// Stacks the items to line up in the image preview's right-click (#1488).
     ///
-    /// 並びは「向きを変える 4 つ」「倍率の 2 つ」「コピー」の 3 帯。有効/無効の判定は持たない
-    /// ——ここへ来た時点で画像を映しているので 7 つとも意味があり、実行できない状況（ペインが
-    /// 閉じた・内容が差し替わった）は [`image_op`](Self::image_op) がトーストで返す。
+    /// The order is three bands: "the 4 that change the orientation", "the 2 for zoom" and "copy".
+    /// It holds no enabled/disabled decision — an image is being shown by the time it gets here,
+    /// so all 7 are meaningful, and a situation where it cannot run (the pane closed, the content
+    /// was swapped) is answered by [`image_op`](Self::image_op) with a toast.
     ///
-    /// `WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    /// It does not touch `WindowState`, so it can be called from the popup's "before opening"
+    /// stretch (#1725).
     fn build_image_menu(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
         slideshow_running: bool,
@@ -1620,20 +1744,21 @@ impl PreviewController {
                 menu::IDM_PREVIEW_COPY_IMAGE,
                 &crate::fl!("menu-preview-copy-image"),
             )
-            // プレビューの送り（#1408）。画像を映しているときも、次/前の「ファイル」へ
-            // 送れてよい（対象は画像に限らない）。
+            // The preview advance (#1408). Even while an image is shown, it is fine to advance to
+            // the next/previous "file" (the target is not limited to images).
             .add_separator();
         Self::build_advance_items(image_ops, slideshow_running)
     }
 
-    /// プレビューの送り（#1408）の 2 項目と、スライドショーの開始/停止（#2015）を積む。
+    /// Stacks the 2 items of the preview advance (#1408) and the slideshow's start/stop (#2015).
     ///
-    /// **3 つのメニュー（画像／テキスト／それ以外）が同じ項目を出す**ので、並びとラベルを
-    /// 1 か所に持つ。片方だけ順序を変えると、同じ右クリックが映しているものによって違う並びに
-    /// なる。`WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    /// **The 3 menus (image / text / other) show the same items**, so the order and the labels are
+    /// held in one place. If only one changed the order, the same right-click would have a
+    /// different order depending on what is shown. It does not touch `WindowState`, so it can be
+    /// called from the popup's "before opening" stretch (#1725).
     ///
-    /// `slideshow_running` はチェック状態の表示専用（値そのものは開く前に `WindowState` から
-    /// 読んで渡す）。
+    /// `slideshow_running` is only for displaying the check state (the value itself is read from
+    /// `WindowState` before opening and passed in).
     fn build_advance_items(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
         slideshow_running: bool,
@@ -1649,18 +1774,21 @@ impl PreviewController {
             )
     }
 
-    /// 候補の項目を積む。表示位置は**描画先ホストの左上**にする（コマンドパレットやキーからも
-    /// 開くので、マウスカーソル位置に出すと「別モニターのどこか」に開きうる, #867 と同じ判断。
-    /// 右クリックで開いた場合もプレビューの角なので、目線からは遠くない）——そちらは
-    /// [`popup_anchor`](Self::popup_anchor) が決める。
+    /// Stacks the candidate items. The display position is **the top-left of the drawing-target
+    /// host** (it is also opened from the command palette and keys, so showing it at the mouse
+    /// cursor position could open it "somewhere on another monitor"; the same judgment as #867.
+    /// Even when opened by right-click it is at the preview's corner, so it is not far from the
+    /// line of sight) — that is decided by [`popup_anchor`](Self::popup_anchor).
     ///
-    /// `WindowState` を触らないので、ポップアップの「開く前」の区間から呼べる（#1725）。
+    /// It does not touch `WindowState`, so it can be called from the popup's "before opening"
+    /// stretch (#1725).
     fn build_encoding_menu(
         builder: crate::presentation::components::menu_builder::MenuBuilder,
         source: &PreviewTextSource,
         current: Option<TextEncoding>,
     ) -> crate::presentation::components::menu_builder::MenuBuilder {
-        // 先頭は「自動判別へ戻す」。判別結果を併記して、戻したときに何になるかを見せる。
+        // The first is "return to automatic detection". The detection result is shown alongside, to
+        // show what it would become when returned.
         let mut builder = builder.add_check_item(
             menu::ENCODING_CMD_FIRST,
             &crate::fl!(
@@ -1682,20 +1810,23 @@ impl PreviewController {
         builder
     }
 
-    /// プレビュー本文の右クリックメニュー（#2002）。
+    /// The right-click menu of the preview body (#2002).
     ///
-    /// #1362 の時点では右クリックがそのまま文字コードの候補を開いていたが、本文に対する操作が
-    /// 2 つになったのでいったんメニューを挟む。文字コードの候補は
-    /// [`build_encoding_menu`](Self::build_encoding_menu) をサブメニューとして提げるので、
-    /// **右クリックから文字コードを選ぶまでの手数は 1 つしか増えない**。
+    /// At the time of #1362 the right-click opened the character-encoding candidates directly, but
+    /// since there are now two operations on the body, a menu is interposed. The character-encoding
+    /// candidates hang from [`build_encoding_menu`](Self::build_encoding_menu) as a submenu, so
+    /// **the number of steps from the right-click to choosing a character encoding increases by
+    /// only one**.
     ///
-    /// 「本文をすべて読み込む」は打ち切られているときだけ有効にする。ここは押した時点の状態を
-    /// 見られる唯一の場所で、コマンド（`preview-load-full`）側は `CommandContext` にプレビューの
-    /// 内部状態を持ち込まないためトーストで返す（#1361 と同じ切り分け）。
+    /// "Load the Whole Text" is enabled only when truncated. This is the only place that can see
+    /// the state at the time of pressing, and the command (`preview-load-full`) side returns with a
+    /// toast so as not to bring the preview's internal state into `CommandContext` (the same
+    /// division as #1361).
     ///
     /// # Safety
     ///
-    /// [`open_encoding_menu`](Self::open_encoding_menu) と同じ（UI スレッドから、投函経由で）。
+    /// The same as [`open_encoding_menu`](Self::open_encoding_menu) (from the UI thread, via
+    /// posting).
     pub unsafe fn open_context_menu(window: HWND) {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::components::popup_menu::MenuPopupStyle;
@@ -1705,12 +1836,13 @@ impl PreviewController {
             popup_host::with_state(
                 window,
                 |state| {
-                    // スライドショーのチェック状態（#2015）。ポップアップを開く前の区間で
-                    // 読む（`WindowState` を渡せるのはここまで）。
+                    // The slideshow's check state (#2015). Read it in the stretch before the popup
+                    // opens (this is as far as `WindowState` can be passed).
                     let slideshow_running = super::SlideshowController::is_running(state);
-                    // 画像を映しているなら画像の操作を並べる（#1488）。**開く直前にホストへ
-                    // 訊く**——`WM_CONTEXTMENU` から投函されるまでの間に内容が差し替わりうる
-                    // ので、押した時点の種別を載せて運ぶと食い違う。
+                    // If an image is shown, line up the image operations (#1488). **Ask the host
+                    // right before opening** — the content can be swapped between `WM_CONTEXTMENU`
+                    // and the posting, so carrying along the kind at the time of pressing would
+                    // mismatch.
                     let shows_image = Self::is_active(state)
                         && state
                             .ui
@@ -1734,11 +1866,12 @@ impl PreviewController {
                             PopupRequest::new(builder, window, anchor).with_data(opened_at),
                         );
                     }
-                    // プレビューを閉じているならメニューそのものが無意味（送りも効かない）。
-                    // **文言は「先にプレビューを表示してください」。** ここは #1408 で
-                    // 「テキストを映していない」から「ペインが閉じている」へ意味が変わった
-                    // ので、文字コードの文言（`toast-preview-encoding-unavailable`）のままだと
-                    // 閉じているのに「テキストを表示しているときだけです」と出る。
+                    // If the preview is closed, the menu itself is meaningless (the advance does
+                    // not work either). **The wording is "Show the preview pane first".** In
+                    // #1408 the meaning here changed from "text is not shown" to "the pane is
+                    // closed", so with the character-encoding wording
+                    // (`toast-preview-encoding-unavailable`) as it was, "A text encoding can only
+                    // be picked while text is shown" would appear even though it is closed.
                     if !Self::is_active(state) {
                         if let Some(toast) = &mut state.ui.toast_manager {
                             toast.show(ToastOptions::warning(crate::fl!(
@@ -1749,12 +1882,14 @@ impl PreviewController {
                     }
                     let source = state.ui.layout_state.preview_text_source.clone();
                     let Some(source) = source else {
-                        // テキストでも画像でもない（`IPreviewHandler` に委ねる PDF / Office、
-                        // フォルダー情報、複数選択ダイジェスト、「プレビューできません」）。
-                        // **文字コードと全文読み込みは出せないが、送りは出せる**——送りは映して
-                        // いる内容ではなく一覧のカーソルに対する操作だから。ここで何も出さずに
-                        // 帰ると、既定キーを配っていない以上 PDF を送り読みする入口が
-                        // コマンドパレットだけになる（#1408）。
+                        // Neither text nor an image (a PDF / Office file delegated to
+                        // `IPreviewHandler`, folder information, the multi-selection digest,
+                        // "cannot be previewed"). **The character encoding and the full-text load
+                        // cannot be offered, but the advance can** — the advance is an operation
+                        // on the list's cursor, not on the content being shown. If nothing were
+                        // shown here and it returned, then since no default key is assigned, the
+                        // only entrance for paging through PDFs would be the command palette
+                        // (#1408).
                         let anchor = Self::popup_anchor(state, window);
                         let theme = &state.ui.theme_state.theme;
                         let builder = MenuBuilder::new_popup()
@@ -1764,9 +1899,10 @@ impl PreviewController {
                                 theme.scale(16),
                             ))
                             .with_style(MenuPopupStyle::from_theme(theme));
-                        // 除外パターンで止めているなら「読み込む」を先頭に出す（#1471）。
-                        // 止めていないときは項目ごと出さない（無効項目を常設すると、PDF や
-                        // フォルダー情報のたびに意味の無い行が並ぶ）。
+                        // If it is stopped by an exclusion pattern, show "Load This File" at the
+                        // top (#1471). When it is not stopped, do not show the item at all (a
+                        // permanent disabled item would put a meaningless row for every PDF or
+                        // folder information).
                         let builder = if state.ui.layout_state.preview_deferred.is_some() {
                             builder
                                 .add_item(
@@ -1789,7 +1925,8 @@ impl PreviewController {
                     let theme = &state.ui.theme_state.theme;
                     let icon_style = MenuIconStyle::from_tokens(theme.colors(), theme.scale(16));
                     let style = MenuPopupStyle::from_theme(theme);
-                    // サブメニューにも同じ体裁を配る（親から継がない）。
+                    // Hand the same styling to the submenu too (it is not inherited from the
+                    // parent).
                     let encodings = MenuBuilder::new_popup()
                         .ok()?
                         .with_icon_style(icon_style)
@@ -1800,8 +1937,9 @@ impl PreviewController {
                         .ok()?
                         .with_icon_style(icon_style)
                         .with_style(style);
-                    // 選択範囲のコピー（#2003）。先頭項目。**開く直前にホストへ訊く**
-                    // ——`shows_image` と同じ理由（投函までの間に内容が差し替わりうる）。
+                    // Copy the selection range (#2003). The first item. **Ask the host right before
+                    // opening** — the same reason as `shows_image` (the content can be swapped
+                    // before the posting).
                     let has_text_selection = state
                         .ui
                         .ui_components
@@ -1823,9 +1961,11 @@ impl PreviewController {
                     builder = builder
                         .add_separator()
                         .add_submenu(encodings, &crate::fl!("menu-preview-encoding"));
-                    // プレビューの送り（#1408）。画像側（`build_image_menu`）と同じ 2 項目。
+                    // The preview advance (#1408). The same 2 items as the image side
+                    // (`build_image_menu`).
                     builder = Self::build_advance_items(builder.add_separator(), slideshow_running);
-                    // 開いた時点のプレビューを持ち越す（`apply_preview_menu_choice` 参照）。
+                    // Carry over the preview at the time of opening (see
+                    // `apply_preview_menu_choice`).
                     let opened_at = state.ui.layout_state.preview_generation;
                     Some(PopupRequest::new(builder, window, anchor).with_data(opened_at))
                 },
@@ -1837,8 +1977,8 @@ impl PreviewController {
         }
     }
 
-    /// ポップアップを出す画面座標（描画先ホストの左上から少し内側）。ホストがまだ無ければ
-    /// ウィンドウの左上へ落とす。
+    /// The screen coordinates at which to show the popup (slightly inside the top-left of the
+    /// drawing-target host). If there is no host yet, it falls to the window's top-left.
     fn popup_anchor(state: &mut WindowState, window: HWND) -> (i32, i32) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -1854,18 +1994,19 @@ impl PreviewController {
             .unwrap_or(window);
 
         let mut rect = RECT::default();
-        // SAFETY: 有効なウィンドウハンドルと、書き込み先の RECT を渡している。
+        // SAFETY: Passes a valid window handle and a RECT to write into.
         if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
             return (0, 0);
         }
         (rect.left + offset, rect.top + offset)
     }
 
-    /// 保持している生バイト列を指定の文字コードで復号し直して描き直す（#1361）。
+    /// Decodes the held raw bytes again with the specified character encoding and redraws (#1361).
     ///
-    /// `forced` が `None`（自動判別へ戻す）のときは、判別をやり直さず**届いた時点の結論**
-    /// （[`PreviewTextSource::detected`]）を使う。判別に必要な ANSI コードページは OS に触れる
-    /// infrastructure 層でしか引けないため、ここで判別を再現しようとすると既定値がずれる。
+    /// When `forced` is `None` (return to automatic detection), it does not redo the detection but
+    /// uses **the conclusion at the time of arrival** ([`PreviewTextSource::detected`]). The ANSI
+    /// code page needed for detection can only be looked up in the infrastructure layer, which
+    /// touches the OS, so trying to reproduce the detection here would make the default drift.
     fn apply_encoding(state: &mut WindowState, forced: Option<TextEncoding>) {
         let Some(source) = state.ui.layout_state.preview_text_source.clone() else {
             return;
@@ -1884,17 +2025,20 @@ impl PreviewController {
         Self::show_text(state, decoded);
     }
 
-    /// 復号済みテキストをホストへ描き、詳細ストリップの「文字コード」行を更新する。
+    /// Draws the decoded text to the host and updates the details strip's "Encoding" row.
     fn show_text(state: &mut WindowState, text: PreviewText) {
         let encoding = text.encoding;
         let body = Self::text_body(text, Self::can_load_more(state));
-        // 本文を EDIT へ載せる費用は UI スレッドで約 93 ms/MiB（#2002 の実測）。既定の 256KiB
-        // なら 32 ms で気付かないが、全文読み込み後は 1 秒近く固まる。**全文読み込みのときだけ**
-        // 砂時計を出す（毎回出すと選択を動かすたびにカーソルが点滅する）。
+        // The cost of placing the body into the EDIT is about 93 ms/MiB on the UI thread (measured
+        // in #2002). With the default 256KiB it is 32 ms and unnoticeable, but after a full-text
+        // load it freezes for nearly a second. The hourglass is shown **only for the full-text
+        // load** (showing it every time would make the cursor flicker whenever the selection
+        // moves).
         //
-        // 判断の材料は**投入した要求の上限**で、本文の長さではない。長さで測ると、注記のぶんと
-        // 復号でバイト数が膨らむぶん（Shift_JIS は UTF-8 で 1.5 倍前後）で既定の上限を
-        // 普通に超え、避けたかった「選択のたびの点滅」がそのまま起きる。
+        // The basis for the decision is **the limit of the submitted request**, not the length of
+        // the body. Measuring by length, the note and the growth in bytes from decoding (Shift_JIS
+        // becomes about 1.5 times in UTF-8) would ordinarily exceed the default limit, and the
+        // "flicker on every selection" that was to be avoided would happen as it is.
         let full_load = state
             .ui
             .layout_state
@@ -1911,54 +2055,60 @@ impl PreviewController {
         }
     }
 
-    /// テキストの復号元と手動指定を捨てる（#1361）。表示対象が変わった / テキスト以外を表示した
-    /// ときに呼ぶ。これが `None` であること自体が「文字コードを指定できない状態」を意味する。
+    /// Discards the text's decoding source and the manual choice (#1361). Called when the
+    /// displayed target changed / something other than text was shown. This being `None` itself
+    /// means "a state in which the character encoding cannot be specified".
     fn forget_text_source(state: &mut WindowState) {
         state.ui.layout_state.preview_text_source = None;
         state.ui.layout_state.preview_encoding_override = None;
-        // 全文読み込み（#2002）の材料も一緒に捨てる。**要求だけ残すと、対象が変わった後の
-        // 「本文をすべて読み込む」が前のファイルを読みに行く。**
+        // Discard the material for the full-text load (#2002) too. **If only the request were
+        // left, "Load the Whole Text" after the target changed would go and read the previous
+        // file.**
         state.ui.layout_state.preview_request = None;
         state.ui.layout_state.preview_pending_encoding = None;
-        // 除外で預けた要求（#1471）も同じ。残すと、対象が変わった後の「読み込む」が前の
-        // ファイルを読みに行く。
+        // The request deferred by exclusion (#1471) is the same. If left, "Load This File" after
+        // the target changed would go and read the previous file.
         state.ui.layout_state.preview_deferred = None;
     }
 
-    /// プレビュー内容の生成が要るか。右ペインが可視のときだけ（#1531 で一本化）。
+    /// Whether generating the preview content is needed. Only when the right pane is visible
+    /// (unified in #1531).
     ///
-    /// もとは外部からの呼び出し元が無く私有だった（#1568）が、#1408 のプレビュー送り
-    /// （[`super::preview_advance_controller::PreviewAdvanceController`]）が「プレビューが
-    /// 動いているか」の判定にこれと同じ条件を要るため `pub(crate)` へ広げた。判定の複製は
-    /// 作らない。
+    /// It was originally private because there was no external caller (#1568), but the preview
+    /// advance of #1408 ([`super::preview_advance_controller::PreviewAdvanceController`]) needs
+    /// the same condition for the decision of "whether the preview is running", so it was widened
+    /// to `pub(crate)`. No duplicate of the decision is made.
     pub(crate) fn is_active(state: &WindowState) -> bool {
         state.ui.layout_state.preview_visible
     }
 
-    // ─── 内部ヘルパ ───────────────────────────────────────────────────────
+    // ─── Internal helpers ─────────────────────────────────────────────────
 
-    /// プレビュー要求の世代を進めて新しいターゲットを返す。以後、旧世代の結果は
-    /// `handle_preview_ready` の世代比較で破棄される。
+    /// Advances the preview request's generation and returns the new target. From then on, results
+    /// of the old generation are discarded by `handle_preview_ready`'s generation comparison.
     fn bump_generation(state: &mut WindowState) -> crate::application::preview::PreviewTarget {
         let g = &mut state.ui.layout_state.preview_generation;
         g.0 = g.0.wrapping_add(1);
         *g
     }
 
-    /// 現在の要求を無効化する（世代を進め、in-flight ジョブをキャンセルする）。対象なしへの
-    /// 遷移で、キュー済み・実行中の旧ジョブ結果が採用されないようにする。
+    /// Invalidates the current request (advances the generation and cancels the in-flight job).
+    /// On the transition to no target, it keeps the result of an old queued or running job from
+    /// being adopted.
     ///
-    /// `pub` だったのは `QuickLookController` が閉じるときに呼んでいたためで、#1531 でその
-    /// 呼び出し元ごと無くなったので私有へ戻した。
+    /// It was `pub` because `QuickLookController` called it when closing, and since that caller
+    /// went away in #1531, it was returned to private.
     fn invalidate(state: &mut WindowState) {
         Self::bump_generation(state);
         Self::cancel_in_flight(state);
-        // 表示していたテキストはもう対象ではないので、文字コードの指定も一緒に捨てる（#1361）。
+        // The text that was shown is no longer the target, so the character-encoding choice is
+        // discarded with it (#1361).
         Self::forget_text_source(state);
     }
 
-    /// ホスト未生成なら生成する。配色は生成時点のテーマから導出して渡す（#1109）。以降のテーマ
-    /// 変更は `LayoutController::apply_theme_all` が `PreviewHost::apply_theme` で配る。
+    /// Creates the host if it has not been created. The colors are derived from the theme at the
+    /// time of creation and passed in (#1109). Later theme changes are distributed by
+    /// `LayoutController::apply_theme_all` via `PreviewHost::apply_theme`.
     fn ensure_host(state: &mut WindowState, window: HWND) {
         if state.ui.ui_components.preview_host.is_none() {
             let colors = PreviewColors::from_tokens(
@@ -1966,7 +2116,8 @@ impl PreviewController {
                 state.ui.theme_state.theme.is_dark(),
             );
             if let Ok(mut host) = PreviewHost::create(window, colors) {
-                // 見出しの文言と映すタブ（起動時の復元で詳細タブが保存されていた場合を含む）。
+                // The headings' wording and the tab to show (including the case where the Details
+                // tab was saved in the restoration at startup).
                 host.set_tab_labels(
                     crate::fl!("info-tab-details"),
                     crate::fl!("info-tab-preview"),
@@ -1977,7 +2128,7 @@ impl PreviewController {
         }
     }
 
-    /// in-flight プレビュージョブがあればキャンセルする。
+    /// Cancels the in-flight preview job, if there is one.
     fn cancel_in_flight(state: &mut WindowState) {
         if let Some(old) = state.ui.layout_state.preview_in_flight.take()
             && let Some(jm) = state.services.job_manager.as_ref()
@@ -1986,14 +2137,14 @@ impl PreviewController {
         }
     }
 
-    /// ホストへメッセージ（淡色中央）を表示する。
+    /// Shows a message (dimmed, centered) in the host.
     fn show_message(state: &mut WindowState, message: String) {
         if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
             host.set_content(PreviewContent::Message(message));
         }
     }
 
-    /// クライアント全体でレイアウトし直す（ホストの配置/表示はレイアウトが担う）。
+    /// Lays out the whole client again (the host's placement/visibility is the layout's job).
     fn relayout(state: &mut WindowState, window: HWND) {
         use crate::presentation::windows::main_window_layout::MainWindowLayout;
         unsafe {
@@ -2008,18 +2159,20 @@ impl PreviewController {
         }
     }
 
-    /// 解決結果を描画内容へ変換する（i18n はここで済ませ、コンポーネントは i18n 非依存に保つ）。
+    /// Converts the resolved result into drawable content (i18n is finished here, keeping the
+    /// component independent of i18n).
     fn map_result(result: PreviewResult) -> PreviewContent {
         match result {
             PreviewResult::Image(bmp) => PreviewContent::Image(bmp),
-            // 通常はここへ来ない（テキストは `handle_preview_ready` が復号元ごと憶えるため
-            // 手前で分岐する）。到達しても同じ本文になるよう、整形は `text_body` に一本化する。
-            // ここは `WindowState` を持たないので、注記は「まだ読める」側で出す（#2002）——
-            // 全文の上限まで読んだ結果がこの経路へ来ることは無い。
+            // Normally it does not come here (text branches off earlier, because
+            // `handle_preview_ready` remembers it together with the decoding source). The
+            // formatting is unified in `text_body` so that the same body results even if it is
+            // reached. This has no `WindowState`, so the note is shown on the "can still be read"
+            // side (#2002) — a result read up to the full-text limit never comes to this route.
             PreviewResult::Text(t) => PreviewContent::Text(Self::text_body(t, true)),
-            // OS の IPreviewHandler でホストする（PDF 等、#849）。実ホスティングは PreviewHost が
-            // ワーカースレッドに行わせ（#1363）、失敗時・無応答時は同梱のフォールバック
-            // （メタ表示）へ落とす。
+            // Host it with the OS's IPreviewHandler (PDF etc., #849). PreviewHost has the actual
+            // hosting done on a worker thread (#1363), and on failure or non-response it falls
+            // back to the bundled fallback (meta display).
             PreviewResult::Handler(h) => {
                 let unresponsive = crate::application::preview::PreviewMeta {
                     reason: MetaReason::HandlerUnresponsive,
@@ -2038,12 +2191,13 @@ impl PreviewController {
         }
     }
 
-    /// 表示する本文（末尾の「…（以下省略）」注記まで）。初回表示と文字コード指定後の再表示
-    /// （#1361）で同じ整形を通す。
+    /// The body to display (up to the "…(truncated …)" note at the end). The initial display and
+    /// the redisplay after a character-encoding choice (#1361) go through the same formatting.
     ///
-    /// `can_load_more` は「本文をすべて読み込む」でまだ先が読めるか（#2002）。**注記の文言を
-    /// 分けるのは、行き止まりに「全部読めます」と書かないため**——全文の上限でも切れている
-    /// ファイルは、何度読み直しても同じところで止まる。
+    /// `can_load_more` is whether more can still be read with "Load the Whole Text" (#2002).
+    /// **The note's wording is split so as not to write "you can read it all" at a dead end** — a
+    /// file that is cut off even at the full-text limit stops at the same place however many
+    /// times it is re-read.
     fn text_body(text: PreviewText, can_load_more: bool) -> String {
         let mut body = text.text;
         if text.truncated {
@@ -2057,11 +2211,12 @@ impl PreviewController {
         body
     }
 
-    /// 「本文をすべて読み込む」でまだ先が読めるか（#2002）。
+    /// Whether more can still be read with "Load the Whole Text" (#2002).
     ///
-    /// 判断の材料は**いま投入してある要求の上限**で、打ち切りの有無ではない。全文の上限で
-    /// 読んだうえで切れているなら、読み直しても同じ位置で止まる。要求を憶えていない
-    /// （テキストを映していない）ときは、注記も出ないので値は使われない。
+    /// The basis for the decision is **the limit of the request currently submitted**, not whether
+    /// it was truncated. If it was read at the full-text limit and is still cut off, re-reading
+    /// stops at the same position. When the request is not remembered (text is not shown), no note
+    /// is shown either, so the value is not used.
     fn can_load_more(state: &WindowState) -> bool {
         state
             .ui
@@ -2071,10 +2226,11 @@ impl PreviewController {
             .is_some_and(|r| r.text_limit < TEXT_PREVIEW_FULL_LIMIT_BYTES)
     }
 
-    /// メタ情報を描画内容（`PreviewContent::Meta`）へ変換する（i18n 済み）。フォールバック表示と
-    /// 通常のメタ表示で共有する。
+    /// Converts the meta information into drawable content (`PreviewContent::Meta`) (already
+    /// localized). Shared by the fallback display and the ordinary meta display.
     fn meta_content(m: crate::application::preview::PreviewMeta) -> PreviewContent {
-        // 実機検証の観測点（`RUST_LOG=debug`）。メタ表示の文言は自前描画で、外からは読めない。
+        // An observation point for verification on a real machine (`RUST_LOG=debug`). The meta
+        // display's wording is custom-drawn and cannot be read from outside.
         log::debug!(
             "preview: meta fallback reason={:?} path={}",
             m.reason,
@@ -2083,9 +2239,10 @@ impl PreviewController {
         Self::meta_content_unlogged(m)
     }
 
-    /// [`Self::meta_content`] のうち、ログを出さない本体。ハンドラーへ**預けるだけ**の
-    /// フォールバック（#1363。出すかどうかはホストが決め、出したときにホストがログを出す）は
-    /// こちらで組む——組んだ時点でログを出すと、映していないメタ表示を観測点が報告する。
+    /// The body of [`Self::meta_content`] that does not emit the log. A fallback that is **only
+    /// handed over** to the handler (#1363; the host decides whether to show it and logs when it
+    /// does) is built here — if the log were emitted at the time of building, the observation
+    /// point would report a meta display that was not shown.
     fn meta_content_unlogged(m: crate::application::preview::PreviewMeta) -> PreviewContent {
         let reason = match m.reason {
             MetaReason::Unsupported => crate::fl!("preview-meta-unsupported"),
@@ -2106,7 +2263,7 @@ impl PreviewController {
             }
         };
         let lines = vec![reason, format_size(m.size)];
-        // 実ファイル（非仮想）のみシステムアイコンを引ける。
+        // The system icon can be looked up only for a real file (non-virtual).
         let icon_path = (!m.is_virtual).then(|| m.path.clone());
         PreviewContent::Meta {
             icon_path,
@@ -2116,13 +2273,15 @@ impl PreviewController {
     }
 }
 
-/// プレビューの**見出し**に出す名前を無害化する（#1987）。
+/// Neutralizes the name shown in the preview's **heading** (#1987).
 ///
-/// 効かせるのは見出しだけで、[`PreviewContent::Text`] の本文には通さない。あちらはファイルの
-/// 中身で、正当な右横書きの文書が双方向制御文字を持っている——本文まで開くと `<U+202B>` が
-/// 散らばった読めない塊になる。`text_draw::draw_text` へ一律に仕込めない理由がここにある。
+/// It applies only to the heading, and is not passed through the body of
+/// [`PreviewContent::Text`]. The body is the file's contents, and a legitimate right-to-left
+/// document has bidirectional control characters — opening up the body too would turn it into an
+/// unreadable mass scattered with `<U+202B>`. That is the reason it cannot be built uniformly into
+/// `text_draw::draw_text`.
 ///
-/// 呼ばれるのは選択が変わったときだけなので、確保の有無は測るまでもない。
+/// It is called only when the selection changes, so whether it allocates is not worth measuring.
 fn safe_title(name: String) -> String {
     crate::domain::suspicious_name::display_safe(&name).into_owned()
 }
@@ -2132,11 +2291,13 @@ mod tests {
     use super::*;
     use crate::presentation::windows::window_state::DirectoryListingController;
 
-    /// #1987: 詳細ストリップの見出し（ファイル名）で双方向制御文字を開く。
+    /// #1987: Opens up bidirectional control characters in the details strip's heading (the file
+    /// name).
     ///
-    /// 本文（[`PreviewContent::Text`]）には通さない。あちらはファイルの中身で、正当な
-    /// 右横書きの文書が双方向制御文字を持っている——見出しと本文を同じ関数で塗ると、
-    /// アラビア語やヘブライ語の文書が `<U+202B>` の散らばった塊になる。
+    /// It is not passed through the body ([`PreviewContent::Text`]). The body is the file's
+    /// contents, and a legitimate right-to-left document has bidirectional control characters — if
+    /// the heading and the body were painted by the same function, an Arabic or Hebrew document
+    /// would become a mass scattered with `<U+202B>`.
     #[test]
     fn the_preview_heading_opens_bidi_controls() {
         let details = PreviewController::build_details(&crate::domain::file_system::FileItem::new(
@@ -2153,11 +2314,12 @@ mod tests {
         attach_mock_list_view, create_test_state, mk_item, push_second_pane,
     };
 
-    /// ポップアップの並びと index → 指定の対応が一致していること（#1361）。
+    /// The popup's order and the index → choice mapping agree (#1361).
     ///
-    /// ずれると「選んだのと違う文字コードで読み直す」形で現れ、しかも化けたまま表示されるので
-    /// 気付きにくい。`show_encoding_menu` が項目を積む式（先頭に自動判別、以降
-    /// [`TextEncoding::MENU_CANDIDATES`] の順）と同じ形でなぞる。
+    /// If they drift apart it shows up as "re-reading with a character encoding different from
+    /// the one chosen", and since it is displayed garbled it is hard to notice. It traces in the
+    /// same shape as the expression by which `show_encoding_menu` stacks the items (automatic
+    /// detection first, then the order of [`TextEncoding::MENU_CANDIDATES`]).
     #[test]
     fn encoding_index_matches_the_popup_order() {
         assert_eq!(PreviewController::encoding_for_index(0), Some(None));
@@ -2165,15 +2327,15 @@ mod tests {
             assert_eq!(
                 PreviewController::encoding_for_index(index + 1),
                 Some(Some(*encoding)),
-                "index {} は {} を指すこと",
+                "index {} should point at {}",
                 index + 1,
                 encoding.label()
             );
         }
     }
 
-    /// 候補の末尾より後ろの index は何も指さないこと。帯（16 枠）は候補より広いので、
-    /// 帯の中でも候補の無い index が届きうる。
+    /// An index beyond the end of the candidates points at nothing. The band (16 slots) is wider
+    /// than the candidates, so even within the band an index with no candidate can arrive.
     #[test]
     fn index_beyond_the_candidates_selects_nothing() {
         assert_eq!(
@@ -2186,14 +2348,15 @@ mod tests {
         );
     }
 
-    /// ポップアップに積む id が帯へ収まること（#1361）。溢れると末尾の候補の id が隣の帯へ
-    /// はみ出し、`command_bands_are_mutually_disjoint` が守る境界の外で誤発火する。
+    /// The ids stacked into the popup fit in the band (#1361). If they overflow, the last
+    /// candidate's id spills into the neighboring band and misfires outside the boundary that
+    /// `command_bands_are_mutually_disjoint` guards.
     #[test]
     fn every_popup_item_stays_inside_the_band() {
         let last_id = menu::ENCODING_CMD_FIRST + TextEncoding::MENU_CANDIDATES.len();
         assert!(
             last_id <= menu::ENCODING_CMD_LAST,
-            "候補 {} 件（＋自動判別）が帯（{:#x}..={:#x}）へ収まらない",
+            "{} candidates (+ automatic detection) do not fit in the band ({:#x}..={:#x})",
             TextEncoding::MENU_CANDIDATES.len(),
             menu::ENCODING_CMD_FIRST,
             menu::ENCODING_CMD_LAST
@@ -2204,7 +2367,7 @@ mod tests {
         );
     }
 
-    // ─── フォルダー移動への追随（#1569）───────────────────────────────────
+    // ─── Following folder navigation (#1569) ──────────────────────────────
 
     fn dir_item(name: &str) -> FileItem {
         FileItem::new(
@@ -2217,8 +2380,8 @@ mod tests {
         )
     }
 
-    /// プレビューを開いた状態を作る。ホストは生成しない（描画先が無くても、何を出す対象に
-    /// したかは `preview_shown` に出る）。
+    /// Builds a state with the preview open. The host is not created (even without a drawing
+    /// target, what was made the thing to show appears in `preview_shown`).
     fn state_with_preview_open() -> WindowState {
         let mut state = create_test_state();
         attach_mock_list_view(&mut state);
@@ -2226,9 +2389,9 @@ mod tests {
         state
     }
 
-    // ─── 本文の全文読み込み（#2002）─────────────────────────────────────
+    // ─── Full-text load of the body (#2002) ───────────────────────────────
 
-    /// 「打ち切られたテキストを映している」状態を組む。`limit` はその本文を読んだときの上限。
+    /// Builds a "showing truncated text" state. `limit` is the limit at which that body was read.
     fn state_showing_truncated_text(limit: usize) -> WindowState {
         let mut state = state_with_preview_open();
         let fs = state.ui.pane_manager.panes[0]
@@ -2262,10 +2425,11 @@ mod tests {
             .map(|r| r.text_limit)
     }
 
-    /// 全文読み込みは**同じ要求を大きい上限で投げ直す**。
+    /// The full-text load **throws the same request again with a larger limit**.
     ///
-    /// 上限を積み替えていないと、読み直しても同じ 256KiB が返る。しかも `truncated` は正しく
-    /// 立ち続けるので、注記の見た目だけでは「押しても何も起きない」に見えない。
+    /// If the limit is not swapped in, the same 256KiB comes back even after re-reading. And
+    /// `truncated` correctly stays set, so from the look of the note alone it does not look like
+    /// "pressing it does nothing".
     #[test]
     fn loading_the_whole_text_reissues_the_request_with_the_larger_limit() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
@@ -2276,11 +2440,12 @@ mod tests {
         assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
         assert_ne!(
             state.ui.layout_state.preview_generation, before,
-            "投げ直したなら世代が進んでいること（進めないと遅延到着の旧結果を採ってしまう）"
+            "if it was thrown again, the generation should have advanced (otherwise a late-arriving old result would be taken)"
         );
     }
 
-    /// 打ち切られていない本文では投げ直さない（読み直しても 1 文字も増えない）。
+    /// A body that is not truncated is not thrown again (re-reading would not add a single
+    /// character).
     #[test]
     fn a_body_that_is_not_truncated_is_not_reissued() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
@@ -2295,10 +2460,12 @@ mod tests {
         assert_eq!(state.ui.layout_state.preview_generation, before);
     }
 
-    /// **既に全文の上限で読んだうえで切れている本文も投げ直さない。**
+    /// **A body that was already read at the full-text limit and is still cut off is not thrown
+    /// again either.**
     ///
-    /// ここを塞がないと、押すたびに同じ 8MiB を読み直して同じ位置で切れる——押した費用
-    /// （読み取り＋復号＋UI スレッドでの流し込み）だけを払って表示は 1 文字も変わらない。
+    /// Unless this is blocked, every press re-reads the same 8MiB and cuts at the same position —
+    /// only the cost of pressing (reading + decoding + feeding on the UI thread) is paid while the
+    /// display does not change by a single character.
     #[test]
     fn a_body_already_read_at_the_full_limit_is_not_reissued() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_FULL_LIMIT_BYTES);
@@ -2309,11 +2476,12 @@ mod tests {
         assert_eq!(state.ui.layout_state.preview_generation, before);
     }
 
-    /// 手で選んだ文字コード（#1361）は全文読み込みを跨いで残る。
+    /// A character encoding chosen by hand (#1361) survives across the full-text load.
     ///
-    /// 同じファイルの読み直しなので、Shift_JIS を選んだ直後に全文を読んだだけで自動判別へ
-    /// 戻るのは指定の取り消しに見える。**預けるのは投入時、戻すのは結果の到着時**なので
-    /// 両端を続けてなぞる。
+    /// It is a re-read of the same file, so returning to automatic detection just by reading the
+    /// full text right after choosing Shift_JIS would look like the choice being reset. **It is
+    /// stored at submission and restored at the arrival of the result**, so both ends are traced
+    /// in a row.
     #[test]
     fn a_manual_encoding_survives_loading_the_whole_text() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
@@ -2323,10 +2491,11 @@ mod tests {
         assert_eq!(
             state.ui.layout_state.preview_pending_encoding,
             Some(TextEncoding::ShiftJis),
-            "投入時に預けること（`forget_text_source` が現在の指定を捨てるので、預けないと消える）"
+            "it should be stored at submission (`forget_text_source` discards the current choice, so unless stored it vanishes)"
         );
 
-        // 全文の結果が届いた体で受ける。世代は投げ直しで進んでいるので、いまの値を使う。
+        // Receive it as if the full-text result had arrived. The generation advanced on the
+        // re-throw, so use the current value.
         let payload = crate::application::job_manager::PreviewReadyPayload {
             job_id: crate::application::job_manager::JobId::from_raw(1),
             target: state.ui.layout_state.preview_generation,
@@ -2341,21 +2510,22 @@ mod tests {
         assert_eq!(
             state.ui.layout_state.preview_encoding_override,
             Some(TextEncoding::ShiftJis),
-            "届いた側で戻すこと"
+            "it should be restored on the arriving side"
         );
         assert_eq!(
             state.ui.layout_state.preview_pending_encoding, None,
-            "一度使った引き継ぎは持ち越さない（次の選択の表示に効いてしまう）"
+            "a carry-over, once used, is not carried forward (it would affect the next selection's display)"
         );
     }
 
-    // ─── 画像プレビューの操作（#1488）───────────────────────────────────────
+    // ─── Image preview operations (#1488) ─────────────────────────────────
 
-    /// **6 つの id が 6 つの操作へ 1 対 1 で写る。**
+    /// **The 6 ids map one-to-one to the 6 operations.**
     ///
-    /// 2 つの id が同じ操作を指していても（右回転の行に左回転を書いても）コンパイルは通り、
-    /// メニューも普通に開く。押して初めて「右のつもりが左へ回る」と分かる種類の間違いなので、
-    /// ここで全単射を固定する。
+    /// Even if two ids point at the same operation (even if a rotate-left is written in the
+    /// rotate-right row), it compiles, and the menu opens normally. It is the kind of mistake you
+    /// only notice on pressing, as "meant right but it turns left", so the bijection is pinned
+    /// down here.
     #[test]
     fn each_image_menu_id_maps_to_its_own_operation() {
         let pairs = [
@@ -2373,17 +2543,18 @@ mod tests {
                 "id={id}"
             );
         }
-        // 写る先が重なっていない（＝2 つの項目が同じ操作になっていない）。
+        // The targets do not overlap (= no two items become the same operation).
         let mut ops: Vec<ImageOp> = pairs.iter().map(|(_, op)| *op).collect();
         let before = ops.len();
         ops.dedup();
-        assert_eq!(ops.len(), before, "同じ操作を指す id がある");
+        assert_eq!(ops.len(), before, "some id points at the same operation");
     }
 
-    /// **画像以外のプレビュー項目は画像操作へ落ちない。**
+    /// **Preview items other than images do not fall into image operations.**
     ///
-    /// とくに「画像をコピー」は別の枝（[`PreviewController::copy_image`]）が拾う。ここへ
-    /// 混ざると、コピーのつもりで押した項目が絵を回すだけになる。
+    /// In particular "Copy Image" is picked up by a different branch
+    /// ([`PreviewController::copy_image`]). If it got mixed in here, the item pressed to copy
+    /// would merely rotate the picture.
     #[test]
     fn the_other_preview_commands_are_not_image_operations() {
         for id in [
@@ -2397,19 +2568,20 @@ mod tests {
             assert_eq!(
                 PreviewController::image_op_for_command(id),
                 None,
-                "id={id} は画像操作ではない"
+                "id={id} is not an image operation"
             );
         }
     }
 
-    // ─── プレビューの送り（#1408）─────────────────────────────────────────
+    // ─── Preview advance (#1408) ──────────────────────────────────────────
 
-    /// プレビューの右クリックメニューから選んだ送りコマンドが、`apply_preview_menu_choice`
-    /// を経由して実際にカーソルを動かすところまで届くこと。
+    /// The advance command chosen from the preview's right-click menu reaches, via
+    /// `apply_preview_menu_choice`, the point of actually moving the cursor.
     ///
-    /// このメニューは `popup_host` が選ばれた `cmd` を直接返す作りで `WM_COMMAND` を通らない
-    /// （`command_handler/view.rs` の腕とはディスパッチ経路が別）ため、
-    /// `apply_preview_menu_choice` 側の分岐が落ちていると、右クリックから選んでも何も起きない。
+    /// This menu is built so that `popup_host` returns the chosen `cmd` directly and does not go
+    /// through `WM_COMMAND` (the dispatch route is separate from the arm in
+    /// `command_handler/view.rs`), so if the branch on the `apply_preview_menu_choice` side is
+    /// missing, nothing happens even when it is chosen from the right-click.
     #[test]
     fn the_context_menu_ids_reach_the_advance() {
         let mut state = state_with_preview_open();
@@ -2431,28 +2603,29 @@ mod tests {
         assert_eq!(
             focused_index(&state),
             Some(1),
-            "IDM_PREVIEW_NEXT がカーソルを次のファイルへ送ること"
+            "IDM_PREVIEW_NEXT should advance the cursor to the next file"
         );
     }
 
-    // ─── スライドショーの開始/停止（#2015）─────────────────────────────────
+    // ─── Slideshow start/stop (#2015) ─────────────────────────────────────
 
-    /// スライドショーの開始/停止は世代の関門より前にあるので、開いている間に世代が
-    /// 進んでいても選択が効くこと。
+    /// Starting/stopping the slideshow comes before the generation gate, so the choice takes
+    /// effect even if the generation advanced while the menu was open.
     ///
-    /// **`apply_preview_menu_choice` の世代チェックの後ろへ置くと落ちる**——走行中は tick の
-    /// たびに世代が進むので、後ろに置くと右クリックから二度と止められなくなる。
+    /// **It fails if placed after the generation check in `apply_preview_menu_choice`** — while
+    /// running, the generation advances on every tick, so placing it after would make it
+    /// impossible to ever stop from the right-click.
     #[test]
     fn the_slideshow_menu_choice_survives_a_generation_change() {
         let mut state = state_with_preview_open();
         navigate(&mut state, vec![mk_item("first.txt")], "first.txt");
         selection_changed(&mut state);
         let opened_at = state.ui.layout_state.preview_generation;
-        // 開いている間に世代が進んだ、を作る。
+        // Create "the generation advanced while it was open".
         PreviewController::bump_generation(&mut state);
         assert_ne!(
             state.ui.layout_state.preview_generation, opened_at,
-            "前提: 世代が進んでいる"
+            "premise: the generation has advanced"
         );
 
         PreviewController::apply_preview_menu_choice(
@@ -2464,13 +2637,13 @@ mod tests {
 
         assert!(
             state.ui.layout_state.slideshow.is_some(),
-            "世代が変わっていても開始/停止は効くこと"
+            "start/stop should take effect even though the generation changed"
         );
     }
 
-    // ─── ポップアップを開いてから閉じるまでの入れ替わり（PR#2008 レビュー P2）─────
+    // ─── Swapping between opening and closing the popup (PR#2008 review P2) ──
 
-    /// メニューを開いた時点のプレビューに対してなら、選んだ操作が効く。
+    /// Against the preview at the time the menu was opened, the chosen operation takes effect.
     #[test]
     fn a_menu_choice_applies_to_the_preview_it_was_opened_for() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
@@ -2486,16 +2659,17 @@ mod tests {
         assert_eq!(request_limit(&state), Some(TEXT_PREVIEW_FULL_LIMIT_BYTES));
     }
 
-    /// **開いている間にプレビューが入れ替わったら、選んだ操作は捨てる。**
+    /// **If the preview was swapped while the menu was open, the chosen operation is discarded.**
     ///
-    /// ポップアップはモーダルループで、開いている間 `AppMessage` は再入する（#1725）。
-    /// ファイル監視の一覧差し替えなどで対象が B へ移った後に A のメニューの選択を通すと、
-    /// 頼んでいない B を 8MiB まで読み直す I/O と UI 停止が起きる。
+    /// The popup is a modal loop, and while it is open `AppMessage` re-enters (#1725). If the
+    /// choice from A's menu were let through after the target moved to B through, for example, a
+    /// list replacement by file watching, the I/O of re-reading B, which was not asked for, up to
+    /// 8MiB and the UI stall would occur.
     #[test]
     fn a_menu_choice_is_dropped_when_the_preview_changed_while_it_was_open() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
         let opened_at = state.ui.layout_state.preview_generation;
-        // メニューを開いている間に別のプレビューへ入れ替わった、を作る（世代が進む）。
+        // Create "swapped to another preview while the menu was open" (the generation advances).
         PreviewController::bump_generation(&mut state);
         let after_swap = state.ui.layout_state.preview_generation;
 
@@ -2509,41 +2683,44 @@ mod tests {
         assert_eq!(
             request_limit(&state),
             Some(TEXT_PREVIEW_LIMIT_BYTES),
-            "入れ替わった後のプレビューを全文で読み直してはならない"
+            "the swapped-in preview must not be re-read as the full text"
         );
         assert_eq!(
             state.ui.layout_state.preview_generation, after_swap,
-            "投げ直していないので世代も動かないこと"
+            "it was not thrown again, so the generation should not move either"
         );
     }
 
-    /// 文字コードの指定（#1361）も同じ関門を通る。A で選んだ文字コードが B に効かない。
+    /// The character-encoding choice (#1361) goes through the same gate. A character encoding
+    /// chosen on A does not take effect on B.
     #[test]
     fn an_encoding_choice_is_dropped_when_the_preview_changed_while_it_was_open() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
         let opened_at = state.ui.layout_state.preview_generation;
         PreviewController::bump_generation(&mut state);
 
-        // 並びの先頭（自動判別）ではなく具体的な文字コードを選んだことにする。
+        // Pretend that a concrete character encoding was chosen, not the first in the order
+        // (automatic detection).
         let cmd = menu::ENCODING_CMD_FIRST + 1;
         assert_eq!(
             menu::encoding_cmd_index(cmd).and_then(PreviewController::encoding_for_index),
             Some(Some(TextEncoding::MENU_CANDIDATES[0])),
-            "テストが叩く id が文字コードの選択であること"
+            "the id the test hits should be a character-encoding choice"
         );
 
         PreviewController::apply_preview_menu_choice(&mut state, HWND::default(), cmd, opened_at);
 
         assert_eq!(
             state.ui.layout_state.preview_encoding_override, None,
-            "入れ替わった後のプレビューへ、前の対象で選んだ文字コードを効かせてはならない"
+            "a character encoding chosen on the previous target must not take effect on the swapped-in preview"
         );
     }
 
-    /// 対象が変わったら要求も忘れる。
+    /// When the target changes, the request is forgotten too.
     ///
-    /// **要求だけ残すと「本文をすべて読み込む」が前のファイルを読みに行く**——復号元
-    /// （`preview_text_source`）の有無で入口は塞がるが、そこを通れる組み合わせを作らない。
+    /// **If only the request were left, "Load the Whole Text" would go and read the previous
+    /// file** — the entrance is blocked by whether the decoding source (`preview_text_source`)
+    /// exists, but no combination that can get past that is created.
     #[test]
     fn forgetting_the_text_source_also_forgets_the_request() {
         let mut state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
@@ -2555,10 +2732,10 @@ mod tests {
         assert!(state.ui.layout_state.preview_pending_encoding.is_none());
     }
 
-    /// 打ち切りの注記は**続きが読めるかどうかで文言が変わる**。
+    /// The truncation note **changes its wording depending on whether more can be read**.
     ///
-    /// 行き止まり（全文の上限でも切れている）に「すべて読み込む」と書くと、押しても何も
-    /// 変わらない操作へ誘導することになる。
+    /// Writing "load everything" at a dead end (cut off even at the full-text limit) would lead the
+    /// user to an operation that changes nothing when pressed.
     #[test]
     fn the_truncation_notice_tells_whether_there_is_more_to_load() {
         crate::tests::i18n::init_i18n();
@@ -2568,17 +2745,21 @@ mod tests {
 
         assert!(more.ends_with(&crate::fl!("preview-truncated")));
         assert!(stop.ends_with(&crate::fl!("preview-truncated-full")));
-        assert_ne!(more, stop, "行き止まりと続きありで同じ注記を出さないこと");
+        assert_ne!(
+            more, stop,
+            "a dead end and a case with more should not show the same note"
+        );
     }
 
-    /// 打ち切っていない本文には注記を足さない。
+    /// No note is added to a body that is not truncated.
     #[test]
     fn a_complete_body_carries_no_notice() {
         let text = preview::decode_text_prefix(b"abc", false, DecodeOptions::default());
         assert_eq!(PreviewController::text_body(text, true), "abc");
     }
 
-    /// `can_load_more` が見るのは**いま投入してある要求の上限**で、打ち切りの有無ではない。
+    /// What `can_load_more` looks at is **the limit of the request currently submitted**, not
+    /// whether it was truncated.
     #[test]
     fn can_load_more_reads_the_limit_of_the_request_in_flight() {
         let state = state_showing_truncated_text(TEXT_PREVIEW_LIMIT_BYTES);
@@ -2591,19 +2772,20 @@ mod tests {
         state.ui.layout_state.preview_request = None;
         assert!(
             !PreviewController::can_load_more(&state),
-            "要求を憶えていなければ「まだ読める」とは言えない"
+            "if the request is not remembered, one cannot say \"more can still be read\""
         );
     }
 
-    /// フォルダー移動 1 回ぶん: 一覧を差し替え、`target` の行へカーソルを置く。
+    /// One folder navigation: replaces the list and places the cursor on the `target` row.
     fn navigate(state: &mut WindowState, items: Vec<FileItem>, target: &str) {
         DirectoryListingController::apply_items_to_pane(state, 0, items, Some(target), true)
             .expect("apply_items_to_pane should succeed");
     }
 
-    /// 実機で**カーソルを動かしたとき**に飛ぶ通知（`ILVN_COMMAND_TARGET_CHANGED` →
-    /// `listview_notify_handler`）の受け口を模す。この経路が生きていることが #1569 の前提
-    /// （生きていても一覧の差し替えでは飛ばない）なので、テストでも同じ順序でなぞる。
+    /// Imitates the receiver of the notification sent on a real machine **when the cursor is
+    /// moved** (`ILVN_COMMAND_TARGET_CHANGED` → `listview_notify_handler`). This route being alive
+    /// is the premise of #1569 (even alive, it is not sent on a list replacement), so the test
+    /// also traces in the same order.
     fn selection_changed(state: &mut WindowState) {
         PreviewController::update_for_selection(state, 0);
     }
@@ -2622,53 +2804,57 @@ mod tests {
             .layout_state
             .preview_shown
             .as_ref()
-            .expect("プレビュー表示中なら対象が決まっているはず")
+            .expect("the target should be decided while the preview is shown")
     }
 
-    /// 移動前後でカーソルの表示 index が一致しても、プレビューが移動先の対象へ変わること
-    /// （#1569 の再現。実機では `IDM_NAV_UP` で 2/2 回再現した）。
+    /// Even when the cursor's display index is the same before and after a navigation, the preview
+    /// changes to the destination's target (the reproduction of #1569; reproduced 2 out of 2 times
+    /// with `IDM_NAV_UP` on a real machine).
     ///
-    /// 選択経路の通知（`ILVN_COMMAND_TARGET_CHANGED`）は `CommandTargetSummary` の差分でしか
-    /// 飛ばず、要約は表示 index しか持たない。**index が一致する移動では 1 度も飛ばない**ので、
-    /// 一覧の差し替え側で追随できていないと移動前のファイルが残る。
+    /// The selection route's notification (`ILVN_COMMAND_TARGET_CHANGED`) is sent only on a
+    /// difference in `CommandTargetSummary`, and the summary holds only the display index. **It is
+    /// never sent for a navigation where the index matches**, so unless the list-replacement side
+    /// follows, the file from before the move remains.
     #[test]
     fn preview_follows_the_new_listing_even_when_the_cursor_index_is_unchanged() {
         let mut state = state_with_preview_open();
 
-        // 子フォルダー `zsub`: 表示 index 1 の inner.txt にカーソル。
+        // Child folder `zsub`: the cursor is on inner.txt at display index 1.
         navigate(
             &mut state,
             vec![mk_item("x.txt"), mk_item("inner.txt")],
             "inner.txt",
         );
-        // 実機では `↓` でカーソルを載せた時点で通知が飛び、ここが inner.txt になる。
+        // On a real machine the notification is sent the moment the cursor is placed with `↓`, and
+        // this becomes inner.txt.
         selection_changed(&mut state);
         assert_eq!(focused_index(&state), Some(1));
         assert!(
             matches!(shown(&state), PreviewShown::File { name, .. } if name == "inner.txt"),
-            "移動前は inner.txt を出しているはず: {:?}",
+            "before the move it should be showing inner.txt: {:?}",
             shown(&state)
         );
 
-        // 親フォルダーへ戻る: 表示 index 1 は zsub（フォルダー）。
+        // Go back to the parent folder: display index 1 is zsub (a folder).
         navigate(&mut state, vec![mk_item("a.txt"), dir_item("zsub")], "zsub");
         assert_eq!(
             focused_index(&state),
             Some(1),
-            "再現条件: 移動前後でカーソルの表示 index が一致すること"
+            "reproduction condition: the cursor's display index is the same before and after the move"
         );
         assert!(
             matches!(shown(&state), PreviewShown::Folder { name, .. } if name == "zsub"),
-            "移動先の zsub のフォルダー情報へ変わるべき（移動前の inner.txt が残ってはいけない）: {:?}",
+            "it should change to the destination's zsub folder information (inner.txt from before the move must not remain): {:?}",
             shown(&state)
         );
     }
 
-    /// 同じ対象のままの再列挙（F5 / ファイル監視）ではプレビューを作り直さないこと。
+    /// A re-listing with the same target (F5 / file watching) does not rebuild the preview.
     ///
-    /// 作り直すと「読み込み中」が毎回挟まるうえ、文字コードの手動指定（#1361）が解除される。
-    /// 世代（`preview_generation`）は生成・無効化のどちらでも進むので、進んでいないことが
-    /// 「ジョブを投げ直していない」の観測点になる。
+    /// Rebuilding would interpose "Loading…" every time and also release the manual
+    /// character-encoding choice (#1361). The generation (`preview_generation`) advances on both
+    /// generation and invalidation, so its not having advanced is the observation point for "the
+    /// job was not thrown again".
     #[test]
     fn re_listing_the_same_folder_does_not_regenerate_the_preview() {
         let mut state = state_with_preview_open();
@@ -2676,24 +2862,25 @@ mod tests {
 
         navigate(&mut state, items(), "inner.txt");
         let generation = state.ui.layout_state.preview_generation;
-        // 手動指定を張った状態（表示中のテキストに対する #1361 の救済）を作る。
+        // Create a state with the manual choice in place (the rescue of #1361 for the text being
+        // shown).
         state.ui.layout_state.preview_encoding_override = Some(TextEncoding::ShiftJis);
 
         navigate(&mut state, items(), "inner.txt");
 
         assert_eq!(
             state.ui.layout_state.preview_generation, generation,
-            "同じ対象なのでプレビュー要求を投げ直さないこと"
+            "it is the same target, so the preview request should not be thrown again"
         );
         assert_eq!(
             state.ui.layout_state.preview_encoding_override,
             Some(TextEncoding::ShiftJis),
-            "同じファイルを見続けているあいだは文字コードの手動指定（#1361）が残ること"
+            "the manual character-encoding choice (#1361) should remain while the same file keeps being viewed"
         );
     }
 
-    /// 対象が変われば（同じフォルダー内でカーソルが動いた等）作り直すこと。
-    /// 上のテストだけだと「常に何もしない」実装でも緑になる。
+    /// When the target changes (for example the cursor moved within the same folder), it rebuilds.
+    /// With the test above alone, even an implementation that "always does nothing" would be green.
     #[test]
     fn moving_to_another_file_regenerates_the_preview() {
         let mut state = state_with_preview_open();
@@ -2714,20 +2901,22 @@ mod tests {
 
         assert_ne!(
             state.ui.layout_state.preview_generation, generation,
-            "別のファイルへ移ったのでプレビューを出し直すこと"
+            "it moved to another file, so the preview should be shown again"
         );
         assert_eq!(
             state.ui.layout_state.preview_encoding_override, None,
-            "表示対象が変わったら文字コードの手動指定は解除されること（#1361）"
+            "when the displayed target changes, the manual character-encoding choice should be released (#1361)"
         );
     }
 
-    /// **選択由来の投入は既定の上限で読む**（#2002）。
+    /// **A selection-driven submission reads at the default limit** (#2002).
     ///
-    /// ここがこの機能の存在理由そのものである。本文を EDIT へ載せる費用は UI スレッドで
-    /// 約 93 ms/MiB（実測）あり、この経路は**選択を 1 つ動かすたびに**通る——`show_file` が
-    /// 積む上限を全文側へ書き換えると、一覧を矢印で流すだけで毎回 0.7 秒止まる。定数を
-    /// 差し替えても他のテストは 1 つも赤くならないので、ここで名指しで固定する。
+    /// This is the very reason this feature exists. The cost of placing the body into the EDIT is
+    /// about 93 ms/MiB on the UI thread (measured), and this route is passed **every time the
+    /// selection moves by one** — if the limit that `show_file` stacks were rewritten to the
+    /// full-text side, merely sweeping through the list with the arrow keys would stall for 0.7
+    /// seconds each time. Swapping the constant would turn none of the other tests red, so it is
+    /// pinned down here by name.
     #[test]
     fn a_selection_driven_preview_reads_only_the_default_limit() {
         let mut state = state_with_preview_open();
@@ -2737,11 +2926,11 @@ mod tests {
         assert_eq!(
             request_limit(&state),
             Some(TEXT_PREVIEW_LIMIT_BYTES),
-            "選択で投入する要求は既定の上限で読むこと"
+            "a request submitted by selection should read at the default limit"
         );
     }
 
-    // ─── 自動読み込みの除外（#1471）───────────────────────────────────────
+    // ─── Exclusion from automatic loading (#1471) ─────────────────────────
 
     fn exclude(state: &mut WindowState, patterns: &[&str]) {
         state.ui.layout_state.preview_exclusion =
@@ -2757,10 +2946,11 @@ mod tests {
             .map(|r| r.display_name.as_str())
     }
 
-    /// 除外に当たるファイルを選んでも生成要求を投げず、預けるだけにする（#1471 の本体）。
+    /// Even if a file matching an exclusion is selected, no generation request is thrown and it is
+    /// only deferred (the core of #1471).
     ///
-    /// `preview_request` は `submit_preview` だけが入れるので、`None` のままであることが
-    /// 「読み込みを始めていない」の観測点になる。
+    /// `preview_request` is set only by `submit_preview`, so its staying `None` is the observation
+    /// point for "loading has not started".
     #[test]
     fn an_excluded_file_submits_no_preview_job() {
         let mut state = state_with_preview_open();
@@ -2770,22 +2960,22 @@ mod tests {
 
         assert!(
             state.ui.layout_state.preview_request.is_none(),
-            "除外したファイルの要求を投げてはいけない"
+            "a request for an excluded file must not be thrown"
         );
         assert_eq!(
             deferred_name(&state),
             Some("a.pdf"),
-            "読み込む操作のために預けておく"
+            "it should be deferred for the load operation"
         );
         assert!(
             matches!(shown(&state), PreviewShown::File { name, .. } if name == "a.pdf"),
-            "対象の同一性は除外の有無によらずそのファイル: {:?}",
+            "the target's identity is that file regardless of exclusion: {:?}",
             shown(&state)
         );
     }
 
-    /// 除外に当たらないファイルは従来どおり投げる。上のテストだけだと「常に投げない」
-    /// 実装でも緑になる。
+    /// A file that does not match the exclusion is thrown as before. With the test above alone,
+    /// even an implementation that "never throws" would be green.
     #[test]
     fn a_file_outside_the_exclusion_is_still_submitted() {
         let mut state = state_with_preview_open();
@@ -2797,7 +2987,7 @@ mod tests {
         assert_eq!(deferred_name(&state), None);
     }
 
-    /// 「読み込む」は預けた要求をそのまま投げる。
+    /// "Load This File" throws the deferred request as it is.
     #[test]
     fn loading_an_excluded_file_submits_the_deferred_request() {
         let mut state = state_with_preview_open();
@@ -2810,18 +3000,22 @@ mod tests {
         assert_eq!(
             request.map(|r| r.display_name.as_str()),
             Some("a.pdf"),
-            "預けた要求が投げられること"
+            "the deferred request should be thrown"
         );
         assert_eq!(
             request.map(|r| r.text_limit),
             Some(TEXT_PREVIEW_LIMIT_BYTES),
-            "読み込みは選択由来と同じ既定の上限で読む（全文ではない）"
+            "the load reads at the same default limit as selection-driven (not the full text)"
         );
-        assert_eq!(deferred_name(&state), None, "投げたら預かりは空になる");
+        assert_eq!(
+            deferred_name(&state),
+            None,
+            "once thrown, the deferral becomes empty"
+        );
     }
 
-    /// 除外したファイルから別のファイルへ移ったら預かりを捨てる。残すと、後から押した
-    /// 「読み込む」が前のファイルを読みに行く。
+    /// Moving from an excluded file to another file discards the deferral. If left, a "Load This
+    /// File" pressed later would go and read the previous file.
     #[test]
     fn moving_off_an_excluded_file_forgets_the_deferred_request() {
         let mut state = state_with_preview_open();
@@ -2835,8 +3029,9 @@ mod tests {
         assert_eq!(deferred_name(&state), None);
     }
 
-    /// 設定変更で除外を外したら、選び直さなくても同じファイルを読み込む。同一性
-    /// （`preview_shown`）は除外の有無を含まないので、落とさないと「同じ対象」で弾かれる。
+    /// When the exclusion is removed by a settings change, the same file is loaded without
+    /// reselecting it. The identity (`preview_shown`) does not include whether it is excluded, so
+    /// unless it is dropped it is rejected as the "same target".
     #[test]
     fn removing_the_exclusion_loads_the_file_without_reselecting_it() {
         let mut state = state_with_preview_open();
@@ -2848,12 +3043,13 @@ mod tests {
 
         assert!(
             state.ui.layout_state.preview_request.is_some(),
-            "除外を外したら読み込まれること"
+            "it should be loaded once the exclusion is removed"
         );
     }
 
-    /// 設定変更が除外を変えないなら出し直さない（世代が進まない）。テーマ変更などの
-    /// 無関係な OK のたびに「読み込み中」が挟まるのを防ぐ。
+    /// If the settings change does not change the exclusion, it does not re-show (the generation
+    /// does not advance). This prevents "Loading…" from being interposed on every unrelated OK such
+    /// as a theme change.
     #[test]
     fn an_unrelated_settings_change_does_not_regenerate_the_preview() {
         let mut state = state_with_preview_open();
@@ -2865,8 +3061,8 @@ mod tests {
         assert_eq!(state.ui.layout_state.preview_generation, generation);
     }
 
-    /// 除外した場所のフォルダーはアイコンを引かない（描画時の `SHGetFileInfoW` が低速な
-    /// 共有で UI スレッドを止める）。名前のパターンはフォルダーに効かない。
+    /// A folder in an excluded place does not look up an icon (the drawing-time `SHGetFileInfoW`
+    /// stalls the UI thread on a slow share). A name pattern does not apply to folders.
     #[test]
     fn a_folder_in_an_excluded_place_draws_no_icon() {
         let mut state = state_with_preview_open();
@@ -2881,8 +3077,9 @@ mod tests {
         );
     }
 
-    /// 書庫の中のファイルは、書庫ファイルの場所でも照合する。エントリの `path` は書庫内の
-    /// 相対パスなので、それだけだと `L:\*` に当たらず、外したはずのドライブの書庫を展開しに行く。
+    /// A file inside an archive is also checked against the archive file's location. The entry's
+    /// `path` is a relative path inside the archive, so with that alone it would not match
+    /// `L:\*`, and it would go and extract an archive on a drive that was supposed to be excluded.
     #[test]
     fn a_file_inside_an_archive_in_an_excluded_place_is_held_back() {
         let exclusion =
@@ -2895,7 +3092,7 @@ mod tests {
         assert!(PreviewController::holds_back(
             &exclusion, &on_nas, entry, "a.png"
         ));
-        // ネストした書庫も最外の実体で照合する。
+        // A nested archive is also checked against the outermost real entity.
         let nested =
             VirtualPath::enter_archive(&on_nas, std::path::PathBuf::from("inner/deep.zip"));
         assert!(nested.is_in_archive());
@@ -2912,9 +3109,10 @@ mod tests {
         ));
     }
 
-    /// 接続型 FS の行は、接続先を含む URL でも照合する（#2435）。行の `path` はサーバー上の
-    /// 絶対パスでホストを持たないので、`holds_back` が URL を組まないとサーバー単位の
-    /// パターンが全接続先で外れる。別の接続先には当たらないこと。
+    /// A connection file system row is also checked against the URL that includes the connection
+    /// target (#2435). The row's `path` is an absolute path on the server and has no host, so
+    /// unless `holds_back` builds the URL, a per-server pattern would miss on every connection
+    /// target. It must not match a different connection target.
     #[test]
     fn a_file_on_an_excluded_connection_host_is_held_back() {
         let cases = [
@@ -2953,17 +3151,18 @@ mod tests {
             let row = std::path::Path::new(row);
             assert!(
                 PreviewController::holds_back(&exclusion, &excluded, row, "a.txt"),
-                "{pattern} は {excluded:?} に当たるべき"
+                "{pattern} should match {excluded:?}"
             );
             assert!(
                 !PreviewController::holds_back(&exclusion, &other, row, "a.txt"),
-                "{pattern} は {other:?} に当たってはならない"
+                "{pattern} must not match {other:?}"
             );
         }
     }
 
-    /// 接続先を指すパターンは祖先として配下に当たり、デコード済みの名前（アドレスバーの形）で
-    /// 書いても当たる。正規 URL（パーセントエンコード済み）に照合すると `写真` が外れる。
+    /// A pattern pointing at a connection target matches the subtree beneath it as an ancestor,
+    /// and also matches when written with the decoded name (the address bar's form). Checking
+    /// against the canonical URL (percent-encoded) would miss `写真`.
     #[test]
     fn a_connection_folder_pattern_covers_its_subtree_in_the_displayed_form() {
         let exclusion = crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
@@ -2985,8 +3184,9 @@ mod tests {
         ));
     }
 
-    /// 接続型 FS を基点にした検索結果の行も、基点から所在を組んで照合する。カレントは
-    /// `search://` なので、基点を見ないと接続先が分からない。
+    /// A search-result row based on a connection file system is also checked by building its
+    /// location from the base. The current location is `search://`, so without looking at the base
+    /// the connection target cannot be known.
     #[test]
     fn a_search_row_on_an_excluded_connection_host_is_held_back() {
         let exclusion = crate::application::preview_exclusion::PreviewExclusion::from_patterns(&[
@@ -3011,8 +3211,8 @@ mod tests {
         ));
     }
 
-    /// URL 形のパターンはローカル・UNC・書庫に当たらず、従来のパスだけのパターン（`/home/*`）は
-    /// 従来どおりどの接続先の同名パスにも当たる。
+    /// A URL-shaped pattern does not match local, UNC or archive, and a path-only pattern as before
+    /// (`/home/*`) matches the same-named path on any connection target as before.
     #[test]
     fn connection_url_patterns_leave_other_places_as_they_were() {
         let url_only =
@@ -3055,17 +3255,19 @@ mod tests {
         }
     }
 
-    /// 除外の変更が、いま映しているファイルの判定を変えないなら出し直さない。手で読み込んだ
-    /// ファイル（旧除外でも当たる）に無関係なパターンを足しても、案内文へ戻さない。
+    /// If an exclusion change does not change the decision for the file currently shown, it does
+    /// not re-show. Even if an unrelated pattern is added for a file loaded by hand (which also
+    /// matched the old exclusion), it is not returned to the guidance text.
     #[test]
     fn an_unrelated_exclusion_change_keeps_a_manually_loaded_file() {
         let mut state = state_with_preview_open();
         exclude(&mut state, &["*.pdf"]);
         navigate(&mut state, vec![mk_item("a.pdf")], "a.pdf");
         PreviewController::load_excluded(&mut state);
-        // 画像・PDF などテキスト以外の結果が届いた後の状態（`handle_preview_ready` は
-        // 非テキストで `forget_text_source` を呼び、要求を忘れる）。要求を判定材料にすると
-        // ここで「ファイルを映していない」扱いになり出し直してしまう（PR#2432 レビュー P2）。
+        // The state after a non-text result such as an image or a PDF has arrived
+        // (`handle_preview_ready` calls `forget_text_source` for non-text and forgets the
+        // request). If the request were used as the material for the decision, it would be treated
+        // here as "no file shown" and re-shown (PR#2432 review P2).
         PreviewController::forget_text_source(&mut state);
         assert!(state.ui.layout_state.preview_request.is_none());
         let generation = state.ui.layout_state.preview_generation;
@@ -3081,12 +3283,17 @@ mod tests {
 
         assert_eq!(
             state.ui.layout_state.preview_generation, generation,
-            "判定が変わらないので出し直さない"
+            "the decision does not change, so it should not re-show"
         );
-        assert_eq!(deferred_name(&state), None, "案内文（預かり）へ戻さない");
+        assert_eq!(
+            deferred_name(&state),
+            None,
+            "it should not return to the guidance text (the deferral)"
+        );
     }
 
-    /// 預けた要求が無いとき・ペインを閉じているときの「読み込む」は何も投げない。
+    /// "Load This File" when there is no deferred request, or when the pane is closed, throws
+    /// nothing.
     #[test]
     fn loading_without_a_held_back_file_submits_nothing() {
         let mut state = state_with_preview_open();
@@ -3101,14 +3308,14 @@ mod tests {
         PreviewController::load_excluded(&mut state);
         assert!(
             state.ui.layout_state.preview_request.is_none(),
-            "閉じたペインへは投げない"
+            "it should not throw to a closed pane"
         );
     }
 
-    /// 全文を読み込んだあと別のファイルへ移ると、既定の上限へ戻る（#2002）。
+    /// After a full-text load, moving to another file returns to the default limit (#2002).
     ///
-    /// 戻らないと「一度でも全文を読んだら、以後どのファイルも全文で読む」になり、上を
-    /// 固定した意味が無くなる。
+    /// If it did not return, it would become "once the full text has been read, every later file
+    /// is read in full too", and the point of pinning the limit above would be lost.
     #[test]
     fn moving_on_after_a_full_load_goes_back_to_the_default_limit() {
         let mut state = state_with_preview_open();
@@ -3117,7 +3324,7 @@ mod tests {
             vec![mk_item("x.txt"), mk_item("big.log")],
             "big.log",
         );
-        // 全文読み込みの前提（打ち切られたテキストを映している）を作る。
+        // Create the premise of a full-text load (truncated text is being shown).
         state.ui.layout_state.preview_text_source = Some(PreviewTextSource {
             raw: std::sync::Arc::from(&b"abc"[..]),
             truncated: true,
@@ -3136,12 +3343,13 @@ mod tests {
         assert_eq!(
             request_limit(&state),
             Some(TEXT_PREVIEW_LIMIT_BYTES),
-            "次のファイルは既定の上限に戻ること"
+            "the next file should return to the default limit"
         );
     }
 
-    /// 背景ペインの再列挙にプレビューを奪わせないこと。プレビューはアクティブペインの選択で
-    /// 決まる（`ILVN_GOT_FOCUS` でペインを切り替えたときに初めて相手側を出す）。
+    /// A re-listing of a background pane must not steal the preview. The preview is decided by the
+    /// active pane's selection (the other side is shown only when the pane is switched with
+    /// `ILVN_GOT_FOCUS`).
     #[test]
     fn a_background_pane_listing_does_not_steal_the_preview() {
         let mut state = state_with_preview_open();
@@ -3165,14 +3373,16 @@ mod tests {
         assert_eq!(
             shown(&state),
             &before,
-            "アクティブペイン（0）の対象を出したままであること"
+            "it should keep showing the active pane's (0) target"
         );
     }
 
-    /// 生成中に閉じて開き直したら、捨てた対象を投入し直すこと（PR#1582 レビュー P2）。
+    /// If closed during generation and reopened, the discarded target is resubmitted (PR#1582
+    /// review P2).
     ///
-    /// 閉じるときの `cancel_in_flight` はジョブを捨てるだけで、ホストには「読み込み中」が
-    /// 残る。同一性を持ち越すと開き直しが重複排除で弾かれ、選択が動くまでそのまま固まる。
+    /// The `cancel_in_flight` on closing only discards the job, and "Loading…" remains in the host.
+    /// If the identity were carried over, the reopening would be rejected by deduplication and stay
+    /// stuck until the selection moves.
     #[test]
     fn reopening_the_pane_resubmits_the_target_whose_job_was_cancelled() {
         let mut state = state_with_preview_open();
@@ -3180,20 +3390,22 @@ mod tests {
         let generation = state.ui.layout_state.preview_generation;
         let null_window = HWND(std::ptr::null_mut());
 
-        PreviewController::toggle(&mut state, null_window); // OFF: 生成中のジョブを捨てる
+        PreviewController::toggle(&mut state, null_window); // OFF: discards the job being generated
         assert!(!state.ui.layout_state.preview_visible);
-        PreviewController::toggle(&mut state, null_window); // ON: 開き直す
+        PreviewController::toggle(&mut state, null_window); // ON: reopens
 
         assert!(state.ui.layout_state.preview_visible);
         assert_ne!(
             state.ui.layout_state.preview_generation, generation,
-            "捨てた対象は開き直しで投入し直すこと（「読み込み中」のまま固まらない）"
+            "the discarded target should be resubmitted on reopening (not stuck on \"Loading\")"
         );
     }
 
-    /// 同じパス・同じサイズ・同じ更新日時でも、**見ているフォルダーが違えば別物**として出し直す
-    /// こと。項目の `path` は FS によって接続情報を含まない（SFTP/FTP はリモート絶対パスその
-    /// もの）ため、パスだけを鍵にすると別ホストの同名ファイルでプレビューが前の接続先のまま残る。
+    /// Even with the same path, size and modified time, **a different folder being viewed makes it
+    /// a different thing** and it is shown again. An item's `path` does not include connection
+    /// information depending on the FS (for SFTP/FTP it is the remote absolute path itself), so
+    /// keying on the path alone would leave the preview on the previous connection target for a
+    /// same-named file on another host.
     #[test]
     fn the_same_path_in_another_folder_is_a_different_target() {
         let mut state = state_with_preview_open();
@@ -3201,7 +3413,7 @@ mod tests {
         navigate(&mut state, vec![mk_item("notes.txt")], "notes.txt");
         let first = shown(&state).clone();
 
-        // 現在フォルダーだけを差し替える（項目は同じ path/size/更新日時のまま）。
+        // Replace only the current folder (the item keeps the same path/size/modified time).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -3213,12 +3425,13 @@ mod tests {
         assert_ne!(
             shown(&state),
             &first,
-            "別のフォルダー（別 FS）の同名ファイルは同一視しないこと"
+            "a same-named file in another folder (another FS) should not be treated as the same"
         );
     }
 
-    /// 複数選択のダイジェストは件数と合計サイズだけで決まること（描画がその 2 値しか使わない）。
-    /// 件数が変われば出し直し、内訳だけが入れ替わって合計が同じなら出し直さない。
+    /// The multi-selection digest is decided only by the count and the total size (the drawing
+    /// uses only those two values). If the count changes it is shown again, and if only the
+    /// breakdown is swapped while the total is the same it is not shown again.
     #[test]
     fn the_multi_selection_digest_is_keyed_by_count_and_total_size() {
         let summary = |count, size| SelectionSummary {
@@ -3248,13 +3461,16 @@ mod tests {
         assert_eq!(
             two,
             digest(summary(2, 10)),
-            "件数も合計サイズも同じなら同じダイジェスト＝出し直さない"
+            "the same count and total size give the same digest = not shown again"
         );
-        assert_ne!(two, three, "件数が変われば出し直すこと");
-        assert_ne!(two, two_larger, "合計サイズが変われば出し直すこと");
+        assert_ne!(two, three, "if the count changes it should be shown again");
+        assert_ne!(
+            two, two_larger,
+            "if the total size changes it should be shown again"
+        );
     }
 
-    // ─── ダイジェストはマーク基準（#2430）─────────────────────────────────
+    // ─── The digest is mark-based (#2430) ─────────────────────────────────
 
     fn sized(name: &str, size: u64) -> FileItem {
         FileItem::new(
@@ -3267,7 +3483,7 @@ mod tests {
         )
     }
 
-    /// `MockListView` のマーク・カーソル・呼び出し記録・モデルを覗く Arc。
+    /// Arcs that peek at the `MockListView`'s marks, cursor, call record and model.
     struct MarkObserver {
         checked_indices: std::sync::Arc<std::sync::Mutex<Vec<i32>>>,
         selected_index: std::sync::Arc<std::sync::Mutex<Option<i32>>>,
@@ -3275,7 +3491,7 @@ mod tests {
         model_items: std::sync::Arc<std::sync::Mutex<Vec<FileItem>>>,
     }
 
-    /// 観測用の Arc を握った `MockListView` をペイン 0 に差し込み、`items` を列挙する。
+    /// Plugs a `MockListView` holding the observation Arcs into pane 0 and enumerates `items`.
     fn state_with_marks(items: Vec<FileItem>) -> (WindowState, MarkObserver) {
         let mut state = create_test_state();
         let mock = crate::tests::mocks::MockListView::new();
@@ -3297,12 +3513,13 @@ mod tests {
         *observer.selected_index.lock().unwrap() = Some(cursor);
     }
 
-    /// 2 件以上マークするとカーソルがどこにあってもダイジェストになり、件数とサイズは
-    /// ステータスバーと同じ要約（`selection_summary`）の値であること。
+    /// With two or more marks, the digest is shown wherever the cursor is, and the count and size
+    /// are the values of the same summary as the status bar (`selection_summary`).
     ///
-    /// モックの `get_selected_item_indices` はチェック集合を返すので、ハイライトを集める旧実装も
-    /// 件数だけなら通ってしまう。**要約を読んだこと**を呼び出し記録で固定する（実ビューの要約が
-    /// ハイライトでなくマークを数えることは `selection_ops::tests` が守る）。
+    /// The mock's `get_selected_item_indices` returns the check set, so even the old implementation
+    /// that collects the highlight would pass on the count alone. **That the summary was read** is
+    /// pinned down by the call record (that the real view's summary counts the marks rather than
+    /// the highlight is guarded by `selection_ops::tests`).
     #[test]
     fn marks_drive_the_digest_even_when_the_cursor_is_elsewhere() {
         let (mut state, observer) = state_with_marks(vec![
@@ -3328,26 +3545,27 @@ mod tests {
                 count: 3,
                 total_size: 321
             },
-            "カーソル行（d.txt）ではなくマーク 3 件のダイジェストを出すこと"
+            "it should show the digest of the 3 marks, not the cursor row (d.txt)"
         );
         let status_bar = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("the list exists")
             .selection_summary();
         assert_eq!(
             (status_bar.count, status_bar.size),
             (3, 321),
-            "ステータスバーと同じ値"
+            "the same values as the status bar"
         );
         assert!(
             read_summary,
-            "ダイジェストはステータスバーと同じ要約から作ること"
+            "the digest should be built from the same summary as the status bar"
         );
     }
 
-    /// マークが 1 件だけならダイジェストにせず、カーソル行を出すこと（マーク行に固定しない）。
+    /// With only one mark, it shows the cursor row rather than the digest (it is not fixed on the
+    /// marked row).
     #[test]
     fn a_single_mark_still_previews_the_cursor_row() {
         let (mut state, observer) = state_with_marks(vec![
@@ -3360,13 +3578,14 @@ mod tests {
         selection_changed(&mut state);
 
         match shown(&state) {
-            PreviewShown::File { name, .. } => assert_eq!(name, "c.txt", "カーソル行を出すこと"),
-            other => panic!("単一ファイルのプレビューになること: {other:?}"),
+            PreviewShown::File { name, .. } => assert_eq!(name, "c.txt", "show the cursor row"),
+            other => panic!("it should be a single-file preview: {other:?}"),
         }
     }
 
-    /// `..` とファイル 1 件のマークはダイジェストにしないこと。`..` は操作の対象にもステータス
-    /// バーの件数にも入らない（1 件）ので、ダイジェストの「2 件以上」もそれに揃える。
+    /// A mark on `..` plus one file does not make a digest. `..` is in neither the operation's
+    /// target nor the status bar's count (1 item), so the digest's "two or more" is aligned with
+    /// that.
     #[test]
     fn a_mark_on_the_parent_dir_does_not_count_toward_the_digest() {
         let parent = FileItem::new(
@@ -3387,19 +3606,19 @@ mod tests {
                 .first()
                 .map(|it| it.file_type),
             Some(FileType::ParentDir),
-            "前提: 先頭が `..` の一覧になっていること"
+            "premise: the list should have `..` at the head"
         );
         mark(&observer, &[0, 1], 2);
 
         selection_changed(&mut state);
 
         match shown(&state) {
-            PreviewShown::File { name, .. } => assert_eq!(name, "b.txt", "カーソル行を出すこと"),
-            other => panic!("`..` を数えてダイジェストにしないこと: {other:?}"),
+            PreviewShown::File { name, .. } => assert_eq!(name, "b.txt", "show the cursor row"),
+            other => panic!("`..` should not be counted into a digest: {other:?}"),
         }
     }
 
-    /// マークを外して 0 件に戻すと、ダイジェストからカーソル行の単一プレビューへ戻ること。
+    /// Clearing the marks back to 0 returns from the digest to the cursor row's single preview.
     #[test]
     fn clearing_the_marks_goes_back_to_the_cursor_row() {
         let (mut state, observer) = state_with_marks(vec![
@@ -3419,12 +3638,13 @@ mod tests {
 
         match shown(&state) {
             PreviewShown::File { name, .. } => assert_eq!(name, "c.txt"),
-            other => panic!("単一ファイルのプレビューへ戻ること: {other:?}"),
+            other => panic!("it should return to a single-file preview: {other:?}"),
         }
     }
 
-    /// 対象なし（空フォルダー）では現在フォルダーの情報を出し、フォルダーが変われば追随すること。
-    /// 空フォルダー同士の移動はカーソルが両方 `None` で、選択経路の通知が最も飛びにくい形。
+    /// With no target (an empty folder) it shows the current folder's information, and follows when
+    /// the folder changes. A navigation between empty folders has the cursor `None` in both, the
+    /// form in which the selection route's notification is least likely to be sent.
     #[test]
     fn an_empty_folder_shows_the_current_folder_and_follows_navigation() {
         let mut state = state_with_preview_open();
@@ -3435,10 +3655,10 @@ mod tests {
         let first = shown(&state).clone();
         assert!(
             matches!(first, PreviewShown::CurrentFolder { item_count: 0, .. }),
-            "空フォルダーでは現在フォルダーの情報を出すこと: {first:?}"
+            "an empty folder should show the current folder's information: {first:?}"
         );
 
-        // 別の空フォルダーへ移動する（現在パスだけが変わる）。
+        // Navigate to another empty folder (only the current path changes).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -3451,20 +3671,21 @@ mod tests {
         assert_ne!(
             shown(&state),
             &first,
-            "移動先のフォルダー情報へ変わること（現在パスが対象の同一性に入っている）"
+            "it should change to the destination's folder information (the current path is part of the target's identity)"
         );
     }
 
-    // ─── 詳細タブ（#1507）────────────────────────────────────────────────
+    // ─── Details tab (#1507) ──────────────────────────────────────────────
 
-    /// 開閉とタブの全遷移（2 状態 × 2 タブ × 2 コマンド）。規則は「コマンドのタブを映して開いて
-    /// いるなら閉じる（タブは保つ）、それ以外はコマンドのタブで開く」の 1 本。
+    /// All transitions of opening/closing and tabs (2 states × 2 tabs × 2 commands). There is one
+    /// rule: "if it is open and showing the command's tab, close it (the tab is kept); otherwise
+    /// open on the command's tab".
     #[test]
     fn side_pane_command_table() {
         use SidePaneCmd::{Details as CmdD, Preview as CmdP};
         use SidePaneTab::{Details as D, Preview as P};
         let table = [
-            // (開いている, タブ, コマンド) -> (開く, タブ)
+            // (open, tab, command) -> (open, tab)
             ((false, P, CmdP), (true, P)),
             ((false, P, CmdD), (true, D)),
             ((false, D, CmdP), (true, P)),
@@ -3483,7 +3704,8 @@ mod tests {
         }
     }
 
-    /// 詳細タブを映している間は、選択が動いてもプレビューのジョブを投入しない（世代も進めない）。
+    /// While the Details tab is shown, no preview job is submitted even if the selection moves (and
+    /// the generation does not advance).
     #[test]
     fn details_tab_does_not_submit_preview_job() {
         let mut state = state_with_preview_open();
@@ -3498,10 +3720,10 @@ mod tests {
         let generation = state.ui.layout_state.preview_generation;
         assert!(
             state.ui.layout_state.preview_request.is_none(),
-            "詳細へ切り替えたら進行中の要求は捨てる"
+            "switching to Details should discard the request in progress"
         );
 
-        // 選択の移動・一覧の差し替え・再選択のどれでも投入しない。
+        // Nothing is submitted for any of a selection move, a list replacement or a reselection.
         navigate(
             &mut state,
             vec![mk_item("b.txt"), mk_item("c.txt")],
@@ -3510,14 +3732,15 @@ mod tests {
         selection_changed(&mut state);
         assert!(
             state.ui.layout_state.preview_request.is_none(),
-            "詳細タブでプレビューのジョブを投入してはいけない"
+            "a preview job must not be submitted on the Details tab"
         );
         assert_eq!(state.ui.layout_state.preview_generation, generation);
         assert!(state.ui.layout_state.preview_shown.is_none());
     }
 
-    /// 詳細からプレビューへ戻したら、同じファイルでも出し直す（詳細の間は何も投入していないので、
-    /// 同一性を残すと「同じ対象」として弾かれて空のまま固まる）。
+    /// Returning from Details to Preview shows even the same file again (nothing is submitted while
+    /// on Details, so if the identity were left it would be rejected as the "same target" and stay
+    /// empty).
     #[test]
     fn select_preview_tab_resubmits() {
         let mut state = state_with_preview_open();
@@ -3535,13 +3758,13 @@ mod tests {
         let request = state.ui.layout_state.preview_request.as_ref();
         assert!(
             request.is_some_and(|r| r.display_name == "a.txt"),
-            "同じファイルでもプレビューへ戻したら投入し直すこと: {request:?}"
+            "even the same file should be resubmitted on returning to Preview: {request:?}"
         );
         assert_ne!(state.ui.layout_state.preview_generation, generation);
     }
 
-    /// `switch-side-pane-tab`（#2611）は開いているときだけタブを入れ替え、**開閉はしない**。
-    /// 閉じているときに開いてしまう、または開いているときに閉じてしまう変更はここで落ちる。
+    /// `switch-side-pane-tab` (#2611) swaps the tab only while open and **does not open or close**.
+    /// A change that opens it while closed, or closes it while open, fails here.
     #[test]
     fn switch_tab_flips_only_while_open() {
         let mut state = state_with_preview_open();
@@ -3551,26 +3774,32 @@ mod tests {
 
         PreviewController::switch_tab(&mut state, null_window);
         assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Details);
-        assert!(state.ui.layout_state.preview_visible, "切り替えで閉じない");
+        assert!(
+            state.ui.layout_state.preview_visible,
+            "switching should not close it"
+        );
 
         PreviewController::switch_tab(&mut state, null_window);
         assert_eq!(state.ui.layout_state.side_pane_tab, SidePaneTab::Preview);
-        assert!(state.ui.layout_state.preview_visible, "切り替えで閉じない");
+        assert!(
+            state.ui.layout_state.preview_visible,
+            "switching should not close it"
+        );
 
         state.ui.layout_state.preview_visible = false;
         PreviewController::switch_tab(&mut state, null_window);
         assert_eq!(
             state.ui.layout_state.side_pane_tab,
             SidePaneTab::Preview,
-            "閉じているときはタブも変えない"
+            "the tab should not change while closed either"
         );
         assert!(
             !state.ui.layout_state.preview_visible,
-            "閉じているときに開かない"
+            "it should not open while closed"
         );
     }
 
-    /// 作成日時を持たない項目（S3・SFTP・書庫など）では、行ごと省く。
+    /// For an item with no creation time (S3, SFTP, archive, etc.), the whole row is omitted.
     #[test]
     fn info_rows_omit_missing_created() {
         crate::tests::i18n::init_i18n();
@@ -3593,19 +3822,20 @@ mod tests {
         item.created = None;
         assert!(
             !labels(&item).contains(&created_label),
-            "created が None なのに作成日時の行が出ている"
+            "the creation-time row is shown even though created is None"
         );
 
         item.created =
             Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400));
         assert!(
             labels(&item).contains(&created_label),
-            "created があるのに作成日時の行が出ていない"
+            "the creation-time row is not shown even though created is set"
         );
     }
 
-    /// 場所の行は、列挙側が決めた所在（`relative_dir`）が無ければ現在のフォルダーの表示名になる。
-    /// 単一・複数・未選択の三形態が、それぞれ想定した行を持つ。
+    /// The Location row becomes the current folder's display name when there is no location
+    /// decided by the enumeration side (`relative_dir`). The three shapes (single, multiple, none
+    /// selected) each have the rows expected.
     #[test]
     fn info_view_shapes_follow_the_target() {
         crate::tests::i18n::init_i18n();
@@ -3647,10 +3877,10 @@ mod tests {
         assert_eq!(folder.rows.len(), 1);
     }
 
-    // ─── 詳細タブのメタデータ（#1507 M2）─────────────────────────────────
+    // ─── Details tab metadata (#1507 M2) ──────────────────────────────────
 
-    /// 詳細タブを開いた状態（モック一覧＋実 `JobManager`）。投入は `info_pending` と `info_in_flight`、
-    /// 世代（`info_generation`）で観測する。
+    /// A state with the Details tab open (mock list + real `JobManager`). Submission is observed
+    /// through `info_pending`, `info_in_flight` and the generation (`info_generation`).
     fn state_with_details_open() -> WindowState {
         let mut state = state_with_preview_open();
         crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs(
@@ -3671,14 +3901,15 @@ mod tests {
         )
     }
 
-    /// 詳細タブで実ファイルを選ぶとメタデータ読み取りを投入する。ディレクトリと仮想パスは投入しない。
+    /// Selecting a real file on the Details tab submits a metadata read. Directories and virtual
+    /// paths are not submitted.
     #[test]
     fn details_tab_submits_info_metadata_for_local_file() {
         let mut state = state_with_details_open();
         navigate(&mut state, vec![mk_item("a.jpg")], "a.jpg");
         assert!(
             state.ui.layout_state.info_pending.is_some(),
-            "実ファイルのカーソル行ではメタデータ読み取りを投入すること"
+            "a metadata read should be submitted for a real file's cursor row"
         );
         assert!(state.ui.layout_state.info_in_flight.is_some());
 
@@ -3686,7 +3917,7 @@ mod tests {
         navigate(&mut state, vec![mk_dir("dir")], "dir");
         assert!(
             state.ui.layout_state.info_pending.is_none(),
-            "ディレクトリは投入しない"
+            "a directory is not submitted"
         );
 
         let mut state = state_with_details_open();
@@ -3695,12 +3926,12 @@ mod tests {
         navigate(&mut state, vec![remote], "a.jpg");
         assert!(
             state.ui.layout_state.info_pending.is_none(),
-            "仮想パスは投入しない"
+            "a virtual path is not submitted"
         );
     }
 
-    /// 同じ項目で `show_info` を繰り返しても、世代は進まず再投入もしない（読み込み中・読み終えた後の
-    /// どちらでも）。
+    /// Repeating `show_info` on the same item neither advances the generation nor resubmits (both
+    /// while loading and after it has finished reading).
     #[test]
     fn same_item_does_not_resubmit_info_metadata() {
         let mut state = state_with_details_open();
@@ -3712,7 +3943,7 @@ mod tests {
         assert_eq!(state.ui.layout_state.info_generation, generation);
         assert_eq!(state.ui.layout_state.info_in_flight, job);
 
-        // 読み終えた後に描き直しても同じ。
+        // Redrawing after it has finished reading is the same.
         let payload = crate::application::job_manager::InfoMetadataPayload {
             job_id: job.expect("job"),
             target: generation,
@@ -3726,7 +3957,8 @@ mod tests {
         assert!(state.ui.layout_state.info_in_flight.is_none());
     }
 
-    /// 世代が一致しない結果（項目が移った後に届いたもの）は採用しない。
+    /// A result whose generation does not match (one that arrived after the item moved) is not
+    /// adopted.
     #[test]
     fn stale_info_metadata_is_discarded() {
         let mut state = state_with_details_open();
@@ -3758,12 +3990,13 @@ mod tests {
 
         assert!(
             state.ui.layout_state.info_metadata.is_none(),
-            "古い世代の結果を採用してはいけない"
+            "a result of an old generation must not be adopted"
         );
         assert!(state.ui.layout_state.info_pending.is_some());
     }
 
-    /// プレビュータブへ切り替えると、読み取りを取り消して世代を進め、読んだ値も捨てる。
+    /// Switching to the Preview tab cancels the read, advances the generation and also discards the
+    /// value that was read.
     #[test]
     fn leaving_details_cancels_info_metadata() {
         let mut state = state_with_details_open();
@@ -3777,7 +4010,8 @@ mod tests {
         assert_ne!(state.ui.layout_state.info_generation, generation);
     }
 
-    /// 行は値のあるフィールドだけ。タイトルだけなら 1 行、撮影日時と画像サイズなら 2 行。
+    /// Rows are only for fields that have a value. Title alone gives 1 row; date taken and image
+    /// dimensions give 2 rows.
     #[test]
     fn info_rows_skip_missing_fields() {
         use crate::domain::item_metadata::ItemMetadata;
@@ -3823,14 +4057,15 @@ mod tests {
         assert!(labels(&ItemMetadata::default()).is_empty());
     }
 
-    // ─── 詳細タブのタグ（#1507 M3）───────────────────────────────────────
+    // ─── Details tab tags (#1507 M3) ──────────────────────────────────────
 
     use crate::application::tag_manager::TagManager;
     use crate::domain::tag::{TagColor, TagStore};
     use crate::presentation::itemviews::tag_badges::TagState;
     use crate::presentation::windows::window_state::TagController;
 
-    /// 詳細タブを開き、タグ機能を配線した状態。`items` の先頭がカーソル行。
+    /// A state with the Details tab open and the tag feature wired up. The first of `items` is the
+    /// cursor row.
     fn state_with_tags(items: Vec<FileItem>) -> (WindowState, MarkObserver, Arc<TagManager>) {
         use crate::domain::config::AppConfig;
         use crate::presentation::theme::color_tokens::{AccentColors, ColorTokens};
@@ -3851,10 +4086,11 @@ mod tests {
     fn key_of(state: &WindowState, name: &str) -> String {
         let current = state.ui.pane_manager.panes[0].get_current_path();
         crate::application::navigator::item_identity_key(current, &sized(name, 0))
-            .expect("導出できる")
+            .expect("it can be derived")
     }
 
-    /// ホストへ渡した詳細のタグ（名前, 「×」を出すか）。セクションが無ければ失敗。
+    /// The details tags handed to the host (name, whether to show "×"). Fails if there is no
+    /// section.
     fn shown_tags(state: &WindowState) -> Vec<(String, bool)> {
         state
             .ui
@@ -3862,14 +4098,15 @@ mod tests {
             .info_view
             .as_ref()
             .and_then(|view| view.tags.as_ref())
-            .expect("タグのセクションが出ているはず")
+            .expect("the tag section should be shown")
             .tags
             .iter()
             .map(|t| (t.name.clone(), t.removable))
             .collect()
     }
 
-    /// 2 件マークして片方にしか無いタグがチップに出たら落ちる（共通タグだけを出す）。
+    /// Fails if, with two items marked, a tag that only one of them has appears as a chip (only
+    /// the common tags are shown).
     #[test]
     fn multi_selection_shows_common_tags_only() {
         let (mut state, observer, store) = state_with_tags(vec![
@@ -3889,12 +4126,13 @@ mod tests {
         assert_eq!(
             shown_tags(&state),
             vec![("red".to_string(), true)],
-            "全対象に付いている red だけ。a にしか無い blue は出さない"
+            "only red, which every target has. blue, which only a has, is not shown"
         );
     }
 
-    /// ルールだけが配るタグの「×」は出さない（押しても見た目が変わらず手動付与だけが消える,
-    /// #1455）。手動付与のタグには出す。
+    /// The "×" of a tag handed out by a rule alone is not shown (pressing it would not change the
+    /// appearance and would remove only the manual assignment, #1455). It is shown for a manually
+    /// assigned tag.
     #[test]
     fn rule_only_tag_has_no_remove_button() {
         use crate::application::tag_rule::TagRule;
@@ -3904,42 +4142,45 @@ mod tests {
         store.assign(&key_of(&state, "a.txt"), &manual);
         store.set_rules(vec![TagRule::new(by_rule, "*.txt", "", true)]);
 
-        // ストアを直接書き換えたので、選択が同じでも組み直させる（本番の付け外しは
-        // `refresh_tag_views` が同じことをする）。
+        // The store was rewritten directly, so have it rebuilt even though the selection is the
+        // same (in production, attaching/detaching does the same through `refresh_tag_views`).
         PreviewController::refresh_info(&mut state);
 
         let tags = shown_tags(&state);
         assert!(
             tags.contains(&("manual".to_string(), true)),
-            "手動付与には × を出す: {tags:?}"
+            "show × for a manual assignment: {tags:?}"
         );
         assert!(
             tags.contains(&("by-rule".to_string(), false)),
-            "ルール由来のみのタグに × を出してはいけない: {tags:?}"
+            "× must not be shown for a tag that comes only from a rule: {tags:?}"
         );
     }
 
-    /// 詳細タブを映している間に付け外しすると、ホストへ渡した内容のタグが更新される
-    /// （`persist_and_refresh` の出口で詳細を描き直す）。
+    /// Attaching/detaching while the Details tab is shown updates the tags in the content handed to
+    /// the host (the details are redrawn at the exit of `persist_and_refresh`).
     #[test]
     fn tag_change_refreshes_info_pane() {
         let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
         store.create("red", TagColor::Red);
-        assert!(shown_tags(&state).is_empty(), "最初は付いていない");
+        assert!(shown_tags(&state).is_empty(), "none is attached at first");
 
         TagController::handle_toggle_tag(&mut state, 0);
         assert_eq!(
             shown_tags(&state),
             vec![("red".to_string(), true)],
-            "付与が詳細へ届く"
+            "the assignment reaches the details"
         );
 
         let red = TagController::tags(&state).remove(0).id;
         TagController::handle_unassign_tag(&mut state, &red);
-        assert!(shown_tags(&state).is_empty(), "解除も詳細へ届く");
+        assert!(
+            shown_tags(&state).is_empty(),
+            "the removal reaches the details too"
+        );
     }
 
-    /// 複数対象で「×」を押すと、全対象から手動付与が外れる。
+    /// Pressing "×" with multiple targets removes the manual assignment from all targets.
     #[test]
     fn remove_tag_unassigns_from_all_targets() {
         let (mut state, observer, store) = state_with_tags(vec![
@@ -3959,18 +4200,19 @@ mod tests {
         for name in ["a.txt", "b.txt"] {
             assert!(
                 store.assigned_ids(&key_of(&state, name)).is_empty(),
-                "{name} から外れていない"
+                "it was not removed from {name}"
             );
         }
         assert_eq!(
             store.assigned_ids(&key_of(&state, "c.txt")),
             vec![red],
-            "マークしていない行には触れない"
+            "a row that is not marked is not touched"
         );
     }
 
-    /// マーク 2 件以上のまま送りで別の行へ着地したら、詳細は着地行を出すので、マークの共通タグは
-    /// 出さず、「×」もマークの行から外さない（PR#2610 レビュー P2）。
+    /// If, with two or more marks left, the advance lands on a different row, the details show the
+    /// landing row, so the marks' common tags are not shown, and "×" does not remove from the
+    /// marked rows either (PR#2610 review P2).
     #[test]
     fn advance_landing_does_not_show_or_touch_the_marks_tags() {
         let (mut state, observer, store) = state_with_tags(vec![
@@ -3989,11 +4231,11 @@ mod tests {
             .layout_state
             .info_view
             .as_ref()
-            .expect("詳細を出す");
+            .expect("show the details");
         assert_eq!(view.title, "c.txt");
         assert!(
             view.tags.is_none(),
-            "着地行を出しているあいだマークのタグを出してはいけない"
+            "the marks' tags must not be shown while the landing row is shown"
         );
         assert!(TagController::details_targets(&state, 0).is_empty());
 
@@ -4002,18 +4244,18 @@ mod tests {
             assert_eq!(
                 store.assigned_ids(&key_of(&state, name)),
                 vec![red.clone()],
-                "{name} のタグを外してはいけない"
+                "the tags of {name} must not be removed"
             );
         }
 
-        // 着地行から離れてダイジェストへ戻れば共通タグを出す。
+        // Leaving the landing row and returning to the digest shows the common tags.
         mark(&observer, &[0, 1], 0);
         PreviewController::update_for_selection(&mut state, 0);
         assert_eq!(shown_tags(&state), vec![("red".to_string(), true)]);
     }
 
-    /// マーク 1 件＋カーソルが別の行のときは、詳細が出す行と「＋」の対象（マークの行）が食い違うので
-    /// タグのセクションごと出さない。
+    /// With one mark and the cursor on a different row, the row the details show and the target of
+    /// "+" (the marked row) disagree, so the whole tag section is not shown.
     #[test]
     fn single_mark_away_from_the_cursor_hides_the_tag_section() {
         let (mut state, observer, _store) =
@@ -4030,13 +4272,13 @@ mod tests {
         );
     }
 
-    /// `OpenTag` 相当（`TagController::open_tag`）で `tag://{id}` へ移動する。ロック中のタブは
-    /// 新規タブへ迂回するので、そのタブの現在地で観測する。
+    /// Navigates to `tag://{id}` with the equivalent of `OpenTag` (`TagController::open_tag`). A
+    /// locked tab diverts to a new tab, so it is observed at that tab's current location.
     #[test]
     fn open_tag_navigates_to_tag_query() {
         let (mut state, _observer, store) = state_with_tags(vec![sized("a.txt", 1)]);
         let red = store.create("red", TagColor::Red).id;
-        // `tag://` を解決する提供元は、起動時に配線される付与表を要る。
+        // The provider that resolves `tag://` needs the assignment table that is wired at startup.
         state.services.cloud_fs.set_tag_manager(store.clone());
         state.ui.pane_manager.panes[0].active_tab_mut().attrs.locked = true;
 
@@ -4047,14 +4289,15 @@ mod tests {
             &VirtualPath::TagQuery {
                 id: red.as_str().to_string()
             },
-            "アクティブペインの現在地が tag://{{id}} になる"
+            "the active pane's current location becomes tag://{{id}}"
         );
     }
 
-    // ─── 詳細タブの場所・重複排除・送りの着地（#1507 レビュー修正）────────────
+    // ─── Details tab location, deduplication and advance landing (#1507 review fixes) ──
 
-    /// 検索結果の「場所」は URL（`search://…`）でなく起点の表示になり、`sub` 配下はその下へつながる。
-    /// 起点が URL 形なら `/` で、そうでなければ `\` でつなぐ。`search://` が出たら落ちる。
+    /// A search result's "Location" becomes the origin's display, not the URL (`search://…`), and
+    /// what is under `sub` connects beneath it. If the origin is URL-shaped it joins with `/`,
+    /// otherwise with `\`. It fails if `search://` appears.
     #[test]
     fn search_result_location_joins_base_and_relative_dir() {
         use crate::domain::file_system::RelativeLocation;
@@ -4066,48 +4309,52 @@ mod tests {
         };
         let base_text =
             PreviewController::current_location_text(PreviewController::location_base(&search));
-        assert!(!base_text.contains("search://"), "起点の表示: {base_text}");
+        assert!(
+            !base_text.contains("search://"),
+            "the origin's display: {base_text}"
+        );
         assert_eq!(
             base_text,
             PreviewController::current_location_text(&base),
-            "検索結果の基点は起点そのもの"
+            "the search result's base is the origin itself"
         );
 
-        // 起点直下（相対所在なし）→ 起点の表示。
+        // Directly under the origin (no relative location) → the origin's display.
         assert_eq!(
             PreviewController::joined_location(&base_text, None),
             base_text
         );
-        // `sub` 配下 → 起点の下。
+        // Under `sub` → beneath the origin.
         let sub = RelativeLocation::new(vec![std::sync::Arc::from("sub")], '\\');
         assert_eq!(
             PreviewController::joined_location(&base_text, sub.as_ref()),
             format!("{base_text}\\sub")
         );
-        // 末尾に区切りがあれば重ねない。
+        // If there is already a separator at the end, it is not doubled.
         assert_eq!(
             PreviewController::join_location_text("C:\\work\\", "sub"),
             "C:\\work\\sub"
         );
-        // URL 形の起点は `/` でつなぐ。
+        // A URL-shaped origin joins with `/`.
         assert_eq!(
             PreviewController::join_location_text("sftp://host/dir", "sub"),
             "sftp://host/dir/sub"
         );
-        // 絶対所在（起点を持たない一覧）は基点とつながない。
+        // An absolute location (a list with no origin) is not joined with the base.
         let absolute = RelativeLocation::absolute("D:\\", vec![std::sync::Arc::from("x")], '\\');
         assert_eq!(
             PreviewController::joined_location("tag://t1", absolute.as_ref()),
             "D:\\x"
         );
-        // 検索でない現在パスはそのもの。
+        // A current path that is not a search is itself.
         assert_eq!(
             PreviewController::current_location_text(PreviewController::location_base(&base)),
             PreviewController::current_location_text(&base)
         );
     }
 
-    /// 検索結果の一覧で組んだ詳細の「場所」行に `search://` が出ない（実際の組み立てまで通す）。
+    /// `search://` does not appear in the "Location" row of details built in a search-result list
+    /// (it is run through to the actual construction).
     #[test]
     fn search_result_details_show_the_base_not_the_search_url() {
         use crate::domain::file_system::RelativeLocation;
@@ -4132,14 +4379,14 @@ mod tests {
             .layout_state
             .info_view
             .as_ref()
-            .expect("詳細")
+            .expect("details")
             .rows
             .clone();
         let location = rows
             .iter()
             .find(|(label, _)| *label == crate::fl!("info-row-location"))
             .map(|(_, v)| v.clone())
-            .expect("場所の行");
+            .expect("the Location row");
         assert!(!location.contains("search://"), "{location}");
         assert_eq!(
             location,
@@ -4147,9 +4394,10 @@ mod tests {
         );
     }
 
-    /// 同じ対象のまま `show_info` を呼んでも組み直さない。マーク 2 件のままカーソルだけ動かしても
-    /// 同じ（全マーク行の走査とタグ照合を回さない）。`info_view` を空にしてから呼んで、作り直されない
-    /// ことで観測する。強制する経路（`refresh_info`）は組み直す。
+    /// Calling `show_info` with the same target does not rebuild. The same holds when only the
+    /// cursor moves with two marks left (the scan of all marked rows and the tag check do not run).
+    /// It is observed by emptying `info_view` and then calling, and seeing that it is not rebuilt.
+    /// The forcing route (`refresh_info`) rebuilds.
     #[test]
     fn info_pane_skips_rebuild_when_nothing_changed() {
         let (mut state, observer, _store) = state_with_tags(vec![
@@ -4163,29 +4411,30 @@ mod tests {
         let shown = state.ui.layout_state.info_shown.clone();
         assert!(shown.is_some());
 
-        // 同じマーク集合でカーソルだけ動かす。
+        // Move only the cursor with the same mark set.
         state.ui.layout_state.info_view = None;
         observer.calls.lock().unwrap().clear();
         mark(&observer, &[0, 1], 2);
         PreviewController::show_info(&mut state, 0);
         assert!(
             state.ui.layout_state.info_view.is_none(),
-            "マーク集合が同じなら組み直さない"
+            "it should not rebuild if the mark set is the same"
         );
         assert_eq!(state.ui.layout_state.info_shown, shown);
 
-        // マーク集合が変われば組み直す。
+        // If the mark set changes, it rebuilds.
         mark(&observer, &[0, 1, 2], 2);
         PreviewController::show_info(&mut state, 0);
         assert!(state.ui.layout_state.info_view.is_some());
 
-        // 強制する経路は同一性を落として組み直す。
+        // The forcing route drops the identity and rebuilds.
         state.ui.layout_state.info_view = None;
         PreviewController::refresh_info(&mut state);
         assert!(state.ui.layout_state.info_view.is_some());
     }
 
-    /// 重複排除があっても、タグの付け外し（マーク 2 件のまま集合も同じ）は詳細へ届く。
+    /// Even with deduplication, attaching/detaching a tag (with two marks left and the set the
+    /// same) reaches the details.
     #[test]
     fn tag_change_still_refreshes_info_pane() {
         let (mut state, observer, store) =
@@ -4199,12 +4448,13 @@ mod tests {
         assert_eq!(
             shown_tags(&state),
             vec![("red".to_string(), true)],
-            "マーク集合が同じでも付与は詳細へ届く"
+            "the assignment reaches the details even if the mark set is the same"
         );
     }
 
-    /// 詳細タブもプレビュー送りの着地（#2430）に従う: 2 件以上マーク中でも、着地した行の上に
-    /// カーソルが居るあいだはその行を出し、離れたらダイジェストへ戻る。
+    /// The Details tab also follows the preview advance's landing (#2430): even with two or more
+    /// marks, while the cursor is on the row that was landed on it shows that row, and when it
+    /// leaves it returns to the digest.
     #[test]
     fn details_tab_follows_advance_landing() {
         crate::tests::i18n::init_i18n();
@@ -4224,10 +4474,10 @@ mod tests {
         assert_eq!(
             multi,
             Some(crate::fl!("info-title-multi", count = "2".to_string())),
-            "最初はダイジェスト"
+            "the digest at first"
         );
 
-        // 送りでカーソルが c.txt へ着地する（マークは残る）。
+        // The cursor lands on c.txt by the advance (the marks remain).
         mark(&observer, &[0, 1], 2);
         PreviewController::follow_cursor(&mut state, 0);
         assert_eq!(
@@ -4238,10 +4488,11 @@ mod tests {
                 .as_ref()
                 .map(|v| v.title.as_str()),
             Some("c.txt"),
-            "着地した行を出す"
+            "show the row that was landed on"
         );
 
-        // 後から届く通常の選択通知でもダイジェストへ戻らない。
+        // It does not return to the digest even on an ordinary selection notification that arrives
+        // later.
         PreviewController::update_for_selection(&mut state, 0);
         assert_eq!(
             state
@@ -4253,7 +4504,7 @@ mod tests {
             Some("c.txt")
         );
 
-        // カーソルが離れたらダイジェストへ戻る。
+        // When the cursor leaves, it returns to the digest.
         mark(&observer, &[0, 1], 0);
         PreviewController::update_for_selection(&mut state, 0);
         assert_eq!(

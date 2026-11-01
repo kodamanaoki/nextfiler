@@ -10,11 +10,13 @@ use windows::Win32::Foundation::HWND;
 
 pub struct NavigationController;
 
-/// `dispatch_prepared` が要求を投入する代わりに迂回すると決めたときの行き先（#1395）。
+/// Where `dispatch_prepared` goes when it decides to divert instead of submitting the request
+/// (#1395).
 enum PreparedDispatch {
-    /// そのまま投入する（ロック無し、または Replace/Settle）。
+    /// Submit as is (no lock, or Replace/Settle).
     Normal(crate::application::navigator::NavigationRequest),
-    /// ロック中タブから逃がす。`seed` は履歴を持ち越す Back/Forward/Jump のときだけ `Some`。
+    /// Get away from the locked tab. `seed` is `Some` only for Back/Forward/Jump, which carry the
+    /// history over.
     Diverted {
         path: VirtualPath,
         target_name: Option<String>,
@@ -70,14 +72,15 @@ impl NavigationController {
         Ok(())
     }
 
-    /// アクティブペインでフォーカス中のディレクトリ項目を、ピン留め/登録フォルダー管理が
-    /// 保存・照合に使う正規 URL として返す（#657 レビュー）。
+    /// Returns the directory item focused in the active pane as the canonical URL that the
+    /// Pinned / bookmark management uses for saving and matching (#657 review).
     ///
-    /// 導出そのものは
-    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url) に閉じている
-    /// （合成一覧・フラット ID のクラウド・セクション見出しの扱いはそちらの doc を参照）。
-    /// ここが足すのは「アクティブペインのフォーカス項目」という取り出しと、**ディレクトリに
-    /// 限る**という絞り込みだけ。フォーカスが無い・項目がディレクトリでない場合は `None`。
+    /// The derivation itself is closed inside
+    /// [`item_canonical_url`](crate::application::navigator::item_canonical_url) (see its doc
+    /// for how synthetic listings, flat-ID clouds, and section headings are handled). What this
+    /// adds is only the extraction of "the focused item of the active pane" and the narrowing to
+    /// **directories only**. Returns `None` when there is no focus or the item is not a
+    /// directory.
     pub fn focused_dir_canonical_url(state: &WindowState, pane_index: usize) -> Option<String> {
         let tab = state.ui.pane_manager.panes[pane_index].active_tab();
         let lv = tab.list_view.as_ref()?;
@@ -93,16 +96,17 @@ impl NavigationController {
         crate::application::navigator::item_canonical_url(current, &item)
     }
 
-    /// パス指定での非同期ナビゲーション（フォルダーを開く / アドレスバー Enter / メニュー Open 等）。
-    /// `prepare_set_path` で FS 解決まで行い、列挙を Concurrent レーンに投入する。
-    /// 失敗時はエラーダイアログを表示する。`target_name` は完了後にフォーカスする項目名で、
-    /// `Some(String::new())` なら先頭を選択する。
+    /// Asynchronous navigation by path (opening a folder / address bar Enter / menu Open, etc.).
+    /// Resolves the FS with `prepare_set_path` and submits the listing to the Concurrent lane.
+    /// On failure it shows an error dialog. `target_name` is the item name to focus after
+    /// completion; `Some(String::new())` selects the first item.
     ///
-    /// **ロック中タブ（#1395）の遷移はここで迂回する。** アクティブタブがロック中なら、その場を
-    /// 動かさず [`open_diverted_tab`](Self::open_diverted_tab) で移動先を新規タブへ開く（TC 方式）。
-    /// システム由来の退避（消えたフォルダーの祖先・FS 無効化でホーム・書庫エンコーディング掃き
-    /// 出し・パスワード入力後の再遷移）は利用者がその場で起こした移動ではないので、代わりに
-    /// [`navigate_to_path_as_fallback`](Self::navigate_to_path_as_fallback) を呼ぶこと。
+    /// **A navigation of a locked tab (#1395) is diverted here.** If the active tab is locked, the
+    /// place is not moved and the destination is opened in a new tab with
+    /// [`open_diverted_tab`](Self::open_diverted_tab) (the TC way). A system-originated set-aside
+    /// (the ancestor of a vanished folder, home on FS invalidation, the archive encoding sweep,
+    /// the re-navigation after a password entry) is not a move the user made in place, so call
+    /// [`navigate_to_path_as_fallback`](Self::navigate_to_path_as_fallback) instead.
     pub fn navigate_to_path(
         state: &mut WindowState,
         window: HWND,
@@ -120,11 +124,14 @@ impl NavigationController {
             );
             return;
         }
-        // 迂回するかを決める前に、**ロック中のタブを基準に**要求を組む。入力はそのタブから見た
-        // 表記（`\Windows` のようなルート相対はそのタブのドライブで補う）で、解決できない行き先
-        // （開けないごみ箱の項目・解決できない FS）はここでエラーにして何も開かない——生の入力を
-        // 新規タブへ渡すと、補う基準が新規タブ自身になり、失敗しても開けないタブが 1 枚残る。
-        // `prepare_set_path` は navigator を変更しないので、迂回してもロック中のタブは動かない。
+        // Before deciding whether to divert, build the request **relative to the locked tab**. The
+        // input is in the notation as seen from that tab (a root-relative one such as `\Windows`
+        // is completed with that tab's drive), and a destination that cannot be resolved (a
+        // Recycle Bin item that cannot be opened, an FS that cannot be resolved) becomes an error
+        // here and nothing is opened — passing the raw input to a new tab would make the new tab
+        // itself the completion base, and even on failure one tab that cannot be opened would
+        // remain. `prepare_set_path` does not change the navigator, so the locked tab does not
+        // move even when diverted.
         let result = {
             let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
                 return;
@@ -139,8 +146,9 @@ impl NavigationController {
             }
         };
         req.target_name = target_name;
-        // 行き先が今いる場所そのもの（パンくずの現在セグメント・今のドライブのボタン等）なら
-        // 迂回しない。現在地は動かないので守るものが無く、逃がすと同じ場所のタブが増えるだけ。
+        // If the destination is the place we are already in (the current breadcrumb segment, the
+        // button of the current drive, etc.), do not divert. The current location does not move,
+        // so there is nothing to protect, and diverting would only add a tab of the same place.
         let here = state
             .ui
             .pane_manager
@@ -163,13 +171,14 @@ impl NavigationController {
         }
     }
 
-    /// [`navigate_to_path`](Self::navigate_to_path) の本体。**ロック（#1395）を見ずに必ずその場で
-    /// 移動する。**
+    /// The body of [`navigate_to_path`](Self::navigate_to_path). **Always moves in place without
+    /// looking at the lock (#1395).**
     ///
-    /// 呼んでよいのは、消えたフォルダーの祖先へのフォールバック（#552）・無効化された FS からの
-    /// ホームへの退避・書庫のファイル名エンコーディング掃き出し・暗号化書庫のパスワード入力後の
-    /// 再遷移など、**利用者が起こしたのではないシステム由来の退避専用**。ロック中のタブでも
-    /// 現在地を動かす——動かさないと、存在しない場所や無効化された FS に居座ることになる。
+    /// It may be called only for **system-originated set-asides that the user did not cause**,
+    /// such as the fallback to the ancestor of a vanished folder (#552), the set-aside to home
+    /// from an invalidated FS, the archive file name encoding sweep, and the re-navigation after
+    /// a password entry for an encrypted archive. It moves the current location even for a locked
+    /// tab — otherwise the tab would stay at a nonexistent place or an invalidated FS.
     pub fn navigate_to_path_as_fallback(
         state: &mut WindowState,
         window: HWND,
@@ -192,7 +201,7 @@ impl NavigationController {
         }
     }
 
-    /// `pane_index` のアクティブタブがロック中（#1395）か。
+    /// Whether the active tab of `pane_index` is locked (#1395).
     fn active_tab_locked(state: &WindowState, pane_index: usize) -> bool {
         state
             .ui
@@ -202,16 +211,17 @@ impl NavigationController {
             .is_some_and(|pane| pane.active_tab().attrs.locked)
     }
 
-    /// ロック中タブから逃がした遷移（#1395）を新規タブで開く。開いた後、`pane_index` が元の
-    /// アクティブペインでなければアクティブペインとフォーカスを元へ戻す。
+    /// Opens a navigation diverted away from a locked tab (#1395) in a new tab. After opening, if
+    /// `pane_index` is not the original active pane, the active pane and focus are restored.
     ///
-    /// **戻す必要がある理由**: `open_path_in_new_tab` は開いたペインを無条件でアクティブにする。
-    /// 反対ペイン同期（`sync_pane_path` / `open_path_in_other_pane` / `swap_pane_paths` /
-    /// `cycle_drive`）が反対ペインのロック中タブへ当たったとき、それを素通りさせると操作対象
-    /// でないペインへアクティブが入れ替わってしまう。
+    /// **Why restoring is needed**: `open_path_in_new_tab` makes the pane it opened in active
+    /// unconditionally. When the opposite-pane sync (`sync_pane_path` / `open_path_in_other_pane`
+    /// / `swap_pane_paths` / `cycle_drive`) hits a locked tab of the opposite pane, letting that
+    /// pass through would switch the active pane to the pane that is not the target of the
+    /// operation.
     ///
     /// # Safety
-    /// `open_path_in_new_tab` を呼ぶため。
+    /// Because it calls `open_path_in_new_tab`.
     unsafe fn open_diverted_tab(
         state: &mut WindowState,
         window: HWND,
@@ -241,16 +251,19 @@ impl NavigationController {
         }
     }
 
-    /// 2 ペインのパスを同期する（#869、あふw の `O` / `Shift+O` 相当）。
+    /// Syncs the paths of the two panes (#869, equivalent to AFxW's `O` / `Shift+O`).
     ///
-    /// `to_other` が `true` なら逆ペインをアクティブペインのパスへ、`false` ならアクティブペインを
-    /// 逆ペインのパスへ合わせる。遷移は [`navigate_to_path`](Self::navigate_to_path) 経由の通常
-    /// ナビゲーション（`NavKind::Push`）なので、同期先ペインの履歴に積まれ、監視の張り替えも
-    /// 列挙完了時に自動で行われる。フォーカスとアクティブペインは動かさない（同期は表示位置を
-    /// 合わせるだけで、操作対象のペインを変えない）。
+    /// If `to_other` is `true`, the opposite pane is set to the path of the active pane; if
+    /// `false`, the active pane is set to the path of the opposite pane. The navigation is an
+    /// ordinary navigation (`NavKind::Push`) via [`navigate_to_path`](Self::navigate_to_path), so
+    /// it is pushed onto the history of the synced pane, and the watcher is re-attached
+    /// automatically when the listing completes. Focus and the active pane do not move (the sync
+    /// only aligns the displayed location and does not change the pane that is the target of the
+    /// operation).
     ///
-    /// 単一ペイン表示では同期先が無いため、警告トーストを出して何もしない。既に同じパスを開いて
-    /// いる場合も何もしない（同一パスの履歴を積まない）。
+    /// In single-pane display there is no sync destination, so it shows a warning toast and does
+    /// nothing. It also does nothing when the same path is already open (no history entry of the
+    /// same path is pushed).
     pub fn sync_pane_path(state: &mut WindowState, window: HWND, to_other: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -274,9 +287,10 @@ impl NavigationController {
             .get_current_path()
             .clone();
         if state.ui.pane_manager.panes[dest_index].get_current_path() == &source_path {
-            // 継続的パス同期（#1432）のオン中なら、既に同じ場所でも基準を取り直す——相対の対応
-            // から絶対同期へ戻したいときの操作になる。動かす場合の取り直しは完了時
-            // （`NavSyncJobOrigin::PaneCommand`）。
+            // While the continuous path sync (#1432) is on, re-take the base even if the places are
+            // already the same — this is the operation for going back from a relative
+            // correspondence to an absolute sync. When it does move, the re-take happens on
+            // completion (`NavSyncJobOrigin::PaneCommand`).
             NavigationController::rebase_nav_sync_to_current(state);
             return;
         }
@@ -284,15 +298,16 @@ impl NavigationController {
         NavigationController::navigate_pane_marked(state, window, dest_index, source_path);
     }
 
-    /// 継続的パス同期（#1432）をトグルする。
+    /// Toggles the continuous path sync (#1432).
     ///
-    /// オンにすると、その時点の両ペインの場所を基準点（[`NavSyncBase`]）として控える。
-    /// 追従そのもの（列挙完了時の反対側ペインへの遷移）はここでは行わない。
-    /// 単一ペイン表示では相手が居ないため、オンにはせず警告トーストを出す。**オフにするのは
-    /// ペインの枚数に関わらず通す**——単一ペインへ畳む経路のどれかが切り忘れたとき、利用者が
-    /// 自分で切れなくなるのを防ぐ。
+    /// Turning it on records the locations of both panes at that moment as the reference point
+    /// ([`NavSyncBase`]). The following itself (the navigation of the opposite pane on listing
+    /// completion) is not done here. In single-pane display there is no counterpart, so it is not
+    /// turned on and a warning toast is shown. **Turning it off is allowed regardless of the
+    /// number of panes** — this prevents the user from being unable to turn it off themselves
+    /// when one of the routes that collapse to a single pane forgot to turn it off.
     ///
-    /// `window` は他のコマンドの腕と形をそろえるために受けている（今は使わない）。
+    /// `window` is accepted to match the shape of the other command arms (it is unused for now).
     ///
     /// [`NavSyncBase`]: crate::application::nav_sync::NavSyncBase
     pub fn toggle_nav_sync(state: &mut WindowState, _window: HWND) {
@@ -329,30 +344,37 @@ impl NavigationController {
         super::StatusUiController::update_status_info(state);
     }
 
-    /// 継続的パス同期（#1432）を切る。トーストは出さない。単一ペインへ切り替えるなど、
-    /// 相手のペインが無くなる経路から呼ぶ。ステータスバーの更新は呼び出し側に任せる。
+    /// Turns off the continuous path sync (#1432). No toast is shown. Call it from routes where
+    /// the counterpart pane goes away, such as switching to a single pane. Updating the status
+    /// bar is left to the caller.
     pub fn disable_nav_sync(state: &mut WindowState) {
         state.ui.nav_sync = None;
     }
 
-    /// 継続的パス同期（#1432）の追従。`pane_idx` / `tab_idx` のタブで列挙が成功して場所が
-    /// 確定したときに、[`DirectoryListingController::handle_list_dir_complete`] から呼ぶ。
+    /// The following of the continuous path sync (#1432). Called from
+    /// [`DirectoryListingController::handle_list_dir_complete`] when the listing of the tab
+    /// `pane_idx` / `tab_idx` succeeded and its location is settled.
     ///
-    /// ここは全ナビゲーション（Push / Back / Forward / Jump / Settle / Replace）の完了の合流点
-    /// なので、起点にするかは [`decide_follow`] で絞る——アクティブタブの、利用者が起こした移動
-    /// だけ。このモードが投入した列挙の完了（`Tab::nav_sync_job`）は起点にしない——追従させた
-    /// 側の完了を起点にすると、素早く移動を重ねたときに遅れて届いた完了が元のペインを引き戻す。
-    /// ペイン間コマンドの完了では、代わりに両ペインの実際の場所を新しい基準点にする。
+    /// This is the merge point for the completion of all navigations (Push / Back / Forward /
+    /// Jump / Settle / Replace), so what counts as an origin is narrowed by [`decide_follow`] —
+    /// only a move the user made in the active tab. The completion of a listing this mode
+    /// submitted (`Tab::nav_sync_job`) is not made an origin — if the completion of the followed
+    /// side were made an origin, a late-arriving completion would pull the original pane back
+    /// when moves are stacked quickly. On the completion of an inter-pane command, the actual
+    /// locations of both panes become the new reference point instead.
     ///
-    /// システム由来の退避（消えたフォルダーの祖先・FS 無効化でホームへ等）も Push として届き、
-    /// 追従の起点になる。退避した側の場所に反対側を合わせ続けるのがこのモードの約束だから。
+    /// A system-originated set-aside (the ancestor of a vanished folder, home on FS invalidation,
+    /// etc.) also arrives as a Push and becomes an origin of following. This is because the
+    /// promise of this mode is to keep the opposite side aligned with the place of the side that
+    /// was set aside.
     ///
-    /// 反対側で利用者が起こした移動が列挙中なら、追従がそれを取り消して上書きする（同じタブへの
-    /// 新しい遷移は前の列挙を止める）。
+    /// If a move the user made on the opposite side is being listed, the following cancels and
+    /// overwrites it (a new navigation of the same tab stops the previous listing).
     ///
-    /// 反対側がロック中なら動かさない。`navigate_to_path` の迂回（新規タブ）に任せると、移動の
-    /// たびに反対ペインのタブが増える。存在確認はここでしない（`Path::exists` は SMB で UI を
-    /// 止める）——無ければ列挙が失敗し、`handle_list_dir_complete` の `Err` 腕が知らせる。
+    /// If the opposite side is locked, it is not moved. Leaving it to the diversion of
+    /// `navigate_to_path` (a new tab) would add a tab to the opposite pane on every move. The
+    /// existence check is not done here (`Path::exists` stalls the UI on SMB) — if it does not
+    /// exist, the listing fails, and the `Err` arm of `handle_list_dir_complete` reports it.
     ///
     /// [`decide_follow`]: crate::application::nav_sync::decide_follow
     pub fn follow_nav_sync(
@@ -366,7 +388,8 @@ impl NavigationController {
         use crate::application::nav_sync::{FollowTarget, decide_follow, follow_target};
         use crate::presentation::components::toast_notification::ToastOptions;
 
-        // 印はモードの有無に関わらずここで消費する（オフの間に届いた完了で残さない）。
+        // The mark is consumed here regardless of whether the mode is on (so a completion that
+        // arrives while it is off does not leave it behind).
         let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_idx) else {
             return;
         };
@@ -403,7 +426,8 @@ impl NavigationController {
                 toast.show(ToastOptions::warning(message));
             }
         };
-        // 「追従しなかった」の知らせは、追従できるまで 1 回だけ（立っていたら黙る）。
+        // The "did not follow" notice is shown only once until following becomes possible (stay
+        // silent if the flag is already set).
         let first_block = |state: &mut WindowState| {
             state
                 .ui
@@ -413,16 +437,18 @@ impl NavigationController {
         };
         match target {
             FollowTarget::AlreadyThere => {
-                // 現在地が行き先と同じでも、前の追従がまだ別の場所へ向かっていることがある
-                // （入ってすぐ戻った）。残すと後から確定して対応がずれ、その完了は印のせいで
-                // 追従し直しもしない。
+                // Even if the current location equals the destination, the previous following may
+                // still be heading to another place (went in and came right back). If left, it
+                // would settle later and the correspondence would shift, and because of the mark
+                // that completion does not follow again either.
                 NavigationController::cancel_pending_follow(state, dest_idx);
                 if let Some(base) = &mut state.ui.nav_sync {
                     base.blocked_notified = false;
                 }
             }
             FollowTarget::Unreachable => {
-                // 反対側は「元の場所に残る」——向かっている途中の追従もそこで止める。
+                // The opposite side "stays at its original place" — a following that is on its way
+                // is also stopped there.
                 NavigationController::cancel_pending_follow(state, dest_idx);
                 if first_block(state) {
                     warn(state, crate::fl!("toast-nav-sync-unreachable"));
@@ -457,12 +483,15 @@ impl NavigationController {
         }
     }
 
-    /// 継続的パス同期（#1432）の基準点を、両ペインの**今の場所**で取り直す。オフなら何もしない。
+    /// Re-takes the reference point of the continuous path sync (#1432) from the **current
+    /// locations** of both panes. Does nothing when it is off.
     ///
-    /// 同期・交換・「もう一方のペインで開く」は利用者が両ペインの対応を明示的に作り直す操作
-    /// なので、その結果を以後の基準にする（例えば `O` の後は両ペインが同じ場所＝絶対同期）。
-    /// 命じた場所でなく実際の場所で取るのは、遷移が失敗して辿り着かなかった場所を基準にしない
-    /// ため——呼ぶのは遷移の完了時（成否を問わない）か、動かさずに済んだときだけ。
+    /// Sync, swap, and "Open in the other pane" are operations where the user explicitly rebuilds
+    /// the correspondence between the two panes, so their result becomes the base from then on
+    /// (for example, after `O` both panes are at the same place, i.e. an absolute sync). It is
+    /// taken from the actual location, not the commanded one, so that a place that was never
+    /// reached because the navigation failed does not become the base — call it only when a
+    /// navigation completes (whether it succeeded or not) or when nothing needed to be moved.
     pub(super) fn rebase_nav_sync_to_current(state: &mut WindowState) {
         let panes = &state.ui.pane_manager.panes;
         if panes.len() < 2 {
@@ -477,15 +506,19 @@ impl NavigationController {
         }
     }
 
-    /// `pane_index` のアクティブタブで、継続的パス同期（#1432）の追従がまだ確定していなければ
-    /// 取り消す。新しい遷移を投げない分岐（反対側が既に行き先にいる・行き先を決められない・
-    /// ロック中）から呼ぶ——遷移を投げる分岐では、投入そのものが前の列挙を止める。
+    /// Cancels the following of the continuous path sync (#1432) in the active tab of
+    /// `pane_index` if it has not been settled yet. Call it from branches that do not issue a new
+    /// navigation (the opposite side is already at the destination, the destination cannot be
+    /// decided, or it is locked) — in a branch that issues a navigation, the submission itself
+    /// stops the previous listing.
     ///
-    /// 取り消すのは**追従の印が付いた、まだ表示へ確定していない**列挙だけ。利用者が反対側で
-    /// 起こした移動は止めない。初回バッチで確定済み（`streaming_listing`）なら現在地はもう
-    /// 行き先側にあり、ここへは来ない（来ても途中まで描いた一覧を壊さないよう触らない）。
-    /// 後始末は `request_navigation` が旧ジョブを止めるときと同じで、表示は確定済みの場所の
-    /// ものへ戻す（「読み込み中」のまま残さない）。
+    /// Only a listing that **carries the follow mark and has not yet been settled into the
+    /// display** is canceled. A move the user made on the opposite side is not stopped. If it was
+    /// already settled by the first batch (`streaming_listing`), the current location is already
+    /// on the destination side and we do not get here (even if we did, it is left alone so as not
+    /// to break a listing drawn halfway). The cleanup is the same as when `request_navigation`
+    /// stops an old job, and the display is returned to that of the settled location (it is not
+    /// left on "Loading…").
     fn cancel_pending_follow(state: &mut WindowState, pane_index: usize) {
         use super::tab::NavSyncJobOrigin;
 
@@ -513,7 +546,7 @@ impl NavigationController {
         }
     }
 
-    /// `pane_index` のアクティブタブで走っている列挙ジョブ。
+    /// The listing job running in the active tab of `pane_index`.
     fn active_listing_job(
         state: &WindowState,
         pane_index: usize,
@@ -526,9 +559,11 @@ impl NavigationController {
             .and_then(|pane| pane.active_tab().in_flight_listing)
     }
 
-    /// 直前に投入した列挙ジョブを、継続的パス同期（#1432）の起点にしない印として控える。
-    /// 投入されなかった（FS の解決に失敗した等で `before` から変わらない）なら付けない——
-    /// 付けると、たまたま走っていた別の列挙（利用者の移動）を伏せてしまう。オフなら付けない。
+    /// Notes the listing job submitted just before as a mark that it is not to be made an origin
+    /// of the continuous path sync (#1432). If nothing was submitted (it did not change from
+    /// `before`, e.g. because resolving the FS failed), the mark is not set — setting it would
+    /// hide another listing that happened to be running (the user's move). It is not set when the
+    /// mode is off.
     fn mark_nav_sync_job(
         state: &mut WindowState,
         pane_index: usize,
@@ -549,8 +584,9 @@ impl NavigationController {
         }
     }
 
-    /// ペイン間コマンド（同期・交換・もう一方で開く）の遷移。継続的パス同期（#1432）の
-    /// オン中なら、その完了を追従の起点にせず、完了時に基準点を取り直す印を付ける。
+    /// The navigation of an inter-pane command (sync, swap, open in the other pane). While the
+    /// continuous path sync (#1432) is on, its completion is not made an origin of following, and
+    /// a mark is set so that the reference point is re-taken on completion.
     fn navigate_pane_marked(
         state: &mut WindowState,
         window: HWND,
@@ -573,27 +609,31 @@ impl NavigationController {
         );
     }
 
-    /// 指定したフォルダーを**もう一方のペイン**で開く（#1714 / #1496）。
+    /// Opens the specified folder in **the other pane** (#1714 / #1496).
     ///
-    /// アクティブペインのパスを写す [`sync_pane_path`](Self::sync_pane_path) と違い、**対象を
-    /// 呼び出し側が渡す**。現在地に依らない場所（パンくずの祖先セグメント・一覧やツリーの選択）を
-    /// 逆ペインへ送る操作がこれまで無かったため、その 1 か所として置く。パンくずセグメントの
-    /// 右クリック（#1714）・一覧 / ツリーの右クリックとコマンド `open-in-other-pane`（#1496）は
-    /// すべてここへ合流する。
+    /// Unlike [`sync_pane_path`](Self::sync_pane_path), which copies the path of the active pane,
+    /// **the caller passes the target**. There was no operation until now that sends a place that
+    /// does not depend on the current location (an ancestor segment of the breadcrumb, a
+    /// selection in the list or the tree) to the opposite pane, so this is placed as that one
+    /// place. The right-click on a breadcrumb segment (#1714), the right-click on the list / tree
+    /// and the command `open-in-other-pane` (#1496) all merge here.
     ///
-    /// **単一ペイン表示なら 2 ペインにしてから開く**（#1496）。#1714 の初版は同期（#869）・
-    /// 交換（#1393）に倣って警告トーストで止めていたが、あれらは**逆ペインの中身を材料に取る**
-    /// ので相手が要る。こちらは対象を呼び出し側が渡しており、足りないのは器だけなので作れる。
-    /// 右クリックから辿り着いた利用者に「先に `2` を押せ」と言って終わるのは行き止まりで、
-    /// Files の "Open in new pane" もペインを作る。つまり**「新しいペインで開く」と「反対ペインで
-    /// 開く」は同じ 1 つの操作**——ペインは 2 枚が上限なので、行き先は常に「もう一方」しかない。
+    /// **In single-pane display, it switches to two panes and then opens** (#1496). The first
+    /// version of #1714 stopped with a warning toast, following sync (#869) and swap (#1393), but
+    /// those **take the contents of the opposite pane as their material**, so they need a
+    /// counterpart. Here the caller passes the target and only the container is missing, so it
+    /// can be created. Ending by telling a user who got here from a right-click "press `2`
+    /// first" is a dead end, and Files' "Open in new pane" also creates a pane. In other words,
+    /// **"open in a new pane" and "open in the opposite pane" are one and the same operation** —
+    /// the limit is two panes, so the destination is always just "the other one".
     ///
-    /// 逆ペインが既に同じ場所を開いていれば何もしない——結果は求められたとおりなのに、履歴だけが
-    /// 伸びるため。
+    /// If the opposite pane already has the same place open, nothing is done — the result is as
+    /// requested, and only the history would grow.
     ///
-    /// **フォーカスとアクティブペインは動かさない。** 同期・交換と同じ規約で、逆ペインの表示が
-    /// 変わるだけ。手元が飛ばないので、そのまま続けて別のフォルダーを送れる。2 ペイン化を伴う
-    /// 場合も同じで、[`LayoutController::set_pane_mode`] は `dual = true` ではフォーカスへ触らない。
+    /// **Focus and the active pane do not move.** Following the same convention as sync and swap,
+    /// only the display of the opposite pane changes. The user's hand does not jump, so they can
+    /// keep sending other folders. The same holds when it involves switching to two panes:
+    /// [`LayoutController::set_pane_mode`] does not touch focus with `dual = true`.
     ///
     /// [`LayoutController::set_pane_mode`]:
     ///     crate::presentation::windows::window_state::LayoutController::set_pane_mode
@@ -602,8 +642,9 @@ impl NavigationController {
 
         if state.ui.pane_manager.panes.len() < 2 {
             LayoutController::set_pane_mode(state, window, true);
-            // 器を作れなかった（ビューの生成失敗など）ときは、開き先が無いので黙って諦める。
-            // `set_dual_mode` は失敗をエラーでは返さず、ペインが増えないという形で表す。
+            // When the container could not be created (a view creation failure, etc.), there is
+            // nowhere to open it, so give up silently. `set_dual_mode` does not return a failure
+            // as an error; it expresses it as the number of panes not growing.
             if state.ui.pane_manager.panes.len() < 2 {
                 return;
             }
@@ -614,28 +655,34 @@ impl NavigationController {
             0
         };
         if state.ui.pane_manager.panes[other_index].get_current_path() == &path {
-            // 継続的パス同期（#1432）のオン中なら、送った結果の対応（手元の現在地 ⇔ 送った場所）
-            // を新しい基準にする。動かす場合は完了時に取り直す（`NavSyncJobOrigin::PaneCommand`）。
+            // While the continuous path sync (#1432) is on, make the resulting correspondence (the
+            // current location at hand <-> the place sent) the new base. When it does move, it is
+            // re-taken on completion (`NavSyncJobOrigin::PaneCommand`).
             NavigationController::rebase_nav_sync_to_current(state);
             return;
         }
         NavigationController::navigate_pane_marked(state, window, other_index, path);
     }
 
-    /// 2 ペインの表示内容を交換する（#1393、Total Commander の `cm_Exchange` 相当）。
+    /// Swaps the displayed contents of the two panes (#1393, equivalent to Total Commander's
+    /// `cm_Exchange`).
     ///
-    /// 片方向に合わせる [`sync_pane_path`](Self::sync_pane_path) と違い、両ペインが**互いのパス
-    /// へ**移動する。遷移はどちらも通常のナビゲーション（`NavKind::Push`）なので、両ペインの
-    /// 履歴に積まれ、監視の張り替えは列挙完了時に自動で行われる。同期と同じく**フォーカスと
-    /// アクティブペインは動かさない**（左右の表示内容だけが入れ替わり、操作対象のペインは
-    /// そのまま）。交換するのは各ペインの**アクティブタブのパスだけ**で、タブ構成は動かない。
+    /// Unlike [`sync_pane_path`](Self::sync_pane_path), which aligns in one direction, both panes
+    /// move **to each other's path**. Both navigations are ordinary navigations
+    /// (`NavKind::Push`), so they are pushed onto the history of both panes, and the watcher is
+    /// re-attached automatically when the listing completes. As with sync, **focus and the active
+    /// pane do not move** (only the left and right displayed contents are exchanged, and the pane
+    /// that is the target of the operation stays the same). Only **the path of each pane's active
+    /// tab** is exchanged; the tab layout does not move.
     ///
-    /// 単一ペイン表示では交換相手が無いため、警告トーストを出して何もしない。両ペインが同じ
-    /// パスを開いている場合も何もしない（交換しても見た目が変わらず、履歴だけが伸びるため）。
+    /// In single-pane display there is no one to swap with, so it shows a warning toast and does
+    /// nothing. It also does nothing when both panes have the same path open (swapping would not
+    /// change the appearance, and only the history would grow).
     ///
-    /// 2 本のナビゲーションは独立に解決されるので、片側の FS 解決が失敗するとその側だけが
-    /// 元のパスに残る（エラーダイアログは失敗した側の分だけ出る）。転送のような巻き戻しは
-    /// 行わない——表示位置の移動でしかなく、利用者がそのまま操作を続けられるため。
+    /// The two navigations are resolved independently, so if resolving the FS fails on one side,
+    /// only that side stays at its original path (the error dialog appears only for the side that
+    /// failed). No rollback like that of a transfer is done — it is merely a move of the
+    /// displayed location, and the user can simply continue operating.
     pub fn swap_pane_paths(state: &mut WindowState, window: HWND) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -650,10 +697,11 @@ impl NavigationController {
         }
         let other_index = if active_index == 0 { 1 } else { 0 };
 
-        // **両方のパスを先に取り出してから**渡す。今の `prepare_set_path` はカレントを
-        // 書き換えず、確定は列挙の初回バッチ到着時（#557）なので 1 本目の直後に読み直しても
-        // 旧パスが返るが、それは非同期の確定タイミングに寄りかかった書き方になる。交換は
-        // 2 つのパスを 1 組として決めるものなので、以後の状態変化から切り離しておく。
+        // **Take out both paths first, and then** pass them. The current `prepare_set_path` does
+        // not rewrite the current path, and it is settled when the first batch of the listing
+        // arrives (#557), so re-reading right after the first one would still return the old path,
+        // but that would be a way of writing that leans on the asynchronous settling timing. A swap
+        // decides the two paths as one pair, so they are kept separate from later state changes.
         let active_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
@@ -664,33 +712,40 @@ impl NavigationController {
             return;
         }
 
-        // 継続的パス同期（#1432）の基準は、それぞれの完了時に両ペインの実際の場所で取り直す。
+        // The base of the continuous path sync (#1432) is re-taken from the actual locations of
+        // both panes when each one completes.
         NavigationController::navigate_pane_marked(state, window, active_index, other_path);
         NavigationController::navigate_pane_marked(state, window, other_index, active_path);
     }
 
-    /// 前後の有効ドライブのルートへ移動する（#1491、あふw の `Ctrl+←` / `Ctrl+→` 相当）。
+    /// Moves to the root of the previous / next valid drive (#1491, equivalent to AFxW's
+    /// `Ctrl+←` / `Ctrl+→`).
     ///
-    /// 対象は [`FileSystem::list_drives`](crate::domain::file_system::FileSystem::list_drives) が
-    /// 返す一覧で、**ドライブバーに並ぶのと同じ集合**（`GetLogicalDrives` の装着済みドライブ
-    /// レター）。切断されたネットワークドライブもレターが残っていれば含まれるが、ここでは
-    /// 到達性を問い合わせない——未準備ドライブの探査は実測で数十秒 UI を止めるため
-    /// （#881 / #1192）。到達できないドライブへ移ると、ドライブバーからクリックしたときと
-    /// 同じナビゲーションエラーになる。
+    /// The target is the list returned by
+    /// [`FileSystem::list_drives`](crate::domain::file_system::FileSystem::list_drives), which is
+    /// **the same set as the one lined up in the drive bar** (the attached drive letters of
+    /// `GetLogicalDrives`). A disconnected network drive is included as long as its letter
+    /// remains, but reachability is not queried here — probing a not-ready drive was measured to
+    /// stall the UI for tens of seconds (#881 / #1192). Moving to an unreachable drive produces
+    /// the same navigation error as clicking it in the drive bar.
     ///
-    /// 基点は現在パスのドライブで、判定は**ドライブバーの選択表示と同じ**
-    /// `drive_bar::drive_index_for_path`。ホーム / クラウド / セクション見出しなどディスク配下で
-    /// ない場所では、**ドライブバーが実際に選択しているドライブ**を基点にする——
-    /// `select_drive_from_path` は非ディスクのパスでは選択を変えない（`D:` を見た後にクラウドへ
-    /// 移ればハイライトは `D:` のまま）ので、ここで `C:` へ落とすと画面と食い違う。それも引けない
-    /// とき（起動直後・取り外し後の古い選択）だけ、ホットプラグ再構築（`refresh_drive_bar_items`）
-    /// と同じ `C:` → 先頭の順に落とす。**画面に出ているハイライトと巡回の基点を一致させる**ためで、
-    /// 別の規則にすると `D:` が選ばれて見えるのに `Ctrl+→` が `D:` へ行く、といった食い違いが起きる。
+    /// The base is the drive of the current path, and the decision is
+    /// `drive_bar::drive_index_for_path`, **the same as the drive bar's selection display**. In a
+    /// place that is not under a disk, such as Home / cloud / a section heading, the base is
+    /// **the drive the drive bar actually has selected** — `select_drive_from_path` does not
+    /// change the selection for a non-disk path (if you move to the cloud after looking at `D:`,
+    /// the highlight stays on `D:`), so falling back to `C:` here would disagree with the screen.
+    /// Only when that cannot be looked up either (right after startup, or a stale selection after
+    /// removal) does it fall back in the order `C:` -> first, the same as the hot-plug rebuild
+    /// (`refresh_drive_bar_items`). The aim is to **make the highlight shown on screen and the
+    /// base of the cycle agree**; with any other rule, a mismatch would occur such as `D:` looking
+    /// selected while `Ctrl+→` goes to `D:`.
     ///
-    /// 端は巡回する（末尾の次は先頭）。行き先が現在パスと同じときだけ何もしない（同一パスの
-    /// 履歴を積まないため）。ドライブが 1 台しか無い状態で `C:\Windows` から押すと `C:\` へ
-    /// 移る——これはドライブバーで現在のドライブを選び直したときと同じ意味論で、明示的な
-    /// 指示である以上ドライブルートへ戻す（#972）。
+    /// The ends wrap around (the one after the last is the first). Nothing is done only when the
+    /// destination is the same as the current path (so that no history entry of the same path is
+    /// pushed). With only one drive, pressing from `C:\Windows` moves to `C:\` — this has the
+    /// same semantics as re-selecting the current drive in the drive bar, and since it is an
+    /// explicit instruction, it returns to the drive root (#972).
     pub fn cycle_drive(state: &mut WindowState, window: HWND, forward: bool) {
         use crate::presentation::windows::window_state::search_controller::SearchController;
 
@@ -698,8 +753,9 @@ impl NavigationController {
             return;
         };
 
-        // ドライブバーが今ハイライトしているドライブ。現在地がディスク配下でないときの基点で、
-        // バーが無い構成（ツールバー未生成のテスト等）では `None` になる。
+        // The drive the drive bar currently highlights. It is the base when the current location
+        // is not under a disk, and is `None` in a configuration without the bar (tests where the
+        // toolbar is not created, etc.).
         let selected = state
             .ui
             .ui_components
@@ -725,25 +781,27 @@ impl NavigationController {
             return;
         }
 
-        // 検索結果（#482）から押されたときは検索を畳んでから移る。ドライブバーの選択
-        // （`control.rs` の `CBN_SELCHANGE`）と同じ順序。
+        // When pressed from search results (#482), dismiss the search and then move. The same
+        // order as the drive bar's selection (`CBN_SELCHANGE` in `control.rs`).
         if state.ui.search_state.is_searching {
             SearchController::end_search(state, window);
         }
-        // ドライブの巡回もドライブへの入場（#1350）。行き先は記憶の有無で
-        // `navigate_to_drive` が決め直す。
+        // Cycling through drives is also an entry into a drive (#1350). The destination is
+        // decided again by `navigate_to_drive` depending on whether a memory exists.
         NavigationController::navigate_to_drive(state, window, active_index, target);
     }
 
-    /// [`cycle_drive`](Self::cycle_drive) の行き先を `drives` 内のインデックスで返す（#1491）。
+    /// Returns the destination of [`cycle_drive`](Self::cycle_drive) as an index into `drives`
+    /// (#1491).
     ///
-    /// `current` は現在パスの表示形（`address_bar_path()`）、`selected` はドライブバーが
-    /// 選択中のドライブ文字列。一覧が空なら `None`。
+    /// `current` is the display form of the current path (`address_bar_path()`), and `selected`
+    /// is the drive string the drive bar has selected. `None` if the list is empty.
     ///
-    /// 巡回の規則そのものだけを持つ純粋関数にしてある——`WindowState` を組まないと動かない形に
-    /// すると、ディスク配下でない現在地（ホーム / クラウド / セクション見出し）を起点にした
-    /// 場合の基点をテストで押さえられない。そこは `MockFileSystem` が列挙できず、そもそも
-    /// ペインをその場所へ寄せられないため。
+    /// It is a pure function that holds only the cycling rule itself — if it were shaped so that
+    /// it only works after building a `WindowState`, a test could not pin down the base for a
+    /// current location that is not under a disk (Home / cloud / a section heading) as the
+    /// origin. That is because `MockFileSystem` cannot enumerate there, and in the first place
+    /// a pane cannot be moved to that place.
     pub(crate) fn cycle_drive_target(
         drives: &[String],
         current: &str,
@@ -755,10 +813,10 @@ impl NavigationController {
         if drives.is_empty() {
             return None;
         }
-        // 基点は「画面に出ているドライブ」に一致させる: 現在パスのドライブ → ドライブバーの
-        // 選択（非ディスクのパスでは `select_drive_from_path` が選択を変えないので、ここが
-        // ハイライトの実態）→ `C:` → 先頭。最後の 2 段は `refresh_drive_bar_items` が
-        // 選択を戻すときと同じ順序。
+        // The base is made to match "the drive shown on screen": the drive of the current path ->
+        // the drive bar's selection (for a non-disk path `select_drive_from_path` does not change
+        // the selection, so this is what the highlight really is) -> `C:` -> first. The last two
+        // steps are in the same order as when `refresh_drive_bar_items` restores the selection.
         let base = drive_index_for_path(drives, current)
             .or_else(|| selected.and_then(|s| drive_index_for_path(drives, s)))
             .or_else(|| drive_index_for_path(drives, "C:\\"))
@@ -770,9 +828,9 @@ impl NavigationController {
         })
     }
 
-    /// `path` がドライブ文字で始まる物理パスなら、記憶キーとして使う大文字1文字のドライブ文字を
-    /// 返す（#1350）。UNC・`\\?\` 接頭辞・書庫内・クラウド・ホーム・セクション見出し等は
-    /// `None`（記憶の対象外）。
+    /// If `path` is a physical path that starts with a drive letter, returns the one-character
+    /// uppercase drive letter used as the memory key (#1350). UNC, the `\\?\` prefix, inside an
+    /// archive, cloud, Home, section headings, etc. give `None` (not subject to the memory).
     pub(crate) fn drive_memory_key(path: &VirtualPath) -> Option<char> {
         let VirtualPath::Physical(p) = path else {
             return None;
@@ -787,13 +845,14 @@ impl NavigationController {
         Some((disk_byte as char).to_ascii_uppercase())
     }
 
-    /// `path` を表示しているとき「今いるドライブ」とみなすドライブ文字（#1350）。
+    /// The drive letter regarded as "the drive we are in" while `path` is displayed (#1350).
     ///
-    /// 記憶キー（[`drive_memory_key`](Self::drive_memory_key)）と違い、**書庫の中も基底の
-    /// ドライブに数える**。導出はドライブバーのハイライトと `cycle_drive` の基点
-    /// （`drive_index_for_path(address_bar_path)`）と同じ——ここだけ規則が違うと、
-    /// `D:\x.zip\inner` でドライブバーは D: を選んで見えるのに、D: を選び直すと（#972 の
-    /// ルートでなく）記憶先へ行く。
+    /// Unlike the memory key ([`drive_memory_key`](Self::drive_memory_key)), **the inside of an
+    /// archive also counts as the underlying drive**. The derivation is the same as the drive
+    /// bar's highlight and the base of `cycle_drive` (`drive_index_for_path(address_bar_path)`) —
+    /// if only this had a different rule, then in `D:\x.zip\inner` the drive bar would look as if
+    /// it had D: selected, yet re-selecting D: would go to the remembered place (instead of the
+    /// root of #972).
     fn displayed_drive_letter(path: &VirtualPath) -> Option<char> {
         let shown = path.address_bar_path();
         let std::path::Component::Prefix(prefix) =
@@ -807,16 +866,17 @@ impl NavigationController {
         Some((disk_byte as char).to_ascii_uppercase())
     }
 
-    /// [`cycle_drive`](Self::cycle_drive) やドライブバーのクリックがドライブへ入場するときの
-    /// 行き先（#1350）。
+    /// The destination when [`cycle_drive`](Self::cycle_drive) or a drive bar click enters a
+    /// drive (#1350).
     ///
-    /// `enabled` が偽、記憶が無い（`remembered: None`）、記憶先のドライブが `root` と食い違う
-    /// （壊れた記録）ときは `root` を返す。**同じドライブを選び直したとき
-    /// （[`displayed_drive_letter`](Self::displayed_drive_letter)`(current)` が `root` のドライブ）も
-    /// `root` を返す**——これは
-    /// #972 と同じ意味論で、ドライブバーで現在のドライブを明示的に選び直した操作を「記憶した
-    /// 場所へ戻す」より優先させるため（そうしないとルートへ戻す手段が無くなる）。それ以外は
-    /// 記憶先 `remembered` を返す。
+    /// Returns `root` when `enabled` is false, when there is no memory (`remembered: None`), or
+    /// when the drive of the remembered place disagrees with `root` (a broken record). **It also
+    /// returns `root` when the same drive is re-selected (the drive of
+    /// [`displayed_drive_letter`](Self::displayed_drive_letter)`(current)` is the drive of
+    /// `root`)** — this has the same semantics as #972, to give the operation of explicitly
+    /// re-selecting the current drive in the drive bar priority over "return to the remembered
+    /// place" (otherwise there would be no way to go back to the root). Otherwise it returns the
+    /// remembered place `remembered`.
     pub(crate) fn drive_entry_target(
         root: &VirtualPath,
         current: &VirtualPath,
@@ -838,22 +898,26 @@ impl NavigationController {
         remembered
     }
 
-    /// ドライブへの入場（ドライブバー選択・`Ctrl+→/←` の巡回・ホームのドライブカードと
-    /// ピン留め項目・ドライブ一覧の行の活性化）の単一経路（#1350）。`root` はそのドライブのルート（`C:\` 等）。
+    /// The single route for entering a drive (drive bar selection, the `Ctrl+→/←` cycle, Home's
+    /// drive cards and Pinned items, activating a row of the drive list) (#1350). `root` is the
+    /// root of that drive (`C:\`, etc.).
     ///
-    /// 行き先は [`drive_entry_target`](Self::drive_entry_target) が決める——記憶が有効
-    /// （`[navigation] remember_drive_dirs`）で、記憶先が壊れていなければそこへ、そうでなければ
-    /// `root` へ。実際の遷移は常に [`navigate_to_path`](Self::navigate_to_path) を通す（ロック中
-    /// タブの迂回もそのまま効く）。
+    /// The destination is decided by [`drive_entry_target`](Self::drive_entry_target) — if the
+    /// memory is enabled (`[navigation] remember_drive_dirs`) and the remembered place is not
+    /// broken, there; otherwise `root`. The actual navigation always goes through
+    /// [`navigate_to_path`](Self::navigate_to_path) (the diversion of a locked tab works as it
+    /// is).
     ///
-    /// **記憶先へ投入したときだけ**、そのペインのアクティブタブに立った
-    /// [`in_flight_listing`](super::tab::Tab::in_flight_listing) を照合して
-    /// [`pending_drive_fallback`](super::tab::Tab::pending_drive_fallback) を付ける——記憶先の
-    /// 列挙が失敗したら `root` へ退避するための印。ロック中タブから迂回した場合も、
-    /// [`open_diverted_tab`](Self::open_diverted_tab) が開いた新規タブは（呼び出し元と同じペインを
-    /// 動かす限り）そのままアクティブに残るため、`active_tab_mut()` で同じように拾える。
-    /// `navigate_to_path` が投入前に弾いた場合（FS 解決失敗等）は新しいジョブが立たないので
-    /// 印も付かない——退避されずエラー表示のまま終わる。
+    /// **Only when submitting to the remembered place**, it matches the
+    /// [`in_flight_listing`](super::tab::Tab::in_flight_listing) that was set on that pane's
+    /// active tab and attaches [`pending_drive_fallback`](super::tab::Tab::pending_drive_fallback)
+    /// — a mark for setting it aside to `root` if the listing of the remembered place fails.
+    /// Even when diverted from a locked tab, the new tab that
+    /// [`open_diverted_tab`](Self::open_diverted_tab) opened stays active as it is (as long as it
+    /// moves the same pane as the caller), so it can be picked up the same way with
+    /// `active_tab_mut()`. If `navigate_to_path` rejected it before submission (FS resolution
+    /// failure, etc.), no new job is set up, so no mark is attached either — it is not set aside
+    /// and just ends with the error displayed.
     pub fn navigate_to_drive(
         state: &mut WindowState,
         window: HWND,
@@ -870,7 +934,8 @@ impl NavigationController {
             );
             return;
         };
-        // 記録の値は退避印へそのまま載せる（失敗時に「まだこの値か」で照合して消すため）。
+        // The recorded value is put on the fallback mark as it is (so that on failure it can be
+        // matched with "is it still this value?" and then cleared).
         let remembered_raw = state.services.history_manager.drive_dir(drive);
         let remembered = remembered_raw.as_deref().map(VirtualPath::from_string);
         let enabled = state
@@ -890,10 +955,12 @@ impl NavigationController {
             return;
         };
         let target = Self::drive_entry_target(&root, &current, remembered, enabled);
-        // 投入前のジョブを控え、**この呼び出しで立ったジョブにだけ**印を付ける。投入前に弾かれた
-        // 場合（FS 解決失敗・迂回タブの生成失敗）はタブの前のジョブが生き残っており、それへ
-        // 印を付けると無関係なフォルダーの失敗で記憶が消え、このドライブのルートへ飛ばされる。
-        // ジョブ ID は一意なので、迂回で別タブがアクティブになっても値の比較で足りる。
+        // Note the job before submission, and set the mark **only on the job set up by this
+        // call**. When it was rejected before submission (FS resolution failure, failure to create
+        // the diverted tab), the tab's previous job survives, and setting the mark on it would make
+        // the memory vanish because of the failure of an unrelated folder and send the user to the
+        // root of this drive. Job IDs are unique, so comparing values is enough even when another
+        // tab becomes active through the diversion.
         let before = state
             .ui
             .pane_manager
@@ -924,33 +991,36 @@ impl NavigationController {
         }
     }
 
-    /// 指定パスを新規タブで開く。タブ生成 → ListView 生成 → アクティブ化 → 監視張り替え →
-    /// 全 Panel 通知 → レイアウト再計算までを 1 本にまとめる。`target_name` は
-    /// [`navigate_settle`](Self::navigate_settle)（`seed` が無いとき）または
-    /// [`navigate_seeded`](Self::navigate_seeded)（`seed` があるとき）へそのまま渡され、
-    /// `Some(name)` なら列挙完了後にその項目を選択する（IPC の `ShowItems` で親を開いて対象を
-    /// 選択する用途）。
+    /// Opens the specified path in a new tab. Tab creation -> ListView creation -> activation ->
+    /// re-attaching the watcher -> notifying all Panels -> recomputing the layout are combined
+    /// into one. `target_name` is passed as is to [`navigate_settle`](Self::navigate_settle) (when
+    /// there is no `seed`) or [`navigate_seeded`](Self::navigate_seeded) (when there is a
+    /// `seed`), and with `Some(name)` that item is selected after the listing completes (the use
+    /// case where IPC's `ShowItems` opens the parent and selects the target).
     ///
-    /// キーボードの新規タブ（Ctrl+Insert）と IPC 起動（#487）の共通経路。
+    /// The common route for the keyboard's new tab (Ctrl+Insert) and IPC launch (#487).
     ///
-    /// **新しいタブがタブ列のどこへ入るかは設定（`window.new_tab_position`, #1994）に従う。**
-    /// 既定は末尾＝従来どおり。開く**場所**の設定（`window.new_tab_location`, #1261）が
-    /// `open_new_tab_in_pane` の経路だけを対象にしているのと違い、**挿入位置は入口を問わず
-    /// 一律**——「増えたタブがどこに現れるか」が入口ごとに違うと結果が読めなくなる。
-    /// 例外は閉じたタブの復元（#1343）——元居た位置へ戻すので設定を通さない。起動時の復元
-    /// （`Pane::add_tab`）と同じ理由。
+    /// **Where the new tab goes in the tab strip follows the setting
+    /// (`window.new_tab_position`, #1994).** The default is the end, as before. Unlike the
+    /// setting for the **place** to open (`window.new_tab_location`, #1261), which targets only
+    /// the route of `open_new_tab_in_pane`, **the insertion position is uniform regardless of the
+    /// entry point** — if "where the added tab appears" differed per entry point, the result
+    /// could not be predicted. The exception is restoring a closed tab (#1343) — it goes back to
+    /// the position it was in, so the setting is not consulted. The same reason as the restore at
+    /// startup (`Pane::add_tab`).
     ///
-    /// `seed` は**タブの複製**（#1993）が引き継ぐ状態。`Some` のときは履歴を据えてから列挙を
-    /// `NavKind::Replace` で投入し、完了後に複製元の表示状態（カーソル・マーク・スクロール）へ
-    /// 戻す（[`navigate_seeded`](Self::navigate_seeded)）。`None`（複製ではない通常の新規タブ）
-    /// のときは、`Tab::new` が仮置きした履歴 1 件を列挙で確定したパスへ置き換えるだけの
-    /// `NavKind::Settle` で投入する（[`navigate_settle`](Self::navigate_settle)、#2013）。
-    /// **新しい入口が増えたときの手当てもここ 1 か所で済む**——「開いて切り替える」経路は
-    /// この関数へ集まっている（`NavigationController::open_path_in_new_tab(` の呼び出しは
-    /// 本番 4 か所）。
+    /// `seed` is the state carried over by **duplicating a tab** (#1993). When `Some`, the history
+    /// is set first and then the listing is submitted with `NavKind::Replace`, and after
+    /// completion the display state of the duplication source (cursor, marks, scroll) is
+    /// restored ([`navigate_seeded`](Self::navigate_seeded)). When `None` (an ordinary new tab,
+    /// not a duplicate), it is submitted with `NavKind::Settle`, which only replaces the one
+    /// history entry that `Tab::new` staged with the path settled by the listing
+    /// ([`navigate_settle`](Self::navigate_settle), #2013). **Handling a newly added entry point
+    /// also takes just this one place** — the "open and switch" routes converge on this function
+    /// (there are 4 production call sites of `NavigationController::open_path_in_new_tab(`).
     ///
     /// # Safety
-    /// 新 ListView 生成時に Win32 のフォーカス設定を行うため unsafe。
+    /// Unsafe because it sets the Win32 focus when creating the new ListView.
     pub unsafe fn open_path_in_new_tab(
         state: &mut WindowState,
         window: HWND,
@@ -963,9 +1033,10 @@ impl NavigationController {
         use crate::presentation::constants::id;
         use crate::presentation::itemviews::item_list_view::ItemListView;
 
-        // 挿入位置（#1994）。**開くたびに読む**——`WindowState` 側に写しを持つと設定ダイアログの
-        // 保存と二重管理になる（`tab_ops::open_new_tab_in_pane` と同じ規約）。借用の都合で
-        // ペインを取り出す前に読む。
+        // The insertion position (#1994). **Read it every time it opens** — keeping a copy on the
+        // `WindowState` side would double-manage it with the settings dialog's save (the same
+        // convention as `tab_ops::open_new_tab_in_pane`). Because of borrowing, it is read before
+        // taking out the pane.
         let position = state
             .services
             .config_repository
@@ -978,13 +1049,14 @@ impl NavigationController {
             return;
         };
 
-        // タブ生成 + 現アクティブ ListView を隠す。挿し先は `seed.origin` で決まる:
-        // 複製元があればそのタブの隣（#1993 の右クリックメニューは非アクティブなタブを
-        // 押せる）、復元（#1343）なら元居た位置そのもの（設定を通さない）、どちらも無ければ
-        // アクティブタブの隣。`TabSeed` の 3 つは同じタブ 1 つから採るのが約束で、
-        // `Duplicate { source_index }` もその 1 つ。ここで裏を取っておかないと、取り違えた
-        // index は `add_tab_positioned` の丸め込みに吸われて**静かに別の場所へ複製が生える**
-        // だけになる（セルフレビュー medium）。
+        // Create the tab + hide the currently active ListView. The insertion point is decided by
+        // `seed.origin`: if there is a duplication source, next to that tab (the right-click menu
+        // of #1993 can be pressed on an inactive tab); for a restore (#1343), the very position
+        // it was in (the setting is not consulted); if neither, next to the active tab. The three
+        // parts of `TabSeed` are promised to be taken from the same one tab, and
+        // `Duplicate { source_index }` is one of them. Unless this is verified here, a mixed-up
+        // index would be absorbed by the clamping of `add_tab_positioned` and the duplicate would
+        // **silently sprout at a different place** (self-review medium).
         let new_tab_index = match &seed {
             Some(seed) => match seed.origin {
                 SeedOrigin::Reopen { index } => pane.add_tab_at(path, index),
@@ -993,19 +1065,23 @@ impl NavigationController {
                         pane.tabs
                             .get(source_index)
                             .is_some_and(|tab| tab.navigator.get_current_path() == &path),
-                        "TabSeed の source_index と場所は同じタブ 1 つから採ること"
+                        "take the source_index and the location of TabSeed from the same one tab"
                     );
                     pane.add_tab_positioned(path, position, source_index)
                 }
-                // ロック中タブから逃がした遷移（#1395）。挿入位置は複製と同じ規則（元タブの隣）
-                // だが、逃がした先は元タブと違う場所なので `Duplicate` の debug_assert はかけない。
+                // A navigation diverted from a locked tab (#1395). The insertion position follows
+                // the same rule as duplication (next to the source tab), but the diverted
+                // destination is a different place from the source tab, so the `Duplicate`
+                // debug_assert is not applied.
                 SeedOrigin::Divert { source_index } => {
                     pane.add_tab_positioned(path, position, source_index)
                 }
-                // ペイン間のタブ移動／複製（#1417）。ドロップ先スロット指定（`Some`）は設定を
-                // 通さずそこへそのまま挿す（`Reopen` と同じ形）。`None` は相手ペインの
-                // アクティブタブを基準に設定へ従う——複製・逃がしと違い基準は「押したタブ」では
-                // なく「相手ペインのいま表示中のタブ」（ペインをまたぐので元タブは基準になれない）。
+                // Moving / duplicating a tab between panes (#1417). A specified drop-target slot
+                // (`Some`) is inserted right there without consulting the setting (the same shape
+                // as `Reopen`). `None` follows the setting with the other pane's active tab as the
+                // anchor — unlike duplication and diversion, the anchor is not "the tab that was
+                // pressed" but "the tab the other pane is currently showing" (it crosses panes,
+                // so the source tab cannot be the anchor).
                 SeedOrigin::Transfer { index: Some(index) } => pane.add_tab_at(path, index),
                 SeedOrigin::Transfer { index: None } => {
                     let anchor = pane.active_tab_index();
@@ -1017,15 +1093,20 @@ impl NavigationController {
                 pane.add_tab_positioned(path, position, anchor)
             }
         };
-        // 複製で持ち越す履歴は**列挙を投入する前**に据える（#1993）。`Tab::new` が作った 1 件
-        // だけの履歴を置き換えるだけで、現在地も FS も動かさない（`adopt_history`）。
+        // The history carried over by duplication is set **before the listing is submitted**
+        // (#1993). It only replaces the single-entry history that `Tab::new` created, and moves
+        // neither the current location nor the FS (`adopt_history`).
         if let Some(seed) = &seed {
-            // 据わらないのは `seed` が別のタブから組まれているときだけ（`adopt_history` の解説）。
-            // 複製そのものは履歴 1 件のまま成立するので落とさず、開発時に気づける形で残す。
+            // It fails to take only when `seed` was built from a different tab (see
+            // `adopt_history`). The duplication itself holds with a one-entry history, so it is
+            // not aborted, and is left in a form that can be noticed during development.
             let adopted = pane.tabs[new_tab_index]
                 .navigator
                 .adopt_history(seed.history.clone(), seed.history_index);
-            debug_assert!(adopted, "TabSeed の履歴と場所は同じタブ 1 つから採ること");
+            debug_assert!(
+                adopted,
+                "take the history and location of TabSeed from the same tab"
+            );
         }
         if let Some(lv) = &pane.active_tab().list_view {
             lv.set_visible(false);
@@ -1037,26 +1118,28 @@ impl NavigationController {
             id::LIST_VIEW_2
         };
 
-        // 新タブ用の ListView を生成する。可視とフォーカスはここでは決めない（下記）。
+        // Create the ListView for the new tab. Visibility and focus are not decided here (see
+        // below).
         if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
             let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
             let pane = &mut state.ui.pane_manager.panes[pane_index];
             pane.active_tab_mut().list_view = Some(boxed_lv);
         }
 
-        // IPC / 新規タブでは開いたペインをアクティブにする。
+        // For IPC / a new tab, make the pane it opened in active.
         state.ui.pane_manager.set_active_pane_index(pane_index);
 
-        // 新タブの可視とフォーカスは `HomeController::sync` → `focus_content_view` の 2 段で
-        // 決める（#681 でタブ切替・タブクローズを揃えたのと同じ 1 形）。生成した一覧を直接
-        // `set_visible(true)` + `SetFocus` してはいけない: `home://` で開いたとき（#1261 の
-        // 設定、または IPC が `home://` を渡したとき）、非同期の列挙完了時に走る `sync` は
-        // その一覧を隠してホームを出すだけで**フォーカスは移さない**ため、フォーカスが隠れた
-        // 一覧に残って矢印／Enter／Space がホームへ届かなくなる。
+        // The visibility and focus of the new tab are decided in two steps, `HomeController::sync`
+        // -> `focus_content_view` (the same single shape by which #681 aligned tab switching and
+        // tab closing). The created list must not be given `set_visible(true)` + `SetFocus`
+        // directly: when opened with `home://` (the setting of #1261, or when IPC passes
+        // `home://`), the `sync` that runs when the asynchronous listing completes only hides that
+        // list and shows Home and **does not move focus**, so focus stays on the hidden list and
+        // arrow / Enter / Space no longer reach Home.
         super::HomeController::sync(state, window, pane_index);
         super::LayoutController::focus_content_view(state, pane_index);
 
-        // 指定パスへナビゲート（target_name があれば完了後に選択）。
+        // Navigate to the specified path (select target_name after completion, if given).
         match seed {
             Some(seed) => {
                 NavigationController::navigate_seeded(state, pane_index, seed, target_name)
@@ -1064,7 +1147,8 @@ impl NavigationController {
             None => NavigationController::navigate_settle(state, window, pane_index, target_name),
         }
 
-        // 新タブのフォルダーへ監視を張り替え、全 Panel へ URL 変更を通知し、レイアウトを更新する。
+        // Re-attach the watcher to the new tab's folder, notify all Panels of the URL change, and
+        // update the layout.
         DirWatcherController::reattach_watcher(state, window, pane_index);
         PanelHost::url_changed(state, window);
         unsafe {
@@ -1079,25 +1163,30 @@ impl NavigationController {
         }
     }
 
-    /// 複製したタブ（#1993）の初回列挙を投入し、複製元の表示状態を復帰ヒントとして紐づける。
+    /// Submits the first listing of a duplicated tab (#1993) and ties the display state of the
+    /// duplication source to it as a restore hint.
     ///
-    /// **`NavKind::Replace`（[`Navigator::prepare_refresh`]）で投入するのが要点。** 複製は
-    /// `adopt_history` で履歴を据えた**後**なので、`Tab::new` が仮置きした 1 件を置き換える
-    /// 必要が無い（新規タブの通常経路 [`navigate_settle`](Self::navigate_settle) が `Settle`
-    /// で置き換えを行うのとは事情が違う、#2013）。だからといって `Push` で投入すると、列挙
-    /// 完了時の `history.push()` が**据えたばかりの履歴の前進側を truncate する**——複製元が
-    /// 「戻る」で履歴の途中に居たときに、進む先が消えて同じ場所が 2 つ積まれた履歴になる。
-    /// タブは [`Tab::new`](super::tab::Tab::new) の時点で既にその場所を指しているので、
-    /// `Replace` は「同じ場所を読む」という意味でも合っている（背景タブを活性化したときの
-    /// 再列挙と同じ形）。
+    /// **The point is to submit with `NavKind::Replace` ([`Navigator::prepare_refresh`]).** A
+    /// duplicate comes **after** the history is set by `adopt_history`, so there is no need to
+    /// replace the one entry that `Tab::new` staged (unlike the ordinary route of a new tab,
+    /// [`navigate_settle`](Self::navigate_settle), which does the replacing with `Settle`, #2013).
+    /// Even so, submitting with `Push` would make the `history.push()` at listing completion
+    /// **truncate the forward side of the history that was just set** — when the duplication
+    /// source was midway through the history after "Back", the forward destination would vanish
+    /// and the history would end up with the same place stacked twice. The tab already points at
+    /// that place as of [`Tab::new`](super::tab::Tab::new), so `Replace` also fits the meaning of
+    /// "read the same place" (the same shape as the re-listing when a background tab is
+    /// activated).
     ///
-    /// 復帰ヒントは**投入できたジョブにだけ**紐づける（#1049 と同じ規約）。投入できなければ
-    /// ヒントは意味を持たず、残すと別のジョブの結果へ流用されて無関係な一覧に複製元の位置が
-    /// 当たる。
+    /// The restore hint is tied **only to a job that could be submitted** (the same convention as
+    /// #1049). If it could not be submitted, the hint is meaningless, and leaving it would divert
+    /// it to the result of another job, so the duplication source's position would hit an
+    /// unrelated listing.
     ///
-    /// 「読み込み中」（#897）は [`request_navigation`](Self::request_navigation) が `Replace`
-    /// では立てないので、投入できたときだけここで立てる。生成直後の一覧は空なので、立てないと
-    /// 読み終わるまで説明の無い空白が出る（背景タブが生成時に立てているのと同じ理由）。
+    /// "Loading…" (#897) is not set by [`request_navigation`](Self::request_navigation) for
+    /// `Replace`, so it is set here only when the job could be submitted. The list right after
+    /// creation is empty, so without it an unexplained blank would show until reading finishes
+    /// (the same reason a background tab sets it at creation).
     ///
     /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
     ///
@@ -1115,12 +1204,13 @@ impl NavigationController {
             NavigationController::seeded_listing_request(pane.active_tab(), target_name)
         };
         NavigationController::request_navigation(state, pane_index, req);
-        // #1405: `seed.selection` が複製元／迂回元から採れる表示状態を何も持たない
-        // （`name` も `index` も無い）なら、代わりにこのタブがいま指しているフォルダーの記憶した
-        // カーソル位置を使う。ロック中タブから逃がした Back/Forward/Jump（`divert_plan`）は常に
-        // `SelectionRestore::default()` を積むため、これが無いと記憶が SeedOrigin::Divert の
-        // `pending_selection`（常に Some の空ヒント）に必ず負ける。複製元に採れる表示状態が
-        // あるとき（`SeedOrigin::Duplicate` 等）はそちらを優先する。
+        // #1405: if `seed.selection` holds no display state that could be taken from the
+        // duplication / diversion source (neither `name` nor `index`), use the remembered cursor
+        // position of the folder this tab now points at instead. A Back/Forward/Jump diverted from
+        // a locked tab (`divert_plan`) always pushes `SelectionRestore::default()`, so without this
+        // the memory would always lose to the `pending_selection` of SeedOrigin::Divert (an empty
+        // hint that is always Some). When there is display state that could be taken from the
+        // duplication source (`SeedOrigin::Duplicate`, etc.), that takes priority.
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
@@ -1146,12 +1236,13 @@ impl NavigationController {
         }
     }
 
-    /// 複製したタブ（#1993）の初回列挙要求を組み立てる。
+    /// Builds the first listing request of a duplicated tab (#1993).
     ///
-    /// **`NavKind::Replace` であることが要**（理由は [`navigate_seeded`](Self::navigate_seeded)）。
-    /// 判断をここへ純関数で切り出してあるのは、`Push` へ戻す変更をテストが**直接**捕まえられる
-    /// ようにするため——`Push` の害は列挙**完了時**に履歴が truncate される形で出るので、投入
-    /// 直後の状態をいくら見ても分からない。
+    /// **It is essential that it is `NavKind::Replace`** (the reason is in
+    /// [`navigate_seeded`](Self::navigate_seeded)). The decision is split out here as a pure
+    /// function so that a test can **directly** catch a change that goes back to `Push` — the
+    /// harm of `Push` shows up as the history being truncated at listing **completion**, so it
+    /// cannot be seen by looking at the state right after submission, however closely.
     fn seeded_listing_request(
         tab: &super::tab::Tab,
         target_name: Option<String>,
@@ -1161,13 +1252,14 @@ impl NavigationController {
         req
     }
 
-    /// 新規タブの初回列挙要求を組み立てる（#2013）。
+    /// Builds the first listing request of a new tab (#2013).
     ///
-    /// **`NavKind::Settle`（[`Navigator::prepare_settle`]）であることが要**（理由は
-    /// [`navigate_settle`](Self::navigate_settle)）。判断をここへ純関数で切り出してあるのは
-    /// [`seeded_listing_request`](Self::seeded_listing_request) と同じ理由——`Push` へ戻す退行は
-    /// 列挙**完了時**にしか害が出ないので、投入直後の状態を見ても分からない。種別をここで固定して
-    /// テストが**直接**見る。
+    /// **It is essential that it is `NavKind::Settle` ([`Navigator::prepare_settle`])** (the
+    /// reason is in [`navigate_settle`](Self::navigate_settle)). The decision is split out here
+    /// as a pure function for the same reason as
+    /// [`seeded_listing_request`](Self::seeded_listing_request) — a regression back to `Push`
+    /// does harm only at listing **completion**, so it cannot be seen by looking at the state
+    /// right after submission. The kind is pinned here and the test looks at it **directly**.
     ///
     /// [`Navigator::prepare_settle`]: crate::application::navigator::Navigator::prepare_settle
     fn settle_listing_request(
@@ -1179,14 +1271,15 @@ impl NavigationController {
         Ok(req)
     }
 
-    /// 新規タブの初回列挙（#2013）を投入する。
+    /// Submits the first listing of a new tab (#2013).
     ///
-    /// `Tab::new` が既にその場所を指しているので、通常の
-    /// [`navigate_to_path`](Self::navigate_to_path)（`Push`）だと仮置きの 1 件に同じ場所が
-    /// 重なって、開いた直後から「戻る」が立つ。`Replace` だと `Push` だけが行う正規化
-    /// （`canonicalize_path` / `resolve_virtual_path` / 共有リンク解決 #772）を通らず、
-    /// IPC が渡した綴りがそのまま残る。だから `Settle`——`Tab::new` が仮置きした履歴 1 件を、
-    /// 列挙で確定したパスへ置き換えるだけで積まない。
+    /// `Tab::new` already points at that place, so with the ordinary
+    /// [`navigate_to_path`](Self::navigate_to_path) (`Push`) the same place would be stacked on
+    /// top of the staged single entry, and "Back" would be enabled right after opening. With
+    /// `Replace`, the normalization that only `Push` performs (`canonicalize_path` /
+    /// `resolve_virtual_path` / share-link resolution #772) is skipped, and the spelling that IPC
+    /// passed stays as it is. Hence `Settle` — it only replaces the single history entry that
+    /// `Tab::new` staged with the path settled by the listing, without pushing.
     fn navigate_settle(
         state: &mut WindowState,
         window: HWND,
@@ -1205,22 +1298,25 @@ impl NavigationController {
         }
     }
 
-    /// 再列挙要求を組み立てる（`refresh_pane` / `navigate_refresh` の合流点）。
+    /// Builds the re-listing request (the merge point of `refresh_pane` / `navigate_refresh`).
     ///
-    /// 通常は `Navigator::prepare_refresh`（`NavKind::Replace`）。背景タブ（#1418）の初回列挙
-    /// ——[`Tab::deferred_settle`] が立っているとき——だけは `NavKind::Settle`
-    /// （[`Navigator::prepare_settle`]）で投入して、仮置きの履歴 1 件を正規化済みパスで置き換え、
-    /// アドレス履歴・ジャンプリストへ載せる（#2054）。切替の 4 経路（`activate_tab` /
-    /// `close_tabs` / `on_tab_selected` / `PaneLifecycleController::close_tab`）はすべて
-    /// `refresh_pane` へ合流するので、印の取り出しはここ 1 か所で済む。
+    /// Normally `Navigator::prepare_refresh` (`NavKind::Replace`). Only the first listing of a
+    /// background tab (#1418) — when [`Tab::deferred_settle`] is set — is submitted with
+    /// `NavKind::Settle` ([`Navigator::prepare_settle`]) to replace the single staged history
+    /// entry with the normalized path and put it on the address history and the jump list
+    /// (#2054). The 4 switching routes (`activate_tab` / `close_tabs` / `on_tab_selected` /
+    /// `PaneLifecycleController::close_tab`) all merge into `refresh_pane`, so taking out the
+    /// mark takes just this one place.
     ///
-    /// **印はここでは落とさない。** 落とすのは列挙が成功して確定したとき
-    /// （`DirectoryListingController::handle_list_dir_complete` の `Ok` 側）。要求を組めた時点で
-    /// 落とすと、`list_directory` 自体の失敗（NAS 障害・権限エラー）の後の再列挙が `Replace` に
-    /// なり、履歴登録を永久に通らない（PR#2058 レビュー P2）。Settle 要求を組めない（FS を
-    /// 解決できない）ときも同じく Replace へ倒して印を残す——列挙の失敗は従来どおり
-    /// `handle_list_dir_complete` の `Err` 腕が見せる（ここは HWND を持たずモーダルを出せない）。
-    /// どちらも、原因が片付いた後の再列挙であらためて Settle になる。
+    /// **The mark is not cleared here.** It is cleared when the listing succeeds and is settled
+    /// (the `Ok` side of `DirectoryListingController::handle_list_dir_complete`). If it were
+    /// cleared the moment the request could be built, the re-listing after a failure of
+    /// `list_directory` itself (a NAS fault, a permission error) would become `Replace` and
+    /// never pass through the history registration (PR#2058 review P2). When the Settle request
+    /// cannot be built (the FS cannot be resolved), it likewise falls to the safe side with
+    /// Replace and keeps the mark — the listing failure is shown as before by the `Err` arm of
+    /// `handle_list_dir_complete` (here there is no HWND and a modal cannot be shown). In both
+    /// cases it becomes Settle on the re-listing after the cause is cleared.
     ///
     /// [`Tab::deferred_settle`]: super::tab::Tab::deferred_settle
     /// [`Navigator::prepare_settle`]: crate::application::navigator::Navigator::prepare_settle
@@ -1239,24 +1335,26 @@ impl NavigationController {
         req
     }
 
-    /// 「上へ」（親フォルダーへの移動）。元フォルダー名を `target_name` として完了時に
-    /// フォーカスする。
+    /// "Up" (moving to the parent folder). On completion, focuses the original folder name as
+    /// `target_name`.
     ///
-    /// `[filter] clear_on_go_up`（#1442）が on で即時フィルターが掛かっているあいだは、**移動せず
-    /// フィルターだけを解除する**（もう一度呼べば親へ移動する）。ガードをこの収束点に置くのは、
-    /// 「上へ」の入口（`BackSpace` / コマンドバー / パレット）ごとに手当てすると入口を足すたびに
-    /// 漏れるため（#1274 と同じ形）。
+    /// While `[filter] clear_on_go_up` (#1442) is on and an instant filter is applied, **it does
+    /// not move and only clears the filter** (calling it again moves to the parent). The guard is
+    /// placed at this convergence point because handling it per entry point of "Up" (`BackSpace`
+    /// / command bar / palette) would leak every time an entry point is added (the same shape as
+    /// #1274).
     ///
-    /// **コマンドパレット（`:`）から実行した場合は 1 回で移動する。**
-    /// [`OmnibarController::activate_command`] がパレットを開く時点でフィルターを解除する
-    /// （#42 の後始末。一覧はその場で全件へ戻る）ので、コマンドを選ぶ時点では隠れている行が
-    /// 無い——ここで 1 段目を挟むと画面が変わらないまま操作が空振りする。判定を
-    /// 「フィルターモードか」ではなく `filter_active()` に置いてあるので、この経路は**規則の例外
-    /// ではなく規則どおりの結果**になる。
+    /// **When run from the command palette (`:`), it moves in one go.**
+    /// [`OmnibarController::activate_command`] clears the filter at the moment it opens the
+    /// palette (the cleanup of #42; the list goes back to all items on the spot), so there are
+    /// no hidden rows by the time a command is chosen — inserting a first step here would make
+    /// the operation fizzle with no change on screen. The decision is placed on `filter_active()`
+    /// rather than on "is it filter mode", so this route is **the result the rule gives, not an
+    /// exception to it**.
     ///
-    /// フィルターを見ずに必ず移動したい経路——`..` 行の活性化と
-    /// ドラッグ滞留のスプリング遷移——は
-    /// [`navigate_go_up_ignoring_filter`](Self::navigate_go_up_ignoring_filter) を明示的に呼ぶ。
+    /// Routes that must always move without looking at the filter — activating the `..` row and
+    /// the spring navigation of a drag dwell — explicitly call
+    /// [`navigate_go_up_ignoring_filter`](Self::navigate_go_up_ignoring_filter).
     pub fn navigate_go_up(state: &mut WindowState, window: HWND, pane_index: usize) {
         if Self::clear_filter_instead_of_going_up(state, window, pane_index) {
             return;
@@ -1264,11 +1362,12 @@ impl NavigationController {
         Self::navigate_go_up_ignoring_filter(state, window, pane_index);
     }
 
-    /// 「上へ」の 1 段目（#1442）を試みる。フィルターを解除したら `true`（移動しない）。
+    /// Tries the first step of "Up" (#1442). Returns `true` if it cleared the filter (no move).
     ///
-    /// アクティブペイン以外の「上へ」では解除しない。即時フィルターの解除は Omnibar の状態
-    /// （モード・cue banner・パス表示）を伴い、その状態は**アクティブペイン**のものだけを
-    /// 表しているため——別ペインの移動でアクティブペインのフィルターを解いてしまわない。
+    /// It does not clear on an "Up" of a pane other than the active pane. Clearing the instant
+    /// filter involves the Omnibar's state (mode, cue banner, path display), and that state
+    /// represents only that of the **active pane** — a move in another pane must not clear the
+    /// active pane's filter.
     fn clear_filter_instead_of_going_up(
         state: &mut WindowState,
         window: HWND,
@@ -1279,12 +1378,13 @@ impl NavigationController {
             && super::OmnibarController::clear_filter_if_filtering(state, window)
     }
 
-    /// 一覧の Backspace（`ILVN_BACKSPACE`）での「上へ」（#1482）。
+    /// "Up" by Backspace in the list (`ILVN_BACKSPACE`) (#1482).
     ///
-    /// 通常は [`navigate_go_up`](Self::navigate_go_up) と同じ。設定
-    /// （`[navigation] root_backspace_drives`）が on で、現在地が親の無い場所なら `drives://` へ
-    /// 移動する。即時フィルターの 1 段目（#1442）は先に判定する（解除で終わるなら移動しない）。
-    /// ツールバーの「上へ」・`go-up` コマンド・ツリーの Backspace はここを通らない。
+    /// Normally the same as [`navigate_go_up`](Self::navigate_go_up). If the setting
+    /// (`[navigation] root_backspace_drives`) is on and the current location is a place with no
+    /// parent, it moves to `drives://`. The first step of the instant filter (#1442) is decided
+    /// first (if it ends by clearing, no move). The toolbar's "Up", the `go-up` command, and the
+    /// tree's Backspace do not go through here.
     pub fn navigate_go_up_from_backspace(state: &mut WindowState, window: HWND, pane_index: usize) {
         if Self::clear_filter_instead_of_going_up(state, window, pane_index) {
             return;
@@ -1307,12 +1407,13 @@ impl NavigationController {
         Self::navigate_go_up_ignoring_filter(state, window, pane_index);
     }
 
-    /// 即時フィルター（#1442）を見ずに必ず親フォルダーへ移動する。
+    /// Always moves to the parent folder without looking at the instant filter (#1442).
     ///
-    /// 呼ぶのは「行を選んで開く」経路（`..` 行の Enter / ダブルクリック）とドラッグ滞留の
-    /// スプリング遷移だけ。前者は対象の行を目で見て選んでいるので 2 段階にする意味が無く、
-    /// 後者はフィルター中に `..` へスプリングできないと**ドラッグを中止せずに戻る手段が消える**
-    /// （`docs/dev/specs/ui/listview.md` のスプリングローディング）。
+    /// Called only from the "choose a row and open it" route (Enter / double-click on the `..`
+    /// row) and the spring navigation of a drag dwell. For the former, the user chose the row
+    /// while looking at it, so there is no point in making it two steps; for the latter, if it
+    /// could not spring to `..` while filtering, **the way to go back without canceling the drag
+    /// would vanish** (spring loading in `docs/dev/specs/ui/listview.md`).
     pub fn navigate_go_up_ignoring_filter(
         state: &mut WindowState,
         window: HWND,
@@ -1327,7 +1428,8 @@ impl NavigationController {
         NavigationController::dispatch_prepared(state, window, pane_index, result);
     }
 
-    /// 履歴を一つ戻る非同期ナビゲーション。列挙成功時のみ history index を確定する。
+    /// Asynchronous navigation one step back in the history. The history index is settled only
+    /// when the listing succeeds.
     pub fn navigate_go_back(state: &mut WindowState, window: HWND, pane_index: usize) {
         let result = {
             let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
@@ -1338,8 +1440,8 @@ impl NavigationController {
         NavigationController::dispatch_prepared(state, window, pane_index, result);
     }
 
-    /// 履歴の任意位置へ移動する非同期ナビゲーション（#1389）。列挙成功時のみ history index を
-    /// 確定する。
+    /// Asynchronous navigation to an arbitrary position in the history (#1389). The history index
+    /// is settled only when the listing succeeds.
     pub fn navigate_go_history(
         state: &mut WindowState,
         window: HWND,
@@ -1355,7 +1457,8 @@ impl NavigationController {
         NavigationController::dispatch_prepared(state, window, pane_index, result);
     }
 
-    /// 履歴を一つ進む非同期ナビゲーション。列挙成功時のみ history index を確定する。
+    /// Asynchronous navigation one step forward in the history. The history index is settled only
+    /// when the listing succeeds.
     pub fn navigate_go_forward(state: &mut WindowState, window: HWND, pane_index: usize) {
         let result = {
             let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
@@ -1366,17 +1469,18 @@ impl NavigationController {
         NavigationController::dispatch_prepared(state, window, pane_index, result);
     }
 
-    /// 現在パスを再列挙する非同期ナビゲーション (refresh)。失敗は起こらず history も不変。
-    /// `target_name` は列挙完了後にフォーカスする項目名 (空文字列なら先頭を選択)。
+    /// Asynchronous navigation that re-lists the current path (refresh). It cannot fail and the
+    /// history is unchanged. `target_name` is the item name to focus after the listing completes
+    /// (an empty string selects the first item).
     ///
-    /// 進行中の listing ジョブがある場合は投入をスキップする。Push/Back/Forward 進行中に
-    /// ファイル操作完了の自動 refresh が割り込むと、`request_navigation` が旧ジョブを
-    /// キャンセルしてユーザーの移動要求を失わせてしまうため。Push/Back/Forward 完了時に
-    /// 最新内容が表示されるので追加の refresh は不要。Replace 同士も既に走っている方の
-    /// 完了で十分。
+    /// If there is a listing job in progress, submission is skipped. If the automatic refresh on
+    /// file-operation completion interrupts a Push/Back/Forward in progress, `request_navigation`
+    /// would cancel the old job and lose the user's navigation request. The latest contents are
+    /// displayed when the Push/Back/Forward completes, so no additional refresh is needed. For
+    /// Replace against Replace too, the completion of the one already running is enough.
     ///
-    /// 背景タブ（#1418）の初回列挙だけは `NavKind::Settle` になる
-    /// ([`refresh_listing_request`](Self::refresh_listing_request)、#2054)。
+    /// Only the first listing of a background tab (#1418) becomes `NavKind::Settle`
+    /// ([`refresh_listing_request`](Self::refresh_listing_request), #2054).
     pub fn navigate_refresh(
         state: &mut WindowState,
         pane_index: usize,
@@ -1394,19 +1498,22 @@ impl NavigationController {
                 target_name.clone(),
             )
         };
-        // 初回列挙（#2054）。戻す表示状態が無いので選択復帰ヒント（#1049）は採らない。
+        // The first listing (#2054). There is no display state to restore, so the selection restore
+        // hint (#1049) is not taken.
         if req.kind == crate::application::navigator::NavKind::Settle {
             NavigationController::request_navigation(state, pane_index, req);
             return;
         }
-        // #1049: 復帰ヒントは**投入前の表示**から採る。ストリーミング列挙（#533）の初回バッチが
-        // `set_model` で選択を先頭行へ潰すため、完了時に一覧を読み直すと必ず 0（`..`）になっており、
-        // 「元の位置へ戻す」はずが毎回先頭へ飛んでいた。
+        // #1049: the restore hint is taken from **the display before submission**. The first batch
+        // of a streaming listing (#533) collapses the selection to the first row with `set_model`,
+        // so re-reading the list at completion always gave 0 (`..`), and what was supposed to
+        // "return to the original position" jumped to the top every time.
         let restore =
             NavigationController::capture_selection_restore(state, pane_index, target_name);
         NavigationController::request_navigation(state, pane_index, req);
-        // 投入できたジョブに紐づける。投入できなければヒントは意味を持たないので None を入れて
-        // 前回の残りごと捨てる（別ジョブの結果に流用されないようにする）。
+        // Tie it to the job that could be submitted. If it could not be submitted, the hint is
+        // meaningless, so put None and discard it along with the leftover from last time (so that
+        // it is not diverted to the result of another job).
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             tab.pending_selection = tab
@@ -1415,36 +1522,41 @@ impl NavigationController {
         }
     }
 
-    /// 再列挙後にカーソルを戻す先を、いま表示している一覧から採る（#1049）。
+    /// Takes, from the list currently displayed, the place to return the cursor to after a
+    /// re-listing (#1049).
     ///
-    /// **実体パスが第一候補**で、現在のフォーカス行のパスを常に載せる。名前だけで同定すると、
-    /// 検索結果（`search://`）に別フォルダー由来の同名ファイルが並んでいるとき最初の一致へ
-    /// 飛んでしまう（PR #1053 レビュー P2）。
+    /// **The real path is the first candidate**, and the path of the currently focused row is
+    /// always included. Identifying by name alone would jump to the first match when files of
+    /// the same name from different folders line up in search results (`search://`) (PR #1053
+    /// review P2).
     ///
-    /// 名前は第二候補で、優先順は次のとおり。**改名でパスが消える経路の追従に要る**。
+    /// The name is the second candidate, and the priority order is as follows. **It is needed to
+    /// follow routes where the path disappears through a rename.**
     ///
-    /// 1. `target_name`（呼び出し側の明示指定。監視差分のリネーム追従 #546 等）
-    /// 2. [`Tab::select_after_op`](super::tab::Tab::select_after_op)（直前に投入したリネームの
-    ///    **改名後の名前**）
-    /// 3. 現在のフォーカス行の名前（通常の refresh）
+    /// 1. `target_name` (explicit specification by the caller; following a rename from a watcher
+    ///    difference #546, etc.)
+    /// 2. [`Tab::select_after_op`](super::tab::Tab::select_after_op) (the **post-rename name** of
+    ///    the rename submitted just before)
+    /// 3. The name of the currently focused row (an ordinary refresh)
     ///
-    /// 位置は最後の砦で、常に現在のフォーカス行（＝カーソル）。パスも名前も見つからないとき
-    /// （＝その行が消えたとき）に使う。
+    /// The position is the last resort and is always the currently focused row (= the cursor).
+    /// It is used when neither the path nor the name can be found (i.e. when that row vanished).
     ///
-    /// 空文字列の `target_name` は「先頭を選択」という既存規約なので、何も復帰させない空のヒントを
-    /// 返す（`apply_items_to_pane` は `SelectionStrategy::Index(0)` を選ぶためヒント自体を見ないが、
-    /// 意図をここで閉じておく）。
+    /// An empty-string `target_name` is the existing convention for "select the first item", so
+    /// it returns an empty hint that restores nothing (`apply_items_to_pane` picks
+    /// `SelectionStrategy::Index(0)` and does not look at the hint itself, but the intent is
+    /// closed off here).
     ///
-    /// カーソルのほかに**マークとスクロール位置**も採る（#1407）。どちらも `set_model` で落ちる
-    /// ものなので、維持したいものを 1 か所へ集めておけば、再列挙の入口が増えても手当てが要らない
-    /// （#1274 の型）。
+    /// Besides the cursor, it also takes the **marks and the scroll position** (#1407). Both are
+    /// lost by `set_model`, so if what should be preserved is gathered in one place, no extra
+    /// handling is needed even when the entry points of re-listing grow (the pattern of #1274).
     fn capture_selection_restore(
         state: &mut WindowState,
         pane_index: usize,
         target_name: Option<String>,
     ) -> SelectionRestore {
-        // 積まれた改名後の名前は、使わない場合でも 1 回で使い切る（後続の無関係な再列挙が
-        // 拾って別のファイルへカーソルを飛ばさないように）。
+        // The queued post-rename name is used up in one go even when it is not used (so that a
+        // later, unrelated re-listing does not pick it up and jump the cursor to another file).
         let after_op = state
             .ui
             .pane_manager
@@ -1464,22 +1576,24 @@ impl NavigationController {
             return SelectionRestore::default();
         };
         let mut restore = NavigationController::capture_tab_selection(state, pane_index, tab_index);
-        // 名前だけは再列挙固有の優先順（明示指定 → 改名後の名前 → いま居る行）を被せる。
+        // Only the name gets the priority order specific to re-listing laid over it (explicit
+        // specification -> post-rename name -> the row we are on now).
         restore.name = target_name.or(after_op).or(restore.name);
         restore
     }
 
-    /// `pane_index` の `tab_index` のタブが**いま見せている表示状態**を採る
-    /// （カーソル行・マーク・スクロール位置、#1049 / #1407）。
+    /// Takes the **display state the tab `tab_index` of `pane_index` is currently showing**
+    /// (cursor row, marks, scroll position; #1049 / #1407).
     ///
-    /// **タブを明示で受け取るのが要点**（#1993）。再列挙
-    /// （[`capture_selection_restore`](Self::capture_selection_restore)）はアクティブタブしか
-    /// 対象にしないが、タブの複製は**押したタブ**が基準で、右クリックメニュー（#1734）から来た
-    /// ときはアクティブタブとは限らない。ここを active tab 決め打ちにすると、見えている別の
-    /// タブの選択が複製先へ移る。
+    /// **The point is that the tab is received explicitly** (#1993). Re-listing
+    /// ([`capture_selection_restore`](Self::capture_selection_restore)) targets only the active
+    /// tab, but duplicating a tab is based on **the tab that was pressed**, and when it comes
+    /// from the right-click menu (#1734) that is not necessarily the active tab. Hard-coding the
+    /// active tab here would carry the selection of another, visible tab over to the duplicate.
     ///
-    /// 一度も列挙していないタブ（中クリックの背景タブ #1418）はビューが空なので、何も入って
-    /// いないヒントが返る——複製先は従来どおり先頭行から始まる。
+    /// A tab that has never been listed (a middle-click background tab #1418) has an empty view,
+    /// so a hint with nothing in it is returned — the duplicate starts from the first row as
+    /// before.
     pub(crate) fn capture_tab_selection(
         state: &WindowState,
         pane_index: usize,
@@ -1497,17 +1611,19 @@ impl NavigationController {
         SelectionRestore::capture(tab)
     }
 
-    /// フォルダーごとの最後のカーソル位置（#1405）を記憶するキー。
+    /// The key that remembers the last cursor position per folder (#1405).
     ///
-    /// **合成ビュー**（`search://` / `tag://`、[`VirtualPath::is_synthetic_view`]）と**ホーム**
-    /// （`home://`、[`HomeController::is_home`](super::HomeController::is_home)）は対象外——
-    /// どちらも「戻ってきて同じ行を選ぶ」場所ではない: 合成ビューは集約結果が毎回変わり得る
-    /// 一覧で、ホームはカードの並びであってフォルダー内の項目ではない。
+    /// **Synthetic views** (`search://` / `tag://`, [`VirtualPath::is_synthetic_view`]) and
+    /// **Home** (`home://`, [`HomeController::is_home`](super::HomeController::is_home)) are
+    /// excluded — neither is a place where you "come back and select the same row": a synthetic
+    /// view is a list whose aggregated result can change every time, and Home is an arrangement
+    /// of cards, not items inside a folder.
     ///
-    /// **書庫の中は対象に含める**（アーカイブ内フォルダーの再訪問にも同じ価値があるため）。
-    /// 終了時の永続化（`LayoutController::save_config`）で書庫のタブだけ別に除くのは、保存先の
-    /// パス（`Pane::tab_path_string`）が親の書庫ファイルへ変換されてこのキーと食い違うからで、
-    /// ここでの判定とは無関係。
+    /// **The inside of an archive is included** (because revisiting a folder inside an archive
+    /// has the same value). That the persistence at exit (`LayoutController::save_config`)
+    /// excludes only archive tabs separately is because the save-destination path
+    /// (`Pane::tab_path_string`) is converted to the parent archive file and so disagrees with
+    /// this key, which is unrelated to the decision here.
     pub(crate) fn cursor_memory_key(path: &VirtualPath) -> Option<String> {
         if path.is_synthetic_view() || super::HomeController::is_home(path) {
             return None;
@@ -1515,20 +1631,24 @@ impl NavigationController {
         Some(path.to_canonical_url())
     }
 
-    /// タブが離れる前の表示から、そのフォルダーの最後のカーソル位置を記憶する（#1405）。
+    /// Remembers the last cursor position of that folder from the display before the tab leaves
+    /// (#1405).
     ///
-    /// **ストリーミング列挙（#533）の途中（`streaming_listing.is_some()`）では記録しない。**
-    /// 初回バッチの `set_model` が選択を先頭行（`..`）へ潰すため、そこで採ると必ず `..` を
-    /// 記憶してしまう——[`capture_selection_restore`](Self::capture_selection_restore) が
-    /// refresh の復帰ヒントで踏んだのと同じ落とし穴。
+    /// **It does not record in the middle of a streaming listing (#533)
+    /// (`streaming_listing.is_some()`).** The `set_model` of the first batch collapses the
+    /// selection to the first row (`..`), so taking it there would always remember `..` — the
+    /// same pitfall that [`capture_selection_restore`](Self::capture_selection_restore) stepped
+    /// on with the refresh restore hint.
     ///
-    /// **一度も列挙していないタブ**（[`SelectionRestore::capture`] の `name` が `None`）も
-    /// 何もしない——空の記憶で以前の値を上書きする理由が無い。
+    /// A **tab that has never been listed** (the `name` of [`SelectionRestore::capture`] is
+    /// `None`) also does nothing — there is no reason to overwrite the earlier value with an
+    /// empty memory.
     ///
-    /// 設定（`remember_cursor_positions`）は見ずに常に記録する: 記録そのものは安価で、後で
-    /// 設定をオンへ戻したときすぐ使える（[`navigate_to_drive`](Self::navigate_to_drive) の
-    /// ドライブ記憶と同じ規約）。設定を見るのは読み出し側の
-    /// [`remembered_selection`](Self::remembered_selection)。
+    /// It always records without looking at the setting (`remember_cursor_positions`): recording
+    /// itself is cheap, and it can be used right away when the setting is turned back on (the
+    /// same convention as the drive memory of [`navigate_to_drive`](Self::navigate_to_drive)).
+    /// The setting is looked at by the reading side,
+    /// [`remembered_selection`](Self::remembered_selection).
     pub(crate) fn remember_tab_cursor(state: &WindowState, pane_index: usize, tab_index: usize) {
         let Some(tab) = state
             .ui
@@ -1559,17 +1679,20 @@ impl NavigationController {
         );
     }
 
-    /// フォルダー `path` に記憶した最後のカーソル位置（#1405）を、直後の列挙が使う復帰ヒントへ
-    /// 変換する。設定（`remember_cursor_positions`）がオフなら `None`。`config_repository` が
-    /// 無い（テスト環境）ときは未設定と同じ既定＝有効として扱う。
+    /// Converts the last cursor position remembered for the folder `path` (#1405) into the
+    /// restore hint used by the listing that follows. `None` if the setting
+    /// (`remember_cursor_positions`) is off. When there is no `config_repository` (a test
+    /// environment), it is treated as the default same as unset, i.e. enabled.
     ///
-    /// 返す [`SelectionRestore`] は `path: None`（記憶しているのは名前だけ）・`name: Some` ・
-    /// `index` / `scroll_offset` は記憶値そのまま・`checked_paths` は空（マークは記憶の対象外）。
+    /// The returned [`SelectionRestore`] has `path: None` (only the name is remembered),
+    /// `name: Some`, `index` / `scroll_offset` as the remembered values, and an empty
+    /// `checked_paths` (marks are not subject to the memory).
     pub(crate) fn remembered_selection(
         state: &WindowState,
         path: &VirtualPath,
     ) -> Option<SelectionRestore> {
-        // 対象外の場所（合成ビュー・ホーム）なら、設定ファイルを読む前に抜ける。
+        // For a place that is excluded (a synthetic view, Home), bail out before reading the
+        // config file.
         let key = Self::cursor_memory_key(path)?;
         let enabled = state
             .services
@@ -1591,16 +1714,19 @@ impl NavigationController {
         })
     }
 
-    /// 「上へ」/「戻る」/「進む」/履歴ジャンプの要求を、ロック中タブなら迂回する行き先へ翻訳する
-    /// 純関数（#1395）。**`req` を消費するだけで navigator を見ない**——迂回するかどうかの決定に
-    /// 必要な履歴と現在位置は呼び出し側が渡す。
+    /// A pure function that translates a request for "Up" / "Back" / "Forward" / a history jump
+    /// into the destination to divert to when the tab is locked (#1395). **It only consumes `req`
+    /// and does not look at the navigator** — the history and current position needed to decide
+    /// whether to divert are passed in by the caller.
     ///
-    /// - `Push`（`prepare_go_up` の要求）はその場所を新規タブへそのまま開く。
-    /// - `Back`/`Forward`/`Jump(_)` は履歴ごと持ち越す。行き先の履歴上の位置は `req.kind` か、
-    ///   `current_index` の前後（`checked_sub`/`+1`）から求める。求まらなければ（境界外）迂回せず
-    ///   そのまま投入する——`prepare_go_back`/`prepare_go_forward` は境界で `prepare_refresh`
-    ///   （`Replace`）へ落ちるため実際には起こらない防御的な分岐。
-    /// - `Replace`/`Settle` は迂回しない。
+    /// - `Push` (the request of `prepare_go_up`) opens that place in a new tab as is.
+    /// - `Back`/`Forward`/`Jump(_)` carry the history over with them. The destination's position
+    ///   in the history is obtained from `req.kind` or from before / after `current_index`
+    ///   (`checked_sub`/`+1`). If it cannot be obtained (out of bounds), it is submitted as is
+    ///   without diverting — a defensive branch that does not actually occur, because
+    ///   `prepare_go_back`/`prepare_go_forward` fall to `prepare_refresh` (`Replace`) at the
+    ///   boundary.
+    /// - `Replace`/`Settle` do not divert.
     fn divert_plan(
         req: crate::application::navigator::NavigationRequest,
         history: &[VirtualPath],
@@ -1691,44 +1817,53 @@ impl NavigationController {
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
-    /// ナビゲーション要求を Concurrent レーンに投入する（非同期）。
+    /// Submits a navigation request to the Concurrent lane (asynchronous).
     ///
-    /// active tab の `in_flight_listing` を取得して旧ジョブをキャンセルし、新ジョブの JobId を
-    /// 保存する。完了は `AppMessage::ListDirComplete` → `handle_list_dir_complete` で受信する。
+    /// It takes the active tab's `in_flight_listing`, cancels the old job, and stores the JobId
+    /// of the new job. Completion is received by `AppMessage::ListDirComplete` ->
+    /// `handle_list_dir_complete`.
     pub fn request_navigation(
         state: &mut WindowState,
         pane_index: usize,
         mut req: crate::application::navigator::NavigationRequest,
     ) {
-        // #835 / #1457: 遷移先フォルダーの列挙フィルタ（隠しファイル表示 + 常時非表示パターン）の
-        // 材料を要求へ載せる。全ナビ（Push/Back/Forward/Replace/refresh）はここへ集約される。
-        // タブの transient オーバーライド（検索結果の隠しファイル表示トグル値）はキーの URL ごと
-        // 渡し、一致するときだけ `show_hidden` に効く。一致しなければ config 解決（フォルダー個別
-        // →グローバル既定→false）。
+        // #835 / #1457: put the material for the destination folder's listing filter (hidden-file
+        // display + always-hidden patterns) on the request. All navigations
+        // (Push/Back/Forward/Replace/refresh) converge here. The tab's transient override (the
+        // hidden-file display toggle value of search results) is passed along with the key URL
+        // and affects `show_hidden` only when they match. If they do not match, the config
+        // resolution applies (per-folder -> global default -> false).
         //
-        // **ここでは引かない**（#2265）。Push / Settle の確定パスはワーカー側が列挙の直前に
-        // 実表記へ直すまで分からず、`req.path` は入力どおりの表記のまま。`folder_views` の
-        // 照合は大小の違いを畳む（#2302）が 8.3 短縮名などの別表記は畳まないので、ここで
-        // 引くとそうした入力でその 1 回の一覧だけフォルダー別の設定が外れる。補正は SMB で
-        // 止まりうるので UI スレッドでは行えない。
+        // **It is not looked up here** (#2265). The settled path of Push / Settle is not known
+        // until the worker side fixes it to the real spelling just before the listing, and
+        // `req.path` stays in the spelling as input. The matching of `folder_views` folds case
+        // differences (#2302) but not other spellings such as 8.3 short names, so looking it up
+        // here would make the per-folder settings drop out for that one listing with such input.
+        // The correction can stall on SMB, so it cannot be done on the UI thread.
         req.visibility = DirectoryListingController::tab_visibility_source(state, pane_index);
-        // 「別の場所へ移る列挙か」。`Replace`（＝手動更新・ファイル操作後の refresh・監視由来）は
-        // 同一パスの再列挙なので false。以降の 3 つの分岐がこの区別を共有する。要求は下で move
-        // されるため先に控える。
+        // "Is this a listing that moves to another place?" `Replace` (= manual refresh, refresh
+        // after a file operation, watcher-originated) is a re-listing of the same path, so false.
+        // The three branches below share this distinction. The request is moved below, so note
+        // this first.
         //
-        // - #897: 「読み込み中」を出すのは別の場所へ移る列挙だけ。同一パスでも出すと、空フォルダーの
-        //   表示が「空です → 読み込み中 → 空です」と点滅する。
-        // - #1054: 進行中のリンク項目参照先解決を捨てる。応答しない参照先を開いた後にユーザーが別の
-        //   場所へ移動した場合、後から届いた解決結果でそこへ引き戻してしまうため。同一パスの再列挙で
-        //   捨てると、解決待ちの最中にフォルダーが更新されただけで「開く」が無反応に終わる。解決結果
-        //   による遷移自体は投入前に in-flight を空にしているので、ここで自分をキャンセルすることはない。
-        // - #884: 新規作成物のその場編集待ちを捨てる。移動先に同名のファイルがあると、無関係な項目の
-        //   編集が勝手に始まってしまう。同一パスの再列挙では作成物がこれから現れるので保持する。
+        // - #897: "Loading…" is shown only for a listing that moves to another place. Showing it
+        //   for the same path too would make the display of an empty folder blink "Empty ->
+        //   Loading -> Empty".
+        // - #1054: discard the in-progress resolution of a link item's target. If the user moves
+        //   to another place after opening an unresponsive target, the resolution result that
+        //   arrives later would pull them back there. If it were discarded on a same-path
+        //   re-listing, "Open" would end up unresponsive just because the folder was updated while
+        //   waiting for the resolution. The navigation by the resolution result itself empties
+        //   in-flight before submission, so it never cancels itself here.
+        // - #884: discard the pending in-place edit of a newly created item. If a file of the same
+        //   name exists at the destination, editing of an unrelated item would start on its own.
+        //   On a same-path re-listing the created item is about to appear, so it is kept.
         let moves_elsewhere = req.kind != crate::application::navigator::NavKind::Replace;
-        // #1405: 離れる前の表示からカーソル位置を記憶する。**旧ジョブのキャンセル・新ジョブの
-        // 投入より前**に置く——直接には状態を変えないが、以後の処理（新ジョブの完了）が
-        // `apply_items_to_pane` でこのタブのモデルを差し替えると、採る材料（フォーカス行）が
-        // 消える。行き先が確定する前の「今の表示」がここでしか採れない。
+        // #1405: remember the cursor position from the display before leaving. Place it **before
+        // canceling the old job and submitting the new job** — it does not change state directly,
+        // but once later processing (the completion of the new job) replaces this tab's model in
+        // `apply_items_to_pane`, the material to take (the focused row) is gone. "The current
+        // display" before the destination is settled can be taken only here.
         if moves_elsewhere
             && let Some(active_tab_index) = state
                 .ui
@@ -1742,9 +1877,11 @@ impl NavigationController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        // 捨てるのは**投入元ペインが移動したときだけ**（#1106）。待ちは UI 全体で 1 個なので、
-        // ペインを見ずに捨てると別ペインの移動が無関係な解決を巻き込み、投入元ペインの「開く」が
-        // 無反応で終わる（解決を背景化した #1054 以降、その操作は現実に可能）。下の #1087 と同型。
+        // Discard **only when the submitting pane moved** (#1106). There is only one wait for the
+        // whole UI, so discarding without looking at the pane would let a move in another pane
+        // catch an unrelated resolution, and the submitting pane's "Open" would end up
+        // unresponsive (since #1054 moved the resolution to the background, that operation is
+        // really possible). The same shape as #1087 below.
         if moves_elsewhere
             && let Some((owner, pending)) = state.ui.in_flight_shortcut
             && owner == pane_index
@@ -1752,13 +1889,15 @@ impl NavigationController {
             state.ui.in_flight_shortcut = None;
             jm.request_cancel(pending);
         }
-        // #1087: 進行中の複製一意名解決を捨てる。解決先は移動前のフォルダーなので、後から届いた
-        // 結果でダイアログを開くと、今いる場所と無関係な項目の複製が始まってしまう。同一パスの
-        // 再列挙（`Replace`）では複製先が変わらないので保持する。
+        // #1087: discard the in-progress resolution of the duplicate unique name. The resolution
+        // target is the folder before the move, so opening a dialog with a result that arrives
+        // later would start duplicating an item unrelated to where we are now. On a same-path
+        // re-listing (`Replace`) the duplication destination does not change, so it is kept.
         //
-        // 捨てるのは**投入元ペインが移動したときだけ**。待ちは UI 全体で 1 個なので、ペインを
-        // 見ずに捨てると別ペインの移動が無関係な解決を巻き込み、投入元ペインの入力ダイアログが
-        // 無言で開かなくなる（解決中も UI が応答する #1087 以降、その操作は現実に可能）。
+        // Discard **only when the submitting pane moved**. There is only one wait for the whole
+        // UI, so discarding without looking at the pane would let a move in another pane catch an
+        // unrelated resolution, and the submitting pane's input dialog would silently fail to open
+        // (since #1087 the UI responds even during resolution, that operation is really possible).
         if moves_elsewhere
             && let Some((owner, pending)) = state.ui.in_flight_duplicate_name
             && owner == pane_index
@@ -1766,10 +1905,12 @@ impl NavigationController {
             state.ui.in_flight_duplicate_name = None;
             jm.request_cancel(pending);
         }
-        // #39: 進行中／直前のフォルダーサイズ計算を捨てる。合計はステータスバーに残るので、
-        // 移動しても消さないと**今いる場所の数字に見える**。走査中なら列挙も止める（移動先とは
-        // 無関係な場所を読み続ける理由が無い）。同一パスの再列挙（`Replace`）では対象が
-        // 変わらないので保持する。捨てるのは投入元ペインが移動したときだけ（上の 2 件と同型）。
+        // #39: discard the in-progress / just-finished folder size calculation. The total remains
+        // in the status bar, so unless it is cleared on moving, it **looks like the number for
+        // the place we are in now**. If a scan is running, the listing is stopped too (there is
+        // no reason to keep reading a place unrelated to the destination). On a same-path
+        // re-listing (`Replace`) the target does not change, so it is kept. It is discarded only
+        // when the submitting pane moved (the same shape as the two above).
         if moves_elsewhere {
             let leaving = state
                 .ui
@@ -1794,22 +1935,24 @@ impl NavigationController {
         if let Some(old) = tab.in_flight_listing.take() {
             jm.request_cancel(old);
         }
-        // 旧ジョブの逐次表示追跡を破棄する。新ジョブの partial は別 job_id で初回バッチ扱い
-        // となり、モデルを差し替えてから逐次 append される (#533)。
+        // Discard the old job's incremental display tracking. The partial of the new job is
+        // treated as a first batch under a different job_id, and is appended incrementally after
+        // the model is replaced (#533).
         tab.streaming_listing = None;
-        // 要求パスを控える（ジョブが panic したときの失敗版に要る, #2646）。
+        // Note the requested path (needed for the failure version when the job panics, #2646).
         let requested_path = req.path.clone();
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
             tab.in_flight_listing_path = Some((job_id, requested_path));
-            // 投入できたときだけ通知する。ジョブが作られなければ列挙は始まらず、
-            // 「読み込み中」が消えないまま残ってしまう。
+            // Notify only when the job could be submitted. If no job is created, the listing never
+            // starts and "Loading…" would stay without ever going away.
             if moves_elsewhere && let Some(lv) = &tab.list_view {
                 lv.set_placeholder(ViewPlaceholder::Loading);
             }
         }
-        // タブのスピナー（#679）を今の in-flight に合わせる。投入できなかった場合は上で
-        // `take` した旧ジョブぶんが落ちているので、ここで消える側にも効く。
+        // Align the tab's spinner (#679) with the current in-flight. When submission failed, the
+        // old job taken above has been dropped, so this also takes effect on the side that goes
+        // away here.
         pane.sync_tab_loading();
     }
 
@@ -1818,28 +1961,33 @@ impl NavigationController {
         pane_index: usize,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        // refresh は Concurrent レーンで非同期に列挙する。完了は `AppMessage::ListDirComplete`
-        // 経由で `apply_items_to_pane` に流れる。戻り値 `Ok(())` は投入の成否のみで、
-        // 描画完了は意味しない（呼び出し側はすべて結果を破棄している）。
+        // refresh lists asynchronously on the Concurrent lane. Completion flows to
+        // `apply_items_to_pane` via `AppMessage::ListDirComplete`. The return value `Ok(())` is
+        // only the success of submission and does not mean drawing is complete (all callers
+        // discard the result).
         NavigationController::navigate_refresh(state, pane_index, target_name.map(String::from));
         Ok(())
     }
 
-    /// 起動時の初回同期列挙に失敗したペインを、通常の再列挙で開き直す（#1956）。
+    /// Reopens, with an ordinary re-listing, the panes whose first synchronous listing at
+    /// startup failed (#1956).
     ///
-    /// 呼ぶのは `notifier.set_hwnd` の**後**（`main_window.rs` の `CreateWindowExW` 復帰後）
-    /// だけ。それより前に投げても完了通知が `HWND=0` で破棄され、そもそも
-    /// [`DirectoryListingController::apply_initial_listing`] がここへ持ち越した理由が消える。
+    /// Call it only **after** `notifier.set_hwnd` (after `CreateWindowExW` returns in
+    /// `main_window.rs`). Even if submitted before that, the completion notification is
+    /// discarded with `HWND=0`, and the very reason
+    /// [`DirectoryListingController::apply_initial_listing`] carried it over to here is lost.
     ///
-    /// `NavKind::Replace` なので履歴は動かない。[`Navigator::prepare_refresh`] が「掴んでいるのが
-    /// 埋め草（`UnresolvedFileSystem`）なら FS を解決し直す」を持っているため、鍵の要る書庫の
-    /// ように**現在地の FS すら解決できていない**状態からでも列挙を投入できる。結果は通常どおり
-    /// `AppMessage::ListDirComplete` →
-    /// [`handle_list_dir_complete`](DirectoryListingController::handle_list_dir_complete) へ届き、
-    /// そこでパスワードプロンプト（#1397）・エラー通知・祖先フォールバック（#552）が効く。
+    /// It is `NavKind::Replace`, so the history does not move. [`Navigator::prepare_refresh`]
+    /// has "if what it holds is a stand-in (`UnresolvedFileSystem`), resolve the FS again", so a
+    /// listing can be submitted even from a state where **even the current location's FS cannot
+    /// be resolved**, such as an archive that needs a key. The result arrives as usual at
+    /// `AppMessage::ListDirComplete` ->
+    /// [`handle_list_dir_complete`](DirectoryListingController::handle_list_dir_complete), where
+    /// the password prompt (#1397), the error notification, and the ancestor fallback (#552)
+    /// take effect.
     ///
-    /// 印は取り出した時点で落とす（起動時 1 回きり。開き直しがまた失敗しても、そちらは通常経路
-    /// なので自分でエラーを見せる）。
+    /// The mark is cleared at the moment it is taken out (once at startup; even if the reopening
+    /// fails again, that one is an ordinary route and shows the error by itself).
     ///
     /// [`Navigator::prepare_refresh`]: crate::application::navigator::Navigator::prepare_refresh
     /// [`DirectoryListingController::apply_initial_listing`]:
@@ -1858,9 +2006,10 @@ impl NavigationController {
             .collect();
         for pane_index in failed {
             NavigationController::navigate_refresh(state, pane_index, None);
-            // #1405: 開き直し前の表示は失敗した初回列挙で空のままなので、`navigate_refresh` が
-            // 積む復帰ヒントも空（`restore.name` が `None`）。そのフォルダーに記憶したカーソル
-            // 位置があれば、空のヒントの代わりにそちらを使う。
+            // #1405: the display before reopening stays empty because of the failed first listing,
+            // so the restore hint that `navigate_refresh` pushes is also empty (`restore.name` is
+            // `None`). If there is a cursor position remembered for that folder, use it instead of
+            // the empty hint.
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 continue;
             };
@@ -1888,11 +2037,13 @@ impl NavigationController {
     }
 }
 
-/// Backspace が「上へ」でなく `drives://`（ドライブ一覧）を開く場所か（#1482）。
+/// Whether this is a place where Backspace opens `drives://` (the drive list) instead of "Up"
+/// (#1482).
 ///
-/// 親が無い場所（`\\server\share`・`cloud://` 等のクラウドのルート）で真。ドライブ一覧
-/// 自身は既に着いているので偽。検索結果などの合成ビュー（`is_synthetic_view`）は親が無くても
-/// 偽にする——押した利用者は「検索を出る」つもりで、別の場所へは飛ばさない。
+/// True for a place with no parent (`\\server\share`, the root of a cloud such as `cloud://`).
+/// False for the drive list itself, since we have already arrived. A synthetic view such as
+/// search results (`is_synthetic_view`) is also made false even though it has no parent — the
+/// user who pressed it means to "leave the search", and is not sent to another place.
 fn backspace_opens_drive_list(path: &VirtualPath) -> bool {
     path.parent().is_none()
         && !path.is_synthetic_view()
@@ -1914,41 +2065,42 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    /// Backspace がドライブ一覧を開く場所の規則（#1482）。
+    /// The rule for places where Backspace opens the drive list (#1482).
     #[test]
     fn backspace_opens_drive_list_only_at_a_parentless_real_location() {
         use crate::domain::virtual_path::SearchQuery;
 
-        // 親の無い場所は真。
+        // A place with no parent is true.
         assert!(backspace_opens_drive_list(&VirtualPath::from_string(
             "cloud://"
         )));
-        // #1489: UNC 共有ルートの親はサーバーになったので、通常の「上へ」（偽）。
+        // #1489: the parent of a UNC share root is now the server, so it is an ordinary "Up"
+        // (false).
         assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
             r"\\server\share"
         )));
-        // ドライブ一覧自身は偽（既に着いている）。
+        // The drive list itself is false (we have already arrived).
         assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
             "drives://"
         )));
-        // 親のある場所・ドライブのルートは偽（通常の「上へ」/ 既存挙動）。
+        // A place with a parent and a drive root are false (an ordinary "Up" / existing behavior).
         assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
             r"C:\Work"
         )));
         assert!(!backspace_opens_drive_list(&VirtualPath::from_string(
             r"C:\"
         )));
-        // 検索結果などの合成ビューは偽。
+        // A synthetic view such as search results is false.
         assert!(!backspace_opens_drive_list(&VirtualPath::Search {
             base: Box::new(VirtualPath::from_string("cloud://")),
             query: Box::new(SearchQuery::new("x")),
         }));
     }
 
-    /// ドライブ巡回の行き先の規則（#1491）。
+    /// The rule for the destination of drive cycling (#1491).
     ///
-    /// 一覧の形は供給元 `FileSystem::list_drives()` と同じ**末尾 `\` 付き**にしてある
-    /// （#972 でここが食い違って照合が永久に外れた）。
+    /// The shape of the list is made the same **with a trailing `\`** as its supplier
+    /// `FileSystem::list_drives()` (in #972 this disagreed and the matching never hit).
     mod cycle_drive_target {
         use super::*;
 
@@ -1956,7 +2108,7 @@ mod tests {
             letters.iter().map(|d| format!("{d}:\\")).collect()
         }
 
-        /// ドライブバーの選択が無い（＝取れない）状態。
+        /// The state where there is no drive bar selection (= it cannot be obtained).
         fn target(letters: &[&str], current: &str, forward: bool) -> Option<String> {
             target_with(letters, current, None, forward)
         }
@@ -1972,7 +2124,7 @@ mod tests {
                 .map(|i| drives[i].clone())
         }
 
-        /// 隣のドライブへ 1 つ進む / 戻る。
+        /// Steps forward / back by one to the neighboring drive.
         #[test]
         fn steps_to_the_neighbouring_drive() {
             assert_eq!(
@@ -1985,7 +2137,8 @@ mod tests {
             );
         }
 
-        /// 端は巡回する（末尾の次は先頭、先頭の前は末尾）。
+        /// The ends wrap around (the one after the last is the first, the one before the first is
+        /// the last).
         #[test]
         fn wraps_around_at_both_ends() {
             assert_eq!(
@@ -1998,30 +2151,32 @@ mod tests {
             );
         }
 
-        /// ディスク配下でない現在地では、**ドライブバーが実際に選択しているドライブ**を基点に
-        /// する（PR#1639 のレビュー指摘）。
+        /// When the current location is not under a disk, **the drive the drive bar actually has
+        /// selected** is used as the base (a PR#1639 review finding).
         ///
-        /// `select_drive_from_path` は非ディスクのパスで選択を変えないので、`D:` を見た後に
-        /// クラウドへ移るとハイライトは `D:` のまま。ここで `C:` へ落とすと、`D:` が選ばれて
-        /// 見えるのに `Ctrl+→` が `D:` へ行く（＝画面と食い違う）。
+        /// `select_drive_from_path` does not change the selection for a non-disk path, so if you
+        /// move to the cloud after looking at `D:`, the highlight stays on `D:`. Falling back to
+        /// `C:` here would make `Ctrl+→` go to `D:` even though `D:` looks selected (= it
+        /// disagrees with the screen).
         #[test]
         fn uses_the_drive_bar_selection_when_the_current_location_is_not_on_a_disk() {
             for current in ["home://", "gdrive://root", r"\\server\share"] {
                 assert_eq!(
                     target_with(&["C", "D", "E"], current, Some(r"D:\"), true),
                     Some(r"E:\".to_string()),
-                    "{current} でハイライト中の D: の次は E: であるべき"
+                    "the one after the highlighted D: should be E: at {current}"
                 );
                 assert_eq!(
                     target_with(&["C", "D", "E"], current, Some(r"D:\"), false),
                     Some(r"C:\".to_string()),
-                    "{current} でハイライト中の D: の前は C: であるべき"
+                    "the one before the highlighted D: should be C: at {current}"
                 );
             }
         }
 
-        /// 現在地がディスク配下なら、そちらが選択より優先する（選択は追随済みのはずだが、
-        /// 追随前の一瞬でも現在地を裏切らない）。
+        /// If the current location is under a disk, it takes priority over the selection (the
+        /// selection should already have followed, but even in the instant before it follows, the
+        /// current location is not betrayed).
         #[test]
         fn the_current_drive_wins_over_the_drive_bar_selection() {
             assert_eq!(
@@ -2030,7 +2185,8 @@ mod tests {
             );
         }
 
-        /// 選択が一覧に無い（取り外し直後の古い選択）ときは `C:` へ落ちる。
+        /// When the selection is not in the list (a stale selection right after removal), it falls
+        /// to `C:`.
         #[test]
         fn a_stale_selection_falls_through_to_c() {
             assert_eq!(
@@ -2039,25 +2195,27 @@ mod tests {
             );
         }
 
-        /// 選択が取れない（ドライブバーが無い / 起動直後で未選択）ときは、ドライブバーが
-        /// 選択を戻すのと同じ `C:` を基点にする。
+        /// When the selection cannot be obtained (there is no drive bar / nothing is selected right
+        /// after startup), the base is the same `C:` to which the drive bar restores its
+        /// selection.
         #[test]
         fn falls_back_to_c_when_the_current_location_is_not_on_a_disk() {
             for current in ["home://", "gdrive://root", r"\\server\share"] {
                 assert_eq!(
                     target(&["A", "C", "D"], current, true),
                     Some(r"D:\".to_string()),
-                    "{current} からの次は C: の隣であるべき"
+                    "the next from {current} should be the neighbor of C:"
                 );
                 assert_eq!(
                     target(&["A", "C", "D"], current, false),
                     Some(r"A:\".to_string()),
-                    "{current} からの前は C: の隣であるべき"
+                    "the previous from {current} should be the neighbor of C:"
                 );
             }
         }
 
-        /// `C:` が無い環境では先頭を基点にする（`refresh_drive_bar_items` の最終フォールバックと同じ）。
+        /// In an environment without `C:`, the first drive is the base (the same as the final
+        /// fallback of `refresh_drive_bar_items`).
         #[test]
         fn falls_back_to_the_first_drive_without_c() {
             assert_eq!(
@@ -2070,7 +2228,8 @@ mod tests {
             );
         }
 
-        /// 一覧に無いドライブに居るとき（取り外し直後など）も `C:` へ落ちる。
+        /// It also falls to `C:` when we are on a drive that is not in the list (right after
+        /// removal, etc.).
         #[test]
         fn falls_back_to_c_when_the_current_drive_is_gone() {
             assert_eq!(
@@ -2079,8 +2238,9 @@ mod tests {
             );
         }
 
-        /// 1 台しか無ければ行き先は自分自身。ドライブルートへ戻す意味になり、実際に移動するか
-        /// どうかは呼び出し側の「現在パスと同じなら何もしない」で決まる。
+        /// With only one drive, the destination is itself. It means returning to the drive root,
+        /// and whether it actually moves is decided by the caller's "do nothing if it is the same
+        /// as the current path".
         #[test]
         fn a_single_drive_targets_itself() {
             assert_eq!(
@@ -2093,7 +2253,8 @@ mod tests {
             );
         }
 
-        /// 一覧が空なら行き先は無い（`%` のゼロ除算も踏まない）。
+        /// With an empty list there is no destination (and the division by zero of `%` is not hit
+        /// either).
         #[test]
         fn an_empty_drive_list_has_no_target() {
             assert_eq!(
@@ -2103,7 +2264,7 @@ mod tests {
         }
     }
 
-    /// ドライブ記憶（#1350）の記憶キーの抽出規則。
+    /// The extraction rule for the memory key of the drive memory (#1350).
     mod drive_memory_key {
         use super::*;
 
@@ -2119,7 +2280,7 @@ mod tests {
             );
         }
 
-        /// 小文字のドライブ文字も大文字化して返す。
+        /// A lowercase drive letter is also returned uppercased.
         #[test]
         fn drive_memory_key_normalizes_lowercase() {
             assert_eq!(
@@ -2136,7 +2297,7 @@ mod tests {
             );
         }
 
-        /// UNC パスはドライブ文字を持たないので記憶の対象外。
+        /// A UNC path has no drive letter, so it is not subject to the memory.
         #[test]
         fn drive_memory_key_rejects_unc_path() {
             assert_eq!(
@@ -2145,7 +2306,7 @@ mod tests {
             );
         }
 
-        /// 書庫内・ホーム等の非物理パスも対象外。
+        /// Non-physical paths such as inside an archive or Home are also excluded.
         #[test]
         fn drive_memory_key_rejects_non_physical_paths() {
             assert_eq!(
@@ -2155,7 +2316,7 @@ mod tests {
         }
     }
 
-    /// カーソル記憶（#1405）の記録条件。
+    /// The recording conditions of the cursor memory (#1405).
     mod cursor_memory {
         use super::*;
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -2166,7 +2327,8 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from(path))
         }
 
-        /// 別の場所へ移る（Push）とき、離れる前にフォーカスしていた行を記憶する。
+        /// When moving to another place (Push), the row that was focused before leaving is
+        /// remembered.
         #[test]
         fn leaving_a_folder_records_the_cursor() {
             let mut state = create_test_state();
@@ -2188,11 +2350,11 @@ mod tests {
                 .services
                 .history_manager
                 .remembered_cursor(&key)
-                .expect("離れる前のフォーカス行が記憶されるべき");
+                .expect("the row focused before leaving should be remembered");
             assert_eq!(pos.name, "b.txt");
         }
 
-        /// 同じ場所への再列挙（Replace）では記録しない。
+        /// A re-listing of the same place (Replace) does not record.
         #[test]
         fn refresh_does_not_record() {
             let mut state = create_test_state();
@@ -2213,12 +2375,13 @@ mod tests {
             assert_eq!(
                 state.services.history_manager.remembered_cursor(&key),
                 None,
-                "同一パスの再列挙は「離れる」ではないので記録しない"
+                "a same-path re-listing is not \"leaving\", so it does not record"
             );
         }
 
-        /// ストリーミング列挙の途中は記録しない——初回バッチの `set_model` が選択を先頭行へ
-        /// 潰しているため、ここで採ると必ず `..` を記憶してしまう。
+        /// It does not record in the middle of a streaming listing — the `set_model` of the first
+        /// batch has collapsed the selection to the first row, so taking it here would always
+        /// remember `..`.
         #[test]
         fn streaming_listing_does_not_record() {
             let mut state = create_test_state();
@@ -2242,11 +2405,11 @@ mod tests {
             assert_eq!(
                 state.services.history_manager.remembered_cursor(&key),
                 None,
-                "ストリーミング中は先頭へ潰れた選択を記憶してはいけない"
+                "a selection collapsed to the top must not be remembered while streaming"
             );
         }
 
-        /// 合成ビュー（`search://`）とホーム（`home://`）は記憶の対象外。
+        /// Synthetic views (`search://`) and Home (`home://`) are not subject to the memory.
         #[test]
         fn synthetic_views_are_not_remembered() {
             use crate::domain::virtual_path::SearchQuery;
@@ -2265,7 +2428,7 @@ mod tests {
         }
     }
 
-    /// ドライブ記憶（#1350）の入場先を決める規則。
+    /// The rule that decides the entry destination of the drive memory (#1350).
     mod drive_entry_target {
         use super::*;
 
@@ -2273,7 +2436,7 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from(path))
         }
 
-        /// 設定でオフのときは記憶を無視して常にルート。
+        /// When the setting is off, the memory is ignored and it is always the root.
         #[test]
         fn disabled_returns_root() {
             let root = physical(r"D:\");
@@ -2285,7 +2448,7 @@ mod tests {
             );
         }
 
-        /// 記憶が無いときはルート。
+        /// When there is no memory, the root.
         #[test]
         fn no_memory_returns_root() {
             let root = physical(r"D:\");
@@ -2296,11 +2459,12 @@ mod tests {
             );
         }
 
-        /// 同じドライブを選び直したとき（#972）は記憶より優先してルートへ戻す。
+        /// When the same drive is re-selected (#972), it returns to the root, taking priority over
+        /// the memory.
         #[test]
         fn reselecting_the_same_drive_returns_root() {
             let root = physical(r"D:\");
-            let current = physical(r"D:\Videos"); // 既に D: に居る状態で D: を選び直す
+            let current = physical(r"D:\Videos"); // re-select D: while already on D:
             let remembered = Some(physical(r"D:\Projects"));
             assert_eq!(
                 NavigationController::drive_entry_target(&root, &current, remembered, true),
@@ -2308,7 +2472,7 @@ mod tests {
             );
         }
 
-        /// 別ドライブへ入場するときは記憶先へ行く。
+        /// When entering a different drive, it goes to the remembered place.
         #[test]
         fn different_drive_returns_remembered() {
             let root = physical(r"D:\");
@@ -2325,9 +2489,10 @@ mod tests {
             );
         }
 
-        /// 書庫の中（`D:\x.zip\inner`）も「今いるドライブ」は D:。ドライブバーのハイライトと
-        /// 同じ導出なので、D: を選び直すとルートへ行く（#972）。記憶キーは書庫を対象外にして
-        /// いるので、それで同一ドライブを判定すると記憶先へ行ってしまう。
+        /// Inside an archive (`D:\x.zip\inner`), "the drive we are in" is also D:. The derivation
+        /// is the same as the drive bar's highlight, so re-selecting D: goes to the root (#972).
+        /// The memory key excludes archives, so judging the same drive by it would go to the
+        /// remembered place.
         #[test]
         fn reselecting_the_drive_from_inside_an_archive_returns_root() {
             let root = physical(r"D:\");
@@ -2344,7 +2509,8 @@ mod tests {
             );
         }
 
-        /// 記憶先のドライブが `root` と食い違う（壊れた記録）ときはルートへ落とす。
+        /// When the drive of the remembered place disagrees with `root` (a broken record), it falls
+        /// to the root.
         #[test]
         fn mismatched_remembered_drive_returns_root() {
             let root = physical(r"D:\");
@@ -2357,10 +2523,11 @@ mod tests {
         }
     }
 
-    /// [`NavigationController::navigate_to_drive`] の配線テスト（#1350）。行き先の決め方自体は
-    /// [`drive_entry_target`] のテストが押さえているので、ここで見るのは「実際に要求される
-    /// パス」と「退避印が付くかどうか」——`drive_entry_target` を単体で呼んでも配線の
-    /// 取りこぼし（印を付け忘れる／記憶を照会し忘れる）は分からない。
+    /// Wiring tests for [`NavigationController::navigate_to_drive`] (#1350). How the destination
+    /// is decided is already covered by the [`drive_entry_target`] tests, so what is checked here
+    /// is "the path actually requested" and "whether the fallback mark is attached" — calling
+    /// `drive_entry_target` alone cannot reveal a miss in the wiring (forgetting to attach the
+    /// mark / forgetting to query the memory).
     mod navigate_to_drive {
         use super::*;
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -2369,7 +2536,8 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from(path))
         }
 
-        /// 記憶先が有効なら、そこへ列挙を要求し、退避印を付ける。
+        /// When the remembered place is enabled, it requests a listing there and attaches the
+        /// fallback mark.
         #[test]
         fn remembered_dir_is_requested_and_marks_fallback() {
             let fs = Arc::new(
@@ -2379,7 +2547,7 @@ mod tests {
             let mut state = create_test_state_with_fs(fs);
             let window = HWND(std::ptr::null_mut());
             NavigationController::set_path(&mut state, 0, physical(r"C:\Windows"))
-                .expect("前提のパスへ寄せられるべき");
+                .expect("should be able to move to the precondition path");
             state
                 .services
                 .history_manager
@@ -2391,28 +2559,29 @@ mod tests {
 
             let path = requested
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("記憶先への列挙が投入されるべき");
+                .expect("a listing to the remembered place should be submitted");
             assert_eq!(path, physical(r"D:\Projects"));
             let job = state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
-                .expect("投入されたジョブが立っているはず");
+                .expect("the submitted job should be set up");
             let fallback = state.ui.pane_manager.panes[0]
                 .active_tab()
                 .pending_drive_fallback
                 .clone()
-                .expect("記憶先へ入場したので退避印が付く");
+                .expect("entered the remembered place, so the fallback mark is attached");
             assert_eq!(fallback.job, job);
             assert_eq!(fallback.root, physical(r"D:\"));
             assert_eq!(fallback.drive, 'D');
             assert_eq!(
                 fallback.remembered, "D:\\Projects",
-                "失敗時に照合するため、使った記録の値を載せる"
+                "the value of the record that was used is carried, to match against on failure"
             );
         }
 
-        /// 同じドライブを選び直したとき（#972）はルートへ行き、退避印は付かない
-        /// （行き先が `root` そのものなので、失敗しても退避先が無い）。
+        /// When the same drive is re-selected (#972), it goes to the root and no fallback mark is
+        /// attached (the destination is `root` itself, so there is nowhere to set aside to even on
+        /// failure).
         #[test]
         fn reselecting_the_same_drive_goes_to_root_without_a_marker() {
             let fs = Arc::new(
@@ -2422,7 +2591,7 @@ mod tests {
             let mut state = create_test_state_with_fs(fs);
             let window = HWND(std::ptr::null_mut());
             NavigationController::set_path(&mut state, 0, physical(r"D:\Videos"))
-                .expect("前提のパスへ寄せられるべき");
+                .expect("should be able to move to the precondition path");
             state
                 .services
                 .history_manager
@@ -2434,18 +2603,18 @@ mod tests {
 
             let path = requested
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("ルートへの列挙が投入されるべき");
+                .expect("a listing to the root should be submitted");
             assert_eq!(path, physical(r"D:\"));
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .pending_drive_fallback
                     .is_none(),
-                "行き先が root と同じなので退避印は付かない"
+                "the destination is the same as root, so no fallback mark is attached"
             );
         }
 
-        /// 設定でオフのときはルートへ行き、退避印も付かない。
+        /// When the setting is off, it goes to the root and no fallback mark is attached either.
         #[test]
         fn disabled_setting_goes_to_root_without_a_marker() {
             use crate::domain::config::{AppConfig, NavigationConfig};
@@ -2458,7 +2627,7 @@ mod tests {
             let mut state = create_test_state_with_fs(fs);
             let window = HWND(std::ptr::null_mut());
             NavigationController::set_path(&mut state, 0, physical(r"C:\Windows"))
-                .expect("前提のパスへ寄せられるべき");
+                .expect("should be able to move to the precondition path");
             state
                 .services
                 .history_manager
@@ -2480,21 +2649,22 @@ mod tests {
 
             let path = requested
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("ルートへの列挙が投入されるべき");
+                .expect("a listing to the root should be submitted");
             assert_eq!(path, physical(r"D:\"));
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .pending_drive_fallback
                     .is_none(),
-                "設定オフでは記憶を使わないので退避印も付かない"
+                "the memory is not used when the setting is off, so no fallback mark is attached"
             );
         }
 
-        /// 投入されなかったとき、**タブに残っていた前のジョブ**へ退避印を付けない。付けると
-        /// 無関係なフォルダーの失敗で記憶が消え、このドライブのルートへ飛ばされる。
-        /// ジョブマネージャーを据えないと `request_navigation` は投入せずに戻るので、それで
-        /// 「投入されなかった」を作る。
+        /// When nothing was submitted, the fallback mark is not attached to **the previous job
+        /// left in the tab**. Attaching it would make the memory vanish because of the failure of
+        /// an unrelated folder and send the user to the root of this drive. Without a job manager
+        /// set up, `request_navigation` returns without submitting, so that is used to create
+        /// "nothing was submitted".
         #[test]
         fn no_marker_is_attached_to_a_job_this_call_did_not_start() {
             let fs = Arc::new(
@@ -2504,7 +2674,7 @@ mod tests {
             let mut state = create_test_state_with_fs(fs);
             let window = HWND(std::ptr::null_mut());
             NavigationController::set_path(&mut state, 0, physical(r"C:\Windows"))
-                .expect("前提のパスへ寄せられるべき");
+                .expect("should be able to move to the precondition path");
             state
                 .services
                 .history_manager
@@ -2519,20 +2689,25 @@ mod tests {
             NavigationController::navigate_to_drive(&mut state, window, 0, physical(r"D:\"));
 
             let tab = state.ui.pane_manager.panes[0].active_tab();
-            assert_eq!(tab.in_flight_listing, Some(old), "前提: 投入されていない");
+            assert_eq!(
+                tab.in_flight_listing,
+                Some(old),
+                "precondition: nothing was submitted"
+            );
             assert!(
                 tab.pending_drive_fallback.is_none(),
-                "前のジョブへ退避印を付けない"
+                "the fallback mark is not attached to the previous job"
             );
         }
     }
 
-    /// 行き先が現在パスと同じときだけ巡回は空振りする（#1491）。
+    /// Cycling fizzles only when the destination is the same as the current path (#1491).
     ///
-    /// ドライブが 1 台の環境を作り、**同じ一覧・同じキー**で現在地だけを変えて対照を取る。
-    /// これが無いと「1 台なら何もしない」という別の実装でも緑になり、`C:\test` から押した
-    /// ときにドライブルートへ戻る（ドライブバーで現在のドライブを選び直したのと同じ意味論、
-    /// #972）ことを固定できない。
+    /// Build an environment with one drive, and take a contrast by changing only the current
+    /// location with **the same list and the same key**. Without this, even a different
+    /// implementation that "does nothing with one drive" would be green, and it could not be
+    /// pinned that pressing from `C:\test` returns to the drive root (the same semantics as
+    /// re-selecting the current drive in the drive bar, #972).
     #[test]
     fn cycle_drive_only_skips_when_the_target_is_the_current_path() {
         let window = HWND(std::ptr::null_mut());
@@ -2547,7 +2722,7 @@ mod tests {
                 0,
                 VirtualPath::from_physical(PathBuf::from(current)),
             )
-            .expect("前提のパスへ寄せられるべき");
+            .expect("should be able to move to the precondition path");
 
             NavigationController::cycle_drive(&mut state, window, true);
 
@@ -2557,7 +2732,7 @@ mod tests {
                     .in_flight_listing
                     .is_some(),
                 expect_listing,
-                "{current} からの巡回で列挙ジョブの投入有無が期待と違う"
+                "whether a listing job was submitted when cycling from {current} differs from the expectation"
             );
         }
     }
@@ -2592,9 +2767,9 @@ mod tests {
         );
     }
 
-    /// 新ナビゲーション開始（`request_navigation`）は、進行中だった旧ジョブを**実際に
-    /// キャンセルする**こと。実在するブロッキング列挙ジョブを登録し、`request_navigation`
-    /// 後にその完了通知が `OperationCancelled` で届くことを観測する。
+    /// Starting a new navigation (`request_navigation`) must **actually cancel** the old job that
+    /// was in progress. It registers a real blocking listing job and observes that its completion
+    /// notification arrives as `OperationCancelled` after `request_navigation`.
     #[test]
     fn request_navigation_cancels_old_inflight_job() {
         use crate::application::job_manager::ListDirectoryNotifier;
@@ -2606,7 +2781,8 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        // 列挙に入ったことを通知してから、キャンセルトークンが立つまで実行中を維持する FS。
+        // An FS that notifies that it has entered the listing and then stays running until the
+        // cancel token is raised.
         struct BlockingUntilCancelFs {
             entered: Mutex<Option<mpsc::Sender<()>>>,
         }
@@ -2620,7 +2796,7 @@ mod tests {
                 if let Some(tx) = self.entered.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                // キャンセルされるまで実行中を維持する（＝トークンが登録済みのまま残る）。
+                // Stay running until canceled (= the token remains registered).
                 loop {
                     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Err(AppError::OperationCancelled);
@@ -2639,7 +2815,8 @@ mod tests {
             }
         }
 
-        // 列挙完了通知を記録するテストダブル（job_id と OperationCancelled 判定を送る）。
+        // A test double that records listing completion notifications (it sends the job_id and
+        // the OperationCancelled decision).
         struct CapturingListNotifier {
             tx: Mutex<mpsc::Sender<(JobId, bool)>>,
         }
@@ -2674,7 +2851,7 @@ mod tests {
         );
         state.services.job_manager = Some(jm);
 
-        // 旧ジョブをブロッキング FS で投入し、実行中（トークン登録済み）にする。
+        // Submit the old job with the blocking FS and make it running (token registered).
         let blocking_fs: Arc<dyn FileSystem> = Arc::new(BlockingUntilCancelFs {
             entered: Mutex::new(Some(entered_tx)),
         });
@@ -2692,19 +2869,19 @@ mod tests {
             .unwrap()
             .request_list_directory(old_req, 0)
             .expect("old list job should be submitted");
-        // ワーカーが列挙に入り、キャンセルトークンをポーリングし始めるまで待つ。
+        // Wait until the worker enters the listing and starts polling the cancel token.
         entered_rx
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
             .expect("old job should enter list_directory");
 
-        // アクティブタブが旧ジョブを待っている状態にする。
+        // Put the active tab in the state of waiting for the old job.
         {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
             tab.in_flight_listing = Some(old_id);
             tab.streaming_listing = Some(old_id);
         }
 
-        // 新ナビゲーション開始。ここで旧ジョブが request_cancel される。
+        // Start the new navigation. The old job gets request_cancel here.
         let new_req = NavigationRequest {
             path: VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs: state.services.file_system.clone(),
@@ -2714,7 +2891,8 @@ mod tests {
         };
         NavigationController::request_navigation(&mut state, 0, new_req);
 
-        // 旧ジョブの完了通知が OperationCancelled で届くことを観測する（キャンセルの実観測）。
+        // Observe that the old job's completion notification arrives as OperationCancelled (a
+        // real observation of the cancellation).
         let mut saw_old_cancelled = false;
         while let Ok((jid, cancelled)) =
             done_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
@@ -2726,18 +2904,19 @@ mod tests {
         }
         assert!(
             saw_old_cancelled,
-            "新ナビゲーション開始で旧ジョブが OperationCancelled になるべき"
+            "starting a new navigation should make the old job OperationCancelled"
         );
 
-        // 併せて in_flight の差し替えと streaming リセットも確認する。
+        // Also check the replacement of in_flight and the streaming reset.
         let tab = state.ui.pane_manager.panes[0].active_tab();
         assert!(tab.in_flight_listing.is_some());
         assert_ne!(tab.in_flight_listing, Some(old_id));
         assert_eq!(tab.streaming_listing, None);
     }
 
-    /// 実ジョブを投入できる `JobManager` を据える（完了通知は捨てる）。列挙は別スレッドで走り、
-    /// Noop 通知のため UI へは戻らないので、`request_navigation` が立てた状態がそのまま観測できる。
+    /// Sets up a `JobManager` that can submit real jobs (completion notifications are discarded).
+    /// The listing runs on another thread and does not return to the UI because of the Noop
+    /// notification, so the state `request_navigation` set up can be observed as it is.
     fn install_noop_job_manager(state: &mut WindowState) {
         let jm = JobManager::new_with_ui_delegate(
             Arc::new(CapturingFileOperationNotifier::new()),
@@ -2769,10 +2948,12 @@ mod tests {
         }
     }
 
-    /// 初回同期列挙に失敗した印の付いたペインだけを、HWND 確定後に開き直す（#1956）。
+    /// Only the panes marked as having failed the first synchronous listing are reopened after
+    /// the HWND is settled (#1956).
     ///
-    /// 観測点は**要求されたパス**（`attach_listing_job_manager`）。印の無いペインまで巻き込むと
-    /// 起動のたびに全ペインで列挙が二重になる。
+    /// The observation point is **the requested path** (`attach_listing_job_manager`). If panes
+    /// without the mark were also swept in, the listing would be doubled in all panes on every
+    /// startup.
     #[test]
     fn retry_failed_initial_listings_reopens_only_the_marked_panes() {
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -2793,31 +2974,32 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "印の付いたペインは開き直される"
+            "a marked pane is reopened"
         );
         assert!(
             state.ui.pane_manager.panes[1]
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "印の無いペインは触らない（起動のたびに列挙が二重になる）"
+            "an unmarked pane is left alone (the listing would be doubled on every startup)"
         );
         let path = requested
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("開き直しの列挙が投入されるべき");
+            .expect("the reopening listing should be submitted");
         assert_eq!(path, *state.ui.pane_manager.panes[0].get_current_path());
         assert!(
             requested
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .is_err(),
-            "投入されるのは 1 件だけ"
+            "only one is submitted"
         );
     }
 
-    /// 開き直し（#1956）の前に、そのフォルダーに記憶したカーソル位置（#1405）があれば
-    /// `pending_selection` へ載る。開き直し前の表示は失敗した初回列挙で空のままなので、
-    /// `navigate_refresh` 自身が採る復帰ヒントは常に空（`restore.name` が `None`）——ここで
-    /// 記憶へ差し替えないと、開き直した一覧は先頭行から始まってしまう。
+    /// If there is a cursor position (#1405) remembered for that folder before the reopening
+    /// (#1956), it is carried into `pending_selection`. The display before reopening stays empty
+    /// because of the failed first listing, so the restore hint that `navigate_refresh` itself
+    /// takes is always empty (`restore.name` is `None`) — unless it is swapped for the memory
+    /// here, the reopened list would start from the first row.
     #[test]
     fn retry_failed_initial_listings_uses_the_remembered_cursor() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -2847,20 +3029,22 @@ mod tests {
             .active_tab()
             .pending_selection
             .as_ref()
-            .expect("開き直しの復帰ヒントが紐づいているべき");
+            .expect("the restore hint for the reopening should be tied");
         assert_eq!(
             pending.restore.name,
             Some("remembered.txt".to_string()),
-            "開き直し前の表示は空なので記憶したカーソル位置を使うべき"
+            "the display before reopening is empty, so the remembered cursor position should be used"
         );
     }
 
-    /// 開き直しは `NavKind::Replace`＝履歴を積まない。印は 1 回きりで落とす（#1956）。
+    /// Reopening is `NavKind::Replace` = it does not push history. The mark is cleared just once
+    /// (#1956).
     ///
-    /// **`can_go_back()` では確かめられない**——履歴が積まれるのは完了通知の確定時であって
-    /// 投入時ではないので、`NavKind::Push` へ変えても投入直後の履歴は動かない（実際その変異が
-    /// 素通りした）。要求の `kind` はワーカーが `PreparedListing` へそのまま載せるので、
-    /// **完了通知から実物を読む**。
+    /// **It cannot be verified with `can_go_back()`** — history is pushed when the completion
+    /// notification settles, not at submission, so even changing to `NavKind::Push` does not move
+    /// the history right after submission (that mutation actually slipped through). The
+    /// request's `kind` is carried by the worker into `PreparedListing` as is, so **read the real
+    /// thing from the completion notification**.
     #[test]
     fn retry_failed_initial_listings_reopens_with_a_refresh_not_a_push() {
         use crate::application::job_manager::ListDirectoryNotifier;
@@ -2878,7 +3062,8 @@ mod tests {
             }
         }
 
-        // 列挙が成功する FS でないと `PreparedListing`（＝kind の運び手）が来ない。
+        // Unless the FS makes the listing succeed, no `PreparedListing` (= the carrier of kind)
+        // arrives.
         let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec!["C:\\"])));
         let (tx, rx) = mpsc::channel();
         state.services.job_manager = Some(JobManager::new_with_ui_delegate(
@@ -2904,19 +3089,19 @@ mod tests {
             !state.ui.pane_manager.panes[0]
                 .active_tab()
                 .initial_listing_failed,
-            "印は起動時 1 回きり"
+            "the mark is once only, at startup"
         );
         let kind = rx
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("開き直しの列挙が完了するべき");
+            .expect("the reopening listing should complete");
         assert_eq!(
             kind,
             NavKind::Replace,
-            "開き直しは再列挙。Push にすると起動しただけで「戻る」が効く履歴が生える"
+            "reopening is a re-listing. With Push, a history on which \"Back\" works would sprout just from starting"
         );
     }
 
-    /// 別の場所へ移る列挙（Push）では「読み込み中」を出す（#897）。
+    /// A listing that moves to another place (Push) shows "Loading…" (#897).
     #[test]
     fn request_navigation_announces_loading_for_new_location() {
         use crate::presentation::windows::window_state::pane_test_support::attach_mock_list_view_observed;
@@ -2931,9 +3116,9 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::Loading);
     }
 
-    /// 同一パスの再列挙（Replace＝手動更新・ファイル操作後の refresh・監視由来）では
-    /// 「読み込み中」を出さない。出すと空フォルダーの表示が
-    /// 「空です → 読み込み中 → 空です」と点滅する（#897 のちらつき条件）。
+    /// A same-path re-listing (Replace = manual refresh, refresh after a file operation,
+    /// watcher-originated) does not show "Loading…". Showing it would make the display of an empty
+    /// folder blink "Empty -> Loading -> Empty" (the flicker condition of #897).
     #[test]
     fn request_navigation_keeps_placeholder_on_same_path_refresh() {
         use crate::presentation::windows::window_state::pane_test_support::attach_mock_list_view_observed;
@@ -2941,7 +3126,7 @@ mod tests {
         let mut state = create_test_state();
         let (_items, placeholder) = attach_mock_list_view_observed(&mut state);
         install_noop_job_manager(&mut state);
-        // 空フォルダーを表示中という状態から始める。
+        // Start from the state of displaying an empty folder.
         if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
             lv.set_placeholder(ViewPlaceholder::EmptyFolder);
         }
@@ -2952,7 +3137,8 @@ mod tests {
         assert_eq!(*placeholder.lock().unwrap(), ViewPlaceholder::EmptyFolder);
     }
 
-    /// カーソル行 `index` に置いた一覧をアクティブタブへ差し込む（#1049 の復帰ヒント検証用）。
+    /// Inserts a list with the cursor on row `index` into the active tab (for verifying the
+    /// restore hint of #1049).
     fn attach_list_with_cursor(state: &mut WindowState, names: &[&str], index: i32) {
         use crate::domain::FileItem;
         use crate::domain::file_system::FileType;
@@ -2974,21 +3160,23 @@ mod tests {
         }
         *lv.item_count.lock().unwrap() = names.len() as i32;
         *lv.selected_index.lock().unwrap() = Some(index);
-        // 可視範囲の窓を持たせる。モックはスクロール位置をこの窓の先頭行で模すので、窓が無いと
-        // `scroll_offset()` が常に 0 を返し、採取（#1407）を消しても差が出ない。
+        // Give it a visible-range window. The mock imitates the scroll position with the first row
+        // of this window, so without a window `scroll_offset()` always returns 0, and no
+        // difference shows up even if the capture (#1407) is removed.
         lv.set_viewport(0, 3);
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(lv));
     }
 
-    /// `navigate_refresh` は復帰ヒントを**投入前の表示**から採り、採番されたジョブへ紐づける
-    /// （#1049）。名前は「明示指定 → リネームの改名後の名前 → 現在のカーソル行」の優先順で、
-    /// 位置は常に現在のカーソル行（名前が見つからないときのフォールバック）。
+    /// `navigate_refresh` takes the restore hint from **the display before submission** and ties
+    /// it to the numbered job (#1049). The name is in the priority order "explicit specification
+    /// -> the post-rename name of a rename -> the current cursor row", and the position is always
+    /// the current cursor row (a fallback when the name is not found).
     #[test]
     fn navigate_refresh_captures_selection_restore_before_dispatch() {
         struct Case {
-            /// 呼び出し側の明示指定。
+            /// The caller's explicit specification.
             target: Option<&'static str>,
-            /// リネーム確定で積まれた改名後の名前。
+            /// The post-rename name queued when the rename was committed.
             after_op: Option<&'static str>,
             expected_name: Option<&'static str>,
             expected_index: Option<i32>,
@@ -3000,28 +3188,28 @@ mod tests {
                 after_op: None,
                 expected_name: Some("b.txt"),
                 expected_index: Some(2),
-                why: "通常の refresh はカーソル行の名前で追従する",
+                why: "an ordinary refresh follows by the name of the cursor row",
             },
             Case {
                 target: None,
                 after_op: Some("z.txt"),
                 expected_name: Some("z.txt"),
                 expected_index: Some(2),
-                why: "リネーム直後は改名後の名前が優先される（並び順が変わるため）",
+                why: "right after a rename, the post-rename name takes priority (the order changes)",
             },
             Case {
                 target: Some("w.txt"),
                 after_op: Some("z.txt"),
                 expected_name: Some("w.txt"),
                 expected_index: Some(2),
-                why: "呼び出し側の明示指定が最優先（監視差分のリネーム追従 #546）",
+                why: "the caller's explicit specification wins (following a rename from a watcher difference #546)",
             },
             Case {
                 target: Some(""),
                 after_op: None,
                 expected_name: None,
                 expected_index: None,
-                why: "空文字列は「先頭を選択」の既存規約。何も復帰させない",
+                why: "an empty string is the existing convention for \"select the first item\"; nothing is restored",
             },
         ];
 
@@ -3046,26 +3234,27 @@ mod tests {
             let pending = tab
                 .pending_selection
                 .as_ref()
-                .expect("ジョブを投入できたらヒントが紐づくこと");
+                .expect("once the job is submitted, the hint is tied");
             assert_eq!(
                 pending.job,
-                tab.in_flight_listing.expect("in_flight が立つこと"),
-                "ヒントは投入したジョブに紐づくこと（他ジョブの結果へ流用させない）"
+                tab.in_flight_listing.expect("in_flight is set"),
+                "the hint is tied to the submitted job (not diverted to the result of another job)"
             );
             assert_eq!(pending.restore.name.as_deref(), *expected_name, "{why}");
             assert_eq!(
                 pending.restore.index, *expected_index,
-                "位置は投入前のカーソル行（完了時に読み直すと 0 に潰れている）: {why}"
+                "the position is the cursor row before submission (re-reading at completion has collapsed it to 0): {why}"
             );
             assert!(
                 tab.select_after_op.is_none(),
-                "改名後の名前は 1 回で使い切ること"
+                "the post-rename name is used up in one go"
             );
         }
     }
 
-    /// 進行中の列挙があって refresh を投入できなかったときは、`select_after_op` を消費しない。
-    /// 消費すると、ユーザーの移動が終わったあとの再列挙でリネーム追従の手掛かりが失われる。
+    /// When a refresh could not be submitted because a listing was in progress,
+    /// `select_after_op` is not consumed. Consuming it would lose the clue for following the
+    /// rename in the re-listing after the user's move finishes.
     #[test]
     fn navigate_refresh_keeps_pending_name_when_skipped() {
         let mut state = create_test_state();
@@ -3084,8 +3273,9 @@ mod tests {
         assert!(tab.pending_selection.is_none());
     }
 
-    /// マークとスクロール位置も**投入前の表示**から採る（#1407）。どちらも完了時の `set_model` で
-    /// 落ちるので、ここで採らなければ二度と分からない。
+    /// Marks and the scroll position are also taken from **the display before submission**
+    /// (#1407). Both are lost by the `set_model` at completion, so if they are not taken here they
+    /// can never be known again.
     #[test]
     fn navigate_refresh_captures_marks_and_scroll() {
         let mut state = create_test_state();
@@ -3096,11 +3286,12 @@ mod tests {
                 .active_tab()
                 .list_view
                 .as_ref()
-                .expect("差し込んだビュー");
+                .expect("the inserted view");
             lv.toggle_selection(1); // a.txt
             lv.toggle_selection(3); // c.txt
-            // スクロールを先頭以外へ動かしておく。0 のままだと「採れている」と
-            // 「既定値を返している」が同じ値になり、採取を消しても緑のままになる。
+            // Move the scroll to somewhere other than the top. If it stays 0, "it was captured"
+            // and "it returns the default value" become the same value, and it stays green even
+            // when the capture is removed.
             lv.set_scroll_offset(2);
         }
 
@@ -3110,23 +3301,24 @@ mod tests {
         let restore = &tab
             .pending_selection
             .as_ref()
-            .expect("ヒントが紐づくこと")
+            .expect("the hint is tied")
             .restore;
         assert_eq!(
             restore.checked_paths,
             [PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\c.txt")]
                 .into_iter()
                 .collect::<std::collections::HashSet<_>>(),
-            "マークは実体パスで採ること（安定 ID は振り直され、名前は検索結果で一意でない）"
+            "marks are taken by real path (stable IDs are reassigned, and names are not unique in search results)"
         );
         assert_eq!(
             restore.scroll_offset,
             Some(2),
-            "スクロール位置も採ること（`set_model` が 0 へ戻す）"
+            "the scroll position is also taken (`set_model` resets it to 0)"
         );
     }
 
-    /// マークが 1 つも無いのが通常なので、そのときは空のまま（走査ごと省く）。
+    /// It is normal to have no marks at all, so then it stays empty (the scan is skipped
+    /// altogether).
     #[test]
     fn navigate_refresh_captures_no_marks_when_nothing_is_checked() {
         let mut state = create_test_state();
@@ -3139,19 +3331,20 @@ mod tests {
         assert!(
             tab.pending_selection
                 .as_ref()
-                .expect("ヒントが紐づくこと")
+                .expect("the hint is tied")
                 .restore
                 .checked_paths
                 .is_empty()
         );
     }
 
-    /// 複製したタブの初回列挙は `NavKind::Replace` で投入する（#1993）。
+    /// The first listing of a duplicated tab is submitted with `NavKind::Replace` (#1993).
     ///
-    /// `Push` へ戻す変更は列挙**完了時**の `history.push()` が据えたばかりの履歴の前進側を
-    /// truncate する形で害が出るため、投入直後の状態しか見ない `tab_ops` 側のテスト
-    /// （複製直後に前進先が残っているか）ではこの退行を捕まえられない。ここで要求の種別
-    /// そのものを固定しておく。
+    /// A change back to `Push` does harm in the form of the `history.push()` at listing
+    /// **completion** truncating the forward side of the history that was just set, so the
+    /// `tab_ops` tests, which look only at the state right after submission (whether the forward
+    /// destination remains right after duplication), cannot catch this regression. The kind of
+    /// the request itself is pinned here.
     #[test]
     fn the_seeded_listing_is_a_replace_so_the_copied_history_survives() {
         let state = create_test_state();
@@ -3162,14 +3355,15 @@ mod tests {
         assert_eq!(
             req.kind,
             NavKind::Replace,
-            "Push だと完了時に前進側が消える"
+            "with Push, the forward side vanishes at completion"
         );
     }
 
-    /// 新規タブの初回列挙は `NavKind::Settle` で投入する（#2013）。
+    /// The first listing of a new tab is submitted with `NavKind::Settle` (#2013).
     ///
-    /// `Push` で投入すると `Tab::new` が仮置きした履歴 1 件に同じ場所がもう 1 件重なり、
-    /// 新規タブを開いた直後から「戻る」が有効になって押しても同じ場所へ戻るだけになる。
+    /// Submitting with `Push` would stack the same place once more on top of the single history
+    /// entry that `Tab::new` staged, and "Back" would be enabled right after opening a new tab,
+    /// only to return to the same place when pressed.
     #[test]
     fn the_new_tab_listing_settles_so_back_stays_disabled() {
         let mut state = create_test_state();
@@ -3180,13 +3374,15 @@ mod tests {
         assert_eq!(
             req.kind,
             NavKind::Settle,
-            "Push だと仮置きの 1 件に同じ場所が重なって「戻る」が立つ"
+            "with Push, the same place stacks on the staged single entry and \"Back\" gets enabled"
         );
     }
 
-    /// 印つきのタブの再列挙は Settle で、**要求を組んだだけでは印を落とさない**（#2054、
-    /// PR#2058 レビュー P2）。落とすのは列挙が成功したとき（`handle_list_dir_complete`）で、
-    /// ここで落とすと列挙自体の失敗（NAS 障害等）の後の再列挙が Replace になり履歴に載らない。
+    /// The re-listing of a marked tab is Settle, and **merely building the request does not
+    /// clear the mark** (#2054, PR#2058 review P2). It is cleared when the listing succeeds
+    /// (`handle_list_dir_complete`), and clearing it here would make the re-listing after a
+    /// failure of the listing itself (a NAS fault, etc.) a Replace that is not put on the
+    /// history.
     #[test]
     fn a_deferred_settle_tab_refreshes_as_settle_until_a_listing_lands() {
         let mut state = create_test_state();
@@ -3198,24 +3394,26 @@ mod tests {
         assert_eq!(
             req.kind,
             NavKind::Settle,
-            "背景タブの初回列挙は Settle で投入されるべき"
+            "the first listing of a background tab should be submitted as Settle"
         );
         assert!(
             tab.deferred_settle,
-            "要求を組んだだけで印を落とすと、列挙が失敗した後の再試行が Replace になる"
+            "clearing the mark merely by building the request makes the retry after a failed listing a Replace"
         );
 
         let req = NavigationController::refresh_listing_request(tab, None);
         assert_eq!(
             req.kind,
             NavKind::Settle,
-            "列挙が確定するまでは何度でも Settle（失敗後の F5 が履歴登録の再試行になる）"
+            "Settle any number of times until the listing settles (F5 after a failure becomes a retry of the history registration)"
         );
     }
 
-    /// Settle 要求を組めない場所（ここではごみ箱の内部表現 #1672。`prepare_set_path` が `Err`）では
-    /// Replace へ倒し、**印は残す**（#2054）。落としてしまうと、原因が片付いた後の再列挙でも
-    /// 二度と Settle にならず、その場所がアドレス履歴に載らないまま終わる。
+    /// In a place where a Settle request cannot be built (here, the internal representation of
+    /// the Recycle Bin, #1672; `prepare_set_path` gives `Err`), it falls to the safe side with
+    /// Replace and **keeps the mark** (#2054). If it were cleared, even the re-listing after the
+    /// cause is cleared would never become Settle, and that place would end up never put on the
+    /// address history.
     #[test]
     fn a_deferred_settle_tab_keeps_the_mark_when_settle_cannot_be_prepared() {
         let mut state = create_test_state();
@@ -3231,11 +3429,11 @@ mod tests {
         assert_eq!(
             req.kind,
             NavKind::Replace,
-            "Settle を組めないときは従来どおりの再列挙へ倒す"
+            "when Settle cannot be built, fall to the safe side with the conventional re-listing"
         );
         assert!(
             tab.deferred_settle,
-            "印を落とすと、原因が片付いた後の再列挙でも Settle にならない"
+            "clearing the mark means the re-listing after the cause is cleared does not become Settle either"
         );
     }
 
@@ -3249,12 +3447,13 @@ mod tests {
         assert_eq!(
             req.kind,
             NavKind::Replace,
-            "既存タブの切替・F5 を Settle にするとアドレス履歴に載って履歴が置き換わる"
+            "making the switch of an existing tab or F5 a Settle would put it on the address history and replace the history"
         );
     }
 
-    /// 継続的パス同期（#1432）の追従。完了の合流点（`handle_list_dir_complete`）が呼ぶ
-    /// `follow_nav_sync` と、ペイン間コマンドによる基準点の取り直し。
+    /// The following of the continuous path sync (#1432): `follow_nav_sync`, called by the merge
+    /// point of completion (`handle_list_dir_complete`), and the re-taking of the reference point
+    /// by inter-pane commands.
     mod nav_sync_follow {
         use super::*;
         use crate::application::nav_sync::NavSyncBase;
@@ -3273,8 +3472,9 @@ mod tests {
             HWND(std::ptr::null_mut())
         }
 
-        /// 左 `left` / 右 `right` の 2 ペインで、その 2 か所を基準に同期をオンにした状態。
-        /// 列挙ジョブの受信口は**下ごしらえの後に**据える（下ごしらえの列挙を混ぜない）。
+        /// A state with two panes, left `left` / right `right`, with the sync turned on based on
+        /// those two places. The receiver of listing jobs is set up **after the preparation** (so
+        /// the preparation's listings are not mixed in).
         fn synced_state(
             left: &str,
             right: &str,
@@ -3284,8 +3484,8 @@ mod tests {
             ]));
             let mut state = create_test_state_with_fs(fs);
             push_second_pane(&mut state);
-            NavigationController::set_path(&mut state, 0, p(left)).expect("左を寄せられるべき");
-            NavigationController::set_path(&mut state, 1, p(right)).expect("右を寄せられるべき");
+            NavigationController::set_path(&mut state, 0, p(left)).expect("left should move");
+            NavigationController::set_path(&mut state, 1, p(right)).expect("right should move");
             state.ui.nav_sync = Some(NavSyncBase::new(p(left), p(right)));
             let rx = attach_listing_job_manager(&mut state);
             (state, rx)
@@ -3299,25 +3499,28 @@ mod tests {
             state.ui.pane_manager.panes[pane].active_tab().nav_sync_job
         }
 
-        /// `pane` のアクティブタブの列挙ジョブに `origin` の印が付いていること。
+        /// That the listing job of `pane`'s active tab carries the `origin` mark.
         fn assert_marked(state: &WindowState, pane: usize, origin: NavSyncJobOrigin) -> JobId {
             let tab = state.ui.pane_manager.panes[pane].active_tab();
-            let job = tab.in_flight_listing.expect("列挙ジョブが載るべき");
+            let job = tab
+                .in_flight_listing
+                .expect("a listing job should be loaded");
             assert_eq!(
                 tab.nav_sync_job,
                 Some(NavSyncJob { job, origin }),
-                "投入したジョブに起点にしない印が付くべき"
+                "the submitted job should carry the not-an-origin mark"
             );
             job
         }
 
         fn base_pair(state: &WindowState) -> (VirtualPath, VirtualPath) {
-            let base = state.ui.nav_sync.as_ref().expect("同期はオンのまま");
+            let base = state.ui.nav_sync.as_ref().expect("the sync stays on");
             (base.left.clone(), base.right.clone())
         }
 
-        /// 左が基準から入った分だけ、右も自分の基準から同じ名前で入る（相対再生）。追従させた
-        /// ジョブには印が付く——付かないと、その完了が左を追って往復する。
+        /// By as much as the left entered from its base, the right also enters from its own base
+        /// with the same name (relative replay). The followed job gets the mark — without it,
+        /// that completion would chase the left and go back and forth.
         #[test]
         fn the_other_pane_follows_the_relative_move_and_the_job_is_marked() {
             let (mut state, rx) = synced_state("C:\\a", "C:\\b");
@@ -3334,20 +3537,25 @@ mod tests {
 
             let requested = rx
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("右ペインへの列挙要求が投入されるべき");
-            assert_eq!(requested, p("C:\\b\\x"), "基準からの相対移動を写すべき");
+                .expect("a listing request to the right pane should be submitted");
+            assert_eq!(
+                requested,
+                p("C:\\b\\x"),
+                "the relative move from the base should be mirrored"
+            );
             assert_marked(&state, 1, NavSyncJobOrigin::Follow);
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .in_flight_listing
                     .is_none(),
-                "動いた側は追従で動かないべき"
+                "the side that moved should not be moved by following"
             );
         }
 
-        /// 列挙完了の合流点（`handle_list_dir_complete` の成功側）から追従が起きる。上の
-        /// テストは `follow_nav_sync` を直接呼ぶので、合流点からの配線はここで見る。
+        /// Following happens from the merge point of listing completion (the success side of
+        /// `handle_list_dir_complete`). The test above calls `follow_nav_sync` directly, so the
+        /// wiring from the merge point is checked here.
         #[test]
         fn a_successful_listing_completion_makes_the_other_pane_follow() {
             let (mut state, rx) = synced_state("C:\\a", "C:\\b");
@@ -3377,14 +3585,16 @@ mod tests {
 
             let requested = rx
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("右ペインへの列挙要求が投入されるべき");
+                .expect("a listing request to the right pane should be submitted");
             assert_eq!(requested, p("C:\\b\\x"));
             assert_marked(&state, 1, NavSyncJobOrigin::Follow);
         }
 
-        /// 入ってすぐ戻ると、反対側の追従がまだ確定していない（現在地は元のまま）ので行き先と
-        /// 同じに見える。そのとき向かっている途中の追従を取り消す——残すと後から確定して
-        /// 対応がずれ、その完了は印のせいで追従し直しもしない（PR#2619 レビュー P2）。
+        /// If we go in and come right back, the opposite side's following has not settled yet (its
+        /// current location is still the original), so it looks the same as the destination. In
+        /// that case the following that is on its way is canceled — if left, it would settle later
+        /// and the correspondence would shift, and because of the mark that completion does not
+        /// follow again either (PR#2619 review P2).
         #[test]
         fn returning_before_the_follow_lands_cancels_the_pending_follow() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3398,7 +3608,7 @@ mod tests {
             let tab = state.ui.pane_manager.panes[1].active_tab();
             assert_eq!(
                 tab.in_flight_listing, None,
-                "向かっている途中の追従を取り消すべき"
+                "the following that is on its way should be canceled"
             );
             assert_eq!(tab.nav_sync_job, None);
             assert_eq!(
@@ -3407,7 +3617,8 @@ mod tests {
             );
         }
 
-        /// 取り消すのは追従の印が付いた列挙だけ。反対側で利用者が起こした移動は止めない。
+        /// Only a listing that carries the follow mark is canceled. A move the user made on the
+        /// opposite side is not stopped.
         #[test]
         fn an_already_there_follow_leaves_the_users_own_listing_alone() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3422,12 +3633,13 @@ mod tests {
                     .active_tab()
                     .in_flight_listing,
                 Some(job(55)),
-                "印の無い列挙を取り消してはならない"
+                "a listing without the mark must not be canceled"
             );
         }
 
-        /// 追従させた側の完了は起点にしない（印は消費される）。起点にすると、素早く移動を
-        /// 重ねたときに遅れて届いた完了が元のペインを引き戻す。
+        /// The completion of the followed side is not made an origin (the mark is consumed).
+        /// Making it an origin would let a late-arriving completion pull the original pane back
+        /// when moves are stacked quickly.
         #[test]
         fn the_completion_of_a_follow_job_does_not_bounce_back() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3444,13 +3656,18 @@ mod tests {
                     .active_tab()
                     .in_flight_listing
                     .is_none(),
-                "追従ジョブの完了で左を動かしてはならない"
+                "the completion of a follow job must not move the left"
             );
-            assert_eq!(mark_of(&state, 1), None, "印は完了で消費されるべき");
+            assert_eq!(
+                mark_of(&state, 1),
+                None,
+                "the mark should be consumed by the completion"
+            );
         }
 
-        /// 追従が「反対側に対応するフォルダーが無い」で失敗しても同期は保ち、印は消費される
-        /// （`handle_list_dir_complete` の失敗側。知らせはエラーでなくトースト）。
+        /// Even if following fails with "there is no corresponding folder on the opposite side",
+        /// the sync is kept and the mark is consumed (the failure side of
+        /// `handle_list_dir_complete`; the notice is a toast, not an error).
         #[test]
         fn a_follow_that_finds_no_folder_keeps_sync_on() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3475,20 +3692,25 @@ mod tests {
                 },
             );
 
-            assert_eq!(mark_of(&state, 1), None, "印は失敗でも消費されるべき");
+            assert_eq!(
+                mark_of(&state, 1),
+                None,
+                "the mark should be consumed even on failure"
+            );
             assert_eq!(
                 base_pair(&state),
                 (p("C:\\a"), p("C:\\b")),
-                "追従できなくても同期と基準点は保つべき"
+                "the sync and the reference point should be kept even if following is impossible"
             );
             assert_eq!(
                 state.ui.pane_manager.panes[1].get_current_path(),
                 &p("C:\\b"),
-                "反対側は元の場所に残るべき"
+                "the opposite side should stay at its original place"
             );
         }
 
-        /// タブ切替・再列挙（Replace）と新規タブの初回列挙（Settle）は起点にしない。
+        /// Tab switching / re-listing (Replace) and the first listing of a new tab (Settle) are
+        /// not made origins.
         #[test]
         fn replace_and_settle_do_not_follow() {
             for kind in [NavKind::Replace, NavKind::Settle] {
@@ -3502,12 +3724,12 @@ mod tests {
                         .active_tab()
                         .in_flight_listing
                         .is_none(),
-                    "{kind:?} で右を動かしてはならない"
+                    "{kind:?} must not move the right"
                 );
             }
         }
 
-        /// オフなら追従しない。
+        /// It does not follow while off.
         #[test]
         fn nothing_follows_while_off() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3524,8 +3746,9 @@ mod tests {
             );
         }
 
-        /// 反対側がロック中（#1395）なら動かさず、迂回の新規タブも開かない——開くと移動の
-        /// たびに反対ペインのタブが増える。知らせは 1 回だけ。
+        /// If the opposite side is locked (#1395), it is not moved and no diverted new tab is
+        /// opened either — opening one would add a tab to the opposite pane on every move. The
+        /// notice is shown only once.
         #[test]
         fn a_locked_other_tab_is_left_alone_without_opening_a_tab() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3535,17 +3758,18 @@ mod tests {
             NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(1), NavKind::Push);
 
             let pane = &state.ui.pane_manager.panes[1];
-            assert_eq!(pane.tabs.len(), 1, "迂回のタブを開いてはならない");
+            assert_eq!(pane.tabs.len(), 1, "a diverted tab must not be opened");
             assert!(pane.active_tab().in_flight_listing.is_none());
             assert_eq!(pane.get_current_path(), &p("C:\\b"));
             assert!(
                 state.ui.nav_sync.as_ref().unwrap().blocked_notified,
-                "知らせた印が立つべき（次の移動で重ねて知らせない）"
+                "the notified flag should be set (so the next move does not notify again)"
             );
         }
 
-        /// 対応する場所を決められないときは動かさず、知らせるのは追従できる場所へ戻るまで
-        /// 1 回だけ（ここでは右の基準 `C:\` から上がれない）。
+        /// When the corresponding place cannot be decided, it is not moved, and the notice is
+        /// shown only once until we return to a place where following is possible (here, we
+        /// cannot go up from the right base `C:\`).
         #[test]
         fn an_unreachable_target_is_reported_once_until_it_recovers() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\");
@@ -3563,20 +3787,22 @@ mod tests {
                 .ui
                 .nav_sync
                 .as_ref()
-                .expect("追従できなくても同期は保つべき");
+                .expect("the sync should be kept even if following is impossible");
             assert!(
                 base.blocked_notified,
-                "知らせた印が立つべき（次の移動で重ねて知らせない）"
+                "the notified flag should be set (so the next move does not notify again)"
             );
 
-            // 対応のある場所へ戻れば印は落ちる（次に崩れたときまた知らせる）。
+            // Returning to a place with a correspondence clears the flag (it notifies again the
+            // next time it breaks).
             NavigationController::set_path(&mut state, 0, p("C:\\a\\x")).unwrap();
             NavigationController::follow_nav_sync(&mut state, hwnd(), 0, 0, job(2), NavKind::Push);
             assert!(!state.ui.nav_sync.as_ref().unwrap().blocked_notified);
         }
 
-        /// `O`（逆ペインをこのペインに合わせる）は、命じた時点では基準を変えず、印を付ける。
-        /// 完了したら両ペインの実際の場所（ここでは同じ場所＝絶対同期）が新しい基準になる。
+        /// `O` (align the opposite pane to this pane) does not change the base at the time it is
+        /// commanded, and sets the mark. When it completes, the actual locations of both panes
+        /// (here the same place = absolute sync) become the new base.
         #[test]
         fn sync_pane_path_rebases_to_the_same_location_on_completion() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3586,11 +3812,11 @@ mod tests {
             assert_eq!(
                 base_pair(&state),
                 (p("C:\\a"), p("C:\\b")),
-                "命じた時点では取り直さない（失敗すれば辿り着かない）"
+                "not re-taken at the time it is commanded (on failure it would never be reached)"
             );
             let sent = assert_marked(&state, 1, NavSyncJobOrigin::PaneCommand);
 
-            // 完了した（右が C:\a へ着いた）。
+            // Completed (the right arrived at C:\a).
             NavigationController::set_path(&mut state, 1, p("C:\\a")).unwrap();
             state.ui.pane_manager.panes[1]
                 .active_tab_mut()
@@ -3605,11 +3831,12 @@ mod tests {
                     .active_tab()
                     .in_flight_listing
                     .is_none(),
-                "ペイン間コマンドの完了を追従の起点にしてはならない"
+                "the completion of an inter-pane command must not be made an origin of following"
             );
         }
 
-        /// 既に同じ場所なら動かないので、その場で基準を取り直す（相対から絶対へ戻す操作）。
+        /// If it is already the same place, nothing moves, so the base is re-taken on the spot
+        /// (the operation of going back from relative to absolute).
         #[test]
         fn sync_pane_path_at_the_same_location_rebases_immediately() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3620,15 +3847,16 @@ mod tests {
             assert_eq!(base_pair(&state), (p("C:\\a"), p("C:\\a")));
         }
 
-        /// ペイン間コマンドの遷移が失敗したら、辿り着かなかった場所を基準にせず、両ペインの
-        /// 実際の場所で取り直す。
+        /// If the navigation of an inter-pane command fails, the place that was never reached is
+        /// not made the base, and the base is re-taken from the actual locations of both panes.
         #[test]
         fn a_failed_pane_command_rebases_to_where_the_panes_actually_are() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
 
             NavigationController::open_path_in_other_pane(&mut state, hwnd(), p("C:\\nowhere"));
             let sent = assert_marked(&state, 1, NavSyncJobOrigin::PaneCommand);
-            // 下ごしらえの後で基準を動かしておき、取り直しが起きたことを区別できるようにする。
+            // Move the base after the preparation, so that it can be distinguished that a re-take
+            // happened.
             state.ui.nav_sync = Some(NavSyncBase::new(p("C:\\b"), p("C:\\b\\x")));
 
             DirectoryListingController::handle_list_dir_complete(
@@ -3645,12 +3873,13 @@ mod tests {
             assert_eq!(
                 base_pair(&state),
                 (p("C:\\a"), p("C:\\b")),
-                "失敗したら両ペインの実際の場所を基準にすべき"
+                "on failure the actual locations of both panes should be the base"
             );
             assert_eq!(mark_of(&state, 1), None);
         }
 
-        /// 交換は両方の遷移に印を付け、それぞれの完了で実際の場所を基準にする。
+        /// A swap sets the mark on both navigations and makes the actual locations the base on
+        /// each completion.
         #[test]
         fn swap_marks_both_jobs_and_rebases_to_the_swapped_pair() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3681,8 +3910,9 @@ mod tests {
             assert_eq!(base_pair(&state), (p("C:\\b"), p("C:\\a")));
         }
 
-        /// トグル: 2 ペインならその時点の両ペインを基準に控える。単一ペインではオンにしないが、
-        /// オフにはできる（畳む経路が切り忘れても利用者が自分で切れる）。
+        /// Toggle: with two panes, both panes at that moment are recorded as the base. With a
+        /// single pane it is not turned on, but it can be turned off (even if a route that
+        /// collapses to a single pane forgot to turn it off, the user can turn it off themselves).
         #[test]
         fn toggling_captures_the_base_and_can_always_turn_off() {
             let (mut state, _rx) = synced_state("C:\\a", "C:\\b");
@@ -3695,25 +3925,29 @@ mod tests {
             NavigationController::toggle_nav_sync(&mut state, hwnd());
             assert!(
                 state.ui.nav_sync.is_none(),
-                "単一ペインでもオフにはできるべき"
+                "it should be possible to turn it off even with a single pane"
             );
 
             NavigationController::toggle_nav_sync(&mut state, hwnd());
-            assert!(state.ui.nav_sync.is_none(), "単一ペインではオンにしない");
+            assert!(
+                state.ui.nav_sync.is_none(),
+                "it is not turned on with a single pane"
+            );
         }
     }
 
-    /// 「もう一方のペインで開く」（#1714。#1496 と共有する合流点）。
+    /// "Open in the other pane" (#1714; the merge point shared with #1496).
     mod open_path_in_other_pane {
         use super::*;
         use crate::presentation::windows::window_state::pane_test_support::{
             attach_listing_job_manager, push_second_pane,
         };
 
-        /// アクティブペイン `C:\test` / 逆ペイン `C:\` の 2 ペイン状態を作る。
+        /// Builds a two-pane state with the active pane `C:\test` / the opposite pane `C:\`.
         ///
-        /// 列挙ジョブの受信口を返す。**ペインを整えたあとに**据えるのは、下ごしらえの
-        /// `set_path` が投げた列挙が検証対象に混ざらないようにするため。
+        /// Returns the receiver of listing jobs. It is set up **after arranging the panes** so
+        /// that the listing thrown by the preparatory `set_path` is not mixed into what is being
+        /// verified.
         fn dual_pane_state() -> (WindowState, std::sync::mpsc::Receiver<VirtualPath>) {
             let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test", "C:\\target"]));
             let mut state = create_test_state_with_fs(fs);
@@ -3723,13 +3957,14 @@ mod tests {
                 0,
                 VirtualPath::from_physical(PathBuf::from("C:\\test")),
             )
-            .expect("アクティブペインを別パスへ寄せられるべき");
+            .expect("should be able to move the active pane to another path");
             let rx = attach_listing_job_manager(&mut state);
             (state, rx)
         }
 
-        /// 渡したパスへ**逆ペインだけ**が動く。アクティブペインは動かない（#869 / #1393 と
-        /// 同じ規約）。ここが逆になると、パンくずを右クリックした側の表示が飛ぶ。
+        /// **Only the opposite pane** moves to the given path. The active pane does not move (the
+        /// same convention as #869 / #1393). If this were reversed, the display of the side whose
+        /// breadcrumb was right-clicked would jump.
         #[test]
         fn the_other_pane_navigates_to_the_given_path() {
             let (mut state, rx) = dual_pane_state();
@@ -3743,40 +3978,45 @@ mod tests {
 
             let requested = rx
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("逆ペインへの列挙要求が投入されるべき");
-            assert_eq!(requested, target, "渡したパスへ遷移すべき");
+                .expect("a listing request to the opposite pane should be submitted");
+            assert_eq!(requested, target, "it should navigate to the given path");
             assert!(
                 state.ui.pane_manager.panes[1]
                     .active_tab()
                     .in_flight_listing
                     .is_some(),
-                "逆ペインのアクティブタブに列挙ジョブが載るべき"
+                "a listing job should be loaded on the opposite pane's active tab"
             );
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .in_flight_listing
                     .is_none(),
-                "アクティブペインは動かないべき"
+                "the active pane should not move"
             );
             assert_eq!(
                 state.ui.pane_manager.active_pane_index(),
                 0,
-                "アクティブペインは切り替わらないべき"
+                "the active pane should not switch"
             );
         }
 
-        /// **単一ペイン表示ならペインを作ってから開く**（#1496）。#1714 の初版はここで警告
-        /// トーストを出して止めていたが、右クリックから辿り着いた利用者は「先に `2` を押す」
-        /// 以外に進めず行き止まりになる。足りないのは器だけで、対象は呼び出し側が渡している。
+        /// **In single-pane display, it creates a pane and then opens** (#1496). The first
+        /// version of #1714 stopped here with a warning toast, but a user who arrived from a
+        /// right-click could not proceed other than by "pressing `2` first", which is a dead end.
+        /// Only the container is missing, and the caller passes the target.
         ///
-        /// **アクティブペインは動かない**——ここが崩れると、「もう一方」のつもりで押した項目が
-        /// 手元の表示を飛ばす。
+        /// **The active pane does not move** — if this breaks, an item pressed meaning "the other
+        /// one" would make the display at hand jump.
         #[test]
         fn a_single_pane_gets_a_second_pane_and_opens_there() {
             let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\target"]));
             let mut state = create_test_state_with_fs(fs);
-            assert_eq!(state.ui.pane_manager.panes.len(), 1, "前提は単一ペイン");
+            assert_eq!(
+                state.ui.pane_manager.panes.len(),
+                1,
+                "precondition is a single pane"
+            );
             let rx = attach_listing_job_manager(&mut state);
             let target = VirtualPath::from_physical(PathBuf::from("C:\\target"));
 
@@ -3789,31 +4029,33 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes.len(),
                 2,
-                "開き先が無ければ作るべき"
+                "it should be created if there is nowhere to open it"
             );
             assert_eq!(
                 state.ui.pane_manager.active_pane_index(),
                 0,
-                "アクティブペインは切り替わらないべき"
+                "the active pane should not switch"
             );
             assert!(
                 state.ui.pane_manager.panes[1]
                     .active_tab()
                     .in_flight_listing
                     .is_some(),
-                "作ったペインが列挙を始めるべき"
+                "the created pane should start listing"
             );
-            // **アクティブペインの場所は変わらない。** 見るのは `in_flight_listing` ではなく
-            // パス——2 ペイン化そのもの（`set_dual_mode`）が全ペインを再列挙する（`1` / `2` を
-            // 押したときと同じ）ので、ジョブの有無では「場所が飛んだ」と区別できない。
+            // **The place of the active pane does not change.** What is checked is the path, not
+            // `in_flight_listing` — switching to two panes itself (`set_dual_mode`) re-lists all
+            // panes (the same as pressing `1` / `2`), so the presence of a job cannot distinguish
+            // "the place jumped".
             assert_eq!(
                 state.ui.pane_manager.panes[0].get_current_path(),
                 &VirtualPath::from_physical(PathBuf::from("C:\\")),
-                "アクティブペインの場所は動かないべき"
+                "the place of the active pane should not move"
             );
 
-            // 器を作る側（`set_dual_mode`）も初回列挙を投げるので、受信口には 2 本以上
-            // 流れる。順序は完了通知の非同期性に依るため、**渡したパスが含まれること**で見る。
+            // The side that creates the container (`set_dual_mode`) also throws a first listing,
+            // so two or more flow into the receiver. The order depends on the asynchrony of
+            // completion notifications, so check by **the given path being included**.
             let mut requested = Vec::new();
             while let Ok(path) = rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT) {
                 let done = path == target;
@@ -3824,11 +4066,12 @@ mod tests {
             }
             assert!(
                 requested.contains(&target),
-                "作ったペインが渡したパスを開くべき（要求されたのは {requested:?}）"
+                "the created pane should open the given path (what was requested is {requested:?})"
             );
         }
 
-        /// 逆ペインが既にその場所を開いていれば何もしない（履歴だけ伸ばさない）。
+        /// If the opposite pane already has that place open, nothing is done (the history is not
+        /// extended on its own).
         #[test]
         fn nothing_happens_when_the_other_pane_is_already_there() {
             let (mut state, rx) = dual_pane_state();
@@ -3845,13 +4088,17 @@ mod tests {
                     .active_tab()
                     .in_flight_listing
                     .is_none(),
-                "同じ場所への再遷移は投入しないべき"
+                "a re-navigation to the same place should not be submitted"
             );
-            assert!(rx.try_recv().is_err(), "列挙要求が出ないべき");
+            assert!(
+                rx.try_recv().is_err(),
+                "no listing request should be issued"
+            );
         }
 
-        /// 「もう一方」はアクティブペインの反対側。アクティブが右（index 1）のときは左
-        /// （index 0）へ開く。index を決め打ちにすると、右ペインから押したときに自分自身が動く。
+        /// "The other one" is the opposite side of the active pane. When the active one is the
+        /// right (index 1), it opens on the left (index 0). Hard-coding the index would make the
+        /// pane itself move when pressed from the right pane.
         #[test]
         fn the_other_pane_is_relative_to_the_active_pane() {
             let (mut state, rx) = dual_pane_state();
@@ -3866,26 +4113,26 @@ mod tests {
 
             let requested = rx
                 .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-                .expect("左ペインへの列挙要求が投入されるべき");
+                .expect("a listing request to the left pane should be submitted");
             assert_eq!(requested, target);
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .in_flight_listing
                     .is_some(),
-                "アクティブが右なら左ペインが動くべき"
+                "if the active one is the right, the left pane should move"
             );
             assert!(
                 state.ui.pane_manager.panes[1]
                     .active_tab()
                     .in_flight_listing
                     .is_none(),
-                "アクティブペイン自身は動かないべき"
+                "the active pane itself should not move"
             );
         }
     }
 
-    /// ロック中タブの遷移の迂回（#1395 M3）。
+    /// Diversion of a locked tab's navigation (#1395 M3).
     mod locked_tab_diversion {
         use super::*;
         use crate::presentation::windows::window_state::pane_test_support::{
@@ -3896,8 +4143,9 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from("D:\\target"))
         }
 
-        /// `divert_plan` の全分岐（#1395）。Forward / Jump の履歴位置、境界外と
-        /// Replace / Settle の素通しを表で見る。Push と Back は下の結合テストでも通る。
+        /// Every branch of `divert_plan` (#1395). The history position of Forward / Jump, and the
+        /// out-of-bounds case and the pass-through of Replace / Settle, are checked in a table.
+        /// Push and Back are also covered by the integration tests below.
         #[test]
         fn divert_plan_covers_every_nav_kind() {
             use crate::application::navigator::NavigationRequest;
@@ -3911,7 +4159,9 @@ mod tests {
                 target_name: None,
                 visibility: Default::default(),
             };
-            // (種別, 行き先, 現在位置, 期待: None=素通し / Some(None)=履歴なし迂回 / Some(Some(i))=履歴位置 i で迂回)
+            // (kind, destination, current position, expected: None = pass-through /
+            // Some(None) = diversion without history / Some(Some(i)) = diversion at history
+            // position i)
             let cases: [(NavKind, &str, usize, Option<Option<usize>>); 8] = [
                 (NavKind::Push, "C:\\x", 1, Some(None)),
                 (NavKind::Back, "C:\\a", 1, Some(Some(0))),
@@ -3932,13 +4182,13 @@ mod tests {
                 ) {
                     PreparedDispatch::Normal(_) => None,
                     PreparedDispatch::Diverted { path: to, seed, .. } => {
-                        assert_eq!(to, p(path), "{label}: 行き先");
+                        assert_eq!(to, p(path), "{label}: destination");
                         Some(seed.map(|s| {
                             assert!(
                                 matches!(s.origin, SeedOrigin::Divert { source_index: 7 }),
-                                "{label}: 元タブの隣へ挿す"
+                                "{label}: insert next to the source tab"
                             );
-                            assert_eq!(s.history, history, "{label}: 履歴をそのまま持ち越す");
+                            assert_eq!(s.history, history, "{label}: carry the history over as is");
                             s.history_index
                         }))
                     }
@@ -3947,8 +4197,9 @@ mod tests {
             }
         }
 
-        /// 迂回する行き先は**ロック中のタブを基準に**組む。ルート相対の入力（`\Windows`）は
-        /// そのタブのドライブで補われ、新規タブへ生の入力が渡らない。
+        /// The diverted destination is built **relative to the locked tab**. A root-relative input
+        /// (`\Windows`) is completed with that tab's drive, and the raw input is not passed to the
+        /// new tab.
         #[test]
         fn diverted_root_relative_input_resolves_against_the_locked_tab() {
             let mut state = create_test_state();
@@ -3976,11 +4227,12 @@ mod tests {
                     .navigator
                     .get_current_path(),
                 &VirtualPath::from_physical(PathBuf::from("D:\\Windows")),
-                "ルート相対はロック中タブのドライブで補う"
+                "root-relative is completed with the locked tab's drive"
             );
         }
 
-        /// ロック中タブへの Push（フォルダーを開く等）は、そのタブを動かさず新規タブへ開く。
+        /// A Push to a locked tab (opening a folder, etc.) does not move that tab and opens in a
+        /// new tab.
         #[test]
         fn push_on_locked_tab_diverts_to_new_tab() {
             let mut state = create_test_state();
@@ -4003,12 +4255,12 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes[0].tabs.len(),
                 2,
-                "移動先は新規タブとして増えるべき"
+                "the destination should be added as a new tab"
             );
             assert_eq!(
                 state.ui.pane_manager.panes[0].active_tab_index(),
                 1,
-                "増えた新規タブがアクティブになるべき"
+                "the added new tab should become active"
             );
             assert_eq!(
                 state.ui.pane_manager.panes[0]
@@ -4016,30 +4268,33 @@ mod tests {
                     .navigator
                     .get_current_path(),
                 &target(),
-                "新規タブは行き先を指すべき"
+                "the new tab should point at the destination"
             );
             assert!(
                 !state.ui.pane_manager.panes[0].active_tab().attrs.locked,
-                "新規タブはロックされないべき"
+                "the new tab should not be locked"
             );
 
             let locked_tab = &state.ui.pane_manager.panes[0].tabs[0];
-            assert!(locked_tab.attrs.locked, "元のロック中タブはロックのまま");
+            assert!(
+                locked_tab.attrs.locked,
+                "the original locked tab stays locked"
+            );
             assert_eq!(
                 locked_tab.navigator.get_current_path(),
                 &locked_path,
-                "ロック中タブの現在地は動かさない"
+                "the locked tab's current location does not move"
             );
             let (locked_history_after, locked_index_after) = locked_tab.navigator.get_history();
             assert_eq!(locked_history_after, locked_history_before.as_slice());
             assert_eq!(
                 locked_index_after, locked_index_before,
-                "ロック中タブの履歴も動かさない"
+                "the locked tab's history does not move either"
             );
         }
 
-        /// ロック中タブでの「戻る」は、履歴ごと新規タブへ持ち越して開き、元のタブの履歴位置は
-        /// 動かさない。
+        /// "Back" on a locked tab carries the history over to a new tab and opens there, and does
+        /// not move the original tab's history position.
         #[test]
         fn back_on_locked_tab_diverts_with_history() {
             let mut state = create_test_state();
@@ -4056,23 +4311,27 @@ mod tests {
                 let (h, i) = nav.get_history();
                 (h.to_vec(), i)
             };
-            assert!(index_before >= 1, "戻れる履歴が要る");
+            assert!(index_before >= 1, "a history that can go back is needed");
 
             NavigationController::navigate_go_back(&mut state, HWND(std::ptr::null_mut()), 0);
 
             assert_eq!(
                 state.ui.pane_manager.panes[0].tabs.len(),
                 2,
-                "戻る先は新規タブとして増えるべき"
+                "the back destination should be added as a new tab"
             );
             let new_tab = &state.ui.pane_manager.panes[0].tabs[1];
             let (new_history, new_index) = new_tab.navigator.get_history();
             assert_eq!(
                 new_history,
                 history_before.as_slice(),
-                "新規タブは元の履歴をそのまま持つ"
+                "the new tab holds the original history as is"
             );
-            assert_eq!(new_index, index_before - 1, "新規タブの現在位置は戻り先");
+            assert_eq!(
+                new_index,
+                index_before - 1,
+                "the new tab's current position is the back destination"
+            );
             assert_eq!(
                 new_tab.navigator.get_current_path(),
                 &history_before[index_before - 1]
@@ -4083,14 +4342,15 @@ mod tests {
             assert_eq!(locked_history_after, history_before.as_slice());
             assert_eq!(
                 locked_index_after, index_before,
-                "ロック中タブの history index は不変"
+                "the locked tab's history index is unchanged"
             );
         }
 
-        /// 逃がした「戻る」（`divert_plan` が積む `SelectionRestore::default()`）でも、行き先の
-        /// フォルダーに記憶したカーソル位置（#1405）があれば代わりに使う。セルフレビューで
-        /// 見つかった穴——記憶が無い空のヒントが常に `Some` で積まれるため、無条件に記憶へ
-        /// 差し替えないと記憶は絶対に効かない。
+        /// Even for a diverted "Back" (the `SelectionRestore::default()` that `divert_plan`
+        /// pushes), if there is a cursor position (#1405) remembered for the destination folder,
+        /// it is used instead. A hole found in self-review — an empty hint with no memory is
+        /// always pushed as `Some`, so unless it is swapped for the memory unconditionally, the
+        /// memory would never take effect.
         #[test]
         fn back_on_locked_tab_uses_remembered_cursor_when_no_selection_to_carry() {
             let mut state = create_test_state();
@@ -4119,17 +4379,18 @@ mod tests {
             let restore = new_tab
                 .pending_selection
                 .as_ref()
-                .expect("投入できたジョブに紐づく復帰ヒントがあるべき")
+                .expect("there should be a restore hint tied to the job that was submitted")
                 .restore
                 .clone();
             assert_eq!(
                 restore.name.as_deref(),
                 Some("remembered.txt"),
-                "複製元/迂回元に採れる選択が無いので記憶したカーソル位置を使うべき"
+                "no selection could be taken from the duplication / diversion source, so the remembered cursor position should be used"
             );
         }
 
-        /// 同一パスの再列挙（refresh）はロックを見ずに従来どおりそのタブで行う——迂回しない。
+        /// A same-path re-listing (refresh) is done in that tab as before without looking at the
+        /// lock — it is not diverted.
         #[test]
         fn refresh_on_locked_tab_is_not_diverted() {
             let mut state = create_test_state();
@@ -4140,12 +4401,12 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes[0].tabs.len(),
                 1,
-                "refresh はタブを増やさない"
+                "refresh does not add a tab"
             );
         }
 
-        /// システム由来の退避専用 `navigate_to_path_as_fallback` は、ロック中タブでもそのタブ
-        /// 自身へ要求を投入する（迂回しない）。
+        /// `navigate_to_path_as_fallback`, dedicated to system-originated set-asides, submits the
+        /// request to that tab itself even for a locked tab (it is not diverted).
         #[test]
         fn fallback_navigation_bypasses_lock() {
             let mut state = create_test_state();
@@ -4163,18 +4424,19 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes[0].tabs.len(),
                 1,
-                "システム由来の退避は新規タブを作らない"
+                "a system-originated set-aside does not create a new tab"
             );
             assert!(
                 state.ui.pane_manager.panes[0]
                     .active_tab()
                     .in_flight_listing
                     .is_some(),
-                "そのタブ自身へ列挙を投入するべき"
+                "the listing should be submitted to that tab itself"
             );
         }
 
-        /// 非アクティブペインのロック中タブへの遷移を迂回しても、アクティブペインは動かさない。
+        /// Even when a navigation to a locked tab of an inactive pane is diverted, the active pane
+        /// is not moved.
         #[test]
         fn divert_into_inactive_pane_keeps_active_pane() {
             let mut state = create_test_state();
@@ -4193,17 +4455,17 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes[1].tabs.len(),
                 2,
-                "対象ペインにタブが増える"
+                "a tab is added to the target pane"
             );
             assert_eq!(
                 state.ui.pane_manager.active_pane_index(),
                 0,
-                "アクティブペインは動かさない"
+                "the active pane is not moved"
             );
         }
 
-        /// ロック中タブでも、行き先が今いる場所そのものなら新規タブを作らない（同じ場所のタブが
-        /// 増えるだけになるため）。
+        /// Even for a locked tab, if the destination is the place we are already in, no new tab
+        /// is created (it would only add a tab of the same place).
         #[test]
         fn navigating_to_current_path_on_locked_tab_is_not_diverted() {
             let mut state = create_test_state();
@@ -4221,11 +4483,11 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes[0].tabs.len(),
                 1,
-                "現在地への移動では新規タブを作らない"
+                "a move to the current location does not create a new tab"
             );
         }
 
-        /// 対照: ロック無しのタブは通常どおりその場で移動する（迂回しない）。
+        /// Contrast: an unlocked tab moves in place as usual (it is not diverted).
         #[test]
         fn unlocked_tab_navigates_in_place() {
             let mut state = create_test_state();
@@ -4241,7 +4503,7 @@ mod tests {
             assert_eq!(
                 state.ui.pane_manager.panes[0].tabs.len(),
                 1,
-                "ロック無しでは新規タブを作らない"
+                "without a lock, no new tab is created"
             );
         }
     }

@@ -1,30 +1,38 @@
-//! Omnibar（統合入力欄）のモード調停層（#644）。
+//! The mode mediation layer of the Omnibar (the unified input field; #644).
 //!
-//! アドレスバー行の単一 COMBOBOX（[`AddressBar`](crate::presentation::components::address_bar::AddressBar)）を
-//! [`OmnibarMode`] に応じて切り替える。従来はフィルター用に別コントロール（`filter_input` EDIT）を
-//! 重ねていたが、コントロール実体を COMBOBOX 一本へ統一し（#644）、入力の意味・確定挙動・
-//! 背景更新可否をモードで切り替える。モード状態は
+//! Switches the single COMBOBOX of the address bar row
+//! ([`AddressBar`](crate::presentation::components::address_bar::AddressBar)) according to
+//! [`OmnibarMode`]. Previously a separate control for filtering (the `filter_input` EDIT) was laid
+//! over it; the control itself is now unified into the one COMBOBOX (#644), and the meaning of the
+//! input, the commit behavior and whether a background update is allowed are switched by mode. The
+//! mode state is held explicitly in
 //! [`UIComponents::omnibar_mode`](crate::presentation::windows::window_state::ui_components::UIComponents)
-//! に明示保持する（可視状態からの暗黙導出は廃止）。
+//! (the implicit derivation from the visible state was removed).
 //!
-//! 既定の姿は COMBOBOX ではなくパンくず（#676）で、帯には
-//! [`BreadcrumbBar`](crate::presentation::components::breadcrumb_bar::BreadcrumbBar) と COMBOBOX が
-//! 重なっている。どちらを可視にするかは [`OmnibarMode::uses_edit_control`] が単独で決め、
-//! 実際の切り替えは [`apply_mode_visibility`](OmnibarController::apply_mode_visibility) が行う。
+//! The default appearance is the breadcrumb, not the COMBOBOX (#676); the
+//! [`BreadcrumbBar`](crate::presentation::components::breadcrumb_bar::BreadcrumbBar) and the
+//! COMBOBOX overlap in the band. [`OmnibarMode::uses_edit_control`] alone decides which of the two
+//! is visible, and [`apply_mode_visibility`](OmnibarController::apply_mode_visibility) does the
+//! actual switching.
 //!
-//! - パンくず空白部クリック / `4` キーで [`activate_edit`](OmnibarController::activate_edit)（編集モードへ）。
-//! - `/`（リストにフォーカス時）で [`activate`](OmnibarController::activate)（フィルターモードへ）。
-//!   ツリーにフォーカスがあるときは [`activate_tree_filter`](OmnibarController::activate_tree_filter)
-//!   （ツリー絞り込みモードへ。#1447）。
-//! - 入力変更（`CBN_EDITCHANGE`）で [`on_query_changed`](OmnibarController::on_query_changed)
-//!   （ツリー絞り込み中は [`on_tree_query_changed`](OmnibarController::on_tree_query_changed)）。
-//! - `Escape` で各 `deactivate*`（パンくずモードへ戻る）。
+//! - Clicking the blank part of the breadcrumb / the `4` key calls
+//!   [`activate_edit`](OmnibarController::activate_edit) (to edit mode).
+//! - `/` (with the list focused) calls [`activate`](OmnibarController::activate) (to filter mode).
+//!   When the tree has the focus it calls
+//!   [`activate_tree_filter`](OmnibarController::activate_tree_filter) (to tree filter mode;
+//!   #1447).
+//! - An input change (`CBN_EDITCHANGE`) calls
+//!   [`on_query_changed`](OmnibarController::on_query_changed) (while a tree filter is active,
+//!   [`on_tree_query_changed`](OmnibarController::on_tree_query_changed)).
+//! - `Escape` calls the various `deactivate*` (back to breadcrumb mode).
 //!
-//! フィルター/コマンド/検索モード中は現在パスの背景 refresh を抑止し、照合語が上書きされない
-//! ようにする（[`refresh_address_drive_bar`](super::StatusUiController::refresh_address_drive_bar) の
-//! [`OmnibarMode::allows_path_refresh`] ガード。[#531] と同型の再発防止）。
+//! During filter / command / search mode the background refresh of the current path is suppressed,
+//! so that the matching word is not overwritten (the
+//! [`OmnibarMode::allows_path_refresh`] guard of
+//! [`refresh_address_drive_bar`](super::StatusUiController::refresh_address_drive_bar); a
+//! recurrence prevention of the same kind as [#531]).
 //!
-//! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
+//! [#531]: the problem that an automatic refresh overwrote the text being typed in the address bar.
 
 use super::popup_host::{self, PopupRequest};
 use super::ui_components::{BreadcrumbFlyoutPending, OmnibarOrigin};
@@ -49,31 +57,34 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub struct OmnibarController;
 
-/// 一時モードが**何に結びついているか**（[`OmnibarController::mode_binding`]）。
+/// **What a transient mode is bound to** ([`OmnibarController::mode_binding`]).
 ///
-/// ペイン切替（`dismiss_pane_unbound_modes`）・起点の再構築（`on_model_rebuilt`）・起点の消失
-/// （`dismiss_if_origin_gone`）の 3 つの門番が、この分類 1 本から「畳むか」を決める。
+/// The three gatekeepers — pane switching (`dismiss_pane_unbound_modes`), origin rebuilding
+/// (`on_model_rebuilt`) and origin disappearance (`dismiss_if_origin_gone`) — decide "whether to
+/// dismiss" from this one classification.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ModeBinding {
-    /// 何にも結びつかない（Breadcrumb / Edit）。そもそも畳む対象でない（`is_transient`）。
+    /// Bound to nothing (Breadcrumb / Edit). It is not something to dismiss in the first place
+    /// (`is_transient`).
     Unbound,
-    /// アクティブペインに結びつく候補ドロップダウン（Command / Tabs / Go）。ペインが移れば畳み、
-    /// 起点の再列挙では畳まない。
+    /// A candidate dropdown bound to the active pane (Command / Tabs / Go). It is dismissed when
+    /// the pane moves, and not dismissed by a re-listing of the origin.
     Pane,
-    /// 起点の一覧（[`OmnibarOrigin`]）に結びつく（Filter / Search / Mark）。ペインが移っても
-    /// 畳まず、起点が消えた・別の場所へ移ったら畳む。
+    /// Bound to the origin's list ([`OmnibarOrigin`]) (Filter / Search / Mark). It is not dismissed
+    /// when the pane moves, and is dismissed when the origin disappears or moves to another place.
     Origin,
-    /// ツリー（窓に 1 本の共有ビュー）に結びつく（TreeFilter, #1447）。ペインが移っても、
-    /// 一覧の再構築・起点の消失があっても畳まない（作用先の一覧を持たない）。
+    /// Bound to the tree (the one shared view in the window) (TreeFilter, #1447). It is not
+    /// dismissed by a pane move, a rebuild of the list or the disappearance of the origin (it has
+    /// no list to act on).
     Tree,
 }
 
 impl OmnibarController {
-    /// 現在モードに合わせてパンくずと COMBOBOX の可視を入れ替える（#676）。
+    /// Swaps the visibility of the breadcrumb and the COMBOBOX to match the current mode (#676).
     ///
-    /// モードを書き換える処理は必ずこれを通す。可視の判断を
-    /// [`OmnibarMode::uses_edit_control`] 一箇所へ寄せ、モードごとに ShowWindow を
-    /// 書き分けないための入口。
+    /// Every piece of code that rewrites the mode must go through this. It is the entry point that
+    /// gathers the visibility decision in the one place [`OmnibarMode::uses_edit_control`], so that
+    /// ShowWindow is not written out separately for each mode.
     pub fn apply_mode_visibility(state: &WindowState) {
         let editing = state.ui.ui_components.omnibar_mode.uses_edit_control();
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_ref() {
@@ -84,37 +95,42 @@ impl OmnibarController {
         }
     }
 
-    /// モードを変更する唯一の入口（#676）。
+    /// The only entry point that changes the mode (#676).
     ///
-    /// 代入と可視の更新を必ず対にする。`omnibar_mode` を直接代入すると、入力モードなのに
-    /// COMBOBOX が隠れたまま（＝フォーカスも入力も届かない）といった不整合が起きるため、
-    /// 全モード遷移はここを通す。
+    /// The assignment and the visibility update are always paired. Assigning `omnibar_mode`
+    /// directly would cause inconsistencies such as the COMBOBOX staying hidden in an input mode
+    /// (i.e. neither focus nor input reaches it), so every mode transition goes through here.
     fn set_mode(state: &mut WindowState, window: HWND, mode: OmnibarMode) {
-        // パス編集の補完（#1377）は `Edit` の間だけのもの。抜ける全経路（確定・Esc・フォーカス
-        // 喪失・他モードへの遷移）がここを通るので、ここで 1 度だけ畳む。
+        // Path-editing completion (#1377) exists only while in `Edit`. Every route out (commit,
+        // Esc, focus loss, a transition to another mode) goes through here, so tear it down once,
+        // here.
         if mode != OmnibarMode::Edit {
             Self::cancel_path_completion(state);
         }
         state.ui.ui_components.omnibar_mode = mode;
         Self::apply_mode_visibility(state);
-        // #833: モード変化に合わせて帯の実効 Mica を再適用する。編集系モードへ入れば帯を不透明化
-        // （COMBOBOX の退色防止）、パンくずへ戻れば Mica を復帰する。全モード遷移がこの 1 箇所を
-        // 通るため、入口ごとの貼り忘れが起きない。
+        // #833: Re-apply the band's effective Mica to match the mode change. Entering an editing
+        // mode makes the band opaque (to prevent the COMBOBOX from fading), and returning to the
+        // breadcrumb restores Mica. Every mode transition passes through this one place, so an
+        // entry point cannot forget to attach it.
         LayoutController::apply_header_backdrop(state, window);
     }
 
-    /// パス編集モード（COMBOBOX 可視）へ入る（#676）。
+    /// Enters path-editing mode (COMBOBOX visible; #676).
     ///
-    /// パンくずの空白部クリック・`Tab` 巡回での立ち寄り（#1532）・コマンドパレットの
-    /// `focus-address-bar` の共通入口（既定キー `4` は #1526 で撤去）。全パスを選択状態にして、
-    /// そのまま打ち直せるようにする（Explorer / Files と同じ挙動）。
+    /// The common entry point for clicking the blank part of the breadcrumb, stopping by during
+    /// `Tab` traversal (#1532) and the command palette's `focus-address-bar` (the default key `4`
+    /// was removed in #1526). Selects the whole path so that it can be retyped as is (the same
+    /// behavior as Explorer / Files).
     pub fn activate_edit(state: &mut WindowState, window: HWND) {
-        // 他モードから直接来た場合に前モードの後始末を飛ばさない（activate_search と同方針）。
+        // When coming directly from another mode, do not skip the previous mode's cleanup (the
+        // same policy as activate_search).
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Edit);
 
         Self::set_mode(state, window, OmnibarMode::Edit);
-        // 編集開始時点の現在パスを流し込む（mode==Edit は refresh のパス書き込みを許すモード）。
-        // 全選択（#1547）はこの**あと**に来る必要がある。`SetWindowTextW` が選択を消すため。
+        // Flow in the current path at the time editing starts (mode==Edit is a mode in which
+        // refresh may write the path). Select-all (#1547) must come **after** this, because
+        // `SetWindowTextW` clears the selection.
         StatusUiController::refresh_address_drive_bar(state, true);
 
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
@@ -123,13 +139,14 @@ impl OmnibarController {
         }
     }
 
-    /// 編集モードを抜けてパンくずモードへ戻す（#676）。Escape / フォーカス喪失の共通経路。
+    /// Leaves edit mode and returns to breadcrumb mode (#676). The common route for Escape and
+    /// focus loss.
     pub fn deactivate_edit(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         Self::restore_path_mode(state);
     }
 
-    /// パンくずのセグメントがクリックされたとき（#676）。その階層へ移動する。
+    /// When a breadcrumb segment is clicked (#676). Navigates to that level.
     pub fn on_breadcrumb_segment_clicked(state: &mut WindowState, window: HWND, index: usize) {
         let Some(target) = state
             .ui
@@ -143,19 +160,20 @@ impl OmnibarController {
         let idx = state.ui.pane_manager.active_pane_index();
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
-    // ===== パンくずのシェブロンフライアウト（#825）=====
+    // ===== The breadcrumb's chevron flyout (#825) =====
 
-    /// シェブロン（または「…」）が押されたとき。
+    /// When a chevron (or "…") is pressed.
     ///
-    /// `segment_index` が `Some(i)` なら **セグメント `i` の子フォルダー**を出す。ここは FS への
-    /// I/O になるため非同期で取りに行き、届いてから
-    /// [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) がメニューを開く。
-    /// `None`（「…」）なら畳まれた祖先を出す。こちらは手元のセグメント列だけで作れるので同期。
+    /// If `segment_index` is `Some(i)`, shows the **child folders of segment `i`**. This is I/O to
+    /// the FS, so it is fetched asynchronously, and
+    /// [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) opens the menu once
+    /// they arrive. For `None` ("…"), shows the collapsed ancestors. Those can be built from the
+    /// segment list at hand alone, so this is synchronous.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（`None` の枝はポップアップの
-    /// モーダルループを回すため `WindowState` を引数に取らない, #1725）。
+    /// `window` is the main window, and this must be called from the UI thread (the `None` branch
+    /// runs the popup's modal loop, so it does not take a `WindowState` argument, #1725).
     pub unsafe fn on_breadcrumb_flyout_requested(
         window: HWND,
         segment_index: Option<usize>,
@@ -163,7 +181,7 @@ impl OmnibarController {
         y: i32,
     ) {
         match segment_index {
-            // 列挙を投げるだけ（ポップアップは開かない）ので、ここで借りて閉じる。
+            // This only submits a listing (no popup is opened), so borrow and finish here.
             Some(index) => {
                 if let Some(state) = unsafe { popup_host::state_of(window) } {
                     Self::request_breadcrumb_children(state, window, index, (x, y));
@@ -173,13 +191,15 @@ impl OmnibarController {
         }
     }
 
-    /// 「…」のフライアウト。幅不足で畳まれた祖先をそのまま並べる（#825）。
+    /// The "…" flyout. Lines up as they are the ancestors that were collapsed for lack of width
+    /// (#825).
     ///
-    /// 列挙は要らない（ラベルも移動先も既にセグメント列が持っている）ので、押した場で開く。
+    /// No listing is needed (the segment list already has both the labels and the destinations),
+    /// so it opens on the spot when pressed.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     unsafe fn show_hidden_ancestors_flyout(window: HWND, anchor: (i32, i32)) {
         let entries: Vec<FlyoutEntry> = match unsafe { popup_host::state_of(window) } {
             Some(state) => state
@@ -198,7 +218,8 @@ impl OmnibarController {
             None => return,
         };
         if entries.is_empty() {
-            // 押せたということは省略があったはずだが、レイアウトが入れ替わっていれば空になる。
+            // That it could be pressed means there should have been an omission, but it is empty if
+            // the layout has been swapped in the meantime.
             return;
         }
         unsafe {
@@ -213,11 +234,12 @@ impl OmnibarController {
         };
     }
 
-    /// シェブロンの子フォルダー一覧を非同期に取りに行く（#825）。
+    /// Fetches the chevron's list of child folders asynchronously (#825).
     ///
-    /// FS の解決はアクティブペインの `Navigator`（＝`FileSystemRouter`）へ委ねる。ルーターは
-    /// パスのスキームだけで FS を選ぶので、セクション疑似ルート・クラウド・アーカイブ・接続型が
-    /// 1 経路で揃う（ツリー側の `populate_tree_children` はノードハンドル前提の分岐なので使えない）。
+    /// FS resolution is left to the active pane's `Navigator` (i.e. the `FileSystemRouter`). The
+    /// router picks the FS by the path's scheme alone, so section pseudo roots, cloud, archives and
+    /// connection file systems are all covered by one route (the tree side's
+    /// `populate_tree_children` cannot be used, because it branches on a node handle).
     fn request_breadcrumb_children(
         state: &mut WindowState,
         window: HWND,
@@ -233,7 +255,8 @@ impl OmnibarController {
         else {
             return;
         };
-        // 先の要求は捨てる（連続クリックで古い一覧が後から開かないように）。
+        // Drop the earlier request (so that an old list does not open afterwards on repeated
+        // clicks).
         Self::cancel_breadcrumb_flyout(state);
 
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -244,7 +267,8 @@ impl OmnibarController {
         let fs = match resolved {
             Ok(fs) => fs,
             Err(error) => {
-                // 未ログインのクラウドはツリー展開と同じくログイン確認へ誘導する（#780 の合流点）。
+                // A cloud service that is not signed in is guided to the sign-in confirmation, as
+                // in tree expansion (the merge point of #780).
                 if let Some(service) = target.service_type()
                     && state.services.cloud_fs.fs_for_service(service).is_none()
                     && state.services.auth_services.get(service).is_some()
@@ -257,7 +281,8 @@ impl OmnibarController {
             }
         };
 
-        // 列挙フィルタの扱いはリストペイン・ツリーと同じ解決（#835 / #1457）。
+        // Listing filters are handled with the same resolution as the list pane and the tree
+        // (#835 / #1457).
         let visibility = DirectoryListingController::resolve_visibility(state, &target);
         let Some(job_id) = state.services.job_manager.as_ref().and_then(|jm| {
             jm.request_tree_expansion(
@@ -271,34 +296,40 @@ impl OmnibarController {
         };
         state.ui.ui_components.breadcrumb_flyout = Some(BreadcrumbFlyoutPending {
             job_id,
-            // 押したタブを覚える。列挙待ちの間にタブ／ペインを切り替えられるため（レビュー指摘）。
+            // Remember the tab that was pressed, because the tab / pane can be switched while
+            // waiting for the listing (a review finding).
             view_id: state.ui.pane_manager.panes[active_idx].active_tab().view_id,
             segment_index,
             target,
             anchor,
         });
-        // 待っていることをシェブロンで見せる（UI スレッドは止めないので、ここが唯一の手掛かり）。
+        // Show on the chevron that we are waiting (the UI thread is not stopped, so this is the
+        // only clue).
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.set_pending_chevron(Some(segment_index));
         }
     }
 
-    /// 子フォルダーの列挙が終わったとき（`ExpansionTarget::BreadcrumbFlyout` 宛の完了通知）。
+    /// When the listing of the child folders has finished (the completion notification addressed to
+    /// `ExpansionTarget::BreadcrumbFlyout`).
     ///
-    /// 取得中にユーザーは別の場所へ移れるので、**投入したジョブか**・**押したタブのままか**・
-    /// **同じセグメントが今も同じ場所を指しているか**・**まだパンくずモードか**を確かめてから
-    /// 開く。どれかが崩れていれば結果を捨てる（押した覚えのない場所の一覧が突然開くのを防ぐ）。
+    /// The user can move elsewhere while it is being fetched, so this opens only after checking
+    /// **that it is the job we submitted**, **that it is still the tab that was pressed**,
+    /// **that the same segment still points at the same place** and **that we are still in
+    /// breadcrumb mode**. If any of them has broken, the result is dropped (to prevent the list of
+    /// a place the user does not remember pressing from suddenly opening).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと（ポップアップのモーダルループを
-    /// 回すため `WindowState` を引数に取らない, #1725）。
+    /// `window` is the main window, and this must be called from the UI thread (it runs the
+    /// popup's modal loop, so it does not take a `WindowState` argument, #1725).
     pub unsafe fn on_breadcrumb_children_ready(
         window: HWND,
         job_id: crate::application::job_manager::JobId,
         result: Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError>,
     ) {
-        // 受理の判定は借用を閉じてから開く（判定自体はポップアップを開かない）。
+        // Close the borrow before opening after the acceptance decision (the decision itself does
+        // not open a popup).
         let Some((children, anchor)) = (unsafe { popup_host::state_of(window) })
             .and_then(|state| Self::accept_breadcrumb_children(state, window, job_id, result))
         else {
@@ -307,11 +338,12 @@ impl OmnibarController {
         unsafe { Self::show_flyout_menu(window, children, anchor) };
     }
 
-    /// 届いた列挙結果を受理するか決め、受理するならメニューの中身と表示位置を返す。
+    /// Decides whether to accept the listing result that arrived, and if so returns the menu's
+    /// contents and the display position.
     ///
-    /// [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) から切り出したのは、
-    /// **ポップアップを開く前に借用を閉じる**ため（#1725）。ここは `WindowState` を触るだけで
-    /// メニューは開かない。
+    /// It was split out of [`on_breadcrumb_children_ready`](Self::on_breadcrumb_children_ready) so
+    /// that **the borrow is closed before the popup is opened** (#1725). This only touches
+    /// `WindowState` and does not open the menu.
     fn accept_breadcrumb_children(
         state: &mut WindowState,
         window: HWND,
@@ -320,7 +352,8 @@ impl OmnibarController {
     ) -> Option<(FlyoutChildren, (i32, i32))> {
         let pending = state.ui.ui_components.breadcrumb_flyout.take()?;
         if pending.job_id != job_id {
-            // 別の（＝より新しい）要求が待っている。取り出した pending を戻して古い結果を捨てる。
+            // A different (i.e. newer) request is waiting. Put back the pending we took out and
+            // drop the old result.
             state.ui.ui_components.breadcrumb_flyout = Some(pending);
             return None;
         }
@@ -330,7 +363,8 @@ impl OmnibarController {
         if state.ui.ui_components.omnibar_mode.uses_edit_control() {
             return None;
         }
-        // 押したタブと今のアクティブタブ、押した階層と今のセグメントの両方を照合する。
+        // Check both the tab that was pressed against the current active tab, and the level that
+        // was pressed against the current segment.
         let active_view = state
             .ui
             .pane_manager
@@ -346,11 +380,11 @@ impl OmnibarController {
         if !pending.still_targets(active_view, segment_now.as_ref()) {
             return None;
         }
-        // 列挙の失敗（アクセス拒否・通信断）は**空一覧として扱わない**。「サブフォルダーは
-        // ありません」と出すと、読めなかっただけのフォルダーを「空」と偽って伝えてしまう。
-        // キャンセルは押した本人の操作（次のシェブロンを押した）の結果なので黙って捨てる
-        // ——ただしキャンセル時は pending も同時に差し替わるので、通常は上の job_id 照合で
-        // 弾かれてここへは来ない。
+        // A listing failure (access denied, a communication drop) is **not treated as an empty
+        // list**. Showing "No subfolders" would falsely report a folder that merely could not be
+        // read as "empty". A cancellation is the result of the user's own action (pressing the next
+        // chevron), so it is dropped silently — though on cancellation the pending is replaced at
+        // the same time, so normally the job_id check above rejects it and it never gets here.
         let dirs = match result {
             Ok(dirs) => dirs,
             Err(crate::domain::error::AppError::OperationCancelled) => return None,
@@ -359,7 +393,7 @@ impl OmnibarController {
                 return None;
             }
         };
-        // 既知フォルダーはパンくずと同じローカライズ名で並べる（#2429）。
+        // Known folders are lined up with the same localized names as the breadcrumb (#2429).
         let children = flyout_children(
             &pending.target,
             &dirs,
@@ -369,15 +403,16 @@ impl OmnibarController {
         Some((children, pending.anchor))
     }
 
-    /// フライアウトのメニューを開き、選ばれたフォルダーへ移動する（#825）。
+    /// Opens the flyout's menu and navigates to the chosen folder (#825).
     ///
-    /// ポップアップは同期（閉じるまで戻らない）モーダルループなので、`&mut WindowState` を
-    /// 握ったまま回さない——アイコン付きの項目を組んで出し、**閉じた後に**取り直して移動する
-    /// （#1725。区間割りは [`popup_host::with_state`]）。
+    /// The popup is a synchronous modal loop (it does not return until closed), so it is not run
+    /// while holding `&mut WindowState` — build and show the items with icons, then **after it
+    /// closes** re-take the state and navigate (#1725; for the division into stages see
+    /// [`popup_host::with_state`]).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     unsafe fn show_flyout_menu(window: HWND, children: FlyoutChildren, anchor: (i32, i32)) {
         use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
         use crate::presentation::glyph_icon::glyph;
@@ -386,8 +421,8 @@ impl OmnibarController {
             popup_host::with_state(
                 window,
                 |state| {
-                    // アイコン（#678）はテーマ追従色・DPI スケール 16px。ハイコントラストでは
-                    // 付かない（#1110）。
+                    // Icons (#678) follow the theme color and are 16px scaled by DPI. They are not
+                    // attached in high contrast (#1110).
                     let theme = &state.ui.theme_state.theme;
                     let mut builder = MenuBuilder::new_popup()
                         .ok()?
@@ -405,11 +440,12 @@ impl OmnibarController {
                             builder.add_disabled_item(0, &crate::fl!("breadcrumb-flyout-empty"));
                     }
                     for (i, entry) in children.entries.iter().enumerate() {
-                        // id 0 は「何も選ばれなかった」を表すので、項目は 1 始まりにする。
+                        // id 0 means "nothing was chosen", so items start from 1.
                         builder = builder.add_icon_item(i + 1, &entry.label, glyph::FOLDER);
                     }
                     if children.dropped > 0 {
-                        // 上限で落とした分は黙って消さない（「全部出ている」と誤読させない）。
+                        // What was dropped at the limit is not erased silently (so it is not
+                        // misread as "everything is shown").
                         builder = builder.add_separator().add_disabled_item(
                             0,
                             &crate::fl!("breadcrumb-flyout-truncated", count = children.dropped),
@@ -435,31 +471,33 @@ impl OmnibarController {
         }
     }
 
-    // ===== パンくずセグメントのコンテキストメニュー（#1714）=====
+    // ===== The breadcrumb segment's context menu (#1714) =====
 
-    /// セグメントが右クリックされたとき。そのセグメントが指すフォルダーを対象に
-    /// 「新しいタブで開く」「もう一方のペインで開く」を出す。
+    /// When a segment is right-clicked. Shows "Open in New Tab" and "Open in Other Pane" for the
+    /// folder that the segment points at.
     ///
-    /// メニューは `TrackPopupMenu`（同期）なので、フライアウト（[`Self::show_flyout_menu`]）と
-    /// 同じく**閉じた後に実行する**。`WM_COMMAND` を親へ回さないのはそのためで、Issue が挙げて
-    /// いた「対象を明示的に渡す経路」は要らない——対象はこの関数のスコープに居る。
-    /// `IDM_TAB_OPEN_IN_NEW_TAB` のハンドラー（`last_focused_pane` から対象を選ぶ）に乗せると、
-    /// 押したセグメントではなくフォーカス行が開いてしまう。
+    /// The menu is a `TrackPopupMenu` (synchronous), so, like the flyout
+    /// ([`Self::show_flyout_menu`]), it **runs after it closes**. That is why `WM_COMMAND` is not
+    /// passed to the parent, and the "route that passes the target explicitly" the Issue listed is
+    /// not needed — the target is in this function's scope. Riding on the handler of
+    /// `IDM_TAB_OPEN_IN_NEW_TAB` (which picks the target from `last_focused_pane`) would open the
+    /// focused row instead of the segment that was pressed.
     ///
-    /// 投函（#1714 の `post_context_menu_request`）で 1 メッセージ遅れて来るので、その間に
-    /// 編集モードへ移っていたら捨てる（フライアウトの陳腐化判定と同型。パンくずが見えていない
-    /// のにパンくず由来のメニューが開くのを防ぐ）。
+    /// It arrives one message late through a post (#1714's `post_context_menu_request`), so if we
+    /// have moved to edit mode in the meantime it is dropped (the same kind as the flyout's
+    /// staleness check; this prevents a menu that came from the breadcrumb from opening while the
+    /// breadcrumb is not visible).
     ///
-    /// # `&mut WindowState` を引数に取らない理由（PR#1724 レビュー P2 → #1725）
+    /// # Why it does not take `&mut WindowState` (PR#1724 review P2 → #1725)
     ///
-    /// **ポップアップを回している間、`WindowState` の排他参照を 1 つも生かしておけない。**
-    /// 区間割りは [`popup_host::with_state`] が持つ（理由と 3 区間の意味はそちらのモジュール
-    /// コメント）。
+    /// **While the popup is running, not a single exclusive reference to `WindowState` may be kept
+    /// alive.** The division into stages is owned by [`popup_host::with_state`] (the reason and
+    /// the meaning of the three stages are in that module's comment).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、`GWLP_USERDATA` に有効な `WindowState`（または null）が
-    /// 載っていること。UI スレッドから呼ぶこと。
+    /// `window` is the main window, and a valid `WindowState` (or null) must be stored in its
+    /// `GWLP_USERDATA`. This must be called from the UI thread.
     pub unsafe fn on_breadcrumb_context_menu_requested(
         window: HWND,
         segment_index: usize,
@@ -470,9 +508,9 @@ impl OmnibarController {
         use crate::presentation::components::popup_menu::MenuPopupStyle;
         use crate::presentation::glyph_icon::glyph;
 
-        /// 「新しいタブで開く」。id 0 は「何も選ばれなかった」なので 1 始まり。
+        /// "Open in New Tab". id 0 is "nothing was chosen", so this starts from 1.
         const CMD_NEW_TAB: usize = 1;
-        /// 「もう一方のペインで開く」。
+        /// "Open in Other Pane".
         const CMD_OTHER_PANE: usize = 2;
 
         unsafe {
@@ -488,10 +526,12 @@ impl OmnibarController {
                         .breadcrumb_bar
                         .as_ref()
                         .and_then(|bc| bc.segment_target(segment_index))?;
-                    // 待っているシェブロンのフライアウト（#825）はここで畳む。借用を閉じても
-                    // 再入は起こるので、**開く前に**列挙ジョブごと落としておく。残すと、メニュー
-                    // 表示中に完了が着弾して `on_breadcrumb_children_ready` が 2 枚目のポップアップを
-                    // 開く（`show_flyout_menu` は自分が pending を取り出した後に開くので踏まない）。
+                    // Dismiss a waiting chevron flyout (#825) here. Re-entry happens even after the
+                    // borrow is closed, so drop it together with its listing job **before
+                    // opening**. If it were left, a completion would land while the menu is shown
+                    // and `on_breadcrumb_children_ready` would open a second popup
+                    // (`show_flyout_menu` opens after taking the pending out itself, so it does not
+                    // hit this).
                     Self::cancel_breadcrumb_flyout(state);
                     let theme = &state.ui.theme_state.theme;
                     let builder = MenuBuilder::new_popup()
@@ -506,10 +546,11 @@ impl OmnibarController {
                             &crate::fl!("menu-open-in-new-tab"),
                             glyph::FOLDER,
                         )
-                        // 単一ペイン表示でも**項目は出す**。押すと 2 ペインを作ってからそこへ
-                        // 開く（#1496。初版は #869 の前例に倣って警告トーストで止めていたが、
-                        // 右クリックから辿り着いた利用者が「先に `2` を押す」以外に進めない
-                        // 行き止まりだった）。隠すと機能そのものが見えなくなる。
+                        // Even in single-pane view, **show the item**. Pressing it creates two
+                        // panes and then opens there (#1496. The first version followed the
+                        // precedent of #869 and stopped with a warning toast, but that was a dead
+                        // end for a user who arrived from the right-click, with nothing to do but
+                        // "press `2` first"). Hiding it would hide the feature itself.
                         .add_icon_item(
                             CMD_OTHER_PANE,
                             &crate::fl!("menu-open-in-other-pane"),
@@ -520,9 +561,10 @@ impl OmnibarController {
                 |state, cmd, target| {
                     match cmd {
                         CMD_NEW_TAB => {
-                            // #1418 の合流点。設定 `new_tab_find_existing`（#1712）もそのまま効く。
-                            // ペインはメニューを閉じた**時点**のアクティブを採る（再入で
-                            // 切り替わっていればそちらが今の操作対象）。
+                            // The merge point of #1418. The setting `new_tab_find_existing` (#1712)
+                            // takes effect as is. The pane is the one active **at the time** the
+                            // menu closed (if re-entry switched it, that one is the current
+                            // target).
                             let pane_index = state.ui.pane_manager.active_pane_index();
                             crate::presentation::keyboard::tab_ops::open_path_in_background_tab(
                                 state, window, pane_index, target,
@@ -539,7 +581,7 @@ impl OmnibarController {
         }
     }
 
-    /// 待っているフライアウト要求を捨てる（#825）。列挙ジョブも止める。
+    /// Drops a waiting flyout request (#825). Also stops the listing job.
     fn cancel_breadcrumb_flyout(state: &mut WindowState) {
         if let Some(pending) = state.ui.ui_components.breadcrumb_flyout.take()
             && let Some(jm) = state.services.job_manager.as_ref()
@@ -551,32 +593,35 @@ impl OmnibarController {
         }
     }
 
-    /// 失敗を severity どおりの経路（トースト / モーダル）で知らせる。
+    /// Reports a failure by the route that matches its severity (toast / modal).
     fn notify_error(window: HWND, error: &crate::domain::error::AppError) {
         let title = crate::fl!("error-title-default");
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
     }
 
-    /// フィルターモードが有効か。
+    /// Whether filter mode is active.
     pub fn is_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Filter
     }
 
-    /// フィルターモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
-    /// 既にフィルターモードで**起点が今の一覧**なら入力欄へフォーカスを戻すだけ。
+    /// Enters filter mode. Empties the Omnibar, shows the cue banner and focuses it. If it is
+    /// already in filter mode and **the origin is the current list**, it only returns the focus to
+    /// the input field.
     ///
-    /// フィルターモードのまま別のペインへ移ってから `/` を押した場合は**付け替え**——起点側の
-    /// 絞り込みを解除してから、今のアクティブペインを起点に空の入力で入り直す（#2216）。
-    /// 反対側の照合語を引き継ぐと、打鍵が反対側の一覧を絞り続ける。
+    /// If `/` is pressed after moving to another pane while still in filter mode, it **rebinds** —
+    /// clears the filter on the origin side, then re-enters with an empty input with the current
+    /// active pane as the origin (#2216). Carrying over the opposite side's matching word would
+    /// make keystrokes keep filtering the opposite side's list.
     pub fn activate(state: &mut WindowState, window: HWND) {
-        // 他モードから直接来た場合に前モードの後始末を飛ばさない（`:` と同じ。#2219）。
+        // When coming directly from another mode, do not skip the previous mode's cleanup (the same
+        // as `:`; #2219).
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Filter);
         let already = Self::is_active(state) && Self::origin_is_displayed(state);
         if Self::is_active(state) && !already {
             Self::deactivate_inner(state, window, false);
         }
         Self::set_mode(state, window, OmnibarMode::Filter);
-        // 同一ディレクトリ refresh でフィルターを維持するための起点を記録する。
+        // Record the origin so that the filter is kept across a same-directory refresh.
         if !already {
             state.ui.ui_components.omnibar_origin = Self::capture_origin(state);
         }
@@ -584,23 +629,25 @@ impl OmnibarController {
             return;
         };
         if !already {
-            // パス表示を退け、照合語入力にする。保持フィルター（#1347）があれば入力欄へ
-            // 入れて全選択する（一覧は既にこの語で絞られている——`held_filter` を張った時点
-            // （`hold_current_query`）と再構築の再適用（`on_model_rebuilt` →
-            // `apply_held_filter`）でモデル側は常に最新なので、ここで改めて
-            // `on_query_changed` を呼ぶ必要は無い）。無ければ空（空クエリ＝未フィルター）。
+            // Push the path display aside and make it a matching-term input. If there is a held
+            // filter (#1347), put it in the input field and select all (the list is already
+            // filtered by this term — the model side is always up to date at the time
+            // `held_filter` was set (`hold_current_query`) and by the re-application on rebuild
+            // (`on_model_rebuilt` → `apply_held_filter`), so there is no need to call
+            // `on_query_changed` again here). Otherwise empty (an empty query = not filtered).
             let held = Self::active_held_filter(state).map(str::to_string);
             ab.set_path(held.as_deref().unwrap_or(""));
             ab.set_cue_banner(Some(&crate::fl!("omnibar-filter-placeholder")));
-            // フィルター中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
+            // Close the history dropdown if it is shown while filtering (to avoid a clash of
+            // meaning).
             ab.close_dropdown();
         }
         ab.set_focus();
         ab.select_all();
     }
 
-    /// 入力テキストが変わったとき（`CBN_EDITCHANGE`）に呼ぶ。**起点の一覧**へ照合語を適用し、
-    /// 状態バーを更新する。空文字なら解除（全件表示）。
+    /// Call when the input text changes (`CBN_EDITCHANGE`). Applies the matching word to the
+    /// **origin's list** and updates the status bar. An empty string clears it (shows all items).
     pub fn on_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -617,28 +664,34 @@ impl OmnibarController {
         if let Some(lv) = Self::list_view_at(state, origin.pane_index, origin.tab_index) {
             lv.set_filter(arg);
         }
-        // フィルターがメタデータ条件を含むなら全件走査を起こし、含まなくなったら取り消す（#2572）。
+        // If the filter contains a metadata condition, start a scan of all items, and cancel it
+        // once it no longer does (#2572).
         MetadataSortController::ensure_metadata_scan(state, origin.pane_index, origin.tab_index);
-        // 可視集合が変わったので、絞り込み後の表示リストでロール解決（アイコン）を張り直す。
-        // 旧 viewport 前提のままだと、絞り込みで新たに可視化された項目のアイコンが解決されない（#642）。
+        // The visible set changed, so re-seed role resolution (icons) on the display list after
+        // filtering. If the old viewport assumption is kept, the icons of items newly made visible
+        // by the filter are not resolved (#642).
         if origin.displayed {
             RolesController::seed_roles_updater_for_pane(state, origin.pane_index);
         }
         StatusUiController::update_status_bar(state);
     }
 
-    /// プリセット（#1356）のトークン（`after:2026-09-22 before:2026-09-23` / `size:>=1MB` …）を絞り込みの
-    /// 入力欄へ足し、その場で適用する。
+    /// Appends a preset's (#1356) token (`after:2026-09-22 before:2026-09-23` / `size:>=1MB` …) to
+    /// the filter input field and applies it on the spot.
     ///
-    /// フィルターモードでなければ入る（他の入力モードは `activate` が畳む）。
-    /// 入力済みの照合語があれば**空白で区切って末尾へ足す**——検索トークン文法は空白区切りの
-    /// AND なので、`*.jpg` に「今月」を足せば「今月の jpg」になる。同じキーを重ねた場合の
-    /// 意味（後勝ち / `attr:` は AND）は文法側（`SearchQuery::parse_omnibar_text`）が決める。
+    /// Enters filter mode if not already in it (`activate` dismisses the other input modes). If
+    /// there is already an entered matching word, it **appends to the end, separated by a
+    /// space** — the search token grammar is AND over whitespace-separated terms, so adding
+    /// "this month" to `*.jpg` gives "jpg files of this month". The meaning when the same key is
+    /// repeated (last wins / `attr:` is AND) is decided by the grammar side
+    /// (`SearchQuery::parse_omnibar_text`).
     ///
-    /// 足した後はキャレットを末尾へ置く。`activate` がフォーカスと同時に全選択しているので、
-    /// そのままだと続けて打った 1 文字で足した分ごと消える。
+    /// After appending, the caret is placed at the end. `activate` selects all together with the
+    /// focus, so as it stands a single character typed next would erase the appended part along
+    /// with the rest.
     pub fn append_filter_token(state: &mut WindowState, window: HWND, token: &str) {
-        // Filter 自身は畳まれない（入力済みの照合語へ足すのがこの関数の仕事）。
+        // Filter itself is not dismissed (appending to the entered matching word is this
+        // function's job).
         Self::activate(state, window);
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -655,14 +708,14 @@ impl OmnibarController {
         Self::on_query_changed(state);
     }
 
-    /// 保存したフィルター（#1451）の照合語で入力欄を**置き換える**。
+    /// **Replaces** the input field with the matching word of a saved filter (#1451).
     ///
-    /// [`append_filter_token`](Self::append_filter_token) と違って足さずに置き換えるのは、保存
-    /// したフィルターの名前が指すのは条件**全体**だからである。残っている照合語へ単純に足すと、
-    /// 選んだ名前（例えば「大きい画像」）と実際に効いている条件（元の照合語 AND 保存条件）が
-    /// 食い違う。
+    /// Unlike [`append_filter_token`](Self::append_filter_token), it replaces rather than appends,
+    /// because the name of a saved filter refers to the **whole** condition. Simply appending to
+    /// the matching word that remains would make the chosen name (e.g. `大きい画像`) disagree with
+    /// the condition actually in effect (the original matching word AND the saved condition).
     pub fn replace_filter_query(state: &mut WindowState, window: HWND, query: &str) {
-        // Filter 自身は畳まれない（`append_filter_token` と同じ）。
+        // Filter itself is not dismissed (the same as `append_filter_token`).
         Self::activate(state, window);
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -672,33 +725,35 @@ impl OmnibarController {
         Self::on_query_changed(state);
     }
 
-    /// フィルターモードを抜ける（パスモードへ戻る）。フィルターを解除し、Omnibar へ現在パスを
-    /// 復元し、リストへフォーカスを戻す。
+    /// Leaves filter mode (back to path mode). Clears the filter, restores the current path to the
+    /// Omnibar and returns the focus to the list.
     pub fn deactivate(state: &mut WindowState, window: HWND) {
         Self::deactivate_inner(state, window, true);
     }
 
-    /// アクティブペインの即時フィルターが**実際に掛かっていれば**解除して `true` を返す（#1442）。
+    /// If the active pane's instant filter is **actually in effect**, clears it and returns `true`
+    /// (#1442).
     ///
-    /// 「上へ」の 1 段目に使う。[`deactivate`](Self::deactivate) と違ってフォーカスを動かさない
-    /// ——「上へ」はツリービューやコマンドバーのボタンからも来るので、解除のついでにリストへ
-    /// フォーカスを移すと押した場所から奪ってしまう。
+    /// Used for the first step of "Up". Unlike [`deactivate`](Self::deactivate), it does not move
+    /// the focus — "Up" also comes from the tree view and the command bar's buttons, so moving the
+    /// focus to the list as part of clearing would take it away from where the user pressed.
     ///
-    /// 判定は Omnibar のモードではなく**モデルが行を隠しているか**（`filter_active`）で行う。
-    /// `/` を押しただけ（照合語が空）でもモードは `Filter` のままなので、モードで判定すると
-    /// 画面が何も変わらないまま「上へ」が 1 回飲まれる。
+    /// The decision is made not by the Omnibar's mode but by **whether the model is hiding rows**
+    /// (`filter_active`). Merely pressing `/` (an empty matching word) leaves the mode at `Filter`,
+    /// so deciding by mode would swallow one "Up" with nothing changing on screen.
     ///
-    /// 絞り込みが掛かるのは起点の一覧だけなので、モード中に反対側のペインへ移ってからそちらで
-    /// 「上へ」を押した場合は、反対側の一覧が絞り込まれていないため `false`（反対側の移動を
-    /// 1 回飲まない、#2216）。
+    /// The filter is applied only to the origin's list, so when "Up" is pressed on the opposite
+    /// pane after moving there during the mode, the result is `false` because the opposite list is
+    /// not filtered (it does not swallow one navigation on the opposite side, #2216).
     pub fn clear_filter_if_filtering(state: &mut WindowState, window: HWND) -> bool {
-        // 保持フィルター（#1347）が掛かっている一覧では「上へ」の 1 段目を保持解除に使わない
-        // ——保持はフォルダー移動をまたいで効くのが仕様で、ナビゲーション自体が解除の合図では
-        // ない。held が無ければ従来どおり（#1442 の固定はここを通らず後段の判定へ落ちる）。
-        // ただし保持語の上から `/` で打ち直している最中（起点がこの一覧の Filter モード）は
-        // 従来どおり 1 段目を解除に充てる——解除先は保持語（`deactivate_inner`）。
-        // 保持語をそのまま入れただけ（打ち直していない）なら解除しても画面が変わらないので、
-        // 入力が保持語と違うときだけ「打ち直し中」とみなす。
+        // On a list with a held filter (#1347), the first step of "Up" is not used to release the
+        // hold — the hold is specified to survive folder navigation, and navigation itself is not
+        // a signal to release. With no held filter, as before (the pinning of #1442 does not go
+        // through here and falls to the later check). However, while retyping over the held term
+        // with `/` (the origin is this list's Filter mode), the first step is used to clear as
+        // before — the target of the clear is the held term (`deactivate_inner`). If the held term
+        // was merely put in as is (not retyped), clearing would change nothing on screen, so only
+        // when the input differs from the held term is it regarded as "retyping".
         let editing_here = Self::is_active(state)
             && Self::origin_is_displayed(state)
             && state
@@ -717,13 +772,15 @@ impl OmnibarController {
         true
     }
 
-    /// 今の照合語を起点タブの保持フィルター（#1347、[`Tab::held_filter`](super::tab::Tab::held_filter)）
-    /// として張り、絞り込みは解かずにモードだけをパンくずへ畳む（`Shift+Enter`）。
+    /// Sets the current matching word as the origin tab's held filter (#1347,
+    /// [`Tab::held_filter`](super::tab::Tab::held_filter)) and returns only the mode to the
+    /// breadcrumb without clearing the filter (`Shift+Enter`).
     ///
-    /// 入力欄が空なら保持を解除する（`Tab::held_filter = None`）。起点タブが引けなければ
-    /// 何もしない（Filter モードでなければそもそも呼ばれない・起点のタブが閉じられていれば
-    /// 張る先が無い）。実体は [`deactivate_inner`](Self::deactivate_inner) の再利用——保持を
-    /// 先に張ってから呼ぶので、`set_filter` は保持語（または解除時は `None`）へ戻る。
+    /// If the input field is empty, the hold is released (`Tab::held_filter = None`). If the origin
+    /// tab cannot be looked up, it does nothing (it is not called at all outside Filter mode, and
+    /// if the origin tab has been closed there is nowhere to set it). The substance is a reuse of
+    /// [`deactivate_inner`](Self::deactivate_inner) — the hold is set first and then it is
+    /// called, so `set_filter` returns to the held term (or `None` when releasing).
     pub fn hold_current_query(state: &mut WindowState, window: HWND) {
         if state.ui.ui_components.omnibar_mode != OmnibarMode::Filter {
             return;
@@ -752,11 +809,12 @@ impl OmnibarController {
         Self::deactivate_inner(state, window, true);
     }
 
-    /// アクティブペインの表示中タブの保持フィルター（#1347）を解除する。掛かっていれば
-    /// モデルの絞り込みも解いて `true`、掛かっていなければ何もせず `false`。
+    /// Releases the held filter (#1347) of the active pane's displayed tab. If one was in effect,
+    /// also clears the model's filter and returns `true`; if not, does nothing and returns `false`.
     ///
-    /// [`deactivate`](Self::deactivate) と違ってフォーカスは動かさない——`Esc` の 1 段目
-    /// （モードを経ない解除）から呼ぶため、一覧やツリーにあるフォーカスを奪わない。
+    /// Unlike [`deactivate`](Self::deactivate), it does not move the focus — it is called from the
+    /// first step of `Esc` (a release that does not go through the mode), so it does not take the
+    /// focus away from the list or the tree.
     pub fn release_held_filter(state: &mut WindowState, _window: HWND) -> bool {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(tab_index) = state
@@ -781,20 +839,21 @@ impl OmnibarController {
         if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
             lv.set_filter(None);
         }
-        // フィルターが外れたのでメタデータ走査が不要なら取り消す（#2572）。
+        // The filter came off, so cancel the metadata scan if it is no longer needed (#2572).
         MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         StatusUiController::update_status_bar(state);
         true
     }
 
-    /// 保持フィルター（#1347）を張る／外す（コマンド `toggle-held-filter`）。
+    /// Sets / releases the held filter (#1347) (the command `toggle-held-filter`).
     ///
-    /// 判定の順は「入力中 → 保持中 → それ以外」。Filter モードで起点がアクティブ表示中タブなら、
-    /// 保持の有無によらず**今の照合語を保持へ移す**（空なら解除）——保持語の上から打ち直して
-    /// いる最中に保持中だけを見て解除すると、入力欄に照合語を残したまま一覧が全件へ戻る。
-    /// 入力中でなく保持中なら解除。どちらでもなければフィルターモードへ入る（`/` と同じ。
-    /// 続けて `Shift+Enter` で保持する）。
+    /// The order of the decision is "typing → held → anything else". In Filter mode with the origin
+    /// being the active displayed tab, **moves the current matching word into the hold**
+    /// regardless of whether there is a hold (clears it if empty) — if, while retyping over the
+    /// held term, it looked only at the hold and released it, the list would return to all items
+    /// with the matching word still in the input field. If not typing but held, release. If
+    /// neither, enter filter mode (the same as `/`; then hold with `Shift+Enter`).
     pub fn toggle_held_filter(state: &mut WindowState, window: HWND) {
         if Self::is_active(state) && Self::origin_is_displayed(state) {
             Self::hold_current_query(state, window);
@@ -807,31 +866,35 @@ impl OmnibarController {
         Self::activate(state, window);
     }
 
-    /// アクティブペインの表示中タブの保持フィルター（#1347）。状態バーとコマンドのチェック表示が使う。
+    /// The held filter (#1347) of the active pane's displayed tab. Used by the status bar and the
+    /// command's check display.
     pub fn active_held_filter(state: &WindowState) -> Option<&str> {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         pane.active_tab().held_filter.as_deref()
     }
 
-    /// 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズの
-    /// 配下計算にも効かせるマスクとして取り出す（#2229）。
+    /// Extracts the matching word of the held filter (#1347) as a mask that also applies to copy /
+    /// move with folders selected and to the under-folder computation of folder sizes (#2229).
     ///
-    /// 設定 `[filter] held_scopes_operations`（既定オフ）がオンで、かつ保持フィルターが
-    /// 張られているときだけ `Some` を返す。呼び出し側はここで得たマスクを
+    /// Returns `Some` only when the setting `[filter] held_scopes_operations` (off by default) is
+    /// on and a held filter is set. The caller passes the mask obtained here as is to
     /// [`TransferSource::with_subtree`](crate::application::job_manager::TransferSource::with_subtree)
-    /// 等へそのまま渡す。
+    /// and the like.
     ///
-    /// 保持語が `content:` / `tag:` など I/O が要るトークンだけで条件が 1 つも残らない
-    /// （[`ItemCondition::parse_for_listing`](crate::application::item_condition::ItemCondition::parse_for_listing)
-    /// が全部落とす）なら、一覧側は絞らずに全件表示している——それでもマスクとして返すと、
-    /// 一覧に何の効果も無い保持語のせいで操作対象だけが空になる。一覧の
-    /// [`set_filter_impl`](crate::application::item_model::ItemModel) と同じ解釈で判定する。
+    /// If the held term consists only of tokens that need I/O such as `content:` / `tag:`, so that
+    /// not a single condition remains
+    /// ([`ItemCondition::parse_for_listing`](crate::application::item_condition::ItemCondition::parse_for_listing)
+    /// drops them all), the list side does not filter and shows all items — returning it as a mask
+    /// anyway would leave only the operation's targets empty because of a held term that has no
+    /// effect on the list. It is decided with the same interpretation as the list's
+    /// [`set_filter_impl`](crate::application::item_model::ItemModel).
     ///
-    /// メタデータ条件（`width:` / `title:` など, #2572）を含む保持語もマスクとして返す。操作側の
-    /// 展開（`SubtreeMask`）がジョブのスレッドで 1 件ずつ読んで評価する（#2577）。判定に
-    /// `ItemCondition::parse`（メタデータを落とす）を使うと、`width:>1920` だけの保持語が「条件なし」に
-    /// 見えて、一覧は絞っているのに操作は全件を運ぶ。
+    /// A held term that contains a metadata condition (`width:` / `title:` etc., #2572) is also
+    /// returned as a mask. The operation side's expansion (`SubtreeMask`) reads and evaluates the
+    /// items one by one on the job's thread (#2577). If the decision used `ItemCondition::parse`
+    /// (which drops metadata), a held term of only `width:>1920` would look like "no condition",
+    /// and the operation would carry all items although the list is filtered.
     pub fn held_scope_mask(state: &WindowState) -> Option<String> {
         let held = Self::active_held_filter(state)?;
         let scoped = state
@@ -851,20 +914,24 @@ impl OmnibarController {
         Some(held.to_string())
     }
 
-    /// [`deactivate`](Self::deactivate) の本体。`focus_list` が偽ならフォーカスを動かさない。
+    /// The body of [`deactivate`](Self::deactivate). If `focus_list` is false, the focus is not
+    /// moved.
     ///
-    /// 解除するのは**起点の一覧**（#2216）。アクティブペインの一覧に掛けると、モード中にペインを
-    /// 移ってから `Esc` を押したとき反対側（掛かっていない）を解除して、起点側が帯の表示なしに
-    /// 絞り込まれたまま残る。起点が引けないとき（起点のタブを閉じた直後。テストではモードを経ずに
-    /// 絞り込んだ一覧を「上へ」で解除する #1442 の固定がこれに当たる）はアクティブペインの
-    /// 表示中タブへ掛ける——掛かっていない一覧への解除は無害。
+    /// What gets cleared is **the origin's list** (#2216). Applying it to the active pane's list
+    /// would, when `Esc` is pressed after moving to another pane during the mode, clear the
+    /// opposite side (which has no filter) and leave the origin side filtered with no display in
+    /// the band. When the origin cannot be looked up (right after the origin's tab was closed; in
+    /// tests, the pinning of #1442, which clears a list filtered without going through the mode
+    /// by "Up", is this case), apply it to the active pane's displayed tab — clearing a list that
+    /// has no filter is harmless.
     fn deactivate_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         let target = Self::resolve_origin(state)
             .map(|o| (o.pane_index, o.tab_index, o.displayed))
             .or_else(|| Self::active_tab_location(state).map(|(p, t)| (p, t, true)));
         if let Some((pane_index, tab_index, displayed)) = target {
-            // モデルのフィルターを解除する——ただしそのタブに保持フィルター（#1347）があれば
-            // 全件表示ではなく保持語へ戻す（Esc / 入力を畳んでも保持は解けない）。
+            // Clear the model's filter — but if that tab has a held filter (#1347), return to the
+            // held term instead of showing all items (the hold is not released by Esc or by
+            // dismissing the input).
             let held = state
                 .ui
                 .pane_manager
@@ -873,22 +940,24 @@ impl OmnibarController {
                 .and_then(|p| p.tabs.get(tab_index))
                 .and_then(|t| t.held_filter.clone());
             if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-                // 保持中はフォルダーを照合から免除する（#2229）。全件表示（held=None）は
-                // set_filter のままでよい。
+                // While held, folders are exempt from matching (#2229). Showing all items
+                // (held=None) can stay with set_filter.
                 match held.as_deref() {
                     Some(q) => lv.set_held_filter(q),
                     None => lv.set_filter(None),
                 }
             }
-            // 解除（または保持語へ戻す）でメタデータ走査の要否が変わる（#2572）。
+            // Clearing (or returning to the held term) changes whether the metadata scan is needed
+            // (#2572).
             MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
-            // 全件表示へ戻ったので、旧フィルター表示リストで seed されたロール解決を全件で張り直す（#642）。
+            // All items are shown again, so re-seed the role resolution that was seeded with the
+            // old filtered display list for all items (#642).
             if displayed {
                 RolesController::seed_roles_updater_for_pane(state, pane_index);
             }
         }
-        // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Breadcrumb なので
-        // refresh のパス上書きガードは効かない）。
+        // Return the mode, then restore the Omnibar display to the current path (mode==Breadcrumb,
+        // so refresh's path-overwrite guard does not apply).
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_origin = None;
         if focus_list {
@@ -899,9 +968,10 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// 入力モードからパンくずモードへ戻るときの共通復帰処理。cue banner を消し、パンくず/
-    /// Omnibar へ現在パスを復元し、リストへフォーカスを戻す。呼び出し前に `omnibar_mode` を
-    /// [`OmnibarMode::Breadcrumb`] へ戻しておくこと（refresh のパス上書きガードを通すため）。
+    /// The common restore processing when returning from an input mode to breadcrumb mode. Removes
+    /// the cue banner, restores the current path to the breadcrumb / Omnibar and returns the focus
+    /// to the list. Before calling, set `omnibar_mode` back to [`OmnibarMode::Breadcrumb`] (so as
+    /// to pass refresh's path-overwrite guard).
     fn restore_path_mode(state: &mut WindowState) {
         Self::restore_path_display(state);
         if let Some(lv) = Self::active_list_view(state) {
@@ -909,23 +979,23 @@ impl OmnibarController {
         }
     }
 
-    /// [`restore_path_mode`](Self::restore_path_mode) のうち**表示の復帰だけ**を行う。
+    /// Does **only the display restore** part of [`restore_path_mode`](Self::restore_path_mode).
     ///
-    /// フォーカスを移動しないため、フォーカス喪失を契機とする復帰（`CBN_KILLFOCUS`）から
-    /// 呼べる。そこでリストへフォーカスを移すと、ユーザーがクリックした先からフォーカスを
-    /// 奪い返してしまう。
+    /// It does not move the focus, so it can be called from a restore triggered by focus loss
+    /// (`CBN_KILLFOCUS`). Moving the focus to the list there would take the focus back from where
+    /// the user clicked.
     fn restore_path_display(state: &mut WindowState) {
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_cue_banner(None);
         }
-        // 可視は呼び出し元の set_mode が既に確定させている。
+        // Visibility has already been settled by the caller's set_mode.
         StatusUiController::refresh_address_drive_bar(state, true);
     }
 
-    /// 編集モード中に COMBOBOX がフォーカスを失ったとき（#676）。
+    /// When the COMBOBOX loses focus during edit mode (#676).
     ///
-    /// 入力を破棄してパンくずへ戻す（Explorer / Files と同じ）。フォーカスは既に他所へ
-    /// 移っているので奪い返さない。
+    /// Discards the input and returns to the breadcrumb (the same as Explorer / Files). The focus
+    /// has already moved elsewhere, so it is not taken back.
     pub fn on_edit_focus_lost(state: &mut WindowState, window: HWND) {
         if state.ui.ui_components.omnibar_mode != OmnibarMode::Edit {
             return;
@@ -934,15 +1004,17 @@ impl OmnibarController {
         Self::restore_path_display(state);
     }
 
-    /// アクティブペインに結びつく一時モード（Command / Tabs / Go）を畳む。
+    /// Dismisses the transient modes bound to the active pane (Command / Tabs / Go).
     ///
-    /// **アクティブペインを移す入口**（対ペインへのフォーカス切替 #1404）が移る前に呼ぶ。
-    /// Filter / Search / Mark は起点の一覧に結びついている（[`OmnibarOrigin`]）ので、ペインを
-    /// 移っても畳まない——絞り込んだ一覧を見ながら反対側を操作できる（#2216）。TreeFilter は
-    /// 窓に 1 本の共有ツリーに作用するのでペインに関係なく畳まない（#1447）。Command / Tabs / Go は
-    /// 候補のドロップダウンで、アクティブペインだけ移すと帯に候補が残ったままになるため畳む。
-    /// 分類は [`mode_binding`](Self::mode_binding) の網羅 `match` なので、モードを足すと
-    /// 「何に結びつくか」をそこで決めるまで通らない。
+    /// Call this before an **entry point that moves the active pane** (focus switching to the
+    /// opposite pane, #1404) moves it. Filter / Search / Mark are bound to the origin's list
+    /// ([`OmnibarOrigin`]), so they are not dismissed when the pane moves — the opposite side can
+    /// be operated while looking at the filtered list (#2216). TreeFilter acts on the one shared
+    /// tree in the window, so it is not dismissed regardless of the pane (#1447). Command / Tabs /
+    /// Go are candidate dropdowns, and moving only the active pane would leave the candidates in
+    /// the band, so they are dismissed. The classification is an exhaustive `match` in
+    /// [`mode_binding`](Self::mode_binding), so adding a mode does not compile until "what it is
+    /// bound to" is decided there.
     pub fn dismiss_pane_unbound_modes(state: &mut WindowState, window: HWND) {
         let mode = state.ui.ui_components.omnibar_mode;
         if Self::is_transient(mode) && Self::mode_binding(mode) == ModeBinding::Pane {
@@ -950,32 +1022,38 @@ impl OmnibarController {
         }
     }
 
-    /// 一時的な入力モード（Filter / TreeFilter / Command / Search / Mark / Tabs）を、`keep` 以外なら畳む。
+    /// Dismisses the transient input modes (Filter / TreeFilter / Command / Search / Mark / Tabs)
+    /// unless they are `keep`.
     ///
-    /// モードは同時に 1 つしか立たない（`omnibar_mode` は単一の値）ので、「`keep` 以外を全部
-    /// 畳む」は「今のモードが `keep` でなければ畳む」と同じ。各 `activate_*` は自分のモードを
-    /// `keep` にして呼ぶ——自分は畳まず、`already` で入力を保持する。モードの外から「今のモードが
-    /// 何であれ畳んでから進む」入口（プリセットからのフィルター投入 #1356）は `activate` 経由で
-    /// ここを通る。
+    /// Only one mode is set at a time (`omnibar_mode` is a single value), so "dismiss everything
+    /// other than `keep`" is the same as "dismiss if the current mode is not `keep`". Each
+    /// `activate_*` calls it with its own mode as `keep` — it does not dismiss itself, and keeps
+    /// the input via `already`. An entry point from outside the modes that "dismisses whatever the
+    /// current mode is and then proceeds" (feeding a filter from a preset, #1356) passes through
+    /// here via `activate`.
     ///
-    /// `dismiss_*_if_active` を入口ごとに並べる形だと、モードを 1 つ足すたびに列挙漏れが起きる
-    /// （#1392 で `Tabs` を 2 か所落とし、#2219 で `activate_command` の Search 抜けが見つかった）。
-    /// 畳み方の対応表は [`fold_current_mode`](Self::fold_current_mode) の網羅 `match` 1 か所で、
-    /// モードを足すとそこで決めるまでコンパイルが通らない。
+    /// With `dismiss_*_if_active` lined up per entry point, every added mode would cause an
+    /// omission (#1392 dropped `Tabs` in two places, and #2219 found `activate_command` missing
+    /// Search). The table of how to dismiss is in one place, the exhaustive `match` of
+    /// [`fold_current_mode`](Self::fold_current_mode), and adding a mode does not compile until it
+    /// is decided there.
     ///
-    /// Edit は一時モードでない（`is_transient`）ので `keep` に関係なく畳まない——`deactivate_edit`
-    /// は入力を捨てるだけで、続く `set_mode` と `set_path("")` が同じ後始末をする。加えて
-    /// `deactivate_edit` は `restore_path_mode` で一覧へフォーカスを移すため、通すと直後の
-    /// `activate_*` が帯へ戻す往復が 1 つ増える（逆向きの Filter などから Edit へ入るときは
-    /// 相手側の後始末で同じ往復が起きる。これは従来どおりで、ここでは増やさないだけ）。
+    /// Edit is not a transient mode (`is_transient`), so it is not dismissed regardless of `keep`
+    /// — `deactivate_edit` only discards the input, and the following `set_mode` and
+    /// `set_path("")` do the same cleanup. In addition, `deactivate_edit` moves the focus to the
+    /// list through `restore_path_mode`, so passing it through would add one more round trip in
+    /// which the immediately following `activate_*` returns the focus to the band (when entering
+    /// Edit from Filter and the like in the opposite direction, the other side's cleanup causes the
+    /// same round trip. That is as before, and here it is merely not increased).
     fn dismiss_transient_modes_except(state: &mut WindowState, window: HWND, keep: OmnibarMode) {
         let mode = state.ui.ui_components.omnibar_mode;
         if mode != keep && Self::is_transient(mode) {
             if mode == OmnibarMode::TreeFilter {
-                // 次のモードへ移るための後始末ではツリーへフォーカスを送らない（#1447）。送ると
-                // 同期の `ILVN_GOT_FOCUS` で `last_focused_pane` が TreeView に変わり、一覧から
-                // `:` で開いたパレットが一覧向けのコマンドを候補から落とす。ツリーへ戻すのは
-                // `Esc`（`fold_current_mode`）だけ。
+                // The cleanup for moving to the next mode does not send the focus to the tree
+                // (#1447). Sending it would change `last_focused_pane` to TreeView through the
+                // synchronous `ILVN_GOT_FOCUS`, and a palette opened from the list with `:` would
+                // drop the list-oriented commands from its candidates. Only `Esc`
+                // (`fold_current_mode`) returns the focus to the tree.
                 Self::deactivate_tree_filter_inner(state, window, false);
             } else {
                 Self::fold_current_mode(state, window);
@@ -983,11 +1061,13 @@ impl OmnibarController {
         }
     }
 
-    /// 一時的な入力モード（Filter / TreeFilter / Command / Search / Mark / Tabs）か。
+    /// Whether this is a transient input mode (Filter / TreeFilter / Command / Search / Mark /
+    /// Tabs).
     ///
-    /// Breadcrumb は既定の姿、Edit は「同じ帯のもう 1 つの姿」（[`OmnibarMode`] の doc）で、
-    /// 別モードへ入るときに畳む対象ではない。`match` は網羅なので、モードを足すと
-    /// 「activate 系が畳む相手か」をここで決めるまで通らない。
+    /// Breadcrumb is the default appearance and Edit is "the other appearance of the same band"
+    /// (the doc of [`OmnibarMode`]); neither is something to dismiss when entering another mode.
+    /// The `match` is exhaustive, so adding a mode does not compile until "whether the activate
+    /// functions dismiss it" is decided here.
     fn is_transient(mode: OmnibarMode) -> bool {
         match mode {
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => false,
@@ -1001,21 +1081,24 @@ impl OmnibarController {
         }
     }
 
-    /// モードが何に結びつくか（[`ModeBinding`]）。
+    /// What a mode is bound to ([`ModeBinding`]).
     ///
-    /// - [`Origin`](ModeBinding::Origin)（Filter / Search / Mark）: 入力が起点の一覧に作用する。
-    ///   **アクティブペインが移っても畳まない**（絞り込んだ一覧を見ながら反対側を操作できる,
-    ///   #2216）代わりに、**起点の一覧が消えた・別の場所へ移ったら畳む**（`on_model_rebuilt` /
-    ///   `dismiss_if_origin_gone`）。
-    /// - [`Pane`](ModeBinding::Pane)（Command / Tabs / Go）: 候補のドロップダウンで一覧に作用しないため
-    ///   逆——ペインが移れば畳み、起点の再列挙では畳まない。
-    /// - [`Tree`](ModeBinding::Tree)（TreeFilter, #1447）: 作用先は窓に 1 本の共有ツリー。
-    ///   ペイン切替でも起点の再構築・消失でも畳まない。
-    /// - [`Unbound`](ModeBinding::Unbound)（Breadcrumb / Edit）: そもそも畳む対象でない
-    ///   （`is_transient`）。
+    /// - [`Origin`](ModeBinding::Origin) (Filter / Search / Mark): the input acts on the origin's
+    ///   list. It is **not dismissed when the active pane moves** (the opposite side can be
+    ///   operated while looking at the filtered list, #2216), and instead is **dismissed when the
+    ///   origin's list disappears or moves to another place** (`on_model_rebuilt` /
+    ///   `dismiss_if_origin_gone`).
+    /// - [`Pane`](ModeBinding::Pane) (Command / Tabs / Go): these are candidate dropdowns that do
+    ///   not act on the list, so the reverse — dismissed when the pane moves, and not dismissed by
+    ///   a re-listing of the origin.
+    /// - [`Tree`](ModeBinding::Tree) (TreeFilter, #1447): the target is the one shared tree in the
+    ///   window. Not dismissed by a pane switch, nor by a rebuild or disappearance of the origin.
+    /// - [`Unbound`](ModeBinding::Unbound) (Breadcrumb / Edit): not something to dismiss in the
+    ///   first place (`is_transient`).
     ///
-    /// この 3 か所（ペイン切替の分類・起点消失の門番・再列挙の門番）が以前は別々の非網羅
-    /// `matches!` だったため、モードを足しても黙って通った（#1392 で `Tabs` を落とした型）。
+    /// These three places (the pane-switch classification, the origin-disappearance gatekeeper and
+    /// the re-listing gatekeeper) used to be separate, non-exhaustive `matches!`, so adding a mode
+    /// passed silently (the same kind as dropping `Tabs` in #1392).
     fn mode_binding(mode: OmnibarMode) -> ModeBinding {
         match mode {
             OmnibarMode::Breadcrumb | OmnibarMode::Edit => ModeBinding::Unbound,
@@ -1025,18 +1108,21 @@ impl OmnibarController {
         }
     }
 
-    /// 今のモードを畳んでパンくずへ戻す。モードごとの後始末（`deactivate_*`）の対応表はここ
-    /// （#2219 / #2225）。`Esc`（`KeyboardHandler::handle_escape_key`）はこれを 1 回呼ぶだけで、
-    /// activate 系は `dismiss_transient_modes_except`、対ペインへの切替は
-    /// [`dismiss_pane_unbound_modes`](Self::dismiss_pane_unbound_modes) を通ってここへ来る。
+    /// Dismisses the current mode and returns to the breadcrumb. The table of per-mode cleanup
+    /// (`deactivate_*`) is here (#2219 / #2225). `Esc` (`KeyboardHandler::handle_escape_key`) just
+    /// calls this once; the activate functions come here through
+    /// `dismiss_transient_modes_except`, and the switch to the opposite pane through
+    /// [`dismiss_pane_unbound_modes`](Self::dismiss_pane_unbound_modes).
     ///
-    /// 起点の一覧が消えた・移ったときに畳む経路だけは `fold_pane_bound_mode` が別に持つ——
-    /// あちらはフォーカスを一覧へ戻すかを呼び出し側が選ぶ（`focus_list`）ため `deactivate_*_inner`
-    /// を直に呼ぶ。対象は [`mode_binding`](Self::mode_binding) が
-    /// [`Origin`](ModeBinding::Origin) のモードに限られ、そちらの `match` も網羅。
+    /// Only the route that dismisses when the origin's list disappears or moves is held separately
+    /// by `fold_pane_bound_mode` — there the caller chooses whether to return the focus to the
+    /// list (`focus_list`), so it calls `deactivate_*_inner` directly. Its targets are limited to
+    /// the modes that [`mode_binding`](Self::mode_binding) classifies as
+    /// [`Origin`](ModeBinding::Origin), and that `match` is exhaustive too.
     ///
-    /// 畳んだら `true`。Breadcrumb は畳む相手が無いので何もせず `false`——`Esc` はこれで
-    /// 「モード解除で消費した」か「終了確認へ進む」かを分ける。
+    /// Returns `true` if it dismissed something. Breadcrumb has nothing to dismiss, so it does
+    /// nothing and returns `false` — `Esc` uses this to tell "consumed by clearing the mode" from
+    /// "proceed to the exit confirmation".
     pub fn fold_current_mode(state: &mut WindowState, window: HWND) -> bool {
         match state.ui.ui_components.omnibar_mode {
             OmnibarMode::Breadcrumb => return false,
@@ -1052,13 +1138,14 @@ impl OmnibarController {
         true
     }
 
-    // ===== ツリー絞り込み（#1447 / OmnibarMode::TreeFilter）=====
+    // ===== Tree filter (#1447 / OmnibarMode::TreeFilter) =====
 
-    /// `/` の入口。ツリーにフォーカスがある（かつツリーが表示中）ならツリー絞り込み
-    /// （[`activate_tree_filter`](Self::activate_tree_filter)）、それ以外は一覧の絞り込み
-    /// （[`activate`](Self::activate)）へ入る。
+    /// The entry point for `/`. If the tree has the focus (and the tree is shown), enters the tree
+    /// filter ([`activate_tree_filter`](Self::activate_tree_filter)); otherwise enters the list
+    /// filter ([`activate`](Self::activate)).
     ///
-    /// 振り分けの基準は `last_focused_pane`（削除・コピーなど「対象を取る」コマンドと同じ選び方）。
+    /// The dispatch criterion is `last_focused_pane` (chosen the same way as for commands that
+    /// "take a target", such as delete and copy).
     pub fn activate_for_focus(state: &mut WindowState, window: HWND) {
         let tree_focused = state.ui.layout_state.show_tree_view
             && state.ui.layout_state.last_focused_pane == FocusedPane::TreeView;
@@ -1069,18 +1156,21 @@ impl OmnibarController {
         }
     }
 
-    /// ツリー絞り込みモードか。
+    /// Whether this is tree filter mode.
     pub fn is_tree_filter_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::TreeFilter
     }
 
-    /// ツリー絞り込みモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
-    /// 既にツリー絞り込みモードなら入力欄へフォーカスを戻して全選択するだけ（照合語は保つ）。
+    /// Enters tree filter mode. Empties the Omnibar, shows the cue banner and focuses it. If it is
+    /// already in tree filter mode, it only returns the focus to the input field and selects all
+    /// (the matching word is kept).
     ///
-    /// Filter と違って起点（[`OmnibarOrigin`]）は記録しない——作用先は窓に 1 本の共有ツリーで、
-    /// 一覧のペインやタブに結びつかない（[`ModeBinding::Tree`]）。
+    /// Unlike Filter, it does not record an origin ([`OmnibarOrigin`]) — the target is the one
+    /// shared tree in the window and is not bound to a list's pane or tab
+    /// ([`ModeBinding::Tree`]).
     pub fn activate_tree_filter(state: &mut WindowState, window: HWND) {
-        // 他モードから直接来た場合に前モードの後始末を飛ばさない（`activate` と同じ）。
+        // When coming directly from another mode, do not skip the previous mode's cleanup (the
+        // same as `activate`).
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::TreeFilter);
         let already = Self::is_tree_filter_active(state);
         Self::set_mode(state, window, OmnibarMode::TreeFilter);
@@ -1090,15 +1180,17 @@ impl OmnibarController {
         if !already {
             ab.set_path("");
             ab.set_cue_banner(Some(&crate::fl!("omnibar-tree-filter-placeholder")));
-            // 履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止。Filter と同じ）。
+            // Close the history dropdown if it is shown (to avoid a clash of meaning; the same as
+            // Filter).
             ab.close_dropdown();
         }
         ab.set_focus();
         ab.select_all();
     }
 
-    /// 入力テキストが変わったとき（`CBN_EDITCHANGE`）に呼ぶ。ツリーへ照合語を適用し、
-    /// アイコン解決と状態バーを更新する。空白だけなら解除（全ノード表示）。
+    /// Call when the input text changes (`CBN_EDITCHANGE`). Applies the matching word to the tree
+    /// and updates icon resolution and the status bar. Whitespace only clears it (shows all
+    /// nodes).
     pub fn on_tree_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -1112,48 +1204,52 @@ impl OmnibarController {
         if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
             tv.set_tree_filter(arg);
         }
-        // 可視集合が変わったので、絞り込み後の表示でロール解決（アイコン）を張り直す（#642 と同型）。
+        // The visible set changed, so re-seed role resolution (icons) on the display after
+        // filtering (the same kind as #642).
         TreeController::submit_role_resolves_for_visible_tree_nodes(state);
         StatusUiController::update_status_bar(state);
     }
 
-    /// ツリーのルート再構築（`rebuild_tree_roots`）でモデルが作り直されたあとに呼び、
-    /// ツリー絞り込み中なら入力欄の照合語を新しいモデルへ掛け直す。モードが違えば何もしない。
+    /// Call after the model has been rebuilt by the tree's root rebuild (`rebuild_tree_roots`);
+    /// if a tree filter is active, re-applies the input field's matching word to the new model.
+    /// Does nothing if the mode differs.
     pub fn reapply_tree_filter(state: &mut WindowState) {
         if Self::is_tree_filter_active(state) {
             Self::on_tree_query_changed(state);
         }
     }
 
-    /// 絞り込みを維持したままツリーへフォーカスを移す（`Enter` / `Shift+Enter`。モードは
-    /// TreeFilter のまま。一覧の Filter の `Enter` と同型）。
+    /// Moves the focus to the tree while keeping the filter (`Enter` / `Shift+Enter`; the mode
+    /// stays TreeFilter; the same kind as the list Filter's `Enter`).
     pub fn focus_tree_keeping_filter(state: &WindowState) {
         if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
             tv.set_focus();
         }
     }
 
-    /// ツリーを非表示にしたとき（メニューの［フォルダーツリー］・設定の反映）に呼ぶ。
-    /// ツリー絞り込み中なら畳む（#1447）。
+    /// Call when the tree is hidden (the menu's [Folder Tree], applying the settings). Dismisses
+    /// the tree filter if it is active (#1447).
     ///
-    /// [`ModeBinding::Tree`] はペイン切替でも一覧の再構築でも畳まない分類なので、ツリー自体が
-    /// 消える経路はここで明示的に畳む。残すと帯の打鍵が見えないツリーを絞り込み、`Enter` /
-    /// `Esc` が非表示のツリーへフォーカスを送ってキー入力が吸われる。フォーカスは呼び出し側が
-    /// 一覧へ戻すので、ここでは動かさない。
+    /// [`ModeBinding::Tree`] is a classification that is dismissed neither by a pane switch nor by
+    /// a list rebuild, so the route where the tree itself disappears dismisses it explicitly here.
+    /// If it were left, keystrokes in the band would filter an invisible tree, and `Enter` /
+    /// `Esc` would send the focus to the hidden tree and the key input would be swallowed. The
+    /// caller returns the focus to the list, so it is not moved here.
     pub fn dismiss_tree_filter_for_hidden_tree(state: &mut WindowState, window: HWND) {
         if Self::is_tree_filter_active(state) {
             Self::deactivate_tree_filter_inner(state, window, false);
         }
     }
 
-    /// ツリー絞り込みモードを抜ける（パスモードへ戻る）。絞り込みを解除し、Omnibar へ現在パスを
-    /// 復元し、ツリーへフォーカスを戻して現在地を表示する。
+    /// Leaves tree filter mode (back to path mode). Clears the filter, restores the current path to
+    /// the Omnibar, returns the focus to the tree and shows the current location.
     pub fn deactivate_tree_filter(state: &mut WindowState, window: HWND) {
         Self::deactivate_tree_filter_inner(state, window, true);
     }
 
-    /// [`deactivate_tree_filter`](Self::deactivate_tree_filter) の本体。`focus_tree` が偽なら
-    /// フォーカスを動かさない。`omnibar_origin` は触らない（TreeFilter は起点を使わない）。
+    /// The body of [`deactivate_tree_filter`](Self::deactivate_tree_filter). If `focus_tree` is
+    /// false, the focus is not moved. It does not touch `omnibar_origin` (TreeFilter does not use
+    /// an origin).
     fn deactivate_tree_filter_inner(state: &mut WindowState, window: HWND, focus_tree: bool) {
         if let Some(tv) = state.ui.tree_view_state.view.as_ref() {
             tv.set_tree_filter(None);
@@ -1163,9 +1259,10 @@ impl OmnibarController {
         if focus_tree {
             Self::focus_tree_keeping_filter(state);
         }
-        // 絞り込み中は隠れていた現在地を、全ノード表示へ戻ったツリーで見せる。ただしツリー
-        // 選択のロック中（#1898）は揃えない——絞り込みで選んだノードがロックした選択で、
-        // 現在地へ戻すとそれを奪う。
+        // Show the current location, which was hidden during filtering, in the tree that is back to
+        // showing all nodes. However, do not realign while the tree selection is locked (#1898) —
+        // the node chosen by filtering is the locked selection, and returning to the current
+        // location would take it away.
         if !TreeController::is_locked(state) {
             TreeController::sync_tree_with_current_path(state, window);
         }
@@ -1173,14 +1270,16 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
+    // ===== Command palette (#42 / OmnibarMode::Command) =====
 
-    /// コマンドパレットを起動する。Omnibar を空にし、全コマンドを候補としてドロップダウンに出す。
+    /// Starts the command palette. Empties the Omnibar and shows all commands as candidates in the
+    /// dropdown.
     pub fn activate_command(state: &mut WindowState, window: HWND) {
-        // フィルターが有効な状態（'/' フィルター→Enter でリストへ戻り Filter モードのままの経路）から
-        // 遷移する場合は、先に前モードの cleanup を通す。これを怠ると Command 上書き後の
-        // deactivate_command() で `lv.set_filter(None)` が通らず、Path モードなのにリストが隠れ
-        // フィルター状態で残る。他モードも同じ（Search を落としていた: #2219）。
+        // When transitioning from a state in which a filter is active (the route where '/' filter
+        // → Enter returns to the list and stays in Filter mode), run the previous mode's cleanup
+        // first. Neglecting this means `lv.set_filter(None)` is not reached in deactivate_command()
+        // after Command overwrites it, and the list stays hidden in the filtered state although in
+        // Path mode. The same goes for the other modes (Search was being dropped: #2219).
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Command);
         Self::set_mode(state, window, OmnibarMode::Command);
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
@@ -1189,19 +1288,19 @@ impl OmnibarController {
             ab.set_focus();
             ab.select_all();
         }
-        // 名指しできるユーザー定義コマンド（#1344）は**開いたときに 1 度だけ**解決する
-        // （`ConfigRepository::load` はキャッシュを持たず、打鍵ごとに呼ぶと UI スレッドで
-        // config.toml の読み込みと TOML 解析が走る）。
+        // User commands that can be named (#1344) are resolved **only once, when opened**
+        // (`ConfigRepository::load` has no cache, and calling it on every keystroke would run
+        // reading config.toml and TOML parsing on the UI thread).
         state.ui.ui_components.omnibar_user_commands = Self::resolve_user_commands(state);
-        // 空クエリ = 全コマンドを候補投入。
+        // An empty query = feed all commands as candidates.
         Self::populate_command_candidates(state, "");
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.show_dropdown();
         }
     }
 
-    /// コマンドモードで入力が変わったとき（`CBN_EDITCHANGE`）に呼ぶ。照合語でファジー絞り込みして
-    /// 候補ドロップダウンを更新する。
+    /// Call when the input changes in command mode (`CBN_EDITCHANGE`). Fuzzy-filters by the
+    /// matching word and updates the candidate dropdown.
     pub fn on_command_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -1216,30 +1315,32 @@ impl OmnibarController {
         }
     }
 
-    /// 現在選択中（未選択なら先頭）のコマンドを実行する。コマンドモードを抜けてから
-    /// id を [`CommandHandler`] へ渡し、既存のディスパッチへ合流させる。
+    /// Executes the currently selected command (the first one if none is selected). Leaves command
+    /// mode, then passes the id to [`CommandHandler`] to join the existing dispatch.
     ///
-    /// **`WM_COMMAND` を自窓へ送らず、ディスパッチャーを直に呼ぶ**（#1896）。ここは
-    /// `&mut WindowState` を握っており、送ると受け側の `WM_COMMAND` 腕が `GWLP_USERDATA` から
-    /// もう 1 本の `&mut WindowState` を作って排他参照が重なる。入口の 1 つ（候補クリックの
-    /// `CBN_SELENDOK`）はそもそも `CommandHandler::handle` の中なので、送ると `WM_COMMAND` の
-    /// 中から `WM_COMMAND` を送る形にもなっていた。
+    /// **It calls the dispatcher directly instead of sending `WM_COMMAND` to its own window**
+    /// (#1896). This holds `&mut WindowState`, and sending would make the receiving side's
+    /// `WM_COMMAND` arm create another `&mut WindowState` from `GWLP_USERDATA`, overlapping
+    /// exclusive references. One of the entry points (the candidate click's `CBN_SELENDOK`) is
+    /// already inside `CommandHandler::handle`, so sending would also have meant sending
+    /// `WM_COMMAND` from within `WM_COMMAND`.
     ///
-    /// ユーザー定義コマンド（#1344）だけはコマンド id を経由せず、**エイリアスで**
-    /// [`UserCommandController::run_by_alias`] を呼ぶ。候補はパレットを開いた時点の
-    /// スナップショットで、ここへ来るまでに config が外部編集されうる——並び順 index を
-    /// 送ると、同じ位置に別の登録が入れ替わっていたときに画面で選んだのとは違う外部
-    /// プロセスが起動する。
+    /// Only user commands (#1344) skip the command id and call
+    /// [`UserCommandController::run_by_alias`] **by alias**. The candidates are a snapshot taken
+    /// when the palette was opened, and the config can be edited externally before we get here —
+    /// if the sort-order index were sent, then when a different registration has taken the same
+    /// position, an external process different from the one chosen on screen would be launched.
     ///
-    /// **コマンドが走るとき、フォーカスは必ず一覧にある**（#2079 / #2087）。先に
-    /// [`deactivate_command`](Self::deactivate_command) → `restore_path_mode` → `lv.set_focus()`
-    /// を通し、本物の `SetFocus` は `WM_SETFOCUS` → `ILVN_GOT_FOCUS`（`notify_parent` は
-    /// `SendMessageW`）を**同期に**起こして `handle_got_focus` が `last_focused_pane = ListView`
-    /// にしてから、`CommandHandler::handle` が呼ばれる。したがってパレット経由のコマンドは、
-    /// パレットを開く前にツリーへフォーカスを置いていても常に**一覧の選択**を対象にする——
-    /// `Scope::List` を掲載条件にしないことを「ツリー選択へ届く」根拠にしてはいけない。
-    /// 順序（フォーカス復帰 → 実行）は下のテストが固定し、`GOT_FOCUS` → `last_focused_pane`
-    /// の側は `listview_notify_handler::handle_got_focus` が持つ。
+    /// **When a command runs, the focus is always on the list** (#2079 / #2087). It first goes
+    /// through [`deactivate_command`](Self::deactivate_command) → `restore_path_mode` →
+    /// `lv.set_focus()`; the real `SetFocus` raises `WM_SETFOCUS` → `ILVN_GOT_FOCUS`
+    /// (`notify_parent` is `SendMessageW`) **synchronously**, and `handle_got_focus` sets
+    /// `last_focused_pane = ListView`, and only then is `CommandHandler::handle` called. A command
+    /// via the palette therefore always targets **the list's selection**, even if the focus was on
+    /// the tree before the palette was opened — not making `Scope::List` a listing condition must
+    /// not be taken as the ground for "it reaches the tree selection". The order (focus restore →
+    /// execution) is pinned by the test below, and the `GOT_FOCUS` → `last_focused_pane` side is
+    /// held by `listview_notify_handler::handle_got_focus`.
     ///
     /// [`UserCommandController::run_by_alias`]: crate::presentation::windows::window_state::UserCommandController::run_by_alias
     pub fn execute_selected_command(state: &mut WindowState, window: HWND) {
@@ -1258,7 +1359,8 @@ impl OmnibarController {
             .omnibar_command_results
             .get(sel)
             .cloned();
-        // 先にモードを畳んでから実行する（実行がナビゲーション等を伴っても状態が整合するように）。
+        // Dismiss the mode first, then execute (so that the state stays consistent even if the
+        // execution involves navigation and the like).
         Self::deactivate_command(state, window);
         match target {
             Some(PaletteTarget::Builtin(id)) => unsafe {
@@ -1276,25 +1378,27 @@ impl OmnibarController {
         }
     }
 
-    /// コマンドモードを抜けてパスモードへ戻す。候補リストを消して履歴を復元し、パスを書き戻す。
+    /// Leaves command mode and returns to path mode. Clears the candidate list, restores the
+    /// history and writes the path back.
     pub fn deactivate_command(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_command_results.clear();
         state.ui.ui_components.omnibar_user_commands.clear();
-        // 候補で差し替えたリストを片付け、履歴ドロップダウンを復元する。
+        // Clean up the list swapped in for the candidates and restore the history dropdown.
         Self::rebuild_history_items(state);
         Self::restore_path_mode(state);
     }
 
-    // ===== タブ一覧（#1392 / OmnibarMode::Tabs）=====
+    // ===== Tab list (#1392 / OmnibarMode::Tabs) =====
 
-    /// タブ一覧を開く。Omnibar を空にし、開いているタブ（最終アクティブ順・現在のタブを除く）と
-    /// 閉じたタブ（#1343）を候補としてドロップダウンに出す。
+    /// Opens the tab list. Empties the Omnibar and shows the open tabs (in last-active order,
+    /// excluding the current tab) and the closed tabs (#1343) as candidates in the dropdown.
     ///
-    /// 器はコマンドパレット（[`activate_command`](Self::activate_command)）と同じで、
-    /// 他モードから来たときの後始末も同じ順で通す。行の並びと絞り込みは
-    /// [`tab_list`](super::tab_list) が持つ（ここで組み立て直すと、モデルのテストが通っても
-    /// 実機の並びだけが別物になる——#1355 と同じ理由）。
+    /// The container is the same as the command palette's
+    /// ([`activate_command`](Self::activate_command)), and the cleanup when coming from another
+    /// mode goes through in the same order. The row order and filtering are held by
+    /// [`tab_list`](super::tab_list) (rebuilding them here would make only the order on a real
+    /// machine differ even though the model's tests pass — the same reason as #1355).
     pub fn activate_tabs(state: &mut WindowState, window: HWND) {
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Tabs);
         Self::set_mode(state, window, OmnibarMode::Tabs);
@@ -1304,7 +1408,7 @@ impl OmnibarController {
             ab.set_focus();
             ab.select_all();
         }
-        // 行は開いたときに 1 度だけ組む（`omnibar_tab_rows` の doc）。
+        // Build the rows only once, when opened (the doc of `omnibar_tab_rows`).
         state.ui.ui_components.omnibar_tab_rows =
             super::tab_list::collect_rows(&state.ui.pane_manager);
         Self::populate_tab_candidates(state, "");
@@ -1313,8 +1417,8 @@ impl OmnibarController {
         }
     }
 
-    /// タブ一覧モードで入力が変わったとき（`CBN_EDITCHANGE`）に呼ぶ。照合語で絞り込んで
-    /// 候補ドロップダウンを更新する。
+    /// Call when the input changes in tab list mode (`CBN_EDITCHANGE`). Filters by the matching
+    /// term and updates the candidate dropdown.
     pub fn on_tabs_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -1329,18 +1433,19 @@ impl OmnibarController {
         }
     }
 
-    /// 現在選択中（未選択なら先頭）の行へ跳ぶ。モードを畳んでから、開いているタブなら
-    /// [`tab_ops::jump_to_tab`]、閉じたタブなら記録を取り出して
-    /// [`tab_ops::reopen_closed_entry`] へ渡す。
+    /// Jumps to the currently selected row (the first one if none is selected). After dismissing
+    /// the mode, for an open tab calls [`tab_ops::jump_to_tab`], and for a closed tab takes out the
+    /// record and passes it to [`tab_ops::reopen_closed_entry`].
     ///
-    /// 行が持つのは同一性で、**ここで引き直す**——開いている間に届いた `AppMessage`
-    /// （#1991 の自動クローズ等）でそのタブが消えていれば何もしない。閉じたタブも
-    /// `index` の記録が表示したときのパスと違えば取りやめる（表示した行と違う場所を開くより、
-    /// 何もしないほうが正しい。履歴一覧 #1389 と同じ規則）。
+    /// What a row holds is an identity, and **it is looked up again here** — if that tab has
+    /// disappeared through an `AppMessage` that arrived while it was open (the auto-close of #1991
+    /// and the like), nothing is done. For a closed tab too, it is called off if the record at
+    /// `index` has a path different from the one shown (doing nothing is more correct than opening
+    /// a place different from the row that was shown. The same rule as the history list #1389).
     ///
-    /// 先に畳むのはコマンドパレットと同じ理由——`restore_path_mode` が一覧へフォーカスを
-    /// 戻してから切替に入るので、切替後のフォーカス移動（`TabFocus::ContentView`）が
-    /// 「隠れた一覧にフォーカスが残る」形にならない。
+    /// It dismisses first for the same reason as the command palette — `restore_path_mode`
+    /// returns the focus to the list before the switch begins, so the focus move after the switch
+    /// (`TabFocus::ContentView`) does not end up in the form "the focus stays on a hidden list".
     ///
     /// [`tab_ops::jump_to_tab`]: crate::presentation::keyboard::tab_ops::jump_to_tab
     /// [`tab_ops::reopen_closed_entry`]: crate::presentation::keyboard::tab_ops::reopen_closed_entry
@@ -1385,8 +1490,8 @@ impl OmnibarController {
         }
     }
 
-    /// タブ一覧モードを抜けてパンくずへ戻す。候補を消して履歴ドロップダウンを復元し、
-    /// パスを書き戻す（`deactivate_command` と同型）。
+    /// Leaves tab list mode and returns to the breadcrumb. Clears the candidates, restores the
+    /// history dropdown and writes the path back (the same kind as `deactivate_command`).
     pub fn deactivate_tabs(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_tab_results.clear();
@@ -1395,8 +1500,8 @@ impl OmnibarController {
         Self::restore_path_mode(state);
     }
 
-    /// 開いたときの行（`omnibar_tab_rows`）を絞り込んで COMBOBOX の候補リストを差し替え、
-    /// `omnibar_tab_results` を表示順で同期する。
+    /// Filters the rows from when it was opened (`omnibar_tab_rows`), swaps the COMBOBOX's
+    /// candidate list and syncs `omnibar_tab_results` in display order.
     fn populate_tab_candidates(state: &mut WindowState, query: &str) {
         use super::tab_list::filter_rows;
 
@@ -1411,10 +1516,11 @@ impl OmnibarController {
         }
     }
 
-    // ===== 場所へ移動（#1425 / OmnibarMode::Go）=====
+    // ===== Go to location (#1425 / OmnibarMode::Go) =====
 
-    /// 場所へ移動モード（#1425）へ入る。器と流れはタブ一覧（[`activate_tabs`](Self::activate_tabs)）
-    /// と同じで、候補は [`goto_list`](super::goto_list) が組む。
+    /// Enters go-to-location mode (#1425). The container and the flow are the same as the tab list
+    /// ([`activate_tabs`](Self::activate_tabs)), and the candidates are built by
+    /// [`goto_list`](super::goto_list).
     pub fn activate_go(state: &mut WindowState, window: HWND) {
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Go);
         Self::set_mode(state, window, OmnibarMode::Go);
@@ -1424,7 +1530,7 @@ impl OmnibarController {
             ab.set_focus();
             ab.select_all();
         }
-        // 行は開いたときに 1 度だけ組む（`omnibar_go_rows` の doc）。
+        // Build the rows only once, when opened (the doc of `omnibar_go_rows`).
         let sources = Self::gather_go_sources(state);
         state.ui.ui_components.omnibar_go_rows = super::goto_list::collect_rows(&sources);
         Self::populate_go_candidates(state, "");
@@ -1433,11 +1539,13 @@ impl OmnibarController {
         }
     }
 
-    /// 候補源を集める。**応答待ちを起こしうる問い合わせはしない**——UI スレッドで開くたびに
-    /// 走るので、ボリュームラベル（`GetVolumeInformationW`）やピンのシェル表示名
-    /// （`pinned_display_name`）は引かない（ネットワークドライブ・NAS で数十秒止まる）。
-    /// ドライブは文字の列挙（`GetLogicalDrives`）、定番フォルダーは既知フォルダーの実パス
-    /// （存在は確かめない。`AppAliasSources::builtin` と同じ）と一度だけ組む表引きの表示名だけ。
+    /// Gathers the candidate sources. **It makes no query that could cause a wait for a
+    /// response** — it runs on the UI thread every time the mode opens, so it does not look up
+    /// volume labels (`GetVolumeInformationW`) or the shell display names of pins
+    /// (`pinned_display_name`) (a network drive or NAS stalls for tens of seconds). Drives are
+    /// only the enumeration of letters (`GetLogicalDrives`), and standard folders are only the real
+    /// paths of known folders (existence is not checked; the same as `AppAliasSources::builtin`)
+    /// and display names from a lookup table built just once.
     fn gather_go_sources(state: &WindowState) -> super::goto_list::GotoSources {
         use super::NavigationController;
         use super::goto_list::{BuiltinSource, DriveSource, GotoSources};
@@ -1446,8 +1554,9 @@ impl OmnibarController {
 
         let services = &state.services;
         let history = &services.history_manager;
-        // ドライブ行に併記する「入る場所」は、確定時の `navigate_to_drive` と同じ規則
-        // （`drive_entry_target`）で求める。設定の読み込みは開いたときの 1 回だけ。
+        // The "place it enters" written alongside a drive row is found by the same rule as
+        // `navigate_to_drive` at commit time (`drive_entry_target`). The settings are loaded only
+        // once, when opened.
         let remember = services
             .config_repository
             .as_ref()
@@ -1501,7 +1610,7 @@ impl OmnibarController {
         }
     }
 
-    /// 場所へ移動モードで入力が変わったとき（`CBN_EDITCHANGE`）に呼ぶ。
+    /// Call when the input changes in go-to-location mode (`CBN_EDITCHANGE`).
     pub fn on_go_query_changed(state: &mut WindowState) {
         let query = state
             .ui
@@ -1516,12 +1625,14 @@ impl OmnibarController {
         }
     }
 
-    /// 現在選択中（未選択なら先頭）の行の場所へ移動する。モードを畳んでから移動するのは
-    /// [`execute_selected_tab`](Self::execute_selected_tab) と同じ理由。移動先はその時点の
-    /// アクティブペイン。候補が無ければ畳むだけ。
+    /// Moves to the location of the currently selected row (the first one if none is selected).
+    /// It dismisses the mode before moving for the same reason as
+    /// [`execute_selected_tab`](Self::execute_selected_tab). The destination pane is the active one
+    /// at that moment. If there are no candidates, it only dismisses.
     ///
-    /// 行の指す先は文字列（パス）かドライブ文字で、開いている間に候補源が変わっても別の場所へは
-    /// 跳ばない。消えた場所なら通常のナビゲーションが「見つかりません」を返す。
+    /// What a row points at is a string (a path) or a drive letter, so even if the candidate
+    /// sources change while it is open, it does not jump to a different place. For a place that
+    /// has vanished, ordinary navigation returns "Path not found".
     pub fn execute_selected_go(state: &mut WindowState, window: HWND) {
         use super::NavigationController;
         use super::goto_list::GotoTarget;
@@ -1538,8 +1649,9 @@ impl OmnibarController {
         Self::deactivate_go(state, window);
         let pane_index = state.ui.pane_manager.active_pane_index();
         match target {
-            // 登録フォルダー・定番・履歴。ID ベースのクラウド（GD / Box）で未ログインなら、
-            // アドレス欄の Enter と同じくログイン確認を挟む（ログイン後にそこへ移動する）。
+            // Bookmarks, standard folders and history. For an ID-based cloud service (GD / Box)
+            // that is not signed in, insert the sign-in confirmation as with Enter in the address
+            // field (after signing in, it moves there).
             Some(GotoTarget::Path(path)) => {
                 let target = VirtualPath::from_string(&path);
                 if crate::presentation::keyboard::KeyboardHandler::confirm_id_based_login(
@@ -1555,8 +1667,8 @@ impl OmnibarController {
                     Some(String::new()),
                 );
             }
-            // ピン留めはホームのピン留め一覧と同じ開き方（サービスルートのログイン確認・
-            // ドライブのルートの #1350 入場）。
+            // A pin opens the same way as the Home Pinned list (the sign-in confirmation for a
+            // service root, the #1350 entry for a drive root).
             Some(GotoTarget::Pinned(path)) => {
                 crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
                     state, window, pane_index, &path,
@@ -1572,7 +1684,8 @@ impl OmnibarController {
         }
     }
 
-    /// 場所へ移動モードを抜けてパンくずへ戻す（`deactivate_tabs` と同型）。
+    /// Leaves go-to-location mode and returns to the breadcrumb (the same kind as
+    /// `deactivate_tabs`).
     pub fn deactivate_go(state: &mut WindowState, window: HWND) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_go_results.clear();
@@ -1581,8 +1694,8 @@ impl OmnibarController {
         Self::restore_path_mode(state);
     }
 
-    /// 開いたときの行（`omnibar_go_rows`）を絞り込んで COMBOBOX の候補リストを差し替え、
-    /// `omnibar_go_results` を表示順で同期する。
+    /// Filters the rows from when it was opened (`omnibar_go_rows`), swaps the COMBOBOX's
+    /// candidate list and syncs `omnibar_go_results` in display order.
     fn populate_go_candidates(state: &mut WindowState, query: &str) {
         let rows = super::goto_list::filter_rows(query, &state.ui.ui_components.omnibar_go_rows);
         state.ui.ui_components.omnibar_go_results = rows.iter().map(|r| r.target.clone()).collect();
@@ -1594,26 +1707,28 @@ impl OmnibarController {
         }
     }
 
-    // ===== 検索（#649 / OmnibarMode::Search）=====
+    // ===== Search (#649 / OmnibarMode::Search) =====
 
-    /// 検索モード（#649）が有効か。
+    /// Whether search mode (#649) is active.
     pub fn is_search_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Search
     }
 
-    /// 検索モードを起動する。Omnibar を空にし、cue banner を出してフォーカスする。
-    /// 既に検索モードで起点が今の一覧なら入力欄へフォーカスを戻すだけ（入力中の検索語を保持する）。
-    /// 別のペインへ移ってから押した場合は付け替える（[`activate`](Self::activate) と同じ）。
+    /// Starts search mode. Empties the Omnibar, shows the cue banner and focuses it. If it is
+    /// already in search mode and the origin is the current list, it only returns the focus to the
+    /// input field (the search term being typed is kept). If pressed after moving to another pane,
+    /// it rebinds (the same as [`activate`](Self::activate)).
     pub fn activate_search(state: &mut WindowState, window: HWND) {
-        // 他モードから遷移する場合は、先に前モードの cleanup を通す
-        // （activate_command と同じ理由: フィルター解除やコマンド候補の片付けを飛ばさない）。
+        // When transitioning from another mode, run the previous mode's cleanup first (the same
+        // reason as activate_command: do not skip clearing the filter or cleaning up the command
+        // candidates).
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Search);
         let already = Self::is_search_active(state) && Self::origin_is_displayed(state);
         if Self::is_search_active(state) && !already {
             Self::deactivate_search_inner(state, window, false);
         }
         Self::set_mode(state, window, OmnibarMode::Search);
-        // 同一ディレクトリ refresh で検索語を維持するための起点を記録する。
+        // Record the origin so that the search term is kept across a same-directory refresh.
         if !already {
             state.ui.ui_components.omnibar_origin = Self::capture_origin(state);
         }
@@ -1623,20 +1738,23 @@ impl OmnibarController {
         if !already {
             ab.set_path("");
             ab.set_cue_banner(Some(&crate::fl!("omnibar-search-placeholder")));
-            // 検索語入力中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
+            // Close the history dropdown if it is shown while typing a search term (to avoid a
+            // clash of meaning).
             ab.close_dropdown();
         }
         ab.set_focus();
         ab.select_all();
     }
 
-    /// 入力中の検索条件で検索を実行する（Enter 確定）。検索モードを畳んでから
-    /// `search://{起点フォルダー}?q={検索語}...` へナビゲートする（#482 基盤へ合流）。
-    /// 入力は `report type:image after:2026-01-01` のトークン文法で解釈する（#650）。
-    /// 条件が 1 つも取れなければ（空白のみ等）解除だけ行う。
+    /// Runs the search with the search condition being typed (confirmed with Enter). Dismisses
+    /// search mode, then navigates to `search://{origin_folder}?q={search_term}...` (joining the
+    /// #482 foundation). The input is interpreted by the token grammar, as in
+    /// `report type:image after:2026-01-01` (#650). If not a single condition can be taken (only
+    /// whitespace, etc.), it only clears.
     ///
-    /// 起点も移動先も**モードを始めたペイン**（#2216）。検索語を打っている途中で反対側のペインを
-    /// クリックしても、確定は始めた側で開く。起点のタブが既に無ければ解除だけ行う。
+    /// Both the origin and the destination are **the pane where the mode was started** (#2216).
+    /// Even if the opposite pane is clicked while typing the search term, the commit opens on the
+    /// side where it was started. If the origin's tab no longer exists, it only clears.
     pub fn execute_search(state: &mut WindowState, window: HWND) {
         let text = state
             .ui
@@ -1650,11 +1768,13 @@ impl OmnibarController {
             Self::deactivate_search(state, window);
             return;
         }
-        // 読めない正規表現（`m/^img` の閉じ忘れ等）はここで止める（#1444）。`NameMatcher::parse`
-        // は部分一致へ倒すので、そのまま進むと基底配下を全部走査した末に 0 件が返るだけで、
-        // 利用者には `/` が足りないという手掛かりが出ない。マークの確定（`execute_mark`）と
-        // 同じく、理由をトーストで知らせてモードを畳まず打ち直させる。**打鍵ごとに評価される
-        // 即時フィルターは対象外**——確定点が無く、隠れる行がその場で見えるので黙って倒す。
+        // Stop an unreadable regular expression (a forgotten closing of `m/^img`, etc.) here
+        // (#1444). `NameMatcher::parse` falls to a partial match, so going on would just return
+        // 0 items after scanning everything under the base, with no clue to the user that a `/` is
+        // missing. As with committing a mark (`execute_mark`), report the reason with a toast and
+        // have the user retype without dismissing the mode. **The instant filter, which is
+        // evaluated on every keystroke, is excluded** — it has no commit point and the hidden rows
+        // are visible on the spot, so it falls silently.
         if let Err(e) = NameMatcher::try_parse(&query.term) {
             Self::toast_name_pattern_error(state, &e);
             return;
@@ -1663,7 +1783,8 @@ impl OmnibarController {
             return;
         }
         let target = Self::resolve_origin(state).and_then(|origin| {
-            // 起点のタブが隠れていれば（通常はタブ切替の再構築で畳まれている）開く先が無い。
+            // If the origin's tab is hidden (normally the mode has been dismissed by the rebuild on
+            // a tab switch), there is nowhere to open.
             if !origin.displayed {
                 return None;
             }
@@ -1678,25 +1799,27 @@ impl OmnibarController {
                 .get_current_path();
             Some((origin.pane_index, search_target(current, query)))
         });
-        // 先にモードを畳んでからナビゲートする（execute_selected_command と同方針）。
+        // Dismiss the mode first, then navigate (the same policy as execute_selected_command).
         Self::deactivate_search(state, window);
         if let Some((pane_index, target)) = target {
             NavigationController::navigate_to_path(state, window, pane_index, target, None);
         }
     }
 
-    /// 現在フォルダー配下の空フォルダーを検索する（#941）。ツールメニュー / コマンドパレット
-    /// から起動し、`search://{現在フォルダー}?empty=folders` へ直接ナビゲートする（Omnibar へは
-    /// 入らない。条件が固定で打ち込む余地がないため）。
+    /// Searches for empty folders under the current folder (#941). Started from the Tools menu /
+    /// command palette, it navigates directly to `search://{current_folder}?empty=folders` (it does
+    /// not enter the Omnibar, because the condition is fixed and there is nothing to type).
     ///
-    /// 結果は最外殻の空フォルダーだけで、実体パスを持つ。そのまま複数選択して削除できる。
+    /// The results are only the outermost empty folders, and they have real-entity paths. They can
+    /// be multi-selected and deleted as they are.
     pub fn search_empty_folders(state: &mut WindowState, window: HWND) {
         let query = crate::domain::virtual_path::SearchQuery {
             empty_folders: true,
             ..Default::default()
         };
         let idx = state.ui.pane_manager.active_pane_index();
-        // 現在地が既に検索結果なら base を引き継ぐ（`search://` の入れ子を防ぐ）。
+        // If the current location is already a search result, inherit its base (to prevent nesting
+        // of `search://`).
         let Some(target) = state
             .ui
             .pane_manager
@@ -1709,9 +1832,11 @@ impl OmnibarController {
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
 
-    /// サブフォルダー平坦化トグル（#1424）。現在フォルダー配下の全項目を 1 枚に合流させる
-    /// `search://{現在フォルダー}?flatten=1` へ移動する／既に平坦化表示なら元フォルダーへ戻す。
-    /// [`search_empty_folders`](Self::search_empty_folders) と同じく Omnibar へは入らず直接ナビゲートする。
+    /// The subfolder flattening toggle (#1424). Moves to `search://{current_folder}?flatten=1`,
+    /// which merges all items under the current folder into one sheet, or returns to the original
+    /// folder if the flattened display is already shown. As with
+    /// [`search_empty_folders`](Self::search_empty_folders), it navigates directly without entering
+    /// the Omnibar.
     pub fn toggle_flatten(state: &mut WindowState, window: HWND) {
         let idx = state.ui.pane_manager.active_pane_index();
         let Some(target) = state
@@ -1726,13 +1851,15 @@ impl OmnibarController {
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
 
-    /// 保存したフィルター（#1451）の条件で検索する。Omnibar モードには入らず、アクティブ
-    /// ペインの現在地から直接 `search://` へ移動する（[`search_empty_folders`](Self::search_empty_folders)
-    /// と同じ形——固定条件を打ち込む余地がないため）。
+    /// Searches with the condition of a saved filter (#1451). It does not enter an Omnibar mode,
+    /// and moves directly to `search://` from the active pane's current location (the same form as
+    /// [`search_empty_folders`](Self::search_empty_folders) — because there is nothing fixed to
+    /// type).
     ///
-    /// 条件が 1 つも取れなければ（空文字・空白のみの登録）何もしない。読めない名前パターン
-    /// （`m/…/` の閉じ忘れ等）は [`execute_search`](Self::execute_search) と同じくトーストで
-    /// 知らせて移動しない。
+    /// If not a single condition can be taken (a registration of an empty string or only
+    /// whitespace), it does nothing. An unreadable name pattern (a forgotten closing of `m/…/`,
+    /// etc.) is reported with a toast, as in [`execute_search`](Self::execute_search), and it does
+    /// not move.
     pub fn search_with_query(state: &mut WindowState, window: HWND, text: &str) {
         let query = crate::domain::virtual_path::SearchQuery::parse_omnibar_text(text);
         if query.is_empty() {
@@ -1758,13 +1885,14 @@ impl OmnibarController {
         NavigationController::navigate_to_path(state, window, idx, target, None);
     }
 
-    /// 読めない除外パターン（`exclude:a/b` のように途中に区切りがある、#1400）での確定を
-    /// トーストで断る。断ったら真。
+    /// Refuses, with a toast, a commit with an unreadable exclude pattern (a separator in the
+    /// middle, as in `exclude:a/b`, #1400). Returns true if it refused.
     ///
-    /// トークン文法の規約どおり `parse_omnibar_text` は読めない値を条件なしへ倒すので、その
-    /// まま進むと除外したつもりの配下が結果に並び、利用者には除外が効いていない理由が見えない。
-    /// 読めない正規表現（#1444）と同じく確定点で知らせる。文言は「除外してコピー / 移動」
-    /// （#1406）と同じ文法の同じ誤りなので共有する。
+    /// As the token grammar's convention has `parse_omnibar_text` drop an unreadable value to "no
+    /// condition", going on would line up in the results the things under what the user meant to
+    /// exclude, and the user could not see why the exclusion is not working. As with an unreadable
+    /// regular expression (#1444), it is reported at the commit point. The wording is shared,
+    /// because it is the same mistake in the same grammar as "copy / move with exclusion" (#1406).
     fn refuse_unreadable_exclude(state: &mut WindowState, text: &str) -> bool {
         let Some(pattern) =
             crate::domain::virtual_path::SearchQuery::unreadable_exclude_pattern(text)
@@ -1780,13 +1908,15 @@ impl OmnibarController {
         true
     }
 
-    /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
+    /// Leaves search mode and returns to path mode. Restores the current path to the Omnibar and
+    /// returns the focus to the list.
     pub fn deactivate_search(state: &mut WindowState, window: HWND) {
         Self::deactivate_search_inner(state, window, true);
     }
 
-    /// [`deactivate_search`](Self::deactivate_search) の本体。`focus_list` が偽ならフォーカスを
-    /// 動かさない（背景にいる起点の再構築で畳むとき。[`on_model_rebuilt`](Self::on_model_rebuilt)）。
+    /// The body of [`deactivate_search`](Self::deactivate_search). If `focus_list` is false, the
+    /// focus is not moved (when dismissing on the rebuild of an origin that is in the background;
+    /// [`on_model_rebuilt`](Self::on_model_rebuilt)).
     fn deactivate_search_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_origin = None;
@@ -1797,28 +1927,31 @@ impl OmnibarController {
         }
     }
 
-    // ===== パターン一括マーク（#860 / OmnibarMode::Mark）=====
+    // ===== Bulk pattern marking (#860 / OmnibarMode::Mark) =====
 
-    /// マークモード（#860）が有効か。
+    /// Whether mark mode (#860) is active.
     pub fn is_mark_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Mark
     }
 
-    /// マークモードを起動する（`G`）。**直前に確定したパターンを入力欄へ復元し全選択**して
-    /// おく。そのまま Enter で再適用でき、打ち始めれば 1 打鍵目で置き換わる。
+    /// Starts mark mode (`G`). **Restores the pattern committed last time to the input field and
+    /// selects all**. Enter re-applies it as is, and if the user starts typing, the first
+    /// keystroke replaces it.
     ///
-    /// 記憶したパターンを入力欄という見える場所へ出すことで、`mark-pattern-toggle` が何に
-    /// 効くかをここで確認できる。既にマークモードなら入力欄へフォーカスを戻すだけ（入力中の
-    /// パターンを保持する）。
+    /// By putting the remembered pattern in a visible place, the input field, what
+    /// `mark-pattern-toggle` acts on can be confirmed here. If it is already in mark mode, it only
+    /// returns the focus to the input field (the pattern being typed is kept).
     ///
-    /// **名前付きプリセット（#1487）はここには出さない。** 呼び出しは
-    /// [`mark_preset_menu`](super::mark_preset_menu) のポップアップが担う——理由（キーボードで
-    /// 選べない・COMBOBOX が編集欄を上書きする）はそちらのモジュールに書いてある。
+    /// **Named presets (#1487) are not shown here.** Calling them is the job of the
+    /// [`mark_preset_menu`](super::mark_preset_menu) popup — the reasons (they cannot be chosen
+    /// with the keyboard, and the COMBOBOX overwrites the edit field) are written in that module.
     pub fn activate_mark(state: &mut WindowState, window: HWND) {
-        // 他モードから直接来た場合に前モードの後始末を飛ばさない（activate_search と同方針）。
+        // When coming directly from another mode, do not skip the previous mode's cleanup (the
+        // same policy as activate_search).
         Self::dismiss_transient_modes_except(state, window, OmnibarMode::Mark);
 
-        // 起点が別のペインなら付け替える（[`activate`](Self::activate) と同じ、#2216）。
+        // If the origin is a different pane, rebind (the same as [`activate`](Self::activate),
+        // #2216).
         let already = Self::is_mark_active(state) && Self::origin_is_displayed(state);
         if Self::is_mark_active(state) && !already {
             Self::deactivate_mark_inner(state, window, false);
@@ -1834,18 +1967,20 @@ impl OmnibarController {
         if !already {
             ab.set_path(previous.as_deref().unwrap_or(""));
             ab.set_cue_banner(Some(&crate::fl!("omnibar-mark-placeholder")));
-            // パターン入力中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
+            // Close the history dropdown if it is shown while typing a pattern (to avoid a clash of
+            // meaning).
             ab.close_dropdown();
         }
         ab.set_focus();
         ab.select_all();
     }
 
-    /// 入力中のパターンでマークを確定する（Enter）。該当行を `spec` の動作どおりに動かし、
-    /// 入力を**そのまま**（スイッチ込みで）記憶してからモードを畳む。
+    /// Commits the mark with the pattern being typed (Enter). Acts on the matching rows as `spec`
+    /// says, remembers the input **as is** (switches included), and then dismisses the mode.
     ///
-    /// 空入力なら何も適用せず解除だけ行う（記憶も変えない）。書式が読めない入力は
-    /// トーストで知らせ、**モードを畳まない**——畳むと打ち直しにもう一度 `G` が要る。
+    /// For an empty input, it applies nothing and only clears (the remembered pattern is not
+    /// changed either). An input whose format cannot be read is reported with a toast and **the
+    /// mode is not dismissed** — dismissing would require `G` again to retype.
     pub fn execute_mark(state: &mut WindowState, window: HWND) {
         let pattern = state
             .ui
@@ -1857,7 +1992,8 @@ impl OmnibarController {
         let pattern = pattern.trim().to_string();
         let spec = match MarkPatternSpec::parse(&pattern) {
             Ok(spec) => spec,
-            // 空入力は「何も打っていない」なので黙って畳む（#860 からの挙動）。
+            // An empty input means "nothing was typed", so dismiss silently (the behavior since
+            // #860).
             Err(MarkPatternError::Blank) => {
                 Self::deactivate_mark(state, window);
                 return;
@@ -1867,9 +2003,11 @@ impl OmnibarController {
                 return;
             }
         };
-        // 当てる先は**モードを始めた一覧**（#2216）。パターンを打っている途中で反対側のペインを
-        // クリックしても、確定は始めた側に効く。起点のタブが既に無い・隠れている
-        // （`execute_search` と同じ規則）なら一覧には当てず記憶だけ更新する。
+        // The target is **the list where the mode was started** (#2216). Even if the opposite pane
+        // is clicked while typing the pattern, the commit takes effect on the side where it was
+        // started. If the origin's tab no longer exists or is hidden (the same rule as
+        // `execute_search`), it is not applied to a list and only the remembered pattern is
+        // updated.
         let target = Self::resolve_origin(state)
             .filter(|origin| origin.displayed)
             .map(|origin| (origin.pane_index, origin.tab_index));
@@ -1877,19 +2015,21 @@ impl OmnibarController {
         Self::deactivate_mark(state, window);
     }
 
-    /// 生の入力 1 本でマークを適用し、直前パターンとして記憶する（#1487）。
+    /// Applies a mark with a single raw input and remembers it as the last pattern (#1487).
     ///
-    /// プリセットのポップアップ（[`mark_preset_menu`](super::mark_preset_menu)）から呼ぶ入口。
-    /// Omnibar を経由しないので**モードには入らない**が、解析・適用・記憶・書式の誤りの
-    /// 知らせ方は `G` の確定とまったく同じ経路を通す——別に書くと、スイッチを足したときに
-    /// 片方だけ古くなる。
+    /// The entry point called from the preset popup
+    /// ([`mark_preset_menu`](super::mark_preset_menu)). It does not go through the Omnibar, so it
+    /// **does not enter the mode**, but parsing, applying, remembering and the way a format error
+    /// is reported all go through exactly the same route as committing with `G` — written
+    /// separately, one of them would go stale when a switch is added.
     ///
-    /// 空入力（パターンを書いていない登録）は黙って何もしない。`G` の空入力と同じ扱いで、
-    /// 「何も打っていない」ものを誤りとして知らせない。
+    /// An empty input (a registration with no pattern written) silently does nothing. The same
+    /// treatment as an empty input on `G`: something where "nothing was typed" is not reported as
+    /// an error.
     pub fn apply_mark_pattern(state: &mut WindowState, pattern: &str) {
         let pattern = pattern.trim().to_string();
         match MarkPatternSpec::parse(&pattern) {
-            // モードを経由しないので当てる先はアクティブペインの表示中タブ。
+            // It does not go through the mode, so the target is the active pane's displayed tab.
             Ok(spec) => {
                 let target = Self::active_tab_location(state);
                 Self::apply_parsed_mark(state, &spec, pattern, target);
@@ -1899,8 +2039,9 @@ impl OmnibarController {
         }
     }
 
-    /// 解析済みの `spec` を `target`（`(pane_index, tab_index)`）の一覧へ当て、`pattern` を直前
-    /// パターンとして記憶する。`target` が `None`（起点のタブが閉じられた等）なら記憶だけ更新する。
+    /// Applies the parsed `spec` to the list at `target` (`(pane_index, tab_index)`) and remembers
+    /// `pattern` as the last pattern. If `target` is `None` (the origin's tab was closed, etc.),
+    /// only the remembered pattern is updated.
     fn apply_parsed_mark(
         state: &mut WindowState,
         spec: &MarkPatternSpec,
@@ -1914,13 +2055,15 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// 直前に確定したパターンでマークをトグルする（`mark-pattern-toggle`）。該当行が全てマーク済みなら解除、
-    /// そうでなければ付与。記憶が無ければ何もしない（モードにも入らない）。
+    /// Toggles the mark with the pattern committed last (`mark-pattern-toggle`). If all matching
+    /// rows are already marked, unmarks them; otherwise marks them. If nothing is remembered, it
+    /// does nothing (and does not enter the mode).
     ///
-    /// 記憶はスイッチ込みの生入力なので、対象の絞り込み（`-D` / `-F`）は引き継がれる。動作
-    /// スイッチ（`-U` / `-!`）を見ないのはコントローラー側の規約（`on_toggle_mark_by_pattern`）。
-    /// 解析できない記憶は残らない（`execute_mark` が確定時に弾く）ので、ここで失敗したら黙って
-    /// 何もしない。
+    /// What is remembered is the raw input with switches, so the narrowing of targets (`-D` /
+    /// `-F`) is carried over. That the action switches (`-U` / `-!`) are not looked at is the
+    /// controller side's convention (`on_toggle_mark_by_pattern`). A remembered pattern that cannot
+    /// be parsed does not remain (`execute_mark` rejects it at commit), so if it fails here,
+    /// nothing is done silently.
     pub fn toggle_mark_with_last_pattern(state: &mut WindowState) {
         let Some(pattern) = state.ui.ui_components.omnibar_mark_pattern.clone() else {
             return;
@@ -1934,10 +2077,11 @@ impl OmnibarController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// `(pane, tab)` の一覧へマークを当てる。メタデータ条件（#2578）で、表示中の行に未走査の
-    /// ファイルがあるときは当てず、タブに待ちを置いて全件走査を起こす（完了で
-    /// [`MetadataSortController::apply_pending_mark`] が 1 回だけ当てる）。`toggle` は集合トグル
-    /// （`mark-pattern-toggle`）かどうか。
+    /// Applies a mark to the list at `(pane, tab)`. With a metadata condition (#2578), when the
+    /// displayed rows include files that have not been scanned, it does not apply, and instead
+    /// places a wait on the tab and starts a scan of all items (on completion
+    /// [`MetadataSortController::apply_pending_mark`] applies it exactly once). `toggle` is whether
+    /// this is a set toggle (`mark-pattern-toggle`).
     fn mark_or_defer(
         state: &mut WindowState,
         spec: &MarkPatternSpec,
@@ -1954,24 +2098,27 @@ impl OmnibarController {
             } else {
                 lv.mark_by_pattern(spec);
             }
-            // 後から確定したパターンマークが優先する。前のメタデータ条件の待ちを残すと、走査の
-            // 完了で利用者の最後の操作（`-U *` での全解除など）が黙って覆される。
+            // The pattern mark committed later takes priority. If the wait for the previous
+            // metadata condition were left, the completion of the scan would silently overturn the
+            // user's last operation (such as clearing everything with `-U *`).
             state.ui.pane_manager.panes[pane_index].tabs[tab_index].pending_metadata_mark = None;
             return;
         }
-        // 既に待ちがあれば上書きする（メタデータ条件の要求どうしでは最後の 1 回だけを当てる）。
+        // If there is already a wait, overwrite it (between requests with metadata conditions, only
+        // the last one is applied).
         let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
         let location = tab.navigator.get_current_path().to_canonical_url();
         tab.pending_metadata_mark = Some(PendingMetadataMark {
             pattern: pattern.to_string(),
             toggle,
             location,
-            // 待つ全件走査は `ensure_metadata_scan` が出したときに記録する。既に飛んでいる走査は
-            // 待ち先にしない（場所で絞った走査かもしれない）。
+            // The full scan to wait for is recorded when `ensure_metadata_scan` issues it. A scan
+            // that is already in flight is not made the thing to wait on (it may be a scan narrowed
+            // by location).
             awaiting: None,
         });
-        // 走査が出なければ（読めるファイルが 0 件など）`ensure` が今ある値で当てて待ちを消費する。
-        // 待ちが残った＝本当に待つときだけ知らせる。
+        // If no scan is issued (e.g. 0 readable files), `ensure` applies with the values at hand
+        // and consumes the wait. Notify only when a wait remains, i.e. when we really wait.
         MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         let waiting = state.ui.pane_manager.panes[pane_index].tabs[tab_index]
             .pending_metadata_mark
@@ -1983,11 +2130,12 @@ impl OmnibarController {
         }
     }
 
-    /// 設定からパターンマークのプリセット（#1487）を読み、一覧に出せる形へ整える。
+    /// Reads the pattern mark presets (#1487) from the settings and shapes them so they can be
+    /// listed.
     ///
-    /// **ポップアップを開く直前に 1 度だけ**呼ぶ（`ConfigRepository::load` はキャッシュを
-    /// 持たないので、頻繁に呼ぶと UI スレッドで config.toml の解析が走る）。整えた結果を
-    /// 設定へ書き戻すことはしない（呼び出しただけで原本に触らない）。
+    /// Call it **only once, just before opening the popup** (`ConfigRepository::load` has no
+    /// cache, so calling it often would run parsing of config.toml on the UI thread). The shaped
+    /// result is not written back to the settings (merely calling it does not touch the original).
     pub fn resolve_mark_presets(state: &WindowState) -> Vec<MarkPatternPresetConfig> {
         let Some(repo) = state.services.config_repository.as_ref() else {
             return Vec::new();
@@ -1995,11 +2143,11 @@ impl OmnibarController {
         named_presets::sanitize(repo.load().mark_pattern_presets.unwrap_or_default())
     }
 
-    /// 設定から保存したフィルター（#1451）を読み、一覧に出せる形へ整える。
+    /// Reads the saved filters (#1451) from the settings and shapes them so they can be listed.
     ///
-    /// [`resolve_mark_presets`](Self::resolve_mark_presets) と同型——**ポップアップを開く直前に
-    /// 1 度だけ**呼ぶ（`ConfigRepository::load` はキャッシュを持たない）。整えた結果を設定へ
-    /// 書き戻すことはしない。
+    /// The same kind as [`resolve_mark_presets`](Self::resolve_mark_presets) — call it **only once,
+    /// just before opening the popup** (`ConfigRepository::load` has no cache). The shaped result
+    /// is not written back to the settings.
     pub fn resolve_saved_filters(
         state: &WindowState,
     ) -> Vec<crate::domain::config::SavedFilterConfig> {
@@ -2009,13 +2157,14 @@ impl OmnibarController {
         named_presets::sanitize(repo.load().saved_filters.unwrap_or_default())
     }
 
-    /// 書式が読めなかったことを利用者へ知らせる（#1487 / #1459）。
+    /// Tells the user that the format could not be read (#1487 / #1459).
     fn toast_mark_error(state: &mut WindowState, error: &MarkPatternError) {
         let message = match error {
-            // 呼び出し側が先に畳むので、ここへは来ない。
+            // The caller dismisses first, so this is never reached.
             MarkPatternError::Blank => return,
             MarkPatternError::MissingPattern => crate::fl!("toast-mark-pattern-missing"),
-            // 正規表現の誤りはマークに固有でないので、文言は検索の確定と共有する（#1444）。
+            // A regular expression error is not specific to marks, so the wording is shared with
+            // the search commit (#1444).
             MarkPatternError::UnterminatedRegex => {
                 Self::toast_name_pattern_error(state, &NamePatternError::UnterminatedRegex);
                 return;
@@ -2027,8 +2176,9 @@ impl OmnibarController {
                 );
                 return;
             }
-            // 条件トークン（#1459）——黙って条件なしへ倒すと全件マークが走るため、綴りのまま
-            // 知らせる（`filtered_refusal_message` と同じ整形）。
+            // Condition tokens (#1459) — dropping silently to "no condition" would run a mark on
+            // all items, so report them with their spelling as is (the same formatting as
+            // `filtered_refusal_message`).
             MarkPatternError::UnreadableToken(tokens) => crate::fl!(
                 "toast-mark-pattern-unreadable-token",
                 tokens = tokens.join(" / ")
@@ -2047,10 +2197,11 @@ impl OmnibarController {
         }
     }
 
-    /// 名前のパターン（`m/…/`）が読めなかったことを利用者へ知らせる（#1444）。
+    /// Tells the user that a name pattern (`m/…/`) could not be read (#1444).
     ///
-    /// 読み方は [`NameMatcher`] 1 か所に揃えてあるので、理由の文言も入口で分けない——
-    /// マークの確定（`G`）と検索の確定（`S`）が同じ打ち間違いに同じことを言う。
+    /// The way of reading is unified in the one place [`NameMatcher`], so the wording of the reason
+    /// is not split by entry point either — committing a mark (`G`) and committing a search (`S`)
+    /// say the same thing about the same typing mistake.
     fn toast_name_pattern_error(state: &mut WindowState, error: &NamePatternError) {
         let message = Self::name_pattern_error_message(error);
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -2058,8 +2209,8 @@ impl OmnibarController {
         }
     }
 
-    /// 名前パターンが読めなかった理由の文言（#1444）。検索・マークのトーストと、条件付き
-    /// コピー / 移動（#1451）の断りで同じ言い方を使う。
+    /// The wording of the reason a name pattern could not be read (#1444). The search and mark
+    /// toasts and the refusal of conditional copy / move (#1451) use the same phrasing.
     pub fn name_pattern_error_message(error: &NamePatternError) -> String {
         match error {
             NamePatternError::UnterminatedRegex => {
@@ -2072,13 +2223,13 @@ impl OmnibarController {
         }
     }
 
-    /// マークモードを抜けてパンくずモードへ戻す。
+    /// Leaves mark mode and returns to breadcrumb mode.
     pub fn deactivate_mark(state: &mut WindowState, window: HWND) {
         Self::deactivate_mark_inner(state, window, true);
     }
 
-    /// [`deactivate_mark`](Self::deactivate_mark) の本体。`focus_list` の意味は
-    /// [`deactivate_search_inner`](Self::deactivate_search_inner) と同じ。
+    /// The body of [`deactivate_mark`](Self::deactivate_mark). `focus_list` means the same as in
+    /// [`deactivate_search_inner`](Self::deactivate_search_inner).
     fn deactivate_mark_inner(state: &mut WindowState, window: HWND, focus_list: bool) {
         Self::set_mode(state, window, OmnibarMode::Breadcrumb);
         state.ui.ui_components.omnibar_origin = None;
@@ -2089,16 +2240,17 @@ impl OmnibarController {
         }
     }
 
-    /// レジストリをファジー絞り込みして COMBOBOX の候補リストを差し替え、`omnibar_command_results`
-    /// を表示順で同期する。
+    /// Fuzzy-filters the registry, swaps the COMBOBOX's candidate list and syncs
+    /// `omnibar_command_results` in display order.
     ///
-    /// 掲載対象はパレット掲載（`in_palette`）かつ**現在の文脈で実行可能**なコマンドに限る（#876）。
-    /// COMBOBOX はグレーアウト表示ができないため、選択が無いときの「コピー」等、実行できない
-    /// コマンドは候補から外す。エイリアスを付けたユーザー定義コマンド（#1344）も同じ列に並ぶ。
+    /// The listed targets are limited to commands that are in the palette (`in_palette`) and
+    /// **executable in the current context** (#876). The COMBOBOX cannot gray items out, so
+    /// commands that cannot be executed, such as "Copy" when nothing is selected, are dropped from
+    /// the candidates. User commands with an alias (#1344) are lined up in the same column.
     ///
-    /// 絞り込み・並べ替え・行の文言はレジストリ側（[`command_registry::palette_candidates`]）が
-    /// 持つ。ここで組み立て直すと、レジストリのテストが通っても実機の並びだけが別物に
-    /// なりうる（#1355）。
+    /// Filtering, sorting and the wording of rows are held by the registry side
+    /// ([`command_registry::palette_candidates`]). If they were rebuilt here, only the order on a
+    /// real machine could differ even though the registry's tests pass (#1355).
     fn populate_command_candidates(state: &mut WindowState, query: &str) {
         let ctx = StatusUiController::command_context(state);
         let candidates = command_registry::palette_candidates(
@@ -2117,11 +2269,12 @@ impl OmnibarController {
         }
     }
 
-    /// 設定から、名指しできるユーザー定義コマンド（#1344）を解決する。
+    /// Resolves, from the settings, the user commands that can be named (#1344).
     ///
-    /// 採用できなかったエイリアス（語形不正・内蔵との衝突・重複）は `log::warn!` に落とす。
-    /// トーストにしないのは、パレットを開くたびに同じ警告が積み上がるため——利用者への
-    /// 提示は設定ダイアログ側が入力時に行う。
+    /// Aliases that could not be adopted (malformed, a clash with a built-in, a duplicate) are
+    /// dropped to `log::warn!`. They are not made toasts because the same warning would pile up
+    /// every time the palette is opened — presenting them to the user is done by the settings
+    /// dialog at input time.
     fn resolve_user_commands(
         state: &WindowState,
     ) -> Vec<crate::presentation::command_registry::user_entries::UserEntry> {
@@ -2133,7 +2286,7 @@ impl OmnibarController {
         let (entries, conflicts) = user_entries::resolve(&repo.load());
         for conflict in &conflicts {
             log::warn!(
-                "user_commands: エイリアス '{}'（{}）は採用できません（{:?}）。",
+                "user_commands: alias '{}' ({}) cannot be adopted ({:?}).",
                 conflict.alias,
                 conflict.display,
                 conflict.problem
@@ -2142,8 +2295,9 @@ impl OmnibarController {
         entries
     }
 
-    /// 履歴ドロップダウン項目を作り直す（#42 コマンドモード終了時の復元、起動時の初期投入で共用）。
-    /// ナビゲーション履歴と登録フォルダーを、起動時と同じ手順で投入する。
+    /// Rebuilds the history dropdown items (shared by the restore on leaving command mode, #42, and
+    /// the initial population at startup). Feeds in the navigation history and the bookmarks by
+    /// the same procedure as at startup.
     pub fn rebuild_history_items(state: &WindowState) {
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
@@ -2154,8 +2308,8 @@ impl OmnibarController {
             .history_manager
             .get_history()
             .unwrap_or_default();
-        // ホーム/セクションノード（#656）は固定ローカライズ名で表示する（英語フォールバック
-        // の address_bar_path を生で出さない）。
+        // Home / section nodes (#656) are shown with fixed localized names (the English-fallback
+        // address_bar_path is not shown raw).
         for h in history.into_iter().rev() {
             let vp = crate::domain::virtual_path::VirtualPath::from_string(&h);
             ab.add_history_display(&crate::presentation::utils::display_path(&vp), &h);
@@ -2167,12 +2321,13 @@ impl OmnibarController {
         }
     }
 
-    /// 保持フィルター（#1347、[`Tab::held_filter`](super::tab::Tab::held_filter)）が張られた
-    /// タブなら、その表示中一覧へ再適用する。無ければ何もしない（新モデルは未フィルターのまま）。
+    /// If the tab has a held filter set (#1347,
+    /// [`Tab::held_filter`](super::tab::Tab::held_filter)), re-applies it to that displayed list.
+    /// If not, it does nothing (the new model stays unfiltered).
     ///
-    /// [`on_model_rebuilt`](Self::on_model_rebuilt) の冒頭から呼ぶ——保持はモードと独立に
-    /// フォルダー移動をまたいで効くため、Filter/Search/Mark の判定（`mode_binding`）より
-    /// 前に適用する。
+    /// Called from the start of [`on_model_rebuilt`](Self::on_model_rebuilt) — the hold takes
+    /// effect across folder navigation independently of the mode, so it is applied before the
+    /// Filter / Search / Mark decision (`mode_binding`).
     pub(crate) fn apply_held_filter(state: &mut WindowState, pane_index: usize) {
         let Some(tab_index) = state
             .ui
@@ -2194,38 +2349,46 @@ impl OmnibarController {
             return;
         };
         if let Some(lv) = Self::list_view_at(state, pane_index, tab_index) {
-            // 保持中はフォルダーを照合から免除する（#2229）。フォルダー選択のコピー/移動へ
-            // マスクを効かせるには、保持中でもフォルダーが辿れ・選べる必要がある。
+            // While held, folders are exempt from matching (#2229). For the mask to apply to a
+            // copy / move with folders selected, folders must be traversable and selectable even
+            // while held.
             lv.set_held_filter(&held);
         }
-        // 保持語がメタデータ条件なら走査を起こす（#2572）。
+        // If the held term is a metadata condition, start a scan (#2572).
         MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
         RolesController::seed_roles_updater_for_pane(state, pane_index);
         StatusUiController::update_status_bar(state);
     }
 
-    /// `pane_index` のペインの表示中タブのモデルが再構築された直後に呼ぶ（#644）。
-    /// フィルター / 検索 / マークモード中のとき、再構築が「起点の一覧の同一ディレクトリの refresh
-    /// （ファイル操作完了・ファイル監視）」なら入力（フィルターは照合語を新モデルへ再適用、検索は
-    /// 入力中の検索語、マークは入力中のパターン）を維持し、「起点の一覧の別ディレクトリへの
-    /// ナビゲーション」ならモードを畳む（#642 の transient 性）。
+    /// Call right after the model of the displayed tab of the pane `pane_index` has been rebuilt
+    /// (#644). While in filter / search / mark mode, if the rebuild is "a refresh of the same
+    /// directory of the origin's list (file operation completion, file watching)", it keeps the
+    /// input (for Filter, re-applying the matching word to the new model; for search, the search
+    /// term being typed; for mark, the pattern being typed), and if it is "navigation of the
+    /// origin's list to a different directory", it dismisses the mode (the transient nature of
+    /// #642).
     ///
-    /// 判定は**起点**（[`OmnibarOrigin`]）に対して行う（#2216）。アクティブペインで判定すると、
-    /// モード中に反対側のペインへ移ってからそちらが再列挙されたとき、別ディレクトリなら畳んで
-    /// 起点側の絞り込みが取り残され、同じディレクトリなら反対側の新モデルへ起点の照合語が
-    /// 再適用される。具体的には:
+    /// The decision is made against the **origin** ([`OmnibarOrigin`]; #2216). If decided against
+    /// the active pane, when the opposite pane is re-listed after moving there during the mode, a
+    /// different directory would dismiss the mode and leave the origin side's filter stranded, and
+    /// the same directory would re-apply the origin's matching word to the opposite pane's new
+    /// model. Concretely:
     ///
-    /// - 起点のタブがもう無い（タブやペインを閉じた）→ 畳む。
-    /// - 再構築されたのが起点でないペイン → 何もしない（起点の一覧は変わっていない）。
-    /// - 起点のペインだが表示中タブが起点のタブでない（タブを切り替えた）→ 畳む。同じフォルダーを
-    ///   開いていても、別のタブの新モデルへ照合語を持ち越さない。
-    /// - 起点のタブで別ディレクトリ → 畳む。同一ディレクトリ → 維持（Filter は再適用）。
+    /// - The origin's tab no longer exists (the tab or pane was closed) → dismiss.
+    /// - The pane rebuilt is not the origin's → do nothing (the origin's list has not changed).
+    /// - It is the origin's pane but the displayed tab is not the origin's tab (the tab was
+    ///   switched) → dismiss. Even if the same folder is open, the matching word is not carried
+    ///   over to another tab's new model.
+    /// - The origin's tab with a different directory → dismiss. The same directory → keep (Filter
+    ///   re-applies).
     ///
-    /// 畳まないとき refresh のパス上書きガードが効き続けるのは従来どおり（アドレスバーは照合語を
-    /// 保持し、起点側が別の場所へ移った時点で畳まれて現在パスへ戻る）。
+    /// When it does not dismiss, refresh's path-overwrite guard keeps working as before (the
+    /// address bar keeps the matching word, and when the origin side moves to another place the
+    /// mode is dismissed and it returns to the current path).
     pub fn on_model_rebuilt(state: &mut WindowState, window: HWND, pane_index: usize) {
-        // 保持フィルター（#1347）は Omnibar のモードと独立に効く——起点に結びつく一時モード
-        // （Filter/Search/Mark）の判定より前に、そのペインの表示中タブへ毎回再適用する。
+        // The held filter (#1347) works independently of the Omnibar's mode — before the decision
+        // for the transient modes bound to the origin (Filter/Search/Mark), re-apply it every time
+        // to that pane's displayed tab.
         Self::apply_held_filter(state, pane_index);
         let mode = state.ui.ui_components.omnibar_mode;
         if Self::mode_binding(mode) != ModeBinding::Origin {
@@ -2244,13 +2407,15 @@ impl OmnibarController {
                         .is_some_and(|o| o.canonical == origin.canonical)
             }
         };
-        // 畳むときにリストへフォーカスを戻すのは、起点がアクティブペインのときだけ（従来の
-        // 「アクティブペインの再構築で畳む」と同じ範囲）。背景にいる起点が別の場所へ移されて
-        // 畳まれる場合（反対側からのパス同期など）、利用者はツリーや反対側の一覧を操作している
-        // 最中なので、そこからフォーカスを奪わない。
+        // Return the focus to the list on dismissal only when the origin is the active pane (the
+        // same extent as the previous "dismiss on a rebuild of the active pane"). When an origin in
+        // the background is moved to another place and dismissed (path sync from the opposite
+        // side, etc.), the user is in the middle of operating the tree or the opposite list, so the
+        // focus is not taken from there.
         let focus_list = pane_index == state.ui.pane_manager.active_pane_index();
         match (mode, keep) {
-            // 同一ディレクトリ: 未フィルターで再構築された新モデルへ照合語を再適用する。
+            // Same directory: re-apply the matching word to the new model, which was rebuilt
+            // unfiltered.
             (OmnibarMode::Filter, true) => Self::on_query_changed(state),
             (OmnibarMode::Search, true) | (OmnibarMode::Mark, true) => {}
             (_, false) => Self::fold_pane_bound_mode(state, window, focus_list),
@@ -2258,13 +2423,14 @@ impl OmnibarController {
         }
     }
 
-    /// 起点の一覧が**再構築を伴わずに**消えたときに呼び、一時モード（Filter / Search / Mark）の
-    /// 起点が引けなくなっていれば畳む（#2216）。
+    /// Call when the origin's list has disappeared **without a rebuild**; if the origin of a
+    /// transient mode (Filter / Search / Mark) can no longer be looked up, dismisses it (#2216).
     ///
-    /// 呼ぶのは最後のタブを閉じてペインごと消す `close_tab`——タブを 1 枚閉じる・デュアルを
-    /// シングルへ戻すといった他の消し方は残った一覧の再構築を伴うので
-    /// [`on_model_rebuilt`](Self::on_model_rebuilt) が同じ判定を行う。フォーカスは動かさない
-    /// （閉じた後のフォーカス復帰は呼び出し側が行う）。
+    /// The caller is `close_tab`, which closes the last tab and makes the whole pane disappear —
+    /// other ways of removing, such as closing one tab or going from dual back to single, involve a
+    /// rebuild of the remaining list, so [`on_model_rebuilt`](Self::on_model_rebuilt) makes the
+    /// same decision. The focus is not moved (restoring the focus after closing is done by the
+    /// caller).
     pub fn dismiss_if_origin_gone(state: &mut WindowState, window: HWND) {
         if Self::mode_binding(state.ui.ui_components.omnibar_mode) != ModeBinding::Origin
             || Self::resolve_origin(state).is_some()
@@ -2274,13 +2440,15 @@ impl OmnibarController {
         Self::fold_pane_bound_mode(state, window, false);
     }
 
-    /// 起点に結びつくモード（Filter / Search / Mark）を、フォーカスの扱いを選べる解除経路で畳む。
+    /// Dismisses the modes bound to the origin (Filter / Search / Mark) through the clearing route
+    /// that lets the caller choose how the focus is handled.
     ///
-    /// [`fold_current_mode`](Self::fold_current_mode) と対になる表で、違いは `focus_list` だけ
-    /// （呼び出し元は起点が背景にいるとき一覧へフォーカスを移さない）。`match` は網羅なので、
-    /// モードを足すと「ここでも畳むのか」を決めるまで通らない——それ以外の腕が空なのは
-    /// [`mode_binding`](Self::mode_binding) が [`Origin`](ModeBinding::Origin) の門番で弾かれて
-    /// 到達しないため。
+    /// A table that pairs with [`fold_current_mode`](Self::fold_current_mode); the only difference
+    /// is `focus_list` (the callers do not move the focus to the list when the origin is in the
+    /// background). The `match` is exhaustive, so adding a mode does not compile until "does it
+    /// dismiss here too" is decided — the other arms are empty because they are rejected by the
+    /// [`Origin`](ModeBinding::Origin) gatekeeper of [`mode_binding`](Self::mode_binding) and are
+    /// never reached.
     fn fold_pane_bound_mode(state: &mut WindowState, window: HWND, focus_list: bool) {
         match state.ui.ui_components.omnibar_mode {
             OmnibarMode::Filter => Self::deactivate_inner(state, window, focus_list),
@@ -2295,7 +2463,7 @@ impl OmnibarController {
         }
     }
 
-    /// アクティブペインの表示中タブを起点として記録する形にする（#2216）。
+    /// Shapes the active pane's displayed tab into a form recorded as the origin (#2216).
     fn capture_origin(state: &WindowState) -> Option<OmnibarOrigin> {
         let pane = state
             .ui
@@ -2310,8 +2478,8 @@ impl OmnibarController {
         })
     }
 
-    /// 起点（[`OmnibarOrigin`]）を今の `(pane_index, tab_index)` へ引き直す。タブやペインが
-    /// 既に閉じられていれば `None`。
+    /// Looks up the origin ([`OmnibarOrigin`]) again as the current `(pane_index, tab_index)`.
+    /// `None` if the tab or pane has already been closed.
     fn resolve_origin(state: &WindowState) -> Option<ResolvedOrigin> {
         let origin = state.ui.ui_components.omnibar_origin.as_ref()?;
         let (pane_index, tab_index) =
@@ -2326,22 +2494,23 @@ impl OmnibarController {
         })
     }
 
-    /// 起点がアクティブペインの表示中タブか。モード中に別のペインへ移っていれば偽。
+    /// Whether the origin is the active pane's displayed tab. False if it moved to another pane
+    /// during the mode.
     fn origin_is_displayed(state: &WindowState) -> bool {
         Self::resolve_origin(state).is_some_and(|o| {
             o.displayed && o.pane_index == state.ui.pane_manager.active_pane_index()
         })
     }
 
-    /// アクティブペインの表示中タブの `(pane_index, tab_index)`。モードを経由しない入口
-    /// （プリセットからのマーク）が当てる先。
+    /// The `(pane_index, tab_index)` of the active pane's displayed tab. The target for an entry
+    /// point that does not go through the mode (a mark from a preset).
     fn active_tab_location(state: &WindowState) -> Option<(usize, usize)> {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         Some((pane_index, pane.active_tab_index()))
     }
 
-    /// `(pane_index, tab_index)` のタブのリストビュー（隠れているタブも含む）。
+    /// The list view of the tab at `(pane_index, tab_index)` (including hidden tabs).
     fn list_view_at(
         state: &WindowState,
         pane_index: usize,
@@ -2358,7 +2527,7 @@ impl OmnibarController {
             .as_deref()
     }
 
-    /// アクティブペインのアクティブタブのリストビュー。
+    /// The list view of the active pane's active tab.
     fn active_list_view(
         state: &WindowState,
     ) -> Option<&dyn crate::presentation::components::specs::ListViewOperation> {
@@ -2373,20 +2542,23 @@ impl OmnibarController {
     }
 }
 
-/// [`OmnibarOrigin`] を今のペイン番号・タブ番号へ引き直した結果（[`OmnibarController::resolve_origin`]）。
+/// The result of looking up an [`OmnibarOrigin`] again as the current pane number and tab number
+/// ([`OmnibarController::resolve_origin`]).
 struct ResolvedOrigin {
     pane_index: usize,
     tab_index: usize,
-    /// 起点のタブがそのペインの表示中タブか。隠れているタブの一覧にはロール解決を張り直さない。
+    /// Whether the origin's tab is that pane's displayed tab. Role resolution is not re-seeded for
+    /// the list of a hidden tab.
     displayed: bool,
-    /// 起点のタブが**今**開いているディレクトリ（canonical URL）。起点の記録と比べて
-    /// ナビゲーションの有無を決める。
+    /// The directory the origin's tab has open **now** (canonical URL). Compared with the origin's
+    /// record to decide whether navigation happened.
     canonical: String,
 }
 
-/// 現在地と検索条件から検索先の [`VirtualPath::Search`] を組み立てる（#649）。
-/// 現在地が既に検索結果（`search://`）なら base を引き継いで「同じ場所からの再検索」にする
-/// （`search://` の入れ子を防ぐ）。
+/// Builds the search destination [`VirtualPath::Search`] from the current location and the search
+/// condition (#649). If the current location is already a search result (`search://`), it
+/// inherits the base to make a "re-search from the same place" (to prevent nesting of
+/// `search://`).
 fn search_target(
     current: &crate::domain::virtual_path::VirtualPath,
     query: crate::domain::virtual_path::SearchQuery,
@@ -2402,11 +2574,13 @@ fn search_target(
     }
 }
 
-/// `toggle-subfolders`（#1424）のトグル先を求める純粋関数。
+/// A pure function that finds the toggle destination of `toggle-subfolders` (#1424).
 ///
-/// - 既に flatten 検索なら base（元フォルダー）へ戻る。
-/// - 通常検索（flatten 偽）なら同じ base で flatten だけを立てた検索へ切り替える。
-/// - それ以外（通常のフォルダー等）なら現在地を base に flatten 検索へ入る。
+/// - If it is already a flatten search, it returns to the base (the original folder).
+/// - For an ordinary search (flatten false), it switches to a search with the same base and only
+///   flatten turned on.
+/// - Otherwise (an ordinary folder, etc.), it enters a flatten search with the current location as
+///   the base.
 fn flatten_toggle_target(
     current: &crate::domain::virtual_path::VirtualPath,
 ) -> crate::domain::virtual_path::VirtualPath {
@@ -2446,7 +2620,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
 
-    /// 固定の `AppConfig` を返す `ConfigStore`（`user_command_controller` のテストと同じ流儀）。
+    /// A `ConfigStore` that returns a fixed `AppConfig` (the same style as the tests of
+    /// `user_command_controller`).
     struct FixedConfigStore(AppConfig);
 
     impl ConfigStore for FixedConfigStore {
@@ -2465,7 +2640,7 @@ mod tests {
         }
     }
 
-    /// アドレスバーのモックと、指定したプリセットを持つ設定を差した状態を作る。
+    /// Builds a state with an address bar mock and a config holding the given presets plugged in.
     fn state_with_presets(presets: Vec<MarkPatternPresetConfig>) -> (WindowState, MockAddressBar) {
         let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
         state.ui.pane_manager.panes[0]
@@ -2481,12 +2656,13 @@ mod tests {
         (state, address_bar)
     }
 
-    /// マークモードは**プリセットをドロップダウンへ出さない**（#1487）。
+    /// Mark mode **does not put presets in the dropdown** (#1487).
     ///
-    /// 呼び出しは `mark_preset_menu` のポップアップが担う。ここで候補を並べると、
-    /// マークモードのキー処理（`FilterInputKeyHandler`）が `↑` / `↓` / `F4` を握り潰す
-    /// ため**マウスでしか選べない**帯になり、しかも COMBOBOX が選択行の文字列を編集欄へ
-    /// 写すので確定対象が見出しに化ける。
+    /// Calling them is the job of the `mark_preset_menu` popup. If candidates were lined up here,
+    /// mark mode's key handling (`FilterInputKeyHandler`) would swallow `↑` / `↓` / `F4`, making a
+    /// band where **items can only be chosen with the mouse**, and since the COMBOBOX also copies
+    /// the selected row's string into the edit field, the commit target would turn into a
+    /// heading.
     #[test]
     fn activate_mark_does_not_put_presets_in_the_dropdown() {
         let (mut state, ab) = state_with_presets(vec![
@@ -2497,19 +2673,22 @@ mod tests {
 
         OmnibarController::activate_mark(&mut state, HWND::default());
 
-        assert!(ab.items().is_empty(), "候補を投入しない");
-        assert!(!ab.dropdown_open(), "パス履歴も出さない（意味衝突の抑止）");
-        assert_eq!(ab.path(), "*.txt", "直前のパターンは復元される");
+        assert!(ab.items().is_empty(), "no candidates are fed in");
+        assert!(
+            !ab.dropdown_open(),
+            "the path history is not shown either (to avoid a clash of meaning)"
+        );
+        assert_eq!(ab.path(), "*.txt", "the last pattern is restored");
         assert_eq!(
             ab.selection(),
             (0, "*.txt".encode_utf16().count()),
-            "打ち始めれば置き換わるよう全選択しておく"
+            "select all so that typing replaces it"
         );
     }
 
-    /// 名前の無い登録はポップアップへ渡す一覧から落ちる（#1487）。
+    /// A registration with no name drops out of the list handed to the popup (#1487).
     ///
-    /// ここがずれると、画面で選んだ行と適用するパターンが 1 つずつ食い違う。
+    /// If this slips, the row chosen on screen and the pattern applied would disagree by one.
     #[test]
     fn nameless_presets_are_dropped_before_the_popup() {
         let (state, _ab) = state_with_presets(vec![
@@ -2526,7 +2705,8 @@ mod tests {
         assert_eq!(presets[0].pattern(), "-F *.jpg");
     }
 
-    /// 設定が無ければ空（ポップアップは開かず、呼び出し側がトーストで知らせる）。
+    /// With no config it is empty (the popup is not opened, and the caller reports it with a
+    /// toast).
     #[test]
     fn no_config_means_no_presets() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -2535,8 +2715,9 @@ mod tests {
         assert!(OmnibarController::resolve_mark_presets(&state).is_empty());
     }
 
-    /// ポップアップから適用した入力も、`G` の確定と同じく**スイッチ込みで**記憶される
-    /// （#1487）。落とすと直前パターンのトグルが別の対象へ効く。
+    /// An input applied from the popup is also remembered **with its switches**, the same as
+    /// committing with `G` (#1487). If they were dropped, toggling the last pattern would act on a
+    /// different target.
     #[test]
     fn a_preset_applied_from_the_popup_is_remembered_like_a_typed_one() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -2546,13 +2727,14 @@ mod tests {
         assert_eq!(
             state.ui.ui_components.omnibar_mark_pattern.as_deref(),
             Some("-D *.txt"),
-            "前後の空白だけは落として記憶する（`G` の確定と同じ）"
+            "only the surrounding whitespace is dropped when remembering (the same as committing with `G`)"
         );
     }
 
-    /// 即時フィルターのプリセット（#1356）: フィルターモードでなければ入り、トークンを
-    /// 入力欄へ置いてその場で一覧へ適用する。キャレットは末尾（`activate` の全選択のままだと
-    /// 続けて打った 1 文字で足した分ごと消える）。
+    /// An instant filter preset (#1356): enters filter mode if not already in it, puts the token in
+    /// the input field and applies it to the list on the spot. The caret is at the end (with
+    /// `activate`'s select-all left as it is, a single character typed next would erase the
+    /// appended part along with the rest).
     #[test]
     fn append_filter_token_enters_filter_mode_when_idle() {
         let (mut state, ab) = state_with_presets(vec![]);
@@ -2562,25 +2744,27 @@ mod tests {
 
         OmnibarController::append_filter_token(&mut state, HWND::default(), "size:>=1MB");
 
-        assert!(
-            OmnibarController::is_active(&state),
-            "フィルターモードへ入る"
-        );
+        assert!(OmnibarController::is_active(&state), "enters filter mode");
         assert_eq!(ab.path(), "size:>=1MB");
         let end = "size:>=1MB".encode_utf16().count();
-        assert_eq!(ab.selection(), (end, end), "キャレットは末尾・選択なし");
+        assert_eq!(
+            ab.selection(),
+            (end, end),
+            "the caret is at the end with no selection"
+        );
         assert!(
             calls
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|c| c == "set_filter(Some(\"size:>=1MB\"))"),
-            "一覧へその場で適用する: {:?}",
+            "applied to the list on the spot: {:?}",
             calls.lock().unwrap()
         );
     }
 
-    /// 入力済みの照合語があれば**空白で区切って末尾へ足す**（AND で重なる）。
+    /// If there is an already entered matching word, **append to the end, separated by a space**
+    /// (they combine with AND).
     #[test]
     fn append_filter_token_appends_with_a_space() {
         let (mut state, ab) = state_with_presets(vec![]);
@@ -2604,7 +2788,8 @@ mod tests {
         );
     }
 
-    /// 保存したフィルター（#1451）は入力欄を**置き換える**——足すと名前と中身が食い違うため。
+    /// A saved filter (#1451) **replaces** the input field — appending would make the name and the
+    /// content disagree.
     #[test]
     fn replace_filter_query_replaces_existing_text() {
         let (mut state, ab) = state_with_presets(vec![]);
@@ -2616,9 +2801,17 @@ mod tests {
 
         OmnibarController::replace_filter_query(&mut state, HWND::default(), "size:>=1MB");
 
-        assert_eq!(ab.path(), "size:>=1MB", "残っていた照合語は残らない");
+        assert_eq!(
+            ab.path(),
+            "size:>=1MB",
+            "the matching word that was there does not remain"
+        );
         let end = "size:>=1MB".encode_utf16().count();
-        assert_eq!(ab.selection(), (end, end), "キャレットは末尾・選択なし");
+        assert_eq!(
+            ab.selection(),
+            (end, end),
+            "the caret is at the end with no selection"
+        );
         assert!(
             calls
                 .lock()
@@ -2630,7 +2823,8 @@ mod tests {
         );
     }
 
-    /// 書式が読めないプリセット・パターンの無いプリセットは、記憶を書き換えない（#1487）。
+    /// A preset whose format cannot be read, and a preset with no pattern, do not rewrite the
+    /// remembered pattern (#1487).
     #[test]
     fn an_unreadable_preset_does_not_touch_the_remembered_pattern() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -2641,12 +2835,12 @@ mod tests {
             assert_eq!(
                 state.ui.ui_components.omnibar_mark_pattern.as_deref(),
                 Some("*.txt"),
-                "`{bad}` は記憶を書き換えない"
+                "`{bad}` does not rewrite the remembered pattern"
             );
         }
     }
 
-    /// 確定するとスイッチ込みの入力がそのまま記憶され、モードが畳まれる（#1487）。
+    /// Committing remembers the input with its switches as is, and the mode is dismissed (#1487).
     #[test]
     fn executing_remembers_the_input_with_its_switches() {
         let (mut state, ab) = state_with_presets(vec![]);
@@ -2657,12 +2851,13 @@ mod tests {
         assert_eq!(
             state.ui.ui_components.omnibar_mark_pattern.as_deref(),
             Some("-D *.txt"),
-            "スイッチを落として覚えると、直前パターンのトグルが別の対象へ効く"
+            "if the switches were dropped when remembering, toggling the last pattern would act on a different target"
         );
         assert!(!OmnibarController::is_mark_active(&state));
     }
 
-    /// 書式が読めない入力はモードを畳まない（打ち直せるように）。記憶も変えない（#1487）。
+    /// An input whose format cannot be read does not dismiss the mode (so it can be retyped). The
+    /// remembered pattern is not changed either (#1487).
     #[test]
     fn an_unreadable_input_keeps_the_mode_open() {
         let (mut state, ab) = state_with_presets(vec![]);
@@ -2674,17 +2869,18 @@ mod tests {
             OmnibarController::execute_mark(&mut state, HWND::default());
             assert!(
                 OmnibarController::is_mark_active(&state),
-                "`{bad}` で畳まれてしまうと、打ち直しにもう一度 G が要る"
+                "if `{bad}` dismissed the mode, G would be needed again to retype"
             );
             assert_eq!(
                 state.ui.ui_components.omnibar_mark_pattern.as_deref(),
                 Some("*.txt"),
-                "`{bad}` は記憶を書き換えない"
+                "`{bad}` does not rewrite the remembered pattern"
             );
         }
     }
 
-    /// 空入力は黙って畳む（#860 からの挙動）。記憶も変えない。
+    /// An empty input dismisses silently (the behavior since #860). The remembered pattern is not
+    /// changed either.
     #[test]
     fn a_blank_input_just_closes_the_mode() {
         let (mut state, ab) = state_with_presets(vec![]);
@@ -2701,15 +2897,17 @@ mod tests {
         );
     }
 
-    /// 編集モードへ入ったら、流し込まれた現在パスが**全選択**で残ること（#1547）。
+    /// After entering edit mode, the current path that was flowed in must remain **fully
+    /// selected** (#1547).
     ///
-    /// `activate_edit` は「パスを書き込む → 全選択する」の順に依存している。本物の
-    /// `SetWindowTextW` は選択を消してキャレットを末尾へ置くため、`select_all` を先に呼ぶ形へ
-    /// 入れ替えると選択が消えて末尾追記になる（`MockAddressBar::set_path` が同じ後始末を
-    /// 再現しているので、順序を崩せばここが落ちる）。
+    /// `activate_edit` depends on the order "write the path → select all". The real
+    /// `SetWindowTextW` clears the selection and puts the caret at the end, so if the order were
+    /// swapped to call `select_all` first, the selection would vanish and typing would append at
+    /// the end (`MockAddressBar::set_path` reproduces the same aftermath, so breaking the order
+    /// makes this fail).
     ///
-    /// `HWND::default()`（null）で呼べるのは `apply_header_backdrop` が null を早期 return
-    /// するため。ウィンドウを作らずに結線だけを見る。
+    /// It can be called with `HWND::default()` (null) because `apply_header_backdrop` returns early
+    /// on null. It looks only at the wiring, without creating a window.
     #[test]
     fn activate_edit_leaves_the_current_path_fully_selected() {
         let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
@@ -2799,7 +2997,8 @@ mod tests {
 
     #[test]
     fn search_target_reuses_base_when_already_searching() {
-        // 検索結果の上から再検索しても search:// が入れ子にならず、base を引き継ぐ。
+        // Searching again from on top of a search result does not nest search://, and inherits the
+        // base.
         let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         let current = VirtualPath::Search {
             base: Box::new(base.clone()),
@@ -2817,7 +3016,8 @@ mod tests {
 
     #[test]
     fn search_target_carries_omnibar_filters_into_the_url() {
-        // Omnibar のトークン文法（#650）が search:// のクエリまで通ることを端から端まで確認する。
+        // Confirm end to end that the Omnibar's token grammar (#650) carries through to the
+        // query of search://.
         let current = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         let query = SearchQuery::parse_omnibar_text("report type:image after:2026-01-01");
         let target = search_target(&current, query);
@@ -2827,18 +3027,20 @@ mod tests {
         );
     }
 
-    /// **パレットはコマンドを走らせる前に一覧へフォーカスを戻す**（#2079 / #2087）。
+    /// **The palette hands the focus back to the list before running the command** (#2079 /
+    /// #2087).
     ///
-    /// ツリーへフォーカスを置いたままパレットを開いて確定しても、`CommandHandler::handle` が
-    /// 呼ばれる時点では一覧が `SetFocus` 済み——本物では `WM_SETFOCUS` → `ILVN_GOT_FOCUS` が
-    /// 同期に `last_focused_pane = ListView` にする——ので、パレット経由のコマンドは常に一覧の
-    /// 選択を対象にする。ここで固定するのはその**順序**（`set_focus` → 実行）。`MockListView`
-    /// の `set_focus` は通知を起こさないので `last_focused_pane` 自体は動かず、順序を
-    /// `calls` の並びで見る。`deactivate_command` を `handle` の後ろへ動かすと落ちる。
+    /// Even when the palette is opened and committed with the focus left on the tree, by the time
+    /// `CommandHandler::handle` is called the list has already had `SetFocus` — in the real thing
+    /// `WM_SETFOCUS` → `ILVN_GOT_FOCUS` synchronously sets `last_focused_pane = ListView` — so a
+    /// command via the palette always targets the list's selection. What this pins is that
+    /// **order** (`set_focus` → execution). `MockListView`'s `set_focus` does not raise the
+    /// notification, so `last_focused_pane` itself does not move, and the order is read from the
+    /// sequence of `calls`. It fails if `deactivate_command` is moved after `handle`.
     ///
-    /// 実行するコマンドは一覧に痕跡（`select_all(true)`）を残す `IDM_EDIT_SELECT_ALL`。
-    /// 対象を「いまフォーカスがある側」から引くコマンドでは、モックが通知を起こさない以上
-    /// 差が出ない。
+    /// The command executed is `IDM_EDIT_SELECT_ALL`, which leaves a trace on the list
+    /// (`select_all(true)`). With a command that takes its target from "the side that has the
+    /// focus now", no difference would appear as long as the mock raises no notification.
     #[test]
     fn the_palette_hands_focus_back_to_the_list_before_running_the_command() {
         use crate::presentation::command_registry::PaletteTarget;
@@ -2854,7 +3056,8 @@ mod tests {
 
         OmnibarController::activate_command(&mut state, HWND::default());
         assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Command));
-        // 候補の先頭（未選択時に確定されるもの）を「すべて選択」に差し替える。
+        // Replace the first candidate (the one committed when nothing is selected) with "Select
+        // All".
         state.ui.ui_components.omnibar_command_results =
             vec![PaletteTarget::Builtin(menu::IDM_EDIT_SELECT_ALL)];
         calls.lock().unwrap().clear();
@@ -2866,22 +3069,23 @@ mod tests {
         let run = calls.iter().position(|c| c == "select_all(true)");
         assert!(
             run.is_some(),
-            "確定したコマンドが一覧まで届いていない: {calls:?}"
+            "the committed command did not reach the list: {calls:?}"
         );
         assert!(
             matches!((focus, run), (Some(f), Some(r)) if f < r),
-            "一覧の set_focus はコマンド実行より前でなければならない: {calls:?}"
+            "the list's set_focus must come before the command execution: {calls:?}"
         );
         assert!(
             !(state.ui.ui_components.omnibar_mode == OmnibarMode::Command),
-            "実行後はコマンドモードが畳まれている"
+            "after execution, command mode has been dismissed"
         );
     }
 
-    // ===== タブ一覧（#1392）=====
+    // ===== Tab list (#1392) =====
 
-    /// 3 枚のタブ（先頭が表示中）とアドレスバーのモックを持つ状態。`D:\one` → `D:\two` の順に
-    /// 活性化してから先頭へ戻しておくので、一覧の先頭は「直前にアクティブだった `D:\two`」。
+    /// A state with three tabs (the first one displayed) and an address bar mock. `D:\one` →
+    /// `D:\two` are activated in that order and then it returns to the first, so the head of the
+    /// list is "`D:\two`, which was active last".
     fn state_with_three_tabs() -> (WindowState, MockAddressBar) {
         let (mut state, ab) = state_with_presets(vec![]);
         let pane = &mut state.ui.pane_manager.panes[0];
@@ -2893,8 +3097,9 @@ mod tests {
         (state, ab)
     }
 
-    /// 開くと候補が並び、ドロップダウンが開く。候補は表示中のタブを含まず、`omnibar_tab_results`
-    /// と同じ並び・同じ件数で COMBOBOX に投入される。
+    /// Opening lines up the candidates and opens the dropdown. The candidates do not include the
+    /// displayed tab, and are fed into the COMBOBOX in the same order and the same count as
+    /// `omnibar_tab_results`.
     #[test]
     fn activating_tabs_lists_the_other_tabs_and_opens_the_dropdown() {
         let (mut state, ab) = state_with_three_tabs();
@@ -2902,22 +3107,23 @@ mod tests {
         OmnibarController::activate_tabs(&mut state, HWND::default());
 
         assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs));
-        assert!(ab.dropdown_open(), "候補のドロップダウンが開いているべき");
-        assert_eq!(ab.path(), "", "照合語は空から始まる");
+        assert!(ab.dropdown_open(), "the candidate dropdown should be open");
+        assert_eq!(ab.path(), "", "the matching word starts empty");
         let items = ab.items();
-        assert_eq!(items.len(), 2, "表示中のタブは載らない: {items:?}");
+        assert_eq!(items.len(), 2, "the displayed tab is not listed: {items:?}");
         assert_eq!(
             state.ui.ui_components.omnibar_tab_results.len(),
             items.len(),
-            "実行対象の列と COMBOBOX の行数が揃っているべき"
+            "the execution target column and the COMBOBOX row count should match"
         );
         assert!(
             items[0].contains("two"),
-            "先頭は直前にアクティブだった D:\\two: {items:?}"
+            "the head is D:\\two, which was active last: {items:?}"
         );
     }
 
-    /// 確定はモードを畳んでから跳ぶ。未選択（`get_cur_sel` = None）なら先頭行＝直前のタブへ。
+    /// Committing jumps after dismissing the mode. If nothing is selected (`get_cur_sel` = None),
+    /// it goes to the first row, i.e. the previous tab.
     #[test]
     fn selecting_a_tab_row_folds_the_mode_before_jumping() {
         let (mut state, _ab) = state_with_three_tabs();
@@ -2927,25 +3133,27 @@ mod tests {
 
         assert!(
             !(state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs),
-            "実行後はタブ一覧モードが畳まれている"
+            "after execution, tab list mode has been dismissed"
         );
         assert!(
             state.ui.ui_components.omnibar_tab_results.is_empty(),
-            "候補の列は畳むときに捨てる"
+            "the candidate column is dropped on dismissal"
         );
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             2,
-            "空のまま Enter で直前にアクティブだった D:\\two（index 2）へ"
+            "Enter with empty input goes to D:\\two (index 2), which was active last"
         );
     }
 
-    /// 開いている間に消えたタブの行を確定しても、別のタブへは跳ばない（同一性で引き直す）。
+    /// Committing the row of a tab that vanished while it was open does not jump to another tab
+    /// (it is looked up again by identity).
     #[test]
     fn a_row_whose_tab_was_closed_meanwhile_does_nothing() {
         let (mut state, _ab) = state_with_three_tabs();
         OmnibarController::activate_tabs(&mut state, HWND::default());
-        // 先頭行（D:\two, index 2）が指すタブを、開いている間に閉じる（#1991 相当）。
+        // Close, while it is open, the tab that the first row (D:\two, index 2) points at (the
+        // equivalent of #1991).
         assert!(state.ui.pane_manager.remove_tab(0, 2));
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 2);
 
@@ -2955,17 +3163,17 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             0,
-            "index で引くと D:\\one（旧 index 1 → 今は末尾）へ跳んでしまう。同一性で引くので動かない"
+            "looking up by index would jump to D:\\one (old index 1 → now the end). It looks up by identity, so it does not move"
         );
     }
 
-    /// 閉じたタブの行を確定すると、その記録だけが取り出されて開き直される。
+    /// Committing the row of a closed tab takes out only that record and reopens it.
     #[test]
     fn selecting_a_closed_tab_row_reopens_exactly_that_entry() {
         use super::super::tab_list::TabTarget;
 
         let (mut state, _ab) = state_with_three_tabs();
-        // D:\two（index 2）→ D:\one（index 1）の順で閉じる。記録は [two, one]。
+        // Close D:\two (index 2) → D:\one (index 1) in that order. The records are [two, one].
         assert!(state.ui.pane_manager.remove_tab(0, 2));
         assert!(state.ui.pane_manager.remove_tab(0, 1));
         assert_eq!(state.ui.pane_manager.closed_tabs().len(), 2);
@@ -2974,13 +3182,13 @@ mod tests {
         assert_eq!(
             results.len(),
             2,
-            "開いているのは表示中の 1 枚だけなので閉じた 2 行のみ"
+            "only one tab, the displayed one, is open, so only the 2 closed rows"
         );
-        // 2 行目（古いほう＝ D:\two）を選んだことにする。
+        // Treat the second row (the older one = D:\two) as chosen.
         let TabTarget::Closed { index, .. } = &results[1] else {
-            panic!("2 行目は閉じたタブの行のはず: {results:?}");
+            panic!("the second row should be a closed tab's row: {results:?}");
         };
-        assert_eq!(*index, 0, "entries 上で古いほうが index 0");
+        assert_eq!(*index, 0, "the older one is index 0 in entries");
         state.ui.ui_components.omnibar_tab_results = vec![results[1].clone()];
 
         OmnibarController::execute_selected_tab(&mut state, HWND::default());
@@ -2988,12 +3196,12 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.closed_tabs().len(),
             1,
-            "選んだ 1 件だけが記録から消える"
+            "only the one chosen disappears from the records"
         );
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs.len(),
             2,
-            "タブが 1 枚戻る"
+            "one tab comes back"
         );
         assert!(
             state.ui.pane_manager.panes[0].tabs.iter().any(|t| t
@@ -3001,14 +3209,15 @@ mod tests {
                 .get_current_path()
                 .address_bar_path()
                 .contains("two")),
-            "戻ったのは選んだ D:\\two"
+            "what came back is the chosen D:\\two"
         );
     }
 
-    /// プリセットからのフィルター投入（#1356 `append_filter_token`）はタブ一覧中でも一覧を畳んで
-    /// から Filter へ入る。メニューバーの「即時フィルターのプリセット」は一覧を開いたままマウスで
-    /// 選べるので、畳まないと COMBOBOX にタブ行が残ったまま Filter になり、後で Edit モードの
-    /// 履歴ドロップダウンにタブ行が並んで「選ぶとそのラベルへナビゲート」する。
+    /// Feeding a filter from a preset (#1356 `append_filter_token`) dismisses the list before
+    /// entering Filter even while the tab list is open. The menu bar's "instant filter preset" can
+    /// be chosen with the mouse with the list left open, so without dismissing it the COMBOBOX
+    /// would keep the tab rows while in Filter, and later the tab rows would line up in Edit mode's
+    /// history dropdown and "choosing one would navigate to that label".
     #[test]
     fn a_filter_preset_folds_the_tab_list_before_entering_filter_mode() {
         let (mut state, ab) = state_with_three_tabs();
@@ -3017,23 +3226,24 @@ mod tests {
 
         OmnibarController::append_filter_token(&mut state, HWND::default(), "type:image");
 
-        assert!(OmnibarController::is_active(&state), "Filter へ入っている");
+        assert!(OmnibarController::is_active(&state), "has entered Filter");
         assert!(
             state.ui.ui_components.omnibar_tab_results.is_empty()
                 && state.ui.ui_components.omnibar_tab_rows.is_empty(),
-            "タブ一覧の候補列は捨てられる"
+            "the tab list's candidate column is dropped"
         );
         assert!(
             !ab.items()
                 .iter()
                 .any(|i| i.contains(super::super::tab_list::LABEL_SEPARATOR)),
-            "ドロップダウンにタブ行が残らない: {:?}",
+            "no tab rows remain in the dropdown: {:?}",
             ab.items()
         );
     }
 
-    /// フィルター中に開くとフィルターの後始末を通し、逆にタブ一覧中に他モードを開くと
-    /// 一覧の候補が捨てられる（モード遷移の後始末漏れの型、#649 / #860 の教訓）。
+    /// Opening while filtering runs the filter's cleanup, and conversely opening another mode
+    /// while the tab list is open drops the list's candidates (the pattern of a missed cleanup on
+    /// a mode transition, the lesson of #649 / #860).
     #[test]
     fn activating_tabs_from_another_mode_cleans_it_up() {
         let (mut state, ab) = state_with_three_tabs();
@@ -3043,7 +3253,7 @@ mod tests {
         OmnibarController::activate_tabs(&mut state, HWND::default());
         assert!(
             !OmnibarController::is_active(&state),
-            "フィルターは畳まれる"
+            "the filter is dismissed"
         );
         assert!((state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs));
         assert_eq!(ab.items().len(), 2);
@@ -3051,24 +3261,24 @@ mod tests {
         OmnibarController::activate_search(&mut state, HWND::default());
         assert!(
             !(state.ui.ui_components.omnibar_mode == OmnibarMode::Tabs),
-            "検索を開くと一覧は畳まれる"
+            "opening search dismisses the list"
         );
         assert!(
             state.ui.ui_components.omnibar_tab_results.is_empty(),
-            "一覧の候補列は捨てられる"
+            "the list's candidate column is dropped"
         );
         assert!(
             ab.items().is_empty()
                 || !ab.items()[0].contains(super::super::tab_list::LABEL_SEPARATOR),
-            "ドロップダウンはタブ候補のままではない（履歴へ戻す）: {:?}",
+            "the dropdown does not stay as the tab candidates (it goes back to the history): {:?}",
             ab.items()
         );
     }
 
-    // ===== 一時モードの起点（#2216）=====
+    // ===== The origin of transient modes (#2216) =====
 
-    /// 2 ペイン（ペイン 0 = `C:\work`、ペイン 1 = `D:\other`。アクティブは 0）に観測用の一覧を
-    /// 据えた状態。戻り値の `calls` はペイン番号順。
+    /// A state with two panes (pane 0 = `C:\work`, pane 1 = `D:\other`; the active one is 0) with
+    /// an observation list placed in each. The returned `calls` are in pane-number order.
     fn state_with_two_panes() -> (WindowState, MockAddressBar, Vec<Arc<Mutex<Vec<String>>>>) {
         let (mut state, ab) = state_with_presets(vec![]);
         push_second_pane(&mut state);
@@ -3095,9 +3305,9 @@ mod tests {
         calls.lock().unwrap().iter().any(|s| s == needle)
     }
 
-    /// 記録の中から**最後の `set_filter(..)` 呼び出し**だけを取り出す（保持フィルターのテスト用）。
-    /// `focus_list` 付きの解除は同じ一覧へ続けて `set_focus` を積むため、単純な `.last()` では
-    /// 拾えない。
+    /// Extracts only **the last `set_filter(..)` call** from the records (for the held filter
+    /// tests). A clear with `focus_list` pushes `set_focus` onto the same list right after, so a
+    /// plain `.last()` cannot pick it up.
     fn last_set_filter(calls: &Arc<Mutex<Vec<String>>>) -> Option<String> {
         calls
             .lock()
@@ -3114,7 +3324,7 @@ mod tests {
         }
     }
 
-    /// アクティブペイン（0）でフィルターモードに入り、照合語 `a` を掛ける。
+    /// Enters filter mode in the active pane (0) and applies the matching word `a`.
     fn begin_filter(state: &mut WindowState, ab: &MockAddressBar) {
         OmnibarController::activate(state, HWND::default());
         ab.set_path("a");
@@ -3123,18 +3333,18 @@ mod tests {
 
     const FILTER_A: &str = "set_filter(Some(\"a\"))";
     const FILTER_NONE: &str = "set_filter(None)";
-    /// 保持フィルター（#1347）の適用は `set_filter` でなく `set_held_filter` を通る（#2229）。
+    /// Applying a held filter (#1347) goes through `set_held_filter`, not `set_filter` (#2229).
     const HELD_FILTER_A: &str = "set_held_filter(\"a\")";
 
-    /// ペイン 0 で絞り込んでからペイン 1 へ移り `Esc`——解除は**起点のペイン 0** に届き、
-    /// ペイン 1 の一覧には触らない（Issue の症状 1）。
+    /// Filter in pane 0, move to pane 1 and press `Esc` — the clear reaches **the origin, pane 0**,
+    /// and does not touch pane 1's list (symptom 1 of the Issue).
     #[test]
     fn esc_after_moving_to_the_other_pane_unfilters_the_origin_pane() {
         let (mut state, ab, calls) = state_with_two_panes();
         begin_filter(&mut state, &ab);
         assert!(
             received(&calls[0], FILTER_A),
-            "前提: ペイン 0 が絞り込まれている"
+            "precondition: pane 0 is filtered"
         );
         state.ui.pane_manager.set_active_pane_index(1);
 
@@ -3143,18 +3353,19 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert!(
             received(&calls[0], FILTER_NONE),
-            "起点のペイン 0 へ解除が届くべき: {:?}",
+            "the clear should reach the origin, pane 0: {:?}",
             calls[0].lock().unwrap()
         );
         assert!(
             !received(&calls[1], FILTER_NONE),
-            "ペイン 1 の一覧に触ってはいけない: {:?}",
+            "must not touch pane 1's list: {:?}",
             calls[1].lock().unwrap()
         );
         assert!(state.ui.ui_components.omnibar_origin.is_none());
     }
 
-    /// 反対側のペインから「上へ」を押しても、起点の絞り込みに 1 回を費やさない（`false`）。
+    /// Even if "Up" is pressed from the opposite pane, it does not spend a press on the origin's
+    /// filter (`false`).
     #[test]
     fn go_up_from_the_other_pane_does_not_spend_a_press_on_the_origin_filter() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3170,8 +3381,9 @@ mod tests {
         assert!(!received(&calls[0], FILTER_NONE));
     }
 
-    /// 起点でないペインの再構築はモードに関係ない——別フォルダーでも同じフォルダーでも、
-    /// 畳まれず、どちらの一覧にも照合語が飛ばない（Issue の症状 2）。
+    /// A rebuild of a pane that is not the origin is unrelated to the mode — whether a different
+    /// folder or the same folder, the mode is not dismissed and the matching word is not sent to
+    /// either list (symptom 2 of the Issue).
     #[test]
     fn a_rebuild_of_the_other_pane_leaves_the_mode_alone() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3179,7 +3391,7 @@ mod tests {
         state.ui.pane_manager.set_active_pane_index(1);
         clear_all(&calls);
 
-        // 別フォルダー。
+        // A different folder.
         OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 1);
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
         assert!(
@@ -3193,7 +3405,8 @@ mod tests {
             calls[1].lock().unwrap()
         );
 
-        // 同じフォルダーを開いていても、反対側の新モデルへ照合語を再適用しない。
+        // Even if the same folder is open, the matching word is not re-applied to the opposite
+        // side's new model.
         state.ui.pane_manager.panes[1]
             .active_tab_mut()
             .navigator
@@ -3202,13 +3415,13 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
         assert!(
             !received(&calls[1], FILTER_A),
-            "反対側へ照合語が流れてはいけない: {:?}",
+            "the matching word must not flow to the opposite side: {:?}",
             calls[1].lock().unwrap()
         );
     }
 
-    /// 起点のペインが背景にいるあいだに同じフォルダーで再列挙されたら（監視・`F5`）、
-    /// 照合語は起点の新モデルへ再適用される。
+    /// If the origin pane is re-listed with the same folder while it is in the background
+    /// (watching, `F5`), the matching word is re-applied to the origin's new model.
     #[test]
     fn a_same_folder_rebuild_of_the_origin_pane_reapplies_the_query_while_inactive() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3221,18 +3434,20 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
         assert!(
             received(&calls[0], FILTER_A),
-            "起点のペイン 0 へ再適用されるべき: {:?}",
+            "should be re-applied to the origin, pane 0: {:?}",
             calls[0].lock().unwrap()
         );
-        // ステータスバーの更新がアクティブ側（1）の件数を読むのは構わない。照合語だけ流れない。
+        // It is fine for the status bar update to read the active side's (1) count. Only the
+        // matching word must not flow.
         assert!(
             !received(&calls[1], FILTER_A),
-            "アクティブなだけのペイン 1 へ照合語が流れてはいけない: {:?}",
+            "the matching word must not flow to pane 1, which is merely active: {:?}",
             calls[1].lock().unwrap()
         );
     }
 
-    /// 起点のタブが別のフォルダーへ移ったら畳む（#644 の規約そのまま）。
+    /// If the origin's tab moves to a different folder, the mode is dismissed (the #644 convention
+    /// as is).
     #[test]
     fn navigating_the_origin_pane_folds_the_filter() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3250,8 +3465,9 @@ mod tests {
         assert!(state.ui.ui_components.omnibar_origin.is_none());
     }
 
-    /// 起点のペインでタブを切り替えたら、同じフォルダーを開いていても畳む——別のタブの
-    /// 新モデルへ照合語を持ち越さない。解除は起点のタブ（隠れた側）の一覧に届く。
+    /// If the tab is switched in the origin pane, the mode is dismissed even if the same folder is
+    /// open — the matching word is not carried over to another tab's new model. The clear reaches
+    /// the list of the origin's tab (the hidden side).
     #[test]
     fn switching_tabs_in_the_origin_pane_folds_the_filter_even_for_the_same_folder() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3266,19 +3482,23 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert!(
             received(&calls[0], FILTER_NONE),
-            "起点のタブの一覧へ解除が届くべき: {:?}",
+            "the clear should reach the origin tab's list: {:?}",
             calls[0].lock().unwrap()
         );
         assert!(state.ui.ui_components.omnibar_origin.is_none());
     }
 
-    /// 起点のペインが閉じられた（デュアル→シングル）あとの最初の再構築でモードが畳まれる。
+    /// The mode is dismissed on the first rebuild after the origin pane was closed (dual →
+    /// single).
     #[test]
     fn closing_the_origin_pane_folds_the_mode_on_the_next_rebuild() {
         let (mut state, ab, calls) = state_with_two_panes();
         state.ui.pane_manager.set_active_pane_index(1);
         begin_filter(&mut state, &ab);
-        assert!(received(&calls[1], FILTER_A), "前提: 起点はペイン 1");
+        assert!(
+            received(&calls[1], FILTER_A),
+            "precondition: the origin is pane 1"
+        );
         state.ui.pane_manager.panes.truncate(1);
         state.ui.pane_manager.set_active_pane_index(0);
         clear_all(&calls);
@@ -3287,17 +3507,19 @@ mod tests {
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert!(state.ui.ui_components.omnibar_origin.is_none());
-        // 起点が引けないので解除はアクティブ側（残ったペイン 0）へ落ちる。掛かっていない一覧への
-        // `set_filter(None)` なので無害。照合語が流れないことだけを見る。
+        // The origin cannot be looked up, so the clear falls to the active side (the remaining
+        // pane 0). It is a `set_filter(None)` on a list that has no filter, so harmless. We only
+        // check that the matching word does not flow.
         assert!(
             !received(&calls[0], FILTER_A),
-            "残ったペイン 0 へ照合語が流れてはいけない: {:?}",
+            "the matching word must not flow to the remaining pane 0: {:?}",
             calls[0].lock().unwrap()
         );
     }
 
-    /// フィルターモードのまま反対側へ移って `/` を押すと付け替え——起点側を解除し、今の
-    /// ペインを起点に空の入力で入り直す。以降の打鍵は新しい起点に効く。
+    /// Moving to the opposite side while staying in filter mode and pressing `/` rebinds — clears
+    /// the origin side and re-enters with an empty input with the current pane as the origin.
+    /// Later keystrokes take effect on the new origin.
     #[test]
     fn activating_the_filter_from_another_pane_rebinds_it() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3308,14 +3530,17 @@ mod tests {
         OmnibarController::activate(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
-        assert!(received(&calls[0], FILTER_NONE), "前の起点は解除される");
-        assert_eq!(ab.path(), "", "入力は空から始まる");
+        assert!(
+            received(&calls[0], FILTER_NONE),
+            "the previous origin is cleared"
+        );
+        assert_eq!(ab.path(), "", "the input starts empty");
         let origin = state
             .ui
             .ui_components
             .omnibar_origin
             .as_ref()
-            .expect("起点は記録される");
+            .expect("the origin is recorded");
         assert_eq!(origin.pane_id, state.ui.pane_manager.panes[1].id);
 
         ab.set_path("b");
@@ -3324,8 +3549,8 @@ mod tests {
         assert!(!received(&calls[0], "set_filter(Some(\"b\"))"));
     }
 
-    /// 検索の確定は**モードを始めたペイン**で開く。打っている途中で反対側をクリックしていても、
-    /// 列挙が投入されるのは起点側。
+    /// Committing a search opens in **the pane where the mode was started**. Even if the opposite
+    /// side was clicked while typing, the listing is submitted on the origin side.
     #[test]
     fn search_executes_against_the_origin_pane() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3342,19 +3567,19 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "起点のペイン 0 に検索の列挙が投入されるべき"
+            "the search listing should be submitted on the origin, pane 0"
         );
         assert!(
             state.ui.pane_manager.panes[1]
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "アクティブなだけのペイン 1 には投入されない"
+            "it is not submitted on pane 1, which is merely active"
         );
     }
 
-    /// 保存したフィルター（#1451）の呼び出しは Omnibar モードに入らず、アクティブペインの
-    /// 現在地からそのまま検索の列挙が投入される。
+    /// Invoking a saved filter (#1451) does not enter an Omnibar mode, and the search listing is
+    /// submitted as is from the active pane's current location.
     #[test]
     fn search_with_query_navigates_the_active_pane() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -3367,11 +3592,12 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_some(),
-            "検索の列挙が投入されるべき"
+            "the search listing should be submitted"
         );
     }
 
-    /// 条件が 1 つも取れない（空文字・空白のみ）保存したフィルターは移動しない。
+    /// A saved filter from which not a single condition can be taken (an empty string or only
+    /// whitespace) does not move.
     #[test]
     fn search_with_query_does_nothing_when_the_condition_is_empty() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -3384,11 +3610,12 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "空条件では移動しない"
+            "an empty condition does not move"
         );
     }
 
-    /// 読めない名前パターンはトーストで知らせ、移動しない（`execute_search` と同じ扱い）。
+    /// An unreadable name pattern is reported with a toast and does not move (the same treatment
+    /// as `execute_search`).
     #[test]
     fn search_with_query_does_not_navigate_on_broken_regex() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -3401,12 +3628,14 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "読めない正規表現では移動しない"
+            "an unreadable regular expression does not move"
         );
     }
 
-    /// 読めない正規表現での確定は、走査へ出さずモードも畳まない（#1444）。そのまま進むと
-    /// 基底配下を全部舐めた末に 0 件が返るだけで、`/` の閉じ忘れに気付く材料が画面に無い。
+    /// Committing with an unreadable regular expression does not send out a scan and does not
+    /// dismiss the mode (#1444). Going on would just return 0 items after sweeping everything
+    /// under the base, and there is nothing on screen that lets the user notice the forgotten
+    /// closing `/`.
     #[test]
     fn a_broken_regex_does_not_start_a_search() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3419,19 +3648,20 @@ mod tests {
         assert_eq!(
             state.ui.ui_components.omnibar_mode,
             OmnibarMode::Search,
-            "打ち直せるよう検索モードのまま留まる"
+            "stays in search mode so that it can be retyped"
         );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "走査を投入しない"
+            "no scan is submitted"
         );
     }
 
-    /// 読めない除外パターン（途中に区切りがある、#1400）での確定は走査へ出さず、モードも
-    /// 畳まない。条件なしへ倒して進むと、除外したつもりの配下が黙って結果に並ぶ。
+    /// Committing with an unreadable exclude pattern (a separator in the middle, #1400) does not
+    /// send out a scan and does not dismiss the mode. Dropping to "no condition" and going on
+    /// would silently line up in the results the things under what the user meant to exclude.
     #[test]
     fn an_unreadable_exclude_does_not_start_a_search() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3444,18 +3674,18 @@ mod tests {
         assert_eq!(
             state.ui.ui_components.omnibar_mode,
             OmnibarMode::Search,
-            "打ち直せるよう検索モードのまま留まる"
+            "stays in search mode so that it can be retyped"
         );
         assert!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "走査を投入しない"
+            "no scan is submitted"
         );
     }
 
-    /// 読める除外パターンはそのまま検索へ進む（上のテストの対）。
+    /// A readable exclude pattern goes on to the search as is (the counterpart of the test above).
     #[test]
     fn a_readable_exclude_starts_a_search() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3474,7 +3704,7 @@ mod tests {
         );
     }
 
-    /// 保存したフィルターからの検索も同じ除外パターンの誤りで止まる。
+    /// A search from a saved filter also stops on the same exclude pattern mistake.
     #[test]
     fn search_with_query_does_not_navigate_on_unreadable_exclude() {
         let (mut state, _ab) = state_with_presets(vec![]);
@@ -3487,12 +3717,12 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "読めない除外パターンでは移動しない"
+            "an unreadable exclude pattern does not move"
         );
     }
 
-    /// 閉じた正規表現はそのまま検索へ進む（上のテストが「正規表現そのもの」を止めていない
-    /// ことを示す対）。
+    /// A closed regular expression goes on to the search as is (the counterpart that shows the
+    /// tests above are not stopping "regular expressions themselves").
     #[test]
     fn a_closed_regex_starts_a_search() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3511,7 +3741,7 @@ mod tests {
         );
     }
 
-    /// マークの確定も起点の一覧に当たる。
+    /// Committing a mark also applies to the origin's list.
     #[test]
     fn mark_executes_against_the_origin_pane() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3524,15 +3754,16 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
         assert!(
             received(&calls[0], "mark_by_pattern"),
-            "起点のペイン 0 に当たるべき: {:?}",
+            "should apply to the origin, pane 0: {:?}",
             calls[0].lock().unwrap()
         );
         assert!(!received(&calls[1], "mark_by_pattern"));
     }
 
-    /// 背景にいる起点が別の場所へ移されて畳まれるとき（反対側からのパス同期など）、リストへ
-    /// フォーカスを戻さない——利用者はそのとき反対側やツリーを操作している。起点がアクティブ
-    /// ペインなら従来どおりリストへ戻す。
+    /// When an origin in the background is moved to another place and dismissed (path sync from
+    /// the opposite side, etc.), the focus is not returned to the list — the user is operating the
+    /// opposite side or the tree at that time. If the origin is the active pane, it returns to the
+    /// list as before.
     #[test]
     fn folding_from_a_background_origin_does_not_move_focus() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3547,14 +3778,15 @@ mod tests {
         OmnibarController::on_model_rebuilt(&mut state, HWND::default(), 0);
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
-        assert!(received(&calls[0], FILTER_NONE), "起点の解除は行う");
+        assert!(received(&calls[0], FILTER_NONE), "the origin is cleared");
         assert!(
             !received(&calls[1], "set_focus"),
-            "アクティブ側の一覧へフォーカスを奪ってはいけない: {:?}",
+            "must not take the focus to the active side's list: {:?}",
             calls[1].lock().unwrap()
         );
 
-        // 起点がアクティブペインのときは、入力欄からリストへフォーカスを戻す（従来どおり）。
+        // When the origin is the active pane, the focus returns from the input field to the list
+        // (as before).
         state.ui.pane_manager.set_active_pane_index(0);
         begin_filter(&mut state, &ab);
         clear_all(&calls);
@@ -3571,8 +3803,9 @@ mod tests {
         );
     }
 
-    /// 検索モードのまま反対側へ移って再度開くと付け替え（起点が今のペインへ移り、入力は空）。
-    /// Filter と同じ型を 3 か所に手書きしているので、モードごとに固定する。
+    /// Moving to the opposite side while staying in search mode and opening it again rebinds (the
+    /// origin moves to the current pane, and the input is empty). The same pattern as Filter is
+    /// hand-written in three places, so it is pinned per mode.
     #[test]
     fn activating_search_from_another_pane_rebinds_it() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3583,17 +3816,18 @@ mod tests {
         OmnibarController::activate_search(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Search);
-        assert_eq!(ab.path(), "", "入力は空から始まる");
+        assert_eq!(ab.path(), "", "the input starts empty");
         let origin = state
             .ui
             .ui_components
             .omnibar_origin
             .as_ref()
-            .expect("起点は記録される");
+            .expect("the origin is recorded");
         assert_eq!(origin.pane_id, state.ui.pane_manager.panes[1].id);
     }
 
-    /// マークモードも同じ（付け替え後の入力欄は直前パターンの復元で始まる）。
+    /// Mark mode is the same (after rebinding, the input field starts with the last pattern
+    /// restored).
     #[test]
     fn activating_mark_from_another_pane_rebinds_it() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3604,18 +3838,22 @@ mod tests {
         OmnibarController::activate_mark(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Mark);
-        assert_eq!(ab.path(), "", "確定していないパターンは引き継がない");
+        assert_eq!(
+            ab.path(),
+            "",
+            "a pattern that was not committed is not carried over"
+        );
         let origin = state
             .ui
             .ui_components
             .omnibar_origin
             .as_ref()
-            .expect("起点は記録される");
+            .expect("the origin is recorded");
         assert_eq!(origin.pane_id, state.ui.pane_manager.panes[1].id);
     }
 
-    /// 起点のペインが再構築を伴わずに消えた（最後のタブを閉じた）ときは、その場で畳む。
-    /// 起点が残っていれば何もしない。
+    /// When the origin pane disappeared without a rebuild (the last tab was closed), the mode is
+    /// dismissed on the spot. If the origin remains, nothing is done.
     #[test]
     fn dismiss_if_origin_gone_folds_only_when_the_origin_is_gone() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3627,7 +3865,7 @@ mod tests {
         assert_eq!(
             state.ui.ui_components.omnibar_mode,
             OmnibarMode::Filter,
-            "起点が残っているなら畳まない"
+            "not dismissed if the origin remains"
         );
 
         state.ui.pane_manager.panes.truncate(1);
@@ -3637,14 +3875,15 @@ mod tests {
         assert!(state.ui.ui_components.omnibar_origin.is_none());
         assert!(
             !received(&calls[0], "set_focus"),
-            "フォーカスは動かさない: {:?}",
+            "the focus is not moved: {:?}",
             calls[0].lock().unwrap()
         );
     }
 
-    // ===== activate_* が畳む相手の表（#2219）=====
+    // ===== The table of which modes each activate_* dismisses (#2219) =====
 
-    /// 一時モード（Filter / Command / Search / Mark / Tabs / Go）。表テストの行と列の元。
+    /// The transient modes (Filter / Command / Search / Mark / Tabs / Go). The source of the rows
+    /// and columns of the table test.
     const TRANSIENT_MODES: [OmnibarMode; 6] = [
         OmnibarMode::Filter,
         OmnibarMode::Command,
@@ -3654,12 +3893,13 @@ mod tests {
         OmnibarMode::Go,
     ];
 
-    /// 3 枚のタブ（`Tabs` の候補列が空にならない）と、アクティブなタブに観測用の一覧を据えた状態。
-    /// 戻り値の `calls` はその一覧への呼び出し記録。
+    /// A state with three tabs (so the `Tabs` candidate column is not empty) and an observation
+    /// list placed in the active tab. The returned `calls` are the call records of that list.
     fn state_for_mode_table() -> (WindowState, MockAddressBar, Arc<Mutex<Vec<String>>>) {
         let (mut state, ab) = state_with_three_tabs();
-        // `Go` の候補列が OS の既知フォルダーの解決に依らず空にならないように（残骸の判定が
-        // 「行がある」なので、空だと畳んだかどうかを何も確かめずに通る）。
+        // So that the `Go` candidate column is not empty regardless of how the OS's known folders
+        // resolve (the residue check is "there are rows", so if it were empty it would pass
+        // without checking anything about whether the mode was dismissed).
         state
             .services
             .registered_folder_manager
@@ -3670,7 +3910,7 @@ mod tests {
         (state, ab, calls)
     }
 
-    /// `mode` へ入り、そのモードが後始末で消すはずの残骸を植える。
+    /// Enters `mode` and plants the residue that the mode should remove in its cleanup.
     fn enter_mode_with_residue(state: &mut WindowState, ab: &MockAddressBar, mode: OmnibarMode) {
         match mode {
             OmnibarMode::Filter => begin_filter(state, ab),
@@ -3679,17 +3919,20 @@ mod tests {
             OmnibarMode::Mark => OmnibarController::activate_mark(state, HWND::default()),
             OmnibarMode::Tabs => OmnibarController::activate_tabs(state, HWND::default()),
             OmnibarMode::Go => OmnibarController::activate_go(state, HWND::default()),
-            OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("一時モードではない"),
-            OmnibarMode::TreeFilter => unreachable!("一覧の表の外。ツリー側の表で固定する"),
+            OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("not a transient mode"),
+            OmnibarMode::TreeFilter => unreachable!("outside the list table; tree table pins it"),
         }
         assert_eq!(
             state.ui.ui_components.omnibar_mode, mode,
-            "前提: {mode:?} へ入った"
+            "precondition: entered {mode:?}"
         );
-        assert!(residue_of(state, mode), "前提: {mode:?} の残骸が植わった");
+        assert!(
+            residue_of(state, mode),
+            "precondition: the residue of {mode:?} was planted"
+        );
     }
 
-    /// `mode` の後始末（`deactivate_*`）だけが消す残骸が残っているか。
+    /// Whether residue that only `mode`'s cleanup (`deactivate_*`) removes is still there.
     fn residue_of(state: &WindowState, mode: OmnibarMode) -> bool {
         let ui = &state.ui.ui_components;
         match mode {
@@ -3702,12 +3945,12 @@ mod tests {
             OmnibarMode::Search | OmnibarMode::Mark => ui.omnibar_origin.is_some(),
             OmnibarMode::Tabs => !ui.omnibar_tab_rows.is_empty(),
             OmnibarMode::Go => !ui.omnibar_go_rows.is_empty(),
-            OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("一時モードではない"),
-            OmnibarMode::TreeFilter => unreachable!("一覧の表の外。ツリー側の表で固定する"),
+            OmnibarMode::Breadcrumb | OmnibarMode::Edit => unreachable!("not a transient mode"),
+            OmnibarMode::TreeFilter => unreachable!("outside the list table; tree table pins it"),
         }
     }
 
-    /// 対象の `activate_*` を呼ぶ。
+    /// Calls the target `activate_*`.
     fn activate_into(state: &mut WindowState, target: OmnibarMode) {
         let window = HWND::default();
         match target {
@@ -3719,27 +3962,30 @@ mod tests {
             OmnibarMode::Go => OmnibarController::activate_go(state, window),
             OmnibarMode::Edit => OmnibarController::activate_edit(state, window),
             OmnibarMode::TreeFilter => OmnibarController::activate_tree_filter(state, window),
-            OmnibarMode::Breadcrumb => unreachable!("activate を持たない"),
+            OmnibarMode::Breadcrumb => unreachable!("has no activate"),
         }
     }
 
-    /// どの `activate_*` がどのモードを畳むかの表（#2219）。
+    /// The table of which `activate_*` dismisses which mode (#2219).
     ///
-    /// 起点の一時モード 6 つ × 入口 7 つ（Filter / Command / Search / Mark / Tabs / Go / Edit）の全組で、
-    /// 入った後のモードが対象で、起点を畳んだことと起点の残骸が消えたことを固定する。
+    /// For every pair of the 6 transient modes of an origin × the 7 entry points (Filter / Command
+    /// / Search / Mark / Tabs / Go / Edit), it pins that the mode after entering is the target,
+    /// that the origin was dismissed, and that the origin's residue is gone.
     ///
-    /// 「畳んだ」は、どの `deactivate_*` も通る `restore_path_mode` が一覧へ `set_focus` する
-    /// ことで測る（対象の `activate_*` 自身は一覧へフォーカスを移さない）。残骸のほうは起点ごと
-    /// （Filter: 一覧の絞り込み / Command: 候補列 / Tabs: 行 / Search・Mark: `omnibar_origin`）。
-    /// 残骸が残ってよいのは 2 種類だけ：
-    /// - 同じモードへの再入。Filter / Search / Mark は `already` で入力を保持し、Command / Tabs / Go は
-    ///   候補を組み直すので、どちらも空にならない。
-    /// - Search / Mark から Filter / Search / Mark へ移る組。対象が同じ起点を捕り直すので
-    ///   `omnibar_origin` は Some のまま——畳んだかどうかは `set_focus` の記録だけが見せる。
+    /// "Dismissed" is measured by `restore_path_mode`, which every `deactivate_*` passes through,
+    /// doing a `set_focus` on the list (the target `activate_*` itself does not move the focus to
+    /// the list). The residue is per origin (Filter: the list's filter / Command: the candidate
+    /// column / Tabs: the rows / Search and Mark: `omnibar_origin`). Residue may remain in only two
+    /// kinds of cases:
+    /// - Re-entering the same mode. Filter / Search / Mark keep the input via `already`, and
+    ///   Command / Tabs / Go rebuild the candidates, so neither becomes empty.
+    /// - The pairs that move from Search / Mark to Filter / Search / Mark. The target re-captures
+    ///   the same origin, so `omnibar_origin` stays Some — only the record of `set_focus` shows
+    ///   whether it was dismissed.
     ///
-    /// 手で `dismiss_*_if_active` を並べる形へ戻して 1 つ落とすと、その組の行がここで赤くなる
-    /// （#1392 で `Tabs` を 2 か所落とし、#2219 で `activate_command` の Search 抜けと
-    /// `activate` の Command / Tabs 抜けが見つかった型）。
+    /// If the code went back to lining up `dismiss_*_if_active` by hand and dropped one, the row
+    /// for that pair would turn red here (the pattern where #1392 dropped `Tabs` in two places, and
+    /// #2219 found `activate_command` missing Search and `activate` missing Command / Tabs).
     #[test]
     fn every_activate_folds_every_other_transient_mode() {
         let targets = [
@@ -3783,12 +4029,16 @@ mod tests {
                 }
             }
         }
-        assert!(failures.is_empty(), "畳み漏れ:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "missed dismissals:\n{}",
+            failures.join("\n")
+        );
     }
 
-    /// ペインを移る前に畳むのは「ペインに結びつかない」Command / Tabs / Go だけ（#1404 / #2216）。
-    /// 起点に結びつく Filter / Search / Mark は持ち越す。モードを 1 つ足して分類を忘れると
-    /// ここが赤くなる。
+    /// What is dismissed before moving to another pane is only Command / Tabs / Go, which are
+    /// "bound to the pane" (#1404 / #2216). Filter / Search / Mark, which are bound to the origin,
+    /// are carried over. If a mode is added and the classification is forgotten, this turns red.
     #[test]
     fn focus_other_pane_folds_only_pane_unbound_modes() {
         for from in TRANSIENT_MODES {
@@ -3805,18 +4055,20 @@ mod tests {
             };
             assert_eq!(
                 state.ui.ui_components.omnibar_mode, expected,
-                "{from:?} から F6: ペインに結びつくモードだけ持ち越す"
+                "F6 from {from:?}: only the modes bound to the pane are carried over"
             );
         }
     }
 
-    /// `Esc` が通る表（#2225）: 一時モード 6 つと Edit のどれからでも `fold_current_mode` 1 回で
-    /// パンくずへ戻り（`true`）、そのモードの後始末（残骸の除去・一覧へのフォーカス戻し）が走る。
-    /// Breadcrumb は畳む相手が無く `false`（終了確認へ進む側）。
+    /// The table that `Esc` goes through (#2225): from any of the 6 transient modes and Edit, a
+    /// single `fold_current_mode` returns to the breadcrumb (`true`) and that mode's cleanup
+    /// (removing the residue, returning the focus to the list) runs. Breadcrumb has nothing to
+    /// dismiss and gives `false` (the side that proceeds to the exit confirmation).
     ///
-    /// 腕を 1 つ `{}` に戻す（#2225 以前の Edit がそうだった）と、その起点の行が赤くなる。
-    /// モードの**追加**を捕まえるのはこの配列ではなく、`enter_mode_with_residue` /
-    /// `residue_of` / `activate_into` の網羅 `match`（新しい腕を書かないと通らない）。
+    /// If one arm is put back to `{}` (as Edit was before #2225), the row for that origin turns
+    /// red. What catches the **addition** of a mode is not this array but the exhaustive `match`es
+    /// of `enter_mode_with_residue` / `residue_of` / `activate_into` (they do not compile without
+    /// writing the new arm).
     #[test]
     fn fold_current_mode_folds_every_mode_to_breadcrumb() {
         let mut failures = Vec::new();
@@ -3829,15 +4081,15 @@ mod tests {
             }
             assert_eq!(
                 state.ui.ui_components.omnibar_mode, from,
-                "前提: {from:?} へ入った"
+                "precondition: entered {from:?}"
             );
             calls.lock().unwrap().clear();
 
             let folded = OmnibarController::fold_current_mode(&mut state, HWND::default());
 
             let focused_list = received(&calls, "set_focus");
-            // Edit は「残骸」を持たない（次の `set_mode` が上書きする）ので、一覧へのフォーカス
-            // 戻しだけを後始末の証拠にする。
+            // Edit has no "residue" (the next `set_mode` overwrites it), so only returning the
+            // focus to the list is taken as the evidence of cleanup.
             let residue = from != OmnibarMode::Edit && residue_of(&state, from);
             if !folded
                 || state.ui.ui_components.omnibar_mode != OmnibarMode::Breadcrumb
@@ -3850,24 +4102,29 @@ mod tests {
                 ));
             }
         }
-        assert!(failures.is_empty(), "畳み漏れ:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "missed dismissals:\n{}",
+            failures.join("\n")
+        );
 
         let (mut state, _ab, calls) = state_for_mode_table();
         assert!(
             !OmnibarController::fold_current_mode(&mut state, HWND::default()),
-            "Breadcrumb は畳む相手が無い"
+            "Breadcrumb has nothing to dismiss"
         );
         assert!(
             !received(&calls, "set_focus"),
-            "Breadcrumb で何もしないはずが一覧へ触った: {:?}",
+            "Breadcrumb should do nothing but it touched the list: {:?}",
             calls.lock().unwrap()
         );
     }
 
-    /// Edit から別モードへ入るとき（`activate_*`）は Edit を畳まない——`deactivate_edit` が
-    /// 一覧へ移したフォーカスを直後の `activate_*` が帯へ戻す往復を避ける。
-    /// [`fold_current_mode`] に Edit の腕が付いた（#2225）あとも、activate 系がそこを通らない
-    /// ことの見張り。`dismiss_transient_modes_except` が Edit を畳むようになると赤くなる。
+    /// When entering another mode from Edit (`activate_*`), Edit is not dismissed — this avoids the
+    /// round trip in which the immediately following `activate_*` returns the focus that
+    /// `deactivate_edit` moved to the list, back to the band. A watch that the activate functions
+    /// do not pass through [`fold_current_mode`] even after it gained an Edit arm (#2225). It turns
+    /// red if `dismiss_transient_modes_except` starts dismissing Edit.
     #[test]
     fn activate_from_edit_does_not_bounce_focus_through_list() {
         let targets = [
@@ -3889,16 +4146,17 @@ mod tests {
             assert_eq!(state.ui.ui_components.omnibar_mode, to, "Edit → {to:?}");
             assert!(
                 !received(&calls, "set_focus"),
-                "Edit → {to:?}: 一覧へフォーカスを往復させてはいけない: {:?}",
+                "Edit → {to:?}: must not bounce the focus through the list: {:?}",
                 calls.lock().unwrap()
             );
         }
     }
 
-    // ===== 保持フィルター（#1347）=====
+    // ===== Held filter (#1347) =====
 
-    /// `Shift+Enter`（コントローラー側は [`hold_current_query`]）で今の照合語を保持へ移すと、
-    /// タブへ張られ、絞り込みは解かれず、モードだけがパンくずへ畳まれる。
+    /// When `Shift+Enter` (on the controller side, [`hold_current_query`]) moves the current
+    /// matching word into a hold, it is set on the tab, the filter is not cleared, and only the
+    /// mode is dismissed back to the breadcrumb.
     #[test]
     fn holding_pins_the_query_and_folds_without_unfiltering() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3919,13 +4177,14 @@ mod tests {
         assert_eq!(
             last_filter,
             Some(HELD_FILTER_A.to_string()),
-            "絞り込みは解かれず保持語のまま残ること（フォルダー免除の set_held_filter, #2229): {:?}",
+            "the filter must not be cleared and must stay as the held term (set_held_filter with folder exemption, #2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
 
-    /// 保持後にフォルダーを移っても、再構築のたびに保持語が新モデルへ再適用される
-    /// （`on_model_rebuilt` の冒頭、モードとは独立）。
+    /// Even after navigating to another folder following a hold, the held term is re-applied to
+    /// the new model on every rebuild (at the start of `on_model_rebuilt`, independent of the
+    /// mode).
     #[test]
     fn a_held_filter_is_reapplied_after_navigating() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3941,13 +4200,13 @@ mod tests {
 
         assert!(
             received(&calls[0], HELD_FILTER_A),
-            "フォルダー移動後も保持語が再適用されること（フォルダー免除の set_held_filter, #2229): {:?}",
+            "the held term must be re-applied even after moving folders (set_held_filter with folder exemption, #2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
 
-    /// 保持中にもう一度 `/` で入力を変えても、モードを畳めば絞り込みは保持語へ戻る
-    /// （全件解除にはならない）。
+    /// Even if the input is changed with `/` once more while held, dismissing the mode returns the
+    /// filter to the held term (it does not become a clear of everything).
     #[test]
     fn esc_in_filter_mode_falls_back_to_the_held_query() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -3964,12 +4223,13 @@ mod tests {
         assert_eq!(
             last_filter,
             Some(HELD_FILTER_A.to_string()),
-            "畳んだあとは保持語（a）へ戻ること。全件解除（None）にならないこと（#2229): {:?}",
+            "after dismissing, it must return to the held term (a), and must not become a clear of everything (None) (#2229): {:?}",
             calls[0].lock().unwrap()
         );
     }
 
-    /// 保持中に `/` で入るとき、入力欄には保持語が入って全選択される。
+    /// When entering with `/` while held, the held term is put in the input field and selected
+    /// entirely.
     #[test]
     fn activate_prefills_the_held_query() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -3983,7 +4243,8 @@ mod tests {
         assert_eq!(ab.selection(), (0, end));
     }
 
-    /// 解除はタブの保持とモデルの両方を落とし `true` を返す。保持が無ければ `false`。
+    /// Releasing drops both the tab's hold and the model's filter and returns `true`. Without a
+    /// hold, `false`.
     #[test]
     fn releasing_clears_the_tab_and_the_model() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4013,8 +4274,8 @@ mod tests {
         ));
     }
 
-    /// 保持フィルターが掛かっているとき、「上へ」（`clear_filter_if_filtering`、#1442）は
-    /// それを解除する 1 段に使わない——保持はナビゲーションをまたいで効くのが仕様。
+    /// While a held filter is in effect, "Up" (`clear_filter_if_filtering`, #1442) is not used as
+    /// a step that releases it — the hold is specified to survive navigation.
     #[test]
     fn go_up_does_not_spend_a_press_on_a_held_filter() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4030,11 +4291,12 @@ mod tests {
         let recorded = calls[0].lock().unwrap().clone();
         assert!(
             recorded.is_empty(),
-            "保持を解除してはいけない: {recorded:?}"
+            "must not release the hold: {recorded:?}"
         );
     }
 
-    /// 保持はタブ単位。同じペインで別のタブが表示中になった再構築では適用されない。
+    /// A hold belongs to a tab. It is not applied on a rebuild in which a different tab of the same
+    /// pane has become the displayed one.
     #[test]
     fn a_held_filter_belongs_to_its_tab() {
         let (mut state, ab, _calls) = state_with_two_panes();
@@ -4052,11 +4314,11 @@ mod tests {
         let recorded = new_tab_calls.lock().unwrap().clone();
         assert!(
             recorded.is_empty(),
-            "別タブの一覧へ保持語が流れてはいけない: {recorded:?}"
+            "the held term must not flow to another tab's list: {recorded:?}"
         );
     }
 
-    /// 入力が空のまま保持すると、保持が張られるのではなく解除になる。
+    /// Holding with the input left empty releases rather than sets a hold.
     #[test]
     fn holding_an_empty_query_releases() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4079,8 +4341,9 @@ mod tests {
         );
     }
 
-    /// 保持語の上から打ち直している最中のトグルは「解除」でなく「今の照合語で保持し直す」。
-    /// 保持中かだけを見て解除すると、入力欄に照合語を残したまま一覧が全件へ戻る。
+    /// A toggle while retyping over the held term is not a "release" but "hold again with the
+    /// current matching word". If it looked only at whether it is held and released, the list
+    /// would return to all items with the matching word still in the input field.
     #[test]
     fn toggling_while_retyping_over_a_held_filter_reholds_the_new_query() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4107,7 +4370,7 @@ mod tests {
         );
     }
 
-    /// 入力中でなく保持中ならトグルは解除、どちらでもなければフィルターモードへ入る。
+    /// If not typing but held, the toggle releases; if neither, it enters filter mode.
     #[test]
     fn toggling_outside_the_filter_mode_releases_or_starts_filtering() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4134,8 +4397,9 @@ mod tests {
         );
     }
 
-    /// 保持語の上から打ち直している最中の「上へ」は、従来どおり 1 段目を解除（＝保持語へ戻す）に
-    /// 充てる。保持語をそのまま入れただけなら画面が変わらないので飲まない。
+    /// "Up" while retyping over the held term uses the first step to clear (= return to the held
+    /// term) as before. If the held term was merely put in as is, nothing changes on screen, so it
+    /// does not swallow the press.
     #[test]
     fn go_up_while_retyping_over_a_held_filter_falls_back_to_it() {
         let (mut state, ab, calls) = state_with_two_panes();
@@ -4143,14 +4407,14 @@ mod tests {
         OmnibarController::hold_current_query(&mut state, HWND::default());
         OmnibarController::activate(&mut state, HWND::default());
 
-        // 保持語のまま: 飲まない。
+        // The held term as is: not swallowed.
         assert!(!OmnibarController::clear_filter_if_filtering(
             &mut state,
             HWND::default()
         ));
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
 
-        // 打ち直した: 1 段目を使い、保持語へ戻る。
+        // Retyped: the first step is used, and it returns to the held term.
         ab.set_path("ab");
         OmnibarController::on_query_changed(&mut state);
         clear_all(&calls);
@@ -4168,11 +4432,12 @@ mod tests {
         );
     }
 
-    /// 保持語が名前に効く条件を 1 つも持たない（`content:` のような I/O 前提のトークンだけ）
-    /// なら、設定がオンでも `held_scope_mask` は `None`。一覧側は絞っておらず全件表示のままな
-    /// ので、マスクとして返すと一覧に効いていない語のせいで操作対象だけが空になる。
+    /// If the held term has not a single condition that acts on names (only tokens that presuppose
+    /// I/O, such as `content:`), `held_scope_mask` is `None` even when the setting is on. The list
+    /// side is not filtering and still shows all items, so returning it as a mask would leave only
+    /// the operation's targets empty because of a term that has no effect on the list.
     ///
-    /// 落ちる条件: 設定オンだけで無条件に `Some` を返す。
+    /// Fails when: it returns `Some` unconditionally just because the setting is on.
     #[test]
     fn held_scope_mask_is_none_when_the_held_query_filters_nothing() {
         let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
@@ -4190,11 +4455,13 @@ mod tests {
         assert_eq!(OmnibarController::held_scope_mask(&state), None);
     }
 
-    /// 保持語がメタデータ条件を含んでも、設定がオンなら `held_scope_mask` はそれを返す（#2577。
-    /// 操作の展開がメタデータを評価する）。メタデータ条件だけの保持語も「条件なし」にしない。
+    /// Even if the held term contains a metadata condition, `held_scope_mask` returns it when the
+    /// setting is on (#2577. The operation's expansion evaluates the metadata). A held term of
+    /// only metadata conditions is also not treated as "no condition".
     ///
-    /// 落ちる条件: メタデータ条件を含む保持語を `None` にする／空判定がメタデータを落とす
-    /// `ItemCondition::parse` のままで `width:>1920` を `None` にする。
+    /// Fails when: a held term that contains a metadata condition is made `None` / the emptiness
+    /// check stays on `ItemCondition::parse`, which drops metadata, and makes `width:>1920`
+    /// `None`.
     #[test]
     fn held_scope_mask_carries_metadata_held_filter() {
         let mut state = create_test_state_with_fs(Arc::new(MockFileSystem::new(vec![])));
@@ -4228,13 +4495,14 @@ mod tests {
         );
     }
 
-    // ===== ツリー絞り込み（#1447 / OmnibarMode::TreeFilter）=====
+    // ===== Tree filter (#1447 / OmnibarMode::TreeFilter) =====
 
-    /// モックへの呼び出し記録。
+    /// The call records of a mock.
     type Calls = Arc<Mutex<Vec<String>>>;
 
-    /// `state_with_two_panes` にツリー（ルート 2 つ）を据え、ツリーへフォーカスがある状態にする。
-    /// 戻り値の `list_calls` はペイン番号順、`tree_calls` はツリーへの呼び出し記録。
+    /// Places a tree (with 2 roots) in `state_with_two_panes` and puts the tree in the focused
+    /// state. The returned `list_calls` are in pane-number order, and `tree_calls` are the call
+    /// records of the tree.
     fn tree_focused_state() -> (WindowState, MockAddressBar, Vec<Calls>, Calls) {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::presentation::windows::window_state::FocusedPane;
@@ -4279,31 +4547,37 @@ mod tests {
             .is_some_and(|lv| lv.filter_active())
     }
 
-    /// ツリーにフォーカスがある状態でツリー絞り込みへ入り、照合語 `a` を打つ。
+    /// Enters the tree filter with the focus on the tree and types the matching word `a`.
     fn begin_tree_filter(state: &mut WindowState, ab: &MockAddressBar) {
         OmnibarController::activate_tree_filter(state, HWND::default());
         ab.set_path("a");
         OmnibarController::on_tree_query_changed(state);
     }
 
-    /// ツリーにフォーカスがある `/` はツリー絞り込みへ入り、打鍵はツリーだけを絞る。一覧は
-    /// 絞られず、モードは Filter にならず、起点も記録されない。
+    /// `/` with the focus on the tree enters the tree filter, and keystrokes filter only the tree.
+    /// The list is not filtered, the mode does not become Filter, and no origin is recorded.
     ///
-    /// 落ちる条件: `/` の入口がフォーカスを見ずに常に一覧の `activate` へ行く（モードが Filter・
-    /// 一覧が絞られる・ツリーが絞られない）。
+    /// Fails when: the entry point for `/` always goes to the list's `activate` without looking at
+    /// the focus (the mode becomes Filter, the list is filtered, and the tree is not filtered).
     #[test]
     fn slash_on_tree_focus_enters_tree_filter_and_list_is_untouched() {
         let (mut state, ab, list_calls, _tree_calls) = tree_focused_state();
 
         OmnibarController::activate_for_focus(&mut state, HWND::default());
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
-        assert!(!tree_filtered(&state), "入っただけでは絞らない（空の入力）");
+        assert!(
+            !tree_filtered(&state),
+            "merely entering does not filter (empty input)"
+        );
 
         ab.set_path("a");
         OmnibarController::on_tree_query_changed(&mut state);
 
-        assert!(tree_filtered(&state), "照合語でツリーが絞られる");
-        assert!(!list_filtered(&state), "一覧は絞られない");
+        assert!(
+            tree_filtered(&state),
+            "the tree is filtered by the matching word"
+        );
+        assert!(!list_filtered(&state), "the list is not filtered");
         for calls in &list_calls {
             assert!(
                 !calls
@@ -4311,20 +4585,20 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|c| c.starts_with("set_filter")),
-                "一覧へ照合語が流れてはいけない: {:?}",
+                "the matching word must not flow to the list: {:?}",
                 calls.lock().unwrap()
             );
         }
         assert!(state.ui.ui_components.omnibar_origin.is_none());
 
-        // 空白だけに戻せば解除。
+        // Returning to only whitespace clears it.
         ab.set_path("  ");
         OmnibarController::on_tree_query_changed(&mut state);
         assert!(!tree_filtered(&state));
     }
 
-    /// 一覧にフォーカスがある `/`（ツリーが非表示でフォーカスだけ残っている場合も含む）は
-    /// 従来どおり一覧の絞り込み。ツリーは絞られない。
+    /// `/` with the focus on the list (including the case where the tree is hidden and only the
+    /// focus remains) is the list filter as before. The tree is not filtered.
     #[test]
     fn slash_on_list_focus_still_enters_list_filter() {
         use crate::presentation::windows::window_state::FocusedPane;
@@ -4343,19 +4617,20 @@ mod tests {
             assert_eq!(
                 state.ui.ui_components.omnibar_mode,
                 OmnibarMode::Filter,
-                "{focus:?} / ツリー表示={show_tree}"
+                "{focus:?} / tree shown={show_tree}"
             );
             assert!(received(&list_calls[0], FILTER_A));
             assert!(!tree_filtered(&state));
         }
     }
 
-    /// `Esc`（`fold_current_mode`）でツリー絞り込みが解け、パンくずへ戻り、ツリーへフォーカスが戻る。
+    /// `Esc` (`fold_current_mode`) clears the tree filter, returns to the breadcrumb, and returns
+    /// the focus to the tree.
     #[test]
     fn escape_folds_tree_filter_and_clears_it() {
         let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
         begin_tree_filter(&mut state, &ab);
-        assert!(tree_filtered(&state), "前提: ツリーが絞られている");
+        assert!(tree_filtered(&state), "precondition: the tree is filtered");
         tree_calls.lock().unwrap().clear();
 
         assert!(OmnibarController::fold_current_mode(
@@ -4367,15 +4642,17 @@ mod tests {
         assert!(!tree_filtered(&state));
         assert!(
             received(&tree_calls, "set_focus"),
-            "ツリーへフォーカスが戻る: {:?}",
+            "the focus returns to the tree: {:?}",
             tree_calls.lock().unwrap()
         );
     }
 
-    /// ツリーを非表示にしたら、ツリー絞り込みを畳む。フォーカスは非表示のツリーへ送らない。
+    /// When the tree is hidden, the tree filter is dismissed. The focus is not sent to the hidden
+    /// tree.
     ///
-    /// 落ちる条件: 非表示の経路が TreeFilter を残す（帯の打鍵が見えないツリーを絞り、`Enter` /
-    /// `Esc` が非表示のツリーへフォーカスを送る）／畳むときに非表示のツリーへ `set_focus` する。
+    /// Fails when: the hide route leaves TreeFilter (keystrokes in the band filter an invisible
+    /// tree, and `Enter` / `Esc` send the focus to the hidden tree) / dismissing does a
+    /// `set_focus` on the hidden tree.
     #[test]
     fn hiding_the_tree_folds_tree_filter_without_focusing_it() {
         let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
@@ -4389,21 +4666,23 @@ mod tests {
         assert!(!tree_filtered(&state));
         assert!(
             !received(&tree_calls, "set_focus"),
-            "非表示のツリーへフォーカスを送らない: {:?}",
+            "the focus is not sent to the hidden tree: {:?}",
             tree_calls.lock().unwrap()
         );
 
-        // TreeFilter でなければ何もしない（一覧の Filter を巻き込まない）。
+        // If not TreeFilter, do nothing (the list's Filter is not caught up in it).
         OmnibarController::activate(&mut state, HWND::default());
         OmnibarController::dismiss_tree_filter_for_hidden_tree(&mut state, HWND::default());
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
     }
 
-    /// ツリー選択のロック中（#1898）に絞り込みを抜けても、選択は現在地へ戻らない。
+    /// Even when the filter is left while the tree selection is locked (#1898), the selection does
+    /// not return to the current location.
     ///
-    /// **落ちる条件**: `deactivate_tree_filter_inner` のロック判定が無い（絞り込みで選んだ
-    /// ロックの選択を、抜けた拍子に現在地へ奪う）。対照としてロックしていなければ同じ操作で
-    /// 現在地 `C:\work` へ戻ることも見る。
+    /// **Fails when**: `deactivate_tree_filter_inner` lacks the lock check (the locked selection
+    /// chosen by filtering is taken away to the current location at the moment of leaving). As a
+    /// control, it also checks that without the lock the same operation returns to the current
+    /// location `C:\work`.
     #[test]
     fn leaving_tree_filter_keeps_a_locked_selection() {
         fn run(locked: bool) -> Option<usize> {
@@ -4444,15 +4723,19 @@ mod tests {
             selected.map(|s| roots.iter().position(|&r| r == s).unwrap())
         }
 
-        assert_eq!(run(true), Some(1), "ロック中は D:\\other の選択が残るべき");
+        assert_eq!(
+            run(true),
+            Some(1),
+            "while locked, the selection of D:\\other should remain"
+        );
         assert_eq!(
             run(false),
             Some(0),
-            "対照: ロックが無ければ現在地 C:\\work へ戻る"
+            "control: without the lock it returns to the current location C:\\work"
         );
     }
 
-    /// `Enter` はモードも絞り込みも保ったままツリーへフォーカスだけを移す。
+    /// `Enter` moves only the focus to the tree, keeping both the mode and the filter.
     #[test]
     fn enter_in_tree_filter_moves_focus_to_the_tree_and_keeps_the_filter() {
         let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
@@ -4466,11 +4749,12 @@ mod tests {
         assert!(tree_filtered(&state));
     }
 
-    /// ツリー絞り込み中に一覧の `/`（`activate`）を押すと、ツリーの絞り込みを畳んでから一覧の
-    /// Filter へ入る。逆（一覧の Filter 中にツリーで `/`）も同じ。
+    /// Pressing the list's `/` (`activate`) during a tree filter dismisses the tree filter and then
+    /// enters the list's Filter. The reverse (`/` on the tree during the list's Filter) is the
+    /// same.
     ///
-    /// 落ちる条件: `dismiss_transient_modes_except` が TreeFilter を畳まない（ツリーが絞られた
-    /// まま取り残される）。
+    /// Fails when: `dismiss_transient_modes_except` does not dismiss TreeFilter (the tree is left
+    /// filtered).
     #[test]
     fn entering_list_filter_folds_tree_filter() {
         let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
@@ -4480,31 +4764,32 @@ mod tests {
         OmnibarController::activate(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Filter);
-        assert!(!tree_filtered(&state), "ツリーの絞り込みは解除される");
+        assert!(!tree_filtered(&state), "the tree's filter is cleared");
         assert!(
             !received(&tree_calls, "set_focus"),
-            "次のモードへ移る後始末でツリーへフォーカスを送らない: {:?}",
+            "the cleanup for moving to the next mode does not send the focus to the tree: {:?}",
             tree_calls.lock().unwrap()
         );
 
-        // 逆向き: 一覧の Filter 中にツリーへ移って `/`。
+        // Reverse direction: move to the tree during the list's Filter and press `/`.
         ab.set_path("b");
         OmnibarController::on_query_changed(&mut state);
-        assert!(list_filtered(&state), "前提: 一覧が絞られている");
+        assert!(list_filtered(&state), "precondition: the list is filtered");
 
         OmnibarController::activate_for_focus(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
-        assert!(!list_filtered(&state), "一覧の絞り込みは解除される");
+        assert!(!list_filtered(&state), "the list's filter is cleared");
         assert!(state.ui.ui_components.omnibar_origin.is_none());
     }
 
-    /// ツリー絞り込み中に一覧から `:` でパレットを開くと、ツリーの絞り込みは畳むがツリーへ
-    /// フォーカスを送らない（PR#2450 レビュー P2）。
+    /// Opening the palette with `:` from the list during a tree filter dismisses the tree's filter
+    /// but does not send the focus to the tree (PR#2450 review P2).
     ///
-    /// 落ちる条件: 後始末がツリーへ `set_focus` する（実機では同期の `ILVN_GOT_FOCUS` で
-    /// `last_focused_pane` が TreeView に変わり、パレットが一覧向けのコマンドを候補から落とす。
-    /// モックは通知を起こさないので、`set_focus` の呼び出しそのものを見る）。
+    /// Fails when: the cleanup does a `set_focus` on the tree (on a real machine the synchronous
+    /// `ILVN_GOT_FOCUS` changes `last_focused_pane` to TreeView, and the palette drops the
+    /// list-oriented commands from its candidates. The mock raises no notification, so the
+    /// `set_focus` call itself is what is checked).
     #[test]
     fn opening_the_palette_from_tree_filter_does_not_focus_the_tree() {
         let (mut state, ab, _list_calls, tree_calls) = tree_focused_state();
@@ -4515,10 +4800,10 @@ mod tests {
         OmnibarController::activate_command(&mut state, HWND::default());
 
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Command);
-        assert!(!tree_filtered(&state), "ツリーの絞り込みは解除される");
+        assert!(!tree_filtered(&state), "the tree's filter is cleared");
         assert!(
             !received(&tree_calls, "set_focus"),
-            "ツリーへフォーカスを送らない: {:?}",
+            "the focus is not sent to the tree: {:?}",
             tree_calls.lock().unwrap()
         );
         assert_eq!(
@@ -4527,7 +4812,8 @@ mod tests {
         );
     }
 
-    /// 既に TreeFilter 中のツリーで再度 `/`: 入力欄の照合語は保ったまま、絞り込みも維持される。
+    /// `/` again on a tree that is already in TreeFilter: the input field's matching word is kept,
+    /// and the filter is maintained too.
     #[test]
     fn slash_again_in_tree_filter_keeps_the_query() {
         let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
@@ -4540,10 +4826,10 @@ mod tests {
         assert!(tree_filtered(&state));
     }
 
-    /// ペインを移っても、一覧の再構築・起点の消失があっても、ツリー絞り込みは畳まれない
-    /// （ツリーは窓に 1 本の共有ビューで、一覧の起点を持たない）。
+    /// The tree filter is not dismissed by a pane move, a list rebuild or the disappearance of the
+    /// origin (the tree is the one shared view in the window and has no list origin).
     ///
-    /// 落ちる条件: `mode_binding` が TreeFilter を Pane / Origin と分類する。
+    /// Fails when: `mode_binding` classifies TreeFilter as Pane / Origin.
     #[test]
     fn pane_switch_and_model_rebuilt_do_not_fold_tree_filter() {
         let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
@@ -4554,7 +4840,8 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
         assert!(tree_filtered(&state));
 
-        // 同じフォルダーの再構築・別フォルダーへ移った再構築のどちらでも畳まない。
+        // It is not dismissed by either a rebuild of the same folder or a rebuild after moving to
+        // another folder.
         OmnibarController::on_model_rebuilt(&mut state, window, 0);
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -4564,20 +4851,22 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
         assert!(tree_filtered(&state));
 
-        // 起点（TreeFilter は持たない）が引けなくても畳まない。ペインが消えた後も同じ。
+        // It is not dismissed even if the origin (which TreeFilter does not have) cannot be looked
+        // up. The same after a pane has disappeared.
         state.ui.pane_manager.panes.truncate(1);
         OmnibarController::dismiss_if_origin_gone(&mut state, window);
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::TreeFilter);
         assert!(tree_filtered(&state));
     }
 
-    /// ルート再構築でモデルが作り直されて絞り込みを失っても、`reapply_tree_filter` が入力欄の
-    /// 照合語で掛け直す。ツリー絞り込み中でなければ何もしない。
+    /// Even if the model is rebuilt by a root rebuild and loses the filter, `reapply_tree_filter`
+    /// applies it again with the input field's matching word. It does nothing unless a tree filter
+    /// is active.
     #[test]
     fn reapply_tree_filter_restores_the_query_after_roots_rebuild() {
         let (mut state, ab, _list_calls, _tree_calls) = tree_focused_state();
         begin_tree_filter(&mut state, &ab);
-        // モデル差し替え相当: 新しいモデルは未フィルター。
+        // Equivalent to swapping the model: the new model is unfiltered.
         state
             .ui
             .tree_view_state
@@ -4585,13 +4874,13 @@ mod tests {
             .as_ref()
             .unwrap()
             .set_tree_filter(None);
-        assert!(!tree_filtered(&state), "前提: 絞り込みが失われた");
+        assert!(!tree_filtered(&state), "precondition: the filter was lost");
 
         OmnibarController::reapply_tree_filter(&mut state);
 
         assert!(tree_filtered(&state));
 
-        // ツリー絞り込み中でなければ何もしない（入力欄に語が残っていても）。
+        // Do nothing unless a tree filter is active (even if a term remains in the input field).
         OmnibarController::fold_current_mode(&mut state, HWND::default());
         ab.set_path("a");
         OmnibarController::reapply_tree_filter(&mut state);
