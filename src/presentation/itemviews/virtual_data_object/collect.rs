@@ -1,32 +1,36 @@
-//! 仮想エントリ（`FILEGROUPDESCRIPTORW` に載せる記述子列）の収集を UI スレッドから外す（#1521）。
+//! Takes the collection of virtual entries (the descriptor list put into `FILEGROUPDESCRIPTORW`)
+//! off the UI thread (#1521).
 //!
-//! 外部 D&D（#597）／クリップボードコピー（#874）は、選択項目を平坦化した
-//! [`VirtualEntry`] 列を必要とする。フォルダーを含む選択ではその収集が配下の**再帰列挙**に
-//! なるため、非ローカル FS（SFTP / FTP / WebDAV / S3 / クラウド / アーカイブ）では往復のたびに
-//! 数秒〜数十秒かかりうる。これを UI スレッドで行うと、その間アプリ全体が固まる
-//! （`presentation/utils.rs` の `fs_path_presence` に書いてある「ネットワーク往復を UI スレッドから
-//! 呼ばない」方針と同じ理由）。
+//! The external D&D (#597) / clipboard copy (#874) need a [`VirtualEntry`] list that flattens the
+//! selected items. For a selection that includes folders, that collection becomes a **recursive
+//! enumeration** of what is underneath, so on a non-local FS (SFTP / FTP / WebDAV / S3 / cloud /
+//! archive) it can take several to tens of seconds because of the round trips. Doing this on the UI
+//! thread would freeze the whole app for that time (the same reason as the policy "do not call
+//! network round trips from the UI thread" written at `fs_path_presence` in
+//! `presentation/utils.rs`).
 //!
-//! そこで収集は [`EntrySet`] が背景スレッドで行い、**結果を要求した側のスレッドが待つ**。
-//! 待つのは実際には
+//! So the collection is done by [`EntrySet`] on a background thread, and **the thread of the side
+//! that requested the result waits**. What actually waits is
 //!
-//! - 外部ドロップ先（Explorer 等）が `GetData(CFSTR_FILEDESCRIPTORW)` を呼ぶスレッド
-//! - 貼り付け側アプリが同じ形式を要求するスレッド
+//! - the thread on which the external drop target (Explorer, etc.) calls
+//!   `GetData(CFSTR_FILEDESCRIPTORW)`
+//! - the thread on which the pasting app requests the same format
 //!
-//! であって、NextFiler の UI スレッドではない（`#[implement]` の既定はアジャイル＝フリー
-//! スレッドマーシャラなので、クロスプロセスの呼び出しは OS の RPC ワーカー上で実行される）。
-//! ドラッグ開始／クリップボード投入の時点では収集を待たないため、UI スレッドは止まらない。
+//! and not the UI thread of NextFiler (the default of `#[implement]` is agile = a free-threaded
+//! marshaler, so a cross-process call is executed on an OS RPC worker). The collection is not
+//! awaited at the time of drag start / clipboard placement, so the UI thread does not stop.
 //!
-//! # `get_item` は曖昧な種別にだけ撃つ
+//! # Fire `get_item` only for ambiguous kinds
 //!
-//! 旧実装は選択項目ごとに `FileSystem::get_item` を呼び、さらに再帰の各段でも子 1 件ごとに
-//! `get_item` を呼んでいた。**種別とサイズはたいてい呼び出し側が既に持っている**——上位項目は
-//! 一覧ビューのモデル（[`FileItem`]）、配下は `list_directory` が返す [`FileItem`] そのもの——ので、
-//! `File` / `Directory` / `Archive` はそれをそのまま使う。ファイルのみの選択なら往復は 1 回も
-//! 発生しない。
+//! The old implementation called `FileSystem::get_item` for every selected item, and also for every
+//! child at each level of the recursion. **The caller usually already has the kind and the size**
+//! — for a top-level item, the model of the list view ([`FileItem`]); for what is underneath,
+//! the [`FileItem`] that `list_directory` returns as is — so `File` / `Directory` / `Archive` use
+//! it as is. For a selection of files only, no round trip happens at all.
 //!
-//! 例外は「列挙の種別だけでは決まらないもの」（`Symlink` など。[`resolve_kind`] に詳しい）で、
-//! そこだけ `get_item` で確かめる。この往復もワーカースレッドで起きる。
+//! The exception is "what the enumerated kind alone does not decide" (`Symlink` and the like; see
+//! [`resolve_kind`]), and only those are checked with `get_item`. This round trip also happens on
+//! the worker thread.
 //!
 //! [`FileItem`]: crate::domain::FileItem
 
@@ -38,60 +42,67 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::ItemSubkind;
 use crate::domain::{FileSystem, FileType, VecSink};
 
-/// 収集の状態。`Failed` は失敗とキャンセルの両方を含む（どちらも「エントリは出せない」）。
+/// The state of the collection. `Failed` includes both failure and cancellation (in both, "no
+/// entries can be produced").
 enum EntryState {
     Pending,
     Ready(Arc<Collected>),
     Failed,
 }
 
-/// 収集の結果。
+/// The result of the collection.
 #[derive(Debug)]
 pub struct Collected {
-    /// 記述子に載せるエントリ列（pre-order DFS で平坦化済み）。
+    /// The entry list to put into the descriptors (already flattened in pre-order DFS).
     pub entries: Vec<VirtualEntry>,
-    /// **外部 MOVE の完了で出所を消してはいけない上位項目**の添字（`top` の index。昇順・
-    /// 重複なし）。
+    /// The indexes (the index into `top`; ascending, no duplicates) of the **top-level items whose
+    /// source must not be deleted when an external MOVE completes**.
     ///
-    /// 名前が理由でなく**結論**なのは、理由が 2 つあって増えうるから。1 つの答えを 2 本の
-    /// リストで持つと、判定する側（[`deletable_move_sources`]）が片方を見落とす
-    /// ——`copy_one_item` が `skipped_descendant` と `converted` を最後に 1 か所で畳んで
-    /// いるのと同じ形に揃える。
+    /// The name is a **conclusion**, not a reason, because there are two reasons and they may
+    /// grow. If one answer were held in two lists, the judging side ([`deletable_move_sources`])
+    /// would overlook one of them — it is aligned with the form in which `copy_one_item` folds
+    /// `skipped_descendant` and `converted` in one place at the end.
     ///
-    /// - **配下のリンクを省略した**（#1535）。リンク自体は宛先に作られないため、消すと
-    ///   リンク先の実体が無傷でもリンクが黙って失われる
-    /// - **変換して書き出した項目を含む**（#1874）。宛先の `.docx` は Drive のネイティブ文書と
-    ///   同一物ではなく、コメント・変更履歴・共同編集の状態が落ちる。消すと復元できない
-    ///   （application 側は `ItemOutcomeKind::Converted` で同じ不変条件を守っているが、
-    ///   **外部 D&D はそこを通らない**——削除の判断点が別なので、対で塞ぐ必要がある。
-    ///   PR#1884 レビュー P1）
+    /// - **A link underneath was omitted** (#1535). The link itself is not created at the
+    ///   destination, so deleting would silently lose the link even though the real entity at the
+    ///   link target is intact
+    /// - **It contains an item that was converted when written out** (#1874). The `.docx` at the
+    ///   destination is not the same thing as the native Google Drive document, and the state of
+    ///   comments, revision history and co-editing is lost. It cannot be restored once deleted (the
+    ///   application side guards the same invariant with `ItemOutcomeKind::Converted`, but **the
+    ///   external D&D does not pass through there** — the deletion decision point is separate, so
+    ///   it has to be closed as a pair. PR#1884 review P1)
     ///
     /// [`deletable_move_sources`]: super::deletable_move_sources
     pub retained_tops: Vec<usize>,
 }
 
-/// 仮想エントリ列の共有ハンドル。収集済み（[`ready`](Self::ready)）か、背景スレッドで収集中
-/// （[`spawn`](Self::spawn)）のいずれか。
+/// A shared handle to the virtual entry list. It is either collected ([`ready`](Self::ready)) or
+/// being collected on a background thread ([`spawn`](Self::spawn)).
 ///
-/// 収集中に結果を要求すると [`wait`](Self::wait) が完了までブロックする。**UI スレッドから
-/// `wait` を呼んではいけない**（このモジュールの存在理由がそれ）。
+/// Requesting the result during collection makes [`wait`](Self::wait) block until it completes.
+/// **`wait` must not be called from the UI thread** (that is the reason this module exists).
 pub struct EntrySet {
     state: Mutex<EntryState>,
     ready: Condvar,
-    /// 収集の打ち切り要求。`list_directory` へそのまま渡す（細粒度キャンセル）。
+    /// The request to cut off the collection. Passed as is to `list_directory` (fine-grained
+    /// cancellation).
     cancel: Arc<AtomicBool>,
-    /// 上位項目（選択そのもの）の件数。収集の完了を待たずに「載せるものがあるか」を判定するため。
+    /// The number of top-level items (the selection itself). So that "is there anything to put?"
+    /// can be judged without waiting for the collection to complete.
     top_len: usize,
 }
 
 impl EntrySet {
-    /// 収集済みのエントリ列から作る。フォルダーを含まない選択（＝往復が要らない）と、テスト用。
+    /// Builds from an already-collected entry list. For a selection without folders (= no round
+    /// trips needed), and for tests.
     ///
-    /// **`retained_tops` を空で作らない**（#1874 / PR#1884 レビュー P1）。この経路はフォルダーを
-    /// 含まない選択専用で、エントリの並びがそのまま上位項目の並びになる——だから変換の有無を
-    /// ここで読める。空にすると、**ファイルだけを選んで外へドラッグしたときにだけ**
-    /// 出所の Google ドキュメントが消える、という経路依存の穴が残る
-    /// （[`collect_entries`] 側だけ直しても閉じない）。リンクの省略はこの経路では起こり得ない。
+    /// **Do not build with `retained_tops` empty** (#1874 / PR#1884 review P1). This route is only
+    /// for selections without folders, and the order of the entries is the order of the top-level
+    /// items as is — so whether there is a conversion can be read here. If it were left empty, a
+    /// route-dependent hole would remain in which the source Google document disappears **only when
+    /// files alone are selected and dragged outside** (fixing only the [`collect_entries`] side
+    /// does not close it). Omitting a link cannot happen on this route.
     pub fn ready(entries: Vec<VirtualEntry>) -> Arc<Self> {
         let top_len = entries.len();
         let retained_tops = entries
@@ -111,15 +122,18 @@ impl EntrySet {
         })
     }
 
-    /// 上位項目 `top` を背景スレッドで平坦化する。**呼び出しは即座に返る**。
+    /// Flattens the top-level items `top` on a background thread. **The call returns
+    /// immediately.**
     ///
-    /// フォルダーは配下を再帰列挙する。種別が曖昧な項目の確認（`get_item`）もこのスレッドで行う。
+    /// A folder is enumerated recursively underneath. The check of items with an ambiguous kind
+    /// (`get_item`) is also done on this thread.
     ///
-    /// `notify` はメインウィンドウ（`isize` 化した `HWND`。`HWND` は `Send` でない）。収集が
-    /// **失敗**したらここへ [`AppMessage::VirtualEntriesFailed`] を投函して警告トーストを出す。
-    /// 同期実装では呼び出し側がその場で `Err` を見て警告できたが、非同期化で失敗の観測点が
-    /// ここしか無くなるため（#1214 で学んだ「非同期化で失敗が観測できなくなると回復性も消える」）。
-    /// キャンセルは失敗ではないので通知しない。
+    /// `notify` is the main window (an `HWND` turned into `isize`; `HWND` is not `Send`). If the
+    /// collection **fails**, [`AppMessage::VirtualEntriesFailed`] is posted here to show a warning
+    /// toast. In the synchronous implementation the caller could see the `Err` on the spot and
+    /// warn, but with the asynchronous version this is the only place left to observe the failure
+    /// (what #1214 taught: "when asynchrony makes a failure unobservable, recoverability goes
+    /// away too"). Cancellation is not a failure, so it is not notified.
     ///
     /// [`AppMessage::VirtualEntriesFailed`]: crate::presentation::windows::main_window::app_message::AppMessage::VirtualEntriesFailed
     pub fn spawn(
@@ -138,12 +152,13 @@ impl EntrySet {
         let spawned = std::thread::Builder::new()
             .name("virtual-entry-collect".into())
             .spawn(move || {
-                // パニックで抜けても待ち手を起こす（`Pending` のままだと `wait` が永久に待つ）。
+                // Wake the waiters even if it exits by panic (left `Pending`, `wait` would wait
+                // forever).
                 let _guard = FinishGuard(worker.clone());
                 let result = collect_entries(fs.as_ref(), &top, &cancel);
                 if let Err(e) = &result {
-                    log::warn!("#1521: 仮想エントリの収集に失敗: {e:?}");
-                    // キャンセルは失敗ではない（ドロップされずに終わったドラッグなど）。
+                    log::warn!("#1521: failed to collect virtual entries: {e:?}");
+                    // Cancellation is not a failure (e.g. a drag that ended without being dropped).
                     if !matches!(e, AppError::OperationCancelled) {
                         notify_failure(notify);
                     }
@@ -151,19 +166,21 @@ impl EntrySet {
                 worker.finish(result.ok());
             });
         if spawned.is_err() {
-            // スレッドを起こせなかった: 失敗として確定させ、**収集中の失敗と同じ通知を出す**。
-            // ここを黙って落とすと、クリップボード投入自体は成功しているので、貼り付け側の
-            // `GetData` が `E_FAIL` になるだけで利用者には何も伝わらない。
-            log::warn!("#1521: 仮想エントリ収集スレッドを起こせなかった");
+            // The thread could not be started: settle it as a failure and **raise the same
+            // notification as a failure during collection**. If this is silently dropped, the
+            // clipboard placement itself has succeeded, so the pasting side's `GetData` merely
+            // becomes `E_FAIL` and nothing reaches the user.
+            log::warn!("#1521: could not start the virtual entry collection thread");
             notify_failure(notify);
             set.finish(None);
         }
         set
     }
 
-    /// 収集の完了を待って結果を返す。失敗・キャンセルなら `None`。
+    /// Waits for the collection to complete and returns the result. `None` on failure or
+    /// cancellation.
     ///
-    /// **UI スレッドから呼ばないこと。**
+    /// **Do not call from the UI thread.**
     pub fn wait(&self) -> Option<Arc<Collected>> {
         let mut state = lock(&self.state);
         loop {
@@ -180,11 +197,13 @@ impl EntrySet {
         }
     }
 
-    /// 収集が**完了していれば**その結果を返す。まだ収集中／失敗なら `None`（待たない）。
+    /// Returns the result **if the collection has completed**. `None` if it is still being
+    /// collected / failed (does not wait).
     ///
-    /// 外部 MOVE の完了時に「どの上位項目を消してよいか」を決めるために使う（#1535）。ここで
-    /// [`wait`](Self::wait) を使うと、収集が終わっていない場合にドロップ完了通知のスレッドを
-    /// 止めてしまう。`None` は「運びきったと確認できていない」なので、呼び出し側は削除しない。
+    /// Used to decide "which top-level items may be deleted" when an external MOVE completes
+    /// (#1535). Using [`wait`](Self::wait) here would stop the thread of the drop completion
+    /// notification if the collection has not finished. `None` means "not confirmed to have been
+    /// carried completely", so the caller does not delete.
     pub fn finished(&self) -> Option<Arc<Collected>> {
         match &*lock(&self.state) {
             EntryState::Ready(collected) => Some(collected.clone()),
@@ -192,27 +211,31 @@ impl EntrySet {
         }
     }
 
-    /// 収集を打ち切る。既に完了していれば何もしない（結果はそのまま使える）。
+    /// Cuts off the collection. Does nothing if it has already completed (the result can be used
+    /// as is).
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
-    /// 「載せるものが 1 件も無い」か。収集の完了は待たない（上位項目の件数で判定する）。
+    /// Whether "there is not a single thing to put". Does not wait for the collection to complete
+    /// (judged by the number of top-level items).
     pub fn is_empty(&self) -> bool {
         self.top_len == 0
     }
 
-    /// 収集が進行中か（テストと観測用）。
+    /// Whether the collection is in progress (for tests and observation).
     pub fn is_pending(&self) -> bool {
         matches!(&*lock(&self.state), EntryState::Pending)
     }
 
-    /// 打ち切りが要求されたか（テストと観測用）。要求済みでも、既に終わっていた収集の結果は残る。
+    /// Whether a cut-off was requested (for tests and observation). Even if requested, the result
+    /// of a collection that had already finished remains.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// 結果を確定させ、待ち手を全員起こす。二度目以降は無視する（`FinishGuard` との競合）。
+    /// Settles the result and wakes all the waiters. The second and later calls are ignored (a race
+    /// with `FinishGuard`).
     fn finish(&self, collected: Option<Collected>) {
         let mut state = lock(&self.state);
         if !matches!(&*state, EntryState::Pending) {
@@ -227,11 +250,12 @@ impl EntrySet {
     }
 }
 
-/// 収集の失敗を UI スレッドへ伝える（`notify` が無ければ何もしない）。
+/// Tells the UI thread about a collection failure (does nothing if there is no `notify`).
 ///
-/// **収集が始まらなかった場合も含めて、失敗の経路はすべてここを通す。** 通らない経路があると、
-/// クリップボード投入／ドラッグ開始は成功しているのに相手側の `GetData` だけが `E_FAIL` になり、
-/// 利用者には何も伝わらない（非同期化で失敗の観測点がここしか無くなるため）。
+/// **Route every failure through here, including when the collection never started.** If a route
+/// bypasses it, the clipboard placement / drag start has succeeded but only the other side's
+/// `GetData` becomes `E_FAIL`, and nothing reaches the user (because with asynchrony this is the
+/// only place left to observe the failure).
 fn notify_failure(notify: Option<isize>) {
     let Some(hwnd) = notify else {
         return;
@@ -242,7 +266,7 @@ fn notify_failure(notify: Option<isize>) {
     );
 }
 
-/// ワーカーがパニックで抜けたときに `Pending` を `Failed` へ落とす番人。
+/// A gatekeeper that drops `Pending` to `Failed` when the worker exits by panic.
 struct FinishGuard(Arc<EntrySet>);
 
 impl Drop for FinishGuard {
@@ -251,33 +275,38 @@ impl Drop for FinishGuard {
     }
 }
 
-/// 毒された `Mutex` でも中身を使う。保持しているのは収集状態だけで、パニックで不変条件が
-/// 壊れる余地が無い（`FinishGuard` が `Failed` を書いて抜ける）。
+/// Uses the contents even of a poisoned `Mutex`. All it holds is the collection state, and there is
+/// no room for a panic to break the invariant (`FinishGuard` writes `Failed` and exits).
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 収集の入力になる 1 項目。`file_type` は一覧モデル／列挙が返した**そのままの種別**で、
-/// フォルダーかどうかの最終判断は [`collect_entries`] が行う（[`resolve_kind`] 参照）。
+/// One item that is an input of the collection. `file_type` is the **kind as returned as is** by
+/// the list model / enumeration, and the final judgment of whether it is a folder is made by
+/// [`collect_entries`] (see [`resolve_kind`]).
 #[derive(Clone, Debug)]
 pub struct SourceItem {
     pub path: std::path::PathBuf,
-    /// ドラッグ内でのこの項目の**所在**。上位項目は空、配下は `"親"` / `"親\\子"`。
+    /// The **location** of this item within the drag. Empty for a top-level item; for what is
+    /// underneath, `"parent"` / `"parent\\child"`.
     ///
-    /// **名前と別に持つ**のは、変換して書き出す項目（#1874）で名前だけが変わるため。
-    /// 相対表示名を 1 本の文字列で持つと、末尾の名前を差し替えるのに「相対名は名前で
-    /// 終わっている」という**暗黙の前提**へ寄りかかることになる。
+    /// It is held **separately from the name** because for an item that is converted when written
+    /// out (#1874) only the name changes. Holding the relative display name as one string would
+    /// lean on the **implicit premise** that "the relative name ends with the name" in order to
+    /// replace the trailing name.
     pub rel_dir: String,
-    /// ドラッグ内での表示名（所在を含まない）。
+    /// The display name within the drag (not including the location).
     pub name: String,
     pub size: u64,
     pub file_type: FileType,
-    /// 変換して書き出す項目かの判定材料（#1874）。列挙が運んできた値をそのまま持つ。
+    /// Material for judging whether the item is converted when written out (#1874). Holds as is the
+    /// value the enumeration carried.
     pub subkind: Option<ItemSubkind>,
 }
 
 impl SourceItem {
-    /// 一覧モデル／列挙が返した [`FileItem`] と、その項目の所在から作る。
+    /// Builds from the [`FileItem`] returned by the list model / enumeration and the location of
+    /// that item.
     pub fn new(item: crate::domain::FileItem, rel_dir: String) -> Self {
         Self {
             path: item.path,
@@ -289,7 +318,7 @@ impl SourceItem {
         }
     }
 
-    /// 記述子に載せる相対表示名（`"親\\子"`）。
+    /// The relative display name to put into the descriptor (`"parent\\child"`).
     fn rel_name_of(&self, name: &str) -> String {
         if self.rel_dir.is_empty() {
             name.to_string()
@@ -298,13 +327,15 @@ impl SourceItem {
         }
     }
 
-    /// 変換して書き出す項目なら**名前が変わり、サイズが分からなくなる**（#1874）。
+    /// For an item that is converted when written out, **the name changes and the size becomes
+    /// unknown** (#1874).
     ///
-    /// サイズを `None` にするのは、`export` の実バイト数が応答ヘッダーまで分からないため。
-    /// ここで一覧の値を載せると、記述子の `nFileSize` が桁違いの嘘になる（Drive の
-    /// ネイティブ形式では約 119 倍のずれ）。ドロップ先はその値で進捗や空き容量を見る。
-    /// 事前に確かめる形は採らない——選択 1 件ごとに `export` を撃つことになり、
-    /// ドラッグを始めた時点で全部ダウンロードするのと変わらない。
+    /// The size is made `None` because the real byte count of `export` is not known until the
+    /// response header. Putting the list's value here would make `nFileSize` of the descriptor a
+    /// lie off by orders of magnitude (about 119 times off for a Drive native format). The drop
+    /// target looks at progress and free space by that value. A form that checks beforehand is not
+    /// adopted — it would fire `export` for each selected item, which is no different from
+    /// downloading everything when the drag starts.
     pub fn into_entry(self, fs: &dyn FileSystem, is_dir: bool) -> VirtualEntry {
         let export = (!is_dir)
             .then(|| fs.as_exportable())
@@ -327,33 +358,37 @@ impl SourceItem {
     }
 }
 
-/// 「この上位項目の出所は消せない」を記録する。理由は問わず**同じ 1 本**へ入れる
-/// （[`Collected::retained_tops`] の説明を参照）。重複は入れない。
+/// Records "the source of this top-level item cannot be deleted". Whatever the reason, it goes
+/// into **the same single list** (see the description of [`Collected::retained_tops`]). Duplicates
+/// are not added.
 fn retain_top(retained: &mut Vec<usize>, top_index: usize) {
     if !retained.contains(&top_index) {
         retained.push(top_index);
     }
 }
 
-/// 走査スタックの 1 要素。`top_index` は**どの上位項目から降りてきたか**（`top` の添字）で、
-/// 省略したリンクを上位項目へ帰属させるために持ち回る（#1535）。
+/// One element of the scan stack. `top_index` is **which top-level item it descended from** (the
+/// index into `top`), carried along to attribute an omitted link to the top-level item (#1535).
 struct Pending {
     item: SourceItem,
     top_index: usize,
 }
 
-/// 種別からフォルダーか否かを決める。列挙の種別だけでは決まらないものは `fs.get_item` で確かめる。
+/// Decides from the kind whether it is a folder. What the enumerated kind alone does not decide is
+/// checked with `fs.get_item`.
 ///
-/// **`Symlink` を「ファイル」と決めつけてはいけない。** SFTP の列挙は `lstat` 相当でリンク自体を
-/// 返すが、`get_item`（`stat`）はリンクを辿るので、**フォルダーへのリンクは辿った先が
-/// `Directory`**。旧実装は全項目に `get_item` を撃っていたため辿った側を見ており、種別を列挙の
-/// 値だけで判断すると、フォルダーへのリンクが「中身の無いファイル」になって配下が渡らなくなる。
+/// **Do not assume `Symlink` is a "file".** The SFTP enumeration returns the link itself, like
+/// `lstat`, but `get_item` (`stat`) follows the link, so **for a link to a folder, what it leads
+/// to is a `Directory`**. The old implementation fired `get_item` for every item and so saw the
+/// followed side; if the kind were judged by the enumerated value alone, a link to a folder would
+/// become a "file with no contents" and what is underneath would not be handed over.
 ///
-/// 曖昧なのは `Symlink` / `Unknown` / `ShellNamespace` だけなので、往復もその分だけ発生する
-/// （しかもこの関数はワーカースレッドで動く）。サイズも辿った先の値を採る。
+/// Only `Symlink` / `Unknown` / `ShellNamespace` are ambiguous, so the round trips happen only for
+/// them (and this function runs on the worker thread). The size also takes the value of what it
+/// leads to.
 ///
-/// なお `Symlink` がここへ来るのは**上位項目（`top`）だけ**である。配下のリンクは
-/// [`collect_entries`] が stack へ積む手前で落としている（#1535）。
+/// Note that `Symlink` reaches here only for a **top-level item (`top`)**. A link underneath is
+/// dropped by [`collect_entries`] before it is pushed onto the stack (#1535).
 fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppError> {
     match item.file_type {
         FileType::Directory => Ok(true),
@@ -366,19 +401,24 @@ fn resolve_kind(fs: &dyn FileSystem, item: &mut SourceItem) -> Result<bool, AppE
     }
 }
 
-/// 上位項目 `top` を「ディレクトリ記述子 → その配下」の順（pre-order DFS）に平坦化する。
+/// Flattens the top-level items `top` in the order "directory descriptor → what is underneath"
+/// (pre-order DFS).
 ///
-/// 子の相対名は `"<親の相対名>\\<子の名前>"`（`FILEGROUPDESCRIPTORW` の `cFileName` は
-/// バックスラッシュ区切りで、ドロップ先が階層を再現する）。
+/// The relative name of a child is `"<relative name of the parent>\\<name of the child>"` (the
+/// `cFileName` of `FILEGROUPDESCRIPTORW` is backslash-separated, and the drop target reproduces
+/// the hierarchy).
 ///
-/// 再帰ではなく明示スタックで降りる。深い階層でもワーカースレッドのスタックを溢れさせないため。
-/// `cancel` が立ったら `Err(AppError::OperationCancelled)` で即座に降りる。
+/// It descends with an explicit stack rather than recursion, so that even a deep hierarchy does
+/// not overflow the stack of the worker thread. When `cancel` is set, it leaves immediately with
+/// `Err(AppError::OperationCancelled)`.
 ///
-/// **配下のリンク（reparse point / `Symlink`）には降りない**（#1535）。降りないのは配下だけで、
-/// `top` は 1 段降りる——利用者がリンクそのものを選んで掴んだケースを壊さないため。`top` から
-/// 1 段降りた先の子は再びこのガードを通るので、祖先を指すジャンクションを `top` に与えても
-/// 有限で終わる。省略したリンクを抱えた上位項目と、変換して書き出す項目を含む上位項目は
-/// [`Collected::retained_tops`] に載せて返す（#1535 / #1874）。
+/// **It does not descend into a link underneath (reparse point / `Symlink`)** (#1535). Only what
+/// is underneath is not descended; `top` is descended one level — so as not to break the case where
+/// the user selected and grabbed the link itself. The children one level below `top` go through
+/// this guard again, so even if a junction pointing to an ancestor is given as `top`, it ends
+/// finitely. The top-level items holding an omitted link, and the top-level items containing an
+/// item that is converted when written out, are returned in [`Collected::retained_tops`] (#1535 /
+/// #1874).
 pub fn collect_entries(
     fs: &dyn FileSystem,
     top: &[SourceItem],
@@ -386,7 +426,7 @@ pub fn collect_entries(
 ) -> Result<Collected, AppError> {
     let mut out = Vec::with_capacity(top.len());
     let mut retained_tops: Vec<usize> = Vec::new();
-    // pop 順を top の順序に合わせるため逆順に積む。
+    // Push in reverse so that the pop order matches the order of top.
     let mut stack: Vec<Pending> = top
         .iter()
         .enumerate()
@@ -409,13 +449,14 @@ pub fn collect_entries(
             if entry.export.is_some() {
                 retain_top(&mut retained_tops, top_index);
             }
-            // 変換して書き出す項目を含む上位項目は、外部 MOVE で出所を消してはいけない
-            // （#1874）。上位項目そのものが変換対象のときも、その配下に混ざっているときも
-            // 同じ添字がここへ来る。
+            // A top-level item containing an item converted when written out must not have its
+            // source deleted by an external MOVE (#1874). The same index comes here whether the
+            // top-level item itself is the conversion target or one is mixed in underneath it.
             out.push(entry);
             continue;
         }
-        // ディレクトリは先に記述子を出してから配下を積む（ドロップ先がディレクトリを先に作る）。
+        // For a directory, emit the descriptor first and then push what is underneath (the drop
+        // target creates the directory first).
         let dir_path = item.path.clone();
         let dir_rel = item.rel_name_of(&item.name);
         out.push(item.into_entry(fs, true));
@@ -424,41 +465,49 @@ pub fn collect_entries(
         fs.list_directory(&dir_path, &mut sink, Some(cancel))?;
         let base = stack.len();
         for child in sink.items {
-            // `.` / `..` は列挙に混ざると同じ場所を降り直す（`..` は親へ戻るので終わらない）。
-            // 種別だけでなく**名前でも**落とす: `FileType::ParentDir` を付けずに `..` を返す FS が
-            // あっても巻き込まれないため。どちらの名前も宛先の FS で作れないので、落として損は無い。
+            // If `.` / `..` are mixed into the enumeration, the same place is descended again (`..`
+            // goes back to the parent, so it never ends). Drop by **name as well as** by kind: so
+            // that it is not caught even if there is an FS that returns `..` without
+            // `FileType::ParentDir`. Neither name can be created in the destination FS, so there is
+            // nothing to lose by dropping them.
             if child.file_type == FileType::ParentDir || child.name == ".." || child.name == "." {
                 continue;
             }
-            // リンク（ジャンクション / シンボリックリンク）には降りない（#1535）。
+            // Do not descend into a link (junction / symbolic link) (#1535).
             //
-            // ここへ来る FS は非ローカル（`is_same_filesystem` でローカルは `CF_HDROP` 経路へ
-            // 分岐する）だが、**ローカル実体を読む別インスタンス**は素通りする。`SearchFileSystem`
-            // は検索結果項目の列挙を基底 FS へそのまま委譲するので、ローカル検索結果から
-            // フォルダーを外部へドラッグすると `LocalFileSystem` の列挙結果がそのまま流れ込む。
-            // ローカル FS はディレクトリのジャンクションを `FileType::Directory` + 属性ビットで
-            // 返すため `resolve_kind` が true を返し、自分の祖先を指すジャンクション
-            // （例: `C:\Users\<user>\Application Data`）を辿るとこの stack が際限なく深くなる。
-            // 唯一の歯止めは `MAX_PATH` という偶然である（#1516 の実測では 42 階層）。
+            // The FS that comes here is non-local (a local one is branched to the `CF_HDROP` route
+            // by `is_same_filesystem`), but **another instance that reads a local entity** slips
+            // through. `SearchFileSystem` delegates the enumeration of search result items straight
+            // to the base FS, so dragging a folder out of local search results lets the enumeration
+            // result of `LocalFileSystem` flow in as is. The local FS returns a directory junction
+            // as `FileType::Directory` + an attribute bit, so `resolve_kind` returns true, and
+            // following a junction that points to its own ancestor (e.g.
+            // `C:\Users\<user>\Application Data`) makes this stack deepen without limit. The only
+            // brake is the accident of `MAX_PATH` (42 levels as measured in #1516).
             //
-            // **属性ビットとドメインの種別を両方見る。** `FILE_ATTRIBUTE_REPARSE_POINT` を立てる
-            // のはローカル FS だけで、SFTP / FTP はリンクを `FileType::Symlink` +
-            // `attributes = 0` で返す。属性だけを見ると SFTP のリンクが素通りし、`resolve_kind`
-            // が `get_item`（`stat`）で辿った先の `Directory` を返してそのまま降りるため、
-            // この入口で**実際に効くのは種別の側**である。逆にローカルのジャンクションは
-            // `FileType::Directory` なので属性の側でしか止まらない。どちらか片方では穴が残る。
+            // **Look at both the attribute bit and the domain kind.** Only the local FS sets
+            // `FILE_ATTRIBUTE_REPARSE_POINT`, and SFTP / FTP return a link as `FileType::Symlink` +
+            // `attributes = 0`. Looking only at the attribute lets an SFTP link slip through, and
+            // `resolve_kind` returns the `Directory` it leads to via `get_item` (`stat`) and
+            // descends as is, so at this entry point **what actually works is the kind side**.
+            // Conversely, a local junction is `FileType::Directory`, so it is stopped only by the
+            // attribute side. With only one of them, a hole remains.
             //
-            // 辿れる場合でも降りてはいけない: リンク先の実体を二重に転送することになる
-            // （#1516 / duplicate_finder / folder_sync と同じ規則）。記述子を「空フォルダー」や
-            // 「ファイル」として出すのではなく丸ごと落とすのも同じで、前者は宛先にゴミの
-            // フォルダーが残り、後者は `GetData(CFSTR_FILECONTENTS)` がディレクトリを
-            // `open_read` して失敗する。
+            // Even where it can be followed, it must not be descended: the real entity at the link
+            // target would be transferred twice (the same rule as #1516 / duplicate_finder /
+            // folder_sync). Dropping the descriptor altogether, rather than emitting it as an
+            // "empty folder" or a "file", is the same too: the former leaves a junk folder at the
+            // destination, and in the latter `GetData(CFSTR_FILECONTENTS)` fails by `open_read` on
+            // a directory.
             //
-            // 省略した事実は由来する上位項目に記録して返す。これを伝えないと、外部 MOVE の完了で
-            // その上位項目が削除され、宛先に作られていないリンクが黙って失われる
-            // （`post_move_delete_if_needed` が読む。`copy_one_item` の `skipped_descendant` と同じ）。
+            // The fact of omission is recorded to the top-level item it came from and returned.
+            // Without conveying this, the top-level item would be deleted when the external MOVE
+            // completes, and a link that was not created at the destination would be silently lost
+            // (read by `post_move_delete_if_needed`; the same as `skipped_descendant` of
+            // `copy_one_item`).
             //
-            // 中身を透過的に読める tag（重複除去など）は実体なので運ぶ（#2402）。
+            // A tag whose contents can be read transparently (deduplication, etc.) is a real
+            // entity, so it is carried (#2402).
             if child.file_type == FileType::Symlink || child.is_opaque_reparse_point() {
                 retain_top(&mut retained_tops, top_index);
                 continue;
@@ -468,7 +517,7 @@ pub fn collect_entries(
                 top_index,
             });
         }
-        // 積んだぶんだけ反転して、pop 順を列挙順に戻す。
+        // Reverse just what was pushed, to restore the pop order to the enumeration order.
         stack[base..].reverse();
     }
     retained_tops.sort_unstable();
@@ -486,27 +535,31 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    /// テスト用 FS が返す木。`path` → 直下の項目（name, 列挙が返す種別, size）。
+    /// The tree the test FS returns. `path` → the items directly under it (name, kind returned by
+    /// the enumeration, size).
     type Tree = Vec<(&'static str, Vec<(&'static str, FileType, u64)>)>;
 
-    /// `get_item`（stat）が返す解決結果。`path` → (辿った先の種別, size)。
+    /// The resolution result `get_item` (stat) returns. `path` → (kind of what it leads to, size).
     type Stats = Vec<(&'static str, FileType, u64)>;
 
-    /// 列挙と stat の回数を数え、キャンセルに応じ、任意の遅さを持たせられる FS。
+    /// An FS that counts the enumerations and stats, honors cancellation, and can be given an
+    /// arbitrary slowness.
     ///
-    /// 共通の `MockFileSystem` を使わないのは、このテストが見たい 3 つの観測点を持たないため:
-    /// `cancel` トークンを無視する・`get_item` の呼び出しを記録しない・列挙を遅くできない。
+    /// The common `MockFileSystem` is not used because it lacks the 3 observation points this test
+    /// wants to see: it ignores the `cancel` token, it does not record `get_item` calls, and it
+    /// cannot slow down the enumeration.
     ///
-    /// `stats` に無いパスへの `get_item` は panic する。#1521 の要点は「決まっている種別に stat を
-    /// 撃たない」ことなので、撃ったら赤くする。
+    /// `get_item` on a path not in `stats` panics. The point of #1521 is "do not fire stat at an
+    /// item whose kind is already decided", so firing one turns it red.
     struct CountingFs {
         tree: Tree,
         stats: Stats,
         list_calls: AtomicUsize,
         stat_calls: AtomicUsize,
-        /// 列挙 1 回あたりの擬似的な遅さ。
+        /// The simulated slowness per enumeration.
         delay: Duration,
-        /// 名前 → reparse tag。該当する子は `REPARSE_POINT | ARCHIVE` 属性とその tag を付けて返す。
+        /// Name → reparse tag. A matching child is returned with the `REPARSE_POINT | ARCHIVE`
+        /// attributes and that tag.
         tags: Vec<(&'static str, u32)>,
     }
 
@@ -554,8 +607,8 @@ mod tests {
             cancel: Option<&AtomicBool>,
         ) -> Result<(), AppError> {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
-            // 遅い FS の模擬。細粒度キャンセルの観測点でもある（本物の FS と同じく、待っている
-            // 途中でトークンを見て降りる）。
+            // Simulates a slow FS. It is also an observation point for fine-grained cancellation
+            // (as with a real FS, it looks at the token while waiting and bails out).
             let deadline = std::time::Instant::now() + self.delay;
             loop {
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -609,7 +662,7 @@ mod tests {
                 .iter()
                 .find(|(p, _, _)| *p == key)
                 .unwrap_or_else(|| {
-                    panic!("#1521: 種別の決まっている項目に stat を撃っている: {key}")
+                    panic!("#1521: stat fired at an item whose kind is already decided: {key}")
                 });
             Ok(FileItem::new(
                 key.clone(),
@@ -659,7 +712,8 @@ mod tests {
         out.entries.iter().map(|e| e.rel_name.clone()).collect()
     }
 
-    /// ファイルだけの選択は列挙も stat も一切行わない（#1521 の最頻ケース）。
+    /// A selection of files only performs neither enumeration nor stat (the most frequent case of
+    /// #1521).
     #[test]
     fn files_only_selection_performs_no_io() {
         let fs = CountingFs::new(vec![]);
@@ -672,12 +726,13 @@ mod tests {
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
             0,
-            "ファイルのみなら往復は 0 回"
+            "files only means 0 round trips"
         );
         assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 0);
     }
 
-    /// フォルダーは「記述子 → 配下」の順に平坦化され、相対名がバックスラッシュで繋がる。
+    /// A folder is flattened in the order "descriptor → what is underneath", and the relative names
+    /// are joined with backslashes.
     #[test]
     fn directory_is_flattened_pre_order_with_relative_names() {
         let fs = CountingFs::new(vec![
@@ -695,24 +750,25 @@ mod tests {
         assert_eq!(
             names(&out),
             vec!["d", "d\\sub", "d\\sub\\deep.bin", "d\\f.txt"],
-            "ディレクトリ記述子は配下より先"
+            "the directory descriptor comes before what is underneath"
         );
         assert_eq!(
             out.entries[2].size,
             Some(3),
-            "サイズは列挙結果をそのまま使う"
+            "the size uses the enumeration result as is"
         );
         assert!(out.entries[1].is_dir);
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
             2,
-            "列挙はフォルダーの数だけ（子ごとの stat は無い）"
+            "enumerations equal the number of folders (no per-child stat)"
         );
         assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 0);
     }
 
-    /// 列挙に混ざった `..` は降り直さない。**種別が `Directory` でも**名前で落とす（`ParentDir`
-    /// を付けない FS があっても親へ戻って終わらなくならないように）。
+    /// A `..` mixed into the enumeration is not descended again. It is dropped by name **even if
+    /// the kind is `Directory`** (so that it does not go back to the parent and never end even if
+    /// there is an FS that does not attach `ParentDir`).
     #[test]
     fn parent_dir_entry_is_skipped() {
         let fs = CountingFs::new(vec![(
@@ -724,12 +780,13 @@ mod tests {
         assert_eq!(names(&out), vec!["d", "d\\f.txt"]);
     }
 
-    /// **配下のリンクには降りない**（#1535）。SFTP / FTP はリンクを `FileType::Symlink` +
-    /// `attributes = 0` で返すので、属性ビットだけを見るガードでは素通りし、`resolve_kind` が
-    /// `stat` で辿った先の `Directory` を返して降りてしまう（祖先を指すリンクなら終わらない）。
+    /// **A link underneath is not descended** (#1535). SFTP / FTP return a link as
+    /// `FileType::Symlink` + `attributes = 0`, so a guard that looks only at the attribute bit lets
+    /// it slip through, and `resolve_kind` returns the `Directory` it leads to via `stat` and
+    /// descends (it would never end for a link pointing to an ancestor).
     ///
-    /// `CountingFs` は `stats` に無いパスへの `get_item` で panic するので、「弾く前に stat を
-    /// 撃っていないか」もここで固定される（撃っていれば赤くなる）。
+    /// `CountingFs` panics on `get_item` for a path not in `stats`, so "was stat fired before
+    /// rejecting?" is also pinned here (it turns red if it was).
     #[test]
     fn symlink_child_is_not_descended() {
         let fs = CountingFs::new(vec![(
@@ -741,25 +798,25 @@ mod tests {
         assert_eq!(
             names(&out),
             vec!["d", "d\\f.txt"],
-            "リンクは記述子に載せない"
+            "the link is not put in the descriptors"
         );
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
             1,
-            "リンクの配下は列挙しない"
+            "what is under the link is not enumerated"
         );
         assert_eq!(
             fs.stat_calls.load(Ordering::SeqCst),
             0,
-            "弾く前に stat しない"
+            "no stat before rejecting"
         );
     }
 
-    /// 中身を透過的に読める tag（重複除去）の子は実体として記述子に載り、上位項目を
-    /// `retained_tops` に入れない。読めない tag（AF_UNIX）の子は従来どおり落として帰属させる
-    /// （#2402）。
+    /// A child with a tag whose contents can be read transparently (deduplication) goes into the
+    /// descriptors as a real entity and does not put the top-level item in `retained_tops`. A child
+    /// with an unreadable tag (AF_UNIX) is dropped and attributed as before (#2402).
     ///
-    /// 落ちる条件: 収集の判定を `is_reparse_point()` に戻す。
+    /// Fails when: the collection's decision is changed back to `is_reparse_point()`.
     #[test]
     fn a_dedup_child_is_collected_but_an_unreadable_tag_is_not() {
         let fs = CountingFs::with_tags(
@@ -781,7 +838,7 @@ mod tests {
         assert_eq!(
             out.retained_tops,
             vec![0],
-            "AF_UNIX を落としたので上位項目は残る"
+            "AF_UNIX was dropped, so the top-level item is kept"
         );
 
         let only_dedup = CountingFs::with_tags(
@@ -797,16 +854,18 @@ mod tests {
         assert_eq!(names(&out), vec!["d", "d\\dedup.bin"]);
         assert!(
             out.retained_tops.is_empty(),
-            "重複除去の子は運ぶので出所の削除を止めない"
+            "a deduplicated child is carried, so it does not stop deleting the source"
         );
     }
 
-    /// **シンボリックリンクは stat で辿ってから種別を決める。** SFTP の列挙は `lstat` 相当で
-    /// リンク自体を返すため、列挙の種別だけで「ファイル」と決めると、フォルダーへのリンクの配下が
-    /// まるごと渡らなくなる（旧実装は全項目に `get_item` を撃っていたので辿った側を見ていた）。
+    /// **A symbolic link is followed with stat before its kind is decided.** The SFTP enumeration
+    /// returns the link itself, like `lstat`, so deciding "file" from the enumerated kind alone
+    /// would stop everything under a link to a folder from being handed over (the old
+    /// implementation fired `get_item` for every item and so saw the followed side).
     ///
-    /// これが成り立つのは**上位項目（`top`）だけ**である。利用者がリンクそのものを選んで掴んだ
-    /// ケースなので 1 段降りる。配下のリンクは `symlink_child_is_not_descended` のとおり落とす。
+    /// This holds only for a **top-level item (`top`)**. It is the case where the user selected and
+    /// grabbed the link itself, so it is descended one level. A link underneath is dropped as in
+    /// `symlink_child_is_not_descended`.
     #[test]
     fn symlink_to_directory_is_resolved_and_descended() {
         let fs = CountingFs::with_stats(
@@ -822,13 +881,17 @@ mod tests {
         assert_eq!(names(&out), vec!["link", "link\\f.txt"]);
         assert!(
             out.entries[0].is_dir,
-            "辿った先がフォルダーなら記述子もフォルダー"
+            "if what it leads to is a folder, the descriptor is a folder too"
         );
-        assert_eq!(fs.stat_calls.load(Ordering::SeqCst), 1, "曖昧な 1 件だけ");
+        assert_eq!(
+            fs.stat_calls.load(Ordering::SeqCst),
+            1,
+            "only the one ambiguous item"
+        );
     }
 
-    /// ファイルへのリンクは、辿った先のサイズを記述子に載せる（リンク自体の見かけのサイズでは
-    /// 進捗も転送量も合わない）。
+    /// A link to a file puts the size of what it leads to in the descriptor (neither progress nor
+    /// the transfer amount would match with the apparent size of the link itself).
     #[test]
     fn symlink_to_file_takes_the_resolved_size() {
         let fs = CountingFs::with_stats(vec![], vec![("x://link", FileType::File, 4096)]);
@@ -842,7 +905,8 @@ mod tests {
         assert_eq!(out.entries[0].size, Some(4096));
     }
 
-    /// 列挙が失敗したら収集全体が失敗する（部分的な記述子を外部へ渡さない）。
+    /// If the enumeration fails, the whole collection fails (a partial descriptor is not handed to
+    /// the outside).
     #[test]
     fn listing_failure_fails_the_whole_collection() {
         let fs = CountingFs::new(vec![]);
@@ -855,7 +919,8 @@ mod tests {
         assert!(matches!(err, AppError::PathNotFound(_)));
     }
 
-    /// 立てたキャンセルは列挙へ渡り、収集は `OperationCancelled` で降りる。
+    /// A set cancel is passed to the enumeration, and the collection bails out with
+    /// `OperationCancelled`.
     #[test]
     fn cancel_stops_the_collection() {
         let fs = CountingFs::new(vec![("x://d", vec![("f.txt", FileType::File, 1)])]);
@@ -865,11 +930,11 @@ mod tests {
         assert_eq!(
             fs.list_calls.load(Ordering::SeqCst),
             0,
-            "立っていれば列挙に入る前に降りる"
+            "if set, it bails out before entering the enumeration"
         );
     }
 
-    /// `ready` は待たずに結果を返す（ファイルのみの選択の経路）。
+    /// `ready` returns the result without waiting (the route for a selection of files only).
     #[test]
     fn ready_set_is_not_pending() {
         let set = EntrySet::ready(vec![VirtualEntry {
@@ -884,9 +949,10 @@ mod tests {
         assert_eq!(set.wait().map(|c| c.entries.len()), Some(1));
     }
 
-    /// `spawn` は**その場で待たない**。遅い FS でも呼び出しは即座に返り、結果は `wait` で受ける。
-    /// 同期実装なら `spawn` の時点で 300ms 掛かるので、これで「UI スレッドで列挙していない」が
-    /// 固定できる（#1192 / #1198 と同じ型のテスト）。
+    /// `spawn` **does not wait on the spot**. Even with a slow FS the call returns immediately and
+    /// the result is received with `wait`. A synchronous implementation would take 300ms at the
+    /// time of `spawn`, so this pins that "it does not enumerate on the UI thread" (the same kind
+    /// of test as #1192 / #1198).
     #[test]
     fn spawn_returns_before_the_slow_listing_finishes() {
         let fs = CountingFs::slow(
@@ -898,13 +964,13 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_millis(200),
-            "spawn が列挙の完了を待っている（{elapsed:?}）"
+            "spawn is waiting for the enumeration to complete ({elapsed:?})"
         );
-        let entries = set.wait().expect("収集は成功する");
+        let entries = set.wait().expect("collection succeeds");
         assert_eq!(names(&entries), vec!["d", "d\\f.txt"]);
     }
 
-    /// 収集中の `cancel` は待ち手を解放し、結果は `None` になる。
+    /// A `cancel` during collection releases the waiters, and the result becomes `None`.
     #[test]
     fn cancel_while_pending_releases_waiters() {
         let fs = CountingFs::slow(
@@ -913,10 +979,10 @@ mod tests {
         );
         let set = EntrySet::spawn(fs, vec![dir("d", "x://d")], None);
         set.cancel();
-        assert!(set.wait().is_none(), "キャンセルは結果無しで確定する");
+        assert!(set.wait().is_none(), "cancellation settles with no result");
     }
 
-    /// 失敗した収集も `wait` を必ず解放する（`Pending` のまま置き去りにしない）。
+    /// A failed collection also always releases `wait` (it is not left behind as `Pending`).
     #[test]
     fn failed_collection_releases_waiters() {
         let fs = CountingFs::new(vec![]);
@@ -925,19 +991,21 @@ mod tests {
         assert!(!set.is_pending());
     }
 
-    // ─── 変換して書き出す項目（#1874）────────────────────────────────────────
+    // ─── Items converted when written out (#1874) ─────────────────────────────
 
     use crate::domain::file_system::{ExportPlan, ExportableFileSystem};
     use crate::domain::google_export::{DocumentFormat, GoogleExportFormats, GoogleNativeKind};
 
-    /// 列挙が返す子 1 件: `(名前, 種別, サイズ, 細分種別)`。
+    /// One child the enumeration returns: `(name, kind, size, subkind)`.
     type Child = (&'static str, FileType, u64, Option<ItemSubkind>);
 
-    /// Google Drive 相当の出所。ネイティブ形式には細分種別を載せ、変換の計画を返す。
+    /// A source equivalent to Google Drive. Native formats carry a subkind, and a conversion plan
+    /// is returned.
     struct DriveFs {
-        /// `(パス, その直下の子)`。
+        /// `(path, the children directly under it)`.
         tree: Vec<(&'static str, Vec<Child>)>,
-        /// 書き出し形式の選択（#1885）。実装では `ExportFormatCell` から読む値に当たる。
+        /// The choice of export formats (#1885). In the real implementation it corresponds to the
+        /// value read from `ExportFormatCell`.
         formats: GoogleExportFormats,
     }
 
@@ -976,7 +1044,7 @@ mod tests {
             Ok(Vec::new())
         }
         fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-            panic!("#1521: 種別の決まっている項目に stat を撃っている: {path:?}")
+            panic!("#1521: stat fired at an item whose kind is already decided: {path:?}")
         }
         fn as_exportable(&self) -> Option<&dyn ExportableFileSystem> {
             Some(self)
@@ -995,7 +1063,7 @@ mod tests {
             _path: &Path,
             _plan: &ExportPlan,
         ) -> Result<(Box<dyn std::io::Read + Send>, Option<u64>), AppError> {
-            unreachable!("記述子の収集では本体を開かない")
+            unreachable!("the body is not opened when collecting descriptors")
         }
     }
 
@@ -1004,17 +1072,20 @@ mod tests {
             path: PathBuf::from(format!("gdrive://{name}")),
             rel_dir: String::new(),
             name: name.to_string(),
-            // 一覧の `size` は本体バイトの量ではない（#1874）。記述子へ持ち込んではいけない。
+            // The list's `size` is not the amount of body bytes (#1874). It must not be carried
+            // into the descriptor.
             size: 25_403,
             file_type: FileType::File,
             subkind: Some(ItemSubkind::GoogleNative(kind)),
         }
     }
 
-    /// **記述子は書き出し後の名前を名乗り、サイズは「不明」になる**（#1874）。
+    /// **The descriptor advertises the name after export, and the size becomes "unknown"**
+    /// (#1874).
     ///
-    /// 名前が変わらないと、Explorer は拡張子の無いファイルを作って開けなくなる。サイズを
-    /// 一覧の値のまま名乗ると、実バイト数と約 119 倍ずれた総量をドロップ先へ渡すことになる。
+    /// If the name did not change, Explorer would create a file with no extension and could not
+    /// open it. If the size were advertised as the list's value, a total off by about 119 times
+    /// from the real byte count would be handed to the drop target.
     #[test]
     fn a_native_item_is_advertised_under_its_exported_name_with_an_unknown_size() {
         let fs = DriveFs {
@@ -1027,20 +1098,20 @@ mod tests {
         assert_eq!(names(&out), vec!["メモ.docx"]);
         assert_eq!(
             out.entries[0].size, None,
-            "一覧の size を記述子へ持ち込まないこと"
+            "the list's size must not be carried into the descriptor"
         );
         assert_eq!(
             out.entries[0].export.as_ref().map(|p| p.mime_type),
             Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
-            "本体を要求されたときに使う形式を、記述子と同じ判断から持ち回ること"
+            "the format used when the body is requested is carried from the same decision as the descriptor"
         );
     }
 
-    /// **配下でも所在はそのままに、名前だけが変わる**（#1874）。
+    /// **Even underneath, the location stays as it is and only the name changes** (#1874).
     ///
-    /// 相対表示名を 1 本の文字列で持って末尾を差し替える形だと、`d\メモ` の `メモ` を探す
-    /// ことになり、所在に同じ綴りが現れたときに壊れる。所在と名前を分けて持つ形が
-    /// 保たれていることを、ここで押さえる。
+    /// If the relative display name were held as one string and the tail replaced, it would search
+    /// for `メモ` in `d\メモ`, and break when the same spelling appears in the location. This pins
+    /// that the form of holding the location and the name separately is kept.
     #[test]
     fn a_native_child_keeps_its_location_and_changes_only_its_name() {
         let fs = DriveFs {
@@ -1072,14 +1143,15 @@ mod tests {
         assert_eq!(
             out.entries[2].size,
             Some(12),
-            "そのまま運ぶ項目のサイズは名乗ったままであること"
+            "the size of an item carried as is stays as advertised"
         );
     }
 
-    /// **フォルダーは変換の対象にならない**（#1874）。
+    /// **A folder is never a conversion target** (#1874).
     ///
-    /// 細分種別がフォルダーへ載ることは無いが、`export_plan` をディレクトリにも撃つ実装だと、
-    /// 将来 FS 側が種別を載せた瞬間にフォルダー名へ拡張子が生える。
+    /// A subkind is never put on a folder, but with an implementation that fires `export_plan` at
+    /// directories too, an extension would sprout on the folder name the moment the FS side starts
+    /// putting a kind on it in the future.
     #[test]
     fn a_directory_is_never_converted() {
         let fs = DriveFs {
@@ -1092,23 +1164,29 @@ mod tests {
             name: "d".to_string(),
             size: 0,
             file_type: FileType::Directory,
-            // FS が誤って載せた場合を模す。
+            // Simulates the case where the FS put one on by mistake.
             subkind: Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
         }];
         let out = collect_entries(&fs, &top, &AtomicBool::new(false)).unwrap();
 
-        assert_eq!(names(&out), vec!["d"], "フォルダー名に拡張子を足さないこと");
+        assert_eq!(
+            names(&out),
+            vec!["d"],
+            "do not add an extension to a folder name"
+        );
         assert!(out.entries[0].export.is_none());
     }
 
-    /// **設定した形式が外部 D&D の記述子にも効く**（#1885）。
+    /// **The configured format also takes effect in the descriptor of the external D&D** (#1885).
     ///
-    /// コピー（`copy_one_item`）と外部 D&D は書き出しを通る 2 つの経路で、判断点が別にある
-    /// （#1874 のレビュー P1 で削除の判断点が片方だけ塞がれていたのと同じ形）。片方にしか
-    /// 効かない配線だと、「コピーすると PDF なのに外へドラッグすると docx」になる。
+    /// Copy (`copy_one_item`) and the external D&D are two routes that pass through export, with
+    /// separate decision points (the same form as the deletion decision point that was closed on
+    /// only one side in the review P1 of #1874). With wiring that works for only one of them, it
+    /// would be "PDF when copied, but docx when dragged outside".
     ///
-    /// 名乗る名前と要求する形式の**両方**を見る。名前だけを見ると、拡張子は `.pdf` なのに
-    /// 本体を要求するときは docx を撃つ実装が素通りする。
+    /// It looks at **both** the advertised name and the requested format. Looking only at the name
+    /// lets an implementation slip through that has the extension `.pdf` but fires docx when the
+    /// body is requested.
     #[test]
     fn the_configured_format_reaches_the_drag_and_drop_descriptor() {
         let fs = DriveFs {
@@ -1125,7 +1203,7 @@ mod tests {
         assert_eq!(
             out.entries[0].export.as_ref().map(|p| p.mime_type),
             Some("application/pdf"),
-            "記述子の名前と要求する形式は同じ選択から出ること"
+            "the descriptor's name and the requested format come from the same choice"
         );
     }
 }

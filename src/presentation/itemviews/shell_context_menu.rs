@@ -1,26 +1,28 @@
-//! ローカル/SMB 選択項目のシェルコンテキストメニュー統合（#797）。
+//! Shell context menu integration for local/SMB selected items (#797).
 //!
-//! ローカル（SMB/UNC 含む）選択項目に対し、シェルの `IContextMenu`（「プログラムから開く」「送る」・
-//! 7-Zip / Git / TortoiseGit 等のシェル拡張）を取得し、独自ポップアップメニューへサブメニューとして
-//! 合成する。クラウド／アーカイブ／疑似 FS は非ローカルのため対象外（呼び出し側が
-//! [`FileOperationController::drag_source_local_paths`] のローカル判定で分岐する）。
+//! For local (including SMB/UNC) selected items, this obtains the shell's `IContextMenu` ("Open
+//! with", "Send to", and shell extensions such as 7-Zip / Git / TortoiseGit) and composes it into
+//! the app's own popup menu as a submenu. Cloud / archive / pseudo file systems are non-local and
+//! therefore out of scope (the caller branches on the local check of
+//! [`FileOperationController::drag_source_local_paths`]).
 //!
-//! # コマンド ID 空間
+//! # Command ID space
 //!
-//! 独自コマンド `IDM_*`（100 番台〜、すべて `< 0x8000`）と衝突しないよう、シェル項目には
-//! `SHELL_CMD_FIRST..=SHELL_CMD_LAST`（`0x8000..=0xFFFF`）を割り当てる。`TrackPopupMenu` の戻り値が
-//! この帯なら [`ShellContextMenu::invoke`] で実行し、それ以外は従来どおり `WM_COMMAND` へ回す。
-//! 独自 ID がこの帯へ踏み込んでいないことは、`menu` モジュールの
-//! `menu_ids_stay_below_shell_band` テストが [`ALL_MENU_IDS`](crate::presentation::components::menu::ALL_MENU_IDS)
-//! 全件について検査する（#1015）。
+//! To avoid colliding with the app's own commands `IDM_*` (from the 100s up, all `< 0x8000`),
+//! shell items are assigned `SHELL_CMD_FIRST..=SHELL_CMD_LAST` (`0x8000..=0xFFFF`). If the return
+//! value of `TrackPopupMenu` is in this band, it is executed by [`ShellContextMenu::invoke`];
+//! otherwise it goes to `WM_COMMAND` as before. That the app's own IDs do not step into this band
+//! is checked for all of [`ALL_MENU_IDS`](crate::presentation::components::menu::ALL_MENU_IDS) by
+//! the `menu_ids_stay_below_shell_band` test of the `menu` module (#1015).
 //!
-//! # IContextMenu2/3 メッセージ転送
+//! # IContextMenu2/3 message forwarding
 //!
-//! 「送る」等のサブメニュー遅延生成とオーナードローには、メニュー表示中の `WM_INITMENUPOPUP` /
-//! `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` を `IContextMenu2::HandleMenuMsg` /
-//! `IContextMenu3::HandleMenuMsg2` へ転送する必要がある。これらのメッセージは `TrackPopupMenu` の
-//! オーナーウィンドウ（メインウィンドウ）の WndProc へ届くため、アクティブな `ShellContextMenu` を
-//! `WindowState` に保持し、WndProc から [`ShellContextMenu::handle_menu_msg`] で転送する。
+//! Lazy creation of submenus such as "Send to", and owner-draw, require forwarding
+//! `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` while the menu is shown to
+//! `IContextMenu2::HandleMenuMsg` / `IContextMenu3::HandleMenuMsg2`. These messages arrive at the
+//! WndProc of the owner window of `TrackPopupMenu` (the main window), so the active
+//! `ShellContextMenu` is kept in `WindowState` and forwarded from the WndProc by
+//! [`ShellContextMenu::handle_menu_msg`].
 
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -32,13 +34,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCSTR};
 
-/// シェル項目に割り当てるコマンド ID 帯の下限。独自 `IDM_*`（100 番台〜、すべて `< 0x8000`）と衝突しない。
+/// Lower bound of the command ID band assigned to shell items. It does not collide with the app's
+/// own `IDM_*` (from the 100s up, all `< 0x8000`).
 pub const SHELL_CMD_FIRST: u32 = 0x8000;
-/// シェル項目に割り当てるコマンド ID 帯の上限。
+/// Upper bound of the command ID band assigned to shell items.
 pub const SHELL_CMD_LAST: u32 = 0xFFFF;
 
-/// メニュー表示中に保持するシェルコンテキストメニュー。`IContextMenu` と、取得できれば
-/// `IContextMenu2` / `IContextMenu3` を併せ持ち、メニューメッセージ転送に使う。
+/// The shell context menu held while the menu is shown. It holds `IContextMenu` and, if they can
+/// be obtained, `IContextMenu2` / `IContextMenu3`, and is used to forward menu messages.
 pub struct ShellContextMenu {
     menu: IContextMenu,
     menu2: Option<IContextMenu2>,
@@ -46,16 +49,18 @@ pub struct ShellContextMenu {
 }
 
 impl ShellContextMenu {
-    /// 選択ローカルパス群のシェル `IContextMenu` を取得し、`hmenu` の `index` 位置へシェル項目を
-    /// `QueryContextMenu` で挿入する。取得・挿入に失敗したら `None`（呼び出し側は独自メニューのみ表示）。
+    /// Obtains the shell `IContextMenu` for the selected local paths and inserts the shell items
+    /// at position `index` of `hmenu` with `QueryContextMenu`. On failure to obtain or insert,
+    /// returns `None` (the caller shows only its own menu).
     ///
     /// # Safety
     ///
-    /// COM 初期化済みの UI スレッドから、有効な `hmenu` を渡して呼ぶこと。
+    /// Call from a COM-initialized UI thread, passing a valid `hmenu`.
     pub unsafe fn query(paths: &[PathBuf], hmenu: HMENU, index: u32) -> Option<Self> {
         let menu: IContextMenu =
             unsafe { super::shell_binding::shell_ui_object_of::<IContextMenu>(paths) }?;
-        // CMF_EXPLORE: Explorer 相当のメニュー構成（既定 verb やサブメニューの並び）を要求する。
+        // CMF_EXPLORE: requests the Explorer-equivalent menu layout (default verb and submenu
+        // order).
         let hr = unsafe {
             menu.QueryContextMenu(
                 hmenu,
@@ -73,18 +78,18 @@ impl ShellContextMenu {
         Some(Self { menu, menu2, menu3 })
     }
 
-    /// コマンド ID がシェル帯（`SHELL_CMD_FIRST..=SHELL_CMD_LAST`）に属するか。
+    /// Whether the command ID belongs to the shell band (`SHELL_CMD_FIRST..=SHELL_CMD_LAST`).
     pub fn contains(cmd: u32) -> bool {
         (SHELL_CMD_FIRST..=SHELL_CMD_LAST).contains(&cmd)
     }
 
-    /// シェル項目を実行する。`cmd` は `TrackPopupMenu` が返したメニューの絶対コマンド ID
-    /// （`SHELL_CMD_FIRST` オフセット込み）。`InvokeCommand` には verb ではなくコマンドオフセット
-    /// （`MAKEINTRESOURCE` 相当）を渡す。
+    /// Executes a shell item. `cmd` is the absolute command ID of the menu returned by
+    /// `TrackPopupMenu` (including the `SHELL_CMD_FIRST` offset). `InvokeCommand` is given the
+    /// command offset (equivalent to `MAKEINTRESOURCE`) rather than a verb.
     ///
     /// # Safety
     ///
-    /// 有効な `hwnd`（実行時の親ウィンドウ）から呼ぶこと。
+    /// Call with a valid `hwnd` (the parent window at execution time).
     pub unsafe fn invoke(&self, cmd: u32, hwnd: HWND) {
         let offset = cmd - SHELL_CMD_FIRST;
         let info = CMINVOKECOMMANDINFO {
@@ -97,17 +102,19 @@ impl ShellContextMenu {
         let _ = unsafe { self.menu.InvokeCommand(&info) };
     }
 
-    /// メニュー表示中のシェル関連メッセージを `IContextMenu2/3` へ転送する。転送した場合は
-    /// `Some(LRESULT)`（WndProc はそれを返す）、対象外メッセージなら `None`（通常処理へ）。
+    /// Forwards shell-related messages received while the menu is shown to `IContextMenu2/3`. If
+    /// forwarded, returns `Some(LRESULT)` (the WndProc returns it); for a message out of scope,
+    /// returns `None` (go on to normal processing).
     ///
-    /// `WM_DRAWITEM` / `WM_MEASUREITEM` はメニュー項目（`wParam == 0`）のときだけ転送し、コントロールの
-    /// オーナードロー（ステータスバー等）は転送しない。`IContextMenu3` があれば `HandleMenuMsg2`
-    /// （戻り値を `plresult` で受ける）を優先し、無ければ `IContextMenu2::HandleMenuMsg` を使う。
+    /// `WM_DRAWITEM` / `WM_MEASUREITEM` are forwarded only for menu items (`wParam == 0`); the
+    /// owner-draw of controls (status bar, etc.) is not forwarded. If `IContextMenu3` is present,
+    /// `HandleMenuMsg2` (which receives the return value through `plresult`) is preferred;
+    /// otherwise `IContextMenu2::HandleMenuMsg` is used.
     ///
     /// # Safety
     ///
-    /// メニュー表示中（`TrackPopupMenu` のモーダルループ中）に、対応する `msg`/`wparam`/`lparam` で
-    /// 呼ぶこと。
+    /// Call while the menu is shown (inside the modal loop of `TrackPopupMenu`), with the
+    /// matching `msg`/`wparam`/`lparam`.
     pub unsafe fn handle_menu_msg(
         &self,
         msg: u32,
@@ -117,7 +124,7 @@ impl ShellContextMenu {
         match msg {
             WM_INITMENUPOPUP | WM_MENUCHAR => {}
             WM_DRAWITEM | WM_MEASUREITEM => {
-                // wParam != 0 はコントロール由来のオーナードロー（メニューではない）。転送しない。
+                // wParam != 0 is owner-draw from a control (not the menu). Do not forward.
                 if wparam.0 != 0 {
                     return None;
                 }
