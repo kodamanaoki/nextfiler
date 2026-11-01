@@ -1,12 +1,14 @@
-//! `ItemListView` の描画一式（ヘッダー・行・チェックボックス・展開トグル・ドロップ先ハイライト）。
+//! The whole drawing of `ItemListView` (the header, rows, checkboxes, expand toggles and the
+//! drop-target highlight).
 //!
-//! `WM_PAINT` から呼ばれる [`paint`] を起点に、オフスクリーン DC へヘッダー → 行 →
-//! ドロップ先ハイライトの順で描き、最後に `BitBlt` で転送する（ダブルバッファリング）。
-//! 色は [`ViewState::palette`](super::ViewState) が持つ [`Palette`](super::Palette) から取り、
-//! 幾何は [`Layouter`] と [`LayoutMetrics`] に従う。
+//! Starting from [`paint`], which is called from `WM_PAINT`, it draws the header → the rows → the
+//! drop-target highlight, in that order, into an off-screen DC, and finally transfers the result
+//! with `BitBlt` (double buffering). Colors are taken from the [`Palette`](super::Palette) held by
+//! [`ViewState::palette`](super::ViewState), and the geometry follows [`Layouter`] and
+//! [`LayoutMetrics`].
 //!
-//! チェックボックスの矩形計算 [`checkbox_rect`] は描画とヒットテストで同一でなければならないため、
-//! ここに置いて [`input`](super::input) から参照する。
+//! The rectangle computation of the checkbox, [`checkbox_rect`], must be identical for drawing and
+//! hit testing, so it is placed here and referenced from [`input`](super::input).
 
 use super::*;
 use crate::presentation::paint::fill_translucent;
@@ -15,44 +17,52 @@ use windows::Win32::Graphics::Gdi::{
     RectInRegion,
 };
 
-/// 選択・hover バックプレートの配色一式（#682）。行（Detail/Tree）とセル（Grid）で共有する。
+/// The set of colors of the selection / hover backplate (#682). It is shared by rows (Detail/Tree)
+/// and cells (Grid).
 ///
-/// 3 状態（通常 / hover / 選択 / 選択+hover）の色そのものは #675 / #731 が決めたまま。ここが
-/// 足すのは「hover が途中まで載っている」状態で、地と hover 色の間を補間して表す。
+/// The colors of the 3 states (normal / hover / selected / selected + hover) themselves stay as
+/// #675 / #731 decided them. What this adds is the state "the hover is partway on", expressed by
+/// interpolating between the ground and the hover color.
 #[derive(Clone, Copy)]
 struct BackplateColors {
-    /// 選択行の面。
+    /// The face of a selected row.
     selected: COLORREF,
-    /// 選択行に hover が乗り切った面。
+    /// The face of a selected row with the hover fully on.
     selected_hover: COLORREF,
-    /// 未選択行に hover が乗り切った面。
+    /// The face of an unselected row with the hover fully on.
     hover: COLORREF,
-    /// ハイコントラスト配色か（#905）。未選択行の hover は塗らず、枠で示す。
+    /// Whether this is a high-contrast color scheme (#905). The hover of an unselected row is not
+    /// filled but shown with a frame.
     high_contrast: bool,
 }
 
 impl BackplateColors {
-    /// hover の濃さ `alpha`（0..=1）を織り込んだバックプレートの色。`None` は「塗らない」。
+    /// The color of the backplate with the hover strength `alpha` (0..=1) factored in. `None` means
+    /// "do not fill".
     ///
-    /// `alpha` の両端は #682 以前の見た目と完全に一致する（0 = hover 前、1 = hover 中）。
-    /// フェードは間を埋めるだけで、静止した状態の配色は動かさない。
+    /// Both ends of `alpha` match the look from before #682 exactly (0 = before the hover, 1 =
+    /// during the hover). The fade only fills in between and does not move the colors of the
+    /// resting states.
     ///
-    /// **`ground`（hover が 0 のときに見えている地）は行ごとに受け取る。** 交互行色（#1430）で
-    /// 帯を敷いた行は地が帯の色なので、ビュー共通の [`Palette::bg`] を始点にすると hover の
-    /// 入りぎわ 1 コマだけ帯が消えて地色へ飛ぶ。
+    /// **`ground` (the ground visible when the hover is 0) is received per row.** For a row laid
+    /// with a band by alternating row colors (#1430), the ground is the color of the band, so if
+    /// the view-wide [`Palette::bg`] were the starting point, the band would vanish and jump to the
+    /// ground color for the single frame at the start of the hover.
     ///
     /// [`Palette::bg`]: super::Palette
     fn fill(&self, selected: bool, alpha: f32, ground: COLORREF) -> Option<COLORREF> {
         if selected {
-            // 選択面は hover が無くても塗る。hover ぶんはそこから濃い面へ寄せる。
+            // The selected face is filled even without a hover. The hover portion moves it toward
+            // the darker face from there.
             return Some(motion::lerp_color(
                 self.selected,
                 self.selected_hover,
                 alpha,
             ));
         }
-        // ハイコントラストでは未選択行の hover を塗らない（#905）。行テキストの上へ面が来ると、
-        // デコレータ（#887）が色を上書きしうる以上、面に合わせて前景を選び直せる保証が無い。
+        // In high contrast the hover of an unselected row is not filled (#905). When a face comes
+        // over the row text, since the decorator (#887) may overwrite the color, there is no
+        // guarantee that the foreground can be re-chosen to suit the face.
         if self.high_contrast || alpha <= 0.0 {
             return None;
         }
@@ -60,16 +70,19 @@ impl BackplateColors {
     }
 }
 
-/// このビューが交互行色（#1430）の帯を敷くなら、その色。`None` は敷かない。
+/// The color of the bands of alternating row colors (#1430) if this view lays them; `None` means
+/// it does not.
 ///
-/// **表示モードの門番はここ 1 か所。** 帯を敷くのは詳細（List）表示だけで、グリッドはセルが
-/// 格子に並ぶので「1 行おき」に対応する単位が無く、ツリーは階層をインデントで読ませる場所
-/// （1 行おきの帯は親子関係と無関係な縞を重ねるだけ）。File Pilot も list / column view に
-/// 限って grid view を外している。
+/// **This is the single gatekeeper of the display mode.** Bands are laid only in the Details
+/// (List) display; in the grid the cells line up on a lattice, so there is no unit corresponding
+/// to "every other row", and the tree is a place where the hierarchy is read through indentation
+/// (bands on every other row would merely overlay stripes unrelated to the parent-child
+/// relationship). File Pilot also applies it only to the list / column views and leaves out the
+/// grid view.
 ///
-/// `view_fill` が `None` になるのは設定オフとハイコントラストのときで、その判断は
-/// [`Theme::alternating_row_fill`](crate::presentation::theme::Theme::alternating_row_fill) が
-/// 持つ。ここはモードだけを見る。
+/// `view_fill` is `None` when the setting is off and in high contrast, and that decision is held
+/// by [`Theme::alternating_row_fill`](crate::presentation::theme::Theme::alternating_row_fill).
+/// This looks only at the mode.
 pub(super) fn view_stripe_color(mode: ViewMode, view_fill: Option<COLORREF>) -> Option<COLORREF> {
     if mode != ViewMode::List {
         return None;
@@ -77,21 +90,23 @@ pub(super) fn view_stripe_color(mode: ViewMode, view_fill: Option<COLORREF>) -> 
     view_fill
 }
 
-/// 行 `index` が帯の側か（#1430）。
+/// Whether row `index` is on the band side (#1430).
 ///
-/// 偶奇は**モデルの可視 index** で採る。グループ表示（#880）の見出しは可視 index 空間に存在
-/// しないので、グループをまたいでも縞は途切れずに続く（グループごとに数え直すと、見出しの
-/// 上下で同じ色が 2 行並ぶ）。
+/// The parity is taken from the **visible index of the model**. The headings of the group display
+/// (#880) do not exist in the visible index space, so the stripes continue unbroken across groups
+/// (if they were recounted per group, the same color would appear in 2 rows above and below a
+/// heading).
 ///
-/// 塗るのは**奇数行**（2 行目・4 行目…）。先頭行を地のままにしておくと、設定を切ったときと
-/// 一覧の上端が一致する。
+/// The **odd rows** (the 2nd row, the 4th row, …) are painted. Leaving the first row as the
+/// ground makes the top of the list identical to when the setting is turned off.
 pub(super) fn row_is_striped(index: usize) -> bool {
     index % 2 == 1
 }
 
-/// 項目 `index` に載っている hover の濃さ（#682）。
+/// The strength of the hover on item `index` (#682).
 ///
-/// ドラッグ中は hover を出さない（#587: ドロップ先ハイライトと二重に光る）。
+/// The hover is not shown during a drag (#587: it would glow twice together with the drop-target
+/// highlight).
 fn hover_alpha(state: &ViewState, index: usize) -> f32 {
     if state.dnd.dragging {
         0.0
@@ -100,8 +115,8 @@ fn hover_alpha(state: &ViewState, index: usize) -> f32 {
     }
 }
 
-/// 内部 D&D（#587）のドロップ先ハイライトを描く。`Row` はフォルダー行/ノード行の枠、`View` は
-/// ビュー外周（行領域）の枠。
+/// Draws the drop-target highlight of the internal D&D (#587). `Row` is the frame of a folder row /
+/// node row, and `View` is the frame around the view (the row area).
 fn draw_drop_highlight(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -113,10 +128,12 @@ fn draw_drop_highlight(
     match state.dnd.drop_highlight {
         DropHighlight::None => {}
         DropHighlight::Row(index) => {
-            // ドロップ先の枠は**そのモードの実幾何**から採る。グリッド（#535）の項目は行ではなく
-            // セルで、`row_rect` の行モデル（グループ表示中は見出し行を含む）では位置が合わない。
-            // 枠の左右も、行なら全幅・セルならそのセルの幅にする（全幅で描くと、同じセル行に並ぶ
-            // 隣の項目までドロップ先に見える）。
+            // The frame of the drop target is taken from **the real geometry of that mode**. An
+            // item of the grid (#535) is a cell, not a row, and the row model of `row_rect` (which
+            // includes heading rows during the group display) does not give the right position. The
+            // left and right of the frame are also the full width for a row and the width of that
+            // cell for a cell (drawn at full width, even the neighboring items on the same cell row
+            // would look like the drop target).
             let is_grid = state.mode == ViewMode::Grid;
             let rect = item_rect(state.mode, &state.layouter, index);
             if let Some(rect) = rect {
@@ -154,9 +171,10 @@ fn draw_drop_highlight(
             );
         }
         DropHighlight::Insertion { row, below } => {
-            // 行と行の間へ落とす（ピン留めの並べ替え #1899）。**枠ではなく線**にするのは、枠が
-            // 「この行の中へ」の意味を既に持っているため。線は行の高さ方向の外に出せないので、
-            // 境界をまたいで 2px 分をその行の側へ寄せて描く（隣の行の再描画に依存しない）。
+            // Drop between rows (sorting Pinned, #1899). It is a **line, not a frame**, because a
+            // frame already has the meaning "into this row". A line cannot go outside the row's
+            // height direction, so it is drawn across the boundary, shifted by 2px toward that
+            // row's side (it does not depend on the redraw of the neighboring row).
             let Some(rect) = state.layouter.row_rect(row) else {
                 return;
             };
@@ -165,9 +183,10 @@ fn draw_drop_highlight(
             let top = if below { edge - THICKNESS } else { edge };
             let top = top.max(header_h);
             let bottom = (top + THICKNESS).min(height);
-            // 挿入先の階層に合わせて線頭を下げる（ツリーの兄弟の並びを指していることを示す）。
-            // 頭打ち後のインデント（#1907）を使う——素の `indent_x` だと深い階層で線だけが
-            // 名前セルより右へ出る。
+            // Move the start of the line in to match the hierarchy of the insertion destination
+            // (to show that it points at an order among tree siblings). Use the indent after the
+            // cap (#1907) — with the plain `indent_x`, only the line would stick out to the right
+            // of the name cell in a deep hierarchy.
             let left = row_name_cell_geometry(state, row).map_or(0, |g| g.indent);
             if bottom > top && width > left {
                 unsafe {
@@ -189,12 +208,13 @@ fn draw_drop_highlight(
     }
 }
 
-/// シェルのオーバーレイ索引 → システムイメージリスト内の画像索引（#898）。
+/// The shell's overlay index → the image index in the system image list (#898).
 ///
-/// シェルはオーバーレイ（ショートカットの矢印・同期状態バッジ等）を、アイコンと同じ
-/// システムイメージリストの中の 1 枚として持っている。その所在は
-/// [`IImageList::GetOverlayImage`] でしか引けないため、COM 呼び出しの結果を UI スレッド内で
-/// 覚えておく（索引の割り当てはシェル側で固定。失敗も `None` として覚え、毎描画で再試行しない）。
+/// The shell keeps an overlay (the shortcut arrow, the sync status badge, etc.) as one image in
+/// the same system image list as the icons. Its location can be looked up only through
+/// [`IImageList::GetOverlayImage`], so the result of the COM call is remembered inside the UI
+/// thread (the assignment of indexes is fixed on the shell side; a failure is also remembered as
+/// `None`, so it is not retried at every draw).
 fn overlay_image_index(overlay: u8) -> Option<i32> {
     use std::cell::RefCell;
     use std::collections::HashMap as StdHashMap;
@@ -212,7 +232,7 @@ fn overlay_image_index(overlay: u8) -> Option<i32> {
     })
 }
 
-/// [`overlay_image_index`] のキャッシュミス時に 1 回だけ走るシェル問い合わせ。
+/// The shell query that runs only once, on a cache miss of [`overlay_image_index`].
 fn query_overlay_image(overlay: u8) -> Option<i32> {
     unsafe {
         let list: windows::Win32::UI::Controls::IImageList =
@@ -224,12 +244,14 @@ fn query_overlay_image(overlay: u8) -> Option<i32> {
     }
 }
 
-/// グリッド（#535）でシェルのオーバーレイ（#898）を重ねる矩形を求める。
+/// Finds the rectangle on which the shell's overlay (#898) is laid in the grid (#535).
 ///
-/// `drawn` は実際に絵が乗った矩形（サムネイルはアスペクト比維持、大アイコンは枠の 2/3 で、
-/// どちらもセルの枠より小さくなり得る）。オーバーレイはその**左下**へ、短辺の半分の正方形で
-/// 置く。矩形いっぱいに重ねると矢印が巨大になるためで、下限は `min_size`（詳細表示と同じ
-/// 小アイコン 1 個分）、上限は `drawn` の短辺（絵からはみ出させない）。
+/// `drawn` is the rectangle the picture actually occupies (a thumbnail keeps its aspect ratio and a
+/// large icon takes 2/3 of the frame, so either can be smaller than the frame of the cell). The
+/// overlay is placed at its **bottom left**, as a square half the length of the short side.
+/// Overlaying the whole rectangle would make the arrow huge; the lower bound is `min_size` (one
+/// small icon, the same as in the Details display) and the upper bound is the short side of
+/// `drawn` (it must not stick out of the picture).
 fn grid_overlay_rect(drawn: Rect, min_size: i32) -> Rect {
     let short = drawn.width.min(drawn.height);
     let size = (short / 2).max(min_size).min(short).max(1);
@@ -241,14 +263,16 @@ fn grid_overlay_rect(drawn: Rect, min_size: i32) -> Rect {
     }
 }
 
-/// シェル由来のオーバーレイ（#898）を枠 `(x, y, w, h)` へ重ねて描く。
+/// Draws the shell-originated overlay (#898) over the frame `(x, y, w, h)`.
 ///
-/// オーバーレイ画像はベースアイコンと同じ枠（16×16）の中に絵柄（左下の矢印等）が配置された
-/// 透明画像としてイメージリストに入っているため、**ベースアイコンと同じ矩形へそのまま重ねる**
-/// のが正しい。グリッドのように枠が大きい場合は、呼び出し側が小さめの矩形を左下へ与える。
+/// The overlay image is stored in the image list as a transparent image in which the design (the
+/// arrow at the bottom left, etc.) is placed inside the same frame (16×16) as the base icon, so
+/// **overlaying it as it is on the same rectangle as the base icon** is correct. When the frame is
+/// large, as in the grid, the caller gives a smaller rectangle at the bottom left.
 ///
-/// `overlay` が 0（既定）なら即 return し、現行描画と完全に一致する。アプリ独自の状態バッジ
-/// （#479）が使う隅バッジ [`draw_overlays`] とは表示口が別で、両方描いても衝突しない。
+/// If `overlay` is 0 (the default), it returns immediately and matches the current drawing
+/// exactly. Its display port is separate from the corner badges [`draw_overlays`] used by the
+/// app's own status badges (#479), and drawing both does not collide.
 fn draw_shell_overlay(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     image_list: HIMAGELIST,
@@ -262,8 +286,9 @@ fn draw_shell_overlay(
         return;
     };
     unsafe {
-        // オーバーレイもベースアイコンと同じく実 HICON を取り出して `DrawIconEx` でスケール
-        // 描画する（システムイメージリストはシステム DPI 依存でウィンドウ DPI と一致しない）。
+        // As with the base icon, the overlay also extracts a real HICON and draws it scaled with
+        // `DrawIconEx` (the system image list depends on the system DPI and does not match the
+        // window DPI).
         let icon = ImageList_GetIcon(image_list, image, ILD_TRANSPARENT);
         if icon.is_invalid() {
             return;
@@ -273,24 +298,26 @@ fn draw_shell_overlay(
     }
 }
 
-/// 行オーバーレイ/バッジ（#887）をアイコン枠 `(ix, iy, iw, ih)` の隅へ描く。List/Grid 共通。
+/// Draws the row overlays / badges (#887) at the corners of the icon frame `(ix, iy, iw, ih)`.
+/// Common to List/Grid.
 ///
-/// `overlays` が空（既定）なら即 return し、現行描画と完全に一致する。状態オーバーレイ（#479）・
-/// タグ（#1317）・フォルダー比較マーク（#861）は
-/// [`RowDecorator`](crate::application::item_model::RowDecorator) がこの描画リストを
-/// [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays) へ積むだけで
-/// 表示される。新しい見た目を足すときは [`OverlayKind`] にバリアントを追加し、下の `match` に
-/// 1 アームを加える。
+/// If `overlays` is empty (the default), it returns immediately and matches the current drawing
+/// exactly. Status overlays (#479), tags (#1317) and folder comparison marks (#861) are displayed
+/// merely by the [`RowDecorator`](crate::application::item_model::RowDecorator) pushing this
+/// drawing list into [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays).
+/// To add a new look, add a variant to [`OverlayKind`] and add one arm to the `match` below.
 ///
-/// # 同じ隅に複数来たとき（#1317）
+/// # When several land in the same corner (#1317)
 ///
-/// タグは 1 アイテムに何個でも付くので、隅ごとに 1 個という前提では足りない。同じ隅のバッジは
-/// **少しずつずらして重ねる**（Finder のリスト表示と同じ見え方）。全部を横に並べないのは、詳細
-/// 表示のアイコン枠が 16 論理 px しかなく、2 個目で隣の領域へはみ出すため。
+/// A tag can be attached to one item any number of times, so the premise of one per corner is not
+/// enough. Badges in the same corner are **overlapped with a slight offset each** (the same look
+/// as Finder's list display). They are not all lined up sideways because the icon frame of the
+/// Details display is only 16 logical px, and the second one would stick out into the neighboring
+/// area.
 ///
-/// **アイコン枠に収まる個数までしか描かない。** 溢れたぶんは黙って落ちるので、
-/// 付いているタグの全体は「タグ」列とインフォチップ（#896）が受け持つ——バッジは
-/// 「何か付いている」ことと主要な 1 つの色を伝えるところまでを担当する。
+/// **Only as many as fit in the icon frame are drawn.** The overflow is dropped silently, so the
+/// full set of attached tags is covered by the "Tags" column and the info chip (#896) — the badge
+/// takes care only of conveying that "something is attached" and the color of one main tag.
 #[allow(clippy::too_many_arguments)]
 fn draw_overlays(
     hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -321,10 +348,12 @@ fn draw_overlays(
         if in_corner.is_empty() {
             continue;
         }
-        // 枠幅に収まる個数だけ。1 個目は隅そのものなので必ず描く。
+        // Only as many as fit in the frame width. The first is the corner itself, so it is always
+        // drawn.
         let fits = (iw / overlay_step(dpi) + 1).max(1) as usize;
         let drawn = in_corner.len().min(fits);
-        // 後ろから描く＝先頭のバッジが最前面に来る。積む側は重要な順に積めばよい。
+        // Draw from the back = the first badge comes to the front. The side that pushes them only
+        // needs to push them in order of importance.
         for i in (0..drawn).rev() {
             let rect = overlay_badge_rect(corner, icon, i as i32, dpi);
             draw_overlay_badge(
@@ -338,24 +367,28 @@ fn draw_overlays(
     }
 }
 
-/// 隅バッジ（#887）の直径。96dpi 基準 9px を DPI スケールし、アイコン枠が小さくても最低 4px。
+/// The diameter of a corner badge (#887). 9px relative to 96 dpi, scaled by DPI, and at least 4px
+/// even if the icon frame is small.
 fn overlay_diameter(dpi: u32) -> i32 {
     (9 * dpi as i32 / 96).max(4)
 }
 
-/// 同じ隅にバッジを重ねるときの間隔（#1317）。径の 1/3 なら、3 個並べても径 + 2 段 ≒ 15px で
-/// 16px の枠に収まる。
+/// The spacing when badges are overlapped in the same corner (#1317). At 1/3 of the diameter, even
+/// 3 in a row take the diameter + 2 steps ≒ 15px and fit in the 16px frame.
 fn overlay_step(dpi: u32) -> i32 {
     (overlay_diameter(dpi) / 3).max(2)
 }
 
-/// 隅 `corner` に積んだ `i` 個目のバッジ（#887）の矩形。アイコン枠は `icon`。
+/// The rectangle of the `i`-th badge (#887) stacked in the corner `corner`. The icon frame is
+/// `icon`.
 ///
-/// バッジの中心はアイコン枠の**角そのもの**に置く（Explorer のオーバーレイ流儀）ので、矩形は
-/// 枠の外へ半径ぶん出る。重ね（#1317）のずらしは内側向きなので、外へのはみ出しは増えない。
+/// The center of a badge is placed at **the corner of the icon frame itself** (the overlay style
+/// of Explorer), so the rectangle sticks out of the frame by the radius. The offset of the
+/// overlapping (#1317) goes inward, so the protrusion outward does not grow.
 ///
-/// **部分再描画（#1660）が「この項目を飛ばしてよいか」を測る余裕 [`overlay_bleed`] は、ここと
-/// 同じ径から導く。** 片方だけ動かすと、隣の項目だけを無効化したコマでバッジが描き落とされる。
+/// **The margin [`overlay_bleed`], with which the partial redraw (#1660) measures "may this item be
+/// skipped", is derived from the same diameter as here.** If only one of them is moved, the badge
+/// is dropped from the drawing in a frame that invalidated only the neighboring item.
 fn overlay_badge_rect(
     corner: crate::application::item_model::OverlayCorner,
     icon: RECT,
@@ -370,7 +403,8 @@ fn overlay_badge_rect(
         OverlayCorner::BottomLeft => (icon.left, icon.bottom),
         OverlayCorner::BottomRight => (icon.right, icon.bottom),
     };
-    // ずらす向きは隅の側による（右隅なら内側＝左へ）。
+    // The direction of the offset depends on the side of the corner (for a right corner, inward =
+    // to the left).
     let dx = match corner {
         OverlayCorner::TopLeft | OverlayCorner::BottomLeft => overlay_step(dpi),
         OverlayCorner::TopRight | OverlayCorner::BottomRight => -overlay_step(dpi),
@@ -385,17 +419,18 @@ fn overlay_badge_rect(
     }
 }
 
-/// 項目（行・セル）の矩形から**外へはみ出して描かれる**幅（#1660）。
+/// The width that is **drawn sticking out** beyond the rectangle of an item (row or cell) (#1660).
 ///
-/// はみ出すのは隅バッジ（#887）だけ——アイコン枠の角が中心なので半径ぶん外に出る。行高 20 に
-/// 対しアイコンは 16（上下の余白 2）なので、96 DPI でも実際に行の外へ出る。部分再描画で
-/// 「更新矩形に掛からない項目」を飛ばすとき、この余裕を足した矩形で判定する。1px は
-/// バッジの縁取りぶん。
+/// Only the corner badges (#887) stick out — their center is the corner of the icon frame, so they
+/// go outside by the radius. Against a row height of 20, the icon is 16 (2 of margin above and
+/// below), so even at 96 DPI they actually go outside the row. When the partial redraw skips "items
+/// that do not touch the update rectangle", it judges with the rectangle with this margin added.
+/// The 1px is for the outline of the badge.
 fn overlay_bleed(dpi: u32) -> i32 {
     overlay_diameter(dpi) / 2 + 1
 }
 
-/// バッジ 1 個を `(left, top)` から `diameter` 角の枠へ描く。
+/// Draws one badge into the `diameter`-square frame starting at `(left, top)`.
 fn draw_overlay_badge(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     overlay: &crate::application::item_model::RowOverlay,
@@ -408,9 +443,10 @@ fn draw_overlay_badge(
         OverlayKind::Dot { color } => unsafe {
             let brush = CreateSolidBrush(COLORREF(color));
             let old_brush = SelectObject(hdc, brush.into());
-            // 視認性のため 1px の縁取り（背景・アイコンに紛れないよう）。まずはテーマ非依存の
-            // 白固定とする（塗り色でコントラストを出す前提の中立な縁）。重ねて描くときは、
-            // この縁が隣のバッジとの境目も兼ねる。
+            // A 1px outline for visibility (so that it does not blend into the background or the
+            // icon). For now it is fixed to white, independent of the theme (a neutral edge on the
+            // premise that the contrast comes from the fill color). When badges are drawn
+            // overlapped, this edge also serves as the boundary with the neighboring badge.
             let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FF_FFFF));
             let old_pen = SelectObject(hdc, pen.into());
             let _ = windows::Win32::Graphics::Gdi::Ellipse(
@@ -428,11 +464,13 @@ fn draw_overlay_badge(
     }
 }
 
-/// ラバーバンド（#838）の選択矩形を描く。薄いアクセント塗り＋不透明の 1px 枠。
+/// Draws the selection rectangle of the rubber band (#838). A light accent fill + an opaque 1px
+/// frame.
 ///
-/// ハイコントラストでは塗りを出さず枠だけにする。半透明合成は HC の配色規約（システム色の
-/// 組み合わせ）から外れ、背景とのコントラストが保証されないため。未選択行の hover を塗りでは
-/// なく枠で示すのと同じ流儀（#905）。
+/// In high contrast no fill is shown, only the frame. Translucent compositing falls outside the
+/// color conventions of HC (combinations of system colors), and the contrast with the background
+/// is not guaranteed. It is the same style as showing the hover of an unselected row with a frame
+/// rather than a fill (#905).
 fn draw_rubber_band(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
     let Some(band) = rubber_band::band_rect(state) else {
         return;
@@ -453,7 +491,7 @@ fn draw_rubber_band(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) 
     }
 }
 
-/// 2px 幅の枠を `color` で描く（`FrameRect` を内側へ 2 重に）。
+/// Draws a 2px-wide frame in `color` (`FrameRect` twice, the second one inward).
 fn draw_frame(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: COLORREF) {
     unsafe {
         let brush = CreateSolidBrush(color);
@@ -469,20 +507,23 @@ fn draw_frame(hdc: windows::Win32::Graphics::Gdi::HDC, rect: RECT, color: COLORR
     }
 }
 
-/// このコマで描く範囲（#1660）。`ps.rcPaint` をクライアント矩形と交差させたもので、空なら `None`。
+/// The range drawn in this frame (#1660). It is `ps.rcPaint` intersected with the client
+/// rectangle, and `None` if empty.
 ///
-/// [`paint`] の 5 か所——背景の `FillRect` / `mem_dc` のクリップ / 行のクリップを解いた後の
-/// 掛け直し / 減光 / 最後の `BitBlt`——と、行・セルを飛ばす門番（[`item_touches`]）は、すべて
-/// この 1 つの値を見る。
+/// The 5 places of [`paint`] — the `FillRect` of the background / the clip of `mem_dc` / the
+/// re-application after the row clip is released / the dimming / the final `BitBlt` — and the
+/// gatekeeper that skips rows and cells ([`item_touches`]) all look at this one value.
 ///
-/// **守るべき不変条件は「描く範囲が更新領域を覆っていること」**で、`rcPaint` はその外接矩形
-/// だから覆える。`FillRect`・クリップ・[`item_touches`] を `rcPaint` より狭めると、そのぶんが
-/// 描かれないまま画面へ出る。
+/// **The invariant to keep is "the drawn range covers the update region"**, and `rcPaint` can
+/// cover it because it is its bounding rectangle. If `FillRect`, the clip or [`item_touches`] is
+/// made narrower than `rcPaint`, that part goes to the screen undrawn.
 ///
-/// 一方 **`BitBlt` を絞るのは速さのためだけ**で、正しさには要らない。`BeginPaint` が返す DC は
-/// 更新領域でクリップされているので、バックバッファの未初期化部分を全面転送しても画面には出ない
-/// （実機で確認: 全面 `BitBlt` に戻したビルドでも 13 通りの撮り比べが 1 画素も違わなかった）。
-/// それでも絞るのは、1 コマあたり数 MB の転送を丸ごと省けるため。
+/// On the other hand, **narrowing the `BitBlt` is only for speed** and not needed for correctness.
+/// The DC returned by `BeginPaint` is clipped to the update region, so even transferring the
+/// uninitialized part of the back buffer in full does not show on screen (confirmed on a real
+/// machine: even a build reverted to a full `BitBlt` showed not one pixel of difference in 13
+/// side-by-side captures). It is still narrowed because that saves a transfer of several MB per
+/// frame entirely.
 fn dirty_rect(rc_paint: RECT, client: RECT) -> Option<RECT> {
     let rect = RECT {
         left: rc_paint.left.max(client.left),
@@ -493,10 +534,12 @@ fn dirty_rect(rc_paint: RECT, client: RECT) -> Option<RECT> {
     (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
 }
 
-/// 項目の矩形 `item` が更新矩形 `dirty` に掛かるか（#1660）。`bleed` は項目の矩形から外へ
-/// はみ出して描かれるぶんの余裕（[`overlay_bleed`]）。
+/// Whether the rectangle `item` of an item touches the update rectangle `dirty` (#1660). `bleed`
+/// is the margin for the part that is drawn sticking out of the item's rectangle
+/// ([`overlay_bleed`]).
 ///
-/// 半開区間で見る——辺で接するだけ（`item` の右端 == `dirty` の左端）は「掛かっていない」。
+/// It looks at half-open intervals — merely meeting at an edge (the right edge of `item` == the
+/// left edge of `dirty`) is "not touching".
 fn touches(item: Rect, dirty: RECT, bleed: i32) -> bool {
     item.x - bleed < dirty.right
         && item.x + item.width + bleed > dirty.left
@@ -504,35 +547,41 @@ fn touches(item: Rect, dirty: RECT, bleed: i32) -> bool {
         && item.y + item.height + bleed > dirty.top
 }
 
-/// このコマで描く範囲（#1660 / #1695）。外接矩形と、**実際の更新領域**の対。
+/// The range drawn in this frame (#1660 / #1695). A pair of the bounding rectangle and **the
+/// actual update region**.
 ///
-/// `ps.rcPaint` は更新領域の外接矩形でしかない。1 か所しか無効化しないコマ（#1660 の hover・
-/// #1661 のスクロール帯）ではそれで十分だったが、**離れた 2 か所を無効化するコマ**——
-/// スクロールで露出した帯（全幅・薄い）と、選択が変わったセル（狭い・離れた位置）——では、
-/// 外接矩形が両者の間を全部飲み込む。グリッドの実測で、1 打鍵ぶんの更新が 45 セル・29ms に
-/// 膨らんでいた（本来は 3 セル）。
+/// `ps.rcPaint` is merely the bounding rectangle of the update region. That was enough for frames
+/// that invalidate only one place (the hover of #1660, the scroll band of #1661), but in **a frame
+/// that invalidates two distant places** — the band exposed by scrolling (full width, thin) and the
+/// cell whose selection changed (narrow, at a distant position) — the bounding rectangle swallows
+/// everything between the two. In a measurement on the grid, the update for one keystroke had
+/// swollen to 45 cells and 29ms (it should have been 3 cells).
 ///
-/// そこで項目を飛ばす判定（[`PaintArea::touches`]）とバックバッファのクリップは**実領域**で
-/// 行い、外接矩形は「必ず領域を覆う」性質が要る用途——背景の `FillRect` と最後の `BitBlt`——
-/// だけに使う。
+/// So the decision to skip an item ([`PaintArea::touches`]) and the clip of the back buffer are
+/// made with **the actual region**, and the bounding rectangle is used only for the purposes that
+/// need the property "always covers the region" — the `FillRect` of the background and the final
+/// `BitBlt`.
 pub(super) struct PaintArea {
-    /// 更新領域の外接矩形（クライアント矩形で切り詰め済み）。
+    /// The bounding rectangle of the update region (already trimmed to the client rectangle).
     bounds: RECT,
-    /// 実際の更新領域（クライアント座標）。取得できなければ `None` で、外接矩形と同じ扱い
-    /// ＝ #1660 までの挙動へ落ちる（描きすぎる側なので表示は変わらない）。
+    /// The actual update region (client coordinates). If it cannot be obtained, it is `None` and
+    /// treated the same as the bounding rectangle = it falls back to the behavior up to #1660 (it
+    /// is the side that draws too much, so the display does not change).
     region: Option<HRGN>,
 }
 
 impl PaintArea {
-    /// 外接矩形。
+    /// The bounding rectangle.
     fn bounds(&self) -> RECT {
         self.bounds
     }
 
-    /// 項目の矩形 `item`（`bleed` の余裕つき）がこのコマの更新領域に掛かるか。
+    /// Whether the rectangle `item` of an item (with the margin `bleed`) touches the update region
+    /// of this frame.
     ///
-    /// 外接矩形で先に落としてから領域へ問う（`RectInRegion` は矩形比較より高いので、
-    /// 大多数を占める「範囲外」を安く弾く）。
+    /// It rules out with the bounding rectangle first and then asks the region (`RectInRegion` is
+    /// costlier than a rectangle comparison, so the "out of range" case, which is the great
+    /// majority, is rejected cheaply).
     fn touches(&self, item: Rect, bleed: i32) -> bool {
         if !touches(item, self.bounds, bleed) {
             return false;
@@ -549,10 +598,11 @@ impl PaintArea {
         unsafe { RectInRegion(region, &rect).as_bool() }
     }
 
-    /// バックバッファ `hdc` をこのコマの範囲へクリップする。
+    /// Clips the back buffer `hdc` to the range of this frame.
     ///
-    /// **クリップを解いた後は必ず掛け直す**（`SelectClipRgn(None)` は更新矩形のクリップまで
-    /// 外す, #1660）。呼ぶのは 2 か所で、どちらもこの関数を通す。
+    /// **After the clip is released, always re-apply it** (`SelectClipRgn(None)` removes even the
+    /// clip of the update rectangle, #1660). It is called in 2 places, and both go through this
+    /// function.
     fn clip(&self, hdc: windows::Win32::Graphics::Gdi::HDC) {
         unsafe {
             IntersectClipRect(
@@ -569,11 +619,12 @@ impl PaintArea {
     }
 }
 
-/// 表示順 `index` の項目を今回のコマで描くか（#1660）。
+/// Whether the item at display order `index` is drawn in this frame (#1660).
 ///
-/// **門番はここ 1 か所だけ。** 描画はバックプレート（GDI+ のパス 1）と中身（GDI のパス 2）で
-/// 同じ範囲を 2 周するので、判定を 2 か所に書くと片方だけ外れたときに「面は出ているのに文字が
-/// 消える」形で壊れ、しかもどちらの検査も緑のまま通る。
+/// **There is only this one gatekeeper.** Drawing goes over the same range twice, in the backplate
+/// (GDI+ pass 1) and the content (GDI pass 2), so if the decision were written in 2 places, then
+/// when only one of them slipped it would break in the form "the face shows but the text
+/// disappears", and both checks would still pass green.
 fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
     let rect = item_rect(state.mode, &state.layouter, index);
     let stripe = view_stripe_color(state.mode, state.alternating_fill);
@@ -585,17 +636,22 @@ fn item_touches(state: &ViewState, index: usize, area: &PaintArea) -> bool {
     })
 }
 
-/// 表示順 `index` の項目が占める矩形（範囲外なら `None`）。**モードで行かセルかを決める 1 か所**。
+/// The rectangle occupied by the item at display order `index` (`None` if out of range). **The
+/// single place that decides row or cell by mode.**
 ///
-/// **グリッドは行ではなくセル。** 行ベースの [`Layouter::row_rect`] はモードを見ずに行モデルの
-/// 位置を返し続け、グリッドでは幅（＝全列幅の合計）が 0 になる。塗る側では 1 セルも描かれず、
-/// 無効化側では `InvalidateRect` が空矩形を黙って無視する——どちらもエラーにならない。
+/// **The grid has cells, not rows.** The row-based [`Layouter::row_rect`] keeps returning the
+/// position of the row model without looking at the mode, and in the grid its width (= the total of
+/// all column widths) is 0. On the painting side not a single cell is drawn, and on the
+/// invalidating side `InvalidateRect` silently ignores an empty rectangle — neither raises an
+/// error.
 ///
-/// モードを跨ぐ経路はここを通す（#1933）——描く側の門番 [`item_touches`]、ドロップ先の枠
-/// [`draw_drop_highlight`]、`InvalidateRect` へ渡す `item_invalid_rect`、読み上げの
-/// `accessible::item_rect` と `uia` の `Element::Row`。同じ分岐を書き直すと、一覧の見た目は
-/// 合っているのに枠や bounding rect だけ別の場所を指す形で食い違い、CI は緑のまま通る。
-/// `draw_rows` は詳細（List）・ツリーからしか呼ばれないので [`Layouter::row_rect`] を直に読む。
+/// Routes that cross modes go through here (#1933) — the drawing-side gatekeeper [`item_touches`],
+/// the drop-target frame [`draw_drop_highlight`], the `item_invalid_rect` passed to
+/// `InvalidateRect`, and `accessible::item_rect` and the `Element::Row` of `uia` for the screen
+/// reader. If the same branch is written again, they diverge in the form where the look of the list
+/// is right but only the frame or the bounding rect points at a different place, and CI passes
+/// green. `draw_rows` is called only from the Details (List) and the tree, so it reads
+/// [`Layouter::row_rect`] directly.
 ///
 /// [`Layouter::row_rect`]: crate::presentation::itemviews::layouter::Layouter::row_rect
 pub(super) fn item_rect(mode: ViewMode, layouter: &Layouter, index: usize) -> Option<Rect> {
@@ -606,26 +662,33 @@ pub(super) fn item_rect(mode: ViewMode, layouter: &Layouter, index: usize) -> Op
     }
 }
 
-/// [`item_rect`] を**塗る幅・判定する幅・無効化する幅**へ広げる口。**この 3 つを揃える 1 か所**。
+/// The port that widens [`item_rect`] to **the width to paint, the width to judge and the width to
+/// invalidate**. **The single place that aligns these 3.**
 ///
-/// 交互行色（#1430）の帯は**クライアント幅いっぱい**に敷くので、そのときは判定も無効化もその幅
-/// で行う（グループ見出しが `state.client_width` で測っているのと同じ）。[`Layouter::row_rect`]
-/// の幅は列の合計幅でしかなく、そのまま使うと**列より右だけが更新矩形になったコマで行が飛ばされ、
-/// 帯の右側が地のまま残る**。
+/// The band of alternating row colors (#1430) is laid across **the full client width**, so in that
+/// case both the judgment and the invalidation are made at that width (the same as the group
+/// heading measures with `state.client_width`). The width of [`Layouter::row_rect`] is only the
+/// total width of the columns, and used as it is, **the row is skipped in a frame where only the
+/// part to the right of the columns became the update rectangle, and the right side of the band
+/// stays as the ground**.
 ///
-/// **通すのは 3 つとも**——塗り（`draw_rows`）・部分再描画の門番（[`item_touches`]）・
-/// `InvalidateRect` へ渡す矩形（`item_invalid_rect`）。1 つでも外すと、そこだけ列の合計幅で
-/// 止まる。`InvalidateRect` は狭い矩形も空矩形も黙って受けるので、症状はエラーにもパニックにも
-/// ならず「列より右だけが静かに更新されない」形になる（#1933）。
+/// **All 3 must go through it** — the painting (`draw_rows`), the gatekeeper of the partial redraw
+/// ([`item_touches`]) and the rectangle passed to `InvalidateRect` (`item_invalid_rect`). If even
+/// one is left out, it stops at the total column width only there. `InvalidateRect` silently
+/// accepts both a narrow rectangle and an empty one, so the symptom is neither an error nor a
+/// panic but the form "only the part to the right of the columns is quietly not updated" (#1933).
 ///
-/// **広げるのは帯を敷くときだけ**（`stripe` が `Some`）。列より右に露出した帯だけが更新矩形に
-/// なるコマ（`CS_HREDRAW` を持たないので横方向のウィンドウ拡大がこれになる）で、帯を使わない
-/// 構成まで全可視行のパス 1・パス 2 を通すと、そこに描くものが無いのに 1 行 68〜204µs
-/// （#1651 実測）を払うことになる。オプトインの既定＝オフでは幾何も判定も #1430 以前のまま。
+/// **It is widened only when a band is laid** (`stripe` is `Some`). In a frame where only the band
+/// exposed to the right of the columns becomes the update rectangle (horizontal window enlargement
+/// is this, since there is no `CS_HREDRAW`), sending every visible row through pass 1 and pass 2
+/// even in a configuration that uses no band would pay 68 to 204µs per row (measured in #1651)
+/// with nothing to draw there. With the opt-in default = off, both the geometry and the judgment
+/// stay as before #1430.
 ///
-/// グリッドのセルは広げない（`view_stripe_color` が `None` を返すので自動的にそうなる）。
-/// セルは隙間なく並ぶので、広げると 1 セルの無効化がその行のセル全部を巻き込む
-/// （#1660 の「余裕を足すと周囲のセルまで対象に入る」がさらに効く）。
+/// The cells of the grid are not widened (this happens automatically because `view_stripe_color`
+/// returns `None`). Cells line up with no gaps, so widening would drag the invalidation of one cell
+/// into all the cells of that row (the point of #1660, "adding a margin brings even the
+/// surrounding cells into scope", takes effect even more).
 ///
 /// [`Layouter::row_rect`]: crate::presentation::itemviews::layouter::Layouter::row_rect
 pub(super) fn item_extent_rect(stripe: Option<COLORREF>, rect: Rect, client_width: i32) -> Rect {
@@ -639,26 +702,29 @@ pub(super) fn item_extent_rect(stripe: Option<COLORREF>, rect: Rect, client_widt
     }
 }
 
-/// 既存画素をずらすスクロール（#1661）から外す状況。
+/// The situations excluded from the scroll that shifts existing pixels (#1661).
 ///
-/// **クライアント座標に固定された描画があるかどうか**が基準で、あると画素をずらした結果が
-/// 「その場に留まるべきもの」まで動かしてしまう。`ViewState` から値を採るのは
-/// [`ScrollGuards::of`] の 1 か所だけで、判定は [`scroll_shift`] が持つ。
+/// The criterion is **whether there is drawing fixed to client coordinates**; if there is, the
+/// result of shifting the pixels would move even "what should stay in place". The values are taken
+/// from `ViewState` in the single place [`ScrollGuards::of`], and the judgment is held by
+/// [`scroll_shift`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ScrollGuards {
-    /// ラバーバンド（#838）進行中。矩形は起点がコンテンツ座標・現在位置がクライアント座標なので、
-    /// スクロールすると**形そのものが変わる**（画素をずらしても合わない）。
+    /// A rubber band (#838) is in progress. The origin of the rectangle is in content coordinates
+    /// and the current position is in client coordinates, so on scrolling **its very shape
+    /// changes** (shifting the pixels does not fit).
     pub rubber_band: bool,
-    /// 内部 D&D（#587）進行中、またはドロップ先ハイライトが出ている。
-    /// [`DropHighlight::View`] はビュー外周＝クライアント固定の枠。
+    /// An internal D&D (#587) is in progress, or a drop-target highlight is shown.
+    /// [`DropHighlight::View`] is the frame around the view = a frame fixed to the client.
     pub dragging: bool,
-    /// インラインリネーム（#899）の `EDIT` を重ねている。子ウィンドウなので画素と一緒には動かず、
-    /// スクロール後に [`inline_edit::reposition`] が別途動かす。
+    /// The `EDIT` of the inline rename (#899) is overlaid. It is a child window, so it does not
+    /// move together with the pixels, and [`inline_edit::reposition`] moves it separately after
+    /// the scroll.
     pub inline_edit: bool,
 }
 
 impl ScrollGuards {
-    /// 現在のビューの状態から採る。
+    /// Takes the values from the current state of the view.
     pub(super) fn of(state: &ViewState) -> Self {
         Self {
             rubber_band: rubber_band::is_active(state),
@@ -669,28 +735,33 @@ impl ScrollGuards {
     }
 }
 
-/// スクロールで動かす画素（#1661）。
+/// The pixels moved by a scroll (#1661).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ScrollShift {
-    /// 内容の移動量（px）。下向きが正＝上へスクロールして内容が下がる向き。
+    /// The movement of the content (px). Downward is positive = the direction in which the content
+    /// goes down by scrolling up.
     pub dy: i32,
-    /// ずらす範囲。ヘッダー（#834）は動かさないので、その下だけ。
+    /// The range to shift. The header (#834) does not move, so it is only below it.
     pub area: RECT,
 }
 
-/// スクロール位置が `prev_offset` から `next_offset` へ動いたコマで、既存画素をずらして
-/// 露出した帯だけを描き直せるか（#1661）。`None` なら全面を無効化する。
+/// Whether, in a frame where the scroll position moved from `prev_offset` to `next_offset`, the
+/// existing pixels can be shifted so that only the exposed band is redrawn (#1661). If `None`, the
+/// whole surface is invalidated.
 ///
-/// **飛ばす条件はここ 1 か所だけに置く。** 呼び出し側にも条件を書くと、片方を外しても検査が
-/// 緑のまま通る（#1660 の `item_touches` と同じ理由）。
+/// **The condition for skipping is placed in this one place only.** If the caller also wrote a
+/// condition, the check would still pass green when one of them is dropped (the same reason as
+/// `item_touches` of #1660).
 ///
-/// `None` へ倒すのは 4 つ:
+/// It falls to `None` in 4 cases:
 ///
-/// 1. [`ScrollGuards`] のいずれか——クライアント固定の描画がある
-/// 2. 動いていない（`dy == 0`）——`sync_scroll_pos` は選択変更を伴う経路からも呼ばれ、
-///    再描画をこの関数の呼び出し元に委ねている。ここで何も無効化しないと選択が映らない
-/// 3. 行領域が無い（ヘッダーだけ・幅 0）
-/// 4. 移動量が行領域の高さ以上——残る画素が 1 行も無く、`ScrollWindowEx` の `BitBlt` が無駄になる
+/// 1. any of [`ScrollGuards`] — there is drawing fixed to the client
+/// 2. no movement (`dy == 0`) — `sync_scroll_pos` is also called from routes that accompany a
+///    selection change, and leaves the redraw to the caller of this function. If nothing is
+///    invalidated here, the selection is not shown
+/// 3. there is no row area (only the header, or width 0)
+/// 4. the movement is at least the height of the row area — not a single row of pixels remains, and
+///    the `BitBlt` of `ScrollWindowEx` would be wasted
 fn scroll_shift(
     prev_offset: i32,
     next_offset: i32,
@@ -709,22 +780,26 @@ fn scroll_shift(
     if height <= 0 || area.right <= area.left {
         return None;
     }
-    // 内容は「スクロール位置が増えた向きの逆」へ動く。
+    // The content moves in "the direction opposite to the one in which the scroll position grew".
     let dy = prev_offset - next_offset;
     (dy != 0 && dy.abs() < height).then_some(ScrollShift { dy, area })
 }
 
-/// スクロールのコマで既存画素をずらす（#1661）。ずらせたら `true`、全面再描画が要るなら `false`。
+/// Shifts the existing pixels in a scroll frame (#1661). Returns `true` if it could shift, and
+/// `false` if a full redraw is needed.
 ///
-/// `ScrollWindowEx` は**画面の画素を直接ずらし、露出した帯だけを無効化する**（未描画の更新領域も
-/// 一緒にずらしてくれるので、非同期アイコンの反映待ちが残っていても位置が合う）。`SW_ERASE` は
-/// 付けない——`WM_ERASEBKGND` は `1` を返して何もしない設計で、背景は `paint` が塗る。
-/// `SW_SCROLLCHILDREN` も要らない（子は `EDIT` だけで、その間は [`ScrollGuards`] が全面へ倒す）。
+/// `ScrollWindowEx` **shifts the pixels on screen directly and invalidates only the exposed band**
+/// (it shifts the not-yet-drawn update region together, so the positions are right even if a wait
+/// for an asynchronous icon to be reflected remains). `SW_ERASE` is not passed — `WM_ERASEBKGND`
+/// is designed to return `1` and do nothing, and `paint` paints the background.
+/// `SW_SCROLLCHILDREN` is not needed either (the only child is the `EDIT`, and in that case
+/// [`ScrollGuards`] falls to the whole surface).
 ///
-/// **無効化された領域があったときだけ `true` を返す。** `ERROR`(0) と `NULLREGION`(1) は
-/// 「誰も塗り直さない」なので呼び出し側の全面無効化へ倒す——画素だけ動いて更新領域が空だと、
-/// 次に何かが無効化するまで露出した帯が地のまま残る。既にずらした後でも、全面再描画なら
-/// 辻褄は合う。
+/// **It returns `true` only when there was an invalidated region.** `ERROR`(0) and `NULLREGION`(1)
+/// mean "nobody repaints", so it falls to the caller's full invalidation — if only the pixels moved
+/// and the update region is empty, the exposed band stays as the ground until something else
+/// invalidates it. Even after the pixels have already been shifted, a full redraw makes everything
+/// consistent.
 pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> bool {
     let mut client = RECT::default();
     unsafe {
@@ -752,9 +827,11 @@ pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> 
         )
     };
     let shifted = region > windows::Win32::Graphics::Gdi::NULLREGION.0;
-    // 一致マーカー（#2294）の目印は位置がスクロール量に依存しないのに、`ScrollWindowEx` は帯の
-    // 画素ごとずらす。本来の位置と残像の位置だけを描き直させる（帯全体を無効化すると全可視行が
-    // 更新領域に掛かり、この関数の部分再描画が検索中ずっと効かなくなる）。
+    // The marks of the match markers (#2294) have positions that do not depend on the scroll
+    // amount, yet `ScrollWindowEx` shifts the pixels of the band together. Only the original
+    // position and the afterimage position are made to be redrawn (invalidating the whole band
+    // would put every visible row into the update region, and the partial redraw of this function
+    // would stop working throughout the search).
     if shifted {
         let markers = scroll_markers::marker_rects(hwnd, state, client);
         for r in scroll_markers::stale_after_shift(&markers, shift.dy, shift.area) {
@@ -766,7 +843,7 @@ pub(super) fn scroll_pixels(hwnd: HWND, state: &ViewState, prev_offset: i32) -> 
     shifted
 }
 
-/// `WM_PAINT` 本体。ダブルバッファでヘッダーと可視行を描く。
+/// The body of `WM_PAINT`. Draws the header and the visible rows with a double buffer.
 pub(super) fn paint(hwnd: HWND, state: &ViewState) {
     unsafe {
         let mut client = RECT::default();
@@ -774,14 +851,17 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
         let width = client.right;
         let height = client.bottom;
 
-        // 実際の更新領域は `BeginPaint` が検証（＝消去）してしまうので、その前に控える（#1695）。
+        // `BeginPaint` validates (= erases) the actual update region, so note it before that
+        // (#1695).
         let region = CreateRectRgn(0, 0, 0, 0);
-        // `NULLREGION`(1) / `ERROR`(0) は「使える領域が無い」。そのときは外接矩形へ落とす。
+        // `NULLREGION`(1) / `ERROR`(0) mean "there is no usable region". In that case it falls to
+        // the bounding rectangle.
         let has_region = GetUpdateRgn(hwnd, region, false).0 > NULLREGION.0;
 
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
-        // 更新矩形が空なら描くものが無い（`EndPaint` だけは必ず呼ぶ）。
+        // If the update rectangle is empty there is nothing to draw (only `EndPaint` is always
+        // called).
         if let Some(bounds) = dirty_rect(ps.rcPaint, client) {
             let area = PaintArea {
                 bounds,
@@ -794,7 +874,8 @@ pub(super) fn paint(hwnd: HWND, state: &ViewState) {
     }
 }
 
-/// 更新矩形 `dirty` のぶんだけバックバッファへ描き、同じ範囲だけ転送する（#1660）。
+/// Draws only the part of the update rectangle `dirty` into the back buffer and transfers only the
+/// same range (#1660).
 fn paint_dirty(
     hwnd: HWND,
     state: &ViewState,
@@ -808,11 +889,12 @@ fn paint_dirty(
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let bmp = CreateCompatibleBitmap(hdc, width.max(1), height.max(1));
         let old_bmp = SelectObject(mem_dc, bmp.into());
-        // バックバッファ全体のうち、これから触るのは更新領域だけ。外は未初期化のまま残るので、
-        // 転送は外接矩形に限る（下の `BitBlt`）。
+        // Of the whole back buffer, only the update region is touched from here on. The outside
+        // remains uninitialized, so the transfer is limited to the bounding rectangle (the
+        // `BitBlt` below).
         area.clip(mem_dc);
 
-        // 背景（更新矩形のぶんだけ）。
+        // The background (only the part of the update rectangle).
         let bg_brush = CreateSolidBrush(state.palette.bg);
         FillRect(mem_dc, &dirty, bg_brush);
         let _ = DeleteObject(bg_brush.into());
@@ -820,45 +902,51 @@ fn paint_dirty(
         let old_font = SelectObject(mem_dc, state.font.into());
         SetBkMode(mem_dc, BACKGROUND_MODE(TRANSPARENT.0));
 
-        // ヘッダーを先に描く（ツリー/グリッドはヘッダー無しなので省略）。
+        // Draw the header first (the tree / grid have no header, so it is omitted).
         if state.metrics.header_height > 0 {
             draw_header(mem_dc, state, width);
         }
 
-        // 行はヘッダーより下にだけ描く（クリップ）。更新矩形のクリップへ重ねて絞る。
-        // フォーカスの有無で選択色を変える（非アクティブペインは淡色＝ネイティブ LV と同じ）。
+        // Rows are drawn only below the header (clip). The clip is narrowed on top of the clip of
+        // the update rectangle. The selection color changes with the presence of focus (an
+        // inactive pane is grayed out = the same as the native LV).
         let has_focus = GetFocus() == hwnd;
         let header_h = state.metrics.header_height;
         IntersectClipRect(mem_dc, 0, header_h, width, height);
-        // グリッド（#535）は多列セル描画へ分岐。それ以外は行ベース描画。
+        // The grid (#535) branches to multi-column cell drawing. Everything else uses row-based
+        // drawing.
         if state.mode == ViewMode::Grid {
             draw_grid(mem_dc, state, has_focus, area);
         } else {
             draw_rows(mem_dc, state, has_focus, area);
         }
-        // 行が 1 件も無いときは「なぜ空なのか」を中央へ描く（#897）。行と同じクリップ内で
-        // 描き、ヘッダーへはみ出さないようにする。行があれば内部で早期 return する。
+        // When there is not a single row, draw "why it is empty" in the center (#897). It is drawn
+        // inside the same clip as the rows so that it does not stick out into the header. If there
+        // are rows, it returns early inside.
         placeholder::draw(mem_dc, state, width, height);
-        // インラインリネーム（#899）の EDIT を縁取る 1px 枠。EDIT 自身には枠を付けない
-        // （非クライアント枠は OS 既定色でダークモードに追随しないため）。枠は EDIT の外側
-        // 1px なので `WS_CLIPCHILDREN` に削られず残る。プレースホルダーは行 0 件のときだけ、
-        // インライン編集は行があるときだけなので、両者が同時に出ることはない。
+        // A 1px frame that outlines the EDIT of the inline rename (#899). No border is put on the
+        // EDIT itself (a non-client border uses the OS default color and does not follow dark
+        // mode). The frame is 1px outside the EDIT, so it remains without being cut off by
+        // `WS_CLIPCHILDREN`. The placeholder appears only when there are 0 rows and the inline edit
+        // only when there are rows, so the two never appear at the same time.
         if let Some(rect) = inline_edit::frame_rect(state) {
             draw_frame(mem_dc, rect, state.palette.accent);
         }
-        // ラバーバンド（#838）の選択矩形は行の上に重ねる。ヘッダーへはみ出さないよう、行と同じ
-        // クリップの内側で描く。
+        // The selection rectangle of the rubber band (#838) is overlaid on the rows. It is drawn
+        // inside the same clip as the rows so that it does not stick out into the header.
         draw_rubber_band(mem_dc, state);
-        // 行のクリップを解く。`SelectClipRgn(None)` は**更新領域のクリップまで外す**ので、
-        // 掛け直してから続きを描く（#1660）。
+        // Release the row clip. `SelectClipRgn(None)` **removes even the clip of the update
+        // region**, so re-apply it before drawing on (#1660).
         SelectClipRgn(mem_dc, None);
         area.clip(mem_dc);
 
-        // 内部 D&D（#587）のドロップ先ハイライト（行枠 / ビュー外周枠）。
+        // The drop-target highlight of the internal D&D (#587) (the row frame / the frame around
+        // the view).
         draw_drop_highlight(mem_dc, state, width, height);
 
-        // インクリメンタルサーチの一致位置マーカー（#2294）。右端の帯へ、行・ドロップ枠より上に
-        // 重ねる。列ヘッダーの右端にも掛かるので、行のクリップを解いた後で描く。
+        // The match position markers of the incremental search (#2294). Overlaid on the band at the
+        // right edge, above the rows and the drop frame. They also reach the right edge of the
+        // column header, so they are drawn after the row clip is released.
         scroll_markers::draw(
             mem_dc,
             hwnd,
@@ -871,16 +959,19 @@ fn paint_dirty(
             },
         );
 
-        // 非アクティブペインの減光（#1429）。中身を描き終えたバックバッファへ地色のベールを
-        // 1 枚乗せる。文字・アイコン・サムネイル・選択面へ個別に不透明度を織り込むのではなく
-        // 最後に一律で被せるのは、**描画の種類ごとに減光を実装しなくて済む**ため（アイコンは
-        // 焼き込み済みの `HICON`、サムネイルは `HBITMAP` で、色を差し替える口が無い）。
-        // 列ヘッダーは対象外——ラベルは「どの列か」を読む部品で、暗くしても操作対象がどちらの
-        // ペインかは伝わらない。減光しないビュー（アクティブ側・ハイコントラスト）では
-        // `alpha == 0` で `fill_translucent` が即座に返る。
+        // The dimming of an inactive pane (#1429). A veil of the ground color is laid once over the
+        // back buffer after the content has been drawn. Rather than factoring an opacity into the
+        // text, icons, thumbnails and selection face individually, it is laid uniformly at the end
+        // so that **the dimming need not be implemented for each kind of drawing** (an icon is an
+        // already-baked `HICON` and a thumbnail an `HBITMAP`, and there is no port to swap the
+        // color). The column header is excluded — a label is a part for reading "which column", and
+        // even dimmed it does not convey which pane is the target of operations. In a view that is
+        // not dimmed (the active side, high contrast), `alpha == 0` and `fill_translucent` returns
+        // immediately.
         //
-        // 範囲は**更新矩形**（ベールは一様な合成なので結果は変わらず、部分再描画のコマで
-        // 全面ぶんの DIB を確保しに行かなくなる）。ヘッダーは対象外なのでそこだけ切り落とす。
+        // The range is **the update rectangle** (the veil is a uniform composite, so the result
+        // does not change, and a partial-redraw frame no longer goes to allocate a DIB for the
+        // whole surface). The header is excluded, so only that part is cut off.
         fill_translucent(
             mem_dc,
             RECT {
@@ -910,7 +1001,7 @@ fn paint_dirty(
     }
 }
 
-/// 列ヘッダー（背景・ラベル・区切り線）を描く。
+/// Draws the column header (the background, the labels and the separator lines).
 fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width: i32) {
     unsafe {
         let header_h = state.metrics.header_height;
@@ -927,27 +1018,32 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
         SetTextColor(hdc, state.palette.header_text);
         let grid = CreateSolidBrush(state.palette.grid);
 
-        // ソート中の列と方向（#540 Phase 2）。一致する列ヘッダーに ▲/▼ を描く。主キーも副キー
-        // （#1462）もモデルの実際のソート指定（`sort_spec`）から取る。副キーの列には ▲/▼ の左に
-        // 序数（2・3）を添える。
-        // `column_for_sort_role` は該当列が無ければ `None`（その場合どの列も active にならない）。
+        // The sorted column and its direction (#540 Phase 2). ▲/▼ is drawn on the matching column
+        // header. Both the primary key and the secondary keys (#1462) are taken from the model's
+        // actual sort specification (`sort_spec`). For a secondary-key column, an ordinal (2, 3) is
+        // added to the left of the ▲/▼.
+        // `column_for_sort_role` is `None` if there is no matching column (in that case no column
+        // becomes active).
         let sort_spec = state.model.as_deref().map(|m| m.sort_spec());
-        // インジケータが占める右端の予約幅（三角幅 + 余白）。アクティブ列はテキストをこの分だけ
-        // 詰めて描き、右揃え（サイズ列）でも文字と三角が重ならないようにする。副キーの列は
-        // さらに序数の幅を足す。
+        // The width reserved at the right edge for the indicator (triangle width + margin). The
+        // active column draws its text narrowed by this much so that the text and the triangle do
+        // not overlap even when right-aligned (the Size column). A secondary-key column adds the
+        // width of the ordinal on top.
         let indicator_reserve = SORT_INDICATOR_WIDTH * state.dpi as i32 / 96;
         let ordinal_reserve = SORT_ORDINAL_WIDTH * state.dpi as i32 / 96;
 
         let mut x = 0;
         for (i, spec) in state.metrics.columns.iter().enumerate() {
             let label = state.headers.get(i).map(String::as_str).unwrap_or("");
-            // この列が何番目のキーか（0 = 主キー、1.. = 副キー）と、そのキーの向き。
+            // Which key this column is (0 = primary key, 1.. = secondary keys) and the direction of
+            // that key.
             let key_slot = sort_spec.and_then(|s| {
                 s.keys().iter().enumerate().find_map(|(n, &(role, desc))| {
                     (columns::column_for_sort_role(role) == Some(spec.column)).then_some((n, desc))
                 })
             });
-            // アクティブ列はインジケータ分だけテキスト右端を内側へ詰める（副キーは序数ぶん多く）。
+            // The active column pulls the right edge of the text inward by the indicator (more for
+            // a secondary key, by the ordinal).
             let text_right = match key_slot {
                 Some((0, _)) => x + spec.width - CELL_PADDING - indicator_reserve,
                 Some(_) => x + spec.width - CELL_PADDING - indicator_reserve - ordinal_reserve,
@@ -960,14 +1056,17 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
                 bottom: header_h,
             };
             draw_text(hdc, label, cell, spec.right_aligned);
-            // ソート中の列にはラベル右側へ昇順/降順インジケータを描く。
+            // For a sorted column, the ascending / descending indicator is drawn to the right of
+            // the label.
             if let Some((n, descending)) = key_slot {
                 draw_sort_indicator(hdc, x + spec.width, header_h, descending, state);
                 if n > 0 {
-                    // 三角の左へ、余白（96 DPI で 2px）を挟んで序数。三角の左端は
-                    // `draw_sort_indicator` と同じ式（区切り手前の `CELL_PADDING` から底辺幅）で求める。
-                    // `indicator_reserve` から逆算すると `CELL_PADDING` が未スケールな分だけ DPI で
-                    // 余白が変わり、96 DPI では数字と三角が接してしまう。
+                    // The ordinal goes to the left of the triangle, with a margin (2px at 96 DPI)
+                    // in between. The left edge of the triangle is found with the same expression
+                    // as `draw_sort_indicator` (the base width from `CELL_PADDING` before the
+                    // separator). Working it backward from `indicator_reserve` would make the
+                    // margin vary with DPI by the unscaled `CELL_PADDING`, and at 96 DPI the digit
+                    // and the triangle would touch.
                     let scale = |v: i32| v * state.dpi as i32 / 96;
                     let triangle_left = x + spec.width - CELL_PADDING - scale(8);
                     let gap = scale(2);
@@ -981,7 +1080,7 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
                     draw_text(hdc, &(n + 1).to_string(), rect, true);
                 }
             }
-            // 列右端の縦区切り線。
+            // The vertical separator line at the right edge of the column.
             let sep = RECT {
                 left: x + spec.width - 1,
                 top: 0,
@@ -992,7 +1091,7 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
             x += spec.width;
         }
 
-        // ヘッダー下辺の境界線。
+        // The boundary line at the bottom edge of the header.
         let bottom = RECT {
             left: 0,
             top: header_h - 1,
@@ -1004,8 +1103,9 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
     }
 }
 
-/// ソート中の列ヘッダーへ昇順（▲）/ 降順（▼）の三角インジケータを描く（#540 Phase 2）。
-/// `col_right` は当該列の右端 x（区切り線位置）。三角は区切り線の手前に縦中央で配置する。
+/// Draws the triangle indicator for ascending (▲) / descending (▼) on the header of a sorted
+/// column (#540 Phase 2). `col_right` is the right-edge x of that column (the separator line
+/// position). The triangle is placed before the separator line, vertically centered.
 fn draw_sort_indicator(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     col_right: i32,
@@ -1015,13 +1115,14 @@ fn draw_sort_indicator(
 ) {
     unsafe {
         let scale = |v: i32| v * state.dpi as i32 / 96;
-        let half_w = scale(4); // 三角の半幅
-        let h = scale(4); // 三角の高さ
-        // 右端の区切り線手前に収める。中心 x と上下端 y。
+        let half_w = scale(4); // half the width of the triangle
+        let h = scale(4); // the height of the triangle
+        // Fit it before the separator line at the right edge. The center x and the top and bottom
+        // edges y.
         let cx = col_right - CELL_PADDING - half_w;
         let cy = header_h / 2;
         let (top, bottom) = (cy - h / 2, cy + h / 2);
-        // 昇順 ▲: 頂点が上。降順 ▼: 頂点が下。
+        // Ascending ▲: the apex is at the top. Descending ▼: the apex is at the bottom.
         let pts = if descending {
             [
                 POINT {
@@ -1049,7 +1150,7 @@ fn draw_sort_indicator(
         };
         let brush = CreateSolidBrush(state.palette.header_text);
         let old_brush = SelectObject(hdc, brush.into());
-        // 枠線も塗りと同色にして 1px の縁取りが目立たないようにする。
+        // The outline also gets the same color as the fill so that the 1px edge is not noticeable.
         let pen = CreatePen(PS_SOLID, 1, state.palette.header_text);
         let old_pen = SelectObject(hdc, pen.into());
         let _ = Polygon(hdc, &pts);
@@ -1060,18 +1161,22 @@ fn draw_sort_indicator(
     }
 }
 
-/// 可視範囲の行（選択背景・チェックボックス・アイコン＋各列テキスト・フォーカス枠）を描く。
-/// モデルからは可視行だけ `data()` で引く。
-/// 行のバックプレート（塗り・アクセントインジケーター・選択枠・フォーカス枠）を全行分描く。
+/// Draws the visible rows (the selection background, checkboxes, icons + the text of each column,
+/// and the focus frame). From the model, only the visible rows are pulled with `data()`.
+/// Draws the backplates of the rows (the fill, the accent indicator, the selection frame and the
+/// focus frame) for all rows.
 ///
-/// **GDI+ の描画はこの関数に閉じ込め、GDI 描画とパスを分ける。** GDI+ の `Graphics` を HDC へ
-/// attach している間は同じ HDC へ GDI 操作をしてはならない（Microsoft の相互運用仕様）。行ごとに
-/// 「GDI+ で背景 → GDI で文字 → GDI+ で次行の背景」と交互に呼ぶと、環境によって描画順序の崩れや
-/// 欠落が起こり得る。ここで `AaCanvas` を drop し切ってから [`draw_rows`] が文字・アイコンへ移る。
+/// **The GDI+ drawing is confined to this function, and the pass is separated from the GDI
+/// drawing.** While a GDI+ `Graphics` is attached to an HDC, GDI operations must not be made on
+/// the same HDC (Microsoft's interoperability specification). Calling alternately for each row —
+/// "background with GDI+ → text with GDI → next row's background with GDI+" — can, depending on the
+/// environment, cause a broken drawing order or missing pieces. Here the `AaCanvas` is dropped
+/// completely before [`draw_rows`] moves on to the text and icons.
 ///
-/// なお、これによりフォーカス枠は文字より**前**に描かれることになる（以前は後）。枠は行の外周
-/// 1px、文字は `CELL_PADDING` 以上内側にあり実質重ならないため、見た目は変わらない。枠どうしの
-/// 重なり順（選択枠の上にフォーカス枠が勝つ, #731）はこの関数内で従来どおり保たれる。
+/// By this, the focus frame is drawn **before** the text (it used to be after). The frame is the
+/// outer 1px of the row and the text is at least `CELL_PADDING` inside, so they effectively do not
+/// overlap and the look does not change. The stacking order among the frames (the focus frame wins
+/// over the selection frame, #731) is kept within this function as before.
 fn draw_row_backplates(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1080,10 +1185,11 @@ fn draw_row_backplates(
     last: usize,
     area: &PaintArea,
 ) {
-    // 選択・hover の配色: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
-    // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
-    // グレー（選択はアクセントインジケーターで区別する）。フォーカスなし（非アクティブペイン）
-    // は淡色で選択を描き、アクティブと区別する（#731）。
+    // The colors of selection / hover: the list follows measurements of Explorer (light = a light
+    // accent color / dark = an achromatic color, plus an accent 1px frame only for the active
+    // selection), and the tree follows the subtle gray of WinUI NavigationView (the selection is
+    // distinguished by the accent indicator). Without focus (an inactive pane), the selection is
+    // drawn in a grayed-out color to distinguish it from the active one (#731).
     let is_tree = state.mode == ViewMode::Tree;
     let sel_bg = match (is_tree, has_focus) {
         (true, true) => state.palette.tree_sel_bg,
@@ -1096,9 +1202,10 @@ fn draw_row_backplates(
     } else {
         state.palette.hover_bg
     };
-    // 選択行に hover したときの 3 状態目（#675）。`sel_bg` と同じ 4 通りへ対称に対応させる。
-    // 非アクティブペインでも hover は効かせる（未選択行は #731 以来ペインのフォーカスに
-    // 関わらず hover するので、選択行だけ無反応だと hover の死角になる）。
+    // The 3rd state when a selected row is hovered (#675). It is mapped symmetrically to the same 4
+    // combinations as `sel_bg`. The hover is made to work in an inactive pane too (unselected rows
+    // have hovered regardless of the pane's focus since #731, so if only selected rows were
+    // unresponsive it would be a blind spot of the hover).
     let sel_hover_bg = match (is_tree, has_focus) {
         (true, true) => state.palette.tree_sel_hover_bg,
         (true, false) => state.palette.tree_sel_hover_bg_inactive,
@@ -1107,8 +1214,9 @@ fn draw_row_backplates(
     };
     let total_width = state.layouter.total_columns_width();
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
-    // ハイコントラストでは角丸を落とす（#905）。丸めは面と地の境界をぼかす装飾で、
-    // コントラストを担保したい配色では邪魔にしかならない。
+    // In high contrast the rounded corners are dropped (#905). Rounding is a decoration that blurs
+    // the boundary between the face and the ground, and in a color scheme that must guarantee
+    // contrast it is only a nuisance.
     let hc = state.palette.high_contrast;
     let backplate = BackplateColors {
         selected: sel_bg,
@@ -1118,21 +1226,23 @@ fn draw_row_backplates(
     };
     let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
-    // グループ見出し（#1292）がフォーカスを持っている間は行の枠を描かない。解決は安定キーから
-    // グループを引き直す線形走査なので、行ごとではなく 1 回だけ引く。
+    // While a group heading (#1292) has focus, the row frame is not drawn. Resolving it is a linear
+    // scan that looks the group up again from the stable key, so it is looked up once, not per row.
     let header_has_focus = group_focus::focused(state).is_some();
 
     unsafe {
-        // 角丸は GDI+ でアンチエイリアス描画する（#675）。GDI 側の RoundRect /
-        // CreateRoundRectRgn は AA が無く階段が目立つため使わない。GDI+ の初期化に失敗している
-        // 場合は `None` になり、直角の `FillRect` へフォールバックして描画自体は破綻させない。
-        // クリップ設定後の HDC から 1 枚だけ作り、全行で使い回す。
+        // The rounded corners are drawn anti-aliased with GDI+ (#675). The GDI-side RoundRect /
+        // CreateRoundRectRgn have no AA and show conspicuous steps, so they are not used. If the
+        // GDI+ initialization has failed, it is `None`, and it falls back to a right-angled
+        // `FillRect` so that the drawing itself does not break. Only one is created from the HDC
+        // after the clip is set, and it is reused for all rows.
         let canvas = AaCanvas::new(hdc);
-        // フォールバック（GDI）専用のブラシ。GDI+ が使えるときは参照されない。
+        // Brushes only for the fallback (GDI). They are not referenced when GDI+ is usable.
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
         let hover_brush = CreateSolidBrush(state.palette.hover_stroke);
-        // 交互行色（#1430）の帯。設定オフ・グリッド・ツリーでは `None`。
+        // The band of alternating row colors (#1430). `None` when the setting is off, in the grid
+        // and in the tree.
         let stripe_color = view_stripe_color(state.mode, state.alternating_fill);
 
         for index in first..last {
@@ -1146,21 +1256,26 @@ fn draw_row_backplates(
             let row_h = row_rect.height;
             let selected = state.selection.is_selected(index);
 
-            // 交互行色（#1430）の帯。選択・hover のバックプレートより**先に**、角丸も
-            // インセットも付けずに敷く。帯は「行の位置を追う地」であって状態表示ではないので、
-            // 状態のバックプレートは常にこの上へ載る（重なりの優先順位は
-            // `docs/dev/specs/ui/listview.md` §9）。
+            // The band of alternating row colors (#1430). It is laid **before** the selection /
+            // hover backplate, with neither rounded corners nor an inset. The band is "a ground
+            // that follows the position of the row" and not a state display, so the state backplate
+            // always sits on top of it (the priority of the overlap is in
+            // `docs/dev/specs/ui/listview.md` §9).
             //
-            // 幅はクライアント幅いっぱい。列の合計幅で止めると、列がクライアント幅に届かない
-            // ときに縞が画面の途中で切れて縦の継ぎ目が出る（グループ見出しを全幅で描くのと
-            // 同じ理由）。**幅は当たり判定・無効化と同じ `item_extent_rect` から採る**——式を
-            // 分けると、片方だけ変えたときに「判定は拾うのに塗らない／塗るのに拾わない」や
-            // 「塗る幅より狭い矩形しか無効化しない」がすり抜ける（#1933）。
+            // The width is the full client width. If it stopped at the total column width, then
+            // when the columns do not reach the client width the stripes would be cut off in the
+            // middle of the screen and a vertical seam would appear (the same reason the group
+            // heading is drawn at full width). **The width is taken from the same
+            // `item_extent_rect` as the hit test and the invalidation** — if the expressions were
+            // separated, then when only one is changed, "the judgment picks it up but it is not
+            // painted / it is painted but not picked up" or "only a rectangle narrower than the
+            // painted width is invalidated" would slip through (#1933).
             //
-            // 塗りは角丸 0 の `fill_backplate` へ通す。**この関数の中では GDI を直に呼ばない**
-            // ——`AaCanvas` が HDC を掴んでいる間に GDI 操作を混ぜてはならず（この関数の doc）、
-            // 生の `FillRect` を置くと GDI+ の発行と順序が入れ替わって帯が選択面の上に出たり
-            // 欠けたりし得る（環境依存で開発機には出ない）。
+            // The fill goes through `fill_backplate` with corner radius 0. **GDI is not called
+            // directly inside this function** — GDI operations must not be mixed in while the
+            // `AaCanvas` holds the HDC (this function's doc), and placing a raw `FillRect` would
+            // swap the order with the GDI+ issue, so the band could appear over the selection face
+            // or be chipped (environment-dependent; it does not show on the development machine).
             let stripe = stripe_color.filter(|_| row_is_striped(index));
             if let Some(color) = stripe {
                 let band = item_extent_rect(stripe, row_rect, state.client_width);
@@ -1173,9 +1288,10 @@ fn draw_row_backplates(
                 fill_backplate(hdc, canvas.as_ref(), band, 0, color);
             }
 
-            // 選択・hover のバックプレート（#675）。行の左右へインセットを取り、角丸で
-            // 「行の内側に浮かぶ」形にする。上下はインセットせず行高いっぱい（行高が 20px と
-            // 低く、上下も詰めると帯が痩せて読めなくなるため）。
+            // The selection / hover backplate (#675). An inset is taken at the left and right of
+            // the row, and rounded corners make it "float inside the row". The top and bottom are
+            // not inset and use the full row height (the row height is as low as 20px, and
+            // shrinking the top and bottom as well would make the band thin and hard to read).
             let alpha = hover_alpha(state, index);
             let bg = RECT {
                 left: inset,
@@ -1183,9 +1299,11 @@ fn draw_row_backplates(
                 right: total_width - inset,
                 bottom: row_y + row_h,
             };
-            // hover / selected / selected+hover の 3 状態（#675）を、hover の濃さ `alpha` で
-            // 連続的に繋ぐ（#682）。選択が hover に優先し、選択中の hover はさらに一段濃い面。
-            // 補間の始点は**この行の地**——帯を敷いた行では帯の色になる。
+            // The 3 states hover / selected / selected + hover (#675) are connected continuously by
+            // the hover strength `alpha` (#682). Selection takes priority over the hover, and the
+            // hover on a selection is a face one step darker. The starting point of the
+            // interpolation is **this row's ground** — for a row laid with a band, the color of the
+            // band.
             let ground = stripe.unwrap_or(state.palette.bg);
             if let Some(color) = backplate.fill(selected, alpha, ground) {
                 fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
@@ -1201,8 +1319,9 @@ fn draw_row_backplates(
                 );
             }
             if selected {
-                // リストの選択は Explorer 準拠でアクティブ時のみアクセント 1px 枠を重ね、
-                // ツリー（ナビゲーション相当）は枠なしで左端へアクセントのインジケーターを描く。
+                // For the list, following Explorer, the selection overlays an accent 1px frame only
+                // when active; the tree (the navigation equivalent) has no frame and draws an
+                // accent indicator at the left edge.
                 if is_tree {
                     draw_selection_indicator(
                         hdc,
@@ -1224,12 +1343,13 @@ fn draw_row_backplates(
                 }
             }
 
-            // キーボードフォーカス行（カレント行）の 1px 実線枠（ライト黒 / ダーク #C3C3C3）。
-            // 選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ（Explorer と
-            // 同じ合成, #731）。バックプレートと同じ角丸・インセットに揃える（#675）。
-            // ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
-            // グループ見出しがフォーカスを持っている間は描かない（#1292）——枠を 2 本描くと
-            // 「どちらが今のフォーカスか」が画面から読めなくなる。
+            // The 1px solid frame of the keyboard-focus row (the current row) (light black / dark
+            // #C3C3C3). It is drawn later onto the same rectangle as the selection frame, so the
+            // focus frame wins when they overlap (the same compositing as Explorer, #731). It is
+            // aligned with the same rounded corners and inset as the backplate (#675). As with the
+            // native LV, it is drawn only when the view has focus. While a group heading has focus
+            // it is not drawn (#1292) — drawing 2 frames would make "which one has the focus now"
+            // unreadable from the screen.
             if has_focus && state.selection.current() == Some(index) && !header_has_focus {
                 frame_backplate(
                     hdc,
@@ -1245,15 +1365,18 @@ fn draw_row_backplates(
         let _ = DeleteObject(sel_stroke_brush.into());
         let _ = DeleteObject(focus_brush.into());
         let _ = DeleteObject(hover_brush.into());
-        // ここで `canvas` が drop され、HDC から GDI+ の Graphics が外れる。以降 GDI で描いてよい。
+        // Here `canvas` is dropped, and the GDI+ Graphics is detached from the HDC. From here on,
+        // drawing with GDI is allowed.
     }
 }
 
-/// グループ見出し行（#880）を描く。可視な見出しだけを描き、行の描画とは独立に走る。
+/// Draws the group heading rows (#880). Only the visible headings are drawn, and it runs
+/// independently of the drawing of the rows.
 ///
-/// 見た目は Explorer に倣い、行の面は塗らずに「シェブロン＋ラベル＋件数」と、行の下辺へ
-/// 引く 1px の区切り線だけで見出しを示す。件数は畳んでいるときも実件数を出す
-/// （畳んだ結果 0 件に見えると、そのグループが空だと誤解される）。
+/// The look follows Explorer: the face of the row is not painted, and a heading is shown only by
+/// "chevron + label + count" and a 1px separator line drawn at the bottom edge of the row. The
+/// count shows the real count even while the group is folded (if it looked like 0 as a result of
+/// folding, the group would be misread as empty).
 fn draw_group_headers(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1268,11 +1391,12 @@ fn draw_group_headers(
     if first >= last {
         return;
     }
-    // 見出しへキーボードフォーカスがある間だけ枠を描く（#1292）。行のフォーカス枠と同じく、
-    // ビュー自身がフォーカスを持たないときは描かない。
+    // The frame is drawn only while the heading has keyboard focus (#1292). As with the focus frame
+    // of a row, it is not drawn when the view itself does not have focus.
     let focused_group = has_focus.then(|| group_focus::focused(state)).flatten();
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
-    // シェブロンは行高いっぱいの正方形に収める（ツリーの展開トグルと同じ描き方）。
+    // The chevron fits in a square of the full row height (drawn the same way as the expand toggle
+    // of the tree).
     let glyph_w = scale(CHECKBOX_SIZE) + 2 * CELL_PADDING;
     unsafe {
         let line_brush = CreateSolidBrush(state.palette.grid);
@@ -1281,9 +1405,10 @@ fn draw_group_headers(
             let (Some(rect), Some(span)) = (state.layouter.header_rect(g), spans.get(g)) else {
                 continue;
             };
-            // 見出しは列の合計幅ではなく**クライアント幅いっぱい**に描く（区切り線・フォーカス
-            // 枠）ので、更新領域に掛かるかもその幅で測る（#1660）。項目と違い枠の外へはみ出す
-            // ものは無いので余裕は 0。
+            // A heading is drawn at **the full client width**, not the total column width (the
+            // separator line and the focus frame), so whether it touches the update region is also
+            // measured at that width (#1660). Unlike an item, nothing sticks out of its frame, so
+            // the margin is 0.
             if !area.touches(
                 Rect {
                     x: 0,
@@ -1307,8 +1432,9 @@ fn draw_group_headers(
             let mut text = RECT {
                 left: glyph.right,
                 top: rect.y,
-                // 見出しは行と違って全幅に伸ばす（列の合計幅で切らない）。当たり判定
-                // （`hit_test_group_header`）が x を見ないのと歩調を合わせる。
+                // Unlike a row, a heading is stretched to the full width (not cut at the total
+                // column width). This keeps pace with the hit test (`hit_test_group_header`) not
+                // looking at x.
                 right: state.client_width - CELL_PADDING,
                 bottom: rect.y + rect.height,
             };
@@ -1320,7 +1446,8 @@ fn draw_group_headers(
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
 
-            // 行の下辺へ 1px の区切り線。グループの切れ目を面の塗りなしで示す。
+            // A 1px separator line at the bottom edge of the row. It shows the break between groups
+            // without painting a face.
             let line = RECT {
                 left: rect.x,
                 top: rect.y + rect.height - 1,
@@ -1329,8 +1456,9 @@ fn draw_group_headers(
             };
             let _ = FillRect(hdc, &line, line_brush);
 
-            // キーボードフォーカス枠（#1292）。見出しは面を塗らないので、行のような角丸
-            // バックプレートではなく 1px の実線矩形にする。区切り線より後に描いて重なりで勝たせる。
+            // The keyboard focus frame (#1292). A heading does not paint a face, so it is a 1px
+            // solid rectangle rather than a rounded backplate like a row's. It is drawn after the
+            // separator line so that it wins the overlap.
             if focused_group == Some(g) {
                 let frame = RECT {
                     left: rect.x,
@@ -1346,18 +1474,22 @@ fn draw_group_headers(
     }
 }
 
-/// 名前列以外のセルに使う文字色の上書き（`0x00BB_GGRR`）。`None` は行の既定色。
+/// The override of the text color used for cells other than the Name column (`0x00BB_GGRR`).
+/// `None` is the default color of the row.
 ///
-/// 上書きがあるのは更新日時列の経過時間色（#1416）と作成日時列の経過時間色（#1438）だけ。
-/// **どの列がどのロールを使うかを決める唯一の場所**にしてあるのは、描画側の `match` を増やすと
-/// 「隣の列へ滲む」といった漏れが、CI を緑のまま通り抜けるため。
+/// Overrides exist only for the elapsed-time color of the Date Modified column (#1416) and the
+/// elapsed-time color of the Date Created column (#1438). It is made **the only place that decides
+/// which column uses which role** because adding `match` arms on the drawing side would let leaks
+/// such as "bleeding into the neighboring column" slip through CI while it stays green.
 ///
-/// 2 つの日時列は**帯の色表を共用するがロールは別**（`modified_color` / `created_color`）。
-/// 同じ行で更新と作成の帯が違うのは普通なので、片方のロールを両列へ配ると、設定で片方だけを
-/// 有効にしたときにもう片方の列まで色が付く。
+/// The 2 date columns **share the color table of the bands but have separate roles**
+/// (`modified_color` / `created_color`). It is normal for the modified and created bands to differ
+/// in the same row, so handing one role to both columns would color even the other column when
+/// only one is enabled in the settings.
 ///
-/// 名前列は `ItemRoles::text_color`（#865 / #1372 / #1438）を使う別経路で、ここは通らない
-/// （名前列だけチェックボックス・アイコン・インラインリネームと絡むため描画そのものが別）。
+/// The Name column is a separate route that uses `ItemRoles::text_color` (#865 / #1372 / #1438)
+/// and does not pass here (only the Name column is entangled with the checkbox, the icon and the
+/// inline rename, so the drawing itself is separate).
 pub(super) fn cell_text_color(
     column: crate::presentation::itemviews::columns::ColumnId,
     roles: &crate::application::item_model::ItemRoles,
@@ -1382,24 +1514,29 @@ fn draw_rows(
     };
     let (first, last) = state.layouter.visible_range();
 
-    // パス 1: GDI+ で背景・枠を（更新矩形に掛かる行だけ）描き切る（GDI と混ぜられないため）。
+    // Pass 1: finish drawing the backgrounds and frames with GDI+ (only the rows that touch the
+    // update rectangle) (because they cannot be mixed with GDI).
     draw_row_backplates(hdc, state, has_focus, first, last, area);
 
-    // グループ見出し（#880）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
+    // The group headings (#880) are drawn with GDI only, so they come after the GDI+ backplate
+    // drawing (pass 1).
     draw_group_headers(hdc, state, has_focus, area);
 
-    // パス 2: 以降は GDI のみ。チェックボックス／展開トグル・アイコン・文字を描く。
+    // Pass 2: from here on, GDI only. Draws the checkboxes / expand toggles, icons and text.
     unsafe {
-        // 描画サイズは **ウィンドウ DPI 基準**（100% = 16px）に固定する。システムイメージリストの
-        // アイコンはシステム DPI 依存（例: 150% で 24px）でウィンドウ DPI と不一致になり得るため、
-        // `ImageList_GetIcon` で実 HICON を取り出し `DrawIconEx` でこの枠サイズへスケール描画して
-        // 行高に収め、ラベルとの被りも防ぐ。`ImageList_DrawEx` の dx/dy はソース左上の切り出し幅と
-        // して効きスケールにならない（DPI 不一致時にアイコンが欠ける）ため使わない。
+        // The drawing size is fixed to **the window DPI basis** (100% = 16px). The icons of the
+        // system image list depend on the system DPI (e.g. 24px at 150%) and can mismatch the
+        // window DPI, so a real HICON is extracted with `ImageList_GetIcon` and drawn scaled to
+        // this frame size with `DrawIconEx`, which fits it in the row height and also prevents
+        // overlap with the label. The dx/dy of `ImageList_DrawEx` take effect as the cut-out width
+        // from the top left of the source and do not scale (the icon would be chipped when the DPI
+        // mismatches), so it is not used.
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         let (icon_w, icon_h) = (icon_size, icon_size);
 
         for index in first..last {
-            // 更新矩形に掛からない行は `data()` を引く前に飛ばす（#1660）。
+            // A row that does not touch the update rectangle is skipped before `data()` is pulled
+            // (#1660).
             if !item_touches(state, index, area) {
                 continue;
             }
@@ -1412,12 +1549,13 @@ fn draw_rows(
             let row_y = row_rect.y;
             let row_h = row_rect.height;
 
-            // 行テキスト色。切り取り中・隠しファイル（#872 / #865）は背景へ 50% 寄せて
-            // グレーアウトする（アイコンの半透明ゴーストと歩調を合わせる）。
+            // The row text color. Items being cut and hidden files (#872 / #865) are grayed out by
+            // moving them 50% toward the background (in step with the translucent ghost of the
+            // icon).
             //
-            // 選択行は `sel_text` を既定にする。ライト/ダークでは `text` と同値なので見た目は
-            // 変わらず、ハイコントラストでのみ選択面（`COLOR_HIGHLIGHT`）の上で読める色へ
-            // 分かれる（#905）。
+            // A selected row defaults to `sel_text`. In light/dark it has the same value as `text`,
+            // so the look does not change, and only in high contrast does it split into a color
+            // readable on the selection face (`COLOR_HIGHLIGHT`) (#905).
             let default_text = if state.selection.is_selected(index) {
                 state.palette.sel_text
             } else {
@@ -1430,12 +1568,13 @@ fn draw_rows(
                     color
                 }
             };
-            // デコレータ（#887）の `text_color`（拡張子別色分け #865・偽装名の警告 #1372・
-            // 属性の色分け #1438）は**名前列だけ**に効かせる。
-            // 行全体へ広げると、サイズ・種類・日時まで色が付いて一覧が読みにくくなる。
-            // 日時の 2 列は別ロール（`modified_color` #1416 / `created_color` #1438）を持ち、
-            // [`cell_text_color`] が引く。
-            // 薄表示（`dimmed`）は逆に行の状態そのものなので、全列とグリフに一律で効く。
+            // The `text_color` of the decorator (#887) (color coding by extension #865, the warning
+            // for disguised names #1372, and color coding by attribute #1438) is applied to **the
+            // Name column only**. Spreading it over the whole row would color even the size, type
+            // and date, making the list hard to read. The 2 date columns have separate roles
+            // (`modified_color` #1416 / `created_color` #1438), which [`cell_text_color`] looks up.
+            // The dimmed display (`dimmed`), on the contrary, is the state of the row itself, so it
+            // applies uniformly to all columns and the glyph.
             let name_text = dim(roles.text_color.map(COLORREF).unwrap_or(default_text));
             let cell_text = dim(default_text);
             SetTextColor(hdc, cell_text);
@@ -1443,14 +1582,16 @@ fn draw_rows(
             let mut x = 0;
             for spec in &state.metrics.columns {
                 if spec.column == columns::NAME {
-                    // 名前列の先頭: List はチェックボックス、Tree は展開トグル。矩形の算出は
-                    // インラインリネーム（#899）と共有する（同じ位置に EDIT を重ねるため）。
+                    // The head of the Name column: a checkbox for List, an expand toggle for Tree.
+                    // The computation of the rectangle is shared with the inline rename (#899)
+                    // (because the EDIT is overlaid at the same position).
                     let geom = name_cell_geometry(state, x, row_y, row_h, spec.width, roles.level);
                     let glyph = geom.glyph;
-                    // チェックのレ点も展開トグルも行の面の上に載るため、行テキストと同じ色で描く
-                    // （ハイコントラストの選択行では地が変わる, #905）。拡張子別色（#865）は
-                    // 名前そのものに掛ける色なので**使わない**——赤いチェックボックスは操作部品の
-                    // 状態を誤って伝える。
+                    // Both the check mark and the expand toggle sit on the face of the row, so they
+                    // are drawn in the same color as the row text (the ground changes on a selected
+                    // row in high contrast, #905). The color by extension (#865) is a color applied
+                    // to the name itself, so it is **not used** — a red checkbox would wrongly
+                    // convey the state of the control.
                     if state.mode == ViewMode::Tree {
                         if roles.expandable {
                             draw_expander(hdc, glyph, roles.expanded, cell_text);
@@ -1459,15 +1600,18 @@ fn draw_rows(
                         draw_checkbox(hdc, glyph, state.selection.is_checked(index), cell_text);
                     }
                     let (icon_x, icon_y) = (geom.icon_x, geom.icon_y);
-                    // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
-                    // スケール描画する。GDI の補間が効き、ソースサイズに関わらず欠けずに収まる。
-                    // 解決済み override は安定 ID（source index）キー。差分で表示 index が
-                    // ずれても正しいアイテムのアイコンを引く (#548)。ツリーは stable_id 既定が
-                    // index 恒等で icon_overrides は空のため placeholder（data() 畳み込み済み）を使う。
+                    // Extract a real HICON and draw it scaled to icon_w×icon_h (window DPI basis)
+                    // with DrawIconEx. GDI's interpolation takes effect, and it fits without being
+                    // chipped regardless of the source size. The resolved override is keyed by the
+                    // stable ID (source index). Even if the display index shifts through a
+                    // differential update, the icon of the right item is looked up (#548). The
+                    // tree's stable_id default is the identity of the index and icon_overrides is
+                    // empty, so it uses the placeholder (already folded into data()).
                     let icon_key = model.stable_id(index).unwrap_or(index);
                     let icon_ref = effective_icon(&state.icon_overrides, icon_key, roles.icon);
-                    // CUSTOM_ICON_BASE 以上はカスタム（SVG）専用リスト、それ以外は
-                    // システムイメージリストから引く（複製スナップショットは使わない）。
+                    // CUSTOM_ICON_BASE and above is looked up in the list dedicated to custom (SVG)
+                    // icons, anything else in the system image list (a copied snapshot is not
+                    // used).
                     let icon = if icon_ref.index >= CUSTOM_ICON_BASE {
                         match state.custom_image_list {
                             Some(list) => ImageList_GetIcon(
@@ -1481,9 +1625,10 @@ fn draw_rows(
                         ImageList_GetIcon(state.image_list, icon_ref.index, ILD_TRANSPARENT)
                     };
                     if !icon.is_invalid() {
-                        // 切り取り中（#872）はアイコンを半透明ゴーストで描く（描画前の背景を控え、
-                        // 描画後に 50% で戻す）。シェルのオーバーレイ（#898）もアイコンの一部
-                        // なので、同じゴースト区間の中で重ねる。
+                        // While being cut (#872), the icon is drawn as a translucent ghost (the
+                        // background before drawing is noted and put back at 50% after drawing).
+                        // The shell's overlay (#898) is part of the icon too, so it is overlaid
+                        // within the same ghost section.
                         let ghost = if roles.dimmed {
                             dim_begin(hdc, icon_x, icon_y, icon_w, icon_h)
                         } else {
@@ -1492,7 +1637,8 @@ fn draw_rows(
                         let _ = DrawIconEx(
                             hdc, icon_x, icon_y, icon, icon_w, icon_h, 0, None, DI_NORMAL,
                         );
-                        // シェルのオーバーレイはベースアイコンと同じ枠へ重ねる（#898）。
+                        // The shell's overlay is overlaid on the same frame as the base icon
+                        // (#898).
                         draw_shell_overlay(
                             hdc,
                             state.image_list,
@@ -1507,7 +1653,8 @@ fn draw_rows(
                         }
                         let _ = DestroyIcon(icon);
                     }
-                    // 行オーバーレイ/バッジ（#887）をアイコン枠の隅へ描く。既定は空＝現行描画。
+                    // Draw the row overlays / badges (#887) at the corners of the icon frame. The
+                    // default is empty = the current drawing.
                     draw_overlays(
                         hdc,
                         &roles.overlays,
@@ -1517,10 +1664,12 @@ fn draw_rows(
                         icon_h,
                         state.dpi,
                     );
-                    // インライン編集中の行（#899）は EDIT が名前を表示しているため描かない。
+                    // A row being edited in place (#899) is not drawn, because the EDIT displays
+                    // the name.
                     if !inline_edit::is_editing_index(state, index) {
-                        // 名前だけ拡張子別色（#865）で描き、他の列のために既定色へ戻す。
-                        // 戻し忘れると以降の列も色付きになり「名前列だけ」が崩れる。
+                        // Only the name is drawn in the color by extension (#865), and the color is
+                        // put back to the default for the other columns. If the reset is forgotten,
+                        // the following columns are colored too and "the Name column only" breaks.
                         SetTextColor(hdc, name_text);
                         draw_name_text(
                             hdc,
@@ -1541,16 +1690,19 @@ fn draw_rows(
                         right: x + spec.width - CELL_PADDING,
                         bottom: row_y + row_h,
                     };
-                    // 永続キャッシュ（#1415）から復元しただけで、まだその場で測り直していない
-                    // セルは背景へ寄せて薄く描く（`dimmed` 行の薄表示と重ねてよい）。
+                    // A cell that was merely restored from the persistent cache (#1415) and has not
+                    // yet been re-measured on the spot is drawn faintly, moved toward the
+                    // background (it may be combined with the dimmed display of a `dimmed` row).
                     let stale = super::is_cell_override_stale(
                         &state.cell_overrides,
                         model.stable_id(index),
                         spec.column,
                     );
-                    // 日時の 2 列は経過時間の色（#1416 / #1438）で描く。どの列がどの色を使うかは
-                    // [`cell_text_color`] が 1 か所で決め、ここは毎セル入れ直すだけにする
-                    // （色付きの列が増えても「戻し忘れて隣の列へ滲む」形の欠陥が作れない）。
+                    // The 2 date columns are drawn in the elapsed-time color (#1416 / #1438). Which
+                    // column uses which color is decided in one place by [`cell_text_color`], and
+                    // here the color is merely set again for every cell (even if more colored
+                    // columns are added, a defect of the form "forgot to reset and bled into the
+                    // neighboring column" cannot be made).
                     SetTextColor(
                         hdc,
                         stale_cell_color(
@@ -1562,8 +1714,10 @@ fn draw_rows(
                             stale,
                         ),
                     );
-                    // 値を非同期解決で埋める列（「状態」列, #1105）は解決済みサイドテーブルから、
-                    // それ以外は行データから引く。キーはアイコンと同じ安定 ID（source index）。
+                    // A column whose value is filled by asynchronous resolution (the "Status"
+                    // column,
+                    // #1105) is looked up from the resolved side table, anything else from the row
+                    // data. The key is the same stable ID (source index) as the icon.
                     draw_text(
                         hdc,
                         &effective_cell_text(
@@ -1583,10 +1737,11 @@ fn draw_rows(
 }
 
 // ============================================================
-// グリッド（大アイコン/サムネイル）描画（#535）
+// Grid (large icon / thumbnail) drawing (#535)
 // ============================================================
 
-/// グリッドモードの描画本体。可視セルの選択背景・サムネイル/大アイコン・ファイル名ラベルを描く。
+/// The body of the grid-mode drawing. Draws the selection background, the thumbnail / large icon
+/// and the file name label of the visible cells.
 fn draw_grid(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1598,17 +1753,20 @@ fn draw_grid(
     };
     let (first, last) = state.layouter.visible_range();
 
-    // パス 1: GDI+ で選択/hover/フォーカスのバックプレートを描き切る（GDI と混ぜられない）。
+    // Pass 1: finish drawing the selection / hover / focus backplates with GDI+ (they cannot be
+    // mixed with GDI).
     draw_grid_backplates(hdc, state, has_focus, first, last, area);
 
-    // グループ見出し（#1291）は GDI のみで描くので、GDI+ のバックプレート描画（パス 1）より後。
-    // 詳細表示と同じ関数を通す＝見出しの見た目は表示モードによらず同じになる。
+    // The group headings (#1291) are drawn with GDI only, so they come after the GDI+ backplate
+    // drawing (pass 1). They go through the same function as the Details display = the look of a
+    // heading is the same regardless of the display mode.
     draw_group_headers(hdc, state, has_focus, area);
 
-    // パス 2: 以降は GDI。サムネイル/大アイコンとラベル。
+    // Pass 2: from here on, GDI. The thumbnails / large icons and the labels.
     for index in first..last {
-        // 更新矩形に掛からないセルは `data()` を引く前に飛ばす（#1660）。ラベルの実描画が
-        // 1 セル 68〜204µs（#1651 実測）なので、ここを通す/通さないが 1 コマの大半を決める。
+        // A cell that does not touch the update rectangle is skipped before `data()` is pulled
+        // (#1660). The real drawing of a label costs 68 to 204µs per cell (measured in #1651), so
+        // whether a cell is let through here decides most of a frame.
         if !item_touches(state, index, area) {
             continue;
         }
@@ -1622,8 +1780,8 @@ fn draw_grid(
     }
 }
 
-/// グリッドセルの選択/hover/フォーカスのバックプレート（角丸）を全可視セル分描く。
-/// リスト（コンテンツペイン）と同じ配色を使う。
+/// Draws the selection / hover / focus backplates (rounded corners) of the grid cells for all
+/// visible cells. It uses the same colors as the list (the content pane).
 fn draw_grid_backplates(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1643,7 +1801,8 @@ fn draw_grid_backplates(
         state.palette.sel_hover_bg_inactive
     };
     let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
-    // 行と同じ扱い: ハイコントラストは角丸なし・未選択 hover は枠のみ（#905）。
+    // Treated the same as rows: high contrast has no rounded corners, and the hover of an
+    // unselected cell is a frame only (#905).
     let hc = state.palette.high_contrast;
     let backplate = BackplateColors {
         selected: sel_bg,
@@ -1653,8 +1812,9 @@ fn draw_grid_backplates(
     };
     let radius = if hc { 0 } else { scale(BACKPLATE_RADIUS) };
     let inset = scale(BACKPLATE_INSET);
-    // 見出し（#1291）がフォーカスを持っている間はセルの枠を描かない。枠を 2 本描くと
-    // 「どちらが今のフォーカスか」が画面から読めなくなる（詳細表示の行と同じ扱い）。
+    // While a heading (#1291) has focus, the frame of a cell is not drawn. Drawing 2 frames would
+    // make "which one has the focus now" unreadable from the screen (treated the same as the rows
+    // of the Details display).
     let header_has_focus = group_focus::focused(state).is_some();
 
     unsafe {
@@ -1672,7 +1832,8 @@ fn draw_grid_backplates(
             };
             let selected = state.selection.is_selected(index);
             let alpha = hover_alpha(state, index);
-            // セル全体から左右上下へインセットした角丸矩形を選択面にする。
+            // The selection face is the rounded rectangle inset on all four sides from the whole
+            // cell.
             let bg = RECT {
                 left: cell.x + inset,
                 top: cell.y + inset,
@@ -1692,7 +1853,8 @@ fn draw_grid_backplates(
                     hover_brush,
                 );
             }
-            // アクティブ選択はアクセント 1px 枠（Explorer 準拠, #731 と同じ合成）。
+            // The active selection gets an accent 1px frame (following Explorer, the same
+            // compositing as #731).
             if selected && has_focus {
                 frame_backplate(
                     hdc,
@@ -1703,7 +1865,7 @@ fn draw_grid_backplates(
                     sel_stroke_brush,
                 );
             }
-            // キーボードフォーカスセルの実線枠。
+            // The solid frame of the keyboard-focus cell.
             if has_focus && state.selection.current() == Some(index) && !header_has_focus {
                 frame_backplate(
                     hdc,
@@ -1722,7 +1884,7 @@ fn draw_grid_backplates(
     }
 }
 
-/// 1 セル分のサムネイル/大アイコンとファイル名ラベルを描く。
+/// Draws the thumbnail / large icon and the file name label of one cell.
 fn draw_grid_cell(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1731,40 +1893,45 @@ fn draw_grid_cell(
     cell: Rect,
 ) {
     let scale = |v: i32| v * state.dpi as i32 / 96;
-    // 枠の一辺はアイコンサイズ段（#883）で変わる。セル幾何（`grid_metrics`）と同じ段を見る。
+    // The side of the frame changes with the icon size tier (#883). It looks at the same tier as
+    // the cell geometry (`grid_metrics`).
     let thumb = scale(state.icon_size.thumb_px());
     let top_pad = scale(GRID_CELL_TOP_PADDING);
 
-    // サムネイル/アイコン枠（セル内で水平中央・上寄せ）。
+    // The thumbnail / icon frame (horizontally centered in the cell, aligned to the top).
     let box_x = cell.x + (cell.width - thumb) / 2;
     let box_y = cell.y + top_pad;
 
-    // 安定 ID キーでビュー側 LRU からサムネイル HBITMAP を引く（描画は LRU 順を変えない peek）。
+    // Look up the thumbnail HBITMAP from the view-side LRU by the stable ID key (drawing is a peek
+    // that does not change the LRU order).
     let stable_id = state.model.as_deref().and_then(|m| m.stable_id(index));
     let thumb_raw = stable_id.and_then(|sid| state.thumbnails.peek_raw(sid));
-    // 解決済み override（安定 ID キー）を優先し、無ければモデルの仮アイコン。サムネイルが
-    // 出ている間もシェルのオーバーレイ（#898）はここから引く。
+    // The resolved override (stable ID key) takes priority, and otherwise the model's provisional
+    // icon. Even while a thumbnail is shown, the shell's overlay (#898) is looked up from here.
     let icon_ref = match stable_id {
         Some(k) => effective_icon(&state.icon_overrides, k, roles.icon),
         None => roles.icon,
     };
 
-    // 切り取り中（#872）はサムネイル/アイコンを半透明ゴーストで描く（描画前の背景を控え、
-    // 描画後に 50% で戻す）。サムネイル・大アイコンのどちらでも同じ経路でゴースト化する。
+    // While being cut (#872), the thumbnail / icon is drawn as a translucent ghost (the background
+    // before drawing is noted and put back at 50% after drawing). Both thumbnails and large icons
+    // are ghosted through the same route.
     let ghost = if roles.dimmed {
         dim_begin(hdc, box_x, box_y, thumb, thumb)
     } else {
         None
     };
-    // 実際に絵が乗った矩形を受け取る。サムネイルはアスペクト比維持、大アイコンは枠の 2/3 と、
-    // どちらも枠より小さくなり得るため、オーバーレイの位置は**枠でなく実描画矩形**を基準にする。
+    // Receive the rectangle the picture actually occupies. A thumbnail keeps its aspect ratio and a
+    // large icon takes 2/3 of the frame, so either can be smaller than the frame; the position of
+    // the overlay is based on **the real drawn rectangle, not the frame**.
     let drawn = if let Some(raw) = thumb_raw {
         blit_thumbnail(hdc, raw, box_x, box_y, thumb, thumb)
     } else {
-        // 未解決: 大アイコン（システム/カスタムイメージリスト）を枠へスケール描画する。
+        // Unresolved: draw the large icon (system / custom image list) scaled to the frame.
         draw_grid_placeholder_icon(hdc, state, icon_ref, box_x, box_y, thumb)
     };
-    // シェルのオーバーレイ（#898）を実描画矩形の左下へ重ねる（矩形の算出は純関数へ分離）。
+    // Overlay the shell's overlay (#898) at the bottom left of the real drawn rectangle (the
+    // computation of the rectangle is separated into a pure function).
     if let Some(r) = drawn {
         let ov = grid_overlay_rect(r, scale(ICON_SIZE));
         draw_shell_overlay(
@@ -1781,19 +1948,20 @@ fn draw_grid_cell(
         dim_end(hdc, g);
     }
 
-    // 行オーバーレイ/バッジ（#887）をサムネイル/アイコン枠の隅へ描く。既定は空＝現行描画。
+    // Draw the row overlays / badges (#887) at the corners of the thumbnail / icon frame. The
+    // default is empty = the current drawing.
     draw_overlays(hdc, &roles.overlays, box_x, box_y, thumb, thumb, state.dpi);
 
-    // ファイル名ラベル（セル下部・中央寄せ・単一行・末尾省略）。インライン編集中（#899）は
-    // EDIT が名前を表示しているため描かない。
+    // The file name label (at the bottom of the cell, centered, a single line, ellipsis at the
+    // end). While being edited in place (#899) it is not drawn, because the EDIT displays the name.
     let label_rect = grid_label_rect(state, cell);
     if inline_edit::is_editing_index(state, index) {
         return;
     }
     unsafe {
-        // ラベル色: デコレータ（#887）の `text_color` があればそれを、無ければ既定パレット。
-        // 選択セルは行と同じく `sel_text` を既定にする（#905）。
-        // 切り取り中（#872）は背景へ 50% 寄せてグレーアウトする。
+        // Label color: the decorator's (#887) `text_color` if there is one, otherwise the default
+        // palette. A selected cell defaults to `sel_text`, as rows do (#905). While being cut
+        // (#872) it is grayed out by moving it 50% toward the background.
         let default_text = if state.selection.is_selected(index) {
             state.palette.sel_text
         } else {
@@ -1806,8 +1974,9 @@ fn draw_grid_cell(
             base_text
         };
         SetTextColor(hdc, label_color);
-        // 名前列と同じ規則で拡張子を残す（#1554）。矩形はインラインリネーム（#899）の `EDIT` と
-        // 共有しているので動かさず、詰めるのは文字列だけ。
+        // Keep the extension by the same rule as the Name column (#1554). The rectangle is shared
+        // with the `EDIT` of the inline rename (#899), so it is not moved; only the string is
+        // fitted.
         let label = display_name(roles);
         let fitted = fit_name_cached(
             state,
@@ -1817,7 +1986,8 @@ fn draw_grid_cell(
             roles.is_dir,
         );
         let text = fitted.as_deref().unwrap_or(&label);
-        // ラベルは `DT_CENTER` で描くので、一致範囲の x も中央寄せで求める。
+        // The label is drawn with `DT_CENTER`, so the x of the match range is also found center
+        // aligned.
         let highlight = search_highlight_x_range(
             hdc,
             state,
@@ -1827,10 +1997,12 @@ fn draw_grid_cell(
             TextAlign::Center,
             state.selection.is_checked(index),
         );
-        // 帯の縦範囲はラベル矩形そのもの（#2329）。矩形の高さが描画に選ぶフォント（`state.font`）の
-        // 1 行と等しく、単一行のラベルは揃え方によらず矩形いっぱいの行ボックスになるので、
-        // 名前セルの `highlight_band_y` を通す必要がない（通しても同じ値になる）
-        // （`tests::a_grid_label_rect_is_one_line_box_of_the_drawn_font`）。
+        // The vertical range of the band is the label rectangle itself (#2329). The height of the
+        // rectangle equals one line of the font chosen for drawing (`state.font`), and a
+        // single-line label becomes a line box filling the rectangle regardless of the alignment,
+        // so there is no need to go through the Name cell's `highlight_band_y` (going through it
+        // would give the same value)
+        // (`tests::a_grid_label_rect_is_one_line_box_of_the_drawn_font`).
         if let Some((x0, x1)) = highlight
             && !state.palette.high_contrast
         {
@@ -1853,12 +2025,13 @@ fn draw_grid_cell(
     }
 }
 
-/// サムネイル未解決時のプレースホルダとして、大アイコンを枠へスケール描画する（#535）。
-/// 引くアイコン（解決済み override かモデルの仮アイコンか）の決定は呼び出し側が行う
-/// ＝シェルのオーバーレイ（#898）を重ねる側と同じ [`IconRef`] を使う。
+/// Draws the large icon scaled to the frame as a placeholder when the thumbnail is unresolved
+/// (#535). The caller decides which icon to look up (the resolved override or the model's
+/// provisional icon) = it uses the same [`IconRef`] as the side that overlays the shell's overlay
+/// (#898).
 ///
-/// 戻り値は**実際に描いた矩形**（枠より小さい）。呼び出し側がシェルのオーバーレイをその
-/// 左下へ重ねるために使う。描けなかった場合は `None`。
+/// The return value is **the rectangle actually drawn** (smaller than the frame). The caller uses
+/// it to overlay the shell's overlay at its bottom left. `None` if nothing could be drawn.
 fn draw_grid_placeholder_icon(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -1881,8 +2054,9 @@ fn draw_grid_placeholder_icon(
         if icon.is_invalid() {
             return None;
         }
-        // 小アイコン（16px 相当）を大枠へ拡大すると粗いが、実サムネイル解決までの一時表示。
-        // 枠より小さめ（枠の 2/3）に中央配置して「アイコンらしさ」を残す。
+        // Enlarging a small icon (equivalent to 16px) to a large frame looks coarse, but it is a
+        // temporary display until the real thumbnail is resolved. It is centered slightly smaller
+        // than the frame (2/3 of the frame) to keep its "icon-likeness".
         let draw = (thumb * 2 / 3).max(1);
         let dx = box_x + (thumb - draw) / 2;
         let dy = box_y + (thumb - draw) / 2;
@@ -1897,11 +2071,13 @@ fn draw_grid_placeholder_icon(
     }
 }
 
-/// サムネイル `HBITMAP`（生ハンドル値）を枠 `(bx, by, bw, bh)` へアスペクト比維持で中央描画する。
-/// 合成（32bpp は `AlphaBlend`、それ以外は `StretchBlt`）は [`paint::blit_bitmap`] に任せる。
+/// Draws the thumbnail `HBITMAP` (a raw handle value) centered in the frame `(bx, by, bw, bh)`,
+/// keeping the aspect ratio. The compositing (`AlphaBlend` for 32bpp, `StretchBlt` otherwise) is
+/// left to [`paint::blit_bitmap`].
 ///
-/// 戻り値は**実際に描いた矩形**（アスペクト比維持のため枠より小さい辺がある）。呼び出し側が
-/// シェルのオーバーレイ（#898）をその左下へ重ねるために使う。描けなかった場合は `None`。
+/// The return value is **the rectangle actually drawn** (a side may be smaller than the frame
+/// because the aspect ratio is kept). The caller uses it to overlay the shell's overlay (#898) at
+/// its bottom left. `None` if nothing could be drawn.
 ///
 /// [`paint::blit_bitmap`]: crate::presentation::paint::blit_bitmap
 fn blit_thumbnail(
@@ -1913,11 +2089,13 @@ fn blit_thumbnail(
     bh: i32,
 ) -> Option<Rect> {
     let (sw, sh) = crate::presentation::paint::bitmap_size(raw)?;
-    // アスペクト比を保って **DPI スケール後の枠いっぱい** に収める（#535 P2）。枠は DPI に
-    // 追従して拡大するが、resolver の生成要求は 96px 固定（`DEFAULT_THUMBNAIL_SIZE`）のため、
-    // ここで拡大を禁止すると 200% DPI 等で実サムネイルだけ枠の半分の大きさになり、プレース
-    // ホルダ/ラベルと不揃いになる。枠へフィットさせるため上下方向いずれにもスケールする
-    // （高 DPI では 96px 元画像の拡大でやや甘くなるが、生成側の DPI 対応は #534 の領分）。
+    // Keep the aspect ratio and fit it to **the full frame after DPI scaling** (#535 P2). The frame
+    // grows following the DPI, but the resolver's generation request is fixed at 96px
+    // (`DEFAULT_THUMBNAIL_SIZE`), so if enlargement were forbidden here, then at 200% DPI and the
+    // like only the real thumbnail would be half the size of the frame, out of line with the
+    // placeholder / label. To fit the frame it scales in both directions (at high DPI the
+    // enlargement of the 96px source image looks a little soft, but the DPI support on the
+    // generation side is the domain of #534).
     let scale = f32::min(bw as f32 / sw as f32, bh as f32 / sh as f32);
     let dw = ((sw as f32 * scale).round() as i32).max(1);
     let dh = ((sh as f32 * scale).round() as i32).max(1);
@@ -1937,11 +2115,14 @@ fn blit_thumbnail(
     })
 }
 
-/// 切り取り薄表示（#872）のゴースト化に使う、描画前後 2 段のヘルパの前段が控える背景。
+/// The background noted by the first stage of the two-stage (before / after drawing) helper used
+/// for the ghosting of the dimmed display of cut items (#872).
 ///
-/// アイコン/サムネイルを描く前の背景（選択バックプレート含む）をメモリ DC へ取り込んでおき、
-/// 内容を描いた後 [`dim_end`] で 50% 定数アルファで戻す。結果は「実際の背景に対してアイコンが
-/// 50% 不透明」＝ Explorer の `LVIS_CUT` 相当のゴーストで、行の選択状態に依らず正しく溶け込む。
+/// The background before the icon / thumbnail is drawn (including the selection backplate) is
+/// captured into a memory DC, and after the content is drawn it is put back by [`dim_end`] with a
+/// constant alpha of 50%. The result is "the icon is 50% opaque against the real background" = a
+/// ghost equivalent to Explorer's `LVIS_CUT`, which blends in correctly regardless of the selection
+/// state of the row.
 struct DimGhost {
     mem: windows::Win32::Graphics::Gdi::HDC,
     bmp: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -1952,8 +2133,9 @@ struct DimGhost {
     h: i32,
 }
 
-/// 矩形 `(x,y,w,h)` の現在の背景をメモリ DC へ控える（#872）。失敗時 `None`（＝ゴースト無しで
-/// 通常描画にフォールバック）。呼び出し側は内容を描いた後 [`dim_end`] を必ず呼ぶこと。
+/// Notes the current background of the rectangle `(x,y,w,h)` into a memory DC (#872). `None` on
+/// failure (= falls back to normal drawing without a ghost). After drawing the content, the caller
+/// must always call [`dim_end`].
 fn dim_begin(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     x: i32,
@@ -1985,7 +2167,8 @@ fn dim_begin(
     }
 }
 
-/// 控えた背景を 50% で戻してゴースト化を完成させ、メモリ DC を解放する（#872）。
+/// Puts the noted background back at 50% to complete the ghosting, and releases the memory DC
+/// (#872).
 fn dim_end(hdc: windows::Win32::Graphics::Gdi::HDC, g: DimGhost) {
     unsafe {
         let blend = BLENDFUNCTION {
@@ -2001,22 +2184,24 @@ fn dim_end(hdc: windows::Win32::Graphics::Gdi::HDC, g: DimGhost) {
     }
 }
 
-/// 切り取り薄表示（#872）のラベル色: `color` を背景 `bg` へ 50% 寄せて弱める（グレーアウト）。
+/// The label color of the dimmed display of cut items (#872): weakens `color` by moving it 50%
+/// toward the background `bg` (grayed out).
 fn dim_toward(color: COLORREF, bg: COLORREF) -> COLORREF {
     let (c, b) = (color.0, bg.0);
     let mix = |shift: u32| (((c >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 2;
     COLORREF(mix(0) | (mix(8) << 8) | (mix(16) << 16))
 }
 
-/// 永続キャッシュ（#1415）から復元しただけのセルの文字色。`stale` でなければ `base` を
-/// そのまま返す——**stale でないセル・他の列の色を変えてはいけない**（呼び出し側が
-/// `is_cell_override_stale` で列ごとに判定してから渡す）。
+/// The text color of a cell that was merely restored from the persistent cache (#1415). If it is
+/// not `stale`, `base` is returned as it is — **the color of a cell that is not stale or of
+/// another column must not be changed** (the caller judges per column with
+/// `is_cell_override_stale` before passing it).
 fn stale_cell_color(base: COLORREF, bg: COLORREF, stale: bool) -> COLORREF {
     if stale { dim_toward(base, bg) } else { base }
 }
 
-/// 角丸バックプレートの塗り（#675）。`canvas` があれば GDI+ でアンチエイリアス描画し、
-/// 無ければ直角の `FillRect` へフォールバックする。
+/// The fill of the rounded backplate (#675). If there is a `canvas`, it is drawn anti-aliased with
+/// GDI+, and otherwise it falls back to a right-angled `FillRect`.
 fn fill_backplate(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     canvas: Option<&AaCanvas>,
@@ -2034,8 +2219,8 @@ fn fill_backplate(
     }
 }
 
-/// 角丸バックプレートの 1px 枠（#675）。フォールバック時は直角の `FrameRect`。
-/// `fallback_brush` は呼び出し元が所有・解放する。
+/// The 1px frame of the rounded backplate (#675). On fallback, a right-angled `FrameRect`.
+/// `fallback_brush` is owned and released by the caller.
 fn frame_backplate(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     canvas: Option<&AaCanvas>,
@@ -2052,91 +2237,103 @@ fn frame_backplate(
     }
 }
 
-/// 名前列の内訳矩形。行の描画とインラインリネーム（#899）が**同じ幾何**を使うための単一の
-/// 計算元。名前列は「チェックボックス（ツリーは展開トグル）→ アイコン → テキスト」の順に並ぶ。
+/// The breakdown rectangles of the Name column. The single source of computation so that the
+/// drawing of a row and the inline rename (#899) use **the same geometry**. The Name column lines
+/// up "checkbox (an expand toggle for the tree) → icon → text", in that order.
 pub(super) struct NameCellGeometry {
-    /// ツリーのインデント（px）。頭打ち後の値（#1907）で、当たり判定とドロップ位置線が
-    /// 描画と同じ位置を指すために使う。
+    /// The indent of the tree (px). The value after the cap (#1907), used so that the hit test and
+    /// the drop position line point at the same position as the drawing.
     pub indent: i32,
-    /// チェックボックス / 展開トグルの glyph 矩形。
+    /// The glyph rectangle of the checkbox / expand toggle.
     pub glyph: RECT,
-    /// アイコンの左上。サイズは [`icon_extent`]。
+    /// The top left of the icon. The size is [`icon_extent`].
     pub icon_x: i32,
     pub icon_y: i32,
-    /// 名前テキストの矩形。
+    /// The rectangle of the name text.
     pub text: RECT,
 }
 
-/// 名前セルへ必ず残すテキスト幅（96 DPI 基準・#1907）。
+/// The text width that must always remain in the Name cell (relative to 96 DPI, #1907).
 ///
-/// ツリーのインデントは階層に比例して伸びる一方、名前列の右端はクライアント幅で止まる
-/// （ツリーは横スクロールを持たない——[`sync_tree_column_width`] が `col_width = client_width`
-/// を入れる）。頭打ちが無いと残り幅が 0 以下になり、[`draw_name_text`] が `right <= left` で
-/// 描画そのものを打ち切るため**名前ラベルもインラインリネームの `EDIT` も 1px も出ない**。
-/// 144 DPI・ツリー幅 318px の実測では level 10 が「…」だけ、level 11 以降が完全な無表示だった。
+/// The indent of the tree grows in proportion to the hierarchy, while the right edge of the Name
+/// column stops at the client width (the tree has no horizontal scroll — [`sync_tree_column_width`]
+/// puts in `col_width = client_width`). Without a cap, the remaining width drops to 0 or below, and
+/// [`draw_name_text`] aborts the drawing itself on `right <= left`, so **neither the name label nor
+/// the `EDIT` of the inline rename shows even 1px**. In a measurement at 144 DPI and a tree width
+/// of 318px, level 10 showed only "…" and level 11 and beyond showed nothing at all.
 ///
-/// 値は列ドラッグで作れる最小の列幅（[`COL_MIN_WIDTH`]）を借りる。同じ桁の「これ以上狭いセルは
-/// 作らない」下限が既にあるのだから、定数をもう 1 つ増やさない——という以上の意味は持たせない。
-/// **`COL_MIN_WIDTH` の側は列全体の下限で、こちらはテキスト矩形の下限**。名前列の下限幅は
-/// この 2 つから [`name_col_min_width`] が導く（#1911）。
+/// The value borrows the smallest column width that can be made by dragging a column
+/// ([`COL_MIN_WIDTH`]). Since a lower bound of the same order, "do not make a cell narrower than
+/// this", already exists, one more constant is not added — and no more meaning than that is given.
+/// **The `COL_MIN_WIDTH` side is the lower bound of the whole column, and this one is the lower
+/// bound of the text rectangle.** The lower-bound width of the Name column is derived from these
+/// two by [`name_col_min_width`] (#1911).
 ///
 /// [`sync_tree_column_width`]: super::sync_tree_column_width
 const NAME_MIN_TEXT_WIDTH: i32 = COL_MIN_WIDTH;
 
-/// アイコンの一辺（ウィンドウ DPI 基準。100% で [`ICON_SIZE`]）。
+/// The side of the icon (window DPI basis; [`ICON_SIZE`] at 100%).
 pub(super) fn icon_extent(dpi: u32) -> i32 {
     ICON_SIZE * dpi as i32 / 96
 }
 
-/// 名前セルの「インデント以外」の左オフセット（余白＋グリフ＋余白＋アイコン＋余白）。
-/// 96 DPI で 41、144 DPI で 55（#1907 の実測式 `text.left = 24*level + 55` の後半）。
+/// The left offset of the Name cell "other than the indent" (margin + glyph + margin + icon +
+/// margin). 41 at 96 DPI and 55 at 144 DPI (the latter half of the measured formula
+/// `text.left = 24*level + 55` of #1907).
 fn name_cell_fixed_width(dpi: u32) -> i32 {
     let checkbox = (CHECKBOX_SIZE * dpi as i32 / 96).max(1);
     CELL_PADDING + checkbox + CELL_PADDING + icon_extent(dpi) + CELL_PADDING
 }
 
-/// インデントの上限（px）。名前テキストへ `min_text` を残す位置で頭打ちにする（#1907）。
+/// The upper limit of the indent (px). It is capped at the position that leaves `min_text` for the
+/// name text (#1907).
 ///
-/// `fixed` は [`name_cell_fixed_width`]、`col_width` は名前列の幅。列がその 3 つを足した幅に
-/// 満たないときは 0＝インデントを付けない（負のインデントで左へはみ出させない）。
+/// `fixed` is [`name_cell_fixed_width`] and `col_width` is the width of the Name column. When the
+/// column is narrower than the sum of those three, it is 0 = no indent is applied (it must not
+/// stick out to the left with a negative indent).
 fn max_name_indent(col_width: i32, fixed: i32, min_text: i32) -> i32 {
     (col_width - CELL_PADDING - fixed - min_text).max(0)
 }
 
-/// 名前列を縮められる下限幅（device px, #1911）。[`max_name_indent`] が 0 を返す境界そのもので、
-/// この幅ちょうどでインデント 0・テキスト幅 = `min_text` になる。
+/// The lower-bound width to which the Name column can be shrunk (device px, #1911). It is the very
+/// boundary at which [`max_name_indent`] returns 0, and at exactly this width the indent is 0 and
+/// the text width = `min_text`.
 ///
-/// 名前セルの左端は**チェックボックスとアイコンのぶんだけ内側**から始まるので、テキストが左端から
-/// 始まる列と同じ [`COL_MIN_WIDTH`] を当てると矩形が反転する。96 DPI・列幅 40 の実測では
-/// `text = [41, 36)`＝幅 −5 で、名前ラベルは 1px も出ず（`draw_name_text` が `right <= left` で
-/// 打ち切る）インラインリネームの `EDIT` は**幅 0** で作られた（`CreateWindowExW` に −1 が渡る）。
-/// 144 DPI では下限が 60px になるぶん反転こそしないが、テキスト幅 1px・`EDIT` 幅 7px で
-/// 読めないことに変わりはない。
+/// The left edge of the Name cell starts **inward by the checkbox and the icon**, so applying the
+/// same [`COL_MIN_WIDTH`] as a column whose text starts at the left edge inverts the rectangle. In
+/// a measurement at 96 DPI and a column width of 40, `text = [41, 36)` = width −5, the name label
+/// did not show even 1px (`draw_name_text` aborts on `right <= left`), and the `EDIT` of the
+/// inline rename was created with **width 0** (−1 was passed to `CreateWindowExW`). At 144 DPI the
+/// lower bound becomes 60px, so it does not invert, but with a text width of 1px and an `EDIT`
+/// width of 7px it is unreadable all the same.
 ///
-/// 呼ぶのは [`col_min_width`](super::col_min_width) だけ——列幅が入る 3 経路の下限をそこ 1 か所へ
-/// 集めている。
+/// Only [`col_min_width`](super::col_min_width) calls it — the lower bounds of the 3 routes that
+/// put in a column width are gathered into that one place.
 pub(super) fn name_col_min_width(dpi: u32) -> i32 {
     let min_text = NAME_MIN_TEXT_WIDTH * dpi as i32 / 96;
     CELL_PADDING + name_cell_fixed_width(dpi) + min_text
 }
 
-/// 名前テキスト矩形の右端。列が [`name_col_min_width`] に満たなくても**反転した矩形を配らない**
-/// （#1911）。
+/// The right edge of the name text rectangle. Even when the column is narrower than
+/// [`name_col_min_width`], **no inverted rectangle is handed out** (#1911).
 ///
-/// 列幅を下限で押さえられない経路が 1 つ残る——ツリーは横スクロールを持たず
-/// [`sync_tree_column_width`](super::sync_tree_column_width) が `col_width = client_width` を
-/// 入れるため、列幅の側からは止められない。**そこが実際に反転まで届くかは測っていない**
-/// （窓幅とプレビュー幅の組み合わせ次第）。ここが保証するのは到達性ではなく「どう呼ばれても
-/// 反転した矩形は返さない」ことだけで、潰れた側は幅 0 の矩形になる——
-/// [`draw_name_text`] は描画を打ち切り、`inline_edit::edit_rect` の `EDIT` は
-/// **`2 * EDIT_PAD_X`**（96 DPI で 4px）になる。読めないが、`CreateWindowExW` へ負の幅は渡らない。
+/// One route remains where the column width cannot be held at the lower bound — the tree has no
+/// horizontal scroll and [`sync_tree_column_width`](super::sync_tree_column_width) puts in
+/// `col_width = client_width`, so it cannot be stopped from the column-width side. **Whether it
+/// actually reaches inversion there has not been measured** (it depends on the combination of the
+/// window width and the preview width). What this guarantees is not reachability but only that "no
+/// inverted rectangle is returned however it is called", and the collapsed side becomes a
+/// rectangle of width 0 — [`draw_name_text`] aborts the drawing, and the `EDIT` of
+/// `inline_edit::edit_rect` becomes **`2 * EDIT_PAD_X`** (4px at 96 DPI). It is unreadable, but a
+/// negative width is not passed to `CreateWindowExW`.
 fn name_text_right(col_x: i32, col_width: i32, text_left: i32) -> i32 {
     (col_x + col_width - CELL_PADDING).max(text_left)
 }
 
-/// 名前セルが実際に使うインデント（px）。[`name_cell_geometry`] が通す唯一の経路で、
-/// **テストが叩くのもここ**——`ViewState` は hwnd を作る経路でしか組めないため、幾何そのものは
-/// 単体テストから呼べない。頭打ちを外す変異をここで受け止める。
+/// The indent (px) the Name cell actually uses. The only route that [`name_cell_geometry`] goes
+/// through, and **this is also where the tests hit** — `ViewState` can be assembled only through a
+/// route that creates an hwnd, so the geometry itself cannot be called from a unit test. A
+/// mutation that removes the cap is caught here.
 fn name_cell_indent(dpi: u32, col_width: i32, raw_indent: i32) -> i32 {
     let min_text = NAME_MIN_TEXT_WIDTH * dpi as i32 / 96;
     raw_indent.min(max_name_indent(
@@ -2146,11 +2343,12 @@ fn name_cell_indent(dpi: u32, col_width: i32, raw_indent: i32) -> i32 {
     ))
 }
 
-/// 名前列（`col_x` が左端・幅 `col_width`）の内訳矩形を求める。`level` はツリーのインデント段数。
+/// Finds the breakdown rectangles of the Name column (`col_x` is the left edge, width
+/// `col_width`). `level` is the number of indent steps of the tree.
 ///
-/// インデントは [`name_cell_indent`] で頭打ちにする（#1907）。頭打ちに掛かった深さでは階層の
-/// 段差が読めなくなるが、掛からなければ**名前も展開トグルも画面の外**になる（実測）ので、
-/// 見えないより浅く見えるほうを採る。
+/// The indent is capped by [`name_cell_indent`] (#1907). At a depth where the cap applies, the
+/// steps of the hierarchy become unreadable, but without the cap **both the name and the expand
+/// toggle would be off the screen** (measured), so looking shallower is taken over being invisible.
 pub(super) fn name_cell_geometry(
     state: &ViewState,
     col_x: i32,
@@ -2172,11 +2370,12 @@ pub(super) fn name_cell_geometry(
         right: name_text_right(col_x, col_width, text_left),
         bottom: row_y + row_h,
     };
-    // `fixed` は上の積み上げを畳んだ値。片方だけ動かすと頭打ちの位置が静かにずれる。
+    // `fixed` is the value with the accumulation above folded. If only one of them is moved, the
+    // position of the cap quietly shifts.
     debug_assert_eq!(
         text.left - col_x - indent,
         fixed,
-        "name_cell_fixed_width が積み上げと食い違っている"
+        "name_cell_fixed_width disagrees with the accumulation"
     );
     NameCellGeometry {
         indent,
@@ -2187,18 +2386,23 @@ pub(super) fn name_cell_geometry(
     }
 }
 
-/// 行 `index` の名前セル幾何をビューから解決する。当たり判定（[`super::input`]）とドロップ
-/// 位置線が**描画と同じ矩形**を使うための入口。インデントの頭打ち（#1907）は列幅に依るので、
-/// `level` から直に [`Layouter::indent_x`] を引く経路を残すと描画とずれる。
+/// Resolves the Name cell geometry of row `index` from the view. The entry point so that the hit
+/// test ([`super::input`]) and the drop position line use **the same rectangle as the drawing**.
+/// The cap of the indent (#1907) depends on the column width, so leaving a route that looks up
+/// [`Layouter::indent_x`] directly from `level` would drift from the drawing.
 ///
-/// 名前列は正準順で先頭に置かれる（`item_list_view` の metrics 構築が保証し、そのテストが
-/// 固定している）ので `col_x = 0`。
+/// The Name column is placed first in canonical order (guaranteed by the metrics construction of
+/// `item_list_view` and pinned by its test), so `col_x = 0`.
 ///
 /// [`Layouter::indent_x`]: super::super::layouter::Layouter::indent_x
 pub(super) fn row_name_cell_geometry(state: &ViewState, index: usize) -> Option<NameCellGeometry> {
     let row = state.layouter.row_rect(index)?;
     let col = state.metrics.columns.first()?;
-    debug_assert_eq!(col.column, columns::NAME, "名前列は正準順で先頭");
+    debug_assert_eq!(
+        col.column,
+        columns::NAME,
+        "the Name column is first in canonical order"
+    );
     let level = state
         .model
         .as_deref()
@@ -2209,24 +2413,28 @@ pub(super) fn row_name_cell_geometry(state: &ViewState, index: usize) -> Option<
     ))
 }
 
-/// グリッドのラベルを描く `DT_*`（#1624）。**単一行**で中央寄せし、はみ出しは末尾省略へ倒す。
+/// The `DT_*` that draws a grid label (#1624). It is **a single line**, centered, and overflow
+/// falls to an end ellipsis.
 ///
-/// 折り返し（`DT_WORDBREAK`）を使わないのは、ラベル枠がフォント 1 行ぶんだから——というより
-/// 逆で、折り返しても得が無いから 1 行に決めた: `DT_WORDBREAK` が折るのは**空白と日本語だけ**
-/// で、`_`/`-`/`.`/キャメルで区切られた長い名前は折れずに横へはみ出す（実測）。名前列（#1470）
-/// と同じ「1 行＋拡張子を残す中間省略（#1554）」へ揃えたほうが、どの名前でも同じ規則になる。
+/// Wrapping (`DT_WORDBREAK`) is not used because the label frame is one line of the font — or
+/// rather the other way around: one line was decided because wrapping gains nothing:
+/// `DT_WORDBREAK` wraps **only at whitespace and Japanese**, and a long name delimited by
+/// `_`/`-`/`.`/camel case does not wrap and sticks out sideways (measured). Aligning it with the
+/// same "one line + a middle ellipsis that keeps the extension (#1554)" as the Name column (#1470)
+/// makes the same rule apply to every name.
 ///
-/// テスト（`tests::a_grid_label_is_drawn_on_a_single_line`）が**同じ関数**で計測するので、
-/// ここへ `DT_WORDBREAK` を戻すと枠に入らないことが検査で出る。
+/// The test (`tests::a_grid_label_is_drawn_on_a_single_line`) measures with **the same function**,
+/// so putting `DT_WORDBREAK` back here shows up in the check as not fitting the frame.
 fn grid_label_format() -> DRAW_TEXT_FORMAT {
     DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
 }
 
-/// グリッドセル（#535）のファイル名ラベル矩形。行と同じく、描画とインラインリネーム（#899）で
-/// 共有する。
+/// The file name label rectangle of a grid cell (#535). As with rows, it is shared by the drawing
+/// and the inline rename (#899).
 ///
-/// 高さは実測したフォント 1 行ぶん（#1624）。セル高（[`IconSize::cell_height_px`]）も同じ値から
-/// 導いているので、**枠を広げる/狭めるときは片方だけ動かない**。
+/// The height is one line of the measured font (#1624). The cell height
+/// ([`IconSize::cell_height_px`]) is derived from the same value, so **when the frame is widened or
+/// narrowed, only one of them does not move**.
 pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
     let scale = |v: i32| v * state.dpi as i32 / 96;
     let thumb = scale(state.icon_size.thumb_px());
@@ -2240,7 +2448,8 @@ pub(super) fn grid_label_rect(state: &ViewState, cell: Rect) -> RECT {
     }
 }
 
-/// 名前列内のチェックボックス glyph の矩形。`col_x` は名前列の左端 x。
+/// The rectangle of the checkbox glyph in the Name column. `col_x` is the left-edge x of the Name
+/// column.
 pub(super) fn checkbox_rect(
     state: &ViewState,
     col_x: i32,
@@ -2259,14 +2468,16 @@ pub(super) fn checkbox_rect(
     }
 }
 
-/// チェック時のレ点（✓）だけを GDI で描く。
+/// Draws only the check mark (✓) when checked, with GDI.
 ///
-/// ツリーの選択行の左端へアクセントのインジケーター（角丸の細い縦棒）を描く。
+/// Draws the accent indicator (a thin vertical bar with rounded corners) at the left edge of a
+/// selected row of the tree.
 ///
-/// Fluent では選択そのものは控えめなグレー面が担い、アクセントはこの棒だけに現れる
-/// （Explorer のナビゲーションペインと同じ）。行の塗りをアクセントにはしない。
-/// `canvas` があれば GDI+ でアンチエイリアス描画する（バックプレートと同じパスで描くため、
-/// GDI と GDI+ を交互に呼ばずに済む）。無ければ GDI の `CreateRoundRectRgn` へフォールバックする。
+/// In Fluent, the selection itself is carried by a subdued gray face, and the accent appears only
+/// in this bar (the same as Explorer's navigation pane). The fill of the row is not made accent.
+/// If there is a `canvas`, it is drawn anti-aliased with GDI+ (it is drawn in the same pass as the
+/// backplate, so GDI and GDI+ need not be called alternately). Otherwise it falls back to GDI's
+/// `CreateRoundRectRgn`.
 fn draw_selection_indicator(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     canvas: Option<&AaCanvas>,
@@ -2278,9 +2489,11 @@ fn draw_selection_indicator(
     let scale = |v: i32| (v * dpi as i32) / 96;
     let width = scale(3).max(2);
     let left = scale(2).max(1);
-    // 以下いずれも 96 DPI 換算。WinUI の NavigationView は行高 40 に対し 16（比率 0.4）だが、
-    // 本ビューの行高は 20 とその半分しかない。同じ比率だと 8 まで縮んで埋もれ、逆に絶対値 16 を
-    // そのまま使うと行高の 8 割を占めて棒に見えない。中間の 2/3（≒ 13）を採る。
+    // All of the following are in terms of 96 DPI. WinUI's NavigationView uses 16 against a row
+    // height of 40 (a ratio of 0.4), but the row height of this view is only 20, half of that. The
+    // same ratio would shrink it to 8 and bury it, and conversely using the absolute value 16 as it
+    // is would occupy 80% of the row height and not look like a bar. The middle 2/3 (≒ 13) is
+    // taken.
     let height = (row_h * 2 / 3).max(1);
     let top = row_y + (row_h - height) / 2;
     let rect = RECT {
@@ -2290,7 +2503,8 @@ fn draw_selection_indicator(
         bottom: top + height,
     };
     match canvas {
-        // 棒の左右端を丸め切る（半径＝幅の半分）。GDI の RoundRect の楕円幅 `width` と同義。
+        // Round the left and right ends of the bar fully (radius = half the width). Equivalent to
+        // the ellipse width `width` of GDI's RoundRect.
         Some(c) => c.fill_round_rect(rect, width / 2, color),
         None => unsafe {
             let rgn =
@@ -2303,8 +2517,9 @@ fn draw_selection_indicator(
     }
 }
 
-/// 現行ネイティブ ListView の state image と同じく、枠は描かず未チェック時は無表示。
-/// `rect` は名前列先頭のチェック領域（ヒットテストと共通の矩形）。
+/// As with the state image of the current native ListView, no frame is drawn and nothing is shown
+/// when unchecked. `rect` is the check area at the head of the Name column (the rectangle shared
+/// with the hit test).
 fn draw_checkbox(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     rect: RECT,
@@ -2315,7 +2530,7 @@ fn draw_checkbox(
         return;
     }
     unsafe {
-        // レ点。左中ほど → 下端 → 右上 の 2 線分。
+        // The check mark. 2 line segments: left middle → bottom → upper right.
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
         let check_pen: HPEN = CreatePen(PS_SOLID, 2, color);
@@ -2340,9 +2555,11 @@ fn draw_checkbox(
     }
 }
 
-/// ツリーの展開トグル（折り畳み = ▶ / 展開 = ▼）を `rect` 内に小さな塗り三角で描く。
+/// Draws the expand toggle of the tree (collapsed = ▶ / expanded = ▼) as a small filled triangle
+/// within `rect`.
 ///
-/// `rect` はチェックボックスと共通の glyph 矩形で、ヒットテスト（[`click_in_expander`]）と一致する。
+/// `rect` is the glyph rectangle shared with the checkbox, and matches the hit test
+/// ([`click_in_expander`]).
 fn draw_expander(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     rect: RECT,
@@ -2357,7 +2574,7 @@ fn draw_expander(
         let cy = rect.top + h / 2;
         let half = s / 2;
         let pts = if expanded {
-            // ▼ 下向き。
+            // ▼ pointing down.
             [
                 POINT {
                     x: cx - half,
@@ -2373,7 +2590,7 @@ fn draw_expander(
                 },
             ]
         } else {
-            // ▶ 右向き。
+            // ▶ pointing right.
             [
                 POINT {
                     x: cx - half,
@@ -2401,21 +2618,24 @@ fn draw_expander(
     }
 }
 
-/// ファイル名を幅 `width` へ中間省略して返す（#1470 / #1554）。`None` は「中間省略を使わない」
-/// ＝呼び出し側は元の名前をそのまま `DT_END_ELLIPSIS` で描け、という意味。
+/// Returns the file name middle-elided to the width `width` (#1470 / #1554). `None` means "do not
+/// use the middle ellipsis" = the caller may draw the original name as it is with
+/// `DT_END_ELLIPSIS`.
 ///
-/// 幅に収まらないファイル名は、語幹側を中間省略して**拡張子を必ず見せる**
-/// （`長いファイル名….txt`）。幅が狭まった途端に何のファイルか分からなくなるのを避ける。
-/// 次のいずれかでは従来どおり末尾省略へ倒れる。
+/// A file name that does not fit the width has its stem side middle-elided so that **the extension
+/// is always shown** (`長いファイル名….txt`). This avoids not being able to tell what file it is
+/// the moment the width narrows. In either of the following cases it falls to the end ellipsis as
+/// before.
 ///
-/// - フォルダー（`is_dir`）——残す拡張子という概念が無く、`v1.2` のようなフォルダー名を
-///   拡張子扱いして途中を削るのはただの改悪になる
-/// - 拡張子が無い・詰めても割に合わない（[`fit_with_extension`] の規則）
+/// - A folder (`is_dir`) — there is no concept of an extension to keep, and treating a folder name
+///   such as `v1.2` as having an extension and cutting out the middle is simply a regression
+/// - There is no extension, or fitting is not worth it (the rule of [`fit_with_extension`])
 ///
-/// 詳細一覧・ツリーの名前列とグリッドのラベルで共有する。**どちらも単一行**で描くので
-/// （グリッドは #1624 で `DT_WORDBREAK` をやめた）、判定も「単一行の幅」1 つで足りる。
-/// 行数で判定する案は、折り返しを含む `DT_CALCRECT` が日本語 1 回で 0.8ms 級（フォント
-/// リンク）になり、二分探索を掛けると 1 セルで数 ms に達するため採らない。
+/// It is shared by the Name column of the Details list / tree and the grid label. **Both are drawn
+/// on a single line** (the grid gave up `DT_WORDBREAK` in #1624), so one "single-line width" is
+/// enough for the judgment. The idea of judging by the number of lines is not adopted, because
+/// `DT_CALCRECT` including wrapping reaches the 0.8ms class for Japanese once (font linking), and
+/// applying a binary search to it would reach several ms per cell.
 ///
 /// [`fit_with_extension`]: crate::presentation::text_ellipsis::fit_with_extension
 fn fit_name_for_width(
@@ -2427,23 +2647,26 @@ fn fit_name_for_width(
     if is_dir {
         return None;
     }
-    // 幅は描画と同じ `DrawTextW`（`DT_CALCRECT`）で測る。別の API で測ると丸めがずれ、
-    // 幅ぴったりに組み立てた文字列の末尾——残したはずの拡張子——を `DT_END_ELLIPSIS` が食う。
+    // The width is measured with the same `DrawTextW` (`DT_CALCRECT`) as the drawing. Measuring
+    // with another API would shift the rounding, and the `DT_END_ELLIPSIS` would eat the tail of a
+    // string built to exactly the width — the extension that was supposed to be kept.
     crate::presentation::text_ellipsis::fit_with_extension(name, width, |s| unsafe {
         crate::presentation::text_draw::measure_width(hdc, s)
     })
 }
 
-/// [`fit_name_for_width`] をフォント世代のキャッシュ越しに引く（#1625）。描画からはこちらを使う。
+/// Looks up [`fit_name_for_width`] through the cache of the font generation (#1625). Drawing uses
+/// this one.
 ///
-/// 二分探索の 1 回 1 回が `DrawTextW` で、日本語はフォントリンク（`Segoe UI Variable Text` →
-/// `Yu Gothic UI`）を通るため 1 回 85.7µs（96 DPI・実測）。枠に収まらない日本語名 1 件で 324µs、
-/// 可視セルが数百ある `WM_PAINT` では数十 ms になる。同じフォント・同じ幅・同じ名前なら結果は
-/// 変わらないので覚えておく。
+/// Each step of the binary search is a `DrawTextW`, and Japanese goes through font linking
+/// (`Segoe UI Variable Text` → `Yu Gothic UI`), so it takes 85.7µs once (96 DPI, measured). One
+/// Japanese name that does not fit the frame takes 324µs, and a `WM_PAINT` with several hundred
+/// visible cells takes tens of ms. The result does not change for the same font, the same width
+/// and the same name, so it is remembered.
 ///
-/// `is_dir` はそのまま渡す。フォルダーを弾くのは [`LabelLayout::fitted`] 側で、そこが**キャッシュ
-/// へ触れる前**の唯一の門番になっている（ここで先に弾くと、門番が 2 つに割れて片方を外しても
-/// テストが緑のまま通る）。
+/// `is_dir` is passed as it is. Rejecting folders is done on the [`LabelLayout::fitted`] side,
+/// which is the only gatekeeper **before the cache is touched** (if it were rejected first here,
+/// the gatekeeper would split in two, and the tests would stay green even if one were removed).
 ///
 /// [`LabelLayout::fitted`]: super::label_layout::LabelLayout::fitted
 fn fit_name_cached(
@@ -2458,11 +2681,11 @@ fn fit_name_cached(
     })
 }
 
-/// 名前列のテキストを描く（#1470）。
+/// Draws the text of the Name column (#1470).
 ///
-/// 詰めるのは文字列だけで矩形は変えない。名前セルの矩形はインラインリネーム（#899 / #1050）の
-/// `EDIT` と共有しているので、ここを動かすと編集枠がずれる。`DT_END_ELLIPSIS` は付けたままに
-/// して、はみ出しではなく省略へ倒す保険にする。
+/// Only the string is fitted and the rectangle is not changed. The rectangle of the Name cell is
+/// shared with the `EDIT` of the inline rename (#899 / #1050), so moving it here would shift the
+/// edit frame. `DT_END_ELLIPSIS` is left on as insurance so that overflow falls to an ellipsis.
 #[allow(clippy::too_many_arguments)]
 fn draw_name_text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -2512,39 +2735,44 @@ fn draw_name_text(
     }
 }
 
-/// 名前セルの一致範囲の帯の縦範囲 `(y_top, y_bottom)`（#2325）。1 行の文字の行ボックス
-/// （高さ `line_h`）をセル `top..bottom` の縦中央に置き、セルからはみ出す分は切る。
-/// 塗り（[`fill_highlight_backplate`]）とハイコントラストの下線（[`draw_highlight_underline`]
-/// の下端）はどちらもこの帯を使う。
+/// The vertical range `(y_top, y_bottom)` of the band of the match range in a Name cell (#2325).
+/// The line box of one line of text (height `line_h`) is placed at the vertical center of the cell
+/// `top..bottom`, and the part that sticks out of the cell is cut. Both the fill
+/// ([`fill_highlight_backplate`]) and the high-contrast underline (the bottom edge of
+/// [`draw_highlight_underline`]) use this band.
 ///
-/// グリッドのラベルは矩形そのものが 1 行の行ボックスなので、この式を通さず矩形の上下端を
-/// そのまま帯にしている（#2329。`draw_grid_cell` 参照）。
+/// The rectangle of a grid label is itself a one-line line box, so it does not go through this
+/// expression and uses the top and bottom edges of the rectangle as the band as they are (#2329;
+/// see `draw_grid_cell`).
 fn highlight_band_y(top: i32, bottom: i32, line_h: i32) -> (i32, i32) {
     let cy = (top + bottom) / 2;
     let y_top = (cy - line_h / 2).max(top);
     (y_top, (y_top + line_h).min(bottom))
 }
 
-/// 一致範囲を描く文字列の水平位置の取り方。`draw_text` の書式（`DT_LEFT` / `DT_CENTER`）と揃える。
+/// How to take the horizontal position of the string in which the match range is drawn. It is
+/// aligned with the format of `draw_text` (`DT_LEFT` / `DT_CENTER`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextAlign {
-    /// 行の名前列（`DT_LEFT`）。
+    /// The Name column of a row (`DT_LEFT`).
     Left,
-    /// グリッドのラベル（`DT_CENTER`）。
+    /// The label of the grid (`DT_CENTER`).
     Center,
 }
 
-/// `DrawTextW` の `DT_END_ELLIPSIS` が末尾に付ける省略記号。
+/// The ellipsis that `DT_END_ELLIPSIS` of `DrawTextW` puts at the end.
 const DRAWTEXT_END_ELLIPSIS: &str = "...";
 
-/// [`state.search_highlight`](ViewState::search_highlight) と `orig_name` の一致範囲を、
-/// 実際に描く文字列 `drawn_text` 上の x 座標範囲へ写す（#1469）。一致が無い・空範囲・
-/// 検索していない・見えている部分に掛からないなら `None`。マークサーチ中（#2293 M2、
-/// [`state.search_highlight_marked_only`](ViewState::search_highlight_marked_only)）は、
-/// `is_checked` が偽の行を測定より前に `None` で弾く。
+/// Maps the match range of [`state.search_highlight`](ViewState::search_highlight) and `orig_name`
+/// to an x-coordinate range on the string `drawn_text` that is actually drawn (#1469). `None` if
+/// there is no match, the range is empty, no search is running, or it does not touch the visible
+/// part. During a mark search (#2293 M2,
+/// [`state.search_highlight_marked_only`](ViewState::search_highlight_marked_only)), a row whose
+/// `is_checked` is false is rejected with `None` before the measurement.
 ///
-/// 文字列の幅を測るのは一致があるときだけ（検索していない通常の `WM_PAINT` に `DrawTextW` の
-/// 測定を足さない。#1625 がキャッシュで消したのと同じ種類の費用）。
+/// The width of the string is measured only when there is a match (the measurement of `DrawTextW`
+/// is not added to a normal `WM_PAINT` with no search running; it is the same kind of cost that
+/// #1625 removed with the cache).
 fn search_highlight_x_range(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -2573,14 +2801,17 @@ fn search_highlight_x_range(
     )
 }
 
-/// [`search_highlight_x_range`] の幾何を測定関数の注入で計算する純関数。`text` は実際に描く
-/// 文字列、`span` はその上のバイト範囲、`left..right` は描画矩形の水平範囲。
+/// A pure function that computes the geometry of [`search_highlight_x_range`] by injecting the
+/// measurement function. `text` is the string actually drawn, `span` is the byte range on it, and
+/// `left..right` is the horizontal range of the drawing rectangle.
 ///
-/// `text` が矩形に収まらない場合（フォルダー名・拡張子なし等で中間省略されず、`DrawTextW` の
-/// `DT_END_ELLIPSIS` が末尾を省略する場合）は、文字列は矩形の左端から描かれ（中央寄せでも
-/// はみ出す幅は寄せられない）、`right` から省略記号の幅を引いた位置より右は見えない。一致範囲は
-/// その見えている部分で切り、見えている部分に掛からなければ `None`（中間省略の
-/// [`search_highlight::drawn_span`] と同じ「消えた部分は塗らない・跨ぐなら見えている所まで」）。
+/// When `text` does not fit the rectangle (a folder name, no extension, and so on, which is not
+/// middle-elided and the `DT_END_ELLIPSIS` of `DrawTextW` elides the end), the string is drawn from
+/// the left edge of the rectangle (even when centered, the overflowing width cannot be centered),
+/// and anything to the right of the position `right` minus the width of the ellipsis is invisible.
+/// The match range is cut at that visible part, and if it does not touch the visible part it is
+/// `None` (the same as the middle ellipsis's [`search_highlight::drawn_span`]: "the vanished part
+/// is not painted; if it straddles, up to the visible place").
 fn highlight_fill_x_range(
     text: &str,
     span: std::ops::Range<usize>,
@@ -2608,7 +2839,7 @@ fn highlight_fill_x_range(
     (x0 < x1).then_some((x0, x1))
 }
 
-/// 一致範囲の背面へ不透明マーカー色を塗る（ハイコントラストでは呼ばない）。
+/// Paints the opaque marker color behind the match range (not called in high contrast).
 fn fill_highlight_backplate(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     x0: i32,
@@ -2630,7 +2861,7 @@ fn fill_highlight_backplate(
     }
 }
 
-/// ハイコントラストで一致範囲を示す下線（現在の文字色、2px）。
+/// The underline that shows the match range in high contrast (the current text color, 2px).
 fn draw_highlight_underline(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     x0: i32,
@@ -2651,7 +2882,7 @@ fn draw_highlight_underline(
     }
 }
 
-/// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。
+/// Draws the text of one cell on a single line, vertically centered, with an end ellipsis.
 fn draw_text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     text: &str,
@@ -2697,7 +2928,8 @@ mod tests {
     const SELECTED_HOVER: COLORREF = COLORREF(0x0000_0080);
     const HOVER: COLORREF = COLORREF(0x0000_0020);
 
-    /// 交互行色（#1430）の帯を敷いた行の地。地と hover の間にある値を選ぶ。
+    /// The ground of a row laid with a band of alternating row colors (#1430). A value between the
+    /// ground and the hover is chosen.
     const STRIPE: COLORREF = COLORREF(0x0000_0010);
 
     fn colors(high_contrast: bool) -> BackplateColors {
@@ -2711,16 +2943,18 @@ mod tests {
 
     #[test]
     fn only_the_modified_column_takes_the_age_color() {
-        // #1416 の色が乗るのは更新日時列だけ。対照は列レジストリ全体から採る——ここを
-        // 手で並べた表にすると、あとから足した列（作成日時 #1500 のような近い意味の列を
-        // 含む）が静かに検査を迂回する。
+        // The color of #1416 is applied to the Date Modified column only. The control is taken from
+        // the whole column registry — if it were a hand-written table, a column added later
+        // (including one of a close meaning such as Date Created #1500) would quietly bypass the
+        // check.
         use crate::application::item_model::ItemRoles;
         use crate::presentation::itemviews::columns;
 
         const AGE: u32 = 0x0000_00FF;
         let roles = ItemRoles {
-            // 名前列の色（#865 / #1372）も入れておく。両者が混線していれば、
-            // 更新日時列がこちらを返すか、名前以外の列が色を持つ形で出る。
+            // Put in the color of the Name column (#865 / #1372) too. If the two are crossed, it
+            // shows up as the Date Modified column returning this one, or a column other than the
+            // name having a color.
             text_color: Some(0x00FF_0000),
             modified_color: Some(AGE),
             ..Default::default()
@@ -2730,11 +2964,11 @@ mod tests {
             assert_eq!(
                 cell_text_color(id, &roles),
                 None,
-                "{} 列にも経過時間の色が乗っている",
+                "the {} column also carries the elapsed-time color",
                 id.as_str()
             );
         }
-        // 色を持たない行は、更新日時列でも既定色（`None`）のまま。
+        // A row with no color stays at the default color (`None`) even in the Date Modified column.
         assert_eq!(
             cell_text_color(columns::MODIFIED, &ItemRoles::default()),
             None
@@ -2743,9 +2977,10 @@ mod tests {
 
     #[test]
     fn the_two_date_columns_do_not_cross_their_age_colors() {
-        // #1438: 作成日時列は `created_color`、更新日時列は `modified_color`。同じ帯の色表を
-        // 共用するぶん、ロールを取り違えても**同じ設定なら同じ色が出て気付けない**——
-        // 片方だけ有効にした行（もう片方が `None`）で測る。
+        // #1438: the Date Created column uses `created_color` and the Date Modified column uses
+        // `modified_color`. Since they share the same color table of the bands, even if the roles
+        // are mixed up, **the same setting produces the same color and it goes unnoticed** — so we
+        // measure with a row where only one is enabled (the other is `None`).
         use crate::application::item_model::ItemRoles;
         use crate::presentation::itemviews::columns;
 
@@ -2765,12 +3000,12 @@ mod tests {
             assert_eq!(
                 cell_text_color(id, &only_created),
                 None,
-                "{} 列にも作成日時の経過時間色が乗っている",
+                "the {} column also carries the elapsed-time color of Date Created",
                 id.as_str()
             );
         }
 
-        // 両方持つ行では、列ごとにそれぞれのロールが出る（片方がもう片方を上書きしない）。
+        // In a row that has both, each column yields its own role (neither overwrites the other).
         let both = ItemRoles {
             modified_color: Some(MODIFIED_AGE),
             created_color: Some(CREATED_AGE),
@@ -2785,31 +3020,33 @@ mod tests {
 
     #[test]
     fn the_cell_color_is_actually_wired_into_the_row_drawing() {
-        // 上の検査は `cell_text_color` を純関数として測るだけなので、**呼び出し口ごと消えても
-        // 緑のまま**になる（色が 1 つも出なくなっても CI は通る）。GDI の描画そのものは
-        // 単体テストから観測できないので、代わりに「セル描画の直前で色を入れている」ことを
-        // 製品側のソースで固定する（セルフレビュー medium）。
+        // The check above measures `cell_text_color` only as a pure function, so **it stays green
+        // even if the call site disappears** (CI passes even if not a single color is shown). The
+        // GDI drawing itself cannot be observed from a unit test, so instead we pin in the
+        // product-side source that "the color is put in just before the cell is drawn" (self-review
+        // medium).
         //
-        // 数えるのは `#[cfg(test)]` より前のスライスだけ——テストコードにも同じ綴りがあるため、
-        // ファイル全体で `contains` すると本数が合わなくなる。
+        // Only the slice before `#[cfg(test)]` is counted — the test code has the same spelling, so
+        // `contains` over the whole file would make the count wrong.
         let src = crate::source_of!("renderer.rs");
         let product = src
             .split_once("#[cfg(test)]")
-            .expect("テストモジュールの目印が見つからない")
+            .expect("the marker of the test module was not found")
             .0;
         assert_eq!(
             product
                 .matches("cell_text_color(spec.column, &roles)")
                 .count(),
             1,
-            "セル描画から `cell_text_color` の呼び出しが消えている（経過時間の色が出なくなる）"
+            "the call of `cell_text_color` has disappeared from the cell drawing (the elapsed-time color stops showing)"
         );
-        // 引いた色が `SetTextColor` へ渡っていること。整形に依存しないよう、綴りの位置ではなく
-        // 「呼び出しの直前 200 文字の中にある」で見る（前後は日本語コメントなので**文字**単位。
-        // バイトで切ると UTF-8 の境界を割って panic する）。
+        // The color looked up must be passed to `SetTextColor`. So as not to depend on formatting,
+        // we look not at the position of the spelling but at "it is within the 200 characters just
+        // before the call" (the surroundings are Japanese comments, so the unit is **characters**.
+        // Cutting by bytes would split a UTF-8 boundary and panic).
         let call = product
             .find("cell_text_color(spec.column, &roles)")
-            .expect("呼び出しが無い");
+            .expect("there is no call");
         let before = &product[..call];
         let window: String = before
             .chars()
@@ -2817,52 +3054,59 @@ mod tests {
             .collect();
         assert!(
             window.contains("SetTextColor"),
-            "`cell_text_color` の戻り値が `SetTextColor` へ渡っていない:\n{window}"
+            "the return value of `cell_text_color` is not passed to `SetTextColor`:\n{window}"
         );
     }
 
     #[test]
     fn a_settled_backplate_matches_the_pre_motion_colors() {
-        // フェード（#682）は状態の**間**を埋めるだけで、静止した見た目は #675 / #731 のまま。
-        // 端がずれると、アニメーションを切っている環境で配色が変わってしまう。
+        // The fade (#682) only fills **between** the states, and the resting look stays as #675 /
+        // #731. If the ends drift, the colors change in an environment where animation is off.
         let c = colors(false);
         assert_eq!(
             c.fill(false, 0.0, GROUND),
             None,
-            "hover 無しの未選択行は塗らない"
+            "an unselected row without hover is not filled"
         );
         assert_eq!(c.fill(false, 1.0, GROUND), Some(HOVER));
         assert_eq!(c.fill(true, 0.0, GROUND), Some(SELECTED));
         assert_eq!(c.fill(true, 1.0, GROUND), Some(SELECTED_HOVER));
     }
 
-    /// #1430: hover の補間の始点は**その行の地**。帯を敷いた行では帯の色から始まる。
+    /// #1430: the starting point of the hover interpolation is **that row's ground**. For a row
+    /// laid with a band, it starts from the color of the band.
     ///
-    /// 地をビュー共通の [`Palette::bg`] に決め打つと、hover が乗り始めた瞬間にその行の帯が
-    /// 消えて地色へ飛ぶ（`alpha` が小さいほど帯との差が大きい）。`ground` を引数にしたのは
-    /// そのため——フィールドに残すと、行ごとに差し替え忘れても型が教えてくれない。
+    /// If the ground were hard-wired to the view-wide [`Palette::bg`], the band of that row would
+    /// vanish and jump to the ground color the moment the hover starts to come on (the smaller
+    /// `alpha` is, the larger the difference from the band). `ground` is made an argument for that
+    /// reason — if it were left as a field, the type would not tell us even if we forgot to swap it
+    /// per row.
     #[test]
     fn a_striped_row_fades_from_the_stripe_not_the_view_ground() {
         let c = colors(false);
         assert_eq!(
             c.fill(false, 0.0, STRIPE),
             None,
-            "hover 前は塗らない（帯は行の描画側が既に敷いている）"
+            "not filled before the hover (the row's drawing side has already laid the band)"
         );
-        let start = c.fill(false, 0.01, STRIPE).expect("入りぎわは塗る");
+        let start = c
+            .fill(false, 0.01, STRIPE)
+            .expect("filled at the start of the hover");
         assert!(
             start.0 >= STRIPE.0 && start.0 < HOVER.0,
-            "帯の色から hover へ向かっていない: {start:?}"
+            "not heading from the color of the band toward the hover: {start:?}"
         );
-        // 同じ濃さでも、地が違えば結果が違う（＝地を無視していない）。
+        // Even at the same strength, a different ground gives a different result (= the ground is
+        // not ignored).
         assert_ne!(
             c.fill(false, 0.5, STRIPE),
             c.fill(false, 0.5, GROUND),
-            "行の地が補間に効いていない"
+            "the row's ground has no effect on the interpolation"
         );
-        // 乗り切ったところは地に依らず hover 色（静止した見た目は #675 のまま）。
+        // Once fully on, it is the hover color regardless of the ground (the resting look stays as
+        // #675).
         assert_eq!(c.fill(false, 1.0, STRIPE), Some(HOVER));
-        // 選択面は行の地を覆うので、帯があっても無くても同じ。
+        // The selection face covers the row's ground, so it is the same with or without a band.
         assert_eq!(c.fill(true, 0.0, STRIPE), Some(SELECTED));
         assert_eq!(c.fill(true, 1.0, STRIPE), Some(SELECTED_HOVER));
     }
@@ -2870,36 +3114,46 @@ mod tests {
     #[test]
     fn a_partial_hover_lands_between_the_two_states() {
         let c = colors(false);
-        let midway = c.fill(false, 0.5, GROUND).expect("途中の hover は塗る");
+        let midway = c
+            .fill(false, 0.5, GROUND)
+            .expect("a hover partway is filled");
         assert!(
             midway.0 > GROUND.0 && midway.0 < HOVER.0,
-            "地と hover の間に無い: {midway:?}"
+            "not between the ground and the hover: {midway:?}"
         );
-        let midway = c.fill(true, 0.5, GROUND).expect("選択行は常に塗る");
+        let midway = c
+            .fill(true, 0.5, GROUND)
+            .expect("a selected row is always filled");
         assert!(
             midway.0 > SELECTED.0 && midway.0 < SELECTED_HOVER.0,
-            "選択面と選択+hover 面の間に無い: {midway:?}"
+            "not between the selection face and the selection + hover face: {midway:?}"
         );
     }
 
     #[test]
     fn high_contrast_never_fills_an_unselected_hover() {
-        // HC の hover は面ではなく 1px 枠（#905）。濃さに関わらず塗らない。
+        // The hover of HC is a 1px frame, not a face (#905). It is not filled regardless of the
+        // strength.
         let c = colors(true);
         for alpha in [0.0, 0.5, 1.0] {
             assert_eq!(c.fill(false, alpha, GROUND), None, "alpha={alpha}");
-            assert_eq!(c.fill(false, alpha, STRIPE), None, "帯があっても同じ");
+            assert_eq!(
+                c.fill(false, alpha, STRIPE),
+                None,
+                "the same even with a band"
+            );
         }
-        // 選択面は HC でも塗る（塗らないとどれが選択中か分からない）。
+        // The selection face is filled even in HC (without it, you cannot tell which is selected).
         assert_eq!(c.fill(true, 0.0, GROUND), Some(SELECTED));
         assert_eq!(c.fill(true, 1.0, GROUND), Some(SELECTED_HOVER));
     }
 
-    /// #1430: 帯を敷くのは詳細（List）表示だけ。
+    /// #1430: a band is laid only in the Details (List) display.
     ///
-    /// グリッドとツリーは同じ `ItemListView` の別モードで、行の描画経路（`draw_row_backplates`）を
-    /// ツリーと共有している。モードを見ないと**ツリーにも縞が出る**——階層をインデントで読ませる
-    /// 場所に、親子関係と無関係な 1 行おきの帯が重なる。
+    /// The grid and the tree are other modes of the same `ItemListView`, and share the row drawing
+    /// route (`draw_row_backplates`) with the tree. Without looking at the mode, **the tree would
+    /// get stripes too** — a band on every other row, unrelated to the parent-child relationship,
+    /// would be overlaid on a place where the hierarchy is read through indentation.
     #[test]
     fn only_the_details_view_gets_a_stripe() {
         assert_eq!(
@@ -2908,27 +3162,29 @@ mod tests {
         );
         assert_eq!(view_stripe_color(ViewMode::Grid, Some(STRIPE)), None);
         assert_eq!(view_stripe_color(ViewMode::Tree, Some(STRIPE)), None);
-        // 設定オフ・ハイコントラスト（`Theme::alternating_row_fill` が `None`）はモードに依らず
-        // 敷かない。
+        // When the setting is off or in high contrast (`Theme::alternating_row_fill` is `None`), no
+        // band is laid regardless of the mode.
         for mode in [ViewMode::List, ViewMode::Grid, ViewMode::Tree] {
             assert_eq!(view_stripe_color(mode, None), None, "{mode:?}");
         }
     }
 
-    /// #1430: 行の当たり判定は帯と同じくクライアント幅いっぱい。
+    /// #1430: the hit judgment of a row is the full client width, the same as the band.
     ///
-    /// 帯は列の合計幅ではなくクライアント幅まで敷く（列が幅に届かないと縞が画面の途中で切れて
-    /// 縦の継ぎ目が出るため）。塗りだけ広げて判定を `row_rect` の幅のままにすると、**列より右
-    /// だけが更新矩形になったコマでその行が飛ばされ**、帯の右側が地のまま残る。
+    /// The band is laid to the client width, not the total column width (if the columns do not
+    /// reach the width, the stripes would be cut off in the middle of the screen and a vertical
+    /// seam would appear). If only the painting is widened and the judgment is left at the width of
+    /// `row_rect`, **that row is skipped in a frame where only the part to the right of the columns
+    /// became the update rectangle**, and the right side of the band stays as the ground.
     ///
-    /// グリッドのセルは広げない——セルは隙間なく並ぶので、広げると 1 セルの無効化がその行の
-    /// セル全部を巻き込む。
+    /// The cells of the grid are not widened — cells line up with no gaps, so widening would drag
+    /// the invalidation of one cell into all the cells of that row.
     #[test]
     fn a_row_is_measured_across_the_client_width_only_while_striped() {
         let row = Rect {
             x: 0,
             y: 40,
-            width: 300, // 列の合計幅
+            width: 300, // the total column width
             height: 20,
         };
         let widened = item_extent_rect(Some(STRIPE), row, 900);
@@ -2936,26 +3192,29 @@ mod tests {
         assert_eq!(
             (widened.y, widened.height),
             (row.y, row.height),
-            "縦は動かさない"
+            "the vertical is not moved"
         );
-        // 帯を敷かない構成（既定オフ・グリッド・ツリー）では #1430 以前の幾何のまま。広げると、
-        // 列より右だけが更新矩形になったコマで、描くものが無いのに全可視行を通すことになる。
+        // In a configuration that lays no band (default off, grid, tree) the geometry stays as
+        // before #1430. Widening would send every visible row through in a frame where only the
+        // part to the right of the columns became the update rectangle, with nothing to draw.
         assert_eq!(
             item_extent_rect(None, row, 900),
             row,
-            "帯を敷かないのに広げている"
+            "widened even though no band is laid"
         );
         for mode in [ViewMode::Grid, ViewMode::Tree] {
             assert_eq!(
                 item_extent_rect(view_stripe_color(mode, Some(STRIPE)), row, 900),
                 row,
-                "{mode:?} は帯を敷かないので広げない"
+                "{mode:?} lays no band, so it is not widened"
             );
         }
-        // クライアントより列が広い（横スクロールぶん）ときは狭めない。
+        // When the columns are wider than the client (by the horizontal scroll), it does not
+        // narrow.
         assert_eq!(item_extent_rect(Some(STRIPE), row, 100).width, 300);
 
-        // 列より右だけが汚れたコマ: 広げた矩形なら拾い、`row_rect` のままだと落とす。
+        // A frame where only the part to the right of the columns is dirty: the widened rectangle
+        // picks it up, and the `row_rect` as it is drops it.
         let dirty = RECT {
             left: 500,
             top: 40,
@@ -2966,21 +3225,25 @@ mod tests {
             bounds: dirty,
             region: None,
         };
-        assert!(area.touches(widened, 0), "帯を敷く幅で測れば拾う");
+        assert!(
+            area.touches(widened, 0),
+            "picked up when measured at the width that lays the band"
+        );
         assert!(
             !area.touches(row, 0),
-            "列の合計幅のままだと落ちる（この差が #1430 の穴）"
+            "dropped at the total column width (this difference is the hole of #1430)"
         );
         assert!(
             !area.touches(item_extent_rect(None, row, 900), 0),
-            "帯オフでは拾わないまま（#1430 以前と同じ）"
+            "with the band off it is still not picked up (the same as before #1430)"
         );
     }
 
-    /// #1430: 縞は 2 行目から始まり、1 行おきに続く。
+    /// #1430: the stripes start at the 2nd row and continue every other row.
     ///
-    /// 先頭行を地のままにするのは、設定を切ったときと一覧の上端が一致するため。偶数側を塗ると
-    /// 「オンにした瞬間に一番上の行の色が変わる」ので、切り替えたことに気付きにくい。
+    /// The first row is left as the ground so that the top of the list matches that of when the
+    /// setting is turned off. Painting the even side would "change the color of the topmost row the
+    /// moment it is turned on", making it hard to notice that it was switched.
     #[test]
     fn the_stripe_starts_at_the_second_row() {
         let striped: Vec<bool> = (0..6).map(row_is_striped).collect();
@@ -2989,7 +3252,8 @@ mod tests {
 
     #[test]
     fn grid_overlay_sits_at_bottom_left_of_the_drawn_image() {
-        // 枠いっぱいのサムネイル（144×144）: 短辺の半分＝72 の正方形が左下へ。
+        // A thumbnail filling the frame (144×144): a square of half the short side = 72 goes to the
+        // bottom left.
         let r = grid_overlay_rect(
             Rect {
                 x: 10,
@@ -3002,13 +3266,14 @@ mod tests {
         assert_eq!(
             (r.x, r.y, r.width, r.height),
             (10, 20 + 144 - 72, 72, 72),
-            "左端は絵の左端、下端は絵の下端に揃う"
+            "the left edge aligns with the left edge of the picture and the bottom with its bottom"
         );
     }
 
     #[test]
     fn grid_overlay_uses_short_side_of_non_square_image() {
-        // アスペクト比維持で横長になったサムネイル: 基準は短辺（高さ）。
+        // A thumbnail that became landscape by keeping the aspect ratio: the basis is the short
+        // side (the height).
         let r = grid_overlay_rect(
             Rect {
                 x: 0,
@@ -3019,13 +3284,14 @@ mod tests {
             24,
         );
         assert_eq!((r.width, r.height), (40, 40));
-        // 下端は絵の下端（枠ではない）に揃う。
+        // The bottom edge aligns with the bottom of the picture (not the frame).
         assert_eq!(r.y, 80 - 40);
     }
 
     #[test]
     fn grid_overlay_respects_min_size_but_never_exceeds_the_image() {
-        // 絵が小さいと短辺の半分が下限を割るので下限まで持ち上げる。
+        // When the picture is small, half the short side falls below the lower bound, so it is
+        // lifted to the lower bound.
         let r = grid_overlay_rect(
             Rect {
                 x: 0,
@@ -3036,7 +3302,8 @@ mod tests {
             24,
         );
         assert_eq!((r.width, r.height), (24, 24));
-        // ただし絵そのものより大きくはしない（下限が短辺を超える場合）。
+        // But it is not made larger than the picture itself (when the lower bound exceeds the short
+        // side).
         let r = grid_overlay_rect(
             Rect {
                 x: 0,
@@ -3047,12 +3314,15 @@ mod tests {
             24,
         );
         assert_eq!((r.width, r.height), (16, 16));
-        assert_eq!(r.y, 0, "絵と同じ大きさなら上端も一致する");
+        assert_eq!(
+            r.y, 0,
+            "at the same size as the picture, the top edge matches too"
+        );
     }
 
     #[test]
     fn grid_overlay_stays_positive_for_degenerate_rects() {
-        // 退化した矩形でも 0 以下の幅を `DrawIconEx` へ渡さない。
+        // Even for a degenerate rectangle, a width of 0 or below is not passed to `DrawIconEx`.
         let r = grid_overlay_rect(
             Rect {
                 x: 5,
@@ -3065,9 +3335,10 @@ mod tests {
         assert!(r.width >= 1 && r.height >= 1);
     }
 
-    // ---- 部分再描画の更新矩形（#1660）----
+    // ---- The update rectangle of the partial redraw (#1660) ----
 
-    /// 更新矩形。100x100 の正方形で、辺で接するだけの項目と 1px 重なる項目を作り分けられる。
+    /// The update rectangle. A 100x100 square, from which an item that merely meets at an edge and
+    /// an item that overlaps by 1px can be made separately.
     const DIRTY: RECT = RECT {
         left: 100,
         top: 100,
@@ -3075,7 +3346,7 @@ mod tests {
         bottom: 200,
     };
 
-    /// 左上が `(x, y)` の 50x50 の項目（セル相当）。
+    /// A 50x50 item (equivalent to a cell) whose top left is `(x, y)`.
     fn item(x: i32, y: i32) -> Rect {
         Rect {
             x,
@@ -3093,9 +3364,9 @@ mod tests {
             right: 800,
             bottom: 600,
         };
-        // `rcPaint` はクライアントの外側まで来ることがある（BeginPaint の更新領域は
-        // ウィンドウの移動・リサイズで一時的にはみ出す）。背景・クリップ・`BitBlt` が
-        // 同じ矩形を見る以上、ここで 1 度だけ切り詰める。
+        // `rcPaint` can reach outside the client (the update region of BeginPaint temporarily
+        // sticks out when the window is moved or resized). Since the background, the clip and the
+        // `BitBlt` look at the same rectangle, it is trimmed once, here.
         let wide = RECT {
             left: -20,
             top: -10,
@@ -3103,7 +3374,7 @@ mod tests {
             bottom: 700,
         };
         assert_eq!(dirty_rect(wide, client), Some(client));
-        // 内側はそのまま。
+        // The inside is left as it is.
         let inner = RECT {
             left: 10,
             top: 20,
@@ -3121,7 +3392,7 @@ mod tests {
             right: 800,
             bottom: 600,
         };
-        // 面積 0（`BeginPaint` は更新領域が空でも呼ばれ得る）。
+        // Area 0 (`BeginPaint` can be called even when the update region is empty).
         assert_eq!(
             dirty_rect(
                 RECT {
@@ -3134,7 +3405,8 @@ mod tests {
             ),
             None
         );
-        // クライアントの外だけを指している（0 件時にサイズが 0 になったビュー等）。
+        // It points only outside the client (a view whose size became 0 when there were 0 items,
+        // and so on).
         assert_eq!(
             dirty_rect(
                 RECT {
@@ -3158,15 +3430,15 @@ mod tests {
                 }
             ),
             None,
-            "クライアントが 0 幅なら描くものは無い"
+            "if the client has 0 width there is nothing to draw"
         );
     }
 
     // ------------------------------------------------------------
-    // スクロールの部分再描画（#1661）
+    // Partial redraw on scroll (#1661)
     // ------------------------------------------------------------
 
-    /// クライアント 800x600・ヘッダー 24px。行領域は y=24..600（高さ 576）。
+    /// Client 800x600, header 24px. The row area is y=24..600 (height 576).
     const CLIENT: RECT = RECT {
         left: 0,
         top: 0,
@@ -3175,7 +3447,7 @@ mod tests {
     };
     const HEADER_H: i32 = 24;
 
-    /// どの門番も立っていない状態。
+    /// The state in which no gatekeeper is up.
     const OPEN: ScrollGuards = ScrollGuards {
         rubber_band: false,
         dragging: false,
@@ -3188,18 +3460,19 @@ mod tests {
 
     #[test]
     fn scrolling_shifts_the_rows_area_by_the_offset_delta() {
-        // 下へスクロール（offset が増える）＝内容は上へ動くので dy は負。
-        let down = shift(0, 30).expect("ずらせる");
+        // Scrolling down (the offset grows) = the content moves up, so dy is negative.
+        let down = shift(0, 30).expect("can shift");
         assert_eq!(down.dy, -30);
-        // 上へスクロール（offset が減る）＝内容は下へ動くので dy は正。
-        assert_eq!(shift(30, 0).expect("ずらせる").dy, 30);
+        // Scrolling up (the offset shrinks) = the content moves down, so dy is positive.
+        assert_eq!(shift(30, 0).expect("can shift").dy, 30);
     }
 
     #[test]
     fn the_header_band_never_moves() {
-        // ヘッダー（#834）はスクロールしない。ここを `client` のままにすると、列見出しごと
-        // 上下へ流れて露出した帯にも描かれない（`paint` はヘッダーを常に y=0 から描くため）。
-        let area = shift(0, 30).expect("ずらせる").area;
+        // The header (#834) does not scroll. If this were left as `client`, the column headings
+        // would flow up and down with it and would not be drawn in the exposed band either
+        // (because `paint` always draws the header from y=0).
+        let area = shift(0, 30).expect("can shift").area;
         assert_eq!(area.top, HEADER_H);
         assert_eq!(
             (area.left, area.right, area.bottom),
@@ -3209,24 +3482,26 @@ mod tests {
 
     #[test]
     fn a_frame_that_did_not_scroll_falls_back_to_a_full_repaint() {
-        // `sync_scroll_pos` は選択・フォーカスを変えた経路からも呼ばれ、その再描画をこの
-        // 全面無効化へ委ねている（`input::apply_outcome` は呼んだら `return` する）。
-        // 動いていないコマでずらす側へ倒すと、**何も無効化しないまま選択が映らない**。
+        // `sync_scroll_pos` is also called from routes that changed the selection or the focus, and
+        // leaves their redraw to this full invalidation (`input::apply_outcome` does `return` once
+        // it has called). If a frame that did not move fell to the shifting side, **nothing would
+        // be invalidated and the selection would not show**.
         assert_eq!(shift(120, 120), None);
     }
 
     #[test]
     fn a_jump_larger_than_the_rows_area_falls_back_to_a_full_repaint() {
         let height = CLIENT.bottom - HEADER_H;
-        assert_eq!(shift(0, height - 1).expect("ずらせる").dy, -(height - 1));
-        // ちょうど高さぶん動くと残る画素が 1 行も無い（`ScrollWindowEx` の `BitBlt` が無駄）。
+        assert_eq!(shift(0, height - 1).expect("can shift").dy, -(height - 1));
+        // Moving by exactly the height leaves not one row of pixels (the `BitBlt` of
+        // `ScrollWindowEx` is wasted).
         assert_eq!(shift(0, height), None);
         assert_eq!(shift(height + 500, 0), None);
     }
 
     #[test]
     fn a_view_without_a_rows_area_falls_back_to_a_full_repaint() {
-        // ヘッダーがクライアントを埋めている / 幅が無い。
+        // The header fills the client / there is no width.
         assert_eq!(scroll_shift(0, 30, CLIENT, CLIENT.bottom, OPEN), None);
         let no_width = RECT { right: 0, ..CLIENT };
         assert_eq!(scroll_shift(0, 30, no_width, HEADER_H, OPEN), None);
@@ -3234,25 +3509,26 @@ mod tests {
 
     #[test]
     fn client_fixed_drawing_falls_back_to_a_full_repaint() {
-        // クライアント座標に固定された描画があるコマは画素をずらせない。3 つを**別々に**
-        // 立てて確かめる——1 つにまとめると、判定から 1 つ落としても検査が緑のまま通る。
+        // A frame with drawing fixed to client coordinates cannot shift pixels. The 3 are raised
+        // **separately** and checked — if combined into one, the check stays green even if one is
+        // dropped from the judgment.
         for (name, guards) in [
             (
-                "ラバーバンド（#838）は起点がコンテンツ座標・現在位置がクライアント座標で形が変わる",
+                "the rubber band (#838) changes shape: origin in content coords, current in client",
                 ScrollGuards {
                     rubber_band: true,
                     ..OPEN
                 },
             ),
             (
-                "D&D（#587）の DropHighlight::View はビュー外周の枠",
+                "DropHighlight::View of D&D (#587) is a frame around the view",
                 ScrollGuards {
                     dragging: true,
                     ..OPEN
                 },
             ),
             (
-                "インラインリネーム（#899）の EDIT は子ウィンドウで画素と一緒には動かない",
+                "the EDIT of the inline rename (#899) is a child window and does not move with pixels",
                 ScrollGuards {
                     inline_edit: true,
                     ..OPEN
@@ -3276,11 +3552,13 @@ mod tests {
         }
     }
 
-    /// 離れた 2 か所を無効化したコマでは、**外接矩形に入るだけ**の項目は描かない（#1695）。
+    /// In a frame that invalidated two distant places, an item that is **only inside the bounding
+    /// rectangle** is not drawn (#1695).
     ///
-    /// スクロールで露出した帯（全幅・薄い）と、選択が変わったセル（狭い・離れた位置）を
-    /// 同じコマで無効化する形。外接矩形だけで判定していた頃は、間に挟まれた項目まで
-    /// 描き直していた（グリッドの実測で 3 セルのはずが 45 セル）。
+    /// The form in which the band exposed by scrolling (full width, thin) and the cell whose
+    /// selection changed (narrow, at a distant position) are invalidated in the same frame. When
+    /// the judgment used only the bounding rectangle, even the items sandwiched between them were
+    /// redrawn (45 cells instead of the expected 3 in a grid measurement).
     #[test]
     fn an_item_inside_the_bounds_but_outside_the_region_is_skipped() {
         let bounds = RECT {
@@ -3289,7 +3567,7 @@ mod tests {
             right: 400,
             bottom: 400,
         };
-        // 上端の帯（0..400 x 0..50）と、左下のセル（0..50 x 350..400）。
+        // The band at the top (0..400 x 0..50) and the cell at the bottom left (0..50 x 350..400).
         let between = item(100, 175);
         unsafe {
             let region = CreateRectRgn(0, 0, 400, 50);
@@ -3304,16 +3582,26 @@ mod tests {
                 bounds,
                 region: Some(region),
             };
-            // 帯・セルに掛かる項目は描く。
-            assert!(area.touches(item(100, 0), 0), "露出した帯の項目");
-            assert!(area.touches(item(0, 350), 0), "選択が変わったセル");
-            // 外接矩形の内側だが領域の外＝描かない。
-            assert!(!area.touches(between, 0), "帯とセルの間の項目");
-            // 余裕（隅バッジ）は領域の判定にも効く。
-            assert!(area.touches(item(100, 51), 25), "帯へはみ出す項目");
+            // Items that touch the band or the cell are drawn.
+            assert!(area.touches(item(100, 0), 0), "an item in the exposed band");
+            assert!(
+                area.touches(item(0, 350), 0),
+                "the cell whose selection changed"
+            );
+            // Inside the bounding rectangle but outside the region = not drawn.
+            assert!(
+                !area.touches(between, 0),
+                "an item between the band and the cell"
+            );
+            // The margin (corner badges) takes effect in the region judgment too.
+            assert!(
+                area.touches(item(100, 51), 25),
+                "an item sticking out into the band"
+            );
 
-            // 領域を持たない（`GetUpdateRgn` が使えなかった）ときは外接矩形へ落ちる
-            // ＝ #1660 までの挙動。同じ項目を描いてしまう側なので表示は変わらない。
+            // With no region (`GetUpdateRgn` was unusable) it falls back to the bounding rectangle
+            // = the behavior up to #1660. It is the side that draws the same item, so the display
+            // does not change.
             let bounds_only = PaintArea {
                 bounds,
                 region: None,
@@ -3327,20 +3615,33 @@ mod tests {
 
     #[test]
     fn only_items_that_overlap_the_dirty_rect_are_drawn() {
-        // 完全に外（左上・右下）。
+        // Completely outside (upper left, lower right).
         assert!(!touches(item(0, 0), DIRTY, 0));
         assert!(!touches(item(300, 300), DIRTY, 0));
-        // 辺で接するだけ＝掛かっていない（更新矩形は半開区間）。ここを `>=` にすると、
-        // 1 セルの無効化で必ず隣の 1 列・1 行も描き直すことになる。
-        assert!(!touches(item(50, 100), DIRTY, 0), "右端が left と一致");
-        assert!(!touches(item(200, 100), DIRTY, 0), "左端が right と一致");
-        assert!(!touches(item(100, 50), DIRTY, 0), "下端が top と一致");
-        assert!(!touches(item(100, 200), DIRTY, 0), "上端が bottom と一致");
-        // 1px 重なれば掛かっている。
+        // Merely meeting at an edge = not touching (the update rectangle is a half-open interval).
+        // If this were `>=`, the invalidation of one cell would always redraw the neighboring
+        // column and row too.
+        assert!(
+            !touches(item(50, 100), DIRTY, 0),
+            "the right edge equals left"
+        );
+        assert!(
+            !touches(item(200, 100), DIRTY, 0),
+            "the left edge equals right"
+        );
+        assert!(
+            !touches(item(100, 50), DIRTY, 0),
+            "the bottom edge equals top"
+        );
+        assert!(
+            !touches(item(100, 200), DIRTY, 0),
+            "the top edge equals bottom"
+        );
+        // Overlapping by 1px is touching.
         assert!(touches(item(51, 100), DIRTY, 0));
         assert!(touches(item(199, 199), DIRTY, 0));
         assert!(touches(item(100, 51), DIRTY, 0));
-        // 内側・跨ぎ。
+        // Inside, and straddling.
         assert!(touches(item(120, 120), DIRTY, 0));
         assert!(touches(
             Rect {
@@ -3356,17 +3657,18 @@ mod tests {
 
     #[test]
     fn an_item_that_bleeds_into_the_dirty_rect_is_still_drawn() {
-        // 隅バッジ（#887）は項目の矩形の外へ出る。余裕を足した側だけが掛かる位置に置いて、
-        // 余裕 0 では飛ばされ、余裕 5 では描かれることを対にする——ここを取り違えると、
-        // 隣の項目だけを無効化したコマでバッジが消える。
-        let just_outside = item(45, 100); // 右端 95、更新矩形の左端 100 の 5px 手前
+        // A corner badge (#887) goes outside the item's rectangle. Place the item where only the
+        // side with the margin added touches, and pair "skipped with margin 0" with "drawn with
+        // margin 5" — if this is mixed up, the badge disappears in a frame that invalidated only
+        // the neighboring item.
+        let just_outside = item(45, 100); // right edge 95, 5px before the update rectangle's left edge 100
         assert!(!touches(just_outside, DIRTY, 0));
         assert!(
             !touches(just_outside, DIRTY, 5),
-            "余裕ちょうどでは接するだけ"
+            "with exactly the margin it merely meets"
         );
         assert!(touches(just_outside, DIRTY, 6));
-        // 上下も同じ規則で効く。
+        // The same rule applies vertically.
         let above = item(100, 45);
         assert!(!touches(above, DIRTY, 0));
         assert!(touches(above, DIRTY, 6));
@@ -3375,11 +3677,13 @@ mod tests {
     #[test]
     fn a_corner_badge_never_leaves_the_icon_box_by_more_than_the_bleed() {
         use crate::application::item_model::OverlayCorner;
-        // 「掛からない項目を飛ばしてよい」根拠そのもの。バッジの径・重ねの間隔・枠に収める
-        // 個数（`draw_overlays` の `fits`）と、余裕 `overlay_bleed` が同じ幾何から出ている
-        // ことを固定する。径だけ変えて余裕を変え忘れると、ここが落ちる。
+        // The very grounds for "items that do not touch may be skipped". It pins that the badge
+        // diameter, the overlap spacing, the number that fit in the frame (`fits` of
+        // `draw_overlays`) and the margin `overlay_bleed` come from the same geometry. If only the
+        // diameter is changed and the margin is forgotten, this fails.
         for dpi in [96_u32, 120, 144, 192, 240] {
-            // 詳細表示のアイコン枠（16 論理 px）とグリッドの 3 段（96 / 144 / 192）。
+            // The icon frame of the Details display (16 logical px) and the 3 tiers of the grid
+            // (96 / 144 / 192).
             for icon_px in [16, 96, 144, 192] {
                 let size = icon_px * dpi as i32 / 96;
                 let icon = RECT {
@@ -3389,7 +3693,7 @@ mod tests {
                     bottom: 60 + size,
                 };
                 let bleed = overlay_bleed(dpi);
-                // `draw_overlays` が実際に描く個数（枠幅に収まるぶん）。
+                // The number `draw_overlays` actually draws (as many as fit in the frame width).
                 let fits = (size / overlay_step(dpi) + 1).max(1);
                 for corner in [
                     OverlayCorner::TopLeft,
@@ -3404,7 +3708,7 @@ mod tests {
                                 && b.top >= icon.top - bleed
                                 && b.right <= icon.right + bleed
                                 && b.bottom <= icon.bottom + bleed,
-                            "バッジが余裕 {bleed} を超えてはみ出した \
+                            "the badge stuck out beyond the margin {bleed} \
                              (dpi={dpi}, icon={icon_px}, {corner:?}, i={i}): {b:?} ⊄ {icon:?}"
                         );
                     }
@@ -3416,9 +3720,10 @@ mod tests {
     #[test]
     fn a_corner_badge_really_does_leave_the_row() {
         use crate::application::item_model::OverlayCorner;
-        // 対照: 余裕がそもそも要るのか。詳細表示は行高 20・アイコン 16（上下の余白 2）で、
-        // 上隅のバッジは**行の外**へ出る。ここが成り立たなくなったら（バッジが枠の内側へ
-        // 収まる設計に変わったら）余裕は不要になり、上のテストは何も守らなくなる。
+        // Control: is the margin needed at all? The Details display has a row height of 20 and an
+        // icon of 16 (2 of margin above and below), and the badge at an upper corner goes **outside
+        // the row**. If this stops holding (if the design changes so that the badge fits inside the
+        // frame), the margin becomes unnecessary and the test above protects nothing.
         let dpi = 96;
         let row_top = 100;
         let icon = RECT {
@@ -3428,35 +3733,39 @@ mod tests {
             bottom: row_top + 18,
         };
         let b = overlay_badge_rect(OverlayCorner::TopLeft, icon, 0, dpi);
-        assert!(b.top < row_top, "バッジが行の外へ出ていない: {b:?}");
+        assert!(
+            b.top < row_top,
+            "the badge does not go outside the row: {b:?}"
+        );
         assert!(
             row_top - b.top <= overlay_bleed(dpi),
-            "余裕が足りない: {b:?}"
+            "the margin is insufficient: {b:?}"
         );
     }
 
     #[test]
     fn dim_toward_blends_each_channel_at_50_percent() {
-        // 白を黒背景へ 50% 寄せると各チャンネル 0x7F。
+        // Moving white 50% toward a black background gives 0x7F in each channel.
         assert_eq!(
             dim_toward(COLORREF(0x00FF_FFFF), COLORREF(0)).0,
             0x007F_7F7F
         );
-        // 同色どうしは不変（自分自身への 50% ブレンド）。
+        // The same color is unchanged (a 50% blend with itself).
         assert_eq!(
             dim_toward(COLORREF(0x0012_3456), COLORREF(0x0012_3456)).0,
             0x0012_3456
         );
-        // COLORREF は 0x00BBGGRR。R=0xFF のみを黒背景へ寄せると 0x7F が R チャンネルへ入る。
+        // COLORREF is 0x00BBGGRR. Moving only R=0xFF toward a black background puts 0x7F into the R
+        // channel.
         assert_eq!(
             dim_toward(COLORREF(0x0000_00FF), COLORREF(0)).0,
             0x0000_007F
         );
     }
 
-    /// stale なセルだけ `dim_toward` へ寄る。stale でなければ `base` をそのまま返す——
-    /// ここが `stale` を無視して常に寄せる変異を入れると、他の列（stale でない）まで
-    /// 薄く描かれてしまう。
+    /// Only a stale cell moves toward `dim_toward`. If it is not stale, `base` is returned as it
+    /// is — if a mutation that ignores `stale` and always moves it were put in here, even the other
+    /// columns (which are not stale) would be drawn faintly.
     #[test]
     fn stale_cell_color_only_dims_when_stale() {
         let base = COLORREF(0x0000_00FF);
@@ -3464,28 +3773,29 @@ mod tests {
         assert_eq!(
             stale_cell_color(base, bg, false).0,
             base.0,
-            "stale でなければ base のまま（他の列の色を変えてはいけない）"
+            "if not stale it stays base (the color of other columns must not be changed)"
         );
         assert_eq!(
             stale_cell_color(base, bg, true).0,
             dim_toward(base, bg).0,
-            "stale なら dim_toward と同じ結果になるべき"
+            "if stale it should give the same result as dim_toward"
         );
         assert_ne!(
             stale_cell_color(base, bg, true).0,
             base.0,
-            "stale なのに色が変わっていない"
+            "the color has not changed even though it is stale"
         );
     }
 
-    // ---- グリッドのラベルの中間省略（#1554）と 1 行運用（#1624）----
+    // ---- The middle ellipsis of the grid label (#1554) and the one-line operation (#1624) ----
     //
-    // ここだけは擬似メジャーではなく**実フォント**で測る。規則そのもの（幅に収まるまで語幹を
-    // 削る）は `presentation::text_ellipsis` の純粋テストが押さえているので、ここが確かめるのは
-    // 「実際の描画フラグで描いたラベルが枠 1 行に収まる」——グリッドへ名前列と同じ規則を
-    // 流用してよい根拠そのもの。
+    // Only here do we measure with a **real font** rather than a pseudo measure. The rule itself
+    // (trimming the stem until it fits the width) is covered by the pure tests of
+    // `presentation::text_ellipsis`, so what this confirms is "a label drawn with the real drawing
+    // flags fits in one line of the frame" — the very grounds for reusing the same rule as the Name
+    // column for the grid.
 
-    /// タイプランプの Body（一覧本文）を選んだメモリ DC で `f` を走らせる。
+    /// Runs `f` on a memory DC that has selected the Body of the type ramp (the list body).
     fn with_body_font<R>(f: impl FnOnce(HDC) -> R) -> R {
         unsafe {
             let hdc = CreateCompatibleDC(None);
@@ -3499,9 +3809,10 @@ mod tests {
         }
     }
 
-    /// 幅 `width` で折り返したときに必要な (幅, 高さ)。フラグはラベルの描画と同じ
-    /// （`DT_END_ELLIPSIS` だけは外す——付けたまま測ると幅が枠へ丸められ、はみ出しているのか
-    /// 収まっているのかが分からなくなる。実測: 幅 168 の名前が 93 として返る）。
+    /// The (width, height) needed when wrapped at the width `width`. The flags are the same as the
+    /// label drawing (only `DT_END_ELLIPSIS` is removed — measured with it left on, the width is
+    /// rounded to the frame and you cannot tell whether it overflows or fits. Measured: a name of
+    /// width 168 comes back as 93).
     fn wrapped_extent(hdc: HDC, text: &str, width: i32) -> (i32, i32) {
         let mut rect = RECT {
             left: 0,
@@ -3520,10 +3831,11 @@ mod tests {
         (rect.right - rect.left, rect.bottom - rect.top)
     }
 
-    /// 幅 `width` の枠へ**実際の描画フラグ**でラベルを描くのに要する高さ（#1624）。
+    /// The height needed to draw a label into a frame of width `width` with **the real drawing
+    /// flags** (#1624).
     ///
-    /// フラグは [`grid_label_format`] を通す——テストが自前で `DT_*` を並べると、実装から
-    /// `DT_SINGLELINE` が消えてもここは 1 行のままで緑になる。
+    /// The flags go through [`grid_label_format`] — if the test lined up its own `DT_*`, it would
+    /// stay at one line and green even if `DT_SINGLELINE` disappeared from the implementation.
     fn label_extent(hdc: HDC, text: &str, width: i32) -> i32 {
         let mut rect = RECT {
             left: 0,
@@ -3542,11 +3854,11 @@ mod tests {
         rect.bottom - rect.top
     }
 
-    /// グリッドのラベル幅（96 DPI）。`IconSize` の 3 段（枠 96 / 144 / 192）＋左右の余白から
-    /// [`grid_label_rect`] が作る幅と一致する。
+    /// The grid label widths (96 DPI). They match the width that [`grid_label_rect`] makes from the
+    /// 3 tiers of `IconSize` (frames 96 / 144 / 192) plus the margins at the left and right.
     const GRID_LABEL_WIDTHS: [i32; 3] = [112, 160, 208];
 
-    /// どの段の幅にも収まらない長さの名前と、残るべき拡張子。
+    /// Names too long to fit the width of any tier, and the extension that must remain.
     const LONG_NAMES: [(&str, &str); 4] = [
         (
             "very-long-report-name-for-the-2026-fiscal-year-final.txt",
@@ -3566,67 +3878,77 @@ mod tests {
         ),
     ];
 
-    /// 実際に描くフラグでラベルを描いたとき、必要な高さが**枠 1 行ぶんで足りる**（#1624）。
+    /// When a label is drawn with the real drawing flags, the height needed is **enough for one
+    /// line of the frame** (#1624).
     ///
-    /// 旧実装はラベル枠を 96 DPI 基準の 34px（＝ #535 当時のフォントの 2 行ぶん）で固定し、
-    /// `DT_WORDBREAK` で折り返していた。Body 14px の行高 19px では 2 行 = 38px が枠に入らず、
-    /// 2 行目が下端で縦に切られる。ここでは
+    /// The old implementation fixed the label frame at 34px relative to 96 DPI (= two lines of the
+    /// font at the time of #535) and wrapped with `DT_WORDBREAK`. With the Body 14px row height of
+    /// 19px, 2 lines = 38px do not fit the frame, and the 2nd line is cut off vertically at the
+    /// bottom edge. Here we pair
     ///
-    /// - 対照として、折り返しを許すと 1 行に収まらない名前であることを先に確かめ（これが
-    ///   無いと「元から 1 行の名前」で緑になり、検査が何も守らない）、
-    /// - 実際の描画フラグ（[`grid_label_format`]）では行高ちょうどで収まり、
-    /// - 詰めた文字列は拡張子（#1554）を残したまま単一行の幅に収まる
+    /// - as a control, first confirming that the name does not fit in one line if wrapping is
+    ///   allowed (without this it would be green with "a name that was one line from the start" and
+    ///   the check would protect nothing),
+    /// - that with the real drawing flags ([`grid_label_format`]) it fits exactly in the row
+    ///   height, and
+    /// - that the fitted string fits in the single-line width while keeping the extension (#1554)
     ///
-    /// ことを対にする。**詰めないフォルダー名（#1554 は `is_dir` で早期 return する）まで
-    /// 対象に含める**——実機で切れていたのはまさにその経路。
+    /// together. **Folder names that are not fitted (#1554 returns early on `is_dir`) are included
+    /// in the targets** — that was exactly the route that was cut off on a real machine.
     #[test]
     fn a_grid_label_is_drawn_on_a_single_line() {
         with_body_font(|hdc| {
             let lh = unsafe { crate::presentation::text_draw::line_height(hdc) };
-            assert!(lh > 0, "行高が測れていない");
-            // 空白入り・日本語のフォルダー名（詰めない側）。`_`/`-` 区切りは元から折れないので
-            // 対照にならない。
+            assert!(lh > 0, "the row height was not measured");
+            // Folder names with whitespace / in Japanese (the side that is not fitted). Names
+            // delimited by `_`/`-` do not wrap to begin with, so they would not be a control.
             const WRAPPING_FOLDERS: [&str; 2] = [
                 "Annual Report 2026 Final Version For The Fiscal Committee",
                 "とても長い日本語のフォルダー名です2026年度の集計結果と補足資料",
             ];
             for width in GRID_LABEL_WIDTHS {
                 for (name, ext) in LONG_NAMES {
-                    // 対照: 詰める前は枠に収まっていない（横へはみ出すか、折り返せば 2 行以上）。
-                    // これが無いと「元から収まっていた」名前で緑になり、検査が何も守らない。
+                    // Control: before fitting, it does not fit the frame (it overflows sideways, or
+                    // wraps to 2 or more lines). Without this it would be green with a name that
+                    // "fit from the start" and the check would protect nothing.
                     let (raw_w, raw_h) = wrapped_extent(hdc, name, width);
                     assert!(
                         raw_w > width || raw_h > lh,
-                        "元の名前が幅 {width} に収まっている＝検査の対象になっていない: {name}"
+                        "the original name fits width {width} = not a target of the check: {name}"
                     );
                     let fitted = fit_name_for_width(hdc, name, width, false)
-                        .unwrap_or_else(|| panic!("幅 {width} で詰められていない: {name}"));
+                        .unwrap_or_else(|| panic!("not fitted at width {width}: {name}"));
                     assert!(
                         fitted.ends_with(ext),
-                        "拡張子が残っていない（幅 {width}）: {fitted}"
+                        "the extension did not remain (width {width}): {fitted}"
                     );
-                    // 詰める判定に使った尺度（単一行の幅）そのもので枠に収まる。
+                    // It fits the frame by the very measure used for the fitting decision (the
+                    // single-line width).
                     let single =
                         unsafe { crate::presentation::text_draw::measure_width(hdc, &fitted) };
-                    assert!(single <= width, "単一行で幅 {width} を超えた: {fitted}");
+                    assert!(
+                        single <= width,
+                        "exceeded width {width} on a single line: {fitted}"
+                    );
                     assert_eq!(
                         label_extent(hdc, &fitted, width),
                         lh,
-                        "詰めたラベルが 1 行に収まらない（幅 {width}）: {fitted}"
+                        "the fitted label does not fit in one line (width {width}): {fitted}"
                     );
                 }
                 for name in WRAPPING_FOLDERS {
-                    // 対照: 折り返しを許すと 2 行以上になる＝旧実装で切れていた名前。
+                    // Control: if wrapping is allowed it becomes 2 or more lines = a name that was
+                    // cut off in the old implementation.
                     assert!(
                         wrapped_extent(hdc, name, width).1 > lh,
-                        "折り返しても 1 行のまま＝対照になっていない（幅 {width}）: {name}"
+                        "still one line even when wrapped = not a control (width {width}): {name}"
                     );
-                    // フォルダーは詰めない（#1554）。それでも枠 1 行に収まる。
+                    // A folder is not fitted (#1554). It still fits in one line of the frame.
                     assert_eq!(fit_name_for_width(hdc, name, width, true), None);
                     assert_eq!(
                         label_extent(hdc, name, width),
                         lh,
-                        "フォルダー名が 1 行に収まらない（幅 {width}）: {name}"
+                        "the folder name does not fit in one line (width {width}): {name}"
                     );
                 }
             }
@@ -3635,8 +3957,8 @@ mod tests {
 
     #[test]
     fn a_grid_label_that_fits_is_left_alone() {
-        // 収まる名前は詰めない（`None` = 元の名前をそのまま描く）。ここが `Some` を返すように
-        // なると、収まっているのに `…` が入る。
+        // A name that fits is not fitted (`None` = draw the original name as it is). If this
+        // started returning `Some`, an `…` would be put in even though it fits.
         with_body_font(|hdc| {
             for width in GRID_LABEL_WIDTHS {
                 assert_eq!(fit_name_for_width(hdc, "a.txt", width, false), None);
@@ -3646,9 +3968,10 @@ mod tests {
 
     #[test]
     fn a_folder_label_falls_back_to_end_ellipsis() {
-        // フォルダーは拡張子という概念が無い。`v1.2` のような名前の途中を削るのは改悪なので、
-        // 名前列（#1470）と同じく末尾省略へ倒す。同じ名前でもファイルなら詰まることを対にして
-        // 確かめる——`is_dir` を見なくなっても片方だけでは気付けない。
+        // A folder has no concept of an extension. Cutting out the middle of a name such as `v1.2`
+        // is a regression, so, as with the Name column (#1470), it falls to the end ellipsis. We
+        // pair it with the fact that the same name as a file is fitted — if `is_dir` stopped being
+        // looked at, one side alone would not notice.
         with_body_font(|hdc| {
             let name = "very-long-folder-name-for-the-2026-fiscal-year.v1.2";
             assert_eq!(fit_name_for_width(hdc, name, 112, true), None);
@@ -3656,8 +3979,9 @@ mod tests {
         });
     }
 
-    /// 名前セルの固定分（インデント以外の左オフセット）。#1907 の実測 `text.left = 24*level + 55`
-    /// が拠って立つ値なので、積み上げを変えたらここで落ちる。
+    /// The fixed part of the Name cell (the left offset other than the indent). It is the value
+    /// that the measured `text.left = 24*level + 55` of #1907 rests on, so changing the
+    /// accumulation fails here.
     #[test]
     fn the_name_cell_fixed_offset_matches_the_measured_constant() {
         assert_eq!(name_cell_fixed_width(96), 4 + 13 + 4 + 16 + 4);
@@ -3668,15 +3992,17 @@ mod tests {
         );
     }
 
-    /// 深い階層でもインデントは名前テキストを食い尽くさない（#1907）。
+    /// Even in a deep hierarchy the indent does not eat up the name text (#1907).
     ///
-    /// 144 DPI・ツリー幅 318px（実測時のペイン幅）で測る。叩くのは幾何が実際に通す
-    /// [`name_cell_indent`]——`name_cell_geometry` は `ViewState` を要るので単体では呼べないが、
-    /// インデントを決める判断はこの 1 関数に閉じているので、ここが頭打ちを外す変異を受け止める。
+    /// Measured at 144 DPI and a tree width of 318px (the pane width at the time of measurement).
+    /// What is hit is [`name_cell_indent`], which the geometry really goes through —
+    /// `name_cell_geometry` needs a `ViewState` and cannot be called in a unit test, but the
+    /// decision that determines the indent is confined to this one function, so a mutation that
+    /// removes the cap is caught here.
     ///
-    /// 頭打ちが無い側（`raw`）は **level 11 で残り幅が負**になり、`draw_name_text` が
-    /// `right <= left` で描画を打ち切る＝ラベルも `EDIT` も 1px も出ない
-    /// （実機で level 11/12 が無表示・level 10 は「…」だけ）。
+    /// The side without the cap (`raw`) has **a negative remaining width at level 11**, and
+    /// `draw_name_text` aborts the drawing on `right <= left` = neither the label nor the `EDIT`
+    /// shows even 1px (on a real machine levels 11/12 showed nothing and level 10 showed only "…").
     #[test]
     fn a_deep_tree_indent_keeps_a_minimum_name_width() {
         const DPI: i32 = 144;
@@ -3684,7 +4010,7 @@ mod tests {
         let fixed = name_cell_fixed_width(DPI as u32);
         let min_text = NAME_MIN_TEXT_WIDTH * DPI / 96;
         let indent_per = INDENT_PER_LEVEL * DPI / 96;
-        // `name_cell_geometry` の text.left / text.right と同じ引き算。
+        // The same subtraction as the text.left / text.right of `name_cell_geometry`.
         let text_width = |indent: i32| COL_WIDTH - CELL_PADDING - fixed - indent;
 
         for level in 0..20i32 {
@@ -3692,30 +4018,36 @@ mod tests {
             let indent = name_cell_indent(DPI as u32, COL_WIDTH, raw);
             assert!(
                 text_width(indent) >= min_text,
-                "level {level}: 頭打ち後の残り幅が最小幅を割った"
+                "level {level}: the remaining width after the cap fell below the minimum width"
             );
-            // 収まる階層は素のインデントのまま（浅い側で段差が読めなくならない）。
+            // A hierarchy that fits keeps the plain indent (steps do not become unreadable on the
+            // shallow side).
             if text_width(raw) >= min_text {
-                assert_eq!(indent, raw, "level {level}: 収まる階層まで頭打ちにした");
+                assert_eq!(
+                    indent, raw,
+                    "level {level}: capped even a hierarchy that fits"
+                );
             }
         }
 
-        // 頭打ちが要る理由（実測と一致することを式で固定する）。上のループはこの 2 行が
-        // 示す状態を `name_cell_indent` が防いでいることを見ている。
+        // The reason the cap is needed (pinned by expression to match the measurement). The loop
+        // above checks that `name_cell_indent` prevents the state these 2 lines show.
         assert!(
             text_width(11 * indent_per) <= 0,
-            "level 11 の素のインデントは残り幅を 0 以下にする"
+            "the plain indent of level 11 makes the remaining width 0 or below"
         );
         assert!(
             text_width(10 * indent_per) < min_text,
-            "level 10 は「…」だけ"
+            "level 10 shows only \"…\""
         );
     }
 
-    /// 名前列が固定分＋最小テキスト幅に満たないときも、インデントは負にならない（#1907）。
+    /// Even when the Name column is narrower than the fixed part + the minimum text width, the
+    /// indent does not go negative (#1907).
     ///
-    /// `col_width = 0` は列幅を測る側（`autofit`）が `text.left` を引くために渡す値。
-    /// そこは `level = 0` なので頭打ちの有無で `text.left` は変わらない。
+    /// `col_width = 0` is the value passed by the side that measures the column width (`autofit`)
+    /// in order to subtract `text.left`. There `level = 0`, so `text.left` does not change with or
+    /// without the cap.
     #[test]
     fn a_narrow_name_column_gets_no_indent_instead_of_a_negative_one() {
         for col_width in [0, 50, 85] {
@@ -3723,27 +4055,29 @@ mod tests {
             assert_eq!(
                 name_cell_indent(96, col_width, 10 * INDENT_PER_LEVEL),
                 0,
-                "col_width={col_width}: 余地が無ければインデントを付けない"
+                "col_width={col_width}: no indent is applied if there is no room"
             );
         }
-        // 余地があるぶんだけは効く（下限へ張り付いたままにならない）。
+        // It takes effect by exactly the room there is (it does not stay stuck at the lower bound).
         assert_eq!(name_cell_indent(96, 200, 10 * INDENT_PER_LEVEL), 115);
-        // 上限より浅い階層はそのまま。
+        // A hierarchy shallower than the upper limit is left as it is.
         assert_eq!(name_cell_indent(96, 200, 3 * INDENT_PER_LEVEL), 48);
     }
 
-    /// 名前列の下限幅ちょうどで、テキストへ最小幅がまるごと残る（#1911）。
+    /// At exactly the lower-bound width of the Name column, the whole minimum width remains for the
+    /// text (#1911).
     ///
-    /// 下限を 1px 割ると最小幅を満たせない——**その 1px が「借りてきた `COL_MIN_WIDTH`」と
-    /// 「名前セルの下限」を別物にしている**ことの検査。実測（96 DPI・列幅 40）ではここが
-    /// 一致しておらず、テキスト幅が −5 になって名前ラベルも `EDIT` も出なかった。
+    /// Below the lower bound by 1px, the minimum width cannot be satisfied — a check that **that
+    /// 1px makes the "borrowed `COL_MIN_WIDTH`" and the "lower bound of the Name cell" different
+    /// things**. In the measurement (96 DPI, column width 40) they did not match here, the text
+    /// width became −5, and neither the name label nor the `EDIT` showed.
     #[test]
     fn the_name_column_minimum_width_leaves_the_whole_minimum_text_width() {
         for dpi in [96u32, 120, 144, 192] {
             let d = dpi as i32;
             let min_w = name_col_min_width(dpi);
             let min_text = NAME_MIN_TEXT_WIDTH * d / 96;
-            // `name_cell_geometry` の text.left / text.right と同じ引き算。
+            // The same subtraction as the text.left / text.right of `name_cell_geometry`.
             let text_width = |col_width: i32| {
                 col_width
                     - CELL_PADDING
@@ -3753,64 +4087,68 @@ mod tests {
             assert_eq!(
                 text_width(min_w),
                 min_text,
-                "dpi={dpi}: 下限幅でテキストへ最小幅が残らない"
+                "dpi={dpi}: the minimum width does not remain for the text at the lower-bound width"
             );
             assert!(
                 text_width(min_w - 1) < min_text,
-                "dpi={dpi}: 下限が 1px 緩い（もっと狭くても最小幅を満たしている）"
+                "dpi={dpi}: the lower bound is 1px loose (the minimum width is satisfied even when narrower)"
             );
-            // 深い階層でも下限幅ならインデントは付かない（頭打ちの境界と同じ点・#1907）。
+            // Even in a deep hierarchy no indent is applied at the lower-bound width (the same
+            // point as the boundary of the cap, #1907).
             assert_eq!(
                 name_cell_indent(dpi, min_w, 10 * INDENT_PER_LEVEL * d / 96),
                 0
             );
         }
-        // 96 DPI の実測値を式で固定する: 4(padding) + 41(fixed) + 40(min_text)。
+        // Pin the 96 DPI measured value by expression: 4 (padding) + 41 (fixed) + 40 (min_text).
         assert_eq!(name_col_min_width(96), 85);
     }
 
-    /// 列幅が下限に満たなくても、名前テキストの矩形は反転しない（#1911）。
+    /// Even when the column width is below the lower bound, the name text rectangle is not inverted
+    /// (#1911).
     ///
-    /// 列幅を押さえられない経路がツリーに残る（`col_width = client_width`）ので、幾何の側でも
-    /// 受ける。反転した矩形は `draw_name_text` が捨てるだけで済まず、
-    /// [`inline_edit::edit_rect`] 経由で `CreateWindowExW` に**負の幅**が渡る
-    /// （実測: 96 DPI・列幅 40 で `EDIT` の幅が 0 になった）。
+    /// A route that cannot hold the column width remains in the tree (`col_width = client_width`),
+    /// so the geometry side takes it too. An inverted rectangle is not something `draw_name_text`
+    /// can simply discard; a **negative width** is passed to `CreateWindowExW` through
+    /// [`inline_edit::edit_rect`] (measured: at 96 DPI and a column width of 40 the width of the
+    /// `EDIT` became 0).
     ///
     /// [`inline_edit::edit_rect`]: super::super::inline_edit
     #[test]
     fn a_narrow_name_column_never_yields_an_inverted_text_rect() {
-        const TEXT_LEFT: i32 = 41; // 96 DPI の fixed（level 0・col_x = 0）
+        const TEXT_LEFT: i32 = 41; // the fixed part at 96 DPI (level 0, col_x = 0)
         for col_width in 0..=120 {
             let right = name_text_right(0, col_width, TEXT_LEFT);
             assert!(
                 right >= TEXT_LEFT,
-                "col_width={col_width}: 矩形が反転した（right={right} < left={TEXT_LEFT}）"
+                "col_width={col_width}: the rectangle inverted (right={right} < left={TEXT_LEFT})"
             );
         }
-        // 余地があるときは素の右端のまま（正規化が広い側まで食い込まない）。
+        // When there is room, the plain right edge is kept (the normalization does not bite into
+        // the wide side).
         assert_eq!(name_text_right(0, 240, TEXT_LEFT), 236);
         assert_eq!(name_text_right(100, 240, TEXT_LEFT), 336);
     }
 
-    // ---- インクリメンタルサーチの一致範囲ハイライト（#1469 M2）----
+    // ---- The match range highlight of the incremental search (#1469 M2) ----
 
-    /// [`highlight_fill_x_range`] の x0/x1 が一致範囲のバイトオフセットどおりに測定関数を
-    /// 呼ぶ（純関数・擬似メジャー）。
+    /// The x0/x1 of [`highlight_fill_x_range`] call the measurement function exactly at the byte
+    /// offsets of the match range (a pure function, a pseudo measure).
     #[test]
     fn highlight_fill_x_range_uses_the_span_boundaries() {
-        // 擬似メジャー: 1 バイト = 幅 1（ASCII 前提）。
+        // Pseudo measure: 1 byte = width 1 (assuming ASCII).
         let measure = |s: &str| s.len() as i32;
         let (x0, x1) =
             highlight_fill_x_range("kessan.txt", 0..4, 10, 300, TextAlign::Left, measure)
-                .expect("一致あり");
+                .expect("there is a match");
         assert_eq!(
             (x0, x1),
             (10, 14),
-            "text_left からのオフセットが一致範囲どおり"
+            "the offset from text_left follows the match range"
         );
     }
 
-    /// 空範囲・範囲外は塗らない。
+    /// An empty range or an out-of-range one is not painted.
     #[test]
     fn highlight_fill_x_range_rejects_empty_or_out_of_bounds_spans() {
         let measure = |s: &str| s.len() as i32;
@@ -3824,39 +4162,40 @@ mod tests {
         );
     }
 
-    /// グリッドのラベル（`DT_CENTER`）は、収まる文字列なら中央寄せぶん右へずらす。
+    /// A grid label (`DT_CENTER`) is shifted right by the centering amount if the string fits.
     #[test]
     fn highlight_fill_x_range_centers_a_fitting_label() {
         let measure = |s: &str| s.len() as i32;
-        // 幅 100 の枠に 10 文字（幅 10）→ 左端は 45。
+        // 10 characters (width 10) in a frame of width 100 → the left edge is 45.
         assert_eq!(
             highlight_fill_x_range("kessan.txt", 0..4, 0, 100, TextAlign::Center, measure),
             Some((45, 49))
         );
     }
 
-    /// 枠に収まらず `DT_END_ELLIPSIS` で末尾省略される文字列（フォルダー名など）は、中央寄せでも
-    /// 左端から描かれる。一致範囲は省略記号より左の見えている部分で切り、見えない部分だけに
-    /// 当たったら塗らない。中央寄せの補正をそのまま掛けると左端より左へずれて、別の文字を塗る
-    /// （#1469 セルフレビュー）。
+    /// A string that does not fit the frame and is end-elided by `DT_END_ELLIPSIS` (a folder name,
+    /// etc.) is drawn from the left edge even when centered. The match range is cut at the visible
+    /// part to the left of the ellipsis, and is not painted if it hits only the invisible part.
+    /// Applying the centering correction as it is would shift it left of the left edge and paint a
+    /// different character (#1469 self-review).
     #[test]
     fn highlight_fill_x_range_clips_an_end_ellipsized_label() {
         let measure = |s: &str| s.len() as i32;
-        let long = "a-very-long-folder-name-kessan-2026"; // 35 文字、枠は 20
+        let long = "a-very-long-folder-name-kessan-2026"; // 35 characters, the frame is 20
         for align in [TextAlign::Left, TextAlign::Center] {
-            // 先頭の一致は左端から。
+            // A match at the head starts from the left edge.
             assert_eq!(
                 highlight_fill_x_range(long, 0..6, 0, 20, align, measure),
                 Some((0, 6)),
                 "{align:?}"
             );
-            // 省略記号（幅 3）を跨ぐ一致は 20 - 3 = 17 で切る。
+            // A match straddling the ellipsis (width 3) is cut at 20 - 3 = 17.
             assert_eq!(
                 highlight_fill_x_range(long, 12..23, 0, 20, align, measure),
                 Some((12, 17)),
                 "{align:?}"
             );
-            // 省略で見えない部分だけに当たったら塗らない。
+            // A match that hits only the part invisible because of the elision is not painted.
             assert_eq!(
                 highlight_fill_x_range(long, 24..30, 0, 20, align, measure),
                 None,
@@ -3865,36 +4204,42 @@ mod tests {
         }
     }
 
-    /// 行ボックスがセルより低ければ、帯はセルの縦中央に行の高さぶん置かれる（#2325）。
+    /// If the line box is lower than the cell, the band is placed at the vertical center of the
+    /// cell with the height of the line (#2325).
     #[test]
     fn highlight_band_y_centers_line_in_cell() {
-        // セル 0..24（中央 12）に行高 16 → 4..20。
+        // A line height of 16 in the cell 0..24 (center 12) → 4..20.
         assert_eq!(highlight_band_y(0, 24, 16), (4, 20));
-        // セルの上端が 0 でなくても中央基準（100..124 → 104..120）。
+        // Even if the top of the cell is not 0, the center is the basis (100..124 → 104..120).
         assert_eq!(highlight_band_y(100, 124, 16), (104, 120));
-        // 行高が奇数なら、切り捨てた半分だけ上へ寄せるので余りの 1px は下側に付く（12 - 7 = 5）。
+        // If the line height is odd, the truncated half is moved up, so the remaining 1px goes to
+        // the lower side (12 - 7 = 5).
         assert_eq!(highlight_band_y(0, 24, 15), (5, 20));
     }
 
-    /// 行ボックスがセルより高ければ、帯はセルの上下で切られてセルちょうどになる。塗りと
-    /// ハイコントラストの下線は同じ帯を使うので、下線の下端もセルの下端に揃う（#2325）。
+    /// If the line box is taller than the cell, the band is cut at the top and bottom of the cell
+    /// and becomes exactly the cell. The fill and the high-contrast underline use the same band, so
+    /// the bottom edge of the underline also aligns with the bottom edge of the cell (#2325).
     #[test]
     fn highlight_band_y_clips_to_cell_when_line_is_taller() {
         assert_eq!(highlight_band_y(0, 24, 30), (0, 24));
         assert_eq!(highlight_band_y(100, 110, 25), (100, 110));
     }
 
-    /// グリッドのラベル矩形は、描画に選ぶフォント（`state.font`）の 1 行の行ボックスそのもの
-    /// （#2329）。`draw_grid_cell` はこれを前提に、一致範囲の帯へ矩形の上下端をそのまま使う
-    /// （[`highlight_band_y`] は通さない）。落ちるのは次のどちらかで、どちらも帯が文字の
-    /// 行ボックスから外れる:
+    /// The grid label rectangle is itself the one-line line box of the font chosen for drawing
+    /// (`state.font`) (#2329). On that premise, `draw_grid_cell` uses the top and bottom edges of
+    /// the rectangle as they are for the band of the match range (it does not go through
+    /// [`highlight_band_y`]). It fails in either of the following cases, and in both the band
+    /// drifts off the line box of the text:
     ///
-    /// - 矩形の高さだけを広げた／狭めた（帯が矩形に合わせて伸び縮みし、文字の行とずれる。
-    ///   揃え方によっては文字の位置も動く）、
-    /// - ラベルの行高（`state.label`）を描画と別のフォントから測った。
+    /// - only the height of the rectangle was widened / narrowed (the band stretches and shrinks to
+    ///   the rectangle and drifts from the line of text; depending on the alignment, the position
+    ///   of the text moves too),
+    /// - the row height of the label (`state.label`) was measured from a font different from the
+    ///   one used for drawing.
     ///
-    /// 高さが一致している限り単一行のラベルは揃え方によらず矩形いっぱいに収まるので、
-    /// 書式（[`grid_label_format`]）はここでは縛らない。
+    /// As long as the heights match, a single-line label fills the rectangle regardless of the
+    /// alignment, so the format ([`grid_label_format`]) is not tied down here.
     #[test]
     fn a_grid_label_rect_is_one_line_box_of_the_drawn_font() {
         use crate::presentation::itemviews::item_list_view::ItemListView;
@@ -3920,12 +4265,12 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the verification window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
         let (label_h, drawn_line_h) = unsafe {
-            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            let state = state_mut(view.get_handle()).expect("state exists right after creation");
             let cell = Rect {
                 x: 10,
                 y: 20,
@@ -3933,7 +4278,8 @@ mod tests {
                 height: 200,
             };
             let label = grid_label_rect(state, cell);
-            // 描画（`paint`）と同じく `state.font` を選んだ DC で 1 行の高さを実測する。
+            // As in drawing (`paint`), measure the height of one line on a DC that has selected
+            // `state.font`.
             let hdc = CreateCompatibleDC(None);
             let old = SelectObject(hdc, HGDIOBJ(state.font.0));
             let lh = crate::presentation::text_draw::line_height(hdc);
@@ -3946,22 +4292,26 @@ mod tests {
             let _ = DestroyWindow(host);
         }
 
-        assert!(drawn_line_h > 0, "行高が測れていない");
+        assert!(drawn_line_h > 0, "the row height was not measured");
         assert_eq!(
             label_h, drawn_line_h,
-            "ラベル矩形の高さが描画フォントの 1 行と違う＝矩形を帯に使えない"
+            "the label rectangle height differs from one line of the drawing font = the rectangle cannot be used as the band"
         );
     }
 
-    /// [`highlight_fill_lands_under_matched_chars`] で名前セルを 1 つ描いた結果。
+    /// The result of drawing one Name cell in [`highlight_fill_lands_under_matched_chars`].
     struct NameCellShot {
-        /// 上から下へ並ぶ 32bpp DIB の画素（`COLORREF` と同じ 0x00BBGGRR へ並べ替え済み）。
+        /// The pixels of the 32bpp DIB, lined up from top to bottom (rearranged into the same
+        /// 0x00BBGGRR as `COLORREF`).
         pixels: Vec<COLORREF>,
-        /// 一致範囲の x 範囲（実描画と同じ幾何。ハイライトなしで描いたときは `None`）。
+        /// The x range of the match range (the same geometry as the real drawing; `None` when drawn
+        /// without a highlight).
         span_x: Option<(i32, i32)>,
-        /// 一致範囲の帯の縦範囲（`draw_name_text` と同じ [`highlight_band_y`]。塗りはこの範囲、
-        /// HC の下線はこの下端 2px）。描画と同じ関数から作るので、画素テストが守るのは「描画が
-        /// この帯を使うこと」で、帯の式そのものの正しさは `highlight_band_y_*` の純関数テストが担う。
+        /// The vertical range of the band of the match range (the same [`highlight_band_y`] as
+        /// `draw_name_text`. The fill is this range, and the HC underline is the bottom 2px of it).
+        /// It is made from the same function as the drawing, so what the pixel test protects is
+        /// "the drawing uses this band", and the correctness of the band's expression itself is
+        /// carried by the pure-function tests `highlight_band_y_*`.
         band_y: (i32, i32),
     }
 
@@ -3974,15 +4324,16 @@ mod tests {
         }
     }
 
-    /// 地色（描かれなかった所と区別するための番兵）。
+    /// The ground color (a sentinel to tell it apart from places that were not drawn).
     const SHOT_GROUND: COLORREF = COLORREF(0x00FF_FFFF);
-    /// 名前の文字色。
+    /// The text color of the name.
     const SHOT_TEXT: COLORREF = COLORREF(0x0000_0000);
 
-    /// `state` のフォント・パレット・照合器のまま `draw_name_text` で `name` を描き、画素を返す。
+    /// Draws `name` with `draw_name_text` using the font, palette and matcher of `state` as they
+    /// are, and returns the pixels.
     ///
-    /// 描き先は画面 DC に依存しないメモリ DC＋32bpp の DIB セクション（画面の色深度や
-    /// ロック・スリープに左右されない）。
+    /// The drawing target is a memory DC + a 32bpp DIB section that does not depend on the screen
+    /// DC (it is not affected by the color depth of the screen, a lock or sleep).
     unsafe fn shoot_name_cell(state: &super::ViewState, name: &str, rect: RECT) -> NameCellShot {
         use windows::Win32::Graphics::Gdi::{
             BACKGROUND_MODE, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection,
@@ -3991,13 +4342,14 @@ mod tests {
         };
         unsafe {
             let memdc = CreateCompatibleDC(None);
-            assert!(!memdc.is_invalid(), "メモリ DC を作れない");
+            assert!(!memdc.is_invalid(), "failed to create the memory DC");
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: NameCellShot::WIDTH,
-                    // 上から下へ並ぶ DIB（走査線の向きを気にせず添字で引けるようにする）。
+                    // A top-down DIB (so that it can be indexed without caring about the direction
+                    // of the scan lines).
                     biHeight: -NameCellShot::HEIGHT,
                     biPlanes: 1,
                     biBitCount: 32,
@@ -4007,11 +4359,12 @@ mod tests {
                 ..Default::default()
             };
             let dib = CreateDIBSection(Some(memdc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .expect("DIB を作れない");
+                .expect("failed to create the DIB");
             let old_bmp = SelectObject(memdc, dib.into());
             let old_font = SelectObject(memdc, HGDIOBJ(state.font.0));
-            // 実描画（`paint`）と同じく透過背景で描く。既定の OPAQUE のままだと `DrawTextW` が
-            // 文字の行ボックスへ白の背景矩形を塗り、直前に敷いた一致範囲の塗りを消してしまう。
+            // Draw with a transparent background, as in the real drawing (`paint`). Left at the
+            // default OPAQUE, `DrawTextW` would paint a white background rectangle over the line
+            // box of the text and erase the fill of the match range laid just before.
             SetBkMode(memdc, BACKGROUND_MODE(TRANSPARENT.0));
 
             let ground = CreateSolidBrush(SHOT_GROUND);
@@ -4024,7 +4377,8 @@ mod tests {
             let _ = FillRect(memdc, &full, ground);
             let _ = DeleteObject(ground.into());
 
-            // 名前は幅に収まるので中間省略なし＝ `name` がそのまま描かれる文字列。
+            // The name fits the width, so there is no middle ellipsis = `name` is the string drawn
+            // as it is.
             let span_x =
                 search_highlight_x_range(memdc, state, name, name, rect, TextAlign::Left, true);
             SetTextColor(memdc, SHOT_TEXT);
@@ -4041,7 +4395,7 @@ mod tests {
                 bits as *const u32,
                 (NameCellShot::WIDTH * NameCellShot::HEIGHT) as usize,
             );
-            // DIB は 0x00RRGGBB、COLORREF は 0x00BBGGRR。
+            // The DIB is 0x00RRGGBB and COLORREF is 0x00BBGGRR.
             let pixels = raw
                 .iter()
                 .map(|&p| COLORREF(((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF)))
@@ -4060,20 +4414,24 @@ mod tests {
         }
     }
 
-    /// **実際の描画経路**で、一致範囲の背面が `search_match_fill` 色、範囲外の余白が地色に
-    /// なること（ハイコントラストでは塗らずに文字色の下線）。純関数
-    /// （[`highlight_fill_x_range`]）のテストだけでは `draw_name_text` が実際にそれを呼んで
-    /// いることまでは守れないため、ここは `ItemListView::new` で作った実ビューの状態を使って
-    /// `draw_name_text` を直接呼ぶ。
+    /// On **the real drawing route**, the area behind the match range is the `search_match_fill`
+    /// color and the margin outside the range is the ground color (in high contrast it is not
+    /// painted, and a text-color underline is drawn instead). The tests of the pure function
+    /// ([`highlight_fill_x_range`]) alone cannot protect that `draw_name_text` actually calls it,
+    /// so here `draw_name_text` is called directly using the state of a real view made with
+    /// `ItemListView::new`.
     ///
-    /// パレットは OS の設定から切り離して固定する。`Theme::new` は実機のハイコントラスト状態を
-    /// 読むため、OS でコントラストテーマを有効にしたまま走らせると下線の経路へ倒れ、塗りを
-    /// 期待する検証が帯の下端に引かれた文字色の下線を拾って落ちていた。
+    /// The palette is fixed, cut off from the OS settings. `Theme::new` reads the high-contrast
+    /// state of the real machine, so running with a contrast theme enabled on the OS fell to the
+    /// underline route, and the check that expects a fill failed by picking up the text-color
+    /// underline drawn at the bottom edge of the band.
     ///
-    /// 文字のインク（ClearType の縁を含む）は、同じセルを**ハイライトなしで描いた画素**が
-    /// 地色でない所として除外する。固定の 1 画素で見るとフォント・DPI 次第で字形に当たる。
-    /// 前提は「白地で被覆 0 に丸まる画素は、塗り色の上でも被覆 0」（ClearType のガンマ補正で
-    /// 極小の被覆の丸め方が地色によって変わる画素があれば、その画素は検査から漏れる）。
+    /// The ink of the text (including the ClearType edges) is excluded as the places where the
+    /// pixel of the same cell **drawn without a highlight** is not the ground color. Looking at a
+    /// fixed single pixel would hit the glyph depending on the font and DPI. The premise is "a
+    /// pixel that rounds to coverage 0 on a white ground also has coverage 0 over the fill color"
+    /// (if there were a pixel whose rounding of a tiny coverage changes with the ground color
+    /// because of ClearType's gamma correction, that pixel would escape the check).
     #[test]
     fn highlight_fill_lands_under_matched_chars() {
         use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
@@ -4103,10 +4461,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the verification window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
         let orig_name = "kessan.txt";
         let matcher = Arc::new(IncrementalMatcher::new(
@@ -4117,7 +4475,7 @@ mod tests {
         assert_eq!(
             matcher.match_span(orig_name),
             Some(0..4),
-            "前提: 一致範囲は先頭 4 バイト"
+            "premise: the match range is the first 4 bytes"
         );
 
         let rect = RECT {
@@ -4128,7 +4486,7 @@ mod tests {
         };
 
         let (plain, filled, underlined) = unsafe {
-            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            let state = state_mut(view.get_handle()).expect("state exists right after creation");
             state.palette.search_match_fill = FILL;
 
             state.search_highlight = None;
@@ -4148,23 +4506,30 @@ mod tests {
             let _ = DestroyWindow(host);
         }
 
-        assert_eq!(plain.span_x, None, "前提: ハイライトなしでは範囲が出ない");
-        let (x0, x1) = filled.span_x.expect("一致があるので範囲が出る");
+        assert_eq!(
+            plain.span_x, None,
+            "premise: no range comes out without a highlight"
+        );
+        let (x0, x1) = filled
+            .span_x
+            .expect("there is a match, so a range comes out");
         assert_eq!(
             underlined.span_x,
             Some((x0, x1)),
-            "前提: 幾何は配色に依らない"
+            "premise: the geometry does not depend on the color scheme"
         );
         let (y_top, y_bottom) = filled.band_y;
         assert!(
             x0 < x1 && y_top + 2 < y_bottom && x1 < rect.right,
-            "前提: 帯が潰れていない x0={x0} x1={x1} y={y_top}..{y_bottom}"
+            "premise: the band is not collapsed x0={x0} x1={x1} y={y_top}..{y_bottom}"
         );
-        // インクの無い（ハイライトなしで地色のまま残る）画素だけを見る。
+        // Look only at pixels with no ink (that remain the ground color when drawn without a
+        // highlight).
         let ink_free = |x: i32, y: i32| plain.at(x, y) == SHOT_GROUND;
 
-        // 塗り: 一致範囲の帯の中はインク以外すべて塗り色、範囲の右（名前の残りと後ろの余白）は
-        // インク以外すべて地色。
+        // Fill: inside the band of the match range everything except ink is the fill color, and to
+        // the right of the range (the rest of the name and the margin after it) everything except
+        // ink is the ground color.
         let mut inside = 0;
         let mut outside = 0;
         for y in y_top..y_bottom {
@@ -4174,7 +4539,7 @@ mod tests {
                     assert_eq!(
                         filled.at(x, y),
                         FILL,
-                        "一致範囲の背面が search_match_fill 色でない (x={x}, y={y})"
+                        "the area behind the match range is not the search_match_fill color (x={x}, y={y})"
                     );
                 }
             }
@@ -4184,17 +4549,18 @@ mod tests {
                     assert_eq!(
                         filled.at(x, y),
                         SHOT_GROUND,
-                        "一致範囲の外が地色でない (x={x}, y={y})"
+                        "outside the match range is not the ground color (x={x}, y={y})"
                     );
                 }
             }
         }
         assert!(
             inside > 0 && outside > 0,
-            "検証した画素が無い（inside={inside}, outside={outside}）"
+            "no pixel was verified (inside={inside}, outside={outside})"
         );
 
-        // ハイコントラスト: 塗らず、帯の下端 2px に一致範囲の幅だけ文字色の下線を引く。
+        // High contrast: nothing is painted, and a text-color underline of the width of the match
+        // range is drawn at the bottom 2px of the band.
         for y in y_top..y_bottom {
             let on_underline = y >= y_bottom - 2;
             for x in x0..x1 {
@@ -4202,13 +4568,13 @@ mod tests {
                     assert_eq!(
                         underlined.at(x, y),
                         SHOT_TEXT,
-                        "ハイコントラストの下線が一致範囲の下に無い (x={x}, y={y})"
+                        "the high-contrast underline is not under the match range (x={x}, y={y})"
                     );
                 } else if ink_free(x, y) {
                     assert_eq!(
                         underlined.at(x, y),
                         SHOT_GROUND,
-                        "ハイコントラストで一致範囲を塗っている (x={x}, y={y})"
+                        "the match range is painted in high contrast (x={x}, y={y})"
                     );
                 }
             }
@@ -4217,15 +4583,16 @@ mod tests {
                     assert_eq!(
                         underlined.at(x, y),
                         SHOT_GROUND,
-                        "ハイコントラストで一致範囲の外に描いている (x={x}, y={y})"
+                        "something is drawn outside the match range in high contrast (x={x}, y={y})"
                     );
                 }
             }
         }
     }
 
-    /// マークサーチ中（#2293 M2、`search_highlight_marked_only`）は未チェック行の一致箇所を
-    /// 測定より前に弾き、チェック済み行は塗る。フラグが偽なら未チェックでも塗る（M1 の挙動）。
+    /// During a mark search (#2293 M2, `search_highlight_marked_only`), the match places of
+    /// unchecked rows are rejected before the measurement, and checked rows are painted. If the
+    /// flag is false, even unchecked rows are painted (the behavior of M1).
     #[test]
     fn highlight_skips_unmarked_rows_in_marked_only() {
         use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
@@ -4254,10 +4621,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the verification window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
         let orig_name = "kessan.txt";
         let matcher = Arc::new(IncrementalMatcher::new(
@@ -4273,13 +4640,13 @@ mod tests {
         };
 
         let result = unsafe {
-            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
+            let state = state_mut(view.get_handle()).expect("state exists right after creation");
             state.search_highlight = Some(matcher);
 
             let screen = GetDC(None);
             let old_font = SelectObject(screen, HGDIOBJ(state.font.0));
 
-            // フラグ偽: 未チェックでも塗る（M1 のまま）。
+            // Flag false: painted even when unchecked (as in M1).
             state.search_highlight_marked_only = false;
             let unmarked_off = search_highlight_x_range(
                 screen,
@@ -4291,7 +4658,7 @@ mod tests {
                 false,
             );
 
-            // フラグ真・未チェック: 測定より前に None。
+            // Flag true, unchecked: None before the measurement.
             state.search_highlight_marked_only = true;
             let unmarked_on = search_highlight_x_range(
                 screen,
@@ -4303,7 +4670,7 @@ mod tests {
                 false,
             );
 
-            // フラグ真・チェック済み: 塗る。
+            // Flag true, checked: painted.
             let marked_on = search_highlight_x_range(
                 screen,
                 state,
@@ -4326,19 +4693,20 @@ mod tests {
         let (unmarked_off, unmarked_on, marked_on) = result;
         assert!(
             unmarked_off.is_some(),
-            "フラグ偽なら未チェック行も塗る（M1 の挙動）"
+            "with the flag false, unchecked rows are painted too (the behavior of M1)"
         );
         assert!(
             unmarked_on.is_none(),
-            "マークサーチ中は未チェック行を塗ってはいけない"
+            "unchecked rows must not be painted during a mark search"
         );
         assert!(
             marked_on.is_some(),
-            "マークサーチ中でもチェック済み行は塗る"
+            "checked rows are painted even during a mark search"
         );
     }
 
-    /// 同じ照合器のまま `marked_only` だけ変えても状態が更新される（no-op で握り潰されない）。
+    /// Even if only `marked_only` is changed with the same matcher, the state is updated (it is not
+    /// swallowed as a no-op).
     #[test]
     fn set_search_highlight_updates_on_flag_change_only() {
         use crate::application::incremental_matcher::{IncrementalMatchMode, IncrementalMatcher};
@@ -4366,10 +4734,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the verification window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
         let matcher = Arc::new(IncrementalMatcher::new(
             "kess",
@@ -4378,24 +4746,30 @@ mod tests {
         ));
         view.set_search_highlight(Some(matcher.clone()), false);
         unsafe {
-            let state = state_mut(view.get_handle()).expect("生成直後は state がある");
-            assert!(!state.search_highlight_marked_only, "前提: フラグは偽");
+            let state = state_mut(view.get_handle()).expect("state exists right after creation");
+            assert!(
+                !state.search_highlight_marked_only,
+                "premise: the flag is false"
+            );
         }
 
-        // 同じ照合器のまま marked_only だけ真へ変える。
+        // Change only marked_only to true, keeping the same matcher.
         view.set_search_highlight(Some(matcher.clone()), true);
         unsafe {
-            let state = state_mut(view.get_handle()).expect("state がある");
+            let state = state_mut(view.get_handle()).expect("state exists");
             assert!(
                 state.search_highlight_marked_only,
-                "同じ照合器でも marked_only の変化は反映されるべき"
+                "a change of marked_only should be reflected even with the same matcher"
             );
             assert!(
                 Arc::ptr_eq(
-                    state.search_highlight.as_ref().expect("照合器は付いたまま"),
+                    state
+                        .search_highlight
+                        .as_ref()
+                        .expect("the matcher stays attached"),
                     &matcher
                 ),
-                "照合器は変えていないので同じものが残るはず"
+                "the matcher was not changed, so the same one should remain"
             );
         }
 

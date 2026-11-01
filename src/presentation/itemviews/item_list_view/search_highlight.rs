@@ -1,26 +1,30 @@
-//! インクリメンタルサーチの一致範囲（元の `name` 上のバイト範囲）を、実際に描く文字列上の
-//! バイト範囲へ写す純関数（#1469 M2）。
+//! Pure functions that map the match range of an incremental search (a byte range in the original
+//! `name`) to a byte range in the string that is actually drawn (#1469 M2).
 //!
-//! [`crate::application::incremental_matcher::IncrementalMatcher::match_span`] が返す範囲は
-//! `ItemRoles::name`（実名）のバイト位置。描画は 2 段の変換を経た文字列を使う——
+//! The range returned by
+//! [`crate::application::incremental_matcher::IncrementalMatcher::match_span`] holds byte positions
+//! in `ItemRoles::name` (the real name). Drawing uses a string that has gone through two
+//! conversions:
 //!
-//! 1. [`crate::domain::suspicious_name::display_safe`] が Bidi 制御文字を `<U+XXXX>` へ開く
-//!    （[`display_span`]）
-//! 2. 幅に収まらないときの中間省略（[`crate::presentation::text_ellipsis::fit_with_extension`]）
-//!    が語幹を削る（[`fitted_span`]）
+//! 1. [`crate::domain::suspicious_name::display_safe`] expands Bidi control characters into
+//!    `<U+XXXX>` ([`display_span`])
+//! 2. The middle ellipsis used when the name does not fit the width
+//!    ([`crate::presentation::text_ellipsis::fit_with_extension`]) trims the stem
+//!    ([`fitted_span`])
 //!
-//! どちらも該当する変換が無ければ恒等写像（`Some(span)` をそのまま）を返す。
+//! When neither conversion applies, they return the identity mapping (`Some(span)` as it is).
 
 use std::ops::Range;
 
 use crate::domain::suspicious_name::display_safe;
 
-/// [`display_safe`] を通した後の文字列上のバイト範囲へ写す。
+/// Maps the range to a byte range in the string after it has passed through [`display_safe`].
 ///
-/// `name` と `display` が同一（大半のケース）なら恒等。異なるとき（Bidi 制御文字を含む名前）は
-/// `name` を `char` ごとに歩き、置換された文字は `display` 側で置換後の綴り（`<U+XXXX>`）ぶん
-/// 位置を進める。`span` の端が `name` の char 境界に無い（呼び出し元の前提が崩れている）場合は
-/// `None`。
+/// If `name` and `display` are identical (most cases), this is the identity. When they differ (a
+/// name containing Bidi control characters), it walks `name` one `char` at a time, and for a
+/// replaced character it advances the position on the `display` side by the length of the
+/// replacement spelling (`<U+XXXX>`). If an end of `span` is not on a char boundary of `name` (the
+/// caller's precondition is broken), it returns `None`.
 pub(super) fn display_span(name: &str, display: &str, span: Range<usize>) -> Option<Range<usize>> {
     if name == display {
         return Some(span);
@@ -53,17 +57,20 @@ pub(super) fn display_span(name: &str, display: &str, span: Range<usize>) -> Opt
     }
 }
 
-/// 中間省略後の文字列（`fitted`）上のバイト範囲へ写す。
+/// Maps the range to a byte range in the string after the middle ellipsis (`fitted`).
 ///
-/// `fitted` が `None`（省略していない）なら恒等。`Some` のとき、`fitted` は
-/// `display` の語幹先頭 N 文字 + `"…"` + 拡張子（`display` 末尾の `ext` と同じ綴り）の形
-/// （[`crate::presentation::text_ellipsis::fit_with_extension`]）。
+/// If `fitted` is `None` (nothing was elided), this is the identity. When it is `Some`, `fitted`
+/// has the form: the first N characters of the stem of `display` + `"…"` + the extension (the
+/// same spelling as `ext` at the end of `display`)
+/// ([`crate::presentation::text_ellipsis::fit_with_extension`]).
 ///
-/// - `span` が「残った語幹先頭」の範囲に収まるなら恒等（byte 位置は共有）。
-/// - `span` がその範囲を跨いで切れているなら、跨いだ地点で切る（省略記号の手前まで）。
-/// - `span` が `display` の拡張子部分に完全に収まっているなら、`fitted` の拡張子部分（末尾）
-///   へオフセットを保って写す。
-/// - それ以外（省略で消えた語幹の途中だけに掛かる）は `None`。
+/// - If `span` fits in the range of the "remaining head of the stem", it is the identity (the byte
+///   positions are shared).
+/// - If `span` straddles that range, it is cut at the point where it crosses (up to just before
+///   the ellipsis).
+/// - If `span` lies entirely within the extension part of `display`, it is mapped to the extension
+///   part (the tail) of `fitted`, keeping the offset.
+/// - Otherwise (it covers only the middle of the stem that the elision removed), `None`.
 pub(super) fn fitted_span(
     display: &str,
     fitted: Option<&str>,
@@ -78,7 +85,8 @@ pub(super) fn fitted_span(
     const ELLIPSIS: &str = "…";
     let (_, ext) = crate::domain::file_name::split_stem_ext(display);
     if ext.is_empty() {
-        // `fit_with_extension` は拡張子が無い名前を中間省略しないので、ここへは来ないはず。
+        // `fit_with_extension` does not middle-elide a name without an extension, so this should
+        // not be reached.
         return None;
     }
     let ext_start = display.len() - ext.len();
@@ -99,10 +107,10 @@ pub(super) fn fitted_span(
     None
 }
 
-/// [`display_span`] と [`fitted_span`] を合成し、元の `name` 上の範囲を実際に描く文字列
-/// `drawn` 上のバイト範囲へ 1 段で写す。`drawn` は `display_safe(name)` そのもの、または
-/// それをさらに中間省略したもののどちらか（描画側がどちらを渡したか区別する必要はない——
-/// `display` と一致するかどうかで自動的に判別する）。
+/// Composes [`display_span`] and [`fitted_span`] and maps a range in the original `name` to a byte
+/// range in the string `drawn` that is actually drawn, in one step. `drawn` is either
+/// `display_safe(name)` itself or that string middle-elided further (the drawing side does not
+/// need to say which it passed — it is told apart automatically by whether it equals `display`).
 pub(super) fn drawn_span(name: &str, drawn: &str, span: Range<usize>) -> Option<Range<usize>> {
     let display = display_safe(name);
     let mapped = display_span(name, &display, span)?;
@@ -125,29 +133,35 @@ mod tests {
 
     #[test]
     fn span_maps_through_display_safe() {
-        // "a\u{202E}bc.txt" -> 表示は "a<U+202E>bc.txt"。"bc" は name 上で 4..6 だが、
-        // 表示では制御文字が 8 バイトの綴りへ開かれるぶん後ろへずれる。
+        // "a\u{202E}bc.txt" -> the display is "a<U+202E>bc.txt". "bc" is 4..6 in name, but in the
+        // display it shifts back by the amount the control character is expanded into an 8-byte
+        // spelling.
         let name = "a\u{202E}bc.txt";
         let display = display_safe(name);
         assert_eq!(display.as_ref(), "a<U+202E>bc.txt");
-        // name 上の "bc" 範囲（'a'=1 byte, U+202E=3 bytes、b は 4, c は 5, 終端 6）。
+        // The "bc" range in name ('a' = 1 byte, U+202E = 3 bytes; b is 4, c is 5, the end is 6).
         assert_eq!(&name[4..6], "bc");
         let mapped = display_span(name, &display, 4..6).expect("map succeeds");
-        assert_ne!(mapped, 4..6, "制御文字の開きぶんずれていなければならない");
+        assert_ne!(
+            mapped,
+            4..6,
+            "must be shifted by the expansion of the control character"
+        );
         assert_eq!(&display[mapped.clone()], "bc");
     }
 
     #[test]
     fn span_is_clipped_at_ellipsis() {
-        // 語幹を跨いで切れた範囲は head 末尾で切る。
+        // A range that straddles the stem is cut at the end of the head.
         let display = "very-long-report-name.txt";
         let fitted = crate::presentation::text_ellipsis::fit_with_extension(display, 12, |s| {
             s.chars().count() as i32
         })
         .unwrap();
-        // fitted は "very…name.txt" のような形（語幹の先頭 4 文字 + … + .txt = 12）。
+        // fitted has a form like "very…name.txt" (the first 4 characters of the stem + … + .txt =
+        // 12).
         let head_len = fitted.len() - ".txt".len() - "…".len();
-        // "long-report" 部分は display の 4..15 あたりで、head を跨いで切れる。
+        // The "long-report" part is around 4..15 of display and gets cut across the head.
         let span = 0..15;
         let mapped = fitted_span(display, Some(&fitted), span).expect("clips");
         assert_eq!(mapped, 0..head_len);
@@ -161,7 +175,7 @@ mod tests {
         })
         .unwrap();
         let ext_start = display.len() - ".txt".len();
-        // display 上の ".txt" 全体が一致範囲。
+        // The whole ".txt" in display is the match range.
         let span = ext_start..display.len();
         let mapped = fitted_span(display, Some(&fitted), span).expect("maps into tail");
         assert_eq!(&fitted[mapped], ".txt");
@@ -176,10 +190,17 @@ mod tests {
         .unwrap();
         let head_len = fitted.len() - ".txt".len() - "…".len();
         let ext_start = display.len() - ".txt".len();
-        // head の後・拡張子の前だけに掛かる範囲（省略で完全に消えた部分）。
-        assert!(head_len < ext_start, "テスト前提: 消えた部分が存在する");
+        // A range that covers only the part after the head and before the extension (the part the
+        // elision removed completely).
+        assert!(
+            head_len < ext_start,
+            "test precondition: a removed part exists"
+        );
         let span = head_len + 1..ext_start - 1;
-        assert!(span.start < span.end, "テスト前提: 非空区間");
+        assert!(
+            span.start < span.end,
+            "test precondition: a non-empty interval"
+        );
         assert_eq!(fitted_span(display, Some(&fitted), span), None);
     }
 
