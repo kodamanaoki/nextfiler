@@ -1,24 +1,28 @@
-//! 「移動 > カーソル」パネル（#1482）。カーソル・マウスによる移動の既定動作（`[navigation]`）を
-//! チェックボックスで切り替える。
+//! The "Navigation > Cursor" panel (#1482). It switches the default behaviors of movement by
+//! cursor and mouse (`[navigation]`) with check boxes.
 //!
-//! 持つのは 4 つ（どれも既定オフ）に、#2589 で他のパネルから移した 2 つを末尾に足した 6 つ:
+//! It holds 4 (all off by default), plus the 2 moved from other panels in #2589 and added at the
+//! end, making 6:
 //!
-//! - 一覧の端で ↑↓ を押すと反対の端へ回る（`wrap_cursor`）
-//! - グループ非表示のとき、左ペインの ← / 右ペインの → で親フォルダーへ移動する
-//!   （`side_arrow_go_up`）
-//! - 親の無い場所で Backspace を押すとドライブ一覧へ移動する（`root_backspace_drives`）
-//! - 一覧の余白のダブルクリックで親フォルダーへ移動する（`blank_double_click_go_up`, #1506）
+//! - Pressing ↑↓ at the edge of the list wraps around to the opposite edge (`wrap_cursor`)
+//! - When groups are not shown, ← in the left pane / → in the right pane moves to the parent
+//!   folder (`side_arrow_go_up`)
+//! - Pressing Backspace at a place without a parent moves to the drive list
+//!   (`root_backspace_drives`)
+//! - Double-clicking the blank area of the list moves to the parent folder
+//!   (`blank_double_click_go_up`, #1506)
 //!
-//! 最後の 1 つは #1482 まで「表示」パネルにあった。「表示」は 96dpi 換算の残り高さが
-//! 乏しく、移動の設定を足す場所が無かったので、同じ `[navigation]` セクションを書く 4 つを
-//! ここへまとめた。config のキーは変えていないので、既存の `config.toml` はそのまま読める。
+//! The last of these was in the "View" panel until #1482. "View" had little remaining height in
+//! 96dpi units and no room to add movement settings, so the 4 that write the same `[navigation]`
+//! section were gathered here. The config keys are unchanged, so an existing `config.toml` is read
+//! as it is.
 //!
-//! 末尾の 2 つは #2589 で移した:
+//! The last 2 were moved in #2589:
 //!
-//! - ドライブ切替で前回のフォルダーへ戻る（`remember_drive_dirs`, #1350, 既定オン）。
-//!   「タブ」パネルにあった。
-//! - 即時フィルター中の「上へ」でまずフィルターを解除する（`filter.clear_on_go_up`, #1442,
-//!   既定オフ）。「表示」パネルにあった。書き先は `[filter]` で、`[navigation]` ではない。
+//! - Switching drives returns to the previous folder (`remember_drive_dirs`, #1350, on by
+//!   default). It was in the "Tabs" panel.
+//! - "Up" during an instant filter first clears the filter (`filter.clear_on_go_up`, #1442, off by
+//!   default). It was in the "View" panel. What it writes to is `[filter]`, not `[navigation]`.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -34,7 +38,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（3000 番台まで使用中）。
+// Control ids are split into one band of 100 per panel (in use up to the 3000s).
 pub const ID_CHECK_WRAP_CURSOR: i32 = 3100;
 pub const ID_CHECK_SIDE_ARROW_GO_UP: i32 = 3101;
 pub const ID_CHECK_ROOT_BACKSPACE_DRIVES: i32 = 3102;
@@ -42,8 +46,8 @@ pub const ID_CHECK_BLANK_DBLCLICK_GO_UP: i32 = 3103;
 pub const ID_CHECK_REMEMBER_DRIVE_DIRS: i32 = 3104;
 pub const ID_CHECK_FILTER_CLEAR_ON_GO_UP: i32 = 3105;
 
-// 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
-// 見る**（`panel_layout.rs` と同じ流儀）。
+// The rectangle of each row (in 96 dpi units, `(x, y, width, height)`). **`create` and
+// `reposition` look only at this table** (the same convention as `panel_layout.rs`).
 const ROW_WRAP_CURSOR: (i32, i32, i32, i32) = (16, 16, 460, 24);
 const ROW_SIDE_ARROW_GO_UP: (i32, i32, i32, i32) = (16, 48, 460, 24);
 const ROW_ROOT_BACKSPACE_DRIVES: (i32, i32, i32, i32) = (16, 80, 460, 24);
@@ -51,8 +55,9 @@ const ROW_BLANK_DBLCLICK_GO_UP: (i32, i32, i32, i32) = (16, 112, 460, 24);
 const ROW_REMEMBER_DRIVE_DIRS: (i32, i32, i32, i32) = (16, 144, 460, 24);
 const ROW_FILTER_CLEAR_ON_GO_UP: (i32, i32, i32, i32) = (16, 176, 460, 24);
 
-/// 生成順に並べた行の矩形。`reposition` が [`NavigationPanel::controls_in_row_order`] と
-/// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
+/// The rectangles of the rows in creation order. `reposition` pairs them with
+/// [`NavigationPanel::controls_in_row_order`] as an **array of the same length**, so growing only
+/// one of them does not compile.
 const ROWS: [(i32, i32, i32, i32); 6] = [
     ROW_WRAP_CURSOR,
     ROW_SIDE_ARROW_GO_UP,
@@ -62,7 +67,7 @@ const ROWS: [(i32, i32, i32, i32); 6] = [
     ROW_FILTER_CLEAR_ON_GO_UP,
 ];
 
-/// フォント適用の対象。件数は `ROWS` と突き合わせる。
+/// The controls the font is applied to. The count is matched against `ROWS`.
 const NAVIGATION_IDS: [i32; ROWS.len()] = [
     ID_CHECK_WRAP_CURSOR,
     ID_CHECK_SIDE_ARROW_GO_UP,
@@ -76,7 +81,7 @@ const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 移動カテゴリのパネル。
+/// The panel of the Navigation category.
 pub struct NavigationPanel {
     container: HWND,
     wrap_cursor: HWND,
@@ -87,7 +92,7 @@ pub struct NavigationPanel {
     filter_clear_on_go_up: HWND,
 }
 
-/// 移動パネルのコントロールを生成する。
+/// Creates the controls of the navigation panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -96,7 +101,8 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
 
-    // 生成順がそのまま Tab 順（メインループに `IsDialogMessage` が無く、順序は z オーダー）。
+    // The creation order is the Tab order as it is (the main loop has no `IsDialogMessage`, and
+    // the order is the z-order).
     let make = |text: String, row: (i32, i32, i32, i32), id: i32, on: bool| {
         let hwnd = ControlBuilder::new(parent, dpi)
             .class(w!("BUTTON"))
@@ -105,7 +111,7 @@ pub fn create(
             .rect(row.0, row.1, row.2, row.3)
             .id(id)
             .build()?;
-        // 既定はオフ。`[navigation]` セクションが無い旧 config も未チェックで開く。
+        // Off by default. An old config without a `[navigation]` section also opens unchecked.
         let check = if on { BST_CHECKED } else { BST_UNCHECKED };
         unsafe {
             SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(check)), Some(LPARAM(0)));
@@ -137,15 +143,15 @@ pub fn create(
         ID_CHECK_BLANK_DBLCLICK_GO_UP,
         config.blank_double_click_goes_up(),
     )?;
-    // ドライブごとの最終訪問ディレクトリの記憶（#1350）。**既定はオン**で、`[navigation]` が
-    // 無い旧 config もチェック付きで開く。
+    // Remembering the last visited directory of each drive (#1350). **On by default**, so an old
+    // config without `[navigation]` also opens checked.
     let remember_drive_dirs = make(
         crate::fl!("settings-tab-remember-drive-dirs"),
         ROW_REMEMBER_DRIVE_DIRS,
         ID_CHECK_REMEMBER_DRIVE_DIRS,
         config.remember_drive_dirs(),
     )?;
-    // 即時フィルター中の「上へ」（#1442）。既定はオフ。
+    // "Up" during an instant filter (#1442). Off by default.
     let filter_clear_on_go_up = make(
         crate::fl!("settings-display-filter-clear-on-go-up"),
         ROW_FILTER_CLEAR_ON_GO_UP,
@@ -167,7 +173,7 @@ pub fn create(
 }
 
 impl NavigationPanel {
-    /// `ROWS` と 1:1 で対応する、生成順のコントロール。
+    /// The controls in creation order, in 1:1 correspondence with `ROWS`.
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
             self.wrap_cursor,
@@ -227,7 +233,7 @@ impl SettingsPanel for NavigationPanel {
     }
 }
 
-/// 4 つのチェックボックスの状態。
+/// The states of the 4 check boxes.
 #[derive(Clone, Copy, Debug)]
 struct NavigationChecks {
     wrap_cursor: bool,
@@ -236,13 +242,15 @@ struct NavigationChecks {
     blank_dblclick_go_up: bool,
 }
 
-/// チェック状態を `[navigation]` へ書き出す。
+/// Writes the check states to `[navigation]`.
 ///
-/// **既定側（オフ）も明示的に `Some(false)` で書く。** 書かないと、一度オンにしてから戻したときに
-/// `= true` が残り、設定で切ったのに動作が続く（#1429 / #1442 / #1506 と同じ形）。同じセクションの
-/// 他のキー（`double_click` / `remember_*`）は `get_or_insert_with` で取り回すので巻き添えにしない。
+/// **The default side (off) is written explicitly as `Some(false)` too.** Otherwise, after turning
+/// it on and then back off, `= true` would remain, and the behavior would continue even though the
+/// setting was turned off (the same shape as #1429 / #1442 / #1506). The other keys of the same
+/// section (`double_click` / `remember_*`) are handled with `get_or_insert_with`, so they are not
+/// collateral damage.
 ///
-/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+/// It is split out of `write_to_config` so that this rule can be pinned without creating controls.
 fn write_navigation(config: &mut Config, checks: NavigationChecks) {
     let nav = config.navigation.get_or_insert_with(Default::default);
     nav.wrap_cursor = Some(checks.wrap_cursor);
@@ -251,11 +259,13 @@ fn write_navigation(config: &mut Config, checks: NavigationChecks) {
     nav.blank_double_click_go_up = Some(checks.blank_dblclick_go_up);
 }
 
-/// ドライブごとの最終訪問ディレクトリの記憶（#1350）のチェック状態を `[navigation]` へ書き出す。
+/// Writes the check state of remembering the last visited directory of each drive (#1350) to
+/// `[navigation]`.
 ///
-/// 余白のダブルクリック（#1506, `write_navigation`）と同じく**既定側（オン）も明示的に書く**。
-/// 書かないと、一度オフにしてから戻したときに `remember_drive_dirs = false` が残り、設定で戻した
-/// のに記憶が働かないままになる。
+/// As with the blank-area double-click (#1506, `write_navigation`), the **default side (on) is
+/// written explicitly too**. Otherwise, after turning it off and then back on,
+/// `remember_drive_dirs = false` would remain, and the memory would stay inactive even though the
+/// setting was turned back on.
 fn write_remember_drive_dirs(config: &mut Config, checked: bool) {
     config
         .navigation
@@ -263,13 +273,14 @@ fn write_remember_drive_dirs(config: &mut Config, checked: bool) {
         .remember_drive_dirs = Some(checked);
 }
 
-/// 即時フィルター中の「上へ」でまずフィルターを解除するか（#1442）のチェック状態を `[filter]` へ
-/// 書き出す。
+/// Writes the check state of whether "Up" during an instant filter first clears the filter (#1442)
+/// to `[filter]`.
 ///
-/// 減光（#1429）と同じく**既定側（オフ）も明示的に書く**。書かないと、一度オンにしてから
-/// 戻したときに `clear_on_go_up = true` が残り、設定で切ったのに 2 段階のままになる。
+/// As with dimming (#1429), the **default side (off) is written explicitly too**. Otherwise, after
+/// turning it on and then back off, `clear_on_go_up = true` would remain, and it would stay a
+/// two-step operation even though the setting was turned off.
 ///
-/// `write_to_config` から切り出してあるのは、コントロールを作らずにこの規則を固定するため。
+/// It is split out of `write_to_config` so that this rule can be pinned without creating controls.
 fn write_filter_clear_on_go_up(config: &mut Config, checked: bool) {
     config
         .filter
@@ -284,8 +295,9 @@ mod tests {
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
     use std::collections::BTreeMap;
 
-    /// 行が重ならず、生成順どおりに上から下へ積まれ、パネルの中に収まること。件数を
-    /// `NAVIGATION_IDS` と突き合わせるので、コントロールを足して `ROWS` へ載せ忘れても落ちる。
+    /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
+    /// the panel. The count is matched against `NAVIGATION_IDS`, so this also fails when a control
+    /// is added and forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
@@ -293,36 +305,37 @@ mod tests {
         assert_eq!(ROWS.len(), NAVIGATION_IDS.len());
         let mut previous_bottom = 0;
         for (index, &(x, y, width, height)) in ROWS.iter().enumerate() {
-            assert_eq!(x, 16, "行 {index}: 左端は揃える");
-            assert!(width > 0 && height > 0, "行 {index}: 大きさが 0");
+            assert_eq!(x, 16, "row {index}: the left edge is aligned");
+            assert!(width > 0 && height > 0, "row {index}: the size is 0");
             assert!(
                 y >= previous_bottom,
-                "行 {index}: y={y} が直前の行の下端 {previous_bottom} と重なる"
+                "row {index}: y={y} overlaps the bottom edge {previous_bottom} of the previous row"
             );
             previous_bottom = y + height;
         }
         assert!(
             previous_bottom <= BUTTON_AREA_TOP,
-            "最下端 {previous_bottom} がパネルの高さ {BUTTON_AREA_TOP} を超えている"
+            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
         );
     }
 
-    /// コントロール id が重ならず、他のパネルの帯と衝突しない（3100 番台）。
+    /// The control ids do not overlap and do not collide with the bands of other panels (the
+    /// 3100s).
     #[test]
     fn the_ids_are_distinct_and_in_this_panels_band() {
         let mut ids = NAVIGATION_IDS.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), NAVIGATION_IDS.len(), "id が重複している");
+        assert_eq!(ids.len(), NAVIGATION_IDS.len(), "ids are duplicated");
         assert!(NAVIGATION_IDS.iter().all(|id| (3100..3200).contains(id)));
     }
 
-    /// 6 つのチェックボックスが Tab 巡回に入り、それぞれ 1 コントロール 1 群で閉じる。
+    /// The 6 check boxes are in the Tab cycle, and each closes as one control per group.
     #[test]
     fn the_checkboxes_are_reachable_by_tab_and_each_closes_its_group() {
         let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("移動パネルを作れない");
+            .expect("cannot create the navigation panel");
 
         let first = host.control(ID_CHECK_WRAP_CURSOR);
         assert_eq!(host.next_tab_item(host.start()), first);
@@ -335,18 +348,19 @@ mod tests {
             assert_eq!(
                 host.next_group_item(hwnd),
                 hwnd,
-                "id={id} の群が隣へ伸びている"
+                "the group of id={id} extends to its neighbor"
             );
         }
     }
 
-    /// 初期状態は config を映す。既定は「ドライブ切替で前回のフォルダー」（#1350）だけがオンで、
-    /// ほかはオフ。オンにした項目だけがチェック付きで開く。
+    /// The initial state mirrors the config. By default only "the previous folder when switching
+    /// drives" (#1350) is on, and the rest are off. Only the items turned on open checked.
     #[test]
     fn the_panel_opens_with_the_config_state() {
         let state = |config: &Config| {
             let host = PanelHost::visible();
-            create(host.container(), HFONT::default(), 96, config).expect("パネルを作れない");
+            create(host.container(), HFONT::default(), 96, config)
+                .expect("cannot create the panel");
             NAVIGATION_IDS.map(|id| NavigationPanel::is_checked(host.control(id)))
         };
         assert_eq!(
@@ -370,8 +384,9 @@ mod tests {
         assert_eq!(state(&config), [true, false, true, false, false, true]);
     }
 
-    /// オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が生き残る。
-    /// 同じセクションの手書きキー（`double_click` / `remember_*`）は巻き添えで消えない。
+    /// A setting turned back off is written out as `Some(false)`. If the key were removed, the old
+    /// `true` would survive. The hand-written keys of the same section (`double_click` /
+    /// `remember_*`) are not erased as collateral damage.
     #[test]
     fn turning_everything_off_writes_false_and_keeps_the_other_keys() {
         let mut double_click = BTreeMap::new();
@@ -399,7 +414,7 @@ mod tests {
             },
         );
 
-        let nav = config.navigation.as_ref().expect("[navigation] は残る");
+        let nav = config.navigation.as_ref().expect("[navigation] remains");
         assert_eq!(nav.wrap_cursor, Some(false));
         assert_eq!(nav.side_arrow_go_up, Some(false));
         assert_eq!(nav.root_backspace_drives, Some(false));
@@ -413,7 +428,8 @@ mod tests {
         assert_eq!(nav.remember_cursor_positions, Some(false));
     }
 
-    /// `[navigation]` が無い旧 config でも、オンにすればセクションごと作られ、各項目が独立に効く。
+    /// Even for an old config without `[navigation]`, turning an item on creates the section along
+    /// with it, and each item takes effect independently.
     #[test]
     fn turning_items_on_creates_the_section_and_each_is_independent() {
         let mut config = Config::default();
@@ -432,8 +448,9 @@ mod tests {
         assert!(config.blank_double_click_goes_up());
     }
 
-    /// #1350: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
-    /// 生き残り、設定で切ったのにドライブの記憶が働き続ける。
+    /// #1350: A setting turned back off is written out as `Some(false)`. If the key were removed,
+    /// the old `true` would survive and the drive memory would keep working even though the setting
+    /// was turned off.
     #[test]
     fn turning_the_remember_drive_dirs_off_writes_false_instead_of_dropping_the_key() {
         let mut config = Config {
@@ -450,15 +467,15 @@ mod tests {
             config
                 .navigation
                 .as_ref()
-                .expect("[navigation] は残る")
+                .expect("[navigation] remains")
                 .remember_drive_dirs,
             Some(false)
         );
         assert!(!config.remember_drive_dirs());
     }
 
-    /// #1350: `[navigation]` セクションが無い旧 config でも、オンにすればセクションごと
-    /// 作られる。
+    /// #1350: Even for an old config without a `[navigation]` section, turning it on creates the
+    /// section along with it.
     #[test]
     fn turning_the_remember_drive_dirs_on_creates_the_section() {
         let mut config = Config::default();
@@ -468,8 +485,9 @@ mod tests {
         assert!(config.remember_drive_dirs());
     }
 
-    /// #1442: オフへ戻した設定は `Some(false)` として書き出す。キーごと消すと旧 `true` が
-    /// 生き残り、設定で切ったのに「上へ」が 2 段階のままになる。
+    /// #1442: A setting turned back off is written out as `Some(false)`. If the key were removed,
+    /// the old `true` would survive and "Up" would stay a two-step operation even though the
+    /// setting was turned off.
     #[test]
     fn turning_the_filter_clear_off_writes_false_instead_of_dropping_the_key() {
         let mut config = Config {
@@ -487,14 +505,15 @@ mod tests {
             config
                 .filter
                 .as_ref()
-                .expect("[filter] は残る")
+                .expect("[filter] remains")
                 .clear_on_go_up,
             Some(false)
         );
         assert!(!config.filter_clear_on_go_up());
     }
 
-    /// #1442: `[filter]` セクションが無い旧 config でも、オンにすればセクションごと作られる。
+    /// #1442: Even for an old config without a `[filter]` section, turning it on creates the
+    /// section along with it.
     #[test]
     fn turning_the_filter_clear_on_creates_the_section() {
         let mut config = Config::default();

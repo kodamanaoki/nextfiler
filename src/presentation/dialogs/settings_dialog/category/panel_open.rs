@@ -1,21 +1,24 @@
-//! 「外部アプリ > 開くアプリ」パネル（#1358）。`X` / Enter で開くアプリを拡張子別に振り分ける。
+//! The "External apps > Open with" panel (#1358). It dispatches the app that `X` / Enter opens by
+//! extension.
 //!
-//! 保持するのは実行ファイルのパスではなく**コマンドラインの前置き**で、規約はビューアー
-//! （[`panel_viewer`](super::panel_viewer)）・エディター（[`panel_editor`](super::panel_editor)）
-//! とまったく同じ——対象ファイルのパスは起動時に末尾へ追加される
-//! （[`external_app_launch`](crate::infrastructure::external_app_launch)）。
+//! What it holds is not the path of an executable but the **prefix of a command line**, and the
+//! convention is exactly the same as the viewer ([`panel_viewer`](super::panel_viewer)) and the
+//! editor ([`panel_editor`](super::panel_editor)) — the path of the target file is appended to the
+//! end at launch ([`external_app_launch`](crate::infrastructure::external_app_launch)).
 //!
-//! # ビューアーと違い「どれにも一致しないときのアプリ」の欄が無い
+//! # Unlike the viewer, there is no field for "the app when nothing matches"
 //!
-//! ビューアーは `V` 専用の枠なので、一致しなければ `[viewer] command` へ落ちるしかない。
-//! こちらが落ちる先は **Windows の関連付け**——つまり設定の外側なので、フォールバックを
-//! 入力させる欄そのものが要らない。**この表は関連付けを置き換えるのではなく、上から
-//! 被せるだけ**である、という関係がそのまま UI の形になっている。
+//! The viewer is a slot dedicated to `V`, so when nothing matches it has no choice but to fall to
+//! `[viewer] command`. What this one falls to is **the Windows file association** — that is,
+//! outside the settings — so the field for typing in a fallback is not needed at all. The
+//! relationship that **this table does not replace the association but only lays over it from
+//! above** is the shape of the UI as it is.
 //!
-//! 1 件の内容（パターンと前置き）は [`LaunchRuleEditDialog`] で編集し、このパネルは
-//! **並びと件数**だけを扱う（[`panel_viewer`](super::panel_viewer) と同じ形）。値の保持源は
-//! 編集中の [`RefCell`] で、OK 押下時にまとめて config へ書き出す（キャンセルで破棄される
-//! べき編集を config へ触れさせない）。
+//! The contents of one entry (pattern and prefix) are edited in [`LaunchRuleEditDialog`], and this
+//! panel handles only the **order and the count** (the same shape as
+//! [`panel_viewer`](super::panel_viewer)). The source of the values is the [`RefCell`] under edit,
+//! and everything is written to the config together when OK is pressed (so an edit that should be
+//! discarded on cancel never touches the config).
 
 use std::cell::RefCell;
 
@@ -38,9 +41,10 @@ use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（`WM_COMMAND` をダイアログ本体へ
-// 転送するパネルでは、id がダイアログ全体で一意でないと `DialogState::on_command` の
-// パネル走査が別パネルの id を掴む）。2100 番台は `panel_timestamps`（#1485）が使用中。
+// Control ids are split into one band of 100 per panel (in a panel that forwards `WM_COMMAND` to
+// the dialog itself, unless the id is unique across the whole dialog, the panel scan in
+// `DialogState::on_command` grabs another panel's id). The 2100s are in use by `panel_timestamps`
+// (#1485).
 pub const ID_OPEN_DESC_LABEL: i32 = 2200;
 pub const ID_OPEN_RULES_LABEL: i32 = 2201;
 pub const ID_OPEN_RULES_LISTBOX: i32 = 2202;
@@ -50,15 +54,17 @@ pub const ID_OPEN_BTN_RULE_DELETE: i32 = 2205;
 pub const ID_OPEN_BTN_RULE_UP: i32 = 2206;
 pub const ID_OPEN_BTN_RULE_DOWN: i32 = 2207;
 
-// 折り返すラベルの高さは `LABEL_LINE_H`（96dpi で 20px）の整数倍で取る。取り足りないと
-// 溢れた行が枠の下へ静かに切れるので、行数は `label_heights_fit_both_languages` が縛る。
-/// 説明は 5 行ぶん（**ja が 5 行**必要。en は 4 行に収まる）。
+// The height of a label that wraps is taken as an integer multiple of `LABEL_LINE_H` (20px at
+// 96dpi). If too little is taken, the overflowing lines are silently cut off below the frame, so
+// the number of lines is pinned by `label_heights_fit_both_languages`.
+/// The description takes 5 lines (**ja needs 5 lines**; en fits in 4).
 const DESC: (i32, i32, i32, i32) = (16, 12, 488, LABEL_LINE_H * 5);
-/// 振り分けの見出しは 3 行ぶん（**ja が 3 行**必要。en は 2 行に収まる）。
+/// The dispatch heading takes 3 lines (**ja needs 3 lines**; en fits in 2).
 ///
-/// #1919 で「1 行に 2 つ以上書くと選択メニューが出る」を足したぶん伸びた。**伸ばしたぶんは
-/// リストの高さから借りる**ので、ボタン帯から下の位置は変わらない
-/// （`buttons_stay_inside_the_panel` / `label_heights_fit_both_languages` が両端を見張る）。
+/// It grew by the amount that #1919 added: "writing two or more on one line shows a selection
+/// menu". **The added height is borrowed from the height of the list**, so the positions from the
+/// button band downward do not change (`buttons_stay_inside_the_panel` /
+/// `label_heights_fit_both_languages` watch both ends).
 const RULES_LABEL: (i32, i32, i32, i32) = (16, 120, 488, LABEL_LINE_H * 3);
 const LISTBOX: (i32, i32, i32, i32) = (16, 188, 488, 160);
 const BTN_Y: i32 = LISTBOX.1 + LISTBOX.3 + 8; // 356
@@ -71,7 +77,7 @@ const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
 const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
 
-/// (id, x, 幅)。生成・再配置で共有する。
+/// (id, x, width). Shared by creation and re-layout.
 const BUTTONS: &[(i32, i32, i32)] = &[
     (ID_OPEN_BTN_RULE_ADD, BTN_ADD_X, BTN_W),
     (ID_OPEN_BTN_RULE_EDIT, BTN_EDIT_X, BTN_W),
@@ -80,7 +86,8 @@ const BUTTONS: &[(i32, i32, i32)] = &[
     (ID_OPEN_BTN_RULE_DOWN, BTN_DOWN_X, BTN_ARROW_W),
 ];
 
-/// (id, x, y, w, h)。位置が固定のコントロール（ラベル・リスト）。ボタン帯は [`BUTTONS`] が持つ。
+/// (id, x, y, w, h). The controls whose position is fixed (labels, list). The button band is held
+/// by [`BUTTONS`].
 const FIXED: &[(i32, i32, i32, i32, i32)] = &[
     (ID_OPEN_DESC_LABEL, DESC.0, DESC.1, DESC.2, DESC.3),
     (
@@ -99,8 +106,8 @@ const FIXED: &[(i32, i32, i32, i32, i32)] = &[
     ),
 ];
 
-/// フォントを適用するコントロール。**レイアウトから導出する**ので、コントロールを足しても
-/// 書き足す必要がない（漏れるとその 1 つだけシステムフォントで描かれる）。
+/// The controls the font is applied to. They are **derived from the layout**, so adding a control
+/// needs no extra line here (if one is missed, only that one is drawn in the system font).
 fn all_control_ids() -> Vec<i32> {
     FIXED
         .iter()
@@ -109,16 +116,16 @@ fn all_control_ids() -> Vec<i32> {
         .collect()
 }
 
-/// 「開くアプリ」カテゴリのパネル。
+/// The panel of the "Open with" category.
 pub struct OpenPanel {
     container: HWND,
     listbox: HWND,
     h_font: HFONT,
-    /// 編集中の振り分け（OK 押下で config へ書き出す）。
+    /// The dispatch rules under edit (written to the config when OK is pressed).
     rules: RefCell<Vec<LaunchRuleConfig>>,
 }
 
-/// 「開くアプリ」パネルのコントロールを生成する。
+/// Creates the controls of the "Open with" panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -164,7 +171,8 @@ pub fn create(
             .text(&text)
             .rect(x, BTN_Y, w, BTN_H)
             .id(id);
-        // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+        // The second and later buttons of the band are placed in the same group so that the arrow
+        // keys move to the neighbor (#1697).
         if index == 0 {
             builder.build()?
         } else {
@@ -174,8 +182,9 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &all_control_ids(), h_font);
 
-    // 編集中は**不完全な行も保持する**（`open_rules()` の絞り込みは実行時のもので、
-    // ここで落とすと打ちかけの登録が設定を開き直すたびに消える）。
+    // While editing, **incomplete rows are kept too** (the narrowing in `open_rules()` is a
+    // runtime one, and dropping them here would erase a half-typed registration every time the
+    // settings are reopened).
     let panel = OpenPanel {
         container: parent,
         listbox,
@@ -187,7 +196,7 @@ pub fn create(
 }
 
 impl OpenPanel {
-    /// リストボックスを現在の振り分けで組み直す。
+    /// Rebuilds the list box with the current dispatch rules.
     fn populate(&self) {
         unsafe {
             let _ = SendMessageW(self.listbox, LB_RESETCONTENT, None, None);
@@ -256,14 +265,16 @@ impl OpenPanel {
             rules.remove(index);
         }
         self.populate();
-        // 消した位置に次の行を残す（末尾を消したときだけ 1 つ上へ）。
+        // Leave the next row at the removed position (move up by one only when the last was
+        // removed).
         let count = self.rules.borrow().len();
         if count > 0 {
             self.select(index.min(count - 1));
         }
     }
 
-    /// 並べ替え。並びが**評価順**なので、これは見た目の整理ではなく振り分けの優先度が変わる。
+    /// Reordering. The order is the **evaluation order**, so this is not tidying the look but
+    /// changing the priority of the dispatch.
     fn handle_move(&self, delta: isize) {
         let Some(index) = self.selected_index() else {
             return;
@@ -281,22 +292,25 @@ impl OpenPanel {
     }
 }
 
-/// リストボックスに出す 1 行。`パターン → 前置き` の形。
+/// One row shown in the list box. In the form `pattern → prefix`.
 ///
-/// 欠けている側は空白ではなくその旨を出す。一覧から消したり空欄のまま出したりすると、
-/// 「保存したのに無くなった」あるいは「なぜ効かないのか分からない行」になる
-/// （不完全な行は `open_rules()` が実行時に落とす）。文言はビューアー側と共有する
-/// ——同じ形の一覧で「(未設定)」の綴りが割れる理由が無い。
+/// A missing side shows that fact instead of blank. If it were removed from the list or shown
+/// blank, it would become "saved but gone" or "a row whose reason for not working is unclear"
+/// (an incomplete row is dropped at runtime by `open_rules()`). The wording is shared with the
+/// viewer side — there is no reason for the spelling of "(not set)" to diverge between lists of the
+/// same shape.
 fn list_label(rule: &LaunchRuleConfig) -> String {
     let unset = crate::fl!("settings-viewer-rules-unset");
     let patterns = rule.patterns().unwrap_or(&unset);
-    // 開き先は 1 件とは限らない（#1919）。**`command()` ではなく `commands()` を引く**
-    // ——`command` を空にして 2 件目以降だけを書いた行は、前者では「未設定」に見えてしまう。
+    // There is not necessarily only one thing to open with (#1919). **Look up `commands()`, not
+    // `command()`** — a row with `command` emptied and only the second and later entries written
+    // would look "not set" with the former.
     let commands = rule.commands();
     let first = commands.first().copied().unwrap_or(&unset);
     match commands.len() {
         0 | 1 => format!("{patterns}  →  {first}"),
-        // 全部並べるとリストの幅を超えて読めなくなるので、1 つ目と残りの件数だけを出す。
+        // Listing them all would exceed the list's width and become unreadable, so only the first
+        // and the count of the rest are shown.
         n => format!("{patterns}  →  {first}  (+{})", n - 1),
     }
 }
@@ -307,9 +321,9 @@ impl SettingsPanel for OpenPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // 空でも `Some(vec![])` を書き出す。`None` へ畳むと serde の `skip_serializing_if` で
-        // キーごと消え、**旧 config の値が残ったまま**になる（「振り分けを消したのに X で
-        // まだそのアプリが開く」）。
+        // Even when empty, write out `Some(vec![])`. Collapsing it to `None` would make serde's
+        // `skip_serializing_if` remove the key altogether, leaving **the old config's value in
+        // place** ("I removed the dispatch rule but X still opens that app").
         config.open_rules = Some(self.rules.borrow().clone());
     }
 
@@ -375,7 +389,8 @@ mod tests {
         }
     }
 
-    /// `RefCell` の中身をそのまま持つパネル（Win32 のハンドルは使わないテスト用）。
+    /// A panel that holds the contents of the `RefCell` as they are (for tests that do not use
+    /// Win32 handles).
     fn panel_with(rules: Vec<LaunchRuleConfig>) -> OpenPanel {
         OpenPanel {
             container: HWND::default(),
@@ -385,10 +400,11 @@ mod tests {
         }
     }
 
-    /// 振り分けを全部消したら、キーを消すのではなく**空の配列**を書き出す。
+    /// When all the dispatch rules are cleared, an **empty array** is written out instead of
+    /// removing the key.
     ///
-    /// `None` にすると `skip_serializing_if` でキーごと消え、旧 config の値が残る
-    /// （「消したのに X でまだそのアプリが開く」）。
+    /// With `None`, `skip_serializing_if` removes the key altogether and the old config's value
+    /// remains ("I removed it but X still opens that app").
     #[test]
     fn cleared_rules_are_written_as_an_empty_list_not_absent() {
         let mut config = Config {
@@ -401,12 +417,12 @@ mod tests {
         assert_eq!(
             config.open_rules.as_deref(),
             Some(&[] as &[LaunchRuleConfig]),
-            "キーごと消してはいけない"
+            "the key must not be removed"
         );
         assert!(config.open_rules().is_empty());
     }
 
-    /// 並びは**評価順**なので、書き出しでも順序が保たれる。
+    /// The order is the **evaluation order**, so the sequence is kept on write too.
     #[test]
     fn rules_are_written_in_order() {
         let mut config = Config::default();
@@ -423,7 +439,8 @@ mod tests {
         assert_eq!(written[1].patterns(), Some("*.png"));
     }
 
-    /// 一覧の行はパターンと前置きを並べ、不完全な行も**消さずに**出す。
+    /// A row of the list shows the pattern and the prefix side by side, and an incomplete row is
+    /// shown **without being removed**.
     #[test]
     fn the_list_shows_every_rule_including_incomplete_ones() {
         crate::tests::i18n::init_i18n();
@@ -436,44 +453,46 @@ mod tests {
         assert_eq!(
             list_label(&rule(None, Some("tail.exe"))),
             format!("{unset}  →  tail.exe"),
-            "パターンが空でも行としては出す"
+            "a row is shown even when the pattern is empty"
         );
     }
 
-    /// ラベル・リスト・ボタン帯が互いに重ならない（DPI を上げたときに顕在化する）。
+    /// The labels, the list and the button band do not overlap each other (it shows up when the DPI
+    /// is raised).
     #[test]
     fn the_controls_stack_without_overlapping() {
         assert!(
             RULES_LABEL.1 >= DESC.1 + DESC.3,
-            "説明とリストの見出しが重なっている"
+            "the description and the list heading overlap"
         );
         assert!(
             LISTBOX.1 >= RULES_LABEL.1 + RULES_LABEL.3,
-            "見出しとリストが重なっている"
+            "the heading and the list overlap"
         );
         assert!(
             BTN_Y >= LISTBOX.1 + LISTBOX.3,
-            "ボタンがリストに重なっている"
+            "the buttons overlap the list"
         );
         for pair in BUTTONS.windows(2) {
             let (_, left_x, left_w) = pair[0];
             let (_, right_x, _) = pair[1];
             assert!(
                 left_x + left_w <= right_x,
-                "ボタンが横に重なっている: {left_x}+{left_w} > {right_x}"
+                "the buttons overlap horizontally: {left_x}+{left_w} > {right_x}"
             );
         }
         let (_, last_x, last_w) = *BUTTONS.last().unwrap();
         assert!(
             last_x + last_w <= LISTBOX.0 + LISTBOX.2,
-            "最後のボタンがリストの右端をはみ出している"
+            "the last button sticks out past the right edge of the list"
         );
     }
 
-    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる。
+    /// A label that wraps fits in the reserved number of lines in **both ja and en**.
     ///
-    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
-    /// 必要な行数は言語で違うので、片方だけ測っても意味がない（#1384 の教訓）。
+    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
+    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
+    /// language, so measuring only one is meaningless (the lesson of #1384).
     #[test]
     fn label_heights_fit_both_languages() {
         use crate::presentation::dialogs::layout_constants::{
@@ -481,12 +500,12 @@ mod tests {
         };
 
         let labels = [
-            ("settings-open-description", DESC.2, DESC.3, "説明"),
+            ("settings-open-description", DESC.2, DESC.3, "description"),
             (
                 "settings-open-rules-label",
                 RULES_LABEL.2,
                 RULES_LABEL.3,
-                "振り分けの見出し",
+                "dispatch heading",
             ),
         ];
 
@@ -497,17 +516,17 @@ mod tests {
                 let reserved = reserved_label_rows(height);
                 assert!(
                     needed <= reserved,
-                    "{locale} の{what}が {needed} 行必要なのに {reserved} 行しか取っていない: {text}"
+                    "the {what} in {locale} needs {needed} lines but only {reserved} reserved: {text}"
                 );
             }
         }
     }
 
-    /// コントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。
+    /// Control ids do not duplicate each other (font application and re-layout look them up by id).
     #[test]
     fn control_ids_are_unique_within_the_panel() {
         let ids = all_control_ids();
         let unique: std::collections::BTreeSet<i32> = ids.iter().copied().collect();
-        assert_eq!(ids.len(), unique.len(), "id が重複している: {ids:?}");
+        assert_eq!(ids.len(), unique.len(), "ids are duplicated: {ids:?}");
     }
 }

@@ -1,12 +1,13 @@
-//! 「設定一覧」パネルの編集中の状態（Win32 に触れない純粋なロジック）。
+//! The state under edit of the "All Settings" panel (pure logic that does not touch Win32).
 //!
-//! 編集は [`ConfigDraft`] に溜め、OK 押下時に [`ConfigDraft::write`] が**変えたキーだけ**を
-//! `config` へ書く。変えていないキーには触れない——触れると、手書きの値や他パネルの結果を
-//! 一覧が上書きしかねない。
+//! Edits are accumulated in [`ConfigDraft`], and when OK is pressed [`ConfigDraft::write`] writes
+//! **only the changed keys** to `config`. Keys that were not changed are not touched — touching
+//! them could let the list overwrite hand-written values or the results of other panels.
 //!
-//! 専用パネルを持つキー・表の配列は読み取り専用（[`is_read_only`]）。専用パネルは OK のとき
-//! 開いた時点の自分の値で書き戻すので、一覧から書いても消える。一覧が書くのは専用パネルの
-//! 無いキーだけなので、パネルの走査順に依存しない。
+//! Keys that have a dedicated panel and arrays of tables are read-only ([`is_read_only`]). A
+//! dedicated panel writes back its own value from the time it was opened when OK is pressed, so
+//! anything written from the list would vanish. The list writes only keys that have no dedicated
+//! panel, so it does not depend on the order in which the panels are scanned.
 
 use std::collections::BTreeMap;
 
@@ -15,35 +16,36 @@ use crate::domain::config::{AppConfig, key_value};
 use super::super::CATEGORIES;
 use super::super::config_catalog::{self, CATALOG, ConfigKeySpec, KeyKind};
 
-/// キーの現在の状態（一覧の「状態」列）。
+/// The current state of a key (the "State" column of the list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// 設定されていない（既定が効く）。
+    /// Not set (the default takes effect).
     Default,
-    /// config に書かれている。
+    /// Written in the config.
     Set,
-    /// このダイアログで編集した（まだ保存していない）。
+    /// Edited in this dialog (not saved yet).
     Edited,
 }
 
-/// 入力を受け付けなかった理由。[`message`](Self::message) が利用者向けの文面を作る。
+/// The reason an input was not accepted. [`message`](Self::message) builds the user-facing text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reject {
-    /// 整数として読めない。
+    /// Cannot be read as an integer.
     NotANumber,
-    /// 整数だが範囲外。
+    /// An integer, but out of range.
     OutOfRange { min: i64, max: i64 },
-    /// 候補にない値。
+    /// A value that is not among the candidates.
     NotACandidate,
-    /// 読み取り専用のキー（専用パネルのあるキー・表の配列）。
+    /// A read-only key (a key with a dedicated panel, an array of tables).
     ReadOnly,
-    /// TOML の値として読めない。原文は TOML パーサーの文面。
+    /// Cannot be read as a TOML value. The original text is the TOML parser's message.
     BadLiteral(String),
-    /// 型が合わないなど、設定へ戻せなかった。原文は serde の文面。
+    /// Could not be put back into the settings, e.g. because the type does not match. The
+    /// original text is serde's message.
     Rejected(String),
-    /// 戻せたが値が残らなかった（知らないキー）。
+    /// It was put back but no value remained (an unknown key).
     Dropped,
-    /// 受け付けるが、解釈の側が黙って既定へ落とす値。
+    /// Accepted, but a value that the interpreting side silently drops to the default.
     FallsBackToDefault,
 }
 
@@ -76,12 +78,13 @@ impl Reject {
     }
 }
 
-/// 読み取り専用か。専用パネルが書くキーと表の配列。
+/// Whether it is read-only. The keys a dedicated panel writes, and arrays of tables.
 pub fn is_read_only(spec: &ConfigKeySpec) -> bool {
     spec.owner.is_some() || spec.kind == KeyKind::TableArray
 }
 
-/// コンボボックスに並べる候補（Bool / Enum）。それ以外は `None`（入力欄で編集する）。
+/// The candidates listed in the combo box (Bool / Enum). Anything else is `None` (edited in the
+/// input field).
 pub fn candidates(spec: &ConfigKeySpec) -> Option<Vec<&'static str>> {
     match spec.kind {
         KeyKind::Bool => Some(vec!["true", "false"]),
@@ -90,7 +93,8 @@ pub fn candidates(spec: &ConfigKeySpec) -> Option<Vec<&'static str>> {
     }
 }
 
-/// 入力欄の文字列を `spec` の種類の値にする。範囲・候補の検査まで。
+/// Turns the string of the input field into a value of the kind of `spec`, including the range and
+/// candidate checks.
 pub fn parse_input(spec: &ConfigKeySpec, text: &str) -> Result<toml::Value, Reject> {
     match spec.kind {
         KeyKind::Bool => match text {
@@ -117,7 +121,8 @@ pub fn parse_input(spec: &ConfigKeySpec, text: &str) -> Result<toml::Value, Reje
         KeyKind::Literal => {
             let table: toml::Table = toml::from_str(&format!("v = {text}"))
                 .map_err(|e| Reject::BadLiteral(e.message().to_string()))?;
-            // 改行を含む入力は `v` の外へ別のキーを足せてしまう。値 1 つだけを受け付ける。
+            // Input containing a line break could add another key outside `v`. Only a single value
+            // is accepted.
             match (table.len(), table.get("v")) {
                 (1, Some(value)) => Ok(value.clone()),
                 _ => Err(Reject::BadLiteral(String::new())),
@@ -127,13 +132,14 @@ pub fn parse_input(spec: &ConfigKeySpec, text: &str) -> Result<toml::Value, Reje
     }
 }
 
-/// 入力欄の文字列を、[`ConfigDraft::apply`] へ渡す値にする。文字列のキーで欄が空なら `None`
-/// （＝［既定に戻す］）。
+/// Turns the string of the input field into the value passed to [`ConfigDraft::apply`]. For a
+/// string key whose field is empty it is `None` (= [Reset to default]).
 ///
-/// 空文字を `key = ""` として書くと、一覧では値の列が空に見えるだけで未設定と見分けが付かない。
-/// 解釈側が空をどう読むかはキーごとに違う（`dropbox.client_id` は #2819 まで空のまま使って壊れた）ので、
-/// 書き込み側で未設定へ倒しておけば、そうしたキーが増えても安全に保てる。
-/// 未設定の文字列のキーは空の欄で開くので、打って消しただけでもここへ来る。
+/// If an empty string were written as `key = ""`, the list would show the value column as empty
+/// and it could not be told from unset. How the interpreting side reads an empty value differs per
+/// key (`dropbox.client_id` was used as empty and broke until #2819), so if the write side falls to
+/// unset, things stay safe even as such keys increase. An unset string key opens with an empty
+/// field, so merely typing and erasing also gets here.
 pub fn parse_edit(spec: &ConfigKeySpec, text: &str) -> Result<Option<toml::Value>, Reject> {
     if spec.kind == KeyKind::Str && text.is_empty() {
         return Ok(None);
@@ -141,7 +147,8 @@ pub fn parse_edit(spec: &ConfigKeySpec, text: &str) -> Result<Option<toml::Value
     parse_input(spec, text).map(Some)
 }
 
-/// 入力した値の正規の文字列（`ConfigKeySpec::effective` と突き合わせる形）。
+/// The canonical string of the entered value (the form matched against
+/// `ConfigKeySpec::effective`).
 fn canonical(value: &toml::Value) -> Option<String> {
     match value {
         toml::Value::Boolean(b) => Some(b.to_string()),
@@ -151,7 +158,8 @@ fn canonical(value: &toml::Value) -> Option<String> {
     }
 }
 
-/// 値の表示。文字列は引用符なしの素の文字列、表の配列は件数、ほかは TOML のインライン表記。
+/// The display of a value. A string is the plain string without quotes, an array of tables is the
+/// count, and anything else is the TOML inline notation.
 fn format_value(spec: &ConfigKeySpec, value: &toml::Value) -> String {
     match (spec.kind, value) {
         (KeyKind::TableArray, toml::Value::Array(items)) => {
@@ -165,7 +173,7 @@ fn format_value(spec: &ConfigKeySpec, value: &toml::Value) -> String {
     }
 }
 
-/// 未設定のときの表示。既定値が分かるキーはそれを添える。
+/// The display when unset. A key whose default value is known gets it attached.
 pub fn default_display(spec: &ConfigKeySpec) -> String {
     match spec.effective.map(|f| f(&AppConfig::default())) {
         Some(value) if !value.is_empty() => {
@@ -175,7 +183,8 @@ pub fn default_display(spec: &ConfigKeySpec) -> String {
     }
 }
 
-/// ヒント欄の文面。種類・範囲・候補・既定値と、読み取り専用ならその理由。
+/// The text of the hint field. The kind, range, candidates and default value, plus the reason if
+/// it is read-only.
 pub fn hint(spec: &ConfigKeySpec) -> String {
     let mut parts = vec![match spec.kind {
         KeyKind::Bool => crate::fl!("settings-config-list-kind-bool"),
@@ -213,19 +222,19 @@ pub fn hint(spec: &ConfigKeySpec) -> String {
     parts.join("  ")
 }
 
-/// 編集中の設定。`base` は開いた時点の config。
+/// The settings under edit. `base` is the config from the time it was opened.
 pub struct ConfigDraft {
     base: AppConfig,
-    /// `base` を TOML の値へ写したもの（表示と「変えていないか」の比較に使う）。
+    /// `base` mapped into a TOML value (used for display and for the "unchanged?" comparison).
     base_value: toml::Value,
-    /// 編集したキーと値。`None` は「未設定に戻す」。
+    /// The edited keys and values. `None` means "reset to unset".
     dirty: BTreeMap<&'static str, Option<toml::Value>>,
 }
 
 impl ConfigDraft {
     pub fn new(base: AppConfig) -> Self {
         let base_value = key_value::to_value(&base).unwrap_or_else(|e| {
-            log::warn!("設定一覧: 設定を TOML へ写せませんでした: {e}");
+            log::warn!("All Settings: could not map the settings to TOML: {e}");
             toml::Value::Table(toml::map::Map::new())
         });
         Self {
@@ -235,7 +244,8 @@ impl ConfigDraft {
         }
     }
 
-    /// キーの部分一致（大文字小文字を無視）で絞った行。並びは [`CATALOG`] のまま。
+    /// The rows narrowed by a partial match on the key (case-insensitive). The order is that of
+    /// [`CATALOG`].
     pub fn rows(&self, filter: &str) -> Vec<&'static ConfigKeySpec> {
         let needle = filter.trim().to_lowercase();
         CATALOG
@@ -244,7 +254,7 @@ impl ConfigDraft {
             .collect()
     }
 
-    /// いま設定されている値（編集中ならその値）。未設定は `None`。
+    /// The value currently set (the edited value if under edit). Unset is `None`.
     pub fn current_value(&self, spec: &ConfigKeySpec) -> Option<toml::Value> {
         match self.dirty.get(spec.key) {
             Some(edited) => edited.clone(),
@@ -269,7 +279,7 @@ impl ConfigDraft {
         }
     }
 
-    /// `base` に編集を全部当てた設定。
+    /// The settings with all the edits applied to `base`.
     fn working(&self) -> AppConfig {
         let mut config = self.base.clone();
         self.write_into(&mut config);
@@ -280,12 +290,12 @@ impl ConfigDraft {
         for (key, value) in &self.dirty {
             match key_value::set(config, key, value.clone()) {
                 Ok(updated) => *config = updated,
-                Err(e) => log::warn!("設定一覧: '{key}' を書けませんでした: {e}"),
+                Err(e) => log::warn!("All Settings: could not write '{key}': {e}"),
             }
         }
     }
 
-    /// `key` を `value` に（`None` は未設定に）する。検証に通らなければ何も変えない。
+    /// Sets `key` to `value` (`None` means unset). If validation fails, nothing is changed.
     pub fn apply(&mut self, key: &str, value: Option<toml::Value>) -> Result<(), Reject> {
         let spec = config_catalog::find(key)
             .ok_or_else(|| Reject::Rejected(format!("unknown key '{key}'")))?;
@@ -299,8 +309,9 @@ impl ConfigDraft {
                 other => Reject::Rejected(other.to_string()),
             })?;
 
-        // 受け付けても、解釈の側が値を黙って既定へ落とすことがある（1 文字でない区切りなど）。
-        // 画面には入れた値が残って効かない形になるので、実効値が入力と違えば弾く。
+        // Even if it is accepted, the interpreting side may silently drop the value to the default
+        // (e.g. a separator that is not 1 character). The screen would keep the entered value while
+        // it has no effect, so it is rejected when the effective value differs from the input.
         if let (Some(effective), Some(wanted)) =
             (spec.effective, value.as_ref().and_then(canonical))
             && effective(&updated) != wanted
@@ -308,9 +319,10 @@ impl ConfigDraft {
             return Err(Reject::FallsBackToDefault);
         }
 
-        // 未設定のキーへ既定と同じ値を入れても、明示の値にはしない。書くと、既定が将来変わっても
-        // そのキーだけ追従しなくなる。コンボは未設定のとき既定を選んだ状態で開くので、何も
-        // 変えずに［適用］しただけでこれが起きる。
+        // Even if the same value as the default is put into an unset key, it is not made an
+        // explicit value. If it were written, only that key would stop following a future change
+        // of the default. The combo opens with the default selected when unset, so merely pressing
+        // [Apply] without changing anything causes this.
         if let (Some(effective), Some(wanted)) =
             (spec.effective, value.as_ref().and_then(canonical))
             && self.current_value(spec).is_none()
@@ -327,7 +339,7 @@ impl ConfigDraft {
         Ok(())
     }
 
-    /// 編集したキーだけを `config` へ書く。編集が無ければ何もしない。
+    /// Writes only the edited keys to `config`. With no edits, nothing happens.
     pub fn write(&self, config: &mut AppConfig) {
         if self.dirty.is_empty() {
             return;
@@ -344,15 +356,17 @@ mod tests {
     const TIMEOUT: &str = "network.reachability_timeout_ms";
 
     fn spec(key: &str) -> &'static ConfigKeySpec {
-        config_catalog::find(key).unwrap_or_else(|| panic!("'{key}' がカタログに無い"))
+        config_catalog::find(key).unwrap_or_else(|| panic!("'{key}' is not in the catalog"))
     }
 
     fn int(n: i64) -> Option<toml::Value> {
         Some(toml::Value::Integer(n))
     }
 
-    /// 文字列のキーの欄を空にして適用すると、`key = ""` でなく未設定に戻る。`dropbox.client_id` の
-    /// 解釈側は #2819 で空を未設定と同じに読む（#2821 以降は未構成）が、書き込み側は解釈側に頼らず未設定へ倒す。
+    /// Emptying the field of a string key and applying it returns the key to unset instead of
+    /// `key = ""`. The interpreting side of `dropbox.client_id` reads empty the same as unset since
+    /// #2819 (not configured since #2821), but the write side does not rely on the interpreting
+    /// side and falls to unset.
     #[test]
     fn an_empty_string_input_resets_instead_of_writing_empty() {
         const KEY: &str = "dropbox.client_id";
@@ -361,7 +375,7 @@ mod tests {
             parse_edit(spec(KEY), "id"),
             Ok(Some(toml::Value::String("id".into())))
         );
-        // 文字列以外の空欄は従来どおり型の検査で弾く。
+        // A blank for a non-string key is rejected by the type check as before.
         assert_eq!(parse_edit(spec(TIMEOUT), ""), Err(Reject::NotANumber));
 
         let base = key_value::set(
@@ -379,8 +393,9 @@ mod tests {
         assert_eq!(get(&to_value(&config).unwrap(), KEY), None);
     }
 
-    /// 未設定のキーへ既定と同じ値を適用しても、明示の値として書かない（既定が変わったとき
-    /// 追従しなくなる）。コンボは未設定のとき既定を選んで開くので、そのまま［適用］すると起きる。
+    /// Applying the same value as the default to an unset key does not write it as an explicit
+    /// value (it would stop following a change of the default). The combo opens with the default
+    /// selected when unset, so this happens if [Apply] is pressed as it is.
     #[test]
     fn applying_the_default_to_an_unset_key_writes_nothing() {
         const KEY: &str = "keyboard_layout";
@@ -405,9 +420,21 @@ mod tests {
         assert!(network.iter().all(|s| s.key.contains("network")));
         assert!(network.iter().any(|s| s.key == TIMEOUT));
 
-        assert_eq!(draft.rows("").len(), CATALOG.len(), "空は全件");
-        assert_eq!(draft.rows("  ").len(), CATALOG.len(), "空白だけも全件");
-        assert_eq!(draft.rows("NETWORK").len(), network.len(), "大小を無視する");
+        assert_eq!(
+            draft.rows("").len(),
+            CATALOG.len(),
+            "empty matches everything"
+        );
+        assert_eq!(
+            draft.rows("  ").len(),
+            CATALOG.len(),
+            "whitespace only also matches everything"
+        );
+        assert_eq!(
+            draft.rows("NETWORK").len(),
+            network.len(),
+            "case is ignored"
+        );
         assert!(draft.rows("no-such-key-anywhere").is_empty());
     }
 
@@ -432,7 +459,9 @@ mod tests {
             ..Default::default()
         };
         let mut draft = ConfigDraft::new(base.clone());
-        draft.apply(TIMEOUT, int(1500)).expect("範囲内の整数");
+        draft
+            .apply(TIMEOUT, int(1500))
+            .expect("an integer in range");
 
         let mut config = base.clone();
         draft.write(&mut config);
@@ -443,7 +472,7 @@ mod tests {
         for value in [&mut before, &mut after] {
             value.as_table_mut().unwrap().remove("network");
         }
-        assert_eq!(after, before, "ほかのキーは変わらない");
+        assert_eq!(after, before, "other keys do not change");
     }
 
     #[test]
@@ -459,7 +488,8 @@ mod tests {
             parse_input(spec("keyboard_layout"), "dvorak"),
             Err(Reject::NotACandidate)
         );
-        // 入力の検査を通っても、設定へ戻せない値は apply が弾く。
+        // Even a value that passes the input check is rejected by apply if it cannot be put back
+        // into the settings.
         assert!(
             draft
                 .apply(TIMEOUT, Some(toml::Value::String("abc".into())))
@@ -481,7 +511,7 @@ mod tests {
         let owned = CATALOG
             .iter()
             .find(|s| s.owner.is_some() && s.kind != KeyKind::TableArray)
-            .expect("専用パネルのあるキー");
+            .expect("a key with a dedicated panel");
         assert!(is_read_only(owned));
         assert_eq!(draft.apply(owned.key, None), Err(Reject::ReadOnly));
 
@@ -507,7 +537,7 @@ mod tests {
         let mut draft = ConfigDraft::new(base.clone());
         assert_eq!(draft.state(spec(TIMEOUT)), State::Set);
 
-        draft.apply(TIMEOUT, None).expect("取り除ける");
+        draft.apply(TIMEOUT, None).expect("can be removed");
         assert_eq!(draft.state(spec(TIMEOUT)), State::Edited);
 
         let mut config = base;
@@ -520,7 +550,8 @@ mod tests {
         let mut draft = ConfigDraft::new(AppConfig::default());
         let key = "file_operations.flatten_separator";
 
-        // 区切りは 1 文字だけ。2 文字は解釈の側が黙って既定へ落とす。
+        // The separator is a single character only. Two characters are silently dropped to the
+        // default by the interpreting side.
         assert_eq!(
             draft.apply(key, Some(toml::Value::String("ab".into()))),
             Err(Reject::FallsBackToDefault)
@@ -528,20 +559,21 @@ mod tests {
         assert_eq!(
             draft.state(spec(key)),
             State::Default,
-            "弾いたら何も残さない"
+            "a rejection leaves nothing behind"
         );
-        // 1 文字は通る。
+        // A single character passes.
         draft
             .apply(key, Some(toml::Value::String("+".into())))
-            .expect("1 文字は受け付ける");
+            .expect("a single character is accepted");
 
-        // 実効値の無いキー（既定へ落ちるかを測れない）は通る。
+        // A key without an effective value (whether it falls to the default cannot be measured)
+        // passes.
         draft
             .apply(
                 "theme.alternating_row_light",
                 Some(toml::Value::String("#ffffff".into())),
             )
-            .expect("実効値の無い文字列");
+            .expect("a string without an effective value");
     }
 
     #[test]
@@ -550,7 +582,7 @@ mod tests {
         draft.apply(TIMEOUT, int(1500)).unwrap();
         assert_eq!(draft.state(spec(TIMEOUT)), State::Edited);
 
-        // 未設定に戻すと、開いた時点（未設定）と同じ＝編集ではなくなる。
+        // Resetting to unset is the same as the time it was opened (unset), i.e. no longer an edit.
         draft.apply(TIMEOUT, None).unwrap();
         assert_eq!(draft.state(spec(TIMEOUT)), State::Default);
         let mut config = AppConfig::default();
@@ -574,7 +606,7 @@ mod tests {
         assert_eq!(
             draft.display_value(spec("theme.alternating_row_light")),
             "#fff",
-            "文字列は引用符なし"
+            "a string has no quotes"
         );
 
         let literal = parse_input(spec("preview.excludes"), r#"["a", "b"]"#).unwrap();
@@ -585,7 +617,7 @@ mod tests {
         assert!(parse_input(spec("preview.excludes"), "[").is_err());
         assert!(
             parse_input(spec("preview.excludes"), "1\nw = 2").is_err(),
-            "値の外へキーを足せない"
+            "a key cannot be added outside the value"
         );
     }
 }

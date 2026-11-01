@@ -1,16 +1,19 @@
-//! 「表示 > 自動更新」パネル（#1375）。ディレクトリ監視の効き方を調整する。
+//! The "View > Auto Update" panel (#1375). It tunes how directory watching takes effect.
 //!
-//! ここで扱うのは**保存する 4 つ**だけで、自動更新の一時停止はセッション限りの状態なので
-//! 出さない（表示メニューの「自動更新」から切り替える）。止めたまま再起動できてしまうと、
-//! 一覧が黙って古いまま出続けるため保存しない。
+//! What it handles is only the **4 that are saved**; pausing Auto Update is a session-only state,
+//! so it is not shown here (it is switched from "Auto Update" on the View menu). If one
+//! could restart with it left paused, the list would keep silently staying stale, so it is not
+//! saved.
 //!
-//! 4 つ目（#1991・表示中のフォルダーが消えたときにタブを閉じるか）だけはチューニングではなく
-//! **動作の選択**。それでもここに置くのは、消えたフォルダーを畳む機構そのものが自動更新の
-//! 一部だからで、一時停止中は既定・close-tab のどちらを選んでも何も起きない。
+//! Only the 4th (#1991, whether to close the tab when the folder being viewed disappears) is not
+//! tuning but a **choice of behavior**. It is still placed here because the mechanism that folds
+//! away a vanished folder is itself part of Auto Update, and while paused nothing happens whether
+//! the default or close-tab is chosen.
 //!
-//! 空欄は「既定」を意味する。数値は読み書きの両方で
-//! [`watch_tuning`](crate::application::watch_tuning) の同じ定数へクランプする——保存値と
-//! 実際に効く値がずれると、設定を見ても挙動が説明できなくなる（#1420 と同じ形）。
+//! A blank means "default". Numbers are clamped to the same constants of
+//! [`watch_tuning`](crate::application::watch_tuning) on both read and write — if the stored value
+//! and the value that actually takes effect drift apart, the behavior can no longer be explained
+//! from the settings (the same shape as #1420).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -30,7 +33,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（1300 番台は設定の書き出し/読み込み）。
+// Control ids are split into one band of 100 per panel (the 1300s are settings export/import).
 pub const ID_WATCH_DESC_LABEL: i32 = 1400;
 pub const ID_WATCH_DEBOUNCE_LABEL: i32 = 1401;
 pub const ID_WATCH_DEBOUNCE_EDIT: i32 = 1402;
@@ -40,24 +43,27 @@ pub const ID_WATCH_EXCLUDES_LABEL: i32 = 1405;
 pub const ID_WATCH_EXCLUDES_EDIT: i32 = 1406;
 pub const ID_WATCH_CLOSE_TAB_CHECK: i32 = 1407;
 
-// 行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。
+// The line pitch is 20px in 96dpi units (30px measured at 144dpi, #867).
 //
-// 説明は **4 行ぶん**取る。3 行ぶん（68）で切ったところ、実機の日本語で 4 行目
-//（「…使ってください（保存されません）。」）が枠の下端で切れ、次のラベルに食い込んだ
-// （migemo パネルが #867 で踏んだのと同じ見積もり誤り）。文言のほうも短くしてあるが、
-// 高さは**最も嵩む言語**で決める——英語は 1 行あたりの文字数が多いぶん行数が増えやすい。
+// The description takes **4 lines**. When it was cut at 3 lines (68), in the Japanese on a real
+// machine the 4th line ("… use Pause Auto Update on the View menu (not saved)." in the English
+// catalog) was cut at the bottom edge of the frame and cut into the next label (the same estimate
+// error as the migemo panel stepped on in #867). The wording has been shortened too, but the
+// height is decided by the **bulkiest language** — English has more characters per line, so its
+// line count tends to grow.
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
 const DEBOUNCE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
 const DEBOUNCE_EDIT: (i32, i32, i32, i32) = (16, 130, 120, 24);
 const MAX_ITEMS_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 20);
 const MAX_ITEMS_EDIT: (i32, i32, i32, i32) = (16, 184, 120, 24);
-// **2 行ぶん取る**（`BS_MULTILINE` 付き）。文言はチェックボックスの箱ぶん（約 20px）狭い幅に
-// 流し込まれるので、日本語でも英語でも 460 の 1 行には収まらない。1 行ぶんで切ると 2 行目が
-// 黙って消える（#1384 で踏んだのと同じ見積もり誤り）。高さは**最も嵩む言語**で決める。
+// **Takes 2 lines** (with `BS_MULTILINE`). The text is flowed into a width narrower by the check
+// box's box (about 20px), so it fits in a single line of 460 in neither Japanese nor English. If
+// it were cut at one line, the 2nd line would silently vanish (the same estimate error as stepped
+// on in #1384). The height is decided by the **bulkiest language**.
 const CLOSE_TAB_CHECK: (i32, i32, i32, i32) = (16, 216, 460, 40);
 const EXCLUDES_LABEL: (i32, i32, i32, i32) = (16, 264, 460, 40);
-// 1 行 1 パターンの複数行入力。OK/キャンセルの領域（446）の手前で止める。#1991 の 1 行を
-// 足したぶん、ここの高さを 180 → 132 へ詰めた。
+// A multi-line input, one pattern per line. It stops short of the OK/Cancel area (446). To make
+// room for the one line added by #1991, the height here was cut from 180 to 132.
 const EXCLUDES_EDIT: (i32, i32, i32, i32) = (16, 308, 460, 132);
 
 const ALL_IDS: [i32; 8] = [
@@ -71,7 +77,7 @@ const ALL_IDS: [i32; 8] = [
     ID_WATCH_EXCLUDES_EDIT,
 ];
 
-/// チェックボックスの生成と読み取りに使う Win32 定数（`panel_layout` と同じ値）。
+/// The Win32 constants used to create and read the check box (the same values as `panel_layout`).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_MULTILINE: u32 = 0x2000;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -79,7 +85,7 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 自動更新カテゴリのパネル。
+/// The panel of the Auto Update category.
 pub struct WatchPanel {
     container: HWND,
     debounce: HWND,
@@ -88,21 +94,23 @@ pub struct WatchPanel {
     excludes: HWND,
 }
 
-/// 数値入力欄に出す初期値。`None`（既定のまま）は空欄。
+/// The initial value shown in a numeric input field. `None` (left at the default) is blank.
 fn number_text(value: Option<impl ToString>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-/// 除外パターンを 1 行 1 件のテキストにする。`EDIT` の複数行は CRLF 区切り。
+/// Turns the exclude patterns into text with one entry per line. The lines of a multi-line `EDIT`
+/// are separated by CRLF.
 fn excludes_to_text(excludes: Option<&Vec<String>>) -> String {
     excludes.map(|v| v.join("\r\n")).unwrap_or_default()
 }
 
-/// 1 行 1 件のテキストを除外パターンの配列へ戻す。空行と前後の空白は落とす。
+/// Turns text with one entry per line back into an array of exclude patterns. Empty lines and
+/// leading and trailing whitespace are dropped.
 ///
-/// 空になっても `Some(vec![])` を書き出す。`None` にすると
-/// `skip_serializing_if = "Option::is_none"` でキーごと消え、「全部消した」のか
-/// 「一度も書いていない」のかが区別できなくなる。
+/// Even when nothing is left, it writes out `Some(vec![])`. With `None`,
+/// `skip_serializing_if = "Option::is_none"` removes the key altogether, and "everything was
+/// deleted" can no longer be told from "never written".
 fn text_to_excludes(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -111,11 +119,13 @@ fn text_to_excludes(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` に倒す。
+/// Reads a numeric input field. A blank field is `None` (left at the default), and input that
+/// cannot be read as a number also falls to `None`.
 ///
-/// `ES_NUMBER` が数字以外の入力を弾くので、ここへ来る非数値は事実上「空欄」と
-/// 桁あふれ（`u32`/`usize` の範囲外）だけ。桁あふれを既定へ倒すのは、
-/// **入力を捨てて既定で動く**ほうが、途中まで読んだ数字で動くより説明が付くため。
+/// `ES_NUMBER` rejects anything but digits, so the only non-numeric input that gets here is
+/// effectively "blank" and overflow (outside the range of `u32`/`usize`). Overflow falls to the
+/// default because **discarding the input and running on the default** is easier to explain than
+/// running on a half-read number.
 fn read_number<T: std::str::FromStr>(hwnd: HWND) -> Option<T> {
     let text = read_edit(hwnd);
     if text.is_empty() {
@@ -124,7 +134,7 @@ fn read_number<T: std::str::FromStr>(hwnd: HWND) -> Option<T> {
     text.parse::<T>().ok()
 }
 
-/// 自動更新パネルのコントロールを生成する。
+/// Creates the controls of the Auto Update panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -203,8 +213,8 @@ pub fn create(
         .id(ID_WATCH_MAX_ITEMS_EDIT)
         .build()?;
 
-    // **生成順がそのまま Tab 順**（メインループに `IsDialogMessage` が無く、順序は z オーダー）
-    // なので、除外のラベルより前に作る。
+    // **The creation order is the Tab order as it is** (the main loop has no `IsDialogMessage`, and
+    // the order is the z-order), so it is created before the exclude label.
     let close_tab = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-watch-close-tab-label"))
@@ -218,7 +228,7 @@ pub fn create(
         .id(ID_WATCH_CLOSE_TAB_CHECK)
         .build()?;
 
-    // #1991: 既定はオフ。`[watch]` セクションが無い旧 config も未チェックで開く。
+    // #1991: off by default. An old config without a `[watch]` section also opens unchecked.
     unsafe {
         SendMessageW(
             close_tab,
@@ -246,7 +256,8 @@ pub fn create(
     let excludes = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&excludes_to_text(watch.excludes.as_ref()))
-        // ES_WANTRETURN が無いと Enter が既定ボタン（OK）へ行き、改行を入れられない。
+        // Without ES_WANTRETURN, Enter goes to the default button (OK) and a line break cannot be
+        // typed.
         .style(
             WS_CHILD
                 | WS_VISIBLE
@@ -281,19 +292,20 @@ impl SettingsPanel for WatchPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。今は `[watch]` を触る
-        // パネルがここだけで全フィールドを持つが、丸ごと組み直す形にしておくと、後で
-        // このパネルに出さないフィールドが増えたとき OK を押すだけで黙って消える。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). For now this is
+        // the only panel that touches `[watch]` and it holds all the fields, but if it were
+        // rebuilt from scratch, then when fields not shown in this panel are added later they
+        // would silently vanish just by pressing OK.
         let mut watch = config.watch.clone().unwrap_or_default();
-        // 保存値と実際に効く値を揃えるため、ここでもクランプする（読み出し側の
-        // `WatchTuning::from_config` と同じ定数を見る）。手で書いた config を守るために
-        // 読み出し側のクランプも残す。
+        // To make the stored value match the value that actually takes effect, clamp here too (it
+        // looks at the same constants as the read side's `WatchTuning::from_config`). The clamp on
+        // the read side stays too, to protect a hand-written config.
         watch.debounce_ms =
             read_number::<u32>(self.debounce).map(|ms| ms.clamp(MIN_DEBOUNCE_MS, MAX_DEBOUNCE_MS));
         watch.max_items = read_number::<usize>(self.max_items);
         watch.excludes = Some(text_to_excludes(&read_edit(self.excludes)));
-        // 既定側も明示的に書き出す（#1991）。書かないと、閉じるのを切ったつもりが `None` へ
-        // 戻らず `"close-tab"` のまま残る（#1261 / #1712 と同じ理由）。
+        // Write out the default side explicitly too (#1991). Otherwise, turning closing off would
+        // not return to `None` and `"close-tab"` would remain (the same reason as #1261 / #1712).
         watch.on_folder_gone = Some(
             if is_checked(self.close_tab) {
                 WATCH_ON_FOLDER_GONE_CLOSE_TAB
@@ -343,14 +355,15 @@ impl SettingsPanel for WatchPanel {
     }
 }
 
-/// チェックボックスが入っているか。
+/// Whether the check box is checked.
 fn is_checked(hwnd: HWND) -> bool {
     let checked =
         unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     checked == BST_CHECKED
 }
 
-/// エディットのテキストを前後の空白を落として読み取る。空欄は空文字列。
+/// Reads the text of an edit control with leading and trailing whitespace dropped. A blank is an
+/// empty string.
 fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -372,7 +385,8 @@ mod tests {
     use crate::domain::config::WatchConfig;
     use std::time::Duration;
 
-    /// 空欄は「既定のまま」。0 やその他の値を書き込むと、未設定の意味が失われる。
+    /// A blank means "left at the default". Writing 0 or any other value would lose the meaning of
+    /// "not set".
     #[test]
     fn blank_fields_mean_default() {
         assert_eq!(number_text(None::<u32>), "");
@@ -380,7 +394,8 @@ mod tests {
         assert!(text_to_excludes("").is_empty());
     }
 
-    /// 除外パターンは 1 行 1 件で往復する。空行と前後の空白は落とす。
+    /// Exclude patterns round-trip with one entry per line. Empty lines and leading and trailing
+    /// whitespace are dropped.
     #[test]
     fn excludes_round_trip_one_per_line() {
         let list = vec![r"\\server\share".to_string(), r"Z:\*".to_string()];
@@ -393,11 +408,12 @@ mod tests {
         );
     }
 
-    /// パネルが書き出した値をそのまま解決器へ通すと、**画面で見た値がそのまま効く**。
+    /// When the value the panel wrote out is passed through the resolver as it is, **the value seen
+    /// on screen takes effect as it is**.
     ///
-    /// クランプを片側だけに置くと、保存された 99999 が実際には 10000 で効く、という
-    /// 説明の付かない状態になる（#1420 と同じ形）。ここは書き出し側のクランプが
-    /// 読み出し側と同じ定数を見ていることを、値の往復で固定する。
+    /// If the clamp were placed on one side only, it would end in the unexplainable state where a
+    /// stored 99999 actually takes effect as 10000 (the same shape as #1420). Here, a round trip of
+    /// values pins that the write-side clamp looks at the same constants as the read side.
     #[test]
     fn written_debounce_is_the_effective_debounce() {
         for (typed, expected) in [
@@ -417,32 +433,33 @@ mod tests {
             assert_eq!(
                 WatchTuning::from_config(&config).debounce(),
                 Duration::from_millis(expected as u64),
-                "入力 {typed:?} が保存値 {written:?} を経て {expected}ms で効くこと"
+                "input {typed:?} goes through the stored value {written:?} and takes effect as {expected}ms"
             );
         }
     }
 
-    /// コントロールが縦に重ならず、ボタン領域より上に収まっている（#867 / migemo と同型）。
+    /// The controls do not overlap vertically and fit above the button area (the same type as
+    /// #867 / migemo).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         let rows = [
-            ("説明", DESC),
-            ("デバウンスのラベル", DEBOUNCE_LABEL),
-            ("デバウンスの入力", DEBOUNCE_EDIT),
-            ("閾値のラベル", MAX_ITEMS_LABEL),
-            ("閾値の入力", MAX_ITEMS_EDIT),
-            ("タブを閉じるチェック", CLOSE_TAB_CHECK),
-            ("除外のラベル", EXCLUDES_LABEL),
-            ("除外の入力", EXCLUDES_EDIT),
+            ("description", DESC),
+            ("debounce label", DEBOUNCE_LABEL),
+            ("debounce input", DEBOUNCE_EDIT),
+            ("threshold label", MAX_ITEMS_LABEL),
+            ("threshold input", MAX_ITEMS_EDIT),
+            ("close-tab check", CLOSE_TAB_CHECK),
+            ("exclude label", EXCLUDES_LABEL),
+            ("exclude input", EXCLUDES_EDIT),
         ];
         for pair in rows.windows(2) {
             let (upper_name, upper) = pair[0];
             let (lower_name, lower) = pair[1];
             assert!(
                 upper.1 + upper.3 <= lower.1,
-                "{upper_name}（y={}..{}）が {lower_name}（y={}）に食い込んでいる",
+                "{upper_name} (y={}..{}) cuts into {lower_name} (y={})",
                 upper.1,
                 upper.1 + upper.3,
                 lower.1
@@ -452,7 +469,7 @@ mod tests {
         let bottom = EXCLUDES_EDIT.1 + EXCLUDES_EDIT.3;
         assert!(
             bottom <= BUTTON_AREA_TOP,
-            "最下端 {bottom} が OK/キャンセルの領域（{BUTTON_AREA_TOP}）へはみ出している"
+            "the bottom edge {bottom} sticks out into the OK/Cancel area ({BUTTON_AREA_TOP})"
         );
     }
 }

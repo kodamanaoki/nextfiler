@@ -1,13 +1,15 @@
-//! Google Drive カテゴリのパネル。
+//! The panel of the Google Drive category.
 //!
-//! 認証情報（BYO credentials）と、**ネイティブ形式の書き出し形式**（#1885）を 1 ページに置く。
-//! どちらも `[google_drive]` セクションへ書くので、パネルを分けると同じ表を 2 か所が
-//! clone-modify-write することになる（[`SettingsPanel::write_to_config`] の規約）。
+//! It puts the credentials (BYO credentials) and the **export formats of the native formats**
+//! (#1885) on one page. Both write to the `[google_drive]` section, so splitting the panel would
+//! make two places clone-modify-write the same table (the convention of
+//! [`SettingsPanel::write_to_config`]).
 //!
-//! 形式コンボの並び・保存文字列・表示名は、いずれも `domain::google_export` の宣言 1 か所から
-//! 出る（[`ExportFormatChoice`]）。**並び順の index を書き写さない**——並びを 1 つ挟んだ瞬間に
-//! 保存値がずれる（#1344 と同じ形）。4 つのコンボは種別が違うだけで作りが同じなので、
-//! [`format_combo`] / [`selected_format`] の 1 本を型引数で回す。
+//! The order, the stored strings and the display names of the format combos all come from the one
+//! declaration in `domain::google_export` ([`ExportFormatChoice`]). **The index of the order is
+//! not copied** — the stored value would drift the moment one entry was inserted into the order
+//! (the same shape as #1344). The 4 combos differ only in kind and are built the same way, so the
+//! single [`format_combo`] / [`selected_format`] is run with a type argument.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -35,11 +37,12 @@ pub const ID_GD_CLIENT_ID_LABEL: i32 = 801;
 pub const ID_GD_CLIENT_ID_EDIT: i32 = 802;
 pub const ID_GD_CLIENT_SECRET_LABEL: i32 = 803;
 pub const ID_GD_CLIENT_SECRET_EDIT: i32 = 804;
-// 書き出し形式（#1885）は **820 番から**。認証情報の続き（805〜）へ足すと 810〜814 の
-// Box パネルへ食い込む——「パネルごとに帯を分ける」規約は 100 番区切りに見えて、実際には
-// Google Drive が 800、Box が 810 と**10 番刻みで隣り合っている**。実機で `EnumChildWindows`
-// を回して初めて気付いた（同じ id の STATIC と COMBOBOX が 1 つのダイアログに並んでいた）。
-// 重複そのものは `settings_category_doc_test` の `panel_control_ids_are_unique` が縛る。
+// The export formats (#1885) start **from 820**. Adding them as a continuation of the credentials
+// (805 onward) would cut into the Box panel at 810–814 — the "split bands per panel" convention
+// looks like a 100-number split, but in fact Google Drive is at 800 and Box at 810, **adjacent at
+// 10-number steps**. This was noticed only after running `EnumChildWindows` on a real machine (a
+// STATIC and a COMBOBOX with the same id were lined up in one dialog). The duplication itself is
+// pinned by `panel_control_ids_are_unique` in `settings_category_doc_test`.
 pub const ID_GD_EXPORT_DESC_LABEL: i32 = 820;
 pub const ID_GD_EXPORT_DOCUMENT_LABEL: i32 = 821;
 pub const ID_GD_EXPORT_DOCUMENT_COMBO: i32 = 822;
@@ -72,28 +75,33 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// 書き出し形式の説明ラベル（96 DPI 基準）。認証情報の入力欄の下から始める。
+/// The description label of the export formats (based on 96 DPI). It starts below the credential
+/// input fields.
 ///
-/// **3 行ぶんの高さを取る。** `STATIC` は折り返すが（#967）はみ出した行は描かれないので、
-/// 足りないと説明の末尾——CSV / TSV が先頭のシートだけになる、という**選ぶ前に知りたい
-/// ただし書き**——が黙って消える。余った高さは空白になるだけで害が無い（クラウド全般の
-/// 説明が 2 行に 56px を取っているのと同じ考え方）。
+/// **It takes the height of 3 lines.** A `STATIC` wraps (#967) but a line that sticks out is not
+/// drawn, so if it falls short the end of the description — the **caveat worth knowing before
+/// choosing**, that CSV / TSV become only the first sheet — silently vanishes. The leftover height
+/// is just blank and harmless (the same idea as the general cloud description taking 56px for 2
+/// lines).
 const EXPORT_DESC: (i32, i32, i32, i32) = (16, 200, 460, 66);
-/// 形式 1 行ぶんの y 座標（96 DPI 基準）。ドキュメント / スプレッドシート / スライド / 図形描画。
+/// The y coordinate of one format row (based on 96 DPI). Document / Spreadsheet / Slides /
+/// Drawing.
 ///
-/// 最後の行の閉じたコンボの下端（368 + 24）は、OK / キャンセルの帯（446）の手前で収まる。
+/// The bottom edge of the closed combo in the last row (368 + 24) fits short of the OK / Cancel
+/// band (446).
 const EXPORT_ROW_Y: [i32; 4] = [272, 304, 336, 368];
-/// ラベルの矩形（x, 幅, 高さ）。y は [`EXPORT_ROW_Y`]。
+/// The rectangle of a label (x, width, height). y is [`EXPORT_ROW_Y`].
 const EXPORT_LABEL: (i32, i32, i32) = (16, 190, 20);
-/// コンボの矩形（x, 幅, 高さ）。**高さにはドロップダウンぶんを含める**（`CBS_DROPDOWNLIST`
-/// の慣例。閉じた高さは自動）。y は [`EXPORT_ROW_Y`] から 2px 上げる（ラベルの字面と揃える）。
+/// The rectangle of a combo (x, width, height). **The height includes the dropdown part** (the
+/// `CBS_DROPDOWNLIST` convention; the closed height is automatic). y is raised 2px from
+/// [`EXPORT_ROW_Y`] (to align with the glyphs of the label).
 const EXPORT_COMBO: (i32, i32, i32) = (212, 264, 200);
 
-/// Google Drive カテゴリのパネル。
+/// The panel of the Google Drive category.
 ///
-/// `client_id` は config.toml、`client_secret` は DPAPI ストアに保存する
-/// （toml には secret を残さない）。書き出し形式（#1885）は config.toml の
-/// `[google_drive]` に拡張子と同じ綴りで書く。
+/// `client_id` is saved in config.toml and `client_secret` in the DPAPI store (no secret is left
+/// in the toml). The export formats (#1885) are written in `[google_drive]` of config.toml with the
+/// same spelling as the extension.
 pub struct GoogleDrivePanel {
     container: HWND,
     client_id: HWND,
@@ -104,19 +112,22 @@ pub struct GoogleDrivePanel {
     export_drawing: HWND,
 }
 
-/// 保存済みの綴りから、コンボの初期選択 index を決める。
+/// Decides the combo's initial selection index from the saved spelling.
 ///
-/// **未知・未設定は既定の位置へ倒れる**（解決は `from_config_key` が単独で持つ）。
+/// **Unknown and unset values fall to the default position** (the resolution is held solely by
+/// `from_config_key`).
 ///
-/// `create` の中へ直接書かず関数へ出してあるのは、あちらが HWND を要求してテストから
-/// 呼べないため。中に置いたままだと倒し方をテスト側へ書き写すことになり、**実装の倒し方を
-/// 外しても書き写しのほうが緑を出し続ける**（#1374 の `clamp_timeout` で実際に素通りした）。
+/// It is put in a function instead of being written directly inside `create` because `create`
+/// requires an HWND and cannot be called from a test. If left inside, the test would have to copy
+/// how it falls, and **the copy would stay green even with the implementation's handling
+/// removed** (it actually slipped through in `clamp_timeout` of #1374).
 fn format_index<F: ExportFormatChoice>(saved: Option<&str>) -> usize {
     let resolved = F::from_config_key(saved.unwrap_or_default());
     F::all().iter().position(|f| *f == resolved).unwrap_or(0)
 }
 
-/// ラベルとコンボを 1 行ぶん作り、保存済みの値を選んだコンボを返す。
+/// Creates one row's worth of label and combo, and returns the combo with the saved value
+/// selected.
 fn format_combo<F: ExportFormatChoice>(
     parent: HWND,
     dpi: u32,
@@ -139,7 +150,8 @@ fn format_combo<F: ExportFormatChoice>(
         .id(id_combo)
         .build()?;
 
-    // 表示名は `F::all()` の並び順で入れる（`write_to_config` が index で引き直す）。
+    // The display names are added in the order of `F::all()` (`write_to_config` looks them up again
+    // by index).
     for format in F::all() {
         let wide: Vec<u16> = format
             .label()
@@ -166,7 +178,8 @@ fn format_combo<F: ExportFormatChoice>(
     Ok(combo)
 }
 
-/// コンボの選択を形式へ戻す。**選択なし・範囲外は既定**。
+/// Turns the combo's selection back into a format. **No selection or out of range is the
+/// default.**
 fn selected_format<F: ExportFormatChoice>(combo: HWND) -> F {
     let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
     usize::try_from(index)
@@ -176,9 +189,10 @@ fn selected_format<F: ExportFormatChoice>(combo: HWND) -> F {
         .unwrap_or_default()
 }
 
-/// Google Drive 認証情報パネルのコントロールを生成する。
+/// Creates the controls of the Google Drive credentials panel.
 ///
-/// `client_id` は config.toml、`client_secret` は DPAPI ストアから読み込んで初期値とする。
+/// `client_id` is read from config.toml and `client_secret` from the DPAPI store as the initial
+/// values.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -196,7 +210,7 @@ pub fn create(
         .flatten()
         .unwrap_or_default();
 
-    // 説明（Bring-your-own credentials の案内）
+    // Description (guidance on Bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-google-drive-description"))
         .rect(16, 12, 460, 56)
@@ -212,7 +226,7 @@ pub fn create(
     let client_id = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&client_id_init)
-        // ES_AUTOHSCROLL: 長い client_id を横スクロールで入力・表示できるようにする
+        // ES_AUTOHSCROLL: lets a long client_id be typed and shown with horizontal scrolling
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(16, 104, 460, 24)
         .id(ID_GD_CLIENT_ID_EDIT)
@@ -234,7 +248,7 @@ pub fn create(
         .id(ID_GD_CLIENT_SECRET_EDIT)
         .build()?;
 
-    // ── 書き出し形式（#1885）───────────────────────────────────────────────
+    // ── Export formats (#1885) ──────────────────────────────────────────────
     let gd = config.google_drive.as_ref();
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-google-drive-export-description"))
@@ -303,9 +317,10 @@ impl SettingsPanel for GoogleDrivePanel {
 
         let mut gd = config.google_drive.clone().unwrap_or_default();
         gd.client_id = client_id;
-        gd.client_secret = None; // toml には secret を残さない
-        // 書き出し形式（#1885）。**既定でも書き出す**——省くと「既定に戻した」のか
-        // 「一度も触っていない」のかが config から読めなくなる（アイコンの除外と同じ規約）。
+        gd.client_secret = None; // no secret is left in the toml
+        // The export formats (#1885). **Written out even when default** — if omitted, whether "it
+        // was returned to the default" or "never touched" can no longer be read from the config
+        // (the same convention as the icons' exclusion).
         gd.export_document = Some(
             selected_format::<DocumentFormat>(self.export_document)
                 .config_key()
@@ -328,7 +343,7 @@ impl SettingsPanel for GoogleDrivePanel {
         );
         config.google_drive = Some(gd);
 
-        // client_secret は DPAPI ストアへ保存する（toml には書かない）。
+        // client_secret is saved to the DPAPI store (not written to the toml).
         let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
         let result = match &client_secret {
             Some(secret) => store.save(secret),
@@ -373,7 +388,8 @@ impl SettingsPanel for GoogleDrivePanel {
                     EXPORT_DESC.3,
                 );
             }
-            // 形式のラベルは行の並びから引く（`create` と同じ 1 つの表を見る）。
+            // The format labels are looked up from the order of the rows (looking at the same one
+            // table as `create`).
             for (id, y) in [
                 ID_GD_EXPORT_DOCUMENT_LABEL,
                 ID_GD_EXPORT_SPREADSHEET_LABEL,
@@ -408,7 +424,7 @@ impl SettingsPanel for GoogleDrivePanel {
     }
 }
 
-/// エディットからトリム済みテキストを読み取る。空欄は `None`。
+/// Reads the trimmed text from an edit control. A blank is `None`.
 fn read_edit(hwnd: HWND) -> Option<String> {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -431,9 +447,10 @@ fn read_edit(hwnd: HWND) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// **保存済みの綴りが、その形式の位置を選ぶ。** index を書き写す実装だと、選択肢を 1 つ
-    /// 挟んだ瞬間に「保存した形式と違うものが初期選択される」——しかも保存はその選択から
-    /// 行われるので、設定ダイアログを開いて OK を押しただけで形式が変わる。
+    /// **A saved spelling selects the position of that format.** With an implementation that copies
+    /// the index, the moment one choice was inserted "something different from the saved format
+    /// would be initially selected" — and since saving is done from that selection, merely opening
+    /// the settings dialog and pressing OK would change the format.
     #[test]
     fn a_saved_key_selects_that_format() {
         assert_eq!(format_index::<DocumentFormat>(Some("pdf")), 3);
@@ -443,8 +460,9 @@ mod tests {
         assert_eq!(format_index::<DrawingFormat>(Some("svg")), 3);
     }
 
-    /// **未設定・未知の綴りは既定の位置（先頭）**。ここが 0 以外へ倒れると、設定を書いて
-    /// いない利用者がダイアログを開いて OK を押しただけで形式が変わる。
+    /// **An unset or unknown spelling goes to the default position (the first).** If this falls to
+    /// anything other than 0, a user who has written no settings would see the format change just
+    /// by opening the dialog and pressing OK.
     #[test]
     fn an_unset_or_unknown_key_selects_the_default_position() {
         assert_eq!(format_index::<DocumentFormat>(None), 0);
@@ -453,13 +471,13 @@ mod tests {
         assert_eq!(
             format_index::<SpreadsheetFormat>(Some("epub")),
             0,
-            "他の種別でしか選べない綴りも既定へ倒す"
+            "a spelling that can be chosen only for another kind also falls to the default"
         );
     }
 
-    /// **index から綴りへの往復が、全形式で成立する。** `format_index` と
-    /// `ExportFormatChoice::all()` が同じ並びを見ていることの確認で、片方だけ並べ替えた
-    /// 変異をここで捕まえる。
+    /// **The round trip from index to spelling holds for every format.** It confirms that
+    /// `format_index` and `ExportFormatChoice::all()` look at the same order, and catches here a
+    /// mutation that reordered only one of them.
     #[test]
     fn every_format_round_trips_through_its_combo_position() {
         fn check<F: ExportFormatChoice + std::fmt::Debug>() {
@@ -467,12 +485,12 @@ mod tests {
                 assert_eq!(
                     format_index::<F>(Some(format.config_key())),
                     i,
-                    "{format:?} の位置"
+                    "position of {format:?}"
                 );
                 assert_eq!(
                     F::all()[format_index::<F>(Some(format.config_key()))],
                     format,
-                    "{format:?} が往復すること"
+                    "{format:?} round-trips"
                 );
             }
         }

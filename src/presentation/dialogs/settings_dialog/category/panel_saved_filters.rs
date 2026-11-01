@@ -1,17 +1,16 @@
-//! 保存可能フィルターのプリセット（#1451）を登録・削除・並べ替えるパネル。
+//! The panel that registers, deletes and reorders the presets of savable filters (#1451).
 //!
-//! 呼び出し側は「プリセットで絞り込み」のポップアップ（`filter_preset_menu` の下段）・
-//! Omnibar の `search-saved-filter`・`copy-filtered` / `move-filtered` / `delete-filtered`
-//! （#2240）で、ここは
-//! **登録側**だけを持つ。パターンマークのプリセット（#1487, [`panel_mark_presets`]）と同じ形を
-//! 採る——即時フィルター／検索の入力欄は Omnibar の 1 行しかなく、登録用の欄を並べる場所が
-//! 無いためである。
+//! The callers are the "Filter by Preset" popup (the lower part of `filter_preset_menu`), the
+//! Omnibar's `search-saved-filter`, and `copy-filtered` / `move-filtered` / `delete-filtered`
+//! (#2240); this panel holds only the **registration side**. It takes the same shape as the
+//! pattern-mark presets (#1487, [`panel_mark_presets`]) — the instant filter / search input field
+//! is just the Omnibar's single line, and there is no place to put a field for registration.
 //!
 //! [`panel_mark_presets`]: super::panel_mark_presets
 //!
-//! 名前の扱い（空名は登録しない・同名は上書き・並び順は保存順）は
-//! [`named_presets`](crate::domain::named_presets) が持つ——他のプリセットと**同じ規則**で、
-//! 器（config の配列）だけが別。
+//! The handling of names (an empty name is not registered, the same name overwrites, the order is
+//! the saved order) belongs to [`named_presets`](crate::domain::named_presets) — the **same
+//! rules** as the other presets; only the container (the array in the config) differs.
 
 use std::cell::RefCell;
 
@@ -48,15 +47,17 @@ pub const ID_SF_BTN_DOWN: i32 = 2808;
 pub const ID_SF_HINT: i32 = 2809;
 pub const ID_SF_SYNTAX: i32 = 2810;
 
-/// `SS_LEFT`（左寄せ・折り返しあり, #967）。
+/// `SS_LEFT` (left-aligned, wraps, #967).
 const SS_LEFT: u32 = 0x0000;
 
-// レイアウト（96 DPI 基準）。パネルの使える幅は DIALOG_CLIENT_WIDTH(700) - LEFT_PANE_WIDTH(180) - 32 = 488。
+// Layout (based on 96 DPI). The usable width of the panel is
+// DIALOG_CLIENT_WIDTH(700) - LEFT_PANE_WIDTH(180) - 32 = 488.
 const MARGIN: i32 = 16;
 const CONTENT_W: i32 = 488;
 const LIST_Y: i32 = 16;
-/// 一覧の高さ。**説明の 2 本に要る高さを先に取り、残りをここへ回す**（#1384）。説明は折り返す
-/// ので、足りないと**溢れた行が枠の下へ静かに切れる**——一覧は 1 行足りなくてもスクロールする。
+/// The height of the list. **Reserve the height the two descriptions need first, and give the
+/// remainder to this** (#1384). The descriptions wrap, so if it falls short, **the overflowing
+/// lines are silently cut off below the frame** — the list scrolls even when it is a row short.
 const LIST_H: i32 = 120;
 const ROW_H: i32 = 24;
 const LABEL_W: i32 = 84;
@@ -75,14 +76,15 @@ const BTN_UP_X: i32 = BTN_DELETE_X + BTN_DELETE_W + 8; // 224
 const BTN_UP_W: i32 = 40;
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_UP_W + 8; // 272
 const BTN_DOWN_W: i32 = 40;
-/// 説明は 2 本に分けてある。**1 本にまとめない**——`ftl_message`（行数の見積もりが読む口）は
-/// 1 行で書かれた `key = value` しか扱えないので、複数行の Fluent 値にすると
-/// [`label_heights_fit_both_languages`] が測れなくなり、溢れを見張れなくなる。
+/// The description is split into two. **Do not merge them into one** — `ftl_message` (the entry
+/// the line-count estimate reads) handles only a `key = value` written on one line, so a
+/// multi-line Fluent value would make [`label_heights_fit_both_languages`] unable to measure, and
+/// overflow could no longer be watched.
 const HINT_Y: i32 = BTN_Y + BTN_H + 12; // 258
-/// 概要は 4 行ぶん（ja / en とも 3 行必要。1 行ぶんを余白として持つ）。
+/// The overview takes 4 lines (both ja and en need 3; one line is kept as margin).
 const HINT_H: i32 = LABEL_LINE_H * 4;
 const SYNTAX_Y: i32 = HINT_Y + HINT_H + 4; // 342
-/// 書式の説明も 4 行ぶん（ja / en とも 3 行必要）。
+/// The syntax description also takes 4 lines (both ja and en need 3).
 const SYNTAX_H: i32 = LABEL_LINE_H * 4;
 
 const ALL_IDS: [i32; 11] = [
@@ -99,7 +101,8 @@ const ALL_IDS: [i32; 11] = [
     ID_SF_SYNTAX,
 ];
 
-/// 位置とサイズを 1 か所で持つ（生成と DPI 変更時の再配置で同じ値を使う）。
+/// Holds the position and size in one place (creation and the re-layout on a DPI change use the
+/// same values).
 const RECTS: [(i32, i32, i32, i32, i32); 11] = [
     (ID_SF_LISTBOX, MARGIN, LIST_Y, CONTENT_W, LIST_H),
     (ID_SF_NAME_LABEL, MARGIN, NAME_Y + 4, LABEL_W, 20),
@@ -114,10 +117,11 @@ const RECTS: [(i32, i32, i32, i32, i32); 11] = [
     (ID_SF_SYNTAX, MARGIN, SYNTAX_Y, CONTENT_W, SYNTAX_H),
 ];
 
-/// 保存可能フィルターのプリセットを編集するパネル。
+/// The panel that edits the presets of savable filters.
 ///
-/// 値の保持源は config ではなくこの `RefCell`——追加・削除・並べ替えの途中経過を持つ必要が
-/// あり、OK で初めて [`write_to_config`](SettingsPanel::write_to_config) が書き出す。
+/// The source of the values is not the config but this `RefCell` — it has to hold the
+/// intermediate state of adds, deletions and reordering, and only on OK does
+/// [`write_to_config`](SettingsPanel::write_to_config) write it out.
 pub struct SavedFiltersPanel {
     container: HWND,
     listbox: HWND,
@@ -126,7 +130,7 @@ pub struct SavedFiltersPanel {
     presets: RefCell<Vec<SavedFilterConfig>>,
 }
 
-/// パネルのコントロールを生成する。
+/// Creates the controls of the panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -176,7 +180,8 @@ pub fn create(
         .rect(BTN_SAVE_X, BTN_Y, BTN_SAVE_W, BTN_H)
         .id(ID_SF_BTN_SAVE)
         .build()?;
-    // 以降は同じ帯の 2 個目以降。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+    // From here on are the second and later buttons of the same band. This keeps the Win32
+    // convention that the arrow keys move to the neighboring button (#1697).
     for (id, text, x, width) in [
         (
             ID_SF_BTN_DELETE,
@@ -246,8 +251,8 @@ impl SettingsPanel for SavedFiltersPanel {
         self.container
     }
 
-    /// 登録 0 件はセクションごと書かない（`skip_serializing_if` と合わせ、全部消した状態が
-    /// 「キーが無い＝0 件」として素直に往復する）。
+    /// With 0 registrations the whole section is not written (together with `skip_serializing_if`,
+    /// the everything-deleted state round-trips plainly as "no key = 0 entries").
     fn write_to_config(&self, config: &mut Config) {
         let presets = self.presets.borrow();
         config.saved_filters = (!presets.is_empty()).then(|| presets.clone());
@@ -279,11 +284,14 @@ impl SettingsPanel for SavedFiltersPanel {
         true
     }
 
-    /// 一覧と名前欄は**通知コードで絞る**（#1946）。id だけで分けると、一覧のフォーカスが
-    /// 出入りしただけで `load_selected_into_fields` が走って編集中の欄が選択行の値へ戻る。
+    /// The list and the name field are **narrowed by notification code** (#1946). If they were
+    /// told apart by id alone, merely moving focus into or out of the list would run
+    /// `load_selected_into_fields` and the field being edited would revert to the value of the
+    /// selected row.
     ///
-    /// 絞るのは腕の中身だけで、id が自分のものなら通知コードによらず `true`（処理済み）を
-    /// 返す——`false` を返すと後続パネルへ id が流れる（[`SettingsPanel::on_command`] 参照）。
+    /// Only the body of the arm is narrowed; if the id is its own, it returns `true` (handled)
+    /// regardless of the notification code — returning `false` would let the id flow on to the
+    /// following panels (see [`SettingsPanel::on_command`]).
     fn on_command(&self, _window: HWND, id: i32, code: u32) -> bool {
         match id {
             ID_SF_LISTBOX => {
@@ -320,7 +328,7 @@ impl SettingsPanel for SavedFiltersPanel {
 }
 
 impl SavedFiltersPanel {
-    /// 一覧で選んでいる行の名前と条件式を入力欄へ写す。
+    /// Copies the name and the query of the row selected in the list into the input fields.
     fn load_selected_into_fields(&self) {
         let presets = self.presets.borrow();
         let Some(preset) = selected_index(self.listbox).and_then(|i| presets.get(i)) else {
@@ -332,10 +340,12 @@ impl SavedFiltersPanel {
         self.apply_button_states();
     }
 
-    /// 入力欄の内容で登録する。同名があれば**その位置のまま**中身だけ差し替える。
+    /// Registers with the contents of the input fields. If the same name exists, only its contents
+    /// are replaced, **in the same position**.
     ///
-    /// 名前が空なら何もしない——「保存」は押せない状態にしてあるが、押せてしまう経路
-    /// （キーボードの既定ボタン等）が生えても空名の登録が増えないよう、ここでも見る。
+    /// If the name is empty, nothing happens — "Save" is made unpressable, but this is checked
+    /// here too, so that even if a route that can press it (the keyboard's default button, etc.)
+    /// appears, registrations with an empty name do not accumulate.
     fn save(&self) {
         let name = named_presets::normalize_name(&read_edit(self.name_edit));
         if name.is_empty() {
@@ -352,7 +362,8 @@ impl SavedFiltersPanel {
         self.refresh(named_presets::find(&self.presets.borrow(), &name));
     }
 
-    /// 名前欄の名前と一致する登録を消す。実在しない名前なら何もしない。
+    /// Removes the registration that matches the name in the name field. If the name does not
+    /// exist, nothing happens.
     fn delete(&self) {
         let name = named_presets::normalize_name(&read_edit(self.name_edit));
         let Some(index) = named_presets::find(&self.presets.borrow(), &name) else {
@@ -363,14 +374,14 @@ impl SavedFiltersPanel {
             presets.remove(index);
             presets.len()
         };
-        // 消した位置を選び直す（末尾を消したときは 1 つ手前）。
+        // Selects the removed position again (one before it when the last one was removed).
         let next = (remaining > 0).then(|| index.min(remaining - 1));
         self.refresh(next);
         self.load_selected_into_fields();
     }
 
-    /// 選択行を `delta` だけ動かす（`-1` で上へ、`1` で下へ）。並び順がそのまま
-    /// 呼び出し側のポップアップの並び順になる。
+    /// Moves the selected row by `delta` (`-1` up, `1` down). The order becomes the order of the
+    /// caller's popup as it is.
     fn move_by(&self, delta: isize) {
         let Some(index) = selected_index(self.listbox) else {
             return;
@@ -391,7 +402,7 @@ impl SavedFiltersPanel {
         self.refresh(Some(moved));
     }
 
-    /// 一覧を組み直し、`select` の行を選び直してボタンの可否を合わせる。
+    /// Rebuilds the list, selects the `select` row again and syncs the buttons' enabled states.
     fn refresh(&self, select: Option<usize>) {
         populate(self.listbox, &self.presets.borrow());
         if let Some(index) = select {
@@ -402,8 +413,8 @@ impl SavedFiltersPanel {
         self.apply_button_states();
     }
 
-    /// 「保存」「削除」の可否を名前欄の内容から決める（判定は
-    /// [`named_presets::button_states`]）。
+    /// Decides whether "Save" and "Delete" are enabled from the contents of the name field (the
+    /// decision is in [`named_presets::button_states`]).
     fn apply_button_states(&self) {
         let (can_save, can_delete) =
             named_presets::button_states(&self.presets.borrow(), &read_edit(self.name_edit));
@@ -415,7 +426,8 @@ impl SavedFiltersPanel {
     }
 }
 
-/// 一覧を登録で組み直す。行は `名前 — 条件式`（呼び出し側のポップアップと同じ姿）。
+/// Rebuilds the list from the registrations. A row is `name — query` (the same look as the
+/// caller's popup).
 fn populate(listbox: HWND, presets: &[SavedFilterConfig]) {
     unsafe {
         let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
@@ -423,7 +435,7 @@ fn populate(listbox: HWND, presets: &[SavedFilterConfig]) {
     for preset in presets {
         debug_assert!(
             !preset.preset_name().is_empty(),
-            "名前の無いプリセットが一覧に入っている（named_presets::sanitize を通していない）"
+            "a preset without a name is in the list (it did not go through named_presets::sanitize)"
         );
         let line = format!("{} — {}", preset.preset_name(), preset.query());
         let wide: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
@@ -438,14 +450,15 @@ fn populate(listbox: HWND, presets: &[SavedFilterConfig]) {
     }
 }
 
-/// 一覧の現在選択インデックス。
+/// The index currently selected in the list.
 fn selected_index(listbox: HWND) -> Option<usize> {
     let index = unsafe { SendMessageW(listbox, LB_GETCURSEL, None, None).0 };
     (index >= 0).then_some(index as usize)
 }
 
-/// エディットのテキスト。**前後の空白は落とさない**——条件式の側も空白が区切りとして意味を
-/// 持つ（`key:value` はトークンを空白区切り）ので、整形は解析器 1 か所に任せる。
+/// The text of an edit control. **Leading and trailing whitespace is not dropped** — in the query
+/// too, whitespace is meaningful as a separator (`key:value` tokens are separated by whitespace),
+/// so the cleanup is left to the one place, the parser.
 fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -466,11 +479,12 @@ fn set_text(hwnd: HWND, text: &str) {
 mod tests {
     use super::*;
 
-    /// **建てた一覧が本当に `LBN_SELCHANGE` を送る形になっていること（#1946）。**
+    /// **The list that was built is really in a form that sends `LBN_SELCHANGE` (#1946).**
     ///
-    /// [`the_list_arm_only_runs_on_a_selection_change`] は `on_command` を直接呼ぶので、
-    /// **一覧が通知を 1 つも出さない状態でも緑になる**。腕の側だけを測ってもそこは見えないので、
-    /// **建てた実物のスタイルを読む**（panel_mark_presets.rs #1946 と同じ検証）。
+    /// [`the_list_arm_only_runs_on_a_selection_change`] calls `on_command` directly, so **it stays
+    /// green even when the list emits no notification at all**. Measuring only the arm side cannot
+    /// see that, so **this reads the style of the real built control** (the same verification as
+    /// #1946 in panel_mark_presets.rs).
     #[test]
     fn the_list_is_built_to_notify_on_selection() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
@@ -478,20 +492,22 @@ mod tests {
 
         let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("保存可能フィルターのパネルを作れない");
+            .expect("cannot create the savable-filters panel");
 
         let style = unsafe { GetWindowLongPtrW(host.control(ID_SF_LISTBOX), GWL_STYLE) } as u32;
         assert!(
             style & LBS_NOTIFY as u32 != 0,
-            "一覧に LBS_NOTIFY が立っていない。選択が変わっても LBN_SELCHANGE が飛ばないので、\
-             `code == LBN_SELCHANGE` の腕は実入力から到達不能になる（style=0x{style:08X}）"
+            "LBS_NOTIFY is not set on the list. LBN_SELCHANGE is not sent even when the selection \
+             changes, so the `code == LBN_SELCHANGE` arm becomes unreachable from real input \
+             (style=0x{style:08X})"
         );
     }
 
-    /// **一覧の腕は選択変更でだけ走ること（#1946）。**
+    /// **The list arm runs only on a selection change (#1946).**
     ///
-    /// 通知コードで絞らないと、一覧からフォーカスが出入りしただけ（`LBN_KILLFOCUS`）でも
-    /// `load_selected_into_fields` が走り、編集中の欄が選択行の値へ戻る。
+    /// Without narrowing by notification code, merely moving focus out of the list
+    /// (`LBN_KILLFOCUS`) would also run `load_selected_into_fields`, and the field being edited
+    /// would revert to the value of the selected row.
     #[test]
     fn the_list_arm_only_runs_on_a_selection_change() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
@@ -512,31 +528,32 @@ mod tests {
             ..Default::default()
         };
         let panel = create(host.container(), HFONT::default(), 96, &config)
-            .expect("保存可能フィルターのパネルを作れない");
+            .expect("cannot create the savable-filters panel");
 
         let listbox = host.control(ID_SF_LISTBOX);
         let name_edit = host.control(ID_SF_NAME_EDIT);
 
-        // 1 行目を選んで欄へ載せる。
+        // Select the first row and load it into the fields.
         unsafe {
             let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(0)), None);
         }
         assert!(panel.on_command(host.container(), ID_SF_LISTBOX, LBN_SELCHANGE));
         assert_eq!(read_edit(name_edit), "一つめ");
 
-        // 欄を手で書き換えてから、一覧のフォーカスが外れる通知だけを流す。
+        // Rewrite the field by hand, then send only the notification that the list lost focus.
         set_text(name_edit, "編集中");
         assert!(
             panel.on_command(host.container(), ID_SF_LISTBOX, LBN_KILLFOCUS),
-            "id が自分のものなら通知コードによらず処理済みを返すべき"
+            "should return handled regardless of the notification code if the id is its own"
         );
         assert_eq!(
             read_edit(name_edit),
             "編集中",
-            "LBN_KILLFOCUS で欄が選択行の値へ戻っている（#1946）"
+            "the field reverted to the selected row's value on LBN_KILLFOCUS (#1946)"
         );
 
-        // 選択変更なら従来どおり載せ直す（絞りすぎて機能が死んでいないこと）。
+        // A selection change reloads as before (the narrowing has not gone so far as to kill the
+        // feature).
         unsafe {
             let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(1)), None);
         }
@@ -544,14 +561,15 @@ mod tests {
         assert_eq!(read_edit(name_edit), "二つめ");
     }
 
-    /// 空名は保存されない（named_presets の規約そのものを、パネル経由でも確かめる）。
+    /// An empty name is not saved (the named_presets convention itself, confirmed through the panel
+    /// as well).
     #[test]
     fn saving_without_a_name_does_nothing() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
         let host = PanelHost::visible();
         let panel = create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("保存可能フィルターのパネルを作れない");
+            .expect("cannot create the savable-filters panel");
         let name_edit = host.control(ID_SF_NAME_EDIT);
         let query_edit = host.control(ID_SF_QUERY_EDIT);
 
@@ -561,10 +579,14 @@ mod tests {
 
         let mut config = Config::default();
         panel.write_to_config(&mut config);
-        assert_eq!(config.saved_filters, None, "空名の登録が増えている");
+        assert_eq!(
+            config.saved_filters, None,
+            "registrations with an empty name have accumulated"
+        );
     }
 
-    /// 同名で保存すると**その位置のまま**中身だけ差し替わる（末尾へ移動しない）。
+    /// Saving under the same name replaces only the contents, **in the same position** (it does not
+    /// move to the end).
     #[test]
     fn saving_an_existing_name_keeps_its_position() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
@@ -583,8 +605,8 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let panel =
-            create(host.container(), HFONT::default(), 96, &config).expect("パネルを作れない");
+        let panel = create(host.container(), HFONT::default(), 96, &config)
+            .expect("cannot create the panel");
         let name_edit = host.control(ID_SF_NAME_EDIT);
         let query_edit = host.control(ID_SF_QUERY_EDIT);
 
@@ -594,14 +616,14 @@ mod tests {
 
         let mut out = Config::default();
         panel.write_to_config(&mut out);
-        let presets = out.saved_filters.expect("登録が残っているべき");
+        let presets = out.saved_filters.expect("the registrations should remain");
         assert_eq!(presets.len(), 2);
         assert_eq!(presets[0].name.as_deref(), Some("a"));
         assert_eq!(presets[0].query.as_deref(), Some("new-query"));
         assert_eq!(presets[1].name.as_deref(), Some("b"));
     }
 
-    /// 削除は名前欄の名前が実在するときだけ効く。
+    /// Deletion takes effect only when the name in the name field exists.
     #[test]
     fn deleting_removes_the_matching_entry() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
@@ -614,8 +636,8 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let panel =
-            create(host.container(), HFONT::default(), 96, &config).expect("パネルを作れない");
+        let panel = create(host.container(), HFONT::default(), 96, &config)
+            .expect("cannot create the panel");
         let name_edit = host.control(ID_SF_NAME_EDIT);
 
         set_text(name_edit, "a");
@@ -623,10 +645,13 @@ mod tests {
 
         let mut out = Config::default();
         panel.write_to_config(&mut out);
-        assert_eq!(out.saved_filters, None, "削除後は登録 0 件で書かれるべき");
+        assert_eq!(
+            out.saved_filters, None,
+            "after deletion it should be written with 0 registrations"
+        );
     }
 
-    /// 並べ替えボタンで並び順が入れ替わる。
+    /// The reorder buttons swap the order.
     #[test]
     fn moving_swaps_adjacent_entries() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
@@ -645,8 +670,8 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let panel =
-            create(host.container(), HFONT::default(), 96, &config).expect("パネルを作れない");
+        let panel = create(host.container(), HFONT::default(), 96, &config)
+            .expect("cannot create the panel");
         let listbox = host.control(ID_SF_LISTBOX);
 
         unsafe {
@@ -656,19 +681,19 @@ mod tests {
 
         let mut out = Config::default();
         panel.write_to_config(&mut out);
-        let presets = out.saved_filters.expect("登録が残っているべき");
+        let presets = out.saved_filters.expect("the registrations should remain");
         assert_eq!(presets[0].name.as_deref(), Some("b"));
         assert_eq!(presets[1].name.as_deref(), Some("a"));
     }
 
-    /// `write_to_config` は空一覧で `None` を書く。
+    /// `write_to_config` writes `None` for an empty list.
     #[test]
     fn write_to_config_writes_none_when_empty() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
         let host = PanelHost::visible();
         let panel = create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("パネルを作れない");
+            .expect("cannot create the panel");
         let mut out = Config {
             saved_filters: Some(vec![SavedFilterConfig {
                 name: Some("stale".to_string()),
@@ -680,10 +705,11 @@ mod tests {
         assert_eq!(out.saved_filters, None);
     }
 
-    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる。
+    /// A label that wraps fits in the reserved number of lines in **both ja and en**.
     ///
-    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
-    /// 必要な行数は言語で違うので、片方だけ測っても意味がない（#1384 の教訓）。
+    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
+    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
+    /// language, so measuring only one is meaningless (the lesson of #1384).
     #[test]
     fn label_heights_fit_both_languages() {
         use crate::presentation::dialogs::layout_constants::{
@@ -691,8 +717,8 @@ mod tests {
         };
 
         let labels = [
-            ("settings-saved-filters-hint", HINT_H, "概要"),
-            ("settings-saved-filters-syntax", SYNTAX_H, "書式の説明"),
+            ("settings-saved-filters-hint", HINT_H, "overview"),
+            ("settings-saved-filters-syntax", SYNTAX_H, "syntax text"),
         ];
 
         for locale in ["ja", "en"] {
@@ -702,16 +728,17 @@ mod tests {
                 let reserved = reserved_label_rows(height);
                 assert!(
                     needed <= reserved,
-                    "{locale} の{what}が {needed} 行必要なのに {reserved} 行しか取っていない: {text}"
+                    "the {what} in {locale} needs {needed} lines but only {reserved} reserved: {text}"
                 );
             }
         }
     }
 
-    /// レイアウトがパネルの中に収まっていること。
+    /// The layout fits inside the panel.
     ///
-    /// 説明はいちばん下にあり、ボタン帯（`BUTTON_AREA_TOP`）へ食い込むと実機では
-    /// **説明の末尾だけが静かに切れる**（#1384 と同じ壊れ方で、目視しないと気付けない）。
+    /// The description is at the very bottom, and if it cuts into the button band
+    /// (`BUTTON_AREA_TOP`), on a real machine **only the end of the description is silently cut
+    /// off** (the same way of breaking as #1384, unnoticed without looking at it).
     #[test]
     fn the_panel_fits_above_the_button_row() {
         use crate::presentation::dialogs::settings_dialog::layout::{
@@ -721,25 +748,26 @@ mod tests {
         let bottom = SYNTAX_Y + SYNTAX_H;
         assert!(
             bottom <= BUTTON_AREA_TOP,
-            "パネルの下端 {bottom} が OK / キャンセルの帯 {BUTTON_AREA_TOP} へ食い込んでいる"
+            "the panel's bottom edge {bottom} cuts into the OK / Cancel band {BUTTON_AREA_TOP}"
         );
         assert_eq!(
             CONTENT_W,
             DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH - MARGIN * 2,
-            "使える幅は左ペインと余白から決まる"
+            "the usable width is determined by the left pane and the margins"
         );
         for (id, x, _, width, _) in RECTS {
             assert!(
                 x + width <= MARGIN + CONTENT_W,
-                "id={id} が右へはみ出している"
+                "id={id} sticks out to the right"
             );
         }
     }
 
-    /// 生成・再配置・フォント適用が同じ id の集合を見ていること。
+    /// Creation, re-layout and font application look at the same set of ids.
     ///
-    /// 別々に並べると、コントロールを足したときに片方だけ書き忘れても**コンパイルは通る**
-    /// （実機で「DPI を変えるとその 1 つだけ動かない」形で出る）。
+    /// If they are listed separately, forgetting to write only one of them when adding a control
+    /// **still compiles** (on a real machine it shows up as "changing the DPI moves everything but
+    /// that one").
     #[test]
     fn every_control_is_listed_once_everywhere() {
         let mut from_rects: Vec<i32> = RECTS.iter().map(|r| r.0).collect();
@@ -748,6 +776,6 @@ mod tests {
         all.sort_unstable();
         assert_eq!(from_rects, all);
         let unique: std::collections::BTreeSet<i32> = all.iter().copied().collect();
-        assert_eq!(unique.len(), ALL_IDS.len(), "id が重複している");
+        assert_eq!(unique.len(), ALL_IDS.len(), "ids are duplicated");
     }
 }
