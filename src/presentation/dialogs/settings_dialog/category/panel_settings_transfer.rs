@@ -1,4 +1,4 @@
-//! The "Export and Import" panel (#1504). It exports the whole set of settings to an archive /
+//! The "Backup" panel (#1504). It exports the whole set of settings to an archive /
 //! imports it from one.
 //!
 //! It holds two **operations that run on the spot**, not a panel that edits values. Therefore
@@ -62,7 +62,7 @@ const ALL_IDS: [i32; 5] = [
     ID_ST_LOCATION_EDIT,
 ];
 
-/// The panel of the "Export and Import" category.
+/// The panel of the "Backup" category.
 pub struct SettingsTransferPanel {
     container: HWND,
 }
