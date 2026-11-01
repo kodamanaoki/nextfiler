@@ -1,14 +1,18 @@
-//! 取り消し履歴の一覧（#1463、編集メニュー「取り消し履歴」／コマンドパレット `undo-history`）。
+//! The Undo History list (#1463; Edit menu "Undo History" / command palette `undo-history`).
 //!
-//! `Z` は直前の操作しか戻さない。ここは取り消せる操作を「時刻 / 操作 / 対象 / 場所 / 状態」で
-//! 新しい順に並べ、**選んだ段だけ**を取り消す入口になる（複数選択可）。後の操作が同じ項目を
-//! 変えている段は、その後の操作も一緒に選ばないと取り消せない——規則は
-//! [`selective`](crate::presentation::windows::window_state::undo_controller::selective) が持ち、
-//! この画面は選択の判定（[`selection_verdict`]）を要約行とボタンへ映すだけ。
+//! `Z` reverts only the last operation. This lists the operations that can be undone, newest
+//! first, as "Time / Operation / Target / Location / Status", and is the entry point for undoing
+//! **only the steps you selected** (multiple selection is allowed). A step whose items were changed
+//! by a later operation cannot be undone unless that later operation is selected with it — the
+//! rule lives in
+//! [`selective`](crate::presentation::windows::window_state::undo_controller::selective), and this
+//! screen only reflects the verdict on the selection ([`selection_verdict`]) in the summary line
+//! and the button.
 //!
-//! 画面は**選んだ段の id を返すだけ**で、履歴には触れない。取り消すかどうかは閉じた後に
-//! 呼び出し側が履歴を id で引き直して決める（モーダルの間にジョブが完了して履歴が動いても、
-//! 見たものと違う段を取り消さないため）。
+//! The screen **only returns the ids of the selected steps** and never touches the history.
+//! Whether to undo them is decided after it closes, when the caller looks the steps up in the
+//! history again by id (so that even if a job completes during the modal and the history moves, a
+//! step other than the one that was seen is not undone).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -43,20 +47,22 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::undo_controller::HistoryEntry;
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that elides the middle of a long text and keeps its end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
 const ID_BTN_UNDO: i32 = 102;
-/// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける。
+/// The Close button. `IsDialogMessageW` delivers `Esc` as `IDCANCEL`, so it is received under this
+/// id.
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
-/// 選択の取り直し（投函してまとめる。`on_message` の `LVN_ITEMCHANGED` を参照）。この窓だけが
-/// 受けるので、他の窓の `WM_APP` 系と衝突しない。
+/// Re-fetching the selection (posted so that it is batched; see `LVN_ITEMCHANGED` in
+/// `on_message`). Only this window receives it, so it does not collide with the `WM_APP` family of
+/// other windows.
 const WM_REFRESH_SELECTION: u32 = WM_APP + 1;
 
-// レイアウト（96 DPI 基準）。幅は `notification_history_dialog` に揃える——**広げて解決しない**
-// （#643 が 880 まで広げて 150% の実機で画面外へはみ出した）。
+// Layout (based on 96 DPI). The width matches `notification_history_dialog` — **do not solve it by
+// widening** (#643 widened it to 880 and it ran off the screen on a real machine at 150%).
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -66,32 +72,34 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// 位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ幅（`notification_history_dialog`
-/// の同名定数の doc を参照）。
+/// The same width as [`DialogHelper::calc_right_aligned_buttons`], which decides the position (see
+/// the doc of the constant of the same name in `notification_history_dialog`).
 const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// 「時刻 / 操作 / 対象 / 場所 / 状態」の初期幅。時刻は `09:05:07` 固定長。合計を
-/// [`CONTENT_W`] より少し小さくしてあるのは縦スクロールバーのぶん。
+/// The initial widths of "Time / Operation / Target / Location / Status". The time is a
+/// fixed-length `09:05:07`. The total is a little smaller than [`CONTENT_W`] to leave room for the
+/// vertical scroll bar.
 const COL_WIDTHS: [i32; 5] = [70, 110, 220, 220, 110];
 
 struct DialogState {
     rows: Vec<UndoHistoryRow>,
     h_font: HFONT,
     dpi: u32,
-    /// 今の選択（`rows` の添字）。選択の変更通知で取り直す。
+    /// The current selection (indexes into `rows`). Re-fetched on the selection change
+    /// notification.
     selected: Vec<usize>,
-    /// 選択の取り直しを投函済みか（[`WM_REFRESH_SELECTION`]）。
+    /// Whether a re-fetch of the selection has been posted ([`WM_REFRESH_SELECTION`]).
     refresh_posted: bool,
-    /// ［取り消す］で確定した段の id。閉じた後に呼び出し側へ返す。
+    /// The ids of the steps confirmed with [Undo]. Returned to the caller after the dialog closes.
     result: Option<Vec<u64>>,
 }
 
 impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Repeated calls are harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -99,7 +107,8 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // 複数選択（`LVS_SINGLESEL` を付けない）。阻害元と一緒に選ぶ使い方が前提。
+        // Multiple selection (`LVS_SINGLESEL` is not set). The premise is that you select it
+        // together with the operation that blocks it.
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -108,7 +117,7 @@ impl DialogState {
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization message to the ListView just created.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(
@@ -152,9 +161,10 @@ impl DialogState {
             .build()?;
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
-        // ［取り消す］は選ぶまで無効。既定ボタンは［閉じる］に置く——何も選んでいない・取り消せない
-        // 選択のときの Enter は何もしない。取り消せる選択での Enter は取り消す（`on_command` の
-        // `ID_OK` の腕。一覧で選んでから Enter を押すのは取り消す意図なので）。
+        // [Undo] is disabled until something is selected. The default button is [Close] — Enter
+        // does nothing when nothing is selected or the selection cannot be undone. Enter on a
+        // selection that can be undone undoes it (the `ID_OK` arm of `on_command`, because
+        // pressing Enter after selecting in the list means the intent to undo).
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("undo-history-button-undo"))
@@ -178,7 +188,8 @@ impl DialogState {
                 s(BUTTON_H, dpi),
             )
             .id(ID_BTN_CLOSE)
-            // 帯の 2 個目は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // The second button of the band goes in the same group so that the arrow keys move to
+            // the neighbor (#1697).
             .group_member(GroupMember::Button)
             .build()?;
 
@@ -191,7 +202,7 @@ impl DialogState {
     }
 
     fn fill_list(&self, window: HWND) {
-        // SAFETY: `window` の子として作った ListView へ行を挿す。
+        // SAFETY: Inserts rows into the ListView created as a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return;
@@ -232,7 +243,8 @@ impl DialogState {
         }
     }
 
-    /// ListView の選択を取り直し、要約行と［取り消す］の有効状態へ映す。
+    /// Re-fetches the ListView selection and reflects it in the summary line and the enabled state
+    /// of [Undo].
     fn refresh_selection(&mut self, window: HWND) {
         self.selected = selected_rows(window);
         let verdict = selection_verdict(&self.rows, &self.selected);
@@ -242,7 +254,8 @@ impl DialogState {
             summary_text(&self.rows, &verdict)
         };
         let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。子窓は `window` が作ったもの。
+        // SAFETY: `wide` is null-terminated. It is passed only for the duration of the call. The
+        // child windows were created by `window`.
         unsafe {
             if let Ok(label) = GetDlgItem(Some(window), ID_SUMMARY) {
                 let _ = SetWindowTextW(label, windows::core::PCWSTR(wide.as_mut_ptr()));
@@ -253,8 +266,9 @@ impl DialogState {
         }
     }
 
-    /// 今の選択が取り消せるなら id を控えて閉じる。取り消せない選択では何もしない
-    /// （ボタンは無効だが、Enter とダブルクリックはボタンを通らずにここへ来る）。
+    /// If the current selection can be undone, notes the ids and closes. Does nothing for a
+    /// selection that cannot be undone (the button is disabled, but Enter and a double click come
+    /// here without going through the button).
     fn confirm(&mut self, window: HWND) {
         self.selected = selected_rows(window);
         if !matches!(
@@ -268,10 +282,10 @@ impl DialogState {
     }
 }
 
-/// ListView の選択行を上から順に集める。
+/// Collects the selected rows of the ListView from the top down.
 fn selected_rows(window: HWND) -> Vec<usize> {
     let mut rows = Vec::new();
-    // SAFETY: `window` の子の ListView へ問い合わせるだけ。
+    // SAFETY: Only queries the ListView that is a child of `window`.
     unsafe {
         let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
             return rows;
@@ -302,7 +316,8 @@ fn status_text(status: RowStatus) -> String {
     }
 }
 
-/// 要約行で操作を指す名前。対象があれば添える（同じ種別の行が並ぶと操作名だけでは指せない）。
+/// The name that points to an operation in the summary line. The target is appended when there is
+/// one (when rows of the same kind line up, the operation name alone cannot point to one).
 fn row_label(row: &UndoHistoryRow) -> String {
     if row.target.is_empty() {
         row.operation.clone()
@@ -347,9 +362,10 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
-            // Enter は既定ボタンを引けずに `IDOK` で届く（`notification_history_dialog` の
-            // `ID_BTN_CLOSE` の doc）。一覧で選んで Enter を押したなら取り消す意図なので、
-            // 取り消せる選択のときだけ確定する。取り消せない選択では何もしない。
+            // Enter cannot look up the default button and arrives as `IDOK` (the doc of
+            // `ID_BTN_CLOSE` in `notification_history_dialog`). Pressing Enter after selecting in
+            // the list means the intent to undo, so it is confirmed only for a selection that can
+            // be undone. Nothing happens for a selection that cannot be undone.
             ID_BTN_UNDO | id::ID_OK => self.confirm(window),
             ID_BTN_CLOSE => DialogHelper::restore_parent_and_close(window),
             _ => {}
@@ -369,21 +385,22 @@ impl DialogHandler for DialogState {
             self.refresh_selection(window);
             return Some(LRESULT(0));
         }
-        // ListView の選択変更とダブルクリックは WM_NOTIFY でしか届かない。
+        // A change of the ListView selection and a double click arrive only as WM_NOTIFY.
         if message == WM_NOTIFY {
-            // SAFETY: WM_NOTIFY の lParam は送り手の NMHDR を指す。
+            // SAFETY: The lParam of WM_NOTIFY points to the sender's NMHDR.
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize {
                 if header.code == LVN_ITEMCHANGED {
-                    // SAFETY: LVN_ITEMCHANGED の lParam は NMLISTVIEW を指す。
+                    // SAFETY: The lParam of LVN_ITEMCHANGED points to an NMLISTVIEW.
                     let change = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                     let selection_changed = change.uChanged.contains(LVIF_STATE)
                         && ((change.uOldState ^ change.uNewState) & LVIS_SELECTED.0) != 0;
-                    // 全選択（Ctrl+A）は行数ぶんの通知を一度に送ってくる。そのたびに選択を数え
-                    // 直すと行数の 2 乗になるので、取り直しは投函して 1 回にまとめる。
+                    // Select All (Ctrl+A) sends as many notifications as there are rows at once.
+                    // Recounting the selection each time would be quadratic in the number of
+                    // rows, so the re-fetch is posted to batch it into one.
                     if selection_changed && !self.refresh_posted {
                         self.refresh_posted = true;
-                        // SAFETY: 自分の窓へ投函するだけ。
+                        // SAFETY: Only posts to its own window.
                         unsafe {
                             let _ = PostMessageW(
                                 Some(window),
@@ -394,9 +411,10 @@ impl DialogHandler for DialogState {
                         }
                     }
                 } else if header.code == NM_DBLCLK {
-                    // ここで閉じると、通知を送ってきた ListView の処理の最中に親ごと壊すことに
-                    // なる。［取り消す］の押下として投函し、通知から戻った後に確定させる。
-                    // SAFETY: 自分の窓へ投函するだけ。
+                    // Closing here would destroy the parent in the middle of the processing of the
+                    // ListView that sent the notification. It is posted as a press of [Undo] and
+                    // confirmed after returning from the notification.
+                    // SAFETY: Only posts to its own window.
                     unsafe {
                         let _ = PostMessageW(
                             Some(window),
@@ -416,11 +434,12 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 履歴から表示行を組む。文言は**呼ぶたびに**現在のロケールで解決する。
+/// Builds the display rows from the history. The texts are resolved in the current locale **on
+/// every call**.
 ///
-/// [`show`] と分けてあるのは、**履歴の借用をモーダルループへ持ち込まないため**
-/// （`notification_history_dialog::rows_for` と同じ理由。ループ中に完了通知が届くと、
-/// 同じ `undo_stack` へ `&mut` が立つ）。
+/// It is separate from [`show`] so that **the borrow of the history is not carried into the modal
+/// loop** (the same reason as `notification_history_dialog::rows_for`: if a completion
+/// notification arrives during the loop, a `&mut` stands on the same `undo_stack`).
 pub fn rows_for(stack: &[HistoryEntry]) -> Vec<UndoHistoryRow> {
     history_rows(
         stack,
@@ -437,12 +456,13 @@ pub fn rows_for(stack: &[HistoryEntry]) -> Vec<UndoHistoryRow> {
     )
 }
 
-/// 取り消し履歴を開く（モーダル）。［取り消す］で閉じたら選んだ段の id を返す。
+/// Opens the Undo History (modal). If it is closed with [Undo], returns the ids of the selected
+/// steps.
 ///
-/// 行は開いた時点の写し（[`rows_for`]）。返した id を取り消してよいかは呼び出し側が
-/// 今の履歴で判定し直す。
+/// The rows are a snapshot taken when the dialog opens ([`rows_for`]). Whether the returned ids may
+/// be undone is judged again by the caller against the current history.
 pub fn show(parent: HWND, rows: Vec<UndoHistoryRow>, h_font: HFONT) -> Option<Vec<u64>> {
-    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `parent` is a valid window. 0 means the query failed (fall to the default 96).
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -471,8 +491,8 @@ pub fn show(parent: HWND, rows: Vec<UndoHistoryRow>, h_font: HFONT) -> Option<Ve
     let handle = match handle {
         Ok(handle) => handle,
         Err(e) => {
-            log::error!("取り消し履歴の一覧を作成できませんでした: {e}");
-            // SAFETY: `register_and_create_window` が失敗した場合、所有権は移っていない。
+            log::error!("Failed to create the Undo History list: {e}");
+            // SAFETY: If `register_and_create_window` failed, ownership was not transferred.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -481,7 +501,8 @@ pub fn show(parent: HWND, rows: Vec<UndoHistoryRow>, h_font: HFONT) -> Option<Ve
     };
 
     DialogHelper::run_modal_loop(parent, handle);
-    // SAFETY: モーダルループを抜けた時点でウィンドウは破棄済み。ここで所有権を回収する。
+    // SAFETY: The window is already destroyed once the modal loop exits. Ownership is reclaimed
+    // here.
     let state = unsafe { Rc::from_raw(state_ptr) };
     state.borrow_mut().result.take()
 }
@@ -490,8 +511,8 @@ pub fn show(parent: HWND, rows: Vec<UndoHistoryRow>, h_font: HFONT) -> Option<Ve
 mod tests {
     use super::*;
 
-    /// ボタンがクライアント領域からはみ出さないこと（`notification_history_dialog` の同名
-    /// テストと同じ理由で、DPI ごとにスケール後の値で見る）。
+    /// The buttons do not stick out of the client area (for the same reason as the test of the same
+    /// name in `notification_history_dialog`, look at the scaled values for each DPI).
     #[test]
     fn the_buttons_fit_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -499,30 +520,36 @@ mod tests {
             let width = s(BUTTON_W, dpi);
             let xs = DialogHelper::calc_right_aligned_buttons(client, 2, dpi);
             assert_eq!(xs.len(), 2);
-            assert!(xs[0] >= 0, "{dpi} DPI: ボタンが左端より外（x={}）", xs[0]);
+            assert!(
+                xs[0] >= 0,
+                "{dpi} DPI: button left of the edge (x={})",
+                xs[0]
+            );
             assert!(
                 xs[0] + width <= xs[1],
-                "{dpi} DPI: ボタンどうしが重なっている"
+                "{dpi} DPI: the buttons overlap each other"
             );
             assert!(
                 xs[1] + width <= client,
-                "{dpi} DPI: ボタンがクライアント右端 {client} を {} はみ出している",
+                "{dpi} DPI: the button sticks out {} past the client right edge {client}",
                 xs[1] + width - client
             );
         }
     }
 
-    /// 列の合計幅がリストの幅を超えないこと（超えると初期表示で横スクロールバーが出る）。
+    /// The total width of the columns does not exceed the width of the list (if it does, a
+    /// horizontal scroll bar appears in the initial display).
     #[test]
     fn the_columns_fit_inside_the_list() {
         let total: i32 = COL_WIDTHS.iter().sum();
         assert!(
             total <= CONTENT_W,
-            "列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
+            "the column total {total}px exceeds the list width {CONTENT_W}px"
         );
     }
 
-    /// 縦に積む要素が重ならず、ボタン帯までクライアント内に収まること。
+    /// The vertically stacked elements do not overlap, and fit in the client area down to the
+    /// button band.
     #[test]
     fn the_rows_stack_downward_inside_the_client_area() {
         for dpi in [96u32, 120, 144, 150, 192] {

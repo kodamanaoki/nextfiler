@@ -1,48 +1,52 @@
-//! ジョブ一覧（#2019、メニューバー「ツール > ジョブ一覧」／コマンドパレット）。
+//! The Job List (#2019; menu bar "Tools > Job List" / command palette).
 //!
-//! Exclusive レーンは全ファイル操作を直列実行する（#445）ので、待ち行列は必ずできる。
-//! ところが順番待ちのジョブは進捗ダイアログにも出ず、**UI から一切見えなかった**。ここは
-//! 実行中・待機中のジョブを「種別 / 対象 / 投入時刻 / 状態」で投入順に出し、選んだ 1 件を
-//! 中止できるようにする画面である。行の組み立ては
-//! [`job_list`](crate::presentation::components::job_list) の純関数が持つ。
+//! The Exclusive lane runs all file operations serially (#445), so a wait queue always forms.
+//! But a job waiting its turn was not shown in the progress dialog either, and was **not visible
+//! anywhere in the UI**. This is the screen that shows the running and waiting jobs in submission
+//! order as "Operation / Target / Submitted / Status" and lets you cancel the one job you select.
+//! The pure functions of [`job_list`](crate::presentation::components::job_list) build the rows.
 //!
-//! 下段には**完了したジョブ**の区画がある（#2020）。進捗ダイアログは完了で閉じ、registry は
-//! 完了通知の前にエントリを消す（#450）ので、大量操作の途中で出た部分エラーを後から見返す
-//! 手段が無かった。完了の区画は「種別 / 対象 / 完了時刻 / 結果」を新しい順に出し、選んだ
-//! 行のエラー本文と運ばれなかった項目を、その下の読み取り専用 EDIT へ出す（選べて
-//! コピーできる）。材料は `UIState::job_history`
-//! （[`job_history`](crate::presentation::components::job_history)）で、**この窓ではなく
-//! `WindowState` が持つ**——閉じて開き直しても履歴は残る。
+//! The lower part has a section for **completed jobs** (#2020). The progress dialog closes on
+//! completion and the registry removes the entry before the completion notification (#450), so
+//! there was no way to look back at a partial error that appeared in the middle of a large
+//! operation. The completed section shows "Operation / Target / Finished / Outcome", newest first,
+//! and shows the error text and the items not transferred of the selected row in the read-only
+//! EDIT below it (selectable and copyable). The material is `UIState::job_history`
+//! ([`job_history`](crate::presentation::components::job_history)), which **`WindowState` owns,
+//! not this window** — the history stays even if the window is closed and reopened.
 //!
-//! # モードレスでなければならない
+//! # It must be modeless
 //!
-//! **[`DialogHelper::run_modal_loop`] を通してはいけない。** 一覧は開いている間じゅう
-//! ジョブの状態を反映し続ける＝`AppMessage` を処理し続けるということで、モーダルループの
-//! 中で `wnd_proc` へ再入する。これは #1940 / #1942 / #1957 が閉じた
-//! 「モーダルループを跨ぐ `&mut WindowState`」の族そのもので、`dispatch_commands!` が渡す
-//! `&mut WindowState` が生きたまま、再入した `wnd_proc` が `GWLP_USERDATA` から別の `&mut`
-//! を作る。**行を所有値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
+//! **It must not go through [`DialogHelper::run_modal_loop`].** The list keeps reflecting the job
+//! state the whole time it is open, i.e. it keeps processing `AppMessage`, which re-enters
+//! `wnd_proc` inside a modal loop. This is exactly the family of "`&mut WindowState` across a
+//! modal loop" that #1940 / #1942 / #1957 closed: the `&mut WindowState` handed by
+//! `dispatch_commands!` is still alive while the re-entered `wnd_proc` builds another `&mut` from
+//! `GWLP_USERDATA`. **Even if the rows are copied into owned values, the outer mutable reference
+//! stays alive**, so a copy does not close it.
 //!
-//! 通知履歴（#1411）がモーダルで成立しているのは、あちらが開いた時点のスナップショットを
-//! 見せるだけでライブ更新が要らないからで、ここを同じ形にすると成立しない。踏襲するのは
-//! **進捗ダイアログ**（`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`、`is_modal()` が偽）
-//! のほう。
+//! The notification history (#1411) works as a modal because it only shows a snapshot taken when
+//! it opened and needs no live update; it would not work if this took the same shape. What this
+//! follows is the **progress dialog** (`WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER`, with
+//! `is_modal()` false).
 //!
-//! # 更新の駆動はタイマー 1 本
+//! # A single timer drives the updates
 //!
-//! `Queued → Running` の遷移は**ワーカースレッドで起き、UI へ通知されない**
-//! （`JobManager::run_job` の `set_status`）。投入と完了にフックを足しても、この遷移だけは
-//! 拾えずタイマーが要る——だから駆動を 2 本に増やさず、[`REFRESH_INTERVAL_MS`] のタイマー
-//! だけにしてある。窓が受けた `WM_TIMER` は [`AppMessage::RefreshJobList`] として主窓へ
-//! 投函され、主窓の側が `JobManager` と `pending_op_labels` から行を組んで
-//! [`set_rows`] で押し込む（一覧が `WindowState` を直に覗かない）。
+//! The `Queued → Running` transition **happens on a worker thread and the UI is not notified of
+//! it** (`set_status` in `JobManager::run_job`). Even if hooks were added to submission and
+//! completion, only this transition could not be picked up and a timer is needed — so the drive is
+//! not increased to two; it is only the timer of [`REFRESH_INTERVAL_MS`]. The `WM_TIMER` the
+//! window receives is posted to the main window as [`AppMessage::RefreshJobList`], and the main
+//! window side builds the rows from `JobManager` and `pending_op_labels` and pushes them in with
+//! [`set_rows`] (the list does not peek into `WindowState` directly).
 //!
-//! # 開いている窓は 1 つ、その持ち主はこのモジュール
+//! # There is one open window, and this module owns it
 //!
-//! 開いている窓の `HWND` は [`ACTIVE`] が唯一の持ち主で、`WM_CREATE` で入り `WM_DESTROY`
-//! で消える。`WindowState` に持たせないのは、**寿命を知っているのが窓自身だけ**だから
-//! ——`WindowState` 側へ写しを置くと、閉じたことを伝える通知が要り、その通知を取りこぼした
-//! 瞬間に「開いていることになっている閉じた窓」ができる。
+//! The `HWND` of the open window is owned solely by [`ACTIVE`], which is set in `WM_CREATE` and
+//! cleared in `WM_DESTROY`. It is not held in `WindowState` because **only the window itself knows
+//! its lifetime** — if a copy were placed on the `WindowState` side, a notification that tells it
+//! the window closed would be needed, and the moment that notification was missed there would be a
+//! closed window that is treated as open.
 //!
 //! [`DialogHelper::run_modal_loop`]: crate::presentation::dialogs::dialog_helper::DialogHelper::run_modal_loop
 //! [`AppMessage::RefreshJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::RefreshJobList
@@ -81,87 +85,97 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that elides the middle of a long text and keeps its end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
-/// `LVNI_SELECTED`（`LVM_GETNEXTITEM` に渡す「選択されている次の項目」の指定）。
+/// `LVNI_SELECTED` (the specification "the next selected item" passed to `LVM_GETNEXTITEM`).
 const LVNI_SELECTED: isize = 0x0002;
 
-/// 一覧を組み直す間隔（ミリ秒）。
+/// The interval at which the list is rebuilt (milliseconds).
 ///
-/// `Queued → Running` の遷移に通知が無いのでポーリングするしかない（モジュールコメント）。
-/// 中身が変わっていなければ [`DialogState::apply_rows`] が ListView を一切触らないので、
-/// 何も起きていない間の負荷は「行を組んで等値比較する」だけになる。
+/// The `Queued → Running` transition has no notification, so polling is the only way (the module
+/// comment). When nothing has changed, [`DialogState::apply_rows`] does not touch the ListView at
+/// all, so the load while nothing happens is only "build the rows and compare them for equality".
 const REFRESH_INTERVAL_MS: u32 = 400;
 
-/// 更新タイマーの id。**この窓自身の名前空間**で、主窓の
-/// [`timer`](crate::presentation::constants::timer) とは別物（宛先 `HWND` が違う）。
+/// The id of the refresh timer. It is in **the namespace of this window itself** and is a
+/// different thing from the main window's [`timer`](crate::presentation::constants::timer) (the
+/// target `HWND` differs).
 const REFRESH_TIMER_ID: usize = 1;
 
-/// 主窓が組み直した行を押し込むための私信。
+/// A private message for pushing in the rows the main window rebuilt.
 ///
-/// **この窓（クラス `NextFilerJobListWindow`）にしか送らない。** `LPARAM` は
-/// `Box::into_raw(Box<JobListSnapshot>)` の生ポインタで、受け取った側が所有権をちょうど 1 回
-/// 回収する（`WM_APP_DISPATCH` と同じ搬送規約）。主窓の `WM_APP_DISPATCH` は `WM_APP + 0`
-/// だが、あちらは主窓へしか届かないので値が近くても混ざらない。
+/// **It is sent only to this window (class `NextFilerJobListWindow`).** `LPARAM` is the raw pointer
+/// of `Box::into_raw(Box<JobListSnapshot>)`, and the receiving side reclaims ownership exactly once
+/// (the same carrying convention as `WM_APP_DISPATCH`). The main window's `WM_APP_DISPATCH` is
+/// `WM_APP + 0`, but it reaches only the main window, so the values do not get mixed up even
+/// though they are close.
 const WM_JOB_LIST_SET_ROWS: u32 = WM_APP + 1;
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
 const ID_BTN_CANCEL_JOB: i32 = 102;
-/// 完了の区画の見出し（件数つき）。
+/// The heading of the completed section (with the count).
 const ID_COMPLETED_HEADER: i32 = 103;
-/// 完了したジョブの一覧（#2020）。
+/// The list of completed jobs (#2020).
 const ID_COMPLETED_LIST: i32 = 104;
-/// 選んだ完了ジョブの詳細（エラー本文・運ばれなかった項目）。読み取り専用の複数行 EDIT。
+/// The detail of the selected completed job (the error text and the items not transferred). A
+/// read-only multi-line EDIT.
 const ID_DETAIL: i32 = 105;
-/// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける
-/// （`notification_history_dialog` と同じ扱い）。
+/// The Close button. `IsDialogMessageW` delivers `Esc` as `IDCANCEL`, so it is received under this
+/// id (the same handling as `notification_history_dialog`).
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
-// レイアウト（96 DPI 基準）。幅は `notification_history_dialog` / `transfer_report_dialog` に
-// 揃える——**広げて解決しない**（#643 が 880 まで広げて 150% の実機で画面外へはみ出した）。
+// Layout (based on 96 DPI). The width matches `notification_history_dialog` /
+// `transfer_report_dialog` — **do not solve it by widening** (#643 widened it to 880 and it ran
+// off the screen on a real machine at 150%).
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const ROW_H: i32 = 20;
 const LIST_Y: i32 = 14;
-/// 実行中・待機中の一覧の高さ。完了の区画（#2020）を下に足したぶん 300 から縮めてある——
-/// 未完了のジョブが同時に何十件も並ぶことはなく、縦に伸ばして 150% の画面からはみ出す
-/// ほうが困る（#643 が横方向で踏んだ形の縦版）。
+/// The height of the list of running and waiting jobs. It is shrunk from 300 by the amount the
+/// completed section (#2020) was added below — dozens of unfinished jobs are never lined up at the
+/// same time, and stretching it vertically so that it runs off a 150% screen is the worse problem
+/// (the vertical version of what #643 hit horizontally).
 const LIST_H: i32 = 200;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
-/// 完了の区画。見出し → 一覧 → 詳細の順に積む。
+/// The completed section. Stacked in the order heading → list → detail.
 const COMPLETED_HEADER_Y: i32 = SUMMARY_Y + ROW_H + 12;
 const COMPLETED_LIST_Y: i32 = COMPLETED_HEADER_Y + ROW_H + 4;
 const COMPLETED_LIST_H: i32 = 180;
 const DETAIL_Y: i32 = COMPLETED_LIST_Y + COMPLETED_LIST_H + 6;
-/// 詳細は 4 行ぶん。エラー本文は 1〜2 行で、運ばれなかった項目の一覧は縦スクロールで読む。
+/// The detail is 4 lines tall. The error text is 1–2 lines, and the list of items not transferred
+/// is read by scrolling vertically.
 const DETAIL_H: i32 = 72;
 const BUTTON_AREA_TOP: i32 = DETAIL_Y + DETAIL_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// ボタンの幅。**位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ値でなければ
-/// ならない**ので、そちらの [`BUTTON_WIDTH`] をそのまま使う。
+/// The button width. It **must be the same value as in
+/// [`DialogHelper::calc_right_aligned_buttons`], which decides the position**, so it uses that
+/// [`BUTTON_WIDTH`] as it is.
 ///
 /// [`BUTTON_WIDTH`]: crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH
 const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// 「種別 / 対象 / 投入時刻 / 状態」の初期幅。
+/// The initial widths of "Operation / Target / Submitted / Status".
 ///
-/// 投入時刻は `HH:MM:SS` 固定長、状態は 1 語、種別も短い語なので、余りはすべて対象へ回す
-/// ——「report.txt ほか 3 件 → D:\backup」がいちばん長い。合計を [`CONTENT_W`] より小さく
-/// してあるのは縦スクロールバーのぶん。
+/// The submission time is a fixed-length `HH:MM:SS`, the status is one word and the operation is a
+/// short word too, so all the remainder goes to the target — "report.txt and 3 more → D:\backup"
+/// is the longest. The total is smaller than [`CONTENT_W`] to leave room for the vertical scroll
+/// bar.
 const COL_WIDTHS: [i32; 4] = [130, 380, 90, 100];
 
-/// 完了の一覧「種別 / 対象 / 完了時刻 / 結果」の初期幅。完了時刻は日付つき
-/// （`YYYY/MM/DD HH:MM:SS`）なので投入時刻より広く取り、そのぶん対象を詰める
-/// （140 では 144 DPI の実機で秒が `...` に切れた。2026-09-12 の実機検証）。
+/// The initial widths of the completed list "Operation / Target / Finished / Outcome". The
+/// finish time includes the date (`YYYY/MM/DD HH:MM:SS`), so it gets more room than the submission
+/// time and the target is narrowed by that much (at 140 the seconds were cut off with `...` on a
+/// real machine at 144 DPI. The in-app verification of 2026-09-12).
 const COMPLETED_COL_WIDTHS: [i32; 4] = [130, 310, 160, 100];
 
-/// フォントを配る先と、DPI が変わったときに置き直す先。**同じ集合でなければならない**ので
-/// 定数 1 つに持つ（片方にだけ足すと、その部品だけ古い DPI のまま取り残される）。
+/// Where the font is handed out, and where controls are re-placed when the DPI changes. They
+/// **must be the same set**, so it is held in one constant (if only one side were extended, that
+/// part alone would be left behind at the old DPI).
 const ALL_CONTROL_IDS: [i32; 7] = [
     ID_LISTVIEW,
     ID_SUMMARY,
@@ -172,11 +186,12 @@ const ALL_CONTROL_IDS: [i32; 7] = [
     ID_BTN_CLOSE,
 ];
 
-/// 各コントロールの置き場所を、その DPI のピクセルで求める。
+/// Computes where each control goes, in pixels at that DPI.
 ///
-/// **作成時も DPI 変更時もここから引く。** 2 か所へ座標を書くと、DPI をまたいだときだけ
-/// 位置が食い違う——開いたまま別の DPI のモニターへ動かす窓（この一覧はモードレスなので
-/// 開きっぱなしになる）でしか出ないので、目視でも気づきにくい。
+/// **Both at creation and on a DPI change, the values are taken from here.** If the coordinates
+/// were written in two places, the positions would disagree only across DPIs — which appears only
+/// for a window moved to a monitor of another DPI while open (this list is modeless, so it is left
+/// open), so it is hard to notice even by eye.
 fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()] {
     let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
     [
@@ -233,22 +248,22 @@ fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()
 }
 
 thread_local! {
-    /// 開いているジョブ一覧の `HWND`（無ければ null）。
+    /// The `HWND` of the open Job List (null if there is none).
     ///
-    /// UI スレッド専用。窓が `WM_CREATE` で入れ、`WM_DESTROY` で消す——**寿命を知っている
-    /// のは窓自身だけ**なので、持ち主をここ 1 か所にする。
+    /// For the UI thread only. The window stores it in `WM_CREATE` and clears it in `WM_DESTROY` —
+    /// **only the window itself knows its lifetime**, so the owner is this one place.
     static ACTIVE: Cell<isize> = const { Cell::new(0) };
 }
 
-/// 開いているジョブ一覧があればその `HWND`。
+/// The `HWND` of the open Job List, if there is one.
 pub fn active() -> Option<HWND> {
     let raw = ACTIVE.with(|a| a.get());
     if raw == 0 {
         return None;
     }
     let hwnd = HWND(raw as *mut _);
-    // SAFETY: `hwnd` は本モジュールが作った窓。破棄済みなら `WM_DESTROY` で 0 に戻して
-    // あるが、念のため OS 側にも確かめる。
+    // SAFETY: `hwnd` is a window this module created. If it was destroyed it was set back to 0 in
+    // `WM_DESTROY`, but this is also checked with the OS to be safe.
     if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         Some(hwnd)
     } else {
@@ -256,36 +271,39 @@ pub fn active() -> Option<HWND> {
     }
 }
 
-/// メッセージループの前処理（`MainWindow::run` から呼ぶ）。
+/// Pre-processing for the message loop (called from `MainWindow::run`).
 ///
-/// **モードレスの窓はダイアログのキー操作を自分では受け取れない。** `Tab` の巡回も `Esc` の
-/// 取り消しも `IsDialogMessageW` が作る動きで、主窓のループはそれを呼んでいない
-/// （進捗ダイアログで `Tab` も `Esc` も効かないのはこのため）。ここで一覧宛てのメッセージ
-/// だけを通す。
+/// **A modeless window cannot receive the dialog key handling by itself.** The `Tab` cycle and
+/// the `Esc` cancel are behavior that `IsDialogMessageW` produces, and the main window's loop does
+/// not call it (this is why neither `Tab` nor `Esc` works in the progress dialog). Here only the
+/// messages addressed to the list are let through.
 ///
-/// 宛先を**この窓とその子に限る**のが肝で、限らないと一覧が開いている間じゅう主窓や一覧
-/// ビューのキー入力まで `IsDialogMessageW` が食う。戻り値が真なら呼び出し側は
-/// `TranslateMessage` / `DispatchMessageW` を飛ばす。
+/// The point is to **limit the target to this window and its children**; without that,
+/// `IsDialogMessageW` would eat even the key input of the main window and the file list view for
+/// as long as the list is open. If the return value is true, the caller skips `TranslateMessage` /
+/// `DispatchMessageW`.
 pub fn pretranslate(message: &MSG) -> bool {
     let Some(window) = active() else {
         return false;
     };
     let target = message.hwnd;
-    // SAFETY: どちらも有効なウィンドウハンドル。
+    // SAFETY: Both are valid window handles.
     let mine = target == window || unsafe { IsChild(window, target) }.as_bool();
     if !mine {
         return false;
     }
-    // SAFETY: `window` は生存を確かめた自前の窓。
+    // SAFETY: `window` is a window of our own whose liveness was checked.
     unsafe { IsDialogMessageW(window, message) }.as_bool()
 }
 
-/// 組み直した行を一覧へ押し込む。開いていなければ何もしない。
+/// Pushes the rebuilt rows into the list. Does nothing if it is not open.
 ///
-/// 中身が前回と同じなら受け取り側が ListView を一切触らないので、呼ぶ側は差分を考えなくてよい。
+/// If the content is the same as last time, the receiving side does not touch the ListView at all,
+/// so the caller does not have to think about differences.
 pub fn set_rows(window: HWND, rows: JobListSnapshot) {
     let boxed = Box::into_raw(Box::new(rows));
-    // SAFETY: `window` は自前の窓。`boxed` の所有権は受け取り側が回収する。
+    // SAFETY: `window` is a window of our own. The receiving side reclaims the ownership of
+    // `boxed`.
     let consumed = unsafe {
         SendMessageW(
             window,
@@ -296,8 +314,9 @@ pub fn set_rows(window: HWND, rows: JobListSnapshot) {
     }
     .0 != 0;
     if !consumed {
-        // 受け取り側まで届かなかった（窓が消えた・状態が借用中）。ここで捨てないと漏れる。
-        // SAFETY: 誰も回収していないポインタを 1 回だけ戻す。
+        // It did not reach the receiving side (the window is gone, or the state is borrowed). It
+        // would leak unless dropped here.
+        // SAFETY: Returns a pointer that nobody reclaimed, exactly once.
         unsafe {
             drop(Box::from_raw(boxed));
         }
@@ -305,17 +324,19 @@ pub fn set_rows(window: HWND, rows: JobListSnapshot) {
 }
 
 struct DialogState {
-    /// いま 2 つの ListView に並んでいる行。**選択の復元はこの `id` で行う**（行番号ではない）。
+    /// The rows currently lined up in the two ListViews. **The selection is restored by this
+    /// `id`** (not by the row number).
     rows: JobListSnapshot,
-    /// いま詳細の EDIT に出している本文。同じ文字列を `WM_SETTEXT` し直すと、利用者が EDIT の
-    /// 中で選んでいた範囲が毎回消える（`WM_NOTIFY` は選択変更以外でも届く）ので、変わった
-    /// ときだけ書く。
+    /// The text currently shown in the detail EDIT. Setting the same string with `WM_SETTEXT` again
+    /// would discard the range the user had selected in the EDIT every time (`WM_NOTIFY` arrives
+    /// for more than selection changes), so it is written only when it has changed.
     shown_detail: String,
-    /// `AppMessage` の投函先（主ウィンドウ）。
+    /// Where to post `AppMessage` (the main window).
     owner: HWND,
     h_font: HFONT,
-    /// DPI が変わったときに作り直すフォント。作成時は呼び出し側の UI フォント（[`h_font`]）を
-    /// 使い、初めて DPI が変わったところで自前のものへ差し替える（進捗ダイアログと同じ形）。
+    /// The font that is recreated when the DPI changes. At creation the caller's UI font
+    /// ([`h_font`]) is used, and it is swapped for one of our own at the point where the DPI first
+    /// changes (the same shape as the progress dialog).
     ///
     /// [`h_font`]: Self::h_font
     owned_font: Option<HFONT>,
@@ -326,7 +347,7 @@ impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
         let layout = control_layout(dpi);
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Repeated calls are harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -334,7 +355,7 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // 実行中・待機中の一覧。
+        // The list of running and waiting jobs.
         Self::create_list_view(
             window,
             dpi,
@@ -354,7 +375,7 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        // 完了の区画（#2020）: 見出し → 一覧 → 詳細。
+        // The completed section (#2020): heading → list → detail.
         ControlBuilder::new(window, dpi)
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_PATHELLIPSIS))
             .rect_raw(layout[2].1, layout[2].2, layout[2].3, layout[2].4)
@@ -372,9 +393,10 @@ impl DialogState {
             ],
             &COMPLETED_COL_WIDTHS,
         )?;
-        // 詳細は**読み取り専用の EDIT**にする。STATIC だとエラー本文を選んでコピーできず、
-        // 運ばれなかった項目が数十行あってもスクロールできない。`ES_WANTRETURN` は付けない
-        // （書けない欄で Enter を食う理由が無く、既定ボタンへ流したい）。
+        // The detail is a **read-only EDIT**. With a STATIC the error text could not be selected
+        // and copied, and it could not scroll even when dozens of items were not transferred.
+        // `ES_WANTRETURN` is not set (there is no reason to eat Enter in a field you cannot write
+        // to; it should flow to the default button).
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .style(
@@ -388,8 +410,8 @@ impl DialogState {
             .id(ID_DETAIL)
             .build()?;
 
-        // 右詰めで「中止」「閉じる」の順。既定ボタンは閉じる側に置く——`Enter` が誤って
-        // ジョブを止める側へ落ちないようにするため。
+        // Right-aligned, in the order "Cancel Job" and "Close". The default button is placed on the
+        // closing side — so that `Enter` does not fall to the side that stops a job by mistake.
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("job-list-cancel-selected"))
@@ -401,7 +423,8 @@ impl DialogState {
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-close"))
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
-            // 同じ帯の 2 個目。矢印キーで隣のボタンへ移れるよう群を続ける（#1697）。
+            // The second one in the same band. The group is continued so that the arrow keys move
+            // to the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .rect_raw(layout[6].1, layout[6].2, layout[6].3, layout[6].4)
             .id(ID_BTN_CLOSE)
@@ -411,11 +434,13 @@ impl DialogState {
         Ok(())
     }
 
-    /// 4 列のレポート形式 ListView を 1 つ作る。2 つの一覧（実行中・待機中 / 完了）で
-    /// 列の数と見た目を揃えるため、作り方をここ 1 か所に置く。
+    /// Creates one 4-column report-style ListView. So that the two lists (running and waiting /
+    /// completed) match in column count and look, the way of creating them is placed in this one
+    /// place.
     ///
-    /// 単一選択（`LVS_SINGLESEL`）にする。中止の対象はちょうど 1 件で、複数選べると
-    /// 「どれが中止されるのか」が押すまで分からない。完了側も詳細を出す行は 1 つなので同じ。
+    /// Single selection (`LVS_SINGLESEL`). What is canceled is exactly one job, and if several
+    /// could be selected, "which one will be canceled" would not be known until you press. The
+    /// same goes for the completed side, since only one row shows its detail.
     fn create_list_view(
         window: HWND,
         dpi: u32,
@@ -436,7 +461,7 @@ impl DialogState {
             .rect_raw(x, y, w, h)
             .id(ctrl_id)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization message to the ListView just created.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ctrl_id) {
                 SendMessageW(
@@ -468,9 +493,10 @@ impl DialogState {
         Ok(())
     }
 
-    /// `list_id` の ListView でいま選ばれている行の番号。選択が無ければ `None`。
+    /// The number of the row currently selected in the ListView `list_id`. `None` if nothing is
+    /// selected.
     fn selected_row(window: HWND, list_id: i32) -> Option<usize> {
-        // SAFETY: `window` の子として作った ListView へ問い合わせる。
+        // SAFETY: Queries the ListView created as a child of `window`.
         unsafe {
             let lv = GetDlgItem(Some(window), list_id).ok()?;
             if SendMessageW(lv, LVM_GETSELECTEDCOUNT, None, None).0 == 0 {
@@ -491,10 +517,10 @@ impl DialogState {
         }
     }
 
-    /// いま選ばれている実行中・待機中のジョブ。
+    /// The running or waiting job currently selected.
     ///
-    /// **行番号ではなく `JobId` を持ち回る**（#1593 の教訓）。並びは更新のたびに変わるので、
-    /// 番号のまま押すと別のジョブを止めうる。
+    /// **Carry the `JobId` around, not the row number** (the lesson of #1593). The order changes on
+    /// every update, so pressing with the number as it was could stop a different job.
     fn selected_job(&self, window: HWND) -> Option<JobId> {
         self.rows
             .active
@@ -502,7 +528,8 @@ impl DialogState {
             .map(|row| row.id)
     }
 
-    /// いま選ばれている完了ジョブ。復元も詳細の表示もこの `JobId` で引く。
+    /// The completed job currently selected. Both restoring and showing the detail look it up by
+    /// this `JobId`.
     fn selected_completed(&self, window: HWND) -> Option<JobId> {
         self.rows
             .completed
@@ -511,7 +538,7 @@ impl DialogState {
     }
 
     fn select_row(window: HWND, list_id: i32, row: usize) {
-        // SAFETY: `window` の子として作った ListView へ選択状態を書く。
+        // SAFETY: Writes the selection state into the ListView created as a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), list_id) else {
                 return;
@@ -532,12 +559,13 @@ impl DialogState {
         }
     }
 
-    /// 中止ボタンは選択があるときだけ押せる。
+    /// The [Cancel Job] button can be pressed only when something is selected.
     ///
-    /// 常に押せる形にすると「押しても何も起きないボタン」ができる（#1183 と同じ壊れ方）。
+    /// If it were always enabled, there would be a "button that does nothing when pressed" (the
+    /// same way of breaking as #1183).
     fn update_button_states(window: HWND) {
         let enabled = Self::selected_row(window, ID_LISTVIEW).is_some();
-        // SAFETY: `window` の子として作ったボタン。
+        // SAFETY: A button created as a child of `window`.
         unsafe {
             if let Ok(btn) = GetDlgItem(Some(window), ID_BTN_CANCEL_JOB) {
                 let _ = EnableWindow(btn, enabled);
@@ -545,9 +573,9 @@ impl DialogState {
         }
     }
 
-    /// `list_id` の ListView を `rows`（1 行 4 列）で入れ替える。
+    /// Replaces the ListView `list_id` with `rows` (4 columns per row).
     fn fill_list<'a>(window: HWND, list_id: i32, rows: impl Iterator<Item = [&'a str; 4]>) {
-        // SAFETY: `window` の子として作った ListView へ行を挿す。
+        // SAFETY: Inserts rows into the ListView created as a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), list_id) else {
                 return;
@@ -605,7 +633,7 @@ impl DialogState {
 
     fn set_text(window: HWND, ctrl_id: i32, text: &str) {
         let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
+        // SAFETY: `wide` is null-terminated. It is passed only for the duration of the call.
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                 let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_mut_ptr()));
@@ -614,8 +642,8 @@ impl DialogState {
     }
 
     fn update_summary(&self, window: HWND) {
-        // 0 件は「まだ何も無い」と「壊れて出せていない」の区別が付かないので、件数ではなく
-        // 専用の文言を出す（`notification_history_dialog` と同じ判断）。
+        // Zero items cannot tell "nothing yet" from "broken and unable to show", so a dedicated
+        // text is shown instead of the count (the same decision as `notification_history_dialog`).
         let summary = if self.rows.active.is_empty() {
             crate::fl!("job-list-empty")
         } else {
@@ -636,10 +664,12 @@ impl DialogState {
         Self::set_text(window, ID_COMPLETED_HEADER, &header);
     }
 
-    /// 選ばれている完了ジョブの詳細を EDIT へ出す。選択が無ければ空にする。
+    /// Shows the detail of the selected completed job in the EDIT. Empties it when nothing is
+    /// selected.
     ///
-    /// 前回出したものと同じなら書かない——`WM_NOTIFY` は選択変更以外（フォーカス・
-    /// 描画）でも届き、そのたびに `WM_SETTEXT` すると EDIT の中で選んでいた範囲が消える。
+    /// It is not written if it is the same as last time — `WM_NOTIFY` arrives for more than
+    /// selection changes (focus, painting), and doing `WM_SETTEXT` each time would discard the
+    /// range that was selected in the EDIT.
     fn update_detail(&mut self, window: HWND) {
         let detail = self
             .selected_completed(window)
@@ -653,18 +683,21 @@ impl DialogState {
         self.shown_detail = detail;
     }
 
-    /// 新しい行を反映する。
+    /// Reflects the new rows.
     ///
-    /// **中身が同じなら ListView を 1 度も触らない。** [`REFRESH_INTERVAL_MS`] ごとに貼り直すと、
-    /// 何も起きていない間じゅう選択が飛び、ちらつき、中止ボタンが押せなくなる。
+    /// **If the content is the same, the ListView is never touched.** If it were refilled every
+    /// [`REFRESH_INTERVAL_MS`], the selection would jump, flicker, and the [Cancel Job] button
+    /// could not be pressed the whole time nothing is happening.
     ///
-    /// 変わっているときは選択を `JobId` で覚えて貼り直し、**同じジョブがまだ居れば**選び直す。
-    /// 居なければ選択は空に戻る——消えたのは完了したか止まったジョブなので、その位置にある
-    /// 別のジョブを黙って選ぶほうが危ない。
+    /// When something has changed, the selection is remembered by `JobId`, the list is refilled,
+    /// and **if the same job is still there** it is selected again. If not, the selection goes back
+    /// to empty — what disappeared is a job that finished or stopped, so silently selecting a
+    /// different job at that position is the more dangerous option.
     ///
-    /// **2 つの区画は別々に比べる。** 完了が 1 件増えるのは実行中の 1 件が消えるのと同時
-    /// なので両方が変わることが多いが、投入だけ・完了だけの更新もある。まとめて比べると、
-    /// 片方しか変わっていないのにもう片方の選択まで飛ぶ。
+    /// **The two sections are compared separately.** One more completed job appears at the same
+    /// time as one running job disappears, so both often change, but there are also updates of
+    /// only submission or only completion. Comparing them together would make the selection of one
+    /// side jump even though only the other side changed.
     fn apply_rows(&mut self, window: HWND, rows: JobListSnapshot) {
         if self.rows.active != rows.active {
             let keep = self.selected_job(window);
@@ -709,7 +742,7 @@ impl DialogHandler for DialogState {
         self.update_completed_header(window);
         Self::update_button_states(window);
         ACTIVE.with(|a| a.set(window.0 as isize));
-        // SAFETY: 自分自身へタイマーを張る。`WM_DESTROY` で必ず落とす。
+        // SAFETY: Sets a timer on itself. It is always killed in `WM_DESTROY`.
         unsafe {
             let _ = SetTimer(Some(window), REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, None);
         }
@@ -719,27 +752,30 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_BTN_CANCEL_JOB => {
-                // 中止の機構は既にある（`submit()` が投入時点でトークンを登録し、`run_job` は
-                // `execute()` の前に見る）。ここは **`JobId` を名指しするだけ**で、進捗
-                // ダイアログの中止ボタンとまったく同じ合流点（`handle_file_op_cancel`）へ落とす。
+                // The cancel mechanism already exists (`submit()` registers the token at submission
+                // and `run_job` looks at it before `execute()`). This **only names the `JobId`**,
+                // and drops into exactly the same merge point (`handle_file_op_cancel`) as the
+                // cancel button of the progress dialog.
                 if let Some(job_id) = self.selected_job(window) {
                     post_app_message(self.owner, AppMessage::FileOpCancel { job_id });
                 }
             }
-            // `Esc` は `IDCANCEL`、`Enter` は `IDOK` で届きうる（`notification_history_dialog`
-            // の [`ID_BTN_CLOSE`] の doc 参照）。どちらも閉じる。
+            // `Esc` can arrive as `IDCANCEL` and `Enter` as `IDOK` (see the doc of [`ID_BTN_CLOSE`]
+            // in `notification_history_dialog`). Both close.
             ID_BTN_CLOSE | id::ID_OK => DialogHelper::restore_parent_and_close(window),
             _ => {}
         }
         LRESULT(0)
     }
 
-    /// DPI が変わったら、フォントと窓と子コントロールを新しい尺で置き直す。
+    /// When the DPI changes, re-places the font, the window and the child controls at the new
+    /// scale.
     ///
-    /// **モードレスの窓では必須**——開いている間に別 DPI のモニターへ動かされうる
-    /// （このアプリのマニフェストは `PerMonitorV2` なので `WM_DPICHANGED` は実際に届く）。
-    /// 置き直さないと、窓の物理サイズ・文字の大きさ・列幅・ボタン位置が開いたときの DPI の
-    /// まま固まる。踏襲元の進捗ダイアログと同じ形。
+    /// **Required for a modeless window** — it can be moved to a monitor of another DPI while open
+    /// (this application's manifest is `PerMonitorV2`, so `WM_DPICHANGED` really does arrive).
+    /// Without re-placing, the physical size of the window, the size of the text, the column widths
+    /// and the button positions stay fixed at the DPI at which it was opened. The same shape as the
+    /// progress dialog it follows.
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
         self.dpi = new_dpi;
 
@@ -747,14 +783,16 @@ impl DialogHandler for DialogState {
             DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
             self.h_font = new_font;
             if let Some(old) = self.owned_font.replace(new_font) {
-                // SAFETY: 自分で作って自分だけが持っていたフォント。差し替え済みなので落とす。
+                // SAFETY: A font we created and only we held. It has been swapped out, so delete
+                // it.
                 unsafe {
                     let _ = DeleteObject(old.into());
                 }
             }
         }
 
-        // SAFETY: 窓を OS の推奨矩形へ移し、子を新しい尺で置き直す。
+        // SAFETY: Moves the window to the rectangle the OS suggests and re-places the children at
+        // the new scale.
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -770,7 +808,8 @@ impl DialogHandler for DialogState {
                     let _ = SetWindowPos(ctrl, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
-            // 列幅は子の再配置では追従しないので別に打つ（2 つの一覧とも）。
+            // Column widths do not follow the re-placement of the children, so they are set
+            // separately (for both lists).
             for (list_id, widths) in [
                 (ID_LISTVIEW, &COL_WIDTHS),
                 (ID_COMPLETED_LIST, &COMPLETED_COL_WIDTHS),
@@ -786,25 +825,28 @@ impl DialogHandler for DialogState {
                     }
                 }
             }
-            // **窓ぜんぶを無効化する。** ボタン帯（[`DialogHandler::button_area_top`] が塗る
-            // 地と区切り線）は自前描画で、`SetWindowPos` では塗り直されない。しかも
-            // `DialogHelper::register_and_create_window` のクラスは `style` を既定（0）で
-            // 登録していて **`CS_HREDRAW` / `CS_VREDRAW` を持たない**ので、大きさが変わっても
-            // 既に描いてある領域は無効にならない——新しく露出した部分だけが塗られ、帯が
-            // **途中で切れて残る**（2026-09-10 の目視で、96 DPI へ移した一覧の帯が左端まで
-            // 届かなかった）。進捗ダイアログが置き直しの最後にこれを打っているのと同じ理由。
+            // **Invalidate the whole window.** The button band (the background and the separator
+            // line that [`DialogHandler::button_area_top`] paints) is drawn by ourselves and is not
+            // repainted by `SetWindowPos`. Moreover, the class of
+            // `DialogHelper::register_and_create_window` is registered with the default `style`
+            // (0) and **has neither `CS_HREDRAW` nor `CS_VREDRAW`**, so the area already drawn is
+            // not invalidated even when the size changes — only the newly exposed part is painted,
+            // and the band **remains cut off midway** (in the visual check of 2026-09-10, the band
+            // of the list moved to 96 DPI did not reach the left edge). The same reason the
+            // progress dialog does this at the end of its re-placement.
             let _ = InvalidateRect(Some(window), None, true);
         }
         LRESULT(0)
     }
 
     fn on_destroy(&mut self, window: HWND) -> LRESULT {
-        // SAFETY: `on_create` で張ったタイマーを落とす。
+        // SAFETY: Kills the timer set in `on_create`.
         unsafe {
             let _ = KillTimer(Some(window), REFRESH_TIMER_ID);
         }
         if let Some(font) = self.owned_font.take() {
-            // SAFETY: `on_dpi_changed` が作った自前のフォント。窓と一緒に片付ける。
+            // SAFETY: A font of our own that `on_dpi_changed` created. Cleaned up together with
+            // the window.
             unsafe {
                 let _ = DeleteObject(font.into());
             }
@@ -822,22 +864,26 @@ impl DialogHandler for DialogState {
     ) -> Option<LRESULT> {
         match message {
             WM_JOB_LIST_SET_ROWS => {
-                // SAFETY: 搬送規約どおり `LPARAM` は `Box::into_raw(Box<JobListSnapshot>)`。
-                // 所有権をここでちょうど 1 回回収し、消費したことを非 0 で返す。
+                // SAFETY: By the carrying convention, `LPARAM` is
+                // `Box::into_raw(Box<JobListSnapshot>)`. Ownership is reclaimed here exactly once,
+                // and that it was consumed is returned as non-zero.
                 let rows = unsafe { *Box::from_raw(lparam.0 as *mut JobListSnapshot) };
                 self.apply_rows(window, rows);
                 Some(LRESULT(1))
             }
             WM_TIMER => {
-                // 主窓へ「組み直して押し込んでくれ」と頼む。ここから `WindowState` は覗かない
-                // ——覗ける形にすると、この窓が主窓の借用規約の外側へ出てしまう。
+                // Asks the main window to "rebuild and push it in". `WindowState` is not peeked
+                // into from here — if it could be, this window would step outside the main window's
+                // borrowing convention.
                 post_app_message(self.owner, AppMessage::RefreshJobList);
                 Some(LRESULT(0))
             }
             WM_NOTIFY => {
-                // 選択が変われば中止ボタンの可否も、完了側なら詳細の中身も変わる。どちらの
-                // 一覧から来たかは見分けず両方を更新する——どちらも「変わっていなければ触らない」
-                // ので、余分に呼んでも見た目は動かない。`None` を返して既定の処理も通す。
+                // When the selection changes, whether [Cancel Job] is enabled changes, and on the
+                // completed side the content of the detail changes too. It does not tell which
+                // list it came from and updates both — both "do not touch if unchanged", so an
+                // extra call does not move anything visible. It returns `None` so that the default
+                // processing also goes through.
                 Self::update_button_states(window);
                 self.update_detail(window);
                 None
@@ -851,21 +897,22 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// ジョブ一覧を開く（**モードレス**）。
+/// Opens the Job List (**modeless**).
 ///
-/// 既に開いていれば新しく作らず、前面へ出して行だけ更新する——2 枚出ると、どちらで中止した
-/// のか分からなくなるうえ [`ACTIVE`] の持ち主も割れる。
+/// If it is already open, no new one is created; it is brought to the front and only the rows are
+/// updated — with two windows you could no longer tell in which one you canceled, and the owner of
+/// [`ACTIVE`] would be split too.
 pub fn open(owner: HWND, rows: JobListSnapshot, h_font: HFONT) {
     if let Some(existing) = active() {
         set_rows(existing, rows);
-        // SAFETY: 生存を確かめた自前の窓。
+        // SAFETY: A window of our own whose liveness was checked.
         unsafe {
             let _ = SetForegroundWindow(existing);
         }
         return;
     }
 
-    // SAFETY: `owner` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `owner` is a valid window. 0 means the query failed (fall to the default 96).
     let dpi = unsafe { GetDpiForWindow(owner) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -877,13 +924,14 @@ pub fn open(owner: HWND, rows: JobListSnapshot, h_font: HFONT) {
         owned_font: None,
         dpi,
     }));
-    // 生ポインタを手放したあと、**それを回収したのが誰なのか**を安全に知るための見張り。
-    // 強参照が 0 でも `Weak` は割り当てを生かしたままなので、解放済みでも数を読める。
+    // A watcher for safely finding out, after the raw pointer is let go, **who reclaimed it**. Even
+    // with zero strong references a `Weak` keeps the allocation alive, so the count can be read
+    // even after it is freed.
     let ownership = Rc::downgrade(&state);
     let state_ptr = Rc::into_raw(state);
 
-    // 非モーダルなので、`Rc` の解放は `WM_DESTROY` が `dialog_wnd_proc` の中で行う
-    // （`DialogHandler::is_modal` の doc）。ここで持ち続けてはいけない。
+    // It is non-modal, so the `Rc` is released by `WM_DESTROY` inside `dialog_wnd_proc` (the doc
+    // of `DialogHandler::is_modal`). It must not be held on to here.
     if let Err(e) = DialogHelper::register_and_create_window(WindowCreateParams {
         parent: owner,
         class_name: w!("NextFilerJobListWindow"),
@@ -896,21 +944,25 @@ pub fn open(owner: HWND, rows: JobListSnapshot, h_font: HFONT) {
         state_ptr: state_ptr as *mut _,
         dpi,
     }) {
-        log::error!("ジョブ一覧を作成できませんでした: {e}");
-        // **無条件に回収してはいけない。** 作成の失敗は 2 通りあって、所有権の行方が逆になる:
+        log::error!("Failed to create the Job List: {e}");
+        // **It must not be reclaimed unconditionally.** There are two kinds of creation failure,
+        // and where the ownership went is opposite:
         //
-        // - **`WM_CREATE` へ到達する前の失敗**（クラス登録・`CreateWindowExW` 自体の失敗）
-        //   ——`dialog_wnd_proc` は 1 度も走っていないので、戻さないと `RefCell` が漏れる。
-        // - **`on_create` が `-1` を返した失敗**——Win32 はこのとき窓を破棄してから
-        //   `CreateWindowExW` を失敗として返す。その破棄で `WM_DESTROY` が走り、非モーダル
-        //   経路が**既に `Rc::from_raw` している**（`DialogHandler::is_modal` の doc）。
-        //   ここでもう一度戻すと二重解放になる。この窓は `create_controls` の失敗で実際に
-        //   `-1` を返すので、これは机上の経路ではない（PR#2035 のレビュー指摘）。
+        // - **A failure before reaching `WM_CREATE`** (a failure of the class registration or of
+        //   `CreateWindowExW` itself) — `dialog_wnd_proc` has never run, so unless it is returned
+        //   the `RefCell` leaks.
+        // - **A failure where `on_create` returned `-1`** — Win32 then destroys the window and
+        //   returns `CreateWindowExW` as failed. That destruction runs `WM_DESTROY`, and the
+        //   non-modal route **has already done `Rc::from_raw`** (the doc of
+        //   `DialogHandler::is_modal`). Returning it once more here would be a double free. This
+        //   window really does return `-1` on a failure of `create_controls`, so this is not a
+        //   paper route (a review finding of PR#2035).
         //
-        // 見分けは**強参照が残っているか**で付ける。`Weak` からなら解放後でも安全に読める。
+        // The two are told apart by **whether a strong reference remains**. A `Weak` can be read
+        // safely even after the release.
         if ownership.strong_count() > 0 {
-            // SAFETY: 強参照が残っている＝この生ポインタの持ち分はまだ誰にも回収されて
-            // いない。ここで 1 度だけ戻す。
+            // SAFETY: A strong reference remains, i.e. this raw pointer's share has not been
+            // reclaimed by anyone yet. Returns it only once here.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -933,11 +985,12 @@ mod tests {
         }
     }
 
-    /// **フォントを配る先と、DPI 変更で置き直す先が同じ集合であること。**
+    /// **The set where the font is handed out and the set re-placed on a DPI change are the same.**
     ///
-    /// 片方にだけ足すと、その部品だけ開いたときの DPI のまま取り残される。症状が出るのは
-    /// **別 DPI のモニターへ動かしたときだけ**——一覧はモードレスで開きっぱなしになるので
-    /// 実際に起こるが、同じ画面で見ている限り一度も現れないので目視では気づけない。
+    /// If only one side were extended, that part alone would be left behind at the DPI at which it
+    /// was opened. The symptom appears **only when moving to a monitor of another DPI** — it does
+    /// happen in practice because the list is modeless and left open, but it never shows while you
+    /// look at the same screen, so it cannot be noticed by eye.
     #[test]
     fn every_control_is_both_fonted_and_relaid_out() {
         for dpi in [96u32, 144] {
@@ -948,36 +1001,37 @@ mod tests {
             assert_eq!(
                 unique.len(),
                 laid.len(),
-                "{dpi} DPI: control_layout に同じ id が 2 度出ている: {laid:?}"
+                "{dpi} DPI: the same id appears twice in control_layout: {laid:?}"
             );
             for ctrl_id in ALL_CONTROL_IDS {
                 assert!(
                     laid.contains(&ctrl_id),
-                    "{dpi} DPI: id={ctrl_id} が control_layout に無い\
-                     （フォントは配られるのに DPI 変更で置き直されない）"
+                    "{dpi} DPI: id={ctrl_id} is not in control_layout \
+                     (the font is handed out but it is not re-placed on a DPI change)"
                 );
             }
             assert_eq!(
                 laid.len(),
                 ALL_CONTROL_IDS.len(),
-                "{dpi} DPI: control_layout に ALL_CONTROL_IDS に無い id がある: {laid:?}"
+                "{dpi} DPI: control_layout has an id that is not in ALL_CONTROL_IDS: {laid:?}"
             );
         }
     }
 
-    /// **DPI 変更のあと窓ぜんぶを無効化していること。**
+    /// **The whole window is invalidated after a DPI change.**
     ///
-    /// ボタン帯（地と区切り線）は `DialogHandler::button_area_top` 経由の自前描画で、
-    /// `SetWindowPos` では塗り直されない。しかも `register_and_create_window` のクラスは
-    /// `style` を既定（0）で登録していて **`CS_HREDRAW` / `CS_VREDRAW` を持たない**ので、
-    /// 大きさが変わっても既に描いてある領域は無効にならない——新しく露出した部分だけが
-    /// 塗られ、**帯が途中で切れて残る**（2026-09-10 の目視で実際にそう見えた）。
+    /// The button band (the background and the separator line) is drawn by ourselves via
+    /// `DialogHandler::button_area_top` and is not repainted by `SetWindowPos`. Moreover, the class
+    /// of `register_and_create_window` is registered with the default `style` (0) and **has
+    /// neither `CS_HREDRAW` nor `CS_VREDRAW`**, so the area already drawn is not invalidated even
+    /// when the size changes — only the newly exposed part is painted, and **the band remains cut
+    /// off midway** (that is what it actually looked like in the visual check of 2026-09-10).
     ///
-    /// 症状が出るのは**別 DPI のモニターへ移したときだけ**で、レイアウトの数値を測る
-    /// テストでは 1 つも捕まらない。だから書き方のほうを縛る。
+    /// The symptom appears **only when moved to a monitor of another DPI**, and a test that
+    /// measures the layout numbers catches none of it. So the way it is written is what is bound.
     #[test]
     fn the_dpi_change_invalidates_the_whole_window() {
-        // 改行は `source_of!` が LF に均す（#2039）。
+        // `source_of!` normalizes line endings to LF (#2039).
         let source = crate::source_of!("job_list_dialog.rs");
         let source: &str = &source;
         const HEAD: &str =
@@ -985,24 +1039,26 @@ mod tests {
 
         let start = source
             .find(HEAD)
-            .expect("on_dpi_changed の定義が見つからない（署名を変えたらここも直すこと）");
+            .expect("the definition of on_dpi_changed was not found (fix here too if the signature changes)");
         let body = &source[start + HEAD.len()..];
         let end = body
             .find("\n    }\n")
-            .expect("on_dpi_changed の本体の終わりが見つからない");
+            .expect("the end of the body of on_dpi_changed was not found");
         let body = &body[..end];
 
         assert!(
             body.contains("InvalidateRect"),
-            "on_dpi_changed が窓を無効化していない。自前描画のボタン帯が古いまま残り、\
-             別 DPI のモニターへ移したときだけ帯が途中で切れて見える: {body:?}"
+            "on_dpi_changed does not invalidate the window. The self-drawn button band stays stale, \
+             and only when moved to a monitor of another DPI does the band look cut off midway: \
+             {body:?}"
         );
     }
 
-    /// 置き場所がどの DPI でもクライアント領域に収まること。
+    /// The placements fit inside the client area at every DPI.
     ///
-    /// [`control_layout`] は作成時と DPI 変更時の**両方**が引く唯一の表なので、ここが崩れると
-    /// 初期表示から壊れる。段ごとの切り捨てが入るスケール後の値で見る。
+    /// [`control_layout`] is the only table that **both** creation and a DPI change draw from, so
+    /// if this breaks, it is broken from the initial display. Look at the scaled values, which
+    /// include the truncation at every stage.
     #[test]
     fn every_control_stays_inside_the_client_area() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -1011,27 +1067,28 @@ mod tests {
             for (ctrl_id, x, y, w, h) in control_layout(dpi) {
                 assert!(
                     x >= 0 && y >= 0,
-                    "{dpi} DPI: id={ctrl_id} が左上の外に出ている（{x}, {y}）"
+                    "{dpi} DPI: id={ctrl_id} is outside the top left ({x}, {y})"
                 );
                 assert!(
                     x + w <= client_w,
-                    "{dpi} DPI: id={ctrl_id} が右端 {client_w} を {} はみ出している",
+                    "{dpi} DPI: id={ctrl_id} sticks out {} past the right edge {client_w}",
                     x + w - client_w
                 );
                 assert!(
                     y + h <= client_h,
-                    "{dpi} DPI: id={ctrl_id} が下端 {client_h} を {} はみ出している",
+                    "{dpi} DPI: id={ctrl_id} sticks out {} past the bottom edge {client_h}",
                     y + h - client_h
                 );
             }
         }
     }
 
-    /// **ボタンがクライアント領域からはみ出さないこと。**
+    /// **The buttons do not stick out of the client area.**
     ///
-    /// 位置は [`DialogHelper::calc_right_aligned_buttons`] が決め、描画の幅は [`BUTTON_W`] が
-    /// 決める——幅を 2 か所に持つと値がずれた瞬間に静かに壊れる。文字は切れないので、
-    /// **文言の長さを測るテストでは捕まらない**。
+    /// The position is decided by [`DialogHelper::calc_right_aligned_buttons`] and the drawn width
+    /// by [`BUTTON_W`] — keeping the width in two places breaks silently the moment the values
+    /// drift. The text is not cut off, so **a test that measures the length of the text does not
+    /// catch it**.
     #[test]
     fn the_buttons_fit_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -1042,96 +1099,105 @@ mod tests {
             for x in &xs {
                 assert!(
                     *x >= 0,
-                    "{dpi} DPI: ボタンがクライアント左端より外に出ている（x={x}）"
+                    "{dpi} DPI: the button is outside the client left edge (x={x})"
                 );
                 assert!(
                     x + width <= client,
-                    "{dpi} DPI: ボタンがクライアント右端 {client} を {} はみ出している",
+                    "{dpi} DPI: the button sticks out {} past the client right edge {client}",
                     x + width - client
                 );
             }
             assert!(
                 xs[0] + width <= xs[1],
-                "{dpi} DPI: 2 つのボタンが重なっている（{} と {}）",
+                "{dpi} DPI: the two buttons overlap ({} and {})",
                 xs[0],
                 xs[1]
             );
         }
     }
 
-    /// 列の合計幅がリストの幅を超えないこと。超えると初期表示で横スクロールバーが出て、
-    /// いちばん読みたい「対象」の右端が隠れる。2 つの一覧とも。
+    /// The total width of the columns does not exceed the width of the list. If it does, a
+    /// horizontal scroll bar appears in the initial display and hides the right end of "Target",
+    /// the column you most want to read. For both lists.
     #[test]
     fn the_columns_fit_inside_the_list() {
         for (name, widths) in [
-            ("実行中・待機中", &COL_WIDTHS),
-            ("完了", &COMPLETED_COL_WIDTHS),
+            ("running and waiting", &COL_WIDTHS),
+            ("completed", &COMPLETED_COL_WIDTHS),
         ] {
             let total: i32 = widths.iter().sum();
             assert!(
                 total <= CONTENT_W,
-                "{name}: 列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
+                "{name}: the column total {total}px exceeds the list width {CONTENT_W}px"
             );
         }
     }
 
-    /// 縦に積む要素が上から順に重ならず、ボタン帯までクライアント内に収まること。
+    /// The vertically stacked elements do not overlap from the top down, and fit in the client
+    /// area down to the button band.
     ///
-    /// **DPI ごとにスケール後の値で見る。** 96 基準の定数だけを比べると式が定数畳み込みで
-    /// 潰れて何も測らない一方、実機で効くのは `scale_to_dpi` を通した後の値で、そこには
-    /// 段ごとの切り捨てが入る。
+    /// **Look at the scaled values for each DPI.** Comparing only the constants based on 96 makes
+    /// the expression collapse by constant folding and measures nothing, while what matters on a
+    /// real machine is the value after `scale_to_dpi`, which includes a truncation at every stage.
     #[test]
     fn the_rows_stack_downward_inside_the_client_area() {
         for dpi in [96u32, 120, 144, 150, 192] {
             assert!(
                 s(LIST_Y, dpi) + s(LIST_H, dpi) <= s(SUMMARY_Y, dpi),
-                "{dpi} DPI: 一覧がサマリー行へ食い込んでいる"
+                "{dpi} DPI: the list cuts into the summary row"
             );
             assert!(
                 s(SUMMARY_Y, dpi) + s(ROW_H, dpi) <= s(COMPLETED_HEADER_Y, dpi),
-                "{dpi} DPI: サマリー行が完了の見出しへ食い込んでいる"
+                "{dpi} DPI: the summary row cuts into the completed heading"
             );
             assert!(
                 s(COMPLETED_HEADER_Y, dpi) + s(ROW_H, dpi) <= s(COMPLETED_LIST_Y, dpi),
-                "{dpi} DPI: 完了の見出しが完了の一覧へ食い込んでいる"
+                "{dpi} DPI: the completed heading cuts into the completed list"
             );
             assert!(
                 s(COMPLETED_LIST_Y, dpi) + s(COMPLETED_LIST_H, dpi) <= s(DETAIL_Y, dpi),
-                "{dpi} DPI: 完了の一覧が詳細へ食い込んでいる"
+                "{dpi} DPI: the completed list cuts into the detail"
             );
             assert!(
                 s(DETAIL_Y, dpi) + s(DETAIL_H, dpi) <= s(BUTTON_AREA_TOP, dpi),
-                "{dpi} DPI: 詳細がボタン帯へ食い込んでいる"
+                "{dpi} DPI: the detail cuts into the button band"
             );
             assert!(
                 s(BUTTON_AREA_TOP, dpi) <= s(BUTTON_Y, dpi),
-                "{dpi} DPI: ボタンが帯の上辺より上に出ている"
+                "{dpi} DPI: the button is above the top edge of the band"
             );
             assert!(
                 s(BUTTON_Y, dpi) + s(BUTTON_H, dpi) <= s(DIALOG_CLIENT_HEIGHT, dpi),
-                "{dpi} DPI: ボタンがクライアント下端をはみ出している"
+                "{dpi} DPI: the button sticks out past the client bottom edge"
             );
         }
     }
 
-    /// **中身が同じなら ListView を触らない。**
+    /// **If the content is the same, the ListView is not touched.**
     ///
-    /// [`REFRESH_INTERVAL_MS`] ごとに無条件で貼り直す実装だと、何も起きていない間じゅう選択が
-    /// 消えて中止ボタンが押せなくなる。ここは実際の窓を作らずに済むよう、
-    /// [`DialogState::apply_rows`] の早期 return を成立させている `JobRow` の等値比較そのものを
-    /// 測る（窓が無ければ `GetDlgItem` が失敗して貼り直しは no-op になるので、
-    /// 「触ったか」は窓なしでは観測できない）。
+    /// An implementation that refills unconditionally every [`REFRESH_INTERVAL_MS`] would lose the
+    /// selection and make [Cancel Job] unpressable the whole time nothing is happening. So that no
+    /// real window has to be created, this measures the equality comparison of `JobRow` itself,
+    /// which makes the early return of [`DialogState::apply_rows`] hold (without a window
+    /// `GetDlgItem` fails and the refill is a no-op, so "whether it touched" cannot be observed
+    /// without a window).
     #[test]
     fn identical_rows_compare_equal_so_the_refresh_is_skipped() {
         let before = vec![row(1, "実行中"), row(2, "待機中")];
         let same = vec![row(1, "実行中"), row(2, "待機中")];
-        assert_eq!(before, same, "同じ内容の行が等値と判定されていない");
+        assert_eq!(
+            before, same,
+            "rows with the same content are not judged equal"
+        );
 
         let promoted = vec![row(1, "実行中"), row(2, "実行中")];
-        assert_ne!(before, promoted, "状態の変化が等値比較で潰れている");
+        assert_ne!(
+            before, promoted,
+            "a change of status is lost in the equality comparison"
+        );
 
         let finished = vec![row(2, "待機中")];
-        assert_ne!(before, finished, "行が減ったのに等値と判定されている");
+        assert_ne!(before, finished, "judged equal although a row was removed");
     }
 
     fn completed(
@@ -1148,12 +1214,14 @@ mod tests {
         }
     }
 
-    /// **2 つの区画は別々に比べる。**
+    /// **The two sections are compared separately.**
     ///
-    /// [`DialogState::apply_rows`] は区画ごとに前回と等値比較して、変わった側の ListView
-    /// だけを貼り直す。片方しか変わっていないのに両方を貼り直すと、完了が 1 件増えるたびに
-    /// 実行中の選択が飛んで中止ボタンが押せなくなる。ここでは区画ごとの等値比較そのものを
-    /// 測る（窓なしで「触ったか」は観測できない——上のテストと同じ理由）。
+    /// [`DialogState::apply_rows`] compares each section with the previous one for equality and
+    /// refills only the ListView of the side that changed. If both were refilled although only one
+    /// changed, the selection of the running side would jump each time one more job completes, and
+    /// [Cancel Job] could not be pressed. Here the per-section equality comparison itself is
+    /// measured ("whether it touched" cannot be observed without a window — the same reason as the
+    /// test above).
     #[test]
     fn the_two_sections_are_compared_separately() {
         let before = JobListSnapshot {
@@ -1166,11 +1234,11 @@ mod tests {
         };
         assert_eq!(
             before.active, only_completed_changed.active,
-            "実行中の区画は変わっていないのに不等と判定されている"
+            "the running section is judged unequal although it has not changed"
         );
         assert_ne!(
             before.completed, only_completed_changed.completed,
-            "完了の区画が変わったのに等値と判定されている（履歴が更新されなくなる）"
+            "the completed section is judged equal although it changed (the history would stop updating)"
         );
 
         let only_active_changed = JobListSnapshot {
@@ -1181,29 +1249,32 @@ mod tests {
         assert_eq!(before.completed, only_active_changed.completed);
     }
 
-    /// **選択の復元は `JobId` で行う。**
+    /// **The selection is restored by `JobId`.**
     ///
-    /// 行番号で覚えると、先頭が完了して 1 つ繰り上がった瞬間に**別のジョブ**が選ばれる
-    /// （#1593 で利用者の接続を消したのと同じ形）。ここでは復元に使う索き方
-    /// （`position(|row| row.id == id)`）が、番号のずれた並びでも正しい行を指すことを見る。
+    /// If it were remembered by row number, the moment the first job finishes and everything moves
+    /// up by one, **a different job** would be selected (the same shape as the case in #1593 that
+    /// deleted a user's connection). Here it is checked that the lookup used for the restore
+    /// (`position(|row| row.id == id)`) points to the right row even in an order whose numbers have
+    /// shifted.
     #[test]
     fn the_selection_is_restored_by_job_id_not_by_row_index() {
         let before = [row(1, "実行中"), row(2, "待機中"), row(3, "待機中")];
         let selected = before[2].id;
 
-        // 先頭が完了して消えた並び。同じ行番号 2 は今や別のジョブを指す。
+        // An order in which the first job finished and disappeared. The same row number 2 now
+        // points to a different job.
         let after = [row(2, "実行中"), row(3, "待機中")];
         assert_ne!(
             after[2 - 1].id,
             after[0].id,
-            "検査の前提が壊れている（並びがずれていない）"
+            "the premise of the check is broken (the order has not shifted)"
         );
 
         let restored = after
             .iter()
             .position(|r| r.id == selected)
-            .expect("選んでいたジョブがまだ居るのに見つからない");
+            .expect("the job that was selected is still there but was not found");
         assert_eq!(after[restored].id, selected);
-        assert_eq!(restored, 1, "行番号は 2 から 1 へずれている");
+        assert_eq!(restored, 1, "the row number has shifted from 2 to 1");
     }
 }

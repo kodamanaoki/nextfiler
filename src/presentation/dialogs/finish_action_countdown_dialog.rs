@@ -1,33 +1,40 @@
-//! ジョブ完了時アクションのカウントダウン（#1460）。
+//! The countdown for the finish action (#1460).
 //!
-//! 予約した電源操作（スリープ / 休止 / シャットダウン）を、全窓のジョブが落ち着いてから
-//! [`COUNTDOWN_SECONDS`] 秒後に実行する。［今すぐ実行］で待たずに、［キャンセル］で予約ごと
-//! 取り消す。誰も操作しなければ、残りが 0 秒になった時点で実行する。
+//! Runs the reserved power operation (sleep / hibernate / shutdown) [`COUNTDOWN_SECONDS`] seconds
+//! after the jobs of all windows have settled. [Run now] runs it without waiting, and [Cancel]
+//! cancels the whole reservation. If nobody does anything, it runs when the remaining time reaches
+//! 0 seconds.
 //!
-//! # 自分で閉じた以外の破棄は取り消し
+//! # Any destruction other than closing itself is a cancel
 //!
-//! この窓は主窓が所有する（owned popup）ので、主窓が壊れると一緒に壊れる。そのとき通るのは
-//! `on_destroy` だけで、取り消しも実行も走らない。予約だけが残ると、どのコンボにも表示されない
-//! まま、後日の別のコピーの完了で思いがけずカウントダウンが出る。そこで、窓が自分で閉じた
-//! （取り消し・実行・中断）印が無いまま壊れたら、取り消しとして予約を外す。
+//! This window is owned by the main window (an owned popup), so it is destroyed together with the
+//! main window. Then only `on_destroy` is passed through, and neither a cancel nor a run happens.
+//! If only the reservation remained, the countdown would appear unexpectedly later, when some other
+//! copy finishes, without being shown in any combo box. So if the window is destroyed without the
+//! mark that it closed itself (cancel / run / abort), the reservation is removed as a cancel.
 //!
-//! # モードレスでなければならない
+//! # It must be modeless
 //!
-//! ジョブ一覧（`job_list_dialog`）と同じ理由。開いている間もジョブの投入・完了は進む
-//! （列の次のステップ・新しく始めたコピー）ので、`AppMessage` を処理し続ける必要があり、
-//! モーダルループで開くと `&mut WindowState` を跨いで再入する。
+//! The same reason as the job list (`job_list_dialog`). Even while it is open, submitting and
+//! completing jobs goes on (the next step of the queue, a newly started copy), so it must keep
+//! processing `AppMessage`, and opening it in a modal loop would re-enter across `&mut
+//! WindowState`.
 //!
-//! # 1 秒ごとに見直す
+//! # Reviewing every second
 //!
-//! 判定は [`finish_action::tick_decision`]（純関数）。材料はどれも `WindowState` を覗かずに
-//! 読める——予約と「全窓が落ち着いているか」は台帳、モーダルの有無は主窓の有効状態。
+//! The decision is made by [`finish_action::tick_decision`] (a pure function). All of its material
+//! can be read without peeking into `WindowState` — the reservation and "whether all windows have
+//! settled" come from the ledger, and whether a modal is open from the enabled state of the main
+//! window.
 //!
-//! - 予約が外れた・ジョブが再び走り出した → 窓を閉じて待ちへ戻る（予約は残す。次に全窓が
-//!   落ち着いたとき、台帳がもう一度見直しを投函する）。
-//! - どれかの主窓がモーダルで無効 → 秒数を止める。主窓を無効化する、利用者の判断を待つ画面
-//!   （エラー・転送レポート・同期のプレビュー）が出たまま電源を落とさない。**主窓以外を owner に
-//!   したモーダルは主窓を無効化しないので、この判定には掛からない。**
-//! - 0 秒 → 実行。
+//! - The reservation was removed, or a job started running again → close the window and go back to
+//!   waiting (the reservation is kept. The next time all windows settle, the ledger posts the
+//!   review again).
+//! - Any main window is disabled by a modal → stop the seconds. The power is not turned off while a
+//!   screen that disables the main window and waits for the user's decision (an error, a transfer
+//!   report, a sync preview) is showing. **A modal whose owner is not the main window does not
+//!   disable the main window, so this decision does not apply to it.**
+//! - 0 seconds → run.
 //!
 //! [`COUNTDOWN_SECONDS`]: crate::presentation::windows::finish_action::COUNTDOWN_SECONDS
 //! [`finish_action::tick_decision`]: crate::presentation::windows::finish_action::tick_decision
@@ -56,25 +63,26 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::windows::finish_action::{self, COUNTDOWN_SECONDS, Tick};
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
-/// 1 秒ごとのタイマー（この窓自身の名前空間）。
+/// The timer that fires every second (in the namespace of this window itself).
 const TICK_TIMER_ID: usize = 1;
 const TICK_INTERVAL_MS: u32 = 1000;
 
-/// 開いている窓へ「数え直し」を頼む私信（[`open`] が既存の窓に送る）。この窓のクラスにしか
-/// 送らない。
+/// A private message asking the open window to "count again" ([`open`] sends it to the existing
+/// window). It is sent only to the class of this window.
 const WM_FINISH_RESTART: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 const ID_MESSAGE: i32 = 100;
 const ID_BTN_EXECUTE_NOW: i32 = 101;
-/// 取り消し。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける。
+/// Cancel. `IsDialogMessageW` delivers `Esc` as `IDCANCEL`, so it is received under this id.
 const ID_BTN_CANCEL: i32 = id::ID_CANCEL;
 
-// レイアウト（96 DPI 基準）。
+// Layout (based on 96 DPI).
 const DIALOG_CLIENT_WIDTH: i32 = 440;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const MESSAGE_Y: i32 = 16;
-/// 本文は 3 行ぶん（操作名と秒数の 1 行 ＋ 停止理由・取り消し方の 2 行）。
+/// The body is 3 lines tall (1 line for the operation name and the seconds + 2 lines for the
+/// reason it is stopped and how to cancel).
 const MESSAGE_H: i32 = 60;
 const BUTTON_AREA_TOP: i32 = MESSAGE_Y + MESSAGE_H + 14;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
@@ -82,7 +90,8 @@ const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// フォントを配る先と、DPI が変わったときに置き直す先（同じ集合でなければならない）。
+/// Where the font is handed out, and where controls are re-placed when the DPI changes (they must
+/// be the same set).
 const ALL_CONTROL_IDS: [i32; 3] = [ID_MESSAGE, ID_BTN_EXECUTE_NOW, ID_BTN_CANCEL];
 
 fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()] {
@@ -113,50 +122,53 @@ fn control_layout(dpi: u32) -> [(i32, i32, i32, i32, i32); ALL_CONTROL_IDS.len()
 }
 
 thread_local! {
-    /// 開いているカウントダウンの `HWND`（無ければ 0）。窓が `WM_CREATE` で入れ、
-    /// `WM_DESTROY` で消す（`job_list_dialog` と同じ持ち方）。
+    /// The `HWND` of the open countdown (0 if there is none). The window stores it in `WM_CREATE`
+    /// and clears it in `WM_DESTROY` (held the same way as `job_list_dialog`).
     static ACTIVE: Cell<isize> = const { Cell::new(0) };
 }
 
-/// 開いているカウントダウンがあればその `HWND`。
+/// The `HWND` of the open countdown, if there is one.
 pub fn active() -> Option<HWND> {
     let raw = ACTIVE.with(|a| a.get());
     if raw == 0 {
         return None;
     }
     let hwnd = HWND(raw as *mut _);
-    // SAFETY: 本モジュールが作った窓。破棄済みかは OS にも確かめる。
+    // SAFETY: A window this module created. Whether it is already destroyed is also checked with
+    // the OS.
     unsafe { IsWindow(Some(hwnd)) }.as_bool().then_some(hwnd)
 }
 
-/// メッセージループの前処理（`ui_thread` から呼ぶ）。`Tab` と `Esc` を効かせる。
-/// 宛先がこの窓とその子のときだけ通す（`job_list_dialog::pretranslate` と同じ）。
+/// Pre-processing for the message loop (called from `ui_thread`). Makes `Tab` and `Esc` work.
+/// It lets a message through only when its target is this window or its children (the same as
+/// `job_list_dialog::pretranslate`).
 pub fn pretranslate(message: &MSG) -> bool {
     let Some(window) = active() else {
         return false;
     };
     let target = message.hwnd;
-    // SAFETY: どちらも有効なウィンドウハンドル。
+    // SAFETY: Both are valid window handles.
     let mine = target == window || unsafe { IsChild(window, target) }.as_bool();
-    // SAFETY: `window` は生存を確かめた自前の窓。
+    // SAFETY: `window` is a window of our own whose liveness was checked.
     mine && unsafe { IsDialogMessageW(window, message) }.as_bool()
 }
 
-/// 窓を壊す。
+/// Destroys the window.
 ///
-/// **`DialogHelper::restore_parent_and_close` を使わない。** あちらは親を無効化していた
-/// モーダル用で、`modal_parent` の台帳に押さえ手が居なければ親を有効へ戻す。この窓は親を
-/// 無効化しておらず、しかも**別のモーダル（システムの `MessageBox` など台帳に載らないもの）が
-/// 主窓を無効化している最中に**閉じられうる——そこで有効へ戻すと、答えを待っている画面の
-/// 裏で主窓が動き出す。
+/// **Does not use `DialogHelper::restore_parent_and_close`.** That one is for a modal that had
+/// disabled its parent, and it re-enables the parent when no holder remains in the ledger of
+/// `modal_parent`. This window has not disabled the parent, and it **can be closed while another
+/// modal (something not in the ledger, such as the system `MessageBox`) is disabling the main
+/// window** — re-enabling it then would make the main window start working behind the screen that
+/// is waiting for an answer.
 fn close_window(window: HWND) {
-    // SAFETY: 自前の窓。`WM_DESTROY` は `dialog_wnd_proc` が借用の外で後始末する。
+    // SAFETY: A window of our own. `dialog_wnd_proc` cleans up `WM_DESTROY` outside the borrow.
     unsafe {
         let _ = DestroyWindow(window);
     }
 }
 
-/// 操作の表示名（進捗ダイアログのコンボと同じ語）。
+/// The display name of the operation (the same word as in the combo box of the progress dialog).
 pub fn action_label(action: FinishAction) -> String {
     match action {
         FinishAction::None => crate::fl!("finish-action-none"),
@@ -166,7 +178,7 @@ pub fn action_label(action: FinishAction) -> String {
     }
 }
 
-/// 本文。止まっている間は理由を添える。
+/// The body. While stopped, the reason is added.
 fn message_text(action: FinishAction, remaining: u32, paused: bool) -> String {
     let action = action_label(action);
     if paused {
@@ -188,16 +200,18 @@ struct DialogState {
     action: FinishAction,
     remaining: u32,
     paused: bool,
-    /// 失敗を知らせる投函先（主ウィンドウ）。
+    /// Where to post a failure notice (the main window).
     owner: HWND,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
-    /// 窓が自分で閉じた（取り消し・実行・中断）か。立っていないまま `on_destroy` へ来たら、
-    /// 所有窓ごと壊された＝取り消しとして扱う（モジュールコメント）。
+    /// Whether the window closed itself (cancel / run / abort). If `on_destroy` is reached with
+    /// this not set, the window was destroyed together with its owner and is treated as a cancel
+    /// (the module comment).
     closed_on_purpose: bool,
-    /// 数え始めた時点の台帳の世代（[`finish_action::generation`]）。見直しの時点で変わって
-    /// いれば、その 1 秒の間にジョブが走った（始まって終わった短いジョブを含む）。
+    /// The generation of the ledger when counting started ([`finish_action::generation`]). If it
+    /// has changed by the time of the review, a job ran during that second (including a short job
+    /// that started and finished).
     generation: u64,
 }
 
@@ -218,7 +232,8 @@ impl DialogState {
             .rect_raw(layout[1].1, layout[1].2, layout[1].3, layout[1].4)
             .id(ID_BTN_EXECUTE_NOW)
             .build()?;
-        // 既定ボタンは取り消し側。`Enter` で誤って電源を落とさないため。
+        // The default button is the cancel side, so that `Enter` does not turn the power off by
+        // mistake.
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
@@ -238,7 +253,7 @@ impl DialogState {
     }
 
     fn update_message(&self, window: HWND) {
-        // SAFETY: 自前の子コントロール。
+        // SAFETY: A child control of our own.
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_MESSAGE) {
                 let _ = SetWindowTextW(
@@ -249,23 +264,25 @@ impl DialogState {
         }
     }
 
-    /// 自分の意思で閉じる。`on_destroy` が取り消しと取り違えないよう、先に印を立てる。
+    /// Closes by its own will. Sets the mark first so that `on_destroy` does not mistake it for a
+    /// cancel.
     fn close(&mut self, window: HWND) {
         self.closed_on_purpose = true;
         close_window(window);
     }
 
-    /// 予約を外して閉じる（取り消し）。
+    /// Removes the reservation and closes (a cancel).
     fn cancel(&mut self, window: HWND) {
         finish_action::set_reservation(FinishAction::None);
         log::info!("finish action: cancelled from countdown");
         self.close(window);
     }
 
-    /// 予約を外し、窓を閉じてから実行する。
+    /// Removes the reservation, closes the window, and then runs.
     ///
-    /// **閉じてから実行する**——シャットダウンは要求を受け付けて戻るが、スリープは復帰する
-    /// まで戻らない。先に実行すると、復帰した画面にカウントダウンが残る。
+    /// **Close first, then run** — a shutdown accepts the request and returns, but a sleep does not
+    /// return until the machine resumes. If it ran first, the countdown would remain on the screen
+    /// after resuming.
     fn execute(&mut self, window: HWND) {
         let action = self.action;
         let owner = self.owner;
@@ -286,8 +303,9 @@ impl DialogState {
         }
     }
 
-    /// 残り `remaining` 秒からの判定（[`finish_action::tick_decision`]）。材料をここ 1 か所で
-    /// 揃える——1 秒ごとの見直しと［今すぐ実行］が同じ条件で判定するため。
+    /// The decision starting from `remaining` seconds left ([`finish_action::tick_decision`]). The
+    /// material is gathered in this one place — so that the review every second and [Run now]
+    /// decide by the same conditions.
     fn decide(&self, remaining: u32) -> Tick {
         finish_action::tick_decision(
             remaining,
@@ -297,12 +315,15 @@ impl DialogState {
         )
     }
 
-    /// ［今すぐ実行］。**見直しと同じ条件を通してから実行する**（PR#2665 レビュー P1）。
+    /// [Run now]. **Runs only after passing the same conditions as the review** (PR#2665 review
+    /// P1).
     ///
-    /// ジョブの再開による中断は 1 秒ごとの見直しまで遅れるので、無条件に実行すると、別の窓で
-    /// 始めたコピーの書き込み中や、予約を取り消した直後でも電源を落とせてしまう。条件が崩れて
-    /// いれば実行しない——ジョブが走った・予約が変わったなら閉じて待ちへ戻り（見直しの中断と
-    /// 同じ）、判断待ちのモーダルがあるなら何もしない。
+    /// The abort caused by jobs resuming is delayed until the review every second, so running
+    /// unconditionally could turn the power off even in the middle of writing a copy started in
+    /// another window, or right after the reservation was canceled. If the conditions have
+    /// collapsed, it does not run — if a job ran or the reservation changed, it closes and goes
+    /// back to waiting (the same as the abort of the review), and if a modal waiting for a decision
+    /// is open, it does nothing.
     fn execute_now(&mut self, window: HWND) {
         match self.decide(1) {
             Tick::Execute => self.execute(window),
@@ -352,7 +373,7 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
         ACTIVE.with(|a| a.set(window.0 as isize));
-        // SAFETY: 自分自身へタイマーを張る。`WM_DESTROY` で必ず落とす。
+        // SAFETY: Sets a timer on itself. It is always killed in `WM_DESTROY`.
         unsafe {
             let _ = SetTimer(Some(window), TICK_TIMER_ID, TICK_INTERVAL_MS, None);
         }
@@ -367,15 +388,16 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_BTN_EXECUTE_NOW => self.execute_now(window),
-            // `Esc`（`IDCANCEL`）も取り消し。`Enter`（`IDOK`）は既定ボタン＝取り消しへ落とす。
+            // `Esc` (`IDCANCEL`) is also a cancel. `Enter` (`IDOK`) falls to the default button,
+            // i.e. a cancel.
             ID_BTN_CANCEL | id::ID_OK => self.cancel(window),
             _ => {}
         }
         LRESULT(0)
     }
 
-    /// 閉じるボタン（×）も取り消し。黙って閉じて予約だけ残すと、次に全窓が落ち着いた
-    /// ときに思いがけず実行される。
+    /// The close button (×) is also a cancel. If it closed silently and left only the reservation,
+    /// it would run unexpectedly the next time all windows settle.
     fn on_close(&mut self, window: HWND) -> LRESULT {
         self.cancel(window);
         LRESULT(0)
@@ -387,14 +409,15 @@ impl DialogHandler for DialogState {
             DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
             self.h_font = new_font;
             if let Some(old) = self.owned_font.replace(new_font) {
-                // SAFETY: 自分で作って自分だけが持っていたフォント。
+                // SAFETY: A font we created and only we held.
                 unsafe {
                     let _ = DeleteObject(old.into());
                 }
             }
         }
-        // SAFETY: 窓を OS の推奨矩形へ移し、子を新しい尺で置き直す。帯の塗り直しのため
-        // 最後に窓ぜんぶを無効化する（`job_list_dialog::on_dpi_changed` の doc）。
+        // SAFETY: Moves the window to the rectangle the OS suggests and re-places the children at
+        // the new scale. To repaint the band, the whole window is invalidated at the end (the doc
+        // of `job_list_dialog::on_dpi_changed`).
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -416,12 +439,12 @@ impl DialogHandler for DialogState {
     }
 
     fn on_destroy(&mut self, window: HWND) -> LRESULT {
-        // SAFETY: `on_create` で張ったタイマーを落とす。
+        // SAFETY: Kills the timer set in `on_create`.
         unsafe {
             let _ = KillTimer(Some(window), TICK_TIMER_ID);
         }
         if let Some(font) = self.owned_font.take() {
-            // SAFETY: `on_dpi_changed` が作った自前のフォント。
+            // SAFETY: A font of our own that `on_dpi_changed` created.
             unsafe {
                 let _ = DeleteObject(font.into());
             }
@@ -430,8 +453,9 @@ impl DialogHandler for DialogState {
         if !self.closed_on_purpose {
             log::info!("finish action: countdown destroyed with its owner; reservation cancelled");
             finish_action::set_reservation(FinishAction::None);
-            // 利用者から見ると「窓を閉じた」と「電源操作をやめた」は別の操作なので、残っている
-            // 窓で知らせる（所有窓はこの直後に壊れる）。
+            // From the user's point of view "closing the window" and "dropping the power operation"
+            // are different actions, so this is reported in a window that remains (the owner
+            // window is destroyed right after this).
             finish_action::notify_other_window(
                 self.owner,
                 crate::fl!(
@@ -455,12 +479,14 @@ impl DialogHandler for DialogState {
                 self.on_tick(window);
                 Some(LRESULT(0))
             }
-            // 開いている間にジョブが走って終わった（[`open`]）。全窓が落ち着いた時点から
-            // 数え直す——「全ジョブ完了から 60 秒」を守る。
+            // A job ran and finished while the window was open ([`open`]). Count again from the
+            // moment all windows settled — to keep "60 seconds after all jobs finish".
             WM_FINISH_RESTART => {
-                // 操作も最新へ差し替える（PR#2665 レビュー P2）。開いている間に予約を変えて
-                // からジョブが終わると、ここへ来る。古い操作のままだと次の見直しで予約と
-                // 食い違って閉じ、全窓は既に落ち着いているので見直しは二度と投函されない。
+                // The operation is also replaced with the latest one (PR#2665 review P2). This is
+                // reached when the reservation is changed while the window is open and then the
+                // jobs finish. If the old operation were kept, it would close at the next review
+                // because it disagrees with the reservation, and since all windows have already
+                // settled, the review would never be posted again.
                 if let Some(action) = FinishAction::from_index(wparam.0) {
                     self.action = action;
                 }
@@ -479,14 +505,15 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// カウントダウンを開く（**モードレス**、最前面）。
+/// Opens the countdown (**modeless**, topmost).
 ///
-/// 既に開いていれば、新しく作らずに**最新の操作で数え直させて**前面へ出す。開いている窓へ見直しが
-/// 届くのは、開いている間にジョブが走って終わったときだけ（台帳が落ち着いた遷移でしか
-/// 投函しない）で、そのときは落ち着いた時点から 60 秒を数え直すのが仕様。
+/// If it is already open, no new window is created; the open one is made to **count again with the
+/// latest operation** and is brought to the front. A review reaches an open window only when a job
+/// ran and finished while it was open (the ledger posts only on the transition to settled), and
+/// then it is by specification to count 60 seconds again from the moment it settled.
 pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
     if let Some(existing) = active() {
-        // SAFETY: 生存を確かめた自前の窓。
+        // SAFETY: A window of our own whose liveness was checked.
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                 existing,
@@ -499,7 +526,7 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
         return;
     }
 
-    // SAFETY: `owner` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `owner` is a valid window. 0 means the query failed (fall to the default 96).
     let dpi = unsafe { GetDpiForWindow(owner) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -514,7 +541,8 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
         closed_on_purpose: false,
         generation: finish_action::generation(),
     }));
-    // 作成失敗時に所有権の行方を見分ける見張り（`job_list_dialog::open` と同じ）。
+    // A watcher that tells where ownership went when creation fails (the same as
+    // `job_list_dialog::open`).
     let ownership = Rc::downgrade(&state);
     let state_ptr = Rc::into_raw(state);
 
@@ -525,17 +553,19 @@ pub fn open(owner: HWND, action: FinishAction, h_font: HFONT) {
         width: s(DIALOG_CLIENT_WIDTH, dpi),
         height: s(DIALOG_CLIENT_HEIGHT, dpi),
         style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
-        // 他のアプリの窓の下に隠れないよう最前面へ置く（無人のつもりで離れた利用者が戻って
-        // きたとき、取り消せる窓が隠れていない）。**主窓を最小化すると、所有される窓として
-        // 一緒に隠れる**（`WS_EX_TOPMOST` は Z 順を変えるだけ）。その間もカウントダウンは進む。
+        // Placed topmost so that it is not hidden under the windows of other applications (so that
+        // when a user who walked away leaving the machine unattended comes back, the window that
+        // can cancel is not hidden). **Minimizing the main window hides it too, as an owned
+        // window** (`WS_EX_TOPMOST` only changes the Z order). The countdown goes on meanwhile.
         ex_style: WINDOW_EX_STYLE::default() | WS_EX_TOPMOST,
         wnd_proc: dialog_wnd_proc::<DialogState>,
         state_ptr: state_ptr as *mut _,
         dpi,
     }) {
-        log::error!("完了時アクションのカウントダウンを作成できませんでした: {e}");
+        log::error!("Failed to create the finish action countdown: {e}");
         if ownership.strong_count() > 0 {
-            // SAFETY: 強参照が残っている＝誰にも回収されていない。1 度だけ戻す。
+            // SAFETY: A strong reference remains, i.e. nobody has reclaimed it. Returns it only
+            // once.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -568,20 +598,21 @@ mod tests {
             "{text}"
         );
         let paused = message_text(FinishAction::Shutdown, 42, true);
-        assert_ne!(text, paused, "止まっている間は理由を添える");
+        assert_ne!(text, paused, "the reason is added while stopped");
     }
 
-    /// シャットダウンを予約してカウントダウンを開く。所有窓は持たせない（親無しでも
-    /// `register_and_create_window` は窓を作る。進捗ダイアログのテストと同じ）。
+    /// Reserves a shutdown and opens the countdown. It is given no owner window
+    /// (`register_and_create_window` creates a window even without a parent; the same as the
+    /// progress dialog test).
     fn open_with_shutdown() -> HWND {
         finish_action::reset_for_test();
         finish_action::set_reservation(FinishAction::Shutdown);
         open(HWND::default(), FinishAction::Shutdown, HFONT::default());
-        active().expect("カウントダウンが開いていない")
+        active().expect("the countdown is not open")
     }
 
     fn send(window: HWND, message: u32, wparam: usize) {
-        // SAFETY: 生存中の自前の窓へ同期で送る。
+        // SAFETY: Sends synchronously to a live window of our own.
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                 window,
@@ -592,45 +623,54 @@ mod tests {
         }
     }
 
-    /// **取り消しの入口（［キャンセル］= `Esc`・`Enter`・×）はどれも予約を外して閉じること。**
+    /// **Every entry point of a cancel ([Cancel] = `Esc`, `Enter`, ×) removes the reservation and
+    /// closes.**
     ///
-    /// どれかが閉じるだけで予約を残すと、次に全窓が落ち着いたときに思いがけず電源が落ちる。
-    /// `Enter` が実行側へ寄ると、目の前の利用者が誤って電源を落とす。
+    /// If any of them only closed and left the reservation, the power would go off unexpectedly the
+    /// next time all windows settle. If `Enter` leaned toward the run side, the user in front of
+    /// the machine would turn the power off by mistake.
     #[test]
     fn every_way_to_dismiss_the_countdown_cancels_the_reservation() {
         use windows::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_COMMAND};
 
         for (how, message, wparam) in [
-            ("［キャンセル］/ Esc", WM_COMMAND, ID_BTN_CANCEL as usize),
+            ("[Cancel] / Esc", WM_COMMAND, ID_BTN_CANCEL as usize),
             ("Enter", WM_COMMAND, id::ID_OK as usize),
             ("×", WM_CLOSE, 0),
         ] {
             let window = open_with_shutdown();
             send(window, message, wparam);
-            assert!(active().is_none(), "{how}: 窓が閉じていない");
+            assert!(active().is_none(), "{how}: the window is not closed");
             assert_eq!(
                 finish_action::reservation(),
                 FinishAction::None,
-                "{how}: 予約が残っている"
+                "{how}: the reservation remains"
             );
         }
         finish_action::reset_for_test();
     }
 
-    /// **所有窓ごと壊されたら、取り消しとして予約を外すこと。**
+    /// **If it is destroyed together with its owner window, the reservation is removed as a
+    /// cancel.**
     ///
-    /// 主窓を閉じるとこの窓も壊れるが、そのとき通るのは `on_destroy` だけ。予約が残ると、
-    /// どのコンボにも出ないまま後日のコピーの完了でカウントダウンが出る。
+    /// Closing the main window destroys this window too, and then only `on_destroy` is passed
+    /// through. If the reservation remained, the countdown would appear later when some other copy
+    /// finishes, without showing in any combo box.
     #[test]
     fn destroying_the_countdown_from_outside_cancels_the_reservation() {
         let window = open_with_shutdown();
-        // 親無しで開くので、可視なら CI 中に画面左上へ出る（#2682。最前面を落とすことは
-        // `dialog_helper` 側のテストが縛る）。
-        // SAFETY: 生存中の自前の窓を問い合わせるだけ。
+        // It is opened without a parent, so if visible it would appear at the top left of the
+        // screen during CI (#2682. That the topmost flag is dropped is pinned by the test on the
+        // `dialog_helper` side).
+        // SAFETY: Only queries a live window of our own.
         let visible =
             unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window) }.as_bool();
-        assert!(!visible, "テストで開いたカウントダウンが画面に出ている");
-        // SAFETY: 自前の窓を外から壊す（所有窓の破棄と同じく `on_destroy` だけが走る）。
+        assert!(
+            !visible,
+            "the countdown opened by the test is showing on the screen"
+        );
+        // SAFETY: Destroys our own window from outside (as with the destruction of an owner window,
+        // only `on_destroy` runs).
         unsafe {
             let _ = DestroyWindow(window);
         }
@@ -639,10 +679,10 @@ mod tests {
         finish_action::reset_for_test();
     }
 
-    /// **ジョブが再び走り出したら、窓は閉じても予約は残すこと。**
+    /// **When jobs start running again, the window closes but the reservation remains.**
     ///
-    /// 予約まで外すと、カウントダウン中に次のコピーを始めた利用者の予約が黙って消え、
-    /// 夜間に電源が落ちない。
+    /// If the reservation were removed too, the reservation of a user who started the next copy
+    /// during the countdown would silently disappear, and the power would not go off at night.
     #[test]
     fn a_tick_while_jobs_are_running_closes_the_window_but_keeps_the_reservation() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -654,19 +694,22 @@ mod tests {
         finish_action::sync_window(&state);
 
         send(window, WM_TIMER, TICK_TIMER_ID);
-        assert!(active().is_none(), "ジョブが走っているのに窓が残っている");
+        assert!(
+            active().is_none(),
+            "the window remains although jobs are running"
+        );
         assert_eq!(
             finish_action::reservation(),
             FinishAction::Shutdown,
-            "中断で予約が外れた"
+            "the abort removed the reservation"
         );
         finish_action::reset_for_test();
     }
 
-    /// **1 秒の見直しの間に始まって終わった短いジョブも「走った」と数えること。**
+    /// **A short job that started and finished between two reviews is also counted as "ran".**
     ///
-    /// 見直しの時点では落ち着いて見えるので、状態だけを見ると残り 1 秒のまま実行へ進み、
-    /// 「全ジョブ完了から 60 秒」が崩れる。
+    /// At the time of the review it looks settled, so looking only at the state would proceed to
+    /// run with 1 second left, and "60 seconds after all jobs finish" would be broken.
     #[test]
     fn a_job_that_started_and_finished_between_ticks_aborts_the_countdown() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -680,16 +723,16 @@ mod tests {
         finish_action::sync_window(&state);
         assert!(
             finish_action::all_idle(),
-            "前提: 見直しの時点では落ち着いて見える"
+            "premise: it looks settled at the time of the review"
         );
 
         send(window, WM_TIMER, TICK_TIMER_ID);
-        assert!(active().is_none(), "間に走ったジョブを見逃した");
+        assert!(active().is_none(), "missed the job that ran in between");
         assert_eq!(finish_action::reservation(), FinishAction::Shutdown);
         finish_action::reset_for_test();
     }
 
-    /// **開いている窓へもう一度開く要求が来たら、60 秒から数え直すこと。**
+    /// **When a request to open arrives at an open window, it counts again from 60 seconds.**
     #[test]
     fn reopening_restarts_the_countdown() {
         crate::tests::i18n::init_i18n();
@@ -697,8 +740,8 @@ mod tests {
         send(window, WM_TIMER, TICK_TIMER_ID);
         send(window, WM_TIMER, TICK_TIMER_ID);
         let text_of = |w: HWND| {
-            // SAFETY: 生存中の自前の窓の子。
-            let ctrl = unsafe { GetDlgItem(Some(w), ID_MESSAGE) }.expect("本文が無い");
+            // SAFETY: A child of a live window of our own.
+            let ctrl = unsafe { GetDlgItem(Some(w), ID_MESSAGE) }.expect("no body");
             let mut buf = [0u16; 512];
             let n =
                 unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(ctrl, &mut buf) };
@@ -707,7 +750,7 @@ mod tests {
         assert!(text_of(window).contains("58"), "{}", text_of(window));
 
         open(HWND::default(), FinishAction::Shutdown, HFONT::default());
-        assert_eq!(active(), Some(window), "2 枚目を作った");
+        assert_eq!(active(), Some(window), "created a second window");
         assert!(text_of(window).contains("60"), "{}", text_of(window));
         send(
             window,
@@ -717,10 +760,11 @@ mod tests {
         finish_action::reset_for_test();
     }
 
-    /// **［今すぐ実行］も見直しと同じ条件を通すこと**（PR#2665 レビュー P1）。
+    /// **[Run now] also passes the same conditions as the review** (PR#2665 review P1).
     ///
-    /// ジョブが再び走っているのに押されたら、実行せずに閉じて待ちへ戻る（予約は残す）。
-    /// 実行へ進むと予約は「何もしない」へ戻るので、予約が残っていることで実行していないと分かる。
+    /// If it is pressed while jobs are running again, it does not run; it closes and goes back to
+    /// waiting (the reservation is kept). Running would return the reservation to "do nothing", so
+    /// the reservation still being there shows that it did not run.
     #[test]
     fn run_now_is_refused_while_jobs_are_running() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -736,31 +780,36 @@ mod tests {
             windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
             ID_BTN_EXECUTE_NOW as usize,
         );
-        assert!(active().is_none(), "ジョブが走っているのに窓が残っている");
+        assert!(
+            active().is_none(),
+            "the window remains although jobs are running"
+        );
         assert_eq!(
             finish_action::reservation(),
             FinishAction::Shutdown,
-            "ジョブが走っているのに実行へ進んだ"
+            "it proceeded to run although jobs are running"
         );
         finish_action::reset_for_test();
     }
 
-    /// **予約を変えたあとに使い回された窓は、新しい操作で数え直すこと**（PR#2665 レビュー P2）。
+    /// **A window reused after the reservation was changed counts again with the new operation**
+    /// (PR#2665 review P2).
     ///
-    /// 古い操作のままだと次の見直しで予約と食い違って閉じ、全窓は既に落ち着いているので
-    /// 見直しは二度と来ない——予約が残ったまま発火しない。
+    /// If the old operation were kept, it would close at the next review because it disagrees with
+    /// the reservation, and since all windows have already settled, the review would never come
+    /// again — the reservation would remain and never fire.
     #[test]
     fn reopening_with_a_changed_reservation_switches_the_action() {
         let window = open_with_shutdown();
         finish_action::set_reservation(FinishAction::Sleep);
         open(HWND::default(), FinishAction::Sleep, HFONT::default());
-        assert_eq!(active(), Some(window), "2 枚目を作った");
+        assert_eq!(active(), Some(window), "created a second window");
 
         send(window, WM_TIMER, TICK_TIMER_ID);
         assert_eq!(
             active(),
             Some(window),
-            "操作が古いまま予約と食い違って閉じた"
+            "closed because the old operation disagreed with the reservation"
         );
         assert_eq!(finish_action::reservation(), FinishAction::Sleep);
         send(
@@ -771,8 +820,9 @@ mod tests {
         finish_action::reset_for_test();
     }
 
-    /// **落ち着いたままなら 1 秒ぶん進めるだけで、窓も予約もそのまま。**（上の対照。
-    /// `on_tick` が材料を取り違えて常に閉じる退行を拾う）
+    /// **While still settled, it only advances by one second, and the window and the reservation
+    /// stay as they are.** (The control for the tests above. It catches a regression where
+    /// `on_tick` mixes up the material and always closes.)
     #[test]
     fn a_tick_while_idle_counts_down_without_closing() {
         let window = open_with_shutdown();

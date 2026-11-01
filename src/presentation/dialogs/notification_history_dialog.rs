@@ -1,15 +1,17 @@
-//! 通知履歴の一覧（#1411、メニューバー「ツール > 通知履歴」／コマンドパレット）。
+//! The notification history list (#1411; menu bar "Tools > Notification History" / command
+//! palette).
 //!
-//! トーストは既定 3 秒で消えるので、見逃した通知を後から確かめる手段がなかった。ここは
-//! [`NotificationHistory`] に溜まった直近の通知を「時刻 / 種別 / 内容」で新しい順に出す
-//! 読むだけの画面で、履歴そのものには手を触れない。
+//! A toast disappears after 3 seconds by default, so there was no way to check a notification you
+//! missed. This is a read-only screen that shows the most recent notifications collected in
+//! [`NotificationHistory`], newest first, as "Time / Kind / Message", and never touches the history
+//! itself.
 //!
-//! 行の組み立ては [`history_rows`] という純粋関数へ落としてある（`transfer_report_dialog` /
-//! `sync_preview_dialog` / `file_verify_dialog` と同じ形）。Win32 のコントロールを作らずに
-//! 並びと書式をユニットテストで押さえられる。
+//! The rows are built by the pure function [`history_rows`] (the same shape as
+//! `transfer_report_dialog` / `sync_preview_dialog` / `file_verify_dialog`), so unit tests can pin
+//! the order and the format without creating any Win32 control.
 //!
-//! **何が履歴に載らないか**は [`notification_history`](crate::presentation::components::notification_history)
-//! のモジュールコメントを参照。
+//! For **what does not go into the history**, see the module comment of
+//! [`notification_history`](crate::presentation::components::notification_history).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,22 +41,24 @@ use crate::presentation::dialogs::dialog_helper::{
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that elides the middle of a long text and keeps its end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
-/// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける
-/// （`about_dialog` と同じ扱い）。
+/// The Close button. `IsDialogMessageW` delivers `Esc` as `IDCANCEL`, so it is received under this
+/// id (the same handling as `about_dialog`).
 ///
-/// `BS_DEFPUSHBUTTON` を付けても **Enter がこの id で届くとは限らない**。カスタムクラスの窓は
-/// `DM_GETDEFID` に答えないので、`IsDialogMessageW` は既定ボタンを引けず `IDOK` へ倒す
-/// （ボタン自身にフォーカスがあるときだけ `IDCANCEL` が届く）。読むだけの画面で Enter が
-/// 何も起こさないのは不親切なので、`on_command` は [`id::ID_OK`] も閉じる側で受ける。
+/// Even with `BS_DEFPUSHBUTTON` **Enter does not necessarily arrive under this id**. A window of a
+/// custom class does not answer `DM_GETDEFID`, so `IsDialogMessageW` cannot look up the default
+/// button and falls to `IDOK` (`IDCANCEL` arrives only when the button itself has the focus). On
+/// a read-only screen it is unfriendly for Enter to do nothing, so `on_command` also takes
+/// [`id::ID_OK`] on the closing side.
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
-// レイアウト（96 DPI 基準）。幅は `transfer_report_dialog` / `file_verify_dialog` に揃える
-// ——**広げて解決しない**（#643 が 880 まで広げて 150% の実機で画面外へはみ出した）。
+// Layout (based on 96 DPI). The width matches `transfer_report_dialog` / `file_verify_dialog`
+// — **do not solve it by widening** (#643 widened it to 880 and it ran off the screen on a real
+// machine at 150%).
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -64,20 +68,22 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// ボタンの幅。**位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ値でなければ
-/// ならない**ので、そちらの [`BUTTON_WIDTH`] をそのまま使う（独自の値を置いた
-/// `transfer_report_dialog` は 144 DPI の実機でボタンが 3px はみ出していた）。
+/// The button width. It **must be the same value as in
+/// [`DialogHelper::calc_right_aligned_buttons`], which decides the position**, so it uses that
+/// [`BUTTON_WIDTH`] as it is (`transfer_report_dialog`, which put its own value, had a button
+/// sticking out by 3px on a real machine at 144 DPI).
 ///
 /// [`BUTTON_WIDTH`]: crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH
 const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// 「時刻 / 種別 / 内容」の初期幅。
+/// The initial widths of "Time / Kind / Message".
 ///
-/// 時刻は `2026/08/30 09:05:07` 固定長、種別は 1 語なので、余りはすべて内容へ回す
-/// ——トーストの本文は 320px 幅に折り返して読み切れる長さ（最大 8 行）の短文だが、それでも列の中では
-/// いちばん長い。合計を [`CONTENT_W`] より少し小さくしてあるのは縦スクロールバーのぶん。
+/// The time is a fixed-length `2026/08/30 09:05:07` and the kind is one word, so all the remainder
+/// goes to the message — a toast body is a short text that wraps at 320px width and stays readable
+/// (at most 8 lines), but it is still the longest thing among the columns. The total is a little
+/// smaller than [`CONTENT_W`] to leave room for the vertical scroll bar.
 const COL_WIDTHS: [i32; 3] = [150, 90, 490];
 
 struct DialogState {
@@ -89,7 +95,7 @@ struct DialogState {
 impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Repeated calls are harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -97,7 +103,7 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // チェックボックスは付けない——ここから起こせる操作は無く、読むだけの一覧なので。
+        // No check boxes — there is no operation to start from here; it is a read-only list.
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -106,7 +112,7 @@ impl DialogState {
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization message to the ListView just created.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(
@@ -170,7 +176,7 @@ impl DialogState {
     }
 
     fn fill_list(&self, window: HWND) {
-        // SAFETY: `window` の子として作った ListView へ行を挿す。
+        // SAFETY: Inserts rows into the ListView created as a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return;
@@ -212,15 +218,15 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
         self.fill_list(window);
-        // 0 件は「まだ何も出ていない」と「壊れて出せていない」の区別が付かないので、
-        // 件数ではなく専用の文言を出す。
+        // Zero items cannot tell "nothing has been shown yet" from "broken and unable to show",
+        // so a dedicated text is shown instead of the count.
         let summary = if self.rows.is_empty() {
             crate::fl!("notification-history-empty")
         } else {
             crate::fl!("notification-history-summary", count = self.rows.len())
         };
         let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
+        // SAFETY: `wide` is null-terminated. It is passed only for the duration of the call.
         unsafe {
             if let Ok(label) = GetDlgItem(Some(window), ID_SUMMARY) {
                 let _ = SetWindowTextW(label, windows::core::PCWSTR(wide.as_mut_ptr()));
@@ -230,8 +236,8 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
-        // `Esc` は `IDCANCEL`、`Enter` は `IDOK`（[`ID_BTN_CLOSE`] の doc を参照）。
-        // 読むだけの画面なのでどちらも閉じるだけ。
+        // `Esc` is `IDCANCEL` and `Enter` is `IDOK` (see the doc of [`ID_BTN_CLOSE`]).
+        // This is a read-only screen, so both just close it.
         if ctrl_id == ID_BTN_CLOSE || ctrl_id == id::ID_OK {
             DialogHelper::restore_parent_and_close(window);
         }
@@ -243,13 +249,15 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 履歴から表示行を組む。種別の文言は**呼ぶたびに**現在のロケールで解決する（#1652）。
+/// Builds the display rows from the history. The kind texts are resolved in the current locale
+/// **on every call** (#1652).
 ///
-/// [`show`] と分けてあるのは、**履歴の借用をモーダルループへ持ち込まないため**。`show` が
-/// `&NotificationHistory` を受け取る形だと、その借用は `run_modal_loop` の中まで生き続ける
-/// 一方、ループ中に届く `AppMessage` が `GWLP_USERDATA` から `&mut WindowState` を作り直して
-/// `ToastManager::show()` → `history.push()` を走らせうる（＝同じ `VecDeque` へ `&` と `&mut`
-/// が同時に立つ）。呼び出し側でここを通して所有値にしてから開けば、その重なりが構造的に消える。
+/// It is separate from [`show`] so that **the borrow of the history is not carried into the modal
+/// loop**. If `show` took `&NotificationHistory`, that borrow would stay alive inside
+/// `run_modal_loop`, while an `AppMessage` arriving during the loop can rebuild `&mut WindowState`
+/// from `GWLP_USERDATA` and run `ToastManager::show()` → `history.push()` (i.e. a `&` and a `&mut`
+/// would stand on the same `VecDeque` at once). If the caller turns it into an owned value through
+/// this function before opening the dialog, that overlap disappears structurally.
 pub fn rows_for(history: &NotificationHistory) -> Vec<HistoryRow> {
     history_rows(
         history,
@@ -262,12 +270,13 @@ pub fn rows_for(history: &NotificationHistory) -> Vec<HistoryRow> {
     )
 }
 
-/// 通知履歴の一覧を開く（モーダル）。
+/// Opens the notification history list (modal).
 ///
-/// 行は開いた時点の写し（[`rows_for`]）で、モーダルの間に新しいトーストが出ても伸びない
-/// ——目の前の一覧が勝手に動くほうが読みづらい。次に開けば最新の状態になる。
+/// The rows are a snapshot taken when the dialog opens ([`rows_for`]) and do not grow when a new
+/// toast appears during the modal — a list that moves by itself in front of you is harder to read.
+/// The next time it is opened it shows the latest state.
 pub fn show(parent: HWND, rows: Vec<HistoryRow>, h_font: HFONT) {
-    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `parent` is a valid window. 0 means the query failed (fall to the default 96).
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -289,8 +298,8 @@ pub fn show(parent: HWND, rows: Vec<HistoryRow>, h_font: HFONT) {
     let handle = match handle {
         Ok(handle) => handle,
         Err(e) => {
-            log::error!("通知履歴の一覧を作成できませんでした: {e}");
-            // SAFETY: `register_and_create_window` が失敗した場合、所有権は移っていない。
+            log::error!("Failed to create the notification history list: {e}");
+            // SAFETY: If `register_and_create_window` failed, ownership was not transferred.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -299,7 +308,8 @@ pub fn show(parent: HWND, rows: Vec<HistoryRow>, h_font: HFONT) {
     };
 
     DialogHelper::run_modal_loop(parent, handle);
-    // SAFETY: モーダルループを抜けた時点でウィンドウは破棄済み。ここで所有権を回収する。
+    // SAFETY: The window is already destroyed once the modal loop exits. Ownership is reclaimed
+    // here.
     unsafe {
         let _ = Rc::from_raw(state_ptr);
     }
@@ -309,12 +319,13 @@ pub fn show(parent: HWND, rows: Vec<HistoryRow>, h_font: HFONT) {
 mod tests {
     use super::*;
 
-    /// **ボタンがクライアント領域からはみ出さないこと。**
+    /// **The button does not stick out of the client area.**
     ///
-    /// 位置は [`DialogHelper::calc_right_aligned_buttons`] が決め、描画の幅は [`BUTTON_W`] が
-    /// 決める——幅を 2 か所に持つと値がずれた瞬間に静かに壊れる（`transfer_report_dialog` が
-    /// 独自の 110 を置いていて 144 DPI の実機で 3px はみ出した実績がある）。文字は切れない
-    /// ので、**文言の長さを測るテストでは捕まらない**。
+    /// The position is decided by [`DialogHelper::calc_right_aligned_buttons`] and the drawn width
+    /// by [`BUTTON_W`] — keeping the width in two places breaks silently the moment the values
+    /// drift (`transfer_report_dialog` had put its own 110 and stuck out by 3px on a real machine
+    /// at 144 DPI). The text is not cut off, so **a test that measures the length of the text does
+    /// not catch it**.
     #[test]
     fn the_close_button_fits_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -324,51 +335,54 @@ mod tests {
             assert_eq!(xs.len(), 1);
             assert!(
                 xs[0] >= 0,
-                "{dpi} DPI: ボタンがクライアント左端より外に出ている（x={}）",
+                "{dpi} DPI: the button is outside the left edge of the client (x={})",
                 xs[0]
             );
             assert!(
                 xs[0] + width <= client,
-                "{dpi} DPI: ボタンがクライアント右端 {client} を {} はみ出している",
+                "{dpi} DPI: the button sticks out {} past the client right edge {client}",
                 xs[0] + width - client
             );
         }
     }
 
-    /// 列の合計幅がリストの幅を超えないこと。超えると初期表示で横スクロールバーが出て、
-    /// いちばん読みたい「内容」の右端が隠れる。
+    /// The total width of the columns does not exceed the width of the list. If it does, a
+    /// horizontal scroll bar appears in the initial display and hides the right end of "Message",
+    /// the column you most want to read.
     #[test]
     fn the_columns_fit_inside_the_list() {
         let total: i32 = COL_WIDTHS.iter().sum();
         assert!(
             total <= CONTENT_W,
-            "列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
+            "the column total {total}px exceeds the list width {CONTENT_W}px"
         );
     }
 
-    /// 縦に積む要素が上から順に重ならず、ボタン帯までクライアント内に収まること。
+    /// The vertically stacked elements do not overlap from the top down, and fit in the client
+    /// area down to the button band.
     ///
-    /// **DPI ごとにスケール後の値で見る。** 96 基準の定数だけを比べると式が定数畳み込みで
-    /// 潰れて何も測らない一方、実機で効くのは `scale_to_dpi` を通した後の値で、そこには
-    /// 段ごとの切り捨てが入る（`transfer_report_dialog` の 3px はみ出しはこの丸めで出た）。
+    /// **Look at the scaled values for each DPI.** Comparing only the constants based on 96 makes
+    /// the expression collapse by constant folding and measures nothing, while what matters on a
+    /// real machine is the value after `scale_to_dpi`, which includes a truncation at every stage
+    /// (the 3px overflow of `transfer_report_dialog` came from this rounding).
     #[test]
     fn the_rows_stack_downward_inside_the_client_area() {
         for dpi in [96u32, 120, 144, 150, 192] {
             assert!(
                 s(LIST_Y, dpi) + s(LIST_H, dpi) <= s(SUMMARY_Y, dpi),
-                "{dpi} DPI: 一覧がサマリー行へ食い込んでいる"
+                "{dpi} DPI: the list cuts into the summary row"
             );
             assert!(
                 s(SUMMARY_Y, dpi) + s(ROW_H, dpi) <= s(BUTTON_AREA_TOP, dpi),
-                "{dpi} DPI: サマリー行がボタン帯へ食い込んでいる"
+                "{dpi} DPI: the summary row cuts into the button band"
             );
             assert!(
                 s(BUTTON_AREA_TOP, dpi) <= s(BUTTON_Y, dpi),
-                "{dpi} DPI: ボタンが帯の上辺より上に出ている"
+                "{dpi} DPI: the button is above the top edge of the band"
             );
             assert!(
                 s(BUTTON_Y, dpi) + s(BUTTON_H, dpi) <= s(DIALOG_CLIENT_HEIGHT, dpi),
-                "{dpi} DPI: ボタンがクライアント下端をはみ出している"
+                "{dpi} DPI: the button sticks out past the client bottom edge"
             );
         }
     }
