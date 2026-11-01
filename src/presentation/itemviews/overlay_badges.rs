@@ -1,28 +1,32 @@
-//! アイテム状態オーバーレイ（#479）の色解決と行への反映。
+//! Color resolution for the item state overlays (#479) and how they are applied to rows.
 //!
-//! [`OverlayProvider`](crate::application::overlay_provider::OverlayProvider) が集めた
-//! ディレクトリ単位の状態を保持し、[`OverlayDecorator`] が
-//! [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays) へ載せる。
-//! 描画そのものは renderer の `draw_overlays` が List / Grid 共通で行う（#887）。
+//! Holds the per-directory states collected by
+//! [`OverlayProvider`](crate::application::overlay_provider::OverlayProvider), and
+//! [`OverlayDecorator`] puts them into
+//! [`ItemRoles::overlays`](crate::application::item_model::ItemRoles::overlays).
+//! The drawing itself is done by the renderer's `draw_overlays`, shared by List / Grid (#887).
 //!
-//! # 置き場所がディレクトリ単位である理由
+//! # Why the storage is per directory
 //!
-//! 走査は「1 ディレクトリぶんを 1 回」で、装飾器が受け取るのは `&FileItem` だけ。そこで表は
-//! **走査したディレクトリ → そのディレクトリの結果**という 2 段にし、装飾器は自分が組まれた
-//! ディレクトリのぶんだけを引く。1 段の平坦なパス表にすると、タブを開くたびに古いフォルダーの
-//! 結果が残り続けて際限なく育つ（[`OverlayBadgeState::retain_dirs`] が現在どこかのタブが
-//! 表示しているディレクトリだけを残せるのも、この 2 段構造による）。
+//! A scan covers "one directory at a time", and all a decorator receives is a `&FileItem`. So the
+//! table is two-level — **scanned directory → the results for that directory** — and a decorator
+//! looks up only the directory it was built for. With a single flat table keyed by path, the
+//! results of old folders would stay behind every time a tab is opened and grow without bound
+//! ([`OverlayBadgeState::retain_dirs`] can keep just the directories that some tab is currently
+//! showing precisely because of this two-level structure).
 //!
-//! # ハイコントラスト
+//! # High contrast
 //!
-//! ハイコントラスト時は色表を空にし、バッジを一切描かない（#905 / #865 と同じ判断。
-//! コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
+//! In high contrast the color table is emptied and no badge is drawn at all (the same decision as
+//! #905 / #865: do not mix colors the system did not expect into a color scheme whose contrast is
+//! meant to be guaranteed).
 //!
-//! # 性能
+//! # Performance
 //!
-//! [`RowDecorator::decorate`] は**可視行ごと・再描画ごと**に走る。ここでやるのは
-//! 読み取りロック 1 回とハッシュ引き 2 回だけで、走査結果を持たないディレクトリ（＝ Git 管理下
-//! でない大多数のフォルダー）は 1 回目の引きで外れて即戻る。
+//! [`RowDecorator::decorate`] runs **for every visible row, on every repaint**. All it does here
+//! is one read lock and two hash lookups, and a directory with no scan results (i.e. the great
+//! majority of folders, which are not under Git) drops out at the first lookup and returns at
+//! once.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -36,14 +40,15 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::overlay_state::OverlayState;
 use crate::presentation::theme::color_tokens::ColorTokens;
 
-/// 状態ごとの既定色（`0xRRGGBB`）。ライト/ダークの 2 面を 1 行で並べ、片方だけ足す事故を防ぐ
-/// （#865 の `DEFAULT_COLORS` と同じ形）。
+/// Default color per state (`0xRRGGBB`). The light and dark faces sit side by side on one line,
+/// which prevents the accident of adding only one of them (the same form as `DEFAULT_COLORS` in
+/// #865).
 ///
-/// 値は下地（`layer_fill_default`）に対し WCAG 2.1 の**非テキストコントラスト**（1.4.11）が
-/// 求める 3:1 以上を満たす（`default_colors_are_visible_on_both_themes` が検証）。色相は
-/// 状態ごとに変えてあり、並んだときに見分けが付く。
+/// Each value meets the 3:1 or more that WCAG 2.1 requires for **non-text contrast** (1.4.11)
+/// against the ground (`layer_fill_default`) (`default_colors_are_visible_on_both_themes`
+/// verifies it). The hue differs per state, so they can be told apart when shown side by side.
 const DEFAULT_COLORS: &[(OverlayState, u32, u32)] = &[
-    // (状態, ライト, ダーク)
+    // (state, light, dark)
     (OverlayState::Modified, 0x8A4B00, 0xF0B06A),
     (OverlayState::Added, 0x136F2E, 0x6FD98A),
     (OverlayState::Removed, 0xB3261E, 0xFF8A80),
@@ -51,22 +56,24 @@ const DEFAULT_COLORS: &[(OverlayState, u32, u32)] = &[
     (OverlayState::Untracked, 0x1A5FB4, 0x8AB8F0),
 ];
 
-/// 解決済みの色表とディレクトリごとの走査結果。
+/// The resolved color table and the scan results per directory.
 #[derive(Debug, Default)]
 struct OverlayBadgeTable {
-    /// 状態 → バッジ色。**空＝バッジを描かない**（ハイコントラスト・設定で無効）。
+    /// State → badge color. **Empty = draw no badge** (high contrast, or disabled by a setting).
     colors: HashMap<OverlayState, COLORREF>,
-    /// 走査したディレクトリ（[`dir_key`] の文字列）→ その結果。
+    /// Scanned directory (the string of [`dir_key`]) → its results.
     by_dir: HashMap<String, OverlayStates>,
 }
 
-/// ディレクトリを表のキーにする文字列。`VirtualPath` は `Hash` を持たないため、文字列表現で引く。
+/// The string that makes a directory a key of the table. `VirtualPath` has no `Hash`, so lookups
+/// go by its string form.
 pub fn dir_key(dir: &crate::domain::virtual_path::VirtualPath) -> String {
     dir.to_string_lossy()
 }
 
-/// 走査結果と色表の共有ハンドル。`WindowState` が 1 つ持ち、各モデルへ差した
-/// [`OverlayDecorator`] とテーマ再適用・走査結果の受信が同じ実体を見る。
+/// Shared handle to the scan results and the color table. `WindowState` owns one, and the
+/// [`OverlayDecorator`] plugged into each model, theme re-application and the receipt of scan
+/// results all see the same instance.
 #[derive(Clone, Default)]
 pub struct OverlayBadgeState {
     table: Arc<RwLock<OverlayBadgeTable>>,
@@ -77,10 +84,11 @@ impl OverlayBadgeState {
         Self::default()
     }
 
-    /// 現在のテーマ・設定から色表を作り直す（テーマ再適用・設定変更から呼ぶ）。
+    /// Rebuilds the color table from the current theme and settings (called on theme
+    /// re-application and on a settings change).
     ///
-    /// 走査結果（[`OverlayBadgeTable::by_dir`]）は触らない。色が変わっても状態は変わらないので、
-    /// 走査し直す必要はない（次の再描画で新しい色になる）。
+    /// Leaves the scan results ([`OverlayBadgeTable::by_dir`]) alone. A color change does not
+    /// change a state, so there is no need to scan again (the next repaint uses the new colors).
     pub fn refresh_colors(&self, tokens: &ColorTokens, config: &AppConfig) {
         let colors = build_colors(tokens, config);
         if let Ok(mut guard) = self.table.write() {
@@ -88,28 +96,30 @@ impl OverlayBadgeState {
         }
     }
 
-    /// 1 ディレクトリぶんの走査結果を差し替える。空の結果でも**必ず入れる**
-    /// （「走査したがバッジは無い」と「まだ走査していない」を区別しないと、
-    /// Git 管理下でないフォルダーへ移るたびに前のフォルダーの結果が残る）。
+    /// Replaces the scan results of one directory. **Always store** them, even when empty (unless
+    /// "scanned but no badge" is told apart from "not scanned yet", the results of the previous
+    /// folder remain every time the user moves to a folder that is not under Git).
     pub fn set_states(&self, dir_key: String, states: OverlayStates) {
         if let Ok(mut guard) = self.table.write() {
             guard.by_dir.insert(dir_key, states);
         }
     }
 
-    /// `keep` に無いディレクトリの結果を捨てる。タブが表示しているディレクトリだけを残す用途。
+    /// Discards the results of directories not in `keep`. Meant for keeping only the directories
+    /// that tabs are showing.
     pub fn retain_dirs(&self, keep: &std::collections::HashSet<String>) {
         if let Ok(mut guard) = self.table.write() {
             guard.by_dir.retain(|k, _| keep.contains(k));
         }
     }
 
-    /// バッジを出す状態か（＝色表が空でない）。設定オフとハイコントラストのどちらでも偽になる。
+    /// Whether badges are shown (i.e. the color table is not empty). False both when the setting
+    /// is off and in high contrast.
     ///
-    /// **走査を起こすかどうかもこれで決める**（`OverlayController::refresh_for_pane`）。描かない
-    /// のに走査だけ走らせると、外部プロセスやネットワーク I/O が出しもしない値のために動く。
-    /// 判定を色表 1 つに寄せているので、「描くのに走査しない」「走査するのに描かない」の
-    /// 食い違いが起こらない。
+    /// **Whether to start a scan is decided by this too** (`OverlayController::refresh_for_pane`).
+    /// If a scan ran although nothing is drawn, external processes and network I/O would run for
+    /// values that are never shown. Because the decision is pulled into the one color table, the
+    /// mismatches "draws but does not scan" and "scans but does not draw" cannot happen.
     pub fn is_active(&self) -> bool {
         self.table
             .read()
@@ -117,8 +127,8 @@ impl OverlayBadgeState {
             .unwrap_or(false)
     }
 
-    /// モデル構築（`build_list_model`）時に差す装飾器を返す。`dir_key` はそのモデルが表示する
-    /// ディレクトリ。
+    /// Returns the decorator to plug in when a model is built (`build_list_model`). `dir_key` is
+    /// the directory that model shows.
     pub fn decorator(&self, dir_key: String) -> OverlayDecorator {
         OverlayDecorator {
             table: self.table.clone(),
@@ -127,18 +137,20 @@ impl OverlayBadgeState {
     }
 }
 
-/// 走査済みの状態をアイコン枠の隅バッジとして載せる [`RowDecorator`]（#479）。
+/// A [`RowDecorator`] that puts scanned states on as badges at the corner of the icon frame
+/// (#479).
 #[derive(Clone)]
 pub struct OverlayDecorator {
     table: Arc<RwLock<OverlayBadgeTable>>,
-    /// この装飾器が付いたモデルが表示しているディレクトリ。
+    /// The directory shown by the model this decorator is attached to.
     dir_key: String,
 }
 
 impl RowDecorator for OverlayDecorator {
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles) {
-        // `..` は隣のフォルダーの入口であって、このフォルダーの項目ではない（#865 と同じ判断）。
-        // 走査側でも除いているが、装飾側でも落としておく（どちらか一方の変更で漏れないように）。
+        // `..` is the entry point to the neighboring folder, not an item of this folder (the same
+        // decision as #865). The scan side excludes it too, but the decoration side drops it as
+        // well (so that a change to only one of them does not let it leak).
         if item.file_type == FileType::ParentDir {
             return;
         }
@@ -146,10 +158,10 @@ impl RowDecorator for OverlayDecorator {
             return;
         };
         if table.colors.is_empty() {
-            return; // ハイコントラスト・設定で無効。
+            return; // High contrast, or disabled by a setting.
         }
         let Some(states) = table.by_dir.get(self.dir_key.as_str()) else {
-            return; // まだ走査していない／対象外のディレクトリ。
+            return; // Not scanned yet, or a directory out of scope.
         };
         for badge in states.badges(&item.path) {
             if let Some(color) = table.colors.get(&badge.state) {
@@ -163,9 +175,10 @@ impl RowDecorator for OverlayDecorator {
     }
 }
 
-/// 現在のテーマトークンと設定から「状態 → 色」表を組む。
+/// Builds the "state → color" table from the current theme tokens and settings.
 ///
-/// ハイコントラストでは常に空（引数の設定値によらない）。設定で無効なときも空。
+/// Always empty in high contrast (regardless of the setting passed in). Also empty when disabled
+/// by a setting.
 fn build_colors(tokens: &ColorTokens, config: &AppConfig) -> HashMap<OverlayState, COLORREF> {
     if tokens.high_contrast || !config.overlays_enabled() {
         return HashMap::new();
@@ -177,13 +190,13 @@ fn build_colors(tokens: &ColorTokens, config: &AppConfig) -> HashMap<OverlayStat
         .collect()
 }
 
-/// `0xRRGGBB` を `COLORREF`（`0x00BBGGRR`）へ。
+/// Converts `0xRRGGBB` to a `COLORREF` (`0x00BBGGRR`).
 fn to_colorref(rgb: u32) -> COLORREF {
     let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
     COLORREF((b << 16) | (g << 8) | r)
 }
 
-/// `COLORREF`（`0x00BBGGRR`）を `0xRRGGBB` へ。
+/// Converts a `COLORREF` (`0x00BBGGRR`) to `0xRRGGBB`.
 fn colorref_to_rgb(color: COLORREF) -> u32 {
     let (b, g, r) = (
         (color.0 >> 16) & 0xFF,
@@ -193,12 +206,13 @@ fn colorref_to_rgb(color: COLORREF) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// 下地が暗いか（#865 の同名関数と同じ判断。テーマの `mode` ではなく実際の下地の明るさで決める）。
+/// Whether the ground is dark (the same decision as the same-named function in #865: decided by
+/// the brightness of the actual ground, not by the theme's `mode`).
 fn is_dark_surface(bg: COLORREF) -> bool {
     relative_luminance(colorref_to_rgb(bg)) < 0.5
 }
 
-/// WCAG 2.1 の相対輝度（0.0..=1.0）。
+/// The WCAG 2.1 relative luminance (0.0..=1.0).
 fn relative_luminance(rgb: u32) -> f64 {
     let channel = |shift: u32| {
         let c = ((rgb >> shift) & 0xFF) as f64 / 255.0;
@@ -225,7 +239,7 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    /// バッジに要求するコントラスト比（WCAG 2.1 の非テキスト基準 1.4.11）。
+    /// The contrast ratio required of a badge (the WCAG 2.1 non-text criterion, 1.4.11).
     const MIN_CONTRAST_RATIO: f64 = 3.0;
 
     fn contrast_ratio(a: u32, b: u32) -> f64 {
@@ -264,7 +278,7 @@ mod tests {
         VirtualPath::from_physical(PathBuf::from("C:\\repo"))
     }
 
-    /// 指定した名前へ指定した状態を返すだけのプロバイダー。
+    /// A provider that just returns the given state for the given name.
     struct Fixed(Vec<(&'static str, OverlayState)>, OverlayCorner);
     struct FixedSession(Vec<(&'static str, OverlayState)>);
 
@@ -289,7 +303,7 @@ mod tests {
         }
     }
 
-    /// 走査結果を 1 件作る（実際の経路と同じく registry を通す）。
+    /// Makes one scan result (goes through the registry, like the real route).
     fn scan(states: &[(&'static str, OverlayState)], items: &[FileItem]) -> OverlayStates {
         let mut registry = OverlayProviderRegistry::new();
         registry.register(Arc::new(Fixed(states.to_vec(), OverlayCorner::BottomRight)));
@@ -308,7 +322,8 @@ mod tests {
 
     #[test]
     fn default_colors_are_visible_on_both_themes() {
-        // 受け入れ基準「ライト/ダーク両テーマで見分けが付く」を目視でなく検査で押さえる。
+        // Pins the acceptance criterion "distinguishable in both the light and dark themes" by a
+        // check rather than by eye.
         for dark in [false, true] {
             let bg = colorref_to_rgb(tokens(dark).layer_fill_default);
             for (state, light, dk) in DEFAULT_COLORS {
@@ -316,8 +331,8 @@ mod tests {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(
                     ratio >= MIN_CONTRAST_RATIO,
-                    "{state:?} の {} 用色 #{fg:06X} は下地 #{bg:06X} に対し {ratio:.2}:1 で {MIN_CONTRAST_RATIO}:1 未満",
-                    if dark { "ダーク" } else { "ライト" },
+                    "{state:?}: the {} color #{fg:06X} is {ratio:.2}:1 against the ground #{bg:06X}, below {MIN_CONTRAST_RATIO}:1",
+                    if dark { "dark" } else { "light" },
                 );
             }
         }
@@ -325,12 +340,12 @@ mod tests {
 
     #[test]
     fn every_state_has_a_color_and_they_are_distinct() {
-        // 状態を足して色を忘れると、その状態だけ**静かにバッジが出なくなる**
-        // （`decorate` は色が引けない状態を読み飛ばす）。
+        // If a state is added and its color is forgotten, only that state **silently stops
+        // showing a badge** (`decorate` skips a state whose color cannot be looked up).
         for state in OverlayState::ALL {
             assert!(
                 DEFAULT_COLORS.iter().any(|(s, _, _)| s == state),
-                "{state:?} の色が無い"
+                "{state:?} has no color"
             );
         }
         assert_eq!(DEFAULT_COLORS.len(), OverlayState::ALL.len());
@@ -342,7 +357,7 @@ mod tests {
             assert_eq!(
                 used.len(),
                 DEFAULT_COLORS.len(),
-                "同じ色を 2 状態が使っている"
+                "two states use the same color"
             );
         }
     }
@@ -366,19 +381,21 @@ mod tests {
                 color: to_colorref(DEFAULT_COLORS[0].1).0
             }
         );
-        // 色だけで意味を伝えないこと。インフォチップ（#896）がここを読んで文字にする。
+        // Meaning must not be conveyed by color alone. The info chip (#896) reads this and turns it
+        // into text.
         assert_eq!(
             a.overlays[0].label_key,
             Some(OverlayState::Modified.label_key())
         );
-        // 状態の無い項目は無装飾のまま。
+        // An item with no state stays undecorated.
         assert!(decorate(&state, &items[1]).overlays.is_empty());
     }
 
     #[test]
     fn a_model_only_sees_its_own_directory() {
-        // 別フォルダーの走査結果が今のフォルダーの行へ漏れないこと。パスをキーにした 1 段の
-        // 表だと、同名ファイルが別フォルダーにあるだけで取り違える。
+        // The scan results of another folder must not leak into the rows of the current folder.
+        // With a single-level table keyed by path, merely having a same-named file in another
+        // folder would mix them up.
         let state = OverlayBadgeState::new();
         state.refresh_colors(&tokens(false), &enabled_config());
         let items = vec![item("a.txt")];
@@ -392,7 +409,8 @@ mod tests {
 
     #[test]
     fn an_empty_scan_result_replaces_the_previous_one() {
-        // 「走査したがバッジ無し」を入れないと、Git 管理下でないフォルダーで前の結果が残る。
+        // Unless "scanned but no badge" is stored, the previous results remain in a folder that is
+        // not under Git.
         let state = OverlayBadgeState::new();
         state.refresh_colors(&tokens(false), &enabled_config());
         let items = vec![item("a.txt")];
@@ -412,7 +430,7 @@ mod tests {
         state.refresh_colors(&tokens(false), &enabled_config());
         let parent = FileItem::new(
             "..".to_string(),
-            PathBuf::from("C:\\repo\\a.txt"), // 意図的に状態のあるパスを持たせる
+            PathBuf::from("C:\\repo\\a.txt"), // Deliberately given a path that has a state.
             FileType::ParentDir,
             0,
             None,
@@ -429,7 +447,8 @@ mod tests {
 
     #[test]
     fn high_contrast_draws_no_badges() {
-        // #905: ハイコントラストでは独自色を混ぜない。状態は保持したまま色だけ落とす。
+        // #905: do not mix in custom colors in high contrast. Keep the states and drop only the
+        // colors.
         let state = OverlayBadgeState::new();
         let items = vec![item("a.txt")];
         state.set_states(
@@ -440,7 +459,7 @@ mod tests {
         state.refresh_colors(&hc_tokens(), &enabled_config());
         assert!(decorate(&state, &items[0]).overlays.is_empty());
 
-        // ハイコントラストを抜ければ、走査し直さずに出る。
+        // Once high contrast is left, the badges show again without scanning again.
         state.refresh_colors(&tokens(false), &enabled_config());
         assert_eq!(decorate(&state, &items[0]).overlays.len(), 1);
     }
@@ -476,8 +495,9 @@ mod tests {
 
     #[test]
     fn retain_keeps_only_the_directories_still_shown() {
-        // タブを開くたびに走査結果が積み上がると、長く使うほど表が育つ。逆に残すべき
-        // ディレクトリまで落とすと、開いたままのタブのバッジが黙って消える。
+        // If scan results pile up every time a tab is opened, the table grows the longer the app is
+        // used. Conversely, if even a directory that should be kept is dropped, the badges of a tab
+        // that stays open silently disappear.
         let state = OverlayBadgeState::new();
         state.refresh_colors(&tokens(false), &enabled_config());
         let here = vec![item("a.txt")];
@@ -522,7 +542,7 @@ mod tests {
 
     #[test]
     fn colorref_conversion_round_trips() {
-        // COLORREF は 0x00BBGGRR。R と B を取り違えると赤と青が入れ替わる。
+        // COLORREF is 0x00BBGGRR. Mixing up R and B swaps red and blue.
         assert_eq!(to_colorref(0xFF0000), COLORREF(0x0000_00FF));
         for rgb in [0x000000, 0xFFFFFF, 0x8A4B00] {
             assert_eq!(colorref_to_rgb(to_colorref(rgb)), rgb);
