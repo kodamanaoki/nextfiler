@@ -310,7 +310,7 @@ pub struct PendingInlineEdit {
     /// all that is known.
     pub name: String,
     /// The real-entity path of the target (#1453). **Rows with the same name can line up in a
-    /// cross-source aggregated list (`search://` / tags)**, so if it is known, identify by this.
+    /// cross-FS aggregated listing (`search://` / tags)**, so if it is known, identify by this.
     /// Searching by name alone would find a same-named file of another folder first and start
     /// editing there, and the user would rename a different file thinking it was the neighboring
     /// row.

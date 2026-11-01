@@ -933,7 +933,7 @@ pub unsafe fn handle(
             },
             // The arm that opens a modal dialog does not pass `&mut *state_ptr` either, for the
             // same reason (#1940). Each handler receives only `hwnd` (and the values fixed at the
-            // time of the press) and splits the borrow by itself into 3 sections: "before opening
+            // time of the press) and splits the borrow by itself into 3 stages: "before opening
             // / during the modal / after closing".
             AppMessage::ShowModalDialog(kind) => unsafe {
                 open_modal_dialog(hwnd, state_ptr, kind);
@@ -1302,7 +1302,7 @@ pub unsafe fn handle(
 
     /// Builds a new window (the delivery destination of [`AppMessage::OpenWindow`], #798).
     ///
-    /// The borrow has 3 sections (the same form as `popup_host`): **1. before building**, take out
+    /// The borrow has 3 stages (the same form as `popup_host`): **1. before building**, take out
     /// the `Arc` of the shared services by value and close the borrow -> **2. while building**,
     /// zero borrows (the messages that the `WM_CREATE` of the new window delivers synchronously to
     /// this window may be processed normally) -> **3. after building**, do nothing (bringing it to
@@ -2681,7 +2681,7 @@ pub(crate) unsafe fn open_modal_dialog(
 
 /// The delivery destination of [`AppMessage::NotifyUser`] (#1957).
 ///
-/// The borrow has 2 sections (the same form as `popup_host`; there is no result to bring back,
+/// The borrow has 2 stages (the same form as `popup_host`; there is no result to bring back,
 /// so there is no "after closing"):
 ///
 /// 1. **Before showing** — decide the route, and if it is a toast, show it on the spot and finish
@@ -2713,7 +2713,7 @@ pub(crate) unsafe fn notify_user(
         log::error!("{title}: {message}");
         return;
     }
-    // Section 1.
+    // Stage 1.
     let dialog_service = {
         let state = unsafe { &mut *state_ptr };
         if ErrorPresenter::routes_to_toast(severity, state.ui.toast_manager.is_some()) {
@@ -2729,7 +2729,7 @@ pub(crate) unsafe fn notify_user(
         }
         state.services.dialog_service.clone()
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     ErrorPresenter::notify_parts(
         dialog_service.as_ref(),
         None,
@@ -2767,7 +2767,7 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     if state_ptr.is_null() {
         return;
     }
-    // Section 1. `ui_font` is `Copy` and the rows are copies of `String`, so both become values
+    // Stage 1. `ui_font` is `Copy` and the rows are copies of `String`, so both become values
     // that do not borrow `WindowState`.
     let (rows, ui_font) = {
         let state = unsafe { &*state_ptr };
@@ -2779,7 +2779,7 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
             .unwrap_or_default();
         (rows, state.ui.theme_state.ui_font.unwrap_or_default())
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     history_dialog::show(hwnd, rows, ui_font);
 }
 
@@ -2802,7 +2802,7 @@ unsafe fn open_operation_log(
     if state_ptr.is_null() {
         return;
     }
-    // Section 1. `ui_font` is `Copy`.
+    // Stage 1. `ui_font` is `Copy`.
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
@@ -2836,7 +2836,7 @@ unsafe fn open_operation_log(
         n => n,
     };
     let rows = newest_rows(&entries, max, &labels);
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     crate::presentation::dialogs::operation_log_dialog::show(hwnd, rows, ui_font);
 }
 
@@ -2855,7 +2855,7 @@ unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
     if state_ptr.is_null() {
         return;
     }
-    // Section 1. The rows and `ui_font` (`Copy`) are values that do not borrow `WindowState`.
+    // Stage 1. The rows and `ui_font` (`Copy`) are values that do not borrow `WindowState`.
     let (rows, ui_font) = {
         let state = unsafe { &*state_ptr };
         (
@@ -2863,11 +2863,11 @@ unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
             state.ui.theme_state.ui_font.unwrap_or_default(),
         )
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     let Some(ids) = history_dialog::show(hwnd, rows, ui_font) else {
         return;
     };
-    // Section 3. This is after leaving the modal, so this is the only mutable borrow.
+    // Stage 3. This is after leaving the modal, so this is the only mutable borrow.
     let state = unsafe { &mut *state_ptr };
     crate::presentation::windows::window_state::UndoController::start_selective_undo(
         state, hwnd, ids,
@@ -2880,7 +2880,7 @@ unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
 /// The division of the borrow is the same as for [`open_undo_history`], with one more section only
 /// for permanent deletion — the confirmation dialog (a modal) is shown after the screen closes, in
 /// a section that does not borrow `WindowState`. The copies of the rows and the set-aside units
-/// are owned values made in section 1, and the returned indices are looked up in this same copy
+/// are owned values made in stage 1, and the returned indices are looked up in this same copy
 /// (even if another deletion adds a set-aside unit during the modal, a unit that was not seen is
 /// neither restored nor deleted).
 unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
@@ -2891,7 +2891,7 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
     if state_ptr.is_null() {
         return;
     }
-    // Section 1. The FS and the fonts are owned values / `Copy`. The set-aside folder is local,
+    // Stage 1. The FS and the fonts are owned values / `Copy`. The set-aside folder is local,
     // next to the exe, so it may be read here (the same treatment as `handle_go_virtual_trash`
     // doing the existence check on the UI thread).
     let (local_fs, ui_font, h_font, dialog_service) = {
@@ -2913,13 +2913,13 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
         })
         .unwrap_or_default()
     });
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     let Some(choice) = dialog::show(hwnd, rows.clone(), !entries.is_empty(), ui_font) else {
         return;
     };
     let (paths, names) = match choice {
         VirtualTrashChoice::Restore(selected) => {
-            // Section 3. This is after leaving the modal, so this is the only mutable borrow.
+            // Stage 3. This is after leaving the modal, so this is the only mutable borrow.
             let state = unsafe { &mut *state_ptr };
             FileOperationController::submit_virtual_trash_restore(
                 state,
@@ -2937,7 +2937,7 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
         VirtualTrashChoice::Discard(selected) => vt::discard_targets(&entries, &rows, &selected),
         VirtualTrashChoice::EmptyAll => vt::empty_all_targets(&entries, &rows),
     };
-    // Section 3 (permanent deletion). The confirmation is a modal, so no borrow is made yet. It
+    // Stage 3 (permanent deletion). The confirmation is a modal, so no borrow is made yet. It
     // asks even when there is only cleanup without names (a unit that has only a manifest) — the
     // confirmation dialog does not appear if the names are empty, so the names of the units fill
     // in.
@@ -2952,7 +2952,7 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
     if !dialog_service.show_delete_confirm_dialog(hwnd, &names, h_font, true, None) {
         return;
     }
-    // Section 4.
+    // Stage 4.
     let state = unsafe { &mut *state_ptr };
     FileOperationController::submit_virtual_trash_discard(state, hwnd, paths, root, local_fs);
 }
@@ -3029,13 +3029,13 @@ unsafe fn open_job_list(hwnd: HWND, state_ptr: *mut WindowState) {
     if state_ptr.is_null() {
         return;
     }
-    // Section 1. The borrow is closed at this block.
+    // Stage 1. The borrow is closed at this block.
     let rows = unsafe { job_list_snapshot(state_ptr) };
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     job_list_dialog::open(hwnd, rows, ui_font);
 }
 
@@ -3061,12 +3061,12 @@ unsafe fn open_finish_action_countdown(hwnd: HWND, state_ptr: *mut WindowState) 
     if !action.is_reserved() || !finish_action::all_idle() {
         return;
     }
-    // Section 1. `ui_font` is `Copy`.
+    // Stage 1. `ui_font` is `Copy`.
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     finish_action_countdown_dialog::open(hwnd, action, ui_font);
 }
 
@@ -3097,7 +3097,7 @@ unsafe fn request_attention(
     if state_ptr.is_null() || !attention::should_apply(reason, finish_action::window_busy(hwnd)) {
         return;
     }
-    // Section 1. The settings are taken out by value (`AppConfig` does not borrow `WindowState`).
+    // Stage 1. The settings are taken out by value (`AppConfig` does not borrow `WindowState`).
     let config = {
         let state = unsafe { &*state_ptr };
         state
@@ -3107,7 +3107,7 @@ unsafe fn request_attention(
             .map(|repo| repo.load())
             .unwrap_or_default()
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     attention::apply(hwnd, &config, reason);
 }
 
@@ -3154,11 +3154,11 @@ unsafe fn open_file_type_summary(
     if state_ptr.is_null() {
         return;
     }
-    // Section 1. `ui_font` is `Copy`, so it becomes a value that does not borrow `WindowState`.
+    // Stage 1. `ui_font` is `Copy`, so it becomes a value that does not borrow `WindowState`.
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
-    // Section 2. No borrow is alive.
+    // Stage 2. No borrow is alive.
     file_type_summary_dialog::show(hwnd, all, selected, ui_font);
 }

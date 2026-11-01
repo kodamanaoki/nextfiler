@@ -108,7 +108,7 @@ impl ListExportController {
     /// Shows the options dialog and the save-destination choice, and submits the job once
     /// confirmed (the delivery target of [`ModalDialogKind::ExportList`]).
     ///
-    /// The borrow has 3 sections (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take the font and the services **by value**.
     /// 2. **During the modal** — zero borrows (the two of the options dialog and
     ///    `IFileDialog::Show`).
@@ -259,7 +259,7 @@ pub(crate) fn display_path(location: &VirtualPath, item: &FileItem) -> String {
 pub(crate) enum DescentMode {
     /// An ordinary list. It descends with the pane's current FS, keeping the item's path.
     PaneFs(Arc<dyn FileSystem>),
-    /// A list that looks up the FS per item — a cross-source aggregated list (`pinned://` /
+    /// A list that looks up the FS per item — a cross-FS aggregated listing (`pinned://` /
     /// `tag://{id}`) and a list of section headings (`drives://` / `cloud://` / `wsl://`, etc.).
     /// The pane FS of the latter does not list anything but its own root (to avoid the infinite
     /// recursion of #660), so it always fails with the pane FS.

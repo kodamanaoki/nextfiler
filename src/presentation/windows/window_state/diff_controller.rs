@@ -19,7 +19,7 @@
 //!
 //! Only an OS path can be handed to an external process. Each item gets (FS, path) from
 //! [`FileExecuteController::open_target`] (the merge point that also pulls the rows of a
-//! cross-source aggregated list back to their real FS), and [`is_same_shell_backend`] tells
+//! cross-FS aggregated listing back to their real FS), and [`is_same_shell_backend`] tells
 //! whether it is a local real entity. If it is not local, it is [`DiffSide::Remote`].
 
 use super::{FileExecuteController, NavigationController, WindowState};
@@ -73,7 +73,7 @@ pub(crate) enum DiffBlocked {
     /// An item in the Recycle Bin (#1672). Refused for the same reason and with the same wording
     /// as `E` / `X`.
     InRecycleBin,
-    /// The source FS could not be resolved from a row of a cross-source aggregated list (signed
+    /// The source FS could not be resolved from a row of a cross-FS aggregated listing (signed
     /// out, etc.). Handled the same as `E`.
     Unresolvable,
     /// An item of the shell namespace (libraries, etc.). It does not necessarily have an OS path,

@@ -179,7 +179,7 @@ pub unsafe fn handle(
 ///
 /// A display index points to a different row across a re-enumeration, so it is resolved **here**
 /// to a name and a real-entity path before being queued. The path is noted as well because a
-/// cross-source aggregated list (`search://` / tags) can have rows of the same name side by side.
+/// cross-FS aggregated listing (`search://` / tags) can have rows of the same name side by side.
 fn handle_rename_commit(state: &mut WindowState, window: HWND, pane_index: usize) {
     let Some((index, new_name, advance)) = ({
         let lv = state.ui.pane_manager.panes[pane_index]
@@ -1709,7 +1709,7 @@ mod tests {
             let pending = tab.pending_inline_rename.as_ref();
             assert_eq!(pending.map(|p| p.name.as_str()), *expected, "{why}");
             // It is resolved and queued down to the **real-entity path**, not the display index (so
-            // that a different file is not edited in a cross-source aggregated list where rows of
+            // that a different file is not edited in a cross-FS aggregated listing where rows of
             // the same name sit side by side).
             assert_eq!(
                 pending.and_then(|p| p.path.clone()),

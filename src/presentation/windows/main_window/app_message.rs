@@ -479,7 +479,7 @@ pub enum AppMessage {
     /// The enumeration request and its cancellation for the subfolder completion, from the input
     /// field of the move / destination dialog (#2317).
     ///
-    /// The dialog is modal (section 2 of the opening side, where zero borrows are held) and does
+    /// The dialog is modal (stage 2 of the opening side, where zero borrows are held) and does
     /// not hold the state of the main window. The main window resolves the FS and submits the
     /// enumeration with the same function as the completion of the address bar (#1377), and the
     /// result is forwarded to the dialog by [`WM_NF_PATH_COMPLETION_LISTING`]. It arrives by a
@@ -1408,7 +1408,7 @@ pub enum ModalDialogKind {
     /// **An external drop (`IDropTarget::Drop`) does not use this variant.** Its return value
     /// becomes the `DROPEFFECT` returned to the drag source as it is, so returning without waiting
     /// for the answer would later execute an operation that was reported as "not accepted". That
-    /// one is not inside the borrow of `wnd_proc`, so it splits the borrow into 3 sections and asks
+    /// one is not inside the borrow of `wnd_proc`, so it splits the borrow into 3 stages and asks
     /// on the spot (`FileOperationController::handle_external_drop`).
     TransferConfirm {
         request: Box<
@@ -1514,7 +1514,7 @@ pub enum ModalDialogKind {
     /// The transfer targets are fixed by the selection at the time of the press (the selection can
     /// change while the list is open). The target and the source FS are loaded as **one set per
     /// item** (#1545 / #2079) — for a tree node, the FS of the node and the boundary path; for a
-    /// row of a cross-source aggregated list (`pinned://` / `tag://{id}`), the real FS of each
+    /// row of a cross-FS aggregated listing (`pinned://` / `tag://{id}`), the real FS of each
     /// row. Formerly the list of `(path, display name)` and the current FS of the active pane were
     /// loaded separately, and when the tree pointed to another location a path in the lossy form
     /// was submitted to the FS of the pane.

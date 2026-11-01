@@ -755,7 +755,7 @@ impl UserCommandController {
     /// input is asked only once even with `per_item`, and the same value is distributed to every
     /// launch.
     ///
-    /// The borrow has 2 sections (the same form as `confirm_bulk_edit_and_run` of `E`). The launch
+    /// The borrow has 2 stages (the same form as `confirm_bulk_edit_and_run` of `E`). The launch
     /// itself does not need `WindowState`, so what is borrowed again after closing is only the
     /// failure notification.
     /// Whether to ask is carried by [`LaunchPlan`], so no judgment remains here.

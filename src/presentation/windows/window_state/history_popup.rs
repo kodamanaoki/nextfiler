@@ -100,7 +100,7 @@ impl HistoryRows {
 /// "Which history item of which tab" at the time of opening. Used for the check after closing
 /// (PR#2083 review P2).
 ///
-/// While the menu is open (section 2 of [`popup_host::with_state`]) `AppMessage`s re-enter, and
+/// While the menu is open (stage 2 of [`popup_host::with_state`]) `AppMessage`s re-enter, and
 /// **an in-progress listing calls `begin_navigation` in its first batch and settles the history**.
 /// If the popup is opened with a Push to another folder still in flight, after it is shown that
 /// Push cuts off the forward side and adds a new item, so the `stack_index` embedded in a row
@@ -151,7 +151,7 @@ pub unsafe fn open(window: HWND) {
     }
 }
 
-/// Moves to the chosen row (section 3; #1725). Checks the [`Shown`] from the time of opening
+/// Moves to the chosen row (stage 3; #1725). Checks the [`Shown`] from the time of opening
 /// against the current history and jumps only when they match (the reason is in the doc of
 /// [`Shown`]).
 fn jump_if_unchanged(state: &mut WindowState, window: HWND, stack_index: usize, shown: &Shown) {
@@ -177,7 +177,7 @@ fn jump_if_unchanged(state: &mut WindowState, window: HWND, stack_index: usize, 
     NavigationController::navigate_go_history(state, window, shown.pane_index, stack_index);
 }
 
-/// Builds the menu (section 1; #1725).
+/// Builds the menu (stage 1; #1725).
 fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
     use crate::presentation::components::menu_builder::{
         MenuBuilder, MenuIconStyle, numbered_label,

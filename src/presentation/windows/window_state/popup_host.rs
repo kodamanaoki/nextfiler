@@ -19,7 +19,7 @@
 //! `(*state_ptr).ui.active_shell_menu` and forwards the menu messages — if the outer side holds
 //! a `&mut`, the references already overlap there.
 //!
-//! # Dividing the borrow into 3 sections (the form adopted in the PR#1724 review P2)
+//! # Dividing the borrow into 3 stages (the form adopted in the PR#1724 review P2)
 //!
 //! 1. **Before opening** — the `build` of [`with_state`] receives `&mut WindowState` and returns
 //!    the menu and the values to carry over **by value**. The caller decides the return type
@@ -37,7 +37,7 @@
 //! is to the next menu that is added).
 //!
 //! Only the preparation before opening ([`active_list_anchor`]) borrows `WindowState`. It is
-//! called inside `build` — section 1 above — and does not span the modal loop.
+//! called inside `build` — stage 1 above — and does not span the modal loop.
 //!
 //! [`pump`]: crate::presentation::components::popup_menu
 
@@ -199,7 +199,7 @@ pub fn active_list_anchor(state: &WindowState, window: HWND) -> (i32, i32) {
 /// becomes `None` if the window was destroyed during the loop.
 ///
 /// It is not popup-only. The side that opens a modal dialog (#1940, each handler of
-/// `AppMessage::ShowModalDialog`) also makes the borrows of section 1 and section 3 from here —
+/// `AppMessage::ShowModalDialog`) also makes the borrows of stage 1 and stage 3 from here —
 /// the convention that binds them is the same (`tests/modal_dialog_borrow_test.rs`), so the
 /// re-take entrance is also one.
 ///

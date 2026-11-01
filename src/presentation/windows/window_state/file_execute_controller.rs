@@ -245,7 +245,7 @@ enum EditBlocked {
     /// available to the user differs — reducing the selection makes it openable. It does not
     /// exist on the `edit` verb route (items are handed over one at a time).
     CommandLineTooLong,
-    /// **The source FS could not be resolved** from a row of the cross-source aggregated list
+    /// **The source FS could not be resolved** from a row of the cross-FS aggregated listing
     /// (signed out, unsupported scheme). It is separated from
     /// [`NotShellActionable`](Self::NotShellActionable) because the reason returned to the user
     /// differs — "only local files" is no guidance for a row that could not be resolved.
@@ -344,7 +344,7 @@ impl FileExecuteController {
     /// Confirms the launch of editing for several items, and launches if approved
     /// (the delivery target of [`ModalDialogKind::BulkEditConfirm`], #1957).
     ///
-    /// The borrow has 2 sections (the same shape as `popup_host`. The launch itself does not need
+    /// The borrow has 2 stages (the same shape as `popup_host`. The launch itself does not need
     /// `WindowState`, so what is re-taken "after closing" is only the failure notification, and
     /// that is posted too). The count gate is carried on the plan by [`EditPlan::needs_confirm`],
     /// so no decision remains here.
@@ -443,7 +443,7 @@ impl FileExecuteController {
     /// items on cloud / connection file systems / inside archives could not be resolved as OS
     /// paths and did not launch. `open_directly` fixed this in #857, but only `E` was left behind
     /// by that migration. If the merge point is shared, the matter that the FS differs per row in
-    /// the cross-source aggregated list (`pinned://` / `tag://`) and the path form the FS
+    /// the cross-FS aggregated listing (`pinned://` / `tag://`) and the path form the FS
     /// accepts (#963) are also aligned at the same time.
     ///
     /// The order of the decisions is "folder → Recycle Bin → resolving the source → FS
@@ -458,8 +458,8 @@ impl FileExecuteController {
     /// process**, so that is not enough, and it also checks "is it a local real-entity FS"
     /// (`is_same_shell_backend`). It is the same point of view as
     /// `FileOperationController::local_physical_source_ok` of `V`, but that one is **per pane**
-    /// (`pane.get_current_fs()`) and has no per-row resolution for the cross-source aggregated
-    /// list (`pinned://` / `tag://`). `E` goes through `open_target` since #1886, so it can be
+    /// (`pane.get_current_fs()`) and has no per-row resolution for the cross-FS aggregated
+    /// listing (`pinned://` / `tag://`). `E` goes through `open_target` since #1886, so it can be
     /// applied to the FS resolved there — it becomes a stronger form. Whether to align `V` is
     /// within the territory of #1384 (dispatching the viewer's external application).
     ///
@@ -632,7 +632,7 @@ impl FileExecuteController {
     /// - Search results: the existing parent resolution that looks up the location the row
     ///   carries ([`search_hit_parent`]. The origin if directly under the origin, the location
     ///   of `relative_dir` if below it).
-    /// - Otherwise (rows of a cross-source aggregation or a recursive listing): looked up from
+    /// - Otherwise (rows of a cross-FS aggregated listing or a recursive listing): looked up from
     ///   the item's path, and for an ID-based one with only one segment it is unknown.
     ///
     /// [`search_hit_parent`]: crate::application::navigator::search_hit_parent
@@ -878,8 +878,8 @@ impl FileExecuteController {
 
     /// If it is a symbolic link on a FS without shell capability, submits the check of the
     /// referent's kind to a background job and returns `true` (= opening was held back) (#2879).
-    /// The FS is looked at by the **row's source** ([`open_target`]; a row of the cross-source
-    /// aggregated list cannot be represented by the pane's FS).
+    /// The FS is looked at by the **row's source** ([`open_target`]; a row of the cross-FS
+    /// aggregated listing cannot be represented by the pane's FS).
     ///
     /// The Recycle Bin's internal representation is not submitted — it is sent to the rejection
     /// of [`open_file_item`](Self::open_file_item).
@@ -1061,7 +1061,7 @@ impl FileExecuteController {
         // archive / pseudo FS / Recycle Bin / shell namespace have no corresponding real entity,
         // so they are dropped before looking up the dispatch (the same predicate as `V`'s
         // `local_physical_source_ok`, but what is looked at is **not the pane's FS but the FS of
-        // the row's source** — a row of the cross-source aggregated list cannot be represented
+        // the row's source** — a row of the cross-FS aggregated listing cannot be represented
         // by the pane's pseudo FS, #1318).
         let passable = crate::domain::file_system::is_same_shell_backend(
             fs,
@@ -1177,7 +1177,7 @@ impl FileExecuteController {
     /// In an ordinary list, "the FS it is placed on" = the pane's current FS, and the row's path
     /// is handed over as it is.
     ///
-    /// **Only the cross-source aggregated list (`pinned://` / `tag://{id}`) is the exception**
+    /// **Only the cross-FS aggregated listing (`pinned://` / `tag://{id}`) is the exception**
     /// (`is_cross_fs_listing` of #1644). The rows point to real entities in different places,
     /// and the pane's current FS cannot read those items — a tag list has local and cloud items
     /// together, so it cannot be represented by a single FS in the first place. The capability
@@ -1286,7 +1286,7 @@ impl FileExecuteController {
             return false;
         };
         // The FS used for the resolution is also decided by the **row's source** (#1318). Trying
-        // to read a `.lnk` / `.url` placed in the cross-source aggregated list with the pane's
+        // to read a `.lnk` / `.url` placed in the cross-FS aggregated listing with the pane's
         // read-only pseudo FS always fails. If it cannot be resolved, it falls to the
         // conventional route (`open_directly`) and does not stay unresponsive (#1062).
         let Some((source_fs, path)) = Self::open_target(state, pane_index, path) else {
@@ -3794,7 +3794,7 @@ mod tests {
         )
     }
 
-    /// Builds a pane whose current location is the cross-source aggregated list (`pinned://`)
+    /// Builds a pane whose current location is the cross-FS aggregated listing (`pinned://`)
     /// (#1318 / #1644).
     ///
     /// The pane's current FS is given a mock **without shell capability**. Whether the row's FS
@@ -4097,7 +4097,7 @@ mod tests {
         );
     }
 
-    /// In the cross-source aggregated list (`pinned://` / `tag://{id}`) the FS is resolved **per
+    /// In the cross-FS aggregated listing (`pinned://` / `tag://{id}`) the FS is resolved **per
     /// row** (#1318).
     ///
     /// The pane's current FS is a read-only pseudo FS, and it has no shell capability. An

@@ -78,7 +78,7 @@ impl NetworkDriveController {
     /// Opens the OS standard assign dialog and reports the result (the delivery target of
     /// `ModalDialogKind::MapNetworkDrive`).
     ///
-    /// The borrow has 3 sections (the same form as `open_smb_connect`): before opening (only
+    /// The borrow has 3 stages (the same form as `open_smb_connect`): before opening (only
     /// checking that the window is alive) → during the modal (zero borrow) → after closing
     /// (re-take it for the toast and the resync).
     ///
@@ -88,13 +88,13 @@ impl NetworkDriveController {
     pub unsafe fn open_map_dialog(window: HWND, prefill: Option<&str>) {
         use super::popup_host;
 
-        // Section 1.
+        // Stage 1.
         if unsafe { popup_host::state_of(window) }.is_none() {
             return;
         }
-        // Section 2.
+        // Stage 2.
         let result = network_drive::map_with_dialog(window, prefill);
-        // Section 3.
+        // Stage 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -361,7 +361,7 @@ impl NetworkDriveController {
     /// Shows the force-disconnect confirmation and, if accepted, requests the disconnect again with
     /// `force = true` (the delivery target of `ModalDialogKind::ConfirmForceDisconnect`).
     ///
-    /// The borrow has 3 sections. The only thing that needs `WindowState` before and after the
+    /// The borrow has 3 stages. The only thing that needs `WindowState` before and after the
     /// confirmation is obtaining the confirmation dialog, and the answer is connected to the
     /// continuation by posting (the re-request is `DisconnectNetworkDriveRequested`, the same as
     /// the other entry points).
@@ -372,13 +372,13 @@ impl NetworkDriveController {
     pub unsafe fn confirm_force_disconnect(window: HWND, letter: char, remote: &str) {
         use super::popup_host;
 
-        // Section 1.
+        // Stage 1.
         let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.services.dialog_service.clone())
         else {
             return;
         };
-        // Section 2: zero borrow.
+        // Stage 2: zero borrow.
         let label = format!("{letter}:");
         let confirmed = dialog_service.show_confirm_dialog(
             Some(window),
@@ -389,7 +389,7 @@ impl NetworkDriveController {
                 path = remote
             ),
         );
-        // Section 3.
+        // Stage 3.
         if confirmed {
             post_app_message(
                 window,

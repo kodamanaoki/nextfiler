@@ -257,7 +257,7 @@ impl TabSetController {
 impl TabSetController {
     /// Requests saving a tab set (the delivery target of [`ModalDialogKind::TabSetSave`], #1396).
     ///
-    /// The borrow has 3 sections (the same form as `popup_host`):
+    /// The borrow has 3 stages (the same form as `popup_host`):
     ///
     /// 1. **Before opening** — if there are no tabs that can be saved, or the repository is not
     ///    wired, it ends without opening (the warning toast is only for the immediate toast
@@ -373,7 +373,7 @@ impl TabSetController {
     /// Confirms and executes deleting a tab set (the delivery target of
     /// [`ModalDialogKind::TabSetDelete`], #1396).
     ///
-    /// The borrow has 2 sections — it is only a confirmation, so a single re-take after "after
+    /// The borrow has 2 stages — it is only a confirmation, so a single re-take after "after
     /// closing" for reading and writing is enough.
     ///
     /// [`ModalDialogKind::TabSetDelete`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TabSetDelete

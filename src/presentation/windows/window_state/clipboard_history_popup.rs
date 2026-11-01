@@ -14,7 +14,7 @@
 //! # Division of the borrow into sections, and the check (#1725)
 //!
 //! It is opened the same way as [`history_popup`](super::history_popup), and
-//! [`popup_host::with_state`] divides the borrow across the menu's modal loop into 3 sections. The
+//! [`popup_host::with_state`] divides the borrow across the menu's modal loop into 3 stages. The
 //! history may move while the menu is open (the paste of a cut completes and the generation is
 //! consumed; an entry put in from another entrance pushes out an old generation), so each row
 //! carries the **generation's id** ([`HistoryEntry::id`]), which is looked up again by id after
@@ -74,7 +74,7 @@ fn row_text(entry: &HistoryEntry, now: &chrono::DateTime<chrono::Local>) -> Stri
     )
 }
 
-/// Builds the menu (section 1; #1725).
+/// Builds the menu (stage 1; #1725).
 fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
     use crate::presentation::components::menu_builder::{
         MenuBuilder, MenuIconStyle, numbered_label,

@@ -28,7 +28,7 @@
 //!
 //! The inbox is an `Rc` held by both the main window's note and the popup. Both are on the UI
 //! thread, and the main-window side's processing runs inside a message that the popup's modal loop
-//! dispatched (the borrow is 0 in section 2).
+//! dispatched (the borrow is 0 in stage 2).
 //!
 //! # Destination id
 //!
@@ -463,7 +463,7 @@ pub unsafe fn open(window: HWND, transfer: CascadeTransfer) {
                 CascadeDestController::close(state);
                 let dest = inbox.dest_for(cmd);
                 // Submitting the transfer is only posting a job and does not re-enter `wnd_proc`
-                // (the same as section 3 of the dialog).
+                // (the same as stage 3 of the dialog).
                 FileOperationController::finish_registered_transfer(
                     state,
                     window,

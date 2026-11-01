@@ -153,8 +153,8 @@ impl SharedServices {
         tag_repository.preserve_if_unreadable(tag_failure);
         let tag_manager = Arc::new(crate::application::tag_manager::TagManager::new());
         tag_manager.load_state(tag_snapshot);
-        // Put it into the shared holder so that the "Tags" section (`tag://`) and the cross-source
-        // aggregation (`tag://{id}`, #1318) look at the same assignment table. Each window's
+        // Put it into the shared holder so that the "Tags" section (`tag://`) and the cross-FS
+        // aggregated listing (`tag://{id}`, #1318) look at the same assignment table. Each window's
         // display side (`TagState`) receives it from here.
         cloud_fs.set_tag_manager(tag_manager);
 

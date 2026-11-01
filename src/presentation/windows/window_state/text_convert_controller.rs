@@ -170,7 +170,7 @@ impl TextConvertController {
     /// Shows the dialog and, once confirmed, submits the conversion job (the delivery target of
     /// [`ModalDialogKind::TextConvert`]).
     ///
-    /// The borrow has 3 sections (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take the font and the services **by value**.
     /// 2. **During the modal** — zero borrows.
     /// 3. **After closing** — re-take and submit.

@@ -123,7 +123,7 @@ impl BulkCreateController {
     /// Shows the dialog and, once confirmed, submits the job
     /// (the delivery target of [`ModalDialogKind::BulkCreateFiles`]).
     ///
-    /// The borrow has 3 sections (the same form as `popup_host`):
+    /// The borrow has 3 stages (the same form as `popup_host`):
     /// 1. **Before opening** — take the font and the services **by value**.
     /// 2. **While modal** — zero borrows.
     /// 3. **After closing** — borrow again and submit.

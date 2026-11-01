@@ -44,7 +44,7 @@ pub struct PendingDuplicateScan {
     pub fs: Arc<dyn FileSystem>,
 }
 
-/// The material gathered by value before the dialog is opened (section 1). It is not re-resolved
+/// The material gathered by value before the dialog is opened (stage 1). It is not re-resolved
 /// even if the pane navigates during the modal (the scan destination is the place the user saw in
 /// the dialog).
 struct OptionsContext {
@@ -80,7 +80,7 @@ impl DuplicateFinderController {
     /// The body of the pre-scan options (the delivery target of
     /// [`ModalDialogKind::DuplicateOptions`], #1466).
     ///
-    /// The borrow has 3 sections (the same shape as `open_result`): take the material by value
+    /// The borrow has 3 stages (the same shape as `open_result`): take the material by value
     /// before opening, zero borrows during the modal, and re-take after closing to submit the job.
     ///
     /// [`ModalDialogKind::DuplicateOptions`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::DuplicateOptions
@@ -212,7 +212,7 @@ impl DuplicateFinderController {
         }
     }
 
-    /// Before the dialog is opened (section 1), gathers the origins, the references and the
+    /// Before the dialog is opened (stage 1), gathers the origins, the references and the
     /// opposite pane by value.
     ///
     /// The origins are **all the selected folders**, or the current folder if none. `..` is
@@ -355,7 +355,7 @@ impl DuplicateFinderController {
     /// Shows the list of duplicates (the delivery target of [`ModalDialogKind::DuplicateResult`],
     /// #1942).
     ///
-    /// The borrow has 3 sections (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take the font and the services **by value** (with zero duplicates it
     ///    is wrapped up here).
     /// 2. **During the modal** — zero borrows.

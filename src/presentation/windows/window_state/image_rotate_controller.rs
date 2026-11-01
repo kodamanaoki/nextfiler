@@ -220,7 +220,7 @@ impl ImageRotateController {
     /// throws the job once approved (the delivery target of
     /// [`ModalDialogKind::ImageReencodeConfirm`]).
     ///
-    /// The borrow has 3 sections (the same shape as `popup_host`). The targets are what the first
+    /// The borrow has 3 stages (the same shape as `popup_host`). The targets are what the first
     /// job settled.
     ///
     /// # Safety

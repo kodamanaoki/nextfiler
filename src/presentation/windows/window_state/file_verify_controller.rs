@@ -116,7 +116,7 @@ impl FileVerifyController {
     /// Shows the verification result (the delivery target of [`ModalDialogKind::FileVerify`],
     /// #1942).
     ///
-    /// The borrow has 3 sections (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take the font and the service **by value**.
     /// 2. **During the modal** — zero borrows.
     /// 3. **After closing** — re-take it and restore the focus (there is no result to carry
@@ -138,7 +138,7 @@ impl FileVerifyController {
         if entries.is_empty() {
             return;
         }
-        // Section 1.
+        // Stage 1.
         let Some((h_font, dialog_service)) =
             (unsafe { popup_host::state_of(window) }).map(|state| {
                 (
@@ -149,9 +149,9 @@ impl FileVerifyController {
         else {
             return;
         };
-        // Section 2.
+        // Stage 2.
         dialog_service.show_file_verify_dialog(window, entries, pending.signature_checked, h_font);
-        // Section 3.
+        // Stage 3.
         if let Some(state) = unsafe { popup_host::state_of(window) } {
             LayoutController::restore_focus(state);
         }
