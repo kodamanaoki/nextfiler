@@ -1,32 +1,38 @@
-//! プレビュー描画ホスト（#795 Phase B）。
+//! Preview drawing host (#795 Phase B).
 //!
-//! 「解決済みのプレビュー内容（画像/テキスト/メタ）をホスト子ウィンドウへ描画する」ことだけを
-//! 担う自己完結コンポーネント。内容の生成（WIC デコード等）は
-//! [`crate::application::preview`] / [`crate::infrastructure::preview_resolver`] が非同期で行い、
-//! ここへは UI スレッドが解決済みの [`PreviewContent`] を [`PreviewHost::set_content`] で渡す。
+//! A self-contained component whose only job is to "draw the resolved preview content
+//! (image / text / meta) into a host child window". The content itself (WIC decoding and so on)
+//! is produced asynchronously by [`crate::application::preview`] /
+//! [`crate::infrastructure::preview_resolver`]; the UI thread hands the resolved
+//! [`PreviewContent`] to this host through [`PreviewHost::set_content`].
 //!
-//! サイドペイン（#796）が埋め込んで使う土台。呼び出し側から
-//! 配置矩形（[`PreviewHost::set_bounds`]）と表示/非表示（[`PreviewHost::set_visible`]）を受け取り、
-//! 自前の子ウィンドウ（`WM_PAINT`）で描画する（`toast_notification` と同じ所有ウィンドウ方式）。
+//! It is the foundation that the side pane (#796) embeds. It receives the placement rectangle
+//! ([`PreviewHost::set_bounds`]) and show / hide ([`PreviewHost::set_visible`]) from the caller and
+//! draws in its own child window (`WM_PAINT`) — the same owned-window approach as
+//! `toast_notification`.
 //!
-//! # 入力を受ける器としての側面（#1362）
+//! # Aspects as a container that receives input (#1362)
 //!
-//! #1361 まで、このホストは `WM_PAINT` だけを持つ表示専用の窓だった。#1362 で本文内検索・
-//! テキストの選択コピー・画像ズームを載せるにあたり、次の 3 つが加わっている。
+//! Up to #1361 this host was a display-only window that had nothing but `WM_PAINT`. To carry
+//! in-text search, copying a text selection and image zoom in #1362, the following three were
+//! added.
 //!
-//! - **本文は読み取り専用の EDIT 子**（[`text_body`]）へ載せる。選択・`Ctrl+C`・スクロールは
-//!   Win32 の実装をそのまま使い、自前の行レイアウトは持たない。矩形（ブロック）選択（#2003）は
-//!   `text_body` がサブクラスで載せ、このホストは私有メッセージ（[`NFPV_CLEAR_BLOCK`] /
-//!   [`NFPV_BLOCK_STEP`]）と [`PreviewHost::copy_text_selection`] でそれへ配線するだけ。矩形のコピーは `Ctrl+C` も
-//!   右クリックも `IDM_PREVIEW_COPY_TEXT` のコマンド 1 本に合流する（失敗のトーストを
-//!   1 か所で出すため。ホストは `WindowState` を持たないのでここからは出せない）。
-//! - **検索の帯**（[`find_bar`]）がペイン下端に出る。照合そのものは [`search`] の純関数。
-//! - **画像の倍率とパン**（[`image_view`]）をホストの状態として持ち、`WM_PAINT` は毎回そこから
-//!   転送先矩形を引く。
+//! - **The body sits in a read-only EDIT child** ([`text_body`]). Selection, `Ctrl+C` and
+//!   scrolling use the Win32 implementation as it is, and there is no line layout of our own.
+//!   The rectangular (block) selection (#2003) is added by `text_body` through a subclass; this
+//!   host only wires it up with the private messages ([`NFPV_CLEAR_BLOCK`] /
+//!   [`NFPV_BLOCK_STEP`]) and [`PreviewHost::copy_text_selection`]. Copying a rectangle, whether by
+//!   `Ctrl+C` or by right-click, merges into the single command `IDM_PREVIEW_COPY_TEXT` (so that
+//!   the failure toast is shown in one place; the host has no `WindowState`, so it cannot show
+//!   it from here).
+//! - **The find bar** ([`find_bar`]) appears at the bottom edge of the pane. The matching itself
+//!   is a pure function in [`search`].
+//! - **The image zoom and pan** ([`image_view`]) are held as host state, and `WM_PAINT` derives the
+//!   destination rectangle from it every time.
 //!
-//! キーの振り分けは `KeyEventFilter` 側（`ActiveControl::Preview` / `PreviewFind`）で行い、
-//! ここへは [`NFPV_OPEN_FIND`] などの私有メッセージで届く。ホストは `WindowState` を持たない
-//! ので、検索は本文とこの窓の中だけで完結する。
+//! Key dispatch is done on the `KeyEventFilter` side (`ActiveControl::Preview` /
+//! `PreviewFind`) and reaches this host as private messages such as [`NFPV_OPEN_FIND`]. The host
+//! has no `WindowState`, so the search is completed entirely within the body and this window.
 
 use crate::application::preview::PreviewBitmap;
 use crate::domain::config::SidePaneTab;
@@ -82,70 +88,72 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// 本文内検索の帯を開く（`/`）。`KeyEventFilter` の `PreviewKeyHandler` が送る。
+/// Opens the in-text find bar (`/`). Sent by the `PreviewKeyHandler` of `KeyEventFilter`.
 pub const NFPV_OPEN_FIND: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x120;
-/// 検索の帯を閉じて本文へフォーカスを戻す（`Esc`）。
+/// Closes the find bar and returns the focus to the body (`Esc`).
 pub const NFPV_CLOSE_FIND: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x121;
-/// 次の候補へ（`Enter`）。
+/// Goes to the next candidate (`Enter`).
 pub const NFPV_FIND_NEXT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x122;
-/// 前の候補へ（`Shift+Enter`）。
+/// Goes to the previous candidate (`Shift+Enter`).
 pub const NFPV_FIND_PREV: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x123;
-/// 語が変わったので照合し直す。`EN_CHANGE` を受けたホストが**自分へ投函する**（再入を切るため。
-/// 直に処理すると `set_content` の `&mut HostState` と重なる）。
+/// The word changed, so match again. The host that received `EN_CHANGE` **posts it to itself**
+/// (to cut re-entry; handling it directly would overlap with the `&mut HostState` of
+/// `set_content`).
 const NFPV_FIND_REQUERY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x124;
-/// 本文をすべて選ぶ（`Ctrl+A`）。**読み取り専用の EDIT は `Ctrl+A` を実装していない**ため、
-/// 既定処理に任せず `PreviewKeyHandler` から明示的に送る。
+/// Selects the whole body (`Ctrl+A`). **A read-only EDIT does not implement `Ctrl+A`**, so it is
+/// sent explicitly from `PreviewKeyHandler` instead of being left to the default handling.
 pub const NFPV_SELECT_ALL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x125;
-/// 画像の向き・倍率を変える（#1488）。`wparam` に [`ImageOp`] を載せる。
+/// Changes the orientation / zoom of the image (#1488). Carries an [`ImageOp`] in `wparam`.
 ///
-/// キーのレーン（`PreviewKeyHandler`）はホストの `HWND` しか持たないのでこれを送り、
-/// コマンドのレーンは [`PreviewHost::apply_image_op`] を直に呼ぶ。**どちらも
-/// [`apply_image_op`] の 1 関数へ落ちる**（合流点をここ 1 つに保つ）。
+/// The key lane (`PreviewKeyHandler`) holds only the `HWND` of the host, so it sends this, and
+/// the command lane calls [`PreviewHost::apply_image_op`] directly. **Both end up in the single
+/// function [`apply_image_op`]** (the merge point is kept at this one place).
 pub const NFPV_IMAGE_OP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x126;
-/// 矩形選択（#2003）を捨てる（`Esc`、帯が閉じている／無いときだけ）。
+/// Discards the rectangular selection (#2003) (`Esc`, only when the bar is closed / absent).
 ///
-/// 矩形の**コピー**には私有メッセージを持たない。`Ctrl+C` はキーのレーンが
-/// `IDM_PREVIEW_COPY_TEXT` の `WM_COMMAND` へ変えてメインウィンドウへ送り、右クリックと
-/// 同じ `PreviewController::copy_text` に落とす——失敗を利用者に伝えるトーストはそちらに
-/// しか出せない（ホストは `WindowState` を持たない）。
+/// There is no private message for **copying** the rectangle. In the key lane, `Ctrl+C` is
+/// turned into a `WM_COMMAND` of `IDM_PREVIEW_COPY_TEXT` and sent to the main window, and it
+/// lands in the same `PreviewController::copy_text` as the right-click — the toast that tells
+/// the user about a failure can be shown only there (the host has no `WindowState`).
 pub const NFPV_CLEAR_BLOCK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x127;
-/// 矩形選択の対角をキーボードで 1 歩動かす（#2050、`Alt+Shift+矢印/Home/End`）。`wparam` に
-/// [`block_selection::BlockStep`] を載せる。矩形が無ければキャレットを anchor にして始める。
-/// テキストを映していないときは何もしない。
+/// Moves the diagonal corner of the rectangular selection one step from the keyboard (#2050,
+/// `Alt+Shift+Arrow/Home/End`). Carries a [`block_selection::BlockStep`] in `wparam`. If there is
+/// no rectangle, it starts with the caret as the anchor. Does nothing when no text is shown.
 pub const NFPV_BLOCK_STEP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x128;
-/// 詳細タブのタグのチップの選択を 1 歩動かす（#2611、`←` `→` `Home` `End`）。`wparam` に
-/// [`info_view::ChipStep`] を載せる。
+/// Moves the selection of the tag chips of the Details tab one step (#2611, `←` `→` `Home`
+/// `End`). Carries an [`info_view::ChipStep`] in `wparam`.
 pub const NFPV_CHIP_STEP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12A;
-/// 選んでいるチップを押す（#2611、`Enter`）。タグを開く／「＋」のポップアップ。マウスと同じ
-/// `post_info_pane_chip` へ合流する。
+/// Presses the selected chip (#2611, `Enter`). Opens the tag / the popup of "+". It merges into
+/// `post_info_pane_chip`, the same as the mouse.
 pub const NFPV_CHIP_ACTIVATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12B;
-/// 選んでいるチップの「×」を押す（#2611、`Delete`）。「×」の無いチップでは何もしない。
+/// Presses the "×" of the selected chip (#2611, `Delete`). Does nothing for a chip without "×".
 pub const NFPV_CHIP_REMOVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x12C;
 
-/// 画像プレビューへ掛ける操作（#1488）。
+/// An operation applied to the image preview (#1488).
 ///
-/// 向きを変える 4 つと倍率を決める 2 つを 1 つの語彙にまとめてある。入口（キー・メニュー・
-/// コマンドパレット）が増えても、増えるのはここへ値を渡す経路だけで、適用する側は
-/// [`apply_image_op`] のままになる。
+/// The four that change the orientation and the two that decide the zoom are gathered into one
+/// vocabulary. Even if the entry points (keys, menus, the command palette) increase, only the
+/// routes that pass a value here increase, and the side that applies it stays
+/// [`apply_image_op`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageOp {
-    /// 反時計回りへ 90 度。
+    /// 90 degrees counterclockwise.
     RotateLeft,
-    /// 時計回りへ 90 度。
+    /// 90 degrees clockwise.
     RotateRight,
-    /// 左右反転。
+    /// Flip horizontally.
     FlipHorizontal,
-    /// 上下反転。
+    /// Flip vertically.
     FlipVertical,
-    /// 等倍（100%）で表示する。
+    /// Show at actual size (100%).
     ActualSize,
-    /// 枠へ収まるフィット表示へ戻す。
+    /// Return to the fit display that fits in the frame.
     Fit,
 }
 
 impl ImageOp {
-    /// `wparam` へ載せる順（[`Self::from_wparam`] と対）。**並べ替えると私有メッセージの
-    /// 意味が変わる**ので、足すときは末尾へ足す。
+    /// The order carried in `wparam` (paired with [`Self::from_wparam`]). **Reordering changes
+    /// the meaning of the private message**, so add new ones at the end.
     const ALL: [ImageOp; 6] = [
         ImageOp::RotateLeft,
         ImageOp::RotateRight,
@@ -155,28 +163,31 @@ impl ImageOp {
         ImageOp::Fit,
     ];
 
-    /// [`NFPV_IMAGE_OP`] の `wparam` へ載せる。
+    /// Carries it in `wparam` of [`NFPV_IMAGE_OP`].
     pub fn to_wparam(self) -> WPARAM {
         WPARAM(Self::ALL.iter().position(|&o| o == self).unwrap_or(0))
     }
 
-    /// [`NFPV_IMAGE_OP`] の `wparam` から戻す。範囲外は `None`（知らない値では何もしない）。
+    /// Restores it from `wparam` of [`NFPV_IMAGE_OP`]. Out of range is `None` (nothing is done
+    /// for an unknown value).
     pub fn from_wparam(wparam: WPARAM) -> Option<Self> {
         Self::ALL.get(wparam.0).copied()
     }
 
-    /// この操作が並べ替えた DIB を作り直すか（＝画像 1 枚ぶんの走査が走るか）。
+    /// Whether this operation rebuilds the reordered DIB (i.e. whether a scan of one whole image
+    /// runs).
     ///
-    /// 呼び出し側（`PreviewController::image_op`）が砂時計を出すかの判断に使う。倍率だけの
-    /// 操作は状態を 1 つ書き換えるだけなので偽。
+    /// The caller (`PreviewController::image_op`) uses it to decide whether to show the hourglass.
+    /// An operation that only changes the zoom rewrites a single piece of state, so it is false.
     pub fn rebuilds_bitmap(self) -> bool {
         self.changes_orientation()
     }
 
-    /// 向きを変える操作か（＝並べ替えた DIB を作り直す必要があるか）。
+    /// Whether this operation changes the orientation (i.e. whether the reordered DIB has to be
+    /// rebuilt).
     ///
-    /// 作り直しは画像 1 枚を 3 回走査するので、呼び出し側はこれを見て砂時計を出す
-    /// （[`Self::rebuilds_bitmap`] は同じ判定の公開名）。
+    /// The rebuild scans one image three times, so the caller looks at this to show the
+    /// hourglass ([`Self::rebuilds_bitmap`] is the public name of the same decision).
     fn changes_orientation(self) -> bool {
         matches!(
             self,
@@ -188,99 +199,109 @@ impl ImageOp {
     }
 }
 
-/// プレビューペイン内のフォーカス位置（#1362）。
+/// The focus position inside the preview pane (#1362).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewFocus {
-    /// ホスト自身、または本文の EDIT。
+    /// The host itself, or the EDIT of the body.
     Body,
-    /// 検索バーの入力欄（開いている間だけ）。
+    /// The input field of the find bar (only while it is open).
     Find,
 }
 
-/// [`PreviewHost::copy_text_selection`] の結果（#1362/#2003）。
+/// The result of [`PreviewHost::copy_text_selection`] (#1362/#2003).
 ///
-/// 「載らなかった」を 2 つに分けるのは、呼び出し側（`PreviewController::copy_text`）が
-/// 原因ごとに違う文言を出すため。コマンドは `enabled: always` なので、画像や PDF を映して
-/// いる間にもコマンドパレットから届く——そこで「テキストを選択してください」と言われても
-/// 選ぶテキストが無い。
+/// "Did not land" is split into two because the caller (`PreviewController::copy_text`) shows a
+/// different message for each cause. The command is `enabled: always`, so it also arrives from the
+/// command palette while an image or a PDF is shown — and being told "Select the text" there is
+/// no use, since there is no text to select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyTextOutcome {
-    /// クリップボードへ載った（矩形か線形のどちらか）。
+    /// It landed on the clipboard (either the rectangle or the linear selection).
     Copied,
-    /// テキストを映していない（画像・PDF・メタ表示・ホスト未生成）。
+    /// No text is shown (an image, a PDF, a meta display, or the host is not created).
     NotText,
-    /// テキストは映しているが、矩形も線形も選択が無い。
+    /// Text is shown, but there is neither a rectangular nor a linear selection.
     NoSelection,
-    /// 矩形選択の中身をクリップボードへ載せるのに失敗した。
+    /// Putting the contents of the rectangular selection on the clipboard failed.
     Failed,
 }
 
-/// 本文の EDIT 子（[`text_body`]）のコントロール ID。
+/// The control ID of the EDIT child of the body ([`text_body`]).
 const ID_TEXT_BODY: i32 = 1;
-/// 検索バーの入力欄（[`find_bar`]）のコントロール ID。
+/// The control ID of the input field of the find bar ([`find_bar`]).
 const ID_FIND_INPUT: i32 = 2;
 
-/// 内容周りの余白（96 DPI 論理ピクセル）。
+/// The margin around the content (96 DPI logical pixels).
 const PADDING: i32 = 12;
-/// メタ表示のアイコン一辺（論理ピクセル）。
+/// One side of the icon of the meta display (logical pixels).
 const META_ICON_SIZE: i32 = 48;
 
-/// プレースホルダー描画の配色（`COLORREF` = 0x00BBGGRR）。
+/// The colors for drawing the placeholder (`COLORREF` = 0x00BBGGRR).
 ///
-/// [`ColorTokens`] からの薄い導出ビュー。生成時に [`PreviewHost::create`] へ渡し、以降の変更は
-/// `LayoutController::apply_theme_all` が [`PreviewHost::apply_theme`] へ配る（#1109）。
+/// A thin derived view of [`ColorTokens`]. It is passed to [`PreviewHost::create`] at creation,
+/// and later changes are distributed by `LayoutController::apply_theme_all` to
+/// [`PreviewHost::apply_theme`] (#1109).
 ///
-/// ハイコントラストでの特別扱いは持たない。ここには角丸・Mica・hover といった装飾も、色でしか
-/// 区別できない多値（トーストの種別 4 色 #1108 のような）も無く、地／線／文字の 3 要素だけなので
-/// トークンの素直な写しで成立する。
+/// It has no special handling for high contrast. There is no decoration such as rounded corners,
+/// Mica or hover here, and no multi-valued state distinguishable only by color (like the four
+/// colors of the toast kinds, #1108); there are only the three elements background / line / text,
+/// so a plain copy of the tokens is enough.
 #[derive(Clone, Copy)]
 pub struct PreviewColors {
-    /// ペイン全体の地。
+    /// The background of the whole pane.
     pub bg: COLORREF,
-    /// 本文テキスト（テキストプレビュー・メタのタイトル・詳細の値）。
+    /// Body text (the text preview, the title of the meta display, the values of the details).
     pub text: COLORREF,
-    /// 補助テキスト（中央メッセージ・メタの情報行・詳細のラベル）。
+    /// Auxiliary text (the center message, the info lines of the meta display, the labels of the
+    /// details).
     pub muted: COLORREF,
-    /// 左端の区切り線と、詳細ストリップ上辺の区切り線。
+    /// The divider line at the left edge, and the divider line at the top edge of the details
+    /// strip.
     pub border: COLORREF,
-    /// 検索で一致が無いことを示す文字色（#1362）。
+    /// The text color that shows there is no match in a search (#1362).
     ///
-    /// 件数（`3 / 17`）と同じ淡色にすると「0 件」を見落とすため、警告色を別に持つ。
-    /// ハイコントラストでは系統色がすべて同じ値へ潰れるが、そこは**文言**（「見つかりません」）が
-    /// 区別を担うので色に頼らない（#905）。
+    /// If it were the same dimmed color as the count (`3 / 17`), "0 matches" would be overlooked,
+    /// so a separate warning color is kept. In high contrast all the system colors collapse to the
+    /// same value, but there the **wording** ("No matches") carries the distinction, so it does not
+    /// rely on color (#905).
     pub warning: COLORREF,
-    /// 暗色テーマか。
+    /// Whether it is a dark theme.
     ///
-    /// 面と文字はここまでの 4 色で足りるが、**子コントロール（本文の EDIT・検索の入力欄）の
-    /// スクロールバーと枠は `WM_CTLCOLOREDIT` では変えられない**——非クライアント側なので
-    /// `SetWindowTheme` を明暗で切り替える必要がある（#1362）。色から明暗を推し量ると、
-    /// ハイコントラストの白地/黒地で判定がぶれるので、導出元から明示的に運ぶ。
+    /// The four colors so far are enough for surfaces and text, but **the scrollbar and the border
+    /// of the child controls (the EDIT of the body, the input field of the search) cannot be
+    /// changed with `WM_CTLCOLOREDIT`** — they are on the non-client side, so `SetWindowTheme`
+    /// has to be switched between light and dark (#1362). Guessing light or dark from the colors
+    /// makes the decision wobble on the white-on-black / black-on-white of high contrast, so it
+    /// is carried explicitly from the source of the derivation.
     pub dark: bool,
 }
 
 impl PreviewColors {
-    /// カラートークンからプレビューの配色を導出する。
+    /// Derives the colors of the preview from the color tokens.
     ///
-    /// `dark` は [`ColorTokens`] が持たない（トークンは色の集合で、モードは
-    /// [`Theme`](crate::presentation::theme::Theme) 側の情報）ため、呼び出し側が現在の
-    /// テーマモードから渡す。
+    /// `dark` is not held by [`ColorTokens`] (the tokens are a set of colors, and the mode is
+    /// information on the [`Theme`](crate::presentation::theme::Theme) side), so the caller passes
+    /// it from the current theme mode.
     pub fn from_tokens(tokens: &ColorTokens, dark: bool) -> Self {
         Self {
             dark,
-            // 一覧本体と同じコンテンツレイヤーの面。両者は下の `border` の 1px 線で分かれる。
+            // The surface of the same content layer as the list itself. The two are separated by
+            // the 1px line of `border` below.
             bg: tokens.layer_fill_default,
             text: tokens.text_primary,
             muted: tokens.text_secondary,
-            // 線は `bg` と同じレイヤー色の上に引くので、地（base）へ合成した
-            // `control_stroke_default` ではなくレイヤーへ合成したこちらを使う（面に沈まない）。
+            // The line is drawn on top of the same layer color as `bg`, so it uses this one,
+            // composited onto the layer, rather than `control_stroke_default`, composited onto
+            // the base (so it does not sink into the surface).
             border: tokens.control_stroke_on_layer,
             warning: tokens.system_fill_caution,
         }
     }
 }
 
-/// 描画ヘルパー間で持ち回す描画コンテキスト。配色と DPI は必ず対で要るため 1 つにまとめる
-/// （個別に渡すと `draw_meta` が clippy の引数上限を超える）。
+/// The drawing context carried between the drawing helpers. The colors and the DPI are always
+/// needed as a pair, so they are gathered into one (passing them separately would push
+/// `draw_meta` over clippy's argument limit).
 struct PaintCtx<'a> {
     colors: &'a PreviewColors,
     dpi: u32,
@@ -289,79 +310,93 @@ struct PaintCtx<'a> {
 static PREVIEW_CLASS_ONCE: Once = Once::new();
 const CLASS_NAME: PCWSTR = w!("NextFilerPreviewHost");
 
-/// ホストへ描画する解決済みプレビュー内容。i18n・整形は呼び出し側（コントローラー）が済ませ、
-/// ここには表示可能な文字列/ハンドルだけを渡す（コンポーネントを i18n 非依存に保つ）。
+/// The resolved preview content drawn into the host. The i18n and the formatting are done by the
+/// caller (the controller), and only displayable strings / handles are passed here (keeping the
+/// component independent of i18n).
 pub enum PreviewContent {
-    /// 中央に淡色で表示する短いメッセージ（未選択・読み込み中・エラー等）。
+    /// A short message shown dimmed in the center (nothing selected, loading, an error, …).
     Message(String),
-    /// ネイティブデコード済み画像（所有 DIB）。アスペクト維持で中央に合成描画する。
+    /// A natively decoded image (an owned DIB). Composited and drawn in the center, keeping the
+    /// aspect ratio.
     Image(Box<dyn PreviewBitmap>),
-    /// テキスト/コード本文（デコード済み）。等幅で左上から描画する。
+    /// The text / code body (decoded). Drawn from the top left in a monospaced font.
     Text(String),
-    /// フォールバックのメタ表示。`icon_path` があればシステムアイコンを描く（ローカル実ファイルのみ）。
+    /// The fallback meta display. If `icon_path` is present, it draws the system icon (only for
+    /// real local files).
     Meta {
         icon_path: Option<std::path::PathBuf>,
         title: String,
         lines: Vec<String>,
     },
-    /// OS の IPreviewHandler でホストする（PDF 等、#849）。`set_content` が専用のワーカー
-    /// スレッドで COM ハンドラーを生成させ、**完了を待たずに** `loading` を出しておく（#1363）。
-    /// 生成に失敗したら `fallback`、締切までに応答が無ければ `unresponsive_fallback` へ落とす。
+    /// Hosted by the OS's IPreviewHandler (PDF and so on, #849). `set_content` has a dedicated
+    /// worker thread create the COM handler and shows `loading` **without waiting for the
+    /// completion** (#1363). If creation fails it falls to `fallback`, and if there is no response
+    /// by the deadline it falls to `unresponsive_fallback`.
     Handler {
-        /// プレビューハンドラーの CLSID（`GUID` を `u128` で表現）。
+        /// The CLSID of the preview handler (a `GUID` expressed as a `u128`).
         clsid: u128,
-        /// ハンドラーへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
+        /// The real file path passed to the handler (the original path for a local file, a
+        /// temporary file for a virtual one).
         file_path: std::path::PathBuf,
-        /// 仮想ファイルの一時ディレクトリ guard。ワーカーへ渡し、ハンドラーを片付けた後に落ちる。
+        /// The guard of the temporary directory of a virtual file. It is handed to the worker and
+        /// dropped after the handler has been cleaned up.
         tempdir: Option<tempfile::TempDir>,
-        /// 生成を待つ間に出す文言。
+        /// The text shown while waiting for creation.
         loading: String,
-        /// ホスティング失敗時に表示するフォールバック内容（`Meta`）。
+        /// The fallback content (`Meta`) shown when the hosting fails.
         fallback: Box<PreviewContent>,
-        /// ハンドラーが応答しなかったときに表示するフォールバック内容（`Meta`、#1363）。
+        /// The fallback content (`Meta`, #1363) shown when the handler did not respond.
         unresponsive_fallback: Box<PreviewContent>,
     },
 }
 
-/// ワーカースレッドでホスト中の IPreviewHandler（PDF 等）への取っ手（#1363）。
+/// A handle to an IPreviewHandler (PDF and so on) hosted on a worker thread (#1363).
 ///
-/// ハンドラー本体と holder 窓はワーカーが所有し、ここは命令を投函するだけ。drop すると
-/// ワーカーへ `Unload` を投函して holder を隠す（待たない）。
+/// The worker owns the handler itself and the holder window, and this only posts commands. On
+/// drop it posts `Unload` to the worker and hides the holder (it does not wait).
 struct HostedHandler {
     session: handler_session::HandlerSession,
-    /// 生成に失敗したときに出す内容。
+    /// The content shown when creation fails.
     fallback: Option<Box<PreviewContent>>,
-    /// 応答しなかったときに出す内容。
+    /// The content shown when it did not respond.
     unresponsive_fallback: Option<Box<PreviewContent>>,
-    /// 生成が済んで holder を見せたか。見せる前は自前描画（「読み込み中」）を続ける。
+    /// Whether creation is done and the holder has been shown. Until then, the own drawing
+    /// ("Loading…") continues.
     shown: bool,
 }
 
-/// 単一ファイル選択時に内容プレビューと併記する詳細情報（#796）。i18n 済みの文字列だけを持ち、
-/// ホストは受け取ったラベル/値をそのまま二列描画する（コンポーネントを i18n 非依存に保つ）。
+/// The detail information shown alongside the content preview when a single file is selected
+/// (#796). It holds only i18n-resolved strings, and the host draws the received labels / values
+/// as they are in two columns (keeping the component independent of i18n).
 ///
-/// `Some` のとき、ホストは下部に固定高の詳細ストリップを確保し、上部の内容プレビューと
-/// 区切り線で分けて描画する。複数選択ダイジェスト・フォルダー情報など詳細を持たない状態では
-/// `None` にし、内容領域がペイン全体を使う。
+/// When `Some`, the host reserves a fixed-height details strip at the bottom and draws it
+/// separated from the content preview above by a divider line. In a state without details, such
+/// as the multi-selection digest or folder information, it is `None`, and the content area uses
+/// the whole pane.
 pub struct PreviewDetails {
-    /// 見出し（ファイル名）。1 行・末尾省略で描く。
+    /// The heading (the file name). Drawn on one line, with an ellipsis at the end.
     pub title: String,
-    /// 情報行（ラベル, 値）の並び。種類/サイズ/更新日時/属性など。
+    /// The sequence of information rows (label, value): type / size / modified / attributes and
+    /// so on.
     pub rows: Vec<(String, String)>,
 }
 
-/// DPI に追従する 2 本のフォント。所有と解放をこの型 1 つに閉じ込める（#1126）。
+/// The two fonts that follow the DPI. Ownership and release are confined to this one type
+/// (#1126).
 ///
-/// DPI 変更のたびに作り直すため、解放漏れがそのまま GDI リークになる。差し替えは
-/// [`HostFonts::update_dpi`] が `*self = …` で行い、旧ハンドルの `DeleteObject` は
-/// この型の `Drop` **1 箇所だけ**が担う（生成側に解放を書かない）。
+/// They are rebuilt at every DPI change, so a missed release becomes a GDI leak as it is. The
+/// replacement is done by [`HostFonts::update_dpi`] with `*self = …`, and the `DeleteObject` of
+/// the old handle is carried by the `Drop` of this type **at one place only** (the creating side
+/// does not write a release).
 struct HostFonts {
-    /// テキスト描画用の等幅フォント。生成失敗時は `None`（システム既定にフォールバック）。
+    /// The monospaced font for drawing text. `None` when creation fails (falls back to the system
+    /// default).
     mono: Option<HFONT>,
-    /// 詳細情報の見出し/ラベル/値に使う UI フォント（#796）。生成失敗時は `None`。
+    /// The UI font used for the heading / labels / values of the detail information (#796).
+    /// `None` when creation fails.
     ui: Option<HFONT>,
-    /// 選択中のタブ見出しに使う SemiBold の UI フォント（#1507）。生成失敗時は `None`
-    /// （そのときも下線が選択を示す）。
+    /// The SemiBold UI font used for the heading of the selected tab (#1507). `None` when creation
+    /// fails (the underline shows the selection then, too).
     ui_bold: Option<HFONT>,
 }
 
@@ -374,7 +409,8 @@ impl HostFonts {
         }
     }
 
-    /// 新しい DPI で 2 本とも作り直す。旧ハンドルは差し替えで drop され解放される。
+    /// Rebuilds both at the new DPI. The old handles are dropped and released by the
+    /// replacement.
     fn update_dpi(&mut self, dpi: u32) {
         *self = Self::for_dpi(dpi);
     }
@@ -393,12 +429,12 @@ impl Drop for HostFonts {
     }
 }
 
-/// `WM_CTLCOLOREDIT` が返す背景ブラシ（#1362）。
+/// The background brush that `WM_CTLCOLOREDIT` returns (#1362).
 ///
-/// 返したブラシは EDIT が塗り終わるまで生きていなければならないので、`WM_CTLCOLOREDIT` の
-/// 中で作って返す（＝解放できない）わけにはいかない。テーマごとに 1 本だけ持ち、差し替えは
-/// `*self = …` で行って旧ハンドルの `DeleteObject` は [`Drop`] **1 箇所**に閉じる
-/// （[`HostFonts`] と同じ型）。
+/// The returned brush must stay alive until the EDIT has finished painting, so it cannot be
+/// created inside `WM_CTLCOLOREDIT` and returned (i.e. it could not be released). Only one is
+/// held per theme, the replacement is done with `*self = …`, and the `DeleteObject` of the old
+/// handle is confined to **one place**, [`Drop`] (the same pattern as [`HostFonts`]).
 struct BgBrush(HBRUSH);
 
 impl BgBrush {
@@ -417,78 +453,91 @@ impl Drop for BgBrush {
     }
 }
 
-/// ウィンドウが `GWLP_USERDATA` で所有する状態。UI スレッドからのみ触れる（`set_content` と
-/// `WM_PAINT`・`WM_SIZE` は同一スレッドで直列）。
+/// The state the window owns through `GWLP_USERDATA`. Touched only from the UI thread
+/// (`set_content`, `WM_PAINT` and `WM_SIZE` are serialized on the same thread).
 struct HostState {
     content: PreviewContent,
-    /// ホスト中の IPreviewHandler。生成中・表示中は `Some`。内容差し替え時に drop（＝Unload の
-    /// 投函）する。
+    /// The hosted IPreviewHandler. `Some` while being created and while shown. Dropped (i.e. an
+    /// `Unload` is posted) when the content is replaced.
     active_handler: Option<HostedHandler>,
-    /// ハンドラー生成の締切と、応答しなかったハンドラーの隔離（#1363）。
+    /// The deadline for handler creation, and the quarantine of handlers that did not respond
+    /// (#1363).
     handler_sessions: handler_session::SessionTable,
-    /// 同じハンドラーの生成が上限まで走っていたので保留した、いま映すべき要求（#2482）。
-    /// 先行が決着したら [`resume_pending`] が始めるか、隔離されていればフォールバックへ落とす。
+    /// The request to be shown now that was held back because creation of the same handler was
+    /// already running up to the limit (#2482). When the earlier one settles, [`resume_pending`]
+    /// starts it, or falls to the fallback if it has been quarantined.
     pending_handler: Option<PendingHandler>,
-    /// 締切の見回りタイマーを張っているか（[`arm_watch`]）。
+    /// Whether the deadline watch timer is armed ([`arm_watch`]).
     watch_armed: bool,
-    /// 見回りタイマーを張った回数（張り直しを検出するテスト用）。
+    /// The number of times the watch timer was armed (for a test that detects re-arming).
     #[cfg(test)]
     watch_arm_count: u32,
-    /// 単一ファイル選択時の詳細情報（#796）。`None` のときは詳細ストリップを描かない。
+    /// The detail information when a single file is selected (#796). When `None`, the details
+    /// strip is not drawn.
     details: Option<PreviewDetails>,
-    /// 本文（等幅）と詳細（UI）のフォント。`dpi` と対で更新する（#1126）。
+    /// The fonts of the body (monospaced) and the details (UI). Updated as a pair with `dpi`
+    /// (#1126).
     fonts: HostFonts,
-    /// 現在のテーマから導出した配色（#1109）。`WM_PAINT` はウィンドウが所有するこの状態から
-    /// 読むため、`PreviewHost` 側ではなくここに置く。
+    /// The colors derived from the current theme (#1109). `WM_PAINT` reads them from this state
+    /// owned by the window, so they are placed here rather than on the `PreviewHost` side.
     colors: PreviewColors,
     dpi: u32,
-    /// 本文を載せる読み取り専用の EDIT（#1362）。生成に失敗した場合のみ `None`。
+    /// The read-only EDIT that carries the body (#1362). `None` only when creation fails.
     text_body: Option<TextBody>,
-    /// 本文内検索の帯（#1362）。生成に失敗した場合のみ `None`。
+    /// The in-text find bar (#1362). `None` only when creation fails.
     find: Option<FindBar>,
-    /// 検索用に開いた本文の表（#2002）。**帯を開いている間だけ持つ。**
+    /// The table of the body opened for searching (#2002). **Held only while the bar is open.**
     ///
-    /// 表は本文 1 文字あたり 8 バイト（`char` 4B + `u32` 4B）を食うので、1 バイト文字ばかりの
-    /// 本文では素の 8 倍になる——全文を読み込んだ 8MiB のログなら 64MB。検索していない間まで
-    /// 抱えないよう、開くとき（`open_find`）に組み、閉じるとき（`close_find`）・内容が変わる
-    /// とき（`set_content`）・**ペインを閉じるとき**（`release_search_index`）に捨てる。
+    /// The table eats 8 bytes per character of the body (`char` 4B + `u32` 4B), so for a body of
+    /// only 1-byte characters it is 8 times the plain size — 64MB for an 8MiB log read in full.
+    /// So as not to hold it even while not searching, it is built when opening (`open_find`) and
+    /// dropped when closing (`close_find`), when the content changes (`set_content`), and **when
+    /// the pane is closed** (`release_search_index`).
     find_index: Option<search::BodyIndex>,
-    /// 子コントロールの背景ブラシ（`WM_CTLCOLOR*` が返す）。配色差し替えで作り直す。
+    /// The background brush of the child controls (returned by `WM_CTLCOLOR*`). Rebuilt when the
+    /// colors are replaced.
     field_brush: BgBrush,
-    /// 画像の倍率とパン（#1362）。内容の差し替えごとにフィットへ戻す。
+    /// The zoom and pan of the image (#1362). Returned to fit at every content replacement.
     image: ImageView,
-    /// 画像のドラッグパン中の直前カーソル位置（クライアント座標）。`None` はドラッグしていない。
+    /// The previous cursor position (client coordinates) during a drag pan of the image. `None`
+    /// means not dragging.
     pan_anchor: Option<(i32, i32)>,
-    /// 画像の向き（#1488）。内容の差し替えごとに元へ戻す。
+    /// The orientation of the image (#1488). Returned to the original at every content
+    /// replacement.
     orientation: Orientation,
-    /// [`Self::orientation`] へ並べ替えた DIB。**向きが恒等のあいだは `None`** で、そのときは
-    /// 元の [`PreviewContent::Image`] をそのまま描く（1 枚ぶんのメモリを持たない）。
+    /// The DIB reordered to [`Self::orientation`]. **`None` while the orientation is the
+    /// identity**, in which case the original [`PreviewContent::Image`] is drawn as it is (no
+    /// memory for a second image is held).
     rotated: Option<OwnedDib>,
-    /// 映しているタブ（#1507）。`Details` の間は内容（画像・本文・ハンドラー）を描かず、
-    /// [`Self::info`] を描く。正本は `LayoutState::side_pane_tab` で、ここは
-    /// [`PreviewHost::set_tab`] で受け取った写し。
+    /// The tab being shown (#1507). While it is `Details`, the content (image, body, handler) is
+    /// not drawn and [`Self::info`] is drawn instead. The source of truth is
+    /// `LayoutState::side_pane_tab`; this is the copy received through [`PreviewHost::set_tab`].
     tab: SidePaneTab,
-    /// 詳細タブに描く内容（#1507）。i18n 済みの文字列だけを持つ。
+    /// The content drawn on the Details tab (#1507). Holds only i18n-resolved strings.
     info: Option<InfoView>,
-    /// キーで選んでいるチップの位置（#2611。[`info_view::chip_stops`] の添字）。使うたびに
-    /// 停止点の数へ丸める。タブを切り替えると 0 へ戻り、`set_info` では保つ（タグを外した後は
-    /// 同じ位置＝次のチップへ枠が残る）。
+    /// The position of the chip selected by keys (#2611; an index into
+    /// [`info_view::chip_stops`]). Clamped to the number of stops at each use. It returns to 0
+    /// when the tab is switched and is kept by `set_info` (after a tag is removed, the frame stays
+    /// at the same position = the next chip).
     chip_focus: usize,
-    /// タブ見出しの文言（詳細, プレビュー）。ホストは i18n 非依存なので呼び出し側が渡す。
+    /// The wording of the tab headings (Details, Preview). The host is independent of i18n, so
+    /// the caller passes them.
     tab_labels: (String, String),
-    /// 支援技術へ前回通知した時点の署名（#2612）。変化があったときだけ WinEvent を送る。
+    /// The signature at the time assistive technology was last notified (#2612). A WinEvent is
+    /// sent only when there is a change.
     last_a11y: crate::presentation::accessibility::bar::BarSignature,
-    /// 主窓の右ドックに敷かれているか（#1443）。偽＝フローティングの別窓
-    /// （[`super::preview_window`]）の中。左端の区切り線（ドックと一覧の境目）は docked の
-    /// ときだけ描く。
+    /// Whether it is laid in the right dock of the main window (#1443). False = inside the
+    /// floating window ([`super::preview_window`]). The divider line at the left edge (the
+    /// boundary between the dock and the list) is drawn only when docked.
     docked: bool,
 }
 
-/// 自前で作った DIB の所有ハンドル（#1488）。
+/// The owning handle of a DIB we made ourselves (#1488).
 ///
-/// 元画像の `HBITMAP` は `PreviewBitmap` が所有していて、こちらは**向きを変えるたびに作り直す
-/// 2 枚目**なので、解放の責任がホスト側にある。`Drop` 1 か所へ寄せておけば、差し替えは
-/// `state.rotated = Some(new)` の代入だけで旧ハンドルが落ちる（#1126 のフォント束と同じ型）。
+/// The `HBITMAP` of the original image is owned by `PreviewBitmap`, and this is the **second image
+/// rebuilt every time the orientation changes**, so the responsibility for releasing it is on the
+/// host side. If it is confined to one `Drop`, a replacement drops the old handle with just the
+/// assignment `state.rotated = Some(new)` (the same pattern as the font bundle of #1126).
 struct OwnedDib {
     hbitmap: HBITMAP,
     width: i32,
@@ -498,7 +547,7 @@ struct OwnedDib {
 impl Drop for OwnedDib {
     fn drop(&mut self) {
         if !self.hbitmap.0.is_null() {
-            // SAFETY: `CreateDIBSection` が返し、このラッパだけが持っているハンドル。
+            // SAFETY: A handle returned by `CreateDIBSection` and held only by this wrapper.
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(self.hbitmap.0));
             }
@@ -507,27 +556,28 @@ impl Drop for OwnedDib {
 }
 
 impl HostState {
-    /// `ctl` がこのホストが作った子コントロールか（`WM_CTLCOLOR*` の振り分け）。
+    /// Whether `ctl` is a child control this host created (the dispatch of `WM_CTLCOLOR*`).
     fn owns_control(&self, ctl: HWND) -> bool {
         self.text_body.as_ref().is_some_and(|b| b.hwnd() == ctl)
             || self.find.as_ref().is_some_and(|f| f.input_hwnd() == ctl)
     }
 
-    /// テキストを映しているか（検索できるか）。
+    /// Whether text is shown (whether it can be searched).
     fn shows_text(&self) -> bool {
         matches!(self.content, PreviewContent::Text(_))
     }
 
-    /// 画像を映しているか（回転・反転・倍率の操作が効くか、#1488）。
+    /// Whether an image is shown (whether the rotate / flip / zoom operations take effect, #1488).
     fn shows_image(&self) -> bool {
         matches!(self.content, PreviewContent::Image(_))
     }
 
-    /// いま描くべき画像（ハンドルと実寸）。向きを変えていれば並べ替えた DIB を返す。
+    /// The image to draw now (the handle and its actual size). If the orientation was changed, it
+    /// returns the reordered DIB.
     ///
-    /// **描画（[`draw_image`]）と幾何（[`image_geometry`]）は必ずここから引く。** 別々に
-    /// 「元か回転済みか」を判断すると、絵は回っているのにズームとパンの枠だけ元の縦横で
-    /// 効く、という食い違いが出る。
+    /// **Drawing ([`draw_image`]) and geometry ([`image_geometry`]) must always take it from
+    /// here.** If each decided "original or rotated" separately, a mismatch would appear: the
+    /// picture is rotated but the zoom and pan bounds act on the original width and height.
     fn displayed_image(&self) -> Option<(HBITMAP, i32, i32)> {
         let PreviewContent::Image(bmp) = &self.content else {
             return None;
@@ -545,23 +595,26 @@ impl HostState {
 
 impl Drop for HostState {
     fn drop(&mut self) {
-        // ハンドラーを先に解放（Unload）してからフォントを片付ける（#849）。フォント自体の
-        // 解放は `fonts` の drop（このあとフィールド順に走る）が担う。
+        // Release the handler first (Unload), then clean up the fonts (#849). The release of the
+        // fonts themselves is carried by the drop of `fonts` (which runs afterwards, in field
+        // order).
         self.active_handler = None;
     }
 }
 
-/// プレビュー描画ホスト。所有する子ウィンドウ（`hwnd`）へ内容を描画する。
+/// The preview drawing host. Draws the content into the child window it owns (`hwnd`).
 pub struct PreviewHost {
     hwnd: HWND,
-    /// ウィンドウが所有する状態への生ポインタ（`WM_DESTROY` で解放）。UI スレッド上でのみ参照する。
+    /// A raw pointer to the state the window owns (released in `WM_DESTROY`). Referenced only on
+    /// the UI thread.
     state: *mut HostState,
     visible: bool,
 }
 
 impl PreviewHost {
-    /// 親ウィンドウの子として非表示で生成する。配色は呼び出し側が現在のテーマから導出して渡す
-    /// （#1109。ホストは遅延生成されるため、`apply_theme` の配布だけでは初回描画に間に合わない）。
+    /// Creates it hidden as a child of the parent window. The caller derives the colors from the
+    /// current theme and passes them (#1109. The host is created lazily, so the distribution of
+    /// `apply_theme` alone would not arrive in time for the first paint).
     pub fn create(parent: HWND, colors: PreviewColors) -> windows::core::Result<Self> {
         ensure_class_registered();
         let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
@@ -577,7 +630,8 @@ impl PreviewHost {
             fonts: HostFonts::for_dpi(dpi),
             colors,
             dpi,
-            // 子は `WM_NCCREATE` の後（＝ホストの HWND が確定してから）作るので、ここでは空で置く。
+            // The children are created after `WM_NCCREATE` (i.e. once the HWND of the host is
+            // settled), so they are left empty here.
             text_body: None,
             find: None,
             find_index: None,
@@ -598,8 +652,9 @@ impl PreviewHost {
                 Default::default(),
                 CLASS_NAME,
                 w!(""),
-                // WS_CLIPCHILDREN: ハンドラーがホスト内へ作る子ウィンドウ領域を自前の背景描画で
-                // 上書きしないようにする（PDF 等の描画とちらつきの競合を避ける）。
+                // WS_CLIPCHILDREN: keeps our own background drawing from overwriting the area of
+                // the child window the handler creates inside the host (avoids a conflict with
+                // the rendering of PDF and so on, and flicker).
                 WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 0,
                 0,
@@ -612,12 +667,13 @@ impl PreviewHost {
             )?
         };
         Self::apply_accessible_name_to(hwnd, SidePaneTab::Preview);
-        // WM_NCCREATE で USERDATA にセットされた生ポインタを取り戻して保持する。
+        // Take back and keep the raw pointer set into USERDATA in WM_NCCREATE.
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HostState };
-        // 本文の EDIT と検索の帯を作る（#1362）。どちらも非表示で始まり、内容が Text になった
-        // ときとキーで開かれたときにそれぞれ現れる。
+        // Create the EDIT of the body and the find bar (#1362). Both start hidden, and appear when
+        // the content becomes Text and when opened by a key, respectively.
         //
-        // SAFETY: `state` はウィンドウが所有する生存中の Box を指す。UI スレッド上でのみ触れる。
+        // SAFETY: `state` points to the live Box that the window owns. Touched only on the UI
+        // thread.
         if !state.is_null() {
             unsafe {
                 let s = &mut *state;
@@ -647,14 +703,16 @@ impl PreviewHost {
         self.hwnd
     }
 
-    /// 支援技術向けの名前（#802）を、映しているタブに合わせて載せる（#2618）。このクラスは
-    /// ウィンドウテキストを描画しない。
+    /// Sets the name for assistive technology (#802) to match the tab being shown (#2618). This
+    /// class does not draw window text.
     ///
-    /// **生成時・タブ切替・ロケール切替（#1667）の 3 本がここを通る。** 名前が実際に変わった
-    /// ときだけ `EVENT_OBJECT_NAMECHANGE` を送り、既に読み上げたペインの名前を読み直させる。
+    /// **Creation, a tab switch and a locale switch (#1667) — three routes — pass through here.**
+    /// It sends `EVENT_OBJECT_NAMECHANGE` only when the name actually changed, to have the name of
+    /// the pane that was already read aloud read again.
     ///
-    /// ホストの状態を借用していない場所から呼ぶ（WinEvent フックはインプロセスで同期的に走り得て、
-    /// その中で［詳細］の provider が状態を読み返す。`accessibility::bar::emit` と同じ理由）。
+    /// Call it from a place that does not borrow the state of the host (a WinEvent hook can run
+    /// synchronously in-process, and within it the provider of [Details] reads the state back; the
+    /// same reason as `accessibility::bar::emit`).
     fn apply_accessible_name_to(hwnd: HWND, tab: SidePaneTab) {
         let name = pane_accessible_name(tab);
         if crate::presentation::accessibility::accessible_name(hwnd) == name {
@@ -673,26 +731,29 @@ impl PreviewHost {
         NAME_CHANGES_SENT.with(|n| n.set(n.get() + 1));
     }
 
-    /// 映しているタブ。状態が無ければ生成時の既定（`Preview`）。
+    /// The tab being shown. If there is no state, the default at creation (`Preview`).
     fn current_tab(&self) -> SidePaneTab {
         if self.state.is_null() {
             return SidePaneTab::Preview;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。読むだけで借用を残さない。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread). It only reads
+        // and leaves no borrow behind.
         unsafe { (*self.state).tab }
     }
 
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。名前は映しているタブの
-    /// もの（#2618）——固定のキーで載せ直すと、［詳細］表示中の言語切替で「プレビュー」へ戻る。
+    /// Sets the name for assistive technology (#802) again in the current locale (#1667). The name
+    /// is that of the tab being shown (#2618) — setting it again with a fixed key would return to
+    /// "Preview" on a language switch while [Details] is shown.
     ///
-    /// 検索バーのプレースホルダーもロケールで変わるので同じ 1 点で載せ直す。呼び出し口を
-    /// 分けると、locale_controller 側に足し忘れたときプレースホルダーだけ旧ロケールで残る。
+    /// The placeholder of the find bar also changes with the locale, so it is set again at the same
+    /// single point. If the call sites were split, then when one is forgotten on the
+    /// locale_controller side only the placeholder would remain in the old locale.
     pub fn apply_accessible_name(&self) {
         Self::apply_accessible_name_to(self.hwnd, self.current_tab());
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             if let Some(find) = (*self.state).find.as_ref() {
                 find.apply_cue_banner();
@@ -704,16 +765,17 @@ impl PreviewHost {
         self.visible
     }
 
-    /// `hwnd` がこのペインのどこにフォーカスを持っているか（#1362）。ペインの外なら `None`。
+    /// Where in this pane `hwnd` holds the focus (#1362). `None` if it is outside the pane.
     ///
-    /// キーの振り分け（`KeyEventFilter`）と `Tab` 巡回の当たり判定がここを引く。**本文と検索の
-    /// 入力欄を分ける**のが要点で、両者を「プレビュー」の 1 つに畳むと、検索語に `/` や英字を
-    /// 打てなくなる（本文側のキーとして横取りされる）。
+    /// The key dispatch (`KeyEventFilter`) and the hit test of the `Tab` cycle look it up here.
+    /// **Separating the body from the input field of the search** is the point: if the two were
+    /// merged into the single "Preview", `/` and letters could not be typed into the search word
+    /// (they would be intercepted as keys of the body side).
     pub fn focus_kind(&self, hwnd: HWND) -> Option<PreviewFocus> {
         if hwnd.is_invalid() || self.state.is_null() {
             return None;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         let state = unsafe { &*self.state };
         if state
             .find
@@ -728,38 +790,40 @@ impl PreviewHost {
         None
     }
 
-    /// 検索の帯を開く（テスト専用）。
+    /// Opens the find bar (test only).
     ///
-    /// 実機の入口はキー（`/` → [`NFPV_OPEN_FIND`]）だけだが、`KeyEventFilter` の
-    /// 「帯に居るときの振り分け」を固定するテストは**帯が開いた状態の実 HWND**を要る。
+    /// The only entry point on a real machine is a key (`/` → [`NFPV_OPEN_FIND`]), but a test that
+    /// pins down the "dispatch while in the bar" of `KeyEventFilter` needs **a real HWND with the
+    /// bar open**.
     #[cfg(test)]
     pub fn open_find_for_test(&mut self) {
-        // SAFETY: focus_kind と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as focus_kind (serialized with WM_PAINT on the UI thread).
         unsafe { open_find(self.hwnd) };
     }
 
-    /// 検索の入力欄の HWND（テスト専用）。
+    /// The HWND of the input field of the search (test only).
     #[cfg(test)]
     pub fn find_input_hwnd_for_test(&self) -> Option<HWND> {
         if self.state.is_null() {
             return None;
         }
-        // SAFETY: focus_kind と同じ。
+        // SAFETY: Same as focus_kind.
         unsafe { (*self.state).find.as_ref().map(|f| f.input_hwnd()) }
     }
 
-    /// 本文 EDIT の HWND（テスト専用）。`KeyEventFilter` の `ActiveControl::Preview` レーンを
-    /// 実 HWND で固定するテストが要る。
+    /// The HWND of the body EDIT (test only). A test that pins down the `ActiveControl::Preview`
+    /// lane of `KeyEventFilter` with a real HWND needs it.
     #[cfg(test)]
     pub fn body_hwnd_for_test(&self) -> Option<HWND> {
         if self.state.is_null() {
             return None;
         }
-        // SAFETY: focus_kind と同じ。
+        // SAFETY: Same as focus_kind.
         unsafe { (*self.state).text_body.as_ref().map(|b| b.hwnd()) }
     }
 
-    /// 本文のキー処理が見る状態（#1362）。ホストの外へ出すのはこの 2 つだけ。
+    /// The state that the key handling of the body looks at (#1362). These two are all that is
+    /// exposed outside the host.
     pub fn body_key_state(
         &self,
     ) -> crate::presentation::keyboard::handlers::preview::PreviewBodyState {
@@ -775,7 +839,7 @@ impl PreviewHost {
                 floating_window: None,
             };
         }
-        // SAFETY: focus_kind と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as focus_kind (serialized with WM_PAINT on the UI thread).
         let state = unsafe { &*self.state };
         let (chips, chip_removable) = unsafe { chip_key_state(self.hwnd, state) };
         PreviewBodyState {
@@ -792,36 +856,36 @@ impl PreviewHost {
         }
     }
 
-    /// IPreviewHandler の生成を待っているか（#1363。まだ「読み込み中」を映している）。
-    /// スライドショーはこの間は次へ送らない。
+    /// Whether it is waiting for an IPreviewHandler to be created (#1363; it still shows
+    /// "Loading…"). The slideshow does not advance to the next one during this time.
     pub fn is_awaiting_handler(&self) -> bool {
         if self.state.is_null() {
             return false;
         }
-        // SAFETY: state はウィンドウが所有する生存中の Box を指す（UI スレッドのみ）。
+        // SAFETY: `state` points to the live Box that the window owns (UI thread only).
         unsafe {
             let state = &*self.state;
-            // 保留中（#2482）もまだ「読み込み中」を映している。
+            // A held-back one (#2482) still shows "Loading…" too.
             state.pending_handler.is_some()
                 || state.active_handler.as_ref().is_some_and(|h| !h.shown)
         }
     }
 
-    /// 画像を映しているか（#1488）。右クリックメニューの枝分かれに使う。
+    /// Whether an image is shown (#1488). Used to branch the right-click menu.
     pub fn shows_image(&self) -> bool {
         if self.state.is_null() {
             return false;
         }
-        // SAFETY: `body_key_state` と同じ（UI スレッド上でのみ）。
+        // SAFETY: Same as `body_key_state` (on the UI thread only).
         unsafe { (*self.state).shows_image() }
     }
 
-    /// テキストを映していて、矩形か線形のどちらかの選択があるか（#2003）。
+    /// Whether text is shown and there is either a rectangular or a linear selection (#2003).
     pub fn has_text_selection(&self) -> bool {
         if self.state.is_null() {
             return false;
         }
-        // SAFETY: `body_key_state` と同じ（UI スレッド上でのみ）。
+        // SAFETY: Same as `body_key_state` (on the UI thread only).
         unsafe {
             let state = &*self.state;
             state.shows_text()
@@ -832,15 +896,17 @@ impl PreviewHost {
         }
     }
 
-    /// 本文の選択（矩形が優先、無ければ線形）をクリップボードへ載せる（#1362/#2003）。
+    /// Puts the selection of the body (the rectangle takes priority, otherwise the linear one) on
+    /// the clipboard (#1362/#2003).
     ///
-    /// 矩形は自前で [`crate::presentation::itemviews::clipboard::set_clipboard_text`] を呼ぶので
-    /// 成否を区別できるが、線形は EDIT の `WM_COPY` に委ねるため常に成功扱いになる。
+    /// The rectangle calls [`crate::presentation::itemviews::clipboard::set_clipboard_text`]
+    /// itself, so success and failure can be told apart, but the linear one is left to the EDIT's
+    /// `WM_COPY`, so it is always treated as a success.
     pub fn copy_text_selection(&self) -> CopyTextOutcome {
         if self.state.is_null() {
             return CopyTextOutcome::NotText;
         }
-        // SAFETY: `body_key_state` と同じ（UI スレッド上でのみ）。
+        // SAFETY: Same as `body_key_state` (on the UI thread only).
         unsafe {
             let state = &*self.state;
             if !state.shows_text() {
@@ -866,29 +932,31 @@ impl PreviewHost {
         }
     }
 
-    /// 画像の向き・倍率を変える（#1488）。コマンド側（`PreviewController`）の入口。
+    /// Changes the orientation / zoom of the image (#1488). The entry point of the command side
+    /// (`PreviewController`).
     ///
-    /// 戻り値は「適用したか」で、画像を映していなければ `false`。キー側は
-    /// [`NFPV_IMAGE_OP`] を送るが、落ちる先は同じ関数。
+    /// The return value is "whether it was applied", and `false` if no image is shown. The key
+    /// side sends [`NFPV_IMAGE_OP`], but it lands in the same function.
     pub fn apply_image_op(&mut self, op: ImageOp) -> bool {
         if self.state.is_null() {
             return false;
         }
-        // SAFETY: `set_content` と同じ（UI スレッド上でのみ、`WM_PAINT` と直列）。状態は
-        // 自由関数側が `state_of` で取り直す——掴みの解放が `WM_CAPTURECHANGED` を同期で
-        // 起こすので、借用を跨いで持てない。
+        // SAFETY: Same as `set_content` (on the UI thread only, serialized with `WM_PAINT`). The
+        // free function re-fetches the state with `state_of` — releasing the capture synchronously
+        // raises `WM_CAPTURECHANGED`, so a borrow cannot be held across it.
         unsafe { apply_image_op(self.hwnd, op) }
     }
 
-    /// いま映している画像を、**見えている向きのまま**複製して返す（#1488 のクリップボード用）。
+    /// Returns a copy of the image being shown now, **in the orientation it is seen** (#1488, for
+    /// the clipboard).
     ///
-    /// 返すのは `(ピクセル列, 幅, 高さ)` で、並びはトップダウン 32bpp PBGRA。
-    /// 画像を映していないときは `None`。
+    /// It returns `(pixels, width, height)`, laid out as top-down 32bpp PBGRA. `None` when no image
+    /// is shown.
     pub fn image_snapshot(&self) -> Option<(Vec<u32>, i32, i32)> {
         if self.state.is_null() {
             return None;
         }
-        // SAFETY: 上と同じ。
+        // SAFETY: Same as above.
         unsafe {
             let state = &*self.state;
             let (hbmp, w, h) = state.displayed_image()?;
@@ -897,18 +965,21 @@ impl PreviewHost {
         }
     }
 
-    /// 親を付け替える（#1443）。主窓の右ドック（`docked = true`）とフローティングの別窓
-    /// （[`super::preview_window::PreviewWindow`]）の間を行き来する。
+    /// Re-parents it (#1443). It goes back and forth between the right dock of the main window
+    /// (`docked = true`) and the floating window
+    /// ([`super::preview_window::PreviewWindow`]).
     ///
-    /// ホストは作り直さない。内容（画像の DIB・IPreviewHandler・検索の状態）を所有したまま
-    /// 器だけが替わるので、付け替えの前後で同じものを映し続ける。中の IPreviewHandler の窓
-    /// （別プロセスでも）は子ごと一緒に移る。配置と表示は呼び出し側が続けて行う。
+    /// The host is not rebuilt. Only the container changes while it keeps owning the content (the
+    /// DIB of the image, the IPreviewHandler, the state of the search), so it keeps showing the
+    /// same thing before and after the re-parenting. The window of the IPreviewHandler inside (even
+    /// in another process) moves along with its child. The caller then does the placement and
+    /// showing.
     pub fn set_parent(&mut self, parent: HWND, docked: bool) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetParent(self.hwnd, Some(parent));
         }
         if !self.state.is_null() {
-            // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+            // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
             unsafe { (*self.state).docked = docked };
         }
         unsafe {
@@ -916,14 +987,14 @@ impl PreviewHost {
         }
     }
 
-    /// 配置矩形を設定する（親クライアント座標・物理ピクセル）。
+    /// Sets the placement rectangle (parent client coordinates, physical pixels).
     pub fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = MoveWindow(self.hwnd, x, y, width.max(0), height.max(0), true);
         }
     }
 
-    /// 表示/非表示を切り替える。
+    /// Switches between shown and hidden.
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
         unsafe {
@@ -931,25 +1002,28 @@ impl PreviewHost {
         }
     }
 
-    /// テーマ変更時に配色を差し替えて再描画する（`LayoutController::apply_theme_all` から, #1109）。
+    /// Replaces the colors and repaints at a theme change (from
+    /// `LayoutController::apply_theme_all`, #1109).
     ///
-    /// 自身を明示的に無効化する。`apply_theme_all` が親クライアント領域を無効化しても、子ウィンドウは
-    /// 別ウィンドウなので `WM_PAINT` が来ず、次の偶発的な再描画まで旧色が残ってしまう。
+    /// It invalidates itself explicitly. Even if `apply_theme_all` invalidates the parent's client
+    /// area, a child window is a separate window, so no `WM_PAINT` comes and the old colors would
+    /// remain until the next incidental repaint.
     ///
-    /// [`IPreviewHandler`] がホストしている実プレビュー内容（PDF 等, #849）の配色はハンドラー側の
-    /// 領分で、ここでは扱わない。
+    /// The colors of the real preview content hosted by an [`IPreviewHandler`] (PDF and so on,
+    /// #849) are the handler's domain and are not handled here.
     pub fn apply_theme(&mut self, colors: PreviewColors) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             let state = &mut *self.state;
             state.colors = colors;
-            // 子コントロールの地は `WM_CTLCOLOREDIT` がこのブラシを返して塗る。差し替えで旧ハンドルが
-            // drop され解放される（#1362）。
+            // `WM_CTLCOLOREDIT` returns this brush to paint the background of the child controls.
+            // The replacement drops and releases the old handle (#1362).
             state.field_brush = BgBrush::new(colors.bg);
-            // スクロールバーと枠は `WM_CTLCOLOREDIT` では変えられないので明暗を配り直す。
+            // The scrollbar and the border cannot be changed with `WM_CTLCOLOREDIT`, so the
+            // light/dark mode is distributed again.
             if let Some(body) = state.text_body.as_ref() {
                 body.apply_theme(colors.dark);
             }
@@ -960,21 +1034,24 @@ impl PreviewHost {
         }
     }
 
-    /// DPI 変更時にスケールを差し替えて再描画する（`LayoutController::apply_theme_all` から, #1126）。
+    /// Replaces the scale and repaints at a DPI change (from `LayoutController::apply_theme_all`,
+    /// #1126).
     ///
-    /// `dpi` は文字サイズだけでなく、余白・メタアイコン・行高・詳細ストリップ高（＝内容領域の
-    /// 下端）の算出にも入るため、追随しないとレイアウトごとずれる。フォントは新しい DPI で
-    /// 作り直す（[`HostFonts::update_dpi`] が旧ハンドルを解放する）。
+    /// `dpi` enters not only the text size but also the computation of the margin, the meta icon,
+    /// the row height and the details strip height (= the bottom edge of the content area), so
+    /// without following it the whole layout shifts. The fonts are rebuilt at the new DPI
+    /// ([`HostFonts::update_dpi`] releases the old handles).
     ///
-    /// 変化が無いときは何もしない。`apply_theme_all` は `WM_SETTINGCHANGE` / `WM_THEMECHANGED`
-    /// など DPI と無関係な経路からも通るので、そのたびにフォントを作り直さない。
+    /// It does nothing when there is no change. `apply_theme_all` is also reached from routes
+    /// unrelated to the DPI, such as `WM_SETTINGCHANGE` / `WM_THEMECHANGED`, so the fonts are not
+    /// rebuilt each time.
     pub fn update_dpi(&mut self, dpi: u32) {
         if self.state.is_null() {
             return;
         }
-        // `create` と同じ下限クランプ。0 が来るとフォント高が既定サイズに落ちる。
+        // The same lower clamp as `create`. If 0 comes, the font height falls to the default size.
         let dpi = dpi.max(96);
-        // SAFETY: apply_theme と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as apply_theme (serialized with WM_PAINT on the UI thread).
         unsafe {
             let state = &mut *self.state;
             if state.dpi == dpi {
@@ -982,8 +1059,9 @@ impl PreviewHost {
             }
             state.dpi = dpi;
             state.fonts.update_dpi(dpi);
-            // 子コントロールへも新しいフォントを配る。`update_dpi` が旧ハンドルを解放したあとなので、
-            // ここを飛ばすと EDIT が解放済みのフォントを掴んだままになる（#1362）。
+            // Distribute the new fonts to the child controls as well. `update_dpi` has already
+            // released the old handles, so skipping this would leave the EDIT holding a released
+            // font (#1362).
             if let Some(body) = state.text_body.as_ref() {
                 body.set_font(state.fonts.mono);
             }
@@ -991,55 +1069,64 @@ impl PreviewHost {
                 find.set_font(state.fonts.ui);
             }
             layout_children(self.hwnd, state);
-            // 子ウィンドウなので親の無効化は伝播しない（#1109）。自身を明示的に無効化する。
+            // This is a child window, so the invalidation of the parent does not propagate
+            // (#1109). Invalidate it explicitly.
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    /// 描画内容を差し替えて再描画を要求する。旧内容（画像ハンドル等）はここで drop され解放される。
+    /// Replaces the drawn content and requests a repaint. The old content (an image handle and so
+    /// on) is dropped and released here.
     ///
-    /// [`PreviewContent::Handler`] を受けた場合は専用のワーカースレッドに IPreviewHandler の生成と
-    /// `DoPreview` を始めさせ、**待たずに**「読み込み中」を出す（#1363）。完了は
-    /// [`handler_session::NFPV_HANDLER_DONE`] で届き、失敗なら `fallback`、締切までに届かなければ
-    /// `unresponsive_fallback`（どちらもメタ表示）へ落とす。
-    /// いずれの内容へ切り替える場合も、まず旧ハンドラーを手放す（`Unload` を投函する）。
+    /// When a [`PreviewContent::Handler`] is received, a dedicated worker thread is made to start
+    /// creating the IPreviewHandler and `DoPreview`, and "Loading…" is shown **without waiting**
+    /// (#1363). The completion arrives as [`handler_session::NFPV_HANDLER_DONE`]; on failure it
+    /// falls to `fallback`, and if it does not arrive by the deadline, to `unresponsive_fallback`
+    /// (both are the meta display). Whichever content it switches to, it first releases the old
+    /// handler (posts `Unload`).
     pub fn set_content(&mut self, content: PreviewContent) {
         if self.state.is_null() {
             return;
         }
-        // 内容が差し替わればドラッグの掴みも終わる。**捕捉の解放まで行う**——ここで印だけを
-        // 消すと `WM_LBUTTONUP` の解放条件が偽になり、捕捉が残ってクリックがすべてこの窓へ
-        // 吸われる（#1362 から在った穴。#1488 で `release_pan_grab` へ寄せた）。状態を握る前に
-        // 済ませるのは、`ReleaseCapture` が同期で `WM_CAPTURECHANGED` を起こすため。
-        // SAFETY: UI スレッド上でのみ。
+        // When the content is replaced, the drag grab ends too. **It goes as far as releasing the
+        // capture** — if only the mark were cleared here, the release condition of `WM_LBUTTONUP`
+        // would become false, the capture would remain, and every click would be absorbed by this
+        // window (a hole present since #1362; moved into `release_pan_grab` in #1488). It is done
+        // before taking hold of the state because `ReleaseCapture` raises `WM_CAPTURECHANGED`
+        // synchronously.
+        // SAFETY: On the UI thread only.
         unsafe { release_pan_grab(self.hwnd) };
-        // SAFETY: state はウィンドウが所有する生存中の Box を指す。UI スレッド上でのみ触れ、
-        // WM_PAINT・WM_SIZE と直列するため排他は不要。
+        // SAFETY: `state` points to the live Box that the window owns. It is touched only on the UI
+        // thread and is serialized with WM_PAINT and WM_SIZE, so no exclusion is needed.
         unsafe {
             let state = &mut *self.state;
-            // 内容差し替え時は必ず旧ハンドラーを手放してから進める（Drop で holder を隠し、
-            // Unload をワーカーへ投函する。待たない、#1363）。
+            // When the content is replaced, always release the old handler before going on (Drop
+            // hides the holder and posts Unload to the worker. It does not wait, #1363).
             state.handler_sessions.release_current();
             state.active_handler = None;
             state.pending_handler = None;
-            // 別のファイルを映すので、前の内容に対する操作の状態は持ち越さない（#1362）。
-            // 画像はフィットへ、検索は閉じて語も捨てる。
+            // Another file is shown, so the operation state for the previous content is not
+            // carried over (#1362). The image returns to fit, and the search closes and drops
+            // its word too.
             //
-            // **照合用の表も必ずここで捨てる**（#2002）。本文が入れ替わったのに前の本文の表が
-            // 残っていると、検索が「いま映っていない文字列」の位置を返し、選択がまるで別の
-            // 場所に付く。捨てる先は下の `find.close()` でも同じだが、内容の差し替えは帯を
-            // 開いていなくても起きるのでここでも落とす。
+            // **The table for matching is always dropped here, too** (#2002). If the table of the
+            // previous body remained after the body was replaced, the search would return
+            // positions in "a string that is not shown now", and the selection would land in a
+            // completely different place. The `find.close()` below drops it as well, but the
+            // content is replaced even when the bar is not open, so it is dropped here too.
             state.find_index = None;
             state.image.reset();
-            // ドラッグの掴みは上の `release_pan_grab` が捕捉ごと落としている。
-            // 向きも持ち越さない（#1488）。**並べ替えた DIB もここで必ず落とす**——次の内容が
-            // 画像でなければ作り直す機会が無く、映していない絵のぶんのメモリ（元画像と同じ大きさ）
-            // を抱えたままになる。
+            // The drag grab has been dropped, capture included, by `release_pan_grab` above.
+            // The orientation is not carried over either (#1488). **The reordered DIB is also
+            // always dropped here** — if the next content is not an image there is no chance to
+            // rebuild it, and memory for a picture that is not shown (the same size as the
+            // original image) would stay held.
             state.orientation = Orientation::IDENTITY;
             state.rotated = None;
-            // **閉じる帯にフォーカスがあったかを憶えておく。** 隠したウィンドウはフォーカスを
-            // 手放すだけで誰にも渡さないので、引き取らないとキーがどこへも届かなくなる。
-            // 引き取り自体は新しい内容が決まってから行う（後段の `restore_focus`）。
+            // **Remember whether the bar being closed had the focus.** A hidden window merely
+            // gives up the focus and hands it to no one, so unless it is taken over, keys reach
+            // nowhere. The takeover itself is done once the new content is decided (the later
+            // `restore_focus`).
             let find_had_focus = state
                 .find
                 .as_ref()
@@ -1068,7 +1155,8 @@ impl PreviewHost {
                             fallback,
                             unresponsive_fallback,
                         },
-                        // 保留（#2482）されると後で呼ばれるので、要るものは持ち込む。
+                        // If it is held back (#2482) it is called later, so bring in what it
+                        // needs.
                         move |rect| {
                             Box::new(handler_session::ComLoader {
                                 host: host.0 as isize,
@@ -1080,18 +1168,20 @@ impl PreviewHost {
                         std::time::Instant::now(),
                     );
                 }
-                // 本文は EDIT へ流し込む（#1362）。**照合対象は正規化後の 1 本**にする——
-                // EDIT が持つ文字列と検索が数える文字列がずれると、選択が別の場所に付く。
+                // The body is poured into the EDIT (#1362). **The target of matching is the single
+                // normalized string** — if the string the EDIT holds and the string the search
+                // counts drift apart, the selection lands in a different place.
                 PreviewContent::Text(body) => {
                     let normalized = text_body::to_edit_text(&body);
                     if let Some(edit) = state.text_body.as_ref() {
                         edit.set_text(&normalized);
-                        // 前のファイルの選択位置とスクロールを持ち越さない。
+                        // Do not carry over the selection position and scroll of the previous file.
                         edit.select(0, 0);
                     }
-                    // **正規化後の 1 本だけを持つ。** 元の本文も憶えておくと、EDIT が表示している
-                    // 文字列と検索が数える文字列が別物になり、選択が `\n` 1 個につき 1 単位ずつ
-                    // 手前へずれる。
+                    // **Hold only the single normalized string.** If the original body were also
+                    // remembered, the string the EDIT displays and the string the search counts
+                    // would be different things, and the selection would shift earlier by one unit
+                    // per `\n`.
                     state.content = PreviewContent::Text(normalized);
                 }
                 other => {
@@ -1099,35 +1189,40 @@ impl PreviewHost {
                 }
             }
             sync_children(self.hwnd, state);
-            // **フォーカスの引き取りは子の出し入れが済んでから。** `SetFocus` は同期で
-            // `WM_SETFOCUS` を起こし、その中の判定は `state.content` を読む。内容を更新する前に
-            // 呼ぶと「旧内容がテキスト」の判断で本文の EDIT へ渡り、直後の `sync_children` が
-            // その EDIT を隠してフォーカスが消える（テキスト → 画像へ切り替わる経路）。
+            // **Take over the focus only after the showing and hiding of the children is done.**
+            // `SetFocus` raises `WM_SETFOCUS` synchronously, and the decision inside it reads
+            // `state.content`. Calling it before the content is updated would pass the focus to the
+            // EDIT of the body on the judgment "the old content is text", and the `sync_children`
+            // right after would hide that EDIT and the focus would vanish (the route that switches
+            // from text to an image).
             if find_had_focus {
-                // 新しい内容がテキストなら `WM_SETFOCUS` が本文の EDIT へ送り直し、
-                // そうでなければホスト自身が持つ。
+                // If the new content is text, `WM_SETFOCUS` forwards it again to the EDIT of the
+                // body; otherwise the host itself holds it.
                 let _ = SetFocus(Some(self.hwnd));
             }
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    /// 派生キャッシュ——検索の照合表（#2002）と、回転した画像の DIB（#1488）——を手放す。
-    /// 表示中の内容には触れない。
+    /// Releases the derived caches — the matching table of the search (#2002) and the DIB of the
+    /// rotated image (#1488). It does not touch the content being shown.
     ///
-    /// どちらも元の内容からいつでも作り直せる写しでありながら、大きい。表は本文の最大 8 倍
-    /// （1 バイト文字の本文で `char` 4B + `u32` 4B）、回転した DIB は元画像と同じ大きさ
-    /// （上限の 4000 万画素なら 160MB）。通常は内容が変わるとき（`set_content`）に落ちるが、
-    /// **ペインを閉じる経路はそこを通らない**ので、そこから明示的に呼ぶための入口。
-    /// 次に必要になれば `open_find` と `apply_image_op` がそれぞれ組み直す。
+    /// Both are copies that can be rebuilt from the original content at any time, yet they are
+    /// large. The table is up to 8 times the body (`char` 4B + `u32` 4B for a body of 1-byte
+    /// characters), and the rotated DIB is the same size as the original image (160MB at the limit
+    /// of 40 million pixels). They normally go when the content changes (`set_content`), but
+    /// **the route that closes the pane does not pass through there**, so this is the entry point
+    /// to call explicitly from it. When needed next, `open_find` and `apply_image_op` rebuild them
+    /// respectively.
     ///
-    /// **向きも一緒に戻す。** キャッシュだけ捨てて `orientation` を残すと、開き直したときに
-    /// 「回っているはずの向き」と「元のまま描かれる絵」が食い違い、次の 1 操作ぶんずれる。
+    /// **The orientation is returned together.** If only the caches were dropped and `orientation`
+    /// left, then on reopening "the orientation that should be rotated" and "the picture drawn
+    /// as the original" would disagree, and it would be off by one operation.
     pub fn release_derived_caches(&mut self) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             let state = &mut *self.state;
             state.find_index = None;
@@ -1136,15 +1231,16 @@ impl PreviewHost {
         }
     }
 
-    /// 映すタブを切り替える（#1507）。`Details` の間は内容を描かず、本文の EDIT も隠す。
+    /// Switches the tab to show (#1507). While it is `Details`, the content is not drawn and the
+    /// EDIT of the body is hidden too.
     ///
-    /// 内容の手放し（ハンドラーの holder・検索バーを詳細に重ねない）は呼び出し側が
-    /// [`set_content`](Self::set_content) で済ませてから呼ぶ。
+    /// The caller finishes releasing the content (so that the holder of the handler and the find
+    /// bar do not overlap the details) with [`set_content`](Self::set_content) before calling.
     pub fn set_tab(&mut self, tab: SidePaneTab) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             let state = &mut *self.state;
             state.tab = tab;
@@ -1152,63 +1248,72 @@ impl PreviewHost {
             sync_children(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
-        // ペインの名前もタブに合わせる（#2618）。状態の借用を手放してから（通知の中で読み返される）。
+        // Match the name of the pane to the tab as well (#2618). After releasing the borrow of the
+        // state (it is read back inside the notification).
         Self::apply_accessible_name_to(self.hwnd, tab);
     }
 
-    /// 詳細タブに描く内容を差し替える（#1507）。`None` で見出しも行も描かない。
+    /// Replaces the content drawn on the Details tab (#1507). With `None`, neither the heading nor
+    /// the rows are drawn.
     pub fn set_info(&mut self, info: Option<InfoView>) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             (*self.state).info = info;
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    /// タブ見出しの文言を差し替える（#1507）。生成時とロケール切替の両方で呼ぶ。
+    /// Replaces the wording of the tab headings (#1507). Called both at creation and at a locale
+    /// switch.
     pub fn set_tab_labels(&mut self, details: String, preview: String) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             (*self.state).tab_labels = (details, preview);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    /// 下部の詳細情報を差し替えて再描画を要求する（#796）。`None` で詳細ストリップを消す。
-    /// 内容プレビュー（`set_content`）とは独立に更新でき、選択直後に同期で呼べる。
+    /// Replaces the detail information at the bottom and requests a repaint (#796). With `None`,
+    /// the details strip is removed. It can be updated independently of the content preview
+    /// (`set_content`) and can be called synchronously right after a selection.
     pub fn set_details(&mut self, details: Option<PreviewDetails>) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             let state = &mut *self.state;
             state.details = details;
-            // 詳細ストリップの高さが変わると内容領域の下端も動く。本文の EDIT を追随させないと
-            // 詳細の上へはみ出したまま残る（#1362）。
+            // When the height of the details strip changes, the bottom edge of the content area
+            // moves too. Unless the EDIT of the body follows, it stays sticking out over the
+            // details (#1362).
             layout_children(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
     }
 
-    /// 詳細情報の 1 行を、同じラベルがあれば差し替え、無ければ末尾へ足す（#1361）。
+    /// Replaces one row of the detail information if the same label exists, otherwise appends it
+    /// at the end (#1361).
     ///
-    /// 詳細ストリップは選択と同時に組み立てる（[`set_details`](Self::set_details)）が、文字コードは
-    /// 内容の復号が終わって初めて分かり、そのあと利用者の指定で何度も変わる。行ごとに後から
-    /// 更新できるようにして、そのたびに詳細全体を組み直さずに済ませる。
+    /// The details strip is assembled together with the selection
+    /// ([`set_details`](Self::set_details)), but the character encoding becomes known only after
+    /// the decoding of the content is done, and then changes many times at the user's request. By
+    /// making it possible to update row by row afterwards, the whole details need not be rebuilt
+    /// each time.
     ///
-    /// 詳細を持たない状態（フォルダー情報・複数選択ダイジェスト）では何もしない。
+    /// It does nothing in a state without details (folder information, the multi-selection
+    /// digest).
     pub fn upsert_detail_row(&mut self, label: String, value: String) {
         if self.state.is_null() {
             return;
         }
-        // SAFETY: set_content と同じ（UI スレッド上で WM_PAINT と直列）。
+        // SAFETY: Same as set_content (serialized with WM_PAINT on the UI thread).
         unsafe {
             let state = &mut *self.state;
             let Some(details) = state.details.as_mut() else {
@@ -1218,7 +1323,7 @@ impl PreviewHost {
                 Some(row) => row.1 = value,
                 None => details.rows.push((label, value)),
             }
-            // 行が増えるとストリップが高くなるので、`set_details` と同じく子を追随させる。
+            // More rows make the strip taller, so make the children follow as `set_details` does.
             layout_children(self.hwnd, state);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
@@ -1227,16 +1332,17 @@ impl PreviewHost {
 
 impl Drop for PreviewHost {
     fn drop(&mut self) {
-        // DestroyWindow → WM_DESTROY で HostState の Box が解放される。以後 state は使用しない。
+        // DestroyWindow → WM_DESTROY releases the Box of HostState. `state` is not used after
+        // this.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-/// 等幅フォントを DPI スケールで生成する。失敗時は `None`。
+/// Creates the monospaced font scaled by the DPI. `None` on failure.
 fn create_mono_font(dpi: u32) -> Option<HFONT> {
-    // 96 DPI 基準で 13px 相当。
+    // Equivalent to 13px at the 96 DPI base.
     let height = -(13 * dpi as i32 / 96);
     let face = w!("Consolas");
     let font = unsafe {
@@ -1260,14 +1366,16 @@ fn create_mono_font(dpi: u32) -> Option<HFONT> {
     if font.0.is_null() { None } else { Some(font) }
 }
 
-/// 詳細情報（見出し/ラベル/値）用の UI フォントを DPI スケールで生成する。失敗時は `None`。
-/// `style` は `Body` か、タブの選択表示に使う `BodyStrong`（#1507）。
+/// Creates the UI font for the detail information (heading / label / value) scaled by the DPI.
+/// `None` on failure. `style` is `Body`, or `BodyStrong` used for the selected display of a tab
+/// (#1507).
 fn create_ui_font(dpi: u32, style: TextStyle) -> Option<HFONT> {
-    // 一覧と同じタイプランプ（Body 14px・Segoe UI Variable、無ければ Segoe UI）で作る（#1507）。
-    // 以前の独自の Segoe UI 13px では、日本語が GDI のフォントリンクで別フェイスへ落ちるとき
-    // **13px だけ字面が膨らみ**（漢字 15px に対し数字 9px。14px なら 14 対 10 で、フォールバック先の
-    // Yu Gothic UI 単体の 13 対 10 とほぼ同じ比率）、詳細のラベル（日本語）と値（数字）の大きさが
-    // 揃って見えなかった。
+    // Create it with the same type ramp as the list (Body 14px, Segoe UI Variable, or Segoe UI if
+    // absent) (#1507). With the earlier custom Segoe UI 13px, when Japanese fell to another face
+    // through GDI font linking, **the glyphs swelled only at 13px** (9px digits against 15px
+    // kanji; at 14px it is 14 to 10, nearly the same ratio as 13 to 10 of the fallback Yu Gothic
+    // UI alone), and the sizes of the details' labels (Japanese) and values (digits) did not look
+    // matched.
     let font = crate::presentation::theme::typography::create_font(style, dpi, None, None);
     if font.0.is_null() { None } else { Some(font) }
 }
@@ -1279,15 +1387,18 @@ fn ensure_class_registered() {
             lpfnWndProc: Some(preview_wnd_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
-            // `CS_DBLCLKS` が無いと `WM_LBUTTONDBLCLK` は**一度も届かず**、素早い 2 回の
-            // `WM_LBUTTONDOWN` になる（画像のフィット⇄等倍が無反応に見える, #1362）。
+            // Without `CS_DBLCLKS`, `WM_LBUTTONDBLCLK` **never arrives** and becomes two quick
+            // `WM_LBUTTONDOWN`s (the fit ⇄ actual size toggle of the image looks unresponsive,
+            // #1362).
             style: CS_DBLCLKS,
-            // クラスカーソル（#1746）。`hCursor` が NULL の窓は「カーソルは直前の形のまま」を
-            // 宣言しているのと同じで、`DefWindowProc` は `WM_SETCURSOR` で `SetCursor` を呼ばない。
-            // このペインは常にクライアント右端に置かれる（`main_window_layout` の
-            // `set_bounds(width - preview_width, …)`）ため**窓の右リサイズ枠と直接接して**おり、
-            // 枠から左へ入ると `IDC_SIZEWE` がペイン内へ持ち込まれたまま戻らない。#1741 の
-            // ポップアップと違いマウス捕捉は無いので、クラスカーソルで直る通常経路。
+            // The class cursor (#1746). A window whose `hCursor` is NULL declares "keep the cursor
+            // in its previous shape", and `DefWindowProc` does not call `SetCursor` on
+            // `WM_SETCURSOR`. This pane is always placed at the right edge of the client area
+            // (`set_bounds(width - preview_width, …)` of `main_window_layout`), so it **touches the
+            // right resize border of the window directly**, and when the pointer enters from the
+            // border toward the left, `IDC_SIZEWE` is carried into the pane and does not return.
+            // Unlike the popup of #1741 there is no mouse capture, so this is the ordinary route
+            // that the class cursor fixes.
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
@@ -1295,14 +1406,17 @@ fn ensure_class_registered() {
     });
 }
 
-/// ウィンドウプロシージャ本体。メッセージ処理そのものは [`preview_dispatch`] が行い、ここでは
-/// 処理後に支援技術への WinEvent を出す（#2612）。タブの切替は別経路（メイン窓）から起きるので、
-/// 変化させた側に通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。
+/// The window procedure proper. The message handling itself is done by [`preview_dispatch`]; here,
+/// after handling, a WinEvent for assistive technology is emitted (#2612). The tab switch happens
+/// from another route (the main window), so the side that caused the change is not made to
+/// remember to notify; after every message the current value is derived and compared with the
+/// previous one.
 ///
-/// `WM_NCCREATE`（状態がまだ無い）・`WM_DESTROY`（状態が消える）・`WM_GETOBJECT`（問い合わせへの
-/// 応答中に通知すると再入する）の後は通知しない。マウスの移動に伴うヒットテスト系
-/// （`WM_NCHITTEST` / `WM_SETCURSOR` / `WM_MOUSEMOVE`）も、公開する内容を変えないので導出を省く
-/// （［詳細］の導出はチップの配置を測るので `GetDC` を伴う）。
+/// It does not notify after `WM_NCCREATE` (there is no state yet), `WM_DESTROY` (the state
+/// disappears) or `WM_GETOBJECT` (notifying while answering the query would re-enter). The
+/// hit-test family that accompanies mouse movement (`WM_NCHITTEST` / `WM_SETCURSOR` /
+/// `WM_MOUSEMOVE`) also skips the derivation because it does not change what is exposed (the
+/// derivation of [Details] measures the placement of the chips and so involves `GetDC`).
 unsafe extern "system" fn preview_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1321,9 +1435,10 @@ unsafe extern "system" fn preview_wnd_proc(
 
 unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        // 支援技術からの問い合わせ（#2612）。自前の provider を返すのは［詳細］タブの間だけ。
-        // ［プレビュー］の間は子ウィンドウ（本文 EDIT・検索バー・ハンドラー）を MSAA の木に
-        // 残すため、従来どおり既定の処理へ流す。
+        // The query from assistive technology (#2612). Our own provider is returned only while the
+        // [Details] tab is shown. While [Preview] is shown, the child windows (the body EDIT, the
+        // find bar, the handler) are left in the MSAA tree, so it is passed to the default
+        // handling as before.
         if msg == WM_GETOBJECT
             && crate::presentation::accessibility::bar::is_client_object(lparam)
             && state_of_ref(hwnd).is_some_and(|s| s.tab == SidePaneTab::Details)
@@ -1347,41 +1462,46 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_SIZE => {
-                // ハンドラー保持中は holder 子ウィンドウとプレビューハンドラーの描画矩形を新しい
-                // クライアント矩形へ追随させる。
-                // holder はワーカー所有なので、位置変更もハンドラーへの `SetRect` も投函だけで
-                // 済ませる（相手が止まっていても待たない、#1363）。
+                // While a handler is held, make the holder child window and the drawing rectangle
+                // of the preview handler follow the new client rectangle.
+                // The holder is owned by the worker, so both the move and the `SetRect` to the
+                // handler are done by posting only (it does not wait even if the other side is
+                // stuck, #1363).
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostState;
                 if !state_ptr.is_null()
                     && let Some(hosted) = (*state_ptr).active_handler.as_ref()
                 {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    // タブ帯（#1507）の下だけをハンドラーへ渡す。
+                    // Pass only the part below the tab strip (#1507) to the handler.
                     hosted
                         .session
                         .set_bounds(info_view::body_client(&rc, (*state_ptr).dpi));
                 }
-                // 本文の EDIT と検索バーも新しいクライアント矩形へ追随させる（#1362）。
+                // Make the EDIT of the body and the find bar follow the new client rectangle too
+                // (#1362).
                 if let Some(state) = state_of(hwnd) {
                     layout_children(hwnd, state);
                 }
-                // 描画は全面が大きさに依存する（画像の中央寄せ・タブ帯の下線・詳細ストリップの
-                // 位置）。クラスに `CS_HREDRAW | CS_VREDRAW` が無いので、広げても新しく見えた帯
-                // しか無効化されず、古い配置の絵が残る（詳細ストリップの行が二重に出る）。
-                // 別窓（#1443）は利用者が枠をつまんで大きさを変えるので顕著になった。
+                // The whole drawing depends on the size (centering of the image, the underline of
+                // the tab strip, the position of the details strip). The class has no
+                // `CS_HREDRAW | CS_VREDRAW`, so even when enlarged only the newly exposed strip is
+                // invalidated, and the picture of the old placement remains (the rows of the
+                // details strip appear twice). It became conspicuous with the floating window
+                // (#1443), because the user grabs the border and resizes it.
                 let _ = InvalidateRect(Some(hwnd), None, true);
                 LRESULT(0)
             }
 
-            // --- 入力（#1362）---
+            // --- Input (#1362) ---
             //
-            // フォーカスはテキスト表示中だけ本文の EDIT へ送る。画像やメタ表示ではホスト自身が
-            // 受け取り、`/` や画像操作のキー/ホイールがここへ届く。
+            // The focus is sent to the EDIT of the body only while text is shown. For an image or
+            // the meta display the host itself receives it, and the keys / wheel for `/` and image
+            // operations arrive here.
             WM_SETFOCUS => {
                 if let Some(state) = state_of(hwnd) {
                     if state.tab == SidePaneTab::Details {
-                        // チップのフォーカス枠を出す（#2611）。
+                        // Show the focus frame of the chip (#2611).
                         let _ = InvalidateRect(Some(hwnd), None, true);
                     }
                     if state.shows_text()
@@ -1389,9 +1509,10 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     {
                         body.set_focus();
                     } else if let Some(hosted) = state.active_handler.as_ref().filter(|h| h.shown) {
-                        // PDF 等（#849）はハンドラー窓が中身を描いており、こちらが持っていても
-                        // ページ送りが効かない。ハンドラーへ渡して立ち寄り先として意味を持たせる。
-                        // 渡すのはワーカーで、ここは投函するだけ（#1363）。
+                        // For PDF and so on (#849) the handler window draws the contents, and page
+                        // turning does not work even if we hold the focus. Hand it to the handler
+                        // so that it makes sense as a place to stop by. The worker does the
+                        // handing; here we only post (#1363).
                         hosted.session.set_focus();
                     }
                 }
@@ -1401,18 +1522,19 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some(state) = state_of_ref(hwnd)
                     && state.tab == SidePaneTab::Details
                 {
-                    // チップのフォーカス枠を消す（#2611）。
+                    // Remove the focus frame of the chip (#2611).
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
-                // 自前描画の窓はクリックしてもフォーカスを取らない。取らないと `/` も
-                // `Ctrl+ホイール` も届かないので、ここで明示的に受け取る。
+                // A self-drawn window does not take the focus even when clicked. Without it neither
+                // `/` nor `Ctrl+wheel` would arrive, so take it explicitly here.
                 //
-                // チップの当たりを先に処理してから受け取る（#2612）。`SetFocus` の中の
-                // `WM_SETFOCUS` の後にも支援技術への通知が走るので、先に受け取ると直前に選んで
-                // いたチップへ FOCUS を送り、押したチップへもう一度送ることになる。
+                // Handle the chip hit first, then take the focus (#2612). Notification to
+                // assistive technology also runs after the `WM_SETFOCUS` inside `SetFocus`, so
+                // taking the focus first would send FOCUS to the chip selected just before and
+                // then once more to the chip that was pressed.
                 let on_strip_or_chip = click_tab_strip_or_chip(hwnd, lparam);
                 let _ = SetFocus(Some(hwnd));
                 if on_strip_or_chip {
@@ -1445,8 +1567,9 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 release_pan_grab(hwnd);
                 LRESULT(0)
             }
-            // 捕捉が外から取り上げられた（Alt+Tab・モーダルの起動など）。`WM_LBUTTONUP` は
-            // もう来ないので、ここで掴みを落とさないと**次にペインの上へ来ただけで絵が動く**。
+            // The capture was taken away from outside (Alt+Tab, opening a modal, and so on).
+            // `WM_LBUTTONUP` will not come anymore, so unless the grab is dropped here **the
+            // picture moves just by the pointer coming over the pane next time**.
             WM_CAPTURECHANGED => {
                 if let Some(state) = state_of(hwnd) {
                     state.pan_anchor = None;
@@ -1454,8 +1577,9 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
-                // タブ帯・チップの上の素早い 2 回目は、1 回目と同じ操作として扱う（#1507）。
-                // 画像の倍率切替にしないのと、チップの連打を取りこぼさないため。
+                // A quick second click on the tab strip or a chip is treated as the same operation
+                // as the first (#1507). So that it does not become the zoom toggle of the image,
+                // and so that rapid clicks on a chip are not missed.
                 if click_tab_strip_or_chip(hwnd, lparam) {
                     return LRESULT(0);
                 }
@@ -1469,18 +1593,21 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => on_mouse_wheel(hwnd, wparam, lparam),
-            // 子コントロールの地/文字色。ブラシは状態が持つ 1 本を返す（ここで作ると EDIT が
-            // 塗り終わる前に解放できず、毎回漏れる）。
+            // The background / text color of the child controls. The brush returned is the single
+            // one the state holds (if it were created here, it could not be released before the
+            // EDIT finishes painting, and would leak every time).
             //
-            // **`WM_CTLCOLORSTATIC` も受ける。** 読み取り専用（`ES_READONLY`）の EDIT が親へ送るのは
-            // `WM_CTLCOLOREDIT` ではなく `WM_CTLCOLORSTATIC` で、本文はまさにそれに当たる
-            // （`dialog_theme::on_ctl_color` も同じ規則で分岐している）。片方だけ見ていると、
-            // 検索の入力欄には色が付くのに**本文だけ OS 既定の明色の板**になる。
+            // **`WM_CTLCOLORSTATIC` is also accepted.** What a read-only (`ES_READONLY`) EDIT sends
+            // to its parent is `WM_CTLCOLORSTATIC`, not `WM_CTLCOLOREDIT`, and the body is exactly
+            // that case (`dialog_theme::on_ctl_color` branches by the same rule). Looking at only
+            // one of them would color the input field of the search but make **only the body a
+            // light plate in the OS default**.
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let ctl = HWND(lparam.0 as *mut _);
                 match state_of_ref(hwnd) {
-                    // 自分の子（本文・検索の入力欄）だけを塗る。将来 STATIC を足したときに
-                    // 巻き添えで同じ配色になるのを避ける。
+                    // Paint only our own children (the body and the input field of the search). To
+                    // avoid collateral coloring with the same colors when a STATIC is added in
+                    // the future.
                     Some(state) if state.owns_control(ctl) => {
                         let hdc = HDC(wparam.0 as *mut _);
                         SetTextColor(hdc, state.colors.text);
@@ -1491,11 +1618,13 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
             }
             WM_COMMAND => {
-                // 検索語が変わるたびに照合し直して次候補へ飛ぶ（インクリメンタル検索）。
+                // Every time the search word changes, match again and jump to the next candidate
+                // (incremental search).
                 //
-                // **その場で処理せず自分へ投函する。** `EN_CHANGE` は `SetWindowTextW` からも飛ぶ
-                // ので、`set_content` が `&mut HostState` を握ったまま語を消すと、ここが同じ状態へ
-                // 2 本目の `&mut` を作ってしまう。投函すれば外側の借用が切れてから走る。
+                // **Do not handle it on the spot; post it to ourselves.** `EN_CHANGE` is also
+                // raised from `SetWindowTextW`, so if `set_content` clears the word while holding
+                // `&mut HostState`, this would create a second `&mut` to the same state. If
+                // posted, it runs after the outer borrow has ended.
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if id == ID_FIND_INPUT && code == EN_CHANGE {
@@ -1581,7 +1710,7 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 find_step(hwnd, FindStep::Prev);
                 LRESULT(0)
             }
-            // 画像の回転・反転・倍率（#1488）。キーのレーンから届く。
+            // Rotation, flip and zoom of the image (#1488). Arrives from the key lane.
             NFPV_IMAGE_OP => {
                 if let Some(op) = ImageOp::from_wparam(wparam) {
                     apply_image_op(hwnd, op);
@@ -1589,24 +1718,29 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_CONTEXTMENU => {
-                // **種別を問わずメニューへ繋ぐ。** かつてはテキスト（#2002）か画像（#1488）を
-                // 映しているときだけ繋いでいた——当時は `IPreviewHandler` やメタ表示で出しても
-                // 載る項目が 1 つも選べなかったからである。#1408 で送り（次/前のファイル）が
-                // 載り、あれは**映している内容ではなく一覧のカーソルに対する操作**なので、
-                // その前提が消えた。塞いだままだと、PDF を送り読みする入口が「既定キーの無い
-                // コマンドパレット」だけになる（実機で確認: 関門はコントローラー側の分岐の
-                // 手前にあり、あちらだけ直しても右クリックは届かない）。
+                // **Connect to the menu regardless of the kind.** It used to be connected only
+                // while text (#2002) or an image (#1488) was shown — because at the time, even if
+                // the menu came up on an `IPreviewHandler` or the meta display, not one of the
+                // items it carried could be chosen. In #1408 the advance (next / previous file)
+                // was added, and that is an **operation on the cursor of the list, not on the
+                // content being shown**, so that premise vanished. If left blocked, the only
+                // entry for paging through a PDF would be "the command palette, which has no
+                // default key" (confirmed on a real machine: the gate sits before the
+                // controller-side branch, so fixing only that side would not make the
+                // right-click arrive).
                 //
-                // 何を載せるかはコントローラー側が改めてホストへ訊いて枝を分ける
-                // （ここで種別を載せると、開くまでの間に内容が差し替わったとき食い違う）。
+                // What to put in is asked of the host again by the controller side, which then
+                // branches (if the kind were put in here, it would disagree when the content is
+                // replaced before the menu opens).
                 //
-                // ホストは `WindowState` を持たないので、実処理はメインウィンドウへ委ねる。
-                // **`WM_COMMAND` ではなく `AppMessage` を投函する**——これはコマンドではなく
-                // 「押した位置で組む右クリックメニュー」で、コマンド id を 1 つ起こすと
-                // コマンドパレットにも「プレビューの右クリックメニューを開く」が並んでしまう。
+                // The host has no `WindowState`, so the real handling is entrusted to the main
+                // window. **Post an `AppMessage`, not a `WM_COMMAND`** — this is not a command but
+                // "a right-click menu built at the pressed position", and raising one command id
+                // would line up "Open the preview's right-click menu" in the command palette too.
                 //
-                // 宛先は他の通知と同じ [`notify_target`]（右ドックでもフローティングの別窓
-                // #1443 の中でも主窓に着く）。
+                // The destination is [`notify_target`], the same as the other notifications (it
+                // reaches the main window both in the right dock and inside the floating window,
+                // #1443).
                 if let Some(target) = notify_target(hwnd) {
                     use crate::presentation::windows::main_window::app_message::{
                         AppMessage, PopupMenuKind, post_app_message,
@@ -1618,7 +1752,7 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
-            // --- IPreviewHandler のワーカー（#1363）---
+            // --- The worker of IPreviewHandler (#1363) ---
             handler_session::NFPV_HANDLER_DONE => {
                 if let Some(state) = state_of(hwnd) {
                     on_handler_done(
@@ -1649,18 +1783,20 @@ unsafe fn preview_dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
 }
 
-/// クライアント全体を背景色で塗り、左端に区切り線を引いてから内容を描く。
+/// Paints the whole client area with the background color, draws the divider line at the left
+/// edge, and then draws the content.
 unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
     unsafe {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
 
-        // 背景。
+        // The background.
         let bg = CreateSolidBrush(state.colors.bg);
         FillRect(hdc, &rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
-        // 左端の区切り線（1px）。一覧との境目なので右ドックのときだけ（#1443）。
+        // The divider line at the left edge (1px). It is the boundary with the list, so only when
+        // in the right dock (#1443).
         if state.docked {
             let border = CreateSolidBrush(state.colors.border);
             let border_rc = RECT {
@@ -1673,7 +1809,8 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             let _ = DeleteObject(HGDIOBJ(border.0));
         }
 
-        // タブ帯（#1507）。内容より先に描く（ハンドラー表示中の早期 return より前）。
+        // The tab strip (#1507). Drawn before the content (before the early return while a
+        // handler is shown).
         info_view::draw_tab_strip(hdc, &rc, state);
         if state.tab == SidePaneTab::Details {
             info_view::draw_info(hdc, &rc, state, GetFocus() == hwnd);
@@ -1689,9 +1826,10 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             .map(|top| (rc.bottom - top).max(0))
             .unwrap_or(0);
 
-        // ハンドラー描画中は自前の内容描画をしない（子ウィンドウがクライアント領域を覆う）。
-        // 背景/区切り線の塗りは WS_CLIPCHILDREN によりハンドラー子ウィンドウ領域を避けて行われる。
-        // 生成を待っている間（holder を見せる前）は「読み込み中」を描き続ける（#1363）。
+        // While the handler is drawing, we do not draw the content ourselves (the child window
+        // covers the client area). The painting of the background / divider line is done while
+        // avoiding the handler child window's area, thanks to WS_CLIPCHILDREN. While waiting for
+        // creation (before the holder is shown), "Loading…" keeps being drawn (#1363).
         if state.active_handler.as_ref().is_some_and(|h| h.shown) {
             return;
         }
@@ -1702,14 +1840,15 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 draw_centered(hdc, &content_full, msg, state.colors.muted, None);
             }
             PreviewContent::Image(_) => {
-                // 描く絵は `displayed_image` が決める（#1488）。向きを変えていれば並べ替えた
-                // DIB が返り、その実寸で `ImageView` が働くのでフィットもクランプもそのまま合う。
+                // The picture to draw is decided by `displayed_image` (#1488). If the orientation
+                // was changed, the reordered DIB is returned and `ImageView` works with its actual
+                // size, so both the fit and the clamp match as they are.
                 if let Some((hbmp, iw, ih)) = state.displayed_image() {
                     draw_image(hdc, &content_rc, hbmp, (iw, ih), &state.image);
                 }
             }
-            // 本文は読み取り専用の EDIT 子が描く（#1362）。ここで重ねて描くと、選択の反転が
-            // 自前描画の文字で塗り潰される。
+            // The body is drawn by the read-only EDIT child (#1362). If drawn over it here, the
+            // inversion of the selection would be painted over by our own drawn characters.
             PreviewContent::Text(_) => {}
             PreviewContent::Meta {
                 icon_path,
@@ -1729,13 +1868,15 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                     },
                 );
             }
-            // Handler は set_content でホスト（成功時は空メッセージ、失敗時は fallback メタ）へ
-            // 変換済みのため content には残らない。網羅のため何もしない。
+            // Handler has already been converted by set_content into the host (an empty message on
+            // success, the fallback meta on failure), so it does not remain in content. Nothing
+            // is done, for exhaustiveness.
             PreviewContent::Handler { .. } => {}
         }
 
-        // 検索バーの帯（#1362）: 上辺の区切り線・入力欄の枠・右端の件数。入力欄そのものは
-        // EDIT 子なのでここでは描かない。
+        // The strip of the find bar (#1362): the divider line on the top edge, the border of the
+        // input field and the count at the right end. The input field itself is an EDIT child,
+        // so it is not drawn here.
         if let (Some(strip), Some(input), Some(status_rc)) =
             (layout.find_strip, layout.find_input, layout.find_status)
             && let Some(find) = state.find.as_ref()
@@ -1748,7 +1889,8 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
                 bottom: strip.top + 1,
             };
             FillRect(hdc, &sep_rc, sep);
-            // 入力欄の枠（1px）。EDIT を枠なしで作っているので、ここが無いと入力欄が地に溶ける。
+            // The border of the input field (1px). The EDIT is created without a border, so
+            // without this the input field would melt into the background.
             let frame = RECT {
                 left: input.left - 1,
                 top: input.top - 1,
@@ -1761,7 +1903,8 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             let status = find.status();
             let text = status.text();
             if !text.is_empty() {
-                // 一致が無いことは色でも示す（件数と同じ淡色だと見落とす）。
+                // Show that there is no match by color too (it would be overlooked in the same
+                // dimmed color as the count).
                 let color = match status {
                     FindStatus::NoMatches => state.colors.warning,
                     _ => state.colors.muted,
@@ -1781,10 +1924,12 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
             }
         }
 
-        // 詳細ストリップ（#796）: 区切り線を引いてからラベル/値を二列で描く。
+        // The details strip (#796): draw the divider line, then the labels / values in two
+        // columns.
         if let Some(details) = &state.details {
             let strip_top = (rc.bottom - details_h).max(rc.top);
-            // 区切り線（横 1px・左端線のぶん内側から右端まで）。
+            // The divider line (horizontal, 1px; from the inside of the left-edge line to the right
+            // edge).
             let sep = CreateSolidBrush(state.colors.border);
             let sep_rc = RECT {
                 left: rc.left + 1,
@@ -1816,14 +1961,16 @@ unsafe fn paint_host(hwnd: HWND, hdc: HDC, state: &HostState) {
     }
 }
 
-/// 画像を矩形内へ合成する（PBGRA を `AlphaBlend`）。
+/// Composites the image into the rectangle (`AlphaBlend` of PBGRA).
 ///
-/// 転送先の矩形は [`ImageView`] が決める（#1362）。フィット中はアスペクト維持で中央、
-/// ズーム中は倍率とパンのオフセットぶんずれた矩形になる。
+/// The destination rectangle is decided by [`ImageView`] (#1362). While fitting it is centered
+/// keeping the aspect ratio; while zoomed it is a rectangle shifted by the zoom and the pan
+/// offset.
 ///
-/// **`area` でクリップしてから描く。** `AlphaBlend` が落とすのは DC の外だけなので、ズームで
-/// `area` からはみ出した絵はそのままだと余白・左端の区切り線・下の帯（検索バー / 詳細ストリップ）へ
-/// 溢れる。フィット中は矩形が枠に収まるため症状が出ず、**拡大したときだけ壊れる**。
+/// **Draw after clipping to `area`.** `AlphaBlend` clips only outside the DC, so a picture that
+/// sticks out of `area` by zooming would, as it is, overflow into the margin, the divider line at
+/// the left edge and the strips below (the find bar / the details strip). While fitting, the
+/// rectangle fits in the frame and no symptom appears, so **it breaks only when enlarged**.
 unsafe fn draw_image(hdc: HDC, area: &RECT, hbmp: HBITMAP, size: (i32, i32), view: &ImageView) {
     unsafe {
         let (iw, ih) = size;
@@ -1833,7 +1980,8 @@ unsafe fn draw_image(hdc: HDC, area: &RECT, hbmp: HBITMAP, size: (i32, i32), vie
         let aw = (area.right - area.left).max(1);
         let ah = (area.bottom - area.top).max(1);
         let (ox, oy, dw, dh) = view.dest_rect((aw, ah), (iw, ih));
-        // `ImageView` の座標系は内容矩形の左上が原点なので、描画時に左上を足して戻す。
+        // The coordinate system of `ImageView` has its origin at the top left of the content
+        // rectangle, so the top left is added back when drawing.
         let dx = area.left + ox;
         let dy = area.top + oy;
 
@@ -1841,7 +1989,8 @@ unsafe fn draw_image(hdc: HDC, area: &RECT, hbmp: HBITMAP, size: (i32, i32), vie
         if mem.is_invalid() {
             return;
         }
-        // 以降 `SelectClipRgn(None)` まで、この DC への描画は `area` の内側に限られる。
+        // From here until `SelectClipRgn(None)`, drawing to this DC is limited to the inside of
+        // `area`.
         let clipped = SaveDC(hdc);
         IntersectClipRect(hdc, area.left, area.top, area.right, area.bottom);
         let old = SelectObject(mem, HGDIOBJ(hbmp.0));
@@ -1855,13 +2004,14 @@ unsafe fn draw_image(hdc: HDC, area: &RECT, hbmp: HBITMAP, size: (i32, i32), vie
         let _ = AlphaBlend(hdc, dx, dy, dw, dh, mem, 0, 0, iw, ih, blend);
         SelectObject(mem, old);
         let _ = DeleteDC(mem);
-        // クリップ領域と `SetStretchBltMode` をまとめて戻す。`hdc` は `BeginPaint` が返した
-        // ものを呼び出し側が使い回すので、ここで残すと後続の帯の描画まで巻き添えになる。
+        // Restore the clip region and `SetStretchBltMode` together. The caller reuses the `hdc`
+        // that `BeginPaint` returned, so leaving them here would drag in the drawing of the
+        // following strips.
         let _ = RestoreDC(hdc, clipped);
     }
 }
 
-/// メタ表示: アイコン（あれば）＋タイトル＋情報行を中央寄せで描く。
+/// The meta display: draws the icon (if any) + the title + the info lines, centered.
 unsafe fn draw_meta(
     hdc: HDC,
     full: &RECT,
@@ -1883,7 +2033,7 @@ unsafe fn draw_meta(
             y += icon + padding(dpi);
         }
 
-        // タイトル（通常色）。
+        // The title (normal color).
         let title_rc = RECT {
             left: area.left,
             top: y,
@@ -1893,7 +2043,7 @@ unsafe fn draw_meta(
         draw_centered(hdc, &title_rc, title, colors.text, None);
         y = title_rc.bottom;
 
-        // 情報行（淡色）。
+        // The info lines (dimmed).
         for line in lines {
             let lr = RECT {
                 left: area.left,
@@ -1907,7 +2057,7 @@ unsafe fn draw_meta(
     }
 }
 
-/// システムアイコン（ローカル実ファイル）を描く。成功したら `true`。
+/// Draws the system icon (of a real local file). Returns `true` on success.
 unsafe fn draw_system_icon(hdc: HDC, path: &std::path::Path, x: i32, y: i32, size: i32) -> bool {
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
@@ -1936,7 +2086,7 @@ unsafe fn draw_system_icon(hdc: HDC, path: &std::path::Path, x: i32, y: i32, siz
     }
 }
 
-/// 中央寄せ 1 行テキスト（メッセージ/情報行用）。
+/// Centered single-line text (for messages / info lines).
 unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font: Option<HFONT>) {
     unsafe {
         let old = font.map(|f| SelectObject(hdc, HGDIOBJ(f.0)));
@@ -1954,14 +2104,16 @@ unsafe fn draw_centered(hdc: HDC, area: &RECT, text: &str, color: COLORREF, font
     }
 }
 
-/// タブ帯・詳細タブのチップへのクリック（#1507）。`WM_LBUTTONDOWN` と `WM_LBUTTONDBLCLK` の共通の本体
-/// （ダブルクリックとして届く 2 回目も 1 回目と同じ操作にする）。処理したら `true`。
+/// A click on the tab strip or on the chips of the Details tab (#1507). The common body of
+/// `WM_LBUTTONDOWN` and `WM_LBUTTONDBLCLK` (the second click, which arrives as a double click, is
+/// made the same operation as the first). Returns `true` if handled.
 ///
-/// - タブ帯: 当たったタブが今と違えば、切替をメインウィンドウへ投函する（ホストは `WindowState` を
-///   持たない）。帯の上ではパンも倍率切替も始めない。
-/// - チップ: 描画と同じ配置から当たりを引く。
+/// - Tab strip: if the tab hit differs from the current one, posts the switch to the main window
+///   (the host has no `WindowState`). Neither pan nor zoom toggle is started on the strip.
+/// - Chips: finds the hit from the same placement as the drawing.
 unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
-    // SAFETY: ウィンドウプロシージャ（UI スレッド）からだけ呼ぶ。`state_of` が返す状態はこの窓のもの。
+    // SAFETY: Called only from the window procedure (the UI thread). The state `state_of` returns
+    // belongs to this window.
     unsafe {
         let Some(state) = state_of(hwnd) else {
             return false;
@@ -1977,11 +2129,12 @@ unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
             }
             return true;
         }
-        // 配置は 1 回だけ測り、当たり判定とキーの選択位置の両方に使う。
+        // Measure the placement only once and use it for both the hit test and the key selection
+        // position.
         if let Some(layout) = info_view::chip_layout(hwnd, &rc, state)
             && let Some(chip) = info_view::chip_at(&layout, x, y)
         {
-            // 押したチップへキーの選択も寄せる（Remove(i) は Open(i) の停止点）。
+            // Move the key selection to the pressed chip too (Remove(i) is the stop of Open(i)).
             let own = match chip.kind {
                 info_view::ChipKind::Remove(i) => info_view::ChipKind::Open(i),
                 kind => kind,
@@ -1999,25 +2152,26 @@ unsafe fn click_tab_strip_or_chip(hwnd: HWND, lparam: LPARAM) -> bool {
     }
 }
 
-/// 詳細タブのタグのチップのうち、キーで選べる停止点（#2611）。詳細タブでタグ欄が無ければ `None`。
+/// Of the tag chips of the Details tab, the stops that can be chosen by keys (#2611). `None` if
+/// there is no tag field on the Details tab.
 ///
-/// 描画・当たり判定と同じ配置（[`info_view::chip_layout`]）から作る。
+/// Built from the same placement as the drawing and the hit test ([`info_view::chip_layout`]).
 unsafe fn chip_stops_of(hwnd: HWND, state: &HostState) -> Option<Vec<info_view::ChipRect>> {
     let mut rc = RECT::default();
-    // SAFETY: 有効なウィンドウハンドルと書き込み先の RECT。
+    // SAFETY: A valid window handle and a RECT to write into.
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     let layout = unsafe { info_view::chip_layout(hwnd, &rc, state) }?;
     Some(info_view::chip_stops(&layout))
 }
 
-/// 選んでいる停止点と、その「×」の矩形（`Open(i)` で配置に `Remove(i)` があるときだけ `Some`）。
-/// 停止点が 1 つも無ければ `None`。
+/// The selected stop and the rectangle of its "×" (`Some` only when it is `Open(i)` and the
+/// placement has `Remove(i)`). `None` if there is no stop at all.
 unsafe fn selected_chip(
     hwnd: HWND,
     state: &HostState,
 ) -> Option<(info_view::ChipRect, Option<info_view::ChipRect>)> {
     let mut rc = RECT::default();
-    // SAFETY: 有効なウィンドウハンドルと書き込み先の RECT。
+    // SAFETY: A valid window handle and a RECT to write into.
     let _ = unsafe { GetClientRect(hwnd, &mut rc) };
     let layout = unsafe { info_view::chip_layout(hwnd, &rc, state) }?;
     let stops = info_view::chip_stops(&layout);
@@ -2032,7 +2186,8 @@ unsafe fn selected_chip(
     Some((stop, remove))
 }
 
-/// キー処理に渡す（チップがあるか, 選択中が「×」付きか）（#2611）。
+/// What is passed to the key handling (whether there are chips, whether the selected one has a
+/// "×") (#2611).
 unsafe fn chip_key_state(hwnd: HWND, state: &HostState) -> (bool, bool) {
     match unsafe { selected_chip(hwnd, state) } {
         Some((_, remove)) => (true, remove.is_some()),
@@ -2040,9 +2195,10 @@ unsafe fn chip_key_state(hwnd: HWND, state: &HostState) -> (bool, bool) {
     }
 }
 
-/// [`draw_details`] が最後の行を描き終えた下端の y（行が領域に収まらず打ち切られたときはその手前）。
-/// 詳細タブがタグのセクションを置く位置の源で、**`draw_details` の行の送りと同じ算術**でなければ
-/// ならない（ずれるとタグが行に重なる）。
+/// The y of the bottom edge where [`draw_details`] finished drawing the last row (the position
+/// before it when the rows did not fit in the area and were cut off). It is the source of the
+/// position where the Details tab places the tag section, and **must be the same arithmetic as
+/// the row advance of `draw_details`** (if it drifts, the tags overlap the rows).
 fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
     let lh = line_height(dpi);
     let mut y = area.top + lh + lh / 3;
@@ -2055,7 +2211,8 @@ fn details_end_y(area: &RECT, dpi: u32, rows: usize) -> i32 {
     y
 }
 
-/// 詳細情報（見出し＋ラベル/値の二列）を左上から描く（#796）。呼び出し側で UI フォントを選択済み。
+/// Draws the detail information (the heading + two columns of label / value) from the top left
+/// (#796). The caller has already selected the UI font.
 unsafe fn draw_details(
     hdc: HDC,
     area: &RECT,
@@ -2071,7 +2228,7 @@ unsafe fn draw_details(
         let title_h = lh + lh / 3;
         let mut y = area.top;
 
-        // 見出し（ファイル名・1 行・末尾省略）。
+        // The heading (file name, one line, ellipsis at the end).
         let title_rc = RECT {
             left: area.left,
             top: y,
@@ -2081,7 +2238,7 @@ unsafe fn draw_details(
         draw_line_ellipsis(hdc, &title_rc, title, colors.text);
         y += title_h;
 
-        // ラベル列の幅（右に値ぶんを残す）。
+        // The width of the label column (leaving room for the value on the right).
         let avail = (area.right - area.left).max(1);
         let label_w = (avail / 3).clamp(0, avail - 1);
         for (label, value) in rows {
@@ -2110,7 +2267,8 @@ unsafe fn draw_details(
     }
 }
 
-/// 1 行テキストを左寄せ・末尾省略（`…`）で描く（詳細ストリップの見出し/ラベル/値用）。
+/// Draws single-line text left-aligned with an ellipsis at the end (`…`) (for the heading /
+/// label / value of the details strip).
 unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF) {
     unsafe {
         SetTextColor(hdc, color);
@@ -2124,24 +2282,29 @@ unsafe fn draw_line_ellipsis(hdc: HDC, area: &RECT, text: &str, color: COLORREF)
     }
 }
 
-/// `WM_MOUSEWHEEL` の宛先を「カーソル下の窓」へ振り替えるべきか（[`retarget_wheel`] の規則）。
+/// Whether the destination of `WM_MOUSEWHEEL` should be redirected to "the window under the
+/// cursor" (the rule of [`retarget_wheel`]).
 ///
-/// ホイールはフォーカスを持つ窓へ届く仕様なので、プレビューが絡む向きは**両方**直す必要がある。
+/// The wheel goes to the window that holds the focus by specification, so the directions that
+/// involve the preview must be fixed in **both** ways.
 ///
-/// - `under_is_pane`: 一覧にフォーカスがあるままペインの上で回した → こちらへ寄せる（#1257 と同型）。
-/// - `current_is_pane`: **プレビューにフォーカスがあるままペインの外で回した → 向こうへ返す。**
-///   #1362 でペインがフォーカスを持てるようになって初めて到達する向きで、これが無いと
-///   本文をクリックした後は一覧の上で回しても本文がスクロールする。
+/// - `under_is_pane`: the wheel was turned over the pane while the list had the focus → bring it
+///   to this side (the same pattern as #1257).
+/// - `current_is_pane`: **the wheel was turned outside the pane while the preview had the focus →
+///   return it to the other side.** This direction became reachable only after the pane could take
+///   the focus in #1362; without it, after clicking the body, the body would scroll even when
+///   the wheel is turned over the list.
 ///
-/// **`same_top_level` は両向きに掛ける。** `DispatchMessage` は他スレッドの窓へ配送できないので、
-/// 別のトップレベル窓を宛先にした時点でそのホイールは黙って消える。クラス名で見分ける以上
-/// 「カーソル下がペイン」は**別プロセスの NextFiler のペイン**でも真になり得るため、寄せる側だけ
-/// 素通しにすると消失の経路が残る（PR#2001 のレビュー指摘）。
+/// **`same_top_level` applies to both directions.** `DispatchMessage` cannot deliver to a window of
+/// another thread, so the moment another top-level window is made the destination, that wheel
+/// silently vanishes. Since the pane is recognized by its class name, "the pane is under the
+/// cursor" can be true even for **the pane of a NextFiler in another process**, so letting only
+/// the bring-over side pass would leave a route to the loss (a review finding of PR#2001).
 fn should_retarget_wheel(under_is_pane: bool, current_is_pane: bool, same_top_level: bool) -> bool {
     same_top_level && (under_is_pane || current_is_pane)
 }
 
-/// `hwnd` がプレビューペイン（ホスト自身か、その子の EDIT）か。
+/// Whether `hwnd` is the preview pane (the host itself, or its child EDIT).
 fn is_preview_pane(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return false;
@@ -2152,22 +2315,24 @@ fn is_preview_pane(hwnd: HWND) -> bool {
         })
 }
 
-/// `WM_MOUSEWHEEL` の宛先を「カーソル下の窓」へ振り替える（#1362）。
+/// Redirects the destination of `WM_MOUSEWHEEL` to "the window under the cursor" (#1362).
 ///
-/// **メッセージループ（`MainWindow::run`）から毎メッセージ呼ぶ。** ここが宛先を決める唯一の
-/// 場所で、ホスト側の `WM_MOUSEWHEEL` ハンドラーは「自分に届いた＝カーソルは自分の上」を
-/// 前提にしてよい。タブバー（#1257 の [`retarget_wheel`]）と同じ理由・同じ形だが、
-/// **向きが 2 つある**のが違い（[`should_retarget_wheel`]）。
+/// **Called for every message from the message loop (`MainWindow::run`).** This is the only place
+/// that decides the destination, and the `WM_MOUSEWHEEL` handler on the host side may assume that
+/// "it reached me = the cursor is over me". The reason and the shape are the same as the tab bar
+/// ([`retarget_wheel`] of #1257), but the difference is that **there are two directions**
+/// ([`should_retarget_wheel`]).
 ///
-/// 振り替え先は**カーソル直下の窓そのもの**にする。本文の EDIT の上なら EDIT へ渡って
-/// そのままスクロールし、余白や画像の上ならホストへ渡ってズーム/パンになる。
+/// The redirect target is **the window directly under the cursor itself**. Over the EDIT of the
+/// body it goes to the EDIT and scrolls as it is; over the margin or an image it goes to the host
+/// and becomes zoom / pan.
 ///
 /// [`retarget_wheel`]: crate::presentation::components::tab_control::retarget_wheel
 pub(crate) fn retarget_wheel(message: &mut MSG) {
     if message.message != WM_MOUSEWHEEL {
         return;
     }
-    // ホイールの座標はスクリーン座標。
+    // The coordinates of the wheel are screen coordinates.
     let pt = POINT {
         x: (message.lParam.0 & 0xFFFF) as i16 as i32,
         y: ((message.lParam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -2187,49 +2352,55 @@ pub(crate) fn retarget_wheel(message: &mut MSG) {
     }
 }
 
-// ─── レイアウトと入力（#1362） ────────────────────────────────────────────────
+// ─── Layout and input (#1362) ────────────────────────────────────────────────
 
-/// ホストのクライアント領域を内容・検索バー・詳細ストリップへ割り付けた結果。
+/// The result of allocating the client area of the host to the content, the find bar and the
+/// details strip.
 ///
-/// **割り付けは `WM_PAINT` と子の配置（[`layout_children`]）で共有する。** 別々に計算すると、
-/// 検索バーを開いた瞬間に「本文の EDIT は縮んだが背景は前の高さで塗られる」といった食い違いが
-/// 出る。Win32 に触れない素の [`RECT`] だけを扱うので単体テストできる。
+/// **The allocation is shared by `WM_PAINT` and the placement of the children
+/// ([`layout_children`]).** If computed separately, a mismatch such as "the EDIT of the body
+/// shrank but the background is painted at the previous height" appears the moment the find bar
+/// is opened. It deals only with plain [`RECT`]s that do not touch Win32, so it can be unit
+/// tested.
 ///
-/// `RECT` は `Eq` を実装しないので `PartialEq` だけを導出する。
+/// `RECT` does not implement `Eq`, so only `PartialEq` is derived.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HostLayout {
-    /// 内容（画像・テキスト）を置く矩形（余白の内側）。本文の EDIT もここへ収める。
+    /// The rectangle where the content (image, text) is placed (inside the margin). The EDIT of
+    /// the body is also fitted here.
     content: RECT,
-    /// 中央寄せ（メッセージ・メタ）の枠。左端の区切り線のぶんだけ内側。
+    /// The frame for centering (message, meta). Inside by the width of the left-edge divider
+    /// line.
     content_full: RECT,
-    /// 検索バーの帯（開いているときだけ）。
+    /// The strip of the find bar (only while it is open).
     find_strip: Option<RECT>,
-    /// 検索バーの入力欄。
+    /// The input field of the find bar.
     find_input: Option<RECT>,
-    /// 検索バーの件数表示。
+    /// The count display of the find bar.
     find_status: Option<RECT>,
-    /// 詳細ストリップの上端（詳細を持つときだけ）。
+    /// The top edge of the details strip (only when it has details).
     details_top: Option<i32>,
 }
 
-/// 検索バーの帯の高さ（上下パディング＋1 行）。
+/// The height of the find bar strip (top and bottom padding + one line).
 fn find_strip_height(dpi: u32) -> i32 {
     line_height(dpi) + padding(dpi)
 }
 
-/// 件数表示（`3 / 17`）に確保する幅。
+/// The width reserved for the count display (`3 / 17`).
 fn find_status_width(dpi: u32) -> i32 {
     88 * dpi as i32 / 96
 }
 
-/// ホイール 1 ノッチぶんの画像パン量（px）。
+/// The image pan amount for one wheel notch (px).
 fn wheel_pan_step(dpi: u32) -> i32 {
     48 * dpi as i32 / 96
 }
 
-/// クライアント矩形を各領域へ割り付ける。
+/// Allocates the client rectangle to each region.
 ///
-/// 下から順に詳細ストリップ → 検索バー → 内容。どちらも無ければ内容がクライアント全体を使う。
+/// From the bottom: the details strip → the find bar → the content. If neither exists, the content
+/// uses the whole client area.
 fn compute_layout(
     client: &RECT,
     dpi: u32,
@@ -2242,7 +2413,7 @@ fn compute_layout(
         .unwrap_or(0);
     let details_top = (details_h > 0).then(|| (client.bottom - details_h).max(client.top));
 
-    // 検索バーは詳細ストリップの上に積む。
+    // The find bar is stacked above the details strip.
     let find_bottom = details_top.unwrap_or(client.bottom);
     let find_h = if find_open { find_strip_height(dpi) } else { 0 };
     let find_top = (find_bottom - find_h).max(client.top);
@@ -2258,7 +2429,8 @@ fn compute_layout(
         let inner_top = strip.top + pad / 2;
         let inner_bottom = (strip.bottom - pad / 2).max(inner_top);
         let status_w = find_status_width(dpi);
-        // 入力欄は帯の左半分以上を必ず確保する（狭いペインで件数に押し潰されない）。
+        // Always reserve at least the left half of the strip for the input field (so it is not
+        // squeezed out by the count in a narrow pane).
         let input_right = (strip.right - pad - status_w).max(strip.left + pad);
         let input = RECT {
             left: strip.left + pad,
@@ -2277,10 +2449,11 @@ fn compute_layout(
         (None, None, None)
     };
 
-    // 内容領域は**両側**を詰める。#796 から右端と下端しかクランプしていなかったが、
-    // スプリッターでペインを潰すと（幅 0）左端が右端を追い越して矩形が反転する。描画だけなら
-    // `DrawTextW` が何も描かずに済んでいたものの、この矩形は本文の EDIT の配置にも使うように
-    // なった（#1362）ので、ここで整合を取る。
+    // Clamp the content area on **both sides**. Since #796 only the right and bottom edges were
+    // clamped, but when the pane is squashed with the splitter (width 0) the left edge overtakes
+    // the right edge and the rectangle inverts. For drawing alone, `DrawTextW` got by drawing
+    // nothing, but this rectangle is now also used for the placement of the EDIT of the body
+    // (#1362), so consistency is ensured here.
     let content_right = (client.right - pad).max(client.left + 1);
     let content_bottom_inner = (content_bottom - pad).max(client.top);
     HostLayout {
@@ -2303,7 +2476,7 @@ fn compute_layout(
     }
 }
 
-/// 現在の状態から割り付けを求める。
+/// Finds the allocation from the current state.
 unsafe fn layout_of(hwnd: HWND, state: &HostState) -> HostLayout {
     let mut rc = RECT::default();
     unsafe {
@@ -2312,8 +2485,9 @@ unsafe fn layout_of(hwnd: HWND, state: &HostState) -> HostLayout {
     layout_for(&rc, state)
 }
 
-/// クライアント矩形から、タブ帯（#1507）を除いた本体を [`compute_layout`] で割り付ける。
-/// 描画（`paint_host`）と子の配置（`layout_of`）が同じ割り付けを引くための 1 点。
+/// Allocates, with [`compute_layout`], the body of the client rectangle excluding the tab strip
+/// (#1507). The single point through which the drawing (`paint_host`) and the placement of the
+/// children (`layout_of`) draw the same allocation.
 fn layout_for(client: &RECT, state: &HostState) -> HostLayout {
     compute_layout(
         &info_view::body_client(client, state.dpi),
@@ -2323,26 +2497,26 @@ fn layout_for(client: &RECT, state: &HostState) -> HostLayout {
     )
 }
 
-/// `GWLP_USERDATA` に載っている状態への可変参照。
+/// A mutable reference to the state held in `GWLP_USERDATA`.
 ///
 /// # Safety
-/// UI スレッド上でのみ呼び、返した参照はメッセージ 1 件の処理内で使い切ること
-/// （`WM_PAINT` / `set_content` と直列するので排他は要らない）。
+/// Call it only on the UI thread, and use up the returned reference within the handling of one
+/// message (it is serialized with `WM_PAINT` / `set_content`, so no exclusion is needed).
 unsafe fn state_of<'a>(hwnd: HWND) -> Option<&'a mut HostState> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut HostState;
     (!ptr.is_null()).then(|| unsafe { &mut *ptr })
 }
 
-/// [`state_of`] の共有参照版。
+/// The shared-reference version of [`state_of`].
 ///
 /// # Safety
-/// [`state_of`] と同じ。
+/// Same as [`state_of`].
 unsafe fn state_of_ref<'a>(hwnd: HWND) -> Option<&'a HostState> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HostState;
     (!ptr.is_null()).then(|| unsafe { &*ptr })
 }
 
-/// マウスメッセージの `LPARAM` からクライアント座標を取り出す。
+/// Extracts the client coordinates from the `LPARAM` of a mouse message.
 fn client_point(lparam: LPARAM) -> (i32, i32) {
     (
         (lparam.0 & 0xFFFF) as i16 as i32,
@@ -2350,31 +2524,34 @@ fn client_point(lparam: LPARAM) -> (i32, i32) {
     )
 }
 
-/// 画像プレビューの操作に要る幾何（#1362）。
+/// The geometry needed for operating the image preview (#1362).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ImageGeometry {
-    /// 内容矩形の大きさ（＝ズーム・パンの「枠」）。
+    /// The size of the content rectangle (= the "frame" of zoom and pan).
     view: (i32, i32),
-    /// 画像そのものの大きさ。
+    /// The size of the image itself.
     image: (i32, i32),
-    /// 内容矩形の左上（クライアント座標）。
+    /// The top left of the content rectangle (client coordinates).
     ///
-    /// [`ImageView`] の座標系は内容矩形の左上が原点なので、クライアント座標で来るマウス位置は
-    /// [`ImageGeometry::to_local`] でここぶん引いてから渡す。
+    /// The coordinate system of [`ImageView`] has its origin at the top left of the content
+    /// rectangle, so the mouse position that arrives in client coordinates is passed after
+    /// subtracting this with [`ImageGeometry::to_local`].
     origin: (i32, i32),
 }
 
 impl ImageGeometry {
-    /// クライアント座標を内容矩形ローカルへ移す。
+    /// Moves client coordinates to content-rectangle-local ones.
     fn to_local(self, client: (i32, i32)) -> (i32, i32) {
         (client.0 - self.origin.0, client.1 - self.origin.1)
     }
 }
 
-/// 画像を表示しているときだけ幾何を返す。画像以外では `None`（＝ズームもパンも無い）。
+/// Returns the geometry only while an image is shown. `None` for anything but an image (= there is
+/// no zoom or pan).
 unsafe fn image_geometry(hwnd: HWND, state: &HostState) -> Option<ImageGeometry> {
-    // 寸法は**いま描いている絵**から採る（#1488）。90 度回した後にここが元の縦横を返すと、
-    // 絵は回っているのにフィットとパンの限界だけ回る前のままになる。
+    // Take the dimensions from **the picture being drawn now** (#1488). If this returned the
+    // original width and height after a 90-degree rotation, the picture would be rotated while
+    // only the fit and the pan limits stayed as before the rotation.
     let (_, iw, ih) = state.displayed_image()?;
     let layout = unsafe { layout_of(hwnd, state) };
     let c = layout.content;
@@ -2385,20 +2562,23 @@ unsafe fn image_geometry(hwnd: HWND, state: &HostState) -> Option<ImageGeometry>
     })
 }
 
-/// 画像の向き・倍率を変える（#1488）。**キーとコマンドの合流点はこの関数 1 つ。**
+/// Changes the orientation / zoom of the image (#1488). **The merge point of keys and commands is
+/// this one function.**
 ///
-/// 戻り値は「実際に適用したか」。画像を映していないときや DIB を作れなかったときは `false` を
-/// 返し、呼び出し側（コントローラー）がトーストで理由を出す。
+/// The return value is "whether it was actually applied". When no image is shown or the DIB could
+/// not be created, it returns `false`, and the caller (the controller) shows the reason in a
+/// toast.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ、`WM_PAINT` と直列に呼ぶ）。
+/// Same as [`state_of`] (call it only on the UI thread, serialized with `WM_PAINT`).
 unsafe fn apply_image_op(hwnd: HWND, op: ImageOp) -> bool {
     unsafe {
-        // **掴みは状態を握る前に落とす。** ドラッグの途中で `]` を打つ経路が実在する——
-        // 捕捉はキーボードを止めないので、ボタンを押したままでもこのメッセージは届く。
-        // ここで [`HostState::pan_anchor`] だけを消すと `WM_LBUTTONUP` の解放条件
-        // （「印が立っていたら」）が偽になり、**捕捉を誰も手放さない**。以後クリックは
-        // すべてこのホストへ吸われ、一覧もツリーも押せなくなる。
+        // **Drop the grab before taking hold of the state.** A route that types `]` in the middle
+        // of a drag really exists — the capture does not stop the keyboard, so this message
+        // arrives even with the button held down. If only [`HostState::pan_anchor`] were cleared
+        // here, the release condition of `WM_LBUTTONUP` ("if the mark was set") would become
+        // false and **no one would let go of the capture**. From then on every click would be
+        // absorbed by this host, and neither the list nor the tree could be pressed.
         release_pan_grab(hwnd);
         let Some(state) = state_of(hwnd) else {
             return false;
@@ -2415,14 +2595,15 @@ unsafe fn apply_image_op(hwnd: HWND, op: ImageOp) -> bool {
                 _ => before.flip_vertical(),
             };
             if !rebuild_rotated(state) {
-                // 作れなかったら**向きも戻す**。ここで向きだけ進めると、以降の操作が
-                // 「実際に見えている絵」と食い違った向きから合成されていく。
+                // If it could not be created, **return the orientation too**. If only the
+                // orientation were advanced here, later operations would be composed from an
+                // orientation that disagrees with "the picture actually visible".
                 state.orientation = before;
                 let _ = rebuild_rotated(state);
                 return false;
             }
-            // 向きが変われば絵の縦横が入れ替わる。前の倍率とパン位置は指す先を失うので
-            // フィットへ戻す。
+            // When the orientation changes, the width and height of the picture are swapped. The
+            // previous zoom and pan position lose what they pointed to, so return to fit.
             state.image.reset();
         } else {
             let Some(geo) = image_geometry(hwnd, state) else {
@@ -2438,20 +2619,22 @@ unsafe fn apply_image_op(hwnd: HWND, op: ImageOp) -> bool {
     }
 }
 
-/// ドラッグパンの掴みを落とし、捕捉を持っていたら解放する（#1488）。
+/// Drops the drag-pan grab, and releases the capture if it was held (#1488).
 ///
-/// **印（[`HostState::pan_anchor`]）と捕捉は必ず対で落とす。** 片方だけ消す経路があると、
-/// `WM_LBUTTONUP` の解放条件が偽になって捕捉が残り、以後クリックがすべてこのホストへ吸われる。
-/// 掴みを落とす場所は複数ある（ボタンを離す・向きを変える・内容が差し替わる）ので、
-/// ここ 1 か所へ寄せる。
+/// **The mark ([`HostState::pan_anchor`]) and the capture are always dropped as a pair.** If there
+/// were a route that cleared only one, the release condition of `WM_LBUTTONUP` would become false,
+/// the capture would remain, and from then on every click would be absorbed by this host. There
+/// are several places that drop the grab (releasing the button, changing the orientation, the
+/// content being replaced), so it is gathered at this one place.
 ///
-/// **`ReleaseCapture` は同期で `WM_CAPTURECHANGED` を起こす**（#838 と同じ性質）。その中で
-/// [`state_of`] が 2 本目の `&mut HostState` を作るため、**印を落とす借用を閉じてから**呼ぶ。
+/// **`ReleaseCapture` raises `WM_CAPTURECHANGED` synchronously** (the same nature as #838). Inside
+/// it, [`state_of`] creates a second `&mut HostState`, so call it **after closing the borrow that
+/// drops the mark**.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn release_pan_grab(hwnd: HWND) {
-    // ブロックを閉じて借用を切ってから `ReleaseCapture` する。
+    // Close the block to end the borrow, then `ReleaseCapture`.
     let had_grab = {
         match unsafe { state_of(hwnd) } {
             Some(state) => state.pan_anchor.take().is_some(),
@@ -2465,10 +2648,11 @@ unsafe fn release_pan_grab(hwnd: HWND) {
     }
 }
 
-/// [`HostState::orientation`] に合わせて並べ替えた DIB を作り直す。
+/// Rebuilds the DIB reordered to match [`HostState::orientation`].
 ///
-/// 恒等の向きでは `None` を置いて元画像をそのまま描かせる（2 枚目を持たない）。戻り値は
-/// 成否で、失敗しても状態は触らずに `false` を返す（呼び出し側が向きを巻き戻せるように）。
+/// For the identity orientation it puts `None` so that the original image is drawn as it is (no
+/// second image is held). The return value is success or failure, and on failure it returns
+/// `false` without touching the state (so that the caller can roll the orientation back).
 unsafe fn rebuild_rotated(state: &mut HostState) -> bool {
     unsafe {
         if state.orientation.is_identity() {
@@ -2494,7 +2678,8 @@ unsafe fn rebuild_rotated(state: &mut HostState) -> bool {
         }
         let (ow, oh) = state.orientation.output_size(src_w, src_h);
         match create_pbgra_dib(&pixels, ow, oh) {
-            // 代入で旧ハンドルが `Drop` される（解放は `OwnedDib` の 1 か所だけ）。
+            // The assignment `Drop`s the old handle (the release is at the one place in
+            // `OwnedDib` only).
             Some(dib) => {
                 state.rotated = Some(dib);
                 true
@@ -2504,25 +2689,28 @@ unsafe fn rebuild_rotated(state: &mut HostState) -> bool {
     }
 }
 
-/// DIB セクションのピクセルを読み出す（32bpp・**トップダウンと決めて**読む）。
+/// Reads out the pixels of a DIB section (32bpp, read **as top-down by decision**).
 ///
-/// ## 上下の向きは `GetObjectW` からは分からない（実測）
+/// ## The vertical orientation cannot be known from `GetObjectW` (measured)
 ///
-/// `biHeight` を負（＝トップダウン）にして `CreateDIBSection` した DIB でも、`GetObjectW` が
-/// 返す `DIBSECTION` の `dsBm.bmHeight` と `dsBmih.biHeight` は**どちらも正**になる
-/// （4×3 の DIB で `bmHeight = 3` / `biHeight = 3`）。GDI が符号を正規化してしまうため、
-/// **符号を見て向きを判別する実装は「常にボトムアップ」と読み、全行を上下逆に返す。**
+/// Even for a DIB created with `CreateDIBSection` with a negative `biHeight` (= top-down), the
+/// `dsBm.bmHeight` and `dsBmih.biHeight` of the `DIBSECTION` that `GetObjectW` returns are
+/// **both positive** (`bmHeight = 3` / `biHeight = 3` for a 4×3 DIB). GDI normalizes the sign, so
+/// **an implementation that tells the orientation from the sign reads it as "always bottom-up"
+/// and returns every row upside down.**
 ///
-/// #1488 の実装は最初その形で書いてあり、「別経路の DIB を渡されたときのため」という防御の
-/// つもりの分岐が**常時発火して、回した絵が毎回上下逆**になっていた。往復テストを足すまで
-/// 気づかず、単体テストは 1 件も落ちなかった（並べ替えの純関数側は正しかったため）。
+/// The implementation of #1488 was first written in that form, and a branch meant as a defense
+/// "in case a DIB from another route is passed" **fired all the time, and the rotated picture was
+/// upside down every time**. It went unnoticed until a round-trip test was added, and not one
+/// unit test failed (because the pure function side of the reordering was correct).
 ///
-/// 読む相手は 2 つしかなく、どちらも `biHeight` を負で作っている
-/// （`wic_image::decode_image_to_dib` と [`create_pbgra_dib`]）。ボトムアップの DIB を
-/// 渡されれば上下が逆に出るが、**判別できない以上「判別している」と書くほうが害が大きい。**
+/// There are only two sources it reads, and both create the DIB with a negative `biHeight`
+/// (`wic_image::decode_image_to_dib` and [`create_pbgra_dib`]). If a bottom-up DIB were passed it
+/// would come out upside down, but **since it cannot be told apart, writing that it is "told
+/// apart" does more harm.**
 ///
-/// 行の詰め物（`bmWidthBytes`）のほうは宣言から読む。32bpp では入らないが、決め打ちにすると
-/// 別の bpp の DIB を掴んだときに 1 行ずつずれる。
+/// The row padding (`bmWidthBytes`) is read from the declaration. It does not matter at 32bpp,
+/// but hard-coding it would shift by one row each when a DIB of another bpp is grabbed.
 unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<u32>> {
     unsafe {
         if width <= 0 || height <= 0 {
@@ -2538,7 +2726,8 @@ unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<
             || ds.dsBm.bmBits.is_null()
             || ds.dsBmih.biBitCount != 32
             || ds.dsBm.bmWidth != width
-            // GDI は向きの符号を落として正で返す（doc 参照）ので、ここも大きさとして比べる。
+            // GDI drops the sign of the orientation and returns a positive value (see the doc), so
+            // compare here as a magnitude as well.
             || ds.dsBm.bmHeight.unsigned_abs() != height.unsigned_abs()
         {
             return None;
@@ -2566,9 +2755,10 @@ unsafe fn read_dib_pixels(hbmp: HBITMAP, width: i32, height: i32) -> Option<Vec<
     }
 }
 
-/// トップダウン 32bpp PBGRA の DIB を作り、`pixels` を書き込む。
+/// Creates a top-down 32bpp PBGRA DIB and writes `pixels` into it.
 ///
-/// 元画像と同じ形式なので、描画側は今までどおり `AlphaBlend`（`AC_SRC_ALPHA`）で合成できる。
+/// It has the same format as the original image, so the drawing side can composite with
+/// `AlphaBlend` (`AC_SRC_ALPHA`) as before.
 unsafe fn create_pbgra_dib(pixels: &[u32], width: i32, height: i32) -> Option<OwnedDib> {
     unsafe {
         if width <= 0 || height <= 0 || pixels.len() < (width as usize) * (height as usize) {
@@ -2578,7 +2768,7 @@ unsafe fn create_pbgra_dib(pixels: &[u32], width: i32, height: i32) -> Option<Ow
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width,
-                biHeight: -height, // 負 = トップダウン
+                biHeight: -height, // negative = top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -2588,7 +2778,8 @@ unsafe fn create_pbgra_dib(pixels: &[u32], width: i32, height: i32) -> Option<Ow
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let hbitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        // 以降の失敗も `OwnedDib` に包んでから返す（途中で早期 return してもハンドルが漏れない）。
+        // Wrap later failures in `OwnedDib` before returning too (the handle does not leak even
+        // with an early return midway).
         let dib = OwnedDib {
             hbitmap,
             width,
@@ -2604,23 +2795,24 @@ unsafe fn create_pbgra_dib(pixels: &[u32], width: i32, height: i32) -> Option<Ow
     }
 }
 
-/// 内容の種類に応じて子の表示/非表示を決め、配置し直す。
+/// Decides whether to show or hide the children according to the kind of content, and places
+/// them again.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn sync_children(hwnd: HWND, state: &HostState) {
-    // 本文の EDIT はテキストを映しているときだけ見せる。画像・メタ・IPreviewHandler の上に
-    // 残ると、内容を覆う空の入力欄になる。
+    // Show the EDIT of the body only while text is shown. If it remained over an image, the meta
+    // display or an IPreviewHandler, it would become an empty input field covering the content.
     if let Some(body) = state.text_body.as_ref() {
         body.set_visible(state.shows_text() && state.tab == SidePaneTab::Preview);
     }
     unsafe { layout_children(hwnd, state) };
 }
 
-/// 子コントロールを現在の割り付けへ合わせる。
+/// Fits the child controls to the current allocation.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn layout_children(hwnd: HWND, state: &HostState) {
     let layout = unsafe { layout_of(hwnd, state) };
     if let Some(body) = state.text_body.as_ref() {
@@ -2631,58 +2823,63 @@ unsafe fn layout_children(hwnd: HWND, state: &HostState) {
     }
 }
 
-/// 検索の 1 操作。どれも「照合 → 候補を選ぶ → 本文で選択する」の同じ 3 段を通る。
+/// One operation of the search. Every one goes through the same three stages: "match → choose
+/// a candidate → select in the body".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FindStep {
-    /// 語が変わった（打鍵ごと）。いま見ている位置から探し直す。
+    /// The word changed (at every keystroke). Search again from the position currently looked at.
     Requery,
-    /// 次の候補へ。
+    /// To the next candidate.
     Next,
-    /// 前の候補へ。
+    /// To the previous candidate.
     Prev,
 }
 
-/// 検索バーを開く（`/`）。テキストを映していないときは何もしない。
+/// Opens the find bar (`/`). Does nothing when no text is shown.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn open_find(hwnd: HWND) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
     };
-    // 画像や PDF を映している間は探す本文が無い。ここで弾かないと、開いた帯が何にも当たらない
-    // まま残る（キー側でも同じ判定で消費を止めている）。
+    // While an image or a PDF is shown, there is no body to search. Without rejecting it here, the
+    // opened bar would remain hitting nothing (the key side also stops consuming the key with the
+    // same decision).
     if !state.shows_text() {
         return;
     }
     if state.find.is_none() {
         return;
     }
-    // 照合用の表をここで組む（#2002）。本文の長さに比例する費用（実測 7.4 ms/MiB）を
-    // **開くときの 1 回だけ**払い、以後の打鍵は走査だけにする。
+    // Build the table for matching here (#2002). The cost proportional to the length of the body
+    // (measured 7.4 ms/MiB) is paid **only once, when opening**, and later keystrokes only scan.
     ensure_find_index(state);
     if let Some(find) = state.find.as_mut() {
         find.open();
     }
     unsafe {
-        // 帯のぶん内容領域が縮むので、本文の EDIT も含めて配置し直してから塗り直す。
-        // **フォーカスを移すのは配置の後**——開いた直後の入力欄はまだ 0×0 で、先に移すと
-        // キャレットが枠の外に立つ。
+        // The content area shrinks by the bar, so place everything again, the EDIT of the body
+        // included, and then repaint. **Move the focus after the placement** — the input field
+        // just after opening is still 0×0, and moving the focus first would put the caret outside
+        // the frame.
         layout_children(hwnd, state);
         if let Some(find) = state.find.as_ref() {
             find.focus_input();
         }
         let _ = InvalidateRect(Some(hwnd), None, true);
-        // 前回の語が残っていれば、開いた時点で候補を出しておく。
+        // If the previous word remains, show its candidates at the moment of opening.
         find_step(hwnd, FindStep::Requery);
     }
 }
 
-/// 照合用の表（[`search::BodyIndex`]）が無ければ、いま映している本文から組む（#2002）。
+/// If the table for matching ([`search::BodyIndex`]) does not exist, builds it from the body
+/// being shown now (#2002).
 ///
-/// **組む元は `PreviewContent::Text` が持つ正規化済みの本文そのもの**でなければならない。
-/// `set_content` が EDIT へ流し込んだ文字列と同じ 1 本で、ここを別の文字列から組むと
-/// 選択が本文の別の場所に付く（#1362 の規約）。テキスト以外を映しているときは組まない。
+/// **The source it is built from must be the normalized body that `PreviewContent::Text` holds,
+/// as it is.** It is the same single string that `set_content` poured into the EDIT, and if it
+/// were built from a different string, the selection would land in a different place of the body
+/// (the convention of #1362). It is not built while something other than text is shown.
 fn ensure_find_index(state: &mut HostState) {
     if state.find_index.is_some() {
         return;
@@ -2692,23 +2889,24 @@ fn ensure_find_index(state: &mut HostState) {
     }
 }
 
-/// 検索バーを閉じて本文へフォーカスを戻す（`Esc`）。
+/// Closes the find bar and returns the focus to the body (`Esc`).
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn close_find(hwnd: HWND) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
     };
     match state.find.as_mut() {
         Some(find) if find.is_open() => find.close(),
-        // 開いていない `Esc` は握り潰さない（呼び出し側が一覧へ戻すなどの判断をする）。
+        // An `Esc` while not open is not swallowed (the caller decides, for example to return to
+        // the list).
         _ => return,
     }
-    // 表は帯を開いている間だけ持つ（#2002）。全文を読み込んだ本文だと 50MiB を超えるので、
-    // 閉じたら手放す。
+    // The table is held only while the bar is open (#2002). For a body read in full it exceeds
+    // 50MiB, so release it when closing.
     state.find_index = None;
-    // 閉じた帯に取り残されないよう本文へ戻す。
+    // Return the focus to the body so that it is not left behind in the closed bar.
     if let Some(body) = state.text_body.as_ref() {
         body.set_focus();
     }
@@ -2718,28 +2916,30 @@ unsafe fn close_find(hwnd: HWND) {
     }
 }
 
-/// 検索の 1 操作を実行し、見つかった範囲を本文で選択する。
+/// Executes one operation of the search and selects the range found in the body.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn find_step(hwnd: HWND, step: FindStep) {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return;
     };
-    // **開いていなければ何もしない。ここは表を組む前**（#2002）。`EN_CHANGE` は
-    // `FindBar::close` の `SetWindowTextW`（語の消去）からも飛ぶので、順を逆にすると
-    // 「閉じた直後に本文ぶんの表を組んで、すぐ捨てる」が毎回入る（8MiB の本文で 59 ms）。
+    // **Do nothing if not open. This comes before building the table** (#2002). `EN_CHANGE` is
+    // also raised by the `SetWindowTextW` of `FindBar::close` (clearing the word), so in the
+    // reverse order "build a table for the body right after closing, and drop it immediately"
+    // would happen every time (59 ms for an 8MiB body).
     if !state.find.as_ref().is_some_and(|f| f.is_open()) {
         return;
     }
-    // 表が無ければ組む——ただし**現状ここは通らない**。`open_find` が開くときに必ず組み、
-    // `set_content` は表を捨てるのと帯を閉じるのを対で行うので、「開いている ⇒ 表がある」が
-    // 保たれている。残してあるのはその不変条件が破れたときの保険で、無いと表が `None` の
-    // まま `find_step` が黙って何もしない（検索が反応しない、として現れる）。
+    // Build the table if it does not exist — but **currently this is not reached**. `open_find`
+    // always builds it when opening, and `set_content` drops the table and closes the bar as a
+    // pair, so "open ⇒ the table exists" is maintained. It is kept as insurance for when that
+    // invariant breaks; without it, with the table `None`, `find_step` would silently do nothing
+    // (appearing as the search not responding).
     ensure_find_index(state);
     {
-        // 本文の表（`find_index`）と検索状態（`find`）と EDIT（`text_body`）を同時に触るので、
-        // フィールドごとに分けて借りる。
+        // The table of the body (`find_index`), the search state (`find`) and the EDIT
+        // (`text_body`) are touched at the same time, so borrow them separately per field.
         let HostState {
             find_index,
             find,
@@ -2749,18 +2949,20 @@ unsafe fn find_step(hwnd: HWND, step: FindStep) {
         let Some(body) = find_index.as_ref() else {
             return;
         };
-        // 開いていることは上で確かめてある。
+        // That it is open was confirmed above.
         let Some(find) = find.as_mut() else {
             return;
         };
         let (sel_start, sel_end) = text_body.as_ref().map(|b| b.selection()).unwrap_or((0, 0));
         let found = match step {
-            // 語を伸ばしている間は同じ候補に留まりたいので、選択の**開始**から探す。
+            // While the word is being extended we want to stay on the same candidate, so search
+            // from the **start** of the selection.
             FindStep::Requery => {
                 find.recompute(body, sel_start);
                 find.current_match()
             }
-            // 次は選択の**終端**から。開始から探すといま選んでいる候補自身をまた引いて進まない。
+            // Next searches from the **end** of the selection. Searching from the start would pick
+            // the currently selected candidate itself again and not advance.
             FindStep::Next => find.go_next(body, sel_end),
             FindStep::Prev => find.go_prev(body, sel_start),
         };
@@ -2768,32 +2970,35 @@ unsafe fn find_step(hwnd: HWND, step: FindStep) {
             edit.select(m.start, m.end);
         }
     }
-    // 件数表示（`3 / 17`）を描き直す。テキスト表示中は内容領域を EDIT が覆っているので、
-    // 全体を無効化しても塗り直すのは帯と枠だけになる。
+    // Redraw the count display (`3 / 17`). While text is shown, the EDIT covers the content area,
+    // so even invalidating the whole repaints only the bar and the border.
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
-/// ホイール。画像は `Ctrl` でズーム・単体で縦パン、本文は EDIT 自身のスクロールへ委ねる。
+/// The wheel. For an image, `Ctrl` zooms and without it pans vertically; for the body, it is left
+/// to the scrolling of the EDIT itself.
 ///
 /// # Safety
-/// [`state_of`] と同じ（UI スレッド上でのみ）。
+/// Same as [`state_of`] (on the UI thread only).
 unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(state) = (unsafe { state_of(hwnd) }) else {
         return LRESULT(0);
     };
-    // 高分解能ホイールは 1 ノッチ未満の delta を送ってくるので、段数で場合分けせず比で扱う。
+    // A high-resolution wheel sends a delta of less than one notch, so handle it as a ratio rather
+    // than branching by the number of steps.
     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
     let ctrl = (wparam.0 & MK_CONTROL.0 as usize) != 0;
 
-    // **ホイールの座標はスクリーン座標**（他のマウスメッセージと違う）。
+    // **The coordinates of the wheel are screen coordinates** (unlike the other mouse messages).
     let (sx, sy) = client_point(lparam);
     let screen = POINT { x: sx, y: sy };
 
-    // ここへ届いた＝カーソルはこのペインの上にある。宛先の決定はメッセージループの
-    // [`retarget_wheel`] が両向きとも引き受けるので、ここで「外なら転送」を持たない
-    // （2 か所で決めると、片方だけ直したときに向きが食い違う）。
+    // Reached here = the cursor is over this pane. The decision of the destination is taken over
+    // in both directions by [`retarget_wheel`] of the message loop, so "forward if outside" is not
+    // held here (deciding in two places would make the directions disagree when only one is
+    // fixed).
     if let Some(geo) = unsafe { image_geometry(hwnd, state) } {
         let mut pt = screen;
         unsafe {
@@ -2815,8 +3020,9 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
         return LRESULT(0);
     }
 
-    // 本文はカーソル下のペインが回るよう EDIT へ転送する（`retarget_wheel` がここへ宛先を
-    // 振り替えてくるのは、ホストにフォーカスが無いときも回せるようにするため）。
+    // Forward the body to the EDIT so that the pane under the cursor scrolls (`retarget_wheel`
+    // redirects the destination here so that it can be scrolled even when the host does not have
+    // the focus).
     if state.shows_text()
         && let Some(body) = state.text_body.as_ref()
     {
@@ -2827,7 +3033,7 @@ unsafe fn on_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
     LRESULT(0)
 }
 
-/// 詳細ストリップの高さ（上下パディング＋見出し＋行数×行高）。
+/// The height of the details strip (top and bottom padding + heading + rows × row height).
 fn details_region_height(dpi: u32, rows: usize) -> i32 {
     let lh = line_height(dpi);
     let pad = padding(dpi);
@@ -2847,10 +3053,10 @@ fn icon_size(dpi: u32) -> i32 {
     META_ICON_SIZE * dpi as i32 / 96
 }
 
-// ─── IPreviewHandler ホスティング（#849 / #1363） ─────────────────────────────
+// ─── IPreviewHandler hosting (#849 / #1363) ─────────────────────────────
 
-/// ハンドラーで表示を始めるのに要るもの（[`PreviewContent::Handler`] からファイルパスを
-/// 除いたもの。パスはローダーが持つ）。
+/// What is needed to start displaying with a handler ([`PreviewContent::Handler`] minus the file
+/// path. The loader holds the path).
 struct HandlerStart {
     clsid: u128,
     tempdir: Option<tempfile::TempDir>,
@@ -2859,22 +3065,24 @@ struct HandlerStart {
     unresponsive_fallback: Box<PreviewContent>,
 }
 
-/// ホストのクライアント矩形を受けてローダーを作る（テストでは偽物を返す）。
+/// Receives the client rectangle of the host and creates a loader (a fake is returned in tests).
 type LoaderFactory = Box<dyn FnOnce(RECT) -> Box<dyn handler_session::HandlerLoader>>;
 
-/// 上限に当たって保留した表示の要求（#2482）。始めるときの矩形はそのときのペインに合わせる
-/// ので、ローダーは作らずに作り方を持っておく。
+/// A display request that hit the limit and was held back (#2482). The rectangle at the start
+/// should match the pane at that time, so the loader is not created; only how to create it is
+/// kept.
 struct PendingHandler {
     req: HandlerStart,
     loader: LoaderFactory,
 }
 
-/// ワーカースレッドでハンドラーの生成を始め、その間に出す内容を返す（#1363）。
+/// Starts creating the handler on a worker thread, and returns the content to show in the
+/// meantime (#1363).
 ///
-/// 応答しなかったハンドラー（隔離中の CLSID）なら、スレッドを立てずに
-/// `unresponsive_fallback` を返す。同じハンドラーの生成が上限まで走っていれば、スレッドを
-/// 立てずに保留して「読み込み中」を返す（#2482、[`resume_pending`] が後で始める）。
-/// スレッドを立てられなかったときは `fallback`。
+/// For a handler that did not respond (a quarantined CLSID), it returns `unresponsive_fallback`
+/// without starting a thread. If creation of the same handler is already running up to the limit,
+/// it holds the request back without starting a thread and returns "Loading…" (#2482;
+/// [`resume_pending`] starts it later). When a thread could not be started, `fallback`.
 fn start_handler(
     host: HWND,
     state: &mut HostState,
@@ -2903,8 +3111,8 @@ fn start_handler(
     }
 }
 
-/// 保留していた要求を、先行の決着を受けて進める（#2482）。`on_handler_done` /
-/// `on_handler_watch` の後で呼ぶ。
+/// Advances the held-back request upon the settling of the earlier one (#2482). Called after
+/// `on_handler_done` / `on_handler_watch`.
 fn resume_pending(host: HWND, state: &mut HostState, now: std::time::Instant) {
     use handler_session::Pending;
 
@@ -2912,15 +3120,16 @@ fn resume_pending(host: HWND, state: &mut HostState, now: std::time::Instant) {
         Pending::Idle | Pending::Waiting => {}
         Pending::Start(id) => {
             let Some(PendingHandler { req, loader }) = state.pending_handler.take() else {
-                // 表と取っ手は同時に立て・同時に落とすので来ない。来ても始めるものが無い。
+                // The table and the handle are set and dropped at the same time, so this does not
+                // happen. Even if it did, there would be nothing to start.
                 state.handler_sessions.abandon(id);
                 return;
             };
             log::debug!("preview: deferred handler starts id={id}");
             state.content = spawn_session(host, state, id, req, loader);
-            // スレッドを立てられず `fallback` になったときに備えて描き直す（読み込み中のままなら
-            // 同じ絵になるだけ）。
-            // SAFETY: 自窓の再描画を要求するだけ。
+            // Redraw in case a thread could not be started and it became `fallback` (if it stays
+            // "Loading…", it is just the same picture).
+            // SAFETY: Only requests a repaint of our own window.
             unsafe {
                 let _ = InvalidateRect(Some(host), None, true);
             }
@@ -2936,7 +3145,7 @@ fn resume_pending(host: HWND, state: &mut HostState, now: std::time::Instant) {
                 );
                 state.content = *req.unresponsive_fallback;
             }
-            // SAFETY: 自窓の再描画を要求するだけ。
+            // SAFETY: Only requests a repaint of our own window.
             unsafe {
                 let _ = InvalidateRect(Some(host), None, true);
             }
@@ -2945,8 +3154,8 @@ fn resume_pending(host: HWND, state: &mut HostState, now: std::time::Instant) {
     }
 }
 
-/// 表へ載せた `id` のワーカーを立て、その間に出す内容を返す。立てられなければ表から外して
-/// `fallback` を返す。
+/// Starts the worker for the `id` placed in the table, and returns the content to show in the
+/// meantime. If it could not be started, removes it from the table and returns `fallback`.
 fn spawn_session(
     host: HWND,
     state: &mut HostState,
@@ -2964,11 +3173,11 @@ fn spawn_session(
         unresponsive_fallback,
     } = req;
     let mut rect = RECT::default();
-    // SAFETY: UI スレッドから自窓のクライアント矩形を読むだけ。
+    // SAFETY: Only reads the client rectangle of our own window from the UI thread.
     unsafe {
         let _ = GetClientRect(host, &mut rect);
     }
-    // タブ帯（#1507）の下だけをハンドラーへ渡す。
+    // Pass only the part below the tab strip (#1507) to the handler.
     let rect = info_view::body_client(&rect, state.dpi);
     match HandlerSession::start(id, loader(rect), tempdir, post_done_to(host, id)) {
         Ok(session) => {
@@ -2983,14 +3192,15 @@ fn spawn_session(
         }
         Err(e) => {
             log::warn!("preview: failed to spawn handler worker: {e}");
-            // 締切の表からも外す。残すと完了が永遠に届かず、その CLSID を恒久に隔離する。
+            // Remove it from the deadline table too. If left, the completion never arrives and that
+            // CLSID is quarantined permanently.
             state.handler_sessions.abandon(id);
             *fallback
         }
     }
 }
 
-/// ワーカーが生成を終えた（[`handler_session::NFPV_HANDLER_DONE`]）。
+/// The worker finished creation ([`handler_session::NFPV_HANDLER_DONE`]).
 fn on_handler_done(
     host: HWND,
     state: &mut HostState,
@@ -3001,8 +3211,9 @@ fn on_handler_done(
 
     let ok = match state.active_handler.as_ref() {
         Some(h) if h.session.id() == id => h.session.outcome() == Outcome::Ok,
-        // 手放した後のセッション。成否を問わず映さないので、表には「戻ってきた」ことだけ
-        // 伝えればよい（放棄したものなら隔離が解ける）。
+        // A session after it was released. It is not shown whether it succeeded or not, so it is
+        // enough to tell the table only that it "came back" (for an abandoned one, the quarantine
+        // is lifted).
         _ => false,
     };
     let action = state.handler_sessions.on_done(id, ok);
@@ -3013,16 +3224,17 @@ fn on_handler_done(
             if let Some(h) = state.active_handler.as_mut() {
                 h.shown = true;
                 let mut rc = RECT::default();
-                // SAFETY: UI スレッドから自窓のクライアント矩形を読むだけ。
+                // SAFETY: Only reads the client rectangle of our own window from the UI thread.
                 unsafe {
                     let _ = GetClientRect(host, &mut rc);
                 }
-                // 生成中にペインの大きさが変わっていても合うよう、見せる前に矩形を送り直す。
+                // Send the rectangle again before showing, so that it fits even if the size of the
+                // pane changed during creation.
                 h.session.set_bounds(info_view::body_client(&rc, dpi));
                 h.session.show();
-                // 読み込み中にペインへフォーカスが来ていたら、見せたところでハンドラーへ渡す
-                // （`WM_SETFOCUS` は見せる前には渡さないので、ここで追いつかせる）。
-                // SAFETY: UI スレッドでフォーカスの持ち主を読むだけ。
+                // If the focus came to the pane while loading, pass it to the handler once it is
+                // shown (`WM_SETFOCUS` is not passed on before showing, so catch up here).
+                // SAFETY: Only reads the focus owner from the UI thread.
                 if unsafe { GetFocus() } == host {
                     h.session.set_focus();
                 }
@@ -3037,7 +3249,7 @@ fn on_handler_done(
             if let Some(content) = fallback {
                 state.content = *content;
             }
-            // SAFETY: 自窓の再描画を要求するだけ。
+            // SAFETY: Only requests a repaint of our own window.
             unsafe {
                 let _ = InvalidateRect(Some(host), None, true);
             }
@@ -3047,36 +3259,39 @@ fn on_handler_done(
     if matches!(action, DoneAction::Show | DoneAction::Fallback) {
         notify_settled(host);
     }
-    // 先行が戻って枠が空いたなら、保留していた要求を始める（#2482）。
+    // If the earlier one came back and a slot opened, start the held-back request (#2482).
     resume_pending(host, state, now);
     stop_watch_if_idle(host, state);
 }
 
-/// 締切の見回り（[`handler_session::HANDLER_WATCH_TIMER`]）。
+/// The deadline watch ([`handler_session::HANDLER_WATCH_TIMER`]).
 fn on_handler_watch(host: HWND, state: &mut HostState, now: std::time::Instant) {
     if let Some(id) = state.handler_sessions.on_tick(now) {
         log::debug!("preview: handler timed out id={id}; showing unresponsive fallback");
-        // 映すべきセッションが応答しなかった。取っ手を落とし（holder を隠して Unload を投函。
-        // ワーカーが戻ってくればそれを拾って片付ける）、応答なしの表示へ切り替える。
+        // The session that should be shown did not respond. Drop the handle (hide the holder and
+        // post Unload; if the worker comes back, pick it up and clean up) and switch to the
+        // unresponsive display.
         if let Some(mut h) = state.active_handler.take_if(|h| h.session.id() == id)
             && let Some(content) = h.unresponsive_fallback.take()
         {
             state.content = *content;
         }
-        // SAFETY: 自窓の再描画を要求するだけ。
+        // SAFETY: Only requests a repaint of our own window.
         unsafe {
             let _ = InvalidateRect(Some(host), None, true);
         }
         notify_settled(host);
     }
-    // 先行が締切を過ぎて隔離されたなら、保留していた要求も応答なしへ落とす（#2482）。
+    // If the earlier one passed its deadline and was quarantined, the held-back request also falls
+    // to the unresponsive display (#2482).
     resume_pending(host, state, now);
     stop_watch_if_idle(host, state);
 }
 
-/// 締切の見回りを張る。**張ってあれば張り直さない**——同じ ID への `SetTimer` は経過を
-/// 0 へ戻すので、見回りの間隔より速く選択を送り続けると `WM_TIMER` が一度も鳴らず、
-/// 締切を過ぎた読み込みが隔離されないまま宙吊りのスレッドが積み上がる（PR レビュー P2）。
+/// Arms the deadline watch. **If already armed, it is not armed again** — `SetTimer` with the
+/// same ID resets the elapsed time to 0, so if selections keep being sent faster than the watch
+/// interval, `WM_TIMER` never fires, and loads past their deadline are not quarantined while
+/// dangling threads pile up (PR review P2).
 fn arm_watch(host: HWND, state: &mut HostState) {
     if state.watch_armed {
         return;
@@ -3086,7 +3301,7 @@ fn arm_watch(host: HWND, state: &mut HostState) {
     {
         state.watch_arm_count += 1;
     }
-    // SAFETY: 自窓へのタイマー。
+    // SAFETY: A timer on our own window.
     unsafe {
         SetTimer(
             Some(host),
@@ -3100,16 +3315,17 @@ fn arm_watch(host: HWND, state: &mut HostState) {
 fn stop_watch_if_idle(host: HWND, state: &mut HostState) {
     if state.watch_armed && !state.handler_sessions.is_watching() {
         state.watch_armed = false;
-        // SAFETY: 自窓のタイマーを止めるだけ。
+        // SAFETY: Only stops the timer of our own window.
         unsafe {
             let _ = KillTimer(Some(host), handler_session::HANDLER_WATCH_TIMER);
         }
     }
 }
 
-/// 映しているタブに対応するペインの名前（#2618）。メニューの呼び名（「詳細ペイン」「プレビュー」）
-/// に揃える。［プレビュー］の間はタブ帯が MSAA に出ない（`accessible` のモジュール冒頭）ので、
-/// どちらを映しているかを支援技術へ伝えるのはこの名前だけになる。
+/// The name of the pane that corresponds to the tab being shown (#2618). It is aligned with the
+/// names in the menu ("Details Pane", "Preview Pane"). While [Preview] is shown, the tab strip
+/// does not appear in MSAA (see the head of the `accessible` module), so this name is the only
+/// thing that tells assistive technology which one is being shown.
 fn pane_accessible_name(tab: SidePaneTab) -> String {
     match tab {
         SidePaneTab::Details => crate::fl!("acc-name-info-pane"),
@@ -3119,24 +3335,27 @@ fn pane_accessible_name(tab: SidePaneTab) -> String {
 
 #[cfg(test)]
 thread_local! {
-    /// このスレッドで送った `EVENT_OBJECT_NAMECHANGE` の数（#2618）。WinEvent はテストから
-    /// 受け取れないので、送出の直後で数えて「変わったときだけ送る」を表明する。
+    /// The number of `EVENT_OBJECT_NAMECHANGE` sent on this thread (#2618). A WinEvent cannot be
+    /// received from a test, so it is counted right after sending, to assert "send only when it
+    /// changes".
     pub(super) static NAME_CHANGES_SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// タブ帯のクリックで、切り替え先のタブをメイン窓へ知らせる（#1507）。
+/// On a click of the tab strip, tells the main window which tab to switch to (#1507).
 ///
-/// `WM_COMMAND` は使わない（コマンド id を起こすとコマンドパレットにも並ぶ）。切り替えの実処理
-/// （ジョブの取り消し・内容の手放し・永続化する状態の更新）は `WindowState` を持つ側が行う。
+/// `WM_COMMAND` is not used (raising a command id would line it up in the command palette too).
+/// The real work of switching (canceling jobs, releasing the content, updating the persisted
+/// state) is done by the side that has the `WindowState`.
 fn post_info_pane_select(host: HWND, tab: SidePaneTab) {
     use crate::presentation::windows::main_window::app_message::InfoPaneAction;
     post_info_pane_action(host, InfoPaneAction::SelectTab(tab));
 }
 
-/// 詳細タブのタグのチップのクリックを、メイン窓へ知らせる（#1507）。
+/// Tells the main window about a click on a tag chip of the Details tab (#1507).
 ///
-/// 「＋」はポップアップを開く操作だが、**ここでは開かず投函だけ**する（`&mut WindowState` を握る
-/// 経路でモーダルループへ入らない, #1725）。アンカーは「＋」の左下をスクリーン座標へ直したもの。
+/// "+" is an operation that opens a popup, but **here it only posts, without opening** (so as not
+/// to enter a modal loop on a route that holds `&mut WindowState`, #1725). The anchor is the
+/// bottom left of "+" converted to screen coordinates.
 fn post_info_pane_chip(host: HWND, state: &HostState, chip: info_view::ChipRect) {
     use crate::presentation::windows::main_window::app_message::InfoPaneAction;
     use info_view::ChipKind;
@@ -3156,7 +3375,7 @@ fn post_info_pane_chip(host: HWND, state: &HostState, chip: info_view::ChipRect)
                 x: chip.rect.left,
                 y: chip.rect.bottom,
             };
-            // SAFETY: 有効なウィンドウハンドルと書き込み先の POINT。
+            // SAFETY: A valid window handle and a POINT to write into.
             let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(host, &mut anchor) };
             Some(InfoPaneAction::AddTag {
                 screen_x: anchor.x,
@@ -3179,7 +3398,8 @@ fn post_info_pane_action(
     }
 }
 
-/// ハンドラーの生成が決着したことをメイン窓へ知らせる（スライドショーの間隔の数え直し）。
+/// Tells the main window that the creation of the handler has settled (to recount the slideshow
+/// interval).
 fn notify_settled(host: HWND) {
     use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
     if let Some(top) = notify_target(host) {
@@ -3187,14 +3407,15 @@ fn notify_settled(host: HWND) {
     }
 }
 
-/// ホストからの通知（`AppMessage`）の宛先＝主窓（#1443）。
+/// The destination of notifications from the host (`AppMessage`) = the main window (#1443).
 ///
-/// **`GA_ROOT` ではなく `GA_ROOTOWNER` で辿る。** 右ドックではホストは主窓の直接の子なので
-/// どちらでも主窓に着くが、フローティングの別窓（[`super::preview_window`]）の中では
-/// `GA_ROOT` が別窓そのものを返し、`WindowState` を持たない窓へ投函して黙って消える。
-/// 親を辿り尽くしたあとオーナーへ進む `GA_ROOTOWNER` なら、どちらの器でも主窓に着く。
+/// **Follow with `GA_ROOTOWNER`, not `GA_ROOT`.** In the right dock the host is a direct child of
+/// the main window, so either reaches the main window, but inside the floating window
+/// ([`super::preview_window`]) `GA_ROOT` returns the floating window itself, and a post to a
+/// window without a `WindowState` silently vanishes. `GA_ROOTOWNER`, which follows the parents to
+/// the end and then goes on to the owner, reaches the main window in either container.
 pub(crate) fn notify_target(host: HWND) -> Option<HWND> {
-    // SAFETY: 祖先を引くだけ。
+    // SAFETY: Only looks up the ancestor.
     let top = unsafe { GetAncestor(host, GA_ROOTOWNER) };
     (!top.0.is_null() && top != host).then_some(top)
 }
@@ -3214,7 +3435,8 @@ mod tests {
         PreviewColors::from_tokens(&ColorTokens::new(true, AccentColors::DEFAULT), true)
     }
 
-    /// ハイコントラスト黒に近い合成システム配色。`GetSysColor` に依存せず導出規則だけを見る。
+    /// A synthetic system color scheme close to high-contrast black. It looks only at the
+    /// derivation rule, without depending on `GetSysColor`.
     fn high_contrast_sys() -> SystemColors {
         SystemColors {
             window: COLORREF(0x00_00_00_00),
@@ -3230,46 +3452,60 @@ mod tests {
         PreviewColors::from_tokens(&ColorTokens::high_contrast(high_contrast_sys()), false)
     }
 
-    /// チャンネル和。明暗の向きを見るためだけに使う（`COLORREF` = 0x00BBGGRR）。
+    /// The sum of the channels. Used only to see the direction of light and dark (`COLORREF` =
+    /// 0x00BBGGRR).
     fn brightness(c: COLORREF) -> u32 {
         (c.0 & 0xFF) + ((c.0 >> 8) & 0xFF) + ((c.0 >> 16) & 0xFF)
     }
 
     #[test]
     fn every_palette_separates_the_face_from_what_is_drawn_on_it() {
-        // 受け入れ条件の核心: どのモードでもプレースホルダーの文字・区切り線が地に埋もれないこと。
+        // The core of the acceptance criteria: in every mode, the placeholder's text and divider
+        // line must not be buried in the face.
         for (name, colors) in [
             ("light", light()),
             ("dark", dark()),
             ("hc", high_contrast()),
         ] {
-            assert_ne!(colors.bg, colors.text, "{name}: 本文が地と同色");
-            assert_ne!(colors.bg, colors.muted, "{name}: 補助テキストが地と同色");
-            assert_ne!(colors.bg, colors.border, "{name}: 区切り線が地と同色");
+            assert_ne!(
+                colors.bg, colors.text,
+                "{name}: body text same color as the background"
+            );
+            assert_ne!(
+                colors.bg, colors.muted,
+                "{name}: auxiliary text same color as the background"
+            );
+            assert_ne!(
+                colors.bg, colors.border,
+                "{name}: divider line same color as the background"
+            );
         }
     }
 
     #[test]
     fn dark_mode_darkens_the_face_and_lightens_the_text() {
-        // 元の不具合は「ダークで白い面が残る」。地はライトより暗く、文字は明るい側へ動く。
+        // The original defect was "a white face remains in dark mode". The face is darker than
+        // light, and the text moves to the lighter side.
         assert!(brightness(dark().bg) < brightness(light().bg));
         assert!(brightness(dark().text) > brightness(light().text));
     }
 
     #[test]
     fn high_contrast_is_a_plain_copy_of_the_system_colors() {
-        // ハイコントラストへ独自色を持ち込まない。装飾も、色でしか区別できない多値も無いので、
-        // トークン（＝`GetSysColor` の写し）をそのまま使えば足りる。
+        // Do not bring custom colors into high contrast. There is no decoration and no multi-valued
+        // state distinguishable only by color, so using the tokens (= a copy of `GetSysColor`) as
+        // they are is enough.
         let sys = high_contrast_sys();
         let hc = high_contrast();
         assert_eq!(hc.bg, sys.window);
         assert_eq!(hc.text, sys.window_text);
-        // 補助テキストも弱めない（弱めた瞬間にハイコントラストの意味が消える）。
+        // The auxiliary text is not dimmed either (the moment it is dimmed, the meaning of high
+        // contrast is gone).
         assert_eq!(hc.muted, sys.window_text);
         assert_eq!(hc.border, sys.window_text);
     }
 
-    /// 生存中のフォントの `lfHeight`。ハンドルが既に解放されていれば `None`。
+    /// The `lfHeight` of a live font. `None` if the handle has already been released.
     fn font_height(font: HFONT) -> Option<i32> {
         let mut lf = LOGFONTW::default();
         let read = unsafe {
@@ -3284,12 +3520,14 @@ mod tests {
 
     #[test]
     fn update_dpi_rebuilds_both_fonts_at_the_new_scale() {
-        // 元の不具合は「生成時の DPI で固定」。両フォントとも新しいスケールで作り直される。
+        // The original defect was "fixed at the DPI at creation". Both fonts are rebuilt at the new
+        // scale.
         let mut fonts = HostFonts::for_dpi(96);
         let (mono, ui) = (fonts.mono.expect("mono"), fonts.ui.expect("ui"));
         assert_eq!(font_height(mono), Some(-13));
-        // UI は一覧と同じタイプランプの Body（14px, #1507）。13px はフォントリンク先の日本語だけが
-        // 膨らみ、ラベルと値の大きさが揃わなかった。
+        // The UI is Body of the same type ramp as the list (14px, #1507). At 13px only the
+        // Japanese that fell to the font-linked face swelled, and the sizes of the label and the
+        // value did not match.
         assert_eq!(font_height(ui), Some(-14));
 
         fonts.update_dpi(144);
@@ -3302,85 +3540,95 @@ mod tests {
 
     #[test]
     fn dropping_the_fonts_releases_both_handles() {
-        // 受け入れ条件「DPI 切替を繰り返しても GDI ハンドルが増えない」の裏付け。差し替えは
-        // `*self = …` なので、旧ハンドルの解放はこの Drop に一本化されている。
+        // The backing for the acceptance criterion "GDI handles do not increase even when the DPI
+        // is switched repeatedly". The replacement is `*self = …`, so the release of the old
+        // handles is unified into this Drop.
         let fonts = HostFonts::for_dpi(96);
         let (mono, ui) = (fonts.mono.expect("mono"), fonts.ui.expect("ui"));
         drop(fonts);
-        // 解放後は GetObjectW が失敗する（直後に読むので、ハンドル値が再利用される隙は無い）。
+        // After the release GetObjectW fails (it is read right after, so there is no window for the
+        // handle value to be reused).
         assert_eq!(font_height(mono), None);
         assert_eq!(font_height(ui), None);
     }
 
     #[test]
     fn dpi_moves_the_layout_not_only_the_glyph_size() {
-        // DPI を配る理由。文字サイズだけなら再描画で済むが、余白・アイコン・行高・詳細ストリップ
-        // 高（＝内容領域の下端 `content_bottom`）も動くので、追随しないと境界がずれる。
+        // The reason for distributing the DPI. If it were only the text size, a repaint would be
+        // enough, but the margin, the icon, the row height and the details strip height (= the
+        // bottom edge of the content area, `content_bottom`) also move, so without following it the
+        // boundary shifts.
         assert!(padding(144) > padding(96));
         assert!(icon_size(144) > icon_size(96));
         assert!(line_height(144) > line_height(96));
         assert!(details_region_height(144, 3) > details_region_height(96, 3));
     }
 
-    /// クラスカーソルが矢印であること（#1746）。
+    /// The class cursor is an arrow (#1746).
     ///
-    /// `hCursor` が NULL だと `DefWindowProc` は `WM_SETCURSOR` で `SetCursor` を呼ばず、この窓へ
-    /// 入る直前のカーソル形が残る。ペインは常にクライアント右端＝窓の右リサイズ枠と接するので、
-    /// 枠から入った `IDC_SIZEWE` がペイン全域に残っていた。窓を作らずクラスの登録内容を直接読む
-    /// ので、テーマもオーナー窓も要らない。症状そのものは実カーソルを運ぶ実機検証で見る。
+    /// If `hCursor` is NULL, `DefWindowProc` does not call `SetCursor` on `WM_SETCURSOR`, and the
+    /// cursor shape from just before entering this window remains. The pane is always at the right
+    /// edge of the client area = touching the right resize border of the window, so an
+    /// `IDC_SIZEWE` that entered from the border stayed across the whole pane. It reads the class
+    /// registration directly without creating a window, so neither a theme nor an owner window is
+    /// needed. The symptom itself is checked by an in-app verification that carries a real cursor.
     #[test]
     fn preview_host_class_has_the_arrow_cursor() {
         ensure_class_registered();
         let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
         let mut wc = WNDCLASSW::default();
         unsafe { GetClassInfoW(Some(instance.into()), CLASS_NAME, &mut wc) }
-            .expect("プレビューホストのクラスが登録されている");
+            .expect("the class of the preview host is registered");
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.expect("IDC_ARROW");
         assert_eq!(
             wc.hCursor, arrow,
-            "クラスカーソルが矢印でないと、右リサイズ枠から入ったリサイズカーソルがペイン内に残る"
+            "unless the class cursor is an arrow, a resize cursor from the right resize border stays in the pane"
         );
     }
 
-    /// クラスが `CS_DBLCLKS` を持つこと（#1362）。
+    /// The class has `CS_DBLCLKS` (#1362).
     ///
-    /// これが無いと `WM_LBUTTONDBLCLK` は**一度も届かず**、素早い 2 回の `WM_LBUTTONDOWN` に
-    /// なる。画像のフィット⇄等倍だけが無反応になり、クリックでのフォーカス取得は動くので
-    /// 「ダブルクリックの実装が悪い」に見える。
+    /// Without it `WM_LBUTTONDBLCLK` **never arrives** and becomes two quick `WM_LBUTTONDOWN`s.
+    /// Only the fit ⇄ actual size toggle of the image becomes unresponsive while taking the focus
+    /// by clicking still works, so it looks like "the double-click implementation is bad".
     #[test]
     fn preview_host_class_receives_double_clicks() {
         ensure_class_registered();
         let instance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
         let mut wc = WNDCLASSW::default();
         unsafe { GetClassInfoW(Some(instance.into()), CLASS_NAME, &mut wc) }
-            .expect("プレビューホストのクラスが登録されている");
+            .expect("the class of the preview host is registered");
         assert!(
             wc.style.contains(CS_DBLCLKS),
-            "CS_DBLCLKS が無いとダブルクリックは 2 回の WM_LBUTTONDOWN になる"
+            "without CS_DBLCLKS a double click becomes two WM_LBUTTONDOWNs"
         );
     }
 
-    // ─── ホイールの宛先（#1362） ──────────────────────────────────────────────
+    // ─── The destination of the wheel (#1362) ──────────────────────────────────────
 
-    /// ホイールの振り替えは**両向き**にある。
+    /// The redirection of the wheel exists in **both directions**.
     ///
-    /// 片方（外→ペイン）だけだと、本文をクリックしてフォーカスを渡したあと一覧の上で回しても
-    /// 本文がスクロールする（PR#2001 のレビュー指摘）。表の全 8 通りを固定して、どちらかの向きを
-    /// 落とす変更で落ちるようにする。
+    /// With only one (outside → pane), after clicking the body and handing over the focus, the body
+    /// would scroll even when the wheel is turned over the list (a review finding of PR#2001). All
+    /// 8 combinations of the table are pinned so that a change dropping either direction fails.
     #[test]
     fn the_wheel_is_retargeted_in_both_directions() {
-        // (カーソル下がペイン, 現在の宛先がペイン, 同じトップレベル) → 振り替えるか
+        // (the pane is under the cursor, the current destination is the pane, same top level) →
+        // whether to redirect
         let cases = [
-            // カーソルがペインの上 → こちらへ寄せる（#1257 と同型）。
+            // The cursor is over the pane → bring it to this side (the same pattern as #1257).
             ((true, false, true), true),
             ((true, true, true), true),
-            // カーソルが外で宛先がペイン → 向こうへ返す（#1362 で新しく到達する向き）。
+            // The cursor is outside and the destination is the pane → return it to the other side
+            // (the direction newly reached in #1362).
             ((false, true, true), true),
-            // どちらもペインでないなら触らない（他コントロールの経路の意味を変えない）。
+            // If neither is the pane, do not touch it (do not change the meaning of the routes of
+            // other controls).
             ((false, false, true), false),
-            // **別のトップレベル窓が絡む組み合わせはすべて触らない。** 向きに依らない
-            // （寄せる側だけ素通しにすると、別プロセスの NextFiler のペインへ宛先を移して
-            // ホイールが消える）。
+            // **Do not touch any combination that involves another top-level window.**
+            // Regardless of direction (if only the bring-over side were let through, the
+            // destination would move to the pane of a NextFiler in another process and the wheel
+            // would vanish).
             ((true, false, false), false),
             ((true, true, false), false),
             ((false, true, false), false),
@@ -3395,25 +3643,28 @@ mod tests {
         }
     }
 
-    /// 別のトップレベル窓（他プロセスを含む）へは宛先を渡さない——**向きに依らず**。
+    /// The destination is never handed to another top-level window (including another process) —
+    /// **regardless of direction**.
     ///
-    /// `DispatchMessage` は他スレッドの窓へ届けられないので、宛先にした時点でそのホイールは
-    /// 黙って消える。ペインの判別はクラス名で行う以上「カーソル下がペイン」は**別プロセスの
-    /// NextFiler のペイン**でも真になり得るので、寄せる側にも同じ関門が要る。
+    /// `DispatchMessage` cannot deliver to a window of another thread, so the moment it is made the
+    /// destination, that wheel silently vanishes. Since the pane is recognized by its class name,
+    /// "the pane is under the cursor" can be true even for **the pane of a NextFiler in another
+    /// process**, so the bring-over side needs the same gate.
     ///
-    /// 以前はこの検査が `current_is_pane` の 1 通りしか見ておらず、**名前が主張している範囲より
-    /// 狭い**まま通っていた（PR#2001 のレビュー指摘）。`under_is_pane` 側の 2 通りを足す。
+    /// This check used to look at only one combination, `current_is_pane`, and passed while being
+    /// **narrower than the range its name claims** (a review finding of PR#2001). The two
+    /// combinations on the `under_is_pane` side are added.
     #[test]
     fn the_wheel_never_leaves_this_top_level_window() {
         for (under, current) in [(false, true), (true, false), (true, true)] {
             assert!(
                 !should_retarget_wheel(under, current, false),
-                "under_is_pane={under} current_is_pane={current} で別窓へ渡している"
+                "under_is_pane={under} current_is_pane={current}: handed to another window"
             );
         }
     }
 
-    // ─── 割り付け（#1362） ────────────────────────────────────────────────────
+    // ─── Layout (#1362) ────────────────────────────────────────────────────
 
     const DPI: u32 = 96;
 
@@ -3426,71 +3677,98 @@ mod tests {
         }
     }
 
-    /// 検索バーも詳細も無いときの割り付けは #796 以前と同じ（非回帰）。
+    /// The allocation when there is neither a find bar nor details is the same as before #796 (a
+    /// non-regression test).
     ///
-    /// 期待値を式ではなく「クライアント矩形から余白を引いた値」で書く。式で書くと
-    /// `compute_layout` の写しになり、両方が同じ向きに壊れても通ってしまう。
+    /// The expected values are written not as an expression but as "the client rectangle minus the
+    /// margin". Written as an expression, it would be a copy of `compute_layout`, and would pass
+    /// even if both broke in the same direction.
     #[test]
     fn a_bare_pane_gives_the_whole_client_to_the_content() {
         let rc = client();
         let l = compute_layout(&rc, DPI, None, false);
         assert_eq!(l.content.top, PADDING);
         assert_eq!(l.content.bottom, 400 - PADDING);
-        assert_eq!(l.content.left, 1 + PADDING, "左端の区切り線のぶん内側");
+        assert_eq!(
+            l.content.left,
+            1 + PADDING,
+            "inside by the left divider line"
+        );
         assert_eq!(l.content.right, 300 - PADDING);
         assert_eq!(l.find_strip, None);
         assert_eq!(l.details_top, None);
     }
 
-    /// 検索バーを開くと**内容領域がその高さぶん縮む**。
+    /// Opening the find bar **shrinks the content area by its height**.
     ///
-    /// ここがずれると、本文の EDIT が帯の下へめり込んで入力欄が隠れる（描画は帯を上書きしない
-    /// ので、症状は「入力欄が見えないのに打鍵は効く」になる）。
+    /// If this drifts, the EDIT of the body sinks under the bar and hides the input field (the
+    /// drawing does not overwrite the bar, so the symptom is "the input field is invisible but
+    /// keystrokes still work").
     #[test]
     fn opening_the_find_bar_shrinks_the_content_by_its_height() {
         let rc = client();
         let closed = compute_layout(&rc, DPI, None, false);
         let open = compute_layout(&rc, DPI, None, true);
-        let strip = open.find_strip.expect("開いていれば帯がある");
+        let strip = open.find_strip.expect("when open there is a bar");
         assert_eq!(
             closed.content.bottom - open.content.bottom,
             find_strip_height(DPI),
-            "縮む量は帯の高さちょうど"
+            "it shrinks by exactly the height of the bar"
         );
         assert_eq!(strip.top, open.content.bottom + PADDING);
-        assert_eq!(strip.bottom, rc.bottom, "詳細が無ければ帯は最下端まで");
+        assert_eq!(
+            strip.bottom, rc.bottom,
+            "without details the bar reaches the bottom edge"
+        );
     }
 
-    /// 詳細ストリップと検索バーが両方あるときは、下から詳細 → 検索 → 内容の順に積む。
+    /// When both the details strip and the find bar exist, they are stacked from the bottom in the
+    /// order details → search → content.
     #[test]
     fn the_find_bar_sits_between_the_content_and_the_details_strip() {
         let rc = client();
         let l = compute_layout(&rc, DPI, Some(3), true);
-        let strip = l.find_strip.expect("帯");
-        let details_top = l.details_top.expect("詳細");
+        let strip = l.find_strip.expect("the bar");
+        let details_top = l.details_top.expect("the details");
         assert_eq!(details_top, rc.bottom - details_region_height(DPI, 3));
-        assert_eq!(strip.bottom, details_top, "帯の下端は詳細の上端");
+        assert_eq!(
+            strip.bottom, details_top,
+            "the bottom of the bar is the top of the details"
+        );
         assert_eq!(strip.top, strip.bottom - find_strip_height(DPI));
-        assert!(l.content.bottom <= strip.top, "内容は帯より上");
+        assert!(
+            l.content.bottom <= strip.top,
+            "the content is above the bar"
+        );
     }
 
-    /// 入力欄と件数表示は重ならず、どちらも帯の内側に収まる。
+    /// The input field and the count display do not overlap, and both fit inside the bar.
     #[test]
     fn the_input_and_the_counter_share_the_strip_without_overlapping() {
         let rc = client();
         let l = compute_layout(&rc, DPI, None, true);
-        let strip = l.find_strip.expect("帯");
-        let input = l.find_input.expect("入力欄");
-        let status = l.find_status.expect("件数");
-        assert!(input.left >= strip.left, "入力欄が帯の左からはみ出さない");
-        assert!(input.right <= status.left, "入力欄と件数が重ならない");
-        assert!(status.right <= strip.right, "件数が帯の右からはみ出さない");
+        let strip = l.find_strip.expect("the bar");
+        let input = l.find_input.expect("the input field");
+        let status = l.find_status.expect("the count");
+        assert!(
+            input.left >= strip.left,
+            "the input field does not stick out of the bar's left"
+        );
+        assert!(
+            input.right <= status.left,
+            "the input field and the count do not overlap"
+        );
+        assert!(
+            status.right <= strip.right,
+            "the count does not stick out of the bar's right"
+        );
         assert!(input.top >= strip.top && input.bottom <= strip.bottom);
     }
 
-    /// ペインを極端に狭めても矩形が反転しない（幅が負になると `MoveWindow` が暴れる）。
+    /// The rectangle does not invert even if the pane is made extremely narrow (a negative width
+    /// makes `MoveWindow` misbehave).
     ///
-    /// 利用者はスプリッターでペインを潰せるので、ここは到達しうる。
+    /// The user can squash the pane with the splitter, so this is reachable.
     #[test]
     fn a_very_narrow_pane_never_produces_an_inverted_rect() {
         for width in [0, 1, 8, 40, 100] {
@@ -3501,17 +3779,18 @@ mod tests {
                 bottom: 400,
             };
             let l = compute_layout(&rc, DPI, Some(2), true);
-            let input = l.find_input.expect("入力欄");
-            let status = l.find_status.expect("件数");
+            let input = l.find_input.expect("the input field");
+            let status = l.find_status.expect("the count");
             let why = format!("width={width}");
-            assert!(input.right >= input.left, "{why}: 入力欄");
-            assert!(status.right >= status.left, "{why}: 件数");
-            assert!(l.content.right >= l.content.left, "{why}: 内容");
-            assert!(l.content.bottom >= l.content.top, "{why}: 内容の高さ");
+            assert!(input.right >= input.left, "{why}: input field");
+            assert!(status.right >= status.left, "{why}: count");
+            assert!(l.content.right >= l.content.left, "{why}: content");
+            assert!(l.content.bottom >= l.content.top, "{why}: content height");
         }
     }
 
-    /// ペインが低すぎて帯も詳細も入らないときも、矩形は上下反転しない。
+    /// The rectangle does not invert vertically either when the pane is too short to hold the bar
+    /// and the details.
     #[test]
     fn a_very_short_pane_never_produces_an_inverted_rect() {
         for height in [0, 1, 10, 60] {
@@ -3523,15 +3802,15 @@ mod tests {
             };
             let l = compute_layout(&rc, DPI, Some(4), true);
             let why = format!("height={height}");
-            assert!(l.content.bottom >= l.content.top, "{why}: 内容");
-            let strip = l.find_strip.expect("帯");
-            assert!(strip.bottom >= strip.top, "{why}: 帯");
-            let input = l.find_input.expect("入力欄");
-            assert!(input.bottom >= input.top, "{why}: 入力欄");
+            assert!(l.content.bottom >= l.content.top, "{why}: content");
+            let strip = l.find_strip.expect("the bar");
+            assert!(strip.bottom >= strip.top, "{why}: bar");
+            let input = l.find_input.expect("the input field");
+            assert!(input.bottom >= input.top, "{why}: input field");
         }
     }
 
-    /// DPI が上がると帯も余白も一緒に伸びる（#1126 と同じ規則）。
+    /// When the DPI rises, the bar and the margin grow together (the same rule as #1126).
     #[test]
     fn the_find_bar_scales_with_dpi() {
         let rc = client();
@@ -3539,61 +3818,62 @@ mod tests {
         let hi = compute_layout(&rc, 144, None, true);
         assert!(
             find_strip_height(144) > find_strip_height(96),
-            "帯の高さが DPI で伸びる"
+            "the height of the bar grows with the DPI"
         );
         assert!(
             hi.content.bottom < base.content.bottom,
-            "帯が高くなったぶん内容が縮む"
+            "the content shrinks by the amount the bar got taller"
         );
-        assert!(hi.content.top > base.content.top, "余白も伸びる");
+        assert!(hi.content.top > base.content.top, "the margin grows too");
     }
 
-    /// 「見つかりません」の色が件数の淡色と違うこと（#1362）。
+    /// The color of "No matches" differs from the dimmed color of the count (#1362).
     ///
-    /// 同じ色にすると 0 件を見落とす。**ハイコントラストは対象外**——系統色がすべて同じ値へ
-    /// 潰れるのが仕様（#905）で、そこは文言が区別を担う。
+    /// With the same color, 0 matches would be overlooked. **High contrast is out of scope** — it
+    /// is by specification (#905) that all the system colors collapse to the same value, and there
+    /// the wording carries the distinction.
     #[test]
     fn the_no_match_color_differs_from_the_counter_color() {
         for (name, colors) in [("light", light()), ("dark", dark())] {
             assert_ne!(
                 colors.warning.0, colors.muted.0,
-                "{name}: 一致 0 件が件数と同じ色だと見落とす"
+                "{name}: 0 matches would be overlooked in the same color as the count"
             );
         }
     }
 
-    /// 明暗のフラグがそのまま配色へ載ること。子コントロールのスクロールバーはこの値でしか
-    /// 切り替えられない（`WM_CTLCOLOR*` は非クライアント側に効かない）。
+    /// The light/dark flag is carried into the palette as it is. The scrollbar of a child control
+    /// can be switched only by this value (`WM_CTLCOLOR*` does not act on the non-client side).
     ///
-    /// ハイコントラストで暗色化しないことは**ここでは見ない**——`from_tokens` へ `false` を
-    /// 渡して `false` が返ることを確かめても、渡した引数を検算しているだけ（`0 == 0`）になる。
-    /// その保証は導出元にあるので、`Theme::is_dark` 側のテストが持つ
-    /// （`theme::tests::high_contrast_never_reports_dark`）。
+    /// That high contrast does not turn dark is **not checked here** — passing `false` to
+    /// `from_tokens` and confirming `false` comes back would merely verify the argument that was
+    /// passed (`0 == 0`). That guarantee lies in the source of the derivation, so the test on the
+    /// `Theme::is_dark` side holds it (`theme::tests::high_contrast_never_reports_dark`).
     #[test]
     fn the_dark_flag_is_carried_into_the_palette() {
         assert!(!light().dark);
         assert!(dark().dark);
     }
 
-    // ---- DIB の橋渡し（#1488）----
+    // ---- The DIB bridge (#1488) ----
     //
-    // `orientation.rs` の並べ替えは純関数として 8 通り固定してあるが、**寸法・stride・上下の
-    // 向きを解釈する側**は Win32 に触れるためそちらでは測れない。ここは `CreateDIBSection` を
-    // 直に叩いて往復させる（同じ `mod tests` が `GetClassInfoW` / `CreateFontW` を直に叩いて
-    // いるのと同じ資格）。
+    // The reordering in `orientation.rs` is pinned in 8 combinations as a pure function, but **the
+    // side that interprets the dimensions, stride and vertical orientation** touches Win32 and so
+    // cannot be measured there. Here `CreateDIBSection` is hit directly for a round trip (with the
+    // same standing as the same `mod tests` hitting `GetClassInfoW` / `CreateFontW` directly).
 
-    /// 幅 `w` × 高さ `h` のトップダウン DIB を作り、`read_dib_pixels` で読み戻す。
+    /// Creates a top-down DIB of width `w` × height `h` and reads it back with `read_dib_pixels`.
     fn round_trip(pixels: &[u32], w: i32, h: i32) -> Option<Vec<u32>> {
-        // SAFETY: 生成した DIB は `OwnedDib` が所有し、この関数を抜けるときに解放される。
+        // SAFETY: The created DIB is owned by `OwnedDib` and released when leaving this function.
         unsafe {
             let dib = create_pbgra_dib(pixels, w, h)?;
             read_dib_pixels(dib.hbitmap, w, h)
         }
     }
 
-    /// 書いた画素がそのまま読み戻る。**幅が 4 の倍数でない場合も含める**——32bpp では行の
-    /// 詰め物が入らないが、それを `bmWidthBytes` から読まずに `w * 4` と決め打ちしている実装は
-    /// ここで初めて差が出る。
+    /// The pixels written are read back as they are. **Widths that are not a multiple of 4 are
+    /// included** — at 32bpp no row padding is inserted, but an implementation that hard-codes
+    /// `w * 4` instead of reading it from `bmWidthBytes` shows a difference only here.
     #[test]
     fn writing_and_reading_a_dib_round_trips_every_pixel() {
         for (w, h) in [(4, 3), (3, 2), (1, 1), (5, 7)] {
@@ -3601,25 +3881,27 @@ mod tests {
             assert_eq!(
                 round_trip(&pixels, w, h),
                 Some(pixels.clone()),
-                "{w}x{h} が往復しない"
+                "{w}x{h} does not round-trip"
             );
         }
     }
 
-    /// **`GetObjectW` は上下の向きを教えてくれない**（実測を固定する、#1488）。
+    /// **`GetObjectW` does not tell the vertical orientation** (pins a measurement, #1488).
     ///
-    /// `biHeight` を負（トップダウン）で作った DIB でも、返る `DIBSECTION` の `bmHeight` と
-    /// `biHeight` は**どちらも正**になる。[`read_dib_pixels`] が「トップダウンと決めて読む」
-    /// 根拠がこれで、最初の実装はここを符号で判別しようとして**常にボトムアップと読み、
-    /// 回した絵を毎回上下逆に**していた。
+    /// Even for a DIB created with a negative `biHeight` (top-down), the `bmHeight` and `biHeight`
+    /// of the returned `DIBSECTION` are **both positive**. This is the basis for
+    /// [`read_dib_pixels`] "reading as top-down by decision"; the first implementation tried to
+    /// tell it from the sign and **read it as always bottom-up, so the rotated picture was upside
+    /// down every time**.
     ///
-    /// このテストが落ちたら、それは Windows 側の挙動が変わったということなので、
-    /// [`read_dib_pixels`] の doc ごと読み直すこと（判別できるようになったなら防御を戻せる）。
+    /// If this test fails, it means the behavior on the Windows side changed, so re-read the doc of
+    /// [`read_dib_pixels`] along with it (if it became possible to tell, the defense can be
+    /// restored).
     #[test]
     fn a_dibsection_does_not_report_whether_it_is_top_down() {
-        // SAFETY: 生成した DIB は `OwnedDib` が解放する。
+        // SAFETY: The created DIB is released by `OwnedDib`.
         unsafe {
-            let dib = create_pbgra_dib(&[0u32; 12], 4, 3).expect("トップダウンで作る");
+            let dib = create_pbgra_dib(&[0u32; 12], 4, 3).expect("create it top-down");
             let mut ds = DIBSECTION::default();
             let written = GetObjectW(
                 HGDIOBJ(dib.hbitmap.0),
@@ -3627,59 +3909,78 @@ mod tests {
                 Some(&mut ds as *mut _ as *mut core::ffi::c_void),
             );
             assert_eq!(written, std::mem::size_of::<DIBSECTION>() as i32);
-            assert_eq!(ds.dsBm.bmHeight, 3, "符号が落ちて正で返る");
-            assert_eq!(ds.dsBmih.biHeight, 3, "作るときは -3 を渡している");
-            assert_eq!(ds.dsBm.bmWidthBytes, 16, "32bpp・幅 4 なので詰め物は無い");
+            assert_eq!(
+                ds.dsBm.bmHeight, 3,
+                "the sign is dropped and a positive value comes back"
+            );
+            assert_eq!(ds.dsBmih.biHeight, 3, "-3 is passed at creation");
+            assert_eq!(
+                ds.dsBm.bmWidthBytes, 16,
+                "32bpp, width 4, so there is no padding"
+            );
         }
     }
 
-    /// 寸法が食い違うビットマップは読まない（境界外を触らずに `None`）。
+    /// A bitmap whose dimensions disagree is not read (`None`, without touching out of bounds).
     #[test]
     fn a_dib_whose_size_does_not_match_is_rejected() {
         let pixels = vec![0u32; 12];
-        // SAFETY: 生成した DIB は `OwnedDib` が解放する。
+        // SAFETY: The created DIB is released by `OwnedDib`.
         unsafe {
-            let dib = create_pbgra_dib(&pixels, 4, 3).expect("作れる");
-            assert_eq!(read_dib_pixels(dib.hbitmap, 5, 3), None, "幅が違う");
-            assert_eq!(read_dib_pixels(dib.hbitmap, 4, 4), None, "高さが違う");
+            let dib = create_pbgra_dib(&pixels, 4, 3).expect("it can be created");
+            assert_eq!(
+                read_dib_pixels(dib.hbitmap, 5, 3),
+                None,
+                "the width differs"
+            );
+            assert_eq!(
+                read_dib_pixels(dib.hbitmap, 4, 4),
+                None,
+                "the height differs"
+            );
             assert_eq!(read_dib_pixels(dib.hbitmap, 0, 3), None);
             assert_eq!(read_dib_pixels(dib.hbitmap, 4, -3), None);
         }
     }
 
-    /// DIB セクションでないビットマップ（`CreateBitmap` の DDB）は読まない。
+    /// A bitmap that is not a DIB section (a DDB from `CreateBitmap`) is not read.
     ///
-    /// `GetObjectW` は `BITMAP` ぶんしか書かないので戻り値が `DIBSECTION` の大きさに満たない。
-    /// ここを「書けた分だけでも使う」と読むと、`bmBits` が null のまま添字を作る。
+    /// `GetObjectW` writes only the size of a `BITMAP`, so the return value falls short of the size
+    /// of a `DIBSECTION`. If this were read as "use even just what could be written", an index
+    /// would be built with `bmBits` still null.
     #[test]
     fn a_plain_ddb_is_rejected() {
         use windows::Win32::Graphics::Gdi::CreateBitmap;
-        // SAFETY: 作ったビットマップはこの関数の最後で削除する。
+        // SAFETY: The bitmap created is deleted at the end of this function.
         unsafe {
             let hbmp = CreateBitmap(4, 3, 1, 32, None);
-            assert!(!hbmp.0.is_null(), "DDB を作れる");
+            assert!(!hbmp.0.is_null(), "a DDB can be created");
             let read = read_dib_pixels(hbmp, 4, 3);
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
             assert_eq!(read, None);
         }
     }
 
-    /// 画素が足りない入力からは DIB を作らない（確保だけして中身が未定義になるのを防ぐ）。
+    /// No DIB is created from input with too few pixels (to prevent allocating it with undefined
+    /// contents).
     #[test]
     fn creating_a_dib_needs_enough_pixels() {
-        // SAFETY: どの経路でもハンドルは作られないか `OwnedDib` が解放する。
+        // SAFETY: On every route either no handle is created or `OwnedDib` releases it.
         unsafe {
-            assert!(create_pbgra_dib(&[0u32; 3], 4, 3).is_none(), "画素不足");
+            assert!(
+                create_pbgra_dib(&[0u32; 3], 4, 3).is_none(),
+                "too few pixels"
+            );
             assert!(create_pbgra_dib(&[0u32; 12], 0, 3).is_none());
             assert!(create_pbgra_dib(&[0u32; 12], 4, 0).is_none());
         }
     }
 
-    /// [`ImageOp`] は `wparam` を往復しても同じ操作になる（#1488）。
+    /// [`ImageOp`] stays the same operation after a round trip through `wparam` (#1488).
     ///
-    /// キーのレーンはホストへ私有メッセージで渡すので、ここがずれると**押したキーと違う操作が
-    /// 走る**（右回転のつもりが上下反転になる、という壊れ方をする）。`ALL` の並べ替えを
-    /// このテストが見張る。
+    /// The key lane hands it to the host by a private message, so if this drifts, **an operation
+    /// different from the pressed key runs** (it breaks as, for example, a rotate right that
+    /// becomes a vertical flip). This test watches over the reordering of `ALL`.
     #[test]
     fn every_image_op_survives_the_wparam_round_trip() {
         for op in ImageOp::ALL {
@@ -3687,17 +3988,18 @@ mod tests {
         }
     }
 
-    /// 範囲外の `wparam` では何もしない。私有メッセージは誰でも送れるので、知らない値で
-    /// 既定の操作（`ALL[0]` ＝左回転）へ落ちないことを固定する。
+    /// Nothing is done for an out-of-range `wparam`. Anyone can send a private message, so this
+    /// pins that an unknown value does not fall to the default operation (`ALL[0]` = rotate
+    /// left).
     #[test]
     fn an_unknown_image_op_is_ignored() {
         assert_eq!(ImageOp::from_wparam(WPARAM(ImageOp::ALL.len())), None);
         assert_eq!(ImageOp::from_wparam(WPARAM(usize::MAX)), None);
     }
 
-    /// 向きを変える操作と倍率だけの操作の切り分け。**倍率の 2 つが
-    /// `changes_orientation` に混ざると、押すたびに DIB を作り直す**（等倍にするだけで
-    /// 画像 1 枚ぶんのコピーが走る）。
+    /// The separation of the operations that change the orientation from the zoom-only ones. **If
+    /// the two zoom ones got mixed into `changes_orientation`, the DIB would be rebuilt on every
+    /// press** (just switching to actual size would run a copy of one whole image).
     #[test]
     fn only_the_four_orientation_ops_rebuild_the_bitmap() {
         let rebuilding: Vec<ImageOp> = ImageOp::ALL
@@ -3715,7 +4017,7 @@ mod tests {
         );
     }
 
-    // ─── IPreviewHandler のワーカーとの結線（#1363） ───
+    // ─── Wiring with the IPreviewHandler worker (#1363) ───
 
     mod handler_wiring {
         use super::super::handler_session::{HANDLER_TIMEOUT, HandlerLoader, HostedOps, Outcome};
@@ -3737,7 +4039,7 @@ mod tests {
             fn unload(self: Box<Self>) {}
         }
 
-        /// 即座に成否を返す偽のローダー。
+        /// A fake loader that returns success or failure immediately.
         struct Immediate(bool);
         impl HandlerLoader for Immediate {
             fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
@@ -3745,7 +4047,8 @@ mod tests {
             }
         }
 
-        /// 合図が来るまで戻らない偽のローダー（応答しないハンドラー）。
+        /// A fake loader that does not return until a signal comes (a handler that does not
+        /// respond).
         struct Gated(Receiver<()>);
         impl HandlerLoader for Gated {
             fn load(self: Box<Self>, _: &AtomicIsize) -> Option<Box<dyn HostedOps>> {
@@ -3774,7 +4077,7 @@ mod tests {
             }
         }
 
-        /// 内容の見出し（メタならタイトル、メッセージならその文言）。
+        /// The heading of the content (the title for meta, the wording itself for a message).
         fn label(content: &PreviewContent) -> &str {
             match content {
                 PreviewContent::Meta { title, .. } => title,
@@ -3800,11 +4103,12 @@ mod tests {
                     None,
                 )
             }
-            .expect("message-only な親ウィンドウ");
-            PreviewHost::create(parent, light()).expect("プレビューホスト")
+            .expect("a message-only parent window");
+            PreviewHost::create(parent, light()).expect("the preview host")
         }
 
-        /// `start_handler` を通して表示を始め、ホストの内容へ載せる（`set_content` と同じ形）。
+        /// Starts the display through `start_handler` and puts it into the content of the host (the
+        /// same shape as `set_content`).
         fn start(host: &PreviewHost, loader: Box<dyn HandlerLoader>, now: Instant) {
             start_for(host, CLSID, loader, now);
         }
@@ -3816,15 +4120,16 @@ mod tests {
             now: Instant,
         ) {
             let state = unsafe { &mut *host.state };
-            // `set_content` と同じく、前の表示を手放してから始める。
+            // As with `set_content`, release the previous display before starting.
             state.handler_sessions.release_current();
             state.active_handler = None;
             state.pending_handler = None;
             state.content = start_handler(host.hwnd, state, req_for(clsid), move |_| loader, now);
         }
 
-        // ホストの状態は窓が所有する生ポインタの先にある（本体の wnd_proc と同じ持ち方）。
-        // テストは 1 スレッドで、返した参照を同時に 2 つ持たない。
+        // The state of the host lies behind a raw pointer that the window owns (held the same way
+        // as the wnd_proc of the main body). The test is single-threaded and never holds two of
+        // the returned references at the same time.
         #[allow(clippy::mut_from_ref)]
         fn state(host: &PreviewHost) -> &mut HostState {
             unsafe { &mut *host.state }
@@ -3834,7 +4139,7 @@ mod tests {
             state(host)
                 .active_handler
                 .as_ref()
-                .expect("生成中の取っ手")
+                .expect("the handle being created")
                 .session
                 .id()
         }
@@ -3847,7 +4152,7 @@ mod tests {
                         .as_ref()
                         .is_some_and(|h| h.session.outcome() != Outcome::Pending)
                 },
-                "ワーカーの完了",
+                "completion of the worker",
             );
         }
 
@@ -3880,8 +4185,9 @@ mod tests {
             assert!(!state(&host).handler_sessions.is_watching());
         }
 
-        /// 見回りを張ったまま次の表示を始めても張り直さない（張り直すと経過が 0 に戻り、速く
-        /// 送り続ける間は締切を一度も見回れない。PR レビュー P2）。
+        /// Starting the next display while the watch is armed does not arm it again (re-arming
+        /// resets the elapsed time to 0, and while sending quickly the deadline is never watched.
+        /// PR review P2).
         #[test]
         fn starting_while_watching_does_not_rearm_the_watch() {
             let host = host();
@@ -3890,22 +4196,29 @@ mod tests {
             let t0 = Instant::now();
             start(&host, Box::new(Gated(rx_a)), t0);
             assert_eq!(state(&host).watch_arm_count, 1);
-            // 同じハンドラーだと保留されて（#2482）張る機会自体が無いので、別のハンドラーで始める。
+            // The same handler would be held back (#2482) and have no chance to arm at all, so
+            // start with a different handler.
             start_for(&host, OTHER_CLSID, Box::new(Gated(rx_b)), t0);
             assert!(state(&host).pending_handler.is_none());
-            assert_eq!(state(&host).watch_arm_count, 1, "張ってあれば張り直さない");
+            assert_eq!(
+                state(&host).watch_arm_count,
+                1,
+                "if armed, it is not armed again"
+            );
 
-            // 両方が締切を過ぎて放棄されれば見回りは止まり、次の開始でまた張る。
+            // If both pass their deadlines and are abandoned, the watch stops and is armed again at
+            // the next start.
             on_handler_watch(host.hwnd, state(&host), t0 + HANDLER_TIMEOUT);
             assert!(!state(&host).watch_armed);
             gate_a.send(()).unwrap();
             gate_b.send(()).unwrap();
             start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
-            // CLSID は隔離中なので始まらない。張らない。
+            // The CLSID is quarantined, so it does not start. It does not arm.
             assert_eq!(state(&host).watch_arm_count, 1);
         }
 
-        /// 生成を待っている間だけ「待っている」と答える（スライドショーはその間送らない）。
+        /// Answers "waiting" only while waiting for creation (the slideshow does not advance during
+        /// that time).
         #[test]
         fn awaiting_handler_until_settled() {
             let host = host();
@@ -3938,7 +4251,7 @@ mod tests {
             start(&host, Box::new(Gated(rx)), t0);
             let id = current_id(&host);
 
-            // 締切の直前は何も起きない。
+            // Nothing happens just before the deadline.
             on_handler_watch(
                 host.hwnd,
                 state(&host),
@@ -3950,12 +4263,12 @@ mod tests {
             assert_eq!(label(&state(&host).content), "unresponsive");
             assert!(state(&host).active_handler.is_none());
 
-            // 戻ってくるまでは同じハンドラーを呼ばない（スレッドを立てない）。
+            // Until it comes back, the same handler is not called (no thread is started).
             start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
             assert_eq!(label(&state(&host).content), "unresponsive");
             assert!(state(&host).active_handler.is_none());
 
-            // 戻ってきたら隔離が解け、次は普通に始まる。
+            // Once it comes back, the quarantine is lifted and the next one starts normally.
             gate.send(()).unwrap();
             on_handler_done(host.hwnd, state(&host), id, Instant::now());
             start(&host, Box::new(Immediate(true)), t0 + HANDLER_TIMEOUT);
@@ -3963,9 +4276,10 @@ mod tests {
             assert!(state(&host).active_handler.is_some());
         }
 
-        /// 同じハンドラーの生成が走っている間の要求はスレッドを立てずに保留し、先行が戻ったら
-        /// **最後の要求だけ**を始める（#2482）。保留を始め直さないと、最後に選んだファイルが
-        /// 「読み込み中」のまま残る。
+        /// A request made while creation of the same handler is running is held back without
+        /// starting a thread, and when the earlier one comes back, **only the last request** is
+        /// started (#2482). Without restarting the held-back one, the file selected last would
+        /// stay at "Loading…".
         #[test]
         fn same_clsid_while_loading_waits_then_shows_latest() {
             let host = host();
@@ -3974,18 +4288,19 @@ mod tests {
             start(&host, Box::new(Gated(rx)), t0);
             let first = current_id(&host);
 
-            // 中間（失敗するローダー）は最後の要求に上書きされ、始まらない。
+            // The middle one (a failing loader) is overwritten by the last request and does not
+            // start.
             start(&host, Box::new(Immediate(false)), t0);
             start(&host, Box::new(Immediate(true)), t0);
             assert!(
                 state(&host).active_handler.is_none(),
-                "スレッドを立てていない"
+                "no thread has been started"
             );
             assert!(state(&host).pending_handler.is_some());
             assert_eq!(label(&state(&host).content), "loading");
             assert!(
                 host.is_awaiting_handler(),
-                "保留中もスライドショーを送らない"
+                "the slideshow does not advance while held back, either"
             );
 
             gate.send(()).unwrap();
@@ -4000,14 +4315,15 @@ mod tests {
                     .active_handler
                     .as_ref()
                     .is_some_and(|h| h.shown),
-                "最後の要求（成功するローダー）が映る"
+                "the last request (the succeeding loader) is shown"
             );
             assert!(!host.is_awaiting_handler());
         }
 
-        /// 保留中に内容が差し替われば（本体の `set_content`）保留も捨て、先行が戻っても始めない。
-        /// 捨て忘れると取っ手と表がずれ、`is_awaiting_handler` が真のまま残ってスライドショーが
-        /// 止まる。
+        /// If the content is replaced while a request is held back (the real `set_content`), the
+        /// held request is dropped too and is not started even when the earlier one comes back. If
+        /// the drop is forgotten, the handle and the table drift apart, `is_awaiting_handler`
+        /// stays true, and the slideshow stops.
         #[test]
         fn set_content_drops_the_deferred_request() {
             let mut host = host();
@@ -4026,13 +4342,14 @@ mod tests {
             on_handler_done(host.hwnd, state(&host), first, t0);
             assert!(
                 state(&host).active_handler.is_none(),
-                "捨てた要求は始めない"
+                "a dropped request is not started"
             );
             assert_eq!(label(&state(&host).content), "other");
         }
 
-        /// 先行が締切を過ぎてハンドラーが隔離されたら、保留していた要求も応答なしへ落とす。
-        /// 落とさないと「読み込み中」のまま誰も始めない。
+        /// If the earlier one passes its deadline and the handler is quarantined, the held-back
+        /// request also falls to the unresponsive display. Without that, nobody starts it and it
+        /// stays at "Loading…".
         #[test]
         fn deferred_request_shows_unresponsive_when_occupant_times_out() {
             let host = host();
