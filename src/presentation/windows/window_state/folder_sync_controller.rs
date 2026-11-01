@@ -1,14 +1,16 @@
-//! フォルダーの同期（#940）のコマンド本体。
+//! The command body of the folder sync (#940).
 //!
-//! アクティブペイン（左）から逆ペイン（右）へ、差分をプレビューしてから転送する。
-//! 走査 → プレビュー → 実行の 3 段で、走査と実行はジョブ（進捗・キャンセル付き）に出す。
+//! Transfers the differences from the active pane (left) to the opposite pane (right), after
+//! previewing them. It has 3 stages, scan → preview → execute, and the scan and the execution are
+//! handed to jobs (with progress and cancel).
 //!
-//! 走査は非同期なので、コマンドは走査ジョブを投げるところまでで一旦戻る。続きは走査の完了
-//! 通知（`op_type = SYNC_SCAN`）を受けた [`on_scan_complete`] が担う。走査を UI スレッドで
-//! 同期実行すると、深いフォルダーで固まってキャンセルもできない。
+//! The scan is asynchronous, so the command returns once it has submitted the scan job. The
+//! continuation is handled by [`on_scan_complete`], which receives the scan's completion
+//! notification (`op_type = SYNC_SCAN`). Running the scan synchronously on the UI thread would
+//! freeze on a deep folder and could not even be canceled.
 //!
-//! 判定は [`folder_sync`](crate::application::folder_sync) が持ち、ここは「どちらをどちらへ
-//! 同期するか」「ダイアログをどう挟むか」だけを担う。
+//! The judgment belongs to [`folder_sync`](crate::application::folder_sync); this module is only
+//! responsible for "which side is synchronized to which" and "how the dialogs are interposed".
 //!
 //! [`on_scan_complete`]: FolderSyncController::on_scan_complete
 
@@ -26,50 +28,63 @@ use crate::presentation::windows::main_window::app_message::{
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
-/// 走査ジョブの完了で引く情報。走査ワーカーと共有する収集先と、実行に必要な左右の素性。
+/// The information looked up on the completion of the scan job: the collection destination shared
+/// with the scan worker, and the identity of the left and right sides needed for execution.
 ///
-/// 走査中にユーザーがペインを動かしても投入時の対象へ同期できるよう、パスと FS はここで
-/// 抱えておく（完了時にペインから読み直すと、別のフォルダーを同期してしまう）。
+/// So that the sync can target what was submitted even if the user moves the panes during the
+/// scan, the paths and file systems are held here (re-reading them from the panes on completion
+/// would synchronize a different folder).
 pub struct PendingSync {
     pub collected: Arc<Mutex<SyncScan>>,
     pub source_root: VirtualPath,
     pub target_root: VirtualPath,
     pub source_fs: Arc<dyn FileSystem>,
     pub target_fs: Arc<dyn FileSystem>,
-    /// 走査に渡した更新日時の許容差（#1485）。**実行にも同じ値を運ぶ**——走査中に設定を
-    /// 変えられても、プレビューに出した差分と、実行中に出うる上書き確認の「新しい」印が
-    /// 同じ規則で決まる（パスと FS をここで抱えているのと同じ理由）。
+    /// The modification-time tolerance handed to the scan (#1485). **The same value is carried to
+    /// the execution as well** — even if the settings are changed during the scan, the differences
+    /// shown in the preview and the "newer" mark of the overwrite confirmation that may appear
+    /// during execution are decided by the same rule (the same reason the paths and file systems
+    /// are held here).
     pub timestamp_tolerance: crate::domain::timestamp_tolerance::TimestampTolerance,
-    /// 行ごとの上書き（#1383）。初回の走査では空で、「内容も比較」の切り替えで走査し直すときに
-    /// プレビューから持ち越したものが入る（相対パスがキーなので再走査の結果へそのまま当たる）。
+    /// Per-row overrides (#1383). Empty on the first scan; when rescanning because "Compare content
+    /// (rescans)" was toggled, it holds what was carried over from the preview (the key is the
+    /// relative path, so it applies as it is to the rescan's result).
     pub overrides: SyncOverrides,
 }
 
-/// 同期元・同期先に据えられない理由（#2256 / #2289 / #2297）。理由ごとにトーストの文言が違う。
+/// The reasons a location cannot be set as the sync source or the sync target (#2256 / #2289 /
+/// #2297). The toast text differs by reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncRefusal {
-    /// 実体のフォルダーでない一覧（[`is_non_folder_listing`]：合成ビュー・セクション見出し・
-    /// 合成ルート・ごみ箱）。述語が含むファイルシステムでない Shell（PC 等、#2298）は
-    /// 先に [`Self::ShellLocation`] で返るのでここには来ない。
+    /// A listing that is not a real folder ([`is_non_folder_listing`]: a synthetic view, a section
+    /// heading, a synthetic root, the Recycle Bin). A Shell location that is not a file system
+    /// (This PC, etc., #2298), which the predicate also includes, is returned earlier as
+    /// [`Self::ShellLocation`] and so never gets here.
     NonFolderListing,
-    /// Shell 名前空間（PC・コントロールパネル・`shell:` の場所）。`ShellFileSystem` は
-    /// `open_read` も `as_writable` も持たず、コピーは必ず失敗するのにミラーの削除だけは
-    /// 同期先で成立する。`shell:SendTo` のように実フォルダーへ解決するものでも同じ——Shell
-    /// 経由の一覧からは読み書きできない。同期先の側でも断る——`as_writable` が無いのでコピーも
-    /// 削除も成立せず、走査して実行できない計画をプレビューに出すだけになる（「書けないだけで
-    /// 無害」として片側のガードへ緩めない）。実フォルダーへ解決する `shell:` を同期可能にするのは
-    /// 遷移時の正規化（#2299）の範囲でここではやらない。
+    /// A Shell namespace (This PC, Control Panel, a `shell:` location). `ShellFileSystem` has
+    /// neither `open_read` nor `as_writable`, so copying always fails while only the mirror's
+    /// deletion takes effect on the sync target. The same goes for something that resolves to a
+    /// real folder like `shell:SendTo` — a listing that goes through the Shell can be neither read
+    /// nor written. It is refused on the sync target's side too — without `as_writable` neither
+    /// copying nor deleting takes effect, and it would only scan and show a plan that cannot be
+    /// executed in the preview (do not loosen this to a one-sided guard on the grounds that "it
+    /// merely cannot be written and is harmless"). Making a `shell:` location that resolves to a
+    /// real folder syncable belongs to the normalization at navigation (#2299) and is not done
+    /// here.
     ShellLocation,
-    /// 同期先（右）の FS が書き込めない（`as_writable()` が `None`, #2733）。主には ISO・tar 等の
-    /// 書庫の中とネストした書庫だが、未ログイン・未接続のまま復元されたタブ
-    /// （`UnresolvedFileSystem`）や `\\HOST` 直下（`ServerShareFileSystem`）も `None` を返す。
-    /// **書けない理由は問わずこの 1 つにまとめる**（文言も「読み取り専用」と言い切らない）。
+    /// The sync target's (right) file system is not writable (`as_writable()` is `None`, #2733).
+    /// Mainly inside an archive such as ISO or tar, and inside a nested archive, but a tab restored
+    /// while not signed in or not connected (`UnresolvedFileSystem`) and directly under `\\HOST`
+    /// (`ServerShareFileSystem`) also return `None`. **They are grouped into this one regardless of
+    /// why it cannot be written** (the wording does not flatly say "Read-only" either).
     ///
-    /// 同期は右を書き込み先とする操作で、既定のプラン（全行 →、ミラーなら右の削除も）は
-    /// 実行できない。行ごとの ←（#1383）だけなら右を読むだけで済むが、右から取り込みたいなら
-    /// 右をアクティブにして同期元にすればよいので、プレビューで行ごとに塞ぐより入口で断る。
-    /// 同期元（左）は読むだけなので断らない——左を書き込み先にする ← はプレビューで塞いである
-    /// （#1383、`source_writable`）。
+    /// The sync is an operation whose write destination is the right side, so the default plan (→
+    /// for every row, and for a mirror also deleting on the right) cannot be executed. A per-row ←
+    /// (#1383) alone would only read the right side, but to import from the right one can make the
+    /// right the active pane and the sync source, so it is refused at the entry instead of blocking
+    /// row by row in the preview. The sync source (left) is only read, so it is not refused — the ←
+    /// that would make the left the write destination is blocked in the preview (#1383,
+    /// `source_writable`).
     TargetNotWritable,
 }
 
@@ -83,18 +98,22 @@ impl SyncRefusal {
     }
 }
 
-/// どちら側にも据えられない一覧、または同期先にできない場所なら、その理由を返す。
+/// Returns the reason if the listing cannot be set on either side, or the location cannot be the
+/// sync target.
 ///
-/// 同期は Shell 名前空間を**一律に**断る（実フォルダーへ解決する `shell:SendTo` も）。
-/// 比較マーク・一括適用と共有の [`is_non_folder_listing`] は、ファイルシステムでない Shell
-/// （PC・コントロールパネル）だけを含む（#2298）ので、Shell の判定を**先に**見て、PC にも
-/// Shell 側の文言を保つ（先に述語を見ると PC だけ一覧側の文言へ化ける）。ごみ箱は Shell だが
-/// 一覧の側の文言を保つため Shell の判定から外す。
+/// The sync refuses a Shell namespace **across the board** (including `shell:SendTo`, which
+/// resolves to a real folder). [`is_non_folder_listing`], shared with the comparison mark and the
+/// bulk apply, includes only the Shell locations that are not file systems (This PC, Control Panel)
+/// (#2298), so the Shell check is looked at **first**, to keep the Shell wording for This PC as
+/// well (looking at the predicate first would turn only This PC into the listing wording). The
+/// Recycle Bin is a Shell location, but it is excluded from the Shell check so as to keep the
+/// listing wording.
 ///
-/// 書き込み可否（`target_writable`, #2733）は**最後に**見る。Shell・セクション見出し・タグ集約の
-/// FS も `as_writable()` が `None` なので、先に見るとそれらの文言が「書き込めない」へ化ける。
-/// 検索結果（`search://`）は `as_writable()` が基底 FS へ委譲して真を返すので、一覧側の判定で
-/// 断るしかない。
+/// Writability (`target_writable`, #2733) is looked at **last**. The file systems of the Shell,
+/// section headings and tag aggregation also have `as_writable()` as `None`, so looking at it first
+/// would turn their wording into "can't be written". A search result (`search://`) has
+/// `as_writable()` delegate to the base file system and return true, so the only way to refuse it
+/// is the listing check.
 fn sync_refusal(
     source: &VirtualPath,
     target: &VirtualPath,
@@ -116,10 +135,11 @@ fn sync_refusal(
 pub struct FolderSyncController;
 
 impl FolderSyncController {
-    /// `IDM_FOLDER_SYNC` の本体。左右の走査ジョブを投入する。
+    /// The body of `IDM_FOLDER_SYNC`. Submits the scan jobs for the left and right sides.
     ///
-    /// 2 ペイン表示でなければ toast で知らせて何もしない（同期相手が無いため）。ダイアログは
-    /// この段では出さない（プレビューは走査の完了後）ため、親ウィンドウは要らない。
+    /// If it is not the dual-pane view, it notifies with a toast and does nothing (there is no sync
+    /// counterpart). No dialog is shown at this stage (the preview comes after the scan completes),
+    /// so no parent window is needed.
     pub fn start(state: &mut WindowState) {
         if state.ui.pane_manager.panes.len() < 2 {
             if let Some(toast) = &mut state.ui.toast_manager {
@@ -132,21 +152,26 @@ impl FolderSyncController {
         let source = &state.ui.pane_manager.panes[active_index];
         let target = &state.ui.pane_manager.panes[other_index];
 
-        // 実体のフォルダーでない一覧（合成ビュー `search://` / `tag://{id}`・セクション見出し
-        // `pinned://` 等・合成ルート・ごみ箱、`is_non_folder_listing`）や、Shell 名前空間
-        // （PC・コントロールパネル・`shell:` の場所）はどちら側にも据えられない
-        // （#2256 / #2289 / #2297、詳細は [`sync_refusal`]）。
+        // A listing that is not a real folder (a synthetic view `search://` / `tag://{id}`, a
+        // section heading such as `pinned://`, a synthetic root, the Recycle Bin —
+        // `is_non_folder_listing`) and a Shell namespace (This PC, Control Panel, a `shell:`
+        // location) cannot be set on either side (#2256 / #2289 / #2297; see [`sync_refusal`] for
+        // details).
         //
-        // 相手が検索ビューだと `target_root` が `search://…` になり、走査結果に「右にしか
-        // 無い」が積まれてミラーの削除側（実行は削除が先）まで進みうる。同期元が検索ビューの
-        // ときは、走査が引く相対パスが検索結果の並び順に対する相対でしかなく、ミラー先の
-        // 木構造として意味を持たない。同期元がセクション見出しだと、配下を同じ FS で列挙
-        // できないのでコピーは必ず失敗するのに、ミラーの削除だけは同期先で成立する
-        // （`pinned://` で実測）。メニューは常に有効なので、片側で検索しているだけでここへ来る。
+        // If the counterpart is a search view, `target_root` becomes `search://…`, "only on the
+        // right" entries pile up in the scan result, and it can proceed as far as the mirror's
+        // deletion side (execution deletes first). When the sync source is a search view, the
+        // relative paths the scan derives are only relative to the order of the search results and
+        // have no meaning as the tree structure of the mirror destination. When the sync source is
+        // a section heading, the items under it cannot be enumerated with the same file system, so
+        // copying always fails while only the mirror's deletion takes effect on the sync target
+        // (measured with `pinned://`). The menu is always enabled, so merely searching on one side
+        // gets here.
         //
-        // 同期先が書き込めない FS（読み取り専用の書庫の中など）も走査前に断る（#2733）。断らないと
-        // 走査とプレビューまで進み、既定のプランは実行して初めて失敗する（詳細は
-        // [`SyncRefusal::TargetNotWritable`]）。
+        // A sync target file system that cannot be written (inside a read-only archive, etc.) is
+        // also refused before the scan (#2733). Without that, it would proceed to the scan and the
+        // preview, and the default plan would fail only once executed (see
+        // [`SyncRefusal::TargetNotWritable`] for details).
         if let Some(refusal) = sync_refusal(
             source.get_current_path(),
             target.get_current_path(),
@@ -158,10 +183,11 @@ impl FolderSyncController {
             return;
         }
 
-        // 同じ場所・入れ子になっている組み合わせは走査すら始めない。ミラーは「右にしか
-        // 無い」項目を消すので、先が元の親だと**同期元そのものをごみ箱へ送って**しまう
-        // （実行は削除が先）。判定は同一 FS のときだけ意味を持つ（別 FS ならパスが一致
-        // しても別の場所）。
+        // A combination that is the same location or nested does not even start the scan. A mirror
+        // deletes the items that exist "only on the right", so if the target is the source's
+        // parent it would **send the sync source itself to the Recycle Bin** (execution deletes
+        // first). The check is meaningful only for the same file system (with different file
+        // systems, even identical paths are different locations).
         let source_fs = source.get_current_fs();
         let target_fs = target.get_current_fs();
         if is_same_filesystem(source_fs.as_ref(), target_fs.as_ref())
@@ -179,9 +205,10 @@ impl FolderSyncController {
             return;
         }
 
-        // 許容差は**比較マークと同じ窓口**から取る（#1485）。ここで別に読むと、同じ 2 つの
-        // フォルダーがマークと同期プレビューで違う差分に見える。読むのは 1 回で、走査にも
-        // 実行にも同じ値を配る。
+        // The tolerance is taken from **the same window as the comparison mark** (#1485). Reading
+        // it separately here would make the same 2 folders look like they have different
+        // differences in the mark and in the sync preview. It is read once, and the same value is
+        // distributed to both the scan and the execution.
         let tolerance =
             super::folder_compare_controller::FolderCompareController::timestamp_tolerance(state);
 
@@ -197,12 +224,15 @@ impl FolderSyncController {
         Self::submit_scan(state, pending);
     }
 
-    /// 走査ジョブを投入し、完了で引けるよう `pending` を JobId に紐付ける。
+    /// Submits the scan job and ties `pending` to the JobId so that it can be looked up on
+    /// completion.
     ///
-    /// 初回（[`Self::start`]）と「内容も比較」の切り替えによる再走査（[`Self::open_preview`]）の
-    /// 合流点。内容まで読むかは**今のセッションの選択**（`sync_options`）から取る——再走査は
-    /// 呼ぶ前にそこへ新しい選択を書いてある。起点・FS・許容差は `pending` が持つ投入時の値を
-    /// そのまま使う（再走査でペインを読み直すと、その間に動かしたペインを同期してしまう）。
+    /// The merge point of the first scan ([`Self::start`]) and the rescan caused by toggling
+    /// "Compare content (rescans)" ([`Self::open_preview`]). Whether to read the contents is taken
+    /// from **the current session's choice** (`sync_options`) — a rescan writes the new choice
+    /// there before calling. The origin, file systems and tolerance use as they are the values at
+    /// submission that `pending` holds (re-reading the panes on a rescan would synchronize a pane
+    /// that was moved in the meantime).
     fn submit_scan(state: &mut WindowState, pending: PendingSync) {
         let compare_content = state
             .ui
@@ -217,8 +247,9 @@ impl FolderSyncController {
         let source_fs = pending.source_fs.clone();
         let target_fs = pending.target_fs.clone();
         let tolerance = pending.timestamp_tolerance;
-        // 採番された JobId に `pending` を紐付ける必要があるため、投入したものをクロージャの
-        // 外へ持ち出す。Undo 文脈は登録しない（同期はコピーと削除が混在し 1 手で戻せない）。
+        // `pending` has to be tied to the JobId that gets assigned, so carry what was submitted out
+        // of the closure. No Undo context is registered (a sync mixes copies and deletions and
+        // cannot be reverted in one step).
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let id = jm.request_sync_scan(
@@ -238,21 +269,28 @@ impl FolderSyncController {
         }
     }
 
-    /// プレビューを開かず「差分はありません」のトーストで終えてよい走査結果か。
+    /// Whether the scan result may end with the "No differences found" toast without opening the
+    /// preview.
     ///
-    /// 差分ゼロでプレビューを出すと空の一覧を閉じるだけの操作になるので、原則はトーストで返す。
-    /// ただし次のどれかに当たるなら、空でもプレビューを開く（実行対象が無いので実行ボタンは
-    /// 無効のまま）。
+    /// Showing the preview for zero differences would be an operation that merely closes an empty
+    /// list, so as a rule it returns with a toast. But if any of the following applies, the preview
+    /// is opened even when empty (the execute button stays disabled since there is nothing to
+    /// execute).
     ///
-    /// - **読めなかったフォルダーがある**（#940）。走査できなかった枝の分だけ結果は不完全で、
-    ///   「差分はありません」は同期済みだと誤解させる。
-    /// - **内容を読めなかったファイルがある**（#1383）。日付・サイズが同じで内容を比べられ
-    ///   なかった組は一覧から外れるので、件数をサマリで見せないと一致を確かめたように見える。
-    /// - **内容まで比べていない**（#1383）。日付・サイズが同じで中身だけ違うファイルは、内容
-    ///   比較なしでは差分に現れない。「内容も比較」のチェックボックスはプレビューにしか無いので、
-    ///   ここで閉じるとその比較を始める入口が無くなる。
-    /// - **同期対象から外したリンクがある**（#2732）。左の実フォルダーと組になった右のジャンクション
-    ///   は中へ降りず行も出さないので、件数をサマリで見せないと左の中身ごと同期済みに見える。
+    /// - **There is a folder that could not be read** (#940). The result is incomplete by the
+    ///   branches that could not be scanned, and "No differences found" would mislead into thinking
+    ///   it is already synchronized.
+    /// - **There is a file whose contents could not be read** (#1383). A pair with the same date
+    ///   and size whose contents could not be compared drops out of the list, so unless the count
+    ///   is shown in the summary it looks as if the match had been confirmed.
+    /// - **The contents were not compared** (#1383). A file with the same date and size but only
+    ///   different contents does not appear as a difference without the content comparison. The
+    ///   "Compare content (rescans)" checkbox exists only in the preview, so closing here would
+    ///   remove the entry point for starting that comparison.
+    /// - **There is a link excluded from the sync targets** (#2732). A junction on the right that
+    ///   is paired with a real folder on the left is not descended into and no row is shown for it,
+    ///   so unless the count is shown in the summary it looks as if the whole contents of the left
+    ///   had already been synchronized.
     fn closes_with_toast(scan: &SyncScan) -> bool {
         scan.entries.is_empty()
             && scan.unreadable == 0
@@ -261,15 +299,16 @@ impl FolderSyncController {
             && scan.compared_content
     }
 
-    /// 走査ジョブ（#940）の完了を受け、差分のプレビューを投函する。
+    /// On the completion of the scan job (#940), posts the preview of the differences.
     ///
-    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
-    /// 呼ぶと、走査の進捗ダイアログの上にプレビューが重なる。
+    /// The caller (`FileOperationController`) invokes it after closing the progress dialog. If it
+    /// were called before closing, the preview would overlap the scan's progress dialog.
     ///
-    /// **ここでは開かず投函する**（#1942）。呼び出し元は `&mut WindowState` を握っており、
-    /// プレビューのモーダルループはその借用と重なる——`&mut WindowState` を引数から外した
-    /// だけでは閉じないので、開く場所ごと [`Self::open_preview`] へ移してある。走査の結果は
-    /// 完了時点で確定しているので、`pending` をそのまま連れていく。
+    /// **It posts here instead of opening** (#1942). The caller holds `&mut WindowState`, and the
+    /// preview's modal loop would overlap that borrow — merely removing `&mut WindowState` from the
+    /// arguments does not close it, so the place that opens it has been moved as a whole to
+    /// [`Self::open_preview`]. The scan result is fixed at the time of completion, so `pending` is
+    /// carried along as it is.
     pub fn on_scan_complete(window: HWND, pending: PendingSync) {
         post_app_message(
             window,
@@ -279,19 +318,20 @@ impl FolderSyncController {
         );
     }
 
-    /// 同期プレビューを開き、承認されたら実行を投入する
-    /// （[`ModalDialogKind::SyncPreview`] の配送先, #1942）。
+    /// Opens the sync preview and, if approved, submits the execution (the delivery target of
+    /// [`ModalDialogKind::SyncPreview`], #1942).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——モードの初期値とフォントを**値で**取る（差分ゼロならここで畳む）。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して、承認されたプランを実行へ投入する。
+    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the initial mode and the font **by value** (with zero
+    ///    differences, close it here).
+    /// 2. **While modal** — zero borrows.
+    /// 3. **After closing** — re-acquire, and submit the approved plan for execution.
     ///
     /// [`ModalDialogKind::SyncPreview`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::SyncPreview
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` must be the main window, and this must be called from the UI thread.
     pub unsafe fn open_preview(window: HWND, pending: PendingSync) {
         let scan = pending
             .collected
@@ -299,7 +339,7 @@ impl FolderSyncController {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
 
-        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        // --- 1. Before opening: take out the values needed and end the borrow ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -314,7 +354,7 @@ impl FolderSyncController {
         let h_font = state.ui.theme_state.ui_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. While modal: zero borrows of `WindowState` ---
         let outcome = dialog_service.show_sync_preview_dialog(
             window,
             SyncPreviewRequest {
@@ -324,14 +364,15 @@ impl FolderSyncController {
                 mode,
                 options,
                 overrides: pending.overrides.clone(),
-                // ← は左（同期元）を書き込み先にする。書けない FS（読み取り専用の書庫等）なら
-                // プレビューで塞ぐ（#1383）。
+                // ← makes the left (the sync source) the write destination. If it is a file system
+                // that cannot be written (a read-only archive, etc.), block it in the preview
+                // (#1383).
                 source_writable: pending.source_fs.as_writable().is_some(),
             },
             h_font,
         );
 
-        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        // --- 3. After closing: re-acquire, then continue ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -342,8 +383,9 @@ impl FolderSyncController {
                 options,
                 overrides,
             } => {
-                // 「内容も比較」の切り替え（#1383）。選択を覚えてから同じ起点を走査し直す。
-                // 収集先は作り直す（前回の結果へ積み足すと行が二重になる）。
+                // The toggling of "Compare content (rescans)" (#1383). Remember the choice, then
+                // scan the same origin again. The collection destination is recreated (piling onto
+                // the previous result would double the rows).
                 state.ui.ui_components.sync_mode = Some(mode);
                 state.ui.ui_components.sync_options = Some(options);
                 Self::submit_scan(
@@ -358,38 +400,45 @@ impl FolderSyncController {
             }
             SyncPreviewOutcome::Execute(plan) => plan,
         };
-        // 選んだモードとオプションはセッション内で覚え、次回の初期値にする（同じモードで別
-        // フォルダーを同期していくのが主用途。#861 の比較条件と同じ扱いで、config へは永続化
-        // しない）。
+        // The chosen mode and options are remembered within the session and become the initial
+        // values for next time (the main use is synchronizing other folders in the same mode. The
+        // same treatment as the comparison criteria of #861; they are not persisted to config).
         state.ui.ui_components.sync_mode = Some(plan.mode);
         state.ui.ui_components.sync_options = Some(plan.options);
 
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("progress-operation-sync-apply")));
-        // **同期は転送の合流点（`submit_transfer_with_policy`）を通らない。恒久的な例外**（#1916）。
+        // **The sync does not go through the transfer merge point
+        // (`submit_transfer_with_policy`). A permanent exception** (#1916).
         //
-        // 寄せられない理由は、実行内容が `(sources, dest)` に落ちないこと。プランは「宛先ごとに
-        // 分かれたコピー群 ＋ ミラーの削除群」で、しかも**削除を先に流す順序**に意味がある
-        // （種別違いの置き換えで順序が逆になると、置いたばかりのファイルを削除が持っていく。
-        // `SyncApplyJob::execute`）。合流点は宛先 1 つの転送しか表せないので、寄せるには N ジョブ
-        // へ割ることになり、通し進捗・キャンセル・その順序保証がまとめて壊れる。
+        // The reason it cannot be folded in is that what is executed does not reduce to `(sources,
+        // dest)`. The plan is "groups of copies split per destination + the mirror's group of
+        // deletions", and moreover the order of **running the deletions first** is meaningful (if
+        // the order were reversed in a replacement of a different kind, the deletion would carry
+        // off the file just placed; `SyncApplyJob::execute`). The merge point can only express a
+        // transfer with a single destination, so folding in would require splitting into N jobs,
+        // which breaks the overall progress, cancel and the order guarantee all at once.
         //
-        // 操作前の確認（#1484）を重ねないのもここで決めている。同期は実行前に**差分の全件を
-        // 一覧で見せて承認を取る**——「N 件をコピーします」より強い確認で、重ねると同じ問いが
-        // 2 回になる（展開 / 圧縮の宛先入力ダイアログを確認の代わりと見なすのと同じ扱い）。
+        // Not stacking the pre-operation confirmation (#1484) on top is also decided here. Before
+        // executing, the sync **shows all the differences in a list and obtains approval** — a
+        // stronger confirmation than "Copy N items?", and stacking would make the same question
+        // appear twice (the same treatment as regarding the destination input dialog of
+        // extract / compress as a substitute for the confirmation).
         //
-        // **恒久的な例外なのは合流点を通ることについてで、個々の門番は 1 つずつ判断する。**
-        // 既に決まっている分:
+        // **What is permanent is the exception to going through the merge point; the individual
+        // gatekeepers are judged one by one.** Those already decided:
         //
-        // - **無人モード（#1448）は効かない。** `SyncApplyJob::copy_differences` は想定外の
-        //   衝突のリゾルバへ無人ポリシーを渡さない（`ConflictResolver::for_policy(.., None, ..)`）。
-        //   承認済みの上書きは尋ねないので、残る問いは「プレビューに無かった衝突」だけ。
-        // - **完了一覧（#1904）は組まない。** 同期は自前のプレビューで結果を見せる
-        //   （`jobs.rs` の `cross_fs_copy_items` へ表示名を渡していない）。
+        // - **Unattended mode (#1448) does not apply.** `SyncApplyJob::copy_differences` does not
+        //   hand the unattended policy to the resolver for unexpected conflicts
+        //   (`ConflictResolver::for_policy(.., None, ..)`). An approved overwrite is not asked
+        //   about, so the only question left is "a conflict that was not in the preview".
+        // - **No completion list (#1904) is built.** The sync shows its result in its own preview
+        //   (it does not pass display names to `cross_fs_copy_items` in `jobs.rs`).
         //
-        // **合流点に次の門番を足す人へ**: この経路にも要るかを判断し、要らないと決めたなら
-        // 上の形で理由をここへ書き足すこと。合流点を通らない経路の一覧と、それを縛るテストは
-        // `submit_transfer_with_policy` 本体先頭のコメントと
-        // `tests/transfer_convergence_test.rs` にある。
+        // **To whoever adds the next gatekeeper to the merge point**: decide whether this route
+        // needs it too, and if you decide it does not, add the reason here in the form above. The
+        // list of routes that do not pass through the merge point, and the tests that bind it, are
+        // in the comment at the top of the body of `submit_transfer_with_policy` and in
+        // `tests/transfer_convergence_test.rs`.
         FileOperationController::with_job_manager_history(state, None, |jm| {
             jm.request_sync_apply(
                 plan,
@@ -415,10 +464,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    /// 2 ペインを用意し、`state.services.job_manager` を実物に差し替える。走査ジョブの
-    /// 投入可否を [`PendingSync`] の登録で観測するため、`with_job_manager_history` が
-    /// 素通りする `None` のままだと「ガードで断った」と「job_manager が無いから何も
-    /// 起きなかった」が区別できない。
+    /// Prepares 2 panes and replaces `state.services.job_manager` with a real one. Whether a scan
+    /// job was submitted is observed by the registration of [`PendingSync`], so if `job_manager`
+    /// stayed `None`, which `with_job_manager_history` passes straight through, "refused by the
+    /// guard" could not be told apart from "nothing happened because there is no job_manager".
     fn dual_pane_state() -> WindowState {
         let base = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
         let mut state = create_test_state_with_fs(base);
@@ -429,7 +478,8 @@ mod tests {
         state
     }
 
-    /// 指定ペインのカレントを検索結果ロケーション（合成ビュー）へ進める。
+    /// Advances the current location of the given pane to a search results location (a synthetic
+    /// view).
     fn navigate_pane_to_search(state: &mut WindowState, pane_index: usize) {
         let base_fs = state.services.file_system.clone();
         let query = SearchQuery::new("a");
@@ -452,13 +502,15 @@ mod tests {
             });
     }
 
-    /// 対照実験: 合成ビューが絡まない通常の 2 ペイン（別フォルダー同士）なら走査ジョブが
-    /// 投入され、`pending_folder_sync` に登録される。ガードの効果を測る土台。
+    /// Control experiment: with ordinary 2 panes that involve no synthetic view (different
+    /// folders), a scan job is submitted and registered in `pending_folder_sync`. The baseline for
+    /// measuring the guard's effect.
     #[test]
     fn sync_starts_scan_when_neither_side_is_a_synthetic_view() {
         let mut state = dual_pane_state();
-        // 両ペインとも兄弟フォルダー（`C:\a` / `C:\b`）へ進め、重なり判定に引っかからない
-        // 組み合わせにする（片方が `C:\` のままだと、もう片方の祖先になって重なる）。
+        // Move both panes to sibling folders (`C:\a` / `C:\b`) so that the combination does not
+        // trip the overlap check (if one stays at `C:\`, it becomes an ancestor of the other and
+        // they overlap).
         for (index, dir) in [(0usize, "C:\\a"), (1usize, "C:\\b")] {
             state.ui.pane_manager.panes[index]
                 .active_tab_mut()
@@ -476,37 +528,39 @@ mod tests {
         assert_eq!(
             state.ui.pending_folder_sync.len(),
             1,
-            "合成ビューが絡まなければ走査ジョブが投入されるはず"
+            "a scan job should be submitted when no synthetic view is involved"
         );
     }
 
-    /// 相手ペイン（逆ペイン）のカレントが検索結果なら、走査ジョブを投入せず断る（#2256）。
+    /// If the current location of the counterpart pane (the opposite pane) is search results, no
+    /// scan job is submitted and it is refused (#2256).
     #[test]
     fn sync_refuses_a_synthetic_view_on_either_side() {
-        // (a) 相手ペイン（逆ペイン）が検索結果
+        // (a) The counterpart pane (the opposite pane) is search results
         let mut state = dual_pane_state();
         navigate_pane_to_search(&mut state, 1);
         FolderSyncController::start(&mut state);
         assert!(
             state.ui.pending_folder_sync.is_empty(),
-            "相手ペインが検索結果のときは走査ジョブを投入してはいけない"
+            "no scan job may be submitted when the counterpart pane is search results"
         );
 
-        // (b) 自ペイン（アクティブペイン）が検索結果
+        // (b) The own pane (the active pane) is search results
         let mut state = dual_pane_state();
         navigate_pane_to_search(&mut state, 0);
         FolderSyncController::start(&mut state);
         assert!(
             state.ui.pending_folder_sync.is_empty(),
-            "自ペインが検索結果のときは走査ジョブを投入してはいけない"
+            "no scan job may be submitted when the own pane is search results"
         );
     }
 
-    /// セクション見出し（`pinned://` / `drives://`）がどちら側にあっても走査ジョブを投入せず
-    /// 断る（#2289）。同期元がピン留めの一覧だと、配下を列挙できずコピーは必ず失敗するのに
-    /// ミラーの削除だけが同期先で成立していた。もう片側は実フォルダー（`C:\b`）なので、
-    /// 断ったのは重なり判定ではなくこのガード。対照は
-    /// `sync_starts_scan_when_neither_side_is_a_synthetic_view`。
+    /// No scan job is submitted and it is refused wherever a section heading (`pinned://` /
+    /// `drives://`) sits (#2289). When the sync source was the Pinned listing, the items under it
+    /// could not be enumerated and copying always failed, while only the mirror's deletion took
+    /// effect on the sync target. The other side is a real folder (`C:\b`), so what refused it was
+    /// this guard, not the overlap check. The control is
+    /// `sync_starts_scan_when_neither_side_is_a_synthetic_view`.
     #[test]
     fn sync_refuses_a_section_listing_on_either_side() {
         for section in [
@@ -536,22 +590,22 @@ mod tests {
 
                 assert!(
                     state.ui.pending_folder_sync.is_empty(),
-                    "{section} がペイン {section_pane} にあるときは走査ジョブを投入してはいけない"
+                    "no scan job may be submitted when {section} is in pane {section_pane}"
                 );
             }
         }
     }
 
-    /// Shell 名前空間（PC・`shell:` の場所）がどちら側にあっても走査ジョブを投入せず断る
-    /// （#2297）。`ShellFileSystem` は読み書きできないため、実フォルダーへ解決するもの
-    /// （`shell:SendTo`）でも同じ扱い。
+    /// No scan job is submitted and it is refused wherever a Shell namespace (This PC, a `shell:`
+    /// location) sits (#2297). `ShellFileSystem` can be neither read nor written, so something that
+    /// resolves to a real folder (`shell:SendTo`) is treated the same.
     #[test]
     fn sync_refuses_a_shell_location_on_either_side() {
         let this_pc = VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
         let send_to = VirtualPath::from_string("shell:SendTo");
         assert!(
             send_to.is_shell(),
-            "shell:SendTo は実フォルダーへ解決しても Shell 名前空間として扱われるはず"
+            "shell:SendTo should be treated as a Shell namespace even though it resolves to a folder"
         );
 
         for shell_path in [this_pc, send_to] {
@@ -579,14 +633,14 @@ mod tests {
 
                 assert!(
                     state.ui.pending_folder_sync.is_empty(),
-                    "{shell_path:?} がペイン {shell_pane} にあるときは走査ジョブを投入してはいけない"
+                    "no scan job may be submitted when {shell_path:?} is in pane {shell_pane}"
                 );
             }
         }
     }
 
-    /// `sync_refusal` は Shell とごみ箱を別々の理由（＝別の文言）で返す（#2297）。判定順の入れ替えや
-    /// キーの取り違えを検出する。
+    /// `sync_refusal` returns the Shell and the Recycle Bin with separate reasons (i.e. separate
+    /// wording) (#2297). It detects a swap of the order of the checks or a mix-up of the keys.
     #[test]
     fn sync_refusal_names_the_shell_toast_but_keeps_the_recycle_bin_on_the_listing_toast() {
         let this_pc = VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
@@ -598,8 +652,9 @@ mod tests {
         let a = VirtualPath::from_physical(PathBuf::from("C:\\a"));
         let b = VirtualPath::from_physical(PathBuf::from("C:\\b"));
 
-        // 同期先の書き込み可否は Shell / 一覧の判定より後に見る（#2733）。Shell の FS も
-        // `as_writable()` が `None` なので、偽を渡しても理由は化けないことを両方で確かめる。
+        // The sync target's writability is looked at after the Shell / listing checks (#2733). The
+        // Shell's file system also has `as_writable()` as `None`, so confirm with both values that
+        // passing false does not change the reason.
         for target_writable in [true, false] {
             for shell_path in [&this_pc, &send_to] {
                 assert_eq!(
@@ -629,7 +684,8 @@ mod tests {
         );
     }
 
-    /// 指定ペインのカレントを、書き込めない FS（[`MockReadOnlyFs`]）の `dir` へ進める。
+    /// Advances the current location of the given pane to `dir` on a file system that cannot be
+    /// written ([`MockReadOnlyFs`]).
     ///
     /// [`MockReadOnlyFs`]: crate::tests::mocks::MockReadOnlyFs
     fn navigate_pane_to_read_only(state: &mut WindowState, pane_index: usize, dir: &str) {
@@ -648,13 +704,15 @@ mod tests {
             });
     }
 
-    /// 同期先（逆ペイン）が書き込めない FS なら走査ジョブを投入せず断る（#2733）。対照として、
-    /// 同期元（アクティブペイン）だけが書き込めないときは走査へ進む——同期元は読むだけで、
-    /// 左を書き込み先にする ← はプレビューで塞いである（#1383）。対照が無いと「書き込めない FS が
-    /// どちらかにあれば断る」という緩すぎる判定でも通ってしまう。
+    /// If the sync target (the opposite pane) is a file system that cannot be written, no scan job
+    /// is submitted and it is refused (#2733). As a control, when only the sync source (the active
+    /// pane) cannot be written, it proceeds to the scan — the sync source is only read, and the ←
+    /// that would make the left the write destination is blocked in the preview (#1383). Without
+    /// the control, even an overly loose check "refuse if a file system that cannot be written is
+    /// on either side" would pass.
     #[test]
     fn sync_refuses_a_read_only_target_but_not_a_read_only_source() {
-        // (a) 同期先が書き込めない → 断る
+        // (a) The sync target cannot be written → refused
         let mut state = dual_pane_state();
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -669,10 +727,10 @@ mod tests {
         FolderSyncController::start(&mut state);
         assert!(
             state.ui.pending_folder_sync.is_empty(),
-            "同期先が書き込めないときは走査ジョブを投入してはいけない"
+            "no scan job may be submitted when the sync target cannot be written"
         );
-        // 断ったのが別のガード（重なり判定など）でなく書き込み可否であることを、同じペインの
-        // 状態から引いた理由で確かめる。
+        // Confirm that what refused it was the writability, not another guard (such as the overlap
+        // check), by the reason derived from the state of the same panes.
         let (left, right) = (
             &state.ui.pane_manager.panes[0],
             &state.ui.pane_manager.panes[1],
@@ -686,7 +744,7 @@ mod tests {
             Some(SyncRefusal::TargetNotWritable)
         );
 
-        // (b) 同期元だけが書き込めない → 走査する
+        // (b) Only the sync source cannot be written → scans
         let mut state = dual_pane_state();
         navigate_pane_to_read_only(&mut state, 0, "C:\\a");
         state.ui.pane_manager.panes[1]
@@ -702,7 +760,7 @@ mod tests {
         assert_eq!(
             state.ui.pending_folder_sync.len(),
             1,
-            "同期元が書き込めないだけなら走査ジョブを投入するはず"
+            "a scan job should be submitted when only the sync source cannot be written"
         );
     }
 }

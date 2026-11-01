@@ -1,20 +1,25 @@
-//! フォルダーサイズのオンデマンド計算（#39）のコマンド本体と結果の反映。
+//! The command body of the on-demand folder size calculation (#39), and the reflection of its
+//! result.
 //!
-//! 選択項目の合計サイズを求めるジョブを投げ、途中経過と結果を
-//! [`AppMessage::FolderSizeUpdate`] で受け取る。走査を UI スレッドで回すと、ネットワーク越しの
-//! フォルダーでアプリが数十秒固まる（#1198 の轍）。
+//! Submits a job that computes the total size of the selected items, and receives the progress and
+//! the result through [`AppMessage::FolderSizeUpdate`]. Running the scan on the UI thread would
+//! freeze the app for tens of seconds on a folder across the network (the same rut as #1198).
 //!
-//! **進捗ダイアログは出さない**（`FOLDER_SIZE` は `Dedicated`）。オンデマンドで気軽に押す操作
-//! なので、押すたびにダイアログが開いては閉じるのでは使い物にならない。代わりに途中経過を
-//! ステータスバーへ出し、中断は「別の場所へ移動する」「もう一度計算する」で起こす。
+//! **No progress dialog is shown** (`FOLDER_SIZE` is `Dedicated`). It is an on-demand operation
+//! pressed casually, so a dialog opening and closing at every press would be unusable. Instead the
+//! progress is shown in the status bar, and an interruption is caused by "navigating to another
+//! location" or "calculating again".
 //!
-//! 結果の出し先は 2 つある。
+//! There are 2 places the result goes.
 //!
-//! - **ステータスバー**: 全対象の合計。直前に何を計算したかの読み取り口で、移動か次の計算まで残る。
-//!   ただし出るのは**投入元のペイン・タブを見ているとき**だけ（`folder_size_segment`）。他の
-//!   セグメントはアクティブペインのアクティブタブの話なので、そこへ別の場所の合計は混ぜない。
-//! - **サイズ列**: 対象 1 件ごとの値。行に紐づくので、カーソルを動かしても残り、複数のフォルダーを
-//!   順に測って見比べられる（フォルダーの行は通常 `<dir>` のまま）。
+//! - **The status bar**: the total over all the targets. It is the readout of what was calculated
+//!   last, and it stays until navigating away or the next calculation. However, it appears only
+//!   **while the pane and tab it was submitted from are being viewed** (`folder_size_segment`). The
+//!   other segments are about the active tab of the active pane, so the total of another location
+//!   is not mixed into it.
+//! - **The size column**: the value for each target. It is tied to the row, so it stays even when
+//!   the cursor moves, and several folders can be measured in turn and compared (a folder's row
+//!   normally stays `<dir>`).
 //!
 //! [`AppMessage::FolderSizeUpdate`]: crate::presentation::windows::main_window::app_message::AppMessage::FolderSizeUpdate
 
@@ -34,59 +39,68 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 進行中／直前のフォルダーサイズ計算（#39）。
+/// The folder size calculation in progress / just finished (#39).
 ///
-/// ステータスバーはこれを読んで表示を組み立て、`None` なら何も出さない。
+/// The status bar reads it to build its display, and shows nothing when it is `None`.
 pub struct FolderSizeState {
     pub job_id: JobId,
-    /// 投入元のペイン。結果をサイズ列へ載せる先。
+    /// The pane it was submitted from. Where the result is put in the size column.
     pub pane_index: usize,
-    /// 投入元のタブ。完了までにタブを切り替えていたら列へは載せない（タブ切替は
-    /// `NavKind::Replace` でナビゲーション側のキャンセル対象外のため、これが無いと
-    /// **同じペインの別のタブ**へ数字を書いてしまう。#1054 / #1087 と同じ二段構え）。
+    /// The tab it was submitted from. If the tab was switched before completion, nothing is put in
+    /// the column (a tab switch is `NavKind::Replace` and is not a target of the navigation side's
+    /// cancellation, so without this the numbers would be written to **another tab of the same
+    /// pane**. The same two-stage defense as #1054 / #1087).
     pub view_id: ViewId,
-    /// 対象ごとの結果。完了通知を受けた時点で揃っている。
+    /// The result for each target. It is complete by the time the completion notification arrives.
     pub collected: Arc<Mutex<Vec<FolderSizeEntry>>>,
-    /// ここまでの合計。走査中は途中経過。
+    /// The total so far. While scanning, it is the progress.
     pub totals: FolderSizeTotals,
-    /// まだ走査中か。ステータスバーが「計算中」と「結果」を出し分けるのに使う。
+    /// Whether it is still scanning. The status bar uses it to tell "Folder size calculating..."
+    /// from the result.
     pub running: bool,
-    /// 保持フィルター（#1347・#2229）のマスク付きで測ったなら、その照合語。
-    /// `Some` なら [`FolderSizeController::apply_to_size_column`] はサイズ列へ書かない
-    /// （理由は同メソッドのドキュメント）。
+    /// If it was measured with the mask of the held filter (#1347, #2229), its matching term.
+    /// If `Some`, [`FolderSizeController::apply_to_size_column`] does not write to the size column
+    /// (the reason is in the documentation of that method).
     pub mask: Option<String>,
-    /// ディスク占有（#1481）も求める計算（「ディスク使用量を計算」）か。`true` ならステータスバーが
-    /// 占有サイズ（とハードリンクの重複除外）を添える。サイズ列とキャッシュは論理値のまま。
+    /// Whether it is a calculation that also finds the usage on disk (#1481) ("Calculate Usage on
+    /// Disk"). If `true`, the status bar adds the allocated size (and the deduplication of hard
+    /// links). The size column and the cache stay with the logical value.
     pub on_disk: bool,
 }
 
-/// 永続キャッシュ（#1415）に当たって `≈` で復元した 1 行。背景確認（#2327）の単位。
+/// A row that hit the persistent cache (#1415) and was restored with `≈`. The unit of the
+/// background check (#2327).
 #[derive(Clone, Debug)]
 pub(crate) struct CachedSizeHit {
-    /// キャッシュのキー（正規 URL）。結果を受けたとき、今の一覧から行を引き直すのにも使う
-    /// （安定 ID は再列挙で変わり、名前は合成一覧で重なる）。
+    /// The cache key (canonical URL). Also used to re-look up the row in the current listing when
+    /// the result arrives (the stable ID changes on re-enumeration, and names overlap in a
+    /// synthetic listing).
     pub url: String,
-    /// `Physical` の位置なら実パス。それ以外は背景確認の対象外。
+    /// The real path if the location is `Physical`. Anything else is outside the background check.
     pub physical: Option<std::path::PathBuf>,
-    /// 引いた時点の記録。無効化を「この記録が今も現役なら」に絞るのに使う。
+    /// The record at the time it was looked up. Used to narrow the invalidation to "if this record
+    /// is still the live one".
     pub entry: FolderSizeCacheEntry,
 }
 
-/// 背景確認（#2327）の結果。`AppMessage::FolderSizeCacheChecked` のペイロード。
+/// The result of the background check (#2327). The payload of
+/// `AppMessage::FolderSizeCacheChecked`.
 ///
-/// 投入元のペイン・タブを持たないのは、反映先がそこに限らないため（同じ記録を別のペイン・タブ・
-/// 窓も `≈` で出している。[`FolderSizeController::discard_cached_rows`]）。
+/// It does not carry the pane and tab it was submitted from, because the places it is reflected in
+/// are not limited to those (another pane, tab or window also shows the same record with `≈`.
+/// [`FolderSizeController::discard_cached_rows`]).
 pub struct FolderSizeCheckResult {
-    /// 直接 stat した mtime が記録と食い違った行。
+    /// The rows whose directly stat-ed mtime disagreed with the record.
     pub(crate) stale: Vec<CachedSizeHit>,
 }
 
-/// `hits` を 1 件ずつ `stat` し、記録（秒単位）と食い違ったものを返す。**背景スレッドで呼ぶ**
-/// （テストからは `stat` を差し替えて同期に呼ぶ）。
+/// `stat`s `hits` one by one and returns those that disagree with the record (in seconds). **Call
+/// it on a background thread** (tests call it synchronously with `stat` replaced).
 ///
-/// stat できなかった（消えた・読めない）行は陳腐化と断定しない——消えたなら監視か次の列挙が
-/// 行ごと片付ける。記録に mtime が無い行・実パスが無い行も飛ばす。`cancel` が立ったら
-/// そこまでの分を返す。
+/// A row that could not be stat-ed (gone or unreadable) is not concluded to be stale — if it is
+/// gone, the watcher or the next enumeration removes the whole row. Rows whose record has no
+/// mtime and rows without a real path are also skipped. When `cancel` is raised, it returns what
+/// it has so far.
 fn stale_hits(
     hits: Vec<CachedSizeHit>,
     cancel: &AtomicBool,
@@ -113,12 +127,14 @@ fn stale_hits(
 pub struct FolderSizeController;
 
 impl FolderSizeController {
-    /// `IDM_TOOLS_FOLDER_SIZE` の本体。選択項目の合計サイズ計算を投入する。
+    /// The body of `IDM_TOOLS_FOLDER_SIZE`. Submits the total size calculation of the selected
+    /// items.
     pub fn start(state: &mut WindowState, pane_index: usize) {
         Self::start_with(state, pane_index, false);
     }
 
-    /// `IDM_TOOLS_FOLDER_SIZE_ON_DISK` の本体（#1481）。論理合計に加えディスク占有も求める。
+    /// The body of `IDM_TOOLS_FOLDER_SIZE_ON_DISK` (#1481). On top of the logical total, it also
+    /// finds the usage on disk.
     pub fn start_on_disk(state: &mut WindowState, pane_index: usize) {
         Self::start_with(state, pane_index, true);
     }
@@ -131,8 +147,9 @@ impl FolderSizeController {
             Self::toast_warn(state, crate::fl!("toast-folder-size-no-target"));
             return;
         }
-        // `collect_targets` が `Some` なら範囲内なので、この `else` には届かない。添字へ戻さず
-        // `get()` のままにしているのは、範囲外を `None` で畳む規則をこのファイルで 1 つにするため。
+        // If `collect_targets` is `Some` the index is in range, so this `else` is never reached. It
+        // is left as `get()` instead of going back to indexing so that the rule of folding an
+        // out-of-range index into `None` is a single one in this file.
         let Some(view_id) = state
             .ui
             .pane_manager
@@ -143,8 +160,9 @@ impl FolderSizeController {
             return;
         };
 
-        // 走らせられるのは 1 本だけ。押し直しは前の計算の取り消しでもある（結果の出し先が
-        // ステータスバー 1 か所しか無いので、2 本走ると数字が交互に書き換わる）。
+        // Only 1 can run. Pressing again is also a cancellation of the previous calculation (the
+        // result goes to a single place, the status bar, so if 2 ran the numbers would be
+        // overwritten alternately).
         Self::cancel_in_flight(state);
 
         let mask = Self::scope_mask(state);
@@ -168,22 +186,24 @@ impl FolderSizeController {
         super::StatusUiController::update_status_info(state);
     }
 
-    /// 保持フィルター（#1347）の照合語を、フォルダーサイズ計算の配下展開にも効かせるかを
-    /// 決める（#2229）。
+    /// Decides whether the matching term of the held filter (#1347) is also applied to the
+    /// expansion of the items under the target in the folder size calculation (#2229).
     ///
-    /// [`OmnibarController::held_scope_mask`] へそのまま委譲する。`collect_targets` が対象を
-    /// 取るのは常に一覧（[`Pane::get_selected_file_items`]）で、ツリー側の選択は見ない
-    /// （ツリー用の別入口が無い）ため、ツリーにフォーカスがあるかどうかで場合分けする必要は無い。
+    /// It delegates as it is to [`OmnibarController::held_scope_mask`]. `collect_targets` always
+    /// takes its targets from the list ([`Pane::get_selected_file_items`]) and does not look at the
+    /// tree's selection (there is no separate entry point for the tree), so there is no need to
+    /// branch on whether the tree has the focus.
     ///
     /// [`Pane::get_selected_file_items`]: crate::presentation::components::pane::Pane::get_selected_file_items
     fn scope_mask(state: &WindowState) -> Option<String> {
         super::OmnibarController::held_scope_mask(state)
     }
 
-    /// 走査ジョブからの通知（途中経過・完了・中断）を受ける。
+    /// Receives the notifications from the scan job (progress, completion, interruption).
     ///
-    /// in-flight の `JobId` と一致しないものは、キャンセル済みの古い要求が投函した残り。
-    /// 捨てないと、新しい計算の表示を古い数字が上書きする。
+    /// Anything that does not match the in-flight `JobId` is what a canceled old request had left
+    /// posted. If it were not dropped, the old numbers would overwrite the display of the new
+    /// calculation.
     pub fn handle_update(state: &mut WindowState, payload: FolderSizeUpdate) {
         let Some(current) = state.ui.folder_size.as_mut() else {
             return;
@@ -202,8 +222,9 @@ impl FolderSizeController {
                 Self::apply_to_size_column(state);
                 Self::record_to_cache(state);
             }
-            // 中断は表示ごと畳む。途中までの合計を残すと、実際より小さい数字が最終値の顔で
-            // 残り続ける。
+            // An interruption removes the display along with it. Leaving the total so far would
+            // leave a number smaller than the actual one sitting there as if it were the final
+            // value.
             FolderSizePhase::Cancelled => {
                 state.ui.folder_size = None;
             }
@@ -211,9 +232,10 @@ impl FolderSizeController {
         super::StatusUiController::update_status_info(state);
     }
 
-    /// 進行中の計算を捨てる（移動・再計算時）。
+    /// Discards the calculation in progress (on navigating or recalculating).
     ///
-    /// 表示も一緒に消す。移動先で前の場所の合計が残っていると、今いる場所の数字に見える。
+    /// The display is removed with it. If the previous location's total remained at the
+    /// destination, it would look like the number of the location one is now in.
     pub fn cancel_in_flight(state: &mut WindowState) {
         let Some(previous) = state.ui.folder_size.take() else {
             return;
@@ -225,14 +247,16 @@ impl FolderSizeController {
         }
     }
 
-    /// 対象ペインの現在 FS と、集計対象の項目を取り出す。
+    /// Takes out the target pane's current file system and the items to be totaled.
     ///
-    /// フォルダーだけでなく選択中のファイルも対象にする（「選択したものは合わせて何バイトか」に
-    /// 答えるため）。`..` は落とす——その `FileItem` の path は親フォルダー自身なので、
-    /// フォーカスフォールバックで拾うと親フォルダー全体を測ってしまう（#1113 / #939 と同じ入口ガード）。
+    /// Not only folders but also the selected files are targets (to answer "how many bytes are the
+    /// selected items altogether"). `..` is dropped — the path of its `FileItem` is the parent
+    /// folder itself, so picking it up through the focus fallback would measure the whole parent
+    /// folder (the same entry guard as #1113 / #939).
     ///
-    /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
-    /// #2181 / #2184）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
+    /// An out-of-range `pane_index` gives `None` (the same rule as
+    /// `NavigationController::get_focused_item`, #2181 / #2184). Indexing would panic, but the
+    /// caller can simply fold it into "no target".
     fn collect_targets(
         state: &WindowState,
         pane_index: usize,
@@ -245,7 +269,7 @@ impl FolderSizeController {
             .filter(|item| item.file_type != FileType::ParentDir)
             .map(|item| {
                 let is_dir = item.file_type.is_dir();
-                // 永続キャッシュ（#1415）のキーはフォルダーだけ（ファイルはキャッシュしない）。
+                // Only folders have a key in the persistent cache (#1415) (files are not cached).
                 let cache_key = is_dir
                     .then(|| {
                         crate::application::navigator::canonical_url_of(
@@ -269,20 +293,23 @@ impl FolderSizeController {
         Some((pane.get_current_fs(), targets))
     }
 
-    /// 対象ごとの結果をサイズ列へ載せ、並べ替えの比較キーにも載せる（#1426）。
+    /// Puts the result of each target in the size column, and also in the sort's comparison key
+    /// (#1426).
     ///
-    /// 行の特定は**表示 index ではなく名前**で行い、書き込みキーは安定 ID にする。走査中に
-    /// 並べ替えや差分更新が入って行が動いていても、正しい行へ載せるため（#548 が避けた誤適用）。
-    /// 読めなかった対象には何も書かない——0 バイトと書くと「空のフォルダー」に見える。
+    /// The row is identified **by name, not by display index**, and the write key is the stable ID.
+    /// This is so that even if a sort or a differential update came in during the scan and moved
+    /// the rows, the value lands on the correct row (the misapplication #548 avoided). Nothing is
+    /// written for a target that could not be read — writing 0 bytes would look like an "empty
+    /// folder".
     ///
-    /// 出し先は**表示（サイズ列のセルテキスト）と比較キー（数値）の 2 つ**で、同じ 1 回の走査から
-    /// 両方へ配る。文字列だけでは並べ替えられず、数値だけではフォルダー行の ` <dir>` が残るため、
-    /// どちらか片方に寄せることはできない。
+    /// There are **2 destinations, the display (the size column's cell text) and the comparison
+    /// key (a number)**, and the same single scan feeds both. A string alone cannot be sorted, and
+    /// a number alone would leave the folder row's ` <dir>`, so it cannot be reduced to either one.
     ///
-    /// **マスク付きで測った結果はサイズ列へ書かない（#2229）。** 保持フィルターを解除した後も、
-    /// マスクで絞った値がそのフォルダーの「サイズ」として一覧に残ってしまう——絞った値は
-    /// マスクという前提込みの数字であって、フォルダーそのものの合計ではない。結果はステータス
-    /// バー（マスク付きの文言）だけで見せる。
+    /// **A result measured with a mask is not written to the size column (#2229).** Even after the
+    /// held filter is released, the value narrowed by the mask would remain in the list as that
+    /// folder's "size" — the narrowed value is a number that presupposes the mask, not the total of
+    /// the folder itself. The result is shown only in the status bar (with the mask wording).
     fn apply_to_size_column(state: &mut WindowState) {
         let Some(current) = state.ui.folder_size.as_ref() else {
             return;
@@ -294,7 +321,8 @@ impl FolderSizeController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
-        // 投入時と別のタブを見ているなら載せない（そのタブの行ではない）。
+        // If a different tab from the one at submission is being viewed, do not put it (they are
+        // not that tab's rows).
         if pane.active_tab().view_id != current.view_id {
             return;
         }
@@ -330,33 +358,39 @@ impl FolderSizeController {
         }
         let reordered = list_view.apply_measured_sizes(&updates);
 
-        // ここから先はビューの借用を手放してから触る。
+        // From here on, touch things only after releasing the borrow of the view.
         //
-        // 世代は**並べ替えが起きたかに関わらず**進める。5 万件超で背景ソート（#540 経路B）が
-        // 飛行中だと、そのジョブは計算前のキーのスナップショットで並べており、世代を据え置くと
-        // 完了通知が世代一致と見なされて計算を反映しない order がモデルへ被さる。進めておけば
-        // `handle_sort_done` が世代不一致を見て、利用者の要求したロールで同期に掛け直す
-        // （自然順切替 `apply_natural_sort` と同じ扱い）。
+        // The generation is advanced **regardless of whether a reorder happened**. If a background
+        // sort (#540 route B) is in flight for more than 50,000 items, that job sorted with a
+        // snapshot of the keys from before the calculation, and if the generation were left as is,
+        // the completion notification would be regarded as a generation match and an order that
+        // does not reflect the calculation would be laid over the model. If it is advanced,
+        // `handle_sort_done` sees the generation mismatch and redoes the sort synchronously with
+        // the role the user requested (the same treatment as the natural-sort switch
+        // `apply_natural_sort`).
         state.ui.pane_manager.panes[pane_index]
             .active_tab_mut()
             .bump_sort_generation();
         if reordered {
-            // 表示順が変わったので解決層の並びも取り直す（`apply_sort_sync` と同じ後始末）。
+            // The display order changed, so re-take the resolution layer's order as well (the same
+            // cleanup as `apply_sort_sync`).
             super::RolesController::seed_roles_updater_for_pane(state, pane_index);
         }
     }
 
-    /// 完了時、フォルダー対象の結果を永続キャッシュ（#1415）へ記録する。
+    /// On completion, records the result of the folder targets in the persistent cache (#1415).
     ///
-    /// [`apply_to_size_column`](Self::apply_to_size_column) とは**独立**に行う——表示は
-    /// 投入元のタブを見ているときしか書けないが、計算結果そのものは次にそのフォルダーを
-    /// 開いたときのために残す価値がある（タブを切り替えていても記録する）。
+    /// It is done **independently** of [`apply_to_size_column`](Self::apply_to_size_column) — the
+    /// display can be written only while the tab it was submitted from is being viewed, but the
+    /// calculation result itself is worth keeping for the next time that folder is opened (it is
+    /// recorded even if the tab was switched).
     ///
-    /// `mask` 付きの計算は記録しない（保持フィルターの照合語という前提込みの値なので、
-    /// 素の合計として保存すると次回の照合がマスク無しの表示と食い違う）。ファイル対象・
-    /// `cache_key` が無い対象（`collect_targets` がファイルには `None` を積む）・読めなかった
-    /// 対象は素通りする。partial な結果（読めない枝・飛ばしたリンクあり）は
-    /// [`FolderSizeCache::record`] 自身が拒否する。
+    /// A calculation with a `mask` is not recorded (it is a value that presupposes the held
+    /// filter's matching term, so saving it as a plain total would make the next check disagree
+    /// with the display without the mask). File targets, targets without a `cache_key`
+    /// (`collect_targets` puts `None` for files) and targets that could not be read pass through.
+    /// A partial result (with unreadable branches or skipped links) is rejected by
+    /// [`FolderSizeCache::record`] itself.
     fn record_to_cache(state: &WindowState) {
         let Some(current) = state.ui.folder_size.as_ref() else {
             return;
@@ -383,23 +417,28 @@ impl FolderSizeController {
         }
     }
 
-    /// 一覧確定直後、永続キャッシュ（#1415）に載っている値をフォルダー行へ復元する。
+    /// Right after a listing is settled, restores the values held in the persistent cache (#1415)
+    /// into the folder rows.
     ///
-    /// `cache.is_empty()` なら即 `false`（走査そのものを省く）。フォルダー行（`..` を除く）
-    /// ごとに正規 URL を組み、`cache.lookup` が返した値を [`ListViewOperation::apply_cached_cell_text`]
-    /// でサイズ列へ**キャッシュ由来の印（stale）付きで**書く——その場で測った値ではないので、
-    /// 描画は薄い色になる（`ItemListView` の描画側）。
+    /// If `cache.is_empty()`, it returns `false` immediately (skipping the scan itself). For each
+    /// folder row (excluding `..`) it builds the canonical URL and writes the value that
+    /// `cache.lookup` returned to the size column through
+    /// [`ListViewOperation::apply_cached_cell_text`] **with a mark (stale) showing it came from the
+    /// cache** — it is not a value measured on the spot, so it is drawn in a lighter color (the
+    /// drawing side of `ItemListView`).
     ///
-    /// 比較キー（並べ替え）へは実測と同じ [`ListViewOperation::apply_measured_sizes`] で載せる
-    /// ——キャッシュ由来でも並べ替えには使える値だから（呼び出し側は set_model 直後で、解決層の
-    /// seed はこの後に走るので、並びが変わっても後始末は要らない）。
+    /// It is put into the comparison key (for sorting) through the same
+    /// [`ListViewOperation::apply_measured_sizes`] as a measurement — because a value from the
+    /// cache can still be used for sorting (the caller is right after set_model, and the resolution
+    /// layer's seed runs after this, so no cleanup is needed even if the order changes).
     ///
-    /// mtime 照合に食い違うフォルダーは `cache.lookup` がエントリごと削除して `None` を返すので、
-    /// ここでは黙って飛ばす（測り直しは呼び出し側の明示操作でしか起きない）。
+    /// A folder whose mtime check disagrees has its whole entry deleted by `cache.lookup`, which
+    /// returns `None`, so it is silently skipped here (a re-measurement happens only by the
+    /// caller's explicit operation).
     ///
-    /// 当たった行を返す。一覧の mtime は NTFS では中身の変化に
-    /// 追随しないので、呼び出し側はこれを [`begin_stale_check`](Self::begin_stale_check) へ渡して
-    /// 背景で直接 stat し直す（#2327）。
+    /// Returns the rows that hit. The listing's mtime on NTFS does not follow changes in the
+    /// content, so the caller passes this to [`begin_stale_check`](Self::begin_stale_check) to
+    /// stat directly again in the background (#2327).
     pub(crate) fn apply_cached_sizes(
         lv: &dyn ListViewOperation,
         current: &VirtualPath,
@@ -408,9 +447,9 @@ impl FolderSizeController {
         if cache.is_empty() {
             return Vec::new();
         }
-        // 走査中はビューへ書かない（`for_each_item` はビューの状態を借りたままコールバックを
-        // 回すので、中で書くと状態への可変参照が 2 本生きる）。集めてから書く
-        // （`apply_to_size_column` と同じ形）。
+        // Do not write to the view during the scan (`for_each_item` runs the callback while still
+        // borrowing the view's state, so writing inside would keep 2 mutable references to the
+        // state alive). Collect first, then write (the same shape as `apply_to_size_column`).
         let mut updates: Vec<(usize, u64)> = Vec::new();
         let mut hits: Vec<CachedSizeHit> = Vec::new();
         lv.for_each_item(&mut |_index, stable_id, item| {
@@ -449,23 +488,28 @@ impl FolderSizeController {
         hits
     }
 
-    /// キャッシュに当たった行（[`apply_cached_sizes`](Self::apply_cached_sizes) の戻り値）を、
-    /// **背景スレッドで直接 stat して**陳腐化を確かめ始める（#2327）。
+    /// Starts checking for staleness, by **stat-ing directly on a background thread**, the rows
+    /// that hit the cache (the return value of [`apply_cached_sizes`](Self::apply_cached_sizes))
+    /// (#2327).
     ///
-    /// ローカル NTFS では、子フォルダーの直下が変わっても親の一覧に載る子の更新日時は
-    /// 誰かがそのフォルダーを直接開くまで古いままで（実測）、`cache.lookup` の照合では
-    /// 見抜けない。記録時の値（`FolderSizeJob` が直接 stat した値）と今の直接 stat を比べる。
+    /// On a local NTFS, even if something directly under a child folder changes, the child's
+    /// modification time shown in the parent's listing stays old until someone opens that folder
+    /// directly (measurement), and the `cache.lookup` check cannot detect it. It compares the value
+    /// at the time of recording (the value `FolderSizeJob` stat-ed directly) with the current
+    /// direct stat.
     ///
-    /// - 対象は `Physical` の位置（ローカル・UNC・マップドライブ。検索結果の行も含む）で、
-    ///   記録に mtime があるものだけ。クラウドは一覧の値が API 由来で `lookup` の照合で足り、
-    ///   書庫は変わらない。
-    /// - **UI スレッドで stat しない**（SMB で数十秒ブロックしうる、#1198）。結果は
-    ///   `AppMessage::FolderSizeCacheChecked` で [`handle_stale_checked`](Self::handle_stale_checked)
-    ///   へ戻る。
-    /// - 同じタブの前の確認は止める（[`Tab::folder_size_check_cancel`]）。新しい列挙が確定した
-    ///   時点で前の一覧の確認は用済みで、遅い NAS で待つだけのスレッドを積み上げないため。
-    /// - 直下の変化しか分からない（孫以下の変化はフォルダー自身の mtime を動かさない）。そこは
-    ///   従来どおり `≈` の表示（計算時点の値）で示す。
+    /// - The targets are `Physical` locations (local, UNC, mapped drives; rows of search results
+    ///   too) whose record has an mtime. For the cloud the listing's value comes from the API and
+    ///   the `lookup` check suffices, and archives do not change.
+    /// - **Do not stat on the UI thread** (it can block on SMB for tens of seconds, #1198). The
+    ///   result returns by `AppMessage::FolderSizeCacheChecked` to
+    ///   [`handle_stale_checked`](Self::handle_stale_checked).
+    /// - The previous check of the same tab is stopped ([`Tab::folder_size_check_cancel`]). Once a
+    ///   new enumeration is settled, the check of the previous listing has served its purpose, and
+    ///   this keeps from piling up threads that merely wait on a slow NAS.
+    /// - Only a change directly below is detected (a change in grandchildren and below does not
+    ///   move the folder's own mtime). Those are shown, as before, by the `≈` display (the value at
+    ///   the time of calculation).
     ///
     /// [`Tab::folder_size_check_cancel`]: super::tab::Tab::folder_size_check_cancel
     pub(crate) fn begin_stale_check(
@@ -511,30 +555,36 @@ impl FolderSizeController {
                 use crate::presentation::windows::main_window::app_message::{
                     AppMessage, post_app_message,
                 };
-                // 取り消されていても、見つけた分は投函する。キャッシュの無効化は表示と無関係な
-                // 事実で、ビューへの反映は受信側が今の各一覧の位置で引き直す。
+                // Even if canceled, post what was found. Invalidating the cache is a fact unrelated
+                // to the display, and as for reflecting it in the views, the receiving side
+                // re-looks up by the locations of each current listing.
                 post_app_message(
                     windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
                     AppMessage::FolderSizeCacheChecked(FolderSizeCheckResult { stale }),
                 );
             });
-        // `thread::spawn` は生成失敗で panic する（UI スレッドからの経路）。確認は次の列挙に委ねる。
+        // `thread::spawn` panics when creation fails (a route from the UI thread). The check is
+        // left to the next enumeration.
         if let Err(e) = spawned {
             log::warn!("Failed to spawn folder size cache check: {e}");
         }
     }
 
-    /// 背景確認（#2327）の結果を受ける。
+    /// Receives the result of the background check (#2327).
     ///
-    /// 1. **キャッシュは表示と無関係に**無効化する（stat の結果は事実なので）。ただし
-    ///    [`FolderSizeCache::invalidate_if_unchanged`] で、確認に使った記録が今も現役のときだけ
-    ///    ——確認中に測り直された新しい記録は消さない。
-    /// 2. 表示を外すのは、1 で消せた行と、記録が既に無い行（別のペインの確認・監視が先に消した）。
-    ///    記録が測り直しで置き換わっていた行だけは触らない（`≈` がどちらの記録由来か分からない）。
-    /// 3. 外す先は**投入元のタブに限らない**。同じ記録を別のペイン・タブ・窓も `≈` で出している
-    ///    ことがあり、親の監視にはこの変化が届かないので、ここで外さないと再列挙まで残る。
-    ///    この窓の全タブへは [`discard_cached_rows`](Self::discard_cached_rows) で、他の窓へは
-    ///    `AppMessage::FolderSizeCacheDiscarded` でキーを配る（キャッシュはプロセス内で共有）。
+    /// 1. **The cache is invalidated regardless of the display** (the stat result is a fact). But
+    ///    only through [`FolderSizeCache::invalidate_if_unchanged`], when the record used for the
+    ///    check is still the live one — a new record re-measured during the check is not removed.
+    /// 2. The display is removed for the rows it could remove in 1 and the rows whose record is
+    ///    already gone (another pane's check or the watcher removed it first). Only a row whose
+    ///    record was replaced by a re-measurement is left untouched (it cannot be told which
+    ///    record the `≈` came from).
+    /// 3. Where it is removed from is **not limited to the tab it was submitted from**. Another
+    ///    pane, tab or window may also show the same record with `≈`, and the parent's watcher does
+    ///    not receive this change, so unless it is removed here it stays until re-enumeration. For
+    ///    all tabs of this window it distributes the keys through
+    ///    [`discard_cached_rows`](Self::discard_cached_rows), and to other windows through
+    ///    `AppMessage::FolderSizeCacheDiscarded` (the cache is shared within the process).
     pub fn handle_stale_checked(state: &mut WindowState, result: FolderSizeCheckResult) {
         let Some(cache) = state.services.folder_size_cache.clone() else {
             return;
@@ -564,16 +614,19 @@ impl FolderSizeController {
         }
     }
 
-    /// この窓の全ペイン・全タブ（隠れたタブも）で、位置のキー（`location_match_key`）が `keys` に
-    /// 含まれるフォルダー行の `≈` 表示と比較キーを外す（#2327）。
+    /// In all panes and all tabs of this window (hidden tabs too), removes the `≈` display and the
+    /// comparison key of the folder rows whose location key (`location_match_key`) is contained in
+    /// `keys` (#2327).
     ///
-    /// - 行は名前でなく、各タブの今の場所から `child_location_of` で組んだ位置のキーで引く
-    ///   （`apply_cached_sizes` と同じ組み方。`pinned://` / `tag://` / `search://` の一覧には
-    ///   別の場所の同名フォルダーが並ぶ）。
-    /// - 外すのは stale な上書きだけ（`discard_cached_sizes`）なので、その場で測った値は消えない。
-    /// - 外したタブは世代を進め（飛行中の背景ソートは外す前のキーで並べている）、並びが変わった
-    ///   アクティブタブのペインは解決層を seed し直す（[`apply_to_size_column`](Self::apply_to_size_column)
-    ///   と同じ後始末、#1426）。
+    /// - A row is looked up not by name but by the location key built with `child_location_of` from
+    ///   each tab's current location (built the same way as `apply_cached_sizes`; the listings of
+    ///   `pinned://` / `tag://` / `search://` line up same-named folders from different locations).
+    /// - Only the stale override is removed (`discard_cached_sizes`), so a value measured on the
+    ///   spot is not erased.
+    /// - The tabs it removed from get their generation advanced (an in-flight background sort
+    ///   sorted with the keys from before the removal), and the pane of an active tab whose order
+    ///   changed has its resolution layer seeded again (the same cleanup as
+    ///   [`apply_to_size_column`](Self::apply_to_size_column), #1426).
     pub fn discard_cached_rows(state: &mut WindowState, keys: &[String]) {
         let mut reseed: Vec<usize> = Vec::new();
         for (pane_index, pane) in state.ui.pane_manager.panes.iter_mut().enumerate() {
@@ -677,8 +730,9 @@ mod tests {
         }
     }
 
-    /// 一覧に `items` を載せ、`entries` を測り終えた状態の in-flight を据える。返すのは
-    /// 結果の出し先（サイズ列のセルテキストと比較キー）の観測ハンドル。
+    /// Puts `items` in the listing and sets up an in-flight whose `entries` are already measured.
+    /// What it returns is the observation handles of where the result goes (the size column's cell
+    /// text and the comparison key).
     fn state_with_measurement(
         items: Vec<FileItem>,
         entries: Vec<FolderSizeEntry>,
@@ -699,8 +753,8 @@ mod tests {
         (state, cells)
     }
 
-    /// [`state_with_measurement`] と同じだが、マスク付き（保持フィルターの照合語で絞った）
-    /// 計算として据える。
+    /// The same as [`state_with_measurement`], but set up as a calculation with a mask (narrowed by
+    /// the held filter's matching term).
     fn state_with_masked_measurement(
         items: Vec<FileItem>,
         entries: Vec<FolderSizeEntry>,
@@ -723,8 +777,9 @@ mod tests {
         }
     }
 
-    /// 完了で、測った対象の行のサイズ列へ値が載る。**測っていない行には何も書かない**
-    /// （書くと、一覧が持つファイルサイズを計算結果で塗り替えることになる）。
+    /// On completion, the value is put in the size column of the measured target's row. **Nothing
+    /// is written to a row that was not measured** (writing would overwrite the file size the
+    /// listing holds with the calculation result).
     #[test]
     fn finishing_writes_the_measured_size_into_the_size_column() {
         let (mut state, handles) = state_with_measurement(
@@ -738,16 +793,17 @@ mod tests {
         assert_eq!(
             cells.get(&(0, columns::SIZE)).map(String::as_str),
             Some("12,345"),
-            "測ったフォルダーの行にカンマ区切りで載るべき: {cells:?}"
+            "it should be put in the measured folder's row with comma separators: {cells:?}"
         );
         assert!(
             !cells.contains_key(&(1, columns::SIZE)),
-            "測っていない行には書かない: {cells:?}"
+            "nothing is written to a row that was not measured: {cells:?}"
         );
     }
 
-    /// マスク付き（保持フィルターの照合語で絞った）結果はサイズ列へ書かない（#2229）。
-    /// 保持を解除した後もマスクで絞った値がフォルダーの「サイズ」として残ってしまうため。
+    /// A result with a mask (narrowed by the held filter's matching term) is not written to the
+    /// size column (#2229). Because even after the hold is released, the value narrowed by the mask
+    /// would remain as the folder's "size".
     #[test]
     fn masked_result_is_not_written_to_the_size_column() {
         let (mut state, handles) = state_with_masked_measurement(
@@ -760,19 +816,19 @@ mod tests {
 
         assert!(
             handles.cells.lock().unwrap().is_empty(),
-            "マスク付きの結果はサイズ列へ書いてはならない"
+            "a result with a mask must not be written to the size column"
         );
         assert!(
             handles.measured.lock().unwrap().is_empty(),
-            "マスク付きの結果は並べ替えの比較キーにも載せてはならない"
+            "a result with a mask must not be put in the sort's comparison key either"
         );
         assert!(
             !state.ui.folder_size.as_ref().unwrap().running,
-            "列へ書けなくても計算自体は終わっている"
+            "the calculation itself is finished even if it cannot be written to the column"
         );
     }
 
-    // ─── 永続キャッシュへの記録（#1415） ────────────────────────────────────
+    // ─── Recording into the persistent cache (#1415) ────────────────────────
 
     fn cache_state(
         items: Vec<FileItem>,
@@ -787,8 +843,8 @@ mod tests {
         (state, cache)
     }
 
-    /// 完了で、Ok・非 partial なフォルダー対象がキャッシュへ記録される。ファイル対象は
-    /// `cache_key` が無いので記録されない。
+    /// On completion, a folder target that is Ok and not partial is recorded in the cache. A file
+    /// target is not recorded because it has no `cache_key`.
     #[test]
     fn finishing_records_into_the_cache() {
         let dir_target = target("sub", true);
@@ -821,17 +877,18 @@ mod tests {
         assert_eq!(
             cache.lookup(key, None).map(|e| e.bytes),
             Some(12_345),
-            "フォルダー対象は記録されるはず"
+            "the folder target should be recorded"
         );
         assert_eq!(
             cache.snapshot().len(),
             1,
-            "ファイル対象（cache_key 無し）は記録されないはず: {:?}",
+            "the file target (no cache_key) should not be recorded: {:?}",
             cache.snapshot()
         );
     }
 
-    /// マスク付きの結果はキャッシュへも記録しない（表示と同じ理由）。
+    /// A result with a mask is not recorded in the cache either (for the same reason as the
+    /// display).
     #[test]
     fn masked_result_is_not_cached() {
         let (mut state, cache) = cache_state(vec![dir_item("sub")], vec![entry("sub", 999)]);
@@ -839,13 +896,11 @@ mod tests {
 
         FolderSizeController::handle_update(&mut state, finished(999));
 
-        assert!(
-            cache.is_empty(),
-            "マスク付きの結果はキャッシュしてはならない"
-        );
+        assert!(cache.is_empty(), "a result with a mask must not be cached");
     }
 
-    /// partial な結果（読めない枝がある等）は記録しない（`FolderSizeCache::record` 自身が拒否する）。
+    /// A partial result (with unreadable branches, etc.) is not recorded (`FolderSizeCache::record`
+    /// itself rejects it).
     #[test]
     fn partial_result_is_not_cached() {
         let dir_target = target("sub", true);
@@ -864,10 +919,10 @@ mod tests {
 
         FolderSizeController::handle_update(&mut state, finished(999));
 
-        assert!(cache.is_empty(), "partial な結果はキャッシュしてはならない");
+        assert!(cache.is_empty(), "a partial result must not be cached");
     }
 
-    /// タブが違っても記録はする（表示（サイズ列）とは独立）。
+    /// It is recorded even if the tab differs (independent of the display (the size column)).
     #[test]
     fn a_result_for_another_tab_is_still_cached() {
         let dir_target = target("sub", true);
@@ -890,26 +945,26 @@ mod tests {
         assert_eq!(
             cache.lookup(key, None).map(|e| e.bytes),
             Some(999),
-            "別タブでも計算結果自体は記録されるべき"
+            "the calculation result itself should be recorded even for another tab"
         );
     }
 
-    // ─── 一覧確定時のキャッシュ適用（#1415） ────────────────────────────────
+    // ─── Applying the cache when a listing is settled (#1415) ───────────────
 
-    /// `create_test_state` の表示フォルダー（`C:\`）で `item` を開いたときの正規 URL。
-    /// 本番の `apply_cached_sizes` と同じ `canonical_url_of` で組む。
+    /// The canonical URL when `item` is opened in `create_test_state`'s displayed folder (`C:\`).
+    /// It is built with the same `canonical_url_of` as the production `apply_cached_sizes`.
     fn listing_key(item: &FileItem) -> String {
         let current =
             crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"C:\"));
         crate::application::navigator::canonical_url_of(&current, &item.name, &item.path)
-            .expect("ローカルのフォルダー行は正規 URL を持つ")
+            .expect("a local folder row has a canonical URL")
     }
 
     fn secs(n: u64) -> std::time::SystemTime {
         std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(n)
     }
 
-    /// キャッシュを据えてから一覧を確定させる（`apply_items_to_pane` 経由）。
+    /// Sets up the cache and then settles the listing (via `apply_items_to_pane`).
     fn list_with_cache(
         items: Vec<FileItem>,
         cache: Arc<FolderSizeCache>,
@@ -928,8 +983,9 @@ mod tests {
         }
     }
 
-    /// 一覧確定で、キャッシュに載っているフォルダー行のサイズ列へ `≈` 付きで**キャッシュ由来として**
-    /// 書かれ、比較キーにも載る。実測側（`cells`）には書かれない——書くと薄い表示にならない。
+    /// When a listing is settled, the size column of a folder row held in the cache is written with
+    /// `≈` **as coming from the cache**, and it is also put in the comparison key. It is not
+    /// written to the measurement side (`cells`) — if it were, it would not be drawn lighter.
     #[test]
     fn completed_listing_applies_cached_sizes_as_stale() {
         let sub = dir_item("sub");
@@ -942,20 +998,21 @@ mod tests {
         assert_eq!(
             cached.get(&(0, columns::SIZE)).map(String::as_str),
             Some("≈12,345"),
-            "キャッシュの値がフォルダー行へ載るべき: {cached:?}"
+            "the cached value should be put in the folder row: {cached:?}"
         );
         assert!(
             !cached.contains_key(&(1, columns::SIZE)),
-            "ファイル行には書かない: {cached:?}"
+            "nothing is written to a file row: {cached:?}"
         );
         assert_eq!(*handles.measured.lock().unwrap(), vec![(0, 12_345)]);
         assert!(
             handles.cells.lock().unwrap().is_empty(),
-            "キャッシュ由来の値を実測として書いてはならない"
+            "a value from the cache must not be written as a measurement"
         );
     }
 
-    /// 行の mtime が記録時と食い違えば適用しない（エントリも捨てられる）。
+    /// If the row's mtime disagrees with the one at recording time, it is not applied (the entry is
+    /// also discarded).
     #[test]
     fn cached_size_with_changed_mtime_is_not_applied() {
         let sub = FileItem::new(
@@ -978,10 +1035,14 @@ mod tests {
 
         assert!(handles.cached_cells.lock().unwrap().is_empty());
         assert!(handles.measured.lock().unwrap().is_empty());
-        assert!(cache.is_empty(), "食い違ったエントリは捨てられるべき");
+        assert!(
+            cache.is_empty(),
+            "the disagreeing entry should be discarded"
+        );
     }
 
-    /// 隠れたタブへ着地した列挙の確定（`handle_list_dir_complete` の非アクティブ経路）でも適用する。
+    /// It is also applied when an enumeration that landed on a hidden tab is settled (the inactive
+    /// route of `handle_list_dir_complete`).
     #[test]
     fn hidden_tab_completion_applies_cached_sizes() {
         use crate::application::job_manager::ListDirCompletion;
@@ -994,15 +1055,15 @@ mod tests {
         let cache = Arc::new(FolderSizeCache::new());
         state.services.folder_size_cache = Some(cache.clone());
 
-        // 既存の隠れたタブのテスト
-        // （`handle_list_dir_complete_registers_a_settled_listing_that_lands_on_a_hidden_tab`）
-        // と同じ組み方。隠れたタブにだけ観測用のモックを差し込む。
+        // Built the same way as the existing hidden-tab test
+        // (`handle_list_dir_complete_registers_a_settled_listing_that_lands_on_a_hidden_tab`).
+        // The observation mock is plugged in only for the hidden tab.
         let hidden_path = VirtualPath::from_physical(PathBuf::from(r"C:\hidden"));
         let hidden = state.ui.pane_manager.panes[0].add_tab(hidden_path.clone());
         assert_ne!(
             state.ui.pane_manager.panes[0].active_tab_index(),
             hidden,
-            "前提: 足したタブは隠れている"
+            "precondition: the added tab is hidden"
         );
         let mock = crate::tests::mocks::ui_mock::MockListView::new();
         let cached_cells = mock.cached_cells.clone();
@@ -1023,9 +1084,10 @@ mod tests {
         );
         let key =
             crate::application::navigator::canonical_url_of(&hidden_path, &sub.name, &sub.path)
-                .expect("正規 URL を持つ");
+                .expect("has a canonical URL");
         cache.record(&key, totals(777), Some(secs(500)), secs(1_000));
-        // 背景確認（#2327）の起動も見る。投函先が無いと起こさないので存在しない窓を据える。
+        // Also look at the launch of the background check (#2327). It is not started without
+        // somewhere to post to, so set up a window that does not exist.
         state.ui.main_window = Some(windows::Win32::Foundation::HWND(std::ptr::dangling_mut()));
 
         DirectoryListingController::handle_list_dir_complete(
@@ -1053,19 +1115,19 @@ mod tests {
                 .get(&(0, columns::SIZE))
                 .map(String::as_str),
             Some("≈777"),
-            "隠れたタブの確定でもキャッシュが適用されるべき"
+            "the cache should be applied when a hidden tab is settled too"
         );
         assert!(
             state.ui.pane_manager.panes[0].tabs[hidden]
                 .folder_size_check_cancel
                 .is_some(),
-            "隠れたタブの確定でも背景確認を起こすべき（#2327）"
+            "the background check should be started when a hidden tab is settled too (#2327)"
         );
     }
 
-    // ─── 背景 stat による陳腐化確認（#2327） ────────────────────────────────
+    // ─── Staleness check by a background stat (#2327) ───────────────────────
 
-    /// `create_test_state` の表示フォルダー（`C:\`）で mtime 付きのフォルダー行。
+    /// A folder row with an mtime, in `create_test_state`'s displayed folder (`C:\`).
     fn dir_item_modified(name: &str, modified: u64) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -1077,7 +1139,8 @@ mod tests {
         )
     }
 
-    /// `sub`（記録 mtime 500）をキャッシュに載せて一覧を確定し、復元で当たった行を返す。
+    /// Puts `sub` (recorded mtime 500) in the cache, settles the listing, and returns the rows that
+    /// hit in the restoration.
     fn listed_with_cached_sub() -> (
         WindowState,
         MeasurementHandles,
@@ -1110,19 +1173,21 @@ mod tests {
         FolderSizeCheckResult { stale }
     }
 
-    /// 復元で当たった行は、ローカルなら実パスと引いた記録を持って返る（背景確認の入力）。
+    /// The rows that hit in the restoration come back, if local, with the real path and the record
+    /// that was looked up (the input of the background check).
     #[test]
     fn cached_hits_carry_the_physical_path_and_the_entry() {
         let (_state, _handles, _cache, hits) = listed_with_cached_sub();
 
-        assert_eq!(hits.len(), 1, "フォルダー行 1 件だけが当たるはず");
+        assert_eq!(hits.len(), 1, "only the 1 folder row should hit");
         assert_eq!(hits[0].url, listing_key(&dir_item("sub")));
         assert_eq!(hits[0].physical.as_deref(), Some(Path::new(r"C:\sub")));
         assert_eq!(hits[0].entry.modified, Some(500));
     }
 
-    /// 直接 stat の値が記録と秒単位で食い違う行だけが陳腐化。同じ秒・stat 失敗・記録に mtime が
-    /// 無い・実パスが無い行は陳腐化と断定しない。
+    /// Only a row whose directly stat-ed value disagrees with the record in seconds is stale. A row
+    /// with the same second, a failed stat, no mtime in the record, or no real path is not
+    /// concluded to be stale.
     #[test]
     fn stale_hits_detects_only_changed_mtimes() {
         let (_state, _handles, _cache, hits) = listed_with_cached_sub();
@@ -1153,18 +1218,19 @@ mod tests {
         assert_eq!(names, vec!["changed"]);
     }
 
-    /// 取り消されたら以降の行は stat しない。
+    /// Once canceled, the following rows are not stat-ed.
     #[test]
     fn stale_hits_stops_when_cancelled() {
         let (_state, _handles, _cache, hits) = listed_with_cached_sub();
         let cancel = AtomicBool::new(true);
         let stale = stale_hits(hits, &cancel, |_| {
-            panic!("取り消し後に stat してはならない")
+            panic!("no stat may be performed after the cancel has been raised")
         });
         assert!(stale.is_empty());
     }
 
-    /// 陳腐化が分かった行は `≈` 表示と比較キーが外れ、キャッシュからも消える。
+    /// A row found to be stale loses its `≈` display and comparison key, and also disappears from
+    /// the cache.
     #[test]
     fn checked_result_clears_the_stale_row() {
         let (mut state, handles, cache, hits) = listed_with_cached_sub();
@@ -1179,26 +1245,27 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains_key(&(0, columns::SIZE)),
-            "`≈` 表示が外れるべき"
+            "the `≈` display should be removed"
         );
         assert!(
             handles.measured.lock().unwrap().is_empty(),
-            "比較キーも外れるべき"
+            "the comparison key should be removed too"
         );
-        assert!(cache.is_empty(), "キャッシュのエントリも消えるべき");
+        assert!(cache.is_empty(), "the cache entry should disappear too");
         assert_ne!(
             state.ui.pane_manager.panes[0].active_tab().sort_generation,
             before,
-            "飛行中の背景ソートを捨てさせるため世代を進めるべき"
+            "the generation should be advanced to make the in-flight background sort be discarded"
         );
     }
 
-    /// 同じ記録を `≈` で出している**別のタブ**の表示も外す（PR#2332 レビュー P2）。親の監視には
-    /// この変化が届かないので、確認を出したタブだけ外すと、他のタブには再列挙まで古い値が残る。
+    /// The display of **another tab** that shows the same record with `≈` is also removed (PR#2332
+    /// review P2). The parent's watcher does not receive this change, so if only the tab that
+    /// issued the check were cleared, the other tabs would keep the old value until re-enumeration.
     #[test]
     fn checked_result_clears_other_tabs_showing_the_same_entry() {
         let (mut state, first, _cache, hits) = listed_with_cached_sub();
-        // 同じ場所を開いた 2 枚目のタブを確定させる（1 枚目は隠れたタブになる）。
+        // Settle a second tab that opened the same location (the first becomes a hidden tab).
         let path = state.ui.pane_manager.panes[0].get_current_path().clone();
         let second_tab = state.ui.pane_manager.panes[0].add_tab(path);
         state.ui.pane_manager.panes[0].set_active_tab_index(second_tab);
@@ -1213,30 +1280,30 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains_key(&(0, columns::SIZE)),
-            "前提: 2 枚目も `≈` で復元している"
+            "precondition: the second is also restored with `≈`"
         );
         let result = checked(&state, hits);
 
         FolderSizeController::handle_stale_checked(&mut state, result);
 
-        for (label, handles) in [("隠れた 1 枚目", &first), ("アクティブな 2 枚目", &second)]
-        {
+        for (label, handles) in [("hidden first tab", &first), ("active second tab", &second)] {
             assert!(
                 !handles
                     .cached_cells
                     .lock()
                     .unwrap()
                     .contains_key(&(0, columns::SIZE)),
-                "{label}の `≈` も外れるべき"
+                "the `≈` of the {label} should be removed too"
             );
             assert!(
                 handles.measured.lock().unwrap().is_empty(),
-                "{label}の比較キーも外れるべき"
+                "the comparison key of the {label} should be removed too"
             );
         }
     }
 
-    /// 確認中に測り直されて新しい記録になっていたら、キャッシュもビューも触らない。
+    /// If it was re-measured during the check and became a new record, neither the cache nor the
+    /// view is touched.
     #[test]
     fn checked_result_keeps_a_rerecorded_entry() {
         let (mut state, handles, cache, hits) = listed_with_cached_sub();
@@ -1249,7 +1316,7 @@ mod tests {
         assert_eq!(
             cache.lookup(&url, None).map(|e| e.bytes),
             Some(99),
-            "測り直した記録を古い確認で消してはならない"
+            "a re-measured record must not be erased by an old check"
         );
         assert!(
             handles
@@ -1257,11 +1324,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains_key(&(0, columns::SIZE)),
-            "現役でない記録の確認結果で表示を外さない"
+            "the display is not removed by the check result of a record that is not the live one"
         );
     }
 
-    /// 外して並びが変わったら解決層を seed し直す（#1426 と同じ後始末）。
+    /// If removing changed the order, the resolution layer is seeded again (the same cleanup as
+    /// #1426).
     #[test]
     fn checked_result_reseeds_when_reordered() {
         use crate::application::roles_updater::RoleKind;
@@ -1277,18 +1345,19 @@ mod tests {
         assert_ne!(
             in_flight_job(&state, 0, RoleKind::Icon),
             before,
-            "表示順が変わったのに解決層が再投入されていない"
+            "the resolution layer was not resubmitted although the display order changed"
         );
     }
 
-    /// 記録が既に無い（別のペインの確認・監視が先に消した）行も `≈` を外す。残すと、陳腐と
-    /// 分かった値が次の再列挙まで居座る。
+    /// A row whose record is already gone (another pane's check or the watcher removed it first)
+    /// also loses its `≈`. If it were left, a value known to be stale would stay until the next
+    /// re-enumeration.
     #[test]
     fn checked_result_clears_a_row_whose_entry_is_already_gone() {
         let (mut state, handles, cache, hits) = listed_with_cached_sub();
         assert!(
             cache.invalidate_if_unchanged(&hits[0].url, &hits[0].entry),
-            "前提: 別の確認が先に消した"
+            "precondition: another check removed it first"
         );
         let result = checked(&state, hits);
 
@@ -1300,12 +1369,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains_key(&(0, columns::SIZE)),
-            "記録が既に無くても `≈` は外すべき"
+            "the `≈` should be removed even if the record is already gone"
         );
     }
 
-    /// 行は名前でなく位置のキーで引く。同じ名前でも別の場所の確認結果では外さない
-    /// （`pinned://` / `search://` には別の場所の同名フォルダーが並ぶ）。
+    /// A row is looked up by the location key, not by name. Even with the same name, it is not
+    /// removed by the check result of a different location (`pinned://` / `search://` line up
+    /// same-named folders from different locations).
     #[test]
     fn checked_result_matches_rows_by_location_not_name() {
         let (mut state, handles, cache, hits) = listed_with_cached_sub();
@@ -1324,20 +1394,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains_key(&(0, columns::SIZE)),
-            "同名でも別の場所の結果で `C:\\sub` の `≈` を外してはならない"
+            "the `≈` of `C:\\sub` must not be removed by the result of a different location with the same name"
         );
         assert!(
             cache.lookup(&hits[0].url, None).is_some(),
-            "`C:\\sub` の記録も残るべき"
+            "the record of `C:\\sub` should remain too"
         );
     }
 
-    /// 列挙の確定で背景確認が起き（取り消し印が立て替わる）、次の確定で前の確認が止まる。
-    /// 経路はアクティブタブの確定（`apply_items_to_pane`）。
+    /// Settling an enumeration starts a background check (the cancel mark is replaced), and the
+    /// next settling stops the previous check. The route is the settling of the active tab
+    /// (`apply_items_to_pane`).
     #[test]
     fn listing_completion_starts_the_check_and_cancels_the_previous_one() {
         let (mut state, _handles, cache, _hits) = listed_with_cached_sub();
-        // 投函先が無いと起こさないので、存在しない窓を据える（stat は失敗して投函しない）。
+        // It is not started without somewhere to post to, so set up a window that does not exist
+        // (the stat fails and nothing is posted).
         state.ui.main_window = Some(windows::Win32::Foundation::HWND(std::ptr::dangling_mut()));
         let items = || vec![dir_item_modified("sub", 500), file_item("a.txt", 10)];
 
@@ -1353,9 +1425,9 @@ mod tests {
             .active_tab()
             .folder_size_check_cancel
             .clone()
-            .expect("キャッシュに当たった行があれば確認を起こすはず");
+            .expect("a check should be started if there are rows that hit the cache");
         assert!(!first.load(Ordering::Relaxed));
-        assert!(!cache.is_empty(), "前提: 記録は残っている");
+        assert!(!cache.is_empty(), "precondition: the record remains");
 
         crate::presentation::windows::window_state::DirectoryListingController::apply_items_to_pane(
             &mut state,
@@ -1367,17 +1439,17 @@ mod tests {
         .unwrap();
         assert!(
             first.load(Ordering::Relaxed),
-            "次の確定で前の確認を止めるはず"
+            "the next settling should stop the previous check"
         );
         let second = state.ui.pane_manager.panes[0]
             .active_tab()
             .folder_size_check_cancel
             .clone()
-            .expect("新しい確認を起こすはず");
+            .expect("a new check should be started");
         assert!(!Arc::ptr_eq(&first, &second));
     }
 
-    /// 閉じたタブの確認は止まる。
+    /// The check of a closed tab is stopped.
     #[test]
     fn dropping_the_tab_cancels_its_check() {
         let (mut state, _handles, _cache, _hits) = listed_with_cached_sub();
@@ -1391,13 +1463,15 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
     }
 
-    // ─── 並べ替えへの反映（#1426） ──────────────────────────────────────────
+    // ─── Reflection in the sort (#1426) ─────────────────────────────────────
     //
-    // 並べ替えそのものの正しさは `FileItemModel::set_measured_sizes` 側のテストが受け持つ
-    // （モックはモデルを持たないので、ここで並びを assert しても実装を壊した状態で緑になる）。
-    // ここで固定するのは配線——**何を・どのキーで・どの経路へ渡すか**である。
+    // The correctness of the sort itself is the job of the tests on the `FileItemModel::
+    // set_measured_sizes` side (the mock has no model, so asserting the order here would stay green
+    // even with the implementation broken). What is pinned here is the wiring — **what is passed,
+    // with which key, and to which route**.
 
-    /// 完了で、測った行の**比較キー**にもバイト数が載る。表示用の文字列だけでは並べ替えられない。
+    /// On completion, the byte count is also put on the measured row's **comparison key**. The
+    /// display string alone cannot be sorted.
     #[test]
     fn finishing_puts_the_measured_bytes_on_the_sort_key() {
         let (mut state, handles) = state_with_measurement(
@@ -1410,13 +1484,14 @@ mod tests {
         assert_eq!(
             *handles.measured.lock().unwrap(),
             vec![(0, 12_345)],
-            "測ったフォルダーの安定 ID へ、書式化した文字列ではなくバイト数が渡るべき"
+            "the byte count, not the formatted string, should be passed to the measured folder's stable ID"
         );
     }
 
-    /// 反映は進行中の背景ソート（#540 経路B）を無効化する。そのジョブは**計算前のキーの
-    /// スナップショット**で並べており、世代を据え置くと計算を反映しない order がモデルへ被さる
-    /// （`ViewSettingsController::apply_natural_sort` と同じ扱い）。
+    /// The reflection invalidates an in-flight background sort (#540 route B). That job sorted with
+    /// **a snapshot of the keys from before the calculation**, and if the generation were left as
+    /// is, an order that does not reflect the calculation would be laid over the model (the same
+    /// treatment as `ViewSettingsController::apply_natural_sort`).
     #[test]
     fn finishing_invalidates_in_flight_background_sorts() {
         let (mut state, _handles) =
@@ -1432,17 +1507,18 @@ mod tests {
         let tab = state.ui.pane_manager.panes[0].active_tab();
         assert_ne!(
             tab.sort_generation, before,
-            "世代が進んでいない（旧キーの order が被さる）"
+            "the generation did not advance (an order with the old keys would be laid over)"
         );
         assert_eq!(
             tab.in_flight_sort,
             Some(job),
-            "要求そのものは捨てない（世代不一致で同期に掛け直される）"
+            "the request itself is not discarded (it is redone synchronously due to the mismatch)"
         );
     }
 
-    /// どの行にも結び付かない結果（走査中に対象が消えた等）では何もしない。無条件に世代を
-    /// 進めると、進行中の背景ソートを理由なく同期へ落とすことになる。
+    /// Nothing is done for a result that ties to no row (the target vanished during the scan,
+    /// etc.). Advancing the generation unconditionally would drop an in-flight background sort to a
+    /// synchronous one for no reason.
     #[test]
     fn a_measurement_that_matches_no_row_changes_nothing() {
         let (mut state, handles) =
@@ -1459,9 +1535,9 @@ mod tests {
         );
     }
 
-    /// 反映で行が動いた（＝サイズ列で並べ替え中だった）なら、解決層の並びも取り直す。
-    /// 取り直さないと、画面上の行と Icon / サムネイルの解決対象がずれる（#540 の
-    /// `apply_sort_sync` と同じ後始末）。
+    /// If the reflection moved rows (i.e. the list was sorted by the size column), the resolution
+    /// layer's order is re-taken too. If it were not, the rows on screen and the resolution targets
+    /// of Icon / thumbnail would drift apart (the same cleanup as `apply_sort_sync` of #540).
     #[test]
     fn a_reordering_measurement_reseeds_the_role_resolver() {
         use crate::application::roles_updater::RoleKind;
@@ -1477,12 +1553,13 @@ mod tests {
         assert_ne!(
             in_flight_job(&state, 0, RoleKind::Icon),
             before,
-            "表示順が変わったのに解決層が再投入されていない"
+            "the resolution layer was not resubmitted although the display order changed"
         );
     }
 
-    /// 行が動かないロール（名前列など）では解決層に触らない。触ると、計算するたびに可視行の
-    /// アイコンとサムネイルが解決し直しになる。
+    /// For a role under which rows do not move (the name column, etc.), the resolution layer is
+    /// left alone. If it were touched, the icons and thumbnails of the visible rows would be
+    /// resolved again at every calculation.
     #[test]
     fn a_measurement_without_reordering_leaves_the_role_resolver_alone() {
         use crate::application::roles_updater::RoleKind;
@@ -1497,8 +1574,8 @@ mod tests {
         assert_eq!(in_flight_job(&state, 0, RoleKind::Icon), before);
     }
 
-    /// 読めなかった対象には何も書かない。`0` と書くと「空のフォルダー」に見え、
-    /// 読めなかったことが表示から消える。
+    /// Nothing is written for a target that could not be read. Writing `0` would look like an
+    /// "empty folder", and the fact that it could not be read would vanish from the display.
     #[test]
     fn an_unreadable_target_gets_no_cell_text() {
         let failed = FolderSizeEntry {
@@ -1511,40 +1588,42 @@ mod tests {
 
         assert!(
             handles.cells.lock().unwrap().is_empty(),
-            "読めなかった対象のセルは空のままにすべき"
+            "the cell of a target that could not be read should stay empty"
         );
         assert!(
             handles.measured.lock().unwrap().is_empty(),
-            "読めなかった対象は並べ替えの比較キーにも載せない（0 バイトの位置へ並ぶ）"
+            "a target that could not be read is not put in the sort's comparison key either (it would line up at the 0-byte position)"
         );
     }
 
-    /// 投入時と別のタブを見ていたら列へは載せない。載せると**同じペインの別のタブ**の行へ
-    /// 数字を書く（タブ切替はナビゲーション側のキャンセル対象外なので現実に起こる）。
+    /// If a different tab from the one at submission is being viewed, nothing is put in the column.
+    /// Doing so would write numbers into the rows of **another tab of the same pane** (a tab switch
+    /// is not a target of the navigation side's cancellation, so this really happens).
     #[test]
     fn a_result_for_another_tab_does_not_touch_the_column() {
         let (mut state, handles) =
             state_with_measurement(vec![dir_item("sub")], vec![entry("sub", 999)]);
-        // 完了までに別のタブへ切り替わった状況を作る。
+        // Create the situation where it switched to another tab before completion.
         state.ui.folder_size.as_mut().unwrap().view_id = ViewId(u64::MAX);
 
         FolderSizeController::handle_update(&mut state, finished(999));
 
         assert!(
             handles.cells.lock().unwrap().is_empty(),
-            "別タブの行へ書いてはならない"
+            "must not write to the rows of another tab"
         );
         assert!(
             handles.measured.lock().unwrap().is_empty(),
-            "別タブの並びを計算結果で変えてはならない"
+            "must not change the order of another tab with the calculation result"
         );
         assert!(
             !state.ui.folder_size.as_ref().unwrap().running,
-            "列へ載せられなくても計算自体は終わっている"
+            "the calculation itself is finished even if it could not be put in the column"
         );
     }
 
-    /// 古い要求の通知は捨てる。捨てないと、押し直した新しい計算の表示を前の数字が上書きする。
+    /// The notification of an old request is dropped. If it were not, the previous numbers would
+    /// overwrite the display of the new calculation started by pressing again.
     #[test]
     fn an_update_from_a_stale_job_is_ignored() {
         let (mut state, _cells) =
@@ -1562,12 +1641,23 @@ mod tests {
             },
         );
 
-        let current = state.ui.folder_size.as_ref().expect("in-flight は残るべき");
-        assert_eq!(current.totals.bytes, 0, "古い通知で数字が動いてはならない");
-        assert!(current.running, "古い通知で完了扱いにしてはならない");
+        let current = state
+            .ui
+            .folder_size
+            .as_ref()
+            .expect("the in-flight should remain");
+        assert_eq!(
+            current.totals.bytes, 0,
+            "the numbers must not move on an old notification"
+        );
+        assert!(
+            current.running,
+            "must not be treated as finished by an old notification"
+        );
     }
 
-    /// 中断は表示ごと畳む。途中までの合計を残すと、実際より小さい数字が最終値の顔で残る。
+    /// An interruption removes the display along with it. Leaving the total so far would leave a
+    /// number smaller than the actual one sitting there as if it were the final value.
     #[test]
     fn cancellation_clears_the_display() {
         let (mut state, _cells) =
@@ -1588,14 +1678,17 @@ mod tests {
         assert!(state.ui.folder_size.is_none());
     }
 
-    // ─── ナビゲーションでの破棄（配線。`NavigationController::request_navigation` 側） ────
+    // ─── Discard on navigation (wiring; on the `NavigationController::request_navigation` side)
+    // ───
     //
-    // 上のテスト群は `FolderSizeController` 単体の振る舞いで、「移動したら捨てる」がナビゲーションの
-    // 唯一の入口に**結線されているか**は別物（#708）。ここが抜けると、移動先で前の場所の合計が
-    // 「今いる場所の数字」として残り続ける。#1054 の
-    // `navigation_cancels_pending_shortcut_resolution` と同型。
+    // The tests above are about the behavior of `FolderSizeController` alone, and whether "discard
+    // on navigating" is **wired** to the single entry point of navigation is a separate matter
+    // (#708). If this is missing, the previous location's total stays at the destination as "the
+    // number of the location one is now in". Of the same type as
+    // `navigation_cancels_pending_shortcut_resolution` of #1054.
 
-    /// 進行中の計算と、その in-flight `JobId` を持つ state を作る（走査は実際には走らせない）。
+    /// Creates a state that holds a calculation in progress and its in-flight `JobId` (the scan is
+    /// not actually run).
     fn state_with_pending_measurement() -> (WindowState, JobId) {
         use crate::presentation::windows::window_state::pane_test_support::{
             create_test_state_with_fs, enable_role_resolve_jobs,
@@ -1606,8 +1699,9 @@ mod tests {
             "C:\\elsewhere",
         ]));
         let mut state = create_test_state_with_fs(fs);
-        // ナビゲーションは `JobManager` が無いと列挙投入の手前で return するので、破棄の配線まで
-        // 到達しない（付けないとテストが「素通りして緑」になる）。
+        // Without a `JobManager`, navigation returns before submitting the enumeration, so it does
+        // not reach the discard wiring (without this the test would "pass straight through and stay
+        // green").
         enable_role_resolve_jobs(&mut state);
         let view_id = state.ui.pane_manager.panes[0].active_tab().view_id;
         let job_id = JobId::from_raw(7);
@@ -1631,8 +1725,9 @@ mod tests {
         windows::Win32::Foundation::HWND(std::ptr::null_mut())
     }
 
-    /// 別の場所へ移動したら計算も表示も捨てる。残すと、移動先で前の場所の合計が今いる場所の
-    /// 数字に見える。
+    /// When navigating to another location, both the calculation and the display are discarded. If
+    /// they remained, the previous location's total would look like the number of the location one
+    /// is now in.
     #[test]
     fn navigation_discards_the_measurement() {
         let (mut state, _job_id) = state_with_pending_measurement();
@@ -1647,12 +1742,13 @@ mod tests {
 
         assert!(
             state.ui.folder_size.is_none(),
-            "移動したら計算結果は捨てるべき"
+            "the calculation result should be discarded on navigating"
         );
     }
 
-    /// 同一パスの再列挙（`NavKind::Replace` ＝ `F5`・ファイル操作完了・監視由来の refresh）では
-    /// 残す。ここで捨てると、**背景の自動 refresh が走っただけで数字が消える**。
+    /// It is kept on a re-enumeration of the same path (`NavKind::Replace`, i.e. `F5`, the
+    /// completion of a file operation, a refresh from the watcher). Discarding here would make
+    /// **the numbers vanish merely because a background automatic refresh ran**.
     #[test]
     fn a_same_path_refresh_keeps_the_measurement() {
         let (mut state, job_id) = state_with_pending_measurement();
@@ -1663,13 +1759,14 @@ mod tests {
             .ui
             .folder_size
             .as_ref()
-            .expect("同一パスの再列挙で捨ててはいけない");
+            .expect("must not be discarded by a re-enumeration of the same path");
         assert_eq!(current.job_id, job_id);
         assert_eq!(current.totals.bytes, 4_096);
     }
 
-    /// 捨てるのは**投入元ペインが移動したときだけ**。ペインを見ずに捨てると、別ペインを
-    /// 動かしただけで走査中の計算が消える（#1106 / #1087 と同じ扱い）。
+    /// It is discarded **only when the pane it was submitted from navigates**. Discarding without
+    /// looking at the pane would make a calculation in progress vanish merely by moving another
+    /// pane (the same treatment as #1106 / #1087).
     #[test]
     fn other_panes_navigation_keeps_the_measurement() {
         use crate::presentation::windows::window_state::pane_test_support::push_second_pane;
@@ -1688,11 +1785,12 @@ mod tests {
         assert_eq!(
             state.ui.folder_size.as_ref().map(|f| f.job_id),
             Some(job_id),
-            "別ペインの移動で投入元ペインの計算を捨ててはいけない"
+            "must not discard the submitting pane's calculation on another pane's navigation"
         );
     }
 
-    /// 走査中は途中経過を取り込み、完了扱いにはしない（ステータスバーの「計算中」表示の根拠）。
+    /// While scanning, the progress is taken in and it is not treated as finished (the basis of the
+    /// status bar's "Folder size calculating..." display).
     #[test]
     fn a_running_update_advances_the_total_without_finishing() {
         let (mut state, _cells) =
@@ -1715,13 +1813,13 @@ mod tests {
         assert!(current.running);
     }
 
-    // ---- collect_targets（#2184。#2181 の FilePropertiesController と同型）----
+    // ---- collect_targets (#2184. Of the same type as #2181's FilePropertiesController) ----
 
-    /// ペインの FS と `services.file_system` を**別物**にした state を作る。戻り値は
-    /// `(state, ローカル FS)`。
+    /// Creates a state where the pane's file system and `services.file_system` are **different
+    /// things**. The return value is `(state, the local file system)`.
     ///
-    /// `create_test_state_with_fs` は両方に同じモックを据えるため、そのままではローカル固定を
-    /// 返す退行（#1123 の形）がテストを素通りしてしまう。
+    /// `create_test_state_with_fs` sets the same mock in both, so as it is, a regression that
+    /// returns the fixed local one (the shape of #1123) would slip through the test.
     fn state_with_distinct_local_fs(
         pane_fs: Arc<crate::tests::mocks::MockFileSystem>,
     ) -> (WindowState, Arc<crate::tests::mocks::MockFileSystem>) {
@@ -1732,7 +1830,7 @@ mod tests {
         (state, local_fs)
     }
 
-    /// 指定した 1 件だけを載せたリストビューを差し込み、その行にカーソルを置く。
+    /// Plugs in a list view holding only the 1 given item and puts the cursor on that row.
     fn focus_single_item(state: &mut WindowState, item: FileItem) {
         let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
         mock_lv.set_model(Box::new(
@@ -1742,9 +1840,10 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
     }
 
-    /// `job_manager: None` のまま in-flight（`job_id = 7`）を据える。`start` が範囲内で
-    /// 対象ありなら `cancel_in_flight` がこれを take し、JobManager 不在で再投入されないので
-    /// `folder_size` は `None` になる——範囲外の早期 return と「素通り」を区別する観測点。
+    /// Sets up an in-flight (`job_id = 7`) while leaving `job_manager: None`. If `start` is in
+    /// range and has a target, `cancel_in_flight` takes it, and since nothing is resubmitted
+    /// without a JobManager, `folder_size` becomes `None` — the observation point that tells the
+    /// out-of-range early return from "passing straight through".
     fn state_with_in_flight_without_job_manager() -> (WindowState, JobId) {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
         let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
@@ -1764,7 +1863,8 @@ mod tests {
         (state, job_id)
     }
 
-    /// 範囲外の `pane_index` は `None`（添字で引いていた頃は index out of bounds で panic）。
+    /// An out-of-range `pane_index` gives `None` (back when it was looked up by indexing, it
+    /// panicked with index out of bounds).
     #[test]
     fn collect_targets_is_none_for_an_out_of_range_pane() {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
@@ -1775,7 +1875,8 @@ mod tests {
         assert!(FolderSizeController::collect_targets(&state, 1).is_none());
     }
 
-    /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    /// The `Some` side is as before — that pane's current file system and the selected items (the
+    /// focus-row fallback).
     #[test]
     fn collect_targets_keeps_the_pane_fs_and_targets() {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
@@ -1783,15 +1884,15 @@ mod tests {
         focus_single_item(&mut state, dir_item("sub"));
 
         let (got_fs, targets) =
-            FolderSizeController::collect_targets(&state, 0).expect("範囲内のペインは Some");
+            FolderSizeController::collect_targets(&state, 0).expect("an in-range pane is Some");
 
         assert!(
             std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&pane_fs)),
-            "ペインの現在 FS を返すこと"
+            "it must return the pane's current file system"
         );
         assert!(
             !std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&local_fs)),
-            "services.file_system（ローカル固定）を返してはならない"
+            "must not return services.file_system (the fixed local one)"
         );
         assert_eq!(
             targets
@@ -1802,8 +1903,8 @@ mod tests {
         );
     }
 
-    /// 呼び出し元は `None` を「対象なし」へ畳む——in-flight の計算にも触らない。
-    /// 添字で引いていた頃は入口ごと panic していた。
+    /// The caller folds `None` into "no target" — it does not touch the in-flight calculation
+    /// either. Back when it was looked up by indexing, the whole entry point panicked.
     #[test]
     fn start_with_an_out_of_range_pane_leaves_the_in_flight_measurement_alone() {
         let (mut state, job_id) = state_with_in_flight_without_job_manager();
@@ -1814,12 +1915,13 @@ mod tests {
         assert_eq!(
             state.ui.folder_size.as_ref().map(|f| f.job_id),
             Some(job_id),
-            "範囲外は cancel_in_flight に届かない"
+            "an out-of-range pane does not reach cancel_in_flight"
         );
     }
 
-    /// 対照：範囲内で対象ありなら in-flight を take する（JobManager 不在なので再投入はされず
-    /// `None` で終わる）。これが通らないと上のテストは「素通り」でも緑になる。
+    /// Control: if in range and there is a target, the in-flight is taken (without a JobManager it
+    /// is not resubmitted and ends as `None`). Unless this passes, the test above would stay green
+    /// even when "passing straight through".
     #[test]
     fn start_within_range_takes_the_in_flight_measurement() {
         let (mut state, _job_id) = state_with_in_flight_without_job_manager();
@@ -1830,7 +1932,8 @@ mod tests {
         assert!(state.ui.folder_size.is_none());
     }
 
-    /// JobManager を載せて対象ありの状態を作り、`run` で計算を始めたあとの `on_disk` を返す。
+    /// Sets up a state with a JobManager and a target, and returns `on_disk` after `run` has
+    /// started the calculation.
     fn on_disk_after_start(run: impl FnOnce(&mut WindowState)) -> bool {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
         let (mut state, _local_fs) = state_with_distinct_local_fs(pane_fs);
@@ -1843,12 +1946,13 @@ mod tests {
             .ui
             .folder_size
             .as_ref()
-            .expect("JobManager があり対象ありなら計算が始まるはず")
+            .expect("the calculation should start if there is a JobManager and a target")
             .on_disk
     }
 
-    /// 「ディスク使用量を計算」（#1481）は占有も求める印を state へ残し、通常の計算は残さない。
-    /// ステータスバーが占有を添えるかはこの印だけで決まる。
+    /// "Calculate Usage on Disk" (#1481) leaves in the state a mark that it also finds the
+    /// allocated size, and the normal calculation does not. Whether the status bar adds the
+    /// allocated size is decided by this mark alone.
     #[test]
     fn start_on_disk_marks_the_state_and_start_does_not() {
         assert!(on_disk_after_start(
@@ -1857,8 +1961,9 @@ mod tests {
         assert!(!on_disk_after_start(|s| FolderSizeController::start(s, 0)));
     }
 
-    /// 占有モードの完了でも、キャッシュへ記録されるのは論理値（`bytes`）。占有値を混ぜると、
-    /// 次回の `≈` 表示がサイズ列の値でなくなる。
+    /// Even on the completion of the on-disk mode, what is recorded in the cache is the logical
+    /// value (`bytes`). Mixing in the allocated value would make the next `≈` display differ from
+    /// the size column's value.
     #[test]
     fn on_disk_finish_still_records_the_logical_size() {
         let dir_target = target("sub", true);
@@ -1882,9 +1987,10 @@ mod tests {
         assert_eq!(cache.lookup(key, None).map(|e| e.bytes), Some(12_345));
     }
 
-    // ---- scope_mask（#2229）----
+    // ---- scope_mask (#2229) ----
 
-    /// 固定の `AppConfig` を返す `ConfigStore`（`omnibar_controller` のテストと同じ流儀）。
+    /// A `ConfigStore` that returns a fixed `AppConfig` (the same style as the tests of
+    /// `omnibar_controller`).
     struct FixedConfigStore(crate::domain::config::AppConfig);
 
     impl crate::domain::config::ConfigStore for FixedConfigStore {
@@ -1899,7 +2005,7 @@ mod tests {
         }
     }
 
-    /// 設定オン＋保持中なら `scope_mask` は `Some`。
+    /// With the setting on and the filter held, `scope_mask` is `Some`.
     #[test]
     fn scope_mask_is_some_when_enabled_and_held() {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));
@@ -1922,7 +2028,7 @@ mod tests {
         );
     }
 
-    /// 設定オフなら、保持中でも `scope_mask` は `None`。
+    /// With the setting off, `scope_mask` is `None` even while the filter is held.
     #[test]
     fn scope_mask_is_none_when_disabled() {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\sub"]));

@@ -1,16 +1,19 @@
-//! フォルダー比較マーク（#861）のコマンド本体。
+//! The command body of the folder comparison mark (#861).
 //!
-//! アクティブペインの一覧を逆ペインと突き合わせ、条件ダイアログで選ばれた差分に該当する行を
-//! まとめてマークする。マーク後は既存のコピー / 移動 / 削除がそのまま使えるため、これで差分
-//! コピーが成立する。
+//! Matches the list of the active pane against the opposite pane and marks, all at once, the rows
+//! that fall under the differences chosen in the criteria dialog. After the marking, the existing
+//! copy / move / delete can be used as they are, so this makes a differential copy possible.
 //!
-//! 判定は [`folder_compare`](crate::application::folder_compare) が持ち、ここは
-//! 「どのペインを比較相手にするか」「ダイアログをどう挟むか」だけを担う。
+//! The judgment belongs to [`folder_compare`](crate::application::folder_compare); this module is
+//! only responsible for "which pane is the comparison counterpart" and "how the dialog is
+//! interposed".
 //!
-//! 「内容が一致」（#1349）を選んだときだけは読み取りを伴うので、同名・同サイズの組を
-//! `ContentCompareJob` へ投げて戻り、完了通知（`op_type = COMPARE_CONTENT`）で続きをやる
-//! （[`FolderCompareController::on_content_compare_complete`]）。結果は索引へ記録してから
-//! 同期の条件と同じ 1 本のマーク経路（[`FolderCompareController::apply_marks`]）を通す。
+//! Only when "Files with identical contents (reads files)" (#1349) is chosen does it involve
+//! reading, so the same-name, same-size pairs are submitted to `ContentCompareJob` and the flow
+//! returns, continuing on the completion notification (`op_type = COMPARE_CONTENT`)
+//! ([`FolderCompareController::on_content_compare_complete`]). The result is recorded in the index
+//! and then passed through the same single marking route as the sync criteria
+//! ([`FolderCompareController::apply_marks`]).
 
 use super::{FileOperationController, OpLabel, StatusUiController, WindowState, popup_host};
 use crate::application::folder_compare::{
@@ -33,30 +36,37 @@ use windows::Win32::Graphics::Gdi::HFONT;
 
 pub struct FolderCompareController;
 
-/// 内容比較ジョブ（#1349）の完了で引く情報。
+/// The information looked up on the completion of the content comparison job (#1349).
 ///
-/// マークは**投入した時点の 2 つの一覧**を見比べた結果なので、両方の一覧を指し示す材料を
-/// 抱えておき、完了時に照合する（[`ShownListing`]）。
+/// The marking is the result of comparing **the 2 listings at the time of submission**, so this
+/// holds the material that points to both listings and checks them on completion
+/// ([`ShownListing`]).
 ///
-/// - 自ペインが別のフォルダーへ移っていたら、同じ名前の別物へマークが付く。
-/// - 逆ペインだけが移っていても、`index`（と比べた中身）は旧フォルダーのもので、いま画面に
-///   出ている相手とは違う。両ペインを見比べる操作なので、どちらが変わっても付けない。
+/// - If the own pane has moved to another folder, the marks would land on a different thing with
+///   the same name.
+/// - Even if only the opposite pane has moved, `index` (and the contents compared against) belong
+///   to the old folder and differ from the counterpart now on screen. The operation compares the
+///   two panes, so nothing is marked when either of them has changed.
 pub struct PendingCompareMark {
-    /// ジョブの収集先（内容が一致した自ペイン側の実パスと、読めなかった組の数）。
+    /// Where the job collects its results (the real paths on the own pane's side whose contents
+    /// matched, and the number of pairs that could not be read).
     pub collected: Arc<Mutex<ContentCompareResult>>,
-    /// 逆ペインを畳んだ索引。完了時に一致した行を記録してからマークに使う。
+    /// The index folded from the opposite pane. On completion the matching rows are recorded in it
+    /// before it is used for the marking.
     pub index: FolderIndex,
     pub criteria: CompareCriteria,
-    /// マークを付ける側（自ペイン）の一覧。組を集めた時点のもの。
+    /// The listing of the side to be marked (the own pane), as it was when the pairs were
+    /// collected.
     pub own: ShownListing,
-    /// 比較相手（逆ペイン）の一覧。索引を畳んだ時点のもの。
+    /// The listing of the comparison counterpart (the opposite pane), as it was when the index was
+    /// folded.
     pub other: ShownListing,
 }
 
-/// ある時点でペインに表示されていた一覧の同一性（#1349）。
+/// The identity of the listing a pane was showing at some point in time (#1349).
 ///
-/// タブの `view_id` とパスの組で見る。タブを切り替えれば `view_id` が、同じタブで別の
-/// フォルダーへ移ればパスが変わる。
+/// It is judged by the pair of the tab's `view_id` and the path. Switching tabs changes the
+/// `view_id`, and moving to another folder in the same tab changes the path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShownListing {
     pub pane: usize,
@@ -74,43 +84,49 @@ impl ShownListing {
         })
     }
 
-    /// いまも同じ一覧がそのペインに出ているか。
+    /// Whether the same listing is still shown in that pane.
     fn is_still_shown(&self, state: &WindowState) -> bool {
         Self::capture(state, self.pane).as_ref() == Some(self)
     }
 }
 
-/// 条件ダイアログを開く前（区間 1）に揃えた材料（#1942）。
+/// The material gathered before the criteria dialog is opened (segment 1) (#1942).
 ///
-/// `WindowState` を借りたものは 1 つも入らない——[`FolderIndex`] は畳んだ時点で独立した値に
-/// なっているので、モーダルループを跨いで持てる。
+/// Nothing that borrows `WindowState` goes in — [`FolderIndex`] is an independent value once
+/// folded, so it can be held across the modal loop.
 struct CompareRequest {
-    /// マークを付ける側のペイン（押した時点のアクティブ）。
+    /// The pane to be marked (the one that was active at the moment of the press).
     active_index: usize,
-    /// 逆ペインを畳んだ索引。
+    /// The index folded from the opposite pane.
     index: FolderIndex,
-    /// ダイアログに出す比較相手のパス。
+    /// The path of the comparison counterpart shown in the dialog.
     other_path: String,
-    /// チェックボックスの初期値（前回選んだ条件）。
+    /// The initial values of the checkboxes (the criteria chosen last time).
     initial: CompareCriteria,
     font: HFONT,
     dialog_service: Arc<dyn DialogService>,
-    /// 内容比較（#1349）で逆ペイン側を開く FS。**索引を畳んだのと同じ時点**で取る——相手の
-    /// パスは索引から出るので、モーダル中にペインが動いても索引の中身と食い違わない。
-    /// 自ペイン側の FS は組（行）を集めるのと同じ時点で取る（`start_content_compare`）。
+    /// The file system that opens the opposite pane's side for the content comparison (#1349). It
+    /// is taken **at the same moment as the index is folded** — the counterpart's path comes from
+    /// the index, so even if a pane moves while modal, it does not disagree with the contents of
+    /// the index. The own pane's file system is taken at the same moment as the pairs (rows) are
+    /// collected (`start_content_compare`).
     other_fs: Arc<dyn FileSystem>,
-    /// 索引を畳んだ時点の逆ペインの一覧。内容比較の完了時に、まだ同じものが出ているかを見る。
+    /// The listing of the opposite pane at the moment the index was folded. When the content
+    /// comparison completes, it is checked whether the same one is still shown.
     other_listing: ShownListing,
-    /// ダイアログを開く時点の自ペインの一覧。閉じた後にまだ同じものが出ているかを見る（#2283）。
+    /// The listing of the own pane at the moment the dialog is opened. After closing, it is checked
+    /// whether the same one is still shown (#2283).
     own_listing: ShownListing,
 }
 
 impl FolderCompareController {
-    /// 更新日時を「同時刻」とみなす許容差を設定から解く（#1485）。
+    /// Resolves, from the settings, the tolerance within which modification times are regarded as
+    /// "the same time" (#1485).
     ///
-    /// **比較の許容差を読む場所はここ 1 か所**。マーク（#861）とフォルダー同期（#940）は同じ
-    /// [`FolderIndex`] を通るので、片方だけ別の窓口から読むと、同じ 2 つのフォルダーを見比べた
-    /// 結果がマークと同期プレビューで食い違う。`config_repository` 未設定（テスト）は既定。
+    /// **This is the one place that reads the comparison tolerance.** The marking (#861) and the
+    /// folder sync (#940) go through the same [`FolderIndex`], so if only one of them read it from
+    /// a different window, comparing the same two folders would disagree between the marking and
+    /// the sync preview. An unset `config_repository` (tests) means the default.
     pub fn timestamp_tolerance(
         state: &WindowState,
     ) -> crate::domain::timestamp_tolerance::TimestampTolerance {
@@ -122,11 +138,11 @@ impl FolderCompareController {
             .unwrap_or_default()
     }
 
-    /// `compare-mark`（`IDM_COMPARE_MARK`）の入口。
+    /// The entry point of `compare-mark` (`IDM_COMPARE_MARK`).
     ///
-    /// ダイアログは投函して開く（#1942）。ここで開くと `run_modal_loop` の中へ
-    /// `&mut WindowState` を持ち込むことになる。**材料は載せない**——比較する 2 ペインも
-    /// 索引も `WindowState` から取り直せる。
+    /// The dialog is opened by posting (#1942). Opening it here would carry `&mut WindowState` into
+    /// `run_modal_loop`. **No material is attached** — both the 2 panes to compare and the index
+    /// can be re-acquired from `WindowState`.
     pub fn mark_differences(window: HWND) {
         post_app_message(
             window,
@@ -134,9 +150,11 @@ impl FolderCompareController {
         );
     }
 
-    /// 条件ダイアログを開く前（区間 1）に、逆ペインの索引と表示材料を値で揃える。
+    /// Before the criteria dialog is opened (segment 1), gathers the opposite pane's index and the
+    /// display material by value.
     ///
-    /// 2 ペイン表示でなければ toast で知らせて `None`（比較相手が無いため）。
+    /// If it is not the dual-pane view, it notifies with a toast and returns `None` (there is no
+    /// comparison counterpart).
     fn compare_request(state: &mut WindowState) -> Option<CompareRequest> {
         if state.ui.pane_manager.panes.len() < 2 {
             if let Some(toast) = &mut state.ui.toast_manager {
@@ -149,15 +167,19 @@ impl FolderCompareController {
         let active_index = state.ui.pane_manager.active_pane_index();
         let other_index = if active_index == 0 { 1 } else { 0 };
 
-        // 実体のフォルダーでない一覧（合成ビュー `search://` / `tag://{id}`・セクション見出し
-        // `pinned://` 等・合成ルート・ごみ箱・PC のようなファイルシステムでない Shell 名前空間、
-        // `is_non_folder_listing`）はどちら側でも比較しない（#2283 / #2289 / #2298）。
+        // A listing that is not a real folder (a synthetic view `search://` / `tag://{id}`, a
+        // section heading such as `pinned://`, a synthetic root, a Shell namespace that is not a
+        // file system such as the Recycle Bin or This PC — `is_non_folder_listing`) is compared on
+        // neither side (#2283 / #2289 / #2298).
         //
-        // 比較は逆ペインの相手を**名前**で引く。自ペインが合成ビューだと、別フォルダーの同名
-        // ファイル（`x\readme.txt` と `y\readme.txt`）がすべて逆ペインの同じ 1 件と突き合わされる。
-        // 逆ペインが合成ビューだと、同名が索引で後勝ちに 1 件へ畳まれる。セクション見出しは
-        // 別々の場所にあるフォルダーを並べただけで、その名前を実フォルダーの名前と突き合わせる
-        // 意味が無い。フォルダーの同期（#2256）と同じ述語で断り、両者の対象を揃える。
+        // The comparison looks up the opposite pane's counterpart by **name**. If the own pane is a
+        // synthetic view, all same-named files of different folders (`x\readme.txt` and
+        // `y\readme.txt`) are matched against the same single item of the opposite pane. If the
+        // opposite pane is a synthetic view, same names are folded into one item in the index, the
+        // last one winning. A section heading merely lines up folders located in different places,
+        // so there is no point in matching its names against the names of real folders. It is
+        // refused with the same predicate as the folder sync (#2256), so the targets of the two
+        // are aligned.
         if is_non_folder_listing(state.ui.pane_manager.panes[active_index].get_current_path())
             || is_non_folder_listing(state.ui.pane_manager.panes[other_index].get_current_path())
         {
@@ -169,22 +191,24 @@ impl FolderCompareController {
             return None;
         }
 
-        // 逆ペインの一覧を索引へ畳む。走査はモデル上の参照を渡すため、大きなフォルダーでも
-        // `FileItem` の全件クローンは起きない。畳んだ [`FolderIndex`] は `WindowState` を
-        // **借りていない**ので、そのままモーダルを跨いで持てる。
+        // Fold the opposite pane's listing into the index. The scan hands over references on the
+        // model, so even a large folder does not clone every `FileItem`. The folded [`FolderIndex`]
+        // does **not borrow** `WindowState`, so it can be held across the modal as it is.
         let other_pane = &state.ui.pane_manager.panes[other_index];
         let other_view = other_pane.active_tab().list_view.as_ref()?;
-        // 名前照合の同一性規則は両ペインの FS 能力から決める（#970 の規約に従い、判定側で
-        // 独自に小文字化しない）。ペインごとに別の FS を開いていることがあるため両方見る。
+        // The identity rule of the name matching is decided from the capabilities of both panes'
+        // file systems (following the convention of #970, the judging side does not lowercase on
+        // its own). Each pane may have a different file system open, so both are consulted.
         let case = state.ui.pane_manager.panes[active_index]
             .get_current_fs()
             .name_equivalence()
             .stricter(other_pane.get_current_fs().name_equivalence());
         let mut index = FolderIndex::new(case, Self::timestamp_tolerance(state));
-        // 相手側は**フィルターを無視した全項目**で索引する。逆ペインで `*.jpg` を絞り込んだまま
-        // 比較すると、隠れているだけの `a.txt` が索引に無く「逆ペインに無い」と誤マークされ、
-        // そのまま差分コピーへ進んでしまうため（自ペイン側は逆に、見えている行だけをマークする
-        // ＝操作対象が画面から読み取れる状態を保つ）。
+        // The counterpart is indexed with **all items, ignoring the filter**. If the comparison ran
+        // with `*.jpg` filtered in the opposite pane, an `a.txt` that is merely hidden would be
+        // absent from the index and wrongly marked as "missing in the opposite pane", and the user
+        // would go on to a differential copy as it is (the own pane's side, conversely, marks only
+        // the visible rows, i.e. the target of the operation stays readable from the screen).
         other_view.for_each_unfiltered_item(&mut |item| index.add(item));
         let other_listing = ShownListing::capture(state, other_index)?;
         let own_listing = ShownListing::capture(state, active_index)?;
@@ -202,19 +226,21 @@ impl FolderCompareController {
         })
     }
 
-    /// フォルダー比較マークの本体（[`ModalDialogKind::FolderCompare`] の配送先, #1942）。
+    /// The body of the folder comparison mark (the delivery target of
+    /// [`ModalDialogKind::FolderCompare`], #1942).
     ///
-    /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。
-    /// ダイアログをキャンセルした場合もマークは変えない。付与は加算的で、該当しなかった行の
-    /// 既存マークは外さない（[`ItemListController::on_mark_by_compare`] 参照）。
+    /// The borrow is split into 3 segments, "before opening / while modal / after closing" (the
+    /// same shape as `popup_host`). Canceling the dialog does not change the marks either. The
+    /// assignment is additive, and the existing marks of rows that did not match are not removed
+    /// (see [`ItemListController::on_mark_by_compare`]).
     ///
     /// [`ItemListController::on_mark_by_compare`]: crate::presentation::itemviews::controller::ItemListController::on_mark_by_compare
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call it from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn open_compare_dialog(window: HWND) {
-        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        // --- 1. Before opening: take out the values needed and end the borrow ---
         let Some(request) =
             (unsafe { popup_host::state_of(window) }).and_then(Self::compare_request)
         else {
@@ -232,24 +258,28 @@ impl FolderCompareController {
             own_listing,
         } = request;
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. While modal: zero borrows of `WindowState` ---
         let criteria =
             dialog_service.show_folder_compare_dialog(window, &other_path, initial, font);
 
-        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        // --- 3. After closing: re-acquire, then continue ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         let Some(criteria) = criteria else {
             return;
         };
-        // 選んだ条件は次回の初期値として覚える（同じ条件で別フォルダーを見ていく用途が主）。
+        // Remember the chosen criteria as the initial values for next time (the main use is going
+        // through other folders with the same criteria).
         state.ui.ui_components.compare_criteria = Some(criteria);
 
-        // モーダル中に非同期のペイン遷移が完了していたら付けない（#2283）。開く前の判定
-        // （合成ビューでない・索引は逆ペインのもの）は開いた時点の一覧についてのもので、
-        // 自ペインが検索結果へ変わっていれば同名の別ファイルへ、逆ペインが変わっていれば
-        // 旧索引との比較でマークが付く。理由は内容比較の完了時（[`PendingCompareMark`]）と同じ。
+        // If an asynchronous pane navigation completed while modal, do not mark (#2283). The
+        // judgments made before opening (not a synthetic view; the index belongs to the opposite
+        // pane) concern the listings at the moment of opening: if the own pane has changed to
+        // search results, the marks would land on different files of the same name, and if the
+        // opposite pane has changed, marking would be done by a comparison against the old index.
+        // The reason is the same as on the completion of the content comparison
+        // ([`PendingCompareMark`]).
         if !(own_listing.is_still_shown(state) && other_listing.is_still_shown(state)) {
             Self::toast(
                 state,
@@ -258,9 +288,10 @@ impl FolderCompareController {
             return;
         }
 
-        // 「内容が一致」は比べる組が 1 つでもあればジョブへ回し、マークは完了時にまとめて
-        // 付ける（同期の条件だけ先に付けると、件数のトーストが 2 回に割れ、途中で中止したときに
-        // 半分だけマークされた状態が残る）。組が無ければ読むものが無いので、この場で付ける。
+        // If there is even one pair to compare for "Files with identical contents (reads files)",
+        // it goes to the job and the marks are applied together on completion (if the sync criteria
+        // alone were applied first, the count toast would split into 2, and canceling midway would
+        // leave a half-marked state). With no pairs there is nothing to read, so mark right here.
         let index = if criteria.content_equal {
             match Self::start_content_compare(
                 state,
@@ -281,14 +312,15 @@ impl FolderCompareController {
         Self::apply_marks(state, active_index, &index, criteria, 0);
     }
 
-    /// 内容比較（#1349）の組を集めてジョブを投入する。
+    /// Collects the pairs for the content comparison (#1349) and submits the job.
     ///
-    /// 組は**自ペインで見えている行**のうち、逆ペインに同名・同サイズのファイルがあるもの
-    /// （[`FolderIndex::content_counterpart`]）。マークと同じく即時フィルターで隠れた行は
-    /// 対象にしない——読まずに済むものを読まない。
+    /// The pairs are those of **the rows visible in the own pane** for which the opposite pane has
+    /// a file of the same name and size ([`FolderIndex::content_counterpart`]). As with the
+    /// marking, rows hidden by the instant filter are not targeted — what can be skipped is not
+    /// read.
     ///
-    /// 投入したら `Ok(())`。組が 0 件・ビューが無い・投入できなかったときは索引を返し
-    /// （`Err(index)`）、呼び出し側がその場でマークする。
+    /// Once submitted it returns `Ok(())`. When there are 0 pairs, no view, or the submission
+    /// failed, it returns the index (`Err(index)`) and the caller marks right there.
     fn start_content_compare(
         state: &mut WindowState,
         start: ContentCompareStart,
@@ -303,9 +335,11 @@ impl FolderCompareController {
         let Some(pane) = state.ui.pane_manager.panes.get(active_index) else {
             return Err(index);
         };
-        // 自ペイン側の FS は**行を集めるのと同じ時点**で取る。モーダル中に一覧が変わった場合は
-        // 呼び出し側が先に断っている（#2283）が、行と FS の出どころを同じ時点に揃えておけば、
-        // 片方だけ古い（行は新しい一覧・FS は旧フォルダー）組み合わせにはならない。
+        // The own pane's file system is taken **at the same moment as the rows are collected**. If
+        // the listing changed while modal, the caller has already refused (#2283), but if the
+        // sources of the rows and of the file system are aligned to the same moment, there is no
+        // combination in which only one is stale (rows from the new listing, file system from the
+        // old folder).
         let own_fs = pane.get_current_fs();
         let tab = pane.active_tab();
         let Some(view) = tab.list_view.as_ref() else {
@@ -332,8 +366,9 @@ impl FolderCompareController {
         let collected = Arc::new(Mutex::new(ContentCompareResult::default()));
         let job_collected = collected.clone();
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!("op-compare-content-title")));
-        // 採番された JobId に待ち情報を紐付けるため、投入したものをクロージャの外へ持ち出す
-        // （重複ファイル検索と同じ）。Undo 文脈は登録しない（読むだけで何も変えない）。
+        // To tie the waiting information to the JobId that gets assigned, carry what was submitted
+        // out of the closure (the same as the duplicate file search). No Undo context is registered
+        // (it only reads and changes nothing).
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let id = jm.request_content_compare(pairs, own_fs, other_fs, job_collected);
@@ -356,15 +391,18 @@ impl FolderCompareController {
         Ok(())
     }
 
-    /// 内容比較ジョブ（#1349）の完了で、一致した組を索引へ記録してからマークする。
+    /// On the completion of the content comparison job (#1349), records the matching pairs in the
+    /// index and then marks.
     ///
-    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。
+    /// The caller (`FileOperationController`) invokes it after closing the progress dialog.
     ///
-    /// - **中止**: 何もマークしない（トーストで知らせる）。途中までの結果で付けると、調べて
-    ///   いない組が「一致しない」側に紛れる。
-    /// - **その他の失敗**: エラー通知は汎用経路が出すので、ここは何もしない。
-    /// - **投入後にどちらかのペインの一覧が変わった**（タブ・フォルダー）: 付けない。理由は
-    ///   [`PendingCompareMark`]。
+    /// - **Canceled**: nothing is marked (notified with a toast). If marks were applied from the
+    ///   results obtained so far, the pairs not yet examined would be mixed into the "does not
+    ///   match" side.
+    /// - **Other failures**: the error notification is shown by the generic route, so nothing is
+    ///   done here.
+    /// - **The listing of either pane changed after submission** (tab, folder): nothing is marked.
+    ///   The reason is in [`PendingCompareMark`].
     pub fn on_content_compare_complete(
         state: &mut WindowState,
         pending: PendingCompareMark,
@@ -396,19 +434,22 @@ impl FolderCompareController {
             return;
         }
         let outcome = std::mem::take(&mut *collected.lock().unwrap_or_else(|e| e.into_inner()));
-        // 行（自ペイン側の実パス）で記録する。名前で記録すると、検索結果の同名の別の行へ
-        // 判定が乗り移る（`FolderIndex::record_content_equal`）。
+        // Record by the row (the real path on the own pane's side). Recording by name would let the
+        // judgment ride over to another row of the same name in the search results
+        // (`FolderIndex::record_content_equal`).
         for own_path in &outcome.equal {
             index.record_content_equal(own_path);
         }
         Self::apply_marks(state, own.pane, &index, criteria, outcome.unreadable.len());
     }
 
-    /// 条件に該当する行をマークし、件数を知らせる。同期の条件だけのときも、内容比較の完了後も
-    /// ここを通る（判定の分岐を 1 本に保つ）。
+    /// Marks the rows that match the criteria and reports the count. Both the case of the sync
+    /// criteria alone and the case after the content comparison completes go through here (so the
+    /// branching of the judgment is kept to a single one).
     ///
-    /// `unreadable` は内容比較で読めなかった組の数。0 でなければ別のトーストで知らせる——
-    /// それらは「一致しない」と確かめたのではなく、確かめられなかっただけなので。
+    /// `unreadable` is the number of pairs that could not be read in the content comparison. If it
+    /// is not 0, it is reported in a separate toast — those were not confirmed to "not match"; they
+    /// merely could not be confirmed.
     fn apply_marks(
         state: &mut WindowState,
         active_index: usize,
@@ -427,7 +468,8 @@ impl FolderCompareController {
         };
         active_view.mark_by_compare(index, criteria);
 
-        // 該当 0 件のときは画面が何も変わらず「効いていない」ように見えるため、件数を必ず出す。
+        // When 0 rows match, the screen does not change at all and it looks as if "nothing took
+        // effect", so the count is always shown.
         let mut matched = 0usize;
         active_view.for_each_item(&mut |_, _, item| {
             if item.file_type != FileType::ParentDir && index.diff_of(item).matches(criteria) {
@@ -454,7 +496,7 @@ impl FolderCompareController {
     }
 }
 
-/// [`FolderCompareController::start_content_compare`] の材料。
+/// The material of [`FolderCompareController::start_content_compare`].
 struct ContentCompareStart {
     active_index: usize,
     index: FolderIndex,
@@ -499,11 +541,13 @@ mod tests {
         state
     }
 
-    /// 比較の許容差は設定から解かれてこの窓口に出る（#1485）。
+    /// The comparison tolerance is resolved from the settings and comes out at this window
+    /// (#1485).
     ///
-    /// **既定でない値で測る**——既定（2 秒）で測ると、設定を読まずに `Default::default()` を
-    /// 返す実装でも緑のまま通る。マーク（#861）と同期（#940）はどちらもこの 1 か所を読むので、
-    /// ここが設定に届いていなければ両方が黙って既定で動く。
+    /// **Measure with a non-default value** — measuring with the default (2 seconds) would pass
+    /// green even for an implementation that returns `Default::default()` without reading the
+    /// settings. The marking (#861) and the sync (#940) both read this one place, so if it does not
+    /// reach the settings, both silently run on the default.
     #[test]
     fn the_tolerance_comes_from_the_config() {
         assert_eq!(
@@ -514,14 +558,14 @@ mod tests {
             FolderCompareController::timestamp_tolerance(&state_with_tolerance(Some(3600))),
             TimestampTolerance::from_secs(3600)
         );
-        // 未設定は既定。
+        // Unset means the default.
         assert_eq!(
             FolderCompareController::timestamp_tolerance(&state_with_tolerance(None)),
             TimestampTolerance::default()
         );
     }
 
-    /// `config_repository` を持たない状態（テスト・ヘッドレス）でも既定で動く。
+    /// It also runs on the default without a `config_repository` (tests, headless).
     #[test]
     fn a_state_without_a_config_repository_falls_back_to_the_default() {
         let state = create_test_state();
