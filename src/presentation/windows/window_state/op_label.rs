@@ -1,36 +1,41 @@
-//! ジョブ投入の操作ラベル（#2018）。
+//! Operation labels for submitted jobs (#2018).
 //!
-//! 「動詞」（`progress-operation-copy` のような汎用文言）と「対象の要約」（「report.txt ほか
-//! 3 件 → D:\backup」のような、何を・どこへ扱っているかの一言）を分けて持つ。
+//! It keeps the "verb" (a generic text such as `progress-operation-copy`) and the "target
+//! summary" (a one-line statement of what is being handled and where to, such as "report.txt and
+//! 3 more → D:\backup") separately.
 //!
-//! **文言の組み立てが presentation 側にある理由**: `JobManager`（application 層）はジョブの
-//! 種別を `op_type: usize` としてしか持たない（`define_file_ops!` が単一ソースの数値表を
-//! 宣言し、`completion_route` がそこから完了時の扱いを引く）。文言そのもの（`fl!` の解決）は
-//! Fluent ローダーという UI の関心事で、application 層へ持ち込むと `fl!` への依存が
-//! ビジネスロジックへ漏れる。動詞・対象名の**組み立て**は投入する側（このモジュール）が持ち、
-//! `JobManager` はそれを不透明な文字列として運ぶだけにしてある。
+//! **Why the wording is assembled on the presentation side**: `JobManager` (the application
+//! layer) holds a job's kind only as `op_type: usize` (`define_file_ops!` declares the numeric
+//! table as the single source, and `completion_route` looks up from it how to handle the job on
+//! completion). The wording itself (resolving `fl!`) is a UI concern of the Fluent loader, and
+//! bringing it into the application layer would leak the dependency on `fl!` into the business
+//! logic. The **assembly** of the verb and the target name is owned by the submitting side (this
+//! module), and `JobManager` only carries it as an opaque string.
 //!
-//! **進捗ダイアログには `operation` だけを出す。** `target` は高さ 20px の単一行 STATIC
-//! （[`OPERATION_LABEL_H`](crate::presentation::dialogs::file_progress_dialog)）に収まらない
-//! 長さになりうるため。`target` を読むのは #2019 のジョブ一覧で、あちらは**列を分けて**
-//! 出す（種別 / 対象）——動詞と対象を 1 つの文へ畳む API は置いていない。畳んだ形を
-//! 使う先が実際には現れなかったので、使われない組み立てを残さない。
+//! **The progress dialog shows only `operation`.** That is because `target` can be too long to
+//! fit in the single-line STATIC that is 20px high
+//! ([`OPERATION_LABEL_H`](crate::presentation::dialogs::file_progress_dialog)). It is the job
+//! list of #2019 that reads `target`, and that list shows it in **separate columns** (kind /
+//! target) — there is no API that folds the verb and the target into one sentence. No consumer of
+//! the folded form actually appeared, so an unused assembly is not left behind.
 
-/// 投入済みジョブ 1 件の操作ラベル。
+/// The operation label of one submitted job.
 ///
-/// `PartialEq` があるのは、投入経路に入ったかを「ラベルが消費されたか」で見るテスト
-/// （`src/presentation/command_handler/tests.rs` の `assert_eq!(current_op_label, None)`）が
-/// `Option<OpLabel>` の等価比較を使うため。
+/// `PartialEq` exists because the test that checks whether the submission route was entered by
+/// "whether the label was consumed" (`assert_eq!(current_op_label, None)` in
+/// `src/presentation/command_handler/tests.rs`) uses an equality comparison of
+/// `Option<OpLabel>`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpLabel {
-    /// 操作の汎用文言（`progress-operation-copy` など）。進捗ダイアログが出すのはこれだけ。
+    /// The generic text of the operation (such as `progress-operation-copy`). This is all the
+    /// progress dialog shows.
     pub operation: String,
-    /// 対象の要約（「report.txt ほか 3 件 → D:\backup」）。持たない操作もある。
+    /// The target summary ("report.txt and 3 more → D:\backup"). Some operations have none.
     pub target: Option<String>,
 }
 
 impl OpLabel {
-    /// 動詞だけを持つラベルを作る。
+    /// Creates a label that holds only the verb.
     pub fn new(operation: String) -> Self {
         Self {
             operation,
@@ -38,25 +43,29 @@ impl OpLabel {
         }
     }
 
-    /// 対象の要約を足す（builder）。
+    /// Adds the target summary (builder).
     pub fn with_target(mut self, target: String) -> Self {
         self.target = Some(target);
         self
     }
 }
 
-/// 対象の要約を組む。
+/// Assembles the target summary.
 ///
-/// - 名前も**宛先も必ず** [`display_safe`](crate::domain::suspicious_name::display_safe) を通す
-///   （#1987）。`fl!` は `set_use_isolating(false)` のため、残った双方向制御文字（`U+202E` 等）は
-///   **自分より後ろの並びまで**見た目を反転させうる。**宛先を素通しにしてはいけない**——
-///   呼び出し側が渡すのは手入力の書庫名や `VirtualPath::address_bar_path()` で、どちらも
-///   任意の綴りを含みうる。名前側だけ開いても、宛先側から同じ表示偽装が入る。
-/// - `names` が 1 件なら、開いた名前そのもの。
-/// - `names` が複数件なら、先頭の開いた名前 ＋ `op-target-many`（`count` は「ほか N 件」の
-///   `N` なので `names.len() - 1`）。
-/// - `names` が空なら空文字。
-/// - `dest` が `Some` なら、上で組んだ文字列を `op-target-to-dest` で `dest` と連結する。
+/// - Both the names and **the destination always** go through
+///   [`display_safe`](crate::domain::suspicious_name::display_safe) (#1987). Because `fl!` uses
+///   `set_use_isolating(false)`, a remaining bidirectional control character (such as `U+202E`)
+///   can flip the appearance of **the sequence after itself as well**. **The destination must
+///   not be passed through untouched** — what the caller passes is a hand-typed archive name or
+///   `VirtualPath::address_bar_path()`, and both can contain any spelling. Even if only the name
+///   side is expanded, the same display spoofing gets in from the destination side.
+/// - If `names` has one entry, it is the expanded name itself ("expanded" = the bidirectional
+///   controls are written out as `<U+XXXX>`).
+/// - If `names` has several entries, it is the first expanded name plus `op-target-many`
+///   (`count` is the `N` of "and N more", so it is `names.len() - 1`).
+/// - If `names` is empty, it is an empty string.
+/// - If `dest` is `Some`, the string assembled above is joined with `dest` by
+///   `op-target-to-dest`.
 pub fn summarize_targets(names: &[String], dest: Option<&str>) -> String {
     let safe = |s: &str| crate::domain::suspicious_name::display_safe(s).into_owned();
     let joined = match names {
@@ -131,25 +140,29 @@ mod tests {
         let result = summarize_targets(&names, None);
         assert!(
             !result.contains('\u{202E}'),
-            "display_safe を通していないと生の U+202E が残る: {result:?}"
+            "a raw U+202E remains unless display_safe is applied: {result:?}"
         );
     }
 
-    /// 宛先が `fl!` の引数として合成される検査には、**ローダーの初期化が要る**。
+    /// A check that the destination is composed as an argument of `fl!` **needs the loader to be
+    /// initialized**.
     ///
-    /// `fl!` は未初期化ならメッセージ ID をそのまま返す（#1663）ので、引数に何を渡したかは
-    /// 出力に現れない。それを知らずに「生の `U+202E` を含まないこと」だけを書くと、
-    /// **`display_safe` を外す変異でも緑のまま**になる（PR#2031 のレビュー対応中に実測）。
+    /// `fl!` returns the message ID as it is when uninitialized (#1663), so what was passed as
+    /// an argument does not appear in the output. If one writes only "does not contain a raw
+    /// `U+202E`" without knowing that, it **stays green even under a mutation that removes
+    /// `display_safe`** (measured while handling the review of PR#2031).
     ///
-    /// **陽性対照は「開いた綴りが載っていること」で兼ねる。** 合成が起きていなければ
-    /// `<U+202E>` を含む綴りは現れず、合成が起きていて開いていなければ生の制御文字が残る
-    /// ——どちらも 1 つの assert が捉える。
+    /// **The positive control is covered by "the expanded spelling is present".** If the
+    /// composition did not happen, the spelling containing `<U+202E>` does not appear, and if it
+    /// happened but did not expand, the raw control character remains — a single assert catches
+    /// both.
     fn safe_spelling(s: &str) -> String {
         crate::domain::suspicious_name::display_safe(s).into_owned()
     }
 
-    /// 宛先の側からも表示偽装は入る（PR#2031 のレビュー指摘）。呼び出し側が渡すのは手入力の
-    /// 書庫名や `address_bar_path()` で、名前と同じく任意の綴りを含みうる。
+    /// Display spoofing also gets in from the destination side (a PR#2031 review finding). What
+    /// the caller passes is a hand-typed archive name or `address_bar_path()`, which can contain
+    /// any spelling just like a name.
     #[test]
     fn summarize_targets_opens_bidi_controls_in_the_destination() {
         crate::tests::i18n::init_i18n();
@@ -158,16 +171,17 @@ mod tests {
         let result = summarize_targets(&names, Some(dest));
         assert!(
             result.contains(&safe_spelling(dest)),
-            "宛先が display_safe を通った綴りで載っていること（載っていなければ合成が\
-             起きていないか、開いていない）: {result:?}"
+            "the destination is present in its display_safe spelling (if it is not, the \
+             composition did not happen or the controls were not expanded): {result:?}"
         );
         assert!(
             !result.contains('\u{202E}'),
-            "宛先を display_safe に通していないと生の U+202E が残る: {result:?}"
+            "a raw U+202E remains unless the destination goes through display_safe: {result:?}"
         );
     }
 
-    /// 名前も宛先も**両方**開くこと。片方だけ通す実装で緑にならないよう、同時に含める。
+    /// Both the name and the destination are expanded — **both**. They are included together so
+    /// that an implementation that applies it to only one side does not go green.
     #[test]
     fn summarize_targets_opens_bidi_controls_on_both_sides() {
         crate::tests::i18n::init_i18n();
@@ -177,11 +191,11 @@ mod tests {
         let result = summarize_targets(&names, Some(dest));
         assert!(
             result.contains(&safe_spelling(first)) && result.contains(&safe_spelling(dest)),
-            "名前と宛先の双方が display_safe を通った綴りで載っていること: {result:?}"
+            "both the name and the destination are present in their display_safe spelling: {result:?}"
         );
         assert!(
             !result.contains('\u{202E}'),
-            "名前と宛先の双方を display_safe に通すこと: {result:?}"
+            "both the name and the destination go through display_safe: {result:?}"
         );
     }
 }
