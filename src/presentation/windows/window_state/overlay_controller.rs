@@ -1,39 +1,45 @@
-//! アイテム状態オーバーレイ（#479）の走査の起動と取り込み。
+//! Launching and ingesting scans for the item-state overlays (#479).
 //!
-//! [`OverlayProviderRegistry`] への問い合わせは**必ず背景スレッド**で行う。Git のプロバイダーは
-//! `git` を起動するし、将来のクラウド/VCS プロバイダーはネットワークへ出る——`Path::exists()`
-//! ひとつで SMB が 47 秒ブロックした #1198 と同じ理由で、UI スレッドから呼んではならない。
-//! 結果は [`AppMessage::OverlayStatesScanned`] で戻し、UI スレッドは表へ入れて描き直すだけ。
+//! Queries to [`OverlayProviderRegistry`] are **always made on a background thread**. The Git
+//! provider launches `git`, and future cloud/VCS providers will go out to the network — for the
+//! same reason as #1198, where a single `Path::exists()` blocked on SMB for 47 seconds, they must
+//! never be called from the UI thread. The result comes back as
+//! [`AppMessage::OverlayStatesScanned`], and the UI thread only puts it into the table and
+//! repaints.
 //!
-//! # 走査の単位はフォルダー
+//! # The unit of a scan is the folder
 //!
-//! 結果は `dir_key` をキーに保持していてペインには依らないので、同じフォルダーを何ペインが
-//! 表示していても**投入は 1 本**にする。そのぶん対象の項目は、そのフォルダーを表示している
-//! **全ペインぶんを合併**する。1 ペインの一覧だけを見ると、別のペインだけが再列挙されて新しい
-//! 項目を持っている場合（片方だけ F5 した直後など）にその項目が走査対象から外れ、そのペインの
-//! 行にだけバッジが出ない。
+//! Results are kept under `dir_key` and do not depend on the pane, so **only one scan is
+//! submitted** no matter how many panes show the same folder. In exchange, the target items are
+//! the **union over all panes** showing that folder. Looking at the list of just one pane would
+//! drop an item from the scan targets when only another pane has been re-listed and holds the new
+//! item (e.g. right after pressing F5 in only one of them), and the badge would be missing only on
+//! that pane's row.
 //!
-//! # 同じフォルダーへ二重に走らせない（ただし要求は捨てない）
+//! # Do not run twice on the same folder (but do not drop the request)
 //!
-//! 走査を起こす経路は「列挙の完了」「起動直後」「テーマ/設定の再適用」の 3 つあり、短い間に
-//! 重なって呼ばれる。ディスク容量の問い合わせ（#1192）と同じく**進行中のディレクトリを印で
-//! 押さえて**、同じフォルダーへ 2 本目を起こさない。印は [`ScanTicket`] の `Drop` で下りるので、
-//! スレッドを起こせなかった場合にも残らない。
+//! There are three routes that start a scan — "listing completed", "just after startup" and
+//! "theme/settings reapplied" — and they get called overlapping within a short time. As with the
+//! disk-space query (#1192), the **in-progress directory is held with a mark** so that a second
+//! scan is not started on the same folder. The mark is released by `Drop` of [`ScanTicket`], so it
+//! does not stay behind even when the thread could not be started.
 //!
-//! **押さえた要求は覚えておき、完了後に 1 回だけ走らせ直す**（ホームの読み込み #681 と同じ形）。
-//! 捨てると、走査中に同じフォルダーが**再列挙**されたとき——F5・ファイル操作の完了は全ペインを
-//! 再列挙する——その要求だけが落ちる。走り終えた側は「今もこのフォルダーを表示している」としか
-//! 見ないので、**再列挙より前の Git 状態**を次の更新まで出し続けることになる（例: 新規作成した
-//! ファイルに未追跡バッジが付かない）。覚えた要求がある結果は、古いと分かっているので取り込まず
-//! に捨て、集め直す。
+//! **A held request is remembered and run again exactly once after completion** (the same shape as
+//! the home loading in #681). If it were dropped, then when the same folder is **re-listed** during
+//! the scan — F5 and the completion of a file operation re-list all panes — only that request
+//! would be lost. The side that finished looks only at "is this folder still shown", so it would
+//! keep showing the **Git state from before the re-listing** until the next update (e.g. a newly
+//! created file gets no untracked badge). A result with a remembered request is known to be stale,
+//! so it is discarded without being ingested, and the states are collected again.
 //!
-//! # 途中で止めないこと
+//! # Do not stop midway
 //!
-//! 走査は中断しない。1 ディレクトリぶんの I/O は
-//! [`OverlayProvider::begin`](crate::application::overlay_provider::OverlayProvider::begin) の
-//! 1 回に閉じており（アイテムごとの問い合わせは表引きだけ）、その 1 回は外部プロセスの中なので
-//! どのみち中断できない。移動した後に届いた結果は [`OverlayController::handle_scanned`] が
-//! **受け取ってから捨てる**（表示中でないディレクトリの結果は入れない）。
+//! A scan is not interrupted. The I/O for one directory is closed within a single call of
+//! [`OverlayProvider::begin`](crate::application::overlay_provider::OverlayProvider::begin) (the
+//! per-item queries are only table lookups), and that one call runs inside an external process, so
+//! it cannot be interrupted anyway. A result that arrives after the user has moved away is
+//! **received and then discarded** by [`OverlayController::handle_scanned`] (the result for a
+//! directory that is not displayed is not put in).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -47,24 +53,27 @@ use crate::presentation::itemviews::overlay_badges::dir_key;
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use windows::Win32::Foundation::HWND;
 
-/// 走査の進行中・保留中の印（#479）。キーは [`dir_key`]。
+/// Marks for in-progress and pending scans (#479). The key is [`dir_key`].
 #[derive(Default)]
 struct ScanMarks {
-    /// 走査中のディレクトリ。
+    /// Directories being scanned.
     in_flight: HashSet<String>,
-    /// 走査中に届いた再走査要求。**完了後に 1 回だけ**走らせ直す。
+    /// Rescan requests that arrived during a scan. They are run again **exactly once after
+    /// completion**.
     ///
-    /// 何回要求が来ても走らせ直すのは 1 回で足りる（毎回その時点の一覧を集め直すため）。
+    /// However many requests arrive, running again once is enough (the list at that moment is
+    /// collected afresh each time).
     pending: HashSet<String>,
 }
 
-/// 進行中の走査（#479）。
+/// Scans in progress (#479).
 #[derive(Default)]
 pub struct OverlayScanState {
     marks: Arc<Mutex<ScanMarks>>,
 }
 
-/// 進行中の走査 1 件を表す引換券。**`Drop` で印が下りる**（#1192 の `ProbeTicket` と同じ形）。
+/// A claim ticket for one scan in progress. **The mark is released on `Drop`** (the same shape as
+/// `ProbeTicket` in #1192).
 pub(crate) struct ScanTicket {
     key: String,
     marks: Arc<Mutex<ScanMarks>>,
@@ -79,11 +88,12 @@ impl Drop for ScanTicket {
 }
 
 impl OverlayScanState {
-    /// `key` の走査を始めてよいなら引換券を返す。
+    /// Returns a claim ticket if the scan of `key` may start.
     ///
-    /// 既に走っていれば `None` を返し、**要求は保留として覚える**
-    /// （[`take_pending`](Self::take_pending) が完了後に返す）。覚えずに捨てると、走査中に
-    /// 起きた再列挙の結果が反映されない（モジュールドキュメント参照）。
+    /// If one is already running, returns `None` and **remembers the request as pending**
+    /// ([`take_pending`](Self::take_pending) returns it after completion). If it were dropped
+    /// instead of remembered, the result of a re-listing that happened during the scan would not
+    /// be reflected (see the module documentation).
     fn begin(&self, key: &str) -> Option<ScanTicket> {
         let mut marks = self.marks.lock().ok()?;
         if !marks.in_flight.insert(key.to_string()) {
@@ -96,7 +106,8 @@ impl OverlayScanState {
         })
     }
 
-    /// 走査中に `key` への再走査要求があったか。**印は取り出して消す**（1 回だけ効く）。
+    /// Whether a rescan request for `key` arrived during the scan. **The mark is taken out and
+    /// cleared** (it takes effect only once).
     fn take_pending(&self, key: &str) -> bool {
         self.marks
             .lock()
@@ -108,11 +119,11 @@ impl OverlayScanState {
 pub struct OverlayController;
 
 impl OverlayController {
-    /// 当該ペインのアクティブタブが表示しているフォルダーの状態を背景で集める。
+    /// Collects, in the background, the states of the folder shown by that pane's active tab.
     ///
-    /// **列挙が確定した後に呼ぶこと**（`apply_items_to_pane` の末尾）。走査はモデルが持つ
-    /// 全項目（絞り込みで隠れているものも含む）に対して行うので、途中の一覧に対して呼ぶと
-    /// その時点の項目ぶんしか状態が載らない。
+    /// **Call it after the listing is settled** (at the end of `apply_items_to_pane`). The scan
+    /// covers all items the model holds (including those hidden by filtering), so calling it on a
+    /// partial list puts states on only the items present at that moment.
     pub fn refresh_for_pane(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
@@ -121,58 +132,64 @@ impl OverlayController {
         Self::refresh_dir(state, &dir);
     }
 
-    /// 表示中の各フォルダーの状態を背景で集める。
+    /// Collects, in the background, the states of each displayed folder.
     ///
-    /// 起動直後（HWND 確定後）とテーマ/設定の再適用から呼ぶ。設定でバッジを後から有効にした
-    /// ときも、次のフォルダー移動を待たずに出る。
+    /// Called just after startup (once the HWND is settled) and when the theme/settings are
+    /// reapplied. Even when badges are enabled later in the settings, they appear without waiting
+    /// for the next folder navigation.
     pub fn refresh_all_panes(state: &mut WindowState) {
         for dir in Self::distinct_active_dirs(state) {
             Self::refresh_dir(state, &dir);
         }
     }
 
-    /// 1 フォルダーぶんの走査を起こす。**走査の単位はペインではなくフォルダー**。
+    /// Starts the scan of one folder. **The unit of a scan is the folder, not the pane.**
     ///
-    /// 走査結果は `dir_key` をキーに保持していてペインには依らないので、同じフォルダーを
-    /// 何ペインが表示していても投入は 1 本でよい（畳まないと、2 本目が毎回 `pending` を立てて
-    /// 結果を捨てて走らせ直す往復が終わらない）。そのぶん**対象の項目は、そのフォルダーを
-    /// 表示している全ペインぶんを合併する**——1 ペインの一覧だけを見ると、別のペインだけが
-    /// 再列挙されて新しい項目を持っている場合にその項目が走査対象から外れ、そのペインの行に
-    /// だけバッジが出ない（PR#1300 レビュー 3 巡目）。
+    /// The scan results are kept under `dir_key` and do not depend on the pane, so submitting one
+    /// scan is enough however many panes show the same folder (without deduplicating, the second
+    /// one would set `pending` every time, and the round trip of discarding the result and running
+    /// again would never end). In exchange, **the target items are the union over all panes
+    /// showing that folder** — looking at the list of just one pane would drop an item from the
+    /// scan targets when only another pane has been re-listed and holds the new item, and the
+    /// badge would be missing only on that pane's row (PR#1300 review, round 3).
     ///
-    /// 次のいずれかなら何もしない: バッジが無効（設定オフ・ハイコントラスト）／プロバイダー
-    /// 未登録／結果の届け先が未確定／一覧が空／同じフォルダーを走査中。
+    /// Does nothing in any of these cases: badges are disabled (setting off / high contrast), no
+    /// provider is registered, the destination for results is not settled, the list is empty, or
+    /// the same folder is being scanned.
     fn refresh_dir(state: &mut WindowState, dir: &VirtualPath) {
         if !state.ui.overlay_badges.is_active() || state.services.overlay_providers.is_empty() {
             return;
         }
-        // 結果の届け先が無いなら走らせない。走らせても通知は捨てられるうえ、印が立っている間は
-        // 届け先が確定した後の走査まで抑止してしまう。
+        // Do not run if there is no destination for the result. Even if run, the notification
+        // would be discarded, and while the mark is held it would suppress the scan after the
+        // destination is settled.
         let Some(hwnd) = state.ui.main_window else {
             return;
         };
         let key = dir_key(dir);
-        // **一覧を集める前に**印を取る。走査を起こす経路は重なって呼ばれるので、抑止される側で
-        // 全項目のクローンだけ作って捨てることになる（巨大フォルダーでは UI スレッドの無駄）。
+        // Take the mark **before collecting the list**. The routes that start a scan get called
+        // overlapping, so the suppressed side would clone all the items only to throw them away (a
+        // waste of the UI thread on a huge folder).
         let Some(ticket) = state.ui.overlay_scan.begin(&key) else {
-            return; // 同じフォルダーを走査中。
+            return; // The same folder is being scanned.
         };
         let items = Self::items_shown_in(state, &key);
         if items.is_empty() {
-            return; // `ticket` はここで落ち、印も下りる。
+            return; // `ticket` is dropped here, and the mark is released too.
         }
 
         let registry = Arc::clone(&state.services.overlay_providers);
         Self::spawn_scan(registry, dir.clone(), items, key, ticket, hwnd.0 as isize);
     }
 
-    /// `key` のフォルダーを表示している全ペインのアクティブタブの項目を合併する。
+    /// Merges the items of the active tabs of all panes showing the folder `key`.
     ///
-    /// 絞り込み（#642）で隠れている項目も含めて集める。隠れているだけの項目に状態を載せて
-    /// おかないと、絞り込みを解いた瞬間だけバッジの無い一覧が出る。
+    /// Items hidden by filtering (#642) are collected too. If states are not put on items that are
+    /// merely hidden, a list without badges appears for a moment as soon as the filter is cleared.
     ///
-    /// 重複はパスで畳む。同じフォルダーを表示していてもモデルの新しさはペインごとに違いうる
-    /// （片方だけ F5 した直後など）ので、**どれか 1 つを選ぶのではなく全部を足す**。
+    /// Duplicates are deduplicated by path. Even when they show the same folder, how fresh the
+    /// model is can differ per pane (e.g. right after pressing F5 in only one of them), so **all
+    /// of them are added instead of choosing just one**.
     fn items_shown_in(state: &WindowState, key: &str) -> Vec<FileItem> {
         let mut by_path: HashMap<PathBuf, FileItem> = HashMap::new();
         for pane in &state.ui.pane_manager.panes {
@@ -192,7 +209,7 @@ impl OverlayController {
         by_path.into_values().collect()
     }
 
-    /// アクティブタブが表示しているフォルダー（重複なし）。走査の投入単位。
+    /// The folders shown by the active tabs (without duplicates). The submission unit of scans.
     fn distinct_active_dirs(state: &WindowState) -> Vec<VirtualPath> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut dirs = Vec::new();
@@ -205,7 +222,8 @@ impl OverlayController {
         dirs
     }
 
-    /// 走査を背景スレッドで走らせ、結果を [`AppMessage::OverlayStatesScanned`] で戻す。
+    /// Runs the scan on a background thread and returns the result as
+    /// [`AppMessage::OverlayStatesScanned`].
     fn spawn_scan(
         registry: Arc<crate::application::overlay_provider::OverlayProviderRegistry>,
         dir: VirtualPath,
@@ -217,12 +235,13 @@ impl OverlayController {
         let spawned = std::thread::Builder::new()
             .name("nf-overlay-scan".to_string())
             .spawn(move || {
-                // シェルへ触るプロバイダー（将来のクラウド同期状態等）が COM を使えるようにする。
-                // Git のプロバイダーは使わないが、初期化は安価で、プロバイダーごとに書くと
-                // 忘れたものだけが静かに失敗する。
+                // Let providers that touch the shell (e.g. a future cloud sync state) use COM.
+                // The Git provider does not, but initialization is cheap, and writing it per
+                // provider would make only the forgotten ones fail silently.
                 let _com = crate::infrastructure::com_scope::ComScope::new();
                 let states = registry.scan(&dir, &items);
-                // 先に印を下ろす。UI が結果を受けて次の走査を起こせるようにしてから通知する。
+                // Release the mark first. Notify only after the UI can receive the result and
+                // start the next scan.
                 drop(ticket);
                 if hwnd_raw != 0 {
                     post_app_message(
@@ -236,22 +255,25 @@ impl OverlayController {
             })
             .is_ok();
         if !spawned {
-            log::warn!("[overlay] 走査スレッドを起こせなかった");
-            // `ticket` はムーブ済みでここへは来ない（`spawn` が失敗すればクロージャごと
-            // 落ちて Drop が走る）ため、印は自動で下りる。
+            log::warn!("[overlay] could not start the scan thread");
+            // `ticket` has been moved and is not reached here (if `spawn` fails, the closure is
+            // dropped as a whole and Drop runs), so the mark is released automatically.
         }
     }
 
-    /// 背景で集めた状態を表へ取り込む（[`AppMessage::OverlayStatesScanned`]）。
+    /// Ingests the states collected in the background into the table
+    /// ([`AppMessage::OverlayStatesScanned`]).
     ///
-    /// 次の 2 つは取り込まない:
+    /// The following two are not ingested:
     ///
-    /// - **走査中に移動していた**。今どのタブも表示していないフォルダーの結果を入れても誰も
-    ///   見ないうえ、表だけが育つ。
-    /// - **走査中に同じフォルダーが再列挙されていた**（保留の印がある）。この結果は再列挙より
-    ///   前の状態なので、入れると古いバッジが次の更新まで残る。捨てて集め直す。
+    /// - **The user navigated away during the scan.** Putting in the result for a folder that no
+    ///   tab currently shows is seen by no one, and only the table grows.
+    /// - **The same folder was re-listed during the scan** (a pending mark exists). This result is
+    ///   the state from before the re-listing, so putting it in would leave stale badges until the
+    ///   next update. It is discarded and collected again.
     pub fn handle_scanned(state: &mut WindowState, scanned_dir: String, states: OverlayStates) {
-        // 印は結果の採否に関わらず必ず落とす（表示していないフォルダーへ走らせ直さない）。
+        // Always drop the mark regardless of whether the result is accepted (do not rerun on a
+        // folder that is not displayed).
         let superseded = state.ui.overlay_scan.take_pending(&scanned_dir);
         let displayed = Self::displayed_dirs(state);
         if !displayed.contains(&scanned_dir) {
@@ -265,28 +287,29 @@ impl OverlayController {
             .ui
             .overlay_badges
             .set_states(scanned_dir.clone(), states);
-        // どのタブも表示しなくなったフォルダーの結果を落とす。タブを渡り歩くたびに
-        // 積み上がると、長く使うほど表が育つ。
+        // Drop the results for folders that no tab shows anymore. If they piled up every time the
+        // user moved across tabs, the table would grow the longer the app is used.
         state.ui.overlay_badges.retain_dirs(&displayed);
         Self::invalidate_views_showing(state, &scanned_dir);
     }
 
-    /// `key` のフォルダーへ走査を掛け直す。走査中に来た再列挙の要求を、走り終えた後に
-    /// 消化するための入口。
+    /// Reruns the scan on the folder `key`. The entry point for working through the re-listing
+    /// request that arrived during a scan, after the scan has finished.
     ///
-    /// 掛け直しは 1 本（[`refresh_dir`](Self::refresh_dir)）で、対象の項目はそのフォルダーを
-    /// 表示している全ペインぶんの合併になる。
+    /// The rerun is a single scan ([`refresh_dir`](Self::refresh_dir)), and the target items are
+    /// the union over all panes showing that folder.
     fn refresh_dir_by_key(state: &mut WindowState, key: &str) {
         let Some(dir) = Self::distinct_active_dirs(state)
             .into_iter()
             .find(|dir| dir_key(dir) == key)
         else {
-            return; // どのペインも表示していない（呼び出し側が確認済みなので通常は来ない）。
+            // No pane shows it (the caller has already checked, so this is not normally reached).
+            return;
         };
         Self::refresh_dir(state, &dir);
     }
 
-    /// いずれかのペイン・タブが今表示しているフォルダーの [`dir_key`] 一式。
+    /// The set of [`dir_key`]s of the folders that some pane/tab currently shows.
     fn displayed_dirs(state: &WindowState) -> HashSet<String> {
         state
             .ui
@@ -298,10 +321,10 @@ impl OverlayController {
             .collect()
     }
 
-    /// `scanned_dir` を表示しているアクティブタブのビューを描き直す。
+    /// Repaints the views of the active tabs showing `scanned_dir`.
     ///
-    /// 非アクティブタブは描かれていないので触らない（次に表へ切り替えたときに、装飾器が
-    /// 同じ表を読んで新しい状態で描く）。
+    /// Inactive tabs are not drawn, so they are left alone (when the user switches to one next,
+    /// the decorator reads the same table and draws with the new state).
     fn invalidate_views_showing(state: &WindowState, scanned_dir: &str) {
         for pane in &state.ui.pane_manager.panes {
             let tab = pane.active_tab();
@@ -367,64 +390,71 @@ mod tests {
 
     #[test]
     fn a_second_scan_of_the_same_folder_is_not_started() {
-        // 走査を起こす経路は 3 つあり短い間に重なる。押さえないと同じフォルダーに対して
-        // `git` が何本も立つ。
+        // There are three routes that start a scan, and they overlap within a short time. Without
+        // holding the mark, many `git` processes would be started for the same folder.
         let scan = OverlayScanState::default();
         let first = scan.begin("c:/repo");
-        assert!(first.is_some(), "1 本目は起きる");
+        assert!(first.is_some(), "the first one starts");
         assert!(
             scan.begin("c:/repo").is_none(),
-            "同じフォルダーへ 2 本目が起きている"
+            "a second one started on the same folder"
         );
-        // 別フォルダーは独立して起こせる。
+        // A different folder can be started independently.
         assert!(scan.begin("c:/other").is_some());
 
         drop(first);
-        assert!(scan.begin("c:/repo").is_some(), "完了後に再開できない");
+        assert!(
+            scan.begin("c:/repo").is_some(),
+            "cannot resume after completion"
+        );
     }
 
-    /// 走査中に押さえた要求を覚えていること。捨てると、走査中に起きた再列挙の結果が
-    /// 次の更新まで反映されない。
+    /// A request held during a scan is remembered. If it were dropped, the result of a
+    /// re-listing that happened during the scan would not be reflected until the next update.
     #[test]
     fn a_suppressed_request_is_remembered_once() {
         let scan = OverlayScanState::default();
         let ticket = scan.begin("c:/repo");
-        assert!(!scan.take_pending("c:/repo"), "まだ要求は来ていない");
+        assert!(!scan.take_pending("c:/repo"), "no request has arrived yet");
 
-        // 走査中に 2 回要求が来ても、走らせ直すのは 1 回で足りる。
+        // Even if a request arrives twice during the scan, running again once is enough.
         assert!(scan.begin("c:/repo").is_none());
         assert!(scan.begin("c:/repo").is_none());
         drop(ticket);
 
-        assert!(scan.take_pending("c:/repo"), "押さえた要求を覚えていない");
+        assert!(
+            scan.take_pending("c:/repo"),
+            "the held request is not remembered"
+        );
         assert!(
             !scan.take_pending("c:/repo"),
-            "印が消えていない（何度も走らせ直す）"
+            "the mark is not cleared (it reruns repeatedly)"
         );
-        // 押さえられなかったフォルダーには印が立たない。
+        // A folder that was not held gets no mark.
         assert!(!scan.take_pending("c:/other"));
     }
 
     #[test]
     fn a_dropped_ticket_releases_the_mark() {
-        // スレッドを起こせなかったときも印が残らないこと。残るとそのフォルダーは
-        // 二度と走査されない。
+        // The mark must not stay behind even when the thread could not be started. If it stayed,
+        // that folder would never be scanned again.
         let scan = OverlayScanState::default();
         drop(scan.begin("c:/repo"));
         assert!(
             scan.begin("c:/repo").is_some(),
-            "起こせなかった走査の印が残っている"
+            "the mark of the scan that could not start is left behind"
         );
     }
 
-    /// 走査中に移動していたら結果を捨てること（#1192 の `a_result_from_a_place_we_left_is_
-    /// discarded` と同じ規則）。捨てないと、今いる場所と無関係なフォルダーの結果が表へ入り、
-    /// 同名のファイルが並ぶだけで別フォルダーの状態が出る。
+    /// A result is discarded if the user navigated away during the scan (the same rule as
+    /// `a_result_from_a_place_we_left_is_discarded` in #1192). If it were not discarded, the
+    /// result for a folder unrelated to where the user is now would go into the table, and merely
+    /// having a file with the same name would show another folder's state.
     #[test]
     fn a_result_from_a_folder_we_left_is_discarded() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
 
-        let mut state = create_test_state(); // アクティブは `C:\`
+        let mut state = create_test_state(); // The active one is `C:\`
         state.ui.overlay_badges.refresh_colors(
             &ColorTokens::new(false, AccentColors::DEFAULT),
             &crate::domain::config::AppConfig::default(),
@@ -442,19 +472,19 @@ mod tests {
         registry.register(Arc::new(AlwaysModified));
         let states = registry.scan(&here_path, &items);
 
-        // どのタブも表示していないフォルダーの結果は入らない。
+        // The result for a folder that no tab shows does not go in.
         OverlayController::handle_scanned(&mut state, left.clone(), states.clone());
         assert!(decorate_in(&badges, &left, &items[0]).overlays.is_empty());
 
-        // 表示中のフォルダーの結果は入る。
+        // The result for the displayed folder goes in.
         OverlayController::handle_scanned(&mut state, here.clone(), states);
         assert_eq!(decorate_in(&badges, &here, &items[0]).overlays.len(), 1);
     }
 
-    /// 走査中に同じフォルダーが再列挙されていたら、走り終えた結果は**取り込まない**こと
-    /// （PR#1300 レビュー P2）。取り込むと、F5 やファイル操作の完了で一覧が変わったのに
-    /// 再列挙より前の Git 状態が次の更新まで残る（新規作成したファイルに未追跡バッジが
-    /// 付かない、など）。
+    /// If the same folder was re-listed during the scan, the finished result is **not ingested**
+    /// (PR#1300 review P2). If it were ingested, the Git state from before the re-listing would
+    /// remain until the next update even though the list changed through F5 or the completion of a
+    /// file operation (e.g. a newly created file gets no untracked badge).
     #[test]
     fn a_result_superseded_by_a_relisting_is_not_applied() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -476,32 +506,35 @@ mod tests {
         registry.register(Arc::new(AlwaysModified));
         let states = registry.scan(&here_path, &items);
 
-        // 走査中に同じフォルダーの再列挙が来た状況を作る（1 本目の印を立てたまま 2 本目を要求）。
+        // Create the situation where a re-listing of the same folder arrives during the scan
+        // (request a second one while the first one's mark is held).
         let ticket = state.ui.overlay_scan.begin(&here);
         assert!(ticket.is_some());
         assert!(
             state.ui.overlay_scan.begin(&here).is_none(),
-            "押さえられていない"
+            "it was not held"
         );
         drop(ticket);
 
         OverlayController::handle_scanned(&mut state, here.clone(), states.clone());
         assert!(
             decorate_in(&badges, &here, &items[0]).overlays.is_empty(),
-            "再列挙に追い越された結果を取り込んでいる"
+            "a result overtaken by a re-listing is ingested"
         );
 
-        // 保留の印は 1 回で消える。次に届いた結果は通常どおり取り込む。
+        // The pending mark is cleared after one use. The next result to arrive is ingested as
+        // usual.
         OverlayController::handle_scanned(&mut state, here.clone(), states);
         assert_eq!(decorate_in(&badges, &here, &items[0]).overlays.len(), 1);
     }
 
-    /// 走査の単位はペインではなくフォルダーであること（PR#1300 レビュー 2 巡目）。
+    /// The unit of a scan is the folder, not the pane (PR#1300 review, round 2).
     ///
-    /// 畳まないと、2 ペインが同じフォルダーを表示しているときに 2 本目の要求が毎回 `pending` を
-    /// 立て、完了のたびに結果を捨てて走らせ直す往復が終わらない（結果が一度も適用されないまま
-    /// `git` を回し続ける）。別々のフォルダーなら畳まないことも同時に見る（畳みすぎの逆向きの
-    /// 守り）。
+    /// Without deduplicating, when two panes show the same folder the second request sets
+    /// `pending` every time, and the round trip of discarding the result and running again at
+    /// every completion never ends (`git` keeps running without a result ever being applied). It
+    /// also checks that different folders are not deduplicated (the guard in the opposite
+    /// direction, against deduplicating too much).
     #[test]
     fn one_scan_per_folder_not_per_pane() {
         use crate::application::navigator::NavKind;
@@ -510,12 +543,12 @@ mod tests {
         };
 
         let mut state = create_test_state();
-        push_second_pane(&mut state); // 2 ペインとも `C:\`
+        push_second_pane(&mut state); // Both panes are `C:\`
         assert_eq!(state.ui.pane_manager.panes.len(), 2);
         assert_eq!(
             OverlayController::distinct_active_dirs(&state).len(),
             1,
-            "同じフォルダーの 2 ペインへ二重に走査を掛けている"
+            "scans are doubled up on two panes of the same folder"
         );
 
         let fs = state.services.file_system.clone();
@@ -526,16 +559,17 @@ mod tests {
         assert_eq!(
             OverlayController::distinct_active_dirs(&state).len(),
             2,
-            "別フォルダーのペインまで畳んでいる"
+            "panes of different folders are deduplicated too"
         );
     }
 
-    /// 走査の対象は、そのフォルダーを表示している**全ペインの項目の合併**であること
-    /// （PR#1300 レビュー 3 巡目）。
+    /// The scan targets are the **union of the items of all panes** showing that folder
+    /// (PR#1300 review, round 3).
     ///
-    /// どれか 1 ペインの一覧だけを見ると、別のペインだけが再列挙されて新しい項目を持っている
-    /// 場合（片方だけ F5 した直後など）にその項目が走査対象から外れ、そのペインの行にだけ
-    /// バッジが出ない。しかも保留の印は消えているので、次の更新まで直らない。
+    /// Looking at the list of just one pane would drop an item from the scan targets when only
+    /// another pane has been re-listed and holds the new item (e.g. right after pressing F5 in
+    /// only one of them), and the badge would be missing only on that pane's row. Moreover, the
+    /// pending mark has been cleared, so it is not fixed until the next update.
     #[test]
     fn the_scan_covers_items_from_every_pane_showing_the_folder() {
         use crate::presentation::windows::window_state::DirectoryListingController;
@@ -545,7 +579,7 @@ mod tests {
         use crate::tests::mocks::ui_mock::MockListView;
 
         let mut state = create_test_state();
-        push_second_pane(&mut state); // 2 ペインとも `C:\`
+        push_second_pane(&mut state); // Both panes are `C:\`
         let here = dir_key(
             state.ui.pane_manager.panes[0]
                 .active_tab()
@@ -553,16 +587,16 @@ mod tests {
                 .get_current_path(),
         );
 
-        // ペイン 0 は再列挙前の一覧、ペイン 1 だけが新しい項目を持っている。
+        // Pane 0 has the list from before the re-listing, and only pane 1 has the new item.
         attach_mock_list_view(&mut state);
         state.ui.pane_manager.panes[1].active_tab_mut().list_view =
             Some(Box::new(MockListView::new()));
         let old = vec![item("C:", "old.txt")];
         let fresh = vec![item("C:", "old.txt"), item("C:", "brand-new.txt")];
         DirectoryListingController::apply_items_to_pane(&mut state, 0, old, None, true)
-            .expect("ペイン 0 の一覧");
+            .expect("list of pane 0");
         DirectoryListingController::apply_items_to_pane(&mut state, 1, fresh, None, true)
-            .expect("ペイン 1 の一覧");
+            .expect("list of pane 1");
 
         let names: HashSet<String> = OverlayController::items_shown_in(&state, &here)
             .into_iter()
@@ -570,13 +604,14 @@ mod tests {
             .collect();
         assert!(
             names.contains("brand-new.txt"),
-            "新しい項目を持つペインの一覧が走査対象から外れている: {names:?}"
+            "the list of the pane holding the new item is missing from the scan targets: {names:?}"
         );
         assert!(names.contains("old.txt"), "{names:?}");
     }
 
-    /// 表示中のフォルダーの結果を入れるついでに、誰も見ていないフォルダーの結果を落とすこと。
-    /// タブを渡り歩くたびに積み上がると、長く使うほど表が育つ。
+    /// While putting in the result for the displayed folder, the result for folders nobody shows
+    /// is dropped. If they piled up every time the user moved across tabs, the table would grow
+    /// the longer the app is used.
     #[test]
     fn applying_a_result_also_drops_folders_nobody_shows() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -598,7 +633,7 @@ mod tests {
         let stale_items = vec![item("C:\\stale", "a.txt")];
         let mut registry = OverlayProviderRegistry::new();
         registry.register(Arc::new(AlwaysModified));
-        // 過去に走査した（が、今はどのタブも表示していない）フォルダーの結果を残しておく。
+        // Leave the result for a folder that was scanned in the past (but that no tab shows now).
         badges.set_states(stale.clone(), registry.scan(&stale_path, &stale_items));
         assert_eq!(
             decorate_in(&badges, &stale, &stale_items[0]).overlays.len(),
@@ -616,7 +651,7 @@ mod tests {
             decorate_in(&badges, &stale, &stale_items[0])
                 .overlays
                 .is_empty(),
-            "誰も表示していないフォルダーの結果が残っている"
+            "the result for a folder nobody shows is left over"
         );
         assert_eq!(
             decorate_in(&badges, &here, &here_items[0]).overlays.len(),
@@ -624,7 +659,7 @@ mod tests {
         );
     }
 
-    /// `dir` を表示しているモデルの装飾器を通した結果。
+    /// The result obtained through the decorator of the model showing `dir`.
     fn decorate_in(
         badges: &OverlayBadgeState,
         dir: &str,
@@ -641,7 +676,7 @@ mod tests {
 
     #[test]
     fn a_scan_result_shows_up_through_the_decorator() {
-        // 走査 → 表 → 装飾器 の一続きが繋がっていること。
+        // The chain scan -> table -> decorator must be connected.
         let badges = OverlayBadgeState::new();
         badges.refresh_colors(
             &ColorTokens::new(false, AccentColors::DEFAULT),
@@ -652,8 +687,9 @@ mod tests {
 
         let items = vec![item("C:\\repo", "a.txt")];
         let states = registry.scan(&dir("C:\\repo"), &items);
-        // 表のキーは `dir_key`（= `VirtualPath` の正準 URL）。生のパス文字列とは別物なので、
-        // 入れる側と引く側で必ず同じ関数を通す。
+        // The table key is `dir_key` (= the canonical URL of `VirtualPath`). It is not the raw
+        // path string, so both the putting-in side and the lookup side must go through the same
+        // function.
         let key = dir_key(&dir("C:\\repo"));
         badges.set_states(key.clone(), states);
 

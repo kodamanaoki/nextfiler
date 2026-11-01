@@ -1,40 +1,56 @@
-//! メタデータ列（#1385）で並べ替えるための全件走査。
+//! A full scan for sorting by the metadata columns (#1385).
 //!
-//! 可視範囲だけの解決（`RoleKind::Metadata` を `RolesController` が投入する経路）では、画面外の行に
-//! 値が無く並べられない（グループ化も、メタデータ条件の即時フィルターも同じ。#2570 / #2572）。ソート指定・グループ化の基準・即時フィルターのいずれかがメタデータを読むときは、表示中フォルダーの
-//! 未走査ファイルを `MetadataScanJob`（Concurrent レーン）で背景に全件読み、**完了時に 1 回だけ**
-//! [`AppMessage::MetadataScanned`] で受け取って比較キーとセル表示の両方へ配る。途中で小分けに
-//! 配らないのは、走査中に一覧が並び替わり続けるのを避けるため。
+//! Resolution of only the visible range (the route where `RolesController` submits
+//! `RoleKind::Metadata`) leaves rows outside the screen without values, so they cannot be ordered
+//! (the same goes for grouping and for an immediate filter with a metadata condition; #2570 /
+//! #2572). When any of the sort specification, the group-by role or the immediate filter reads
+//! metadata, the not-yet-scanned files of the displayed folder are all read in the background by a
+//! `MetadataScanJob` (Concurrent lane), and **only once on completion** the result is received via
+//! [`AppMessage::MetadataScanned`] and distributed to both the comparison keys and the cell
+//! display. It is not distributed in small pieces midway so that the list does not keep reordering
+//! during the scan.
 //!
-//! パターンマーク（#2578）がメタデータ条件を読むときも同じ走査を使う。表示中の行に未走査の
-//! ファイルがあれば `Tab.pending_metadata_mark` に待ちを置いて走査を起こし、**待ちを置いた後に出た
-//! 全件走査の完了で 1 回だけ** [`MetadataSortController::apply_pending_mark`] が当てる（その時点の
-//! 未走査は不一致）。待ちは同じフォルダーの再列挙では捨てず、場所が変わったときに捨てる。
+//! The same scan is used when a pattern mark (#2578) reads a metadata condition. If the displayed
+//! rows contain not-yet-scanned files, a wait is placed in `Tab.pending_metadata_mark` and a scan
+//! is started, and [`MetadataSortController::apply_pending_mark`] applies it **only once, on the
+//! completion of the full scan issued after the wait was placed** (anything unscanned at that
+//! point is a non-match). The wait is not discarded on a re-listing of the same folder, but is
+//! discarded when the location changes.
 //!
-//! タグ自動付与ルール（#2578）がメタデータ条件を持つ間も走査の需要になる。バッジ・「タグ」列は
-//! 一覧モデルの**走査済みの値**で評価するため（未走査は不一致）。ただし需要がタグのルールだけの
-//! ときは、そのルールの場所（`under`）に入るファイルだけを対象にする
-//! （`TagState::metadata_rules_apply_to`、判定は `tags_for` と同じ `scope_witness`）——場所外の
-//! フォルダーを開いただけでは読まない。ルールの編集（`TagController::persist_and_refresh`）と、タグ機能の
-//! 有効の印が決まるテーマ・設定の適用（`LayoutController::ensure_tag_rule_scans`。起動時に復元した
-//! タブの列挙はこれより先に完了する）も入口に加わる。完了時は並びが変わらなくても再描画する（バッジは行の描画で値を引くため）。
+//! While a tag auto-assignment rule (#2578) has a metadata condition, it is also a demand for a
+//! scan. This is because the badges and the "Tags" column are evaluated with the **already-scanned
+//! values** of the list model (unscanned is a non-match). However, when the tag rule is the only
+//! demand, only the files that fall under that rule's location (`under`) are targeted
+//! (`TagState::metadata_rules_apply_to`, with the same `scope_witness` that `tags_for` uses) —
+//! merely opening a folder outside the location does not read them. Editing a rule
+//! (`TagController::persist_and_refresh`) and applying the theme/settings where the tag feature's
+//! enabled mark is settled (`LayoutController::ensure_tag_rule_scans`; the listing of tabs
+//! restored at startup completes before this) also join as entries. On completion, the list is
+//! repainted even if the order does not change (because badges look up values when a row is
+//! drawn).
 //!
-//! 走査を起こすのは [`MetadataSortController::ensure_metadata_scan`] ただ 1 つで、入口は
-//! ソートの要求（`ViewSettingsController::request_sort`）、グループ化の設定
-//! （`ViewSettingsController::set_group_role`）、列挙完了（保存済みのソートかグループ基準が
-//! メタデータ）、監視差分のバッチ後、そして即時フィルター（#2572）の変更——
-//! `OmnibarController` の `on_query_changed`・保持の解除・`deactivate_inner`・`apply_held_filter`
-//! の 4 つ、パターンマークの待ち（`OmnibarController` の `mark_or_defer`、#2578）、およびタグルールの編集（`TagController::persist_and_refresh`、#2578）。フィルターはメタデータ条件の間、走査が済むまで未走査の項目を隠し（プレースホルダーは
-//! 「メタデータを読み込み中」）、完了時の `set_item_metadata` で一致項目が現れる。ストリーミングの途中バッチからは呼ばない（#533: 列挙の途中のモデルへ
-//! 値を当てない）。
+//! The only thing that starts a scan is [`MetadataSortController::ensure_metadata_scan`], and its
+//! entries are a sort request (`ViewSettingsController::request_sort`), the group-by setting
+//! (`ViewSettingsController::set_group_role`), listing completion (when the saved sort or group-by
+//! role is metadata), after a batch of watcher differences, and a change of the immediate filter
+//! (#2572) — four places in `OmnibarController`: `on_query_changed`, release of the hold,
+//! `deactivate_inner` and `apply_held_filter` — the wait of a pattern mark (`mark_or_defer` of
+//! `OmnibarController`, #2578), and the editing of tag rules
+//! (`TagController::persist_and_refresh`, #2578). While the filter has a metadata condition, it
+//! hides not-yet-scanned items until the scan is done (the placeholder is "Reading metadata…"),
+//! and matching items appear through `set_item_metadata` on completion. It is not called from
+//! intermediate batches of streaming (#533: values are not applied to a model midway through
+//! listing).
 //!
-//! ソートもグループ化もフィルターもマークの待ちもタグのルールもメタデータでないとき（メタデータ以外へ戻したとき）は、同じ入口が
-//! 飛行中の走査を取り消す——どの入口から来ても「並べるにも、グループ化するにも、絞るにもメタデータが
-//! 要らないなら走査は要らない」で一貫する。
+//! When none of the sort, grouping, filter, mark wait or tag rules is on metadata (such as when
+//! the user returned to something other than metadata), the same entry cancels the in-flight scan
+//! — whichever entry it comes from, it is consistent: "if metadata is not needed to order, to
+//! group or to narrow, no scan is needed".
 //!
-//! 一覧のモデルが別物に置き換わる経路（`ListViewOperation::set_model`）では必ず
-//! [`MetadataSortController::cancel_slot`] で飛行中の走査を捨てる——結果の安定 ID は走査を
-//! 投入したモデルのもので、新しいモデルでは別の項目を指す。
+//! On the route where the list's model is replaced by a different one
+//! (`ListViewOperation::set_model`), the in-flight scan must always be discarded with
+//! [`MetadataSortController::cancel_slot`] — the stable IDs of the result belong to the model the
+//! scan was submitted for, and in the new model they point to different items.
 //!
 //! [`AppMessage::MetadataScanned`]: crate::presentation::windows::main_window::app_message::AppMessage::MetadataScanned
 
@@ -52,10 +68,11 @@ use std::collections::{HashMap, HashSet};
 pub struct MetadataSortController;
 
 impl MetadataSortController {
-    /// `slot`（`Tab.metadata_scan`）の飛行中の走査をキャンセルして空にする。
+    /// Cancels the in-flight scan in `slot` (`Tab.metadata_scan`) and empties it.
     ///
-    /// ペインを可変借用したまま呼べるよう、`Tab` ではなくそのフィールドと `JobManager` を受ける
-    /// （`state.services` と `state.ui` は別フィールドなので同時に借りられる）。
+    /// So that it can be called while a pane is mutably borrowed, it takes that field and the
+    /// `JobManager` rather than the `Tab` (`state.services` and `state.ui` are separate fields, so
+    /// they can be borrowed at the same time).
     pub(crate) fn cancel_slot(slot: &mut Option<JobId>, job_manager: Option<&JobManager>) {
         if let Some(job_id) = slot.take()
             && let Some(jm) = job_manager
@@ -64,7 +81,7 @@ impl MetadataSortController {
         }
     }
 
-    /// `(pane_index, tab_index)` のタブの飛行中の走査をキャンセルする。
+    /// Cancels the in-flight scan of the tab at `(pane_index, tab_index)`.
     pub(crate) fn cancel_for_tab(state: &mut WindowState, pane_index: usize, tab_index: usize) {
         let jm = state.services.job_manager.as_ref();
         if let Some(tab) = state
@@ -74,15 +91,17 @@ impl MetadataSortController {
             .get_mut(pane_index)
             .and_then(|p| p.tabs.get_mut(tab_index))
         {
-            // 待ちのパターンマーク（#2578）は捨てない。同じフォルダーの再列挙（隠れたタブの
-            // 差し替えもここを通る）を越えて、完了時の走査で当てる。場所が変われば
-            // `ensure_metadata_scan` / `apply_pending_mark` の場所の照合が捨てる。
+            // Do not discard the pending pattern mark (#2578). It is carried across a re-listing
+            // of the same folder (the replacement of a hidden tab also passes through here) and
+            // applied by the scan at completion. If the location changes, the location check in
+            // `ensure_metadata_scan` / `apply_pending_mark` discards it.
             Self::cancel_slot(&mut tab.metadata_scan, jm);
         }
     }
 
-    /// `view_id` を持つタブの飛行中の走査をキャンセルする。タブ／ペインを閉じる経路用。
-    /// タブが既に取り除かれていれば何もしない（結果は `handle_scanned` が view_id 不明で捨てる）。
+    /// Cancels the in-flight scan of the tab that has `view_id`. For the routes that close a
+    /// tab/pane. Does nothing if the tab has already been removed (`handle_scanned` discards the
+    /// result because the view_id is unknown).
     pub(crate) fn cancel_for_view(state: &mut WindowState, view_id: ViewId) {
         let jm = state.services.job_manager.as_ref();
         if let Some(tab) = state
@@ -98,20 +117,23 @@ impl MetadataSortController {
         }
     }
 
-    /// `(pane_index, tab_index)` のタブの一覧が**メタデータで並べられるべき**なのに値が揃っていない
-    /// とき、未走査のファイルを全件走査へ投入する。
+    /// When the list of the tab at `(pane_index, tab_index)` **should be ordered by metadata** but
+    /// the values are not all there, submits the not-yet-scanned files to a full scan.
     ///
-    /// 投入するのは、ソート指定（主キーか副キー）・グループ化の基準・即時フィルター・待ちの
-    /// パターンマーク（#2578）・メタデータ条件のタグルール（#2578。この場合は場所に入る
-    /// ファイルだけ）のいずれかがメタデータを読み、未走査の行があり、かつそのタブに飛行中の走査が無いときだけ。どれもメタデータを
-    /// 要らなければ飛行中の走査を取り消す。ストリーミング列挙の最中は投入しない。
+    /// It submits only when any of the sort specification (primary or secondary key), the group-by
+    /// role, the immediate filter, the pending pattern mark (#2578) and the tag rules with a
+    /// metadata condition (#2578; in this case only the files that fall under the location) reads
+    /// metadata, there are not-yet-scanned rows, and that tab has no in-flight scan. If none needs
+    /// metadata, the in-flight scan is canceled. It does not submit during a streaming listing.
     ///
-    /// **待ちのパターンマーク（#2578）の受け皿もここ 1 か所に置く。** 待ちが残っているのに、走査も
-    /// ストリーミング列挙も無い（未走査が 0 件・読める対象が 0 件で走査が出なかった）なら、今ある
-    /// 値で当てて消費する。走査が出ないまま待ちを残すと、後でファイルが増えたときに古い操作が
-    /// 新しいファイルへ当たる（同じフォルダーの再列挙で空になった場合など。PR#2616 レビュー）。
-    /// 入口（列挙完了・監視差分・走査完了・マークの確定）はすべてここを通るので、経路ごとに受け皿を
-    /// 置かない。
+    /// **The receiver for the pending pattern mark (#2578) is also placed in this one spot.** If a
+    /// wait remains although there is neither a scan nor a streaming listing (zero unscanned
+    /// items, or zero readable targets so that no scan was issued), it is applied with the values
+    /// available now and consumed. If the wait were left without a scan being issued, a stale
+    /// operation would hit new files when files are added later (e.g. when the folder became empty
+    /// through a re-listing of the same folder; PR#2616 review). All entries (listing completion,
+    /// watcher differences, scan completion and mark confirmation) pass through here, so a
+    /// receiver is not placed per route.
     pub(crate) fn ensure_metadata_scan(
         state: &mut WindowState,
         pane_index: usize,
@@ -134,9 +156,11 @@ impl MetadataSortController {
         }
     }
 
-    /// [`ensure_metadata_scan`](Self::ensure_metadata_scan) の本体（走査の投入と取り消し）。
+    /// The body of [`ensure_metadata_scan`](Self::ensure_metadata_scan) (submitting and canceling
+    /// the scan).
     fn submit_scan_if_needed(state: &mut WindowState, pane_index: usize, tab_index: usize) {
-        // 別の場所で置かれた待ちのマーク（#2578）は、需要に数える前に捨てる。
+        // A pending mark (#2578) placed at a different location is discarded before it is counted
+        // as demand.
         Self::drop_stale_pending_mark(state, pane_index, tab_index);
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
@@ -153,27 +177,34 @@ impl MetadataSortController {
         let Some(lv) = tab.list_view.as_ref() else {
             return;
         };
-        // ソートは要求済みのものを見る（背景ソートの飛行中は、モデルの指定がまだ古い）。グループ化と
-        // 即時フィルター（#2572）はモデルの値が正しい。モデルのソートを含めて判定すると、飛行中に
-        // メタデータ以外へ戻したとき古いソートを根拠に走査が止まらない。
-        // どれもメタデータでないなら走査は要らない。飛行中のものは（メタデータ列を
-        // 押してすぐ別の列へ戻した場合など）読み続けても完了時に無関係の背景ソートを捨てさせるだけなので止める。
+        // For the sort, look at the requested one (while a background sort is in flight, the
+        // model's specification is still stale). For grouping and the immediate filter (#2572),
+        // the model's values are correct. If the model's sort were included in the decision, then
+        // when the user returned to something other than metadata during the flight, the scan would
+        // not stop because of the stale sort.
+        // If none of them is metadata, no scan is needed. An in-flight one is stopped (for example
+        // when a metadata column was pressed and the user went right back to another column),
+        // because continuing to read would only make the completion discard an unrelated background
+        // sort.
         let grouped_by_metadata = matches!(lv.group_role(), Some(SortRole::Metadata(_)));
-        // パターンマークの待ち（#2578）も需要。数えないと、待っている走査を「需要なし」で取り消す。
+        // The wait of a pattern mark (#2578) is also demand. If it were not counted, the scan being
+        // waited for would be canceled as "no demand".
         let list_need = lv.current_sort().has_metadata_role()
             || grouped_by_metadata
             || lv.filter_reads_metadata()
             || tab.pending_metadata_mark.is_some();
-        // タグ自動付与ルールがメタデータ条件を持つ間（#2578）もタグの需要。ただしこちらだけが
-        // 需要のときは、ルールの場所に入るファイルだけを対象にする（下の絞り込み）。
+        // While a tag auto-assignment rule has a metadata condition (#2578), that is also demand
+        // from tags. However, when this is the only demand, only the files that fall under the
+        // rule's location are targeted (the narrowing below).
         let tag_need = state.ui.tags.has_metadata_rules();
         if !list_need && !tag_need {
             Self::cancel_for_tab(state, pane_index, tab_index);
             return;
         }
         let current = tab.navigator.get_current_path().clone();
-        // 需要がタグのルールだけなら、そのルールが効きうる未走査のファイルがこの一覧に無いときは
-        // 需要なしと同じ（並べ替えをメタデータから戻したときなど、飛行中の全件走査を取り消す）。
+        // If the tag rules are the only demand and this list has no not-yet-scanned file the rule
+        // could affect, it is the same as no demand (such as when the sort was returned from
+        // metadata; the in-flight full scan is canceled).
         if !list_need {
             let unscanned: HashSet<usize> = lv.unscanned_metadata_ids().into_iter().collect();
             let tags = &state.ui.tags;
@@ -199,14 +230,17 @@ impl MetadataSortController {
             return;
         }
         let mut targets: Vec<MetadataScanTarget> = Vec::new();
-        // フィルターに依らず全項目を見る（並びはフィルターと無関係なモデル全体の順序）。
+        // Look at all items regardless of the filter (the order is the order of the whole model,
+        // unrelated to the filter).
         let tags = &state.ui.tags;
         lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
             if !unscanned.contains(&stable_id) {
                 return;
             }
-            // 需要がタグのルールだけなら、値を読んでもタグが変わらないファイル（場所の外・名前などの
-            // 安い条件で落ちる）は読まない。判定は `tags_for` と同じ証人・同じ条件で行う。
+            // If the tag rules are the only demand, files whose tags would not change even if the
+            // values were read (those dropped by cheap conditions such as being outside the
+            // location or the name) are not read. The decision uses the same witness and the same
+            // conditions as `tags_for`.
             if !list_need
                 && !tags.metadata_rules_apply_to(
                     crate::application::navigator::scope_witness(&current, item).as_deref(),
@@ -215,7 +249,8 @@ impl MetadataSortController {
             {
                 return;
             }
-            // サムネイルの要求サイズはメタデータの解決に関係しない（0 以下＝既定）。
+            // The requested thumbnail size is irrelevant to metadata resolution (0 or less = the
+            // default).
             if let Some(role) = build_role_item(stable_id, item, &current, 0, None) {
                 targets.push(MetadataScanTarget {
                     stable_id,
@@ -237,24 +272,28 @@ impl MetadataSortController {
         );
         let tab = &mut state.ui.pane_manager.panes[pane_index].tabs[tab_index];
         tab.metadata_scan = Some(job_id);
-        // 待ちのマーク（#2578）があれば `list_need` が真なので、これは全件走査。待ちはこの完了で
-        // 当てる。ここへ来るのは飛行中の走査が無いときだけなので、前の待ち先は完了したか（完了なら
-        // 待ちは当たって消えている）取り消された（再列挙・出し直し）かのどちらか——いずれにせよ
-        // 待ち先を今出した走査へ付け替える。古い待ち先のまま残すと、以後のどの完了でも当たらない。
+        // If there is a pending mark (#2578), `list_need` is true, so this is a full scan. The wait
+        // is applied on this completion. We reach here only when there is no in-flight scan, so the
+        // previous wait target either completed (in which case the wait was applied and is gone) or
+        // was canceled (re-listing, reissue) — either way, the wait target is rebound to the scan
+        // just issued. If it were left at the old target, no later completion would ever apply it.
         if let Some(pending) = tab.pending_metadata_mark.as_mut() {
             pending.awaiting = Some(job_id);
         }
     }
 
-    /// 全タブの飛行中の走査を取り消し、[`ensure_metadata_scan`](Self::ensure_metadata_scan) で
-    /// 投入し直す。窓ハンドルの確定直後（`notifier.set_hwnd` の後）に 1 度だけ呼ぶ。
+    /// Cancels the in-flight scans of all tabs and resubmits them with
+    /// [`ensure_metadata_scan`](Self::ensure_metadata_scan). Called exactly once, right after the
+    /// window handle is settled (after `notifier.set_hwnd`).
     ///
-    /// 完了通知は窓ハンドルが確定する前だと黙って捨てられる（`notify_metadata_scanned` は
-    /// HWND=0 で何もしない）。起動時は保存済みのメタデータ並べ替え（#1385）の初期列挙と、
-    /// メタデータ条件のタグルール（#2578）のテーマ適用がどちらも確定前に走査を出すので、
-    /// 小さいフォルダーだと確定前に完了して通知が失われ、`Tab.metadata_scan` が埋まったまま
-    /// 以降の投入も止まる（#2578 の実機検証で、起動時に復元したタブのバッジが出ない回として
-    /// 観測）。確定後に出し直せば必ず届く。
+    /// A completion notification is silently discarded if the window handle is not yet settled
+    /// (`notify_metadata_scanned` does nothing when HWND=0). At startup, both the initial listing
+    /// of the saved metadata sort (#1385) and the theme application of the tag rules with a
+    /// metadata condition (#2578) issue scans before the handle is settled, so for a small folder
+    /// the scan completes before then and the notification is lost, and with `Tab.metadata_scan`
+    /// left occupied, later submissions stop too (observed in the real-machine verification of
+    /// #2578 as the case where badges on tabs restored at startup did not appear). Reissuing after
+    /// it is settled always gets through.
     pub(crate) fn resubmit_all_scans(state: &mut WindowState) {
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             for tab_index in 0..state.ui.pane_manager.panes[pane_index].tabs.len() {
@@ -266,10 +305,12 @@ impl MetadataSortController {
         }
     }
 
-    /// 待ちのパターンマーク（#2578）が置かれた場所と今の場所が違えば捨てる。
+    /// Discards the pending pattern mark (#2578) if the location where it was placed differs from
+    /// the current location.
     ///
-    /// 待ちはモデルの差し替え（同じフォルダーの再列挙）では捨てないので、移動した後に残った待ちを
-    /// 別のフォルダーへ当てないための関門。
+    /// The wait is not discarded on a model replacement (a re-listing of the same folder), so this
+    /// is the gate that keeps a wait left over after the user navigated away from being applied to
+    /// a different folder.
     fn drop_stale_pending_mark(state: &mut WindowState, pane_index: usize, tab_index: usize) {
         if let Some(tab) = state
             .ui
@@ -284,10 +325,12 @@ impl MetadataSortController {
         }
     }
 
-    /// 待ちのパターンマーク（`Tab.pending_metadata_mark`、#2578）を取り出して当てる。
+    /// Takes out and applies the pending pattern mark (`Tab.pending_metadata_mark`, #2578).
     ///
-    /// 生入力を解析し直し（読めなければ黙って捨てる——置いた時点で解析済みなので通常は起きない）、
-    /// `toggle` なら集合トグル、そうでなければ `spec` の動作で当てる。その時点で未走査の行は不一致。
+    /// It re-parses the raw input (silently discarding it if it cannot be read — it was already
+    /// parsed when it was placed, so this does not normally happen), and applies it as a set
+    /// toggle if `toggle`, otherwise with the behavior of `spec`. Rows still unscanned at that
+    /// point are non-matches.
     pub(crate) fn apply_pending_mark(state: &mut WindowState, pane_index: usize, tab_index: usize) {
         Self::drop_stale_pending_mark(state, pane_index, tab_index);
         let Some(pending) = state
@@ -320,12 +363,16 @@ impl MetadataSortController {
         StatusUiController::update_status_bar(state);
     }
 
-    /// 走査の完了（`AppMessage::MetadataScanned`）を受けて、結果を比較キーとセル表示へ配る。
+    /// Receives the completion of a scan (`AppMessage::MetadataScanned`) and distributes the
+    /// result to the comparison keys and the cell display.
     ///
-    /// 捨てるもの: `Tab.metadata_scan` が `job_id` と一致しない結果（移動・タブを閉じた後・
-    /// キャンセル済み）、走査中に更新された項目（今のモデルの `last_modified` が投入時と違う）、
-    /// 今のモデルに無い ID（即時フィルターで隠れた行は、フィルターに依らず走査対象で結果も載る）。更新された項目は未走査のまま残り、最後の
-    /// [`ensure_metadata_scan`](Self::ensure_metadata_scan) が読み直す。
+    /// What is discarded: results where `Tab.metadata_scan` does not match `job_id` (after
+    /// navigating away, after the tab was closed, or already canceled), items that were updated
+    /// during the scan (the current model's `last_modified` differs from that at submission), and
+    /// IDs not in the current model (rows hidden by the immediate filter are scan targets
+    /// regardless of the filter, and their results are applied too). Updated items remain
+    /// unscanned and the final [`ensure_metadata_scan`](Self::ensure_metadata_scan) reads them
+    /// again.
     pub(crate) fn handle_scanned(state: &mut WindowState, completion: MetadataScanCompletion) {
         let MetadataScanCompletion {
             job_id,
@@ -361,10 +408,11 @@ impl MetadataSortController {
             let Some(lv) = tab.list_view.as_ref() else {
                 return;
             };
-            // 今のモデル上の更新日時とパス。走査を投入した時点と違う項目は、走査中に更新か
-            // リネームされている（リネームは安定 ID も更新日時も保つので、パスでしか分からない。
-            // 旧パスの読み取りは失敗して `None` になり、それを新しい名前の「値なし」として載せると
-            // 比較キーが `Scanned(None)` で固まり、読み直されない）。
+            // The modified time and path on the current model. An item that differs from the time
+            // of submission was updated or renamed during the scan (a rename keeps both the stable
+            // ID and the modified time, so it can be told only by the path. Reading the old path
+            // fails and gives `None`, and if that were put as the "no value" of the new name, the
+            // comparison key would stick at `Scanned(None)` and never be read again).
             let mut now: HashMap<usize, (Option<std::time::SystemTime>, std::path::PathBuf)> =
                 HashMap::new();
             lv.for_each_unfiltered_item_with_id(&mut |stable_id, item| {
@@ -381,15 +429,17 @@ impl MetadataSortController {
             if accepted.is_empty() {
                 None
             } else {
-                // 表示（6 列のセル）。可視範囲の解決と同じ関数を通す。
+                // The display (the cells of 6 columns). It goes through the same function as the
+                // resolution of the visible range.
                 for (stable_id, metadata) in &accepted {
                     apply_metadata_cells(lv.as_ref(), *stable_id, metadata.as_deref());
                 }
-                // 比較キー。並びが変わったら true。
+                // The comparison keys. True if the order changed.
                 let reordered = Some(lv.apply_item_metadata(&accepted));
-                // 値を受け取った行があれば、並びが変わらなくても再描画する。メタデータ条件の
-                // タグ自動付与ルール（#2578）のバッジは行の描画で値を引くので、並びが動かないと
-                // 走査前のまま古い表示が残る。
+                // If any row received a value, repaint even if the order does not change. The
+                // badges of tag auto-assignment rules with a metadata condition (#2578) look up
+                // values when a row is drawn, so unless the order moves, the stale display from
+                // before the scan would remain.
                 lv.invalidate();
                 reordered
             }
@@ -398,29 +448,35 @@ impl MetadataSortController {
         if reordered.is_some()
             && state.ui.pane_manager.panes[pane_index].active_tab_index() == tab_index
         {
-            // 詳細タブ（#1507）のタグのチップも、走査済みの値で効き始めたルール由来のタグを
-            // 出すよう組み直す（一覧のバッジは再描画で出るが、チップは組んだ時点の内容のまま）。
+            // Rebuild the tag chips of the Details tab (#1507) too, so that they show tags from
+            // rules that started to take effect with the scanned values (the list's badges appear
+            // on repaint, but the chips stay as they were when built).
             super::PreviewController::refresh_info(state);
         }
         if let Some(reordered) = reordered {
-            // 世代は並び替えが起きたかに関わらず進める。5 万件超で背景ソート（#540 経路B）が飛行中だと、
-            // そのジョブは値を載せる前のキーのスナップショットで並べており、据え置くと計算を反映しない
-            // order がモデルへ被さる（`FolderSizeController::apply_to_size_column` と同じ扱い）。
+            // Advance the generation regardless of whether a reorder happened. If a background sort
+            // (#540 route B) is in flight on more than 50,000 items, that job ordered using a
+            // snapshot of the keys from before the values were put in, and if the generation were
+            // left alone, an order that does not reflect the computation would be laid over the
+            // model (the same treatment as `FolderSizeController::apply_to_size_column`).
             state.ui.pane_manager.panes[pane_index].tabs[tab_index].bump_sort_generation();
             let is_active = state.ui.pane_manager.panes[pane_index].active_tab_index() == tab_index;
             if reordered && is_active {
-                // 表示順が変わったので解決層の並びも取り直す（`apply_sort_sync` と同じ後始末）。
+                // The display order changed, so re-fetch the order of the resolution layer too
+                // (the same cleanup as `apply_sort_sync`).
                 RolesController::seed_roles_updater_for_pane(state, pane_index);
-                // 即時フィルターのメタデータ条件では、走査完了で可視件数が変わる（#2572）。
-                // 状態バーの件数も取り直す。
+                // With the metadata condition of an immediate filter, the visible count changes on
+                // scan completion (#2572). Re-fetch the status bar's count too.
                 StatusUiController::update_status_bar(state);
             }
         }
 
-        // 待っていたパターンマーク（#2578）は、待っていた全件走査の完了なら値を載せた直後に 1 回
-        // だけ当てる。再走査の前に取り出す——ここで残すと、更新された項目の読み直しが終わるまで
-        // 待たされ続ける。待ちを置く前から飛んでいた走査の完了では当てない（タグルールの場所で
-        // 絞った走査だと、場所外の行が未走査のまま不一致で確定する）。
+        // The pattern mark that was waiting (#2578) is applied exactly once, right after the values
+        // are put in, if this is the completion of the full scan it was waiting for. It is taken
+        // out before the rescan — if it were left here, it would keep waiting until the re-reading
+        // of updated items finishes. It is not applied on the completion of a scan that was already
+        // in flight before the wait was placed (for a scan narrowed by a tag rule's location, rows
+        // outside the location would be settled as non-matches while still unscanned).
         let awaited = state.ui.pane_manager.panes[pane_index].tabs[tab_index]
             .pending_metadata_mark
             .as_ref()
@@ -429,8 +485,9 @@ impl MetadataSortController {
             Self::apply_pending_mark(state, pane_index, tab_index);
         }
 
-        // 走査中に増えた未走査分（監視差分・更新された項目）を拾う。待ちが残っていれば、ここで
-        // 出る全件走査がその待ち先になり、もう走査が出なければ `ensure` が今ある値で当てる。
+        // Pick up the unscanned items that increased during the scan (watcher differences, updated
+        // items). If a wait remains, the full scan issued here becomes its wait target, and if no
+        // more scan is issued, `ensure` applies it with the values available now.
         Self::ensure_metadata_scan(state, pane_index, tab_index);
     }
 }
@@ -480,23 +537,25 @@ mod tests {
         )
     }
 
-    /// モックの実モデルと 6 列のセルを、`Box` へ入れた後も覗くための観測ハンドル。
+    /// Observation handles for peeking at the mock's real model and the cells of 6 columns even
+    /// after they are put into a `Box`.
     struct Fixture {
         state: WindowState,
         probe: Arc<ScanProbe>,
         model: std::rc::Rc<std::cell::RefCell<Option<Box<dyn ItemModel>>>>,
         cells: crate::presentation::windows::window_state::pane_test_support::CellTextsHandle,
-        /// モックのチェック行（表示 index）。
+        /// The mock's checked rows (display index).
         checked: Arc<std::sync::Mutex<Vec<i32>>>,
-        /// モックの呼び出し記録（`invalidate` など）。
+        /// The mock's call record (`invalidate` and so on).
         calls: Arc<std::sync::Mutex<Vec<String>>>,
-        /// モックに最後に立てられたプレースホルダー。
+        /// The placeholder most recently set on the mock.
         placeholder:
             Arc<std::sync::Mutex<crate::presentation::itemviews::item_list_view::ViewPlaceholder>>,
     }
 
     impl Fixture {
-        /// `items` を列挙完了の経路（`apply_items_to_pane`）で載せた、実 `JobManager` つきの状態。
+        /// A state with a real `JobManager`, with `items` put in through the listing-completion
+        /// route (`apply_items_to_pane`).
         fn new(items: Vec<FileItem>, titles: &[(&str, &str)], gated: bool) -> Self {
             let mut state = create_test_state();
             let mock = MockListView::new();
@@ -521,7 +580,7 @@ mod tests {
             }
         }
 
-        /// チェックされている行の名前（表示順）。
+        /// The names of the checked rows (in display order).
         fn checked_names(&self) -> Vec<String> {
             let names = self.names();
             let mut idx: Vec<usize> = self
@@ -543,7 +602,7 @@ mod tests {
             ViewSettingsController::request_sort(&mut self.state, 0, spec);
         }
 
-        /// 実モデルの表示順の名前。
+        /// The names in the real model's display order.
         fn names(&self) -> Vec<String> {
             let guard = self.model.borrow();
             let model = guard.as_deref().expect("model");
@@ -566,11 +625,13 @@ mod tests {
         }
     }
 
-    /// メタデータでソートすると走査が 1 本投入され、連続で要求しても 2 本目は出ない。名前ソートでは
-    /// 出ない。ディレクトリは対象に入らない（作成時から走査済み）。
+    /// Sorting by metadata submits one scan, and a second one is not issued even when requested
+    /// repeatedly. A name sort does not issue one. Directories are not targets (they are scanned
+    /// from creation).
     ///
-    /// 落ちる条件: 入口（`request_sort`）が呼ばない／飛行中の判定が無い（2 回目の要求で JobId が
-    /// 替わり、ファイルが 2 度解決される）／ソート指定を見ない（名前ソートでも投入される）。
+    /// Fails when: the entry (`request_sort`) does not call it / there is no in-flight check (the
+    /// JobId changes on the second request and the files are resolved twice) / it does not look at
+    /// the sort specification (a scan is submitted even for a name sort).
     #[test]
     fn request_sort_by_metadata_submits_one_scan() {
         let mut f = Fixture::new(
@@ -585,15 +646,18 @@ mod tests {
         );
 
         f.request(SortSpec::single(SortRole::Name, true));
-        assert_eq!(f.tab().metadata_scan, None, "名前ソートでは走査しない");
+        assert_eq!(f.tab().metadata_scan, None, "no scan for a name sort");
 
         f.request(SortSpec::single(TITLE, false));
-        let first = f.tab().metadata_scan.expect("メタデータソートで走査が出る");
+        let first = f
+            .tab()
+            .metadata_scan
+            .expect("a metadata sort issues a scan");
         f.request(SortSpec::single(ARTIST, false));
         assert_eq!(
             f.tab().metadata_scan,
             Some(first),
-            "飛行中に再び要求しても 2 本目は出ない"
+            "a second one is not issued even if requested again during the flight"
         );
 
         wait_until_jobs_idle(&f.state);
@@ -602,17 +666,21 @@ mod tests {
         assert_eq!(
             asked,
             vec!["a.txt", "b.txt", "c.txt"],
-            "未走査のファイルだけを 1 度ずつ読む（ディレクトリは読まない）"
+            "only the not-yet-scanned files are read, once each (directories are not read)"
         );
         let done = f.probe.take_done();
-        assert_eq!(done.len(), 1, "完了通知は 1 回だけ");
+        assert_eq!(
+            done.len(),
+            1,
+            "the completion notification is sent only once"
+        );
         assert_eq!(done[0].job_id, first);
     }
 
-    /// 名前ソートのままメタデータでグループ化すると、走査が 1 本投入される。
+    /// Grouping by metadata while keeping the name sort submits one scan.
     ///
-    /// 落ちる条件: `set_group_role` が走査を起こさない（グループ化だけでは値が揃わず、全件が
-    /// 「値なし」の 1 グループのまま固まる）。
+    /// Fails when: `set_group_role` does not start a scan (grouping alone does not gather the
+    /// values, and all items stay stuck in a single "no value" group).
     #[test]
     fn grouping_by_metadata_submits_scan() {
         let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
@@ -620,19 +688,19 @@ mod tests {
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "前提: 名前ソートでは走査しない"
+            "precondition: no scan for a name sort"
         );
 
         ViewSettingsController::set_group_role(&mut f.state, Some(ARTIST));
 
         assert!(
             f.tab().metadata_scan.is_some(),
-            "メタデータでグループ化すると走査が出る"
+            "grouping by metadata issues a scan"
         );
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 保持フィルターを `held` にして入口（`apply_held_filter`）を通す。
+    /// Sets the held filter to `held` and passes through the entry (`apply_held_filter`).
     fn hold(f: &mut Fixture, held: &str) {
         f.state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -640,10 +708,10 @@ mod tests {
         OmnibarController::apply_held_filter(&mut f.state, 0);
     }
 
-    /// 名前ソートのままメタデータ条件のフィルターを掛けると、走査が 1 本投入される。
+    /// Applying a filter with a metadata condition while keeping the name sort submits one scan.
     ///
-    /// 落ちる条件: フィルターの入口が `ensure_metadata_scan` を呼ばない／起動条件がフィルターを
-    /// 見ない（未走査の項目が隠れたまま固まる）。
+    /// Fails when: the filter's entry does not call `ensure_metadata_scan` / the start condition
+    /// does not look at the filter (not-yet-scanned items stay hidden and stuck).
     #[test]
     fn metadata_filter_submits_scan() {
         let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
@@ -651,22 +719,24 @@ mod tests {
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "前提: 名前ソートでは走査しない"
+            "precondition: no scan for a name sort"
         );
 
         hold(&mut f, "title:a");
 
         assert!(
             f.tab().metadata_scan.is_some(),
-            "メタデータ条件のフィルターで走査が出る"
+            "a filter with a metadata condition issues a scan"
         );
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 保持を解除すると（ソート・グループも非メタデータなら）飛行中の走査を取り消す。
+    /// Releasing the hold cancels the in-flight scan (if the sort and grouping are non-metadata
+    /// too).
     ///
-    /// 落ちる条件: 解除の入口が `ensure_metadata_scan` を呼ばない／取り消し条件がフィルターを
-    /// 読み違える（不要な走査が最後まで読み、完了通知が出る）。
+    /// Fails when: the release entry does not call `ensure_metadata_scan` / the cancel condition
+    /// misreads the filter (the unneeded scan reads to the end and a completion notification is
+    /// sent).
     #[test]
     fn clearing_metadata_filter_cancels_scan() {
         let mut f = Fixture::new(
@@ -675,7 +745,10 @@ mod tests {
             true,
         );
         hold(&mut f, "title:a");
-        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "precondition: the scan is in flight"
+        );
         f.probe.wait_until_asked(1);
 
         assert!(OmnibarController::release_held_filter(
@@ -683,20 +756,22 @@ mod tests {
             HWND::default()
         ));
 
-        assert_eq!(f.tab().metadata_scan, None, "解除で走査を取り消す");
+        assert_eq!(f.tab().metadata_scan, None, "the release cancels the scan");
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
         assert!(
             f.probe.take_done().is_empty(),
-            "取り消された走査は通知しない"
+            "a canceled scan sends no notification"
         );
     }
 
-    /// メタデータ条件のフィルターで可視 0 件のまま走査ジョブが panic すると（#2646）、一覧の
-    /// 「メタデータを読み込み中」を失敗表示へ切り替える。走査は再投入しない。
+    /// If the scan job panics while the filter with a metadata condition has zero visible items
+    /// (#2646), the list's "Reading metadata…" is switched to a failure display. The scan is not
+    /// resubmitted.
     ///
-    /// 落ちる条件: panic の完了で `metadata_scan` を外すだけにする——「読み込み中」はキーに
-    /// `Unscanned` が残るかで決まるので、完了しない待ち表示が残る（PR#2654 レビュー P2）。
+    /// Fails when: the panic's completion merely clears `metadata_scan` — "reading" is decided by
+    /// whether `Unscanned` remains in the key, so a wait display that never completes would remain
+    /// (PR#2654 review P2).
     #[test]
     fn metadata_scan_panic_turns_filter_wait_into_error() {
         use crate::presentation::itemviews::item_list_view::ViewPlaceholder;
@@ -708,13 +783,16 @@ mod tests {
             true,
         );
         hold(&mut f, "title:a");
-        let job = f.tab().metadata_scan.expect("前提: 走査が飛行中");
+        let job = f
+            .tab()
+            .metadata_scan
+            .expect("precondition: the scan is in flight");
         assert!(
             f.model
                 .borrow()
                 .as_deref()
                 .is_some_and(|m| m.filter_awaits_metadata()),
-            "前提: フィルターが未走査の項目を待っている"
+            "precondition: the filter is waiting for not-yet-scanned items"
         );
 
         FileOperationController::handle_file_op_complete(
@@ -735,7 +813,11 @@ mod tests {
             },
         );
 
-        assert_eq!(f.tab().metadata_scan, None, "待ちを外し、再投入しない");
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "the wait is cleared and nothing is resubmitted"
+        );
         assert!(
             matches!(
                 &*f.placeholder.lock().unwrap(),
@@ -745,16 +827,17 @@ mod tests {
                     )
                     .message_key()
             ),
-            "読み込み中を失敗表示へ切り替える"
+            "the reading display is switched to a failure display"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// `title:` フィルター中に走査が完了すると、一致する項目だけが可視になる（走査前は全件隠れる）。
+    /// When a scan completes during a `title:` filter, only the matching items become visible
+    /// (before the scan, all are hidden).
     ///
-    /// 落ちる条件: 完了時にフィルターを評価し直さない（未走査のまま全件隠れ続ける）／値の有無を
-    /// 見ずに全件通す。
+    /// Fails when: the filter is not re-evaluated on completion (all stay hidden as unscanned) /
+    /// everything is passed without looking at whether a value exists.
     #[test]
     fn scan_completion_reveals_metadata_filter_matches() {
         let mut f = Fixture::new(
@@ -763,10 +846,13 @@ mod tests {
             false,
         );
         hold(&mut f, "title:alp");
-        assert!(f.names().is_empty(), "走査前は未走査の項目が全部隠れる");
+        assert!(
+            f.names().is_empty(),
+            "before the scan, all not-yet-scanned items are hidden"
+        );
 
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         let _ =
             crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write(
             );
@@ -775,19 +861,21 @@ mod tests {
         assert_eq!(
             f.names(),
             vec!["a.txt", "c.txt"],
-            "一致する項目だけが現れる"
+            "only the matching items appear"
         );
-        // 可視件数が変わったので状態バーの Part 0 を書き直している（修正を外すと None）。
+        // The visible count changed, so Part 0 of the status bar was rewritten (None if the fix is
+        // removed).
         assert!(
             crate::presentation::windows::window_state::status_ui_controller::take_last_part0_write()
                 .is_some(),
-            "走査完了で可視件数が変わったら状態バーを更新する"
+            "update the status bar when the visible count changes on scan completion"
         );
     }
 
-    /// グループ化がメタデータの間は、ソートをメタデータ以外へ戻しても走査を取り消さない。
+    /// While grouping is on metadata, returning the sort to non-metadata does not cancel the scan.
     ///
-    /// 落ちる条件: 取り消しの判定がソートだけを見る（グループ化の走査がソート操作で消える）。
+    /// Fails when: the cancel decision looks only at the sort (the grouping's scan disappears on a
+    /// sort operation).
     #[test]
     fn sorting_away_keeps_scan_while_grouped_by_metadata() {
         let mut f = Fixture::new(
@@ -796,7 +884,7 @@ mod tests {
             true,
         );
         ViewSettingsController::set_group_role(&mut f.state, Some(ARTIST));
-        let first = f.tab().metadata_scan.expect("グループ化で走査が出る");
+        let first = f.tab().metadata_scan.expect("grouping issues a scan");
         f.probe.wait_until_asked(1);
 
         f.request(SortSpec::single(TITLE, false));
@@ -805,16 +893,16 @@ mod tests {
         assert_eq!(
             f.tab().metadata_scan,
             Some(first),
-            "グループ化がメタデータなら、ソートを戻しても走査は続く"
+            "if grouping is on metadata, the scan continues even when the sort is returned"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// メタデータのグループ化を解除すると（ソートも非メタデータなら）飛行中の走査を取り消す。
+    /// Clearing metadata grouping cancels the in-flight scan (if the sort is non-metadata too).
     ///
-    /// 落ちる条件: `set_group_role` が `ensure_metadata_scan` を呼ばない／解除で取り消さない
-    /// （不要な走査が最後まで読み、完了通知が出る）。
+    /// Fails when: `set_group_role` does not call `ensure_metadata_scan` / does not cancel on
+    /// clearing (the unneeded scan reads to the end and a completion notification is sent).
     #[test]
     fn clearing_metadata_group_cancels_scan() {
         let mut f = Fixture::new(
@@ -823,24 +911,28 @@ mod tests {
             true,
         );
         ViewSettingsController::set_group_role(&mut f.state, Some(ARTIST));
-        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "precondition: the scan is in flight"
+        );
         f.probe.wait_until_asked(1);
 
         ViewSettingsController::set_group_role(&mut f.state, None);
 
-        assert_eq!(f.tab().metadata_scan, None, "解除で走査を取り消す");
+        assert_eq!(f.tab().metadata_scan, None, "clearing cancels the scan");
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
         assert!(
             f.probe.take_done().is_empty(),
-            "取り消された走査は通知しない"
+            "a canceled scan sends no notification"
         );
     }
 
-    /// 走査の完了で、メタデータのグループが値どおりに組み直される（走査中は「値なし」の 1 グループ）。
+    /// On scan completion, the metadata groups are rebuilt according to the values (during the
+    /// scan there is a single "no value" group).
     ///
-    /// 落ちる条件: 完了時にグループを組み直さない（ソートが名前のままだと並びが変わらず、
-    /// グループだけが「値なし」に集まったまま残る）。
+    /// Fails when: the groups are not rebuilt on completion (if the sort stays on name, the order
+    /// does not change, and only the groups remain gathered as "no value").
     #[test]
     fn scan_completion_rebuilds_metadata_groups() {
         let mut f = Fixture::new(
@@ -862,29 +954,31 @@ mod tests {
         assert_eq!(
             totals_and_labels(&f).len(),
             1,
-            "走査前は値なしの 1 グループ"
+            "before the scan there is a single no-value group"
         );
 
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
         assert_eq!(
             f.names(),
             vec!["b.txt", "c.txt", "a.txt"],
-            "グループ順（A → Z）に並び、グループ内は名前順"
+            "ordered by group (A -> Z), and by name within a group"
         );
         assert_eq!(
             totals_and_labels(&f),
             vec![(2, "A".to_string()), (1, "Z".to_string())],
-            "頭文字 A（Apple・Axe）と Z（Zed）のグループになる"
+            "it becomes the groups of initial A (Apple, Axe) and Z (Zed)"
         );
     }
 
-    /// 走査結果で並びが値順になり、6 列のセルが埋まり、世代が進む。
+    /// The scan result puts the order into value order, fills the cells of 6 columns, and advances
+    /// the generation.
     ///
-    /// 落ちる条件: 比較キーへ載せない（並びが変わらない）／セルへ配らない／世代を進めない（飛行中の
-    /// 背景ソートの結果が値の載る前の order のまま被さる）。
+    /// Fails when: the values are not put into the comparison keys (the order does not change) /
+    /// they are not distributed to the cells / the generation is not advanced (the result of an
+    /// in-flight background sort is laid over with the order from before the values were put in).
     #[test]
     fn scan_results_reorder_and_fill_cells() {
         let mut f = Fixture::new(
@@ -896,18 +990,25 @@ mod tests {
         assert_eq!(
             f.names(),
             vec!["a.txt", "b.txt", "c.txt"],
-            "値が無い間は全員が同順位で名前順"
+            "while there are no values, all tie and are in name order"
         );
         wait_until_jobs_idle(&f.state);
         let generation = f.tab().sort_generation;
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
 
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
-        assert_eq!(f.names(), vec!["b.txt", "c.txt", "a.txt"], "タイトルの昇順");
-        assert!(f.unscanned().is_empty(), "全員が走査済みになる");
+        assert_eq!(
+            f.names(),
+            vec!["b.txt", "c.txt", "a.txt"],
+            "ascending by title"
+        );
+        assert!(f.unscanned().is_empty(), "all become scanned");
         assert_eq!(f.tab().metadata_scan, None);
-        assert!(f.tab().sort_generation != generation, "世代が進む");
+        assert!(
+            f.tab().sort_generation != generation,
+            "the generation advances"
+        );
         let title_of = |name: &str| {
             let id = ["a.txt", "b.txt", "c.txt"]
                 .iter()
@@ -918,14 +1019,16 @@ mod tests {
         assert_eq!(title_of("a.txt").as_deref(), Some("Z"));
         assert_eq!(title_of("b.txt").as_deref(), Some("A"));
         assert_eq!(title_of("c.txt").as_deref(), Some("M"));
-        // 値の無い列は空文字（エントリは作らない扱い）。
+        // A column without a value is an empty string (treated as not creating an entry).
         assert!(f.cell(0, columns::ARTIST).is_none_or(|t| t.is_empty()));
     }
 
-    /// 走査中にモデルが差し替わったら、走査は取り消され、遅れて届いた結果も新しいモデルに載らない。
+    /// If the model is replaced during a scan, the scan is canceled, and a result that arrives late
+    /// is not put onto the new model either.
     ///
-    /// 落ちる条件: `set_model` の経路で走査を捨てない（`metadata_scan` が残る／ジョブが走り続ける）、
-    /// または結果の JobId を照合しない（安定 ID が新モデルでは別の項目を指す）。
+    /// Fails when: the `set_model` route does not discard the scan (`metadata_scan` remains / the
+    /// job keeps running), or the result's JobId is not checked (the stable IDs point to different
+    /// items in the new model).
     #[test]
     fn scan_result_for_replaced_model_is_dropped() {
         let mut f = Fixture::new(
@@ -934,10 +1037,11 @@ mod tests {
             true,
         );
         f.request(SortSpec::single(TITLE, false));
-        let old = f.tab().metadata_scan.expect("走査が飛行中");
+        let old = f.tab().metadata_scan.expect("the scan is in flight");
         f.probe.wait_until_asked(1);
 
-        // 再列挙（F5・ファイル操作の完了・監視の溢れ）相当: 同じ名前の別のモデルに差し替わる。
+        // Equivalent to a re-listing (F5, completion of a file operation, watcher overflow): it is
+        // replaced by a different model with the same names.
         DirectoryListingController::apply_items_to_pane(
             &mut f.state,
             0,
@@ -949,19 +1053,25 @@ mod tests {
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "差し替えで飛行中の走査を捨てる"
+            "the replacement discards the in-flight scan"
         );
 
-        // 取り消された走査は、待たされていた最初の項目の後で止まり、通知を出さない。
+        // The canceled scan stops after the first item it was made to wait on, and sends no
+        // notification.
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
         assert!(
             f.probe.take_done().is_empty(),
-            "取り消された走査は通知しない"
+            "a canceled scan sends no notification"
         );
-        assert_eq!(f.probe.asked(), vec!["a.txt"], "取り消し後の項目は読まない");
+        assert_eq!(
+            f.probe.asked(),
+            vec!["a.txt"],
+            "items after the cancellation are not read"
+        );
 
-        // 取り消しをすり抜けた通知が遅れて届いても、新しいモデルへは載せない。
+        // Even if a notification that slipped through the cancellation arrives late, it is not
+        // put onto the new model.
         let generation = f.tab().sort_generation;
         let view_id = f.tab().view_id;
         MetadataSortController::handle_scanned(
@@ -980,15 +1090,16 @@ mod tests {
                 }],
             },
         );
-        assert_eq!(f.unscanned().len(), 3, "新しいモデルは未走査のまま");
+        assert_eq!(f.unscanned().len(), 3, "the new model stays unscanned");
         assert!(f.cell(0, columns::TITLE).is_none());
-        assert_eq!(f.tab().sort_generation, generation, "何も適用していない");
+        assert_eq!(f.tab().sort_generation, generation, "nothing was applied");
     }
 
-    /// 走査中に更新された項目（今のモデルの更新日時が投入時と違う）には古い値を載せず、未走査の
-    /// まま残して再走査が投入される。
+    /// An item updated during the scan (the current model's modified time differs from that at
+    /// submission) is not given the stale value; it is left unscanned and a rescan is submitted.
     ///
-    /// 落ちる条件: 更新日時を照合しない（古い値が載り、再走査も起きない）／再走査を起こさない。
+    /// Fails when: the modified time is not checked (the stale value is put in and no rescan
+    /// happens) / no rescan is started.
     #[test]
     fn scan_result_for_item_modified_during_scan_is_dropped() {
         let mut f = Fixture::new(
@@ -997,10 +1108,11 @@ mod tests {
             false,
         );
         f.request(SortSpec::single(TITLE, false));
-        let first = f.tab().metadata_scan.expect("走査が出る");
+        let first = f.tab().metadata_scan.expect("a scan is issued");
         wait_until_jobs_idle(&f.state);
-        let mut completion = f.probe.take_done().pop().expect("完了通知");
-        // a.txt は走査の後で更新された、という状況: 結果が持つ投入時の更新日時が今と違う。
+        let mut completion = f.probe.take_done().pop().expect("completion notification");
+        // The situation where a.txt was updated after the scan: the modified time at submission
+        // held by the result differs from the current one.
         for r in &mut completion.results {
             if r.stable_id == 0 {
                 r.modified = Some(UNIX_EPOCH + Duration::from_secs(999));
@@ -1012,25 +1124,33 @@ mod tests {
         assert_eq!(
             f.unscanned(),
             vec![0],
-            "更新された a.txt だけが未走査のまま"
+            "only the updated a.txt stays unscanned"
         );
-        assert!(f.cell(0, columns::TITLE).is_none(), "古い値を載せない");
+        assert!(
+            f.cell(0, columns::TITLE).is_none(),
+            "the stale value is not put in"
+        );
         assert_eq!(f.cell(1, columns::TITLE).as_deref(), Some("A"));
-        let second = f.tab().metadata_scan.expect("読み直しの走査が投入される");
-        assert!(second != first, "新しい走査");
+        let second = f
+            .tab()
+            .metadata_scan
+            .expect("a re-reading scan is submitted");
+        assert!(second != first, "a new scan");
         wait_until_jobs_idle(&f.state);
         assert_eq!(
             f.probe.asked(),
             vec!["a.txt", "b.txt", "a.txt"],
-            "2 回目は a.txt だけを読む"
+            "the second time reads only a.txt"
         );
     }
 
-    /// 走査中にリネームされた項目には、旧パスで読んだ結果を載せない（PR#2569 の P2）。リネームは
-    /// 安定 ID も更新日時も保つので、パスで見分ける。捨てた項目は未走査のまま、新しいパスで読み直す。
+    /// An item renamed during the scan is not given the result read with the old path (P2 of
+    /// PR#2569). A rename keeps both the stable ID and the modified time, so it is told apart by
+    /// the path. The discarded item stays unscanned and is read again with the new path.
     ///
-    /// 落ちる条件: 照合を更新日時だけで行う——旧パスの結果（読み取り失敗の `None`）が新しい名前の
-    /// 「値なし」として載り、`Scanned(None)` で固まって読み直されない。
+    /// Fails when: the check is done with the modified time alone — the result for the old path
+    /// (`None` from the failed read) is put in as the "no value" of the new name, sticks at
+    /// `Scanned(None)`, and is never read again.
     #[test]
     fn scan_result_for_item_renamed_during_scan_is_dropped() {
         let mut f = Fixture::new(
@@ -1039,11 +1159,11 @@ mod tests {
             false,
         );
         f.request(SortSpec::single(TITLE, false));
-        let first = f.tab().metadata_scan.expect("走査が出る");
+        let first = f.tab().metadata_scan.expect("a scan is issued");
         wait_until_jobs_idle(&f.state);
-        let mut completion = f.probe.take_done().pop().expect("完了通知");
-        // a.txt は走査の後でリネームされた、という状況: 結果が持つ投入時のパスが今と違う
-        // （更新日時は同じ）。
+        let mut completion = f.probe.take_done().pop().expect("completion notification");
+        // The situation where a.txt was renamed after the scan: the path at submission held by the
+        // result differs from the current one (the modified time is the same).
         for r in &mut completion.results {
             if r.stable_id == 0 {
                 r.source_path = std::path::PathBuf::from(r"C:\old-name.txt");
@@ -1055,27 +1175,32 @@ mod tests {
         assert_eq!(
             f.unscanned(),
             vec![0],
-            "リネームされた a.txt だけが未走査のまま"
+            "only the renamed a.txt stays unscanned"
         );
         assert!(
             f.cell(0, columns::TITLE).is_none(),
-            "旧パスの結果を載せない"
+            "the result for the old path is not put in"
         );
         assert_eq!(f.cell(1, columns::TITLE).as_deref(), Some("A"));
-        let second = f.tab().metadata_scan.expect("読み直しの走査が投入される");
-        assert!(second != first, "新しい走査");
+        let second = f
+            .tab()
+            .metadata_scan
+            .expect("a re-reading scan is submitted");
+        assert!(second != first, "a new scan");
         wait_until_jobs_idle(&f.state);
         assert_eq!(
             f.probe.asked(),
             vec!["a.txt", "b.txt", "a.txt"],
-            "2 回目は a.txt だけを読む"
+            "the second time reads only a.txt"
         );
     }
 
-    /// 即時フィルターで隠れていたファイルも走査され、値が載り、フィルター解除後に値順の位置にいる。
+    /// Files hidden by the immediate filter are scanned too, get values, and sit in value order
+    /// after the filter is cleared.
     ///
-    /// 落ちる条件: 走査対象や結果の照合を可視行（`for_each_item`）で組む——隠れた行は「値なし」の
-    /// まま末尾に残り、解除しても値順にならない。
+    /// Fails when: the scan targets or the result check are built from the visible rows
+    /// (`for_each_item`) — hidden rows remain at the end as "no value", and do not become value
+    /// order even after clearing.
     #[test]
     fn hidden_by_filter_files_are_scanned_too() {
         let mut f = Fixture::new(
@@ -1083,7 +1208,7 @@ mod tests {
             &[("a.txt", "Z"), ("b.jpg", "A"), ("c.txt", "M")],
             false,
         );
-        // *.jpg だけを見せる（a.txt と c.txt が隠れる）。
+        // Show only *.jpg (a.txt and c.txt are hidden).
         f.state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -1092,14 +1217,18 @@ mod tests {
             .set_filter(Some("*.jpg"));
         f.request(SortSpec::single(TITLE, false));
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         let mut asked = f.probe.asked();
         asked.sort();
-        assert_eq!(asked, vec!["a.txt", "b.jpg", "c.txt"], "隠れた行も読む");
+        assert_eq!(
+            asked,
+            vec!["a.txt", "b.jpg", "c.txt"],
+            "hidden rows are read too"
+        );
 
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
-        assert!(f.unscanned().is_empty(), "隠れた行にも値が載る");
+        assert!(f.unscanned().is_empty(), "hidden rows get values too");
         f.state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -1109,15 +1238,16 @@ mod tests {
         assert_eq!(
             f.names(),
             vec!["b.jpg", "c.txt", "a.txt"],
-            "解除後はタイトルの昇順"
+            "after clearing, ascending by title"
         );
-        assert_eq!(f.tab().metadata_scan, None, "読み直しも起きない");
+        assert_eq!(f.tab().metadata_scan, None, "no re-reading happens either");
     }
 
-    /// タブを閉じると、そのタブの走査が取り消される（通知は出ない）。
+    /// Closing a tab cancels that tab's scan (no notification is sent).
     ///
-    /// 落ちる条件: 閉じる経路が走査を止めない——JobId を持つタブが消えた後は誰も取り消せず、走査が
-    /// 最後まで走って（読み捨てるだけの）I/O を続ける。
+    /// Fails when: the closing route does not stop the scan — after the tab holding the JobId is
+    /// gone, no one can cancel it, and the scan runs to the end and keeps doing I/O that is merely
+    /// read and thrown away.
     #[test]
     fn closing_tab_cancels_metadata_scan() {
         use windows::Win32::Foundation::{HWND, LPARAM};
@@ -1127,7 +1257,7 @@ mod tests {
             &[("a.txt", "Z")],
             true,
         );
-        // 走査するタブは 2 枚目（アクティブ）。1 枚目は残る。
+        // The tab to scan is the second one (active). The first remains.
         f.state.ui.pane_manager.panes[0].add_tab(
             crate::domain::virtual_path::VirtualPath::from_physical(PathBuf::from(r"D:\one")),
         );
@@ -1145,7 +1275,10 @@ mod tests {
         .expect("apply_items_to_pane should succeed");
         f.model = model;
         f.request(SortSpec::single(TITLE, false));
-        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "precondition: the scan is in flight"
+        );
         f.probe.wait_until_asked(1);
 
         crate::presentation::windows::window_state::PaneLifecycleController::close_tab(
@@ -1160,15 +1293,20 @@ mod tests {
         wait_until_jobs_idle(&f.state);
         assert!(
             f.probe.take_done().is_empty(),
-            "閉じたタブの走査は通知しない"
+            "the scan of a closed tab sends no notification"
         );
-        assert_eq!(f.probe.asked(), vec!["a.txt"], "閉じた後の項目は読まない");
+        assert_eq!(
+            f.probe.asked(),
+            vec!["a.txt"],
+            "items after closing are not read"
+        );
     }
 
-    /// メタデータ以外のソートへ戻すと、飛行中の走査が取り消される（通知は出ない）。
+    /// Returning to a non-metadata sort cancels the in-flight scan (no notification is sent).
     ///
-    /// 落ちる条件: 非メタデータのソートで `ensure_metadata_scan` が何もせず戻る——走査が最後まで
-    /// 読み続け、`metadata_scan` が残り、完了通知が届いて無関係の背景ソートを捨てさせる。
+    /// Fails when: with a non-metadata sort, `ensure_metadata_scan` does nothing and returns — the
+    /// scan keeps reading to the end, `metadata_scan` remains, and the completion notification
+    /// arrives and makes an unrelated background sort be discarded.
     #[test]
     fn switching_away_from_metadata_sort_cancels_the_scan() {
         let mut f = Fixture::new(
@@ -1177,22 +1315,33 @@ mod tests {
             true,
         );
         f.request(SortSpec::single(TITLE, false));
-        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "precondition: the scan is in flight"
+        );
         f.probe.wait_until_asked(1);
 
         f.request(SortSpec::single(SortRole::Name, false));
-        assert_eq!(f.tab().metadata_scan, None, "名前へ戻すと走査を捨てる");
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "returning to name discards the scan"
+        );
 
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
         assert!(
             f.probe.take_done().is_empty(),
-            "取り消された走査は通知しない"
+            "a canceled scan sends no notification"
         );
-        assert_eq!(f.probe.asked(), vec!["a.txt"], "取り消し後の項目は読まない");
+        assert_eq!(
+            f.probe.asked(),
+            vec!["a.txt"],
+            "items after the cancellation are not read"
+        );
     }
 
-    /// 名前が `alp` を含むタイトルの 3 件（a.txt / c.txt が一致、b.txt は不一致）。
+    /// Three items whose title contains `alp` (a.txt / c.txt match, b.txt does not).
     fn marking_fixture(gated: bool) -> Fixture {
         Fixture::new(
             vec![file("a.txt", 10), file("b.txt", 20), file("c.txt", 30)],
@@ -1201,66 +1350,91 @@ mod tests {
         )
     }
 
-    /// 未走査の一覧でメタデータ条件のマークを要求すると、すぐには付かず走査が起き、最初の完了で
-    /// 一致行だけにマークが付いて待ちが消える。
+    /// Requesting a mark with a metadata condition on an unscanned list does not mark immediately
+    /// but starts a scan, and on the first completion only the matching rows get the mark and the
+    /// wait disappears.
     ///
-    /// 落ちる条件: 待ちを置かずその場で当てる（未走査で全行不一致のまま終わる）／走査を起こさない
-    /// （需要判定に待ちを数えない）／完了で当てない／一致しない行まで付ける。
+    /// Fails when: it is applied on the spot without placing a wait (it ends with all rows
+    /// non-matching because they are unscanned) / no scan is started (the demand decision does not
+    /// count the wait) / it is not applied on completion / it marks even non-matching rows.
     #[test]
     fn pending_mark_starts_scan_and_applies_on_completion() {
         let mut f = marking_fixture(false);
 
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
 
-        let scan = f.tab().metadata_scan.expect("待ちのために走査が出る");
+        let scan = f
+            .tab()
+            .metadata_scan
+            .expect("a scan is issued for the wait");
         let pending = f
             .tab()
             .pending_metadata_mark
             .clone()
-            .expect("待ちが置かれる");
+            .expect("a wait is placed");
         assert_eq!(pending.pattern, "title:alp");
         assert!(!pending.toggle);
-        assert_eq!(pending.awaiting, Some(scan), "出した全件走査を待ち先にする");
-        assert!(f.checked_names().is_empty(), "走査が済むまで付けない");
+        assert_eq!(
+            pending.awaiting,
+            Some(scan),
+            "the full scan issued becomes the wait target"
+        );
+        assert!(
+            f.checked_names().is_empty(),
+            "nothing is marked until the scan is done"
+        );
 
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
         assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
-        assert_eq!(f.tab().pending_metadata_mark, None, "1 回当てたら消える");
+        assert_eq!(
+            f.tab().pending_metadata_mark,
+            None,
+            "it disappears once applied"
+        );
     }
 
-    /// 全行が走査済みなら待たずにその場で付き、待ちも走査も残らない。
+    /// If all rows are already scanned, the mark is applied on the spot without waiting, and
+    /// neither a wait nor a scan remains.
     ///
-    /// 落ちる条件: 走査済みでも待ちを置く（完了通知が来ないので永遠に付かない）。
+    /// Fails when: a wait is placed even though everything is scanned (no completion notification
+    /// arrives, so it is never applied).
     #[test]
     fn pending_mark_applies_immediately_when_already_scanned() {
         let mut f = marking_fixture(false);
         f.request(SortSpec::single(TITLE, false));
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         MetadataSortController::handle_scanned(&mut f.state, completion);
-        assert!(f.unscanned().is_empty(), "前提: 全員が走査済み");
+        assert!(f.unscanned().is_empty(), "precondition: all are scanned");
 
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
 
-        assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"], "即座に付く");
+        assert_eq!(
+            f.checked_names(),
+            vec!["a.txt", "c.txt"],
+            "it is marked immediately"
+        );
         assert_eq!(f.tab().pending_metadata_mark, None);
         assert_eq!(f.tab().metadata_scan, None);
     }
 
-    /// 同じフォルダーの再列挙（列挙完了・F5）でモデルが差し替わっても待ちは残り、旧モデル向けの
-    /// 走査の完了では何もマークせず、差し替え後の走査の完了で当たる（ストリーミング列挙の途中で
-    /// 確定したマークが、列挙完了の差し替えで黙って消えない）。
+    /// Even if the model is replaced by a re-listing of the same folder (listing completion, F5),
+    /// the wait remains; the completion of the scan for the old model marks nothing, and it is
+    /// applied on the completion of the scan after the replacement (a mark confirmed in the middle
+    /// of a streaming listing does not silently vanish through the replacement at listing
+    /// completion).
     ///
-    /// 落ちる条件: モデル差し替えの経路が待ちを捨てる（トーストで「マークします」と言ったまま
-    /// 付かない）／旧モデルの走査の完了で当てる（別モデルの同じ位置の行へマークが付く）。
+    /// Fails when: the model-replacement route discards the wait (the toast said "will mark" but
+    /// nothing is marked) / it is applied on the completion of the old model's scan (the mark goes
+    /// on the row at the same position in a different model).
     #[test]
     fn pending_mark_survives_relisting_same_folder() {
         let mut f = marking_fixture(true);
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
-        let old = f.tab().metadata_scan.expect("走査が飛行中");
+        let old = f.tab().metadata_scan.expect("the scan is in flight");
         assert!(f.tab().pending_metadata_mark.is_some());
         f.probe.wait_until_asked(1);
 
@@ -1274,17 +1448,18 @@ mod tests {
         .expect("apply_items_to_pane should succeed");
         assert!(
             f.tab().pending_metadata_mark.is_some(),
-            "同じフォルダーの差し替えでは待ちを捨てない"
+            "a replacement for the same folder does not discard the wait"
         );
-        // 待ち先は差し替え後に出た走査へ付け替わる（取り消した旧走査のままだと、以後のどの完了でも
-        // 当たらず、更新され続けるファイルがあると待ちが解けない）。
+        // The wait target is rebound to the scan issued after the replacement (if it stayed at the
+        // canceled old scan, no later completion would ever apply it, and the wait would never be
+        // resolved when some file keeps being updated).
         assert_eq!(
             f.tab()
                 .pending_metadata_mark
                 .as_ref()
                 .and_then(|p| p.awaiting),
             f.tab().metadata_scan,
-            "待ち先は差し替え後の走査"
+            "the wait target is the scan after the replacement"
         );
         assert_ne!(f.tab().metadata_scan, Some(old));
 
@@ -1307,39 +1482,45 @@ mod tests {
                 }],
             },
         );
-        assert!(f.checked_names().is_empty(), "古い完了で何もマークされない");
+        assert!(
+            f.checked_names().is_empty(),
+            "nothing is marked by the old completion"
+        );
 
-        // 差し替え後のモデルへ出た走査の完了で当たる。
-        let current = f.tab().metadata_scan.expect("差し替え後の走査が出ている");
+        // It is applied on the completion of the scan issued for the model after the replacement.
+        let current = f
+            .tab()
+            .metadata_scan
+            .expect("the scan after the replacement has been issued");
         assert_ne!(current, old);
         let completion = f
             .probe
             .take_done()
             .into_iter()
             .find(|c| c.job_id == current)
-            .expect("差し替え後の走査の完了通知");
+            .expect("the completion notification of the scan after the replacement");
         MetadataSortController::handle_scanned(&mut f.state, completion);
         assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
         assert_eq!(f.tab().pending_metadata_mark, None);
     }
 
-    /// 待ちがある間に、その場で当たるパターンマーク（メタデータ条件でないもの）を確定すると、
-    /// 待ちは捨てる（後から確定した操作が優先する）。
+    /// While a wait exists, confirming a pattern mark that applies on the spot (one that is not a
+    /// metadata condition) discards the wait (the operation confirmed later takes precedence).
     ///
-    /// 落ちる条件: 即時に当てる経路が待ちを残す（`-U *` で全解除した後、走査の完了で前の
-    /// 条件のマークが黙って付く）。
+    /// Fails when: the immediate-apply route leaves the wait (after clearing everything with
+    /// `-U *`, the mark for the earlier condition is silently applied on scan completion).
     #[test]
     fn immediate_mark_discards_pending_mark() {
         let mut f = marking_fixture(true);
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
-        let scan = f.tab().metadata_scan.expect("走査が飛行中");
+        let scan = f.tab().metadata_scan.expect("the scan is in flight");
         assert!(f.tab().pending_metadata_mark.is_some());
 
         OmnibarController::apply_mark_pattern(&mut f.state, "-U *");
         assert_eq!(
             f.tab().pending_metadata_mark,
             None,
-            "即時のマークで待ちを捨てる"
+            "an immediate mark discards the wait"
         );
 
         f.probe.open_gate();
@@ -1349,15 +1530,16 @@ mod tests {
         }
         assert!(
             f.checked_names().is_empty(),
-            "走査の完了で前の条件が当たらない"
+            "the earlier condition is not applied on scan completion"
         );
     }
 
-    /// 需要がタグのルールだけで、そのルールがこの一覧のどのファイルにも効かない（場所の外）なら、
-    /// メタデータの並べ替えから戻したときに飛行中の全件走査を取り消す。
+    /// If the tag rules are the only demand and the rule affects no file in this list (outside its
+    /// location), returning from a metadata sort cancels the in-flight full scan.
     ///
-    /// 落ちる条件: タグの需要を「ルールがある」だけで立てる（効かないフォルダーでも走査が最後まで
-    /// 読み続け、完了で無関係の背景ソートを捨てさせる）。
+    /// Fails when: the tag demand is raised merely by "a rule exists" (even in a folder where it
+    /// has no effect, the scan keeps reading to the end and makes an unrelated background sort be
+    /// discarded on completion).
     #[test]
     fn tag_need_without_applicable_rules_still_cancels_scan() {
         let mut f = Fixture::new(
@@ -1367,21 +1549,29 @@ mod tests {
         );
         set_metadata_rule(&mut f, r"D:\elsewhere");
         f.request(SortSpec::single(TITLE, false));
-        assert!(f.tab().metadata_scan.is_some(), "前提: 走査が飛行中");
+        assert!(
+            f.tab().metadata_scan.is_some(),
+            "precondition: the scan is in flight"
+        );
         f.probe.wait_until_asked(1);
 
         f.request(SortSpec::single(SortRole::Name, false));
-        assert_eq!(f.tab().metadata_scan, None, "名前へ戻すと走査を捨てる");
+        assert_eq!(
+            f.tab().metadata_scan,
+            None,
+            "returning to name discards the scan"
+        );
 
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 待ちのまま同じフォルダーが空に再列挙される（全ファイル削除後の F5 など）と、走査が出ない
-    /// ので待ちはその場で消費され、後から条件に合うファイルが増えても古い操作が当たらない
-    /// （PR#2616 レビュー P2）。
+    /// If the same folder is re-listed as empty while a wait exists (such as F5 after deleting all
+    /// files), no scan is issued, so the wait is consumed on the spot, and a stale operation does
+    /// not apply even if files matching the condition increase later (PR#2616 review P2).
     ///
-    /// 落ちる条件: 再列挙の完了で走査が出ないとき待ちを残す（未走査 0 件の `ensure` が何もせず戻る）。
+    /// Fails when: the wait is left when no scan is issued at the completion of the re-listing
+    /// (`ensure` with zero unscanned items does nothing and returns).
     #[test]
     fn pending_mark_is_consumed_when_relisting_leaves_nothing_to_scan() {
         let mut f = marking_fixture(true);
@@ -1394,10 +1584,11 @@ mod tests {
         assert_eq!(
             f.tab().pending_metadata_mark,
             None,
-            "走査が出ないので待ちを消費する"
+            "no scan is issued, so the wait is consumed"
         );
 
-        // 後から条件に合うファイルが現れ、別の理由（並べ替え）で走査されても、古い待ちは当たらない。
+        // Even if a file matching the condition appears later and is scanned for a different
+        // reason (sorting), the stale wait is not applied.
         DirectoryListingController::apply_items_to_pane(
             &mut f.state,
             0,
@@ -1413,14 +1604,15 @@ mod tests {
         }
         assert!(
             f.checked_names().is_empty(),
-            "古い待ちで新しいファイルがマークされない"
+            "a new file is not marked by the stale wait"
         );
     }
 
-    /// 待ちを置いた場所と今の場所が違えば（移動した後）、待ちは当てずに捨てる。
+    /// If the location where the wait was placed differs from the current location (after
+    /// navigating away), the wait is discarded without being applied.
     ///
-    /// 落ちる条件: 適用の経路に場所の照合が無い（移動先のフォルダーの同じ名前・位置の行へ
-    /// マークが付く）。
+    /// Fails when: the apply route has no location check (the mark goes on the row with the same
+    /// name and position in the destination folder).
     #[test]
     fn pending_mark_dropped_when_location_changes() {
         let mut f = marking_fixture(true);
@@ -1429,36 +1621,44 @@ mod tests {
             .active_tab_mut()
             .pending_metadata_mark
             .as_mut()
-            .expect("待ちが置かれる")
+            .expect("a wait is placed")
             .location = "file:///D:/elsewhere".to_string();
 
         MetadataSortController::apply_pending_mark(&mut f.state, 0, 0);
 
-        assert!(f.checked_names().is_empty(), "別の場所の待ちは当てない");
-        assert_eq!(f.tab().pending_metadata_mark, None, "捨てる");
+        assert!(
+            f.checked_names().is_empty(),
+            "a wait for a different location is not applied"
+        );
+        assert_eq!(f.tab().pending_metadata_mark, None, "it is discarded");
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 待ちを置く前から飛んでいた走査（タグルールの場所で絞った走査でありうる）の完了では当てず、
-    /// 残った未走査を全件走査し直して、その完了で当てる。
+    /// It is not applied on the completion of a scan that was already in flight before the wait was
+    /// placed (it may be a scan narrowed by a tag rule's location); the remaining unscanned items
+    /// are scanned again in full, and it is applied on that completion.
     ///
-    /// 落ちる条件: どの完了でも待ちを当てる（場所外の行が未走査のまま不一致で確定し、待ちが
-    /// 消費されて全件走査も起きない）。
+    /// Fails when: the wait is applied on any completion (rows outside the location are settled as
+    /// non-matches while still unscanned, and the wait is consumed with no full scan happening).
     #[test]
     fn pending_mark_waits_past_a_scan_started_before_it() {
         let mut f = marking_fixture(true);
         f.request(SortSpec::single(TITLE, false));
-        let first = f.tab().metadata_scan.expect("並べ替えの走査が飛行中");
+        let first = f
+            .tab()
+            .metadata_scan
+            .expect("the sorting scan is in flight");
 
         OmnibarController::apply_mark_pattern(&mut f.state, "title:alp");
         assert_eq!(
             f.tab().pending_metadata_mark.as_ref().map(|p| p.awaiting),
             Some(None),
-            "置く前から飛んでいた走査は待ち先にしない"
+            "a scan that was already in flight before the wait was placed is not made the wait target"
         );
 
-        // 先の走査が場所で絞られていて、この一覧の行を 1 件も読まずに完了した、という完了を渡す。
+        // Hand over a completion as if the earlier scan had been narrowed by location and completed
+        // without reading a single row of this list.
         let view_id = f.tab().view_id;
         MetadataSortController::handle_scanned(
             &mut f.state,
@@ -1468,15 +1668,21 @@ mod tests {
                 results: Vec::new(),
             },
         );
-        assert!(f.checked_names().is_empty(), "待ち先でない完了では当てない");
-        let second = f.tab().metadata_scan.expect("残りを全件走査し直す");
+        assert!(
+            f.checked_names().is_empty(),
+            "a completion that is not the wait target does not apply it"
+        );
+        let second = f
+            .tab()
+            .metadata_scan
+            .expect("the rest is scanned again in full");
         assert_eq!(
             f.tab()
                 .pending_metadata_mark
                 .as_ref()
                 .and_then(|p| p.awaiting),
             Some(second),
-            "出し直した全件走査を待ち先にする"
+            "the reissued full scan becomes the wait target"
         );
 
         f.probe.open_gate();
@@ -1486,15 +1692,17 @@ mod tests {
             .take_done()
             .into_iter()
             .find(|c| c.job_id == second)
-            .expect("出し直した走査の完了通知");
+            .expect("the completion notification of the reissued scan");
         MetadataSortController::handle_scanned(&mut f.state, completion);
         assert_eq!(f.checked_names(), vec!["a.txt", "c.txt"]);
         assert_eq!(f.tab().pending_metadata_mark, None);
     }
 
-    /// トグルの待ちは、完了時に集合トグルとして当たる（一致行が全部マーク済みなら解除）。
+    /// A toggle wait is applied on completion as a set toggle (it clears if all matching rows are
+    /// already marked).
     ///
-    /// 落ちる条件: 待ちが `toggle` を落として付与で当てる（一致行が付いたまま残る）。
+    /// Fails when: the wait drops `toggle` and applies as an assignment (the matching rows stay
+    /// marked).
     #[test]
     fn pending_toggle_respects_toggle_semantics() {
         let mut f = marking_fixture(false);
@@ -1508,19 +1716,20 @@ mod tests {
             Some(true)
         );
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
         assert!(
             f.checked_names().is_empty(),
-            "一致行が全部マーク済みなので解除になる"
+            "all matching rows were already marked, so it clears"
         );
         assert_eq!(f.tab().pending_metadata_mark, None);
     }
 
-    // ─── タグ自動付与ルールのメタデータ条件（#2578 M2）────────────────────
+    // ─── Metadata conditions of tag auto-assignment rules (#2578 M2) ───────
 
-    /// タグ機能を配線し、メタデータ条件のルール 1 本（場所 `under`、空なら限定なし）を載せる。
+    /// Wires up the tag feature and puts in one rule with a metadata condition (location `under`;
+    /// unrestricted if empty).
     fn set_metadata_rule(f: &mut Fixture, under: &str) {
         use crate::application::tag_manager::TagManager;
         use crate::application::tag_rule::TagRule;
@@ -1538,7 +1747,7 @@ mod tests {
         );
     }
 
-    /// ルールを今のストアへ差し替える（`under` 空は限定なし）。
+    /// Replaces the rules in the current store (an empty `under` means unrestricted).
     fn replace_rules(f: &Fixture, condition: &str, under: &str) {
         use crate::application::tag_rule::TagRule;
         use crate::domain::tag::TagStore;
@@ -1547,49 +1756,50 @@ mod tests {
         store.set_rules(vec![TagRule::new(tag, condition, under, true)]);
     }
 
-    /// メタデータ条件のタグルールだけが需要のとき、走査はルールの場所に入るときだけ起こる。
-    /// 場所が別フォルダーのルールだけなら走査は出ず、場所が表示中フォルダー（配下を含む）か
-    /// 場所なしなら出る。
+    /// When only a tag rule with a metadata condition is the demand, a scan starts only if the
+    /// files fall under the rule's location. With only a rule whose location is a different
+    /// folder, no scan is issued; if the location is the displayed folder (including its
+    /// descendants) or has no location, one is issued.
     ///
-    /// 落ちる条件: タグを需要に数えない（場所なしでも走査が出ない）／場所で絞らない（別
-    /// フォルダーのルールだけでも走査が出る）。
+    /// Fails when: tags are not counted as demand (no scan is issued even with no location) / it is
+    /// not narrowed by location (a scan is issued even with only a rule for a different folder).
     #[test]
     fn tag_metadata_rule_triggers_scan_only_in_scope() {
         let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
-        assert_eq!(f.tab().metadata_scan, None, "前提: 需要なし");
+        assert_eq!(f.tab().metadata_scan, None, "precondition: no demand");
         let here = f.state.ui.pane_manager.panes[0]
             .get_current_path()
             .to_canonical_url();
 
-        // 場所が別フォルダー: 走査しない。
+        // The location is a different folder: no scan.
         set_metadata_rule(&mut f, r"D:\elsewhere");
         MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "場所外のルールだけでは走査しない"
+            "no scan with only a rule outside the location"
         );
 
-        // 場所が表示中のフォルダー: その配下のファイルを読む。
+        // The location is the displayed folder: read the files under it.
         replace_rules(&f, "width:>1", &here);
         MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
         assert!(
             f.tab().metadata_scan.is_some(),
-            "場所に入るファイルがあれば走査する"
+            "scan if there are files that fall under the location"
         );
         wait_until_jobs_idle(&f.state);
         let mut asked = f.probe.asked();
         asked.sort();
         assert_eq!(asked, vec!["a.txt", "b.txt"]);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         MetadataSortController::handle_scanned(&mut f.state, completion);
         assert_eq!(f.tab().metadata_scan, None);
         assert!(f.unscanned().is_empty());
     }
 
-    /// 場所なしのメタデータ条件のルールも走査の需要になる。
+    /// A rule with a metadata condition and no location is also demand for a scan.
     ///
-    /// 落ちる条件: 場所なしのルールを `metadata_rules_apply_to(None)` が拒む。
+    /// Fails when: `metadata_rules_apply_to(None)` rejects a rule with no location.
     #[test]
     fn tag_metadata_rule_without_scope_triggers_scan() {
         let mut f = Fixture::new(vec![file("a.txt", 10)], &[], false);
@@ -1599,9 +1809,11 @@ mod tests {
         wait_until_jobs_idle(&f.state);
     }
 
-    /// タグ機能の無効（オプトアウト）では、メタデータ条件のルールがあっても走査しない。
+    /// When the tag feature is disabled (opt-out), no scan happens even if there is a rule with a
+    /// metadata condition.
     ///
-    /// 落ちる条件: 需要をストアのルールだけで数え、`[tags] enabled = false` を見ない。
+    /// Fails when: the demand is counted from the store's rules alone and `[tags] enabled = false`
+    /// is not looked at.
     #[test]
     fn tag_metadata_rule_does_not_scan_when_tags_are_off() {
         use crate::domain::config::{AppConfig, TagConfig};
@@ -1624,10 +1836,12 @@ mod tests {
         assert_eq!(f.tab().metadata_scan, None);
     }
 
-    /// ルールの編集（`persist_and_refresh`）で、表示中タブの走査が出る／ルールを消すと取り消される。
+    /// Editing a rule (`persist_and_refresh`) issues a scan for the displayed tab, and removing the
+    /// rule cancels it.
     ///
-    /// 落ちる条件: `persist_and_refresh` が入口を呼ばない（ルールを足しても開いている一覧は
-    /// 次に再列挙するまで走査されずバッジが出ない）／需要が消えても走査を取り消さない。
+    /// Fails when: `persist_and_refresh` does not call the entry (even if a rule is added, the open
+    /// list is not scanned until it is next re-listed and no badge appears) / the scan is not
+    /// canceled when the demand disappears.
     #[test]
     fn rule_change_triggers_scan() {
         use crate::presentation::windows::window_state::TagController;
@@ -1637,13 +1851,13 @@ mod tests {
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "前提: 編集しただけでは走査しない"
+            "precondition: merely editing does not scan"
         );
 
         TagController::persist_and_refresh(&mut f.state);
         assert!(
             f.tab().metadata_scan.is_some(),
-            "メタデータのルールを足すと表示中タブの走査が出る"
+            "adding a metadata rule issues a scan for the displayed tab"
         );
 
         replace_rules(&f, "*.txt", "");
@@ -1651,22 +1865,22 @@ mod tests {
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "メタデータのルールが無くなれば走査は取り消される"
+            "the scan is canceled once the metadata rule is gone"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// ルールの編集は裏のタブにも走査をかける（タブの切り替えは再列挙も走査も起こさないので、
-    /// 表示中のタブだけだと切り替えた先のバッジがいつまでも出ない）。
+    /// Editing a rule also scans background tabs (switching tabs causes neither a re-listing nor a
+    /// scan, so with only the displayed tab, the badges of the tab switched to would never appear).
     ///
-    /// 落ちる条件: `ensure_rule_metadata_scans` が各ペインの表示中タブしか回さない。
+    /// Fails when: `ensure_rule_metadata_scans` goes through only the displayed tab of each pane.
     #[test]
     fn rule_change_scans_background_tabs() {
         use crate::presentation::windows::window_state::TagController;
         let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], true);
         set_metadata_rule(&mut f, r"D:\elsewhere");
-        // 一覧を持つタブ 0 を裏へ回す。
+        // Send tab 0, which has the list, to the background.
         let pane = &mut f.state.ui.pane_manager.panes[0];
         let front = pane.add_tab(crate::domain::virtual_path::VirtualPath::from_string(
             r"D:\elsewhere",
@@ -1680,17 +1894,19 @@ mod tests {
             f.state.ui.pane_manager.panes[0].tabs[0]
                 .metadata_scan
                 .is_some(),
-            "裏のタブにも走査が出る"
+            "a scan is issued for the background tab too"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 起動時、タグ機能の有効の印が立つ前（色表を組む前）に列挙が完了した一覧も、テーマの
-    /// 適用で色表を組んだ直後の `ensure_tag_rule_scans` で走査される。
+    /// At startup, a list whose listing completed before the tag feature's enabled mark was set
+    /// (before the color table was built) is also scanned by `ensure_tag_rule_scans`, right after
+    /// the color table is built by the theme application.
     ///
-    /// 落ちる条件: テーマ適用の経路がメタデータ条件のルールの走査を起こし直さない（起動時に
-    /// 復元したタブでバッジが次の移動まで出ない。#2578 の実機検証で見つかった）。
+    /// Fails when: the theme-application route does not restart the scan for rules with a metadata
+    /// condition (badges on tabs restored at startup do not appear until the next navigation;
+    /// found in the real-machine verification of #2578).
     #[test]
     fn theme_apply_starts_rule_scan_for_listings_completed_before_tags_were_enabled() {
         use crate::application::tag_manager::TagManager;
@@ -1704,13 +1920,13 @@ mod tests {
         let store = Arc::new(TagManager::new());
         let tag = store.create("大きい", TagColor::Red).id;
         store.set_rules(vec![TagRule::new(tag, "width:>1", "", true)]);
-        // 色表をまだ組んでいない＝起動直後の状態。
+        // The color table has not been built yet = the state right after startup.
         f.state.ui.tags = TagState::new(store);
         MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
         assert_eq!(
             f.tab().metadata_scan,
             None,
-            "前提: 有効の印が立つ前の列挙完了では走査しない"
+            "precondition: no scan at listing completion before the enabled mark is set"
         );
 
         f.state.ui.tags.refresh_colors(
@@ -1720,51 +1936,62 @@ mod tests {
         LayoutController::ensure_tag_rule_scans(&mut f.state);
         assert!(
             f.tab().metadata_scan.is_some(),
-            "色表を組んだ直後に走査を起こし直す"
+            "the scan is restarted right after the color table is built"
         );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 窓ハンドル確定後の出し直しは、確定前に出た飛行中の走査を取り消して新しい走査を出す
-    /// （確定前の走査の完了通知は捨てられうるので、それを待ち続けない）。
+    /// The reissue after the window handle is settled cancels the in-flight scan issued before it
+    /// was settled and issues a new scan (the completion notification of a pre-settlement scan may
+    /// be discarded, so we do not keep waiting for it).
     ///
-    /// 落ちる条件: 飛行中の走査があると `ensure` が何もせず戻るので、取り消さずに `ensure` だけを
-    /// 呼ぶと古い（通知の届かない）走査が残る。
+    /// Fails when: `ensure` does nothing and returns if a scan is in flight, so calling only
+    /// `ensure` without canceling leaves the old scan (whose notification never arrives).
     #[test]
     fn resubmit_all_scans_replaces_scans_started_before_the_window_was_ready() {
         let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], true);
         set_metadata_rule(&mut f, "");
         MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
-        let before = f.tab().metadata_scan.expect("前提: 走査が飛行中");
+        let before = f
+            .tab()
+            .metadata_scan
+            .expect("precondition: the scan is in flight");
 
         MetadataSortController::resubmit_all_scans(&mut f.state);
 
-        let after = f.tab().metadata_scan.expect("出し直した走査が飛行中");
-        assert_ne!(after, before, "確定前の走査を新しい走査で置き換える");
+        let after = f
+            .tab()
+            .metadata_scan
+            .expect("the reissued scan is in flight");
+        assert_ne!(
+            after, before,
+            "the pre-settlement scan is replaced by a new scan"
+        );
         f.probe.open_gate();
         wait_until_jobs_idle(&f.state);
     }
 
-    /// 走査の完了は、並びが変わらなくても再描画する（バッジは行の描画で値を引くため）。
+    /// The completion of a scan repaints even if the order does not change (because badges look up
+    /// values when a row is drawn).
     ///
-    /// 落ちる条件: `reordered == false` のとき再描画しない（名前順のままタグだけが走査で
-    /// 決まる一覧で、走査前のバッジが残る）。
+    /// Fails when: it does not repaint when `reordered == false` (in a list that stays in name
+    /// order and where only the tags are decided by the scan, the pre-scan badges remain).
     #[test]
     fn scan_completion_invalidates_even_when_order_is_unchanged() {
         let mut f = Fixture::new(vec![file("a.txt", 10), file("b.txt", 20)], &[], false);
         set_metadata_rule(&mut f, "");
         MetadataSortController::ensure_metadata_scan(&mut f.state, 0, 0);
         wait_until_jobs_idle(&f.state);
-        let completion = f.probe.take_done().pop().expect("完了通知");
+        let completion = f.probe.take_done().pop().expect("completion notification");
         f.calls.lock().unwrap().clear();
 
         MetadataSortController::handle_scanned(&mut f.state, completion);
 
-        assert_eq!(f.names(), vec!["a.txt", "b.txt"], "並びは動かない");
+        assert_eq!(f.names(), vec!["a.txt", "b.txt"], "the order does not move");
         assert!(
             f.calls.lock().unwrap().iter().any(|c| c == "invalidate"),
-            "並びが動かなくても再描画する"
+            "it repaints even if the order does not move"
         );
     }
 }

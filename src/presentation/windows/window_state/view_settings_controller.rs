@@ -6,15 +6,18 @@ use windows::Win32::Foundation::HWND;
 
 pub struct ViewSettingsController;
 
-/// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート
-/// （Phase 1 の高速キーで体感ゼロ）。100万件規模で UI をブロックしないための閾値。
+/// Lists with at least this many items sort as a background job (#540 Phase 2b route B). Below
+/// this, the sort is synchronous (the fast keys of Phase 1 make it imperceptible). The threshold
+/// exists so the UI is not blocked at the scale of a million items.
 const ASYNC_SORT_THRESHOLD: i32 = 50_000;
 
-/// `role` の次（`forward`）/ 前の基準（#1480）。巡回順は `SortRole` の宣言順
-/// （名前→サイズ→更新日時→作成日時→種類）で、端では反対側へ回る。
+/// The next (`forward`) / previous sort role after `role` (#1480). The cycle order is the
+/// declaration order of `SortRole` (name -> size -> modified time -> created time -> type), and
+/// it wraps around to the opposite end at the ends.
 ///
-/// 表ではなく網羅 `match` で書くのは、`SortRole` に基準を足したときに巡回への載せ忘れを
-/// コンパイルエラーにするため（表だと載せ忘れた基準から先へ進めなくなるだけで気付けない）。
+/// It is written as an exhaustive `match` rather than a table so that forgetting to add a role to
+/// the cycle when one is added to `SortRole` becomes a compile error (with a table, a forgotten
+/// role would merely make it impossible to advance past it, and nobody would notice).
 fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
     use SortRole::*;
     let (prev, next) = match role {
@@ -23,32 +26,40 @@ fn cycled_sort_role(role: SortRole, forward: bool) -> SortRole {
         ModifiedTime => (Size, CreatedTime),
         CreatedTime => (ModifiedTime, Type),
         Type => (CreatedTime, Name),
-        // メタデータ（#1385）は巡回に載せない（#2571 で判断）。巡回は値がすでに手元にある基本の
-        // 基準を素早く行き来するためのもので、メタデータの基準へ入ると全件走査（項目ごとに
-        // Property Store を開く。NAS やクラウドでは重い）が始まる。通り過ぎるだけなら、走査は
-        // 巡回を抜けた時点で取り消されて無駄になり、値が揃うまでの並びも値なし扱いのまま
-        // 6 段続く。メタデータから巡回すると基本ロールの端へ戻る。
+        // Metadata (#1385) is not put in the cycle (decided in #2571). The cycle is for moving
+        // quickly among the basic roles whose values are already at hand, and entering a metadata
+        // role starts a full scan (it opens the Property Store for every item, which is heavy on
+        // a NAS or the cloud). If the user merely passes through, the scan is canceled and wasted
+        // as soon as the cycle moves on, and the order stays in the no-value state for six steps
+        // until the values are gathered. Cycling from metadata returns to the end of the basic
+        // roles.
         Metadata(_) => (Type, Name),
     };
     if forward { next } else { prev }
 }
 
 impl ViewSettingsController {
-    /// 自然順ソート（#1357）の設定を、開いている全ペイン・全タブの一覧とツリーへ反映する。
-    /// 実際に切り替わったら `true`、この窓が既に `want` を反映済みなら何もせず `false`。
+    /// Reflects the natural-sort setting (#1357) into the lists and the tree of all open panes and
+    /// tabs. Returns `true` if it actually switched, and `false` without doing anything if this
+    /// window already reflects `want`.
     ///
-    /// 旗（`name_sort`）はプロセス共通だが、設定 OK は全窓へ配られる。差分は旗でなく窓ごとの
-    /// 反映済みの値（`applied_view`）と取る——旗と比べると 1 窓目が旗を立て替えた後の 2 窓目
-    /// 以降が自分のタブへ反映しない（#2384）。旗は無条件に立てる。
+    /// The flag (`name_sort`) is process-wide, but the settings OK is delivered to all windows. The
+    /// difference is taken against the per-window applied value (`applied_view`), not the flag —
+    /// comparing with the flag would make the second and later windows, after the first window has
+    /// flipped the flag, fail to reflect it into their own tabs (#2384). The flag is set
+    /// unconditionally.
     ///
-    /// 名前の照合キーを全件作り直すため、**値が変わったときだけ**走る。一覧とツリーの両方へ
-    /// 効かせないと、同じフォルダーが左ペインと一覧で違う順に並んで見える。
+    /// Because this rebuilds the name check keys for all items, it runs **only when the value
+    /// changes**. If it is not applied to both the list and the tree, the same folder appears in a
+    /// different order in the left pane and in the list.
     ///
-    /// 併せて各タブの `sort_generation` を進める。進行中の背景ソート（#540 経路B）は切替**前**の
-    /// キーのスナップショットから order を算出しており、世代を据え置くと完了通知が世代一致と
-    /// 見なされて旧比較規則の order が新しいキーのモデルへ被さる。`in_flight_sort` は残す——
-    /// 世代不一致を検出した `handle_sort_done` が、利用者の要求したロールを新しいキーで同期に
-    /// 掛け直してくれる（要求そのものを捨てない）。
+    /// It also advances each tab's `sort_generation`. A background sort in progress (#540 route B)
+    /// computed its order from a snapshot of the keys from **before** the switch, and if the
+    /// generation were left alone, the completion notification would be regarded as
+    /// generation-matched and the order from the old comparison rule would be laid over the model
+    /// with the new keys. `in_flight_sort` is left in place — `handle_sort_done`, which detects the
+    /// generation mismatch, reapplies the role the user requested synchronously with the new keys
+    /// (the request itself is not dropped).
     pub fn apply_natural_sort(state: &mut WindowState, want: bool) -> bool {
         use crate::application::name_sort;
         name_sort::set_natural_sort_enabled(want);
@@ -67,27 +78,31 @@ impl ViewSettingsController {
         if let Some(tree) = &state.ui.tree_view_state.view {
             tree.set_natural_sort(want);
         }
-        // 表示順が変わったので、解決層の並びも新しい表示順で取り直す（#540 と同じ作法）。
+        // The display order changed, so re-fetch the order of the resolution layer in the new
+        // display order too (the same practice as #540).
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             RolesController::seed_roles_updater_for_pane(state, pane_index);
         }
         true
     }
 
-    /// 常時オートフィット（#1829）の設定を、開いている全ペイン・全タブの一覧へ反映する。
-    /// 実際に切り替わったら `true`、この窓が既に `want` を反映済みなら何もせず `false`。
+    /// Reflects the always-auto-fit setting (#1829) into the lists of all open panes and tabs.
+    /// Returns `true` if it actually switched, and `false` without doing anything if this window
+    /// already reflects `want`.
     ///
-    /// 旗（`item_list_view`）はプロセス共通だが、設定 OK は全窓へ配られる。差分は旗でなく窓ごとの
-    /// 反映済みの値（`applied_view`）と取る——旗と比べると 2 窓目以降が反映しない（#2384）。
-    /// 旗は無条件に立てる。
+    /// The flag (`item_list_view`) is process-wide, but the settings OK is delivered to all
+    /// windows. The difference is taken against the per-window applied value (`applied_view`), not
+    /// the flag — comparing with the flag would make the second and later windows fail to reflect
+    /// it (#2384). The flag is set unconditionally.
     ///
-    /// **off へ倒すときは保存済みの列幅（#834）を引き直す。** on の間の幅は内容から決まっていて
-    /// config には無いので、フラグを落とすだけだと「合わせた幅のまま固まって、次のナビゲーション
-    /// まで戻らない」形になる。引き直す値はそのタブが今いるフォルダーの解決値
-    /// （フォルダー個別 → グローバル既定 → ハードコード既定）で、`seed_roles_updater_for_pane` が
-    /// ナビゲーションのたびに当てているものと同じ。
+    /// **When switching to off, the saved column widths (#834) are re-fetched.** While it was on,
+    /// the widths were determined from the contents and are not in the config, so merely lowering
+    /// the flag would leave them "stuck at the fitted widths, not returning until the next
+    /// navigation". The values re-fetched are the resolved values for the folder the tab is
+    /// currently in (per-folder -> global default -> hard-coded default), the same ones that
+    /// `seed_roles_updater_for_pane` applies at every navigation.
     ///
-    /// on へ倒すときは各ビューへ合わせ直しを要求する（`request_auto_fit`）。
+    /// When switching to on, each view is asked to refit (`request_auto_fit`).
     pub fn apply_auto_fit_columns(state: &mut WindowState, want: bool) -> bool {
         use crate::presentation::itemviews::item_list_view;
         item_list_view::set_auto_fit_columns_enabled(want);
@@ -105,11 +120,12 @@ impl ViewSettingsController {
             }
             return true;
         }
-        // 保存済みの幅を引き直す。**設定ファイルは 1 回だけ読む**——`resolve_saved_column_widths`
-        // は 1 タブごとに `repo.load()`（TOML の読み込み＋パース＋migration）を撃つので、タブが
-        // 増えるほど OK を押した瞬間のディスク読みが積み上がる。解決規則（フォルダー個別 →
-        // グローバル既定の列単位オーバーレイ／検索結果は保存対象外）は `AppConfig` 側に持たせて
-        // あるので、ここは同じ関数を同じ config へ引くだけで済む。
+        // Re-fetch the saved widths. **Read the settings file only once** —
+        // `resolve_saved_column_widths` fires `repo.load()` (TOML read + parse + migration) for
+        // each tab, so the more tabs there are, the more disk reads pile up at the moment OK is
+        // pressed. The resolution rules (per-folder -> per-column overlay on the global default /
+        // search results are not saved) are held on the `AppConfig` side, so all that is needed
+        // here is to call the same function against the same config.
         let Some(config) = state.services.config_repository.as_ref().map(|r| r.load()) else {
             return true;
         };
@@ -118,8 +134,9 @@ impl ViewSettingsController {
             for tab in &pane.tabs {
                 let Some(lv) = &tab.list_view else { continue };
                 let path = tab.navigator.get_current_path();
-                // 検索結果（`search://`）は一時ビューで保存対象外＝ハードコード既定へ戻す
-                // （`resolve_saved_column_widths` と同じ規約）。
+                // Search results (`search://`) are a temporary view and are not saved, i.e. they
+                // return to the hard-coded default (the same convention as
+                // `resolve_saved_column_widths`).
                 let widths = if path.search_base().is_some() {
                     None
                 } else {
@@ -131,16 +148,19 @@ impl ViewSettingsController {
         true
     }
 
-    /// 列の自動非表示（#1422）の有効/無効を反映し、この窓の全ペイン全タブの一覧へ列構成の
-    /// 判定し直し（`refresh_column_layout`）を要求する。旗が切り替わったら `true`。
+    /// Reflects the enabled/disabled state of automatic column hiding (#1422), and asks the lists
+    /// of all panes and tabs of this window to redo the column-layout decision
+    /// (`refresh_column_layout`). Returns `true` if the flag switched.
     ///
-    /// 一覧はタブごとに別のビューを持つので、背面のタブにも届ける（切り替えた瞬間に古い列構成の
-    /// まま残らないように）。
+    /// Each tab has its own view for its list, so the request is delivered to background tabs too
+    /// (so that an old column layout does not remain at the moment of switching to them).
     ///
-    /// **旗が同値でも一覧への要求は止めない。** 設定の変更は全窓へ `SettingsChanged` で配られ
-    /// （#798）、窓ごとにここを通るが、旗はプロセスに 1 つなので 2 窓目以降は必ず「同値」になる。
-    /// 差分で早期 return すると、最初に処理した窓の一覧しか切り替わらない。判定し直しは見える列が
-    /// 変わらなければ何もしないので、同値で呼んでも無駄はほぼ無い。
+    /// **The request to the lists is not stopped even if the flag has the same value.** A settings
+    /// change is delivered to all windows as `SettingsChanged` (#798) and passes through here once
+    /// per window, but the flag is one per process, so the second and later windows always see "the
+    /// same value". Returning early on the difference would switch only the lists of the window
+    /// processed first. The redo does nothing if the visible columns do not change, so calling it
+    /// with the same value wastes almost nothing.
     pub fn apply_auto_hide_columns(state: &mut WindowState, want: bool) -> bool {
         use crate::presentation::itemviews::item_list_view;
         let changed = want != item_list_view::auto_hide_columns_enabled();
@@ -155,17 +175,19 @@ impl ViewSettingsController {
         changed
     }
 
-    /// アクティブペインのコンテンツビューを List ⇄ Grid で切り替える（#535）。切替後がグリッドなら
-    /// サムネイル生成ゲートを ON、詳細に戻すと OFF にし、現在の可視範囲で再投入する（グリッドでは
-    /// 可視サムネイルの生成が始まり、詳細では以後の新規サムネイル投入が止まる）。確定した表示モードは
-    /// このフォルダーの `ViewProperties.view_mode`（#478 経路）へ即保存し、次回このフォルダーを開いた
-    /// ときに復元される（フォルダー単位・#478 の save/apply へ相乗り）。切替後がグリッドなら `true`。
-    /// Tree（左ペイン）や list_view 不在時は何もせず `false`。
+    /// Switches the content view of the active pane between List and Grid (#535). If the result is
+    /// the grid, the thumbnail-generation gate is turned ON; returning to details turns it OFF; and
+    /// the current visible range is resubmitted (in the grid, generation of visible thumbnails
+    /// starts; in details, submission of new thumbnails stops from then on). The settled display
+    /// mode is saved immediately to this folder's `ViewProperties.view_mode` (the #478 route) and
+    /// restored the next time this folder is opened (per folder; it rides on the save/apply of
+    /// #478). Returns `true` if the result is the grid. Does nothing and returns `false` for the
+    /// Tree (left pane) or when there is no list_view.
     pub fn toggle_content_view_mode(state: &mut WindowState) -> bool {
         use crate::presentation::itemviews::item_list_view::ViewMode;
         let pane_index = state.ui.pane_manager.active_pane_index();
-        // pane/lv の不変借用はこのブロックに閉じ、view_id と新モードだけ持ち出してから
-        // roles_updater を可変借用する。
+        // The immutable borrow of pane/lv is closed within this block; only view_id and the new
+        // mode are carried out, and then roles_updater is borrowed mutably.
         let (view_id, new_mode, column_roles) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return false;
@@ -177,7 +199,7 @@ impl ViewSettingsController {
             let new_mode = match lv.view_mode() {
                 Some(ViewMode::List) => ViewMode::Grid,
                 Some(ViewMode::Grid) => ViewMode::List,
-                // Tree（左ペイン）やビュー未初期化は対象外。
+                // The Tree (left pane) and an uninitialized view are out of scope.
                 _ => return false,
             };
             lv.set_view_mode(new_mode);
@@ -192,29 +214,34 @@ impl ViewSettingsController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, is_grid);
-        // #1105 / #1373: グリッドには列が無いので可視列の解決も止める。詳細へ戻すと、可視集合に
-        // 非同期解決列が残っていれば再び投入される（可視集合はモード切替で失われない）。
+        // #1105 / #1373: The grid has no columns, so resolution of the visible columns is stopped
+        // too. When returning to details, asynchronously resolved columns still in the visible set
+        // are submitted again (the visible set is not lost on a mode switch).
         state
             .ui
             .roles_updater
             .set_column_roles(view_id, column_roles);
-        // 現在の可視範囲で再投入（grid: サムネイル投入開始 / list: 以後の新規投入停止）。
+        // Resubmit for the current visible range (grid: start submitting thumbnails / list: stop
+        // submitting new ones from then on).
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
-        // #535: 確定モードをこのフォルダーへ即保存する（#478 の ViewProperties 経路）。次回このフォルダー
-        // を開くと seed_roles_updater_for_pane が resolve_saved_view_mode で復元する。search:// は保存しない。
+        // #535: Save the settled mode to this folder immediately (the ViewProperties route of
+        // #478). The next time this folder is opened, seed_roles_updater_for_pane restores it via
+        // resolve_saved_view_mode. search:// is not saved.
         DirectoryListingController::persist_view_mode_for_pane(state, pane_index, new_mode);
         is_grid
     }
 
-    /// アクティブペインのカレントフォルダーで「隠しファイル表示」が現在 ON か（#835）。
+    /// Whether "Show Hidden Files" is currently ON for the active pane's current folder (#835).
     ///
-    /// 検索結果（`search://`）はフォルダー単位で永続化できないためタブの transient オーバーライド
-    /// （URL 一致時のみ有効）を優先し、それ以外は config 解決（フォルダー個別 → グローバル既定 →
-    /// false）を返す。[`toggle_show_hidden`](Self::toggle_show_hidden) の反転元とメニューの
-    /// チェック表示（#1266）はここを共有する。ペイン不在（テスト）では `false`。
+    /// Search results (`search://`) cannot be persisted per folder, so the tab's transient
+    /// override (valid only when the URL matches) takes precedence; otherwise it returns the
+    /// config-resolved value (per-folder -> global default -> false). The source value that
+    /// [`toggle_show_hidden`](Self::toggle_show_hidden) inverts and the menu's check mark (#1266)
+    /// share this. Returns `false` when there is no pane (tests).
     ///
-    /// 判定は一覧の列挙と同じ [`VisibilitySource::resolve`] に任せる（#2265）。別に持つと、
-    /// 片方だけ直したときにメニューのチェックと実際の一覧が食い違う（#835 と同型）。
+    /// The decision is left to the same [`VisibilitySource::resolve`] that the list enumeration
+    /// uses (#2265). If it were held separately, fixing only one side would make the menu check
+    /// and the actual list disagree (the same type of problem as #835).
     ///
     /// [`VisibilitySource::resolve`]: crate::application::visibility_filter::VisibilitySource::resolve
     pub fn current_show_hidden(state: &WindowState) -> bool {
@@ -228,11 +255,12 @@ impl ViewSettingsController {
             .show_hidden
     }
 
-    /// アクティブペインのコンテンツビューが現在使っているアイコンサイズ段（#883）。
+    /// The icon-size step the active pane's content view currently uses (#883).
     ///
-    /// 表示メニューのチェック表示（#1266 の `Command::checked` 経路）が「今どの段か」を引くための
-    /// 単一の入口。Grid 以外のモードでも段は保持されているのでそのまま返す（詳細表示中でも
-    /// 「次にグリッドにしたときのサイズ」にチェックが付く）。ペイン / ビュー不在では既定＝中。
+    /// The single entry point for the View menu's check mark (the `Command::checked` route of
+    /// #1266) to look up "which step is it now". The step is kept in modes other than Grid too, so
+    /// it is returned as is (even while details are shown, the check goes on "the size for the
+    /// next time it becomes a grid"). When there is no pane / view, the default = medium.
     pub fn current_icon_size(
         state: &WindowState,
     ) -> crate::presentation::itemviews::item_list_view::IconSize {
@@ -246,24 +274,28 @@ impl ViewSettingsController {
             .unwrap_or_default()
     }
 
-    /// `pane_index` のコンテンツビューを、指定の表示段（表示モード＋アイコンサイズ）へ揃える
-    /// （#883）。メニューの「中/大/特大アイコン」と Ctrl+ホイールの両方がここへ合流する。
+    /// Aligns the content view of `pane_index` to the specified display step (display mode + icon
+    /// size) (#883). Both the menu's "Medium/Large/Extra Large Icons" and Ctrl+wheel converge
+    /// here.
     ///
-    /// メニュー経路は「グリッドにしてこのサイズ」なので `mode = Grid` を渡し、Ctrl+ホイール経路は
-    /// ビュー側が既に段を適用済みなので確定した `(mode, size)` をそのまま渡す（`already_applied`
-    /// ＝ `true`）。どちらの経路でも、
+    /// The menu route means "make it a grid at this size", so it passes `mode = Grid`; the
+    /// Ctrl+wheel route has the view side already applying the step, so it passes the settled
+    /// `(mode, size)` as is (`already_applied` = `true`). On either route, it always goes through
+    /// all of:
     ///
-    /// 1. ビューの幾何とサムネイル LRU（サイズが変われば破棄）
-    /// 2. サムネイル／同期状態の解決ゲート
-    /// 3. 新しい要求サイズでのロール再投入
-    /// 4. `ViewProperties`（#478 経路）への表示モードとアイコンサイズの保存
+    /// 1. The view's geometry and the thumbnail LRU (discarded if the size changes)
+    /// 2. The resolution gates for thumbnails / sync state
+    /// 3. Resubmitting roles at the new requested size
+    /// 4. Saving the display mode and icon size to `ViewProperties` (the #478 route)
     ///
-    /// を必ず全部通す。ここが分かれると「メニューでは復元されるがホイールでは復元されない」
-    /// のような入口ごとの穴になる。Tree（左ペイン）や `list_view` 不在時は何もせず `false`。
+    /// If this branched, it would create a hole per entry point, such as "restored by the menu but
+    /// not restored by the wheel". Does nothing and returns `false` for the Tree (left pane) or
+    /// when `list_view` is absent.
     ///
-    /// ペインは呼び出し側が渡す。ホイール経路は**通知元のペイン**を対象にする必要があり、
-    /// ここでアクティブペインを決め打ちすると、通知元がアクティブでない瞬間に「ビューは既に
-    /// 新しい段なのに、保存と再投入は別のペインへ行く」半端な状態になる。
+    /// The caller passes the pane. The wheel route must target **the pane that sent the
+    /// notification**, and if the active pane were hard-coded here, at a moment when the sender is
+    /// not active the state would be half-done: "the view already has the new step, but the save
+    /// and the resubmission go to a different pane".
     pub fn set_display_ladder(
         state: &mut WindowState,
         pane_index: usize,
@@ -280,14 +312,15 @@ impl ViewSettingsController {
             let Some(lv) = pane.active_tab().list_view.as_ref() else {
                 return false;
             };
-            // Tree（左ペイン）やビュー未初期化は対象外。
+            // The Tree (left pane) and an uninitialized view are out of scope.
             if !matches!(lv.view_mode(), Some(ViewMode::List) | Some(ViewMode::Grid)) {
                 return false;
             }
             if !already_applied {
                 lv.set_view_mode(mode);
-                // 破棄されたサムネイルの安定 ID は、下の `seed_role_items_for_pane` が `set_items`
-                // で解決状態ごと作り直すため個別に戻す必要がない。
+                // The stable IDs of discarded thumbnails need not be restored individually,
+                // because `seed_role_items_for_pane` below rebuilds them along with the
+                // resolution state through `set_items`.
                 let _ = lv.set_icon_size(size);
             }
             (
@@ -299,22 +332,25 @@ impl ViewSettingsController {
             .ui
             .roles_updater
             .set_thumbnails_enabled(view_id, mode == ViewMode::Grid);
-        // #1105 / #1373: グリッドには列が無いので可視列の解決も止める（#535 の切替と同じ扱い）。
+        // #1105 / #1373: The grid has no columns, so resolution of the visible columns is stopped
+        // too (the same treatment as the #535 switch).
         state
             .ui
             .roles_updater
             .set_column_roles(view_id, column_roles);
-        // 新しい要求サイズを載せて全件登録し直す。`update_viewport` だけでは、解決済みの行が
-        // 「解決済み」のまま再投入されず、旧サイズのままになる。
+        // Register all items again with the new requested size. With `update_viewport` alone,
+        // rows already resolved stay "resolved" and are not resubmitted, so they remain at the
+        // old size.
         RolesController::seed_role_items_for_pane(state, pane_index);
         DirectoryListingController::persist_view_mode_for_pane(state, pane_index, mode);
         DirectoryListingController::persist_icon_size_for_pane(state, pane_index, size);
         true
     }
 
-    /// アクティブペインのアイコンサイズ段を指定の段にし、グリッド表示へ切り替える（#883）。
-    /// 表示メニューの「中/大/特大アイコン」から呼ぶ。詳細表示中でもグリッドへ切り替わる
-    /// （サイズを選ぶ＝アイコン表示にする、という Explorer と同じ意味）。
+    /// Sets the active pane's icon-size step to the specified step and switches to the grid
+    /// display (#883). Called from the View menu's "Medium/Large/Extra Large Icons". It switches
+    /// to the grid even while details are shown (choosing a size = switching to icon display, the
+    /// same meaning as in Explorer).
     pub fn set_icon_size(
         state: &mut WindowState,
         size: crate::presentation::itemviews::item_list_view::IconSize,
@@ -328,11 +364,12 @@ impl ViewSettingsController {
         )
     }
 
-    /// アクティブペインのコンテンツビューが現在使っているグループ表示の基準（#880）。
+    /// The group-by role the active pane's content view currently uses (#880).
     ///
-    /// 表示メニューのチェック表示（#1266 の `Command::checked` 経路）が「今どの基準か」を引く
-    /// 単一の入口。config ではなく**ビューの実状態**から取る（トグル直後にチェックが付かない、
-    /// を防ぐ）。ペイン / ビュー不在ではグループ化なし。
+    /// The single entry point for the View menu's check mark (the `Command::checked` route of
+    /// #1266) to look up "which role is it now". It is taken from the **actual state of the view**,
+    /// not from the config (to prevent the check from failing to appear right after a toggle).
+    /// When there is no pane / view, there is no grouping.
     pub fn current_group_role(state: &WindowState) -> Option<SortRole> {
         state
             .ui
@@ -343,8 +380,9 @@ impl ViewSettingsController {
             .and_then(|lv| lv.group_role())
     }
 
-    /// アクティブペインの利用者から見た現在のソート（#1480）。メニュー / パレットのチェックと
-    /// ソートコマンドの「今の値」はここを読む。ビュー未初期化なら `None`。
+    /// The current sort of the active pane as the user sees it (#1480). The menu / palette checks
+    /// and the "current value" of the sort commands read it from here. `None` if the view is not
+    /// initialized.
     pub fn current_sort(state: &WindowState) -> Option<SortSpec> {
         state
             .ui
@@ -355,8 +393,9 @@ impl ViewSettingsController {
             .map(|lv| lv.current_sort())
     }
 
-    /// アクティブペインの主キーの基準を `role` にする（#1480）。主キーの昇順/降順は保つ。
-    /// 基準を替えるので副キーは消える（#1462。既に主キーが `role` なら副キーも残る）。
+    /// Sets the active pane's primary-key role to `role` (#1480). The ascending/descending
+    /// direction of the primary key is kept. Because the role changes, the secondary keys are
+    /// cleared (#1462; if the primary key is already `role`, the secondary keys remain).
     pub fn set_sort_role(state: &mut WindowState, role: SortRole) {
         let Some(spec) = Self::current_sort(state) else {
             return;
@@ -365,7 +404,8 @@ impl ViewSettingsController {
         Self::request_sort(state, pane_index, spec.with_primary_role(role));
     }
 
-    /// アクティブペインの主キーの昇順/降順を設定する（#1480）。基準と副キーは保つ。
+    /// Sets the ascending/descending direction of the active pane's primary key (#1480). The role
+    /// and the secondary keys are kept.
     pub fn set_sort_descending(state: &mut WindowState, descending: bool) {
         let Some(spec) = Self::current_sort(state) else {
             return;
@@ -374,8 +414,9 @@ impl ViewSettingsController {
         Self::request_sort(state, pane_index, spec.with_primary_descending(descending));
     }
 
-    /// アクティブペインの主キーの基準を次（`forward`）/ 前へ巡回する（#1480）。昇順/降順は保つ。
-    /// 主キーの基準を替えるので副キーは消える（#1462）。
+    /// Cycles the active pane's primary-key role to the next (`forward`) / previous one (#1480).
+    /// The ascending/descending direction is kept. Because the primary-key role changes, the
+    /// secondary keys are cleared (#1462).
     pub fn cycle_sort_role(state: &mut WindowState, forward: bool) {
         let Some(spec) = Self::current_sort(state) else {
             return;
@@ -385,8 +426,8 @@ impl ViewSettingsController {
         Self::request_sort(state, pane_index, spec.with_primary_role(next));
     }
 
-    /// アクティブペインの副キーに `role` を足す / 向きを巡回する / 外す（#1462、
-    /// [`SortSpec::toggled_secondary`] の規則）。
+    /// Adds `role` to the active pane's secondary keys / cycles its direction / removes it (#1462,
+    /// the rule of [`SortSpec::toggled_secondary`]).
     pub fn toggle_secondary_sort(state: &mut WindowState, role: SortRole) {
         let Some(spec) = Self::current_sort(state) else {
             return;
@@ -395,7 +436,7 @@ impl ViewSettingsController {
         Self::request_sort(state, pane_index, spec.toggled_secondary(role));
     }
 
-    /// アクティブペインの副キーを全て消す（#1462）。主キーはそのまま。
+    /// Clears all secondary keys of the active pane (#1462). The primary key stays as is.
     pub fn clear_secondary_sort(state: &mut WindowState) {
         let Some(spec) = Self::current_sort(state) else {
             return;
@@ -404,17 +445,21 @@ impl ViewSettingsController {
         Self::request_sort(state, pane_index, spec.cleared_secondary());
     }
 
-    /// 利用者が要求したソートを適用する唯一の入口（列ヘッダークリック #540 / ソートコマンド #1480）。
+    /// The only entry point that applies a sort the user requested (column header click #540 /
+    /// sort commands #1480).
     ///
-    /// 小さい一覧は同期で即適用し、大きい一覧（[`ASYNC_SORT_THRESHOLD`] 件以上）は `SortJob`
-    /// （Concurrent レーン）へ投入して完了通知（`handle_sort_done`）で適用する（その間 UI は応答を
-    /// 保つ）。どちらの経路でも、要求をビューのトグル基準へ記録する——ヘッダーは押した時点で
-    /// 自分で記録済みだが、コマンド経路はここで記録しないと次のヘッダークリックが古い値で
-    /// 昇降を決める。フラットモデル以外（ツリー）では `set_sort` が何もしない。
+    /// A small list is applied immediately and synchronously; a large list
+    /// ([`ASYNC_SORT_THRESHOLD`] items or more) is submitted as a `SortJob` (Concurrent lane) and
+    /// applied on the completion notification (`handle_sort_done`) (the UI stays responsive
+    /// meanwhile). On either route, the request is recorded as the view's toggle base — the
+    /// header has already recorded it itself at the moment it was pressed, but if the command
+    /// route did not record it here, the next header click would decide the direction from a
+    /// stale value. For non-flat models (the tree), `set_sort` does nothing.
     pub fn request_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
         Self::dispatch_sort(state, pane_index, spec);
-        // メタデータで並べるなら、未走査のファイルを背景で全件読む（#1385）。同期ソートでも背景ソートでも、
-        // 要求済みのソートを見て判断する（飛行中の走査があれば重複して投入しない）。
+        // If sorting by metadata, read all not-yet-scanned files in the background (#1385). For
+        // both synchronous and background sorts, decide by looking at the requested sort (do not
+        // submit a duplicate if a scan is already in flight).
         let tab_index = state
             .ui
             .pane_manager
@@ -426,7 +471,8 @@ impl ViewSettingsController {
         }
     }
 
-    /// [`request_sort`](Self::request_sort) の本体（同期ソート／背景ソートの振り分け）。
+    /// The body of [`request_sort`](Self::request_sort) (dispatching between synchronous and
+    /// background sorts).
     fn dispatch_sort(state: &mut WindowState, pane_index: usize, spec: SortSpec) {
         let count = {
             let Some(lv) = state
@@ -442,13 +488,15 @@ impl ViewSettingsController {
             lv.get_item_count()
         };
 
-        // 小さい一覧は同期ソートで即適用する（背景ジョブのオーバーヘッド・適用遅延を避ける）。
+        // A small list is applied immediately with a synchronous sort (avoiding the overhead and
+        // the application delay of a background job).
         if count < ASYNC_SORT_THRESHOLD {
             RolesController::apply_sort_sync(state, pane_index, spec);
             return;
         }
 
-        // 大きい一覧は背景ソート。スナップショット（キーは Arc 共有で O(1)）と view_id/世代を取る。
+        // A large list is sorted in the background. Take the snapshot (keys are shared via Arc, so
+        // it is O(1)) and the view_id/generation.
         let prepared = {
             let tab = state.ui.pane_manager.panes[pane_index].active_tab();
             tab.list_view
@@ -459,11 +507,13 @@ impl ViewSettingsController {
         let (Some((snapshot, view_id, generation)), Some(jm)) =
             (prepared, state.services.job_manager.as_ref())
         else {
-            // スナップショットを取れない（非フラット）／JobManager 不在なら同期へフォールバック。
+            // If a snapshot cannot be taken (non-flat) or the JobManager is absent, fall back to
+            // the synchronous sort.
             RolesController::apply_sort_sync(state, pane_index, spec);
             return;
         };
-        // 進行中の旧ソートがあればキャンセルしてから新ジョブを投入する（再要求の上書き）。
+        // If an older sort is in progress, cancel it before submitting the new job (a re-request
+        // overwrites it).
         if let Some(old) = state.ui.pane_manager.panes[pane_index]
             .active_tab()
             .in_flight_sort
@@ -476,13 +526,15 @@ impl ViewSettingsController {
             .in_flight_sort = Some(job_id);
     }
 
-    /// アクティブペインのグループ表示の基準を設定する（#880）。`None` で解除。
+    /// Sets the active pane's group-by role (#880). `None` clears it.
     ///
-    /// ビューへ即適用し、同じ値をこのフォルダーの `ViewProperties.group_role`（#478 経路）へ
-    /// 保存する。再列挙は不要（グループ化は列挙結果の並べ替えであって、項目集合は変わらない）。
-    /// 詳細（List）表示・グリッド表示（#1291）のどちらでも見出しが出る。検索結果（`search://`）は
-    /// `persist_*` が保存しないため一時的な切替に留まる。メタデータ列での基準（#2570）は未走査の
-    /// ファイルを全件走査して組み直す（`MetadataSortController::ensure_metadata_scan`）。
+    /// It is applied to the view immediately, and the same value is saved to this folder's
+    /// `ViewProperties.group_role` (the #478 route). Re-listing is unnecessary (grouping reorders
+    /// the enumeration result and the set of items does not change). Headings appear in both the
+    /// details (List) display and the grid display (#1291). Search results (`search://`) are not
+    /// saved by `persist_*`, so the switch stays temporary. A role on a metadata column (#2570)
+    /// scans all not-yet-scanned files and rebuilds the groups
+    /// (`MetadataSortController::ensure_metadata_scan`).
     pub fn set_group_role(state: &mut WindowState, role: Option<SortRole>) {
         let pane_index = state.ui.pane_manager.active_pane_index();
         {
@@ -494,22 +546,25 @@ impl ViewSettingsController {
             };
             lv.set_group_role(role);
         }
-        // 表示順が変わったので `roles_updater` の可視集合も追従させる。ここを飛ばすと
-        // `entry.items` が変更前の並びのまま残り、可視 index と解決対象がずれる（#880）。
+        // The display order changed, so make the visible set of `roles_updater` follow it too. If
+        // this is skipped, `entry.items` stays in the pre-change order and the visible index and
+        // the resolution targets drift apart (#880).
         RolesController::resync_role_items_for_pane(state, pane_index);
         DirectoryListingController::persist_group_role_for_pane(state, pane_index, role);
-        // メタデータでグループ化するなら未走査のファイルを背景で全件読む。メタデータでなくなり、ソートも
-        // メタデータでなければ飛行中の走査を取り消す（#2570）。
+        // If grouping by metadata, read all not-yet-scanned files in the background. If it is no
+        // longer metadata and the sort is not metadata either, cancel the in-flight scan (#2570).
         let tab_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
         super::MetadataSortController::ensure_metadata_scan(state, pane_index, tab_index);
     }
 
-    /// アクティブペインの「隠しファイル表示」をトグルする（#835）。現在の解決値（フォルダー個別 →
-    /// グローバル既定 → false）を反転してこのフォルダーの `ViewProperties.show_hidden`（#478 経路）へ
-    /// 即保存し、現在フォルダーを再列挙する。再列挙は `request_navigation` が保存済みの新値を
-    /// `NavigationRequest.show_hidden` へ載せ、`StreamingSink` が隠し項目を除外する（または通す）。
-    /// 反転後の値（表示する＝`true`）を返す。`config_repository` 未設定（テスト）でもトグルは効かないが
-    /// no-op で安全に返す。検索結果（`search://`）は永続化されないため一時的な切替に留まる。
+    /// Toggles "Show Hidden Files" for the active pane (#835). It inverts the current resolved
+    /// value (per-folder -> global default -> false), saves it immediately to this folder's
+    /// `ViewProperties.show_hidden` (the #478 route), and re-lists the current folder. For the
+    /// re-listing, `request_navigation` puts the saved new value into
+    /// `NavigationRequest.show_hidden`, and `StreamingSink` excludes (or passes) hidden items.
+    /// Returns the value after inversion (shown = `true`). Even when `config_repository` is unset
+    /// (tests), the toggle has no effect but returns safely as a no-op. Search results
+    /// (`search://`) are not persisted, so the switch stays temporary.
     pub fn toggle_show_hidden(state: &mut WindowState) -> bool {
         let pane_index = state.ui.pane_manager.active_pane_index();
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -518,15 +573,17 @@ impl ViewSettingsController {
         let path = pane.active_tab().navigator.get_current_path().clone();
         let is_search = path.search_base().is_some();
         let url = path.to_canonical_url();
-        // 現在の実効値を反転する。読み取りは `current_show_hidden` と共用する（メニューの
-        // チェック表示・#1266 と同じ値でないと、チェック無しの状態から押しても変わらない、
-        // という食い違いになる）。
+        // Invert the current effective value. The read is shared with `current_show_hidden` (if it
+        // were not the same value as the menu's check mark, #1266, pressing it from the unchecked
+        // state would change nothing, which is the kind of mismatch to avoid).
         let next = !Self::current_show_hidden(state);
 
         if is_search {
-            // #835 P2: 検索結果（search://）はフォルダー単位で永続化できないため、トグル値をタブへ
-            // transient に持つ。直後の refresh で request_navigation が URL 一致の本値を使い、検索結果の
-            // 隠し項目表示が実際に切り替わる（検索結果 FileItem は元の属性を保持している）。
+            // #835 P2: Search results (search://) cannot be persisted per folder, so the toggle
+            // value is held transiently on the tab. In the refresh right after, request_navigation
+            // uses the real value when the URL matches, and the display of hidden items in the
+            // search results actually switches (the search result FileItem keeps the original
+            // attributes).
             if let Some(tab) = state
                 .ui
                 .pane_manager
@@ -540,7 +597,7 @@ impl ViewSettingsController {
             return next;
         }
 
-        // 通常フォルダー: config へ永続化し、タブの transient オーバーライドはクリアする。
+        // Ordinary folder: persist to the config and clear the tab's transient override.
         if let Some(tab) = state
             .ui
             .pane_manager
@@ -552,8 +609,9 @@ impl ViewSettingsController {
         }
         DirectoryListingController::persist_show_hidden_for_pane(state, pane_index, next);
         NavigationController::navigate_refresh(state, pane_index, None);
-        // #835 P1: 現在フォルダーがツリーにロード済みなら、その子ノードを新しい設定で再取得する
-        // （隠しディレクトリの表示/非表示を反映）。未ロード/クラウド等では何もしない。
+        // #835 P1: If the current folder is already loaded in the tree, re-fetch its child nodes
+        // with the new setting (reflecting the show/hide of hidden directories). Does nothing for
+        // unloaded folders, the cloud, etc.
         if let Some(p) = path.as_physical_path() {
             let p = p.clone();
             TreeController::reload_loaded_folder_node(state, &p);
@@ -561,12 +619,14 @@ impl ViewSettingsController {
         next
     }
 
-    /// 常時非表示パターン（#1457）の一時解除をトグルする。切り替え後の状態（解除中＝`true`）を返す。
+    /// Toggles the temporary suspension of the always-hidden patterns (#1457). Returns the state
+    /// after the switch (suspended = `true`).
     ///
-    /// セッション限りで config へは書かない（`GlobalHideState` のモジュール解説）。反映は
-    /// 設定 OK と同じ 2 手順——全ペインの再列挙と、各ペインの現在フォルダーのツリーノードの
-    /// 取り直し（`app_messages.rs` の `apply_config` 分岐と同じ）。パターン未設定でもフラグは
-    /// 反転する（`effective()` は元から `None` なので表示は変わらない）。
+    /// It lasts for the session only and is not written to the config (see the module
+    /// documentation of `GlobalHideState`). It is reflected in the same two steps as the settings
+    /// OK — re-listing all panes, and re-fetching the tree node of each pane's current folder (the
+    /// same as the `apply_config` branch in `app_messages.rs`). The flag is inverted even when no
+    /// pattern is set (`effective()` is `None` to begin with, so the display does not change).
     pub fn toggle_global_hide(state: &mut WindowState, window: HWND) -> bool {
         let suspended = state.ui.global_hide.toggle_suspended();
         for pane_index in 0..state.ui.pane_manager.panes.len() {
@@ -576,32 +636,36 @@ impl ViewSettingsController {
         suspended
     }
 
-    /// アクティブペインのカレントフォルダーの**個別ビュー設定を捨てて既定へ戻す**（#1492）。
-    /// 実際に捨てたら `true`、元から個別設定が無ければ（または保存に失敗したら）`false`。
+    /// **Discards the per-folder view settings of the active pane's current folder and returns to
+    /// the defaults** (#1492). Returns `true` if something was actually discarded, and `false` if
+    /// there were no per-folder settings to begin with (or if saving failed).
     ///
-    /// 戻る先はハードコード既定ではなく**グローバル既定（`view_defaults`）**である。個別設定の
-    /// エントリを消すだけなので、以降このフォルダーは未設定のフォルダーとまったく同じ解決経路
-    /// （#478 のフォールバック）を通る。
+    /// What it returns to is not the hard-coded default but the **global default
+    /// (`view_defaults`)**. It only removes the per-folder entry, so from then on this folder goes
+    /// through exactly the same resolution route as an unconfigured folder (the #478 fallback).
     ///
-    /// 反映は**再列挙**で行う。項目ごとにビューへ書き戻す形にしないのは、隠しファイル表示だけは
-    /// 項目集合そのものを変えるため——`request_navigation` が保存後の値を `NavigationRequest`
-    /// へ載せ、`StreamingSink` が除外を決める。
+    /// It is reflected by **re-listing**. It is not written back to the view item by item because
+    /// the hidden-file display alone changes the item set itself — `request_navigation` puts the
+    /// saved value into the `NavigationRequest`, and `StreamingSink` decides the exclusion.
     ///
-    /// 7 項目すべてを戻すのは**完了経路**である。`apply_items_to_pane` が末尾で
-    /// `seed_roles_updater_for_pane` を呼び、そこで表示モード・アイコンサイズ・可視カラム・
-    /// 列幅を解決し直してビューへ当てる（ソートとグループ基準は同じ関数内の `build_list_model`）。
-    /// ストリーミングの初回バッチ（`handle_list_dir_partial`）が同じ 4 項目を先に当てるのは
-    /// **描き始めを早くするための最適化**で、`push_batch` を呼ばない FS やタブが隠れている間に
-    /// 破棄された場合でも完了経路だけで既定へ戻り切る（PR#1815 レビュー P2・門番は
-    /// `the_completion_after_a_reset_restores_defaults_without_any_partial_batch`）。
+    /// Returning all 7 items is done by the **completion route**. `apply_items_to_pane` calls
+    /// `seed_roles_updater_for_pane` at its end, which re-resolves the display mode, icon size,
+    /// visible columns and column widths and applies them to the view (the sort and the group-by
+    /// role are handled by `build_list_model` in the same function). That the first streaming batch
+    /// (`handle_list_dir_partial`) applies the same 4 items earlier is an **optimization to start
+    /// drawing sooner**, and even for a FS that does not call `push_batch`, or when the tab was
+    /// discarded while hidden, the completion route alone fully returns to the defaults (PR#1815
+    /// review P2; the gatekeeper is
+    /// `the_completion_after_a_reset_restores_defaults_without_any_partial_batch`).
     ///
-    /// 検索結果（`search://`）はフォルダー単位で保存されない（`persist_*` が早期 return する）
-    /// ので、消せるのはタブの transient オーバーライド（#835 P2 の隠しファイル表示）だけになる。
+    /// Search results (`search://`) are not saved per folder (`persist_*` returns early), so all
+    /// that can be cleared is the tab's transient override (the hidden-file display of #835 P2).
     ///
-    /// 効いたかどうかはトーストで返す。何も保存されていないフォルダーで押しても画面は 1 ミリも
-    /// 変わらないので、黙って終わると「効かないコマンド」に見える（#1502 と同じ扱い）。
-    /// 有効/無効で示さないのは、判定に config 読み取りが要るため——`CommandContext` は選択が
-    /// 動くたびに評価されるホットパス（#1266）で、そこへファイル I/O を持ち込めない。
+    /// Whether it took effect is reported with a toast. Pressing it on a folder where nothing is
+    /// saved changes the screen not at all, so ending silently would look like a "command that
+    /// does nothing" (the same treatment as #1502). It is not indicated by enabled/disabled
+    /// because the decision needs a config read — `CommandContext` is a hot path evaluated every
+    /// time the selection moves (#1266), and file I/O cannot be brought into it.
     pub fn reset_folder_view(state: &mut WindowState) -> bool {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -612,10 +676,10 @@ impl ViewSettingsController {
         let path = pane.active_tab().navigator.get_current_path().clone();
 
         if path.search_base().is_some() {
-            // 落とすのは**いま見ている検索結果の**オーバーライドだけ。読む側（`current_show_hidden`
-            // / `request_navigation`）は URL 一致時しか使わないので、別の検索結果由来の残骸を
-            // 落としても表示は 1 ミリも変わらない——それを「戻した」と言うと嘘になり、無駄な
-            // 再列挙まで走る。
+            // Drop only the override **of the search result being viewed now**. The readers
+            // (`current_show_hidden` / `request_navigation`) use it only when the URL matches, so
+            // dropping a leftover from a different search result changes the display not at all —
+            // calling that "reset" would be a lie, and it would even run a pointless re-listing.
             let url = path.to_canonical_url();
             let cleared = state
                 .ui
@@ -645,10 +709,11 @@ impl ViewSettingsController {
             Self::notify_reset(state, false);
             return false;
         }
-        // 保存できなければエントリは消えていない。ここで再列挙すると同じ設定が読み直されて
-        // 画面が変わらないため、成功したことにせず理由を返す。
+        // If saving fails, the entry has not been removed. Re-listing here would just re-read the
+        // same settings and the screen would not change, so do not treat it as a success; report
+        // the reason.
         if let Err(e) = repo.save(&config) {
-            log::error!("フォルダー個別ビュー設定の破棄を保存できなかった: {e}");
+            log::error!("failed to save the discarded per-folder view settings: {e}");
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::warning(crate::fl!(
                     "toast-view-props-reset-failed"
@@ -658,7 +723,8 @@ impl ViewSettingsController {
         }
 
         NavigationController::navigate_refresh(state, pane_index, None);
-        // ツリー側も同じ per-folder の隠しファイル表示を引く（#835 P1 と同じ後始末）。
+        // The tree side also looks up the same per-folder hidden-file display (the same cleanup
+        // as #835 P1).
         if let Some(p) = path.as_physical_path() {
             let p = p.clone();
             TreeController::reload_loaded_folder_node(state, &p);
@@ -667,8 +733,8 @@ impl ViewSettingsController {
         true
     }
 
-    /// [`reset_folder_view`](Self::reset_folder_view) の結果をトーストで返す。`cleared` が偽＝
-    /// 「このフォルダーには個別設定が無かった」。
+    /// Reports the result of [`reset_folder_view`](Self::reset_folder_view) with a toast.
+    /// `cleared` being false = "this folder had no per-folder settings".
     fn notify_reset(state: &mut WindowState, cleared: bool) {
         use crate::presentation::components::toast_notification::ToastOptions;
         if let Some(toast) = &mut state.ui.toast_manager {
@@ -680,27 +746,30 @@ impl ViewSettingsController {
         }
     }
 
-    /// アクティブペインの詳細表示で、指定した列 `column` の表示/非表示をトグルする（#836）。現在の
-    /// 可視カラム集合をビューから取り、`column` を反転（含めば外し・無ければ加える）してビューへ即
-    /// 適用し、このフォルダーの `ViewProperties.visible_columns`（#478 経路）へ永続化する。次回この
-    /// フォルダーを開くと `seed_roles_updater_for_pane` が `resolve_saved_visible_columns` で復元する。
+    /// Toggles the show/hide of the specified column `column` in the active pane's details view
+    /// (#836). It takes the current set of visible columns from the view, inverts `column` (removes
+    /// it if present, adds it if absent), applies it to the view immediately, and persists it to
+    /// this folder's `ViewProperties.visible_columns` (the #478 route). The next time this folder
+    /// is opened, `seed_roles_updater_for_pane` restores it via `resolve_saved_visible_columns`.
     ///
-    /// 列構成のみ変わり項目集合は不変のため再列挙は不要（ビューが既存の `ItemRoles` から再描画する）。
-    /// Name 列は必須のためトグル対象外（呼ばれても no-op）。List モード以外（Tree/Grid）や list_view
-    /// 不在時も no-op。`search://`（検索結果）は `persist_*` が保存しないため一時的な切替に留まる。
+    /// Only the column layout changes and the item set is unchanged, so re-listing is unnecessary
+    /// (the view repaints from the existing `ItemRoles`). The Name column is required, so it is not
+    /// a toggle target (a no-op even if called). It is also a no-op outside List mode (Tree/Grid)
+    /// or when list_view is absent. `search://` (search results) is not saved by `persist_*`, so
+    /// the switch stays temporary.
     pub fn toggle_column(
         state: &mut WindowState,
         column: crate::presentation::itemviews::columns::ColumnId,
     ) {
         use crate::presentation::itemviews::columns;
         use crate::presentation::itemviews::item_list_view::ViewMode;
-        // Name は必須（列ゼロを防ぐ）。トグル対象外。
+        // Name is required (prevents zero columns). Not a toggle target.
         if column == columns::NAME {
             return;
         }
         let pane_index = state.ui.pane_manager.active_pane_index();
-        // ビューから現在の可視集合を取り、トグルして適用。適用後の正規化済み集合を保存に使う
-        // （ビューの実表示と config を一致させる）。
+        // Take the current visible set from the view, toggle it and apply it. The normalized set
+        // after applying is used for saving (so the view's actual display and the config agree).
         let (view_id, normalized) = {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return;
@@ -709,7 +778,8 @@ impl ViewSettingsController {
             let Some(lv) = pane.active_tab().list_view.as_ref() else {
                 return;
             };
-            // 列を持つのは詳細（List）モードのみ。Tree/Grid では列トグルの意味が無い。
+            // Only the details (List) mode has columns. A column toggle is meaningless in
+            // Tree/Grid.
             if lv.view_mode() != Some(ViewMode::List) {
                 return;
             }
@@ -722,8 +792,9 @@ impl ViewSettingsController {
             lv.set_visible_columns(Some(cols));
             (view_id, lv.visible_columns())
         };
-        // #1105 / #1373: 列の出し入れに追随して解決ゲートを切り替え、現在の可視範囲へ投入し直す。
-        // これが無いと、列を足しても次にフォルダーを開き直すまで値が埋まらない。
+        // #1105 / #1373: Follow the adding and removing of columns by switching the resolution
+        // gates, and resubmit for the current visible range. Without this, even if a column is
+        // added, its values are not filled in until the folder is reopened.
         state.ui.roles_updater.set_column_roles(
             view_id,
             super::roles_controller::column_roles_wanted(ViewMode::List, &normalized),
@@ -747,14 +818,14 @@ mod tests {
         sync_status_role_submitted,
     };
 
-    /// 表示中のフォルダーへ `count` 件のファイルを載せ、先頭 `rows` 行だけが見える状態にする。
+    /// Puts `count` files into the displayed folder and makes only the first `rows` rows visible.
     fn seed(state: &mut WindowState, count: usize, rows: usize) {
         let items: Vec<crate::domain::FileItem> =
             (0..count).map(|i| mk_item(&format!("f{i}.txt"))).collect();
         seed_list_with_viewport(state, items, rows);
     }
 
-    /// アクティブフォルダーの canonical URL（保存キー）。
+    /// The canonical URL of the active folder (the save key).
     fn active_url(state: &WindowState) -> String {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -763,9 +834,10 @@ mod tests {
             .to_canonical_url()
     }
 
-    // ─── ソートコマンド（#1480） ───────────────────────────────────────────
+    // ─── Sort commands (#1480) ─────────────────────────────────────────────
 
-    /// 巡回は全基準を 1 周して先頭へ戻り、前へ回すと逆順になる（#1480）。
+    /// The cycle goes once around all roles and returns to the start, and cycling backward gives
+    /// the reverse order (#1480).
     #[test]
     fn sort_role_cycle_visits_every_role_and_reverses() {
         let all = [
@@ -785,7 +857,8 @@ mod tests {
         }
     }
 
-    /// メタデータ（#1385）は巡回に載らず、メタデータから巡回すると基本ロールの端へ戻る。
+    /// Metadata (#1385) is not in the cycle, and cycling from metadata returns to the end of the
+    /// basic roles.
     #[test]
     fn sort_role_cycle_leaves_metadata_for_the_base_roles() {
         use crate::domain::item_metadata::MetadataField;
@@ -796,8 +869,9 @@ mod tests {
         }
     }
 
-    /// 基準のコマンドは昇降を、昇降のコマンドは基準を保ち、どちらもビューへ適用して保存する。
-    /// 保存を落とすと再訪問で戻り、適用を落とすとメニューのチェックだけが変わる。
+    /// A role command keeps the direction, a direction command keeps the role, and both apply to
+    /// the view and save. If the save is dropped, the state reverts on revisit; if the apply is
+    /// dropped, only the menu's check changes.
     #[test]
     fn sort_commands_apply_one_axis_and_persist() {
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
@@ -824,7 +898,7 @@ mod tests {
         assert_eq!(
             ViewSettingsController::current_sort(&state),
             Some(SortSpec::single(SortRole::Size, true)),
-            "基準を変えても降順は保つ"
+            "descending is kept even when the role changes"
         );
         assert_eq!(saved(), Some(("size".to_string(), true, Vec::new())));
 
@@ -839,7 +913,7 @@ mod tests {
             ViewSettingsController::current_sort(&state),
             Some(SortSpec::single(SortRole::Name, true))
         );
-        // モデル自体も並べ替わっている（同期経路）。
+        // The model itself has been reordered too (the synchronous route).
         let model_sort = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -847,8 +921,8 @@ mod tests {
             .and_then(|lv| lv.model_sort());
         assert_eq!(model_sort, Some(SortSpec::single(SortRole::Name, true)));
 
-        // 要求はモデルとは別にトグル基準として記録されている。背景ソートの完了前（モデル未変更）
-        // を、モデルだけを書き戻して作る。
+        // The request is recorded as the toggle base separately from the model. Create the state
+        // before a background sort completes (model unchanged) by writing back only the model.
         ViewSettingsController::set_sort_role(&mut state, SortRole::Size);
         let lv = state.ui.pane_manager.panes[0]
             .active_tab()
@@ -859,11 +933,11 @@ mod tests {
         assert_eq!(
             lv.current_sort(),
             SortSpec::single(SortRole::Size, true),
-            "コマンドの要求がヘッダーのトグル基準へ記録されること"
+            "the command's request is recorded as the header's toggle base"
         );
     }
 
-    /// アクティブペインのビューが実際に持つソート（モデル側）。
+    /// The sort the active pane's view actually holds (the model side).
     fn model_sort_of(state: &WindowState) -> Option<SortSpec> {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -872,8 +946,9 @@ mod tests {
             .and_then(|lv| lv.model_sort())
     }
 
-    /// 基準を替える操作（`sort-by-*` / 巡回）は副キーを消し、向きだけ替える操作は副キーを保つ。
-    /// どちらもモデルへ適用される（要求の記録だけでなく実際の並び）。
+    /// An operation that changes the role (`sort-by-*` / cycling) clears the secondary keys, and
+    /// an operation that changes only the direction keeps them. Both are applied to the model (the
+    /// actual order, not just the recording of the request).
     #[test]
     fn set_sort_role_clears_secondaries_and_set_descending_keeps_them() {
         let mut state = create_test_state();
@@ -894,7 +969,7 @@ mod tests {
         assert_eq!(
             model_sort_of(&state),
             Some(expected),
-            "向きだけなら副キーを保つ"
+            "changing only the direction keeps the secondary keys"
         );
 
         ViewSettingsController::set_sort_role(&mut state, SortRole::Type);
@@ -903,20 +978,22 @@ mod tests {
         assert_eq!(
             model_sort_of(&state),
             Some(single),
-            "基準を替えると副キーは消える"
+            "changing the role clears the secondary keys"
         );
 
-        // 巡回も主キーの基準を替える操作なので副キーを消す。
+        // Cycling is also an operation that changes the primary-key role, so it clears the
+        // secondary keys.
         ViewSettingsController::toggle_secondary_sort(&mut state, SortRole::Name);
         ViewSettingsController::cycle_sort_role(&mut state, true);
         assert_eq!(
             model_sort_of(&state),
             Some(SortSpec::single(SortRole::Name, true)),
-            "Type の次は巡回の先頭（Name）へ戻り、副キーは消える"
+            "after Type it returns to the start of the cycle (Name), and the secondary keys are cleared"
         );
     }
 
-    /// 副キーを足すと config の `sort_then` へ保存され、同じフォルダーの解決で同じ `SortSpec` が戻る。
+    /// Adding a secondary key saves it to the config's `sort_then`, and resolving the same folder
+    /// returns the same `SortSpec`.
     #[test]
     fn then_by_command_applies_and_persists_secondary() {
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
@@ -936,14 +1013,15 @@ mod tests {
             .toggled_secondary(SortRole::ModifiedTime);
 
         use crate::domain::config::ConfigStore;
-        let saved = store.load().resolved_sort(&url).expect("保存済み");
+        let saved = store.load().resolved_sort(&url).expect("already saved");
         assert_eq!(saved.2, vec!["modified:desc".to_string()]);
-        let role = SortRole::from_config_str(&saved.0).expect("基準");
+        let role = SortRole::from_config_str(&saved.0).expect("role");
         assert_eq!(SortSpec::from_config(role, saved.1, &saved.2), expected);
         assert_eq!(model_sort_of(&state), Some(expected));
     }
 
-    /// 副キーの解除コマンドは主キーを残して副キーだけを消し、結果はモデルへ適用される。
+    /// The command that clears secondary keys keeps the primary key and removes only the secondary
+    /// keys, and the result is applied to the model.
     #[test]
     fn clear_secondary_sort_keeps_only_the_primary() {
         let mut state = create_test_state();
@@ -954,7 +1032,7 @@ mod tests {
         assert_eq!(
             model_sort_of(&state).map(|s| s.secondary().to_vec()),
             Some(vec![(SortRole::Type, true)]),
-            "副キーを足して降順へ巡回済み（前提）"
+            "a secondary key was added and cycled to descending (precondition)"
         );
 
         ViewSettingsController::clear_secondary_sort(&mut state);
@@ -963,8 +1041,9 @@ mod tests {
         assert_eq!(model_sort_of(&state), Some(single));
     }
 
-    /// 世代不一致（背景ソート中にモデルが変わった）の同期フォールバックは、主キーだけでなく
-    /// 副キーまで含めた指定全体を掛け直す。
+    /// The synchronous fallback for a generation mismatch (the model changed during a background
+    /// sort) reapplies the whole specification, including the secondary keys and not just the
+    /// primary key.
     #[test]
     fn stale_background_sort_reapplies_the_full_spec() {
         use crate::application::job_manager::{JobId, SortDoneCompletion};
@@ -996,9 +1075,11 @@ mod tests {
         assert_eq!(model_sort_of(&state), Some(spec));
     }
 
-    /// 非アクティブになったタブ宛ての背景ソートの結果を捨てるとき、そのタブの要求も捨てる
-    /// （#1480）。残すと、タブへ戻ったときにメニューのチェック（要求値）が古い並びのままの
-    /// 一覧と食い違う。後続の要求で上書き済み（`in_flight_sort` が別ジョブ）なら触らない。
+    /// When discarding the result of a background sort addressed to a tab that has become
+    /// inactive, that tab's request is discarded too (#1480). If it were kept, then when the user
+    /// returns to the tab, the menu's check (the requested value) would disagree with the list
+    /// still in the old order. If it has been overwritten by a later request (`in_flight_sort` is
+    /// a different job), it is left alone.
     #[test]
     fn discarded_background_sort_forgets_the_request_of_its_tab() {
         use crate::application::job_manager::{JobId, SortDoneCompletion};
@@ -1007,7 +1088,8 @@ mod tests {
 
         let mut state = create_test_state();
         seed(&mut state, 5, 5);
-        // 背景ソートを投入した直後（要求は記録済み・モデルは未変更）の状態を作る。
+        // Create the state right after a background sort was submitted (request recorded, model
+        // unchanged).
         let job = JobId::from_raw(7);
         let (view_id, generation) = {
             let tab = state.ui.pane_manager.panes[0].active_tab_mut();
@@ -1029,12 +1111,12 @@ mod tests {
                 .note_requested_sort(SortSpec::single(SortRole::Size, true))
         };
         request(&state);
-        // 完了前に別タブへ移る。
+        // Move to another tab before completion.
         let other = state.ui.pane_manager.panes[0]
             .add_tab(VirtualPath::from_physical(PathBuf::from(r"C:\other")));
         state.ui.pane_manager.panes[0].set_active_tab_index(other);
 
-        // 上書き済みの古いジョブの完了は、後続の要求を消さない。
+        // The completion of an old, already overwritten job does not clear the later request.
         RolesController::handle_sort_done(&mut state, completion(JobId::from_raw(6)));
         let tab = &state.ui.pane_manager.panes[0].tabs[0];
         assert_eq!(tab.in_flight_sort, Some(job));
@@ -1049,17 +1131,17 @@ mod tests {
         assert_eq!(
             tab.list_view.as_ref().map(|lv| lv.current_sort()),
             Some(SortSpec::single(SortRole::Name, false)),
-            "要求を捨て、チェックはモデルの実際の並びへ戻る"
+            "the request is discarded, and the check returns to the model's actual order"
         );
     }
 
-    // ─── 自然順ソート（#1357） ─────────────────────────────────────────────
+    // ─── Natural-order sort (#1357) ────────────────────────────────────────
 
-    /// 自然順の切り替えが、**アクティブでないタブの一覧にも**届く。
+    /// The switch of natural order reaches **the lists of inactive tabs too**.
     ///
-    /// 一覧はタブごとに別のモデルを持つ。アクティブタブだけ切り替えると、背面のタブは旧モードの
-    /// 並びのまま残る。並べ替えの中身は `FileItemModel::set_natural_sort` 側で検証済みなので、
-    /// ここは「どのタブへ届いたか」を見る。
+    /// Each tab has its own model for its list. If only the active tab were switched, background
+    /// tabs would remain in the old mode's order. The substance of the reordering is verified on
+    /// the `FileItemModel::set_natural_sort` side, so here we look at "which tabs it reached".
     #[test]
     fn apply_natural_sort_reaches_every_tab() {
         use crate::application::name_sort::NaturalSortGuard;
@@ -1082,17 +1164,19 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "set_natural_sort(true)"),
-            "背面のタブの一覧にも届く"
+            "it reaches the lists of background tabs too"
         );
 
         assert!(
             !ViewSettingsController::apply_natural_sort(&mut state, true),
-            "同値なら何もせず false"
+            "false with no action for the same value"
         );
     }
 
-    /// 設定 OK は全窓へ配られ、旗はプロセスに 1 つ。1 窓目が旗を立て替えた後でも、2 窓目の
-    /// タブへ自然順が届く（旗と比べて早期 return すると 2 窓目は反映しない・#2384）。
+    /// The settings OK is delivered to all windows, and the flag is one per process. Even after
+    /// the first window has flipped the flag, natural order reaches the tabs of the second window
+    /// (returning early by comparing with the flag would make the second window not reflect it,
+    /// #2384).
     #[test]
     fn natural_sort_reaches_the_second_window_too() {
         use crate::application::name_sort::NaturalSortGuard;
@@ -1109,7 +1193,7 @@ mod tests {
         assert!(ViewSettingsController::apply_natural_sort(&mut first, true));
         assert!(
             ViewSettingsController::apply_natural_sort(&mut second, true),
-            "旗は 1 窓目が立て替え済みでも、2 窓目は未反映なので true"
+            "true because the second window has not reflected it yet, even though the first window already flipped the flag"
         );
         assert!(
             calls
@@ -1117,16 +1201,17 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "set_natural_sort(true)"),
-            "2 窓目のタブの一覧へ届く"
+            "it reaches the lists of the second window's tabs"
         );
         assert!(
             !ViewSettingsController::apply_natural_sort(&mut second, true),
-            "反映済みなら false"
+            "false if already reflected"
         );
     }
 
-    /// 自然順が変わっていない窓は、OK のたびに全件を並べ替え直さない（`applied_view` が旗から
-    /// 始まること。false 固定だと旗 on の窓が無駄に再ソートする）。
+    /// A window whose natural order has not changed does not re-sort all items on every OK (the
+    /// `applied_view` starts from the flag; if it were fixed at false, a window with the flag on
+    /// would re-sort needlessly).
     #[test]
     fn unchanged_natural_sort_does_not_resort_the_window() {
         use crate::application::name_sort::NaturalSortGuard;
@@ -1149,17 +1234,19 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c.starts_with("set_natural_sort")),
-            "変わっていないのに一覧へ反映している"
+            "it is reflected into the list even though nothing changed"
         );
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs[0].sort_generation, before,
-            "世代も進めない"
+            "the generation is not advanced either"
         );
     }
 
-    /// この窓が反映済みでも、旗は `want` へ立て直す（#2384）。旗は窓をまたいで共有されるので、
-    /// 別の窓が逆の値で処理した後にこの窓の OK が来ると、反映済みの値と旗が食い違っている。
-    /// 早期 return の後ろで立てると、旗が `!want` のまま残り、以後に作るモデルが旧モードになる。
+    /// Even if this window has already applied it, the flag is set again to `want` (#2384). The
+    /// flag is shared across windows, so if this window's OK arrives after another window handled
+    /// the opposite value, the applied value and the flag disagree. If it were set after the early
+    /// return, the flag would remain `!want`, and models created afterward would be in the old
+    /// mode.
     #[test]
     fn flags_follow_want_even_when_the_window_already_applied_it() {
         use crate::application::name_sort::{self, NaturalSortGuard};
@@ -1176,21 +1263,22 @@ mod tests {
         ));
         assert!(
             name_sort::natural_sort_enabled(),
-            "自然順の旗が want へ戻る"
+            "the natural-order flag returns to want"
         );
         assert!(!ViewSettingsController::apply_auto_fit_columns(
             &mut state, true
         ));
         assert!(
             item_list_view::auto_fit_columns_enabled(),
-            "オートフィットの旗が want へ戻る"
+            "the auto-fit flag returns to want"
         );
     }
 
-    // ─── 常時オートフィット（#1829） ───────────────────────────────────────
+    // ─── Always auto-fit (#1829) ───────────────────────────────────────────
 
-    /// 常時オートフィットが変わっていない窓は、OK のたびに全タブへ合わせ直しを撃たない
-    /// （`applied_view` が旗から始まること。false 固定だと旗 on の窓が毎回 `request_auto_fit` する）。
+    /// A window whose always-auto-fit has not changed does not fire a refit at all tabs on every
+    /// OK (the `applied_view` starts from the flag; if it were fixed at false, a window with the
+    /// flag on would call `request_auto_fit` every time).
     #[test]
     fn unchanged_auto_fit_does_not_refit_the_window() {
         use crate::presentation::itemviews::item_list_view::AutoFitGuard;
@@ -1212,14 +1300,15 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "request_auto_fit"),
-            "変わっていないのに合わせ直しを要求している"
+            "a refit is requested even though nothing changed"
         );
     }
 
-    /// on への切り替えが、**アクティブでないタブの一覧にも**届く。
+    /// The switch to on reaches **the lists of inactive tabs too**.
     ///
-    /// 一覧はタブごとに別のビューを持つ。アクティブタブだけ合わせ直すと、背面のタブは設定を
-    /// 入れたのに古い幅のまま残り、そのタブへ切り替えても（内容が変わらないので）合わない。
+    /// Each tab has its own view for its list. If only the active tab were refit, background tabs
+    /// would remain at the old widths even though the setting was turned on, and even switching to
+    /// such a tab would not fit them (because the contents do not change).
     #[test]
     fn turning_auto_fit_on_reaches_every_tab() {
         use crate::presentation::itemviews::item_list_view::AutoFitGuard;
@@ -1244,23 +1333,26 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "request_auto_fit"),
-            "背面のタブの一覧にも届く"
+            "it reaches the lists of background tabs too"
         );
         assert!(
             !ViewSettingsController::apply_auto_fit_columns(&mut state, true),
-            "同値なら何もせず false"
+            "false with no action for the same value"
         );
     }
 
-    /// off へ戻すと、**そのタブが今いるフォルダーの**保存済み列幅（#834）を引き直す。
+    /// Returning to off re-fetches the saved column widths (#834) **of the folder the tab is
+    /// currently in**.
     ///
-    /// on の間の幅は内容から決まっていて config には無い（`stage_pending_widths` が保存を
-    /// 止めている）ので、フラグを落とすだけでは「合わせた幅のまま固まり、次のナビゲーション
-    /// まで戻らない」——doc がわざわざ書いている失敗そのものになる。**引き直しのループを丸ごと
-    /// 消してもコンパイルは通る**ので、ここで押さえる。
+    /// The widths while on are determined from the contents and are not in the config
+    /// (`stage_pending_widths` stops saving them), so merely lowering the flag would leave them
+    /// "stuck at the fitted widths, not returning until the next navigation" — exactly the failure
+    /// the doc takes care to describe. **The code compiles even if the whole re-fetch loop is
+    /// deleted**, so it is pinned down here.
     ///
-    /// タブごとに現在のフォルダーが違うことも見る（背面タブへ他のフォルダーの幅を配ると、
-    /// 切り替えた瞬間に見覚えのない幅になる）。
+    /// It also checks that the current folder differs per tab (if the widths of another folder
+    /// were handed to a background tab, the widths would look unfamiliar at the moment of
+    /// switching to it).
     #[test]
     fn turning_auto_fit_off_restores_each_tab_saved_widths() {
         use crate::domain::config::ConfigStore;
@@ -1279,7 +1371,7 @@ mod tests {
         let hidden_calls = mock.calls.clone();
         state.ui.pane_manager.panes[0].tabs[hidden].list_view = Some(Box::new(mock));
 
-        // 背面タブのフォルダーにだけ幅を保存しておく。
+        // Save widths only for the background tab's folder.
         let store = Arc::new(RecordingConfigStore::new());
         let hidden_url = state.ui.pane_manager.panes[0].tabs[hidden]
             .navigator
@@ -1291,7 +1383,7 @@ mod tests {
                 hidden_url,
                 std::collections::BTreeMap::from([("name".to_string(), 321)]),
             );
-            store.save(&config).expect("保存できない");
+            store.save(&config).expect("cannot save");
         }
         state.services.config_repository = Some(store.clone());
 
@@ -1304,11 +1396,11 @@ mod tests {
             calls
                 .iter()
                 .any(|c| c.starts_with("apply_saved_column_widths") && c.contains("\"name\": 321")),
-            "off へ戻したのに、そのタブのフォルダーの保存幅が引き直されていない: {calls:?}"
+            "after returning to off, the saved widths of that tab's folder were not re-fetched: {calls:?}"
         );
     }
 
-    /// 列の自動非表示の切り替えが**アクティブでないタブの一覧にも**届く（#1422）。
+    /// The switch of automatic column hiding reaches **the lists of inactive tabs too** (#1422).
     #[test]
     fn applying_auto_hide_reaches_every_tab() {
         use crate::presentation::itemviews::item_list_view::AutoHideGuard;
@@ -1333,13 +1425,14 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "refresh_column_layout"),
-            "背面のタブの一覧にも届く"
+            "it reaches the lists of background tabs too"
         );
     }
 
-    /// 設定の変更は全窓へ配られ、窓ごとにここを通る（#798）。旗はプロセスに 1 つなので
-    /// **2 窓目は必ず「同値」で呼ばれる**——それでも一覧へは届く（#1422）。差分で早期 return
-    /// すると、最初に処理した窓しか列構成が切り替わらない。
+    /// A settings change is delivered to all windows and passes through here once per window
+    /// (#798). The flag is one per process, so **the second window is always called with "the same
+    /// value"** — and it still reaches the lists (#1422). Returning early on the difference would
+    /// switch the column layout of only the window processed first.
     #[test]
     fn applying_auto_hide_reaches_the_second_window_too() {
         use crate::presentation::itemviews::item_list_view::AutoHideGuard;
@@ -1356,11 +1449,11 @@ mod tests {
 
         assert!(
             ViewSettingsController::apply_auto_hide_columns(&mut first, false),
-            "1 窓目で旗が切り替わる"
+            "the flag switches in the first window"
         );
         assert!(
             !ViewSettingsController::apply_auto_hide_columns(&mut second, false),
-            "2 窓目では旗はもう同値"
+            "in the second window the flag already has the same value"
         );
         assert!(
             second_calls
@@ -1368,11 +1461,12 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "refresh_column_layout"),
-            "同値でも 2 窓目の一覧へ届く"
+            "it reaches the second window's lists even with the same value"
         );
     }
 
-    /// 常時オートフィット on も、1 窓目が旗を立て替えた後の 2 窓目のタブへ届く（#2384）。
+    /// Always-auto-fit on also reaches the tabs of the second window after the first window has
+    /// flipped the flag (#2384).
     #[test]
     fn turning_auto_fit_on_reaches_the_second_window_too() {
         use crate::presentation::itemviews::item_list_view::AutoFitGuard;
@@ -1399,11 +1493,12 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "request_auto_fit"),
-            "2 窓目のタブへ合わせ直しが届く"
+            "the refit reaches the second window's tabs"
         );
     }
 
-    /// off へ戻す側も 2 窓目で保存幅の引き直しが走る（#2384）。
+    /// On the side that returns to off, the re-fetch of saved widths also runs in the second
+    /// window (#2384).
     #[test]
     fn turning_auto_fit_off_reaches_the_second_window_too() {
         use crate::presentation::itemviews::item_list_view::AutoFitGuard;
@@ -1433,15 +1528,17 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c.starts_with("apply_saved_column_widths(")),
-            "2 窓目のタブへ保存幅の引き直しが届く"
+            "the re-fetch of saved widths reaches the second window's tabs"
         );
     }
 
-    /// 自然順の切り替えは各タブの `sort_generation` を進める。
+    /// The switch of natural order advances each tab's `sort_generation`.
     ///
-    /// 進行中の背景ソート（#540 経路B）は切替**前**のキーのスナップショットから order を
-    /// 算出している。世代を据え置くと、完了通知が世代一致と見なされて旧比較規則の order が
-    /// 新しいキーのモデルへ被さる（`handle_sort_done` の世代ガードが素通りする）。
+    /// A background sort in progress (#540 route B) computed its order from a snapshot of the
+    /// keys from **before** the switch. If the generation were left alone, the completion
+    /// notification would be regarded as generation-matched and the order from the old comparison
+    /// rule would be laid over the model with the new keys (the generation guard of
+    /// `handle_sort_done` would be passed through).
     #[test]
     fn apply_natural_sort_invalidates_in_flight_background_sorts() {
         use crate::application::job_manager::JobId;
@@ -1454,7 +1551,7 @@ mod tests {
         let hidden = state.ui.pane_manager.panes[0]
             .add_tab(VirtualPath::from_physical(PathBuf::from("C:\\other")));
 
-        // 背景ソートを投入した直後の状態を作る。
+        // Create the state right after a background sort was submitted.
         let job = JobId::from_raw(3);
         for tab in &mut state.ui.pane_manager.panes[0].tabs {
             tab.in_flight_sort = Some(job);
@@ -1470,23 +1567,24 @@ mod tests {
         for (i, tab) in state.ui.pane_manager.panes[0].tabs.iter().enumerate() {
             assert_ne!(
                 tab.sort_generation, before[i],
-                "tab {i} の世代が進んでいない（旧キーの order が被さる）"
+                "the generation of tab {i} did not advance (the order from the old keys would be laid over)"
             );
             assert_eq!(
                 tab.in_flight_sort,
                 Some(job),
-                "要求そのものは捨てない（世代不一致で同期に掛け直される）"
+                "the request itself is not dropped (it is reapplied synchronously on the generation mismatch)"
             );
         }
         let _ = hidden;
     }
 
-    /// メニューからアイコンサイズを選ぶと、**表示モードとサイズの両方**がそのフォルダーへ保存され、
-    /// ビューにも適用される（#883）。
+    /// Choosing an icon size from the menu saves **both the display mode and the size** to that
+    /// folder and also applies them to the view (#883).
     ///
-    /// サイズだけ保存して表示モードを保存し忘れると、詳細表示中に「大アイコン」を選んだフォルダーが
-    /// 次回は詳細表示のまま開き、選んだサイズだけが効かない状態になる。逆にビューへ適用しないと、
-    /// 保存はされるのに今見ている画面が変わらない。
+    /// If only the size were saved and the display mode forgotten, a folder where "Large Icons"
+    /// was chosen while showing details would open next time still in details, with only the
+    /// chosen size not taking effect. Conversely, if it were not applied to the view, it would be
+    /// saved but the screen being viewed now would not change.
     #[test]
     fn choosing_an_icon_size_applies_and_persists_both_the_mode_and_the_size() {
         use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
@@ -1504,7 +1602,7 @@ mod tests {
             IconSize::ExtraLarge
         ));
 
-        // ビュー側: 詳細からグリッドへ切り替わり、段が適用されている。
+        // View side: it switched from details to the grid, and the step is applied.
         let lv = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -1513,7 +1611,7 @@ mod tests {
         assert_eq!(lv.view_mode(), Some(ViewMode::Grid));
         assert_eq!(lv.icon_size(), Some(IconSize::ExtraLarge));
 
-        // config 側: 同じフォルダーのエントリに両方が載っている。
+        // Config side: both are in the entry for the same folder.
         let saved = {
             use crate::domain::config::ConfigStore;
             store.load()
@@ -1523,7 +1621,8 @@ mod tests {
             saved.resolved_icon_size(&url),
             Some("extra-large".to_string())
         );
-        // 保存値は再訪問時の解決経路（#478）でそのまま段へ戻る。
+        // The saved value returns as is to the step through the resolution route on revisit
+        // (#478).
         assert_eq!(
             saved
                 .resolved_icon_size(&url)
@@ -1533,10 +1632,12 @@ mod tests {
         );
     }
 
-    /// Ctrl+ホイール経路（ビュー側で適用済み）でも、メニュー経路と同じ保存が起きる（#883）。
+    /// The Ctrl+wheel route (already applied on the view side) performs the same save as the menu
+    /// route (#883).
     ///
-    /// 入口ごとに保存を書くと必ずどちらかが落ちるので、両経路が同じ `set_display_ladder` を通る
-    /// ことをここで固定する。`already_applied = true` なのでビューへは再適用しない。
+    /// If the save were written per entry point, one of them would surely be dropped, so this pins
+    /// down that both routes go through the same `set_display_ladder`. Because
+    /// `already_applied = true`, it is not reapplied to the view.
     #[test]
     fn the_wheel_path_persists_without_reapplying_to_the_view() {
         use crate::presentation::itemviews::item_list_view::{IconSize, ViewMode};
@@ -1563,7 +1664,8 @@ mod tests {
         };
         assert_eq!(saved.resolved_view_mode(&url), Some("grid".to_string()));
         assert_eq!(saved.resolved_icon_size(&url), Some("large".to_string()));
-        // ビューへは触れていない（ホイール経路ではビューが先に自分で適用済みのため）。
+        // The view has not been touched (on the wheel route the view has already applied it
+        // itself first).
         let lv = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -1572,14 +1674,16 @@ mod tests {
         assert_eq!(
             lv.icon_size(),
             Some(IconSize::Medium),
-            "already_applied のときビューへ再適用しないこと"
+            "it must not be reapplied to the view when already_applied"
         );
     }
 
-    /// メニューからグループ基準を選ぶと、ビューへ適用され、同じ値がフォルダーへ保存される（#880）。
+    /// Choosing a group-by role from the menu applies it to the view, and the same value is saved
+    /// to the folder (#880).
     ///
-    /// 保存だけしてビューへ適用しないと「次に開くまで効かない」、逆に適用だけして保存しないと
-    /// 「再訪問で戻る」。#883 と同じく、両方を 1 つの入口で通すことをここで固定する。
+    /// If it only saved without applying to the view, it would "not take effect until next open";
+    /// conversely, if it only applied without saving, it would "revert on revisit". As with #883,
+    /// this pins down that both go through one entry point.
     #[test]
     fn choosing_a_group_role_applies_and_persists_it() {
         use crate::application::item_model::SortRole;
@@ -1597,14 +1701,15 @@ mod tests {
         assert_eq!(
             ViewSettingsController::current_group_role(&state),
             Some(SortRole::Type),
-            "ビューへ適用されること（メニューのチェックはここを読む）"
+            "it is applied to the view (the menu's check reads from here)"
         );
         let saved = {
             use crate::domain::config::ConfigStore;
             store.load()
         };
         assert_eq!(saved.resolved_group_role(&url), Some("type".to_string()));
-        // 保存値は再訪問時の解決経路（#478）でそのまま基準へ戻る。
+        // The saved value returns as is to the role through the resolution route on revisit
+        // (#478).
         assert_eq!(
             saved
                 .resolved_group_role(&url)
@@ -1614,14 +1719,17 @@ mod tests {
         );
     }
 
-    /// グループ基準を変えたら `roles_updater` の可視集合も組み直される（#880）。
+    /// Changing the group-by role also rebuilds the visible set of `roles_updater` (#880).
     ///
-    /// `entry.items` の位置がそのまま可視 index として解決対象の選択に使われるため、ここを
-    /// 通さないと画面の行と Icon/Thumbnail/SyncStatus の解決対象がずれる。実装（`set_visible_items`）
-    /// と配線（`ViewSettingsController` から呼ぶこと）は別物なので、配線側をここで固定する。
+    /// The position in `entry.items` is used as is as the visible index for choosing the
+    /// resolution targets, so without going through here the screen rows and the resolution
+    /// targets of Icon/Thumbnail/SyncStatus drift apart. The implementation (`set_visible_items`)
+    /// and the wiring (being called from `ViewSettingsController`) are separate things, so the
+    /// wiring side is pinned down here.
     ///
-    /// 観測は「窓を遠くへ動かしてから基準を変えると、その窓の行へ投入される」で行う。再同期を
-    /// 落とすと `update_viewport` 自体が走らず、動かした先の行は未投入のままになる。
+    /// The observation is made as "move the window far away and then change the role, and the
+    /// rows of that window get submitted". If the resync is dropped, `update_viewport` itself does
+    /// not run, and the rows at the destination of the move stay unsubmitted.
     #[test]
     fn changing_the_group_role_resyncs_the_roles_updater_viewport() {
         use crate::application::item_model::SortRole;
@@ -1637,22 +1745,24 @@ mod tests {
         };
         assert!(
             !icon_role_submitted(&state, 50),
-            "初期の窓は先頭なので 50 行目へは投入されていない（前提）"
+            "the initial window is at the top, so row 50 has not been submitted (precondition)"
         );
 
-        // ビューの窓だけを遠くへ動かす（親へは通知しない＝再同期はまだ走っていない状態）。
+        // Move only the view's window far away (without notifying the parent, i.e. the state
+        // where the resync has not run yet).
         *viewport.lock().unwrap() = Some((50, 55));
 
         ViewSettingsController::set_group_role(&mut state, Some(SortRole::Type));
         assert!(
             icon_role_submitted(&state, 50),
-            "基準変更で可視集合を組み直し、現在の窓へ投入し直すこと"
+            "a role change rebuilds the visible set and resubmits for the current window"
         );
     }
 
-    /// 「グループ化しない」を選ぶと、ビューで解除され、**解除も保存される**（#880）。
+    /// Choosing "no grouping" clears it in the view, and **the clear is saved too** (#880).
     ///
-    /// グローバル既定でグループ化しているとき、解除でキーを消す実装だと再訪問で戻ってしまう。
+    /// When grouping is on in the global default, an implementation that clears by deleting the
+    /// key would revert on revisit.
     #[test]
     fn choosing_no_grouping_clears_the_view_and_persists_the_clear() {
         use crate::application::item_model::SortRole;
@@ -1677,12 +1787,13 @@ mod tests {
         assert_eq!(
             saved.resolved_group_role(&url),
             Some(GROUP_ROLE_NONE.to_string()),
-            "解除も明示的に保存する"
+            "the clear is saved explicitly too"
         );
     }
 
-    /// グリッドのアイコンサイズを選ぶと、サムネイル生成ゲートが立つ（#883 / #535）。
-    /// 詳細表示から入った場合にここを落とすと、セルは大きくなるのにサムネイルが永久に出ない。
+    /// Choosing a grid icon size raises the thumbnail-generation gate (#883 / #535). If this is
+    /// dropped when entering from the details display, the cells get bigger but thumbnails never
+    /// appear.
     #[test]
     fn choosing_an_icon_size_from_details_enables_the_thumbnail_gate() {
         use crate::presentation::itemviews::item_list_view::IconSize;
@@ -1692,32 +1803,34 @@ mod tests {
         seed(&mut state, 20, 5);
         assert!(
             !thumbnail_role_submitted(&state, 0),
-            "詳細表示ではサムネイルを投入しない"
+            "thumbnails are not submitted in the details display"
         );
         ViewSettingsController::set_icon_size(&mut state, IconSize::Large);
         assert!(
             thumbnail_role_submitted(&state, 0),
-            "グリッドへ切り替わったら可視行へサムネイルを投入すること"
+            "once switched to the grid, thumbnails are submitted for the visible rows"
         );
     }
 
-    /// 既定では「状態」列が無いので同期状態の解決は投入されない（#1105）。1 アイテムごとに
-    /// シェルのプロパティストアを開く列なので、既定で走らないことが要件そのもの。
+    /// By default there is no "Status" column, so the resolution of sync status is not submitted
+    /// (#1105). It is a column that opens the shell's property store for every item, so not
+    /// running by default is the requirement itself.
     #[test]
     fn sync_status_is_not_resolved_without_the_status_column() {
         let mut state = create_test_state();
         seed(&mut state, 20, 5);
         assert!(
             !sync_status_role_submitted(&state, 0),
-            "既定の可視カラムに「状態」列は無いので投入されない"
+            "the default visible columns have no \"Status\" column, so nothing is submitted"
         );
     }
 
-    /// 「作成日時」列（#1500）はヘッダーメニューから出し入れでき、可視集合がフォルダーへ
-    /// 保存されること。既定では出ないので、出し入れの両方向を測る。
+    /// The "Date Created" column (#1500) can be shown and hidden from the header menu, and the
+    /// visible set is saved to the folder. It does not appear by default, so both directions of
+    /// showing and hiding are measured.
     ///
-    /// 保存キーは `ColumnId::as_str()` の `"created"` で、これが変わると既存 config の列設定が
-    /// 読めなくなる——文字列そのものをここで固定する。
+    /// The save key is `"created"` from `ColumnId::as_str()`, and if it changes, the column
+    /// settings of existing configs can no longer be read — the string itself is pinned down here.
     #[test]
     fn toggling_the_created_column_applies_and_persists_it() {
         use crate::presentation::windows::window_state::pane_test_support::RecordingConfigStore;
@@ -1734,38 +1847,51 @@ mod tests {
                 .active_tab()
                 .list_view
                 .as_ref()
-                .expect("詳細ビュー")
+                .expect("details view")
                 .visible_columns()
         };
         assert!(
             !visible(&state).contains(&columns::CREATED),
-            "既定の可視カラムに「作成日時」列は無い（前提）"
+            "the default visible columns have no \"Date Created\" column (precondition)"
         );
 
         ViewSettingsController::toggle_column(&mut state, columns::CREATED);
-        assert!(visible(&state).contains(&columns::CREATED), "ビューへ適用");
+        assert!(
+            visible(&state).contains(&columns::CREATED),
+            "applied to the view"
+        );
         let saved = {
             use crate::domain::config::ConfigStore;
             store.load()
         };
         let cols = saved
             .resolved_visible_columns(&url)
-            .expect("列設定が保存されること");
-        assert!(cols.contains(&"created".to_string()), "保存値: {cols:?}");
+            .expect("the column settings are saved");
+        assert!(
+            cols.contains(&"created".to_string()),
+            "saved value: {cols:?}"
+        );
 
-        // もう一度押すと外れ、外した集合が保存される（「消したのに戻る」を防ぐ）。
+        // Pressing it again removes it, and the set without it is saved (preventing "removed but
+        // comes back").
         ViewSettingsController::toggle_column(&mut state, columns::CREATED);
         assert!(!visible(&state).contains(&columns::CREATED));
         let saved = {
             use crate::domain::config::ConfigStore;
             store.load()
         };
-        let cols = saved.resolved_visible_columns(&url).expect("列設定");
-        assert!(!cols.contains(&"created".to_string()), "保存値: {cols:?}");
+        let cols = saved
+            .resolved_visible_columns(&url)
+            .expect("column settings");
+        assert!(
+            !cols.contains(&"created".to_string()),
+            "saved value: {cols:?}"
+        );
     }
 
-    /// 「状態」列を足すと、その場で可視範囲へ同期状態の解決が投入される（#1105）。
-    /// 列トグルの直後に再投入しないと、次にフォルダーを開き直すまで値が埋まらない。
+    /// Adding the "Status" column immediately submits the resolution of sync status for the
+    /// visible range (#1105). Without resubmitting right after the column toggle, the values are
+    /// not filled in until the folder is reopened.
     #[test]
     fn toggling_the_status_column_on_submits_sync_status_for_visible_rows() {
         let mut state = create_test_state();
@@ -1773,11 +1899,12 @@ mod tests {
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
         assert!(
             sync_status_role_submitted(&state, 0),
-            "列を足した直後に可視行へ投入されること"
+            "submitted for the visible rows right after the column is added"
         );
     }
 
-    /// 「状態」列を外すと、以後新しく可視になる行へは投入されなくなる（#1105）。
+    /// Removing the "Status" column stops submissions for rows that become newly visible from then
+    /// on (#1105).
     #[test]
     fn toggling_the_status_column_off_stops_new_submissions() {
         let mut state = create_test_state();
@@ -1786,7 +1913,7 @@ mod tests {
         assert!(sync_status_role_submitted(&state, 0));
 
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
-        // 遠くへスクロールして「新しく可視になる行」を作る。
+        // Scroll far away to create "rows that become newly visible".
         if let Some(lv) = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -1797,11 +1924,12 @@ mod tests {
         RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
         assert!(
             !sync_status_role_submitted(&state, 50),
-            "列を外した後に可視化した行へは投入しない"
+            "rows made visible after the column was removed are not submitted"
         );
     }
 
-    /// グリッド表示には列が無いので同期状態の解決を止める。詳細へ戻せば再開する（#1105）。
+    /// The grid display has no columns, so the resolution of sync status is stopped. Returning to
+    /// details resumes it (#1105).
     #[test]
     fn grid_mode_suspends_sync_status_and_list_mode_resumes_it() {
         use crate::presentation::itemviews::item_list_view::ViewMode;
@@ -1809,7 +1937,7 @@ mod tests {
         seed(&mut state, 60, 5);
         ViewSettingsController::toggle_column(&mut state, columns::STATUS);
 
-        // 詳細 → グリッド。以後新しく可視になる行へは投入されない。
+        // Details -> grid. Rows that become newly visible from then on are not submitted.
         assert!(ViewSettingsController::toggle_content_view_mode(&mut state));
         if let Some(lv) = state.ui.pane_manager.panes[0]
             .active_tab()
@@ -1822,56 +1950,54 @@ mod tests {
         RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
         assert!(
             !sync_status_role_submitted(&state, 50),
-            "グリッドには列が無いので投入しない"
+            "the grid has no columns, so nothing is submitted"
         );
 
-        // グリッド → 詳細。可視集合の「状態」列は保たれているので再開する。
+        // Grid -> details. The "Status" column in the visible set is kept, so it resumes.
         assert!(!ViewSettingsController::toggle_content_view_mode(
             &mut state
         ));
         RolesController::update_roles_viewport_for_active_tab(&mut state, 0);
         assert!(
             sync_status_role_submitted(&state, 50),
-            "詳細へ戻すと可視集合の「状態」列に従って再開する"
+            "returning to details resumes it according to the \"Status\" column in the visible set"
         );
     }
 
     #[test]
     fn toggle_show_hidden_sets_transient_override_in_search() {
-        // #835 P2: 検索結果（search://）でのトグルは config へ永続化せず、タブへ URL キー付きの
-        // transient オーバーライドを載せる。直後の refresh で request_navigation がこれを使う。
+        // #835 P2: A toggle on search results (search://) is not persisted to the config, and a
+        // transient override keyed by URL is put on the tab. In the refresh right after,
+        // request_navigation uses it.
         let mut state = create_test_state();
         let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
-        assert!(
-            search.search_base().is_some(),
-            "search:// を構築できていること"
-        );
+        assert!(search.search_base().is_some(), "search:// was constructed");
         let url = search.to_canonical_url();
         let pane = &mut state.ui.pane_manager.panes[0];
         let idx = pane.add_tab(search);
         pane.set_active_tab_index(idx);
 
-        // 既定（config 未設定＝false）からトグル → override=(url, true) がセットされる。
+        // Toggle from the default (config unset = false) -> override=(url, true) is set.
         let next = ViewSettingsController::toggle_show_hidden(&mut state);
-        assert!(next, "false からの反転で true");
+        assert!(next, "inverting from false gives true");
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .show_hidden_override,
             Some((url, true)),
-            "検索結果のトグルは URL キー付き transient を載せる"
+            "a toggle on search results puts a URL-keyed transient override"
         );
     }
 
     #[test]
     fn toggle_global_hide_flips_the_session_flag_and_relists_every_pane() {
-        // #1457: セッション限りのフラグを反転し、全ペインを再列挙する。config には触らない
-        // （`config_repository` が `None` の state でも panic しない）。
+        // #1457: Inverts the session-only flag and re-lists all panes. It does not touch the
+        // config (it does not panic even for a state whose `config_repository` is `None`).
         let mut state = create_test_state();
         enable_role_resolve_jobs(&mut state);
         assert!(
             !state.ui.global_hide.is_suspended(),
-            "前提: 既定は一時解除していない"
+            "precondition: the default is not suspended"
         );
         let in_flight = |state: &WindowState| {
             state
@@ -1881,25 +2007,30 @@ mod tests {
                 .iter()
                 .all(|p| p.active_tab().in_flight_listing.is_some())
         };
-        assert!(!in_flight(&state), "前提: まだ列挙は投入されていない");
+        assert!(
+            !in_flight(&state),
+            "precondition: no listing has been submitted yet"
+        );
 
         let suspended =
             ViewSettingsController::toggle_global_hide(&mut state, HWND(std::ptr::null_mut()));
-        assert!(suspended, "false からの反転で true（解除中）");
+        assert!(suspended, "inverting from false gives true (suspended)");
         assert!(state.ui.global_hide.is_suspended());
-        // トグルの価値は「一覧が変わる」こと。フラグだけ見ていると再列挙のループを消しても緑のまま。
-        assert!(in_flight(&state), "全ペインへ再列挙が投入される");
+        // The value of the toggle is that "the list changes". Looking only at the flag would stay
+        // green even if the re-listing loop were deleted.
+        assert!(in_flight(&state), "a re-listing is submitted to all panes");
 
         let suspended =
             ViewSettingsController::toggle_global_hide(&mut state, HWND(std::ptr::null_mut()));
-        assert!(!suspended, "もう一度で false（元に戻る）");
+        assert!(!suspended, "once more gives false (back to the original)");
         assert!(!state.ui.global_hide.is_suspended());
     }
 
     #[test]
     fn current_show_hidden_uses_search_transient_override() {
-        // #1266: メニューのチェックはこの読み取りから来る。検索結果では URL 一致の transient
-        // オーバーライドが config 解決より優先される（トグル直後にチェックが付かない、を防ぐ）。
+        // #1266: The menu's check comes from this read. For search results, the transient
+        // override matching the URL takes precedence over the config resolution (preventing the
+        // check from failing to appear right after a toggle).
         let mut state = create_test_state();
         let search = VirtualPath::from_string("search://file:///C:/pics?q=report");
         let url = search.to_canonical_url();
@@ -1909,7 +2040,7 @@ mod tests {
 
         assert!(
             !ViewSettingsController::current_show_hidden(&state),
-            "override 未設定なら config 解決（既定 false）"
+            "with no override set, the config resolution applies (default false)"
         );
 
         state.ui.pane_manager.panes[0]
@@ -1917,52 +2048,58 @@ mod tests {
             .show_hidden_override = Some((url, true));
         assert!(
             ViewSettingsController::current_show_hidden(&state),
-            "URL 一致の override は config 解決より優先される"
+            "an override matching the URL takes precedence over the config resolution"
         );
 
-        // 別 URL の残骸は効かない（URL キーでの絞り込みが効いていること）。
+        // A leftover for a different URL has no effect (the narrowing by URL key works).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .show_hidden_override = Some(("search://other?q=x".to_string(), true));
         assert!(
             !ViewSettingsController::current_show_hidden(&state),
-            "URL が違う override は無視する"
+            "an override with a different URL is ignored"
         );
     }
 
     #[test]
     fn toggle_show_hidden_flips_current_show_hidden() {
-        // #1266: トグルの反転元とメニューのチェック表示が同じ読み取りを共有していること。
-        // ここがずれると「チェックが付いていないのに押しても付かない（既に true 扱い）」になる。
-        let mut state = create_test_state(); // アクティブは C:\（通常フォルダー）
+        // #1266: The source value that the toggle inverts and the menu's check mark share the same
+        // read. If this drifts, it becomes "pressing it does not check it even though it is
+        // unchecked (it is already treated as true)".
+        let mut state = create_test_state(); // The active one is C:\ (an ordinary folder)
         let before = ViewSettingsController::current_show_hidden(&state);
         let next = ViewSettingsController::toggle_show_hidden(&mut state);
-        assert_eq!(next, !before, "トグルの戻り値は現在値の反転");
+        assert_eq!(
+            next, !before,
+            "the return value of the toggle is the inversion of the current value"
+        );
     }
 
     #[test]
     fn toggle_show_hidden_clears_transient_override_on_normal_folder() {
-        // 通常フォルダーのトグルは config へ永続化し、過去の検索由来 transient をクリアする。
-        let mut state = create_test_state(); // アクティブは C:\（通常フォルダー）
+        // A toggle on an ordinary folder is persisted to the config, and clears a transient left
+        // over from an earlier search.
+        let mut state = create_test_state(); // The active one is C:\ (an ordinary folder)
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .show_hidden_override = Some(("search://stale?q=x".to_string(), true));
 
         let next = ViewSettingsController::toggle_show_hidden(&mut state);
-        assert!(next, "false からの反転で true");
+        assert!(next, "inverting from false gives true");
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .active_tab()
                 .show_hidden_override,
             None,
-            "通常フォルダーのトグルは transient をクリアする"
+            "a toggle on an ordinary folder clears the transient"
         );
     }
 
-    // ─── 既定へ戻す（#1492） ───────────────────────────────────────────────
+    // ─── Return to defaults (#1492) ────────────────────────────────────────
 
-    /// 「移動（再列挙）を始めたか」を**同期的に**見る。列挙ジョブの投入は非同期なので、
-    /// `try_recv` で「来ていない」を見ると単なる競争になる（#1690）。
+    /// Looks **synchronously** at "whether a navigation (re-listing) was started". Submitting the
+    /// listing job is asynchronous, so checking "has not arrived" with `try_recv` would be a mere
+    /// race (#1690).
     fn listing_in_flight(state: &WindowState) -> bool {
         state.ui.pane_manager.panes[0]
             .active_tab()
@@ -1970,7 +2107,7 @@ mod tests {
             .is_some()
     }
 
-    /// アクティブフォルダーへ 7 項目ぶんの個別設定を積んだ store を据える。
+    /// Sets up a store with per-folder settings for all 7 items stacked on the active folder.
     fn store_with_full_entry(
         state: &mut WindowState,
     ) -> std::sync::Arc<
@@ -1995,7 +2132,8 @@ mod tests {
                         visible_columns: Some(vec!["name".to_string(), "size".to_string()]),
                         column_widths: Some(BTreeMap::from([("name".to_string(), 480)])),
                         sort_then: None,
-                        // 番兵（「グループ化しない」の明示保存）。キーを残す実装では既定へ戻らない。
+                        // Sentinel (the explicit save of "no grouping"). An implementation that
+                        // keeps the key does not return to the default.
                         group_role: Some(GROUP_ROLE_NONE.to_string()),
                     },
                 ),
@@ -2018,11 +2156,12 @@ mod tests {
         store
     }
 
-    /// 既定へ戻すと、そのフォルダーのエントリだけが消えて**再列挙が始まる**（#1492）。
+    /// Returning to defaults removes only that folder's entry and **starts a re-listing**
+    /// (#1492).
     ///
-    /// 再列挙が肝である。隠しファイル表示は項目集合そのものを変えるので、ビューへ値を書き戻す
-    /// 形では戻らない。ここで「保存が消えたこと」だけを見ると、画面が古い設定のまま残る実装が
-    /// 素通りする。
+    /// The re-listing is the crux. The hidden-file display changes the item set itself, so it does
+    /// not return by writing values back to the view. If only "the save was removed" were checked
+    /// here, an implementation that leaves the screen with the old settings would slip through.
     #[test]
     fn resetting_a_folder_drops_its_entry_and_re_enumerates() {
         use crate::domain::config::ConfigStore;
@@ -2039,35 +2178,41 @@ mod tests {
         assert_eq!(
             saved.folder_view(&url),
             None,
-            "このフォルダーのエントリは消える"
+            "this folder's entry is removed"
         );
-        // 番兵で潰していたグループ化がグローバル既定へ戻る（キーを残す実装なら "none" のまま）。
+        // The grouping that the sentinel had suppressed returns to the global default (an
+        // implementation that keeps the key would stay at "none").
         assert_eq!(
             saved.resolved_group_role(&url),
             Some("type".to_string()),
-            "消した後はグローバル既定へ落ちる"
+            "after removal it falls to the global default"
         );
         assert_eq!(
             saved.resolved_view_mode("C:\\other"),
             Some("grid".to_string()),
-            "他のフォルダーの個別設定は巻き込まない"
+            "other folders' per-folder settings are not caught up"
         );
         assert!(
             saved.view_defaults.is_some(),
-            "グローバル既定も巻き込まない"
+            "the global default is not caught up either"
         );
 
-        assert!(listing_in_flight(&state), "再列挙が始まるべき");
+        assert!(listing_in_flight(&state), "a re-listing should start");
         let path = requested
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("現在フォルダーの列挙要求が投入されるべき");
-        assert_eq!(path.to_canonical_url(), url, "再列挙するのは現在フォルダー");
+            .expect("a listing request for the current folder should be submitted");
+        assert_eq!(
+            path.to_canonical_url(),
+            url,
+            "the folder re-listed is the current folder"
+        );
     }
 
-    /// 個別設定が無いフォルダーでは、保存も再列挙もしない（#1492）。
+    /// For a folder with no per-folder settings, neither saving nor re-listing happens (#1492).
     ///
-    /// 「戻すものが無い」を再列挙で誤魔化すと、押すたびに列挙 I/O が走る。返り値だけ偽にして
-    /// 処理は続ける実装をここで止める。
+    /// If "there is nothing to reset" were papered over with a re-listing, listing I/O would run
+    /// on every press. This stops an implementation that makes only the return value false and
+    /// continues the processing.
     #[test]
     fn resetting_a_folder_without_saved_settings_does_nothing() {
         use crate::domain::config::{AppConfig, ConfigStore, ViewProperties};
@@ -2094,18 +2239,19 @@ mod tests {
 
         assert!(!ViewSettingsController::reset_folder_view(&mut state));
 
-        assert!(!listing_in_flight(&state), "再列挙は始めない");
+        assert!(!listing_in_flight(&state), "no re-listing is started");
         assert_eq!(
             store.load().resolved_view_mode("C:\\other"),
             Some("grid".to_string()),
-            "他のフォルダーのエントリは残る"
+            "other folders' entries remain"
         );
     }
 
-    /// 保存に失敗したら、成功したことにせず再列挙もしない（#1492）。
+    /// If saving fails, it is not treated as a success and no re-listing happens (#1492).
     ///
-    /// エントリが消えていないのに再列挙すると、同じ設定が読み直されて画面は変わらない。
-    /// 「戻したのに戻らない」を黙って作らないよう、ここで打ち切る。
+    /// Re-listing although the entry has not been removed would re-read the same settings and the
+    /// screen would not change. It is cut off here so as not to silently create "reset but did
+    /// not return".
     #[test]
     fn a_failed_save_does_not_re_enumerate() {
         use crate::domain::config::{AppConfig, ConfigStore, ViewProperties};
@@ -2140,19 +2286,20 @@ mod tests {
         assert!(!ViewSettingsController::reset_folder_view(&mut state));
         assert!(
             !listing_in_flight(&state),
-            "保存できていないなら再列挙しない"
+            "no re-listing if it could not be saved"
         );
     }
 
-    /// リセット後の再列挙が **partial 無しで完了しても**、表示モード・アイコンサイズ・可視列が
-    /// 既定へ戻る（PR#1815 レビュー P2）。
+    /// Even if the re-listing after a reset **completes without any partial**, the display mode,
+    /// icon size and visible columns return to the defaults (PR#1815 review P2).
     ///
-    /// ストリーミングの初回バッチ（`handle_list_dir_partial`）は任意の最適化で、`push_batch` を
-    /// 1 度も呼ばない FS がありうる。ここは完了経路（`apply_items_to_pane`）だけを通し、その
-    /// 末尾の `seed_roles_updater_for_pane` が保存値を解決し直してビューへ当てることを固定する。
-    /// この不変条件は #535/#836/#883 のものだが、**どのテストも押さえていなかった**——リセットは
-    /// 再列挙 1 経路に全部を委ねるので、ここが外れると「エントリは消えて成功トーストも出るのに
-    /// 画面は旧設定のまま」になる。
+    /// The first streaming batch (`handle_list_dir_partial`) is an optional optimization, and
+    /// there can be a FS that never calls `push_batch`. This goes through only the completion
+    /// route (`apply_items_to_pane`) and pins down that `seed_roles_updater_for_pane` at its end
+    /// re-resolves the saved values and applies them to the view. This invariant belongs to
+    /// #535/#836/#883, but **no test covered it** — the reset entrusts everything to the single
+    /// route of re-listing, so if this breaks, it becomes "the entry is removed and the success
+    /// toast appears, yet the screen stays with the old settings".
     #[test]
     fn the_completion_after_a_reset_restores_defaults_without_any_partial_batch() {
         use crate::presentation::itemviews::columns;
@@ -2164,7 +2311,8 @@ mod tests {
         let _store = store_with_full_entry(&mut state);
         let _requested = attach_listing_job_manager(&mut state);
 
-        // 利用者が見ている状態＝保存値どおりのグリッド・特大・名前とサイズだけ。
+        // The state the user is looking at = grid, extra large, and only name and size, as in the
+        // saved values.
         {
             let lv = state.ui.pane_manager.panes[0]
                 .active_tab()
@@ -2178,11 +2326,12 @@ mod tests {
 
         assert!(ViewSettingsController::reset_folder_view(&mut state));
 
-        // partial を 1 度も通さず完了だけを流す（`handle_list_dir_complete` の合流点）。
+        // Feed only the completion without ever passing a partial (the merge point of
+        // `handle_list_dir_complete`).
         let items: Vec<crate::domain::FileItem> =
             (0..5).map(|i| mk_item(&format!("f{i}.txt"))).collect();
         DirectoryListingController::apply_items_to_pane(&mut state, 0, items, None, true)
-            .expect("完了経路が通ること");
+            .expect("the completion route goes through");
 
         let lv = state.ui.pane_manager.panes[0]
             .active_tab()
@@ -2192,23 +2341,24 @@ mod tests {
         assert_eq!(
             lv.view_mode(),
             Some(ViewMode::List),
-            "表示モードが既定へ戻る"
+            "the display mode returns to the default"
         );
         assert_eq!(
             lv.icon_size(),
             Some(IconSize::default()),
-            "アイコンサイズが既定へ戻る"
+            "the icon size returns to the default"
         );
         assert_eq!(
             lv.visible_columns(),
             columns::default_columns().collect::<Vec<_>>(),
-            "可視列が既定へ戻る"
+            "the visible columns return to the default"
         );
     }
 
-    /// 検索結果（`search://`）で戻せるのは、その検索結果に対して一時的にトグルした隠しファイル
-    /// 表示だけ（#1492）。フォルダー単位の保存を持たない（`persist_*` が早期 return する）ので、
-    /// 消す対象はタブの transient オーバーライド（#835 P2）に限られる。
+    /// For search results (`search://`), all that can be reset is the hidden-file display that was
+    /// temporarily toggled for that search result (#1492). They have no per-folder save
+    /// (`persist_*` returns early), so what can be cleared is limited to the tab's transient
+    /// override (#835 P2).
     #[test]
     fn resetting_a_search_view_clears_the_transient_override() {
         use crate::presentation::windows::window_state::pane_test_support::attach_listing_job_manager;
@@ -2221,17 +2371,24 @@ mod tests {
         pane.set_active_tab_index(idx);
         let requested = attach_listing_job_manager(&mut state);
 
-        // オーバーライドが無ければ戻すものが無い（黙って再列挙しない）。
+        // With no override there is nothing to reset (no silent re-listing).
         assert!(!ViewSettingsController::reset_folder_view(&mut state));
-        assert!(!listing_in_flight(&state), "戻すものが無ければ再列挙しない");
+        assert!(
+            !listing_in_flight(&state),
+            "no re-listing if there is nothing to reset"
+        );
 
-        // 別の検索結果由来の残骸も「戻すもの」ではない。読む側は URL 一致時しか使わないので、
-        // 落としても表示は変わらない——戻したことにすると嘘の成功になる。
+        // A leftover from a different search result is not "something to reset" either. The
+        // readers use it only when the URL matches, so dropping it does not change the display —
+        // calling it reset would be a false success.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .show_hidden_override = Some(("search://file:///C:/other?q=x".to_string(), true));
         assert!(!ViewSettingsController::reset_folder_view(&mut state));
-        assert!(!listing_in_flight(&state), "URL の違う残骸では再列挙しない");
+        assert!(
+            !listing_in_flight(&state),
+            "no re-listing for a leftover with a different URL"
+        );
 
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -2243,9 +2400,9 @@ mod tests {
                 .active_tab()
                 .show_hidden_override,
             None,
-            "一時的なトグルは落ちる"
+            "the temporary toggle is dropped"
         );
-        assert!(listing_in_flight(&state), "落とした値で再列挙する");
+        assert!(listing_in_flight(&state), "re-list with the dropped value");
         let _ = requested.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
     }
 }
