@@ -3,215 +3,266 @@ use crate::application::preview::{PreviewTarget, TextEncoding};
 use crate::presentation::windows::window_state::FocusedPane;
 
 pub struct LayoutState {
-    /// 2 ペインの分割比（コンテンツ幅に対する比率）。`window.splitter_pos` へ永続化する。
+    /// The split ratio of the 2 panes (a ratio to the content width). Persisted to
+    /// `window.splitter_pos`.
     pub pane_splitter_pos: f32,
     pub is_dragging_pane_splitter: bool,
-    /// ツリービューの幅（作業幅に対する比率）。`window.tree_splitter_pos` へ永続化する（#1420）。
+    /// The width of the tree view (a ratio to the working width). Persisted to
+    /// `window.tree_splitter_pos` (#1420).
     pub tree_splitter_pos: f32,
     pub is_dragging_tree_splitter: bool,
     pub show_tree_view: bool,
-    /// ツールバー（コマンドバー #677）の表示状態（#1505）。既定 ON。`IDM_VIEW_TOOLBAR` で
-    /// トグルし、`window.show_toolbar` へ永続化する。
+    /// The visibility of the toolbar (command bar #677) (#1505). On by default. Toggled by
+    /// `IDM_VIEW_TOOLBAR` and persisted to `window.show_toolbar`.
     ///
-    /// **アドレスバー行は畳まない。** 隠すのはヘッダー帯の下段（コマンドバー行）だけで、
-    /// 帯の高さは `layout::header_band_height(dpi, show_toolbar, show_folder_bar)` が一手に決める。
+    /// **The address bar row is not folded.** Only the lower tier of the header band (the command
+    /// bar row) is hidden, and the band height is decided in one stroke by
+    /// `layout::header_band_height(dpi, show_toolbar, show_folder_bar)`.
     pub show_toolbar: bool,
-    /// フォルダーバー（登録フォルダー常設バー #1431）の表示状態。既定 OFF。`IDM_VIEW_FOLDER_BAR`
-    /// でトグルし、`window.show_folder_bar` へ永続化する。帯の高さは
-    /// `layout::header_band_height(dpi, show_toolbar, show_folder_bar)` が決める。
+    /// The visibility of the folder bar (the permanent registered-folder bar #1431). Off by
+    /// default. Toggled by `IDM_VIEW_FOLDER_BAR` and persisted to `window.show_folder_bar`. The
+    /// band height is decided by `layout::header_band_height(dpi, show_toolbar, show_folder_bar)`.
     pub show_folder_bar: bool,
-    /// ステータスバーの表示状態（#1505）。既定 ON。`IDM_VIEW_STATUS_BAR` でトグルし、
-    /// `window.show_status_bar` へ永続化する。
+    /// The visibility of the status bar (#1505). On by default. Toggled by
+    /// `IDM_VIEW_STATUS_BAR` and persisted to `window.show_status_bar`.
     ///
-    /// クラウド接続アイコン（#680）はステータスバーのオーナードローパートなので一緒に隠れる。
-    /// インクリメンタルサーチの打鍵中クエリ（`status-search`）もここにしか出ないため、
-    /// 隠すあいだは見えない（仕様。`docs/dev/specs/ui/status_bar.md`）。
+    /// The cloud connection icon (#680) is an owner-draw part of the status bar, so it is hidden
+    /// together. The query being typed in incremental search (`status-search`) also appears only
+    /// here, so it is not visible while hidden (by specification;
+    /// `docs/dev/specs/ui/status_bar.md`).
     pub show_status_bar: bool,
     pub last_focused_pane: FocusedPane,
-    /// ヘッダー帯へ Mica を延長できているか（#822）。`apply_window_frame_attributes` が
-    /// システムバックドロップの受理可否から決め、親 WM_PAINT の帯クリアと子 renderer の
-    /// グラス描画切替に使う。非対応 OS では false のまま＝従来の不透明帯。
+    /// Whether Mica could be extended to the header band (#822). `apply_window_frame_attributes`
+    /// decides it from whether the system backdrop was accepted, and it is used for the band
+    /// clearing of the parent WM_PAINT and the switching of the glass drawing of the child
+    /// renderer. On an unsupported OS it stays false = the conventional opaque band.
     pub header_mica_active: bool,
-    /// ペインの一覧面（タブ帯の下、ツリー・プレビューを除く）全体の矩形。メインウィンドウの
-    /// クライアント座標で、`MainWindowLayout::layout` が配置のたびに書く。
+    /// The rectangle of the whole list surface of the panes (below the tab band, excluding the
+    /// tree and the preview). In client coordinates of the main window, and
+    /// `MainWindowLayout::layout` writes it on every placement.
     ///
-    /// タブを一覧の右端へ運んで 2 ペイン化する（#1497）ときの落とし先の判定と目印の範囲に使う。
-    /// 配置と同じ数から引かないと、目印と実際に現れるペインの一覧がずれる。
+    /// Used for the drop-target decision and the range of the indicator when a tab is carried to
+    /// the right edge of the list to make two panes (#1497). If it is not derived from the same
+    /// numbers as the placement, the indicator and the pane list that actually appears drift
+    /// apart.
     pub pane_content_rect: windows::Win32::Foundation::RECT,
-    /// プレビューペイン（#795）の表示状態。既定 OFF。`IDM_VIEW_PREVIEW` でトグルする。
-    /// 非永続（#796 で幅/ON-OFF を WindowConfig へ永続化する器へ移す）。
+    /// The visibility of the preview pane (#795). Off by default. Toggled by `IDM_VIEW_PREVIEW`.
+    /// Not persisted (#796 moves it to a container that persists the width / ON-OFF to
+    /// WindowConfig).
     pub preview_visible: bool,
-    /// プレビューペインの幅（96 DPI 論理ピクセル）。レイアウト時に DPI スケールして使う。
+    /// The width of the preview pane (96 DPI logical pixels). Used after DPI scaling at layout
+    /// time.
     pub preview_width_px: i32,
-    /// サイドペインが映しているタブ（#1507）。表示/非表示（`preview_visible`）とは独立で、
-    /// 閉じても保つ。永続化は `WindowConfig::side_pane_tab`。
+    /// The tab the side pane is showing (#1507). Independent of show/hide (`preview_visible`), and
+    /// kept even when closed. Persisted as `WindowConfig::side_pane_tab`.
     pub side_pane_tab: crate::domain::config::SidePaneTab,
-    /// サイドペインを主窓から切り離したフローティングの別窓で出すか（#1443）。表示/非表示
-    /// （`preview_visible`）とは独立で、閉じても保つ——次に `F3` で開くと同じ器で開く。
-    /// 別窓は `ui_components.preview_window`、出ているのは `preview_visible` かつこれが真のとき。
+    /// Whether to show the side pane in a floating separate window detached from the main window
+    /// (#1443). Independent of show/hide (`preview_visible`), and kept even when closed — the next
+    /// time it is opened with `F3`, it opens in the same container. The separate window is
+    /// `ui_components.preview_window`, and it is shown when `preview_visible` and this are both
+    /// true.
     pub preview_floating: bool,
-    /// 別窓を常に最前面（`WS_EX_TOPMOST`）にするか（#1443）。既定 ON。
+    /// Whether to keep the separate window always on top (`WS_EX_TOPMOST`) (#1443). On by default.
     pub preview_window_topmost: bool,
-    /// 別窓の最後の位置（スクリーン座標・物理ピクセルの窓矩形, #1443）。閉じるたびに控え、
-    /// 次に開くとき・config へ保存するときに使う。`None` は主窓の中央へ既定の大きさで開く。
+    /// The last position of the separate window (the window rectangle in screen coordinates and
+    /// physical pixels, #1443). Noted every time it closes, and used the next time it opens and
+    /// when saving to the config. `None` opens it at the center of the main window at the default
+    /// size.
     pub preview_window_bounds: Option<windows::Win32::Foundation::RECT>,
-    /// 別窓のキャプションに出す対象名（#1443）。右ドックの間も更新し続け、別窓を開いた
-    /// ときにそのまま載せる（器を替えても内容は作り直さないので、ここで覚えておかないと
-    /// 次に選択が動くまでキャプションが空になる）。
+    /// The target name shown in the caption of the separate window (#1443). It keeps being updated
+    /// while docked on the right, and is put as it is when the separate window is opened (changing
+    /// the container does not rebuild the content, so unless it is remembered here, the caption
+    /// would be empty until the selection moves next).
     pub preview_window_title: String,
-    /// プレビューペイン左端 splitter をドラッグ中か（#796）。ツリー/ペイン splitter と同型。
+    /// Whether the left-edge splitter of the preview pane is being dragged (#796). The same type
+    /// as the tree/pane splitters.
     pub is_dragging_preview_splitter: bool,
-    /// プレビュー要求の世代（#795）。選択変更のたびに増やし、遅延到着した結果を破棄する。
+    /// The generation of preview requests (#795). Incremented on every selection change, and a
+    /// result that arrives late is discarded.
     pub preview_generation: PreviewTarget,
-    /// 現在投入中のプレビュー生成ジョブ（#795）。選択変更時に `request_cancel` するために保持する。
+    /// The preview generation job currently submitted (#795). Held so that it can be
+    /// `request_cancel`ed on a selection change.
     pub preview_in_flight: Option<JobId>,
-    /// いま表示しているテキストプレビューの生バイト列と切り詰めフラグ（#1361）。
+    /// The raw bytes of the text preview being displayed now and the truncation flag (#1361).
     ///
-    /// 文字コードを指定し直したときに**ファイルを読み直さずに**復号し直すために持つ。
-    /// テキスト以外を表示している / 何も表示していないあいだは `None` で、これが
-    /// 「文字コードを指定できる状態か」の判定そのものになる。
+    /// Held so that, when the character encoding is specified again, it can be decoded again
+    /// **without re-reading the file**. It is `None` while something other than text is displayed
+    /// / nothing is displayed, and this is itself the decision of "whether the character encoding
+    /// can be specified".
     pub preview_text_source: Option<PreviewTextSource>,
-    /// 利用者が手で指定した文字コード（#1361）。`None` は自動判別。
+    /// The character encoding the user specified by hand (#1361). `None` is auto-detection.
     ///
-    /// **表示対象が変わるたびに解除する**（`PreviewController::show_file`）。指定は
-    /// 「いま化けているこのファイルを読み直す」ための救済であって、以後のすべてのファイルへ
-    /// 効かせる設定ではない（Issue #1361 の「表示中のみ有効・永続化しない」）。
+    /// **It is released every time the display target changes** (`PreviewController::show_file`).
+    /// The specification is a rescue for "re-reading this file that is garbled right now", not a
+    /// setting to apply to all files afterwards (Issue #1361's "valid only while displayed, not
+    /// persisted").
     pub preview_encoding_override: Option<TextEncoding>,
-    /// 直前にプレビューへ出した対象（#1569）。`PreviewController::update_for_selection` が
-    /// 「同じものを出し直さない」判定に使う。
+    /// The target most recently shown in the preview (#1569).
+    /// `PreviewController::update_for_selection` uses it for the decision "do not show the same
+    /// thing again".
     pub preview_shown: Option<PreviewShown>,
-    /// 詳細タブ（#1507）のメタデータ読み取りの世代。投入・取り消しのたびに進め、遅延到着した結果を
-    /// 破棄する。プレビューの世代（`preview_generation`）とは独立（詳細タブはプレビューを作らない）。
+    /// The generation of the metadata reading of the Details tab (#1507). Advanced on every
+    /// submission and cancellation, and a result that arrives late is discarded. Independent of the
+    /// preview generation (`preview_generation`) (the Details tab does not create a preview).
     pub info_generation: PreviewTarget,
-    /// 現在投入中のメタデータ読み取りジョブ（#1507）。取り消すために保持する。
+    /// The metadata reading job currently submitted (#1507). Held in order to cancel it.
     pub info_in_flight: Option<JobId>,
-    /// 投入済み（結果待ち）の対象。完了結果にキーを結び付けるのと、同じ対象を再投入しないために使う。
+    /// The target that has been submitted (waiting for the result). Used to tie a key to the
+    /// completed result and so as not to resubmit the same target.
     pub info_pending: Option<InfoKey>,
-    /// 読み取り済みのメタデータ。`ItemMetadata` が空でも「読み終えた」を表す（空を持たないと
-    /// 値の無い項目は描き直しのたびに再投入される）。
+    /// The metadata that has been read. Even when `ItemMetadata` is empty it means "finished
+    /// reading" (without holding the empty value, an item with no values would be resubmitted on
+    /// every redraw).
     pub info_metadata: Option<(InfoKey, crate::domain::item_metadata::ItemMetadata)>,
-    /// 詳細タブとして直近にホストへ渡した内容（#1507）。ホストの窓は描画の外から読めないので、
-    /// 「何を渡したか」の観測点を兼ねる（タグの付け外しが詳細へ届いたかをテストで読む）。
-    /// 詳細タブを離れたら `None`。
+    /// What was most recently handed to the host as the Details tab (#1507). The host's window
+    /// cannot be read from outside drawing, so this doubles as an observation point of "what was
+    /// handed over" (tests read whether a tag attach/detach reached the details). `None` once the
+    /// Details tab is left.
     pub info_view: Option<crate::presentation::components::preview_host::InfoView>,
-    /// 詳細タブが直近に組んだものの同一性（#1507）。`show_info` は同じ同一性なら何もしない——
-    /// 2 件以上マーク中にカーソルを動かすたびに、全マーク行の走査とタグ照合を回さないため。
-    /// 組み直したい経路（タグの付け外し・メタデータの到着・ロケールとテーマの変更・タブの切替・
-    /// ペインを閉じる）は `None` に落としてから呼ぶ。
+    /// The identity of what the Details tab most recently built (#1507). `show_info` does nothing
+    /// for the same identity — so that a scan of all marked rows and tag matching are not run
+    /// every time the cursor moves while 2 or more are marked. The routes that want to rebuild
+    /// (tag attach/detach, arrival of metadata, change of locale and theme, tab switch, closing
+    /// the pane) drop it to `None` before calling.
     pub info_shown: Option<InfoShown>,
-    /// プレビュー送り（#1408）・スライドショー（#2015）が着地した行の実体パス（#2430）。
+    /// The real-entity path of the row where the preview advance (#1408) / slideshow (#2015)
+    /// landed (#2430).
     ///
-    /// 2 件以上マークしているとプレビューはダイジェストを出すが、送りはマークを残したまま
-    /// カーソルだけを動かすので、そのままでは「送ったのに変わらない」。カーソルがこの行に
-    /// 居るあいだはダイジェストより送り先を優先する。送りの後に遅れて届く
-    /// `ILVN_COMMAND_TARGET_CHANGED`（次の `WM_PAINT` の出口で飛ぶ）でも消えないよう、
-    /// 1 回限りの引数ではなく状態として持つ。カーソルが別の行へ動いたら
-    /// `PreviewController::update_for_selection` が落とす。
+    /// When 2 or more are marked, the preview shows a digest, but the advance moves only the
+    /// cursor while leaving the marks, so as it is, "it advanced but nothing changes". While the
+    /// cursor is on this row, the advance target takes priority over the digest. So that it is not
+    /// cleared by the `ILVN_COMMAND_TARGET_CHANGED` that arrives late after the advance (it fires
+    /// at the exit of the next `WM_PAINT`), it is held as state rather than as a one-shot
+    /// argument. When the cursor moves to another row, `PreviewController::update_for_selection`
+    /// drops it.
     ///
-    /// **送り元のビュー（タブの `view_id`）も一緒に持つ。** 印はウィンドウ共通なので、パスだけだと
-    /// 同じフォルダーを開いた逆ペイン・別タブへフォーカスを移したとき、送っていない側の
-    /// ダイジェストまで消える。
+    /// **It also holds the view of the advance source (the tab's `view_id`).** The mark is
+    /// window-wide, so with the path alone, when focus moves to the opposite pane or another tab
+    /// that opened the same folder, even the digest of the side that did not advance disappears.
     pub preview_advanced_to: Option<(
         crate::application::roles_updater::ViewId,
         std::path::PathBuf,
     )>,
-    /// いま映しているファイルの生成要求（#2002）。「本文をすべて読み込む」で**同じ要求を
-    /// 全文の上限で投げ直す**ために持つ。
+    /// The generation request of the file being shown now (#2002). Held so that "Load the Whole
+    /// Text" can **resubmit the same request with the whole-text limit**.
     ///
-    /// 選択から組み直さないのは、全文を読み込むまでの間に一覧の選択が動いていても
-    /// 「いま映しているファイル」を読むためである（プレビューは選択と非同期に更新される）。
-    /// テキスト以外を映しているあいだも持つ（種別で分けても使い道が無く、判定が 1 つ増える）。
+    /// It is not rebuilt from the selection so that "the file being shown now" is read even if the
+    /// list selection has moved before the whole text is loaded (the preview is updated
+    /// asynchronously with the selection). It is held also while something other than text is
+    /// shown (splitting by kind has no use, and adds one more decision).
     pub preview_request: Option<crate::application::preview::PreviewRequest>,
-    /// 除外パターン（#1471）に当たって**投げずに預けた**生成要求。
+    /// A generation request that hit an exclusion pattern (#1471) and was **deposited without
+    /// being thrown**.
     ///
-    /// 「読み込む」（`IDM_PREVIEW_LOAD_EXCLUDED`）が同じ要求をそのまま投げるために持つ。
-    /// 選択から組み直さない理由は [`preview_request`](Self::preview_request) と同じ。
-    /// 表示対象が変われば `forget_text_source` が一緒に捨てる。
+    /// Held so that "Load" (`IDM_PREVIEW_LOAD_EXCLUDED`) can throw the same request as it is. The
+    /// reason it is not rebuilt from the selection is the same as
+    /// [`preview_request`](Self::preview_request). When the display target changes,
+    /// `forget_text_source` discards it together.
     pub preview_deferred: Option<crate::application::preview::PreviewRequest>,
-    /// プレビューの自動読み込みの除外（#1471）。起動時と設定変更時に組み直す。
+    /// The exclusion of automatic preview loading (#1471). Rebuilt at startup and when the
+    /// settings change.
     pub preview_exclusion: crate::application::preview_exclusion::PreviewExclusion,
-    /// 「隣のフォルダーへ続ける」（#1408）で親フォルダーを列挙している最中の控え。
+    /// A note held while the parent folder is being listed for "continue into the adjacent
+    /// folder" (#1408).
     ///
-    /// 越境は 2 段の非同期になる: 親を列挙する（ここで待つ）→ 隣のフォルダーを選んでナビゲート
-    /// する（着地は [`crate::presentation::windows::window_state::AdvanceLanding`] がタブ側で
-    /// 持つ）。待っている間にタブやペインを切り替えられるので、`job_id` だけでなく**どのタブの
-    /// 送りだったか**（`view_id`）も控えて、届いた結果を受理してよいか決める（#825 の
-    /// `BreadcrumbFlyoutPending` と同じ理由）。
+    /// The boundary crossing becomes a two-step asynchronous process: list the parent (wait here)
+    /// → pick the adjacent folder and navigate there (the landing is held on the tab side by
+    /// [`crate::presentation::windows::window_state::AdvanceLanding`]). The tab or pane can be
+    /// switched while waiting, so not only the `job_id` but also **which tab the advance was
+    /// for** (`view_id`) is noted, to decide whether the result that arrived may be accepted (the
+    /// same reason as `BreadcrumbFlyoutPending` of #825).
     pub preview_advance: Option<PendingAdvance>,
-    /// 走行中のスライドショー（#2015）。`None` が停止。
+    /// The slideshow running (#2015). `None` is stopped.
     pub slideshow: Option<super::SlideshowRun>,
-    /// これまでに始めたスライドショーの数。次の走行の識別子（`SlideshowRunId`）の元。
+    /// The number of slideshows started so far. The source of the identifier of the next run
+    /// (`SlideshowRunId`).
     pub slideshow_runs: u64,
-    /// 全文読み込み（#2002）の結果が届いたら適用し直す文字コード指定。
+    /// The character encoding specification to re-apply when the result of the whole-text load
+    /// (#2002) arrives.
     ///
-    /// `handle_preview_ready` は届いた結果で [`Self::preview_encoding_override`] を無条件に
-    /// 捨てる（新しいファイルの表示に前のファイルの指定を引きずらないため）。全文読み込みは
-    /// **同じファイルの読み直し**なので、そのまま通すと Shift_JIS を選んだ直後に全文を読んだ
-    /// だけで自動判別へ戻ってしまう。ここに預けて、届いた側で戻す。
+    /// `handle_preview_ready` unconditionally discards [`Self::preview_encoding_override`] with the
+    /// arrived result (so that the display of a new file does not drag along the specification of
+    /// the previous file). A whole-text load is a **re-read of the same file**, so passing it
+    /// through as it is would send it back to auto-detection merely by loading the whole text right
+    /// after choosing Shift_JIS. It is deposited here and restored on the receiving side.
     pub preview_pending_encoding: Option<TextEncoding>,
 }
 
-/// 「隣のフォルダーへ続ける」（#1408）で親フォルダーの列挙を待っている要求。
+/// A request that is waiting for the listing of the parent folder for "continue into the adjacent
+/// folder" (#1408).
 ///
-/// 起点のフォルダー名を持つのは、親の一覧の**どこから**次/前を探すかがそれで決まるため。
-/// 親のパスではなく名前なのは、探すのが親の一覧の中の位置だから（同じ理由で `..` は見ない）。
+/// It holds the name of the origin folder because that decides **where** in the parent's list to
+/// look for the next/previous. It is the name rather than the parent's path because what is
+/// searched for is a position inside the parent's list (for the same reason `..` is not looked at).
 pub struct PendingAdvance {
-    /// 投入した親フォルダーの列挙ジョブ。届いた完了がこれと違えば、より新しい要求が
-    /// 待っているので捨てる。
+    /// The listing job of the parent folder that was submitted. If the completion that arrived
+    /// differs from this, a newer request is waiting, so it is discarded.
     pub job_id: JobId,
-    /// 送りを起こしたタブ。列挙を待つ間にタブ／ペインを切り替えられるので、着いたときに
-    /// **別のタブを動かしてしまわない**ための照合キー（#825 と同じ）。
+    /// The tab that started the advance. The tab/pane can be switched while waiting for the
+    /// listing, so this is the check key so that **a different tab is not moved by mistake** on
+    /// arrival (the same as #825).
     pub view_id: crate::application::roles_updater::ViewId,
-    /// どちら向きの送りだったか。隣を選ぶ向きと、着いた先での着地点の両方を決める。
+    /// Which direction the advance was. It decides both the direction in which the neighbor is
+    /// picked and the landing point at the destination.
     pub dir: super::AdvanceDirection,
-    /// 誰が起こした送りか（#2015）。スライドショーの tick が起こした越境は、スライドショーを
-    /// 止めた時点で**まだ待っている列挙ごと**捨てる（[`SlideshowController::stop`]）。捨てないと、
-    /// 親の列挙中に利用者が止めたのに、届いた結果が「停止しました」の後で隣のフォルダーへ連れて
-    /// 行く。利用者が手で起こした越境はスライドショーの停止と無関係なので残す。
+    /// Who started the advance (#2015). A boundary crossing started by a slideshow tick is
+    /// discarded **together with the listing that is still waiting** at the moment the slideshow
+    /// is stopped ([`SlideshowController::stop`]). Otherwise, even though the user stopped it
+    /// during the parent's listing, the arrived result would take them to the adjacent folder after
+    /// "stopped". A boundary crossing the user started by hand is unrelated to stopping the
+    /// slideshow, so it is kept.
     ///
     /// [`SlideshowController::stop`]: super::SlideshowController::stop
     pub origin: super::AdvanceOrigin,
-    /// 列挙を投げた親フォルダー。**照合キーであり、行き先を組む基点でもある。**
+    /// The parent folder whose listing was thrown. **It is the check key and also the base from
+    /// which the destination is built.**
     ///
-    /// `view_id` はタブごとに 1 度採番されるだけで**移動しても変わらない**ので、「同じタブか」
-    /// までしか言えない。待っている間に同じタブで別の場所へ移られると、`view_id` だけの照合は
-    /// 通ってしまい、**古い親の一覧から選んだ隣**へタブが飛ぶ。着いたときの現在地の親がこれと
-    /// 一致することまで見る。
+    /// `view_id` is numbered only once per tab and **does not change when it moves**, so it can
+    /// only say "whether it is the same tab". If the user moves the same tab to another location
+    /// while waiting, a check by `view_id` alone passes, and the tab jumps to **the neighbor
+    /// picked from the old parent's list**. It goes as far as checking that the parent of the
+    /// current location on arrival matches this.
     ///
-    /// 行き先を組むときも現在地から親を取り直さずこれを使う。取り直すと、上と同じズレが
-    /// 「新しい親のセグメント鎖に古い隣の id を継ぐ」形（ID ベースのクラウド）で出る。
+    /// When building the destination too, use this instead of taking the parent again from the
+    /// current location. Taking it again would produce the same drift as above, in the form
+    /// "inheriting the old neighbor's id into the new parent's segment chain" (ID-based clouds).
     pub parent: crate::domain::virtual_path::VirtualPath,
-    /// 送りを起こした時点で居たフォルダーの名前。親の一覧でこの行を見つけ、その次/前の
-    /// フォルダーを選ぶ。
+    /// The name of the folder where the user was when the advance started. The row is found in the
+    /// parent's list, and the next/previous folder after it is picked.
     pub from_folder_name: String,
-    /// 送りを起こした時点でプレビューが映していたものの世代（[`PreviewTarget`]）。
+    /// The generation of what the preview was showing when the advance started
+    /// ([`PreviewTarget`]).
     ///
-    /// **場所の照合だけでは足りない。** 同じフォルダーに居たまま利用者が別のファイルを選ぶと、
-    /// タブもフォルダーも変わらないので照合が通り、遅れて返った結果が隣のフォルダーへ連れて
-    /// 行く。SMB / クラウドのように待ちが長いほど「送りをやめて別のものを見よう」と操作した
-    /// 直後に引き剥がされる。世代は `update_for_selection` が**出すものが変わったときだけ**
-    /// 進めるので、同じファイルを選び直しただけでは変わらない。
+    /// **Checking the location alone is not enough.** If the user selects another file while
+    /// staying in the same folder, neither the tab nor the folder changes, so the check passes, and
+    /// the result that returns late takes them to the adjacent folder. The longer the wait, as with
+    /// SMB / clouds, the more likely they are pulled away right after operating "stop advancing and
+    /// look at something else". The generation is advanced by `update_for_selection` **only when
+    /// what is shown changes**, so merely selecting the same file again does not change it.
     pub generation: PreviewTarget,
 }
 
-/// プレビューへ出している対象の同一性（#1569）。
+/// The identity of the target shown in the preview (#1569).
 ///
-/// **どの一覧を見ているか（`folder_url`）を必ず併せて持つ。** 項目の `path` は FS によって
-/// 接続情報を含まない（SFTP/FTP はリモート絶対パスそのもの）ので、パス・サイズ・更新日時だけを
-/// 鍵にすると**別ホストの同名同サイズのファイル**が同一と判定され、前の接続先の内容が残る
-/// （対象／FS／パス形は一組で決める。#1545 と同じ型）。
+/// **It always holds which list is being viewed (`folder_url`) together.** An item's `path` does
+/// not contain connection information depending on the FS (SFTP/FTP use the remote absolute path
+/// itself), so keying on path, size and modification time alone would judge **a file with the same
+/// name and size on another host** to be identical, and the content of the previous connection
+/// target would remain (the target / FS / path form are decided as a set; the same type as #1545).
 ///
-/// **持つのは描画に効く値だけ**にしてある。プレビューの追随は `ILVN_COMMAND_TARGET_CHANGED`
-/// のほかにフォルダー移動の確定点（`DirectoryListingController`）からも走るため、同じものを
-/// 出し直さない判定がここに要る。判定を「選択が変わったか」ではなく「**出すものが変わったか**」
-/// で行うので、再列挙（F5 / ファイル監視）でプレビューが作り直されて「読み込み中」が挟まったり、
-/// 文字コードの手動指定（#1361）が解除されたりしない。
+/// **It holds only the values that affect drawing.** The preview follows not only
+/// `ILVN_COMMAND_TARGET_CHANGED` but also runs from the fix point of a folder move
+/// (`DirectoryListingController`), so the decision not to show the same thing again is needed
+/// here. Because the decision is made on "**whether what is shown changed**" rather than "whether
+/// the selection changed", a re-listing (F5 / file watch) does not rebuild the preview and slip in
+/// a "Loading", nor release the manual character encoding specification (#1361).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PreviewShown {
-    /// 2 件以上の選択 → ダイジェスト。描画に効くのは件数と合計サイズだけ。
+    /// A selection of 2 or more → a digest. Only the count and the total size affect drawing.
     Multi { count: usize, total_size: u64 },
-    /// 単一ファイル → 内容＋詳細。中身が変われば出し直せるよう、サイズ・更新日時・属性まで含む
-    /// （詳細ストリップに出る値でもある）。
+    /// A single file → content + details. It includes size, modification time and attributes so
+    /// that it can be shown again when the content changes (they are also values shown in the
+    /// details strip).
     File {
         folder_url: String,
         path: std::path::PathBuf,
@@ -220,25 +271,26 @@ pub enum PreviewShown {
         modified: Option<std::time::SystemTime>,
         attributes: u32,
     },
-    /// フォーカス中のフォルダー → フォルダー情報（名前＋種類＋更新日時）。
+    /// The focused folder → folder information (name + type + modification time).
     Folder {
         folder_url: String,
         path: std::path::PathBuf,
         name: String,
         modified: Option<std::time::SystemTime>,
     },
-    /// 対象なし → 現在フォルダーの情報（名前＋種類＋項目数）。
+    /// No target → information on the current folder (name + type + item count).
     ///
-    /// `VirtualPath` は `PartialEq` を持たない（かつ `PathBuf` 比較はドライブルートで取り違える
-    /// #958）ので、同一性は正規化 URL で持つ。
+    /// `VirtualPath` does not have `PartialEq` (and comparing `PathBuf`s mixes things up at a drive
+    /// root, #958), so the identity is held by the normalized URL.
     CurrentFolder { url: String, item_count: usize },
 }
 
-/// 詳細タブ（#1507）のメタデータが「どの一覧の・どの項目のものか」の同一性。
+/// The identity of "which list and which item" the metadata of the Details tab (#1507) belongs to.
 ///
-/// 一覧の同一性（現在フォルダーの正規化 URL）を含める——項目の `path` だけでは、接続情報を持たない FS
-/// （SFTP/FTP のリモート絶対パス）で別ホストの同名項目と衝突する。更新日時とサイズに加えて `path`
-/// も含めるのは、リネームが更新日時を保つため（#1385）。
+/// It includes the identity of the list (the normalized URL of the current folder) — the item's
+/// `path` alone would collide with a same-named item on another host on an FS that has no
+/// connection information (the remote absolute path of SFTP/FTP). `path` is included in addition
+/// to modification time and size because a rename preserves the modification time (#1385).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoKey {
     pub folder_url: String,
@@ -247,50 +299,59 @@ pub struct InfoKey {
     pub modified: Option<std::time::SystemTime>,
 }
 
-/// 詳細タブが「いま何を出しているか」の同一性（#1507）。比較キーを作る段階で行を走査しない
-/// （マークの集合は世代 `check_epoch` で見る）。
+/// The identity of "what the Details tab is showing right now" (#1507). Rows are not scanned at the
+/// stage of building the comparison key (the set of marks is looked at by the generation
+/// `check_epoch`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoShown {
-    /// 映しているペイン。
+    /// The pane being shown.
     pub pane: usize,
-    /// そのペインのアクティブタブの一覧。
+    /// The list of the active tab of that pane.
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 現在フォルダーの正規化 URL（接続情報を持たない FS の同名項目を取り違えない。`InfoKey` と同じ理由）。
+    /// The normalized URL of the current folder (so that same-named items on an FS with no
+    /// connection information are not mixed up; the same reason as `InfoKey`).
     pub folder_url: String,
     pub shape: InfoShape,
 }
 
-/// [`InfoShown`] の「出しているもの」の形。
+/// The shape of "what is being shown" of [`InfoShown`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InfoShape {
-    /// 対象なし／`..`: 現在のフォルダー。
+    /// No target / `..`: the current folder.
     Folder,
-    /// カーソル行 1 件。マークの世代も含める（マーク 1 件がカーソル行と別かでタグの対象が変わる）。
+    /// One cursor row. It also includes the generation of marks (the target of tags changes
+    /// depending on whether the 1 marked item is different from the cursor row).
     Item {
         path: std::path::PathBuf,
         size: u64,
         modified: Option<std::time::SystemTime>,
-        /// 属性・作成日時も詳細に出す値。属性の変更（`A`）は更新日時を動かさないので鍵に要る。
+        /// Values that also show attributes and creation time in the details. A change of
+        /// attributes (`A`) does not move the modification time, so they are needed in the key.
         attributes: u32,
         created: Option<std::time::SystemTime>,
         mark_epoch: u64,
     },
-    /// マーク 2 件以上。集合の世代で見る（カーソルの移動では変わらない）。
+    /// 2 or more marks. Looked at by the generation of the set (it does not change on a cursor
+    /// move).
     Multi { mark_epoch: u64 },
 }
 
-/// 再デコード用に保持するテキストプレビューの素材（#1361）。
+/// The material of the text preview held for re-decoding (#1361).
 #[derive(Clone)]
 pub struct PreviewTextSource {
-    /// 読み取った先頭プレフィックス（高々 `PreviewRequest::text_limit`——通常は
-    /// `TEXT_PREVIEW_LIMIT_BYTES` の 256KiB、全文読み込み（#2002）のあとは最大 8MiB）。
-    /// 文字コードの再指定はこれを丸ごと復号し直すので、全文を読んだ後はその費用も 32 倍になる。
+    /// The leading prefix that was read (at most `PreviewRequest::text_limit` — normally 256KiB
+    /// of `TEXT_PREVIEW_LIMIT_BYTES`, up to 8MiB after a whole-text load (#2002)). Re-specifying
+    /// the character encoding decodes all of this again, so after reading the whole text that cost
+    /// is also 32 times.
     pub raw: std::sync::Arc<[u8]>,
-    /// 上限で切り詰めたか。復号の終端処理と「…（以下省略）」の表示に効く。
+    /// Whether it was truncated at the limit. Affects the termination handling of decoding and the
+    /// display of "…(truncated …)".
     pub truncated: bool,
-    /// いま実際に使っているエンコーディング（自動判別の結果、または手動指定の値）。
+    /// The encoding actually in use now (the result of auto-detection, or the manually specified
+    /// value).
     pub encoding: TextEncoding,
-    /// 自動判別が出した結論。手動指定中でも「自動に戻すと何になるか」を示せるように残す。
+    /// The conclusion that auto-detection reached. Kept so that even during manual specification
+    /// it can show "what it would become if returned to auto".
     pub detected: TextEncoding,
 }
 
@@ -299,13 +360,14 @@ impl Default for LayoutState {
         Self {
             pane_splitter_pos: 0.5,
             is_dragging_pane_splitter: false,
-            // 起動時のツリー幅（#1420 以前は `initialization.rs` にも 0.25 がべた書きされていて
-            // ここの 0.2 と食い違っていた）。config 未設定時の落とし先はこの 1 箇所だけにする。
+            // The tree width at startup (before #1420, 0.25 was also hard-coded in
+            // `initialization.rs` and disagreed with the 0.2 here). The fallback for an unset
+            // config is made this one place only.
             tree_splitter_pos: 0.25,
             is_dragging_tree_splitter: false,
             show_tree_view: false,
-            // バーは既定で出す（#1505）。`WindowConfig::default` も true で、config から
-            // 復元するときの落とし先はそちらに一本化してある。
+            // The bars are shown by default (#1505). `WindowConfig::default` is also true, and the
+            // fallback when restoring from the config is unified there.
             show_toolbar: true,
             show_folder_bar: false,
             show_status_bar: true,
@@ -313,7 +375,7 @@ impl Default for LayoutState {
             header_mica_active: false,
             pane_content_rect: windows::Win32::Foundation::RECT::default(),
             preview_visible: false,
-            // 96 DPI 論理ピクセルでの既定幅（Explorer のプレビュー相当）。
+            // The default width in 96 DPI logical pixels (equivalent to Explorer's preview).
             preview_width_px: 320,
             side_pane_tab: crate::domain::config::SidePaneTab::Preview,
             preview_floating: false,
@@ -344,13 +406,15 @@ impl Default for LayoutState {
     }
 }
 
-/// config から読み出した splitter の分割比を、**ドラッグで作れるのと同じ範囲**へ丸める（#1420）。
+/// Rounds the split ratio of a splitter read from the config into **the same range that dragging
+/// can produce** (#1420).
 ///
-/// - 未設定（`None`）は `default` をそのまま使う。
-/// - 非有限値（`NaN` / `±inf`）も `default` へ落とす。`f32::clamp` は `NaN` をそのまま返し、
-///   比率が `NaN` のままだと幅の計算が `0` へ潰れてツリーが消えるため、ここで止める。
-/// - それ以外は `min..=max` へクランプする。config.toml は手で編集できるので、
-///   `tree_splitter_pos = 5.0` のような値でも一覧が消えない状態にしておく。
+/// - Unset (`None`) uses `default` as it is.
+/// - A non-finite value (`NaN` / `±inf`) is also dropped to `default`. `f32::clamp` returns `NaN`
+///   as it is, and if the ratio stays `NaN` the width calculation collapses to `0` and the tree
+///   disappears, so it is stopped here.
+/// - Anything else is clamped to `min..=max`. config.toml can be edited by hand, so the list is
+///   kept from disappearing even for a value like `tree_splitter_pos = 5.0`.
 pub fn sanitize_splitter_pos(saved: Option<f32>, default: f32, min: f32, max: f32) -> f32 {
     match saved {
         Some(v) if v.is_finite() => v.clamp(min, max),
@@ -363,11 +427,12 @@ mod tests {
     use super::*;
     use crate::presentation::constants::layout;
 
-    /// ツリー幅の復元がドラッグと同じ範囲へ収まる（#1420）。
+    /// The restore of the tree width falls within the same range as dragging (#1420).
     ///
-    /// 範囲を `main_window_layout` のドラッグ側とこの復元側で別々に持つと、片方だけ動かした
-    /// ときに「手で config を書けばドラッグでは作れない比率にできる」状態ができるため、
-    /// 同じ定数を見ていることをここで押さえる。
+    /// If the range were held separately on the drag side of `main_window_layout` and on this
+    /// restore side, moving only one of them would create the state where "writing the config by
+    /// hand can make a ratio that dragging cannot", so this pins that both look at the same
+    /// constants.
     #[test]
     fn tree_splitter_pos_is_restored_within_the_drag_range() {
         let d = LayoutState::default().tree_splitter_pos;
@@ -380,43 +445,48 @@ mod tests {
             )
         };
 
-        assert_eq!(call(None), d, "未設定は既定へ");
-        assert_eq!(call(Some(0.4)), 0.4, "範囲内はそのまま");
+        assert_eq!(call(None), d, "unset falls to the default");
+        assert_eq!(call(Some(0.4)), 0.4, "in-range is kept as it is");
         assert_eq!(
             call(Some(layout::TREE_SPLITTER_MIN)),
             layout::TREE_SPLITTER_MIN,
-            "下限ちょうどは通す"
+            "exactly the lower limit passes"
         );
         assert_eq!(
             call(Some(layout::TREE_SPLITTER_MAX)),
             layout::TREE_SPLITTER_MAX,
-            "上限ちょうどは通す"
+            "exactly the upper limit passes"
         );
         assert_eq!(
             call(Some(5.0)),
             layout::TREE_SPLITTER_MAX,
-            "手で書いた過大値は上限へ丸める（一覧が消えない）"
+            "an oversized hand-written value is rounded to the upper limit (the list stays)"
         );
         assert_eq!(
             call(Some(-1.0)),
             layout::TREE_SPLITTER_MIN,
-            "負値は下限へ丸める"
+            "a negative value is rounded to the lower limit"
         );
     }
 
-    /// 非有限値は既定へ落とす。`f32::clamp` は `NaN` をそのまま返すため、クランプだけでは
-    /// 素通りして幅の計算が 0 へ潰れる（`NaN as i32` は 0）。
+    /// A non-finite value falls to the default. `f32::clamp` returns `NaN` as it is, so clamping
+    /// alone lets it through and the width calculation collapses to 0 (`NaN as i32` is 0).
     #[test]
     fn non_finite_splitter_pos_falls_back_to_the_default() {
         let d = 0.25;
         let call = |saved| sanitize_splitter_pos(saved, d, 0.1, 0.5);
 
-        assert_eq!(call(Some(f32::NAN)), d, "NaN は既定へ");
-        assert_eq!(call(Some(f32::INFINITY)), d, "+inf は既定へ");
-        assert_eq!(call(Some(f32::NEG_INFINITY)), d, "-inf は既定へ");
+        assert_eq!(call(Some(f32::NAN)), d, "NaN falls to the default");
+        assert_eq!(call(Some(f32::INFINITY)), d, "+inf falls to the default");
+        assert_eq!(
+            call(Some(f32::NEG_INFINITY)),
+            d,
+            "-inf falls to the default"
+        );
     }
 
-    /// ペイン分割比も同じ器を通す（#1420）。ツリーとは範囲が違う（0.1〜0.9）ことを押さえる。
+    /// The pane split ratio goes through the same container (#1420). This pins that its range
+    /// differs from the tree's (0.1 to 0.9).
     #[test]
     fn pane_splitter_pos_uses_its_own_range() {
         let d = LayoutState::default().pane_splitter_pos;
@@ -429,12 +499,16 @@ mod tests {
             )
         };
 
-        assert_eq!(call(None), 0.5, "未設定は 0.5");
+        assert_eq!(call(None), 0.5, "unset is 0.5");
         assert_eq!(
             call(Some(0.8)),
             0.8,
-            "ツリーの上限 0.5 を超えてもペインでは通る"
+            "a value above the tree's upper limit 0.5 still passes for the pane"
         );
-        assert_eq!(call(Some(5.0)), layout::PANE_SPLITTER_MAX, "過大値は上限へ");
+        assert_eq!(
+            call(Some(5.0)),
+            layout::PANE_SPLITTER_MAX,
+            "an oversized value goes to the upper limit"
+        );
     }
 }

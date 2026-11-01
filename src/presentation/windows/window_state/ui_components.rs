@@ -11,180 +11,219 @@ use crate::presentation::components::status_bar::StatusBar;
 
 #[derive(Default)]
 pub struct UIComponents {
-    /// Omnibar 本体（#644）。パス入力/フィルター等を単一 COMBOBOX で扱う。実装は
-    /// [`AddressBar`](crate::presentation::components::address_bar::AddressBar)、
-    /// テストでは `MockAddressBar`。`toolbar` と同じ理由で trait object にする
-    /// （具象型のままだと HWND を必要とする本物しか置けず、`refresh_address_drive_bar` の
-    /// アドレスバー／ドライブバー同期を回帰テストで固定できない #983）。
+    /// The Omnibar itself (#644). Handles path input / filter etc. in a single COMBOBOX. The
+    /// implementation is [`AddressBar`](crate::presentation::components::address_bar::AddressBar),
+    /// and in tests `MockAddressBar`. It is a trait object for the same reason as `toolbar` (as a
+    /// concrete type, only the real one, which needs an HWND, could be placed, and the
+    /// address bar / drive bar sync of `refresh_address_drive_bar` could not be pinned by a
+    /// regression test; #983).
     pub address_bar: Option<Box<dyn AddressBarOperation>>,
-    /// `refresh_address_drive_bar` が COMBOBOX へ書いた文字と、それが指す場所（#2420）。
+    /// The text that `refresh_address_drive_bar` wrote into the COMBOBOX and the location it points
+    /// to (#2420).
     ///
-    /// 表示名（Shell の「デスクトップ」・セクションのローカライズ名・OneDrive 等）は
-    /// `VirtualPath::from_string` では元の場所へ戻らないので、文字を変えない Enter はこちらで
-    /// 場所へ戻す。他の `set_path`（照合語・履歴 nav・空）が書いた文字は、控えと食い違えば
-    /// `from_string` へ落ち、一致する場合（履歴 nav の `C:\foo` など）は同じ場所を指す。
+    /// A display name (the shell's "Desktop", the localized name of a section, OneDrive, etc.) does
+    /// not return to the original location with `VirtualPath::from_string`, so an Enter that does
+    /// not change the text returns to the location through this. Text written by other `set_path`
+    /// calls (a matching word, history nav, empty) falls to `from_string` if it disagrees with the
+    /// note, and if it agrees (such as `C:\foo` of history nav) it points to the same location.
     pub address_text_origin: Option<(String, crate::domain::virtual_path::VirtualPath)>,
-    /// パンくずバー（#676）。`address_bar` と同じ矩形に重なり、
-    /// [`OmnibarMode::Breadcrumb`] のときだけ可視になる（編集時は COMBOBOX と入れ替わる）。
+    /// The breadcrumb bar (#676). It overlaps the same rectangle as `address_bar`, and is visible
+    /// only in [`OmnibarMode::Breadcrumb`] (it is swapped with the COMBOBOX while editing).
     pub breadcrumb_bar: Option<BreadcrumbBar>,
-    /// Omnibar の現在モード（#644）。`address_bar` の意味・通知・背景更新可否を切り替える。
+    /// The current mode of the Omnibar (#644). Switches the meaning, the notifications and whether
+    /// background updates are allowed for `address_bar`.
     pub omnibar_mode: OmnibarMode,
-    /// 一時的な入力モード（Filter / Search / Mark）を**どの一覧で始めたか**（#644 / #2216）。
+    /// **Which list** a temporary input mode (Filter / Search / Mark) was started on (#644 /
+    /// #2216).
     ///
-    /// モードは窓に 1 つで、[`omnibar_mode`](Self::omnibar_mode) が Filter / Search / Mark の間だけ
-    /// `Some`。照合語の適用・解除・確定・再構築後の維持判定はすべてこの起点の一覧に対して行う
-    /// （そのときのアクティブペインではない）。ペインを移ってから `Esc` を押しても、絞り込みが
-    /// 掛かっている起点側が解除される。Command / Tabs はペインに結びつかないので起点を持たない。
+    /// There is one mode per window, and [`omnibar_mode`](Self::omnibar_mode) is `Some` only during
+    /// Filter / Search / Mark. Applying, releasing and confirming a matching word, and the
+    /// keep-after-rebuild decision, are all done against this origin list (not the then-active
+    /// pane). Even if the user moves to another pane and then presses `Esc`, it is the origin side
+    /// where the narrowing is applied that is released. Command / Tabs are not tied to a pane, so
+    /// they have no origin.
     pub omnibar_origin: Option<OmnibarOrigin>,
-    /// 即時フィルター中の「上へ」でまずフィルターを解除するか（#1442）。`config.toml` の
-    /// `[filter] clear_on_go_up` を起動時と `SettingsChanged` で写した実行時の値。
+    /// Whether "Up" during the instant filter first releases the filter (#1442). The runtime value
+    /// mirrored from `[filter] clear_on_go_up` of `config.toml` at startup and on
+    /// `SettingsChanged`.
     ///
-    /// 打鍵のたびに `ConfigRepository::load`（TOML の読み込みと解析）を通さないためにここへ
-    /// 持つ（`services.jump_list_recent_enabled` と同型のキャッシュ）。既定は `false`。
+    /// Held here so that `ConfigRepository::load` (reading and parsing TOML) is not run on every
+    /// keystroke (a cache of the same type as `services.jump_list_recent_enabled`). The default is
+    /// `false`.
     pub filter_clear_on_go_up: bool,
-    /// グループ非表示の一覧で左ペインの ← / 右ペインの → が親フォルダーへ移動するか（#1482）。
-    /// `[navigation] side_arrow_go_up` を起動時と `SettingsChanged` で写した実行時の値
-    /// （`filter_clear_on_go_up` と同型のキャッシュ）。既定は `false`。
+    /// Whether, in a list with groups hidden, ← in the left pane / → in the right pane moves to the
+    /// parent folder (#1482). The runtime value mirrored from `[navigation] side_arrow_go_up` at
+    /// startup and on `SettingsChanged` (a cache of the same type as `filter_clear_on_go_up`). The
+    /// default is `false`.
     pub side_arrow_go_up: bool,
-    /// 親が無い場所で Backspace が `drives://` へ移動するか（#1482）。
-    /// `[navigation] root_backspace_drives` を写した実行時の値（同型のキャッシュ）。既定は `false`。
+    /// Whether Backspace moves to `drives://` at a place with no parent (#1482). The runtime value
+    /// mirrored from `[navigation] root_backspace_drives` (a cache of the same type). The default
+    /// is `false`.
     pub root_backspace_drives: bool,
-    /// 直前に確定したマークパターン（#860）。`mark-pattern-toggle`（トグル）が対象を決めるのに
-    /// 使い、`G` でモードへ入るときは入力欄へ復元する（記憶を入力欄という見える場所に置き、
-    /// 「今トグルを実行したら何が起きるか」を確認できるようにするため）。
+    /// The mark pattern confirmed most recently (#860). `mark-pattern-toggle` (the toggle) uses it
+    /// to decide the target, and when entering the mode with `G` it is restored into the input
+    /// field (the memory is put in a visible place, the input field, so that "what would happen if
+    /// the toggle were run now" can be checked).
     ///
-    /// フォルダーを移動しても捨てない。トグルは「記憶したパターンを今のリストへ適用する」
-    /// 意味なので、別フォルダーで同じマスクを使い回せた方が有用で、陳腐化もしない。
+    /// It is not discarded when moving folders. The toggle means "apply the remembered pattern to
+    /// the current list", so being able to reuse the same mask in another folder is more useful,
+    /// and it does not go stale.
     pub omnibar_mark_pattern: Option<String>,
-    /// 直前に選んだフォルダー比較の条件（#861）。次に `compare-mark` を実行したときのチェック
-    /// ボックス初期値に使う。`None`（まだ一度も使っていない）なら
-    /// [`CompareCriteria::default`] で開く。
+    /// The folder comparison condition chosen most recently (#861). Used as the initial value of
+    /// the check boxes the next time `compare-mark` is run. If `None` (never used yet), it opens
+    /// with [`CompareCriteria::default`].
     ///
-    /// `omnibar_mark_pattern` と同じく、フォルダーを移動しても捨てない（同じ条件で別フォルダーを
-    /// 比較していくのが主用途のため）。config へは永続化せず、セッション内でのみ覚える。
+    /// Like `omnibar_mark_pattern`, it is not discarded when moving folders (because the main use
+    /// is to compare other folders under the same condition). It is not persisted to the config and
+    /// is remembered only within the session.
     ///
     /// [`CompareCriteria::default`]: crate::application::folder_compare::CompareCriteria::default
     pub compare_criteria: Option<crate::application::folder_compare::CompareCriteria>,
-    /// 直前に重複検索のオプションで確定した探し方と絞り込み文字列（#1466）。次回ダイアログの
-    /// 初期値に使う。`compare_criteria` と同じ扱いで、セッション内のみ・config へは永続化しない。
-    /// `None`（まだ一度も使っていない）なら全重複・絞り込みなしで開く。
+    /// The search method and the narrowing string confirmed most recently in the duplicate search
+    /// options (#1466). Used as the initial value of the next dialog. Handled like
+    /// `compare_criteria`: within the session only, not persisted to the config. If `None` (never
+    /// used yet), it opens with all duplicates and no narrowing.
     pub duplicate_options: Option<(crate::application::duplicate_finder::DuplicateMode, String)>,
-    /// 直前にプレビューで選んだ同期モード（#940）。次回プレビューを開いたときの初期選択に使う。
+    /// The sync mode chosen most recently in the preview (#940). Used as the initial selection the
+    /// next time the preview is opened.
     ///
-    /// `compare_criteria` と同じ扱いで、フォルダーを移動しても捨てず、config へは永続化しない。
-    /// `None`（まだ一度も使っていない）なら削除を伴わない
-    /// [`SyncMode::default`](crate::application::folder_sync::SyncMode::default) で開く。
+    /// Handled like `compare_criteria`: it is not discarded when moving folders and is not
+    /// persisted to the config. If `None` (never used yet), it opens with
+    /// [`SyncMode::default`](crate::application::folder_sync::SyncMode::default), which involves no
+    /// deletion.
     pub sync_mode: Option<crate::application::folder_sync::SyncMode>,
-    /// 直前にプレビューで選んだ同期の判定オプション（#1383）。`compare_content` は次回の
-    /// **走査**に、`ignore_date` は次回プレビューの初期値に使う。`sync_mode` と同じ扱い
-    /// （セッション内のみ）。`None` なら日付で比べ、内容は読まない。
+    /// The sync decision options chosen most recently in the preview (#1383). `compare_content` is
+    /// used for the next **scan**, and `ignore_date` as the initial value of the next preview.
+    /// Handled like `sync_mode` (within the session only). If `None`, it compares by date and does
+    /// not read the content.
     pub sync_options: Option<crate::application::folder_sync::SyncOptions>,
-    /// 取得待ちのパンくずフライアウト（#825）。シェブロンを押してから子一覧が届くまでの間だけ
-    /// `Some`。到着した結果がこの要求のものかを照合し、古い結果を捨てるために持つ。
+    /// The breadcrumb flyout waiting for retrieval (#825). `Some` only from when the chevron is
+    /// pressed until the child list arrives. Held to check whether an arrived result belongs to
+    /// this request, and to discard a stale result.
     pub breadcrumb_flyout: Option<BreadcrumbFlyoutPending>,
-    /// パス編集中のサブフォルダー補完（#1377）。打ちかけのセグメントの親を列挙している間と、
-    /// 列挙済みの子で候補を出している間だけ `Some`。`Edit` モードを抜けると
-    /// `OmnibarController::set_mode` が捨てる。
+    /// Subfolder completion during path editing (#1377). `Some` only while the parent of the
+    /// segment being typed is being listed, and while candidates are shown from the listed
+    /// children. `OmnibarController::set_mode` discards it when leaving `Edit` mode.
     pub path_completion: Option<PathCompletionState>,
-    /// 移動先・宛先ダイアログのサブフォルダー補完（#2317）で、取得中の列挙 1 本。
+    /// The one listing being fetched for the subfolder completion (#2317) of the move-destination /
+    /// destination dialogs.
     ///
-    /// 補完する入力欄はモーダル中のダイアログにあり、主窓の状態を持たない。列挙の投入と完了の
-    /// 受け取りは主窓の役目なので、完了をどのダイアログへ・どの親の綴りとして転送するかを
-    /// ここに控える。モーダルは同時に 1 枚なので 1 本で足りる。
+    /// The input field being completed is in a dialog that is modal, and it does not hold the main
+    /// window's state. Submitting the listing and receiving its completion is the main window's
+    /// job, so which dialog the completion is forwarded to, and as the spelling of which parent, is
+    /// noted here. Only one modal exists at a time, so one is enough.
     pub dialog_path_completion: Option<DialogPathCompletionSlot>,
-    /// カスケード宛先メニュー（#1359）を出している間の控え。子フォルダーの列挙はポップアップの
-    /// モーダルループの外（主窓）で投入・受け取りするので、どのメニューのどのノード宛てかを
-    /// ここに持つ。メニューは同時に 1 枚なので 1 本。
+    /// A note held while the cascading destination menu (#1359) is shown. The listing of child
+    /// folders is submitted and received outside the popup's modal loop (on the main window), so
+    /// which node of which menu it is for is held here. Only one menu exists at a time, so one.
     pub cascade_dest: Option<super::cascade_dest_menu::CascadeDestSlot>,
-    /// コマンドパレット（#42）で現在ドロップダウンに並んでいる実行対象の列（表示順）。
-    /// COMBOBOX のリスト位置（`CB_GETCURSEL`）から実行対象を引くために保持する。
-    /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
+    /// The sequence of execution targets (in display order) currently lined up in the dropdown of
+    /// the command palette (#42). Held to look up the execution target from the list position of
+    /// the COMBOBOX (`CB_GETCURSEL`). To avoid reinterpreting an itemdata pointer, the
+    /// correspondence is made with this parallel Vec.
     ///
-    /// ユーザー定義コマンド（#1344）はエイリアスで持つ——並び順 index で持つと、候補を出して
-    /// から選ぶまでのあいだに config が外部編集されたとき、画面で選んだのと違う登録が起動する。
+    /// User-defined commands (#1344) are held by alias — holding them by sort-order index would,
+    /// when the config is edited externally between showing the candidates and choosing one, launch
+    /// a different registration from the one chosen on screen.
     pub omnibar_command_results: Vec<crate::presentation::command_registry::PaletteTarget>,
-    /// コマンドパレット（#42）が候補に混ぜる、名指しできるユーザー定義コマンド（#1344）。
+    /// The nameable user-defined commands (#1344) that the command palette (#42) mixes into the
+    /// candidates.
     ///
-    /// **パレットを開いたときに 1 度だけ**設定から解決して置く。1 打鍵ごとに解決し直すと、
-    /// `ConfigRepository::load` がそのたびに config.toml を読んで TOML を解析する
-    /// （キャッシュを持たない）——UI スレッドでのファイル I/O を打鍵ごとに走らせることになる。
-    /// スナップショットで持つのはランチャーのポップアップと同じ作法で、開いている最中に
-    /// 設定が変わっても並びが動かない利点もある。
+    /// Resolved from the settings and placed **only once, when the palette is opened**. Resolving
+    /// again on every keystroke would make `ConfigRepository::load` read config.toml and parse the
+    /// TOML each time (it has no cache) — file I/O on the UI thread would run on every keystroke.
+    /// Holding a snapshot is the same practice as the launcher's popup, and it also has the benefit
+    /// that the order does not move even if the settings change while it is open.
     pub omnibar_user_commands: Vec<crate::presentation::command_registry::user_entries::UserEntry>,
-    /// タブ一覧モード（#1392）で現在ドロップダウンに並んでいる行の指す先（表示順）。
-    /// `omnibar_command_results` と同じく COMBOBOX のリスト位置から引く並列 Vec。
+    /// What the rows currently lined up in the dropdown of the tab list mode (#1392) point to (in
+    /// display order). Like `omnibar_command_results`, a parallel Vec looked up from the COMBOBOX
+    /// list position.
     ///
-    /// 開いている間に届く `AppMessage`（#1991 の自動クローズ等）でタブが消えても別のタブへ
-    /// 跳ばないよう、行は index でなく同一性（`PaneId` / `ViewId`）で持つ。
+    /// Rows are held by identity (`PaneId` / `ViewId`) rather than by index, so that even if a tab
+    /// disappears due to an `AppMessage` that arrives while it is open (the automatic close of
+    /// #1991 etc.), it does not jump to a different tab.
     pub omnibar_tab_results: Vec<crate::presentation::windows::window_state::tab_list::TabTarget>,
-    /// タブ一覧モード（#1392）を**開いた時点**の全行。打鍵ごとの絞り込みはこの列に掛ける。
+    /// All the rows **at the time the tab list mode (#1392) was opened**. The narrowing on each
+    /// keystroke is applied to this sequence.
     ///
-    /// 打鍵ごとに組み立て直さないのは、行の名前が `Tab::get_name` → FS の表示名解決
-    /// （シェル FS は COM 呼び出し）を通るため——コマンドパレットがユーザー定義コマンドを
-    /// 開いたときに 1 度だけ解決する（`omnibar_user_commands`）のと同じ作法。行は同一性で
-    /// 持ち確定時に引き直すので、開いている間にタブが増減しても別のタブへは跳ばない。
+    /// It is not rebuilt on every keystroke because the name of a row goes through `Tab::get_name`
+    /// → the FS's display name resolution (the shell FS is a COM call) — the same practice as the
+    /// command palette resolving user-defined commands only once when opened
+    /// (`omnibar_user_commands`). Rows are held by identity and looked up again at confirmation, so
+    /// even if tabs increase or decrease while it is open, it does not jump to a different tab.
     pub omnibar_tab_rows: Vec<crate::presentation::windows::window_state::tab_list::TabRow>,
-    /// 場所へ移動モード（#1425）で現在ドロップダウンに並んでいる行の指す先（表示順）。
-    /// `omnibar_tab_results` と同じく COMBOBOX のリスト位置から引く並列 Vec。
+    /// What the rows currently lined up in the dropdown of the go-to-location mode (#1425) point to
+    /// (in display order). Like `omnibar_tab_results`, a parallel Vec looked up from the COMBOBOX
+    /// list position.
     pub omnibar_go_results: Vec<crate::presentation::windows::window_state::goto_list::GotoTarget>,
-    /// 場所へ移動モード（#1425）を**開いた時点**の全行。打鍵ごとの絞り込みはこの列に掛ける。
+    /// All the rows **at the time the go-to-location mode (#1425) was opened**. The narrowing on
+    /// each keystroke is applied to this sequence.
     ///
-    /// 打鍵ごとに組み立て直さないのは、候補源の収集が既知フォルダーの解決やドライブの列挙を
-    /// 伴うため（`omnibar_tab_rows` と同じ作法）。
+    /// It is not rebuilt on every keystroke because collecting the candidate sources involves
+    /// resolving known folders and enumerating drives (the same practice as `omnibar_tab_rows`).
     pub omnibar_go_rows: Vec<crate::presentation::windows::window_state::goto_list::GotoRow>,
-    /// コマンドバー（#677）。ツリー/リストと同じく trait object で持つ。実装は
-    /// [`Toolbar`](crate::presentation::components::toolbar::Toolbar)、テストでは `MockToolbar`。
-    /// 具象型のままだと、HWND を必要とする本物しか置けず、フォーカス遷移でボタン可否が
-    /// 追随することを回帰テストで固定できない。
+    /// The command bar (#677). Held as a trait object, like the tree/list. The implementation is
+    /// [`Toolbar`](crate::presentation::components::toolbar::Toolbar), and in tests `MockToolbar`.
+    /// As a concrete type, only the real one, which needs an HWND, could be placed, and a
+    /// regression test could not pin that the buttons' enabled state follows focus transitions.
     pub toolbar: Option<Box<dyn ToolbarOperation>>,
-    /// 登録フォルダー常設バー（#1431）。ヘッダー帯のコマンドバー行の下。`toolbar` と同じ理由で
-    /// trait object（テストでは `MockFolderBar`）。中身は `FolderBarController::sync` が張り替える。
+    /// The permanent registered-folder bar (#1431). Below the command bar row of the header band. A
+    /// trait object for the same reason as `toolbar` (`MockFolderBar` in tests). Its contents are
+    /// re-attached by `FolderBarController::sync`.
     pub folder_bar: Option<Box<dyn FolderBarOperation>>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,
-    /// フローティングプレビューウィンドウ（#1443）。`preview_host` を中へ付け替えて出す器で、
-    /// 出ている間だけ `Some`。**ホストより先に drop する**（フィールドの宣言順。drop で窓が
-    /// 壊れるとき `WM_DESTROY` がホストを主窓へ戻すので、ホストが先に壊れていると戻す相手が
-    /// 無い）。
+    /// The floating preview window (#1443). A container into which `preview_host` is re-parented
+    /// and shown, and `Some` only while shown. **It is dropped before the host** (field declaration
+    /// order. When the window is destroyed by the drop, `WM_DESTROY` returns the host to the main
+    /// window, so if the host were destroyed first there would be nothing to return it to).
     pub preview_window: Option<crate::presentation::components::preview_window::PreviewWindow>,
-    /// プレビュー描画ホスト（#795）。`preview_visible` が ON のとき生成され、選択ファイルの
-    /// 内容を右ペインへ描画する。`Default` では `None`（初回トグル時に遅延生成）。
+    /// The preview drawing host (#795). Created when `preview_visible` is ON, and draws the content
+    /// of the selected file in the right pane. `None` by `Default` (created lazily on the first
+    /// toggle).
     pub preview_host: Option<PreviewHost>,
 }
 
-/// 取得中のパンくずフライアウト要求（#825）。
+/// A breadcrumb flyout request being fetched (#825).
 ///
-/// 子一覧は FS への I/O なので、押してから届くまでにユーザーは別の場所へ移れる。届いた結果を
-/// そのまま出すと「押した覚えのない場所の一覧」が開くため、**投入したジョブ・投入元のタブ・
-/// 投入時点の対象**を覚えて照合する。3 つとも要る:
+/// The child list is I/O to the FS, so the user can move elsewhere between pressing and the
+/// arrival. Showing the arrived result as it is would open "a list of a place the user does not
+/// remember pressing", so **the submitted job, the submitting tab and the target at submission**
+/// are remembered and checked. All three are needed:
 ///
-/// - `job_id` … どの要求の結果かの識別。
-/// - `view_id` … 押した**タブ**の同定。パンくずは常にアクティブタブを映す 1 本の帯なので、
-///   列挙待ちの間にタブやペインを切り替えられる。
-/// - `target` … 同じセグメント番号が別のフォルダーを指すようになる場合の検出。
+/// - `job_id` … identifies which request the result belongs to.
+/// - `view_id` … identifies the **tab** that was pressed. The breadcrumb is a single band that
+///   always shows the active tab, so the tab or pane can be switched while waiting for the listing.
+/// - `target` … detects the case where the same segment number comes to point to a different
+///   folder.
 ///
-/// `target` だけでは足りない。`C:\Users\A` で `C:\Users` のシェブロンを押し、完了前に
-/// `C:\Users\B` の別タブ／別ペインへ切り替えると、同じ添字が同じ祖先を指したまま照合が通り、
-/// 切り替えた先で突然フライアウトが開いて選択もそちらへ適用されてしまう。
+/// `target` alone is not enough. If the user presses the chevron of `C:\Users` on `C:\Users\A` and,
+/// before completion, switches to another tab / another pane at `C:\Users\B`, the same index still
+/// points to the same ancestor and the check passes, so the flyout suddenly opens at the place
+/// switched to and the selection is also applied there.
 pub struct BreadcrumbFlyoutPending {
-    /// 投入した列挙ジョブ。到着した完了通知がこの要求のものかを識別する。
+    /// The listing job that was submitted. Identifies whether the arrived completion notification
+    /// belongs to this request.
     pub job_id: crate::application::job_manager::JobId,
-    /// 投入元のタブ（`Tab::view_id` はタブ生成時に発行される一意な ID なので、ペインとタブの
-    /// 両方をこれ 1 つで同定できる）。
+    /// The submitting tab (`Tab::view_id` is a unique ID issued when the tab is created, so this
+    /// one alone identifies both the pane and the tab).
     pub view_id: crate::application::roles_updater::ViewId,
-    /// 子を出す対象セグメントの絶対インデックス。
+    /// The absolute index of the target segment whose children are shown.
     pub segment_index: usize,
-    /// 投入時点の対象パス。届いた時点で同じセグメントが別の場所を指していたら捨てる。
+    /// The target path at submission. If, on arrival, the same segment points to a different place,
+    /// it is discarded.
     pub target: crate::domain::virtual_path::VirtualPath,
-    /// メニューを開くスクリーン座標（押されたシェブロンの左下）。
+    /// The screen coordinates at which the menu opens (the bottom left of the chevron that was
+    /// pressed).
     pub anchor: (i32, i32),
 }
 
 impl BreadcrumbFlyoutPending {
-    /// 押したときと同じタブ・同じ場所のままか（`job_id` の一致を確認した後に使う）。
+    /// Whether it is still the same tab and the same place as when pressed (used after confirming
+    /// that `job_id` matches).
     ///
-    /// 引数はどちらも**現在**の値で、`None`（アクティブタブが取れない／セグメントが消えた）は
-    /// 不一致として扱う。
+    /// Both arguments are **current** values, and `None` (the active tab cannot be obtained / the
+    /// segment vanished) is treated as a mismatch.
     pub fn still_targets(
         &self,
         view_id: Option<crate::application::roles_updater::ViewId>,
@@ -194,82 +233,93 @@ impl BreadcrumbFlyoutPending {
     }
 }
 
-/// パス編集中の入力補完の状態。サブフォルダー補完（#1377）とスキームの入力補助（#1493）が
-/// 同じドロップダウン・同じキーの意味を共有する。
+/// The state of input completion during path editing. Subfolder completion (#1377) and scheme input
+/// assistance (#1493) share the same dropdown and the same meaning of keys.
 ///
-/// 子の一覧は**親の綴りごとに 1 度だけ**取り、同じ親への打鍵はこの一覧を絞り直すだけにする
-/// （打鍵のたびに列挙すると、遅い共有やクラウドでは結果が入力に追いつかない）。
+/// The list of children is fetched **only once per parent spelling**, and typing against the same
+/// parent merely narrows this list again (listing on every keystroke would let the result fall
+/// behind the input on a slow share or cloud).
 pub struct PathCompletionState {
-    /// 列挙している親の綴り（利用者が打ったまま。最後の区切りを含む）。届いた結果を今の入力と
-    /// 照合し、候補の文字列を組む元にもなる。スキームの候補（[`PathListing::Schemes`]）は親を
-    /// 持たないので空。
+    /// The spelling of the parent being listed (as the user typed it; including the last
+    /// separator). The arrived result is checked against the current input, and it is also the base
+    /// from which the candidate strings are built. The scheme candidates ([`PathListing::Schemes`])
+    /// have no parent, so it is empty.
     pub parent_text: String,
-    /// 候補の出どころと取得状況。
+    /// The source of the candidates and the fetch status.
     pub listing: PathListing,
-    /// いまドロップダウンに並べている候補（表示順）。空なら候補を出していない
-    /// （ドロップダウンの中身は履歴・登録フォルダーのまま）。
+    /// The candidates currently lined up in the dropdown (in display order). If empty, no
+    /// candidates are shown (the dropdown's content stays the history and registered folders).
     pub shown: Vec<CompletionRow>,
 }
 
-/// ドロップダウンに並べた補完候補 1 行。
+/// One completion candidate row lined up in the dropdown.
 ///
-/// 行の文字列と確定で書く文字列を分けて持つ。COMBOBOX の行は矢印で選ぶとそのまま EDIT へ写る
-/// ので、スキームの行（`sftp://  —  説明`）は写った文字列のままでは開けない（#1493）。
+/// The row's string and the string written on confirmation are held separately. A COMBOBOX row is
+/// copied to the EDIT as it is when chosen with the arrow keys, so a scheme row (`sftp://  —
+/// description`) cannot be opened as the copied string (#1493).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionRow {
-    /// ドロップダウンの行の文字列（＝矢印で選んだとき EDIT へ写る文字列）。
+    /// The string of the dropdown row (= the string copied to the EDIT when chosen with the arrow
+    /// keys).
     pub row: String,
-    /// 確定（`Tab`・クリック、スキームの行なら `Enter` も）で EDIT へ書く文字列。
+    /// The string written to the EDIT on confirmation (`Tab` or a click, and `Enter` too for a
+    /// scheme row).
     pub accept: String,
 }
 
-/// [`UIComponents::dialog_path_completion`] の控え（#2317）。
+/// The note of [`UIComponents::dialog_path_completion`] (#2317).
 pub struct DialogPathCompletionSlot {
-    /// 結果を転送するダイアログ。
+    /// The dialog to forward the result to.
     pub dialog: windows::Win32::Foundation::HWND,
-    /// 列挙している親の綴り（ダイアログが打ったまま）。ダイアログ側は今の入力と照合する。
+    /// The spelling of the parent being listed (as the dialog typed it). The dialog side checks it
+    /// against its current input.
     pub parent_text: String,
-    /// 投入した列挙ジョブ。完了の照合と取り消しに使う。
+    /// The listing job that was submitted. Used to check the completion and to cancel.
     pub job_id: crate::application::job_manager::JobId,
 }
 
-/// [`PathCompletionState::listing`] の取得状況。
+/// The fetch status of [`PathCompletionState::listing`].
 pub enum PathListing {
-    /// 列挙ジョブの完了待ち。
+    /// Waiting for the completion of the listing job.
     Pending(crate::application::job_manager::JobId),
-    /// 取得済みの子フォルダー名。列挙に失敗した親も空で持つ（同じ親を打鍵のたびに列挙し直さない）。
+    /// The child folder names that were fetched. A parent whose listing failed is also held empty
+    /// (the same parent is not listed again on every keystroke).
     Ready(Vec<String>),
-    /// スキームの入力補助（#1493）。表（`REMOTE_SCHEMES`）から打鍵ごとに同期で絞るので、取得は無い。
+    /// Scheme input assistance (#1493). It is narrowed synchronously on every keystroke from the
+    /// table (`REMOTE_SCHEMES`), so there is no fetch.
     Schemes,
 }
 
-/// 一時的な入力モードの起点（#2216）。
+/// The origin of a temporary input mode (#2216).
 ///
-/// 「同一ディレクトリの refresh（ファイル操作完了・監視）では維持し、別ディレクトリへの
-/// ナビゲーションで畳む」（#644）の基準に、**どのペインのどのタブか**を足したもの。ペイン番号や
-/// タブ番号は同一性にならない（左ペインを畳むと右が 0 へ昇格する。[`PaneId`] のドキュメント）ので
-/// `PaneId` / `ViewId` で持ち、今の `(pane_index, tab_index)` は
-/// [`tab_list::resolve_open`](super::tab_list::resolve_open) で引き直す。
+/// The criterion of "keep it across a refresh of the same directory (file operation completion,
+/// watching), and fold it on navigation to a different directory" (#644), plus **which tab of which
+/// pane**. A pane number or tab number is not an identity (when the left pane is folded, the right
+/// is promoted to 0; see the documentation of [`PaneId`]), so it is held by `PaneId` / `ViewId`,
+/// and the current `(pane_index, tab_index)` is looked up again by
+/// [`tab_list::resolve_open`](super::tab_list::resolve_open).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmnibarOrigin {
-    /// モードを始めたペイン。
+    /// The pane that started the mode.
     pub pane_id: PaneId,
-    /// モードを始めたときそのペインが表示していたタブ。一覧（`list_view`）はタブが持つので、
-    /// 照合語が掛かる先はこのタブの一覧。
+    /// The tab that pane was showing when the mode started. The list (`list_view`) is held by the
+    /// tab, so the list the matching word is applied to is this tab's list.
     pub view_id: ViewId,
-    /// 始めたときのディレクトリ（canonical URL）。起点のタブがこれと違う場所を開いたら
-    /// ナビゲーションと見なして畳む。
+    /// The directory when it started (canonical URL). If the origin tab opens a place different
+    /// from this, it is regarded as navigation and folded.
     pub canonical: String,
 }
 
 impl UIComponents {
-    /// カーソル移動の 3 トグル（#1482, `[navigation]`）を実行時の値へ写す。起動時
-    /// （`WindowState` の初期化）と `SettingsChanged` の両方がここを通る——写し込みの経路を
-    /// 1 本にしておかないと、片方だけ書き足し忘れても型は通り、「再起動しないと効かない」
-    /// 「起動直後は効かない」になる。
+    /// Mirrors the 3 cursor-movement toggles (#1482, `[navigation]`) to runtime values. Both
+    /// startup (the initialization of `WindowState`) and `SettingsChanged` go through here — unless
+    /// the mirroring route is made a single one, forgetting to add to only one side still
+    /// type-checks, and it becomes "it does not take effect without a restart" or "it does not take
+    /// effect right after startup".
     ///
-    /// 端ループはビュー（`ItemListView`、config を持たない）が打鍵のたびに読むプロセス全体の
-    /// フラグ、残り 2 つは窓ごとのキャッシュ（`filter_clear_on_go_up` と同型）。
+    /// The edge loop is a process-wide flag that the view (`ItemListView`, which has no config)
+    /// reads on every keystroke, and the other 2 are per-window caches (of the same type as
+    /// `filter_clear_on_go_up`).
     pub fn apply_cursor_navigation(&mut self, config: &crate::domain::config::AppConfig) {
         crate::presentation::itemviews::item_list_view::set_cursor_wrap(config.wrap_cursor());
         self.side_arrow_go_up = config.side_arrow_goes_up();
@@ -288,7 +338,7 @@ mod tests {
         VirtualPath::from_string(r"C:\Users")
     }
 
-    /// `C:\Users\A` のタブで `C:\Users` のシェブロンを押した状態。
+    /// The state in which the chevron of `C:\Users` was pressed on the tab of `C:\Users\A`.
     fn pending() -> BreadcrumbFlyoutPending {
         BreadcrumbFlyoutPending {
             job_id: JobId::from_raw(7),
@@ -299,8 +349,8 @@ mod tests {
         }
     }
 
-    /// 3 トグル（#1482）が config の値どおりに写る（on → off の往復で、どれか 1 つでも
-    /// 写し忘れれば落ちる）。
+    /// The 3 toggles (#1482) are mirrored exactly as the config values (in an on → off round trip,
+    /// it fails if any one of them is forgotten).
     #[test]
     fn apply_cursor_navigation_mirrors_the_three_toggles() {
         use super::UIComponents;
@@ -338,22 +388,26 @@ mod tests {
 
     #[test]
     fn switching_to_a_tab_that_shares_the_ancestor_is_rejected() {
-        // `C:\Users\A` で押し、完了前に `C:\Users\B` の別タブ／別ペインへ切り替えた場合。
-        // 同じ添字が同じ祖先（`C:\Users`）を指したままなので**パスの照合だけでは通ってしまう**。
-        // 通すと、切り替えた先で押した覚えのないフライアウトが開き、選択もそちらへ適用される。
+        // The case where it was pressed on `C:\Users\A` and, before completion, switched to another
+        // tab / another pane at `C:\Users\B`. The same index still points to the same ancestor
+        // (`C:\Users`), so **a check by path alone would let it through**. If let through, a flyout
+        // the user does not remember pressing opens at the place switched to, and the selection is
+        // also applied there.
         assert!(!pending().still_targets(Some(ViewId(2)), Some(&users())));
     }
 
     #[test]
     fn navigating_the_same_tab_elsewhere_is_rejected() {
-        // 同じタブのまま別階層へ移り、その添字が別の場所を指すようになった場合。
+        // The case where the same tab moved to another level and that index came to point to a
+        // different place.
         let other = VirtualPath::from_string(r"C:\Windows");
         assert!(!pending().still_targets(Some(ViewId(1)), Some(&other)));
     }
 
     #[test]
     fn a_missing_tab_or_segment_is_rejected() {
-        // アクティブタブが取れない／セグメントが溢れて消えたときは採用しない。
+        // When the active tab cannot be obtained / the segment overflowed and vanished, it is not
+        // adopted.
         assert!(!pending().still_targets(None, Some(&users())));
         assert!(!pending().still_targets(Some(ViewId(1)), None));
     }
