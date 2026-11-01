@@ -126,14 +126,14 @@ impl MetadataSortController {
     /// metadata, there are not-yet-scanned rows, and that tab has no in-flight scan. If none needs
     /// metadata, the in-flight scan is canceled. It does not submit during a streaming listing.
     ///
-    /// **The receiver for the pending pattern mark (#2578) is also placed in this one spot.** If a
+    /// **The catcher for the pending pattern mark (#2578) is also placed in this one spot.** If a
     /// wait remains although there is neither a scan nor a streaming listing (zero unscanned
     /// items, or zero readable targets so that no scan was issued), it is applied with the values
     /// available now and consumed. If the wait were left without a scan being issued, a stale
     /// operation would hit new files when files are added later (e.g. when the folder became empty
     /// through a re-listing of the same folder; PR#2616 review). All entries (listing completion,
     /// watcher differences, scan completion and mark confirmation) pass through here, so a
-    /// receiver is not placed per route.
+    /// catcher is not placed per route.
     pub(crate) fn ensure_metadata_scan(
         state: &mut WindowState,
         pane_index: usize,
@@ -275,7 +275,7 @@ impl MetadataSortController {
         // If there is a pending mark (#2578), `list_need` is true, so this is a full scan. The wait
         // is applied on this completion. We reach here only when there is no in-flight scan, so the
         // previous wait target either completed (in which case the wait was applied and is gone) or
-        // was canceled (re-listing, reissue) — either way, the wait target is rebound to the scan
+        // was canceled (re-listing, reissue) — either way, the wait target is re-pointed to the scan
         // just issued. If it were left at the old target, no later completion would ever apply it.
         if let Some(pending) = tab.pending_metadata_mark.as_mut() {
             pending.awaiting = Some(job_id);
@@ -1450,7 +1450,7 @@ mod tests {
             f.tab().pending_metadata_mark.is_some(),
             "a replacement for the same folder does not discard the wait"
         );
-        // The wait target is rebound to the scan issued after the replacement (if it stayed at the
+        // The wait target is re-pointed to the scan issued after the replacement (if it stayed at the
         // canceled old scan, no later completion would ever apply it, and the wait would never be
         // resolved when some file keeps being updated).
         assert_eq!(
