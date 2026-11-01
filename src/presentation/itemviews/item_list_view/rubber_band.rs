@@ -1,70 +1,79 @@
-//! `ItemListView` のラバーバンド（ドラッグ矩形）選択（#838）。
+//! The rubber band (drag rectangle) selection of `ItemListView` (#838).
 //!
-//! 余白で左ボタンを押してドラッグすると選択矩形が伸び、矩形と交差する項目が選択される
-//! （Explorer / KDE Dolphin 相当）。List / Grid 共通で、幾何は
-//! [`Layouter::indices_in_rect`] が、選択集合への反映は
-//! [`ItemListController::on_rubber_band`] が担い、ここは Win32 側の状態遷移
-//! （開始判定・キャプチャ・追従・端の自動スクロール・確定/中断）だけを持つ。
+//! Pressing the left button in the margin and dragging stretches a selection rectangle, and the
+//! items that intersect the rectangle are selected (equivalent to Explorer / KDE Dolphin). It is
+//! common to List / Grid; the geometry is handled by [`Layouter::indices_in_rect`] and reflecting
+//! it into the selection set by [`ItemListController::on_rubber_band`], so this file holds only the
+//! Win32-side state transitions (start decision, capture, following, edge autoscroll,
+//! commit/abort).
 //!
-//! 内部 D&D（#587, [`dnd`](super::dnd)）との切り分けは押下位置で決まる。行の上なら D&D、
-//! 行の無い余白ならラバーバンド。どちらも `DragDetect` で閾値超えを待ってから始めるため、
-//! 閾値未満で離した場合は従来どおり単なるクリック（余白なら選択解除）になる。
+//! The split from internal D&D (#587, [`dnd`](super::dnd)) is decided by the press position. On a
+//! row it is D&D; in the margin where there is no row it is the rubber band. Both wait for
+//! `DragDetect` to pass the threshold before starting, so releasing before the threshold remains a
+//! plain click as before (in the margin, it clears the selection).
 
 use super::*;
 use crate::presentation::itemviews::layouter::rect_from_points;
 use crate::presentation::itemviews::selection_manager::SelectionSnapshot;
 
-/// ラバーバンドの進行状態（#838）。非アクティブなら `active` が `None`。
+/// The progress state of the rubber band (#838). When inactive, `active` is `None`.
 #[derive(Default)]
 pub(super) struct RubberBand {
     pub active: Option<ActiveBand>,
 }
 
-/// 進行中の矩形。座標系の扱いに注意（下のフィールド doc を参照）。
+/// The rectangle in progress. Mind how the coordinate systems are handled (see the field docs
+/// below).
 pub(super) struct ActiveBand {
-    /// 起点の x（クライアント座標）。本ビューは横スクロールを持たないためスクロールの影響を
-    /// 受けない。
+    /// The anchor's x (client coordinates). This view has no horizontal scrolling, so it is not
+    /// affected by scrolling.
     anchor_x: i32,
-    /// 起点の y（ヘッダー直下を 0 とする**コンテンツ座標**）。端の自動スクロールで内容が動いても
-    /// 掴んだ位置が項目に対して固定されるよう、スクロール量を畳み込んで持つ。クライアント座標へ
-    /// 戻すのは [`Self::anchor_client_y`]。
+    /// The anchor's y (**content coordinates**, with just below the header as 0). So that the
+    /// grabbed position stays fixed relative to the items even when the content moves due to edge
+    /// autoscroll, it is held with the scroll amount folded in. Converting back to client
+    /// coordinates is [`Self::anchor_client_y`].
     anchor_content_y: i32,
-    /// 直近のカーソル位置（クライアント座標）。自動スクロールのティックでも使うため保持する。
+    /// The most recent cursor position (client coordinates). Kept because the autoscroll tick uses
+    /// it too.
     cur: POINT,
-    /// Ctrl 併用（加算）のときだけ `Some`。ドラッグ開始時点の選択・チェックを基準に矩形を加える。
+    /// `Some` only with Ctrl held (additive). Adds the rectangle on top of the selection and checks
+    /// at the moment the drag started.
     base: Option<SelectionSnapshot>,
-    /// 中断（Esc / キャプチャ喪失）で戻すための開始時点の選択状態一式。
+    /// The full selection state at the start, to restore on abort (Esc / capture loss).
     restore: SelectionSnapshot,
-    /// 開始時点の並びの版数（[`SelectionManager::structure_epoch`]）。
+    /// The version number of the ordering at the start ([`SelectionManager::structure_epoch`]).
     ///
-    /// `base` / `restore` が持つのは**表示 index** なので、ドラッグ中に行の挿入・削除・並べ替え
-    /// （監視の差分適用・一覧の差し替え・ソート）が起きた時点で別の項目を指すようになる。live
-    /// selection のほうは安定 ID で再マップされるため、ズレるのはこの写しだけ。版数が変わったら
-    /// [`discard`] でドラッグを打ち切る（構造を変える側に「ラバーバンドを覚える」責務を持たせない
-    /// ため、経路を列挙せず `set_count` / `remap` が必ず進めるこの値で検出する）。
+    /// `base` / `restore` hold **display indexes**, so the moment rows are inserted, deleted or
+    /// reordered during the drag (applying a watcher's differential update, replacing the list,
+    /// sorting), they point at different items. The live selection is remapped by stable ID, so
+    /// only this copy goes out of step. When the version number changes, the drag is cut off with
+    /// [`discard`] (so that the side that changes the structure is not given the responsibility to
+    /// "remember the rubber band", it is detected not by enumerating routes but by this value,
+    /// which `set_count` / `remap` always advance).
     structure_epoch: u64,
-    /// 端ホバーの自動スクロール方向（`-1`＝上 / `+1`＝下 / `0`＝停止）。向きが変わった瞬間だけ
-    /// `AUTOSCROLL_TIMER_ID` を張り直す。
+    /// The autoscroll direction for edge hover (`-1` = up / `+1` = down / `0` = stopped).
+    /// `AUTOSCROLL_TIMER_ID` is re-armed only at the moment the direction changes.
     autoscroll_dir: i32,
 }
 
 impl ActiveBand {
-    /// 起点のクライアント y。現在のスクロール量から復元する。
+    /// The anchor's client y. Restored from the current scroll amount.
     fn anchor_client_y(&self, state: &ViewState) -> i32 {
         self.anchor_content_y + state.metrics.header_height - state.layouter.scroll_offset()
     }
 }
 
-/// このビューがラバーバンド進行中か。
+/// Whether this view has a rubber band in progress.
 pub(super) fn is_active(state: &ViewState) -> bool {
     state.rubber.active.is_some()
 }
 
-/// `(x, y)` がラバーバンドを開始できる余白かを返す。
+/// Returns whether `(x, y)` is a margin where the rubber band can start.
 ///
-/// 対象は List / Grid のみ（ツリーは単独選択のビューなので矩形選択を持たない）。行の上
-/// （チェックボックス・`..` を含む）とヘッダー領域は除く。詳細表示で列幅より右の余白は
-/// [`Layouter::hit_test`] が `None` を返すため、ここで余白として拾われる。
+/// Only List / Grid are targets (the tree is a single-selection view, so it has no rectangle
+/// selection). On a row (including the checkbox and `..`) and the header area are excluded. In the
+/// Details view, the margin to the right of the column widths is picked up as a margin here because
+/// [`Layouter::hit_test`] returns `None` for it.
 pub(super) fn can_start(state: &ViewState, x: i32, y: i32) -> bool {
     if !matches!(state.mode, ViewMode::List | ViewMode::Grid) {
         return false;
@@ -75,10 +84,11 @@ pub(super) fn can_start(state: &ViewState, x: i32, y: i32) -> bool {
     state.layouter.hit_test(x, y).is_none()
 }
 
-/// ラバーバンドを開始する。`DragDetect` で閾値超えを確認した後に呼ぶこと。
+/// Starts the rubber band. Call it after `DragDetect` has confirmed the threshold was passed.
 ///
-/// `ctrl` が真なら開始時点の選択へ**加算**するモードで始める（矩形から外れた項目は開始時点の
-/// 状態へ戻る）。偽なら矩形の内容で置き換える。
+/// If `ctrl` is true, it starts in a mode that **adds** to the selection at the start (items that
+/// leave the rectangle return to their state at the start). If false, it replaces the selection
+/// with the contents of the rectangle.
 pub(super) fn begin(hwnd: HWND, x: i32, y: i32, ctrl: bool) {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -95,21 +105,24 @@ pub(super) fn begin(hwnd: HWND, x: i32, y: i32, ctrl: bool) {
             autoscroll_dir: 0,
         });
     }
-    // キーフィルター（`keyboard::navigation`）がビューの `WM_KEYDOWN` より前に Esc を解決するため、
-    // 「ドラッグ中の Esc は終了確認を出さない」はプロセスグローバルで伝える（#587 と同じ仕組み）。
+    // The key filter (`keyboard::navigation`) resolves Esc before the view's `WM_KEYDOWN`, so
+    // "Esc during a drag does not show the exit confirmation" is conveyed through a process global
+    // (the same mechanism as #587).
     set_rubber_band_in_progress(true);
     unsafe {
         SetCapture(hwnd);
     }
-    // 初回の矩形は**押下点ではなく現在のカーソル位置**で作る。`DragDetect` はカーソルが閾値を
-    // 越えるまで待ってから戻るので、この時点でカーソルは既に押下点から離れている。押下点のまま
-    // だと、閾値を越えた直後に離された場合（追従の `WM_MOUSEMOVE` が 1 度も来ない）に 1px の
-    // 矩形で確定してしまい、実際に横切った行を取りこぼす。
+    // Build the first rectangle from **the current cursor position, not the press point**.
+    // `DragDetect` waits until the cursor passes the threshold before returning, so at this point
+    // the cursor has already moved away from the press point. If the press point were used, a
+    // release right after passing the threshold (when the following `WM_MOUSEMOVE` never arrives
+    // even once) would commit a 1px rectangle and miss the rows actually crossed.
     let (cx, cy) = cursor_client(hwnd).unwrap_or((x, y));
     on_mouse_move(hwnd, cx, cy);
 }
 
-/// 現在のカーソル位置をこのビューのクライアント座標で返す。取得できなければ `None`。
+/// Returns the current cursor position in this view's client coordinates. `None` if it cannot be
+/// obtained.
 fn cursor_client(hwnd: HWND) -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe {
@@ -120,24 +133,25 @@ fn cursor_client(hwnd: HWND) -> Option<(i32, i32)> {
     Some((pt.x, pt.y))
 }
 
-/// `ViewState` の借用を手放した**あと**に行う Win32 側の後始末（#838）。
+/// The Win32-side cleanup done **after** releasing the borrow of `ViewState` (#838).
 ///
-/// タイマー API とキャプチャ解放を借用中に呼ばないための受け渡し。とくに `ReleaseCapture` は
-/// **同期で `WM_CAPTURECHANGED` を送る**ため、`&mut ViewState` を持ったまま呼ぶとハンドラーが
-/// `state_mut` で同じ状態への 2 本目の可変参照を作ってしまう。
+/// A hand-off so that the timer API and capture release are not called while borrowed. In
+/// particular, `ReleaseCapture` **synchronously sends `WM_CAPTURECHANGED`**, so calling it while
+/// holding `&mut ViewState` would make the handler create a second mutable reference to the same
+/// state through `state_mut`.
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Post {
-    /// 何もしない。
+    /// Do nothing.
     Nothing,
-    /// 端に入った: 自動スクロールタイマーを張る。
+    /// Entered the edge: arm the autoscroll timer.
     StartScroll,
-    /// 端から出た: 自動スクロールタイマーを止める。
+    /// Left the edge: stop the autoscroll timer.
     StopScroll,
-    /// ドラッグを破棄した: タイマー停止・キャプチャ解放・再描画。
+    /// The drag was discarded: stop the timer, release the capture, repaint.
     Discarded,
 }
 
-/// [`Post`] を実行する。借用スコープを抜けてから呼ぶこと。
+/// Executes a [`Post`]. Call it after leaving the borrow scope.
 fn run_post(hwnd: HWND, post: Post) {
     unsafe {
         match post {
@@ -155,7 +169,8 @@ fn run_post(hwnd: HWND, post: Post) {
             }
             Post::Discarded => {
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
-                // 誘発される `WM_CAPTURECHANGED`→[`cancel`] は `active` が既に `None` なので no-op。
+                // The induced `WM_CAPTURECHANGED`→[`cancel`] is a no-op since `active` is already
+                // `None`.
                 let _ = ReleaseCapture();
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
             }
@@ -163,20 +178,23 @@ fn run_post(hwnd: HWND, post: Post) {
     }
 }
 
-/// ドラッグ中のマウス移動。矩形を更新して選択へ反映し、端では自動スクロールを回す。
+/// Mouse movement during the drag. Updates the rectangle, reflects it in the selection, and runs
+/// autoscroll at the edges.
 pub(super) fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let post = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        // 方向の判定はビュー全体（スクロール量・寸法）を見るため、`active` を可変で掴む前に済ませる。
+        // The direction decision looks at the whole view (scroll amount, dimensions), so do it
+        // before taking `active` mutably.
         let dir = edge_scroll_dir(state, y);
         let Some(band) = state.rubber.active.as_mut() else {
             return;
         };
         band.cur = POINT { x, y };
         let prev_dir = std::mem::replace(&mut band.autoscroll_dir, dir);
-        // 破棄したらタイマーは張らない（`active` が無いのに共有タイマーだけが回り続けるため）。
+        // If discarded, do not arm the timer (otherwise only the shared timer would keep running
+        // with no `active`).
         if apply(hwnd, state) {
             Post::Discarded
         } else if dir != 0 && dir != prev_dir {
@@ -190,8 +208,9 @@ pub(super) fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     run_post(hwnd, post);
 }
 
-/// `AUTOSCROLL_TIMER_ID` の発火をラバーバンドとして処理したなら `true`。進行中でなければ
-/// `false` を返し、呼び出し側は D&D の自動スクロール（[`dnd::on_autoscroll_tick`]）へ回す。
+/// Returns `true` if the firing of `AUTOSCROLL_TIMER_ID` was handled as the rubber band. If none is
+/// in progress it returns `false`, and the caller passes it on to the D&D autoscroll
+/// ([`dnd::on_autoscroll_tick`]).
 pub(super) fn on_autoscroll_tick(hwnd: HWND) -> bool {
     let post = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -201,7 +220,7 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) -> bool {
             return false;
         };
         if dir == 0 {
-            return true; // ラバーバンド中ではあるが端から離れている（タイマーは次の移動で止まる）。
+            return true; // In a rubber band but away from the edge (the timer stops on the next move).
         }
         let cmd = if dir < 0 {
             SB_LINEUP.0 as u32
@@ -209,8 +228,8 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) -> bool {
             SB_LINEDOWN.0 as u32
         };
         handle_vscroll(hwnd, state, cmd);
-        // 内容が動いた＝起点（コンテンツ座標に固定）に対する矩形が伸びる。カーソルは動いていない
-        // ので `cur` はそのまま使う。
+        // The content moved, i.e. the rectangle stretches relative to the anchor (fixed in content
+        // coordinates). The cursor has not moved, so `cur` is used as is.
         if apply(hwnd, state) {
             Post::Discarded
         } else {
@@ -218,18 +237,19 @@ pub(super) fn on_autoscroll_tick(hwnd: HWND) -> bool {
         }
     };
     run_post(hwnd, post);
-    // 通常スクロールと同じ scroll activity として扱い、ロール解決の pause/resume に乗せる。
+    // Treat it as scroll activity, the same as normal scrolling, and put it on the role resolution
+    // pause/resume.
     on_scroll_activity(hwnd);
     true
 }
 
-/// 現在の矩形から選択を作り直し、再描画を要求する。
+/// Rebuilds the selection from the current rectangle and requests a repaint.
 ///
-/// ドラッグ中に一覧の並びが変わっていたら `active` を落として `true`（＝破棄した）を返す。
-/// Win32 側の後始末（タイマー停止・キャプチャ解放）は呼び出し側が借用を手放してから
-/// [`run_post`] で行う。
+/// If the list's ordering changed during the drag, it drops `active` and returns `true` (= it was
+/// discarded). The Win32-side cleanup (stopping the timer, releasing the capture) is done by the
+/// caller with [`run_post`] after releasing the borrow.
 fn apply(hwnd: HWND, state: &mut ViewState) -> bool {
-    // 並びが変わっていたら、この先の `base` / `restore` はもう別の項目を指す。
+    // If the ordering changed, `base` / `restore` from here on already point at different items.
     if take_if_list_changed(state) {
         return true;
     }
@@ -240,39 +260,45 @@ fn apply(hwnd: HWND, state: &mut ViewState) -> bool {
         (band.anchor_x, band.anchor_client_y(state)),
         (band.cur.x, band.cur.y),
     );
-    // 大きな矩形では交差 index が件数ぶんまで膨らむ（1 回の移動ごとに集合を作り直す）。件数に
-    // 比例するのは矩形が実際に覆っている範囲だけで、一覧全体の走査は行わない。
+    // For a large rectangle the intersecting indexes grow up to the item count (the set is rebuilt
+    // on every move). What is proportional to the item count is only the range the rectangle
+    // actually covers; the whole list is not scanned.
     let indices = state.layouter.indices_in_rect(rect);
     let base = band.base.clone();
-    // モデルが未設定（一覧の差し替え直後など）でも矩形は伸ばして描く。選択は変えようがないが、
-    // ここで抜けると再描画されず「ドラッグに反応しない」ように見える。
+    // Even when no model is set (right after the list is replaced, for example), stretch and draw
+    // the rectangle. The selection cannot change, but returning here would skip the repaint and
+    // look like "the drag does not respond".
     if let Some(model) = state.model.as_deref() {
         ItemListController::on_rubber_band(&mut state.selection, model, &indices, base.as_ref());
     }
-    // **戻り値（変わった項目, #1695）は使わず、必ず全面を無効化する。** 矩形そのものが
-    // 前のコマの位置から動いており、選択が 1 件も変わらないコマでも消し跡が残るため。
-    // ここを「変わった項目だけ」に絞ると、選択が変わらない間だけ矩形が伸びない形で壊れる
-    // （`scroll_shift` がラバーバンド中の画素ずらしを禁じているのと同じ理由）。
+    // **Do not use the return value (the changed items, #1695); always invalidate the whole
+    // surface.** The rectangle itself has moved from its position in the previous frame, so a stale
+    // trail remains even in a frame where not a single selection changed. If this were narrowed to
+    // "only the changed items", it would break in a way where the rectangle does not stretch only
+    // while the selection does not change (the same reason `scroll_shift` forbids pixel shifting
+    // during a rubber band).
     //
-    // `InvalidateRect` は `WM_PAINT` をキューに積むだけで再入しないため、借用中でも安全。
+    // `InvalidateRect` only queues `WM_PAINT` and does not re-enter, so it is safe even while
+    // borrowed.
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
     false
 }
 
-/// ドラッグを確定する（`WM_LBUTTONUP`）。選択はそのまま残す。`(x, y)` は離した位置
-/// （クライアント座標）。
+/// Commits the drag (`WM_LBUTTONUP`). The selection is left as is. `(x, y)` is the release
+/// position (client coordinates).
 pub(super) fn finish(hwnd: HWND, x: i32, y: i32) {
     if unsafe { state_mut(hwnd) }.is_none_or(|s| s.rubber.active.is_none()) {
         return;
     }
-    // 離した位置を最後に反映してから畳む。`DragDetect` の直後に離された場合など、追従の
-    // `WM_MOUSEMOVE` を 1 度も受けていないことがあるため（`begin` の初回反映と対）。
+    // Reflect the release position last, then wind down. Because there are cases, such as a release
+    // right after `DragDetect`, where not a single following `WM_MOUSEMOVE` has been received (the
+    // counterpart of the first reflection in `begin`).
     on_mouse_move(hwnd, x, y);
     stop_autoscroll(hwnd);
-    // `ReleaseCapture` は `WM_CAPTURECHANGED`→[`cancel`] を誘発するため、先に状態を畳む
-    // （`cancel` は `active` が `None` なら no-op）。
+    // `ReleaseCapture` induces `WM_CAPTURECHANGED`→[`cancel`], so wind down the state first
+    // (`cancel` is a no-op if `active` is `None`).
     if let Some(state) = unsafe { state_mut(hwnd) } {
         state.rubber.active = None;
     }
@@ -283,21 +309,22 @@ pub(super) fn finish(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// ドラッグを中断する（Esc / キャプチャ喪失）。開始時点の選択・フォーカスへ戻す。
-/// 進行中でなければ何もしない（`ReleaseCapture` 由来の再入で二重実行されても安全）。
+/// Aborts the drag (Esc / capture loss). Returns to the selection and focus at the start. Does
+/// nothing if none is in progress (safe even if executed twice through re-entry caused by
+/// `ReleaseCapture`).
 pub(super) fn cancel(hwnd: HWND) {
-    // `WM_CAPTURECHANGED` は D&D の終了でも届くため、**進行中を確かめてからタイマーへ触れる**。
-    // 先に止めると、ラバーバンドと共有している `AUTOSCROLL_TIMER_ID` を D&D の自動スクロール
-    // 中に横から止めてしまう。
+    // `WM_CAPTURECHANGED` also arrives when a D&D ends, so **confirm one is in progress before
+    // touching the timer**. If it were stopped first, `AUTOSCROLL_TIMER_ID`, which is shared with
+    // the rubber band, would be stopped from the side during D&D autoscroll.
     let was_active = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
         match state.rubber.active.take() {
             Some(band) => {
-                // 並びが変わった後は復元しない（写しは古い表示 index なので、別項目を選択・
-                // チェックしてしまう）。live selection は安定 ID で再マップ済みなのでそのまま
-                // 残すのが正しい。
+                // Do not restore after the ordering has changed (the copy holds old display
+                // indexes, so it would select and check different items). The live selection has
+                // already been remapped by stable ID, so leaving it as is is correct.
                 if band.structure_epoch == state.selection.structure_epoch() {
                     state.selection.restore(&band.restore);
                 }
@@ -310,24 +337,26 @@ pub(super) fn cancel(hwnd: HWND) {
         return;
     }
     set_rubber_band_in_progress(false);
-    // 借用を手放してからタイマーを止める。`ReleaseCapture` はここでは呼ばない: この関数は
-    // キャプチャ喪失後（`WM_CAPTURECHANGED`）か、呼び出し側が解放済みの Esc から来るため、
-    // ここで解放すると**キャプチャを奪った側**のキャプチャを落としかねない。
+    // Stop the timer after releasing the borrow. Do not call `ReleaseCapture` here: this function
+    // comes either after the capture was lost (`WM_CAPTURECHANGED`) or from an Esc where the caller
+    // has already released it, so releasing here could drop the capture of **whoever took the
+    // capture**.
     stop_autoscroll(hwnd);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
 
-/// ドラッグ中に一覧の並びが変わっていたら `active` を落とす（#838）。落としたら `true`。
+/// Drops `active` if the list's ordering changed during the drag (#838). Returns `true` if dropped.
 ///
-/// **現在の選択には触らない。** live selection は安定 ID で再マップ済みで正しく、ズレているのは
-/// `base` / `restore`（開始時点の表示 index の写し）だけだからで、ここで復元・加算すると
-/// ユーザーが見ていない項目を選択・チェックしてしまう（チェックはそのままコピー・削除の対象に
-/// なる）。
+/// **It does not touch the current selection.** The live selection has already been remapped by
+/// stable ID and is correct; only `base` / `restore` (copies of the display indexes at the start)
+/// are out of step, and restoring or adding here would select and check items the user has not
+/// seen (checked items become targets of copy and delete as they are).
 ///
-/// ここでは**状態を落とすだけ**で Win32 には触れない。タイマー停止・キャプチャ解放は
-/// 呼び出し側が借用を手放してから [`run_post`] で行う（`Post::Discarded`）。
+/// Here it **only drops the state** and does not touch Win32. Stopping the timer and releasing the
+/// capture are done by the caller with [`run_post`] after releasing the borrow
+/// (`Post::Discarded`).
 fn take_if_list_changed(state: &mut ViewState) -> bool {
     let changed = state
         .rubber
@@ -341,14 +370,14 @@ fn take_if_list_changed(state: &mut ViewState) -> bool {
     changed
 }
 
-/// 自動スクロールのタイマーを止める。確定・中断の双方から呼ぶ。
+/// Stops the autoscroll timer. Called from both commit and abort.
 fn stop_autoscroll(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
     }
 }
 
-/// 描画用の選択矩形（クライアント座標）。進行中でなければ `None`。
+/// The selection rectangle for drawing (client coordinates). `None` if none is in progress.
 pub(super) fn band_rect(state: &ViewState) -> Option<Rect> {
     let band = state.rubber.active.as_ref()?;
     Some(rect_from_points(
@@ -357,11 +386,13 @@ pub(super) fn band_rect(state: &ViewState) -> Option<Rect> {
     ))
 }
 
-/// クライアント Y 座標に応じた自動スクロール方向（`-1`＝上 / `+1`＝下 / `0`＝停止）。帯幅は 1 行分。
+/// The autoscroll direction for a client Y coordinate (`-1` = up / `+1` = down / `0` = stopped).
+/// The band width is one row.
 ///
-/// [`dnd`](super::dnd) 側の同名判定と違い、**ビューの外へ出た座標も端として扱う**。ラバーバンドは
-/// マウスをキャプチャしており、ビュー外へ引っ張ったままのドラッグでもスクロールを続けたいため
-/// （D&D 側はカーソル直下のビューにしか座標が来ないので、この差は挙動に影響しない）。
+/// Unlike the same-named decision on the [`dnd`](super::dnd) side, it **treats coordinates outside
+/// the view as the edge too**. The rubber band captures the mouse, and scrolling should continue
+/// even when the drag is pulled outside the view (on the D&D side, coordinates only arrive for the
+/// view directly under the cursor, so this difference does not affect behavior).
 fn edge_scroll_dir(state: &ViewState, y: i32) -> i32 {
     if state.layouter.max_scroll_offset() <= 0 {
         return 0;

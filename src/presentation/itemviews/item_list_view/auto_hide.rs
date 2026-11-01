@@ -1,44 +1,52 @@
-//! ペイン幅に応じた列の自動非表示（#1422）。
+//! Automatic hiding of columns according to the pane width (#1422).
 //!
-//! 詳細表示には横スクロールが無く、名前列も固定幅なので、ペインが狭いと右側の列が画面外で
-//! 切れる。そこで列ごとの隠す優先度（[`columns::hide_priority`]）に従い、列幅の合計が
-//! クライアント幅を超えるあいだ、優先度の低い列から（名前列以外を）描画対象から外す。
+//! The Details view has no horizontal scrolling and the Name column also has a fixed width, so a
+//! narrow pane cuts off the columns on the right outside the screen. So, following each column's
+//! hide priority ([`columns::hide_priority`]), while the total column width exceeds the client
+//! width, columns are removed from drawing, starting with the lowest-priority one (never the Name
+//! column).
 //!
-//! 判定規則は [`effective_columns`] の doc を参照。結果は入力（列構成とクライアント幅）だけで
-//! 決まる純関数なので、ペインを広げれば隠れた列は戻り、往復しても状態は残らない。手動の可視
-//! 集合（`visible_columns`）には触れない。クライアント幅 0 は未確定（作成直後など）として
-//! 何も隠さない。
+//! For the decision rules, see the doc of [`effective_columns`]. The result is a pure function of
+//! the input (the column layout and the client width) alone, so widening the pane brings the hidden
+//! columns back, and no state remains after going back and forth. It does not touch the manual
+//! visible set (`visible_columns`). A client width of 0 is treated as undetermined (right after
+//! creation, for example) and hides nothing.
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use super::super::columns;
 use super::super::layouter::ColumnSpec;
 
-/// 列の自動非表示が有効か——**プロセス全体で 1 つ**（`autofit` の `AUTO_FIT` と同じ位置づけ）。
-/// 初期値は設定の既定と同じ定数から取る（起動直後、設定を読み込む前に走るコードが別の既定で
-/// 動かないようにするため。`autofit` の `AUTO_FIT` と同じ, #1422）。
+/// Whether automatic column hiding is enabled — **one per process** (the same standing as
+/// `AUTO_FIT` in `autofit`). The initial value is taken from the same constant as the setting's
+/// default (so that code running right after startup, before the settings are loaded, does not run
+/// with a different default. Same as `AUTO_FIT` in `autofit`, #1422).
 static AUTO_HIDE: AtomicBool = AtomicBool::new(crate::domain::config::DEFAULT_AUTO_HIDE_COLUMNS);
 
-/// 列の自動非表示（#1422）が有効か。
+/// Whether automatic column hiding (#1422) is enabled.
 pub fn auto_hide_columns_enabled() -> bool {
     AUTO_HIDE.load(AtomicOrdering::Relaxed)
 }
 
-/// 列の自動非表示の有効/無効を設定する。起動時の設定反映と、設定ダイアログでの変更時に呼ぶ。
-/// **開いているビューへの反映は呼び出し側の仕事**。
+/// Sets whether automatic column hiding is enabled. Called when the settings are applied at startup
+/// and when they are changed in the settings dialog. **Reflecting the change in the open views is
+/// the caller's job.**
 pub fn set_auto_hide_columns_enabled(enabled: bool) {
     AUTO_HIDE.store(enabled, AtomicOrdering::Relaxed);
 }
 
-/// クライアント幅 `client_width` に収まるよう、隠す列を除いた列構成を返す。
+/// Returns the column layout with the hidden columns removed so that it fits the client width
+/// `client_width`.
 ///
-/// - `client_width <= 0` は未確定として `specs` をそのまま返す。
-/// - 幅の合計が `client_width` 以下（ちょうど等しい場合を含む）ならそのまま。
-/// - 超えていれば、[`columns::hide_priority`] が `Some` の列のうち最も先に隠す（値が最小の）列を
-///   1 つずつ除き、収まるか隠せる列が尽きるまで繰り返す。名前列（`None`）は決して除かない。
-/// - 残った列は元の並び順を保つ。
+/// - `client_width <= 0` is treated as undetermined and returns `specs` as is.
+/// - If the total width is at most `client_width` (including exactly equal), it is returned as is.
+/// - If it exceeds that, among the columns for which [`columns::hide_priority`] is `Some`, the one
+///   to hide first (the one with the smallest value) is removed one at a time, repeating until the
+///   layout fits or the hidable columns run out. The Name column (`None`) is never removed.
+/// - The remaining columns keep their original order.
 ///
-/// 有効/無効の旗（[`auto_hide_columns_enabled`]）はここでは見ない。旗の判定は呼び出し側の責務。
+/// The enabled/disabled flag ([`auto_hide_columns_enabled`]) is not looked at here. Checking the
+/// flag is the caller's responsibility.
 pub(super) fn effective_columns(specs: &[ColumnSpec], client_width: i32) -> Vec<ColumnSpec> {
     let mut kept: Vec<ColumnSpec> = specs.to_vec();
     if client_width <= 0 {
@@ -58,10 +66,11 @@ pub(super) fn effective_columns(specs: &[ColumnSpec], client_width: i32) -> Vec<
     kept
 }
 
-/// テストの間だけ列の自動非表示の有効/無効を固定する RAII ガード（#1422）。
+/// An RAII guard that pins automatic column hiding enabled/disabled only for the duration of a test
+/// (#1422).
 ///
-/// フラグはプロセス全体で 1 つなので、専用の `Mutex` で直列化し、`Drop` で元の値へ戻す
-/// （`autofit::AutoFitGuard` と同じ形）。
+/// The flag is one per process, so access is serialized with a dedicated `Mutex` and the original
+/// value is restored in `Drop` (the same form as `autofit::AutoFitGuard`).
 #[cfg(test)]
 pub(crate) struct AutoHideGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -72,7 +81,8 @@ pub(crate) struct AutoHideGuard {
 impl AutoHideGuard {
     pub(crate) fn set(enabled: bool) -> Self {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        // 別のテストが panic して毒されていても、守っているのは単なる bool なので続行できる。
+        // Even if another test panicked and poisoned it, what it guards is a plain bool, so we can
+        // go on.
         let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = auto_hide_columns_enabled();
         set_auto_hide_columns_enabled(enabled);
@@ -126,7 +136,7 @@ mod tests {
 
     #[test]
     fn hides_lowest_priority_first() {
-        // 合計 612。種類（120）を外して 492、サイズ（100）を外して 392 ≤ 450。
+        // Total 612. Removing Type (120) gives 492; removing Size (100) gives 392 ≤ 450.
         let out = effective_columns(&basic(), 450);
         assert_eq!(ids(&out), vec![NAME, MODIFIED]);
     }
@@ -157,7 +167,7 @@ mod tests {
 
     #[test]
     fn order_is_preserved() {
-        // ゾーン（最優先で隠す）だけが落ち、残りは元の順。
+        // Only Zone (hidden first) drops out; the rest stay in their original order.
         let specs = vec![
             spec(NAME, 240),
             spec(ZONE, 160),

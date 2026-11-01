@@ -1,23 +1,27 @@
-//! `ItemListView` の列定義・列幅永続化・ソート・即時フィルター・行データ問い合わせの公開 API。
+//! The public API of `ItemListView` for column definitions, column width persistence, sorting, the
+//! instant filter and row data queries.
 //!
-//! details 列（#836）・列幅ドラッグ/保存（#834）・ソートパイプライン（#540）・即時フィルター
-//! （#642）・安定 ID / 行データアクセス（`stable_id` / `item_at` / `for_each_item`）を束ねる。
-//! 状態アクセサ・自由関数・定数へは `use super::*` 経由で本体（[`super`]）に依存する。
+//! It bundles the details columns (#836), column width drag/save (#834), the sort pipeline (#540),
+//! the instant filter (#642), and stable ID / row data access (`stable_id` / `item_at` /
+//! `for_each_item`). It depends on the main body ([`super`]) through `use super::*` for state
+//! accessors, free functions and constants.
 
 use super::*;
 use crate::application::item_model::ViewChange;
 
 impl ItemListView {
-    /// 列定義（モードと現在の DPI に応じた列・幅・ラベル）を作り直して反映する。
+    /// Rebuilds and applies the column definitions (the columns, widths and labels according to the
+    /// mode and the current DPI).
     ///
-    /// ネイティブ ListView の `set_columns(theme)` 相当。DPI は `state.dpi` を、ラベルは
-    /// `column_label`（`fl!`）を使うため引数は不要。ツリーモードは名前列をクライアント幅へ追従させる。
+    /// Equivalent to the native ListView's `set_columns(theme)`. It uses `state.dpi` for the DPI
+    /// and `column_label` (`fl!`) for the labels, so no arguments are needed. In tree mode, the
+    /// Name column follows the client width.
     pub fn set_columns(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // 検索結果の「場所」列（#653）の有無・可視カラム（#836）・アイコンサイズ段（#883）は
-        // 現在の表示状態を維持する。
+        // Whether the search results' "Location" column (#653) is present, the visible columns
+        // (#836) and the icon size tier (#883) keep the current display state.
         let mut metrics = build_metrics_for(
             state.mode,
             state.dpi,
@@ -33,23 +37,27 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`columns` はトグル可能な
-    /// 基本列（Name/Size/Type/Modified/Status）の集合で、`None` は既定表示の列へ戻す
-    /// （「状態」列は既定非表示のため外れる, #1105）。Name は必須のため内部で必ず含められ、
-    /// 列順は正準順（Name→Size→Type→Modified→Status）に正規化される。検索結果の「場所」列（#653）は
-    /// 別軸のため本設定では制御しない（現在の表示状態を維持して末尾に付く）。
+    /// Applies the "columns to show (visible columns)" the user chose (#836). `columns` is the set
+    /// of toggleable basic columns (Name/Size/Type/Modified/Status), and `None` returns to the
+    /// default display columns (the "Status" column drops out because it is hidden by default,
+    /// #1105). Name is required, so it is always included internally, and the column order is
+    /// normalized to the canonical order (Name→Size→Type→Modified→Status). The search results'
+    /// "Location" column (#653) is on a separate axis, so this setting does not control it (it
+    /// keeps the current display state and is appended at the end).
     ///
-    /// 列構成のみ変え、件数・スクロール量・選択・モデルは保持する（再列挙は不要。既存の
-    /// `ItemRoles` から各セルテキストを引くだけ）。List モード以外では可視集合を記憶するのみで
-    /// 現在の列（ツリー=名前1列 / グリッド=列無し）は変えない。
+    /// Only the column layout changes; the item count, scroll amount, selection and model are kept
+    /// (no re-enumeration is needed; it just pulls each cell text from the existing `ItemRoles`).
+    /// In modes other than List it only remembers the visible set and does not change the current
+    /// columns (tree = one Name column / grid = no columns).
     pub fn set_visible_columns(&self, visible: Option<Vec<ColumnId>>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // 記憶は正準順・Name 必須で正規化する。既定（全列）は `None` として保持し、TOML/メニューの
-        // 表現とも一致させる。
+        // The remembered value is normalized to the canonical order with Name required. The default
+        // (all columns) is held as `None`, matching the TOML / menu representation too.
         state.visible_columns = visible.map(|cols| normalize_visible_columns(Some(&cols)));
-        // 列を持つのは List モードのみ。Tree/Grid は列構成を変えず記憶だけ更新する。
+        // Only List mode has columns. Tree/Grid do not change the column layout and only update the
+        // remembered value.
         if state.mode != ViewMode::List {
             return;
         }
@@ -61,17 +69,19 @@ impl ItemListView {
             state.icon_size,
             state.label.line_height(),
         );
-        // 可視カラムの切替で列を作り直しても、ユーザーが変更した列幅（#834）を維持する。
+        // Even when the columns are rebuilt by switching the visible columns, keep the column
+        // widths the user changed (#834).
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
         install_metrics(state, metrics, None);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
 
-    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定（未設定）は
-    /// 既定表示の列（Name/Size/Type/Modified。「状態」列は既定非表示, #1105）。検索結果の「場所」列
-    /// （#653）は別軸のため含めない。列選択メニューのチェック状態や、トグルの基準集合として
-    /// 親（`PaneController`）が使う。
+    /// Returns the current effective visible columns (the set of basic columns) in canonical order
+    /// (#836). The default (unset) is the default display columns (Name/Size/Type/Modified; the
+    /// "Status" column is hidden by default, #1105). The search results' "Location" column (#653)
+    /// is not included because it is on a separate axis. The parent (`PaneController`) uses it for
+    /// the check state of the column selection menu and as the base set for toggling.
     pub fn visible_columns(&self) -> Vec<ColumnId> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return default_visible_columns();
@@ -79,9 +89,10 @@ impl ItemListView {
         normalize_visible_columns(state.visible_columns.as_deref())
     }
 
-    /// スクリーン座標 `(screen_x, screen_y)` が List モードの列ヘッダー帯の内側かを返す（#836）。
-    /// 列選択メニュー（ヘッダー右クリック）を出すべきかの判定に親（`WM_CONTEXTMENU`）が使う。
-    /// Tree/Grid モード（ヘッダー無し）や範囲外は `false`。
+    /// Returns whether the screen coordinates `(screen_x, screen_y)` are inside the List mode
+    /// column header band (#836). The parent (`WM_CONTEXTMENU`) uses it to decide whether to show
+    /// the column selection menu (header right-click). `false` for Tree/Grid mode (no header) or
+    /// out of range.
     pub fn point_in_header(&self, screen_x: i32, screen_y: i32) -> bool {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -97,18 +108,20 @@ impl ItemListView {
             x: screen_x,
             y: screen_y,
         };
-        // スクリーン→クライアント変換。失敗（ウィンドウ無効等）は帯外扱い。
+        // Screen→client conversion. A failure (invalid window, etc.) is treated as outside the
+        // band.
         if unsafe { ScreenToClient(self.handle, &mut pt) }.0 == 0 {
             return false;
         }
         pt.y >= 0 && pt.y < header_h && pt.x >= 0 && pt.x < state.layouter.total_columns_width()
     }
 
-    /// スクリーン座標の下にある行の表示 index（#884）。行が無い余白なら `None`。
+    /// The display index of the row under the screen coordinates (#884). `None` for a margin where
+    /// there is no row.
     ///
-    /// コンテキストメニューを「項目に対するもの」と「フォルダーに対するもの（新規作成・貼り付け）」の
-    /// どちらで出すかの判定に使う。選択・フォーカスでは代用できない——余白を右クリックしても
-    /// フォーカス行は動かないため（Explorer は余白なら常にフォルダー向けメニューを出す）。
+    /// Used to decide whether to show the context menu as "for an item" or "for the folder (new,
+    /// paste)". The selection or focus cannot stand in for it — right-clicking a margin does not
+    /// move the focused row (Explorer always shows the folder menu for a margin).
     pub fn index_at_point(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         let mut pt = POINT {
@@ -121,10 +134,11 @@ impl ItemListView {
         state.layouter.hit_test(pt.x, pt.y)
     }
 
-    /// 列ヘッダーのラベルだけを現在のロケールで作り直して再描画する。
+    /// Rebuilds only the column header labels in the current locale and repaints.
     ///
-    /// ネイティブ ListView の `update_column_headers(theme)` 相当（ロケール切替時）。列幅・列構成は
-    /// 変えない。引数 `theme` はネイティブでも未使用のため取らない。
+    /// Equivalent to the native ListView's `update_column_headers(theme)` (on a locale switch). The
+    /// column widths and layout do not change. The `theme` argument is not taken because it is
+    /// unused even in the native one.
     pub fn update_column_headers(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -133,31 +147,34 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// このビューへキーボードフォーカスを移す。
+    /// Moves keyboard focus to this view.
     pub fn set_focus(&self) {
         unsafe {
             let _ = SetFocus(Some(self.handle));
         }
     }
 
-    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示
-    /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
+    /// Internal D&D (#587). If the row at the client coordinates `(x, y)` is a folder row that can
+    /// be dropped on, returns its display index (`..` is excluded). File rows and margins give
+    /// `None` (= a drop onto the current directory).
     pub fn folder_index_at(&self, x: i32, y: i32) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         dnd::list_folder_index_at(state, x, y)
     }
 
-    /// 内部 D&D（#587）。クライアント座標 `(x, y)` のツリーノードハンドルを返す（tree モードのみ）。
+    /// Internal D&D (#587). Returns the tree node handle at the client coordinates `(x, y)` (tree
+    /// mode only).
     pub fn node_at(&self, x: i32, y: i32) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         dnd::tree_node_at(state, x, y)
     }
 
-    /// スクリーン座標の下にあるツリーノードハンドル（#1742）。ノードの無い余白なら `None`。
+    /// The tree node handle under the screen coordinates (#1742). `None` for a margin where there
+    /// is no node.
     ///
-    /// 右クリックメニューの対象決定に使う。`WM_CONTEXTMENU` はスクリーン座標を運ぶので、
-    /// [`node_at`](Self::node_at) との差は `ScreenToClient` だけ。一覧側の
-    /// [`index_at_point`](Self::index_at_point) と対称。
+    /// Used to decide the target of the right-click menu. `WM_CONTEXTMENU` carries screen
+    /// coordinates, so the only difference from [`node_at`](Self::node_at) is `ScreenToClient`. It
+    /// is symmetric with the list side's [`index_at_point`](Self::index_at_point).
     pub fn node_at_point(&self, screen_x: i32, screen_y: i32) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         let mut pt = POINT {
@@ -170,81 +187,90 @@ impl ItemListView {
         dnd::tree_node_at(state, pt.x, pt.y)
     }
 
-    /// 内部 D&D（#587）。確定したドロップ情報を取り出す（取り出すとクリアする）。
+    /// Internal D&D (#587). Takes out the committed drop information (taking it out clears it).
     pub fn take_pending_drop(&self) -> Option<PendingDrop> {
         let state = unsafe { state_mut(self.handle) }?;
         state.dnd.pending_drop.take()
     }
 
-    /// 列ヘッダークリックで確定したソート要求 [`SortSpec`] を取り出す（#540 Phase 2）。
-    /// 取り出すとクリアする。親（`listview_notify_handler`）が `ILVN_HEADER_CLICK` 受信時に呼ぶ。
+    /// Takes out the sort request [`SortSpec`] committed by a column header click (#540 Phase 2).
+    /// Taking it out clears it. The parent (`listview_notify_handler`) calls it on receiving
+    /// `ILVN_HEADER_CLICK`.
     pub fn take_pending_sort(&self) -> Option<SortSpec> {
         let state = unsafe { state_mut(self.handle) }?;
         state.sort.pending.take()
     }
 
-    /// 利用者から見た現在のソート [`SortSpec`]（#1480）。最後に要求したソート
-    /// （背景ソートの完了前でも要求どおり）を優先し、無ければモデルの値を返す。ヘッダーの
-    /// 昇降トグルの基準・メニューのチェック・ソートコマンドの「今の値」はすべてこれを読む。
-    /// ビュー未初期化なら既定（名前・昇順の単一キー）。
+    /// The current sort [`SortSpec`] as the user sees it (#1480). It prefers the last requested
+    /// sort (as requested even before a background sort completes) and otherwise returns the
+    /// model's value. The header's ascending/descending toggle base, the menu check marks and the
+    /// "current value" of the sort commands all read this. If the view is uninitialized, the
+    /// default (a single key of name, ascending).
     pub fn current_sort(&self) -> SortSpec {
         unsafe { state_mut(self.handle) }
             .map(|state| current_sort_of(state))
             .unwrap_or_default()
     }
 
-    /// モデルが実際に持っているソート（要求の記録を見ない）。テストで「要求」と「適用」を
-    /// 区別して観測するための口。モデル未設定なら `None`。
+    /// The sort the model actually has (not looking at the record of the request). An access point
+    /// for observing "requested" and "applied" separately in tests. `None` if no model is set.
     #[cfg(test)]
     pub fn model_sort(&self) -> Option<SortSpec> {
         let state = unsafe { state_mut(self.handle) }?;
         state.model.as_deref().map(|m| m.sort_spec())
     }
 
-    /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
-    /// トグル基準として記録する。記録しないと、背景ソートの完了前にヘッダーを押したとき
-    /// 古い要求を基準に昇降を決めてしまう。
+    /// Records a sort requested through a route other than the header (the sort command, #1480) as
+    /// the toggle base for the next header click. Without recording it, pressing the header before
+    /// a background sort completes would decide ascending/descending from the old request.
     pub fn note_requested_sort(&self, spec: SortSpec) {
         if let Some(state) = unsafe { state_mut(self.handle) } {
             state.sort.requested = Some(spec);
         }
     }
 
-    /// 記録した要求を捨てる（#1480）。背景ソートの結果がタブの非アクティブ化で捨てられたとき、
-    /// 要求だけが残るとメニューのチェックとヘッダーのトグル基準が実際の並びとずれたままになる。
+    /// Discards the recorded request (#1480). When a background sort's result is discarded because
+    /// the tab was deactivated, leaving only the request would keep the menu check marks and the
+    /// header toggle base out of step with the actual order.
     pub fn forget_requested_sort(&self) {
         if let Some(state) = unsafe { state_mut(self.handle) } {
             state.sort.requested = None;
         }
     }
 
-    /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）をこのビューへ適用する。
-    /// `widths` は列 config キー（"name" 等）→ **96dpi 論理 px**。未知キー・場所列キーは無視する。
-    /// 上書きを ViewState に保持し、以後の列再構築（mode 切替・DPI 変更）でも維持する。ナビゲーション
-    /// 完了時に親（`PaneController`）が解決済みの値で呼ぶ。空マップならクリア（全列ハードコード既定）。
+    /// Applies the saved column widths (#834, from `ViewProperties.column_widths`) to this view.
+    /// `widths` maps a column config key ("name", etc.) to **96dpi logical px**. Unknown keys and
+    /// the Location column key are ignored. The overrides are held in the ViewState and kept across
+    /// later column rebuilds (mode switch, DPI change). The parent (`PaneController`) calls it with
+    /// the resolved values when navigation completes. An empty map clears them (all columns use the
+    /// hard-coded defaults).
     pub fn apply_saved_column_widths(&self, widths: &std::collections::BTreeMap<String, i32>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
         let mut overrides = HashMap::new();
         for (key, &w) in widths {
-            // 場所列（#653）は検索専用の別軸で幅を永続化しないため、キーがあっても無視する。
+            // The Location column (#653) is a separate search-only axis whose width is not
+            // persisted, so ignore it even if the key is present.
             if let Some(col) =
                 columns::column_by_config_str(key).filter(|c| *c != columns::LOCATION)
             {
-                // 壊れた値（0・負）を保存値として持ち込まないための床。**実効の下限はここでは
-                // 決まらない**——列ごとの下限は `apply_width_overrides` が device px で当てる
-                // （#1911 の `col_min_width`）。
+                // A floor so that a broken value (0 or negative) is not carried in as a saved
+                // value. **The effective lower bound is not decided here** — the per-column lower
+                // bound is applied in device px by `apply_width_overrides` (`col_min_width` of
+                // #1911).
                 overrides.insert(col, w.max(COL_MIN_WIDTH));
             }
         }
-        // 変化が無ければ再構築を避ける（毎ナビの無駄な invalidate 抑止）。
+        // If nothing changed, avoid rebuilding (suppresses a needless invalidate on every
+        // navigation).
         if state.columns.widths == overrides {
             return;
         }
         state.columns.widths = overrides;
-        // 現在の列定義へ即反映する（List のみ効果あり。Tree/Grid は列が無く実質 no-op）。可視カラム
-        // （#836）のフィルターも尊重したうえで幅を上書きする。
+        // Reflect it immediately in the current column definitions (only List is affected;
+        // Tree/Grid have no columns and it is effectively a no-op). The widths are overridden after
+        // also respecting the visible columns (#836) filter.
         let mut metrics = build_metrics_for(
             state.mode,
             state.dpi,
@@ -260,29 +286,33 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 列 `column` の幅を内容へ合わせる（オートフィット、#1499）。合わせられたら `true`。
+    /// Fits the width of column `column` to its contents (autofit, #1499). Returns `true` if it
+    /// could be fitted.
     ///
-    /// 幅の決め方と実測件数の上限は [`autofit`](super::autofit) を参照。確定した幅は列ドラッグと
-    /// 同じ `pending_widths` に載るので、呼び出し側は [`take_pending_column_widths`] で引き取って
-    /// `ViewProperties.column_widths` へ保存すること（保存しないと次のナビゲーションで消える）。
-    /// ヘッダーを持たない Tree/Grid モード・非表示の列は `false`。
+    /// For how the width is decided and the cap on the number of measured items, see
+    /// [`autofit`](super::autofit). The committed width goes into the same `pending_widths` as a
+    /// column drag, so the caller must take it with [`take_pending_column_widths`] and save it to
+    /// `ViewProperties.column_widths` (if not saved, it disappears on the next navigation).
+    /// `false` for Tree/Grid mode, which has no header, and for hidden columns.
     ///
     /// [`take_pending_column_widths`]: Self::take_pending_column_widths
     pub fn autofit_column(&self, column: ColumnId) -> bool {
         autofit::autofit(self.handle, autofit::Target::One(column))
     }
 
-    /// 表示中の全列の幅を内容へ合わせる（オートフィット、#1499）。詳細は
-    /// [`autofit_column`](Self::autofit_column) と同じ。
+    /// Fits the widths of all displayed columns to their contents (autofit, #1499). The details are
+    /// the same as [`autofit_column`](Self::autofit_column).
     pub fn autofit_all_columns(&self) -> bool {
         autofit::autofit(self.handle, autofit::Target::All)
     }
 
-    /// 常時オートフィット（#1829）の合わせ直しを要求する。設定を on にした直後に呼ぶ。
+    /// Requests a refit for always-on autofit (#1829). Call it right after the setting is turned
+    /// on.
     ///
-    /// 印を立てて即座にデバウンスタイマーを張る（描画を待たない）ので、設定ダイアログで OK を
-    /// 押してから [`autofit::DEBOUNCE_MS`] 後には開いている全タブが合っている。設定が off なら
-    /// 印だけが残り、次に on にしたときの最初の描画で拾われる。
+    /// It sets the mark and arms the debounce timer immediately (without waiting for a paint), so
+    /// [`autofit::DEBOUNCE_MS`] after OK is pressed in the settings dialog, all open tabs are
+    /// fitted. If the setting is off, only the mark remains and is picked up by the first paint the
+    /// next time it is turned on.
     pub fn request_auto_fit(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -291,8 +321,9 @@ impl ItemListView {
         autofit::arm_if_dirty(self.handle, state);
     }
 
-    /// 列の自動非表示（#1422）を今の設定・幅で判定し直す。設定を切り替えた直後に呼ぶ。
-    /// 見える列が変わったときだけ据え直して再描画する。
+    /// Re-decides automatic column hiding (#1422) with the current setting and width. Call it right
+    /// after the setting is switched. Only when the visible columns change does it reseat them and
+    /// repaint.
     pub fn refresh_column_layout(&self) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -303,11 +334,12 @@ impl ItemListView {
         }
     }
 
-    /// スクリーン座標 `(screen_x, screen_y)` の下にある列の安定 ID（#1499）。ヘッダー帯の外・
-    /// Tree/Grid モードは `None`。ヘッダー右クリックのメニューが「押した列」を掴むために使う。
+    /// The stable ID of the column under the screen coordinates `(screen_x, screen_y)` (#1499).
+    /// `None` outside the header band and in Tree/Grid mode. The header right-click menu uses it to
+    /// grab the "column that was pressed".
     ///
-    /// 返すのは並び順 index ではなく安定 ID。メニューを開いている間に可視カラムが変わっても
-    /// 別の列を指さない（#1440）。
+    /// What it returns is a stable ID, not an order index. Even if the visible columns change while
+    /// the menu is open, it does not point to a different column (#1440).
     pub fn column_at_point(&self, screen_x: i32, screen_y: i32) -> Option<ColumnId> {
         let state = unsafe { state_mut(self.handle) }?;
         if state.mode != ViewMode::List || state.metrics.header_height <= 0 {
@@ -329,24 +361,27 @@ impl ItemListView {
         column_id_at(state, index)
     }
 
-    /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。親
-    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に呼び、config へ保存する。
-    /// 値は保存対象列（場所列を除く全列。キーは [`ColumnId::as_str`]）の **96dpi 論理 px**。
+    /// Takes out the column width map (#834) handed to the parent when a column resize is committed
+    /// (taking it out clears it). The parent (`listview_notify_handler`) calls it on receiving
+    /// `ILVN_COLUMN_RESIZED` and saves it to the config. The values are **96dpi logical px** of the
+    /// columns to save (all columns except the Location column; the key is [`ColumnId::as_str`]).
     pub fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
         let state = unsafe { state_mut(self.handle) }?;
         state.columns.pending_widths.take()
     }
 
-    /// 表示順 `index` の安定 ID（フラットモデルは source index）を返す（#540 Phase 2）。
-    /// ソート後に `roles_updater` を新しい表示順で再登録する際、各 `RoleItem.index` を
-    /// 解決済みアイコン（`icon_overrides`）と同じ安定キーへ揃えるために使う。
+    /// Returns the stable ID (the source index for the flat model) of display order `index` (#540
+    /// Phase 2). Used, when `roles_updater` is re-registered in the new display order after a sort,
+    /// to align each `RoleItem.index` to the same stable key as the resolved icons
+    /// (`icon_overrides`).
     pub fn stable_id(&self, index: usize) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         state.model.as_deref().and_then(|m| m.stable_id(index))
     }
 
-    /// 表示順 `index` のアイテムを複製して返す（#625 単一ソース化）。モデルは HWND userdata の
-    /// 背後にあり借用を外へ持ち出せないため、複製を返す。範囲外・モデル未設定なら `None`。
+    /// Returns a clone of the item at display order `index` (#625 single-sourcing). The model sits
+    /// behind the HWND userdata and a borrow cannot be taken outside, so a clone is returned.
+    /// `None` if out of range or no model is set.
     pub fn item_at(&self, index: usize) -> Option<FileItem> {
         let state = unsafe { state_mut(self.handle) }?;
         state
@@ -356,8 +391,9 @@ impl ItemListView {
             .cloned()
     }
 
-    /// 表示順 `index` の行のメタデータ走査状態つきの値を複製して返す（#2578）。範囲外・モデル
-    /// 未設定・値を持たないモデル（ツリー）は `None`。
+    /// Returns a clone of the value, with its metadata scan state, of the row at display order
+    /// `index` (#2578). `None` if out of range, no model is set, or the model has no such value
+    /// (the tree).
     pub fn metadata_at(&self, index: usize) -> Option<crate::application::item_model::MetadataKey> {
         let state = unsafe { state_mut(self.handle) }?;
         state
@@ -367,10 +403,12 @@ impl ItemListView {
             .cloned()
     }
 
-    /// `prefix` 自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
+    /// The list of paths of rows that are `prefix` itself or under it (with a separator boundary)
+    /// (#2250).
     ///
-    /// フラットモデル以外（ツリー）では空。検索結果一覧の `LiveSearchChange::Remove { subtree:
-    /// true, .. }` を、一覧からパスで除くための窓口。
+    /// Empty for anything other than the flat model (the tree). The entry point for removing, by
+    /// path from the list, the search result list's `LiveSearchChange::Remove { subtree: true, ..
+    /// }`.
     pub fn paths_under_any(
         &self,
         prefixes: &std::collections::HashSet<std::path::PathBuf>,
@@ -386,15 +424,17 @@ impl ItemListView {
             .unwrap_or_default()
     }
 
-    /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
-    /// （#625 単一ソース化）。全件複製を避けて反復消費（roles 登録・名前解決・件数集計）する
-    /// ための入口。`f` 内で再度ビューを触ると `state_mut` の二重借用になるため、roles 登録に
-    /// 要る安定 ID（フラットモデルは source index）を引数で渡す。
-    /// 即時フィルター（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。
+    /// Scans all items in display order and passes each `(display index, stable ID, &FileItem)` to
+    /// `f` (#625 single-sourcing). An entry point for consuming iteratively (roles registration,
+    /// name resolution, count aggregation) while avoiding cloning every item. Touching the view
+    /// again inside `f` would double-borrow `state_mut`, so the stable ID needed for roles
+    /// registration (the source index for the flat model) is passed as an argument.
+    /// Scans all items ignoring the instant filter (#642) (#861 folder comparison).
     ///
-    /// フォルダー比較の**相手側**は、絞り込みで隠れているかどうかに関わらずフォルダーに実在する
-    /// 項目でなければならない（[`ItemModel::for_each_unfiltered`] 参照）。表示中の行だけが要る
-    /// 用途は [`for_each_item`](Self::for_each_item) を使うこと。
+    /// The **other side** of a folder comparison must be the items that actually exist in the
+    /// folder, whether or not they are hidden by narrowing (see
+    /// [`ItemModel::for_each_unfiltered`]). For uses that need only the displayed rows, use
+    /// [`for_each_item`](Self::for_each_item).
     pub fn for_each_unfiltered_item(&self, f: &mut dyn FnMut(&FileItem)) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -405,7 +445,7 @@ impl ItemListView {
         model.for_each_unfiltered(f);
     }
 
-    /// フィルターを無視した全項目を安定 ID（source index）つきで回す（#1385）。
+    /// Iterates over all items ignoring the filter, with their stable IDs (source index) (#1385).
     pub fn for_each_unfiltered_item_with_id(&self, f: &mut dyn FnMut(usize, &FileItem)) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -431,29 +471,31 @@ impl ItemListView {
         }
     }
 
-    /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**チェック集合**の 2 本
-    /// まとめて作る。チェックが無い（または `..` だけの）なら 2 本目は `None`。
+    /// Builds the aggregation for the file type summary (#1467) for both the **displayed list** and
+    /// the **check set** together. If nothing is checked (or only `..`), the second is `None`.
     ///
-    /// **数えるのはチェックであってハイライトではない。** 他のコマンドが「選択項目」と呼ぶのは
-    /// チェック集合（`Pane::get_selected_file_items` が見るもの）で、`Space` も
-    /// `Ctrl`/`Shift` クリックもそちらへ入る。対してハイライトは**実質カーソル行**である
-    /// ——一覧を差し替えるたび `select_single(0)` が走り、矢印キーの `move_to(_, false)` も
-    /// `select_single` なので、常に 1 件だけが立っている。ハイライトを数えると「選択項目のみ」が
-    /// 既定でカーソル 1 行だけの表になり、`Space` で選んだ 20 件は 1 件も入らない
-    /// （ステータスバーの「N 個選択」も同じ理由でチェックを数える, #2424。ただしあちらは操作の
-    /// 対象件数なので、チェックが無ければカーソル行 1 件へフォールバックする）。
+    /// **What is counted is the checks, not the highlight.** What other commands call the "selected
+    /// items" is the check set (what `Pane::get_selected_file_items` looks at), and `Space` and
+    /// `Ctrl`/`Shift` clicks all go into it. The highlight, by contrast, is **effectively the
+    /// cursor row** — `select_single(0)` runs every time the list is replaced, and the arrow keys'
+    /// `move_to(_, false)` is also `select_single`, so exactly one is always set. If the highlight
+    /// were counted, "selected items only" would by default be a table of just the one cursor row,
+    /// and the 20 items chosen with `Space` would not be included at all (the status bar's "N
+    /// selected" counts the checks for the same reason, #2424. But that one is the number of
+    /// operation targets, so with no checks it falls back to the one cursor row).
     ///
-    /// `item_at` の複製をせずモデル上の参照だけで畳み込む
-    /// （[`selection_summary`](Self::selection_summary) と同じ作法）。**1 回の `state_mut` で
-    /// 両方を作る**のは、[`for_each_item`](Self::for_each_item) の中から
-    /// [`is_checked`](Self::is_checked) を呼ぶと `state_mut` の二重借用になるためで、
-    /// 呼び出し側で 2 回に分けられる形にはしていない。`checked_indices` の `Vec` 確保は、
-    /// ここがコマンドを押した 1 回しか通らない（選択のたびに走るステータスバーとは違う）ので
-    /// そのまま使う。
+    /// It folds using only references on the model, without cloning via `item_at` (the same manner
+    /// as [`selection_summary`](Self::selection_summary)). **Both are built in a single
+    /// `state_mut`** because calling [`is_checked`](Self::is_checked) from inside
+    /// [`for_each_item`](Self::for_each_item) would double-borrow `state_mut`, so the caller is not
+    /// given a form in which it can be split into two calls. The `Vec` allocation of
+    /// `checked_indices` is used as is, because this is passed through only once, when the command
+    /// is pressed (unlike the status bar, which runs on every selection).
     ///
-    /// 数えるのは**フィルター適用後の表示中の行**である（`for_each_unfiltered` ではない）。
-    /// ステータスバーの件数と食い違わないこと、そして「今見えているものの内訳」が問いだからで、
-    /// 絞り込み中に隠れている項目まで数えると画面と合わない。
+    /// What is counted is **the displayed rows after the filter is applied** (not
+    /// `for_each_unfiltered`). That is because it must not disagree with the status bar's count and
+    /// because the question is "the breakdown of what is visible now"; counting items hidden by
+    /// narrowing would not match the screen.
     pub fn file_type_summaries(
         &self,
     ) -> (
@@ -471,19 +513,23 @@ impl ItemListView {
         };
         let all = summarize((0..model.count()).filter_map(|i| model.item_at(i)));
         let selected = summarize(checked.into_iter().filter_map(|i| model.item_at(i)));
-        // 数えられるものが 1 件も選ばれていないなら「選択なし」と同じ扱いにする（`..` だけを
-        // チェックした状態がここに来る）。空の表へ切り替えられるチェックは出さない。
+        // If not a single countable item is selected, treat it the same as "no selection" (the
+        // state with only `..` checked comes here). Do not offer a check that switches to an empty
+        // table.
         let selected = (!selected.is_empty()).then_some(selected);
         (all, selected)
     }
 
-    /// 一覧エクスポート（#1366）の対象。**チェック集合**に `..` 以外が 1 件でもあればそれを、
-    /// 無ければ**表示中の全行**を表示順で返す。2 つ目の値は前者（チェックから取った）か。
+    /// The targets of the list export (#1366). If the **check set** has even one item other than
+    /// `..`, returns those; otherwise returns **all displayed rows**, in display order. The second
+    /// value is whether it is the former (taken from the checks).
     ///
-    /// ハイライトではなくチェックを見るのは [`file_type_summaries`](Self::file_type_summaries)
-    /// と同じ理由（ハイライトは実質カーソル行で、常に 1 件立っている）。`..` はどちらでも
-    /// 落とす——path が親フォルダー自身なので、書き出すとカレントの外の行が混ざる。
-    /// 全行はフィルター適用後の**見えている行**（画面と同じものを書き出す）。
+    /// It looks at the checks, not the highlight, for the same reason as
+    /// [`file_type_summaries`](Self::file_type_summaries) (the highlight is effectively the cursor
+    /// row, and exactly one is always set). `..` is dropped either way — its path is the parent
+    /// folder itself, so writing it out would mix in a row from outside the current folder. All
+    /// rows means the **visible rows** after the filter is applied (what is written out is the same
+    /// as the screen).
     pub fn export_targets(&self) -> (Vec<crate::domain::FileItem>, bool) {
         use crate::domain::file_system::FileType;
 
@@ -509,10 +555,11 @@ impl ItemListView {
         (pick(&mut (0..model.count())), false)
     }
 
-    /// 表示順を変える共通処理（#540 Phase 2）。スクロール offset を保ち、選択・チェック・フォーカス・
-    /// アンカーを **安定 ID** で再マップして「同じアイテム」へ追従させる（[`apply_diff`](Self::apply_diff)
-    /// と同じ作法）。`mutate` がモデルの表示順を変える。`mutate` が `false` を返した場合
-    /// （フラットモデル以外＝ツリー）は何もしない。
+    /// The common processing that changes the display order (#540 Phase 2). Keeps the scroll offset
+    /// and remaps the selection, checks, focus and anchor by **stable ID** so they follow "the same
+    /// item" (the same manner as [`apply_diff`](Self::apply_diff)). `mutate` changes the model's
+    /// display order. If `mutate` returns `false` (anything other than the flat model = the tree),
+    /// it does nothing.
     fn reorder_with_selection<F>(&self, mutate: F)
     where
         F: FnOnce(&mut dyn ItemModel) -> bool,
@@ -520,9 +567,10 @@ impl ItemListView {
         reorder_with_selection(self.handle, mutate);
     }
 
-    /// グループ表示（#880）の基準を設定する。`None` で解除。基準が変わると表示順と件数
-    /// （折りたたみ）が変わるため、[`reorder_with_selection`] と同じ作法で選択を安定 ID で
-    /// 追従させる。フラットモデル以外（ツリー）では何もしない。
+    /// Sets the criterion for group view (#880). `None` clears it. When the criterion changes, the
+    /// display order and the item count (collapsing) change, so the selection follows by stable ID
+    /// in the same manner as [`reorder_with_selection`]. Does nothing for anything other than the
+    /// flat model (the tree).
     pub fn set_group_role(&self, role: Option<SortRole>) {
         self.reorder_with_selection(|model| {
             if model.as_flat_mut().is_none() {
@@ -531,20 +579,21 @@ impl ItemListView {
             model.set_group_role(role);
             true
         });
-        // 基準が変わればグループの意味そのものが変わる。同じ位置に別のグループが来るので、
-        // 見出しへのキーボードフォーカス（#1292）は範囲検証では守れない——ここで落とす。
+        // When the criterion changes, the meaning of the groups themselves changes. A different
+        // group comes to the same position, so keyboard focus on a heading (#1292) cannot be
+        // protected by range validation — drop it here.
         if let Some(state) = unsafe { state_mut(self.handle) } {
             let _ = group_focus::clear(state);
         }
     }
 
-    /// 現在のグループ表示の基準（#880）。グループ化していなければ `None`。
+    /// The current group view criterion (#880). `None` if not grouped.
     pub fn group_role(&self) -> Option<SortRole> {
         let state = unsafe { state_mut(self.handle) }?;
         state.model.as_deref().and_then(|m| m.group_role())
     }
 
-    /// 即時フィルターがメタデータ条件を含むか（#2572）。モデル無しは偽。
+    /// Whether the instant filter contains a metadata condition (#2572). False with no model.
     pub fn filter_reads_metadata(&self) -> bool {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -555,7 +604,8 @@ impl ItemListView {
             .is_some_and(|m| m.filter_reads_metadata())
     }
 
-    /// 表示中の（`..` 以外の）行に、メタデータが未走査の項目があるか（#2578）。モデル無しは偽。
+    /// Whether the displayed rows (other than `..`) include an item whose metadata is unscanned
+    /// (#2578). False with no model.
     pub fn mark_awaits_metadata(&self) -> bool {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -566,8 +616,9 @@ impl ItemListView {
             .is_some_and(crate::application::item_model::has_unscanned_visible_row)
     }
 
-    /// ソート指定（主キー + 副キー）を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
-    /// 小さい一覧や背景ソートの同期フォールバックで使う。フラットモデル以外では何もしない。
+    /// Applies a sort specification (primary key + secondary key) **synchronously** and rebuilds
+    /// the display order (#540 Phase 2a). Used for small lists and as the synchronous fallback of
+    /// the background sort. Does nothing for anything other than the flat model.
     pub fn set_sort(&self, spec: SortSpec) {
         self.reorder_with_selection(|model| {
             if model.as_flat_mut().is_none() {
@@ -578,16 +629,18 @@ impl ItemListView {
         });
     }
 
-    /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
-    /// `(安定 ID, バイト数)`。**表示順が変わったら `true`**（＝現在のソートがサイズ列だった）。
+    /// Puts the total size of the contents computed on demand (#39) into the comparison key
+    /// (#1426). `sizes` is `(stable ID, byte count)`. **Returns `true` if the display order
+    /// changed** (= the current sort was on the size column).
     ///
-    /// 行が動いた場合は [`set_sort`](Self::set_sort) と同じ作法で、選択・チェック・フォーカス・
-    /// アンカーを安定 ID で追従させ、スクロール offset を保つ。
+    /// If rows moved, in the same manner as [`set_sort`](Self::set_sort), the selection, checks,
+    /// focus and anchor follow by stable ID and the scroll offset is kept.
     ///
-    /// 動かなかった場合（サイズ列で並べ替えていない／測った行が同じ位置に留まった）は、値を
-    /// キーへ書くだけで**後始末を 1 つも行わない**——`reorder_with_selection` は行が動いたときだけ
-    /// 編集中のインラインリネームを畳むので、この経路を通っても入力は消えない。
-    /// フラットモデル以外（ツリー）では何もしない。
+    /// If they did not move (the sort is not on the size column / the measured rows stayed in the
+    /// same position), it only writes the values into the key and **performs no cleanup at all** —
+    /// `reorder_with_selection` collapses an in-progress inline rename only when rows have moved,
+    /// so input is not lost even by going through this route. Does nothing for anything other than
+    /// the flat model (the tree).
     pub fn apply_measured_sizes(&self, sizes: &[(usize, u64)]) -> bool {
         let mut reordered = false;
         self.reorder_with_selection(|model| {
@@ -600,7 +653,8 @@ impl ItemListView {
         reordered
     }
 
-    /// まだメタデータを走査していない行の安定 ID（#1385）。フラットモデル以外では空。
+    /// The stable IDs of rows whose metadata has not been scanned yet (#1385). Empty for anything
+    /// other than the flat model.
     pub fn unscanned_metadata_ids(&self) -> Vec<usize> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
@@ -613,12 +667,13 @@ impl ItemListView {
             .unwrap_or_default()
     }
 
-    /// 全件走査（#1385）で読んだメタデータを比較キーへ載せる。`entries` は `(安定 ID, 値)`。
-    /// **行の並びが変わったら `true`**（＝ソートかグループ化にメタデータを含んでいた）。行が動いたときの
-    /// 選択・フォーカス・スクロールの追従は [`apply_measured_sizes`](Self::apply_measured_sizes) と
-    /// 同じで、何も変わらなければ後始末を一切しない。見出しだけが変わったとき（#2570）はレイアウトを
-    /// 同期するが、編集中のインラインリネームは畳まず `false` を返す（[`apply_view_change`]）。
-    /// フラットモデル以外（ツリー）では何もしない。
+    /// Puts the metadata read by the all-items scan (#1385) into the comparison key. `entries` is
+    /// `(stable ID, value)`. **Returns `true` if the order of the rows changed** (= the sort or the
+    /// grouping involved the metadata). How the selection, focus and scroll follow when rows moved
+    /// is the same as [`apply_measured_sizes`](Self::apply_measured_sizes), and if nothing changed
+    /// no cleanup is done at all. When only the headings change (#2570), the layout is synchronized
+    /// but an in-progress inline rename is not collapsed and `false` is returned
+    /// ([`apply_view_change`]). Does nothing for anything other than the flat model (the tree).
     pub fn apply_item_metadata(
         &self,
         entries: &[(
@@ -637,17 +692,20 @@ impl ItemListView {
         change == ViewChange::Rows
     }
 
-    /// 自然順ソート（#1357）の切り替えを適用して表示順を再構築する。設定ダイアログでの変更を
-    /// 開いている一覧・ツリーへ即時反映する経路で使う。
+    /// Applies a switch of natural-order sorting (#1357) and rebuilds the display order. Used on
+    /// the route that reflects a change in the settings dialog immediately in the open list and
+    /// tree.
     ///
-    /// フラットモデルとツリーモデルの**両方**に効く（`set_sort` と違いツリーで打ち切らない）。
-    /// 左ペインのツリーも同じ規則で並んでおり、片方だけ切り替わると一覧とツリーで並びが
-    /// 食い違って見える。値が変わらなければモデル側が `false` を返して再整列は起きない。
+    /// It affects **both** the flat model and the tree model (unlike `set_sort`, it does not stop
+    /// at the tree). The tree in the left pane is ordered by the same rule, and if only one side
+    /// switched, the order would look inconsistent between the list and the tree. If the value does
+    /// not change, the model side returns `false` and no re-sort occurs.
     ///
-    /// 選択の追い方がモデル種別で違うため経路を分ける。フラットは安定 ID（source index）で
-    /// 再マップできるが、**ツリーの安定 ID は表示 index 恒等**（アイコンキャッシュのキーが
-    /// それに依存している, #548）で、並べ替えの前後を結べない。ツリーは展開/折り畳みと同じく
-    /// ノードハンドルで退避・復元する。
+    /// The route is split because how the selection is followed differs by model kind. The flat
+    /// model can be remapped by stable ID (source index), but **the tree's stable ID is identical
+    /// to its display index** (the icon cache key depends on it, #548), so it cannot link before
+    /// and after a sort. The tree is set aside and restored by node handle, the same as expand /
+    /// collapse.
     pub fn set_natural_sort(&self, natural: bool) {
         if self.is_tree_mode_model() {
             self.set_natural_sort_tree(natural);
@@ -656,16 +714,16 @@ impl ItemListView {
         self.reorder_with_selection(|model| model.set_natural_sort(natural));
     }
 
-    /// モデルがツリーか。
+    /// Whether the model is the tree.
     fn is_tree_mode_model(&self) -> bool {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
             .is_some_and(|m| m.as_tree().is_some())
     }
 
-    /// ツリーモデルへ自然順の切り替えを適用する（[`set_node_expanded`] と同じ作法）。
+    /// Applies a natural-order switch to the tree model (the same manner as [`set_node_expanded`]).
     fn set_natural_sort_tree(&self, natural: bool) {
-        // 並べ替えで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        // A sort shifts the display indexes. Collapse an in-progress inline rename (#1050).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -687,15 +745,16 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキーと表示順のスナップショットを取り出す。
-    /// フラットモデルのみ `Some`（ツリーは同期ソート）。
+    /// Takes out a snapshot of the current key and display order for the background sort (#540
+    /// Phase 2b route B). `Some` only for the flat model (the tree sorts synchronously).
     pub fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
         let state = unsafe { state_mut(self.handle) }?;
         state.model.as_deref().and_then(|m| m.sort_snapshot())
     }
 
-    /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。
-    /// 選択・スクロールは [`set_sort`](Self::set_sort) と同じく安定 ID で保持する。
+    /// Applies the new display order `order` computed by the background sort (#540 Phase 2b route
+    /// B). The selection and scroll are kept by stable ID, the same as
+    /// [`set_sort`](Self::set_sort).
     pub fn apply_sorted_order(&self, spec: SortSpec, order: Vec<usize>) {
         self.reorder_with_selection(move |model| {
             if model.as_flat_mut().is_none() {
@@ -706,29 +765,34 @@ impl ItemListView {
         });
     }
 
-    /// 即時フィルター（#642）の照合語を適用する。非該当行を隠す。`query` が空 / `None` のとき解除。
-    /// フラットモデル以外では何もしない。
+    /// Applies the matching word of the instant filter (#642). Hides non-matching rows. Clears it
+    /// when `query` is empty / `None`. Does nothing for anything other than the flat model.
     ///
-    /// 選択・チェック・フォーカスは**安定 ID 空間のバックアップ**で保持する。`reorder_with_selection`
-    /// と違い、フィルターは項目を「隠す」ため `visible_index_of=None` の選択が出る。これを毎回
-    /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルター中は「フィルターが無い
-    /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
+    /// The selection, checks and focus are kept in a **backup in stable ID space**. Unlike
+    /// `reorder_with_selection`, the filter "hides" items, so selections with
+    /// `visible_index_of=None` appear. If these were dropped every time, they could not be restored
+    /// on clearing (the hidden selection would be lost). So while filtering, "the whole selection
+    /// as if there were no filter" is kept in `filter_sel_backup` by stable ID and restored to all
+    /// items on clearing.
     pub fn set_filter(&self, query: Option<&str>) {
         self.set_filter_impl(query, false);
     }
 
-    /// [`set_filter`](Self::set_filter) と同じだが、フォルダーを照合から免除して常に表示する
-    /// （#1347 保持フィルター用、#2229）。保持中に `*.jpg` のようなマスクを掛けてもフォルダーへ
-    /// 辿り・選ぶ導線を残すため。選択退避・復元は `set_filter` と共通。
+    /// The same as [`set_filter`](Self::set_filter), but exempts folders from matching and always
+    /// shows them (for the held filter of #1347, #2229). This keeps a route to reach and select
+    /// folders even when a mask such as `*.jpg` is applied while held. The selection set-aside and
+    /// restore are shared with `set_filter`.
     pub fn set_held_filter(&self, query: &str) {
         self.set_filter_impl(Some(query), true);
     }
 
-    /// ツリーの絞り込み照合語を設定する（`None` / 空で解除 #1447）。
+    /// Sets the tree's narrowing matching word (`None` / empty clears it, #1447).
     ///
-    /// 展開状態は変えない。選択は前の選択ノードが絞り込み後も表示されていれば保ち、無ければ
-    /// 解除する。祖先への着地（`restore_selection_to_node`）は使わない——絞り込みで無関係な
-    /// 祖先へ選択を移さないため。ナビ通知（`ILVN_TREE_SELECTION_CHANGED`）も出さない。
+    /// The expansion state does not change. The selection is kept if the previously selected node
+    /// is still displayed after narrowing, and cleared otherwise. Landing on an ancestor
+    /// (`restore_selection_to_node`) is not used — so that narrowing does not move the selection to
+    /// an unrelated ancestor. The navigation notification (`ILVN_TREE_SELECTION_CHANGED`) is not
+    /// sent either.
     pub fn set_tree_filter(&self, query: Option<&str>) {
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -761,28 +825,31 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ツリーが絞り込み中か（#1447）。
+    /// Whether the tree is being narrowed (#1447).
     pub fn tree_filter_active(&self) -> bool {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
             .is_some_and(|m| m.as_tree().is_some() && m.is_filtered())
     }
 
-    /// `set_filter` / `set_held_filter` の共通本体（#2229）。
+    /// The common body of `set_filter` / `set_held_filter` (#2229).
     fn set_filter_impl(&self, query: Option<&str>, keep_dirs: bool) {
-        // 絞り込みで行が隠れると編集中の表示 index が別項目を指す。畳む（#899）。
+        // When narrowing hides rows, the display index being edited points to a different item.
+        // Collapse it (#899).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // フラットモデルのみ対応（ツリーは [`set_tree_filter`](Self::set_tree_filter) #1447）。
+        // Only the flat model is supported (the tree uses
+        // [`set_tree_filter`](Self::set_tree_filter),
+        // #1447).
         if state.model.as_deref().and_then(|m| m.as_tree()).is_some() || state.model.is_none() {
             return;
         }
 
         let entering = query.map(|q| !q.trim().is_empty()).unwrap_or(false);
 
-        // 適用前モデル基準で現在の可視選択を安定 ID 化する。
+        // Turn the current visible selection into stable IDs, based on the pre-apply model.
         let cur = {
             let model = state.model.as_deref();
             let to_sids = |idxs: Vec<usize>| -> Vec<usize> {
@@ -804,11 +871,12 @@ impl ItemListView {
             }
         };
 
-        // backup = フィルターが無いものとした全選択（安定 ID）。
-        // 「前 backup のうち現在不可視のもの（隠れた選択）」＋「現在の可視選択」の和を取る。
-        // これで (a) 隠れた選択の保持、(b) フィルター中の新規選択の保持、(c) 可視項目の選択解除の反映、
-        // のすべてを満たす。解除時（entering=false）も同じマージを行い、フィルター中に新規選択した
-        // 項目を取りこぼさない。
+        // backup = the whole selection as if there were no filter (stable IDs). Take the union of
+        // "the part of the previous backup that is currently invisible (the hidden selection)" and
+        // "the current visible selection". This satisfies all of (a) keeping the hidden selection,
+        // (b) keeping new selections made while filtering, and (c) reflecting the deselection of
+        // visible items. On clearing (entering=false) the same merge is done, so items newly
+        // selected while filtering are not missed.
         let backup: FilterSelBackup = {
             let prev = state.filter_sel_backup.take().unwrap_or_default();
             let m = state.model.as_deref();
@@ -831,10 +899,12 @@ impl ItemListView {
                 anchor: cur.anchor.or(prev.anchor),
             }
         };
-        // フィルター継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
+        // Keep the backup only while the filter continues. Discard it on clearing (the selection
+        // has been restored to all items).
         state.filter_sel_backup = entering.then(|| backup.clone());
 
-        // フィルターをモデルへ適用。keep_dirs（保持フィルター, #2229）ならフォルダーを常に表示する。
+        // Apply the filter to the model. With keep_dirs (the held filter, #2229), folders are
+        // always shown.
         if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
             match query {
                 Some(q) if keep_dirs => flat.set_filter_keeping_dirs(q),
@@ -842,8 +912,9 @@ impl ItemListView {
             }
         }
 
-        // backup の安定 ID を新しい表示 index へ再マップ（不可視は None で脱落）。解除時は全件が
-        // 可視になるため、隠していた選択もここで復元される。
+        // Remap the backup's stable IDs to the new display indexes (invisible ones drop out as
+        // None). On clearing, all items become visible, so the selection that was hidden is also
+        // restored here.
         let count = state.model.as_deref().map_or(0, |m| m.count());
         let m2 = state.model.as_deref();
         let to_idx = |sids: &[usize]| -> Vec<usize> {
@@ -868,7 +939,7 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 即時フィルターが有効か（#642）。
+    /// Whether the instant filter is active (#642).
     pub fn filter_active(&self) -> bool {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -876,7 +947,8 @@ impl ItemListView {
         state.model.as_deref().is_some_and(|m| m.is_filtered())
     }
 
-    /// フィルターを無視した `..` を除く全件数（状態バー「N / M」表示の分母 M, #642）。
+    /// The total item count excluding `..`, ignoring the filter (the denominator M of the status
+    /// bar's "N / M" display, #642).
     pub fn total_item_count(&self) -> usize {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return 0;
@@ -884,14 +956,16 @@ impl ItemListView {
         state.model.as_deref().map_or(0, |m| m.total_count())
     }
 
-    /// ビュー内プレースホルダー（#897）の状態を設定する。
+    /// Sets the state of the in-view placeholder (#897).
     ///
-    /// コントローラーが列挙のライフサイクル（開始 → `Loading`、完了 → `EmptyFolder` /
-    /// `NoSearchResults` / `None`、失敗 → `Error`）に応じて呼ぶ。行が 1 件でもあれば
-    /// 描画側が黙るため、件数を気にせず「状態」だけを伝えてよい。フィルター 0 件は
-    /// ビュー側がモデルから導出するのでここでは扱わない。
+    /// The controller calls it according to the enumeration lifecycle (start → `Loading`,
+    /// completion → `EmptyFolder` / `NoSearchResults` / `None`, failure → `Error`). If there is
+    /// even one row, the drawing side stays silent, so only the "state" needs to be conveyed
+    /// without worrying about the item count. A filter with 0 matches is derived from the model by
+    /// the view side, so it is not handled here.
     ///
-    /// 値が変わったときだけ再描画する（自動 refresh のたびに全面再描画しない）。
+    /// Repaints only when the value changes (does not repaint the whole surface on every automatic
+    /// refresh).
     pub fn set_placeholder(&self, placeholder: ViewPlaceholder) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -904,11 +978,12 @@ impl ItemListView {
     }
 }
 
-/// [`ItemListView::reorder_with_selection`] の本体（ウィンドウハンドル版）。
+/// The body of [`ItemListView::reorder_with_selection`] (the window handle version).
 ///
-/// `WndProc` 側（グループ見出しのクリック, #880）からも呼ぶため、`&self` メソッドではなく
-/// ハンドルを取る自由関数にしてある。選択の退避・再マップを 2 か所へ書くと、片方だけが
-/// 「畳んで消えた項目の選択を落とす」といった食い違いを起こす。
+/// It is also called from the `WndProc` side (clicking a group heading, #880), so it is a free
+/// function that takes the handle rather than a `&self` method. If the selection set-aside and
+/// remap were written in two places, only one of them would diverge, for example in "dropping the
+/// selection of items that vanished by collapsing".
 pub(super) fn reorder_with_selection<F>(handle: HWND, mutate: F)
 where
     F: FnOnce(&mut dyn ItemModel) -> bool,
@@ -922,25 +997,30 @@ where
     });
 }
 
-/// [`reorder_with_selection`] の一般形。`mutate` が表示の変わり方（[`ViewChange`]）を返す。
+/// The general form of [`reorder_with_selection`]. `mutate` returns how the display changed
+/// ([`ViewChange`]).
 ///
-/// [`ViewChange::Layout`]（行の並びは同じで見出しだけが変わった, #2570）は、可視 index と行の
-/// 対応が保たれるので**編集中のインラインリネームを畳まない**。見出しの増減で行の縦位置は
-/// ずれうるので、レイアウトを同期した後に EDIT を新しい行位置へ追従させる（PR#2576 レビュー）。
+/// For [`ViewChange::Layout`] (the row order is the same and only the headings changed, #2570), the
+/// correspondence between visible indexes and rows is preserved, so it **does not collapse an
+/// in-progress inline rename**. Adding or removing headings can shift rows vertically, so after
+/// synchronizing the layout, the EDIT is made to follow the new row position (PR#2576 review).
 ///
-/// 即時フィルター中（`filter_sel_backup` あり）は、**変更前に不可視だった**バックアップ側の選択・
-/// チェックも再マップの候補へ足す（#2572）。メタデータ条件は走査完了で初めて行が現れるため、
-/// 現れた行のマークを足さないと、未チェックで現れたあとフィルター解除の合流（前 backup の不可視分
-/// ＋現在の可視選択）からも落ちて失われる。変更前に可視だった分は足さない（フィルター中に
-/// 利用者が外した選択を復活させない）。まだ不可視のものは `to_idx` で自然に落ちる。
-/// `filter_sel_backup` 自体は書き換えない。
+/// While the instant filter is active (`filter_sel_backup` present), the backup-side selection and
+/// checks that were **invisible before the change** are also added to the remap candidates (#2572).
+/// A metadata condition makes rows appear only once the scan completes, so unless the marks of the
+/// rows that appeared are added, they appear unchecked and are then also dropped from the merge on
+/// clearing the filter (the invisible part of the previous backup + the current visible selection)
+/// and lost. The part that was visible before the change is not added (so a selection the user
+/// removed while filtering is not revived). Those still invisible drop out naturally in `to_idx`.
+/// `filter_sel_backup` itself is not rewritten.
 pub(super) fn apply_view_change<F>(handle: HWND, mutate: F)
 where
     F: FnOnce(&mut dyn ItemModel) -> ViewChange,
 {
-    // 変更前の選択状態を安定 ID で退避してから適用する（並べ替えで全 index がずれるため、
-    // 退避は必ず `mutate` の前）。`mutate` が `Unchanged`（フラットモデル以外／並びが変わらな
-    // かった）なら**ここで終わり**——後始末は 1 つも行わない。
+    // Set aside the selection state before the change by stable ID, then apply (a sort shifts every
+    // index, so the set-aside must always come before `mutate`). If `mutate` is `Unchanged`
+    // (anything other than the flat model / the order did not change), **it ends here** — no
+    // cleanup is done at all.
     let Some((change, mut sel_sids, mut chk_sids, cur_sid, anc_sid, hidden_sel, hidden_chk)) = ({
         let Some(state) = (unsafe { state_mut(handle) }) else {
             return;
@@ -982,13 +1062,14 @@ where
         return;
     };
 
-    // 並べ替えで全 index がずれるので、編集中のインラインリネーム（#899）は畳む。
+    // A sort shifts every index, so collapse an in-progress inline rename (#899).
     //
-    // **畳むのは行が実際に動いたときだけ**（#1426）。`mutate` の前に無条件で畳むと、並びを 1 つも
-    // 変えなかった呼び出し——計算済みフォルダーサイズの反映で位置が変わらなかった、自然順の
-    // 設定が同値だった、見出しだけが変わった（#2570）——でも入力中の改名が黙って捨てられる。
-    // `state` の借用を手放してから呼ぶこと（`inline_edit::finish` が自分で取り直す）。取り消しは
-    // 表示 index を見ないので、並べ替えた後に呼んでも結果は変わらない。
+    // **Collapse only when rows actually moved** (#1426). Collapsing unconditionally before
+    // `mutate` would silently throw away a rename being typed even in calls that changed no order
+    // at all — where applying a computed folder size did not change positions, where the
+    // natural-order setting had the same value, or where only the headings changed (#2570). Call it
+    // after releasing the borrow of `state` (`inline_edit::finish` re-takes it itself). Canceling
+    // does not look at the display index, so calling it after the sort gives the same result.
     if change == ViewChange::Rows {
         inline_edit::cancel(handle);
     }
@@ -996,8 +1077,9 @@ where
     let Some(state) = (unsafe { state_mut(handle) }) else {
         return;
     };
-    // 退避した安定 ID を新しい表示 index へ再マップする。グループを畳んで可視 index から
-    // 消えた項目は `visible_index_of` が `None` を返し、選択から自然に脱落する（#880）。
+    // Remap the set-aside stable IDs to the new display indexes. Items that vanished from the
+    // visible indexes by collapsing a group get `None` from `visible_index_of` and drop out of the
+    // selection naturally (#880).
     for (dst, extra) in [(&mut sel_sids, hidden_sel), (&mut chk_sids, hidden_chk)] {
         for s in extra {
             if !dst.contains(&s) {
@@ -1021,23 +1103,25 @@ where
         .selection
         .remap(count, selected, checked, current, anchor);
 
-    // 件数とグループ行構成を同期し、offset を保ったままスクロールバー・描画を更新する。
+    // Synchronize the item count and the group row layout, and update the scroll bar and drawing
+    // while keeping the offset.
     sync_model_layout(state);
     update_scrollbar(handle, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(handle), None, false);
     }
     if change == ViewChange::Layout {
-        // 見出しの増減で編集中の行の縦位置が動きうる。`state` の借用はここで終わっている。
+        // Adding or removing headings can move the vertical position of the row being edited. The
+        // borrow of `state` has ended by here.
         inline_edit::reposition(handle);
     }
 }
 
-/// グループ見出し行のクリックで折りたたみ/展開を反転する（#880）。見出し行でなければ `false` を
-/// 返し、呼び出し側は通常の行クリック処理へ進む。
+/// Toggles collapse/expand with a click on a group heading row (#880). If it is not a heading row,
+/// returns `false` and the caller proceeds to the normal row click handling.
 ///
-/// 折りたたみは可視 index 空間そのものを変えるため、選択の追従は
-/// [`reorder_with_selection`] と共用する。
+/// Collapsing changes the visible index space itself, so selection following is shared with
+/// [`reorder_with_selection`].
 pub(super) fn toggle_group_header_at(handle: HWND, x: i32, y: i32) -> bool {
     let Some(g) =
         (unsafe { state_mut(handle) }).and_then(|state| state.layouter.hit_test_group_header(x, y))

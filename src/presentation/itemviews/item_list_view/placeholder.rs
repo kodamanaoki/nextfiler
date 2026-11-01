@@ -1,16 +1,21 @@
-//! ビュー内プレースホルダー（#897）— 行が 1 件も無いときに「なぜ空なのか」を中央へ描く。
+//! In-view placeholder (#897) — when there is not a single row, draws "why it is empty" in the
+//! center.
 //!
-//! 一覧が 0 件のとき、従来は背景一色で「空フォルダー」「列挙中」「エラー」「フィルター 0 件」の
-//! 区別が付かなかった。ここでは Fluent グリフ＋一行メッセージを行領域の中央へ描いて区別する。
+//! When the list had 0 items, it used to be a plain background, with no way to tell "empty folder",
+//! "enumerating", "error" and "filter with 0 matches" apart. Here a Fluent glyph plus a one-line
+//! message is drawn in the center of the row area to tell them apart.
 //!
-//! 状態の出どころは 2 系統ある:
+//! The state comes from two sources:
 //!
-//! - [`ViewPlaceholder`][]: コントローラーが列挙のライフサイクル（開始/完了/失敗）に応じて
-//!   [`ItemListView::set_placeholder`](super::ItemListView::set_placeholder) で伝える。
-//! - フィルター 0 件: [`ItemModel::is_filtered`][] から**ビュー側で導出**する。即時フィルター（#642）
-//!   はビュー内で完結する操作で、コントローラーを経由せずモデルの可視件数が変わるため。
+//! - [`ViewPlaceholder`][]: the controller conveys it with
+//!   [`ItemListView::set_placeholder`](super::ItemListView::set_placeholder) according to the
+//!   enumeration lifecycle (start / completion / failure).
+//! - Filter with 0 matches: **derived on the view side** from [`ItemModel::is_filtered`][]. The
+//!   instant filter (#642) is an operation that completes inside the view, and the model's visible
+//!   count changes without going through the controller.
 //!
-//! 描画するかどうかの判定は [`resolve`] に純関数として切り出してある（Win32 非依存でテスト可能）。
+//! The decision of whether to draw is split out as the pure function [`resolve`] (testable without
+//! Win32).
 
 use super::*;
 
@@ -19,41 +24,45 @@ use crate::domain::file_system::FileType;
 use crate::presentation::glyph_icon;
 use windows::Win32::Graphics::Gdi::DT_CALCRECT;
 
-/// コントローラーがビューへ伝える「一覧が空である理由」（#897）。
+/// The "reason the list is empty" that the controller conveys to the view (#897).
 ///
-/// 実際に描くかどうかは行数次第で、[`resolve`] が最終判断する。項目が 1 件でもあれば
-/// どの値でもプレースホルダーは描かれない。
+/// Whether it is actually drawn depends on the row count, and [`resolve`] makes the final decision.
+/// If there is even one item, no placeholder is drawn whatever the value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ViewPlaceholder {
-    /// 未設定 / 通常表示。0 件でも何も描かない。
+    /// Unset / normal display. Draws nothing even with 0 items.
     #[default]
     None,
-    /// 列挙中（ストリーミングの初回バッチ未着）。初回バッチ到着・完了・失敗のいずれかで解除される。
+    /// Enumerating (the first batch of the streaming has not arrived). Cleared by any of: the first
+    /// batch arriving, completion, or failure.
     Loading,
-    /// 列挙が完了して中身が 0 件だった（通常のフォルダー）。
+    /// Enumeration completed and there were 0 items (an ordinary folder).
     EmptyFolder,
-    /// 検索（`search://`）が完了してヒット 0 件だった。
+    /// A search (`search://`) completed with 0 hits.
     NoSearchResults,
-    /// シェルの「ネットワーク」の列挙が完了して 0 件だった（#1489）。ネットワーク探索が無効
-    /// （Public プロファイル等）だと Explorer でも空になるので、「空です」でなく理由の候補と
-    /// `\\サーバー名` を直接開く道を案内する。
+    /// Enumeration of the shell's "Network" completed with 0 items (#1489). When network discovery
+    /// is disabled (Public profile, etc.) it is empty in Explorer too, so instead of "This folder
+    /// is empty" it shows candidate reasons and the way to open `\\servername` directly.
     NoNetworkHosts,
-    /// `wpd://` のデバイスのルートの列挙が 0 件で完了した。画面ロック中に挿した Android 端末は
-    /// ストレージを見せない（#2766、実測）。カード無しの PTP カメラなど正当に空もあるので、
-    /// 「空です」でも断定でもなく、候補と次の一手（ロック解除・「ファイル転送」・F5）を案内する。
+    /// Enumeration of a `wpd://` device root completed with 0 items. An Android device plugged in
+    /// while the screen is locked does not expose its storage (#2766, measured). Some are
+    /// legitimately empty, such as a PTP camera without a card, so instead of "This folder is
+    /// empty" or an assertion it shows the candidates and the next steps (unlock, "File transfer",
+    /// F5).
     NoDeviceStorage,
-    /// 列挙が失敗した。要因は `AppError` の**メッセージキーと引数**で持つ（#1652）。
+    /// Enumeration failed. The cause is held as the `AppError` **message key and arguments**
+    /// (#1652).
     ///
-    /// 解決済みの文字列を持たないのは、**この値が再描画のたびに読まれる**から。文字列で
-    /// 持つと、言語を切り替えても古い言語のまま貼り付いたままになる（`AppError` そのものを
-    /// 持てないのは `io::Error` が `Clone + PartialEq` を満たさないため）。
+    /// A resolved string is not held because **this value is read on every repaint**. If it were
+    /// held as a string, it would stay stuck in the old language even after switching languages
+    /// (`AppError` itself cannot be held because `io::Error` does not satisfy `Clone + PartialEq`).
     Error {
         key: &'static str,
         args: Vec<(&'static str, ErrorDetail)>,
     },
 }
 
-/// 実際に描くプレースホルダーの種別。[`resolve`] の判定結果。
+/// The kind of placeholder actually drawn. The decision result of [`resolve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlaceholderVisual {
     Loading,
@@ -61,27 +70,32 @@ pub(super) enum PlaceholderVisual {
     NoSearchResults,
     NoNetworkHosts,
     NoDeviceStorage,
-    /// 即時フィルター（#642）が有効で該当 0 件。ビュー側で導出する唯一の種別。
+    /// The instant filter (#642) is active and has 0 matches. The only kind derived on the view
+    /// side.
     NoFilterMatch,
-    /// 即時フィルターがメタデータを読むのに走査が済んでいない（#2572）。「該当なし」と言い切らない。
+    /// The instant filter reads metadata but the scan is not finished (#2572). It does not assert
+    /// "no match".
     FilterAwaitingMetadata,
     Error,
 }
 
-/// 描くべきプレースホルダーを決める（#897）。
+/// Decides which placeholder to draw (#897).
 ///
-/// `content_count` は `..`（ParentDir）を除いた可視行数、`filtered` は即時フィルターが有効か、
-/// `requested` はコントローラーが設定した状態。
+/// `content_count` is the number of visible rows excluding `..` (ParentDir), `filtered` is whether
+/// the instant filter is active, and `requested` is the state the controller set.
 ///
-/// 優先順位は「事実 → 進行中 → 失敗 → 絞り込み → 確定した空」の順:
+/// The priority order is "fact → in progress → failure → narrowing → settled empty":
 ///
-/// 1. 1 件でも中身があれば描かない（何が起きていても一覧が見えている方が優先）。
-/// 2. `Loading` は他に勝つ。列挙中に「該当なし」「空です」と言い切ってはいけない。
-/// 3. `Error` はフィルターより優先。失敗した事実の方が利用者にとって重要。
-///    `awaiting_metadata`（フィルターがメタデータを読むのに走査が未完、#2572）は `Error` の次で
-///    `NoFilterMatch` より優先。未走査の項目は隠れているだけなので「該当なし」と言い切らない。
-/// 4. `filtered` は `EmptyFolder` / `NoSearchResults` より優先。フィルターで隠しているだけの
-///    フォルダーを「空です」と説明すると誤解を招く。
+/// 1. If there is even one item of content, nothing is drawn (whatever is happening, seeing the
+///    list takes priority).
+/// 2. `Loading` beats everything else. While enumerating, it must not assert "No items match the
+///    filter" or "This folder is empty".
+/// 3. `Error` takes priority over the filter. The fact of the failure matters more to the user.
+///    `awaiting_metadata` (the filter reads metadata but the scan is unfinished, #2572) comes right
+///    after `Error` and takes priority over `NoFilterMatch`. Unscanned items are merely hidden, so
+///    it does not assert "No items match the filter".
+/// 4. `filtered` takes priority over `EmptyFolder` / `NoSearchResults`. Explaining a folder that is
+///    merely hidden by the filter as "This folder is empty" would be misleading.
 pub(super) fn resolve(
     content_count: usize,
     filtered: bool,
@@ -107,39 +121,43 @@ pub(super) fn resolve(
         ViewPlaceholder::NoSearchResults => Some(PlaceholderVisual::NoSearchResults),
         ViewPlaceholder::NoNetworkHosts => Some(PlaceholderVisual::NoNetworkHosts),
         ViewPlaceholder::NoDeviceStorage => Some(PlaceholderVisual::NoDeviceStorage),
-        // None（未設定）は「まだ何も要求されていない」なので沈黙する。Loading/Error は上で処理済み。
+        // None (unset) means "nothing has been requested yet", so stay silent. Loading/Error were
+        // handled above.
         _ => None,
     }
 }
 
-/// [`resolve`] をモデル越しに呼ぶ。
+/// Calls [`resolve`] through the model.
 ///
-/// `model` が `None`（新規タブなど一度も列挙が成功していないビュー）は「中身 0 件・フィルター
-/// 無し」として扱う。**ここでモデル無しを描画対象外にしてはならない**: 新しいタブで最初の
-/// 列挙が失敗すると `set_model` が一度も呼ばれず、説明の無い空白になる（実機で確認）。
+/// A `model` of `None` (a view where no enumeration has ever succeeded, such as a new tab) is
+/// treated as "0 items of content, no filter". **Here, having no model must not exclude the view
+/// from drawing**: if the first enumeration in a new tab fails, `set_model` is never called, and
+/// the view becomes a blank with no explanation (confirmed on a real machine).
 pub(super) fn resolve_for_model(
     model: Option<&dyn ItemModel>,
     requested: &ViewPlaceholder,
 ) -> Option<PlaceholderVisual> {
     let content = model.map_or(0, content_row_count);
     let filtered = model.is_some_and(|m| m.is_filtered());
-    // 全キー走査（`filter_awaits_metadata`）は中身が 0 件でフィルター中のときだけ要る。
-    // 描画のたびに全件を舐めない（#2572）。
+    // The all-keys scan (`filter_awaits_metadata`) is needed only when there are 0 items of content
+    // and the filter is active. Do not sweep every item on every paint (#2572).
     let awaiting = content == 0 && filtered && model.is_some_and(|m| m.filter_awaits_metadata());
     resolve(content, filtered, awaiting, requested)
 }
 
-/// `..`（ParentDir）を除いた可視行数。
+/// The number of visible rows excluding `..` (ParentDir).
 ///
-/// `..` は [`sort_in_display_order`](crate::application::item_model::sort_in_display_order) で
-/// 常に先頭へ置かれ、フィルターでも落ちない（#642）ため、先頭 1 件だけ見れば O(1) で判る
-/// （ステータスバーの件数表示と同じ手）。
+/// `..` is always placed first by
+/// [`sort_in_display_order`](crate::application::item_model::sort_in_display_order) and is not
+/// dropped by the filter either (#642), so looking at just the first item tells it in O(1) (the
+/// same trick as the status bar's item count).
 pub(super) fn content_row_count(model: &dyn ItemModel) -> usize {
-    // グループ表示（#880）中は、畳んだぶんを含む総件数で数える。可視件数で数えると、
-    // 全グループを畳んだだけで「このフォルダーは空です」が出てしまう（見出しは描かれている）。
+    // While in group view (#880), count by the total including the collapsed part. Counting by the
+    // visible count would show "This folder is empty" just by collapsing every group (the headings
+    // are still drawn).
     let spans = model.group_spans();
     if !spans.is_empty() {
-        // `..` はどのグループにも属さないので、この合計に含まれない。
+        // `..` belongs to no group, so it is not included in this sum.
         return spans.iter().map(|s| s.total).sum();
     }
     let count = model.count();
@@ -150,14 +168,15 @@ pub(super) fn content_row_count(model: &dyn ItemModel) -> usize {
     count.saturating_sub(has_parent as usize)
 }
 
-/// 種別に対応する Fluent グリフ。コードポイントは [`glyph_icon::glyph`] を単一の真実源とする。
+/// The Fluent glyph for a kind. The code points take [`glyph_icon::glyph`] as the single source of
+/// truth.
 fn glyph_for(visual: PlaceholderVisual) -> u16 {
     use glyph_icon::glyph;
     match visual {
-        // 循環矢印。アニメーションはしない（静止画で十分な短時間の表示）。
+        // Circular arrows. No animation (a still image is enough for a brief display).
         PlaceholderVisual::Loading | PlaceholderVisual::FilterAwaitingMetadata => glyph::SYNC,
         PlaceholderVisual::EmptyFolder => glyph::FOLDER,
-        // 検索・絞り込みのどちらも「探したが無い」なので同じ虫めがね。
+        // Both search and narrowing mean "looked but found nothing", so the same magnifying glass.
         PlaceholderVisual::NoSearchResults
         | PlaceholderVisual::NoFilterMatch
         | PlaceholderVisual::NoNetworkHosts
@@ -166,7 +185,7 @@ fn glyph_for(visual: PlaceholderVisual) -> u16 {
     }
 }
 
-/// 種別に対応するローカライズ済み本文。`Error` の要因だけ `requested` から取る。
+/// The localized body text for a kind. Only the cause of `Error` is taken from `requested`.
 fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
     match visual {
         PlaceholderVisual::Loading => crate::fl!("placeholder-loading"),
@@ -179,8 +198,9 @@ fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
         PlaceholderVisual::NoNetworkHosts => crate::fl!("placeholder-no-network-hosts"),
         PlaceholderVisual::NoDeviceStorage => crate::fl!("placeholder-no-device-storage"),
         PlaceholderVisual::Error => {
-            // 要因は**ここで**解決する（#1652）。設定で言語を切り替えると再描画が走るので、
-            // 解決済みの文字列を持ち回らないかぎり外側と一緒に追随する。
+            // Resolve the cause **here** (#1652). Switching the language in the settings triggers a
+            // repaint, so as long as no resolved string is carried around, it follows along with
+            // the outside.
             let reason = match requested {
                 ViewPlaceholder::Error { key, args } => {
                     crate::presentation::error_notification::ErrorPresenter::localize_parts(
@@ -194,30 +214,33 @@ fn text_for(visual: PlaceholderVisual, requested: &ViewPlaceholder) -> String {
     }
 }
 
-// ---- 描画寸法（96 DPI 基準の論理ピクセル値）----
-/// グリフのキャンバス寸法。`glyph_icon::round_size` で描画フォントは 32px へ丸められる。
+// ---- Drawing dimensions (logical pixel values at 96 DPI) ----
+/// The glyph canvas size. The drawing font is rounded to 32px by `glyph_icon::round_size`.
 const GLYPH_SIZE: i32 = 32;
-/// グリフと本文の間隔。
+/// The gap between the glyph and the body text.
 const GLYPH_TEXT_GAP: i32 = 8;
-/// 本文の最大幅。これを超えると折り返す（長いエラー要因を 1 行で横に伸ばさない）。
+/// The maximum width of the body text. Beyond this it wraps (so a long error cause does not stretch
+/// sideways on one line).
 const TEXT_MAX_WIDTH: i32 = 320;
-/// 本文の左右に最低限確保する余白（ビューが極端に狭いとき用）。
+/// The minimum margin reserved on the left and right of the body text (for when the view is
+/// extremely narrow).
 const TEXT_MIN_PADDING: i32 = 8;
 
-/// プレースホルダーを描く対象のビューか。
+/// Whether this is a view to draw the placeholder in.
 ///
-/// ツリーはルートが常に居るビューで「空フォルダー」の概念を持たないので、原則として描かない。
-/// 例外は絞り込み中（#1447）で、一致が 0 件だとルートごと消えて説明の無い空白になるため、
-/// 一覧と同じ「フィルターに一致する項目はありません」を出す。
+/// The tree is a view where the root is always present and has no concept of an "empty folder", so
+/// as a rule it does not draw. The exception is while narrowing (#1447): with 0 matches the root
+/// vanishes too and leaves a blank with no explanation, so it shows the same "No items match the
+/// filter" as the list.
 fn draws_in_mode(mode: ViewMode, model: Option<&dyn ItemModel>) -> bool {
     mode != ViewMode::Tree || model.is_some_and(|m| m.is_filtered())
 }
 
-/// 行が空のときにプレースホルダーを行領域の中央へ描く（#897）。
+/// When the rows are empty, draws the placeholder in the center of the row area (#897).
 ///
-/// `paint` から行描画の直後・同じクリップ内で呼ぶ。ツリー（左ペイン）は絞り込み中（#1447）
-/// だけ描き、それ以外は List / Grid のみ描く。ヘッダー高が 0 の Grid ではクライアント全体が
-/// 中央基準になる。
+/// Called from `paint` right after row drawing, inside the same clip. The tree (left pane) draws
+/// only while narrowing (#1447); otherwise only List / Grid draw. In a Grid with a header height of
+/// 0, the whole client area is the centering reference.
 pub(super) fn draw(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     state: &ViewState,
@@ -241,12 +264,14 @@ pub(super) fn draw(
     let glyph_px = scale(GLYPH_SIZE);
     let gap = scale(GLYPH_TEXT_GAP);
     let text_w = scale(TEXT_MAX_WIDTH).min(width - 2 * scale(TEXT_MIN_PADDING));
-    // ビューが極端に狭いときは本文を諦めてグリフだけ描く（負幅で DrawTextW を呼ばない）。
+    // When the view is extremely narrow, give up the body text and draw only the glyph (do not call
+    // DrawTextW with a negative width).
     let text = text_for(visual, &state.placeholder);
     let mut buf: Vec<u16> = text.encode_utf16().collect();
 
     unsafe {
-        // 本文の高さを実測する（折り返し後の行数ぶん）。DT_CALCRECT は描画せず矩形だけ返す。
+        // Measure the body height (for the number of lines after wrapping). DT_CALCRECT does not
+        // draw and only returns the rectangle.
         let text_h = if text_w > 0 && !buf.is_empty() {
             let mut calc = RECT {
                 left: 0,
@@ -266,13 +291,14 @@ pub(super) fn draw(
         };
 
         let block_h = glyph_px + if text_h > 0 { gap + text_h } else { 0 };
-        // 中央へ。ブロックが行領域より高い場合でも上端は行領域内に留める。
+        // Center it. Even if the block is taller than the row area, keep its top edge inside the
+        // row area.
         let block_top = top + ((area_h - block_h) / 2).max(0);
 
         SetTextColor(hdc, state.palette.placeholder_text);
 
-        // グリフ（アイコンフォントを一時的に選択して描く）。HFONT はキャッシュの所有物なので
-        // 破棄せず、元のフォントへ戻すだけにする。
+        // The glyph (draw it with the icon font temporarily selected). The HFONT is owned by the
+        // cache, so do not destroy it; just restore the original font.
         let glyph_font = glyph_icon::icon_font(glyph_icon::round_size(glyph_px));
         let old_font = SelectObject(hdc, glyph_font.into());
         let mut glyph_buf = [glyph_for(visual), 0];
@@ -290,7 +316,7 @@ pub(super) fn draw(
         );
         SelectObject(hdc, old_font);
 
-        // 本文（ビューの標準フォントのまま）。
+        // The body text (in the view's standard font as is).
         if text_h > 0 {
             let text_top = block_top + glyph_px + gap;
             let mut rect = RECT {
@@ -313,7 +339,8 @@ pub(super) fn draw(
 mod tests {
     use super::*;
 
-    /// 判定（[`resolve`]）は要因の中身を見ないので、代表として権限エラーを 1 つ置く。
+    /// The decision ([`resolve`]) does not look at the contents of the cause, so one permission
+    /// error stands in as the representative.
     fn error_placeholder() -> ViewPlaceholder {
         ViewPlaceholder::Error {
             key: "error-permission-denied",
@@ -321,7 +348,8 @@ mod tests {
         }
     }
 
-    /// メタデータ条件のフィルターで走査が未完のとき、0 件を「該当なし」と言い切らない（#2572）。
+    /// When the scan is unfinished for a metadata-condition filter, 0 items is not asserted as "No
+    /// items match the filter" (#2572).
     #[test]
     fn metadata_wait_is_not_reported_as_no_match() {
         assert_eq!(
@@ -343,7 +371,7 @@ mod tests {
         assert_eq!(resolve(1, true, true, &ViewPlaceholder::None), None);
     }
 
-    /// 中身が 1 件でもあれば、どの状態でもプレースホルダーは出さない。
+    /// If there is even one item of content, no placeholder is shown in any state.
     #[test]
     fn resolve_stays_silent_while_items_are_visible() {
         for requested in [
@@ -359,12 +387,13 @@ mod tests {
             assert_eq!(
                 resolve(1, true, false, &requested),
                 None,
-                "{requested:?}（フィルター中）"
+                "{requested:?} (filtering)"
             );
         }
     }
 
-    /// デバイスのルートの 0 件は案内になり、フィルター中は「該当なし」が勝つ。1 件あれば沈黙（#2766）。
+    /// 0 items at a device root yields guidance, and while filtering "No items match the filter"
+    /// wins. With one item it stays silent (#2766).
     #[test]
     fn resolve_no_device_storage_yields_to_filter_and_items() {
         assert_eq!(
@@ -385,28 +414,29 @@ mod tests {
         );
     }
 
-    /// 未設定（`None`）のまま 0 件になっても沈黙する。列挙前の初期状態で
-    /// 「空です」と言い切らないための既定。
+    /// Stays silent even if it reaches 0 items while unset (`None`). This is the default so that
+    /// the initial state before enumeration does not assert "This folder is empty".
     #[test]
     fn resolve_stays_silent_when_nothing_requested() {
         assert_eq!(resolve(0, false, false, &ViewPlaceholder::None), None);
     }
 
-    /// `Loading` は他のどの状態にも勝つ。列挙中に「該当なし」「空です」を出さない。
+    /// `Loading` beats every other state. While enumerating, neither "No items match the filter"
+    /// nor "This folder is empty" is shown.
     #[test]
     fn resolve_prefers_loading_over_filter_and_empty() {
         assert_eq!(
             resolve(0, false, false, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
-        // フィルター中でも Loading が勝つ。
+        // Loading wins even while filtering.
         assert_eq!(
             resolve(0, true, false, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
     }
 
-    /// `Error` はフィルターより優先する（失敗の事実の方が重要）。
+    /// `Error` takes priority over the filter (the fact of the failure matters more).
     #[test]
     fn resolve_prefers_error_over_filter() {
         let err = error_placeholder();
@@ -420,8 +450,8 @@ mod tests {
         );
     }
 
-    /// フィルターが有効なら「空フォルダー」ではなく「該当なし」を出す。隠しているだけの
-    /// フォルダーを「空です」と説明しないため。
+    /// When the filter is active, show "No items match the filter" instead of "This folder is
+    /// empty", so as not to explain a folder that is merely hidden as "This folder is empty".
     #[test]
     fn resolve_prefers_filter_over_settled_empty() {
         assert_eq!(
@@ -432,7 +462,7 @@ mod tests {
             resolve(0, true, false, &ViewPlaceholder::NoSearchResults),
             Some(PlaceholderVisual::NoFilterMatch)
         );
-        // フィルター非適用なら要求どおり。
+        // Without the filter, it is as requested.
         assert_eq!(
             resolve(0, false, false, &ViewPlaceholder::EmptyFolder),
             Some(PlaceholderVisual::EmptyFolder)
@@ -443,8 +473,9 @@ mod tests {
         );
     }
 
-    /// フィルターが有効なら、コントローラーが何も設定していなくても「該当なし」を出す
-    /// （即時フィルターはコントローラーを経由しないビュー内操作のため）。
+    /// When the filter is active, "No items match the filter" is shown even if the controller set
+    /// nothing (because the instant filter is an in-view operation that does not go through the
+    /// controller).
     #[test]
     fn resolve_derives_filter_no_match_without_controller() {
         assert_eq!(
@@ -453,10 +484,12 @@ mod tests {
         );
     }
 
-    /// モデル未設定のビューでもプレースホルダーを出すこと（実機で見つけた回帰）。
+    /// The placeholder must be shown even for a view with no model set (a regression found on a
+    /// real machine).
     ///
-    /// 新しいタブで最初の列挙が失敗すると `set_model` は一度も呼ばれない。ここでモデル無しを
-    /// 描画対象外にすると、そのタブは説明の無い空白になり「なぜ空か」が伝わらない。
+    /// If the first enumeration in a new tab fails, `set_model` is never called. If having no model
+    /// excluded the view from drawing here, that tab would be a blank with no explanation and "why
+    /// it is empty" would not be conveyed.
     #[test]
     fn resolve_for_model_reports_error_even_without_model() {
         let err = error_placeholder();
@@ -468,11 +501,13 @@ mod tests {
             resolve_for_model(None, &ViewPlaceholder::Loading),
             Some(PlaceholderVisual::Loading)
         );
-        // 未設定（None）のままなら、モデル無しでも沈黙する（起動直後に文字を出さない）。
+        // If it stays unset (None), it stays silent even without a model (no text right after
+        // startup).
         assert_eq!(resolve_for_model(None, &ViewPlaceholder::None), None);
     }
 
-    /// `..` だけの一覧は「中身 0 件」。ステータスバーと同じ数え方であること。
+    /// A list with only `..` has "0 items of content". It must be counted the same way as the
+    /// status bar.
     #[test]
     fn content_row_count_excludes_parent_dir() {
         use crate::application::item_model::{FileItemModel, sort_in_display_order};
@@ -489,30 +524,31 @@ mod tests {
             )
         };
 
-        // `..` のみ = 中身 0 件。
+        // Only `..` = 0 items of content.
         let model = FileItemModel::new(vec![mk("..", FileType::ParentDir)]);
         assert_eq!(content_row_count(&model), 0);
 
-        // `..` + 1 件 = 中身 1 件。
+        // `..` + 1 item = 1 item of content.
         let mut items = vec![mk("..", FileType::ParentDir), mk("a.txt", FileType::File)];
         sort_in_display_order(&mut items);
         let model = FileItemModel::new(items);
         assert_eq!(content_row_count(&model), 1);
 
-        // `..` を持たない一覧（ドライブ一覧等）はそのまま。
+        // A list without `..` (such as the drive list) is counted as is.
         let model = FileItemModel::new(vec![mk("C:", FileType::Directory)]);
         assert_eq!(content_row_count(&model), 1);
 
-        // 完全に空。
+        // Completely empty.
         let model = FileItemModel::new(Vec::new());
         assert_eq!(content_row_count(&model), 0);
     }
 
-    /// 全グループを畳んでも「このフォルダーは空です」を出さないこと（#880）。
+    /// "This folder is empty" must not be shown even when every group is collapsed (#880).
     ///
-    /// 折りたたみは可視 index から項目を落とす実装なので、`count()` で数えると全部畳んだ瞬間に
-    /// 中身 0 件になる。見出しは描かれていてフォルダーも空ではないので、畳んだぶんを含む
-    /// 総件数で数える必要がある。
+    /// Collapsing is implemented by dropping items from the visible index, so counting with
+    /// `count()` gives 0 items of content the moment everything is collapsed. The headings are
+    /// drawn and the folder is not empty, so the count must be the total including the collapsed
+    /// part.
     #[test]
     fn collapsing_every_group_does_not_look_like_an_empty_folder() {
         use crate::application::item_model::{FileItemModel, SortRole, sort_in_display_order};
@@ -548,21 +584,25 @@ mod tests {
         for g in (0..model.group_spans().len()).rev() {
             model.toggle_group_collapsed(g);
         }
-        assert_eq!(model.count(), 1, "可視は `..` だけになる（前提の確認）");
+        assert_eq!(
+            model.count(),
+            1,
+            "only `..` is visible (checking the premise)"
+        );
         assert_eq!(
             content_row_count(&model),
             2,
-            "畳んでも中身の件数は変わらない＝空フォルダー扱いにしない"
+            "the content count does not change when collapsed, i.e. not treated as an empty folder"
         );
         assert_eq!(
             resolve_for_model(Some(&model), &ViewPlaceholder::None),
             None,
-            "プレースホルダーは出さない"
+            "no placeholder is shown"
         );
     }
 
-    /// `..` だけのフォルダーへフィルターを掛けても中身 0 件のままで、フィルター由来の
-    /// メッセージになること（`..` はフィルターで落ちないので count() は 1 のまま）。
+    /// Applying a filter to a folder with only `..` still leaves 0 items of content, and the
+    /// message comes from the filter (`..` is not dropped by the filter, so count() stays 1).
     #[test]
     fn filtered_folder_with_only_parent_dir_reports_no_match() {
         use crate::application::item_model::{FileItemModel, sort_in_display_order};
@@ -583,7 +623,7 @@ mod tests {
         let mut model = FileItemModel::new(items);
         model.set_filter(Some("zzz"));
 
-        // `..` は残るので count() は 1 だが、中身は 0 件。
+        // `..` remains, so count() is 1, but there are 0 items of content.
         assert_eq!(model.count(), 1);
         assert_eq!(content_row_count(&model), 0);
         assert_eq!(
@@ -596,8 +636,9 @@ mod tests {
             Some(PlaceholderVisual::NoFilterMatch)
         );
     }
-    /// ツリーは絞り込み中（#1447）に一致 0 件のときだけ「一致する項目はありません」を描く。
-    /// ツリーを常に対象外へ戻すと、一致が無い入力でツリーが説明の無い空白になる。
+    /// The tree draws "No items match the filter" only while narrowing (#1447) with 0 matches. If
+    /// the tree were always put back outside the drawing targets, input with no match would leave
+    /// the tree a blank with no explanation.
     #[test]
     fn tree_draws_placeholder_only_while_filtered() {
         use crate::application::tree_item_model::TreeItemModel;
@@ -614,18 +655,21 @@ mod tests {
         let mut tree = TreeItemModel::new(vec![root]);
         assert!(
             !draws_in_mode(ViewMode::Tree, Some(&tree)),
-            "未絞り込みのツリーは描かない"
+            "an unfiltered tree does not draw"
         );
         assert!(!draws_in_mode(ViewMode::Tree, None));
 
         tree.set_filter(Some("zzz"));
         assert!(draws_in_mode(ViewMode::Tree, Some(&tree)));
-        assert_eq!(tree.count(), 0, "前提: 一致 0 件");
+        assert_eq!(tree.count(), 0, "premise: 0 matches");
         assert_eq!(
             resolve_for_model(Some(&tree), &ViewPlaceholder::None),
             Some(PlaceholderVisual::NoFilterMatch),
         );
 
-        assert!(draws_in_mode(ViewMode::List, None), "一覧は従来どおり描く");
+        assert!(
+            draws_in_mode(ViewMode::List, None),
+            "the list draws as before"
+        );
     }
 }
