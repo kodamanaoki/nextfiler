@@ -1,27 +1,31 @@
-//! 「コマンドラインの前置き」を入力させるパネルの共通部（#855 / #1490）。
+//! The common part of the panels that have the user enter a "command-line prefix" (#855 / #1490).
 //!
-//! ビューアー（`V`）とエディター（`E`）は**同じ規約**で登録する——前置きをそのまま先頭へ置き、
-//! 末尾へ引用符付きの対象パスを足す（[`external_app_launch`](crate::infrastructure::external_app_launch)）。
-//! したがって設定 UI 側でも「参照…」で選んだパスの扱いと、入力欄の読み取りは同じでなければ
-//! ならない。**片方だけ引用の規則が変わると、`V` では動く書き方が `E` では動かない**という
-//! 利用者に説明の付かない差になる。拡張子別の振り分け（#1358 / #1384）も同じ規約に乗る。
+//! The viewer (`V`) and the editor (`E`) are registered under **the same convention** — the prefix
+//! is placed at the head as it is, and the target path, quoted, is appended at the end
+//! ([`external_app_launch`](crate::infrastructure::external_app_launch)). Therefore on the settings
+//! UI side too, the handling of a path chosen with "Browse..." and the reading of the input field
+//! must be the same. **If the quoting rule changed on only one side, a way of writing that works
+//! for `V` would not work for `E`** — a difference that cannot be explained to the user. The
+//! dispatch by extension (#1358 / #1384) rides on the same convention.
 //!
-//! ここに置くのは規約に属するものだけで、レイアウトやコントロール id は各パネルが持つ。
+//! Only what belongs to the convention is placed here; each panel holds its own layout and control
+//! ids.
 //!
-//! 可視性が `pub(crate)` なのは、振り分け 1 件を編集するモーダル（#1384 / #1358）
-//! （[`launch_rule_edit_dialog`](crate::presentation::dialogs::launch_rule_edit_dialog)）が
-//! `category` の外にあるため。3 つ目の写しを作ると、上で書いた「片方だけ規則が変わる」が
-//! ダイアログと設定パネルの間で起きる。
+//! The visibility is `pub(crate)` because the modal that edits one dispatch rule (#1384 / #1358)
+//! ([`launch_rule_edit_dialog`](crate::presentation::dialogs::launch_rule_edit_dialog)) is outside
+//! `category`. Making a third copy would let the "rule changes on only one side" described above
+//! happen between that dialog and the settings panels.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
 use windows::core::w;
 
-/// 「参照…」で選んだパスを入力欄へ差し込む形にする。
+/// Puts the path chosen with "Browse..." into the form to be inserted into the input field.
 ///
-/// 前置きは起動時に**そのまま**コマンドラインの先頭へ置かれる（引数付きの登録を通すため）
-/// ので、空白を含むパスは引用符で囲んでおかないと実行ファイル名が途中で切れる。既に引用済み
-/// のものを二重に囲まないよう、`"` で始まる値はそのまま返す。
+/// The prefix is placed **as it is** at the head of the command line at launch (so that
+/// registrations with arguments go through), so a path containing spaces must be enclosed in
+/// quotes, or the executable name is cut off partway. So that an already quoted value is not
+/// enclosed twice, a value that starts with `"` is returned as is.
 pub(crate) fn quote_if_needed(path: &str) -> String {
     if path.starts_with('"') || !path.contains(' ') {
         path.to_string()
@@ -30,18 +34,19 @@ pub(crate) fn quote_if_needed(path: &str) -> String {
     }
 }
 
-/// 実行ファイルを選ぶファイルオープンダイアログ。キャンセルは `None`。
+/// The file-open dialog for choosing an executable. Cancel is `None`.
 ///
-/// `title` は呼び出し側が解決済みの文言を渡す（ビューアーとエディターで別のキー）。
-/// フィルターの綴りは規約側の話なので共有する。
+/// The caller passes `title` as already resolved text (different keys for the viewer and the
+/// editor). The spelling of the filter is a matter of the convention, so it is shared.
 pub(crate) fn browse_executable(parent: HWND, title: &str) -> Option<String> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 
-    // フィルターの表示名は i18n、パターンはリテラル。`SetFileTypes` は文字列を借用するだけ
-    // なので、`Show` を抜けるまで生存させる必要がある（先に落ちると表示が壊れる）。
+    // The display name of a filter is i18n, and the pattern is a literal. `SetFileTypes` only
+    // borrows the strings, so they must stay alive until `Show` returns (if they are dropped
+    // earlier, the display breaks).
     let exe_label: Vec<u16> = crate::fl!("settings-executable-browse-filter-exe")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -54,8 +59,9 @@ pub(crate) fn browse_executable(parent: HWND, title: &str) -> Option<String> {
 
     unsafe {
         let filters = [
-            // 載せるのは `CreateProcessW` が契約として実行を保証する実行イメージだけ
-            // （`.bat` / `.cmd` を含めない理由は `external_app_launch` のモジュールドキュメント）。
+            // Only the executable images whose execution `CreateProcessW` guarantees by contract
+            // are listed (the reason `.bat` / `.cmd` are not included is in the module
+            // documentation of `external_app_launch`).
             COMDLG_FILTERSPEC {
                 pszName: windows::core::PCWSTR(exe_label.as_ptr()),
                 pszSpec: w!("*.exe;*.com"),
@@ -87,10 +93,12 @@ pub(crate) fn browse_executable(parent: HWND, title: &str) -> Option<String> {
     }
 }
 
-/// エディットのテキストを前後の空白を落として読み取る。空欄は空文字列。
+/// Reads the text of an edit control with the leading and trailing spaces dropped. An empty field
+/// is an empty string.
 ///
-/// 間の空白は引数の区切りなので残す。空欄を `None` ではなく空文字列で返すのは、
-/// 呼び出し側が「消した」ことを config へ明示的に書き出せるようにするため。
+/// Spaces in between are kept, since they separate the arguments. An empty field is returned as an
+/// empty string rather than `None` so that the caller can explicitly write "it was cleared" to the
+/// config.
 pub(crate) fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -109,26 +117,27 @@ pub(crate) fn read_edit(hwnd: HWND) -> String {
 mod tests {
     use super::*;
 
-    /// 「参照…」で選んだパスは、必要なときだけ引用符で囲む。
+    /// A path chosen with "Browse..." is enclosed in quotes only when needed.
     ///
-    /// 囲まないと空白を含むパスの実行ファイル名が途中で切れ、二重に囲むと今度は
-    /// `""C:\…""` になって解決できない。既に囲まれている値はそのまま返す。
+    /// Without enclosing, the executable name of a path containing spaces is cut off partway, and
+    /// enclosing twice makes it `""C:\…""`, which cannot be resolved. A value that is already
+    /// enclosed is returned as is.
     #[test]
     fn browsed_paths_are_quoted_only_when_needed() {
-        // (説明, 選んだ値, 入力欄へ入る値)
+        // (description, chosen value, value that goes into the input field)
         let cases = [
             (
-                "空白を含むパスは囲む",
+                "a path containing spaces is enclosed",
                 r"C:\Program Files\Viewer\viewer.exe",
                 r#""C:\Program Files\Viewer\viewer.exe""#,
             ),
             (
-                "空白が無ければそのまま",
+                "without spaces it is left as is",
                 r"C:\tools\viewer.exe",
                 r"C:\tools\viewer.exe",
             ),
             (
-                "既に囲まれていれば二重にしない",
+                "an already enclosed value is not enclosed twice",
                 r#""C:\Program Files\Viewer\viewer.exe""#,
                 r#""C:\Program Files\Viewer\viewer.exe""#,
             ),

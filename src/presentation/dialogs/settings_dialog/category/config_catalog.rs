@@ -1,21 +1,24 @@
-//! 「詳細設定 › 設定一覧」（#2809）に出す `config.toml` のキーのカタログ。
+//! The catalog of the `config.toml` keys shown in "Advanced › All Settings" (#2809).
 //!
-//! [`AppConfig`] の葉はほぼ全部 `Option<T>` で、未設定は `None`・既定値はアクセサー関数が持つ。
-//! 列挙値も `Option<String>` で持つものが多い（`file_operations.copy_acl` など）。そのため
-//! `Serialize` を汎用に平坦化しても、未設定のキー・型・候補は拾えない。そこで**手書きの
-//! ホワイトリスト**にする。
+//! Almost every leaf of [`AppConfig`] is an `Option<T>`; unset is `None`, and the default is held
+//! by the accessor function. Many enumerated values are also held as `Option<String>` (such as
+//! `file_operations.copy_acl`). Therefore, even if `Serialize` were flattened generically, the
+//! unset keys, the types and the candidates could not be picked up. So this is a **hand-written
+//! whitelist**.
 //!
-//! 手書きは「足し忘れ」が静かに起きる。それを塞ぐのがテスト
-//! `every_config_field_is_cataloged_or_excluded`——[`AppConfig`] と各節の全フィールドを
-//! **`..` なしの分解パターン**で列挙するので、フィールドを足すとコンパイルが落ち、足した
-//! 後は [`CATALOG`] か [`EXCLUDED`] のどちらかに入れるまでテストが落ちる。
+//! With a hand-written list, "forgetting to add one" happens silently. The test
+//! `every_config_field_is_cataloged_or_excluded` closes that — it enumerates all the fields of
+//! [`AppConfig`] and of each section with a **destructuring pattern without `..`**, so adding a
+//! field breaks the compilation, and after it is added the test fails until the field is put into
+//! either [`CATALOG`] or [`EXCLUDED`].
 //!
-//! # 読み取り専用になるキー
+//! # Keys that become read-only
 //!
-//! 一覧は、専用パネルを持つキー（[`ConfigKeySpec::owner`] が `Some`）を**読み取り専用**にする。
-//! 一覧から書いても、OK を押したときに専用パネルが自分の値で上書きして消すため。したがって
-//! `owner` の正しさがそのまま書き戻しの正しさになり、`panel_owned_keys_match_what_panels_write`
-//! が実際のパネルの `write_to_config` を動かして裏を取る。
+//! The list makes the keys that have a dedicated panel ([`ConfigKeySpec::owner`] is `Some`)
+//! **read-only**. Even if a value were written from the list, the dedicated panel would overwrite
+//! it with its own value and erase it when OK is pressed. Therefore the correctness of `owner` is
+//! directly the correctness of the write-back, and `panel_owned_keys_match_what_panels_write`
+//! checks it by running the `write_to_config` of the real panels.
 
 use crate::domain::config::{
     AppConfig, MAX_LAUNCH_CONFIRM_THRESHOLD, MAX_OPERATION_LOG_MAX_ENTRIES,
@@ -23,35 +26,39 @@ use crate::domain::config::{
     MIN_INACTIVE_PANE_OPACITY, MIN_SLIDESHOW_INTERVAL_SECS, NETWORK_REACHABILITY_TIMEOUT_MAX_MS,
 };
 
-/// 一覧での編集の仕方。
+/// How a key is edited in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
-    /// 真偽値。
+    /// A boolean.
     Bool,
-    /// 整数。範囲は、その値を解釈するコード（`clamp` やバリデーション）に合わせる。無ければ型の範囲。
+    /// An integer. The range follows the code that interprets the value (`clamp` or validation).
+    /// If there is none, the range of the type.
     Int { min: i64, max: i64 },
-    /// 自由な文字列。
+    /// A free string.
     Str,
-    /// 決まった綴りのどれか。綴りを誤ると解決側が黙って既定へ落ちるので、候補から選ばせる。
+    /// One of the fixed spellings. A wrong spelling makes the resolving side silently fall to the
+    /// default, so the user is made to choose from the candidates.
     Enum(&'static [&'static str]),
-    /// スカラーの配列（例 `preview.excludes`）や動的キーの表（例 `mouse_gestures.bindings`）。
-    /// 一覧では TOML のインラインリテラルとして 1 行で編集する。
+    /// An array of scalars (e.g. `preview.excludes`) or a table with dynamic keys (e.g.
+    /// `mouse_gestures.bindings`). In the list it is edited on one line as a TOML inline literal.
     Literal,
-    /// 表の配列（`open_rules` など）。一覧では読み取り専用で件数だけ出す。
+    /// An array of tables (such as `open_rules`). In the list it is read-only and only the count is
+    /// shown.
     TableArray,
 }
 
-/// 一覧に出すキー 1 件。
+/// One key shown in the list.
 pub struct ConfigKeySpec {
-    /// ドット区切りのキー。serde 上の名前（`box_storage` は `box`）。
+    /// The dot-separated key. The name in serde (`box_storage` is `box`).
     pub key: &'static str,
     pub kind: KeyKind,
-    /// このキーを書く専用パネルのカテゴリ id（[`CATEGORIES`](super::CATEGORIES) の `id`）。
-    /// 専用パネルが無ければ `None`。
+    /// The category id of the dedicated panel that writes this key (the `id` of
+    /// [`CATEGORIES`](super::CATEGORIES)). `None` if there is no dedicated panel.
     pub owner: Option<&'static str>,
-    /// 実効値（未設定なら既定）の正規の文字列。既存のアクセサーがあるものだけが持つ
-    /// （既定値を二重に書かない）。Bool は `true` / `false`、数値は 10 進、列挙は正規の綴り、
-    /// 文字列は未設定を空文字で返す。
+    /// The canonical string of the effective value (the default if unset). Held only by keys that
+    /// have an existing accessor (so the default is not written twice). Bool is `true` / `false`,
+    /// numbers are decimal, enumerations are the canonical spelling, and strings return an empty
+    /// string for unset.
     pub effective: Option<fn(&AppConfig) -> String>,
 }
 
@@ -102,9 +109,9 @@ const fn table_array(key: &'static str) -> ConfigKeySpec {
 
 const U32_MAX: i64 = u32::MAX as i64;
 
-/// 一覧に出すキーの全件。並びは `config.toml` の節の並び。
+/// All the keys shown in the list. The order is the order of the sections of `config.toml`.
 pub const CATALOG: &[ConfigKeySpec] = &[
-    // ── トップレベル ──
+    // ── Top level ──
     choice("language", &["ja", "en"]).owner("language"),
     choice("keyboard_layout", &["jis", "us"]).effective(|c| {
         crate::domain::config::KeyboardLayout::from_config_value(c.keyboard_layout.as_deref())
@@ -118,7 +125,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     table_array("open_rules").owner("open"),
     table_array("user_commands").owner("user-commands"),
     table_array("tab_decorations"),
-    // ── [window]（状態でなく設定のもの。状態は EXCLUDED） ──
+    // ── [window] (those that are settings, not state; the state is in EXCLUDED) ──
     choice("window.new_tab_location", &["current", "home"])
         .effective(|c| {
             if c.new_tab_opens_home() {
@@ -204,7 +211,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     boolean("theme.alternating_rows").owner("list"),
     text("theme.alternating_row_light"),
     text("theme.alternating_row_dark"),
-    // ── クラウド ──
+    // ── Cloud ──
     text("sharepoint.client_id"),
     text("sharepoint.tenant_id"),
     boolean("sharepoint.enabled")
@@ -261,7 +268,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     boolean("pcloud.enabled")
         .effective(|c| c.pcloud_enabled().to_string())
         .owner("cloud-general"),
-    // ── 起動・常駐・更新 ──
+    // ── Startup, resident operation, updates ──
     boolean("update_check.enabled").effective(|c| c.update_check_enabled().to_string()),
     boolean("resident.tray")
         .effective(|c| c.tray_enabled().to_string())
@@ -270,7 +277,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
         .effective(|c| c.global_hotkey().unwrap_or_default().to_string())
         .owner("startup"),
     boolean("jump_list.recent_enabled").effective(|c| c.jump_list_recent_enabled().to_string()),
-    // ── 外部アプリ ──
+    // ── External apps ──
     text("viewer.command")
         .effective(|c| c.viewer_command().unwrap_or_default().to_string())
         .owner("viewer"),
@@ -294,7 +301,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     )
     .effective(|c| c.user_command_confirm_threshold().to_string())
     .owner("user-commands"),
-    // ── 色・表示 ──
+    // ── Colors and display ──
     boolean("file_colors.enabled").effective(|c| c.file_colors_enabled().to_string()),
     boolean("file_colors.dim_hidden").effective(|c| c.dim_hidden_files().to_string()),
     literal("file_colors.light"),
@@ -362,7 +369,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
         crate::application::icon_tuning::MAX_TIMEOUT_MS as i64,
     )
     .owner("icons"),
-    // ── フィルター・検索 ──
+    // ── Filter and search ──
     boolean("filter.clear_on_go_up")
         .effective(|c| c.filter_clear_on_go_up().to_string())
         .owner("navigation"),
@@ -394,7 +401,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     boolean("search.everything")
         .effective(|c| c.everything_search_enabled().to_string())
         .owner("search"),
-    // ── 移動・入力 ──
+    // ── Navigation and input ──
     boolean("navigation.blank_double_click_go_up")
         .effective(|c| c.blank_double_click_goes_up().to_string())
         .owner("navigation"),
@@ -423,7 +430,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
         .to_string()
     }),
     literal("mouse_gestures.bindings"),
-    // ── ファイル操作 ──
+    // ── File operations ──
     choice("file_operations.copy_acl", &["inherit", "preserve"])
         .effective(|c| {
             crate::domain::acl::CopyAclChoice::from_config_str(
@@ -512,7 +519,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
         crate::domain::config::MAX_CLIPBOARD_HISTORY_SIZE as i64,
     )
     .effective(|c| c.clipboard_history_size().to_string()),
-    // ── 確認 ──
+    // ── Confirmations ──
     boolean("confirmations.before_copy")
         .effective(|c| {
             c.confirmation_policy()
@@ -554,7 +561,7 @@ pub const CATALOG: &[ConfigKeySpec] = &[
                 .to_string()
         })
         .owner("confirm-before"),
-    // ── 監視・ネットワーク ──
+    // ── Watching and network ──
     int(
         "watch.debounce_ms",
         crate::application::watch_tuning::MIN_DEBOUNCE_MS as i64,
@@ -587,105 +594,105 @@ pub const CATALOG: &[ConfigKeySpec] = &[
     .effective(|c| c.network_reachability_timeout_ms().to_string()),
 ];
 
-/// 一覧に出さないキー（またはその節）と、その理由。キーはドット区切りで、`a.b` は `a.b` 自身と
-/// `a.b.` 以下の全部を指す。
+/// The keys (or their sections) that are not shown in the list, and the reason. The key is
+/// dot-separated, and `a.b` means `a.b` itself and everything under `a.b.`.
 pub const EXCLUDED: &[(&str, &str)] = &[
     (
         "version",
-        "スキーマの版。保存のたびに現行の版へ書き直される",
+        "Schema version. It is rewritten to the current version on every save",
     ),
     (
         "history",
-        "状態の保存（履歴・カーソル位置・ドライブごとの最後のフォルダー）",
+        "State storage (history, cursor positions, the last folder of each drive)",
     ),
-    ("folder_views", "状態の保存（フォルダーごとのソート・表示）"),
+    ("folder_views", "State storage (sort and view per folder)"),
     (
         "view_defaults",
-        "状態の保存（表示メニューで選んだビューの既定）",
+        "State storage (defaults of the view chosen in the View menu)",
     ),
-    ("pinned_folders", "状態の保存（ピン留め）"),
+    ("pinned_folders", "State storage (pinned)"),
     (
         "registered_folders",
-        "ブックマークのパネルが RegisteredFolderManager 経由で扱う",
+        "Handled by the bookmarks panel through RegisteredFolderManager",
     ),
-    ("keybindings", "キーバインドのパネルが扱う"),
-    ("last_compress_format", "状態の保存（前回選んだ形式）"),
-    ("last_compress_level", "状態の保存（前回選んだ圧縮レベル）"),
+    ("keybindings", "Handled by the key bindings panel"),
+    ("last_compress_format", "State storage (last chosen format)"),
+    ("last_compress_level", "State storage (last compress level)"),
     (
         "last_extract_skip_single_root",
-        "状態の保存（前回のダイアログの選択）",
+        "State storage (last choice in the dialog)",
     ),
     (
         "last_create_dir_enter_created",
-        "状態の保存（前回のダイアログの選択）",
+        "State storage (last choice in the dialog)",
     ),
     (
         "update_check.last_checked",
-        "状態の保存（最後に確認した時刻）",
+        "State storage (time of the last check)",
     ),
     (
         "google_drive.client_secret",
-        "旧形式の移行用。DPAPI で保護して toml へは書き出さない",
+        "For migrating the old format. Protected with DPAPI and not written to the toml",
     ),
     (
         "box.client_secret",
-        "旧形式の移行用。DPAPI で保護して toml へは書き出さない",
+        "For migrating the old format. Protected with DPAPI and not written to the toml",
     ),
-    ("window.x", "状態の保存（ウィンドウ位置）"),
-    ("window.y", "状態の保存（ウィンドウ位置）"),
-    ("window.width", "状態の保存（ウィンドウ幅）"),
-    ("window.height", "状態の保存（ウィンドウ高さ）"),
-    ("window.is_maximized", "状態の保存（最大化）"),
-    ("window.is_dual_pane", "状態の保存（2 画面）"),
-    ("window.show_tree_view", "状態の保存（ツリーの表示）"),
-    ("window.show_toolbar", "状態の保存（ツールバーの表示）"),
+    ("window.x", "State storage (window position)"),
+    ("window.y", "State storage (window position)"),
+    ("window.width", "State storage (window width)"),
+    ("window.height", "State storage (window height)"),
+    ("window.is_maximized", "State storage (maximized)"),
+    ("window.is_dual_pane", "State storage (dual pane)"),
+    ("window.show_tree_view", "State storage (tree visibility)"),
+    ("window.show_toolbar", "State storage (toolbar visibility)"),
     (
         "window.show_folder_bar",
-        "状態の保存（フォルダーバーの表示）",
+        "State storage (folder bar visibility)",
     ),
     (
         "window.show_status_bar",
-        "状態の保存（ステータスバーの表示）",
+        "State storage (status bar visibility)",
     ),
-    ("window.splitter_pos", "状態の保存（分割位置）"),
-    ("window.tree_splitter_pos", "状態の保存（ツリーの分割位置）"),
-    ("window.left_pane_path", "状態の保存（ペインのパス）"),
-    ("window.right_pane_path", "状態の保存（ペインのパス）"),
-    ("window.left_tabs", "状態の保存（タブのセッション）"),
+    ("window.splitter_pos", "State storage (splitter position)"),
+    ("window.tree_splitter_pos", "State storage (tree splitter)"),
+    ("window.left_pane_path", "State storage (pane path)"),
+    ("window.right_pane_path", "State storage (pane path)"),
+    ("window.left_tabs", "State storage (tab session)"),
     (
         "window.left_active_tab_index",
-        "状態の保存（タブのセッション）",
+        "State storage (session of the tabs)",
     ),
-    ("window.left_locked_tabs", "状態の保存（タブのセッション）"),
-    ("window.right_tabs", "状態の保存（タブのセッション）"),
+    ("window.left_locked_tabs", "State storage (tab session)"),
+    ("window.right_tabs", "State storage (tab session)"),
     (
         "window.right_active_tab_index",
-        "状態の保存（タブのセッション）",
+        "State storage (session of the tabs)",
     ),
-    ("window.right_locked_tabs", "状態の保存（タブのセッション）"),
-    ("window.preview_visible", "状態の保存（プレビューの表示）"),
-    ("window.preview_width", "状態の保存（プレビューの幅）"),
-    ("window.side_pane_tab", "状態の保存（サイドペインのタブ）"),
+    ("window.right_locked_tabs", "State storage (tab session)"),
+    ("window.preview_visible", "State storage (preview shown)"),
+    ("window.preview_width", "State storage (preview width)"),
+    ("window.side_pane_tab", "State storage (side pane tab)"),
     (
         "window.preview_floating",
-        "状態の保存（プレビューの別窓化）",
+        "State storage (preview in a separate window)",
     ),
     (
         "window.preview_window_topmost",
-        "状態の保存（別窓の最前面。メニューで切り替える）",
+        "State storage (always-on-top of the separate window; toggled from the menu)",
     ),
     (
         "window.preview_window_bounds",
-        "状態の保存（別窓の位置・大きさ）",
+        "State storage (position and size of the separate window)",
     ),
     (
         "window.collapsed_tree_sections",
-        "状態の保存（ツリーの折りたたみ）",
+        "State storage (collapsed tree sections)",
     ),
-    ("window.expanded_tree_nodes", "状態の保存（ツリーの展開）"),
+    ("window.expanded_tree_nodes", "State storage (tree expand)"),
 ];
 
-/// `prefix` が `key` 自身か、その祖先（`a.b` に対する `a`）か。
+/// Whether `prefix` is `key` itself or its ancestor (`a` for `a.b`).
 fn covers(prefix: &str, key: &str) -> bool {
     key == prefix
         || key
@@ -693,12 +700,12 @@ fn covers(prefix: &str, key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// `key` のカタログ項目。
+/// The catalog entry of `key`.
 pub fn find(key: &str) -> Option<&'static ConfigKeySpec> {
     CATALOG.iter().find(|spec| spec.key == key)
 }
 
-/// `key` が除外されているときの理由。
+/// The reason when `key` is excluded.
 pub fn excluded_reason(key: &str) -> Option<&'static str> {
     EXCLUDED
         .iter()
@@ -726,7 +733,7 @@ mod tests {
     };
     use crate::presentation::dialogs::settings_dialog::category::{CATEGORIES, PanelDeps};
 
-    /// `prefix` + `.` + `name`（`prefix` が空ならそのまま）。
+    /// `prefix` + `.` + `name` (just `name` if `prefix` is empty).
     fn join(prefix: &str, name: &str) -> String {
         if prefix.is_empty() {
             name.to_string()
@@ -744,12 +751,13 @@ mod tests {
         };
     }
 
-    /// `$ty` の**全フィールド**を列挙する。
+    /// Enumerates **all the fields** of `$ty`.
     ///
-    /// 呼ばれないクロージャで `$ty { a: _, b: _, .. }` ではなく**`..` なし**の分解パターンを
-    /// 作るので、フィールドを足す・消すとここがコンパイルエラーになる。`leaves` は一覧の
-    /// キーになるフィールド（serde の別名があれば `=> "名前"`）、`sections` は別に展開する節
-    /// （この関数の戻り値には入れない）。
+    /// It builds a destructuring pattern **without `..`**, not `$ty { a: _, b: _, .. }`, in a
+    /// closure that is never called, so adding or removing a field makes a compile error here.
+    /// `leaves` are the fields that become keys of the list (`=> "name"` if there is a serde
+    /// alias), and `sections` are the sections that are expanded separately (not included in the
+    /// return value of this function).
     macro_rules! fields {
         ($ty:ident, $prefix:expr, leaves [ $( $f:ident $(=> $name:literal)? ),* $(,)? ],
          sections [ $( $s:ident ),* $(,)? ]) => {{
@@ -761,14 +769,14 @@ mod tests {
         }};
     }
 
-    /// 節の中身が全部葉のとき。
+    /// For when everything in the section is a leaf.
     macro_rules! leaves_only {
         ($ty:ident, $prefix:expr, [ $( $f:ident ),* $(,)? ]) => {
             fields!($ty, $prefix, leaves [ $( $f ),* ], sections [])
         };
     }
 
-    /// 設定の全キー（葉）。節は再帰して展開する。
+    /// All the keys (leaves) of the settings. Sections are expanded recursively.
     fn every_field() -> Vec<String> {
         use crate::domain::config::AppConfig;
         let mut keys = fields!(
@@ -1015,9 +1023,10 @@ mod tests {
         keys
     }
 
-    /// 網羅の要。設定のフィールドは**カタログか除外のどちらかに必ずある**（足し忘れを許さない）。
-    /// 逆に、カタログにあるキーは実在するフィールドでなければならない（綴りの誤り・消えた
-    /// フィールドを許さない）。除外の項目も、何かを指していなければならない。
+    /// The keystone of completeness. Every field of the settings is **always in either the catalog
+    /// or the exclusions** (forgetting to add one is not allowed). Conversely, a key in the catalog
+    /// must be a field that exists (a misspelling or a field that has disappeared is not allowed).
+    /// An excluded item must also point at something.
     #[test]
     fn every_config_field_is_cataloged_or_excluded() {
         let fields = every_field();
@@ -1028,7 +1037,7 @@ mod tests {
             .collect();
         assert!(
             unaccounted.is_empty(),
-            "CATALOG にも EXCLUDED にも無い設定のキー: {unaccounted:?}"
+            "setting keys that are in neither CATALOG nor EXCLUDED: {unaccounted:?}"
         );
 
         let known: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
@@ -1039,7 +1048,7 @@ mod tests {
             .collect();
         assert!(
             dangling.is_empty(),
-            "CATALOG にあるが設定に存在しないキー: {dangling:?}"
+            "keys that are in CATALOG but do not exist in the settings: {dangling:?}"
         );
 
         let stale: Vec<&str> = EXCLUDED
@@ -1049,7 +1058,7 @@ mod tests {
             .collect();
         assert!(
             stale.is_empty(),
-            "EXCLUDED にあるが何も指していない項目: {stale:?}"
+            "items that are in EXCLUDED but point at nothing: {stale:?}"
         );
     }
 
@@ -1059,7 +1068,7 @@ mod tests {
             assert_eq!(
                 excluded_reason(spec.key),
                 None,
-                "'{}' が CATALOG と EXCLUDED の両方にある",
+                "'{}' is in both CATALOG and EXCLUDED",
                 spec.key
             );
         }
@@ -1069,11 +1078,12 @@ mod tests {
     fn catalog_keys_are_unique() {
         let mut seen = BTreeSet::new();
         for spec in CATALOG {
-            assert!(seen.insert(spec.key), "'{}' が重複している", spec.key);
+            assert!(seen.insert(spec.key), "'{}' is duplicated", spec.key);
         }
     }
 
-    /// `Literal` の見本（TOML のインラインリテラル）。キーに合う型でなければ `set` が弾く。
+    /// The sample of a `Literal` (a TOML inline literal). `set` rejects it unless it is a type that
+    /// fits the key.
     fn literal_sample(key: &str) -> &'static str {
         match key {
             "file_colors.light"
@@ -1088,12 +1098,13 @@ mod tests {
             | "icons.simple_extensions"
             | "preview.excludes"
             | "watch.excludes" => r#"["a", "b"]"#,
-            other => panic!("'{other}' の Literal 見本が無い（テストの表へ足す）"),
+            other => panic!("no Literal sample for '{other}' (add it to the test's table)"),
         }
     }
 
-    /// 種類ごとの見本値。`variant` が 0 と 1 で値を変える（同じ値だと「パネルが書いた値と
-    /// たまたま同じ」を変化なしと見分けられない）。
+    /// The sample value for each kind. `variant` changes the value between 0 and 1 (with the same
+    /// value, "happens to be the same as the value the panel wrote" cannot be told apart from no
+    /// change).
     fn sample(spec: &ConfigKeySpec, variant: usize) -> Option<toml::Value> {
         Some(match spec.kind {
             KeyKind::Bool => toml::Value::Boolean(variant == 0),
@@ -1105,7 +1116,7 @@ mod tests {
                 } else {
                     variants.last()
                 }
-                .expect("候補が空")
+                .expect("no candidates")
                 .to_string(),
             ),
             KeyKind::Literal => {
@@ -1117,7 +1128,7 @@ mod tests {
         })
     }
 
-    /// `AppConfig::default()` へ、`variant` の見本を全キーに入れた設定。
+    /// The settings made by putting the `variant` samples for all keys into `AppConfig::default()`.
     fn config_with_samples(variant: usize) -> AppConfig {
         let mut config = AppConfig::default();
         for spec in CATALOG {
@@ -1125,7 +1136,7 @@ mod tests {
                 continue;
             };
             config = crate::domain::config::key_value::set(&config, spec.key, Some(value))
-                .unwrap_or_else(|e| panic!("'{}' の見本を set できない: {e}", spec.key));
+                .unwrap_or_else(|e| panic!("cannot set the sample of '{}': {e}", spec.key));
         }
         config
     }
@@ -1139,19 +1150,20 @@ mod tests {
             };
             let updated =
                 crate::domain::config::key_value::set(&defaults, spec.key, Some(value.clone()))
-                    .unwrap_or_else(|e| panic!("'{}' を set できない: {e}", spec.key));
+                    .unwrap_or_else(|e| panic!("cannot set '{}': {e}", spec.key));
             let written = crate::domain::config::key_value::to_value(&updated).unwrap();
             assert_eq!(
                 crate::domain::config::key_value::get(&written, spec.key),
                 Some(&value),
-                "'{}' に書いた値が読み戻せない",
+                "the value written to '{}' cannot be read back",
                 spec.key
             );
         }
     }
 
-    /// 候補の綴りは、解決側が実際に受け付ける綴りでなければならない。誤っていると解決側が
-    /// 黙って既定へ落ち、一覧で選んだ値が効かない。
+    /// The spelling of a candidate must be a spelling that the resolving side actually accepts. If
+    /// it is wrong, the resolving side silently falls to the default, and the value chosen in the
+    /// list has no effect.
     #[test]
     fn enum_variants_survive_effective() {
         for spec in CATALOG {
@@ -1160,7 +1172,7 @@ mod tests {
             };
             for variant in variants {
                 let mut config = AppConfig::default();
-                // `startup_location = "folder"` は行き先が空だと「復元」へ倒れる。
+                // `startup_location = "folder"` falls to "restore" when the destination is empty.
                 if spec.key == "window.startup_location" {
                     config = crate::domain::config::key_value::set(
                         &config,
@@ -1174,11 +1186,11 @@ mod tests {
                     spec.key,
                     Some(toml::Value::String(variant.to_string())),
                 )
-                .unwrap_or_else(|e| panic!("'{}' = {variant} を set できない: {e}", spec.key));
+                .unwrap_or_else(|e| panic!("cannot set '{}' = {variant}: {e}", spec.key));
                 assert_eq!(
                     effective(&config),
                     *variant,
-                    "'{}' の候補 '{variant}' が実効値に届かない（綴りの誤り？）",
+                    "the candidate '{variant}' of '{}' does not reach the effective value (misspelled?)",
                     spec.key
                 );
             }
@@ -1193,26 +1205,29 @@ mod tests {
                 .iter()
                 .find(|c| c.id == owner)
                 .unwrap_or_else(|| {
-                    panic!("'{}' の owner '{owner}' が CATEGORIES に無い", spec.key)
+                    panic!("owner '{owner}' of '{}' is not in CATEGORIES", spec.key)
                 });
             assert!(
                 category.make_panel.is_some(),
-                "'{}' の owner '{owner}' はパネルを持たない",
+                "owner '{owner}' of '{}' has no panel",
                 spec.key
             );
         }
     }
 
-    /// `owner` を実測で裏付ける。各パネルを作り、見本を入れた設定へ `write_to_config` して、
-    /// 値が変わったキー＝そのパネルが書くキーとする。それが `owner` の一覧と一致する。
+    /// Backs `owner` with a measurement. Each panel is created and `write_to_config` is run on the
+    /// settings that hold the samples, and the keys whose value changed are taken to be the keys
+    /// that panel writes. That agrees with the `owner` list.
     ///
-    /// 見本は 2 通り（真偽・最小/最大・先頭/末尾の候補）で試す。1 通りだと、パネルが書いた
-    /// 値とたまたま同じ見本のキーが「書かない」に見える。
-    /// 編集したときだけ自分のキーを書くパネル。何も触らずに `write_to_config` しても値が
-    /// 変わらないので、実測では「書かない」に見える。書くキーを別のパネルが持つこと
-    /// （上の向きの検査）はこの表に関係なく測る。
+    /// The samples are tried in two ways (true/false, min/max, first/last candidate). With one way,
+    /// a key whose sample happens to be the same as the value the panel wrote looks like "not
+    /// written".
+    /// Panels that write their own key only when edited. Running `write_to_config` without touching
+    /// anything does not change the value, so in the measurement they look like "not written". That
+    /// another panel holds a key they write (the check in the upward direction above) is measured
+    /// regardless of this table.
     ///
-    /// - `command-bar`（#2605）: 無変更なら `[command_bar]` を書かない（`panel_command_bar.rs`）。
+    /// - `command-bar` (#2605): writes no `[command_bar]` when unchanged (`panel_command_bar.rs`).
     const WRITES_ONLY_WHEN_EDITED: &[&str] = &["command-bar"];
 
     #[test]
@@ -1237,7 +1252,7 @@ mod tests {
             };
             let host = PanelHost::visible();
             let panel = make_panel(host.container(), HFONT::default(), 96, &deps)
-                .unwrap_or_else(|e| panic!("'{}' のパネルを作れない: {e}", category.id));
+                .unwrap_or_else(|e| panic!("cannot create the panel of '{}': {e}", category.id));
 
             let mut changed = BTreeSet::new();
             for variant in 0..2 {
@@ -1258,20 +1273,21 @@ mod tests {
 
         let mut problems = Vec::new();
         for (id, written) in &written_by {
-            // 表の配列は測っていない（上の `changed`）ので、宣言の側からも外す。
+            // Arrays of tables are not measured (`changed` above), so they are also removed from
+            // the declared side.
             let declared: BTreeSet<&str> = CATALOG
                 .iter()
                 .filter(|spec| spec.owner == Some(*id) && spec.kind != KeyKind::TableArray)
                 .map(|spec| spec.key)
                 .collect();
             for key in written.difference(&declared) {
-                problems.push(format!("'{id}' のパネルは '{key}' を書くが owner が違う"));
+                problems.push(format!("panel '{id}' writes '{key}', owner differs"));
             }
             if WRITES_ONLY_WHEN_EDITED.contains(id) {
                 continue;
             }
             for key in declared.difference(written) {
-                problems.push(format!("'{key}' の owner は '{id}' だがパネルは書かない"));
+                problems.push(format!("'{key}' owned by '{id}', which never writes it"));
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));

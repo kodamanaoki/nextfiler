@@ -1,23 +1,26 @@
-//! 「確認 > 操作前」パネル（#1484）。
+//! The "Confirmations > Before acting" panel (#1484).
 //!
-//! 操作を始める前に確認を出すかを種別ごとに選ぶ。「マーク（チェック）を 1 つも付けずに
-//! 操作キーを押したとき」の既定動作は #2589 で「未マーク時」パネル
-//! （[`panel_unmarked`](super::panel_unmarked)）へ移した。
+//! Chooses, per kind, whether to show a confirmation before an operation starts. The default
+//! behavior for "when an operation key is pressed without marking (checking) anything" was moved
+//! to the "When unmarked" panel ([`panel_unmarked`](super::panel_unmarked)) in #2589.
 //!
-//! **「確認」はグループ**で、その下に確認を**増やす**側（ここ）と**減らす**側
-//! （[`panel_unattended`](super::panel_unattended), #1448）が並ぶ。1 枚に収めなかったのは
-//! 高さが足りなかったからで、同じ枝に並べることで #1448 の「増やす設定と減らす設定が別の
-//! 場所にあると、利用者はどちらか一方しか見つけられない」は保っている。
+//! **"Confirmations" is a group**, under which the side that **adds** confirmations (here) and the
+//! side that **removes** them ([`panel_unattended`](super::panel_unattended), #1448) are lined up.
+//! They were not fitted on one panel because the height was not enough, and by lining them up on
+//! the same branch the point of #1448, "if the setting that adds and the setting that removes are
+//! in different places, the user can find only one of them", is kept.
 //!
-//! **チェックボックスの並びと既定値は [`ConfirmableOp`] が単一ソース**。初期チェックは
-//! [`ConfirmableOp::default_enabled`] から引くので、config 側の既定（`None` の解釈）と
-//! ここの初期表示が食い違えない。**削除の 2 つだけ既定がオン**——削除の確認はもともと
-//! 常に出ているので、ここは確認を減らす側のトグルになる。
+//! **The order and defaults of the check boxes have a single source, [`ConfirmableOp`].** The
+//! initial check is looked up from [`ConfirmableOp::default_enabled`], so the default on the config
+//! side (the interpretation of `None`) and the initial display here cannot disagree. **Only the two
+//! deletes are on by default** — the confirmation for delete has always been shown, so here they
+//! are toggles on the side that removes confirmations.
 //!
-//! **宛先の確認（#1403）は [`ConfirmableOp`] の外にある 5 本目のチェックボックス**。
-//! `ConfirmableOp` は合流点の「はい / いいえ」確認の種別（4 つ）だが、宛先の事前入力は
-//! 別の仕組み（`confirmations.ask_transfer_destination` / [`ConfirmationPolicy::asks_transfer_destination`]）
-//! なので列挙には足さず、4 本の直下に固定で 1 本だけ足す。
+//! **The destination confirmation (#1403) is a fifth check box outside [`ConfirmableOp`].**
+//! `ConfirmableOp` is the kind of the "Yes / No" confirmations at the merge point (four), but the
+//! pre-filling of the destination is a separate mechanism (`confirmations.ask_transfer_destination`
+//! / [`ConfirmationPolicy::asks_transfer_destination`]), so it is not added to the enumeration, and
+//! exactly one is added, fixed, right below the four.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -33,23 +36,24 @@ use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに帯を分ける（1900 番台は無人モード）。
+// The control ids are divided into bands per panel (the 1900s are Unattended).
 pub const ID_CONFIRM_BEFORE_DESC_LABEL: i32 = 2000;
 pub const ID_CONFIRM_BEFORE_CHECK_BASE: i32 = 2001;
 pub const ID_CONFIRM_BEFORE_CHECKS_DESC: i32 = 2005;
-/// 宛先の事前確認チェックボックス（#1403）。`ConfirmableOp` の並びの外なので、id の帯も
-/// 別に割り当てる（4 本の種別チェックとは重ならないが、連番ではない）。
+/// The check box for the pre-confirmation of the destination (#1403). It is outside the sequence
+/// of `ConfirmableOp`, so its id band is assigned separately (it does not overlap the four kind
+/// checks, but it is not consecutive).
 pub const ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK: i32 = 2009;
 
-// `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
-// ここで定義する（値は winuser.h）。
+// The `windows` crate does not export the button style and message constants, so they are defined
+// here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// チェックボックス 1 つの表示名。並び順とは独立に、種別そのものから引く。
+/// The display name of one check box. Looked up from the kind itself, independent of the order.
 fn op_label(op: ConfirmableOp) -> String {
     match op {
         ConfirmableOp::Copy => crate::fl!("settings-confirm-before-copy"),
@@ -59,32 +63,36 @@ fn op_label(op: ConfirmableOp) -> String {
     }
 }
 
-// 折り返すラベルの高さは [`LABEL_LINE_H`]（96dpi で 20px）の整数倍で取る。**取り足りないと
-// 溢れた行が枠の下へ静かに切れる**ので、行数は `label_heights_fit_both_languages` が ja / en
-// 両方で縛る（#1384 の測定器。#1448 は ja だけ見て en の最後の 1 語を落とした）。
+// The height of a wrapping label is taken as an integer multiple of [`LABEL_LINE_H`] (20px at
+// 96 dpi). **If too little is taken, the overflowing line is silently cut off below the frame**,
+// so `label_heights_fit_both_languages` binds the number of rows in both ja and en (the measuring
+// instrument of #1384; #1448 looked only at ja and dropped the last word of en).
 //
-// パネル領域の高さは 446px（`layout::BUTTON_AREA_TOP`）で、下端 12px を余白に残すため
-// **中身は 434px まで**。`every_control_fits_inside_the_panel` が縛る。
+// The height of the panel area is 446px (`layout::BUTTON_AREA_TOP`), and 12px at the bottom is
+// left as a margin, so **the contents go up to 434px**. `every_control_fits_inside_the_panel`
+// binds it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
-/// 説明は 2 行ぶん（ja / en とも 1 行だが、**余裕 0 行では文言 1 語で切れる**）。
+/// The description is two rows' worth (one row in both ja and en, but **with zero rows of slack it
+/// is cut off by one word of the text**).
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
-/// チェックボックス 1 個の高さと行送り（96dpi）。ラベルは 1 行で収まる長さにしてある
-/// （折り返すと 4 つ並べた意味が消える）。
+/// The height and the line pitch of one check box (at 96 dpi). The label is kept to a length that
+/// fits on one row (if it wrapped, the point of lining up four would be lost).
 const CHECK_HEIGHT: i32 = LABEL_LINE_H;
 const CHECK_PITCH: i32 = 22;
 const CHECK_FIRST_Y: i32 = 60;
 const CHECK_X: i32 = 16;
 const CHECK_WIDTH: i32 = 460;
-/// チェック群の補足は 4 行ぶん（ja は 3 行・en は 4 行）。左端をチェックボックスの文字位置へ
-/// 寄せるぶん幅が狭い。5 本目（宛先の事前確認）の下。
+/// The note for the check group is four rows' worth (three rows in ja and four in en). It is
+/// narrower because the left edge is shifted to the text position of the check boxes. Below the
+/// fifth (the pre-confirmation of the destination).
 const CHECKS_DESC: (i32, i32, i32, i32) = (34, 174, 442, LABEL_LINE_H * 4);
-/// チェックボックスの id（種別の並び順）。
+/// The id of a check box (in the order of the kinds).
 fn check_id(index: usize) -> i32 {
     ID_CONFIRM_BEFORE_CHECK_BASE + index as i32
 }
 
-/// チェックボックスの矩形（種別の並び順）。
+/// The rectangle of a check box (in the order of the kinds).
 fn check_rect(index: usize) -> (i32, i32, i32, i32) {
     (
         CHECK_X,
@@ -94,14 +102,14 @@ fn check_rect(index: usize) -> (i32, i32, i32, i32) {
     )
 }
 
-/// 宛先の事前確認チェックボックスの矩形（#1403）。`ConfirmableOp::ALL` の直下に同じ
-/// `CHECK_PITCH` で 1 本だけ並べる。
+/// The rectangle of the check box for the pre-confirmation of the destination (#1403). Exactly one
+/// is lined up right below `ConfirmableOp::ALL` with the same `CHECK_PITCH`.
 fn dest_prompt_rect() -> (i32, i32, i32, i32) {
     check_rect(ConfirmableOp::ALL.len())
 }
 
-/// フォント適用・再配置が触る id の全部。**チェックボックスは種別の数から導く**ので、
-/// 種別を 1 つ足したときに書き足し忘れができない。
+/// All the ids that applying the font and repositioning touch. **The check boxes are derived from
+/// the number of kinds**, so there is no way to forget to add one when a kind is added.
 fn all_ids() -> Vec<i32> {
     let mut ids: Vec<i32> = (0..ConfirmableOp::ALL.len()).map(check_id).collect();
     ids.extend([
@@ -112,32 +120,33 @@ fn all_ids() -> Vec<i32> {
     ids
 }
 
-/// 操作前の確認カテゴリのパネル。
+/// The panel of the "Before acting" confirmation category.
 pub struct ConfirmBeforePanel {
     container: HWND,
-    /// 種別の並び順のチェックボックス。
+    /// The check boxes in the order of the kinds.
     checks: Vec<HWND>,
-    /// 宛先の事前確認チェックボックス（#1403）。`ConfirmableOp` の外。
+    /// The check box for the pre-confirmation of the destination (#1403). Outside `ConfirmableOp`.
     dest_prompt: HWND,
 }
 
-/// チェックボックスが入っているか。
+/// Whether the check box is checked.
 fn is_checked(ctrl: HWND) -> bool {
-    // SAFETY: `ctrl` はこのパネルが保持する有効なチェックボックス。
+    // SAFETY: `ctrl` is a valid check box held by this panel.
     let state =
         unsafe { SendMessageW(ctrl, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     state == BST_CHECKED
 }
 
-/// 操作前の確認パネルのコントロールを生成する。
+/// Creates the controls of the "Before acting" confirmation panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
     config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
-    // **既定の解決は config 側と同じ 1 か所**（`ConfirmationPolicy::from_config`）。
-    // ここで `unwrap_or(false)` などと書くと、削除の既定オンがパネルにだけ反映されない。
+    // **The default is resolved in the same single place as on the config side**
+    // (`ConfirmationPolicy::from_config`). Writing `unwrap_or(false)` or the like here would leave
+    // the default-on of delete unreflected in the panel only.
     let policy = ConfirmationPolicy::from_config(config);
 
     ControlBuilder::new(parent, dpi)
@@ -156,7 +165,7 @@ pub fn create(
             .rect(rect.0, rect.1, rect.2, rect.3)
             .id(check_id(index))
             .build()?;
-        // SAFETY: `check` は直前に作った有効なチェックボックス。
+        // SAFETY: `check` is a valid check box created just before.
         unsafe {
             let state = if policy.before(*op) {
                 BST_CHECKED
@@ -181,7 +190,7 @@ pub fn create(
         )
         .id(ID_CONFIRM_BEFORE_DEST_PROMPT_CHECK)
         .build()?;
-    // SAFETY: `dest_prompt` は直前に作った有効なチェックボックス。
+    // SAFETY: `dest_prompt` is a valid check box created just before.
     unsafe {
         let state = if policy.asks_transfer_destination() {
             BST_CHECKED
@@ -217,10 +226,11 @@ impl SettingsPanel for ConfirmBeforePanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`).
         let mut confirmations = config.confirmations.clone().unwrap_or_default();
-        // 種別と保存先の対応は**ここ 1 か所**。並び順の index で書くと、種別を 1 つ挟んだ
-        // 瞬間に別のトグルへ保存される（#1344 / #1440 と同じ形）。
+        // The correspondence between a kind and where it is saved is in **this one place**. If it
+        // were written by the index of the order, the moment a kind was inserted in between, a
+        // value would be saved to a different toggle (the same form as #1344 / #1440).
         for (op, ctrl) in ConfirmableOp::ALL.iter().zip(&self.checks) {
             let value = Some(is_checked(*ctrl));
             match op {
@@ -275,15 +285,18 @@ mod tests {
     use super::*;
     use crate::domain::config::ConfirmationsConfig;
 
-    /// チェックボックスの四角と文字の間隔（96dpi 相当）。**文字が入る実効幅はこのぶん狭い**
-    /// ので、行数の見積もりからは差し引く。矩形の幅をそのまま渡すと、1 行に収まると
-    /// 見積もったラベルが実機で 2 行になる。
+    /// The gap between the square of a check box and the text (the equivalent at 96 dpi). **The
+    /// effective width in which the text fits is narrower by this much**, so it is subtracted in
+    /// the estimate of the number of rows. If the width of the rectangle were passed as it is, a
+    /// label estimated to fit on one row would take two rows on a real machine.
     const CHECKBOX_GLYPH_W: i32 = 20;
 
-    /// 設定を触っていない利用者のパネルは、削除の 2 つだけチェックが入る。
+    /// For a user who has not touched the settings, the panel has only the two delete boxes
+    /// checked.
     ///
-    /// **`create` が初期チェックを引くのと同じ 1 か所**（`ConfirmationPolicy::from_config`）を
-    /// 通す。パネル側に既定を書き写すと、config の既定を変えたときに表示だけ取り残される。
+    /// It goes through **the same single place that `create` uses to look up the initial check**
+    /// (`ConfirmationPolicy::from_config`). If the default were copied onto the panel side, only
+    /// the display would be left behind when the config default changes.
     #[test]
     fn an_untouched_config_checks_only_the_two_delete_boxes() {
         let policy = ConfirmationPolicy::from_config(&Config::default());
@@ -298,11 +311,13 @@ mod tests {
         );
     }
 
-    /// 宛先の事前確認チェックボックス（#1403）の初期チェックは、保存された設定に従う。
+    /// The initial check of the check box for the pre-confirmation of the destination (#1403)
+    /// follows the saved setting.
     ///
-    /// **`create` が初期チェックを引くのと同じ 1 か所**（`ConfirmationPolicy::from_config` →
-    /// `asks_transfer_destination`）を通す。パネル側で `unwrap_or(false)` を直に書くと、
-    /// config 側の既定解決が変わったときにパネルだけ取り残される。
+    /// It goes through **the same single place that `create` uses to look up the initial check**
+    /// (`ConfirmationPolicy::from_config` → `asks_transfer_destination`). If `unwrap_or(false)`
+    /// were written directly on the panel side, only the panel would be left behind when the
+    /// default resolution on the config side changes.
     #[test]
     fn the_destination_prompt_checkbox_follows_the_saved_setting() {
         let on = Config {
@@ -318,8 +333,9 @@ mod tests {
         assert!(!ConfirmationPolicy::from_config(&off).asks_transfer_destination());
     }
 
-    /// 表示名は種別ごとに違う。同じ文言が 2 つ並ぶと、利用者はどちらを選んだか分からない
-    /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
+    /// The display name differs for each kind. If the same text appeared twice, the user would save
+    /// the settings without knowing which one they chose (a copy mistake of an i18n key shows up in
+    /// this form).
     #[test]
     fn every_label_is_distinct() {
         crate::tests::i18n::init_i18n();
@@ -329,8 +345,9 @@ mod tests {
         assert_eq!(unique.len(), checks.len(), "{checks:?}");
     }
 
-    /// チェックボックスの id と矩形が種別ごとに重ならない。**id が重なると 2 つの種別が
-    /// 同じコントロールを指し**、矩形が重なると片方が隠れて押せなくなる。
+    /// The ids and rectangles of the check boxes do not overlap between kinds. **If ids overlapped,
+    /// two kinds would point at the same control**, and if rectangles overlapped, one of them
+    /// would be hidden and could not be pressed.
     #[test]
     fn every_checkbox_gets_its_own_id_and_row() {
         let ids: Vec<i32> = (0..ConfirmableOp::ALL.len()).map(check_id).collect();
@@ -338,7 +355,7 @@ mod tests {
         assert_eq!(unique.len(), ids.len(), "{ids:?}");
         assert!(
             ids.iter().all(|id| *id < ID_CONFIRM_BEFORE_CHECKS_DESC),
-            "チェックボックスの id が他のコントロールの帯へ食い込んでいる: {ids:?}"
+            "the ids of the check boxes cut into the band of other controls: {ids:?}"
         );
 
         for index in 1..ConfirmableOp::ALL.len() {
@@ -346,55 +363,60 @@ mod tests {
             let current = check_rect(index);
             assert!(
                 previous.1 + previous.3 <= current.1,
-                "{index} 行目が前の行に重なっている"
+                "row {index} overlaps the previous row"
             );
         }
 
-        // 宛先の事前確認（#1403）の id は `ConfirmableOp` の並びの外だが、`all_ids()` の
-        // 中で他のどの id とも重ならない。
+        // The id of the pre-confirmation of the destination (#1403) is outside the sequence of
+        // `ConfirmableOp`, but within `all_ids()` it does not overlap any other id.
         let all = all_ids();
         let unique_all: std::collections::BTreeSet<&i32> = all.iter().collect();
         assert_eq!(unique_all.len(), all.len(), "{all:?}");
 
-        // 5 本目（宛先の事前確認）の行は 4 本目に重ならない。
+        // The row of the fifth (the pre-confirmation of the destination) does not overlap the
+        // fourth.
         let last_type_check = check_rect(ConfirmableOp::ALL.len() - 1);
         let dest_row = dest_prompt_rect();
         assert!(
             last_type_check.1 + last_type_check.3 <= dest_row.1,
-            "宛先の事前確認の行が 4 本目に重なっている"
+            "the row of the pre-confirmation of the destination overlaps the fourth"
         );
     }
 
-    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる（#1384 の測定器）。
+    /// A wrapping label fits in the reserved number of rows in **both ja and en** (the measuring
+    /// instrument of #1384).
     ///
-    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
-    /// **#1448 は ja だけ見て en の最後の 1 行を落とした**。必要な行数は言語で違うので、
-    /// 片方だけ測っても意味がない。文言を伸ばしたときにここで落ちる。
+    /// An overflowing row is silently cut off below the frame — neither an error nor a warning
+    /// appears, so it goes unnoticed until it is seen on a real machine. **#1448 looked only at ja
+    /// and dropped the last row of en.** The number of rows needed differs by language, so
+    /// measuring only one is meaningless. It fails here when the text is lengthened.
     ///
-    /// チェックボックスは 1 行前提なので、四角のぶん狭い実効幅で測る。
+    /// A check box is assumed to be one row, so it is measured with the effective width narrowed by
+    /// the square.
     #[test]
     fn label_heights_fit_both_languages() {
         use crate::presentation::dialogs::layout_constants::{
             estimated_label_rows, ftl_message, reserved_label_rows,
         };
 
-        // (i18n キー, 幅, 高さ, 説明)
+        // (i18n key, width, height, description)
         let mut labels = vec![
             (
                 "settings-confirm-before-description",
                 DESC.2,
                 DESC.3,
-                "説明",
+                "description",
             ),
             (
                 "settings-confirm-before-checks-description",
                 CHECKS_DESC.2,
                 CHECKS_DESC.3,
-                "チェック群の補足",
+                "note for the check group",
             ),
         ];
-        // チェックボックスのラベルは 1 行で収まる長さにしてある（並べる意味が消えるので
-        // 折り返させない）。四角と文字の間隔を差し引いた実効幅で測る。
+        // The labels of the check boxes are kept to a length that fits on one row (the point of
+        // lining them up would be lost if they wrapped). Measured with the effective width after
+        // subtracting the gap between the square and the text.
         for key in [
             "settings-confirm-before-copy",
             "settings-confirm-before-move",
@@ -406,7 +428,7 @@ mod tests {
                 key,
                 CHECK_WIDTH - CHECKBOX_GLYPH_W,
                 CHECK_HEIGHT,
-                "チェック",
+                "check box",
             ));
         }
 
@@ -417,37 +439,39 @@ mod tests {
                 let reserved = reserved_label_rows(*height);
                 assert!(
                     needed <= reserved,
-                    "{locale} の{what}（{key}）が {needed} 行必要なのに {reserved} 行しか\
-                     取っていない: {text}"
+                    "the {what} ({key}) of {locale} needs {needed} rows but only {reserved} rows \
+                     are reserved: {text}"
                 );
             }
         }
     }
 
-    /// 全コントロールがパネル領域（96dpi 換算で高さ 446px）に収まる。
+    /// All controls fit inside the panel area (446px high at 96 dpi).
     ///
-    /// **足りない高さは STATIC が黙って切る**（#1448 は実機で en の最後の 1 語を落とした）。
-    /// はみ出しはそれ以前の問題で、コントロールごと画面の外に出る。下端 12px は余白。
+    /// **A STATIC silently cuts off whatever height is lacking** (#1448 dropped the last word of
+    /// en on a real machine). Overflowing is a problem that comes before that, and the control as
+    /// a whole goes off the screen. The 12px at the bottom is a margin.
     #[test]
     fn every_control_fits_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         let bottom = BUTTON_AREA_TOP - 12;
-        // 「最後のチェックボックス」は宛先の事前確認（#1403）——`ConfirmableOp` の 4 本の
-        // 直下に足した 5 本目で、これが実際にパネルの一番下のチェック行になる。
+        // The "last check box" is the pre-confirmation of the destination (#1403) — the fifth added
+        // right below the four of `ConfirmableOp`, and it actually becomes the bottom check row of
+        // the panel.
         let last_check = dest_prompt_rect();
         for (name, r) in [
-            ("説明", DESC),
-            ("最後のチェックボックス", last_check),
-            ("チェック群の補足", CHECKS_DESC),
+            ("description", DESC),
+            ("last check box", last_check),
+            ("note for the check group", CHECKS_DESC),
         ] {
             assert!(
                 r.1 + r.3 <= bottom,
-                "{name} の下端 {} がパネル（{bottom}）を超えている",
+                "the bottom edge {} of the {name} exceeds the panel ({bottom})",
                 r.1 + r.3
             );
         }
-        // 上から下へ、重ならずに並ぶ。
+        // From top to bottom, lined up without overlapping.
         assert!(DESC.1 + DESC.3 <= CHECK_FIRST_Y);
         assert!(last_check.1 + last_check.3 <= CHECKS_DESC.1);
     }

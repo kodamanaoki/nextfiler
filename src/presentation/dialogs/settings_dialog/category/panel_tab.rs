@@ -1,23 +1,25 @@
-//! 「移動 > タブ」パネル（#1992）。タブを**開くとき**と**閉じたあと**の既定をまとめる。
+//! The "Navigation > Tabs" panel (#1992). Gathers the defaults for when a tab is **opened** and
+//! after it is **closed**.
 //!
-//! 持つのは 4 つ:
+//! It holds four:
 //!
-//! - 新規タブで開く場所（#1261。`window.new_tab_location`）
-//! - 同じフォルダーのタブがあれば切り替える（#1712。`window.new_tab_find_existing`）
-//! - 新規タブの挿入位置（#1994。`window.new_tab_position`）
-//! - タブを閉じたあとにアクティブにするタブ（#1992。`window.close_tab_focus`）
+//! - Where a new tab opens (#1261; `window.new_tab_location`)
+//! - Switching to the tab of the same folder if there is one (#1712;
+//!   `window.new_tab_find_existing`)
+//! - The insertion position of a new tab (#1994; `window.new_tab_position`)
+//! - The tab to activate after a tab is closed (#1992; `window.close_tab_focus`)
 //!
-//! 前の 2 つは #1992 まで「表示」パネルにあった。移したのは、あちらが**一覧とペインの
-//! 見え方**で埋まっていて 96dpi 換算の残り高さが 2px しか無く、タブの設定を足す場所が
-//! 無かったため。config のキーは変えていないので、
-//! 既存の `config.toml` はそのまま読める。
+//! The first two were in the "View" panel until #1992. They were moved because that panel was
+//! filled with **the look of the list and the panes**, the remaining height at 96 dpi was only
+//! 2px, and there was no room to add the tab settings. The config keys are unchanged, so an
+//! existing `config.toml` is read as it is.
 //!
-//! 値の意味と既定の倒し方は
+//! The meaning of the values and how the default is fallen back to are held solely by
 //! [`AppConfig::new_tab_opens_home`](crate::domain::config::AppConfig::new_tab_opens_home) /
 //! [`AppConfig::new_tab_finds_existing`](crate::domain::config::AppConfig::new_tab_finds_existing) /
 //! [`AppConfig::new_tab_position`](crate::domain::config::AppConfig::new_tab_position) /
-//! [`AppConfig::close_tab_focus`](crate::domain::config::AppConfig::close_tab_focus) が
-//! 単独で持ち、ここは綴りを書き出すだけの窓口である。
+//! [`AppConfig::close_tab_focus`](crate::domain::config::AppConfig::close_tab_focus); this is only
+//! a gateway that writes out the spelling.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -38,7 +40,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（2300 番台まで使用中）。
+// The control ids are divided into a band of 100 per panel (the 2300s are in use).
 pub const ID_LABEL_NEW_TAB: i32 = 2400;
 pub const ID_RADIO_NEW_TAB_CURRENT: i32 = 2401;
 pub const ID_RADIO_NEW_TAB_HOME: i32 = 2402;
@@ -53,18 +55,21 @@ pub const ID_LABEL_NEW_TAB_POSITION: i32 = 2410;
 pub const ID_RADIO_NEW_TAB_POSITION_END: i32 = 2411;
 pub const ID_RADIO_NEW_TAB_POSITION_ADJACENT: i32 = 2412;
 
-// 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
-// 見る**（`panel_layout.rs` / `panel_startup.rs` と同じ流儀。座標を両方へ書くと、行を足した
-// 人が片方だけ直して DPI 変更でパネルが崩れる）。
+// The rectangles of the rows (at 96 dpi, `(x, y, width, height)`). **`create` and `reposition`
+// look only at this table** (the same style as `panel_layout.rs` / `panel_startup.rs`; if the
+// coordinates were written in both, whoever added a row would fix only one of them and the panel
+// would break on a DPI change).
 const ROW_NEW_TAB_LABEL: (i32, i32, i32, i32) = (16, 16, 440, 20);
 const ROW_NEW_TAB_CURRENT: (i32, i32, i32, i32) = (16, 40, 440, 24);
 const ROW_NEW_TAB_HOME: (i32, i32, i32, i32) = (16, 68, 440, 24);
 const ROW_NEW_TAB_FIND_EXISTING: (i32, i32, i32, i32) = (16, 100, 440, 24);
-// 挿入位置の群（#1994）。新規タブの群と「タブを閉じたあと」の群のあいだへ挟む。
+// The group for the insertion position (#1994). Put between the group of new tabs and the group of
+// "after closing a tab".
 const ROW_NEW_TAB_POSITION_LABEL: (i32, i32, i32, i32) = (16, 140, 440, 20);
 const ROW_NEW_TAB_POSITION_END: (i32, i32, i32, i32) = (16, 164, 440, 24);
 const ROW_NEW_TAB_POSITION_ADJACENT: (i32, i32, i32, i32) = (16, 192, 440, 24);
-// 群の区切りは「タブを閉じたあと」のラベル行が担う（`panel_layout.rs` と同じ流儀）。
+// The separation of the groups is handled by the label row of "after closing a tab" (the same
+// style as `panel_layout.rs`).
 const ROW_CLOSE_FOCUS_LABEL: (i32, i32, i32, i32) = (16, 232, 440, 20);
 const ROW_CLOSE_FOCUS_RIGHT: (i32, i32, i32, i32) = (16, 256, 440, 24);
 const ROW_CLOSE_FOCUS_LEFT: (i32, i32, i32, i32) = (16, 284, 440, 24);
@@ -72,8 +77,9 @@ const ROW_CLOSE_FOCUS_FIRST: (i32, i32, i32, i32) = (16, 312, 440, 24);
 const ROW_CLOSE_FOCUS_LAST: (i32, i32, i32, i32) = (16, 340, 440, 24);
 const ROW_CLOSE_FOCUS_RECENT: (i32, i32, i32, i32) = (16, 368, 440, 24);
 
-/// 生成順に並べた行の矩形。`reposition` が [`TabPanel::controls_in_row_order`] と
-/// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
+/// The rectangles of the rows in creation order. `reposition` pairs it with
+/// [`TabPanel::controls_in_row_order`] as an **array of the same length**, so adding to only one of
+/// them does not compile.
 const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_NEW_TAB_LABEL,
     ROW_NEW_TAB_CURRENT,
@@ -90,8 +96,8 @@ const ROWS: [(i32, i32, i32, i32); 13] = [
     ROW_CLOSE_FOCUS_RECENT,
 ];
 
-/// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
-/// システム既定の見た目のまま残る）。件数は `ROWS` と突き合わせる。
+/// The targets for applying the font. Labels are included (otherwise the dialog's font is not
+/// applied and they stay in the system default look). The count is matched against `ROWS`.
 const TAB_IDS: [i32; ROWS.len()] = [
     ID_LABEL_NEW_TAB,
     ID_RADIO_NEW_TAB_CURRENT,
@@ -113,8 +119,8 @@ const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// タブカテゴリのパネル。ドライブごとの最終訪問ディレクトリの記憶（#1350）は #2589 で
-/// 「移動」パネル（`panel_navigation.rs`）へ移した。
+/// The panel of the Tabs category. Remembering the last visited directory of each drive (#1350) was
+/// moved to the "Navigation" panel (`panel_navigation.rs`) in #2589.
 pub struct TabPanel {
     container: HWND,
     new_tab_label: HWND,
@@ -132,7 +138,7 @@ pub struct TabPanel {
     close_focus_recent: HWND,
 }
 
-/// タブパネルのコントロールを生成する。
+/// Creates the controls of the Tabs panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -141,7 +147,7 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let radio_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON);
 
-    // 新規タブの初期表示（#1261）。
+    // The initial display of a new tab (#1261).
     let new_tab_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-tab-new-tab-label"))
         .style(WS_CHILD | WS_VISIBLE)
@@ -154,8 +160,8 @@ pub fn create(
         .id(ID_LABEL_NEW_TAB)
         .build()?;
 
-    // ラジオは**z オーダー上で連続**していなければならない（`GetNextDlgGroupItem` は
-    // z オーダーを歩く）。別の群のコントロールを途中へ挟むと群がそこで切れる。
+    // The radios must be **contiguous in the z order** (`GetNextDlgGroupItem` walks the z order).
+    // If a control of another group were put in between, the group would be cut there.
     let new_tab_current = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-tab-new-tab-current"))
@@ -183,8 +189,8 @@ pub fn create(
         .id(ID_RADIO_NEW_TAB_HOME)
         .build()?;
 
-    // 既存タブへの合流（#1712）。ラジオの群はここで閉じる——`ControlBuilder` が既定で
-    // `WS_GROUP` を付けるので、閉じるために書くことは無い（#1697）。
+    // Merging into an existing tab (#1712). The radio group is closed here — `ControlBuilder` adds
+    // `WS_GROUP` by default, so there is nothing to write in order to close it (#1697).
     let new_tab_find_existing = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-tab-new-tab-find-existing"))
@@ -198,8 +204,8 @@ pub fn create(
         .id(ID_CHECK_NEW_TAB_FIND_EXISTING)
         .build()?;
 
-    // 新規タブの挿入位置（#1994）。ラジオの群はここで閉じ、新しい群をここから始める
-    // （`ControlBuilder` の既定 `WS_GROUP` に任せる。#1697）。
+    // The insertion position of a new tab (#1994). The radio group is closed here and a new group
+    // starts from here (left to the default `WS_GROUP` of `ControlBuilder`; #1697).
     let new_tab_position_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-tab-new-tab-position-label"))
         .style(WS_CHILD | WS_VISIBLE)
@@ -239,7 +245,7 @@ pub fn create(
         .id(ID_RADIO_NEW_TAB_POSITION_ADJACENT)
         .build()?;
 
-    // タブを閉じたあとの落とし先（#1992）。
+    // Where focus lands after a tab is closed (#1992).
     let close_focus_label = ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-tab-close-focus-label"))
         .style(WS_CHILD | WS_VISIBLE)
@@ -322,7 +328,7 @@ pub fn create(
         .build()?;
 
     unsafe {
-        // 未設定・未知の値はどちらも既定（カレントパス）側を選ぶ (#1261)。
+        // Unset and unknown values both select the default (current path) side (#1261).
         let home = config.new_tab_opens_home();
         SendMessageW(
             new_tab_current,
@@ -337,7 +343,7 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
-        // #1712: 既定はオフ。未設定・未知の値はどちらも「常に新規タブ」で開く。
+        // #1712: The default is off. Unset and unknown values both open "always in a new tab".
         let find_existing_check = if config.new_tab_finds_existing() {
             BST_CHECKED
         } else {
@@ -350,8 +356,9 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
-        // #1994: 初期選択は `new_tab_position()` から引く。未設定・未知の値はすべて末尾
-        // （従来の挙動）で、その倒し方はアクセサ 1 か所が持つ。
+        // #1994: The initial selection is looked up from `new_tab_position()`. Unset and unknown
+        // values all fall to the end (the previous behavior), and how they fall is held in one
+        // place, the accessor.
         let (position_end_check, position_adjacent_check) = match config.new_tab_position() {
             NewTabPosition::End => (BST_CHECKED, BST_UNCHECKED),
             NewTabPosition::Adjacent => (BST_UNCHECKED, BST_CHECKED),
@@ -369,8 +376,9 @@ pub fn create(
             Some(LPARAM(0)),
         );
 
-        // #1992: 初期選択は `close_tab_focus()` から引く。未設定・未知の値はすべて
-        // 「右のタブ」（従来の挙動）で、その倒し方はアクセサ 1 か所が持つ。
+        // #1992: The initial selection is looked up from `close_tab_focus()`. Unset and unknown
+        // values all fall to "The tab on the right" (the previous behavior), and how they fall is
+        // held in one place, the accessor.
         let selected = config.close_tab_focus();
         for (hwnd, focus) in close_focus_controls(
             close_focus_right,
@@ -408,8 +416,9 @@ pub fn create(
     }))
 }
 
-/// ラジオと [`CloseTabFocus`] の対応（#1992）。**初期選択と書き戻しの両方がこの表を見る**
-/// ので、片方だけに綴りを書く形にならない。
+/// The correspondence between the radios and [`CloseTabFocus`] (#1992). **Both the initial
+/// selection and the write-back look at this table**, so the spelling never ends up written on
+/// only one side.
 fn close_focus_controls(
     right: HWND,
     left: HWND,
@@ -426,8 +435,9 @@ fn close_focus_controls(
     ]
 }
 
-/// [`CloseTabFocus`] を config に書く綴りへ落とす。解釈側（`AppConfig::close_tab_focus`）と
-/// 対になる唯一の変換で、ここを通らずに綴りを書く場所を作らない。
+/// Turns a [`CloseTabFocus`] into the spelling written to the config. The only conversion paired
+/// with the interpreting side (`AppConfig::close_tab_focus`); no place that writes the spelling
+/// without going through here is created.
 pub(crate) fn close_tab_focus_value(focus: CloseTabFocus) -> &'static str {
     match focus {
         CloseTabFocus::Right => CLOSE_TAB_FOCUS_RIGHT,
@@ -439,10 +449,10 @@ pub(crate) fn close_tab_focus_value(focus: CloseTabFocus) -> &'static str {
 }
 
 impl TabPanel {
-    /// `ROWS` と 1:1 で対応する、生成順のコントロール。
+    /// The controls in creation order, in 1:1 correspondence with `ROWS`.
     ///
-    /// 長さを `ROWS` と同じに固定してあるので、行を足して片方だけ直すとコンパイルが
-    /// 通らない（`zip` で組むと末尾が黙って落ちる）。
+    /// The length is fixed to be the same as `ROWS`, so adding a row and fixing only one of them
+    /// does not compile (with a `zip`, the tail would silently be dropped).
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
             self.new_tab_label,
@@ -467,9 +477,10 @@ impl TabPanel {
         r == BST_CHECKED
     }
 
-    /// 選ばれているラジオを [`CloseTabFocus`] で返す。どれも押されていなければ既定
-    /// （[`CloseTabFocus::Right`]）——`BM_GETCHECK` が全部 0 を返す状況は生成直後には
-    /// 起きないが、既定を返しておけば「どれでもない」を下流へ漏らさない。
+    /// Returns the selected radio as a [`CloseTabFocus`]. If none is pressed, the default
+    /// ([`CloseTabFocus::Right`]) — a situation where `BM_GETCHECK` returns 0 for all of them does
+    /// not occur right after creation, but returning the default keeps "none of them" from leaking
+    /// downstream.
     fn selected_close_focus(&self) -> CloseTabFocus {
         close_focus_controls(
             self.close_focus_right,
@@ -490,7 +501,8 @@ impl SettingsPanel for TabPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // 既定側も明示的に書き出す。書かないと、ホームから戻したときに旧値が残る (#1261)。
+        // The default side is also written out explicitly. If it were not, the old value would
+        // remain when going back from Home (#1261).
         config.window.new_tab_location = Some(
             if Self::is_checked(self.new_tab_home) {
                 NEW_TAB_LOCATION_HOME
@@ -499,8 +511,9 @@ impl SettingsPanel for TabPanel {
             }
             .to_string(),
         );
-        // 既定側も明示的に書き出す（#1712）。書かないと、合流を切ったつもりが `None` へ
-        // 戻らず旧値のまま残る（#1261 と同じ理由）。
+        // The default side is also written out explicitly (#1712). If it were not, turning the
+        // merging off would not return to `None` and the old value would remain (the same reason
+        // as #1261).
         config.window.new_tab_find_existing = Some(
             if Self::is_checked(self.new_tab_find_existing) {
                 NEW_TAB_FIND_EXISTING_PANE
@@ -509,7 +522,8 @@ impl SettingsPanel for TabPanel {
             }
             .to_string(),
         );
-        // 既定側（末尾）も明示的に書き出す（#1994。#1261 / #1712 と同じ理由）。
+        // The default side (the end) is also written out explicitly (#1994; the same reason as
+        // #1261 / #1712).
         config.window.new_tab_position = Some(
             if Self::is_checked(self.new_tab_position_adjacent) {
                 NEW_TAB_POSITION_ADJACENT
@@ -518,7 +532,8 @@ impl SettingsPanel for TabPanel {
             }
             .to_string(),
         );
-        // 既定（右のタブ）も明示的に書き出す（#1992。#1261 / #1712 と同じ理由）。
+        // The default (the tab on the right) is also written out explicitly (#1992; the same reason
+        // as #1261 / #1712).
         config.window.close_tab_focus =
             Some(close_tab_focus_value(self.selected_close_focus()).to_string());
     }
@@ -526,7 +541,7 @@ impl SettingsPanel for TabPanel {
     fn reposition(&self, dpi: u32) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
         unsafe {
-            // 座標は `create` と同じ表（`ROWS`）から引く。
+            // The coordinates come from the same table as `create` (`ROWS`).
             for (hwnd, r) in self.controls_in_row_order().into_iter().zip(ROWS) {
                 let _ = SetWindowPos(
                     hwnd,
@@ -552,18 +567,20 @@ mod tests {
     use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// #1681 / #1992 / #1994: **3 つのラジオ群が互いに閉じている**こと。
+    /// #1681 / #1992 / #1994: **The three radio groups are closed against each other.**
     ///
-    /// 測るのは `IsDialogMessageW` が Tab / 矢印キーの行き先を決めるのに使うのと同じ 2 関数。
-    /// このパネルはラジオ群を 3 つ持つので、**どの群の矢印キーも他の群へ流れ込まない**
-    /// ことが要点になる——群を閉じるのは #1712 のチェックボックス（新規タブの群の直後）と
-    /// 挿入位置のラベル（挿入位置の群の直前）と「タブを閉じたあと」のラベル（落とし先の群の
-    /// 直前）で、どれも `ControlBuilder` の既定の `WS_GROUP` に任せている（#1697）。
+    /// What it measures is the same two functions that `IsDialogMessageW` uses to decide where Tab
+    /// and the arrow keys go. This panel has three radio groups, so the point is that **the arrow
+    /// keys of no group flow into another group** — the groups are closed by the check box of
+    /// #1712 (right after the group of new tabs), the label of the insertion position (right before
+    /// the group of the insertion position) and the label of "Tab to activate after closing a tab"
+    /// (right before the group of the landing), all of which are left to the default `WS_GROUP` of
+    /// `ControlBuilder` (#1697).
     #[test]
     fn the_three_radio_groups_are_closed_against_each_other() {
         let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("タブパネルを作れない");
+            .expect("cannot create the tab panel");
 
         let current = host.control(ID_RADIO_NEW_TAB_CURRENT);
         let home = host.control(ID_RADIO_NEW_TAB_HOME);
@@ -576,78 +593,81 @@ mod tests {
         assert_eq!(
             host.next_tab_item(host.start()),
             current,
-            "パネル先頭のラジオへ Tab が届かない"
+            "Tab does not reach the radio at the top of the panel"
         );
         assert_eq!(
             host.next_tab_item(current),
             find_existing,
-            "Tab はラジオ群をまたいで次のコントロールへ進む（群の 2 番目は飛ばす）"
+            "Tab crosses the radio group to the next control (the group's second is skipped)"
         );
         assert_eq!(
             host.next_tab_item(find_existing),
             position_end,
-            "Tab が挿入位置のラジオ群へ進まない"
+            "Tab does not advance to the radio group of the insertion position"
         );
         assert_eq!(
             host.next_tab_item(position_end),
             right,
-            "Tab が「タブを閉じたあと」のラジオ群へ進まない（挿入位置の群の 2 番目は飛ばす）"
+            "Tab does not advance to the radio group of \"Tab to activate after closing a tab\" \
+             (the second of the insertion position group is skipped)"
         );
 
         assert_eq!(
             host.next_group_item(current),
             home,
-            "矢印キーで群内の次のラジオへ移らない"
+            "the arrow key does not move to the next radio inside the group"
         );
         assert_eq!(
             host.next_group_item(home),
             current,
-            "新規タブの群が折り返さない（合流のチェックボックスまで伸びている）"
+            "the group of new tabs does not wrap (it extends to the merge check box)"
         );
         assert_eq!(
             host.next_group_item(find_existing),
             find_existing,
-            "合流のチェックボックス（#1712）がラジオの群を閉じていない"
+            "the merge check box (#1712) does not close the radio group"
         );
         assert_eq!(
             host.next_group_item(position_end),
             position_adjacent,
-            "矢印キーで挿入位置の群内の次のラジオへ移らない"
+            "the arrow key does not move to the next radio in the insertion position group"
         );
         assert_eq!(
             host.next_group_item(position_adjacent),
             position_end,
-            "挿入位置の群が折り返さない（落とし先のラベルまで伸びている）"
+            "the insertion position group does not wrap (it extends to the label of the landing)"
         );
         assert_eq!(
             host.next_group_item(recent),
             right,
-            "落とし先の群が折り返さない（5 つで閉じていない）"
+            "the group of the landing does not wrap (it is not closed at five)"
         );
     }
 
-    /// 行が重ならず、パネルの底（ボタン領域の上端）を超えないこと。`panel_layout.rs` の
-    /// 同名テストと同じ趣旨で、行を足したときに静かにはみ出すのを止める。
+    /// The rows do not overlap and do not exceed the bottom of the panel (the top edge of the
+    /// button area). Same intent as the test of the same name in `panel_layout.rs`: stops a row
+    /// from silently overflowing when one is added.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
         let mut bottom = 0;
         for (index, row) in ROWS.iter().enumerate() {
             assert!(
                 row.1 >= bottom,
-                "行 {index} の上端 {} が直前の行の下端 {bottom} より上にある",
+                "the top edge {} of row {index} is above the bottom edge {bottom} of the previous row",
                 row.1
             );
             bottom = row.1 + row.3;
         }
         assert!(
             bottom <= BUTTON_AREA_TOP,
-            "最下端 {bottom} がボタン領域の上端 {BUTTON_AREA_TOP} を超えている"
+            "the bottom edge {bottom} exceeds the top edge {BUTTON_AREA_TOP} of the button area"
         );
     }
 
-    /// ラジオの id と [`CloseTabFocus`] の対応（表示順）。**テストは表そのものを持たず、
-    /// この 1 本の並びだけを見る**——`close_focus_controls` の対応表と同じ順で書いておくと、
-    /// 表の 2 つを入れ替えたときに初期選択と書き戻しの両方が落ちる。
+    /// The correspondence between the radio ids and [`CloseTabFocus`] (in display order). **The
+    /// test does not hold the table itself, and looks only at this one sequence** — written in the
+    /// same order as the correspondence table of `close_focus_controls`, it makes both the initial
+    /// selection and the write-back fail when two entries of the table are swapped.
     const CLOSE_FOCUS_RADIOS: [(i32, CloseTabFocus); 5] = [
         (ID_RADIO_CLOSE_FOCUS_RIGHT, CloseTabFocus::Right),
         (ID_RADIO_CLOSE_FOCUS_LEFT, CloseTabFocus::Left),
@@ -666,11 +686,12 @@ mod tests {
         }
     }
 
-    /// 保存済みの綴りで**画面のラジオの初期選択が決まる**（#1992）。
+    /// The saved spelling **decides the initial selection of the radios on the screen** (#1992).
     ///
-    /// `close_focus_controls` の対応表を入れ替えても、初期選択と書き戻しが同じ表を見るぶん
-    /// 自己整合して緑のままになる——**id で見る**ことでその取り違えを落とす。未設定・未知の
-    /// 綴りが既定（右）側を選ぶことも同じ表で見る。
+    /// Even if the correspondence table of `close_focus_controls` were swapped, the initial
+    /// selection and the write-back look at the same table, so they would stay self-consistent and
+    /// green — **looking by id** makes that mix-up fail. That an unset or unknown spelling selects
+    /// the default (right) side is also checked with the same table.
     #[test]
     fn the_saved_value_decides_which_radio_is_checked() {
         let cases = [
@@ -690,23 +711,25 @@ mod tests {
                 96,
                 &config_with_close_focus(value),
             )
-            .expect("タブパネルを作れない");
+            .expect("cannot create the tab panel");
 
             for (id, focus) in CLOSE_FOCUS_RADIOS {
                 assert_eq!(
                     TabPanel::is_checked(host.control(id)),
                     focus == expected,
-                    "{value:?}: id={id} の選択状態"
+                    "{value:?}: selection state of id={id}"
                 );
             }
         }
     }
 
-    /// OK 時は**選んだラジオの綴りを必ず書き出す**（#1992）。既定（右）側も書かないと、
-    /// 別の方針から戻したときに旧値が残って切り替えが効かない（#1261 / #1712 と同じ形）。
+    /// On OK, **the spelling of the selected radio is always written out** (#1992). If the default
+    /// (right) side were not written either, the old value would remain when going back from
+    /// another policy and the switch would have no effect (the same form as #1261 / #1712).
     ///
-    /// 押すのはラジオの id 側で、期待は `AppConfig::close_tab_focus()` の解釈結果で見る
-    /// ——`write_to_config` が選択を無視して既定を固定で書いても落ちる。
+    /// What is pressed is the radio's id side, and the expectation is checked against the result
+    /// of interpreting with `AppConfig::close_tab_focus()` — it also fails if `write_to_config`
+    /// ignores the selection and writes a fixed default.
     #[test]
     fn writing_back_records_the_selected_radio() {
         for (id, expected) in CLOSE_FOCUS_RADIOS {
@@ -715,11 +738,12 @@ mod tests {
                 host.container(),
                 HFONT::default(),
                 96,
-                // 既定と違う値で開いて、書き戻しが**開いたときの値ではなく画面**を見ることまで
-                // 確かめる（`Recent` の回だけは初期値と一致するので、下で押し直しても変化なし）。
+                // Open with a value different from the default, to also confirm that the write-back
+                // looks at **the screen, not the value at the time of opening** (only the `Recent`
+                // round matches the initial value, so pressing again below changes nothing).
                 &config_with_close_focus(Some(CLOSE_TAB_FOCUS_RECENT)),
             )
-            .expect("タブパネルを作れない");
+            .expect("cannot create the tab panel");
 
             unsafe {
                 for (other, _) in CLOSE_FOCUS_RADIOS {
@@ -742,13 +766,14 @@ mod tests {
             assert_eq!(config.close_tab_focus(), expected, "id={id}");
             assert!(
                 config.window.close_tab_focus.is_some(),
-                "id={id}: 既定側でもキーを消してはいけない"
+                "id={id}: the key must not be erased even on the default side"
             );
         }
     }
 
-    /// ラジオと綴りの対応が全網羅であること。`CloseTabFocus` に値を足して
-    /// [`close_tab_focus_value`] を直し忘れると、書き戻しが別の綴りへ倒れる。
+    /// The correspondence between the radios and the spellings is exhaustive. If a value is added
+    /// to `CloseTabFocus` and [`close_tab_focus_value`] is forgotten, the write-back falls to a
+    /// different spelling.
     #[test]
     fn every_close_tab_focus_round_trips_through_its_config_value() {
         for focus in [
@@ -769,7 +794,7 @@ mod tests {
         }
     }
 
-    /// ラジオの id と [`NewTabPosition`] の対応（表示順）。#1994。
+    /// The correspondence between the radio ids and [`NewTabPosition`] (in display order). #1994.
     const NEW_TAB_POSITION_RADIOS: [(i32, NewTabPosition); 2] = [
         (ID_RADIO_NEW_TAB_POSITION_END, NewTabPosition::End),
         (ID_RADIO_NEW_TAB_POSITION_ADJACENT, NewTabPosition::Adjacent),
@@ -785,8 +810,8 @@ mod tests {
         }
     }
 
-    /// 保存済みの綴りで**画面のラジオの初期選択が決まる**（#1994）。未設定・未知の綴りは
-    /// どちらも既定（末尾）側を選ぶ。
+    /// The saved spelling **decides the initial selection of the radios on the screen** (#1994).
+    /// An unset or unknown spelling both select the default (end) side.
     #[test]
     fn the_saved_value_decides_which_new_tab_position_radio_is_checked() {
         let cases = [
@@ -803,23 +828,25 @@ mod tests {
                 96,
                 &config_with_new_tab_position(value),
             )
-            .expect("タブパネルを作れない");
+            .expect("cannot create the tab panel");
 
             for (id, position) in NEW_TAB_POSITION_RADIOS {
                 assert_eq!(
                     TabPanel::is_checked(host.control(id)),
                     position == expected,
-                    "{value:?}: id={id} の選択状態"
+                    "{value:?}: selection state of id={id}"
                 );
             }
         }
     }
 
-    /// ラジオと綴りの対応が全網羅であること（#1994）。押すのはラジオの id 側で、期待は
-    /// `AppConfig::new_tab_position()` の解釈結果で見る——`write_to_config` が選択を無視して
-    /// 既定を固定で書いても落ちる。既定と違う値で開いて、書き戻しが**開いたときの値ではなく
-    /// 画面**を見ることまで確かめる（`Adjacent` の回だけは初期値と一致するので、下で押し
-    /// 直しても変化なし）。
+    /// The correspondence between the radios and the spellings is exhaustive (#1994). What is
+    /// pressed is the radio's id side, and the expectation is checked against the result of
+    /// interpreting with `AppConfig::new_tab_position()` — it also fails if `write_to_config`
+    /// ignores the selection and writes a fixed default. It opens with a value different from the
+    /// default, to also confirm that the write-back looks at **the screen, not the value at the
+    /// time of opening** (only the `Adjacent` round matches the initial value, so pressing again
+    /// below changes nothing).
     #[test]
     fn every_new_tab_position_round_trips_through_its_config_value() {
         for (id, expected) in NEW_TAB_POSITION_RADIOS {
@@ -830,7 +857,7 @@ mod tests {
                 96,
                 &config_with_new_tab_position(Some(NEW_TAB_POSITION_ADJACENT)),
             )
-            .expect("タブパネルを作れない");
+            .expect("cannot create the tab panel");
 
             unsafe {
                 for (other, _) in NEW_TAB_POSITION_RADIOS {
@@ -853,7 +880,7 @@ mod tests {
             assert_eq!(config.new_tab_position(), expected, "id={id}");
             assert!(
                 config.window.new_tab_position.is_some(),
-                "id={id}: 既定側でもキーを消してはいけない"
+                "id={id}: the key must not be erased even on the default side"
             );
         }
     }

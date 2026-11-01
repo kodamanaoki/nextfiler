@@ -4,101 +4,112 @@ use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 use crate::domain::config::AppConfig;
 
-/// パネルがダイアログ本体へ「このカテゴリ（`wParam` = [`CATEGORIES`](super::category::CATEGORIES)
-/// の index）を開いてほしい」と頼むメッセージ（#2809）。
+/// The message by which a panel asks the dialog itself to "open this category (`wParam` = the index
+/// into [`CATEGORIES`](super::category::CATEGORIES))" (#2809).
 ///
-/// 「設定一覧」が読み取り専用のキーから専用パネルへ飛ぶのに使う。パネルはダイアログのツリーや
-/// 他パネルを持たないので、選択の切り替えはダイアログ本体が受けて行う。`on_command` の最中に
-/// 切り替えるとパネル自身の表示を畳むことになるため、**送らず投函する**（`PostMessageW`）。
+/// It is used so that the "All Settings" can jump from a read-only key to the dedicated panel. A
+/// panel does not own the dialog's tree or the other panels, so the dialog itself receives the
+/// request and switches the selection. Switching in the middle of `on_command` would fold up the
+/// panel's own display, so the message is **posted, not sent** (`PostMessageW`).
 pub const WM_SETTINGS_OPEN_CATEGORY: u32 = WM_APP + 1;
 
-/// 設定ダイアログの 1 カテゴリ（右ペインのパネル）を表す共通インターフェース。
+/// The common interface that represents one category of the settings dialog (a panel in the right
+/// pane).
 ///
-/// 各パネルは自身のコントロール HWND を内部に保持し、値の読み書き・再配置・
-/// フォント適用・コマンド処理を自己完結で行う。`settings_dialog.rs` は
-/// `Vec<Box<dyn SettingsPanel>>` を保持し、OK 押下・DPI 変更・コマンドを
-/// すべてこの trait 越しにイテレートするだけでよい（個々の HWND を平坦に
-/// 抱えたり、パネルごとに手続き的な read/write を書き並べる必要がない）。
+/// Each panel holds the HWNDs of its own controls internally and handles reading and writing
+/// values, repositioning, applying the font and processing commands by itself. `settings_dialog.rs`
+/// holds a `Vec<Box<dyn SettingsPanel>>` and only has to iterate over it through this trait for the
+/// OK press, a DPI change and commands (it does not need to hold individual HWNDs flat, or to line
+/// up procedural reads and writes for every panel).
 pub trait SettingsPanel {
-    /// コンテナパネルの HWND。ツリー選択時の show/hide 切替に使う。
+    /// The HWND of the container panel. Used to switch show/hide when the tree selection changes.
     fn container(&self) -> HWND;
 
-    /// OK 押下時にコントロールの値を `config` へ書き出す（DPAPI 保存を含む）。
-    /// 値を持たない親/グルーピングパネルは何もしない。
+    /// Writes the values of the controls to `config` when OK is pressed (including saving through
+    /// DPAPI). A parent or grouping panel that has no values does nothing.
     ///
-    /// **他パネルと同じ config セクションを触る場合は clone-modify-write する。**
-    /// 例: `let mut gd = config.google_drive.clone().unwrap_or_default(); gd.client_id = …;`。
-    /// セクションごと差し替える（`config.google_drive = Some(GoogleDriveConfig { … })`）と、
-    /// 同じセクションの別フィールドを書く他パネル（Google Drive の `client_id` とクラウド全般の
-    /// `enabled`、テーマの `mode` とフォントの `font_family`）の結果を潰し、**どちらが勝つかが
-    /// 走査順＝[`CATEGORIES`](super::category::CATEGORIES) の並び順に依存する**。この規約がある
-    /// おかげでカテゴリの並べ替えが保存結果を変えない。
+    /// **A panel that touches the same config section as another panel does clone-modify-write.**
+    /// Example: `let mut gd = config.google_drive.clone().unwrap_or_default(); gd.client_id = …;`.
+    /// Replacing the whole section (`config.google_drive = Some(GoogleDriveConfig { … })`) would
+    /// wipe out the results of the other panels that write other fields of the same section (the
+    /// `client_id` of Google Drive and the `enabled` of cloud in general, the `mode` of the theme
+    /// and the `font_family` of the font), and **which one wins would depend on the scan order =
+    /// the order of [`CATEGORIES`](super::category::CATEGORIES)**. Thanks to this convention,
+    /// reordering the categories does not change the saved result.
     fn write_to_config(&self, _config: &mut AppConfig) {}
 
-    /// OK の保存より前に、まだ確定していない入力を確定する（#2809）。受け付けられない入力が
-    /// あれば理由をパネルに出して `false` を返し、ダイアログ本体は**保存せず閉じずに**その
-    /// パネルへ移る。
+    /// Before OK saves, confirms the input that is not yet confirmed (#2809). If there is input
+    /// that cannot be accepted, shows the reason in the panel and returns `false`, and the dialog
+    /// itself moves to that panel **without saving and without closing**.
     ///
-    /// [`write_to_config`](Self::write_to_config) は失敗を返せないので、そこで弾くと理由は
-    /// ログにしか残らず、利用者には保存されたように見えたまま入力が消える。既定は何もしない。
+    /// [`write_to_config`](Self::write_to_config) cannot return a failure, so rejecting there would
+    /// leave the reason only in the log, and the input would vanish while it looks to the user as
+    /// if it had been saved. The default does nothing.
     fn commit_pending(&self) -> bool {
         true
     }
 
-    /// DPI 変更時にパネル内コントロールを再配置する。
+    /// Repositions the controls inside the panel when the DPI changes.
     fn reposition(&self, _dpi: u32) {}
 
-    /// DPI 変更で作り直したフォントを自パネルのコントロールへ適用する。
+    /// Applies the font recreated by a DPI change to the controls of this panel.
     fn apply_font(&self, _font: HFONT) {}
 
-    /// WM_COMMAND を処理したら `true` を返す（未処理なら `false`）。
-    /// ボタン等を持つパネル（登録フォルダー・ビューアー）でのみオーバーライドする。
+    /// Returns `true` if it handled the WM_COMMAND (`false` if not).
+    /// Overridden only by panels that have buttons and the like (bookmarks and viewer).
     ///
-    /// `code` は通知コード（`wParam` の HIWORD）。パネル内の `WM_COMMAND` は
-    /// [`forwards_commands`](Self::forwards_commands) のサブクラスが `wparam` ごと本体へ
-    /// 転送するため、ここまで元の通知コードが届く。**一覧・コンボ・入力欄の id を拾う腕は
-    /// 必ずこれで絞ること**——絞らないと `LBN_SETFOCUS` / `LBN_KILLFOCUS` のような、
-    /// 選択変更以外の理由で飛ぶ通知でも同じ腕が走る（#1946）。
+    /// `code` is the notification code (the HIWORD of `wParam`). The `WM_COMMAND` inside a panel is
+    /// forwarded to the dialog itself, together with `wparam`, by the subclass of
+    /// [`forwards_commands`](Self::forwards_commands), so the original notification code reaches
+    /// here. **An arm that picks up the id of a list, combo box or input field must always narrow
+    /// by it** — otherwise the same arm also runs for notifications sent for a reason other than a
+    /// selection change, such as `LBN_SETFOCUS` / `LBN_KILLFOCUS` (#1946).
     ///
-    /// **絞るのは腕の中身であって腕そのものではない。** 通知コードが合わないときに
-    /// `false`（未処理）を返すと、その id が後続パネルの `on_command` へ流れてしまい、
-    /// パネル間で id が重なったときに別パネルを誤って起こす。id が自分のものなら
-    /// `true` を返し、副作用の側を `code` で門番する。
+    /// **What is narrowed is the body of the arm, not the arm itself.** If it returned `false` (not
+    /// handled) when the notification code does not match, the id would flow on to the
+    /// `on_command` of the following panels, and when ids overlap between panels it would wrongly
+    /// wake another panel. If the id is its own, return `true` and gatekeep the side effect with
+    /// `code`.
     fn on_command(&self, _window: HWND, _id: i32, _code: u32) -> bool {
         false
     }
 
-    /// パネル内の ListView から転送された `LVN_ITEMCHANGED` を処理したら `true`（#1409）。
+    /// Returns `true` if it handled the `LVN_ITEMCHANGED` forwarded from a ListView inside the
+    /// panel (#1409).
     ///
-    /// 転送するのはこの 1 通知だけ（[`forwards_commands`](Self::forwards_commands) のサブクラスが
-    /// 本体へ送り、そのうえでコンテナの既定処理にも渡す）。`WM_NOTIFY` を丸ごと横取りすると、
-    /// 戻り値に意味のある通知（ヘッダーの `NM_CUSTOMDRAW` など）が既定処理へ届かなくなる。
-    /// `id` は通知元コントロールの id。
+    /// Only this one notification is forwarded (the subclass of
+    /// [`forwards_commands`](Self::forwards_commands) sends it to the dialog itself, and then
+    /// also passes it to the container's default handling). Intercepting `WM_NOTIFY` wholesale
+    /// would stop notifications whose return value matters (such as the header's `NM_CUSTOMDRAW`)
+    /// from reaching the default handling. `id` is the id of the control that sent the
+    /// notification.
     fn on_list_item_changed(&self, _window: HWND, _id: i32) -> bool {
         false
     }
 
-    /// このパネルのコンテナをサブクラス化し、パネル内の `WM_COMMAND` をダイアログ本体へ
-    /// 転送する必要があるか。
+    /// Whether the container of this panel needs to be subclassed so that the `WM_COMMAND` inside
+    /// the panel is forwarded to the dialog itself.
     ///
-    /// 子ボタンの `WM_COMMAND` はコンテナ止まりで、転送しないと
-    /// [`on_command`](Self::on_command) まで届かない（＝ボタンを押しても無反応）。
-    /// **[`on_command`](Self::on_command) をオーバーライドするパネルは必ずこれも `true` に
-    /// する。** 両者を同じ `impl` ブロックへ並べるのは、転送対象を `settings_dialog.rs` 側の
-    /// index リストで持つと、パネルを足すたびに離れた 2 か所を直す必要があり、片方を忘れると
-    /// 「ボタンはあるが押しても何も起きない」形で静かに壊れるため。
+    /// The `WM_COMMAND` of a child button stops at the container, and without the forwarding it
+    /// does not reach [`on_command`](Self::on_command) (= pressing the button does nothing).
+    /// **A panel that overrides [`on_command`](Self::on_command) must also return `true` here.**
+    /// The two are placed in the same `impl` block because, if the forwarding targets were held in
+    /// an index list on the `settings_dialog.rs` side, every added panel would require fixing two
+    /// distant places, and forgetting one would silently break it in the form "there is a button
+    /// but nothing happens when it is pressed".
     ///
-    /// 既定が `false` なのは、`EDIT` の `EN_CHANGE` などボタン以外の通知まで本体へ流すと、
-    /// パネル間で id が重なったときに別パネルの `on_command` を誤って起こしうるから。
+    /// The default is `false` because forwarding notifications other than the button's, such as
+    /// the `EN_CHANGE` of an `EDIT`, to the dialog itself could wrongly wake the `on_command` of
+    /// another panel when ids overlap between panels.
     fn forwards_commands(&self) -> bool {
         false
     }
 }
 
-/// コントロールを持たない親/グルーピング用の空パネル。
+/// An empty panel for a parent or grouping category that has no controls.
 ///
-/// ツリー上のグループ（「全般」「表示」「ネットワーク」など、ルート直下のノード）に対応する、
-/// show/hide の受け皿となるだけのコンテナ。
+/// A container that only receives the show/hide for a group on the tree (a node directly under the
+/// root, such as "General", "View" and "Network").
 pub struct EmptyPanel {
     container: HWND,
 }
@@ -117,11 +128,12 @@ impl SettingsPanel for EmptyPanel {
 
 #[cfg(test)]
 pub mod test_support {
-    //! パネルのキーボード到達性を**実物の HWND** で測るための足場（#1681）。
+    //! Scaffolding for measuring the keyboard reachability of a panel with **real HWNDs** (#1681).
     //!
-    //! 入れ物は production と同じ [`DialogState::create_panel_container`] で作る。テスト側で
-    //! `ControlBuilder` を組み直すと、そこだけ正しく作られてしまい「実装から
-    //! `hosts_controls()` を落としても緑」になる（#1667 で踏んだ、門番をモックが肩代わりする形）。
+    //! The container is created by the same [`DialogState::create_panel_container`] as in
+    //! production. If the test side reassembled a `ControlBuilder`, only that part would be built
+    //! correctly, and the test would stay green even if `hosts_controls()` were dropped from the
+    //! implementation (the form hit in #1667, where a mock takes over the gatekeeper's job).
 
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::HFONT;
@@ -136,14 +148,17 @@ pub mod test_support {
     use crate::presentation::dialogs::dialog_helper::DialogHelper;
     use crate::presentation::dialogs::settings_dialog::layout::ID_PANEL_BASE;
 
-    /// ダイアログ本体・巡回の起点・カテゴリパネルの入れ物・ボタン帯を建てた検証用の窓。
+    /// A window for verification that builds the dialog itself, the starting point of the cycle,
+    /// the container of a category panel and the button row.
     ///
-    /// 本体が登録クラスでないのは実物と同じで、`IsDialogMessageW` が見るのはクラスではなく
-    /// 子のスタイルなのでこれで足りる。
+    /// That the dialog itself is not a registered class is the same as the real one; what
+    /// `IsDialogMessageW` looks at is not the class but the styles of the children, so this is
+    /// enough.
     ///
-    /// ボタン帯まで建てるのは、**パネルの外側が矢印キーの行き先になりうる**から（#1697）。
-    /// 入れ物の中だけを建てると、群がコンテナを越えて伸びていても「行き先が無い」ので
-    /// 気付けない。実物と同じ `create_ok_cancel_buttons` を呼ぶ。
+    /// The button row is built too because **the outside of the panel can be where an arrow key
+    /// goes** (#1697). If only the inside of the container were built, even a group that extends
+    /// past the container would go unnoticed, since there would be "nowhere to go". It calls the
+    /// same `create_ok_cancel_buttons` as the real dialog.
     pub struct PanelHost {
         host: HWND,
         start: HWND,
@@ -153,12 +168,12 @@ pub mod test_support {
     }
 
     impl PanelHost {
-        /// 表示中のカテゴリ相当。
+        /// Equivalent to a category that is shown.
         pub fn visible() -> Self {
             Self::build(true)
         }
 
-        /// 選択されていないカテゴリ相当（入れ物が不可視）。
+        /// Equivalent to a category that is not selected (the container is invisible).
         pub fn hidden() -> Self {
             Self::build(false)
         }
@@ -180,15 +195,15 @@ pub mod test_support {
                     None,
                 )
             }
-            .expect("検証用ウィンドウを作れない");
+            .expect("cannot create the verification window");
 
-            // 巡回の起点。入れ物より前に作る（Z オーダーが巡回順）。実物ではカテゴリツリーが
-            // この位置に来る。
+            // The starting point of the cycle. Created before the container (the Z order is the
+            // cycle order). In the real dialog the category tree comes at this position.
             let start = ControlBuilder::new(host, 96)
                 .class(w!("EDIT"))
                 .rect(0, 0, 80, 24)
                 .build()
-                .expect("起点のコントロールを作れない");
+                .expect("cannot create the starting control");
 
             let container = super::super::DialogState::create_panel_container(
                 host,
@@ -197,14 +212,15 @@ pub mod test_support {
                 (100, 0, 480, 460),
                 visible,
             )
-            .expect("パネルの入れ物を作れない");
+            .expect("cannot create the panel container");
 
-            // 実物と同じ順序（ツリー → パネルの入れ物 → ボタン帯）で建てる。Z オーダーが
-            // 巡回順なので、ボタン帯を先に作ると測る形が実物と変わる。
+            // Build in the same order as the real dialog (tree -> panel container -> button row).
+            // The Z order is the cycle order, so creating the button row first would change the
+            // shape being measured from the real one.
             DialogHelper::create_ok_cancel_buttons(host, 0, 470, 120, 470, HFONT::default(), 96)
-                .expect("OK / キャンセルを作れない");
+                .expect("cannot create OK / Cancel");
             let button = |ctrl_id: i32| {
-                unsafe { GetDlgItem(Some(host), ctrl_id) }.expect("ボタンが見つからない")
+                unsafe { GetDlgItem(Some(host), ctrl_id) }.expect("button not found")
             };
 
             Self {
@@ -216,17 +232,17 @@ pub mod test_support {
             }
         }
 
-        /// パネル生成関数へ渡す親。
+        /// The parent handed to the panel factory function.
         pub fn container(&self) -> HWND {
             self.container
         }
 
-        /// 巡回の起点（実物のカテゴリツリーに相当）。
+        /// The starting point of the cycle (equivalent to the real category tree).
         pub fn start(&self) -> HWND {
             self.start
         }
 
-        /// ボタン帯。パネルの群がここまで伸びていないかを測るのに使う。
+        /// The button row. Used to measure whether the panel's group extends this far.
         pub fn ok(&self) -> HWND {
             self.ok
         }
@@ -235,13 +251,14 @@ pub mod test_support {
             self.cancel
         }
 
-        /// 入れ物に載っているコントロールを id で引く。
+        /// Looks up a control on the container by id.
         pub fn control(&self, id: i32) -> HWND {
             unsafe { GetDlgItem(Some(self.container), id) }
-                .unwrap_or_else(|_| panic!("id={id} のコントロールが入れ物に無い"))
+                .unwrap_or_else(|_| panic!("no control with id={id} in the container"))
         }
 
-        /// 入れ物に載っているコントロールを作られた順（＝ Z オーダー＝巡回順）に並べる。
+        /// Lists the controls on the container in the order they were created (= Z order = cycle
+        /// order).
         pub fn controls(&self) -> Vec<HWND> {
             use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GW_HWNDNEXT, GetWindow};
 
@@ -254,24 +271,27 @@ pub mod test_support {
             out
         }
 
-        /// そのウィンドウが入れ物の中にあるか（矢印キーの行き先がパネルの外へ出ていないか）。
+        /// Whether the window is inside the container (whether the arrow key's destination has not
+        /// gone outside the panel).
         pub fn is_inside_panel(&self, hwnd: HWND) -> bool {
             use windows::Win32::UI::WindowsAndMessaging::GetParent;
 
             unsafe { GetParent(hwnd) }.is_ok_and(|parent| parent == self.container)
         }
 
-        /// 入れ物へコントロールを 1 つ足す（パネルを作らずに到達性だけ測るとき用）。
+        /// Adds one control to the container (for measuring only the reachability without building
+        /// a panel).
         pub fn add_control(&self, class: PCWSTR, id: i32) -> HWND {
             ControlBuilder::new(self.container, 96)
                 .class(class)
                 .rect(0, 0, 80, 24)
                 .id(id)
                 .build()
-                .expect("コントロールを作れない")
+                .expect("cannot create the control")
         }
 
-        /// 直前のコントロールと同じ群に属するものを足す（ラジオ群の 2 番目以降）。
+        /// Adds one that belongs to the same group as the previous control (the second and later
+        /// members of a radio group).
         pub fn add_group_member(&self, class: PCWSTR, id: i32) -> HWND {
             ControlBuilder::new(self.container, 96)
                 .class(class)
@@ -279,31 +299,34 @@ pub mod test_support {
                 .rect(0, 0, 80, 24)
                 .id(id)
                 .build()
-                .expect("コントロールを作れない")
+                .expect("cannot create the control")
         }
 
-        /// `IsDialogMessageW` が Tab の行き先を決めるのに使うのと同じ関数。
+        /// The same function that `IsDialogMessageW` uses to decide where Tab goes.
         pub fn next_tab_item(&self, from: HWND) -> HWND {
-            unsafe { GetNextDlgTabItem(self.host, Some(from), false) }.expect("巡回先を取れない")
+            unsafe { GetNextDlgTabItem(self.host, Some(from), false) }.expect("no cycle target")
         }
 
-        /// `IsDialogMessageW` が矢印キー（→ / ↓）の行き先を決めるのに使うのと同じ関数。
+        /// The same function that `IsDialogMessageW` uses to decide where the arrow keys (→ / ↓)
+        /// go.
         pub fn next_group_item(&self, from: HWND) -> HWND {
             unsafe { GetNextDlgGroupItem(self.host, Some(from), false) }
-                .expect("群内の移動先を取れない")
+                .expect("cannot get the in-group target")
         }
 
-        /// 同じく ← / ↑ の行き先。**両方向を測る**——群の境界は片側だけ壊れうる
-        /// （先頭の閉じ忘れは上方向にだけ現れ、走査が子リストの端を回り込む。#1681）。
+        /// Likewise where ← / ↑ go. **Measure both directions** — a group boundary can break on
+        /// one side only (a start that was not closed shows up only in the upward direction, where
+        /// the scan wraps around the end of the child list; #1681).
         pub fn previous_group_item(&self, from: HWND) -> HWND {
             unsafe { GetNextDlgGroupItem(self.host, Some(from), true) }
-                .expect("群内の移動先を取れない")
+                .expect("cannot get the in-group target")
         }
     }
 
     impl Drop for PanelHost {
         fn drop(&mut self) {
-            // 子ごと破棄する。assert で落ちても窓が残らないように Drop に置く。
+            // Destroys it together with its children. Placed in Drop so that the window does not
+            // remain even when an assert fails.
             unsafe {
                 let _ = DestroyWindow(self.host);
             }
