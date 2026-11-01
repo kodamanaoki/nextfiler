@@ -1,21 +1,27 @@
-//! パス編集（Omnibar の `Edit` モード）のサブフォルダー補完（#1377）。
+//! Subfolder completion for path editing (the address bar's `Edit` mode; #1377).
 //!
-//! 打ちかけの末尾セグメントの**親**を非同期に列挙し、子フォルダー名を照合して COMBOBOX の
-//! ドロップダウンへ候補として流す。規則（入力の分け方・補完してよい親・並び順）は
-//! [`path_completion`] が持ち、ここは状態と I/O と COMBOBOX の出し入れだけを受け持つ。
+//! Asynchronously lists the **parent** of the trailing segment being typed, matches the child
+//! folder names against it, and feeds them to the COMBOBOX dropdown as candidates. The rules (how
+//! the input is split, which parents may be completed, the ordering) belong to [`path_completion`];
+//! this file only owns the state, the I/O and putting items in and out of the COMBOBOX.
 //!
-//! - 入口は `CBN_EDITCHANGE` の 1 本（[`on_edit_query_changed`](OmnibarController::on_edit_query_changed)）。
-//!   プログラムの書き換え（履歴・登録フォルダーの循環、`Esc` の復元）は
-//!   `edit_changed_by_user` で弾く。
-//! - 列挙はパンくずのフライアウト（#825）と同じジョブ・レーン・通知経路に相乗りし、宛先だけを
-//!   [`ExpansionTarget::PathCompletion`] で分ける。UI スレッドは I/O を待たない。
-//! - 候補を出している間だけ `↑` / `↓`（候補の選択）・`Tab`（確定して次の階層へ）・`Esc`（候補を
-//!   閉じる）の意味が変わる。閉じていれば従来どおり（履歴・登録フォルダーの循環、フォーカス巡回）。
-//! - `Edit` モードを抜けると [`set_mode`](OmnibarController::set_mode) が
-//!   [`cancel_path_completion`](OmnibarController::cancel_path_completion) を呼んで畳む。
-//! - 区切りの無い入力（空欄・`s`・`sftp:`）には、子フォルダーの代わりに手で打てるリモート
-//!   スキームを説明付きで並べる（#1493、規則は [`scheme_completion`]）。表から同期で絞るだけで
-//!   列挙は無い。候補の器・キーの意味・後始末はサブフォルダー補完と共有する。
+//! - There is a single entry point, `CBN_EDITCHANGE`
+//!   ([`on_edit_query_changed`](OmnibarController::on_edit_query_changed)). Programmatic rewrites
+//!   (cycling through history and bookmarks, restoring on `Esc`) are rejected by
+//!   `edit_changed_by_user`.
+//! - The listing piggybacks on the same job lane and notification route as the breadcrumb flyout
+//!   (#825); only the destination is told apart, by [`ExpansionTarget::PathCompletion`]. The UI
+//!   thread never waits for I/O.
+//! - Only while candidates are shown do `↑` / `↓` (select a candidate), `Tab` (accept and go down
+//!   to the next level) and `Esc` (close the candidates) change meaning. When they are closed the
+//!   keys behave as before (cycling through history and bookmarks, focus traversal).
+//! - Leaving `Edit` mode makes [`set_mode`](OmnibarController::set_mode) call
+//!   [`cancel_path_completion`](OmnibarController::cancel_path_completion) to tear it down.
+//! - For input with no separator (empty, `s`, `sftp:`), remote schemes that can be typed by hand
+//!   are listed with descriptions instead of child folders (#1493; the rules are in
+//!   [`scheme_completion`]). They are only narrowed synchronously from a table, with no listing.
+//!   The candidate container, the key meanings and the cleanup are shared with subfolder
+//!   completion.
 //!
 //! [`path_completion`]: crate::presentation::components::path_completion
 //! [`scheme_completion`]: crate::presentation::components::scheme_completion
@@ -32,16 +38,18 @@ use crate::presentation::components::path_completion::{
 };
 use crate::presentation::components::scheme_completion::{self, scheme_candidates};
 
-/// 親の綴り `parent_text` の子フォルダーの列挙を投げる。補完しない親・解決できない親なら `None`。
+/// Submits a listing of the child folders of the parent spelled `parent_text`. Returns `None` for a
+/// parent that is not completed or cannot be resolved.
 ///
-/// アドレスバー（#1377）と移動先・宛先ダイアログ（#2317）が共有する。違うのは完了の宛先
-/// `target` だけで、どの親を補完するか・FS をどう解決するか・隠しフォルダーをどう扱うかは
-/// 入力欄によらず同じでなければならない。
+/// Shared by the address bar (#1377) and the move-to / destination dialogs (#2317). Only the
+/// completion destination `target` differs; which parent is completed, how the FS is resolved and
+/// how hidden folders are treated must be the same whichever input field is used.
 ///
-/// 例外はフォルダーエイリアス（#1461）で、`location_aliases` が真のときだけエイリアスの親
-/// （`/proj\`・`~\`）を展開した先を列挙する。真にするのは**確定でもエイリアスを展開する入口**
-/// （アドレスバー・移動先ダイアログ・宛先ダイアログ、#2706）だけ——確定で展開しない入口で
-/// 補完だけ展開すると、候補の場所と確定で開く場所が食い違う。
+/// The exception is folder aliases (#1461): only when `location_aliases` is true is the parent of
+/// an alias (`/proj\`, `~\`) listed at the place it expands to. Pass true only for an **entry
+/// point that also expands aliases on commit** (the address bar, the move-to dialog and the
+/// destination dialog, #2706) — if completion alone expanded them at an entry point that does not
+/// expand on commit, the place the candidates show and the place the commit opens would differ.
 pub(super) fn request_completion_listing(
     state: &mut WindowState,
     parent_text: &str,
@@ -56,16 +64,17 @@ pub(super) fn request_completion_listing(
     } else {
         parent_location(parent_text)?
     };
-    // FS の解決はフライアウトと同じくアクティブペインの `Navigator` に委ねる。失敗（未ログインの
-    // クラウド・未接続の接続先）は黙って補完しない——打鍵のたびにログイン確認やエラーを
-    // 出すわけにはいかない。
+    // As with the flyout, FS resolution is left to the active pane's `Navigator`. A failure (a
+    // cloud service that is not signed in, a connection destination that is not connected) quietly
+    // produces no completion — we cannot show a sign-in prompt or an error on every keystroke.
     let active_idx = state.ui.pane_manager.active_pane_index();
     let fs = state.ui.pane_manager.panes[active_idx]
         .active_tab_mut()
         .navigator
         .resolve_fs(&location)
         .ok()?;
-    // 隠しフォルダーの扱いは一覧・ツリー・フライアウトと同じ解決（#835 / #1457）。
+    // Hidden folders are handled with the same resolution as the list, the tree and the flyout
+    // (#835 / #1457).
     let visibility = DirectoryListingController::resolve_visibility(state, &location);
     state.services.job_manager.as_ref()?.request_tree_expansion(
         fs,
@@ -76,7 +85,7 @@ pub(super) fn request_completion_listing(
 }
 
 impl OmnibarController {
-    /// パス編集中に入力が変わったとき（`CBN_EDITCHANGE`）。
+    /// When the input changes during path editing (`CBN_EDITCHANGE`).
     pub fn on_edit_query_changed(state: &mut WindowState) {
         if state.ui.ui_components.omnibar_mode != OmnibarMode::Edit {
             return;
@@ -94,10 +103,12 @@ impl OmnibarController {
         Self::update_path_completion(state, &text);
     }
 
-    /// 入力 `text` に合わせて候補を出し直す。親が変わったときだけ列挙を投げ直す。
+    /// Re-presents the candidates to match the input `text`. Re-submits the listing only when the
+    /// parent changed.
     ///
-    /// スキームの打ちかけ（#1493）を先に見る。`sftp:/` は `split_input` では `/` で分かれて
-    /// しまい、子フォルダーの親として扱われる（補完しない親なので何も出ない）ため。
+    /// The partly typed scheme (#1493) is checked first, because `split_input` splits `sftp:/` at
+    /// the `/` and would treat it as the parent of child folders (a parent that is not completed,
+    /// so nothing would be shown).
     fn update_path_completion(state: &mut WindowState, text: &str) {
         if Self::show_scheme_candidates(state, text) {
             return;
@@ -110,7 +121,8 @@ impl OmnibarController {
             && !matches!(completion.listing, PathListing::Schemes)
             && completion.parent_text == parent_text
         {
-            // 同じ親への打鍵。取得済みなら絞り直すだけ、取得中なら到着時に今の入力で絞る。
+            // A keystroke under the same parent. If the listing is already fetched, just narrow it
+            // again; if it is still being fetched, narrow it with the current input on arrival.
             if matches!(completion.listing, PathListing::Ready(_)) {
                 Self::show_path_candidates(state, partial);
             }
@@ -129,10 +141,13 @@ impl OmnibarController {
         });
     }
 
-    /// 親の列挙が終わったとき（`ExpansionTarget::PathCompletion` 宛の完了通知）。
+    /// When the listing of the parent has finished (the completion notification addressed to
+    /// `ExpansionTarget::PathCompletion`).
     ///
-    /// 投入した要求か（`job_id`）・まだパス編集中か・今の入力の親が同じ綴りか、を確かめてから
-    /// 候補を出す。取得中に打ち進めた分は、届いた時点の入力で絞る。
+    /// Shows the candidates after checking that this is the request we submitted (`job_id`), that
+    /// path editing is still going on and that the parent of the current input is spelled the same.
+    /// Whatever was typed while the listing was being fetched is narrowed with the input as of
+    /// arrival.
     pub fn on_path_completion_ready(
         state: &mut WindowState,
         job_id: JobId,
@@ -165,7 +180,8 @@ impl OmnibarController {
         }
     }
 
-    /// 取得済みの子を `partial` で絞ってドロップダウンへ並べる。0 件なら候補を閉じる。
+    /// Narrows the fetched children with `partial` and lines them up in the dropdown. Closes the
+    /// candidates when there are none.
     fn show_path_candidates(state: &mut WindowState, partial: &str) {
         let Some(completion) = state.ui.ui_components.path_completion.as_ref() else {
             return;
@@ -184,8 +200,9 @@ impl OmnibarController {
         Self::present_rows(state, rows);
     }
 
-    /// 入力がスキームの打ちかけなら、合うスキームを説明付きで並べて `true`（#1493）。
-    /// 対象でない入力なら何もせず `false`（呼び出し側がサブフォルダー補完へ進む）。
+    /// If the input is a partly typed scheme, lines up the matching schemes with descriptions and
+    /// returns `true` (#1493). For input that is not one, does nothing and returns `false` (the
+    /// caller goes on to subfolder completion).
     fn show_scheme_candidates(state: &mut WindowState, text: &str) -> bool {
         let schemes = scheme_candidates(text);
         if schemes.is_empty() {
@@ -198,7 +215,7 @@ impl OmnibarController {
             .as_ref()
             .is_some_and(|c| matches!(c.listing, PathListing::Schemes));
         if !already {
-            // 取得中のサブフォルダーの列挙があれば取り消してから差し替える。
+            // If a subfolder listing is being fetched, cancel it before swapping.
             Self::cancel_path_completion(state);
             state.ui.ui_components.path_completion = Some(PathCompletionState {
                 parent_text: String::new(),
@@ -217,7 +234,8 @@ impl OmnibarController {
         true
     }
 
-    /// 候補 `rows` をドロップダウンへ並べて開く。0 件なら候補を閉じる。
+    /// Lines up the candidates `rows` in the dropdown and opens it. Closes the candidates when
+    /// there are none.
     fn present_rows(state: &mut WindowState, rows: Vec<CompletionRow>) {
         if rows.is_empty() {
             Self::hide_path_candidates(state);
@@ -237,8 +255,8 @@ impl OmnibarController {
         ab.show_dropdown_keeping_text();
     }
 
-    /// 候補を閉じ、ドロップダウンの中身を履歴・登録フォルダーへ戻す。取得済みの一覧は残す
-    /// （続けて打てばまた絞って出す）。
+    /// Closes the candidates and puts the dropdown's contents back to the history and bookmarks.
+    /// The fetched listing is kept (typing on narrows it again and shows it).
     fn hide_path_candidates(state: &mut WindowState) {
         let Some(completion) = state.ui.ui_components.path_completion.as_mut() else {
             return;
@@ -246,8 +264,8 @@ impl OmnibarController {
         if completion.shown.is_empty() {
             return;
         }
-        // 状態を先に畳んでから COMBOBOX を触る。閉じる操作が通知を同期に返してきても、
-        // 受け側は「候補なし」を見る。
+        // Clear the state first, then touch the COMBOBOX. Even if the close operation sends a
+        // notification back synchronously, the receiver sees "no candidates".
         completion.shown.clear();
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.close_dropdown();
@@ -255,7 +273,8 @@ impl OmnibarController {
         Self::rebuild_history_items(state);
     }
 
-    /// 補完を丸ごと捨てる（取得中の列挙も取り消す）。`Edit` を抜けるとき・親が変わったとき。
+    /// Discards the completion entirely (a listing being fetched is canceled too). Used when
+    /// leaving `Edit` and when the parent changes.
     pub(super) fn cancel_path_completion(state: &mut WindowState) {
         Self::hide_path_candidates(state);
         if let Some(PathCompletionState {
@@ -268,7 +287,7 @@ impl OmnibarController {
         }
     }
 
-    /// ドロップダウンに補完の候補が並んでいるか（開閉は問わない）。
+    /// Whether completion candidates are lined up in the dropdown (open or closed).
     pub fn path_candidates_shown(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Edit
             && state
@@ -279,9 +298,11 @@ impl OmnibarController {
                 .is_some_and(|completion| !completion.shown.is_empty())
     }
 
-    /// 補完の候補が**開いて見えている**か。`↑` / `↓` / `Tab` / `Esc` の意味が変わる条件。
+    /// Whether the completion candidates are **open and visible**. This is the condition under
+    /// which `↑` / `↓` / `Tab` / `Esc` change meaning.
     ///
-    /// 候補が並んでいても、利用者が `F4` 等で閉じていれば従来のキーの意味に戻す。
+    /// Even if candidates are lined up, the keys go back to their previous meaning when the user
+    /// has closed them with `F4` or the like.
     pub fn path_completion_open(state: &WindowState) -> bool {
         Self::path_candidates_shown(state)
             && state
@@ -292,12 +313,14 @@ impl OmnibarController {
                 .is_some_and(|ab| ab.is_dropdown_open())
     }
 
-    /// 候補を確定する（`Tab`・候補のクリック）。矢印で選んだ候補、無ければ先頭を採る。
-    /// フォルダーなら末尾へ区切りを足して次の階層の補完へ続け、スキームなら `sftp://` を書いて
-    /// ホスト名の入力へ移る。確定するものが無ければ `false`。
+    /// Accepts a candidate (`Tab`, a click on a candidate). Takes the candidate chosen with the
+    /// arrow keys, or the first one if none is chosen. For a folder, appends a separator and goes
+    /// on to completion of the next level; for a scheme, writes `sftp://` and moves on to typing
+    /// the host name. Returns `false` if there is nothing to accept.
     ///
-    /// 「選んだ候補」は **EDIT の文字列がその行と一致しているとき**だけ採る。COMBOBOX は開いた
-    /// 拍子に前方一致の行を勝手に選ぶので、選択行だけを見ると打っていない候補で確定する。
+    /// The "chosen candidate" is taken **only when the EDIT text matches that row**. The COMBOBOX
+    /// picks a prefix-matching row on its own the moment it opens, so looking only at the selected
+    /// row would accept a candidate the user did not type.
     pub fn accept_path_completion(state: &mut WindowState) -> bool {
         if !Self::path_candidates_shown(state) {
             return false;
@@ -321,14 +344,16 @@ impl OmnibarController {
         true
     }
 
-    /// パス編集の `Enter` で、EDIT に写った**スキームの行**を確定する（#1493）。確定したら `true`
-    /// （呼び出し側はナビゲートしない）。
+    /// On `Enter` in path editing, accepts the **scheme row** that was copied into the EDIT
+    /// (#1493). Returns `true` when it accepted (the caller does not navigate).
     ///
-    /// スキームの行は EDIT へ写ると `sftp://  —  説明` で、そのまま開けば必ず失敗する。判定は
-    /// **EDIT の文字列だけ**で行い、候補が今並んでいるかは見ない——矢印で選んでから `Esc` で
-    /// 候補だけを閉じても、COMBOBOX は写った行を EDIT に残すため。行と一致しない入力（`c` と
-    /// 打っただけ等）は従来どおりナビゲートへ流す——`c` が `C:\` へ行くドライブレター補完を
-    /// 候補が奪わない。フォルダーの行は写った文字列がそのまま開けるパスなので扱わない。
+    /// Once copied into the EDIT, a scheme row reads `sftp://  —  description`, and opening it as
+    /// is always fails. The decision is made from **the EDIT text alone** and does not look at
+    /// whether candidates are lined up now — because even if the user picks with the arrow keys
+    /// and then closes only the candidates with `Esc`, the COMBOBOX leaves the copied row in the
+    /// EDIT. Input that matches no row (e.g. just typing `c`) goes on to navigation as before — so
+    /// the candidates do not steal the drive-letter completion that takes `c` to `C:\`. Folder
+    /// rows are not handled, because the copied text is a path that opens as is.
     pub fn accept_scheme_on_enter(state: &mut WindowState) -> bool {
         if state.ui.ui_components.omnibar_mode != OmnibarMode::Edit {
             return false;
@@ -346,18 +371,20 @@ impl OmnibarController {
         true
     }
 
-    /// 確定した文字列 `next` を EDIT へ書き、続きの補完を始める。
+    /// Writes the accepted string `next` into the EDIT and starts the follow-on completion.
     fn commit_completion(state: &mut WindowState, next: String) {
         Self::hide_path_candidates(state);
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_path(&next);
             ab.set_caret_to_end();
         }
-        // `set_path` は打鍵として扱われないので、次の階層の補完はここから直に始める。
+        // `set_path` is not treated as a keystroke, so completion of the next level starts directly
+        // from here.
         Self::update_path_completion(state, &next);
     }
 
-    /// 候補が開いていれば閉じる（`Esc`）。閉じたら `true`（パス編集は続ける）。
+    /// Closes the candidates if they are open (`Esc`). Returns `true` when it closed them (path
+    /// editing continues).
     pub fn dismiss_path_completion_popup(state: &mut WindowState) -> bool {
         if !Self::path_completion_open(state) {
             return false;
@@ -392,8 +419,8 @@ mod tests {
         let ab = MockAddressBar::new();
         state.ui.ui_components.address_bar = Some(Box::new(ab.clone()));
         state.ui.ui_components.omnibar_mode = OmnibarMode::Edit;
-        // 列挙ジョブの投入先。完了通知は既定の no-op へ行くので、テストは
-        // `on_path_completion_ready` を自分で呼んで到着を模す。
+        // Where listing jobs are submitted. The completion notification goes to the default no-op,
+        // so tests call `on_path_completion_ready` themselves to simulate the arrival.
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
@@ -407,15 +434,15 @@ mod tests {
         }
     }
 
-    /// 打鍵を模す：EDIT を書き換えて `CBN_EDITCHANGE` を届ける。
+    /// Simulates a keystroke: rewrites the EDIT and delivers `CBN_EDITCHANGE`.
     fn type_text(state: &mut WindowState, ab: &MockAddressBar, text: &str) {
         ab.type_text(text);
         OmnibarController::on_edit_query_changed(state);
     }
 
-    /// 取得中の列挙を `names` で完了させる。
+    /// Completes the listing being fetched with `names`.
     fn complete(state: &mut WindowState, names: &[&str]) {
-        let job = pending_job(state).expect("列挙中のはず");
+        let job = pending_job(state).expect("a listing should be in progress");
         OmnibarController::on_path_completion_ready(
             state,
             job,
@@ -427,8 +454,8 @@ mod tests {
     fn typing_a_segment_requests_children_of_the_parent_once() {
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, r"C:\W");
-        let first = pending_job(&state).expect("親 C:\\ を列挙するはず");
-        // 同じ親への 2 打目は列挙し直さない。
+        let first = pending_job(&state).expect("the parent C:\\ should be listed");
+        // A second keystroke under the same parent does not re-list.
         type_text(&mut state, &ab, r"C:\Wi");
         assert_eq!(pending_job(&state), Some(first));
 
@@ -437,12 +464,13 @@ mod tests {
         assert!(ab.dropdown_open());
         assert_eq!(*ab.keeping_text_shows.lock().unwrap(), 1);
 
-        // 取得済みの親への打鍵は一覧を絞り直すだけ。
+        // A keystroke under an already fetched parent only narrows the list again.
         type_text(&mut state, &ab, r"C:\U");
         assert_eq!(ab.items(), vec![r"C:\Users".to_string()]);
     }
 
-    /// 列挙に混ざる `..` / `.` は候補にしない（実機で `C:\Windows\..` が並んだ）。
+    /// A `..` / `.` mixed into the listing is not a candidate (`C:\Windows\..` was lined up on a
+    /// real machine).
     #[test]
     fn dot_entries_are_not_candidates() {
         let (mut state, ab) = edit_state();
@@ -453,16 +481,19 @@ mod tests {
 
     #[test]
     fn a_stale_completion_is_dropped() {
-        // 1) 親が変わった後に古い親の結果が届く。
+        // 1) The result for the old parent arrives after the parent changed.
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, r"C:\W");
         let old = pending_job(&state).unwrap();
         type_text(&mut state, &ab, r"D:\x");
         OmnibarController::on_path_completion_ready(&mut state, old, Ok(vec![dir("Windows")]));
-        assert!(ab.items().is_empty(), "古い親の候補を出さない");
-        assert!(pending_job(&state).is_some(), "新しい親の要求は生きている");
+        assert!(ab.items().is_empty(), "no candidates for the old parent");
+        assert!(
+            pending_job(&state).is_some(),
+            "the request for the new parent is alive"
+        );
 
-        // 2) 届く前にパス編集を抜けた。
+        // 2) Path editing was left before the result arrived.
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, r"C:\W");
         let job = pending_job(&state).unwrap();
@@ -475,7 +506,7 @@ mod tests {
     #[test]
     fn programmatic_set_path_does_not_start_completion() {
         let (mut state, ab) = edit_state();
-        // 履歴・登録フォルダーの循環は `set_path` で書く。
+        // Cycling through history and bookmarks writes with `set_path`.
         if let Some(bar) = state.ui.ui_components.address_bar.as_ref() {
             bar.set_path(r"C:\Users\");
         }
@@ -496,7 +527,7 @@ mod tests {
         assert!(!ab.dropdown_open());
         assert!(
             !ab.items().contains(&r"C:\Windows".to_string()),
-            "候補を残さず履歴へ戻す"
+            "put the history back without leaving the candidates"
         );
     }
 
@@ -507,11 +538,11 @@ mod tests {
         complete(&mut state, &["Program Files", "ProgramData"]);
         assert_eq!(ab.items().len(), 2);
 
-        // 矢印で 2 行目を選んでいれば、それを採る。
+        // If the second row was chosen with the arrow keys, take it.
         ab.select_item(1);
         assert!(OmnibarController::accept_path_completion(&mut state));
         assert_eq!(ab.path(), r"C:\ProgramData\");
-        // 次の階層（C:\ProgramData\）の列挙へ続く。
+        // Goes on to the listing of the next level (C:\ProgramData\).
         assert_eq!(
             state
                 .ui
@@ -523,7 +554,8 @@ mod tests {
         );
         assert!(pending_job(&state).is_some());
 
-        // 選択行と EDIT が食い違う（開いた拍子の自動選択）なら先頭を採る。
+        // If the selected row and the EDIT disagree (the automatic selection at the moment it
+        // opened), take the first one.
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, r"C:\Pro");
         complete(&mut state, &["Program Files", "ProgramData"]);
@@ -546,7 +578,10 @@ mod tests {
         assert!(ab.items().is_empty());
         assert!(!ab.dropdown_open());
         type_text(&mut state, &ab, r"C:\Wi");
-        assert!(pending_job(&state).is_none(), "同じ親を列挙し直さない");
+        assert!(
+            pending_job(&state).is_none(),
+            "the same parent is not re-listed"
+        );
     }
 
     #[test]
@@ -559,7 +594,7 @@ mod tests {
         assert!(OmnibarController::dismiss_path_completion_popup(&mut state));
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
         assert!(!ab.dropdown_open());
-        // もう開いていないので 2 回目は素通し（従来の Esc へ）。
+        // It is no longer open, so the second one passes through (to the previous `Esc`).
         assert!(!OmnibarController::dismiss_path_completion_popup(
             &mut state
         ));
@@ -574,9 +609,10 @@ mod tests {
         }
     }
 
-    /// 確定（`set_path`）の後、打鍵で**確定直後と同じ文字列へ戻った**ときも打鍵として追従する。
-    /// 控えを残し続ける照合だと、`C:\ProgramData\` → `zz`（一致なしで候補が閉じる）→ Backspace
-    /// の戻りを書き換えと誤認して、候補が閉じたまま戻らない。
+    /// After an accept (`set_path`), a keystroke that **returns to the same string as right after
+    /// the accept** is still followed as a keystroke. With a check that keeps the note around,
+    /// the return from `C:\ProgramData\` → `zz` (no match, so the candidates close) → Backspace
+    /// would be mistaken for a rewrite and the candidates would stay closed.
     #[test]
     fn typing_back_to_the_accepted_text_is_still_a_user_edit() {
         let (mut state, ab) = edit_state();
@@ -586,15 +622,21 @@ mod tests {
         complete(&mut state, &["Microsoft", "Package Cache"]);
         assert_eq!(ab.items().len(), 2);
 
-        // 一致なしで候補が閉じる（開き直さないので、確定時の控えが上書きされずに残る経路）。
+        // No match, so the candidates close (they are not reopened, so this is the route where the
+        // note taken at accept time stays without being overwritten).
         type_text(&mut state, &ab, r"C:\ProgramData\zz");
         assert!(!ab.dropdown_open());
         type_text(&mut state, &ab, r"C:\ProgramData\");
-        assert_eq!(ab.items().len(), 2, "Backspace で戻れば全件に戻る");
+        assert_eq!(
+            ab.items().len(),
+            2,
+            "going back with Backspace returns to all items"
+        );
     }
 
-    /// 候補が開いている間の `Esc` は、モードを畳む（`fold_current_mode`）より**先に**候補だけを
-    /// 閉じる。順序が逆だと 1 回目の `Esc` でパス編集ごと終わる。
+    /// While the candidates are open, `Esc` closes only the candidates **before** it dismisses the
+    /// mode (`fold_current_mode`). If the order were reversed, the first `Esc` would end path
+    /// editing along with it.
     #[test]
     fn esc_is_routed_to_the_candidates_before_the_mode() {
         use crate::presentation::keyboard::KeyboardHandler;
@@ -608,12 +650,13 @@ mod tests {
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
         assert!(!ab.dropdown_open());
 
-        // 対照: 候補が閉じていれば同じ `Esc` でパンくずへ戻る。
+        // Control: with the candidates closed, the same `Esc` goes back to the breadcrumb.
         KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_ESCAPE.0, false);
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Breadcrumb);
     }
 
-    /// 候補が開いている間の `Tab` は確定、`Shift+Tab` は確定しない（従来の逆回り巡回）。
+    /// While the candidates are open, `Tab` accepts and `Shift+Tab` does not (the previous
+    /// reverse-direction traversal).
     #[test]
     fn tab_accepts_but_shift_tab_does_not() {
         use crate::presentation::keyboard::KeyboardHandler;
@@ -624,14 +667,14 @@ mod tests {
         complete(&mut state, &["Windows"]);
 
         KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_TAB.0, true);
-        assert_eq!(ab.path(), r"C:\W", "Shift+Tab は候補を確定しない");
+        assert_eq!(ab.path(), r"C:\W", "Shift+Tab does not accept a candidate");
 
         type_text(&mut state, &ab, r"C:\Wi");
         KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_TAB.0, false);
         assert_eq!(ab.path(), r"C:\Windows\");
     }
 
-    // ===== スキームの入力補助（#1493）=====
+    // ===== Input assistance for schemes (#1493) =====
 
     fn scheme_rows(ab: &MockAddressBar) -> Vec<String> {
         ab.items()
@@ -649,27 +692,31 @@ mod tests {
             ["sftp", "s3", "s3http", "seafile", "seafilehttp"]
         );
         assert!(ab.dropdown_open());
-        assert!(pending_job(&state).is_none(), "表から出すので列挙しない");
+        assert!(
+            pending_job(&state).is_none(),
+            "it comes from a table, so no listing"
+        );
         assert!(
             ab.items().iter().all(|row| row.contains("  —  ")),
-            "説明付きの行: {:?}",
+            "rows with descriptions: {:?}",
             ab.items()
         );
 
-        // 空欄は全スキーム。
+        // Empty input gives all schemes.
         type_text(&mut state, &ab, "");
         assert_eq!(
             scheme_rows(&ab).len(),
             crate::domain::virtual_path::REMOTE_SCHEMES.len()
         );
 
-        // 合わなくなれば閉じて履歴へ戻す。
+        // Once nothing matches, close and put the history back.
         type_text(&mut state, &ab, "sx");
         assert!(!ab.dropdown_open());
         assert!(state.ui.ui_components.path_completion.is_none());
     }
 
-    /// `Tab`（とクリック）はスキームの行でも確定で、EDIT には説明の付かない `sftp://` を書く。
+    /// `Tab` (and a click) also accepts on a scheme row, writing `sftp://` without a description
+    /// into the EDIT.
     #[test]
     fn tab_inserts_the_scheme_prefix_and_keeps_editing() {
         let (mut state, ab) = edit_state();
@@ -680,21 +727,22 @@ mod tests {
         assert_eq!(
             ab.selection(),
             (7, 7),
-            "キャレットは末尾（続けてホスト名を打つ）"
+            "the caret is at the end (the host name is typed next)"
         );
         assert!(!ab.dropdown_open());
         assert!(state.ui.ui_components.path_completion.is_none());
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
 
-        // 何も選んでいなければ先頭。
+        // If nothing is chosen, the first one.
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, "web");
         assert!(OmnibarController::accept_path_completion(&mut state));
         assert_eq!(ab.path(), "webdav://");
     }
 
-    /// 矢印で選んだスキームの行（EDIT が `ftps://  —  説明` になっている）の `Enter` は
-    /// 移動せず確定する。打っただけの文字列の `Enter` は従来どおり移動へ流す。
+    /// `Enter` on a scheme row chosen with the arrow keys (the EDIT reads
+    /// `ftps://  —  description`) accepts without navigating. `Enter` on just-typed text goes on to
+    /// navigation as before.
     #[test]
     fn enter_accepts_only_a_selected_scheme_row() {
         let (mut state, ab) = edit_state();
@@ -703,7 +751,8 @@ mod tests {
         assert!(OmnibarController::accept_scheme_on_enter(&mut state));
         assert_eq!(ab.path(), "ftps://");
 
-        // 対照: 打った `f` のまま（行と一致しない）は確定しない＝ナビゲートへ流れる。
+        // Control: the typed `f` as is (matching no row) does not accept, i.e. it goes on to
+        // navigation.
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, "f");
         assert!(ab.dropdown_open());
@@ -711,8 +760,9 @@ mod tests {
         assert_eq!(ab.path(), "f");
     }
 
-    /// キー経路（`handle_navigation`）を通した `Enter`。矢印で選んだ行は `Esc` で候補を閉じても
-    /// EDIT に写ったまま残る（本物の COMBOBOX は戻さない）ので、その `Enter` でも移動しない。
+    /// `Enter` through the key route (`handle_navigation`). A row chosen with the arrow keys stays
+    /// copied in the EDIT even when `Esc` closes the candidates (a real COMBOBOX does not restore
+    /// it), so that `Enter` does not navigate either.
     #[test]
     fn enter_after_esc_on_a_selected_scheme_row_does_not_navigate() {
         use crate::presentation::keyboard::KeyboardHandler;
@@ -729,16 +779,16 @@ mod tests {
         type_text(&mut state, &ab, "s");
         ab.select_item(0);
         KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_ESCAPE.0, false);
-        assert!(!ab.dropdown_open(), "Esc で候補だけ閉じる");
+        assert!(!ab.dropdown_open(), "Esc closes only the candidates");
         assert!(ab.path().starts_with("sftp://  —  "), "{}", ab.path());
 
         KeyboardHandler::handle_navigation(&mut state, HWND::default(), VK_RETURN.0, false);
         assert_eq!(ab.path(), "sftp://");
-        assert!(!in_flight(&state), "写った行へナビゲートしてはいけない");
+        assert!(!in_flight(&state), "must not navigate to the copied row");
         assert_eq!(state.ui.ui_components.omnibar_mode, OmnibarMode::Edit);
 
-        // 対照: スキームの候補が並んでいても、EDIT が行でなければ従来どおり移動する
-        // （上の assert が空振りしていない）。
+        // Control: even with scheme candidates lined up, if the EDIT is not a row it navigates as
+        // before (the assert above is not vacuous).
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, "f");
         ab.type_text(r"C:\Windows");
@@ -746,7 +796,7 @@ mod tests {
         assert!(in_flight(&state));
     }
 
-    /// フォルダーの行は写った文字列がそのまま開けるパスなので、`Enter` を横取りしない。
+    /// A folder row's copied text is a path that opens as is, so `Enter` is not intercepted.
     #[test]
     fn enter_does_not_hijack_folder_rows() {
         let (mut state, ab) = edit_state();
@@ -757,34 +807,42 @@ mod tests {
         assert_eq!(ab.path(), r"C:\Windows");
     }
 
-    /// スキームの候補とサブフォルダー補完は互いに入れ替わる。取得中の列挙は取り消す。
+    /// Scheme candidates and subfolder completion replace each other. A listing being fetched is
+    /// canceled.
     #[test]
     fn scheme_and_folder_completion_switch_cleanly() {
         let (mut state, ab) = edit_state();
         type_text(&mut state, &ab, "s");
         type_text(&mut state, &ab, r"C:\W");
-        assert!(pending_job(&state).is_some(), "フォルダーの列挙へ移る");
-        assert!(!ab.dropdown_open(), "スキームの行を残さない");
+        assert!(
+            pending_job(&state).is_some(),
+            "moves on to the folder listing"
+        );
+        assert!(!ab.dropdown_open(), "no scheme rows are left");
 
         type_text(&mut state, &ab, "d");
-        assert!(pending_job(&state).is_none(), "列挙を捨ててスキームへ");
+        assert!(
+            pending_job(&state).is_none(),
+            "the listing is dropped for the scheme"
+        );
         assert_eq!(scheme_rows(&ab), ["davs"]);
 
-        // `d:`（ドライブレターの打ちかけ）では出さない。
+        // Not shown for `d:` (a partly typed drive letter).
         type_text(&mut state, &ab, "d:");
         assert!(!ab.dropdown_open());
         assert!(state.ui.ui_components.path_completion.is_none());
     }
 
-    /// 候補を並べている間のリスト選択（`CBN_SELCHANGE`）は候補を選んだだけで、履歴の移動へ
-    /// 落とさない。
+    /// While candidates are lined up, a list selection (`CBN_SELCHANGE`) only selects a candidate
+    /// and does not fall through to a history move.
     #[test]
     fn selecting_a_candidate_does_not_navigate() {
         use crate::presentation::command_handler::control::ControlEventHandler;
         use windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE;
 
         let (mut state, ab) = edit_state();
-        // 抑止が外れたときに実際に動く先を用意する（無いと「移動しない」を測れない）。
+        // Prepare a place it would actually move to if the suppression were lifted (without one,
+        // "does not move" cannot be measured).
         ab.select_history(r"C:\other_dir");
         type_text(&mut state, &ab, r"C:\W");
         complete(&mut state, &["Windows"]);
@@ -803,10 +861,11 @@ mod tests {
                 .active_tab()
                 .in_flight_listing
                 .is_none(),
-            "候補の選択で移動してはいけない"
+            "selecting a candidate must not navigate"
         );
 
-        // 対照: 候補を閉じれば同じ通知で履歴へ移動する（上の assert が空振りしていない）。
+        // Control: with the candidates closed, the same notification moves to the history (the
+        // assert above is not vacuous).
         OmnibarController::dismiss_path_completion_popup(&mut state);
         selchange(&mut state);
         assert!(
