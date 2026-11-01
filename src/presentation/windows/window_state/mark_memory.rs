@@ -1,15 +1,18 @@
-//! 直前のファイル操作前のマーク状態を復元する（#1394）。
+//! Restores the mark state from before the last file operation (#1394).
 //!
-//! - **直前 1 世代だけ**を覚える。ウィンドウ全体で 1 スロットで、ファイル操作をまたぐたびに
-//!   上書きする（履歴は持たない）。
-//! - **永続化しない。** ウィンドウを閉じれば消える一時的な控えで、`config.toml` へは書かない。
-//! - **場所が一致するときだけ復元する**（狭い側へ倒す）。保存時の [`VirtualPath`] とアクティブ
-//!   タブの現在パスが一致しないと、`set_checks_by_path` の実体パス照合が別の場所（別 SFTP
-//!   ホストの同一パス等）へ意図せず広がりかねない。
-//! - **マークが 0 件のときは上書きしない。** 何もマークせずに行ったファイル操作（例: マーク無しの
-//!   1 行操作）で前の世代を潰さないため。
-//! - **即時フィルターで隠れているマークは採れない。** `checked_paths()` は表示中の行から引くため
-//!   （#1407 と同じ制約）。
+//! - **Only the last 1 generation** is remembered. It is one slot for the whole window, and is
+//!   overwritten each time across file operations (no history is kept).
+//! - **It is not persisted.** It is a temporary note that disappears when the window is closed,
+//!   and is not written to `config.toml`.
+//! - **It restores only when the location matches** (it falls to the narrow side). Unless the
+//!   [`VirtualPath`] at the time of saving matches the active tab's current path, the real-entity
+//!   path check of `set_checks_by_path` could unintentionally spread to another location (the same
+//!   path on another SFTP host, etc.).
+//! - **It does not overwrite when there are 0 marks.** So that a file operation done without
+//!   marking anything (e.g. a one-row operation with no marks) does not crush the previous
+//!   generation.
+//! - **Marks hidden by the instant filter cannot be taken.** Because `checked_paths()` pulls from
+//!   the rows being displayed (the same constraint as #1407).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -20,37 +23,44 @@ use crate::presentation::components::toast_notification::ToastOptions;
 
 use super::WindowState;
 
-/// 直前 1 世代ぶんの、マーク採取時の場所と実体パス集合。
+/// For the last 1 generation, the location at the time the marks were taken and the set of
+/// real-entity paths.
 pub struct SavedMarks {
     pub location: VirtualPath,
     pub paths: HashSet<PathBuf>,
-    /// 控えるたびに振る通し番号。[`CaptureUndo::revert`] が「スロットがまだ自分の入れた世代か」を
-    /// 見分けるためだけに使う（中身が同じ別の控えと区別するので、パス集合では代わりにならない）。
+    /// A running number assigned each time a note is made. Used only so that
+    /// [`CaptureUndo::revert`] can tell "whether the slot still holds the generation it put in"
+    /// (it distinguishes another note with the same contents, so the set of paths cannot take its
+    /// place).
     generation: u64,
 }
 
-/// [`SavedMarks::generation`] の採番元。ウィンドウをまたいで一意なら足りる。
+/// The numbering source of [`SavedMarks::generation`]. Unique across windows is enough.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// [`MarkMemoryController::capture`] が上書きした前の世代（#2448）。
+/// The previous generation that [`MarkMemoryController::capture`] overwrote (#2448).
 ///
-/// 控えた後で操作が始まらなかった・何も転送せずに終わったとき（右ドラッグを始められなかった、
-/// ドラッグを Esc で取り消した等, #2463）に [`revert`](Self::revert) へ渡し、何も起きなかった
-/// 操作が前の世代を潰さないようにする。
+/// When, after the note was made, the operation did not start or ended without transferring
+/// anything (the right-drag could not be started, the drag was canceled with Esc, etc.; #2463), it
+/// is handed to [`revert`](Self::revert) so that an operation in which nothing happened does not
+/// crush the previous generation.
 ///
-/// **ドラッグの終端まで持ち越してよい。** 手動の内部 D&D はメッセージループをまたいで持つので、
-/// 間に別の控え（ドラッグ中のキー操作など）が入りうる。`revert` はスロットが自分の入れた世代の
-/// ままのときだけ戻し、後から入った世代は潰さない。
-#[must_use = "操作が始まらなかったときに revert で控えを取り消す"]
+/// **It may be carried over until the end of a drag.** A manual internal D&D is held across the
+/// message loop, so another note (a key operation during the drag, etc.) may come in between.
+/// `revert` restores only when the slot still holds the generation it put in, and does not crush a
+/// generation that came in later.
+#[must_use = "cancel the note with revert when the operation did not start"]
 pub struct CaptureUndo {
-    /// 上書きした場合だけ `Some((上書き前のスロット, 入れた世代))`。マーク 0 件などで上書き
-    /// しなかったら `None`——取り消しても何もしない（その間に控えられた別の世代を潰さない）。
+    /// `Some((the slot before overwriting, the generation put in))` only when it overwrote. If it
+    /// did not overwrite, e.g. because there were 0 marks, `None` — canceling does nothing (it does
+    /// not crush another generation noted in the meantime).
     replaced: Option<(Option<SavedMarks>, u64)>,
 }
 
 impl CaptureUndo {
-    /// 控えを取り消し、スロットを [`MarkMemoryController::capture`] の前へ戻す。スロットが
-    /// 既に別の控えで上書きされていたら何もしない（そちらが新しい「直前のマーク」）。
+    /// Cancels the note and returns the slot to before [`MarkMemoryController::capture`]. If the
+    /// slot has already been overwritten by another note, it does nothing (that one is the new
+    /// "last marks").
     pub fn revert(self, state: &mut WindowState) {
         let Some((previous, installed)) = self.replaced else {
             return;
@@ -69,9 +79,9 @@ impl CaptureUndo {
 pub struct MarkMemoryController;
 
 impl MarkMemoryController {
-    /// アクティブペインのアクティブタブのマークを控える。マークが 0 件なら何もしない
-    /// （前の世代を残す）。戻り値は上書きした前の世代で、操作が実行されると決まっている
-    /// 呼び出し側は捨ててよい。
+    /// Notes the marks of the active pane's active tab. If there are 0 marks, it does nothing
+    /// (the previous generation is left). The return value is the previous generation that was
+    /// overwritten, and a caller for which the operation is certain to be executed may discard it.
     pub fn capture(state: &mut WindowState) -> CaptureUndo {
         let unchanged = CaptureUndo { replaced: None };
         let active_pane_idx = state.ui.pane_manager.active_pane_index();
@@ -98,8 +108,8 @@ impl MarkMemoryController {
         }
     }
 
-    /// 控えたマークを復元する。スロットが無い・場所が違う・現在の一覧に一致する行が 0 件の
-    /// いずれでも何もせずトーストで知らせる。スロットは消さない。
+    /// Restores the noted marks. If there is no slot, the location differs, or there are 0 matching
+    /// rows in the current list, it does nothing and reports by toast. The slot is not cleared.
     pub fn restore(state: &mut WindowState) {
         let active_pane_idx = state.ui.pane_manager.active_pane_index();
         let restored = (|| {
@@ -110,9 +120,9 @@ impl MarkMemoryController {
                 return None;
             }
             let list_view = tab.list_view.as_ref()?;
-            // 一致件数は「復元前に控えておいたマークを、一致 0 件なら戻す」形で判定する
-            // （表示中の行から事前に数える手段が `checked_paths()`/`set_checks_by_path` しか
-            // 無いため）。
+            // The number of matches is judged in the form "note the marks from before restoring,
+            // and put them back if there are 0 matches" (because the only means of counting in
+            // advance from the displayed rows are `checked_paths()`/`set_checks_by_path`).
             let previous = list_view.checked_paths();
             list_view.set_checks_by_path(&saved.paths);
             if list_view.checked_paths().is_empty() {
@@ -152,7 +162,7 @@ mod tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("the list exists")
             .checked_paths()
             .into_iter()
             .collect()
@@ -164,7 +174,7 @@ mod tests {
             .active_tab()
             .list_view
             .as_ref()
-            .expect("一覧がある")
+            .expect("the list exists")
             .set_checks_by_path(&paths);
     }
 
@@ -176,7 +186,10 @@ mod tests {
 
         let _ = MarkMemoryController::capture(&mut state);
         mark_by_name(&state, &[]);
-        assert!(checked_paths(&state).is_empty(), "前提: 一旦全解除");
+        assert!(
+            checked_paths(&state).is_empty(),
+            "precondition: everything cleared for the moment"
+        );
 
         MarkMemoryController::restore(&mut state);
 
@@ -198,7 +211,8 @@ mod tests {
         let _ = MarkMemoryController::capture(&mut state);
         mark_by_name(&state, &[]);
 
-        // 2 回目は空のまま capture する（前の世代を潰さないこと）。
+        // The second time, capture while still empty (the previous generation must not be
+        // crushed).
         let _ = MarkMemoryController::capture(&mut state);
 
         MarkMemoryController::restore(&mut state);
@@ -206,7 +220,7 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
-            "空の capture は前の世代を上書きしないこと"
+            "an empty capture must not overwrite the previous generation"
         );
     }
 
@@ -224,7 +238,7 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
-            "復元は置き換え。復元前の別行のマークは外れること"
+            "restoring replaces; the mark on another row from before restoring must come off"
         );
     }
 
@@ -247,7 +261,7 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("b.txt").path].into_iter().collect::<HashSet<_>>(),
-            "場所違いでは何も変わらないこと"
+            "nothing must change at a different location"
         );
     }
 
@@ -259,7 +273,7 @@ mod tests {
 
         let _ = MarkMemoryController::capture(&mut state);
 
-        // b.txt が消えた状態を模す（一覧から外れる）。
+        // Imitate the state where b.txt is gone (it drops out of the list).
         seed_items(&mut state, &["a.txt", "c.txt"]);
 
         MarkMemoryController::restore(&mut state);
@@ -270,7 +284,7 @@ mod tests {
                 .iter()
                 .map(|n| mk_item(n).path)
                 .collect::<HashSet<_>>(),
-            "残っている行だけがマークされること"
+            "only the rows that remain must be marked"
         );
     }
 
@@ -282,7 +296,7 @@ mod tests {
 
         let _ = MarkMemoryController::capture(&mut state);
 
-        // a.txt が消え、利用者は c.txt をマークし直している。
+        // a.txt is gone, and the user has marked c.txt anew.
         seed_items(&mut state, &["b.txt", "c.txt"]);
         mark_by_name(&state, &["c.txt"]);
 
@@ -291,7 +305,7 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("c.txt").path].into_iter().collect::<HashSet<_>>(),
-            "一致 0 件の復元は今のマークを消さないこと"
+            "a restore with 0 matches must not clear the current marks"
         );
     }
 
@@ -309,8 +323,8 @@ mod tests {
         );
     }
 
-    /// 始まらなかった操作（#2448: 右ドラッグを始められなかった）の控えを取り消すと、
-    /// 上書きされた前の世代が戻る。
+    /// Canceling the note of an operation that did not start (#2448: the right-drag could not be
+    /// started) brings back the previous generation that was overwritten.
     #[test]
     fn revert_after_capture_restores_the_previous_generation() {
         let mut state = create_test_state();
@@ -328,11 +342,12 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
-            "取り消した控え（b.txt）ではなく前の世代（a.txt）が復元されること"
+            "the previous generation (a.txt), not the canceled note (b.txt), must be restored"
         );
     }
 
-    /// 最初の控えを取り消すと、スロットは空へ戻る（今のマークを覚えたまま残さない）。
+    /// Canceling the first note returns the slot to empty (the current marks are not left
+    /// remembered).
     #[test]
     fn revert_of_the_first_capture_leaves_no_generation() {
         let mut state = create_test_state();
@@ -344,11 +359,12 @@ mod tests {
 
         assert!(
             state.ui.mark_memory.is_none(),
-            "控える前のスロット（空）へ戻ること"
+            "it must return to the slot from before noting (empty)"
         );
     }
 
-    /// マーク 0 件で上書きしなかった控えの取り消しは何もしない——前の世代を消さない。
+    /// Canceling a note that did not overwrite because of 0 marks does nothing — it does not erase
+    /// the previous generation.
     #[test]
     fn revert_of_a_no_op_capture_keeps_the_slot() {
         let mut state = create_test_state();
@@ -365,13 +381,14 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("a.txt").path].into_iter().collect::<HashSet<_>>(),
-            "上書きしなかった控えの取り消しで前の世代が消えないこと"
+            "canceling a note that did not overwrite must not erase the previous generation"
         );
     }
 
-    /// ドラッグの終端まで持ち越した控え（#2463）を取り消しても、その間に入った別の控えは
-    /// 潰さない。**落ちる条件**: `revert` が世代を見ずにスロットを戻す（ドラッグ中の操作が
-    /// 控えた「直前のマーク」が、取り消したドラッグの巻き添えで消える）。
+    /// Even canceling a note carried over until the end of a drag (#2463) does not crush another
+    /// note that came in meanwhile. **Fails when**: `revert` returns the slot without looking at
+    /// the generation (the "last marks" noted by an operation during the drag are lost as
+    /// collateral of the canceled drag).
     #[test]
     fn revert_leaves_a_later_capture_alone() {
         let mut state = create_test_state();
@@ -389,7 +406,7 @@ mod tests {
         assert_eq!(
             checked_paths(&state),
             [mk_item("b.txt").path].into_iter().collect::<HashSet<_>>(),
-            "後から入った控え（b.txt）が残ること"
+            "the note that came in later (b.txt) must remain"
         );
     }
 }

@@ -18,16 +18,17 @@ use crate::presentation::utils::{
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use windows::Win32::Foundation::HWND;
 
-/// ステータスバー Part 0 のセグメント間の区切り（#680）。ネイティブのくぼみ枠を持つ
-/// マルチパートではなく 1 パートへフラットに合成するため（#670 Fluent 方針）、視覚的な
-/// 間隔で区切る。
+/// The separator between the segments of status bar Part 0 (#680). Because they are composed
+/// flat into a single part rather than into a native multi-part with sunken frames (the #670
+/// Fluent policy), they are separated by visual spacing.
 const STATUS_SEGMENT_SEP: &str = "    ";
 
-/// ステータスバー Part 0 に並べる情報セグメント（#680）。
+/// The information segments laid out in status bar Part 0 (#680).
 ///
-/// 表示テキストへの変換は [`render_segment`] が `fl!` で行い、ここでは「どのセグメントを
-/// 出すか」だけを純粋に決める。`fl!` はローダー未初期化時に message-id をそのまま返すため、
-/// セグメントの取捨選択ロジックはこの型の上でテストする（合成後の文字列では検証できない）。
+/// The conversion to display text is done by [`render_segment`] with `fl!`; here only "which
+/// segments to show" is decided, purely. `fl!` returns the message-id as it is when the loader is
+/// not initialized, so the logic that picks the segments is tested on this type (it cannot be
+/// verified on the composed string).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StatusSegment {
     Items {
@@ -44,41 +45,47 @@ enum StatusSegment {
     SelectionSimple {
         count: usize,
     },
-    /// フォルダーサイズ計算（#39）の途中経過・結果。`computing` が真なら走査中。
-    /// `partial` は読めなかった枝や辿らなかったリンクがあったことの但し書き。
-    /// `mask` は保持フィルター（#1347・#2229）のマスク付きで測ったなら、その照合語。
+    /// The progress and result of the folder size calculation (#39). If `computing` is true, the
+    /// scan is in progress. `partial` is the caveat that there were branches that could not be read
+    /// or links that were not followed. `mask` is the check term if it was measured with the mask
+    /// of the held filter (#1347, #2229).
     FolderSize {
         size: u64,
         computing: bool,
         partial: bool,
         mask: Option<String>,
-        /// ディスク占有（#1481）も求めた計算のときだけ `Some((占有の合計, 重複除外したハードリンク数))`。
+        /// Only for a calculation that also obtained the disk allocation (#1481):
+        /// `Some((total allocated, number of hard links after deduplication))`.
         allocated: Option<(u64, usize)>,
     },
     Disk {
         free: u64,
         total: u64,
     },
-    /// 自動更新を一時停止中（#1375）。停止中だけ出す。
+    /// Auto-update is paused (#1375). Shown only while paused.
     AutoUpdatePaused,
-    /// 継続的パス同期（#1432）がオン。オンのときだけ出す。
+    /// Continuous path sync (#1432) is on. Shown only while on.
     NavSync,
-    /// ツリー選択のロック中（#1898）。ロック中だけ出す。
+    /// The tree selection is locked (#1898). Shown only while locked.
     TreeLocked,
-    /// 即時フィルターの照合語を保持中（#1347）。保持中だけ、件数の直後に出す。
+    /// The check term of the instant filter is being held (#1347). Shown only while held,
+    /// right after the item count.
     HeldFilter {
         query: String,
-        /// 保持フィルターを操作にも適用する設定がオンか（#2229）。オンなら別の文言
-        /// （`status-held-filter-scoped`）で表示し、コピー/移動の対象を絞っていることを示す。
+        /// Whether the setting that also applies the held filter to operations is on (#2229). If
+        /// on, it is displayed with a different wording (`status-held-filter-scoped`) to show that
+        /// the targets of copy / move are narrowed.
         scoped: bool,
     },
 }
 
-/// Part 0 に出すセグメント列を決める（#680・純粋）。件数は常に先頭、選択は 1 件以上で追加、
-/// フォルダーサイズは計算したときのみ、ディスクは取得できたときのみ追加する。
+/// Decides the sequence of segments to show in Part 0 (#680, pure). The item count always comes
+/// first, the selection is added for 1 or more items, the folder size only when it was
+/// calculated, and the disk only when it could be obtained.
 ///
-/// 引数は各セグメントの材料を並べただけの純粋関数で、束ねる構造体を作っても呼び出し 1 か所と
-/// テストの組み立てが増えるだけなので `too_many_arguments` を許す。
+/// The arguments are just the material of each segment lined up in a pure function, and building
+/// a struct to bundle them would only add one call site and more test setup, so
+/// `too_many_arguments` is allowed.
 #[allow(clippy::too_many_arguments)]
 fn build_status_segments(
     visible: usize,
@@ -95,7 +102,7 @@ fn build_status_segments(
     } else {
         StatusSegment::Items { visible }
     }];
-    // 保持フィルター（#1347）は件数の直後に置く。保持中だけ出す。
+    // The held filter (#1347) is placed right after the item count. Shown only while held.
     if let Some((query, scoped)) = held {
         segments.push(StatusSegment::HeldFilter {
             query: query.to_string(),
@@ -112,8 +119,9 @@ fn build_status_segments(
             StatusSegment::SelectionSimple { count: sel.count }
         });
     }
-    // フォルダーサイズ（#39）は選択セグメントの隣に置く。選択の「合計サイズ」がファイルぶん
-    // しか数えていないのに対し、こちらは配下まで数えた値なので、並べて見えるほうが違いが分かる。
+    // The folder size (#39) is placed next to the selection segment. The selection's "total size"
+    // counts only the files, whereas this is a value that counts everything beneath, so the
+    // difference is easier to see when they are side by side.
     if let Some((size, computing, partial, mask, allocated)) = folder_size {
         segments.push(StatusSegment::FolderSize {
             size,
@@ -126,45 +134,53 @@ fn build_status_segments(
     if let Some((free, total)) = disk {
         segments.push(StatusSegment::Disk { free, total });
     }
-    // 自動更新の一時停止（#1375）は末尾に置く。件数・選択・空き容量と違って「今の場所の話」では
-    // なくウィンドウ全体の状態なので、場所にまつわるセグメントの列を割らない。停止中だけ出す
-    // ——常設して「実行中」を出すと、既定で何も起きていないことの表示に幅を割き続ける。
+    // The pause of auto-update (#1375) is placed at the end. Unlike the item count, selection and
+    // free space, it is not "about the current location" but the state of the whole window, so it
+    // does not break up the row of location-related segments. It is shown only while paused —
+    // if a permanent "running" were shown, it would keep spending width on displaying that
+    // nothing is happening by default.
     if auto_update_paused {
         segments.push(StatusSegment::AutoUpdatePaused);
     }
     segments
 }
 
-/// 継続的パス同期（#1432）がオンのときだけ、末尾に [`StatusSegment::NavSync`] を足す。
-/// 自動更新の一時停止と同じくウィンドウ全体の状態なので、場所にまつわる区画の列を割らない。
+/// Adds [`StatusSegment::NavSync`] at the end only while continuous path sync (#1432) is on.
+/// Like the pause of auto-update, it is the state of the whole window, so it does not break up
+/// the row of location-related segments.
 fn push_nav_sync_segment(segments: &mut Vec<StatusSegment>, nav_sync_on: bool) {
     if nav_sync_on {
         segments.push(StatusSegment::NavSync);
     }
 }
 
-/// ツリー選択のロック（#1898）中だけ、末尾に [`StatusSegment::TreeLocked`] を足す。
-/// 継続的パス同期と同じくウィンドウ全体の状態なので、場所にまつわる区画の列を割らない。
+/// Adds [`StatusSegment::TreeLocked`] at the end only while the tree selection is locked (#1898).
+/// Like continuous path sync, it is the state of the whole window, so it does not break up the
+/// row of location-related segments.
 fn push_tree_lock_segment(segments: &mut Vec<StatusSegment>, on: bool) {
     if on {
         segments.push(StatusSegment::TreeLocked);
     }
 }
 
-/// [`StatusSegment::FolderSize`] の材料（サイズ・計算中か・但し書きか・マスク・占有）。
+/// The material of [`StatusSegment::FolderSize`] (size, whether computing, whether caveated,
+/// mask, allocation).
 type FolderSizeSegment = (u64, bool, bool, Option<String>, Option<(u64, usize)>);
 
-/// フォルダーサイズ（#39）のセグメントに出す値を決める。出さないなら `None`。
+/// Decides the value to show in the folder size (#39) segment. `None` if it is not to be shown.
 ///
-/// **投入元のペインとタブを見ているときだけ出す。** Part 0 の他のセグメント（件数・選択・
-/// 空き容量）はすべて**アクティブペインのアクティブタブ**の話なので、そこへ別の場所の合計を
-/// 混ぜると、右ペインの件数の隣に左ペインのフォルダーサイズが並ぶ。移動時に消すのと同じ理由
-/// （別の場所の値を現在地の値に見せない）で、ペイン切替・タブ切替でも出さない。
+/// **It is shown only while looking at the pane and tab it was started from.** The other
+/// segments of Part 0 (item count, selection, free space) are all about the **active tab of the
+/// active pane**, so mixing in the total of another location would put the left pane's folder
+/// size next to the right pane's item count. For the same reason it is erased on a move (not
+/// letting the value of another location look like the value of the current location), it is not
+/// shown on a pane switch or a tab switch either.
 ///
-/// 破棄ではなく**非表示**にするのは、戻ってくれば同じ場所の話に戻るため。対象ごとの値は
-/// そのタブのサイズ列に残っており、合計だけ消えると辻褄が合わない。タブ切替は
-/// `active_tab_index` を変えて `refresh_pane`（`NavKind::Replace`）するだけなので、
-/// ナビゲーション側の破棄（`moves_elsewhere`）には掛からない。
+/// It is **hidden** rather than discarded because it becomes about the same location again when
+/// returning. The per-target values remain in that tab's size column, and it would not add up if
+/// only the total vanished. A tab switch merely changes `active_tab_index` and does
+/// `refresh_pane` (`NavKind::Replace`), so it is not subject to the navigation side's discard
+/// (`moves_elsewhere`).
 fn folder_size_segment(state: &WindowState) -> Option<FolderSizeSegment> {
     let f = state.ui.folder_size.as_ref()?;
     if f.pane_index != state.ui.pane_manager.active_pane_index() {
@@ -174,8 +190,9 @@ fn folder_size_segment(state: &WindowState) -> Option<FolderSizeSegment> {
     if pane.active_tab().view_id != f.view_id {
         return None;
     }
-    // 占有を求めた計算では、占有を取れず論理サイズで代用した分も但し書きの理由になる（#1481）。
-    // 通常の計算は従来どおり `is_partial` だけ。
+    // In a calculation that obtained the allocation, entries whose allocation could not be taken
+    // and were substituted with the logical size are also a reason for the caveat (#1481). A
+    // normal calculation uses only `is_partial`, as before.
     let partial = if f.on_disk {
         f.totals.is_partial() || f.totals.alloc_unknown > 0
     } else {
@@ -193,7 +210,7 @@ fn folder_size_segment(state: &WindowState) -> Option<FolderSizeSegment> {
     ))
 }
 
-/// セグメント 1 個をローカライズ文字列へ変換する（#680）。
+/// Converts one segment into a localized string (#680).
 fn render_segment(segment: &StatusSegment) -> String {
     match *segment {
         StatusSegment::Items { visible } => crate::fl!("status-items", count = visible),
@@ -206,9 +223,10 @@ fn render_segment(segment: &StatusSegment) -> String {
         StatusSegment::SelectionSimple { count } => {
             crate::fl!("status-selection-simple", count = count)
         }
-        // 走査中は「計算中」を出しつつ、その時点までの合計も見せる（大きいフォルダーで
-        // 進んでいることが分かる唯一の手掛かり）。不完全な結果は必ずその旨を添える——
-        // 但し書き無しで小さい数字を出すと、読めなかった枝ごと数えた値に見える。
+        // While scanning, "computing" is shown and the total so far is shown too (the only cue
+        // that it is progressing in a large folder). An incomplete result always carries a note to
+        // that effect — showing a small number without the caveat would look like a value that
+        // counted even the branches that could not be read.
         StatusSegment::FolderSize {
             size,
             computing,
@@ -218,8 +236,9 @@ fn render_segment(segment: &StatusSegment) -> String {
         } => {
             let size = match allocated {
                 None => format_size(size),
-                // 占有（#1481）は論理サイズの文字列へ括って添え、下の出し分け（マスク・計算中・
-                // 但し書き）はそのまま使う。キーの組み合わせを増やさない。
+                // The allocation (#1481) is attached by wrapping it into the logical size string,
+                // and the selection below (mask, computing, caveat) is used as it is. This does
+                // not increase the combinations of keys.
                 Some((allocated, 0)) => crate::fl!(
                     "folder-size-with-allocated",
                     size = format_size(size),
@@ -233,9 +252,10 @@ fn render_segment(segment: &StatusSegment) -> String {
                 ),
             };
             match (mask, computing, partial) {
-                // マスク付きは但し書きより優先する専用文言（#2229）。「一部読み取れず」は
-                // マスク付きの文言のほうへ添える——両方成立するとき、マスクの事実を落として
-                // はならない（一部読み取れなかった分もマスクの絞り込みを通した上での話）。
+                // The masked case has dedicated wording that takes priority over the caveat
+                // (#2229). "Partly unreadable" is attached to the masked wording — when both
+                // hold, the fact of the mask must not be dropped (the part that could not be read
+                // is also a matter after passing through the mask's narrowing).
                 (Some(mask), true, _) => crate::fl!(
                     "status-folder-size-masked-computing",
                     size = size,
@@ -256,7 +276,7 @@ fn render_segment(segment: &StatusSegment) -> String {
                 (None, false, false) => crate::fl!("status-folder-size", size = size),
             }
         }
-        // 文言はドライブバー（#881）と共有する単一ソースから作る。
+        // The wording is made from the single source shared with the drive bar (#881).
         StatusSegment::Disk { free, total } => format_disk_free_total(free, total),
         StatusSegment::AutoUpdatePaused => crate::fl!("status-auto-update-paused"),
         StatusSegment::NavSync => crate::fl!("status-nav-sync"),
@@ -271,7 +291,7 @@ fn render_segment(segment: &StatusSegment) -> String {
     }
 }
 
-/// セグメント列を区切り付きで 1 本の文字列へ合成する（#680）。
+/// Composes the sequence of segments into a single string with separators (#680).
 fn compose_status_text(segments: &[StatusSegment]) -> String {
     segments
         .iter()
@@ -282,16 +302,17 @@ fn compose_status_text(segments: &[StatusSegment]) -> String {
 
 pub struct StatusUiController;
 
-// テストから Part 0 への書き込みを観測する口（#2315）。状態バーは具象型 `StatusBar` で差し替え
-// られないため、`update_status_info` が組み立てて書こうとした最後の文字列をここへ残す。合成
-// （`status_part0_text`）だけを見るテストでは「書き直しを呼んだか」が検出できない。
+// A port for tests to observe writes to Part 0 (#2315). The status bar is the concrete type
+// `StatusBar` and cannot be swapped out, so the last string that `update_status_info` built and
+// tried to write is left here. A test that looks only at the composition (`status_part0_text`)
+// cannot detect "whether the rewrite was called".
 #[cfg(test)]
 thread_local! {
     static LAST_PART0_WRITE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// [`LAST_PART0_WRITE`] を取り出して空にする。
+/// Takes out [`LAST_PART0_WRITE`] and empties it.
 #[cfg(test)]
 pub(crate) fn take_last_part0_write() -> Option<String> {
     LAST_PART0_WRITE.with(|w| w.borrow_mut().take())
@@ -299,22 +320,23 @@ pub(crate) fn take_last_part0_write() -> Option<String> {
 
 impl StatusUiController {
     pub fn update_ui_state(state: &mut WindowState) {
-        // 汎用 UI 更新経路。バックグラウンドのファイル操作完了等で走る自動 refresh も
-        // ここを通るため、アドレスバー編集中は上書きしない (force=false) (#531)。
+        // The general UI update route. The automatic refresh that runs on completion of a
+        // background file operation and the like also goes through here, so it does not overwrite
+        // the address bar while it is being edited (force=false) (#531).
         StatusUiController::refresh_address_drive_bar(state, false);
         StatusUiController::update_status_bar(state);
     }
 
-    /// アドレスバー文字列とドライブバー選択をアクティブペインの現在パスへ同期する。
-    /// URL 追従要素として [`AddressBarPanel`] からも呼ばれる。
+    /// Synchronizes the address bar string and the drive bar selection to the active pane's
+    /// current path. It is also called from [`AddressBarPanel`] as a URL-following element.
     ///
-    /// `force` が `false` のときは、ユーザーがアドレスバーに別パスを入力中
-    /// （コンボボックスのエディット部にフォーカス）なら更新をスキップする。これは
-    /// バックグラウンドのファイル操作完了等で走る自動 refresh が入力を上書きするのを
-    /// 防ぐためで、汎用経路 [`Self::update_ui_state`] から `false` で呼ばれる (#531)。
-    /// URL が実際に変わったときだけ発火する [`AddressBarPanel`]（Push/Back/Forward の
-    /// ナビゲーション完了）からは `true` で呼ばれ、入力中フォーカスでも表示名・ドライブバーを
-    /// 確実に同期する。
+    /// When `force` is `false`, the update is skipped if the user is typing a different path into
+    /// the address bar (the edit part of the combo box has focus). This is to prevent the
+    /// automatic refresh that runs on completion of a background file operation and the like from
+    /// overwriting the input, and the general route [`Self::update_ui_state`] calls it with
+    /// `false` (#531). From [`AddressBarPanel`], which fires only when the URL actually changes
+    /// (completion of Push/Back/Forward navigation), it is called with `true`, and it reliably
+    /// synchronizes the display name and the drive bar even while the input has focus.
     ///
     /// [`AddressBarPanel`]: crate::presentation::panels::AddressBarPanel
     pub fn refresh_address_drive_bar(state: &mut WindowState, force: bool) {
@@ -322,18 +344,20 @@ impl StatusUiController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
-        // フィルター/コマンド/検索モード（Omnibar #644 / #42 / #649）中は COMBOBOX が照合語入力を
-        // 保持している。現在パスを書き込むと照合語を上書きしてしまうため（#531 と同型）、force に
-        // 関わらず抑止する。Command も force=true の同期経路（streaming 初回バッチ等）でクエリが
-        // 上書きされ得る。判定は OmnibarMode 側の単一定義へ寄せる（#676）。
+        // During filter / command / search mode (Omnibar #644 / #42 / #649) the COMBOBOX holds the
+        // check-term input. Writing the current path would overwrite the check term (the same
+        // type as #531), so it is suppressed regardless of force. Command also can have its query
+        // overwritten through a force=true sync route (the first streaming batch and the like).
+        // The judgment is moved to the single definition on the OmnibarMode side (#676).
         if !state.ui.ui_components.omnibar_mode.allows_path_refresh() {
             return;
         }
 
-        // パンくずのセグメント列と COMBOBOX の文字は同じ 1 か所で決める（#2415）。別々に
-        // 組むと Shell の場所で COMBOBOX だけが表示名になり、見えているパンくずは解析名の
-        // まま食い違った。タグ名（#1318）・Shell の表示名・既知フォルダー名（#2429。タブ名と
-        // 同じ表で、I/O しない）の載せ直しもこの中。
+        // The breadcrumb's segment sequence and the COMBOBOX text are decided in the same single
+        // place (#2415). When they were built separately, only the COMBOBOX became the display
+        // name at a Shell location, and the visible breadcrumb stayed as the parsing name, which
+        // disagreed. Re-applying the tag name (#1318), the Shell display name and the known folder
+        // name (#2429. The same table as the tab name, and no I/O) is also done in here.
         let shell_fs = &state.services.shell_fs;
         let crate::presentation::breadcrumb::AddressBarView {
             segments,
@@ -344,8 +368,8 @@ impl StatusUiController {
             |parsing_name| shell_fs.get_display_name(std::path::Path::new(parsing_name)),
             crate::infrastructure::known_folder_names::localized_name,
         );
-        // パンくずは入力を持たないため、編集中フォーカスによるスキップ（下の force 判定）の
-        // 対象外で、常に現在パスへ追従させる（#676）。
+        // The breadcrumb has no input, so it is outside the skip caused by editing focus (the
+        // force judgment below) and always follows the current path (#676).
         if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
             bc.set_segments(segments);
         }
@@ -371,14 +395,15 @@ impl StatusUiController {
             let path = pane.get_current_path();
 
             ab.set_path(&display_name);
-            // 書いた文字と場所を対で控える（#2420）。表示名は from_string で戻らないため、
-            // 文字を変えない Enter はこの控えで場所へ戻す。
+            // Note the written text and the location as a pair (#2420). A display name does not
+            // turn back through from_string, so an Enter that does not change the text returns to
+            // the location by this note.
             let origin = (display_name.clone(), path.clone());
 
             // Synch drive bar
-            // canonical URL ではなくネイティブパス（C:\...）を渡す。
-            // select_drive_from_path は Path::components() の Prefix::Disk から
-            // ドライブを判定するため、file:///C:/ ではドライブを検出できない。
+            // Pass the native path (C:\...), not the canonical URL.
+            // select_drive_from_path determines the drive from the Prefix::Disk of
+            // Path::components(), so it cannot detect the drive from file:///C:/.
             if let Some(tb) = &state.ui.ui_components.toolbar
                 && let Some(db) = tb.get_drive_bar()
             {
@@ -388,10 +413,11 @@ impl StatusUiController {
         }
     }
 
-    /// ドライブバー（コンボ）の項目を現在の `list_drives()` で作り直し、現在パスのドライブを
-    /// 選択し直す。`build_tree_roots` と同様にドライブバーも起動時静的投入のため、デバイス
-    /// ホットプラグ（#661）で `WM_DEVICECHANGE` を受けたときにここで再構築する。項目差し替え
-    /// 後の選択は `select_drive_from_path` に委ねる（`refresh_address_drive_bar` と同じ経路）。
+    /// Rebuilds the items of the drive bar (combo) from the current `list_drives()` and selects the
+    /// current path's drive again. Like `build_tree_roots`, the drive bar is also populated
+    /// statically at startup, so it is rebuilt here when `WM_DEVICECHANGE` is received on a device
+    /// hot-plug (#661). The selection after the items are replaced is left to
+    /// `select_drive_from_path` (the same route as `refresh_address_drive_bar`).
     pub fn refresh_drive_bar_items(state: &mut WindowState) {
         let Ok(drives) = state.services.file_system.list_drives() else {
             return;
@@ -408,11 +434,12 @@ impl StatusUiController {
             for d in &drives {
                 db.add_drive(d);
             }
-            // 現在パスのドライブを選択し直す。
+            // Select the current path's drive again.
             db.select_drive_from_path(&path);
-            // 現在パスがディスク配下でない（ホーム/セクション/クラウド等）場合や、選択中だった
-            // ドライブが取り外された場合、CB_RESETCONTENT で外れた選択が空表示のまま残る。
-            // 既定として C:（無ければ先頭）へ戻す（#661）。
+            // When the current path is not under a disk (home / section / cloud, etc.), or when
+            // the drive that was selected has been removed, the selection dropped by
+            // CB_RESETCONTENT remains as an empty display. As the default, return to C: (or the
+            // first if there is none) (#661).
             if db.get_selected_drive().is_none() {
                 db.select_drive_from_path("C:\\");
                 if db.get_selected_drive().is_none() && !drives.is_empty() {
@@ -423,33 +450,37 @@ impl StatusUiController {
     }
 
     pub fn update_status_bar(state: &mut WindowState) {
-        // ディスク空き容量の問い合わせはここでだけ起こす（#680）。選択が動くたびではなく、
-        // ナビゲーション・ファイル操作完了などこの経路を通る節目に限る。問い合わせ自体は
-        // 背景スレッドで走り（#1192）、`update_status_info` はその時点の値を読むだけ。
+        // The disk free space query is started only here (#680). Not every time the selection
+        // moves, but limited to the junctures that go through this route, such as navigation and
+        // completion of file operations. The query itself runs on a background thread (#1192), and
+        // `update_status_info` merely reads the value at that moment.
         StatusUiController::refresh_disk_space(state);
 
-        // Part 0: 件数 / 選択 / ディスク空き容量（または処理中）。
+        // Part 0: item count / selection / disk free space (or processing).
         StatusUiController::update_status_info(state);
 
-        // Part 1: クラウドサービス接続アイコン（オーナードロー）
+        // Part 1: cloud service connection icons (owner-draw)
         if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
             icons.update_state(&state.services);
         }
 
-        // コマンドバーのボタン可否（#677）。ナビゲーション・ファイル操作の完了など、
-        // 状態が動いた後の再描画点は事実上ここへ集まっているため、可否もここで追随させる。
-        // 選択の変化とツリーへのフォーカス移動だけはこの経路を通らないので、リストから
-        // `ILVN_COMMAND_TARGET_CHANGED`、ツリーから `ILVN_GOT_FOCUS` を受けた側でも
-        // `update_command_states` を直接呼ぶ。
+        // Whether the command bar's buttons are enabled (#677). The redraw points after the state
+        // has moved, such as completion of navigation and file operations, effectively converge
+        // here, so the enabled state also follows here. Only a change of selection and a focus
+        // move to the tree do not go through this route, so the side that receives
+        // `ILVN_COMMAND_TARGET_CHANGED` from the list and `ILVN_GOT_FOCUS` from the tree also calls
+        // `update_command_states` directly.
         StatusUiController::update_command_states(state);
     }
 
-    /// アクティブペインの現在パスのディスク空き容量を**背景スレッドで**取り直す（#680 / #1192）。
-    /// ローカルドライブ配下でなければ表示ごと捨てる（UNC/クラウド/疑似 FS では容量を出さない）。
+    /// Re-acquires the disk free space of the active pane's current path **on a background
+    /// thread** (#680 / #1192). If it is not under a local drive, the display is discarded along
+    /// with it (no capacity is shown for UNC / cloud / pseudo file systems).
     ///
-    /// **UI スレッドはここで一切待たない。** `GetDiskFreeSpaceExW` はコールドなマップネット
-    /// ワークドライブで実測 5.8 秒かかり、同期で呼ぶとその間アプリが固まる（#1192）。結果は
-    /// [`AppMessage::DiskSpaceProbed`] として戻り、[`Self::handle_disk_space_probed`] が表示へ載せる。
+    /// **The UI thread never waits here.** `GetDiskFreeSpaceExW` took 5.8 seconds as measured on
+    /// a cold mapped network drive, and calling it synchronously freezes the app for that time
+    /// (#1192). The result comes back as [`AppMessage::DiskSpaceProbed`], and
+    /// [`Self::handle_disk_space_probed`] puts it on the display.
     fn refresh_disk_space(state: &mut WindowState) {
         let query = StatusUiController::disk_query_path(state);
         let hwnd_raw = state.ui.main_window.map(|h| h.0 as isize).unwrap_or(0);
@@ -457,7 +488,8 @@ impl StatusUiController {
             let path = ticket.query().to_path_buf();
             let notify_path = path.clone();
             spawn_disk_free_total(path, move |value| {
-                // 先に印を下ろす。UI が結果を受けて次の問い合わせを起こせるようにしてから通知する。
+                // Lower the mark first. Notify only after making it possible for the UI, having
+                // received the result, to start the next query.
                 drop(ticket);
                 if hwnd_raw != 0 {
                     post_app_message(
@@ -472,8 +504,9 @@ impl StatusUiController {
         });
     }
 
-    /// アクティブペインの現在パスに対するディスク容量の問い合わせ先（#1192）。
-    /// 結果を採用してよいかの照合にも使うため、取得と照合で同じ 1 か所から引く。
+    /// The target of the disk capacity query for the active pane's current path (#1192).
+    /// It is also used to check whether a result may be adopted, so the fetch and the check draw
+    /// from the same single place.
     fn disk_query_path(state: &WindowState) -> Option<std::path::PathBuf> {
         state
             .ui
@@ -483,13 +516,15 @@ impl StatusUiController {
             .and_then(|pane| local_disk_query_path(pane.get_current_path()))
     }
 
-    /// 背景問い合わせ（#1192）の結果を受け取る。
+    /// Receives the result of the background query (#1192).
     ///
-    /// **ここから [`Self::refresh_disk_space`] を呼んではならない。** 呼ぶと新しい問い合わせが
-    /// 起きて再びここへ戻り、問い合わせが止まらなくなる。表示の更新は Part 0 の再合成だけで足りる。
+    /// **[`Self::refresh_disk_space`] must not be called from here.** Calling it would start a new
+    /// query that comes back here again, and the queries would never stop. Re-composing Part 0 is
+    /// enough to update the display.
     ///
-    /// インクリメンタルサーチ中に届いても描き直してよい。Part 0 は検索中なら検索表示を合成する
-    /// ので（[`Self::status_part0_text`]、#2315）、入力中のクエリ表示は消えない。
+    /// It may redraw even if it arrives during an incremental search. During a search, Part 0
+    /// composes the search display ([`Self::status_part0_text`], #2315), so the display of the
+    /// query being typed does not vanish.
     pub fn handle_disk_space_probed(
         state: &mut WindowState,
         query: std::path::PathBuf,
@@ -501,23 +536,29 @@ impl StatusUiController {
         }
     }
 
-    /// ステータスバー Part 0（件数 / 選択 / ディスク空き容量）だけを更新する（#680）。
+    /// Updates only status bar Part 0 (item count / selection / disk free space) (#680).
     ///
-    /// **項目総数に依存しない処理だけで構成すること。** この関数は選択変更
-    /// （`ILVN_COMMAND_TARGET_CHANGED`）から呼ばれ、その通知は矢印キー移動のような
-    /// フォーカス移動ごとにも同期送信される。10 万件フォルダーで一覧を全走査したり
-    /// `FileItem` を複製したりすると、キー操作のたびに固まる。したがって:
-    /// - 件数は `..` の有無を先頭 1 件だけ見て総数から引く（O(1)）。
-    /// - 選択集計はビュー側の [`selection_summary`] に委ね、複製せず選択件数ぶんだけ走る。
-    /// - ディスク容量は問い合わせず、[`Self::refresh_disk_space`] が更新した値を読むだけ。
+    /// **Build it only from processing that does not depend on the total number of items.** This
+    /// function is called from a selection change (`ILVN_COMMAND_TARGET_CHANGED`), and that
+    /// notification is sent synchronously on every focus move such as an arrow-key move. Scanning
+    /// the whole list or cloning `FileItem`s in a 100,000-item folder would freeze on every key
+    /// operation. Therefore:
+    /// - The item count looks only at the first item for the presence of `..` and subtracts it
+    ///   from the total (O(1)).
+    /// - The selection aggregation is left to the view side's [`selection_summary`], which runs
+    ///   only over the number of selected items without cloning.
+    /// - The disk capacity is not queried; it merely reads the value that
+    ///   [`Self::refresh_disk_space`] updated.
     ///
-    /// クラウドアイコン（Part 1）の更新も認証状態の問い合わせ（I/O を伴い得る）を含むため
-    /// ここには置かず、フル更新 [`Self::update_status_bar`] 側に残す。
+    /// The update of the cloud icons (Part 1) also includes a query of the authentication state
+    /// (which may involve I/O), so it is not placed here and stays on the side of the full update
+    /// [`Self::update_status_bar`].
     ///
-    /// インクリメンタルサーチ中は検索表示を、二段ストロークの 2 打目待ち（#1351）はその表示を、
-    /// 処理中（バックグラウンドジョブ）は処理件数を、
-    /// 件数より優先して出す（[`Self::status_part0_text`]）。**Part 0 を書くのはここだけ**
-    /// （#2315）——サーチ側も直接は書かず、ここを呼ぶ。
+    /// The search display during an incremental search, the display of waiting for the second
+    /// stroke of a two-stroke sequence (#1351), and the processing count during processing (a
+    /// background job) are shown in preference to the item count
+    /// ([`Self::status_part0_text`]). **Only this function writes Part 0** (#2315) — the search
+    /// side does not write it directly either, and calls this.
     ///
     /// [`selection_summary`]: crate::presentation::components::specs::ItemListViewOperation::selection_summary
     pub fn update_status_info(state: &WindowState) {
@@ -531,15 +572,18 @@ impl StatusUiController {
         }
     }
 
-    /// Part 0 に出す文字列を**現在のロケールで**組み立てる（#680 / #1667）。表示先が無ければ
-    /// 何も書かないが、組み立て自体はここで完結する——書き込みと合成を分けてあるので、
-    /// 実 Win32 のステータスバーを持てないテストからも合成の経路を通せる。
+    /// Builds the string to show in Part 0 **in the current locale** (#680 / #1667). If there is no
+    /// display destination nothing is written, but the building itself is completed here — the
+    /// write and the composition are separated, so even a test that cannot hold a real Win32
+    /// status bar can go through the composition route.
     ///
-    /// 戻り値の `None` は「出す対象が無い」（アクティブペインが取れない）ことだけを意味する。
+    /// A `None` return means only "there is nothing to show" (the active pane cannot be obtained).
     ///
-    /// **書き込み先の有無で合成を飛ばさない。** 飛ばすとテストからは常に素通りになり、合成を
-    /// 呼んでいるかどうかを外から確かめられなくなる（#1667 の門番が効かなくなる）。実行時に
-    /// ステータスバーが無いのはその生成に失敗したときだけで、合成の走査量は選択件数ぶん。
+    /// **Do not skip the composition depending on whether there is a write destination.** If it
+    /// were skipped, tests would always pass straight through, and it could no longer be verified
+    /// from outside whether the composition is called (the gatekeeper of #1667 would stop
+    /// working). At run time the status bar is absent only when its creation failed, and the
+    /// composition's scan volume is the number of selected items.
     fn status_part0_text(state: &WindowState) -> Option<String> {
         let pane = state
             .ui
@@ -547,17 +591,21 @@ impl StatusUiController {
             .panes
             .get(state.ui.pane_manager.active_pane_index())?;
 
-        // インクリメンタルサーチ中は検索表示が最優先（#2315）。Part 0 は選択変更通知・非同期の
-        // 完了・言語変更など打鍵と無関係な経路からも書き直されるので、検索中かどうかは書き手
-        // ごとに遠慮させず、ここで一度だけ見る。打鍵中の利用者が見たいのはクエリで、処理件数は
-        // 検索の終了（最後の検索操作からリセットタイマーの 3 秒）で戻る。
+        // During an incremental search the search display has top priority (#2315). Part 0 is also
+        // rewritten from routes unrelated to keystrokes, such as selection change notifications,
+        // asynchronous completions and language changes, so whether a search is in progress is
+        // not left to each writer to hold back; it is checked just once, here. What a user who is
+        // typing wants to see is the query, and the processing count returns when the search ends
+        // (3 seconds of the reset timer after the last search operation).
         if state.ui.search_state.is_searching {
             return Some(super::SearchController::search_status_text(state));
         }
 
-        // 二段ストロークの 2 打目待ち（#1351）。タイムアウトを持たないので、待っていることは
-        // ここで見せ続ける。検索とは同時に成り立たない（検索中の英字は照合語へ入り、非英字は
-        // 検索を終えてからプレフィックスとして受ける）ので、上の分岐との順は結果に影響しない。
+        // Waiting for the second stroke of a two-stroke sequence (#1351). It has no timeout, so the
+        // fact that it is waiting keeps being shown here. It cannot hold at the same time as a
+        // search (letters during a search go into the check term, and non-letters are received as
+        // a prefix after the search ends), so the order with the branch above does not affect the
+        // result.
         if let Some(pending) = state.ui.pending_prefix.get() {
             return Some(crate::fl!(
                 "status-key-prefix-pending",
@@ -574,7 +622,8 @@ impl StatusUiController {
                 count = state.ui.processing_tasks_count
             ));
         }
-        // 自動更新の一時停止（#1375）はウィンドウ全体の状態なので、ペインやタブに依らず出す。
+        // The pause of auto-update (#1375) is the state of the whole window, so it is shown
+        // regardless of pane or tab.
         let auto_update_paused = state.ui.watch.is_paused();
 
         let mut visible = 0usize;
@@ -582,26 +631,31 @@ impl StatusUiController {
         let mut total = 0usize;
         let mut sel = SelectionSummary::default();
         if let Some(lv) = &pane.active_tab().list_view {
-            // 単一ソース化 (#625): 件数はモデルから引く（`..` を除く）。`..` があれば必ず先頭
-            // なので、総数から先頭分だけ差し引けば全走査は要らない（O(1)）。
+            // Single-sourced (#625): the item count is drawn from the model (excluding `..`). If
+            // `..` exists it is always first, so subtracting just the first from the total makes a
+            // full scan unnecessary (O(1)).
             let n = lv.get_item_count().max(0) as usize;
             let has_parent = lv
                 .item_at(0)
                 .map(|it| it.file_type == FileType::ParentDir)
                 .unwrap_or(false);
             visible = n.saturating_sub(has_parent as usize);
-            // 即時フィルター有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
+            // When the instant filter is active, "N / M items" is shown (#642). N = visible, M =
+            // all items (excluding `..`).
             filtered = lv.filter_active();
             total = lv.total_item_count();
             sel = lv.selection_summary();
         }
 
         let folder_size = folder_size_segment(state);
-        // 保持フィルター（#1347）はタブ単位。アクティブタブが保持していれば件数の直後に出す。
-        // 「操作にも適用」（#2229）は**実際に操作へ渡るマスクがあるか**で出す——設定値だけで
-        // 判定すると、`content:` だけのように条件が残らない保持語（`held_scope_mask` が `None`
-        // へ落とす）でも印が出て、マスク無しで動く操作の範囲を誤認させる。判定は転送・フォルダー
-        // サイズと同じ `held_scope_mask` を共有する。保持中のときだけ読む（設定の load を払う）。
+        // The held filter (#1347) is per tab. If the active tab holds one, it is shown right after
+        // the item count. "(applies to operations)" (#2229) is shown according to **whether there
+        // is a mask that actually reaches the operation** — judging by the setting value alone
+        // would show the mark even for a held term whose condition does not remain, such as only
+        // `content:` (which `held_scope_mask` drops to `None`), and make the scope of an
+        // operation that runs without a mask be misunderstood. The judgment shares the same
+        // `held_scope_mask` as transfer and folder size. It is read only while a filter is held
+        // (paying for the settings load).
         let held = OmnibarController::active_held_filter(state)
             .map(|query| (query, OmnibarController::held_scope_mask(state).is_some()));
 
@@ -623,7 +677,7 @@ impl StatusUiController {
         Some(compose_status_text(&segments))
     }
 
-    /// アクティブペインの状態からコマンドバーのボタン可否を更新する（#677）。
+    /// Updates whether the command bar's buttons are enabled from the active pane's state (#677).
     pub fn update_command_states(state: &mut WindowState) {
         let context = StatusUiController::command_context(state);
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
@@ -631,18 +685,20 @@ impl StatusUiController {
         }
     }
 
-    /// コマンドの実行可否の判定材料を集める。
+    /// Collects the material for judging whether commands can be executed.
     ///
-    /// 「操作対象があるか」は `FileOperationController::get_selected_items` と**同じ規則**で数える。
-    /// あれはフォーカスがツリーにあるときツリーのノードを対象にするので、ここでリストだけを
-    /// 見るとボタンが「押せないのにメニューからは実行できる」状態になる。パスや名前は要らない
-    /// ため、有無の判定だけで済ませる。`..` にフォーカスがあるときだけは意図的にずらす
-    /// （真のまま。理由は [`CommandContext`] のドキュメント、#1274）。
+    /// "Whether there is an operation target" is counted by the **same rule** as
+    /// `FileOperationController::get_selected_items`. That one targets the tree's nodes when focus
+    /// is on the tree, so looking only at the list here would leave the buttons in a state where
+    /// "they cannot be pressed, yet it can be executed from the menu". The path and name are not
+    /// needed, so only the presence is judged. Only when focus is on `..` is it deliberately
+    /// shifted (it stays true; for the reason see the documentation of [`CommandContext`], #1274).
     ///
-    /// トグル項目の現在状態（#1266）は**埋めない**（`false` のまま）。この関数は選択行が動く
-    /// たびに呼ばれる（`update_command_states`）ので、config 読み取りを伴う解決をここへ入れる
-    /// と矢印キー 1 打ごとに UI スレッドでファイル I/O が走る。チェック表示が要るメニューは
-    /// [`menu_command_context`](Self::menu_command_context) を使う。
+    /// The current state of the toggle items (#1266) is **not filled in** (it stays `false`). This
+    /// function is called every time the selected row moves (`update_command_states`), so putting
+    /// a resolution that involves reading the config here would run file I/O on the UI thread at
+    /// every arrow-key stroke. A menu that needs check marks uses
+    /// [`menu_command_context`](Self::menu_command_context).
     pub(crate) fn command_context(state: &WindowState) -> CommandContext {
         let Some(pane) = state
             .ui
@@ -658,7 +714,8 @@ impl StatusUiController {
             FocusedPane::TreeView => {
                 TreeController::get_tree_selected_path_with_name(state).is_some()
             }
-            // チェック集合が空ならフォーカス行が対象になる（`Pane::get_selected_items`）。
+            // If the check set is empty, the focused row is the target
+            // (`Pane::get_selected_items`).
             FocusedPane::ListView => list_view
                 .is_some_and(|lv| lv.has_any_checked() || lv.get_focused_item_index().is_some()),
         };
@@ -667,73 +724,91 @@ impl StatusUiController {
         CommandContext {
             has_target,
             has_items: list_view.is_some_and(|lv| lv.get_item_count() > 0),
-            // 一覧の選択でしか意味を持たないコマンド（#1412）の材料。
+            // The material for commands that only make sense with a list selection (#1412).
             list_focused: state.ui.layout_state.last_focused_pane == FocusedPane::ListView,
-            // 宛先が 1 つに定まるときだけ意味を持つコマンド（選択フォルダーへ貼り付け, #1501）
-            // の材料。フォーカスの所在は見ない（`list_focused` と併せて判定するのは述語の側）。
+            // The material for commands that only make sense when the destination is fixed to
+            // one (paste into the selected folder, #1501). The location of focus is not looked at
+            // (it is the predicate side that judges it together with `list_focused`).
             single_folder_target: pane.single_selected_folder().is_some(),
-            // 新規フォルダーはアクティブペインのカレントへ作るため、その FS の書き込み可否で決まる
-            // （アーカイブ等の読み取り専用 FS では作れない）。
+            // A new folder is created in the active pane's current location, so it is decided by
+            // whether that FS is writable (it cannot be created in a read-only FS such as an
+            // archive).
             writable,
-            // 対象そのものを書き換えるコマンド（削除 / 名前の変更 …）の可否（#1328）。対象の FS は
-            // **フォーカスがどちらにあるか**で決まるため、カレントと一致すると言い切れるときだけ
-            // `writable` を流す。
+            // Whether commands that rewrite the target itself (delete / rename …) are possible
+            // (#1328). The target's FS is decided by **which side has focus**, so `writable` is
+            // passed only when it can be said for certain that it matches the current location.
             //
-            // - コンテンツペイン: 対象は今表示している一覧の項目なので、その FS はカレントの FS。
-            // - ツリー: 対象はツリーのノードで、アクティブペインとは別の場所を指しうる（ローカルを
-            //   開いたままクラウドのノードを消す等）。ノードの FS は `Navigator::resolve_fs` でしか
-            //   引けず、`&mut` を要するうえアーカイブなら実体を開きにいく——ここは選択が動くたびに
-            //   通るホットパス（#1266）なので入れられない。真のまま通し、実際に書く FS での判定は
-            //   実行側の最後の砦（`FileOperationController::writable_or_warn`）に任せる。
+            // - Content pane: the target is an item of the list currently displayed, so its FS is
+            //   the current FS.
+            // - Tree: the target is a tree node, which can point to a different place from the
+            //   active pane (deleting a cloud node while a local folder stays open, and so on).
+            //   The node's FS can only be obtained through `Navigator::resolve_fs`, which needs
+            //   `&mut` and, for an archive, goes as far as opening the real entity — this is a
+            //   hot path that is passed through every time the selection moves (#1266), so it
+            //   cannot be put in. It is passed through as true, and the judgment with the FS that
+            //   is actually written is left to the execution side's last line of defense
+            //   (`FileOperationController::writable_or_warn`).
             target_writable: match state.ui.layout_state.last_focused_pane {
                 FocusedPane::ListView => writable,
                 FocusedPane::TreeView => true,
             },
-            // 横断集約一覧（#1644）と Shell 一覧（#2408）。項目の FS はカレント（読み取り専用の
-            // セクション疑似 FS／`ShellFileSystem`）ではないので、`target_writable` が偽でも
-            // 移動・削除できる。ツリーと同じ「一致が確定しないときは真のまま通す」扱いにする
-            // ための材料で、判定はパスの形だけを見る。述語は転送の出所解決と同じ 1 か所。
+            // Cross-FS aggregated listings (#1644) and Shell lists (#2408). The items' FS is not
+            // the current one (the read-only section pseudo file system / `ShellFileSystem`), so
+            // they can be moved and deleted even if `target_writable` is false. This is the
+            // material for handling it like the tree, "when a match is not settled, pass through as
+            // true", and the judgment looks only at the form of the path. The predicate is the same
+            // single place as the transfer's source resolution.
             rows_resolve_own_fs: FileOperationController::rows_resolve_own_fs(
                 pane.get_current_path(),
             ),
-            // そのうち Shell 一覧だけ（#2414）。改名・引き上げを開く材料。述語は実行側の分岐と同じ。
+            // Of those, only the Shell list (#2414). The material for opening rename and lift. The
+            // predicate is the same as the execution side's branch.
             shell_listing: FileOperationController::is_shell_listing(pane.get_current_path()),
-            // 同期フォルダーのルート（#2449）。門番と同じ述語を呼び、規則を 2 か所に持たない。
-            // 構造とパスの形だけを見るので FS は引かない（ホットパス, #1266）。
+            // The root of a synced folder (#2449). It calls the same predicate as the gatekeeper,
+            // so the rule is not held in two places. It looks only at the structure and the form
+            // of the path, so it does not look up the FS (hot path, #1266).
             synced_root_target: FileOperationController::synced_root_selection(state),
-            // ツリーの改名できない疑似ノード（#2461）。改名の合流点の拒否と同じ述語を呼ぶ。
-            // 構造とパスの形だけを見るので FS は引かない（ホットパス, #1266）。
+            // A pseudo node of the tree that cannot be renamed (#2461). It calls the same
+            // predicate as the rejection at rename's merge point. It looks only at the structure
+            // and the form of the path, so it does not look up the FS (hot path, #1266).
             unrenamable_tree_target: FileOperationController::unrenamable_tree_selection(state),
             has_parent: pane.get_current_path().parent().is_some(),
-            // 貼り付け（#873）の可否。クリップボードを開かない軽量な形式問い合わせなので、
-            // メニューを開くたび・`WM_CLIPBOARDUPDATE` のたびに取り直してよい。
+            // Whether pasting (#873) is possible. It is a lightweight format query that does not
+            // open the clipboard, so it may be re-fetched every time the menu is opened and on
+            // every `WM_CLIPBOARDUPDATE`.
             clipboard_has_files: crate::presentation::itemviews::clipboard::clipboard_has_files(),
-            // スマートペースト（#1367）の材料。同じく開かない形式問い合わせ。
+            // The material for smart paste (#1367). Likewise a format query that does not open.
             clipboard_has_content:
                 crate::presentation::itemviews::clipboard::clipboard_has_pastable_content(),
-            // クリップボード履歴（#1433）に 1 世代以上ある。
+            // The clipboard history (#1433) has one or more generations.
             clipboard_history_nonempty: !state.ui.clipboard.history().is_empty(),
-            // 実体を持たない合成ビュー（検索 #482 / タグ集約 #1318）は宛先を持たない。検索は
-            // 書き込み可否が base FS 由来で `writable == true` になるため、これが無いと
-            // 素通しする。`handle_clipboard_paste` の拒否条件と同じ述語を見る。
+            // A synthetic view that has no real entity (search #482 / tag aggregation #1318) has no
+            // destination. For search, whether writing is possible comes from the base FS and
+            // `writable == true`, so without this it would pass straight through. It looks at the
+            // same predicate as the rejection condition of `handle_clipboard_paste`.
             has_real_dest: !pane.get_current_path().is_synthetic_view(),
-            // 復元・全復元（#1326）はごみ箱を開いているときだけ意味を持つ。パスの形だけを
-            // 見る判定なので、選択が動くたびに通るここへ入れても FS には触らない。
+            // Restore / restore all (#1326) only make sense while the Recycle Bin is open. It is a
+            // judgment that looks only at the form of the path, so putting it here, which is
+            // passed through every time the selection moves, does not touch the FS.
             in_recycle_bin: pane.get_current_path().is_recycle_bin(),
-            // 検索結果からの複製（#2261）。ごみ箱を基点にした検索は除く——複製先が導けず
-            // （`search_hit_parent` が `None`）、有効にしても実行側のトースト止まりになる。
-            // 判定はパスの形だけを見る（`VirtualPath::Search` / `is_recycle_bin`）ので、
-            // 選択が動くたびに通るここへ入れても FS には触らない。
+            // Duplicating from search results (#2261). A search based on the Recycle Bin is
+            // excluded — the duplicate destination cannot be derived (`search_hit_parent` is
+            // `None`), and even if enabled it would end at a toast on the execution side. The
+            // judgment looks only at the form of the path (`VirtualPath::Search` /
+            // `is_recycle_bin`), so putting it here, which is passed through every time the
+            // selection moves, does not touch the FS.
             in_search_view: matches!(pane.get_current_path(), VirtualPath::Search { .. })
                 && !pane.get_current_path().is_recycle_bin(),
-            // ショートカット作成（#882）の生成先になれるのはローカルの実体フォルダーだけ。
-            // 判定は実行時・コンテキストメニューと同じ 1 か所（`local_physical_dest_ok`）へ委ねる。
+            // Only a local real folder can be the destination for shortcut creation (#882). The
+            // judgment is delegated to the same single place as at execution time and in the
+            // context menu (`local_physical_dest_ok`).
             local_dest: FileOperationController::local_physical_dest_ok(
                 state,
                 state.ui.pane_manager.active_pane_index(),
             ),
-            // ドライブの安全な取り外し（#1495）。ローカルの物理パスのドライブ文字が、背景で
-            // 取り外し可能と判定済みか。判定の I/O はここでは走らず、キャッシュを読むだけ。
+            // Safely removing a drive (#1495). Whether the drive letter of a local physical path
+            // has already been judged removable in the background. The judgment's I/O does not run
+            // here; it only reads the cache.
             drive_ejectable: match pane.get_current_path() {
                 VirtualPath::Physical(p) => {
                     crate::application::removable_drives::drive_letter_of_path(p)
@@ -741,8 +816,9 @@ impl StatusUiController {
                 }
                 _ => false,
             },
-            // マウント解除（#1414）。カレントのドライブ文字が `subst` で張られたものか。
-            // `QueryDosDeviceW` は I/O をしない（カーネルの名前空間を引くだけ）ので UI スレッドで払える。
+            // Unmounting (#1414). Whether the current drive letter was set up by `subst`.
+            // `QueryDosDeviceW` does no I/O (it only looks up the kernel's namespace), so it can be
+            // paid for on the UI thread.
             drive_is_subst: match pane.get_current_path() {
                 VirtualPath::Physical(p) => {
                     crate::application::removable_drives::drive_letter_of_path(p).is_some_and(|c| {
@@ -751,8 +827,10 @@ impl StatusUiController {
                 }
                 _ => false,
             },
-            // ネットワークドライブの切断（#1378）。カレントのドライブ文字が接続中、または永続割り当ての
-            // 未接続か。`WNetGetConnectionW` は接続情報を引くだけ（実測は `network_drive::drive_connection` の doc）。
+            // Disconnecting a network drive (#1378). Whether the current drive letter is connected,
+            // or is a persistent assignment that is not connected. `WNetGetConnectionW` only looks
+            // up the connection information (for the measurement, see the doc of
+            // `network_drive::drive_connection`).
             drive_is_network: match pane.get_current_path() {
                 VirtualPath::Physical(p) => {
                     crate::application::removable_drives::drive_letter_of_path(p).is_some_and(|c| {
@@ -761,28 +839,33 @@ impl StatusUiController {
                 }
                 _ => false,
             },
-            // 履歴の戻る / 進む（#900）はタブごとの Navigator が持つ。ペインではなく
-            // アクティブタブを見る（タブを切り替えれば履歴も切り替わる）。
+            // The history's back / forward (#900) is held by each tab's Navigator. It looks at the
+            // active tab, not the pane (switching tabs also switches the history).
             can_go_back: pane.active_tab().navigator.can_go_back(),
             can_go_forward: pane.active_tab().navigator.can_go_forward(),
-            // ツリー表示中（#1468）。**トグルの現在状態だが、ここで埋める。** 他のトグルと
-            // 違って `enabled` の述語（`is_tree_visible`）としても使われており、既定の `false`
-            // を残すと `tree-reveal-current` / `tree-collapse-all` / `tree-collapse-others` が
-            // コマンドパレットの候補から丸ごと消える（パレットは `palette_candidates` で
-            // `(c.enabled)(ctx)` を見る）。**ツリーが行で埋まって余白メニューが開けないときは
-            // パレットが唯一の到達経路**なので、消えると届く道が 1 つも無くなる。
-            // ホットパスへ入れて安全なのは `LayoutState` の bool を 1 つ読むだけだからで、
-            // config も FS も触らない。
+            // The tree is shown (#1468). **It is the current state of a toggle, but it is filled in
+            // here.** Unlike the other toggles it is also used as an `enabled` predicate
+            // (`is_tree_visible`), and leaving the default `false` would make
+            // `tree-reveal-current` / `tree-collapse-all` / `tree-collapse-others` vanish
+            // entirely from the command palette's candidates (the palette looks at
+            // `(c.enabled)(ctx)` in `palette_candidates`). **When the tree is filled with rows and
+            // the margin menu cannot be opened, the palette is the only way to reach them**, so if
+            // they vanished there would be no way left to get there. It is safe to put on the hot
+            // path because it merely reads one bool of `LayoutState`, and it touches neither the
+            // config nor the FS.
             tree_visible: state.ui.layout_state.show_tree_view,
-            // ツリー選択のロック（#1898）。余白メニューのチェック表示を `command_context` から
-            // 引くのでここで埋める。bool を 1 つ読むだけで I/O は無い。
+            // The tree selection lock (#1898). The margin menu's check mark is drawn from
+            // `command_context`, so it is filled in here. It merely reads one bool, and there is no
+            // I/O.
             tree_locked: TreeController::is_locked(state),
-            // サイドペインが開いている（#2611）。`tree_visible` と同じく `enabled` の述語
-            // （`switch-side-pane-tab`）が見るので、ここで埋めないとパレットに一度も出ない。
+            // The side pane is open (#2611). Like `tree_visible`, the `enabled` predicate
+            // (`switch-side-pane-tab`) looks at it, so unless it is filled in here it never appears
+            // in the palette.
             side_pane_open: state.ui.layout_state.preview_visible,
-            // ここから下は純粋にチェック表示だけのトグル（#1266）。`enabled` の述語が見ないので
-            // 既定のまま残す（上のコメントの理由）。アイコンサイズ段（#883）とグループ表示の
-            // 基準（#880）も同じ扱い。
+            // From here down are toggles that are purely check marks (#1266). The `enabled`
+            // predicates do not look at them, so they are left at the default (the reason in the
+            // comment above). The icon size step (#883) and the group display criterion (#880) are
+            // treated the same.
             toolbar_visible: false,
             folder_bar_visible: false,
             status_bar_visible: false,
@@ -805,13 +888,14 @@ impl StatusUiController {
         }
     }
 
-    /// メニュー用の文脈。[`command_context`](Self::command_context) に、トグル項目の現在状態
-    /// （#1266）を足して返す。`WM_INITMENUPOPUP` から呼ぶ。
+    /// The context for menus. Returns [`command_context`](Self::command_context) with the current
+    /// state of the toggle items (#1266) added. Called from `WM_INITMENUPOPUP`.
     ///
-    /// 状態は**それぞれの持ち主から毎回引き直す**（ツリー / プレビューはウィンドウ、表示モードは
-    /// アクティブペインのビュー、隠しファイルはカレントフォルダーの解決値）。メニューを開くたびに
-    /// ここを通るので、ペイン / タブ / フォルダーを切り替えてもチェック表示が取り残されない。
-    /// 隠しファイルの解決は config 読み取りを伴うが、メニューを開く頻度なら払ってよい。
+    /// Each state is **re-drawn every time from its own owner** (tree / preview from the window,
+    /// the display mode from the active pane's view, hidden files from the current folder's
+    /// resolved value). It goes through here every time a menu is opened, so the check marks are
+    /// not left behind even when switching pane / tab / folder. The resolution of hidden files
+    /// involves reading the config, but at the frequency of opening a menu it is fine to pay for.
     pub(crate) fn menu_command_context(state: &WindowState) -> CommandContext {
         let list_view = state
             .ui
@@ -820,79 +904,90 @@ impl StatusUiController {
             .get(state.ui.pane_manager.active_pane_index())
             .and_then(|p| p.active_tab().list_view.as_ref());
         CommandContext {
-            // ツリー表示中は土台の `command_context` が既に埋めている（#1468）。ここで
-            // 書き直すと、有効条件として使われる値の出どころが 2 か所へ割れる。
-            // ツールバー / ステータスバー（#1505）。ツリーと同じウィンドウ全体の状態で、
-            // 読み取りに FS も config も触らない。
+            // While the tree is shown, the base `command_context` has already filled it in (#1468).
+            // Rewriting it here would split the origin of a value used as an enabling condition
+            // into two places.
+            // The toolbar / status bar (#1505). Like the tree, the state of the whole window, and
+            // reading it touches neither the FS nor the config.
             toolbar_visible: state.ui.layout_state.show_toolbar,
             folder_bar_visible: state.ui.layout_state.show_folder_bar,
             status_bar_visible: state.ui.layout_state.show_status_bar,
-            // 表示モードはアクティブペインのアクティブタブのビューが持つ（#535）。ビュー未初期化
-            // （タブ生成直後）は詳細扱い＝チェック無しにする。
+            // The display mode is held by the view of the active pane's active tab (#535). When the
+            // view is uninitialized (right after the tab is created), it is treated as details =
+            // no check mark.
             grid_view: list_view.and_then(|lv| lv.view_mode()) == Some(ViewMode::Grid),
-            // アイコンサイズ段（#883）もアクティブペインのビューが持つ。表示モードと独立に保持
-            // されるので、詳細表示中でも「次にグリッドにしたときのサイズ」にチェックが付く。
+            // The icon size step (#883) is also held by the active pane's view. It is held
+            // independently of the display mode, so even in details view the check mark goes on
+            // "the size for the next time it is switched to grid".
             icon_size: ViewSettingsController::current_icon_size(state),
-            // グループ表示の基準（#880）もアクティブペインのビューが持つ。config ではなくビューの
-            // 実状態から引く（切替直後にチェックが付かない、を防ぐ）。
+            // The group display criterion (#880) is also held by the active pane's view. It is
+            // drawn from the view's real state, not the config (to prevent the check mark from not
+            // appearing right after a switch).
             group_role: ViewSettingsController::current_group_role(state),
             sort: ViewSettingsController::current_sort(state),
-            // 隠しファイル表示はフォルダー単位（#835）。トグルの反転元と同じ読み取りを使う。
+            // Hidden-file display is per folder (#835). It uses the same read as the source of the
+            // toggle's inversion.
             show_hidden: ViewSettingsController::current_show_hidden(state),
-            // サブフォルダー平坦化（#1424）。アクティブペインの現在パスが flatten 検索かを
-            // パスの形だけで判定する（I/O なし）。
+            // Subfolder flattening (#1424). Whether the active pane's current path is a flatten
+            // search is judged by the form of the path alone (no I/O).
             flattened: state
                 .ui
                 .pane_manager
                 .panes
                 .get(state.ui.pane_manager.active_pane_index())
                 .is_some_and(|p| p.get_current_path().is_flattened_search()),
-            // サイドペインは一つの器を二つのコマンドが開閉する（#1507）。チェックは「開いていて、
-            // かつそのタブを映している」側だけに付ける。
+            // The side pane is a single container opened and closed by two commands (#1507). The
+            // check mark goes only on the side that "is open and is showing that tab".
             preview_visible: state.ui.layout_state.preview_visible
                 && state.ui.layout_state.side_pane_tab == SidePaneTab::Preview,
             info_pane_visible: state.ui.layout_state.preview_visible
                 && state.ui.layout_state.side_pane_tab == SidePaneTab::Details,
             preview_floating: state.ui.layout_state.preview_floating,
             preview_window_topmost: state.ui.layout_state.preview_window_topmost,
-            // 自動更新の一時停止（#1375）。ウィンドウ全体の状態で、読み取りに FS も config も
-            // 触らない（ホットパスの `command_context` へ入れても安全ではあるが、他のトグルと
-            // 同じくメニューを開くときだけ埋める）。
+            // The pause of auto-update (#1375). The state of the whole window, and reading it
+            // touches neither the FS nor the config (it would be safe to put it in the hot-path
+            // `command_context`, but like the other toggles it is filled in only when the menu is
+            // opened).
             auto_update_paused: state.ui.watch.is_paused(),
-            // 継続的パス同期（#1432）。ウィンドウ全体の状態で、読み取りに FS も config も触らない。
+            // Continuous path sync (#1432). The state of the whole window, and reading it touches
+            // neither the FS nor the config.
             nav_sync_on: state.ui.nav_sync.is_some(),
-            // 常時非表示パターンの一時解除（#1457）。自動更新の一時停止と同じくウィンドウ全体の
-            // 状態で、読み取りに FS も config も触らない。
+            // Temporary suspension of the always-hidden patterns (#1457). Like the pause of
+            // auto-update, the state of the whole window, and reading it touches neither the FS
+            // nor the config.
             global_hide_suspended: state.ui.global_hide.is_suspended(),
-            // 即時フィルターの保持（#1347）。アクティブタブが持つ照合語の有無だけを見るので、
-            // config も FS も触らない。
+            // Holding the instant filter (#1347). It looks only at whether the active tab has a
+            // check term, so it touches neither the config nor the FS.
             filter_held: OmnibarController::active_held_filter(state).is_some(),
-            // 保持フィルターを操作にも適用する設定（#2229）。config から読む
-            // （隠しファイル表示と同じく、メニューを開く頻度なら読み取りコストを払ってよい）。
+            // The setting that also applies the held filter to operations (#2229). Read from the
+            // config (like hidden-file display, at the frequency of opening a menu it is fine to
+            // pay the read cost).
             held_filter_scoped: state
                 .services
                 .config_repository
                 .as_ref()
                 .is_some_and(|repo| repo.load().held_filter_scopes_operations()),
-            // ペイン分割（#1496）。ツリー / ツールバーと同じウィンドウ全体の状態で、実体
-            // （`PaneManager::panes` の枚数）から引く。`LayoutState` には持たせていないので、
-            // 保存値ではなく今のペインそのものを数える。
+            // Pane split (#1496). Like the tree / toolbar, the state of the whole window, drawn
+            // from the real entity (the number of `PaneManager::panes`). It is not held in
+            // `LayoutState`, so the panes that exist right now are counted, not a saved value.
             dual_pane: state.ui.pane_manager.panes.len() >= 2,
             ..Self::command_context(state)
         }
     }
 
-    /// コマンドバーの「…」オーバーフローメニューを `(x, y)`（画面座標）へ出す（#677）。
+    /// Shows the command bar's "…" overflow menu at `(x, y)` (screen coordinates) (#677).
     ///
-    /// 選ばれた項目は `WM_COMMAND` としてメインウィンドウへ送り、メニューバーやコマンド
-    /// パレットと同じディスパッチへ合流させる（`TPM_RETURNCMD` は自動送出しないため）。
+    /// The chosen item is sent to the main window as `WM_COMMAND` and merged into the same
+    /// dispatch as the menu bar and the command palette (because `TPM_RETURNCMD` does not send
+    /// automatically).
     ///
-    /// `WindowState` を引数に取らないのは、ポップアップのモーダルループを跨いで排他参照を
-    /// 生かせないため（#1725）。借用の区間割りは [`popup_host::with_state`] が持つ。
+    /// It does not take `WindowState` as an argument because an exclusive reference cannot be kept
+    /// alive across the popup's modal loop (#1725). The division of the borrow into sections is
+    /// held by [`popup_host::with_state`].
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn show_command_overflow(window: HWND, x: i32, y: i32) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::toolbar::commands;
@@ -902,10 +997,12 @@ impl StatusUiController {
                 window,
                 |state| {
                     let items = state.ui.ui_components.toolbar.as_ref()?.overflow_items();
-                    // ユーザー定義コマンド（名指し帯、#2604）は**開いた時点の表で**エイリアスへ
-                    // 解決して持ち越す。メニューのモーダルループは別窓のメッセージも回すので、
-                    // 開いている間に別窓の設定変更が実効表を作り直すと、同じ slot が別の
-                    // エイリアスを指しうる（ジェスチャの `posted_form` と同じ理由、#1409）。
+                    // User-defined commands (the named band, #2604) are resolved to aliases **with
+                    // the table at the moment of opening** and carried over. The menu's modal loop
+                    // also pumps messages for other windows, so if a settings change in another
+                    // window rebuilds the effective table while it is open, the same slot could
+                    // point to a different alias (the same reason as the gesture's `posted_form`,
+                    // #1409).
                     let aliases: Vec<(usize, String)> = items
                         .iter()
                         .filter_map(|item| match *item {
@@ -972,9 +1069,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
 
-    /// ツリーに選択済みノードがあり、リスト側には操作対象が無い状態を作る。
-    /// リストは `create_test_state` の時点で未生成（`list_view` が `None`）なので、
-    /// `has_target` はフォーカスの所在だけで決まる。
+    /// Creates a state where the tree has a selected node and the list side has no operation
+    /// target. The list is not yet created at the time of `create_test_state` (`list_view` is
+    /// `None`), so `has_target` is decided by the location of focus alone.
     fn with_selected_tree_node(state: &mut WindowState) -> Arc<Mutex<Vec<CommandContext>>> {
         let tv = MockTreeView::new(vec![FileItem::new(
             "test".to_string(),
@@ -998,8 +1095,9 @@ mod tests {
         contexts
     }
 
-    /// サイドペインのチェックは「開いていて、そのタブを映している」側だけに付く（#1507）。
-    /// 閉じていれば両方外れ、詳細タブなら詳細だけ、プレビュータブならプレビューだけが付く。
+    /// The side pane's check mark goes only on the side that "is open and is showing that tab"
+    /// (#1507). If closed, both are off; on the Details tab only Details gets it; on the Preview
+    /// tab only Preview gets it.
     #[test]
     fn the_side_pane_check_follows_the_tab_it_shows() {
         let mut state = create_test_state();
@@ -1010,7 +1108,7 @@ mod tests {
 
         state.ui.layout_state.preview_visible = false;
         state.ui.layout_state.side_pane_tab = SidePaneTab::Details;
-        assert_eq!(ctx(&state), (false, false), "閉じていればどちらも外れる");
+        assert_eq!(ctx(&state), (false, false), "if closed, both are off");
 
         state.ui.layout_state.preview_visible = true;
         assert_eq!(ctx(&state), (false, true));
@@ -1019,17 +1117,19 @@ mod tests {
         assert_eq!(ctx(&state), (true, false));
     }
 
-    /// **チェック表示にしか使わない**トグル状態（#1266）を運ぶのはメニュー用の文脈だけで、
-    /// 選択のたびに走る `command_context` は埋めないこと。
+    /// Only the menu context carries the toggle states (#1266) that are **used only for check
+    /// marks**, and the `command_context` that runs on every selection does not fill them in.
     ///
-    /// 隠しファイルの解決は config 読み取りを伴うため、ホットパスへ混ざると矢印キー 1 打ごとに
-    /// UI スレッドでファイル I/O が走る。「メニューでは付く」ことと「ホットパスでは取らない」
-    /// ことは同時に固定しないと、どちらか一方だけの実装へ戻ってしまう。
+    /// The resolution of hidden files involves reading the config, so if it got mixed into the hot
+    /// path, file I/O would run on the UI thread at every arrow-key stroke. Unless "it is set in
+    /// the menu" and "it is not taken on the hot path" are pinned down at the same time, it would
+    /// revert to an implementation with only one of them.
     ///
-    /// **`tree_visible` は対象外**（#1468）。あれは `enabled` の述語としても使われるため、
-    /// ホットパス側でも埋める——固定していたせいでツリーのコマンドがコマンドパレットから
-    /// 消えていた。境界は「config / FS を読むか」であって「トグルかどうか」ではない。
-    /// ツリー側の固定は `command_context_reports_whether_the_tree_is_visible` が持つ。
+    /// **`tree_visible` is out of scope** (#1468). It is also used as an `enabled` predicate, so it
+    /// is filled in on the hot path side too — because it had been pinned down, the tree commands
+    /// had vanished from the command palette. The boundary is "does it read the config / FS", not
+    /// "is it a toggle". The pinning on the tree side is held by
+    /// `command_context_reports_whether_the_tree_is_visible`.
     #[test]
     fn only_the_menu_context_carries_check_only_toggle_states() {
         let mut state = create_test_state();
@@ -1038,26 +1138,26 @@ mod tests {
         let hot = StatusUiController::command_context(&state);
         assert!(
             !hot.preview_visible,
-            "選択のたびに走る文脈はチェック専用のトグル状態を埋めない"
+            "the context that runs on every selection does not fill in the check-only toggle states"
         );
 
         let menu = StatusUiController::menu_command_context(&state);
         assert!(
             menu.preview_visible,
-            "メニュー用の文脈は現在のトグル状態を運ぶ"
+            "the menu context carries the current toggle state"
         );
         assert_eq!(
             menu.has_parent, hot.has_parent,
-            "実行可否の判定材料は両者で同じ（menu 側は command_context を土台にする）"
+            "the material for judging executability is the same for both (the menu side is based on command_context)"
         );
     }
 
-    /// ツールバー / ステータスバーの表示状態がメニュー用の文脈へ載ること（#1505）。
+    /// The display state of the toolbar / status bar is carried into the menu context (#1505).
     ///
-    /// **両方の向きを見る。** 既定が ON なので「ON のときに true」だけを見ると、埋め忘れて
-    /// `true` を書き置いた実装が緑のまま通る（`view_toggles_check_only_their_own_state` は
-    /// 手で組んだ ctx を見るので、この配線は覆わない）。ホットパス側はどちらの向きでも
-    /// `false` のままであることも併せて固定する。
+    /// **Both directions are checked.** The default is ON, so checking only "true when ON" would
+    /// let an implementation that forgot to fill it in and left `true` written pass green
+    /// (`view_toggles_check_only_their_own_state` looks at a hand-built ctx, so it does not cover
+    /// this wiring). It also pins down that the hot path side stays `false` in either direction.
     #[test]
     fn the_menu_context_carries_the_bar_visibility_both_ways() {
         for on in [true, false] {
@@ -1068,28 +1168,33 @@ mod tests {
             let hot = StatusUiController::command_context(&state);
             assert!(
                 !hot.toolbar_visible && !hot.status_bar_visible,
-                "on={on}: 選択のたびに走る文脈はトグル状態を埋めない"
+                "on={on}: the context that runs on every selection does not fill in toggle states"
             );
 
             let menu = StatusUiController::menu_command_context(&state);
-            assert_eq!(menu.toolbar_visible, on, "on={on}: ツールバーの表示状態");
+            assert_eq!(
+                menu.toolbar_visible, on,
+                "on={on}: display state of the toolbar"
+            );
             assert_eq!(
                 menu.status_bar_visible, on,
-                "on={on}: ステータスバーの表示状態"
+                "on={on}: display state of the status bar"
             );
         }
     }
 
-    /// ツリー表示中が文脈へ載ること（#1468）。**ホットパスの `command_context` にも要る。**
+    /// Whether the tree is shown is carried into the context (#1468). **It is needed in the hot
+    /// path's `command_context` too.**
     ///
-    /// ここが決め打ちの `false` だと、`enabled: is_tree_visible` のコマンドが
-    /// コマンドパレットの候補から丸ごと消える——パレットは `command_context` を引き、
-    /// `palette_candidates` が `(c.enabled)(ctx)` で候補を絞るため。#1752 の
-    /// `tree-reveal-current` / `tree-collapse-all` は起票以来ずっと出ていなかった。
+    /// If this is a hard-coded `false`, the commands with `enabled: is_tree_visible` vanish
+    /// entirely from the command palette's candidates — because the palette draws on
+    /// `command_context`, and `palette_candidates` narrows the candidates with
+    /// `(c.enabled)(ctx)`. `tree-reveal-current` / `tree-collapse-all` of #1752 had never shown up
+    /// since they were filed.
     ///
-    /// トグルの現在状態をここで取らないのは config / FS の読み取りを避けるためだが
-    /// （`menu_command_context` の役割分担）、これは `LayoutState` の bool を 1 つ読むだけで、
-    /// かつ**チェック表示ではなく有効条件**として使われている。
+    /// The current state of a toggle is not taken here in order to avoid reading the config / FS
+    /// (the division of roles with `menu_command_context`), but this merely reads one bool of
+    /// `LayoutState`, and it is used as **an enabling condition, not a check mark**.
     #[test]
     fn command_context_reports_whether_the_tree_is_visible() {
         let mut state = create_test_state();
@@ -1097,28 +1202,30 @@ mod tests {
         state.ui.layout_state.show_tree_view = true;
         assert!(
             StatusUiController::command_context(&state).tree_visible,
-            "ツリー表示中なのに文脈が非表示と言っている"
+            "the context says the tree is hidden although it is shown"
         );
         assert!(
             StatusUiController::menu_command_context(&state).tree_visible,
-            "メニュー用の文脈も同じ（`command_context` を土台にする）"
+            "the menu context is the same (it is based on `command_context`)"
         );
 
         state.ui.layout_state.show_tree_view = false;
         assert!(
             !StatusUiController::command_context(&state).tree_visible,
-            "ツリー非表示なのに文脈が表示中と言っている"
+            "the context says the tree is shown although it is hidden"
         );
     }
 
-    /// ツリー表示中なら、ツリーのコマンドがコマンドパレットの候補に出ること（#1468）。
+    /// While the tree is shown, the tree commands appear among the command palette's candidates
+    /// (#1468).
     ///
-    /// これが利用者に見えていた症状そのもの——余白メニューは「ツリーが行で埋まると余白が
-    /// 無くなる」ため、パレットが唯一の到達経路になる場面がある（#1530 と同型の理由で
-    /// レジストリへ登録してある）。**登録しただけでは届かない**ことを見張る。
+    /// This is the very symptom users saw — the margin menu "runs out of margin when the tree is
+    /// filled with rows", so there are situations where the palette is the only way to reach them
+    /// (they are registered in the registry for the same type of reason as #1530). This watches
+    /// that **merely registering them does not make them reachable**.
     ///
-    /// 名前で 1 つずつ引かずレジストリを走査するのは、`enabled: is_tree_visible` を持つ
-    /// コマンドが増えたときに自動で対象へ入るようにするため。
+    /// The registry is scanned rather than looking them up one by one by name so that a command
+    /// with `enabled: is_tree_visible` is automatically included when one is added.
     #[test]
     fn tree_commands_reach_the_command_palette_while_the_tree_is_shown() {
         use crate::presentation::command_registry::{self, PaletteTarget};
@@ -1127,9 +1234,10 @@ mod tests {
         state.ui.layout_state.show_tree_view = true;
         let ctx = StatusUiController::command_context(&state);
 
-        // 「ツリー表示中だけ有効」なコマンドを、`tree_visible` **だけ**が違う 2 つの文脈で
-        // 選び分ける。実際の文脈（`ctx`）で絞ると、その `tree_visible` が壊れているときに
-        // 対象が 0 件になり、検査が空回りしたまま緑になる。
+        // Pick out the commands that are "enabled only while the tree is shown" using two contexts
+        // that differ in **only** `tree_visible`. If narrowed with the real context (`ctx`), then
+        // when its `tree_visible` is broken the targets become 0, and the check runs in a vacuum
+        // and stays green.
         let mut on = ctx;
         on.tree_visible = true;
         let mut off = ctx;
@@ -1140,7 +1248,7 @@ mod tests {
             .collect();
         assert!(
             tree_only.len() >= 3,
-            "ツリー表示中だけ有効なパレット掲載コマンドを {} 件しか拾えていない",
+            "only {} palette-listed commands enabled solely while the tree is shown were picked up",
             tree_only.len()
         );
 
@@ -1149,16 +1257,17 @@ mod tests {
             assert!(
                 hits.iter()
                     .any(|e| e.target == PaletteTarget::Builtin(command.id)),
-                "'{}' がコマンドパレットの候補に出ない（候補 {} 件）",
+                "'{}' does not appear among the command palette's candidates ({} candidates)",
                 command.name,
                 hits.len()
             );
         }
     }
 
-    /// `switch-side-pane-tab`（#2611）は、サイドペインを開いているときホットパスの文脈で
-    /// コマンドパレットの候補に出る（閉じていれば出ない）。`side_pane_open` を `command_context`
-    /// で埋め忘れると、既定キーの無いこのコマンドは `[keybindings]` 以外から届かなくなる。
+    /// `switch-side-pane-tab` (#2611) appears among the command palette's candidates in the hot
+    /// path's context while the side pane is open (and does not when it is closed). If
+    /// `side_pane_open` were forgotten in `command_context`, this command, which has no default
+    /// key, would become unreachable from anywhere other than `[keybindings]`.
     #[test]
     fn switch_side_pane_tab_reaches_the_palette_only_while_the_pane_is_open() {
         use crate::presentation::command_registry::{self, PaletteTarget};
@@ -1172,23 +1281,30 @@ mod tests {
         };
         let mut state = create_test_state();
         state.ui.layout_state.preview_visible = false;
-        assert!(!listed(&state), "閉じているときは候補に出ない");
+        assert!(
+            !listed(&state),
+            "it does not appear among the candidates when closed"
+        );
         for tab in [SidePaneTab::Preview, SidePaneTab::Details] {
             state.ui.layout_state.preview_visible = true;
             state.ui.layout_state.side_pane_tab = tab;
-            assert!(listed(&state), "開いているとき（{tab:?}）は候補に出る");
+            assert!(
+                listed(&state),
+                "it appears among the candidates when open ({tab:?})"
+            );
         }
     }
 
-    /// ごみ箱を開いているかが文脈へ載ること（#1326）。復元系コマンドの有効条件はこの 1 つに
-    /// 乗るので、埋め忘れると「ごみ箱の中でも復元がグレー」になる（直す前と別の意味で
-    /// 到達不能になる）。ホットパスの `command_context` とメニュー用の両方で見る。
+    /// Whether the Recycle Bin is open is carried into the context (#1326). The enabling
+    /// condition of the restore commands rides on this one flag, so forgetting to fill it in
+    /// makes "restore grayed out even inside the Recycle Bin" (unreachable in a different sense
+    /// from before the fix). Both the hot path's `command_context` and the menu one are checked.
     #[test]
     fn command_context_reports_whether_the_recycle_bin_is_open() {
         let mut state = create_test_state();
         assert!(
             !StatusUiController::command_context(&state).in_recycle_bin,
-            "ローカルフォルダーを開いている状態でごみ箱と判定されている"
+            "it is judged to be the Recycle Bin while a local folder is open"
         );
 
         state.ui.pane_manager.panes[0]
@@ -1201,45 +1317,52 @@ mod tests {
         assert!(StatusUiController::command_context(&state).in_recycle_bin);
         assert!(
             StatusUiController::menu_command_context(&state).in_recycle_bin,
-            "メニュー用の文脈もごみ箱を運ぶ（`command_context` を土台にする）"
+            "the menu context carries the Recycle Bin too (it is based on `command_context`)"
         );
     }
 
-    /// ペイン分割の状態が**メニュー用の文脈へ**載ること（#1496）。
+    /// The state of the pane split is carried **into the menu context** (#1496).
     ///
-    /// 「1 ペイン表示 / 2 ペイン表示」のチェックはこの 1 フィールドから引く。埋め忘れると
-    /// 述語は常に `dual_pane == false` を読み、**2 ペインにしてもメニューは 1 ペイン側に
-    /// チェックを付け続ける**——コマンドは動くのでビルドもディスパッチ検査も緑のまま、
-    /// メニューを開いたときだけ現れる（#1266 と同じ形の穴）。
+    /// The check marks of "single pane view / dual pane view" are drawn from this one field. If
+    /// it were forgotten, the predicate would always read `dual_pane == false`, and **even after
+    /// switching to dual pane the menu would keep putting the check mark on the single-pane
+    /// side** — the command works, so the build and the dispatch check stay green, and it shows up
+    /// only when the menu is opened (a hole of the same shape as #1266).
     ///
-    /// ホットパスの `command_context` 側は他のトグルと同じく偽のまま。あちらの値はチェック
-    /// 表示に使われないので、選択が動くたびにペインを数える理由が無い。
+    /// On the hot path's `command_context` side it stays false like the other toggles. That value
+    /// is not used for check marks, so there is no reason to count the panes every time the
+    /// selection moves.
     #[test]
     fn menu_context_reports_the_pane_split() {
         let mut state = create_test_state();
-        assert_eq!(state.ui.pane_manager.panes.len(), 1, "前提は単一ペイン");
+        assert_eq!(
+            state.ui.pane_manager.panes.len(),
+            1,
+            "the premise is a single pane"
+        );
         assert!(
             !StatusUiController::menu_command_context(&state).dual_pane,
-            "単一ペインでは 2 ペイン側にチェックが付かないこと"
+            "with a single pane, the dual pane side must not get the check mark"
         );
 
         push_second_pane(&mut state);
 
         assert!(
             StatusUiController::menu_command_context(&state).dual_pane,
-            "2 ペインになったらメニュー用の文脈も 2 ペインを報せること"
+            "once there are two panes, the menu context must report two panes too"
         );
         assert!(
             !StatusUiController::command_context(&state).dual_pane,
-            "ホットパス側は他のトグルと同じく既定のまま（チェック表示に使わない）"
+            "the hot path side stays at the default like the other toggles (not used for check marks)"
         );
     }
 
-    /// ごみ箱を基点にした検索結果でも文脈がごみ箱であること（#1586）。
+    /// The context is the Recycle Bin even for a search result based on the Recycle Bin (#1586).
     ///
-    /// 検索結果のカレントは `VirtualPath::Search` で、**項目の実体パスは
-    /// `C:\$Recycle.Bin\…\$R…`**（#1564 の実測）。項目側からはごみ箱と判定できないため、
-    /// ここが偽に戻ると「ごみ箱の中を検索して見つけた項目を戻せない」に逆戻りする。
+    /// The current location of a search result is `VirtualPath::Search`, and **the real path of
+    /// an item is `C:\$Recycle.Bin\…\$R…`** (measured in #1564). The item side cannot be judged to
+    /// be the Recycle Bin, so if this goes back to false it reverts to "an item found by
+    /// searching inside the Recycle Bin cannot be restored".
     #[test]
     fn command_context_reports_the_recycle_bin_for_a_search_over_it() {
         let mut state = create_test_state();
@@ -1258,7 +1381,8 @@ mod tests {
         assert!(StatusUiController::command_context(&state).in_recycle_bin);
         assert!(StatusUiController::menu_command_context(&state).in_recycle_bin);
 
-        // 通常フォルダーを基点にした検索結果では偽のまま（緩めすぎていない）。
+        // It stays false for a search result based on an ordinary folder (it is not loosened too
+        // far).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -1271,8 +1395,9 @@ mod tests {
         assert!(!StatusUiController::command_context(&state).in_recycle_bin);
     }
 
-    /// 検索結果（`VirtualPath::Search`）では複製を有効化する材料が立つが、ごみ箱を基点に
-    /// した検索では立たない（#2261）——複製先が導けない（`search_hit_parent` が `None`）ため。
+    /// For a search result (`VirtualPath::Search`) the material that enables duplication is set,
+    /// but it is not set for a search based on the Recycle Bin (#2261) — because the duplicate
+    /// destination cannot be derived (`search_hit_parent` is `None`).
     #[test]
     fn command_context_reports_in_search_view_except_over_the_recycle_bin() {
         let mut state = create_test_state();
@@ -1300,7 +1425,7 @@ mod tests {
             });
         assert!(!StatusUiController::command_context(&state).in_search_view);
 
-        // 検索結果でない普通のフォルダーでは偽のまま。
+        // It stays false for an ordinary folder that is not a search result.
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -1310,13 +1435,14 @@ mod tests {
         assert!(!StatusUiController::command_context(&state).in_search_view);
     }
 
-    /// 読み取り専用 FS（アーカイブ等）を開いているとき、対象を書き換えるコマンドの可否は
-    /// **フォーカスの所在で変わる**こと（#1328）。
+    /// While a read-only FS (such as an archive) is open, whether the commands that rewrite the
+    /// target are possible **changes with the location of focus** (#1328).
     ///
-    /// リストにフォーカスがあれば対象はその一覧の項目なので、対象の FS ＝ カレントの FS と
-    /// 言い切れる（＝塞ぐ）。ツリーにあるときの対象はアクティブペインとは別の場所を指しうる
-    /// ので真のまま通す。両側を固定しないと、「塞ぎすぎ」と「塞がない」のどちらか一方だけの
-    /// 実装へ戻ってしまう。
+    /// If the list has focus, the target is an item of that list, so it can be said that the
+    /// target's FS = the current FS (= blocked). When it is on the tree, the target can point to a
+    /// place different from the active pane, so it is passed through as true. Unless both sides
+    /// are pinned down, it would revert to an implementation with only one of "blocking too much"
+    /// and "not blocking".
     #[test]
     fn target_writable_follows_the_focused_pane_on_a_read_only_fs() {
         use crate::tests::mocks::MockReadOnlyFs;
@@ -1329,28 +1455,35 @@ mod tests {
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         let list = StatusUiController::command_context(&state);
-        assert!(!list.writable, "読み取り専用 FS ではカレントへ書けない");
+        assert!(
+            !list.writable,
+            "nothing can be written to the current location on a read-only FS"
+        );
         assert!(
             !list.target_writable,
-            "リストフォーカスの対象はカレントの FS なので、対象も書けない"
+            "the target under list focus is in the current FS, so the target cannot be written either"
         );
 
         state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
         let tree = StatusUiController::command_context(&state);
-        assert!(!tree.writable, "カレントの可否はフォーカスで変わらない");
+        assert!(
+            !tree.writable,
+            "whether the current location is writable does not change with focus"
+        );
         assert!(
             tree.target_writable,
-            "ツリーの対象は別 FS を指しうるので、ここでは塞がない"
+            "the tree's target can point to a different FS, so it is not blocked here"
         );
     }
 
-    /// Shell 一覧（`shell:Desktop` 等）の行はローカル FS で運ぶので、カレントの FS
-    /// （`ShellFileSystem`、書き込み不可）に引きずられず移動・削除が有効になる（#2408）。
-    /// 改名・一括リネームも開く（#2414）。複製等の per-item 経路の無いコマンドは淡色のまま。
-    /// ごみ箱は対象外。
+    /// The rows of a Shell list (such as `shell:Desktop`) are carried by the local FS, so move and
+    /// delete are enabled without being dragged down by the current FS (`ShellFileSystem`, not
+    /// writable) (#2408). Rename and batch rename are also opened (#2414). Commands with no
+    /// per-item route, such as duplicate, stay grayed out. The Recycle Bin is out of scope.
     ///
-    /// 文脈の材料が `is_cross_fs_listing` だけを見る旧形だと `rows_resolve_own_fs` が偽で、
-    /// 実行すれば成立する移動・削除がメニュー・パレット・右クリックで押せないまま落ちる。
+    /// With the old form where the context's material looked only at `is_cross_fs_listing`,
+    /// `rows_resolve_own_fs` is false, and move and delete, which would succeed if executed, fall
+    /// through unable to be pressed in the menu, palette and right-click.
     #[test]
     fn move_and_delete_open_up_inside_a_shell_listing() {
         use crate::presentation::command_registry::enabled;
@@ -1368,10 +1501,20 @@ mod tests {
             .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
 
         let ctx = StatusUiController::command_context(&state);
-        assert!(!ctx.target_writable, "前提: カレントの FS は書き込み不可");
-        assert!(ctx.rows_resolve_own_fs, "Shell 一覧の行は実 FS を引く");
-        assert!(ctx.shell_listing, "改名・引き上げを開く材料（#2414）");
-        // 対象の有無は一覧ビューの選択で決まる（テスト状態には一覧が無い）ので、ここで立てる。
+        assert!(
+            !ctx.target_writable,
+            "precondition: the current FS is not writable"
+        );
+        assert!(
+            ctx.rows_resolve_own_fs,
+            "the rows of a Shell list look up the real FS"
+        );
+        assert!(
+            ctx.shell_listing,
+            "the material that opens rename and lift (#2414)"
+        );
+        // Whether there is a target is decided by the list view's selection (the test state has no
+        // list), so it is set here.
         let ctx = crate::presentation::command_registry::CommandContext {
             has_target: true,
             ..ctx
@@ -1381,18 +1524,29 @@ mod tests {
             menu::IDM_EDIT_DELETE,
             menu::IDM_EDIT_DELETE_PERMANENT,
         ] {
-            assert!(enabled(id, &ctx), "Shell 一覧で id={id} が淡色のまま");
+            assert!(
+                enabled(id, &ctx),
+                "id={id} stays grayed out in a Shell list"
+            );
         }
-        // 改名・一括リネームも実行側がローカル FS へ解くので開く（#2414）。per-item 経路の無い
-        // 複製・タイムスタンプは淡色のまま。
+        // Rename and batch rename are also opened because the execution side resolves them to the
+        // local FS (#2414). Duplicate and timestamps, which have no per-item route, stay grayed
+        // out.
         for id in [menu::IDM_EDIT_RENAME, menu::IDM_BATCH_RENAME] {
-            assert!(enabled(id, &ctx), "Shell 一覧で id={id} が淡色のまま");
+            assert!(
+                enabled(id, &ctx),
+                "id={id} stays grayed out in a Shell list"
+            );
         }
         for id in [menu::IDM_FILE_DUPLICATE, menu::IDM_FILE_TIMESTAMP] {
-            assert!(!enabled(id, &ctx), "Shell 一覧で id={id} まで開いている");
+            assert!(
+                !enabled(id, &ctx),
+                "id={id} is even enabled in a Shell list"
+            );
         }
 
-        // ごみ箱は含めない（削除は `in_recycle_bin` 側の専用経路、移動は出所にならない）。
+        // The Recycle Bin is not included (deletion has a dedicated route on the `in_recycle_bin`
+        // side, and a move does not originate there).
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
             .navigator
@@ -1403,12 +1557,13 @@ mod tests {
         assert!(!StatusUiController::command_context(&state).shell_listing);
     }
 
-    /// 同期フォルダー一覧（`sync://`, #2440）は転送の出所こそ行ごとに解く
-    /// （`is_cross_fs_listing`）が、コマンド可否の材料 `rows_resolve_own_fs` は**偽のまま**で、
-    /// 読み取り専用のカレントでは移動・削除が淡色になる。ピン留め（`pinned://`）は対照で真。
+    /// For the synced folder list (`sync://`, #2440), the transfer's source is indeed resolved per
+    /// row (`is_cross_fs_listing`), but the command-availability material `rows_resolve_own_fs`
+    /// **stays false**, and move and delete are grayed out when the current location is read-only.
+    /// Pins (`pinned://`) are true by contrast.
     ///
-    /// **落ちる条件**: `rows_resolve_own_fs` が `is_cross_fs_listing` をそのまま返す（メニューでは
-    /// 押せるのに、実行側の門番が断る状態になる）。
+    /// **Fails when**: `rows_resolve_own_fs` returns `is_cross_fs_listing` as it is (a state where
+    /// it can be pressed in the menu but the execution side's gatekeeper refuses it).
     #[test]
     fn move_and_delete_stay_closed_inside_the_synced_listing() {
         use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
@@ -1428,10 +1583,13 @@ mod tests {
             .set_current_fs_for_test(Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![]))));
 
         let ctx = StatusUiController::command_context(&state);
-        assert!(!ctx.target_writable, "前提: カレントの FS は書き込み不可");
+        assert!(
+            !ctx.target_writable,
+            "precondition: the current FS is not writable"
+        );
         assert!(
             !ctx.rows_resolve_own_fs,
-            "同期フォルダー一覧は行ごと解決に含めない"
+            "the synced folder list is not included in per-row resolution"
         );
         let ctx = CommandContext {
             has_target: true,
@@ -1444,7 +1602,7 @@ mod tests {
         ] {
             assert!(
                 !enabled(id, &ctx),
-                "同期フォルダー一覧で id={id} が開いている"
+                "id={id} is enabled in the synced folder list"
             );
         }
 
@@ -1456,18 +1614,18 @@ mod tests {
             )));
         assert!(
             StatusUiController::command_context(&state).rows_resolve_own_fs,
-            "対照: ピン留め一覧は行ごと解決（移動・削除が開く）"
+            "contrast: the pinned list is resolved per row (move and delete are enabled)"
         );
     }
 
-    /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
-    /// 「対象はツリーのノード」へ追随すること（#677）。
+    /// Even when focus merely moves to the tree (the selection does not move), the command
+    /// availability follows to "the target is a tree node" (#677).
     #[test]
     fn tree_focus_gain_refreshes_command_states() {
         let mut state = create_test_state();
         let contexts = with_selected_tree_node(&mut state);
 
-        // 前提: リストにフォーカスがある間は対象なし（リスト未生成）。
+        // Precondition: while the list has focus there is no target (the list is not created).
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         StatusUiController::update_command_states(&mut state);
         assert_eq!(
@@ -1476,7 +1634,7 @@ mod tests {
             "list focus with no list target means nothing to operate on"
         );
 
-        // ツリーがフォーカスを得た通知だけを流す（選択は動かさない）。
+        // Send only the notification that the tree gained focus (the selection is not moved).
         let result = unsafe {
             crate::presentation::windows::treeview_notify_handler::handle(
                 &mut state,
@@ -1502,7 +1660,8 @@ mod tests {
         );
     }
 
-    /// ツリーからリストへフォーカスが戻ったら、対象もリスト側の規則へ戻ること（#677）。
+    /// When focus returns from the tree to the list, the target also returns to the list side's
+    /// rule (#677).
     #[test]
     fn list_focus_gain_refreshes_command_states() {
         let mut state = create_test_state();
@@ -1515,7 +1674,8 @@ mod tests {
             Some(true)
         );
 
-        // リストがフォーカスを得た通知。ツリーの選択は残ったままでも、対象はリストへ移る。
+        // The notification that the list gained focus. Even if the tree's selection remains, the
+        // target moves to the list.
         let mut nmhdr = windows::Win32::UI::Controls::NMHDR {
             hwndFrom: HWND(std::ptr::null_mut()),
             idFrom: crate::presentation::constants::id::LIST_VIEW as usize,
@@ -1547,10 +1707,11 @@ mod tests {
         );
     }
 
-    // ─── refresh_drive_bar_items（ホットプラグ再構築 #661 / 経路の結線 #976） ─────────
+    // ─── refresh_drive_bar_items (hot-plug rebuild #661 / route wiring #976) ───────
 
-    /// `drives` を返す FS と DriveBar 付き `MockToolbar` を据え、現在パスを `current` にした
-    /// state を作る。返す `MockDriveBar` は `Box` 化した後も中身を共有する観測用ハンドル。
+    /// Creates a state with an FS that returns `drives` and a `MockToolbar` with a DriveBar set up,
+    /// and with the current path set to `current`. The returned `MockDriveBar` is an observation
+    /// handle that shares its contents even after being boxed.
     fn state_with_drive_bar(
         drives: Vec<&str>,
         current: VirtualPath,
@@ -1568,9 +1729,10 @@ mod tests {
         (state, drive_bar)
     }
 
-    /// 再構築後、現在パスのドライブが選択されること。あわせて項目が `list_drives()` の文字列
-    /// **そのまま**（末尾 `\` 付き）であることを固定する。ここに正規化を挟むと、表示文字列も
-    /// `select_drive_from_path` の照合対象も変わる（#972 はこの供給形式の取り違えで起きた）。
+    /// After the rebuild, the current path's drive is selected. It also pins down that the items
+    /// are the strings of `list_drives()` **as they are** (with the trailing `\`). Inserting
+    /// normalization here would change both the display string and what `select_drive_from_path`
+    /// checks against (#972 was caused by mixing up this supply format).
     #[test]
     fn refresh_drive_bar_items_selects_current_drive() {
         let (mut state, drive_bar) = state_with_drive_bar(
@@ -1592,8 +1754,8 @@ mod tests {
         );
     }
 
-    /// 再構築を繰り返しても項目が積み上がらないこと（`clear_drives` が `add_drive` ループの
-    /// **前**にあること）。ホットプラグは `WM_DEVICECHANGE` ごとに何度でも走る。
+    /// Items do not pile up even when the rebuild is repeated (`clear_drives` comes **before** the
+    /// `add_drive` loop). Hot-plug runs any number of times, once per `WM_DEVICECHANGE`.
     #[test]
     fn refresh_drive_bar_items_rebuilds_without_duplicating() {
         let (mut state, drive_bar) = state_with_drive_bar(
@@ -1612,8 +1774,9 @@ mod tests {
         assert_eq!(drive_bar.selected_drive(), Some("D:\\".to_string()));
     }
 
-    /// 現在パスがディスク配下でない（セクション/ホーム/クラウド）ときは `C:` へフォールバック
-    /// すること。`clear_drives` で選択が外れたまま空表示になるのを防ぐ既定（#661）。
+    /// When the current path is not under a disk (section / home / cloud), it falls back to `C:`.
+    /// The default that prevents the display from staying empty with the selection dropped by
+    /// `clear_drives` (#661).
     #[test]
     fn refresh_drive_bar_items_falls_back_to_c_for_non_disk_path() {
         let (mut state, drive_bar) = state_with_drive_bar(
@@ -1632,7 +1795,8 @@ mod tests {
         );
     }
 
-    /// `C:` が一覧に無い構成では先頭ドライブへフォールバックすること（`set_cur_sel(0)`）。
+    /// In a configuration where `C:` is not in the list, it falls back to the first drive
+    /// (`set_cur_sel(0)`).
     #[test]
     fn refresh_drive_bar_items_falls_back_to_first_drive_without_c() {
         let (mut state, drive_bar) = state_with_drive_bar(
@@ -1652,20 +1816,21 @@ mod tests {
         );
     }
 
-    // ─── refresh_address_drive_bar（ナビゲーション時のドライブ追随 #983） ───────────────
+    // ─── refresh_address_drive_bar (the drive following on navigation #983) ─────────────
     //
-    // ここの DriveBar 同期はアドレスバー更新の**内側**にあるため、`address_bar` が無いと
-    // 一度も走らない。本物の `AddressBar` は `CreateWindowExW` で実 HWND を要求するので、
-    // `MockAddressBar` を差し込める形（trait object）にしたうえで検証する。
+    // The DriveBar sync here is **inside** the address bar update, so it never runs without an
+    // `address_bar`. The real `AddressBar` requires a real HWND through `CreateWindowExW`, so it
+    // is verified after making it possible to plug in `MockAddressBar` (a trait object).
     //
-    // どのテストも `force = true` で呼ぶ。`force = false` の「編集中はスキップ」は、
-    // テストスレッドでは `GetFocus()` が NULL を返し `MockAddressBar::get_handle()` も NULL の
-    // ため常に「編集中」と判定され、意図どおり止まったのかモックの都合で止まったのかを
-    // 区別できない。ここでは検証対象にしない。
+    // Every test calls with `force = true`. For the `force = false` "skip while editing", on the
+    // test thread `GetFocus()` returns NULL and `MockAddressBar::get_handle()` is also NULL, so it
+    // is always judged to be "editing", and it cannot be told whether it stopped as intended or
+    // because of the mock. It is not a verification target here.
 
-    /// `state_with_drive_bar` に `MockAddressBar` を足し、ドライブバーへ項目を投入した state を
-    /// 作る。`refresh_address_drive_bar` は項目を作らず選択し直すだけなので、起動時の静的投入
-    /// （`refresh_drive_bar_items` 相当）をここで済ませておく。
+    /// Creates a state where `MockAddressBar` is added to `state_with_drive_bar` and items have
+    /// been put into the drive bar. `refresh_address_drive_bar` does not create items and only
+    /// reselects, so the static population at startup (the equivalent of
+    /// `refresh_drive_bar_items`) is done here in advance.
     fn state_with_address_and_drive_bar(
         drives: Vec<&str>,
         current: VirtualPath,
@@ -1681,7 +1846,7 @@ mod tests {
         (state, address_bar, drive_bar)
     }
 
-    /// アクティブペインのパスを差し替える（ナビゲーション完了後の状態を作る）。
+    /// Swaps the active pane's path (creates the state after navigation has completed).
     fn navigate_to(state: &mut WindowState, path: VirtualPath) {
         state.ui.pane_manager.panes[0]
             .active_tab_mut()
@@ -1689,12 +1854,13 @@ mod tests {
             .set_current_path_for_test(path);
     }
 
-    /// 別ドライブへ移動したら、アドレスバーの表示だけでなくドライブバーの選択も追随すること。
-    /// #972（DriveBar が現在ドライブに追随しない）の症状がそのまま出る主経路。
+    /// When moving to another drive, not only the address bar display but also the drive bar's
+    /// selection follows. This is the main route where the symptom of #972 (the DriveBar does not
+    /// follow the current drive) appears as it is.
     ///
-    /// `select_drive_from_path` へ渡すのは canonical URL ではなく**ネイティブパス**である必要が
-    /// ある。`&path.to_canonical_url()` へ差し替えると `file:///D:/work` にディスク接頭辞が
-    /// 無いため選択が動かず、このテストが落ちる。
+    /// What is passed to `select_drive_from_path` must be the **native path**, not the canonical
+    /// URL. If it is swapped for `&path.to_canonical_url()`, `file:///D:/work` has no disk prefix,
+    /// so the selection does not move and this test fails.
     #[test]
     fn refresh_address_drive_bar_follows_navigation_to_another_drive() {
         let (mut state, address_bar, drive_bar) = state_with_address_and_drive_bar(
@@ -1723,10 +1889,11 @@ mod tests {
         );
     }
 
-    /// 非ディスクパス（`drives://` 等）では選択を**変えない**こと。項目を消さないこの経路では
-    /// 選択が外れて空表示になることが無いため、`refresh_drive_bar_items` のような `C:` への
-    /// フォールバックは行わない（本番 `DriveBar::select_drive_from_path` の「ディスク配下でない
-    /// パスでは選択を変えない」に対応）。
+    /// For a non-disk path (such as `drives://`) the selection is **not changed**. On this route,
+    /// which does not clear the items, the selection never drops and leaves an empty display, so
+    /// there is no fallback to `C:` like in `refresh_drive_bar_items` (this corresponds to the
+    /// production `DriveBar::select_drive_from_path`'s "the selection is not changed for a path
+    /// that is not under a disk").
     #[test]
     fn refresh_address_drive_bar_keeps_selection_for_non_disk_path() {
         let (mut state, _address_bar, drive_bar) = state_with_address_and_drive_bar(
@@ -1752,13 +1919,16 @@ mod tests {
         );
     }
 
-    /// #2415: Shell の現在地では `services.shell_fs` の表示名がアドレス欄へ届くこと。
+    /// #2415: At a Shell current location, the display name from `services.shell_fs` reaches the
+    /// address field.
     ///
-    /// パンくずと COMBOBOX は同じ `breadcrumb::address_bar_view` の結果から配るので、両者の
-    /// 一致と Shell セグメントの載せ直しはそちらのテストが見る。ここが見るのは**本番側の結線**
-    /// ——`shell_fs.get_display_name` を渡しているか（`|_| None` へ化けると「デスクトップ」が
-    /// 消えて `shell:Desktop` に落ちる）。パンくず自体は実 HWND を要る具象型
-    /// （`BreadcrumbBar`）で差し替えられないため、同じ結果を受け取る COMBOBOX で観測する。
+    /// The breadcrumb and the COMBOBOX are fed from the same result of
+    /// `breadcrumb::address_bar_view`, so the agreement of the two and the re-applying of the Shell
+    /// segments are seen by the tests there. What is seen here is **the production-side wiring**
+    /// — whether `shell_fs.get_display_name` is passed (if it turned into `|_| None`, `デスクトップ`
+    /// would vanish and fall back to `shell:Desktop`). The breadcrumb itself is a concrete type
+    /// (`BreadcrumbBar`) that needs a real HWND and cannot be swapped, so it is observed through
+    /// the COMBOBOX, which receives the same result.
     #[test]
     fn refresh_address_drive_bar_shows_the_shell_display_name() {
         let fs = Arc::new(
@@ -1774,10 +1944,11 @@ mod tests {
         assert_eq!(address_bar.path(), "デスクトップ");
     }
 
-    /// COMBOBOX へ書いた文字と、それが指す場所が対で控えられること（#2420）。
-    /// Shell の表示名・セクションのローカライズ名は `from_string` で元の場所へ戻らないため、
-    /// 控えが無い（または書いた文字と食い違う）と、未変更の Enter が「パスが見つかりません」になる。
-    /// 控えの記録が外れると `address_text_origin` が `None` のままになり落ちる。
+    /// The text written to the COMBOBOX and the location it points to are noted as a pair (#2420).
+    /// A Shell display name or a section's localized name does not turn back to the original
+    /// location through `from_string`, so without the note (or if it disagrees with the written
+    /// text), an unchanged Enter becomes "Path not found". If the recording of the note is removed,
+    /// `address_text_origin` stays `None` and this fails.
     #[test]
     fn refresh_address_drive_bar_records_the_origin_of_the_text() {
         let (mut state, address_bar, _drive_bar) = state_with_address_and_drive_bar(
@@ -1799,9 +1970,10 @@ mod tests {
         }
     }
 
-    /// フィルターモード中は `force` に関わらず全体が抑止され、DriveBar 同期も走らないこと。
-    /// COMBOBOX が保持している照合語を現在パスで上書きしないための抑止（#531 と同型）に
-    /// ドライブバーも巻き込まれる、という現仕様の固定。
+    /// During filter mode, the whole thing is suppressed regardless of `force`, and the DriveBar
+    /// sync does not run either. This pins down the current specification that the drive bar is
+    /// also caught up in the suppression (the same type as #531) that keeps the current path from
+    /// overwriting the check term held by the COMBOBOX.
     #[test]
     fn refresh_address_drive_bar_suppressed_in_filter_mode() {
         use crate::presentation::components::omnibar::OmnibarMode;
@@ -1834,12 +2006,12 @@ mod tests {
         );
     }
 
-    // ─── ステータスバー情報セグメント（#680） ───────────────────────────────────
+    // ─── Status bar information segments (#680) ─────────────────────────────────
     //
-    // 選択集計そのもの（`summarize_selection`）は `presentation::utils` 側でテストする。
-    // ここではセグメントの取捨選択だけを固定する。
+    // The selection aggregation itself (`summarize_selection`) is tested on the
+    // `presentation::utils` side. Here only the choice of which segments to show is pinned down.
 
-    /// 非選択・非フィルター・非ディスクなら件数セグメントのみ。
+    /// With no selection, no filter and no disk, only the item count segment.
     #[test]
     fn build_segments_items_only_when_nothing_else() {
         let segs = build_status_segments(
@@ -1855,7 +2027,7 @@ mod tests {
         assert_eq!(segs, vec![StatusSegment::Items { visible: 5 }]);
     }
 
-    /// 保持フィルター中（#1347）は件数セグメントの直後に `HeldFilter` を出す。
+    /// While a filter is held (#1347), `HeldFilter` is shown right after the item count segment.
     #[test]
     fn build_segments_adds_held_filter_right_after_items() {
         let segs = build_status_segments(
@@ -1877,11 +2049,12 @@ mod tests {
         );
     }
 
-    /// 設定がオンでも、保持語が操作へ渡るマスクにならない（`content:` だけで条件が残らない）
-    /// なら「操作にも適用」を出さない（PR#2232 レビュー P2）。転送・フォルダーサイズは
-    /// `held_scope_mask` が `None` を返してマスク無しで動くので、印だけ出ると範囲を誤認させる。
+    /// Even if the setting is on, if the held term does not become a mask passed to operations (no
+    /// condition remains, as with `content:` alone), "applies to operations" is not shown (PR#2232
+    /// review P2). Transfer and folder size run without a mask because `held_scope_mask` returns
+    /// `None`, so showing only the mark would make the scope be misunderstood.
     ///
-    /// 落ちる条件: 状態バーが設定値だけで `scoped` を立てる。
+    /// Fails when: the status bar sets `scoped` from the setting value alone.
     #[test]
     fn the_scoped_mark_follows_the_mask_actually_applied_to_operations() {
         use crate::domain::config::{AppConfig, FilterConfig};
@@ -1910,17 +2083,17 @@ mod tests {
                 "status-held-filter-scoped",
                 query = "content:foo".to_string()
             )),
-            "マスクにならない保持語で「操作にも適用」を出してはならない: {text}"
+            "\"applies to operations\" must not be shown for a held term that does not become a mask: {text}"
         );
         assert!(
             text.contains(&crate::fl!(
                 "status-held-filter",
                 query = "content:foo".to_string()
             )),
-            "保持そのものは出す: {text}"
+            "the hold itself is shown: {text}"
         );
 
-        // 対照: マスクになる保持語なら印を出す。
+        // Contrast: for a held term that becomes a mask, the mark is shown.
         let mut state = create_test_state();
         state.services.config_repository = scoped_on();
         state.ui.pane_manager.panes[0].active_tab_mut().held_filter = Some("*.jpg".to_string());
@@ -1930,12 +2103,12 @@ mod tests {
                 "status-held-filter-scoped",
                 query = "*.jpg".to_string()
             )),
-            "マスクになる保持語では「操作にも適用」を出す: {text}"
+            "\"applies to operations\" is shown for a held term that becomes a mask: {text}"
         );
     }
 
-    /// 操作にも適用する設定がオンなら `scoped: true` を運び、専用文言のキーへ回る
-    /// （`status-held-filter-scoped`）。
+    /// If the setting that also applies to operations is on, it carries `scoped: true` and goes to
+    /// the key of the dedicated wording (`status-held-filter-scoped`).
     #[test]
     fn build_segments_held_filter_carries_the_scoped_flag() {
         let segs = build_status_segments(
@@ -1957,7 +2130,7 @@ mod tests {
         );
     }
 
-    /// 保持していないときは `HeldFilter` を出さない。
+    /// When nothing is held, `HeldFilter` is not shown.
     #[test]
     fn build_segments_omits_held_filter_when_none() {
         let segs = build_status_segments(
@@ -1977,7 +2150,7 @@ mod tests {
         );
     }
 
-    /// フィルター中は件数セグメントが「N / M」になる。
+    /// While filtering, the item count segment becomes "N / M".
     #[test]
     fn build_segments_uses_filtered_count() {
         let segs = build_status_segments(
@@ -1999,7 +2172,7 @@ mod tests {
         );
     }
 
-    /// ファイルを含む選択はサイズ付きセグメントを追加する。
+    /// A selection that includes files adds the segment with a size.
     #[test]
     fn build_segments_adds_selection_with_size() {
         let sel = SelectionSummary {
@@ -2017,7 +2190,7 @@ mod tests {
         );
     }
 
-    /// フォルダーのみの選択はサイズ無しセグメントを追加する。
+    /// A selection of folders only adds the segment without a size.
     #[test]
     fn build_segments_adds_simple_selection_for_folders_only() {
         let sel = SelectionSummary {
@@ -2029,12 +2202,13 @@ mod tests {
         assert_eq!(segs[1], StatusSegment::SelectionSimple { count: 3 });
     }
 
-    // ─── フォルダーサイズの表示所属（#39・レビュー指摘 P2） ─────────────────────────
+    // ─── Which pane/tab the folder size is shown for (#39, review finding P2) ───────
     //
-    // Part 0 の他のセグメントはすべて「アクティブペインのアクティブタブ」の話なので、そこへ
-    // 別の場所の合計を混ぜてはいけない。移動では捨てるのに切替では残る、という穴を塞ぐ。
+    // The other segments of Part 0 are all about "the active tab of the active pane", so the
+    // total of another location must not be mixed in. This closes the hole where it is discarded
+    // on a move but remains on a switch.
 
-    /// 走査中／計算済みの状態を、指定のペイン・タブ所属で据える。
+    /// Installs a scanning / calculated state, belonging to the given pane and tab.
     fn with_measurement(state: &mut WindowState, pane_index: usize, view_id: ViewId) {
         use crate::presentation::windows::window_state::FolderSizeState;
         state.ui.folder_size = Some(FolderSizeState {
@@ -2052,7 +2226,8 @@ mod tests {
         });
     }
 
-    /// 投入元のペイン・タブを見ているときは出る（基準となる正常系）。
+    /// It is shown while looking at the pane and tab it was started from (the baseline normal
+    /// case).
     #[test]
     fn folder_size_segment_shows_for_the_originating_pane_and_tab() {
         let mut state = create_test_state();
@@ -2065,9 +2240,10 @@ mod tests {
         );
     }
 
-    /// 別ペインをアクティブにしたら出さない。件数・選択・空き容量は右ペインの値なのに
-    /// フォルダーサイズだけ左ペインの値、という混在を作らないため。別ペインの移動では
-    /// 意図的に破棄しない（#1106 と同じ扱い）ので、ここで止めないと実際に混ざる。
+    /// It is not shown once another pane is made active. This is so as not to create a mix where
+    /// the item count, selection and free space are the right pane's values but only the folder
+    /// size is the left pane's value. A move in another pane is deliberately not discarded (the
+    /// same treatment as #1106), so unless it is stopped here it really would get mixed.
     #[test]
     fn folder_size_segment_is_hidden_while_another_pane_is_active() {
         let mut state = create_test_state();
@@ -2079,8 +2255,9 @@ mod tests {
         assert_eq!(folder_size_segment(&state), None);
     }
 
-    /// 同じペインでも別タブへ切り替えたら出さない。タブ切替は `active_tab_index` を変えて
-    /// `refresh_pane`（`NavKind::Replace`）するだけなので、ナビゲーション側の破棄には掛からない。
+    /// Even in the same pane, it is not shown once switched to another tab. A tab switch merely
+    /// changes `active_tab_index` and does `refresh_pane` (`NavKind::Replace`), so it is not
+    /// subject to the navigation side's discard.
     #[test]
     fn folder_size_segment_is_hidden_after_a_tab_switch() {
         let mut state = create_test_state();
@@ -2093,12 +2270,13 @@ mod tests {
         assert_ne!(
             state.ui.pane_manager.panes[0].active_tab().view_id,
             view_id,
-            "切替後は別タブを指しているべき"
+            "after the switch it should point to a different tab"
         );
 
         assert_eq!(folder_size_segment(&state), None);
 
-        // 戻れば同じ場所の話に戻るので、また出る（破棄ではなく非表示であることの担保）。
+        // Going back returns to being about the same location, so it is shown again (a guarantee
+        // that it is hidden, not discarded).
         state.ui.pane_manager.panes[0].set_active_tab_index(0);
         assert_eq!(
             folder_size_segment(&state),
@@ -2106,9 +2284,10 @@ mod tests {
         );
     }
 
-    /// フォルダーサイズ（#39）は計算したときだけ出る。走査中と結果、そして但し書きの要否が
-    /// セグメントの値として区別されること——文言の出し分けはここが単一の判断点で、
-    /// 潰すと中断・不完全な結果が確定値と同じ見た目になる。
+    /// The folder size (#39) is shown only when it was calculated. Scanning versus result, and
+    /// whether a caveat is needed, are distinguished as the segment's value — the choice of
+    /// wording is decided at this single point, and if it collapses, an interrupted or incomplete
+    /// result looks the same as a settled value.
     #[test]
     fn build_segments_distinguishes_folder_size_states() {
         let none = build_status_segments(
@@ -2125,7 +2304,7 @@ mod tests {
             !none
                 .iter()
                 .any(|s| matches!(s, StatusSegment::FolderSize { .. })),
-            "計算していないうちは出さない"
+            "it is not shown until a calculation has been made"
         );
 
         let computing = build_status_segments(
@@ -2171,9 +2350,9 @@ mod tests {
         );
     }
 
-    /// マスク付き（保持フィルターの照合語で絞った）計算は、通常の文言ではなくマスクを含む
-    /// 専用の文言になる（#2229）。マスク無しと取り違えると、絞った値が「フォルダー全体の
-    /// サイズ」の顔で出てしまう。
+    /// A calculation with a mask (narrowed by the held filter's check term) gets dedicated wording
+    /// that includes the mask, not the normal wording (#2229). If it were mistaken for no mask,
+    /// the narrowed value would be shown under the guise of "the size of the whole folder".
     #[test]
     fn build_segments_uses_the_masked_wording_when_a_mask_was_applied() {
         crate::tests::i18n::init_i18n();
@@ -2198,7 +2377,8 @@ mod tests {
             }
         );
 
-        // 期待値も `fl!` で組む（ローダーの初期化有無に関わらず同じ値になる）。
+        // The expected value is also built with `fl!` (it gives the same value whether or not the
+        // loader is initialized).
         let rendered = render_segment(&masked[1]);
         assert_eq!(
             rendered,
@@ -2217,11 +2397,11 @@ mod tests {
                 mask: None,
                 allocated: None,
             }),
-            "マスク付きは通常の文言（status-folder-size）と区別されるべき"
+            "the masked one should be distinguished from the normal wording (status-folder-size)"
         );
     }
 
-    /// 占有つきで測った状態を据える（#1481）。
+    /// Installs a state measured with allocation (#1481).
     fn with_on_disk_measurement(
         state: &mut WindowState,
         on_disk: bool,
@@ -2238,7 +2418,8 @@ mod tests {
         f.totals.alloc_unknown = alloc_unknown;
     }
 
-    /// 通常の計算（on_disk=false）は、占有の値が totals に入っていても文言が従来と一致する。
+    /// A normal calculation (on_disk=false) gives wording identical to before, even if allocation
+    /// values are in the totals.
     #[test]
     fn plain_folder_size_ignores_allocation_fields() {
         crate::tests::i18n::init_i18n();
@@ -2259,7 +2440,8 @@ mod tests {
         );
     }
 
-    /// 占有モードは占有を添える。ハードリンク除外が 0 件なら件数なしの文言、あれば件数つき。
+    /// Allocation mode attaches the allocation. If the number of excluded hard links is 0, the
+    /// wording has no count; otherwise it includes the count.
     #[test]
     fn on_disk_folder_size_shows_allocated_and_dedup_count() {
         crate::tests::i18n::init_i18n();
@@ -2300,7 +2482,8 @@ mod tests {
         assert_eq!(text, crate::fl!("status-folder-size", size = combined));
     }
 
-    /// 占有を取れず代用した分（alloc_unknown）は、占有モードでだけ但し書きの理由になる。
+    /// Entries whose allocation could not be taken and were substituted (alloc_unknown) are a
+    /// reason for the caveat only in allocation mode.
     #[test]
     fn alloc_unknown_makes_only_the_on_disk_result_partial() {
         let mut state = create_test_state();
@@ -2312,9 +2495,9 @@ mod tests {
         assert!(!folder_size_segment(&state).unwrap().2);
     }
 
-    /// フォルダーサイズは選択セグメントの後、ディスク容量の前に並ぶ（#39）。並び順は
-    /// 「件数 → 選択 → 計算結果 → 空き容量」で、選択の合計サイズ（ファイルのみ）と
-    /// 隣り合うことに意味がある。
+    /// The folder size is placed after the selection segment and before the disk capacity (#39).
+    /// The order is "item count → selection → calculation result → free space", and it matters
+    /// that it sits next to the selection's total size (files only).
     #[test]
     fn build_segments_places_folder_size_between_selection_and_disk() {
         let sel = SelectionSummary {
@@ -2339,7 +2522,7 @@ mod tests {
         assert!(matches!(segs[3], StatusSegment::Disk { .. }));
     }
 
-    /// 継続的パス同期（#1432）の区画は、オンのときだけ出る。
+    /// The continuous path sync (#1432) segment is shown only while on.
     #[test]
     fn nav_sync_segment_only_when_on() {
         let mut on = vec![StatusSegment::AutoUpdatePaused];
@@ -2351,7 +2534,7 @@ mod tests {
         assert!(!off.contains(&StatusSegment::NavSync));
     }
 
-    /// ツリー選択のロック（#1898）の区画は、ロック中だけ出る。
+    /// The tree selection lock (#1898) segment is shown only while locked.
     #[test]
     fn tree_lock_segment_only_when_locked() {
         let mut on = vec![StatusSegment::AutoUpdatePaused];
@@ -2363,7 +2546,8 @@ mod tests {
         assert!(!off.contains(&StatusSegment::TreeLocked));
     }
 
-    /// ディスク容量は取得できたときだけ末尾に付き、None なら出ない（非対応FSで非表示）。
+    /// The disk capacity is appended at the end only when it could be obtained, and is not shown
+    /// for None (hidden on an unsupported FS).
     #[test]
     fn build_segments_disk_only_when_available() {
         let with = build_status_segments(
@@ -2401,14 +2585,15 @@ mod tests {
         );
     }
 
-    // ─── ディスク空き容量の非同期化（#1192） ─────────────────────────────────────
+    // ─── Making the disk free space asynchronous (#1192) ────────────────────────
 
-    /// ローカルドライブ上でも `refresh_disk_space` が**その場では値を埋めない**こと。
+    /// Even on a local drive, `refresh_disk_space` **does not fill in the value on the spot**.
     ///
-    /// これが本 Issue の核心。同期に `GetDiskFreeSpaceExW` を呼ぶ実装だと、ローカル固定ディスク
-    /// （実測 0ms）では戻った時点で値が入っているため、ここが `Some` になる。逆に言えばこの
-    /// アサーションは「UI スレッドで問い合わせていない」ことを直接固定する（コールドなマップ
-    /// ネットワークドライブで 5.8 秒固まる経路を、速いドライブでも検出できる形にしたもの）。
+    /// This is the heart of this Issue. With an implementation that calls `GetDiskFreeSpaceExW`
+    /// synchronously, on a local fixed disk (measured 0ms) the value is already in by the time it
+    /// returns, so this would be `Some`. Conversely, this assertion directly pins down that "the UI
+    /// thread does not make the query" (the route that freezes for 5.8 seconds on a cold mapped
+    /// network drive, made detectable even on a fast drive).
     #[test]
     fn refresh_disk_space_does_not_query_on_the_ui_thread() {
         let mut state = create_test_state();
@@ -2421,11 +2606,12 @@ mod tests {
 
         assert_eq!(
             state.ui.disk_space.value, None,
-            "UI スレッド上で容量を問い合わせている（結果が同期に入っている）"
+            "the capacity is being queried on the UI thread (the result came in synchronously)"
         );
     }
 
-    /// 背景問い合わせの結果は、現在パスと一致するときだけ表示へ載ること。
+    /// The result of the background query lands on the display only when it matches the current
+    /// path.
     #[test]
     fn probe_result_lands_on_the_status_bar_when_we_are_still_there() {
         let mut state = create_test_state();
@@ -2444,8 +2630,9 @@ mod tests {
         assert_eq!(state.ui.disk_space.value, Some((100, 200)));
     }
 
-    /// 問い合わせ中に別ドライブへ移っていたら、遅れて返った結果は捨てること。
-    /// 5.8 秒級のドライブでは「返ってきた頃には別の場所にいる」が普通に起きる。
+    /// If the user moved to another drive during the query, the late-returning result is
+    /// discarded. On a drive in the 5.8-second class, "by the time it returns I am somewhere else"
+    /// happens routinely.
     #[test]
     fn probe_result_is_discarded_after_moving_to_another_drive() {
         let mut state = create_test_state();
@@ -2467,16 +2654,18 @@ mod tests {
 
         assert_eq!(
             state.ui.disk_space.value, None,
-            "今いない場所の容量を表示している"
+            "the capacity of a location the user is no longer at is being displayed"
         );
     }
 
-    /// インクリメンタルサーチ中に遅れて届いた結果が、Part 0 のクエリ表示を消さないこと。
+    /// A result that arrives late during an incremental search does not erase Part 0's query
+    /// display.
     ///
-    /// `is_searching` はリセットタイマーか終了キーまで真のまま。5.8 秒級のドライブでは
-    /// 「ナビゲーションの数秒後に結果が届く」＝ちょうどユーザーが打鍵している最中に割り込む。
-    /// 値は取り込み、描き直しても Part 0 の合成が検索表示を返す（#2315 で「描き直さない」遠慮を
-    /// 合成側の優先順位へ置き換えた）。
+    /// `is_searching` stays true until the reset timer or the end key. On a drive in the 5.8-second
+    /// class, "the result arrives a few seconds after navigation" = it cuts in right while the
+    /// user is typing. The value is taken in, and even when redrawn, Part 0's composition returns
+    /// the search display (#2315 replaced the "do not redraw" restraint with a priority order on
+    /// the composition side).
     #[test]
     fn a_late_probe_does_not_overwrite_the_incremental_search_query() {
         crate::tests::i18n::init_i18n();
@@ -2496,27 +2685,30 @@ mod tests {
         assert_eq!(
             state.ui.disk_space.value,
             Some((100, 200)),
-            "サーチ中でも値は取り込む"
+            "the value is taken in even during a search"
         );
         assert_eq!(
             StatusUiController::status_part0_text(&state),
             Some(crate::fl!("status-search", query = "a".to_string())),
-            "遅れて届いた結果の再合成でクエリ表示が消えている"
+            "the query display vanished on re-composition from the late-arriving result"
         );
     }
 
-    /// 検索中の状態にする（`start_search` と同じ状態の置き方。タイマーは張らない）。
+    /// Puts it into the searching state (set up the same way as `start_search`; the timer is not
+    /// armed).
     fn start_searching(state: &mut WindowState, query: &str) {
         state.ui.search_state.is_searching = true;
         state.ui.search_state.set_query(query, None);
     }
 
-    /// 検索中の Part 0 は検索表示になること（#2315）。
+    /// During a search, Part 0 becomes the search display (#2315).
     ///
-    /// Part 0 は選択変更通知（`ILVN_COMMAND_TARGET_CHANGED`。一覧ビューは選択の変化を次の
-    /// `WM_PAINT` の出口でまとめて送るので、サーチが `検索: a` を書いた**後**に届く）・非同期の
-    /// 完了・言語変更からも `update_status_info` で書き直される。合成が検索中かどうかを見て
-    /// いなければ、一致項目へカーソルが動いた検索だけクエリ表示が件数表示に消える。
+    /// Part 0 is also rewritten by `update_status_info` from a selection change notification
+    /// (`ILVN_COMMAND_TARGET_CHANGED`; the list view sends selection changes together at the exit
+    /// of the next `WM_PAINT`, so it arrives **after** the search has written `Search: a`), an
+    /// asynchronous completion and a language change. If the composition did not look at whether a
+    /// search is in progress, the query display would vanish into the item count display only for
+    /// a search whose cursor moved to a matching item.
     #[test]
     fn part0_shows_the_search_query_while_searching() {
         crate::tests::i18n::init_i18n();
@@ -2525,12 +2717,12 @@ mod tests {
         assert_eq!(
             StatusUiController::status_part0_text(&state),
             Some(crate::fl!("status-search", query = "a".to_string())),
-            "検索中なのに Part 0 の合成が件数表示を返す"
+            "Part 0's composition returns the item count display although a search is in progress"
         );
     }
 
-    /// 一致方式・マークサーチの一時切り替え中は、その旨のタグを添えること（#2293 の表示を
-    /// 合成へ移した後も保つ）。
+    /// While the match mode or marked search is temporarily switched, a tag saying so is attached
+    /// (kept even after moving #2293's display into the composition).
     #[test]
     fn part0_search_display_carries_mode_tags() {
         crate::tests::i18n::init_i18n();
@@ -2554,8 +2746,9 @@ mod tests {
         );
     }
 
-    /// 検索中は処理中の件数より検索表示を優先すること。バックグラウンドジョブの完了も
-    /// `update_status_bar` で Part 0 を書き直すので、ここで処理件数が勝つと打鍵中のクエリが消える。
+    /// During a search, the search display takes priority over the processing count. The
+    /// completion of a background job also rewrites Part 0 through `update_status_bar`, so if the
+    /// processing count won here, the query being typed would vanish.
     #[test]
     fn part0_search_display_wins_over_processing() {
         crate::tests::i18n::init_i18n();
@@ -2568,11 +2761,13 @@ mod tests {
         );
     }
 
-    /// `end_search` が自分で Part 0 を件数表示へ書き直すこと（#2315）。
+    /// `end_search` itself rewrites Part 0 back to the item count display (#2315).
     ///
-    /// 見るのは合成結果ではなく**書き込み**（`take_last_part0_write`）。合成は `is_searching`
-    /// しか見ないので、`end_search` から `update_status_info` を外しても合成だけのテストは緑の
-    /// まま、Omnibar の起動（`/`・`:`）など自分で書き直さない終了経路でクエリ表示が残る。
+    /// What is looked at is not the composition result but **the write** (`take_last_part0_write`).
+    /// The composition looks only at `is_searching`, so even if `update_status_info` were removed
+    /// from `end_search`, a test of the composition alone would stay green, and the query display
+    /// would remain on exit routes that do not rewrite it themselves, such as launching the
+    /// Omnibar (`/`, `:`).
     #[test]
     fn end_search_rewrites_part0_back_to_counts() {
         crate::tests::i18n::init_i18n();
@@ -2584,15 +2779,16 @@ mod tests {
             windows::Win32::Foundation::HWND::default(),
         );
         let written = super::take_last_part0_write()
-            .expect("end_search が Part 0 を書き直していない（検索表示が残る）");
+            .expect("end_search did not rewrite Part 0 (the search display remains)");
         assert!(
             !written.is_empty() && written != crate::fl!("status-search", query = "a".to_string()),
-            "検索を終えたのに検索表示を書いている: {written:?}"
+            "the search display was written although the search ended: {written:?}"
         );
     }
 
-    /// 二段ストロークの 2 打目待ち（#1351）は Part 0 に出し、処理件数より優先すること。
-    /// タイムアウトを持たないので、待っていることが見えないと次の打鍵が何をするか分からない。
+    /// Waiting for the second stroke of a two-stroke sequence (#1351) is shown in Part 0 and takes
+    /// priority over the processing count. It has no timeout, so unless the fact that it is
+    /// waiting is visible, it is unclear what the next keystroke will do.
     #[test]
     fn part0_shows_the_pending_prefix_over_processing() {
         use crate::presentation::keyboard::binding::{Chord, Scope};
@@ -2614,12 +2810,13 @@ mod tests {
         assert_eq!(
             super::take_last_part0_write(),
             Some(expected),
-            "begin が Part 0 を書いていない"
+            "begin did not write Part 0"
         );
     }
 
-    /// 解除が自分で Part 0 を書き直すこと（#1351）。解除は `WM_ACTIVATE` やフォーカス獲得など
-    /// Part 0 を書き直さない経路からも呼ばれるので、呼び出し元の後始末に任せると表示が残る。
+    /// The cancellation itself rewrites Part 0 (#1351). The cancellation is also called from
+    /// routes that do not rewrite Part 0, such as `WM_ACTIVATE` and focus gain, so leaving it to
+    /// the caller's cleanup would leave the display behind.
     #[test]
     fn cancelling_the_prefix_rewrites_part0() {
         use crate::presentation::keyboard::binding::{Chord, Scope};
@@ -2634,12 +2831,13 @@ mod tests {
         super::super::KeyPrefixController::begin(&state, x, Scope::List);
         let _ = super::take_last_part0_write();
         super::super::KeyPrefixController::cancel(&state);
-        let written = super::take_last_part0_write().expect("cancel が Part 0 を書き直していない");
+        let written = super::take_last_part0_write().expect("cancel did not rewrite Part 0");
         assert_ne!(
             written,
             crate::fl!("status-key-prefix-pending", keys = "X".to_string())
         );
-        // 待っていないときの解除は書かない（毎打鍵の解除確認で Part 0 を書き直さない）。
+        // A cancellation while not waiting does not write (Part 0 is not rewritten by the cancel
+        // check on every keystroke).
         super::super::KeyPrefixController::cancel(&state);
         assert_eq!(super::take_last_part0_write(), None);
     }

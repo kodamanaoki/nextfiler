@@ -1,23 +1,28 @@
-//! 場所へ移動（GoTo 統合ナビゲーション、#1425）の純粋モデル。
+//! The pure model of go to place (the GoTo unified navigation, #1425).
 //!
-//! 登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの候補一覧に合流させ、
-//! 打鍵で絞り込む。器はタブ一覧（#1392、[`super::tab_list`]）と同じ Omnibar のドロップダウンで、
-//! Win32 に依存しない部分（行の組み立て・重複の除去・絞り込み）だけをここへ置く。候補源を
-//! 集める（I/O を伴う）側と確定する側は `OmnibarController::activate_go` /
-//! `execute_selected_go` が担う。
+//! Merges bookmarks, pins, drives, standard folders and the visit history into one candidate list
+//! and narrows it by keystrokes. The container is the same Omnibar dropdown as the tab list
+//! (#1392, [`super::tab_list`]), and only the parts that do not depend on Win32 (assembling rows,
+//! removing duplicates, narrowing) are placed here. The side that gathers the candidate sources
+//! (which involves I/O) and the side that confirms are handled by `OmnibarController::activate_go`
+//! / `execute_selected_go`.
 //!
-//! 並び規則:
+//! Ordering rules:
 //!
-//! 1. グループ順に **登録フォルダー → ピン留め → ドライブ → 定番フォルダー → 履歴**。
-//!    グループ内は各候補源の順（登録・ピンは利用者の並べた順、ドライブは文字順、
-//!    定番は [`BuiltinFolder::ALL`] の順、履歴は新しい順）。
-//! 2. 同じ場所（正規 URL が一致）を指すパスの行は、**先に現れた行だけを残す**——登録した
-//!    フォルダーが履歴にも載っていれば、名前（ラベル・エイリアス）を持つ登録の行が勝つ。
-//!    落とした候補の名前とキーワードは残る行の検索語へ引き継ぐ（表示と行き先は残る行のまま）。
-//!    ドライブの行は「そのドライブで最後に居た場所へ入る」（#1350）という別の動作なので、
-//!    同じルートを指すパスの行と重ねても落とさない。
-//! 3. 絞り込みは名前・表示パス・キーワード（エイリアス、定番フォルダーの英語名）それぞれに
-//!    [`fuzzy_score`] を掛けた最大値の降順で、**安定ソート**（同点はグループ順を保つ）。
+//! 1. In group order: **bookmarks → pins → drives → standard folders → history**. Within a group,
+//!    each candidate source's order (bookmarks and pins in the order the user arranged them,
+//!    drives by letter, standard folders in the order of [`BuiltinFolder::ALL`], history newest
+//!    first).
+//! 2. For rows of paths pointing at the same location (the canonical URLs match), **only the row
+//!    that appeared first is kept** — if a bookmark is also in the history, the
+//!    bookmark's row, which has a name (label, alias), wins. The names and keywords of the dropped
+//!    candidate are handed over to the search words of the kept row (the display and the
+//!    destination stay those of the kept row). A drive's row is a different action, "enter the
+//!    place last visited on that drive" (#1350), so it is not dropped even when overlapped with a
+//!    path row pointing at the same root.
+//! 3. Narrowing is in descending order of the maximum of [`fuzzy_score`] applied to each of the
+//!    name, the display path and the keywords (aliases, the English names of standard folders),
+//!    with a **stable sort** (ties keep the group order).
 
 use super::tab_list::LABEL_SEPARATOR;
 use crate::application::location_alias::BuiltinFolder;
@@ -27,7 +32,7 @@ use crate::presentation::command_registry::fuzzy_score;
 use crate::presentation::utils::display_path;
 use std::collections::HashMap;
 
-/// 行の出どころ。並び規則 1 の順に宣言する。
+/// Where a row comes from. Declared in the order of ordering rule 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GotoGroup {
     Registered,
@@ -38,7 +43,7 @@ pub enum GotoGroup {
 }
 
 impl GotoGroup {
-    /// 行の接頭辞（`登録: …`）。
+    /// The row's prefix (`Bookmarks: …`).
     fn prefix(self) -> String {
         match self {
             GotoGroup::Registered => crate::fl!("omnibar-go-group-registered"),
@@ -50,49 +55,55 @@ impl GotoGroup {
     }
 }
 
-/// 一覧の 1 行が確定されたときの行き先。
+/// The destination when a row of the list is confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GotoTarget {
-    /// 場所（`VirtualPath::from_string` へ渡せる文字列）へ移動する（登録フォルダー・定番・履歴）。
+    /// Navigate to a location (a string that can be passed to `VirtualPath::from_string`)
+    /// (bookmarks, standard folders, history).
     Path(String),
-    /// ピン留め。ホームのピン留め一覧から開くのと同じ経路（`open_pinned_listing_item`：
-    /// クラウドのサービスルートはログイン確認、ドライブのルートは #1350 の入場）で開く。
+    /// A pin. It is opened by the same route as opening from the home pinned list
+    /// (`open_pinned_listing_item`: sign-in confirmation for a cloud service root, the entry of
+    /// #1350 for a drive root).
     Pinned(String),
-    /// ドライブへ入る。記憶した最終訪問先（#1350）の解決は `navigate_to_drive` に任せる。
+    /// Enter a drive. Resolving the remembered last-visited place (#1350) is left to
+    /// `navigate_to_drive`.
     Drive(char),
 }
 
-/// ドライブ 1 件。
+/// One drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriveSource {
-    /// ルート（`"C:\\"` 形式）。
+    /// The root (in the form `"C:\\"`).
     pub root: String,
-    /// 確定したときに入る場所がルートでなければその場所（#1350 の記憶先）。行に併記する。
-    /// 集める側が `NavigationController::drive_entry_target`（確定時の行き先を決める同じ規則）で
-    /// 求めた値を渡す——記録をそのまま載せると、記憶が無効のときや今そのドライブに居るとき
-    /// （どちらもルートへ入る）に、行の表示と実際の行き先が食い違う。
+    /// If the place entered on confirming is not the root, that place (the remembered destination
+    /// of #1350). It is shown alongside in the row. The gathering side passes the value obtained
+    /// with `NavigationController::drive_entry_target` (the same rule that decides the
+    /// destination on confirming) — if the record were put in as it is, then when the memory is
+    /// disabled or when we are currently on that drive (both enter the root), the row's display and
+    /// the actual destination would disagree.
     pub entry: Option<String>,
 }
 
-/// 定番フォルダー 1 件。
+/// One standard folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltinSource {
     pub folder: BuiltinFolder,
-    /// 実パス。
+    /// The real path.
     pub path: String,
-    /// 表示名（Explorer のローカライズ名）。引けなければ `None` でパスの末尾を使う。
+    /// The display name (Explorer's localized name). If it could not be looked up, `None` and the
+    /// tail of the path is used.
     pub name: Option<String>,
 }
 
-/// 候補源。集める側（I/O を伴う）が素のデータとして渡す。
+/// The candidate sources. The gathering side (which involves I/O) passes them as plain data.
 #[derive(Debug, Clone, Default)]
 pub struct GotoSources {
     pub registered: Vec<RegisteredFolder>,
-    /// ピン留め（正規 URL）。
+    /// Pins (canonical URLs).
     pub pinned: Vec<String>,
     pub drives: Vec<DriveSource>,
     pub builtin: Vec<BuiltinSource>,
-    /// 訪問履歴（新しい順、正規 URL）。
+    /// The visit history (newest first, canonical URLs).
     pub history: Vec<String>,
 }
 
@@ -100,17 +111,19 @@ pub struct GotoSources {
 pub struct GotoRow {
     pub group: GotoGroup,
     pub target: GotoTarget,
-    /// ドロップダウンに出す 1 行。
+    /// The one line shown in the dropdown.
     pub label: String,
-    /// 絞り込みの照合対象（名前）。ラベルから復元しないよう別に持つ。
+    /// The matching target for narrowing (the name). Held separately so as not to be restored from
+    /// the label.
     pub name: String,
-    /// 絞り込みの照合対象（表示パス）。
+    /// The matching target for narrowing (the display path).
     pub path_display: String,
-    /// 絞り込みの照合対象（エイリアス・定番フォルダーの英語名）。
+    /// The matching target for narrowing (aliases, the English names of standard folders).
     pub keywords: Vec<String>,
 }
 
-/// 候補源から一覧の行を並び規則どおりに組み立てる（モジュール doc の 1〜2）。
+/// Assembles the list's rows from the candidate sources according to the ordering rules (1 to 2 of
+/// the module doc).
 pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
     let mut rows = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -180,13 +193,16 @@ pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
     rows
 }
 
-/// パスを指す行を 1 本足す。同じ場所（正規 URL）の行が既にあれば足さない（並び規則 2）。
-/// `name` が `None` なら表示パスの末尾を名前にする。
+/// Adds one row pointing at a path. If a row for the same location (canonical URL) already exists,
+/// it is not added (ordering rule 2). If `name` is `None`, the tail of the display path becomes the
+/// name.
 ///
-/// 足さなかった候補の**検索語は残る行へ引き継ぐ**——名前（定番フォルダーのローカライズ名・
-/// 登録のラベル）とキーワード（定番の英語名・エイリアス）を、残る行のキーワードへ足す。
-/// 捨てると、ホームをピン留めしただけで `home` で引けなくなる（残るピンの行は名前が
-/// ユーザー名でキーワードを持たない）。表示と行き先は先の行のまま。
+/// **The search words of the candidate not added are handed over to the kept row** — the names
+/// (the localized name of a standard folder, the bookmark's label) and the keywords (the English
+/// name of a standard folder, aliases) are added to the kept row's keywords. If they were
+/// discarded, merely pinning Home would make it impossible to find with `home` (the remaining
+/// pin's row has the user name as its name and no keywords). The display and the destination stay
+/// those of the earlier row.
 fn push_path_row(
     rows: &mut Vec<GotoRow>,
     seen: &mut HashMap<String, usize>,
@@ -223,7 +239,8 @@ fn push_path_row(
     });
 }
 
-/// 表示パスの末尾の要素。ルート（`C:\`）のように要素が無ければ表示パスそのもの。
+/// The last element of the display path. If there is no element, as with a root (`C:\`), the
+/// display path itself.
 fn last_segment(path_display: &str) -> String {
     path_display
         .rsplit(['\\', '/'])
@@ -236,7 +253,7 @@ fn row_label(group: GotoGroup, name: &str, path_display: &str) -> String {
     format!("{}: {name}{LABEL_SEPARATOR}{path_display}", group.prefix())
 }
 
-/// `query` で `rows` を絞り込む（並び規則 3）。空クエリは全行を順序どおり返す。
+/// Narrows `rows` by `query` (ordering rule 3). An empty query returns all rows in order.
 pub fn filter_rows(query: &str, rows: &[GotoRow]) -> Vec<GotoRow> {
     let mut scored: Vec<(i32, GotoRow)> = rows
         .iter()
@@ -286,7 +303,8 @@ mod tests {
         }
     }
 
-    /// 空クエリでは全候補源の行がグループ順（登録 → ピン → ドライブ → 定番 → 履歴）に並ぶ。
+    /// With an empty query, the rows of all candidate sources line up in group order (bookmarks →
+    /// pins → drives → standard folders → history).
     #[test]
     fn empty_query_lists_every_group_in_order() {
         let rows = filter_rows("", &collect_rows(&sample_sources()));
@@ -303,7 +321,8 @@ mod tests {
         );
     }
 
-    /// 同じ場所が複数の候補源に載っていれば、先のグループ（名前を持つ登録）の行だけが残る。
+    /// If the same location is in several candidate sources, only the row of the earlier group (the
+    /// bookmark, which has a name) remains.
     #[test]
     fn same_location_keeps_only_the_earlier_group() {
         let sources = GotoSources {
@@ -323,8 +342,9 @@ mod tests {
         assert_eq!(rows[1].target, GotoTarget::Path(r"D:\other".to_string()));
     }
 
-    /// ドライブの行は「最後に居た場所へ入る」別の動作なので、同じルートのパス行と重ねても
-    /// 落とさない。行き先は `Drive`（記憶先の解決は `navigate_to_drive` 側）。
+    /// A drive's row is a different action, "enter the place last visited", so it is not dropped
+    /// even when overlapped with a path row of the same root. The destination is `Drive` (resolving
+    /// the remembered place is on the `navigate_to_drive` side).
     #[test]
     fn drive_rows_target_the_drive_and_survive_a_same_root_path_row() {
         let sources = GotoSources {
@@ -343,12 +363,13 @@ mod tests {
         assert_eq!(rows[1].name, "E:");
         assert!(
             rows[1].path_display.contains("photos"),
-            "確定時に入る場所（記憶先）が併記されるべき: {:?}",
+            "the place entered on confirming (the remembered destination) should be shown alongside: {:?}",
             rows[1]
         );
     }
 
-    /// 定番フォルダーは表示名が日本語でも、英語名（`/downloads` と同じ綴り）で引ける。
+    /// A standard folder can be found by its English name (the same spelling as `/downloads`) even
+    /// when the display name is Japanese.
     #[test]
     fn builtin_folder_matches_its_english_name() {
         let rows = filter_rows("downl", &collect_rows(&sample_sources()));
@@ -357,8 +378,9 @@ mod tests {
         assert_eq!(rows[0].name, "ダウンロード");
     }
 
-    /// 重複で落ちた候補の検索語は残る行へ引き継がれる。ホームをピン留めすると定番の Home 行は
-    /// 落ちるが、英語名（`home`）でもローカライズ名でもピンの行が当たる。
+    /// The search words of a candidate dropped as a duplicate are handed over to the kept row.
+    /// Pinning Home drops the built-in Home row, but the pin's row is hit by both the English name
+    /// (`home`) and the localized name.
     #[test]
     fn dropped_duplicate_hands_its_search_words_to_the_kept_row() {
         let sources = GotoSources {
@@ -388,12 +410,12 @@ mod tests {
             assert_eq!(
                 hits.first().map(|r| r.name.as_str()),
                 Some(expected_name),
-                "'{query}' で残ったピンの行が当たるべき: {hits:?}"
+                "'{query}' should hit the pin's row that remained: {hits:?}"
             );
         }
     }
 
-    /// 登録フォルダーはエイリアス（#1461）でも引ける。
+    /// A bookmark can also be found by its alias (#1461).
     #[test]
     fn registered_folder_matches_its_alias() {
         let sources = GotoSources {
@@ -407,7 +429,7 @@ mod tests {
         assert_eq!(groups(&rows), vec![GotoGroup::Registered]);
     }
 
-    /// 名前の無いパスの行は、表示パスの末尾を名前にする。
+    /// A path row with no name uses the tail of the display path as its name.
     #[test]
     fn unnamed_path_row_uses_last_segment() {
         let sources = GotoSources {
@@ -421,11 +443,12 @@ mod tests {
         assert_eq!(
             rows[0].target,
             GotoTarget::Pinned(sources.pinned[0].clone()),
-            "ピンの行はピン留めの開き方で開く"
+            "a pin's row is opened the way pins are opened"
         );
     }
 
-    /// 同点の行はグループ順を保つ（安定ソート）。どちらも名前の前方一致で同じ長さ。
+    /// Tied rows keep the group order (stable sort). Both are prefix matches of the name with the
+    /// same length.
     #[test]
     fn ties_keep_group_order() {
         let sources = GotoSources {
@@ -439,7 +462,7 @@ mod tests {
         assert_eq!(groups(&rows), vec![GotoGroup::Pinned, GotoGroup::History]);
     }
 
-    /// 当たらない行は落ちる。
+    /// Rows that do not match are dropped.
     #[test]
     fn non_matching_rows_are_dropped() {
         let rows = filter_rows("zzzz", &collect_rows(&sample_sources()));

@@ -14,20 +14,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
 };
 
-/// 親ウィンドウの `WM_PAINT` が下地に対して行う 2 つの塗りの割り振り。
+/// The allocation of the two fills that the parent window's `WM_PAINT` makes on the backdrop.
 ///
-/// ヘッダー帯（#822）は延長フレームのグラスなので**アルファ 0**、その下はテーマトークンの
-/// **不透明**と、同じ更新矩形の中で塗り方が変わる。Win32 に触れないので単体テストできる。
+/// The header band (#822) is the glass of the extended frame, so it is **alpha 0**; below it the
+/// fill is the **opaque** theme token. The way of painting thus changes within one update
+/// rectangle. It does not touch Win32, so it can be unit tested.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BackdropPlan {
-    /// アルファ 0 へ戻す（Mica を透かす）矩形。
+    /// The rectangle to return to alpha 0 (so that Mica shows through).
     glass: Option<RECT>,
-    /// `solid_background_base` で塗る矩形。
+    /// The rectangle to paint with `solid_background_base`.
     opaque: Option<RECT>,
 }
 
 impl BackdropPlan {
-    /// Mica が実効でないとき（非対応 OS・Omnibar 編集中 #833）の割り振り。全部が不透明側。
+    /// The allocation when Mica is not effective (an unsupported OS, or the Omnibar being edited,
+    /// #833). All of it goes to the opaque side.
     fn all_opaque(rc_paint: RECT) -> Self {
         Self {
             glass: None,
@@ -35,11 +37,14 @@ impl BackdropPlan {
         }
     }
 
-    /// `rc_paint`（`BeginPaint` の更新矩形）を帯とその下へ割り振る。`header_height` は
-    /// `WindowState::header_band_height()`（ツールバー非表示ぶんの縮みを含む）。
+    /// Allocates `rc_paint` (the update rectangle of `BeginPaint`) to the band and to the area
+    /// below it. `header_height` is `WindowState::header_band_height()` (which includes the
+    /// shrinkage when the toolbar is hidden).
     ///
-    /// **帯の内側だけが無効なとき（隙間 2〜3px だけの更新）も glass を返す**のが要点。ここを
-    /// 「帯なら何も塗らない」にすると、子が縮んだあとの隙間が誰にも塗り直されず残像になる（#2034）。
+    /// The point is that **glass is returned also when only the inside of the band is invalid (an
+    /// update of just the 2-3px gap)**. If this were "paint nothing when it is the band", the gap
+    /// left after a child shrinks would be repainted by no one and would stay as a stale paint
+    /// (#2034).
     fn of(rc_paint: RECT, header_height: i32, mica_effective: bool) -> Self {
         if !mica_effective {
             return Self::all_opaque(rc_paint);
@@ -59,7 +64,8 @@ impl BackdropPlan {
     }
 }
 
-/// 面積を持つ矩形だけを返す。空なら `None`（`FillRect` も `BitBlt` も呼ばない）。
+/// Returns only a rectangle that has area. An empty one gives `None` (neither `FillRect` nor
+/// `BitBlt` is called).
 fn non_empty(rc: RECT) -> Option<RECT> {
     (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
 }
@@ -76,9 +82,10 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     match msg {
         WM_SIZE => {
-            // 本体は [`LayoutController::apply_size`]。レイアウトを能動的に引き直したい側
-            // （ペイン数・タブ枚数の変更）は自窓へ `WM_SIZE` を送らず同じ関数を直に呼ぶ
-            // （#1896。送ると呼び出し元の `&mut WindowState` とここで作る借用が重なる）。
+            // The body is [`LayoutController::apply_size`]. A caller that wants to redo the layout
+            // actively (a change of the number of panes or tabs) does not send `WM_SIZE` to its
+            // own window but calls the same function directly (#1896: sending it would make the
+            // caller's `&mut WindowState` overlap the borrow made here).
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
                 LayoutController::apply_size(
@@ -87,18 +94,21 @@ pub unsafe fn handle(
                     (lparam.0 & 0xFFFF) as i32,
                     ((lparam.0 >> 16) & 0xFFFF) as i32,
                 );
-                // 最小化からの復元（#2206）。トレイ格納が無効なら `SC_MINIMIZE` は普通に
-                // 最小化し、その間のトーストは `ToastManager` が保留している。復元は
-                // `WS_VISIBLE` を変えないので `WM_SHOWWINDOW`（#2200 の合図）は届かず、
-                // タスクバー（`SC_RESTORE`）・`ShowWindow(SW_RESTORE)`（`resident::bring_to_front`）・
-                // `SetWindowPlacement` のどれで戻してもここ `WM_SIZE(SIZE_RESTORED)`（最大化中
-                // から最小化していたなら `SIZE_MAXIMIZED`）へ合流する（実測。
-                // `WM_SYSCOMMAND(SC_RESTORE)` はタスクバー経路にしか届かない）。届いた時点で
-                // `IsIconic` は偽・矩形は復元済みなので、この場で `flush_pending` を呼んでも動く。
-                // それでも `WM_SHOWWINDOW` と同じく**投函**するのは、受け口を `ToastsFlushRequested`
-                // の 1 腕に揃えるため（借用を避ける目的ではない——この腕は `apply_size` のために
-                // 既に `&mut *state_ptr` を作っている。#1896 で受容済みの形）。ドラッグリサイズ中
-                // にも毎フレーム届くので、保留が無ければ投函しない。
+                // Restoring from minimized (#2206). When tray storage is disabled, `SC_MINIMIZE`
+                // minimizes normally, and the toasts during that time are held pending by
+                // `ToastManager`. A restore does not change `WS_VISIBLE`, so `WM_SHOWWINDOW` (the
+                // signal of #2200) does not arrive; whether the window is brought back by the
+                // taskbar (`SC_RESTORE`), by `ShowWindow(SW_RESTORE)`
+                // (`resident::bring_to_front`) or by `SetWindowPlacement`, all of them merge
+                // into `WM_SIZE(SIZE_RESTORED)` here (`SIZE_MAXIMIZED` if it was minimized from
+                // maximized) (measured. `WM_SYSCOMMAND(SC_RESTORE)` reaches only the taskbar
+                // route). At the time it arrives `IsIconic` is false and the rectangle is already
+                // restored, so calling `flush_pending` right here would also work.
+                // **Posting** is still used, as with `WM_SHOWWINDOW`, to keep the receiver to
+                // the single arm of `ToastsFlushRequested` (the purpose is not to avoid a
+                // borrow: this arm has already made `&mut *state_ptr` for `apply_size`, a form
+                // accepted in #1896). It also arrives every frame during a drag resize, so
+                // nothing is posted when nothing is pending.
                 let size_kind = wparam.0 as u32;
                 if (size_kind == SIZE_RESTORED || size_kind == SIZE_MAXIMIZED)
                     && state
@@ -115,8 +125,9 @@ pub unsafe fn handle(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            // 子コントロールの隙間に覗く下地。フレームの Mica と隣り合うため、システム色ではなく
-            // テーマ追従のトークン（`SolidBackgroundFillColorBase`）で塗る。
+            // The backdrop that shows in the gaps between child controls. It sits next to the
+            // frame's Mica, so it is painted not with a system color but with the token that
+            // follows the theme (`SolidBackgroundFillColorBase`).
             let bg = if state_ptr.is_null() {
                 ColorTokens::default().solid_background_base
             } else {
@@ -127,21 +138,26 @@ pub unsafe fn handle(
                 BackdropPlan::all_opaque(ps.rcPaint)
             } else {
                 let state = unsafe { &*state_ptr };
-                // Omnibar 編集中（#833）は実効 Mica が false になり、帯を塗って不透明化する。
-                // ツールバー非表示（#1505）ぶんの縮みも同じアクセサから引く。ここだけ古い高さだと、
-                // 消えたコマンドバー行がグラスのまま塗り残る。
+                // While the Omnibar is being edited (#833) the effective Mica is false, and the
+                // band is painted to make it opaque. The shrinkage when the toolbar is hidden
+                // (#1505) is taken from the same accessor. If only this place had the old
+                // height, the row of the command bar that disappeared would stay as unpainted
+                // glass.
                 BackdropPlan::of(
                     ps.rcPaint,
                     state.header_band_height(),
                     state.header_mica_effective(),
                 )
             };
-            // 帯（#822）はアルファ 0 へ**戻す**。「塗らずに飛ばす」だけでは足りない——生成直後の
-            // ゼロ初期化に寄りかかった形なので、DPI が変わって子が縮むと、前の DPI で子が書いた
-            // アルファ 255 の画素が隙間（上下余白・行間・左右余白）に取り残されて二度と消えない
-            // （#2034。全面 `InvalidateRect` でも消えないのはここを誰も塗らないため）。
-            // GDI の `FillRect` はアルファを書かないので、透明へ戻せるのは 32bpp どうしの
-            // `BitBlt`＝ゼロ初期化バッファの転送だけ（`glass_buffer` のモジュール doc の表）。
+            // The band (#822) is **returned** to alpha 0. "Skip it without painting" is not
+            // enough — that form leans on the zero initialization right after creation, so when
+            // the DPI changes and the children shrink, the alpha-255 pixels that the children
+            // wrote at the previous DPI are left in the gaps (top and bottom margins, row gaps,
+            // left and right margins) and never disappear (#2034. Even a full `InvalidateRect`
+            // does not clear them, because no one paints here).
+            // GDI's `FillRect` does not write alpha, so the only way back to transparent is a
+            // `BitBlt` between two 32bpp surfaces, i.e. a transfer of a zero-initialized buffer
+            // (the table in the module doc of `glass_buffer`).
             if let Some(glass) = plan.glass {
                 let (w, h) = (glass.right - glass.left, glass.bottom - glass.top);
                 if let Some(buf) = unsafe { GlassBuffer::begin(hdc, w, h) } {
@@ -166,8 +182,9 @@ pub unsafe fn handle(
             // 1. Update state
             state.ui.theme_state.update_dpi(dpi);
 
-            // 1b. タイトルバー・タスクバーのアイコンを新しい DPI の大きさで付け直す（#2193）。
-            // 付け直さないと 144→96 DPI で 24px を 16px へ縮めた（逆なら拡大した）絵になる。
+            // 1b. Reattach the title bar and taskbar icons at the size of the new DPI (#2193).
+            // Without that, going from 144 to 96 DPI gives a picture that shrank 24px to 16px
+            // (or, the other way, enlarged).
             unsafe { crate::presentation::icon_helper::apply_app_icon(hwnd, dpi) };
 
             // 2. Re-create fonts
@@ -208,7 +225,8 @@ pub unsafe fn handle(
                 }
             }
 
-            // 4. Update child window fonts（Toolbar アイコンも apply_theme_all で再生成される）
+            // 4. Update child window fonts (the Toolbar icons are also regenerated by
+            //    apply_theme_all)
             LayoutController::apply_theme_all(state, hwnd);
 
             // 5c. Update cloud status icons
@@ -240,17 +258,18 @@ pub unsafe fn handle(
 
             Some(LRESULT(0))
         }
-        // モニターの着脱・解像度変更（#1419）。取り残されたウィンドウをその場で救う。
-        // 起動時（`placement::startup_rect`）と同じ判定を、動作中のこの 1 点でも通す。
-        // 判定は「載っていない」ときだけ動かすので、正常な配置には触れない（`DefWindowProc` へ
-        // 落として OS 既定の処理も続けさせる）。
+        // Monitors plugged or unplugged, or a resolution change (#1419). Rescues a window that was
+        // left stranded, on the spot. The same decision as at startup (`placement::startup_rect`)
+        // is also run at this one point while the app is running. The decision acts only when the
+        // window "is not on any monitor", so a normal placement is untouched (it falls through to
+        // `DefWindowProc` so that the OS default handling continues too).
         WM_DISPLAYCHANGE => {
             super::placement::ensure_window_reachable(hwnd);
             None
         }
-        // ハイコントラストの切り替えはテーマの入れ替えを伴い、`WM_THEMECHANGED` として届く
-        // （#905）。`WM_SETTINGCHANGE(SPI_SETHIGHCONTRAST)` と二重に来ることもあるが、
-        // `apply_theme_all` は冪等なので重ねて呼んで構わない。
+        // Switching high contrast replaces the theme and arrives as `WM_THEMECHANGED` (#905). It
+        // can also arrive twice together with `WM_SETTINGCHANGE(SPI_SETHIGHCONTRAST)`, but
+        // `apply_theme_all` is idempotent, so calling it again is harmless.
         WM_THEMECHANGED => {
             if state_ptr.is_null() {
                 return None;
@@ -263,26 +282,28 @@ pub unsafe fn handle(
             if state_ptr.is_null() {
                 return None;
             }
-            // ハイコントラストの切り替えは wparam が `SPI_SETHIGHCONTRAST`（#905）。
-            // lparam の文字列は付かないため、下の "ImmersiveColorSet" 判定では拾えない。
+            // For a high-contrast switch, wparam is `SPI_SETHIGHCONTRAST` (#905). No string comes
+            // with lparam, so the "ImmersiveColorSet" check below does not catch it.
             if wparam.0 as u32 == SPI_SETHIGHCONTRAST.0 {
                 let state = unsafe { &mut *state_ptr };
                 LayoutController::apply_theme_all(state, hwnd);
                 return None;
             }
-            // 「アニメーションを表示する」の切り替え（#679 / #682）。子ウィンドウには
-            // `WM_SETTINGCHANGE` が届かないので、ここが唯一の入口になる。
-            // テーマとは無関係なので `apply_theme_all` は通さない。
+            // The "Show animations" switch (#679 / #682). `WM_SETTINGCHANGE` does not reach child
+            // windows, so this is the only entry point. It has nothing to do with the theme, so
+            // it does not go through `apply_theme_all`.
             if wparam.0 as u32 == SPI_SETCLIENTAREAANIMATION.0 {
-                // hover のフェード（#682）は全コントロールがこの写しを見るので、まず更新する。
-                // 各コントロールへ bool を配る配線は要らない（次の hover から新しい値で動く）。
+                // The hover fade (#682) is read from this copy by every control, so update it
+                // first. No wiring to hand a bool to each control is needed (the next hover runs
+                // with the new value).
                 crate::presentation::motion::refresh_from_system();
-                // タイマーを張り直す必要があるスピナー（#679）だけは個別に配る。
+                // Only the spinners (#679), whose timers must be set again, are notified
+                // individually.
                 let state = unsafe { &mut *state_ptr };
                 LayoutController::refresh_animation_setting(state);
                 return None;
             }
-            // lparam が "ImmersiveColorSet" を指す場合のみダークモード変更として処理する
+            // Treat it as a dark mode change only when lparam points at "ImmersiveColorSet"
             let is_immersive_color_set = if lparam.0 != 0 {
                 let ptr = lparam.0 as *const u16;
                 let mut len = 0usize;
@@ -321,7 +342,7 @@ pub unsafe fn handle(
 mod tests {
     use super::*;
 
-    /// クライアント幅 800 の窓で、帯の高さは 96 DPI の既定（68px）とする。
+    /// A window with a client width of 800; the band height is the 96 DPI default (68px).
     const BAND: i32 = 68;
 
     fn rc(top: i32, bottom: i32) -> RECT {
@@ -333,22 +354,32 @@ mod tests {
         }
     }
 
-    /// **帯の隙間だけが無効になったときも、そこはグラスへ戻す（#2034）。**
+    /// **Even when only a gap of the band becomes invalid, that gap is returned to glass
+    /// (#2034).**
     ///
-    /// パンくず行とコマンドバー行の行間（`HEADER_ROW_GAP`）は 96 DPI で 2px しかなく、DPI を
-    /// 下げると子が縮んでここが露出する。旧実装は「更新矩形が帯の中なら塗る所が無い」として
-    /// 何もせず、前の DPI で子が書いたアルファ 255 の画素が残り続けた。全面 `InvalidateRect` でも
-    /// 消えなかったのはこれが理由なので、**帯の内側だけの更新でも glass が返ること**を固定する。
+    /// The gap between the breadcrumb row and the command bar row (`HEADER_ROW_GAP`) is only 2px
+    /// at 96 DPI, and lowering the DPI shrinks the children and exposes it. The old
+    /// implementation did nothing on the grounds that "if the update rectangle is inside the
+    /// band there is nothing to paint", and the alpha-255 pixels that the children wrote at the
+    /// previous DPI stayed. This is why even a full `InvalidateRect` did not clear them, so this
+    /// pins that **glass is returned even for an update of only the inside of the band**.
     #[test]
     fn the_band_is_cleared_to_glass_even_when_only_a_gap_is_invalid() {
-        let gap = rc(28, 30); // HEADER_ROW_GAP（96 DPI）
+        let gap = rc(28, 30); // HEADER_ROW_GAP (96 DPI)
         let plan = BackdropPlan::of(gap, BAND, true);
 
-        assert_eq!(plan.glass, Some(gap), "帯の隙間がグラスへ戻されていない");
-        assert_eq!(plan.opaque, None, "帯より下は無効になっていない");
+        assert_eq!(
+            plan.glass,
+            Some(gap),
+            "the gap of the band was not returned to glass"
+        );
+        assert_eq!(
+            plan.opaque, None,
+            "the area below the band was not invalidated"
+        );
     }
 
-    /// 帯をまたぐ更新矩形は、帯の下端で 2 つに割れる。
+    /// An update rectangle that spans the band splits at the bottom edge of the band.
     #[test]
     fn the_backdrop_splits_at_the_band_bottom() {
         let plan = BackdropPlan::of(rc(0, 400), BAND, true);
@@ -357,28 +388,37 @@ mod tests {
         assert_eq!(plan.opaque, Some(rc(BAND, 400)));
     }
 
-    /// 帯より下だけの更新では、帯へは触らない（毎回の全帯転送を避ける）。
+    /// An update of only the area below the band does not touch the band (avoiding a transfer of
+    /// the whole band every time).
     #[test]
     fn the_backdrop_leaves_the_band_alone_below_it() {
         let below = rc(BAND, 400);
         let plan = BackdropPlan::of(below, BAND, true);
 
-        assert_eq!(plan.glass, None, "帯の外なのにクリアしている");
+        assert_eq!(
+            plan.glass, None,
+            "cleared even though it is outside the band"
+        );
         assert_eq!(plan.opaque, Some(below));
     }
 
-    /// Mica が実効でないとき（非対応 OS、および Omnibar 編集中 #833）は全部が不透明。
-    /// ここで glass が返ると、不透明にしたはずの帯へ穴が開いて COMBOBOX の背後が抜ける。
+    /// When Mica is not effective (an unsupported OS, or the Omnibar being edited, #833), all of
+    /// it is opaque. If glass were returned here, a hole would open in the band that was supposed
+    /// to be made opaque, and the area behind the COMBOBOX would show through.
     #[test]
     fn the_whole_backdrop_is_opaque_without_mica() {
         for r in [rc(0, 400), rc(28, 30), rc(BAND, 400)] {
             let plan = BackdropPlan::of(r, BAND, false);
-            assert_eq!(plan.glass, None, "Mica 無効なのにグラスへ戻している: {r:?}");
+            assert_eq!(
+                plan.glass, None,
+                "returned to glass although Mica is off: {r:?}"
+            );
             assert_eq!(plan.opaque, Some(r), "{r:?}");
         }
     }
 
-    /// 面積の無い更新矩形では何も塗らない（`FillRect` も `BitBlt` も呼ばせない）。
+    /// An update rectangle with no area paints nothing (neither `FillRect` nor `BitBlt` is
+    /// called).
     #[test]
     fn an_empty_update_rect_paints_nothing() {
         let empty = rc(30, 30);

@@ -1,40 +1,47 @@
-//! ジョブ完了時アクションの予約と、プロセス全体の「処理中」の台帳（#1460）。
+//! The reservation of the job-finish action, and the process-wide ledger of "processing"
+//! (#1460).
 //!
-//! 進捗ダイアログのコンボで電源操作（スリープ / 休止 / シャットダウン）を予約すると、
-//! **プロセス内の全窓で汎用経路のジョブが 1 本も無くなった**ときにカウントダウン
-//! （`finish_action_countdown_dialog`）が出て、取り消されなければ実行する。
+//! When a power operation (sleep / hibernate / shut down) is reserved in the combo of the progress
+//! dialog, the countdown (`finish_action_countdown_dialog`) appears once **no general-route job
+//! is left in any window of the process**, and runs it unless it is canceled.
 //!
-//! # なぜプロセス単位か
+//! # Why per process
 //!
-//! `JobManager` と `processing_tasks_count` は**窓ごと**にある（#798）。窓 1 枚の数だけを
-//! 見ると、別の窓でコピーが走っている最中にシャットダウンする。そこで各窓が自分の
-//! 「処理中か」をこの台帳へ書き、判定は台帳の全体で行う。窓どうしの `WindowState` を
-//! 覗き合わない（別の窓がモーダルループの中で `&mut` を握っていることがある）。
+//! `JobManager` and `processing_tasks_count` exist **per window** (#798). Looking at the count of
+//! a single window would shut down while a copy is running in another window. So each window
+//! writes its own "is it processing" into this ledger, and the decision is made on the ledger as
+//! a whole. Windows do not peek at each other's `WindowState` (another window may be holding a
+//! `&mut` inside a modal loop).
 //!
-//! # 「処理中」の中身
+//! # What "processing" consists of
 //!
-//! - 汎用経路のジョブ（`processing_tasks_count > 0`）。増減は投入の合流点
-//!   `record_job_submission` と完了の合流点 `handle_file_op_complete` の 1 か所ずつで、
-//!   どちらも直後に [`sync_window`] を呼ぶ。`Dedicated` 経路（一覧の取得など）は数えない
-//!   ——同じ線引きで `processing_tasks_count` も数えていない。
-//! - 内蔵コマンドの列（#1536、`command_sequence`）。ジョブの完了から次のステップの投入までの
-//!   間は件数が 0 になるので、列そのものを処理中とみなす。
+//! - General-route jobs (`processing_tasks_count > 0`). The increments and decrements sit one each
+//!   in the submission junction `record_job_submission` and the completion junction
+//!   `handle_file_op_complete`, and both call [`sync_window`] right after. `Dedicated`-route jobs
+//!   (fetching a listing, etc.) are not counted — `processing_tasks_count` does not count them
+//!   either, by the same dividing line.
+//! - The built-in command sequence (#1536, `command_sequence`). Between a job's completion and the
+//!   submission of the next step the count is 0, so the sequence itself is regarded as
+//!   processing.
 //!
-//! 窓が壊れたら台帳から外す（[`forget_window`]）。ただし**処理中のまま壊れた窓は「落ち着いた」に
-//! 数えない**。窓を閉じても `JobManager` は走っているジョブを止めない（`Drop` を持たず、
-//! ワーカーのスレッドはそのまま書き続ける）のに、完了通知は壊れた窓へ届かず誰も数を減らさない。
-//! 外したとたんに落ち着いた扱いにすると、残ったジョブの書き込み中に電源を落とす。終わりを
-//! 数える手段が無いので、そうした窓は孤児として数え続け、このプロセスでは予約を発火させない
-//! （安全側。最後の窓が閉じればプロセスごと終わる）。
+//! When a window is destroyed it is removed from the ledger ([`forget_window`]). However, **a
+//! window destroyed while processing is not counted as "settled"**. Closing a window does not
+//! stop the jobs `JobManager` is running (it has no `Drop`, and the worker threads keep writing as
+//! they are), yet the completion notification does not reach the destroyed window and nobody
+//! decrements the count. Treating it as settled the moment it is removed would cut the power while
+//! the remaining jobs are writing. Since there is no way to count their end, such windows keep
+//! being counted as orphans, and the reservation does not fire in this process (the safe side;
+//! when the last window closes the whole process ends anyway).
 //!
-//! # 注意喚起（#2669）も同じ台帳から
+//! # Attention (#2669) comes from the same ledger
 //!
-//! 窓ごとの「処理中→落ち着いた」遷移で [`AppMessage::RequestAttention`] を投函する
-//! （[`attention`](crate::presentation::windows::attention)）。予約と違って全窓を待たない。
+//! On each window's "processing → settled" transition, an [`AppMessage::RequestAttention`] is
+//! posted ([`attention`](crate::presentation::windows::attention)). Unlike the reservation, it
+//! does not wait for all windows.
 //!
-//! # 予約は 1 回きり
+//! # The reservation is one-shot
 //!
-//! 実行・取り消しのどちらでも「何もしない」へ戻す。config には書かない。
+//! Both running and canceling return it to "do nothing". It is not written to the config.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -51,27 +58,28 @@ use crate::domain::finish_action::FinishAction;
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use crate::presentation::windows::window_state::WindowState;
 
-/// カウントダウンの秒数。
+/// The number of seconds of the countdown.
 pub const COUNTDOWN_SECONDS: u32 = 60;
 
-/// Win32 非依存の台帳本体。
+/// The Win32-independent body of the ledger.
 #[derive(Debug, Default)]
 pub struct Ledger {
-    /// 処理中の窓（ハンドル値）。
+    /// The windows that are processing (handle values).
     busy: HashSet<isize>,
-    /// 処理中のまま壊れた窓の数（モジュールコメント）。ハンドル値の集合に残さず数で持つ——
-    /// 壊れた窓のハンドル値は新しい窓に再利用されうるので、集合に残すとその窓の書き込みで
-    /// 消えてしまう。
+    /// The number of windows destroyed while processing (module comment). Held as a count, not
+    /// left in the set of handle values — a destroyed window's handle value may be reused by a
+    /// new window, and if it were left in the set it would be erased by that window's write.
     orphaned: usize,
-    /// 窓が処理中へ入った回数（減らない）。カウントダウンは開いた時点の値を控え、変わって
-    /// いたら「その間にジョブが走った」とみなす——1 秒の見直しの間に始まって終わる短い
-    /// ジョブ（リネーム等）は、見直しの時点では落ち着いて見えるため、状態だけでは拾えない。
+    /// The number of times a window entered processing (never decreases). The countdown notes the
+    /// value at the time it opened, and if it has changed regards it as "a job ran in the
+    /// meantime" — a short job (a rename, etc.) that starts and ends within the 1-second re-check
+    /// looks settled at the time of the re-check, so the state alone cannot catch it.
     generation: u64,
     reservation: FinishAction,
 }
 
 impl Ledger {
-    /// 窓の「処理中」を書き、**この書き込みで全窓が落ち着いた**かを返す。
+    /// Writes a window's "processing" and returns whether **this write settled all windows**.
     pub fn set_busy(&mut self, window: isize, busy: bool) -> bool {
         let was_idle = self.all_idle();
         if busy {
@@ -84,10 +92,12 @@ impl Ledger {
         !was_idle && self.all_idle()
     }
 
-    /// 壊れる窓を台帳から外す。処理中だった窓は孤児として数え、`true` を返す。
+    /// Removes a window that is being destroyed from the ledger. A window that was processing is
+    /// counted as an orphan, and `true` is returned.
     ///
-    /// **この呼び出しで落ち着いた状態へ遷移することは無い**——処理中でなかった窓を外しても
-    /// 全体は変わらず、処理中だった窓は孤児として残る。
+    /// **This call never makes a transition to the settled state** — removing a window that was
+    /// not processing changes nothing overall, and a window that was processing remains as an
+    /// orphan.
     pub fn forget(&mut self, window: isize) -> bool {
         let orphaned = self.busy.remove(&window);
         if orphaned {
@@ -96,14 +106,16 @@ impl Ledger {
         orphaned
     }
 
-    /// この窓が処理中か。
+    /// Whether this window is processing.
     pub fn is_busy(&self, window: isize) -> bool {
         self.busy.contains(&window)
     }
 
-    /// 窓の「処理中」を書き、遷移を返す。`window_settled` は**この窓が**処理中から落ち着いた
-    /// 書き込みだけで真（注意喚起, #2669）——落ち着いたままの書き直し（列の進行・再列挙のたびに
-    /// 呼ばれる）では鳴らさない。`all_settled` は [`set_busy`](Self::set_busy) の戻り値と同じ。
+    /// Writes a window's "processing" and returns the transition. `window_settled` is true only
+    /// for a write in which **this window** settled from processing (attention, #2669) — it does
+    /// not fire on a rewrite that stays settled (called on every advance of the sequence and every
+    /// re-listing). `all_settled` is the same as the return value of
+    /// [`set_busy`](Self::set_busy).
     pub fn transition(&mut self, window: isize, busy: bool) -> BusyTransition {
         let was_busy = self.is_busy(window);
         let all_settled = self.set_busy(window, busy);
@@ -113,12 +125,13 @@ impl Ledger {
         }
     }
 
-    /// 全窓が落ち着いていて、孤児になったジョブも無いか。
+    /// Whether all windows are settled and there are no orphaned jobs either.
     pub fn all_idle(&self) -> bool {
         self.busy.is_empty() && self.orphaned == 0
     }
 
-    /// 処理中のまま壊れた窓があったか（このプロセスでは予約が発火しない）。
+    /// Whether there has been a window destroyed while processing (the reservation does not fire
+    /// in this process).
     pub fn has_orphans(&self) -> bool {
         self.orphaned > 0
     }
@@ -136,20 +149,21 @@ impl Ledger {
     }
 }
 
-/// [`Ledger::transition`] の結果。
+/// The result of [`Ledger::transition`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BusyTransition {
-    /// この窓が処理中から落ち着いた。
+    /// This window settled from processing.
     pub window_settled: bool,
-    /// この書き込みで全窓が落ち着いた。
+    /// This write settled all windows.
     pub all_settled: bool,
 }
 
 thread_local! {
-    /// UI スレッドの台帳。全窓が同じ UI スレッドに乗る（#798）。
+    /// The UI thread's ledger. All windows ride on the same UI thread (#798).
     static LEDGER: RefCell<Ledger> = RefCell::new(Ledger::default());
-    /// 予約を映すコンボ（進捗ダイアログの「完了時」）のハンドル値。予約が変わったら全部へ
-    /// 映す——どのダイアログで変えても、他のダイアログの表示が古いまま残らないように。
+    /// The handle values of the combos that mirror the reservation ("When done:" in the progress
+    /// dialog). When the reservation changes it is mirrored to all of them — so that, whichever
+    /// dialog changes it, the other dialogs' displays do not stay stale.
     static COMBOS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -157,28 +171,28 @@ fn with<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
     LEDGER.with(|l| f(&mut l.borrow_mut()))
 }
 
-/// いまの予約。
+/// The current reservation.
 pub fn reservation() -> FinishAction {
     with(|l| l.reservation())
 }
 
-/// 全窓が落ち着いているか。
+/// Whether all windows are settled.
 pub fn all_idle() -> bool {
     with(|l| l.all_idle())
 }
 
-/// 処理中のまま壊れた窓があったか（[`Ledger::has_orphans`]）。
+/// Whether there has been a window destroyed while processing ([`Ledger::has_orphans`]).
 pub fn has_orphans() -> bool {
     with(|l| l.has_orphans())
 }
 
-/// 窓が処理中へ入った回数（[`Ledger::generation`]）。
+/// The number of times a window entered processing ([`Ledger::generation`]).
 pub fn generation() -> u64 {
     with(|l| l.generation())
 }
 
-/// 残っている主窓のどれか（`except` 以外）へトーストを投函する。予約を取り消したことを、
-/// 取り消しの原因になった窓が消えていても知らせるため。
+/// Posts a toast to any of the remaining main windows (other than `except`). So that the user is
+/// told the reservation was canceled even if the window that caused the cancellation is gone.
 pub fn notify_other_window(except: HWND, message: String) {
     if let Some(target) = crate::presentation::windows::window_registry::all()
         .into_iter()
@@ -188,33 +202,35 @@ pub fn notify_other_window(except: HWND, message: String) {
     }
 }
 
-/// 予約を変え、登録済みのコンボすべてへ映す（`CB_SETCURSEL` は `CBN_SELCHANGE` を起こさない
-/// ので、映した先から再び予約が書かれることはない）。
+/// Changes the reservation and mirrors it to all the registered combos (`CB_SETCURSEL` does not
+/// raise `CBN_SELCHANGE`, so the reservation is not written again from where it was mirrored).
 pub fn set_reservation(action: FinishAction) {
     with(|l| l.set_reservation(action));
     log::info!("finish action: reservation = {action:?}");
     let combos = COMBOS.with(|c| c.borrow().clone());
     for raw in combos {
         let combo = HWND(raw as *mut _);
-        // SAFETY: 登録時に作った子コントロール。破棄済みかは `IsWindow` で確かめる。
+        // SAFETY: a child control created at registration. Whether it has been destroyed is
+        // checked with `IsWindow`.
         if unsafe { IsWindow(Some(combo)) }.as_bool() {
             select_in_combo(combo, action);
         }
     }
 }
 
-/// コンボへ選択肢を詰め、いまの予約を選ぶ。
+/// Fills the combo with choices and selects the current reservation.
 ///
-/// **この機で使えない操作は載せない**（休止ファイルの無い機の「休止状態」など）。コンボの
-/// 項目は個別に無効化できないので、載せると選べてしまい、0 秒の時点で失敗する。そのため
-/// 項目の位置と [`FinishAction::ALL`] の位置は一致しない——項目には `ALL` での位置を
-/// アイテムデータとして持たせ、読み書きはそれで行う。
+/// **Operations that cannot be used on this machine are not added** (for example "Hibernate" on a
+/// machine with no hibernation file). Combo items cannot be disabled individually, so adding one
+/// would let it be chosen and fail at the 0-second mark. For that reason the position of an item
+/// and the position in [`FinishAction::ALL`] do not match — each item carries its position in
+/// `ALL` as item data, and reading and writing go through that.
 pub fn fill_combo(combo: HWND, label: impl Fn(FinishAction) -> String) {
     for action in FinishAction::ALL {
         if !crate::infrastructure::power::is_available(action) {
             continue;
         }
-        // SAFETY: 呼び出し側が作ったコンボ。文字列は呼び出しの間だけ有効。
+        // SAFETY: a combo the caller created. The string is valid only during the call.
         unsafe {
             let text = HSTRING::from(label(action));
             let index = SendMessageW(
@@ -237,9 +253,9 @@ pub fn fill_combo(combo: HWND, label: impl Fn(FinishAction) -> String) {
     select_in_combo(combo, reservation());
 }
 
-/// コンボで `action` の項目を選ぶ。載っていなければ何も選ばない。
+/// Selects the item for `action` in the combo. Selects nothing if it is not listed.
 pub fn select_in_combo(combo: HWND, action: FinishAction) {
-    // SAFETY: 生存中のコンボへの問い合わせと選択。
+    // SAFETY: a query and selection on a live combo.
     unsafe {
         let count = SendMessageW(combo, CB_GETCOUNT, None, None).0;
         let position = (0..count.max(0)).find(|&i| {
@@ -251,9 +267,9 @@ pub fn select_in_combo(combo: HWND, action: FinishAction) {
     }
 }
 
-/// コンボでいま選ばれている操作。
+/// The operation currently selected in the combo.
 pub fn combo_selection(combo: HWND) -> Option<FinishAction> {
-    // SAFETY: 生存中のコンボへの問い合わせ。
+    // SAFETY: a query on a live combo.
     unsafe {
         let index = SendMessageW(combo, CB_GETCURSEL, None, None).0;
         if index == CB_ERR as isize {
@@ -264,22 +280,23 @@ pub fn combo_selection(combo: HWND) -> Option<FinishAction> {
     }
 }
 
-/// 予約を映すコンボを登録する（進捗ダイアログの `on_create`）。
+/// Registers a combo that mirrors the reservation (the progress dialog's `on_create`).
 pub fn register_combo(combo: HWND) {
     COMBOS.with(|c| c.borrow_mut().push(combo.0 as isize));
 }
 
-/// コンボの登録を外す（進捗ダイアログの `on_destroy`）。
+/// Unregisters a combo (the progress dialog's `on_destroy`).
 pub fn unregister_combo(combo: HWND) {
     COMBOS.with(|c| c.borrow_mut().retain(|raw| *raw != combo.0 as isize));
 }
 
-/// 窓の「処理中」を `WindowState` から読み直して台帳へ書く。
+/// Re-reads a window's "processing" from its `WindowState` and writes it to the ledger.
 ///
-/// この書き込みで全窓が落ち着き、予約があれば、この窓へ [`AppMessage::CheckFinishAction`]
-/// を投函する。**その場でカウントダウンを出さない**——ここは完了処理や列の判定の途中で、
-/// その残り（次のステップの投入・再列挙）より先に判定を確定させないため。投函先で
-/// もう一度確かめる。
+/// If this write settled all windows and there is a reservation, an
+/// [`AppMessage::CheckFinishAction`] is posted to this window. **The countdown is not shown on the
+/// spot** — this runs in the middle of completion handling or the sequence's decision, and the
+/// decision must not be finalized ahead of the rest of it (submitting the next step, re-listing).
+/// It is checked again at the destination of the post.
 pub fn sync_window(state: &WindowState) {
     let Some(window) = state.ui.main_window else {
         return;
@@ -292,8 +309,9 @@ pub fn sync_window(state: &WindowState) {
     if all_settled && reservation().is_reserved() {
         post_app_message(window, AppMessage::CheckFinishAction);
     }
-    // 注意喚起（#2669）は**この窓の**遷移で鳴らす（全窓ではない——別の窓が処理中でも、この窓の
-    // 完了は知らせる）。予約と同じく投函し、配送先で「まだ落ち着いているか」を確かめ直す。
+    // Attention (#2669) is raised on **this window's** transition (not all windows — even if
+    // another window is processing, this window's completion is announced). Like the reservation,
+    // it is posted, and "is it still settled" is checked again at the delivery target.
     if window_settled {
         post_app_message(
             window,
@@ -304,17 +322,18 @@ pub fn sync_window(state: &WindowState) {
     }
 }
 
-/// 窓が処理中か（注意喚起の配送先での確かめ直し, #2669）。
+/// Whether the window is processing (the re-check at the attention delivery target, #2669).
 pub fn window_busy(window: HWND) -> bool {
     with(|l| l.is_busy(window.0 as isize))
 }
 
-/// 壊れる窓を台帳から外す（`WM_DESTROY`）。処理中のまま壊れた窓は孤児として残す
-/// （[`Ledger::forget`]）ので、ここから見直しを投函することは無い。
+/// Removes a window that is being destroyed from the ledger (`WM_DESTROY`). A window destroyed
+/// while processing is left as an orphan ([`Ledger::forget`]), so no re-check is posted from here.
 ///
-/// 孤児が出たら、このプロセスでは予約が発火しない。**予約を外して全コンボの表示を事実に
-/// 合わせ、残っている窓へ知らせる**——表示だけ「シャットダウン」のまま残すと、利用者は
-/// 予約が生きていると信じて離席する。
+/// Once an orphan appears, the reservation does not fire in this process. **Withdraw the
+/// reservation, bring all the combos' displays in line with the facts, and tell the remaining
+/// windows** — if only the display stayed at "Shut down", the user would believe the reservation
+/// is alive and walk away.
 pub fn forget_window(window: HWND) {
     if !with(|l| l.forget(window.0 as isize)) {
         return;
@@ -329,34 +348,36 @@ pub fn forget_window(window: HWND) {
     }
 }
 
-/// どれかの主窓がモーダルで無効化されているか。
+/// Whether any main window is disabled by a modal.
 ///
-/// 利用者の判断を待つ画面（エラー・転送レポート・同期のプレビュー等）は owner の主窓を
-/// 無効化する。その間はカウントダウンを進めない（推奨 B）。
+/// A screen that waits for the user's decision (an error, a transfer report, a sync preview, etc.)
+/// disables its owner's main window. The countdown does not advance meanwhile (Recommendation B).
 pub fn any_main_window_disabled() -> bool {
     crate::presentation::windows::window_registry::all()
         .into_iter()
-        // SAFETY: 台帳の窓は生存中の主窓。
+        // SAFETY: the windows in the ledger are live main windows.
         .any(|w| unsafe { !IsWindowEnabled(w).as_bool() })
 }
 
-/// カウントダウンの 1 秒ごとの判定。
+/// The decision at each second of the countdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
-    /// 予約が外れた、またはジョブが再び走り出した。窓を閉じて待ちへ戻る（予約は残す）。
+    /// The reservation was withdrawn, or a job started running again. Close the window and go back
+    /// to waiting (the reservation is kept).
     Abort,
-    /// モーダルが開いている。秒数を進めない。
+    /// A modal is open. The seconds do not advance.
     Pause,
-    /// 1 秒進めた。残り秒数。
+    /// Advanced by 1 second. The remaining seconds.
     Continue(u32),
-    /// 0 に達した。実行する。
+    /// Reached 0. Execute.
     Execute,
 }
 
-/// `remaining` 秒が残っている状態で 1 秒経ったときの判定（純関数）。
+/// The decision when 1 second has passed with `remaining` seconds left (a pure function).
 ///
-/// 見る順は「止める理由 → 待つ理由 → 進める」。ジョブが走り出したのにモーダルがあるからと
-/// 待ち続けると、ジョブが終わる前にモーダルが閉じた瞬間に実行へ進みうる。
+/// The order of looking is "reasons to stop → reasons to wait → advance". If it kept waiting
+/// because a modal exists although a job started running, it could proceed to execution the
+/// moment the modal closes, before the job ends.
 pub fn tick_decision(remaining: u32, reserved: bool, idle: bool, modal_open: bool) -> Tick {
     if !reserved || !idle {
         return Tick::Abort;
@@ -390,9 +411,9 @@ mod tests {
         let mut ledger = Ledger::default();
         assert!(!ledger.set_busy(1, true));
         assert!(!ledger.set_busy(2, true));
-        assert!(!ledger.set_busy(1, false), "窓 2 がまだ処理中");
+        assert!(!ledger.set_busy(1, false), "window 2 is still processing");
         assert!(!ledger.all_idle());
-        assert!(ledger.set_busy(2, false), "最後の窓が落ち着いた");
+        assert!(ledger.set_busy(2, false), "the last window settled");
         assert!(ledger.all_idle());
     }
 
@@ -401,14 +422,18 @@ mod tests {
         let mut ledger = Ledger::default();
         assert!(
             !ledger.set_busy(1, false),
-            "最初から落ち着いている窓は遷移しない"
+            "a window that was settled from the start does not make a transition"
         );
         ledger.set_busy(1, true);
         assert!(ledger.set_busy(1, false));
-        assert!(!ledger.set_busy(1, false), "2 度目の書き込みは遷移しない");
+        assert!(
+            !ledger.set_busy(1, false),
+            "the second write does not make a transition"
+        );
     }
 
-    /// 注意喚起（#2669）は窓ごとに判定する。別の窓が処理中でも、この窓の遷移は報告する。
+    /// Attention (#2669) is decided per window. Even if another window is processing, this
+    /// window's transition is reported.
     #[test]
     fn a_window_settles_while_another_is_busy() {
         let mut ledger = Ledger::default();
@@ -420,7 +445,7 @@ mod tests {
                 window_settled: true,
                 all_settled: false
             },
-            "窓 2 が処理中でも窓 1 の遷移は報告する"
+            "window 1's transition is reported even though window 2 is processing"
         );
         assert_eq!(
             ledger.transition(2, false),
@@ -431,24 +456,31 @@ mod tests {
         );
     }
 
-    /// 遷移でない書き込み（落ち着いたまま・処理中のまま・処理中へ入る）では鳴らさない。
-    /// `sync_window` は列の進行や再列挙のたびに呼ばれるので、ここが崩れると点滅が繰り返される。
+    /// It does not fire on writes that are not transitions (staying settled, staying processing,
+    /// entering processing). `sync_window` is called on every advance of the sequence and every
+    /// re-listing, so if this breaks the flashing repeats.
     #[test]
     fn only_busy_to_idle_settles_a_window() {
         let mut ledger = Ledger::default();
         assert!(
             !ledger.transition(1, false).window_settled,
-            "最初から落ち着いている"
+            "settled from the start"
         );
-        assert!(!ledger.transition(1, true).window_settled, "処理中へ入る");
-        assert!(!ledger.transition(1, true).window_settled, "処理中のまま");
+        assert!(
+            !ledger.transition(1, true).window_settled,
+            "entering processing"
+        );
+        assert!(
+            !ledger.transition(1, true).window_settled,
+            "staying processing"
+        );
         assert!(
             ledger.transition(1, false).window_settled,
-            "処理中→落ち着いた"
+            "processing -> settled"
         );
         assert!(
             !ledger.transition(1, false).window_settled,
-            "落ち着いたままの書き直し"
+            "a rewrite that stays settled"
         );
     }
 
@@ -461,16 +493,21 @@ mod tests {
         assert_eq!(
             ledger.generation(),
             start + 1,
-            "処理中のままの書き直しは数えない"
+            "a rewrite that stays processing is not counted"
         );
         ledger.set_busy(1, false);
-        assert_eq!(ledger.generation(), start + 1, "落ち着く側は数えない");
+        assert_eq!(
+            ledger.generation(),
+            start + 1,
+            "the settling side is not counted"
+        );
         ledger.set_busy(1, true);
         assert_eq!(ledger.generation(), start + 2);
     }
 
-    /// 孤児が出たら予約を外し、全コンボの表示を事実に合わせる（表示だけ残すと、利用者は
-    /// 予約が生きていると信じて離席する）。
+    /// When an orphan appears, the reservation is withdrawn and all the combos' displays are
+    /// brought in line with the facts (if only the display stayed, the user would believe the
+    /// reservation is alive and walk away).
     #[test]
     fn orphaning_a_window_withdraws_the_reservation() {
         reset_for_test();
@@ -492,25 +529,30 @@ mod tests {
         assert!(ledger.all_idle());
     }
 
-    /// 処理中のまま壊れた窓のジョブは走り続ける（`JobManager` は止めない）のに、完了は
-    /// もう数えられない。外して落ち着いた扱いにすると、その書き込み中に電源を落とす。
+    /// The jobs of a window destroyed while processing keep running (`JobManager` does not stop
+    /// them), yet their completion can no longer be counted. Treating the window as settled once
+    /// removed would cut the power in the middle of that writing.
     #[test]
     fn destroying_a_busy_window_keeps_the_process_busy() {
         let mut ledger = Ledger::default();
         ledger.set_busy(1, true);
         ledger.set_busy(2, true);
         ledger.set_busy(2, false);
-        assert!(ledger.forget(1), "処理中の窓は孤児として数える");
+        assert!(
+            ledger.forget(1),
+            "a window that was processing is counted as an orphan"
+        );
         assert!(
             !ledger.all_idle(),
-            "孤児のジョブがあるのに落ち着いた扱いになった"
+            "treated as settled although there is an orphaned job"
         );
 
-        // 壊れた窓のハンドル値が新しい窓に再利用されても、孤児は消えない。
+        // Even if the destroyed window's handle value is reused by a new window, the orphan does
+        // not disappear.
         assert!(!ledger.set_busy(1, true));
         assert!(
             !ledger.set_busy(1, false),
-            "再利用された窓の書き込みで落ち着いた"
+            "settled by the write of the reused window"
         );
         assert!(!ledger.all_idle());
     }
@@ -531,7 +573,7 @@ mod tests {
         assert_eq!(
             tick_decision(30, true, false, true),
             Tick::Abort,
-            "止める理由は待つ理由より先に見る"
+            "reasons to stop are looked at before reasons to wait"
         );
     }
 
@@ -541,7 +583,7 @@ mod tests {
         assert_eq!(
             tick_decision(1, true, true, true),
             Tick::Pause,
-            "残り 1 秒でもモーダルがあれば実行しない"
+            "does not execute while a modal exists, even with 1 second left"
         );
     }
 
@@ -563,7 +605,7 @@ mod tests {
         state.ui.main_window = Some(window);
         state.ui.command_sequence = Some(CommandSequence::new(Vec::new(), window));
         sync_window(&state);
-        assert!(!all_idle(), "列が走っている窓は処理中");
+        assert!(!all_idle(), "a window running a sequence is processing");
 
         state.ui.command_sequence = None;
         sync_window(&state);
@@ -571,8 +613,8 @@ mod tests {
         reset_for_test();
     }
 
-    /// 列（#1536）のステップの合間はジョブの件数が 0 でも窓は処理中——注意喚起（#2669）が
-    /// ステップごとに鳴らない根拠。
+    /// Between the steps of a sequence (#1536) the window is processing even if the job count is
+    /// 0 — the grounds for attention (#2669) not firing at every step.
     #[test]
     fn a_running_sequence_keeps_the_window_busy_between_steps() {
         use crate::presentation::windows::window_state::CommandSequence;
@@ -587,10 +629,7 @@ mod tests {
         sync_window(&state);
         state.ui.processing_tasks_count = 0;
         sync_window(&state);
-        assert!(
-            window_busy(window),
-            "ステップの合間に落ち着いた扱いになった"
-        );
+        assert!(window_busy(window), "treated as settled between steps");
 
         state.ui.command_sequence = None;
         sync_window(&state);

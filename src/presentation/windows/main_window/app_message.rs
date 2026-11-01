@@ -1,14 +1,18 @@
-//! 全 WM_APP カスタムメッセージを単一の型付き enum + 単一ディスパッチへ集約する基盤 (#685)。
+//! The foundation that consolidates every WM_APP custom message into a single typed enum and a
+//! single dispatch (#685).
 //!
-//! UI スレッド ⇄ バックグラウンドスレッド間の通知は、従来オフセット定数・別名 `pub const`・
-//! 受信関数内のローカル変数に分散した個別の `WM_APP + offset` メッセージで行っていた。本モジュールは
-//! それらを [`AppMessage`] の各バリアントへ内包し、[`WM_APP_DISPATCH`] 1 本で搬送する。
+//! Notifications between the UI thread and background threads used to be sent as individual
+//! `WM_APP + offset` messages scattered across offset constants, alias `pub const`s and local
+//! variables inside the receiving functions. This module wraps them in the variants of
+//! [`AppMessage`] and carries them all through the single [`WM_APP_DISPATCH`].
 //!
-//! 搬送規約: `WM_APP_DISPATCH` の `LPARAM` は常に `Box::into_raw(Box<AppMessage>)` の生ポインタ、
-//! `WPARAM` は未使用 (`0`)。送信は [`post_app_message`]（`PostMessageW`・非同期）または
-//! [`send_app_message`]（`SendMessageW`・同期）で行い、受信側 `app_messages::handle` が
-//! [`from_lparam`] で所有権をちょうど 1 回だけ回収する。搬送物が単一型 `Box<AppMessage>` に
-//! 揃うため、送信失敗時の自己回収が monomorphic な 1 本で済み、キャスト型消去の危険が消える。
+//! Transport convention: the `LPARAM` of `WM_APP_DISPATCH` is always the raw pointer of
+//! `Box::into_raw(Box<AppMessage>)`, and `WPARAM` is unused (`0`). Sending is done with
+//! [`post_app_message`] (`PostMessageW`, asynchronous) or [`send_app_message`] (`SendMessageW`,
+//! synchronous), and the receiving side `app_messages::handle` takes the ownership back with
+//! [`from_lparam`] exactly once. Because everything carried is the single type
+//! `Box<AppMessage>`, the self-reclaim on a failed send needs just one monomorphic function, and
+//! the danger of type-erasing casts disappears.
 
 use crate::application::job_manager::{
     DuplicateNameResolvedPayload, FolderSizeUpdate, InfoMetadataPayload, JobId, ListDirCompletion,
@@ -23,18 +27,20 @@ use crate::presentation::windows::file_operation_notifier::{CompletePayload, Pro
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageW, WM_APP};
 
-/// 集約後の唯一のカスタムメッセージ ID。旧オフセット 1〜44 は全廃し、この 1 本へ集約する。
-/// `WM_APP + 0` は旧定義（オフセットは 1 以上）と衝突せず、`AuthWaitDialog` 専用の
-/// `WM_APP + 99` とも無衝突。
+/// The only custom message ID after consolidation. The old offsets 1 to 44 are all abolished and
+/// folded into this one. `WM_APP + 0` does not collide with the old definitions (their offsets
+/// were 1 or more) nor with the `WM_APP + 99` dedicated to `AuthWaitDialog`.
 pub const WM_APP_DISPATCH: u32 = WM_APP;
 
-/// UI スレッドが処理する全アプリケーションメッセージ。1 バリアント = 1 通知種別で、
-/// ペイロードをバリアントに内包する。追加は本 enum へのバリアント追加のみで済み、
-/// `app_messages::handle` の `match` 網羅性チェックが処理漏れをコンパイルエラー化する。
+/// Every application message the UI thread handles. One variant = one notification kind, and the
+/// payload is wrapped in the variant. Adding a message needs only a new variant in this enum, and
+/// the `match` exhaustiveness check of `app_messages::handle` turns a missed handler into a
+/// compile error.
 pub enum AppMessage {
-    // --- ジョブ / 通知（背景ワーカー → UI, PostMessageW, ペイロード内包）---
-    // 箱に入れるのは他のバリアントとの大きさの差を詰めるため（#2531 で `TransferUndoInfo` が
-    // 配下の着地を持ち、`clippy::large_enum_variant` の閾値を超えた）。
+    // --- Jobs / notifications (background worker -> UI, PostMessageW, payload wrapped) ---
+    // The payload is boxed to close the size gap with the other variants (in #2531
+    // `TransferUndoInfo` came to hold the landings under it and exceeded the threshold of
+    // `clippy::large_enum_variant`).
     FileOpComplete(Box<CompletePayload>),
     FileOpProgress(ProgressPayload),
     FileOpCancel {
@@ -44,144 +50,169 @@ pub enum AppMessage {
     ListDirPartial(ListDirPartial),
     RoleResolved(RoleResolvedPayload),
     SortDone(SortDoneCompletion),
-    /// メタデータ全件走査（#1385）の完了。完了時に 1 回だけ届く。`Tab.metadata_scan` の JobId と
-    /// 一致しないもの（移動・タブ閉鎖・モデル差し替え後）は捨てる。
+    /// The full metadata scan (#1385) has finished. It arrives exactly once, on completion. One
+    /// whose JobId does not match `Tab.metadata_scan` (after a navigation, a tab close or a model
+    /// swap) is dropped.
     MetadataScanned(MetadataScanCompletion),
-    /// 選択ファイルのプレビュー生成完了（#795）。`target` の世代が現在の選択と一致するときだけ採用する。
+    /// The preview of the selected file has been generated (#795). It is adopted only when the
+    /// generation of `target` matches the current selection.
     PreviewReady(PreviewReadyPayload),
-    /// 詳細タブの選択項目メタデータの読み取り完了（#1507）。`target` の世代が現在と一致するときだけ採用する。
+    /// The metadata of the selected item for the Details tab has been read (#1507). It is adopted
+    /// only when the generation of `target` matches the current one.
     InfoMetadataReady(InfoMetadataPayload),
-    /// リンクファイル（`.lnk` / `.url`）の参照先解決完了（#1054 / #1055 / #1062）。フォルダーと
-    /// クラウドの場所はペイン内で遷移し、リンク切れは通知する。ファイル参照先の扱いは種別で
-    /// 分かれ、`.lnk` は引数・作業ディレクトリを保つためリンク自体をシェルへ渡す（リモート FS
-    /// 上ならシェルへ渡せないので、解決済みローカルパスを実行する, #1062）。`.url` はクラウド上の
-    /// ファイルなら Office URI（#1063）、一般 Web URL ならブラウザーへ渡す。
-    /// 解決中に移動していれば結果は捨てる。
+    /// The target of a link file (`.lnk` / `.url`) has been resolved (#1054 / #1055 / #1062). A
+    /// folder or a cloud location is navigated to within the pane, and a broken link is
+    /// reported. A file target is handled by kind: for a `.lnk` the link itself is handed to the
+    /// shell to keep its arguments and working directory (on a remote FS it cannot be handed to
+    /// the shell, so the resolved local path is run, #1062). For a `.url`, a file on a cloud is
+    /// opened through an Office URI (#1063) and an ordinary Web URL is handed to the browser.
+    /// If the user has navigated away during the resolution, the result is dropped.
     ShortcutResolved(ShortcutResolvedPayload),
-    /// 複製の一意名解決完了（#1087）。受け取ってから複製の入力ダイアログを開く。解決中に
-    /// 移動していれば結果は捨てる（今いる場所と無関係なダイアログを開かない）。
+    /// The unique name for a duplicate has been resolved (#1087). Once received, the input dialog
+    /// of the duplicate is opened. If the user has navigated away during the resolution, the
+    /// result is dropped (a dialog unrelated to where the user is now is not opened).
     DuplicateNameResolved(DuplicateNameResolvedPayload),
-    /// フォルダーサイズ計算（#39）の途中経過・完了・中断。走査は数十秒かかりうるので、
-    /// 完了だけでなく途中経過も同じバリアントで届く（`phase` で区別する）。in-flight の
-    /// `JobId` と一致しないものは古い要求の残りなので捨てる。
+    /// Progress, completion and abort of the folder size calculation (#39). The scan can take tens
+    /// of seconds, so progress arrives through the same variant as completion (told apart by
+    /// `phase`). One that does not match the in-flight `JobId` is the leftover of an old request
+    /// and is dropped.
     FolderSizeUpdate(FolderSizeUpdate),
-    /// フォルダーサイズキャッシュ（#1415）の陳腐化確認（#2327）で、直接 stat した mtime が記録と
-    /// 食い違った行。stat は SMB で数十秒ブロックしうるので背景で取り、ここで UI へ戻す。
-    /// 投入元のタブが移動していてもキャッシュの無効化は行う（表示だけ照合で絞る）。
+    /// A row where the mtime obtained by a direct stat disagrees with the record, found by the
+    /// staleness check (#2327) of the folder size cache (#1415). A stat can block for tens of
+    /// seconds on SMB, so it is taken in the background and returned to the UI here. The cache is
+    /// invalidated even if the tab it was submitted from has navigated away (only the display is
+    /// narrowed by matching).
     FolderSizeCacheChecked(
         crate::presentation::windows::window_state::folder_size_controller::FolderSizeCheckResult,
     ),
-    /// 別の窓の陳腐化確認（#2327）が無効化した位置のキー（`location_match_key`）。この窓で同じ
-    /// 記録を `≈` で出している行の表示と比較キーを外す（キャッシュはプロセス内で共有）。
+    /// The keys (`location_match_key`) of the locations that the staleness check (#2327) of
+    /// another window invalidated. This window removes the display and the comparison key of the
+    /// rows that show the same record with `≈` (the cache is shared within the process).
     FolderSizeCacheDiscarded(Vec<String>),
     TreeExpandComplete(TreeExpansionCompletion),
     VirtualMoveDelete(VirtualMoveDeletePayload),
 
-    /// 仮想エントリ（外部 D&D / クリップボードコピー）の収集が失敗した（#1521）。
+    /// The collection of virtual entries (external D&D / clipboard copy) failed (#1521).
     ///
-    /// 収集は背景スレッドで走るため、失敗を見られるのはそこだけになる。同期実装では呼び出し側が
-    /// その場で `Err` を見て警告トーストを出していたので、代わりにこのメッセージで戻して同じ
-    /// 警告を出す。キャンセル（ドロップされずに終わったドラッグなど）では飛ばさない。
+    /// The collection runs on a background thread, so that is the only place where the failure
+    /// can be seen. In the synchronous implementation the caller looked at the `Err` on the spot
+    /// and showed a warning toast, so this message returns the failure to show the same warning.
+    /// It is not sent on a cancel (such as a drag that ended without a drop).
     VirtualEntriesFailed,
 
-    /// アイテム状態オーバーレイ（#479）の走査完了。`dir_key` は走査したフォルダー
-    /// （[`dir_key`](crate::presentation::itemviews::overlay_badges::dir_key)）で、走査中に
-    /// 移動していれば結果は捨てる（今どのタブも表示していないフォルダーの状態は誰も見ない）。
+    /// The scan for the item-state overlay (#479) has finished. `dir_key` is the scanned folder
+    /// ([`dir_key`](crate::presentation::itemviews::overlay_badges::dir_key)), and if the user
+    /// has navigated away during the scan the result is dropped (nobody looks at the state of a
+    /// folder that no tab is showing now).
     ///
-    /// 中身は `Box` で運ぶ。1 フォルダーぶんの状態表は他バリアントより大きくなりうるため
-    /// （enum 全体のサイズが引きずられる）。
+    /// The content is carried in a `Box`. The state table of one folder can be larger than the
+    /// other variants (it would drag up the size of the whole enum).
     OverlayStatesScanned {
         dir_key: String,
         states: Box<crate::application::overlay_provider::OverlayStates>,
     },
 
-    /// ステータスバーのディスク空き容量の問い合わせ完了（#1192）。`GetDiskFreeSpaceExW` は
-    /// コールドなマップネットワークドライブで実測 5.8 秒かかるため背景スレッドで走らせ、
-    /// 結果をここで受け取る。`query` は問い合わせ先のパスで、受信時の現在パスと一致するときだけ
-    /// 採用する（問い合わせ中に移動していれば捨てる）。取得できなければ `value` は `None`。
+    /// The query for the free disk space of the status bar has finished (#1192).
+    /// `GetDiskFreeSpaceExW` measured 5.8 seconds on a cold mapped network drive, so it runs on a
+    /// background thread and the result is received here. `query` is the path that was queried,
+    /// and the result is adopted only when it matches the current path at receipt (dropped if the
+    /// user has navigated away during the query). If nothing could be obtained, `value` is
+    /// `None`.
     DiskSpaceProbed {
         query: std::path::PathBuf,
         value: Option<(u64, u64)>,
     },
 
-    /// ホーム画面（#681）の中身の収集完了。ドライブ列挙・ピンの表示名解決・Recent の `.lnk`
-    /// 解決・アイコン解決・容量取得はいずれもブロックしうるため背景スレッドで集め、結果を
-    /// ここで受け取る。受信時にそのペインがホームを表示していなければ捨てる（移動先と
-    /// 無関係な中身を裏で差し替えない）。
+    /// The collection of the content of the Home screen (#681) has finished. Drive enumeration,
+    /// resolving the display names of pins, resolving the `.lnk` files of Recent, resolving icons
+    /// and getting capacities can all block, so they are gathered on a background thread and the
+    /// result is received here. If that pane is not showing Home at receipt, it is dropped (content
+    /// unrelated to where the pane went is not swapped in behind its back).
     ///
-    /// 中身は `Box` で運ぶ。カード数十枚ぶんの文字列を含み、[`AppMessage`] の他バリアントより
-    /// 大きくなるため（enum 全体のサイズが引きずられる）。
+    /// The content is carried in a `Box`. It holds the strings of dozens of cards and becomes
+    /// larger than the other variants of [`AppMessage`] (it would drag up the size of the whole
+    /// enum).
     HomeContentLoaded {
         pane_index: usize,
         content: Box<crate::presentation::components::home_view::HomeContent>,
     },
 
-    /// 表示中フォルダーの存在確認（#552）の完了（#1198 / #1310）。背景スレッドで走らせ、結果を
-    /// ここで受け取る。`path` は確認した場所で、受信時にそのペインがまだ同じ場所を表示している
-    /// ときだけ採用する（確認中に移動していれば捨てる）。
+    /// The existence check of the displayed folder (#552) has finished (#1198 / #1310). It runs on
+    /// a background thread and the result is received here. `path` is the location that was
+    /// checked, and the result is adopted only when that pane is still showing the same location
+    /// at receipt (dropped if the user has navigated away during the check).
     ///
-    /// 起こし方は監視の有無で 2 通りある。ローカルは 1 秒周期のタイマー、監視を持たない FS
-    /// （クラウド・接続型・アーカイブ）は列挙が終わった直後に 1 回だけ（#1310）。判定と祖先探索は
-    /// どちらも同じ経路を通り、このメッセージで戻る。
+    /// There are two ways to trigger it, depending on whether the FS is watched. For local it is a
+    /// timer with a 1-second period; for an FS without a watch (cloud, connection FS, archive)
+    /// it is once, right after the enumeration ends (#1310). The judgment and the ancestor search
+    /// both go through the same route and return by this message.
     ///
-    /// `fallback` が `Some` なのは「確かに消えていて、遡れる祖先が見つかった」ときだけで、その
-    /// 場合のみ祖先へフォールバックする。健在・判定不能（ネットワーク断など）・祖先も全滅、は
-    /// いずれも `None`＝何もしない。
+    /// `fallback` is `Some` only when "it is certainly gone and an ancestor that can be climbed
+    /// to was found", and only then does it fall back to the ancestor. Alive, undecidable
+    /// (such as a network outage) and even every ancestor lost are all `None` = do nothing.
     FolderExistenceProbed {
         pane_index: usize,
         path: crate::domain::virtual_path::VirtualPath,
         fallback: Option<crate::domain::virtual_path::VirtualPath>,
     },
 
-    // --- ローカルフォルダー監視（infra → UI, PostMessageW）---
+    // --- Local folder watching (infra -> UI, PostMessageW) ---
     FsChanged {
         pane_index: usize,
     },
     TreeFsChanged,
 
-    /// 全監視を今の方針へ張り直す（#1495）。取り外し中のドライブ配下を外す／戻すとき、
-    /// 要求した窓以外の窓へ配る。受け側は `DirWatcherController::reapply_watch_policy`。
-    /// `resync` が真なら、監視を止めていた間の変更も取り込み直す（取り外し失敗で除外を戻すとき）。
+    /// Re-applies the current policy to all watches (#1495). When the drives under removal are
+    /// excluded or restored, it is handed to the windows other than the requesting one. The
+    /// receiving side is `DirWatcherController::reapply_watch_policy`. If `resync` is true, the
+    /// changes made while the watch was stopped are also taken in again (when the exclusion is
+    /// restored because the removal failed).
     ReapplyWatchPolicy {
         resync: bool,
     },
 
-    /// ドライブバー・ツリーから、**押した対象のドライブ**の安全な取り外しを要求する（#1495）。
-    /// `drive` は `E:\` 形式のルート。受け側は `EjectController::start`。`WM_COMMAND` は id しか
-    /// 運べずアクティブペインの現在ドライブを対象にしてしまうため、対象を運ぶこちらを使う。
+    /// Requests the safe removal of **the drive that was clicked** from the drive bar or the tree
+    /// (#1495). `drive` is a root in the `E:\` form. The receiving side is
+    /// `EjectController::start`. `WM_COMMAND` can carry only an id and would target the current
+    /// drive of the active pane, so this one, which carries the target, is used.
     EjectDriveRequested {
         drive: std::path::PathBuf,
     },
 
-    /// フォルダーをドライブ文字へマウントする（`subst` 相当, #1414）。マウントの唯一の入口
-    /// （受け側は `DriveMountController::mount`）。コマンドのポップアップの選択も、一覧の
-    /// 右クリックも、`WM_COMMAND` では対象のフォルダーを運べないのでこれへ合流する。
+    /// Mounts a folder to a drive letter (equivalent to `subst`, #1414). The only entry point of
+    /// mounting (the receiving side is `DriveMountController::mount`). Both the choice in the
+    /// command popup and the right-click in the list merge into this, because `WM_COMMAND`
+    /// cannot carry the target folder.
     MountFolderRequested {
         folder: std::path::PathBuf,
         letter: char,
     },
 
-    /// `letter:` のマウントを解除する（#1414）。解除の唯一の入口（受け側は
-    /// `DriveMountController::unmount`）。ドライブバー・ツリーは押した対象の文字を運ぶ。
+    /// Unmounts `letter:` (#1414). The only entry point of unmounting (the receiving side is
+    /// `DriveMountController::unmount`). The drive bar and the tree carry the letter of the
+    /// target that was clicked.
     UnmountDriveRequested {
         letter: char,
     },
 
-    /// `letter:` のネットワークドライブ（OS のネットワーク接続）を切断する（#1378）。切断の
-    /// 唯一の入口（受け側は `NetworkDriveController::disconnect`）。コマンドも、強制切断の
-    /// 確認（`force = true`）も、ドライブバー・ツリーの右クリックもこれへ合流する。
+    /// Disconnects the network drive (an OS network connection) `letter:` (#1378). The only entry
+    /// point of disconnecting (the receiving side is `NetworkDriveController::disconnect`). The
+    /// command, the confirmation of a forced disconnect (`force = true`) and the right-click on
+    /// the drive bar or the tree all merge into this.
     DisconnectNetworkDriveRequested {
         letter: char,
-        /// 開いているファイルがあっても切る（確認を経たときだけ真）。
+        /// Disconnects even if there are open files (true only after the confirmation).
         force: bool,
-        /// 利用者が確認した接続先（強制切断の確認を経たときだけ `Some`）。今の接続先が
-        /// これと違えば切らない——確認を出している間に同じ文字が別の共有へ割り当て直されると、
-        /// 承諾していない共有を強制で切ってしまう。
+        /// The connection target the user confirmed (`Some` only after the confirmation of a
+        /// forced disconnect). If the current target differs from it, nothing is disconnected —
+        /// if the same letter is reassigned to another share while the confirmation is shown, a
+        /// share the user did not consent to would be disconnected by force.
         expected: Option<String>,
     },
 
-    /// ネットワークドライブの切断（#1378）の結果。背景スレッド（`nf-net-disconnect`）から
-    /// 要求元の窓（閉じていれば生存窓）へ戻す。`remote` は切断前に控えた共有名。
+    /// The result of the disconnection of a network drive (#1378). It is returned from the
+    /// background thread (`nf-net-disconnect`) to the requesting window (a surviving window if it
+    /// has been closed). `remote` is the share name noted before the disconnection.
     NetworkDriveDisconnectFinished {
         letter: char,
         remote: String,
@@ -189,71 +220,85 @@ pub enum AppMessage {
         result: Result<(), crate::infrastructure::network_drive::DisconnectError>,
     },
 
-    /// ドライブの増減を、ツリー・ドライブバー・ホームへ再同期する（#1414）。`subst` を
-    /// 張った/外した窓から他の窓へ配る。受け側は `main_window::lifecycle::refresh_drive_views`
-    /// （`WM_DEVICECHANGE` と同じ関数）。
+    /// Resyncs the tree, the drive bar and Home to the increase or decrease of drives (#1414). It
+    /// is handed from the window that set up or removed a `subst` to the other windows. The
+    /// receiving side is `main_window::lifecycle::refresh_drive_views` (the same function as for
+    /// `WM_DEVICECHANGE`).
     DrivesChanged,
 
-    /// `letter:` の `subst` を外した（#1414）。外した窓から他の窓へ配る。受け側は
-    /// [`DrivesChanged`](Self::DrivesChanged) と同じ再同期に加え、そのドライブを開いていた
-    /// タブを実体のフォルダー `target` 側の同じ場所へ据え直す（`FsInvalidation::UnmountedDrive`）。
+    /// The `subst` of `letter:` was removed (#1414). It is handed from the window that removed it
+    /// to the other windows. In addition to the same resync as
+    /// [`DrivesChanged`](Self::DrivesChanged), the receiving side re-seats the tabs that had that
+    /// drive open at the same location on the side of the real folder `target`
+    /// (`FsInvalidation::UnmountedDrive`).
     DriveUnmounted {
         letter: char,
         target: std::path::PathBuf,
     },
 
-    /// マウント先の空き文字を選ぶポップアップを開く（#1414）。`folder` はマウントするフォルダー。
+    /// Opens the popup that chooses a free letter for the mount (#1414). `folder` is the folder to
+    /// mount.
     ///
-    /// [`ShowPopupMenu`](Self::ShowPopupMenu) と**同じ理由**で投函する（コマンドの経路は
-    /// `&mut WindowState` を握っている）。`PopupMenuKind` は `Copy` でフォルダーを運べないので
-    /// 別のバリアントにしてある（`ShowOpenWithMenu` と同じ）。
+    /// It is posted for the **same reason** as [`ShowPopupMenu`](Self::ShowPopupMenu) (the
+    /// command route holds `&mut WindowState`). `PopupMenuKind` is `Copy` and cannot carry a
+    /// folder, so this is a separate variant (the same as `ShowOpenWithMenu`).
     ShowMountLetterMenu {
         folder: std::path::PathBuf,
     },
 
-    /// ドライブの取り外し要求（#1495）の結果。背景スレッド（`nf-eject`）から要求元の窓
-    /// （閉じていれば生存窓）へ戻す。`drive` は `E:\` 形式のルート。
+    /// The result of the removal request of a drive (#1495). It is returned from the background
+    /// thread (`nf-eject`) to the requesting window (a surviving window if it has been closed).
+    /// `drive` is a root in the `E:\` form.
     DriveEjectFinished {
         drive: std::path::PathBuf,
-        /// 開始時に取り外し中にした文字（同じデバイスの全文字）。失敗時にこれを外す。
+        /// The letters that were marked as being removed at the start (all letters of the same
+        /// device). They are cleared on failure.
         letters: Vec<char>,
         result: Result<(), crate::infrastructure::device_eject::EjectError>,
     },
 
-    /// 一覧へ差分適用する監視イベント（#548）の per-item stat 完了（#1206）。`get_item` は
-    /// ネットワークドライブで実測 12〜20 秒ブロックするため背景スレッドでまとめて取り、判定
-    /// ロジックだけを UI スレッドで回す。
+    /// The per-item stat of a watch event (#548) that is applied to the list as a differential
+    /// update has finished (#1206). `get_item` measured 12 to 20 seconds of blocking on a network
+    /// drive, so the stats are taken together on a background thread and only the judgment logic
+    /// runs on the UI thread.
     ///
-    /// stat 中にペインが移動・タブが切り替わっていれば結果ごと捨てる（今いる場所と無関係な差分を
-    /// 当てない）。ペイロードが運ぶ引換券は「このペインの stat が進行中」の印そのもので、
-    /// **受信側が差分適用を終えてから落とす**。ワーカー側で落とすと、落としてから投函するまでの
-    /// 隙間に次のバッチの stat が始まり、そちらが先に完了するとイベント順序が入れ替わる。
+    /// If the pane navigated or the tab switched during the stat, the result is dropped as a whole
+    /// (a difference unrelated to where the user is now is not applied). The claim ticket that the
+    /// payload carries is itself the mark "a stat of this pane is in progress", and **the
+    /// receiving side drops it after it finishes applying the difference**. If the worker side
+    /// drops it, the stat of the next batch starts in the gap between the drop and the post, and
+    /// if that one completes first the order of the events is swapped.
     FsEventsStatted(crate::presentation::windows::window_state::fs_event_stat::ListStatResult),
 
-    /// 検索結果一覧（`search://`）の追従 (#2250) の背景再照合完了。`get_item` の代わりに
+    /// The background re-matching of the following (#2250) of a search result list (`search://`)
+    /// has finished. Instead of `get_item`,
     /// [`LiveSearchFileSystem::rematch`](crate::domain::live_search::LiveSearchFileSystem::rematch)
-    /// を背景スレッドで回し、判定ロジック（当ててよいか・全体再列挙が要るか）だけを UI スレッドで
-    /// 回す（[`FsEventsStatted`](Self::FsEventsStatted) と同じ形）。
+    /// runs on a background thread, and only the judgment logic (whether to apply it, whether a
+    /// full re-enumeration is needed) runs on the UI thread (the same form as
+    /// [`FsEventsStatted`](Self::FsEventsStatted)).
     SearchEventsRematched(
         crate::presentation::windows::window_state::fs_event_stat::SearchRematchResult,
     ),
 
-    /// ツリーへ差分適用する監視イベント（#549）の per-item stat 完了（#1206）。
-    /// [`AppMessage::FsEventsStatted`] のツリー版で、`batches` は親ディレクトリごとのイベント列。
+    /// The per-item stat of a watch event (#549) that is applied to the tree as a differential
+    /// update has finished (#1206). The tree version of [`AppMessage::FsEventsStatted`];
+    /// `batches` is the sequence of events per parent directory.
     ///
-    /// 適用側は親ノードの在否・展開/ロード済みを毎回引き直すので、stat 中にツリーが動いていれば
-    /// 該当バッチが自然に no-op になる（一覧のような明示の照合は要らない）。
+    /// The applying side looks up again each time whether the parent node exists and whether it
+    /// is expanded / loaded, so if the tree moved during the stat the corresponding batch
+    /// naturally becomes a no-op (the explicit matching of the list is not needed).
     TreeFsEventsStatted(crate::presentation::windows::window_state::fs_event_stat::TreeStatResult),
 
-    // --- 認証（背景 → UI, PostMessageW）。サービス種別 `ServiceType` をペイロードに内包し、
-    //     ログイン成功/失敗・トークン更新成功/失敗の 4 系統を 1 バリアントずつで扱う (#687)。
-    //     従来はサービスごとに個別バリアント（計 22 個）へコピー展開していた。---
+    // --- Authentication (background -> UI, PostMessageW). The service kind `ServiceType` is
+    //     wrapped in the payload, and the four lines of sign-in success / failure and token
+    //     refresh success / failure are each handled by one variant (#687). It used to be
+    //     copied out into separate variants per service (22 in total). ---
     LoginSuccess(ServiceType),
     LoginError(ServiceType, AppError),
     TokenRefreshed(ServiceType),
     TokenRefreshFailed(ServiceType, AppError),
 
-    // --- 同期メッセージ（SendMessageW）---
+    // --- Synchronous messages (SendMessageW) ---
     KeyEvent {
         vkey: u16,
     },
@@ -265,15 +310,18 @@ pub enum AppMessage {
         pane_index: usize,
         tab_index: usize,
     },
-    /// タブの右クリックメニュー（#1734）で選ばれた、**押したタブを対象に取る**操作。
+    /// An operation chosen in the right-click menu of a tab (#1734) that **takes the tab that was
+    /// clicked as its target**.
     ///
-    /// `WM_COMMAND` へ流さないのは id しか運べないため——受信側は対象を自分で決めるしかなく、
-    /// [`tab_ops`] の既存の入口はどれも「アクティブタブ」を基準に取る。押したタブが
-    /// アクティブとは限らないので、それでは利用者が指していないタブの隣が閉じる（#1440 の
-    /// ユーザーコマンドで塞いだのと同型の穴）。基準はここで運ぶ。
+    /// It is not routed through `WM_COMMAND` because that can carry only an id — the receiving
+    /// side would have to decide the target by itself, and every existing entry point of
+    /// [`tab_ops`] takes the "active tab" as its reference. The tab that was clicked is not
+    /// necessarily the active one, so the neighbor of a tab the user did not point at would be
+    /// closed (a hole of the same kind as the one closed for user commands in #1440). The
+    /// reference is carried here.
     ///
-    /// メニューの「新しいタブ」「タブを閉じる」は [`NewTab`](Self::NewTab) /
-    /// [`CloseTab`](Self::CloseTab) が既に同じ対象を運ぶのでそちらへ合流する。
+    /// "New Tab" and "Close Tab" in the menu merge into [`NewTab`](Self::NewTab) /
+    /// [`CloseTab`](Self::CloseTab), which already carry the same target.
     ///
     /// [`tab_ops`]: crate::presentation::keyboard::tab_ops
     TabMenuCommand {
@@ -281,18 +329,21 @@ pub enum AppMessage {
         tab_index: usize,
         action: TabMenuAction,
     },
-    /// タブバー右端の新規タブ(+)ボタンが押された（#679）。開く場所は押されたバーのペインの
-    /// カレントパスで、`Ctrl+Insert`（[`tab_ops::open_new_tab`]）と同じ経路へ合流する。
+    /// The new tab (+) button at the right end of the tab bar was pressed (#679). The location to
+    /// open is the current path of the pane of the bar that was pressed, and it merges into the
+    /// same route as `Ctrl+Insert` ([`tab_ops::open_new_tab`]).
     ///
     /// [`tab_ops::open_new_tab`]: crate::presentation::keyboard::tab_ops::open_new_tab
     NewTab {
         pane_index: usize,
     },
-    /// タブバーの右クリックメニューで「閉じたタブを開き直す」が選ばれた（#1343）。
-    /// [`NewTab`](Self::NewTab) と同じく**押したタブに依らずペインだけを運ぶ**——非アクティブ側の
-    /// 帯（余白を含む）を押したときに、アクティブペインへ戻っては困る。受信側は
-    /// [`tab_ops::reopen_closed_tab`] へ流す（コマンド `reopen-closed-tab` はアクティブペイン版の
-    /// [`tab_ops::reopen_closed_tab_in_active_pane`] で同じ関数へ合流する）。
+    /// "Reopen Closed Tab" was chosen in the right-click menu of the tab bar (#1343). As with
+    /// [`NewTab`](Self::NewTab), it **carries only the pane, regardless of the tab that was
+    /// clicked** — when the band of the inactive side (including its margin) is clicked, the
+    /// action must not go back to the active pane. The receiving side hands it to
+    /// [`tab_ops::reopen_closed_tab`] (the command `reopen-closed-tab` merges into the same
+    /// function through the active-pane version
+    /// [`tab_ops::reopen_closed_tab_in_active_pane`]).
     ///
     /// [`tab_ops::reopen_closed_tab`]: crate::presentation::keyboard::tab_ops::reopen_closed_tab
     /// [`tab_ops::reopen_closed_tab_in_active_pane`]:
@@ -300,30 +351,32 @@ pub enum AppMessage {
     ReopenClosedTab {
         pane_index: usize,
     },
-    /// ファイルドラッグがタブの上で滞留した（#1498）。そのタブへ切り替えて、ドラッグしたまま
-    /// 切替先のフォルダーへ落とせるようにする。
+    /// A file drag lingered over a tab (#1498). It switches to that tab so that the item can be
+    /// dropped, still being dragged, into the folder switched to.
     ///
-    /// **アクティブペインは動かさない。** 選択由来ソースのドラッグ（#597 / 手動内部 D&D）は
-    /// ドロップ時にアクティブペインの選択をソースとして読むため、ここで切り替えると別ペインの
-    /// 選択を転送してしまう（一覧のスプリング遷移 #902 と同じ理由）。受信側は切替の前に
-    /// ドラッグソースを凍結する。
+    /// **The active pane is not moved.** A drag of a selection-derived source (#597 / manual
+    /// internal D&D) reads the selection of the active pane as the source at the drop, so
+    /// switching here would transfer the selection of another pane (the same reason as the
+    /// spring-loaded navigation of the list, #902). The receiving side freezes the drag source
+    /// before the switch.
     TabDragHoverSwitch {
         pane_index: usize,
         tab_index: usize,
     },
-    /// タブがドラッグで並べ替えられた（#901）。バーは落とし先を伝えるだけで、順序の実体
-    /// （`Pane::tabs`）とバーの並びは受け取った側が一度に入れ替える。
+    /// A tab was reordered by dragging (#901). The bar only reports the drop destination, and the
+    /// side that receives it swaps the real order (`Pane::tabs`) and the order in the bar at once.
     ///
-    /// `to_index` は **`from_index` を取り除いたあとの列**に対する挿入位置。
+    /// `to_index` is the insertion position in **the sequence after `from_index` is removed**.
     TabReordered {
         pane_index: usize,
         from_index: usize,
         to_index: usize,
     },
-    /// タブバーのタブが**反対ペインの帯**の上で離された（#1417）。
+    /// A tab of the tab bar was released over **the band of the opposite pane** (#1417).
     ///
-    /// `target` は相手の帯が自分の当たり判定から答えた落とし先で、+ ボタンなら複製、
-    /// スロットならそこへの移動。実体は [`tab_ops::transfer_tab`] が行う。
+    /// `target` is the drop destination that the other band answered from its own hit test: a
+    /// duplicate for the + button, a move to that slot for a slot. [`tab_ops::transfer_tab`] does
+    /// the actual work.
     ///
     /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
     TabDroppedOnPane {
@@ -332,20 +385,23 @@ pub enum AppMessage {
         to_pane: usize,
         target: crate::presentation::components::tab_control::TabDropTarget,
     },
-    /// タブバーのタブが帯の外（一覧の上）を運ばれている（#1497）。`screen_pt` はスクリーン座標。
+    /// A tab of the tab bar is being carried outside the band (over the list) (#1497). `screen_pt`
+    /// is in screen coordinates.
     ///
-    /// 2 ペイン化の落とし先（単一ペインで、一覧の右端 1/4）なら親は新しいペインの範囲に目印
-    /// （`split_drop_overlay`）を出して `LRESULT(1)` を返し、そうでなければ目印を消して
-    /// `LRESULT(0)` を返す。判定は [`tab_ops::split_drop_preview`] の 1 か所。
+    /// If it is over the drop destination for splitting into two panes (in a single pane, the
+    /// right quarter of the list), the parent shows a mark (`split_drop_overlay`) over the range
+    /// of the new pane and returns `LRESULT(1)`; otherwise it removes the mark and returns
+    /// `LRESULT(0)`. The judgment is in one place, [`tab_ops::split_drop_preview`].
     ///
     /// [`tab_ops::split_drop_preview`]: crate::presentation::keyboard::tab_ops::split_drop_preview
     TabSplitHover {
         screen_pt: windows::Win32::Foundation::POINT,
     },
-    /// タブバーのタブが一覧の右端（2 ペイン化の落とし先）で離された（#1497）。
+    /// A tab of the tab bar was released at the right end of the list (the drop destination for
+    /// splitting into two panes) (#1497).
     ///
-    /// 親は `screen_pt` で落とし先を判定し直し、当たっていれば
-    /// [`tab_ops::split_tab_to_new_pane`] で 2 ペイン目を作ってそこへ運ぶ。
+    /// The parent judges the drop destination again by `screen_pt`, and if it hits, creates the
+    /// second pane with [`tab_ops::split_tab_to_new_pane`] and carries the tab there.
     ///
     /// [`tab_ops::split_tab_to_new_pane`]:
     ///     crate::presentation::keyboard::tab_ops::split_tab_to_new_pane
@@ -354,324 +410,375 @@ pub enum AppMessage {
         tab_index: usize,
         screen_pt: windows::Win32::Foundation::POINT,
     },
-    /// コマンドバーの「…」が押された（#677）。`(x, y)` はメニューを出す画面座標。
-    /// メニューの構築には i18n とコマンド可否が要るため、バーではなく親側で組み立てる。
+    /// The "…" of the command bar was pressed (#677). `(x, y)` are the screen coordinates where
+    /// the menu is shown. Building the menu needs i18n and whether commands are available, so it
+    /// is assembled on the parent side rather than in the bar.
     ShowCommandOverflow {
         x: i32,
         y: i32,
     },
-    /// コマンド（`WM_COMMAND`）から要求されたポップアップを開く（#1725）。
+    /// Opens a popup requested from a command (`WM_COMMAND`) (#1725).
     ///
-    /// **コマンドのディスパッチ経路から直に開けない**ため、いったん投函して借用を切る。
-    /// `command_chain!` / `dispatch_commands!` は `&mut WindowState` を各ハンドラーへ渡すので、
-    /// ハンドラーの中でポップアップのモーダルループを回すと、再入した `wnd_proc` が同じ
-    /// `GWLP_USERDATA` から作る `&mut WindowState` と重なる。投函すればコマンドの処理が
-    /// 終わってから開くので、そのときは借用が 1 つも生きていない。
+    /// Because it **cannot be opened directly from the command dispatch route**, it is posted once
+    /// to cut the borrow. `command_chain!` / `dispatch_commands!` pass `&mut WindowState` to each
+    /// handler, so running the modal loop of a popup inside a handler would overlap the
+    /// `&mut WindowState` that the re-entered `wnd_proc` builds from the same `GWLP_USERDATA`.
+    /// If it is posted, the popup opens after the processing of the command has finished, and at
+    /// that point no borrow is alive.
     ShowPopupMenu(PopupMenuKind),
-    /// `WindowState` を借用している最中に要求されたモーダルダイアログを開く（#1940）。
+    /// Opens a modal dialog requested while `WindowState` is borrowed (#1940).
     ///
-    /// [`ShowPopupMenu`](Self::ShowPopupMenu) と**同じ理由**で投函する。ダイアログの
-    /// `run_modal_loop` もポップアップと同じく自分が消費しないメッセージを配送するので、
-    /// `dispatch_commands!` やコントローラーが持つ `&mut WindowState` を握ったまま開くと、
-    /// 再入した `wnd_proc` が `GWLP_USERDATA` から作る `&mut WindowState` と重なる。
-    /// **中身を値へ写しても外側の可変参照は生きたまま**なので、写しでは閉じない。
+    /// It is posted for the **same reason** as [`ShowPopupMenu`](Self::ShowPopupMenu). The
+    /// `run_modal_loop` of a dialog also dispatches the messages it does not consume itself, just
+    /// like a popup, so if it is opened while still holding the `&mut WindowState` that
+    /// `dispatch_commands!` or a controller holds, it overlaps the `&mut WindowState` that the
+    /// re-entered `wnd_proc` builds from `GWLP_USERDATA`. **Copying the content into a value
+    /// leaves the outer mutable reference alive**, so a copy does not close the hole.
     ShowModalDialog(ModalDialogKind),
-    /// `WindowState` を借用している最中に出したくなった通知（#1957）。
+    /// A notification that came to be shown while `WindowState` is borrowed (#1957).
     ///
-    /// [`ShowModalDialog`](Self::ShowModalDialog) と**同じ理由**で投函する。`MessageBoxW` は
-    /// 自前の `run_modal_loop` ではないが、OS の中で**投函済みの `AppMessage` を同じスレッドの
-    /// `wnd_proc` へ配送する**ので、借用の重なり方は変わらない。
+    /// It is posted for the **same reason** as [`ShowModalDialog`](Self::ShowModalDialog).
+    /// `MessageBoxW` is not a `run_modal_loop` of our own, but inside the OS it **dispatches the
+    /// already posted `AppMessage` to the `wnd_proc` of the same thread**, so the way borrows
+    /// overlap does not change.
     ///
-    /// **戻り値を使わない側だけ**がここへ来る（確認は答えが続きを駆動するので
-    /// [`ModalDialogKind`] の各バリアントが受け持つ）。呼び出し元は答えを待たなくてよいので、
-    /// #1942 のような制御フローの作り直しにはならない——代わりに**通知が 1 メッセージ遅れて
-    /// 出る**。通知の直後に `return` するか関数末尾の口だけを移してあるので、順序が意味を
-    /// 持つ処理を跨がない。
+    /// **Only the side that does not use the return value** comes here (a confirmation is carried
+    /// by each variant of [`ModalDialogKind`], because its answer drives what follows). The caller
+    /// does not have to wait for an answer, so it does not need the rework of control flow of
+    /// #1942 — instead **the notification appears one message later**. Only the exit right after
+    /// the notification (a `return`) or at the end of a function was moved, so it does not cross
+    /// any processing whose order matters.
     NotifyUser(UserNotification),
-    /// 同じ名前に複数の「開くアプリ」を割り当てた行に一致したので、どれで開くか選ばせる
-    /// （#1919）。`X` / Enter / ダブルクリックと `V` の両方から届く。
+    /// The row matched assigns several "open with" applications to the same name, so the user is
+    /// asked which one to open with (#1919). It arrives from both `X` / Enter / double-click and
+    /// `V`.
     ///
-    /// **候補は活性化した瞬間に確定させてここへ載せる。** 受信側で設定を引き直すと、
-    /// ポップアップを開いている隙に設定が変わったときに選んだのと違うものが起動する。
-    /// [`ShowPopupMenu`](Self::ShowPopupMenu) と別のバリアントなのはそのため——あちらは
-    /// 種別だけを運び、中身は開く側がその場で組み直す。
+    /// **The candidates are fixed at the moment of activation and loaded here.** If the receiving
+    /// side looked up the settings again, a setting that changed while the popup was open would
+    /// launch something other than what was chosen. That is why this is a variant separate from
+    /// [`ShowPopupMenu`](Self::ShowPopupMenu) — that one carries only the kind, and the opening
+    /// side rebuilds the content on the spot.
     ShowOpenWithMenu(crate::presentation::windows::window_state::open_with_menu::OpenWithRequest),
-    /// パターンマークの名前付きプリセットを選ぶポップアップを開く（#1487）。
+    /// Opens the popup that chooses a named preset of pattern marks (#1487).
     ///
-    /// [`ShowOpenWithMenu`](Self::ShowOpenWithMenu) と同じ理由で候補を値で運ぶ（受信側で設定を
-    /// 引き直すと、開いている隙に設定が変わったときに選んだのと違うパターンでマークが走る）。
-    /// 投函を挟むのは、起動元（`FileOpsHandler`）が `&mut WindowState` を握ったまま呼ばれる
-    /// ため（#1725）。
+    /// For the same reason as [`ShowOpenWithMenu`](Self::ShowOpenWithMenu), the candidates are
+    /// carried by value (if the receiving side looked up the settings again, a setting that
+    /// changed while the popup was open would run the marking with a pattern other than the one
+    /// chosen). The post is interposed because the originator (`FileOpsHandler`) is called while
+    /// still holding `&mut WindowState` (#1725).
     ShowMarkPresetMenu(
         crate::presentation::windows::window_state::mark_preset_menu::MarkPresetRequest,
     ),
-    /// パンくずのセグメントがクリックされた（#676）。`segment_index` は
-    /// `BreadcrumbBarOperation::segment_target` へ渡して移動先を引く。
+    /// A segment of the breadcrumb was clicked (#676). `segment_index` is passed to
+    /// `BreadcrumbBarOperation::segment_target` to look up the navigation destination.
     BreadcrumbSegmentClicked {
         segment_index: usize,
     },
-    /// パンくずの空白部がクリックされた（#676）。編集モード（COMBOBOX）へ切り替える。
+    /// The blank part of the breadcrumb was clicked (#676). It switches to edit mode (COMBOBOX).
     BreadcrumbEditRequested,
-    /// 移動先・宛先ダイアログの入力欄からの、サブフォルダー補完の列挙要求と取り消し（#2317）。
+    /// The enumeration request and its cancellation for the subfolder completion, from the input
+    /// field of the move / destination dialog (#2317).
     ///
-    /// ダイアログはモーダル中（開く側は借用ゼロの区間 2）で、主窓の状態を持たない。FS の解決と
-    /// 列挙の投入はアドレスバーの補完（#1377）と同じ関数で主窓が行い、結果は
-    /// [`WM_NF_PATH_COMPLETION_LISTING`] でダイアログへ転送する。同期送信（[`send_app_message`]）で
-    /// 届く。
+    /// The dialog is modal (stage 2 of the opening side, where zero borrows are held) and does
+    /// not hold the state of the main window. The main window resolves the FS and submits the
+    /// enumeration with the same function as the completion of the address bar (#1377), and the
+    /// result is forwarded to the dialog by [`WM_NF_PATH_COMPLETION_LISTING`]. It arrives by a
+    /// synchronous send ([`send_app_message`]).
     DialogPathCompletion(DialogPathCompletionRequest),
-    /// カスケード宛先メニュー（#1359）のサブメニュー `key` の子フォルダーを列挙する要求。
+    /// A request to enumerate the child folders of the submenu `key` of the cascade destination
+    /// menu (#1359).
     ///
-    /// 投函するのはポップアップの受け箱（`cascade_dest_menu::CascadeInbox`）で、ポップアップの
-    /// モーダルループが主窓へ配る。主窓は FS を解決して列挙を投入し、完了を受け箱へ入れる。
+    /// What posts it is the inbox of the popup (`cascade_dest_menu::CascadeInbox`), and the modal
+    /// loop of the popup hands it to the main window. The main window resolves the FS, submits
+    /// the enumeration and puts the completion into the inbox.
     CascadeDestListing {
         key: usize,
     },
-    /// パンくずのシェブロン（または「…」）が押された（#825）。その階層の子フォルダーを
-    /// フライアウトで出す。
+    /// A chevron of the breadcrumb (or the "…") was pressed (#825). The child folders of that
+    /// level are shown in a flyout.
     ///
-    /// `segment_index` が `Some(i)` ならセグメント `i` 直後のシェブロン（`i` 配下の子を出す。
-    /// 末尾なら現在フォルダーの子、その 1 つ前なら現在フォルダーの兄弟）、`None` なら幅不足で
-    /// 畳まれた祖先の「…」。`(x, y)` はメニューを出す画面座標。
+    /// If `segment_index` is `Some(i)`, it is the chevron right after segment `i` (it shows the
+    /// children under `i`; at the end, the children of the current folder, and one before the
+    /// end, the siblings of the current folder); `None` is the "…" of the ancestors folded for
+    /// lack of width. `(x, y)` are the screen coordinates where the menu is shown.
     ///
-    /// 子一覧の取得は FS への I/O を伴うため親側が非同期ジョブへ投げる（バーは押された場所だけ
-    /// 知らせる）。メニューの構築に i18n・アイコン・FS 解決が要るのも `ShowCommandOverflow` と
-    /// 同じ理由。
+    /// Getting the child list involves I/O to the FS, so the parent side submits it as an
+    /// asynchronous job (the bar only reports where it was pressed). Building the menu needs
+    /// i18n, icons and FS resolution, for the same reason as `ShowCommandOverflow`.
     BreadcrumbFlyoutRequested {
         segment_index: Option<usize>,
         x: i32,
         y: i32,
     },
-    /// パンくずのセグメントが**右クリック**された（#1714）。そのセグメントが指すフォルダーを
-    /// 対象にしたコンテキストメニュー（新しいタブ / もう一方のペイン）を出す。
+    /// A segment of the breadcrumb was **right-clicked** (#1714). A context menu (New Tab / Other
+    /// Pane) targeting the folder that segment points to is shown.
     ///
-    /// `segment_index` は `BreadcrumbBarOperation::segment_target` へ渡して対象を引く
-    /// （`BreadcrumbSegmentClicked` と同じ引き方）。`(x, y)` はクリック位置の画面座標で、
-    /// メニューはそこから開く。
+    /// `segment_index` is passed to `BreadcrumbBarOperation::segment_target` to look up the target
+    /// (the same lookup as `BreadcrumbSegmentClicked`). `(x, y)` are the screen coordinates of the
+    /// click position, and the menu opens from there.
     ///
-    /// `BreadcrumbFlyoutRequested` と同じく**投函**する。`TrackPopupMenu` は閉じるまで戻らない
-    /// モーダルループなので、同期送信するとバーの `wnd_proc` の内側で開くことになる。
+    /// It is **posted**, as with `BreadcrumbFlyoutRequested`. `TrackPopupMenu` is a modal loop that
+    /// does not return until it is closed, so a synchronous send would open it inside the
+    /// `wnd_proc` of the bar.
     BreadcrumbContextMenuRequested {
         segment_index: usize,
         x: i32,
         y: i32,
     },
 
-    /// フォルダーバー（#1431）のボタンが押された。登録 `index` を開く（`new_tab` なら新しい
-    /// タブ）。`generation` は index を数えたときの登録フォルダーの世代で、食い違えば捨てる
-    /// （`FolderBarController::resolve`）。バーの `wnd_proc` の外で動かすため**投函**する。
+    /// A button of the folder bar (#1431) was pressed. It opens the bookmark `index` (in a new
+    /// tab if `new_tab`). `generation` is the generation of the bookmarks when the index was
+    /// counted, and a mismatch is dropped (`FolderBarController::resolve`). It is **posted** so
+    /// that it runs outside the `wnd_proc` of the bar.
     FolderBarActivated {
         index: usize,
         generation: u64,
         new_tab: bool,
     },
-    /// フォルダーバーのボタンが右クリックされた（#1431）。`(x, y)` は画面座標。投函する
-    /// （`BreadcrumbContextMenuRequested` と同じ理由）。
+    /// A button of the folder bar was right-clicked (#1431). `(x, y)` are screen coordinates. It
+    /// is posted (for the same reason as `BreadcrumbContextMenuRequested`).
     FolderBarContextMenuRequested {
         index: usize,
         generation: u64,
         x: i32,
         y: i32,
     },
-    /// フォルダーバーの「»」が押された（#1431）。入りきらなかった登録フォルダーの一覧を
-    /// `(x, y)`（画面座標）から開く。投函する。
+    /// The "»" of the folder bar was pressed (#1431). It opens the list of the bookmarks that did
+    /// not fit from `(x, y)` (screen coordinates). It is posted.
     FolderBarOverflowRequested {
         generation: u64,
         x: i32,
         y: i32,
     },
-    /// 登録フォルダーの一覧が変わった（#1431）。変更した側が全窓へ broadcast し、各窓は
-    /// フォルダーバーを世代で照合して張り替える（`FolderBarController::sync`）。
+    /// The list of bookmarks changed (#1431). The side that changed it broadcasts to all windows,
+    /// and each window checks the folder bar against the generation and rebuilds it
+    /// (`FolderBarController::sync`).
     RegisteredFoldersChanged,
 
-    /// 新しいリリースが見つかった（#803）。起動時の更新チェックを行った背景スレッドが
-    /// `post_app_message` で載せる。UI 側はクリックでリリースページを開くトーストを出す。
+    /// A new release was found (#803). The background thread that ran the update check at startup
+    /// posts it with `post_app_message`. The UI side shows a toast that opens the release page on
+    /// click.
     UpdateAvailable(crate::domain::update_check::ReleaseInfo),
 
-    /// リモート編集（#1458）の一時コピーが保存された。監視スレッドが内容のハッシュを取って
-    /// 投函する（大きなファイルのハッシュを UI スレッドで取らない）。
+    /// The temporary copy of a remote edit (#1458) was saved. The watcher thread takes the hash
+    /// of the content and posts it (the hash of a large file is not taken on the UI thread).
     RemoteEditSaved {
         id: crate::presentation::windows::window_state::remote_edit_controller::RemoteEditId,
         hash: crate::application::remote_edit::ContentHash,
     },
-    /// リモート編集（#1458）のエディターのプロセスが終わった。`hash` は終了時点の一時コピーの
-    /// 内容（読めなければ `None`）——終了の直前の保存は、まとめ待ちのある保存の通知より先に
-    /// 届きうるので、終了の側でも内容を運ぶ。
+    /// The editor process of a remote edit (#1458) has ended. `hash` is the content of the
+    /// temporary copy at the moment of exit (`None` if it could not be read) — a save right
+    /// before the exit can arrive earlier than the notification of a save that is waiting to be
+    /// coalesced, so the exit side also carries the content.
     RemoteEditProcessExited {
         id: crate::presentation::windows::window_state::remote_edit_controller::RemoteEditId,
         hash: Option<crate::application::remote_edit::ContentHash>,
     },
 
-    /// 実体が見つからないタグ付与の走査が終わった（#1319）。中身は**落としてよいキー**。
+    /// The scan for tag assignments whose real entity cannot be found has finished (#1319). The
+    /// content is the **keys that may be dropped**.
     ///
-    /// 走査（`FileSystem::exists`）を背景スレッドへ出すのは、到達できない NAS で 1 件が数十秒
-    /// ブロックしうるため（#881 / #1192）。UI スレッドで回すと、掃除を選んだだけでウィンドウが
-    /// 固まる。件数を出して確認するのは受け取ってから。
+    /// The scan (`FileSystem::exists`) is sent to a background thread because one item can block
+    /// for tens of seconds on an unreachable NAS (#881 / #1192). Running it on the UI thread would
+    /// freeze the window just because cleanup was chosen. The count is shown and confirmed only
+    /// after receipt.
     TagSweepFinished(Vec<String>),
 
-    /// 設定ファイルを読めず、設定**全体**が既定へ落ちた（#1290）。`main` が起動時の
-    /// 読み込み結果から載せる（トーストを出す `ToastManager` はウィンドウ生成時に
-    /// 初期化済みなので、`ApplyTheme` と同じくメッセージループ開始前に積んでよい）。
+    /// The settings file could not be read and the **whole** settings fell back to the default
+    /// (#1290). `main` loads it from the result of the read at startup (the `ToastManager` that
+    /// shows toasts is already initialized at window creation, so it may be queued before the
+    /// message loop starts, as with `ApplyTheme`).
     ///
-    /// `backup_dir` は退避した `config.toml.invalid` を置いたフォルダー。クリックで開く先に
-    /// 使う。退避できなかったときは `None`（クリックは閉じるだけになる）。
+    /// `backup_dir` is the folder where the set-aside `config.toml.invalid` was placed. It is used
+    /// as the place to open on click. If it could not be set aside, it is `None` (the click only
+    /// closes the toast).
     ConfigLoadFailed {
         failure: crate::domain::config::ConfigLoadFailure,
         backup_dir: Option<String>,
     },
 
-    /// 起動時の常駐運用の反映（`resident::apply`、#1441）で反映できなかった項目。
-    /// `main` がメッセージループ開始前に積む（`ConfigLoadFailed` と同じ流儀）。設定変更時の
-    /// 失敗は `on_settings_changed` が同じ関数でトーストにするので、この変種は起動時専用。
+    /// The items that could not be applied in the startup application of resident operation
+    /// (`resident::apply`, #1441). `main` queues it before the message loop starts (in the same
+    /// style as `ConfigLoadFailed`). A failure at a settings change is turned into a toast by
+    /// `on_settings_changed` with the same function, so this variant is only for startup.
     ResidentApplyFailed(Vec<crate::presentation::windows::resident::ApplyFailure>),
 
-    /// 主窓が画面へ戻った（#2200 / #2206）。`ToastManager` が画面に無い間に保留した通知を
-    /// 出す合図。
+    /// The main window came back on screen (#2200 / #2206). The signal for the `ToastManager` to
+    /// show the notifications it held back while it was not on screen.
     ///
-    /// 主窓の `WM_SHOWWINDOW(wParam != 0)`（非表示からの復帰）と
-    /// `WM_SIZE(SIZE_RESTORED | SIZE_MAXIMIZED)`（最小化からの復帰。`WS_VISIBLE` が変わらない
-    /// ので `WM_SHOWWINDOW` は来ない）の 2 か所から**投函**する。受ける腕は 1 つ。
-    /// `WM_SHOWWINDOW` が投函するのは、`ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ
-    /// `resident::bring_to_front` の呼び手（IPC の 4 腕）が `&mut WindowState` を握っている
-    /// ので、そこで `state_ptr` から借り直すと借用が重なる（#1940 の族）ため。`WM_SIZE` の腕は
-    /// 既に `&mut *state_ptr` を作っている（#1896）ので、そちらは受け口を揃えるための投函。
+    /// It is **posted** from two places of the main window: `WM_SHOWWINDOW(wParam != 0)` (return
+    /// from hidden) and `WM_SIZE(SIZE_RESTORED | SIZE_MAXIMIZED)` (return from minimized;
+    /// `WS_VISIBLE` does not change, so `WM_SHOWWINDOW` does not come). Only one arm receives it.
+    /// `WM_SHOWWINDOW` posts because it arrives synchronously inside `ShowWindow`, and the
+    /// callers of `resident::bring_to_front` that call that `ShowWindow` (the 4 arms of IPC) hold
+    /// `&mut WindowState`, so borrowing again from `state_ptr` there would overlap the borrows
+    /// (the family of #1940). The `WM_SIZE` arm has already made `&mut *state_ptr` (#1896), so
+    /// that one posts to line up the receiving point.
     ToastsFlushRequested,
 
-    /// 主窓をトレイへ格納する要求（#2192）。グローバルホットキーを主窓が前面のときに押した
-    /// （`resident::on_hotkey` → `hide_all`）。
+    /// A request to store the main window in the tray (#2192). The global hotkey was pressed while
+    /// the main window was in front (`resident::on_hotkey` -> `hide_all`).
     ///
-    /// **投函**するのは、ホスト窓（`resident::host`）の wnd_proc が主窓の `WindowState` を持たず、
-    /// `WM_HOTKEY` がポップアップメニューのモーダルループ中に届くこともあるため——同期に主窓へ
-    /// 送ると、そのループを回している腕が握る `&mut WindowState` と重なる（#1940 の族。
-    /// `resident::quit_all` が `WM_CLOSE` を投函するのと同じ理由）。
+    /// It is **posted** because the wnd_proc of the host window (`resident::host`) does not hold
+    /// the `WindowState` of the main window, and `WM_HOTKEY` can arrive during the modal loop of a
+    /// popup menu — sending it synchronously to the main window would overlap the
+    /// `&mut WindowState` held by the arm running that loop (the family of #1940; the same reason
+    /// as `resident::quit_all` posting `WM_CLOSE`).
     ///
-    /// 受け側は `CloseDisposition::current()` を**引き直してから** `hide_to_tray` を呼び、
-    /// `Hide` でなければ何もしない。投函から配達の間にアイコンが消えていた（`TaskbarCreated` で
-    /// 出し直せなかった等）ときに隠すと、戻す手段の無い窓を作る。`WM_CLOSE` の投函で代用しないのは、
-    /// 同じ隙で `Destroy` へ倒れると**全窓が壊れてプロセスが終わる**から。
+    /// The receiving side **looks up again** `CloseDisposition::current()` before calling
+    /// `hide_to_tray`, and does nothing unless it is `Hide`. If the window were hidden when the
+    /// icon disappeared between the post and the delivery (for example, it could not be put out
+    /// again on `TaskbarCreated`), it would create a window with no way to bring it back. A post of
+    /// `WM_CLOSE` is not used as a substitute because falling to `Destroy` in the same gap would
+    /// **destroy every window and end the process**.
     HideToTrayRequested,
 
-    /// ジョブ一覧（#2019）を開く。
+    /// Opens the job list (#2019).
     ///
-    /// 一覧は**モードレス**（`job_list_dialog` のモジュールコメント）なので開くだけなら
-    /// 借用は重ならないが、**投函するのは開く経路をここ 1 本に揃えるため**。
-    /// `dispatch_commands!` の腕は `&mut WindowState` を握ったままなので、そこから直に開くと
-    /// 「窓を作る副作用」が借用の中へ入り、後から何かを足したときに #1940 の族へ戻る。
+    /// The list is **modeless** (the module comment of `job_list_dialog`), so merely opening it
+    /// would not overlap borrows, but **it is posted to line up the route of opening in this one
+    /// place**. The arms of `dispatch_commands!` still hold `&mut WindowState`, so opening
+    /// directly from there would bring the "side effect of creating a window" inside the borrow,
+    /// and adding something later would bring it back to the family of #1940.
     ShowJobList,
-    /// ジョブ一覧の行を組み直して押し込む（#2019）。
+    /// Rebuilds the rows of the job list and pushes them in (#2019).
     ///
-    /// 投函するのは**一覧の窓自身**（`WM_TIMER`）で、UI スレッドの中で閉じている。
-    /// `Queued → Running` の遷移はワーカースレッドで起きて UI へ通知されないため、
-    /// 一覧が開いている間だけ一定間隔で自分から取りに来る形にしてある。
+    /// What posts it is **the list window itself** (`WM_TIMER`), closed within the UI thread.
+    /// The `Queued -> Running` transition happens on a worker thread and is not notified to the
+    /// UI, so the list fetches it by itself at a fixed interval only while it is open.
     RefreshJobList,
 
-    // --- 単発 ---
+    // --- One-off ---
     SyncTree,
     ApplyTheme,
-    /// 起動直後にタスクバーのジャンプリストを 1 度公開する（#799）。
+    /// Publishes the Jump List of the taskbar once right after startup (#799).
     ///
-    /// 前回終了時の履歴とピン一覧は `WindowState::new` で復元済みなので、最初のナビゲーション
-    /// を待たずに載せられる。ウィンドウ生成中（`WM_CREATE`）ではなくメッセージループ開始後に
-    /// 処理させるため、`ApplyTheme` と同じくキューへ積む。
+    /// The history and the pin list of the last exit are already restored by `WindowState::new`,
+    /// so it can be published without waiting for the first navigation. To have it processed
+    /// after the message loop starts rather than during window creation (`WM_CREATE`), it is
+    /// queued as with `ApplyTheme`.
     PublishJumpList,
-    /// プレビューの IPreviewHandler の生成が決着した（表示・失敗・応答なし、#1363）。
+    /// The creation of the IPreviewHandler of the preview has settled (shown, failed or not
+    /// responding, #1363).
     ///
-    /// 生成はワーカースレッドで進み、`set_content` は待たずに「読み込み中」で戻るので、
-    /// `handle_preview_ready` の時点ではまだ何も映っていない。実際の内容が映ったこの時点から
-    /// スライドショーの間隔を数え直す。投函するのはプレビューホスト（`WindowState` を持たない）。
+    /// The creation proceeds on a worker thread, and `set_content` returns with "Loading" without
+    /// waiting, so nothing is displayed yet at the time of `handle_preview_ready`. The interval of
+    /// the slideshow is counted again from this point when the actual content is displayed. What
+    /// posts it is the preview host (which does not hold a `WindowState`).
     PreviewHandlerSettled,
-    /// 詳細ペイン（サイドペインのタブ帯・詳細タブ）での操作（#1507）。投函するのはプレビュー
-    /// ホスト（`WindowState` を持たない）で、実処理はメインウィンドウが `PreviewController` で行う。
+    /// An operation in the Details pane (the tab band of the side pane, the Details tab) (#1507).
+    /// What posts it is the preview host (which does not hold a `WindowState`), and the main
+    /// window does the actual processing with the `PreviewController`.
     InfoPaneAction(InfoPaneAction),
-    /// フローティングプレビューウィンドウ（#1443）からの知らせ。投函するのは別窓
-    /// （`WindowState` を持たない）で、実処理は主窓が `PreviewController` で行う。
+    /// A notice from the floating preview window (#1443). What posts it is a separate window
+    /// (which does not hold a `WindowState`), and the main window does the actual processing with
+    /// the `PreviewController`.
     PreviewWindow(PreviewWindowEvent),
     SettingsChanged,
-    /// マウスジェスチャ・ダブルクリックから、`[keybindings]` 系で名指しされたユーザー定義コマンド
-    /// を実行する（#1344 / #1409）。
+    /// Runs the user command named in the `[keybindings]` family, from a mouse gesture or a
+    /// double-click (#1344 / #1409).
     ///
-    /// 名指し帯の id（slot）ではなく**投函した時点で解決したエイリアス**を運ぶ。ジェスチャは実行を
-    /// 投函で後回しにするので、id で運ぶと受け取るまでの間に別の窓で設定の OK が表を作り直したとき、
-    /// 同じ slot が別のエイリアスを指して**別の外部プロセスが起動する**（PR#2370 レビュー P2）。
+    /// It carries **the alias resolved at the time of the post**, not the id (slot) of the
+    /// naming band. A gesture defers the execution by a post, so if it were carried by id, then
+    /// when the OK of the settings in another window rebuilds the table before it is received,
+    /// the same slot would point to another alias and **a different external process would be
+    /// launched** (PR#2370 review P2).
     RunUserCommandAlias {
         alias: String,
     },
-    /// 内蔵コマンドの列（#1536）を見直す。今のステップが落ち着いていれば次へ進め、
-    /// まだなら何もしない。
+    /// Reviews the sequence of built-in commands (#1536). If the current step has settled, it
+    /// advances to the next, and otherwise does nothing.
     ///
-    /// 次のステップを**その場で呼ばずに投函する**のは、落ち着いたと分かる地点（ジョブの
-    /// 完了処理・モーダルの配送の出口）がどれも別の処理の途中だから。そこで次のコマンドを
-    /// 走らせると、完了処理の残り（再列挙の投入など）より先に次のステップが動く。
-    /// 判定と実行は [`CommandSequenceController`] が持つ。
+    /// The next step is **posted instead of being called on the spot** because the points where
+    /// it becomes known that things have settled (the completion handling of a job, the exit of
+    /// the delivery of a modal) are all in the middle of other processing. If the next command ran
+    /// there, the next step would run before the rest of the completion handling (such as
+    /// submitting a re-enumeration). The judgment and the execution are held by
+    /// [`CommandSequenceController`].
     ///
     /// [`CommandSequenceController`]: crate::presentation::windows::window_state::CommandSequenceController
     AdvanceCommandSequence,
-    /// 全窓のジョブが落ち着いたので、完了時アクション（#1460）の予約を見直す。
+    /// The jobs of all windows have settled, so the reservation of the completion action (#1460)
+    /// is reviewed.
     ///
-    /// 落ち着いたと分かる地点（完了処理・列の終わり）はどれも別の処理の途中なので、そこでは
-    /// 判定せずに投函する。配送先でもう一度確かめ、予約があり全窓が落ち着いていれば
-    /// カウントダウンの窓を開く。判定は [`finish_action`] が持つ。
+    /// The points where it becomes known that things have settled (the completion handling, the
+    /// end of a sequence) are all in the middle of other processing, so the judgment is not made
+    /// there but posted. It is checked once more at the delivery destination, and if there is a
+    /// reservation and all windows have settled, the countdown window is opened. The judgment is
+    /// held by [`finish_action`].
     ///
     /// [`finish_action`]: crate::presentation::windows::finish_action
     CheckFinishAction,
-    /// 注意喚起（#2669）。設定に従ってタスクバーを点滅させ、最小化から戻す。投函元は
-    /// 窓が落ち着いた遷移（UI スレッド）とジョブの入力待ち（ワーカースレッド）。判定と適用は
-    /// [`attention`] が持つ。
+    /// Calling attention (#2669). It flashes the taskbar according to the settings and restores
+    /// the window from minimized. The posting sources are the transition where the window settled
+    /// (UI thread) and a job waiting for input (worker thread). The judgment and the application
+    /// are held by [`attention`].
     ///
     /// [`attention`]: crate::presentation::windows::attention
     RequestAttention(crate::presentation::windows::attention::AttentionReason),
-    /// 完了時アクション（#1460）について知らせる（実行の失敗・予約の取り消し）。本文を
-    /// トーストで出す。
+    /// Notifies about the completion action (#1460) (a failure of execution, the cancellation of
+    /// a reservation). The body is shown in a toast.
     FinishActionNotice {
         message: String,
     },
-    /// 設定一式を外から読み込んだ（#1504）。
+    /// The whole settings were imported from outside (#1504).
     ///
-    /// [`SettingsChanged`](Self::SettingsChanged) と違い、**設定ファイルが丸ごと別物へ
-    /// 差し替わっている**。`LayoutController::save_config` がメモリ側の値で書き戻す履歴・
-    /// 登録フォルダー・ピン留め・タグを読み直してから、`SettingsChanged` と同じ反映処理を
-    /// 通す（読み直さないと、次の保存で読み込んだ内容が元へ戻る）。
+    /// Unlike [`SettingsChanged`](Self::SettingsChanged), **the settings file has been replaced
+    /// wholesale by something else**. `LayoutController::save_config` reads again the history,
+    /// bookmarks, pins and tags that it writes back with the values in memory, and then goes
+    /// through the same application processing as `SettingsChanged` (without reading again, the
+    /// next save would revert the imported content).
     SettingsImported,
-    /// タブの色分け・カスタム名（#1437）が別の窓で変わった。
+    /// The color coding and custom name of tabs (#1437) were changed in another window.
     ///
-    /// 装飾（`TabDecorationManager`）は `SharedServices` の 1 つを全窓で共有するので、変えた窓
-    /// 以外にも同じ場所を開いたタブがありうる。受けた窓は `keys`（正規 URL）に一致するタブ
-    /// だけを作り直す（`tab_ops::apply_decorations_here`）。`text_changed` が偽なら色だけ。
+    /// The decorations (`TabDecorationManager`) share the single one in `SharedServices` across
+    /// all windows, so windows other than the one that changed can also have tabs open at the
+    /// same location. The window that received it rebuilds only the tabs that match `keys`
+    /// (canonical URLs) (`tab_ops::apply_decorations_here`). If `text_changed` is false, only
+    /// the color.
     TabDecorationsChanged {
         keys: Vec<String>,
         text_changed: bool,
     },
     AuthDialogClosed,
 
-    /// migemo 辞書の読み込みが終わった（#864）。読み込みスレッドが `post_app_message` で載せる。
+    /// The loading of the migemo dictionary has finished (#864). The loading thread posts it with
+    /// `post_app_message`.
     ///
-    /// 検索中なら、その場でクエリを migemo で評価し直してジャンプする。読み込みは数百 ms
-    /// （ネットワーク上の辞書ならそれ以上）かかることがあり、その間に打ち終えた利用者は
-    /// 何もせず待っている——ここで拾わないと、次にキーを押すまで結果が出ない。
+    /// If a search is in progress, the query is evaluated again with migemo on the spot and the
+    /// cursor jumps. The loading can take several hundred ms (more for a dictionary on a network),
+    /// and a user who finished typing in the meantime is waiting doing nothing — without picking
+    /// it up here, no result appears until the next key press.
     MigemoDictionaryLoaded,
 
-    /// 外部アプリ / コマンドライン / 二重起動からの要求（#487）。IPC 受信スレッド（背景）が
-    /// `post_app_message` で載せるほか、第 1 インスタンス自身の起動引数もこの経路で処理する。
+    /// A request from an external application / the command line / a second launch (#487). Besides
+    /// the IPC receiving thread (background) posting it with `post_app_message`, the startup
+    /// arguments of the first instance itself are also processed through this route.
     IpcCommand(crate::infrastructure::single_instance::IpcCommand),
 
-    /// 新しいトップレベルウィンドウを建てる（#798）。「新しいウィンドウ」コマンドと IPC の
-    /// `--new-window` が投函する。**投函で受けるのは借用のため**——`CreateWindowExW` は新しい
-    /// 窓の `WM_CREATE` の中でフォーカスを動かし、元の窓の子コントロールへ `WM_KILLFOCUS` →
-    /// `WM_NOTIFY` が同期で届く。`&mut WindowState` を握ったコマンドハンドラーから直に
-    /// 建てると、その配送で作られる `&mut WindowState` と重なる（`popup_host` と同じ族）。
-    /// 受信側は共有サービス群の `Arc` を値で取り出して借用を閉じてから建てる。
+    /// Builds a new top-level window (#798). The "New Window" command and the `--new-window` of
+    /// IPC post it. **It is received by a post because of borrowing** — `CreateWindowExW` moves
+    /// the focus inside the `WM_CREATE` of the new window, and `WM_KILLFOCUS` -> `WM_NOTIFY`
+    /// arrives synchronously at the child controls of the original window. Building it directly
+    /// from a command handler that holds `&mut WindowState` would overlap the `&mut WindowState`
+    /// made by that delivery (the same family as `popup_host`). The receiving side takes out the
+    /// `Arc` of the shared services by value, closes the borrow, and then builds.
     OpenWindow(crate::presentation::windows::window_state::WindowOpen),
 }
 
 impl AppMessage {
-    /// 配送先がモーダルループ（ダイアログ・ポップアップメニュー・`MessageBoxW`）を回すか（#1536）。
+    /// Whether the delivery destination runs a modal loop (a dialog, a popup menu, `MessageBoxW`)
+    /// (#1536).
     ///
-    /// 内蔵コマンドの列は、ステップが投函したこれらが**閉じるまで**次へ進まない
-    /// （[`CommandSequenceController`]）。閉じたことを返す手段は配送先に無いので、投函と配送の
-    /// 数を突き合わせて測る。
+    /// A sequence of built-in commands does not advance to the next step **until** the ones that
+    /// a step posted **are closed** ([`CommandSequenceController`]). The delivery destination has
+    /// no means to report that they closed, so it is measured by matching the numbers of posts and
+    /// deliveries.
     ///
-    /// **網羅 `match` にしてある。** バリアントを足したときに、ここで「開くか」を決めないと
-    /// コンパイルが通らない——`_ => false` にすると、新しいダイアログを開くバリアントが黙って
-    /// 「開かない」側へ落ち、列がダイアログの返事を待たずに次のステップ（削除など）へ進む。
+    /// **It is an exhaustive `match`.** When a variant is added, it does not compile unless
+    /// "whether it opens one" is decided here — with `_ => false`, a variant that opens a new
+    /// dialog would silently fall to the "does not open" side, and the sequence would advance to
+    /// the next step (such as a deletion) without waiting for the answer of the dialog.
     ///
     /// [`CommandSequenceController`]: crate::presentation::windows::window_state::CommandSequenceController
     pub fn opens_modal_loop(&self) -> bool {
@@ -736,12 +843,13 @@ impl AppMessage {
             | AppMessage::TabDragHoverSwitch { .. }
             | AppMessage::TabReordered { .. }
             | AppMessage::TabDroppedOnPane { .. }
-            // タブのドラッグ中の目印とドロップ（#1497）。メニューもダイアログも開かない。
+            // The mark during a tab drag and the drop (#1497). Neither a menu nor a dialog opens.
             | AppMessage::TabSplitHover { .. }
             | AppMessage::TabDroppedToSplit { .. }
             | AppMessage::BreadcrumbSegmentClicked { .. }
             | AppMessage::BreadcrumbEditRequested
-            // フォルダーバー（#1431）の移動と一覧の張り替え。メニューは開かない。
+            // The navigation of the folder bar (#1431) and the rebuilding of its list. No menu
+            // opens.
             | AppMessage::FolderBarActivated { .. }
             | AppMessage::RegisteredFoldersChanged
             | AppMessage::DialogPathCompletion { .. }
@@ -754,7 +862,7 @@ impl AppMessage {
             | AppMessage::ResidentApplyFailed { .. }
             | AppMessage::ToastsFlushRequested
             | AppMessage::HideToTrayRequested
-            // ジョブ一覧はモードレスの窓（開いたまま他の操作ができる）。
+            // The job list is a modeless window (other operations are possible while it is open).
             | AppMessage::ShowJobList
             | AppMessage::RefreshJobList
             | AppMessage::SyncTree
@@ -766,9 +874,9 @@ impl AppMessage {
             | AppMessage::SettingsChanged
             | AppMessage::RunUserCommandAlias { .. }
             | AppMessage::AdvanceCommandSequence
-            // カウントダウンはモードレスの窓（#1460）。
+            // The countdown is a modeless window (#1460).
             | AppMessage::CheckFinishAction
-            // 点滅と最小化からの復帰だけで、窓は開かない（#2669）。
+            // Only flashing and restoring from minimized; no window opens (#2669).
             | AppMessage::RequestAttention(_)
             | AppMessage::FinishActionNotice { .. }
             | AppMessage::SettingsImported
@@ -781,338 +889,388 @@ impl AppMessage {
     }
 }
 
-/// [`ModalDialogKind::CloudLoginConfirm`] が運ぶ要求（#1957）。
+/// The request that [`ModalDialogKind::CloudLoginConfirm`] carries (#1957).
 ///
-/// ツリー展開・アドレスバー・履歴・コマンドの 4 経路に散っていた「未認証 → 確認 → 印を
-/// 立てて `run_login`」の写しを 1 つの形へ寄せてある。**違うのは印だけ**なので、それを
-/// [`PendingAfterLogin`] で運び、確認と認証の起こし方は配送先の 1 か所に置く。
+/// The copies of "unauthenticated -> confirm -> set a mark and `run_login`" that were scattered
+/// over the four routes of tree expansion, the address bar, history and commands are gathered into
+/// one form. **Only the mark differs**, so it is carried by [`PendingAfterLogin`], and how to
+/// trigger the confirmation and the authentication is placed in one location at the delivery
+/// destination.
 pub struct CloudLoginRequest {
-    /// `AuthService` を引く鍵。投函前に引いた `Arc` を運ばない——モーダル中も `AppMessage` は
-    /// 配送されるので、閉じるまでに差し替わりうる。
+    /// The key to look up the `AuthService`. The `Arc` looked up before the post is not carried —
+    /// `AppMessage`s are delivered during a modal too, so it can be swapped before it closes.
     pub auth_service: ServiceType,
-    /// [`AuthenticationOrchestrator::run_login`] へ渡す種別（＝結果通知の宛先）。
+    /// The kind passed to [`AuthenticationOrchestrator::run_login`] (= the destination of the
+    /// result notification).
     ///
-    /// [`auth_service`](Self::auth_service) と**別に持つ**。OneDrive Business は
-    /// `AuthService` を `OneDriveBusiness` の鍵で引きつつ、認証そのものは SharePoint として
-    /// 走らせる（`AppMessage::LoginSuccess(OneDriveBusiness)` は来ない、という
-    /// `app_messages.rs` 側の前提と対になっている）。
+    /// It is held **separately** from [`auth_service`](Self::auth_service). OneDrive Business
+    /// looks up the `AuthService` with the key `OneDriveBusiness`, but runs the authentication
+    /// itself as SharePoint (this pairs with the premise on the `app_messages.rs` side that
+    /// `AppMessage::LoginSuccess(OneDriveBusiness)` never comes).
     ///
     /// [`AuthenticationOrchestrator::run_login`]: crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator::run_login
     pub login_service: ServiceType,
-    /// 確認ダイアログの本文に出す名前。表示の単一ソース（`service_display_label`）か、
-    /// 経路が持っている固有名（"OneDrive Personal" など）。
+    /// The name shown in the body of the confirmation dialog. The single source of display
+    /// (`service_display_label`), or a proper name that the route holds (such as "OneDrive
+    /// Personal").
     pub label: String,
-    /// 認証ダイアログのログ名。`AuthenticationOrchestrator::run_login` が `'static` を要求する。
+    /// The log name of the authentication dialog. `AuthenticationOrchestrator::run_login`
+    /// requires `'static`.
     ///
-    /// [`service`](Self::service) から導けない——OneDrive Business は `ServiceType::SharePoint`
-    /// で認証しつつログ名は "SharePoint/OneDrive Business" になる、というように**経路が決める**。
+    /// It cannot be derived from [`service`](Self::service) — **the route decides it**: OneDrive
+    /// Business authenticates as `ServiceType::SharePoint` while the log name becomes
+    /// "SharePoint/OneDrive Business".
     pub log_name: &'static str,
-    /// 承諾されたときに立てる印。
+    /// The mark to set when consent is given.
     pub pending: PendingAfterLogin,
 }
 
-/// ログインを承諾したときに立てる印（#1957）。
+/// The mark to set when the sign-in is consented to (#1957).
 ///
-/// どれも「認証が通ったら続きをやる」ための予約で、立てる先は `tree_view_state`。認証は
-/// 別スレッドで走るので、続きは `AppMessage::LoginSuccess` を受けてから走る。
+/// All of them are reservations for "continue once the authentication goes through", and the place
+/// they are set is `tree_view_state`. The authentication runs on another thread, so the
+/// continuation runs after `AppMessage::LoginSuccess` is received.
 pub enum PendingAfterLogin {
-    /// 何も立てない（ツリーのダミー子をそのまま残し、再展開で読み込む経路）。
+    /// Sets nothing (the route that leaves the dummy child of the tree as it is and loads on the
+    /// next expansion).
     None,
-    /// SharePoint のルートを認証後に展開し直す。
+    /// Expands the SharePoint root again after the authentication.
     SharepointRootExpand,
-    /// 認証後に OneDrive の該当ルートへ移動する。
+    /// Navigates to the corresponding OneDrive root after the authentication.
     OneDrive(crate::presentation::windows::window_state::tree_view_state::OneDrivePending),
-    /// 認証後に指定のパスへ移動する（ID ベースのクラウドを直接開いた経路）。
+    /// Navigates to the specified path after the authentication (the route that opened an
+    /// ID-based cloud directly).
     CloudNav(crate::domain::virtual_path::VirtualPath),
 }
 
-/// [`AppMessage::NotifyUser`] が運ぶ通知（#1957）。
+/// The notification that [`AppMessage::NotifyUser`] carries (#1957).
 ///
-/// **文言は投函する側で解決済みにする。** `AppError` は `io::Error` を含むので `Clone` でも
-/// `Send` でもないが、`ErrorPresenter::localize` も `AppError::severity` も `WindowState` を
-/// 要らないので、借用を閉じる前にここまで落とせる。受信側で引き直さないのは
-/// [`ModalDialogKind::DuplicateName`] などと同じ作法——出すと決めた時点の中身をそのまま運ぶ。
+/// **The wording is resolved on the posting side.** `AppError` contains an `io::Error`, so it is
+/// neither `Clone` nor `Send`, but neither `ErrorPresenter::localize` nor `AppError::severity`
+/// needs a `WindowState`, so it can be lowered to this form before the borrow is closed. Not
+/// looking it up again on the receiving side is the same practice as
+/// [`ModalDialogKind::DuplicateName`] and others — the content at the moment it was decided to be
+/// shown is carried as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserNotification {
     pub title: String,
     pub message: String,
-    /// `ErrorPresenter::notify_parts` と同じ経路選択に使う深刻度。
+    /// The severity used for the same route selection as `ErrorPresenter::notify_parts`.
     ///
-    /// `None` は**常にモーダル**（`DialogHelper::show_error_message` を直に呼んでいた口）。
-    /// `AppError` を持たない通知はトーストで済ませてよいかの判断材料が無いので、出し方を
-    /// 変えずに投函だけを挟む。
+    /// `None` is **always modal** (the site that called `DialogHelper::show_error_message`
+    /// directly). A notification without an `AppError` has no basis for judging whether a toast
+    /// would do, so only the post is interposed without changing how it is shown.
     pub severity: Option<crate::domain::error::ErrorSeverity>,
 }
 
-/// [`AppMessage::InfoPaneAction`] が運ぶ操作（#1507）。
+/// The operation that [`AppMessage::InfoPaneAction`] carries (#1507).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoPaneAction {
-    /// タブ帯のタブがクリックされた。
+    /// A tab of the tab band was clicked.
     SelectTab(crate::domain::config::SidePaneTab),
-    /// 詳細タブのタグのチップ本体がクリックされた（そのタグの集約 `tag://{id}` へ移動）。
+    /// The chip body of a tag in the Details tab was clicked (navigates to the aggregate
+    /// `tag://{id}` of that tag).
     OpenTag(crate::domain::tag::TagId),
-    /// チップの「×」がクリックされた（詳細タブの対象から手動付与を外す）。
+    /// The "×" of a chip was clicked (removes the manual assignment from the target of the Details
+    /// tab).
     RemoveTag(crate::domain::tag::TagId),
-    /// 「＋」がクリックされた。ポップアップの左上に使うスクリーン座標（「＋」の左下）。
+    /// The "+" was clicked. The screen coordinates used for the upper left of the popup (the
+    /// lower left of the "+").
     AddTag { screen_x: i32, screen_y: i32 },
 }
 
-/// [`AppMessage::PreviewWindow`] が運ぶ知らせ（#1443）。
+/// The notice that [`AppMessage::PreviewWindow`] carries (#1443).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewWindowEvent {
-    /// `×` が押された。**トグルではなく「閉じる」**なので、2 通届いても開き直さない。
+    /// `×` was pressed. It is **"close", not a toggle**, so it does not reopen even if two arrive.
     Close,
-    /// 別窓が別の DPI のモニターへ移った。ホストのフォント・余白を別窓の DPI で組み直す。
+    /// The separate window moved to a monitor with a different DPI. The font and margins of the
+    /// host are rebuilt with the DPI of the separate window.
     DpiChanged,
-    /// 主窓が表示された（起動・トレイからの復帰）。投函するのは主窓の `WM_SHOWWINDOW`。
-    /// 主窓が見えない間は別窓を開かずに待っているので、ここで開く／出し直す。
+    /// The main window was shown (startup, return from the tray). What posts it is the
+    /// `WM_SHOWWINDOW` of the main window. While the main window is not visible, the separate
+    /// window waits without opening, so it is opened / shown again here.
     OwnerShown,
 }
 
-/// [`AppMessage::TabMenuCommand`] が運ぶ操作（#1734）。基準タブは同メッセージが別に運ぶ。
+/// The operation that [`AppMessage::TabMenuCommand`] carries (#1734). The reference tab is carried
+/// separately by the same message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabMenuAction {
-    /// そのタブと同じ場所を新しいタブで開く（[`tab_ops::duplicate_tab`]）。
+    /// Opens the same location as that tab in a new tab ([`tab_ops::duplicate_tab`]).
     ///
     /// [`tab_ops::duplicate_tab`]: crate::presentation::keyboard::tab_ops::duplicate_tab
     Duplicate,
-    /// そのタブを基準に、範囲でまとめて閉じる（[`tab_ops::close_tabs_in_range`]）。
+    /// Closes tabs together by range, taking that tab as the reference
+    /// ([`tab_ops::close_tabs_in_range`]).
     ///
     /// [`tab_ops::close_tabs_in_range`]: crate::presentation::keyboard::tab_ops::close_tabs_in_range
     Close(crate::presentation::keyboard::tab_ops::CloseRange),
-    /// そのタブのロックをトグルする（[`tab_ops::toggle_tab_lock`]、#1395）。
+    /// Toggles the lock of that tab ([`tab_ops::toggle_tab_lock`], #1395).
     ///
     /// [`tab_ops::toggle_tab_lock`]: crate::presentation::keyboard::tab_ops::toggle_tab_lock
     ToggleLock,
-    /// そのタブをもう一方のペインへ移動／複製する（[`tab_ops::transfer_tab`]、#1417）。
+    /// Moves / duplicates that tab to the other pane ([`tab_ops::transfer_tab`], #1417).
     ///
     /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
     Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
-    /// そのタブのカスタム名を変更する（#1437）。ダイアログはここで直接開かず、押した時点の
-    /// パスを [`ModalDialogKind::TabRename`] へ積んで投函する（#1940）。
+    /// Changes the custom name of that tab (#1437). The dialog is not opened directly here;
+    /// the path at the time of the press is loaded into [`ModalDialogKind::TabRename`] and posted
+    /// (#1940).
     Rename,
-    /// そのタブの色帯を変更する（[`tab_ops::set_tab_color`]、#1437）。`None` は解除。
+    /// Changes the color band of that tab ([`tab_ops::set_tab_color`], #1437). `None` clears it.
     ///
     /// [`tab_ops::set_tab_color`]: crate::presentation::keyboard::tab_ops::set_tab_color
     SetColor(Option<crate::domain::tag::TagColor>),
 }
 
-/// [`AppMessage::ShowPopupMenu`] で開けるポップアップ（#1725）。
+/// The popups that can be opened with [`AppMessage::ShowPopupMenu`] (#1725).
 ///
-/// どれも「押した時点の状態でメニューを組み、閉じた後に実行する」形で、コマンド id からは
-/// 対象が決まらない（選択・プレビューの中身・設定を見て決める）。だから `WM_COMMAND` の
-/// ディスパッチ表へは残したまま、開く場所だけを借用の外へ出している。
+/// All of them have the form "build the menu from the state at the time of the press and execute
+/// after it closes", and the command id does not decide the target (it is decided by looking at
+/// the selection, the content of the preview and the settings). So they are left in the dispatch
+/// table of `WM_COMMAND` and only the place where they are opened is moved out of the borrow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupMenuKind {
-    /// プレビュー中のテキストの文字コード指定（#1361）。
+    /// The character encoding specification of the text being previewed (#1361).
     PreviewEncoding,
-    /// プレビュー本文の右クリックメニュー（#2002）。「本文をすべて読み込む」と、
-    /// 従来からの [`Self::PreviewEncoding`] をサブメニューとして提げたもの。
+    /// The right-click menu of the preview body (#2002). "Load the Whole Text" together with the
+    /// existing [`Self::PreviewEncoding`] hung as a submenu.
     ///
-    /// **`PreviewEncoding` を置き換えるのではなく別の入口にしてある。** あちらはコマンド
-    /// （`preview-encoding`）やメニューバーからも開かれ、そこから開くときに「本文をすべて
-    /// 読み込む」が同居しているのは筋が通らない。
+    /// **It is a separate entry point rather than a replacement of `PreviewEncoding`.** That one
+    /// is also opened from the command (`preview-encoding`) and the menu bar, and it makes no
+    /// sense for "Load the Whole Text" to sit alongside it when it is opened from there.
     PreviewContext,
-    /// 書庫のファイル名エンコーディング指定（#1502）。
+    /// The specification of the file name encoding of an archive (#1502).
     ArchiveEncoding,
-    /// ユーザー定義外部コマンドのランチャー（#867）。
+    /// The launcher of user-defined external commands (#867).
     UserCommandLauncher,
-    /// タグのクイック付与（#1410）。数字キー付きのタグ一覧。
+    /// Quick assignment of tags (#1410). A list of tags with number keys.
     TagQuickAssign,
-    /// ナビゲーション履歴の一覧（#1389）。
+    /// The list of the navigation history (#1389).
     NavHistory,
-    /// クリップボード履歴の一覧（#1433）。選ぶとその世代を載せ直してカレントへ貼り付ける。
+    /// The list of the clipboard history (#1433). Choosing one puts that generation back and pastes
+    /// it into the current folder.
     ClipboardHistory,
-    /// 即時フィルターのプリセット（#1356）。組み込みの固定候補なので値で運ぶものは無い
-    /// （日付は開いた時点で解決する）。
+    /// The presets of the instant filter (#1356). They are built-in fixed candidates, so nothing is
+    /// carried by value (dates are resolved when it is opened).
     FilterPreset,
-    /// 並べ替えの基準と昇降（#1480）。
+    /// The sort key and direction (#1480).
     Sort,
-    /// グループ表示の基準（#2570）。
+    /// The key of the group display (#2570).
     Group,
-    /// 保存したフィルター（#1451）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
+    /// A popup that shows only the saved filters (#1451). It carries the purpose of each caller.
     SavedFilter(crate::presentation::windows::window_state::saved_filter_menu::SavedFilterPurpose),
-    /// 保存したタブセット（#1396）だけを出すポップアップ。呼び出し元ごとの用途を運ぶ。
+    /// A popup that shows only the saved tab sets (#1396). It carries the purpose of each caller.
     TabSet(crate::presentation::windows::window_state::tab_set_menu::TabSetPurpose),
 }
 
-/// [`AppMessage::DialogPathCompletion`] の中身（#2317）。
+/// The content of [`AppMessage::DialogPathCompletion`] (#2317).
 pub enum DialogPathCompletionRequest {
-    /// `parent_text`（ダイアログで打たれたままの親の綴り）の子フォルダーを列挙する。取得中の
-    /// 列挙があれば取り消してから投げる（モーダルは同時に 1 枚なので控えは 1 本）。
+    /// Enumerates the child folders of `parent_text` (the spelling of the parent as typed in the
+    /// dialog). If there is an enumeration in progress, it is canceled before the new one is
+    /// submitted (only one modal exists at a time, so there is one note).
     ///
-    /// `location_aliases` は親がフォルダーエイリアス（`/名前\`・`~\`、#1461）なら展開して列挙するか。
-    /// 確定でエイリアスを展開する入口（移動先・宛先ダイアログ、#2706）だけが真で送る。
+    /// `location_aliases` is whether to expand and enumerate when the parent is a folder alias
+    /// (`/name\`, `~\`, #1461). Only the entry points that expand aliases on confirmation (the
+    /// move / destination dialogs, #2706) send it as true.
     Start {
         dialog: HWND,
         parent_text: String,
         location_aliases: bool,
     },
-    /// `dialog` の取得中の列挙を取り消す（入力が補完の対象外になった・ダイアログを閉じる）。
-    /// 別のダイアログの控えには触らない。
+    /// Cancels the enumeration in progress of `dialog` (the input is no longer subject to
+    /// completion, or the dialog is closing). The notes of other dialogs are not touched.
     Cancel { dialog: HWND },
 }
 
-/// 主窓 → ダイアログ: サブフォルダー補完の列挙結果（#2317）。
+/// Main window -> dialog: the enumeration result of the subfolder completion (#2317).
 ///
-/// `SendMessageW` の同期送信で、`LPARAM` は送信側のスタックにある [`DialogPathListing`] への
-/// ポインタ（所有権は移らない。受け側は送信中に読み終える）。同期なので、ダイアログが先に
-/// 閉じていれば送信が失敗するだけで何も残らない——投函にすると、閉じた窓宛ての載せ物が
-/// 回収されずに漏れる。
+/// It is a synchronous send by `SendMessageW`, and `LPARAM` is a pointer to the
+/// [`DialogPathListing`] on the stack of the sending side (the ownership does not move; the
+/// receiving side finishes reading it during the send). Because it is synchronous, if the dialog
+/// has closed first the send merely fails and nothing is left — with a post, the payload addressed
+/// to a closed window would leak without being reclaimed.
 ///
-/// 値は受け側のダイアログのクラス内でだけ意味を持つ（`WM_APP` 帯は窓ごとの名前空間）。
+/// The value has meaning only within the class of the receiving dialog (the `WM_APP` band is a
+/// namespace per window).
 pub const WM_NF_PATH_COMPLETION_LISTING: u32 = WM_APP + 0x2317;
 
-/// [`WM_NF_PATH_COMPLETION_LISTING`] の載せ物。
+/// The payload of [`WM_NF_PATH_COMPLETION_LISTING`].
 pub struct DialogPathListing {
-    /// 列挙した親の綴り。ダイアログは今の入力の親と照合し、違えば捨てる。
+    /// The spelling of the parent that was enumerated. The dialog checks it against the parent of
+    /// the current input and drops it if they differ.
     pub parent_text: String,
-    /// 子フォルダー名（`.` / `..` は除去済み。失敗は空）。
+    /// The child folder names (`.` / `..` already removed; empty on failure).
     pub names: Vec<String>,
 }
 
-/// [`AppMessage::ShowModalDialog`] で開けるモーダルダイアログ（#1940）。
+/// The modal dialogs that can be opened with [`AppMessage::ShowModalDialog`] (#1940).
 ///
-/// **`WindowState` から取り直せるものはここに載せない。** 載せるのは「押した時点で決まった
-/// 対象」だけ——選択やツリーのノードは開くまでに変わりうるので、値で連れていかないと別の
-/// ものへ効いてしまう。逆に一覧の中身（通知履歴・登録済みサイト）は開くときの最新でよい
-/// （[`AppMessage::ShowNotificationHistory`] 時代からの判断。`ShowOpenWithMenu` が候補を
-/// 活性化の瞬間に確定させるのとはそこが逆）。
+/// **What can be taken again from `WindowState` is not loaded here.** Only "the target decided at
+/// the time of the press" is loaded — the selection and the nodes of the tree can change before
+/// the dialog opens, so unless they are brought along by value they would act on something else.
+/// Conversely, the content of lists (the notification history, registered sites) may be the
+/// latest at the time of opening (a decision since the days of
+/// [`AppMessage::ShowNotificationHistory`]; this is the opposite of `ShowOpenWithMenu` fixing the
+/// candidates at the moment of activation).
 ///
 /// [`AppMessage::ShowNotificationHistory`]: AppMessage::ShowModalDialog
 pub enum ModalDialogKind {
-    /// 設定（#670 ほか）。
+    /// Settings (#670 and others).
     Settings,
-    /// キーボードショートカット一覧（#906）。
+    /// The list of keyboard shortcuts (#906).
     ShortcutHelp,
-    /// バージョン情報（#1183）。
+    /// About (#1183).
     About,
-    /// 通知履歴の一覧（#1411）。
+    /// The list of the notification history (#1411).
     NotificationHistory,
-    /// 操作ログ（#1449）。**記録は読み終えたものを値で運ぶ。** 読むのは書き込みスレッドで
-    /// （`OperationLogWriter::snapshot_with`）、読み終えたらこの種別で投函する——UI スレッドで
-    /// 読むと、exe が SMB 上にあるとき・保持件数が大きいときに主窓が止まる（セルフレビュー）。
+    /// The operation log (#1449). **The records are carried by value after being read.** The read
+    /// is done on the writer thread (`OperationLogWriter::snapshot_with`) and posted with this
+    /// kind when finished — reading on the UI thread would stall the main window when the exe is
+    /// on SMB or the retained count is large (self-review).
     OperationLog {
         entries: Vec<crate::application::operation_log::OperationLogEntry>,
     },
-    /// 取り消し履歴の一覧（#1463）。中身は開くときの最新でよい——確定時に id で引き直して
-    /// 判定し直すので、値で運ばない。
+    /// The list of the undo history (#1463). The content may be the latest at the time of opening
+    /// — it is looked up again by id and judged again at confirmation, so it is not carried by
+    /// value.
     UndoHistory,
-    /// 仮想ごみ箱の復元画面（#2714）。中身は開くときに退避フォルダーから読む——押した時点の
-    /// 写しを運ぶ理由が無い（退避フォルダーは画面の外では変わらない）。
+    /// The restore screen of the Virtual Trash (#2714). The content is read from the set-aside
+    /// folder at the time of opening — there is no reason to carry a copy from the time of the
+    /// press (the set-aside folder does not change outside the screen).
     VirtualTrash,
-    /// ファイルタイプサマリー（#1467）。
+    /// The file type summary (#1467).
     ///
-    /// **集計は投函する側で済ませて値で運ぶ。** 押した時点の一覧・選択が対象という約束で、
-    /// 配送されるまでの間に列挙の完了（`ListingComplete`）が挟まってモデルが入れ替わっても、
-    /// 出す数字は押したときのものになる（`ApplyViewPropsConfirm` と同じ作法）。
+    /// **The aggregation is done on the posting side and carried by value.** The promise is that
+    /// the list and selection at the time of the press are the target, so even if the completion
+    /// of an enumeration (`ListingComplete`) comes in before delivery and the model is swapped,
+    /// the numbers shown are those of the time of the press (the same practice as
+    /// `ApplyViewPropsConfirm`).
     ///
-    /// `selected` は選択項目だけの集計で、数えられる選択が無ければ `None`
-    /// （ダイアログの「選択項目のみ」が無効になる）。
+    /// `selected` is the aggregation of the selected items only, and is `None` if there is no
+    /// countable selection (the dialog's "Selected items only" becomes disabled).
     FileTypeSummary {
         all: Box<crate::application::file_type_summary::FileTypeSummary>,
         selected: Option<Box<crate::application::file_type_summary::FileTypeSummary>>,
     },
-    /// OS 標準の「ネットワーク ドライブの割り当て」ダイアログ（#1378）。
+    /// The OS standard "Map Network Drive" dialog (#1378).
     ///
-    /// `prefill` はカレントが UNC のときの共有名（`\\srv\share`）。ダイアログは OS が出す
-    /// モーダルなので投函して開く（`&mut WindowState` を握ったまま開かない）。
+    /// `prefill` is the share name (`\\srv\share`) when the current location is UNC. The dialog is
+    /// a modal shown by the OS, so it is opened by a post (it is not opened while still holding
+    /// `&mut WindowState`).
     MapNetworkDrive {
         prefill: Option<String>,
     },
-    /// ネットワークドライブの強制切断の確認（#1378）。開いているファイルがあって通常の切断が
-    /// 拒否されたあとに出す。承諾なら `force = true` で切断を要求し直す。
+    /// The confirmation of a forced disconnect of a network drive (#1378). It is shown after a
+    /// normal disconnect was refused because of open files. On consent, the disconnect is
+    /// requested again with `force = true`.
     ///
-    /// 対象（文字と共有名）は拒否された時点で確定させて運ぶ。
+    /// The target (the letter and the share name) is fixed at the time of the refusal and
+    /// carried.
     ConfirmForceDisconnect {
         letter: char,
         remote: String,
     },
-    /// 設定一式の書き出し / 読み込み（#1504, 投函は #1957）。
+    /// Export / import of the whole settings (#1504, post since #1957).
     ///
-    /// `IFileDialog::Show` も OS の中で投函済みの `AppMessage` を配送するので、
-    /// `dispatch_commands!` の腕から直に開くと借用が重なる。**すぐ上の
-    /// [`Settings`](Self::Settings) は #1940 で投函へ倒したのに、この 2 つだけ残っていた**。
+    /// `IFileDialog::Show` also dispatches already posted `AppMessage`s inside the OS, so opening
+    /// it directly from an arm of `dispatch_commands!` overlaps borrows.
+    /// **[`Settings`](Self::Settings) just above was turned into a post in #1940, but only these
+    /// two were left**.
     SettingsExport,
     SettingsImport,
-    /// 終了確認（アドレスバー / 一覧の `Esc`, 投函は #1957）。
+    /// The exit confirmation (`Esc` in the address bar / the list, post since #1957).
     ///
-    /// `restore_focus_to_address_bar` は「いいえ」のときにアドレスバーへフォーカスを戻すか
-    /// ——`Esc` を押した場所で決まるので、投函の時点で確定させる。
+    /// `restore_focus_to_address_bar` is whether to return the focus to the address bar on "No"
+    /// — it is decided by where `Esc` was pressed, so it is fixed at the time of the post.
     ExitConfirm {
         restore_focus_to_address_bar: bool,
     },
-    /// 表示設定のサブツリー適用の確認（#485, 投函は #1957）。
+    /// The confirmation of applying the view settings to a subtree (#485, post since #1957).
     ///
-    /// **対象は押した時点で確定させる**（`DuplicateName` と同じ作法）。モーダル中も
-    /// ナビゲーションは配送されるので、閉じた後にカレントを引き直すと別のフォルダーへ適用される。
+    /// **The target is fixed at the time of the press** (the same practice as `DuplicateName`).
+    /// Navigation is delivered during a modal too, so looking up the current folder again after it
+    /// closes would apply it to another folder.
     ApplyViewPropsConfirm {
         current: crate::domain::virtual_path::VirtualPath,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     },
-    /// ブロックの解除（`Zone.Identifier` の一括削除, #1373）の確認。選択にフォルダーが
-    /// 含まれるときだけ投函される（配下を再帰する旨を訊く。ファイルだけなら無確認で投入）。
+    /// The confirmation of unblock (bulk deletion of `Zone.Identifier`, #1373). It is posted only
+    /// when the selection contains a folder (it asks about recursing under it; with only files it
+    /// is submitted without confirmation).
     ///
-    /// **対象は押した時点で確定させる**（`ApplyViewPropsConfirm` と同じ作法）。モーダル中も
-    /// 一覧の再列挙は配送されるので、閉じた後に選択を引き直すと別の項目を解除する。
+    /// **The target is fixed at the time of the press** (the same practice as
+    /// `ApplyViewPropsConfirm`). Re-enumeration of the list is delivered during a modal too, so
+    /// looking up the selection again after it closes would unblock a different item.
     UnblockConfirm {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         items: Vec<crate::domain::FileItem>,
     },
-    /// 複数件をまとめて編集で開くときの確認（#1371 の受け皿, 投函は #1957）。
+    /// The confirmation when opening several items together in the editor (the catcher of #1371,
+    /// post since #1957).
     ///
-    /// 起動の計画は押した時点で確定済み。配送先は訊いて起動するだけで `WindowState` を要らない。
+    /// The launch plan was already fixed at the time of the press. The delivery destination only
+    /// asks and launches, and does not need `WindowState`.
     BulkEditConfirm {
         plan: Box<crate::presentation::windows::window_state::file_execute_controller::EditPlan>,
     },
-    /// リモート編集（#1458）の書き戻しの確認。`hash` は尋ねている内容（判定が待つ内容と一致する）。
+    /// The confirmation of the write-back of a remote edit (#1458). `hash` is the content being
+    /// asked about (it matches the content the judgment waits for).
     RemoteEditUpload {
         id: crate::presentation::windows::window_state::remote_edit_controller::RemoteEditId,
         hash: crate::application::remote_edit::ContentHash,
     },
-    /// ユーザーコマンドの起動前の問い合わせ——`$I` の入力（#1537）と、項目ごとの繰り返しの件数確認（#1345）。投函は #1957。
+    /// The query before launching a user command — the input of `$I` (#1537) and the confirmation
+    /// of the count of per-item repetition (#1345). Post since #1957.
     ///
-    /// 起動の計画は押した時点で確定済み。配送先は訊いて起動するだけで `WindowState` を要らない。
-    /// [`BulkEditConfirm`](Self::BulkEditConfirm) と別の枠にしてあるのは、数えているものが
-    /// 違うから——あちらは開くファイルの件数、こちらは**起こすプロセスの数**である。
+    /// The launch plan was already fixed at the time of the press. The delivery destination only
+    /// asks and launches, and does not need `WindowState`. It is a slot separate from
+    /// [`BulkEditConfirm`](Self::BulkEditConfirm) because what is counted differs — that one is
+    /// the count of files to open, this one is **the number of processes to start**.
     UserCommandPrompt {
         plan: Box<
             crate::presentation::windows::window_state::user_command_controller::LaunchPlan,
         >,
     },
-    /// タグの管理（作成・改名・色変更・削除, #1317）。
+    /// Tag management (create, rename, change color, delete, #1317).
     TagManage,
-    /// タグの自動付与ルールの編集（#1455）。
+    /// Editing the auto-assignment rules of tags (#1455).
     TagRules,
-    /// 移動先（Goto）ダイアログ（#878）。入力後の接続確認・逆解決まで受信側が続ける。
+    /// The destination (Goto) dialog (#878). The receiving side continues through the connection
+    /// check and the reverse resolution after the input.
     GoTo,
-    /// SMB 接続（`\\server\share`）。`initial` はダイアログの初期値: アドレスバー・移動先ダイアログ
-    /// から自動接続に失敗して落ちてきたときはその server / share、接続に失敗して開き直すときは
-    /// 書き換えた後の入力と username（#2503）、メニュー起動時は空。
+    /// An SMB connection (`\\server\share`). `initial` is the initial value of the dialog: the
+    /// server / share when it fell down from a failed automatic connection in the address bar or
+    /// the destination dialog, the input after rewriting and the username when reopening after a
+    /// failed connection (#2503), and empty when launched from the menu.
     ///
-    /// `navigate_to` が `Some` なら、接続できた後にそのパスへ移動する（Enter / 移動先ダイアログ
-    /// から来た経路。メニュー起動は接続先そのものへ移動するので `None`）。開き直しても最初の入力のまま
-    /// 運ぶ（接続先を書き換えたかは移動の直前に見る）。
+    /// If `navigate_to` is `Some`, it navigates to that path after the connection succeeds (the
+    /// route that came from Enter / the destination dialog; a launch from the menu navigates to
+    /// the connection target itself, so it is `None`). Even when reopened, it is carried as the
+    /// first input (whether the connection target was rewritten is looked at just before the
+    /// navigation).
     SmbConnect {
         initial: crate::presentation::dialogs::smb_connect_dialog::SmbConnectInitial,
         navigate_to: Option<String>,
     },
-    /// SMB の接続一覧。
+    /// The list of SMB connections.
     SmbConnections,
-    /// SFTP 接続（#539）。`initial_*` はアドレスバーからのフォールバック起動の初期値。
+    /// An SFTP connection (#539). `initial_*` are the initial values for the fallback launch from
+    /// the address bar.
     SftpConnect {
         host: Option<String>,
         port: Option<u16>,
         user: Option<String>,
     },
-    /// FTP / FTPS 接続（#871）。
+    /// An FTP / FTPS connection (#871).
     FtpConnect {
         host: Option<String>,
         port: Option<u16>,
         user: Option<String>,
         secure: Option<bool>,
     },
-    /// WebDAV 接続（#870）。
+    /// A WebDAV connection (#870).
     WebDavConnect {
         host: Option<String>,
         port: Option<u16>,
@@ -1120,7 +1278,7 @@ pub enum ModalDialogKind {
         user: Option<String>,
         secure: Option<bool>,
     },
-    /// S3 / S3 互換ストレージ接続（#407）。
+    /// An S3 / S3-compatible storage connection (#407).
     S3Connect {
         host: Option<String>,
         port: Option<u16>,
@@ -1128,390 +1286,458 @@ pub enum ModalDialogKind {
         access_key_id: Option<String>,
         secure: Option<bool>,
     },
-    /// Seafile 接続（#2537）。
+    /// A Seafile connection (#2537).
     SeafileConnect {
         host: Option<String>,
         port: Option<u16>,
         user: Option<String>,
         secure: Option<bool>,
     },
-    /// MEGA 接続（#2536）。接続先は固定なのでログイン名だけを持つ。
+    /// A MEGA connection (#2536). The connection target is fixed, so it holds only the sign-in
+    /// name.
     MegaConnect { user: Option<String> },
-    /// 未認証のクラウドサービスへのログイン確認（#1957）。
+    /// The sign-in confirmation for a cloud service that is not authenticated (#1957).
     ///
-    /// `MessageBoxW` 1 枚だが、承諾されたら**印を立ててから**認証を起こすところまでが 1 組
-    /// なので、確認だけを切り出すと「はいと答えたのに続きが無い」形になる。配送先が
-    /// 借用を割って両方をやる。
+    /// It is a single `MessageBoxW`, but on consent, "set the mark, **then** start the
+    /// authentication" is one set, so cutting out only the confirmation would leave the form "I
+    /// answered yes but nothing follows". The delivery destination splits the borrow and does
+    /// both.
     ///
-    /// **未認証かどうかの判定は投函の前に残す**（#1942 の「門番と承認の判断は投函の前へ」）。
-    /// ここまで来たものは「訊くと決まったもの」で、配送先は訊いて続けるだけ。
+    /// **The judgment of whether it is unauthenticated stays before the post** (#1942's "the
+    /// judgment of the gatekeeper and the approval go before the post"). What came this far has
+    /// been "decided to be asked", and the delivery destination only asks and continues.
     CloudLoginConfirm(CloudLoginRequest),
-    /// 接続管理（#1329）。
+    /// Connection management (#1329).
     ConnectionsManage,
-    /// クラウドの登録先管理。
+    /// Management of the registered cloud destinations.
     CloudManage,
-    /// SharePoint のサイト URL 入力（登録済みサイトが 0 件のときのツリー展開）。
+    /// The input of the SharePoint site URL (the tree expansion when there are 0 registered
+    /// sites).
     ///
-    /// **展開しようとしたノードは載せない。** `NodeHandle` はアリーナの index で、親の取り直しや
-    /// ツリー再構築で無効化・再利用される（`tree_view_state.rs` の `pending_parent_reloads` の
-    /// 規約）。モーダル中は監視イベントもナビゲーションも配送されるので、閉じた後に同じ index が
-    /// 別ノードを指しうる。配送先が `SHAREPOINT_ROOT_PATH` から引き直す。
+    /// **The node that was about to be expanded is not loaded.** `NodeHandle` is an index of the
+    /// arena, and is invalidated and reused by refetching the parent or rebuilding the tree (the
+    /// convention of `pending_parent_reloads` in `tree_view_state.rs`). Watch events and
+    /// navigation are delivered during a modal, so after it closes the same index can point to a
+    /// different node. The delivery destination looks it up again from `SHAREPOINT_ROOT_PATH`.
     SharepointSite,
-    /// 転送結果の一覧（#1904）。選ばれた出所を再試行へ回すため、投入時の情報ごと連れていく。
+    /// The list of transfer results (#1904). To route the chosen sources to a retry, it takes the
+    /// information at submission along with it.
     TransferReport {
         pending: Box<crate::presentation::windows::window_state::PendingTransferReport>,
         report: Box<crate::application::job_manager::TransferReport>,
     },
-    /// 圧縮（#866 / #1454 / #1478 / #1650, ダイアログの投函は #1942）。
+    /// Compress (#866 / #1454 / #1478 / #1650, the post of the dialog since #1942).
     ///
-    /// 対象・宛先の親・FS は押した時点で確定させる。
+    /// The targets, the parent of the destination and the FS are fixed at the time of the press.
     Compress {
         request: Box<
             crate::presentation::windows::window_state::file_operation_controller::CompressRequest,
         >,
     },
-    /// 分割（#868, ダイアログの投函は #1942）。
+    /// Split (#868, the post of the dialog since #1942).
     Split {
         request: Box<
             crate::presentation::windows::window_state::file_operation_controller::SplitRequest,
         >,
     },
-    /// 結合（#868, ダイアログの投函は #1942）。
+    /// Join (#868, the post of the dialog since #1942).
     Join {
-        /// 選ばれたパートの名前。ジョブはここから `.001` を辿る。
+        /// The name of the part that was chosen. The job follows `.001` from here.
         first_part: String,
-        /// 出力名の既定値（連番を落とした基底名）。
+        /// The default of the output name (the base name with the sequence number dropped).
         default_name: String,
-        /// 出力先（FS 境界形）。
+        /// The output destination (in the FS boundary form).
         dest_dir: std::path::PathBuf,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     },
-    /// 展開（#1275 / #1364, ダイアログの投函は #1942）。
+    /// Extract (#1275 / #1364, the post of the dialog since #1942).
     ///
-    /// 対象がどこに在るか（書庫ファイル / 書庫の中）で出すダイアログが変わる。
+    /// The dialog shown changes depending on where the target is (an archive file / inside an
+    /// archive).
     Extract {
         request: Box<
             crate::presentation::windows::window_state::file_operation_controller::ExtractRequest,
         >,
     },
-    /// 複製名の入力（#1427 / #1924, ダイアログの投函は #1942）。
+    /// The input of the duplicate name (#1427 / #1924, the post of the dialog since #1942).
     ///
-    /// 対象が 1 件のときだけ出る（複数件は解決済みの名前をそのまま使う）。この入力が
-    /// **承認を兼ねる**ので、`before_copy` の確認は重ねない。
+    /// It is shown only when there is one target (with several, the resolved names are used as
+    /// they are). This input **doubles as the approval**, so the confirmation of `before_copy` is
+    /// not stacked on it.
     DuplicateName {
-        /// 複製先（＝対象と同じフォルダー）は `item.dest_dir` が持つ（#2261）。
+        /// The duplicate destination (= the same folder as the target) is held by `item.dest_dir`
+        /// (#2261).
         item: Box<crate::application::job_manager::DuplicateItem>,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        /// 投入元のペイン。タグ追従（#1319）の出所をここから引く。
+        /// The pane it was submitted from. The source for the tag following (#1319) is looked up
+        /// from here.
         pane_index: usize,
     },
-    /// 複製をまとめて始めてよいかの確認（#1924, 投函は #1957）。
+    /// The confirmation of whether the duplicates may be started together (#1924, post since
+    /// #1957).
     ///
-    /// 1 件は [`DuplicateName`](Self::DuplicateName) の名前入力が承認を兼ねるので、ここへ
-    /// 来るのは複数件だけ。承認を出す場所は `FileOperationController::confirm_duplicate` の
-    /// 1 か所のままで、**モーダルを回す枝だけ**が投函へ回る。
+    /// For one item the name input of [`DuplicateName`](Self::DuplicateName) doubles as the
+    /// approval, so only several items come here. The place that issues the approval remains the
+    /// single place `FileOperationController::confirm_duplicate`, and **only the branch that runs
+    /// the modal** goes to a post.
     DuplicateConfirm {
-        /// 複製先（項目ごと）は各要素の `dest_dir` が持つ（#2261）。
+        /// The duplicate destination (per item) is held by the `dest_dir` of each element (#2261).
         items: Vec<crate::application::job_manager::DuplicateItem>,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         pane_index: usize,
     },
-    /// 実体の無いタグ付与を掃除してよいかの確認（#1319, 投函は #1957）。
+    /// The confirmation of whether tag assignments with no real entity may be cleaned up (#1319,
+    /// post since #1957).
     ///
-    /// **走査の結果は投函の時点で確定させる**。件数がそのまま文言になるので、閉じた後に
-    /// 引き直すと「N 件消します」と答えた数と実際に消す数がずれる。
+    /// **The result of the scan is fixed at the time of the post.** The count becomes the wording
+    /// as it is, so looking it up again after the modal closes would make the number answered with
+    /// "N items will be removed" differ from the number actually removed.
     TagSweepConfirm {
         changes: Vec<crate::application::tag_follow::TagKeyChange>,
     },
-    /// コピー / 移動を始めてよいかの確認（#1484, 投函は #1957）。
+    /// The confirmation of whether a copy / move may be started (#1484, post since #1957).
     ///
-    /// 転送の合流点（`submit_transfer_with_policy`, #1916）から投函する。門番——ルート・
-    /// 出所 FS・読み取り専用・宛先の妥当性——はすべて投函より前で済んでいて、ここに残って
-    /// いるのは「尋ねて、答えを投入につなぐ」ことだけ。
+    /// It is posted from the merge point of transfers (`submit_transfer_with_policy`, #1916). The
+    /// gatekeepers — the root, the source FS, read-only and the validity of the destination — are
+    /// all finished before the post, and what remains here is only "ask, and connect the answer to
+    /// the submission".
     ///
-    /// **投函すると呼び出し元は `JobId` を得られない。** 貼り付けの後始末（#873 / #874）は
-    /// そのため控えを合流点へ預ける（`PasteFollowUp`）。
+    /// **After a post the caller cannot obtain a `JobId`.** For that reason the cleanup after a
+    /// paste (#873 / #874) entrusts its note to the merge point (`PasteFollowUp`).
     ///
-    /// **外部ドロップ（`IDropTarget::Drop`）はこのバリアントを使わない。** 戻り値がそのまま
-    /// ドラッグ元へ返す `DROPEFFECT` になるので、答えを待たずに戻ると「受理しなかった」と
-    /// 伝えた操作を後から実行することになる。あちらは `wnd_proc` の借用の内側に居ないので、
-    /// 借用を 3 区間へ割ってその場で訊く（`FileOperationController::handle_external_drop`）。
+    /// **An external drop (`IDropTarget::Drop`) does not use this variant.** Its return value
+    /// becomes the `DROPEFFECT` returned to the drag source as it is, so returning without waiting
+    /// for the answer would later execute an operation that was reported as "not accepted". That
+    /// one is not inside the borrow of `wnd_proc`, so it splits the borrow into 3 stages and asks
+    /// on the spot (`FileOperationController::handle_external_drop`).
     TransferConfirm {
         request: Box<
             crate::presentation::windows::window_state::file_operation_controller::TransferConfirmRequest,
         >,
     },
-    /// コピー / 移動先の入力（ダイアログの投函は #1942）。
+    /// The input of the copy / move destination (post of the dialog since #1942).
     ///
-    /// 1 ペインでは常に、2 ペインでは設定 `[confirmations] ask_transfer_destination`（#1403）が
-    /// オンのときだけ出る（オフなら逆ペインへ即投入するのでここへは来ない）。別名でコピー /
-    /// 移動（#1473）はペイン数や設定に依らず常にここへ来る。**門番を通した `sources` を
-    /// そのまま載せる**——ルート・出所 FS・読み取り専用の判定は投函より前で済んでいる。
+    /// With one pane it is always shown, and with two panes only when the setting `[confirmations]
+    /// ask_transfer_destination` (#1403) is on (when off, it is submitted to the opposite pane at
+    /// once, so it does not come here). Copy / move under another name (#1473) always comes here
+    /// regardless of the number of panes or the setting. **The `sources` that passed the
+    /// gatekeepers are loaded as they are** — the judgments of the root, the source FS and
+    /// read-only are finished before the post.
     TransferDestination {
         is_move: bool,
-        /// 宛先 FS の解決に使うペイン（1 ペインなら出所のペイン自身、2 ペインなら逆ペイン）。
-        /// 配送時に失効していれば（先に 1 ペインへ戻っていた等）配送先は何もせず戻る。
+        /// The pane used to resolve the destination FS (the source pane itself with one pane, the
+        /// opposite pane with two). If it has expired at delivery (for example, it had already
+        /// gone back to one pane), the delivery destination returns without doing anything.
         dest_pane_index: usize,
-        /// 入力欄の初期値（押した時点の `dest_pane_index` のペインの現在フォルダー）。
-        /// 配送時に読み直さないのは、投函から配送までに別のキーが先に処理されうるため。
+        /// The initial value of the input field (the current folder of the pane `dest_pane_index`
+        /// at the time of the press). It is not read again at delivery because another key can be
+        /// processed first between the post and the delivery.
         initial: String,
         sources: Vec<crate::domain::file_system::TransferSource>,
-        /// 別名でコピー / 移動（#1473）なら出所の項目名（名前欄の初期値）。素の `C` / `M` は
-        /// `None` で、そのときダイアログに名前欄は出ない。押した時点で確定させる理由は
-        /// `initial` と同じ。
+        /// For copy / move under another name (#1473), the item name of the source (the initial
+        /// value of the name field). A plain `C` / `M` is `None`, and then the dialog shows no
+        /// name field. The reason it is fixed at the time of the press is the same as for
+        /// `initial`.
         rename_from: Option<String>,
-        /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        /// The table of source keys for transfer following. It is fixed at the time of the post
+        /// and brought along (#2069).
         tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
-    /// リンク作成の宛先入力（#1342、ダイアログの投函は #1942 と同形）。
+    /// The destination input for link creation (#1342, the post of the dialog has the same form as
+    /// #1942).
     ///
-    /// 種類（シンボリック／ハード or ジャンクション）を訊く必要があるので、ペイン数や
-    /// `ask_transfer_destination` に依らず**常に**ここへ来る。**門番を通した `sources` を
-    /// そのまま載せる**——空選択・ルート・出所 FS の解決・出所がローカル実体であることの判定は
-    /// 投函より前で済んでいて、配送先は宛先を尋ねて解決し、投入するだけ。
+    /// The kind (symbolic / hard or junction) has to be asked, so it **always** comes here
+    /// regardless of the number of panes or `ask_transfer_destination`. **The `sources` that
+    /// passed the gatekeepers are loaded as they are** — the judgments of an empty selection, the
+    /// root, the resolution of the source FS and that the source is a local real entity are
+    /// finished before the post, and the delivery destination only asks for the destination,
+    /// resolves it and submits.
     CreateLinks {
-        /// 宛先 FS の解決に使うペイン（`TransferDestination::dest_pane_index` と同じ役）。
+        /// The pane used to resolve the destination FS (the same role as
+        /// `TransferDestination::dest_pane_index`).
         dest_pane_index: usize,
-        /// 入力欄の初期値（押した時点の `dest_pane_index` のペインの現在フォルダー）。
+        /// The initial value of the input field (the current folder of the pane `dest_pane_index`
+        /// at the time of the press).
         initial: String,
         sources: Vec<crate::domain::file_system::TransferSource>,
     },
-    /// 単一項目の改名（ダイアログの投函は #1942）。
+    /// Renaming a single item (post of the dialog since #1942).
     ///
-    /// 対象と FS は押した時点で確定させる（#1545 の「一組で決める」をそのまま連れていく）。
+    /// The target and the FS are fixed at the time of the press (it brings along as it is the
+    /// "decide as one set" of #1545).
     RenameItem {
-        /// FS 境界形のパス。
+        /// The path in the FS boundary form.
         path: std::path::PathBuf,
         current_name: String,
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        /// 改名追従（#1319）の出所キー。投函時に確定させて連れていく（#2069 / #2114）。
+        /// The source key for rename following (#1319). It is fixed at the time of the post and
+        /// brought along (#2069 / #2114).
         old_key: Option<String>,
     },
-    /// 一括リネーム（#935 / 親 #43, ダイアログの投函は #1942）。
+    /// Batch rename (#935 / parent #43, post of the dialog since #1942).
     ///
-    /// `items` は `..` の除外まで済んだ対象、`active_fs` はその対象自身の FS（#1545）。
+    /// `items` are the targets with `..` already excluded, and `active_fs` is the FS of those
+    /// targets themselves (#1545).
     BatchRename {
         items: Vec<(std::path::PathBuf, String)>,
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        /// 出所の FS 境界パス → その項目の同一性キー。投函時に確定させて連れていく
-        /// （#2069 / #2114）。
+        /// The FS boundary path of the source -> the identity key of that item. It is fixed at the
+        /// time of the post and brought along (#2069 / #2114).
         tag_keys: std::collections::HashMap<std::path::PathBuf, String>,
     },
-    /// 削除の確認（#862 / #1484, ダイアログの投函は #1942）。
+    /// The confirmation of deletion (#862 / #1484, post of the dialog since #1942).
     ///
-    /// **門番はすべて通したあと**の姿を載せる——`..` の除外・読み取り専用の拒否・恒久削除を
-    /// 保証できない FS での格下げ・ごみ箱へ送れない項目の除外は投函より前で済んでいて、
-    /// 配送先は尋ねて実行につなぐだけ。
+    /// It loads the form **after all the gatekeepers have been passed** — the exclusion of `..`,
+    /// the refusal of read-only, the downgrade on an FS that cannot guarantee permanent deletion
+    /// and the exclusion of items that cannot be sent to the Recycle Bin are finished before the
+    /// post, and the delivery destination only asks and connects to the execution.
     DeleteConfirm {
         sources: Vec<crate::domain::file_system::TransferSource>,
-        /// ダイアログに並べる表示名（`sources` と同じ並び）。
+        /// The display names listed in the dialog (in the same order as `sources`).
         names: Vec<String>,
         permanent: bool,
-        /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        /// The table of source keys for transfer following. It is fixed at the time of the post
+        /// and brought along (#2069).
         tag_keys: crate::application::tag_follow::TagSourceKeys,
-        /// 条件付き削除（#2240）の見出し。`Some` なら既定の見出しの代わりに出す。
+        /// The heading of a conditional deletion (#2240). If `Some`, it is shown instead of the
+        /// default heading.
         summary: Option<String>,
     },
-    /// 登録フォルダーの一覧（移動先として開く。ダイアログの投函は #1942）。
+    /// The list of bookmarks (opened as a destination. Post of the dialog since #1942).
     ///
-    /// 一覧の中身は開くときの最新でよいので、配送先が管理オブジェクトから引く。
+    /// The content of the list may be the latest at the time of opening, so the delivery
+    /// destination looks it up from the manager object.
     RegisteredFolders,
-    /// 登録フォルダーの一覧を**転送先**として開く（ダイアログの投函は #1942）。
+    /// Opens the list of bookmarks as the **transfer destination** (post of the dialog since
+    /// #1942).
     ///
-    /// 転送する対象は押した時点の選択で確定させる（一覧を開いている間に選択が変わりうる）。
-    /// 対象と出所 FS は**項目ごとに一組**で載せる（#1545 / #2079）——ツリーのノードはノードの
-    /// FS と境界形パス、横断集約一覧（`pinned://` / `tag://{id}`）の行は行ごとの実 FS。
-    /// 以前は `(パス, 表示名)` の列とアクティブペインのカレント FS を別々に載せていて、
-    /// ツリーが別の場所を指しているとロッシー形のパスがペインの FS へ投入されていた。
+    /// The transfer targets are fixed by the selection at the time of the press (the selection can
+    /// change while the list is open). The target and the source FS are loaded as **one set per
+    /// item** (#1545 / #2079) — for a tree node, the FS of the node and the boundary path; for a
+    /// row of a cross-FS aggregated listing (`pinned://` / `tag://{id}`), the real FS of each
+    /// row. Formerly the list of `(path, display name)` and the current FS of the active pane were
+    /// loaded separately, and when the tree pointed to another location a path in the lossy form
+    /// was submitted to the FS of the pane.
     TransferToRegisteredFolder {
         is_move: bool,
-        /// 宛先 FS の解決を行うペイン（`TransferDestination::dest_pane_index` と同じ役）。
+        /// The pane that resolves the destination FS (the same role as
+        /// `TransferDestination::dest_pane_index`).
         active_index: usize,
-        /// 項目ごとの `(境界パス, 表示名, 出所 FS)`。表示名は進捗ダイアログに実名を出すため
-        /// （#467）。門番（対象 FS の解決）は投函側で済んでいる。
+        /// The `(boundary path, display name, source FS)` per item. The display name is for
+        /// showing the real name in the progress dialog (#467). The gatekeeper (resolving the
+        /// target FS) is finished on the posting side.
         sources: Vec<crate::domain::file_system::TransferSource>,
-        /// 転送追従の出所キー表。投函時に確定させて連れていく（#2069）。
+        /// The table of source keys for transfer following. It is fixed at the time of the post
+        /// and brought along (#2069).
         tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
-    /// 登録フォルダーの階層ポップアップ（カスケード宛先メニュー, #1359）を転送先として開く。
+    /// Opens the hierarchical popup of bookmarks (the cascade destination menu, #1359) as the
+    /// transfer destination.
     ///
-    /// 載せ物は [`TransferToRegisteredFolder`](Self::TransferToRegisteredFolder) と同じで、
-    /// 宛先の選び方だけが違う。ダイアログではなく自前ポップアップのモーダルループを回す。
+    /// The payload is the same as [`TransferToRegisteredFolder`](Self::TransferToRegisteredFolder);
+    /// only how the destination is chosen differs. It runs the modal loop of a popup of its own
+    /// instead of a dialog.
     TransferCascadeMenu {
         is_move: bool,
         active_index: usize,
         sources: Vec<crate::domain::file_system::TransferSource>,
         tag_keys: crate::application::tag_follow::TagSourceKeys,
     },
-    /// 暗号化書庫の鍵の入力（#1397, ダイアログの投函は #1942）。
+    /// The input of the key of an encrypted archive (#1397, post of the dialog since #1942).
     ///
-    /// 失敗した列挙のエラーごと連れていく——中断されたら「尋ねなかったとき」と同じ失敗の
-    /// 見せ方へ落とすため。
+    /// It brings along the error of the failed enumeration — so that, if it is aborted, the
+    /// failure is shown in the same way as "when it was not asked".
     ArchivePassword {
         request: Box<
             crate::presentation::windows::window_state::directory_listing_controller::ArchivePasswordRequest,
         >,
     },
-    /// 書庫のパスワードを明示コマンドで預ける（#2177）。配送先は
-    /// `ArchivePasswordController::open_entry`。`ArchivePassword` が列挙の失敗から来るのに対し、
-    /// こちらは利用者が押した時点の対象を運ぶ。
+    /// Deposits the password of an archive with an explicit command (#2177). The delivery
+    /// destination is `ArchivePasswordController::open_entry`. Whereas `ArchivePassword` comes from
+    /// the failure of an enumeration, this one carries the target at the time the user pressed.
     ArchivePasswordEntry {
         archive: crate::domain::archive_identity::ArchiveIdentity,
     },
-    /// フォルダー同期の実行前プレビュー（#940, ダイアログの投函は #1942）。
+    /// The pre-execution preview of the folder sync (#940, post of the dialog since #1942).
     ///
-    /// 走査の結果は完了時点で確定しているので、`pending` ごと連れていく（完了後にペインから
-    /// 読み直すと、走査したのとは別のフォルダーを同期しうる）。
+    /// The result of the scan is fixed at the time of completion, so it is brought along together
+    /// with `pending` (reading it again from the pane after completion could sync a folder other
+    /// than the one that was scanned).
     SyncPreview {
         pending: Box<crate::presentation::windows::window_state::folder_sync_controller::PendingSync>,
     },
-    /// ファイル検証の結果（#643, ダイアログの投函は #1942）。閉じるだけで結果は持ち帰らない。
+    /// The result of the file verification (#643, post of the dialog since #1942). It only closes
+    /// and brings back no result.
     FileVerify {
         pending:
             Box<crate::presentation::windows::window_state::file_verify_controller::PendingVerify>,
     },
-    /// チェックサムファイルの作成（#1391）。オプションダイアログ → 投入。
+    /// Creating a checksum file (#1391). Options dialog -> submission.
     ///
-    /// **対象と書き出し先は投函する側で確定させて値で運ぶ**（`ExportList` と同じ作法）。
+    /// **The targets and the write destination are fixed on the posting side and carried by
+    /// value** (the same practice as `ExportList`).
     ChecksumCreate {
         request: Box<
             crate::presentation::windows::window_state::checksum_controller::ChecksumCreateModal,
         >,
     },
-    /// ファイル一括作成（#2678）。ダイアログ → 投入。
+    /// Bulk creation of files (#2678). Dialog -> submission.
     ///
-    /// **作成先・種類の一覧・既にある名前は投函する側で確定させて値で運ぶ**（`ChecksumCreate`
-    /// と同じ作法）。
+    /// **The destination, the list of kinds and the names that already exist are fixed on the
+    /// posting side and carried by value** (the same practice as `ChecksumCreate`).
     BulkCreateFiles {
         request: Box<
             crate::presentation::windows::window_state::bulk_create_controller::BulkCreateModal,
         >,
     },
-    /// チェックサムファイルで検証した結果（#1391）。閉じるだけで結果は持ち帰らない。
+    /// The result of verifying with a checksum file (#1391). It only closes and brings back no
+    /// result.
     ChecksumVerify {
         pending: Box<
             crate::presentation::windows::window_state::checksum_controller::PendingVerifyChecksum,
         >,
     },
-    /// 画像の回転（#2016）で、無劣化では回せなかった JPEG を再エンコードして回すかの確認。
+    /// In the rotation of an image (#2016), the confirmation of whether to re-encode and rotate a
+    /// JPEG that could not be rotated losslessly.
     ///
-    /// 対象は 1 本目のジョブが確定させたもの。配送先は訊いて投げるだけ。
+    /// The targets are those fixed by the first job. The delivery destination only asks and
+    /// submits.
     ImageReencodeConfirm {
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         items: Vec<crate::application::job_manager::RotateTarget>,
         turn: crate::application::image_rotate::QuarterTurn,
     },
-    /// テキストの文字コード・改行コード変換（#1369）。判定結果のダイアログ → 変換の投入。
+    /// Converting the character encoding and line endings of text (#1369). The dialog of the
+    /// detection result -> submission of the conversion.
     TextConvert {
         pending: Box<
             crate::presentation::windows::window_state::text_convert_controller::PendingAnalyzeText,
         >,
     },
-    /// 重複ファイル検索の結果（#879, ダイアログの投函は #1942）。
+    /// The result of the duplicate file search (#879, post of the dialog since #1942).
     ///
-    /// 選ばれた対象は配送先が既存の削除経路へ渡す（確認・ごみ箱・Undo をそこで作り直さない）。
+    /// The delivery destination hands the chosen targets to the existing deletion route (the
+    /// confirmation, the Recycle Bin and Undo are not rebuilt there).
     DuplicateResult {
         pending: Box<
             crate::presentation::windows::window_state::duplicate_finder_controller::PendingDuplicateScan,
         >,
     },
-    /// 重複ファイル検索の走査前オプション（#1466）。
+    /// The pre-scan options of the duplicate file search (#1466).
     ///
-    /// 起点・基準・逆ペインは配送先が `WindowState` から取り直す（フォルダー比較と同じ形）。
+    /// The origin, the reference and the opposite pane are taken again by the delivery destination
+    /// from `WindowState` (the same form as the folder comparison).
     DuplicateOptions,
-    /// 一覧の CSV/TSV エクスポート（#1366）。オプションダイアログ → 保存先の選択 → 投入。
+    /// The CSV/TSV export of the list (#1366). Options dialog -> choosing the save destination ->
+    /// submission.
     ///
-    /// **対象は投函する側で確定させて値で運ぶ**（`FileTypeSummary` と同じ作法）。配送までに
-    /// 列挙の完了が挟まってモデルが入れ替わっても、書き出すのは押したときの一覧・チェック。
+    /// **The target is fixed on the posting side and carried by value** (the same practice as
+    /// `FileTypeSummary`). Even if the completion of an enumeration comes in before delivery and
+    /// the model is swapped, what is written out is the list and the checks at the time of the
+    /// press.
     ExportList {
         request: Box<
             crate::presentation::windows::window_state::list_export_controller::ExportRequest,
         >,
     },
-    /// フォルダー比較マークの条件選択（#861, ダイアログの投函は #1942）。
+    /// The condition choice of the folder comparison marks (#861, post of the dialog since #1942).
     ///
-    /// 比較する 2 ペインも畳む索引も配送先が取り直す。
+    /// The delivery destination takes again both the 2 panes to compare and the index that the
+    /// opposite pane is folded into.
     FolderCompare,
-    /// 新規フォルダーの作成（#1412 / #1483, ダイアログの投函は #1942）。
+    /// Creating a new folder (#1412 / #1483, post of the dialog since #1942).
     ///
-    /// `prefer_move` は「選択項目をこのフォルダーへ移動する」の初期値（専用コマンドから
-    /// 開いたときだけ真）。作る先はアクティブペインのカレントで、配送先が取り直す。
+    /// `prefer_move` is the initial value of "Move the selected items into it" (true only
+    /// when opened from the dedicated command). The place to create it is the current folder of
+    /// the active pane, and the delivery destination takes it again.
     CreateDir { prefer_move: bool },
-    /// 除外してコピー / 移動（#1406, ダイアログの投函は #1725 / #1942）。
+    /// Copy / move with exclusion (#1406, post of the dialog since #1725 / #1942).
     ///
-    /// 対象はアクティブペインの選択・押した時点のもの。配送先が `WindowState` を取り直して
-    /// 除外パターン入力ダイアログを開き、確定したら反対ペインへ運ぶ。
+    /// The target is the selection of the active pane at the time of the press. The delivery
+    /// destination takes `WindowState` again, opens the dialog for entering exclusion patterns, and
+    /// on confirmation carries the items to the opposite pane.
     ExcludeTransfer { is_move: bool },
-    /// 似た名前のフォルダーへの自動仕分け（#1368）。対象・候補・宛先は押した時点で確定させて
-    /// 連れていく。配送先がプレビューを開き、確定したら通常の転送の合流点へ渡す。
+    /// Automatic sorting into folders with similar names (#1368). The targets, the candidates and
+    /// the destinations are fixed at the time of the press and brought along. The delivery
+    /// destination opens the preview and, on confirmation, hands it to the merge point of ordinary
+    /// transfers.
     SimilarSort {
         request: Box<
             crate::presentation::windows::window_state::file_operation_controller::SimilarSortModal,
         >,
     },
-    /// 属性変更（#1620）。対象は押した時点の選択で確定させる。
+    /// Attribute change (#1620). The targets are fixed by the selection at the time of the press.
     AttributeChange {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         items: Vec<crate::domain::FileItem>,
     },
-    /// 日時変更（#1465）。`focused` はダイアログの初期値を引く行。
+    /// Timestamp change (#1465). `focused` is the row from which the initial value of the dialog
+    /// is taken.
     TimestampChange {
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         items: Vec<crate::domain::FileItem>,
         focused: Option<crate::domain::FileItem>,
     },
-    /// タブセットの保存（#1396）。名前入力・上書き確認・保存までを配送先が行う。対象の
-    /// タブ構成は開いた時点の `WindowState` から取り直す（`DuplicateName` と違い、押した時点で
-    /// 確定させる値が無い）。
+    /// Saving a tab set (#1396). The delivery destination does everything through the name input,
+    /// the overwrite confirmation and the save. The tab layout to be saved is taken again from
+    /// `WindowState` at the time of opening (unlike `DuplicateName`, there is no value to fix at
+    /// the time of the press).
     TabSetSave,
-    /// タブセットの削除確認（#1396）。`name` は保存済みタブセットのポップアップで選んだ時点の
-    /// もの——確認を投函してから閉じた後に読み直すファイルの中身が変わっていても、削除するのは
-    /// 選んだ名前で一貫させる。
+    /// The deletion confirmation of a tab set (#1396). `name` is the one at the time it was chosen
+    /// in the popup of saved tab sets — even if the content of the file read again after the
+    /// confirmation is posted and closed has changed, the deletion is kept consistent with the name
+    /// that was chosen.
     TabSetDelete(String),
-    /// タブのカスタム名の変更（#1437）。`path` は押した／アクティブだったタブのパス——
-    /// タブの位置（pane_index/tab_index）ではなくパスで運ぶのは、`TabDecorationManager` の
-    /// キーがパス単位（同じ場所を開く全タブへ同じ名前が効く）で、配送先の [`tab_ops::rename_tab`]
-    /// もパスから引き直すため。
+    /// Changing the custom name of a tab (#1437). `path` is the path of the tab that was pressed /
+    /// was active — it is carried by path rather than by the position of the tab
+    /// (pane_index/tab_index) because the key of the `TabDecorationManager` is per path (the same
+    /// name takes effect on all tabs that open the same location), and the delivery destination's
+    /// [`tab_ops::rename_tab`] also looks it up again from the path.
     ///
     /// [`tab_ops::rename_tab`]: crate::presentation::keyboard::tab_ops::rename_tab
     TabRename { path: crate::domain::virtual_path::VirtualPath },
 }
 
-/// `AppMessage` を `Box` 化して `PostMessageW`（非同期）で UI スレッドへ送る。
+/// Boxes an `AppMessage` and sends it to the UI thread with `PostMessageW` (asynchronous).
 ///
-/// 成功時はメッセージキューへ所有権が渡り、受信側 [`from_lparam`] が回収する。`PostMessageW` が
-/// 失敗した場合のみ、ここで `Box::from_raw` により所有権を回収してリークを防ぐ。戻り値は投函成功可否。
+/// On success the ownership passes to the message queue, and the receiving side [`from_lparam`]
+/// reclaims it. Only when `PostMessageW` fails is the ownership reclaimed here by
+/// `Box::from_raw` to prevent a leak. The return value is whether the post succeeded.
 pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
     try_post_app_message(hwnd, msg).is_ok()
 }
 
-/// [`post_app_message`] と同じ投函だが、失敗したら**載せたものを返す**。
+/// The same post as [`post_app_message`], but on failure it **returns what was loaded**.
 ///
-/// 投函できなかったときに代わりの手当てが要る経路のための入口。投函した先で失敗を表示する
-/// つもりだった処理（#1942 の書庫パスワード）は、`false` を受け取っても材料が
-/// [`post_app_message`] の中で解放済みなので何も出せない——「読み込み中」のまま固まる
-/// （#897 が塞いだ形）。返してもらえば、尋ねなかったときと同じ失敗の見せ方へ落とせる。
-// `AppMessage` は大きいが、`Box` に包むと**成功する側**——ほぼ全ての投函——に余分な確保が
-// 1 つ増える。返すのは「投函できなかった元の値」で、受け取るのは失敗したときだけなので、
-// 大きさを持ち回るコストは payload の再確保より安い。
+/// The entry point for routes that need a substitute measure when the post could not be made. A
+/// process that intended to show the failure at the destination of the post (the archive password
+/// of #1942) cannot show anything even if it receives `false`, because the material has already
+/// been released inside [`post_app_message`] — it stays stuck at "Loading" (the form that #897
+/// closed). If it is given back, the failure can be shown in the same way as "when it was not
+/// asked".
+// `AppMessage` is large, but wrapping it in a `Box` adds one extra allocation to the **successful
+// side** — almost every post. What is returned is "the original value that could not be posted",
+// and it is received only on failure, so the cost of carrying the size around is cheaper than
+// reallocating the payload.
 #[allow(clippy::result_large_err)]
 pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessage> {
-    // 内蔵コマンドの列（#1536）が走っている間に投函したモーダルを数える。数えた投函には
-    // `WPARAM` に印を付け、配送の出口（`app_messages::handle`）が印を見て数を戻す——
-    // 数えていない投函（列の外・背景スレッドから）を配送で減らすと、列が待っている
-    // モーダルの分まで打ち消してしまう。
+    // Counts the modals posted while a sequence of built-in commands (#1536) is running. A
+    // counted post is marked in `WPARAM`, and the exit of delivery (`app_messages::handle`) looks
+    // at the mark and gives the count back — if a post that was not counted (from outside a
+    // sequence, or from a background thread) were decremented at delivery, it would cancel even
+    // the share of the modal that the sequence is waiting for.
     let counted = crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_posting(hwnd, &msg);
-    // テストは `HWND(null)` で回るのでモーダルの投函がここで落ちる。捕まえて配送まで回す
-    // （#1942、`crate::tests::modal_pump` のモジュールコメント）。捕まえるのは `ShowModalDialog`
-    // と `NotifyUser`（#1957）の 2 つだけで、他のメッセージは投函の成否も含めてこれまでどおり。
-    // 足場が載っていなければ
-    // `capture` は受け取った値をそのまま返すので、製品では下の `PostMessageW` へ落ちる。
+    // Tests run with `HWND(null)`, so the post of a modal fails here. It is caught and run through
+    // to delivery (#1942, the module comment of `crate::tests::modal_pump`). Only two are caught,
+    // `ShowModalDialog` and `NotifyUser` (#1957); other messages are as before, including whether
+    // their post succeeds. If no foothold is loaded, `capture` returns the value it received as it
+    // is, so in the product it falls to the `PostMessageW` below.
     let msg = match crate::tests::modal_pump::capture(msg, counted) {
         Ok(()) => return Ok(()),
         Err(msg) => msg,
     };
     let ptr = Box::into_raw(Box::new(msg));
-    // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。
+    // SAFETY: ptr is a valid non-null pointer obtained from the Box::into_raw just above.
     unsafe {
         if let Err(e) = PostMessageW(
             Some(hwnd),
@@ -1521,10 +1747,12 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
         ) {
             log::warn!("post_app_message failed for {hwnd:?}: {e:?}");
             if counted {
-                // 届かないので配送の出口も通らない。数えた分をここで戻す。
+                // It never arrives, so it does not pass the exit of delivery either. The count is
+                // given back here.
                 crate::presentation::windows::window_state::command_sequence_controller::modal_track::note_delivered(hwnd);
             }
-            // 投函失敗時はキューへ渡っていないため、ここで回収して呼び出し元へ返す。
+            // When the post fails it has not been handed to the queue, so it is reclaimed here and
+            // returned to the caller.
             Err(*Box::from_raw(ptr))
         } else {
             Ok(())
@@ -1532,27 +1760,31 @@ pub fn try_post_app_message(hwnd: HWND, msg: AppMessage) -> Result<(), AppMessag
     }
 }
 
-/// [`try_post_app_message`] が「列が数えたモーダル」の投函に付ける `WPARAM` の値（#1536）。
-/// 配送の出口がこれを見て数を戻す。数えていない投函は `0`。
+/// The `WPARAM` value that [`try_post_app_message`] attaches to the post of "a modal that the
+/// sequence counted" (#1536). The exit of delivery looks at it and gives the count back. A post
+/// that was not counted is `0`.
 pub const WPARAM_COUNTED_MODAL: usize = 1;
 
-/// `AppMessage` を `Box` 化して `SendMessageW`（同期）で UI スレッドへ送る。
+/// Boxes an `AppMessage` and sends it to the UI thread with `SendMessageW` (synchronous).
 ///
-/// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。宛先（親ウィンドウ）が常に
-/// 有効な子ウィンドウ起点の同期メッセージ（CloseTab / TabSelected / NewTab / TabReordered /
-/// TabDroppedOnPane / TabSplitHover / TabDroppedToSplit /
+/// Because delivery is synchronous, the receiving wnd_proc reclaims it with a single
+/// `from_lparam`. It is dedicated to the synchronous messages that originate from child windows
+/// whose destination (the parent window) is always valid (CloseTab / TabSelected / NewTab /
+/// TabReordered / TabDroppedOnPane / TabSplitHover / TabDroppedToSplit /
 /// TabDragHoverSwitch /
-/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested）専用。
-/// パンくずの `BreadcrumbFlyoutRequested`（#825）と `BreadcrumbContextMenuRequested`（#1714）は
-/// 子ウィンドウ起点だが**投函**する（親の処理がバーの状態を書き換える / モーダルループを回す
-/// ため。各バリアントの説明を参照）。`ShowPopupMenu`（#1725）はコマンドのディスパッチ起点で、
-/// こちらも投函専用（同期で送ると呼び出し元の `&mut WindowState` を握ったまま開いてしまう）。
-/// KeyEvent も同期配送だが、テスト時に
-/// モックへ差し替えられるよう [`send_key_event_via`] が直接 `send_message` を呼ぶため、ここは通らない。
+/// ShowCommandOverflow / BreadcrumbSegmentClicked / BreadcrumbEditRequested).
+/// The breadcrumb's `BreadcrumbFlyoutRequested` (#825) and `BreadcrumbContextMenuRequested`
+/// (#1714) originate from a child window but are **posted** (because the processing of the parent
+/// rewrites the state of the bar / runs a modal loop; see the description of each variant).
+/// `ShowPopupMenu` (#1725) originates from the dispatch of a command, and it too is post-only (if
+/// sent synchronously, it would open while still holding the caller's `&mut WindowState`).
+/// KeyEvent is also delivered synchronously, but so that it can be swapped for a mock in tests,
+/// [`send_key_event_via`] calls `send_message` directly, so it does not pass through here.
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));
-    // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。SendMessageW は同期配送のため
-    // 受信ハンドラー内で from_lparam が 1 回だけ回収する。
+    // SAFETY: ptr is a valid non-null pointer obtained from the Box::into_raw just above.
+    // SendMessageW delivers synchronously, so from_lparam in the receiving handler reclaims it
+    // exactly once.
     unsafe {
         SendMessageW(
             hwnd,
@@ -1563,19 +1795,20 @@ pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     }
 }
 
-/// キーイベントを [`KeyboardStateProvider`] 抽象経由で送る。テスト時はモックの `send_message` が
-/// 記録できるよう、既存トレイトメソッドへ boxing して funnel する（同期・単一配送）。
+/// Sends a key event through the [`KeyboardStateProvider`] abstraction. So that the mock's
+/// `send_message` can record it in tests, it is boxed and funneled into the existing trait method
+/// (synchronous, single delivery).
 pub fn send_key_event_via(provider: &dyn KeyboardStateProvider, hwnd: HWND, vkey: u16) -> LRESULT {
     let ptr = Box::into_raw(Box::new(AppMessage::KeyEvent { vkey }));
     provider.send_message(hwnd, WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize))
 }
 
-/// `WM_APP_DISPATCH` の `LPARAM` から `AppMessage` の所有権を回収する。
+/// Reclaims the ownership of the `AppMessage` from the `LPARAM` of `WM_APP_DISPATCH`.
 ///
 /// # Safety
-/// `lparam` は [`post_app_message`] / [`send_app_message`] / [`send_key_event_via`] が
-/// `Box::into_raw(Box<AppMessage>)` で載せた生ポインタでなければならない。呼び出しは搬送 1 件につき
-/// ちょうど 1 回（受信 `app_messages::handle` の冒頭）に限る。
+/// `lparam` must be the raw pointer that [`post_app_message`] / [`send_app_message`] /
+/// [`send_key_event_via`] loaded with `Box::into_raw(Box<AppMessage>)`. It may be called exactly
+/// once per transported message (at the start of the receiving `app_messages::handle`).
 pub unsafe fn from_lparam(lparam: LPARAM) -> AppMessage {
     *unsafe { Box::from_raw(lparam.0 as *mut AppMessage) }
 }

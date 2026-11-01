@@ -3,17 +3,21 @@ use crate::presentation::components::pane::Pane;
 
 pub struct PaneManager {
     pub panes: Vec<Pane>,
-    /// 操作対象のペイン。**直接書き換えず [`set_active_pane_index`](Self::set_active_pane_index)
-    /// を通す**（非アクティブペインの減光 #1429 がこの値から決まるため）。
+    /// The pane being operated on. **Do not write it directly; go through
+    /// [`set_active_pane_index`](Self::set_active_pane_index)** (the dimming of the inactive pane,
+    /// #1429, is decided from this value).
     active_pane_index: usize,
-    /// 非アクティブペインへ被せる地色ベールの不透明度（#1429）。**0 は減光しない**。
+    /// The opacity of the background-color veil laid over the inactive pane (#1429). **0 means no
+    /// dimming**.
     ///
-    /// 設定（`[panes]`）とハイコントラストから決まる値で、
-    /// `LayoutController::apply_theme_all` が配る。「どのペインが非アクティブか」と掛け合わせて
-    /// 各ビューへ配るのが [`apply_inactive_dim`](Self::apply_inactive_dim)。
+    /// A value decided from the setting (`[panes]`) and high contrast, which
+    /// `LayoutController::apply_theme_all` distributes. What multiplies it by "which pane is
+    /// inactive" and distributes it to each view is
+    /// [`apply_inactive_dim`](Self::apply_inactive_dim).
     inactive_dim_alpha: u8,
-    /// 閉じたタブの記録（#1343）。ウィンドウ単位で持つ——ペインに持たせると、ペインが畳まれた
-    /// とき（`set_dual_mode(false)` の `panes.truncate(1)` 等）に一緒に消えてしまう。
+    /// The record of closed tabs (#1343). It is held per window — if a pane held it, it would
+    /// disappear together with the pane when the pane is collapsed (`panes.truncate(1)` in
+    /// `set_dual_mode(false)`, etc.).
     closed_tabs: ClosedTabHistory,
 }
 
@@ -27,51 +31,60 @@ impl PaneManager {
         }
     }
 
-    /// 閉じたタブの記録（#1343）。
+    /// The record of closed tabs (#1343).
     pub fn closed_tabs(&self) -> &ClosedTabHistory {
         &self.closed_tabs
     }
 
-    /// 閉じたタブの記録の場所を書き換える（接続し直したエンドポイントのユーザーの追従、#2886）。
+    /// Rewrites the places of the closed tab record (following the user of an endpoint that was
+    /// reconnected, #2886).
     pub fn closed_tabs_mut(&mut self) -> &mut ClosedTabHistory {
         &mut self.closed_tabs
     }
 
-    /// 直近に閉じたタブの記録を取り出す（復元用、#1343）。
+    /// Takes out the record of the most recently closed tab (for restoring, #1343).
     pub fn pop_closed_tab(&mut self) -> Option<ClosedTab> {
         self.closed_tabs.pop()
     }
 
-    /// 記録一覧の `index` 位置にある記録を取り出す（タブ一覧ポップアップから直接指定して開き直す
-    /// #1392）。`pop_closed_tab` と違い LIFO の先頭に限らない。
+    /// Takes out the record at position `index` of the record list (reopening by specifying it
+    /// directly from the tab list popup, #1392). Unlike `pop_closed_tab`, it is not limited to
+    /// the head of the LIFO.
     pub fn remove_closed_tab(&mut self, index: usize) -> Option<ClosedTab> {
         self.closed_tabs.remove(index)
     }
 
-    /// `pane_index` の `tab_index` のタブを閉じ、記録へ積む（#1343）。実際に閉じたら `true`。
+    /// Closes the tab `tab_index` of `pane_index` and pushes it onto the record (#1343). `true` if
+    /// it was actually closed.
     ///
-    /// **タブを閉じる本番の経路はすべてここを通す**（閉じたタブ履歴 #1343 の記録点）。
-    /// [`Pane::remove_tab`](crate::presentation::components::pane::Pane::remove_tab) を直接呼ぶと
-    /// 記録されない。
+    /// **Every production route that closes a tab goes through here** (the recording point of the
+    /// closed tab history, #1343). Calling
+    /// [`Pane::remove_tab`](crate::presentation::components::pane::Pane::remove_tab) directly
+    /// does not record it.
     ///
-    /// **ロック中のタブ（#1395）は閉じない。** 上位の各入口（`close_tabs` / `close_active_tab` /
-    /// `PaneLifecycleController::close_tab`）も個別に弾いているが、ここは記録点でもある
-    /// 最後の防衛線——弾かずに `ClosedTab::capture` へ進むと、閉じていないのに履歴へ積んでしまう。
+    /// **A locked tab (#1395) is not closed.** Each upper entry point (`close_tabs` /
+    /// `close_active_tab` / `PaneLifecycleController::close_tab`) also rejects it individually,
+    /// but this is the last line of defense, and also the recording point — if it were not
+    /// rejected and went on to `ClosedTab::capture`, it would be pushed onto the history although
+    /// it was not closed.
     pub fn remove_tab(&mut self, pane_index: usize, tab_index: usize) -> bool {
         self.remove_tab_inner(pane_index, tab_index, true)
     }
 
-    /// `pane_index` の `tab_index` のタブを、閉じたタブ履歴（#1343）へ**残さず**取り除く。
+    /// Removes the tab `tab_index` of `pane_index` **without leaving it in** the closed tab
+    /// history (#1343).
     ///
-    /// 「閉じた」のではなく居場所を変えただけの削除向け——移動（`tab_ops::transfer_tab`、
-    /// #1417）・タブセットの自動タブ置き換え（`TabSetController`、#1396）のように、利用者が
-    /// 「閉じた」と思っていない削除に使う。一度 [`remove_tab`](Self::remove_tab) で積んでから
-    /// [`pop_closed_tab`](Self::pop_closed_tab) で取り除くやり方は、履歴が上限
-    /// （[`CLOSED_TAB_HISTORY_LIMIT`](super::closed_tabs::CLOSED_TAB_HISTORY_LIMIT)）に達している
-    /// と最古の本物の記録を押し出してしまうため使わない。
+    /// For removals that are not a "close" but only a change of place — it is used for removals
+    /// the user does not think of as "closed", such as a move (`tab_ops::transfer_tab`, #1417)
+    /// and the automatic tab replacement of tab sets (`TabSetController`, #1396). The way of
+    /// pushing it once with [`remove_tab`](Self::remove_tab) and then removing it with
+    /// [`pop_closed_tab`](Self::pop_closed_tab) is not used, because when the history has reached
+    /// its limit
+    /// ([`CLOSED_TAB_HISTORY_LIMIT`](super::closed_tabs::CLOSED_TAB_HISTORY_LIMIT)) it pushes out
+    /// the oldest genuine record.
     ///
-    /// ロック中のタブ（#1395）は閉じない・最後の 1 枚は閉じない、という規約は
-    /// [`remove_tab`](Self::remove_tab) と共通。
+    /// The convention that a locked tab (#1395) is not closed and the last tab is not closed is
+    /// shared with [`remove_tab`](Self::remove_tab).
     pub fn remove_tab_unrecorded(&mut self, pane_index: usize, tab_index: usize) -> bool {
         self.remove_tab_inner(pane_index, tab_index, false)
     }
@@ -99,20 +112,24 @@ impl PaneManager {
         true
     }
 
-    /// `pane_index` のペインを丸ごと閉じ、全タブを記録へ積んでから取り除く（#1343）。
+    /// Closes the pane `pane_index` as a whole, pushing all its tabs onto the record and then
+    /// removing them (#1343).
     ///
-    /// **`set_dual_mode(false)` の `panes.truncate(1)` はここを通らない**——あちらは「閉じる」
-    /// ではなくデュアルペイン⇔単一ペインのモード切替で、切り替えた分だけ記録されると、
-    /// 右ペインの枚数ぶんで左ペインの履歴が押し流されてしまう。
+    /// **The `panes.truncate(1)` of `set_dual_mode(false)` does not go through here** — that is
+    /// not a "close" but a mode switch between dual pane and single pane, and if the switch were
+    /// recorded, the history of the left pane would be pushed out by the number of tabs of the
+    /// right pane.
     ///
-    /// タブは **index 降順**で積む——`tab_ops::close_tabs` の一括クローズと同じ順で、復元は LIFO
-    /// なので先頭のタブから順に戻り、元の位置へ 1 枚ずつ挿すと繰り返しで元の並びに戻る
-    /// （`bulk_closed_tabs_reopen_in_their_original_order` が固定する契約）。昇順に積むと
-    /// 末尾のタブから戻って既存のタブと交互に挟まる。今の呼び出し元は 1 枚のペインだけだが、
-    /// 順序は呼び出し元でなくここの契約にしておく。
+    /// Tabs are pushed in **descending index order** — the same order as the bulk close of
+    /// `tab_ops::close_tabs`; the restore is LIFO, so the tabs come back starting from the first
+    /// one, and inserting them one by one at their original positions repeatedly returns the
+    /// original order (the contract pinned by `bulk_closed_tabs_reopen_in_their_original_order`).
+    /// Pushed in ascending order, the tabs would come back from the last one and get interleaved
+    /// with the existing tabs. The current caller handles only a single pane, but the order is made
+    /// the contract here rather than the caller's.
     ///
-    /// ロール解決の後始末（`RolesController::cleanup_roles_for_view`）は呼ばない——このメソッドは
-    /// `WindowState` を持たないため、呼び出し側の責務のまま残す。
+    /// It does not call the cleanup of role resolution (`RolesController::cleanup_roles_for_view`)
+    /// — this method has no `WindowState`, so it stays the caller's responsibility.
     pub fn remove_pane(&mut self, pane_index: usize) {
         let Some(pane) = self.panes.get(pane_index) else {
             return;
@@ -125,36 +142,39 @@ impl PaneManager {
         self.panes.remove(pane_index);
     }
 
-    /// 操作対象のペイン。
+    /// The pane being operated on.
     pub fn active_pane_index(&self) -> usize {
         self.active_pane_index
     }
 
-    /// 操作対象のペインを切り替え、減光（#1429）を配り直す。
+    /// Switches the pane being operated on and redistributes the dimming (#1429).
     ///
-    /// **アクティブペインの代入はすべてここを通す。** 切替の入口は 10 か所以上あり
-    /// （フォーカス獲得・Tab 巡回・タブクリック・右クリック・ペイン開閉…）、入口ごとに
-    /// 「減光も配り直す」を書くと入口を足すたびに漏れる（#1274 と同型）。値と派生表示を
-    /// 同じ型に閉じ込めて、代入だけで整合が保たれるようにしてある。
+    /// **Every assignment of the active pane goes through here.** There are 10 or more entry points
+    /// for switching (gaining focus, Tab cycling, tab click, right click, opening/closing a
+    /// pane…), and writing "redistribute the dimming too" at each entry point would miss one every
+    /// time an entry point is added (the same type as #1274). The value and the derived display
+    /// are enclosed in the same type so that consistency is kept by the assignment alone.
     pub fn set_active_pane_index(&mut self, index: usize) {
         self.active_pane_index = index;
         self.apply_inactive_dim();
     }
 
-    /// 減光の量（設定 × ハイコントラスト）を差し替えて配り直す（#1429）。
+    /// Replaces the amount of dimming (setting × high contrast) and redistributes it (#1429).
     pub fn set_inactive_dim_alpha(&mut self, alpha: u8) {
         self.inactive_dim_alpha = alpha;
         self.apply_inactive_dim();
     }
 
-    /// 現在のアクティブペインと減光量を全ビューへ配る（#1429）。
+    /// Distributes the current active pane and the dimming amount to all views (#1429).
     ///
-    /// ペインやタブの増減で構成が変わったあとにも呼ぶ（新しく作ったビューは減光 0 で始まる
-    /// ため、非アクティブ側に足したビューが 1 枚だけ明るいまま残る）。
+    /// It is also called after the composition changes because panes or tabs were added or removed
+    /// (a newly created view starts with dimming 0, so a view added to the inactive side would
+    /// stay bright, alone).
     ///
-    /// アクティブなタブだけでなく**全タブ**へ配るのは、隠れているタブが表に出るのは
-    /// `set_visible` の一瞬で、そこから配り直すと切替の 1 フレームだけ明るい一覧が見えるため。
-    /// 各ビュー側が「値が変わったときだけ再描画」に落とすので、余分に配っても描画は増えない。
+    /// It is distributed to **all tabs**, not only the active tab, because a hidden tab comes to
+    /// the front at the moment of `set_visible`, and redistributing from there would let a bright
+    /// file list be seen for one frame of the switch. Each view falls to "redraw only when the
+    /// value changes", so distributing extra does not increase drawing.
     pub fn apply_inactive_dim(&self) {
         for (index, pane) in self.panes.iter().enumerate() {
             let alpha = if index == self.active_pane_index {
@@ -181,8 +201,9 @@ mod tests {
     use crate::tests::mocks::MockListView;
     use std::sync::{Arc, Mutex};
 
-    /// `pane_index` のアクティブタブへモック一覧を差し込み、減光量の観測ハンドルを返す。
-    /// `Box<dyn ListViewOperation>` へ入れると中を覗けないため、差し込む前に複製する。
+    /// Inserts a mock file list into the active tab of `pane_index` and returns the observation
+    /// handle of the dimming amount. Once it is put in a `Box<dyn ListViewOperation>` the inside
+    /// cannot be peeked at, so it is cloned before inserting.
     fn attach_view(state: &mut WindowState, pane_index: usize) -> Arc<Mutex<u8>> {
         let mock = MockListView::new();
         let dim = mock.inactive_dim.clone();
@@ -192,7 +213,8 @@ mod tests {
         dim
     }
 
-    /// #1429: 減光量は「非アクティブなペイン」にだけ配られる。アクティブ側は常に 0。
+    /// #1429: The dimming amount is distributed only to the "inactive pane". The active side is
+    /// always 0.
     #[test]
     fn dim_goes_to_the_inactive_pane_only() {
         let mut state = create_test_state();
@@ -201,12 +223,17 @@ mod tests {
         let right = attach_view(&mut state, 1);
 
         state.ui.pane_manager.set_inactive_dim_alpha(51);
-        assert_eq!(*left.lock().unwrap(), 0, "アクティブ側は減光しない");
-        assert_eq!(*right.lock().unwrap(), 51, "非アクティブ側へ配る");
+        assert_eq!(*left.lock().unwrap(), 0, "the active side is not dimmed");
+        assert_eq!(
+            *right.lock().unwrap(),
+            51,
+            "it is distributed to the inactive side"
+        );
     }
 
-    /// #1429: アクティブペインの切替だけで減光が入れ替わる。**入口ごとに配り直しを書かない**
-    /// ための性質で、`set_active_pane_index` が唯一の代入口であることを固定する。
+    /// #1429: Switching the active pane alone swaps the dimming. A property so that **the
+    /// redistribution need not be written at each entry point**, pinning that
+    /// `set_active_pane_index` is the only assignment port.
     #[test]
     fn switching_the_active_pane_swaps_the_dim() {
         let mut state = create_test_state();
@@ -221,7 +248,7 @@ mod tests {
         assert_eq!(*right.lock().unwrap(), 0);
     }
 
-    /// #1429: 減光量 0（設定オフ・ハイコントラスト）ではどのペインも減光しない。
+    /// #1429: With a dimming amount of 0 (setting off, high contrast) no pane is dimmed.
     #[test]
     fn zero_alpha_dims_nothing() {
         let mut state = create_test_state();
@@ -229,15 +256,24 @@ mod tests {
         let left = attach_view(&mut state, 0);
         let right = attach_view(&mut state, 1);
         state.ui.pane_manager.set_inactive_dim_alpha(51);
-        assert_eq!(*right.lock().unwrap(), 51, "前提: 減光が乗っている");
+        assert_eq!(
+            *right.lock().unwrap(),
+            51,
+            "premise: the dimming is applied"
+        );
 
         state.ui.pane_manager.set_inactive_dim_alpha(0);
 
         assert_eq!(*left.lock().unwrap(), 0);
-        assert_eq!(*right.lock().unwrap(), 0, "オフに戻すと元の明るさへ戻る");
+        assert_eq!(
+            *right.lock().unwrap(),
+            0,
+            "turning it off returns to the original brightness"
+        );
     }
 
-    /// #1429: 単一ペインでは減光する相手がいない（設定がオンでも見た目は変わらない）。
+    /// #1429: In a single pane there is nothing to dim (the look does not change even if the
+    /// setting is on).
     #[test]
     fn single_pane_is_never_dimmed() {
         let mut state = create_test_state();
@@ -248,15 +284,16 @@ mod tests {
         assert_eq!(*only.lock().unwrap(), 0);
     }
 
-    /// #1429: 非アクティブペインの**隠れているタブ**にも配る。切替の 1 フレームだけ明るい
-    /// 一覧が見えるのを防ぐため、アクティブタブに限らず全タブへ届いていること。
+    /// #1429: It is distributed to the **hidden tabs** of the inactive pane too. To prevent a
+    /// bright file list from being seen for one frame of the switch, it must reach all tabs, not
+    /// only the active tab.
     #[test]
     fn dim_reaches_background_tabs_of_the_inactive_pane() {
         let mut state = create_test_state();
         push_second_pane(&mut state);
         attach_view(&mut state, 0);
 
-        // 右ペインへ 2 枚目のタブを足し、両方のタブへモックを据える。
+        // Add a second tab to the right pane and set a mock in both tabs.
         let path = crate::domain::virtual_path::VirtualPath::from_physical(
             std::path::PathBuf::from("C:\\"),
         );
@@ -275,9 +312,11 @@ mod tests {
         }
     }
 
-    /// ペインごと閉じたときの記録は **index 降順**で積む（#1343）——`tab_ops::close_tabs` の
-    /// 一括クローズと同じ順で、LIFO で取り出すと先頭のタブから戻る。今の呼び出し元は 1 枚の
-    /// ペインだけなので、複数枚の順序はここで直接固定する（昇順に積むと末尾から戻る）。
+    /// The record made when a whole pane is closed is pushed in **descending index order**
+    /// (#1343) — the same order as the bulk close of `tab_ops::close_tabs`, and taking it out
+    /// LIFO brings the tabs back from the first one. The current caller handles only a single
+    /// pane, so the order for several tabs is pinned directly here (pushed in ascending order,
+    /// they would come back from the last one).
     #[test]
     fn remove_pane_records_its_tabs_so_that_the_first_tab_pops_first() {
         use crate::domain::virtual_path::VirtualPath;
@@ -309,12 +348,13 @@ mod tests {
         assert_eq!(
             popped,
             expected.into_iter().enumerate().collect::<Vec<_>>(),
-            "先頭のタブ（index 0）から順に取り出せる"
+            "they can be taken out in order, starting from the first tab (index 0)"
         );
     }
 
-    /// ロック中のタブ（#1395）は `remove_tab` で消えない。閉じたタブ履歴にも積まれない
-    /// ——最後の防衛線として、ここで拒否されたときは記録もされていないはずのため。
+    /// A locked tab (#1395) is not removed by `remove_tab`. It is not pushed onto the closed tab
+    /// history either — as the last line of defense, a tab rejected here should not have been
+    /// recorded.
     #[test]
     fn remove_tab_refuses_locked_tab() {
         use crate::domain::virtual_path::VirtualPath;
@@ -327,20 +367,20 @@ mod tests {
 
         let removed = state.ui.pane_manager.remove_tab(0, 1);
 
-        assert!(!removed, "ロック中のタブは消えない");
+        assert!(!removed, "a locked tab is not removed");
         assert_eq!(
             state.ui.pane_manager.panes[0].tabs.len(),
             2,
-            "枚数は変わらない"
+            "the number of tabs does not change"
         );
         assert!(
             state.ui.pane_manager.closed_tabs().is_empty(),
-            "閉じていないので履歴にも積まれない"
+            "it was not closed, so it is not pushed onto the history either"
         );
     }
 
-    /// [`super::PaneManager::remove_tab_unrecorded`] は `remove_tab` と同じ規約
-    /// （ロック中は拒否・最後の 1 枚は拒否）を守ったうえで、履歴には積まない。
+    /// [`super::PaneManager::remove_tab_unrecorded`] keeps the same convention as `remove_tab`
+    /// (a locked tab is rejected, the last tab is rejected) and does not push onto the history.
     #[test]
     fn remove_tab_unrecorded_keeps_the_same_guards_but_does_not_record() {
         use crate::domain::virtual_path::VirtualPath;
@@ -353,21 +393,21 @@ mod tests {
 
         assert!(
             !state.ui.pane_manager.remove_tab_unrecorded(0, 1),
-            "ロック中のタブは消えない"
+            "a locked tab is not removed"
         );
         state.ui.pane_manager.panes[0].tabs[1].attrs.locked = false;
 
-        // 残り 1 枚まで減らして「最後の 1 枚は拒否」を確かめる。
+        // Reduce it to 1 remaining tab and check that "the last tab is rejected".
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 2);
         state.ui.pane_manager.remove_tab_unrecorded(0, 1);
         assert_eq!(state.ui.pane_manager.panes[0].tabs.len(), 1);
         assert!(
             !state.ui.pane_manager.remove_tab_unrecorded(0, 0),
-            "最後の 1 枚は消えない"
+            "the last tab is not removed"
         );
         assert!(
             state.ui.pane_manager.closed_tabs().is_empty(),
-            "どちらの削除も履歴には積まれていない"
+            "neither removal was pushed onto the history"
         );
     }
 }

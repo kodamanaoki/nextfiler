@@ -30,71 +30,80 @@ use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// 実行中の `ApplyViewPropsJob`（#485）1 件分の保留状態: 走査ワーカーと共有する子孫 URL の
-/// 収集バッファと、適用するビュー設定スナップショット。完了通知でこの組を引いて config へ適用する。
+/// Pending state of one running `ApplyViewPropsJob` (#485): the collection buffer of descendant
+/// URLs shared with the scan worker, and the view-settings snapshot to apply. The completion
+/// notification looks this pair up and applies it to the config.
 pub type ApplyViewPropsPending = (Arc<Mutex<Vec<String>>>, ViewProperties);
 
-/// クリップボード貼り付け（#873）の move 1 件分の申告待ち状態。
+/// Report-pending state of one move of a clipboard paste (#873).
 ///
-/// `top_level` は投入時の**トップレベル項目数**。完了通知の `TransferUndoInfo.items`（実際に
-/// 宛先ができたトップレベル項目）と突き合わせ、全件そろったときだけ完了を申告する。ジョブ結果は
-/// 競合スキップやディレクトリの部分コピーがあっても `Ok` になり得るため、`result.is_ok()` だけでは
-/// 「全部 move された」ことにならない。
+/// `top_level` is the **number of top-level items** at submission. It is matched against the
+/// completion notification's `TransferUndoInfo.items` (the top-level items whose destination was
+/// actually created), and the completion is reported only when all of them are there. The job
+/// result can be `Ok` even when conflicts were skipped or a directory was partially copied, so
+/// `result.is_ok()` alone does not mean "everything was moved".
 pub struct PendingPasteMove {
-    /// 取り出し元のクリップボードデータオブジェクト（申告の書き戻し先）。
+    /// The clipboard data object it was taken from (where the report is written back).
     pub data: windows::Win32::System::Com::IDataObject,
-    /// 投入時のトップレベル項目数。
+    /// The number of top-level items at submission.
     pub top_level: usize,
-    /// 投入時のトップレベル項目（`CF_HDROP` のパス）。完了の申告と一緒に、同じ集合の切り取り
-    /// 世代をクリップボード履歴から消すのに使う（#1433）。
+    /// The top-level items at submission (the `CF_HDROP` paths). Together with the completion
+    /// report, they are used to delete the cut generation of the same set from the clipboard
+    /// history (#1433).
     pub paths: Vec<std::path::PathBuf>,
 }
 
-/// 新規フォルダー作成に続けて投入する move（#1412）1 件分の材料。
+/// Material for one move (#1412) that is submitted after a new-folder creation.
 ///
-/// 作成はジョブなので、宛先が実在するのは完了通知が届いた後になる。**項目列は投入時に
-/// 解決したものをそのまま抱える**——完了時に選択を読み直すと、その間に走る再列挙
-/// （`refresh_ui_after_op`）が選択を動かしうるうえ、Issue の言う「コマンド起動時に選択されて
-/// いた項目」でもなくなる。
+/// Creation is a job, so the destination exists only after the completion notification arrives.
+/// **The item list is carried exactly as it was resolved at submission** — re-reading the
+/// selection at completion could be moved by the re-listing that runs in between
+/// (`refresh_ui_after_op`), and it would also no longer be what the Issue calls "the items that
+/// were selected when the command was invoked".
 ///
-/// 逆に**宛先はここに持たない**。作られた場所は投入時には分からない
-/// （[`WritableFileSystem::create_dir`](crate::domain::file_system::WritableFileSystem::create_dir)
-/// の規約——ローカルは正規化後のパス、id ベースのクラウドは新しい id）ので、完了通知が運ぶ
-/// 実パスと `parent` / `name` から [`VirtualPath::child_for_listing_item`] で組み立てる。
+/// Conversely, **the destination is not held here**. The location that gets created is unknown at
+/// submission (the convention of
+/// [`WritableFileSystem::create_dir`](crate::domain::file_system::WritableFileSystem::create_dir):
+/// the normalized path for local, the new id for id-based clouds), so it is assembled with
+/// [`VirtualPath::child_for_listing_item`] from the real path the completion notification carries
+/// and `parent` / `name`.
 ///
 /// [`VirtualPath::child_for_listing_item`]: crate::domain::virtual_path::VirtualPath::child_for_listing_item
 pub struct PendingMoveIntoNewDir {
-    /// 移動する項目（出所 FS を項目ごとに持つ。#1644）。
+    /// The items to move (each item carries its source FS; #1644).
     pub sources: Vec<crate::domain::file_system::TransferSource>,
-    /// 作成先のフォルダー（＝新しいフォルダーの親）のロケーション。
+    /// The location of the creation folder (= the parent of the new folder).
     pub parent: crate::domain::virtual_path::VirtualPath,
-    /// 入力されたフォルダー名。宛先ロケーションの表示名として使う。
+    /// The folder name that was entered. Used as the display name of the destination location.
     pub name: String,
-    /// 宛先 FS（＝作成先の FS）。
+    /// The destination FS (= the FS of the creation folder).
     pub dest_fs: Arc<dyn crate::domain::FileSystem>,
-    /// move の Undo 戻し先（FS 境界形）。一意に定められないなら `None`。
+    /// The restore destination for Undoing the move (FS boundary form). `None` if it cannot be
+    /// determined uniquely.
     pub undo_src_dir: Option<std::path::PathBuf>,
-    /// 出所キーの表（境界形へ落とす前に確定, #2069）。
+    /// The table of source keys (fixed before they are lowered to the boundary form; #2069).
     pub tag_keys: crate::application::tag_follow::TagSourceKeys,
 }
 
-/// 新規フォルダー作成に続けて行う進入（#1483）1 件分の材料。
+/// Material for one entry (#1483) that is performed after a new-folder creation.
 ///
-/// 宛先を持たないのは [`PendingMoveIntoNewDir`] と同じ理由——作られた場所は投入時には
-/// 分からないので、完了通知が運ぶ実パスと `parent` / `name` から
-/// [`VirtualPath::child_for_listing_item`] で組み立てる。
+/// It holds no destination for the same reason as [`PendingMoveIntoNewDir`] — the location that
+/// gets created is unknown at submission, so it is assembled with
+/// [`VirtualPath::child_for_listing_item`] from the real path the completion notification carries
+/// and `parent` / `name`.
 ///
-/// **どのペインを動かすかと、その時どこに居たか**を控える。作成はジョブなので、完了までに
-/// 利用者はフォルダーを移ることもタブを切り替えることもできる。そのペインのアクティブタブが
-/// 控えた場所にまだ居るときだけ進入する（`K` を押した覚えのないタブが、数秒後に別の
-/// フォルダーへ飛ぶのを防ぐ）。見るのは**場所であってタブの同一性ではない**ので、同じ場所を
-/// 開く別のタブへ切り替えていた場合はそちらが開く。
+/// It notes **which pane to move and where that pane was at the time**. Creation is a job, so
+/// until it completes the user can move to another folder or switch tabs. It enters only if the
+/// pane's active tab is still at the noted location (this keeps a tab that never saw a `K` press
+/// from jumping to another folder a few seconds later). What it checks is **the location, not the
+/// identity of the tab**, so if the user switched to another tab that opens the same location,
+/// that tab is the one that enters.
 pub struct PendingEnterCreatedDir {
-    /// 進入させるペイン（作成を投入したペイン）。
+    /// The pane to enter (the pane that submitted the creation).
     pub pane_index: usize,
-    /// 作成先のフォルダー（＝新しいフォルダーの親）のロケーション。
+    /// The location of the creation folder (= the parent of the new folder).
     pub parent: crate::domain::virtual_path::VirtualPath,
-    /// 入力されたフォルダー名。進入先ロケーションの表示名として使う。
+    /// The folder name that was entered. Used as the display name of the entry-target location.
     pub name: String,
 }
 
@@ -105,8 +114,8 @@ pub enum FocusedPane {
 }
 
 impl FocusedPane {
-    /// 束縛表の scope（#1351）。入力欄から引くフォーカス非依存コマンドを、戻る先のペインの
-    /// 割当で引くのに使う（[`focus_independent_command_for`]）。
+    /// The scope of the binding table (#1351). Used to look up a focus-independent command from an
+    /// input field by the assignment of the pane it returns to ([`focus_independent_command_for`]).
     ///
     /// [`focus_independent_command_for`]: crate::presentation::keyboard::binding::focus_independent_command_for
     pub fn binding_scope(self) -> crate::presentation::keyboard::binding::Scope {
@@ -117,9 +126,10 @@ impl FocusedPane {
     }
 }
 
-/// 窓 1 枚ぶんの背景ジョブ通知先（#798）。11 本の trait object はいずれも**その窓の HWND**
-/// を握る 1 つの `FileOperationWindowsNotifier` を別の顔で持つ。窓ごとに別実体なので、
-/// 窓 A のジョブの完了通知が窓 B へ届くことは構造的に無い。
+/// The background-job notification targets of one window (#798). Each of the 11 trait objects holds
+/// the same `FileOperationWindowsNotifier`, which holds **that window's HWND**, under a different
+/// face. Each window has its own entity, so the completion notification of a job of window A
+/// structurally cannot reach window B.
 pub struct WindowNotifiers {
     pub file_operation: Arc<dyn FileOperationNotifier>,
     pub list_directory: Arc<dyn ListDirectoryNotifier>,
@@ -136,8 +146,8 @@ pub struct WindowNotifiers {
 }
 
 impl WindowNotifiers {
-    /// 全 trait を実装する 1 つの通知先から 11 本の顔を作る（製品の
-    /// `FileOperationWindowsNotifier` はこの形）。
+    /// Builds the 11 faces from one notification target that implements all the traits (the
+    /// product's `FileOperationWindowsNotifier` has this form).
     pub fn from_one<T>(notifier: Arc<T>) -> Self
     where
         T: FileOperationNotifier
@@ -170,154 +180,178 @@ impl WindowNotifiers {
 }
 
 pub struct WindowServices {
-    /// プロセス単位の共有サービス群（#798）。新しい窓を建てるときはここから配る。
-    /// 下の個別フィールド（`cloud_fs` 等）はこの中身の `Arc` の複製で、呼び出し側の
-    /// `state.services.xxx` を変えずに済ませるために残してある。
-    /// `None` は `WindowServices` を直に組んだテストだけ（製品は常に `Some`）。
+    /// The process-wide shared services (#798). They are handed out from here when a new window is
+    /// built. The individual fields below (`cloud_fs` etc.) are clones of the `Arc`s inside it,
+    /// kept so that the callers' `state.services.xxx` need not change.
+    /// `None` occurs only in tests that build `WindowServices` directly (the product is always
+    /// `Some`).
     pub shared: Option<Arc<crate::presentation::windows::shared_services::SharedServices>>,
     pub job_manager: Option<JobManager>,
-    /// 全サービスの `AuthService` を `ServiceType` で引くレジストリ（旧: 6 個の
-    /// `Option<Arc<AuthService>>` フィールド）。起動時に構築後は不変で、全ペイン/タブの
-    /// ルーターと同一の `Arc<AuthServices>` を共有する。SharePoint と OneDriveBusiness は
-    /// 同一インスタンスを 2 キーで共有登録している。
+    /// The registry that looks up the `AuthService` of every service by `ServiceType` (formerly 6
+    /// `Option<Arc<AuthService>>` fields). It is immutable once built at startup, and shares the
+    /// same `Arc<AuthServices>` as the routers of all panes/tabs. SharePoint and OneDriveBusiness
+    /// register the same instance under 2 keys.
     pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
-    /// タブの色分け・カスタム名（#1437）。パス（`VirtualPath::to_canonical_url()`）単位で
-    /// 保持する。
+    /// Tab coloring and custom names (#1437). Held per path (`VirtualPath::to_canonical_url()`).
     pub tab_decoration_manager: Arc<TabDecorationManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,
-    /// タグ（#1317）の永続化先（`tags.toml`）。付け外し・タグ定義の変更のたびに保存する。
-    /// `None` はタグ機能が配線されていない（テスト等）。
+    /// The persistence target of tags (#1317; `tags.toml`). Saved on every attach/detach and every
+    /// change of a tag definition. `None` means the tag feature is not wired (tests etc.).
     pub tag_repository: Option<Arc<crate::infrastructure::tag_repository::TagRepository>>,
-    /// タブセット（#1396）の永続化先（`tab_sets.toml`）。キャッシュを持たず操作のたびに読む。
-    /// `None` は配線されていない（テスト等）。
+    /// The persistence target of tab sets (#1396; `tab_sets.toml`). It has no cache and is read on
+    /// every operation. `None` means it is not wired (tests etc.).
     pub tab_set_repository:
         Option<Arc<crate::infrastructure::tab_set_repository::TabSetRepository>>,
-    /// フォルダーサイズの永続キャッシュ（#1415）。全窓・全ジョブで共有するメモリ表。
-    /// `None` は配線されていない（テスト等）。
+    /// The persistent cache of folder sizes (#1415). An in-memory table shared by all windows and
+    /// all jobs. `None` means it is not wired (tests etc.).
     pub folder_size_cache: Option<Arc<crate::application::folder_size_cache::FolderSizeCache>>,
-    /// フォルダーサイズキャッシュの永続化先（`folder_sizes.toml`）。`None` は配線されていない
-    /// （テスト等）。
+    /// The persistence target of the folder-size cache (`folder_sizes.toml`). `None` means it is
+    /// not wired (tests etc.).
     pub folder_size_cache_repository:
         Option<Arc<crate::infrastructure::folder_size_cache_repository::FolderSizeCacheRepository>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
-    /// 全ペイン/タブのルーターと共有するクラウド FS 保管庫。ログイン/ログアウトで
-    /// 投入/破棄し、ツリービュー等もここを参照する（旧 `*_fs` フィールド群を統合）。
+    /// The cloud FS store shared with the routers of all panes/tabs. Filled in/discarded on
+    /// sign-in/sign-out, and the tree view etc. also refer to it (it merges the former `*_fs`
+    /// fields).
     pub cloud_fs: Arc<CloudFileSystems>,
-    /// 全ペイン/タブのルーターと共有する SFTP 接続保管庫（sftp://）。専用ランタイム・
-    /// known_hosts・接続キャッシュを持ち、接続ダイアログ確立とスキーム解決で共有する。
+    /// The SFTP connection store (sftp://) shared with the routers of all panes/tabs. It has a
+    /// dedicated runtime, known_hosts and a connection cache, shared by the connection dialog's
+    /// establishment and scheme resolution.
     pub sftp_connections: Arc<SftpConnections>,
-    /// 全ペイン/タブのルーターと共有する FTP/FTPS 接続保管庫（ftp:// / ftps://）。
-    /// 証明書 TOFU ストア・接続キャッシュを持ち、接続ダイアログ確立とスキーム解決で共有する。
+    /// The FTP/FTPS connection store (ftp:// / ftps://) shared with the routers of all panes/tabs.
+    /// It has a certificate TOFU store and a connection cache, shared by the connection dialog's
+    /// establishment and scheme resolution.
     pub ftp_connections: Arc<FtpConnections>,
-    /// 全ペイン/タブのルーターと共有する WebDAV 接続保管庫（webdav:// / davs://）。
-    /// 証明書 TOFU ストア・接続キャッシュを持ち、接続ダイアログ確立とスキーム解決で共有する。
+    /// The WebDAV connection store (webdav:// / davs://) shared with the routers of all
+    /// panes/tabs. It has a certificate TOFU store and a connection cache, shared by the
+    /// connection dialog's establishment and scheme resolution.
     pub webdav_connections: Arc<WebDavConnections>,
     pub s3_connections: Arc<S3Connections>,
     pub seafile_connections: Arc<SeafileConnections>,
     pub mega_connections: Arc<MegaConnections>,
     pub wpd_devices: Arc<WpdDevices>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
-    /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と
-    /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    /// The notification target dedicated to list-view directory listing jobs. Holds the same
+    /// `FileOperationWindowsNotifier` instance as `file_operation_notifier` as a separate trait
+    /// object.
     pub list_directory_notifier: Arc<dyn ListDirectoryNotifier>,
-    /// tree view の子要素展開ジョブ専用の通知先。`file_operation_notifier` と
-    /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    /// The notification target dedicated to tree-view child-expansion jobs. Holds the same
+    /// `FileOperationWindowsNotifier` instance as `file_operation_notifier` as a separate trait
+    /// object.
     pub tree_expansion_notifier: Arc<dyn TreeExpansionNotifier>,
-    /// 可視範囲ロール解決ジョブ専用の通知先。`file_operation_notifier` と
-    /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    /// The notification target dedicated to visible-range role resolution jobs. Holds the same
+    /// `FileOperationWindowsNotifier` instance as `file_operation_notifier` as a separate trait
+    /// object.
     pub role_resolved_notifier: Arc<dyn RoleResolvedNotifier>,
-    /// 列ヘッダー再ソートの背景ジョブ専用の通知先（#540 Phase 2b 経路B）。`file_operation_notifier`
-    /// と同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    /// The notification target dedicated to the background job that re-sorts by a column header
+    /// (#540 Phase 2b route B). Holds the same `FileOperationWindowsNotifier` instance as
+    /// `file_operation_notifier` as a separate trait object.
     pub sort_done_notifier: Arc<dyn SortDoneNotifier>,
-    /// プレビュー生成ジョブ専用の通知先（#795）。`file_operation_notifier` と同一の
-    /// `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    /// The notification target dedicated to preview generation jobs (#795). Holds the same
+    /// `FileOperationWindowsNotifier` instance as `file_operation_notifier` as a separate trait
+    /// object.
     pub preview_ready_notifier: Arc<dyn PreviewReadyNotifier>,
-    /// `ShortcutResolveJob` の結果通知先（#1054）。`WM_APP` で UI スレッドへ運ぶ。
+    /// The result notification target of `ShortcutResolveJob` (#1054). Carried to the UI thread by
+    /// `WM_APP`.
     pub shortcut_resolved_notifier:
         Arc<dyn crate::application::job_manager::ShortcutResolvedNotifier>,
-    /// `DuplicateNameResolveJob` の結果通知先（#1087）。`WM_APP` で UI スレッドへ運ぶ。
+    /// The result notification target of `DuplicateNameResolveJob` (#1087). Carried to the UI
+    /// thread by `WM_APP`.
     pub duplicate_name_resolved_notifier:
         Arc<dyn crate::application::job_manager::DuplicateNameResolvedNotifier>,
-    /// `FolderSizeJob` の途中経過・結果の通知先（#39）。`WM_APP` で UI スレッドへ運ぶ。
+    /// The notification target of the progress and results of `FolderSizeJob` (#39). Carried to
+    /// the UI thread by `WM_APP`.
     pub folder_size_notifier: Arc<dyn crate::application::job_manager::FolderSizeNotifier>,
-    /// メタデータ全件走査（`MetadataScanJob`, #1385）の完了通知先。`WM_APP` で UI スレッドへ運ぶ。
-    /// 他のジョブと違い `JobManager` の構築には渡さず、投入のたびに
-    /// `JobManager::request_metadata_scan` へ渡す。
+    /// The completion notification target of the full metadata scan (`MetadataScanJob`, #1385).
+    /// Carried to the UI thread by `WM_APP`. Unlike the other jobs, it is not passed when the
+    /// `JobManager` is built; it is passed to `JobManager::request_metadata_scan` on every
+    /// submission.
     pub metadata_scan_notifier: Arc<dyn crate::application::job_manager::MetadataScanNotifier>,
-    /// 詳細タブのメタデータ読み取り（`InfoMetadataJob`, #1507）の完了通知先。`WM_APP` で UI スレッドへ
-    /// 運ぶ。`metadata_scan_notifier` と同じく投入のたびに `request_info_metadata` へ渡す。
+    /// The completion notification target of the Details tab's metadata reading
+    /// (`InfoMetadataJob`, #1507). Carried to the UI thread by `WM_APP`. Like
+    /// `metadata_scan_notifier`, it is passed to `request_info_metadata` on every submission.
     pub info_metadata_notifier: Arc<dyn crate::application::job_manager::InfoMetadataNotifier>,
-    /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
-    /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
+    /// The backend of visible-range role resolution (by default `SHGetFileInfoW`-based). Called
+    /// from `RolesUpdater` via `JobManager::request_role_resolve`.
     pub role_resolver: Arc<dyn RoleResolver>,
-    /// サムネイル解決のバックエンド（`IShellItemImageFactory::GetImage`）。`RoleKind::Thumbnail`
-    /// の投入時に submitter（`RolesController::submit_role_jobs`）が kind で選び分ける（#534）。
+    /// The thumbnail resolution backend (`IShellItemImageFactory::GetImage`). When
+    /// `RoleKind::Thumbnail` is submitted, the submitter (`RolesController::submit_role_jobs`)
+    /// selects it by kind (#534).
     pub thumbnail_resolver: Arc<dyn RoleResolver>,
-    /// クラウド同期状態の解決バックエンド（シェルプロパティ `System.StorageProviderState`）。
-    /// `RoleKind::SyncStatus` の投入時に submitter（`RolesController::submit_role_jobs`）が
-    /// kind で選び分ける（#1105）。
+    /// The backend that resolves the cloud sync state (the shell property
+    /// `System.StorageProviderState`). When `RoleKind::SyncStatus` is submitted, the submitter
+    /// (`RolesController::submit_role_jobs`) selects it by kind (#1105).
     pub sync_status_resolver: Arc<dyn RoleResolver>,
-    /// `Zone.Identifier` のゾーンの解決バックエンド。`RoleKind::ZoneId` の投入時に submitter
-    /// （`RolesController::submit_role_jobs`）が kind で選び分ける（#1373）。
+    /// The backend that resolves the `Zone.Identifier` zone. When `RoleKind::ZoneId` is submitted,
+    /// the submitter (`RolesController::submit_role_jobs`) selects it by kind (#1373).
     pub zone_id_resolver: Arc<dyn RoleResolver>,
-    /// 項目メタデータ（EXIF・ID3・文書情報, #1385）の解決バックエンド。`RoleKind::Metadata` の
-    /// 投入時に submitter（`RolesController::submit_role_jobs`）が kind で選び分ける。
+    /// The backend that resolves item metadata (EXIF, ID3, document information; #1385). When
+    /// `RoleKind::Metadata` is submitted, the submitter (`RolesController::submit_role_jobs`)
+    /// selects it by kind.
     pub metadata_resolver: Arc<dyn RoleResolver>,
-    /// アイテム状態オーバーレイの提供元一式（#479）。`OverlayController` がナビゲーション完了
-    /// ごとに背景スレッドから `scan` を呼ぶ。登録が空なら走査自体を起こさない。
+    /// The set of providers of the item-state overlay (#479). `OverlayController` calls `scan`
+    /// from a background thread on every completed navigation. If no provider is registered, the
+    /// scan itself is not started.
     pub overlay_providers: Arc<crate::application::overlay_provider::OverlayProviderRegistry>,
-    /// プレビュー解決のバックエンド（WIC 画像デコード + テキスト読み）。`PreviewController` が
-    /// `JobManager::request_preview` 経由で使う（#795）。
+    /// The preview resolution backend (WIC image decoding + text reading). `PreviewController`
+    /// uses it via `JobManager::request_preview` (#795).
     pub preview_resolver: Arc<dyn PreviewResolver>,
-    /// ショートカット（`.lnk`）の参照先解決バックエンド（`IShellLinkW`）。`FileExecuteController`
-    /// が `JobManager::request_resolve_shortcut` 経由で使う（#1054）。UI スレッドでは呼ばない。
+    /// The backend that resolves the target of a shortcut (`.lnk`) (`IShellLinkW`).
+    /// `FileExecuteController` uses it via `JobManager::request_resolve_shortcut` (#1054). It is
+    /// not called on the UI thread.
     pub shortcut_resolver: Arc<dyn crate::domain::shortcut::ShortcutResolver>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
-    /// アーカイブのファイル名エンコーディングの決定点（#1502）。
+    /// The decision point of archive file-name encoding (#1502).
     ///
-    /// 閲覧側（`ZipArchiveProvider`）と展開側（`LocalFileSystem`）へ配ったのと**同じ `Arc`**。
-    /// `ArchiveEncodingController` がここへ書庫ごとの上書きを書き込むと、次の列挙・次の展開が
-    /// そろって新しいコードページで動く。
+    /// **The same `Arc`** as the one handed to the browsing side (`ZipArchiveProvider`) and the
+    /// extraction side (`LocalFileSystem`). When `ArchiveEncodingController` writes a per-archive
+    /// override here, the next listing and the next extraction both run with the new code page.
     pub archive_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
-    /// 暗号化書庫のパスワードの預かり所（#1397）。
+    /// The custodian of the passwords of encrypted archives (#1397).
     ///
-    /// `archive_encoding` と同じく、閲覧側（provider）と展開側（`ExtractJob`）へ配ったのと
-    /// **同じ `Arc`**。展開で 1 度入れた鍵がそのまま一覧・プレビューにも効く。
+    /// Like `archive_encoding`, **the same `Arc`** as the one handed to the browsing side
+    /// (provider) and the extraction side (`ExtractJob`). A key entered once for extraction also
+    /// works for the listing and the preview.
     pub archive_password: Arc<crate::application::archive_password::ArchivePassword>,
     pub dialog_service: Arc<dyn DialogService>,
     pub view_factory: Arc<dyn crate::presentation::components::view_factory::ViewFactory>,
-    /// タスクバーのジャンプリストの公開先（#799）。`JumpListController::refresh` から呼ぶ。
+    /// The publishing target of the taskbar jump list (#799). Called from
+    /// `JumpListController::refresh`.
     pub jump_list_publisher: Arc<dyn crate::domain::jump_list::JumpListPublisher>,
-    /// 直近にジャンプリストへ公開した内容（#799）。
+    /// What was most recently published to the jump list (#799).
     ///
-    /// 更新のきっかけはナビゲーションのたびに来るが、履歴の先頭が変わらなければ載せる内容も
-    /// 変わらない。ここと突き合わせて**内容が変わったときだけ**公開することで、シェルへの
-    /// 往復を実質的な変化の回数まで落とす（Issue が言う「頻度制限」を、タイマーではなく
-    /// 差分で実現する）。未公開なら `None`。
+    /// The trigger for an update comes on every navigation, but unless the head of the history
+    /// changes, the content to list does not change either. By matching against this and
+    /// publishing **only when the content changed**, the round trips to the shell drop to the
+    /// number of real changes (the "rate limiting" the Issue speaks of is achieved by a diff
+    /// instead of a timer). `None` if nothing has been published.
     pub published_jump_list: Option<Vec<crate::domain::jump_list::JumpListCategory>>,
-    /// ジャンプリストへ「最近」を載せるか（#799、config `[jump_list] recent_enabled`）。
+    /// Whether to list "Recent" in the jump list (#799, config `[jump_list] recent_enabled`).
     ///
-    /// 起動時に config から読み、設定変更の通知（`on_settings_changed`）で追従する。
-    /// ナビゲーションのたびに config を読み直さないためのキャッシュ。
+    /// Read from the config at startup, and followed through the settings-change notification
+    /// (`on_settings_changed`). A cache so that the config is not re-read on every navigation.
     pub jump_list_recent_enabled: bool,
 }
 
-/// ジョブ 1 本ぶんの進捗ダイアログとその付随状態（#2021）。
+/// The progress dialog of one job and its accompanying state (#2021).
 pub struct ProgressDialogEntry {
     pub dialog: Box<dyn ProgressDialog>,
-    /// `reveal()`（ShowWindow）済みか。最初の実進捗（processed_items > 0 または total_bytes > 0）で一度だけ立てる。
+    /// Whether `reveal()` (ShowWindow) has been done. Raised only once, at the first real
+    /// progress (processed_items > 0 or total_bytes > 0).
     pub shown: bool,
-    /// 転送速度・残り時間の推定器（#904）。ダイアログと同じ寿命で、ジョブごとに独立させる
-    /// （別ジョブの累積を引き継ぐと速度が実際より高く出る）。
+    /// The estimator of transfer speed and remaining time (#904). It has the same lifetime as the
+    /// dialog and is independent per job (inheriting the accumulation of another job would show a
+    /// speed higher than the real one).
     pub rate: TransferRateEstimator,
-    /// カスケード表示の段（`DialogService::create_progress_dialog` の `slot`）。
+    /// The cascade display tier (the `slot` of `DialogService::create_progress_dialog`).
     pub slot: usize,
-    /// コピー後の検証段階（#1387）に入ったか。操作ラベルの「（検証中）」の根拠で、ラベルを組み直す
-    /// たび（順番待ちの件数が変わるたび）に参照する。
+    /// Whether it entered the post-copy verification stage (#1387). The basis of the operation
+    /// label's "(verifying)", referred to every time the label is rebuilt (every time the number
+    /// of queued jobs changes).
     pub verifying: bool,
 }
 
@@ -328,348 +362,414 @@ pub struct UIState {
     pub ui_components: UIComponents,
     pub theme_state: ThemeState,
     pub search_state: SearchState,
-    /// 二段ストロークの 1 打目を受けて 2 打目を待っているか（#1351）。書き手は
-    /// [`KeyPrefixController`](super::KeyPrefixController)。`&WindowState` しか持たない解除側
-    /// （キーフィルター・`WM_ACTIVATE`）からも書けるよう [`Cell`](std::cell::Cell) に置く。
+    /// Whether it received the first stroke of a two-stroke chord and is waiting for the second
+    /// (#1351). The writer is [`KeyPrefixController`](super::KeyPrefixController). It lives in a
+    /// [`Cell`](std::cell::Cell) so that the clearing side, which holds only `&WindowState` (the
+    /// key filter, `WM_ACTIVATE`), can write it too.
     pub pending_prefix: std::cell::Cell<Option<super::PendingPrefix>>,
 
-    /// migemo 辞書（#864）。インクリメンタルサーチをローマ字で日本語ファイル名へ当てる。
-    /// 辞書は同梱せず設定で指したものを**背景スレッドで**読み、読み終わるまで／設定が無ければ
-    /// 従来の ASCII 前方一致で動く。詳細は [`migemo_state`](super::migemo_state)。
+    /// The migemo dictionary (#864). Matches incremental search against Japanese file names by
+    /// romaji. The dictionary is not bundled; the one pointed to in the settings is read **on a
+    /// background thread**, and until the read finishes / if there is no setting, it works with
+    /// the conventional ASCII prefix match. For details see [`migemo_state`](super::migemo_state).
     pub migemo: super::migemo_state::MigemoState,
 
-    /// アクティブペインの現在パスがあるドライブの空き容量（#680 / #1192）。
-    /// `GetDiskFreeSpaceExW` は遅いことがある（コールドなマップドライブで実測 5.8 秒）ため、
-    /// ナビゲーション・ファイル操作完了など [`StatusUiController::update_status_bar`] を通る
-    /// 節目で**背景スレッドへ**問い合わせ、結果を遅れて受け取る。詳細は [`disk_space`]。
+    /// The free space of the drive that holds the current path of the active pane (#680 / #1192).
+    /// `GetDiskFreeSpaceExW` can be slow (5.8 seconds measured on a cold network drive), so it is
+    /// queried **on a background thread** at the milestones that pass through
+    /// [`StatusUiController::update_status_bar`], such as navigation and the completion of a file
+    /// operation, and the result is received later. For details see [`disk_space`].
     ///
     /// [`StatusUiController::update_status_bar`]: super::StatusUiController::update_status_bar
     /// [`disk_space`]: super::disk_space
     pub disk_space: super::disk_space::DiskSpaceState,
 
-    /// ホーム画面（#681）の読み込み状態をペイン番号ごとに持つ。中身の収集はドライブ列挙・
-    /// Recent の `.lnk` 解決・容量取得を含むため**背景スレッド**で走り、ペインごとに同時 1 本へ
-    /// 絞る。詳細は [`home_controller`](super::home_controller)。
+    /// Holds the loading state of the home screen (#681) per pane number. Collecting the contents
+    /// includes drive enumeration, resolving the `.lnk` files of Recent and getting capacity, so
+    /// it runs on a **background thread**, narrowed to one at a time per pane. For details see
+    /// [`home_controller`](super::home_controller).
     pub home_load: std::collections::HashMap<usize, super::home_controller::HomeLoadState>,
 
-    /// 表示中フォルダーの存在確認（#552）の進行状態（#1198）。判定は 1 秒周期のタイマーから
-    /// **背景スレッドで**走らせ、結果を遅れて受け取る。詳細は [`folder_existence`]。
+    /// The progress state (#1198) of the existence check (#552) of the displayed folder. The
+    /// check is run **on a background thread** from a timer with a 1-second period, and the
+    /// result is received later. For details see [`folder_existence`].
     ///
     /// [`folder_existence`]: super::folder_existence
     pub folder_existence: super::folder_existence::FolderExistenceState,
 
-    /// 監視イベントの差分適用に要る per-item stat（#548/#549）の進行状態（#1206）。イベントは
-    /// 基底名しか運ばないため差分を組むには `get_item` が要るが、これがネットワークドライブで
-    /// 十数秒ブロックするため**背景スレッドで**取り、結果を遅れて受け取る。詳細は
-    /// [`fs_event_stat`]。
+    /// The progress state (#1206) of the per-item stat (#548/#549) needed to apply watch events as
+    /// a diff. Events carry only the base name, so building the diff needs `get_item`, but that
+    /// blocks for ten-odd seconds on a network drive, so it is taken **on a background thread**
+    /// and the result is received later. For details see [`fs_event_stat`].
     ///
     /// [`fs_event_stat`]: super::fs_event_stat
     pub fs_event_stat: super::fs_event_stat::FsEventStatState,
 
-    /// WPD デバイスの抜き差しの監視（#2758）。前回の列挙と通知の登録。詳細は
-    /// [`wpd_device_controller`](super::wpd_device_controller)。
+    /// Watching of WPD devices being plugged and unplugged (#2758). The previous enumeration and
+    /// the notification registration. For details see
+    /// [`wpd_device_controller`](super::wpd_device_controller).
     pub wpd_device_watch: super::wpd_device_controller::WpdDeviceWatch,
 
-    /// メインウィンドウのハンドル（`WM_CREATE` で確定）。背景スレッドから `AppMessage` を
-    /// 投函する宛先。ウィンドウ生成前に作られる `WindowState` では `None`。
+    /// The handle of the main window (fixed in `WM_CREATE`). The destination to which background
+    /// threads post `AppMessage`. `None` in a `WindowState` that is created before the window is.
     pub main_window: Option<windows::Win32::Foundation::HWND>,
 
     // File Operation Status
-    /// ステータスバーの「処理中 N 件」の材料。`CompletionRoute` が `Generic` /
-    /// `GenericNoRefresh` のジョブを、**レーンも状態も区別せず**数える（投入で +1、完了で -1。
-    /// 加算は `record_job_submission` の 1 か所だけ）。
+    /// The material for the status bar's "Processing... (N)". `CompletionRoute` counts the jobs
+    /// that are `Generic` / `GenericNoRefresh`, **without distinguishing lane or state** (+1 on
+    /// submission, -1 on completion; the increment happens in one place only,
+    /// `record_job_submission`).
     ///
-    /// 進捗ダイアログの「（残り N 件）」は**これを使わない**（#2022）。あちらは Exclusive
-    /// レーンで順番待ちしている件数で、`JobManager::list_jobs()` から引く。1 つのカウントを
-    /// 2 つの意味で使うと、コピー中に始めた検証（Concurrent で並行実行中）まで「残り」に混ざる。
+    /// The progress dialog's "(N remaining)" **does not use this** (#2022). That is the number of
+    /// jobs queued on the Exclusive lane, taken from `JobManager::list_jobs()`. Using one count
+    /// with two meanings would mix even a verification started during a copy (running concurrently
+    /// on the Concurrent lane) into the "remaining".
     pub processing_tasks_count: usize,
-    /// 表示中の進捗ダイアログ（ジョブごとに 1 枚。#2021）。
+    /// The progress dialogs being shown (one per job; #2021).
     ///
-    /// 以前は 1 枚固定で、表示中と違う `JobId` の進捗は捨てていた。Concurrent レーンの
-    /// ジョブ（検証・重複検索・同期の走査・ビュー設定のサブツリー適用）は Exclusive のコピーと
-    /// 同時に走り、それぞれが進捗ダイアログを出すので、後から来た側の進捗が一切見えなかった。
-    /// 完了通知は `JobId` でここから自分の 1 枚だけを取り出して閉じる。
+    /// It used to be fixed at one, and discarded the progress of any `JobId` other than the one
+    /// being shown. Jobs on the Concurrent lane (verification, duplicate search, the scan of a
+    /// sync, applying view settings to a subtree) run at the same time as an Exclusive copy and
+    /// each shows a progress dialog, so the progress of the later arrival was not visible at all.
+    /// The completion notification takes out only its own dialog from here by `JobId` and closes
+    /// it.
     pub progress_dialogs: HashMap<JobId, ProgressDialogEntry>,
-    /// `with_job_manager` 呼び出し直前にセットする操作ラベル（投入時に `pending_op_labels` へ移送する一時値）。
-    /// 「動詞」（`progress-operation-copy` 等）と「対象の要約」（[`OpLabel`] 参照）の 2 つを持つ。
+    /// The operation label set just before the `with_job_manager` call (a temporary value that is
+    /// transferred to `pending_op_labels` on submission). It has two parts: the "verb"
+    /// (`progress-operation-copy` etc.) and the "summary of the target" (see [`OpLabel`]).
     pub current_op_label: Option<super::op_label::OpLabel>,
-    /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する（動詞のみ使う）。
+    /// The operation label of each submitted job. Referred to when the dialog is created (only the
+    /// verb is used).
     pub pending_op_labels: HashMap<JobId, super::op_label::OpLabel>,
-    /// このセッションで完了したジョブの履歴（#2020）。完了通知（`handle_file_op_complete`）が
-    /// 1 件ずつ積む。**registry へ完了状態を戻さない**（#450）ための別置きのリングバッファで、
-    /// 通知履歴（`ToastManager::history`）と同じ形。永続化しない。
+    /// The history of jobs completed in this session (#2020). The completion notification
+    /// (`handle_file_op_complete`) pushes them one at a time. A ring buffer kept apart so that the
+    /// completed state is **not returned to the registry** (#450), of the same form as the
+    /// notification history (`ToastManager::history`). Not persisted.
     pub job_history: crate::presentation::components::job_history::JobHistory,
-    /// 実行中の `ApplyViewPropsJob`（#485）ごとの、収集先（走査ワーカーと共有する子孫 URL の
-    /// バッファ）と適用するビュー設定スナップショット。完了通知（`op_type=APPLY_VIEW_PROPS`）で
-    /// このエントリを引き、UI スレッド上で config へ一括適用・保存する（config 書き込みを
-    /// UI スレッド単独に保つため、走査ジョブ自身は config に触れない）。
+    /// For each running `ApplyViewPropsJob` (#485), the collection target (the buffer of
+    /// descendant URLs shared with the scan worker) and the view-settings snapshot to apply. The
+    /// completion notification (`op_type=APPLY_VIEW_PROPS`) looks this entry up and applies and
+    /// saves it to the config in one go on the UI thread (to keep config writes on the UI thread
+    /// alone, the scan job itself does not touch the config).
     pub pending_apply_view_props: HashMap<JobId, ApplyViewPropsPending>,
-    /// 実行中の `UnblockJob`（#1373）ごとの、実際に消した `Zone.Identifier` の件数（ジョブと
-    /// 共有するカウンター）。完了通知（`op_type=UNBLOCK_ITEMS`）でこのエントリを引き、件数を
-    /// トーストで知らせる。件数は完了通知に載らないため、投入時にここへ控える
-    /// （`pending_apply_view_props` の `collected` と同じ形）。
+    /// For each running `UnblockJob` (#1373), the number of `Zone.Identifier` marks actually
+    /// removed (a counter shared with the job). The completion notification
+    /// (`op_type=UNBLOCK_ITEMS`) looks this entry up and reports the number in a toast. The number
+    /// does not ride on the completion notification, so it is noted here at submission (the same
+    /// form as `collected` of `pending_apply_view_props`).
     pub pending_unblock: HashMap<JobId, Arc<std::sync::atomic::AtomicUsize>>,
-    /// 実行中のフォルダー同期の走査ジョブ（#940）ごとの、収集先と左右の素性。完了通知
-    /// （`op_type=SYNC_SCAN`）でこのエントリを引き、プレビュー → 実行ジョブ投入へ繋ぐ。
-    /// 走査中にペインが動いても投入時の対象へ同期するため、パスと FS をここに抱えておく。
+    /// For each running scan job of a folder sync (#940), the collection target and the identity
+    /// of the left and right sides. The completion notification (`op_type=SYNC_SCAN`) looks this
+    /// entry up and connects to the preview → execution job submission. So that it syncs to the
+    /// target at submission even if the panes move during the scan, the paths and FS are held
+    /// here.
     pub pending_folder_sync:
         HashMap<JobId, crate::presentation::windows::window_state::PendingSync>,
-    /// 実行中のファイル検証の計算ジョブ（#643）ごとの収集先。完了通知
-    /// （`op_type = HASH_FILES`）でこのエントリを引き、結果ダイアログを出す。
+    /// For each running calculation job of file verification (#643), the collection target. The
+    /// completion notification (`op_type = HASH_FILES`) looks this entry up and shows the result
+    /// dialog.
     pub pending_file_verify:
         HashMap<JobId, crate::presentation::windows::window_state::PendingVerify>,
-    /// 実行中のチェックサムファイル作成ジョブ（#1391）ごとの結果の受け皿。完了通知
-    /// （`op_type = CREATE_CHECKSUM`）でこのエントリを引き、作った件数をトーストに出す。
+    /// For each running checksum-file creation job (#1391), the receiver of the result. The
+    /// completion notification (`op_type = CREATE_CHECKSUM`) looks this entry up and shows the
+    /// number created in a toast.
     pub pending_create_checksum:
         HashMap<JobId, crate::presentation::windows::window_state::PendingCreateChecksum>,
-    /// 実行中のチェックサムファイルで検証するジョブ（#1391）ごとの結果の受け皿。完了通知
-    /// （`op_type = VERIFY_CHECKSUMS`）でこのエントリを引き、結果ダイアログを出す。
+    /// For each running job that verifies with a checksum file (#1391), the receiver of the
+    /// result. The completion notification (`op_type = VERIFY_CHECKSUMS`) looks this entry up and
+    /// shows the result dialog.
     pub pending_verify_checksum:
         HashMap<JobId, crate::presentation::windows::window_state::PendingVerifyChecksum>,
-    /// 実行中のテキスト判定ジョブ（#1369）ごとの結果の受け皿。完了通知
-    /// （`op_type = ANALYZE_TEXT`）でこのエントリを引き、変換ダイアログを出す。
+    /// For each running text detection job (#1369), the receiver of the result. The completion
+    /// notification (`op_type = ANALYZE_TEXT`) looks this entry up and shows the conversion
+    /// dialog.
     pub pending_analyze_text:
         HashMap<JobId, crate::presentation::windows::window_state::PendingAnalyzeText>,
-    /// 実行中のテキスト変換ジョブ（#1369）ごとの結果の受け皿。完了通知
-    /// （`op_type = CONVERT_TEXT`）でこのエントリを引き、変換した件数をトーストに出す。
+    /// For each running text conversion job (#1369), the receiver of the result. The completion
+    /// notification (`op_type = CONVERT_TEXT`) looks this entry up and shows the number converted
+    /// in a toast.
     pub pending_convert_text:
         HashMap<JobId, crate::presentation::windows::window_state::PendingConvertText>,
-    /// 実行中の画像回転ジョブ（#2016）ごとの結果の受け皿。完了通知（`op_type = ROTATE_IMAGES`）で
-    /// このエントリを引き、件数のトーストと再エンコードの確認を出す。
+    /// For each running image rotation job (#2016), the receiver of the result. The completion
+    /// notification (`op_type = ROTATE_IMAGES`) looks this entry up and shows a toast with the
+    /// number and the re-encoding confirmation.
     pub pending_rotate_images:
         HashMap<JobId, crate::presentation::windows::window_state::PendingRotateImages>,
-    /// 実行中のコピー / 移動ジョブ（#1904）ごとの、投入した項目列と宛先。完了通知が
-    /// 運ばれなかった項目を載せてきたら、このエントリを引いて一覧ダイアログを出し、
-    /// 選ばれたぶんを再投入する。**完了通知は「どこへ向かう転送だったか」を運ばない**ので、
-    /// 再投入の材料は投入時にしか採れない（`pending_folder_sync` と同じ形）。
+    /// For each running copy / move job (#1904), the item list that was submitted and the
+    /// destination. When the completion notification brings items that were not carried, this
+    /// entry is looked up to show a list dialog and resubmit the selected ones. **The completion
+    /// notification does not carry "where the transfer was headed"**, so the material for
+    /// resubmission can be taken only at submission (the same form as `pending_folder_sync`).
     pub pending_transfer_report:
         HashMap<JobId, crate::presentation::windows::window_state::PendingTransferReport>,
-    /// 暗号化書庫の鍵を尋ねるプロンプトの進行状況（#1961）。**同じ書庫について尋ねるのは
-    /// 1 回**で、開いている間に届いた同じ書庫の要求はここへ積み、答えが出てからまとめて捌く。
-    /// デュアルペインで左右とも同じ書庫を開くと失敗がペインごとに独立して届き、しかも 2 件が
-    /// 同時に積まれる（1 枚目のモーダルループが 2 件目をその場で配送する）ため、預かり所を
-    /// 見るだけでは同じ鍵を 2 回入力させてしまう。詳細は
-    /// [`ArchivePromptState`](super::directory_listing_controller::ArchivePromptState)。
+    /// The progress of the prompt that asks for the key of an encrypted archive (#1961). **It asks
+    /// only once about the same archive**; requests for the same archive that arrive while it is
+    /// open are queued here and handled together once the answer is in. When both panes of a dual
+    /// pane open the same archive, the failures arrive independently per pane, and moreover 2 of
+    /// them get queued at the same time (the modal loop of the first dispatches the second on the
+    /// spot), so looking only at the custodian would make the user enter the same key twice. For
+    /// details see [`ArchivePromptState`](super::directory_listing_controller::ArchivePromptState).
     pub archive_prompt: super::directory_listing_controller::ArchivePromptState,
-    /// 進行中／直前のフォルダーサイズ計算（#39）。同時に走らせるのは 1 本だけで、押し直しと
-    /// 移動が前の計算を捨てる。ステータスバーはここを読んで「計算中」と結果を出し分ける。
+    /// The folder size calculation in progress / just finished (#39). Only one runs at a time, and
+    /// pressing again or moving discards the previous calculation. The status bar reads this to
+    /// show "calculating" and the result separately.
     pub folder_size: Option<crate::presentation::windows::window_state::FolderSizeState>,
-    /// 実行中の重複ファイル検索の走査ジョブ（#879）ごとの収集先と起点。完了通知
-    /// （`op_type = FIND_DUPLICATES`）でこのエントリを引き、結果ダイアログを出す。走査中に
-    /// ペインが動いても投入時の対象を消せるよう、起点と FS をここに抱えておく（`PendingSync`
-    /// と同じ理由——完了時にペインから読み直すと、別の FS で削除しにいく）。
+    /// For each running scan job of duplicate file search (#879), the collection target and the
+    /// origin. The completion notification (`op_type = FIND_DUPLICATES`) looks this entry up and
+    /// shows the result dialog. So that the target at submission can be deleted even if the panes
+    /// move during the scan, the origin and FS are held here (for the same reason as
+    /// `PendingSync` — re-reading from the pane at completion would go to delete on a different
+    /// FS).
     pub pending_duplicate_scan:
         HashMap<JobId, crate::presentation::windows::window_state::PendingDuplicateScan>,
-    /// 実行中の一覧エクスポート（#1366）の書き出しジョブごとの結果の受け皿と書き出し先。
-    /// 完了通知（`op_type = EXPORT_LIST`）でこのエントリを引き、件数をトーストに出す。
+    /// For each writing job of a list export (#1366), the receiver of the result and the write
+    /// destination. The completion notification (`op_type = EXPORT_LIST`) looks this entry up and
+    /// shows the number in a toast.
     pub pending_export_list:
         HashMap<JobId, crate::presentation::windows::window_state::PendingExportList>,
-    /// 実行中の一括フォルダー作成（#1365）ごとの結果の受け皿。完了通知
-    /// （`op_type = CREATE_DIRS`）でこのエントリを引き、作成数・スキップ数・失敗をトーストに出す。
+    /// For each running bulk folder creation (#1365), the receiver of the result. The completion
+    /// notification (`op_type = CREATE_DIRS`) looks this entry up and shows the number created,
+    /// the number skipped and the failures in a toast.
     pub pending_create_dirs: HashMap<
         JobId,
         std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CreateDirsOutcome>>,
     >,
-    /// 実行中のファイル一括作成（#2678）ごとの結果の受け皿。完了通知
-    /// （`op_type = CREATE_FILES_FROM_TEMPLATE`）でこのエントリを引き、作成数と失敗をトーストに出す。
+    /// For each running bulk file creation (#2678), the receiver of the result. The completion
+    /// notification (`op_type = CREATE_FILES_FROM_TEMPLATE`) looks this entry up and shows the
+    /// number created and the failures in a toast.
     pub pending_create_files: HashMap<
         JobId,
         std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CreateFilesOutcome>>,
     >,
-    /// 実行中のフォルダー構造のコピー（#1365）ごとの結果の受け皿。完了通知
-    /// （`op_type = COPY_DIR_TREE`）でこのエントリを引き、行をクリップボードへ載せる。
+    /// For each running copy of a folder structure (#1365), the receiver of the result. The
+    /// completion notification (`op_type = COPY_DIR_TREE`) looks this entry up and puts the lines
+    /// on the clipboard.
     pub pending_copy_dir_tree: HashMap<
         JobId,
         std::sync::Arc<std::sync::Mutex<crate::application::job_manager::CopyDirTreeOutcome>>,
     >,
-    /// 実行中のフォルダー比較の内容比較ジョブ（#1349）ごとの索引・条件・投入時の一覧。完了通知
-    /// （`op_type = COMPARE_CONTENT`）でこのエントリを引き、一致した組を記録してマークする。
+    /// For each running content comparison job of folder comparison (#1349), the index, the
+    /// condition and the list at submission. The completion notification
+    /// (`op_type = COMPARE_CONTENT`) looks this entry up, records the groups that matched and
+    /// marks them.
     pub pending_compare_mark:
         HashMap<JobId, crate::presentation::windows::window_state::PendingCompareMark>,
-    /// 実行中の差分ツール用の取得ジョブ（#1382）ごとの、起動に要る材料と一時ディレクトリ。
-    /// 完了通知（`op_type = FETCH_FOR_DIFF`）でこのエントリを引き、成功なら差分ツールを
-    /// 起動し、それ以外なら一時ディレクトリを消す。
+    /// For each running fetch job for the diff tool (#1382), the material needed to launch and the
+    /// temporary directory. The completion notification (`op_type = FETCH_FOR_DIFF`) looks this
+    /// entry up and launches the diff tool on success, or deletes the temporary directory
+    /// otherwise.
     pub pending_diff_fetch:
         HashMap<JobId, crate::presentation::windows::window_state::PendingDiffFetch>,
-    /// リモートファイルの編集（#1458）のセッションと、取得・書き戻しジョブの控え。窓を閉じると
-    /// 一緒に落ち、各セッションの `Drop` が監視を止めて一時コピーを片付ける。
+    /// The sessions of editing a remote file (#1458) and the notes of the fetch / write-back jobs.
+    /// They go down together when the window closes, and the `Drop` of each session stops the
+    /// watching and cleans up the temporary copy.
     pub remote_edits: crate::presentation::windows::window_state::RemoteEditState,
-    /// シェルでもブラウザーでも開けない FS のファイルを開く（#2880）ための取得ジョブの控え。
-    /// 完了通知（`op_type = FETCH_FOR_OPEN`）でこのエントリを引き、成功なら取得したコピーを
-    /// 関連付けで開き、それ以外なら一時ディレクトリを消す。
+    /// The notes of the fetch jobs for opening (#2880) a file on an FS that can be opened neither
+    /// by the shell nor by a browser. The completion notification (`op_type = FETCH_FOR_OPEN`)
+    /// looks this entry up and opens the fetched copy by its association on success, or deletes
+    /// the temporary directory otherwise.
     pub remote_opens: crate::presentation::windows::window_state::RemoteOpenState,
-    /// 実行中の条件付き削除（#2240）の確認前走査ジョブごとの収集先と登録名・条件。完了通知
-    /// （`op_type = COLLECT_FILTERED_DELETE`）でこのエントリを引き、確認ダイアログを出す。
+    /// For each running pre-confirmation scan job of a conditional deletion (#2240), the
+    /// collection target and the registered name / condition. The completion notification
+    /// (`op_type = COLLECT_FILTERED_DELETE`) looks this entry up and shows the confirmation
+    /// dialog.
     pub pending_filtered_delete:
         HashMap<JobId, crate::presentation::windows::window_state::file_operation_controller::PendingFilteredDelete>,
-    /// クリップボードからの貼り付け（#873）で投入した **move ジョブ**ごとの申告待ち情報。
-    /// 完了通知で「全トップレベル項目が実際に move された」ことを確認してから
-    /// `CFSTR_PERFORMEDDROPEFFECT` を書き戻すために保持する。投入時点で申告してしまうと、
-    /// 後で転送が失敗・キャンセル・一部スキップされても切り取り元アプリには「移動完了」と
-    /// 伝わったままになる。
+    /// For each **move job** submitted by a paste from the clipboard (#873), the report-pending
+    /// information. Held so that `CFSTR_PERFORMEDDROPEFFECT` is written back only after the
+    /// completion notification confirms that "all top-level items were actually moved". If it
+    /// were reported at submission, then even if the transfer later failed, was canceled or was
+    /// partially skipped, the cut-source app would still be told "move complete".
     pub pending_paste_move: HashMap<JobId, PendingPasteMove>,
-    /// 他アプリの仮想ファイル（`CFSTR_FILEDESCRIPTORW`）の貼り付け（#874）で使った一時
-    /// ディレクトリ。実体化 → 転送の 2 段構えなので、転送ジョブの完了（成功・失敗・キャンセルの
-    /// いずれでも）を待って削除する。
+    /// The temporary directory used by a paste (#874) of a virtual file
+    /// (`CFSTR_FILEDESCRIPTORW`) from another app. Materialization → transfer is a two-step
+    /// process, so it is deleted after waiting for the transfer job to complete (whether by
+    /// success, failure or cancellation).
     pub pending_paste_temp: HashMap<JobId, std::path::PathBuf>,
-    /// 新規フォルダー作成（#1412）で「選択項目をこのフォルダーへ移動する」を選んだときの、
-    /// 作成ジョブごとの続きの move。完了通知で**作成が成功したときだけ**引いて投入する。
-    /// エントリはどの結末でも取り除く。
+    /// For each creation job, the move that continues it when "Move the selected items into it"
+    /// was chosen at new-folder creation (#1412). Looked up and submitted at the
+    /// completion notification **only if the creation succeeded**. The entry is removed in every
+    /// outcome.
     pub pending_move_into_new_dir: HashMap<JobId, PendingMoveIntoNewDir>,
-    /// 新規フォルダー作成（#1483）で「作成後にこのフォルダーを開く」を選んだときの、作成
-    /// ジョブごとの続きの進入。完了通知で**作成が成功したときだけ**引いて遷移する。
-    /// エントリはどの結末でも取り除く。
+    /// For each creation job, the entry that continues it when "Open the new folder after creating
+    /// it" was chosen at new-folder creation (#1483). Looked up and navigated at the completion
+    /// notification **only if the creation succeeded**. The entry is removed in every outcome.
     pub pending_enter_created_dir: HashMap<JobId, PendingEnterCreatedDir>,
-    /// 実行中の内蔵コマンドの列（#1536）。同時に走る列はウィンドウあたり 1 本だけで、
-    /// 走っていなければ `None`。進め方は
-    /// [`CommandSequenceController`](crate::presentation::windows::window_state::CommandSequenceController)。
+    /// The sequence of built-in commands being run (#1536). Only one sequence runs at a time per
+    /// window, and it is `None` when none is running. How it advances is described in
+    /// [`CommandSequenceController`](crate::presentation::windows::window_state::CommandSequenceController).
     pub command_sequence: Option<crate::presentation::windows::window_state::CommandSequence>,
 
-    /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
-    /// Tabキー等での復帰に使用する。
+    /// The handle saved when each pane (ListView/TreeView) gained focus. Used to return with the
+    /// Tab key etc.
     pub last_focused_hwnd: Option<windows::Win32::Foundation::HWND>,
 
-    /// トースト通知マネージャー。メインウィンドウ生成後に初期化される。
+    /// The toast notification manager. Initialized after the main window is created.
     pub toast_manager: Option<crate::presentation::components::toast_notification::ToastManager>,
 
-    /// 可視範囲ロール解決の中央管理。LV/TV 共通で 1 インスタンスを持ち、
-    /// ViewId 単位で `set_items` / `update_viewport` / `pause` / `resume` する。
+    /// Central management of visible-range role resolution. One instance shared by the LV/TV,
+    /// which does `set_items` / `update_viewport` / `pause` / `resume` per ViewId.
     pub roles_updater: ViewportRolesUpdater,
 
-    /// 投入中のインフォチップ用サムネイル生成（#1435）。ウィンドウあたり 1 本で、頼むたびに
-    /// 前のジョブは取り消す（チップは同時に 1 つしか出ない）。完了通知はこのジョブ ID で
-    /// 振り分け、`roles_updater` の解決状態には触れない。
+    /// The info-tip thumbnail generation being submitted (#1435). One per window, and each
+    /// request cancels the previous job (only one tip is shown at a time). The completion
+    /// notification is dispatched by this job ID and does not touch the resolution state of
+    /// `roles_updater`.
     pub tip_thumb_job: Option<crate::presentation::windows::window_state::roles_controller::TipThumbJob>,
 
-    /// サイドバー Panel 群（Issue #483）。アクティブ URL の変更を `PanelHost` が一括通知する。
-    /// アドレスバー / ツリービュー等の「アクティブ URL 追従」要素を共通基底へ統一する。
+    /// The sidebar Panels (Issue #483). `PanelHost` notifies them all at once of a change of the
+    /// active URL. Unifies the elements that "follow the active URL", such as the address bar and
+    /// the tree view, onto a common base.
     pub panels: Vec<Box<dyn crate::presentation::panels::Panel>>,
 
-    /// 各ペインのローカルフォルダー監視 (#536)。`pane_index` で引き、表示中の `Physical`
-    /// フォルダーに装着する。ナビ・タブ切替で監視先が変わると張り替え、非ローカル表示時は
-    /// `None`。ペイン数に追従して伸縮させ、縮んだ要素は `Drop` でスレッドが停止する。
-    /// `Drop` で確実に停止するため、アプリ終了時の解放も RAII に委ねる。
+    /// The local folder watch of each pane (#536). Looked up by `pane_index` and attached to the
+    /// displayed `Physical` folder. Re-attached when the watch target changes through navigation
+    /// or a tab switch, and `None` when a non-local location is displayed. It grows and shrinks
+    /// following the number of panes, and the thread of a shrunk element stops on `Drop`. Because
+    /// `Drop` reliably stops it, releasing at application exit is left to RAII as well.
     pub dir_watchers: Vec<Option<ActiveDirWatcher>>,
 
-    /// 各ペインの検索結果一覧（`search://`）の追従 (#2250)。表示中タブが検索結果で、追従対象
-    /// （[`FileSystem::as_live_search`](crate::domain::file_system::FileSystem::as_live_search)
-    /// が `Some`）のときだけ張り、非該当・一時停止中・非検索表示時は `None`。`dir_watchers` と
-    /// 同じくペイン数に追従して伸縮し、縮んだ要素は `Drop` でスレッドが停止する。
+    /// The following of the search result list (`search://`) of each pane (#2250). Attached only
+    /// when the displayed tab is a search result and is a following target
+    /// ([`FileSystem::as_live_search`](crate::domain::file_system::FileSystem::as_live_search)
+    /// is `Some`), and `None` when it does not apply, while paused, or when a non-search location
+    /// is displayed. Like `dir_watchers`, it grows and shrinks following the number of panes, and
+    /// the thread of a shrunk element stops on `Drop`.
     pub search_watchers: Vec<Option<ActiveSearchWatch>>,
 
-    /// 自動更新（ディレクトリ監視）の効き方 (#1375)。一時停止の状態と、設定から解決した
-    /// チューニング（デバウンス窓・項目数閾値・除外パターン）を持つ。監視を張る 2 か所
-    /// （[`DirWatcherController::reattach_watcher`] と `TreeController::desired_tree_watch_paths`）が
-    /// ここだけを見る。詳細は [`watch_state`](super::watch_state)。
+    /// How auto-refresh (directory watching) takes effect (#1375). Holds the paused state and the
+    /// tuning resolved from the settings (debounce window, item count threshold, exclusion
+    /// patterns). The 2 places that attach a watch
+    /// ([`DirWatcherController::reattach_watcher`] and `TreeController::desired_tree_watch_paths`)
+    /// look only at this. For details see [`watch_state`](super::watch_state).
     ///
     /// [`DirWatcherController::reattach_watcher`]: super::DirWatcherController::reattach_watcher
     pub watch: super::watch_state::WatchState,
 
-    /// 継続的パス同期（#1432）の基準点。`Some` の間は同期モードがオン。オン時の両ペインの場所を
-    /// 持ち、追従の行き先計算（`application::nav_sync`）の材料になる。セッション限り（config へ
-    /// 保存しない）で、単一ペインへ切り替えると落とす。
+    /// The base point of continuous path sync (#1432). While it is `Some`, sync mode is on. It
+    /// holds the locations of both panes at the time it was turned on, and is the material for
+    /// calculating the destination of following (`application::nav_sync`). Session-only (not
+    /// saved to the config), and dropped when switching to a single pane.
     pub nav_sync: Option<crate::application::nav_sync::NavSyncBase>,
 
-    /// 全フォルダー共通の常時非表示パターン（#1457）。設定から組んだ照合器と、セッション限りの
-    /// 一時解除フラグを持つ。列挙の解決点（[`DirectoryListingController::resolve_visibility`]）が
-    /// ここだけを見る。詳細は [`global_hide_state`](super::global_hide_state)。
+    /// The always-hidden patterns common to all folders (#1457). Holds the matcher built from the
+    /// settings and a session-only temporary-release flag. The resolution point of listing
+    /// ([`DirectoryListingController::resolve_visibility`]) looks only at this. For details see
+    /// [`global_hide_state`](super::global_hide_state).
     ///
     /// [`DirectoryListingController::resolve_visibility`]: super::DirectoryListingController::resolve_visibility
     pub global_hide: super::global_hide_state::GlobalHideState,
 
-    /// この窓の一覧・ツリーへ反映済みの表示設定（自然順ソート・常時オートフィット）。プロセス共通の旗
-    /// とは別に窓ごとに持ち、設定 OK の反映はこの値との差分で決める（#2384）。
-    /// 詳細は [`applied_view_settings`](super::applied_view_settings)。
+    /// The display settings already reflected in this window's list and tree (natural-order sort,
+    /// always-auto-fit). Held per window, separately from the process-wide flag, and the
+    /// reflection of a settings OK is decided by the difference from this value (#2384). For
+    /// details see [`applied_view_settings`](super::applied_view_settings).
     pub applied_view: super::applied_view_settings::AppliedViewSettings,
 
-    /// アイコン取得の効き方 (#1374)。設定から解決した判定（モード・拡張子指定・タイムアウト）と、
-    /// タイムアウト由来の簡易化の学習結果を持つ。**UI スレッドからアイコンを取る経路
-    /// （ツリーのルート構築・ドライブ着脱・ピン追加・ホーム画面のカード）はここを見る。**
-    /// 背景の解決器（`services.role_resolver` / `services.thumbnail_resolver`）は同じ値の複製を
-    /// 持ち、学習結果は複製間で共有される。詳細は
-    /// [`icon_tuning`](crate::application::icon_tuning)。
+    /// How icon fetching takes effect (#1374). Holds the decisions resolved from the settings
+    /// (mode, extension specification, timeout) and the learned result of the simplification
+    /// caused by timeouts. **The routes that fetch icons from the UI thread (building the tree
+    /// root, plugging/unplugging drives, adding a pin, the cards of the home screen) look at
+    /// this.** The background resolvers (`services.role_resolver` /
+    /// `services.thumbnail_resolver`) hold a clone of the same value, and the learned result is
+    /// shared among the clones. For details see [`icon_tuning`](crate::application::icon_tuning).
     pub icons: crate::application::icon_tuning::IconTuning,
 
-    /// ツリービューのローカルディレクトリ監視 (#537)。展開中のローカルノードごとに非再帰
-    /// 監視を張り（`bWatchSubtree=FALSE`）、外部での作成/削除/リネームをツリーへ反映する。
-    /// 展開/折りたたみ・ナビに追従して `reconcile_tree_watchers` が張り替える。`Drop` で確実に停止。
+    /// The local directory watch of the tree view (#537). A non-recursive watch is attached to
+    /// each expanded local node (`bWatchSubtree=FALSE`), and creations/deletions/renames made
+    /// externally are reflected in the tree. `reconcile_tree_watchers` re-attaches following
+    /// expand/collapse and navigation. Reliably stopped on `Drop`.
     pub tree_watch: TreeWatch,
 
-    /// Undo/Redo の統一履歴スタック (#541)。全ファイル操作を記録し、逆操作が定義済みの
-    /// エントリのみ Undo 可能とする。完了通知時に `pending` を参照してスタック間を移動する。
+    /// The unified history stack of Undo/Redo (#541). It records all file operations, and only
+    /// entries whose inverse operation is defined can be Undone. At the completion notification,
+    /// it refers to `pending` and moves between the stacks.
     pub undo: super::undo_controller::UndoState,
 
-    /// 表示中のシェルコンテキストメニュー (#797)。ローカル/SMB 選択の右クリックで
-    /// `TrackPopupMenu` 直前にセットし、終了直後に `None` へ戻す。メニュー表示中は WndProc が
-    /// `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` をここへ転送し、
-    /// 「送る」等のサブメニュー遅延生成・オーナードローを `IContextMenu2/3` に委ねる。
+    /// The shell context menu being shown (#797). Set just before `TrackPopupMenu` on a
+    /// right-click of a local/SMB selection, and returned to `None` right after it ends. While the
+    /// menu is shown, WndProc forwards `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` /
+    /// `WM_MENUCHAR` here, and leaves the lazy creation of submenus such as "Send to" and the
+    /// owner-draw to `IContextMenu2/3`.
     pub active_shell_menu:
         Option<crate::presentation::itemviews::shell_context_menu::ShellContextMenu>,
 
-    /// クリップボード関連の状態 (#872)。切り取り中（薄表示中）の絶対パス集合と、自前の最後の
-    /// `OleSetClipboard` 直後のシーケンス番号を持つ。各リストモデルへ差した `CutDecorator` が集合内の
-    /// 行を薄表示し、`WM_CLIPBOARDUPDATE` でクリップボードが差し替わったら解除する。終了時は
-    /// 自分が載せたデータがまだ current のときだけフラッシュする。
+    /// State related to the clipboard (#872). Holds the set of absolute paths being cut (dimmed)
+    /// and the sequence number right after our own last `OleSetClipboard`. The `CutDecorator`
+    /// attached to each list model dims the rows in the set, and clears it when the clipboard is
+    /// replaced (`WM_CLIPBOARDUPDATE`). At exit it flushes only if the data we put there is still
+    /// current.
     pub clipboard: crate::presentation::itemviews::clipboard::ClipboardState,
 
-    /// 拡張子別の色分けと隠しファイルの淡色表示（#865）の解決済み色表。各リストモデルへ差した
-    /// `FileColorDecorator` がここを共有参照する。テーマ再適用（`LayoutController::apply_theme_all`）
-    /// が現在のトークンと設定から中身を組み直すので、テーマ/設定が変わってもモデルの作り直しは
-    /// 要らない（次の再描画で新しい色になる）。
+    /// The resolved color table of per-extension coloring and the grayed-out display of hidden
+    /// files (#865). The `FileColorDecorator` attached to each list model shares a reference to
+    /// it. Theme re-application (`LayoutController::apply_theme_all`) rebuilds its contents from
+    /// the current tokens and settings, so the models need not be rebuilt when the theme/settings
+    /// change (the next repaint gets the new colors).
     pub file_colors: crate::presentation::itemviews::file_colors::FileColorState,
 
-    /// アイテム状態オーバーレイ（#479）の色表とディレクトリごとの走査結果。各リストモデルへ
-    /// 差した `OverlayDecorator` がここを共有参照する。色はテーマ再適用
-    /// （`LayoutController::apply_theme_all`）が組み直し、走査結果は
-    /// `OverlayController::handle_scanned` が入れる。
+    /// The color table of the item-state overlay (#479) and the per-directory scan results. The
+    /// `OverlayDecorator` attached to each list model shares a reference to it. The colors are
+    /// rebuilt by theme re-application (`LayoutController::apply_theme_all`), and the scan results
+    /// are put in by `OverlayController::handle_scanned`.
     pub overlay_badges: crate::presentation::itemviews::overlay_badges::OverlayBadgeState,
 
-    /// 進行中のオーバーレイ走査（#479）。同じディレクトリへ二重にワーカーを起こさないための印。
+    /// The overlay scans in progress (#479). A mark so that a worker is not started twice for the
+    /// same directory.
     pub overlay_scan: super::overlay_controller::OverlayScanState,
 
-    /// ファイルタグ（#1317）の色表と付与ストア。各リストモデルへ差した `TagDecorator` が
-    /// ここを共有参照する。色はテーマ再適用（`LayoutController::apply_theme_all`）が組み直し、
-    /// 付与は `TagManager` が持つので、付け外ししてもモデルの作り直しは要らない。
+    /// The color table of file tags (#1317) and the assignment store. The `TagDecorator` attached
+    /// to each list model shares a reference to it. The colors are rebuilt by theme re-application
+    /// (`LayoutController::apply_theme_all`), and the assignments are held by `TagManager`, so the
+    /// models need not be rebuilt when tags are attached or detached.
     pub tags: crate::presentation::itemviews::tag_badges::TagState,
 
-    /// 進行中のリンク項目（`.lnk` / `.url`）参照先解決ジョブ（#1054）。`(投入元ペイン, JobId)`。
+    /// The target-resolution job of a link item (`.lnk` / `.url`) in progress (#1054).
+    /// `(submitting pane, JobId)`.
     ///
-    /// 解決は応答しない参照先で待たされうるので、次の「開く」と**投入元ペインの**ナビゲーション
-    /// （`NavigationController::request_navigation`）でキャンセルし、古い結果を捨てる。受信側は
-    /// 本値の `JobId` が一致する結果だけを採用する。
+    /// Resolution can be kept waiting by an unresponsive target, so it is canceled by the next
+    /// "Open" and by navigation **of the submitting pane**
+    /// (`NavigationController::request_navigation`), and the stale result is discarded. The
+    /// receiving side adopts only a result whose `JobId` matches this value.
     ///
-    /// 投入元ペインを併せて持つのは、**別ペインの移動でこの解決を巻き込まないため**（#1106）。
-    /// UI 全体で 1 個しか持たないので、ペインを見ずに捨てると「ペイン 0 でリンクの解決を
-    /// 待っている間にペイン 1 を移動したら、ペイン 0 の『開く』が無反応で終わる」が起きる
-    /// （解決を背景化した #1054 以降、その操作は現実に可能）。[`in_flight_duplicate_name`] と
-    /// 同じ形（#1087）。
+    /// It holds the submitting pane as well **so that moving another pane does not drag this
+    /// resolution along** (#1106). Since there is only one in the whole UI, discarding it without
+    /// looking at the pane would cause: "while pane 0 waits for a link to resolve, moving pane 1
+    /// makes pane 0's 'Open' end unresponsive" (that operation has been realistic since #1054
+    /// moved resolution to the background). The same form as [`in_flight_duplicate_name`]
+    /// (#1087).
     ///
     /// [`in_flight_duplicate_name`]: Self::in_flight_duplicate_name
     pub in_flight_shortcut: Option<(usize, crate::application::job_manager::JobId)>,
 
-    /// 進行中の複製（duplicate）一意名解決ジョブ（#1087）。`(投入元ペイン, JobId)`。
+    /// The unique-name resolution job of a duplicate in progress (#1087).
+    /// `(submitting pane, JobId)`.
     ///
-    /// 解決はクラウド FS で同期 HTTP になり待たされうるので、次の複製と**投入元ペインの**
-    /// ナビゲーションでキャンセルし、古い結果を捨てる。受信側は `JobId` が一致する結果だけを
-    /// 採用する（一致しなければより新しい要求が走っているので、入力ダイアログを二重に開かない）。
+    /// Resolution becomes a synchronous HTTP call on a cloud FS and can be kept waiting, so it is
+    /// canceled by the next duplicate and by navigation **of the submitting pane**, and the stale
+    /// result is discarded. The receiving side adopts only a result whose `JobId` matches (if it
+    /// does not match, a newer request is running, so the input dialog is not opened twice).
     ///
-    /// 投入元ペインを併せて持つのは、**別ペインの移動でこの解決を巻き込まないため**。UI 全体で
-    /// 1 個しか持たないので、ペインを見ずに捨てると「ペイン 0 で複製の解決を待っている間に
-    /// ペイン 1 を移動したら、ペイン 0 の入力ダイアログが無言で開かなくなる」が起きる
-    /// （解決中も UI が応答するようになった #1087 以降、その操作は現実に可能）。
+    /// It holds the submitting pane as well **so that moving another pane does not drag this
+    /// resolution along**. Since there is only one in the whole UI, discarding it without looking
+    /// at the pane would cause: "while pane 0 waits for a duplicate to resolve, moving pane 1
+    /// makes pane 0's input dialog silently fail to open" (that operation has been realistic since
+    /// #1087 made the UI respond during resolution).
     pub in_flight_duplicate_name: Option<(usize, crate::application::job_manager::JobId)>,
 
-    /// スプリング遷移（#902）の直前に凍結したドラッグソース。
+    /// The drag source frozen just before a spring transition (#902).
     ///
-    /// 選択由来ソースのドラッグ（クラウド/アーカイブの仮想ドラッグ #597・手動内部 D&D）は、
-    /// ドロップ時に**そのときのアクティブペインの選択**をソースとして読む。スプリング遷移は
-    /// そのペインの一覧・選択を作り直すため、凍結しないと「別のファイルが転送される」に化ける。
+    /// A drag whose source derives from the selection (the virtual drag of clouds/archives #597,
+    /// the manual internal D&D) reads **the selection of the then-active pane** as the source at
+    /// drop time. A spring transition rebuilds that pane's list and selection, so without freezing
+    /// it turns into "a different file gets transferred".
     ///
-    /// 立てるのは [`FileOperationController::freeze_drag_source`] のみ（スプリング遷移の直前・
-    /// 1 ドラッグにつき 1 回）。読むのは `drop_effect_at` / `handle_internal_drop` の 2 箇所。
-    /// **クリアはドラッグ開始時に必ず行う**（[`FileOperationController::clear_drag_source`]）ので、
-    /// 凍結がドラッグ境界を跨ぐことはない。`CF_HDROP` 由来のドラッグ（ローカル・外部）は
-    /// ドラッグ開始時点でソースが確定しているため本値を読まない。
+    /// It is raised only by [`FileOperationController::freeze_drag_source`] (just before a spring
+    /// transition, once per drag). It is read in 2 places, `drop_effect_at` /
+    /// `handle_internal_drop`. **It is always cleared at the start of a drag**
+    /// ([`FileOperationController::clear_drag_source`]), so a freeze never crosses a drag
+    /// boundary. A drag derived from `CF_HDROP` (local, external) has its source fixed at the start
+    /// of the drag, so it does not read this value.
     ///
     /// [`FileOperationController::freeze_drag_source`]:
     ///     crate::presentation::windows::window_state::FileOperationController::freeze_drag_source
@@ -677,92 +777,110 @@ pub struct UIState {
     ///     crate::presentation::windows::window_state::FileOperationController::clear_drag_source
     pub frozen_drag_source: Option<FrozenDragSource>,
 
-    /// 進行中のドラッグがツリーの**ピンノードを掴んで始まった**ものか（#1899）。
+    /// Whether the drag in progress started by **grabbing a pin node** of the tree (#1899).
     ///
-    /// ピン留めセクション内の D&D は転送ではなく**並べ替え**にする（ピンは登録レコードで、
-    /// 参照先のフォルダーではない——`Delete` がピン留めの解除である #1755 と同じ語彙）。
-    /// その判断には宛先だけでは足りない: ローカルピンのドラッグは `CF_HDROP` の OLE ドラッグ
-    /// なので、**Explorer から同じフォルダーを持ってきたドラッグと区別が付かない**。
+    /// A D&D inside the Pinned section is a **reorder**, not a transfer (a pin is a registration
+    /// record, not the folder it points to — the same vocabulary as #1755, where `Delete` is the
+    /// unpinning). The destination alone is not enough for that decision: dragging a local pin is
+    /// an OLE drag of `CF_HDROP`, so it **cannot be told apart from a drag that brought the same
+    /// folder from Explorer**.
     ///
-    /// 立てるのはドラッグ開始点（[`FileOperationController::arm_pinned_drag`]）1 か所で、
-    /// 掴んだノードがピンでなければ `None` を書き込む。**畳むのはドラッグの終端**——OLE は
-    /// `try_begin_external_drag` がモーダルから復帰した時点、手動内部 D&D は `finish_drag` /
-    /// `cancel_drag`。畳み損ねると「ピンを選んだまま Explorer からドラッグ」が並べ替えに化ける。
+    /// It is raised in one place, the drag start point
+    /// ([`FileOperationController::arm_pinned_drag`]), and writes `None` if the grabbed node is
+    /// not a pin. **It is lowered at the end of the drag** — for OLE, when
+    /// `try_begin_external_drag` returns from the modal loop; for the manual internal D&D,
+    /// `finish_drag` / `cancel_drag`. If it were left unlowered, "dragging from Explorer while a
+    /// pin is selected" would turn into a reorder.
     ///
     /// [`FileOperationController::arm_pinned_drag`]:
     ///     crate::presentation::windows::window_state::FileOperationController::arm_pinned_drag
     pub pinned_drag_source: Option<PinnedDragSource>,
 
-    /// 直前のファイル操作前にマークしていた実体パスの控え（#1394）。ウィンドウに 1 スロットで
-    /// 直前 1 世代のみ。永続化しない。詳細は [`mark_memory`](super::mark_memory)。
+    /// A note of the real-entity paths that were marked before the previous file operation
+    /// (#1394). One slot per window, holding only the previous generation. Not persisted. For
+    /// details see [`mark_memory`](super::mark_memory).
     pub mark_memory: Option<super::mark_memory::SavedMarks>,
 }
 
-/// ツリーのピンノードを掴んだドラッグ（#1899）。
+/// A drag that grabbed a pin node of the tree (#1899).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PinnedDragSource {
-    /// 掴んだツリービューの HWND。**ドロップ先が同じツリーのときだけ**並べ替えにする。
+    /// The HWND of the tree view that was grabbed. It is a reorder **only when the drop target is
+    /// the same tree**.
     pub view: windows::Win32::Foundation::HWND,
-    /// 掴んだピンの正規 URL（`PinnedFolderManager` が保持しているのと同じ形）。
+    /// The canonical URL of the pin that was grabbed (the same form as the one
+    /// `PinnedFolderManager` holds).
     pub url: String,
 }
 
-/// スプリング遷移（#902）の直前に凍結したドラッグソース一式。
+/// The set of drag sources frozen just before a spring transition (#902).
 ///
-/// 各フィールドは凍結時点で既存の導出式をそのまま評価した値で、凍結が無いときの挙動と 1 対 1 に
-/// 対応する。ソース FS は**可否判定と投入で 1 つ**（#1252）——分けて持つと、カーソルが不可を
-/// 出しているのに投入は通る（あるいはその逆）という食い違いを凍結側にも写してしまう。
+/// Each field is the value of the existing derivation expression evaluated as it is at freeze
+/// time, and corresponds one to one with the behavior when there is no freeze. The source FS is
+/// **one for both the permission decision and the submission** (#1252) — holding them separately
+/// would carry over to the frozen side the mismatch where the cursor says "not allowed" yet the
+/// submission goes through (or the reverse).
 #[derive(Clone)]
 pub struct FrozenDragSource {
-    /// 可否判定（`drop_effect_at`）と投入（`handle_internal_drop`）が共有する転送対象
-    /// （`selection_transfer_sources` の結果。項目ごとに `(境界パス, 表示名, 出所 FS)`）。
-    /// `None` は転送元にできない組み合わせ（対象 FS を解決できない）で、両者とも「不可」になる。
+    /// The transfer targets shared by the permission decision (`drop_effect_at`) and the
+    /// submission (`handle_internal_drop`) (the result of `selection_transfer_sources`; per item
+    /// `(boundary path, display name, source FS)`). `None` is a combination that cannot be a
+    /// transfer source (the target FS cannot be resolved), and both treat it as "not allowed".
     pub sources: Option<Vec<crate::domain::file_system::TransferSource>>,
-    /// 選択にルート（ドライブ／クラウドサービスのルート／セクション見出し）が含まれるか（#1164）。
+    /// Whether the selection contains a root (a drive / the root of a cloud service / a section
+    /// heading) (#1164).
     pub contains_root: bool,
-    /// 選択が「同期フォルダー」のルートか（#2440, `synced_root_selection` の結果）。真なら move は
-    /// 拒否し、既定の効果はコピーにする。遷移後に生の状態から読み直すとカレントもフォーカスも
-    /// 変わっているので、凍結時に確定させる。
+    /// Whether the selection is the root of a "synced folder" (#2440, the result of
+    /// `synced_root_selection`). If true, a move is rejected and the default effect becomes copy.
+    /// Re-reading from the raw state after the transition would find the current item and the
+    /// focus changed, so it is fixed at freeze time.
     pub synced_roots: bool,
-    /// move の Undo 戻し先（`selection_src_parent` の結果）。`None` は戻し先を一意に定められない
-    /// （合成一覧＝項目ごとに親が違う）ことを表し、その move は非可逆として記録される。
+    /// The restore destination for Undoing a move (the result of `selection_src_parent`). `None`
+    /// means the restore destination cannot be determined uniquely (synthetic list = each item
+    /// has a different parent), and that move is recorded as irreversible.
     pub src_parent: Option<std::path::PathBuf>,
-    /// 転送追従（#1319）の出所キーの表（`selection_transfer_sources_with_tag_keys` の結果,
-    /// #2069）。`tag_keys` はタグノードへのドロップ付与用（#1770）で別物。
+    /// The table of source keys for transfer following (#1319) (the result of
+    /// `selection_transfer_sources_with_tag_keys`, #2069). `tag_keys` is a different thing: it is
+    /// for the assignment on a drop onto a tag node (#1770).
     pub transfer_tag_keys: crate::application::tag_follow::TagSourceKeys,
-    /// タグノードへのドロップ（#1770）が付ける先の同一性キー
-    /// （`TagController::drag_source_keys` の結果）。**キーそのものを持つ**——`sources` は
-    /// FS 境界形なので、遷移後にそこから導き直すとフラット ID のクラウドと接続型 FS で
-    /// 別のキーになる。
+    /// The identity keys of the target that a drop onto a tag node (#1770) assigns to (the result
+    /// of `TagController::drag_source_keys`). **It holds the keys themselves** — `sources` is in
+    /// the FS boundary form, so re-deriving from it after the transition would give different
+    /// keys for flat-ID clouds and connection file systems.
     pub tag_keys: Vec<String>,
 }
 
-/// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着
-/// （refresh 等）を無駄に張り替えないための判定に使う。
+/// The folder watch attached to one pane. Holds the watched path and is used to decide not to
+/// needlessly re-attach for a re-attachment to the same path (refresh etc.).
 pub struct ActiveDirWatcher {
     pub path: std::path::PathBuf,
     pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
-    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#548)。`AppMessage::FsChanged`
-    /// 受信時に受信側がドレインし、リストへ差分適用する（Overflow ならフル再列挙へフォールバック）。
+    /// The normalized file system event list accumulated by the watch thread (#548). On receiving
+    /// `AppMessage::FsChanged` the receiving side drains it and applies it to the list as a diff
+    /// (on Overflow, it falls back to a full re-listing).
     pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
-    /// 表示フォルダーの **親ディレクトリ** の監視 (#552)。self-watcher は自分自身の削除/リネームを
-    /// 報告しないため、親も監視して「変化あり」通知だけを飛ばす（`events=None`）。受信側は通知時に
-    /// 表示フォルダーの存在を確認し、消えていれば最寄りの祖先へフォールバックする。親が無い
-    /// （ドライブルート）場合や生成失敗時は `None`。
+    /// The watch of the **parent directory** of the displayed folder (#552). A self-watcher does
+    /// not report the deletion/rename of itself, so the parent is watched as well and sends only a
+    /// "something changed" notification (`events=None`). On the notification the receiving side
+    /// checks that the displayed folder exists, and if it is gone falls back to the nearest
+    /// ancestor. `None` when there is no parent (a drive root) or creation failed.
     pub parent_watcher: Option<Box<dyn crate::domain::watcher::DirectoryWatch>>,
 }
 
-/// 1 ペインに装着中の検索結果一覧の追従 (#2250)。表示中の `listing`（`VirtualPath::Search` 等）と
-/// 起点ごとの再帰監視を持ち、同じ `listing` かつ同じ起点列への再装着を無駄に張り替えないための
-/// 判定に使う（[`ActiveDirWatcher`] と同じ形）。
+/// The following of the search result list attached to one pane (#2250). Holds the displayed
+/// `listing` (`VirtualPath::Search` etc.) and a recursive watch per origin, and is used to decide
+/// not to needlessly re-attach for a re-attachment to the same `listing` and the same origin list
+/// (the same form as [`ActiveDirWatcher`]).
 pub struct ActiveSearchWatch {
     pub listing: crate::domain::virtual_path::VirtualPath,
     pub roots: Vec<SearchRootWatch>,
-    /// 背景の再照合（`nf-search-rematch`）へ渡す取り消し印。この追従が外れる（張り替え・解除・
-    /// ペイン削除）と `Drop` で立つ。再照合は持ち込まれたフォルダーの配下走査や `content:` の
-    /// 読み取りで長く走りうり、その間は同じペインの差分適用の引換券（`StatKey::List`）を
-    /// 握っている——取り消さないと、ペインが通常のフォルダーへ移っても移動先の自動更新が
-    /// 再照合の終わりまで止まる（セルフレビュー medium）。
+    /// The cancel mark handed to the background re-matching (`nf-search-rematch`). Raised on
+    /// `Drop` when this following is detached (re-attached, released, or the pane deleted). The
+    /// re-matching can run long scanning under a folder that was brought in or reading for
+    /// `content:`, and meanwhile it holds the claim ticket (`StatKey::List`) of the diff
+    /// application of the same pane — without canceling, even if the pane moves to an ordinary
+    /// folder, the auto-refresh of the destination stops until the re-matching ends (self-review
+    /// medium).
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -773,33 +891,36 @@ impl Drop for ActiveSearchWatch {
     }
 }
 
-/// [`ActiveSearchWatch`] の起点 1 件ぶんの再帰監視。
+/// The recursive watch for one origin of an [`ActiveSearchWatch`].
 pub struct SearchRootWatch {
     pub root: std::path::PathBuf,
     pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
-    /// 監視スレッドが蓄積する正規化済み [`FsEvent`](crate::domain::watcher::FsEvent) 列 (#2250)。
-    /// `AppMessage::FsChanged` 受信時に受信側がドレインし、
+    /// The normalized [`FsEvent`](crate::domain::watcher::FsEvent) list accumulated by the watch
+    /// thread (#2250). On receiving `AppMessage::FsChanged` the receiving side drains it and turns
+    /// it into changes to the search result list with
     /// [`LiveSearchFileSystem::rematch`](crate::domain::live_search::LiveSearchFileSystem::rematch)
-    /// で検索結果一覧への変更へ変える（`Overflow` ならフル再列挙へフォールバック）。
+    /// (on `Overflow`, it falls back to a full re-listing).
     pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
 }
 
-/// ツリーに張る非再帰監視群 (#537 / #549)。展開中のローカルディレクトリごとに watcher を持ち、
-/// パスをキーに張り替える。各 watcher は自分専用の `events`（正規化済み [`FsEvent`] 列）へ変更を
-/// 蓄積し、受信ハンドラーが親ディレクトリ（= map のキー）ごとにドレインして子ノードへ差分適用する
-/// (#549)。`Drop` で各 watcher が確実に停止する。
+/// The non-recursive watches attached to the tree (#537 / #549). Holds a watcher per expanded
+/// local directory, and re-attaches keyed by path. Each watcher accumulates changes into its own
+/// `events` (a normalized [`FsEvent`] list), and the receiving handler drains per parent
+/// directory (= the map key) and applies them to the child nodes as a diff (#549). On `Drop`
+/// each watcher is reliably stopped.
 #[derive(Default)]
 pub struct TreeWatch {
     pub watchers: std::collections::HashMap<std::path::PathBuf, TreeNodeWatcher>,
 }
 
-/// ツリーの 1 ノード（展開中ローカルディレクトリ）に張る監視と、その変更イベント列。
-/// 監視ルート = 親ディレクトリパスなので、`events` の各 [`FsEvent`] が運ぶ基底名はその直下の
-/// 子の名前に直接対応する。
+/// The watch attached to one node of the tree (an expanded local directory) and its change event
+/// list. The watch root = the parent directory path, so the base name each [`FsEvent`] of
+/// `events` carries corresponds directly to the name of a child right under it.
 pub struct TreeNodeWatcher {
     pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
-    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#549)。`AppMessage::TreeFsChanged`
-    /// 受信時に受信側がドレインし、子ノードへ差分適用する（Overflow ならフル再列挙へフォールバック）。
+    /// The normalized file system event list accumulated by the watch thread (#549). On receiving
+    /// `AppMessage::TreeFsChanged` the receiving side drains it and applies it to the child nodes
+    /// as a diff (on Overflow, it falls back to a full re-listing).
     pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
 }
 
@@ -809,23 +930,27 @@ pub struct WindowState {
 }
 
 impl WindowState {
-    /// ヘッダー帯の Mica を実効的に有効とみなすか（#833）。
+    /// Whether the header band's Mica is regarded as effectively enabled (#833).
     ///
-    /// OS が Mica を受理していても（[`LayoutState::header_mica_active`]）、Omnibar が編集系モード
-    /// （Breadcrumb 以外の全モード＝`uses_edit_control` が真のもの）のときはシステム COMBOBOX が
-    /// 延長フレームのグラス上で退色する。そのため編集中は実効的に無効とみなし、帯を不透明化する（フレーム延長 0・親の帯塗り・子の
-    /// glass 描画切替の判断をこの 1 箇所へ寄せる）。
+    /// Even if the OS accepted Mica ([`LayoutState::header_mica_active`]), while the Omnibar is
+    /// in an edit-type mode (every mode other than Breadcrumb = those where `uses_edit_control` is
+    /// true) the system COMBOBOX fades on the glass of the extended frame. So during editing it is
+    /// regarded as effectively disabled and the band is made opaque (the decisions of frame
+    /// extension 0, the parent's band painting and the switching of the child's glass drawing are
+    /// gathered into this one place).
     pub fn header_mica_effective(&self) -> bool {
         self.ui.layout_state.header_mica_active
             && !self.ui.ui_components.omnibar_mode.uses_edit_control()
     }
 
-    /// ヘッダー帯の総高さ（px）。ツールバーの表示状態（#1505）と現在の DPI から引く。
+    /// The total height of the header band (px). Derived from the toolbar's visibility (#1505) and
+    /// the current DPI.
     ///
-    /// **帯の高さを読む所はここを通す**（レイアウト・親 `WM_PAINT` の帯クリア・Mica の
-    /// フレーム延長・`apply_header_backdrop`）。`layout::header_band_height` を直に呼ぶと
-    /// `show_toolbar` を渡し忘れた側だけが古い高さのままになり、帯の塗りとグラスとコンテンツ
-    /// 上端が食い違う。
+    /// **Everything that reads the band height goes through here** (the layout, the band clearing
+    /// of the parent `WM_PAINT`, the frame extension of Mica, `apply_header_backdrop`). Calling
+    /// `layout::header_band_height` directly would leave only the side that forgot to pass
+    /// `show_toolbar` with the stale height, and the band paint, the glass and the top edge of the
+    /// content would disagree.
     pub fn header_band_height(&self) -> i32 {
         crate::presentation::constants::layout::header_band_height(
             self.ui.theme_state.theme.dpi,
@@ -834,10 +959,10 @@ impl WindowState {
         )
     }
 
-    /// ステータスバー帯が占める高さ（px）。非表示（#1505）なら 0。
+    /// The height occupied by the status bar band (px). 0 if hidden (#1505).
     ///
-    /// [`Self::header_band_height`] と対。レイアウトのコンテンツ下端とトーストの下端余白が
-    /// 同じ値を見る。
+    /// The counterpart of [`Self::header_band_height`]. The content bottom edge of the layout and
+    /// the bottom margin of toasts look at the same value.
     pub fn status_bar_band_height(&self) -> i32 {
         crate::presentation::constants::layout::status_bar_band_height(
             self.ui.theme_state.theme.dpi,
@@ -845,25 +970,28 @@ impl WindowState {
         )
     }
 
-    /// ステータスバー帯が占める高さ（96 DPI 論理px）。トーストの下端余白はこちらを使う
-    /// （`ToastManager` が自前で DPI スケールするため）。
+    /// The height occupied by the status bar band (96 DPI logical px). The bottom margin of toasts
+    /// uses this one (because `ToastManager` applies DPI scaling itself).
     pub fn status_bar_band_height_dip(&self) -> i32 {
         crate::presentation::constants::layout::status_bar_band_height_dip(
             self.ui.layout_state.show_status_bar,
         )
     }
 
-    /// 操作確認ポリシー（#1484）を設定から解く。
+    /// Resolves the operation confirmation policy (#1484) from the settings.
     ///
-    /// **読む場所はここ 1 か所**。操作を起こす直前に解くので（`transfer_policy` と同じ規約）、
-    /// 設定ダイアログで変えた直後の 1 回目から効く。
+    /// **This is the only place that reads it.** It is resolved right before an operation is
+    /// started (the same convention as `transfer_policy`), so it takes effect from the first time
+    /// after a change in the settings dialog.
     ///
-    /// **打鍵のたびに走るホットパスからは呼ばない**——`StatusUiController::command_context` は
-    /// 選択が動くたびに組み直されるので、ここを混ぜると矢印キー 1 打ごとに TOML の解析が
-    /// UI スレッドへ乗る（#1266）。コマンドの淡色表示にこの設定を反映させないのはそのためで、
-    /// 「実行できるのに押せない」より害が小さい側を採る（#1274 のポリシー）。
+    /// **Do not call it from a hot path that runs on every keystroke** —
+    /// `StatusUiController::command_context` is rebuilt every time the selection moves, so mixing
+    /// this in would put TOML parsing on the UI thread on every arrow-key press (#1266). That is
+    /// why this setting is not reflected in the grayed-out display of commands: it takes the side
+    /// that does less harm than "it can run but cannot be pressed" (the policy of #1274).
     ///
-    /// config リポジトリが無い（テスト・初期化前）ときは既定＝現行挙動。
+    /// When there is no config repository (tests, before initialization), it is the default =
+    /// the current behavior.
     pub fn confirmation_policy(&self) -> crate::domain::confirm_policy::ConfirmationPolicy {
         self.services
             .config_repository

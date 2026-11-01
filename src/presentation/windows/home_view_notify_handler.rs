@@ -1,11 +1,12 @@
-//! ホームビュー（#681）からの `WM_NOTIFY` を裁く。
+//! Handles `WM_NOTIFY` from the home view (#681).
 //!
-//! 扱うのは 2 つだけ:
+//! Only two notifications are handled:
 //!
-//! - `HVN_ITEM_ACTIVATED`（カードのクリック / Enter / Space）→ 行き先を開く
-//! - `HVN_GOT_FOCUS`（ビューがフォーカスを得た）→ アクティブペインを切り替える
+//! - `HVN_ITEM_ACTIVATED` (card click / Enter / Space) → open the destination
+//! - `HVN_GOT_FOCUS` (the view gained focus) → switch the active pane
 //!
-//! 一覧ビューの通知（`ILVN_*`）と同じく、通知元のコントロール ID からペイン番号を求める。
+//! As with the file list notifications (`ILVN_*`), the pane number is derived from the control ID
+//! of the notification source.
 
 use crate::presentation::components::home_view::{HVN_GOT_FOCUS, HVN_ITEM_ACTIVATED};
 use crate::presentation::constants::id;
@@ -15,7 +16,8 @@ use crate::presentation::windows::window_state::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
 
-/// 通知元コントロール ID（`idFrom`）からペイン番号を求める。ホームビュー以外は `None`。
+/// Derives the pane number from the notification source control ID (`idFrom`). Returns `None` for
+/// anything other than a home view.
 fn pane_index_from_id(id_from: i32) -> Option<usize> {
     if id_from == id::HOME_VIEW_1 {
         Some(0)
@@ -28,7 +30,7 @@ fn pane_index_from_id(id_from: i32) -> Option<usize> {
 
 /// # Safety
 ///
-/// Win32 の通知（`lparam` は `NMHDR`）を扱う。
+/// Handles a Win32 notification (`lparam` is an `NMHDR`).
 pub unsafe fn handle(
     state: &mut WindowState,
     window: HWND,
@@ -48,18 +50,21 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         HVN_GOT_FOCUS => {
-            // 二段ストロークの 2 打目待ち（#1351）はフォーカスを得たビューへ持ち越さない。
+            // Waiting for the 2nd key of a two-stroke sequence (#1351) is not carried over to the
+            // view that gained focus.
             crate::presentation::windows::window_state::KeyPrefixController::cancel(state);
             state.ui.pane_manager.set_active_pane_index(pane_index);
-            // この経路は `PanelHost::url_changed` を通らないので、検索元ビューから離れたかを
-            // ここでも見る（#2296）。
+            // This route does not pass through `PanelHost::url_changed`, so check here too whether
+            // the user has left the search origin view (#2296).
             SearchController::end_search_if_active_view_changed(state, window);
-            // 一覧と同じフォーカス追跡へ載せる（#681）。載せないと、`last_focused_pane` が
-            // 前のまま／`last_focused_hwnd` が隠れた一覧のままになり、ダイアログを閉じた後の
-            // 復元やアドレスバーからの Tab 復帰が**見えない一覧**へ飛ぶ。
+            // Hook into the same focus tracking as the file list (#681). Without it,
+            // `last_focused_pane` stays at its previous value and `last_focused_hwnd` stays at the
+            // hidden file list, so restoring after a dialog closes and returning with Tab from the
+            // address bar jump to an **invisible file list**.
             //
-            // `FocusedPane` は「ツリーか、ペインのコンテンツか」の 2 択で、ホームは後者。
-            // どちらの窓へ戻すかは `LayoutController::focus_content_view` が現在地で決める。
+            // `FocusedPane` is a two-way choice between "the tree" and "the pane content", and the
+            // home view is the latter. Which window to return to is decided by
+            // `LayoutController::focus_content_view` from the current location.
             state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
             state.ui.last_focused_hwnd = Some(unsafe { (*(lparam.0 as *const NMHDR)).hwndFrom });
             StatusUiController::update_ui_state(state);

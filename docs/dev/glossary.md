@@ -27,6 +27,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | タブ | tab | `dialog-settings-category-tab` | | |
 | ツリー | tree | `cmd-view-tree` | | |
 | ファイル一覧 | file list | `acc-name-file-list` | | The list of items in a pane. |
+| 定番フォルダー | standard folders | `omnibar-go-placeholder` | built-in folders | The well-known folders (Desktop, Documents, Downloads, …) offered by *Go to place*. In code: `BuiltinFolder`. |
 | アドレスバー | address bar | `cmd-omnibar-edit` | omnibar, location bar, path bar | *Omnibar* is the code name only. |
 | フォルダーバー | folder bar | `menu-view-folder-bar` | | Shows the bookmarks. |
 | ドライブ | drive | `acc-name-drive-bar` | | |
@@ -208,3 +209,12 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 任意選択 Undo | selective Undo | `undo_controller::selective` | Undoing an entry picked from the history list instead of the top one; its *blockers* (阻害元, `undo_blockers`) are the later entries whose items overlap with it. |
 | 専用経路 | dedicated route | `CompletionRoute::Dedicated` | A job whose result is carried by a dedicated `AppMessage` variant to the controller that waits for it, so the generic completion handling ignores its completion notification. |
 | 陽性対照 / 対照 | positive control / control | | In a test, the case that must pass (or must be refused) so that the test proves it can tell the difference, next to the case under test. |
+| 越境 | boundary crossing | | Continuing past the end of the current folder into the neighboring folder (preview advance, slideshow). |
+| 送り | advance | | Moving the preview or the slideshow to the next or previous item. |
+| 焼く / 焼き直し | bake / re-bake | | Registering an icon (with its tag colors) in an image list, and registering it again after the colors change. |
+| 落ち着く | settle | | A step of a command sequence reaching the state where the next step can run; for a window, having no job or command sequence in progress. |
+| スプリング遷移 | spring transition | | Entering a folder by holding a drag over it. |
+| 据え直す | relocate | | Moving open tabs to the new path of the same place, such as a UNC path after its drive letter is removed. |
+| 孤児 | orphan | `finish_action::Ledger` | A window destroyed while it was still processing; its remaining jobs can no longer be counted, so the finish action is withdrawn. |
+| 地色ベール | background-color veil | `inactive_dim_alpha` | The translucent layer that dims the inactive pane. |
+| 副キー | secondary key | | A later key of a multi-level sort, used when the earlier keys are equal. |

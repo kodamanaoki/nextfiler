@@ -1,29 +1,33 @@
-//! ジョブ完了時・入力待ち時の注意喚起（#2669）。
+//! Attention when a job completes or waits for input (#2669).
 //!
-//! 設定（`[file_operations]` の `attention_flash_taskbar` / `attention_restore_minimized`）が
-//! オンなら、窓が前面に無いときタスクバーのボタンを点滅させ、最小化されていれば元のサイズへ
-//! 戻す。どちらも既定オフ（現行挙動）。
+//! If the settings (`attention_flash_taskbar` / `attention_restore_minimized` in
+//! `[file_operations]`) are on, the taskbar button is flashed when the window is not in front, and
+//! a minimized window is restored to its original size. Both are off by default (the current
+//! behavior).
 //!
-//! # 契機は 2 つ
+//! # There are two triggers
 //!
-//! - **窓が落ち着いた**（[`AttentionReason::Settled`]）。窓ごとの「処理中→落ち着いた」遷移で、
-//!   判定は完了時アクション（#1460）の台帳 [`finish_action::sync_window`] が持つ。ジョブ 1 本ごと
-//!   （`handle_file_op_complete`）でなく窓の遷移にしてあるのは、内蔵コマンドの列（#1536）の
-//!   ステップの合間や、完了に続けて投入するジョブ（新規フォルダーへの移動など）の前に鳴らさない
-//!   ため。全窓が落ち着いた時点（予約の判定）にしないのは、別の窓が処理中だとこの窓の完了が
-//!   鳴らないため。
-//! - **ジョブが利用者の応答を待つ**（[`AttentionReason::WaitingForInput`]）。上書きの確認・
-//!   書庫のパスワード。ジョブから利用者へ尋ねる経路は `JobUiDelegate` の 2 メソッドだけで、
-//!   製品の実装は `Win32JobUiDelegate` 1 つ（ワーカースレッドで呼ばれる）なので、そこから
-//!   [`request_from_worker`] で投函する。
+//! - **The window settled** ([`AttentionReason::Settled`]). It is the window's "processing →
+//!   settled" transition, and the decision is held by [`finish_action::sync_window`], the ledger of
+//!   the finish action (#1460). It is made the window's transition rather than each single job
+//!   (`handle_file_op_complete`) so as not to fire between the steps of a built-in command sequence
+//!   (#1536) or before a job submitted right after a completion (a move into a new folder, etc.).
+//!   It is not made the moment all windows settle (the reservation's decision) because, while
+//!   another window is processing, this window's completion would not fire.
+//! - **A job waits for the user's response** ([`AttentionReason::WaitingForInput`]). An overwrite
+//!   confirmation or an archive password. The only routes by which a job asks the user are the 2
+//!   methods of `JobUiDelegate`, and the product implementation is the one `Win32JobUiDelegate`
+//!   (called on a worker thread), so it posts from there with [`request_from_worker`].
 //!
-//! どちらも**その場で鳴らさず、窓へ投函して UI スレッドで適用する**。落ち着いた地点は完了処理の
-//! 途中で、その残り（続くジョブの投入）より先に判定を確定させないため——配送先でもう一度
-//! 「まだ落ち着いているか」を確かめる。入力待ちはワーカースレッドからなので、どのみち投函になる。
+//! In both cases it is **not fired on the spot, but posted to the window and applied on the UI
+//! thread**. The settled point is in the middle of completion handling, and the decision must not
+//! be finalized ahead of the rest of it (submitting the following job) — "is it still settled" is
+//! checked again at the delivery target. Waiting for input comes from a worker thread, so it is a
+//! post anyway.
 //!
-//! # 点滅を止めるのは OS
+//! # The OS stops the flashing
 //!
-//! `FLASHW_TIMERNOFG` で、窓が前面へ来るまで点滅を続ける。
+//! With `FLASHW_TIMERNOFG`, it keeps flashing until the window comes to the front.
 //!
 //! [`finish_action::sync_window`]: crate::presentation::windows::finish_action::sync_window
 
@@ -38,43 +42,47 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::domain::config::AppConfig;
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
-/// 注意喚起の契機。
+/// The trigger of an attention request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionReason {
-    /// 窓の処理（ジョブ・内蔵コマンドの列）がすべて終わった。配送先で「まだ落ち着いているか」を
-    /// 確かめ直す。
+    /// All of the window's processing (jobs and the built-in command sequence) has ended. "Is it
+    /// still settled" is checked again at the delivery target.
     Settled,
-    /// ジョブが利用者の応答を待って止まった（上書きの確認・書庫のパスワード）。
+    /// A job stopped to wait for the user's response (an overwrite confirmation or an archive
+    /// password).
     WaitingForInput,
 }
 
-/// 適用する操作。
+/// The operations to apply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AttentionActions {
     pub restore: bool,
     pub flash: bool,
 }
 
-/// 前面の窓がどこにあるか。
+/// Where the foreground window is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Foreground {
-    /// この主窓か、その owned 窓（ダイアログ等）。
+    /// This main window, or its owned window (a dialog, etc.).
     ThisWindow,
-    /// 同じプロセスの別の窓（別の主窓・この窓に owned でないモードレス窓）。
+    /// Another window of the same process (another main window, or a modeless window not owned by
+    /// this window).
     OtherWindowOfThisProcess,
-    /// 別のプロセスの窓、または前面の窓が無い。
+    /// A window of another process, or there is no foreground window.
     Elsewhere,
 }
 
-/// 設定と窓の状態から、何をするかを決める。
+/// Decides what to do from the settings and the window's state.
 ///
-/// - `restore`: 最小化されていて、元に戻す設定がオン。戻し方は**アクティブにしない**
-///   （[`apply`] の `SW_SHOWNOACTIVATE`。それでも前面へ来たら直前の前面窓へ返す）ので、
-///   前面がどこでもキーボードフォーカスは動かない。
-/// - `flash`: 点滅の設定がオンで、前面がこの窓（とその owned 窓）でないか、**この窓が最小化
-///   されている**。最小化中の窓が前面扱いになっていても（スレッドのアクティブ窓のまま最小化
-///   された）、利用者には見えていないので知らせる。戻した窓は前面に来ないので、戻した後も
-///   点滅させる——利用者が気付く手掛かりは点滅のほうになる。
+/// - `restore`: it is minimized and the restore setting is on. The way of restoring **does not
+///   activate** (the `SW_SHOWNOACTIVATE` in [`apply`]; if it still comes to the front, it is
+///   returned to the previous foreground window), so the keyboard focus does not move wherever the
+///   foreground is.
+/// - `flash`: the flash setting is on and the foreground is not this window (and its owned
+///   windows), or **this window is minimized**. Even if a minimized window is treated as the
+///   foreground (it was minimized while still the thread's active window), the user cannot see
+///   it, so it is announced. A restored window does not come to the front, so it flashes after
+///   restoring too — the user's clue to notice becomes the flashing.
 pub fn decide(
     flash_enabled: bool,
     restore_enabled: bool,
@@ -87,9 +95,11 @@ pub fn decide(
     }
 }
 
-/// 配送先で適用するか。落ち着いた遷移からの投函は、配送までの間に次のジョブ（新規フォルダーへの
-/// 移動・列の次のステップ）が投入されて窓が再び処理中なら鳴らさない——そのジョブの完了で
-/// もう一度投函される。入力待ちは確かめずに鳴らす（ジョブは走っている最中なので処理中が正しい）。
+/// Whether to apply at the delivery target. A post from a settled transition does not fire if, by
+/// the time of delivery, the next job (a move into a new folder, the next step of a sequence) has
+/// been submitted and the window is processing again — it is posted once more on that job's
+/// completion. Waiting for input fires without checking (the job is in the middle of running, so
+/// processing is correct).
 pub fn should_apply(reason: AttentionReason, window_busy: bool) -> bool {
     match reason {
         AttentionReason::Settled => !window_busy,
@@ -97,7 +107,8 @@ pub fn should_apply(reason: AttentionReason, window_busy: bool) -> bool {
     }
 }
 
-/// ワーカースレッドから注意喚起を頼む（入力待ち）。投函だけで、設定は配送先で読む。
+/// Requests attention from a worker thread (waiting for input). It only posts; the settings are
+/// read at the delivery target.
 pub fn request_from_worker(window: HWND) {
     let _ = post_app_message(
         window,
@@ -105,17 +116,18 @@ pub fn request_from_worker(window: HWND) {
     );
 }
 
-/// 設定に従って窓へ注意喚起を適用する。UI スレッドから呼ぶ。
+/// Applies attention to the window according to the settings. Call it from the UI thread.
 pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
     let flash_enabled = config.attention_flash_taskbar();
     let restore_enabled = config.attention_restore_minimized();
     if !flash_enabled && !restore_enabled {
         return;
     }
-    // SAFETY: 読むだけの Win32 呼び出し。`window` が壊れていれば `IsWindow` が偽を返す。
+    // SAFETY: read-only Win32 calls. If `window` is destroyed, `IsWindow` returns false.
     let (iconic, fg, foreground) = unsafe {
-        // 常駐でトレイへ隠した窓（`SW_HIDE`）は対象外——戻すとトレイの窓が勝手に画面へ出る。
-        // 最小化した窓は `WS_VISIBLE` を保つので、ここでは落ちない。
+        // A window hidden in the tray by resident operation (`SW_HIDE`) is out of scope — restoring
+        // it would make the tray window appear on screen by itself. A minimized window keeps
+        // `WS_VISIBLE`, so it is not dropped here.
         if !IsWindow(Some(window)).as_bool() || !IsWindowVisible(window).as_bool() {
             return;
         }
@@ -142,23 +154,26 @@ pub fn apply(window: HWND, config: &AppConfig, reason: AttentionReason) {
         actions.restore,
         actions.flash
     );
-    // SAFETY: `window` は直前に `IsWindow` で確かめた、この UI スレッドの主窓。
+    // SAFETY: `window` is this UI thread's main window, confirmed with `IsWindow` just before.
     unsafe {
         if actions.restore {
-            // `SW_RESTORE` は窓をアクティブにする。前面が別プロセスでも前面を取り（#2669 の
-            // 実機検証で実測）、全主窓が同じ UI スレッドに乗る（#798）ので別の主窓からも取る
-            // ——利用者が別の場所へ打っていたキー（Del・Enter）がこの窓の選択に当たる。
-            // `SW_SHOWNOACTIVATE` は前面を動かさず、最小化する前に最大化していた窓は最大化で
-            // 戻る（どちらも実測）。
+            // `SW_RESTORE` activates the window. It takes the foreground even when the foreground
+            // is another process (measured in the real-machine verification of #2669), and since
+            // all main windows ride on the same UI thread (#798) it takes it from another main
+            // window too — keys the user was typing elsewhere (Del, Enter) would hit this window's
+            // selection. `SW_SHOWNOACTIVATE` does not move the foreground, and a window that was
+            // maximized before being minimized comes back maximized (both measured).
             let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-            // それでも**最小化中にこの窓がスレッドのアクティブ窓になっていた**ら、戻したとたんに
-            // 前面へ来る。完了処理で進捗ダイアログを閉じる `restore_parent_and_close` が
-            // owner（最小化中の主窓）をアクティブにするので、ジョブの完了では毎回そうなる
-            // （#2669 で `WM_ACTIVATE` のバックトレースから実測）。前面が移っていたら、
-            // 直前の前面窓へ返す——いまはこのプロセスが前面なので `SetForegroundWindow` が通る。
-            // 入力待ちでは、ワーカーが作った確認ダイアログ（owner はこの窓）がこの間に前面を
-            // 取っていても返す。応答を待つダイアログでも、利用者が打っていた別の場所のキーを
-            // 横取りさせないほうを取る（気付く手掛かりは点滅）。
+            // Even so, if **this window had become the thread's active window while minimized**, it
+            // comes to the front the moment it is restored. `restore_parent_and_close`, which
+            // closes the progress dialog on completion, activates the owner (the minimized main
+            // window), so it happens every time a job completes (measured from the `WM_ACTIVATE`
+            // backtrace in #2669). If the foreground has moved, return it to the previous
+            // foreground window — this process is the foreground now, so `SetForegroundWindow`
+            // goes through. When waiting for input, it is returned even if the confirmation dialog
+            // the worker created (its owner is this window) took the foreground in the meantime.
+            // Even for a dialog that waits for a response, we choose not to let it hijack the keys
+            // the user was typing elsewhere (the clue to notice is the flashing).
             if foreground != Foreground::ThisWindow && !fg.is_invalid() {
                 let now = GetForegroundWindow();
                 if now == window || GetAncestor(now, GA_ROOTOWNER) == window {
@@ -196,7 +211,8 @@ mod tests {
         assert_eq!(decide(false, false, true, Elsewhere), actions(false, false));
     }
 
-    /// スレッドのアクティブ窓のまま最小化された窓は前面扱いになるが、見えていないので点滅させる。
+    /// A window minimized while still the thread's active window is treated as the foreground, but
+    /// it is not visible, so it is made to flash.
     #[test]
     fn a_minimized_window_is_flashed_even_if_it_is_the_foreground() {
         assert_eq!(decide(true, true, true, ThisWindow), actions(true, true));
@@ -207,7 +223,7 @@ mod tests {
         assert!(should_apply(AttentionReason::Settled, false));
         assert!(
             !should_apply(AttentionReason::Settled, true),
-            "続けて投入されたジョブ・列の次のステップの前に鳴らした"
+            "fired before the job submitted next / the next step of a sequence"
         );
     }
 
@@ -239,8 +255,9 @@ mod tests {
         assert_eq!(decide(true, true, true, Elsewhere), actions(true, true));
     }
 
-    /// 戻し方はアクティブにしない（`SW_SHOWNOACTIVATE`）ので、前面が同じプロセスの別の窓でも
-    /// 戻してよい（フォーカスは動かない）。点滅も出す。
+    /// The way of restoring does not activate (`SW_SHOWNOACTIVATE`), so it may restore even when
+    /// the foreground is another window of the same process (the focus does not move). It flashes
+    /// too.
     #[test]
     fn a_window_is_restored_even_behind_another_window_of_this_process() {
         assert_eq!(

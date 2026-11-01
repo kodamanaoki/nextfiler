@@ -1,20 +1,24 @@
-//! 自動更新（ディレクトリ監視）の効き方を決める 1 か所（#1375）。
+//! The one place that decides how auto-update (directory watching) takes effect (#1375).
 //!
-//! 監視を張る側は一覧（[`DirWatcherController::reattach_watcher`]）とツリー
-//! （`TreeController::desired_tree_watch_paths`）の 2 つで、どちらもここの
-//! [`WatchState::allows`] だけを見る。装着の**入口**はナビゲーション・タブ切替・ペイン増減・
-//! 展開/折りたたみと多いが、判定をこの 1 か所に集めておけば入口が増えても取りこぼさない
-//! （入口ごとにガードを書くと入口を足すたびに再発する, #1274）。
+//! The sides that set up watching are two — the file list
+//! ([`DirWatcherController::reattach_watcher`]) and the tree
+//! (`TreeController::desired_tree_watch_paths`) — and both look only at [`WatchState::allows`]
+//! here. The **entry points** of attachment are many — navigation, tab switching, pane additions
+//! and removals, expanding/collapsing — but if the judgment is gathered in this one place, nothing
+//! is missed even as entry points increase (writing a guard per entry point recurs every time an
+//! entry point is added, #1274).
 //!
-//! 取り外し中のドライブ（#1495）配下もここで除く。NextFiler 自身が握る監視ハンドルが
-//! 「使用中」で取り外しを拒否させるため、取り外し要求の前に全窓で監視方針を張り直す。
+//! What is under a drive being ejected (#1495) is also excluded here. The watch handles NextFiler
+//! itself holds would make the eject be refused as "in use", so the watching policy is
+//! re-established in all windows before the eject request.
 //!
-//! # 一時停止は保存しない
+//! # A pause is not saved
 //!
-//! [`paused`](WatchState::is_paused) はセッション限りの状態で、config へ書かない。大量の
-//! バッチ処理の間だけ止める使い方を想定しており、保存すると「止めたまま再起動 → 一覧が黙って
-//! 古いまま」という、外から気付けない壊れ方を作ってしまう。止まっていることはステータスバーの
-//! セグメントと表示メニューのチェックで見えるようにしてある。
+//! [`paused`](WatchState::is_paused) is session-only state and is not written to the config. It is
+//! intended for stopping only during a large batch process, and saving it would create a breakage
+//! that cannot be noticed from outside: "restart while stopped → the file list silently stays
+//! stale". That it is stopped is made visible by the status bar segment and the check in the View
+//! menu.
 //!
 //! [`DirWatcherController::reattach_watcher`]: super::DirWatcherController::reattach_watcher
 
@@ -23,16 +27,18 @@ use crate::domain::config::AppConfig;
 use std::path::Path;
 use std::time::Duration;
 
-/// 自動更新の一時停止状態と、設定から解決したチューニング。
+/// The pause state of auto-update, and the tuning resolved from the settings.
 #[derive(Debug, Default, Clone)]
 pub struct WatchState {
     tuning: WatchTuning,
-    /// 自動更新を一時停止中か。真の間は監視も存在確認タイマーも動かさない。
+    /// Whether auto-update is paused. While true, neither the watching nor the existence-check
+    /// timer is run.
     paused: bool,
 }
 
 impl WatchState {
-    /// 起動時の設定から作る。一時停止は常に解除状態から始まる（保存しないため）。
+    /// Builds from the settings at startup. The pause always starts in the released state (because
+    /// it is not saved).
     pub fn new(config: &AppConfig) -> Self {
         Self {
             tuning: WatchTuning::from_config(config),
@@ -40,39 +46,41 @@ impl WatchState {
         }
     }
 
-    /// 自動更新を一時停止中か。
+    /// Whether auto-update is paused.
     pub fn is_paused(&self) -> bool {
         self.paused
     }
 
-    /// 一時停止を切り替え、切り替え**後**の状態を返す。
+    /// Toggles the pause and returns the state **after** toggling.
     pub fn toggle_paused(&mut self) -> bool {
         self.paused = !self.paused;
         self.paused
     }
 
-    /// 監視スレッドへ渡すデバウンス窓。
+    /// The debounce window handed to the watcher thread.
     pub fn debounce(&self) -> Duration {
         self.tuning.debounce()
     }
 
-    /// `path` に監視を張ってよいか。
+    /// Whether watching may be set up on `path`.
     ///
-    /// 一時停止が最優先で、次に取り外し中のドライブ配下を除き（#1495。NextFiler 自身の監視ハンドルが
-    /// 取り外しを拒否させないため）、以下は設定（除外パターン → 項目数閾値）に委ねる。`item_count` は
-    /// **分かっている場合だけ** `Some` を渡す（一覧は表示中モデルの件数を知っているが、
-    /// ツリーのノードは知らない）。
+    /// The pause has top priority, next what is under a drive being ejected is excluded (#1495; so
+    /// that NextFiler's own watch handles do not make the eject be refused), and the rest is left
+    /// to the settings (exclusion patterns → item-count threshold). `item_count` is passed as
+    /// `Some` **only when it is known** (the file list knows the displayed model's count, but a
+    /// tree node does not).
     pub fn allows(&self, path: &Path, item_count: Option<usize>) -> bool {
         !self.paused
             && !crate::application::removable_drives::is_ejecting_path(path)
             && self.tuning.allows(path, item_count)
     }
 
-    /// 設定を取り込む。**監視を張り直す必要があるなら `true`**。
+    /// Takes in the settings. **Returns `true` if the watching needs to be re-established.**
     ///
-    /// デバウンス窓は監視スレッド生成時に渡し切りなので、変わったのに張り直さないと次の
-    /// ナビゲーションまで古い窓のままになる。除外・閾値も同じで、既に張ってある監視は
-    /// 張り直さない限り新しい方針に従わない。
+    /// The debounce window is handed over completely when the watcher thread is created, so if it
+    /// changed and is not re-established, it stays the old window until the next navigation. The
+    /// same goes for the exclusions and the threshold — watching that is already set up does not
+    /// follow the new policy unless re-established.
     pub fn apply_config(&mut self, config: &AppConfig) -> bool {
         let next = WatchTuning::from_config(config);
         if next == self.tuning {
@@ -95,7 +103,8 @@ mod tests {
         }
     }
 
-    /// 一時停止中はどのパスにも監視を張らない——除外にも閾値にも掛からないパスでも。
+    /// While paused, no watching is set up on any path — even a path that hits neither an exclusion
+    /// nor the threshold.
     #[test]
     fn pausing_blocks_every_path() {
         let mut state = WatchState::new(&AppConfig::default());
@@ -106,8 +115,8 @@ mod tests {
         assert!(state.allows(Path::new(r"C:\work"), Some(0)));
     }
 
-    /// 取り外し中のドライブ配下には監視を張らず、解放すれば張れる。グローバル状態を使うので
-    /// 他テストと衝突しないドライブ文字（Q）を使う。
+    /// No watching is set up under a drive being ejected, and once released it can be. It uses
+    /// global state, so it uses a drive letter (Q) that does not collide with other tests.
     #[test]
     fn ejecting_drive_blocks_watch_until_released() {
         use crate::application::removable_drives::{begin_ejecting, end_ejecting};
@@ -116,12 +125,15 @@ mod tests {
         let blocked = !state.allows(Path::new(r"Q:\a"), Some(0));
         let others_ok = state.allows(Path::new(r"C:\a"), Some(0));
         end_ejecting(&['Q']);
-        assert!(blocked, "取り外し中のドライブ配下は監視しない");
-        assert!(others_ok, "他のドライブは巻き込まない");
+        assert!(
+            blocked,
+            "what is under a drive being ejected is not watched"
+        );
+        assert!(others_ok, "other drives are not dragged in");
         assert!(state.allows(Path::new(r"Q:\a"), Some(0)));
     }
 
-    /// 設定は起動時から効く（`new` が解決済みのチューニングを持つ）。
+    /// The settings take effect from startup (`new` holds the resolved tuning).
     #[test]
     fn config_applies_from_startup() {
         let state = WatchState::new(&config_with(WatchConfig {
@@ -132,8 +144,9 @@ mod tests {
         assert!(state.allows(Path::new(r"C:\work"), None));
     }
 
-    /// 設定変更は「変わったときだけ」張り直しを要求する。毎回真を返すと、テーマ変更のような
-    /// 無関係な OK でも全ペインの監視が落ちて張り直る。
+    /// A settings change requests re-establishing "only when it changed". If it returned true every
+    /// time, even an unrelated OK such as a theme change would drop and re-establish the watching
+    /// of all panes.
     #[test]
     fn reattach_is_requested_only_when_the_tuning_changed() {
         let mut state = WatchState::new(&AppConfig::default());
@@ -149,8 +162,9 @@ mod tests {
         })));
     }
 
-    /// 設定変更は一時停止を巻き込まない。設定ダイアログの OK で自動更新が黙って再開すると、
-    /// 止めた理由（大量バッチ処理中）がまだ続いている最中にイベント嵐が戻る。
+    /// A settings change does not drag in the pause. If auto-update silently resumed on the
+    /// settings dialog's OK, the event storm would return while the reason for stopping (a large
+    /// batch process) is still going on.
     #[test]
     fn applying_config_keeps_the_pause() {
         let mut state = WatchState::new(&AppConfig::default());

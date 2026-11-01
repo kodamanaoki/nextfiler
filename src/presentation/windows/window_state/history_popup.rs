@@ -1,27 +1,30 @@
-//! ナビゲーション履歴の一覧ポップアップ（#1389）。
+//! The navigation history list popup (#1389).
 //!
-//! `Alt+↓`（[`binding`](crate::presentation::keyboard::binding)）とコマンドパレットから開き、
-//! アクティブペインのアクティブタブが持つ履歴スタック（`Navigator::get_history`）を新しい順
-//! （stack index の降順）で並べる。選ぶと `NavKind::Jump` でその地点へ移動する
-//! （[`NavigationController::navigate_go_history`]）。
+//! Opened from `Alt+↓` ([`binding`](crate::presentation::keyboard::binding)) and the command
+//! palette, it lines up the history stack (`Navigator::get_history`) held by the active tab of the
+//! active pane, newest first (descending stack index). Choosing one moves to that point with
+//! `NavKind::Jump` ([`NavigationController::navigate_go_history`]).
 //!
-//! # 並びの規則
+//! # Ordering rules
 //!
-//! - 現在位置（`Navigator::get_history` の 2 つめの値）はチェック付きの無効項目として出す
-//!   （選んでも何も起きないので押せなくする）。番号は付けない。
-//! - それ以外の行は上から 0 始まりで番号を振る（[`numbered_label`] が先頭 9 件にだけ数字キーの
-//!   アクセラレータを付ける。9 件目以降も番号は数え続けるが、キーは効かない——`numbered_label`
-//!   の仕様どおり）。
-//! - 現在位置の前後それぞれ [`LIMIT`] 件で打ち切る。大きな履歴を全部並べると開くたびに一覧が
-//!   長大になり、目的の行を探しにくくなるため。打ち切った件数は無効項目として明示する
-//!   （黙って削ると「これで全部」と誤読させる）。
+//! - The current position (the second value of `Navigator::get_history`) is shown as a disabled
+//!   item with a check (choosing it would do nothing, so it is made unpressable). No number is
+//!   attached.
+//! - The other rows are numbered from the top, starting at 0 ([`numbered_label`] attaches a digit
+//!   key accelerator only to the first 9. The numbers keep counting from the 9th on, but the keys
+//!   do not work — as per `numbered_label`'s specification).
+//! - It is cut off at [`LIMIT`] items on each side of the current position. Lining up a large
+//!   history in full would make the list very long at every opening and hard to find the wanted
+//!   row in. The number cut off is stated explicitly as a disabled item (cutting silently would
+//!   be misread as "this is all").
 //!
-//! # 借用の区間割り（#1725）
+//! # Division of the borrow into sections (#1725)
 //!
-//! [`open`] を呼ぶコマンドハンドラーは `&mut WindowState` を握っている最中なので、ここでは
-//! 開かない——[`AppMessage::ShowPopupMenu`](crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu)
-//! を投函し、[`popup_host::with_state`] がメニューのモーダルループを跨いで借用を「開く前 /
-//! メニュー中 / 閉じた後」の 3 区間へ割る。
+//! The command handler that calls [`open`] is in the middle of holding `&mut WindowState`, so it is
+//! not opened here — it posts
+//! [`AppMessage::ShowPopupMenu`](crate::presentation::windows::main_window::app_message::AppMessage::ShowPopupMenu),
+//! and [`popup_host::with_state`] divides the borrow across the menu's modal loop into the 3
+//! sections "before opening / during the menu / after closing".
 
 use super::WindowState;
 use super::popup_host::{self, PopupRequest};
@@ -30,33 +33,35 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::windows::window_state::NavigationController;
 use windows::Win32::Foundation::HWND;
 
-/// 現在位置の前後それぞれに許す最大件数。
+/// The maximum number allowed on each side of the current position.
 pub const LIMIT: usize = 30;
 
-/// ポップアップに出す行 1 件。
+/// One row shown in the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRow {
-    /// `Navigator::get_history` の stack におけるインデックス。
+    /// The index in the stack of `Navigator::get_history`.
     pub stack_index: usize,
-    /// 現在位置か。
+    /// Whether it is the current position.
     pub is_current: bool,
-    /// 現在行以外に上から振る番号（`numbered_label` の index）。現在行は `None`。
+    /// The number assigned from the top to rows other than the current one (the index of
+    /// `numbered_label`). `None` for the current row.
     pub number: Option<usize>,
 }
 
-/// [`HistoryRow`] の並びと、打ち切った件数。
+/// The sequence of [`HistoryRow`] and the number cut off.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HistoryRows {
-    /// 新しい順（stack index の降順）。
+    /// Newest first (descending stack index).
     pub rows: Vec<HistoryRow>,
-    /// 現在位置より先（進む方向）で打ち切った件数。
+    /// The number cut off beyond the current position (the forward direction).
     pub dropped_forward: usize,
-    /// 現在位置より前（戻る方向）で打ち切った件数。
+    /// The number cut off before the current position (the back direction).
     pub dropped_back: usize,
 }
 
 impl HistoryRows {
-    /// stack の長さと現在位置だけから並びを組む（パスの中身は並びに関係ないので渡さない）。
+    /// Builds the sequence from only the stack's length and the current position (the contents of
+    /// the paths have nothing to do with the sequence, so they are not passed).
     pub fn build(len: usize, current: usize, limit: usize) -> Self {
         if len == 0 {
             return Self::default();
@@ -92,39 +97,45 @@ impl HistoryRows {
     }
 }
 
-/// 開いた時点の「どのタブの、どの履歴項目か」。閉じた後の照合に使う（PR#2083 レビュー P2）。
+/// "Which history item of which tab" at the time of opening. Used for the check after closing
+/// (PR#2083 review P2).
 ///
-/// メニューを開いている間（[`popup_host::with_state`] の区間 2）は `AppMessage` が再入し、
-/// **進行中の列挙が初回バッチで `begin_navigation` を呼んで履歴を確定する**。別フォルダーへの
-/// Push が in-flight のままポップアップを開くと、表示後にその Push が forward 側を切り捨てて
-/// 新しい項目を積むので、行に埋め込んだ `stack_index` は更新後のスタックでは別のパス（または
-/// 範囲外）を指す。タブが閉じられて（#1991）アクティブタブが入れ替わることもある。
+/// While the menu is open (stage 2 of [`popup_host::with_state`]) `AppMessage`s re-enter, and
+/// **an in-progress listing calls `begin_navigation` in its first batch and settles the history**.
+/// If the popup is opened with a Push to another folder still in flight, after it is shown that
+/// Push cuts off the forward side and adds a new item, so the `stack_index` embedded in a row
+/// points at a different path (or out of range) in the updated stack. The active tab may also be
+/// replaced because a tab was closed (#1991).
 ///
-/// だから **index だけを持ち越さず、パスとタブの同一性も一緒に運び、選択後に引き直した履歴と
-/// 突き合わせる**（[`entry_still_matches`]）。合わなければ何もしない——表示した行と違う場所へ
-/// 移るより、取りやめるほうが正しい。
+/// So **do not carry over the index alone; carry the path and the tab's identity along, and check
+/// them against the history looked up again after the selection** ([`entry_still_matches`]). If
+/// they do not match, do nothing — giving up is more correct than moving to a place different from
+/// the row that was shown.
 struct Shown {
-    /// 開いたときのアクティブペイン。
+    /// The active pane at the time of opening.
     pane_index: usize,
-    /// 開いたときのアクティブタブの同一性（表示 index は並び替えで動く）。
+    /// The identity of the active tab at the time of opening (the display index moves with
+    /// reordering).
     view_id: ViewId,
-    /// 並べた行の `(stack_index, そのときのパス)`。現在行は選べないので含めない。
+    /// `(stack_index, the path at that time)` of the rows lined up. The current row cannot be
+    /// chosen, so it is not included.
     entries: Vec<(usize, VirtualPath)>,
 }
 
-/// 開いたときに `stack_index` に居たパスが、今も同じ位置に居るか。
+/// Whether the path that was at `stack_index` when opened is still at the same position.
 ///
-/// パスの一致だけでなく位置も見るのは、ジャンプの意味論が「その index へ index を動かす」
-/// ことだから——同じパスが別の位置に移っていたら、それは表示した行とは別の履歴項目である。
+/// The position is looked at, not just the path match, because the semantics of a jump is "move
+/// the index to that index" — if the same path has moved to another position, it is a history item
+/// different from the row that was shown.
 fn entry_still_matches(stack: &[VirtualPath], stack_index: usize, shown: &VirtualPath) -> bool {
     stack.get(stack_index) == Some(shown)
 }
 
-/// ナビゲーション履歴の一覧ポップアップを開く（#1389）。
+/// Opens the navigation history list popup (#1389).
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+/// Call it from the UI thread. `window` must be the main window.
 pub unsafe fn open(window: HWND) {
     unsafe {
         popup_host::with_state(
@@ -140,8 +151,9 @@ pub unsafe fn open(window: HWND) {
     }
 }
 
-/// 選ばれた行へ移動する（区間 3。#1725）。開いたときの [`Shown`] と、今の履歴を突き合わせて
-/// 一致したときだけジャンプする（理由は [`Shown`] の doc）。
+/// Moves to the chosen row (stage 3; #1725). Checks the [`Shown`] from the time of opening
+/// against the current history and jumps only when they match (the reason is in the doc of
+/// [`Shown`]).
 fn jump_if_unchanged(state: &mut WindowState, window: HWND, stack_index: usize, shown: &Shown) {
     let Some((_, path)) = shown.entries.iter().find(|(i, _)| *i == stack_index) else {
         return;
@@ -158,14 +170,14 @@ fn jump_if_unchanged(state: &mut WindowState, window: HWND, stack_index: usize, 
         });
     if !matches {
         log::info!(
-            "履歴の一覧: 選んだ項目（index {stack_index}, {path:?}）がポップアップを開いた後に動いたので移動を取りやめた"
+            "history list: the chosen item (index {stack_index}, {path:?}) moved after the popup was opened, so the move was abandoned"
         );
         return;
     }
     NavigationController::navigate_go_history(state, window, shown.pane_index, stack_index);
 }
 
-/// メニューを組む（区間 1。#1725）。
+/// Builds the menu (stage 1; #1725).
 fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
     use crate::presentation::components::menu_builder::{
         MenuBuilder, MenuIconStyle, numbered_label,
@@ -233,7 +245,8 @@ fn build(state: &mut WindowState, window: HWND) -> Option<PopupRequest<Shown>> {
 mod tests {
     use super::*;
 
-    /// 新しい順に並び、現在行だけ番号を持たない（現在行の前後は前が進む方向・後が戻る方向）。
+    /// Lined up newest first, and only the current row has no number (of the sides of the current
+    /// row, the one before it is the forward direction and the one after it is the back direction).
     #[test]
     fn rows_are_newest_first_with_current_marked_and_unnumbered() {
         let rows = HistoryRows::build(5, 2, 30);
@@ -252,7 +265,8 @@ mod tests {
         assert_eq!(rows.dropped_back, 0);
     }
 
-    /// 現在位置の前後をそれぞれ `limit` 件で打ち切り、打ち切った件数を報告する。
+    /// Cuts off at `limit` items on each side of the current position and reports the number cut
+    /// off.
     #[test]
     fn rows_are_truncated_per_side_and_dropped_counts_are_reported() {
         let rows = HistoryRows::build(100, 50, 3);
@@ -263,14 +277,14 @@ mod tests {
         assert_eq!(rows.dropped_forward, 46);
         assert_eq!(rows.dropped_back, 47);
 
-        // 現在位置が端に寄っているときは、寄っている側だけ 0 になる。
+        // When the current position is near an end, only the side it is near becomes 0.
         let rows = HistoryRows::build(10, 9, 3);
         assert_eq!(rows.rows.first().unwrap().stack_index, 9);
         assert_eq!(rows.rows.last().unwrap().stack_index, 6);
         assert_eq!(rows.dropped_forward, 0);
         assert_eq!(rows.dropped_back, 6);
 
-        // 履歴が 1 件だけなら、その 1 行だけで打ち切りは無い。
+        // If the history has only one item, there is just that one row and no cutting off.
         let rows = HistoryRows::build(1, 0, 30);
         assert_eq!(rows.rows.len(), 1);
         assert!(rows.rows[0].is_current);
@@ -278,13 +292,14 @@ mod tests {
         assert_eq!(rows.dropped_back, 0);
     }
 
-    /// 開いている間に in-flight の Push が確定してスタックが差し替わったら、表示した行の
-    /// `stack_index` は別のパス（または範囲外）を指す。突き合わせはパスと位置の両方で行う
-    /// （PR#2083 レビュー P2）。
+    /// If an in-flight Push settles while it is open and the stack is replaced, the shown row's
+    /// `stack_index` points at a different path (or out of range). The matching is done on both
+    /// the path and the position (PR#2083 review P2).
     #[test]
     fn entry_matches_only_when_the_same_path_is_still_at_the_same_index() {
         let vp = |s: &str| VirtualPath::from_string(s);
-        // 開いたときの [a, b, c]（index 2 が現在地）で、`&1 b`（index 1）を表示した。
+        // At the time of opening it was [a, b, c] (index 2 is the current location), and `&1 b`
+        // (index 1) was shown.
         let shown = vp(r"C:\b");
         assert!(entry_still_matches(
             &[vp(r"C:\a"), vp(r"C:\b"), vp(r"C:\c")],
@@ -292,11 +307,11 @@ mod tests {
             &shown
         ));
 
-        // in-flight だった `C:\d` への Push が index 0 で確定し、[a, d] になった。
+        // The Push to `C:\d` that was in flight settled at index 0, and it became [a, d].
         assert!(!entry_still_matches(&[vp(r"C:\a"), vp(r"C:\d")], 1, &shown));
-        // 切り詰められて範囲外。
+        // Truncated and out of range.
         assert!(!entry_still_matches(&[vp(r"C:\a")], 1, &shown));
-        // 同じパスでも位置が違えば別の履歴項目。
+        // Even the same path is a different history item if the position differs.
         assert!(!entry_still_matches(&[vp(r"C:\b"), vp(r"C:\a")], 1, &shown));
     }
 }

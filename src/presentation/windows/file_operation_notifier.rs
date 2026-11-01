@@ -14,39 +14,44 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::HWND;
 
-/// `AppMessage::FileOpProgress` で転送される進捗ペイロード。
+/// The progress payload forwarded by `AppMessage::FileOpProgress`.
 ///
-/// どのジョブの進捗かを区別できるよう `JobId` を同梱する。
+/// A `JobId` is bundled so that it can be told which job's progress it is.
 pub struct ProgressPayload {
     pub job_id: JobId,
     pub info: ProgressInfo,
 }
 
-/// `AppMessage::FileOpComplete` で転送される完了ペイロード。
+/// The completion payload forwarded by `AppMessage::FileOpComplete`.
 ///
-/// 成功・キャンセル時も含め常にこのペイロードを転送し、`JobId` で完了したジョブを特定する。
+/// This payload is always forwarded, including on success and cancellation, and the completed job
+/// is identified by its `JobId`.
 pub struct CompletePayload {
     pub job_id: JobId,
     pub op_type: usize,
     pub result: Result<(), AppError>,
-    /// copy/move ジョブが捕捉した「実際に作られた宛先」（Undo 基盤 #560）。他操作は `None`。
+    /// The "actually created destination" captured by a copy/move job (the Undo foundation, #560).
+    /// `None` for other operations.
     pub transfer_undo: Option<TransferUndoInfo>,
-    /// copy/move ジョブで**運ばれなかった項目**の一覧（#1904）。報せることが無ければ `None`
-    /// ——受け取り側はこれを「完了時に一覧を出すか」の合図に使う。他操作は常に `None`。
+    /// The list of **items that were not carried** by a copy/move job (#1904). `None` when there
+    /// is nothing to report — the receiving side uses this as the signal for "whether to show the
+    /// list on completion". Always `None` for other operations.
     pub transfer_report: Option<TransferReport>,
-    /// ジョブが宣言した操作の対象（`FileJob::log_subjects`。永続操作ログ #1449 の材料）。
-    /// 記録しないジョブ（読むだけ・内部用）は `None`。
+    /// The targets of the operation a job declared (`FileJob::log_subjects`; the material for the
+    /// persistent operation log, #1449). `None` for jobs that do not record (read-only or internal
+    /// ones).
     pub subjects: Option<crate::application::operation_log::OperationSubjects>,
 }
 
-/// ジョブスレッドからの通知を `post_app_message` で UI スレッドへ転送する通知先。
+/// The notification target that forwards notifications from job threads to the UI thread with
+/// `post_app_message`.
 ///
-/// `Send` / `Sync` は**自動導出**に任せる（#2044）。`HWND` を `AtomicIsize` で持つのはそのため。
-/// `FileOperationNotifier: Send + Sync` の impl 地点が検査するので、`Send` でないフィールドを
-/// 足せばそこで診断が出る。
+/// `Send` / `Sync` are left to **automatic derivation** (#2044). That is why the `HWND` is held in
+/// an `AtomicIsize`. The impl site of `FileOperationNotifier: Send + Sync` checks it, so adding a
+/// non-`Send` field produces a diagnostic there.
 pub struct FileOperationWindowsNotifier {
     hwnd: AtomicIsize,
-    /// 進捗通知のスロットリング用に、ジョブごとの最終送信時刻を保持する。
+    /// Holds each job's last send time, for throttling progress notifications.
     last_update_time: std::sync::Mutex<HashMap<JobId, std::time::Instant>>,
 }
 
@@ -67,8 +72,8 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
     fn notify_progress(&self, job_id: JobId, info: ProgressInfo) {
         let is_complete = info.total_items > 0 && info.processed_items >= info.total_items;
 
-        // ジョブ単位でスロットリングする。完了通知（is_complete）はスロットルをバイパスし、
-        // 同時に当該ジョブのエントリを除去してマップの肥大化を防ぐ。
+        // Throttle per job. The completion notification (is_complete) bypasses the throttle, and at
+        // the same time removes that job's entry to keep the map from growing.
         if let Ok(mut last_map) = self.last_update_time.lock() {
             if is_complete {
                 last_map.remove(&job_id);
@@ -88,8 +93,9 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
             return;
         }
 
-        // 型付き enum へ内包して単一 WM_APP_DISPATCH で搬送する。所有権移転・投函失敗時の
-        // 自己回収は post_app_message が一元的に担う（受信側 app_messages::handle が回収）。
+        // Wrap it in the typed enum and carry it with the single WM_APP_DISPATCH. The ownership
+        // transfer and the self-reclaim on a post failure are handled centrally by post_app_message
+        // (the receiving side, app_messages::handle, reclaims it).
         post_app_message(
             HWND(hwnd_val as *mut _),
             AppMessage::FileOpProgress(ProgressPayload { job_id, info }),
@@ -105,8 +111,8 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         transfer_report: Option<TransferReport>,
         subjects: Option<crate::application::operation_log::OperationSubjects>,
     ) {
-        // エラー・キャンセルで最終進捗（is_complete）が届かないままここへ来ても
-        // スロットリング状態が残らないよう、当該ジョブのエントリを必ず解放する。
+        // Always release that job's entry, so that no throttling state remains even if we get here
+        // on an error or cancellation without the final progress (is_complete) having arrived.
         if let Ok(mut last_map) = self.last_update_time.lock() {
             last_map.remove(&job_id);
         }
@@ -116,7 +122,8 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
             return;
         }
 
-        // 成功・キャンセル・失敗いずれの場合も JobId を載せるため、常にペイロードを転送する。
+        // The payload is always forwarded, to carry the JobId in all of success, cancellation and
+        // failure.
         post_app_message(
             HWND(hwnd_val as *mut _),
             AppMessage::FileOpComplete(Box::new(CompletePayload {

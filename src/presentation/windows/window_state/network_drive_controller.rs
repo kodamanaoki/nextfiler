@@ -1,28 +1,36 @@
-//! ネットワークドライブ（OS のネットワーク接続）の割り当てと切断（#1378）。
+//! Assigning and disconnecting network drives (OS network connections) (#1378).
 //!
-//! `subst` のマウント（[`DriveMountController`]）と並ぶ「ドライブ文字の操作」だが、対象は
-//! OS のネットワーク接続（`net use`）。アプリ内の保存接続（`smb.json`、#1329 の接続管理）とは
-//! 別物で、こちらは保存接続に触れない。
+//! Like the `subst` mount ([`DriveMountController`]) it is a "drive letter operation", but its
+//! target is the OS's network connection (`net use`). It is a different thing from the app's
+//! saved connections (`smb.json`, the connection management of #1329), and this does not touch the
+//! saved connections.
 //!
-//! 入口は 1 点ずつに合流する。
+//! The entry points converge on one each.
 //!
-//! - 割り当て: コマンド → [`NetworkDriveController::map_from_current`] →
+//! - Assigning: command → [`NetworkDriveController::map_from_current`] →
 //!   `ModalDialogKind::MapNetworkDrive` → [`NetworkDriveController::open_map_dialog`]
-//!   （OS 標準のダイアログ。文字の選択・再接続・別の資格情報は OS が受け持つ）。
-//! - 切断: コマンド → [`NetworkDriveController::disconnect_current_drive`] →
-//!   `AppMessage::DisconnectNetworkDriveRequested` → [`NetworkDriveController::disconnect`]。
+//!   (the OS standard dialog; choosing the letter, reconnecting and alternate credentials are
+//!   handled by the OS).
+//! - Disconnecting: command → [`NetworkDriveController::disconnect_current_drive`] →
+//!   `AppMessage::DisconnectNetworkDriveRequested` → [`NetworkDriveController::disconnect`].
 //!
-//! # 切断の流れ
+//! # The flow of disconnecting
 //!
-//! 1. 接続を控える（`drive_connection`）。ネットワークドライブでなければ警告で終わる。
-//! 2. 取り外し（#1495）と同じ「取り外し中」の印をその文字に立て、全窓の監視を張り直す。
-//!    `WatchState::allows` がその文字の配下を除くので、ツリー・一覧・他窓の監視がすべて放される
-//!    （放さないと NextFiler 自身のハンドルで `ERROR_OPEN_FILES` になり、強制切断の確認へ誘導する）。
-//! 3. 背景スレッドで少し待ってから切断する（監視スレッドの `Drop` は終了を待たない。
-//!    `EjectController` と同じ理由）。切断は使用中のファイルで待たされうるので UI スレッドで呼ばない。
-//! 4. 結果を `NetworkDriveDisconnectFinished` で戻す。成功なら、その文字を開いていたタブを全窓で
-//!    UNC 側の同じ場所へ据え直す（印は文字が消えた再同期で外れる）。失敗なら印を外して監視を戻す。
-//!    開いているファイルによる拒否は強制切断の確認へ進み、承諾されれば `force = true` で要求し直す。
+//! 1. Note the connection (`drive_connection`). If it is not a network drive, it ends with a
+//!    warning.
+//! 2. Raise the same "ejecting" mark as ejecting (#1495) on that letter, and re-establish the
+//!    watching of all windows. `WatchState::allows` excludes what is under that letter, so the
+//!    watching of the tree, the file list and other windows is all released (if not released, it
+//!    would be `ERROR_OPEN_FILES` through NextFiler's own handles and lead to the force-disconnect
+//!    confirmation).
+//! 3. Wait a little on a background thread and then disconnect (the `Drop` of a watcher thread does
+//!    not wait for it to end; the same reason as `EjectController`). Disconnecting can be made to
+//!    wait by files in use, so it is not called on the UI thread.
+//! 4. Return the result with `NetworkDriveDisconnectFinished`. On success, the tabs that had that
+//!    letter open are relocated to the same place on the UNC side in all windows (the mark comes
+//!    off in the resync after the letter disappears). On failure, remove the mark and restore the
+//!    watching. A refusal due to open files proceeds to the force-disconnect confirmation, and if
+//!    accepted, the request is made again with `force = true`.
 
 use super::drive_mount_controller::{Level, Outcome};
 use super::{DriveMountController, EjectController, LayoutController, WindowState};
@@ -39,16 +47,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 
-/// 監視ハンドルが閉じるのを待つ間隔（`EjectController` の `SETTLE` と同じ理由）。
+/// The interval to wait for the watch handles to close (the same reason as `SETTLE` in
+/// `EjectController`).
 const SETTLE: Duration = Duration::from_millis(300);
 
 pub struct NetworkDriveController;
 
 impl NetworkDriveController {
-    /// 割り当てダイアログを開く要求を投函する（コマンドの入口）。
+    /// Posts a request to open the assign dialog (the command's entry point).
     ///
-    /// アクティブペインのカレントが UNC なら、その共有を入力欄の初期値にする。ダイアログは
-    /// モーダルループなので、ここ（`&mut WindowState` を握っている）では開かず投函する。
+    /// If the active pane's current path is a UNC path, that share becomes the initial value of the
+    /// input field. The dialog is a modal loop, so it is posted rather than opened here (where
+    /// `&mut WindowState` is held).
     pub fn map_from_current(state: &mut WindowState, window: HWND) {
         let prefill = state
             .ui
@@ -65,38 +75,41 @@ impl NetworkDriveController {
         );
     }
 
-    /// OS 標準の割り当てダイアログを開き、結果を知らせる（`ModalDialogKind::MapNetworkDrive`
-    /// の配送先）。
+    /// Opens the OS standard assign dialog and reports the result (the delivery target of
+    /// `ModalDialogKind::MapNetworkDrive`).
     ///
-    /// 借用は 3 区間（`open_smb_connect` と同じ形）: 開く前（窓が生きているかの確認だけ）→
-    /// モーダル中（借用ゼロ）→ 閉じた後（取り直してトーストと再同期）。
+    /// The borrow has 3 stages (the same form as `open_smb_connect`): before opening (only
+    /// checking that the window is alive) → during the modal (zero borrow) → after closing
+    /// (re-take it for the toast and the resync).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     pub unsafe fn open_map_dialog(window: HWND, prefill: Option<&str>) {
         use super::popup_host;
 
-        // 区間 1。
+        // Stage 1.
         if unsafe { popup_host::state_of(window) }.is_none() {
             return;
         }
-        // 区間 2。
+        // Stage 2.
         let result = network_drive::map_with_dialog(window, prefill);
-        // 区間 3。
+        // Stage 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         match result {
             Ok(Some(letter)) => {
                 let label = format!("{}:", letter.to_ascii_uppercase());
-                // 割り当て先は OS から引き直す。引けなければ（ダイアログに入れた初期値か）空。
+                // Look up the assigned target again from the OS. If it cannot be obtained, it is
+                // (the initial value put in the dialog, or) empty.
                 let remote = match network_drive::drive_connection(letter) {
                     DriveConnection::Connected(name) | DriveConnection::Unavailable(name) => name,
                     DriveConnection::NotNetwork => prefill.unwrap_or_default().to_string(),
                 };
                 log::info!("network drive mapped: {label} -> {remote}");
-                // 共有名が引けなければ、空の共有名を差し込まずに文字だけの文面にする。
+                // If the share name cannot be obtained, use the letter-only wording instead of
+                // inserting an empty share name.
                 let message = if remote.is_empty() {
                     crate::fl!(
                         "toast-map-network-drive-done-letter",
@@ -112,7 +125,7 @@ impl NetworkDriveController {
                 Self::toast(state, ToastOptions::success(message));
                 DriveMountController::drives_changed_everywhere(state, window);
             }
-            // キャンセル。フォーカスをダイアログを開く前の場所へ戻す。
+            // Canceled. Return the focus to where it was before opening the dialog.
             Ok(None) => LayoutController::restore_active_pane_focus(state),
             Err(error) => {
                 log::warn!("network drive mapping failed: {error}");
@@ -123,16 +136,18 @@ impl NetworkDriveController {
                         reason = ErrorPresenter::localize(&error)
                     )),
                 );
-                // 失敗でも見え方が変わっていることがある（部分的に張れた等）。
+                // Even on failure, how things look may have changed (partially connected, etc.).
                 DriveMountController::drives_changed_everywhere(state, window);
             }
         }
     }
 
-    /// アクティブペインのカレントがあるドライブの切断を要求する（コマンドの入口）。
+    /// Requests disconnecting the drive that holds the active pane's current path (the command's
+    /// entry point).
     ///
-    /// ドライブ文字が取れなければ警告トースト。取れれば `DisconnectNetworkDriveRequested` を
-    /// **投函する**——ドライブバー・ツリーの右クリックも同じメッセージで合流する。
+    /// If the drive letter cannot be obtained, a warning toast. If it can, **posts**
+    /// `DisconnectNetworkDriveRequested` — the right-clicks of the drive bar and the tree converge
+    /// on the same message.
     pub fn disconnect_current_drive(state: &mut WindowState, hwnd: HWND) {
         let letter = state
             .ui
@@ -161,15 +176,18 @@ impl NetworkDriveController {
         }
     }
 
-    /// `letter:` のネットワーク接続を切る。**切断の唯一の合流点**。
+    /// Cuts the network connection of `letter:`. **The only junction of disconnecting.**
     ///
-    /// ネットワークドライブでなければ警告で終わる。同じ文字の切断が進行中なら知らせて終わる。
-    /// 切断前に全窓の監視をその文字から放す（モジュール冒頭の 2）。実行中のジョブは止めない——その
-    /// ジョブがこれから `letter:` のパスで開く項目は失敗し、ジョブの失敗として報告される。
+    /// If it is not a network drive, it ends with a warning. If a disconnect of the same letter is
+    /// in progress, it reports so and ends. Before disconnecting, it releases all windows' watching
+    /// from that letter (item 2 at the top of the module). Running jobs are not stopped — the items
+    /// the job is about to open by a `letter:` path fail, and are reported as the job's failure.
     ///
-    /// `expected` は利用者が確認した接続先（強制切断の確認を経たときだけ `Some`）。今の接続先が
-    /// それと違えば切らない。どの入口でも、背景で切る直前にここで控えた接続先と照合し直す
-    /// （[`network_drive::disconnect`]）——待ちの間に割り当て直されても別の共有を切らない。
+    /// `expected` is the connection target the user confirmed (`Some` only after going through the
+    /// force-disconnect confirmation). If the current connection target differs from it, it does
+    /// not disconnect. At every entry point, right before disconnecting in the background, it is
+    /// checked again against the connection target noted here ([`network_drive::disconnect`]) — so
+    /// that a different share is not disconnected even if it was re-assigned during the wait.
     pub fn disconnect(
         state: &mut WindowState,
         hwnd: HWND,
@@ -206,8 +224,9 @@ impl NetworkDriveController {
             return;
         }
 
-        // 取り外しと同じ「監視を張らない文字」の印を立てる（二重要求も弾く）。ネットワーク
-        // ドライブは取り外し可能と判定されないので、印が付くのはこの 1 文字だけ。
+        // Raise the same "letter not to be watched" mark as ejecting (this also rejects a double
+        // request). A network drive is not judged removable, so the mark is put on this one letter
+        // only.
         let Some(letters) = removable_drives::begin_ejecting(letter) else {
             Self::toast(
                 state,
@@ -221,19 +240,23 @@ impl NetworkDriveController {
 
         log::info!("disconnect of {label} ({remote}) requested (force: {force})");
 
-        // 全窓の監視を張り直して、NextFiler 自身のハンドルをこの文字から放す。タブの据え直しは
-        // 待たない——ツリーの監視はドライブの増減が無いと張り直されず、一覧の監視は据え直し先の
-        // 列挙が終わるまで残るので、据え直しでは切断の時点でハンドルが閉じている保証が無い。
+        // Re-establish all windows' watching, and release NextFiler's own handles from this letter.
+        // It does not wait for the tabs to be relocated — the tree's watching is not re-established
+        // unless drives increase or decrease, and the file list's watching remains until the
+        // listing of the relocation destination finishes, so relocating gives no guarantee that the
+        // handles are closed at the time of disconnecting.
         EjectController::reapply_everywhere(state, hwnd, false);
 
-        // HWND は `Send` でないので整数で運ぶ（`EjectController::start` と同じ）。用途は完了時の
-        // 宛先の引き直し（`alive_or_primary`）と `PostMessage` だけ。
+        // HWND is not `Send`, so it is carried as an integer (the same as
+        // `EjectController::start`). Its only uses are re-resolving the destination at completion
+        // (`alive_or_primary`) and `PostMessage`.
         let origin = hwnd.0 as isize;
         let finished_remote = remote.clone();
         let spawned = std::thread::Builder::new()
             .name("nf-net-disconnect".to_string())
             .spawn(move || {
-                // 監視スレッドの `Drop` は終了を待たないため、ハンドルが遅れて閉じる。
+                // The `Drop` of a watcher thread does not wait for it to end, so the handles close
+                // late.
                 std::thread::sleep(SETTLE);
                 let result = network_drive::disconnect(letter, force, &finished_remote);
                 let preferred = HWND(origin as *mut _);
@@ -265,12 +288,14 @@ impl NetworkDriveController {
         }
     }
 
-    /// 切断の結果を受けて、利用者へ知らせる（`AppMessage::NetworkDriveDisconnectFinished`）。
+    /// Receives the result of disconnecting and tells the user
+    /// (`AppMessage::NetworkDriveDisconnectFinished`).
     ///
-    /// 成功なら、その文字を開いていたタブを全窓で UNC 側の同じ場所へ据え直す（ドライブ表示の
-    /// 再同期も兼ねる。「取り外し中」の印は文字が消えた再同期で外れる）。失敗なら印を外して
-    /// 全窓の監視を戻し、ドライブ表示を再同期する。開いているファイルによる拒否（`force` で
-    /// ないとき）は、トーストでなく強制切断の確認へ進む。
+    /// On success, the tabs that had that letter open are relocated to the same place on the UNC
+    /// side in all windows (this doubles as the resync of the drive display; the "ejecting" mark
+    /// comes off in the resync after the letter disappears). On failure, the mark is removed, all
+    /// windows' watching is restored, and the drive display is resynced. A refusal due to open
+    /// files (when not `force`) proceeds to the force-disconnect confirmation instead of a toast.
     pub fn on_disconnect_finished(
         state: &mut WindowState,
         hwnd: HWND,
@@ -283,7 +308,7 @@ impl NetworkDriveController {
         match &result {
             Ok(()) => {
                 log::info!("disconnected {label} ({remote})");
-                // 切断の後で据え直す（失敗したときにタブを動かさない）。
+                // Relocate after the disconnect (so the tabs are not moved on failure).
                 let target = PathBuf::from(&remote);
                 for other in window_registry::all() {
                     if other != hwnd {
@@ -300,7 +325,8 @@ impl NetworkDriveController {
             }
             Err(error) => {
                 log::warn!("disconnect of {label} ({remote}) failed: {error:?}");
-                // 監視を外していた間の変更は届いていないので、張り直しと併せて取り込み直す。
+                // Changes made while the watching was removed did not arrive, so they are taken in
+                // again together with re-establishing it.
                 removable_drives::end_ejecting(&[letter]);
                 EjectController::reapply_everywhere(state, hwnd, true);
                 DriveMountController::drives_changed_everywhere(state, hwnd);
@@ -320,7 +346,7 @@ impl NetworkDriveController {
                 Self::toast(state, outcome.level.options(message));
             }
             DisconnectStep::ConfirmForce => {
-                // 確認は投函して開く（ここは `&mut WindowState` を握っている）。
+                // The confirmation is opened by posting (`&mut WindowState` is held here).
                 post_app_message(
                     hwnd,
                     AppMessage::ShowModalDialog(ModalDialogKind::ConfirmForceDisconnect {
@@ -332,25 +358,27 @@ impl NetworkDriveController {
         }
     }
 
-    /// 強制切断の確認を出し、承諾なら `force = true` で切断を要求し直す
-    /// （`ModalDialogKind::ConfirmForceDisconnect` の配送先）。
+    /// Shows the force-disconnect confirmation and, if accepted, requests the disconnect again with
+    /// `force = true` (the delivery target of `ModalDialogKind::ConfirmForceDisconnect`).
     ///
-    /// 借用は 3 区間。確認の前後で `WindowState` を要るのは確認ダイアログの取得だけで、答えは
-    /// 投函で続きへつなぐ（再要求は他の入口と同じ `DisconnectNetworkDriveRequested`）。
+    /// The borrow has 3 stages. The only thing that needs `WindowState` before and after the
+    /// confirmation is obtaining the confirmation dialog, and the answer is connected to the
+    /// continuation by posting (the re-request is `DisconnectNetworkDriveRequested`, the same as
+    /// the other entry points).
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     pub unsafe fn confirm_force_disconnect(window: HWND, letter: char, remote: &str) {
         use super::popup_host;
 
-        // 区間 1。
+        // Stage 1.
         let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.services.dialog_service.clone())
         else {
             return;
         };
-        // 区間 2: 借用ゼロ。
+        // Stage 2: zero borrow.
         let label = format!("{letter}:");
         let confirmed = dialog_service.show_confirm_dialog(
             Some(window),
@@ -361,14 +389,15 @@ impl NetworkDriveController {
                 path = remote
             ),
         );
-        // 区間 3。
+        // Stage 3.
         if confirmed {
             post_app_message(
                 window,
                 AppMessage::DisconnectNetworkDriveRequested {
                     letter,
                     force: true,
-                    // 確認した共有に結び付ける。確認中に割り当て直されたら切らない。
+                    // Tie it to the share that was confirmed. If it was re-assigned during the
+                    // confirmation, do not disconnect.
                     expected: Some(remote.to_string()),
                 },
             );
@@ -382,19 +411,20 @@ impl NetworkDriveController {
     }
 }
 
-/// 切断の結果の次の一手。
+/// The next move after the result of disconnecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DisconnectStep {
-    /// トーストで知らせて終わる。
+    /// Report with a toast and end.
     Toast(Outcome),
-    /// 強制切断の確認へ進む。
+    /// Proceed to the force-disconnect confirmation.
     ConfirmForce,
 }
 
-/// 切断の結果 → 次の一手の対応（純関数）。
+/// The mapping from the result of disconnecting to the next move (a pure function).
 ///
-/// 確認へ進むのは「開いているファイルがあって、まだ強制していない」ときだけ。強制しても
-/// 拒否されたなら確認を繰り返さず失敗として知らせる。
+/// It proceeds to the confirmation only when "there are open files and it has not been forced
+/// yet". If it is refused even when forced, it does not repeat the confirmation and reports a
+/// failure.
 fn disconnect_step(result: &Result<(), DisconnectError>, force: bool) -> DisconnectStep {
     match result {
         Ok(()) => DisconnectStep::Toast(Outcome::new(
@@ -420,8 +450,8 @@ fn disconnect_step(result: &Result<(), DisconnectError>, force: bool) -> Disconn
     }
 }
 
-/// 文言キーを本文へ（`fl!` はリテラルのキーしか取らないため、キーごとに書き分ける）。
-/// `code` を使うのは失敗だけ。
+/// Turns a wording key into the body (`fl!` takes only literal keys, so each key is written out
+/// separately). Only the failure uses `code`.
 fn disconnect_message(key: &str, drive: &str, path: &str, code: &str) -> String {
     match key {
         "toast-disconnect-network-drive-done" => {
@@ -452,10 +482,12 @@ fn disconnect_message(key: &str, drive: &str, path: &str, code: &str) -> String 
 mod tests {
     use super::*;
 
-    /// 切断に失敗したら「取り外し中」の印を外して監視を戻す。外し忘れると、その文字は以後ずっと
-    /// 自動更新されない。二重要求は印で弾かれる（同じ文字へ切断が二重に走らない）。
+    /// If disconnecting fails, the "ejecting" mark is removed and the watching is restored. If it
+    /// were forgotten, that letter would never be auto-refreshed afterwards. A double request is
+    /// rejected by the mark (a disconnect does not run twice for the same letter).
     ///
-    /// プロセス全体の状態を使うので、他のテスト（取り外しは R/S/T/U、監視は Q）と重ならない V を使う。
+    /// It uses process-wide state, so it uses V, which does not overlap with the other tests
+    /// (ejecting uses R/S/T/U, watching uses Q).
     #[test]
     fn failed_disconnect_releases_the_watch_exclusion() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -476,19 +508,23 @@ mod tests {
         let released = !removable_drives::is_ejecting_path(Path::new(r"V:\a"));
         removable_drives::end_ejecting(&['V']);
 
-        assert!(refused, "切断中の文字への二重要求は弾く");
-        assert!(released, "失敗したら監視の除外を外す");
+        assert!(
+            refused,
+            "a double request for a letter being disconnected is rejected"
+        );
+        assert!(released, "on failure the watch exclusion is removed");
     }
 
     fn toast_of(step: DisconnectStep) -> Outcome {
         match step {
             DisconnectStep::Toast(outcome) => outcome,
-            DisconnectStep::ConfirmForce => panic!("トーストのはずが確認へ進んだ"),
+            DisconnectStep::ConfirmForce => panic!("expected a toast but got the confirmation"),
         }
     }
 
-    /// 開いているファイルによる拒否は、まだ強制していないときだけ確認へ進む。強制しても拒否
-    /// されたなら確認を繰り返さず失敗として知らせる（無限に確認が出ない）。
+    /// A refusal due to open files proceeds to the confirmation only when it has not been forced
+    /// yet. If it is refused even when forced, the confirmation is not repeated and a failure is
+    /// reported (the confirmation does not appear endlessly).
     #[test]
     fn open_files_goes_to_confirmation_only_before_forcing() {
         assert_eq!(
@@ -503,8 +539,8 @@ mod tests {
         assert_eq!(forced.level, Level::Error);
     }
 
-    /// 結果ごとの文言と重さ。「接続が無い」は既に望みの状態なので info、使用中は利用者が
-    /// 直せるので warning。
+    /// The wording and severity per result. "No connection" is already the desired state, so info;
+    /// in use can be fixed by the user, so warning.
     #[test]
     fn outcomes_map_to_their_toasts() {
         let check = |result: Result<(), DisconnectError>, key: &str, level: Level| {
@@ -532,7 +568,8 @@ mod tests {
             "toast-disconnect-network-drive-failed",
             Level::Error,
         );
-        // 割り当て直されていて切らなかった。強制していても確認へは戻さない（PR#2557 P2）。
+        // It was re-assigned and so was not disconnected. Even when forced, it does not go back to
+        // the confirmation (PR#2557 P2).
         check(
             Err(DisconnectError::RemoteChanged),
             "toast-disconnect-network-drive-changed",

@@ -1,28 +1,34 @@
-//! ロケール切替（#334 / #1667 / #1675）で**作り直す表示面**を 1 か所へ集めたコントローラー。
+//! A controller that gathers in one place the **display surfaces to rebuild** on a locale switch
+//! (#334 / #1667 / #1675).
 //!
-//! `fl!` で作った文字列には 2 種類ある:
+//! There are two kinds of strings built with `fl!`:
 //!
-//! - **描くたびに引き直すもの**（オーナードローのラベル、`WM_PAINT` で組み立てるテキスト）。
-//!   ローダーを差し替えれば次の再描画で勝手に新しい言語になるので、ここに用は無い。
-//! - **一度コントロールへ置いてくるもの**（`set_text` / `SetWindowTextW` / メニュー項目）。
-//!   [`i18n::change_language`] はローダーを差し替えるだけで、**既に書き込まれた文字列は
-//!   書き直さない**。作り直す責任は呼び出し側にあり、それがこのモジュール。
+//! - **Strings looked up again on every draw** (owner-draw labels, text assembled in `WM_PAINT`).
+//!   Replacing the loader makes the next repaint come out in the new language by itself, so they
+//!   have nothing to do here.
+//! - **Strings placed once into a control** (`set_text` / `SetWindowTextW` / menu items).
+//!   [`i18n::change_language`] only replaces the loader and **does not rewrite strings that were
+//!   already written**. Rebuilding them is the caller's responsibility, and that is this module.
 //!
-//! **常設表示に「置いてくる」種類の `fl!` を足したら、[`LocaleController::reapply`] にも足すこと。**
-//! 足し忘れは「言語を切り替えた直後だけ旧言語が残り、たまたまその表示を書き直す操作をした
-//! 瞬間に直る」形で出る——テストも実機の打鍵確認も緑のまま通り、利用者だけが混在した画面を
-//! 見る（#1667 のステータスバーがまさにこれで、#334 の実装から取り残されていた）。
+//! **When you add an `fl!` of the "placed into a control" kind to a permanent display, add it to
+//! [`LocaleController::reapply`] as well.** Forgetting shows up as "the old language stays only
+//! right after a switch and gets fixed the moment some operation happens to rewrite that display"
+//! — the tests and a manual keystroke check on a real machine both stay green, and only the user
+//! sees the mixed screen (the status bar of #1667 was exactly this, left behind by the #334
+//! implementation).
 //!
-//! **場所によっては勝手に直るので、実機で 1 回試して「出ない」を根拠にしないこと。** #1667 の
-//! 実測では、ローカルドライブ上のフォルダーだと言語を切り替えた 0.5 秒後には新しい言語になって
-//! いた——空き容量の非同期問い合わせ（[`StatusUiController::handle_disk_space_probed`]）が
-//! 戻ってきて Part 0 を描き直すため。取り残しがそのまま残るのは、空き容量も監視も走らない場所
-//! （ごみ箱などの Shell FS）で、そこでは修正前の実装が 12 秒後も旧言語のままだった。ツリーの
-//! 見出しとパンくずは**ナビゲーションを挟むと直る**（#1675）——どちらも「操作すると消える」型。
+//! **Some places fix themselves, so do not try once on a real machine and take "it does not show"
+//! as evidence.** In the #1667 measurement, a folder on a local drive was in the new language 0.5
+//! seconds after the switch — the asynchronous free-space query
+//! ([`StatusUiController::handle_disk_space_probed`]) came back and redrew Part 0. The left-behind
+//! text stays as it is in places where neither the free-space query nor watching runs (a Shell FS
+//! such as the Recycle Bin), where the implementation before the fix was still in the old language
+//! after 12 seconds. The tree headings and the breadcrumb are **fixed by navigating** (#1675) —
+//! both are the "disappears when you operate" type.
 //!
-//! **アプリの言語で訳し直してよいのは、アプリが名付けたものだけ。** シェルの表示名
-//! （デスクトップ／ダウンロード／ネットワーク／ごみ箱）は OS の表示言語に従うのが正しく、
-//! ここで上書きすると Explorer と食い違う。
+//! **Only what the app named may be re-translated in the app's language.** The shell's display
+//! names (Desktop / Downloads / Network / Recycle Bin) correctly follow the OS display language,
+//! and overwriting them here would disagree with Explorer.
 //!
 //! [`i18n::change_language`]: crate::infrastructure::i18n::change_language
 
@@ -31,33 +37,40 @@ use super::{StatusUiController, TreeController, WindowState};
 pub struct LocaleController;
 
 impl LocaleController {
-    /// 言語を切り替えた直後に、置いてある表示文字列を新しいロケールで作り直す（#1667）。
+    /// Rebuilds the placed display strings in the new locale right after a language switch
+    /// (#1667).
     ///
-    /// [`i18n::change_language`](crate::infrastructure::i18n::change_language) が**成功した後**に
-    /// 呼ぶこと。順序が逆だと旧ロケールで作り直すだけになる。
+    /// Call it **after** [`i18n::change_language`](crate::infrastructure::i18n::change_language)
+    /// **has succeeded**. In the opposite order it only rebuilds in the old locale.
     ///
-    /// 作り直すのは次の 6 つ。**利用者が操作しなくても目に入る常設表示**だけを対象にしている。
+    /// It rebuilds the following 6 items, targeting only the **permanent displays the user sees
+    /// without operating anything**.
     ///
-    /// 1. メニューバー（項目テキストを `HMENU` へ置いてある）
-    /// 2. 一覧の列ヘッダー（ヘッダーコントロールへ置いてある）
-    /// 3. ステータスバー Part 0（合成済みテキストを `set_text` してある）
-    /// 4. ツリーの見出し（起動時に `fl!` で作った `FileItem` を持ち回る, #1675）
-    /// 5. パンくずとアドレスバーとタブの見出し（セクション名を含む場所を開いていると残る, #1675）
-    /// 6. 自前描画コントロールの**支援技術向けの名前**（#802。実体は `SetWindowTextW`）
+    /// 1. The menu bar (the item text is placed into the `HMENU`)
+    /// 2. The column headers of the file list (placed into the header control)
+    /// 3. Status bar Part 0 (the composed text has been `set_text`)
+    /// 4. The tree headings (the `FileItem`s built with `fl!` at startup are carried around, #1675)
+    /// 5. The headings of the breadcrumb, the address bar and the tabs (they stay when a place that
+    ///    contains a section name is open, #1675)
+    /// 6. The **names for assistive technology** of the self-painted controls (#802; the real
+    ///    thing is `SetWindowTextW`)
     ///
-    /// ここに**入れていない**もの:
+    /// What is **not included** here:
     ///
-    /// - ダイアログ類の文言。開くたびに作るので、次に開いた時点で新しい言語になる。
-    /// - 描画のたびに `fl!` を引くオーナードローのラベル（ホーム画面のカード見出し、一覧の
-    ///   プレースホルダー）。**ここから明示的に無効化はしない。** 上の 1〜3 が一覧と帯を
-    ///   描き直すので巻き添えで新しい言語になり、ホーム画面は空き容量の問い合わせが戻って
-    ///   描き直す。念のため `RedrawWindow` で全面を無効化する案は実機で試したが、対照ビルド
-    ///   （この関数から追加ぶんを全部抜いたもの）でも同じ絵になり**差が出なかった**ので入れて
-    ///   いない——効果を測れないものを常時 1 回の全面再描画と引き換えにはしない。
-    /// - シェルの表示名（デスクトップ／ダウンロード／ネットワーク／ごみ箱）。**OS の表示言語に
-    ///   従うのが正しい**ので、アプリの言語で訳し直してはならない。
+    /// - The wording of dialogs. They are built each time they open, so they come out in the new
+    ///   language the next time they open.
+    /// - Owner-draw labels that look up `fl!` on every draw (the card headings of the Home screen,
+    ///   the placeholder of the file list). **They are not explicitly invalidated from here.** 1–3
+    ///   above redraw the file list and the bands, so they pick up the new language as a side
+    ///   effect, and the Home screen redraws when the free-space query comes back. A plan to
+    ///   invalidate the whole surface with `RedrawWindow` just in case was tried on a real machine
+    ///   and **made no difference**: the control build (this function with all of the added parts
+    ///   removed) produced the same picture, so it is not included — something whose effect cannot
+    ///   be measured is not traded for a full redraw every time.
+    /// - The shell's display names (Desktop / Downloads / Network / Recycle Bin). They **correctly
+    ///   follow the OS display language**, so they must not be re-translated in the app's language.
     pub fn reapply(state: &mut WindowState) {
-        // 1. メニューバーの再構築。実ウィンドウがあるときだけ（テストからは素通りする）。
+        // 1. Rebuild the menu bar. Only when there is a real window (tests pass straight through).
         if let Some(hwnd) = state.ui.main_window {
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, DrawMenuBar, GetMenu};
@@ -73,8 +86,9 @@ impl LocaleController {
             }
         }
 
-        // 2. 列ヘッダーのテキストだけを更新する（アイテムデータを破壊しない）。非アクティブな
-        //    タブの分も含めて全部やる——切り替えてから見えるのでは、そのタブだけ旧言語が残る。
+        // 2. Update only the column header text (do not destroy the item data). Do it for all of
+        //    them, inactive tabs included — if it only showed up after switching, only that tab
+        //    would keep the old language.
         for pane in state.ui.pane_manager.panes.iter() {
             for tab in &pane.tabs {
                 if let Some(lv) = &tab.list_view {
@@ -83,74 +97,85 @@ impl LocaleController {
             }
         }
 
-        // 3. ステータスバー Part 0 を合成し直す（#1667）。
+        // 3. Recompose status bar Part 0 (#1667).
         //
-        //    フル更新の `update_status_bar` ではなく `update_status_info` を呼ぶ。前者は
-        //    `refresh_disk_space` を起こすが、言語が変わっても空き容量は変わらない——問い合わせは
-        //    背景スレッドとはいえ、コールドなネットワークドライブでは数秒かかる仕事を、表示文字列を
-        //    作り直すためだけに増やす理由が無い。直前に問い合わせた値をそのまま再合成する。
+        //    Call `update_status_info`, not the full-update `update_status_bar`. The latter fires
+        //    `refresh_disk_space`, but a language change does not change the free space — even
+        //    though the query runs on a background thread, there is no reason to add work that
+        //    takes seconds on a cold network drive just to rebuild a display string. The value
+        //    queried last is recomposed as it is.
         //
-        //    インクリメンタルサーチ中なら、合成が検索表示（`status-search`）を新しい言語で返す
-        //    （#2315）。
+        //    During an incremental search, the composition returns the search display
+        //    (`status-search`) in the new language (#2315).
         StatusUiController::update_status_info(state);
 
-        // 4. ツリーの見出し（#1675）。文言は scheme レジストリから引き直し、ノードのテキストだけ
-        //    差し替える。ここで `rebuild_tree_roots` を呼ぶと展開状態・選択・スクロール位置が
-        //    全部飛ぶ——言語を変えただけで見ていた場所を見失う。
+        // 4. The tree headings (#1675). The wording is looked up again from the scheme registry
+        //    and only the node text is replaced. Calling `rebuild_tree_roots` here would throw
+        //    away the expansion state, the selection and the scroll position — changing only the
+        //    language would make the user lose the place they were looking at.
         TreeController::reapply_scheme_labels(state);
 
-        // 5. パンくず・アドレスバー（#1675）。どちらも現在地の表示名を**置いてくる**方式で、
-        //    セクション見出し（`home://` 等）を開いていると旧言語が残る。作り直しは
-        //    ナビゲーション時と同じ 1 か所（`refresh_address_drive_bar`）に任せる。
+        // 5. The breadcrumb and the address bar (#1675). Both **place** the display name of the
+        //    current location, so the old language stays when a section heading (`home://` etc.)
+        //    is open. The rebuild is left to the same single place as on navigation
+        //    (`refresh_address_drive_bar`).
         //
-        //    `force` は `false`。パンくずは force 判定より手前で必ず更新されるので取り残しは
-        //    残らず、アドレスバーだけは**入力中なら書き込まない**という既存の約束を守れる
-        //    （設定ダイアログを開く前に打ちかけたパスを、言語変更のついでに消さない）。
+        //    `force` is `false`. The breadcrumb is always updated before the `force` check, so
+        //    nothing is left behind, and only the address bar keeps the existing promise of
+        //    **not writing while the user is typing** (a path half-typed before opening the
+        //    settings dialog is not erased as a side effect of the language change).
         StatusUiController::refresh_address_drive_bar(state, false);
 
-        // 6. タブの見出し（#1675）。`Tab::get_name` はセクション見出しをローカライズ名で返すので、
-        //    `home://` や `drives://` を開いているタブは旧言語のまま残る。背面タブも含めて
-        //    全部見る（切り替えてから見えるのでは、そのタブだけ旧言語が残る）。実際に書き換わる
-        //    のはセクション見出しのタブだけで、フォルダーのタブには触らない
-        //    （[`Pane::relabel_tab_for_locale`] に理由がある——一律の作り直しは実パスへの
-        //    シェル問い合わせを起こし、到達不能な場所のタブで UI スレッドが止まる）。
+        // 6. The tab headings (#1675). `Tab::get_name` returns a section heading as its localized
+        //    name, so a tab with `home://` or `drives://` open stays in the old language. Look at
+        //    all of them, background tabs included (if it only showed up after switching, only
+        //    that tab would keep the old language). Only the tabs with section headings are
+        //    actually rewritten, and the folder tabs are not touched (the reason is in
+        //    [`Pane::relabel_tab_for_locale`] — a uniform rebuild would fire a shell query for the
+        //    real path and stall the UI thread on a tab in an unreachable place).
         for pane in state.ui.pane_manager.panes.iter_mut() {
             for index in 0..pane.tabs.len() {
                 pane.relabel_tab_for_locale(index);
             }
         }
 
-        // 7. 支援技術向けの名前（#802）。`set_accessible_name` の実体は `SetWindowTextW` で、
-        //    生成時に 1 度だけ書き込むので**画面の文字列と同じ理由で取り残される**（PR#1676 の
-        //    レビュー指摘）。見た目が変わらないぶん気付けず、スクリーンリーダーの利用者だけが
-        //    旧言語を読まれ続ける。
+        // 7. The names for assistive technology (#802). The real thing behind
+        //    `set_accessible_name` is `SetWindowTextW`, and it is written only once at creation, so
+        //    it is **left behind for the same reason as the on-screen strings** (a PR#1676 review
+        //    finding). Because the look does not change, nobody notices, and only the screen
+        //    reader users keep hearing the old language.
         Self::reapply_accessible_names(state);
 
-        // 8. サイドペインのタブ見出しと詳細の行（#1507）。ホストへ**置いてくる**文字列なので、
-        //    言語を切り替えても次に詳細を組み直すまで旧言語のまま残る。
+        // 8. The tab headings and the detail rows of the side pane (#1507). They are strings
+        //    **placed** into the host, so after a language switch they stay in the old language
+        //    until the details are rebuilt next time.
         super::PreviewController::reapply_locale(state);
     }
 
-    /// 自前描画コントロールの名前（#802）を現在のロケールで載せ直す（#1667 / PR#1676 レビュー）。
+    /// Re-applies the names of the self-painted controls (#802) in the current locale (#1667 /
+    /// PR#1676 review).
     ///
-    /// 各コンポーネントの `apply_accessible_name` は**生成時と同じ関数**を通すので、カタログの
-    /// キーがここと二重にはならない（二重に書くと片方だけ古くなる）。
+    /// Each component's `apply_accessible_name` goes through **the same function as at creation**,
+    /// so the catalog keys are not duplicated here (written twice, only one of them would go
+    /// stale).
     ///
-    /// 名前を持つのは**帯・ペインの単位**だけで、個々のボタン・タブ・セグメントは自前描画で
-    /// 子ウィンドウを持たない（項目単位の公開は #1222 以降の後続 Issue）。
+    /// Only **bands and panes** have a name; individual buttons, tabs and segments are self-painted
+    /// and have no child window (exposing them per item is a follow-up Issue after #1222).
     fn reapply_accessible_names(state: &mut WindowState) {
-        // コマンドバーと、その内側のドライブバー（#881）。**委譲は実装側へ持たせない**——
-        // 本番とモックの両方に写るので、この配線を落としてもテストが緑のままになる
-        // （変異検証で実際に素通りした）。配線はここに置き、ここが唯一の門番になる。
+        // The command bar and the drive bar inside it (#881). **Do not leave the delegation to
+        // the implementation side** — it is mirrored in both the production code and the mock, so
+        // dropping this wiring would leave the tests green (it actually slipped through in the
+        // mutation check). The wiring is placed here, and this is the only gatekeeper.
         if let Some(tb) = &state.ui.ui_components.toolbar {
             tb.apply_accessible_name();
             if let Some(db) = tb.get_drive_bar() {
                 db.apply_accessible_name();
             }
         }
-        // アドレスバーだけは載せ方が違う（`SetWindowTextW` ではなく `IAccPropServices` の
-        // 動的アノテーション。ウィンドウテキストが表示中のパスそのものなので名前に使えない）。
-        // **1 度きり書き込む点は同じ**なので、ここで一緒に載せ直す（PR#1676 レビュー 2 巡目）。
+        // Only the address bar is applied differently (a dynamic annotation of `IAccPropServices`
+        // instead of `SetWindowTextW`; the window text is the displayed path itself, so it cannot
+        // be used as the name). It is **the same in being written only once**, so it is
+        // re-applied here together (PR#1676 review, second round).
         if let Some(ab) = &state.ui.ui_components.address_bar {
             ab.apply_accessible_name();
         }
@@ -192,8 +217,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    /// アクティブペインの全タブへ観測可能な `MockListView` を差し込み、呼び出し記録を覗く
-    /// ハンドルを返す（`Box<dyn ListViewOperation>` へ入れた後は中を覗けないため）。
+    /// Inserts an observable `MockListView` into every tab of the active pane and returns the
+    /// handles to peek at the call records (the inside cannot be peeked at once it is put in a
+    /// `Box<dyn ListViewOperation>`).
     fn attach_recording_views(state: &mut WindowState) -> Vec<Arc<Mutex<Vec<String>>>> {
         let mut handles = Vec::new();
         for tab in state.ui.pane_manager.panes[0].tabs.iter_mut() {
@@ -211,12 +237,13 @@ mod tests {
             .collect()
     }
 
-    /// ロケール切替で**列ヘッダーとステータスバーの両方**を作り直すこと（#1667）。
+    /// A locale switch rebuilds **both the column headers and the status bar** (#1667).
     ///
-    /// ステータスバーは合成済みテキストを `set_text` で置いてくる方式で、テストからは書き込み先が
-    /// 無い（`status_bar` は実 Win32 なので `None`）。代わりに、合成が必ず通るビューへの
-    /// `selection_summary` 問い合わせを観測点にする。**ステータスバーの作り直しを外すとここが
-    /// 赤になる**——これが #1667 の不具合そのもの（メニューと列ヘッダーだけ作り直していた）。
+    /// The status bar is the kind that places composed text with `set_text`, and a test has no
+    /// write target for it (`status_bar` is real Win32, so `None`). Instead, the observation point
+    /// is the `selection_summary` query to the view, which the composition always goes through.
+    /// **Removing the status bar rebuild turns this red** — that is the #1667 defect itself (only
+    /// the menu and the column headers were rebuilt).
     #[test]
     fn language_change_rebuilds_column_headers_and_the_status_bar() {
         let mut state = create_test_state();
@@ -227,23 +254,24 @@ mod tests {
         let calls = all_calls(&views);
         assert!(
             calls.iter().any(|c| c == "update_column_headers"),
-            "列ヘッダーが旧言語のまま残る: {calls:?}"
+            "the column headers stay in the old language: {calls:?}"
         );
         assert!(
             calls.iter().any(|c| c == "selection_summary"),
-            "ステータスバー Part 0 を合成し直していない（旧言語が残る）: {calls:?}"
+            "status bar Part 0 was not recomposed (the old language stays): {calls:?}"
         );
     }
 
-    /// 支援技術向けの名前（#802）も載せ直すこと（PR#1676 のレビュー指摘）。
+    /// The names for assistive technology (#802) are also re-applied (a PR#1676 review finding).
     ///
-    /// 名前は `SetWindowTextW` で置いてくるだけなので、**画面を見ていても取り残しに気付けない**
-    /// ——スクリーンリーダーの利用者だけが旧言語を読まれ続ける。したがってここで固定する。
+    /// The name is only placed with `SetWindowTextW`, so **a left-behind name cannot be noticed
+    /// even by looking at the screen** — only the screen reader users keep hearing the old
+    /// language. That is why it is pinned here.
     ///
-    /// 観測できるのは trait 越しに持つ 4 つ（コマンドバー・その内側のドライブバー・ツリー・
-    /// タブバー・一覧）まで。パンくず／プレビュー／ホームは具象型（実 HWND が要る）で
-    /// テストに置けないため、**同じ 1 か所（`reapply_accessible_names`）へ並べる**ことで
-    /// 取り残しを防いでいる。
+    /// What can be observed is the 4 held through traits (the command bar, the drive bar inside
+    /// it, the tree, the tab bar, the file list). The breadcrumb / preview / Home are concrete
+    /// types (they need a real HWND) and cannot be placed in a test, so a left-behind name is
+    /// prevented by **listing them in the same single place (`reapply_accessible_names`)**.
     #[test]
     fn language_change_reapplies_accessible_names() {
         use crate::tests::mocks::{MockTabControl, MockToolbar, MockTreeView};
@@ -273,22 +301,22 @@ mod tests {
         assert_eq!(
             *toolbar_calls.lock().unwrap(),
             1,
-            "コマンドバーの名前が旧言語のまま残る"
+            "the command bar name stays in the old language"
         );
         assert_eq!(
             *drive_bar_calls.lock().unwrap(),
             1,
-            "ドライブバーの名前が旧言語のまま残る（コマンドバーの内側なので委譲が要る）"
+            "the drive bar name stays in the old language (it is inside the command bar: delegate)"
         );
         assert_eq!(
             *address_calls.lock().unwrap(),
             1,
-            "アドレスバーの名前が旧言語のまま残る（載せ方が動的アノテーションでも 1 度きり）"
+            "the address bar name stays in the old language (written once, even as an annotation)"
         );
         assert_eq!(
             *tree_calls.lock().unwrap(),
             1,
-            "ツリーの名前が旧言語のまま残る"
+            "the tree name stays in the old language"
         );
         assert!(
             tab_calls
@@ -296,19 +324,20 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == "apply_accessible_name"),
-            "タブバーの名前が旧言語のまま残る"
+            "the tab bar name stays in the old language"
         );
         assert!(
             all_calls(&views)
                 .iter()
                 .any(|c| c == "apply_accessible_name"),
-            "一覧の名前が旧言語のまま残る"
+            "the file list name stays in the old language"
         );
     }
 
-    /// ツリーへ `roots`（`(item_map へ登録する VirtualPath, 見出しに置く名前)` 列）を据え、
-    /// ルートハンドルを入力順で返す。`Box<dyn TreeViewOperation>` へ入れた後もモデルは
-    /// `node_text` 越しに読めるので、観測ハンドルの複製は要らない。
+    /// Sets up `roots` (a list of `(VirtualPath registered in item_map, name placed in the
+    /// heading)`) in the tree and returns the root handles in input order. The model can still be
+    /// read through `node_text` after it is put in a `Box<dyn TreeViewOperation>`, so no copy of an
+    /// observation handle is needed.
     fn install_tree(state: &mut WindowState, roots: &[(VirtualPath, &str)]) -> Vec<usize> {
         use crate::domain::file_system::{FileItem, FileType};
         use crate::tests::mocks::MockTreeView;
@@ -345,16 +374,17 @@ mod tests {
             .tree_view_state
             .view
             .as_ref()
-            .expect("ツリーを据えてある")
+            .expect("the tree is set up")
             .node_text(node)
-            .expect("ノードが存在する")
+            .expect("the node exists")
     }
 
-    /// ロケール切替でツリーのセクション見出しを載せ直すこと（#1675）。
+    /// A locale switch re-applies the section headings of the tree (#1675).
     ///
-    /// 期待値は `fl!` のキー文字列ではなく [`section_display_name`] と突き合わせる。前者は
-    /// 「i18n 未初期化なら `fl!` はキーを返す」という**同一プロセス内の他テスト次第で崩れる
-    /// 前提**（#1663）に乗ってしまい、並行実行の順序で色が変わる。
+    /// The expected value is matched against [`section_display_name`], not against the key string
+    /// of `fl!`. The latter relies on "`fl!` returns the key when i18n is uninitialized", a
+    /// **premise that breaks depending on the other tests in the same process** (#1663), and the
+    /// outcome changes with the order of parallel execution.
     ///
     /// [`section_display_name`]: crate::presentation::utils::section_display_name
     #[test]
@@ -373,19 +403,19 @@ mod tests {
 
         assert_eq!(
             node_text(&state, roots[0]),
-            section_display_name(&home).expect("ホームの見出し名が引けること"),
-            "ツリーのホームが旧言語のまま残る"
+            section_display_name(&home).expect("the heading name of Home can be looked up"),
+            "the Home heading of the tree stays in the old language"
         );
         assert_eq!(
             node_text(&state, roots[1]),
-            section_display_name(&drives).expect("ドライブの見出し名が引けること"),
-            "ツリーのドライブ見出しが旧言語のまま残る"
+            section_display_name(&drives).expect("the heading name of Drives can be looked up"),
+            "the Drives heading of the tree stays in the old language"
         );
     }
 
-    /// **シェルの表示名は訳し直さない**こと（#1675 の受け入れ条件）。ごみ箱・ネットワーク・
-    /// ピン留めしたユーザーフォルダーの名前は OS の表示言語に従うのが正しく、アプリの言語で
-    /// 上書きすると Explorer と食い違う。
+    /// **Shell display names are not re-translated** (the acceptance criterion of #1675). The
+    /// names of the Recycle Bin, Network and pinned user folders correctly follow the OS display
+    /// language, and overwriting them in the app's language would disagree with Explorer.
     #[test]
     fn language_change_leaves_shell_display_names_alone() {
         let mut state = create_test_state();
@@ -403,8 +433,8 @@ mod tests {
         assert_eq!(node_text(&state, roots[1]), "デスクトップ");
     }
 
-    /// `parent` へ `children`（`(item_map へ登録する VirtualPath, 見出しに置く名前)` 列）を
-    /// 固定順で取り付け、子ハンドルを入力順で返す。
+    /// Attaches `children` (a list of `(VirtualPath registered in item_map, name placed in the
+    /// heading)`) to `parent` in a fixed order and returns the child handles in input order.
     fn attach_children(
         state: &mut WindowState,
         parent: usize,
@@ -431,7 +461,7 @@ mod tests {
                 .tree_view_state
                 .view
                 .as_ref()
-                .expect("ツリーを据えてある");
+                .expect("the tree is set up");
             tv.set_children_ordered(parent, items)
         };
         for ((vpath, _), &node) in children.iter().zip(&handles) {
@@ -444,17 +474,20 @@ mod tests {
         handles
     }
 
-    /// クラウドセクション直下のサービス見出しも載せ直すこと。ブランド名は今のところ ja/en で
-    /// 同じ綴りだが、**文言はカタログにある**ので訳された時点で同じ取り残しになる。
+    /// The service headings directly under the cloud section are also re-applied. The brand names
+    /// are spelled the same in ja/en for now, but **the wording is in the catalog**, so the same
+    /// left-behind text appears the moment one is translated.
     ///
-    /// **ID ベースの 2 サービス（Google Drive / Box）を必ず入れる**。ルートの `VirtualPath` を
-    /// パス文字列へ落として照合すると、この 2 つだけ登録キーと一致せず静かに取り残される
-    /// （PR#1684 のレビュー指摘。`to_path_buf()` は末尾 ID の `root` / `0` に潰れる）。
-    /// URL 形の SharePoint だけで測るとその経路を通り抜ける。
+    /// **Always include the 2 ID-based services (Google Drive / Box).** If the root `VirtualPath`
+    /// is lowered to a path string for matching, only these two fail to match the registered key
+    /// and are silently left behind (a PR#1684 review finding; `to_path_buf()` collapses to the
+    /// trailing ID `root` / `0`). Measuring with only the URL-shaped SharePoint passes straight
+    /// through that route.
     ///
-    /// 一方**ピン留め直下は触らない**。ピンにはクラウドのサービスルートも登録でき、レジストリで
-    /// 引けてしまうが、そちらの表示名は `pinned_display_name` が決める別系統で、ここで上書き
-    /// すると同じ行の名前の出所が 2 つになる。
+    /// On the other hand, **the entries directly under Pinned are not touched**. A pin can also
+    /// register a cloud service root, and the registry can look it up, but its display name is
+    /// decided by `pinned_display_name`, a separate system, and overwriting it here would give
+    /// the name on the same row two sources.
     #[test]
     fn language_change_relabels_cloud_services_but_not_pins() {
         use crate::application::navigator::{descriptor_for, root_vpath_for};
@@ -470,8 +503,10 @@ mod tests {
                 (VirtualPath::from_string(PINNED_ROOT_PATH), "旧ピン留め"),
             ],
         );
-        // ツリーへ積むクラウドルートは本番（`build_tree_roots`）と同じく `root_vpath` から作る。
-        let root_vpath = |path: &str| root_vpath_for(path).expect("正規ルートが引けること");
+        // The cloud roots added to the tree are built from `root_vpath`, as in production
+        // (`build_tree_roots`).
+        let root_vpath =
+            |path: &str| root_vpath_for(path).expect("the canonical root can be looked up");
         let service = attach_children(
             &mut state,
             roots[0],
@@ -481,7 +516,7 @@ mod tests {
                 (root_vpath("box://0"), "旧 Box"),
             ],
         );
-        // ピン留めしたクラウドのサービスルート。**レジストリで引ける**が対象外。
+        // A pinned cloud service root. **The registry can look it up**, but it is out of scope.
         let pin = attach_children(
             &mut state,
             roots[1],
@@ -498,24 +533,25 @@ mod tests {
             .zip([SHAREPOINT_ROOT_PATH, "gdrive://root", "box://0"])
         {
             let expected = (descriptor_for(key)
-                .unwrap_or_else(|| panic!("{key} の記述子が引けること"))
+                .unwrap_or_else(|| panic!("the descriptor of {key} can be looked up"))
                 .display_name)();
             assert_eq!(
                 node_text(&state, *node),
                 expected,
-                "クラウドのサービス見出し（{key}）が旧言語のまま残る"
+                "the cloud service heading ({key}) stays in the old language"
             );
         }
         assert_eq!(
             node_text(&state, pin[0]),
             "ピンの表示名",
-            "ピン留めの表示名を別系統の名前で上書きしている"
+            "the display name of the pin is overwritten with a name from a separate system"
         );
     }
 
-    /// 見出しの載せ直しで**展開状態・選択・子ノードが動かない**こと（#1675 の受け入れ条件）。
-    /// ルートを作り直す実装（`rebuild_tree_roots`）だとここが落ちる——言語を変えただけで
-    /// 見ていた場所を見失う。
+    /// Re-applying the headings **does not move the expansion state, the selection or the child
+    /// nodes** (the acceptance criterion of #1675). An implementation that rebuilds the roots
+    /// (`rebuild_tree_roots`) fails here — changing only the language would make the user lose the
+    /// place they were looking at.
     #[test]
     fn relabeling_keeps_the_tree_where_the_user_left_it() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -546,27 +582,28 @@ mod tests {
         let tv = state.ui.tree_view_state.view.as_ref().unwrap();
         assert!(
             tv.is_node_expanded(roots[0]),
-            "展開したセクションが畳まれた"
+            "the expanded section was collapsed"
         );
         assert_eq!(
             tv.node_children(roots[0]),
             vec![child],
-            "子ノードが作り直された"
+            "the child nodes were rebuilt"
         );
-        assert_eq!(tv.selected_node(), Some(child), "選択が失われた");
+        assert_eq!(tv.selected_node(), Some(child), "the selection was lost");
         assert_eq!(
             tv.node_text(child).as_deref(),
             Some("C:\\"),
-            "子の名前まで書き換えた"
+            "even the name of the child was rewritten"
         );
     }
 
-    /// セクション見出しを開いているタブの見出しも載せ直すこと（#1675）。
+    /// The headings of tabs that have a section heading open are also re-applied (#1675).
     ///
-    /// `Tab::get_name` はセクションをローカライズ名で返すので、`home://` のタブは旧言語のまま
-    /// 残る。**背面タブ**（ここでは index 1）まで届くこと、そして**フォルダーのタブには
-    /// 触らない**ことの両方を測る。後者は速度ではなく安全の問題で、見出しの作り直しは FS へ
-    /// 表示名を問い合わせるため、到達不能な NAS のタブがあると UI スレッドが止まる。
+    /// `Tab::get_name` returns a section as its localized name, so a `home://` tab stays in the
+    /// old language. This measures both that it reaches a **background tab** (index 1 here) and
+    /// that it **does not touch folder tabs**. The latter is a matter of safety, not speed:
+    /// rebuilding the heading asks the FS for the display name, so a tab on an unreachable NAS
+    /// stalls the UI thread.
     #[test]
     fn language_change_relabels_tabs_that_sit_on_a_section() {
         use crate::presentation::utils::section_display_name;
@@ -578,7 +615,7 @@ mod tests {
         assert_ne!(
             background,
             state.ui.pane_manager.panes[0].active_tab_index(),
-            "前提: ホームのタブは背面にある"
+            "premise: the Home tab is in the background"
         );
         let tab_control = MockTabControl::new();
         let calls = tab_control.calls.clone();
@@ -589,24 +626,25 @@ mod tests {
         let calls = calls.lock().unwrap().clone();
         let expected = format!(
             "set_item_text({background}, {})",
-            section_display_name(&home).expect("ホームの見出し名が引けること")
+            section_display_name(&home).expect("the heading name of Home can be looked up")
         );
         assert!(
             calls.contains(&expected),
-            "ホームを開いている背面タブの見出しが旧言語のまま残る: {calls:?}"
+            "the heading of the background tab with Home open stays in the old language: {calls:?}"
         );
         assert!(
             !calls.iter().any(|c| c.starts_with("set_item_text(0,")),
-            "フォルダーのタブまで作り直している（言語で変わらないのに FS へ問い合わせる）: {calls:?}"
+            "even the folder tab was rebuilt (it queries the FS though nothing changed): {calls:?}"
         );
     }
 
-    /// 現在地の表示（アドレスバー・パンくず）も載せ直すこと（#1675）。
+    /// The display of the current location (the address bar and the breadcrumb) is also
+    /// re-applied (#1675).
     ///
-    /// **パンくずは単体テストから観測できない**（`breadcrumb_bar` は実 `HWND` を要する具象型で、
-    /// テストでは `None`）。ただし作り直しはアドレスバーと同じ 1 か所
-    /// （`refresh_address_drive_bar`）に任せてあるので、ここが緑ならその呼び出しは配線されて
-    /// いる——パンくずの見た目そのものは実機で確認する。
+    /// **The breadcrumb cannot be observed from a unit test** (`breadcrumb_bar` is a concrete type
+    /// that needs a real `HWND`, and it is `None` in tests). However, the rebuild is left to the
+    /// same single place as the address bar (`refresh_address_drive_bar`), so if this is green that
+    /// call is wired — the look of the breadcrumb itself is checked on a real machine.
     #[test]
     fn language_change_relabels_the_current_location() {
         use crate::presentation::utils::section_display_name;
@@ -616,9 +654,10 @@ mod tests {
         let index = state.ui.pane_manager.panes[0].add_tab(home.clone());
         state.ui.pane_manager.panes[0].set_active_tab_index(index);
 
-        // 編集中かの判定はフォーカス窓との一致で行う（`refresh_address_drive_bar`）。既定の
-        // NULL ハンドルだと、ウィンドウを持たないテストスレッドの `GetFocus()`（＝ NULL）と
-        // 一致して「入力中だから書かない」に落ちるため、非 NULL の擬似ハンドルを据える。
+        // Whether the user is editing is decided by a match with the focus window
+        // (`refresh_address_drive_bar`). With the default NULL handle it would match the
+        // `GetFocus()` (= NULL) of a test thread that has no window and fall to "the user is
+        // typing, so do not write", so a non-NULL fake handle is set up.
         let mut address_bar = crate::tests::mocks::MockAddressBar::new();
         address_bar.handle = crate::presentation::keyboard::handlers::test_support::test_hwnd(1);
         state.ui.ui_components.address_bar = Some(Box::new(address_bar));
@@ -630,23 +669,23 @@ mod tests {
             .ui_components
             .address_bar
             .as_ref()
-            .expect("アドレスバーを据えてある")
+            .expect("the address bar is set up")
             .get_path();
         assert_eq!(
             shown,
-            section_display_name(&home).expect("ホームの見出し名が引けること"),
-            "現在地の表示（アドレスバー／パンくず）が旧言語のまま残る"
+            section_display_name(&home).expect("the heading name of Home can be looked up"),
+            "the current location display (address bar / breadcrumb) stays in the old language"
         );
     }
 
-    /// 列ヘッダーの作り直しは**非アクティブなタブにも**届くこと。アクティブなタブだけを直すと、
-    /// タブを切り替えた先に旧言語が残る。
+    /// Rebuilding the column headers reaches **inactive tabs too**. If only the active tab were
+    /// fixed, the old language would remain on the tab one switches to.
     #[test]
     fn language_change_reaches_inactive_tabs() {
         let mut state = create_test_state();
         state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
         let tabs = state.ui.pane_manager.panes[0].tabs.len();
-        assert!(tabs > 1, "前提: タブが 2 つ以上ある");
+        assert!(tabs > 1, "premise: there are 2 or more tabs");
         let views = attach_recording_views(&mut state);
 
         LocaleController::reapply(&mut state);
@@ -655,6 +694,9 @@ mod tests {
             .iter()
             .filter(|c| *c == "update_column_headers")
             .count();
-        assert_eq!(headers, tabs, "全タブの列ヘッダーを作り直していない");
+        assert_eq!(
+            headers, tabs,
+            "the column headers of all tabs were not rebuilt"
+        );
     }
 }

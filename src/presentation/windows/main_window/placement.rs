@@ -1,40 +1,50 @@
-//! ウィンドウ位置の画面外復帰（#1419）。
+//! Recovering a window position that is off screen (#1419).
 //!
-//! 保存済みのウィンドウ矩形（`[window]` の `x` / `y` / `width` / `height`）は、次の起動までに
-//! モニター構成が変わりうる。ノート PC を外部ディスプレイから外した／会議室のプロジェクターを
-//! 抜いた、という日常の操作で、前回の位置が**どのモニターにも載っていない**状態になる。
-//! そのまま `CreateWindowExW` へ渡すと、ウィンドウは見えない場所で生き続けて操作できない。
+//! The saved window rectangle (`x` / `y` / `width` / `height` of `[window]`) can face a changed
+//! monitor configuration by the next launch. Everyday operations such as unplugging a laptop from
+//! an external display or unplugging a meeting-room projector leave the previous position **on no
+//! monitor at all**. If it is passed to `CreateWindowExW` as is, the window lives on in a place
+//! that cannot be seen and cannot be operated.
 //!
-//! ここは「どこに置き直すか」を決める層で、次の 3 つの入口から使う。
+//! This is the layer that decides "where to put it back", and it is used from the following 3
+//! entry points.
 //!
-//! - 起動時（[`restore_saved_placement`] → [`ensure_window_reachable`]）: 窓を作った直後。
-//! - `WM_DISPLAYCHANGE`（[`ensure_window_reachable`]）: 動作中のモニター着脱・解像度変更。
-//! - `center-window` コマンド（[`center_window_on_primary`]）: 手動の復帰手段。
+//! - At launch ([`restore_saved_placement`] → [`ensure_window_reachable`]): right after the
+//!   window is created.
+//! - `WM_DISPLAYCHANGE` ([`ensure_window_reachable`]): monitors plugged or unplugged, or a
+//!   resolution change, while running.
+//! - The `center-window` command ([`center_window_on_primary`]): a manual way to recover.
 //!
-//! # 到達可能性の判定
+//! # Determining reachability
 //!
-//! 「矩形がどれかの作業領域と交差するか」だけでは足りない。下端 1 px だけ載っている窓も、
-//! タイトルバーが上辺の外へ出た窓も交差はするが、**掴んで動かせない**（Windows はドラッグで
-//! 上辺の外へ出せないので、そこにあるのは異常な設定ファイルか構成変更の結果だけ）。
-//! そこで判定対象を**ウィンドウ上端の帯**（[`TITLE_BAND_PX`]）に絞り、その帯が作業領域と
-//! 水平に [`MIN_VISIBLE_WIDTH_PX`] 以上重なることを求める（[`is_reachable`]）。
+//! "Does the rectangle intersect any work area?" is not enough. A window with only its bottom 1 px
+//! showing, and a window whose title bar has gone out past the top edge, both intersect, but
+//! **cannot be grabbed and moved** (Windows cannot drag a window out past the top edge, so
+//! the only way to get there is an abnormal settings file or the result of a configuration
+//! change). So the target of the determination is narrowed to **the band at the top of the
+//! window** ([`TITLE_BAND_PX`]), and that band is required to overlap the work area horizontally
+//! by at least [`MIN_VISIBLE_WIDTH_PX`] ([`is_reachable`]).
 //!
-//! # 座標系 —— 保存値をスクリーン座標として扱わない
+//! # Coordinate systems — do not treat the saved values as screen coordinates
 //!
-//! **判定は必ず `GetWindowRect`（スクリーン座標）に対して行い、設定ファイルの `x` / `y` は
-//! 直接見ない。** 保存値の出どころは `LayoutController::save_config` の `GetWindowPlacement`
-//! の `rcNormalPosition` で、これは**ワークスペース座標**——主モニター作業領域の原点基準
-//! なので、タスクバーを上端／左端に置いた環境ではスクリーン座標と食い違う。判定に持ち込むと
-//! 「作業領域の上端に置いて終了した窓」が毎回画面外と誤判定され、起動のたびに中央へ飛ぶ。
-//! 同じ理由で復元も `SetWindowPos` 系では行わず [`restore_saved_placement`] が
-//! `SetWindowPlacement` を使う（Microsoft も `WINDOWPLACEMENT` の座標は
-//! `GetWindowPlacement` / `SetWindowPlacement` の間でだけ使うよう明記している）。
-//! **この 2 つを守れば座標系の変換は 1 か所も要らない**——原点がどこかを知らずに済む。
+//! **The determination is always made against `GetWindowRect` (screen coordinates), and the
+//! `x` / `y` of the settings file are never looked at directly.** The saved values come from
+//! `rcNormalPosition` of `GetWindowPlacement` in `LayoutController::save_config`, which is in
+//! **workspace coordinates** — relative to the origin of the primary monitor's work area — so
+//! it disagrees with screen coordinates in an environment with the taskbar on the top / left
+//! edge. If it is brought into the determination, "a window that was placed at the top of the
+//! work area and exited" is wrongly judged off screen every time and jumps to the center at
+//! every launch. For the same reason, restoring is not done with the `SetWindowPos` family;
+//! [`restore_saved_placement`] uses `SetWindowPlacement` (Microsoft also states that the
+//! coordinates of `WINDOWPLACEMENT` should be used only between `GetWindowPlacement` and
+//! `SetWindowPlacement`). **If these 2 are followed, no coordinate conversion is needed
+//! anywhere** — there is no need to know where the origin is.
 //!
-//! 判定と移動に出てくる値はすべて仮想スクリーンの**実ピクセル**（マニフェストは
-//! PerMonitorV2）。サイズは前回のモニターの DPI で決まった実ピクセルなので、DPI の違う
-//! モニターへ引き戻すと物理的な大きさは保たれる（見かけの相対サイズは変わる）。作業領域より
-//! 大きい場合は [`centered_in`] がクランプする。
+//! All values appearing in the determination and the move are **real pixels** of the virtual
+//! screen (the manifest is PerMonitorV2). The size is real pixels decided by the DPI of the
+//! previous monitor, so pulling the window back to a monitor with a different DPI keeps its
+//! physical size (its apparent relative size changes). If it is larger than the work area,
+//! [`centered_in`] clamps it.
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -47,25 +57,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-/// 到達可能性を見るウィンドウ上端の帯の高さ（実ピクセル）。タイトルバー 1 本ぶんの目安。
+/// Height of the band at the top of the window checked for reachability (real pixels). A rough
+/// measure of one title bar.
 pub const TITLE_BAND_PX: i32 = 32;
 
-/// 帯が作業領域と重なっていなければならない最小の水平幅（実ピクセル）。
-/// これを下回るとタイトルバーを掴む余地が無く、実質操作できない。
+/// The minimum horizontal width (real pixels) by which the band must overlap the work area.
+/// Below this there is no room to grab the title bar, and the window effectively cannot be
+/// operated.
 pub const MIN_VISIBLE_WIDTH_PX: i32 = 96;
 
-/// モニター構成のスナップショット。
+/// A snapshot of the monitor configuration.
 pub struct Monitors {
-    /// 各モニターの作業領域（`MONITORINFO.rcWork`、スクリーン座標）。
+    /// The work area of each monitor (`MONITORINFO.rcWork`, screen coordinates).
     pub work_areas: Vec<RECT>,
-    /// 主モニターの作業領域。引き戻し先はここで固定する（「いちばん近いモニター」だと
-    /// 構成変更のたびに行き先が変わり、利用者が探す場所を決められない）。
+    /// The work area of the primary monitor. The destination for pulling a window back is fixed
+    /// here (with "the nearest monitor", the destination would change at every configuration
+    /// change, and the user could not decide where to look).
     pub primary: RECT,
 }
 
-// 幅・高さと重なりの計算はすべて飽和演算で行う。壊れた設定ファイル（`x = 2147483647` 等）が
-// `CreateWindowExW` へ渡ると、`GetWindowRect` が極端な矩形を返しうる。素の減算だと debug
-// ビルドでオーバーフロー panic になり、**設定ファイルを手で直すまで起動できない**。
+// All calculations of width, height, and overlap use saturating arithmetic. If a broken settings
+// file (`x = 2147483647`, etc.) is passed to `CreateWindowExW`, `GetWindowRect` can return an
+// extreme rectangle. With plain subtraction a debug build panics on overflow, and **the app
+// cannot start until the settings file is fixed by hand**.
 fn width_of(rect: &RECT) -> i32 {
     rect.right.saturating_sub(rect.left)
 }
@@ -74,10 +88,10 @@ fn height_of(rect: &RECT) -> i32 {
     rect.bottom.saturating_sub(rect.top)
 }
 
-/// `rect` のタイトルバー帯が、いずれかの作業領域から掴める位置にあるか。
+/// Whether the title bar band of `rect` is at a position that can be grabbed from some work area.
 ///
-/// `work_areas` が空（列挙に失敗）のときは `true`（＝補正しない）。モニター構成が分からない
-/// まま動かすと、正常な位置の窓まで動かしてしまう。
+/// When `work_areas` is empty (enumeration failed) this is `true` (i.e. no correction). Moving
+/// without knowing the monitor configuration would move even a window at a normal position.
 pub fn is_reachable(rect: &RECT, work_areas: &[RECT]) -> bool {
     if work_areas.is_empty() {
         return true;
@@ -87,7 +101,8 @@ pub fn is_reachable(rect: &RECT, work_areas: &[RECT]) -> bool {
     if rect_width <= 0 || rect_height <= 0 {
         return false;
     }
-    // 幅が閾値に満たない窓（壊れた設定ファイル）でも、全幅が見えていれば掴めるとみなす。
+    // Even a window narrower than the threshold (a broken settings file) is considered
+    // grabbable if its full width is visible.
     let needed = MIN_VISIBLE_WIDTH_PX.min(rect_width);
     let band_bottom = rect.top.saturating_add(TITLE_BAND_PX.min(rect_height));
 
@@ -103,7 +118,8 @@ pub fn is_reachable(rect: &RECT, work_areas: &[RECT]) -> bool {
     })
 }
 
-/// `width` × `height` を `work` の中央へ置いた矩形。`work` に収まらないサイズはクランプする。
+/// The rectangle with `width` × `height` placed at the center of `work`. A size that does not fit
+/// in `work` is clamped.
 pub fn centered_in(width: i32, height: i32, work: &RECT) -> RECT {
     let work_w = width_of(work).max(1);
     let work_h = height_of(work).max(1);
@@ -119,22 +135,26 @@ pub fn centered_in(width: i32, height: i32, work: &RECT) -> RECT {
     }
 }
 
-/// `rect` が `work` の中央に無ければ、**いまの大きさで**中央へ置き直した矩形を返す。
+/// If `rect` is not at the center of `work`, returns the rectangle placed back at the center
+/// **with its current size**.
 ///
-/// DPI の異なるモニターへ移すと、Windows は `WM_DPICHANGED` でウィンドウの大きさを付け替える。
-/// 移動前の大きさで計算した中央位置は、その付け替えのぶんだけずれる（実測: 96 DPI の副モニターに
-/// あった 900x700 の窓を 144 DPI の主モニター中央 (1470, 694) へ送ると、大きさが 1350x1050 に
-/// なって左上はそのまま＝中央から 225 px ずれる）。移動は同期なので、戻ってきた大きさで
-/// もう一度だけ取り直せば収束する（2 回目は同じモニター内の移動なので DPI は変わらない）。
+/// When a window is moved to a monitor with a different DPI, Windows changes the window size via
+/// `WM_DPICHANGED`. A center position calculated with the size before the move is off by that
+/// change (measured: sending a 900x700 window that was on a 96 DPI secondary monitor to the
+/// center (1470, 694) of a 144 DPI primary monitor changes its size to 1350x1050 with the
+/// top-left unchanged, i.e. 225 px off the center). The move is synchronous, so taking the
+/// position again once with the size that comes back converges (the 2nd time it is a move within
+/// the same monitor, so the DPI does not change).
 pub fn recentered(rect: &RECT, work: &RECT) -> Option<RECT> {
     let target = centered_in(width_of(rect), height_of(rect), work);
     (target.left != rect.left || target.top != rect.top).then_some(target)
 }
 
-/// `rect` が到達可能ならそのまま（`None`）、そうでなければ主モニター中央へ寄せた矩形を返す。
+/// If `rect` is reachable, leaves it as is (`None`); otherwise returns the rectangle moved to the
+/// center of the primary monitor.
 ///
-/// 補正の有無を戻り値の形で表すのは、呼び出し側が「動かした」ときだけログを出したり
-/// `SetWindowPos` を呼んだりできるようにするため。
+/// Whether a correction was made is expressed in the shape of the return value so that the
+/// caller can write a log or call `SetWindowPos` only when it "moved" the window.
 pub fn ensure_reachable(rect: &RECT, monitors: &Monitors) -> Option<RECT> {
     if is_reachable(rect, &monitors.work_areas) {
         return None;
@@ -163,11 +183,13 @@ unsafe extern "system" fn enum_monitor_proc(
             monitors.primary = mi.rcWork;
         }
     }
-    // 途中で打ち切らない（全モニターを見ないと「どこにも載っていない」を判定できない）。
+    // Do not cut off partway (unless every monitor is looked at, "on no monitor at all" cannot
+    // be determined).
     BOOL(1)
 }
 
-/// 現在のモニター構成を取得する。1 台も取れなければ `None`（呼び出し側は何もしない）。
+/// Gets the current monitor configuration. If not even one monitor can be obtained, returns
+/// `None` (the caller does nothing).
 pub fn query_monitors() -> Option<Monitors> {
     let mut monitors = Monitors {
         work_areas: Vec::new(),
@@ -184,45 +206,54 @@ pub fn query_monitors() -> Option<Monitors> {
     if monitors.work_areas.is_empty() {
         return None;
     }
-    // `MONITORINFOF_PRIMARY` が取れなかった場合の保険。主が分からなくても、列挙できた
-    // どれかへ引き戻すほうが画面外に置き去るよりよい。
+    // A safeguard for when `MONITORINFOF_PRIMARY` could not be obtained. Even if the primary is
+    // unknown, pulling the window back to any one of the enumerated monitors is better than
+    // leaving it off screen.
     if width_of(&monitors.primary) <= 0 || height_of(&monitors.primary) <= 0 {
         monitors.primary = monitors.work_areas[0];
     }
     Some(monitors)
 }
 
-/// 保存済みの `[window]` の矩形を、作ったばかりの窓へ**保存したときと同じ座標系で**戻す。
+/// Restores the saved `[window]` rectangle to the just-created window **in the same coordinate
+/// system it was saved in**.
 ///
-/// 保存側（`LayoutController::save_config`）は `GetWindowPlacement` の `rcNormalPosition` を
-/// 書いている。同じ構造体を `SetWindowPlacement` へ返せば、その座標がスクリーン座標なのか
-/// ワークスペース座標なのかを**こちらが知らなくても**往復が閉じる。`CreateWindowExW` や
-/// `SetWindowPos` に渡すとタスクバーが上端／左端にある環境で原点ぶんずれ、Microsoft の言う
-/// 「ウィンドウが起動のたびに画面を這い上がる」になる。
+/// The saving side (`LayoutController::save_config`) writes `rcNormalPosition` of
+/// `GetWindowPlacement`. If the same structure is returned to `SetWindowPlacement`, the round
+/// trip closes **even if we do not know** whether those coordinates are screen coordinates or
+/// workspace coordinates. Passing it to `CreateWindowExW` or `SetWindowPos` shifts it by the
+/// origin in an environment with the taskbar on the top / left edge, producing what Microsoft
+/// calls "the window creeps up the screen at every launch".
 ///
-/// 最大化状態の復元はここでは行わない（呼び出し側が `ShowWindow` で行う既存の経路のまま）。
-/// `showCmd` に `SW_SHOWMAXIMIZED` を入れると `ptMaxPosition` の扱いまで抱え込むことになり、
-/// 「復元位置を戻す」というこの関数の役割から外れる。
+/// Restoring the maximized state is not done here (it stays on the existing route where the
+/// caller does it with `ShowWindow`). Putting `SW_SHOWMAXIMIZED` in `showCmd` would also take
+/// on the handling of `ptMaxPosition`, which is outside the role of this function, "put back the
+/// restore position".
 ///
-/// # 保存位置が画面外だったことの検出
+/// # Detecting that the saved position was off screen
 ///
-/// `SetWindowPlacement` は画面外の矩形を**そのまま受け付けず、画面内へ寄せる**（実測: 保存値
-/// `(-30000, -30000)` は主モニターの左上 `(0, 0)` に着地した）。つまり復元後の窓は既に
-/// 「どこかのモニターに載っている」状態で、[`ensure_window_reachable`] の判定には引っかからない。
+/// `SetWindowPlacement` **does not accept an off-screen rectangle as is; it pulls it into the
+/// screen** (measured: the saved value `(-30000, -30000)` landed at the top-left `(0, 0)` of the
+/// primary monitor). That is, the restored window is already "on some monitor" and does not get
+/// caught by the determination of [`ensure_window_reachable`].
 ///
-/// そこで復元後に `GetWindowPlacement` を読み直し、**要求した `rcNormalPosition` の左上と
-/// 違っていれば OS が寄せた＝保存位置はどのモニターにも載っていなかった**と判定して、改めて
-/// 主モニター中央へ置き直す。比較はワークスペース座標どうしなので、ここでも座標系の変換は要らない。
-/// 大きさ（`right` / `bottom`）は比べない——最小サイズ（`WM_GETMINMAXINFO`）で広げられただけの
-/// 場合まで「画面外だった」と読んでしまうため。
+/// So after restoring, `GetWindowPlacement` is read again, and **if the top-left differs from
+/// the requested `rcNormalPosition`, the OS moved it, i.e. the saved position was on no monitor
+/// at all**, and the window is put back at the center of the primary monitor once more. The
+/// comparison is between workspace coordinates, so no coordinate conversion is needed here either.
+/// The size (`right` / `bottom`) is not compared — it would read even a window that was merely
+/// enlarged by the minimum size (`WM_GETMINMAXINFO`) as "was off screen".
 ///
-/// `show_cmd` は `SetWindowPlacement` が内部で `ShowWindow` に渡す値。通常起動は
-/// `SW_SHOWNORMAL`、トレイ格納状態で建てる `--tray` 起動（#2191）は `SW_HIDE`——`showCmd` を
-/// 通さない形が無いので、ここで隠したまま矩形だけを戻す。**隠したまま建てる窓では上の
-/// 「主モニター中央へ置き直す」を行わない**——[`center_window_on_primary`] は最大化中なら
-/// `SW_RESTORE`（表示してしまう）し、隠れた最大化窓（`WS_MAXIMIZE` スタイルで建てる。`showCmd`
-/// は `SW_HIDE` を返す）ならスタイルを残したまま通常サイズの矩形へ動かす。OS が寄せた位置は
-/// 既にどこかのモニターに載っているので、そのまま受け入れてログだけ残す。
+/// `show_cmd` is the value that `SetWindowPlacement` passes to `ShowWindow` internally. A normal
+/// launch uses `SW_SHOWNORMAL`, and a `--tray` launch (#2191), which builds the window in the
+/// tray-stored state, uses `SW_HIDE` — there is no form that does not go through `showCmd`, so
+/// only the rectangle is put back here while the window stays hidden. **For a window built
+/// hidden, the "put back at the center of the primary monitor" above is not done** —
+/// [`center_window_on_primary`] does `SW_RESTORE` (which would show the window) if it is
+/// maximized, and for a hidden maximized window (built with the `WS_MAXIMIZE` style; `showCmd`
+/// returns `SW_HIDE`) it moves it to a rectangle of normal size while keeping the style. The
+/// position the OS moved it to is already on some monitor, so it is accepted as is and only a log
+/// is left.
 pub fn restore_saved_placement(
     hwnd: HWND,
     x: i32,
@@ -244,7 +275,7 @@ pub fn restore_saved_placement(
         ..Default::default()
     };
     if let Err(e) = unsafe { SetWindowPlacement(hwnd, &placement) } {
-        log::warn!("保存されたウィンドウ位置の復元に失敗: {e:?}");
+        log::warn!("Failed to restore the saved window position: {e:?}");
         return;
     }
     let Some(restored) = window_placement(hwnd) else {
@@ -257,27 +288,29 @@ pub fn restore_saved_placement(
     }
     if show_cmd == SW_HIDE {
         log::warn!(
-            "保存されたウィンドウ位置がどのモニターにも載っていない。隠したまま建てる窓なので \
-             OS が寄せた位置をそのまま使う: {requested:?} -> {:?}",
+            "The saved window position is on no monitor. The window is built hidden, so the \
+             position the OS moved it to is used as is: {requested:?} -> {:?}",
             restored.rcNormalPosition
         );
         return;
     }
     log::warn!(
-        "保存されたウィンドウ位置がどのモニターにも載っていないため主モニター中央へ復帰: \
-         {requested:?} -> OS が {:?} へ寄せた",
+        "The saved window position is on no monitor, so returning to the center of the primary \
+         monitor: {requested:?} -> the OS moved it to {:?}",
         restored.rcNormalPosition
     );
     center_window_on_primary(hwnd);
 }
 
-/// `hwnd` が画面外なら主モニター中央へ引き戻す。
+/// If `hwnd` is off screen, pulls it back to the center of the primary monitor.
 ///
-/// 入口は起動直後（[`restore_saved_placement`] の後）と `WM_DISPLAYCHANGE`。判定は
-/// `GetWindowRect` が返す**スクリーン座標**に対して行うので、設定ファイルの座標系に依存しない。
+/// The entry points are right after launch (after [`restore_saved_placement`]) and
+/// `WM_DISPLAYCHANGE`. The determination is made against the **screen coordinates** returned by
+/// `GetWindowRect`, so it does not depend on the coordinate system of the settings file.
 ///
-/// 最大化・最小化中は何もしない。最大化された窓は必ずどこかのモニターへ載っており、
-/// 復元位置の面倒は次の復元時（＝この関数がまた呼ばれる機会）に見ればよい。
+/// Nothing is done while maximized or minimized. A maximized window is always on some monitor,
+/// and the restore position can be looked after at the next restore (i.e. the next time this
+/// function is called).
 pub fn ensure_window_reachable(hwnd: HWND) {
     let Some(monitors) = query_monitors() else {
         return;
@@ -297,20 +330,23 @@ pub fn ensure_window_reachable(hwnd: HWND) {
         return;
     };
     log::warn!(
-        "ウィンドウがどのモニターにも載っていないため主モニター中央へ移動: {rect:?} -> {target:?}"
+        "The window is on no monitor, so moving it to the primary monitor center: {rect:?} -> {target:?}"
     );
     move_and_center(hwnd, &target, &monitors.primary);
 }
 
-/// カスケードのずらし幅。単位は `rcNormalPosition` のもの（保存値と同じ）。Explorer / Files の
-/// 新規窓と同程度。実測（#798、主モニター 150%）では画面上 27px＝40 DIP ずれた——
-/// `SetWindowPlacement` へ渡す値は保存値と同じ規則で扱われるので、物理 px を期待しない。
+/// The cascade offset. The unit is that of `rcNormalPosition` (the same as the saved values). On
+/// par with new windows in Explorer / Files. In a measurement (#798, primary monitor at 150%) it
+/// was shifted by 27px on screen = 40 DIP — the value passed to `SetWindowPlacement` is handled
+/// by the same rule as the saved values, so do not expect physical px.
 pub const CASCADE_OFFSET_PX: i32 = 40;
 
-/// `source` の**通常時の矩形**を右下へ [`CASCADE_OFFSET_PX`] ずらした矩形を返す（#798）。
+/// Returns the rectangle of the **normal-state rectangle** of `source` shifted down and to the
+/// right by [`CASCADE_OFFSET_PX`] (#798).
 ///
-/// 純粋関数。画面内へ収める判断は含めない——建てた後に [`ensure_window_reachable`] が
-/// 見る（元の窓がモニターの端にあっても、新しい窓が消えるのはそれで防げる）。
+/// A pure function. It does not include a decision to fit the result on screen —
+/// [`ensure_window_reachable`] looks at that after the window is built (even if the original
+/// window is at the edge of a monitor, that prevents the new window from disappearing).
 pub fn cascaded(source: &RECT) -> RECT {
     RECT {
         left: source.left + CASCADE_OFFSET_PX,
@@ -320,22 +356,24 @@ pub fn cascaded(source: &RECT) -> RECT {
     }
 }
 
-/// 新しい窓を `source` からカスケードで置くときの `(x, y, width, height)`。
+/// The `(x, y, width, height)` for placing a new window cascaded from `source`.
 ///
-/// **ワークスペース座標**（`GetWindowPlacement` の `rcNormalPosition`）で返す。使う側は
-/// 保存値と同じく [`restore_saved_placement`]（`SetWindowPlacement`）へ渡すこと——
-/// `CreateWindowExW` / `SetWindowPos` にそのまま渡すと、タスクバーを上端／左端に置いた
-/// 環境でその厚みぶんずれる（モジュール冒頭の「座標系」節）。`rcNormalPosition` を採るのは
-/// 元の窓が最大化中でも「復元したときの大きさ」で建てるため。矩形が取れない（壊れた窓）
-/// なら `None`。
+/// Returned in **workspace coordinates** (`rcNormalPosition` of `GetWindowPlacement`). The user
+/// of this should pass it to [`restore_saved_placement`] (`SetWindowPlacement`), as with the
+/// saved values — passing it directly to `CreateWindowExW` / `SetWindowPos` shifts it by the
+/// thickness of the taskbar in an environment with the taskbar on the top / left edge (the
+/// "Coordinate systems" section at the top of the module). `rcNormalPosition` is taken so that
+/// even if the original window is maximized, the new one is built at "the size when restored".
+/// `None` if the rectangle cannot be obtained (a broken window).
 pub fn cascade_from(source: HWND) -> Option<(i32, i32, i32, i32)> {
     let r = cascaded(&window_placement(source)?.rcNormalPosition);
     Some((r.left, r.top, width_of(&r), height_of(&r)))
 }
 
-/// 主モニターの作業領域中央へ移動する（`center-window` コマンド）。
+/// Moves to the center of the primary monitor's work area (the `center-window` command).
 ///
-/// 最大化・最小化中は先に復元する。「中央へ」と言われて最大化のままでは何も起きないため。
+/// While maximized or minimized, it is restored first. Because if told "to the center" and left
+/// maximized, nothing would happen.
 pub fn center_window_on_primary(hwnd: HWND) {
     let Some(monitors) = query_monitors() else {
         return;
@@ -355,8 +393,8 @@ pub fn center_window_on_primary(hwnd: HWND) {
     move_and_center(hwnd, &target, &monitors.primary);
 }
 
-/// `target` へ移動し、DPI 差でウィンドウの大きさが付け替わったら一度だけ中央を取り直す
-/// （[`recentered`] 参照）。
+/// Moves to `target`, and if the window size changed because of a DPI difference, takes the
+/// center again once (see [`recentered`]).
 fn move_and_center(hwnd: HWND, target: &RECT, work: &RECT) {
     move_window(hwnd, target);
     let Some(after) = window_rect(hwnd) else {
@@ -400,7 +438,7 @@ fn move_window(hwnd: HWND, rect: &RECT) {
 mod tests {
     use super::*;
 
-    /// 1920x1080 の主モニター（タスクバーぶん下端 40px を除いた作業領域）。
+    /// A 1920x1080 primary monitor (the work area excluding 40px at the bottom for the taskbar).
     fn primary() -> RECT {
         RECT {
             left: 0,
@@ -410,7 +448,7 @@ mod tests {
         }
     }
 
-    /// 主の右隣に置いた副モニター（1600x900）。
+    /// A secondary monitor (1600x900) placed to the right of the primary.
     fn secondary_right() -> RECT {
         RECT {
             left: 1920,
@@ -420,7 +458,7 @@ mod tests {
         }
     }
 
-    /// 主の左隣に置いた副モニター（座標が負になる配置）。
+    /// A secondary monitor placed to the left of the primary (a layout with negative coordinates).
     fn secondary_left() -> RECT {
         RECT {
             left: -1600,
@@ -447,37 +485,40 @@ mod tests {
     #[test]
     fn windows_on_real_secondary_monitors_are_not_flagged() {
         let works = [primary(), secondary_right(), secondary_left()];
-        // 右の副モニター。
+        // The right secondary monitor.
         assert!(is_reachable(&rect(2000, 50, 1024, 768), &works));
-        // 左の副モニター（負座標）。
+        // The left secondary monitor (negative coordinates).
         assert!(is_reachable(&rect(-1500, 50, 1024, 768), &works));
     }
 
     #[test]
     fn window_left_on_a_detached_monitor_is_flagged() {
-        // 副モニターが 1 台になった構成へ、以前 右の副モニターにいた窓の座標を持ち込む。
+        // Bring the coordinates of a window that used to be on the right secondary monitor into a
+        // configuration with only the primary monitor.
         assert!(!is_reachable(&rect(2000, 50, 1024, 768), &[primary()]));
-        // 左の副モニターにいた場合（負座標）。
+        // The case where it was on the left secondary monitor (negative coordinates).
         assert!(!is_reachable(&rect(-1500, 50, 1024, 768), &[primary()]));
     }
 
     #[test]
     fn window_whose_title_bar_is_above_the_work_area_is_flagged() {
-        // 高さ 768 の窓の下端 20px だけが作業領域に入る位置。矩形としては交差しているが、
-        // タイトルバーは上辺の外なのでドラッグで戻せない。
+        // A position where only the bottom 20px of a window of height 768 is in the work area.
+        // As rectangles they intersect, but the title bar is outside the top edge, so it cannot
+        // be dragged back.
         let r = rect(400, -748, 1024, 768);
         assert!(
             r.bottom > primary().top,
-            "前提: 矩形自体は作業領域と交差する"
+            "Premise: the rectangle itself intersects the work area"
         );
         assert!(!is_reachable(&r, &[primary()]));
     }
 
     #[test]
     fn window_with_only_a_sliver_on_screen_is_flagged() {
-        // 左端 40px だけが主モニターへ入る位置（MIN_VISIBLE_WIDTH_PX 未満）。
+        // A position where only the left 40px enters the primary monitor (less than
+        // MIN_VISIBLE_WIDTH_PX).
         assert!(!is_reachable(&rect(1880, 100, 1024, 768), &[primary()]));
-        // 閾値ちょうどなら掴める。
+        // Exactly at the threshold, it can be grabbed.
         assert!(is_reachable(&rect(1824, 100, 1024, 768), &[primary()]));
     }
 
@@ -491,7 +532,8 @@ mod tests {
 
     #[test]
     fn centering_is_relative_to_the_work_area_origin() {
-        // 下端タスクバーではなく上端タスクバー（作業領域の原点が (0, 40)）の構成。
+        // A configuration with the taskbar on the top edge, not the bottom (the work area's
+        // origin is at (0, 40)).
         let work = RECT {
             left: 0,
             top: 40,
@@ -505,26 +547,28 @@ mod tests {
 
     #[test]
     fn correction_centers_on_the_primary_monitor_and_keeps_the_size() {
-        // 主モニターを列挙の先頭に置かない。`primary` ではなく `work_areas[0]` を使う実装だと
-        // ここで行き先が副モニターへずれる。
+        // Do not put the primary monitor at the head of the enumeration. An implementation that
+        // uses `work_areas[0]` instead of `primary` would shift the destination to the secondary
+        // monitor here.
         let monitors = Monitors {
             work_areas: vec![secondary_right(), primary()],
             primary: primary(),
         };
         let fixed = ensure_reachable(&rect(-5000, 50, 1024, 768), &monitors)
-            .expect("画面外なので補正されるはず");
+            .expect("it is off screen, so it should be corrected");
         assert_eq!(width_of(&fixed), 1024);
         assert_eq!(height_of(&fixed), 768);
         assert!(is_reachable(&fixed, &monitors.work_areas));
-        // 引き戻し先は「いちばん近いモニター」ではなく主モニター。
+        // The destination for pulling back is the primary monitor, not "the nearest monitor".
         assert_eq!(fixed.left, (1920 - 1024) / 2);
         assert_eq!(fixed.top, (1040 - 768) / 2);
     }
 
     #[test]
     fn dpi_change_during_the_move_is_corrected_by_a_second_pass() {
-        // 実測（主 144 DPI / 副 96 DPI）: 副モニターの 900x700 の窓を主モニター中央
-        // (1470, 694) へ送ると、`WM_DPICHANGED` で 1350x1050 に付け替わり左上はそのまま残る。
+        // Measured (primary 144 DPI / secondary 96 DPI): sending a 900x700 window on the secondary
+        // monitor to the primary monitor's center (1470, 694) changes it to 1350x1050 via
+        // `WM_DPICHANGED` while the top-left stays as is.
         let after = RECT {
             left: 1470,
             top: 694,
@@ -537,13 +581,13 @@ mod tests {
             right: 3840,
             bottom: 2088,
         };
-        let fixed = recentered(&after, &work).expect("中央からずれているので取り直すはず");
+        let fixed = recentered(&after, &work).expect("off center, so it should be re-centered");
         assert_eq!(fixed.left, (3840 - 1350) / 2);
         assert_eq!(fixed.top, (2088 - 1050) / 2);
-        // 大きさは変えない（取り直すのは位置だけ）。
+        // The size is not changed (only the position is taken again).
         assert_eq!(width_of(&fixed), 1350);
         assert_eq!(height_of(&fixed), 1050);
-        // 取り直した位置ではもう動かない＝2 回目で収束する。
+        // It no longer moves at the re-taken position, i.e. it converges on the 2nd pass.
         assert!(recentered(&fixed, &work).is_none());
     }
 
@@ -558,14 +602,16 @@ mod tests {
 
     #[test]
     fn no_correction_when_monitors_cannot_be_enumerated() {
-        // 列挙に失敗した状態で動かすと、正常な位置の窓まで動かしてしまう。
+        // Moving with a failed enumeration would move even a window at a normal position.
         assert!(is_reachable(&rect(-30000, -30000, 1024, 768), &[]));
     }
 
-    /// 極端な矩形（壊れた設定ファイルが `CreateWindowExW` まで届いた場合）でも panic しない。
+    /// No panic even for an extreme rectangle (when a broken settings file reaches
+    /// `CreateWindowExW`).
     ///
-    /// 重なりや幅の計算を素の減算で書くと debug ビルドでオーバーフロー panic になり、
-    /// **設定ファイルを手で直すまで起動できない**。
+    /// If the overlap and width calculations were written with plain subtraction, a debug build
+    /// would panic on overflow, and **the app could not start until the settings file is fixed
+    /// by hand**.
     #[test]
     fn extreme_rects_do_not_overflow() {
         let extremes = [
@@ -593,7 +639,8 @@ mod tests {
             primary: primary(),
         };
         for r in extremes {
-            // 判定・補正・中央取り直しのどれも panic しない。補正されたなら掴める位置になる。
+            // None of the determination, correction, or re-centering panics. If corrected, the
+            // result is at a grabbable position.
             if let Some(fixed) = ensure_reachable(&r, &monitors) {
                 assert!(is_reachable(&fixed, &monitors.work_areas), "{fixed:?}");
                 assert!(recentered(&fixed, &monitors.primary).is_none(), "{fixed:?}");
@@ -607,9 +654,10 @@ mod tests {
             work_areas: vec![primary()],
             primary: primary(),
         };
-        // 幅ゼロ・完全に画面外という「あり得ない」値でも、必ず掴める矩形になる。
+        // Even an "impossible" value of zero width and completely off screen always ends up as a
+        // grabbable rectangle.
         let fixed = ensure_reachable(&rect(-30000, -30000, 0, 0), &monitors)
-            .expect("画面外なので補正されるはず");
+            .expect("it is off screen, so it should be corrected");
         assert!(is_reachable(&fixed, &monitors.work_areas));
     }
 }

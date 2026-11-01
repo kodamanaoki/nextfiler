@@ -5,14 +5,15 @@ use std::time::Instant;
 pub struct SearchController;
 
 impl SearchController {
-    // ========== インクリメンタルサーチ ==========
+    // ========== Incremental search ==========
 
-    /// 検索モードを開始し、最初の文字を設定。
+    /// Starts the search mode and sets the first character.
     ///
-    /// **一致方式・マークサーチの一時切り替え（#2293）は `reset_session_overrides` を呼ばず、
-    /// またぐ**——検索中に別の文字で始め直した（クエリが空振りしてリセットされた）だけでは
-    /// 「その検索」が終わったことにならない。一時切り替えが config の既定へ戻るのは
-    /// [`end_search`](Self::end_search) だけ。
+    /// **The temporary switches of the match method and the mark search (#2293) are carried
+    /// across, without calling `reset_session_overrides`** — merely starting over with another
+    /// character during a search (the query missed and was reset) does not mean "that search" has
+    /// ended. The temporary switches return to the config default only in
+    /// [`end_search`](Self::end_search).
     pub fn start_search(
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,
@@ -22,7 +23,8 @@ impl SearchController {
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
         state.ui.search_state.is_searching = true;
-        // 辞書は `Arc` で取り出してから渡す。`search_state` の可変借用と同居させるため。
+        // The dictionary is taken out as an `Arc` and then passed, so that it can coexist with the
+        // mutable borrow of `search_state`.
         let dict = state.ui.migemo.dictionary();
         state.ui.search_state.set_query(c.to_string(), dict);
         state.ui.search_state.last_input = Instant::now();
@@ -39,15 +41,15 @@ impl SearchController {
         }
     }
 
-    /// 検索モードを終了
+    /// Ends the search mode.
     pub fn end_search(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
         use crate::presentation::constants::timer;
         use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 
         state.ui.search_state.is_searching = false;
         state.ui.search_state.clear_query();
-        // 一致方式・マークサーチはその検索だけの一時状態（#2293）。次の検索は config の値から
-        // 始まる。
+        // The match method and the mark search are temporary state of that search only (#2293).
+        // The next search starts from the config values.
         state.ui.search_state.reset_session_overrides();
         state.ui.search_state.last_match_index = None;
         state.ui.search_state.origin_view = None;
@@ -56,34 +58,38 @@ impl SearchController {
             let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
         }
         Self::sync_highlight(state);
-        // Part 0 は検索中かどうかから合成される（#2315）。検索表示を消すのは終了そのものの
-        // 仕事で、呼び出し元それぞれの後始末に任せない。
+        // Part 0 is composed from whether a search is in progress (#2315). Removing the search
+        // display is the job of the ending itself, and is not left to the cleanup of each caller.
         super::StatusUiController::update_status_info(state);
     }
 
-    /// アクティブビューが検索を始めたビューから変わっていたら検索を終える（#2296）。
+    /// Ends the search if the active view has changed from the view the search was started in
+    /// (#2296).
     ///
-    /// キーボードでのタブ / ペイン切り替えは打鍵が検索を終えてから移るが、マウスでの切り替えは
-    /// 打鍵を通らないので、切り替えの合流点（`PanelHost::url_changed` とホームビューの
-    /// `HVN_GOT_FOCUS`）からこれを呼ぶ。`url_changed` は同じビューの再列挙でも呼ばれるため、
-    /// 呼ばれたことではなく**ビューの同一性**で判定する。
+    /// With a keyboard tab / pane switch the keystroke ends the search before moving, but a mouse
+    /// switch does not go through a keystroke, so this is called from the merge points of
+    /// switching (`PanelHost::url_changed` and the `HVN_GOT_FOCUS` of the Home view).
+    /// `url_changed` is also called on a re-listing of the same view, so the decision is made by
+    /// the **identity of the view**, not by having been called.
     pub fn end_search_if_active_view_changed(
         state: &mut WindowState,
         window: windows::Win32::Foundation::HWND,
     ) {
-        // 検索元が分からない（`start_search` を通らずに検索中になった）ときは判定を見送る。
-        // `None` と比べると、同じビューの再列挙の `url_changed` だけで検索が切れる。
+        // When the origin of the search is unknown (it became searching without going through
+        // `start_search`), the decision is skipped. If compared against `None`, the search would
+        // be cut off by the `url_changed` of a re-listing of the same view alone.
         let Some(origin) = state.ui.search_state.origin_view else {
             return;
         };
         if !state.ui.search_state.is_searching || Self::active_view_id(state) == Some(origin) {
             return;
         }
-        // 状態バー（検索中はクエリを表示している）は `end_search` が件数表示へ戻す（#2315）。
+        // The status bar (showing the query during a search) is returned to the count display by
+        // `end_search` (#2315).
         Self::end_search(state, window);
     }
 
-    /// アクティブペインのアクティブタブの `view_id`。
+    /// The `view_id` of the active tab of the active pane.
     fn active_view_id(state: &WindowState) -> Option<crate::application::roles_updater::ViewId> {
         state
             .ui
@@ -93,18 +99,20 @@ impl SearchController {
             .map(|pane| pane.active_tab().view_id)
     }
 
-    /// 一致範囲ハイライト（#1469 M2）の照合器を全ビューへ配る。
+    /// Distributes the matcher for the matched-range highlight (#1469 M2) to all views.
     ///
-    /// **アクティブペインのアクティブタブだけ**が現在の照合器を受け取り、それ以外（検索して
-    /// いない・非アクティブペイン・非アクティブタブ）は `None` になる。`set_search_highlight`
-    /// が変化時だけ再描画へ落とすので、状態が動いていなくても全ビューへ毎回配ってよい。
+    /// **Only the active tab of the active pane** receives the current matcher, and the others
+    /// (not searching, an inactive pane, an inactive tab) get `None`. `set_search_highlight`
+    /// falls to a redraw only on a change, so it may be distributed to all views every time even
+    /// if the state has not moved.
     ///
-    /// 呼び出しは perform_search_and_jump（前方/後方）・end_search・
-    /// on_migemo_dictionary_loaded の fallback 分岐の 4 か所と、設定の再適用で一致方式を
-    /// 変えたとき（照合器が組み直る）、マークサーチのトグル（reconcile_search_cursor_after_toggle
-    /// 経由、#2293 M2）に限る。クエリ変更後の走査は必ず前方/後方の走査 2 本の
-    /// どちらかを通り、検索の終了はすべて end_search を通る。マウスでのタブ / ペイン切り替えも
-    /// end_search_if_active_view_changed から end_search を通る（#2296）。
+    /// It is called only from the 4 places perform_search_and_jump (forward/backward), end_search
+    /// and the fallback branch of on_migemo_dictionary_loaded, plus when the match method is
+    /// changed by re-applying the settings (the matcher is rebuilt) and the toggle of the mark
+    /// search (via reconcile_search_cursor_after_toggle, #2293 M2). A scan after a query change
+    /// always goes through one of the 2 scans, forward/backward, and every end of a search goes
+    /// through end_search. A tab / pane switch with the mouse also goes through end_search, from
+    /// end_search_if_active_view_changed (#2296).
     pub fn sync_highlight(state: &mut WindowState) {
         let active_pane = state.ui.pane_manager.active_pane_index();
         let is_searching = state.ui.search_state.is_searching;
@@ -122,9 +130,10 @@ impl SearchController {
         }
     }
 
-    /// タイマーを張り直す（`SEARCH_TIMER_ID` / `SEARCH_RESET_TIMEOUT`、#2293）。
+    /// Restarts the timer (`SEARCH_TIMER_ID` / `SEARCH_RESET_TIMEOUT`, #2293).
     ///
-    /// 検索中の全ての操作（文字入力・次/前項目・全マーク・トグル系）が同じタイマーを共有する。
+    /// All operations during a search (character input, next/previous item, mark all, the toggles)
+    /// share the same timer.
     pub fn restart_timer(window: windows::Win32::Foundation::HWND) {
         use crate::presentation::constants::{time, timer};
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
@@ -138,15 +147,18 @@ impl SearchController {
         }
     }
 
-    /// 検索中の状態バー Part 0 の文字列（#2293 / #2315）。
+    /// The string of status bar Part 0 during a search (#2293 / #2315).
     ///
-    /// 既定（Prefix・全項目）は従来どおり `status-search`。一致方式が Substring、または
-    /// マークサーチ中は、その旨のタグを `status-search-tagged` へ差し込む。
+    /// The default (Prefix, all items) is `status-search` as before. When the match method is
+    /// Substring, or during a mark search, the tag to that effect is inserted into
+    /// `status-search-tagged`.
     ///
-    /// **ここは組み立てるだけで書かない。** 書き込みは Part 0 の合成
-    /// （`StatusUiController::status_part0_text`）が検索中にこれを返す形の 1 か所だけ。
-    /// サーチ側が直接書くと、一覧の選択変更通知（次の `WM_PAINT` 出口で遅れて届く）や非同期の
-    /// 完了通知が件数表示で上書きし、検索中なのにクエリが消える（#2315）。
+    /// **This only assembles and does not write.** The write is in a single place only: the
+    /// composition of Part 0 (`StatusUiController::status_part0_text`) returns this during a
+    /// search. If the search side wrote directly, the selection change notification of the file
+    /// list (which arrives late at the next `WM_PAINT` exit) or an asynchronous completion
+    /// notification would overwrite it with the count display, and the query would disappear
+    /// although a search is in progress (#2315).
     pub fn search_status_text(state: &WindowState) -> String {
         let query = state.ui.search_state.query().to_string();
         let substring = state.ui.search_state.match_mode()
@@ -171,14 +183,16 @@ impl SearchController {
         )
     }
 
-    /// 表示名が現在の該当条件に一致するか（`Ctrl+Space` の全マーク・走査・現在項目チェックの
-    /// 共通判定、#2293）。マークサーチ中はチェック済みの行だけを該当とする。
+    /// Whether the display name matches the current hit condition (the common decision for the
+    /// mark-all of `Ctrl+Space`, the scan and the current item check; #2293). During a mark search
+    /// only checked rows count as hits.
     ///
-    /// **インクリメンタルサーチのすべての該当判定はここを通す。** 規則自体の定義は
-    /// [`IncrementalMatcher::is_hit`](crate::application::incremental_matcher::IncrementalMatcher::is_hit)
-    /// にあり、ここはその呼び出し元の 1 つ（一覧ビューのスクロールマーカー、#2294 が別の呼び出し元）。
-    /// `SearchState::matches` を直接呼ぶ箇所を増やすと、マークサーチのオン/オフだけ規則がずれる
-    /// 入口ができる。
+    /// **Every hit decision of incremental search goes through here.** The definition of the rule
+    /// itself is in
+    /// [`IncrementalMatcher::is_hit`](crate::application::incremental_matcher::IncrementalMatcher::is_hit),
+    /// and this is one of its callers (the scroll markers of the file list view, #2294, are
+    /// another caller). Adding more places that call `SearchState::matches` directly would create
+    /// an entry point where the rule drifts only with the mark search on/off.
     pub fn is_hit(state: &WindowState, lv: &dyn ListViewOperation, index: usize) -> bool {
         let Some(item) = lv.item_at(index) else {
             return false;
@@ -190,18 +204,19 @@ impl SearchController {
         )
     }
 
-    /// アクティブペインで現在のクエリに該当するアイテムのインデックスを返す
-    /// start_after: このインデックスの次から検索を開始 (Noneなら先頭から)
+    /// Returns the index of the item in the active pane that matches the current query.
+    /// start_after: start the search from the one after this index (from the beginning if None)
     ///
-    /// 該当判定は [`is_hit`](Self::is_hit) に任せる（#864 / #2293）。ここで直接 `starts_with` すると、
-    /// 逆方向の走査・検索開始時の現在項目チェックと規則がずれる。
+    /// The hit decision is left to [`is_hit`](Self::is_hit) (#864 / #2293). Calling `starts_with`
+    /// directly here would make the rule drift from the backward scan and the current item check
+    /// at the start of a search.
     pub fn find_matching_item_from(state: &WindowState, start_after: Option<i32>) -> Option<i32> {
         let pane = state
             .ui
             .pane_manager
             .panes
             .get(state.ui.pane_manager.active_pane_index())?;
-        // 単一ソース化 (#625): 件数・名前はモデルから引く。
+        // Single source (#625): the count and names are taken from the model.
         let lv = pane.active_tab().list_view.as_ref()?;
         let item_count = lv.get_item_count();
 
@@ -214,7 +229,7 @@ impl SearchController {
             None => 0,
         };
 
-        // start_idxから先頭に戻って一周検索
+        // Search once around, wrapping back to the beginning from start_idx
         for offset in 0..item_count {
             let i = ((start_idx + offset) % item_count) as usize;
             if Self::is_hit(state, lv.as_ref(), i) {
@@ -224,10 +239,13 @@ impl SearchController {
         None
     }
 
-    /// アクティブペインで現在のクエリに該当するアイテムのインデックスを逆方向に返す
-    /// start_before: このインデックスの1つ前から逆順に検索を開始 (Noneなら末尾から)
+    /// Returns, in the backward direction, the index of the item in the active pane that matches
+    /// the current query.
+    /// start_before: start the search in reverse order from the one before this index (from the
+    /// end if None)
     ///
-    /// 該当判定は順方向と同じく [`is_hit`](Self::is_hit) に任せる（#864 / #2293）。
+    /// As in the forward direction, the hit decision is left to [`is_hit`](Self::is_hit) (#864 /
+    /// #2293).
     pub fn find_matching_item_before(
         state: &WindowState,
         start_before: Option<i32>,
@@ -237,7 +255,7 @@ impl SearchController {
             .pane_manager
             .panes
             .get(state.ui.pane_manager.active_pane_index())?;
-        // 単一ソース化 (#625): 件数・名前はモデルから引く。
+        // Single source (#625): the count and names are taken from the model.
         let lv = pane.active_tab().list_view.as_ref()?;
         let item_count = lv.get_item_count();
 
@@ -250,7 +268,7 @@ impl SearchController {
             None => item_count - 1,
         };
 
-        // start_idxから末尾に折り返して逆順に一周検索
+        // Search once around in reverse order, wrapping back to the end from start_idx
         for offset in 0..item_count {
             let i = ((start_idx - offset + item_count) % item_count) as usize;
             if Self::is_hit(state, lv.as_ref(), i) {

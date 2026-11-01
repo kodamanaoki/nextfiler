@@ -1,13 +1,14 @@
-//! 重複ファイル検索（#879）のコマンド本体。
+//! The command body of the duplicate file search (#879).
 //!
-//! 起点フォルダー配下を走査するジョブを投げ、完了通知（`op_type = FIND_DUPLICATES`）で結果
-//! ダイアログを出し、選ばれたファイルを既存の削除経路へ渡す。`FolderSyncController`（#940）と
-//! 同じ「投げて戻る → 完了で続き」の形で、走査とハッシュ計算を UI スレッドで同期実行すると
-//! 大きいフォルダーで固まりキャンセルもできない。
+//! Throws a job that scans below the origin folders, shows the result dialog on the completion
+//! notification (`op_type = FIND_DUPLICATES`), and hands the chosen files to the existing deletion
+//! route. It has the same "throw and return → continue on completion" shape as
+//! `FolderSyncController` (#940); running the scan and hash computation synchronously on the UI
+//! thread would freeze on a large folder and could not even be canceled.
 //!
-//! 判定そのものは [`duplicate_finder`](crate::application::duplicate_finder) と
-//! `DuplicateScanJob` が持ち、ここは「どこを起点にするか」「ダイアログをどう挟むか」
-//! 「削除へどう繋ぐか」だけを担う。
+//! The judgment itself belongs to [`duplicate_finder`](crate::application::duplicate_finder) and
+//! `DuplicateScanJob`; this side is responsible only for "where to take as the origin", "how to
+//! interpose the dialog" and "how to connect to deletion".
 //!
 //! [`on_scan_complete`]: DuplicateFinderController::on_scan_complete
 
@@ -28,27 +29,33 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
-/// 走査ジョブの完了で引く情報。
+/// The information looked up on the completion of the scan job.
 ///
-/// FS を抱えるのは、削除を**走査したときの FS**へ出すため。完了時にアクティブペインから
-/// 引き直すと、走査中にペインが別の場所（別 FS）へ移っていた場合に、そちらへ削除を出してしまう。
+/// The FS is held so that deletion goes to **the FS at the time of scanning**. If it were looked
+/// up again from the active pane at completion, then when the pane had moved to another location
+/// (another FS) during the scan, the deletion would go there.
 pub struct PendingDuplicateScan {
     pub collected: Arc<Mutex<DuplicateScan>>,
-    /// 結果ダイアログの見出し（何をどこで探したか）。投入時に組んだ文字列を運ぶ。
+    /// The heading of the result dialog (what was searched for and where). Carries the string
+    /// built at submission.
     pub heading: String,
-    /// 削除先の FS ＝探索先（roots）の FS。基準モードでは基準側（自ペイン）ではなく逆ペインの FS。
+    /// The FS to delete on = the FS of the search destination (roots). In reference mode it is the
+    /// opposite pane's FS, not the reference side's (own pane).
     pub fs: Arc<dyn FileSystem>,
 }
 
-/// ダイアログを開く前（区間 1）に値で揃えた材料。モーダル中にペインが遷移しても
-/// 再解決しない（走査先は利用者がダイアログで見た場所）。
+/// The material gathered by value before the dialog is opened (stage 1). It is not re-resolved
+/// even if the pane navigates during the modal (the scan destination is the place the user saw in
+/// the dialog).
 struct OptionsContext {
-    /// 全重複モードの起点（自ペインの選択フォルダー。無ければ現在フォルダー）。
+    /// The origins of all-duplicates mode (the own pane's selected folders; the current folder if
+    /// none).
     roots: Vec<VirtualPath>,
     own_fs: Arc<dyn FileSystem>,
-    /// 基準候補（選択ファイル）。
+    /// The reference candidates (the selected files).
     references: Vec<DuplicateCandidate>,
-    /// 基準モードの探す場所（逆ペインの現在フォルダーとその FS）。使えなければ `None`。
+    /// Where reference mode searches (the opposite pane's current folder and its FS). `None` if
+    /// unusable.
     other: Option<(VirtualPath, Arc<dyn FileSystem>)>,
     initial: (DuplicateMode, String),
     font: windows::Win32::Graphics::Gdi::HFONT,
@@ -58,10 +65,11 @@ struct OptionsContext {
 pub struct DuplicateFinderController;
 
 impl DuplicateFinderController {
-    /// `IDM_TOOLS_FIND_DUPLICATES` の本体。オプションダイアログを投函するだけ。
+    /// The body of `IDM_TOOLS_FIND_DUPLICATES`. It only posts the options dialog.
     ///
-    /// ここで開くと `run_modal_loop` の中へ `&mut WindowState` を持ち込むことになる（#1942）。
-    /// 起点も基準も逆ペインも `WindowState` から取り直せるので、材料は載せない。
+    /// Opening it here would carry `&mut WindowState` into `run_modal_loop` (#1942). The origins,
+    /// the references and the opposite pane can all be re-taken from `WindowState`, so no material
+    /// is attached.
     pub fn start(window: HWND) {
         post_app_message(
             window,
@@ -69,18 +77,19 @@ impl DuplicateFinderController {
         );
     }
 
-    /// 走査前オプションの本体（[`ModalDialogKind::DuplicateOptions`] の配送先, #1466）。
+    /// The body of the pre-scan options (the delivery target of
+    /// [`ModalDialogKind::DuplicateOptions`], #1466).
     ///
-    /// 借用は 3 区間（`open_result` と同じ形）: 開く前に材料を値で取り、モーダル中は借用ゼロ、
-    /// 閉じた後に取り直してジョブを投入する。
+    /// The borrow has 3 stages (the same shape as `open_result`): take the material by value
+    /// before opening, zero borrows during the modal, and re-take after closing to submit the job.
     ///
     /// [`ModalDialogKind::DuplicateOptions`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::DuplicateOptions
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     pub unsafe fn open_options(window: HWND) {
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -93,12 +102,12 @@ impl DuplicateFinderController {
             initial_filter: ctx.initial.1.clone(),
         };
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. During the modal: zero borrows of `WindowState` ---
         let options = ctx
             .dialog_service
             .show_duplicate_options_dialog(window, request, ctx.font);
 
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -108,7 +117,7 @@ impl DuplicateFinderController {
         };
         state.ui.ui_components.duplicate_options =
             Some((options.mode, options.filter_text.clone()));
-        // 検証はダイアログが済ませている。
+        // The dialog has already done the validation.
         let filter = (!options.filter_text.trim().is_empty())
             .then(|| ItemCondition::parse(&options.filter_text).condition);
 
@@ -169,7 +178,8 @@ impl DuplicateFinderController {
         }
     }
 
-    /// 走査ジョブを投入し、完了で引く `pending` を控える。`fs` は削除先（探索先）の FS。
+    /// Submits the scan job and notes the `pending` looked up on completion. `fs` is the FS of the
+    /// deletion destination (the search destination).
     fn submit(
         state: &mut WindowState,
         roots: Vec<DuplicateScanRoot>,
@@ -188,9 +198,9 @@ impl DuplicateFinderController {
         state.ui.current_op_label = Some(OpLabel::new(crate::fl!(
             "progress-operation-find-duplicates"
         )));
-        // 採番された JobId に `pending` を紐付ける必要があるため、投入したものをクロージャの
-        // 外へ持ち出す。Undo 文脈は登録しない（走査は何も変えない。削除の Undo はこの後の
-        // 削除ジョブ側が登録する）。
+        // `pending` must be tied to the numbered JobId, so carry what was submitted out of the
+        // closure. No Undo context is registered (a scan changes nothing; the deletion's Undo is
+        // registered by the deletion job that follows).
         let mut submitted = None;
         FileOperationController::with_job_manager_history(state, None, |jm| {
             let id = jm.request_duplicate_scan(roots, references, filter, collected);
@@ -202,11 +212,13 @@ impl DuplicateFinderController {
         }
     }
 
-    /// ダイアログを開く前（区間 1）に、起点・基準・逆ペインを値で揃える。
+    /// Before the dialog is opened (stage 1), gathers the origins, the references and the
+    /// opposite pane by value.
     ///
-    /// 起点は**選択されたフォルダーすべて**、無ければ現在フォルダー。`..` は落とす。`..` の
-    /// `FileItem` は path が親フォルダー自身なので、拾うと**カレントの外**を走査する
-    /// （#1113 / #643 と同じ入口ガード）。基準は選択されたファイル。
+    /// The origins are **all the selected folders**, or the current folder if none. `..` is
+    /// dropped. The `FileItem` of `..` has the parent folder itself as its path, so picking it
+    /// would scan **outside the current folder** (the same entrance guard as #1113 / #643). The
+    /// references are the selected files.
     fn options_context(state: &WindowState) -> OptionsContext {
         let pane_count = state.ui.pane_manager.panes.len();
         let active = state.ui.pane_manager.active_pane_index();
@@ -216,12 +228,12 @@ impl DuplicateFinderController {
         let location = current.address_bar_path();
         let own_is_listing = is_non_folder_listing(&current);
 
-        // リンク（シンボリックリンク・ジャンクション・その他の opaque な reparse point）か。
-        // 走査ジョブの `walk` が配下で辿らないのと同じ規則。
+        // Whether it is a link (a symbolic link, a junction, or another opaque reparse point). The
+        // same rule as the scan job's `walk` not following them below.
         let is_link = |item: &crate::domain::FileItem| {
             item.file_type == FileType::Symlink || item.is_opaque_reparse_point()
         };
-        // (起点, リンクか)。リンクの扱いは選び終えてから決める。
+        // (origin, is it a link). How to treat links is decided after the choosing is finished.
         let mut root_candidates: Vec<(VirtualPath, bool)> = Vec::new();
         let mut references = Vec::new();
         for item in pane.get_selected_file_items() {
@@ -234,7 +246,8 @@ impl DuplicateFinderController {
                     is_link(&item),
                 ));
             } else if is_link(&item) {
-                // リンクを基準にしない。リンクと実体を組にして実体を消すと、リンクが宙吊りになる。
+                // Do not take a link as a reference. If a link and its real entity were made a
+                // group and the real entity deleted, the link would be left dangling.
                 continue;
             } else {
                 references.push(DuplicateCandidate {
@@ -248,13 +261,15 @@ impl DuplicateFinderController {
                 });
             }
         }
-        // 起点が 2 つ以上のとき、リンクのフォルダー（`A` と、`A` を指す junction `J` を両方選ぶ
-        // 等）は起点にしない。両方を辿ると `A\x` と `J\x` が同じ実体の「重複」として組になる。
-        // 1 つだけ選んだ場合は自己組が起きないので従来どおり辿る。
+        // When there are two or more origins, a link folder (e.g. when both `A` and a junction `J`
+        // pointing at `A` are selected) is not made an origin. Following both would make `A\x` and
+        // `J\x` a group as "duplicates" of the same real entity. When only one is selected no
+        // self-group arises, so it is followed as before.
         let roots = Self::choose_roots(root_candidates, current);
 
-        // 逆ペインの引き方はフォルダー比較と同じ。2 ペインでない・どちらかが実体のフォルダーで
-        // ない一覧（合成ビュー等）のときは基準モードを選べなくする。
+        // The opposite pane is taken the same way as folder comparison. When there are not two
+        // panes, or either is a list that is not a real-entity folder (a synthetic view, etc.),
+        // reference mode cannot be chosen.
         let other = if pane_count >= 2 && !own_is_listing {
             let other_pane = &state.ui.pane_manager.panes[if active == 0 { 1 } else { 0 }];
             let path = other_pane.get_current_path();
@@ -279,8 +294,9 @@ impl DuplicateFinderController {
         }
     }
 
-    /// 起点の候補（`(起点, リンクか)`）から実際の起点を決める。候補が 2 つ以上ならリンクを外し、
-    /// 何も残らなければ現在フォルダー 1 つ。
+    /// Decides the actual origins from the origin candidates (`(origin, is it a link)`). If there
+    /// are two or more candidates, links are removed, and if nothing remains it is the current
+    /// folder alone.
     fn choose_roots(
         candidates: Vec<(VirtualPath, bool)>,
         current: VirtualPath,
@@ -298,9 +314,10 @@ impl DuplicateFinderController {
         }
     }
 
-    /// 起点の表示名（結果の「場所」の先頭に付く）。通常はフォルダー名だが、別の場所の同名
-    /// フォルダーを選べる（検索結果の一覧など）ので、**衝突した名前はアドレスバーのパスにする**。
-    /// 同名のままだと結果の場所列で起点が見分けられない。
+    /// The display names of the origins (they go at the head of the result's "Location"). Normally
+    /// it is the folder name, but folders of the same name in different places can be chosen (a
+    /// search-result list, etc.), so **a colliding name becomes the address bar path**. If the
+    /// names stayed the same, the origins could not be told apart in the result's Location column.
     fn root_labels(roots: &[VirtualPath]) -> Vec<String> {
         let names: Vec<String> = roots
             .iter()
@@ -319,13 +336,13 @@ impl DuplicateFinderController {
             .collect()
     }
 
-    /// 走査ジョブの完了で結果を出し、選ばれたファイルを削除へ渡す。
+    /// Shows the result on completion of the scan job and hands the chosen files to deletion.
     ///
-    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
-    /// 呼ぶと走査の進捗ダイアログの上に結果が重なる（#940 / #643 と同じ）。
-    /// **ここでは開かず投函する**（#1942）。呼び出し元は `&mut WindowState` を握っており、
-    /// 一覧のモーダルループはその借用と重なる。走査の結果は完了時点で確定しているので、
-    /// `pending` をそのまま連れていく。
+    /// The caller (`FileOperationController`) calls it after closing the progress dialog. If
+    /// called before closing, the result would overlap the scan's progress dialog (the same as
+    /// #940 / #643). **It does not open here but posts** (#1942). The caller holds
+    /// `&mut WindowState`, and the list's modal loop would overlap that borrow. The scan result is
+    /// settled at the time of completion, so `pending` is simply taken along.
     pub fn on_scan_complete(window: HWND, pending: PendingDuplicateScan) {
         post_app_message(
             window,
@@ -335,18 +352,20 @@ impl DuplicateFinderController {
         );
     }
 
-    /// 重複の一覧を出す（[`ModalDialogKind::DuplicateResult`] の配送先, #1942）。
+    /// Shows the list of duplicates (the delivery target of [`ModalDialogKind::DuplicateResult`],
+    /// #1942).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントとサービスを**値で**取る（重複ゼロならここで畳む）。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して、選ばれた対象を既存の削除経路へ渡す。
+    /// The borrow has 3 stages (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the font and the services **by value** (with zero duplicates it
+    ///    is wrapped up here).
+    /// 2. **During the modal** — zero borrows.
+    /// 3. **After closing** — re-take, and hand the chosen targets to the existing deletion route.
     ///
     /// [`ModalDialogKind::DuplicateResult`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::DuplicateResult
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     pub unsafe fn open_result(window: HWND, pending: PendingDuplicateScan) {
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
@@ -356,11 +375,13 @@ impl DuplicateFinderController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // 重複ゼロで一覧を出すと、空の表を閉じるだけの操作になる。結果は toast で返す。
+        // Showing the list with zero duplicates would make the operation just closing an empty
+        // table. The result is returned as a toast.
         //
-        // ただし読めなかったものがあるなら「見つかりませんでした」で終えてはいけない——
-        // その分だけ走査は不完全で、**重複でないことを確かめられていない**。件数を示す
-        // ダイアログを出す（削除対象が無いので「削除」は無効のまま）。#940 / #643 と同じ判断。
+        // However, if there was something that could not be read, it must not end with "No
+        // duplicate files were found" — the scan is incomplete by that much, and **it has not been
+        // confirmed that those are not duplicates**. A dialog showing the counts is shown (there
+        // is no deletion target, so "Delete" stays disabled). The same judgment as #940 / #643.
         if scan.groups.is_empty() && scan.is_conclusively_empty() {
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.show(ToastOptions::info(crate::fl!("toast-duplicates-none")));
@@ -373,10 +394,10 @@ impl DuplicateFinderController {
         let dialog_service = state.services.dialog_service.clone();
         let root_label = pending.heading.clone();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. During the modal: zero borrows of `WindowState` ---
         let targets = dialog_service.show_duplicate_dialog(window, scan, &root_label, h_font);
 
-        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        // --- 3. After closing: re-take, then continue ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -385,8 +406,9 @@ impl DuplicateFinderController {
             return;
         };
 
-        // 削除は既存の経路へ渡す——確認ダイアログ・ごみ箱・Undo（#563）がそのまま効く。
-        // **FS は走査したときのもの**を渡す（アクティブペインから引き直さない）。
+        // Deletion is handed to the existing route — the confirmation dialog, the Recycle Bin and
+        // Undo (#563) take effect as they are. **The FS is the one at the time of scanning** that
+        // is passed (it is not looked up again from the active pane).
         FileOperationController::handle_delete_paths_with_fs(
             state, targets, pending.fs, window, false,
         );
@@ -401,9 +423,10 @@ mod tests {
         VirtualPath::Physical(std::path::PathBuf::from(path))
     }
 
-    /// 別の場所の同名フォルダーを選んだとき、衝突した起点はアドレスバーのパスで区別する。
-    /// 衝突しなかった起点はフォルダー名のまま。
-    /// 落ちる条件: 衝突を見ずに常にフォルダー名を使う（場所列で 2 つの起点が同じ文字列になる）。
+    /// When folders of the same name in different places are chosen, the colliding origins are
+    /// told apart by the address bar path. Origins that did not collide stay as the folder name.
+    /// Fails when: the collision is ignored and the folder name is always used (two origins become
+    /// the same string in the Location column).
     #[test]
     fn root_labels_are_unique_when_names_collide() {
         let roots = vec![

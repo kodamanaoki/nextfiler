@@ -26,15 +26,16 @@ fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
     }
 }
 
-/// コンテキストメニューの「パスのコピー」サブメニュー（#863 / #1413）を組み立てる。
+/// Builds the "Copy Path" submenu (#863 / #1413) of the context menu.
 ///
-/// 上段はフルパス / 名前 / フォルダーパスの 3 項目（何を出すか）、区切りを挟んだ下段は
-/// フルパスの書式違い 5 項目（どう綴るか、#1413）。書式違いは**メニューバーの「編集」には
-/// 載せておらず**、掲載はこことコマンドパレット / `[keybindings]` だけになる。
+/// The upper part has 3 items: full path / name / folder path (what to output); the lower part,
+/// after a separator, has 5 items for the format variants of the full path (how to spell it,
+/// #1413). The format variants are **not placed in the "Edit" menu of the menu bar**, so they are
+/// listed only here, in the command palette and in `[keybindings]`.
 ///
-/// `icon_style` は親メニューと同じものを渡し
-/// （ハイコントラストなら `None` = アイコンなし, #1110）、アイコンの所有権は `add_submenu`
-/// 時に親へ移る。`HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
+/// `icon_style` is passed the same as for the parent menu (`None` = no icons for high contrast,
+/// #1110), and the ownership of the icons moves to the parent at `add_submenu`. When allocating
+/// the `HMENU` fails it is `None` (the caller omits the whole submenu).
 fn copy_path_submenu(
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
 ) -> Option<crate::presentation::components::menu_builder::MenuBuilder> {
@@ -46,9 +47,9 @@ fn copy_path_submenu(
     let mut builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
     for node in menu::COPY_PATH_SUBMENU {
         builder = match node {
-            // ラベルもグリフもレジストリから引く（メニューバーの組み立て
-            // `menu::create_menu` と同じ引き方）。ここへ書き写すと、レジストリ側の
-            // グリフを替えてもこのサブメニューだけ古いままになる。
+            // Both the label and the glyph are taken from the registry (the same way as the menu
+            // bar's construction `menu::create_menu`). If they were copied here, changing the
+            // glyph on the registry side would leave only this submenu stale.
             MenuNode::Item(id) => match command_registry::by_id(*id) {
                 Some(command) => {
                     let label = command.menu_key.map(tr).unwrap_or_default();
@@ -65,23 +66,25 @@ fn copy_path_submenu(
     Some(builder)
 }
 
-/// コンテキストメニューの「新規作成」サブメニュー（#884）を組み立てる。
+/// Builds the "New" submenu (#884) of the context menu.
 ///
-/// 中身は「フォルダー」「空のファイル」＋シェルのテンプレート（`ShellNew`, `.docx` / `.zip` …）。
-/// テンプレートは実体をローカルへ直接書くため、カレントがローカルの物理フォルダーでないときは
-/// 並べない（`local_ok` が false）。
+/// Its contents are "Folder", "Empty file" and the shell's templates (`ShellNew`, `.docx` /
+/// `.zip` …). The templates write the real entity directly to local storage, so they are not
+/// listed when the current location is not a local physical folder (`local_ok` is false).
 ///
-/// `writable` はカレントへ書けるか（#1328）。偽（アーカイブ等の読み取り専用 FS）なら
-/// フォルダー / 空ファイルを淡色にする——このメニューは `apply_menu_enable` を通らないため、
-/// メニューバーと同じ判定をここで自前に適用する。テンプレートは `local_ok` に畳まれていて、
-/// 読み取り専用の場所は必ずローカル物理フォルダーでないので合わせて消える。
+/// `writable` is whether the current location can be written to (#1328). When false (a read-only
+/// FS such as an archive), the folder / empty file items are grayed out — this menu does not go
+/// through `apply_menu_enable`, so the same decision as the menu bar's is applied here on its
+/// own. The templates are folded into `local_ok`, and a read-only location is never a local
+/// physical folder, so they disappear along with it.
 ///
-/// id は [`shell_new::templates`](crate::infrastructure::shell_new::templates) の並び順から
-/// `SHELLNEW_CMD_FIRST + index` で振る。**実行側も同じ関数を index で引く**ので、対応表を
-/// どこかへ控える必要はない（あの一覧はプロセス内で不変な `OnceLock` キャッシュ）。帯
-/// （256 枠）に収まらない分は載せない。
+/// Ids are assigned as `SHELLNEW_CMD_FIRST + index` from the order of
+/// [`shell_new::templates`](crate::infrastructure::shell_new::templates). **The executing side
+/// looks up the same function by index too**, so there is no need to note a correspondence table
+/// anywhere (that list is an immutable `OnceLock` cache within the process). Entries that do not
+/// fit in the band (256 slots) are not listed.
 ///
-/// `HMENU` の確保に失敗したときは `None`（呼び出し側はフラットな「新規作成」項目へ戻す）。
+/// When allocating the `HMENU` fails it is `None` (the caller falls back to a flat "New" item).
 fn new_item_submenu(
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
     local_ok: bool,
@@ -112,8 +115,8 @@ fn new_item_submenu(
                 builder = builder.add_item(menu::SHELLNEW_CMD_FIRST + index, &t.display_name);
             }
         }
-        // ファイル一括作成（#2678）。同じテンプレート一覧から種類を選ぶので、テンプレートの
-        // 並びの後ろに置く（テンプレートが 0 件でも空ファイルを一括で作れる）。
+        // Bulk file creation (#2678). It picks the kind from the same template list, so it goes
+        // after the templates (empty files can be created in bulk even with 0 templates).
         builder = builder
             .add_separator()
             .add_item(menu::IDM_FILE_BULK_CREATE, &crate::fl!("menu-bulk-create"));
@@ -121,17 +124,19 @@ fn new_item_submenu(
     Some(builder)
 }
 
-/// コンテキストメニューの「タグ」サブメニュー（#1317）を組み立てる。
+/// Builds the "Tags" submenu (#1317) of the context menu.
 ///
-/// 登録済みタグを並べ、**選択の全部に付いているタグだけ**チェックを立てる（押した結果と
-/// 見えている状態を一致させる規則は `TagController` の doc を参照）。末尾に管理ダイアログと
-/// 自動付与ルールの入口を置くので、タグが 0 件でもサブメニューは意味を持つ。
+/// Lists the registered tags and checks **only the tags that are on the whole selection** (see
+/// the doc of `TagController` for the rule that makes the result of a press match the visible
+/// state). The management dialog and the entry to the automatic assignment rules are placed at
+/// the end, so the submenu is meaningful even with 0 tags.
 ///
-/// id は [`TagController::tags`] の並び順から `TAG_CMD_FIRST + index` で振る。**実行側も同じ
-/// 関数を index で引く**ので、対応表をどこかへ控える必要はない（#884 / #867 と同じ作法）。
-/// 帯（1024 枠）に収まらない分は載せず、件数を無効項目で示す（#2251）。
+/// Ids are assigned as `TAG_CMD_FIRST + index` from the order of [`TagController::tags`]. **The
+/// executing side looks up the same function by index too**, so there is no need to note a
+/// correspondence table anywhere (the same practice as #884 / #867). Entries that do not fit in
+/// the band (1024 slots) are not listed, and the count is shown with a disabled item (#2251).
 ///
-/// `HMENU` の確保に失敗したときは `None`（呼び出し側はサブメニューごと省く）。
+/// When allocating the `HMENU` fails it is `None` (the caller omits the whole submenu).
 fn tags_submenu(
     state: &WindowState,
     icon_style: Option<crate::presentation::components::menu_builder::MenuIconStyle>,
@@ -140,14 +145,15 @@ fn tags_submenu(
     use crate::presentation::windows::window_state::TagController;
 
     let builder = MenuBuilder::new_popup().ok()?.with_icon_style(icon_style);
-    // 選択項目のキーは**ここで 1 回だけ**求める。タグごとに求め直すと選択数 × タグ数の
-    // 導出になり、大きなフォルダーで全選択して右クリックすると体感で止まる。
+    // The keys of the selected items are computed **only once, here**. Computing them again for
+    // each tag makes the derivation (selection count) x (tag count), which visibly freezes when
+    // everything in a large folder is selected and right-clicked.
     let targets = TagController::selected_targets(state);
-    // タグ項目（0 件・帯から溢れた分の表示を含む）はクイック付与ポップアップと同じ関数で
-    // 積む（#1455 / #2251）。
+    // The tag items (including the display of zero tags and of the overflow past the band) are
+    // queued by the same function as the quick-assign popup (#1455 / #2251).
     let builder = TagController::add_tag_items(builder, state, &targets);
-    // 「新しい一時タグにまとめる」/「すべてのタグを外す」の可否はクイック付与ポップアップと
-    // 同じ判定を通す（#1769 / #1410）。
+    // Whether "Group into New Temporary Tag" / "Remove All Tags" are available goes through the
+    // same decision as the quick-assign popup (#1769 / #1410).
     let builder = TagController::add_temporary_item(builder.add_separator(), &targets);
     let builder = TagController::add_clear_item(builder, state, &targets);
     Some(
@@ -158,64 +164,72 @@ fn tags_submenu(
     )
 }
 
-/// 一覧の右クリックメニューが選択の確定まで持ち越す値（`PopupRequest` の `data`）。
+/// The values that the list's right-click menu carries over until the selection is settled (the
+/// `data` of `PopupRequest`).
 struct ListMenuData {
-    /// 並べたユーザーコマンド（#1440）。
+    /// The user commands that were listed (#1440).
     entries: crate::presentation::windows::window_state::MenuEntries,
-    /// 「ドライブ文字としてマウント」サブメニュー（#1414）を並べたときだけ、マウント対象の
-    /// フォルダーと**並べた空き文字**。帯の id は文字そのものを写すので、開いた後に空きが
-    /// 変わっても取り違えず、運んだ一覧に無い文字は何もしない。
+    /// Only when the "Mount as Drive Letter" submenu (#1414) was listed: the folder to mount and
+    /// **the free letters that were listed**. The ids of the band mirror the letter itself, so
+    /// even if the free letters change after it opens nothing is mixed up, and a letter that is
+    /// not in the carried list does nothing.
     mount: Option<(std::path::PathBuf, Vec<char>)>,
 }
 
 pub struct MainWindowActions;
 
-/// 右クリックが起きた場所（#1725）。
+/// Where the right click happened (#1725).
 ///
-/// 判定は `WindowState` を借りて行うが、メニューを開くのは借用を閉じた後——ポップアップは
-/// モーダルループで、その間に `wnd_proc` が同じ `WindowState` を借り直すため。
+/// The decision is made by borrowing `WindowState`, but the menu is opened after the borrow is
+/// closed — the popup is a modal loop, and during it `wnd_proc` borrows the same `WindowState`
+/// again.
 enum ContextMenuSite {
-    /// 詳細表示の列ヘッダー帯（#836）。「表示する列」メニューを出す。
+    /// The column header band of the details view (#836). Shows the "Columns to show" menu.
     ///
-    /// **マウス由来からしか出ない**（[`context_menu_on_header`]）ので、点は確定している。
+    /// It comes **only from the mouse** ([`context_menu_on_header`]), so the point is settled.
     Header { pane_index: usize, point: POINT },
-    /// 一覧の中身（項目の上・余白のどちらも）。
+    /// The contents of the list (both over an item and in the blank area).
     ///
-    /// 点ではなく出どころを運ぶ（#1753）。対象の行を決めるヒットテストと、メニューを開く
-    /// スクリーン座標は**キーボード由来では別物**になるため——前者は押した場所が無いので
-    /// フォーカス行へ落とし、後者は `(-1, -1)` に開くわけにいかないのでカーソルへ落とす。
+    /// It carries the origin, not a point (#1753). The hit test that decides the target row and
+    /// the screen coordinates at which the menu opens are **different things when it comes from
+    /// the keyboard** — the former falls to the focused row because there is no place that was
+    /// pressed, and the latter falls to the cursor because the menu cannot open at `(-1, -1)`.
     List {
         pane_index: usize,
         origin: ContextMenuOrigin,
     },
-    /// タブバー（#1734）。押したタブを対象にしたメニューを出す。
+    /// The tab bar (#1734). Shows a menu that targets the tab that was pressed.
     ///
-    /// **ペインもタブもアクティブにしない。** メニューが対象（ペイン番号と表示 index）を
-    /// 明示で運ぶので、開くために状態を動かす必要がない——一覧が右クリックでペインを
-    /// 活性化するのは、あちらのメニューの項目が「アクティブペイン」を見て動くためである。
+    /// **Neither the pane nor the tab is activated.** The menu explicitly carries the target (the
+    /// pane number and the display index), so the state does not need to be moved to open it —
+    /// the list activates the pane on a right click because the items of its menu act on the
+    /// "active pane".
     TabBar {
         pane_index: usize,
         origin: ContextMenuOrigin,
     },
 }
 
-/// `WM_CONTEXTMENU` の出どころ（#1742）。
+/// The origin of `WM_CONTEXTMENU` (#1742).
 ///
-/// マウス由来なら `lparam` が押した点（スクリーン座標）を運ぶ。キーボード由来
-/// （`Shift+F10`。[`key_event_filter`](crate::presentation::key_event_filter) が未割当の
-/// `WM_SYSKEYDOWN` を既定処理へ委ね、`DefWindowProc` が生む）は `(-1, -1)` で、**押した場所が
-/// 無い**。この 2 つを混ぜると、ヒットテストで対象を決めた途端にキーボードからメニューを
-/// 開けなくなる（カーソルがどこにあるかは打鍵と無関係）。
+/// When it comes from the mouse, `lparam` carries the point that was pressed (screen
+/// coordinates). When it comes from the keyboard (`Shift+F10`;
+/// [`key_event_filter`](crate::presentation::key_event_filter) leaves the unassigned
+/// `WM_SYSKEYDOWN` to the default handling, and `DefWindowProc` produces it) it is `(-1, -1)`,
+/// and **there is no place that was pressed**. Mixing the two makes it impossible to open the
+/// menu from the keyboard as soon as the target is decided by a hit test (where the cursor is
+/// has nothing to do with the keystroke).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ContextMenuOrigin {
-    /// マウス由来。押した点のスクリーン座標。
+    /// From the mouse. The screen coordinates of the point that was pressed.
     Mouse(i32, i32),
-    /// キーボード由来。押した場所が無いので、対象は選択・位置はカーソルへ落とす。
+    /// From the keyboard. There is no place that was pressed, so the target falls to the
+    /// selection and the position to the cursor.
     Keyboard,
 }
 
 impl ContextMenuOrigin {
-    /// `WM_CONTEXTMENU` の `lparam` を読み分ける。キーボード由来は両ワードが `-1`。
+    /// Tells the `lparam` of `WM_CONTEXTMENU` apart. From the keyboard, both words are `-1`.
     fn from_lparam(lparam: LPARAM) -> Self {
         let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
@@ -226,12 +240,12 @@ impl ContextMenuOrigin {
         }
     }
 
-    /// メニューを開くスクリーン座標。キーボード由来は現在のカーソル位置へ落とす
-    /// （`(-1, -1)` に開くわけにいかない）。
+    /// The screen coordinates at which the menu opens. From the keyboard it falls to the current
+    /// cursor position (the menu cannot open at `(-1, -1)`).
     ///
     /// # Safety
     ///
-    /// `GetCursorPos` を呼ぶため unsafe。UI スレッドから呼ぶこと。
+    /// Unsafe because it calls `GetCursorPos`. Call it from the UI thread.
     unsafe fn popup_point(self) -> POINT {
         match self {
             Self::Mouse(x, y) => POINT { x, y },
@@ -244,23 +258,27 @@ impl ContextMenuOrigin {
     }
 }
 
-/// 右クリックメニューが対象にする行 / ノード（#1742 ツリー・#1753 一覧）。`None` は「対象が
-/// 無い」——ツリーはメニューごと出さず、一覧は余白向け（新規作成・貼り付け）メニューを出す。
+/// The row / node that the right-click menu targets (#1742 tree, #1753 list). `None` means "there
+/// is no target" — the tree does not show a menu at all, and the list shows the menu for the
+/// blank area (New, Paste).
 ///
-/// **マウス由来は押した点のヒットテストだけで決める。** 現在の対象（ツリーの選択ノード・
-/// 一覧のフォーカス行）では代用できない——右クリックはヒットテストが当たったときしか選択を
-/// 動かさないので、余白を右クリックしても現在の対象は動かない。ツリーでは「離れた場所の
-/// 選択ノード」向けのメニューが開いて #1735 のユーザーコマンドが**押していないフォルダーを
-/// 対象に外部プロセスを起動し**、一覧では常に項目向けメニューになって「新規作成」へ辿り
-/// 着けなくなる（#884。どちらも実機で確認済み）。
+/// **From the mouse, it is decided only by the hit test of the point that was pressed.** The
+/// current target (the selected node of the tree, the focused row of the list) cannot stand in
+/// for it — a right click moves the selection only when the hit test hits, so right-clicking the
+/// blank area does not move the current target. In the tree, a menu for the "selected node in a
+/// distant place" would open and the user command of #1735 would **launch an external process on
+/// a folder that was not pressed**, and in the list it would always be the menu for an item, so
+/// "New" could not be reached (#884. Both were confirmed on a real machine).
 ///
-/// **キーボード由来だけは現在の対象へ落とす。** 打鍵とカーソル位置は無関係なので、ここを
-/// ヒットテストに揃えると「カーソルがたまたま余白にある間は `Shift+F10` が効かない」という
-/// 別の穴が開く。逆にヒットテスト側へ実カーソルを持ち込むと、**打鍵したときにマウスが
-/// どこにあったか**でメニューの種類が決まる（#1753 で一覧がこの状態だった）。
+/// **Only from the keyboard does it fall to the current target.** A keystroke has nothing to do
+/// with the cursor position, so aligning this with the hit test would open another hole: "while
+/// the cursor happens to be in the blank area, `Shift+F10` has no effect". Conversely, bringing
+/// the real cursor into the hit-test side would make the kind of menu depend on **where the mouse
+/// was when the key was struck** (the list was in this state in #1753).
 ///
-/// ツリーと一覧で**同じ 1 か所**にしてあるのは、規則が同型で、割ると片方だけ直る余地が
-/// 残るため。場所ごとの理由（余白で何を出すか）は呼び出し側が持つ。
+/// It is **one single place** for the tree and the list because the rules are of the same shape,
+/// and splitting it would leave room for fixing only one of them. The reason for each place (what
+/// to show in the blank area) is held by the caller.
 fn context_menu_target(
     origin: ContextMenuOrigin,
     target_at_point: &dyn Fn(i32, i32) -> Option<usize>,
@@ -272,11 +290,12 @@ fn context_menu_target(
     }
 }
 
-/// 一覧の右クリックが列ヘッダー帯の上かどうか（#836 / #1753）。
+/// Whether the list's right click is on the column header band (#836 / #1753).
 ///
-/// **キーボード由来では判定しない。** 押した場所が無いので帯の内外という問いが成り立たず、
-/// 実カーソルで代用すると「マウスがヘッダーの上にある間は `Shift+F10` が列メニューを出す」
-/// ——一覧を操作しているのに一覧のメニューが開けない状態になる（#1753）。
+/// **It is not decided from the keyboard.** There is no place that was pressed, so the question
+/// of inside or outside the band does not hold, and substituting the real cursor gives "while the
+/// mouse is over the header, `Shift+F10` shows the column menu" — a state in which the list's
+/// menu cannot be opened even though the list is being operated (#1753).
 fn context_menu_on_header(
     origin: ContextMenuOrigin,
     point_in_header: &dyn Fn(i32, i32) -> bool,
@@ -287,41 +306,44 @@ fn context_menu_on_header(
     }
 }
 
-/// タブの右クリックメニューが 1 項目にぶら下げる動き（#1734）。
+/// The action that the tab's right-click menu hangs on one item (#1734).
 ///
-/// **`WM_COMMAND` へ流さずここで落とし先を決める。** `WM_COMMAND` は id しか運べず、
-/// [`tab_ops`](crate::presentation::keyboard::tab_ops) の既存の入口はどれも「アクティブタブ」を
-/// 基準に取る。押したタブがアクティブとは限らないので、流した瞬間に**利用者が指していない
-/// タブの隣**が閉じる（#1440 のユーザーコマンドで塞いだのと同じ形）。
+/// **It is not passed on to `WM_COMMAND`; the destination is decided here.** `WM_COMMAND` can
+/// carry only an id, and every existing entry point of
+/// [`tab_ops`](crate::presentation::keyboard::tab_ops) takes the "active tab" as its reference.
+/// The tab that was pressed is not necessarily the active one, so the moment it were passed on,
+/// **the neighbor of a tab the user is not pointing at** would be closed (the same form as what
+/// was closed off for the user commands of #1440).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabMenuEffect {
-    /// そのペインで新しいタブを開く。**押したタブに依らない**唯一の項目。
+    /// Opens a new tab in that pane. The only item that **does not depend on the pressed tab**.
     NewTab,
-    /// 押したタブと同じ場所を新しいタブで開く。
+    /// Opens the same location as the pressed tab in a new tab.
     Duplicate,
-    /// 押したタブを閉じる。帯の中クリックと同じ経路（最後の 1 枚ならペインごと畳む）。
+    /// Closes the pressed tab. The same route as a middle click on the band (if it is the last
+    /// one, the pane is closed together with it).
     Close,
-    /// 押したタブのロックをトグルする（#1395）。チェック項目——現在のチェック状態は
-    /// [`is_checked`](Self::is_checked) が押したタブの `attrs.locked` から引く。
+    /// Toggles the lock of the pressed tab (#1395). A check item — the current check state is
+    /// taken by [`is_checked`](Self::is_checked) from the `attrs.locked` of the pressed tab.
     ToggleLock,
-    /// 押したタブを基準に、範囲でまとめて閉じる。
+    /// Closes tabs in bulk by range, with the pressed tab as the reference.
     CloseRange(crate::presentation::keyboard::tab_ops::CloseRange),
-    /// 直近に閉じたタブをそのペインへ開き直す（#1343）。「新しいタブ」と同じく**押したタブに
-    /// 依らない**ので余白のメニューにも並ぶ。
+    /// Reopens the most recently closed tab in that pane (#1343). Like "New Tab", it **does not
+    /// depend on the pressed tab**, so it is also listed in the margin menu.
     ReopenClosed,
-    /// 今の両ペインのタブ構成をタブセットとして保存する（#1396）。**押したタブに依らない**
-    /// ので余白のメニューにも並ぶ——保存する対象は窓全体のタブ構成であって、押した 1 枚では
-    /// ない。
+    /// Saves the current tab layout of both panes as a tab set (#1396). It **does not depend on
+    /// the pressed tab**, so it is also listed in the margin menu — what is saved is the tab
+    /// layout of the whole window, not the one tab that was pressed.
     SaveTabSet,
-    /// 保存したタブセットを選んで開く（**置き換え**、#1396）。「保存」と同じく押したタブに
-    /// 依らない。
+    /// Picks a saved tab set and opens it (**replace**, #1396). Like "Save Tab Set", it does not
+    /// depend on the pressed tab.
     OpenTabSet,
-    /// 押したタブをもう一方のペインへ移動／複製する（[`tab_ops::transfer_tab`]、#1417）。
+    /// Moves / duplicates the pressed tab to the other pane ([`tab_ops::transfer_tab`], #1417).
     ///
     /// [`tab_ops::transfer_tab`]: crate::presentation::keyboard::tab_ops::transfer_tab
     Transfer(crate::presentation::keyboard::tab_ops::TransferMode),
-    /// 押したタブのカスタム名を変更する（#1437）。ダイアログはここで直接開かず、
-    /// [`ModalDialogKind::TabRename`] へ投函する（#1940）。
+    /// Changes the custom name of the pressed tab (#1437). The dialog is not opened directly
+    /// here but posted to [`ModalDialogKind::TabRename`] (#1940).
     ///
     /// [`ModalDialogKind::TabRename`]:
     ///     crate::presentation::windows::main_window::app_message::ModalDialogKind::TabRename
@@ -329,10 +351,12 @@ enum TabMenuEffect {
 }
 
 impl TabMenuEffect {
-    /// 押したタブが要るか。**タブの無い余白のメニューへ並べてよいのは偽のものだけ**で、
-    /// 掲載側はこの述語で絞る——`on_blank` のようなフラグを別に持つと、足した項目で 2 つが
-    /// 食い違いうる（ツリー余白 #1752 は不変条件を検査で見張っているが、ここは表を引く側が
-    /// 述語そのものを使うので違反を作れない）。
+    /// Whether the pressed tab is needed. **Only the items for which this is false may be listed
+    /// in the menu of a blank area that has no tab**, and the listing side narrows by this
+    /// predicate — if a separate flag such as `on_blank` were kept, the two could disagree after
+    /// an item is added (the tree's blank area, #1752, watches the invariant with a check, but
+    /// here the side that looks up the table uses the predicate itself, so a violation cannot be
+    /// made).
     fn needs_tab(self) -> bool {
         !matches!(
             self,
@@ -343,23 +367,27 @@ impl TabMenuEffect {
         )
     }
 
-    /// この項目を押せるか。**淡色化の判定と実際に閉じる対象を同じ関数から引く**
-    /// （[`close_range_targets`]）——別々に書くと、淡色でないのに押しても何も起きない
-    /// （またはその逆）が静かに生まれる。このメニューは `WM_INITMENUPOPUP` を通らないので
-    /// 淡色化はここで確定させるしかない。
+    /// Whether this item can be pressed. **The decision to gray it out and the targets that are
+    /// actually closed are taken from the same function** ([`close_range_targets`]) — if they
+    /// were written separately, "not grayed out but nothing happens when pressed" (or the
+    /// reverse) would quietly appear. This menu does not go through `WM_INITMENUPOPUP`, so the
+    /// graying out can only be settled here.
     ///
-    /// 「閉じる」は 1 枚しか無くても押せる（ペインごと畳む）が、**押したタブがロック中
-    /// （#1395）なら淡色**——実行しても `PaneLifecycleController::close_tab` が拒否するだけの
-    /// 行を出さない。「複製」「新しいタブ」は常に押せる。「閉じたタブを開き直す」（#1343）は
-    /// 閉じたタブの記録（`closed_tabs`＝`PaneManager::closed_tabs().len()`）が 1 件も無ければ
-    /// 淡色——実行側（`reopen_closed_tab`）が空なら何もしないのと同じ条件で、押せるのに
-    /// 何も起きない行を出さない。
+    /// "Close" can be pressed even with only one tab (the pane is closed together with it), but
+    /// **it is grayed out when the pressed tab is locked (#1395)** — a row where executing it
+    /// would only be refused by `PaneLifecycleController::close_tab` is not shown. "Duplicate
+    /// Tab" and "New Tab" can always be pressed. "Reopen Closed Tab" (#1343) is grayed out when the
+    /// record of closed tabs (`closed_tabs` = `PaneManager::closed_tabs().len()`) has no entry —
+    /// the same condition as the executing side (`reopen_closed_tab`) doing nothing when it is
+    /// empty, so a row that can be pressed but does nothing is not shown.
     ///
-    /// `locked` は表示 index ごとのロック状態（[`close_range_targets`] と同じ形）。
+    /// `locked` is the lock state per display index (the same form as [`close_range_targets`]).
     ///
-    /// **`Transfer`（#1417）の淡色化は [`tab_ops::transfer_availability`] へ委ねる**——
-    /// 単一ペイン・元ペインが 1 枚だけの移動を弾く条件は掲載側と実行側で 1 つの関数から
-    /// 引かないと、淡色でないのに押しても何も起きない（またはその逆）が静かに生まれる。
+    /// **The graying out of `Transfer` (#1417) is delegated to
+    /// [`tab_ops::transfer_availability`]** — the condition that rejects a move with a single
+    /// pane or with only one tab in the source pane must be taken from one function by both the
+    /// listing side and the executing side, otherwise "not grayed out but nothing happens when
+    /// pressed" (or the reverse) would quietly appear.
     ///
     /// [`close_range_targets`]: crate::presentation::keyboard::tab_ops::close_range_targets
     /// [`tab_ops::transfer_availability`]: crate::presentation::keyboard::tab_ops::transfer_availability
@@ -391,12 +419,13 @@ impl TabMenuEffect {
         }
     }
 
-    /// この項目がチェック項目なら、現在のチェック状態を返す（#1395）。チェック項目でない
-    /// 項目は `None`——呼び出し側はこれで `add_check_item` と `add_item`/`add_disabled_item`
-    /// を分ける。
+    /// If this item is a check item, returns the current check state (#1395). An item that is
+    /// not a check item gives `None` — the caller uses this to separate `add_check_item` from
+    /// `add_item`/`add_disabled_item`.
     ///
-    /// チェックは**押したタブ**の `locked` を見る（アクティブタブではない）。押したタブが
-    /// 無ければ（余白のメニューだが `needs_tab` が偽で並ばないので通常は起きない）`false`。
+    /// The check looks at the `locked` of the **pressed tab** (not the active tab). If there is
+    /// no pressed tab it is `false` (the margin menu does not list it when `needs_tab` is
+    /// false, so this does not normally happen).
     fn is_checked(self, tab_index: Option<usize>, locked: &[bool]) -> Option<bool> {
         match self {
             TabMenuEffect::ToggleLock => {
@@ -406,8 +435,9 @@ impl TabMenuEffect {
         }
     }
 
-    /// 押されたときに投げるメッセージ。押したタブが要る項目は `tab_index` が無ければ `None`
-    /// （余白のメニューには並べていないので、通常は起きない）。
+    /// The message to send when pressed. For an item that needs the pressed tab, it is `None` if
+    /// there is no `tab_index` (they are not listed in the margin menu, so this does not
+    /// normally happen).
     fn message(
         self,
         pane_index: usize,
@@ -460,24 +490,28 @@ impl TabMenuEffect {
     }
 }
 
-/// タブの右クリックメニューの 1 項目（#1734）。
+/// One item of the tab's right-click menu (#1734).
 pub(crate) struct TabMenuItem {
-    /// コマンド id。**ラベルはレジストリの `menu_key` から引く**ので、ここに文言は書かない
-    /// （書くとパレットに出る名前とメニューの名前が割れる）。
+    /// The command id. **The label is taken from the `menu_key` of the registry**, so no wording
+    /// is written here (if it were, the name shown in the palette and the name in the menu would
+    /// split).
     pub(crate) command: usize,
-    /// 押されたときの落とし先。
+    /// The destination when pressed.
     effect: TabMenuEffect,
-    /// 直前に区切り線を置くか。先頭に来たときは置かない。
+    /// Whether to put a separator line just before. Not put when it comes first.
     separator_before: bool,
 }
 
-/// タブの右クリックメニューに並べる項目（#1734）。**並び順・淡色化・落とし先をこの 1 つの表から
-/// 引く。** 掲載と実行を別々に書くと、id を足したのにどこにも落ちない項目ができる（#1197）。
+/// The items listed in the tab's right-click menu (#1734). **The order, the graying out and the
+/// destination are all taken from this one table.** If listing and execution were written
+/// separately, an item whose id was added but that lands nowhere could appear (#1197).
 ///
-/// タブの無い余白（＋ボタンやスクロールボタンの脇を含む）では
-/// [`TabMenuEffect::needs_tab`] が偽の項目だけを並べる——ツリー余白（#1752）と同じ線引きで、
-/// 押したタブが無い場所に「押したタブ」を取る項目を出さない。ユーザーコマンドの帯も余白には並べない（対象になるタブが無く、アクティブタブで
-/// 代用すると押していない場所で外部プロセスが動く）。
+/// In a blank area with no tab (including beside the + button and the scroll buttons), only the
+/// items for which [`TabMenuEffect::needs_tab`] is false are listed — the same line as the
+/// tree's blank area (#1752): an item that takes the "pressed tab" is not shown where there is
+/// no pressed tab. The band of user commands is not listed in the blank area either (there is
+/// no tab to be the target, and substituting the active tab would run an external process on a
+/// place that was not pressed).
 pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
     TabMenuItem {
         command: menu::IDM_TAB_NEW,
@@ -489,7 +523,8 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
         effect: TabMenuEffect::Duplicate,
         separator_before: false,
     },
-    // ペイン間移動／複製（#1417）。単一ペイン・最後の 1 枚の移動は淡色（`transfer_availability`）。
+    // Move / duplicate between panes (#1417). A single pane, or moving the last tab, is grayed
+    // out (`transfer_availability`).
     TabMenuItem {
         command: menu::IDM_TAB_MOVE_TO_OTHER_PANE,
         effect: TabMenuEffect::Transfer(crate::presentation::keyboard::tab_ops::TransferMode::Move),
@@ -505,8 +540,9 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
         effect: TabMenuEffect::ToggleLock,
         separator_before: false,
     },
-    // タブ名の変更（#1437）。「タブの色」サブメニューはこの直後に組む（`TAB_MENU_ITEMS` には
-    // 乗せず、`show_tab_context_menu` が押したタブがあるときだけ手で足す）。
+    // Renaming the tab (#1437). The "Tab Color" submenu is built right after this (it is not put
+    // in `TAB_MENU_ITEMS`; `show_tab_context_menu` adds it by hand only when there is a pressed
+    // tab).
     TabMenuItem {
         command: menu::IDM_TAB_RENAME,
         effect: TabMenuEffect::Rename,
@@ -536,14 +572,14 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
         ),
         separator_before: false,
     },
-    // 閉じる群の下に区切って置く（#1343）。ブラウザーのタブメニューと同じ並びで、
-    // 「閉じる」を押した直後の目線の先に「開き直す」が来る。
+    // Placed below the close group, with a separator (#1343). It is the same order as a
+    // browser's tab menu, so "Reopen" comes where the eyes are right after pressing "Close".
     TabMenuItem {
         command: menu::IDM_TAB_REOPEN_CLOSED,
         effect: TabMenuEffect::ReopenClosed,
         separator_before: true,
     },
-    // タブセット（#1396）。既存の閉じる/開き直す群と区切る。
+    // Tab sets (#1396). Separated from the existing close / reopen group.
     TabMenuItem {
         command: menu::IDM_TAB_SET_SAVE,
         effect: TabMenuEffect::SaveTabSet,
@@ -556,23 +592,27 @@ pub(crate) const TAB_MENU_ITEMS: &[TabMenuItem] = &[
     },
 ];
 
-/// メニューに実際に並ぶ項目を決める（#1734）。返すのは「項目・直前に区切り線を置くか・
-/// 押せるか・チェック状態（チェック項目でなければ `None`）」の 4 つ組。
+/// Decides the items that actually appear in the menu (#1734). It returns a 4-tuple of "item,
+/// whether to put a separator line just before, whether it can be pressed, check state (`None`
+/// if it is not a check item)".
 ///
-/// **組み立てから切り出した純関数にしてある。** ポップアップは実機でしか開かない
-/// （外から `WM_CONTEXTMENU` を投げても自前描画の窓は現れない——`the_copy_path_submenu_*` の
-/// 実測）ので、並びと淡色化を足場から確かめられる形がここに要る。
+/// **It is a pure function cut out of the construction.** The popup opens only on a real machine
+/// (even if `WM_CONTEXTMENU` is thrown from outside, the self-drawn window does not appear — the
+/// measurement of `the_copy_path_submenu_*`), so a form that lets the order and the graying out
+/// be checked from a foothold is needed here.
 ///
-/// 区切り線は**先頭には置かない**。余白のメニューでは前半が丸ごと消えるため、
-/// `separator_before` をそのまま流すと区切り線から始まるメニューになる。
+/// A separator line is **not put first**. In the margin menu the first half disappears
+/// entirely, so passing `separator_before` through as is would make a menu that starts with a
+/// separator line.
 ///
-/// `closed_tabs` は閉じたタブの記録の件数（#1343）。「閉じたタブを開き直す」の淡色化にだけ使う。
+/// `closed_tabs` is the number of records of closed tabs (#1343). It is used only for graying
+/// out "Reopen closed tab".
 ///
-/// `locked` は表示 index ごとのロック状態（#1395）。「閉じる」「他/左/右を閉じる」の淡色化と、
-/// 「タブをロック」のチェック状態に使う。
+/// `locked` is the lock state per display index (#1395). It is used for graying out "Close" and
+/// "Close others / left / right", and for the check state of "Lock tab".
 ///
-/// `pane_count` はウィンドウ全体のペイン数（#1417）。ペイン間移動／複製の淡色化
-/// （[`TabMenuEffect::Transfer`]）にだけ使う。
+/// `pane_count` is the number of panes in the whole window (#1417). It is used only for graying
+/// out the move / duplicate between panes ([`TabMenuEffect::Transfer`]).
 fn tab_menu_layout(
     tab_count: usize,
     tab_index: Option<usize>,
@@ -598,10 +638,11 @@ fn tab_menu_layout(
         .collect()
 }
 
-/// タブの色帯サブメニュー（#1437）に並ぶ項目——id と、それが表す色（`None` は「なし」）。
-/// **掲載（[`show_tab_context_menu`]）と選択の引き当て（[`tab_menu_message`]）の両方がここを
-/// 引く。** 表を分けると、色を足したのに片方だけ更新して選んでも実行されない項目ができる
-/// （[`TAB_MENU_ITEMS`] と同じ理由）。
+/// The items of the tab color band submenu (#1437) — an id and the color it stands for (`None` is
+/// "None"). **Both the listing ([`show_tab_context_menu`]) and the lookup of the selection
+/// ([`tab_menu_message`]) draw from here.** If the table were split, a color could be added but
+/// only one side updated, leaving an item that does nothing when chosen (the same reason as
+/// [`TAB_MENU_ITEMS`]).
 pub(crate) const TAB_COLOR_ITEMS: &[(usize, Option<crate::domain::tag::TagColor>)] = &[
     (menu::IDM_TAB_COLOR_NONE, None),
     (
@@ -634,9 +675,9 @@ pub(crate) const TAB_COLOR_ITEMS: &[(usize, Option<crate::domain::tag::TagColor>
     ),
 ];
 
-/// タブの色帯サブメニューに並ぶ項目を決める（#1437）。返すのは「id・色・チェックするか」の
-/// 3 つ組。チェックは `current`（押したタブの現在色）と一致する 1 項目だけに立つ——`None` なら
-/// 「なし」にチェックが立つ。
+/// Decides the items of the tab color band submenu (#1437). It returns a 3-tuple of "id, color,
+/// whether to check". The check is set on only the one item that matches `current` (the current
+/// color of the pressed tab) — if it is `None`, "None" is checked.
 fn tab_color_menu_layout(
     current: Option<crate::domain::tag::TagColor>,
 ) -> Vec<(usize, Option<crate::domain::tag::TagColor>, bool)> {
@@ -646,14 +687,16 @@ fn tab_color_menu_layout(
         .collect()
 }
 
-/// 押したタブの同一性（`Tab::view_id`）から、**今の**表示 index を引き直す（#1734）。
+/// Looks up the **current** display index again from the identity of the pressed tab
+/// (`Tab::view_id`) (#1734).
 ///
-/// メニューを開いている間にそのタブが閉じていれば `None`。#1991 の自動クローズ
-/// （`DirWatcherController::apply_fallback` → `close_gone_tab`）は監視イベントと存在確認の
-/// 非同期な結果が起点で、ポップアップのモーダルループがそれを配送するため、**開いたときの
-/// 表示 index は閉じたときには別のタブを指しうる**。
+/// It is `None` if the tab was closed while the menu was open. The automatic close of #1991
+/// (`DirWatcherController::apply_fallback` → `close_gone_tab`) starts from the asynchronous
+/// results of watch events and existence checks, and the popup's modal loop delivers them, so
+/// **the display index at the time of opening can point at a different tab by the time of
+/// closing**.
 ///
-/// `view_id` が `None`（タブの無い余白のメニュー）ならそのまま `None` を返す。
+/// If `view_id` is `None` (the margin menu with no tab), `None` is returned as it is.
 fn tab_index_of(
     state: &WindowState,
     pane_index: usize,
@@ -670,9 +713,10 @@ fn tab_index_of(
         .position(|tab| tab.view_id == view_id)
 }
 
-/// タブの右クリックメニューが閉じたあと、選ばれた id を落とし先へ引き当てる（#1734）。
+/// After the tab's right-click menu closes, looks up the chosen id to its destination (#1734).
 ///
-/// 掲載（[`TAB_MENU_ITEMS`]）と同じ表を引く。帯 id（ユーザーコマンド）はここへ来ない。
+/// It draws from the same table as the listing ([`TAB_MENU_ITEMS`]). Band ids (user commands)
+/// do not come here.
 fn tab_menu_message(
     cmd: usize,
     pane_index: usize,
@@ -691,10 +735,11 @@ fn tab_menu_message(
     })
 }
 
-/// ツリーのノードの vpath がドライブのルート（`E:\`）なら、その文字（大文字）を返す（#1414）。
+/// If the vpath of a tree node is the root of a drive (`E:\`), returns its letter (uppercase)
+/// (#1414).
 ///
-/// ドライブセクション直下かの構造判定は呼び出し側が行う。`E:\Sub` のようなサブフォルダーは
-/// 対象外。
+/// The structural decision of whether it is directly under the drive section is made by the
+/// caller. A subfolder such as `E:\Sub` is out of scope.
 fn tree_drive_root_letter(vpath: &VirtualPath) -> Option<char> {
     let VirtualPath::Physical(p) = vpath else {
         return None;
@@ -705,19 +750,20 @@ fn tree_drive_root_letter(vpath: &VirtualPath) -> Option<char> {
     crate::application::removable_drives::drive_letter_of_path(p).map(|c| c.to_ascii_uppercase())
 }
 
-/// ツリーのノードの vpath が `subst` で張られたドライブのルートなら、その文字を返す（#1414）。
+/// If the vpath of a tree node is the root of a drive set up by `subst`, returns its letter
+/// (#1414).
 ///
-/// `QueryDosDeviceW` は即座に戻るので右クリックのたびに引いてよい。
+/// `QueryDosDeviceW` returns immediately, so it may be queried on every right click.
 fn tree_subst_drive_letter(vpath: &VirtualPath) -> Option<char> {
     let letter = tree_drive_root_letter(vpath)?;
     crate::infrastructure::dos_device::subst_target(letter).map(|_| letter)
 }
 
-/// ツリーのノードの vpath がネットワークドライブ（接続中か、永続割り当ての未接続）のルートなら、
-/// その文字を返す（#1378）。
+/// If the vpath of a tree node is the root of a network drive (connected, or a persistent
+/// assignment that is not connected), returns its letter (#1378).
 ///
-/// `WNetGetConnectionW` は接続情報を引くだけ（実測は `network_drive::drive_connection` の doc）なので、右クリックのたびに
-/// 引いてよい。
+/// `WNetGetConnectionW` only looks up the connection information (for the measurement, see the
+/// doc of `network_drive::drive_connection`), so it may be queried on every right click.
 fn tree_network_drive_letter(vpath: &VirtualPath) -> Option<char> {
     let letter = tree_drive_root_letter(vpath)?;
     crate::infrastructure::network_drive::drive_connection(letter)
@@ -725,15 +771,17 @@ fn tree_network_drive_letter(vpath: &VirtualPath) -> Option<char> {
         .then_some(letter)
 }
 
-/// ツリーのノードの vpath が取り外し可能なドライブのルート（`E:\`）なら、そのルートを返す（#1495）。
+/// If the vpath of a tree node is the root of a removable drive (`E:\`), returns that root
+/// (#1495).
 ///
-/// 取り外し可否はキャッシュ読みだけ（I/O 無し）。ドライブセクション直下かの構造判定は
-/// 呼び出し側（[`TreeController::is_drives_section_node`]）が行う。
+/// Whether it can be removed is read from the cache only (no I/O). The structural decision of
+/// whether it is directly under the drive section is made by the caller
+/// ([`TreeController::is_drives_section_node`]).
 fn tree_ejectable_drive_root(vpath: &VirtualPath) -> Option<std::path::PathBuf> {
     let VirtualPath::Physical(p) = vpath else {
         return None;
     };
-    // ドライブのルート自身だけ（`E:\Sub` のようなサブフォルダーは対象外）。
+    // Only the drive root itself (a subfolder such as `E:\Sub` is out of scope).
     if p.parent().is_some() {
         return None;
     }
@@ -742,21 +790,25 @@ fn tree_ejectable_drive_root(vpath: &VirtualPath) -> Option<std::path::PathBuf> 
         .then(|| std::path::PathBuf::from(format!("{letter}:\\")))
 }
 
-/// ツリーの**余白**（ノードの無い場所）を右クリックしたときに並べる項目（#1752）。
+/// The items listed when the **blank area** of the tree (a place with no node) is right-clicked
+/// (#1752).
 ///
-/// **場所に依らない項目だけ**を置く。余白には対象ノードが無いので、ノードを取る項目
-/// （新しいタブで開く / ピン留めを解除 / 接続先の管理）は 1 つも成り立たない——押していない
-/// 場所を対象にしてしまうのが #1742 で塞いだ穴で、同じ穴を逆向きに開けないための線引きである。
-/// 不変条件は `tree_blank_menu_items_do_not_depend_on_a_node` が見張る。
+/// Only **items that do not depend on a location** are placed. The blank area has no target
+/// node, so no item that takes a node (Open in New Tab / Remove Pin / Manage Cloud
+/// Connections) makes sense — targeting a place that was not pressed is the hole closed in
+/// #1742, and this line keeps the same hole from being opened the other way around. The
+/// invariant is watched by `tree_blank_menu_items_do_not_depend_on_a_node`.
 ///
-/// **どれもコマンドレジストリに登録済みにする。** 出どころがこのメニューだけだと、ツリーが行で
-/// 埋まって余白が無いときに一生開けない項目になる（#1530 と同型）。登録してあればコマンド
-/// パレットからも `[keybindings]` からも届く。
+/// **Every one of them is registered in the command registry.** If this menu were their only
+/// source, they would be items that can never be opened when the tree is filled with rows and
+/// there is no blank area (the same form as #1530). Once registered, they are reachable from the
+/// command palette and from `[keybindings]` too.
 ///
-/// `[[user_commands]]` の帯はここには並べない。`context_menus` に「ツリーの背景」を足すと、
-/// マクロの対象になるノードが無いためアクティブペイン（＝押した場所とは別の場所）を指すしか
-/// なく、`$F` / `$D` が押していないフォルダーを指したまま外部プロセスが起動する。一覧の
-/// `background` スコープはカレントフォルダーという自然な対象があるので同じ扱いにはできない。
+/// The band of `[[user_commands]]` is not listed here. If "tree background" were added to
+/// `context_menus`, there would be no node to be the target of a macro, so it could only point
+/// at the active pane (= a place other than the one pressed), and `$F` / `$D` would launch an
+/// external process while pointing at a folder that was not pressed. The `background` scope of
+/// the list has a natural target, the current folder, so it cannot be treated the same way.
 pub(crate) const TREE_BLANK_MENU_COMMANDS: &[usize] = &[
     menu::IDM_TREE_REVEAL_CURRENT,
     menu::IDM_TREE_COLLAPSE_ALL,
@@ -766,10 +818,11 @@ pub(crate) const TREE_BLANK_MENU_COMMANDS: &[usize] = &[
 ];
 
 impl MainWindowActions {
-    /// 右クリックされた場所を決め、そこに応じたメニューを開く。
+    /// Decides where the right click happened and opens the menu that fits it.
     ///
-    /// `WindowState` を引数に取らないのは、どのメニューもモーダルループを回すため（#1725）。
-    /// 借用の区間割りは [`popup_host::with_state`] と [`Self::prepare_context_menu`] が持つ。
+    /// It does not take `WindowState` as an argument because every menu runs a modal loop
+    /// (#1725). The splitting of the borrow into sections is held by [`popup_host::with_state`]
+    /// and [`Self::prepare_context_menu`].
     ///
     /// # Safety
     ///
@@ -777,16 +830,16 @@ impl MainWindowActions {
     pub unsafe fn handle_wm_context_menu(window: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             let hwnd_target = HWND(wparam.0 as *mut _);
-            // 出どころは**どの枝より前に 1 回だけ**読む（#1753）。ここで読まずに枝の中で
-            // `GetCursorPos` を引くと、キーボード由来のメニューが「打鍵したときにマウスが
-            // どこにあったか」で決まる。
+            // The origin is read **only once, before any branch** (#1753). If it were not read
+            // here and `GetCursorPos` were called inside a branch, the menu from the keyboard
+            // would be decided by "where the mouse was when the key was struck".
             let origin = ContextMenuOrigin::from_lparam(lparam);
             let Some(state) = popup_host::state_of(window) else {
                 return LRESULT(0);
             };
             let site = Self::prepare_context_menu(state, window, hwnd_target, origin);
 
-            // ここから先は借用を 1 つも持たない。
+            // From here on, no borrow is held.
             match site {
                 Some(ContextMenuSite::Header { pane_index, point }) => {
                     Self::show_column_menu(window, hwnd_target, pane_index, point);
@@ -803,15 +856,15 @@ impl MainWindowActions {
         }
     }
 
-    /// 右クリックされた場所を決め、一覧の上なら**そのペインをアクティブにする**。
+    /// Decides where the right click happened and, if it is on a list, **activates that pane**.
     ///
-    /// 活性化と `PanelHost::url_changed` はメニューを開く前に済ませる副作用で、`WindowState` を
-    /// 触るのはここまで（#1725）。一覧のどのペインでもなければ `None`——呼び出し側がツリー側の
-    /// 判定へ回す。
+    /// The activation and `PanelHost::url_changed` are side effects finished before the menu is
+    /// opened, and this is as far as `WindowState` is touched (#1725). If it is not on the list of
+    /// any pane it is `None` — the caller passes it on to the tree-side decision.
     ///
     /// # Safety
     ///
-    /// Win32 のウィンドウ階層を辿るため unsafe。UI スレッドから呼ぶこと。
+    /// Unsafe because it walks the Win32 window hierarchy. Call it from the UI thread.
     unsafe fn prepare_context_menu(
         state: &mut WindowState,
         window: HWND,
@@ -819,18 +872,19 @@ impl MainWindowActions {
         origin: ContextMenuOrigin,
     ) -> Option<ContextMenuSite> {
         unsafe {
-            // タブバーは一覧の親でも子でもない別の子ウィンドウなので、**先に**引き当てる
-            // （#1734）。ここを一覧の探索より後ろに置くと、遡り探索が親（メインウィンドウ）
-            // まで行って空振りしたあと、ツリー側の判定へ落ちて何も出ない。
+            // The tab bar is a separate child window that is neither the parent nor a child of the
+            // list, so it is matched **first** (#1734). If this were placed after the search for
+            // the list, the upward search would go as far as the parent (the main window) and
+            // miss, then fall to the tree-side decision and show nothing.
             //
-            // タブバーは `DefWindowProc` の既定処理で `WM_RBUTTONUP` → `WM_CONTEXTMENU` を
-            // 生み、それを親へ転送する（バー自身は `WM_CONTEXTMENU` を扱わない）。バーは
-            // メインウィンドウの直接の子（`main_window_initializer`）なので、ここに
-            // `hwnd_target` = バーで届く。
+            // The tab bar produces `WM_RBUTTONUP` → `WM_CONTEXTMENU` through the default handling
+            // of `DefWindowProc` and forwards that to its parent (the bar itself does not handle
+            // `WM_CONTEXTMENU`). The bar is a direct child of the main window
+            // (`main_window_initializer`), so it arrives here with `hwnd_target` = the bar.
             //
-            // **ペインのアクティブ化はしない。** 一覧側（下）がしているのは、あちらの
-            // メニューの項目がアクティブペインを見て動くため。タブのメニューは対象を
-            // 明示で運ぶので、開くだけで見えている状態を動かす理由が無い。
+            // **The pane is not activated.** The list side (below) does it because the items of
+            // that menu act on the active pane. The tab's menu carries the target explicitly, so
+            // there is no reason to move the visible state just by opening it.
             if let Some(pane_index) = state.ui.pane_manager.panes.iter().position(|pane| {
                 pane.tab_control
                     .as_ref()
@@ -839,7 +893,7 @@ impl MainWindowActions {
                 return Some(ContextMenuSite::TabBar { pane_index, origin });
             }
 
-            // リストビューのペインを特定 (親を遡って検索)
+            // Identify the list view's pane (search upward through the parents)
             let mut active_pane_idx = None;
             let mut current_hwnd = hwnd_target;
             while !current_hwnd.0.is_null() {
@@ -860,14 +914,17 @@ impl MainWindowActions {
 
             let idx = active_pane_idx?;
             state.ui.pane_manager.set_active_pane_index(idx);
-            // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+            // Switching panes is also a change of the active URL. Notify all Panels (address
+            // bar / tree).
             PanelHost::url_changed(state, window);
 
-            // #836: 列ヘッダー上の右クリックは「表示する列」メニューを出し、通常のファイル一覧
-            // コンテキストメニューへは進めない。詳細（List）モードのヘッダー帯のみで反応する。
+            // #836: A right click on the column header shows the "Columns to show" menu and does
+            // not proceed to the ordinary file list context menu. It reacts only on the header
+            // band in details (List) mode.
             //
-            // 判定にかけるのは **`WM_CONTEXTMENU` が運んだ点**で、実カーソルではない（#1753）。
-            // キーボード由来はそもそも帯の判定を行わない（[`context_menu_on_header`]）。
+            // What is fed to the decision is **the point that `WM_CONTEXTMENU` carried**, not the
+            // real cursor (#1753). From the keyboard, the band decision is not made at all
+            // ([`context_menu_on_header`]).
             let on_header = context_menu_on_header(origin, &|x, y| {
                 state.ui.pane_manager.panes[idx]
                     .active_tab()
@@ -889,11 +946,11 @@ impl MainWindowActions {
         }
     }
 
-    /// 一覧の右クリックメニューを開き、選ばれた項目を実行する。
+    /// Opens the list's right-click menu and executes the chosen item.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     unsafe fn show_list_context_menu(
         window: HWND,
         hwnd_target: HWND,
@@ -910,23 +967,27 @@ impl MainWindowActions {
                      entries: user_entries,
                      mount,
                  }| {
-                    // シェル項目（#797）は `IContextMenu::InvokeCommand` で実行する。装着は
-                    // ここで解き、**実行は借用を閉じてから**——`InvokeCommand` はダイアログを
-                    // 出しうる＝また `wnd_proc` へ再入する（#1725）。
+                    // Shell items (#797) are executed with `IContextMenu::InvokeCommand`. The
+                    // attachment is released here, and **the execution happens after the borrow
+                    // is closed** — `InvokeCommand` may show a dialog, i.e. it re-enters
+                    // `wnd_proc` again (#1725).
                     let is_shell = cmd != 0 && ShellContextMenu::contains(cmd as u32);
                     let shell = is_shell
                         .then(|| state.ui.active_shell_menu.take())
                         .flatten();
-                    // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
+                    // The menu is closed, so release the shell menu (cleanup of the message
+                    // forwarding destination).
                     state.ui.active_shell_menu = None;
 
-                    // ユーザー定義外部コマンド（#1440）は**メニューを組んだときの設定**から
-                    // 起動対象を決める。`WM_COMMAND` へ回すと受信側が config を読み直し、
-                    // 開いている隙に設定が並べ替わっていれば別の登録が起動する
-                    // （PR #1733 レビュー P2）。帯の id である以上その先に他の解釈は無いので、
-                    // 引き当てられなくても `WM_COMMAND` へは流さない。**ここで実行してよい**
-                    // のは `CreateProcessW` が `wnd_proc` へ再入しないため（シェル項目・
-                    // `WM_COMMAND` との違い）。
+                    // A user-defined external command (#1440) decides what to launch from **the
+                    // settings at the time the menu was built**. If it were passed on to
+                    // `WM_COMMAND`, the receiver would reread the config, and if the settings were
+                    // reordered while the menu was open, a different registration would launch
+                    // (PR #1733 review P2). Since it is a band id, there is no other
+                    // interpretation beyond it, so it is not passed on to `WM_COMMAND` even when
+                    // it cannot be looked up. **It is fine to execute here** because
+                    // `CreateProcessW` does not re-enter `wnd_proc` (unlike shell items and
+                    // `WM_COMMAND`).
                     let is_user_command = !is_shell && menu::user_cmd_index(cmd).is_some();
                     if is_user_command && let Some(entry) = user_entries.entry_for_command_id(cmd) {
                         UserCommandController::run_entry(
@@ -937,16 +998,18 @@ impl MainWindowActions {
                         );
                     }
 
-                    // マウント先の文字（#1414）。帯の id は `WM_COMMAND` へ流さない（受信側は
-                    // フォルダーを知らない）。引き当てられなくても流さない。
+                    // The letter to mount at (#1414). A band id is not passed on to `WM_COMMAND`
+                    // (the receiver does not know the folder). It is not passed on even when it
+                    // cannot be looked up.
                     let mount_letter = menu::mount_letter_of_cmd(cmd);
 
                     move || {
                         match shell {
                         Some(scm) => scm.invoke(cmd as u32, window),
-                        // シェルの id は自前のディスパッチ表に無い。装着が外れていた場合は
-                        // **何もしない**（`WM_COMMAND` へ回すと無関係のコマンドに化ける）。
-                        // ユーザーコマンドは上で実行済み。
+                        // A shell id is not in our own dispatch table. If the attachment was
+                        // detached, **do nothing** (passing it on to `WM_COMMAND` would turn it
+                        // into an unrelated command). User commands have already been executed
+                        // above.
                         None if is_shell || is_user_command => {}
                         None if mount_letter.is_some() => {
                             if let Some((folder, letters)) = mount
@@ -959,7 +1022,7 @@ impl MainWindowActions {
                                 );
                             }
                         }
-                        // 独自項目: 従来どおり `WM_COMMAND` へ回す。
+                        // Our own item: pass it on to `WM_COMMAND` as before.
                         None => popup_host::forward_as_command(window, cmd),
                     }
                     }
@@ -968,12 +1031,12 @@ impl MainWindowActions {
         }
     }
 
-    /// 一覧の右クリックメニューを組む。`WindowState` を触るのはここまでで、表示と実行は
-    /// [`popup_host::with_state`] が借用の外で行う（#1725）。
+    /// Builds the list's right-click menu. This is as far as `WindowState` is touched; showing and
+    /// executing are done outside the borrow by [`popup_host::with_state`] (#1725).
     ///
     /// # Safety
     ///
-    /// Win32 のメニュー API と生ポインタを扱うため unsafe。UI スレッドから呼ぶこと。
+    /// Unsafe because it handles the Win32 menu API and raw pointers. Call it from the UI thread.
     unsafe fn build_list_context_menu(
         state: &mut WindowState,
         window: HWND,
@@ -982,24 +1045,27 @@ impl MainWindowActions {
         origin: ContextMenuOrigin,
     ) -> Option<PopupRequest<ListMenuData>> {
         unsafe {
-            // メニューを開くスクリーン座標。**対象の行を決めるヒットテストとは別物**（#1753）
-            // ——キーボード由来は押した場所が無いので、位置だけカーソルへ落とす。
+            // The screen coordinates at which the menu opens. **This is a different thing from the
+            // hit test that decides the target row** (#1753) — from the keyboard there is no
+            // place that was pressed, so only the position falls to the cursor.
             let point = origin.popup_point();
 
-            // 項目向けメニューか、フォルダー向け（新規作成・貼り付け）メニューか。
+            // Whether it is the menu for an item or the menu for the folder (New, Paste).
             //
-            // マウス由来の判定は**押した点の下に行があるか**（#884）。フォーカス行の有無では
-            // 代用できない: 一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしても
-            // それは動かないため、常に項目向けメニューになって「新規作成」へ辿り着けなかった
-            // （実機で確認）。Explorer と同じく、余白の右クリックはフォルダー向けメニューを出す。
-            // 行の上での右クリックは `WM_RBUTTONDOWN` / `WM_RBUTTONUP` が既にその行を単独選択
-            // している。
+            // For the mouse, the decision is **whether there is a row under the point that was
+            // pressed** (#884). The presence of a focused row cannot stand in for it: the list
+            // always has a focused row from right after enumeration, and it does not move even
+            // when the blank area is right-clicked, so it was always the menu for an item and
+            // "New" could not be reached (confirmed on a real machine). As in Explorer, a right
+            // click on the blank area shows the menu for the folder. For a right click on a row,
+            // `WM_RBUTTONDOWN` / `WM_RBUTTONUP` have already selected that row alone.
             //
-            // **キーボード由来（`Shift+F10`）だけはフォーカス行**（#1753）。押した場所が無い
-            // ので、代わりに実カーソルを引くと「打鍵したときにマウスがどこにあったか」でメニュー
-            // が決まる。フォーカス行を対象にするのは実行側とも揃う——選択が空なら
-            // `Pane::get_selected_file_items` がフォーカス行 1 件へフォールバックする（#1274）。
-            // フォーカス行が無ければ `None`＝フォルダー向けメニュー。
+            // **Only from the keyboard (`Shift+F10`) is it the focused row** (#1753). There is no
+            // place that was pressed, and if the real cursor were queried instead, the menu would
+            // be decided by "where the mouse was when the key was struck". Targeting the focused
+            // row also matches the executing side — when the selection is empty,
+            // `Pane::get_selected_file_items` falls back to the one focused row (#1274). If there
+            // is no focused row it is `None` = the menu for the folder.
             let target = state.ui.pane_manager.panes[idx]
                 .active_tab()
                 .list_view
@@ -1013,13 +1079,14 @@ impl MainWindowActions {
 
             let mut has_selection = false;
             let mut selected_is_dir = false;
-            // 押した行がフォルダーのときの OS パス（マウント対象, #1414）。
+            // The OS path when the pressed row is a folder (the mount target, #1414).
             let mut selected_dir_path: Option<std::path::PathBuf> = None;
             let mut selected_is_registered = false;
             let mut selected_is_pinned = false;
-            // 押した行の表示名（#1358）。`patterns` を書いたユーザーコマンドの掲載を絞るのに
-            // 使う。`..` は対象にしない——マクロの対象から落とすのと同じ理由で、`..` に
-            // 合わせて登録を出し分けても意味が無い。
+            // The display name of the pressed row (#1358). It is used to narrow the listing of
+            // user commands that wrote `patterns`. `..` is not a target — for the same reason it
+            // is dropped from the macro targets, there is no point in showing registrations
+            // differently to match `..`.
             let mut target_name: Option<String> = None;
             if let Some(index) = target {
                 has_selection = true;
@@ -1035,9 +1102,9 @@ impl MainWindowActions {
                     }
                 }
             }
-            // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
-            // トグルハンドラー（pin.rs / folder_registration.rs）と同一の導出で、
-            // メニューラベルと実際の動作を一致させる。
+            // The canonical URL of the focused item (ID correspondence for the pinned:// list and
+            // the GD/Box lists, #657 review). It is the same derivation as the toggle handlers
+            // (pin.rs / folder_registration.rs), so the menu label matches the actual behavior.
             if selected_is_dir
                 && let Some(item_path) = NavigationController::focused_dir_canonical_url(state, idx)
             {
@@ -1054,55 +1121,60 @@ impl MainWindowActions {
                     .is_some_and(|m| m.contains(&item_path));
             }
 
-            // ごみ箱内かどうかを確認
+            // Check whether it is inside the Recycle Bin
             let is_in_recycle_bin = state.ui.pane_manager.panes[idx]
                 .get_current_path()
                 .is_recycle_bin();
-            // 書庫の中を開いているか（#1364）。真なら選択項目を取り出す「展開...」を載せる。
-            // メニューバーに展開が無く `U` も一覧限定なので、書庫の中では**ここが主な入口**
-            // になる。書庫の外では出さない——そちらの展開は「書庫ファイルを選ぶ」操作で、
-            // 選択が書庫でなければ何も起きないためである。
+            // Whether an archive is open (#1364). If true, add "Extract..." that takes the
+            // selected items out. The menu bar has no extract and `U` is limited to the list, so
+            // inside an archive **this is the main entry point**. It is not shown outside an
+            // archive — extraction there is the operation of "choosing an archive file", and
+            // nothing happens when the selection is not an archive.
             let is_in_archive = state.ui.pane_manager.panes[idx]
                 .get_current_path()
                 .is_in_archive();
 
-            // ポップアップメニューを作成
+            // Create the popup menu
             use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle};
             use crate::presentation::components::popup_menu::MenuPopupStyle;
             use crate::presentation::glyph_icon::glyph;
-            // アイコン（#678）はテーマ追従色（text_primary）・DPI スケール 16px で描く。
-            // ハイコントラストでは `None`（アイコンなし, #1110）。メニューは開くたびに
-            // 組み直すので、テーマ切替は次に開いた時点で自然に反映される。
+            // The icons (#678) are drawn in the theme-following color (text_primary), 16px scaled
+            // by DPI. In high contrast it is `None` (no icons, #1110). The menu is rebuilt every
+            // time it opens, so a theme switch is reflected naturally the next time it opens.
             let icon_style = MenuIconStyle::from_tokens(
                 state.ui.theme_state.theme.colors(),
                 state.ui.theme_state.theme.scale(16),
             );
-            // 「ドライブ文字としてマウント」の対象と空き文字（#1414）。並べたときだけ `Some`。
+            // The target of "Mount as Drive Letter" and the free letters (#1414). `Some` only when
+            // it was listed.
             let mut mount_target: Option<(std::path::PathBuf, Vec<char>)> = None;
             {
                 let builder = MenuBuilder::new_popup().ok()?;
-                // Windows 11 スタイルの自前ポップアップ（#853）で出す。サブメニューは
-                // 親のスタイルを引き継ぐので、ここだけに与えればよい。
+                // Shown in the Windows 11-style custom popup (#853). Submenus inherit the
+                // parent's style, so giving it here alone is enough.
                 let builder = builder
                     .with_icon_style(icon_style)
                     .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
                 let mut builder = if has_selection {
-                    // 選択あり: ファイル操作メニュー
+                    // With a selection: the file operation menu
                     let builder = builder.add_icon_item(
                         menu::IDM_FILE_OPEN,
                         &crate::fl!("menu-file-open"),
                         glyph::OPEN,
                     );
-                    // 「新しいタブで開く」（#1418）と「もう一方のペインで開く」（#1496）は
-                    // 「開く」の直後に並べる。**同じ行を別の場所で開く 2 項目**なので、掲載も
-                    // 対象の解決も 1 つの判定から引く（`focused_new_tab_target`。コマンド・
-                    // 中クリックとも同じ 1 か所）。フォルダー以外・合成リスティングでは
-                    // **項目ごと出さない**——このメニューは `apply_menu_enable`
-                    // （`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく非掲載で揃える
-                    // （ターミナル・ショートカット作成と同じ扱い）。
+                    // "Open in New Tab" (#1418) and "Open in Other Pane" (#1496) are placed right
+                    // after "Open". They are **2 items that open the same row somewhere else**, so
+                    // both the listing and the resolution of the target are taken from one decision
+                    // (`focused_new_tab_target`, the one place shared with the command and the
+                    // middle click). For anything other than a folder, and for synthetic listings,
+                    // **the item is not shown at all** — this menu does not go through
+                    // `apply_menu_enable` (via `WM_INITMENUPOPUP`), so it is aligned by not
+                    // listing rather than by graying out (the same treatment as terminal and
+                    // create shortcut).
                     //
-                    // ペインが 1 枚でも出す。開き先はコマンド側が作る（#1496）ので、
-                    // 「押しても何も起きない」項目にはならない。
+                    // It is shown even with a single pane. The command side creates the place to
+                    // open into (#1496), so it does not become an item that "does nothing when
+                    // pressed".
                     let can_open_folder_elsewhere =
                             crate::presentation::windows::listview_notify_handler::
                                 focused_new_tab_target(state, idx)
@@ -1123,9 +1195,10 @@ impl MainWindowActions {
                         builder
                     };
                     let builder = builder.add_separator();
-                    // このメニューの可否判定はすべてこの 1 つの文脈から引く（選択なし側と同じ
-                    // 理由）。取り直すとクリップボードの形式問い合わせが項目ごとに走るうえ、
-                    // その間に中身が変われば同じメニュー内で判定がずれる。
+                    // Every availability decision of this menu is taken from this one context (the
+                    // same reason as the no-selection side). Fetching it again would run the
+                    // clipboard format query for every item, and if the contents changed in
+                    // between, the decisions would drift apart within the same menu.
                     let write_ctx = StatusUiController::command_context(state);
                     let builder = if is_in_recycle_bin {
                         builder
@@ -1141,10 +1214,12 @@ impl MainWindowActions {
                             &crate::fl!("menu-edit-copy"),
                             glyph::COPY,
                         );
-                        // 移動は削除・名前の変更（下）と同じくレジストリの可否で淡色にする（#2440）。
-                        // 項目の id は `IDM_EDIT_CUT`（`IDM_EDIT_MOVE` と同じ処理へ配送）だが、
-                        // 可否の登録は `IDM_EDIT_MOVE` にしかないのでそちらで引く。常に有効で出すと、
-                        // 読み取り専用の場所や `sync://` 一覧で押せるのに断られる。
+                        // Move is grayed out by the registry's availability, like delete and rename
+                        // (below) (#2440). The item's id is `IDM_EDIT_CUT` (dispatched to the same
+                        // handling as `IDM_EDIT_MOVE`), but the availability is registered only for
+                        // `IDM_EDIT_MOVE`, so it is looked up there. If it were always shown
+                        // enabled, it could be pressed in a read-only place or a `sync://` list and
+                        // be refused.
                         let move_label = crate::fl!("menu-edit-move");
                         let builder = if crate::presentation::command_registry::enabled(
                             menu::IDM_EDIT_MOVE,
@@ -1155,15 +1230,17 @@ impl MainWindowActions {
                             builder.add_disabled_item(menu::IDM_EDIT_CUT, &move_label)
                         };
                         let builder = builder
-                            // クリップボード（OS）へのコピー/切り取り（#872）。ペイン間転送の
-                            // 上記 2 項目とは別動作で、Explorer など他アプリへ渡す。
+                            // Copy / cut to the (OS) clipboard (#872). A different behavior from
+                            // the 2 items above, which transfer between panes: this hands over to
+                            // other apps such as Explorer.
                             .add_icon_item(
                                 menu::IDM_CLIPBOARD_COPY,
                                 &crate::fl!("menu-clipboard-copy"),
                                 glyph::COPY,
                             );
-                        // 切り取りも移動と同じくレジストリの可否で淡色にする（#2449）。`sync://`
-                        // 一覧の行（同期ルート）は門番が断るので、常に有効で出すと押せるのに断られる。
+                        // Cut is also grayed out by the registry's availability, like move (#2449).
+                        // A row of a `sync://` list (a sync root) is refused by the gatekeeper, so
+                        // if it were always shown enabled it could be pressed and then refused.
                         let cut_label = crate::fl!("menu-clipboard-cut");
                         let builder = if crate::presentation::command_registry::enabled(
                             menu::IDM_CLIPBOARD_CUT,
@@ -1173,11 +1250,12 @@ impl MainWindowActions {
                         } else {
                             builder.add_disabled_item(menu::IDM_CLIPBOARD_CUT, &cut_label)
                         };
-                        // 選択フォルダーへの直接貼り付け（#1501）。クリップボードにファイルが
-                        // 載っていて、対象がちょうど 1 件のフォルダーのときだけ**項目ごと出す**
-                        // （淡色ではなく非掲載。ターミナル・ショートカット作成と同じ扱いで、
-                        // このメニューは `apply_menu_enable` を通らない）。判定はメニューバー・
-                        // パレットと同じレジストリから引き、条件をここへ書き写さない。
+                        // Pasting directly into the selected folder (#1501). **The item is shown**
+                        // only when there are files on the clipboard and the target is exactly 1
+                        // folder (not listed rather than grayed out; the same treatment as
+                        // terminal and create shortcut, since this menu does not go through
+                        // `apply_menu_enable`). The decision is taken from the same registry as
+                        // the menu bar and the palette, and the condition is not copied here.
                         let builder = if crate::presentation::command_registry::enabled(
                             menu::IDM_PASTE_INTO_FOLDER,
                             &write_ctx,
@@ -1190,9 +1268,10 @@ impl MainWindowActions {
                         } else {
                             builder
                         };
-                        // フォルダーの中身を引き上げ（#1439）。押した行がフォルダーで、レジストリの
-                        // 可否（カレントが書き込み可能・一覧の対象あり）が立つときだけ項目ごと出す
-                        // （#1501 と同じ非掲載方式）。
+                        // Lifting the contents of a folder (#1439). The item is shown only when the
+                        // pressed row is a folder and the registry's availability (the current
+                        // location is writable and the list has a target) holds (the same
+                        // not-listed approach as #1501).
                         let builder = if selected_is_dir
                             && crate::presentation::command_registry::enabled(
                                 menu::IDM_EDIT_LIFT_CONTENTS,
@@ -1206,19 +1285,21 @@ impl MainWindowActions {
                         } else {
                             builder
                         };
-                        // パス文字列のコピー（#863）。3 種あるのでサブメニューにまとめ、
-                        // コンテキストメニューの縦を伸ばさない。HMENU の確保に失敗したら
-                        // 黙って省く（他の項目は通常どおり使える）。
+                        // Copying the path string (#863). There are 3 kinds, so they are gathered
+                        // into a submenu to keep the context menu from growing taller. If
+                        // allocating the HMENU fails, it is silently omitted (the other items
+                        // remain usable as usual).
                         let builder = match copy_path_submenu(icon_style) {
                             Some(submenu) => {
                                 builder.add_submenu(submenu, &crate::fl!("menu-copy-path-submenu"))
                             }
                             None => builder,
                         };
-                        // ショートカット（`.lnk`）作成（#882）。ローカルのカレント以外では
-                        // 作れないため、その場合は項目ごと出さない（グレー表示の代わり。
-                        // このメニューは `WM_INITMENUPOPUP` によるレジストリ連動の外にある）。
-                        // 判定はコマンドの有効条件と同じ 1 か所を共有する。
+                        // Creating a shortcut (`.lnk`) (#882). It cannot be created anywhere but a
+                        // local current location, so in that case the item is not shown at all
+                        // (instead of being grayed out; this menu is outside the registry linkage
+                        // done by `WM_INITMENUPOPUP`). The decision shares the same one place as
+                        // the command's enabling condition.
                         let builder = if FileOperationController::local_physical_dest_ok(state, idx)
                         {
                             builder.add_icon_item(
@@ -1229,10 +1310,11 @@ impl MainWindowActions {
                         } else {
                             builder
                         };
-                        // リンク（シンボリックリンク / ハードリンク / ジャンクション）作成
-                        // （#1342）。出所がローカルの実体でなければ作れないので、その場合は
-                        // 項目ごと出さない。宛先（反対ペイン）の可否は入力を受けてから見る。
-                        // 判定は `V`（登録ビューアー）と同じ「一覧の項目が OS のパスを持つか」。
+                        // Creating a link (symbolic link / hard link / junction) (#1342). It cannot
+                        // be created unless the source is a local real entity, so in that case the
+                        // item is not shown at all. Whether the destination (the opposite pane) is
+                        // usable is looked at after the input is received. The decision is the same
+                        // as `V` (the registered viewer): "whether the list item has an OS path".
                         let builder =
                             if FileOperationController::local_physical_source_ok(state, idx) {
                                 builder.add_icon_item(
@@ -1243,9 +1325,9 @@ impl MainWindowActions {
                             } else {
                                 builder
                             };
-                        // 選択項目を書庫から取り出す（#1364）。コマンド自体は書庫の外でも
-                        // 有効だが、**掲載は書庫の中だけ**にする（判定は 1 つ上の
-                        // `is_in_archive`）。
+                        // Extracting the selected items from an archive (#1364). The command itself
+                        // is also valid outside an archive, but **it is listed only inside an
+                        // archive** (the decision is `is_in_archive`, one above).
                         let builder = if is_in_archive {
                             builder.add_icon_item(
                                 menu::IDM_FILE_EXTRACT,
@@ -1257,14 +1339,16 @@ impl MainWindowActions {
                         };
                         builder.add_separator()
                     };
-                    // 削除・名前の変更（#1328）。アーカイブ等の読み取り専用 FS では実行できない
-                    // ので淡色にする。このメニューは `apply_menu_enable`（`WM_INITMENUPOPUP`
-                    // 経由）を通らないため、貼り付け（#873）と同じくレジストリの判定を自前で
-                    // 引いて出し分ける（条件をここに書き写さない）。
+                    // Delete and rename (#1328). They cannot be executed on a read-only FS such as
+                    // an archive, so they are grayed out. This menu does not go through
+                    // `apply_menu_enable` (via `WM_INITMENUPOPUP`), so, as with paste (#873), the
+                    // registry's decision is queried on its own to show them differently (the
+                    // condition is not copied here).
                     //
-                    // **ごみ箱では「完全に削除」を出す**（#1600）。ごみ箱の項目に対する削除は
-                    // どちらのコマンドでも恒久削除になるので、「削除」と出すと戻せる操作に
-                    // 見えてしまう。名前の変更はごみ箱項目に `rename` verb が無いため淡色のまま。
+                    // **In the Recycle Bin, "Delete Permanently" is shown** (#1600). Deleting an
+                    // item in the Recycle Bin is a permanent deletion with either command, so
+                    // showing "Delete" would make it look like an operation that can be undone.
+                    // Rename stays grayed out because Recycle Bin items have no `rename` verb.
                     let (delete_id, delete_label) = if is_in_recycle_bin {
                         (
                             menu::IDM_EDIT_DELETE_PERMANENT,
@@ -1294,9 +1378,9 @@ impl MainWindowActions {
                         &crate::fl!("menu-file-properties"),
                         glyph::PROPERTIES,
                     );
-                    // ブロックの解除（#1373）。`Zone.Identifier` は NTFS の ADS なので、
-                    // 一覧の項目が OS のパスを持つときだけ出す。ごみ箱の項目は元の場所へ
-                    // 戻る前提のもので出さない。
+                    // Unblock (#1373). `Zone.Identifier` is an NTFS ADS, so it is shown only when
+                    // the list item has an OS path. Items in the Recycle Bin are meant to go back
+                    // to their original place, so it is not shown for them.
                     let builder = if FileOperationController::local_physical_source_ok(state, idx)
                         && !is_in_recycle_bin
                     {
@@ -1304,9 +1388,10 @@ impl MainWindowActions {
                     } else {
                         builder
                     };
-                    // タグ（#1317）。ごみ箱の中の項目は元の場所へ戻る前提のもので、
-                    // 今のパスに付けても復元後には残らないため出さない。設定オフ・
-                    // ハイコントラストでも出さない（付けても見えないため）。
+                    // Tags (#1317). Items in the Recycle Bin are meant to go back to their original
+                    // place, and a tag put on the current path would not survive the restore, so
+                    // it is not shown. It is not shown either when the setting is off or in high
+                    // contrast (a tag put on would not be visible).
                     let builder = if !is_in_recycle_bin && state.ui.tags.is_active() {
                         match tags_submenu(state, icon_style) {
                             Some(submenu) => builder
@@ -1336,8 +1421,9 @@ impl MainWindowActions {
                                 glyph::FAVORITE_FOLDER,
                             )
                             .add_icon_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label, glyph::PIN);
-                        // ドライブ文字としてマウント（#1414）。ローカルの実体のフォルダー
-                        // （検索結果を含む）だけ。対象は**この行**。空きはここで 1 度だけ取る。
+                        // Mount as drive letter (#1414). Only for a folder that is a local real
+                        // entity (including search results). The target is **this row**. The free
+                        // letters are taken only once, here.
                         match selected_dir_path.as_ref().filter(|_| {
                             FileOperationController::local_physical_source_ok(state, idx)
                         }) {
@@ -1361,18 +1447,20 @@ impl MainWindowActions {
                         builder
                     }
                 } else {
-                    // 選択なし: 新規作成・更新メニュー
+                    // Without a selection: the New / Refresh menu
                     //
-                    // 「新規作成」はサブメニュー（#884）。フォルダー / 空ファイルに加えて、
-                    // ローカルならシェルのテンプレート（`ShellNew`）を並べる（`HMENU` 確保に
-                    // 失敗したらフラットな従来項目へ戻す）。
+                    // "New" is a submenu (#884). In addition to folder / empty file, for a local
+                    // location it lists the shell's templates (`ShellNew`) (if allocating the
+                    // `HMENU` fails, it falls back to the flat conventional item).
                     let local_ok = FileOperationController::local_physical_dest_ok(state, idx);
-                    // このメニューの可否判定はすべてこの 1 つの文脈から引く。取り直すと
-                    // クリップボードの形式問い合わせが項目ごとに走るうえ、その間に中身が
-                    // 変われば同じメニュー内で判定がずれる。
+                    // Every availability decision of this menu is taken from this one context.
+                    // Fetching it again would run the clipboard format query for every item, and
+                    // if the contents changed in between, the decisions would drift apart within
+                    // the same menu.
                     let ctx = StatusUiController::command_context(state);
-                    // 読み取り専用（アーカイブ等）では作れないので淡色にする（#1328）。判定は
-                    // メニューバー・コマンドバーと同じレジストリから引く。
+                    // It cannot be created in a read-only location (an archive, etc.), so it is
+                    // grayed out (#1328). The decision is taken from the same registry as the menu
+                    // bar and the command bar.
                     let can_create =
                         crate::presentation::command_registry::enabled(menu::IDM_DIR_NEW, &ctx);
                     let new_label = crate::fl!("menu-dir-new");
@@ -1390,9 +1478,10 @@ impl MainWindowActions {
                         &crate::fl!("menu-view-refresh-context"),
                         glyph::REFRESH,
                     );
-                    // 現在フォルダーの表示設定をサブツリー全体へ適用（#485）。実ディレクトリ
-                    // ツリー以外（検索結果・セクション疑似ルート pinned/drives/cloud・ごみ箱・PC 等、#2298）では
-                    // 走査が破綻するため出さない（#485 レビュー P1。トリガー側にもガードあり）。
+                    // Apply the current folder's view settings to the whole subtree (#485). Outside
+                    // a real directory tree (search results, section pseudo roots such as
+                    // pinned/drives/cloud, the Recycle Bin, This PC, etc., #2298) the scan breaks
+                    // down, so it is not shown (#485 review P1. The trigger side has a guard too).
                     let applicable = crate::presentation::utils::supports_apply_view_props(
                         state.ui.pane_manager.panes[idx].get_current_path(),
                     );
@@ -1404,11 +1493,12 @@ impl MainWindowActions {
                     } else {
                         builder
                     };
-                    // クリップボードからの貼り付け（#873）。このコンテキストメニューは
-                    // `apply_menu_enable`（WM_INITMENUPOPUP 経由）を通らないため、Explorer と
-                    // 同じく「常に出して不可なら淡色」を自前で出し分ける。可否はメニューバー・
-                    // コマンドバーと同じレジストリの判定を引き、条件がずれないようにする
-                    // （`command_context` はアクティブペイン基準。上で `idx` をアクティブ化済み）。
+                    // Paste from the clipboard (#873). This context menu does not go through
+                    // `apply_menu_enable` (via WM_INITMENUPOPUP), so, as in Explorer, "always show
+                    // it, and gray it out if it is not possible" is done on its own. The
+                    // availability is taken from the same registry decision as the menu bar and
+                    // the command bar, so the conditions do not drift apart (`command_context` is
+                    // based on the active pane; `idx` was activated above).
                     let paste_label = crate::fl!("menu-clipboard-paste");
                     let can_paste = crate::presentation::command_registry::enabled(
                         menu::IDM_CLIPBOARD_PASTE,
@@ -1420,7 +1510,8 @@ impl MainWindowActions {
                     } else {
                         builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE, &paste_label)
                     };
-                    // クリップボード履歴から貼り付け（#1433）。同じく可否はレジストリの判定を引く。
+                    // Paste from the clipboard history (#1433). Likewise, the availability is taken
+                    // from the registry's decision.
                     let history_label = crate::fl!("menu-clipboard-paste-history");
                     let builder = if crate::presentation::command_registry::enabled(
                         menu::IDM_CLIPBOARD_PASTE_HISTORY,
@@ -1434,13 +1525,15 @@ impl MainWindowActions {
                     } else {
                         builder.add_disabled_item(menu::IDM_CLIPBOARD_PASTE_HISTORY, &history_label)
                     };
-                    // ターミナルをここで開く（#877）。Explorer の余白右クリックと同じ位置づけ。
-                    // 開けるのはローカルのカレントだけなので、それ以外では項目ごと出さない
-                    // （ショートカット作成と同じ扱い。判定も同じ 1 か所を共有する）。
-                    // 「エクスプローラーで開く」（#1360）も同じ帯に並べる。管理者ターミナルは
-                    // ここには載せない——Explorer の余白メニューにも無く、UAC を伴う操作を
-                    // 右クリック直下の常設項目にすると誤操作が重い（ツールメニューと
-                    // コマンドパレットから起動する）。
+                    // Open a terminal here (#877). It has the same standing as Explorer's
+                    // blank-area right click. A terminal can be opened only at a local current
+                    // location, so elsewhere the item is not shown at all (the same treatment as
+                    // create shortcut; the decision shares the same one place too).
+                    // "Open in File Explorer" (#1360) is placed in the same band. The
+                    // administrator terminal is not put here — Explorer's margin menu does not
+                    // have it either, and making an operation that involves UAC a permanent item
+                    // right under the right click makes a mistaken operation costly (it is
+                    // launched from the Tools menu and the command palette).
                     let builder = if local_ok {
                         let builder = builder
                             .add_separator()
@@ -1454,8 +1547,8 @@ impl MainWindowActions {
                                 &crate::fl!("menu-open-in-explorer"),
                                 glyph::FOLDER,
                             );
-                        // ドライブ文字としてマウント（#1414）。対象はカレントフォルダー
-                        // （`DriveMountController::mount_current_folder` と同じ境界パス）。
+                        // Mount as drive letter (#1414). The target is the current folder (the same
+                        // boundary path as `DriveMountController::mount_current_folder`).
                         let letters = crate::infrastructure::dos_device::free_drive_letters();
                         match DriveMountController::letter_submenu(icon_style, &letters) {
                             Some(submenu) => {
@@ -1475,10 +1568,10 @@ impl MainWindowActions {
                     } else {
                         builder
                     };
-                    // ごみ箱の余白（#1326）。Explorer と同じく、選択していなくても
-                    // 「すべて元に戻す」「ごみ箱を空にする」へ届くようにする。ごみ箱では
-                    // 上の新規作成・貼り付け・ターミナルがどれも使えないため、ここが余白
-                    // メニューの実質的な中身になる。
+                    // The blank area of the Recycle Bin (#1326). As in Explorer, "Restore All" and
+                    // "Empty Recycle Bin" are reachable even without a selection. In the Recycle
+                    // Bin, none of New, Paste and Terminal above can be used, so this is
+                    // effectively the whole content of the margin menu.
                     let builder = if is_in_recycle_bin {
                         builder
                             .add_separator()
@@ -1500,39 +1593,47 @@ impl MainWindowActions {
                         .add_disabled_item(0, &crate::fl!("menu-file-properties"))
                 };
 
-                // ユーザー定義外部コマンドの掲載（#1440）。`[[user_commands]]` の
-                // `context_menus` に書いたスコープのメニューへ、登録を末尾へフラットに
-                // 並べる（サブメニューへ畳むと `Ctrl+U` のランチャーと手数が変わらず、
-                // 右クリックへ出す意味が薄れる）。
+                // Listing user-defined external commands (#1440). The registrations are listed flat
+                // at the end of the menu of the scope written in `context_menus` of
+                // `[[user_commands]]` (folding them into a submenu would take the same number of
+                // steps as the `Ctrl+U` launcher and weaken the point of putting them on the right
+                // click).
                 //
-                // **項目向け / フォルダー向けの分岐を抜けた合流点に置く。** 掲載条件は
-                // 「どちらのメニューか」だけなので、上の 2 つの枝へ書くと同じ判断が 2 か所へ
-                // 割れる（#1718 と同型の取りこぼしを作らない）。
+                // **This is placed at the merge point after the branch between the menu for an
+                // item and the menu for the folder.** The listing condition is only "which menu it
+                // is", so writing it in the 2 branches above would split the same decision into 2
+                // places (so as not to make a miss of the same form as #1718).
                 //
-                // 出せるかどうか（非ローカル・マクロの値欠け）は**ここでは見ない**。他の項目
-                // （ターミナル・ショートカット作成）を非掲載で揃えているのは「その場所では
-                // 構造的に成り立たない」ものだが、こちらは利用者が明示的にこのメニューへ
-                // 出すと書いた登録である。黙って消すと「設定したのに出ない」になるので、
-                // 出したうえで実行時に既存のトーストが理由を言う（判定は `run_action` の
-                // 1 か所のまま）。
+                // Whether it can be shown (non-local, a missing macro value) is **not looked at
+                // here**. The other items (terminal, create shortcut) are aligned by not listing
+                // them because they "structurally cannot hold at that place", but this is a
+                // registration that the user explicitly wrote to show in this menu. Silently
+                // removing it would become "I set it but it does not appear", so it is shown and
+                // the existing toast gives the reason at execution time (the decision stays in
+                // the one place of `run_action`).
                 let scope = if has_selection {
                     crate::domain::user_command::ContextMenuScope::Item
                 } else {
                     crate::domain::user_command::ContextMenuScope::Background
                 };
-                // 設定はキャッシュを持たない（`config.toml` の読み込みと TOML 解析が走る）。
-                // 右クリック 1 回につき 1 度だけ読み、**並べた登録そのものを選択の確定まで
-                // 持ち回る**（PR #1733 レビュー P2 / PR #1923 レビュー P3）。運び先は
-                // `PopupRequest` の `data`——`WindowState` を借りていない値だけが載る枠で、
-                // まさにここで要るもの。読み直すと、メニューを開いたまま外部エディターで登録を
-                // 並べ替えて保存したときに、見てクリックした名前とは別の登録が起動する
-                // （帯 id は並びの位置を写しただけなので、範囲に収まっている限り範囲検査でも
-                // 防げない）。運ぶのが `MenuEntries` なので、その取り違えは型で起きない。
+                // The settings have no cache (reading `config.toml` and parsing the TOML run).
+                // They are read only once per right click, and **the listed registrations
+                // themselves are carried until the selection is settled** (PR #1733 review P2 /
+                // PR #1923 review P3). The carrier is the `data` of `PopupRequest` — a slot that
+                // holds only values that do not borrow `WindowState`, which is exactly what is
+                // needed here. If they were reread, then when the registrations are reordered and
+                // saved in an external editor while the menu is open, a registration other than
+                // the name that was seen and clicked would launch (a band id merely mirrors the
+                // position in the order, so even a range check cannot prevent it as long as it
+                // stays within the range). What is carried is `MenuEntries`, so that mix-up
+                // cannot happen by type.
                 //
-                // **`patterns`（#1358）と `when`（#1736）だけは掲載時に見る。** 上の
-                // 「掲載時には見ない」は「その場所では実行できない」という**環境側の**事情の
-                // 話で、こちらは利用者が「この名前・この条件のときだけ出す」と明示的に書いた
-                // ものである。余白（対象なし）では `patterns` / `when` を書いた登録は出ない。
+                // **Only `patterns` (#1358) and `when` (#1736) are looked at when listing.** The
+                // "not looked at when listing" above is about **environment-side** circumstances
+                // such as "it cannot be executed at that place", whereas these are things the user
+                // explicitly wrote as "show it only for this name / under this condition". In the
+                // blank area (no target), a registration that wrote `patterns` / `when` is not
+                // shown.
                 let user_command_config = UserCommandController::config(state);
                 let get_selected =
                     || state.ui.pane_manager.panes[idx].get_selected_file_items_with_metadata();
@@ -1553,10 +1654,11 @@ impl MainWindowActions {
                     }
                 }
 
-                // 画像ファイルそのものの回転（#2016）。回せる画像を選んでいて、回せる場所（ローカルの
-                // 実フォルダー）のときだけ出す——このメニューは `apply_menu_enable` を通らないため、
-                // 淡色化ではなく非掲載で揃える（書庫のエンコーディングと同じ扱い）。判定はコマンド
-                // 本体と同じ `ImageRotateController::targets` の 1 か所を共有する。
+                // Rotating the image file itself (#2016). Shown only when an image that can be
+                // rotated is selected and the place allows it (a local real folder) — this menu
+                // does not go through `apply_menu_enable`, so it is aligned by not listing rather
+                // than by graying out (the same treatment as the archive encoding). The decision
+                // shares the same one place as the command body, `ImageRotateController::targets`.
                 if has_selection
                     && crate::presentation::windows::window_state::ImageRotateController::targets(
                         state, idx,
@@ -1575,16 +1677,18 @@ impl MainWindowActions {
                         );
                 }
 
-                // 書庫のファイル名エンコーディング指定（#1502）。Issue が挙げる導線がここ
-                // （書庫の中で右クリック）で、書庫を選んだ状態の右クリックからも同じ項目へ
-                // 届く。対象が決まらない場所（普通のフォルダーで選択なし・クラウド等）や
-                // コードページを使わない形式では**項目ごと出さない**——このメニューは
-                // `apply_menu_enable`（`WM_INITMENUPOPUP` 経由）を通らないため、淡色化ではなく
-                // 非掲載で揃える（ターミナル・ショートカット作成と同じ扱い）。判定は
-                // コマンド本体と同じ 1 か所を共有する。
-                // 書庫のパスワード（#2177）。エンコーディングと同じ判断（このメニューは
-                // `apply_menu_enable` を通らないため、非掲載で揃える）を同じ帯へ並べる。両方の
-                // 判定を先に取り、どちらかが真なら区切りを 1 回だけ足してから項目を並べる。
+                // Specifying the archive file name encoding (#1502). The route the Issue names is
+                // here (a right click inside an archive), and a right click with an archive
+                // selected reaches the same item too. In a place where the target is not decided
+                // (an ordinary folder with no selection, cloud, etc.) or for a format that does not
+                // use code pages, **the item is not shown at all** — this menu does not go through
+                // `apply_menu_enable` (via `WM_INITMENUPOPUP`), so it is aligned by not listing
+                // rather than by graying out (the same treatment as terminal and create shortcut).
+                // The decision shares the same one place as the command body.
+                // The archive password (#2177). The same judgment as the encoding (this menu does
+                // not go through `apply_menu_enable`, so it is aligned by not listing) is placed
+                // in the same band. Both decisions are taken first, and if either is true, a
+                // separator is added only once before the items are listed.
                 let show_archive_encoding =
                     ArchiveEncodingController::resolve_target(state).is_ok();
                 let show_archive_password =
@@ -1605,15 +1709,19 @@ impl MainWindowActions {
                     }
                 }
 
-                // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／
-                // シェル拡張）を「その他」サブメニューへ合成する (#797)。クラウド／アーカイブ／疑似 FS
-                // では `drag_source_local_paths` が `None` を返すため、独自メニューのみのまま。
+                // If the selection is local / SMB, the shell's context menu (Open with / Send to /
+                // shell extensions) is merged into the "More" submenu (#797). For cloud /
+                // archives / pseudo file systems `drag_source_local_paths` returns `None`, so only
+                // our own menu remains.
                 //
-                // ただし pinned:// 一覧は例外扱い: `drag_source_local_paths` は各ピンの実体絶対パスを
-                // 通すが、ピンは別々の親フォルダーにあり得る。本シェルメニューは単一親前提のため、
-                // 疑似 FS たる pinned:// 一覧は従来メニューのまま（Issue の「疑似 FS は据え置き」に合わせる）。
-                // sync:// 一覧（#2440）も除外する: 行は同期クライアントのルートで、シェルメニューの
-                // 削除・切り取り・改名の verb は移動・削除の門番を迂回して同期ルートを動かせる。
+                // The pinned:// list is treated as an exception, however: `drag_source_local_paths`
+                // passes the absolute path of the real entity of each pin, but pins can be in
+                // different parent folders. This shell menu assumes a single parent, so the
+                // pinned:// list, a pseudo file system, keeps the conventional menu (in line with
+                // the Issue's "pseudo file systems are left as they are").
+                // The sync:// list (#2440) is excluded too: its rows are the roots of the sync
+                // client, and the delete, cut and rename verbs of the shell menu can move a sync
+                // root by bypassing the gatekeeper of move and delete.
                 let rows_are_protected_listing = {
                     let current = state.ui.pane_manager.panes[idx].get_current_path();
                     crate::presentation::utils::is_pinned_root(current)
@@ -1622,8 +1730,8 @@ impl MainWindowActions {
                 if has_selection
                         && !rows_are_protected_listing
                         && let Some(paths) = FileOperationController::drag_source_local_paths(state)
-                        // シェルが `HMENU` へ直接埋める中身は項目モデルを持たないため、
-                        // このサブメニューだけは標準メニューで開く（#853 / #797）。
+                        // What the shell fills directly into the `HMENU` has no item model, so only
+                        // this submenu is opened as a standard menu (#853 / #797).
                         && let Ok(sub) = MenuBuilder::new_popup().map(MenuBuilder::mark_os_populated)
                 {
                     if let Some(scm) = ShellContextMenu::query(&paths, sub.h_menu, 0) {
@@ -1636,16 +1744,17 @@ impl MainWindowActions {
                     }
                 }
 
-                // シェルメニュー装着時は、メニューメッセージ（`WM_INITMENUPOPUP` 等）転送のために
-                // オーナーをメインウィンドウにする。未装着時は従来どおりリストビューをオーナーにする。
+                // When the shell menu is attached, the owner is the main window so that menu
+                // messages (`WM_INITMENUPOPUP`, etc.) can be forwarded. When it is not attached,
+                // the list view is the owner as before.
                 let owner = if state.ui.active_shell_menu.is_some() {
                     window
                 } else {
                     hwnd_target
                 };
 
-                // 起動対象を決めるための**並べた登録そのもの**を、選択の確定まで持ち越す
-                // （#1440 / PR #1923 レビュー P3）。
+                // **The listed registrations themselves**, used to decide what to launch, are
+                // carried until the selection is settled (#1440 / PR #1923 review P3).
                 Some(
                     PopupRequest::new(builder, owner, (point.x, point.y)).with_data(ListMenuData {
                         entries: user_entries,
@@ -1656,18 +1765,19 @@ impl MainWindowActions {
         }
     }
 
-    /// ツリービューの右クリックメニューを開く。全ノード共通で「新しいタブで開く」（#1418）を
-    /// 出し、ピンノードなら「ピン留めを解除」、クラウドルートなら「接続先の管理」を足す。
-    /// 末尾には `context_menus = ["tree"]` を書いたユーザーコマンドが並ぶ（#1735）。
+    /// Opens the tree view's right-click menu. It shows "Open in New Tab" (#1418) for every
+    /// node, adds "Remove Pin" for a pin node and "Manage Cloud Connections" for a cloud root.
+    /// At the end come the user commands that wrote `context_menus = ["tree"]` (#1735).
     ///
-    /// **対象は押したノードで、決めるのは [`context_menu_target`]**（#1742。一覧と共有する
-    /// 1 か所, #1753）。ノードの無い余白では**別のメニュー**を出す
-    /// （[`TREE_BLANK_MENU_COMMANDS`]、#1752）——上の 3 項目はどれもノード依存で余白では
-    /// 成り立たないため、場所に依らない項目だけを並べた中身に差し替える。
+    /// **The target is the node that was pressed, and what decides it is
+    /// [`context_menu_target`]** (#1742. The one place shared with the list, #1753). For a blank
+    /// area with no node, a **different menu** is shown ([`TREE_BLANK_MENU_COMMANDS`], #1752) —
+    /// none of the 3 items above can hold in the blank area because all of them depend on a node,
+    /// so it is replaced by contents that list only items that do not depend on a location.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     unsafe fn show_tree_context_menu(window: HWND, hwnd_target: HWND, origin: ContextMenuOrigin) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::popup_menu::MenuPopupStyle;
@@ -1686,19 +1796,20 @@ impl MainWindowActions {
 
                     let screen_pt = origin.popup_point();
 
-                    // ノードが無い＝余白（#1752）。ノード依存の項目は 1 つも出せないので、
-                    // 場所に依らない項目だけの別メニューへ分ける（Explorer のナビゲーション
-                    // ウィンドウと同じ分け方）。
+                    // No node = the blank area (#1752). No node-dependent item can be shown, so it
+                    // is split off into a separate menu of only items that do not depend on a
+                    // location (the same split as Explorer's navigation pane).
                     let Some(node) = node else {
                         let builder = MenuBuilder::new_popup()
                             .ok()?
                             .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
-                        // チェック付き項目（#1898 のロック）の状態用。ホットパスの文脈で足りる
-                        // （config を読まない）ので 1 回だけ作る。
+                        // For the state of the checked item (the lock of #1898). The hot-path
+                        // context is enough (it does not read the config), so it is made only once.
                         let ctx = StatusUiController::command_context(state);
                         let builder = TREE_BLANK_MENU_COMMANDS.iter().fold(builder, |b, &cmd| {
-                            // ラベルはコマンドレジストリの `menu_key` から引く。ここに文言を
-                            // 直書きすると、パレットに出る名前と余白メニューの名前が割れる。
+                            // The label is taken from the `menu_key` of the command registry. If
+                            // the wording were written directly here, the name shown in the palette
+                            // and the name in the margin menu would split.
                             let command = crate::presentation::command_registry::by_id(cmd);
                             let label = command
                                 .and_then(|c| c.menu_key)
@@ -1709,9 +1820,10 @@ impl MainWindowActions {
                                 None => b.add_item(cmd, &label),
                             }
                         });
-                        // データは `None`。余白には帯を並べないので、**設定を読む必要も無い**
-                        // （`UserCommandController::config` は `config.toml` の読み込みと
-                        // TOML 解析を伴う。並べない一覧のために右クリックのたびに走らせない）。
+                        // The data is `None`. No band is listed in the blank area, so **there is no
+                        // need to read the settings either** (`UserCommandController::config`
+                        // involves reading `config.toml` and parsing the TOML. It is not run on
+                        // every right click for a list that is not shown).
                         return Some(
                             PopupRequest::new(builder, hwnd_target, (screen_pt.x, screen_pt.y))
                                 .with_data(None),
@@ -1720,13 +1832,15 @@ impl MainWindowActions {
 
                     let vpath = state.ui.tree_view_state.item_map.get(&node).cloned()?;
 
-                    // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
-                    // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
-                    // 削除（#1755）と同じ述語を共有する（#1753）。
+                    // The pin node decision is made by structure, not by vpath (even if the vpaths
+                    // collide when a cloud service root is pinned, it is distinguished by whether
+                    // it is directly under the pinned:// section). It shares the same predicate as
+                    // deletion (#1755) (#1753).
                     let is_pin_node = TreeController::is_pinned_section_node(state, node);
 
-                    // ノードの種類で決まる追加項目。「新しいタブで開く」と違い、出る条件が
-                    // ノード構造に依るのでここで解決する。
+                    // The additional item decided by the kind of node. Unlike "Open in New Tab",
+                    // the condition for showing it depends on the node structure, so it is resolved
+                    // here.
                     let node_specific: Option<(usize, String)> = if is_pin_node {
                         Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
                     } else if is_cloud_root_vpath(&vpath) {
@@ -1734,14 +1848,15 @@ impl MainWindowActions {
                     } else if tree_subst_drive_letter(&vpath).is_some()
                         && TreeController::is_drives_section_node(state, node)
                     {
-                        // マウント解除（#1414）。subst ドライブは実体側が取り外し可能でも
-                        // 取り外しを出さない（取り外しの判定より前に置く）。
+                        // Unmount (#1414). For a subst drive, safe removal is not shown even if the
+                        // real-entity side is removable (this is placed before the removal
+                        // decision).
                         Some((menu::IDM_UNMOUNT_DRIVE, crate::fl!("menu-unmount-drive")))
                     } else if tree_network_drive_letter(&vpath).is_some()
                         && TreeController::is_drives_section_node(state, node)
                     {
-                        // ネットワークドライブの切断（#1378）。ネットワークドライブは取り外しの
-                        // 対象にならないので、取り外しとは排他。
+                        // Disconnecting a network drive (#1378). A network drive is not a target of
+                        // safe removal, so this is exclusive with removal.
                         Some((
                             menu::IDM_DISCONNECT_NETWORK_DRIVE,
                             crate::fl!("menu-disconnect-network-drive"),
@@ -1749,34 +1864,38 @@ impl MainWindowActions {
                     } else if tree_ejectable_drive_root(&vpath).is_some()
                         && TreeController::is_drives_section_node(state, node)
                     {
-                        // 取り外し（#1495）。ドライブセクション直下の行だけ（構造で判定。
-                        // ピン留めした `E:\` は出さない）。
+                        // Safe removal (#1495). Only for a row directly under the drive section
+                        // (decided by structure. A pinned `E:\` is not shown).
                         Some((menu::IDM_EJECT_DRIVE, crate::fl!("menu-eject-drive")))
                     } else {
                         None
                     };
 
-                    // 「新しいタブで開く」は種類を問わず出す（#1418）。ツリーは `item_map` に
-                    // 確定した `VirtualPath` を持っており、左クリックでナビゲートするのと同じ
-                    // 場所をそのまま新規タブにできる——一覧側と違い、項目名から join して
-                    // 導出する段が無いので出せない種類が無い。
+                    // "Open in New Tab" is shown regardless of the kind (#1418). The tree holds a
+                    // settled `VirtualPath` in `item_map`, and the same place that a left click
+                    // navigates to can be made a new tab as it is — unlike the list side, there is
+                    // no step that derives it by joining an item name, so there is no kind that
+                    // cannot be shown.
                     //
-                    // 実行時の対象は `last_focused_pane`（`IDM_TAB_OPEN_IN_NEW_TAB` の
-                    // ハンドラー）が選ぶ。つまり**この項目だけは `node` ではなく選択ノードで
-                    // 動く**が、両者は一致する（#1742）:
+                    // The target at execution time is chosen by `last_focused_pane` (the handler of
+                    // `IDM_TAB_OPEN_IN_NEW_TAB`). That is, **this item alone acts on the selected
+                    // node, not on `node`**, but the two agree (#1742):
                     //
-                    // - マウス由来: `WM_RBUTTONDOWN` / `WM_RBUTTONUP` は**押した点でヒット
-                    //   テストした表示 index**を単独選択し、`WM_CONTEXTMENU` にもその押下点を
-                    //   載せる。`node` は同じ点から引くので同じノードになる。右ドラッグ保留を
-                    //   経る経路が解放位置を載せていたのがレビュー P2 で、そこを押下点へ揃えた
-                    //   ——揃えないと、このメニューは中身が解放位置・この項目が押下行になる。
-                    // - キーボード由来: `node` が選択ノードそのもの。
+                    // - From the mouse: `WM_RBUTTONDOWN` / `WM_RBUTTONUP` select alone **the
+                    //   display index hit-tested at the pressed point**, and carry that pressed
+                    //   point in `WM_CONTEXTMENU` too. `node` is looked up from the same point, so
+                    //   it is the same node. The route through the right-drag hold carried the
+                    //   release position, which was review P2, and it was aligned to the pressed
+                    //   point — without that, this menu's contents would follow the release
+                    //   position and this item would follow the pressed row.
+                    // - From the keyboard: `node` is the selected node itself.
                     //
-                    // **一致しない場合はメニューを出さない**（余白）ので、ここに「押していない
-                    // 場所が開く」経路は残らない。
-                    // 「もう一方のペインで開く」（#1496）も同じ扱いで並べる。対象の解決は
-                    // 「新しいタブで開く」と共有の 1 か所（`focused_folder_target`）なので、
-                    // 上の一致（押したノード == 選択ノード）がそのままこちらにも効く。
+                    // **When they do not agree, the menu is not shown** (the blank area), so no
+                    // route where "a place that was not pressed opens" is left here.
+                    // "Open in Other Pane" (#1496) is listed with the same treatment. The target is
+                    // resolved in the one place shared with "Open in New Tab"
+                    // (`focused_folder_target`), so the agreement above (pressed node == selected
+                    // node) holds for it as it is.
                     let builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme))
@@ -1793,18 +1912,23 @@ impl MainWindowActions {
                         None => builder,
                     };
 
-                    // ユーザー定義外部コマンドの掲載（#1735）。一覧側（#1440）と同じ規約
-                    // ——末尾へ区切り線 + フラット、掲載時に起動できるかは見ない（非ローカル
-                    // ノードでは実行時のトーストが理由を言う）、id は**並べた順の位置**を写した
-                    // 動的帯。設定は右クリック 1 回につき 1 度だけ読み、**並べた登録と押した
-                    // ノード**を選択の確定まで持ち回る（`PopupRequest` の `data`）。読み直すと、
-                    // 開いている隙に設定が並べ替わったときに別の外部プロセスが起動する。
+                    // Listing user-defined external commands (#1735). The same convention as the
+                    // list side (#1440) — a separator + flat at the end, whether it can be launched
+                    // is not looked at when listing (for a non-local node the toast at execution
+                    // time gives the reason), and the id is a dynamic band that mirrors **the
+                    // position in the listed order**. The settings are read only once per right
+                    // click, and **the listed registrations and the pressed node** are carried
+                    // until the selection is settled (the `data` of `PopupRequest`). If they were
+                    // reread, a different external process would launch when the settings are
+                    // reordered while the menu is open.
                     //
-                    // 絞り込み（#1358 / #1736）の対象は**押したノードが指す場所**。名前は
-                    // ドライブルートのように取れないノードでは `None`（`patterns` を書いた
-                    // 登録は出ない——ファイル名で出し分けるための欄なので、名前の無い場所に
-                    // 一致させる意味が無い）。`when`（#1736）は場所（フォルダー）として
-                    // 合成した項目で照合するので size/日付/attr を含む条件は出ない。
+                    // The target of narrowing (#1358 / #1736) is **the place that the pressed node
+                    // points at**. The name is `None` for a node whose name cannot be taken, such
+                    // as a drive root (a registration that wrote `patterns` is not shown — it is a
+                    // field for showing things differently by file name, so there is no point in
+                    // matching it against a place with no name). `when` (#1736) is checked against
+                    // an item synthesized as a place (a folder), so a condition that includes size
+                    // / date / attr is not shown.
                     let user_command_config = UserCommandController::config(state);
                     let node_name = vpath.file_name();
                     let menu_target = MenuTarget::place(node_name.clone());
@@ -1826,31 +1950,33 @@ impl MainWindowActions {
                     )
                 },
                 |state, cmd, data| {
-                    // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧側と
-                    // 同じ理由。`WM_COMMAND` は id しか運べず、受信側は設定を読み直すしかない）。
-                    // マクロの対象は**このノード**で、アクティブペインの一覧ではない（#1735）。
-                    // ここで実行してよいのは `CreateProcessW` が `wnd_proc` へ再入しないため。
-                    // 余白のメニュー（#1752）には帯を並べていないのでデータは `None` で、
-                    // ここは素通りして `WM_COMMAND` へ流れる。
+                    // The band of user commands is launched here and not passed on to `WM_COMMAND`
+                    // (the same reason as the list side. `WM_COMMAND` can carry only an id, and the
+                    // receiver would have to reread the settings). The macro's target is **this
+                    // node**, not the list of the active pane (#1735). It is fine to execute here
+                    // because `CreateProcessW` does not re-enter `wnd_proc`. The margin menu
+                    // (#1752) lists no band, so its data is `None` and it passes straight through
+                    // here to `WM_COMMAND`.
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
-                    // 取り外し（#1495）は押したノードのドライブを `AppMessage` で運ぶ。
-                    // `WM_COMMAND` は id しか運べず、アクティブペインの現在ドライブが対象に
-                    // なってしまう。
+                    // Safe removal (#1495) carries the pressed node's drive in an `AppMessage`.
+                    // `WM_COMMAND` can carry only an id, and the target would become the current
+                    // drive of the active pane.
                     let eject_drive = (cmd == menu::IDM_EJECT_DRIVE)
                         .then(|| {
                             data.as_ref()
                                 .and_then(|(_, vpath)| tree_ejectable_drive_root(vpath))
                         })
                         .flatten();
-                    // マウント解除（#1414）も押したノードの文字で運ぶ（`WM_COMMAND` へ流すと
-                    // アクティブペインのドライブが対象になる）。
+                    // Unmounting (#1414) is also carried with the pressed node's letter (passing it
+                    // on to `WM_COMMAND` would make the active pane's drive the target).
                     let unmount_letter = (cmd == menu::IDM_UNMOUNT_DRIVE)
                         .then(|| {
                             data.as_ref()
                                 .and_then(|(_, vpath)| tree_drive_root_letter(vpath))
                         })
                         .flatten();
-                    // ネットワークドライブの切断（#1378）も同じく押したノードの文字で運ぶ。
+                    // Disconnecting a network drive (#1378) is likewise carried with the pressed
+                    // node's letter.
                     let disconnect_letter = (cmd == menu::IDM_DISCONNECT_NETWORK_DRIVE)
                         .then(|| {
                             data.as_ref()
@@ -1888,7 +2014,8 @@ impl MainWindowActions {
                             return;
                         }
                         if cmd == menu::IDM_EJECT_DRIVE {
-                            // 対象を引けなければ何もしない（アクティブペインのドライブへ化けさせない）。
+                            // If the target cannot be obtained, do nothing (do not let it turn into
+                            // the active pane's drive).
                             if let Some(drive) = eject_drive {
                                 crate::presentation::windows::main_window::app_message::post_app_message(
                                     window,
@@ -1897,8 +2024,9 @@ impl MainWindowActions {
                             }
                             return;
                         }
-                        // 帯の id である以上その先に他の解釈は無いので、引き当てられなくても
-                        // `WM_COMMAND` へは流さない（無関係のコマンドに化ける）。
+                        // Since it is a band id, there is no other interpretation beyond it, so it
+                        // is not passed on to `WM_COMMAND` even when it cannot be looked up (it
+                        // would turn into an unrelated command).
                         if !is_user_command {
                             popup_host::forward_as_command(window, cmd);
                         }
@@ -1908,26 +2036,29 @@ impl MainWindowActions {
         }
     }
 
-    /// タブバーの右クリックメニューを開く（#1734）。押したタブを対象に、複製・閉じる・
-    /// 他 / 左 / 右を閉じるを並べ、末尾に `context_menus = ["tab"]` を書いたユーザーコマンドが
-    /// 付く。並び・淡色化・落とし先はすべて [`TAB_MENU_ITEMS`] から引く。
+    /// Opens the tab bar's right-click menu (#1734). For the pressed tab, it lists duplicate,
+    /// close, and close others / left / right, followed at the end by the user commands that
+    /// wrote `context_menus = ["tab"]`. The order, the graying out and the destination are all
+    /// taken from [`TAB_MENU_ITEMS`].
     ///
-    /// **対象は押したタブで、アクティブタブでは代用しない**（[`context_menu_target`] を一覧・
-    /// ツリーと共有する）。タブの無い場所では `on_blank` の項目だけの別メニューになる。
+    /// **The target is the pressed tab, and the active tab is not substituted for it**
+    /// ([`context_menu_target`] is shared with the list and the tree). In a place with no tab
+    /// it becomes a separate menu of only the `on_blank` items.
     ///
-    /// # キーボード由来（`Shift+F10`）は今のところ届かない
+    /// # Keyboard origin (`Shift+F10`) does not reach here for now
     ///
-    /// タブバーは `TabControlOperation::set_focus` の実装を持つが**呼び出し元が 1 か所も無い**
-    /// （`tab_control::retarget_wheel` がホイールを振り替えているのも同じ理由）。フォーカスを
-    /// 持てない窓は `WM_CONTEXTMENU` のキーボード由来の宛先にならないので、ここへ
-    /// [`ContextMenuOrigin::Keyboard`] で来る経路は現状存在しない。将来フォーカスを持たせた
-    /// ときに黙って壊れないよう、共有の [`context_menu_target`] へアクティブタブを渡す形だけ
-    /// 揃えてある（「打鍵したときにマウスがどこにあったか」で対象が決まるのを避ける #1753 の
-    /// 規約と同じ）。
+    /// The tab bar has an implementation of `TabControlOperation::set_focus`, but **it has no
+    /// caller at all** (the same reason `tab_control::retarget_wheel` redirects the wheel). A
+    /// window that cannot take focus is not the keyboard-origin destination of `WM_CONTEXTMENU`,
+    /// so there is currently no route that arrives here as [`ContextMenuOrigin::Keyboard`]. So
+    /// that it does not silently break when focus is given in the future, only the form of
+    /// passing the active tab to the shared [`context_menu_target`] is aligned (the same as the
+    /// convention of #1753 that avoids the target being decided by "where the mouse was when the
+    /// key was struck").
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window; call it from the UI thread.
     unsafe fn show_tab_context_menu(
         window: HWND,
         hwnd_target: HWND,
@@ -1949,25 +2080,26 @@ impl MainWindowActions {
                     let tab_control = pane.tab_control.as_ref()?;
                     let tab_count = pane.tabs.len();
 
-                    // 当たり判定は帯（`tab_at`）に任せる。素の矩形走査にすると、スクロールで
-                    // 窓の外へ出ている見えないタブが「閉じる」の対象になる（#1257）。
+                    // The hit test is left to the band (`tab_at`). With a plain rectangle scan, an
+                    // invisible tab that has scrolled out of the window would become a target of
+                    // "Close" (#1257).
                     //
-                    // # 持ち回るのは**同一性**（`Tab::view_id`）で、表示 index ではない
+                    // # What is carried is the **identity** (`Tab::view_id`), not the display index
                     //
-                    // 帯の押下（`forget_press`）や滞留（#1498）が index を捨てているのと同じ
-                    // 理由。ここはメニューを開いている間——つまりモーダルループが `AppMessage`
-                    // を再入させる間——対象を持ち越すので、その間に並びが動くと index は別の
-                    // タブを指す。
+                    // For the same reason that a press on the band (`forget_press`) and a dwell
+                    // (#1498) discard the index. Here the target is carried over while the menu is
+                    // open — that is, while the modal loop re-enters `AppMessage` — so if the order
+                    // moves in the meantime, the index points at a different tab.
                     //
-                    // **#1991 で「表示中のフォルダーが消えたらタブを閉じる」が入り、タブが
-                    // 利用者の入力なしに減るようになった**（`DirWatcherController::apply_fallback`
-                    // → `close_gone_tab`。監視イベントと存在確認の非同期な結果が起点で、どちらも
-                    // ポップアップのモーダルループが配送する）。それ以前は「消す経路も並べ替える
-                    // 経路もすべて利用者入力が起点で、入力はメニューが掴んでいる」が成り立って
-                    // いたが、今は成り立たない。
+                    // **#1991 added "close the tab when the displayed folder disappears", and tabs
+                    // now decrease without any user input** (`DirWatcherController::apply_fallback`
+                    // → `close_gone_tab`. They start from the asynchronous results of watch events
+                    // and existence checks, and the popup's modal loop delivers both). Before that,
+                    // "every route that removes or reorders starts from user input, and the input
+                    // is held by the menu" held, but it no longer does.
                     //
-                    // 閉じたあとに引けなければ**何もしない**——押したタブが無くなった以上、
-                    // 別のタブを対象にするより取りやめるほうが正しい。
+                    // If it cannot be looked up after the close, **do nothing** — since the pressed
+                    // tab is gone, abandoning is more correct than targeting a different tab.
                     let tab_index = context_menu_target(
                         origin,
                         &|x, y| {
@@ -1979,8 +2111,9 @@ impl MainWindowActions {
                         },
                         &|| Some(pane.active_tab_index()),
                     );
-                    // 押したタブの同一性。閉じた後の引き直しはこれで行う（`pane` の借用は
-                    // ここで用済みにして、下の `set_menu_target` が可変で借りられるようにする）。
+                    // The identity of the pressed tab. The lookup after closing is done with this
+                    // (the borrow of `pane` is finished here so that `set_menu_target` below can
+                    // borrow mutably).
                     let tab_view_id = tab_index
                         .and_then(|index| pane.tabs.get(index))
                         .map(|tab| tab.view_id);
@@ -2009,10 +2142,11 @@ impl MainWindowActions {
                             None => builder.add_disabled_item(item.command, &label),
                         };
 
-                        // タブの色（#1437）。「タブ名を変更」の直後、押したタブがあるときだけ
-                        // 組む——余白のメニューには対象の色が無い。掲載は `TAB_COLOR_ITEMS` を
-                        // 1 つの表として引き、選択の引き当て（`tab_menu_message`）も同じ表を
-                        // 引くので、色を足し忘れて片方だけ更新することが構造的に起きない。
+                        // The tab color (#1437). Built right after "Rename Tab…", only when there
+                        // is a pressed tab — the margin menu has no target color. The listing
+                        // draws from `TAB_COLOR_ITEMS` as one table, and the lookup of the
+                        // selection (`tab_menu_message`) draws from the same table, so forgetting
+                        // to add a color and updating only one side cannot structurally happen.
                         if item.command == menu::IDM_TAB_RENAME
                             && let Some(index) = tab_index
                         {
@@ -2039,21 +2173,24 @@ impl MainWindowActions {
                         }
                     }
 
-                    // ユーザー定義外部コマンドの掲載（#1734）。一覧（#1440）・ツリー（#1735）と
-                    // 同じ規約——末尾へ区切り線 + フラット、出せるかどうかは掲載時に見ない
-                    // （非ローカルなタブでは実行時のトーストが理由を言う）、id は**並べた順の
-                    // 位置**を写した動的帯。設定は右クリック 1 回につき 1 度だけ読み、**並べた
-                    // 登録と押したタブの場所**を選択の確定まで持ち回る（`PopupRequest` の
-                    // `data`）。読み直すと、開いている隙に設定が並べ替わったときに別の外部
-                    // プロセスが起動する。
+                    // Listing user-defined external commands (#1734). The same convention as the
+                    // list (#1440) and the tree (#1735) — a separator + flat at the end, whether it
+                    // can be launched is not looked at when listing (for a non-local tab the toast
+                    // at execution time gives the reason), and the id is a dynamic band that
+                    // mirrors **the position in the listed order**. The settings are read only once
+                    // per right click, and **the listed registrations and the location of the
+                    // pressed tab** are carried until the selection is settled (the `data` of
+                    // `PopupRequest`). If they were reread, a different external process would
+                    // launch when the settings are reordered while the menu is open.
                     //
-                    // 絞り込み（#1358 / #1736）の対象は**押したタブのフォルダーそのもの**。
-                    // 名前はドライブルートのように取れない場所では `None`（`patterns` を書いた
-                    // 登録は出ない）。`when` は場所として合成した項目で照合する。
+                    // The target of narrowing (#1358 / #1736) is **the folder of the pressed tab
+                    // itself**. The name is `None` for a place whose name cannot be taken, such as
+                    // a drive root (a registration that wrote `patterns` is not shown). `when` is
+                    // checked against an item synthesized as a place.
                     //
-                    // 余白（`tab_index` が無い）では設定を読まない——並べないメニューのために
-                    // `config.toml` の読み込みと TOML 解析を右クリックのたびに走らせない
-                    // （ツリー余白 #1752 と同じ）。
+                    // In the blank area (no `tab_index`) the settings are not read — the reading of
+                    // `config.toml` and the TOML parsing are not run on every right click for a
+                    // menu that lists nothing (the same as the tree's blank area, #1752).
                     let path = tab_index
                         .and_then(|index| pane.tabs.get(index))
                         .map(|tab| tab.navigator.get_current_path().clone());
@@ -2077,12 +2214,14 @@ impl MainWindowActions {
                         None => None,
                     };
 
-                    // 対象のタブに目印を出す（#1734）。メニューは押したタブを対象に取るが
-                    // 選択もアクティブ化もしないので、これが**唯一**の「どれを基準に閉じよう
-                    // としているか」の手がかりになる——ポインタの hover はポップアップが
-                    // キャプチャを取った時点で `WM_MOUSELEAVE` で消える。破壊的な項目
-                    // （他 / 左 / 右を閉じる）を対象不明のまま押させないための表示で、
-                    // 閉じた直後に必ず倒す（下の `act`。選ばれずに閉じても呼ばれる）。
+                    // Put a mark on the target tab (#1734). The menu takes the pressed tab as its
+                    // target but neither selects nor activates it, so this is the **only** clue to
+                    // "which one is about to be used as the reference for closing" — the pointer
+                    // hover disappears with `WM_MOUSELEAVE` the moment the popup takes the capture.
+                    // It is a display so that a destructive item (close others / left / right) is
+                    // not pressed with the target unknown, and it is always lowered right after
+                    // closing (`act` below, which is called even when the menu closes without a
+                    // choice).
                     if let Some(tab_control) = state
                         .ui
                         .pane_manager
@@ -2099,10 +2238,11 @@ impl MainWindowActions {
                     )
                 },
                 |state, cmd, (tab_view_id, path, user_entries)| {
-                    // 目印を倒す。**選ばれなくても `act` は呼ばれる**ので、`Esc` で閉じても
-                    // 残らない。ユーザーコマンドの起動より前に倒すのは、起動が
-                    // `MessageBoxW`（件数の確認 #1345）を経由しうるためで、そこで目印が
-                    // 残ったままメニューだけ消えた画面になるのを避ける。
+                    // Lower the mark. **`act` is called even when nothing is chosen**, so it does
+                    // not remain after closing with `Esc`. It is lowered before the user command is
+                    // launched because the launch may go through `MessageBoxW` (the count
+                    // confirmation, #1345), and this avoids a screen where the mark remains while
+                    // only the menu has disappeared.
                     if let Some(tab_control) = state
                         .ui
                         .pane_manager
@@ -2113,10 +2253,10 @@ impl MainWindowActions {
                         tab_control.set_menu_target(None);
                     }
 
-                    // ユーザーコマンドの帯はここで起動し、`WM_COMMAND` へは流さない（一覧・
-                    // ツリーと同じ理由）。マクロの対象は**押したタブ**で、アクティブタブでも
-                    // アクティブペインの一覧でもない。ここで実行してよいのは `CreateProcessW`
-                    // が `wnd_proc` へ再入しないため。
+                    // The band of user commands is launched here and not passed on to `WM_COMMAND`
+                    // (the same reason as the list and the tree). The macro's target is **the
+                    // pressed tab**, neither the active tab nor the active pane's list. It is fine
+                    // to execute here because `CreateProcessW` does not re-enter `wnd_proc`.
                     let is_user_command = menu::user_cmd_index(cmd).is_some();
                     if is_user_command
                         && let (Some(entries), Some(path)) = (user_entries, path)
@@ -2130,16 +2270,20 @@ impl MainWindowActions {
                         );
                     }
 
-                    // **押したタブを同一性から引き直す。** メニューを開いている間に #1991 の
-                    // 自動クローズがそのペインのタブを減らしていれば、開いたときの表示 index は
-                    // 別のタブを指す。引けなければ `None` で、下の `message` が `None` になり
-                    // 何も起きない（余白のメニューも同じ経路で、こちらは元から `None`）。
+                    // **Look up the pressed tab again from its identity.** If the automatic close
+                    // of
+                    // #1991 reduced the tabs of that pane while the menu was open, the display index
+                    // at the time of opening points at a different tab. If it cannot be looked up
+                    // it is `None`, and `message` below becomes `None`, so nothing happens (the
+                    // margin menu takes the same route, where it is `None` from the start).
                     let tab_index = tab_index_of(state, pane_index, tab_view_id);
 
                     move || {
-                        // タブ操作は**借用を閉じてから**投げる（`send_app_message` は同期＝
-                        // 受信側が同じ `WindowState` を借り直す, #1725）。`WM_COMMAND` へ回さない
-                        // のは id が押したタブを運べないためで、落とし先は掲載と同じ表から引く。
+                        // Tab operations are thrown **after the borrow is closed**
+                        // (`send_app_message` is synchronous, i.e. the receiver borrows the same
+                        // `WindowState` again, #1725). It is not passed on to `WM_COMMAND` because
+                        // an id cannot carry the pressed tab, and the destination is taken from the
+                        // same table as the listing.
                         if !is_user_command
                             && let Some(message) = tab_menu_message(cmd, pane_index, tab_index)
                         {
@@ -2153,15 +2297,16 @@ impl MainWindowActions {
         }
     }
 
-    /// 列ヘッダー右クリックの「表示する列」メニュー（#836）を表示し、選択された列項目を
-    /// `WM_COMMAND` として親へ回す。詳細（List）モードの各基本列（Name/Size/Type/Modified）を
-    /// チェック式で列挙し、Name は必須のため無効（チェック済・トグル不可）で見せる。列選択の
-    /// 実処理（トグル・永続化）は [`ViewHandler`](crate::presentation::command_handler) 経由で
-    /// [`ViewSettingsController::toggle_column`] が行う。`point` はスクリーン座標。
+    /// Shows the "Columns to show" menu (#836) of a right click on the column header, and passes
+    /// the chosen column item on to the parent as `WM_COMMAND`. It lists each basic column of the
+    /// details (List) mode (Name/Size/Type/Modified) as check items, and shows Name as disabled
+    /// (checked, cannot be toggled) because it is required. The real handling of the column
+    /// choice (toggling and persisting) is done by [`ViewSettingsController::toggle_column`] via
+    /// [`ViewHandler`](crate::presentation::command_handler). `point` is in screen coordinates.
     ///
     /// # Safety
-    /// Win32 のメニュー API と生ポインタ（HWND）を扱うため unsafe。`WindowState` を引数に
-    /// 取らないのはモーダルループを跨ぐため（#1725）。
+    /// Unsafe because it handles the Win32 menu API and raw pointers (HWND). It does not take
+    /// `WindowState` as an argument because it spans a modal loop (#1725).
     unsafe fn show_column_menu(window: HWND, hwnd_target: HWND, pane_index: usize, point: POINT) {
         use crate::presentation::components::menu_builder::MenuBuilder;
         use crate::presentation::components::popup_menu::MenuPopupStyle;
@@ -2171,7 +2316,8 @@ impl MainWindowActions {
             popup_host::with_state(
                 window,
                 |state| {
-                    // 現在の実効可視カラム（正準順・Name 含む）を取得してチェック状態を決める。
+                    // Get the current effective visible columns (canonical order, including Name)
+                    // to decide the check state.
                     let visible = state.ui.pane_manager.panes[pane_index]
                         .active_tab()
                         .list_view
@@ -2180,15 +2326,16 @@ impl MainWindowActions {
                         .unwrap_or_default();
                     let has = |c: ColumnId| visible.contains(&c);
 
-                    // 列選択メニューはレジストリ（`columns::toggleable_columns`）を走査して組む
-                    // （#1317）。以前は項目を列ごとに手で並べていたため、`toggleable: true` の列を
-                    // 足してもここを直し忘れると「定義はあるのに一生表示できない列」ができた。
-                    // ラベルは動的キー解決（`tr`）で、コマンド id は `columns::toggle_command_id`
-                    // が単一ソース。
+                    // The column choice menu is built by scanning the registry
+                    // (`columns::toggleable_columns`) (#1317). Previously the items were listed by
+                    // hand per column, so adding a `toggleable: true` column and forgetting to fix
+                    // this place produced a "column that is defined but can never be shown". The
+                    // label is resolved by a dynamic key (`tr`), and `columns::toggle_command_id`
+                    // is the single source of the command id.
                     //
-                    // 分岐側（`command_handler::view`）だけは `dispatch_commands!` がリテラル id を
-                    // 要求するため列ごとのままだが、その抜けは
-                    // `every_command_id_reaches_a_handler` が捕まえる。
+                    // Only the branching side (`command_handler::view`) stays per column because
+                    // `dispatch_commands!` requires literal ids, but a gap there is caught by
+                    // `every_command_id_reaches_a_handler`.
                     let mut builder = MenuBuilder::new_popup()
                         .ok()?
                         .with_style(MenuPopupStyle::from_theme(&state.ui.theme_state.theme));
@@ -2199,15 +2346,18 @@ impl MainWindowActions {
                         let label = columns::column_def(id)
                             .map(|d| crate::infrastructure::i18n::tr(d.label_key))
                             .unwrap_or_default();
-                        // 名前列は必須（列ゼロ防止）。チェック済・無効で「外せない」ことを示す。
+                        // The name column is required (to prevent zero columns). Checked and
+                        // disabled to show that it "cannot be removed".
                         let required = id == columns::NAME;
                         builder =
                             builder.add_check_item(cmd, &label, required || has(id), !required);
                     }
-                    // 列幅のオートフィット（#1499）。押した列は**この時点の座標**から安定 ID で
-                    // 引き、payload としてメニューを跨いで運ぶ（コマンド id では運べない、
-                    // `IDM_VIEW_COL_AUTOFIT` の宣言を参照）。ヘッダー帯の外で開くことは
-                    // `prepare_context_menu` が弾いているが、引けなければ 1 列版は出さない。
+                    // Column width autofit (#1499). The pressed column is looked up by a stable ID
+                    // from **the coordinates at this moment** and carried across the menu as a
+                    // payload (a command id cannot carry it; see the declaration of
+                    // `IDM_VIEW_COL_AUTOFIT`). Opening outside the header band is rejected by
+                    // `prepare_context_menu`, but if the column cannot be looked up, the one-column
+                    // version is not shown.
                     let clicked = state.ui.pane_manager.panes[pane_index]
                         .active_tab()
                         .list_view
@@ -2230,14 +2380,18 @@ impl MainWindowActions {
                     )
                 },
                 |state, cmd, clicked: Option<ColumnId>| {
-                    // オートフィットだけはここで実行する。`WM_COMMAND` へ流すと対象列を運べず
-                    // （#1440）、親へ同期通知を投げれば `WindowState` を借りたまま再入する
-                    // （#1725）。幅を確定したら列ドラッグと同じ引き取り口で config へ保存する。
+                    // Only autofit is executed here. Passing it on to `WM_COMMAND` could not carry
+                    // the target column (#1440), and throwing a synchronous notification to the
+                    // parent would re-enter while `WindowState` is borrowed (#1725). Once the width
+                    // is settled, it is saved to the config through the same intake as a column
+                    // drag.
                     //
-                    // 1 列版で押した列が引けていないときは**何もしない**。`Some(clicked)` と
-                    // 書くと `clicked == None` がそのまま「全列」を意味してしまい、1 列の
-                    // つもりの操作が表示中の全列を書き換える（メニュー構築側で弾いてはいるが、
-                    // 2 つの意図が同じ値へ潰れる形は残さない）。
+                    // When the pressed column could not be looked up in the one-column version,
+                    // **do nothing**. If it were written as `Some(clicked)`, `clicked == None`
+                    // would mean "all columns" as it is, and an operation meant for one column
+                    // would rewrite every displayed column (the menu construction side already
+                    // rejects it, but a form in which two intents collapse into the same value is
+                    // not left).
                     let is_autofit = matches!(
                         cmd,
                         menu::IDM_VIEW_COL_AUTOFIT | menu::IDM_VIEW_COL_AUTOFIT_ALL
@@ -2281,8 +2435,8 @@ impl MainWindowActions {
             let nmhdr = unsafe { &*(lparam.0 as *const windows::Win32::UI::Controls::NMHDR) };
             let code = nmhdr.code;
 
-            // フォーカス獲得時に状態を保存する（中央集権的な保存ポイント）
-            // 各ペインのハンドラー（listview_notify_handler / treeview_notify_handler）に移管済
+            // Save the state when focus is gained (a centralized save point)
+            // Moved to each pane's handler (listview_notify_handler / treeview_notify_handler)
 
             // Check TreeView
             if let Some(tv) = &state.ui.tree_view_state.view
@@ -2374,8 +2528,9 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    /// ドライブのルートだけが文字になる（サブフォルダー・非 Physical は `None`）。
-    /// 解除の対象文字の取り出しで、`E:\Sub` の右クリックが `E:` の解除へ化けないことを守る。
+    /// Only a drive root gives a letter (a subfolder or a non-Physical path gives `None`).
+    /// In extracting the letter to unmount, this guarantees that a right click on `E:\Sub` does
+    /// not turn into an unmount of `E:`.
     #[test]
     fn tree_drive_root_letter_only_for_drive_roots() {
         let physical = |s: &str| VirtualPath::Physical(std::path::PathBuf::from(s));
@@ -2388,18 +2543,19 @@ mod tests {
         );
     }
 
-    /// 「パスのコピー」サブメニューが [`menu::COPY_PATH_SUBMENU`] のとおりに組まれること（#1413）。
+    /// The "Copy Path" submenu is built exactly as [`menu::COPY_PATH_SUBMENU`] declares (#1413).
     ///
-    /// # なぜ実 `HMENU` を読むのか
+    /// # Why read a real `HMENU`
     ///
-    /// フルパスの書式違い 5 種は**メニューバーに載せていない**ので、`MENUBAR` を見る既存の検査は
-    /// 1 つも通らない。コマンド定義・レジストリ登録・ディスパッチが揃っていても、この関数へ
-    /// 並べ忘れれば「パレットからは実行できるがメニューには出ない」状態が緑のまま残る
-    /// （#1183 の `IDM_HELP_ABOUT` と同じ壊れ方）。
+    /// The 5 format variants of the full path are **not placed in the menu bar**, so the existing
+    /// check that looks at `MENUBAR` never covers them. Even if the command definition, the
+    /// registry registration and the dispatch are all in place, forgetting to list one in this
+    /// function leaves a "can be run from the palette but does not appear in the menu" state
+    /// green (the same way of breaking as `IDM_HELP_ABOUT` in #1183).
     ///
-    /// 実機のコンテキストメニューは自前描画で、外から `WM_CONTEXTMENU` を投げても開かない
-    /// （実測 2026-08-28: ポップアップの窓が 1 つも現れない）。**開いた姿を撮る道が無い**ので、
-    /// 組み立ての出力そのものを読む。
+    /// The context menu on a real machine is self-drawn, and throwing `WM_CONTEXTMENU` from
+    /// outside does not open it (measured 2026-08-28: no popup window appears at all). There is
+    /// **no way to photograph the opened menu**, so the output of the construction itself is read.
     #[test]
     fn the_copy_path_submenu_is_built_from_the_declared_layout() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -2407,38 +2563,39 @@ mod tests {
             MF_SEPARATOR,
         };
 
-        // アイコンなし（ハイコントラスト相当）で組む。HBITMAP を作らないぶんテストが軽く、
-        // 見たいのは id の並びなので十分。
-        let builder = copy_path_submenu(None).expect("HMENU を確保できること");
+        // Build it without icons (equivalent to high contrast). Not creating an HBITMAP makes
+        // the test lighter, and that is enough because what is looked at is the order of ids.
+        let builder = copy_path_submenu(None).expect("the HMENU must be allocated");
         let h_menu = builder.h_menu;
 
-        // SAFETY: builder が生存中なので h_menu は有効。
+        // SAFETY: h_menu is valid while builder is alive.
         let count = unsafe { GetMenuItemCount(Some(h_menu)) };
         assert_eq!(
             count as usize,
             menu::COPY_PATH_SUBMENU.len(),
-            "宣言した並びと項目数が一致すること"
+            "the item count must match the declared layout"
         );
 
         for (index, node) in menu::COPY_PATH_SUBMENU.iter().enumerate() {
             let pos = index as u32;
-            // SAFETY: 上で数えた範囲内の位置を読む。
+            // SAFETY: reads a position within the range counted above.
             let state = unsafe { GetMenuState(h_menu, pos, MF_BYPOSITION) };
             let is_separator = MENU_ITEM_FLAGS(state) & MF_SEPARATOR != MENU_ITEM_FLAGS(0);
             match node {
                 menu::MenuNode::Separator => {
-                    assert!(is_separator, "位置 {index}: 区切り線であること");
+                    assert!(is_separator, "position {index}: must be a separator");
                 }
                 menu::MenuNode::Item(id) => {
-                    assert!(!is_separator, "位置 {index}: 項目であること");
-                    // SAFETY: 同上。
+                    assert!(!is_separator, "position {index}: must be an item");
+                    // SAFETY: same as above.
                     let actual = unsafe { GetMenuItemID(h_menu, index as i32) };
-                    assert_eq!(actual as usize, *id, "位置 {index}: コマンド id");
+                    assert_eq!(actual as usize, *id, "position {index}: command id");
                 }
             }
         }
 
-        // 書式違い 5 種がここに載っていること（並びを縮めても気付けるよう名指しで押さえる）。
+        // The 5 format variants must be listed here (they are pinned by name so that shrinking the
+        // layout is noticed).
         for id in [
             menu::IDM_COPY_PATH_QUOTED,
             menu::IDM_COPY_PATH_FORWARD_SLASH,
@@ -2450,12 +2607,13 @@ mod tests {
                 menu::COPY_PATH_SUBMENU
                     .iter()
                     .any(|n| matches!(n, menu::MenuNode::Item(i) if *i == id)),
-                "id {id} が「パスのコピー」サブメニューに載っていない（唯一のメニュー掲載先）"
+                "id {id} is not in the \"Copy Path\" submenu (its only place in a menu)"
             );
         }
     }
 
-    /// マウス由来の対象は**押した点の行 / ノード**。現在の対象（選択・フォーカス）は引かない。
+    /// From the mouse, the target is **the row / node at the pressed point**. The current target
+    /// (selection, focus) is not consulted.
     #[test]
     fn mouse_context_menu_targets_the_node_under_the_cursor() {
         let hit_calls = Cell::new(0usize);
@@ -2473,18 +2631,21 @@ mod tests {
         );
         assert_eq!(node, Some(7));
         assert_eq!(hit_calls.get(), 1);
-        // 現在の対象を引いた時点で「押した場所と違うノード」への逆戻り（#1742）。
+        // The moment the current target is consulted, it is a regression to "a node different from
+        // the place that was pressed" (#1742).
         assert_eq!(current_calls.get(), 0);
     }
 
-    /// **余白（ヒットテストが外れる位置）では対象なし。**
+    /// **There is no target in the blank area (a position where the hit test misses).**
     ///
-    /// 現在の対象があっても `None`。ここをフォールバックさせると、ツリーでは #1735 で載せた
-    /// ユーザーコマンドが押していないフォルダーを対象に外部プロセスを起動する経路が戻り、
-    /// 一覧では余白を右クリックしても「新規作成」へ辿り着けなくなる（#884）。
+    /// It is `None` even if there is a current target. If it fell back here, in the tree the route
+    /// by which the user command added in #1735 launches an external process on a folder that was
+    /// not pressed would come back, and in the list "New" could no longer be reached even by right
+    /// clicking the blank area (#884).
     ///
-    /// `None` は「メニューを出さない」ではなく「**ノードを取る項目は出せない**」——呼び出し側は
-    /// これを受けて余白向けのメニューへ分岐する（一覧は #884、ツリーは #1752）。
+    /// `None` does not mean "do not show a menu" but "**an item that takes a node cannot be
+    /// shown**" — the caller receives it and branches to the margin menu (#884 for the list,
+    /// #1752 for the tree).
     #[test]
     fn mouse_context_menu_over_blank_has_no_target() {
         let current_calls = Cell::new(0usize);
@@ -2496,8 +2657,8 @@ mod tests {
         assert_eq!(current_calls.get(), 0);
     }
 
-    /// キーボード由来（`Shift+F10`）は現在の対象（ツリーの選択ノード / 一覧のフォーカス行）。
-    /// カーソルがどこにあっても開ける。
+    /// From the keyboard (`Shift+F10`), the target is the current target (the tree's selected
+    /// node / the list's focused row). It can open wherever the cursor is.
     #[test]
     fn keyboard_context_menu_targets_the_selected_node() {
         let hit_calls = Cell::new(0usize);
@@ -2510,32 +2671,37 @@ mod tests {
             &|| Some(3),
         );
         assert_eq!(node, Some(3));
-        // 打鍵とカーソル位置は無関係なので、ヒットテストは引かない。**ここが引かれていたのが
-        // #1753**——一覧は実カーソルの下の行でメニューが決まっていた。
+        // A keystroke has nothing to do with the cursor position, so the hit test is not
+        // consulted. **This being consulted was #1753** — the list decided its menu by the row
+        // under the real cursor.
         assert_eq!(hit_calls.get(), 0);
     }
 
-    /// キーボード由来で現在の対象が無ければ `None`。
+    /// From the keyboard, it is `None` when there is no current target.
     ///
-    /// どちらも余白向けのメニューを出す（ツリーは #1752、一覧はフォルダー向けの
-    /// 新規作成・貼り付け #884）。
+    /// Both show the margin menu (#1752 for the tree; for the list, New and Paste for the
+    /// folder, #884).
     #[test]
     fn keyboard_context_menu_without_selection_has_no_target() {
         let node = context_menu_target(ContextMenuOrigin::Keyboard, &|_, _| Some(7), &|| None);
         assert_eq!(node, None);
     }
 
-    /// 余白メニューに並べるのは**場所に依らない項目だけ**（#1752）。
+    /// What is listed in the margin menu is **only items that do not depend on a location**
+    /// (#1752).
     ///
-    /// 「ノードに依らない」を機械的に測れる形へ落とす: ノード向けメニューの項目集合と交わらず、
-    /// **ツリーが見えているだけの文脈**（選択も項目も履歴も無い）で有効なこと。選択や項目の
-    /// 有無で有効/無効が変わる項目は、この文脈で `enabled` が false になるので弾かれる。
+    /// "Does not depend on a node" is reduced to a form that can be measured mechanically: the
+    /// item must not intersect the item set of the node menu, and must be enabled in **a context
+    /// where the tree is merely visible** (no selection, no items, no history). An item whose
+    /// enabled / disabled state changes with the presence of a selection or items has `enabled`
+    /// false in this context and is rejected.
     #[test]
     fn tree_blank_menu_items_do_not_depend_on_a_node() {
         use crate::presentation::command_registry::{CommandContext, enabled};
 
-        // ノード向けメニュー（`show_tree_context_menu` の本体）が出す項目。余白は「ノードが
-        // 無い場所」なので、ここと 1 つでも重なったら押していない対象で動くことになる。
+        // The items that the node menu (the body of `show_tree_context_menu`) shows. The blank
+        // area is "a place with no node", so if even one overlaps with these, it would act on a
+        // target that was not pressed.
         const NODE_ITEMS: &[usize] = &[
             menu::IDM_TAB_OPEN_IN_NEW_TAB,
             menu::IDM_PANE_OPEN_IN_OTHER,
@@ -2543,7 +2709,8 @@ mod tests {
             menu::IDM_CLOUD_MANAGE,
         ];
 
-        // ツリーが見えているだけの文脈。選択・項目・履歴・クリップボードはすべて空。
+        // A context where the tree is merely visible. The selection, items, history and
+        // clipboard are all empty.
         let ctx = CommandContext {
             tree_visible: true,
             ..CommandContext::default()
@@ -2552,33 +2719,35 @@ mod tests {
         for &cmd in TREE_BLANK_MENU_COMMANDS {
             assert!(
                 !NODE_ITEMS.contains(&cmd),
-                "id={cmd} はノード向けメニューの項目。余白には置けない（#1742 / #1752）"
+                "id={cmd} is an item of the node menu. It cannot be placed in the blank area (#1742 / #1752)"
             );
             let c = crate::presentation::command_registry::by_id(cmd).unwrap_or_else(|| {
                 panic!(
-                    "id={cmd} がコマンドレジストリに無い。ツリーが行で埋まって余白が\
-                     無いときに一生開けない項目になる（#1530）"
+                    "id={cmd} is not in the command registry. It would become an item that can \
+                     never be opened when the tree is filled with rows and there is no blank \
+                     area (#1530)"
                 )
             });
             assert!(
                 c.in_palette,
-                "'{}' がパレット非掲載。余白が無いときの到達性が消える",
+                "'{}' is not listed in the palette. Reachability is lost when there is no blank area",
                 c.name
             );
             assert!(
                 enabled(cmd, &ctx),
-                "'{}' がツリー表示だけの文脈で無効。選択や項目に依る項目は余白に置けない",
+                "'{}' is disabled in a context where only the tree is visible. An item that depends \
+                 on a selection or items cannot be placed in the blank area",
                 c.name
             );
         }
     }
 
-    /// タブメニューの項目は**ラベルを持つ**（#1734）。
+    /// The items of the tab menu **have a label** (#1734).
     ///
-    /// ラベルはレジストリの `menu_key` から引き、無ければ `unwrap_or_default()` で
-    /// **空文字列**になる。#1428 の 5 コマンドは元々 `menu_key: None` だったので、ここを
-    /// 見張らないと「メニューに空の行が並ぶ」まで気付けない（空文字列を `DrawTextW` へ
-    /// 渡すと落ちるのが #1073）。
+    /// The label is taken from the `menu_key` of the registry, and if there is none, it becomes
+    /// an **empty string** through `unwrap_or_default()`. The 5 commands of #1428 originally had
+    /// `menu_key: None`, so without watching here it would go unnoticed until "empty rows line up
+    /// in the menu" (passing an empty string to `DrawTextW` crashes, which was #1073).
     #[test]
     fn every_tab_menu_item_has_a_label() {
         use crate::infrastructure::i18n::tr;
@@ -2586,75 +2755,91 @@ mod tests {
         crate::tests::i18n::init_i18n();
         for item in TAB_MENU_ITEMS {
             let command = crate::presentation::command_registry::by_id(item.command)
-                .unwrap_or_else(|| panic!("id={} がコマンドレジストリに無い", item.command));
+                .unwrap_or_else(|| panic!("id={} is not in the command registry", item.command));
             let key = command
                 .menu_key
-                .unwrap_or_else(|| panic!("'{}' に menu_key が無い", command.name));
+                .unwrap_or_else(|| panic!("'{}' has no menu_key", command.name));
             assert!(
                 !tr(key).is_empty(),
-                "'{}' のラベル（{key}）が空。メニューに空行が並ぶ",
+                "the label ({key}) of '{}' is empty. Empty rows would line up in the menu",
                 command.name
             );
         }
     }
 
-    /// **掲載とディスパッチは同じ表から引く**（#1197 と同型）。並べた id はすべて落とし先を
-    /// 持ち、表に無い id は `None`（＝`WM_COMMAND` へも流さない）。
+    /// **Listing and dispatch are taken from the same table** (the same form as #1197). Every
+    /// listed id has a destination, and an id that is not in the table gives `None` (= it is not
+    /// passed on to `WM_COMMAND` either).
     #[test]
     fn every_listed_tab_command_has_a_destination() {
         for item in TAB_MENU_ITEMS {
             assert!(
                 tab_menu_message(item.command, 0, Some(0)).is_some(),
-                "id={} を並べているのに落とし先が無い",
+                "id={} is listed but has no destination",
                 item.command
             );
         }
         assert!(
             tab_menu_message(menu::IDM_TAB_PREV, 0, Some(0)).is_none(),
-            "表に無い id は引き当てない"
+            "an id that is not in the table must not be looked up"
         );
     }
 
-    /// 余白（押したタブが無い）のメニューには**押したタブを取る項目を並べない**（#1734）。
+    /// The menu of the blank area (no pressed tab) **does not list an item that takes the pressed
+    /// tab** (#1734).
     ///
-    /// ツリー余白（#1752）と同じ線引き。並べた項目はどれも `tab_index` 無しで落とし先が
-    /// 決まる——決まらないものが混じっていると、押しても何も起きない行になる。
+    /// The same line as the tree's blank area (#1752). Every listed item has its destination
+    /// decided without `tab_index` — if one that is not decided were mixed in, it would be a row
+    /// that does nothing when pressed.
     #[test]
     fn tab_blank_menu_items_do_not_depend_on_a_tab() {
-        // 閉じたタブの記録を 1 件持たせる——「開き直す」は記録が無いと淡色になるので、
-        // 「余白の項目は押せる」を測るには対象が在る状態で見る（空のときは下の
-        // `reopen_is_grayed_out_without_closed_tabs` が測る）。
+        // Give it one record of a closed tab — "Reopen" is grayed out without a record, so to
+        // measure "the blank-area items can be pressed" it is looked at in a state where the
+        // target exists (the empty case is measured by `reopen_is_grayed_out_without_closed_tabs`
+        // below).
         let layout = tab_menu_layout(3, None, 1, &[false; 3], 2);
-        assert!(!layout.is_empty(), "余白でもメニューは出す");
+        assert!(
+            !layout.is_empty(),
+            "the menu is shown even in the blank area"
+        );
         for (item, _, enabled, _) in &layout {
             assert!(
                 !item.effect.needs_tab(),
-                "id={} は押したタブを取る項目。余白には置けない",
+                "id={} is an item that takes the pressed tab. It cannot be placed in the blank area",
                 item.command
             );
             assert!(
                 tab_menu_message(item.command, 1, None).is_some(),
-                "id={} が余白で落とし先を持たない",
+                "id={} has no destination in the blank area",
                 item.command
             );
-            assert!(enabled, "余白の項目は押せる（対象に依らないものだけ）");
+            assert!(
+                enabled,
+                "blank-area items can be pressed (only those that do not depend on a target)"
+            );
         }
-        // 区切り線は先頭には置かない。余白では前半（複製・閉じる群）が丸ごと消えるので、
-        // `separator_before` をそのまま流すと「閉じたタブを開き直す」（#1343）の区切り線から
-        // 始まるメニューになる。2 つ目以降（新しいタブ｜開き直す）の区切り線は残る。
-        assert!(!layout[0].1, "余白のメニューは区切り線から始まらない");
+        // A separator line is not put first. In the blank area the first half (the duplicate /
+        // close group) disappears entirely, so passing `separator_before` through as is would make
+        // a menu that starts with the separator line of "Reopen Closed Tab" (#1343). The separator
+        // lines from the second on (New Tab | Reopen) remain.
+        assert!(
+            !layout[0].1,
+            "the margin menu must not start with a separator line"
+        );
 
-        // 並べない組み合わせは**安全側（押せない）へ倒す**。掲載側の絞り込みが壊れても、
-        // 対象の決まらない「他を閉じる」が押せる状態にはならない。
+        // A combination that is not listed **falls to the safe side (cannot be pressed)**. Even if
+        // the narrowing on the listing side broke, "Close Other Tabs", whose target is not decided,
+        // would not become pressable.
         assert!(
             !TabMenuEffect::CloseRange(crate::presentation::keyboard::tab_ops::CloseRange::Others)
                 .is_enabled(3, None, 1, &[false; 3], 2)
         );
     }
 
-    /// 「閉じたタブを開き直す」（#1343）は**記録が無ければ淡色**で、余白でもタブの上でも
-    /// 同じ条件——実行側 `reopen_closed_tab` が空なら何もしない条件をそのまま写す。
-    /// 押した先の落とし先は**ペインだけ**を運ぶ（「新しいタブ」と同じ）。
+    /// "Reopen Closed Tab" (#1343) is **grayed out when there is no record**, with the same
+    /// condition in the blank area and over a tab — it mirrors as it is the condition under which
+    /// the executing side `reopen_closed_tab` does nothing when empty. The destination of a press
+    /// carries **only the pane** (the same as "New Tab").
     #[test]
     fn reopen_is_grayed_out_without_closed_tabs() {
         use crate::presentation::windows::main_window::app_message::AppMessage;
@@ -2664,16 +2849,16 @@ mod tests {
                 .into_iter()
                 .find(|(item, _, _, _)| item.command == menu::IDM_TAB_REOPEN_CLOSED)
                 .map(|(_, _, enabled, _)| enabled)
-                .expect("「閉じたタブを開き直す」が並んでいない")
+                .expect("\"Reopen Closed Tab\" is not listed")
         };
         for tab_index in [None, Some(1)] {
             assert!(
                 !reopen_enabled(tab_index, 0),
-                "記録が無ければ淡色（{tab_index:?}）"
+                "grayed out when there is no record ({tab_index:?})"
             );
             assert!(
                 reopen_enabled(tab_index, 1),
-                "記録があれば押せる（{tab_index:?}）"
+                "can be pressed when there is a record ({tab_index:?})"
             );
         }
         assert!(matches!(
@@ -2682,11 +2867,12 @@ mod tests {
         ));
     }
 
-    /// **淡色化と「実際に閉じる対象」を同じ関数から引く**（#1734）。
+    /// **The graying out and "the targets that would actually be closed" are taken from the same
+    /// function** (#1734).
     ///
-    /// 別々に書くと、淡色でないのに押しても何も起きない（またはその逆）が静かに生まれる。
-    /// このメニューは `WM_INITMENUPOPUP` を通らないので、押した後に有効・無効が直る余地は
-    /// 無い。
+    /// If they were written separately, "not grayed out but nothing happens when pressed" (or the
+    /// reverse) would quietly appear. This menu does not go through `WM_INITMENUPOPUP`, so there
+    /// is no room for the enabled / disabled state to be corrected after a press.
     #[test]
     fn graying_matches_what_would_actually_close() {
         use crate::presentation::keyboard::tab_ops::close_range_targets;
@@ -2703,23 +2889,28 @@ mod tests {
                                 enabled,
                                 !close_range_targets(range, tab_count, tab_index, &locked)
                                     .is_empty(),
-                                "{range:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
+                                "{range:?} / {tab_count} tabs / the {tab_index}th was pressed"
                             );
                         }
-                        // ペイン間移動／複製（#1417）の淡色化は別関数（`transfer_availability`）
-                        // が持つので、ここは別に確かめる（`tab_menu_grays_move_for_the_last_tab`
-                        // ほか）。この汎用テストは「常に押せる」前提を崩さないよう別扱いにする。
+                        // The graying out of move / duplicate between panes (#1417) is held by a
+                        // separate function (`transfer_availability`), so it is checked separately
+                        // here (`tab_menu_grays_move_for_the_last_tab` and others). This generic
+                        // test treats it separately so as not to break the premise "always
+                        // pressable".
                         TabMenuEffect::Transfer(mode) => {
                             assert_eq!(
                                 enabled,
                                 crate::presentation::keyboard::tab_ops::transfer_availability(
                                     2, tab_count, mode,
                                 ),
-                                "{mode:?} / {tab_count} 枚 / 押したのは {tab_index} 番目"
+                                "{mode:?} / {tab_count} tabs / the {tab_index}th was pressed"
                             );
                         }
                         _ => {
-                            assert!(enabled, "範囲を閉じる項目以外は（記録があれば）常に押せる");
+                            assert!(
+                                enabled,
+                                "everything other than the range-closing items can always be pressed (given a record)"
+                            );
                         }
                     }
                 }
@@ -2727,8 +2918,9 @@ mod tests {
         }
     }
 
-    /// ロック中のタブ（#1395）は右クリックメニューの「タブを閉じる」が淡色になる。
-    /// 実行側（`PaneLifecycleController::close_tab`）が拒否するだけの行を出さないため。
+    /// For a locked tab (#1395), "Close Tab" of the right-click menu is grayed out. This is so
+    /// that a row that the executing side (`PaneLifecycleController::close_tab`) would merely
+    /// refuse is not shown.
     #[test]
     fn tab_menu_close_disabled_for_locked() {
         let locked = vec![false, true, false];
@@ -2736,19 +2928,20 @@ mod tests {
         let (_, _, close_enabled, _) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::Close)
-            .expect("「閉じる」が並んでいない");
-        assert!(!close_enabled, "ロック中のタブでは淡色");
+            .expect("\"Close Tab\" is not listed");
+        assert!(!close_enabled, "grayed out for a locked tab");
 
-        // 対照: ロックされていないタブでは押せる。
+        // Control: an unlocked tab can be pressed.
         let layout = tab_menu_layout(3, Some(0), 0, &locked, 2);
         let (_, _, close_enabled, _) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::Close)
-            .expect("「閉じる」が並んでいない");
-        assert!(close_enabled, "ロックされていないタブでは押せる");
+            .expect("\"Close Tab\" is not listed");
+        assert!(close_enabled, "an unlocked tab can be pressed");
     }
 
-    /// ペイン間移動／複製（#1417）は**単一ペインでは両方とも淡色**（`transfer_availability`）。
+    /// Move / duplicate between panes (#1417) are **both grayed out with a single pane**
+    /// (`transfer_availability`).
     #[test]
     fn tab_menu_grays_transfer_in_single_pane() {
         let locked = vec![false, false, false];
@@ -2762,7 +2955,7 @@ mod tests {
                     )
             })
             .map(|(_, _, enabled, _)| *enabled)
-            .expect("「移動」が並んでいない");
+            .expect("\"Move Tab to Other Pane\" is not listed");
         let copy_enabled = layout
             .iter()
             .find(|(item, _, _, _)| {
@@ -2772,13 +2965,16 @@ mod tests {
                     )
             })
             .map(|(_, _, enabled, _)| *enabled)
-            .expect("「複製」が並んでいない");
-        assert!(!move_enabled, "単一ペインでは移動は淡色");
-        assert!(!copy_enabled, "単一ペインでは複製も淡色");
+            .expect("\"Copy Tab to Other Pane\" is not listed");
+        assert!(!move_enabled, "move is grayed out with a single pane");
+        assert!(
+            !copy_enabled,
+            "duplicate is also grayed out with a single pane"
+        );
     }
 
-    /// ペインが 2 つあっても、元ペインが 1 枚だけなら**移動だけ**淡色（最後の 1 枚は移動できない）。
-    /// 複製は 1 枚でも実行できる。
+    /// Even with two panes, if the source pane has only one tab, **only move** is grayed out (the
+    /// last tab cannot be moved). Duplicate can be executed even with one tab.
     #[test]
     fn tab_menu_grays_move_for_the_last_tab() {
         let locked = vec![false];
@@ -2792,7 +2988,7 @@ mod tests {
                     )
             })
             .map(|(_, _, enabled, _)| *enabled)
-            .expect("「移動」が並んでいない");
+            .expect("\"Move Tab to Other Pane\" is not listed");
         let copy_enabled = layout
             .iter()
             .find(|(item, _, _, _)| {
@@ -2802,12 +2998,16 @@ mod tests {
                     )
             })
             .map(|(_, _, enabled, _)| *enabled)
-            .expect("「複製」が並んでいない");
-        assert!(!move_enabled, "元ペインが 1 枚だけなら移動は淡色");
-        assert!(copy_enabled, "複製は 1 枚でも押せる");
+            .expect("\"Copy Tab to Other Pane\" is not listed");
+        assert!(
+            !move_enabled,
+            "move is grayed out if the source pane has only one tab"
+        );
+        assert!(copy_enabled, "duplicate can be pressed even with one tab");
     }
 
-    /// ペイン間移動／複製の 2 項目は「タブを複製」の直後に並ぶ（並び順の固定）。
+    /// The 2 items of move / duplicate between panes come right after "Duplicate Tab" (the order
+    /// is pinned).
     #[test]
     fn tab_menu_transfer_items_follow_duplicate() {
         use crate::presentation::keyboard::tab_ops::TransferMode;
@@ -2816,21 +3016,21 @@ mod tests {
         let duplicate_pos = positions
             .iter()
             .position(|effect| *effect == TabMenuEffect::Duplicate)
-            .expect("「複製」が無い");
+            .expect("\"Duplicate Tab\" is missing");
         assert_eq!(
             positions[duplicate_pos + 1],
             TabMenuEffect::Transfer(TransferMode::Move),
-            "複製の直後は移動"
+            "move comes right after duplicate"
         );
         assert_eq!(
             positions[duplicate_pos + 2],
             TabMenuEffect::Transfer(TransferMode::Copy),
-            "移動の直後は複製"
+            "copy comes right after move"
         );
     }
 
-    /// メニュー id `IDM_TAB_MOVE_TO_OTHER_PANE` は `TabMenuAction::Transfer(Move)` へ落ちる
-    /// （#1417）。
+    /// The menu id `IDM_TAB_MOVE_TO_OTHER_PANE` lands on `TabMenuAction::Transfer(Move)`
+    /// (#1417).
     #[test]
     fn tab_menu_move_to_other_pane_message() {
         use crate::presentation::keyboard::tab_ops::TransferMode;
@@ -2846,8 +3046,9 @@ mod tests {
         ));
     }
 
-    /// **落とし先は押したタブを運ぶ**（#1734）。`WM_COMMAND` へ流すと id しか運べず、受信側は
-    /// アクティブタブを見るしかない——押したのが別のタブなら、そこで対象がすり替わる。
+    /// **The destination carries the pressed tab** (#1734). Passing it on to `WM_COMMAND` can
+    /// carry only an id, and the receiver has no choice but to look at the active tab — if a
+    /// different tab was pressed, the target is switched there.
     #[test]
     fn tab_menu_messages_carry_the_clicked_tab() {
         use crate::presentation::keyboard::tab_ops::CloseRange;
@@ -2876,23 +3077,24 @@ mod tests {
                 action: TabMenuAction::Close(CloseRange::Left)
             })
         ));
-        // 「新しいタブ」だけは押したタブに依らないが、**ペインは運ぶ**——非アクティブ側の
-        // 帯を押したときに、アクティブペインへタブが増えては困る。
+        // Only "New Tab" does not depend on the pressed tab, but it **carries the pane** — when
+        // the band on the inactive side is pressed, a tab must not be added to the active pane.
         assert!(matches!(
             tab_menu_message(menu::IDM_TAB_NEW, 1, None),
             Some(AppMessage::NewTab { pane_index: 1 })
         ));
     }
 
-    /// **押したタブは同一性で引き直す**（#1734）。
+    /// **The pressed tab is looked up again by identity** (#1734).
     ///
-    /// メニューを開いている間に #1991 の自動クローズ（`DirWatcherController::apply_fallback`
-    /// → `close_gone_tab`。監視イベントと存在確認の非同期な結果が起点で、ポップアップの
-    /// モーダルループがそれを配送する）がそのペインのタブを減らすと、開いたときの表示 index は
-    /// **別のタブ**を指す。表示 index を持ち回っていたときは、そこで「他のタブを閉じる」が
-    /// 押していないタブに当たった。
+    /// If the automatic close of #1991 (`DirWatcherController::apply_fallback` →
+    /// `close_gone_tab`. It starts from the asynchronous results of watch events and existence
+    /// checks, and the popup's modal loop delivers them) reduces the tabs of that pane while the
+    /// menu is open, the display index at the time of opening points at a **different tab**. When
+    /// the display index was carried over, "Close Other Tabs" hit a tab that was not pressed there.
     ///
-    /// 消えたタブは `None` へ落ちる——別のタブを対象にするより取りやめるほうが正しい。
+    /// A tab that has disappeared falls to `None` — abandoning is more correct than targeting a
+    /// different tab.
     #[test]
     fn the_clicked_tab_is_resolved_by_identity() {
         use crate::presentation::windows::window_state::pane_test_support::create_test_state;
@@ -2904,29 +3106,30 @@ mod tests {
         for name in ["D:\\one", "D:\\two"] {
             state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(name.into()));
         }
-        // 押したのは 2 番目。
+        // The 2nd one was pressed.
         let clicked = state.ui.pane_manager.panes[0].tabs[1].view_id;
         assert_eq!(tab_index_of(&state, 0, Some(clicked)), Some(1));
 
-        // メニューを開いている間に手前のタブが自動で閉じた。
+        // The tab in front was automatically closed while the menu was open.
         state.ui.pane_manager.panes[0].remove_tab(0);
         assert_eq!(
             tab_index_of(&state, 0, Some(clicked)),
             Some(0),
-            "押したタブは繰り上がった位置で引ける（表示 index を持ち回ると別のタブを指す）"
+            "the pressed tab is found at its moved-up position (carrying the display index would point at a different tab)"
         );
 
-        // 押したタブ自身が閉じたら対象は無い。
+        // If the pressed tab itself is closed, there is no target.
         state.ui.pane_manager.panes[0].remove_tab(0);
         assert_eq!(tab_index_of(&state, 0, Some(clicked)), None);
 
-        // 余白のメニューは元から対象を持たない。
+        // The margin menu has no target from the start.
         assert_eq!(tab_index_of(&state, 0, None), None);
     }
 
-    /// タブロックのトグル（#1395）は**押したタブ**（`view_id` で引き直した index）を対象に
-    /// する。メニューを開いている間に並びが変わっても、押したタブ自身がトグルされ、
-    /// 他のタブは触らない。押したタブが消えていれば何も変わらない。
+    /// Toggling the tab lock (#1395) targets **the pressed tab** (the index looked up again by
+    /// `view_id`). Even if the order changes while the menu is open, the pressed tab itself is
+    /// toggled and the other tabs are not touched. If the pressed tab has disappeared, nothing
+    /// changes.
     #[test]
     fn toggle_lock_targets_clicked_tab_by_view_id() {
         use crate::presentation::keyboard::tab_ops;
@@ -2939,12 +3142,13 @@ mod tests {
         for name in ["D:\\one", "D:\\two"] {
             state.ui.pane_manager.panes[0].add_tab(VirtualPath::from_physical(name.into()));
         }
-        // 押したのは 2 番目（D:\one）。
+        // The 2nd one (D:\one) was pressed.
         let clicked = state.ui.pane_manager.panes[0].tabs[1].view_id;
 
-        // メニューを開いている間に並びが変わった（先頭タブが自動で閉じた）。
+        // The order changed while the menu was open (the first tab was automatically closed).
         state.ui.pane_manager.panes[0].remove_tab(0);
-        let resolved = tab_index_of(&state, 0, Some(clicked)).expect("押したタブはまだ在る");
+        let resolved =
+            tab_index_of(&state, 0, Some(clicked)).expect("the pressed tab must still exist");
         tab_ops::toggle_tab_lock(&mut state, 0, resolved);
 
         let locked_tabs: Vec<bool> = state.ui.pane_manager.panes[0]
@@ -2955,10 +3159,10 @@ mod tests {
         assert_eq!(
             locked_tabs,
             vec![true, false],
-            "押したタブ（D:\\one）だけがロックされ、他のタブは触らない"
+            "only the pressed tab (D:\\one) is locked, and the other tabs are not touched"
         );
 
-        // 押したタブ自身が消えていれば何もしない。
+        // If the pressed tab itself has disappeared, do nothing.
         let mut state2 = create_test_state();
         state2.ui.pane_manager.panes[0].tab_control = Some(Box::new(MockTabControl::new()));
         state2.ui.pane_manager.panes[0].sync_tabs();
@@ -2966,13 +3170,14 @@ mod tests {
         let gone = state2.ui.pane_manager.panes[0].tabs[1].view_id;
         state2.ui.pane_manager.panes[0].remove_tab(1);
         assert_eq!(tab_index_of(&state2, 0, Some(gone)), None);
-        // `None` の対象へは実行側で流さない（`tab_menu_message` が `tab_index?` で弾く）。
+        // Nothing is sent to a `None` target on the executing side (`tab_menu_message` rejects it
+        // with `tab_index?`).
         assert!(tab_menu_message(menu::IDM_TAB_TOGGLE_LOCK, 0, None).is_none());
     }
 
-    /// タブの右クリックメニューの「タブをロック」はチェック項目で、押したタブの
-    /// `attrs.locked` をそのまま映す（#1395）。余白のメニュー（`tab_index: None`）には
-    /// 出ない（`needs_tab` が真のため）。
+    /// "Lock Tab" of the tab's right-click menu is a check item and mirrors the `attrs.locked` of
+    /// the pressed tab as it is (#1395). It does not appear in the margin menu
+    /// (`tab_index: None`) because `needs_tab` is true.
     #[test]
     fn tab_menu_lock_item_checked_state() {
         let locked = vec![false, true, false];
@@ -2981,45 +3186,42 @@ mod tests {
         let (_, _, _, checked) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::ToggleLock)
-            .expect("「タブをロック」が並んでいない");
-        assert_eq!(*checked, Some(true), "ロック中のタブではチェック済み");
+            .expect("\"Lock Tab\" is not listed");
+        assert_eq!(*checked, Some(true), "checked for a locked tab");
 
         let layout = tab_menu_layout(3, Some(0), 0, &locked, 2);
         let (_, _, _, checked) = layout
             .iter()
             .find(|(item, _, _, _)| item.effect == TabMenuEffect::ToggleLock)
-            .expect("「タブをロック」が並んでいない");
-        assert_eq!(
-            *checked,
-            Some(false),
-            "ロックされていないタブではチェック無し"
-        );
+            .expect("\"Lock Tab\" is not listed");
+        assert_eq!(*checked, Some(false), "not checked for an unlocked tab");
 
         let blank_layout = tab_menu_layout(3, None, 0, &locked, 2);
         assert!(
             !blank_layout
                 .iter()
                 .any(|(item, _, _, _)| item.effect == TabMenuEffect::ToggleLock),
-            "余白のメニューには「タブをロック」を出さない"
+            "\"Lock Tab\" must not be shown in the margin menu"
         );
     }
 
-    /// 「タブ名を変更」は「タブをロック」の直後に並び、余白のメニューには出ない（#1437）。
+    /// "Rename Tab…" comes right after "Lock Tab" and does not appear in the margin menu
+    /// (#1437).
     #[test]
     fn tab_menu_lists_rename_after_lock() {
         let layout = tab_menu_layout(3, Some(0), 0, &[false; 3], 1);
         let lock_pos = layout
             .iter()
             .position(|(item, ..)| item.command == menu::IDM_TAB_TOGGLE_LOCK)
-            .expect("「タブをロック」が並んでいない");
+            .expect("\"Lock Tab\" is not listed");
         let rename_pos = layout
             .iter()
             .position(|(item, ..)| item.command == menu::IDM_TAB_RENAME)
-            .expect("「タブ名を変更」が並んでいない");
+            .expect("\"Rename Tab…\" is not listed");
         assert_eq!(
             rename_pos,
             lock_pos + 1,
-            "「タブ名を変更」は「タブをロック」の直後に並ぶべき"
+            "\"Rename Tab…\" must come right after \"Lock Tab\""
         );
 
         let blank = tab_menu_layout(3, None, 0, &[false; 3], 1);
@@ -3027,12 +3229,12 @@ mod tests {
             !blank
                 .iter()
                 .any(|(item, ..)| item.command == menu::IDM_TAB_RENAME),
-            "余白のメニューに「タブ名を変更」を出してはいけない"
+            "\"Rename Tab…\" must not be shown in the margin menu"
         );
     }
 
-    /// タブの色帯サブメニュー（#1437）は、押したタブの現在色にだけチェックを立てる。
-    /// `None` なら「なし」にチェックが立つ。
+    /// The tab color band submenu (#1437) checks only the current color of the pressed tab. If it
+    /// is `None`, "None" is checked.
     #[test]
     fn tab_color_menu_checks_current_color() {
         use crate::domain::tag::TagColor;
@@ -3046,7 +3248,7 @@ mod tests {
         assert_eq!(
             checked,
             vec![menu::IDM_TAB_COLOR_BLUE],
-            "現在色（青）だけにチェックが立つべき"
+            "only the current color (blue) must be checked"
         );
 
         let none_layout = tab_color_menu_layout(None);
@@ -3058,19 +3260,20 @@ mod tests {
         assert_eq!(
             checked_none,
             vec![menu::IDM_TAB_COLOR_NONE],
-            "色が無ければ「なし」にチェックが立つべき"
+            "\"None\" must be checked when there is no color"
         );
     }
 
-    /// `TAB_COLOR_ITEMS` の全 id は `tab_menu_message` で `TabMenuAction::SetColor`（期待した
-    /// 色）になる（#1437）。`tab_index` が無ければ `None`（余白のメニューには出ない）。
+    /// Every id of `TAB_COLOR_ITEMS` becomes `TabMenuAction::SetColor` (the expected color) in
+    /// `tab_menu_message` (#1437). Without `tab_index` it is `None` (it does not appear in the
+    /// margin menu).
     #[test]
     fn color_ids_map_to_set_color() {
         use crate::presentation::windows::main_window::app_message::{AppMessage, TabMenuAction};
 
         for &(id, color) in TAB_COLOR_ITEMS {
             let message = tab_menu_message(id, 0, Some(2))
-                .unwrap_or_else(|| panic!("id={id} に落とし先が無い"));
+                .unwrap_or_else(|| panic!("id={id} has no destination"));
             match message {
                 AppMessage::TabMenuCommand {
                     pane_index,
@@ -3082,29 +3285,30 @@ mod tests {
                     assert_eq!(
                         action,
                         TabMenuAction::SetColor(color),
-                        "id={id} は色 {color:?} への SetColor になるべき"
+                        "id={id} must be a SetColor to the color {color:?}"
                     );
                 }
-                _ => panic!("id={id} は TabMenuCommand::SetColor になるべき"),
+                _ => panic!("id={id} must be TabMenuCommand::SetColor"),
             }
 
             assert!(
                 tab_menu_message(id, 0, None).is_none(),
-                "id={id} は tab_index が無ければ None になるべき"
+                "id={id} must be None without tab_index"
             );
         }
     }
 
-    /// 列ヘッダー帯の判定は**マウス由来だけ**（#1753）。
+    /// The column header band is decided **only for the mouse origin** (#1753).
     ///
-    /// キーボード由来でここが引かれると、マウスがヘッダーの上にある間は `Shift+F10` が
-    /// 「表示する列」メニューを出し、一覧のメニューへ辿り着けない。
+    /// If this were consulted from the keyboard, while the mouse is over the header `Shift+F10`
+    /// would show the "Columns to show" menu, and the list's menu could not be reached.
     #[test]
     fn header_is_only_judged_for_mouse_origin() {
         let header_calls = Cell::new(0usize);
         let count = |x: i32, y: i32| {
             header_calls.set(header_calls.get() + 1);
-            // 帯の中を必ず真にする問い合わせ。キーボード由来なら 1 度も呼ばれない。
+            // A query that always makes the inside of the band true. From the keyboard, it is
+            // never called.
             let _ = (x, y);
             true
         };
@@ -3118,7 +3322,8 @@ mod tests {
         assert_eq!(header_calls.get(), 1);
     }
 
-    /// マウス由来でも帯の外なら偽（従来どおり `point_in_header` の答えをそのまま使う）。
+    /// Even from the mouse, it is false outside the band (as before, the answer of
+    /// `point_in_header` is used as it is).
     #[test]
     fn header_follows_the_hit_test_for_mouse_origin() {
         assert!(!context_menu_on_header(
@@ -3127,15 +3332,16 @@ mod tests {
         ));
     }
 
-    /// `lparam` の読み分け。キーボード由来は両ワードが `-1`。
+    /// Telling the `lparam` apart. From the keyboard, both words are `-1`.
     #[test]
     fn context_menu_origin_reads_lparam() {
         assert_eq!(
             ContextMenuOrigin::from_lparam(LPARAM(-1isize)),
             ContextMenuOrigin::Keyboard
         );
-        // 座標は符号付き 16bit ずつ。**マルチモニターでは負になる**ので、符号を落とすと
-        // 副ディスプレイ上の右クリックがヒットテストを外して「余白」に化ける。
+        // Each coordinate is a signed 16 bits. **It becomes negative with multiple monitors**, so
+        // dropping the sign makes a right click on a secondary display miss the hit test and turn
+        // into the "blank area".
         let packed =
             |x: i32, y: i32| LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize);
         assert_eq!(
@@ -3146,7 +3352,7 @@ mod tests {
             ContextMenuOrigin::from_lparam(packed(-1920, -100)),
             ContextMenuOrigin::Mouse(-1920, -100)
         );
-        // 片方だけ `-1` はキーボード由来ではない（x = -1 の列上のクリック）。
+        // Only one word being `-1` is not from the keyboard (a click on the column at x = -1).
         assert_eq!(
             ContextMenuOrigin::from_lparam(packed(-1, 240)),
             ContextMenuOrigin::Mouse(-1, 240)

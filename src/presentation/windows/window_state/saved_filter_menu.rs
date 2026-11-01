@@ -1,20 +1,23 @@
-//! 保存したフィルターだけを出すポップアップ（#1451）。
+//! A popup that shows only the saved filters (#1451).
 //!
-//! `[[saved_filters]]` に登録した名前付きの条件を、`名前 — 条件` の一覧から選んでその場で
-//! 呼び出す（[`mark_preset_menu`] / [`filter_preset_menu`] と同型のポップアップ）。登録は
-//! 設定ダイアログの「保存したフィルター」パネルで行う。
+//! The named conditions registered in `[[saved_filters]]` are chosen from a list of
+//! `name — condition` and called on the spot (a popup of the same shape as [`mark_preset_menu`] /
+//! [`filter_preset_menu`]). Registration is done in the "Filter > Presets" panel of the settings
+//! dialog.
 //!
-//! # `filter_preset_menu` との違い
+//! # Difference from `filter_preset_menu`
 //!
-//! [`filter_preset_menu`] は即時フィルターの入力欄を置き換えるための入口で、固定表の下段に
-//! 保存したフィルターを併載する。こちらは**保存したフィルターだけ**を出す別のポップアップで、
-//! 呼び出し元によって選んだ後の動作が変わる（[`SavedFilterPurpose`]）。
+//! [`filter_preset_menu`] is the entrance for replacing the instant filter's input box, and lists
+//! the saved filters in the lower section of the fixed table. This one is a separate popup that
+//! shows **only the saved filters**, and what happens after choosing changes depending on the
+//! caller ([`SavedFilterPurpose`]).
 //!
-//! # 借用の区間割り（#1725）
+//! # Division of the borrow into sections (#1725)
 //!
-//! [`filter_preset_menu`] / [`mark_preset_menu`] と同じ 3 段——開く前に
-//! [`OmnibarController::resolve_saved_filters`] で読んだ結果を値で運び（`PopupRequest::with_data`）、
-//! 選択の解決は閉じた直後のその場で終わらせる。
+//! The same 3 stages as [`filter_preset_menu`] / [`mark_preset_menu`] — before opening, the result
+//! read by [`OmnibarController::resolve_saved_filters`] is carried by value
+//! (`PopupRequest::with_data`), and the resolution of the choice is finished on the spot right
+//! after closing.
 //!
 //! [`mark_preset_menu`]: super::mark_preset_menu
 //! [`filter_preset_menu`]: super::filter_preset_menu
@@ -29,30 +32,31 @@ use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle, 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use windows::Win32::Foundation::HWND;
 
-/// 呼び出し元ごとの用途。選んだ後にどう使うかだけが違う。
+/// The purpose per caller. Only how the choice is used afterwards differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavedFilterPurpose {
-    /// 選んだ条件で検索する（`search-saved-filter`）。
+    /// Search with the chosen condition (`search-saved-filter`).
     Search,
-    /// 選んだ条件に一致するものだけをコピー / 移動する（`copy-filtered` / `move-filtered`）。
+    /// Copy / move only what matches the chosen condition (`copy-filtered` / `move-filtered`).
     Transfer {
-        /// 移動なら真。
+        /// True for a move.
         is_move: bool,
     },
-    /// 選んだ条件に一致するファイルだけをごみ箱へ送る（`delete-filtered`, #2240）。
+    /// Send only the files matching the chosen condition to the Recycle Bin (`delete-filtered`,
+    /// #2240).
     Delete,
 }
 
-/// ラベルに載せる 1 件ぶんの最大文字数（数えるのは文字、バイトで切らない。
-/// `mark_preset_menu` と同じ値）。
+/// The maximum number of characters for one entry put on a label (characters are counted, not cut
+/// by bytes. The same value as `mark_preset_menu`).
 const MAX_LABEL_CHARS: usize = 64;
 
-/// 保存したフィルターのポップアップを開く（#1451）。
+/// Opens the saved-filter popup (#1451).
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call it from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a valid
+/// `WindowState` (or null).
 pub unsafe fn open(window: HWND, purpose: SavedFilterPurpose) {
     unsafe {
         popup_host::with_state(
@@ -61,7 +65,7 @@ pub unsafe fn open(window: HWND, purpose: SavedFilterPurpose) {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let saved = super::OmnibarController::resolve_saved_filters(state);
                 let Some(builder) = build_menu(state, &saved) else {
-                    log::warn!("保存したフィルターのポップアップを作れなかった");
+                    log::warn!("could not build the saved-filter popup");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor).with_data(saved))
@@ -94,22 +98,25 @@ pub unsafe fn open(window: HWND, purpose: SavedFilterPurpose) {
                         }
                     }
                 }
-                // どの用途も `wnd_proc` へ再入する後始末は持たない（検索はナビゲーション、
-                // 転送と削除は投入か断りの通知で、どれもその場で完結する——削除の確認は走査の
-                // 完了後に投函で開く）。
+                // No purpose has cleanup that re-enters `wnd_proc` (a search is navigation, and a
+                // transfer or deletion is a submission or a refusal notice, all of which finish on
+                // the spot — the deletion's confirmation is opened by a post after the scan
+                // completes).
                 || {}
             },
         );
     }
 }
 
-/// 選ばれた id に対応する登録。**index は開いたときの一覧の中だけで意味を持つ。**
+/// The registration corresponding to the chosen id. **The index is meaningful only within the list
+/// at the time of opening.**
 fn chosen_preset(saved: &[SavedFilterConfig], cmd: usize) -> Option<&SavedFilterConfig> {
     let index = menu::saved_filter_cmd_index(cmd)?;
     saved.get(index)
 }
 
-/// 候補をポップアップへ積む。0 件なら無効な 1 行を出す（選べる項目が無いことを知らせる）。
+/// Adds the candidates to the popup. With 0 items, one disabled row is shown (to tell that there is
+/// nothing selectable).
 fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let mut builder = MenuBuilder::new_popup()
@@ -118,7 +125,8 @@ fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBu
         .with_style(MenuPopupStyle::from_theme(theme));
 
     if saved.is_empty() {
-        // 無効項目の id は「何も選ばれなかった」と同じ 0 にする（`mark_preset_menu` と同型）。
+        // The id of a disabled item is 0, the same as "nothing was chosen" (the same shape as
+        // `mark_preset_menu`).
         builder = builder.add_disabled_item(0, &crate::fl!("saved-filter-menu-empty"));
         return Some(builder);
     }
@@ -135,7 +143,8 @@ fn build_menu(state: &WindowState, saved: &[SavedFilterConfig]) -> Option<MenuBu
     Some(builder)
 }
 
-/// 候補から (コマンド id, ラベル) の並びと、**帯に載りきらず落とした件数**を作る。
+/// Builds from the candidates a sequence of (command id, label) and **the number dropped because
+/// they did not fit in the band**.
 fn menu_items(saved: &[SavedFilterConfig]) -> (Vec<(usize, String)>, usize) {
     let shown = saved.len().min(menu::SAVED_FILTER_CMD_CAPACITY);
     let items = saved[..shown]
@@ -151,8 +160,8 @@ fn menu_items(saved: &[SavedFilterConfig]) -> (Vec<(usize, String)>, usize) {
     (items, saved.len() - shown)
 }
 
-/// 1 件ぶんのラベル（`名前 — 条件`）を、載る長さへ詰める（[`MAX_LABEL_CHARS`]）。
-/// [`filter_preset_menu`] の保存段も同じラベルを使う。
+/// Compresses the label of one entry (`name — condition`) to a length that fits
+/// ([`MAX_LABEL_CHARS`]). The saved section of [`filter_preset_menu`] uses the same label.
 pub(super) fn display_label(preset: &SavedFilterConfig) -> String {
     let label = format!("{} — {}", preset.preset_name(), preset.query());
     let chars: Vec<char> = label.chars().collect();
@@ -174,7 +183,7 @@ mod tests {
         }
     }
 
-    /// 0 件は build_menu が無効な 1 行だけを積む（呼べないことを示す）。
+    /// With 0 items, build_menu adds only one disabled row (showing that nothing can be called).
     #[test]
     fn zero_presets_yield_no_selectable_ids() {
         let (items, dropped) = menu_items(&[]);
@@ -182,7 +191,7 @@ mod tests {
         assert_eq!(dropped, 0);
     }
 
-    /// N 件は帯の先頭から連番で、選んだ id は往復する。
+    /// N items are numbered consecutively from the head of the band, and the chosen id round-trips.
     #[test]
     fn presets_round_trip_from_the_start_of_the_band() {
         let list = vec![
@@ -212,13 +221,14 @@ mod tests {
             chosen_preset(&list, menu::SAVED_FILTER_CMD_FIRST + 1).map(|p| p.preset_name()),
             Some("今日")
         );
-        // 帯の中だが登録が無い位置、帯の外。
+        // A position inside the band with no registration, and outside the band.
         assert!(chosen_preset(&list, menu::SAVED_FILTER_CMD_FIRST + 2).is_none());
         assert!(chosen_preset(&list, 0).is_none());
         assert!(chosen_preset(&list, menu::FILTER_PRESET_CMD_FIRST).is_none());
     }
 
-    /// 帯に載りきらない分は落とし、落とした件数を返す（黙って切らない）。
+    /// What does not fit in the band is dropped, and the dropped number is returned (no silent
+    /// cutting).
     #[test]
     fn presets_beyond_the_band_are_reported_as_dropped() {
         let many: Vec<SavedFilterConfig> = (0..menu::SAVED_FILTER_CMD_CAPACITY + 3)
@@ -227,10 +237,13 @@ mod tests {
         let (items, dropped) = menu_items(&many);
         assert_eq!(items.len(), menu::SAVED_FILTER_CMD_CAPACITY);
         assert_eq!(dropped, 3);
-        assert_eq!(items.last().expect("末尾").0, menu::SAVED_FILTER_CMD_LAST);
+        assert_eq!(
+            items.last().expect("the last").0,
+            menu::SAVED_FILTER_CMD_LAST
+        );
     }
 
-    /// 長いラベルは末尾を省略する（文字単位）。
+    /// A long label is elided at the tail (by characters).
     #[test]
     fn a_long_label_is_truncated_at_a_character_boundary() {
         let long = saved(&"名".repeat(40), &"*".repeat(40));
@@ -240,7 +253,7 @@ mod tests {
         assert!(label.starts_with('名'));
     }
 
-    /// 収まるラベルは詰めない。
+    /// A label that fits is not compressed.
     #[test]
     fn a_short_label_is_left_alone() {
         assert_eq!(display_label(&saved("a", "*.txt")), "a — *.txt");

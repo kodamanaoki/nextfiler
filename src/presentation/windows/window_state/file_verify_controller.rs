@@ -1,15 +1,18 @@
-//! ファイル検証（#643 / #1240）のコマンド本体。
+//! The command body of file verification (#643 / #1240).
 //!
-//! 選択ファイルのハッシュ計算とデジタル署名の検証を行うジョブを投げ、完了通知
-//! （`op_type = HASH_FILES`）で結果ダイアログを出す。`FolderSyncController`（#940）と同じ
-//! 「投げて戻る → 完了で続き」の形で、計算を UI スレッドで同期実行すると大きいファイルで
-//! 固まりキャンセルもできない。署名検証は失効確認でネットワークに出るため、同じ理由で
-//! UI スレッドからは呼べない（#1198 / #1206 / #1214）。
+//! It submits a job that computes the hashes of the selected files and verifies their digital
+//! signatures, and shows the result dialog on the completion notification
+//! (`op_type = HASH_FILES`). It has the same "submit and return → continue on completion" shape
+//! as `FolderSyncController` (#940): running the computation synchronously on the UI thread
+//! would freeze on a large file and could not be canceled. Signature verification goes out to the
+//! network for the revocation check, so for the same reason it cannot be called from the UI
+//! thread (#1198 / #1206 / #1214).
 //!
-//! ハッシュの対象は `open_read` を持つ FS すべて（ローカル / アーカイブ内 / クラウド /
-//! 接続型）。ストリーミングで読むだけなので FS ごとの追加コストが無く、「ダウンロードする前に
-//! クラウド上のファイルを検証する」「zip の中のファイルのハッシュを取る」が同じ経路で通る。
-//! **署名検証だけはローカル限定**（`WinVerifyTrust` が実ファイルパスを要求する）。
+//! The hash targets are every file system that has `open_read` (local / inside an archive /
+//! cloud / connection file system). It only reads by streaming, so there is no extra cost per
+//! file system, and "verify a file on the cloud before downloading it" and "take the hash of a
+//! file inside a zip" go through the same route. **Only signature verification is limited to
+//! local files** (`WinVerifyTrust` requires a real file path).
 //!
 //! [`on_hash_complete`]: FileVerifyController::on_hash_complete
 
@@ -28,36 +31,41 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
-/// 計算ジョブの完了で引く情報。
+/// The information looked up when the computation job completes.
 ///
-/// `PendingSync` と違って完了後にペインを読み直す必要がないため、パスや FS は抱えない。
+/// Unlike `PendingSync`, there is no need to reload the pane after completion, so it holds no
+/// path or file system.
 pub struct PendingVerify {
     pub collected: Arc<Mutex<Vec<FileHashEntry>>>,
-    /// 署名検証を行う対象だったか（#1240）。
+    /// Whether the target was subject to signature verification (#1240).
     ///
-    /// **結果からは導けない。** 署名の欄が空なのは「ローカルでないので検証しなかった」とも
-    /// 「読み取りに失敗して検証まで進めなかった」とも取れる。ダイアログはこの区別を
-    /// 「署名の検証はローカルのファイルのみ」と添えるかどうかに使う。
+    /// **It cannot be derived from the result.** An empty signature column can mean either "it
+    /// was not verified because it is not local" or "reading failed so it never got as far as
+    /// verification". The dialog uses this distinction to decide whether to add "signature
+    /// verification is only for local files".
     pub signature_checked: bool,
 }
 
 pub struct FileVerifyController;
 
 impl FileVerifyController {
-    /// `IDM_TOOLS_FILE_VERIFY` の本体。選択ファイルのハッシュ計算を投入する。
+    /// The body of `IDM_TOOLS_FILE_VERIFY`. Submits the hash computation of the selected files.
     pub fn start(state: &mut WindowState, pane_index: usize) {
         let Some((fs, targets)) = Self::collect_targets(state, pane_index) else {
             return;
         };
 
-        // 「`open_read` を持つか」の事前判定はしない。`FileSystem` にその能力述語は無く
-        // （`as_writable` のような分岐点が読み取りには無い）、`open_read` を実装しない疑似 FS
-        // （`drives://` / `wsl://` / `pinned://`）が持つのはディレクトリだけなので、下の
-        // 「対象のファイルが無い」で先に落ちる。万一ファイルを持つ FS が非対応だった場合は
-        // ジョブが 1 件ずつ理由付きで失敗を返し、一覧にその理由が出る（黙って消えない）。
+        // There is no up-front check of "does it have `open_read`". `FileSystem` has no such
+        // capability predicate (reading has no branch point like `as_writable`), and the pseudo
+        // file systems that do not implement `open_read` (`drives://` / `wsl://` / `pinned://`)
+        // hold only directories, so they drop out first at "there are no target files" below. In
+        // the unlikely case that a file system that holds files turns out to be unsupported, the
+        // job returns a failure with a reason for each entry, and the reason appears in the list
+        // (it does not vanish silently).
         if targets.is_empty() {
-            // フォルダーだけを選んでいる場合もここへ来る。「選択が無い」ではなく
-            // 「対象のファイルが無い」と言う（フォルダーは対象外だと伝わる）。
+            // This is also reached when only folders are selected. It says "there are no target
+            // files" rather than "nothing is selected" (so it conveys that folders are not
+            // targets).
             Self::toast_warn(state, crate::fl!("toast-file-verify-no-files"));
             return;
         }
@@ -87,14 +95,15 @@ impl FileVerifyController {
         }
     }
 
-    /// 計算ジョブの完了を受け、結果ダイアログを投函する。
+    /// Receives the completion of the computation job and posts the result dialog.
     ///
-    /// 呼び出し側（`FileOperationController`）が進捗ダイアログを閉じたあとに呼ぶ。閉じる前に
-    /// 呼ぶと計算の進捗ダイアログの上に結果が重なる（#940 と同じ）。
+    /// The caller (`FileOperationController`) calls it after closing the progress dialog. If it
+    /// were called before closing, the result would overlap the computation's progress dialog
+    /// (same as #940).
     ///
-    /// **ここでは開かず投函する**（#1942）。呼び出し元は `&mut WindowState` を握っており、
-    /// ダイアログのモーダルループはその借用と重なる。結果は完了時点で確定しているので、
-    /// `pending` をそのまま連れていく。
+    /// **It posts instead of opening here** (#1942). The caller holds `&mut WindowState`, and the
+    /// dialog's modal loop would overlap that borrow. The result is settled at the time of
+    /// completion, so `pending` is carried over as it is.
     pub fn on_hash_complete(window: HWND, pending: PendingVerify) {
         post_app_message(
             window,
@@ -104,30 +113,32 @@ impl FileVerifyController {
         );
     }
 
-    /// 検証結果を出す（[`ModalDialogKind::FileVerify`] の配送先, #1942）。
+    /// Shows the verification result (the delivery target of [`ModalDialogKind::FileVerify`],
+    /// #1942).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントとサービスを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直してフォーカスを戻す（持ち帰る結果は無い）。
+    /// The borrow has 3 stages (the same shape as `popup_host`):
+    /// 1. **Before opening** — take the font and the service **by value**.
+    /// 2. **During the modal** — zero borrows.
+    /// 3. **After closing** — re-take it and restore the focus (there is no result to carry
+    ///    back).
     ///
     /// [`ModalDialogKind::FileVerify`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::FileVerify
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_result(window: HWND, pending: PendingVerify) {
         let entries = pending
             .collected
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // 1 件も集まらなかった（＝投入直後にキャンセルされた等）ときは、空の一覧を閉じるだけの
-        // ダイアログになるので出さない。
+        // When not a single entry was collected (i.e. it was canceled right after submission,
+        // etc.), the dialog would only close an empty list, so it is not shown.
         if entries.is_empty() {
             return;
         }
-        // 区間 1。
+        // Stage 1.
         let Some((h_font, dialog_service)) =
             (unsafe { popup_host::state_of(window) }).map(|state| {
                 (
@@ -138,19 +149,19 @@ impl FileVerifyController {
         else {
             return;
         };
-        // 区間 2。
+        // Stage 2.
         dialog_service.show_file_verify_dialog(window, entries, pending.signature_checked, h_font);
-        // 区間 3。
+        // Stage 3.
         if let Some(state) = unsafe { popup_host::state_of(window) } {
             LayoutController::restore_focus(state);
         }
     }
 
-    /// 署名検証器を作る（対象がローカルのときだけ）。
+    /// Creates the signature verifier (only when the target is local).
     ///
-    /// ローカルかどうかは**ペインの表示位置**で決める。項目のパスで判定してはいけない——
-    /// アーカイブ内の項目も `C:\...` から始まる絶対パスに見えるため、`WinVerifyTrust` に
-    /// 実在しないパスを渡すことになる。
+    /// Whether it is local is decided by the **displayed location of the pane**. It must not be
+    /// judged by the item's path — an item inside an archive also looks like an absolute path
+    /// starting with `C:\...`, so a nonexistent path would be passed to `WinVerifyTrust`.
     fn signature_verifier(
         state: &WindowState,
         pane_index: usize,
@@ -161,15 +172,17 @@ impl FileVerifyController {
             .then(|| Arc::new(AuthenticodeVerifier) as Arc<dyn SignatureVerifier>)
     }
 
-    /// 対象ペインの現在 FS と、検証対象のファイル群を取り出す。
+    /// Takes out the target pane's current file system and the group of files to verify.
     ///
-    /// ディレクトリと `..` は落とす。`..` の `FileItem` は path が親フォルダー自身なので、
-    /// フォーカスフォールバックで拾うと親フォルダーを対象にしてしまう（#1113 / #939 と同じ
-    /// 入口ガード）。ディレクトリを落とすのは、中身の再帰ハッシュという別の機能に化けるため
-    /// （それが要るなら重複ファイル検索 #879 の領分）。
+    /// Directories and `..` are dropped. The `FileItem` of `..` has a path that is the parent
+    /// folder itself, so picking it up through the focus fallback would make the parent folder a
+    /// target (the same entry guard as #1113 / #939). Directories are dropped because including
+    /// them would turn this into a different feature, recursive hashing of the contents (if that
+    /// is needed, it belongs to the duplicate file search #879).
     ///
-    /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
-    /// #2181 / #2184）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
+    /// An out-of-range `pane_index` gives `None` (the same rule as
+    /// `NavigationController::get_focused_item`, #2181 / #2184). Indexing would panic, but the
+    /// caller can simply fold it into "no target".
     pub(super) fn collect_targets(
         state: &WindowState,
         pane_index: usize,
@@ -196,14 +209,15 @@ impl FileVerifyController {
     }
 }
 
-/// 表示中の位置が Authenticode 署名を検証できる場所か（#1240）。
+/// Whether the displayed location is a place where an Authenticode signature can be verified
+/// (#1240).
 ///
-/// `WinVerifyTrust` は**実ファイルパス**を要求するため、実体を持つローカルパスだけが対象。
-/// クラウド・アーカイブ内・接続型 FS・検索結果は対象外になる。
+/// `WinVerifyTrust` requires a **real file path**, so only local paths with a real entity are
+/// targets. Cloud, inside an archive, connection file systems and search results are excluded.
 ///
-/// `is_absolute()` を落としてはいけない——疑似 Physical パス（`onedrive-root://` 等）は
-/// `Physical` として持たれているが実ローカルパスではない（`DirWatcherController` の
-/// `watched_local_path` と同じガード）。
+/// `is_absolute()` must not be dropped — pseudo Physical paths (`onedrive-root://` etc.) are held
+/// as `Physical` but are not real local paths (the same guard as `watched_local_path` of
+/// `DirWatcherController`).
 fn supports_signature_check(current: &VirtualPath) -> bool {
     current.as_physical_path().is_some_and(|p| p.is_absolute())
 }
@@ -214,7 +228,7 @@ mod tests {
     use crate::presentation::components::specs::ListViewOperation;
     use std::path::PathBuf;
 
-    /// 実体のあるローカルパスだけが署名検証の対象。
+    /// Only local paths with a real entity are subject to signature verification.
     #[test]
     fn local_paths_support_signature_check() {
         for path in [r"C:\work\setup.exe", r"\\server\share\setup.exe"] {
@@ -225,19 +239,20 @@ mod tests {
         }
     }
 
-    /// **疑似 Physical パスは `Physical` だがローカルではない。** `is_absolute()` の判定を
-    /// 落とすと、`onedrive-root://` のような実体の無いパスを `WinVerifyTrust` へ渡すことになる。
+    /// **A pseudo Physical path is `Physical` but not local.** If the `is_absolute()` check is
+    /// dropped, a path with no real entity such as `onedrive-root://` gets passed to
+    /// `WinVerifyTrust`.
     #[test]
     fn pseudo_physical_paths_are_not_local() {
         for path in ["onedrive-root://", "drives://", "pinned://"] {
             assert!(
                 !supports_signature_check(&VirtualPath::from_physical(PathBuf::from(path))),
-                "{path} は実ローカルパスではない"
+                "{path} is not a real local path"
             );
         }
     }
 
-    /// アーカイブ内・クラウド・接続型は対象外。
+    /// Inside an archive, cloud and connection file systems are excluded.
     #[test]
     fn non_physical_locations_are_excluded() {
         let archive = VirtualPath::from_archive(
@@ -253,13 +268,13 @@ mod tests {
         assert!(!supports_signature_check(&sftp));
     }
 
-    // ---- collect_targets（#2184。#2181 の FilePropertiesController と同型）----
+    // ---- collect_targets (#2184. Same shape as FilePropertiesController of #2181) ----
 
-    /// ペインの FS と `services.file_system` を**別物**にした state を作る。戻り値は
-    /// `(state, ローカル FS)`。
+    /// Builds a state in which the pane's FS and `services.file_system` are **different
+    /// things**. The return value is `(state, local FS)`.
     ///
-    /// `create_test_state_with_fs` は両方に同じモックを据えるため、そのままではローカル固定を
-    /// 返す退行（#1123 の形）がテストを素通りしてしまう。
+    /// `create_test_state_with_fs` puts the same mock in both, so as it is, a regression that
+    /// returns the fixed local one (the shape of #1123) would slip past the test.
     fn state_with_distinct_local_fs(
         pane_fs: Arc<crate::tests::mocks::MockFileSystem>,
     ) -> (WindowState, Arc<crate::tests::mocks::MockFileSystem>) {
@@ -281,7 +296,8 @@ mod tests {
         )
     }
 
-    /// 指定した 1 件だけを載せたリストビューを差し込み、その行にカーソルを置く。
+    /// Plugs in a list view that holds only the one specified item, and puts the cursor on that
+    /// row.
     fn focus_single_item(state: &mut WindowState, item: crate::domain::FileItem) {
         let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
         mock_lv.set_model(Box::new(
@@ -291,7 +307,8 @@ mod tests {
         state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(mock_lv);
     }
 
-    /// 範囲外の `pane_index` は `None`（添字で引いていた頃は index out of bounds で panic）。
+    /// An out-of-range `pane_index` gives `None` (back when it indexed, it panicked with index
+    /// out of bounds).
     #[test]
     fn collect_targets_is_none_for_an_out_of_range_pane() {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\a.txt"]));
@@ -302,7 +319,8 @@ mod tests {
         assert!(FileVerifyController::collect_targets(&state, 1).is_none());
     }
 
-    /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    /// The `Some` side is as before — that pane's current FS and the selected items (focus row
+    /// fallback).
     #[test]
     fn collect_targets_keeps_the_pane_fs_and_targets() {
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\a.txt"]));
@@ -310,15 +328,15 @@ mod tests {
         focus_single_item(&mut state, file_item("a.txt", 3));
 
         let (got_fs, targets) =
-            FileVerifyController::collect_targets(&state, 0).expect("範囲内のペインは Some");
+            FileVerifyController::collect_targets(&state, 0).expect("an in-range pane is Some");
 
         assert!(
             std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&pane_fs)),
-            "ペインの現在 FS を返すこと"
+            "it must return the pane's current FS"
         );
         assert!(
             !std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&local_fs)),
-            "services.file_system（ローカル固定）を返してはならない"
+            "it must not return services.file_system (the fixed local one)"
         );
         assert_eq!(
             targets
@@ -329,9 +347,10 @@ mod tests {
         );
     }
 
-    /// ジョブを投入できる state（`enable_role_resolve_jobs` の `JobManager`）で、ファイル 1 件に
-    /// カーソルを置く。ペインは**書庫内**に置く——`C:\` のままだと `signature_verifier` が
-    /// `AuthenticodeVerifier` を返し、ワーカースレッドが実パスへ `WinVerifyTrust` を掛けに行く。
+    /// Puts the cursor on one file in a state that can submit jobs (the `JobManager` of
+    /// `enable_role_resolve_jobs`). The pane is placed **inside an archive** — left at `C:\`,
+    /// `signature_verifier` would return `AuthenticodeVerifier`, and the worker thread would go
+    /// and apply `WinVerifyTrust` to the real path.
     fn state_ready_to_submit() -> WindowState {
         use crate::presentation::windows::window_state::pane_test_support::enable_role_resolve_jobs;
         let pane_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![r"C:\a.txt"]));
@@ -348,8 +367,8 @@ mod tests {
         state
     }
 
-    /// 呼び出し元は `None` を「対象なし」へ畳む——ジョブを投入しない。
-    /// 添字で引いていた頃は入口ごと panic していた。
+    /// The caller folds `None` into "no target" — it does not submit a job.
+    /// Back when it indexed, the whole entry point panicked.
     #[test]
     fn start_with_an_out_of_range_pane_does_nothing() {
         let mut state = state_ready_to_submit();
@@ -359,8 +378,8 @@ mod tests {
         assert!(state.ui.pending_file_verify.is_empty());
     }
 
-    /// 対照：範囲内で対象ありなら投入され、完了待ちに載る。これが通らないと上のテストは
-    /// 「素通り」でも緑になる。
+    /// Control: in range with a target, it is submitted and goes onto the completion wait. If
+    /// this does not pass, the test above would be green even when it "slips through".
     #[test]
     fn start_within_range_submits_the_job() {
         let mut state = state_ready_to_submit();
@@ -374,7 +393,7 @@ mod tests {
                 .pending_file_verify
                 .values()
                 .all(|p| !p.signature_checked),
-            "書庫内なので署名検証は行わない"
+            "signature verification is not done because it is inside an archive"
         );
     }
 }

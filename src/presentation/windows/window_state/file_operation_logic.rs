@@ -21,10 +21,12 @@ impl FileOperationLogic {
             op::SPLIT_FILE => crate::fl!("op-split-title"),
             op::JOIN_FILES => crate::fl!("op-join-title"),
             op::RESTORE_ITEMS => crate::fl!("op-restore-title"),
-            // 以下 5 つは `progress-operation-*`（「…を適用中...」）を返していたが、ここは
-            // **名詞**を返す場所——エラーの題名（`error-title-with-op`）とジョブ履歴（#2020）の
-            // 種別に使われ、終わった行に進行形を付けると「適用中... | 成功」と読める
-            // （PR#2065 レビュー P2）。進行形は `OpLabel` が進捗ダイアログのために別に持つ。
+            // The following 5 used to return `progress-operation-*` ("Applying..."), but this is a
+            // place that returns a **noun** — it is used for the error title
+            // (`error-title-with-op`) and for the kind in the job history (#2020), and putting a
+            // progressive form on a finished row reads as "Applying... | Succeeded"
+            // (PR#2065 review P2). The progressive form is kept separately by `OpLabel`, for the
+            // progress dialog.
             op::APPLY_VIEW_PROPS => crate::fl!("op-apply-viewprops-title"),
             op::SYNC_SCAN | op::SYNC_APPLY => crate::fl!("sync-preview-title"),
             op::HASH_FILES => crate::fl!("file-verify-title"),
@@ -43,13 +45,15 @@ impl FileOperationLogic {
             op::FETCH_FOR_EDIT => crate::fl!("op-fetch-for-edit-title"),
             op::FETCH_FOR_OPEN => crate::fl!("op-fetch-for-open-title"),
             op::EDIT_WRITE_BACK => crate::fl!("op-edit-write-back-title"),
-            // 利用者が起こす操作なのに未知へ落ちていた 3 つ（#2020）。ジョブ履歴の種別は
-            // ここから引くので、落ちると「操作(12)」のような行になる。
+            // The 3 that fell through to unknown even though the user triggers them (#2020). The
+            // kind in the job history is looked up from here, so when they fall through the row
+            // reads like "Operation(12)".
             op::UPDATE_TIMESTAMPS => crate::fl!("dialog-timestamp-title"),
             op::CREATE_SHORTCUTS => crate::fl!("cmd-create-shortcut"),
             op::CREATE_LINKS => crate::fl!("cmd-create-link"),
             op::UNBLOCK_ITEMS => crate::fl!("op-unblock"),
-            // 専用経路のジョブが panic したときの失敗通知の題名（#2646）。通知を出す種別だけ。
+            // The title of the failure notification when a job on a dedicated route panics
+            // (#2646). Only the kinds that raise a notification.
             op::FOLDER_SIZE => crate::fl!("cmd-folder-size"),
             op::RESOLVE_DUPLICATE_NAME => crate::fl!("op-duplicate-title"),
             op::METADATA_SCAN => crate::fl!("cmd-mark-pattern"),
@@ -64,13 +68,16 @@ mod tests {
     use super::*;
     use crate::application::job_manager::file_op as op;
 
-    /// 各操作種別が**自分のラベル**を引くこと（未知フォールバックへ落ちない）。
+    /// Each operation kind looks up **its own label** (it does not fall through to the unknown
+    /// fallback).
     ///
-    /// どのキーから来ているかは [`i18n::resolved_like`] で見る（#1663）。実値と期待値を
-    /// 1 回ずつ引く形は、`i18n::LOADER`（プロセス全体で 1 つ）を別のテストが初期化する瞬間を
-    /// 跨ぐと片方だけ訳文になるので、期待値は産出の前後 2 回引く。元は
-    /// `!name.contains("op-unknown")` だけを見ていたが、それは**初期化済みだと常に真**
-    /// （訳文にキーは現れない）で、対応が入れ替わっていても通る。
+    /// Which key a label came from is checked with [`i18n::resolved_like`] (#1663). A form that
+    /// looks up the actual value and the expected value once each would get a translated text for
+    /// only one of them if another test initializes `i18n::LOADER` (one per process) between the
+    /// two lookups, so the expected value is looked up twice, before and after the production.
+    /// It originally checked only `!name.contains("op-unknown")`, but that is **always true once
+    /// initialized** (the key never appears in the translated text), so it passes even when the
+    /// mapping is swapped.
     #[test]
     fn test_get_operation_name() {
         let test_cases = vec![
@@ -127,14 +134,15 @@ mod tests {
             crate::infrastructure::i18n::resolved_like(expected_key, || {
                 FileOperationLogic::get_operation_name(op_type)
             })
-            .unwrap_or_else(|e| panic!("op_type={op_type} が引くラベル: {e}"));
+            .unwrap_or_else(|e| panic!("label looked up for op_type={op_type}: {e}"));
         }
     }
 
-    /// 未知の種別は種別番号を差し込んだフォールバックへ落ちる。
+    /// An unknown kind falls through to the fallback with the kind number substituted in.
     ///
-    /// 引数を差し込むので [`i18n::resolved_like`]（引数なし解決）では引けない。同じ理由で
-    /// 期待値を産出の前後 2 回引き、どちらかと一致すればよいとする（#1663）。
+    /// It substitutes an argument, so it cannot be looked up with [`i18n::resolved_like`]
+    /// (argument-less resolution). For the same reason, the expected value is looked up twice,
+    /// before and after the production, and a match with either one is accepted (#1663).
     #[test]
     fn test_get_operation_name_unknown() {
         crate::tests::i18n::init_i18n();
@@ -146,7 +154,7 @@ mod tests {
         );
         assert!(
             name == before || name == after,
-            "未知の種別が op-unknown へ落ちていない: {name:?}（前 {before:?} / 後 {after:?}）"
+            "an unknown kind did not fall through to op-unknown: {name:?} (before {before:?} / after {after:?})"
         );
     }
 }

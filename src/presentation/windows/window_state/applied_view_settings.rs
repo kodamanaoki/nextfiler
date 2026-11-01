@@ -1,22 +1,26 @@
-//! この窓の一覧・ツリーへ反映済みの表示設定（#2384）。
+//! The view settings already applied to this window's list and tree (#2384).
 //!
-//! 自然順ソート（#1357）と常時オートフィット（#1829）の旗はプロセスに 1 つだが、設定 OK は
-//! 全窓へ配られ、各窓が自分のタブへ反映する。旗と `want` を比べて「同値なら何もしない」と
-//! すると、1 窓目が旗を立て替えた後の 2 窓目以降は自分のタブへ反映しない。そこで旗は無条件に
-//! 立て、反映の要否は窓ごとのこの値との差分で決める（`GlobalHideState` / `WatchState` と同じ形）。
+//! The flags for natural-order sorting (#1357) and always-on auto-fit (#1829) exist once per
+//! process, but the settings OK is distributed to every window, and each window applies it to its
+//! own tabs. If the flag were compared with `want` and nothing done "when they are equal", the
+//! second and later windows would not apply it to their own tabs once the first window had
+//! updated the flag. So the flag is always set unconditionally, and whether to apply is decided by
+//! the difference from this per-window value (the same form as `GlobalHideState` /
+//! `WatchState`).
 
-/// この窓が一覧・ツリーへ反映済みの表示設定。
+/// The view settings this window has already applied to its list and tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppliedViewSettings {
-    /// 反映済みの自然順ソート。
+    /// The natural-order sort already applied.
     pub natural_sort: bool,
-    /// 反映済みの常時オートフィット。
+    /// The always-on auto-fit already applied.
     pub auto_fit_columns: bool,
 }
 
 impl AppliedViewSettings {
-    /// 今のプロセス共通の旗を読む。窓の一覧・ツリーは構築時の旗で作られるので、窓を作った
-    /// 時点の旗が「反映済みの値」の初期値になる。
+    /// Reads the current process-wide flags. A window's list and tree are built with the flags at
+    /// construction time, so the flags at the moment the window is created become the initial
+    /// "already applied" values.
     pub fn from_current_flags() -> Self {
         Self {
             natural_sort: crate::application::name_sort::natural_sort_enabled(),
@@ -26,9 +30,9 @@ impl AppliedViewSettings {
     }
 }
 
-/// `derive(Default)`（false 固定）にしない。旗 on で起動した窓の初期値が false だと、初回 OK
-/// （on のまま）で無駄に全件を並べ替えてしまう。テストは旗のガードを立ててから state を作る
-/// 前提で、その旗を読む。
+/// Do not use `derive(Default)` (fixed to false). If the initial value of a window started with the
+/// flag on were false, the first OK (leaving it on) would needlessly re-sort every item. Tests
+/// assume they set the flag guard before creating the state, and this reads that flag.
 impl Default for AppliedViewSettings {
     fn default() -> Self {
         Self::from_current_flags()

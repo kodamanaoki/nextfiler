@@ -26,9 +26,10 @@ use windows::core::{PCWSTR, w};
 
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
-/// WM_TIMER のタイマー ID からトークン更新対象のサービス種別と `AuthService` を導出する (#687)。
-/// 6 サービスの近似コピーだったバックグラウンド更新分岐を、この 1 本のテーブルへ集約する。
-/// 対象外のタイマー ID、または当該サービスが未ログイン（`None`）なら `None` を返す。
+/// Derives the service kind whose token is to be refreshed, and its `AuthService`, from the
+/// timer ID of WM_TIMER (#687). The background-refresh branches, which were near-copies for the
+/// 6 services, are gathered into this single table. Returns `None` for a timer ID that is not
+/// covered, or when that service is not signed in (`None`).
 fn token_refresh_target(
     state: &WindowState,
     timer_id: usize,
@@ -51,35 +52,39 @@ fn token_refresh_target(
         .map(|a| (service, a))
 }
 
-/// 建てた窓 1 枚のハンドル。OLE / GDI+ / メッセージループはスレッドの物なので
-/// [`ui_thread`](super::ui_thread) にある（#798）。
+/// The handle of one created window. OLE / GDI+ / the message loop belong to the thread, so they
+/// live in [`ui_thread`](super::ui_thread) (#798).
 pub struct MainWindow {
     pub handle: HWND,
 }
 
-/// 新しい窓をどこに置くか（#798）。
+/// Where to place a new window (#798).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// config の `[window]` の矩形・最大化を復元する。プロセスの 1 枚目。
+    /// Restores the rectangle and the maximized state of `[window]` in the config. The first
+    /// window of the process.
     ///
-    /// `start_hidden` は `--tray` 起動（#2191）——トレイアイコンが出ている前提で、窓を
-    /// **一度も表示せずに**建てる（`WS_VISIBLE` も `SetWindowPlacement` の `showCmd` も
-    /// 通さない。生成後に `SW_HIDE` すると一瞬映る）。出すのは格納からの復帰と同じ
-    /// `resident::bring_to_front` / `show_hidden_windows`。最大化は `ShowWindow` の代わりに
-    /// `WS_MAXIMIZE` スタイルで持たせる（`save_config` が隠れた窓の最大化を `IsZoomed` で
-    /// 見るのと対称）。
+    /// `start_hidden` is a `--tray` launch (#2191): on the premise that the tray icon is already
+    /// shown, the window is created **without ever being shown** (neither `WS_VISIBLE` nor the
+    /// `showCmd` of `SetWindowPlacement` is passed; calling `SW_HIDE` after creation flashes it
+    /// for a moment). It is shown the same way as a return from storage, by
+    /// `resident::bring_to_front` / `show_hidden_windows`. Maximizing is carried by the
+    /// `WS_MAXIMIZE` style instead of `ShowWindow` (symmetric with `save_config` reading the
+    /// maximized state of a hidden window with `IsZoomed`).
     FromConfig { start_hidden: bool },
-    /// 元の窓から右下へずらして置く（カスケード）。「新しいウィンドウ」と IPC の
-    /// `--new-window`。大きさは元の窓と同じ、最大化はしない。
+    /// Places it shifted to the lower right of the original window (cascade). Used by "New
+    /// Window" and by the IPC `--new-window`. The size is the same as the original window, and
+    /// it is not maximized.
     CascadeFrom(HWND),
 }
 
-/// `CreateWindowExW` に足す表示まわりのスタイル（#2191）。
+/// The display-related style added to `CreateWindowExW` (#2191).
 ///
-/// 隠したまま建てる（`start_hidden`）なら `WS_VISIBLE` を外し、最大化は `MainWindow::new` 末尾の
-/// `ShowWindow(SW_SHOWMAXIMIZED)`（表示してしまう）の代わりに `WS_MAXIMIZE` スタイルで持たせる。
-/// 隠れた窓も `WS_MAXIMIZE` は保つので、復帰の `SW_SHOW` で最大化のまま出る。通常起動は
-/// 従来どおり `WS_VISIBLE`（最大化は末尾の `ShowWindow` が行う）。
+/// When the window is created hidden (`start_hidden`), `WS_VISIBLE` is removed, and maximizing is
+/// carried by the `WS_MAXIMIZE` style instead of the `ShowWindow(SW_SHOWMAXIMIZED)` at the end of
+/// `MainWindow::new` (which would show it). A hidden window keeps `WS_MAXIMIZE` too, so the
+/// `SW_SHOW` of the return shows it still maximized. A normal launch uses `WS_VISIBLE` as
+/// before (the `ShowWindow` at the end does the maximizing).
 fn initial_visibility_style(start_hidden: bool, maximize: bool) -> WINDOW_STYLE {
     match (start_hidden, maximize) {
         (false, _) => WS_VISIBLE,
@@ -88,22 +93,23 @@ fn initial_visibility_style(start_hidden: bool, maximize: bool) -> WINDOW_STYLE 
     }
 }
 
-/// ウィンドウクラスはプロセスで 1 回だけ登録する。2 回目の `RegisterClassW` は
-/// `ERROR_CLASS_ALREADY_EXISTS` で失敗するだけだが、失敗を「登録済み」と読む形は
-/// 別の失敗を隠すので `Once` にする。
+/// The window class is registered only once per process. A second `RegisterClassW` merely fails
+/// with `ERROR_CLASS_ALREADY_EXISTS`, but a form that reads a failure as "already registered"
+/// hides other failures, so a `Once` is used.
 static CLASS_ONCE: std::sync::Once = std::sync::Once::new();
 
 impl MainWindow {
-    /// 窓を 1 枚建てる（#798）。プロセス共有のサービス群は `shared` から配り、開く場所は
-    /// `open`、置く場所は `placement` で決める（起動時の 1 枚目は [`WindowOpen::Startup`] と
-    /// [`Placement::FromConfig`]）。
+    /// Creates one window (#798). The process-wide services are handed out from `shared`; where
+    /// to open is decided by `open` and where to place by `placement` (the first window at
+    /// startup is [`WindowOpen::Startup`] and [`Placement::FromConfig`]).
     ///
-    /// **`&mut WindowState` を握ったまま呼んではいけない。** 新しい窓の `WM_CREATE` が
-    /// フォーカスを奪い、元の窓の子コントロールへ `WM_KILLFOCUS` → `WM_NOTIFY` が同期で届く
-    /// ——`popup_host` と同じく、投函で受けた側が借用を閉じてから呼ぶ。
+    /// **Do not call this while holding a `&mut WindowState`.** The `WM_CREATE` of the new window
+    /// steals focus, and `WM_KILLFOCUS` → `WM_NOTIFY` reach the child controls of the original
+    /// window synchronously — as with `popup_host`, the side that received it by a post closes its
+    /// borrow before calling.
     ///
     /// # Safety
-    /// UI スレッド（[`ui_thread::init`](super::ui_thread::init) 済み）から呼ぶこと。
+    /// Call it from the UI thread (after [`ui_thread::init`](super::ui_thread::init)).
     pub fn new(
         title: &str,
         shared: Arc<crate::presentation::windows::shared_services::SharedServices>,
@@ -131,11 +137,12 @@ impl MainWindow {
                         log::warn!("LoadCursorW(IDC_ARROW) failed: {e:?}");
                         Default::default()
                     }),
-                    // アプリアイコン（#2193）。`hIcon` はタスクバー・Alt+Tab、`hIconSm` は
-                    // タイトルバー。ここはシステム DPI の大きさで、窓ごとのモニター DPI に
-                    // 合わせた付け直しは生成直後と `WM_DPICHANGED` の `apply_app_icon`。
-                    // 引けなければ NULL のまま＝OS 既定のアプリケーションアイコン。
-                    // `WNDCLASSW` には `hIconSm` が無いので `Ex` で登録する。
+                    // The app icon (#2193). `hIcon` is for the taskbar and Alt+Tab, `hIconSm` for
+                    // the title bar. Here it is at the size of the system DPI; the reattachment
+                    // that matches the monitor DPI of each window is the `apply_app_icon` right
+                    // after creation and in `WM_DPICHANGED`. If it cannot be loaded it stays NULL,
+                    // i.e. the OS default application icon. `WNDCLASSW` has no `hIconSm`, so the
+                    // class is registered with `Ex`.
                     hIcon: crate::presentation::icon_helper::app_icon(GetSystemMetrics(SM_CXICON))
                         .unwrap_or_default(),
                     hIconSm: crate::presentation::icon_helper::app_icon(GetSystemMetrics(
@@ -167,10 +174,12 @@ impl MainWindow {
                 open,
             ));
 
-            // 置く場所。config 由来もカスケード（元の窓の `rcNormalPosition` から）も
-            // **ワークスペース座標**（`placement` の「座標系」節）なので、`CreateWindowExW`
-            // にはそのまま渡さず、下の `restore_saved_placement` で `SetWindowPlacement` に
-            // 任せる。元の窓の矩形が取れない（壊れた窓）ときは config の位置へ倒す。
+            // Where to place it. Both the value from the config and the cascade (from the
+            // `rcNormalPosition` of the original window) are in **workspace coordinates** (the
+            // "coordinate system" section of `placement`), so they are not passed to
+            // `CreateWindowExW` as they are; `restore_saved_placement` below leaves them to
+            // `SetWindowPlacement`. When the rectangle of the original window cannot be obtained
+            // (a broken window), it falls to the position in the config.
             let (x, y, width, height, maximize) = match placement {
                 Placement::FromConfig { .. } => (
                     config.window.x,
@@ -211,14 +220,17 @@ impl MainWindow {
                 Some(Box::into_raw(state) as *mut _),
             )?;
 
-            // 位置の復元と画面外からの復帰（#1419）。DPI とフォントを決める下のブロックより
-            // **前**に済ませる。ここで窓がモニターをまたぐと DPI が変わるため、順序を逆にすると
-            // 移動前のモニターの DPI でフォントを作ってしまう。
+            // Restoring the position and returning from off screen (#1419). This is done **before**
+            // the block below that decides the DPI and the fonts. The DPI changes when the window
+            // crosses monitors here, so in the reverse order the fonts would be created with the
+            // DPI of the monitor before the move.
             //
-            // 復元を `CreateWindowExW` の引数ではなくここで `SetWindowPlacement` に任せるのは、
-            // 保存値が `GetWindowPlacement` 由来のワークスペース座標だから（`placement` の
-            // 「座標系」節）。上の `CreateWindowExW` へ渡した座標は、この直後に上書きされる
-            // 初期値にすぎない。隠したまま建てるときは `showCmd` も `SW_HIDE`（#2191）。
+            // The restore is left to `SetWindowPlacement` here rather than to the arguments of
+            // `CreateWindowExW` because the saved values are workspace coordinates that come from
+            // `GetWindowPlacement` (the "coordinate system" section of `placement`). The
+            // coordinates passed to `CreateWindowExW` above are merely initial values that are
+            // overwritten right after this. When the window is created hidden, `showCmd` is also
+            // `SW_HIDE` (#2191).
             placement::restore_saved_placement(
                 handle,
                 x,
@@ -227,9 +239,11 @@ impl MainWindow {
                 height,
                 if start_hidden { SW_HIDE } else { SW_SHOWNORMAL },
             );
-            // 前回終了時のモニターが外れている（外部ディスプレイを抜いた等）と、復元した窓は
-            // 見えない場所で生き続けて操作できなくなる。判定は `GetWindowRect` の
-            // スクリーン座標に対して行うので、設定ファイルの座標系に依存しない。
+            // If the monitor of the previous exit has been detached (an external display was
+            // unplugged, etc.), the restored window lives on in a place that cannot be seen and
+            // cannot be operated. The decision is made on the screen coordinates of
+            // `GetWindowRect`, so it does not depend on the coordinate system of the settings
+            // file.
             placement::ensure_window_reachable(handle);
 
             // Detect DPI and initialize fonts *immediately* after window creation
@@ -240,9 +254,9 @@ impl MainWindow {
                 let state = &mut *state_ptr;
                 let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(handle);
                 if dpi > 0 {
-                    // タイトルバー・タスクバーのアイコンをこの窓のモニター DPI の大きさに
-                    // （#2193）。クラスのアイコンはシステム DPI なので、別 DPI のモニターに
-                    // 復元された窓ではここで付け直さないとぼける。
+                    // Give the title bar and taskbar icons the size of this window's monitor DPI
+                    // (#2193). The class icon is at the system DPI, so a window restored onto a
+                    // monitor with a different DPI looks blurry unless it is reattached here.
                     crate::presentation::icon_helper::apply_app_icon(handle, dpi);
                     state.ui.theme_state.update_dpi(dpi);
                     state.ui.theme_state.h_font =
@@ -260,7 +274,8 @@ impl MainWindow {
                         icons.on_dpi_change(dpi);
                     }
                 }
-                // Toolbar アイコンは apply_theme_all がテーマ色・DPI で再生成する。
+                // The Toolbar icons are regenerated by apply_theme_all with the theme color and
+                // DPI.
                 LayoutController::apply_theme_all(state, handle);
 
                 // Re-trigger layout with the correct DPI applied
@@ -277,14 +292,16 @@ impl MainWindow {
                 );
                 StatusUiController::update_status_bar(state);
 
-                // トースト通知マネージャーを初期化（HWND が確定してから）。配色は現在の
-                // カラートークンから導出する（#1108）。以降の更新は `apply_theme_all`。
+                // Initialize the toast notification manager (after the HWND is settled). The colors
+                // are derived from the current color tokens (#1108). Later updates go through
+                // `apply_theme_all`.
                 let toast_colors =
                     crate::presentation::components::toast_notification::ToastColors::from_tokens(
                         state.ui.theme_state.theme.colors(),
                     );
-                // 下端余白はステータスバーの表示状態から引く（#1505）。config で非表示のまま
-                // 起動したときに、バー 1 本ぶん浮いた位置から始まらないようにする。
+                // The bottom margin is taken from the display state of the status bar (#1505). So
+                // that, when launched with it hidden by the config, the toasts do not start at a
+                // position floating one bar's height too high.
                 let toast_bottom = state.status_bar_band_height_dip();
                 state.ui.toast_manager = Some(
                     crate::presentation::components::toast_notification::ToastManager::new(
@@ -297,56 +314,67 @@ impl MainWindow {
 
             notifier.set_hwnd(handle);
 
-            // クリップボード変更通知（#872）を購読する。切り取り表示中に別アプリ／自前のコピーで
-            // クリップボードが差し替わったら `WM_CLIPBOARDUPDATE` で薄表示を解除する。リスナーは
-            // ウィンドウ破棄時に OS が自動解除するため、明示的な解除は行わない。
+            // Subscribe to clipboard change notifications (#872). If the clipboard is replaced by
+            // another app or by our own copy while a cut is displayed, `WM_CLIPBOARDUPDATE`
+            // clears the dimmed display. The OS removes the listener automatically when the
+            // window is destroyed, so it is not removed explicitly.
             if let Err(e) = windows::Win32::System::DataExchange::AddClipboardFormatListener(handle)
             {
                 log::warn!("AddClipboardFormatListener failed: {:?}", e);
             }
 
-            // 初期ビューのロール解決（アイコン）を HWND 確定後に再シードする。
-            // 初期表示は WM_CREATE 内で同期構築されるが、その時点では ListView が未サイズで
-            // viewport が空のためジョブが投入されない。続く WM_SIZE で投入されたジョブは
-            // `set_hwnd` 前のため完了通知が HWND=0 で破棄され、かつ `in_flight` に残って
-            // 以降の再投入もブロックされる（フォルダー移動するまでアイコンが直らない原因）。
-            // ここで `set_items` 経由の再シードを行い、有効な HWND と viewport で投入し直す。
+            // Re-seed the role resolution (icons) of the initial view after the HWND is settled.
+            // The initial display is built synchronously inside WM_CREATE, but at that point the
+            // ListView has no size yet and the viewport is empty, so no job is submitted. A job
+            // submitted by the WM_SIZE that follows comes before `set_hwnd`, so its completion
+            // notification is discarded with HWND=0, and it remains in `in_flight`, which blocks
+            // every later resubmission (the cause of icons not being fixed until the folder is
+            // changed). Here the re-seed through `set_items` is done, submitting again with a
+            // valid HWND and viewport.
             if !state_ptr.is_null() {
                 let state = &mut *state_ptr;
                 for pane_index in 0..state.ui.pane_manager.panes.len() {
                     RolesController::seed_roles_updater_for_pane(state, pane_index);
                 }
-                // 状態オーバーレイ（#479）も同じ理由でここから起こす。初期表示は WM_CREATE 内で
-                // 同期構築されるため `apply_items_to_pane` の走査は HWND 確定前に走り、結果の
-                // 通知先（`post_app_message`）が無くて捨てられる。起動直後のフォルダーだけ
-                // バッジが出ない、という形になるのを防ぐ。
+                // The status overlay (#479) is also started from here for the same reason. The
+                // initial display is built synchronously inside WM_CREATE, so the scan of
+                // `apply_items_to_pane` runs before the HWND is settled, and its result is
+                // discarded because there is no destination for the notification
+                // (`post_app_message`). This prevents the form in which only the folder shown
+                // right after launch gets no badges.
                 crate::presentation::windows::window_state::OverlayController::refresh_all_panes(
                     state,
                 );
-                // メタデータ全件走査（#1385 / #2578）も同じ理由で出し直す。保存済みのメタデータ
-                // 並べ替えの初期列挙と、メタデータ条件のタグルールのテーマ適用（上の
-                // `apply_theme_all`）は HWND 確定前に走査を出しており、小さいフォルダーだと確定前に
-                // 完了して通知が捨てられ、`Tab.metadata_scan` が埋まったまま以降の投入も止まる。
+                // The full-metadata scan (#1385 / #2578) is submitted again for the same reason.
+                // The initial enumeration for a saved metadata sort, and the theme application of
+                // the tag rules with metadata conditions (`apply_theme_all` above), submit their
+                // scans before the HWND is settled; in a small folder they finish before it is
+                // settled and the notification is discarded, so `Tab.metadata_scan` stays filled
+                // and later submissions stop too.
                 crate::presentation::windows::window_state::MetadataSortController::resubmit_all_scans(
                     state,
                 );
-                // 初期表示フォルダーの監視を装着する (#536)。WM_CREATE での初期列挙は
-                // `handle_list_dir_complete` を通らないため、HWND 確定後にここで全ペインへ張る。
+                // Attach the watchers for the folders shown initially (#536). The initial
+                // enumeration in WM_CREATE does not go through `handle_list_dir_complete`, so they
+                // are placed on every pane here, after the HWND is settled.
                 DirWatcherController::reattach_all_watchers(state, handle);
-                // 初期列挙に失敗したペインを通常経路で開き直す (#1956)。同じ「HWND 確定前だから
-                // 完了通知を捨てられる」制約の裏返しで、WM_CREATE 内では失敗を見せる手段が無い。
-                // ここまで来れば `notifier.set_hwnd` 済みなので、`handle_list_dir_complete` の
-                // `Err` 腕（パスワードプロンプト・エラー通知・祖先フォールバック）が効く。
+                // Reopen through the normal route the panes whose initial enumeration failed
+                // (#1956). This is the flip side of the same constraint that "the completion
+                // notification may be discarded because the HWND is not settled": inside WM_CREATE
+                // there is no way to show the failure. By this point `notifier.set_hwnd` has been
+                // done, so the `Err` arm of `handle_list_dir_complete` (password prompt, error
+                // notification, ancestor fallback) takes effect.
                 NavigationController::retry_failed_initial_listings(state);
-                // 前回終了時のツリー展開を開き直す (#1456)。同じ「HWND 確定前だから完了
-                // 通知を捨てられる」制約で、`WM_CREATE` 中に投入すると最初の 1 本の子ロード
-                // が必ず失われ、展開の印だけ付いて子が 0 件のまま止まる。
+                // Reopen the tree expansion of the previous exit (#1456). Under the same
+                // constraint that "the completion notification may be discarded because the HWND
+                // is not settled", submitting during `WM_CREATE` always loses the first child
+                // load, and the node stops with only the expansion mark set and 0 children.
                 crate::presentation::windows::window_state::TreeController::start_pending_expansions(
                     state, handle,
                 );
             }
 
-            // 隠したまま建てた窓は表示しない（最大化はスタイルで持たせてある、上）。
+            // A window created hidden is not shown (maximizing is carried by the style, above).
             if maximize && !start_hidden {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                     handle,
@@ -354,15 +382,16 @@ impl MainWindow {
                 );
             }
 
-            // メッセージループ開始後に apply_theme_all を確実に実行する。
-            // WM_CREATE 内では AllowDarkModeForWindow がまだ false のためダークテーマが
-            // 適用されないケースがある。PostMessage でキューに積むことで、メッセージループ
-            // 開始後の最初のディスパッチで apply_theme_all が呼ばれることを保証する。
+            // Make sure apply_theme_all runs after the message loop starts.
+            // Inside WM_CREATE, AllowDarkModeForWindow is still false, so there are cases where
+            // the dark theme is not applied. Queueing it with PostMessage guarantees that
+            // apply_theme_all is called at the first dispatch after the message loop starts.
             post_app_message(handle, AppMessage::ApplyTheme);
 
-            // タスクバーのジャンプリスト（#799）を復元済みの履歴・ピン一覧で 1 度公開する。
-            // 最初のナビゲーション完了でも更新されるが、そこに到達しない（起動フォルダーを
-            // 開けない）場合や「最近」を無効化したまま起動した場合もここで確実に反映される。
+            // Publish the taskbar jump list (#799) once with the restored history and the pinned
+            // list. It is also updated when the first navigation completes, but when that is not
+            // reached (the startup folder cannot be opened), or when it was launched with
+            // "Recent" disabled, it is reflected here without fail.
             post_app_message(handle, AppMessage::PublishJumpList);
 
             Ok(Self { handle })
@@ -373,9 +402,10 @@ impl MainWindow {
         unsafe {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
 
-            // 0. シェルコンテキストメニュー表示中のメッセージ転送 (#797)。「送る」等のサブメニュー
-            //    遅延生成・オーナードローに必要な `WM_INITMENUPOPUP` / `WM_DRAWITEM` /
-            //    `WM_MEASUREITEM` / `WM_MENUCHAR` を `IContextMenu2/3` へ渡す。装着中のみ作用する。
+            // 0. Message forwarding while a shell context menu is shown (#797). Passes to
+            //    `IContextMenu2/3` the `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` /
+            //    `WM_MENUCHAR` that are needed for the lazy creation of submenus such as "Send
+            //    to" and for owner-draw. It acts only while one is attached.
             if !state_ptr.is_null()
                 && let Some(scm) = &(*state_ptr).ui.active_shell_menu
                 && let Some(res) = scm.handle_menu_msg(msg, wparam, lparam)
@@ -402,8 +432,9 @@ impl MainWindow {
                         if !state_ptr.is_null() {
                             let state = &*state_ptr;
                             let dis = lparam.0 as *const DRAWITEMSTRUCT;
-                            // CtlType ではなく hwndItem でステータスバーを判別する。
-                            // Common Control のステータスバーは CtlType=0 を送るため ODT_STATUS(5) では一致しない。
+                            // Identify the status bar by hwndItem, not by CtlType.
+                            // The Common Control status bar sends CtlType=0, so it does not
+                            // match ODT_STATUS(5).
                             let is_status_bar = !dis.is_null()
                                 && state
                                     .ui
@@ -443,12 +474,16 @@ impl MainWindow {
                             } else if let Some((service, auth_service)) =
                                 token_refresh_target(&*state_ptr, timer_id)
                             {
-                                // 6 サービスのバックグラウンドトークン更新分岐を 1 本のテーブルへ集約 (#687)。
+                                // The background token-refresh branches for the 6 services are
+                                // gathered into one table (#687).
                                 //
-                                // タイマーは全窓が張るが、叩くのは最初に建った生存窓だけ（#798）。
-                                // 窓ごとに叩くと同じ refresh token で同時に更新し、使い捨ての
-                                // refresh token を持つサービス（Box）で片方が invalid_grant になる。
-                                // primary が閉じれば次に古い窓が自動的に担う（判定が台帳側にある）。
+                                // Every window sets the timer, but only the first-created living
+                                // window acts on it (#798). If each window acted, they would
+                                // refresh at the same time with the same refresh token, and for a
+                                // service whose refresh token is single-use (Box) one of them
+                                // would get invalid_grant. When the primary closes, the next
+                                // oldest window takes over automatically (the decision lives on
+                                // the ledger side).
                                 if !crate::presentation::windows::window_registry::is_primary(hwnd)
                                 {
                                     return LRESULT(0);
@@ -456,12 +491,14 @@ impl MainWindow {
                                 let hwnd_val = hwnd.0 as isize;
                                 std::thread::spawn(move || {
                                     let result = auth_service.try_background_refresh();
-                                    // 配送先は**完了時に**引き直す（#798 レビュー）。更新中に
-                                    // この窓だけを閉じると、固定した HWND への投函は失敗して
-                                    // 捨てられ、`TokenRefreshFailed` が一度も処理されないまま
-                                    // 残る窓が動き続ける。元の窓が無ければ**昇格した primary**
-                                    // へ届ける——失敗処理は届いた窓のタイマーを止めるので、
-                                    // 最後にアクティブだった窓へ倒すと primary のタイマーが残る。
+                                    // The destination is looked up again **at completion** (#798
+                                    // review). If only this window is closed during the refresh,
+                                    // a post to the fixed HWND fails and is discarded, and the
+                                    // remaining windows keep running without `TokenRefreshFailed`
+                                    // ever being handled. If the original window is gone, it is
+                                    // delivered to the **promoted primary** — the failure handling
+                                    // stops the timer of the window it reaches, so falling to the
+                                    // last active window would leave the primary's timer running.
                                     let Some(target) =
                                         crate::presentation::windows::window_registry::alive_or_primary(
                                             windows::Win32::Foundation::HWND(
@@ -490,8 +527,9 @@ impl MainWindow {
                             } else if timer_id
                                 == crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID
                             {
-                                // 表示中ローカルフォルダーが外部削除（親より上の階層含む）で消えて
-                                // いれば最寄りの祖先へフォールバックする (#552)。
+                                // If the displayed local folder has vanished through an external
+                                // deletion (including levels above its parent), fall back to the
+                                // nearest ancestor (#552).
                                 DirWatcherController::check_panes_self_deletion(
                                     &mut *state_ptr,
                                     hwnd,
@@ -512,10 +550,11 @@ impl MainWindow {
                         LRESULT(0)
                     }
                     WM_CLIPBOARDUPDATE => {
-                        // クリップボード内容が変わった（#872）。切り取り表示中で、載せたデータが
-                        // もうクリップボード上に無い（別アプリ／自前のコピー等で差し替わった）なら
-                        // 薄表示を解除する。自前の OleSetClipboard 直後もこの通知は飛ぶが、その
-                        // ときは当のデータがまだ current のため解除されない。
+                        // The clipboard contents changed (#872). If a cut is displayed and the data
+                        // that was put on it is no longer on the clipboard (replaced by another
+                        // app, by our own copy, etc.), clear the dimmed display. This
+                        // notification is also sent right after our own OleSetClipboard, but then
+                        // the data is still current, so nothing is cleared.
                         use crate::presentation::windows::window_state::StatusUiController;
                         use crate::presentation::windows::window_state::file_operation_controller::FileOperationController;
                         if !state_ptr.is_null() {
@@ -526,9 +565,10 @@ impl MainWindow {
                                 state.ui.clipboard.clear_cut();
                                 FileOperationController::invalidate_all_list_views(state);
                             }
-                            // 貼り付け（#873）の可否はクリップボードの中身で変わる。コマンド
-                            // バーのボタンへ即時反映する（メニューは WM_INITMENUPOPUP で毎回
-                            // 取り直すため、ここでの更新は要らない）。
+                            // Whether paste (#873) is possible changes with the clipboard contents.
+                            // Reflect it immediately on the command bar buttons (the menu is
+                            // fetched again every time by WM_INITMENUPOPUP, so no update is
+                            // needed for it here).
                             StatusUiController::update_command_states(state);
                         }
                         LRESULT(0)
@@ -546,9 +586,10 @@ impl MainWindow {
 mod tests {
     use super::*;
 
-    /// 隠したまま建てる窓だけが `WS_VISIBLE` を落とし、その最大化は `WS_MAXIMIZE` スタイルで
-    /// 持つ（#2191）。通常起動が `WS_VISIBLE` を失えば窓が出ず、隠し起動に `WS_VISIBLE` が
-    /// 戻れば `--tray` が一瞬映る。
+    /// Only a window created hidden drops `WS_VISIBLE`, and its maximizing is carried by the
+    /// `WS_MAXIMIZE` style (#2191). If a normal launch lost `WS_VISIBLE` the window would not
+    /// appear, and if a hidden launch got `WS_VISIBLE` back, `--tray` would flash the window for
+    /// a moment.
     #[test]
     fn hidden_start_drops_ws_visible_and_keeps_maximize_as_a_style() {
         assert_eq!(initial_visibility_style(false, false), WS_VISIBLE);

@@ -1,16 +1,18 @@
-//! 全フォルダー共通の常時非表示パターン（#1457）の効き方を決める 1 か所。
+//! The one place that decides how the always-hidden patterns common to all folders (#1457) take
+//! effect.
 //!
-//! パターンが効く合流点は [`DirectoryListingController::resolve_visibility`] 1 本で、そこが
-//! [`Self::effective`] だけを見る。パターンの変更が効く入口は設定 OK（`app_messages.rs`）と
-//! 一時解除トグル（M4）の 2 つで、どちらも「変わったか」の判定はここへ集約してある
-//! （`WatchState` と同じ形）。
+//! The junction where the patterns take effect is the single
+//! [`DirectoryListingController::resolve_visibility`], which looks only at [`Self::effective`]. The
+//! entry points through which a change of the patterns takes effect are two — the settings OK
+//! (`app_messages.rs`) and the temporary-release toggle (M4) — and in both the judgment of "did it
+//! change" is gathered here (the same form as `WatchState`).
 //!
-//! # 一時解除は保存しない
+//! # A temporary release is not saved
 //!
-//! [`suspended`](GlobalHideState::is_suspended) はセッション限りの状態で、config へ書かない。
-//! 「普段は隠しているファイルを一時的にだけ見たい」という使い方を想定しており、保存すると
-//! 「解除したまま再起動 → ずっと見えている」という、外から気付けない壊れ方を作ってしまう
-//! （`WatchState::is_paused` と同じ判断）。
+//! [`suspended`](GlobalHideState::is_suspended) is session-only state and is not written to the
+//! config. It is intended for "wanting to see the files that are normally hidden only temporarily",
+//! and saving it would create a breakage that cannot be noticed from outside: "restart while
+//! released → they are visible forever" (the same judgment as `WatchState::is_paused`).
 //!
 //! [`DirectoryListingController::resolve_visibility`]: super::DirectoryListingController::resolve_visibility
 
@@ -18,20 +20,22 @@ use crate::domain::config::AppConfig;
 use crate::domain::name_matcher::NameMatcher;
 use std::sync::Arc;
 
-/// 常時非表示パターンの照合器と、一時解除の状態。
+/// The matcher for the always-hidden patterns, and the state of the temporary release.
 #[derive(Default)]
 pub struct GlobalHideState {
-    /// 設定の `hide_patterns` を要素ごとの全体一致マスクとして [`NameMatcher::from_masks`] した
-    /// 照合器。パターン無しは `None`。
+    /// The matcher made by passing the settings' `hide_patterns` to [`NameMatcher::from_masks`] as
+    /// per-element whole-name masks. `None` when there are no patterns.
     matcher: Option<Arc<NameMatcher>>,
-    /// 照合器の元になったパターン列（[`Self::apply_config`] の差分判定用）。
+    /// The pattern list the matcher was built from (for the difference check of
+    /// [`Self::apply_config`]).
     patterns: Vec<String>,
-    /// 一時解除中か。真の間は [`Self::effective`] が `None` を返す。
+    /// Whether it is temporarily released. While true, [`Self::effective`] returns `None`.
     suspended: bool,
 }
 
 impl GlobalHideState {
-    /// 起動時の設定から作る。一時解除は常に解除されていない状態から始まる（保存しないため）。
+    /// Builds from the settings at startup. The temporary release always starts in the not-released
+    /// state (because it is not saved).
     pub fn new(config: &AppConfig) -> Self {
         let patterns = config.global_hide_patterns().to_vec();
         let matcher = compile(&patterns);
@@ -42,18 +46,19 @@ impl GlobalHideState {
         }
     }
 
-    /// 一時解除中か。
+    /// Whether it is temporarily released.
     pub fn is_suspended(&self) -> bool {
         self.suspended
     }
 
-    /// 一時解除を切り替え、切り替え**後**の状態を返す。
+    /// Toggles the temporary release and returns the state **after** toggling.
     pub fn toggle_suspended(&mut self) -> bool {
         self.suspended = !self.suspended;
         self.suspended
     }
 
-    /// 列挙に載せる照合器。一時解除中またはパターン無しなら `None`。
+    /// The matcher to apply to a listing. `None` while temporarily released or when there are no
+    /// patterns.
     pub fn effective(&self) -> Option<Arc<NameMatcher>> {
         if self.suspended {
             return None;
@@ -61,8 +66,9 @@ impl GlobalHideState {
         self.matcher.clone()
     }
 
-    /// 設定を取り込む。**パターン列が変わったときだけ**照合器を作り直して `true` を返す。
-    /// `suspended` は触らない（設定ダイアログの OK で一時解除を勝手に解除しない）。
+    /// Takes in the settings. **Only when the pattern list changed**, rebuilds the matcher and
+    /// returns `true`. `suspended` is not touched (the settings dialog's OK does not release the
+    /// temporary release on its own).
     pub fn apply_config(&mut self, config: &AppConfig) -> bool {
         let next = config.global_hide_patterns();
         if next == self.patterns.as_slice() {
@@ -74,10 +80,10 @@ impl GlobalHideState {
     }
 }
 
-/// パターン列を 1 つの照合器へまとめる。**要素の境界を保つ**——設定と UI の契約は「1 要素
-/// （1 行）1 パターン」で、特殊文字として案内しているのは `*` / `?` だけ。`;` で連結して
-/// 1 本の入力として読み直すと、`['a;b']`（Windows で有効な名前）が `a` と `b` に化ける
-/// （PR#2158 レビュー P2）。
+/// Combines the pattern list into one matcher. **The element boundaries are kept** — the contract
+/// between the settings and the UI is "one element (one line) is one pattern", and the only special
+/// characters announced are `*` / `?`. If they were joined with `;` and reread as a single input,
+/// `['a;b']` (a name valid on Windows) would turn into `a` and `b` (PR#2158 review P2).
 fn compile(patterns: &[String]) -> Option<Arc<NameMatcher>> {
     NameMatcher::from_masks(patterns).map(Arc::new)
 }
@@ -98,16 +104,17 @@ mod tests {
         }
     }
 
-    /// パターンは `NameMatcher::from_masks` の全体一致でコンパイルされる。
+    /// Patterns are compiled as the whole-name match of `NameMatcher::from_masks`.
     #[test]
     fn patterns_compile_to_a_whole_name_matcher() {
         let state = GlobalHideState::new(&config_with(vec!["desktop.ini"]));
-        let matcher = state.effective().expect("パターンありなら Some");
+        let matcher = state.effective().expect("Some if there are patterns");
         assert!(matcher.matches("desktop.ini", "desktop.ini"));
         assert!(!matcher.matches("xdesktop.ini.bak", "xdesktop.ini.bak"));
     }
 
-    /// 一時解除中は照合器が無いのと同じ扱いになり、もう一度トグルすれば戻る。
+    /// While temporarily released, it is treated the same as having no matcher, and toggling once
+    /// more brings it back.
     #[test]
     fn suspending_hides_nothing() {
         let mut state = GlobalHideState::new(&config_with(vec!["desktop.ini"]));
@@ -118,7 +125,7 @@ mod tests {
         assert!(state.effective().is_some());
     }
 
-    /// 設定変更は「パターン列が変わったときだけ」作り直しを要求する。
+    /// A settings change requests a rebuild "only when the pattern list changed".
     #[test]
     fn apply_config_reports_only_changes() {
         let mut state = GlobalHideState::new(&config_with(vec!["desktop.ini"]));
@@ -134,20 +141,20 @@ mod tests {
         assert!(state.effective().is_none());
     }
 
-    /// 要素の中の `;` は文字そのもの（PR#2158 レビュー P2）。
+    /// A `;` inside an element is the character itself (PR#2158 review P2).
     #[test]
     fn a_semicolon_inside_an_element_is_not_a_separator() {
         let state = GlobalHideState::new(&config_with(vec!["a;b"]));
-        let matcher = state.effective().expect("パターンありなら Some");
+        let matcher = state.effective().expect("Some if there are patterns");
         assert!(matcher.matches("a;b", "a;b"));
         assert!(
             !matcher.matches("a", "a"),
-            "`a;b` を `a` と `b` に分けてはいけない"
+            "`a;b` must not be split into `a` and `b`"
         );
         assert!(!matcher.matches("b", "b"));
     }
 
-    /// パターン無しは最初から照合器が無い。
+    /// With no patterns there is no matcher from the start.
     #[test]
     fn empty_patterns_mean_no_matcher() {
         let state = GlobalHideState::new(&AppConfig::default());

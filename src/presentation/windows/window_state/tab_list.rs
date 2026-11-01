@@ -1,18 +1,21 @@
-//! タブ一覧ポップアップ（絞り込み付きジャンプ、#1392）の純粋モデル。
+//! The pure model of the tab list popup (jump with filtering, #1392).
 //!
-//! Omnibar のコマンドパレット（`OmnibarMode::Command`）と同じ器で、開いているタブ＋閉じた
-//! タブ（#1343）を絞り込み可能な候補として並べる。Win32 に依存しない部分（一覧の組み立て・
-//! 絞り込み・同一性からの引き直し）だけをここへ置き、開く・確定する側は
-//! `OmnibarController::activate_tabs` / `on_tabs_query_changed` / `execute_selected_tab` が担う。
+//! In the same container as the Omnibar's command palette (`OmnibarMode::Command`), it lines up
+//! the open tabs plus the closed tabs (#1343) as filterable candidates. Only the parts that do
+//! not depend on Win32 (building the list, filtering, re-looking-up from identity) are placed
+//! here, and the side that opens and confirms is handled by `OmnibarController::activate_tabs` /
+//! `on_tabs_query_changed` / `execute_selected_tab`.
 //!
-//! 並び規則:
+//! The ordering rules:
 //!
-//! 1. アクティブペインのタブを**最終アクティブ順**
-//!    （[`Pane::activation_history_recent_first`]）。ただし**現在表示中のタブ（先頭）は
-//!    載せない**（空のまま Enter で「直前のタブ」へ戻れるように）。活性化履歴に無いタブ
-//!    （背景で開いた #1418 / 起動復元で畳まれた #1992）は、その後ろへ表示順で。
-//! 2. 逆ペイン（2 ペインのとき）のタブを同じ規則で。ただし**表示中のタブも載せる**（先頭）。
-//! 3. 閉じたタブの記録（[`PaneManager::closed_tabs`]）を**新しい順**。
+//! 1. The tabs of the active pane in **most recently active order**
+//!    ([`Pane::activation_history_recent_first`]). However, **the currently displayed tab (the
+//!    first) is not included** (so that Enter on an empty query returns to "the previous tab").
+//!    Tabs that are not in the activation history (opened in the background #1418 / collapsed by
+//!    the startup restore #1992) follow after that, in display order.
+//! 2. The tabs of the opposite pane (when there are 2 panes) by the same rule. However, **the
+//!    displayed tab is included** (first).
+//! 3. The record of closed tabs ([`PaneManager::closed_tabs`]) in **newest first** order.
 
 use super::pane_manager::PaneManager;
 use crate::application::roles_updater::ViewId;
@@ -21,39 +24,45 @@ use crate::presentation::components::pane::{Pane, PaneId};
 use crate::presentation::utils::display_path;
 use std::collections::HashSet;
 
-/// 行の「名前」と「パス」の区切り。コマンドパレットの `palette_label`（`機能名  —  コマンド名`）と
-/// 同じ見た目に揃える。テストもこの定数で行を組み立てる。
+/// The separator between the "name" and the "path" of a row. Aligned to the same look as the
+/// command palette's `palette_label` (`function name  —  command name`). Tests also build rows
+/// with this constant.
 pub const LABEL_SEPARATOR: &str = "  —  ";
 
-/// 一覧の 1 行が指す先。**index ではなく同一性**で持つ（履歴一覧 #1389 の `Shown` と同じ理由:
-/// モードを開いている間に #1991 の自動クローズでタブが消えると index はずれる）。
+/// What a row of the list points to. Held by **identity, not by index** (the same reason as
+/// `Shown` of the history list #1389: if a tab disappears through the auto-close of #1991 while
+/// the mode is open, the index shifts).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabTarget {
-    /// 開いているタブ。
+    /// An open tab.
     Open { pane_id: PaneId, view_id: ViewId },
-    /// 閉じたタブの記録（`ClosedTabHistory` の `entries` 上の index と、確認用のパス）。
+    /// A record of a closed tab (the index in `entries` of `ClosedTabHistory`, and the path for
+    /// confirmation).
     Closed { index: usize, path: VirtualPath },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabRow {
     pub target: TabTarget,
-    /// ドロップダウンに出す 1 行。
+    /// The one line shown in the dropdown.
     pub label: String,
-    /// 絞り込みの照合対象（名前）。ラベルから復元しないよう別に持つ。
+    /// The matching target (the name) for filtering. Held separately so that it is not restored
+    /// from the label.
     pub name: String,
-    /// 絞り込みの照合対象（表示パス）。ラベルから復元しないよう別に持つ。
+    /// The matching target (the display path) for filtering. Held separately so that it is not
+    /// restored from the label.
     pub path_display: String,
 }
 
-/// `pm` から一覧の行を並び規則どおりに組み立てる（モジュール doc の 1〜3）。
+/// Builds the rows of the list from `pm` according to the ordering rules (1 to 3 of the module
+/// doc).
 pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
     let pane_count = pm.panes.len();
     let active_pane_index = pm.active_pane_index();
 
     let mut rows = Vec::new();
 
-    // アクティブペインを先に、続けて他のペイン（今のところ最大 1 つ）を並べる。
+    // Line up the active pane first, followed by the other panes (at most one for now).
     let mut pane_order: Vec<usize> = vec![active_pane_index];
     pane_order.extend((0..pane_count).filter(|&i| i != active_pane_index));
 
@@ -79,9 +88,11 @@ pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
         }
     }
 
-    // 閉じたタブのカスタム名（#1437）は記録へ写さず、表示のたびに場所から引く（#2301）——
-    // 閉じた後で名前を変えたり外したりしても、開き直した結果（場所ごとの装飾）と一致させるため。
-    // 装飾は全ペインで共有なので、どのペインから引いても同じ。
+    // The custom name of a closed tab (#1437) is not copied into the record but looked up from
+    // the location every time it is displayed (#2301) — so that even if the name is changed or
+    // removed after closing, it matches the result of reopening (the per-location decoration).
+    // The decoration is shared by all panes, so it is the same whichever pane it is looked up
+    // from.
     let caption_source = pm.panes.get(active_pane_index);
     for (index, closed) in pm.closed_tabs().iter_recent_first() {
         let path_display = display_path(&closed.path);
@@ -108,12 +119,14 @@ pub fn collect_rows(pm: &PaneManager) -> Vec<TabRow> {
     rows
 }
 
-/// `pane` のタブを最終アクティブ順（新しい順）に並べ、活性化履歴に無いタブは表示順で後ろへ足す。
-/// `drop_current` は現在表示中のタブ（`active_tab_index`）を落とすかどうか。
+/// Orders the tabs of `pane` by most recently active (newest first) and appends the tabs that are
+/// not in the activation history after them, in display order. `drop_current` is whether to drop
+/// the currently displayed tab (`active_tab_index`).
 ///
-/// 現在表示中のタブは活性化履歴の先頭に居るのが通常だが、「先頭を落とす」ではなく**同一性で
-/// 落とす**——履歴が畳まれた直後（#1992 の `restore_active_tab_index`）や、履歴を伴わずに
-/// `active_tab_index` が動いた経路があっても、表示中のタブが行として現れないように。
+/// The currently displayed tab is normally at the head of the activation history, but it is
+/// dropped **by identity** rather than by "dropping the head" — so that the displayed tab does
+/// not appear as a row even right after the history is collapsed (`restore_active_tab_index` of
+/// #1992) or on a route where `active_tab_index` moved without touching the history.
 fn ordered_tab_indices(pane: &Pane, drop_current: bool) -> Vec<usize> {
     let current = pane.active_tab_index();
     let mut seen = HashSet::new();
@@ -136,7 +149,8 @@ fn ordered_tab_indices(pane: &Pane, drop_current: bool) -> Vec<usize> {
     indices
 }
 
-/// 開いているタブ 1 行のラベル。1 ペイン時は接頭辞無し、2 ペイン時は左右の接頭辞を付ける。
+/// The label of one open-tab row. No prefix with 1 pane; with 2 panes a left/right prefix is
+/// added.
 fn open_row_label(pane_count: usize, pane_index: usize, name: &str, path_display: &str) -> String {
     if pane_count <= 1 {
         format!("{name}{LABEL_SEPARATOR}{path_display}")
@@ -150,9 +164,10 @@ fn open_row_label(pane_count: usize, pane_index: usize, name: &str, path_display
     }
 }
 
-/// `query` で `rows` を絞り込む。空クエリは全行を順序どおり返す。名前とパスそれぞれに
-/// [`crate::presentation::command_registry::fuzzy_score`] を掛け、大きい方をスコアにする。
-/// どちらも `None` なら落とす。スコア降順の**安定ソート**（同点は元の順序を保つ）。
+/// Filters `rows` by `query`. An empty query returns all rows in order. It applies
+/// [`crate::presentation::command_registry::fuzzy_score`] to the name and the path separately and
+/// takes the larger as the score. If both are `None` the row is dropped. A **stable sort** in
+/// descending score order (ties keep the original order).
 pub fn filter_rows(query: &str, rows: &[TabRow]) -> Vec<TabRow> {
     use crate::presentation::command_registry::fuzzy_score;
 
@@ -174,8 +189,9 @@ pub fn filter_rows(query: &str, rows: &[TabRow]) -> Vec<TabRow> {
     scored.into_iter().map(|(_, row)| row).collect()
 }
 
-/// `Open` の同一性（`pane_id` / `view_id`）から今の `(pane_index, tab_index)` を引き直す。
-/// タブが既に閉じられているなど、無ければ `None`。
+/// Looks up the current `(pane_index, tab_index)` again from the identity of an `Open`
+/// (`pane_id` / `view_id`). `None` if it is gone, for example because the tab has already been
+/// closed.
 pub fn resolve_open(pm: &PaneManager, pane_id: PaneId, view_id: ViewId) -> Option<(usize, usize)> {
     pm.panes.iter().enumerate().find_map(|(pane_index, pane)| {
         if pane.id != pane_id {
@@ -200,33 +216,35 @@ mod tests {
         VirtualPath::from_physical(PathBuf::from(path))
     }
 
-    /// 一覧は「直前にアクティブだったタブ」が先頭で、現在表示中のタブ（先頭）は載らない。
+    /// The list starts with "the previously active tab", and the currently displayed tab (the
+    /// first) is not included.
     #[test]
     fn rows_start_with_the_previously_active_tab_and_omit_the_current_one() {
         let mut state = create_test_state();
-        // タブ順: [C:\ (0), D:\one (1), D:\two (2)]。活性化して履歴を積む。
+        // Tab order: [C:\ (0), D:\one (1), D:\two (2)]. Activate to build up the history.
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\two"));
         state.ui.pane_manager.panes[0].switch_tab(1); // D:\one
-        state.ui.pane_manager.panes[0].switch_tab(2); // D:\two（現在表示中）
+        state.ui.pane_manager.panes[0].switch_tab(2); // D:\two (currently displayed)
         state.ui.pane_manager.panes[0].switch_tab(0); // C:\
-        state.ui.pane_manager.panes[0].switch_tab(2); // D:\two（現在表示中、履歴末尾）
+        state.ui.pane_manager.panes[0].switch_tab(2); // D:\two (displayed, end of history)
 
         let rows = collect_rows(&state.ui.pane_manager);
 
         let paths: Vec<String> = rows.iter().map(|r| r.path_display.clone()).collect();
         assert!(
             !paths.iter().any(|p| p.contains("two")),
-            "現在表示中のタブ（D:\\two）は載らないべき: {paths:?}"
+            "the currently displayed tab (D:\\two) should not be included: {paths:?}"
         );
         assert_eq!(
             rows[0].path_display,
             display_path(&vpath(r"C:\")),
-            "活性化履歴 2 番目（直前にアクティブだった C:\\）が先頭であるべき: {paths:?}"
+            "the 2nd of the activation history (C:\\, previously active) should be first: {paths:?}"
         );
     }
 
-    /// カスタム名（#1437）が付いているタブは、一覧の `name` にフォルダー名ではなくそれが載る。
+    /// For a tab that has a custom name (#1437), the `name` of the list carries it instead of the
+    /// folder name.
     #[test]
     fn rows_use_custom_label() {
         let mut state = create_test_state();
@@ -240,18 +258,19 @@ mod tests {
 
         assert!(
             rows.iter().any(|r| r.name == "My Tab"),
-            "カスタム名が一覧の name へ反映されていない: {rows:?}"
+            "the custom name is not reflected in the name of the list: {rows:?}"
         );
     }
 
-    /// 活性化履歴に一度も載っていないタブ（背景で開いた等）は、履歴分の後ろへ表示順で並ぶ。
+    /// Tabs that have never appeared in the activation history (opened in the background, etc.)
+    /// line up after the history part, in display order.
     #[test]
     fn tabs_never_activated_follow_in_display_order() {
         let mut state = create_test_state();
-        // タブ順: [C:\ (0), D:\one (1), D:\two (2)]。1 と 2 は一度も activate しない。
+        // Tab order: [C:\ (0), D:\one (1), D:\two (2)]. 1 and 2 are never activated.
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\two"));
-        // アクティブは相変わらず index 0（C:\）。
+        // The active one is still index 0 (C:\).
 
         let rows = collect_rows(&state.ui.pane_manager);
 
@@ -262,49 +281,58 @@ mod tests {
                 display_path(&vpath(r"D:\one")),
                 display_path(&vpath(r"D:\two")),
             ],
-            "現在表示中の C:\\ を除き、未活性化の 2 枚が表示順（1, 2）で並ぶべき: {paths:?}"
+            "minus the displayed C:\\, the 2 never-activated tabs go in display order: {paths:?}"
         );
     }
 
-    /// 2 ペインのときは接頭辞が付き、逆ペインのタブ（表示中のタブが先頭）がアクティブペインの
-    /// 後ろに続く。1 ペインのときは接頭辞が付かない。
+    /// With 2 panes a prefix is added, and the tabs of the opposite pane (the displayed tab
+    /// first) follow after the active pane. With 1 pane no prefix is added.
     #[test]
     fn the_other_pane_follows_with_its_visible_tab_first() {
         crate::tests::i18n::init_i18n();
         let mut state = create_test_state();
 
-        // 1 ペイン: 接頭辞は付かない。
+        // 1 pane: no prefix is added.
         let rows_single = collect_rows(&state.ui.pane_manager);
-        assert!(rows_single.is_empty(), "前提: 未活性化タブも無いので空");
+        assert!(
+            rows_single.is_empty(),
+            "premise: empty, as there are no never-activated tabs either"
+        );
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
         let rows_single = collect_rows(&state.ui.pane_manager);
         assert_eq!(
             rows_single[0].label,
             format!("one{LABEL_SEPARATOR}{}", display_path(&vpath(r"D:\one"))),
-            "1 ペイン時は接頭辞が付かないべき: {}",
+            "no prefix should be added with 1 pane: {}",
             rows_single[0].label
         );
 
-        // 2 ペインへ拡張。逆ペイン（1 番、表示中タブは C:\）へ 2 枚目を足す。
+        // Extend to 2 panes. Add a second tab to the opposite pane (number 1, whose displayed tab
+        // is C:\).
         push_second_pane(&mut state);
         state.ui.pane_manager.set_active_pane_index(0);
         state.ui.pane_manager.panes[1].add_tab(vpath(r"D:\two"));
 
         let rows = collect_rows(&state.ui.pane_manager);
-        // アクティブペイン(0)分: D:\one の 1 行。続けて逆ペイン(1)分: 表示中の C:\ が先頭、
-        // 続けて未活性化の D:\two。
+        // The active pane (0) part: the 1 row of D:\one. Then the opposite pane (1) part: the
+        // displayed C:\ first, then the never-activated D:\two.
         let other_pane_rows: Vec<&TabRow> = rows
             .iter()
             .filter(|r| matches!(&r.target, TabTarget::Open { pane_id, .. } if *pane_id == state.ui.pane_manager.panes[1].id))
             .collect();
-        assert_eq!(other_pane_rows.len(), 2, "逆ペインの 2 枚とも載るべき");
+        assert_eq!(
+            other_pane_rows.len(),
+            2,
+            "both tabs of the opposite pane should be included"
+        );
         assert_eq!(
             other_pane_rows[0].path_display,
             display_path(&vpath(r"C:\")),
-            "逆ペインの表示中タブ（C:\\）が先頭であるべき"
+            "the displayed tab of the opposite pane (C:\\) should be first"
         );
-        // 接頭辞の実値はロケール（`--lib` 全体ではローダーが初期化済み・単独では ID）に
-        // 依るので、テスト側でも同じ `fl!` から引く。
+        // The real value of the prefix depends on the locale (the loader is initialized when the
+        // whole `--lib` runs, and it is the ID when run alone), so the test side also looks it up
+        // from the same `fl!`.
         let expected = format!(
             "{}: {}{LABEL_SEPARATOR}{}",
             crate::fl!("omnibar-tabs-pane-right"),
@@ -313,11 +341,12 @@ mod tests {
         );
         assert_eq!(
             other_pane_rows[0].label, expected,
-            "2 ペイン時は逆ペイン（1 番＝右）の接頭辞が付くべき"
+            "with 2 panes the prefix of the opposite pane (number 1 = right) should be added"
         );
     }
 
-    /// 閉じたタブの記録は末尾に、新しい順で並ぶ。ラベルは「閉じたタブ: 名前  —  パス」の形。
+    /// The records of closed tabs come last, newest first. The label has the form
+    /// "Closed: name  —  path".
     #[test]
     fn closed_tabs_come_last_newest_first() {
         crate::tests::i18n::init_i18n();
@@ -325,9 +354,10 @@ mod tests {
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\one"));
         state.ui.pane_manager.panes[0].add_tab(vpath(r"D:\two"));
         let hwnd = windows::Win32::Foundation::HWND(std::ptr::null_mut());
-        // 別々に閉じる（D:\one を先に、D:\two を後で）。1 回の `close_tabs` へまとめて渡すと
-        // 内部は index 降順（右から）で積むため、「後に閉じた方が先頭」という時系列の直感と
-        // 一致しなくなる（`PaneManager::remove_pane` の doc を参照）。
+        // Close them separately (D:\one first, D:\two later). Passing them together in a single
+        // `close_tabs` pushes them internally in descending index order (from the right), which
+        // no longer matches the chronological intuition that "the one closed later is first" (see
+        // the doc of `PaneManager::remove_pane`).
         unsafe {
             crate::presentation::keyboard::tab_ops::close_tabs(&mut state, hwnd, 0, &[1]);
         }
@@ -337,7 +367,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.closed_tabs().len(),
             2,
-            "前提: 2 件記録"
+            "premise: 2 records"
         );
 
         let rows = collect_rows(&state.ui.pane_manager);
@@ -348,24 +378,25 @@ mod tests {
         assert_eq!(closed_rows.len(), 2);
         assert!(
             closed_rows[0].path_display.contains("two"),
-            "新しい順（後に閉じた D:\\two が先）であるべき: {}",
+            "it should be newest first (D:\\two, closed later, first): {}",
             closed_rows[0].path_display
         );
         let prefix = format!("{}: ", crate::fl!("omnibar-tabs-closed"));
         assert!(
             closed_rows[0].label.starts_with(&prefix),
-            "閉じたタブの接頭辞 {prefix:?} が付くべき: {}",
+            "the closed tab prefix {prefix:?} should be added: {}",
             closed_rows[0].label
         );
         assert!(
             closed_rows[0].label.contains(LABEL_SEPARATOR),
-            "名前とパスの区切りが揃っているべき: {}",
+            "the separator between name and path should be in place: {}",
             closed_rows[0].label
         );
     }
 
-    /// 閉じたタブの行も、場所に付いている**今の**カスタム名（#1437）をラベルと照合用の
-    /// `name` の両方へ出す。閉じた後に名前を外せば、記録済みのフォルダー名へ戻る（#2301）。
+    /// A closed tab row also shows the **current** custom name (#1437) attached to the location,
+    /// in both the label and the `name` used for matching. If the name is removed after closing,
+    /// it returns to the recorded folder name (#2301).
     #[test]
     fn closed_tab_rows_use_the_current_custom_label() {
         let mut state = create_test_state();
@@ -381,21 +412,24 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.closed_tabs().len(),
             1,
-            "前提: 1 件記録"
+            "premise: 1 record"
         );
 
         let closed_row = |state: &crate::presentation::windows::window_state::WindowState| {
             collect_rows(&state.ui.pane_manager)
                 .into_iter()
                 .find(|r| matches!(r.target, TabTarget::Closed { .. }))
-                .expect("閉じたタブの行があるべき")
+                .expect("there should be a closed tab row")
         };
 
         let row = closed_row(&state);
-        assert_eq!(row.name, "My Tab", "照合用の name がカスタム名であるべき");
+        assert_eq!(
+            row.name, "My Tab",
+            "the name used for matching should be the custom name"
+        );
         assert!(
             row.label.contains(&format!("My Tab{LABEL_SEPARATOR}")),
-            "ラベルの名前部分がカスタム名であるべき: {}",
+            "the name part of the label should be the custom name: {}",
             row.label
         );
 
@@ -403,15 +437,19 @@ mod tests {
             .tab_decorations
             .set_label(&key, None);
         let row = closed_row(&state);
-        assert_eq!(row.name, "one", "名前を外したらフォルダー名へ戻るべき");
+        assert_eq!(
+            row.name, "one",
+            "removing the name should return to the folder name"
+        );
         assert!(
             !row.label.contains("My Tab"),
-            "外した名前がラベルに残らないべき: {}",
+            "the removed name should not remain in the label: {}",
             row.label
         );
     }
 
-    /// 絞り込みはパスだけへの一致も拾い、空クエリでは順序を変えない。
+    /// Filtering also picks up a match on the path alone, and an empty query does not change the
+    /// order.
     #[test]
     fn filtering_matches_name_or_path_and_keeps_order_on_ties() {
         let rows = vec![
@@ -435,7 +473,7 @@ mod tests {
             },
         ];
 
-        // 空クエリ: 順序据え置き。
+        // Empty query: the order is kept.
         let unfiltered = filter_rows("", &rows);
         assert_eq!(
             unfiltered
@@ -445,13 +483,17 @@ mod tests {
             vec!["alpha".to_string(), "readme".to_string()],
         );
 
-        // "notes" は 2 行目のパスにだけ一致する。
+        // "notes" matches only the path of the second row.
         let filtered = filter_rows("notes", &rows);
-        assert_eq!(filtered.len(), 1, "パスだけに一致する行も拾うべき");
+        assert_eq!(
+            filtered.len(),
+            1,
+            "a row that matches only on the path should be picked up too"
+        );
         assert_eq!(filtered[0].name, "readme");
     }
 
-    /// タブがもう無い（閉じられた）同一性を渡すと `None`。
+    /// Passing an identity whose tab is gone (closed) gives `None`.
     #[test]
     fn resolve_open_returns_none_for_a_tab_that_is_gone() {
         let state = create_test_state();

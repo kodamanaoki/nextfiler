@@ -1,13 +1,14 @@
-//! UI スレッド単位の初期化とメッセージループ（#798）。
+//! Per-UI-thread initialization and the message loop (#798).
 //!
-//! 多窓化以前は `MainWindow` が OLE / GDI+ の初期化とメッセージループを抱えていた。どちらも
-//! **スレッドの物**であって窓の物ではない——2 枚目の窓を建てるときに `OleInitialize` を
-//! もう一度呼ぶ形にはできない。ここへ分け、`main` は `init()` → 窓を建てる →
-//! `run_message_loop()` の順に呼ぶ。
+//! Before multi-window, `MainWindow` held the OLE / GDI+ initialization and the message loop. Both
+//! belong to **the thread**, not to a window — it cannot be a form where `OleInitialize` is called
+//! once more when the second window is built. They are split out here, and `main` calls `init()` →
+//! build the windows → `run_message_loop()` in that order.
 //!
-//! 全窓は同じスレッドで 1 本のループから配送される。窓ごとにスレッドを持つ設計は採らない
-//! （`WindowState` と共有 `Arc` の全面 `Send` 化が要り、得るものが無い）。代償として
-//! 窓 A の UI スレッド停止（`Path::exists()` の SMB ブロック等）は窓 B も止める。
+//! All windows are dispatched from a single loop on the same thread. A design with a thread per
+//! window is not adopted (it would require making `WindowState` and the shared `Arc`s fully `Send`,
+//! and gains nothing). As a cost, a UI-thread stall of window A (an SMB block in `Path::exists()`,
+//! etc.) stops window B too.
 
 use crate::presentation::key_event_filter::KeyEventFilter;
 use std::collections::HashMap;
@@ -16,32 +17,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, MSG, TranslateMessage,
 };
 
-/// スレッド単位の初期化の所有権。`Drop` で `init` と対称に解放する。
+/// Ownership of the per-thread initialization. `Drop` releases it symmetrically to `init`.
 ///
-/// 解放は**メッセージループが抜けた後**（全窓が壊れた後）でなければならない。窓が生きている
-/// 間に OLE を落とすとクリップボードや D&D が壊れる。`main` はこのガードを窓より長く生かす
-/// （変数の宣言順）。
+/// The release must come **after the message loop has exited** (after all windows are destroyed).
+/// Shutting OLE down while windows are alive breaks the clipboard and D&D. `main` keeps this guard
+/// alive longer than the windows (by the declaration order of variables).
 pub struct UiThreadGuard {
-    /// UI スレッドで `OleInitialize` に成功したか。終了時の `OleUninitialize` を
-    /// このスレッドが OLE 初期化を所有している場合だけ呼ぶために保持する。
+    /// Whether `OleInitialize` succeeded on the UI thread. Held so that `OleUninitialize` at exit
+    /// is called only when this thread owns the OLE initialization.
     ole_initialized: bool,
-    /// GDI+ の初期化トークン（#675 の角丸描画用）。終了時に同一スレッドで解放する。
-    /// 初期化に失敗した場合は `None`（角丸描画が効かないだけで動作は続く）。
+    /// The GDI+ initialization token (for the rounded-corner drawing of #675). Released on the same
+    /// thread at exit. `None` if initialization failed (only the rounded-corner drawing stops
+    /// working; the operation continues).
     gdiplus_token: Option<crate::presentation::gdiplus::GdiplusToken>,
 }
 
-/// UI スレッドを初期化する。**窓を建てる前に 1 回**呼ぶ。
+/// Initializes the UI thread. Call it **once before building any window**.
 pub fn init() -> UiThreadGuard {
-    // UIスレッドで OLE を初期化する。OleInitialize は STA COM（CoInitializeEx）の
-    // 上位互換であり、WM_CREATE 内の SHCreateItemFromParsingName 等のシェルAPIに加え、
-    // RegisterDragDrop（OleInitialize が前提）も成立させる。
+    // Initialize OLE on the UI thread. OleInitialize is a superset of STA COM (CoInitializeEx), and
+    // in addition to shell APIs such as SHCreateItemFromParsingName in WM_CREATE it also makes
+    // RegisterDragDrop (which presupposes OleInitialize) work.
     let hr = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
     let ole_initialized = hr.is_ok();
     if !ole_initialized {
         log::warn!("OleInitialize failed on UI thread: {:?}", hr);
     }
 
-    // 角丸バックプレートを GDI+ で描くため、最初の描画より前に初期化する (#675)。
+    // Initialize before the first drawing, because the rounded-corner backplate is drawn with GDI+
+    // (#675).
     let gdiplus_token = crate::presentation::gdiplus::startup();
 
     UiThreadGuard {
@@ -52,42 +55,45 @@ pub fn init() -> UiThreadGuard {
 
 impl Drop for UiThreadGuard {
     fn drop(&mut self) {
-        // 初期化と同一の UI スレッドで GDI+ / OLE を解放する（`init` の startup /
-        // OleInitialize と対称）。GDI+ は描画が終わってから、OLE より先に落とす。
+        // Release GDI+ / OLE on the same UI thread as the initialization (symmetric to the startup
+        // / OleInitialize in `init`). GDI+ is shut down after drawing has finished, and before OLE.
         if let Some(token) = self.gdiplus_token.take() {
             crate::presentation::gdiplus::shutdown(token);
         }
-        // OleInitialize が成功した（このスレッドが OLE 初期化を所有する）場合のみ呼ぶ。
-        // クリップボードのフラッシュ（#872）は `WindowState` が生きている `WM_DESTROY`
-        // （`handle_wm_destroy`）で所有判定つきに済ませてある。
+        // Call it only when OleInitialize succeeded (this thread owns the OLE initialization). The
+        // clipboard flush (#872) has already been done, with an ownership check, in `WM_DESTROY`
+        // (`handle_wm_destroy`) while `WindowState` is alive.
         if self.ole_initialized {
             unsafe { windows::Win32::System::Ole::OleUninitialize() };
         }
     }
 }
 
-/// メッセージループ。最後の窓が `PostQuitMessage` するまで回る。
+/// The message loop. Runs until the last window calls `PostQuitMessage`.
 ///
-/// キーフィルター（`KeyEventFilter`）は主窓 1 枚に紐づく（`GWLP_USERDATA` から
-/// `WindowState` を引く）ので、**メッセージの宛先の主窓ごとに 1 つ**持つ。宛先は
-/// `GetAncestor(msg.hwnd, GA_ROOT)` で、台帳（`window_registry`）に載っている窓だけが対象
-/// ——モードレスダイアログ（ジョブ一覧）の下にフォーカスがあるときは素通しする（従来も
-/// `process_keydown` のフォーカス判定で素通ししていた）。例外はフローティングプレビュー
-/// （#1443）で、オーナーの主窓のフィルターへ渡す。
+/// The key filter (`KeyEventFilter`) is tied to one main window (it looks up `WindowState` from
+/// `GWLP_USERDATA`), so one is held **per main window that is the message's destination**. The
+/// destination is `GetAncestor(msg.hwnd, GA_ROOT)`, and only windows listed in the ledger
+/// (`window_registry`) are targets — when the focus is under a modeless dialog (the job list), it
+/// is passed through (as before, `process_keydown`'s focus check also passed it through). The
+/// exception is the floating preview (#1443), which is handed to the filter of the owner's main
+/// window.
 pub fn run_message_loop() {
     let mut filters: HashMap<isize, KeyEventFilter> = HashMap::new();
     unsafe {
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).into() {
-            // 壊れた窓のフィルターを捨てる。台帳より多いときだけ走査する（窓が閉じた直後の
-            // 1 回だけで、通常のメッセージでは比較 1 回で済む）。
+            // Discard the filters of destroyed windows. Scan only when there are more than in the
+            // ledger (only once right after a window closes; for ordinary messages one comparison
+            // suffices).
             if filters.len() > super::window_registry::count() {
                 filters.retain(|&raw, _| {
                     super::window_registry::contains(HWND(raw as *mut std::ffi::c_void))
                 });
             }
-            // フローティングプレビュー（#1443）は台帳に載らないので、オーナーの主窓へ読み替える。
-            // 読み替えないと別窓の中のキーは `F3`・送り・`/` のどれにも届かない。
+            // The floating preview (#1443) is not listed in the ledger, so it is reread as the
+            // owner's main window. Without rereading, keys inside the separate window reach none of
+            // `F3`, advance and `/`.
             let root = crate::presentation::components::preview_window::key_root(GetAncestor(
                 message.hwnd,
                 GA_ROOT,
@@ -100,20 +106,23 @@ pub fn run_message_loop() {
                     continue;
                 }
             }
-            // ホイールはフォーカスを持つ窓へ届くが、タブバーはフォーカスを取らないので
-            // 帯の上で回しても永久に届かない。カーソル下がタブバーのときだけ宛先を
-            // 振り替える（#1257）。他コントロールの経路はそのまま。
+            // The wheel is delivered to the window that has the focus, but the tab bar does not
+            // take the focus, so turning it over the band never gets through. Only when the cursor
+            // is over the tab bar is the destination redirected (#1257). The route for other
+            // controls is unchanged.
             crate::presentation::components::tab_control::retarget_wheel(&mut message);
-            // プレビューペインも同じ理由でフォーカスを取らないことがある（画像を見ている間は
-            // 一覧にフォーカスが残る）。カーソル下がペインならそちらへ振り替える（#1362）。
+            // The preview pane too may not take the focus, for the same reason (while looking at an
+            // image the focus stays on the file list). If the cursor is over the pane, redirect to
+            // it (#1362).
             crate::presentation::components::preview_host::retarget_wheel(&mut message);
-            // ジョブ一覧（#2019）はモードレスなので、`Tab` の巡回と `Esc` の取り消しは
-            // ここで `IsDialogMessageW` を通さないと一切効かない（進捗ダイアログで両方
-            // 効かないのはこれが無いため）。宛先が一覧とその子のときだけ通す。
+            // The job list (#2019) is modeless, so `Tab` cycling and `Esc` canceling do not work at
+            // all unless they pass through `IsDialogMessageW` here (this is why neither works in
+            // the progress dialog). It is passed through only when the destination is the list or
+            // its children.
             if crate::presentation::dialogs::job_list_dialog::pretranslate(&message) {
                 continue;
             }
-            // 完了時アクションのカウントダウン（#1460）も同じ理由のモードレス窓。
+            // The finish-action countdown (#1460) is also a modeless window, for the same reason.
             if crate::presentation::dialogs::finish_action_countdown_dialog::pretranslate(&message)
             {
                 continue;

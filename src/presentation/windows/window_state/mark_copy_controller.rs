@@ -1,42 +1,48 @@
-//! 逆ペインへのマーク転写（#1459 M3, Directory Opus の Select SOURCETODEST / DESTTOSOURCE 相当）。
+//! Copying marks to the opposite pane (#1459 M3, the equivalent of Directory Opus's Select
+//! SOURCETODEST / DESTTOSOURCE).
 //!
-//! アクティブペインのマーク（表示中のチェック行）の**名前**を、逆ペインの同名の表示中の行へ
-//! マークとして写す（逆方向も同じ経路で扱う）。照合キーは名前——ペイン間ではパスが指す実体が
-//! 違い、Google Drive / Box ではパスが項目 ID なので照合キーにできない。名前の同一性は
-//! 両ペインの FS の厳しい方（[`NameEquivalence::stricter`]）に従い、キーは
-//! [`NameEquivalence::name_key`] を通す（判定側で独自に大文字小文字を畳まない、#970 の規約）。
+//! Copies the **names** of the active pane's marks (the checked displayed rows) as marks onto the
+//! same-named displayed rows of the opposite pane (the reverse direction is handled by the same
+//! route). The check key is the name — between panes the real entity the path points at differs,
+//! and in Google Drive / Box the path is an item ID, so it cannot be the check key. The identity of
+//! names follows the stricter of the two panes' FS ([`NameEquivalence::stricter`]), and the key
+//! goes through [`NameEquivalence::name_key`] (the deciding side does not fold case on its own,
+//! the convention of #970).
 //!
-//! 転写先は**加算**（既存のマークは外さない。他のマーク系コマンドと同じ意味論）。転写先で
-//! 即時フィルターに隠れた行と `..` はマークしない（表示中の行だけ）。転写元で隠れている
-//! チェックも含めない（モデルが今持つチェックだけ）。
+//! The destination is **additive** (existing marks are not removed; the same semantics as the other
+//! mark commands). Rows hidden by the instant filter at the destination and `..` are not marked
+//! (only displayed rows). Checks hidden at the source are not included either (only the checks the
+//! model currently holds).
 
 use super::{StatusUiController, WindowState};
 use crate::presentation::components::toast_notification::ToastOptions;
 use crate::presentation::utils::is_non_folder_listing;
 use std::collections::HashSet;
 
-/// マークを転写する向き。
+/// The direction in which marks are copied.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MarkCopyDirection {
-    /// アクティブペイン → 逆ペイン（Select SOURCETODEST 相当）。
+    /// Active pane → opposite pane (the equivalent of Select SOURCETODEST).
     ToOther,
-    /// 逆ペイン → アクティブペイン（Select DESTTOSOURCE 相当）。
+    /// Opposite pane → active pane (the equivalent of Select DESTTOSOURCE).
     FromOther,
 }
 
 pub struct MarkCopyController;
 
 impl MarkCopyController {
-    /// `mark-copy-to-other` / `mark-copy-from-other` の入口。
+    /// The entrance of `mark-copy-to-other` / `mark-copy-from-other`.
     ///
-    /// 断る条件（この順、いずれもトーストで知らせ何も変えない）:
-    /// 1. ペインが 2 未満
-    /// 2. どちらかのペインの現在パスが実フォルダーでない一覧（`is_non_folder_listing`、#2289。PC のようなファイルシステムでない Shell も含む #2298）
-    /// 3. 転写元にマークが 0 件
+    /// Refusal conditions (in this order; each reports by toast and changes nothing):
+    /// 1. Fewer than 2 panes
+    /// 2. Either pane's current path is a list that is not a real folder (`is_non_folder_listing`,
+    ///    #2289. A Shell that is not a file system, such as This PC, is included too; #2298)
+    /// 3. 0 marks at the source
     ///
-    /// 成功時は転写先で名前が一致した表示中の行数（既にマーク済みの行も含む）を、0 件でも
-    /// トーストで知らせる（効いていないように見えるのを避ける、フォルダー比較マークと同じ）。
-    /// アクティブペインは切り替えない。
+    /// On success, the number of displayed rows whose names matched at the destination (rows
+    /// already marked included) is reported by toast even when it is 0 (to avoid it looking as if
+    /// nothing took effect, the same as the folder comparison mark). The active pane is not
+    /// switched.
     pub fn copy_marks(state: &mut WindowState, direction: MarkCopyDirection) {
         if state.ui.pane_manager.panes.len() < 2 {
             Self::toast(
@@ -52,9 +58,9 @@ impl MarkCopyController {
             MarkCopyDirection::FromOther => (other_index, active_index),
         };
 
-        // 名前で写す操作なので、どちらかが合成ビュー（検索結果等）だと別フォルダーの同名
-        // ファイルが並び、意図しない行まで広がる（folder_compare_controller と同じ理由・
-        // 同じ述語）。
+        // This operation copies by name, so if either is a synthetic view (search results, etc.)
+        // same-named files from different folders line up and it spreads to unintended rows (the
+        // same reason and the same predicate as folder_compare_controller).
         if is_non_folder_listing(state.ui.pane_manager.panes[active_index].get_current_path())
             || is_non_folder_listing(state.ui.pane_manager.panes[other_index].get_current_path())
         {
@@ -81,8 +87,8 @@ impl MarkCopyController {
             return;
         }
 
-        // 名前照合の同一性規則は両ペインの FS 能力から決める（#970）。ペインごとに別の FS を
-        // 開いていることがあるため両方見る。
+        // The identity rule for name checking is decided from both panes' FS capabilities (#970).
+        // Each pane may have a different FS open, so both are looked at.
         let case = state.ui.pane_manager.panes[active_index]
             .get_current_fs()
             .name_equivalence()
@@ -133,7 +139,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    /// 名前だけを持つ `MockListView` を組む。`checked` は先頭 `..` を除いた（0 始まりの）行番号。
+    /// Builds a `MockListView` that has only names. `checked` is the row number (0-based) excluding
+    /// the leading `..`.
     fn lv_with_names(names: &[&str], checked: &[usize]) -> Box<MockListView> {
         let items: Vec<FileItem> = names
             .iter()
@@ -166,7 +173,8 @@ mod tests {
         state
     }
 
-    /// 指定ペインのカレントを合成ビュー（ここではセクション見出し）へ進める（#2289）。
+    /// Advances the specified pane's current location to a synthetic view (here a section heading)
+    /// (#2289).
     fn navigate_pane_to_section(state: &mut WindowState, pane_index: usize) {
         state.ui.pane_manager.panes[pane_index]
             .active_tab_mut()
@@ -188,7 +196,7 @@ mod tests {
             Some(lv_with_names(&["a.txt"], &[0]));
         assert_eq!(state.ui.pane_manager.panes.len(), 1);
         MarkCopyController::copy_marks(&mut state, MarkCopyDirection::ToOther);
-        // 断ったのでマークは変わらない。
+        // It refused, so the marks do not change.
         let names = state.ui.pane_manager.panes[0]
             .active_tab()
             .list_view
@@ -215,11 +223,15 @@ mod tests {
             .as_ref()
             .unwrap()
             .checked_names();
-        assert!(dst_names.is_empty(), "合成ビューが絡むときは何も写さない");
+        assert!(
+            dst_names.is_empty(),
+            "nothing is copied when a synthetic view is involved"
+        );
     }
 
-    /// ファイルシステムでない Shell（PC）も「実フォルダーでない一覧」として断る（#2298）。
-    /// 並ぶのはドライブで、その名前を実フォルダーの名前と突き合わせる意味が無い。
+    /// A Shell that is not a file system (This PC) is also refused as "a list that is not a real
+    /// folder" (#2298). What line up are drives, and there is no point in matching their names
+    /// against the names of real folders.
     #[test]
     fn refuses_a_non_filesystem_shell_location() {
         let mut state = dual_pane_state();
@@ -242,7 +254,10 @@ mod tests {
             .as_ref()
             .unwrap()
             .checked_names();
-        assert!(dst_names.is_empty(), "PC が絡むときは何も写さない");
+        assert!(
+            dst_names.is_empty(),
+            "nothing is copied when This PC is involved"
+        );
     }
 
     #[test]
@@ -261,11 +276,14 @@ mod tests {
             .as_ref()
             .unwrap()
             .checked_names();
-        assert!(dst_names.is_empty(), "転写元が 0 件のときは何も写さない");
+        assert!(
+            dst_names.is_empty(),
+            "nothing is copied when the source has 0 marks"
+        );
     }
 
-    /// 名前で写る（#1459 M3）。アクティブペイン（0）のマーク `a.txt` を逆ペイン（1）へ写すと、
-    /// 同名の表示中の行がチェックされる。アクティブペインは切り替わらない。
+    /// It copies by name (#1459 M3). Copying the active pane's (0) mark `a.txt` to the opposite
+    /// pane (1) checks the same-named displayed row. The active pane is not switched.
     #[test]
     fn copies_by_name_to_the_other_pane() {
         let mut state = dual_pane_state();
@@ -287,11 +305,12 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.active_pane_index(),
             active_before,
-            "アクティブペインは切り替えない"
+            "the active pane must not be switched"
         );
     }
 
-    /// 逆方向（#1459 M3）。逆ペイン（1）のマークをアクティブペイン（0）へ写す。
+    /// The reverse direction (#1459 M3). Copies the opposite pane's (1) marks to the active pane
+    /// (0).
     #[test]
     fn copies_by_name_from_the_other_pane() {
         let mut state = dual_pane_state();
@@ -311,9 +330,9 @@ mod tests {
         assert_eq!(dst_names, vec!["b.txt".to_string()]);
     }
 
-    /// 両ペインの FS の厳しい方（[`NameEquivalence::stricter`]）に従う（#970）。逆ペインが
-    /// 大小を区別する FS（`Exact`）を開いているときは、`A.TXT` → `a.txt` を一致させない
-    /// （`MockFileSystem` の既定 `IgnoreCase` のままでは両方が一致してしまう）。
+    /// It follows the stricter of the two panes' FS ([`NameEquivalence::stricter`]) (#970). When
+    /// the opposite pane has an FS that distinguishes case (`Exact`) open, `A.TXT` → `a.txt` is not
+    /// matched (with `MockFileSystem`'s default `IgnoreCase` as it is, both would match).
     #[test]
     fn copies_under_the_stricter_equivalence() {
         let mut state = dual_pane_state();
@@ -344,7 +363,7 @@ mod tests {
             .checked_names();
         assert!(
             dst_names.is_empty(),
-            "厳しい方（Exact）が勝つので `A.TXT` と `a.txt` は一致しない"
+            "the stricter one (Exact) wins, so `A.TXT` and `a.txt` do not match"
         );
     }
 }

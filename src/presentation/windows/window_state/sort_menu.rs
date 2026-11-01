@@ -1,26 +1,30 @@
-//! 並べ替えの基準と昇降を選ぶポップアップ（#1480）。
+//! A popup for choosing the sort criterion and the direction (#1480).
 //!
-//! 表示メニューの「並べ替え」（`IDM_VIEW_SORT_MENU`）とコマンドパレットの `sort-menu` から開く。
-//! 基準 5 つ（名前・サイズ・更新日時・作成日時・種類）と昇降 2 つを、今の並びにチェックを付けて
-//! 並べる。候補をメニューバーへ平置きすると表示メニューが伸びるので、文字コード指定（#1361）と
-//! 同じく選ぶと開くポップアップへ載せてある。メタデータ（#1385）の 6 基準（撮影日時・画像サイズ・
-//! タイトル・アーティスト・アルバム・ページ数）はサブメニュー「メタデータ」に入れる（#2571）。平置きすると
-//! 番号付きラベル（`numbered_label`）の `&1`〜`&9` が足りなくなるため。末尾には多段ソート（#1462）の
-//! サブメニュー「次の基準で並べ替え」（副キーの 5 基準＋メタデータのサブメニュー＋区切り＋解除）が付く。
-//! 副キーに含まれる基準にチェックが付く。
+//! Opened from "Sort By" in the View menu (`IDM_VIEW_SORT_MENU`) and from `sort-menu` in the
+//! command palette. It lines up the 5 criteria (name, size, modified time, created time, type) and
+//! the 2 directions, with a check on the current order. Laying the candidates flat on the menu bar
+//! would stretch the View menu, so, like the character-encoding choice (#1361), they are put in a
+//! popup that opens on choosing. The 6 criteria of the metadata (#1385) (date taken, image
+//! dimensions, title, artist, album, page count) go into the submenu "Metadata" (#2571), because
+//! laid flat the `&1` to `&9` of the numbered labels (`numbered_label`) would run short. At the
+//! end comes the multi-level sort (#1462) submenu "Then Sort By" (the 5 criteria of the secondary
+//! key + the metadata submenu + a separator + clear). The criteria included in the secondary key
+//! get a check.
 //!
-//! # 選んだ項目は既存のディスパッチへ合流する
+//! # The chosen item merges into the existing dispatch
 //!
-//! ここではソートを適用しない。選ばれたコマンド id は [`popup_host::forward_as_command`] で
-//! `WM_COMMAND` として投函し、メニューバー・パレット・`[keybindings]` と同じ
-//! `command_handler/view.rs` の `IDM_VIEW_SORT_*` の腕（→ `ViewSettingsController::request_sort`、
-//! 列ヘッダーと共通）へ流す。経路を増やさないための選択。
+//! Sorting is not applied here. The chosen command id is posted as `WM_COMMAND` through
+//! [`popup_host::forward_as_command`] and flows into the `IDM_VIEW_SORT_*` arm of
+//! `command_handler/view.rs` (→ `ViewSettingsController::request_sort`, shared with the column
+//! header), the same as the menu bar, the palette and `[keybindings]`. The choice is made so as not
+//! to add a route.
 //!
-//! # 借用の区間割り（#1725）
+//! # Division of the borrow into sections (#1725)
 //!
-//! 開くのはコマンドの投函先（`AppMessage::ShowPopupMenu`）で、[`popup_host::with_state`] が
-//! メニューのモーダルループを跨いで借用を「開く前 / メニュー中 / 閉じた後」に割る。メニューの
-//! 組み立ては開く前の区間で現在のソートを値で読んで行い、閉じた後の区間は投函だけをする。
+//! It is opened by the command's posting target (`AppMessage::ShowPopupMenu`), and
+//! [`popup_host::with_state`] divides the borrow across the menu's modal loop into "before
+//! opening / during the menu / after closing". The menu is assembled in the before-opening section
+//! by reading the current sort by value, and the after-closing section only posts.
 
 use super::popup_host::{self, PopupRequest};
 use super::{ViewSettingsController, WindowState};
@@ -31,39 +35,40 @@ use crate::presentation::components::menu_builder::{MenuBuilder, MenuIconStyle, 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use windows::Win32::Foundation::HWND;
 
-/// ポップアップの 1 行。
+/// One row of the popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
-    /// 選べる項目。
+    /// A selectable item.
     Item {
-        /// 投函するコマンド id（`IDM_VIEW_SORT_*`）。
+        /// The command id to post (`IDM_VIEW_SORT_*`).
         id: usize,
-        /// ラベルの i18n キー（コマンドレジストリの `name_key`）。
+        /// The i18n key of the label (the command registry's `name_key`).
         label_key: &'static str,
-        /// 今の並びがこの項目か。
+        /// Whether the current order is this item.
         checked: bool,
     },
-    /// 区切り線。
+    /// A separator line.
     Separator,
-    /// サブメニュー（#2571 の「メタデータ」、#1462 の「次の基準で並べ替え」）。中の行の番号は 1 から振り直す。
+    /// A submenu ("Metadata" of #2571, "Then Sort By" of #1462). The numbers of the rows inside are
+    /// restarted from 1.
     Submenu {
-        /// 見出しの i18n キー。
+        /// The i18n key of the heading.
         label_key: &'static str,
         entries: Vec<Entry>,
     },
 }
 
-/// 並びの表の 1 要素。
+/// One element of the layout table.
 enum Slot {
-    /// コマンド id（`IDM_VIEW_SORT_*`）の項目。
+    /// An item of a command id (`IDM_VIEW_SORT_*`).
     Item(usize),
-    /// 区切り線。
+    /// A separator line.
     Separator,
-    /// サブメニュー（見出しの i18n キー, 中の並び）。
+    /// A submenu (the i18n key of the heading, the layout inside).
     Submenu(&'static str, &'static [Slot]),
 }
 
-/// メタデータの基準（`MetadataField::ALL` の順＝列の順）。
+/// The metadata criteria (in the order of `MetadataField::ALL` = the column order).
 const METADATA_LAYOUT: [Slot; 6] = [
     Slot::Item(menu::IDM_VIEW_SORT_DATE_TAKEN),
     Slot::Item(menu::IDM_VIEW_SORT_DIMENSIONS),
@@ -73,7 +78,7 @@ const METADATA_LAYOUT: [Slot; 6] = [
     Slot::Item(menu::IDM_VIEW_SORT_PAGES),
 ];
 
-/// メタデータの副キー（`MetadataField::ALL` の順）。
+/// The metadata secondary keys (in the order of `MetadataField::ALL`).
 const THEN_METADATA_LAYOUT: [Slot; 6] = [
     Slot::Item(menu::IDM_VIEW_SORT_THEN_DATE_TAKEN),
     Slot::Item(menu::IDM_VIEW_SORT_THEN_DIMENSIONS),
@@ -83,7 +88,7 @@ const THEN_METADATA_LAYOUT: [Slot; 6] = [
     Slot::Item(menu::IDM_VIEW_SORT_THEN_PAGES),
 ];
 
-/// 並びの順（5 基準 → メタデータのサブメニュー → 区切り → 昇降）。
+/// The layout order (5 criteria → the metadata submenu → a separator → the directions).
 const LAYOUT: [Slot; 9] = [
     Slot::Item(menu::IDM_VIEW_SORT_NAME),
     Slot::Item(menu::IDM_VIEW_SORT_SIZE),
@@ -96,7 +101,8 @@ const LAYOUT: [Slot; 9] = [
     Slot::Item(menu::IDM_VIEW_SORT_DESCENDING),
 ];
 
-/// 副キーのサブメニューの並び（5 基準 → メタデータのサブメニュー → 区切り → 解除）。
+/// The layout of the secondary-key submenu (5 criteria → the metadata submenu → a separator →
+/// clear).
 const THEN_LAYOUT: [Slot; 8] = [
     Slot::Item(menu::IDM_VIEW_SORT_THEN_NAME),
     Slot::Item(menu::IDM_VIEW_SORT_THEN_SIZE),
@@ -108,8 +114,8 @@ const THEN_LAYOUT: [Slot; 8] = [
     Slot::Item(menu::IDM_VIEW_SORT_CLEAR_SECONDARY),
 ];
 
-/// `layout` を、`ctx` に対するコマンドレジストリの `checked` 述語でチェックを決めた行へ展開する。
-/// サブメニューは再帰で展開する。
+/// Expands `layout` into rows whose checks are decided by the command registry's `checked`
+/// predicate against `ctx`. Submenus are expanded recursively.
 fn layout_entries(layout: &[Slot], ctx: &CommandContext) -> Vec<Entry> {
     layout
         .iter()
@@ -131,17 +137,19 @@ fn layout_entries(layout: &[Slot], ctx: &CommandContext) -> Vec<Entry> {
         .collect()
 }
 
-/// 今のソート（`None` はビュー未初期化）からポップアップの行を組む。
+/// Builds the popup's rows from the current sort (`None` is an uninitialized view).
 ///
-/// チェックは、メニュー / パレットの表示と食い違わないよう、コマンドレジストリの `checked`
-/// 述語をそのまま呼んで決める（比較規則を 2 か所に持たない）。
+/// The checks are decided by calling the command registry's `checked` predicate as it is, so that
+/// they do not disagree with the menu / palette display (the comparison rule is not held in two
+/// places).
 fn entries(sort: Option<SortSpec>) -> Vec<Entry> {
     let ctx = CommandContext {
         sort,
         ..Default::default()
     };
     let mut rows = layout_entries(&LAYOUT, &ctx);
-    // 多段ソート（#1462）。基準・昇降の後に区切りを挟んでサブメニューを置く。
+    // The multi-level sort (#1462). After the criteria and directions, a separator is put in and
+    // the submenu is placed.
     rows.push(Entry::Separator);
     rows.push(Entry::Submenu {
         label_key: "sort-menu-then",
@@ -150,8 +158,9 @@ fn entries(sort: Option<SortSpec>) -> Vec<Entry> {
     rows
 }
 
-/// `rows` を `builder` へ積む。番号は区切りを除いた通し番号で、サブメニューの中は 1 から振り直す。
-/// サブメニューの見た目は親のスタイルが使われる（`MenuBuilder::add_submenu`）。
+/// Adds `rows` to `builder`. The numbers are running numbers excluding separators, and inside a
+/// submenu they restart from 1. A submenu's look uses the parent's style
+/// (`MenuBuilder::add_submenu`).
 fn append_entries(mut builder: MenuBuilder, rows: Vec<Entry>) -> Option<MenuBuilder> {
     let mut number = 0;
     for entry in rows {
@@ -177,12 +186,12 @@ fn append_entries(mut builder: MenuBuilder, rows: Vec<Entry>) -> Option<MenuBuil
     Some(builder)
 }
 
-/// 並べ替えのポップアップを開く。選ばれた項目は `WM_COMMAND` として投函する。
+/// Opens the sort popup. The chosen item is posted as `WM_COMMAND`.
 ///
 /// # Safety
 ///
-/// UI スレッドから呼ぶこと。`window` はメインウィンドウで、`GWLP_USERDATA` に有効な
-/// `WindowState`（または null）が載っていること。
+/// Call it from the UI thread. `window` is the main window, and `GWLP_USERDATA` must hold a valid
+/// `WindowState` (or null).
 pub unsafe fn open(window: HWND) {
     unsafe {
         popup_host::with_state(
@@ -191,7 +200,7 @@ pub unsafe fn open(window: HWND) {
                 let anchor = popup_host::active_list_anchor(state, window);
                 let sort = ViewSettingsController::current_sort(state);
                 let Some(builder) = build_menu(state, sort) else {
-                    log::warn!("並べ替えのポップアップを作れなかった");
+                    log::warn!("could not build the sort popup");
                     return None;
                 };
                 Some(PopupRequest::new(builder, window, anchor))
@@ -201,7 +210,7 @@ pub unsafe fn open(window: HWND) {
     }
 }
 
-/// 行をポップアップへ積む。番号は区切りを除いた通し番号。
+/// Adds the rows to the popup. The numbers are running numbers excluding separators.
 fn build_menu(state: &WindowState, sort: Option<SortSpec>) -> Option<MenuBuilder> {
     let theme = &state.ui.theme_state.theme;
     let builder = MenuBuilder::new_popup()
@@ -232,7 +241,7 @@ mod tests {
         SortRole::Metadata(MetadataField::PageCount),
     ];
 
-    /// 直下の項目だけ（サブメニューの中は見ない）。
+    /// Only the direct items (the inside of submenus is not looked at).
     fn top_items(entries: &[Entry]) -> Vec<(usize, bool)> {
         entries
             .iter()
@@ -243,7 +252,7 @@ mod tests {
             .collect()
     }
 
-    /// サブメニューの中も再帰で集めた全項目。
+    /// All the items, collected recursively including the inside of submenus.
     fn items(entries: &[Entry]) -> Vec<(usize, bool)> {
         entries
             .iter()
@@ -255,7 +264,7 @@ mod tests {
             .collect()
     }
 
-    /// `entries` 直下のサブメニュー（見出しキーで引く）。
+    /// The submenu directly under `entries` (looked up by the heading key).
     fn submenu_of(entries: &[Entry], key: &str) -> Vec<Entry> {
         entries
             .iter()
@@ -263,10 +272,10 @@ mod tests {
                 Entry::Submenu { label_key, entries } if *label_key == key => Some(entries.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("サブメニュー {key} がある"))
+            .unwrap_or_else(|| panic!("the submenu {key} exists"))
     }
 
-    /// (サイズ, 降順) なら「サイズ」と「降順」だけにチェックが付く。
+    /// With (size, descending), only "Size" and "Descending" get a check.
     #[test]
     fn entries_check_the_current_role_and_direction() {
         let checked: Vec<usize> = items(&entries(Some(SortSpec::single(SortRole::Size, true))))
@@ -280,13 +289,14 @@ mod tests {
         );
     }
 
-    /// ビュー未初期化（`None`）ではどの項目にもチェックを付けない。
+    /// With an uninitialized view (`None`), no item gets a check.
     #[test]
     fn entries_are_unchecked_without_a_view() {
         assert!(items(&entries(None)).iter().all(|(_, checked)| !*checked));
     }
 
-    /// 全基準 × 昇降で、チェックはレジストリの `checked` 述語（メニュー / パレットの表示）と一致する。
+    /// Over all criteria × directions, the checks match the registry's `checked` predicates (the
+    /// menu / palette display).
     #[test]
     fn entries_match_the_registry_check_predicates() {
         for role in ALL_ROLES {
@@ -298,12 +308,12 @@ mod tests {
                 };
                 for (id, checked) in items(&entries(sort)) {
                     if id == menu::IDM_VIEW_SORT_CLEAR_SECONDARY {
-                        // 解除は動詞でありチェック状態を持たない。
+                        // Clear is a verb and has no check state.
                         continue;
                     }
                     let predicate = command_registry::by_id(id)
                         .and_then(|c| c.checked)
-                        .expect("並べ替えの項目は checked 述語を持つ");
+                        .expect("a sort item has a checked predicate");
                     assert_eq!(
                         checked,
                         predicate(&ctx),
@@ -314,8 +324,9 @@ mod tests {
         }
     }
 
-    /// トップ側の 13 のラジオ項目（メタデータのサブメニュー内を含む。副キーのサブメニューは除く）が
-    /// ちょうど 1 回ずつ並び、メタデータと昇降の間、昇降とサブメニューの間に区切りが入る。
+    /// The 13 radio items on the top side (including those inside the metadata submenu; the
+    /// secondary-key submenu is excluded) are listed exactly once each, and separators go between
+    /// the metadata and the directions, and between the directions and the submenu.
     #[test]
     fn entries_list_every_sort_radio_once() {
         let listed = entries(None);
@@ -343,11 +354,11 @@ mod tests {
         assert_eq!(
             listed.iter().filter(|e| **e == Entry::Separator).count(),
             2,
-            "メタデータと昇降の間、昇降とサブメニューの間"
+            "between the metadata and the directions, and between the directions and the submenu"
         );
     }
 
-    /// メタデータのサブメニューは 6 フィールドが列の順（`MetadataField::ALL`）で並ぶ。
+    /// The metadata submenu lists the 6 fields in column order (`MetadataField::ALL`).
     #[test]
     fn metadata_submenu_lists_six_fields_in_column_order() {
         let ids: Vec<usize> = top_items(&submenu_of(&entries(None), "sort-menu-metadata"))
@@ -368,24 +379,24 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
-    /// トップの番号付き行（項目とサブメニュー）は 9 以下。10 行目以降は `numbered_label` が
-    /// 番号を付けないので、キーボードで選べなくなる。
+    /// The top level's numbered rows (items and submenus) are 9 or fewer. From the 10th row on,
+    /// `numbered_label` attaches no number, so they could no longer be chosen from the keyboard.
     #[test]
     fn top_level_numbered_rows_fit_in_nine() {
         let numbered = entries(None)
             .iter()
             .filter(|e| !matches!(e, Entry::Separator))
             .count();
-        assert!(numbered <= 9, "番号付き行が {numbered} 行ある");
+        assert!(numbered <= 9, "there are {numbered} numbered rows");
     }
 
-    /// 「次の基準で並べ替え」サブメニューの行（取り出せなければ失敗）。
+    /// The rows of the "Then Sort By" submenu (fails if they cannot be taken out).
     fn then_rows(sort: Option<SortSpec>) -> Vec<Entry> {
         submenu_of(&entries(sort), "sort-menu-then")
     }
 
-    /// サブメニューは 5 基準 → メタデータのサブメニュー（6 件）→ 区切り → 解除の順で、
-    /// トップ側には「メタデータ」と「次の基準」の 2 つだけ載る。
+    /// The submenu goes in the order 5 criteria → the metadata submenu (6 items) → a separator →
+    /// clear, and only two submenus, "Metadata" and "Then Sort By", appear on the top side.
     #[test]
     fn then_submenu_lists_five_roles_separator_and_clear() {
         let rows = then_rows(None);
@@ -414,7 +425,7 @@ mod tests {
         );
         assert!(
             matches!(rows.get(5), Some(Entry::Submenu { .. })),
-            "5 基準の次がメタデータのサブメニュー"
+            "the metadata submenu follows the 5 criteria"
         );
         assert_eq!(
             ids,
@@ -432,10 +443,11 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, Entry::Submenu { .. }))
             .count();
-        assert_eq!(submenus, 2, "メタデータと次の基準");
+        assert_eq!(submenus, 2, "Metadata and Then Sort By");
     }
 
-    /// 副キーに含まれる基準だけがチェックされ、主キーの基準・既存 7 項目のチェックは変わらない。
+    /// Only the criteria included in the secondary key are checked, and the primary key's
+    /// criterion and the checks of the existing 7 items do not change.
     #[test]
     fn then_submenu_checks_only_secondary_roles() {
         let spec = SortSpec::single(SortRole::Type, true)
@@ -452,7 +464,7 @@ mod tests {
                 menu::IDM_VIEW_SORT_THEN_SIZE,
                 menu::IDM_VIEW_SORT_THEN_MODIFIED
             ],
-            "主キー（種類）は副キーのチェックに出ない"
+            "the primary key (type) does not appear in the secondary-key checks"
         );
         let top: Vec<usize> = top_items(&entries(Some(spec)))
             .into_iter()
@@ -462,11 +474,11 @@ mod tests {
         assert_eq!(
             top,
             vec![menu::IDM_VIEW_SORT_TYPE, menu::IDM_VIEW_SORT_DESCENDING],
-            "既存 7 項目のチェックは主キーだけで決まる"
+            "the checks of the existing 7 items are decided by the primary key alone"
         );
     }
 
-    /// 副キーがメタデータのとき、チェックはメタデータのサブメニューの中に出る。
+    /// When the secondary key is metadata, the check appears inside the metadata submenu.
     #[test]
     fn then_submenu_checks_metadata_secondary_inside_its_submenu() {
         let spec = SortSpec::single(SortRole::Name, false)
@@ -474,7 +486,7 @@ mod tests {
         let rows = then_rows(Some(spec));
         assert!(
             top_items(&rows).iter().all(|(_, c)| !*c),
-            "直下の基本 5 基準にはチェックが付かない"
+            "the 5 basic criteria directly under get no check"
         );
         let checked: Vec<usize> = items(&submenu_of(&rows, "sort-menu-metadata"))
             .into_iter()

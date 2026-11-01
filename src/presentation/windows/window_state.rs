@@ -1,6 +1,6 @@
-//! ウィンドウ状態管理モジュール
+//! Window state management module
 //!
-//! このモジュールはメインウィンドウの状態管理を担当します。
+//! This module is responsible for managing the state of the main window.
 
 pub mod archive_encoding_controller;
 pub mod archive_password_controller;

@@ -1,51 +1,57 @@
-//! 表示中フォルダーの存在確認（#552）の進行状態（#1198）。
+//! The progress state of the existence check (#552) of the displayed folder (#1198).
 //!
-//! # UI スレッドで確かめないこと（実測）
+//! # Do not check on the UI thread (measured)
 //!
-//! 親より上の階層の外部削除は監視（#536/#552 の parent_watcher）では検知できないため、
-//! 表示中フォルダーが健在かを **1 秒周期の `WM_TIMER`** で確かめている。この確認が
-//! `Path::exists()`（＝`std::fs::metadata` ＝ `CreateFileW` でハンドルを開く）だったため、
-//! ネットワークドライブを表示している間じゅう UI スレッドが周期的に固まっていた（#1198）。
+//! An external deletion at a level above the parent cannot be detected by watching (the
+//! parent_watcher of #536/#552), so whether the displayed folder is still there is checked with a
+//! **`WM_TIMER` of a 1-second period**. Because this check was `Path::exists()` (=
+//! `std::fs::metadata` = opening a handle with `CreateFileW`), the UI thread froze periodically for
+//! as long as a network drive was displayed (#1198).
 //!
-//! 実機のマップネットワークドライブ（`\\NAS\Share` を `L:` へ割り当て）に 1 秒間隔で 25 回
-//! 叩いた計測では、通常 2〜3ms のところ **13.5s / 20.4s / 27.3s / 47.6s** と周期的にブロック
-//! した。対照のローカル固定ディスクでは停止しない。
+//! In a measurement hitting a real mapped network drive (`\\NAS\Share` assigned to `L:`) 25 times
+//! at 1-second intervals, where it is normally 2 to 3ms it blocked periodically for **13.5s / 20.4s
+//! / 27.3s / 47.6s**. The control, a local fixed disk, does not stall.
 //!
-//! そこで確認は 2 段構えで軽くしている:
+//! So the check is lightened in two stages:
 //!
-//! - 判定そのものを [`path_presence`] へ（`GetFileAttributesW`。同計測で全サンプル 1ms 未満）。
-//! - 周期タイマーの経路は**背景スレッドへ出し、UI スレッドは待たない**。結果は
-//!   `AppMessage::FolderExistenceProbed` として戻る。
+//! - The judgment itself goes to [`path_presence`] (`GetFileAttributesW`; under 1ms for every
+//!   sample in the same measurement).
+//! - The periodic timer's route is **sent to a background thread, and the UI thread does not
+//!   wait**. The result comes back as `AppMessage::FolderExistenceProbed`.
 //!
-//! # 積み上げないこと
+//! # Do not let them pile up
 //!
-//! 遅いドライブでは 1 秒周期より確認のほうが長くかかる。印が無いと待つだけのスレッドが際限なく
-//! 積み上がるため、**ペインごとに 1 本だけ**を許す（[`begin_probe`]）。パスではなくペインを
-//! キーにするのは、フォールバックの単位がペインであり、確認中に別の場所へ移ったペインへ
-//! 二重に投げても無駄だから。
+//! On a slow drive the check takes longer than the 1-second period. Without a mark, threads that
+//! merely wait would pile up without limit, so **only one per pane** is allowed ([`begin_probe`]).
+//! The key is the pane rather than the path because the unit of fallback is the pane, and throwing
+//! a second one at a pane that moved elsewhere during the check is wasted.
 //!
 //! [`path_presence`]: crate::presentation::utils::path_presence
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-/// 表示中フォルダーの存在確認の進行状態。表示に載る値は持たない（結果は即フォールバックに使う）。
+/// The progress state of the displayed folder's existence check. It holds no value that appears in
+/// the display (the result is used for the fallback immediately).
 #[derive(Default)]
 pub struct FolderExistenceState {
-    /// 確認中のペイン。同じペインへ重複してワーカーを起こさないための印。
+    /// The panes being checked. A mark so as not to spawn duplicate workers for the same pane.
     in_flight: Arc<Mutex<HashSet<usize>>>,
-    /// 進行中の確認に阻まれて**起こせなかった**要求のペイン（#1310 レビュー P2）。
+    /// The panes of requests that **could not be started** because they were blocked by a check in
+    /// progress (#1310 review P2).
     ///
-    /// 周期タイマーを持つローカルは次の 1 秒で拾い直せるので印は要らない。監視を持たない FS は
-    /// 「列挙が終わった直後の 1 回」しか機会が無いため、そこで弾かれた要求を覚えておかないと
-    /// **二度と確かめられない**。引換券が空いたとき（結果を受け取ったとき）に拾い直す。
+    /// A local path with a periodic timer can pick it up again in the next second, so no mark is
+    /// needed. An FS with no watching has only "the one time right after the listing ends" as its
+    /// chance, so unless the request rejected there is remembered, **it can never be checked
+    /// again**. It is picked up again when the claim ticket frees up (when the result is received).
     pending: Arc<Mutex<HashSet<usize>>>,
 }
 
-/// 進行中の確認 1 件を表す引換券。**`Drop` で印が下りる。**
+/// A claim ticket representing one check in progress. **The mark comes off on `Drop`.**
 ///
-/// 明示的な「印を下ろす」呼び出しにしないのは、スレッドを起こせなかった場合（`Builder::spawn`
-/// の失敗）にも確実に下ろすため。下ろし損ねるとそのペインは二度と確認されない。
+/// It is not made an explicit "lower the mark" call so that it is reliably lowered even when the
+/// thread could not be spawned (a `Builder::spawn` failure). If it were missed, that pane would
+/// never be checked again.
 pub(crate) struct ExistenceTicket {
     pane_index: usize,
     in_flight: Arc<Mutex<HashSet<usize>>>,
@@ -59,10 +65,11 @@ impl Drop for ExistenceTicket {
     }
 }
 
-/// `pane_index` の確認を始められるなら `spawn` を呼ぶ（**結果は待たない**）。
+/// Calls `spawn` if the check for `pane_index` can be started (**does not wait for the result**).
 ///
-/// 既に同じペインの確認が進行中なら `spawn` は呼ばれない。渡す [`ExistenceTicket`] は完了時
-/// （またはスレッドを起こせなかったとき）に落とすこと。
+/// If a check for the same pane is already in progress, `spawn` is not called. The
+/// [`ExistenceTicket`] it is given must be dropped on completion (or when the thread could not be
+/// spawned).
 pub(crate) fn begin_probe(
     state: &FolderExistenceState,
     pane_index: usize,
@@ -82,12 +89,13 @@ pub(crate) fn begin_probe(
     });
 }
 
-/// `pane_index` の確認が進行中か。
+/// Whether the check for `pane_index` is in progress.
 ///
-/// テストで「確認が**起きていない**こと」を観測するための入口。印は [`begin_probe`] が呼び出し
-/// スレッドで立て、ワーカーが引換券を落とすまで下りないので、ワーカーを待たせておけば
-/// 「起きた／起きていない」を競合なしで見分けられる（チャネルへの到着を待たない判定は、
-/// 速いマシンでだけ緑になる）。
+/// An entry point for observing in tests that "the check **did not happen**". The mark is raised by
+/// [`begin_probe`] on the calling thread and does not come off until the worker drops the claim
+/// ticket, so if the worker is kept waiting, "happened / did not happen" can be told apart without
+/// a race (a judgment that does not wait for arrival on a channel turns green only on a fast
+/// machine).
 #[cfg(test)]
 pub(crate) fn is_in_flight(state: &FolderExistenceState, pane_index: usize) -> bool {
     state
@@ -97,14 +105,14 @@ pub(crate) fn is_in_flight(state: &FolderExistenceState, pane_index: usize) -> b
         .unwrap_or(false)
 }
 
-/// 起こせなかった確認要求を覚えておく（#1310 レビュー P2）。
+/// Remembers a check request that could not be started (#1310 review P2).
 pub(crate) fn mark_pending(state: &FolderExistenceState, pane_index: usize) {
     if let Ok(mut set) = state.pending.lock() {
         set.insert(pane_index);
     }
 }
 
-/// 覚えていた要求を **1 回だけ**取り出す。真なら呼び出し側が確認を起こし直す。
+/// Takes out the remembered request **only once**. If true, the caller starts the check again.
 pub(crate) fn take_pending(state: &FolderExistenceState, pane_index: usize) -> bool {
     state
         .pending
@@ -113,7 +121,7 @@ pub(crate) fn take_pending(state: &FolderExistenceState, pane_index: usize) -> b
         .unwrap_or(false)
 }
 
-/// 起こせなかった要求が覚えられているか（テスト用の観測点）。
+/// Whether a request that could not be started is remembered (an observation point for tests).
 #[cfg(test)]
 pub(crate) fn is_pending(state: &FolderExistenceState, pane_index: usize) -> bool {
     state
@@ -132,7 +140,7 @@ mod tests {
         let state = FolderExistenceState::default();
         let mut held = None;
 
-        // 1 本目は起きる。引換券を持ったままにする＝確認中。
+        // The first one starts. Keep holding the claim ticket = checking.
         let mut spawned = 0;
         begin_probe(&state, 0, |t| {
             spawned += 1;
@@ -140,17 +148,17 @@ mod tests {
         });
         assert_eq!(spawned, 1);
 
-        // 同じペインへの 2 本目は起きない。
+        // A second one for the same pane does not start.
         let mut spawned2 = 0;
         begin_probe(&state, 0, |_| spawned2 += 1);
         assert_eq!(spawned2, 0);
 
-        // 別ペインは独立に起きる。
+        // A different pane starts independently.
         let mut spawned3 = 0;
         begin_probe(&state, 1, |_| spawned3 += 1);
         assert_eq!(spawned3, 1);
 
-        // 引換券を落とせば印が下り、同じペインを再び確認できる。
+        // Dropping the claim ticket lowers the mark, and the same pane can be checked again.
         drop(held);
         let mut spawned4 = 0;
         begin_probe(&state, 0, |_| spawned4 += 1);
