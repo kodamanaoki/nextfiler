@@ -1190,8 +1190,8 @@ struct ViewState {
     /// [`SelectionManager::check_epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::check_epoch).
     /// Replacing the list, applying a differential update, filtering and sorting also involve
     /// writes to the check set, so the version advances and the cache is naturally invalidated when
-    /// the content changes. It is not used when there are no marks (the fallback to the one cursor row)
-    /// (see [`ItemListView::selection_summary`]).
+    /// the content changes. It is not used when there are no marks (the fallback to the one cursor
+    /// row) (see [`ItemListView::selection_summary`]).
     selection_summary_cache: Option<(u64, crate::presentation::utils::SelectionSummary)>,
     /// The progress state of column width overrides and column resizing (#834).
     columns: ColumnState,
@@ -3882,10 +3882,11 @@ fn ensure_filter_focus(state: &mut ViewState) {
             return;
         }
         if let Some(first_sel) = state.selection.selected_indices().first().copied() {
-            // 可視の既存選択へフォーカスのみ寄せる（選択は変えない）。
+            // Move only the focus to the existing visible selection (the selection is unchanged).
             Some((first_sel, false))
         } else {
-            // 可視選択が無い: 先頭の可視行（`..` 以外を優先）を単独選択＋フォーカス。
+            // No visible selection: single-select the first visible row (preferring non-`..`)
+            // and focus it.
             let idx = (0..count)
                 .find(|&i| {
                     model
@@ -3910,7 +3911,8 @@ fn ensure_filter_focus(state: &mut ViewState) {
     }
 }
 
-/// 現在ハイライト選択中のノードハンドル（ツリーモードのみ。フラット/未選択は `None`）。
+/// The node handle of the currently highlighted selection (tree mode only; `None` for flat mode
+/// or no selection).
 fn current_selected_node(state: &ViewState) -> Option<usize> {
     let idx = state.selection.current()?;
     state
@@ -3920,25 +3922,29 @@ fn current_selected_node(state: &ViewState) -> Option<usize> {
         .and_then(|t| t.node_at_visible(idx))
 }
 
-/// 構造変更（子追加・展開・折り畳み・取り外し）後に、変更前の選択ノードを新しい表示 index へ
-/// 追従させる。ツリーは index で選択を保持するため、子の挿入で index がズレると別ノードを
-/// 選択してしまうのを防ぐ（ネイティブ TreeView の HTREEITEM 安定選択の代替）。
+/// After a structural change (child added, expanded, collapsed, detached), makes the node that was
+/// selected before the change follow to its new display index. The tree keeps its selection by
+/// index, so without this an index shift caused by inserting children would select a different
+/// node (a substitute for the native TreeView's stable HTREEITEM selection).
 ///
-/// **不可視になった場合は据え置かない**（PR #1825 レビュー P2）。据え置くと、その index へ
-/// 繰り上がってきた**別のノード**が選択された状態になる——範囲外なら `set_count` が落とすので、
-/// 畳んだ結果ちょうど収まるときだけ静かに別ノードへ移り、`Shift+F10` や矢印の対象もそちらへ
-/// 変わる。着地の決め方は [`TreeItemModel::selection_landing`] が持つ（最寄りの可視祖先）。
+/// **When the node becomes invisible, the selection is not left in place** (PR #1825 review P2).
+/// Leaving it would select the **other node** that moved up into that index — `set_count` drops
+/// it if it is out of range, so only when the collapsed result happens to still fit does the
+/// selection quietly move to another node, and the target of `Shift+F10` and the arrow keys
+/// changes with it. How the landing is decided belongs to [`TreeItemModel::selection_landing`]
+/// (the nearest visible ancestor).
 ///
-/// 折りたたみの経路はここへ全部集まる——▼ の glyph クリック（`on_tree_toggle` の
-/// `select == false`）・`collapse_node`・`collapse_all_nodes`（#1752）・`reset_node_children`。
-/// ここで直さないと、同じ規則を経路の数だけ書くことになる。
+/// All collapse routes converge here — the ▼ glyph click (`select == false` in `on_tree_toggle`),
+/// `collapse_node`, `collapse_all_nodes` (#1752), and `reset_node_children`. If it is not fixed
+/// here, the same rule would have to be written once per route.
 ///
-/// **着地したノードを `TreeUiState::last_selected_node` にも同期する**（PR #1825 再レビュー）。
-/// ここはプログラム的な着地なので、[`ItemListView::select_node`] と同じく通知の基準を進めて
-/// おく必要がある。置き去りにすると、glyph クリックの直後に同じ `WM_LBUTTONDOWN` の末尾で
-/// 走る [`notify_tree_select_if_changed`] が、着地した祖先と古い記録の差を**ユーザーの選択
-/// 変更**と読んで `ILVN_TREE_SELECTION_CHANGED` を送り、「選択（ナビ）を変えない」はずの
-/// glyph クリックでアクティブペインがその祖先へ移動する（実機で確認）。
+/// **The landed node is also synced to `TreeUiState::last_selected_node`** (PR #1825 re-review).
+/// This is a programmatic landing, so, as with [`ItemListView::select_node`], the notification
+/// baseline must be advanced. If it is left behind, [`notify_tree_select_if_changed`], which runs
+/// at the end of the same `WM_LBUTTONDOWN` right after the glyph click, reads the difference
+/// between the landed ancestor and the old record as a **user selection change** and sends
+/// `ILVN_TREE_SELECTION_CHANGED`, so a glyph click that is supposed to leave the selection
+/// (navigation) alone moves the active pane to that ancestor (confirmed on a real machine).
 fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
     let Some(node) = node else {
         return;
@@ -3953,7 +3959,8 @@ fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
             state.selection.select_single(landing.index);
             state.tree.last_selected_node = Some(landing.node);
         }
-        // 可視の祖先が 1 つも無い（ルートごと消えた等）。古い index を残すくらいなら捨てる。
+        // There is no visible ancestor at all (e.g. the whole root vanished). Better to drop the
+        // old index than to keep it.
         None => {
             state.selection.clear_selection();
             state.tree.last_selected_node = None;
@@ -3961,12 +3968,15 @@ fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
     }
 }
 
-/// 項目 `index` の領域だけを `InvalidateRect` して部分再描画する（不可視なら Win32 がクリップ）。
-/// アイコン解決反映（List の index キー / Tree の node キー）と hover のフェード（#682）で共用する。
+/// Partially repaints only the area of item `index` with `InvalidateRect` (Win32 clips it if it is
+/// invisible). Shared by applying resolved icons (List's index key / Tree's node key) and the
+/// hover fade (#682).
 ///
-/// 幾何は `renderer` の口（[`renderer::item_rect`] → [`renderer::item_extent_rect`]）から採る。
-/// **塗る幅・判定する幅・無効化する幅を同じ式に揃えるため**で、ここだけ独自に持つと、帯の側の
-/// 見た目が 1 行単位で変わったときに列より右が静かに更新されなくなる（#1933）。
+/// The geometry is taken from the `renderer` entry points ([`renderer::item_rect`] →
+/// [`renderer::item_extent_rect`]). This is **to keep the painted width, the hit-tested width and
+/// the invalidated width on the same expression**; if only this function had its own, then when
+/// the band's appearance changes per row, the area right of the columns would silently stop being
+/// updated (#1933).
 fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
     let Some(invalid) = item_invalid_rect(
         state.mode,
@@ -3983,14 +3993,16 @@ fn invalidate_item(hwnd: HWND, state: &ViewState, index: usize) {
     }
 }
 
-/// 選択・フォーカスの変更（#1695）を無効化へ落とす。**表示が変わった項目の矩形だけ**を
-/// `InvalidateRect` し、全面へ倒れているときだけクライアント全体を無効化する。
+/// Turns a selection / focus change (#1695) into invalidation. It calls `InvalidateRect` on **only
+/// the rects of the items whose display changed**, and invalidates the whole client area only
+/// when the change has fallen back to a full repaint.
 ///
-/// 項目の矩形へ余裕（`renderer::overlay_bleed`）は足さない。矩形の外へはみ出して描かれるのは
-/// 隅バッジ（#887）だけで、**それは描く側の門番 `item_touches` が項目に余裕を足して判定する**
-/// ため、隣の項目のバッジはこの矩形に掛かった時点で描き直される。両側で足すと、グリッドでは
-/// 1 セルの無効化が周囲 8 セルを巻き込むぶんだけ無駄になる。選択の面・選択枠・フォーカス枠は
-/// いずれも行/セル矩形の内側に収まる（`renderer::draw_rows` の `bg`）。
+/// No margin (`renderer::overlay_bleed`) is added to the item rect. The only thing drawn outside
+/// the rect is the corner badge (#887), and **the drawing side's gatekeeper `item_touches` adds
+/// the margin to the item when it decides**, so a neighbor's badge is redrawn as soon as it
+/// touches this rect. Adding it on both sides would be wasteful in the grid, where invalidating
+/// one cell would drag in the 8 surrounding cells. The selection surface, selection frame and
+/// focus frame all fit inside the row / cell rect (`bg` in `renderer::draw_rows`).
 fn invalidate_changes(hwnd: HWND, state: &ViewState, changes: &ItemChanges) {
     match changes {
         ItemChanges::None => {}
@@ -4005,26 +4017,31 @@ fn invalidate_changes(hwnd: HWND, state: &ViewState, changes: &ItemChanges) {
     }
 }
 
-/// [`invalidate_item`] が渡す矩形。空（面積 0）になるなら `None`。
+/// The rect that [`invalidate_item`] passes. `None` if it is empty (area 0).
 ///
-/// `InvalidateRect` から切り離してあるのは、**空矩形が黙って無視される**ため。幾何を間違えても
-/// 症状は「再描画されない」だけで、エラーにもパニックにもならない。ここを純関数にしておけば
-/// モードごとの矩形をテストで固定できる。
+/// It is separated from `InvalidateRect` because **an empty rect is silently ignored**. Even if
+/// the geometry is wrong, the only symptom is "no repaint" — no error and no panic. Keeping this
+/// a pure function lets the tests pin down the rect for each mode.
 ///
-/// **幾何そのものは持たない。** 行かセルかは [`renderer::item_rect`]、幅は
-/// [`renderer::item_extent_rect`] が決め、ここが足すのは**列ヘッダー下へのクランプと
-/// `Rect` → `RECT` 変換だけ**。塗り（`renderer::draw_rows`）・門番（`renderer::item_touches`）と
-/// 同じ式を通るので、交互行色（#1430）の帯のように列より右へ広がるものを敷いても、無効化だけが
-/// 列の合計幅で止まることがない（#1933）。
+/// **It holds no geometry itself.** Whether it is a row or a cell is decided by
+/// [`renderer::item_rect`] and the width by [`renderer::item_extent_rect`]; what this adds is
+/// **only the clamp below the column header and the `Rect` → `RECT` conversion**. It goes through
+/// the same expression as the paint (`renderer::draw_rows`) and the gatekeeper
+/// (`renderer::item_touches`), so even if something that extends right of the columns, like the
+/// alternating-row-color (#1430) band, is laid down, only the invalidation never stops at the
+/// total column width (#1933).
 ///
-/// クランプはモードで分けない。グリッドは列ヘッダーを出さない（`build_grid_metrics` の
-/// `header_height` は常に 0）ので `max` は素通りし、仮に出すようになればクランプが要る側になる。
+/// The clamp is not split by mode. The grid shows no column header (`header_height` in
+/// `build_grid_metrics` is always 0), so `max` passes through, and if it ever did show one, the
+/// grid would be the side that needs the clamp.
 ///
-/// 受け取るのは**ビューの塗り色 `alternating_fill`**（設定オフとハイコントラストで `None`）で、
-/// 帯を敷くモードかどうかの解決は中で [`renderer::view_stripe_color`] に任せる。呼び出し側が
-/// 解決した色を受ける形にすると、`view_stripe_color` を通し忘れた呼び出し元が 1 つ増えただけで
-/// **グリッドのセルがクライアント幅へ広がる**（1 セルの無効化がそのセル行全部を巻き込む）。
-/// `renderer::item_touches` も自分の中で解決しており、判断の置き場所を揃えてある。
+/// What it receives is **the view's fill color `alternating_fill`** (`None` when the setting is
+/// off and in high contrast), and deciding whether the mode lays a band is left to
+/// [`renderer::view_stripe_color`] inside. If it took a color already resolved by the caller,
+/// just one more caller that forgot to go through `view_stripe_color` would make **the grid cell
+/// widen to the client width** (invalidating one cell would drag in the whole cell row).
+/// `renderer::item_touches` also resolves it inside itself, so the place of the decision is
+/// aligned.
 fn item_invalid_rect(
     mode: ViewMode,
     layouter: &Layouter,
@@ -4038,7 +4055,7 @@ fn item_invalid_rect(
         renderer::item_rect(mode, layouter, index)?,
         client_width,
     );
-    // 列ヘッダーの下から始める（ヘッダーの下へ潜り込んだ行は隠れている）。
+    // Start below the column header (a row that slipped under the header is hidden).
     let invalid = RECT {
         left: rect.x,
         top: rect.y.max(header_height),
@@ -4048,17 +4065,19 @@ fn item_invalid_rect(
     (invalid.bottom > invalid.top && invalid.right > invalid.left).then_some(invalid)
 }
 
-/// hover のフェードに関わっている項目（入場中・退場中）をまとめて部分再描画する（#682）。
+/// Partially repaints together the items involved in the hover fade (fading in and fading out)
+/// (#682).
 fn invalidate_fading(hwnd: HWND, state: &ViewState, keys: [Option<usize>; 2]) {
     for index in keys.into_iter().flatten() {
         invalidate_item(hwnd, state, index);
     }
 }
 
-/// hover 対象を `hot` へ移し、フェードを開始（または即時反映）する（#682）。
+/// Moves the hover target to `hot` and starts the fade (or applies it immediately) (#682).
 ///
-/// 変化が無ければ何もしない。変化したら入場・退場の両方を部分再描画し、フェードするなら
-/// コマ送りタイマーを張る。アニメーション無効・ハイコントラストでは 1 コマも回さず終端へ落とす。
+/// Does nothing if nothing changed. If it changed, partially repaints both the fading-in and the
+/// fading-out items, and arms the frame-step timer if it fades. With animation disabled or in
+/// high contrast, it runs no frame at all and drops straight to the end state.
 fn set_hover_target(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     let before = state.hover.fade.keys();
     if !state.hover.fade.set_target(hot) {
@@ -4074,7 +4093,7 @@ fn set_hover_target(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     invalidate_fading(hwnd, state, state.hover.fade.keys());
 }
 
-/// フェードのコマ送りタイマーを張る（既に進行中なら何もしない）。
+/// Arms the fade's frame-step timer (does nothing if it is already running).
 fn arm_hover_fade(hwnd: HWND, state: &mut ViewState) {
     if !state.hover.fade.is_animating() {
         stop_hover_fade(hwnd, state);
@@ -4089,7 +4108,8 @@ fn arm_hover_fade(hwnd: HWND, state: &mut ViewState) {
     }
 }
 
-/// フェードのコマ送りタイマーを落とす。収束したら必ず通り、CPU を焼き続けないようにする。
+/// Kills the fade's frame-step timer. Always passed through once it converges, so the CPU is not
+/// kept burning.
 fn stop_hover_fade(hwnd: HWND, state: &mut ViewState) {
     if state.hover.clock.is_running() {
         state.hover.clock.stop();
@@ -4099,7 +4119,7 @@ fn stop_hover_fade(hwnd: HWND, state: &mut ViewState) {
     }
 }
 
-/// フェードを 1 コマ進める（`WM_TIMER`）。収束したらタイマーを止める。
+/// Advances the fade by one frame (`WM_TIMER`). Stops the timer once it converges.
 fn on_hover_fade_tick(hwnd: HWND) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
@@ -4113,8 +4133,9 @@ fn on_hover_fade_tick(hwnd: HWND) {
     }
 }
 
-/// カーソルがビューを離れたら `WM_MOUSELEAVE` を受け取れるよう `TrackMouseEvent` を購読する
-/// （未購読時のみ）。hover を確実に消すための前提（#731）。
+/// Subscribes with `TrackMouseEvent` so that `WM_MOUSELEAVE` is received when the cursor leaves
+/// the view (only when not yet subscribed). A prerequisite for reliably clearing the hover
+/// (#731).
 fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
     if state.hover.mouse_tracking {
         return;
@@ -4130,10 +4151,12 @@ fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
     }
 }
 
-/// hover 行を `hot` へ更新し、変化した行（旧・新）だけ部分再描画する（#731）。同一なら何もしない。
+/// Updates the hover row to `hot` and partially repaints only the rows that changed (old and new)
+/// (#731). Does nothing if it is the same.
 ///
-/// 行が変わったらインフォチップ（#896）を畳み、新しい行の上なら表示待ちタイマーを張り直す。
-/// 同一行内でマウスが動いただけでは張り直さない（滞留判定が永久にリセットされないように）。
+/// When the row changes, dismisses the info tip (#896) and, if the mouse is over the new row,
+/// re-arms the show-wait timer. Mouse movement within the same row does not re-arm it (so the
+/// dwell detection is not reset forever).
 fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     if hot == state.hover.fade.target() {
         return;
@@ -4147,12 +4170,15 @@ fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     set_hover_target(hwnd, state, hot);
 }
 
-/// 右ボタンの押下を保留した（右ドラッグ #590 / マウスジェスチャ #1436）まま動かさずに離されたとき、
-/// 通常の右クリックとしてコンテキストメニューを出す。キャプチャは呼び出し側が放しておく。
+/// When a right-button press that was held pending (right drag #590 / mouse gesture #1436) is
+/// released without moving, shows the context menu as an ordinary right click. The caller has
+/// released the capture.
 ///
-/// `grabbed`（押下行）があれば単独選択する。載せる座標は押下点 `start`（スクリーン座標。
-/// 理由は `WM_RBUTTONUP` の #1742 の注記）。保留中はキャプチャで `WM_RBUTTONUP` を受けており
-/// `DefWindowProc` では出ないので、`WM_CONTEXTMENU` を自分へ送る（既定処理で親へ上がる）。
+/// If there is a `grabbed` row (the pressed row), single-selects it. The coordinates it carries
+/// are the press point `start` (screen coordinates; the reason is the #1742 note at
+/// `WM_RBUTTONUP`). While pending, `WM_RBUTTONUP` is received through the capture and
+/// `DefWindowProc` does not produce the menu, so it sends `WM_CONTEXTMENU` to itself (the default
+/// handling carries it up to the parent).
 fn open_context_menu_at_press(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
     if let Some(grabbed) = grabbed {
         if let Some(state) = unsafe { state_mut(hwnd) } {
@@ -4172,16 +4198,18 @@ fn open_context_menu_at_press(hwnd: HWND, start: POINT, grabbed: Option<usize>) 
     }
 }
 
-/// サムネイル（#1435）の到着を待っているインフォチップ。届いたときに同じ内容で出し直すために控える。
+/// The info tip that is waiting for its thumbnail (#1435) to arrive. Noted so it can be shown
+/// again with the same content when the thumbnail arrives.
 struct ShownTip {
-    /// チップの項目の安定 ID。
+    /// The stable ID of the tip's item.
     source_id: usize,
     content: InfoTipContent,
-    /// 出したときのアンカー（スクリーン座標）。出し直しでチップが動かないよう同じ点を使う。
+    /// The anchor (screen coordinates) when it was shown. The same point is used so the tip does
+    /// not move when it is shown again.
     anchor: POINT,
 }
 
-/// インフォチップ（#896）を畳み、表示待ち・自動消灯タイマーも止める。
+/// Dismisses the info tip (#896) and also stops the show-wait and auto-dismiss timers.
 fn cancel_info_tip(hwnd: HWND, state: &mut ViewState) {
     unsafe {
         let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
@@ -4191,10 +4219,10 @@ fn cancel_info_tip(hwnd: HWND, state: &mut ViewState) {
     state.tip_shown = None;
 }
 
-/// 表示待ちタイマーの発火。カーソル直下の行を測り直してインフォチップを出す（#896）。
+/// The show-wait timer fires. Re-measures the row under the cursor and shows the info tip (#896).
 ///
-/// タイマーを張ってから発火までの間にカーソルがビュー外へ出た／別の行へ移ったケースがあるため、
-/// hover 行を信じずここで取り直して突き合わせる。
+/// Between arming the timer and its firing, the cursor may have left the view or moved to another
+/// row, so it does not trust the hover row and instead re-fetches and cross-checks it here.
 fn show_info_tip(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), INFOTIP_TIMER_ID);
@@ -4202,8 +4230,9 @@ fn show_info_tip(hwnd: HWND) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
     };
-    // マウスジェスチャ（#1436）の追跡中は軌跡チップが同じ窓を使っている。追跡中に一覧が
-    // 更新されると hover の張り直しで表示待ちが起きうるので、ここで出さない。
+    // While a mouse gesture (#1436) is being tracked, the trail chip uses the same window. If the
+    // list is updated during tracking, re-arming the hover can trigger a show-wait, so it is not
+    // shown here.
     if state.gesture.is_some() {
         return;
     }
@@ -4223,8 +4252,9 @@ fn show_info_tip(hwnd: HWND) {
     if unsafe { GetCursorPos(&mut anchor) }.is_err() {
         return;
     }
-    // 画像・動画ならサムネイルを添える（#1435）。手元にあれば最初から絵付きで、無ければ
-    // テキストだけで出して親へ生成を頼む（届いたら `apply_tip_thumbnail` が出し直す）。
+    // For an image or video, attach a thumbnail (#1435). If one is at hand, show it with the
+    // picture from the start; if not, show text only and ask the parent to generate it
+    // (`apply_tip_thumbnail` shows it again when it arrives).
     let source_id = state.model.as_deref().and_then(|m| m.stable_id(index));
     let (image, request) = match source_id {
         Some(sid) => info_tip::plan_tip_image(
@@ -4233,7 +4263,7 @@ fn show_info_tip(hwnd: HWND) {
         ),
         None => (None, false),
     };
-    // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
+    // The popup's owner must be a top-level window (this view is a child window).
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (palette, dpi) = (state.tip_palette, state.dpi);
     state
@@ -4257,11 +4287,13 @@ fn show_info_tip(hwnd: HWND) {
     });
     state.pending_tip_thumb = Some((index, sid));
     state.tip_requested.ask(sid);
-    // 親は同期で `take_pending_tip_thumbnail` を呼ぶ（`state` の借用はここまでで終わっている）。
+    // The parent calls `take_pending_tip_thumbnail` synchronously (the borrow of `state` ends
+    // here).
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TIP_THUMBNAIL_WANTED);
 }
 
-/// 現在のカーソル位置がビュー内なら直下の行インデックスを、ビュー外なら `None` を返す（#731）。
+/// Returns the index of the row under the cursor if the current cursor position is inside the
+/// view, or `None` if it is outside (#731).
 fn cursor_hot_index(hwnd: HWND, state: &ViewState) -> Option<usize> {
     let mut pt = POINT::default();
     let inside = unsafe {
@@ -4278,8 +4310,8 @@ fn cursor_hot_index(hwnd: HWND, state: &ViewState) -> Option<usize> {
         .flatten()
 }
 
-/// マウス移動（`WM_MOUSEMOVE`）で hover 行を追跡する（#731）。カーソルがビューを離れたときに
-/// hover を消せるよう、`WM_MOUSELEAVE` を購読しておく。
+/// Tracks the hover row on mouse movement (`WM_MOUSEMOVE`) (#731). Subscribes to `WM_MOUSELEAVE`
+/// so the hover can be cleared when the cursor leaves the view.
 fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
@@ -4289,30 +4321,34 @@ fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
     apply_hot(hwnd, state, hot);
 }
 
-/// レイアウタの現在位置をスクロールバーへ反映し、再描画する。
+/// Reflects the layouter's current position in the scroll bar and repaints.
 ///
-/// スクロールはカーソルを動かさないため `WM_MOUSEMOVE` が届かず、放置すると hover 背景が
-/// スクロール前の行に取り残される。`sync_scroll_pos` を通る全経路（ホイール／スクロールバー／
-/// PageDown・矢印移動の `ensure_visible`／`select_node` 等）で hover をカーソル直下へ追従させる
-/// ため、ここで一元的に hit-test し直す。カーソルがビュー外なら hover をクリアする（#731 レビュー）。
+/// Scrolling does not move the cursor, so `WM_MOUSEMOVE` does not arrive, and if left alone the
+/// hover background is left stale on the row from before the scroll. To make the hover follow to
+/// under the cursor on every route that goes through `sync_scroll_pos` (wheel / scroll bar /
+/// `ensure_visible` for PageDown and arrow movement / `select_node`, etc.), the hit test is
+/// redone here in one place. If the cursor is outside the view, the hover is cleared (#731
+/// review).
 fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
     sync_scroll_pos_inner(hwnd, state, None, &ItemChanges::Full);
 }
 
-/// スクロールだけが変わった経路（ホイール／スクロールバー／端ホバーの自動スクロール）用（#1661）。
+/// For routes where only the scroll changed (wheel / scroll bar / edge-hover auto-scroll)
+/// (#1661).
 ///
-/// 既存画素を移動量ぶんずらし、露出した帯だけを無効化する。他に映すものがある経路は
-/// [`sync_scroll_pos_changed`] を使う。
+/// Shifts the existing pixels by the amount moved and invalidates only the exposed band. Routes
+/// that have something else to show use [`sync_scroll_pos_changed`].
 fn sync_scroll_pos_scrolled(hwnd: HWND, state: &mut ViewState, prev_offset: i32) {
     sync_scroll_pos_inner(hwnd, state, Some(prev_offset), &ItemChanges::None);
 }
 
-/// 選択・フォーカスの変更でスクロールも動いたコマ（#1695）。
+/// The frame where a selection / focus change also moved the scroll (#1695).
 ///
-/// 画素ずらし（#1661）に**変わった項目の無効化**を重ねる。#1661 はこの経路を全面のまま
-/// 残していた——`apply_outcome` が変更の再描画を [`sync_scroll_pos`] の全面無効化へ委ねており、
-/// 画素ずらしだけに替えると露出した帯の外にある変更（＝移動元の行のハイライト解除）が
-/// 映らなくなるためで、`changes` が来るようになった今はその 2 つを重ねればよい。
+/// Layers the **invalidation of the changed items** on top of the pixel shift (#1661). #1661 left
+/// this route as a full repaint — `apply_outcome` leaves the repaint of changes to the full
+/// invalidation in [`sync_scroll_pos`], and switching to the pixel shift alone would stop showing
+/// changes outside the exposed band (i.e. clearing the highlight of the row that was moved away
+/// from). Now that `changes` arrives, the two can simply be layered.
 fn sync_scroll_pos_changed(
     hwnd: HWND,
     state: &mut ViewState,
@@ -4322,8 +4358,9 @@ fn sync_scroll_pos_changed(
     sync_scroll_pos_inner(hwnd, state, Some(prev_offset), changes);
 }
 
-/// [`sync_scroll_pos`] 系 3 経路の本体。`prev_offset` があれば画素ずらしを試し、ずらせたら
-/// `changes` のぶんだけを、ずらせないなら全面を無効化する。
+/// The body of the three [`sync_scroll_pos`]-family routes. If there is a `prev_offset`, tries
+/// the pixel shift; if it could shift, invalidates only the `changes`, and if not, invalidates
+/// everything.
 fn sync_scroll_pos_inner(
     hwnd: HWND,
     state: &mut ViewState,
@@ -4339,13 +4376,15 @@ fn sync_scroll_pos_inner(
     unsafe {
         SetScrollInfo(hwnd, SB_VERT, &si, true);
     }
-    // **画素をずらすのは hover の追従より前**（#1661）。`apply_hot` は変化した項目だけを無効化
-    // するが、その矩形は既にスクロール後の座標で採られている。後から `ScrollWindowEx` を呼ぶと
-    // 更新領域まで**もう一度**ずらされ、hover の描き直しが 1 スクロールぶん外れた位置に出る。
+    // **The pixel shift comes before the hover follow-up** (#1661). `apply_hot` invalidates only
+    // the changed items, but their rects are already taken in post-scroll coordinates. If
+    // `ScrollWindowEx` is called afterwards, the update region is shifted **a second time**, and
+    // the hover repaint appears at a position off by one scroll.
     //
-    // どのみち全面を描き直すコマではずらさない（ずらした画素をそのまま捨てるため）。これは
-    // **速さのためだけの分岐**で、判定を誤っても下の全面無効化へ倒れる——「ずらしてよいか」の
-    // 門番は `renderer::scroll_shift` 1 か所のままである（#1661）。
+    // In any case, it does not shift on a frame that repaints everything anyway (the shifted
+    // pixels would simply be thrown away). This is a **branch purely for speed**; a wrong decision
+    // falls to the full invalidation below — the gatekeeper for "may we shift" remains the single
+    // place `renderer::scroll_shift` (#1661).
     let shifted = !matches!(changes, ItemChanges::Full)
         && prev_offset.is_some_and(|prev| renderer::scroll_pixels(hwnd, state, prev));
     if shifted {
@@ -4363,16 +4402,18 @@ fn sync_scroll_pos_inner(
 }
 
 // ============================================================
-// 親への可視範囲通知（ロール解決の pause/resume/update_viewport 起動点）
+// Visible-range notifications to the parent (the trigger points of role resolution's
+// pause/resume/update_viewport)
 // ============================================================
 //
-// いずれの関数も親への `SendMessage` の前に `ViewState` の借用を必ず手放す。親ハンドラーが
-// `viewport_range()` / `apply_resolved_icon()` を呼んで子の `ViewState` を再借用しても、
-// 二重 `&mut` にならないようにするため。
+// Every function must release its borrow of `ViewState` before the `SendMessage` to the parent.
+// This is so that even if the parent handler calls `viewport_range()` / `apply_resolved_icon()`
+// and re-borrows the child's `ViewState`, it does not become a double `&mut`.
 
-/// クライアント座標 `(x, y)` が List ヘッダー帯のいずれかの列右端グリップ内なら、その列
-/// インデックスを返す（#834）。ヘッダー無し（Tree/Grid）・帯の外・列外は `None`。境界の
-/// 左右どちら側からでも掴める（Explorer 相当）。左端の列左境界（x=0）はリサイズ対象にしない。
+/// If the client coordinates `(x, y)` are inside the right-edge grip of any column in the List
+/// header band, returns that column's index (#834). `None` when there is no header (Tree/Grid),
+/// outside the band, or outside the columns. The boundary can be grabbed from either side
+/// (Explorer-equivalent). The left boundary of the leftmost column (x=0) is not a resize target.
 fn resize_target_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     resize_hit(
         &state.metrics.columns,
@@ -4383,15 +4424,18 @@ fn resize_target_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     )
 }
 
-/// 現在の列定義における `index` 番目の列の安定 ID（#1499）。範囲外は `None`。
+/// The stable ID of the `index`-th column in the current column definition (#1499). `None` if out
+/// of range.
 ///
-/// ヒットテストが返す**並び順 index を持ち回らない**ための変換点。index はメニューを開いている
-/// 間や通知を跨いだ先で可視カラムが変われば別の列を指す（#1440）。
+/// The conversion point that keeps the **order index returned by the hit test from being carried
+/// around**. If the visible columns change while a menu is open or across a notification, the
+/// index points to a different column (#1440).
 fn column_id_at(state: &ViewState, index: usize) -> Option<ColumnId> {
     state.metrics.columns.get(index).map(|spec| spec.column)
 }
 
-/// [`resize_target_at`] の純粋部分（テスト可能）。列右端グリップ内なら列インデックスを返す。
+/// The pure part of [`resize_target_at`] (testable). Returns the column index if inside a
+/// column's right-edge grip.
 fn resize_hit(
     columns: &[ColumnSpec],
     header_height: i32,
@@ -4413,18 +4457,20 @@ fn resize_hit(
     None
 }
 
-/// device px の列幅を 96dpi 論理 px（config 保存単位）へ戻す（#834）。最小幅でクランプする。
+/// Converts a column width in device px back to 96dpi logical px (the config storage unit)
+/// (#834). Clamps to the minimum width.
 ///
-/// **ここの下限は列共通の [`COL_MIN_WIDTH`] で、実効の下限（[`col_min_width`]）とは別物**。
-/// 保存値が壊れないための床であって、名前列の下限をここで再現はしない——名前列の固定分は
-/// DPI 非スケールの `CELL_PADDING` を含むので論理 px へ戻すと 1px 落ちることがあり、それは
-/// 復元時に `apply_width_overrides` が device px で拾い直す（#1911）。
+/// **The lower bound here is the column-common [`COL_MIN_WIDTH`], which is distinct from the
+/// effective lower bound ([`col_min_width`])**. It is a floor so that the saved value does not
+/// break, and does not reproduce the Name column's lower bound here — the Name column's fixed part
+/// includes the non-DPI-scaled `CELL_PADDING`, so converting back to logical px can lose 1px, and
+/// `apply_width_overrides` picks that up again in device px on restore (#1911).
 fn logical_width(device_width: i32, dpi: u32) -> i32 {
     (device_width * 96 / dpi as i32).max(COL_MIN_WIDTH)
 }
 
-/// 列リサイズを開始する（#834）。`col_index` 列の右端グリップを掴んだ `WM_LBUTTONDOWN` で呼ぶ。
-/// 開始 x と現在幅を控え、マウスキャプチャを取る。
+/// Starts a column resize (#834). Called on the `WM_LBUTTONDOWN` that grabbed the right-edge grip
+/// of column `col_index`. Notes the start x and the current width, and takes the mouse capture.
 fn begin_column_resize(hwnd: HWND, col_index: usize, x: i32) {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -4444,7 +4490,8 @@ fn begin_column_resize(hwnd: HWND, col_index: usize, x: i32) {
     }
 }
 
-/// 列リサイズ中の `WM_MOUSEMOVE`（#834）。開始幅＋Δを最小幅でクランプして対象列へ反映し再描画する。
+/// `WM_MOUSEMOVE` during a column resize (#834). Clamps the start width + Δ to the minimum width,
+/// applies it to the target column, and repaints.
 fn update_column_resize(hwnd: HWND, x: i32) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
@@ -4453,13 +4500,13 @@ fn update_column_resize(hwnd: HWND, x: i32) {
         return;
     };
     let Some(column) = column_id_at(state, resize.col_index) else {
-        return; // 対象列が消えた（列構成の入れ替え）。
+        return; // The target column vanished (the column set was swapped).
     };
     let min_w = col_min_width(column, state.dpi);
     let new_w = (resize.orig_width + (x - resize.start_x)).max(min_w);
     match state.metrics.columns.get_mut(resize.col_index) {
         Some(spec) if spec.width != new_w => spec.width = new_w,
-        _ => return, // 対象列消失・幅不変なら再描画不要。
+        _ => return, // No repaint needed if the target column vanished or the width is unchanged.
     }
     state.layouter.set_columns(state.metrics.columns.clone());
     unsafe {
@@ -4467,11 +4514,13 @@ fn update_column_resize(hwnd: HWND, x: i32) {
     }
 }
 
-/// 列リサイズを確定する（#834）。**変更した 1 列のみ**の現在幅を override（96dpi 論理 px）へ反映し、
-/// 同じ 1 列だけを親通知用の pending 列幅マップへ載せ、キャプチャを解放する。未変更列を載せると
-/// フォルダー個別値として固定され `resolved_column_widths` の列単位フォールバック（未指定列は
-/// グローバル既定へ）が壊れるため、必ずドラッグした列だけを保存する（部分 upsert）。確定したら
-/// `true`（呼び出し側が `ILVN_COLUMN_RESIZED` を親へ送る）。リサイズ中でなければ `false`。
+/// Commits a column resize (#834). Reflects the current width of **only the one changed column**
+/// in the override (96dpi logical px), puts only that same column into the pending column-width
+/// map for the parent notification, and releases the capture. Putting an unchanged column in
+/// would pin it as a per-folder value and break the per-column fallback of
+/// `resolved_column_widths` (unspecified columns fall to the global default), so it always saves
+/// only the dragged column (partial upsert). Returns `true` when committed (the caller sends
+/// `ILVN_COLUMN_RESIZED` to the parent), and `false` if no resize was in progress.
 fn finish_column_resize(hwnd: HWND) -> bool {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -4483,8 +4532,9 @@ fn finish_column_resize(hwnd: HWND) -> bool {
         if let Some(spec) = state.metrics.columns.get(resize.col_index) {
             let logical = logical_width(spec.width, state.dpi);
             state.columns.widths.insert(spec.column, logical);
-            // 場所列（#653）は検索専用で幅を永続化しない。それ以外の列だけ、その 1 列だけを
-            // pending に載せる（部分 upsert で未変更列のフォールバックを維持）。
+            // The "Location" column (#653) is search-only and its width is not persisted. Only for
+            // other columns, put just that one column into pending (a partial upsert keeps the
+            // fallback of unchanged columns).
             if spec.column != columns::LOCATION {
                 let column = spec.column;
                 stage_pending_widths(
@@ -4497,18 +4547,19 @@ fn finish_column_resize(hwnd: HWND) -> bool {
     unsafe {
         let _ = ReleaseCapture();
     }
-    // 手を離した。ドラッグ中に見送っていた合わせ直し（#1829）をここで張り直す。次の描画を
-    // 待たないのは、`WM_LBUTTONUP` の後に無効化が続くとは限らないため（カーソルが動かなければ
-    // hover の再描画も来ない）。設定が off なら `arm_if_dirty` が何もしない。
+    // The button was released. Re-arms the refit (#1829) that was put off during the drag. It does
+    // not wait for the next paint because an invalidation does not necessarily follow
+    // `WM_LBUTTONUP` (if the cursor does not move, no hover repaint comes either). If the setting
+    // is off, `arm_if_dirty` does nothing.
     if let Some(state) = unsafe { state_mut(hwnd) } {
         autofit::arm_if_dirty(hwnd, state);
     }
     true
 }
 
-/// 列境界の左右リサイズカーソル（`IDC_SIZEWE`）を出すべきか（#834）。リサイズ中は常に真。
-/// それ以外はカーソル現在位置を取り直し（`WM_SETCURSOR` はヒット位置を持たない）、列右端
-/// グリップ上なら真。
+/// Whether to show the left-right resize cursor (`IDC_SIZEWE`) at a column boundary (#834).
+/// Always true during a resize. Otherwise, re-fetches the current cursor position
+/// (`WM_SETCURSOR` carries no hit position) and is true if it is on a column's right-edge grip.
 fn column_resize_cursor_wanted(hwnd: HWND) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
@@ -4525,11 +4576,12 @@ fn column_resize_cursor_wanted(hwnd: HWND) -> bool {
     resize_target_at(state, pt.x, pt.y).is_some()
 }
 
-/// 利用者から見た現在のソート（[`ItemListView::current_sort`] の本体）。
+/// The current sort as the user sees it (the body of [`ItemListView::current_sort`]).
 ///
-/// 基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了までモデルの sort
-/// 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても方向が
-/// 切り替わらない（P2）。`requested` を優先し、無ければモデルの現在値を使う。
+/// The reference is "the sort the user requested last". A background sort (#540 route B) does not
+/// update the model's sort state until it completes, so looking only at the model, a re-click
+/// during a not-yet-finished async request would not toggle the direction (P2). `requested` is
+/// preferred, and the model's current value is used if there is none.
 fn current_sort_of(state: &ViewState) -> SortSpec {
     state.sort.requested.unwrap_or_else(|| {
         state
@@ -4540,16 +4592,19 @@ fn current_sort_of(state: &ViewState) -> SortSpec {
     })
 }
 
-/// 親ウィンドウへ `WM_NOTIFY` でカスタム通知コードを送る。`ViewState` は触らない。
-/// クライアント座標 `(x, y)` が列ヘッダー上なら、クリック列からソート要求を計算して
-/// `state.sort.pending` に立て `true` を返す（#540 Phase 2）。同一列（主キー）の再クリックは昇順/降順を
-/// トグルし（副キーは保つ）、別列は単一の昇順から始める。List モード（ヘッダー有り）以外・ヘッダー外なら `false`。
+/// Sends a custom notification code to the parent window with `WM_NOTIFY`. Does not touch
+/// `ViewState`.
+/// If the client coordinates `(x, y)` are on the column header, computes a sort request from the
+/// clicked column, sets it in `state.sort.pending`, and returns `true` (#540 Phase 2). Re-clicking
+/// the same column (the primary key) toggles ascending / descending (the secondary keys are kept),
+/// and a different column starts from a single ascending key. Returns `false` outside List mode
+/// (which has a header) or outside the header.
 fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32, ctrl: bool) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
     let header_h = state.metrics.header_height;
-    // ヘッダーが無い（ツリーモード）か、ヘッダー帯の外なら対象外。
+    // Not a target if there is no header (tree mode) or it is outside the header band.
     if header_h <= 0 || y < 0 || y >= header_h {
         return false;
     }
@@ -4559,12 +4614,14 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32, ctrl: bool) -> bool 
     let Some(spec) = state.metrics.columns.get(col_index) else {
         return false;
     };
-    // ソート非対応の列（場所列 #653・状態列 #1105）はヘッダークリックを無視する。
+    // Columns that do not support sorting ("Location" #653, "Status" #1105) ignore header clicks.
     let Some(role) = columns::sort_role(spec.column) else {
         return false;
     };
-    // Ctrl+クリック: 副キーの追加 / 昇降の巡回 / 解除（主キー列なら主の向き反転）。
-    // 通常クリック: 主キー列なら向きだけ反転（副キーは保つ）、他の列ならその列の単一昇順（副キー消去）。
+    // Ctrl+click: add a secondary key / cycle ascending-descending / remove (for the primary-key
+    // column, reverse the primary direction).
+    // Plain click: for the primary-key column, only reverse the direction (secondary keys are
+    // kept); for another column, that column as a single ascending key (secondary keys cleared).
     let cur = current_sort_of(state);
     let (cur_role, cur_desc) = cur.primary();
     let spec = if ctrl {
@@ -4575,41 +4632,45 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32, ctrl: bool) -> bool 
         SortSpec::single(role, false)
     };
     state.sort.pending = Some(spec);
-    // 次回のトグル基準として要求済みソートを記録する（async 完了前でも正しくトグルさせる）。
+    // Record the requested sort as the reference for the next toggle (so it toggles correctly
+    // even before the async completes).
     state.sort.requested = Some(spec);
     true
 }
 
-/// その項目を copy/move の**転送元にできない**か（#656）。
+/// Whether the item **cannot be a transfer source** for copy/move (#656).
 ///
-/// - 実体（バイトストリーム）を持たない合成コンテナ（クラウドセクションのサービスルート・
-///   SharePoint サイトノード・OneDrive プレースホルダー）
-/// - ドライブルート（`C:\` 等。Explorer 同様コピー/移動不可）
+/// - A synthetic container with no real entity (byte stream) (a cloud section's service root, a
+///   SharePoint site node, an OneDrive placeholder)
+/// - A drive root (`C:\` etc.; like Explorer, it cannot be copied / moved)
 ///
-/// `WM_LBUTTONDOWN` のドラッグ開始判定と、ピン行を OLE ドラッグに載せない判定（#1899）が
-/// 共有する。**この 2 つは同じ条件でなければならない**——ずれると「掴めるのに `CF_HDROP` に
-/// 載り、別ボリュームへ落とすとドライブ丸ごとコピーになる」行が生まれる。
+/// Shared by the drag-start decision of `WM_LBUTTONDOWN` and the decision not to put a pinned row
+/// on an OLE drag (#1899). **These two must use the same condition** — if they drift, a row is
+/// born that can be grabbed, goes onto `CF_HDROP`, and becomes a whole-drive copy when dropped on
+/// another volume.
 fn undraggable_source(path: &std::path::Path) -> bool {
     crate::presentation::utils::is_synthetic_container_path(&path.to_string_lossy())
         || (path.is_absolute() && path.parent().is_none())
 }
 
-/// ドラッグ開始をここで打ち切るか（#656 / #1899）。
+/// Whether to cut off the drag start here (#656 / #1899).
 ///
-/// 転送元にできない項目は掴ませない。ただし**ピン留めセクションの行は例外**——あちらで掴むのは
-/// 登録レコードであって参照先の実体ではないので、`C:\` やクラウドサービスのルートをピン留めして
-/// いると「ピンにはできるのに並べ替えだけできない」行が残る。
+/// An item that cannot be a transfer source is not allowed to be grabbed. However, **rows in the
+/// pinned section are an exception** — what is grabbed there is the registration record, not the
+/// real entity it refers to, so if `C:\` or a cloud service root is pinned, a row would remain
+/// that "can be pinned but only cannot be reordered".
 fn blocks_drag_start(path: &std::path::Path, pinned_row: bool) -> bool {
     !pinned_row && undraggable_source(path)
 }
 
-/// そのドラッグを OLE（`CF_HDROP` / 仮想 `IDataObject`）に載せず、手動内部 D&D へ直行させるか
-/// （#1899）。
+/// Whether to send the drag straight to the manual internal D&D without putting it on OLE
+/// (`CF_HDROP` / virtual `IDataObject`) (#1899).
 ///
-/// [`blocks_drag_start`] で例外にしたピン行がこれに当たる。載せてしまうと、ドライブルートの
-/// ピンが「`C:\` のドラッグ」として外へ出ていき、別ボリュームへ落とせばドライブ丸ごとの
-/// コピーになる。手動内部 D&D なら、宛先の解決が並べ替えか既存の門番（ルートは #1164 /
-/// 合成コンテナはソースが組めない）のどちらかに閉じる。
+/// This applies to the pinned rows made an exception in [`blocks_drag_start`]. If they were put
+/// on OLE, a drive-root pin would go out as a "drag of `C:\`", and dropping it on another volume
+/// would be a whole-drive copy. With the manual internal D&D, the destination resolution closes
+/// on either a reorder or an existing gatekeeper (roots are #1164 / a synthetic container cannot
+/// build a source).
 fn record_only_drag(path: &std::path::Path, pinned_row: bool) -> bool {
     pinned_row && undraggable_source(path)
 }
@@ -4634,13 +4695,15 @@ fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) -> LRESULT {
     }
 }
 
-/// 子ウィンドウ ID（親への `WM_NOTIFY` の `idFrom`）。ネイティブコントロールの `GetDlgCtrlID`
-/// と同じく、`close_tab` のペイン再採番（`SetWindowLongPtrW(GWLP_ID)`）にも追従するよう毎回読む。
+/// The child window ID (`idFrom` of the `WM_NOTIFY` to the parent). Like a native control's
+/// `GetDlgCtrlID`, it is read every time so it also follows the pane renumbering of `close_tab`
+/// (`SetWindowLongPtrW(GWLP_ID)`).
 fn ctrl_id_of(hwnd: HWND) -> i32 {
     unsafe { GetDlgCtrlID(hwnd) }
 }
 
-/// スクロール操作時に呼ぶ。初回は `ILVN_SCROLL_BEGIN`、毎回タイマー再設定＋`ILVN_VIEWPORT_CHANGED`。
+/// Called on a scroll operation. The first time sends `ILVN_SCROLL_BEGIN`; every time resets the
+/// timer and sends `ILVN_VIEWPORT_CHANGED`.
 fn on_scroll_activity(hwnd: HWND) {
     let begin = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -4650,7 +4713,7 @@ fn on_scroll_activity(hwnd: HWND) {
         state.scrolling = true;
         begin
     };
-    // 借用を手放してから副作用（タイマー設定・親通知）を行う。
+    // Release the borrow before the side effects (setting the timer, notifying the parent).
     unsafe {
         SetTimer(Some(hwnd), SCROLL_END_TIMER_ID, SCROLL_END_DELAY_MS, None);
     }
@@ -4661,7 +4724,7 @@ fn on_scroll_activity(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id, ILVN_VIEWPORT_CHANGED);
 }
 
-/// スクロール停止タイマー発火時に呼ぶ。`ILVN_SCROLL_END` を送る。
+/// Called when the scroll-stop timer fires. Sends `ILVN_SCROLL_END`.
 fn on_scroll_end(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), SCROLL_END_TIMER_ID) };
     {
@@ -4676,29 +4739,31 @@ fn on_scroll_end(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_SCROLL_END);
 }
 
-/// 可視範囲が変わったこと（リサイズ等のスクロール外要因）を親へ通知する。
+/// Notifies the parent that the visible range changed (from a non-scroll cause such as a resize).
 fn notify_viewport_changed(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_VIEWPORT_CHANGED);
 }
 
-/// フォーカス獲得（`WM_SETFOCUS`）を親へ通知する。
+/// Notifies the parent of gaining focus (`WM_SETFOCUS`).
 fn notify_focus_gained(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GOT_FOCUS);
 }
 
-/// フォーカス行の活性化（List / Grid のダブルクリック、または全モードの Enter）を親へ通知する。
+/// Notifies the parent of the activation of the focused row (a double click in List / Grid, or
+/// Enter in every mode).
 fn notify_activated(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_ITEM_ACTIVATED);
 }
 
-/// Backspace 押下を親へ通知する。
+/// Notifies the parent of a Backspace press.
 fn notify_backspace(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_BACKSPACE);
 }
 
-/// ツリーモードで選択ノードがユーザー操作により変わったとき、親へ `ILVN_TREE_SELECTION_CHANGED`
-/// を送る。`last_selected_node` との差分検出で重複通知を避ける。`ViewState` の借用を必ず手放して
-/// から `notify_parent` する（親ハンドラーが `selected_node` 等で再借用するため）。
+/// In tree mode, when the selected node changes through a user operation, sends
+/// `ILVN_TREE_SELECTION_CHANGED` to the parent. Avoids duplicate notifications by detecting the
+/// difference from `last_selected_node`. Always releases the borrow of `ViewState` before calling
+/// `notify_parent` (because the parent handler re-borrows it through `selected_node` etc.).
 fn notify_tree_select_if_changed(hwnd: HWND) {
     let changed = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -4726,21 +4791,23 @@ fn notify_tree_select_if_changed(hwnd: HWND) {
     }
 }
 
-/// キーによる行移動の後処理（`WM_KEYDOWN` / `ILVM_NAV_EDGE` 共通）。`ViewState` の借用を
-/// 手放した後で呼ぶこと（各 `notify_*` が再借用するため）。
+/// Post-processing after row movement by key (shared by `WM_KEYDOWN` / `ILVM_NAV_EDGE`). Call it
+/// after releasing the borrow of `ViewState` (because each `notify_*` re-borrows it).
 fn notify_after_key_nav(hwnd: HWND) {
-    // ツリー展開要求（遅延 populate）を親へ通知する。
+    // Notify the parent of the tree expand request (lazy populate).
     notify_expand_if_pending(hwnd);
-    // 展開/折りたたみ状態が変わったらツリー監視の再追従を親へ通知する (#537)。
+    // If the expanded / collapsed state changed, notify the parent to re-follow the tree watch
+    // (#537).
     notify_tree_expansion_changed_if_pending(hwnd);
-    // 矢印キーでの選択ノード移動を親へ通知（ナビゲーション駆動）。
+    // Notify the parent of the selected-node movement by arrow keys (navigation-driven).
     notify_tree_select_if_changed(hwnd);
-    // 矢印・PageUp/Down 等でスクロールし可視範囲が変わり得るため通知。
+    // Notify because arrows, PageUp/Down, etc. scroll and may change the visible range.
     notify_viewport_changed(hwnd);
 }
 
-/// `pending_expand` が立っていれば親へ `ILVN_EXPAND_NEEDED` を送る。`ViewState` の借用を
-/// 必ず手放してから呼ぶこと（親ハンドラーが `take_pending_expand` / `set_children` で再借用するため）。
+/// Sends `ILVN_EXPAND_NEEDED` to the parent if `pending_expand` is set. Always call it after
+/// releasing the borrow of `ViewState` (because the parent handler re-borrows it through
+/// `take_pending_expand` / `set_children`).
 fn notify_expand_if_pending(hwnd: HWND) {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -4753,8 +4820,9 @@ fn notify_expand_if_pending(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_EXPAND_NEEDED);
 }
 
-/// `pending_expansion_changed` が立っていれば親へ `ILVN_TREE_EXPANSION_CHANGED` を送る (#537)。
-/// `ViewState` の借用を必ず手放してから呼ぶこと（親ハンドラーが reconcile で再借用するため）。
+/// Sends `ILVN_TREE_EXPANSION_CHANGED` to the parent if `pending_expansion_changed` is set
+/// (#537). Always call it after releasing the borrow of `ViewState` (because the parent handler
+/// re-borrows it in reconcile).
 fn notify_tree_expansion_changed_if_pending(hwnd: HWND) {
     {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -4768,36 +4836,41 @@ fn notify_tree_expansion_changed_if_pending(hwnd: HWND) {
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TREE_EXPANSION_CHANGED);
 }
 
-/// 削除でフォーカス行が消えたとき、選択を移す隣接表示 index を返す (#546)。`old_pos` は
-/// 削除された行の表示位置、`count` は削除後の件数。削除位置に繰り上がった行（同じ index）を
-/// 選び、末尾削除では直前の行へ寄せる。空リストなら `None`。
+/// When the focused row disappears through a deletion, returns the neighboring display index to
+/// move the selection to (#546). `old_pos` is the display position of the deleted row and `count`
+/// is the count after the deletion. Picks the row that moved up into the deleted position (the
+/// same index), and for a deletion at the end moves to the previous row. `None` for an empty
+/// list.
 fn removal_focus_neighbor(old_pos: usize, count: usize) -> Option<usize> {
     (count > 0).then(|| old_pos.min(count - 1))
 }
 
 #[cfg(test)]
 impl ItemListView {
-    /// 交互行色（#1430）でこのビューが敷く帯の色。`None` は敷かない。
+    /// The band color this view lays for alternating row colors (#1430). `None` means no band.
     ///
-    /// **配る口を持たない設計の検査点。** 値は `Theme` が運び、`new` と `apply_theme` の
-    /// 2 か所で取り込む。そのどちらが欠けても実機では静かに壊れる（新しいタブだけ帯が
-    /// 出ない／設定を変えても再起動まで変わらない）ので、読み出しだけ試験用に開ける。
+    /// **A check point for a design with no distribution entry.** The value is carried by `Theme`
+    /// and taken in at two places, `new` and `apply_theme`. If either is missing it breaks
+    /// silently on a real machine (only new tabs show no band / changing the setting does not
+    /// take effect until restart), so only the read-out is opened up for tests.
     fn alternating_fill_for_test(&self) -> Option<COLORREF> {
         unsafe { state_mut(self.handle) }.and_then(|s| s.alternating_fill)
     }
 
-    /// 常時オートフィット（#1829）の合わせ直しの印が立っているか。
+    /// Whether the refit mark of always-autofit (#1829) is set.
     ///
-    /// **印を立てる 3 か所を個別に守るための検査点。** 内容の変化は
-    /// `always_autofit_widens_the_name_column_and_never_persists_it` が入口から幅で見られるが、
-    /// ヘッダーラベルの作り直し（ロケール切替）と非同期セルの着地（#1105）は、幅が動くとは
-    /// 限らない（同じラベル・短い状態文字列）ので外から見えない。印の有無なら、公開 API を
-    /// 叩いた結果として観測できる。
+    /// **A check point to guard the 3 places that set the mark individually.** A change in content
+    /// can be seen by width from the entry point in
+    /// `always_autofit_widens_the_name_column_and_never_persists_it`, but rebuilding the header
+    /// labels (locale switch) and the landing of an async cell (#1105) do not necessarily move the
+    /// width (same label, short status string), so they are invisible from outside. The presence of
+    /// the mark can be observed as the result of calling the public API.
     fn autofit_dirty_for_test(&self) -> bool {
         unsafe { state_mut(self.handle) }.is_some_and(|s| s.columns.autofit_dirty)
     }
 
-    /// 印を落とす（試験用）。「この操作で初めて立った」ことを言うための下ごしらえ。
+    /// Clears the mark (for tests). Preparation for asserting "it was set for the first time by
+    /// this operation".
     fn clear_autofit_dirty_for_test(&self) {
         if let Some(state) = unsafe { state_mut(self.handle) } {
             state.columns.autofit_dirty = false;
@@ -4809,11 +4882,13 @@ impl ItemListView {
 mod tests {
     use super::*;
 
-    /// #2238: 支援技術の選択要求を断るのは、複数選択できないモード（ツリー）だけ。
+    /// #2238: Only a mode that cannot multi-select (tree) refuses an assistive technology's
+    /// selection request.
     ///
-    /// MSAA / UIA の入口はモードを自分で見ず [`ViewMode::accepts_accessible_select`] を呼ぶ。
-    /// ここでモードの分岐が崩れると（一覧でも断る／ツリーでも素通す）、両方の入口がそろって
-    /// 公開した契約（`MULTISELECTABLE` / `CanSelectMultiple`）から外れる。
+    /// The MSAA / UIA entry points do not look at the mode themselves but call
+    /// [`ViewMode::accepts_accessible_select`]. If the mode branch breaks here (refusing in the
+    /// list too / letting it through in the tree too), both entry points together deviate from the
+    /// contract they published (`MULTISELECTABLE` / `CanSelectMultiple`).
     #[test]
     fn accessible_select_is_refused_only_where_selection_is_single() {
         let mut sel = SelectionManager::new();
@@ -4846,7 +4921,7 @@ mod tests {
         assert!(ViewMode::Tree.accepts_accessible_select(&sel, 5, AccessibleSelect::Take));
     }
 
-    /// #2294: スクロールマーカーの色トークンが `Palette` へ写っていること。
+    /// #2294: The scroll marker's color token is mapped into `Palette`.
     #[test]
     fn palette_carries_search_marker_fill_from_tokens() {
         let tokens = ColorTokens::default();
@@ -4854,17 +4929,20 @@ mod tests {
         assert_eq!(palette.search_marker_fill, tokens.search_marker_fill);
     }
 
-    /// #1430: 帯の色を `Theme` から取り込む 2 経路（生成・テーマ再適用）が両方とも生きている。
+    /// #1430: Both of the 2 routes that take the band color from `Theme` (creation and theme
+    /// reapply) are alive.
     ///
-    /// この機能は #1429 の `set_inactive_dim` のような「配る口」を持たず、`ItemListView::new` と
-    /// `apply_theme` が**どちらも `&Theme` から取る**ことだけで全経路を覆う設計にしてある。
-    /// 裏返すと、片方の代入が消えてもコンパイルは通り、他のテストも緑のままになる:
+    /// This feature has no "distribution entry" like #1429's `set_inactive_dim`; it is designed to
+    /// cover every route solely by `ItemListView::new` and `apply_theme` **both taking it from
+    /// `&Theme`**. Turned around, even if one assignment disappears it still compiles and the
+    /// other tests stay green:
     ///
-    /// - `new` 側が消える → **新しく作ったタブだけ帯が出ない**（#1429 が
-    ///   `PaneManager::apply_inactive_dim` の doc で認めている穴と同じ形）
-    /// - `apply_theme` 側が消える → **設定で切り替えても再起動するまで変わらない**
+    /// - If the `new` side disappears → **only newly created tabs show no band** (the same shape
+    ///   as the hole #1429 admits in the doc of `PaneManager::apply_inactive_dim`)
+    /// - If the `apply_theme` side disappears → **switching in the settings has no effect until
+    ///   restart**
     ///
-    /// どちらも「設計の主張」そのものなので、ここで両方を潰しておく。
+    /// Both are the "claim of the design" itself, so both are covered here.
     #[test]
     fn the_stripe_color_is_taken_from_the_theme_at_creation_and_on_reapply() {
         use crate::domain::config::ThemeConfig;
@@ -4876,9 +4954,10 @@ mod tests {
         let theme_with = |on: bool| {
             Theme::new(&Some(ThemeConfig {
                 alternating_rows: on,
-                // 実機のテーマ解決（`ThemeMode::System`）に依存しないよう色を固定する。
-                // ハイコントラストの開発機では `alternating_row_fill` が `None` を返すので、
-                // その場合はこのテスト自体を飛ばす（下の early return）。
+                // Pin the colors so the test does not depend on the real machine's theme resolution
+                // (`ThemeMode::System`). On a high-contrast dev machine `alternating_row_fill`
+                // returns `None`, so in that case this test itself is skipped (the early return
+                // below).
                 alternating_row_light: Some("#123456".into()),
                 alternating_row_dark: Some("#123456".into()),
                 ..Default::default()
@@ -4887,8 +4966,8 @@ mod tests {
 
         let on = theme_with(true);
         let Some(expected) = on.alternating_row_fill() else {
-            // ハイコントラスト表示中の開発機。敷かないのが正しい挙動で、それは
-            // `high_contrast_never_stripes_even_when_a_color_is_pinned` が別に固定している。
+            // A dev machine showing high contrast. Not laying a band is the correct behavior, which
+            // `high_contrast_never_stripes_even_when_a_color_is_pinned` pins separately.
             return;
         };
 
@@ -4908,27 +4987,27 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
-        let view = ItemListView::new(host, 1, &on).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &on).expect("failed to create the list view");
         assert_eq!(
             view.alternating_fill_for_test(),
             Some(expected),
-            "生成時に `Theme` から取り込んでいない（新しいタブだけ帯が出ない）"
+            "not taken from `Theme` at creation (only new tabs show no band)"
         );
 
         view.apply_theme(&theme_with(false));
         assert_eq!(
             view.alternating_fill_for_test(),
             None,
-            "テーマ再適用でオフを取り込んでいない（設定で切っても消えない）"
+            "off is not taken in on theme reapply (turning it off in the settings does not clear it)"
         );
 
         view.apply_theme(&on);
         assert_eq!(
             view.alternating_fill_for_test(),
             Some(expected),
-            "テーマ再適用でオンを取り込んでいない（設定で入れても再起動まで出ない）"
+            "on is not taken in on theme reapply (turning it on in the settings shows nothing until restart)"
         );
 
         unsafe {
@@ -4936,18 +5015,19 @@ mod tests {
         }
     }
 
-    /// `WM_SIZE` はクライアント全面を無効化する（#1967）。
+    /// `WM_SIZE` invalidates the whole client area (#1967).
     ///
-    /// **`Layouter` 側のテストではこれを守れない。** `set_viewport_height` が
-    /// `clamp_scroll` でスクロール位置を動かすことは「なぜ無効化が要るか」の前提でしか
-    /// なく、`WM_SIZE` の腕から `InvalidateRect` を落としても緑のまま通る。守るには
-    /// 実ウィンドウへメッセージを送って更新領域を読むしかないので、
-    /// `the_stripe_color_is_taken_from_the_theme_at_creation_and_on_reapply` と同じ形で
-    /// `WS_POPUP` のホストを立てる。
+    /// **A test on the `Layouter` side cannot guard this.** That `set_viewport_height` moves the
+    /// scroll position through `clamp_scroll` is only the premise of "why the invalidation is
+    /// needed", and dropping `InvalidateRect` from the `WM_SIZE` arm still passes green. The only
+    /// way to guard it is to send the message to a real window and read the update region, so a
+    /// `WS_POPUP` host is stood up in the same form as
+    /// `the_stripe_color_is_taken_from_the_theme_at_creation_and_on_reapply`.
     ///
-    /// 落ちたときの症状は #1967 そのもの——クラススタイルは `CS_DBLCLKS` のみ、親の
-    /// 配置は `DeferWindowPos` で露出した帯しか無効化しないので、拡大前のクライアント
-    /// 矩形ぶんの画素が「丸められる前のスクロール位置・狭かった頃の名前列」のまま残る。
+    /// The symptom when it fails is #1967 itself — the class style is only `CS_DBLCLKS` and the
+    /// parent's placement via `DeferWindowPos` invalidates only the exposed band, so the pixels of
+    /// the pre-enlargement client rect remain as "the scroll position before rounding and the
+    /// Name column from when it was narrow".
     #[test]
     fn resizing_invalidates_the_whole_client_area() {
         use windows::Win32::Foundation::RECT;
@@ -4963,14 +5043,15 @@ mod tests {
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
                 PCWSTR::null(),
-                // **可視でなければ測れない。** 非表示のウィンドウは更新領域を溜めないので
-                // （`InvalidateRect` を直に呼んでも `GetUpdateRect` は空を返す、実測）、
-                // `WS_VISIBLE` を付けたうえで全モニターの外へ置く。
+                // **It cannot be measured unless visible.** A hidden window does not accumulate an
+                // update region (even calling `InvalidateRect` directly, `GetUpdateRect` returns
+                // empty, measured), so add `WS_VISIBLE` and place it outside every monitor.
                 WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
                 -30000,
                 -30000,
-                // ビューは 800x600 で作られる。ホストを小さくすると更新領域が親の
-                // 可視領域で切られ、「全面が汚れたか」を測れなくなる。
+                // The view is created at 800x600. If the host is made smaller, the update region
+                // is clipped by the parent's visible region and "whether everything is dirty"
+                // can no longer be measured.
                 1000,
                 800,
                 None,
@@ -4979,21 +5060,21 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
-        // 生成時の無効化を捨てて更新領域を空にする。ここが空でないと、`WM_SIZE` が
-        // 何もしなくても「汚れている」と読めてしまう。
+        // Discard the invalidation from creation and empty the update region. If it is not empty
+        // here, it would read as "dirty" even if `WM_SIZE` did nothing.
         unsafe {
             let _ = ValidateRect(Some(view.handle), None);
         }
         let mut before = RECT::default();
         let dirty_before =
             unsafe { GetUpdateRect(view.handle, Some(&mut before), false) }.as_bool();
-        // 幅・高さは lparam から読まれる（実際の窓は広げない）。無効化されるのは
-        // `InvalidateRect(.., None, ..)` なのでクライアント全面。
+        // The width and height are read from lparam (the actual window is not enlarged). What is
+        // invalidated is `InvalidateRect(.., None, ..)`, so the whole client area.
         let lparam = LPARAM(((300i32 << 16) | 500i32) as isize);
         unsafe {
             SendMessageW(view.handle, WM_SIZE, Some(WPARAM(0)), Some(lparam));
@@ -5009,23 +5090,24 @@ mod tests {
 
         assert!(
             !dirty_before,
-            "前提が崩れている: 更新領域を空にできていない"
+            "the premise is broken: the update region could not be emptied"
         );
         assert!(
             dirty,
-            "`WM_SIZE` が再描画を要求していない（拡大前のクライアント矩形ぶんの画素が残る、#1967）"
+            "`WM_SIZE` does not request a repaint (pixels of the pre-enlargement client rect remain, #1967)"
         );
         assert_eq!(
             (update.left, update.top, update.right, update.bottom),
             (client.left, client.top, client.right, client.bottom),
-            "更新領域がクライアント全面でない（保持された画素の一部が残る、#1967）"
+            "the update region is not the whole client area (some retained pixels remain, #1967)"
         );
     }
 
-    /// `svg_icon_cache` のキーが `(res_id, tint)` の対であること（#1771）。
+    /// The key of `svg_icon_cache` is the pair `(res_id, tint)` (#1771).
     ///
-    /// res_id だけをキーにすると、色違いを焼いたとき 2 色目が 1 色目のキャッシュを引いて
-    /// 別タグが同じ絵になる——これがこの Issue の核心の失敗モード。
+    /// If only res_id were the key, baking a different color would make the 2nd color hit the 1st
+    /// color's cache, and different tags would get the same picture — this is the core failure
+    /// mode of this Issue.
     #[test]
     fn svg_icon_cache_is_keyed_by_tint() {
         use crate::presentation::icon_helper::TAG_SECTION_SVG_RES_ID;
@@ -5050,10 +5132,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
         let plain = view.custom_icon_from_svg(TAG_SECTION_SVG_RES_ID, None);
         let red = view.custom_icon_from_svg(TAG_SECTION_SVG_RES_ID, Some(0x00B3_261E));
@@ -5062,24 +5144,28 @@ mod tests {
 
         assert!(
             plain >= 0,
-            "SVG リソースを焼けていない（テストバイナリにリソースが入っていないと全部 -1 で一致し、このテストが無内容になる）"
+            "could not bake the SVG resource (if the test binary lacks the resource, everything is -1 and equal, and this test becomes vacuous)"
         );
         assert_ne!(
             red, blue,
-            "色違いが同じ iIcon を引いている＝キャッシュキーに色が入っていない"
+            "different colors hit the same iIcon = the color is not in the cache key"
         );
         assert_ne!(red, plain);
-        assert_eq!(red2, red, "同じ色は再ラスタライズせずキャッシュを返すこと");
+        assert_eq!(
+            red2, red,
+            "the same color must return the cache without re-rasterizing"
+        );
 
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// 永続キャッシュ（#1415）から復元したセルは `stale` で載り、その後にその場で測った値が
-    /// 同じセルへ届くと `stale` が落ちる（薄い表示が消える）。実ビューの `cell_overrides` で見る
-    /// ——モックは実測とキャッシュを別ハンドルに分けて控えるだけなので、「上書きで印が落ちる」は
-    /// ここでしか縛れない。
+    /// A cell restored from the persistent cache (#1415) is put in as `stale`, and when a value
+    /// measured on the spot later reaches the same cell, `stale` is cleared (the dimmed display
+    /// disappears). It is checked on the real view's `cell_overrides` — the mock only notes the
+    /// measurement and the cache under separate handles, so "the mark is cleared by an overwrite"
+    /// can only be pinned here.
     #[test]
     fn fresh_measurement_replaces_stale_display() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -5103,9 +5189,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let cell = |view: &ItemListView| {
             unsafe { state_mut(view.handle) }
                 .and_then(|s| s.cell_overrides.get(&(3, columns::SIZE)).cloned())
@@ -5127,7 +5213,7 @@ mod tests {
                 text: "≈12,345".to_string(),
                 stale: true,
             }),
-            "キャッシュ由来の値は stale で載るべき"
+            "a value from the cache should be put in as stale"
         );
         assert_eq!(
             fresh,
@@ -5135,16 +5221,19 @@ mod tests {
                 text: "12,400".to_string(),
                 stale: false,
             }),
-            "その場で測った値が届いたら stale は落ちるべき"
+            "stale should be cleared when the value measured on the spot arrives"
         );
     }
 
-    /// ソートコマンド（#1480）が記録した要求が、実ビューのヘッダーの昇降トグルの基準になる。
+    /// The request recorded by the sort command (#1480) becomes the base of the real view's
+    /// header ascending/descending toggle.
     ///
-    /// 背景ソート（#540 経路B）の完了前はモデルが古い並びのままなので、モデルの「名前・昇順」を
-    /// 基準にすると、要求済みの「名前・降順」から名前列を押しても降順のまま（トグルしない）。
-    /// 記録はモデルより優先され、新しい一覧（`set_model`）で既定へ戻る。モックでは測れない
-    /// （モックは `current_sort` を自前で書き直している）ので実ビューで固定する。
+    /// Until a background sort (#540 route B) completes, the model keeps the old order, so taking
+    /// the model's "Name, ascending" as the base would leave it descending (no toggle) even when
+    /// the Name column is pressed from the requested "Name, descending". The record takes
+    /// precedence over the model and returns to the default on a new listing (`set_model`). It
+    /// cannot be measured with the mock (the mock rewrites `current_sort` itself), so it is pinned
+    /// on the real view.
     #[test]
     fn requested_sort_is_the_header_toggle_base_until_a_new_listing() {
         use crate::application::item_model::FileItemModel;
@@ -5171,9 +5260,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let listing = || {
             FileItemModel::new(vec![FileItem::new(
                 "a.txt".to_string(),
@@ -5189,7 +5278,8 @@ mod tests {
         view.note_requested_sort(SortSpec::single(SortRole::Name, true));
         let recorded = view.current_sort();
         let model = view.model_sort();
-        // 名前列（左端）のヘッダーを押す。トグル基準は記録した「名前・降順」。
+        // Press the header of the Name column (leftmost). The toggle base is the recorded
+        // "Name, descending".
         let name_x = unsafe { state_mut(view.handle) }
             .map(|s| {
                 let index = s
@@ -5197,10 +5287,10 @@ mod tests {
                     .columns
                     .iter()
                     .position(|c| c.column == columns::NAME)
-                    .expect("名前列");
+                    .expect("Name column");
                 (0..600)
                     .find(|x| s.layouter.hit_test_column(*x) == Some(index))
-                    .expect("名前列のヘッダー位置")
+                    .expect("header position of the Name column")
             })
             .expect("view state");
         let header_hit = header_click_to_pending_sort(view.handle, name_x, 1, false);
@@ -5216,29 +5306,32 @@ mod tests {
         assert_eq!(
             recorded,
             SortSpec::single(SortRole::Name, true),
-            "記録はモデルより優先"
+            "the record takes precedence over the model"
         );
         assert_eq!(
             model,
             Some(SortSpec::single(SortRole::Name, false)),
-            "モデルは未変更（前提）"
+            "the model is unchanged (premise)"
         );
-        assert!(header_hit, "名前列のヘッダーを押せている（前提）");
+        assert!(
+            header_hit,
+            "the Name column header could be pressed (premise)"
+        );
         assert_eq!(
             toggled,
             Some(SortSpec::single(SortRole::Name, false)),
-            "要求済みの降順から昇順へトグルする"
+            "toggles from the requested descending to ascending"
         );
         assert_eq!(
             after_new_listing,
             SortSpec::single(SortRole::Name, false),
-            "新しい一覧では記録を捨てて既定へ戻る"
+            "a new listing discards the record and returns to the default"
         );
     }
 
-    /// `current` を要求済みソートとして記録した実ビューで、`column` のヘッダーをクリック（`ctrl` が
-    /// 真なら Ctrl+クリック）し、
-    /// 確定した保留中のソート要求を返す（ヘッダーに当たらなければ `None`）。
+    /// On a real view where `current` is recorded as the requested sort, clicks the header of
+    /// `column` (a Ctrl+click if `ctrl` is true) and returns the committed pending sort request
+    /// (`None` if it does not hit the header).
     fn header_click_result(
         current: SortSpec,
         column: columns::ColumnId,
@@ -5247,8 +5340,9 @@ mod tests {
         header_click_result_with_columns(current, column, ctrl, None)
     }
 
-    /// [`header_click_result`] の可視列指定版。既定で出ない列（メタデータ列, #1385）のヘッダーを
-    /// 押すときは、先に可視集合へ入れておく。
+    /// The version of [`header_click_result`] that specifies the visible columns. When pressing
+    /// the header of a column that is not shown by default (a metadata column, #1385), put it in
+    /// the visible set first.
     fn header_click_result_with_columns(
         current: SortSpec,
         column: columns::ColumnId,
@@ -5263,9 +5357,10 @@ mod tests {
         };
         use windows::core::{PCWSTR, w};
 
-        // 列の自動非表示（#1422、既定オン）を切っておく。ビューの幅が狭いと優先度の低い列
-        // （種類など）が隠れ、押したい列のヘッダーがそもそも無くなる（#2381 と #2382 の
-        // 同時マージで main が赤になった原因）。
+        // Turn off the automatic hiding of columns (#1422, on by default). If the view is narrow,
+        // low-priority columns (such as Type) are hidden and the header of the column to press
+        // does not exist at all (the cause of main going red from the simultaneous merge of #2381
+        // and #2382).
         let _auto_hide = auto_hide::AutoHideGuard::set(false);
         let host = unsafe {
             CreateWindowExW(
@@ -5283,9 +5378,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         view.set_model(Box::new(FileItemModel::new(vec![FileItem::new(
             "a.txt".to_string(),
             PathBuf::from(r"C:\a.txt"),
@@ -5305,10 +5400,10 @@ mod tests {
                     .columns
                     .iter()
                     .position(|c| c.column == column)
-                    .expect("対象の列");
+                    .expect("target column");
                 (0..1200)
                     .find(|x| s.layouter.hit_test_column(*x) == Some(index))
-                    .expect("列のヘッダー位置")
+                    .expect("header position of the column")
             })
             .expect("view state");
         let hit = header_click_to_pending_sort(view.handle, x, 1, ctrl);
@@ -5317,16 +5412,17 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(host);
         }
-        assert!(hit, "ヘッダーを押せている（前提）");
+        assert!(hit, "the header could be pressed (premise)");
         assert_eq!(
             pending,
             Some(recorded),
-            "要求は次のトグル基準へも記録される"
+            "the request is also recorded as the next toggle base"
         );
         pending
     }
 
-    /// Ctrl+他の列は副キーとして昇順で追加し、主キーは変えない。
+    /// Ctrl+another column adds it as a secondary key in ascending order and leaves the primary
+    /// key unchanged.
     #[test]
     fn ctrl_header_click_appends_secondary_key() {
         let current = SortSpec::single(SortRole::Type, true);
@@ -5334,32 +5430,33 @@ mod tests {
         assert_eq!(
             pending.map(|p| (p.primary(), p.secondary().to_vec())),
             Some(((SortRole::Type, true), vec![(SortRole::Size, false)])),
-            "主キーは不変、副キーとしてサイズ昇順が足される"
+            "the primary key is unchanged and Size ascending is added as a secondary key"
         );
     }
 
-    /// Ctrl+副キー列は 昇順→降順→解除 と巡回する。
+    /// Ctrl+a secondary-key column cycles ascending → descending → removed.
     #[test]
     fn ctrl_header_click_on_secondary_cycles_and_removes() {
         let asc = SortSpec::single(SortRole::Type, false).toggled_secondary(SortRole::Size);
-        let desc = header_click_result(asc, columns::SIZE, true).expect("要求");
+        let desc = header_click_result(asc, columns::SIZE, true).expect("request");
         assert_eq!(desc.secondary(), &[(SortRole::Size, true)]);
-        let removed = header_click_result(desc, columns::SIZE, true).expect("要求");
+        let removed = header_click_result(desc, columns::SIZE, true).expect("request");
         assert_eq!(removed, SortSpec::single(SortRole::Type, false));
     }
 
-    /// Ctrl+主キー列は主の昇降だけを反転し、副キーを保つ。
+    /// Ctrl+the primary-key column flips only the primary direction and keeps the secondary keys.
     #[test]
     fn ctrl_header_click_on_primary_flips_keeping_secondaries() {
         let current = SortSpec::single(SortRole::Type, false).toggled_secondary(SortRole::Size);
-        let pending = header_click_result(current, columns::TYPE, true).expect("要求");
+        let pending = header_click_result(current, columns::TYPE, true).expect("request");
         assert_eq!(pending, current.with_primary_descending(true));
         assert_eq!(pending.secondary(), &[(SortRole::Size, false)]);
     }
 
-    /// メタデータ列（#1385）のヘッダーを押すと、その列のメタデータロールの昇順が要求され（通常
-    /// クリック）、Ctrl+クリックでは副キーとして加わる。`request_sort` へ届くのは `sort_role` が
-    /// `Some` の列だけなので、列の定義が `None` に戻ると押しても何も起きなくなる。
+    /// Pressing the header of a metadata column (#1385) requests an ascending sort on that
+    /// column's metadata role (plain click), and a Ctrl+click adds it as a secondary key. Only
+    /// columns whose `sort_role` is `Some` reach `request_sort`, so if a column's definition goes
+    /// back to `None`, pressing it does nothing.
     #[test]
     fn metadata_column_header_click_requests_the_metadata_sort() {
         use crate::domain::item_metadata::MetadataField;
@@ -5383,11 +5480,12 @@ mod tests {
         assert_eq!(
             ctrl.map(|p| (p.primary(), p.secondary().to_vec())),
             Some(((SortRole::Name, false), vec![(title, false)])),
-            "Ctrl+クリックは副キーとして加わる"
+            "a Ctrl+click is added as a secondary key"
         );
     }
 
-    /// 主キー列の通常クリックは主の昇降だけを反転し、副キーを保つ。
+    /// A plain click on the primary-key column flips only the primary direction and keeps the
+    /// secondary keys.
     #[test]
     fn plain_header_click_on_primary_keeps_secondaries() {
         let current =
@@ -5396,12 +5494,13 @@ mod tests {
         assert_eq!(
             pending,
             Some(current.with_primary_descending(true)),
-            "副キー（更新日時・昇順）を保ったまま主キーが降順になる"
+            "the primary key becomes descending while the secondary key (modified time, ascending) is kept"
         );
         assert_eq!(pending.map(|p| p.secondary().len()), Some(1));
     }
 
-    /// 主キーでない列の通常クリックは、その列の単一昇順になる（副キーは消える）。
+    /// A plain click on a non-primary-key column makes it a single ascending key (the secondary
+    /// keys disappear).
     #[test]
     fn plain_header_click_on_other_column_clears_secondaries() {
         let current =
@@ -5410,11 +5509,12 @@ mod tests {
         assert_eq!(pending, Some(SortSpec::single(SortRole::Size, false)));
     }
 
-    /// メタデータのグループ化（#2570）で、走査結果が見出しだけを変えたとき（行の並びは同じ）は
-    /// 編集中のインラインリネームを畳まない。行が動いたときは従来どおり畳む。
+    /// In metadata grouping (#2570), when the scan result changes only the headings (the row order
+    /// is the same), the inline rename being edited is not dismissed. When rows move, it is
+    /// dismissed as before.
     ///
-    /// 落ちる条件: 見出しだけの変化を「行が動いた」として扱う——走査待ちの間に始めた改名の入力が
-    /// 黙って捨てられる（PR#2576 レビュー P2）。
+    /// Fails when: a heading-only change is treated as "rows moved" — the rename input started
+    /// while waiting for the scan is silently discarded (PR#2576 review P2).
     #[test]
     fn metadata_regroup_without_row_moves_keeps_the_inline_rename() {
         use crate::application::item_model::FileItemModel;
@@ -5443,9 +5543,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let file = |name: &str| {
             FileItem::new(
                 name.to_string(),
@@ -5473,10 +5573,11 @@ mod tests {
 
         let began = view.begin_inline_rename(0, None);
         let before = editing(&view);
-        // 全件が「値なし」→「Bob」。並び（a, b）は同じで見出しだけが変わる。
+        // Every item goes from "no value" to "Bob". The order (a, b) is the same and only the
+        // headings change.
         let layout_only = view.apply_item_metadata(&[(a, artist("Bob")), (b, artist("Bob"))]);
         let after_layout = editing(&view);
-        // b を「Alice」にすると b が前のグループへ移り、行が動く。
+        // Making b "Alice" moves b to the earlier group, so rows move.
         let rows_moved = view.apply_item_metadata(&[(b, artist("Alice"))]);
         let after_rows = editing(&view);
 
@@ -5484,16 +5585,21 @@ mod tests {
             let _ = DestroyWindow(host);
         }
 
-        assert!(began && before, "前提: 改名の編集が始まっている");
-        assert!(!layout_only, "見出しだけの変化は「行が動いた」ではない");
-        assert!(after_layout, "見出しだけの変化では改名を畳まない");
-        assert!(rows_moved, "行が動いたら true");
-        assert!(!after_rows, "行が動いたら改名を畳む");
+        assert!(began && before, "premise: the rename edit has started");
+        assert!(!layout_only, "a heading-only change is not \"rows moved\"");
+        assert!(
+            after_layout,
+            "a heading-only change does not dismiss the rename"
+        );
+        assert!(rows_moved, "true when rows moved");
+        assert!(!after_rows, "dismisses the rename when rows moved");
     }
 
-    /// メタデータ条件の即時フィルターで、走査完了により現れた行のマークが失われない（#2572）。
-    /// `apply_view_change` が「変更前に不可視だった backup 側のチェック」を再マップへ足さないと、
-    /// 現れた a・c が未チェックのままになり、フィルター解除の合流からも落ちて全件チェックに戻らない。
+    /// In the instant filter on a metadata condition, the marks of rows that appear when the scan
+    /// completes are not lost (#2572). Unless `apply_view_change` adds "the backup-side checks that
+    /// were invisible before the change" to the remap, the revealed a and c stay unchecked, and
+    /// they also drop out of the merge when the filter is cleared, so everything does not return
+    /// to checked.
     #[test]
     fn metadata_filter_reveal_keeps_marks() {
         use crate::application::item_model::FileItemModel;
@@ -5521,9 +5627,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let file = |name: &str| {
             FileItem::new(
                 name.to_string(),
@@ -5545,16 +5651,16 @@ mod tests {
                 ..Default::default()
             }))
         };
-        // フィルターの無い状態で全件をチェックしておく。
+        // Check every item while there is no filter.
         {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let state = unsafe { state_mut(view.handle) }.expect("no view state");
             for i in 0..3 {
                 state.selection.set_checked(i, true);
             }
         }
         let checked_ids = |view: &ItemListView| -> Vec<usize> {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
-            let m = state.model.as_deref().expect("モデル");
+            let state = unsafe { state_mut(view.handle) }.expect("no view state");
+            let m = state.model.as_deref().expect("model");
             let mut ids: Vec<usize> = state
                 .selection
                 .checked_indices()
@@ -5565,13 +5671,13 @@ mod tests {
             ids
         };
 
-        // 全件未走査 → 条件に合う行が無く、全件が隠れる。
+        // Nothing scanned yet → no row matches the condition, so every item is hidden.
         view.set_filter(Some("width:>100"));
         let hidden_all = checked_ids(&view);
-        // 走査完了: a(200)・c(300) が現れる。現れた行はチェック済みでなければならない。
+        // Scan complete: a(200) and c(300) appear. The revealed rows must be checked.
         view.apply_item_metadata(&[(a, width(200)), (b, width(50)), (c, width(300))]);
         let revealed = checked_ids(&view);
-        // 解除すると、隠れていた b も含めて全件がチェック済みに戻る。
+        // Clearing returns every item to checked, including the previously hidden b.
         view.set_filter(None);
         let restored = checked_ids(&view);
 
@@ -5583,13 +5689,16 @@ mod tests {
         ac.sort_unstable();
         let mut abc = vec![a, b, c];
         abc.sort_unstable();
-        assert!(hidden_all.is_empty(), "前提: 全件が隠れている");
-        assert_eq!(revealed, ac, "現れた行のチェックが失われた");
-        assert_eq!(restored, abc, "解除後に全件のチェックへ戻らない");
+        assert!(hidden_all.is_empty(), "premise: every item is hidden");
+        assert_eq!(revealed, ac, "the checks of the revealed rows were lost");
+        assert_eq!(
+            restored, abc,
+            "does not return to every item checked after clearing"
+        );
     }
 
-    /// 背景 stat（#2327）で陳腐化が分かった行だけ、キャッシュ由来（stale）の上書きと比較キーを
-    /// 外す。その場で測った（fresh）行には触らない。
+    /// Only for the rows found stale by the background stat (#2327), removes the override from the
+    /// cache (stale) and the comparison key. Rows measured on the spot (fresh) are not touched.
     #[test]
     fn discard_cached_sizes_keeps_a_fresh_measurement() {
         use crate::application::item_model::FileItemModel;
@@ -5616,9 +5725,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
         let model = FileItemModel::new(vec![
             FileItem::new(
@@ -5638,22 +5747,23 @@ mod tests {
                 0,
             ),
         ]);
-        let stale_id = model.source_id_of("adir").expect("adir があるはず");
-        let fresh_id = model.source_id_of("bdir").expect("bdir があるはず");
+        let stale_id = model.source_id_of("adir").expect("adir should exist");
+        let fresh_id = model.source_id_of("bdir").expect("bdir should exist");
         view.set_model(Box::new(model));
         view.set_sort(SortSpec::single(SortRole::Size, false));
 
-        // adir はキャッシュ由来（薄い表示）、bdir はその場で測った値。両方に比較キーを載せる。
+        // adir is from the cache (dimmed display) and bdir is a value measured on the spot. Put a
+        // comparison key on both.
         view.apply_cached_cell_text(stale_id, columns::SIZE, "≈900".to_string());
         view.apply_measured_sizes(&[(stale_id, 900)]);
         view.apply_resolved_cell_text(fresh_id, columns::SIZE, "300".to_string());
         view.apply_measured_sizes(&[(fresh_id, 300)]);
 
-        // 比較キーが効いて bdir（300）が adir（900）より前へ来ている。
+        // The comparison key takes effect and bdir (300) comes before adir (900).
         assert_eq!(
             view.stable_id(0),
             Some(fresh_id),
-            "計算値どおり bdir が先に来ているはず"
+            "bdir should come first as the computed values dictate"
         );
         assert_eq!(view.stable_id(1), Some(stale_id));
 
@@ -5665,7 +5775,8 @@ mod tests {
         };
         let stale_override = overrides(&view, stale_id);
         let fresh_override = overrides(&view, fresh_id);
-        // 比較キーを外すと adir は再び 0 バイト扱いに戻り、bdir（300）より前へ来る。
+        // Removing the comparison key makes adir count as 0 bytes again, so it comes before bdir
+        // (300).
         let first = view.stable_id(0);
         let second = view.stable_id(1);
 
@@ -5673,42 +5784,47 @@ mod tests {
             let _ = DestroyWindow(host);
         }
 
-        assert_eq!(stale_override, None, "キャッシュ由来の上書きは外れるはず");
+        assert_eq!(
+            stale_override, None,
+            "the override from the cache should be removed"
+        );
         assert_eq!(
             fresh_override,
             Some(CellOverride {
                 text: "300".to_string(),
                 stale: false,
             }),
-            "その場で測った上書きは残るはず"
+            "the override measured on the spot should remain"
         );
         assert_eq!(
             first,
             Some(stale_id),
-            "比較キーが外れた adir が 0 バイト扱いで先頭へ戻るはず"
+            "adir, whose comparison key was removed, should return to the front counted as 0 bytes"
         );
         assert_eq!(second, Some(fresh_id));
     }
 
-    /// 走査を本体だけに絞る目印。テスト自身が探している綴りを含むので、ここから後ろは見ない。
-    /// 連結して組むのは、この定数の値そのものが本体側の目印と一致してしまうのを避けるため。
+    /// A marker that narrows the scan to the body only. It contains the very spelling the test
+    /// itself looks for, so nothing after it is read. It is built by concatenation to keep the
+    /// value of this constant itself from matching the marker on the body side.
     const TEST_MOD: &str = concat!("mod", " tests {");
 
-    /// このビューを構成する全ソースを、コメントを落とした行の集合として返す（#1829）。
+    /// Returns all the sources that make up this view as a set of lines with comments dropped
+    /// (#1829).
     ///
-    /// **`include_str!` で数え上げない。** 対象を書き並べる形だと、走査器の穴はいつも
-    /// 「少なく拾う側」へ倒れる——`ColumnState` の各フィールドは親モジュールの private なので
-    /// `item_list_view/` 配下の**どのファイルからでも**代入でき、一覧に載せ忘れたファイルへ
-    /// 1 行足すだけで下の 2 本を迂回できてしまう。ディレクトリを読めば、後から足したファイルも
-    /// 自動的に対象に入る。
+    /// **Do not enumerate with `include_str!`.** With a form that writes out the targets, the
+    /// scanner's holes always fall on the "picks up too few" side — each field of `ColumnState` is
+    /// private to the parent module, so it can be assigned **from any file** under
+    /// `item_list_view/`, and just adding one line to a file forgotten in the list would bypass
+    /// the 2 tests below. If the directory is read, a file added later is automatically included.
     fn view_sources() -> Vec<(String, Vec<String>)> {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/presentation/itemviews");
         let mut files = vec![root.join("item_list_view.rs")];
         let mut dirs = vec![root.join("item_list_view")];
         while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).expect("ビューのソースを読めない") {
-                let path = entry.expect("ソースの列挙に失敗").path();
+            for entry in std::fs::read_dir(&dir).expect("cannot read the view sources") {
+                let path = entry.expect("failed to enumerate the sources").path();
                 if path.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|e| e == "rs") {
@@ -5718,7 +5834,7 @@ mod tests {
         }
         assert!(
             files.len() >= 16,
-            "走査対象が {} 件しか無い。ディレクトリの読み取りが壊れている",
+            "only {} scan targets. Reading the directory is broken",
             files.len()
         );
         files
@@ -5728,9 +5844,10 @@ mod tests {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let src = std::fs::read_to_string(&path).expect("ソースを読めない");
-                // テスト自身が同じ綴りを含むので、テストモジュールより前だけを見る。
-                // コメントも落とす（文言だけで通ると、実装を写し戻しても緑のままになる）。
+                let src = std::fs::read_to_string(&path).expect("cannot read the source");
+                // The test itself contains the same spelling, so look only before the test module.
+                // Comments are dropped too (if it passed on wording alone, copying the
+                // implementation back would stay green).
                 let code = src
                     .split(TEST_MOD)
                     .next()
@@ -5747,7 +5864,8 @@ mod tests {
             .collect()
     }
 
-    /// `needle` を含む行が、ビューのソース全体で `expected` 行だけであること（#1829）。
+    /// The lines containing `needle` are only the `expected` lines across the whole view source
+    /// (#1829).
     fn assert_single_writer(needle: &str, expected_in: &str, message: &str) {
         let mut found: Vec<String> = Vec::new();
         for (name, code) in view_sources() {
@@ -5758,62 +5876,67 @@ mod tests {
         assert_eq!(
             found.len(),
             1,
-            "`{needle}` を書いている場所が 1 つでない（{expected_in} の中だけのはず）。{message}
+            "`{needle}` is not written in exactly one place (it should be only inside {expected_in}). {message}
 {found:#?}"
         );
         assert!(
             found[0].starts_with(expected_in),
-            "`{needle}` を書いているのが {expected_in} ではない。{message}
+            "`{needle}` is written somewhere other than {expected_in}. {message}
 {found:#?}"
         );
     }
 
-    /// 列定義の据え付け口が 1 つであること（#1829）。
+    /// There is exactly one install point for the column definition (#1829).
     ///
-    /// 常時オートフィットは「列が変わったら合わせ直す」を **合流点 1 か所**で拾う設計にして
-    /// ある。以前は「ヘッダーラベルを作る → `layouter` へ渡す → `metrics` へ代入」の 4 行が
-    /// 6 か所へ写されており、そのうち 1 か所で印を立て忘れても**コンパイルは通り他のテストも
-    /// 緑のまま**、実機では「可視カラムを切り替えたときだけ合っていない列が残る」形で出る
-    /// （#1105 のゲート追随と同じ穴）。写しが復活したらここで赤くする。
+    /// Always-autofit is designed to catch "refit when the columns change" at **a single merge
+    /// point**. Previously the 4 lines "build the header labels → hand to `layouter` → assign to
+    /// `metrics`" were copied to 6 places, and forgetting to set the mark in just one of them
+    /// would still **compile and leave the other tests green**, appearing on a real machine as
+    /// "a misfit column remains only when the visible columns are switched" (the same hole as the
+    /// gate-following of #1105). If the copies come back, this goes red.
     #[test]
     fn the_column_metrics_have_a_single_install_point() {
         assert_single_writer(
             "state.metrics = ",
             "item_list_view.rs",
-            "列を作り直す経路が合わせ直しの印（`install_metrics`）を通らなくなる",
+            "a route that rebuilds the columns would no longer go through the refit mark (`install_metrics`)",
         );
         assert_single_writer(
             "state.headers = ",
             "item_list_view.rs",
-            "ヘッダーラベルは列幅の下限を決めるので、`relabel_headers` を通らないとロケール切替で合わせ直しが漏れる",
+            "the header labels decide the lower bound of the column width, so unless they go through `relabel_headers`, the refit is missed on a locale switch",
         );
     }
 
-    /// 列幅が config へ向かう口が 1 つであること（#1829）。
+    /// There is exactly one entry through which column widths head to the config (#1829).
     ///
-    /// 常時オートフィット中は幅を保存しない、という規則は [`stage_pending_widths`] だけが
-    /// 持っている。`pending_widths` へ直に代入する経路が増えると、その経路の幅だけが
-    /// `ViewProperties.column_widths` へ漏れ、設定を off に戻した利用者に身に覚えのない幅が
-    /// 残る。落ちても**コンパイルは通り、off のテストは全部緑のまま**なので走査で縛る。
+    /// The rule "do not save widths while always-autofit is on" is held only by
+    /// [`stage_pending_widths`]. If a route that assigns directly to `pending_widths` is added,
+    /// only that route's width leaks into `ViewProperties.column_widths`, and a user who turns the
+    /// setting back off is left with widths they do not recognize. Even if it fails, it **still
+    /// compiles and all the off tests stay green**, so it is pinned by a scan.
     #[test]
     fn column_widths_reach_the_config_through_one_gate() {
-        // `take()` は読み出しなので数に入らない。
+        // `take()` is a read, so it does not count.
         assert_single_writer(
             "columns.pending_widths = ",
             "item_list_view.rs",
-            "その経路の幅だけが `stage_pending_widths` の門番を素通りして config へ漏れる",
+            "only that route's width passes through the `stage_pending_widths` gatekeeper and leaks into the config",
         );
     }
 
-    /// 合わせ直しの印を立てる 3 か所が、それぞれ生きていること（#1829）。
+    /// Each of the 3 places that set the refit mark is alive (#1829).
     ///
-    /// 幅で見られるのは内容の変化だけ（`always_autofit_widens_...`）。残る 2 つ——ヘッダー
-    /// ラベルの作り直しと非同期セルの着地——は**幅が動くとは限らない**（ロケールを変えなければ
-    /// ラベルは同じ、「状態」列の値は短い）ので、外から見える結果では守れない。**どちらの
-    /// `mark_dirty` を消しても既存テストは全部緑のまま**になるため、印そのものを観測する。
+    /// Only a change in content can be seen by width (`always_autofit_widens_...`). The remaining
+    /// 2 — rebuilding the header labels and the landing of an async cell — **do not necessarily
+    /// move the width** (the labels are the same unless the locale changes, and the values in the
+    /// "Status" column are short), so they cannot be guarded by an externally visible result.
+    /// **Deleting either `mark_dirty` leaves all the existing tests green**, so the mark itself is
+    /// observed.
     ///
-    /// 実機での症状: 前者は「言語を切り替えるとヘッダーが変わったのに列幅が古いまま」、
-    /// 後者は「クラウドの状態が解決しても『状態』列の幅が合わない」。
+    /// Symptoms on a real machine: for the former, "the header changes when the language is
+    /// switched but the column width stays stale"; for the latter, "the width of the 'Status'
+    /// column does not fit even after the cloud status resolves".
     #[test]
     fn every_kind_of_change_marks_the_autofit_dirty() {
         use crate::application::item_model::FileItemModel;
@@ -5839,10 +5962,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let item = FileItem::new(
             "a.txt".to_string(),
             std::path::PathBuf::from("a.txt"),
@@ -5853,18 +5976,18 @@ mod tests {
         );
         view.set_model(Box::new(FileItemModel::new(vec![item])));
 
-        // 1. 内容の変化（`sync_model_layout`）。
+        // 1. A change in content (`sync_model_layout`).
         let after_model = view.autofit_dirty_for_test();
 
-        // 2. ヘッダーラベルの作り直し（`relabel_headers`）。ロケール切替がここを通る。
+        // 2. Rebuilding the header labels (`relabel_headers`). A locale switch goes through here.
         view.clear_autofit_dirty_for_test();
         view.update_column_headers();
         let after_relabel = view.autofit_dirty_for_test();
 
-        // 3. 非同期セルの着地（`apply_resolved_cell_text`、#1105）。`sync_model_layout` を
-        //    通らない唯一の内容変化。
+        // 3. The landing of an async cell (`apply_resolved_cell_text`, #1105). The only content
+        //    change that does not go through `sync_model_layout`.
         view.clear_autofit_dirty_for_test();
-        let stable_id = view.stable_id(0).expect("行が無い");
+        let stable_id = view.stable_id(0).expect("no row");
         view.apply_resolved_cell_text(
             stable_id,
             crate::presentation::itemviews::columns::STATUS,
@@ -5878,25 +6001,27 @@ mod tests {
 
         assert!(
             after_model,
-            "モデルの差し替えで印が立たない（`sync_model_layout` の `mark_dirty` が消えている）"
+            "the mark is not set by swapping the model (the `mark_dirty` in `sync_model_layout` is gone)"
         );
         assert!(
             after_relabel,
-            "ヘッダーラベルの作り直しで印が立たない（`relabel_headers` の `mark_dirty` が消えている）。             ラベルは列幅の下限なので、言語を切り替えても幅が古いままになる"
+            "the mark is not set by rebuilding the header labels (the `mark_dirty` in `relabel_headers` is gone).             The label is the lower bound of the column width, so the width stays stale even after switching the language"
         );
         assert!(
             after_cell,
-            "非同期セルの着地で印が立たない（`apply_resolved_cell_text` の `mark_dirty` が消えている）。             「状態」列（#1105）が解決しても幅が合わない"
+            "the mark is not set by the landing of an async cell (the `mark_dirty` in `apply_resolved_cell_text` is gone).             The width does not fit even after the \"Status\" column (#1105) resolves"
         );
     }
 
-    /// 列の自動非表示（#1422）を実物のビューで固定する。純関数（`auto_hide::effective_columns`）の
-    /// 規則ではなく、**配線**——`WM_SIZE` の判定し直し・ドラッグ中の見送り・`Layouter` ごと
-    /// 差し替える経路での列の入れ直し・設定の切替——を守る。
+    /// Pins the automatic hiding of columns (#1422) on the real view. It guards not the rule of
+    /// the pure function (`auto_hide::effective_columns`) but the **wiring** — re-deciding on
+    /// `WM_SIZE`, putting off during a drag, re-seating the columns on the route that swaps the
+    /// whole `Layouter`, and switching the setting.
     ///
-    /// 描画は `state.metrics.columns`、当たり判定は `state.layouter` の列を見るので、両者の
-    /// 合計幅が一致することも毎回表明する（`install_metrics` の `Some(layouter)` 枝で絞った列を
-    /// 入れ直し忘れると、見えない列の上でクリックが当たる）。
+    /// Painting looks at `state.metrics.columns` and hit testing looks at the columns of
+    /// `state.layouter`, so it also asserts every time that the total widths of the two match (if
+    /// the columns narrowed in the `Some(layouter)` branch of `install_metrics` are forgotten to
+    /// be re-seated, a click lands on an invisible column).
     #[test]
     fn auto_hide_follows_the_client_width_through_the_view() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -5922,31 +6047,32 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let hwnd = view.handle;
         let resize = |width: i32| unsafe {
             let _ = SetWindowPos(hwnd, None, 0, 0, width, 600, SWP_NOZORDER);
         };
-        // 見えている列と、描画側・当たり判定側の合計幅。
+        // The visible columns, and the total widths on the painting side and the hit-test side.
         let shown = || {
-            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let state = unsafe { state_mut(hwnd) }.expect("no state");
             let ids: Vec<ColumnId> = state.metrics.columns.iter().map(|c| c.column).collect();
             let painted: i32 = state.metrics.columns.iter().map(|c| c.width).sum();
             assert_eq!(
                 state.layouter.total_columns_width(),
                 painted,
-                "当たり判定の列が描画の列と食い違う"
+                "the hit-test columns disagree with the painted columns"
             );
             ids
         };
 
         resize(4000);
-        assert_eq!(shown(), default_visible_columns(), "広ければ全列");
+        assert_eq!(shown(), default_visible_columns(), "all columns when wide");
         let (name_w, modified_w, frame) = {
-            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
-            // 窓幅とクライアント幅の差（縦スクロールバー等）。判定はクライアント幅で行う。
+            let state = unsafe { state_mut(hwnd) }.expect("no state");
+            // The difference between the window width and the client width (the vertical scroll
+            // bar, etc.). The decision is made on the client width.
             let frame = 4000 - state.client_width;
             let w = |id| {
                 state
@@ -5955,20 +6081,28 @@ mod tests {
                     .iter()
                     .find(|c| c.column == id)
                     .map(|c| c.width)
-                    .expect("列が無い")
+                    .expect("no such column")
             };
             (w(columns::NAME), w(columns::MODIFIED), frame)
         };
-        // 名前と更新日時だけが入る幅。種類 → サイズの順に外れる。
+        // A width where only Name and Modified fit. Columns drop in the order Type → Size.
         let narrow = name_w + modified_w + 1 + frame;
         let kept = vec![columns::NAME, columns::MODIFIED];
 
         resize(narrow);
-        assert_eq!(shown(), kept, "狭めると優先度の低い列から外れる");
+        assert_eq!(
+            shown(),
+            kept,
+            "narrowing drops the lower-priority columns first"
+        );
         resize(4000);
-        assert_eq!(shown(), default_visible_columns(), "広げれば戻る");
+        assert_eq!(
+            shown(),
+            default_visible_columns(),
+            "widening brings them back"
+        );
 
-        // ドラッグ中は判定しない（`ColResize` は並び順 index で列を持つ）。
+        // No decision during a drag (`ColResize` holds the column by order index).
         resize(narrow);
         if let Some(state) = unsafe { state_mut(hwnd) } {
             state.columns.resize = Some(ColResize {
@@ -5978,37 +6112,47 @@ mod tests {
             });
         }
         resize(4000);
-        assert_eq!(shown(), kept, "ドラッグ中は列を増減しない");
+        assert_eq!(
+            shown(),
+            kept,
+            "columns are not added or removed during a drag"
+        );
         if let Some(state) = unsafe { state_mut(hwnd) } {
             state.columns.resize = None;
         }
 
-        // `Layouter` ごと差し替える経路（表示モード切替）でも絞った列が入る。
+        // The narrowed columns are also seated on the route that swaps the whole `Layouter`
+        // (switching the display mode).
         resize(narrow);
         let _ = apply_display_geometry(hwnd, Some(ViewMode::Grid), None);
         let _ = apply_display_geometry(hwnd, Some(ViewMode::List), None);
         assert_eq!(
             shown(),
             kept,
-            "表示モードを往復しても狭いままなら外れたまま"
+            "after going back and forth between display modes, still narrow means still dropped"
         );
 
-        // 設定を切れば、狭いままでも全列へ戻る。
+        // Turning the setting off brings back all columns even when still narrow.
         set_auto_hide_columns_enabled(false);
         view.refresh_column_layout();
-        assert_eq!(shown(), default_visible_columns(), "無効なら外さない");
+        assert_eq!(
+            shown(),
+            default_visible_columns(),
+            "nothing is dropped when disabled"
+        );
 
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// 全列オートフィットで列が縮み、空いた幅へ隠れていた列が戻ったら、**戻った列も測る**
-    /// （#1422・PR#2381 レビュー P2）。測らないと、戻った列は既定幅のまま省略され、その幅で
-    /// 非表示の判定もされない。
+    /// When fitting all columns shrinks the columns and a hidden column returns into the freed
+    /// width, **the returned column is also measured** (#1422, PR#2381 review P2). If it is not
+    /// measured, the returned column is elided at its default width, and the hide decision is not
+    /// made at that width either.
     ///
-    /// 新しく作ったビューは幅の上書きを持たないので、「見えている全列に上書きがある」＝
-    /// 「見えている全列を測った」と読める。
+    /// A newly created view has no width overrides, so "every visible column has an override" can
+    /// be read as "every visible column was measured".
     #[test]
     fn fitting_all_columns_also_fits_the_columns_it_brings_back() {
         use crate::application::item_model::FileItemModel;
@@ -6020,7 +6164,8 @@ mod tests {
         use windows::core::{PCWSTR, w};
 
         let _guard = auto_hide::AutoHideGuard::set(true);
-        // 保存へ渡す幅は常時オートフィットが off のときだけ載る（`stage_pending_widths`）。
+        // The widths handed to saving are put in only when always-autofit is off
+        // (`stage_pending_widths`).
         let _fit = autofit::AutoFitGuard::set(false);
         let host = unsafe {
             CreateWindowExW(
@@ -6038,14 +6183,15 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let hwnd = view.handle;
         let resize = |width: i32| unsafe {
             let _ = SetWindowPos(hwnd, None, 0, 0, width, 600, SWP_NOZORDER);
         };
-        // 名前もサイズも短い 1 件。内容へ合わせると両列とも既定幅より大きく縮む。
+        // One item with a short name and a short size. Fitting to the content shrinks both columns
+        // well below the default width.
         view.set_model(Box::new(FileItemModel::new(vec![FileItem::new(
             "a.txt".to_string(),
             std::path::PathBuf::from("a.txt"),
@@ -6057,29 +6203,30 @@ mod tests {
 
         resize(4000);
         let (full, frame) = {
-            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let state = unsafe { state_mut(hwnd) }.expect("no state");
             let full: i32 = state.metrics.columns.iter().map(|c| c.width).sum();
             (full, 4000 - state.client_width)
         };
-        // 既定幅では 1px 足りず、最も先に外れる種類列だけが隠れる幅。
+        // A width that is 1px short at the default widths, where only the Type column, which drops
+        // first, is hidden.
         resize(full - 1 + frame);
         let ids = |state: &ViewState| -> Vec<ColumnId> {
             state.metrics.columns.iter().map(|c| c.column).collect()
         };
         {
-            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let state = unsafe { state_mut(hwnd) }.expect("no state");
             assert!(
                 !ids(state).contains(&columns::TYPE),
-                "前提が崩れている: 種類列が隠れていない"
+                "the premise is broken: the Type column is not hidden"
             );
         }
 
-        assert!(view.autofit_all_columns(), "オートフィットできない");
+        assert!(view.autofit_all_columns(), "cannot autofit");
 
-        let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+        let state = unsafe { state_mut(hwnd) }.expect("no state");
         assert!(
             ids(state).contains(&columns::TYPE),
-            "前提が崩れている: 縮めても種類列が戻らない"
+            "the premise is broken: the Type column does not return after shrinking"
         );
         let unmeasured: Vec<ColumnId> = ids(state)
             .into_iter()
@@ -6087,15 +6234,16 @@ mod tests {
             .collect();
         assert!(
             unmeasured.is_empty(),
-            "戻ってきた列が測られていない: {unmeasured:?}"
+            "the returned columns are not measured: {unmeasured:?}"
         );
         let pending = state.columns.pending_widths.clone().unwrap_or_default();
-        // 1 回目に測った列（名前）と、戻ってきて 2 回目に測った列（種類）の両方が保存へ渡る。
-        // pending は上書きなので、回ごとに渡すと最後の回の列しか残らない。
+        // Both the column measured the 1st time (Name) and the column that returned and was
+        // measured the 2nd time (Type) are handed to saving. pending is an overwrite, so handing
+        // over per round would leave only the last round's columns.
         for column in [columns::NAME, columns::TYPE] {
             assert!(
                 pending.contains_key(column.as_str()),
-                "{} の幅が保存へ渡らない: {pending:?}",
+                "the width of {} is not handed to saving: {pending:?}",
                 column.as_str()
             );
         }
@@ -6104,11 +6252,12 @@ mod tests {
         }
     }
 
-    /// 右ボタンの押下の振り分け（#1436）を実物のビューへ送って固定する。
+    /// Pins the dispatch of a right-button press (#1436) by sending it to the real view.
     ///
-    /// 既定設定では**行の上は右ドラッグの保留**（#590）、余白はジェスチャの追跡。ダブルクリック
-    /// （`CS_DBLCLKS` の下で素早く押し直した 2 回目）も押下と同じに扱う。追跡中の
-    /// `WM_MOUSEMOVE` はメッセージの座標で方向を積む。
+    /// With the default settings, **over a row is a pending right drag** (#590), and over the
+    /// margin is gesture tracking. A double click (the 2nd press when quickly pressed again under
+    /// `CS_DBLCLKS`) is treated the same as a press. While tracking, `WM_MOUSEMOVE` accumulates
+    /// the direction from the message's coordinates.
     #[test]
     fn right_press_routes_rows_to_drag_and_blank_to_gesture() {
         use crate::application::item_model::FileItemModel;
@@ -6136,9 +6285,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         unsafe {
             let _ = SetWindowPos(view.handle, None, 0, 0, 800, 600, SWP_NOZORDER);
         }
@@ -6154,18 +6303,19 @@ mod tests {
 
         let hwnd = view.handle;
         let pack = |x: i32, y: i32| LPARAM(dnd::pack_point(x, y));
-        // ドラッグ候補の点（行の上）と、行にもヘッダーにも当たらない余白の点を探す。
+        // Find a drag-candidate point (over a row) and a margin point that hits neither a row nor
+        // the header.
         let (row_pt, blank_pt) = {
-            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let state = unsafe { state_mut(hwnd) }.expect("no state");
             let row = (0..600)
                 .step_by(2)
                 .flat_map(|y| (0..400).step_by(10).map(move |x| (x, y)))
                 .find(|&(x, y)| dnd::drag_candidate_index(state, x, y).is_some())
-                .expect("行の上の点が見つからない");
+                .expect("no point over a row was found");
             let blank = (300, 560);
             assert!(
                 state.layouter.hit_test(blank.0, blank.1).is_none(),
-                "前提が崩れている: 余白のつもりの点が行に当たる"
+                "the premise is broken: the point meant as margin hits a row"
             );
             (row, blank)
         };
@@ -6173,7 +6323,7 @@ mod tests {
             unsafe {
                 SendMessageW(hwnd, msg, Some(WPARAM(0)), Some(pack(x, y)));
             }
-            let state = unsafe { state_mut(hwnd) }.expect("状態が無い");
+            let state = unsafe { state_mut(hwnd) }.expect("no state");
             let r = (state.gesture.is_some(), state.dnd.rdrag.is_some());
             unsafe {
                 SendMessageW(hwnd, WM_CAPTURECHANGED, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -6185,7 +6335,7 @@ mod tests {
         let on_blank = routed(WM_RBUTTONDOWN, blank_pt);
         let dbl_on_blank = routed(WM_RBUTTONDBLCLK, blank_pt);
 
-        // 余白で押して左へ 1 画ぶん動かすと、`L` が積まれる。
+        // Pressing on the margin and moving one stroke to the left accumulates `L`.
         unsafe {
             SendMessageW(
                 hwnd,
@@ -6210,32 +6360,33 @@ mod tests {
         assert_eq!(
             on_row,
             (false, true),
-            "既定設定で行の上の右押下が右ドラッグの保留に入らない（右ドラッグのコピー/移動が死ぬ）"
+            "with default settings a right press over a row does not enter the pending right drag (right-drag copy/move dies)"
         );
         assert_eq!(
             on_blank,
             (true, false),
-            "余白の右押下でジェスチャが始まらない"
+            "a right press on the margin does not start a gesture"
         );
         assert_eq!(
             dbl_on_blank,
             (true, false),
-            "素早い押し直し（WM_RBUTTONDBLCLK）でジェスチャが始まらない（離した位置でメニューが開く）"
+            "a quick re-press (WM_RBUTTONDBLCLK) does not start a gesture (the menu opens at the release position)"
         );
         assert_eq!(
             traced,
             Some(Gesture::parse("L").unwrap()),
-            "WM_MOUSEMOVE の座標で方向が積まれない"
+            "the direction is not accumulated from the WM_MOUSEMOVE coordinates"
         );
     }
 
-    /// 予約済みのタイマーは、列ドラッグの最中には合わせ直さない（PR#1983 レビュー P2）。
+    /// An already armed timer does not refit during a column drag (PR#1983 review P2).
     ///
-    /// `arm_if_dirty` が抑えるのは**新しい予約**だけで、張ってから 150ms 以内に境界を掴むと
-    /// 予約済みのタイマーがドラッグの最中に起きる。そこで全列の幅が入れ替わると、次の
-    /// `WM_MOUSEMOVE` は掴んだ列だけを `resize.orig_width` 基準で書き戻すので、避けたはずの
-    /// 「見た目だけ跳ねる」がそのまま起きる。**手を離したら見送ったぶんが張り直される**ことも
-    /// 併せて見る（見送るだけだと、カーソルが動かないかぎり二度と合わない）。
+    /// `arm_if_dirty` suppresses only a **new arming**; if the boundary is grabbed within 150ms of
+    /// arming, the already armed timer fires in the middle of the drag. If the widths of all
+    /// columns are swapped there, the next `WM_MOUSEMOVE` writes back only the grabbed column
+    /// based on `resize.orig_width`, so the "appearance just jumps" that was to be avoided happens
+    /// as is. It also checks that **the part put off is re-armed on release** (if it were only put
+    /// off, it would never fit again unless the cursor moves).
     #[test]
     fn a_pending_autofit_waits_until_the_column_drag_ends() {
         use crate::application::item_model::FileItemModel;
@@ -6262,10 +6413,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let long = "とても長いファイル名のサンプル_0123456789_0123456789.txt";
         let items: Vec<FileItem> = [long, "a.txt"]
             .iter()
@@ -6285,17 +6436,17 @@ mod tests {
         let name_width = || -> i32 {
             unsafe { state_mut(view.handle) }
                 .and_then(|s| s.metrics.columns.first().map(|c| c.width))
-                .expect("名前列が無い")
+                .expect("no Name column")
         };
         let before = name_width();
 
-        // タイマーが起きる前に境界を掴む（＝予約済みのまま `resize` が立つ）。
+        // Grab the boundary before the timer fires (i.e. `resize` is set while still armed).
         begin_column_resize(view.handle, 0, before);
         autofit::run_pending(view.handle);
         let during_drag = name_width();
         let still_dirty = view.autofit_dirty_for_test();
 
-        // 手を離すと張り直され、そこで初めて合う。
+        // Releasing re-arms it, and only then does it fit.
         let armed_after_drag = finish_column_resize(view.handle);
         let rearmed = unsafe { KillTimer(Some(view.handle), AUTOFIT_TIMER_ID) }.is_ok();
 
@@ -6305,34 +6456,36 @@ mod tests {
 
         assert_eq!(
             during_drag, before,
-            "ドラッグ中にタイマーが合わせ直した（掴んでいる列が次の WM_MOUSEMOVE で書き戻され、幅が跳ねる）"
+            "the timer refit during the drag (the grabbed column is written back on the next WM_MOUSEMOVE and the width jumps)"
         );
         assert!(
             still_dirty,
-            "見送ったのに印まで落としている（手を離しても合わせ直しが来ない）"
+            "it was put off but the mark was cleared too (no refit comes even after release)"
         );
         assert!(
             armed_after_drag,
-            "前提が崩れている: リサイズを確定できていない"
+            "the premise is broken: the resize could not be committed"
         );
         assert!(
             rearmed,
-            "手を離しても合わせ直しのタイマーが張り直されていない（カーソルが動かないかぎり合わないまま）"
+            "the refit timer was not re-armed on release (it stays unfitted unless the cursor moves)"
         );
     }
 
-    /// 常時オートフィット（#1829）を入口から通す。
+    /// Runs always-autofit (#1829) from the entry point.
     ///
-    /// **`WM_TIMER` を自分で送ってはいけない。** 送ると `run_pending` が無条件に走るので、
-    /// 印と実行を繋ぐ `WM_PAINT` の張り出し（`arm_if_dirty`）を消しても緑のまま通る（実測。
-    /// 最初に書いたこの形はその変異を生かした）。実ウィンドウを立てて「モデルを入れる →
-    /// 描く」まで送り、**あとは本物のタイマーが起きるのをメッセージループを回して待つ**。
+    /// **Do not send `WM_TIMER` yourself.** Sending it runs `run_pending` unconditionally, so even
+    /// deleting the arming from `WM_PAINT` (`arm_if_dirty`) that connects the mark to execution
+    /// still passes green (measured; the form first written here let that mutation survive). Stand
+    /// up a real window, send up to "put the model in → paint", and **then wait for the real timer
+    /// to fire by running the message loop**.
     ///
-    /// off 側は待てない（何も起きないことを待つと締切ぶん必ず眠る）ので、`KillTimer` が失敗する
-    /// ＝**タイマーがそもそも張られていない**ことを直接見る。
+    /// The off side cannot be waited for (waiting for nothing to happen always sleeps the whole
+    /// deadline), so it directly checks that `KillTimer` fails, i.e. **the timer was never armed
+    /// in the first place**.
     ///
-    /// 併せて **on の間は幅を保存しない**ことも見る（`take_pending_column_widths` が `None`）。
-    /// ここが落ちると、開いたフォルダーの数だけ内容幅が config へ溜まる。
+    /// It also checks that **widths are not saved while on** (`take_pending_column_widths` is
+    /// `None`). If this fails, content widths pile up in the config for every folder opened.
     #[test]
     fn always_autofit_widens_the_name_column_and_never_persists_it() {
         use crate::application::item_model::FileItemModel;
@@ -6343,7 +6496,7 @@ mod tests {
         };
         use windows::core::{PCWSTR, w};
 
-        // 名前列の既定幅にはとても収まらない、長い名前を 1 件だけ混ぜる。
+        // Mix in just one long name that cannot possibly fit in the Name column's default width.
         let long = "とても長いファイル名のサンプル_0123456789_0123456789_0123456789.txt";
         let items: Vec<FileItem> = ["a.txt", long, "b.txt"]
             .iter()
@@ -6364,7 +6517,7 @@ mod tests {
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
                 PCWSTR::null(),
-                // 幅の上限はクライアント幅なので、名前列が伸びられる広さを与える。
+                // The width cap is the client width, so give it room for the Name column to grow.
                 WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
                 -30000,
                 -30000,
@@ -6376,24 +6529,25 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let name_width = |view: &ItemListView| -> i32 {
             unsafe { state_mut(view.handle) }
                 .and_then(|s| s.metrics.columns.first().map(|c| c.width))
-                .expect("名前列が無い")
+                .expect("no Name column")
         };
-        // 一覧を入れて 1 度描かせる。ここまでが「利用者の操作で起きること」で、あとは
-        // ビュー自身が張ったタイマーの仕事。
+        // Put in the list and paint it once. Everything up to here is "what happens through user
+        // operation", and the rest is the job of the timer the view armed itself.
         let drive = |view: &ItemListView| {
             view.set_model(Box::new(FileItemModel::new(items.clone())));
             unsafe {
                 SendMessageW(view.handle, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
             }
         };
-        // 幅が動くまでメッセージを回して待つ。`WM_TIMER` は待ち行列が空になって初めて作られる
-        // ので、回すこと自体が待ちになる。締切は共通の `wait::until` に預ける——自前の秒数を
-        // 置くと、負荷で追い出されただけの回も「張られていない」と同じ形で落ちる（#1689）。
+        // Pump messages until the width moves. `WM_TIMER` is generated only once the queue is
+        // empty, so pumping itself is the wait. The deadline is entrusted to the shared
+        // `wait::until` — if its own number of seconds were set, a round that was merely pushed
+        // out by load would fail in the same form as "not armed" (#1689).
         let pump_until_widened = |view: &ItemListView, from: i32| -> i32 {
             crate::tests::wait::until(
                 || {
@@ -6406,28 +6560,28 @@ mod tests {
                     }
                     name_width(view) != from
                 },
-                "常時オートフィットの合わせ直し（#1829）",
+                "the refit of always-autofit (#1829)",
             );
             name_width(view)
         };
 
         let theme = Theme::new(&None);
 
-        // off: タイマーがそもそも張られず、幅も動かない。
+        // off: the timer is never armed in the first place, and the width does not move.
         let (default_width, off_armed, off_after) = {
             let _guard = autofit::AutoFitGuard::set(false);
-            let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+            let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
             let before = name_width(&view);
             drive(&view);
-            // 張られていれば消せる＝`Ok`、張られていなければ `Err`。
+            // If armed it can be killed = `Ok`; if not armed, `Err`.
             let armed = unsafe { KillTimer(Some(view.handle), AUTOFIT_TIMER_ID) }.is_ok();
             (before, armed, name_width(&view))
         };
 
-        // on: 本物のタイマーで名前列が内容へ広がり、かつ保存へは載らない。
+        // on: the real timer widens the Name column to the content, and it is not put into saving.
         let (on_after, pending) = {
             let _guard = autofit::AutoFitGuard::set(true);
-            let view = ItemListView::new(host, 2, &theme).expect("一覧ビューを作れない");
+            let view = ItemListView::new(host, 2, &theme).expect("failed to create the list view");
             drive(&view);
             let after = pump_until_widened(&view, default_width);
             (after, view.take_pending_column_widths())
@@ -6439,25 +6593,26 @@ mod tests {
 
         assert!(
             !off_armed,
-            "設定 off なのに合わせ直しのタイマーが張られている（#1829 はオプトイン）"
+            "the refit timer is armed even though the setting is off (#1829 is opt-in)"
         );
         assert_eq!(
             off_after, default_width,
-            "設定 off なのに列幅が動いた（#1829 はオプトイン）"
+            "the column width moved even though the setting is off (#1829 is opt-in)"
         );
         assert!(
             on_after > default_width,
-            "設定 on でも名前列が内容へ広がっていない（既定 {default_width} → {on_after}）。             印（`sync_model_layout`）・張り出し（`WM_PAINT` の `arm_if_dirty`）・実行             （`WM_TIMER`）のどれかが切れている"
+            "the Name column did not widen to the content even with the setting on (default {default_width} → {on_after}).             One of the mark (`sync_model_layout`), the arming (`arm_if_dirty` in `WM_PAINT`) and the execution             (`WM_TIMER`) is broken"
         );
         assert!(
             pending.is_none(),
-            "常時オートフィットの幅が保存へ載っている（#1829）。開いたフォルダーの数だけ             `ViewProperties.column_widths` へ内容幅が溜まる: {pending:?}"
+            "always-autofit widths are put into saving (#1829). Content widths pile up in             `ViewProperties.column_widths` for every folder opened: {pending:?}"
         );
     }
 
-    /// 本番の送り手 [`ItemListView::post_nav_edge`] で `ILVM_NAV_EDGE` を投函し、この
-    /// スレッドのキューから汲み出して配送する。`wparam` を直書きして `SendMessageW` すると
-    /// 送り手のエンコード（to_end / extend の bit 割り付け）がテストを通らない。
+    /// Posts `ILVM_NAV_EDGE` with the production sender [`ItemListView::post_nav_edge`], then
+    /// pulls it from this thread's queue and dispatches it. If `wparam` were hard-coded and sent
+    /// with `SendMessageW`, the sender's encoding (the bit assignment of to_end / extend) would
+    /// not go through the test.
     fn post_nav_edge_and_pump(view: &ItemListView, to_end: bool, extend: bool) {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
@@ -6479,11 +6634,15 @@ mod tests {
                 delivered += 1;
             }
         }
-        assert_eq!(delivered, 1, "投函した ILVM_NAV_EDGE が 1 通届いていない");
+        assert_eq!(
+            delivered, 1,
+            "the posted ILVM_NAV_EDGE did not arrive exactly once"
+        );
     }
 
-    /// `(to_end, extend)` の 4 通りが `wparam` を往復して元に戻る（送り手と受け口の bit の
-    /// 割り付けが食い違うと、`Ctrl+End` が範囲選択になる・`Ctrl+Shift+End` がマークを付けない）。
+    /// All 4 combinations of `(to_end, extend)` round-trip through `wparam` and come back (if the
+    /// bit assignments of the sender and the receiver disagree, `Ctrl+End` becomes a range
+    /// selection and `Ctrl+Shift+End` does not set the mark).
     #[test]
     fn nav_edge_wparam_round_trips() {
         for to_end in [false, true] {
@@ -6497,13 +6656,13 @@ mod tests {
         assert_ne!(
             encode_nav_edge(true, false),
             encode_nav_edge(false, true),
-            "to_end と extend が同じ bit に載っている"
+            "to_end and extend are on the same bit"
         );
     }
 
-    /// `ILVM_NAV_EDGE`（#1390）が実キー押下（`WM_KEYDOWN` の Home/End）と同じ
-    /// `input::apply_nav` を通り、行き先の計算とチェック連動（Shift 相当の `extend`）が
-    /// 一致することを確かめる。
+    /// Checks that `ILVM_NAV_EDGE` (#1390) goes through the same `input::apply_nav` as a real key
+    /// press (Home/End of `WM_KEYDOWN`), and that the destination calculation and the check
+    /// linkage (`extend`, the equivalent of Shift) match.
     #[test]
     fn edge_nav_message_moves_focus_and_extends_checks() {
         use crate::application::item_model::FileItemModel;
@@ -6529,10 +6688,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         let items: Vec<FileItem> = (0..50)
             .map(|i| {
                 FileItem::new(
@@ -6548,33 +6707,34 @@ mod tests {
         view.set_model(Box::new(FileItemModel::new(items)));
 
         {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let state = unsafe { state_mut(view.handle) }.expect("no view state");
             state.selection.select_single(25);
         }
 
-        // extend=false（to_end=false）: フォーカスだけ先頭へ動き、チェックには触れない。
+        // extend=false (to_end=false): only the focus moves to the start, and the checks are not
+        // touched.
         post_nav_edge_and_pump(&view, false, false);
         let focus_after_home =
             unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current());
-        assert_eq!(focus_after_home, Some(0), "先頭へ移動していない");
+        assert_eq!(focus_after_home, Some(0), "did not move to the start");
         let checked_after_home = unsafe { state_mut(view.handle) }
             .map(|s| s.selection.checked_indices())
             .unwrap_or_default();
         assert!(
             checked_after_home.is_empty(),
-            "extend=false なのにチェックが付いた: {checked_after_home:?}"
+            "checks were set even though extend=false: {checked_after_home:?}"
         );
 
-        // 3 と 5 を事前チェックしてから、25 起点で末尾へ Shift 拡張（to_end=true, extend=true）。
+        // Pre-check 3 and 5, then Shift-extend from 25 to the end (to_end=true, extend=true).
         {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let state = unsafe { state_mut(view.handle) }.expect("no view state");
             state.selection.set_checked(3, true);
             state.selection.set_checked(5, true);
             state.selection.select_single(25);
         }
         post_nav_edge_and_pump(&view, true, true);
         let focus_after_end = unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current());
-        assert_eq!(focus_after_end, Some(49), "末尾へ移動していない");
+        assert_eq!(focus_after_end, Some(49), "did not move to the end");
         let checked_after_end: std::collections::BTreeSet<usize> =
             unsafe { state_mut(view.handle) }
                 .map(|s| s.selection.checked_indices().into_iter().collect())
@@ -6582,13 +6742,13 @@ mod tests {
         for i in 25..=49 {
             assert!(
                 checked_after_end.contains(&i),
-                "範囲拡張（25..=49）でチェックが連動していない: {i}"
+                "the checks are not linked with the range extension (25..=49): {i}"
             );
         }
         for i in [3usize, 5] {
             assert!(
                 checked_after_end.contains(&i),
-                "範囲外の既存チェックが消えた: {i}"
+                "an existing check outside the range disappeared: {i}"
             );
         }
 
@@ -6597,9 +6757,9 @@ mod tests {
         }
     }
 
-    /// ツリーは単独選択なので、`extend`（`Ctrl+Shift+End`）でも範囲選択・チェックをせず
-    /// 末尾へ移るだけ（#1390）。`handle_edge_nav` のツリー分岐を外して `apply_nav` へ流すと
-    /// 範囲とチェックが付いて落ちる。
+    /// The tree is single-select, so even with `extend` (`Ctrl+Shift+End`) it only moves to the
+    /// end without range selection or checking (#1390). If the tree branch of `handle_edge_nav`
+    /// is removed and the flow goes to `apply_nav`, a range and checks are set and this fails.
     #[test]
     fn edge_nav_in_tree_mode_ignores_extend() {
         use crate::application::item_model::FileItemModel;
@@ -6625,10 +6785,10 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
 
         let theme = Theme::new(&None);
-        let view = ItemListView::new_tree(host, 1, &theme).expect("ツリービューを作れない");
+        let view = ItemListView::new_tree(host, 1, &theme).expect("failed to create the tree view");
         let items: Vec<FileItem> = (0..10)
             .map(|i| {
                 FileItem::new(
@@ -6643,7 +6803,7 @@ mod tests {
             .collect();
         view.set_model(Box::new(FileItemModel::new(items)));
         {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let state = unsafe { state_mut(view.handle) }.expect("no view state");
             state.selection.select_single(3);
         }
 
@@ -6657,17 +6817,20 @@ mod tests {
                     s.selection.checked_indices(),
                 )
             })
-            .expect("ビューの状態が無い");
-        assert_eq!(current, Some(9), "末尾のノードへ移動していない");
-        assert_eq!(selected, vec![9], "ツリーで範囲選択された");
-        assert!(checked.is_empty(), "ツリーでチェックが付いた: {checked:?}");
+            .expect("no view state");
+        assert_eq!(current, Some(9), "did not move to the last node");
+        assert_eq!(selected, vec![9], "a range was selected in the tree");
+        assert!(
+            checked.is_empty(),
+            "checks were set in the tree: {checked:?}"
+        );
 
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// 端ループ（#1482）の配線テスト用に、ホスト窓とビューを作る。
+    /// Creates a host window and a view for the wiring tests of edge wrap (#1482).
     fn wrap_test_view(names: &[&str], mode: Option<ViewMode>, group: bool) -> (HWND, ItemListView) {
         use crate::application::item_model::FileItemModel;
         use crate::domain::file_system::{FileItem, FileType};
@@ -6692,9 +6855,9 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
         if let Some(mode) = mode {
             view.set_view_mode(mode);
         }
@@ -6713,18 +6876,19 @@ mod tests {
             .collect();
         let mut model = FileItemModel::new(items);
         if group {
-            // 頭文字バケット（#880）。名前の頭文字ごとに 1 グループ。
+            // Initial-letter buckets (#880). One group per initial letter of the name.
             model.set_group_role(Some(SortRole::Name));
         }
         view.set_model(Box::new(model));
         (host, view)
     }
 
-    /// 実キー経路（`WM_KEYDOWN`）でキーを 1 打する。
+    /// Strikes one key through the real key route (`WM_KEYDOWN`).
     ///
-    /// 受け手（`input::handle_keydown` / `group_focus::handle_keydown`）は本物の
-    /// `GetKeyState(VK_SHIFT)` を読む。スレッドが生まれた瞬間に机上で押されていた修飾キーを
-    /// 引き継ぐと ↑↓ が範囲選択になり端で回らないので、送る直前に下ろす（#2690）。
+    /// The receivers (`input::handle_keydown` / `group_focus::handle_keydown`) read the real
+    /// `GetKeyState(VK_SHIFT)`. If the thread inherits a modifier key that was held on the desk at
+    /// the moment it was born, ↑↓ becomes a range selection and does not wrap at the edge, so the
+    /// modifier is released just before sending (#2690).
     fn press(view: &ItemListView, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
         unsafe {
             crate::presentation::key_state_test_support::release_modifier_keys();
@@ -6737,7 +6901,8 @@ mod tests {
         }
     }
 
-    /// 実キー経路で Shift+キーを 1 打する（修飾キーは Shift だけが立った状態で送る）。
+    /// Strikes Shift+key once through the real key route (sent with only Shift held as a
+    /// modifier).
     fn press_with_shift(
         view: &ItemListView,
         vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
@@ -6758,9 +6923,10 @@ mod tests {
         unsafe { state_mut(view.handle) }.and_then(|s| s.selection.current())
     }
 
-    /// 詳細表示（グループ無し）で、実キーの ↑↓ が端で回る（有効時）／止まる（無効時）。
-    /// `apply_nav` の `wrap_target` 呼び出しや `handle_keydown` の `wrap` 引数の配線を外すと落ちる。
-    /// Shift+↑ が回らないことは `real_shift_up_does_not_wrap_at_the_edge_in_details_view` で固定する。
+    /// In Details view (no grouping), the real ↑↓ keys wrap at the edges (when enabled) / stop
+    /// (when disabled). Fails if the wiring of the `wrap_target` call in `apply_nav` or the `wrap`
+    /// argument of `handle_keydown` is removed. That Shift+↑ does not wrap is pinned by
+    /// `real_shift_up_does_not_wrap_at_the_edge_in_details_view`.
     #[test]
     fn real_up_down_keys_wrap_at_the_edges_in_details_view() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -6770,23 +6936,27 @@ mod tests {
             let _guard = input::CursorWrapGuard::set(true);
             let (host, view) = wrap_test_view(&names, None, false);
             unsafe { state_mut(view.handle) }
-                .expect("状態")
+                .expect("state")
                 .selection
                 .select_single(0);
             press(&view, VK_UP);
             assert_eq!(
                 current_of(&view),
                 Some(4),
-                "wrap 有効: 先頭の ↑ が末尾へ回らない"
+                "wrap enabled: ↑ at the start does not wrap to the end"
             );
             press(&view, VK_DOWN);
             assert_eq!(
                 current_of(&view),
                 Some(0),
-                "wrap 有効: 末尾の ↓ が先頭へ回らない"
+                "wrap enabled: ↓ at the end does not wrap to the start"
             );
             press(&view, VK_DOWN);
-            assert_eq!(current_of(&view), Some(1), "途中の ↓ が 1 行進まない");
+            assert_eq!(
+                current_of(&view),
+                Some(1),
+                "↓ in the middle does not advance one row"
+            );
             unsafe {
                 let _ = DestroyWindow(host);
             }
@@ -6795,53 +6965,70 @@ mod tests {
             let _guard = input::CursorWrapGuard::set(false);
             let (host, view) = wrap_test_view(&names, None, false);
             unsafe { state_mut(view.handle) }
-                .expect("状態")
+                .expect("state")
                 .selection
                 .select_single(0);
             press(&view, VK_UP);
-            assert_eq!(current_of(&view), Some(0), "wrap 無効: 先頭の ↑ で動いた");
+            assert_eq!(
+                current_of(&view),
+                Some(0),
+                "wrap disabled: ↑ at the start moved"
+            );
             unsafe { state_mut(view.handle) }
-                .expect("状態")
+                .expect("state")
                 .selection
                 .select_single(4);
             press(&view, VK_DOWN);
-            assert_eq!(current_of(&view), Some(4), "wrap 無効: 末尾の ↓ で動いた");
+            assert_eq!(
+                current_of(&view),
+                Some(4),
+                "wrap disabled: ↓ at the end moved"
+            );
             unsafe {
                 let _ = DestroyWindow(host);
             }
         }
     }
 
-    /// 詳細表示で、端ループが有効でも実キーの Shift+↑ / Shift+↓ は端で回らない（範囲選択のまま
-    /// 端に留まる）。`input::handle_keydown` が
-    /// `GetKeyState(VK_SHIFT)` を読まずに `false` を渡すと落ちる（`wrap_target` の純関数テストでは
-    /// 届かない配線）。
+    /// In Details view, even when edge wrap is enabled, the real Shift+↑ / Shift+↓ do not wrap at
+    /// the edge (they stay at the edge as a range selection). Fails if `input::handle_keydown`
+    /// passes `false` without reading `GetKeyState(VK_SHIFT)` (wiring that the pure-function test
+    /// of `wrap_target` does not reach).
     #[test]
     fn real_shift_up_does_not_wrap_at_the_edge_in_details_view() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         let _guard = input::CursorWrapGuard::set(true);
         let (host, view) = wrap_test_view(&["a.txt", "b.txt", "c.txt"], None, false);
         unsafe { state_mut(view.handle) }
-            .expect("状態")
+            .expect("state")
             .selection
             .select_single(0);
         press_with_shift(&view, VK_UP);
-        assert_eq!(current_of(&view), Some(0), "先頭の Shift+↑ が末尾へ回った");
+        assert_eq!(
+            current_of(&view),
+            Some(0),
+            "Shift+↑ at the start wrapped to the end"
+        );
         unsafe { state_mut(view.handle) }
-            .expect("状態")
+            .expect("state")
             .selection
             .select_single(2);
         press_with_shift(&view, VK_DOWN);
-        assert_eq!(current_of(&view), Some(2), "末尾の Shift+↓ が先頭へ回った");
+        assert_eq!(
+            current_of(&view),
+            Some(2),
+            "Shift+↓ at the end wrapped to the start"
+        );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// グループ表示のグリッドで、先頭アイテムの ↑ は見出しへ乗り（アイテムへは回らない）、
-    /// 見出しからのさらなる ↑ で末尾アイテムへ回り、末尾の ↓ で先頭アイテムへ回る。
-    /// `apply_nav` で grid_group 分岐と `wrap_target` の順を入れ替える・`grid_group_nav` の
-    /// 端で回さない・`group_focus::handle_keydown` の `wrap_keep` を外す、のどれでも落ちる。
+    /// In a grouped grid, ↑ on the first item lands on the heading (it does not wrap to an item),
+    /// a further ↑ from the heading wraps to the last item, and ↓ on the last wraps to the first
+    /// item. Fails on any of: swapping the order of the grid_group branch and `wrap_target` in
+    /// `apply_nav`, not wrapping at the edge of `grid_group_nav`, or removing `wrap_keep` from
+    /// `group_focus::handle_keydown`.
     #[test]
     fn real_up_down_keys_wrap_through_headers_in_grouped_grid() {
         use crate::presentation::itemviews::item_list_view::group_focus::{FocusSpot, spot};
@@ -6853,17 +7040,17 @@ mod tests {
             true,
         );
         let focus_spot =
-            |view: &ItemListView| spot(unsafe { state_mut(view.handle) }.expect("状態"));
+            |view: &ItemListView| spot(unsafe { state_mut(view.handle) }.expect("state"));
         assert!(
             unsafe { state_mut(view.handle) }
-                .expect("状態")
+                .expect("state")
                 .layouter
                 .group_layout()
                 .is_some(),
-            "前提: グループ表示になっていない"
+            "premise: grouped display is not active"
         );
         unsafe { state_mut(view.handle) }
-            .expect("状態")
+            .expect("state")
             .selection
             .select_single(0);
 
@@ -6871,29 +7058,30 @@ mod tests {
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Header(0),
-            "先頭アイテムの ↑ は先頭の見出しへ乗る（アイテムへ回らない）"
+            "↑ on the first item lands on the first heading (it does not wrap to an item)"
         );
         press(&view, VK_UP);
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Item(3),
-            "見出し上の ↑ が末尾アイテムへ回らない"
+            "↑ on the heading does not wrap to the last item"
         );
         press(&view, VK_DOWN);
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Item(0),
-            "末尾アイテムの ↓ が先頭アイテムへ回らない"
+            "↓ on the last item does not wrap to the first item"
         );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// グループ表示のグリッドで、端ループが有効でも実キーの Shift+↑ / Shift+↓ は回らない。
-    /// アイテム上のキーは `input::handle_keydown`（`grid_group_nav`）が、見出し上のキーは
-    /// `group_focus::handle_keydown`（`wrap_keep`）が Shift を読む。前者が `false` を渡すと先頭の
-    /// Shift+↑ が見出しへ乗り、後者が `false` を渡すと見出し上の Shift+↑ が末尾へ回って落ちる。
+    /// In a grouped grid, even when edge wrap is enabled, the real Shift+↑ / Shift+↓ do not wrap.
+    /// Keys on an item read Shift in `input::handle_keydown` (`grid_group_nav`), and keys on a
+    /// heading read it in `group_focus::handle_keydown` (`wrap_keep`). If the former passes
+    /// `false`, Shift+↑ on the first item lands on the heading; if the latter passes `false`,
+    /// Shift+↑ on the heading wraps to the end, and this fails.
     #[test]
     fn real_shift_up_down_keys_do_not_wrap_in_grouped_grid() {
         use crate::presentation::itemviews::item_list_view::group_focus::{FocusSpot, spot};
@@ -6905,93 +7093,97 @@ mod tests {
             true,
         );
         let focus_spot =
-            |view: &ItemListView| spot(unsafe { state_mut(view.handle) }.expect("状態"));
+            |view: &ItemListView| spot(unsafe { state_mut(view.handle) }.expect("state"));
         assert!(
             unsafe { state_mut(view.handle) }
-                .expect("状態")
+                .expect("state")
                 .layouter
                 .group_layout()
                 .is_some(),
-            "前提: グループ表示になっていない"
+            "premise: grouped display is not active"
         );
         unsafe { state_mut(view.handle) }
-            .expect("状態")
+            .expect("state")
             .selection
             .select_single(0);
         press_with_shift(&view, VK_UP);
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Item(0),
-            "先頭アイテムの Shift+↑ が見出しへ乗った／回った"
+            "Shift+↑ on the first item landed on the heading / wrapped"
         );
         unsafe { state_mut(view.handle) }
-            .expect("状態")
+            .expect("state")
             .selection
             .select_single(3);
         press_with_shift(&view, VK_DOWN);
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Item(3),
-            "末尾アイテムの Shift+↓ が先頭へ回った"
+            "Shift+↓ on the last item wrapped to the start"
         );
-        // 見出しへは先頭アイテムから Shift 無しの ↑ で乗る（見出しのフォーカスは
-        // `select_single` では外れないので、見出し上の確認は最後に置く）。
+        // The heading is reached from the first item with ↑ without Shift (the heading's focus
+        // is not cleared by `select_single`, so the check on the heading is put last).
         unsafe { state_mut(view.handle) }
-            .expect("状態")
+            .expect("state")
             .selection
             .select_single(0);
         press(&view, VK_UP);
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Header(0),
-            "前提: 見出しへ乗る"
+            "premise: lands on the heading"
         );
         press_with_shift(&view, VK_UP);
         assert_eq!(
             focus_spot(&view),
             FocusSpot::Header(0),
-            "見出し上の Shift+↑ が末尾アイテムへ回った"
+            "Shift+↑ on the heading wrapped to the last item"
         );
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// ドラッグ開始の門番（#656）が拒む種類と、ピン行の例外（#1899）。
+    /// The kinds that the drag-start gatekeeper (#656) refuses, and the exception for pinned rows
+    /// (#1899).
     ///
-    /// ドライブルートとクラウドサービスのルートは**ピン留めできる**（`is_real_location` が
-    /// 弾くのはセクション見出しだけ）。この 2 つを転送元の禁止条件のまま扱うと、
-    /// `WM_LBUTTONDOWN` が `try_begin_external_drag` へ到達せず「ピンにはできるのに並べ替え
-    /// だけできない行」が残る——並べ替えの実装が全部正しくても、入口が無い（PR#1903 レビュー
-    /// P2）。
+    /// Drive roots and cloud service roots **can be pinned** (`is_real_location` rejects only
+    /// section headings). If these two were handled as still prohibited as transfer sources,
+    /// `WM_LBUTTONDOWN` would never reach `try_begin_external_drag` and a row would remain that
+    /// "can be pinned but only cannot be reordered" — even if the reorder implementation is
+    /// entirely correct, there is no way in (PR#1903 review P2).
     ///
-    /// 例外にするのは**掴めるようにするところまで**で、転送元になれないことは変えない。
-    /// 呼び出し側は同じ述語をもう一度引いて、真なら OLE ドラッグ（`CF_HDROP`）を作らず手動
-    /// 内部 D&D へ直行させる——載せてしまうと、ドライブルートのピンが「`C:\` のドラッグ」と
-    /// して外へ出て、別ボリュームへ落とすとドライブ丸ごとのコピーになる。
+    /// The exception goes **only as far as making them grabbable**, and does not change that they
+    /// cannot be a transfer source. The caller evaluates the same predicate again and, if true,
+    /// does not create an OLE drag (`CF_HDROP`) but sends it straight to the manual internal D&D
+    /// — if it were put on OLE, a drive-root pin would go out as a "drag of `C:\`", and dropping
+    /// it on another volume would be a whole-drive copy.
     #[test]
     fn drive_and_service_roots_are_undraggable_sources_but_still_grabbable_as_pins() {
         use std::path::Path;
 
-        // ここに書くのは**ツリーのピンノードが実際に持つ `FileItem.path`**（`add_pin_to_tree` が
-        // 載せる `VirtualPath::to_path_buf()`）で、正規 URL ではない。その差が効く——GD / Box は
-        // `to_path_buf()` が**セグメントの ID だけ**を返す（`virtual_path.rs` の `GoogleDrive` /
-        // `Box` 分岐）ので、サービスルートをピン留めしても `root` / `0` という相対パスになり、
-        // 合成コンテナともドライブルートとも判定されず**元から掴めていた**。掴めなかったのは
-        // ドライブルートと、疑似パスを `Physical` で持つ SharePoint / OneDrive のルート・
-        // サイト・プレースホルダーだけ。
+        // What is written here is **the `FileItem.path` that a tree pin node actually has** (the
+        // `VirtualPath::to_path_buf()` that `add_pin_to_tree` puts in), not the canonical URL. That
+        // difference matters — for GD / Box, `to_path_buf()` returns **only the segment ID** (the
+        // `GoogleDrive` / `Box` branches of `virtual_path.rs`), so even a pinned service root
+        // becomes a relative path like `root` / `0`, is judged neither a synthetic container nor
+        // a drive root, and **could be grabbed all along**. What could not be grabbed was only the
+        // drive root and the SharePoint / OneDrive roots, sites and placeholders, which hold a
+        // pseudo path as `Physical`.
         //
-        // (パス, 転送元にできないか, 通常行で掴めないか, ピン行で掴めないか, ピン行で OLE を
-        //  避けるか, 説明)。期待値は式から導かず 1 つずつ書く。
+        // (path, cannot be a transfer source, cannot be grabbed on a plain row, cannot be grabbed
+        //  on a pinned row, avoids OLE on a pinned row, description). The expected values are not
+        // derived from an expression but written one by one.
         let cases: &[(&str, bool, bool, bool, bool, &str)] = &[
-            ("C:\\", true, true, false, true, "ドライブルート"),
+            ("C:\\", true, true, false, true, "drive root"),
             (
                 "sharepoint-root://",
                 true,
                 true,
                 false,
                 true,
-                "SharePoint のサービスルート（合成コンテナ）",
+                "SharePoint service root (synthetic container)",
             ),
             (
                 "onedrive-personal://",
@@ -6999,7 +7191,7 @@ mod tests {
                 true,
                 false,
                 true,
-                "OneDrive のプレースホルダー（合成コンテナ）",
+                "OneDrive placeholder (synthetic container)",
             ),
             (
                 "root",
@@ -7007,7 +7199,7 @@ mod tests {
                 false,
                 false,
                 false,
-                "Google Drive のルート（ID へ潰れるので元から掴めていた）",
+                "Google Drive root (collapses to an ID, so it could be grabbed all along)",
             ),
             (
                 "C:\\Users\\foo",
@@ -7015,7 +7207,7 @@ mod tests {
                 false,
                 false,
                 false,
-                "実フォルダー（ピンでも従来どおり OLE ドラッグ）",
+                "real folder (OLE drag as before even when pinned)",
             ),
             (
                 "C:\\Users\\foo\\a.txt",
@@ -7023,7 +7215,7 @@ mod tests {
                 false,
                 false,
                 false,
-                "実ファイル",
+                "real file",
             ),
         ];
 
@@ -7032,36 +7224,38 @@ mod tests {
             assert_eq!(
                 undraggable_source(p),
                 *undraggable,
-                "転送元にできないか: {why}"
+                "whether it cannot be a transfer source: {why}"
             );
             assert_eq!(
                 blocks_drag_start(p, false),
                 *blocked_plain,
-                "通常行のドラッグ開始を止めるか: {why}"
+                "whether it stops the drag start on a plain row: {why}"
             );
             assert_eq!(
                 blocks_drag_start(p, true),
                 *blocked_pin,
-                "ピン行のドラッグ開始を止めるか: {why}"
+                "whether it stops the drag start on a pinned row: {why}"
             );
             assert_eq!(
                 record_only_drag(p, true),
                 *record_only,
-                "ピン行で OLE を避けるか: {why}"
+                "whether it avoids OLE on a pinned row: {why}"
             );
-            // 通常行は今までどおり OLE を試す（ピン行の例外がここへ漏れていない）。
-            assert!(!record_only_drag(p, false), "通常行は OLE を試す: {why}");
+            // A plain row tries OLE as before (the pinned-row exception does not leak here).
+            assert!(!record_only_drag(p, false), "a plain row tries OLE: {why}");
         }
     }
 
-    /// 無効化のテストで使うクライアント幅。**列の合計幅より広い**値にしてあり、その差が
-    /// 交互行色（#1430）の帯が列より右へ露出する幅＝#1933 で揃えた差になる。
+    /// The client width used in the invalidation tests. It is **wider than the total column
+    /// width**, and the difference is the width by which the alternating-row-color (#1430) band is
+    /// exposed right of the columns = the difference aligned in #1933.
     const CLIENT_WIDTH: i32 = 900;
 
-    /// 交互行色（#1430）の帯の色。値そのものには意味が無く、`Some` かどうかだけを見る。
+    /// The color of the alternating-row-color (#1430) band. The value itself has no meaning; only
+    /// whether it is `Some` is looked at.
     const STRIPE: COLORREF = COLORREF(0x0000_0010);
 
-    /// 詳細表示の `Layouter`（列 4 本・行高 20・ヘッダー 24）。
+    /// The Details-view `Layouter` (4 columns, row height 20, header 24).
     fn detail_layouter() -> Layouter {
         let mut l = Layouter::new(build_metrics(96, false, None));
         l.set_item_count(50);
@@ -7069,14 +7263,15 @@ mod tests {
         l
     }
 
-    /// テスト用のラベル行高（96 DPI・タイプランプ Body 14px の実測値）。
+    /// The label row height for tests (the measured value for 96 DPI and type-ramp Body 14px).
     ///
-    /// 幾何の算術だけを見るテストは実フォントに依存させず、この値を明示して渡す。**実測と
-    /// 描画の一致**（この高さの枠に単一行のラベルが収まること）は実フォントを使う
-    /// `renderer::tests` 側が守る。
+    /// Tests that look only at geometry arithmetic do not depend on the real font and pass this
+    /// value explicitly. **That the measurement and the drawing agree** (that a single-line label
+    /// fits in a frame of this height) is guarded by the `renderer::tests` side, which uses the
+    /// real font.
     const TEST_LABEL_LINE_HEIGHT: i32 = 19;
 
-    /// グリッド表示の `Layouter`（列を持たない。セル幾何は `GridMetrics` が担う）。
+    /// The grid-view `Layouter` (it has no columns; cell geometry is handled by `GridMetrics`).
     fn grid_layouter() -> Layouter {
         let mut l = Layouter::new(build_grid_metrics(
             96,
@@ -7099,25 +7294,28 @@ mod tests {
     fn the_invalid_rect_of_a_row_spans_every_column() {
         let l = detail_layouter();
         let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, None, CLIENT_WIDTH)
-            .expect("行 1 は可視");
+            .expect("row 1 is visible");
         assert_eq!(r.left, 0);
-        assert_eq!(r.right, l.total_columns_width(), "全列を覆うこと");
+        assert_eq!(r.right, l.total_columns_width(), "must cover every column");
         assert_eq!(r.top, HEADER_HEIGHT + ROW_HEIGHT);
         assert_eq!(r.bottom, HEADER_HEIGHT + ROW_HEIGHT * 2);
     }
 
-    /// #1933: 交互行色（#1430）の帯はクライアント幅いっぱいなので、**無効化もその幅**。
+    /// #1933: The alternating-row-color (#1430) band spans the full client width, so **the
+    /// invalidation is that width too**.
     ///
-    /// 塗る幅（`renderer::draw_rows`）・判定する幅（`renderer::item_touches`）と同じ
-    /// `renderer::item_extent_rect` を通すことでこれが揃う。ここだけ列の合計幅で止めると、
-    /// 帯の側の見た目が 1 行単位で変わるもの（行ごとのタグ色帯・罫線）を足したときに
-    /// **列より右だけが静かに更新されなくなる**——`InvalidateRect` は狭い矩形を黙って受ける。
+    /// This is aligned by going through the same `renderer::item_extent_rect` as the painted
+    /// width (`renderer::draw_rows`) and the hit-tested width (`renderer::item_touches`). If only
+    /// this stopped at the total column width, then when something whose band-side appearance
+    /// changes per row (a per-row tag-color band, ruled lines) is added, **only the area right of
+    /// the columns would silently stop being updated** — `InvalidateRect` silently accepts a
+    /// narrow rect.
     #[test]
     fn a_striped_row_is_invalidated_across_the_client_width() {
         let l = detail_layouter();
         assert!(
             l.total_columns_width() < CLIENT_WIDTH,
-            "列の合計幅がクライアントより狭い前提（この差が #1933 の穴）"
+            "premise: the total column width is narrower than the client (this difference is the hole of #1933)"
         );
 
         let striped = item_invalid_rect(
@@ -7128,27 +7326,39 @@ mod tests {
             Some(STRIPE),
             CLIENT_WIDTH,
         )
-        .expect("行 1 は可視");
+        .expect("row 1 is visible");
         assert_eq!(striped.left, 0);
-        assert_eq!(striped.right, CLIENT_WIDTH, "帯と同じ幅で無効化すること");
+        assert_eq!(
+            striped.right, CLIENT_WIDTH,
+            "must invalidate at the same width as the band"
+        );
         assert_eq!(
             (striped.top, striped.bottom),
             (HEADER_HEIGHT + ROW_HEIGHT, HEADER_HEIGHT + ROW_HEIGHT * 2),
-            "縦は動かさない"
+            "the vertical extent is not moved"
         );
 
-        // 帯オフ（オプトインの既定）では #1430 以前の幾何のまま。
+        // With the band off (the opt-in default), the geometry is as before #1430.
         let plain = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, None, CLIENT_WIDTH)
-            .expect("行 1 は可視");
-        assert_eq!(plain.right, l.total_columns_width(), "帯オフで広げている");
+            .expect("row 1 is visible");
+        assert_eq!(
+            plain.right,
+            l.total_columns_width(),
+            "widened even with the band off"
+        );
 
-        // 横スクロールぶんで列がクライアントより広いときは狭めない。
+        // When the columns are wider than the client because of horizontal scroll, do not narrow.
         let narrow = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 1, Some(STRIPE), 10)
-            .expect("行 1 は可視");
-        assert_eq!(narrow.right, l.total_columns_width(), "列より狭めている");
+            .expect("row 1 is visible");
+        assert_eq!(
+            narrow.right,
+            l.total_columns_width(),
+            "narrowed below the columns"
+        );
 
-        // ツリーは帯を敷かないモード（`renderer::view_stripe_color`）。塗り色が立っていても
-        // 広げない——判断は `item_invalid_rect` の中にあるので、ここで解決せずに渡して検査する。
+        // The tree is a mode that lays no band (`renderer::view_stripe_color`). Even if the fill
+        // color is set, it does not widen — the decision lives inside `item_invalid_rect`, so it
+        // is passed unresolved here and checked.
         let tree = item_invalid_rect(
             ViewMode::Tree,
             &l,
@@ -7157,55 +7367,64 @@ mod tests {
             Some(STRIPE),
             CLIENT_WIDTH,
         )
-        .expect("行 1 は可視");
-        assert_eq!(tree.right, l.total_columns_width(), "ツリーで広げている");
+        .expect("row 1 is visible");
+        assert_eq!(tree.right, l.total_columns_width(), "widened in the tree");
     }
 
-    /// #1933: グリッドは帯を敷かないので、**ビューの塗り色が立っていても**セルの幾何のまま。
-    /// セルは隙間なく並ぶので、広げると 1 セルの無効化がその行のセル全部を巻き込む。
+    /// #1933: The grid lays no band, so **even if the view's fill color is set** it keeps the
+    /// cell geometry. Cells line up without gaps, so widening would make invalidating one cell
+    /// drag in all the cells of that row.
     ///
-    /// 帯を敷くモードかの解決は `item_invalid_rect` の中（`renderer::view_stripe_color`）に
-    /// あるので、ここは解決前の `alternating_fill` を素で渡して**この関数自身**を検査する。
+    /// Whether the mode lays a band is resolved inside `item_invalid_rect`
+    /// (`renderer::view_stripe_color`), so here the unresolved `alternating_fill` is passed as is
+    /// to check **this function itself**.
     #[test]
     fn a_grid_cell_is_never_widened_to_the_client_width() {
         let l = grid_layouter();
-        let cell = l.cell_rect(3).expect("セル 3 は可視");
+        let cell = l.cell_rect(3).expect("cell 3 is visible");
         let r = item_invalid_rect(ViewMode::Grid, &l, 0, 3, Some(STRIPE), CLIENT_WIDTH)
-            .expect("セル 3 は可視");
+            .expect("cell 3 is visible");
         assert_eq!(r.left, cell.x);
         assert_eq!(r.right, cell.x + cell.width);
-        assert!(r.right < CLIENT_WIDTH, "セルはクライアント幅へ広げない");
+        assert!(
+            r.right < CLIENT_WIDTH,
+            "a cell is not widened to the client width"
+        );
     }
 
     #[test]
     fn the_invalid_rect_of_a_row_starts_below_the_column_header() {
-        // 先頭行の上端はヘッダーの下端。ヘッダーの下へ潜り込んだぶんは隠れている。
+        // The top of the first row is the bottom of the header. The part that slipped under the
+        // header is hidden.
         let l = detail_layouter();
         let r = item_invalid_rect(ViewMode::List, &l, HEADER_HEIGHT, 0, None, CLIENT_WIDTH)
-            .expect("行 0 は可視");
+            .expect("row 0 is visible");
         assert_eq!(r.top, HEADER_HEIGHT);
     }
 
-    /// グリッドの項目は行ではなくセル。**行の矩形を流用すると幅が 0 になり**、
-    /// `InvalidateRect` は空矩形を黙って無視して再描画が起きない（#682 で発見）。
+    /// A grid item is a cell, not a row. **Reusing the row rect gives width 0**, and
+    /// `InvalidateRect` silently ignores an empty rect so no repaint happens (found in #682).
     #[test]
     fn the_invalid_rect_of_a_grid_cell_is_the_cell_not_the_row() {
         let l = grid_layouter();
-        // 前提: 行の矩形は幅 0（列を 1 本も持たないため）。取り違えても None にはならない。
+        // Premise: the row rect has width 0 (because it has no columns at all). Mixing them up
+        // does not yield None.
         assert_eq!(
-            l.row_rect(3).expect("行モデルは位置を返し続ける").width,
+            l.row_rect(3)
+                .expect("the row model keeps returning a position")
+                .width,
             0,
-            "この 0 が空矩形の正体"
+            "this 0 is the cause of the empty rect"
         );
 
-        let r =
-            item_invalid_rect(ViewMode::Grid, &l, 0, 3, None, CLIENT_WIDTH).expect("セル 3 は可視");
-        let cell = l.cell_rect(3).expect("セル 3 は可視");
+        let r = item_invalid_rect(ViewMode::Grid, &l, 0, 3, None, CLIENT_WIDTH)
+            .expect("cell 3 is visible");
+        let cell = l.cell_rect(3).expect("cell 3 is visible");
         assert_eq!(r.left, cell.x);
         assert_eq!(r.right, cell.x + cell.width);
         assert_eq!(r.top, cell.y);
         assert_eq!(r.bottom, cell.y + cell.height);
-        assert!(r.right > r.left, "面積を持つこと");
+        assert!(r.right > r.left, "must have an area");
     }
 
     #[test]
@@ -7229,12 +7448,12 @@ mod tests {
 
     #[test]
     fn removal_focus_neighbor_picks_promoted_row() {
-        // 中間の行を削除 → 同じ index に繰り上がった次の行へ。
+        // Deleting a middle row → the next row that moved up into the same index.
         assert_eq!(removal_focus_neighbor(2, 5), Some(2));
-        // 末尾の行を削除 → 直前の行（新しい末尾）へ。
+        // Deleting the last row → the previous row (the new last).
         assert_eq!(removal_focus_neighbor(5, 5), Some(4));
         assert_eq!(removal_focus_neighbor(3, 3), Some(2));
-        // 最後の 1 件を削除して空 → None。
+        // Deleting the last remaining item leaves it empty → None.
         assert_eq!(removal_focus_neighbor(0, 0), None);
     }
 
@@ -7301,28 +7520,31 @@ mod tests {
         );
     }
 
-    /// 中サイズのセル寸法（枠 96・幅 120）と、その内訳（#883 / #1624）。
+    /// The medium-size cell dimensions (frame 96, width 120) and their breakdown (#883 / #1624).
     ///
-    /// 幅は #535 当時のハードコード値と一致する。高さはラベル 1 行ぶんを実測値から積むので
-    /// 定数にはならない——余白の合計だけをここで固定し、余白定数を触ったときに既定の見た目が
-    /// 黙って動くのを防ぐ。
+    /// The width matches the hard-coded value from the time of #535. The height stacks one label
+    /// row from the measured value, so it is not a constant — only the total of the margins is
+    /// pinned here, to keep the default appearance from silently moving when a margin constant is
+    /// touched.
     #[test]
     fn medium_icon_size_keeps_the_original_grid_cell_geometry() {
         assert_eq!(IconSize::Medium.thumb_px(), 96);
         assert_eq!(IconSize::Medium.cell_width(), 120);
-        // 上 8 ＋ 枠 96 ＋ 間隔 4 ＋ ラベル 1 行 ＋ 下 6。
+        // Top 8 + frame 96 + gap 4 + one label row + bottom 6.
         assert_eq!(
             IconSize::Medium.cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
             114 + TEST_LABEL_LINE_HEIGHT
         );
     }
 
-    /// セル高がラベルの行高へ 1:1 で追随する（#1624）。
+    /// The cell height follows the label's row height 1:1 (#1624).
     ///
-    /// ここが定数（旧 `GRID_LABEL_HEIGHT = 34`）に戻ると、タイプランプやユーザー指定フォントで
-    /// 行高が変わったときに枠が足りず、ラベルが下端で縦に切られる。**行高を動かした差分が
-    /// そのままセル高の差分になる**ことを見るので、「34 を 38 に書き換える」類の固定値化では
-    /// 通らない。DPI 側は余白だけがスケールし、実測値（すでに実 px）は倍にならない。
+    /// If this goes back to a constant (the old `GRID_LABEL_HEIGHT = 34`), the frame runs short
+    /// when the row height changes with the type ramp or a user-specified font, and the label is
+    /// cut off vertically at the bottom. It checks that **the difference by which the row height
+    /// was moved becomes the difference in cell height as is**, so a fixed-value change such as
+    /// "rewrite 34 to 38" does not pass. On the DPI side only the margins scale, and the measured
+    /// value (already real px) is not doubled.
     #[test]
     fn grid_cell_height_follows_the_measured_line_height() {
         for size in IconSize::ALL {
@@ -7330,28 +7552,30 @@ mod tests {
             assert_eq!(
                 size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT + 7),
                 base + 7,
-                "{size:?}: 行高の増分がセル高に乗っていない"
+                "{size:?}: the row-height increase is not reflected in the cell height"
             );
-            // 144 DPI: 余白と枠は 1.5 倍、ラベルは実測値そのまま。
+            // 144 DPI: margins and frame are 1.5x, the label is the measured value as is.
             let padding_96 = base - TEST_LABEL_LINE_HEIGHT;
             assert_eq!(
                 size.cell_height_px(144, 28),
                 padding_96 * 3 / 2 + 28,
-                "{size:?}: 実測の行高を DPI で二重にスケールしている"
+                "{size:?}: the measured row height is scaled twice by DPI"
             );
         }
     }
 
-    /// `IconSize::ALL` と `Ladder::STEPS` が **全 variant を漏れなく**並べている（#883）。
+    /// `IconSize::ALL` and `Ladder::STEPS` list **every variant without omission** (#883).
     ///
-    /// どちらも手書きの配列なので、段を足したときに片方だけ更新すると静かに壊れる:
-    /// `ALL` から漏れた段は `from_config_str` が解決できず（設定に書いても既定へ落ちる）、
-    /// `STEPS` から漏れた段は `shifted` の `position` が外れて**詳細段へ飛ぶ**。列挙漏れは
-    /// コンパイルエラーにならないので、下の網羅 match を経由して検出する（#712 の型）。
+    /// Both are hand-written arrays, so updating only one when a tier is added breaks silently:
+    /// a tier missing from `ALL` cannot be resolved by `from_config_str` (writing it in the
+    /// settings falls to the default), and a tier missing from `STEPS` makes the `position` of
+    /// `shifted` miss and **jump to the Details tier**. An omitted enumeration is not a compile
+    /// error, so it is detected through the exhaustive match below (the pattern of #712).
     #[test]
     fn every_icon_size_variant_is_listed_in_all_and_in_the_ladder() {
         for size in IconSize::ALL {
-            // variant が増えたらここがコンパイルエラーになり、配列の更新漏れに気付ける。
+            // When a variant is added this becomes a compile error, so a forgotten array update is
+            // noticed.
             let expected_ladder = match size {
                 IconSize::Medium => Ladder::Grid(IconSize::Medium),
                 IconSize::Large => Ladder::Grid(IconSize::Large),
@@ -7359,26 +7583,26 @@ mod tests {
             };
             assert!(
                 Ladder::STEPS.contains(&expected_ladder),
-                "{size:?} が Ladder::STEPS に無い（shifted が詳細段へ飛ぶ）"
+                "{size:?} is not in Ladder::STEPS (shifted jumps to the Details tier)"
             );
         }
         assert_eq!(
             Ladder::STEPS.len(),
             IconSize::ALL.len() + 1,
-            "梯子は詳細段 1 つ＋全アイコンサイズ段"
+            "the ladder is one Details tier + all icon size tiers"
         );
-        // 逆向き: STEPS のグリッド段はすべて ALL に居る。
+        // Reverse direction: every grid tier of STEPS is in ALL.
         for step in Ladder::STEPS {
             if let Ladder::Grid(size) = step {
                 assert!(
                     IconSize::ALL.contains(&size),
-                    "{size:?} が IconSize::ALL に無い"
+                    "{size:?} is not in IconSize::ALL"
                 );
             }
         }
     }
 
-    /// 段が大きくなるほど枠もセルも単調に大きくなる（#883）。
+    /// As the tier grows, both the frame and the cell grow monotonically (#883).
     #[test]
     fn icon_size_steps_grow_monotonically() {
         let sizes: Vec<i32> = IconSize::ALL.iter().map(|s| s.thumb_px()).collect();
@@ -7393,8 +7617,9 @@ mod tests {
         }
     }
 
-    /// config 文字列との相互変換が全段で往復し、未知の値は `None`（#883）。
-    /// 未知値を既定以外へ落とすと、設定ファイルの打ち間違いが黙って別サイズになる。
+    /// Conversion to and from config strings round-trips on every tier, and an unknown value is
+    /// `None` (#883). If an unknown value fell to anything other than the default, a typo in the
+    /// settings file would silently become a different size.
     #[test]
     fn icon_size_config_strings_round_trip_and_reject_unknown() {
         for size in IconSize::ALL {
@@ -7405,29 +7630,30 @@ mod tests {
         }
     }
 
-    /// Ctrl+ホイールの段は 詳細 → 中 → 大 → 特大 の一直線で、両端ではクランプする（#883）。
-    /// 巡回させると、特大からもう一段回したつもりが詳細へ落ちる。
+    /// The Ctrl+wheel tiers run in a straight line Details → Medium → Large → Extra Large and
+    /// clamp at both ends (#883). If it cycled, turning one more notch from Extra Large would
+    /// drop to Details.
     #[test]
     fn display_ladder_walks_details_to_extra_large_and_clamps() {
-        let start = Ladder::of(ViewMode::List, IconSize::Medium).expect("詳細は梯子に載る");
+        let start = Ladder::of(ViewMode::List, IconSize::Medium).expect("Details is on the ladder");
         assert_eq!(start, Ladder::Details);
-        // 上へ 1 段ずつ。
+        // Up one tier at a time.
         let up1 = start.shifted(1);
         let up2 = up1.shifted(1);
         let up3 = up2.shifted(1);
         assert_eq!(up1, Ladder::Grid(IconSize::Medium));
         assert_eq!(up2, Ladder::Grid(IconSize::Large));
         assert_eq!(up3, Ladder::Grid(IconSize::ExtraLarge));
-        // 両端でクランプ（＝同じ段が返るので呼び出し側は no-op と判定できる）。
+        // Clamp at both ends (= the same tier is returned, so the caller can judge it a no-op).
         assert_eq!(up3.shifted(1), up3);
         assert_eq!(Ladder::Details.shifted(-1), Ladder::Details);
-        // 下りも同じ並びを逆に辿る。
+        // Going down follows the same order in reverse.
         assert_eq!(up3.shifted(-1), up2);
         assert_eq!(up1.shifted(-1), Ladder::Details);
     }
 
-    /// ツリー（左ペイン）は段を持たない（#883）。ここが `Some` だと、ツリー上の Ctrl+ホイールが
-    /// コンテンツ用の表示モード切替を起こす。
+    /// The tree (left pane) has no tiers (#883). If this is `Some`, Ctrl+wheel over the tree
+    /// triggers the display-mode switch meant for the content.
     #[test]
     fn display_ladder_excludes_the_tree_mode() {
         assert_eq!(Ladder::of(ViewMode::Tree, IconSize::Large), None);
@@ -7437,8 +7663,9 @@ mod tests {
         );
     }
 
-    /// 詳細段まで下げてもアイコンサイズは失われず、上げ直すと元の段へ戻る（#883）。
-    /// ここで既定へ丸めると、特大で見ていたフォルダーが 1 往復で中サイズになる。
+    /// Dropping down to the Details tier does not lose the icon size, and going back up returns to
+    /// the original tier (#883). If it were rounded to the default here, a folder viewed at Extra
+    /// Large would become Medium after one round trip.
     #[test]
     fn dropping_to_details_keeps_the_previous_icon_size() {
         let at_xl = Ladder::Grid(IconSize::ExtraLarge);
@@ -7451,8 +7678,9 @@ mod tests {
         assert_eq!(details.view_mode(), ViewMode::List);
     }
 
-    /// グリッドの `LayoutMetrics` / `GridMetrics` が段に追従する（#883）。幾何を作る 2 経路が
-    /// 別々の段を見ると、セルの当たり判定と描画がずれる。
+    /// The grid's `LayoutMetrics` / `GridMetrics` follow the tier (#883). If the 2 routes that
+    /// build the geometry looked at different tiers, the cell hit test and the drawing would
+    /// drift apart.
     #[test]
     fn grid_metrics_follow_the_icon_size() {
         for size in IconSize::ALL {
@@ -7463,20 +7691,21 @@ mod tests {
                 size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
                 "{size:?}"
             );
-            // 行高（ホイールのフォールバック用）はセル高に一致する。
+            // The row height (for the wheel fallback) matches the cell height.
             assert_eq!(
                 build_grid_metrics(96, size, TEST_LABEL_LINE_HEIGHT).row_height,
                 size.cell_height_px(96, TEST_LABEL_LINE_HEIGHT),
                 "{size:?}"
             );
-            // ラベルの行高も 2 経路で同じ値を見る（片方だけ旧値を見ると当たり判定がずれる）。
+            // The label's row height is also read as the same value by both routes (if only one
+            // looked at the old value, the hit test would drift).
             assert_eq!(
                 grid_metrics(96, size, TEST_LABEL_LINE_HEIGHT + 5).cell_height,
                 g.cell_height + 5,
-                "{size:?}: GridMetrics が行高に追随していない"
+                "{size:?}: GridMetrics does not follow the row height"
             );
         }
-        // DPI スケールも段に比例する（200% で倍）。
+        // The DPI scale is also proportional to the tier (doubles at 200%).
         assert_eq!(
             grid_metrics(192, IconSize::Large, TEST_LABEL_LINE_HEIGHT).cell_width,
             IconSize::Large.cell_width() * 2
@@ -7485,33 +7714,39 @@ mod tests {
 
     #[test]
     fn build_metrics_appends_location_column_when_requested() {
-        // 検索結果表示（#653）: 場所列を末尾（更新日時の後）に追加する。
+        // Search results view (#653): the "Location" column is appended at the end (after
+        // Modified).
         let m = build_metrics(96, true, None);
         assert_eq!(m.columns.len(), 5);
         assert_eq!(m.columns[3].column, columns::MODIFIED);
         assert_eq!(m.columns[4].column, columns::LOCATION);
         assert!(!m.columns[4].right_aligned);
-        // 場所列なしは従来どおり 4 列。
+        // Without the "Location" column it is 4 columns as before.
         assert_eq!(build_metrics(96, false, None).columns.len(), 4);
     }
 
     #[test]
     fn build_metrics_filters_to_visible_columns() {
-        // #836: 可視集合で基本列を取捨する。Name/Modified のみ指定 → 正準順で 2 列。
+        // #836: Select the base columns by the visible set. Specifying only Name/Modified → 2
+        // columns in canonical order.
         let m = build_metrics(96, false, Some(&[columns::MODIFIED, columns::NAME]));
         assert_eq!(m.columns.len(), 2);
-        assert_eq!(m.columns[0].column, columns::NAME, "Name は先頭・正準順");
+        assert_eq!(
+            m.columns[0].column,
+            columns::NAME,
+            "Name is first, in canonical order"
+        );
         assert_eq!(m.columns[1].column, columns::MODIFIED);
     }
 
     #[test]
     fn build_metrics_forces_name_column_even_if_omitted() {
-        // Name を含まない集合でも Name は必須で残る（列ゼロを防ぐ）。
+        // Even a set without Name keeps Name, as it is required (to prevent zero columns).
         let m = build_metrics(96, false, Some(&[columns::SIZE]));
         assert_eq!(m.columns[0].column, columns::NAME);
         assert_eq!(m.columns[1].column, columns::SIZE);
         assert_eq!(m.columns.len(), 2);
-        // 空集合でも最低 Name 1 列。
+        // Even an empty set has at least the one Name column.
         let empty = build_metrics(96, false, Some(&[]));
         assert_eq!(empty.columns.len(), 1);
         assert_eq!(empty.columns[0].column, columns::NAME);
@@ -7519,7 +7754,8 @@ mod tests {
 
     #[test]
     fn build_metrics_visible_columns_keeps_location_when_searching() {
-        // 可視集合（Name のみ）でも検索の場所列（#653）は別軸として末尾に付く。
+        // Even with a visible set (Name only), the search "Location" column (#653) is appended at
+        // the end as a separate axis.
         let m = build_metrics(96, true, Some(&[columns::NAME]));
         assert_eq!(m.columns.len(), 2);
         assert_eq!(m.columns[0].column, columns::NAME);
@@ -7528,7 +7764,7 @@ mod tests {
 
     #[test]
     fn normalize_visible_columns_dedups_and_orders() {
-        // 重複除去・正準順・Location 除外・Name 必須。
+        // Deduplicate, canonical order, exclude Location, Name required.
         assert_eq!(
             normalize_visible_columns(Some(&[
                 columns::MODIFIED,
@@ -7540,9 +7776,9 @@ mod tests {
         );
     }
 
-    /// 未設定（`None`）は既定表示の列であって「トグル可能な列すべて」ではない（#1105）。
-    /// ここを取り違えると、既定非表示にしたはずの「状態」列が全フォルダーで出てしまい、
-    /// 可視アイテムごとのシェル I/O が常時走る。
+    /// Unset (`None`) means the default-shown columns, not "every toggleable column" (#1105). If
+    /// these are confused, the "Status" column that was meant to be hidden by default appears in
+    /// every folder, and shell I/O runs constantly for each visible item.
     #[test]
     fn normalize_visible_columns_defaults_exclude_status() {
         assert_eq!(normalize_visible_columns(None), default_visible_columns());
@@ -7550,8 +7786,9 @@ mod tests {
         assert!(base_columns().contains(&columns::STATUS));
     }
 
-    /// 既定非表示の列もユーザーが選べば正準順の位置に出る（#1105）。`None` の既定集合を
-    /// 走査元に使うと、選んでも一生出てこない。
+    /// A column hidden by default also appears at its canonical-order position if the user
+    /// chooses it (#1105). If the default set for `None` were used as the scan source, it would
+    /// never appear even when chosen.
     #[test]
     fn normalize_visible_columns_accepts_non_default_columns() {
         assert_eq!(
@@ -7560,8 +7797,9 @@ mod tests {
         );
     }
 
-    /// サイドテーブルに載せた値は列種別に関わらず勝つ（#1105 / #39）。「状態」列は解決値、
-    /// サイズ列はフォルダーサイズ計算が求めた値で、どちらも行データからは出せない。
+    /// A value put in the side table wins regardless of the column kind (#1105 / #39). The
+    /// "Status" column holds a resolved value and the Size column holds the value the folder size
+    /// calculation produced; neither can be derived from the row data.
     #[test]
     fn effective_cell_text_prefers_the_side_table_for_any_column() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7577,8 +7815,8 @@ mod tests {
                     stale: false,
                 },
             ),
-            // フォルダーサイズ計算（#39）が求めた値。行データは ` <dir>` のままなので、
-            // ここが行データ優先だと計算結果は一生表示されない。
+            // The value the folder size calculation (#39) produced. The row data stays ` <dir>`,
+            // so if the row data took priority here, the calculated result would never be shown.
             (
                 (7usize, columns::SIZE),
                 CellOverride {
@@ -7597,8 +7835,9 @@ mod tests {
         );
     }
 
-    /// 上書きが無い従来列は行データから引く（#39 で上書きを許した後も既定は変わらない）。
-    /// 別の行（安定 ID 違い）の上書きに引きずられないことも押さえる。
+    /// A conventional column with no override is taken from the row data (the default is
+    /// unchanged even after #39 allowed overrides). It also checks that it is not dragged along
+    /// by the override of another row (a different stable ID).
     #[test]
     fn effective_cell_text_falls_back_to_row_data_without_an_override() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7616,7 +7855,7 @@ mod tests {
         assert_eq!(
             effective_cell_text(&overrides, Some(8), columns::SIZE, &roles),
             "1,234",
-            "別の行の上書きを引いてはならない"
+            "must not pick up the override of another row"
         );
         assert_eq!(
             effective_cell_text(&HashMap::new(), Some(7), columns::SIZE, &roles),
@@ -7624,8 +7863,9 @@ mod tests {
         );
     }
 
-    /// 未解決（エントリ無し）と安定 ID を引けないビューは空セル（#1105）。仮の文字列を出すと
-    /// 「同期していない」と読めてしまうため、解決前は無表示にする。
+    /// Unresolved (no entry) and a view that cannot look up a stable ID give an empty cell
+    /// (#1105). A provisional string could be read as "not synced", so nothing is shown before
+    /// resolution.
     #[test]
     fn effective_cell_text_is_blank_until_resolved() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7650,9 +7890,9 @@ mod tests {
         );
     }
 
-    /// キャッシュ由来（`stale: true`）の上書きも文字列としては普通に勝つ——`stale` は描画色
-    /// だけに効き、`effective_cell_text` の返す文字列そのものは変えない。薄い色でも文字は
-    /// 正しく見えないと意味が無い。
+    /// An override from the cache (`stale: true`) also wins normally as a string — `stale` affects
+    /// only the draw color and does not change the string `effective_cell_text` returns. Even in
+    /// a dimmed color, the text is pointless unless it is shown correctly.
     #[test]
     fn effective_cell_text_returns_stale_text_normally() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7674,30 +7914,32 @@ mod tests {
         assert!(is_cell_override_stale(&overrides, Some(7), columns::SIZE));
         assert!(
             !is_cell_override_stale(&overrides, Some(7), columns::STATUS),
-            "別の列は stale であってはならない"
+            "another column must not be stale"
         );
         assert!(
             !is_cell_override_stale(&HashMap::new(), Some(7), columns::SIZE),
-            "上書きが無ければ stale ではない"
+            "it is not stale without an override"
         );
     }
 
     // ============================================================
-    // 列幅ドラッグ変更 / 永続化（#834）
+    // Column width drag change / persistence (#834)
     // ============================================================
 
     #[test]
     fn apply_width_overrides_scales_and_clamps() {
-        // 列は本番同様に対象 DPI（144=150%）で生成し、同 DPI で上書きを適用する。
+        // As in production, create the columns at the target DPI (144=150%) and apply the
+        // overrides at the same DPI.
         let mut cols = build_metrics(144, false, None).columns;
         let overrides = HashMap::from([
             (columns::NAME, 320),
-            (columns::SIZE, 5), // 最小幅未満 → COL_MIN_WIDTH へクランプ
+            (columns::SIZE, 5), // below the minimum width → clamped to COL_MIN_WIDTH
         ]);
         apply_width_overrides(&mut cols, &overrides, 144);
-        assert_eq!(cols[0].width, 320 * 144 / 96); // name（論理320→device）
-        assert_eq!(cols[1].width, COL_MIN_WIDTH * 144 / 96); // size クランプ後
-        // 未指定列（type/modified）は既定のまま（DPI スケール済み・レジストリ既定幅）。
+        assert_eq!(cols[0].width, 320 * 144 / 96); // name (logical 320 → device)
+        assert_eq!(cols[1].width, COL_MIN_WIDTH * 144 / 96); // size after the clamp
+        // Unspecified columns (type/modified) stay at the default (DPI-scaled, registry default
+        // width).
         assert_eq!(
             cols[2].width,
             columns::default_width(columns::TYPE) * 144 / 96
@@ -7708,37 +7950,45 @@ mod tests {
         );
     }
 
-    /// 名前列の下限は他の列より広く、保存値がそれを割っていれば引き上げる（#1911）。
+    /// The Name column's lower bound is wider than other columns', and a saved value below it is
+    /// raised (#1911).
     ///
-    /// 名前列を [`COL_MIN_WIDTH`] まで縮めた config は**この修正より前に実際に保存できた**ので、
-    /// 復元経路（`apply_saved_column_widths` → ここ）が入口として残る。
+    /// A config with the Name column shrunk to [`COL_MIN_WIDTH`] **could actually be saved before
+    /// this fix**, so the restore route (`apply_saved_column_widths` → here) remains as an entry
+    /// point.
     #[test]
     fn apply_width_overrides_raises_the_name_column_to_its_own_minimum() {
-        // 期待値は `col_min_width` から引かず**実測の内訳で書く**（引くと、下限の実装ごと
-        // 壊れても等式が付いてきて緑のままになる）。96: 4+41+40 / 144: 4+55+60。
+        // The expected values are not derived from `col_min_width` but **written from the measured
+        // breakdown** (if derived, the equation would follow even when the lower-bound
+        // implementation breaks, and stay green). 96: 4+41+40 / 144: 4+55+60.
         for (dpi, expected) in [(96u32, 85), (144u32, 119)] {
             let mut cols = build_metrics(dpi, false, None).columns;
             let overrides = HashMap::from([(columns::NAME, COL_MIN_WIDTH), (columns::SIZE, 5)]);
             apply_width_overrides(&mut cols, &overrides, dpi);
             assert_eq!(
                 cols[0].width, expected,
-                "dpi={dpi}: 名前列が汎用の下限のまま残った"
+                "dpi={dpi}: the Name column stayed at the generic lower bound"
             );
-            // 他の列は従来どおり COL_MIN_WIDTH（名前列だけを特別扱いしている）。
+            // Other columns stay at COL_MIN_WIDTH as before (only the Name column is
+            // special-cased).
             assert_eq!(cols[1].width, COL_MIN_WIDTH * dpi as i32 / 96);
         }
     }
 
-    /// 列ごとの下限（#1911）。名前列だけが固定分＋最小テキスト幅ぶん広い。
+    /// The per-column lower bound (#1911). Only the Name column is wider, by the fixed part plus
+    /// the minimum text width.
     #[test]
     fn col_min_width_is_wider_for_the_name_column() {
-        // 96 DPI: 4(padding) + 41(checkbox/icon まわりの固定分) + 40(最小テキスト幅)。
+        // 96 DPI: 4 (padding) + 41 (fixed part around the checkbox / icon) + 40 (minimum text
+        // width).
         assert_eq!(col_min_width(columns::NAME, 96), 85);
         assert_eq!(col_min_width(columns::SIZE, 96), COL_MIN_WIDTH);
-        // 144 DPI: 固定分は DPI に比例しない CELL_PADDING を含むので単純な 1.5 倍にはならない。
+        // 144 DPI: the fixed part includes the CELL_PADDING that is not proportional to DPI, so it
+        // is not a simple 1.5x.
         assert_eq!(col_min_width(columns::NAME, 144), 4 + 55 + 60);
         assert_eq!(col_min_width(columns::SIZE, 144), COL_MIN_WIDTH * 144 / 96);
-        // どの列・どの DPI でも 1px 以上（`clamp_width` の min > max パニックを避ける前提）。
+        // At least 1px for any column and any DPI (the premise for avoiding the min > max panic
+        // of `clamp_width`).
         for dpi in [96u32, 120, 144, 192] {
             for col in [columns::NAME, columns::SIZE, columns::MODIFIED] {
                 assert!(col_min_width(col, dpi) >= 1, "col={col:?} dpi={dpi}");
@@ -7756,34 +8006,35 @@ mod tests {
 
     #[test]
     fn resize_hit_detects_column_boundaries() {
-        // 96dpi・4列（name240 size100 type120 modified152）。右端は 240/340/460/612。
+        // 96dpi, 4 columns (name240 size100 type120 modified152). The right edges are
+        // 240/340/460/612.
         let cols = build_metrics(96, false, None).columns;
         let header_h = 28;
-        // name 右端 240 ちょうど・±grip(5) 内。
+        // Exactly at name's right edge 240, and within ±grip(5).
         assert_eq!(resize_hit(&cols, header_h, 96, 240, 5), Some(0));
-        assert_eq!(resize_hit(&cols, header_h, 96, 236, 5), Some(0)); // 左側から
-        assert_eq!(resize_hit(&cols, header_h, 96, 245, 5), Some(0)); // 右側から
-        // size 右端 340。
+        assert_eq!(resize_hit(&cols, header_h, 96, 236, 5), Some(0)); // from the left side
+        assert_eq!(resize_hit(&cols, header_h, 96, 245, 5), Some(0)); // from the right side
+        // size's right edge 340.
         assert_eq!(resize_hit(&cols, header_h, 96, 340, 5), Some(1));
-        // 境界から離れた列中央（120）はヒットしない。
+        // The middle of a column (120), away from a boundary, does not hit.
         assert_eq!(resize_hit(&cols, header_h, 96, 120, 5), None);
-        // ヘッダー帯の外（y >= header_h）はヒットしない。
+        // Outside the header band (y >= header_h) does not hit.
         assert_eq!(resize_hit(&cols, header_h, 96, 240, header_h), None);
-        // ヘッダー無し（Tree/Grid）はヒットしない。
+        // With no header (Tree/Grid) does not hit.
         assert_eq!(resize_hit(&cols, 0, 96, 240, 0), None);
         assert_eq!(resize_hit(&[], header_h, 96, 0, 5), None);
     }
 
     #[test]
     fn logical_width_delogicalizes_and_clamps() {
-        // device px → 96dpi 論理 px（240*144/96=360 → 360*96/144=240）。
+        // device px → 96dpi logical px (240*144/96=360 → 360*96/144=240).
         let name_w = columns::default_width(columns::NAME);
         let size_w = columns::default_width(columns::SIZE);
         assert_eq!(logical_width(name_w * 144 / 96, 144), name_w);
         assert_eq!(logical_width(size_w * 144 / 96, 144), size_w);
-        // 等倍 DPI はそのまま。
+        // 1x DPI is unchanged.
         assert_eq!(logical_width(200, 96), 200);
-        // 最小幅未満はクランプ。
+        // Below the minimum width is clamped.
         assert_eq!(logical_width(10, 96), COL_MIN_WIDTH);
     }
 
@@ -7809,10 +8060,11 @@ mod tests {
         assert_eq!(cell_text(columns::LOCATION, &roles), "reports\\2024");
     }
 
-    /// #1987: 名前列だけ双方向制御文字を開く。他の列は素通り。
+    /// #1987: Only the Name column opens bidi control characters. Other columns pass through.
     ///
-    /// 他の列まで通すと「場所」列（検索結果の相対パス）や非同期解決の値まで書き換わる。
-    /// 反転の被害を受けるのは**拡張子を持つ名前**で、そこだけを狙って開く。
+    /// If other columns were included, the "Location" column (the relative path of search
+    /// results) and asynchronously resolved values would be rewritten too. What suffers from the
+    /// reversal is **a name with an extension**, and only that is targeted and opened.
     #[test]
     fn only_the_name_column_opens_bidi_controls() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7827,12 +8079,13 @@ mod tests {
         );
     }
 
-    /// #1987: 描く側（`draw_name_text` / グリッドのラベル）と測る側（`autofit`）が
-    /// **同じ綴り**を見ていること。
+    /// #1987: The drawing side (`draw_name_text` / the grid label) and the measuring side
+    /// (`autofit`) see **the same spelling**.
     ///
-    /// 両方とも [`display_name`] を通す形にしてあるが、`effective_cell_text` は列幅の
-    /// オートフィットが 1 周して集める口でもある。ここが素の名前を返すと、開いたぶん広がった
-    /// 文字列に列幅が足りず、名前の末尾——**本当の拡張子**——が `DT_END_ELLIPSIS` に食われる。
+    /// Both are arranged to go through [`display_name`], but `effective_cell_text` is also the
+    /// entry that the column-width autofit collects from in one pass. If it returned the raw name
+    /// here, the column width would be too small for the string widened by the opened characters,
+    /// and the tail of the name — **the real extension** — would be eaten by `DT_END_ELLIPSIS`.
     #[test]
     fn the_width_measured_matches_the_name_drawn() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7843,14 +8096,17 @@ mod tests {
         let drawn = display_name(&roles);
         let measured = effective_cell_text(&no_overrides, Some(1), columns::NAME, &roles);
         assert_eq!(drawn, measured);
-        assert!(drawn.len() > roles.name.len(), "開いたぶん長くなっていない");
+        assert!(
+            drawn.len() > roles.name.len(),
+            "it did not get longer by the opened characters"
+        );
     }
 
-    /// #1987: 無害化するのは**表示だけ**で、`ItemRoles::name` はそのまま残る。
+    /// #1987: Only **the display** is sanitized, and `ItemRoles::name` is left as is.
     ///
-    /// ここが崩れると F2（`inline_edit` は `roles.name` を `EDIT` の初期値と
-    /// `state.inline.original` にする）で開いた名前をそのまま確定した瞬間に、ファイルが
-    /// `photo<U+202E>gnp.exe` という**実在しない綴りの別名**になる。
+    /// If this breaks, the moment a name opened with F2 (`inline_edit` makes `roles.name` the
+    /// initial value of `EDIT` and `state.inline.original`) is committed as is, the file becomes
+    /// **another name with a nonexistent spelling**, `photo<U+202E>gnp.exe`.
     #[test]
     fn display_name_never_writes_back_into_the_roles() {
         let roles = crate::application::item_model::ItemRoles {
@@ -7859,14 +8115,18 @@ mod tests {
         };
         let shown = display_name(&roles).into_owned();
         assert_ne!(shown, roles.name);
-        assert_eq!(roles.name, "photo\u{202E}gnp.exe", "実名が書き換わっている");
+        assert_eq!(
+            roles.name, "photo\u{202E}gnp.exe",
+            "the real name was rewritten"
+        );
     }
 
-    /// #1987: グループ見出しも名前由来なので開く。
+    /// #1987: Group headings are name-derived too, so they are opened.
     ///
-    /// 頭文字グループ（`SortRole::Name`）は制御文字が `is_alphanumeric` に当たらず記号
-    /// バケット（ラベル無し）へ落ちるので出てこないが、**種別グループのラベルは拡張子
-    /// そのもの**で、`a.tx\u{202E}t` のような名前がそのまま見出しへ届く。
+    /// For initial-letter groups (`SortRole::Name`) a control character does not match
+    /// `is_alphanumeric` and falls into the symbol bucket (no label), so it does not appear, but
+    /// **the label of a kind group is the extension itself**, and a name like `a.tx\u{202E}t`
+    /// reaches the heading as is.
     #[test]
     fn group_headers_open_bidi_controls() {
         let span = GroupSpan {
@@ -7889,76 +8149,81 @@ mod tests {
     fn effective_icon_prefers_override() {
         let mut overrides = HashMap::new();
         let placeholder = IconRef::plain(7);
-        // 未解決はモデルの仮アイコンを使う（仮アイコンはオーバーレイを持たない）。
+        // Unresolved uses the model's placeholder icon (a placeholder icon has no overlay).
         assert_eq!(effective_icon(&overrides, 3, placeholder), placeholder);
-        // 解決済みは override を使う。シェルのオーバーレイ索引（#898）も一緒に運ばれる。
+        // Resolved uses the override. The shell overlay index (#898) is carried along with it.
         let resolved = IconRef {
             index: 42,
             overlay: 2,
         };
         overrides.insert(3, resolved);
         assert_eq!(effective_icon(&overrides, 3, placeholder), resolved);
-        // 別 index には影響しない。
+        // Other indexes are unaffected.
         assert_eq!(effective_icon(&overrides, 4, placeholder), placeholder);
     }
 
     #[test]
     fn wheel_scrolls_up_on_positive_delta() {
-        // 奥へ 1 ノッチ（+120）→ 上方向＝オフセット減。
+        // One notch away (+120) → upward = the offset decreases.
         assert_eq!(wheel_offset_delta(120, 20), -(20 * WHEEL_ROWS_PER_NOTCH));
-        // 手前へ 1 ノッチ（-120）→ 下方向＝オフセット増。
+        // One notch toward you (-120) → downward = the offset increases.
         assert_eq!(wheel_offset_delta(-120, 20), 20 * WHEEL_ROWS_PER_NOTCH);
     }
 
-    /// ツリーの修飾キークリック（#1468）が「どこで開くか」へ落ちる対応。
+    /// The mapping by which a tree modifier-key click (#1468) falls to "where to open".
     ///
-    /// `wnd_proc` の中では測れない（メッセージを組み立ててウィンドウへ流す必要がある）ため、
-    /// 押下状態 → 意図の写像だけを純関数として切り出してある。**両方向を測る**——`Ctrl` と
-    /// `Alt` が入れ替わっていないこと、修飾キー無しで横取りしないこと、曖昧な組み合わせで
-    /// どちらかに倒れないこと。
+    /// It cannot be measured inside `wnd_proc` (a message would have to be built and sent to the
+    /// window), so only the mapping from pressed state → intent is split out as a pure function.
+    /// **Both directions are measured** — that `Ctrl` and `Alt` are not swapped, that nothing is
+    /// intercepted without a modifier key, and that an ambiguous combination does not fall to
+    /// either one.
     #[test]
     fn modifier_click_maps_ctrl_to_the_other_pane_and_alt_to_a_new_tab() {
         assert_eq!(
             modifier_click_action(true, false),
             Some(ModifierClickAction::OtherPane),
-            "Ctrl 単独はもう一方のペイン"
+            "Ctrl alone is the other pane"
         );
         assert_eq!(
             modifier_click_action(false, true),
             Some(ModifierClickAction::BackgroundTab),
-            "Alt 単独はバックグラウンドの新規タブ"
+            "Alt alone is a new background tab"
         );
     }
 
-    /// 修飾キーが無い／曖昧なときは横取りしない。ここが `Some` になると、ただのクリックが
-    /// ナビゲートせず選択も動かない（＝ツリーが反応しなくなる）。
+    /// With no modifier key, or an ambiguous one, nothing is intercepted. If this becomes `Some`,
+    /// a plain click neither navigates nor moves the selection (= the tree becomes
+    /// unresponsive).
     #[test]
     fn modifier_click_does_not_hijack_a_plain_or_ambiguous_click() {
-        assert_eq!(modifier_click_action(false, false), None, "修飾キー無し");
+        assert_eq!(modifier_click_action(false, false), None, "no modifier key");
         assert_eq!(
             modifier_click_action(true, true),
             None,
-            "Ctrl と Alt の同時押しはどちらにも倒さない"
+            "pressing Ctrl and Alt together does not fall to either"
         );
     }
 
-    /// #1978: `set_model` は**新しいモデル**で `Layouter` を組み直す。
+    /// #1978: `set_model` rebuilds the `Layouter` with the **new model**.
     ///
-    /// `Layouter` の件数とグループ構成は「描く行・スクロール範囲・当たり判定」の単一の材料で、
-    /// [`sync_model_layout`] は引数ではなく `state.model` を読む。差し替えより前に同期すると
-    /// 入るのは 1 世代前の件数で、`set_model` の中でそれを直す経路は無い——`WM_SIZE` も
-    /// `update_scrollbar` も `ensure_visible` も件数を触らないので、次に誰かがモデルを触るまで
-    /// 旧件数のまま残る。実アプリで数字が合って見えるのは**ストリーミング列挙（#533）に限った
-    /// 偶然の収束**——同じ列挙で `set_model` が 2 回呼ばれ、2 回目（完了時）が 1 回目（初回
-    /// バッチ）のモデル＝同じ件数を読むだけ。2 回目が無い単発の差し替え（非アクティブタブへの
-    /// 反映など）では、読むのは**遷移元フォルダー**のモデルになる。
+    /// The `Layouter`'s item count and group structure are the single source for "the rows to
+    /// draw, the scroll range, and the hit test", and [`sync_model_layout`] reads `state.model`,
+    /// not an argument. If it is synced before the swap, what goes in is the count from one
+    /// generation ago, and there is no route inside `set_model` that fixes it — neither `WM_SIZE`,
+    /// `update_scrollbar` nor `ensure_visible` touches the count, so it stays at the old count
+    /// until someone next touches the model. That the numbers look right in the real app is **a
+    /// coincidental convergence limited to streaming enumeration (#533)** — `set_model` is called
+    /// twice for the same enumeration, and the 2nd call (at completion) merely reads the model of
+    /// the 1st (the first batch) = the same count. In a one-off swap with no 2nd call (such as
+    /// reflecting into an inactive tab), what is read is the **source folder's** model.
     ///
-    /// **件数が増える向きを必ず測る。** 減る向き（100 → 3 件）は「多めに描こうとする」だけで
-    /// 行が消えないため見落としやすいが、増える向き（3 → 50 件）では **50 件のうち 3 行しか
-    /// 到達できない**（実測: `content_height` が 3 行ぶんの 90px のまま）。
+    /// **Always measure the direction in which the count grows.** The shrinking direction (100 →
+    /// 3 items) is easy to overlook because it only "tries to draw too many" and no rows vanish,
+    /// but in the growing direction (3 → 50 items) **only 3 rows of the 50 are reachable**
+    /// (measured: `content_height` stays at 90px for 3 rows).
     ///
-    /// 実ウィンドウで測るのは、スクロール範囲が `update_scrollbar` → `SetScrollInfo` という
-    /// 本番の経路を通ってはじめて外から読めるため。
+    /// It is measured on a real window because the scroll range can be read from outside only
+    /// after going through the production route `update_scrollbar` → `SetScrollInfo`.
     #[test]
     fn set_model_lays_out_the_new_model_not_the_previous_one() {
         use crate::application::item_model::FileItemModel;
@@ -7990,7 +8255,8 @@ mod tests {
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
                 PCWSTR::null(),
-                // ビューは 800x600 で作られる。全モニターの外へ置いて実機の表示を邪魔しない。
+                // The view is created at 800x600. Place it outside every monitor so it does not
+                // disturb the display of the real machine.
                 WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE,
                 -30000,
                 -30000,
@@ -8002,11 +8268,12 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("failed to create the test window");
         let theme = Theme::new(&None);
-        let view = ItemListView::new(host, 1, &theme).expect("一覧ビューを作れない");
+        let view = ItemListView::new(host, 1, &theme).expect("failed to create the list view");
 
-        // スクロール範囲（`update_scrollbar` が入れた `Layouter::content_height`）と可視範囲。
+        // The scroll range (the `Layouter::content_height` that `update_scrollbar` put in) and
+        // the visible range.
         let probe = || {
             let mut si = SCROLLINFO {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -8017,26 +8284,28 @@ mod tests {
             (si.nMax, view.viewport_range().end)
         };
 
-        // 1 行ぶんの高さ（DPI で変わる）。**`Layouter` ではなく `LayoutMetrics` から採る**——
-        // 「1 件のモデルを入れて測る」と、旧モデル基準で組む実装では 0 になり、以降の比較が
-        // すべて `0 == 0` で通ってしまう。
+        // The height of one row (it varies with DPI). **Take it from `LayoutMetrics`, not from the
+        // `Layouter`** — if measured by "putting in a 1-item model", an implementation that builds
+        // from the old model gives 0, and every later comparison would pass as `0 == 0`.
         let row_h = {
-            let state = unsafe { state_mut(view.handle) }.expect("ビューの状態が無い");
+            let state = unsafe { state_mut(view.handle) }.expect("no view state");
             state.metrics.row_height
         };
 
         view.set_model(Box::new(FileItemModel::new(items(100))));
         let (range_100, _) = probe();
-        // 件数が減る向き。
+        // The direction in which the count shrinks.
         view.set_model(Box::new(FileItemModel::new(items(3))));
         let (range_3, visible_3) = probe();
-        // 件数が増える向き（旧件数のままだと 3 行しか到達できない）。
+        // The direction in which the count grows (with the old count, only 3 rows are reachable).
         view.set_model(Box::new(FileItemModel::new(items(50))));
         let (range_50, visible_50) = probe();
 
-        // **件数が同じでもグループ行構成（#880）は 1 世代ずれる。** 見出し行は可視 index 空間を
-        // 変えるので、ここが旧モデル由来のままだと「クリックした行と選択される行が 1 つずれる」。
-        // 行数の比較だけでは、件数を先に入れてグループ構成だけ後追いになる形を素通りさせる。
+        // **Even with the same count, the group row structure (#880) is off by one generation.**
+        // Heading rows change the visible index space, so if this stays derived from the old
+        // model, "the clicked row and the selected row are off by one". Comparing only row counts
+        // would let through a form where the count is put in first and only the group structure
+        // follows later.
         let grouped = || {
             let mut model = FileItemModel::new(vec![
                 FileItem::new(
@@ -8064,7 +8333,7 @@ mod tests {
                     0,
                 ),
             ]);
-            // 頭文字バケット（#880）なので 3 件が 3 グループへ分かれる＝見出し 3 行。
+            // Initial-letter buckets (#880), so the 3 items split into 3 groups = 3 heading rows.
             model.set_group_role(Some(SortRole::Name));
             model
         };
@@ -8079,42 +8348,45 @@ mod tests {
             let _ = DestroyWindow(host);
         }
 
-        assert!(row_h > 0, "前提が崩れている: `LayoutMetrics` の行高が 0");
+        assert!(
+            row_h > 0,
+            "the premise is broken: the `LayoutMetrics` row height is 0"
+        );
         assert_eq!(
             range_100,
             100 * row_h,
-            "1 件目の一覧の件数が残っている（新しいモデルで組み直していない、#1978）"
+            "the count of the first listing remains (not rebuilt with the new model, #1978)"
         );
         assert_eq!(
             range_3,
             3 * row_h,
-            "100 件ぶんのスクロール範囲が残っている（#1978）"
+            "the scroll range for 100 items remains (#1978)"
         );
         assert_eq!(
             visible_3, 3,
-            "可視範囲が旧件数基準のまま＝当たり判定が実在しない行を返す（#1978）"
+            "the visible range is still based on the old count = the hit test returns a row that does not exist (#1978)"
         );
         assert_eq!(
             range_50,
             50 * row_h,
-            "3 件ぶんのスクロール範囲しか無い＝50 件のうち 3 行にしか到達できない（#1978）"
+            "only a 3-item scroll range exists = only 3 rows of the 50 are reachable (#1978)"
         );
         assert!(
             visible_50 > 3,
-            "可視範囲が 3 件のままで、増えた行が 1 つも描かれない（#1978）: end={visible_50}"
+            "the visible range stays at 3 items and none of the added rows is drawn (#1978): end={visible_50}"
         );
         assert_eq!(
             flat_3,
             3 * row_h,
-            "前提が崩れている: グループ無しの 3 件が 3 行ぶんになっていない"
+            "the premise is broken: 3 ungrouped items are not 3 rows tall"
         );
         assert!(
             grouped_3 > flat_3,
-            "グループ見出し 3 行が入っていない＝旧モデルの行構成のまま（#1978）: grouped={grouped_3} flat={flat_3}"
+            "the 3 group heading rows are not included = still the old model's row structure (#1978): grouped={grouped_3} flat={flat_3}"
         );
         assert_eq!(
             flat_again, flat_3,
-            "グループ無しへ戻したのに見出し行が残っている（#1978）"
+            "the heading rows remain even though it went back to ungrouped (#1978)"
         );
     }
 }
