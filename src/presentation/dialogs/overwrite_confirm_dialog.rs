@@ -1,20 +1,23 @@
-//! 上書き競合の確認ダイアログ（#801 で Explorer 風の比較 UI へ拡張）。
+//! Confirmation dialog for an overwrite conflict (extended in #801 to an Explorer-style
+//! comparison UI).
 //!
-//! # どこから出るか
+//! # Where it comes from
 //!
-//! ローカル → ローカルのコピー/移動は `IFileOperation` に委ね、競合確認も OS 標準のもの
-//! （置換 / スキップ / 情報を比較する）が出る（#576）。**このダイアログが出るのは自前で
-//! 競合を解決する経路** —— クロス FS のストリーミングコピー、Graph（SharePoint /
-//! OneDrive）の同一 FS 転送、WebDAV の同一サーバー転送 —— に限られる。
+//! Local → local copy/move is delegated to `IFileOperation`, and the OS's own conflict
+//! confirmation (Replace / Skip / Compare info for both files) appears (#576). **This dialog
+//! appears only on the routes that resolve the conflict by themselves** — the cross-FS streaming
+//! copy, the same-FS transfer on Graph (SharePoint / OneDrive), and the same-server transfer on
+//! WebDAV.
 //!
-//! # 何を見せるか
+//! # What it shows
 //!
-//! 名前だけでは「どちらが新しいか」が分からないため、コピー元とコピー先のサイズ・更新日時を
-//! 並べ、新しい方／大きい方に印を付ける。印は**文言**（「新しい」「大きい」）で示し、色は
-//! その補助に留める —— ハイコントラストでは任意の色を持ち込めないため（#905）。
+//! A name alone does not tell "which one is newer", so the size and modified date of the source
+//! and the destination are placed side by side, and the newer / larger side is marked. The mark
+//! is shown by **wording** ("newer", "larger") and color only assists it — in high contrast mode
+//! arbitrary colors cannot be brought in (#905).
 //!
-//! 値を取れない FS もあるので、取れなかった行は空のまま置く（レイアウトを動かさないため、
-//! 行そのものは常に確保する）。
+//! Some file systems cannot supply a value, so a row that could not be obtained is left empty
+//! (the row itself is always reserved so that the layout does not move).
 
 use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
@@ -36,10 +39,10 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// ユーザーが選択した上書き操作の結果。
+/// The result of the overwrite operation the user chose.
 ///
-/// 定義はドメイン層（`crate::domain::job_ui`）にあり、ここでは従来の参照パスを維持するため
-/// 再エクスポートする。
+/// The definition lives in the domain layer (`crate::domain::job_ui`); it is re-exported here to
+/// keep the existing reference path.
 pub use crate::domain::job_ui::OverwriteChoice;
 
 const ID_HEADING: i32 = 101;
@@ -47,14 +50,14 @@ const ID_SKIP: i32 = 104;
 const ID_KEEP_BOTH: i32 = 105;
 const ID_APPLY_ALL: i32 = 106;
 
-/// コピー元セクションのコントロール ID（アイコン / 見出し / サイズ / 更新日時）。
+/// Control IDs of the source section (icon / heading / size / modified date).
 const ID_SRC: SectionIds = SectionIds {
     icon: 110,
     title: 111,
     size: 112,
     modified: 113,
 };
-/// コピー先セクションのコントロール ID。
+/// Control IDs of the destination section.
 const ID_DEST: SectionIds = SectionIds {
     icon: 120,
     title: 121,
@@ -69,35 +72,35 @@ struct SectionIds {
     modified: i32,
 }
 
-/// BM_GETCHECK: チェックボックスの状態を取得するメッセージ
+/// BM_GETCHECK: the message that gets the state of a check box
 const BM_GETCHECK: u32 = 0x00F0;
-/// BST_CHECKED: チェックされた状態
+/// BST_CHECKED: the checked state
 const BST_CHECKED: isize = 1;
 
-/// SS_EDITCONTROL: STATIC で `\n` を改行として扱う。
+/// SS_EDITCONTROL: makes a STATIC treat `\n` as a line break.
 const SS_EDITCONTROL: WINDOW_STYLE = WINDOW_STYLE(0x2000);
-/// SS_ICON: STATIC をアイコン表示にする。
+/// SS_ICON: makes a STATIC display an icon.
 const SS_ICON: WINDOW_STYLE = WINDOW_STYLE(0x0003);
 /// BS_AUTOCHECKBOX
 const BS_AUTOCHECKBOX: WINDOW_STYLE = WINDOW_STYLE(3);
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
-// レイアウト定数（96 DPI 基準）
-/// このダイアログの幅。共通の `DIALOG_WIDTH`（400）ではボタンが 4 つ並ばない。
+// Layout constants (at 96 DPI)
+/// Width of this dialog. The common `DIALOG_WIDTH` (400) cannot fit four buttons in a row.
 const DIALOG_WIDTH: i32 = 480;
 const MARGIN: i32 = 16;
-/// 見出し（2 行）の高さ。
+/// Height of the heading (2 lines).
 const HEADING_HEIGHT: i32 = 36;
-/// 見出し下端〜1 つ目のセクション上端。
+/// Bottom edge of the heading to top edge of the first section.
 const HEADING_GAP: i32 = 12;
-/// セクション間の間隔。
+/// Gap between sections.
 const SECTION_GAP: i32 = 10;
-/// セクション内の 1 行の高さ。
+/// Height of one line inside a section.
 const LINE_HEIGHT: i32 = 20;
-/// セクションの行数（見出し + サイズ + 更新日時）。
+/// Number of lines in a section (heading + size + modified date).
 const SECTION_LINES: i32 = 3;
-/// アイコン右端〜テキスト左端。
+/// Right edge of the icon to left edge of the text.
 const ICON_TEXT_GAP: i32 = 12;
 const CONTENT_BUTTON_MARGIN: i32 = 12;
 const CHECKBOX_TOP_MARGIN: i32 = 12;
@@ -107,23 +110,25 @@ const BUTTON_TOP_MARGIN: i32 = 12;
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
 // ============================================================
-// 比較（純粋関数）
+// Comparison (pure functions)
 // ============================================================
 
-/// 競合した 2 つのうち、印を付ける側。
+/// Which of the two conflicting sides gets the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
     Source,
     Dest,
 }
 
-/// 更新日時が新しい側。どちらかが欠測、または「同時刻」なら `None`（印を付けない）。
+/// The side with the newer modified date. `None` (no mark) when either is missing or the times
+/// are "the same".
 ///
-/// **「同時刻」の幅は [`ConflictInfo::timestamp_tolerance`] が決める**（#1485）。FAT/exFAT の
-/// 2 秒粒度やクラウド往復の丸めで生じたずれに「新しい」と付けると、内容が同じファイルを
-/// 上書きするかどうかの判断で毎回誤った材料を見せることになる。判定そのものは
-/// [`TimestampTolerance::is_newer`](crate::domain::timestamp_tolerance::TimestampTolerance::is_newer)
-/// が単一ソースで、比較マーク（#861）・フォルダー同期（#940）と同じ規則になる。
+/// **The width of "the same time" is decided by [`ConflictInfo::timestamp_tolerance`]** (#1485).
+/// Marking a difference caused by the 2-second granularity of FAT/exFAT or by rounding in a cloud
+/// round trip as "newer" would show misleading material every time the user decides whether to
+/// overwrite a file with identical content. The judgment itself has a single source in
+/// [`TimestampTolerance::is_newer`](crate::domain::timestamp_tolerance::TimestampTolerance::is_newer),
+/// which makes it the same rule as the comparison mark (#861) and folder sync (#940).
 pub(crate) fn newer_side(info: &ConflictInfo) -> Option<Side> {
     let (a, b) = (info.source.modified, info.dest.modified);
     let tolerance = info.timestamp_tolerance;
@@ -136,7 +141,7 @@ pub(crate) fn newer_side(info: &ConflictInfo) -> Option<Side> {
     }
 }
 
-/// サイズが大きい側。どちらかが欠測、または同サイズなら `None`。
+/// The larger side. `None` when either is missing or the sizes are equal.
 pub(crate) fn larger_side(info: &ConflictInfo) -> Option<Side> {
     let (a, b) = (info.source.size?, info.dest.size?);
     match a.cmp(&b) {
@@ -146,7 +151,8 @@ pub(crate) fn larger_side(info: &ConflictInfo) -> Option<Side> {
     }
 }
 
-/// 「サイズ: 1.2 MB（大きい）」の 1 行。サイズを取れない側は `None`（行を空で置く）。
+/// The one line "Size: 1.2 MB (larger)". `None` for a side whose size cannot be obtained (the row
+/// is left empty).
 pub(crate) fn size_line(side: &ConflictSide, marked: bool) -> Option<String> {
     let value = crate::presentation::utils::format_size(side.size?);
     Some(with_marker(
@@ -155,7 +161,8 @@ pub(crate) fn size_line(side: &ConflictSide, marked: bool) -> Option<String> {
     ))
 }
 
-/// 「更新日時: 2026/07/31 10:00（新しい）」の 1 行。書式は一覧・プレビューと揃える。
+/// The one line "Modified: 2026/07/31 10:00 (newer)". The format matches the list and the
+/// preview.
 pub(crate) fn modified_line(side: &ConflictSide, marked: bool) -> Option<String> {
     let dt: chrono::DateTime<chrono::Local> = side.modified?.into();
     Some(with_marker(
@@ -174,11 +181,12 @@ fn with_marker(text: String, marker: Option<String>) -> String {
     }
 }
 
-/// 見出しの本文（2 行）。
+/// The body of the heading (2 lines).
 ///
-/// 名指しするのは**宛先にある実物**（#1186）。「コピー先には "X" が既に存在します」の主語は
-/// そこに在るファイルなので、コピー元の名前を置くと文そのものが偽になる —— Box へ
-/// `Test.txt` をコピーして `tèst.txt` に当たったとき、宛先に `Test.txt` は無い。
+/// What it names is **the real item at the destination** (#1186). The subject of `"X" already
+/// exists at the destination.` is the file that is there, so putting the source's name would make
+/// the sentence itself false — when `Test.txt` is copied to Box and hits `tèst.txt`, there is no
+/// `Test.txt` at the destination.
 pub(crate) fn heading_text(conflict: &ConflictInfo) -> String {
     crate::fl!(
         "confirmation-overwrite-message",
@@ -186,19 +194,23 @@ pub(crate) fn heading_text(conflict: &ConflictInfo) -> String {
     )
 }
 
-/// 画面に出す名前（#1987）。双方向制御文字は `<U+202E>` の綴りへ開く。
+/// The name shown on screen (#1987). Bidirectional control characters are expanded to the
+/// `<U+202E>` spelling.
 ///
-/// **アイコンを引く [`SectionSpec::name`] には通さない**。あちらは名前を
-/// `SHGetFileInfoW` へ渡して種別アイコンを解決する材料で、綴りを開くと拡張子の前に
-/// 別の文字列が挟まる。ここで開くのは、利用者が**上書きするかを決める文**だけ。
+/// **It is not passed through for [`SectionSpec::name`], which looks up the icon.** That one is
+/// the material handed to `SHGetFileInfoW` to resolve the type icon, and expanding the spelling
+/// would put another string in front of the extension. What is expanded here is only **the
+/// sentence on which the user decides whether to overwrite**.
 fn safe_name(name: &str) -> String {
     crate::domain::suspicious_name::display_safe(name).into_owned()
 }
 
-/// セクションの見出し。名前が畳まれて食い違うときだけ実名を添える（#1186）。
+/// The heading of a section. The real name is appended only when the names differ because of
+/// folding (#1186).
 ///
-/// 普通の同名衝突（大多数）では従来どおり「コピー元」「コピー先（既存）」だけを出す。常に
-/// 添えると、名前が一致していることを見出しの繰り返しで語るだけになる。
+/// For an ordinary same-name conflict (the great majority) it shows only "Source" and
+/// "Destination (existing)" as before. Appending the name every time would merely repeat in the
+/// heading that the names match.
 pub(crate) fn section_title(label: String, name: &str, differ: bool) -> String {
     if differ {
         crate::fl!(
@@ -212,15 +224,16 @@ pub(crate) fn section_title(label: String, name: &str, differ: bool) -> String {
 }
 
 // ============================================================
-// レイアウト
+// Layout
 // ============================================================
 
-/// セクション 1 つの高さ。アイコンが行の合計より高い DPI でも欠けないよう大きい方を採る。
+/// Height of one section. The larger of the two is taken so that nothing is cut off even at a
+/// DPI where the icon is taller than the sum of the lines.
 fn section_height(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     (scale(LINE_HEIGHT) * SECTION_LINES).max(icon_size)
 }
 
-/// `index` 番目（0 = コピー元, 1 = コピー先）のセクション上端。
+/// Top edge of the `index`-th section (0 = source, 1 = destination).
 fn section_y(index: i32, icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(MARGIN + HEADING_HEIGHT + HEADING_GAP)
         + index * (section_height(icon_size, scale) + scale(SECTION_GAP))
@@ -261,20 +274,23 @@ fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) 
         + scale(BUTTON_BOTTOM_MARGIN)
 }
 
-/// 「以降に適用」を出すときのボタン並び（左から）。出さないときはスキップを落とす。
+/// The button order (from the left) when "Apply to all remaining files" is shown. When it is not
+/// shown, Skip is dropped.
 fn button_ids(multi: bool) -> Vec<i32> {
     use crate::presentation::constants::id as const_id;
     if multi {
         vec![const_id::ID_OK, ID_SKIP, ID_KEEP_BOTH, const_id::ID_CANCEL]
     } else {
-        // 単一項目では「スキップ」と「キャンセル」の結果が変わらないため出さない（従来同様）。
+        // For a single item, "Skip" and "Cancel" give the same result, so Skip is not shown (as
+        // before).
         vec![const_id::ID_OK, ID_KEEP_BOTH, const_id::ID_CANCEL]
     }
 }
 
-/// ボタンのラベル。
+/// The label of a button.
 ///
-/// `ID_OK` に共通の「OK」を使わないのが要点で、3〜4 択のダイアログでは押した結果が伝わらない。
+/// The point is not to use the common "OK" for `ID_OK`: in a dialog with three or four choices it
+/// does not convey the result of pressing it.
 fn button_label(id: i32) -> String {
     use crate::presentation::constants::id as const_id;
     match id {
@@ -286,13 +302,14 @@ fn button_label(id: i32) -> String {
 }
 
 // ============================================================
-// アイコン
+// Icon
 // ============================================================
 
-/// 名前（拡張子）と種別だけからシェルアイコンを得る。
+/// Gets a shell icon from just the name (extension) and the kind.
 ///
-/// `SHGFI_USEFILEATTRIBUTES` を付けるので実体は要らない —— クラウドやアーカイブの中など、
-/// ローカルに無い項目でも同じ絵が出る。戻り値は呼び出し側が `DestroyIcon` すること。
+/// `SHGFI_USEFILEATTRIBUTES` is set, so no real entity is needed — an item that is not local, such
+/// as one inside the cloud or an archive, gets the same picture. The caller must `DestroyIcon` the
+/// return value.
 fn shell_icon(name: &str, is_dir: bool, size: i32) -> Option<HICON> {
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
@@ -321,38 +338,40 @@ fn shell_icon(name: &str, is_dir: bool, size: i32) -> Option<HICON> {
         if ok == 0 || info.hIcon.is_invalid() {
             return None;
         }
-        // 32px 固定で返ってくるので、DPI に合わせて作り直す。`LR_COPYDELETEORG` が元を消すため
-        // 二重解放にならない（ここで得た `hIcon` は共有アイコンではなく所有物）。
+        // It comes back at a fixed 32px, so recreate it to match the DPI. `LR_COPYDELETEORG`
+        // deletes the original, so there is no double free (the `hIcon` obtained here is owned,
+        // not a shared icon).
         let handle = windows::Win32::Foundation::HANDLE(info.hIcon.0);
         match CopyImage(handle, IMAGE_ICON, size, size, LR_COPYDELETEORG) {
             Ok(resized) => Some(HICON(resized.0)),
-            // 作り直せなければ元のサイズのまま使う。
+            // If it cannot be recreated, use the original size as it is.
             Err(_) => Some(info.hIcon),
         }
     }
 }
 
 // ============================================================
-// ダイアログ本体
+// The dialog itself
 // ============================================================
 
-/// セクション 1 つを組み立てるのに要る材料一式。
+/// Everything needed to build one section.
 struct SectionSpec<'a> {
     ids: &'a SectionIds,
     title: String,
     side: &'a ConflictSide,
-    /// **この側の**ファイル名（アイコンの解決に使う）。畳んで検出した競合ではコピー元と
-    /// コピー先で違う（#1186）。
+    /// The file name of **this side** (used to resolve the icon). In a conflict detected through
+    /// folding, it differs between the source and the destination (#1186).
     name: &'a str,
-    /// この側がサイズで勝っているか。
+    /// Whether this side wins on size.
     larger: bool,
-    /// この側が更新日時で勝っているか。
+    /// Whether this side wins on modified date.
     newer: bool,
-    /// 0 = コピー元, 1 = コピー先。
+    /// 0 = source, 1 = destination.
     index: i32,
 }
 
-/// コピー元・コピー先の 2 セクションぶんの材料を、比較結果込みで組み立てる。
+/// Builds the material for the two sections, source and destination, including the comparison
+/// result.
 fn section_specs(conflict: &ConflictInfo) -> Vec<SectionSpec<'_>> {
     let larger = larger_side(conflict);
     let newer = newer_side(conflict);
@@ -388,7 +407,8 @@ fn section_specs(conflict: &ConflictInfo) -> Vec<SectionSpec<'_>> {
         .collect()
 }
 
-/// その側の実名。畳んで検出した競合では両側で違う（#1186）。
+/// The real name of that side. In a conflict detected through folding it differs between the two
+/// sides (#1186).
 fn section_name(conflict: &ConflictInfo, which: Side) -> &str {
     match which {
         Side::Source => &conflict.name,
@@ -400,27 +420,28 @@ struct DialogState {
     result: OverwriteChoice,
     conflict: ConflictInfo,
     h_font: HFONT,
-    owned_font: Option<HFONT>, // DPI変更時に生成したフォント（on_destroyで解放）
+    owned_font: Option<HFONT>, // Font created on a DPI change (released in on_destroy)
     show_checkbox: bool,
     icon_size: i32,
-    /// STM_SETICON で持たせた HICON。`on_destroy` で解放する。
+    /// The HICONs handed over with STM_SETICON. Released in `on_destroy`.
     icons: Vec<HICON>,
-    /// 強調表示するラベルのコントロール ID（新しい方 / 大きい方）。
+    /// Control IDs of the labels to emphasize (the newer / larger side).
     emphasis_ids: Vec<i32>,
     dpi: u32,
 }
 
 impl DialogState {
-    /// コントロール `id` を強調するなら、渡された配色の強調色を返す。
+    /// If control `id` is to be emphasized, returns the emphasis color of the palette passed in.
     ///
-    /// 配色を**引数で受け取る**のが要点。`dialog_theme::palette_for` をここで呼び直すと、
-    /// 素の STATIC には作成時のモードが焼き付いていないため現在のシステム設定へ落ち、
-    /// 開いたままテーマを切り替えたときに強調文字だけが別配色へ移る（PR#1149 レビュー指摘）。
+    /// The point is to **receive the palette as an argument**. If `dialog_theme::palette_for` were
+    /// called again here, a plain STATIC has no mode burned in at creation time, so it would fall
+    /// back to the current system setting, and when the theme is switched while the dialog is open
+    /// only the emphasized text would move to a different palette (PR#1149 review finding).
     fn emphasis_color(&self, id: i32, palette: &dialog_theme::DialogPalette) -> Option<COLORREF> {
         self.emphasis_ids.contains(&id).then_some(palette.emphasis)
     }
 
-    /// 強調するラベル ID を競合情報から決める。
+    /// Decides the label IDs to emphasize from the conflict information.
     fn emphasis_ids(conflict: &ConflictInfo) -> Vec<i32> {
         let mut ids = Vec::new();
         match larger_side(conflict) {
@@ -436,7 +457,7 @@ impl DialogState {
         ids
     }
 
-    /// セクション 1 つ（アイコン + 見出し + サイズ + 更新日時）を作る。
+    /// Creates one section (icon + heading + size + modified date).
     unsafe fn create_section(
         window: HWND,
         spec: &SectionSpec,
@@ -466,7 +487,8 @@ impl DialogState {
             }
         }
 
-        // 取れなかった行は空文字列で置く。行そのものを消すとレイアウトが片側だけ縮む。
+        // A row that could not be obtained is placed as an empty string. Removing the row itself
+        // would shrink the layout on one side only.
         for (row, (id, text)) in [
             (spec.ids.title, spec.title.to_string()),
             (
@@ -503,7 +525,7 @@ impl DialogState {
         let scale = |v: i32| scale_to_dpi(v, dpi);
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
 
-        // 見出し（SS_EDITCONTROL で `\n` を改行として扱う）
+        // Heading (SS_EDITCONTROL makes it treat `\n` as a line break)
         ControlBuilder::new(window, dpi)
             .text(&heading_text(conflict))
             .style(WS_CHILD | WS_VISIBLE | SS_EDITCONTROL)
@@ -521,7 +543,7 @@ impl DialogState {
             icons.extend(unsafe { Self::create_section(window, &spec, icon_size, dpi) }?);
         }
 
-        // 「以降に適用」チェックボックス（複数ファイル操作時のみ）
+        // "Apply to all remaining files" check box (only for a multi-file operation)
         if show_checkbox {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
@@ -545,13 +567,14 @@ impl DialogState {
         let btn_w = scale(BUTTON_WIDTH);
         let btn_h = scale(BUTTON_HEIGHT);
 
-        // ボタンは全部ここで作る。共通の `create_ok_cancel_buttons` は使わない——選択肢が
-        // 3〜4 つあるダイアログで既定ラベルの「OK」は何が起きるか伝えない（実機で確認）。
-        // ヘルパーを使わなくても Tab 巡回からは外れない——`WS_TABSTOP` は
-        // `ControlBuilder` がクラスから付ける（#1665 / #1682）。矢印キーでは帯の中だけを
-        // 行き来する（2 個目以降が同じ群に属することを宣言する。#1697）。
+        // All the buttons are created here. The common `create_ok_cancel_buttons` is not used —
+        // in a dialog with three or four choices the default label "OK" does not tell what will
+        // happen (confirmed on a real machine). Not using the helper does not drop them from the
+        // Tab order — `ControlBuilder` sets `WS_TABSTOP` from the class (#1665 / #1682). The arrow
+        // keys move only within the band (the second and later buttons declare that they belong
+        // to the same group; #1697).
         for (i, id) in ids.iter().enumerate() {
-            // 既定ボタン（Enter で発火）は上書き。
+            // The default button (fired by Enter) is Overwrite.
             let style = if *id == const_id::ID_OK {
                 WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON
             } else {
@@ -592,7 +615,7 @@ impl DialogState {
     }
 }
 
-/// フォントを配るコントロール ID 一式（アイコンは除く）。
+/// The set of control IDs the font is applied to (the icons are excluded).
 fn font_target_ids(show_checkbox: bool) -> Vec<i32> {
     use crate::presentation::constants::id as const_id;
     let mut ids = vec![
@@ -649,7 +672,7 @@ impl DialogHandler for DialogState {
         self.icon_size = new_icon_size;
 
         unsafe {
-            // ダイアログ本体を推奨サイズ・位置へ移動
+            // Move the dialog itself to the suggested size and position
             let _ = SetWindowPos(
                 window,
                 None,
@@ -662,7 +685,7 @@ impl DialogHandler for DialogState {
                 ),
             );
 
-            // フォントを新 DPI サイズで再生成して全コントロールへ適用
+            // Recreate the font at the new DPI size and apply it to all controls
             if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
                 if let Some(old) = self.owned_font.take() {
                     let _ = DeleteObject(old.into());
@@ -676,7 +699,7 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // 見出しを再配置
+            // Reposition the heading
             if let Ok(heading) = GetDlgItem(Some(window), ID_HEADING) {
                 let _ = MoveWindow(
                     heading,
@@ -688,7 +711,7 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // アイコンを新 DPI サイズでロードし直し、セクションを再配置
+            // Reload the icons at the new DPI size and reposition the sections
             let old_icons = std::mem::take(&mut self.icons);
             for (index, (ids, which)) in [(&ID_SRC, Side::Source), (&ID_DEST, Side::Dest)]
                 .into_iter()
@@ -700,8 +723,9 @@ impl DialogHandler for DialogState {
                     Side::Source => &self.conflict.source,
                     Side::Dest => &self.conflict.dest,
                 };
-                // アイコンはその側の実名から引く（#1186）。畳んだ違いは拡張子を変えないので
-                // 絵は同じになるが、名前と絵の出所を食い違わせない。
+                // The icon is looked up from the real name of that side (#1186). The difference
+                // introduced by folding does not change the extension, so the picture is the same,
+                // but the name and the source of the picture are kept from disagreeing.
                 let name = section_name(&self.conflict, which);
                 if let Ok(icon_ctrl) = GetDlgItem(Some(window), ids.icon) {
                     if let Some(h) = shell_icon(name, side.is_dir, new_icon_size) {
@@ -731,12 +755,13 @@ impl DialogHandler for DialogState {
                     }
                 }
             }
-            // 差し替え済みの旧アイコンを解放する（STM_SETICON は所有権を移さない）。
+            // Release the old icons that have been replaced (STM_SETICON does not transfer
+            // ownership).
             for icon in old_icons {
                 let _ = DestroyIcon(icon);
             }
 
-            // チェックボックスを再配置
+            // Reposition the check box
             if self.show_checkbox
                 && let Ok(cb) = GetDlgItem(Some(window), ID_APPLY_ALL)
             {
@@ -750,7 +775,7 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // ボタンを再配置
+            // Reposition the buttons
             let button_y = calc_button_area_top(new_icon_size, self.show_checkbox, &scale)
                 + scale(BUTTON_TOP_MARGIN);
             let btn_w = scale(BUTTON_WIDTH);
@@ -778,8 +803,9 @@ impl DialogHandler for DialogState {
                 let _ = DeleteObject(font.into());
             }
         }
-        // 子より先にアイコンを壊さないよう、まず STATIC から外してから解放する
-        // （`STM_SETICON` は所有権を移さないので解放はこちらの責務）。
+        // So as not to destroy an icon before its child, detach it from the STATIC first and then
+        // release it (`STM_SETICON` does not transfer ownership, so releasing is our
+        // responsibility).
         for ids in [&ID_SRC, &ID_DEST] {
             if let Ok(ctrl) = unsafe { GetDlgItem(Some(window), ids.icon) } {
                 unsafe {
@@ -802,7 +828,7 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         use crate::presentation::constants::id as const_id;
-        // チェックボックスのクリックは状態変更のみで、ダイアログを閉じない
+        // Clicking the check box only changes its state and does not close the dialog
         if id == ID_APPLY_ALL {
             return LRESULT(0);
         }
@@ -854,10 +880,12 @@ impl OverwriteConfirmDialog {
         Self { parent }
     }
 
-    /// 上書き確認ダイアログを表示する。
+    /// Shows the overwrite confirmation dialog.
     ///
-    /// - `conflict`: 競合したファイル名と、コピー元・コピー先の比較材料
-    /// - `show_all_buttons`: 複数ファイル操作中は `true`（「以降に適用」とスキップを表示）
+    /// - `conflict`: the conflicting file name and the comparison material for the source and the
+    ///   destination
+    /// - `show_all_buttons`: `true` during a multi-file operation (shows "Apply to all remaining
+    ///   files" and Skip)
     pub fn show(
         &self,
         conflict: &ConflictInfo,
@@ -874,7 +902,7 @@ impl OverwriteConfirmDialog {
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
         let dialog_height = calc_dialog_height(icon_size, show_all_buttons, &scale);
 
-        // h_font が null なら既定ダイアログフォント（Body 14px）を生成して他のダイアログと統一する
+        // If h_font is null, create the default dialog font (Body 14px) to match the other dialogs
         let initial_font = if h_font.0.is_null() {
             DialogHelper::create_dialog_font(dpi)
         } else {
@@ -892,10 +920,10 @@ impl OverwriteConfirmDialog {
             emphasis_ids: DialogState::emphasis_ids(conflict),
             conflict: conflict.clone(),
             h_font: effective_font,
-            owned_font: None, // DPI変更時に生成したフォントのみここで管理
+            owned_font: None, // Only a font created on a DPI change is managed here
             show_checkbox,
-            icon_size: 0,      // on_create で更新される
-            icons: Vec::new(), // on_create で更新される
+            icon_size: 0,      // Updated in on_create
+            icons: Vec::new(), // Updated in on_create
             dpi,
         }));
 
@@ -938,7 +966,7 @@ impl OverwriteConfirmDialog {
 
         DialogHelper::run_modal_loop(self.parent, handle);
 
-        // show() で生成した初期フォントを解放する
+        // Release the initial font created in show()
         if let Some(f) = initial_font {
             unsafe {
                 let _ = DeleteObject(f.into());
@@ -955,11 +983,12 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
 
-    /// 文言そのものを見るテスト用に Fluent を立ち上げる。
+    /// Starts Fluent for the tests that look at the wording itself.
     ///
-    /// 未初期化のままだと `fl!` はメッセージ ID をそのまま返すため、`{$name}` が展開されず
-    /// 「どの名前が載ったか」を検査できない（ID 同士の比較になって常に通ってしまう）。
-    /// ロケールは実行環境まかせだが、検査するのは差し込んだ**名前**なので ja / en を問わない。
+    /// While it is uninitialized, `fl!` returns the message ID as it is, so `{$name}` is not
+    /// expanded and "which name was put in" cannot be checked (it would compare IDs with each
+    /// other and always pass). The locale is left to the environment, but what is checked is the
+    /// **name** that was inserted, so it works for either ja or en.
     fn setup() {
         crate::tests::i18n::init_i18n();
     }
@@ -982,29 +1011,31 @@ mod tests {
 
     #[test]
     fn newer_side_is_none_when_equal_or_missing() {
-        // 同時刻はどちらも「新しく」ない。片側でも欠測なら比較できない。
+        // Neither of two equal times is "newer". If either side is missing, they cannot be
+        // compared.
         let equal = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, Some(100)));
         assert_eq!(newer_side(&equal), None);
         let missing = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, None));
         assert_eq!(newer_side(&missing), None);
     }
 
-    /// 印は許容誤差を**超えた**差にだけ付く（#1485）。
+    /// The mark is put only on a difference that **exceeds** the tolerance (#1485).
     ///
-    /// 既定（2 秒）で 1 秒差が印なしになり、`0` を刻むと同じ 1 秒差に印が付く——**両向き**を
-    /// 見るのは、`newer_side` が `is_newer` を 2 回（順・逆）呼ぶ形で、片側だけ許容差に通しても
-    /// 順方向しか見ないテストは緑のまま通るため。
+    /// With the default (2 seconds) a 1-second difference gets no mark, and when `0` is set the
+    /// same 1-second difference gets a mark — **both directions** are checked because
+    /// `newer_side` calls `is_newer` twice (forward and reverse), and a test that looks only at
+    /// the forward direction stays green even if only one side is passed through the tolerance.
     #[test]
     fn the_newer_marker_follows_the_tolerance() {
         use crate::domain::timestamp_tolerance::TimestampTolerance;
 
-        // 既定の 2 秒。1 秒差はどちらにも印が付かない。
+        // The default of 2 seconds. A 1-second difference marks neither side.
         let within = ConflictInfo::new("a.txt", side(None, Some(101)), side(None, Some(100)));
         assert_eq!(newer_side(&within), None);
         let within_dest = ConflictInfo::new("a.txt", side(None, Some(100)), side(None, Some(101)));
         assert_eq!(newer_side(&within_dest), None);
 
-        // 厳密比較を刻むと、同じ 1 秒差に印が付く。
+        // When strict comparison is set, the same 1-second difference gets a mark.
         let strict = within
             .clone()
             .with_timestamp_tolerance(TimestampTolerance::STRICT);
@@ -1014,7 +1045,7 @@ mod tests {
             .with_timestamp_tolerance(TimestampTolerance::STRICT);
         assert_eq!(newer_side(&strict_dest), Some(Side::Dest));
 
-        // 許容差を超えれば既定でも付く。
+        // Beyond the tolerance, the mark is put even with the default.
         let beyond = ConflictInfo::new("a.txt", side(None, Some(103)), side(None, Some(100)));
         assert_eq!(newer_side(&beyond), Some(Side::Source));
     }
@@ -1031,14 +1062,15 @@ mod tests {
     fn larger_side_is_none_when_equal_or_missing() {
         let equal = ConflictInfo::new("a.txt", side(Some(10), None), side(Some(10), None));
         assert_eq!(larger_side(&equal), None);
-        // フォルダーは `size` を持たない（`ConflictSide::of` が `None` にする）。
+        // A folder has no `size` (`ConflictSide::of` makes it `None`).
         let missing = ConflictInfo::new("a.txt", side(Some(10), None), side(None, None));
         assert_eq!(larger_side(&missing), None);
     }
 
     #[test]
     fn lines_are_omitted_when_the_value_is_missing() {
-        // 取れなかったフィールドの行は空になる（行そのものは残してレイアウトを動かさない）。
+        // The row of a field that could not be obtained is empty (the row itself stays so that the
+        // layout does not move).
         assert!(size_line(&side(None, None), false).is_none());
         assert!(modified_line(&side(None, None), false).is_none());
         assert!(size_line(&side(Some(1), None), false).is_some());
@@ -1047,7 +1079,8 @@ mod tests {
 
     #[test]
     fn emphasis_targets_only_the_winning_labels() {
-        // 大きいのはコピー元、新しいのはコピー先、というときにそれぞれの行だけが強調される。
+        // When the larger one is the source and the newer one is the destination, only those
+        // respective rows are emphasized.
         let info = ConflictInfo::new(
             "a.txt",
             side(Some(20), Some(100)),
@@ -1065,7 +1098,7 @@ mod tests {
         assert!(DialogState::emphasis_ids(&ConflictInfo::named("a.txt")).is_empty());
     }
 
-    /// `emphasis_color` を試すためだけの最小の状態（窓は作らない）。
+    /// The minimal state just for trying `emphasis_color` (no window is created).
     fn state_for(conflict: &ConflictInfo) -> DialogState {
         DialogState {
             result: OverwriteChoice::Cancel,
@@ -1082,9 +1115,10 @@ mod tests {
 
     #[test]
     fn the_emphasis_color_comes_from_the_palette_it_is_given() {
-        // 渡された配色をそのまま使うこと。ここで `palette_for` を呼び直す実装に戻すと、
-        // 素の STATIC にはモードが焼き付いていないため現在のシステム設定へ落ち、開いたまま
-        // テーマを切り替えたときに強調文字だけが別配色へ移る（PR#1149 レビュー指摘）。
+        // The palette passed in must be used as it is. If the implementation went back to calling
+        // `palette_for` again here, a plain STATIC has no mode burned in, so it would fall back to
+        // the current system setting, and when the theme is switched while the dialog is open only
+        // the emphasized text would move to a different palette (PR#1149 review finding).
         let info = ConflictInfo::new(
             "a.txt",
             side(Some(20), Some(100)),
@@ -1092,27 +1126,29 @@ mod tests {
         );
         let state = state_for(&info);
 
-        // 明暗どちらの配色を渡しても、その配色の強調色が返ること。
+        // Whichever of the dark and light palettes is passed, the emphasis color of that palette
+        // must be returned.
         for is_dark in [true, false] {
             let palette = dialog_theme::palette_of(is_dark);
             assert_eq!(
                 state.emphasis_color(ID_SRC.size, &palette),
                 Some(palette.emphasis),
-                "is_dark={is_dark}: 大きい側は強調する"
+                "is_dark={is_dark}: the larger side is emphasized"
             );
             assert_eq!(
                 state.emphasis_color(ID_DEST.modified, &palette),
                 Some(palette.emphasis),
-                "is_dark={is_dark}: 新しい側は強調する"
+                "is_dark={is_dark}: the newer side is emphasized"
             );
-            // 負けた行と、そもそも強調対象でない行（見出し・アイコン）は既定色のまま。
+            // The losing rows, and rows that are not emphasis targets at all (heading, icon),
+            // keep the default color.
             assert_eq!(state.emphasis_color(ID_DEST.size, &palette), None);
             assert_eq!(state.emphasis_color(ID_SRC.modified, &palette), None);
             assert_eq!(state.emphasis_color(ID_HEADING, &palette), None);
         }
     }
 
-    /// 畳んで検出した競合（Box の `Test.txt` → `tèst.txt`、#1186）。
+    /// A conflict detected through folding (Box's `Test.txt` → `tèst.txt`, #1186).
     fn folded() -> ConflictInfo {
         ConflictInfo::new("Test.txt", side(Some(10), None), side(Some(20), None))
             .with_dest_name("tèst.txt")
@@ -1120,24 +1156,33 @@ mod tests {
 
     #[test]
     fn each_section_carries_its_own_name() {
-        // 畳んで検出した競合では、コピー元とコピー先で名前の表記が違う。両セクションへ同じ
-        // 名前を配ると、上書きで消えるファイル（`tèst.txt`）の名前がどこにも出ない。
+        // In a conflict detected through folding, the spelling of the name differs between the
+        // source and the destination. If the same name were put in both sections, the name of the
+        // file that is lost by the overwrite (`tèst.txt`) would appear nowhere.
         setup();
         let info = folded();
         let specs = section_specs(&info);
-        assert_eq!(specs[0].name, "Test.txt", "コピー元は書こうとしている名前");
-        assert_eq!(specs[1].name, "tèst.txt", "コピー先は実在する項目の名前");
-        // 見出しにも実名が載る（アイコンの解決だけに使われて終わらないこと）。
+        assert_eq!(
+            specs[0].name, "Test.txt",
+            "the source is the name being written"
+        );
+        assert_eq!(
+            specs[1].name, "tèst.txt",
+            "the destination is the name of the existing item"
+        );
+        // The real name is also in the heading (it must not end up used only for resolving the
+        // icon).
         assert!(specs[0].title.contains("Test.txt"), "{}", specs[0].title);
         assert!(specs[1].title.contains("tèst.txt"), "{}", specs[1].title);
-        // 取り違えの検出: それぞれ相手側の名前を持ち込んでいない。
+        // Detecting a mix-up: neither brings in the name of the other side.
         assert!(!specs[0].title.contains("tèst.txt"));
         assert!(!specs[1].title.contains("Test.txt"));
     }
 
     #[test]
     fn a_plain_conflict_keeps_the_bare_section_titles() {
-        // 畳まずに一致した普通の衝突では見た目を変えない（名前は見出しが 1 度言えば足りる）。
+        // An ordinary conflict whose names matched without folding looks unchanged (the heading
+        // naming it once is enough).
         setup();
         let plain = ConflictInfo::new("a.txt", side(Some(10), None), side(Some(20), None))
             .with_dest_name("a.txt");
@@ -1150,22 +1195,26 @@ mod tests {
 
     #[test]
     fn the_heading_names_what_actually_sits_at_the_destination() {
-        // 「コピー先には "X" が既に存在します」の X は宛先の実物。コピー元の名前を置くと、
-        // そのフォルダーに存在しないファイル名を名指しすることになる（#1186 の現象そのもの）。
+        // The X in `"X" already exists at the destination.` is the real item at the destination.
+        // Putting the source's name would name a file that does not exist in that folder (the very
+        // symptom of #1186).
         setup();
         let heading = heading_text(&folded());
         assert!(heading.contains("tèst.txt"), "{heading}");
         assert!(!heading.contains("Test.txt"), "{heading}");
-        // 実名を取れなかった経路では従来どおり 1 つの名前で尋ねる。
+        // On a route where the real name could not be obtained, it asks with a single name as
+        // before.
         assert!(heading_text(&ConflictInfo::named("a.txt")).contains("a.txt"));
     }
 
-    /// #1987: 上書きするかを尋ねる文の中で、双方向制御文字を開く。
+    /// #1987: Expands bidirectional control characters in the sentence that asks whether to
+    /// overwrite.
     ///
-    /// ここは利用者が**上書きを許すかどうかを決める最後の画面**で、`photo\u{202E}gnp.exe` が
-    /// 「`photoexe.png` を上書きしますか」と読めてしまうと、色分け（#1372）が一覧で出した
-    /// 警告がここで無効になる。アイコン解決に使う [`SectionSpec::name`] は開かない
-    /// （`SHGetFileInfoW` へ渡す材料なので実名のまま）——両方を 1 つのテストで見る。
+    /// This is **the last screen on which the user decides whether to allow the overwrite**, and
+    /// if `photo\u{202E}gnp.exe` could be read as "overwrite `photoexe.png`?", the warning that the
+    /// color coding (#1372) showed in the list would be nullified here. [`SectionSpec::name`],
+    /// which is used to resolve the icon, is not expanded (it is the material handed to
+    /// `SHGetFileInfoW`, so it stays the real name) — both are checked in one test.
     #[test]
     fn the_confirmation_text_opens_bidi_controls() {
         setup();
@@ -1173,7 +1222,7 @@ mod tests {
 
         let heading = heading_text(&info);
         assert!(heading.contains("photo<U+202E>gnp.exe"), "{heading}");
-        assert!(!heading.contains('\u{202E}'), "制御文字が残っている");
+        assert!(!heading.contains('\u{202E}'), "a control character remains");
 
         let named = section_title("コピー先".to_string(), "photo\u{202E}gnp.exe", true);
         assert!(named.contains("photo<U+202E>gnp.exe"), "{named}");
@@ -1181,16 +1230,17 @@ mod tests {
         let specs = section_specs(&info);
         assert_eq!(
             specs[0].name, "photo\u{202E}gnp.exe",
-            "アイコン解決に渡す名前まで開いている"
+            "even the name passed for resolving the icon is expanded"
         );
     }
 
     #[test]
     fn skip_is_offered_only_for_multi_item_operations() {
-        // 単一項目ではスキップとキャンセルの結果が変わらないので出さない（従来の挙動）。
+        // For a single item, Skip and Cancel give the same result, so Skip is not shown (the
+        // existing behavior).
         assert!(!button_ids(false).contains(&ID_SKIP));
         assert!(button_ids(true).contains(&ID_SKIP));
-        // 「両方残す」は単一項目でも意味があるので常に出す（#801）。
+        // "Keep both" is meaningful even for a single item, so it is always shown (#801).
         assert!(button_ids(false).contains(&ID_KEEP_BOTH));
         assert!(button_ids(true).contains(&ID_KEEP_BOTH));
     }
@@ -1198,27 +1248,36 @@ mod tests {
     #[test]
     fn the_primary_button_says_what_it_does() {
         crate::tests::i18n::init_i18n();
-        // 実機で確認した指摘: 3〜4 択のダイアログで既定ラベルの「OK」だと、押した結果が
-        // 伝わらない。主ボタンは「上書き」であること。
+        // A finding confirmed on a real machine: in a dialog with three or four choices, the
+        // default label "OK" does not convey the result of pressing it. The primary button must
+        // be "Overwrite".
         let primary = button_label(crate::presentation::constants::id::ID_OK);
         assert_ne!(primary, crate::fl!("common-ok"));
         assert_eq!(primary, crate::fl!("confirmation-overwrite-overwrite"));
-        // 並べる全ボタンにラベルがあること（取りこぼすと無地のボタンが出る）。
+        // Every button in the row has a label (a miss would show a blank button).
         for id in button_ids(true) {
-            assert!(!button_label(id).is_empty(), "id={id} のラベルが空");
+            assert!(
+                !button_label(id).is_empty(),
+                "the label of id={id} is empty"
+            );
         }
     }
 
     #[test]
     fn every_button_fits_the_dialog_width() {
-        // 4 ボタン（複数選択時）が右揃えで収まること。左端が負になると見切れる。
+        // Four buttons (for a multiple selection) fit right-aligned. If the left edge goes
+        // negative, it is cut off.
         let scale = |v: i32| v;
         let xs = DialogHelper::calc_right_aligned_buttons(DIALOG_WIDTH, 4, 96);
-        assert!(xs[0] >= scale(MARGIN), "左端がマージンを割っている: {xs:?}");
+        assert!(
+            xs[0] >= scale(MARGIN),
+            "left edge is inside the margin: {xs:?}"
+        );
     }
 
-    /// 検証用のダイアログ相当。実物と同じく `#32770` ではないただの窓で、
-    /// `IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、これで足りる。
+    /// A stand-in for the dialog for verification. Like the real one it is a plain window, not
+    /// `#32770`, and `IsDialogMessageW` looks at the styles of the children rather than the
+    /// class, so this is enough.
     fn host() -> HWND {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_CLIPCHILDREN};
         use windows::core::PCWSTR;
@@ -1238,17 +1297,18 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない")
+        .expect("cannot create the verification window")
     }
 
-    /// `IsDialogMessageW` が Tab で次のコントロールを決めるのに使うのと同じ関数。
+    /// The same function `IsDialogMessageW` uses to decide the next control on Tab.
     fn next_tab_item(host: HWND, from: HWND) -> HWND {
         use windows::Win32::UI::WindowsAndMessaging::GetNextDlgTabItem;
-        unsafe { GetNextDlgTabItem(host, Some(from), false) }.expect("巡回先を取れない")
+        unsafe { GetNextDlgTabItem(host, Some(from), false) }.expect("cannot get the next tab item")
     }
 
-    /// このダイアログはボタンを自前で作る（3〜4 択なので共通ヘルパーのラベルが使えない）ため、
-    /// `WS_TABSTOP` を落としてもヘルパー側の検査には掛からない。独立に測る（#1665）。
+    /// This dialog creates its buttons itself (there are three or four choices, so the label of
+    /// the common helper cannot be used), so dropping `WS_TABSTOP` would not be caught by the
+    /// helper's own check. It is measured independently (#1665).
     #[test]
     fn every_choice_is_reachable_by_tab() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -1258,11 +1318,12 @@ mod tests {
         let (_, icons) = unsafe {
             DialogState::create_controls(host, &conflict, HFONT(std::ptr::null_mut()), true, 96)
         }
-        .expect("コントロールを作れない");
+        .expect("cannot create the controls");
 
-        let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("コントロールが無い");
+        let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("no such control");
 
-        // 巡回は生成順（Z オーダー）に従う: 「以降に適用」→ 上書き → スキップ → 別名 → キャンセル。
+        // The cycle follows the creation order (Z order): "Apply to all remaining files" →
+        // Overwrite → Skip → Keep both → Cancel.
         let mut ring = vec![control(ID_APPLY_ALL)];
         ring.extend(button_ids(true).into_iter().map(control));
 
@@ -1271,7 +1332,7 @@ mod tests {
             assert_eq!(
                 next_tab_item(host, *from),
                 expected,
-                "巡回の {i} 番目から次へ回れない（WS_TABSTOP の欠落）"
+                "cannot move on from item {i} of the cycle (WS_TABSTOP is missing)"
             );
         }
 
@@ -1289,7 +1350,7 @@ mod tests {
         let without = calc_dialog_height(32, false, &scale);
         let with = calc_dialog_height(32, true, &scale);
         assert!(with > without);
-        // ボタン帯はコンテンツより下（帯の塗り分けが本文へ食い込まない）。
+        // The button band is below the content (the band's fill does not cut into the body).
         assert!(calc_button_area_top(32, true, &scale) > calc_content_bottom(32, &scale));
     }
 }
