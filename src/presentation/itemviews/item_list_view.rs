@@ -1,18 +1,21 @@
-//! オーナードロー統一ビュー本体 `ItemListView`（Dolphin の `KItemListView` 相当）。
+//! The owner-draw unified view `ItemListView` itself (the counterpart of Dolphin's
+//! `KItemListView`).
 //!
-//! ネイティブ Win32 ListView に代わり、[`ItemModel`](crate::application::item_model::ItemModel)
-//! が供給する [`ItemRoles`] を [`Layouter`] の幾何に従って自前で描画するオーナードロー
-//! 子ウィンドウ。本フェーズ（#480 Phase C）は **details モードの描画と仮想スクロール**まで
-//! を担い、選択管理・実データ配線・既存 ListView との差し替えは後続フェーズで行う。
+//! An owner-draw child window that replaces the native Win32 ListView: it paints the
+//! [`ItemRoles`] supplied by [`ItemModel`](crate::application::item_model::ItemModel) on its own,
+//! following the geometry of [`Layouter`]. This phase (#480 Phase C) covers **details-mode
+//! painting and virtual scrolling**; selection management, wiring of the real data and the
+//! replacement of the existing ListView are left to later phases.
 //!
-//! 設計上のポイント:
-//! - モデルへの参照のみ保持し（全件 materialize しない）、`WM_PAINT` で
-//!   [`Layouter::visible_range`] が返す可視行だけ `ItemModel::data()` を引いて描画する
-//!   （仮想スクロール）。
-//! - スクロール範囲は「件数 × 行高」をピクセル単位の標準スクロールバーに設定する。
-//! - 描画はオフスクリーン互換 DC へ行ってから `BitBlt` で転送する（ダブルバッファリング）。
-//! - DPI は `GetDpiForWindow` で取得し、レイアウト・フォントをスケールする。
-//! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
+//! Design points:
+//! - It keeps only a reference to the model (it does not materialize every item); on `WM_PAINT` it
+//!   calls `ItemModel::data()` only for the visible rows returned by [`Layouter::visible_range`]
+//!   and paints them (virtual scrolling).
+//! - The scroll range is set on the standard scroll bar, in pixels, as "item count × row height".
+//! - Painting goes to an off-screen compatible DC and is then transferred with `BitBlt` (double
+//!   buffering).
+//! - The DPI is obtained with `GetDpiForWindow`, and the layout and fonts are scaled by it.
+//! - Dark/light uses the color [`Palette`] that matches the theme mode.
 
 use crate::application::folder_compare::{CompareCriteria, FolderIndex};
 use crate::application::item_model::{GroupKey, GroupSpan, IconRef, ItemModel, SortRole, SortSpec};
@@ -108,107 +111,121 @@ mod selection_ops;
 mod uia;
 mod view_ops;
 
-/// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1422）。
+/// The flag is one per process, so tests that touch it serialize through an RAII guard (#1422).
 #[cfg(test)]
 pub(crate) use auto_hide::AutoHideGuard;
-/// 列の自動非表示（#1422）のプロセス全体フラグ。設定の反映は
-/// `ViewSettingsController::apply_auto_hide_columns` から行う。
+/// The process-wide flag of the automatic hiding of columns (#1422). The setting is applied from
+/// `ViewSettingsController::apply_auto_hide_columns`.
 pub use auto_hide::{auto_hide_columns_enabled, set_auto_hide_columns_enabled};
-/// フラグはプロセス全体で 1 つなので、触るテストは RAII ガードで直列化する（#1829）。
+/// The flag is one per process, so tests that touch it serialize through an RAII guard (#1829).
 #[cfg(test)]
 pub(crate) use autofit::AutoFitGuard;
-/// 常時オートフィット（#1829）のプロセス全体フラグ。設定の反映は
-/// `ViewSettingsController::apply_auto_fit_columns` から行う。
+/// The process-wide flag of the always-on autofit (#1829). The setting is applied from
+/// `ViewSettingsController::apply_auto_fit_columns`.
 pub use autofit::{auto_fit_columns_enabled, set_auto_fit_columns_enabled};
 
 #[cfg(test)]
 pub(crate) use input::CursorWrapGuard;
-/// 一覧の端で ↑↓ が反対の端へ回り込むか（#1482）のプロセス全体フラグ。
-/// 設定の反映は起動時と `SettingsChanged` で行う。
+/// The process-wide flag of whether ↑↓ wrap around to the opposite end at an end of the list
+/// (#1482). The setting is applied at startup and on `SettingsChanged`.
 pub use input::{cursor_wrap_enabled, set_cursor_wrap};
 
 pub use placeholder::ViewPlaceholder;
 
-// ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
+// ---- Layout constants (logical pixel values at 96 DPI) ----
 const ROW_HEIGHT: i32 = 20;
 const HEADER_HEIGHT: i32 = 24;
 const INDENT_PER_LEVEL: i32 = 16;
-/// 小アイコンの一辺。
+/// One side of the small icon.
 const ICON_SIZE: i32 = 16;
-/// セル内テキストの左右パディング。
+/// Left and right padding of the text in a cell.
 const CELL_PADDING: i32 = 4;
-/// ソートインジケータ（▲/▼）が列右端で占める予約幅（96 DPI 基準）。三角の底辺幅（8）＋
-/// テキストとの余白（4）。アクティブ列はこの分だけテキスト右端を内側へ詰める（#540 Phase 2）。
+/// The width the sort indicator (▲/▼) reserves at the right end of a column (at 96 DPI): the
+/// base width of the triangle (8) + the gap to the text (4). The active column pulls the right end
+/// of its text inward by this amount (#540 Phase 2).
 const SORT_INDICATOR_WIDTH: i32 = 12;
-/// 副ソートキー（#1462）の序数（「2」「3」）が三角の左で占める予約幅（96 DPI 基準）。数字 1 桁＋余白。
-/// 副キーの列はテキスト右端をこの分だけさらに詰める。オートフィットの下限は列がいつ副キーに
-/// なっても省略されないよう、常にこの幅を見込む。
+/// The width the ordinal of a secondary sort key (#1462) ("2", "3") reserves to the left of the
+/// triangle (at 96 DPI): one digit + a gap. The column of a secondary key pulls the right end of
+/// its text inward by this amount on top of that. The lower bound of autofit always allows for
+/// this width, so that the ordinal is not truncated whenever a column becomes a secondary key.
 const SORT_ORDINAL_WIDTH: i32 = 10;
-/// チェックボックス glyph の一辺（96 DPI 基準）。
+/// One side of the checkbox glyph (at 96 DPI).
 const CHECKBOX_SIZE: i32 = 13;
-/// 選択・hover のバックプレートの角丸半径（96 DPI 基準, #675）。
+/// The corner radius of the backplate of selection and hover (at 96 DPI, #675).
 ///
-/// Fluent の `ControlCornerRadius` は 4 だが、あれは行高 40px の WinUI ListView 向けで、
-/// 行高 20px の本ビューへ持ち込むと丸みが強すぎる（実機で確認）。Explorer の実測は 1px
-/// （ほぼ直角）でこちらは丸みがほぼ消える。両者の中間を採り、Fluent らしい丸みを残しつつ
-/// 低い行高でも主張しすぎない 2 とする。
+/// Fluent's `ControlCornerRadius` is 4, but that is meant for the WinUI ListView with a 40px row
+/// height; brought into this view with a 20px row height it is too round (checked on a real
+/// machine). Explorer's measurement is 1px (almost square), where the roundness nearly
+/// disappears. The value 2 takes the middle between the two, so that it keeps a Fluent-like
+/// roundness without being too assertive at a low row height.
 const BACKPLATE_RADIUS: i32 = 2;
-/// バックプレートを行の左右から内側へ詰める量（96 DPI 基準, #675）。角丸が行端で
-/// 切れず「行の内側に浮かぶ」ようにする。Explorer のナビペイン実測（左 2px）に合わせた。
+/// How far the backplate is pulled inward from the left and right of a row (at 96 DPI, #675), so
+/// that the rounded corners are not cut off at the row edge and the plate "floats inside the row".
+/// It matches the measurement of Explorer's navigation pane (2px on the left).
 const BACKPLATE_INSET: i32 = 2;
-/// ホイール 1 ノッチあたりにスクロールする行数。
+/// The number of rows to scroll per notch of the wheel.
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
-/// ラバーバンド（#838）の選択矩形の塗りの不透明度（0〜255）。Explorer の選択矩形と同じく、
-/// 囲んだ行が透けて見える程度に薄くアクセント色を乗せる。枠は不透明の 1px。
+/// The opacity (0-255) of the fill of the selection rectangle of the rubber band (#838). As with
+/// Explorer's selection rectangle, the accent color is laid on thinly enough that the enclosed
+/// rows show through. The border is an opaque 1px.
 const RUBBER_BAND_FILL_ALPHA: u8 = 48;
 
-/// `WM_LBUTTONDOWN` の wparam に入る修飾キーフラグ（`MK_CONTROL` / `MK_SHIFT`）。
-/// カスタムアイコン（クラウド SVG 等）の iIcon オフセット。この値以上の iIcon は
-/// システムイメージリストではなく `custom_image_list` の `iIcon - CUSTOM_ICON_BASE`
-/// 番目を指す。システムリストの実 index（数千程度）と衝突しない十分大きな値。
+/// The modifier-key flags that come in the wparam of `WM_LBUTTONDOWN` (`MK_CONTROL` / `MK_SHIFT`).
+/// The iIcon offset of a custom icon (a cloud SVG and the like). An iIcon at or above this value
+/// points not into the system image list but at the `iIcon - CUSTOM_ICON_BASE`-th entry of
+/// `custom_image_list`. It is large enough not to collide with the real indexes of the system list
+/// (a few thousand at most).
 ///
-/// シェルが `SHGFI_OVERLAYINDEX` で返す生の `iIcon` は上位 8bit にオーバーレイ索引を持ち
-/// この値と重なるため、オーバーレイは索引と分けて
-/// [`IconRef`](crate::application::item_model::IconRef) で持ち回る（#898）。
+/// The raw `iIcon` that the shell returns with `SHGFI_OVERLAYINDEX` carries the overlay index in
+/// its upper 8 bits and so overlaps this value; the overlay is therefore carried around separately
+/// from the index, as an [`IconRef`](crate::application::item_model::IconRef) (#898).
 const CUSTOM_ICON_BASE: i32 = 1 << 24;
 
 const MK_CONTROL_BIT: usize = 0x0008;
 const MK_SHIFT_BIT: usize = 0x0004;
 
-// 列の既定幅（96dpi 論理 px）は列レジストリ（[`columns::default_width`]）を単一の真実源とする
-// （#887: Column enum 撤廃で散在していた COL_*_WIDTH 定数を集約）。ここでは Name/Size/Type/Modified/
-// Location いずれも `columns::default_width(id)` で引く。
+// The default width of a column (logical px at 96 dpi) has the column registry
+// ([`columns::default_width`]) as its single source of truth (#887: the COL_*_WIDTH constants that
+// were scattered around are gathered there with the removal of the Column enum). Here every one of
+// Name/Size/Type/Modified/Location is looked up with `columns::default_width(id)`.
 
-/// details モードでユーザーがトグルできる基本列の**正準順**（#836）を返す。列の表示/非表示を
-/// 切り替えても列位置がこの順で安定する（Explorer と同じ挙動）。Name は先頭・必須。検索結果の
-/// 「場所」列（#653）はこの集合とは別軸（自動増減）のため含めない。並び順は列レジストリが定義する。
+/// Returns the **canonical order** of the basic columns that the user can toggle in details mode
+/// (#836). Toggling the visibility of a column keeps the column positions stable in this order
+/// (the same behavior as Explorer). Name comes first and is mandatory. The "Location" column of the
+/// search results (#653) is on a different axis from this set (it comes and goes automatically) and
+/// so is not included. The sort order is defined by the column registry.
 fn base_columns() -> Vec<ColumnId> {
     columns::toggleable_columns().collect()
 }
 
-/// 保存済み設定が無いときに表示する列の**正準順**（#1105）。[`base_columns`] からトグル可能だが
-/// 既定非表示の列（「状態」列）を除いた集合。既定表示とトグル可否を分けているため、
-/// 「メニューには出るが最初は出ない」列を持てる。
+/// The **canonical order** of the columns shown when there are no saved settings (#1105). It is
+/// [`base_columns`] minus the columns that can be toggled but are hidden by default (the "Status"
+/// column). Because the default visibility is kept apart from whether a column can be toggled, a
+/// column can be "in the menu but not shown at first".
 fn default_visible_columns() -> Vec<ColumnId> {
     columns::default_columns().collect()
 }
 
-/// 列ヘッダー境界のドラッグ判定グリップ幅（片側・96 DPI 基準, #834）。列右端からこの距離以内に
-/// カーソルがあれば「境界を掴んだ」とみなしてリサイズを開始する（Explorer 相当の当たり判定）。
+/// The grip width for dragging a column header border (per side, at 96 DPI, #834). When the cursor
+/// is within this distance of the right end of a column, the border counts as "grabbed" and a
+/// resize starts (a hit test comparable to Explorer's).
 const COL_RESIZE_GRIP: i32 = 5;
-/// 列をドラッグで縮められる下限幅（96 DPI 基準, #834）。0/負幅で列が消えるのを防ぐ。
-/// **名前列だけは別の下限**を使う（[`col_min_width`]）。
+/// The lower bound of the width to which a column can be shrunk by dragging (at 96 DPI, #834). It
+/// keeps a column from disappearing at a width of 0 or less.
+/// **Only the name column uses a different lower bound** ([`col_min_width`]).
 const COL_MIN_WIDTH: i32 = 40;
 
-/// 列 `column` を縮められる下限幅（device px, #1911）。
+/// The lower bound of the width to which column `column` can be shrunk (device px, #1911).
 ///
-/// 名前列は [`renderer::name_col_min_width`]（固定分＋最小テキスト幅）、他の列は
-/// [`COL_MIN_WIDTH`] をスケールした値。名前セルはチェックボックスとアイコンのぶんだけ左端が
-/// 内側から始まるので、テキストが左端から始まる列と同じ下限を当てるとテキスト矩形が潰れる。
+/// For the name column it is [`renderer::name_col_min_width`] (the fixed part + the minimum text
+/// width); for the other columns it is [`COL_MIN_WIDTH`] scaled. The left edge of the name cell
+/// starts further inward by the checkbox and the icon, so applying the same lower bound as a column
+/// whose text starts at the left edge would crush the text rectangle.
 ///
-/// **列ごとの下限を引くのはここ 1 か所**にして、幅が入る 3 経路——ドラッグ
-/// （[`update_column_resize`]）・保存値の適用（[`apply_width_overrides`]）・オートフィット
-/// （[`autofit`]）——から呼ぶ。下限の定義が経路ごとに割れると、片方だけ直しても気付けない。
+/// **This is the one place that looks up the lower bound of each column**, and it is called from
+/// the three routes through which a width enters: dragging ([`update_column_resize`]), applying a
+/// saved value ([`apply_width_overrides`]) and autofit ([`autofit`]). If the definition of the
+/// lower bound split per route, fixing only one of them would go unnoticed.
 fn col_min_width(column: ColumnId, dpi: u32) -> i32 {
     if column == columns::NAME {
         renderer::name_col_min_width(dpi)
@@ -217,167 +234,193 @@ fn col_min_width(column: ColumnId, dpi: u32) -> i32 {
     }
 }
 
-// ---- グリッド（大アイコン）表示のセル寸法（96 DPI 基準, #535 / #883）----
+// ---- Cell dimensions of the grid (large icon) display (at 96 DPI, #535 / #883) ----
 //
-// サムネイル枠の一辺は段（[`IconSize`]）で変わるため定数を持たず、[`IconSize::thumb_px`] が返す。
-// セル寸法も枠から導く（[`IconSize::cell_width`] / [`IconSize::cell_height_px`]）ので、以下は
-// 枠のまわりに取る余白だけを定義する。中サイズでは #535 当時の実装値（枠 96・セル幅 120）と
-// 一致する。
+// The side of the thumbnail frame changes with the tier ([`IconSize`]), so there is no constant
+// for it; [`IconSize::thumb_px`] returns it. The cell dimensions are also derived from the frame
+// ([`IconSize::cell_width`] / [`IconSize::cell_height_px`]), so what follows defines only the
+// margins taken around the frame. At the medium size they match the implementation values of
+// #535 (frame 96, cell width 120).
 //
-// **ラベル領域の高さだけは定数にしない**（#1624）。ここはフォント 1 行ぶんで、行高はタイプ
-// ランプ（#670）とユーザー指定フォントで変わる。96 DPI 基準の定数を DPI 倍する形にすると、
-// 行高が変わった時点で追随できず——実際 #535 当時のフォント（行高 15px）の 2 行ぶんだった 34px
-// が Body 14px（行高 19px）に合わなくなり、折り返した名前が枠の下端で縦に切られていた。
-// 実測した行高（[`crate::presentation::text_draw::line_height`]）を [`ViewState::label`] が
-// 持ち回り、ラベル枠・セル高・インラインリネームの `EDIT` はそこから導く。
-/// サムネイル枠の左右の余白（片側）。
+// **Only the height of the label area is not a constant** (#1624). It is one line of the font, and
+// the line height changes with the type ramp (#670) and the font the user specifies. A constant at
+// 96 DPI multiplied by the DPI cannot follow once the line height changes — indeed 34px, which
+// was two lines of the font at the time of #535 (line height 15px), no longer fit Body 14px (line
+// height 19px), and a wrapped name was cut off vertically at the bottom of the frame. The measured
+// line height ([`crate::presentation::text_draw::line_height`]) is carried around by
+// [`ViewState::label`], and the label frame, the cell height and the `EDIT` of the inline rename
+// are derived from it.
+/// The margin on the left and right of the thumbnail frame (per side).
 const GRID_CELL_SIDE_PADDING: i32 = 12;
-/// サムネイル枠の上端の余白。
+/// The margin at the top of the thumbnail frame.
 const GRID_CELL_TOP_PADDING: i32 = 8;
-/// ラベル領域の下端の余白。
+/// The margin at the bottom of the label area.
 const GRID_CELL_BOTTOM_PADDING: i32 = 6;
-/// サムネイル枠とファイル名ラベルの間隔。
+/// The gap between the thumbnail frame and the file name label.
 const GRID_THUMB_LABEL_GAP: i32 = 4;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
 static CLASS_ONCE: Once = Once::new();
 
-// ---- 親への WM_NOTIFY カスタム通知コード ----
+// ---- Custom WM_NOTIFY notification codes to the parent ----
 //
-// ネイティブ ListView の `LVN_BEGINSCROLL` / `LVN_ENDSCROLL` 相当を、オーナードロー
-// ビューが自前で合成して親へ送る。可視範囲ロール解決（[roles_updater]）の
-// pause / resume / update_viewport を親（実アプリでは main window, Phase E の検証では
-// デモホスト）が駆動するための契約。親は `NMHDR.code` で分岐し、最新の可視範囲は
-// [`ItemListView::viewport_range`] で読む。
+// The owner-draw view composes its own counterparts of the native ListView's `LVN_BEGINSCROLL` /
+// `LVN_ENDSCROLL` and sends them to the parent. This is the contract by which the parent (the main
+// window in the real application, a demo host in the Phase E verification) drives the pause /
+// resume / update_viewport of the visible-range role resolution ([roles_updater]). The parent
+// branches on `NMHDR.code`, and the latest visible range is read with
+// [`ItemListView::viewport_range`].
 //
-// システムの `NM_*` / `LVN_*` は 0xFFFFFE00 以上の高位コードのため、低位の独自値で衝突しない。
+// The system's `NM_*` / `LVN_*` are high codes at or above 0xFFFFFE00, so these low custom values
+// do not collide with them.
 //
 // [roles_updater]: crate::application::roles_updater
-/// スクロール開始（最初のスクロール操作）。親は新規ロール解決の投入を止める（pause）。
+/// Scrolling started (the first scroll operation). The parent stops submitting new role
+/// resolutions (pause).
 pub const ILVN_SCROLL_BEGIN: u32 = 0x1B00;
-/// スクロール停止（一定時間操作なし）。親は現在の可視範囲で再投入する（resume）。
+/// Scrolling stopped (no operation for a fixed time). The parent resubmits with the current
+/// visible range (resume).
 pub const ILVN_SCROLL_END: u32 = 0x1B01;
-/// 可視範囲の変化（スクロール中・リサイズ）。親は現在の可視範囲で `update_viewport` する。
+/// The visible range changed (while scrolling, on resize). The parent calls `update_viewport` with
+/// the current visible range.
 pub const ILVN_VIEWPORT_CHANGED: u32 = 0x1B02;
-/// ツリーモードでノードが展開されたが子が未ロード。親は [`ItemListView::take_pending_expand`] で
-/// ノードハンドルを取り出し、子を取得して [`ItemListView::set_children`] で戻す（遅延 populate）。
+/// In tree mode a node was expanded but its children are not loaded yet. The parent takes out the
+/// node handle with [`ItemListView::take_pending_expand`], fetches the children and returns them
+/// with [`ItemListView::set_children`] (lazy populate).
 pub const ILVN_EXPAND_NEEDED: u32 = 0x1B03;
-/// このビューがキーボードフォーカスを得た（`WM_SETFOCUS`）。ネイティブ ListView の `NM_SETFOCUS`
-/// 相当。親は通知元の `idFrom` からアクティブペインを切り替え、フォーカス追跡を更新する。
+/// This view gained keyboard focus (`WM_SETFOCUS`). The counterpart of the native ListView's
+/// `NM_SETFOCUS`. The parent switches the active pane by the `idFrom` of the sender and updates
+/// its focus tracking.
 pub const ILVN_GOT_FOCUS: u32 = 0x1B04;
-/// フォーカス行が活性化された（ダブルクリック or Enter）。ネイティブ ListView の
-/// `NM_DBLCLK` / `NM_RETURN` 相当。親は [`ItemListView::focused_index`] で対象行を読み、
-/// フォルダー進入・アーカイブ進入・ファイル実行を行う。
+/// The focused row was activated (double-click or Enter). The counterpart of the native
+/// ListView's `NM_DBLCLK` / `NM_RETURN`. The parent reads the target row with
+/// [`ItemListView::focused_index`] and enters the folder, enters the archive or runs the file.
 ///
-/// ダブルクリック経路はコンテンツペイン（List / Grid）に限るが、**Enter 経路はモードを問わない**
-/// ため tree モードのビューも送る。`treeview_notify_handler` はこのコードを処理しないので素通り
-/// する（ツリーの進入は `ILVN_TREE_SELECTION_CHANGED` が担う）。
+/// The double-click route is limited to the content panes (List / Grid), but **the Enter route is
+/// independent of the mode**, so a tree-mode view sends it too. `treeview_notify_handler` does not
+/// handle this code, so it passes through (entering a tree node is done by
+/// `ILVN_TREE_SELECTION_CHANGED`).
 pub const ILVN_ITEM_ACTIVATED: u32 = 0x1B05;
-/// Backspace が押された。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。親は検索中なら
-/// クエリ末尾を削り、そうでなければ親フォルダーへ移動する。
+/// Backspace was pressed. The counterpart of the native ListView's `LVN_KEYDOWN`(VK_BACK). While
+/// searching the parent trims the end of the query; otherwise it moves to the parent folder.
 pub const ILVN_BACKSPACE: u32 = 0x1B06;
-/// ツリーモードで選択ノードがユーザー操作（クリック・矢印キー）で変わった。ネイティブ TreeView の
-/// `TVN_SELCHANGEDW` 相当。親は [`ItemListView::selected_node`] で対象ノードを読み、
-/// `item_map` から VirtualPath を引いてナビゲートする。プログラム的な
-/// [`ItemListView::select_node`] では送出しない（ナビのループ防止）。
+/// In tree mode the selected node changed by a user operation (a click, an arrow key). The
+/// counterpart of the native TreeView's `TVN_SELCHANGEDW`. The parent reads the target node with
+/// [`ItemListView::selected_node`], looks up the VirtualPath in `item_map` and navigates. It is
+/// not sent by the programmatic [`ItemListView::select_node`] (to prevent a navigation loop).
 pub const ILVN_TREE_SELECTION_CHANGED: u32 = 0x1B07;
 
-/// ツリーモードでユーザー操作により展開/折りたたみ状態が変わった (#537)。親はツリー監視 watcher を
-/// 現在の展開状態へ再追従させる（折りたたまれたノードの監視を停止する）。
+/// In tree mode the expanded/collapsed state changed by a user operation (#537). The parent makes
+/// the tree-watching watcher follow the current expanded state again (it stops watching the
+/// collapsed nodes).
 pub const ILVN_TREE_EXPANSION_CHANGED: u32 = 0x1B08;
 
-/// コマンドの操作対象が変わった（#677）。親はコマンドバーのボタン可否を更新する。
+/// The target of the commands changed (#677). The parent updates which buttons of the command bar
+/// are enabled.
 ///
-/// 「選択が変わるたび」ではなく「`Pane::get_selected_items` が拾う対象の**有無**が変わった
-/// とき」だけ送る。判定材料は毎メッセージ後に [`ViewState`] から導出して前回と比べるため、
-/// 選択を変える経路が増えても通知漏れは起きない（送出側で覚える状態を持たない）。
+/// It is sent only when "the **presence** of the target that `Pane::get_selected_items` picks up
+/// changed", not "every time the selection changes". The basis of the decision is derived from
+/// [`ViewState`] after every message and compared with the previous one, so even if the routes that
+/// change the selection grow, no notification is missed (the sending side holds no state to
+/// remember).
 ///
-/// 導出はモードを問わないので **tree モードのビューも送る**（クリック・矢印キーで選択要約が
-/// 変わるため）。`treeview_notify_handler` はこのコードを処理しないので素通りする。
+/// The derivation is independent of the mode, so **a tree-mode view sends it too** (a click or an
+/// arrow key changes the selection summary). `treeview_notify_handler` does not handle this code,
+/// so it passes through.
 pub const ILVN_COMMAND_TARGET_CHANGED: u32 = 0x1B0B;
 
-/// 内部 D&D（#587）。ソースビューでドロップが確定した。親は通知元（`idFrom`）のビューから
-/// [`ItemListView::take_pending_drop`] で確定情報（宛先ビュー/座標/操作種別）を引き取り、
-/// 選択アイテム群を解決して転送（`submit_transfer`）へ合流する。
+/// Internal D&D (#587). A drop was confirmed in the source view. The parent takes the confirmed
+/// information (destination view / coordinates / operation kind) from the view of the sender
+/// (`idFrom`) with [`ItemListView::take_pending_drop`], resolves the selected items and merges into
+/// the transfer (`submit_transfer`).
 pub const ILVN_DROP: u32 = 0x1B09;
 
-/// 列ヘッダーのクリックでソート要求が発生したことを親へ通知する（#540 Phase 2）。
-/// 親は [`ItemListView::take_pending_sort`] で確定した [`SortSpec`] を引き取り、
-/// ソート（PR-1 は同期、PR-2 は背景ジョブ）を駆動する。
+/// Notifies the parent that a click on a column header raised a sort request (#540 Phase 2).
+/// The parent takes the confirmed [`SortSpec`] with [`ItemListView::take_pending_sort`] and drives
+/// the sort (synchronous in PR-1, a background job in PR-2).
 pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
 
-/// 列幅がヘッダードラッグで変更・確定された（#834）。親は通知元ビューから
-/// [`ItemListView::take_pending_column_widths`] で確定した列幅マップを引き取り、アクティブ
-/// フォルダーの `ViewProperties.column_widths`（#478 経路）へ保存する。
+/// The column widths were changed and confirmed by dragging a header (#834). The parent takes the
+/// confirmed column width map from the sender view with
+/// [`ItemListView::take_pending_column_widths`] and saves it to the `ViewProperties.column_widths`
+/// of the active folder (the #478 route).
 pub const ILVN_COLUMN_RESIZED: u32 = 0x1B0C;
 
-/// インラインリネーム（#899）が確定した。親は通知元ビューから
-/// [`ItemListView::take_pending_rename`] で `(表示 index, 新しい名前)` を引き取り、既存の
-/// 改名ジョブ経路（Undo 登録込み）へ流す。無変更・空入力・`Esc` では送らない。
+/// The inline rename (#899) was confirmed. The parent takes `(display index, new name)` from the
+/// sender view with [`ItemListView::take_pending_rename`] and feeds it into the existing rename job
+/// route (including the Undo registration). It is not sent for no change, empty input or `Esc`.
 pub const ILVN_RENAME_COMMIT: u32 = 0x1B0D;
 
-/// Ctrl+ホイールで表示段（表示モード＋アイコンサイズ）が変わった（#883）。親は通知元ビューから
-/// [`ItemListView::take_pending_icon_size`] で確定した `(ViewMode, IconSize)` を引き取り、
-/// サムネイル生成ゲートの更新・再投入と、`ViewProperties`（#478 経路）への保存を行う。
-/// ツリー（左ペイン）は段を持たないので送らない。
+/// The display tier (display mode + icon size) changed with Ctrl+wheel (#883). The parent takes the
+/// confirmed `(ViewMode, IconSize)` from the sender view with
+/// [`ItemListView::take_pending_icon_size`], updates and resubmits the thumbnail generation gate,
+/// and saves it to `ViewProperties` (the #478 route). The tree (left pane) has no tier and so does
+/// not send it.
 pub const ILVN_ICON_SIZE_CHANGED: u32 = 0x1B0F;
 
-/// ドラッグ中にフォルダー行へ滞留したのでそのフォルダーへ画面遷移したい（spring-loaded folders,
-/// #902）。親は通知元ビューから [`ItemListView::take_pending_spring`] で遷移先の表示インデックス
-/// を引き取り、ダブルクリックと同じフォルダー進入経路へ流す。ツリーは展開で完結する（#590）ので
-/// このコードを送らない。
+/// The drag dwelled on a folder row, so the screen should move to that folder (spring-loaded
+/// folders, #902). The parent takes the display index of the destination from the sender view with
+/// [`ItemListView::take_pending_spring`] and feeds it into the same folder-entry route as a
+/// double-click. The tree completes it by expanding (#590), so it does not send this code.
 pub const ILVN_SPRING_NAVIGATE: u32 = 0x1B0E;
 
-/// グループ見出しの折りたたみ/展開で**可視集合と表示順が変わった**（#880）。親は
-/// `roles_updater` の可視集合を新しい表示順へ組み直して可視範囲を再投入する。
+/// Expanding or collapsing a group heading **changed the visible set and the display order**
+/// (#880). The parent rebuilds the visible set of `roles_updater` in the new display order and
+/// resubmits the visible range.
 ///
-/// [`ILVN_VIEWPORT_CHANGED`] では足りない。あちらは「同じ並びのままスクロールした」通知で、
-/// 親は `update_viewport` だけを呼ぶ。`entry.items` の位置がそのまま可視 index として解決対象の
-/// 選択に使われるため、並びが変わったときに更新しないと画面の行と解決対象がずれる。
-/// メニューからのグループ基準変更は親（`ViewSettingsController`）が同じ再同期を直接呼ぶので、
-/// このコードはビュー内で完結する折りたたみ操作の口になる。
+/// [`ILVN_VIEWPORT_CHANGED`] is not enough. That one is the notification "scrolled with the same
+/// order", for which the parent calls only `update_viewport`. The position in `entry.items` is used
+/// as is as the visible index in the selection of what to resolve, so if it is not updated when the
+/// order changes, the rows on screen and the resolution targets drift apart. A change of the group
+/// criterion from the menu makes the parent (`ViewSettingsController`) call the same resync
+/// directly, so this code is the entry for the collapse operation that completes inside the view.
 pub const ILVN_GROUP_CHANGED: u32 = 0x1B10;
 
-/// 行の上で中ボタンが離された（#1418）。親はそのフォルダーをバックグラウンドの新規タブで開く。
+/// The middle button was released over a row (#1418). The parent opens that folder in a new
+/// background tab.
 ///
-/// 対象行は取り出し口が**モードで分かれる**: List/Grid は
-/// [`ItemListView::take_pending_middle_click`]（表示 index）、ツリーは
-/// [`ItemListView::take_pending_middle_click_node`]（ノードハンドル）。ツリー側で表示 index を
-/// 返しても親は `item_map` を引けない（あちらの鍵はノードハンドル）ので、インラインリネームの
-/// `take_pending_rename` / `take_pending_rename_node` と同じ分け方にしてある。
+/// The way to take out the target row **splits by mode**: List/Grid use
+/// [`ItemListView::take_pending_middle_click`] (the display index), the tree uses
+/// [`ItemListView::take_pending_middle_click_node`] (the node handle). Even if the tree side
+/// returned a display index, the parent could not look up `item_map` (its key is the node handle),
+/// so it is split the same way as `take_pending_rename` / `take_pending_rename_node` of the inline
+/// rename.
 ///
-/// 行に当たらなかった中クリックでは送らない（余白は対象なし）。
+/// It is not sent for a middle click that hit no row (the margin is no target).
 pub const ILVN_MIDDLE_CLICK: u32 = 0x1B11;
 
-/// ツリーのノードが**修飾キー付きで**左クリックされた（#1468）。何をするかは
-/// [`ItemListView::take_pending_modifier_click_node`] が返す [`ModifierClickAction`] が持つ
-/// （`Alt` = バックグラウンドの新規タブ / `Ctrl` = もう一方のペイン）。
+/// A tree node was left-clicked **with a modifier key** (#1468). What to do is held by the
+/// [`ModifierClickAction`] that [`ItemListView::take_pending_modifier_click_node`] returns
+/// (`Alt` = a new background tab / `Ctrl` = the other pane).
 ///
-/// **ツリーモード限定。** List/Grid の `Ctrl+クリック` は選択のトグル（複数選択）で、
-/// ツリーはそれを持たない（[`input::handle_click`] がツリー枝で `ctrl`/`shift` を捨てている）
-/// ため、ツリーでだけ修飾キーが空いている。
+/// **Tree mode only.** `Ctrl+click` in List/Grid toggles the selection (multi-select), and the tree
+/// has no such thing ([`input::handle_click`] drops `ctrl`/`shift` in the tree branch), so the
+/// modifier keys are free only in the tree.
 ///
-/// [`ILVN_MIDDLE_CLICK`] と分けてあるのは出どころが別のメッセージ（こちらは `WM_LBUTTONDOWN`
-/// のクリック確定、あちらは `WM_MBUTTONUP`）で、載る意図の数も違うため。開き先の合流点
-/// （`tab_ops::open_path_in_background_tab` / `NavigationController::open_path_in_other_pane`）
-/// は共有する。
+/// It is kept apart from [`ILVN_MIDDLE_CLICK`] because it comes from a different message (this one
+/// is the click confirmation on `WM_LBUTTONDOWN`, that one is `WM_MBUTTONUP`) and the number of
+/// intents it carries differs. The merge point for where to open
+/// (`tab_ops::open_path_in_background_tab` / `NavigationController::open_path_in_other_pane`) is
+/// shared.
 pub const ILVN_TREE_MODIFIER_CLICK: u32 = 0x1B13;
 
-/// [`ILVN_TREE_MODIFIER_CLICK`] が載せる「どこで開くか」（#1468）。
+/// The "where to open" that [`ILVN_TREE_MODIFIER_CLICK`] carries (#1468).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModifierClickAction {
-    /// `Alt+クリック`: アクティブペインのバックグラウンド新規タブで開く（中クリックと同じ）。
+    /// `Alt+click`: open in a new background tab of the active pane (the same as a middle click).
     BackgroundTab,
-    /// `Ctrl+クリック`: もう一方のペインで開く。単一ペイン表示なら 2 ペインにしてから開く（#1496）。
+    /// `Ctrl+click`: open in the other pane. With a single-pane display, switch to two panes first
+    /// and then open (#1496).
     OtherPane,
 }
 
-/// 修飾キーの押下状態から「どこで開くか」を決める（#1468）。どちらでもなければ `None` で、
-/// 呼び出し側は通常のクリック処理（選択＝ナビゲート）へ落とす。
+/// Decides "where to open" from the pressed state of the modifier keys (#1468). If neither applies
+/// it is `None`, and the caller falls back to the normal click handling (selection = navigate).
 ///
-/// **両方押されていたら `None`。** どちらを優先しても片方の利用者には誤爆になるので、
-/// 曖昧な組み合わせは修飾キー無しと同じ扱いにして、意図が確定しているときだけ横取りする。
-/// `Shift` は見ない——ツリーは範囲選択を持たないので押されていても意味を変えない。
+/// **If both are pressed it is `None`.** Whichever were preferred would misfire for some user, so
+/// the ambiguous combination is treated the same as no modifier key, and the click is intercepted
+/// only when the intent is settled. `Shift` is not looked at — the tree has no range selection, so
+/// pressing it does not change the meaning.
 pub(crate) fn modifier_click_action(ctrl: bool, alt: bool) -> Option<ModifierClickAction> {
     match (ctrl, alt) {
         (true, false) => Some(ModifierClickAction::OtherPane),
@@ -386,87 +429,99 @@ pub(crate) fn modifier_click_action(ctrl: bool, alt: bool) -> Option<ModifierCli
     }
 }
 
-/// コンテンツペインの余白（行のない領域）がダブルクリックされた（#1506）。親は設定
-/// `[navigation] blank_double_click_go_up` が on のときだけ親フォルダーへ移動する。
+/// A blank area of the content pane (a region with no rows) was double-clicked (#1506). The parent
+/// moves to the parent folder only when the setting `[navigation] blank_double_click_go_up` is on.
 ///
-/// [`ILVN_ITEM_ACTIVATED`] と**排他**で、どちらを送るかは
-/// [`input::dblclick_action`] が 1 か所で決める。余白かどうかの判定は
-/// [`Layouter::hit_test`](crate::presentation::itemviews::layouter::Layouter::hit_test) に
-/// 委ねるので、列合計幅より右の余白・グリッドの末尾セル以降といった「押しても行が選ばれない
-/// 場所」の定義は選択操作と自動的に一致する。
+/// It is **exclusive** with [`ILVN_ITEM_ACTIVATED`], and which of the two is sent is decided in
+/// one place by [`input::dblclick_action`]. Whether a spot is blank is left to
+/// [`Layouter::hit_test`](crate::presentation::itemviews::layouter::Layouter::hit_test), so the
+/// definition of "a place where pressing selects no row" — the blank to the right of the total
+/// column width, the area past the last cell of the grid — automatically agrees with the selection
+/// operations.
 ///
-/// 対象を運ばない（余白に行は無い）ので `take_pending_*` は持たない。
+/// It carries no target (there is no row in a blank area), so it has no `take_pending_*`.
 pub const ILVN_BLANK_DBLCLK: u32 = 0x1B12;
 
-/// 詳細表示・グループ無しで ←（修飾キー無し）が押された（#1482）。親が設定
-/// （`[navigation] side_arrow_go_up`）とペインの位置を見て「親フォルダーへ」に使うかを決める。
-/// ビューは config を持たないので、押された事実だけを送る（`lparam` は未使用）。
+/// ← (no modifier key) was pressed in the details display without groups (#1482). The parent looks
+/// at the setting (`[navigation] side_arrow_go_up`) and the position of the pane and decides
+/// whether to use it for "to the parent folder". The view holds no config, so it sends only the
+/// fact that the key was pressed (`lparam` is unused).
 pub const ILVN_LEFT_ARROW: u32 = 0x1B14;
 
-/// 詳細表示・グループ無しで →（修飾キー無し）が押された（#1482）。扱いは [`ILVN_LEFT_ARROW`] と同じ。
+/// → (no modifier key) was pressed in the details display without groups (#1482). It is handled
+/// the same as [`ILVN_LEFT_ARROW`].
 pub const ILVN_RIGHT_ARROW: u32 = 0x1B15;
 
-/// インフォチップに添えるサムネイル（#1435）が手元に無いので作ってほしい。親は通知元ビューから
-/// [`ItemListView::take_pending_tip_thumbnail`] で `(表示 index, 安定 ID)` を引き取り、チップ用の
-/// 生成ジョブを投入する。結果は [`ItemListView::apply_tip_thumbnail`] で返す。ビューはジョブも
-/// 解決層も知らない（グリッドのサムネイルと同じく、投入は親の `RolesController` の仕事）。
+/// The thumbnail to accompany the info tip (#1435) is not at hand and should be made. The parent
+/// takes `(display index, stable ID)` from the sender view with
+/// [`ItemListView::take_pending_tip_thumbnail`] and submits a generation job for the tip. The
+/// result is returned with [`ItemListView::apply_tip_thumbnail`]. The view knows neither the job
+/// nor the resolution layer (as with the grid thumbnails, the submission is the job of the parent's
+/// `RolesController`).
 pub const ILVN_TIP_THUMBNAIL_WANTED: u32 = 0x1B16;
 
-// ---- 内部 D&D のビュー間 private メッセージ（#587）----
+// ---- Private messages between views for the internal D&D (#587) ----
 //
-// ソースビューがマウスキャプチャ中に、カーソル直下の対象ビューへ送る。同一ウィンドウクラスの
-// 間でだけ流れるため `WM_USER` 域で衝突しない。`lparam` は対象ビューのクライアント座標
-// （`MAKELPARAM(x, y)`）。
-/// ドラッグがビュー上を通過中。対象は座標からドロップ先を判定しハイライトを更新する。
+// The source view sends them to the target view directly under the cursor while it holds the mouse
+// capture. They flow only among windows of the same window class, so they do not collide in the
+// `WM_USER` range. `lparam` is the client coordinates of the target view (`MAKELPARAM(x, y)`).
+/// A drag is passing over the view. The target decides the drop destination from the coordinates
+/// and updates the highlight.
 const ILVM_DRAG_OVER: u32 = WM_USER + 0x100;
-/// ドラッグがビューから外れた / 終了した。対象はハイライトを消去する。
+/// A drag left the view / ended. The target clears the highlight.
 const ILVM_DRAG_LEAVE: u32 = WM_USER + 0x101;
 
-/// インラインリネーム（#899）の終了要求。重ねた EDIT のサブクラスが `Enter` / `Esc` / `Tab` /
-/// フォーカス喪失で**自ビューへポスト**する（`wparam != 0` で確定、0 で取消。`lparam` は `Tab`
-/// の続行要求で、`0` = 移らない / 正 = 次の行 / 負 = 前の行、#1453）。EDIT を自身の
-/// メッセージハンドラー内で破棄しないための緩衝。
+/// A request to finish the inline rename (#899). The subclass of the overlaid EDIT **posts it to
+/// its own view** on `Enter` / `Esc` / `Tab` / loss of focus (`wparam != 0` commits, 0 cancels.
+/// `lparam` is the continue request of `Tab`: `0` = do not move / positive = next row / negative =
+/// previous row, #1453). A buffer so that the EDIT is not destroyed inside its own message handler.
 const ILVM_INLINE_FINISH: u32 = WM_USER + 0x102;
 
-/// 先頭/末尾へのカーソル移動（#1390）。`Ctrl+Home` / `Ctrl+End` 等のコマンドハンドラーが
-/// `WindowState` を借用したまま呼べるよう**自ビューへポスト**する（同期で呼ぶと親通知の再入に
-/// なるため）。`wparam` は bit0 = 末尾へ（0 なら先頭へ）、bit1 = 範囲拡張（Shift 相当）。
-/// `lparam` は未使用。実キー押下（`WM_KEYDOWN` の Home/End）と同じ `input::apply_nav` /
-/// `notify_after_key_nav` を通る（`input::handle_edge_nav` が受ける）。
+/// Cursor movement to the start/end (#1390). It is **posted to its own view** so that command
+/// handlers such as `Ctrl+Home` / `Ctrl+End` can call it while still borrowing `WindowState` (a
+/// synchronous call would re-enter through the parent notification). `wparam` is bit0 = to the end
+/// (to the start if 0), bit1 = extend the range (the equivalent of Shift). `lparam` is unused. It
+/// goes through the same `input::apply_nav` / `notify_after_key_nav` as a real key press (Home/End
+/// of `WM_KEYDOWN`) (`input::handle_edge_nav` receives it).
 const ILVM_NAV_EDGE: u32 = WM_USER + 0x103;
 
-/// [`ILVM_NAV_EDGE`] の `wparam` を組む。送り手（`post_nav_edge`）とテストはこれを通し、
-/// 受け口の [`decode_nav_edge`] と対で bit の割り付けを 1 か所に閉じる。
+/// Builds the `wparam` of [`ILVM_NAV_EDGE`]. The sender (`post_nav_edge`) and the tests go through
+/// this, and together with the receiving [`decode_nav_edge`] it keeps the assignment of the bits in
+/// one place.
 fn encode_nav_edge(to_end: bool, extend: bool) -> WPARAM {
     WPARAM((to_end as usize) | ((extend as usize) << 1))
 }
 
-/// [`encode_nav_edge`] の逆。`(to_end, extend)` を返す。
+/// The inverse of [`encode_nav_edge`]. Returns `(to_end, extend)`.
 fn decode_nav_edge(wparam: WPARAM) -> (bool, bool) {
     (wparam.0 & 0x1 != 0, wparam.0 & 0x2 != 0)
 }
 
-/// 内部 D&D（#587）のドロップ先ハイライト状態。ドラッグがこのビュー上にあるとき設定される。
+/// The drop destination highlight state of the internal D&D (#587). It is set while a drag is over
+/// this view.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum DropHighlight {
-    /// ハイライト無し。
+    /// No highlight.
     #[default]
     None,
-    /// 表示順 `index` の行（フォルダー / ツリーノード）をドロップ先として強調。
+    /// Emphasizes the row (folder / tree node) at display order `index` as the drop destination.
     Row(usize),
-    /// ビュー全体（＝現在表示中ディレクトリ）をドロップ先として強調。
+    /// Emphasizes the whole view (= the directory currently displayed) as the drop destination.
     View,
-    /// 表示順 `row` の行の**境界**へ挿入線を出す（ピン留めの D&D 並べ替え #1899）。`below` が
-    /// 真ならその行の下辺、偽なら上辺。行そのものではなく**行と行の間**を指すので、`Row` の枠
-    /// では表せない（枠は「この行の中へ落とす」の意味を持つ）。
+    /// Draws an insertion line at the **border** of the row at display order `row` (drag-and-drop
+    /// reordering of Pinned, #1899). If `below` is true it is the bottom edge of that row,
+    /// otherwise the top edge. It points **between rows**, not at a row itself, so the frame of
+    /// `Row` cannot express it (the frame means "drop into this row").
     Insertion { row: usize, below: bool },
 }
 
-/// 外部 D&D（#588）のドロップ先ハイライト／自動スクロールを更新する。外部 `IDropTarget`
-/// （[`external_drop_target`](crate::presentation::itemviews::external_drop_target)）が
-/// `DragOver` で呼ぶ。内部 D&D と同じ私的メッセージで対象ビューを駆動する。`(x, y)` は対象ビューの
-/// クライアント座標。`droppable` はその位置がドロップ可能か（不可でも端の自動スクロールは動かすため、
-/// `DragOver` 中は可否に依らず毎回呼ぶ, #590）。
+/// Updates the drop destination highlight / auto-scroll of the external D&D (#588). The external
+/// `IDropTarget`
+/// ([`external_drop_target`](crate::presentation::itemviews::external_drop_target)) calls it from
+/// `DragOver`. It drives the target view with the same private messages as the internal D&D.
+/// `(x, y)` are the client coordinates of the target view. `droppable` is whether that position can
+/// be dropped on (the auto-scroll at the edge runs even when it cannot, so it is called every time
+/// during `DragOver` regardless of the answer, #590).
 pub fn send_external_drag_over(view: HWND, x: i32, y: i32, droppable: bool) {
     unsafe {
         SendMessageW(
@@ -478,19 +533,21 @@ pub fn send_external_drag_over(view: HWND, x: i32, y: i32, droppable: bool) {
     }
 }
 
-/// 外部 D&D（#588）のドロップ先ハイライトを消去する。`DragLeave` / `Drop` 完了時に呼ぶ。
+/// Clears the drop destination highlight of the external D&D (#588). Called when `DragLeave` /
+/// `Drop` completes.
 pub fn send_external_drag_leave(view: HWND) {
     unsafe {
         SendMessageW(view, ILVM_DRAG_LEAVE, None, None);
     }
 }
 
-/// 内部 D&D（#587）が進行中か（プロセスグローバル）。キーフィルターの Esc ハンドラーが「ドラッグ中の
-/// Esc はドラッグ中止のみ・終了確認を出さない」を判定するために参照する。UI スレッド単一前提だが
-/// 経路をまたぐため `AtomicBool` で持つ。
+/// Whether the internal D&D (#587) is in progress (process-global). The Esc handler of the key
+/// filter refers to it to decide "Esc during a drag only aborts the drag and shows no quit
+/// confirmation". It assumes a single UI thread, but it crosses routes, so it is held in an
+/// `AtomicBool`.
 static DRAG_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// 内部 D&D（#587）が進行中か。
+/// Whether the internal D&D (#587) is in progress.
 pub fn is_drag_in_progress() -> bool {
     DRAG_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -499,14 +556,15 @@ fn set_drag_in_progress(active: bool) {
     DRAG_IN_PROGRESS.store(active, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// ラバーバンド（#838）が進行中か（プロセスグローバル）。[`DRAG_IN_PROGRESS`] と同じ役割で、
-/// キーフィルターの Esc ハンドラーが「ドラッグ中の Esc は中止のみ・**終了確認を出さない**」を判定する
-/// ために参照する。フィルター（`keyboard::navigation`）はビューの `WM_KEYDOWN` より前に走るため、
-/// ビュー内の Esc 分岐だけでは終了確認を止められない。
+/// Whether a rubber band (#838) is in progress (process-global). It plays the same role as
+/// [`DRAG_IN_PROGRESS`]: the Esc handler of the key filter refers to it to decide "Esc during a
+/// drag only aborts and **shows no quit confirmation**". The filter (`keyboard::navigation`) runs
+/// before the view's `WM_KEYDOWN`, so the Esc branch inside the view alone cannot stop the quit
+/// confirmation.
 static RUBBER_BAND_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// ラバーバンド（#838）が進行中か。
+/// Whether a rubber band (#838) is in progress.
 pub fn is_rubber_band_in_progress() -> bool {
     RUBBER_BAND_IN_PROGRESS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -515,9 +573,10 @@ fn set_rubber_band_in_progress(active: bool) {
     RUBBER_BAND_IN_PROGRESS.store(active, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 内部 D&D 中に表示すべきカーソルのハンドル（プロセスグローバル）。`0` は未設定。ドラッグ中は
-/// カーソル下のウィンドウ（ソース／対象どちらでも）が `WM_SETCURSOR` を受けたとき、これを再設定して
-/// クラスカーソルへの上書きを防ぐ。`apply_drag_cursor` で更新し、終了/中断時に `0` へ戻す。
+/// The handle of the cursor to show during the internal D&D (process-global). `0` is unset. During
+/// a drag, when the window under the cursor (either the source or the target) receives
+/// `WM_SETCURSOR`, it sets this again to keep the class cursor from overwriting it. It is updated
+/// by `apply_drag_cursor` and returned to `0` on finish/abort.
 static DRAG_CURSOR: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 fn set_global_drag_cursor(cursor: Option<HCURSOR>) {
@@ -537,67 +596,77 @@ fn global_drag_cursor() -> Option<HCURSOR> {
 }
 
 thread_local! {
-    /// コピー操作用カーソル（矢印＋枠＋「＋」バッジ）のキャッシュ。`0` は未生成。
+    /// Cache of the cursor for the copy operation (arrow + frame + "+" badge). `0` is not yet
+    /// created.
     static COPY_CURSOR: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    /// 移動操作用カーソル（矢印＋枠バッジ・記号なし）のキャッシュ。`0` は未生成。ストックの
-    /// `IDC_ARROW` はドラッグ中に表示されないため、自作合成カーソルを使う（#587）。
+    /// Cache of the cursor for the move operation (arrow + frame badge, no symbol). `0` is not yet
+    /// created. The stock `IDC_ARROW` is not shown during a drag, so a self-made composite cursor
+    /// is used (#587).
     static MOVE_CURSOR: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
-/// スクロール停止を検出する `SetTimer` の ID。
+/// The ID of the `SetTimer` that detects that scrolling has stopped.
 const SCROLL_END_TIMER_ID: usize = 1;
-/// 最後のスクロール操作から `ILVN_SCROLL_END` を送るまでの遅延（ミリ秒）。
+/// The delay (milliseconds) from the last scroll operation until `ILVN_SCROLL_END` is sent.
 const SCROLL_END_DELAY_MS: u32 = 120;
-/// ドラッグ中、ビュー端ホバーでの自動スクロール用 `SetTimer` の ID（#590）。
+/// The ID of the `SetTimer` for the auto-scroll when hovering at a view edge during a drag (#590).
 const AUTOSCROLL_TIMER_ID: usize = 2;
-/// 自動スクロールの繰り返し間隔（ミリ秒）。
+/// The repeat interval (milliseconds) of the auto-scroll.
 const AUTOSCROLL_INTERVAL_MS: u32 = 80;
-/// ドラッグ中、フォルダー上ホバーでのスプリングローディング用 `SetTimer` の ID
-/// （#590 ツリー展開 / #902 リスト遷移）。
+/// The ID of the `SetTimer` for spring-loading when hovering over a folder during a drag
+/// (#590 tree expansion / #902 list navigation).
 const SPRING_TIMER_ID: usize = 3;
-/// フォルダー上にドラッグ滞留してからスプリングローディングが発火するまでの遅延（ミリ秒）。
-/// 値の定義元はタブバーの自動切替（#1498）と共有の [`constants::drag::SPRING_DELAY_MS`]。
+/// The delay (milliseconds) from when a drag dwells on a folder until spring-loading fires. The
+/// value is defined in [`constants::drag::SPRING_DELAY_MS`], shared with the auto-switch of the tab
+/// bar (#1498).
 ///
 /// [`constants::drag::SPRING_DELAY_MS`]: crate::presentation::constants::drag::SPRING_DELAY_MS
 const SPRING_DELAY_MS: u32 = crate::presentation::constants::drag::SPRING_DELAY_MS;
-/// インフォチップ（#896）の表示待ち `SetTimer` の ID。
+/// The ID of the `SetTimer` that waits to show the info tip (#896).
 const INFOTIP_TIMER_ID: usize = 4;
-/// 行に hover してからインフォチップを出すまでの遅延（ミリ秒）。素通りしただけの行で
-/// 出さない程度に置き、Explorer の infotip と同程度の待ちにする。
+/// The delay (milliseconds) from hovering a row until the info tip is shown. It is set so as not to
+/// show one on a row that was merely passed over, and to a wait about the same as Explorer's
+/// infotip.
 const INFOTIP_DELAY_MS: u32 = 500;
-/// インフォチップを自動的に消す `SetTimer` の ID（#896）。
+/// The ID of the `SetTimer` that dismisses the info tip automatically (#896).
 const INFOTIP_AUTOPOP_TIMER_ID: usize = 5;
-/// インフォチップを出してから自動的に消すまでの時間（ミリ秒）。
+/// The time (milliseconds) from showing the info tip until it is dismissed automatically.
 ///
-/// チップは最前面のポップアップなので、出しっぱなしにすると他アプリへ切り替えたあとも
-/// 画面に残る。マウスが動かない限り `WM_MOUSELEAVE` は来ないため、ネイティブツールチップと
-/// 同じく時間で畳む。
+/// The tip is a topmost popup, so if it were left showing it would remain on screen even after
+/// switching to another application. `WM_MOUSELEAVE` does not come unless the mouse moves, so it
+/// is folded away by time, as the native tooltip does.
 const INFOTIP_AUTOPOP_MS: u32 = 8000;
-/// hover のフェード（#682）を進める `SetTimer` の ID。フェードが進行中のときだけ張る。
+/// The ID of the `SetTimer` that advances the hover fade (#682). It is set only while a fade is in
+/// progress.
 const HOVER_FADE_TIMER_ID: usize = 6;
 
-/// 常時オートフィット（#1829）のデバウンス用 `SetTimer` の ID。内容・列構成が変わってから
-/// [`autofit::DEBOUNCE_MS`] 静まるのを待って全列を合わせ直す。張り直すたびに数え直されるので、
-/// ストリーミング列挙のバッチが続く間は発火しない。
+/// The ID of the `SetTimer` for the debounce of the always-on autofit (#1829). It waits for
+/// [`autofit::DEBOUNCE_MS`] of quiet after the content or the column configuration changed and then
+/// refits all columns. It is counted again at every re-arm, so it does not fire while batches of
+/// the streaming enumeration continue.
 const AUTOFIT_TIMER_ID: usize = 7;
 
-/// ビューの表示モード。
+/// The display mode of the view.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ViewMode {
-    /// details 一覧（ヘッダー＋複数列＋チェックボックス）。
+    /// The details list (header + multiple columns + checkboxes).
     List,
-    /// 階層ツリー（ヘッダー無し・名前 1 列・インデント＋展開トグル）。現行の左ペイン TreeView 相当。
+    /// The hierarchical tree (no header, one name column, indent + expand toggle). The counterpart
+    /// of the current left-pane TreeView.
     Tree,
-    /// グリッド（大アイコン/サムネイル）。ヘッダー無し・多列・セル下にファイル名（#535）。
-    /// `List` と同じコンテンツ（ディレクトリ内容）を別幾何で表示するコンテンツペイン用モード。
+    /// The grid (large icons/thumbnails). No header, multiple columns, the file name under the
+    /// cell (#535). A mode for the content pane that shows the same content as `List` (the
+    /// contents of a directory) with a different geometry.
     Grid,
 }
 
 impl ViewMode {
-    /// コンテンツペインの表示モードを config へ永続化する安定文字列（#535・#478 の
-    /// `ViewProperties.view_mode`）。enum 名変更に永続化フォーマットを引きずられないための明示写像
-    /// （#478 の `SortRole::as_config_str` と同方針）。`Tree` は左ペイン専用でフォルダー設定の
-    /// 対象外のため写像を持たない（`None`）。
+    /// The stable string by which the display mode of the content pane is persisted to config
+    /// (#535; `ViewProperties.view_mode` of #478). An explicit mapping, so that the persisted
+    /// format is not dragged along by a rename of the enum (the same policy as
+    /// `SortRole::as_config_str` of
+    /// #478). `Tree` is for the left pane only and outside the folder settings, so it has no mapping
+    /// (`None`).
     pub fn as_config_str(self) -> Option<&'static str> {
         match self {
             ViewMode::List => Some("details"),
@@ -606,8 +675,9 @@ impl ViewMode {
         }
     }
 
-    /// config 文字列（"details" / "grid"）をコンテンツペインの表示モードへ写す（#535）。
-    /// 未知の値は `None`（呼び出し側でハードコード既定＝詳細表示へフォールバック）。
+    /// Maps a config string ("details" / "grid") to the display mode of the content pane (#535).
+    /// An unknown value is `None` (the caller falls back to the hard-coded default = the details
+    /// display).
     pub fn from_config_str(s: &str) -> Option<ViewMode> {
         match s {
             "details" => Some(ViewMode::List),
@@ -616,19 +686,24 @@ impl ViewMode {
         }
     }
 
-    /// 複数選択できるか。ツリーは選択が常に 1 つ、一覧（List / Grid）は複数選択できる。
+    /// Whether multiple items can be selected. The tree always has a single selection; the list
+    /// (List / Grid) can select multiple items.
     ///
-    /// 支援技術へ公開する契約（MSAA の `MULTISELECTABLE` / UIA の `CanSelectMultiple`）と、
-    /// その契約に沿って要求を断る [`Self::accepts_accessible_select`] の両方がここを読む。
+    /// Both the contract published to assistive technology (`MULTISELECTABLE` of MSAA /
+    /// `CanSelectMultiple` of UIA) and [`Self::accepts_accessible_select`], which refuses requests
+    /// in line with that contract, read this.
     pub fn selects_multiple(self) -> bool {
         self != ViewMode::Tree
     }
 
-    /// 支援技術（MSAA `accSelect` / UIA `SelectionItemPattern`）からの選択要求を受けるか（#2238）。
+    /// Whether to accept a selection request from assistive technology (MSAA `accSelect` / UIA
+    /// `SelectionItemPattern`) (#2238).
     ///
-    /// 複数選択できないモード（ツリー）では、結果が単独選択に収まらない要求を断る。MSAA と UIA の
-    /// 入口はどちらもこれだけを呼ぶ。モードの判定を入口ごとに書くと、片方だけ契約から外れる
-    /// （#2238 は UIA の `AddToSelection` だけが断り、MSAA の `ADDSELECTION` が 2 件選択を作れた）。
+    /// In a mode that cannot select multiple items (the tree), it refuses a request whose result
+    /// would not fit in a single selection. The entry points of MSAA and UIA both call only this.
+    /// If the mode check were written per entry point, only one of them would fall out of the
+    /// contract (in #2238 only UIA's `AddToSelection` refused, and MSAA's `ADDSELECTION` could make
+    /// a 2-item selection).
     pub fn accepts_accessible_select(
         self,
         sel: &SelectionManager,
@@ -639,30 +714,34 @@ impl ViewMode {
     }
 }
 
-/// グリッド表示のアイコンサイズ段（#883）。Explorer の「中/大/特大アイコン」に相当する。
+/// The icon size tier of the grid display (#883). It corresponds to Explorer's "Medium / Large /
+/// Extra large icons".
 ///
-/// 「小アイコン」に当たる段は設けない。本ビューの詳細表示（[`ViewMode::List`]）が 16px アイコン
-/// ＋1 行の一覧で Explorer の小アイコン相当の情報密度を担っており、[`Ladder`] でも詳細表示が
-/// 最小段として中サイズの下に繋がっている。
+/// There is no tier for "Small icons". The details display of this view ([`ViewMode::List`]) is a
+/// list of 16px icons + one line and carries the information density equivalent to Explorer's small
+/// icons; in the [`Ladder`] too, the details display connects below the medium size as the smallest
+/// tier.
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum IconSize {
-    /// 中（サムネイル枠 96px）。#535 から続く既定サイズ。
+    /// Medium (thumbnail frame 96px). The default size, continuing from #535.
     #[default]
     Medium,
-    /// 大（サムネイル枠 144px）。
+    /// Large (thumbnail frame 144px).
     Large,
-    /// 特大（サムネイル枠 192px）。
+    /// Extra large (thumbnail frame 192px).
     ExtraLarge,
 }
 
 impl IconSize {
-    /// 小さい順の全段。メニュー構築とホイールの段送りが同じ並びを見るようにする。
+    /// All tiers in ascending size. It makes the menu construction and the tier stepping of the
+    /// wheel look at the same order.
     pub const ALL: [IconSize; 3] = [IconSize::Medium, IconSize::Large, IconSize::ExtraLarge];
 
-    /// サムネイル/大アイコン枠の一辺（96 DPI 基準の論理 px）。
+    /// One side of the thumbnail/large icon frame (logical px at 96 DPI).
     ///
-    /// 中は #534 の生成要求サイズ（[`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE)
-    /// = 96）と等しく、100% DPI で等倍描画になる。大/特大はその 1.5 倍・2 倍。
+    /// Medium equals the generation request size of #534
+    /// ([`DEFAULT_THUMBNAIL_SIZE`](crate::infrastructure::thumbnail::DEFAULT_THUMBNAIL_SIZE) = 96)
+    /// and is drawn at 1:1 at 100% DPI. Large/Extra large are 1.5 and 2 times that.
     pub fn thumb_px(self) -> i32 {
         match self {
             IconSize::Medium => 96,
@@ -671,20 +750,23 @@ impl IconSize {
         }
     }
 
-    /// グリッド 1 セルの幅（96 DPI 基準）。サムネイル枠の左右へ [`GRID_CELL_SIDE_PADDING`] ずつ
-    /// 余白を取る。中では #535 の実装値 120 と一致する。
+    /// The width of one grid cell (at 96 DPI). A margin of [`GRID_CELL_SIDE_PADDING`] is taken on
+    /// each of the left and right of the thumbnail frame. At medium it matches the implementation
+    /// value 120 of #535.
     pub fn cell_width(self) -> i32 {
         self.thumb_px() + GRID_CELL_SIDE_PADDING * 2
     }
 
-    /// グリッド 1 セルの高さ（**スケール後の実 px**）。上余白＋サムネイル枠＋間隔＋ラベル領域＋
-    /// 下余白で、ラベル領域は実測したフォント 1 行ぶん（`LabelLayout::line_height`・#1624）。
+    /// The height of one grid cell (**real px after scaling**). It is top margin + thumbnail frame
+    /// + gap + label area + bottom margin, and the label area is one line of the measured font
+    /// (`LabelLayout::line_height`, #1624).
     ///
-    /// ここだけ 96 DPI 基準を返さないのは、行高が DPI 倍で導けないため（[`ViewState`] が
-    /// [`crate::presentation::text_draw::line_height`] で実測して配る）。**引数で受けることで、
-    /// セル高に追随が要る箇所——スクロール範囲・ヒットテスト・グループのブロック高——を
-    /// コンパイラが漏れなく拾わせる**。ラベル領域は段によらず 1 行で固定（Explorer と同じく
-    /// 枠だけが大きくなる）。
+    /// Only this one does not return a value at 96 DPI, because the line height cannot be derived
+    /// by multiplying by the DPI ([`ViewState`] measures it with
+    /// [`crate::presentation::text_draw::line_height`] and hands it out). **Taking it as an
+    /// argument makes the compiler catch every place that has to follow the cell height — the
+    /// scroll range, the hit test, the block height of a group.** The label area is fixed at one
+    /// line regardless of the tier (as in Explorer, only the frame grows).
     pub fn cell_height_px(self, dpi: u32, label_line_height: i32) -> i32 {
         let scale = |v: i32| v * dpi as i32 / 96;
         scale(GRID_CELL_TOP_PADDING)
@@ -694,9 +776,9 @@ impl IconSize {
             + scale(GRID_CELL_BOTTOM_PADDING)
     }
 
-    /// アイコンサイズ段を config へ永続化する安定文字列（#883・#478 の
-    /// `ViewProperties.icon_size`）。enum 名変更に永続化フォーマットを引きずられないための
-    /// 明示写像（`ViewMode::as_config_str` と同方針）。
+    /// The stable string by which the icon size tier is persisted to config (#883; the
+    /// `ViewProperties.icon_size` of #478). An explicit mapping, so that the persisted format is
+    /// not dragged along by a rename of the enum (the same policy as `ViewMode::as_config_str`).
     pub fn as_config_str(self) -> &'static str {
         match self {
             IconSize::Medium => "medium",
@@ -705,29 +787,30 @@ impl IconSize {
         }
     }
 
-    /// config 文字列をアイコンサイズ段へ写す（#883）。未知の値は `None`（呼び出し側で
-    /// ハードコード既定＝中サイズへフォールバック）。
+    /// Maps a config string to the icon size tier (#883). An unknown value is `None` (the caller
+    /// falls back to the hard-coded default = the medium size).
     pub fn from_config_str(s: &str) -> Option<IconSize> {
         IconSize::ALL.into_iter().find(|v| v.as_config_str() == s)
     }
 }
 
-/// Ctrl+ホイールで辿る表示段（#883）。Explorer 準拠で、詳細表示を最小段としてアイコンサイズの
-/// 3 段が上に続く一直線の梯子になる。
+/// The display tiers walked with Ctrl+wheel (#883). Following Explorer, it is a single straight
+/// ladder with the details display as the lowest rung and the three icon size tiers continuing
+/// above it.
 ///
-/// 表示モードとアイコンサイズという別々の設定を 1 本の順序へ畳んでいるのは、ユーザーから見た
-/// 「ホイールを回すと表示が段階的に大きく/小さくなる」という 1 つの操作だからで、両端では
-/// クランプする（巡回しない）。
+/// The separate settings of display mode and icon size are folded into one order because, from the
+/// user's point of view, they are a single operation: "turning the wheel makes the display
+/// gradually larger/smaller". It clamps at both ends (it does not wrap around).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Ladder {
-    /// 詳細表示（[`ViewMode::List`]）。梯子の最下段。
+    /// The details display ([`ViewMode::List`]). The lowest rung of the ladder.
     Details,
-    /// グリッド表示（[`ViewMode::Grid`]）の各アイコンサイズ段。
+    /// Each icon size tier of the grid display ([`ViewMode::Grid`]).
     Grid(IconSize),
 }
 
 impl Ladder {
-    /// 小さい順の全段（詳細 → 中 → 大 → 特大）。
+    /// All tiers in ascending size (details → medium → large → extra large).
     const STEPS: [Ladder; 4] = [
         Ladder::Details,
         Ladder::Grid(IconSize::Medium),
@@ -735,7 +818,8 @@ impl Ladder {
         Ladder::Grid(IconSize::ExtraLarge),
     ];
 
-    /// 現在の表示モードとアイコンサイズから段を求める。`Tree` は梯子の対象外（`None`）。
+    /// Finds the tier from the current display mode and icon size. `Tree` is outside the ladder
+    /// (`None`).
     pub fn of(mode: ViewMode, icon_size: IconSize) -> Option<Ladder> {
         match mode {
             ViewMode::List => Some(Ladder::Details),
@@ -744,15 +828,16 @@ impl Ladder {
         }
     }
 
-    /// 段を `steps` 段ぶん動かす（正で拡大・負で縮小）。両端ではクランプするため、端で
-    /// さらに回しても同じ段を返す（`==` で比較して no-op を判定できる）。
+    /// Moves the tier by `steps` tiers (positive enlarges, negative shrinks). It clamps at both
+    /// ends, so turning further at an end returns the same tier (a no-op can be detected by
+    /// comparing with `==`).
     pub fn shifted(self, steps: i32) -> Ladder {
         let current = Ladder::STEPS.iter().position(|s| *s == self).unwrap_or(0) as i32;
         let last = Ladder::STEPS.len() as i32 - 1;
         Ladder::STEPS[current.saturating_add(steps).clamp(0, last) as usize]
     }
 
-    /// この段が表す表示モード。
+    /// The display mode this tier stands for.
     pub fn view_mode(self) -> ViewMode {
         match self {
             Ladder::Details => ViewMode::List,
@@ -760,8 +845,9 @@ impl Ladder {
         }
     }
 
-    /// この段が表すアイコンサイズ。詳細表示の段はグリッドのサイズを持たないため、直前のサイズを
-    /// `current` として渡し、そのまま維持する（詳細へ落として戻したときにサイズが変わらない）。
+    /// The icon size this tier stands for. The details tier has no grid size, so the previous size
+    /// is passed as `current` and kept as it is (the size does not change when going down to the
+    /// details display and coming back).
     pub fn icon_size(self, current: IconSize) -> IconSize {
         match self {
             Ladder::Details => current,
@@ -771,68 +857,77 @@ impl Ladder {
 }
 
 // ============================================================
-// 配色
+// Colors
 // ============================================================
 
-/// ダーク/ライトで切り替える描画色一式（`COLORREF` = 0x00BBGGRR）。
+/// The set of drawing colors switched between dark/light (`COLORREF` = 0x00BBGGRR).
 #[derive(Clone, Copy)]
 struct Palette {
-    /// 本体背景。
+    /// Body background.
     bg: COLORREF,
-    /// 行テキスト。
+    /// Row text.
     text: COLORREF,
-    /// ヘッダー背景。
+    /// Header background.
     header_bg: COLORREF,
-    /// ヘッダーテキスト。
+    /// Header text.
     header_text: COLORREF,
-    /// 区切り線（ヘッダー下辺・列境界）。
+    /// Divider lines (the bottom edge of the header, the column borders).
     grid: COLORREF,
-    /// リスト選択行のハイライト背景（フォーカスあり）。Explorer 実測のアクセント淡色（ライト）/
-    /// 無彩色グレー（ダーク）で、選択してもテキスト色は [`Palette::text`] のまま変えない（#731）。
+    /// The highlight background of a selected list row (with focus). A light accent measured from
+    /// Explorer (light) / an achromatic gray (dark); the text color stays [`Palette::text`] even
+    /// when selected (#731).
     sel_bg: COLORREF,
-    /// 選択行のテキスト色。ライト/ダークでは [`Palette::text`] と同値（＝選択で色を変えない）。
-    /// ハイコントラストでのみ `COLOR_HIGHLIGHTTEXT` へ分かれる（#905）。
+    /// The text color of a selected row. In light/dark it equals [`Palette::text`] (= selecting
+    /// does not change the color). It splits off to `COLOR_HIGHLIGHTTEXT` only in high contrast
+    /// (#905).
     sel_text: COLORREF,
-    /// リスト選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。無彩色グレー。
+    /// The highlight background of a selected list row (without focus = an inactive pane).
+    /// Achromatic gray.
     sel_bg_inactive: COLORREF,
-    /// 非アクティブペインの選択行に hover したときの背景（#675）。
+    /// The background when hovering a selected row of an inactive pane (#675).
     sel_hover_bg_inactive: COLORREF,
-    /// リスト選択行（フォーカスあり）を縁取る 1px 枠線。Explorer 実測のアクセント由来色。
+    /// The 1px border that outlines a selected list row (with focus). An accent-derived color
+    /// measured from Explorer.
     sel_stroke: COLORREF,
-    /// リスト hover 行の背景（#731）。
+    /// The background of a hovered list row (#731).
     hover_bg: COLORREF,
-    /// リスト選択行に hover したときの背景（#675）。選択より一段濃い。
+    /// The background when hovering a selected list row (#675). One step darker than the selection.
     sel_hover_bg: COLORREF,
-    /// ツリー選択・hover 行の背景（フォーカスあり）。WinUI NavigationView 準拠の subtle グレー。
+    /// The background of a selected/hovered tree row (with focus). A subtle gray following the
+    /// WinUI NavigationView.
     tree_sel_bg: COLORREF,
-    /// ツリー選択行に hover したときの背景（#675）。
+    /// The background when hovering a selected tree row (#675).
     tree_sel_hover_bg: COLORREF,
-    /// ツリー選択行の背景（フォーカスなし）。さらに淡い。
+    /// The background of a selected tree row (without focus). Lighter still.
     tree_sel_bg_inactive: COLORREF,
-    /// 非アクティブペインのツリー選択行に hover したときの背景（#675）。
+    /// The background when hovering a selected tree row of an inactive pane (#675).
     tree_sel_hover_bg_inactive: COLORREF,
-    /// キーボードフォーカス行（カレント行）の 1px 実線枠（#731）。
+    /// The 1px solid border of the keyboard focus row (the current row) (#731).
     focus_stroke: COLORREF,
-    /// アクセント色。ツリーの選択インジケーターとドロップ先ハイライトに使う。
+    /// The accent color. Used for the selection indicator of the tree and the drop destination
+    /// highlight.
     accent: COLORREF,
-    /// ビュー内プレースホルダー（#897）のグリフ・本文色。行が無いときの説明文なので、
-    /// 実データの行テキストより一段弱い副次色を使う。
+    /// The glyph and body color of the in-view placeholder (#897). It is the explanatory text shown
+    /// when there are no rows, so it uses a secondary color one step weaker than the row text of
+    /// real data.
     placeholder_text: COLORREF,
-    /// ハイコントラストで hover を示す 1px 枠の色（#905）。
+    /// The color of the 1px border that shows hover in high contrast (#905).
     hover_stroke: COLORREF,
-    /// ハイコントラスト配色か（#905）。真のとき、バックプレートの角丸を落とし、未選択行の
-    /// hover は塗らずに [`Palette::hover_stroke`] の枠で示す。
+    /// Whether this is the high-contrast color scheme (#905). When true, the rounded corners of the
+    /// backplate are dropped, and the hover of an unselected row is not filled but shown with the
+    /// border of [`Palette::hover_stroke`].
     high_contrast: bool,
-    /// インクリメンタルサーチの一致範囲を塗るマーカー色（#1469）。ハイコントラストでは使わず、
-    /// 一致範囲の下に文字色の下線を引く。
+    /// The marker color that fills the match range of the incremental search (#1469). Not used in
+    /// high contrast, where an underline in the text color is drawn under the match range.
     search_match_fill: COLORREF,
-    /// インクリメンタルサーチの一致位置マーカー（#2294）。一覧右端の帯に描く目印の色。
-    /// ハイコントラストでは帯の地を `bg` で塗ってから、この色（`COLOR_WINDOWTEXT`）で描く。
+    /// The match position marker of the incremental search (#2294). The color of the mark drawn in
+    /// the band at the right end of the list. In high contrast the ground of the band is painted
+    /// with `bg` first, and then this color (`COLOR_WINDOWTEXT`) is drawn.
     search_marker_fill: COLORREF,
 }
 
 impl Palette {
-    /// カラートークンからリストビュー配色を導出する。
+    /// Derives the list view colors from the color tokens.
     fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
             bg: tokens.layer_fill_default,
@@ -863,312 +958,371 @@ impl Palette {
 }
 
 // ============================================================
-// ウィンドウ状態（GWLP_USERDATA に Box で格納）
+// Window state (stored in GWLP_USERDATA as a Box)
 // ============================================================
 
-/// `ItemListView` の HWND が保持する描画状態。
+/// The drawing state held by the HWND of an `ItemListView`.
 struct ViewState {
-    /// 表示するモデル。ビューが所有するため寿命の心配なく保持でき、全件 materialize せず
-    /// `WM_PAINT` で可視範囲だけ `data(index)` を引く（仮想ビュー）。
+    /// The model to display. The view owns it, so it can hold it without worrying about lifetimes,
+    /// and `WM_PAINT` calls `data(index)` only for the visible range without materializing every
+    /// item (a virtual view).
     model: Option<Box<dyn ItemModel>>,
-    /// 幾何計算（件数・ビューポート高・スクロール量を保持）。
+    /// Geometry computation (holds the item count, the viewport height and the scroll amount).
     layouter: Layouter,
-    /// 選択・フォーカス・チェック状態。
+    /// Selection, focus and check state.
     selection: SelectionManager,
-    /// キーボードフォーカスがグループ見出しにあるとき、そのグループの**安定キー**（#1292）。
+    /// The **stable key** of the group when keyboard focus is on a group heading (#1292).
     ///
-    /// 見出しはモデルの可視 index 空間に存在しない（#880: 見出しは `Layouter` だけが知る行）ため、
-    /// `SelectionManager::current()` では「見出しにフォーカス」を表せない。畳んだ瞬間にフォーカス行が
-    /// 可視 index から落ちるので、これが無いと **← で畳めても → で戻せない**。
+    /// A heading does not exist in the model's visible index space (#880: a heading is a row that
+    /// only the `Layouter` knows), so `SelectionManager::current()` cannot express "focus on the
+    /// heading". The focus row drops out of the visible index the moment the group is collapsed, so
+    /// without this **← can collapse but → cannot restore**.
     ///
-    /// **位置ではなくキーで持つ。** 位置だと、降順への切替（グループの並びごと反転する）・差分更新・
-    /// 背景ソートでグループ数が変わらないまま順序だけ変わったとき、同じ位置の別グループへ黙って
-    /// フォーカスが移る。読み出し（[`group_focus::focused`]）はキーから現在位置を引き直すので、
-    /// 並びが変わっても同じグループを追い、消えていれば `None` になる。
+    /// **It is held by key, not by position.** By position, when switching to descending order (the
+    /// order of the groups is reversed as a whole), a differential update or a background sort
+    /// changes only the order while the number of groups stays the same, the focus would silently
+    /// move to a different group at the same position. The read ([`group_focus::focused`]) looks up
+    /// the current position from the key again, so it follows the same group even if the order
+    /// changes, and becomes `None` if the group is gone.
     focus_group: Option<GroupKey>,
-    /// レイアウト定数のスケール後コピー（列定義・行高をビュー側でも参照するため保持）。
+    /// A scaled copy of the layout constants (held because the view side also refers to the column
+    /// definitions and the row height).
     metrics: LayoutMetrics,
-    /// 各列のヘッダーラベル（`metrics.columns` と同順・同数）。
+    /// The header label of each column (in the same order and number as `metrics.columns`).
     headers: Vec<String>,
-    /// 現在のクライアント高（ヘッダー込み, px）。スクロールバーのページ算出に使う。
+    /// The current client height (including the header, px). Used to compute the page of the
+    /// scroll bar.
     viewport_height: i32,
-    /// 現在のクライアント幅（px）。ツリーモードで名前列をフル幅に追従させるのに使う。
+    /// The current client width (px). Used in tree mode to make the name column follow the full
+    /// width.
     client_width: i32,
-    /// 現在の DPI。
+    /// The current DPI.
     dpi: u32,
-    /// 配色。
+    /// The color scheme.
     palette: Palette,
-    /// 交互行色（#1430）で 1 行おきに敷く帯の色。**`None` は帯を描かない**（既定・
-    /// ハイコントラスト・詳細表示以外）。
+    /// The color of the bands laid on every other row for alternating row colors (#1430). **`None`
+    /// draws no bands** (the default, high contrast, anything other than the details display).
     ///
-    /// [`Palette`] に混ぜないのは、パレットがトークンの純粋な導出ビューであるのに対し、こちらは
-    /// **利用者の設定**（`[theme] alternating_rows` と色の上書き）が入った値だから。値は
-    /// [`Theme::alternating_row_fill`](crate::presentation::theme::Theme::alternating_row_fill)
-    /// が 1 か所で決め、ビュー生成と `apply_theme` の両方がそこから取る。
+    /// It is not mixed into [`Palette`] because the palette is a pure derived view of the tokens,
+    /// whereas this value includes **the user's settings** (`[theme] alternating_rows` and the
+    /// color override). The value is decided in one place by
+    /// [`Theme::alternating_row_fill`](crate::presentation::theme::Theme::alternating_row_fill),
+    /// and both the view creation and `apply_theme` take it from there.
     alternating_fill: Option<COLORREF>,
-    /// 非アクティブペインの減光量（#1429）。中身を描いたあとに [`Palette::bg`] をこの不透明度で
-    /// 被せる。**0 は減光しない**（既定・ハイコントラスト・アクティブペイン）。
+    /// The dimming amount of an inactive pane (#1429). After the content is drawn, [`Palette::bg`]
+    /// is laid over it at this opacity. **0 does not dim** (the default, high contrast, the active
+    /// pane).
     ///
-    /// 「自分がアクティブか」はビューには分からない（フォーカスの有無では代用できない——
-    /// アプリが非アクティブ化されると両ペインがフォーカスを失い、ツリーも同じビュー実装を
-    /// 使っている）。値は [`PaneManager`](crate::presentation::windows::window_state::PaneManager)
-    /// が押し込む。
+    /// The view cannot tell "whether it is active" (the presence of focus cannot substitute — when
+    /// the application is deactivated both panes lose focus, and the tree uses the same view
+    /// implementation). The value is pushed in by
+    /// [`PaneManager`](crate::presentation::windows::window_state::PaneManager).
     inactive_dim: u8,
-    /// インクリメンタルサーチ中、このビューが可視行のハイライトに使う照合器（#1469）。
-    /// `None` は検索していない・このタブが対象外（アクティブペインのアクティブタブ以外）。
-    /// [`ItemListView::set_search_highlight`] だけが書き換える。
+    /// The matcher this view uses to highlight the visible rows during an incremental search
+    /// (#1469). `None` means no search is running, or that this tab is not a target (anything other
+    /// than the active tab of the active pane). Only [`ItemListView::set_search_highlight`]
+    /// rewrites it.
     search_highlight:
         Option<std::sync::Arc<crate::application::incremental_matcher::IncrementalMatcher>>,
-    /// マークサーチ中（#2293 M2）かどうか。真のときは [`search_highlight`](Self::search_highlight)
-    /// による一致箇所の塗りを未チェック行では行わない。[`ItemListView::set_search_highlight`]
-    /// だけが書き換える。
+    /// Whether a mark search is in progress (#2293 M2). When true, the fill of the matched part by
+    /// [`search_highlight`](Self::search_highlight) is not done for unchecked rows. Only
+    /// [`ItemListView::set_search_highlight`] rewrites it.
     search_highlight_marked_only: bool,
-    /// スクロール位置の一致マーカー（#2294）が描く一致 index の集合。`WM_PAINT` の
-    /// [`scroll_markers::refresh`] だけが書き換え、`paint_dirty` が読む。
+    /// The set of match indexes that the match markers at the scroll position (#2294) draw. Only
+    /// [`scroll_markers::refresh`] in `WM_PAINT` rewrites it, and `paint_dirty` reads it.
     scroll_markers: scroll_markers::HitCache,
-    /// 描画フォント（本ビューが所有・破棄する）。
+    /// The drawing font (owned and destroyed by this view).
     font: HFONT,
-    /// [`font`](Self::font) 1 世代ぶんのラベルのレイアウト値——1 行の高さ（実 px・#1624）と
-    /// 中間省略の結果キャッシュ（#1625）。グリッドのラベル枠・セル高・インラインリネームの
-    /// `EDIT` 高が行高から導かれる。
+    /// The label layout values for one generation of the [`font`](Self::font) — the height of one
+    /// line (real px, #1624) and the cache of the middle-ellipsis results (#1625). The label frame
+    /// of the grid, the cell height and the `EDIT` height of the inline rename are derived from the
+    /// line height.
     ///
-    /// 96 DPI 基準の定数を持たないのは、行高がタイプランプ（#670）とユーザー指定フォント
-    /// （`Theme::font_family` / `font_size`）で変わり、DPI 倍では導けないため。フォントを差し替える
-    /// 経路（生成・テーマ適用・DPI 変更）は [`LabelLayout::for_font`] を呼び直すしかないので、
-    /// 旧フォントで詰めた文字列が残ることは起こらない（[`label_layout`] の型で担保）。
+    /// It holds no constant at 96 DPI because the line height changes with the type ramp (#670) and
+    /// the font the user specifies (`Theme::font_family` / `font_size`), and cannot be derived by
+    /// multiplying by the DPI. The routes that replace the font (creation, theme application, DPI
+    /// change) have no choice but to call [`LabelLayout::for_font`] again, so a string that was
+    /// fitted with the old font never remains (guaranteed by the type in [`label_layout`]).
     ///
     /// [`LabelLayout::for_font`]: label_layout::LabelLayout::for_font
     label: label_layout::LabelLayout,
-    /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
+    /// The system image list (a shared handle. It must not be destroyed).
     image_list: HIMAGELIST,
-    /// カスタムアイコン（クラウドルートの SVG 等）専用の独立イメージリスト。
-    /// [`ItemListView::add_custom_icon`] が初回に生成して所有し、描画時は
-    /// [`CUSTOM_ICON_BASE`] 以上の iIcon だけをここから引く（それ以外はシステムリスト）。
-    /// システムリストの複製（スナップショット）だと、複製後にシェルへ新規登録された
-    /// アイコン index が範囲外になり空白描画になるため独立させている（#656 レビュー）。
-    /// `WM_DESTROY` で破棄する。
+    /// An independent image list dedicated to custom icons (the SVGs of cloud roots and the like).
+    /// [`ItemListView::add_custom_icon`] creates and owns it on first use, and at draw time only an
+    /// iIcon at or above [`CUSTOM_ICON_BASE`] is looked up here (anything else goes to the system
+    /// list). It is independent because with a duplicate (snapshot) of the system list, an icon
+    /// index newly registered with the shell after the duplication would be out of range and draw
+    /// blank (#656 review). Destroyed on `WM_DESTROY`.
     custom_image_list: Option<HIMAGELIST>,
-    /// (SVG リソース ID, 塗り色) → 登録済みカスタム iIcon のキャッシュ。同じ SVG を再表示の
-    /// たびにラスタライズ・追記してイメージリストが成長しないようにする（#656 レビュー）。
-    /// **キーは res_id と色の対。** res_id だけにすると、色違いを焼いたとき 2 色目が
-    /// 1 色目のキャッシュを引いて別タグが同じ絵になる（#1771）。
+    /// Cache of (SVG resource ID, fill color) → the registered custom iIcon. It keeps the image
+    /// list from growing by rasterizing and appending the same SVG at every re-display (#656
+    /// review). **The key is the pair of res_id and color.** With res_id alone, when a different
+    /// color is baked, the second color would pull the cache of the first and a different tag would
+    /// get the same picture (#1771).
     svg_icon_cache: HashMap<(u16, Option<u32>), i32>,
-    /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon ＋ シェルの
-    /// オーバーレイ索引, #548 / #898）。
-    /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
-    /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
-    /// しない。`set_model` でクリアする。
+    /// The real icons resolved asynchronously (**stable ID (source index)** → iIcon + the shell's
+    /// overlay index, #548 / #898). Right after enumeration the model's provisional icon is
+    /// drawn, and the value resolved by [roles_updater](crate::application::roles_updater) is held
+    /// here as an override. Even if the display index shifts in a differential update, the key is
+    /// the stable ID, so it is not applied by mistake. Cleared by `set_model`.
     icon_overrides: HashMap<usize, IconRef>,
-    /// 非同期に解決されたセルテキスト（**(安定 ID, 列)** → 表示文字列, #1105）。`icon_overrides` の
-    /// テキスト版で、`FileItem` から同期的に導けない列（「状態」列＝シェルプロパティ）の値を保持する。
-    /// 解決前・未解決（非クラウド項目など）はエントリが無く空セルとして描かれる。差分で表示 index が
-    /// ずれても安定 ID キーなので誤適用しない。`set_model` でクリアする。
+    /// The cell text resolved asynchronously (**(stable ID, column)** → display string, #1105). The
+    /// text version of `icon_overrides`; it holds the values of columns that cannot be derived
+    /// synchronously from `FileItem` (the "Status" column = a shell property). Before resolution,
+    /// or when unresolved (a non-cloud item and the like), there is no entry and it is drawn as an
+    /// empty cell. Even if the display index shifts in a differential update, the key is the stable
+    /// ID, so it is not applied by mistake. Cleared by `set_model`.
     cell_overrides: HashMap<(usize, ColumnId), CellOverride>,
-    /// 非同期に生成されたサムネイル（**安定 ID** → 所有 `HBITMAP`）のビュー側 LRU キャッシュ
-    /// （#534 Phase 3）。`icon_overrides` と対をなす。容量超過・`set_model`・破棄時に退避し、
-    /// `Box<dyn ThumbBitmap>` の drop で `DeleteObject` される。実描画は #535。
+    /// The view-side LRU cache of asynchronously generated thumbnails (**stable ID** → owned
+    /// `HBITMAP`) (#534 Phase 3). It pairs with `icon_overrides`. It is set aside on exceeding the
+    /// capacity, on `set_model` and on destruction, and `DeleteObject` runs on the drop of
+    /// `Box<dyn ThumbBitmap>`. The real drawing is #535.
     thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache,
-    /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
+    /// Whether scrolling is in progress (prevents `ILVN_SCROLL_BEGIN`/`END` from being sent twice).
     scrolling: bool,
-    /// 表示モード（List / Tree / Grid）。
+    /// The display mode (List / Tree / Grid).
     mode: ViewMode,
-    /// グリッド表示のアイコンサイズ段（#883）。Grid 以外のモードでも保持し続けるため、詳細へ
-    /// 落として戻したときに元のサイズへ復帰する。セル幾何（[`grid_metrics`] /
-    /// [`build_grid_metrics`]）と描画（`renderer::draw_grid_cell`）が参照する。
+    /// The icon size tier of the grid display (#883). It is kept in modes other than Grid too, so
+    /// the original size returns when going down to details and coming back. The cell geometry
+    /// ([`grid_metrics`] / [`build_grid_metrics`]) and the drawing (`renderer::draw_grid_cell`)
+    /// refer to it.
     icon_size: IconSize,
-    /// Ctrl+ホイールで確定した新しい表示段（#883）。`ILVN_ICON_SIZE_CHANGED` を送る前に置き、
-    /// 親が [`ItemListView::take_pending_icon_size`] で引き取って永続化とサムネイル再投入を行う。
+    /// The new display tier confirmed by Ctrl+wheel (#883). It is placed before sending
+    /// `ILVN_ICON_SIZE_CHANGED`, and the parent takes it with
+    /// [`ItemListView::take_pending_icon_size`] to persist it and resubmit the thumbnails.
     pending_icon_size: Option<(ViewMode, IconSize)>,
-    /// 検索結果の「場所」列（#653）を表示中か。List モードでのみ意味を持つ。`set_model` が
-    /// `ItemModel::has_location()` を見て切り替え、`apply_theme`（DPI/テーマ再適用）でも保持する。
+    /// Whether the "Location" column of search results (#653) is being shown. It matters only in
+    /// List mode. `set_model` switches it by looking at `ItemModel::has_location()`, and it is kept
+    /// across `apply_theme` (DPI/theme reapplication) too.
     show_location: bool,
-    /// ユーザーが選んだ「表示する列（可視カラム）」の基本集合（#836）。`None` は既定＝基本 4 列
-    /// （Name/Size/Type/Modified）を全表示。`Some` は表示する列の集合で、Name は必須のため常に
-    /// 含む。検索結果の「場所」列（[`show_location`](Self::show_location)）はこの集合とは独立の
-    /// 別軸（検索時に自動増減）で、ここには含めない。列順は常に正準順
-    /// （Name→Size→Type→Modified→Status）で安定させるため、[`build_metrics`] が正準順で走査して
-    /// 取捨する。
+    /// The base set of the "columns to show (visible columns)" chosen by the user (#836). `None` is
+    /// the default = show all 4 base columns (Name/Size/Type/Modified). `Some` is the set of
+    /// columns to show, and it always includes Name, which is mandatory. The "Location" column of
+    /// search results ([`show_location`](Self::show_location)) is on a separate axis independent of
+    /// this set (it comes and goes automatically on search) and is not included here. To keep the
+    /// column order stable in the canonical order (Name→Size→Type→Modified→Status),
+    /// [`build_metrics`] scans in the canonical order and picks and chooses.
     visible_columns: Option<Vec<ColumnId>>,
-    /// ツリーモード固有の UI 状態（展開要求・選択差分通知・展開変化通知）。
+    /// UI state specific to tree mode (expand requests, selection change notification, expansion
+    /// change notification).
     tree: TreeUiState,
-    /// 内部/外部 D&D（#587/#588/#590）の進行状態（ドラッグ元・ドロップ先の両役割）。
-    /// 定義は [`dnd::DndState`]。
+    /// The progress state of the internal/external D&D (#587/#588/#590) (both roles, drag source
+    /// and drop destination). Defined in [`dnd::DndState`].
     dnd: dnd::DndState,
-    /// マウスジェスチャ（#1436）の追跡状態。右ボタン押下中だけ `Some`。定義は
-    /// [`gesture::Pending`]。行の上の右押下は既定で [`dnd::DndState::rdrag`] 側へ分かれる。
+    /// The tracking state of the mouse gesture (#1436). `Some` only while the right button is held.
+    /// Defined in [`gesture::Pending`]. A right press on a row goes to the
+    /// [`dnd::DndState::rdrag`] side by default.
     gesture: Option<gesture::Pending>,
-    /// 余白ドラッグによる矩形（ラバーバンド）選択の進行状態（#838）。定義は
-    /// [`rubber_band::RubberBand`]。押下位置が行なら D&D、余白ならこちらへ分かれる。
+    /// The progress state of the rectangle (rubber band) selection by dragging from a blank area
+    /// (#838). Defined in [`rubber_band::RubberBand`]. If the press position is a row it goes to
+    /// D&D, if blank it goes here.
     rubber: rubber_band::RubberBand,
-    /// ソート要求の保留状態（#540）。ヘッダークリックで確定した要求とトグル判定基準。
+    /// The pending state of the sort request (#540). The request confirmed by a header click and
+    /// the basis of the toggle decision.
     sort: SortRequest,
-    /// 中クリックされた行（#1418）。`WM_MBUTTONUP` で立て、`ILVN_MIDDLE_CLICK` を受けた親が
-    /// 取り出す（取り出すとクリア）。
+    /// The row that was middle-clicked (#1418). Set on `WM_MBUTTONUP`, and taken out by the parent
+    /// that received `ILVN_MIDDLE_CLICK` (taking it out clears it).
     ///
-    /// **値の意味はモードで変わる**: ツリーモードはノードハンドル、List/Grid は表示 index。
-    /// 取り出し口を [`ItemListView::take_pending_middle_click`] /
-    /// [`ItemListView::take_pending_middle_click_node`] に分け、どちらもモードが合わないときは
-    /// `None` を返すので、取り違えた側から読んでも別の空間の数値が漏れることはない。
+    /// **The meaning of the value changes with the mode**: the node handle in tree mode, the
+    /// display index in List/Grid. The take-out is split into
+    /// [`ItemListView::take_pending_middle_click`] /
+    /// [`ItemListView::take_pending_middle_click_node`], and both return `None` when the mode does
+    /// not match, so even reading from the wrong side never leaks a number from a different space.
     pending_middle_click: Option<usize>,
-    /// 修飾キー付きで左クリックされたツリーノードと、その意図（#1468）。`WM_LBUTTONDOWN` の
-    /// クリック確定時に立て、`ILVN_TREE_MODIFIER_CLICK` を受けた親が取り出す（取り出すとクリア）。
+    /// The tree node that was left-clicked with a modifier key, and its intent (#1468). Set when
+    /// the click is confirmed on `WM_LBUTTONDOWN`, and taken out by the parent that received
+    /// `ILVN_TREE_MODIFIER_CLICK` (taking it out clears it).
     ///
-    /// 値は**必ずノードハンドル**（ツリーモードでしか立てない）。[`pending_middle_click`]
-    /// のようにモードで意味が変わることはない。
+    /// The value is **always a node handle** (it is set only in tree mode). Unlike
+    /// [`pending_middle_click`], its meaning does not change with the mode.
     ///
     /// [`pending_middle_click`]: Self::pending_middle_click
     pending_modifier_click: Option<(usize, ModifierClickAction)>,
-    /// 修飾キー付きの行クリックの直前に控えた選択状態と、そのときの並びの版数
-    /// （[`SelectionManager::structure_epoch`]）（#1737）。
+    /// The selection state noted just before a row click with a modifier key, and the version of
+    /// the order at that time ([`SelectionManager::structure_epoch`]) (#1737).
     ///
-    /// その修飾の組に `[navigation.double_click]` の割り当てがあるときだけ `WM_LBUTTONDOWN` が
-    /// 立て、続く `WM_LBUTTONDBLCLK` が取り出す（次の押下でも捨てる）。1 打目の修飾クリックは
-    /// チェックまで書き換える（#600）ので、コマンドへ進むならここへ戻してから対象を揃える
-    /// （[`ItemListController::on_modifier_dblclick_command`]）。並びの版数が変わっていたら
-    /// index が別の項目を指すので使わない。
+    /// `WM_LBUTTONDOWN` sets it only when `[navigation.double_click]` has an assignment for that
+    /// modifier combination, and the following `WM_LBUTTONDBLCLK` takes it out (it is also dropped
+    /// by the next press). The modifier click of the first strike rewrites even the checks (#600),
+    /// so if it proceeds to a command, the selection is returned here before the target is aligned
+    /// ([`ItemListController::on_modifier_dblclick_command`]). If the version of the order has
+    /// changed, an index points at a different item, so it is not used.
     pre_modifier_click: Option<(SelectionSnapshot, u64)>,
-    /// 即時フィルター（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルターで隠れた選択も
-    /// 失わないよう、フィルター中は「フィルターが無いものとした全選択」を安定 ID で保持し、解除時に
-    /// 全件へ復元する。フィルター無効時は `None`。
+    /// The backup of the selection during an instant filter (#642) session (in the stable ID
+    /// space). So as not to lose a selection hidden by the filter, while filtering it holds "the
+    /// whole selection as if there were no filter" by stable ID, and restores it to all items when
+    /// the filter is released. `None` when the filter is off.
     filter_sel_backup: Option<FilterSelBackup>,
-    /// hover 行とマウス追跡購読の状態（#731）。
+    /// The state of the hover row and the mouse tracking subscription (#731).
     hover: HoverState,
-    /// hover 滞留で名前/種類/サイズ/更新日時を出すインフォチップ（#896）。List/Grid モードの
-    /// ときだけ使う（ツリーは対象外）。ウィンドウは初回表示時に生成される。
+    /// The info tip (#896) that shows name/type/size/modified date when hover dwells. Used only in
+    /// List/Grid mode (the tree is not a target). The window is created on first display.
     info_tip: InfoTip,
-    /// インフォチップの配色。`palette` と同じくテーマ再適用で更新する。
+    /// The colors of the info tip. Updated on theme reapplication, like `palette`.
     tip_palette: TipPalette,
-    /// インフォチップのサムネイル（#1435、安定 ID キー）。グリッドの `thumbnails` とは要求サイズが
-    /// 違うので別に持ち、破棄の契機（一覧の差し替え・DPI 変更・内容/パスの差分）は同じにする。
+    /// The thumbnails of the info tip (#1435, keyed by stable ID). The requested size differs from
+    /// that of the grid's `thumbnails`, so it is held separately, and the occasions for discarding
+    /// (replacing the list, a DPI change, a difference in content/path) are the same.
     tip_thumbs: TipThumbCache,
-    /// 今出しているインフォチップのうち、サムネイルの到着を待てるもの（#1435）。到着した結果が
-    /// この安定 ID なら、同じ内容・同じアンカーで出し直す。チップを畳むと `None`。
+    /// Of the info tips being shown now, the one that can wait for a thumbnail to arrive (#1435).
+    /// If the arriving result is for this stable ID, the tip is shown again with the same content
+    /// and the same anchor. `None` when the tip is folded away.
     tip_shown: Option<ShownTip>,
-    /// 親へ生成を頼むサムネイルの `(表示 index, 安定 ID)`（#1435）。`ILVN_TIP_THUMBNAIL_WANTED` を
-    /// 送る直前に置き、親が [`ItemListView::take_pending_tip_thumbnail`] で取り出す。
+    /// The `(display index, stable ID)` of the thumbnail the parent is asked to generate (#1435).
+    /// It is placed just before sending `ILVN_TIP_THUMBNAIL_WANTED`, and the parent takes it out
+    /// with [`ItemListView::take_pending_tip_thumbnail`].
     pending_tip_thumb: Option<(usize, usize)>,
-    /// 最後に生成を頼んだ項目（#1435）。結果はこれと合うときだけ受け取る。一覧の差し替えと
-    /// その項目の差分で捨てる（同じ安定 ID の別の項目や、変わる前の内容の絵を付けないため）。
+    /// The item whose generation was requested last (#1435). A result is accepted only when it
+    /// matches this. It is dropped on replacing the list and on a difference of that item (so as
+    /// not to attach a picture to a different item with the same stable ID, or to content from
+    /// before the change).
     tip_requested: TipThumbRequest,
-    /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
+    /// The summary of the command target last notified to the parent (#677). The return value of
+    /// [`command_target_summary`].
     last_command_target: CommandTargetSummary,
-    /// ステータスバー向け選択サマリのキャッシュ `(集計時のチェック集合の版数, 結果)`（#680 / #2424）。
+    /// The cache of the selection summary for the status bar, `(version of the check set at
+    /// aggregation time, result)` (#680 / #2424).
     ///
-    /// `ILVN_COMMAND_TARGET_CHANGED` はフォーカスが動くだけでも発火するため、マークが
-    /// 変わっていない通知でマーク件数ぶんの再集計をやり直さないよう、
-    /// [`SelectionManager::check_epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::check_epoch)
-    /// をキーに保持する。一覧の差し替え・差分適用・フィルター・並べ替えもチェック集合への書き込みを
-    /// 伴うため版数が進み、内容が変わったときは自然に無効化される。マークが無いとき（カーソル行
-    /// 1 件へのフォールバック）は使わない（[`ItemListView::selection_summary`] 参照）。
+    /// `ILVN_COMMAND_TARGET_CHANGED` fires even when only the focus moves, so as not to redo the
+    /// recount of the mark count on a notification where the marks have not changed, it is held
+    /// keyed by
+    /// [`SelectionManager::check_epoch`](crate::presentation::itemviews::selection_manager::SelectionManager::check_epoch).
+    /// Replacing the list, applying a differential update, filtering and sorting also involve
+    /// writes to the check set, so the version advances and the cache is naturally invalidated when
+    /// the content changes. It is not used when there are no marks (the fallback to the one cursor row)
+    /// (see [`ItemListView::selection_summary`]).
     selection_summary_cache: Option<(u64, crate::presentation::utils::SelectionSummary)>,
-    /// 列幅上書き・列リサイズの進行状態（#834）。
+    /// The progress state of column width overrides and column resizing (#834).
     columns: ColumnState,
-    /// ビュー内プレースホルダー（#897）。コントローラーが列挙の開始/完了/失敗に応じて設定し、
-    /// 行が 1 件も無いときだけ [`placeholder::draw`] が中央へ描く。フィルター 0 件はここではなく
-    /// モデルの `is_filtered()` から導出する。
+    /// The in-view placeholder (#897). The controller sets it according to the start/completion/
+    /// failure of enumeration, and only when there is not a single row does [`placeholder::draw`]
+    /// draw it in the center. The zero-result case of a filter is derived not from here but from
+    /// the model's `is_filtered()`.
     placeholder: ViewPlaceholder,
-    /// インラインリネーム（#899）の進行状態。定義は [`inline_edit::InlineEdit`]。
+    /// The progress state of the inline rename (#899). Defined in [`inline_edit::InlineEdit`].
     inline: inline_edit::InlineEdit,
-    /// 最後に支援技術へ通知したときの状態（#802）。[`accessible::pending_events`] が毎メッセージ後に
-    /// ここと現在値を比べて差分だけを取り出す（送出側に状態を持たせない）。
+    /// The state at the time assistive technology was last notified (#802).
+    /// [`accessible::pending_events`] compares it with the current value after every message and
+    /// takes out only the difference (the sending side holds no state).
     last_a11y: accessible::Snapshot,
-    /// UIA のフラグメントルート（#1223）。`WM_GETOBJECT`（`UiaRootObjectId`）で初回に作り、以降は
-    /// 使い回す。`WM_DESTROY` の先頭で [`uia::on_destroy`] が `UiaDisconnectProvider` してから外す
-    /// （UIA へ渡した木を確実に切り離すには、渡したのと同じプロバイダーが要る）。
+    /// The UIA fragment root (#1223). Created on first use by `WM_GETOBJECT` (`UiaRootObjectId`)
+    /// and reused afterwards. At the start of `WM_DESTROY`, [`uia::on_destroy`] calls
+    /// `UiaDisconnectProvider` and then removes it (to reliably cut off the tree handed to UIA, the
+    /// same provider that was handed over is needed).
     uia_root: Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
 }
 
-/// ヘッダー境界ドラッグ中の列リサイズ状態（#834）。すべて device px。
+/// The state of a column resize during a header border drag (#834). All in device px.
 #[derive(Copy, Clone)]
 struct ColResize {
-    /// リサイズ対象の列インデックス（右端をドラッグしている列）。
+    /// The column index being resized (the column whose right edge is being dragged).
     col_index: usize,
-    /// ドラッグ開始時のクライアント x 座標（device px）。
+    /// The client x coordinate at the start of the drag (device px).
     start_x: i32,
-    /// ドラッグ開始時の対象列の幅（device px）。
+    /// The width of the target column at the start of the drag (device px).
     orig_width: i32,
 }
 
-/// ツリーモード固有の UI 状態（#537）。展開要求・選択差分通知・展開変化通知を 1 箇所に集約する。
-/// List/Grid モードでは未使用（既定値のまま）。
+/// UI state specific to tree mode (#537). It gathers expand requests, selection change notification
+/// and expansion change notification in one place. Unused in List/Grid mode (stays at the default).
 #[derive(Default)]
 struct TreeUiState {
-    /// 展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。親が
-    /// `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
+    /// The handle of a node that was expanded and is waiting for its children to be fetched (from
+    /// [`ItemModel::pending_load`]). The parent receives `ILVN_EXPAND_NEEDED` and takes it out with
+    /// [`ItemListView::take_pending_expand`].
     pending_expand: Option<usize>,
-    /// 最後に親へ `ILVN_TREE_SELECTION_CHANGED` を送ったときの選択ノードハンドル。ユーザー操作で
-    /// 選択ノードが変わったときだけ通知するための差分検出に使う。プログラム的な
-    /// [`ItemListView::select_node`] でも更新し、直後の重複通知を防ぐ。
+    /// The selected node handle when `ILVN_TREE_SELECTION_CHANGED` was last sent to the parent.
+    /// Used to detect the difference so as to notify only when the selected node changed by a user
+    /// operation. Also updated by the programmatic [`ItemListView::select_node`], to prevent a
+    /// duplicate notification right after.
     last_selected_node: Option<usize>,
-    /// ユーザー操作で展開/折りたたみ状態が変わったことを親へ通知すべきか。`on_tree_toggle` で立て、
-    /// 借用解放後に `notify_tree_expansion_changed_if_pending` が `ILVN_TREE_EXPANSION_CHANGED` を
-    /// 送る。受信側はツリー監視 watcher を展開状態へ再追従（折りたたみで停止）させる。
+    /// Whether the parent should be notified that the expanded/collapsed state changed by a user
+    /// operation. Set by `on_tree_toggle`, and after the borrow is released
+    /// `notify_tree_expansion_changed_if_pending` sends `ILVN_TREE_EXPANSION_CHANGED`. The
+    /// receiving side makes the tree-watching watcher follow the expanded state again (stopping on
+    /// collapse).
     pending_expansion_changed: bool,
 }
 
-/// 列ヘッダークリックによるソート要求の保留状態（#540 Phase 2）。[`SortSpec`]（#1462）。
+/// The pending state of the sort request from a column header click (#540 Phase 2). [`SortSpec`]
+/// (#1462).
 #[derive(Default)]
 struct SortRequest {
-    /// ヘッダー上のクリックが計算したトグル済みソート要求。`WM_LBUTTONDOWN` で立て、
-    /// `ILVN_HEADER_CLICK` 通知後に親が [`ItemListView::take_pending_sort`] で引き取る。
+    /// The toggled sort request computed by a click on the header. Set on `WM_LBUTTONDOWN`, and
+    /// after the `ILVN_HEADER_CLICK` notification the parent takes it with
+    /// [`ItemListView::take_pending_sort`].
     pending: Option<SortSpec>,
-    /// 最後にユーザーが要求したソート（#540 経路B P2）。背景ソートは完了までモデルの sort 状態を
-    /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
-    /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
+    /// The sort the user requested last (#540 route B P2). A background sort does not update the
+    /// model's sort state until it completes, so this value, not the model, is used as the basis of
+    /// the toggle decision (so that ascending/descending switch correctly even on a re-click before
+    /// the async completion). Reset by a new list (`set_model`) and returned to the default (Name
+    /// ascending).
     requested: Option<SortSpec>,
 }
 
-/// hover 行とマウス追跡購読の状態（#731）。
+/// The state of the hover row and the mouse tracking subscription (#731).
 #[derive(Default)]
 struct HoverState {
-    /// hover 中（カーソル直下）の行と、そこへ出入りするフェード（#682）。
-    /// `WM_MOUSEMOVE` で更新し、`WM_MOUSELEAVE` で消す。非選択行にだけ hover 背景を描く。
+    /// The row being hovered (directly under the cursor), and the fade (#682) in and out of it.
+    /// Updated on `WM_MOUSEMOVE` and cleared on `WM_MOUSELEAVE`. The hover background is drawn only
+    /// on unselected rows.
     ///
-    /// 現在の hover 行は [`HoverFade::target`]。「今どの行がどれだけ濃いか」までを持つので、
-    /// 退場中の行（カーソルが去った直後の行）もここから引ける。
+    /// The current hover row is [`HoverFade::target`]. It also holds "which row is how dark right
+    /// now", so a row on its way out (the row just after the cursor left) can be looked up here
+    /// too.
     fade: HoverFade<usize>,
-    /// フェードのコマ送り時計。`WM_TIMER` の実間隔で進めるためのもの。
+    /// The frame-stepping clock of the fade. It exists to advance by the real interval of
+    /// `WM_TIMER`.
     clock: FadeClock,
-    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
+    /// Whether `TrackMouseEvent(TME_LEAVE)` is already subscribed. Released on receiving
+    /// `WM_MOUSELEAVE`.
     mouse_tracking: bool,
 }
 
-/// 列幅上書き・列リサイズの状態（#834）。
+/// The state of column width overrides and column resizing (#834).
 #[derive(Default)]
 struct ColumnState {
-    /// 列幅のユーザー上書き。列 → **96dpi 基準の論理 px**。空なら全列ハードコード既定。列を作り直す
-    /// 全経路（`build_metrics_for` の後）で `apply_width_overrides` が DPI 換算して適用するため、mode
-    /// 切替や DPI 変更をまたいで維持される。ヘッダードラッグ確定・保存済み値の適用
-    /// （`apply_saved_column_widths`）で更新する。
+    /// The user's overrides of column widths. Column → **logical px at 96 dpi**. If empty, every
+    /// column uses the hard-coded default. On every route that rebuilds the columns (after
+    /// `build_metrics_for`), `apply_width_overrides` converts by the DPI and applies them, so they
+    /// are kept across mode switches and DPI changes. Updated by confirming a header drag and by
+    /// applying saved values (`apply_saved_column_widths`).
     widths: HashMap<ColumnId, i32>,
-    /// ヘッダー境界ドラッグによる列リサイズの進行状態。`WM_LBUTTONDOWN` が列右端のグリップで開始し
-    /// （`SetCapture`）、`WM_MOUSEMOVE` で幅を追従、`WM_LBUTTONUP` で確定して `ILVN_COLUMN_RESIZED`
-    /// を親へ通知する。`WM_CAPTURECHANGED` で中断（クリア）。
+    /// The progress state of a column resize by a header border drag. `WM_LBUTTONDOWN` starts it at
+    /// the grip on the right edge of a column (`SetCapture`), `WM_MOUSEMOVE` follows the width,
+    /// `WM_LBUTTONUP` confirms it and notifies the parent with `ILVN_COLUMN_RESIZED`.
+    /// `WM_CAPTURECHANGED` aborts it (clears it).
     resize: Option<ColResize>,
-    /// 列リサイズ確定時に親へ渡す、List 列の論理幅マップ。`WM_LBUTTONUP` で立て、親
-    /// （`listview_notify_handler`）が `ILVN_COLUMN_RESIZED` 受信時に `take_pending_column_widths`
-    /// で引き取り config へ保存する。**立てるのは [`stage_pending_widths`] だけ**（#1829）。
+    /// The logical width map of the List columns handed to the parent when a column resize is
+    /// confirmed. Set on `WM_LBUTTONUP`, and the parent (`listview_notify_handler`) takes it with
+    /// `take_pending_column_widths` on receiving `ILVN_COLUMN_RESIZED` and saves it to config.
+    /// **Only [`stage_pending_widths`] sets it** (#1829).
     pending_widths: Option<std::collections::BTreeMap<String, i32>>,
-    /// 内容・列構成が変わったので全列を合わせ直す必要がある（常時オートフィット, #1829）。
-    /// [`autofit::mark_dirty`] が立て、`WM_PAINT` の [`autofit::arm_if_dirty`] がデバウンス
-    /// タイマーを張り、[`autofit::run_pending`] が実際に合わせて落とす。
+    /// The content or the column configuration changed, so all columns need to be refit (the
+    /// always-on autofit, #1829). [`autofit::mark_dirty`] sets it, [`autofit::arm_if_dirty`] in
+    /// `WM_PAINT` arms the debounce timer, and [`autofit::run_pending`] actually fits and clears
+    /// it.
     autofit_dirty: bool,
-    /// デバウンスのタイマーを張り済みか（#1829）。**新しい印が来たときだけ張り直す**ための
-    /// もので、これが無いと `WM_PAINT` のたびに数え直されて「内容の静穏」ではなく「描画の
-    /// 静穏」を測ることになる（hover の再描画が続くあいだ永久に明けない）。
+    /// Whether the debounce timer is already armed (#1829). It exists so that **it is re-armed only
+    /// when a new mark arrives**; without it, it would be counted again at every `WM_PAINT` and
+    /// would measure "quiet of painting" instead of "quiet of the content" (it would never elapse
+    /// while hover repaints continue).
     autofit_armed: bool,
 }
 
-/// 確定した列幅（列 config キー → 96dpi 論理 px）を、親が引き取る pending へ載せる（#834）。
+/// Puts the confirmed column widths (column config key → logical px at 96dpi) into the pending that
+/// the parent takes (#834).
 ///
-/// **列幅が config へ向かう唯一の口**。ヘッダードラッグの確定（[`finish_column_resize`]）と
-/// オートフィット（[`autofit`]）の両方がここを通る（通っていることは
-/// `column_widths_reach_the_config_through_one_gate` が走査で固定する）。
+/// **The only exit by which column widths head to config.** Both the confirmation of a header drag
+/// ([`finish_column_resize`]) and autofit ([`autofit`]) go through here (that they do is pinned by
+/// the scan in `column_widths_reach_the_config_through_one_gate`).
 ///
-/// 常時オートフィット中（#1829）は**何も載せない**。幅を内容が決めている間に保存すると、開いた
-/// フォルダーの数だけ「最後に見たときの内容幅」が `ViewProperties.column_widths` へ溜まり、設定を
-/// off に戻した利用者には身に覚えのない幅が残る。off の間に保存した幅はここを通らないので無傷で、
-/// off に戻せばそのまま復活する。
+/// While the always-on autofit is on (#1829) it **puts nothing**. If widths were saved while the
+/// content decides them, as many "content widths as of the last time it was seen" as folders were
+/// opened would accumulate in `ViewProperties.column_widths`, and a user who turned the setting
+/// back off would be left with widths they do not recognize. Widths saved while it was off do not
+/// pass through here and so stay intact, and come back as they were once it is turned off again.
 fn stage_pending_widths(state: &mut ViewState, widths: std::collections::BTreeMap<String, i32>) {
     if widths.is_empty() || autofit::auto_fit_columns_enabled() {
         return;
@@ -1176,45 +1330,50 @@ fn stage_pending_widths(state: &mut ViewState, widths: std::collections::BTreeMa
     state.columns.pending_widths = Some(widths);
 }
 
-/// コマンドバーのボタン可否に効く、選択状態の要約（#677）。
+/// A summary of the selection state that affects which command bar buttons are enabled (#677).
 ///
-/// 選択集合そのものではなく「対象があるか」「一覧が空か」だけを持つ。これが変わったときに
-/// 限って `ILVN_COMMAND_TARGET_CHANGED` を送るため、10 万件の選択でも比較は O(1) で済む。
+/// It holds not the selection set itself but only "whether there is a target" and "whether the
+/// list is empty". `ILVN_COMMAND_TARGET_CHANGED` is sent only when this changes, so the comparison
+/// is O(1) even for a selection of 100,000 items.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CommandTargetSummary {
-    /// チェック済みが 1 件以上ある。
+    /// There is at least one checked item.
     has_checked: bool,
-    /// フォーカス行がある。
+    /// There is a focus row.
     has_focus: bool,
-    /// 一覧に項目がある。
+    /// The list has items.
     has_items: bool,
-    /// フォーカス行（現在の選択カーソル）そのもの。フォーカスが A→B と移っても要約が変わり
-    /// `ILVN_COMMAND_TARGET_CHANGED` が発火するようにするための識別値（#795）。これによりプレビュー
-    /// が選択追随できる。コマンド可否には影響しない（可否は上の 3 bool のみで判定）。
+    /// The focus row (the current selection cursor) itself. An identifying value so that the
+    /// summary changes and `ILVN_COMMAND_TARGET_CHANGED` fires even when the focus moves from A to
+    /// B (#795). This lets the preview follow the selection. It does not affect which commands are
+    /// enabled (that is decided only by the 3 bools above).
     focus: Option<usize>,
-    /// ハイライト選択の件数（#796）。フォーカスも `has_checked` も変わらずに選択集合だけが
-    /// 増減するケース（例: A,B を Ctrl 選択後、current の B を Ctrl クリックで解除 → `{A,B}`→`{A}`）
-    /// でも要約を変えて `ILVN_COMMAND_TARGET_CHANGED` を発火させるためのカウント。`BTreeSet::len`
-    /// で O(1)。
+    /// The count of the highlighted selection (#796). A count so that the summary changes and
+    /// `ILVN_COMMAND_TARGET_CHANGED` fires even in the case where only the selection set grows or
+    /// shrinks while neither the focus nor `has_checked` changes (for example, after Ctrl-selecting
+    /// A and B, Ctrl-clicking the current B to release it: `{A,B}`→`{A}`). O(1) with
+    /// `BTreeSet::len`.
     ///
-    /// 導入時の目的はプレビューの複数選択ダイジェストの追随だったが、ダイジェストもステータス
-    /// バーもマーク基準になった（#2424 / #2430）ので、いまの受け手（可否・ステータスバー・
-    /// プレビュー）はどれもハイライト件数に依存しない。マークの増減は `check_epoch` が、
-    /// カーソルの移動は `focus` が拾う。
+    /// The purpose at introduction was to make the multi-selection digest of the preview follow,
+    /// but both the digest and the status bar now go by marks (#2424 / #2430), so none of today's
+    /// receivers (enabling, the status bar, the preview) depends on the highlight count. A change
+    /// in marks is picked up by `check_epoch`, and a move of the cursor by `focus`.
     selected_count: usize,
-    /// チェック集合の版数（#2424）。ステータスバーの「N 個選択」はマーク件数を数えるので、
-    /// `has_checked` が真のまま・フォーカスも動かずにマークだけが増減するケース（マーク反転・
-    /// パターンでマーク・全マークトグルの 2 回目など）でも要約を変えて通知を飛ばし、表示を
-    /// 追随させる。真偽値の `has_checked` や件数では足りない（反転で件数が偶然一致する）。
+    /// The version of the check set (#2424). The status bar's "N selected" counts the marks, so
+    /// even in the case where marks grow or shrink while `has_checked` stays true and the focus
+    /// does not move (mark invert, mark by pattern, the second toggle of mark all, and so on), the
+    /// summary is changed to send the notification and make the display follow. The boolean
+    /// `has_checked` or a count is not enough (with an invert the counts coincide by chance).
     ///
-    /// **マークが 1 件も無いときは `None` に固定する。** `set_count` / `remap` / `reset` は
-    /// マークの有無に関係なくチェック集合へ書き込んで版数を進めるので、そのまま載せると
-    /// ストリーミング列挙のバッチ追加・即時フィルターの打鍵・監視の差分適用のたびに通知が
-    /// 飛ぶ。マーク 0 件のとき「N 個選択」はカーソル行で決まり、そちらは `focus` が拾う。
+    /// **It is fixed to `None` when there is not a single mark.** `set_count` / `remap` / `reset`
+    /// write to the check set and advance the version regardless of whether there are marks, so if
+    /// it were carried as is, a notification would fly at every batch appended by streaming
+    /// enumeration, every keystroke of an instant filter and every differential update applied by
+    /// watching. With 0 marks, "N selected" is decided by the cursor row, which `focus` picks up.
     check_epoch: Option<u64>,
 }
 
-/// 現在の選択状態からコマンド対象の要約を導出する。
+/// Derives the summary of the command target from the current selection state.
 fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
     CommandTargetSummary {
         has_checked: state.selection.has_any_checked(),
@@ -1229,7 +1388,7 @@ fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
     }
 }
 
-/// 即時フィルター中の選択状態を安定 ID で保持するバックアップ（#642）。
+/// A backup that holds the selection state during an instant filter by stable ID (#642).
 #[derive(Default, Clone)]
 struct FilterSelBackup {
     selected: Vec<usize>,
@@ -1239,14 +1398,16 @@ struct FilterSelBackup {
 }
 
 impl ViewState {
-    /// 行領域の表示可能高（ヘッダーを除いた分, px）。スクロールバーのページサイズ。
+    /// The displayable height of the row area (the part excluding the header, px). The page size of
+    /// the scroll bar.
     fn rows_viewport_height(&self) -> i32 {
         (self.viewport_height - self.metrics.header_height).max(0)
     }
 }
 
-/// 任意の列  1 列の `ColumnSpec`（スケール後幅）を列レジストリ（#887）から作る。既定幅・右寄せは
-/// [`columns::column_def`] を単一の真実源とする。未知 ID はフォールバック既定幅で扱う。
+/// Builds the `ColumnSpec` (scaled width) of any single column from the column registry (#887). The
+/// default width and right alignment have [`columns::column_def`] as their single source of truth.
+/// An unknown ID is handled with the fallback default width.
 fn base_column_spec(column: ColumnId, dpi: u32) -> ColumnSpec {
     ColumnSpec {
         column,
@@ -1255,24 +1416,28 @@ fn base_column_spec(column: ColumnId, dpi: u32) -> ColumnSpec {
     }
 }
 
-/// 可視カラム集合を正準順・重複排除・Name 必須で正規化する（#836）。`None`（未設定）は既定表示の
-/// 列（[`default_visible_columns`]）を返す。`Some` の走査元は**トグル可能列すべて**
-/// （[`base_columns`]）で、既定非表示の「状態」列（#1105）もユーザーが選べば通る。場所列（#653）は
-/// ユーザー可視カラム集合の対象外のため除外する。結果は必ず先頭が `Name` で、正準順に並ぶ。
+/// Normalizes the visible column set into the canonical order, deduplicated, with Name mandatory
+/// (#836). `None` (unset) returns the columns of the default display
+/// ([`default_visible_columns`]). The scan source for `Some` is **all toggleable columns**
+/// ([`base_columns`]), so the "Status" column (#1105), hidden by default, also passes if the user
+/// chooses it. The location column (#653) is outside the user's visible column set and so is
+/// excluded. The result always starts with `Name` and is in the canonical order.
 fn normalize_visible_columns(visible: Option<&[ColumnId]>) -> Vec<ColumnId> {
     let Some(set) = visible else {
         return default_visible_columns();
     };
-    // 正準順（レジストリ順）で走査し、集合に含まれる基本列だけを拾う。Name は必須。
+    // Scan in the canonical order (registry order) and pick only the base columns in the set. Name
+    // is mandatory.
     base_columns()
         .into_iter()
         .filter(|c| *c == columns::NAME || set.contains(c))
         .collect()
 }
 
-/// 指定 DPI に合わせた details 列定義を作る。`visible` はユーザーが選んだ基本列の可視集合
-/// （#836・`None` は全基本列）。`show_location` が真のとき、末尾に検索結果用の「場所」列
-/// （#653）を加える（可視集合とは独立の別軸）。
+/// Builds the details column definitions for the given DPI. `visible` is the visible set of base
+/// columns the user chose (#836; `None` means all base columns). When `show_location` is true, the
+/// "Location" column for search results (#653) is added at the end (a separate axis independent of
+/// the visible set).
 fn build_metrics(dpi: u32, show_location: bool, visible: Option<&[ColumnId]>) -> LayoutMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     let mut cols: Vec<ColumnSpec> = normalize_visible_columns(visible)
@@ -1280,7 +1445,8 @@ fn build_metrics(dpi: u32, show_location: bool, visible: Option<&[ColumnId]>) ->
         .map(|c| base_column_spec(c, dpi))
         .collect();
     if show_location {
-        // 場所列（#653）も列レジストリの定義（幅・右寄せ）から作る。
+        // The location column (#653) is also built from the column registry's definition (width,
+        // right alignment).
         cols.push(base_column_spec(columns::LOCATION, dpi));
     }
     LayoutMetrics {
@@ -1291,8 +1457,9 @@ fn build_metrics(dpi: u32, show_location: bool, visible: Option<&[ColumnId]>) ->
     }
 }
 
-/// ツリーモードの列定義を作る。ヘッダー無し（`header_height = 0`）・名前 1 列のみ。
-/// 名前列の幅はクライアント幅へ追従させるため、初期値を入れておき `WM_SIZE` で更新する。
+/// Builds the column definitions of tree mode. No header (`header_height = 0`) and only one name
+/// column. The width of the name column follows the client width, so an initial value is put in
+/// and it is updated on `WM_SIZE`.
 fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     LayoutMetrics {
@@ -1303,9 +1470,10 @@ fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
     }
 }
 
-/// グリッドモードの `LayoutMetrics`（#535）。ヘッダー無し・列無し。行高はセル高に一致させ、
-/// スクロール量算出（ホイール等）で行ベースのフォールバックが使われても破綻しないようにする。
-/// 実際のセル幾何は [`Layouter`] の [`GridMetrics`] が担う。セル高はアイコンサイズ段で変わる（#883）。
+/// The `LayoutMetrics` of grid mode (#535). No header and no columns. The row height is made equal
+/// to the cell height, so that nothing breaks even if a row-based fallback is used in computing the
+/// scroll amount (the wheel and so on). The real cell geometry is handled by the [`GridMetrics`] of
+/// the [`Layouter`]. The cell height changes with the icon size tier (#883).
 fn build_grid_metrics(dpi: u32, icon_size: IconSize, label_line_height: i32) -> LayoutMetrics {
     LayoutMetrics {
         row_height: icon_size.cell_height_px(dpi, label_line_height),
@@ -1315,11 +1483,13 @@ fn build_grid_metrics(dpi: u32, icon_size: IconSize, label_line_height: i32) -> 
     }
 }
 
-/// グリッドモードのセル寸法（#535）。スケール後のピクセル値。アイコンサイズ段（#883）で変わる。
+/// The cell dimensions of grid mode (#535). Pixel values after scaling. They change with the icon
+/// size tier (#883).
 ///
-/// グループ見出し帯（#1291）はアイコンサイズ段に**追随させない**。見出しは文字 1 行なので、
-/// セル高（特大なら 200px 超）へ合わせると帯だけで画面が埋まる。詳細表示の行高（`ROW_HEIGHT`）に
-/// 揃えることで、見出しの見た目が表示モードによらず同じになる。
+/// The group heading band (#1291) does **not follow** the icon size tier. A heading is one line of
+/// text, so matching it to the cell height (over 200px at extra large) would fill the screen with
+/// bands alone. Aligning it to the row height of the details display (`ROW_HEIGHT`) makes the look
+/// of a heading the same regardless of the display mode.
 fn grid_metrics(dpi: u32, icon_size: IconSize, label_line_height: i32) -> GridMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
     GridMetrics {
@@ -1329,9 +1499,10 @@ fn grid_metrics(dpi: u32, icon_size: IconSize, label_line_height: i32) -> GridMe
     }
 }
 
-/// モードに応じた列定義を作る。`show_location` は List モードで検索結果の「場所」列（#653）を
-/// 出すかどうか。`visible` は List モードでユーザーが選んだ基本列の可視集合（#836・`None` は全列）。
-/// Tree/Grid モードでは列を持たないため両者とも無視する（ヘッダー無し）。
+/// Builds the column definitions according to the mode. `show_location` is whether to show the
+/// "Location" column (#653) of search results in List mode. `visible` is the visible set of base
+/// columns the user chose in List mode (#836; `None` means all columns). Tree/Grid mode has no
+/// columns, so both are ignored (no header).
 fn build_metrics_for(
     mode: ViewMode,
     dpi: u32,
@@ -1347,34 +1518,40 @@ fn build_metrics_for(
     }
 }
 
-/// 列幅のユーザー上書き（#834）を、新しく作った列定義へ適用する。`overrides` は 96dpi 基準の
-/// 論理 px で、ここで現在の DPI へ換算する。上書きの無い列は既定幅のまま。列を作り直す全経路
-/// （`build_metrics_for` 直後）で呼び、mode 切替・DPI 変更をまたいで幅が維持されるようにする。
+/// Applies the user's column width overrides (#834) to the newly built column definitions.
+/// `overrides` are logical px at 96dpi, and are converted to the current DPI here. A column without
+/// an override keeps the default width. It is called on every route that rebuilds the columns
+/// (right after `build_metrics_for`), so that widths are kept across mode switches and DPI
+/// changes.
 fn apply_width_overrides(specs: &mut [ColumnSpec], overrides: &HashMap<ColumnId, i32>, dpi: u32) {
     if overrides.is_empty() {
         return;
     }
     for spec in specs.iter_mut() {
         if let Some(&logical) = overrides.get(&spec.column) {
-            // クランプは **device px で**行う（#1911）。名前列の下限は固定分（チェックボックス＋
-            // アイコン）を含み、その固定分は DPI に比例しないので、論理 px で挟むと DPI ごとに
-            // 1px ずれる。
+            // The clamp is done **in device px** (#1911). The lower bound of the name column
+            // includes a fixed part (checkbox + icon) that is not proportional to the DPI, so
+            // clamping in logical px would be off by 1px at some DPIs.
             spec.width = (logical * dpi as i32 / 96).max(col_min_width(spec.column, dpi));
         }
     }
 }
 
-/// モデルの可視 index 空間（件数とグループ行構成）を `Layouter` へ同期し、件数を返す（#880）。
+/// Synchronizes the model's visible index space (the item count and the group row structure) to the
+/// `Layouter` and returns the count (#880).
 ///
-/// **件数とグループ行構成は必ず同時に入れる。** 件数だけ更新してグループ行構成を入れ忘れると、
-/// 見出し行のぶんだけ行がずれ、「クリックした行と選択される行が 1 つずれる」形で表面化する。
-/// 件数が変わる経路は 10 か所以上に散っているので、入口ごとに 2 行書くのではなくここへ集約する。
+/// **The count and the group row structure must always be put in together.** If only the count is
+/// updated and the group row structure is forgotten, the rows shift by the heading rows, and it
+/// surfaces as "the clicked row and the selected row are off by one". The routes that change the
+/// count are scattered over more than 10 places, so instead of writing two lines at each entry
+/// point, it is gathered here.
 ///
-/// **読むのは引数ではなく `state.model` なので、呼ぶ前にモデルを据え直しておくこと**（#1978）。
-/// モデルを差し替える経路がこれを先に呼ぶと、`Layouter` には**旧モデルの**件数とグループ構成が
-/// 入り、以降そこを直す経路が無い——`WM_SIZE`・`update_scrollbar`・`ensure_visible`・
-/// `set_visible_columns` のどれも件数を触らないので、次にモデルを触る誰かが同期し直すまで
-/// 1 世代前のままになる（描画する行・スクロール範囲・当たり判定がすべて旧件数基準になる）。
+/// **What it reads is `state.model`, not an argument, so seat the model before calling it**
+/// (#1978). If a route that replaces the model calls this first, the `Layouter` gets **the old
+/// model's** count and group structure, and no route afterwards fixes it — none of `WM_SIZE`,
+/// `update_scrollbar`, `ensure_visible` and `set_visible_columns` touches the count, so it stays
+/// one generation old until whoever touches the model next synchronizes again (the rows drawn, the
+/// scroll range and the hit test would all be based on the old count).
 fn sync_model_layout(state: &mut ViewState) -> usize {
     let (count, groups) = match state.model.as_deref() {
         Some(model) => (model.count(), group_layout_of(model)),
@@ -1382,26 +1559,29 @@ fn sync_model_layout(state: &mut ViewState) -> usize {
     };
     state.layouter.set_item_count(count);
     state.layouter.set_group_layout(groups);
-    // 内容が変わった＝常時オートフィット（#1829）の合わせ直しが要る。モデルを触る経路は
-    // すべてここを通るので、入口ごとに印を撒かずに済む。
+    // The content changed = the always-on autofit (#1829) needs to refit. Every route that touches
+    // the model goes through here, so there is no need to scatter the mark at each entry point.
     autofit::mark_dirty(state);
     count
 }
 
-/// 作り直した列定義をビューへ据える（#1829 で合流点として切り出し）。
+/// Seats the rebuilt column definitions in the view (split out as a merge point in #1829).
 ///
-/// `layouter` に `Some` を渡すと [`Layouter`] ごと差し替える（DPI 変更・表示モード切替のように
-/// 件数やビューポートを組み直す経路）。`None` なら現在の `Layouter` の列だけを差し替える
-/// （可視カラム切替・保存幅の適用のように幾何が変わらない経路）。
+/// Passing `Some` for `layouter` replaces the whole [`Layouter`] (routes that rebuild the count and
+/// the viewport, such as a DPI change or a display mode switch). With `None` only the columns of
+/// the current `Layouter` are replaced (routes where the geometry does not change, such as
+/// switching visible columns or applying saved widths).
 ///
-/// **列を作り直す全経路がここを通る**。以前は「ヘッダーラベルを作る → `layouter` へ渡す →
-/// `metrics` へ代入」の 4 行が 6 か所へ写されており、常時オートフィット（#1829）の追随を
-/// 足すには 6 か所すべてを覚えておく必要があった——`#1105` のゲート追随と同じ形の穴になる。
+/// **Every route that rebuilds the columns goes through here.** Before, the 4 lines "build the
+/// header labels → hand them to `layouter` → assign to `metrics`" were copied into 6 places, and
+/// adding the following of the always-on autofit (#1829) would have required remembering all 6 —
+/// a hole of the same shape as the gate following of `#1105`.
 ///
-/// 列の自動非表示（#1422）もここで掛ける。幅が足りない列は `metrics.columns` から外してから
-/// 据えるので、描画・当たり判定・オートフィット・支援技術への公開はすべて「見えている列」だけを
-/// 相手にする。`layouter` を `Some` で受けた経路は絞る前の列で `Layouter` を作っているので、
-/// 列を入れ直してから据える。
+/// The automatic hiding of columns (#1422) is applied here too. Columns without enough width are
+/// removed from `metrics.columns` before seating, so drawing, hit testing, autofit and the exposure
+/// to assistive technology all deal only with the "visible columns". A route that received
+/// `layouter` as `Some` has built the `Layouter` from the columns before narrowing, so the columns
+/// are put in again before seating.
 fn install_metrics(state: &mut ViewState, mut metrics: LayoutMetrics, layouter: Option<Layouter>) {
     if state.mode == ViewMode::List && auto_hide::auto_hide_columns_enabled() {
         metrics.columns = auto_hide::effective_columns(&metrics.columns, state.client_width);
@@ -1417,18 +1597,23 @@ fn install_metrics(state: &mut ViewState, mut metrics: LayoutMetrics, layouter: 
     relabel_headers(state);
 }
 
-/// 列の自動非表示（#1422）を今のクライアント幅と列幅で判定し直し、見える列が変わるときだけ
-/// 列を据え直す。据え直したら `true`。
+/// Re-decides the automatic hiding of columns (#1422) with the current client width and column
+/// widths, and reseats the columns only when the visible columns change. Returns `true` if it
+/// reseated.
 ///
-/// 列構成は変えずに**幅だけ**が変わる経路——ペインのリサイズ（`WM_SIZE`）・全列オートフィット・
-/// 設定の切替——から呼ぶ。列を作り直す経路は [`install_metrics`] が判定するのでここは要らない。
-/// 隠れている列の幅は `metrics` に残っていないので、可視集合と保存幅（`state.columns.widths`
-/// は場所列も含めて全列の幅を持つ）から作り直して比べる。
+/// Call it from routes where **only the width** changes without changing the column configuration —
+/// a pane resize (`WM_SIZE`), autofit of all columns, switching the setting. A route that rebuilds
+/// the columns is decided by [`install_metrics`], so it is not needed there. The widths of hidden
+/// columns do not remain in `metrics`, so it is rebuilt from the visible set and the saved widths
+/// (`state.columns.widths` holds the widths of all columns, the location column included) and
+/// compared.
 ///
-/// **列をドラッグしているあいだは判定しない**。`ColumnState::resize` は掴んだ列を並び順 index で
-/// 持つので、途中で列が増減すると別の列の幅を書き換える。同じ理由で、ドラッグの確定
-/// （`finish_column_resize`）と 1 列だけのオートフィットからも呼ばない——広げた当の列が
-/// 優先度の低い列なら、手を離した瞬間にその列自身が消える。次のリサイズで判定される。
+/// **It does not decide while a column is being dragged.** `ColumnState::resize` holds the grabbed
+/// column by its order index, so if columns increase or decrease midway it would rewrite the width
+/// of a different column. For the same reason it is not called from the confirmation of a drag
+/// (`finish_column_resize`) or from the autofit of a single column either — if the very column that
+/// was widened has a low priority, that column itself would disappear the moment the button is
+/// released. It is decided at the next resize.
 fn refresh_auto_hide(state: &mut ViewState) -> bool {
     if state.mode != ViewMode::List || state.columns.resize.is_some() {
         return false;
@@ -1458,10 +1643,11 @@ fn refresh_auto_hide(state: &mut ViewState) -> bool {
     true
 }
 
-/// ヘッダーラベルを現在のロケールで作り直す（#1829 で合流点として切り出し）。
+/// Rebuilds the header labels in the current locale (split out as a merge point in #1829).
 ///
-/// **ヘッダー文字列が変わる唯一の口**。ラベルはオートフィットの幅の下限を決める（`fitted_width`）
-/// ので、ロケール切替（[`ItemListView::update_column_headers`]）でも合わせ直しの印が要る。
+/// **The only exit through which the header strings change.** The labels decide the lower bound of
+/// the autofit width (`fitted_width`), so a locale switch
+/// ([`ItemListView::update_column_headers`]) also needs the mark to refit.
 fn relabel_headers(state: &mut ViewState) {
     state.headers = state
         .metrics
@@ -1472,7 +1658,7 @@ fn relabel_headers(state: &mut ViewState) {
     autofit::mark_dirty(state);
 }
 
-/// モデルのグループ境界を [`GroupLayout`] へ写す（#880）。グループ化していなければ `None`。
+/// Maps the model's group boundaries to a [`GroupLayout`] (#880). `None` if not grouped.
 fn group_layout_of(model: &dyn ItemModel) -> Option<GroupLayout> {
     let spans = model.group_spans();
     if spans.is_empty() {
@@ -1484,24 +1670,27 @@ fn group_layout_of(model: &dyn ItemModel) -> Option<GroupLayout> {
     ))
 }
 
-/// グループ見出しに出す文字列（「ラベル (件数)」, #880）。
+/// The string shown in a group heading ("label (count)", #880).
 ///
-/// **描画（[`renderer`]）と支援技術への公開（[`accessible`] / [`uia`], #1292）で同じ関数を通す。**
-/// 片方だけ書式を変えると、画面に見えている見出しと読み上げられる名前が食い違う。件数は
-/// 折りたたみ中でも実件数を出す（畳んだ結果 0 件に見えるとそのグループが空だと誤解される）。
+/// **Drawing ([`renderer`]) and the exposure to assistive technology ([`accessible`] / [`uia`],
+/// #1292) go through the same function.** If only one of them changed the format, the heading seen
+/// on screen and the name read aloud would disagree. The count shows the real count even while
+/// collapsed (if it looked like 0 items as a result of collapsing, the group would be mistaken for
+/// empty).
 fn group_header_text(span: &GroupSpan) -> String {
     format!(
         "{} {}",
-        // 見出しも名前由来の文字列（#1987）。頭文字グループは記号バケットへ落ちるので
-        // 制御文字が出ることは無いが、**種別グループのラベルは拡張子そのもの**なので
-        // `a.tx\u{202E}t` のような名前がそのまま見出しへ届く。
+        // The heading is also a string derived from a name (#1987). A first-letter group falls into
+        // the symbol bucket, so a control character never appears, but **the label of a type group
+        // is the extension itself**, so a name like `a.tx\u{202E}t` reaches the heading as is.
         display_safe(&span.label),
         crate::fl!("group-header-count", count = span.total)
     )
 }
 
-/// グリッドモードのとき、[`Layouter`] にグリッド幾何（モード・セル寸法・ビューポート幅）を反映する
-/// （#535）。List/Tree モードでは Detail 幾何に戻す。`WM_SIZE`・DPI 再適用・モード切替で呼ぶ。
+/// In grid mode, reflects the grid geometry (mode, cell dimensions, viewport width) in the
+/// [`Layouter`] (#535). In List/Tree mode it returns to the Detail geometry. Called on `WM_SIZE`,
+/// DPI reapplication and mode switches.
 fn sync_grid_layout(state: &mut ViewState) {
     if state.mode == ViewMode::Grid {
         state.layouter.set_mode(LayoutMode::Grid);
@@ -1516,35 +1705,40 @@ fn sync_grid_layout(state: &mut ViewState) {
     }
 }
 
-/// 表示モード（#535）とグリッドのアイコンサイズ段（#883）を適用し、幾何を作り直して再描画する。
+/// Applies the display mode (#535) and the grid icon size tier (#883), rebuilds the geometry and
+/// repaints.
 ///
-/// `mode` / `icon_size` は `None` なら現状維持。両方が現状と同じなら完全な no-op（スクロール・
-/// 選択は動かない）。Tree モード（左ペイン）は List/Grid 切替の対象外なので、現在または指定が
-/// Tree なら何もしない。
+/// `None` for `mode` / `icon_size` keeps the current state. If both are the same as the current
+/// state it is a complete no-op (scrolling and selection do not move). Tree mode (the left pane) is
+/// outside the List/Grid switch, so nothing happens if the current or the specified mode is Tree.
 ///
-/// 件数・ビューポート高・選択・チェック・解決済みアイコンは保持する。スクロールは:
+/// The count, the viewport height, the selection, the checks and the resolved icons are kept. For
+/// scrolling:
 ///
-/// - **モードが変わるとき**は先頭へ戻す。幾何単位（行 ⇔ セル行）がモード間で異なり、px 位置の
-///   保存が無意味なため（#535 からの挙動）。
-/// - **アイコンサイズだけ変わるとき**は上端に見えていた項目を上端に保つ。Ctrl+ホイールは 1 段ごとに
-///   ここを通るので、先頭へ戻すと拡大のたびに見ていた場所を失う。
+/// - **When the mode changes** it returns to the top. The geometry unit (row ⇔ cell row) differs
+///   between modes, so keeping the px position is meaningless (behavior since #535).
+/// - **When only the icon size changes** the item that was visible at the top is kept at the top.
+///   Ctrl+wheel goes through here at every tier, so returning to the top would lose the place being
+///   viewed at each enlargement.
 ///
-/// サムネイル LRU は、**枠の一辺が変わるとき**（＝グリッドでアイコンサイズが変わるとき）だけ破棄し、
-/// 破棄した安定 ID を返す。旧サイズのビットマップを残すと、新サイズの生成が届くまで拡大表示されて
-/// 滲む（#883 の受け入れ基準）。呼び出し側はこの ID を解決層で未解決へ戻して再投入する。
+/// The thumbnail LRU is discarded only **when one side of the frame changes** (= when the icon size
+/// changes in the grid), and the discarded stable IDs are returned. If the bitmaps of the old size
+/// stayed, they would be shown enlarged and blur until the generation of the new size arrives (the
+/// acceptance criterion of #883). The caller returns these IDs to unresolved in the resolution
+/// layer and resubmits them.
 fn apply_display_geometry(
     hwnd: HWND,
     mode: Option<ViewMode>,
     icon_size: Option<IconSize>,
 ) -> Vec<usize> {
-    // 名前セルの幾何が変わるため、編集中なら畳む（#899）。
+    // The geometry of the name cell changes, so if an edit is in progress, fold it away (#899).
     inline_edit::cancel(hwnd);
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return Vec::new();
     };
     let mode = mode.unwrap_or(state.mode);
     let icon_size = icon_size.unwrap_or(state.icon_size);
-    // Tree は content ペインの List/Grid 切替の対象外。
+    // Tree is outside the List/Grid switch of the content pane.
     if state.mode == ViewMode::Tree || mode == ViewMode::Tree {
         return Vec::new();
     }
@@ -1553,27 +1747,29 @@ fn apply_display_geometry(
     if !mode_changed && !size_changed {
         return Vec::new();
     }
-    // サイズだけ変わるときのスクロールアンカー（上端に見えている項目）。モードが変わるときは
-    // 先頭へ戻すので採らない。
+    // The scroll anchor for when only the size changes (the item visible at the top). When the mode
+    // changes it returns to the top, so it is not taken.
     let anchor = (!mode_changed).then(|| state.layouter.visible_range().0);
-    // モードが変わったら見出しのキーボードフォーカス（#1292）は捨てる。見出し自体は詳細表示にも
-    // グリッドにもある（#1291）が、**幾何が丸ごと作り直され、スクロールも先頭へ戻る**ので、
-    // 画面から消えた位置のフォーカスだけが残る。ここで落とさないと、切替後の最初のキーが
-    // 「どこにも見えていない見出し」を畳んだり展開したりする。
+    // When the mode changes, drop the keyboard focus on a heading (#1292). A heading exists in both
+    // the details display and the grid (#1291), but **the geometry is rebuilt entirely and
+    // scrolling returns to the top**, so only a focus at a position that vanished from the screen
+    // would remain. If it is not dropped here, the first key after the switch would collapse or
+    // expand "a heading that is visible nowhere".
     if mode_changed {
         let _ = group_focus::clear(state);
     }
     state.mode = mode;
     state.icon_size = icon_size;
-    // グリッドで枠の一辺が変わったときだけ旧サムネイルを解放する。詳細表示はサムネイルを描かない
-    // ので、詳細のまま段だけ記憶する場合はキャッシュに触れない（次に Grid へ来たとき破棄される）。
+    // Release the old thumbnails only when one side of the frame changes in the grid. The details
+    // display draws no thumbnails, so when only the tier is remembered while staying in details,
+    // the cache is not touched (it is discarded the next time it comes to Grid).
     let dropped = if size_changed && mode == ViewMode::Grid {
         state.thumbnails.clear()
     } else {
         Vec::new()
     };
 
-    // 「場所」列（#653）は List のみ。Grid では出さない。
+    // The "Location" column (#653) is List only. It is not shown in Grid.
     let want_location =
         mode == ViewMode::List && state.model.as_deref().is_some_and(|m| m.has_location());
     state.show_location = want_location;
@@ -1587,7 +1783,8 @@ fn apply_display_geometry(
         icon_size,
         state.label.line_height(),
     );
-    // List へ戻したとき保存済みの列幅（#834）を維持する（Grid は列無しで no-op）。
+    // Keep the saved column widths (#834) when returning to List (Grid has no columns, so it is a
+    // no-op).
     apply_width_overrides(&mut metrics.columns, &state.columns.widths, state.dpi);
     let mut layouter = Layouter::new(metrics.clone());
     layouter.set_item_count(count);
@@ -1595,11 +1792,13 @@ fn apply_display_geometry(
     layouter.set_viewport_height(state.viewport_height);
 
     install_metrics(state, metrics, Some(layouter));
-    // グリッドなら幾何（モード・セル寸法・列数）を反映、List なら Detail へ戻す。
+    // For the grid, reflect the geometry (mode, cell dimensions, number of columns); for List,
+    // return to Detail.
     sync_grid_layout(state);
     if let Some(anchor) = anchor {
-        // `offset_to_reveal` は「最小移動で全体が見える位置」なので、いったん末尾まで送ってから
-        // 呼ぶと上端合わせになる（下へ余地が無ければクランプされて末尾のまま）。
+        // `offset_to_reveal` is "the position where the whole item becomes visible with minimal
+        // movement", so calling it after first scrolling to the end aligns the item to the top (if
+        // there is no room below, it is clamped and stays at the end).
         let max = state.layouter.max_scroll_offset();
         state.layouter.set_scroll_offset(max);
         let offset = state.layouter.offset_to_reveal(anchor);
@@ -1613,12 +1812,14 @@ fn apply_display_geometry(
     dropped
 }
 
-/// Ctrl+ホイール（#883）で表示段を 1 段動かし、動いたかを返す。
+/// Moves the display tier by one tier with Ctrl+wheel (#883) and returns whether it moved.
 ///
-/// 段の並びは [`Ladder`]（詳細 → 中 → 大 → 特大）で、上回転が拡大・下回転が縮小。両端では
-/// クランプするので、端でさらに回しても `false`（親へ通知しない）。破棄したサムネイルの安定 ID は
-/// [`ViewState::pending_icon_size`] と一緒には返せない（親は `WM_NOTIFY` 受信時に自分で
-/// 再投入する）ため、ここでは捨てて**親が再 seed で全件投入し直す**。
+/// The order of the tiers is [`Ladder`] (details → medium → large → extra large); rolling up
+/// enlarges and rolling down shrinks. It clamps at both ends, so turning further at an end gives
+/// `false` (the parent is not notified). The stable IDs of the discarded thumbnails cannot be
+/// returned together with [`ViewState::pending_icon_size`] (the parent resubmits by itself on
+/// receiving `WM_NOTIFY`), so they are dropped here and **the parent resubmits all of them by
+/// re-seeding**.
 fn shift_display_ladder(hwnd: HWND, wheel_delta: i32) -> bool {
     let steps = match wheel_delta.signum() {
         0 => return false,
@@ -1628,7 +1829,7 @@ fn shift_display_ladder(hwnd: HWND, wheel_delta: i32) -> bool {
     else {
         return false;
     };
-    // ツリー（左ペイン）は段を持たない。
+    // The tree (left pane) has no tiers.
     let Some(current) = Ladder::of(mode, icon_size) else {
         return false;
     };
@@ -1645,8 +1846,9 @@ fn shift_display_ladder(hwnd: HWND, wheel_delta: i32) -> bool {
     true
 }
 
-/// ツリーモードのとき、唯一の名前列をクライアント幅へ追従させる（行がフル幅に広がる）。
-/// クライアント幅未確定時はスケール後の既定幅を使う。List モードでは何もしない。
+/// In tree mode, makes the only name column follow the client width (the row spreads to the full
+/// width). When the client width is not yet settled, the scaled default width is used. It does
+/// nothing in List mode.
 fn sync_tree_column_width(state: &mut ViewState) {
     if state.mode != ViewMode::Tree {
         return;
@@ -1662,45 +1864,56 @@ fn sync_tree_column_width(state: &mut ViewState) {
     state.layouter.set_columns(state.metrics.columns.clone());
 }
 
-/// 列のローカライズ済みヘッダーラベル。列レジストリ（#887）へ委譲する薄いラッパー。
+/// The localized header label of a column. A thin wrapper that delegates to the column registry
+/// (#887).
 fn column_label(column: ColumnId) -> String {
     columns::column_label(column)
 }
 
-/// 「今どの列がどの順で並んでいるか」を 1 つの値へ畳む（#1223）。
+/// Folds "which column is in which order right now" into a single value (#1223).
 ///
-/// 支援技術へ公開する列要素（ヘッダー項目・セル）は列番号で自分を指すため、可視カラムの切替
-/// （#836）や検索結果の「場所」列（#653）の増減で**同じ番号が別の列を指す**ようになる。値が
-/// 変わったことを検出できるようにしておき、公開済みの要素を無効化して通知を送るのに使う。
+/// The column elements exposed to assistive technology (header items, cells) point at themselves by
+/// column number, so when the visible columns are switched (#836) or the "Location" column of
+/// search results (#653) comes and goes, **the same number comes to point at a different column**.
+/// The value is kept so that this change can be detected, and is used to invalidate the already
+/// exposed elements and send a notification.
 ///
-/// 変えた側に版数を進めさせるのではなく**現在の状態から導出する**（`structure_epoch` を
-/// 毎メッセージ比べるのと同じ方式）。列構成を差し替える経路は 7 箇所あり、覚えさせる方式では
-/// 増えるたびに漏れる。
+/// Instead of making the side that changed things advance a version, it is **derived from the
+/// current state** (the same approach as comparing `structure_epoch` at every message). There are 7
+/// routes that replace the column configuration, and an approach that makes each of them remember
+/// would leak whenever one is added.
 ///
-/// 列は固定テーブル（[`columns`] レジストリ）からしか作られないので、各列をその添字 + 1 に
-/// 写して 4 ビットずつ詰める。レジストリの列数（6）に対して `u64` は 16 列ぶん入る。
+/// Columns are created only from the fixed table (the [`columns`] registry), so each column is
+/// mapped to its index + 1 and packed 4 bits at a time. For the registry's column count (6), a
+/// `u64` holds 16 columns.
 fn column_signature(state: &ViewState) -> u64 {
-    debug_assert!(columns::column_count() < 16, "4 ビットに収まらない列数");
+    debug_assert!(
+        columns::column_count() < 16,
+        "column count does not fit in 4 bits"
+    );
     state.metrics.columns.iter().fold(1u64, |acc, spec| {
         let tag = columns::column_index(spec.column).map_or(0, |i| i as u64 + 1);
         (acc << 4) | tag
     })
 }
 
-/// 画面へ出す名前（#1987）。双方向制御文字だけ `<U+202E>` の綴りへ開く。
+/// The name shown on screen (#1987). Only bidirectional control characters are expanded into the
+/// `<U+202E>` spelling.
 ///
-/// 一覧・ツリー・グリッドで名前を出す口はここへ集める。`ItemRoles::name` を**そのまま渡す
-/// のは描かない用途だけ**——インラインリネームの原本（`inline_edit`）・即時フィルターの
-/// 照合（`controller`）・D&D の判定（`dnd`）は実名でなければ動かない。
+/// The exits that show a name in the list, the tree and the grid are gathered here. **Passing
+/// `ItemRoles::name` as is is only for uses that do not draw** — the original of the inline rename
+/// (`inline_edit`), the matching of the instant filter (`controller`) and the D&D decision (`dnd`)
+/// do not work unless the name is the real one.
 ///
-/// 列幅のオートフィット（`autofit`）も [`effective_cell_text`] 経由でこれを測る。片方だけ
-/// 無害化すると、広がった綴りに列幅が足りず `DT_END_ELLIPSIS` に食われる。
+/// The autofit of column widths (`autofit`) also measures this through [`effective_cell_text`]. If
+/// only one side were made harmless, the column width would be too small for the expanded spelling
+/// and it would be eaten by `DT_END_ELLIPSIS`.
 pub(super) fn display_name(roles: &crate::application::item_model::ItemRoles) -> Cow<'_, str> {
     display_safe(&roles.name)
 }
 
-/// 行データから当該列に表示するテキストを取り出す。列レジストリ（#887）へ委譲する薄いラッパーで、
-/// 名前列だけ [`display_name`] を通す。
+/// Takes out the text to display in the given column from the row data. A thin wrapper that
+/// delegates to the column registry (#887); only the name column goes through [`display_name`].
 fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles) -> Cow<'_, str> {
     if column == columns::NAME {
         return display_name(roles);
@@ -1708,29 +1921,35 @@ fn cell_text(column: ColumnId, roles: &crate::application::item_model::ItemRoles
     Cow::Borrowed(columns::cell_text(column, roles))
 }
 
-/// セル上書き 1 件（#1105 / #39 / #1415）。`text` は表示文字列。
+/// One cell override (#1105 / #39 / #1415). `text` is the display string.
 ///
-/// `stale` は永続キャッシュ（#1415）から復元した値で、その場で測り直した値ではないという印。
-/// `apply_cached_cell_text` が `true` で書き、`apply_resolved_cell_text`（その場で測った値・
-/// 「状態」列の解決結果）は常に `false` で書く。描画側（[`renderer`]）は `stale` を見て文字色を
-/// 薄くする——キャッシュの値は陳腐化しうるので、実測値と見分けが付く見た目にする。
+/// `stale` is a mark that the value was restored from the persistent cache (#1415) and is not a
+/// value re-measured on the spot. `apply_cached_cell_text` writes it as `true`, and
+/// `apply_resolved_cell_text` (a value measured on the spot, the resolved result of the "Status"
+/// column) always writes it as `false`. The drawing side ([`renderer`]) looks at `stale` and makes
+/// the text color lighter — a cached value can go out of date, so it is given a look that can be
+/// told apart from a measured value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CellOverride {
     pub text: String,
     pub stale: bool,
 }
 
-/// 1 セルに実際に描くテキスト（#1105 / #39）。**サイドテーブルに値があればそれが勝ち**、
-/// 無ければ列の種別で分かれる——値を非同期解決で埋める列（[`columns::resolved_role`] が `Some`）は
-/// 空セル、それ以外は行データ [`ItemRoles`] から引く。
+/// The text actually drawn in one cell (#1105 / #39). **If the side table has a value, it wins**;
+/// otherwise it depends on the kind of column — a column whose value is filled by asynchronous
+/// resolution ([`columns::resolved_role`] is `Some`) is an empty cell, and any other is looked up
+/// from the row data [`ItemRoles`].
 ///
-/// サイドテーブルを「状態」列専用にしていない（#39）のは、**行データから同期的に導ける値を
-/// 後から上書きしたい列**があるため。フォルダーサイズ計算はサイズ列の ` <dir>` を求めた値へ
-/// 差し替える。上書きは意図して書いたときにだけ載り、`set_model`（再列挙）と差分適用で消える
-/// ので、行データと食い違ったまま残ることはない。
+/// The side table is not dedicated to the "Status" column (#39) because there are **columns whose
+/// value can be derived synchronously from the row data but should be overwritten later**. The
+/// folder size computation replaces the ` <dir>` of the size column with the computed value. An
+/// override is put in only when written on purpose, and it disappears on `set_model`
+/// (re-enumeration) and on applying a differential update, so it never remains at odds with the row
+/// data.
 ///
-/// 解決前・非対象項目（非クラウド・仮想パス・`..`）はエントリが無い。`stable_id` が
-/// 引けないビュー（ツリー等）も同じ。アイコンの [`effective_icon`] と対をなす。
+/// Before resolution, and for non-target items (non-cloud, virtual paths, `..`), there is no entry.
+/// The same goes for views where `stable_id` cannot be looked up (the tree and the like). It pairs
+/// with the icon's [`effective_icon`].
 fn effective_cell_text<'a>(
     overrides: &'a HashMap<(usize, ColumnId), CellOverride>,
     stable_id: Option<usize>,
@@ -1746,8 +1965,8 @@ fn effective_cell_text<'a>(
     cell_text(column, roles)
 }
 
-/// このセルの上書きが「キャッシュ由来（stale）」か（#1415）。上書きが無ければ `false`
-/// （実測値でも陳腐扱いでもなく、単に無い）。
+/// Whether this cell's override is "derived from the cache (stale)" (#1415). `false` if there is no
+/// override (neither a measured value nor treated as out of date; there is simply none).
 pub(super) fn is_cell_override_stale(
     overrides: &HashMap<(usize, ColumnId), CellOverride>,
     stable_id: Option<usize>,
@@ -1758,8 +1977,8 @@ pub(super) fn is_cell_override_stale(
         .is_some_and(|o| o.stale)
 }
 
-/// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
-/// なければモデルの仮アイコン `placeholder` を使う。
+/// The iIcon of the icon actually drawn for row `index`. It uses the resolved override if there is
+/// one, otherwise the model's provisional icon `placeholder`.
 fn effective_icon(
     overrides: &HashMap<usize, IconRef>,
     index: usize,
@@ -1768,34 +1987,36 @@ fn effective_icon(
     overrides.get(&index).copied().unwrap_or(placeholder)
 }
 
-/// ホイール回転量（`GET_WHEEL_DELTA_WPARAM` 相当の符号付き値）から
-/// スクロールオフセットの差分（px）を求める。正の delta（奥へ回す）は上方向＝オフセット減。
+/// Finds the difference of the scroll offset (px) from the wheel rotation amount (a signed value
+/// equivalent to `GET_WHEEL_DELTA_WPARAM`). A positive delta (rolling away from the user) is
+/// upward = the offset decreases.
 fn wheel_offset_delta(wheel_delta: i32, row_height: i32) -> i32 {
-    // WHEEL_DELTA = 120。1 ノッチで WHEEL_ROWS_PER_NOTCH 行ぶん動かす。
+    // WHEEL_DELTA = 120. One notch moves WHEEL_ROWS_PER_NOTCH rows.
     -(wheel_delta * row_height * WHEEL_ROWS_PER_NOTCH / 120)
 }
 
 // ============================================================
-// 公開ビュー
+// Public view
 // ============================================================
 
-/// `ItemModel` 越しに details 描画する、オーナードロー子ウィンドウ。
+/// An owner-draw child window that paints details through an `ItemModel`.
 pub struct ItemListView {
     handle: HWND,
 }
 
 impl ItemListView {
-    /// details 一覧モードの子ウィンドウを生成する。`id` は子ウィンドウ ID（`HMENU` 兼用）。
+    /// Creates a child window in details list mode. `id` is the child window ID (doubling as
+    /// `HMENU`).
     pub fn new(parent: HWND, id: i32, theme: &Theme) -> Result<Self, windows::core::Error> {
         Self::new_with_mode(parent, id, theme, ViewMode::List)
     }
 
-    /// ツリーモードの子ウィンドウを生成する（ヘッダー無し・名前 1 列・展開トグル）。
+    /// Creates a child window in tree mode (no header, one name column, expand toggle).
     pub fn new_tree(parent: HWND, id: i32, theme: &Theme) -> Result<Self, windows::core::Error> {
         Self::new_with_mode(parent, id, theme, ViewMode::Tree)
     }
 
-    /// 表示モードを指定して子ウィンドウを生成する。
+    /// Creates a child window with the given display mode.
     pub fn new_with_mode(
         parent: HWND,
         id: i32,
@@ -1806,10 +2027,12 @@ impl ItemListView {
 
         let dpi = current_dpi(parent);
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
-        // 生成時は通常一覧（場所列なし・可視カラム既定＝全列）。検索結果表示は set_model が
-        // has_location で切り替え、可視カラムは seed_roles_updater_for_pane が復元する（#836）。
-        // アイコンサイズは既定（中）で作り、保存値の復元は seed_roles_updater_for_pane が行う（#883）。
-        // グリッドのセル高はフォントの行高から導く（#1624）ため、フォントを先に作って実測する。
+        // At creation it is an ordinary list (no location column, default visible columns = all
+        // columns). Search result display is switched by set_model through has_location, and the
+        // visible columns are restored by seed_roles_updater_for_pane (#836). The icon size is
+        // created at the default (medium), and the restoration of the saved value is done by
+        // seed_roles_updater_for_pane (#883). The cell height of the grid is derived from the line
+        // height of the font (#1624), so the font is created first and measured.
         let font = create_font(theme, dpi)?;
         let label = label_layout::LabelLayout::for_font(font);
         let metrics = build_metrics_for(
@@ -1881,10 +2104,10 @@ impl ItemListView {
             uia_root: None,
         });
 
-        // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
-        // ペイン境界が背景と同化しないようにするため）。
-        // WS_CLIPCHILDREN はインラインリネーム（#899）の EDIT を守るため。無いと自前描画の
-        // `BitBlt` が子の上を塗り潰し、EDIT が再描画されるまで消えて見える。
+        // WS_BORDER draws a border around the list (the same as the native ListView; so that the
+        // pane border in the 2-pane layout does not blend into the background). WS_CLIPCHILDREN is
+        // to protect the EDIT of the inline rename (#899). Without it, the self-painted `BitBlt`
+        // paints over the child and the EDIT looks gone until it is redrawn.
         let style = WS_CHILD.0
             | WS_VISIBLE.0
             | WS_VSCROLL.0
@@ -1908,17 +2131,17 @@ impl ItemListView {
             )?
         };
 
-        // 非クライアントの標準スクロールバーをテーマに追随させる。
+        // Make the standard scroll bar of the non-client area follow the theme.
         apply_window_dark_mode(handle, is_dark);
 
-        // 支援技術向けの名前（#802）。このクラスはウィンドウテキストを描画しないので、
-        // 見た目を変えずに「ファイル一覧」「フォルダーツリー」と呼ばせられる。
+        // The name for assistive technology (#802). This class does not draw its window text, so it
+        // can be made to be called "File list" and "Folder tree" without changing the look.
         accessible::apply_accessible_name(handle, mode);
 
-        // 外部（Explorer 等）→ NextFiler ドロップ（#588）を受けるため IDropTarget を登録する。
-        // RegisterDragDrop が AddRef で COM オブジェクトを保持するため、ローカルの `target` を
-        // drop してよい（WM_DESTROY の RevokeDragDrop で解放される）。OleInitialize 済みの UI
-        // スレッドで生成される前提。
+        // Register an IDropTarget to accept drops from outside (Explorer and the like) into
+        // NextFiler (#588). RegisterDragDrop holds the COM object with AddRef, so the local
+        // `target` may be dropped (it is released by RevokeDragDrop in WM_DESTROY). It assumes
+        // creation on a UI thread where OleInitialize has been done.
         unsafe {
             let target: windows::Win32::System::Ole::IDropTarget =
                 super::external_drop_target::ExternalDropTarget::new(handle).into();
@@ -1930,22 +2153,25 @@ impl ItemListView {
         Ok(Self { handle })
     }
 
-    /// 子ウィンドウハンドル。
+    /// The child window handle.
     pub fn get_handle(&self) -> HWND {
         self.handle
     }
 
-    /// 表示するモデルを差し替える。ビューがモデルを所有し、描画時に可視行だけ `data()` を引く。
+    /// Replaces the model to display. The view owns the model, and at draw time calls `data()` only
+    /// for the visible rows.
     ///
-    /// 新規一覧の表示としてスクロール位置は先頭へ戻す。
+    /// As the display of a new list, the scroll position returns to the top.
     pub fn set_model(&self, model: Box<dyn ItemModel>) {
-        // 一覧が入れ替わると編集中の表示 index は別項目を指す。編集は破棄する（#899）。
+        // When the list is swapped, the display index being edited points at a different item.
+        // Discard the edit (#899).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // 検索結果の「場所」列（#653）はモデルが単一ソース。List モードでモデルの has_location と
-        // 現在の列構成が食い違えば列定義を作り直す（scroll/件数は set_columns では保たれる）。
+        // The model is the single source of the "Location" column of search results (#653). In List
+        // mode, if the model's has_location and the current column configuration disagree, the
+        // column definitions are rebuilt (scroll/count are kept by set_columns).
         let want_location = state.mode == ViewMode::List && model.has_location();
         if want_location != state.show_location {
             state.show_location = want_location;
@@ -1961,50 +2187,60 @@ impl ItemListView {
             install_metrics(state, metrics, None);
         }
         let count = model.count();
-        // **同期より先にモデルを据える**（#1978）。`sync_model_layout` は引数ではなく
-        // `state.model` を読むので、順番が逆だと `Layouter` に旧モデルの件数とグループ構成が
-        // 入り、`set_model` の中で件数を入れ直す経路は他に無い。実測では 100 件の一覧から
-        // 3 件へ差し替えた直後に 100 行ぶんのスクロール範囲と当たり判定が残り、逆向き
-        // （3 件 → 50 件）では 50 件のうち 3 行しか描かれない。
+        // **Seat the model before synchronizing** (#1978). `sync_model_layout` reads `state.model`,
+        // not an argument, so in the reverse order the `Layouter` would get the old model's count
+        // and group structure, and no other route inside `set_model` puts the count in again. In
+        // measurement, right after swapping a 100-item list for 3 items, the scroll range and hit
+        // test for 100 rows remained, and in the opposite direction (3 items → 50 items) only 3 of
+        // the 50 rows were drawn.
         state.model = Some(model);
         sync_model_layout(state);
         state.layouter.set_scroll_offset(0);
-        // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
+        // The real icons resolved for the old list are invalid for the new list, so discard them.
         state.icon_overrides.clear();
-        // 非同期解決のセルテキスト（「状態」列, #1105）も旧一覧のものなので破棄する。残すと
-        // 安定 ID の再利用で遷移先の無関係な行へ古い状態が出る（#1121 と同じ失敗の型）。
+        // The asynchronously resolved cell text ("Status" column, #1105) also belongs to the old
+        // list, so discard it. If kept, reuse of a stable ID would show an old status on an
+        // unrelated row at the destination (the same kind of failure as #1121).
         state.cell_overrides.clear();
-        // 旧一覧のサムネイルも無効。退避で HBITMAP を解放する（#534）。チップのもの（#1435）も
-        // 同じ安定 ID 空間なので、残すと遷移先の無関係な項目に旧一覧の絵が出る。
+        // The thumbnails of the old list are invalid too. Setting them aside releases the HBITMAPs
+        // (#534). The tip's (#1435) are in the same stable ID space, so if kept, a picture of the
+        // old list would appear on an unrelated item at the destination.
         state.thumbnails.clear();
         state.tip_thumbs.clear();
         state.tip_requested.forget();
         state.tree.last_selected_node = None;
-        // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
+        // A new list has the model default (Name ascending). The toggle basis is reset too (#540
+        // route B P2).
         state.sort.requested = None;
-        // 新規一覧では即時フィルターの選択バックアップも破棄する（#642）。
+        // With a new list, the selection backup of the instant filter is also discarded (#642).
         state.filter_sel_backup = None;
-        // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。インフォチップ（#896）も
-        // 旧一覧の項目を指しているため畳む。hover は index キーなので、フェード（#682）も
-        // 途中で止めて捨てる——残すと新しい一覧の**別の項目**が薄く光りながら消える。
+        // The hover row of the old list is invalid (it follows again on the next WM_MOUSEMOVE). The
+        // info tip (#896) also points at an item of the old list, so fold it away. Hover is keyed
+        // by index, so the fade (#682) is also stopped midway and discarded — if kept, a
+        // **different item** of the new list would fade out while glowing faintly.
         state.hover.fade.clear();
         stop_hover_fade(self.handle, state);
         cancel_info_tip(self.handle, state);
-        // 一覧が入れ替わった＝スプリング遷移（#902）の遷移先が届いた。ここで初めて再武装する
-        // （遷移が非同期なので、古い一覧の上で連続発火させないためのガード）。スプリング以外の
-        // 経路で来た `set_model` でも戻して構わない——`spring_disarmed` が立つのはスプリング発火
-        // 直後だけで、そこから一覧が入れ替わったなら再武装してよい状況にほかならない。
+        // The list was swapped = the destination of the spring-loaded navigation (#902) has
+        // arrived. Only here is it armed again (the navigation is asynchronous, so this is a guard
+        // against firing repeatedly over the old list). It is fine to reset it on a `set_model`
+        // that came by a route other than spring — `spring_disarmed` is set only right after the
+        // spring fired, and if the list was swapped since then, it is nothing other than a
+        // situation where arming again is allowed.
         state.dnd.spring_disarmed = false;
         state.selection.reset();
-        // 旧一覧のグループ見出しを指したままのキーボードフォーカス（#1292）も落とす。件数が同じ
-        // 一覧へ差し替わると `focused` の範囲検証だけでは古い値が残り得る。
+        // Also drop the keyboard focus (#1292) still pointing at a group heading of the old list.
+        // When swapped for a list with the same count, the range check of `focused` alone could
+        // leave the old value.
         state.focus_group = None;
         state.selection.set_count(count);
-        // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
-        // （pane_controller の set_selected_item(index_to_select) 相当）。
-        // Tree モードは既定選択を作らない。ツリーの選択は sync_tree_with_current_path が
-        // 「現在パスのノード」を選択して与える。既定で先頭ルート（ユーザーフォルダー等）を選ぶと、
-        // クラウド展開等の構造変更時にその無関係なノードへ選択が残って見える (#503 実機指摘 #10)。
+        // As in the current ListView, List mode creates the selection/focus on the first row when
+        // the list is reflected (the equivalent of pane_controller's
+        // set_selected_item(index_to_select)). Tree mode creates no default selection. The tree's
+        // selection is given by sync_tree_with_current_path selecting "the node of the current
+        // path". If the first root (the user folder and the like) were selected by default, the
+        // selection would appear to remain on that unrelated node at a structural change such as
+        // cloud expansion (#503 point 10 from the in-app verification).
         if count > 0 && state.mode != ViewMode::Tree {
             state.selection.select_single(0);
         }
@@ -2012,11 +2248,12 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ストリーミング列挙のバッチを**到着順のまま末尾へ追記**する (#533)。
+    /// **Appends a batch of the streaming enumeration to the end in arrival order** (#533).
     ///
-    /// 巨大ディレクトリの逐次表示用。`set_model` と異なりスクロール位置・選択を保持し、
-    /// 件数だけ増やして再描画する。ソートは行わない（列挙完了時にモデルを丸ごと作り直す）。
-    /// フラットモデルでない場合は何もしない。
+    /// For the incremental display of huge directories. Unlike `set_model`, it keeps the scroll
+    /// position and the selection, and only increases the count and repaints. It does not sort (the
+    /// model is rebuilt entirely when enumeration completes). It does nothing if the model is not a
+    /// flat model.
     pub fn append_streaming_batch(&self, items: Vec<FileItem>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -2034,17 +2271,18 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// インラインリネーム（#899）を表示順 `index` の行で開始する。開始できたら `true`。
-    /// 範囲外・`..` では `false` を返し、呼び出し側はダイアログへフォールバックする。
-    /// `initial` は行の表示名の代わりに使う初期テキスト（#2414）。
+    /// Starts the inline rename (#899) on the row at display order `index`. Returns `true` if it
+    /// could start. It returns `false` for out of range and `..`, and the caller falls back to a
+    /// dialog. `initial` is the initial text used in place of the row's display name (#2414).
     pub fn begin_inline_rename(&self, index: usize, initial: Option<&str>) -> bool {
-        // 呼び出し側が実名を渡した＝実名で編集する一覧（Shell 一覧, #2414）。根の行
-        // （パス末尾が無い）は親が編集を始めない（`start_inline_rename_at`）ので、ここへは来ない。
+        // The caller passed the real name = a list that is edited by the real name (a Shell list,
+        // #2414). The parent does not start editing a root row (one with no path tail)
+        // (`start_inline_rename_at`), so it does not come here.
         inline_edit::begin(self.handle, index, initial, initial.is_some())
     }
 
-    /// インラインリネーム（#1050）をノードハンドル `node` の行で開始する。開始できたら `true`。
-    /// 折り畳まれていて可視でないノード・ツリーモード以外では `false`。
+    /// Starts the inline rename (#1050) on the row of node handle `node`. Returns `true` if it
+    /// could start. `false` for a node that is collapsed and not visible, and outside tree mode.
     pub fn begin_inline_rename_node(&self, node: usize) -> bool {
         let Some(index) = ({
             let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -2064,31 +2302,34 @@ impl ItemListView {
         inline_edit::begin(self.handle, index, None, false)
     }
 
-    /// インラインリネームが確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリア）。
-    /// ツリーの確定は表示 index では返らない（[`Self::take_pending_rename_node`] を使う）。
+    /// Takes out the `(display index, new name)` for which the inline rename was confirmed (taking
+    /// it out clears it). A confirmation in the tree is not returned as a display index (use
+    /// [`Self::take_pending_rename_node`]).
     pub fn take_pending_rename(&self) -> Option<(usize, String)> {
         let state = unsafe { state_mut(self.handle) }?;
         inline_edit::take_pending(state)
     }
 
-    /// `Tab` / `Shift+Tab` で続けて編集したい隣の行の**表示 index** を取り出す（取り出すと
-    /// クリア、#1453）。`ILVN_RENAME_COMMIT` 受信時に確定内容と対で引き取り、呼び出し側が
-    /// その場で名前と実体パスへ解決する。
+    /// Takes out the **display index** of the neighboring row to continue editing with `Tab` /
+    /// `Shift+Tab` (taking it out clears it, #1453). It is taken together with the confirmed
+    /// content on receiving `ILVN_RENAME_COMMIT`, and the caller resolves it on the spot to a name
+    /// and a real path.
     pub fn take_pending_advance(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         inline_edit::take_pending_advance(state)
     }
 
-    /// スプリング遷移（#902）の遷移先の表示インデックスを取り出す（取り出すとクリア）。
-    /// `ILVN_SPRING_NAVIGATE` 受信時に呼ぶ。
+    /// Takes out the display index of the destination of the spring-loaded navigation (#902)
+    /// (taking it out clears it). Called on receiving `ILVN_SPRING_NAVIGATE`.
     pub fn take_pending_spring(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         dnd::take_pending_spring(state)
     }
 
-    /// 中クリックされた行の**表示 index** を取り出す（取り出すとクリア、#1418）。
-    /// `ILVN_MIDDLE_CLICK` 受信時に List/Grid のビューへ呼ぶ。ツリーモードでは常に `None`
-    /// （あちらが保持しているのはノードハンドルで、表示 index として読むと別物になる）。
+    /// Takes out the **display index** of the row that was middle-clicked (taking it out clears it,
+    /// #1418). Called on the List/Grid view on receiving `ILVN_MIDDLE_CLICK`. Always `None` in tree
+    /// mode (what the tree holds is a node handle, and reading it as a display index would give
+    /// something else).
     pub fn take_pending_middle_click(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         if state.mode == ViewMode::Tree {
@@ -2097,27 +2338,29 @@ impl ItemListView {
         state.pending_middle_click.take()
     }
 
-    /// インフォチップ用に生成してほしいサムネイルの `(表示 index, 安定 ID)` を取り出す（取り出すと
-    /// クリア、#1435）。`ILVN_TIP_THUMBNAIL_WANTED` 受信時に呼ぶ。
+    /// Takes out the `(display index, stable ID)` of the thumbnail to be generated for the info tip
+    /// (taking it out clears it, #1435). Called on receiving `ILVN_TIP_THUMBNAIL_WANTED`.
     pub fn take_pending_tip_thumbnail(&self) -> Option<(usize, usize)> {
         let state = unsafe { state_mut(self.handle) }?;
         state.pending_tip_thumb.take()
     }
 
-    /// インフォチップ用のサムネイル生成（#1435）の結果を受け取る。`thumb` が `None` なら
-    /// 「作れなかった」として覚え、同じ項目では頼み直さない。最後に頼んだ項目でなければ
-    /// （頼んだ後に一覧が差し替わった・その項目が変わった）捨てる。
+    /// Receives the result of the thumbnail generation for the info tip (#1435). If `thumb` is
+    /// `None`, it is remembered as "could not be made" and is not requested again for the same
+    /// item. If it is not the item requested last (the list was swapped after the request, or that
+    /// item changed), it is discarded.
     ///
-    /// 今その項目のチップが出ていれば、絵を添えて同じアンカーで出し直す（チップが大きくなる
-    /// ので位置は測り直す）。畳まれた後に届いたものはキャッシュに入れるだけで、次に止まったとき
-    /// 最初から絵付きで出る。
+    /// If the tip of that item is showing now, it is shown again with the picture at the same
+    /// anchor (the tip becomes larger, so the position is measured again). One that arrives after
+    /// the tip was folded away is only put into the cache, and the next time the pointer rests
+    /// there the tip comes out with the picture from the start.
     pub fn apply_tip_thumbnail(
         &self,
         source_id: usize,
         thumb: Option<Box<dyn crate::application::roles_updater::ThumbBitmap>>,
     ) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            // ビュー破棄後: thumb はここで drop され HBITMAP が解放される。
+            // After the view is destroyed: thumb is dropped here and the HBITMAP is released.
             return;
         };
         if !state.tip_requested.accept(source_id) {
@@ -2140,7 +2383,8 @@ impl ItemListView {
         state
             .info_tip
             .show(owner, &content, Some(image), palette, dpi, anchor);
-        // 自動消灯は出し直しから数え直す。消灯の直前に届くと、絵付きのチップが一瞬で消える。
+        // The auto-dismiss is counted again from the re-show. If the result arrives just before the
+        // dismiss, the tip with the picture would vanish in an instant.
         unsafe {
             SetTimer(
                 Some(self.handle),
@@ -2151,8 +2395,8 @@ impl ItemListView {
         }
     }
 
-    /// 中クリックされたツリーノードのハンドルを取り出す（取り出すとクリア、#1418）。
-    /// `ILVN_MIDDLE_CLICK` 受信時にツリーのビューへ呼ぶ。List/Grid では常に `None`。
+    /// Takes out the handle of the tree node that was middle-clicked (taking it out clears it,
+    /// #1418). Called on the tree view on receiving `ILVN_MIDDLE_CLICK`. Always `None` in List/Grid.
     pub fn take_pending_middle_click_node(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         if state.mode != ViewMode::Tree {
@@ -2161,8 +2405,9 @@ impl ItemListView {
         state.pending_middle_click.take()
     }
 
-    /// 修飾キー付きで左クリックされたツリーノードと、その意図を取り出す（取り出すとクリア、
-    /// #1468）。`ILVN_TREE_MODIFIER_CLICK` 受信時に呼ぶ。ツリー以外では常に `None`。
+    /// Takes out the tree node that was left-clicked with a modifier key, and its intent (taking it
+    /// out clears it, #1468). Called on receiving `ILVN_TREE_MODIFIER_CLICK`. Always `None` outside
+    /// the tree.
     pub fn take_pending_modifier_click_node(&self) -> Option<(usize, ModifierClickAction)> {
         let state = unsafe { state_mut(self.handle) }?;
         if state.mode != ViewMode::Tree {
@@ -2171,16 +2416,17 @@ impl ItemListView {
         state.pending_modifier_click.take()
     }
 
-    /// ツリーのインラインリネームが確定した `(ノードハンドル, 新しい名前)` を取り出す
-    /// （取り出すとクリア、#1050）。
+    /// Takes out the `(node handle, new name)` for which the inline rename of the tree was
+    /// confirmed (taking it out clears it, #1050).
     pub fn take_pending_rename_node(&self) -> Option<(usize, String)> {
         let state = unsafe { state_mut(self.handle) }?;
         inline_edit::take_pending_node(state)
     }
 
-    /// テーマ（DPI・ダーク/ライト・フォント・言語）を再適用する。
+    /// Reapplies the theme (DPI, dark/light, font, language).
     pub fn apply_theme(&self, theme: &Theme) {
-        // 編集中の EDIT は現在のフォント・配色を握っている。作り直す前に畳む（#899）。
+        // The EDIT being edited holds the current font and colors. Fold it away before rebuilding
+        // (#899).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -2188,11 +2434,12 @@ impl ItemListView {
         let dpi = current_dpi(self.handle);
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
 
-        // フォントは幾何より先に差し替える（#1624）。グリッドのセル高・ラベル枠は行高から
-        // 導くので、旧フォントの行高で metrics を作ると新しいフォントと 1 世代ずれる。
-        // `LabelLayout` を作り直すことで中間省略のキャッシュ（#1625）も同時に空になる
-        // ——旧フォントで詰めた文字列を新フォントで描くと、`DT_END_ELLIPSIS` が拡張子を食う。
-        // フォントの生成に失敗したときは差し替えないので、キャッシュもそのままで正しい。
+        // Replace the font before the geometry (#1624). The cell height and label frame of the grid
+        // are derived from the line height, so building metrics with the old font's line height
+        // would be one generation off from the new font. Rebuilding `LabelLayout` also empties the
+        // middle-ellipsis cache (#1625) at the same time — drawing a string fitted with the old
+        // font using the new font would let `DT_END_ELLIPSIS` eat the extension. When creating the
+        // font fails, nothing is replaced, so the cache is also correct as it is.
         if let Ok(font) = create_font(theme, dpi) {
             let old = std::mem::replace(&mut state.font, font);
             unsafe {
@@ -2201,8 +2448,9 @@ impl ItemListView {
             state.label = label_layout::LabelLayout::for_font(state.font);
         }
 
-        // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
-        // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
+        // Rebuild the layout at the new DPI while keeping the count, the scroll amount and the
+        // viewport height. Whether the "Location" column (#653) of search results is present stays
+        // as currently displayed.
         let count = state.model.as_ref().map_or(0, |m| m.count());
         let mut metrics = build_metrics_for(
             state.mode,
@@ -2212,7 +2460,8 @@ impl ItemListView {
             state.icon_size,
             state.label.line_height(),
         );
-        // 列幅の上書き（#834）は 96dpi 論理 px。新 DPI で換算し直して維持する。
+        // The column width overrides (#834) are logical px at 96dpi. Convert them again at the new
+        // DPI and keep them.
         apply_width_overrides(&mut metrics.columns, &state.columns.widths, dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
@@ -2221,29 +2470,36 @@ impl ItemListView {
         layouter.set_scroll_offset(state.layouter.scroll_offset());
 
         install_metrics(state, metrics, Some(layouter));
-        // DPI が変わったら、旧 DPI の実ピクセルで生成したサムネイルは新しい枠と合わない（#883）。
-        // 枠だけ大きくなって旧ビットマップが拡大表示され続けるのを避けるため破棄する。サイズ段の
-        // 変更時と同じ扱いで、新しい実ピクセルでの再投入は呼び出し側（`LayoutController::
-        // apply_theme_all`）が `dpi_changed` を見て再 seed する。
+        // When the DPI changes, thumbnails generated in real pixels of the old DPI no longer fit
+        // the new frame (#883). They are discarded to avoid the old bitmaps being shown enlarged
+        // while only the frame gets larger. Handled the same as when the size tier changes; the
+        // resubmission in the new real pixels is done by the caller (`LayoutController::
+        // apply_theme_all`), which looks at `dpi_changed` and re-seeds.
         if state.dpi != dpi {
             let _ = state.thumbnails.clear();
-            // チップの要求サイズ（#1435）も DPI 換算なので同じく作り直させる。生成待ちの旧 DPI の
-            // 結果も受け取らない（受け取るとキャッシュに戻り、拡大しないので小さいまま出続ける）。
+            // The requested size of the tip (#1435) is also DPI-scaled, so have it rebuilt in the
+            // same way. A result for the old DPI that is still being generated is not accepted
+            // either (if accepted it would go back into the cache, and since it is not enlarged it
+            // would keep being shown small).
             state.tip_thumbs.clear();
             state.tip_requested.forget();
         }
         state.dpi = dpi;
         state.palette = Palette::from_tokens(theme.colors());
-        // 交互行色（#1430）も同じ 1 か所で取り直す。設定変更（`Theme` ごと作り直される）と
-        // ハイコントラスト切替（`refresh_colors` が `high_contrast` を読み直す）のどちらも
-        // `apply_theme` を通るので、片方だけ古い状態が残らない。
+        // The alternating row color (#1430) is also taken again in this same one place. Both a
+        // settings change (the whole `Theme` is rebuilt) and a high contrast switch
+        // (`refresh_colors` rereads `high_contrast`) go through `apply_theme`, so no stale state
+        // remains on only one side.
         state.alternating_fill = theme.alternating_row_fill();
-        // 表示中のチップは旧配色・旧 DPI のまま残るため畳む（次の hover で作り直す）。
+        // The tip being shown stays with the old colors and old DPI, so fold it away (it is rebuilt
+        // on the next hover).
         state.tip_palette = TipPalette::from_tokens(theme.colors());
         cancel_info_tip(self.handle, state);
-        // ツリーモードは名前列をクライアント幅へ追従させる（DPI 変更で列幅が変わるため）。
+        // Tree mode makes the name column follow the client width (the column width changes with a
+        // DPI change).
         sync_tree_column_width(state);
-        // グリッドモードはセル寸法・列数を新 DPI/幅で作り直す（#535）。
+        // Grid mode rebuilds the cell dimensions and the number of columns at the new DPI/width
+        // (#535).
         sync_grid_layout(state);
 
         apply_window_dark_mode(self.handle, is_dark);
@@ -2251,9 +2507,10 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの
-    /// 不透明度で、0 は減光しない。値が変わったときだけ再描画する（配る側は状態が動かなくても
-    /// 呼ぶため、毎回無効化すると 2 ペインぶんの全面再描画がナビゲーションのたびに走る）。
+    /// Sets the dimming amount of an inactive pane (#1429). `alpha` is the opacity of the
+    /// background-color veil laid over the content, and 0 does not dim. It repaints only when the
+    /// value changes (the distributing side calls it even when no state moved, so invalidating
+    /// every time would run a full repaint of both panes at every navigation).
     pub fn set_inactive_dim(&self, alpha: u8) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -2265,12 +2522,13 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
-    /// ハイライトしない。`marked_only` はマークサーチ中（#2293 M2）かどうかで、真のときは
-    /// 未チェック行の一致箇所を塗らない。前と同じ照合器（`Arc::ptr_eq`、`None` 同士も含む）
-    /// かつ `marked_only` も等しいなら no-op——配る側（[`SearchController::sync_highlight`]）は
-    /// 状態が動かなくても全ビューへ毎回呼ぶため、ここで弾かないと検索中の全再描画のたびに
-    /// 全ビューが無効化される。
+    /// Sets the matcher used to highlight the match range of the incremental search (#1469). `None`
+    /// does not highlight. `marked_only` is whether a mark search is in progress (#2293 M2), and
+    /// when true the matched part of unchecked rows is not painted. If the matcher is the same as
+    /// before (`Arc::ptr_eq`, `None` with `None` included) and `marked_only` is also equal, it is a
+    /// no-op — the distributing side ([`SearchController::sync_highlight`]) calls every view each
+    /// time even when no state moved, so unless it is rejected here, every view would be
+    /// invalidated at every full repaint during a search.
     ///
     /// [`SearchController::sync_highlight`]: crate::presentation::windows::window_state::SearchController::sync_highlight
     pub fn set_search_highlight(
@@ -2296,81 +2554,88 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// 現在の表示モード（#535）。ビュー未初期化なら `None`。
+    /// The current display mode (#535). `None` if the view is not initialized.
     pub fn view_mode(&self) -> Option<ViewMode> {
         unsafe { state_mut(self.handle) }.map(|s| s.mode)
     }
 
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。
+    /// Sets the name for assistive technology (#802) again in the current locale (#1667).
     ///
-    /// 生成時（`ItemListView::new`）と同じ [`accessible::apply_accessible_name`] を通す。名前は
-    /// 表示モードで変わる（一覧かフォルダーツリーか）ので、**そのときのモードから引き直す**
-    /// ——生成時のモードを覚えて使うと、List ⇄ Grid ⇄ Tree の切り替え後に古い名前を載せる。
+    /// It goes through the same [`accessible::apply_accessible_name`] as at creation
+    /// (`ItemListView::new`). The name changes with the display mode (list or folder tree), so **it
+    /// is looked up again from the mode at that time** — remembering and using the mode at creation
+    /// would set a stale name after switching among List ⇄ Grid ⇄ Tree.
     pub fn apply_accessible_name(&self) {
         if let Some(mode) = self.view_mode() {
             accessible::apply_accessible_name(self.handle, mode);
         }
     }
 
-    /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。
+    /// Switches the display mode of the content pane between List ⇄ Grid (#535).
     ///
-    /// Tree モード（左ペイン）は別種のビューのため対象外（呼ばれても無視）。件数・ビューポート高・
-    /// 選択・チェック・解決済みアイコン/サムネイルは保持し、スクロールは先頭へ戻す（幾何単位が
-    /// モード間で異なり px 位置の保存が無意味なため）。列定義・セル寸法を作り直し再描画する。
-    /// 生成ゲート（`thumbnails_enabled`）の ON/OFF と再投入は呼び出し側（PaneController）が行う。
+    /// Tree mode (the left pane) is a different kind of view and is out of scope (ignored even if
+    /// called). The count, the viewport height, the selection, the checks and the resolved
+    /// icons/thumbnails are kept, and scrolling returns to the top (the geometry unit differs
+    /// between modes, so keeping the px position is meaningless). The column definitions and cell
+    /// dimensions are rebuilt and the view repaints. Turning the generation gate
+    /// (`thumbnails_enabled`) ON/OFF and resubmitting are done by the caller (PaneController).
     pub fn set_view_mode(&self, mode: ViewMode) {
         let _ = apply_display_geometry(self.handle, Some(mode), None);
     }
 
-    /// 現在のグリッドアイコンサイズ段（#883）。ビュー未初期化なら `None`。Grid モード以外でも
-    /// 保持している値を返す（詳細表示中も「次にグリッドにしたときのサイズ」として意味を持つ）。
+    /// The current grid icon size tier (#883). `None` if the view is not initialized. It returns
+    /// the held value even outside Grid mode (during the details display it also has a meaning as
+    /// "the size for the next time it is made a grid").
     pub fn icon_size(&self) -> Option<IconSize> {
         unsafe { state_mut(self.handle) }.map(|s| s.icon_size)
     }
 
-    /// このビューが現在レイアウトに使っている DPI。ビュー未初期化なら `None`。
-    /// 論理 px の設定値（アイコンサイズ段など）を実ピクセルへ換算する呼び出し側が使う（#883）。
+    /// The DPI this view currently uses for layout. `None` if the view is not initialized. Used by
+    /// callers that convert a setting value in logical px (such as the icon size tier) to real
+    /// pixels (#883).
     pub fn dpi(&self) -> Option<u32> {
         unsafe { state_mut(self.handle) }.map(|s| s.dpi)
     }
 
-    /// グリッドのアイコンサイズ段を設定する（#883）。同じ段なら no-op。
+    /// Sets the icon size tier of the grid (#883). A no-op for the same tier.
     ///
-    /// セル幾何を作り直して再描画する。**サムネイル LRU キャッシュは破棄する**（枠の一辺が変われば
-    /// キャッシュ済みビットマップは要求サイズと合わず、拡大すると滲むため）。破棄した安定 ID は
-    /// 戻り値で返すので、呼び出し側は解決層で未解決へ戻し、新しいサイズで再投入する。
-    #[must_use = "破棄した安定 ID は roles_updater で未解決へ戻す必要がある"]
+    /// Rebuilds the cell geometry and repaints. **The thumbnail LRU cache is discarded** (when one
+    /// side of the frame changes, the cached bitmaps no longer match the requested size, and
+    /// enlarging them would blur). The discarded stable IDs are returned as the return value, so
+    /// the caller returns them to unresolved in the resolution layer and resubmits them at the new
+    /// size.
+    #[must_use = "the discarded stable IDs must be returned to unresolved in roles_updater"]
     pub fn set_icon_size(&self, size: IconSize) -> Vec<usize> {
         apply_display_geometry(self.handle, None, Some(size))
     }
 
-    /// Ctrl+ホイールで確定した新しい表示段（表示モード＋アイコンサイズ）を取り出す（#883）。
-    /// 一度取ると `None` に戻る。親（`listview_notify_handler`）が `ILVN_ICON_SIZE_CHANGED`
-    /// 受信時に呼び、config へ保存してサムネイルを再投入する。
+    /// Takes out the new display tier (display mode + icon size) confirmed by Ctrl+wheel (#883). It
+    /// returns to `None` once taken. The parent (`listview_notify_handler`) calls it on receiving
+    /// `ILVN_ICON_SIZE_CHANGED`, saves it to config and resubmits the thumbnails.
     pub fn take_pending_icon_size(&self) -> Option<(ViewMode, IconSize)> {
         unsafe { state_mut(self.handle) }.and_then(|s| s.pending_icon_size.take())
     }
 
-    /// 表示/非表示を切り替える。
+    /// Switches between shown and hidden.
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.handle, if visible { SW_SHOW } else { SW_HIDE });
         }
     }
 
-    /// 再描画を要求する。
+    /// Requests a repaint.
     pub fn invalidate(&self) {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, false);
         }
     }
 
-    /// 現在スクロールで可視となっている表示順インデックスの半開区間。
+    /// The half-open interval of display order indexes currently visible by scrolling.
     ///
-    /// ネイティブ ListView の `LVM_GETTOPINDEX` + `LVM_GETCOUNTPERPAGE` に相当する、
-    /// オーナードロービュー用の可視範囲取得。親はスクロール/リサイズ通知を受けたとき
-    /// これを読んで [roles_updater](crate::application::roles_updater) の `update_viewport`
-    /// に渡す。
+    /// Obtaining the visible range for an owner-draw view, the counterpart of the native ListView's
+    /// `LVM_GETTOPINDEX` + `LVM_GETCOUNTPERPAGE`. On receiving a scroll/resize notification, the
+    /// parent reads this and passes it to the `update_viewport` of
+    /// [roles_updater](crate::application::roles_updater).
     pub fn viewport_range(&self) -> ViewportRange {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return ViewportRange::default();
@@ -2379,52 +2644,58 @@ impl ItemListView {
         ViewportRange { start, end }
     }
 
-    /// ツリーモードで展開され子取得待ちのノードハンドルを取り出す（取り出すとクリアする）。
+    /// Takes out the handle of a node that was expanded in tree mode and is waiting for its
+    /// children to be fetched (taking it out clears it).
     ///
-    /// 親は `ILVN_EXPAND_NEEDED` 通知を受けてこれを呼び、[`Self::node_load_path`] で取得元パスを
-    /// 得て子を列挙し、[`Self::set_children`] で戻す（遅延 populate）。
+    /// The parent calls this on receiving the `ILVN_EXPAND_NEEDED` notification, gets the source
+    /// path with [`Self::node_load_path`], enumerates the children and returns them with
+    /// [`Self::set_children`] (lazy populate).
     pub fn take_pending_expand(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         state.tree.pending_expand.take()
     }
 
-    /// ノードハンドル `node` の子取得に使うパス。[`Self::take_pending_expand`] が返した値を渡す。
+    /// The path used to fetch the children of node handle `node`. Pass the value that
+    /// [`Self::take_pending_expand`] returned.
     pub fn node_load_path(&self, node: usize) -> Option<PathBuf> {
         let state = unsafe { state_mut(self.handle) }?;
         state.model.as_deref().and_then(|m| m.node_load_path(node))
     }
 
-    /// 遅延取得した子 `children` をノード `node` に取り付けてツリーを更新する。
+    /// Attaches the lazily fetched children `children` to node `node` and updates the tree.
     ///
-    /// 取り付けた子ノードのハンドル列（表示順）を返す。駆動側（`tree_controller`）は返した
-    /// ハンドルで node→VirtualPath 対応を登録し、ロール解決ジョブを投入する。
-    /// 件数変化に合わせてレイアウタ・選択・スクロールバーを更新し、再描画する。
+    /// Returns the list of handles (in display order) of the attached child nodes. The driving side
+    /// (`tree_controller`) registers the node→VirtualPath mapping with the returned handles and
+    /// submits the role resolution jobs. It updates the layouter, the selection and the scroll bar
+    /// to match the change in count, and repaints.
     pub fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children_impl(node, children, false)
     }
 
-    /// [`Self::set_children`] の固定順版（#656）。子を与えた順序のまま取り付け、
-    /// 以後もこのノードの子を並べ替えない（セクション見出し直下の固定配置用。
-    /// ピン留め #657 / クラウド #656 / WSL #658）。
+    /// The fixed-order version of [`Self::set_children`] (#656). It attaches the children in the
+    /// order given and never reorders the children of this node afterwards (for the fixed placement
+    /// directly under a section heading. Pinned #657 / cloud #656 / WSL #658).
     pub fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children_impl(node, children, true)
     }
 
     fn set_children_impl(&self, node: usize, children: Vec<FileItem>, ordered: bool) -> Vec<usize> {
-        // 子の取り付けで下の行の表示 index がずれる。編集中のインラインリネーム（#1050）は
-        // 畳む（放っておくと EDIT が無関係な行の上に浮いたまま残る）。遅延ロードは非同期
-        // 完了で届くため、編集中に別ノードの populate が着地する経路が実在する。
+        // Attaching children shifts the display index of the rows below. Fold away an inline rename
+        // being edited (#1050) (left alone, the EDIT would stay floating over an unrelated row). A
+        // lazy load arrives by asynchronous completion, so a route where the populate of another
+        // node lands during an edit really exists.
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
-        // 子挿入で表示 index がズレても選択を同じノードへ維持する。
+        // Keep the selection on the same node even if the display index shifts by inserting
+        // children.
         let prev_selected = current_selected_node(state);
         let (handles, count) = {
             let Some(model) = state.model.as_deref_mut() else {
                 return Vec::new();
             };
-            // ツリーモデルならハンドルを受け取り、フラットモデルなら no-op。
+            // For a tree model, receive the handles; for a flat model, a no-op.
             let handles = match model.as_tree_mut() {
                 Some(tree) if ordered => tree.set_node_children_ordered(node, children),
                 Some(tree) => tree.set_node_children(node, children),
@@ -2455,7 +2726,7 @@ impl Drop for ItemListView {
 }
 
 // ============================================================
-// ウィンドウクラス / メッセージ処理
+// Window class / message handling
 // ============================================================
 
 fn ensure_class_registered() {
@@ -2463,11 +2734,12 @@ fn ensure_class_registered() {
         let instance =
             windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
         let wc = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
-            // ツリーノードのダブルクリック展開を受けるため `CS_DBLCLKS` を付ける。
+            // Add `CS_DBLCLKS` to receive double-click expansion of tree nodes.
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
-            // ウィンドウ端のリサイズカーソルがビュー内へ残らないよう矢印カーソルを設定する。
+            // Set an arrow cursor so that the resize cursor at the window edge does not linger
+            // inside the view.
             hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
                 None,
                 windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
@@ -2480,25 +2752,26 @@ fn ensure_class_registered() {
     });
 }
 
-/// GWLP_USERDATA に格納した `ViewState` への可変参照を取り出す。
+/// Takes out a mutable reference to the `ViewState` stored in GWLP_USERDATA.
 ///
-/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+/// It assumes a single UI thread and no re-entrancy, and is used only in short scopes.
 unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut ViewState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState).as_mut() }
 }
 
-/// `hwnd` が本ビューのウィンドウクラス（[`CLASS_NAME`]）か。
+/// Whether `hwnd` is the window class of this view ([`CLASS_NAME`]).
 ///
-/// ビューの外から受け取った `HWND` の `GWLP_USERDATA` を [`ViewState`] として読む前に使う。
-/// 破棄済みの `HWND` は値が別のウィンドウへ再利用され得るため、クラスを確かめずに読むと
-/// 別クラスが同じ場所に置いた状態（`TabState` 等）を `ViewState` と誤って解釈する。
+/// Used before reading the `GWLP_USERDATA` of an `HWND` received from outside the view as a
+/// [`ViewState`]. The value of a destroyed `HWND` can be reused by another window, so reading it
+/// without checking the class would misread the state that another class placed in the same spot
+/// (`TabState` and the like) as a `ViewState`.
 fn is_item_list_view(hwnd: HWND) -> bool {
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len <= 0 {
         return false;
     }
-    // クラス名の定義元は `CLASS_NAME` の 1 箇所。リテラルを二重に持たない。
+    // The class name is defined in the single place `CLASS_NAME`. The literal is not held twice.
     let expected = unsafe { CLASS_NAME.as_wide() };
     expected == &buf[..len as usize]
 }
@@ -2508,8 +2781,9 @@ fn current_dpi(hwnd: HWND) -> u32 {
     if dpi > 0 { dpi } else { 96 }
 }
 
-/// 非クライアント領域（標準スクロールバー）をテーマに追随させる。
-/// アイテム行・ヘッダーの配色は `Palette` で自前描画するため、ここはスクロールバー向け。
+/// Makes the non-client area (the standard scroll bar) follow the theme.
+/// The colors of item rows and the header are self-painted with `Palette`, so this is for the
+/// scroll bar.
 fn apply_window_dark_mode(hwnd: HWND, is_dark: bool) {
     crate::presentation::dark_mode::allow_dark_mode_for_window(hwnd, is_dark);
     let sub_class = if is_dark {
@@ -2522,12 +2796,13 @@ fn apply_window_dark_mode(hwnd: HWND, is_dark: bool) {
     }
 }
 
-/// テーマのフォント設定を指定 DPI でスケールして生成する。
+/// Creates the font from the theme's font settings, scaled at the given DPI.
 fn create_font(theme: &Theme, dpi: u32) -> Result<HFONT, windows::core::Error> {
     use crate::presentation::theme::TextStyle;
 
-    // リストビュー本文はタイプランプの Body（Segoe UI Variable Text 14px）。
-    // dpi は本ビュー固有の解決値のため theme.dpi ではなく引数を用いる。
+    // The list view body is the type ramp's Body (Segoe UI Variable Text 14px).
+    // dpi is a value resolved specifically for this view, so the argument is used rather than
+    // theme.dpi.
     let font = crate::presentation::theme::typography::create_font(
         TextStyle::Body,
         dpi,
@@ -2541,7 +2816,7 @@ fn create_font(theme: &Theme, dpi: u32) -> Result<HFONT, windows::core::Error> {
     }
 }
 
-/// 件数 × 行高に基づき縦スクロールバーの範囲・ページ・位置を設定する。
+/// Sets the range, page and position of the vertical scroll bar based on item count × row height.
 fn update_scrollbar(hwnd: HWND, state: &ViewState) {
     let si = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -2557,11 +2832,12 @@ fn update_scrollbar(hwnd: HWND, state: &ViewState) {
     }
 }
 
-/// ウィンドウプロシージャ本体。
+/// The window procedure itself.
 ///
-/// メッセージ処理そのものは [`dispatch`] が行い、ここでは処理後にコマンド対象の変化を
-/// 見て親へ通知する（#677）。選択を変えうるメッセージは クリック・キー・全選択など多岐に
-/// わたるため、個々のハンドラーへ通知を書き足すのではなく、出口 1 箇所で差分を見る。
+/// The message handling proper is done by [`dispatch`]; here, after handling, it looks at the
+/// change of the command target and notifies the parent (#677). The messages that can change the
+/// selection are diverse — clicks, keys, select all and so on — so instead of adding a notification
+/// to each handler, the difference is checked at one exit.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2570,10 +2846,12 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     let result = unsafe { dispatch(hwnd, msg, wparam, lparam) };
     unsafe { notify_command_target_if_changed(hwnd) };
-    // 支援技術への通知（#802 / #1223）。`notify_command_target_if_changed` と同じく、変化させた側に
-    // 通知を覚えさせず、毎メッセージ後に現在値を導出して前回と比べる。ビュー外からの変更
-    // （`set_model` 等）も再描画を伴うため、続く `WM_PAINT` でここに乗る。
-    // 差分は 1 度だけ採り、MSAA（WinEvent）と UIA の両方へ配る（2 度採ると 2 度目は空になる）。
+    // Notification to assistive technology (#802 / #1223). As with
+    // `notify_command_target_if_changed`, the side that made the change is not made to remember the
+    // notification; the current value is derived after every message and compared with the previous
+    // one. A change from outside the view (`set_model` and the like) also involves a repaint, so it
+    // is picked up here by the following `WM_PAINT`. The difference is taken only once and handed
+    // to both MSAA (WinEvent) and UIA (taking it twice would leave the second empty).
     let a11y = accessible::pending_events(hwnd);
     if a11y.any() {
         accessible::notify_changes(hwnd, &a11y);
@@ -2582,10 +2860,12 @@ unsafe extern "system" fn wnd_proc(
     result
 }
 
-/// コマンド対象の要約が前回通知時から変わっていれば `ILVN_COMMAND_TARGET_CHANGED` を送る。
+/// Sends `ILVN_COMMAND_TARGET_CHANGED` if the summary of the command target has changed since the
+/// last notification.
 ///
-/// `notify_parent` は親へ同期送信し、親はその中でこのビューを読み返す（可否の再計算）。
-/// `ViewState` の借用を先に閉じてから通知するのはそのため。
+/// `notify_parent` sends synchronously to the parent, and the parent reads this view back inside it
+/// (recomputing which commands are enabled). That is why the borrow of `ViewState` is closed before
+/// notifying.
 unsafe fn notify_command_target_if_changed(hwnd: HWND) {
     let summary = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -2609,9 +2889,9 @@ unsafe extern "system" fn dispatch(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        // インフォチップ（#896）は「マウスが行の上で止まっている」間だけのもの。ユーザーが
-        // 何か操作した合図（クリック・キー入力・スクロール・フォーカス喪失・リサイズ・離脱）は
-        // すべてここで一括して畳む。行の移動そのものは apply_hot が扱う。
+        // The info tip (#896) exists only while "the mouse is resting over a row". Every sign that
+        // the user did something (a click, key input, scrolling, loss of focus, resizing, leaving)
+        // is folded away here in one place. Movement between rows itself is handled by apply_hot.
         if matches!(
             msg,
             WM_LBUTTONDOWN
@@ -2630,13 +2910,16 @@ unsafe extern "system" fn dispatch(
         {
             cancel_info_tip(hwnd, state);
         }
-        // グループ見出しのキーボードフォーカス（#1292）へ**入れるのはキーボードだけ**。
-        // マウスを押した時点で必ず外し、以降は選択のカレント行がフォーカスに戻る。個々の
-        // クリック処理（行選択・見出しトグル・ラバーバンド・D&D）へ散らすと入口を足すたびに漏れる。
+        // **Only the keyboard can enter** the keyboard focus on a group heading (#1292). The moment
+        // the mouse is pressed it is always dropped, and afterwards the current row of the
+        // selection returns to being the focus. Scattering it over the individual click handlers
+        // (row selection, heading toggle, rubber band, D&D) would leak every time an entry point is
+        // added.
         //
-        // **外したらここで再描画も要求する。** 後続の処理が必ず invalidate するとは限らない
-        // ——行に当たらない右クリックは `DefWindowProcW` へ抜けるだけ、右ドラッグ候補は capture を
-        // 取って早期 return する。状態だけ先に外れると、画面に旧見出しのフォーカス枠が残る。
+        // **When it is dropped, a repaint is requested here too.** A later handler does not always
+        // invalidate — a right click that hits no row just falls through to `DefWindowProcW`, and a
+        // right-drag candidate takes the capture and returns early. If only the state were dropped
+        // first, the focus frame of the old heading would remain on screen.
         if matches!(
             msg,
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
@@ -2651,27 +2934,29 @@ unsafe extern "system" fn dispatch(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            // 支援技術からの問い合わせ（#802）。クライアント領域の中身（行）を公開するのは
-            // `OBJID_CLIENT` だけで、ウィンドウ枠（`OBJID_WINDOW`）やキャレット等は既定の
-            // 標準オブジェクトに任せる。
-            // 支援技術からの問い合わせ。MSAA（#802）と UIA ネイティブ（#1223）は併存し、
-            // クライアントが要求した object id で振り分ける。
+            // An inquiry from assistive technology (#802). Only `OBJID_CLIENT` exposes the contents
+            // of the client area (the rows); the window frame (`OBJID_WINDOW`), the caret and the
+            // like are left to the default standard objects. An inquiry from assistive technology.
+            // MSAA (#802) and native UIA (#1223) coexist, and are dispatched by the object id the
+            // client requested.
             WM_GETOBJECT if lparam.0 as i32 == OBJID_CLIENT.0 => {
                 accessible::on_get_object(hwnd, wparam)
             }
             WM_GETOBJECT if lparam.0 as i32 == UiaRootObjectId => {
                 uia::on_get_object(hwnd, wparam, lparam)
             }
-            WM_ERASEBKGND => LRESULT(1), // 全面を WM_PAINT で塗るのでちらつき防止に何もしない
+            WM_ERASEBKGND => LRESULT(1), // all painted in WM_PAINT; do nothing, to avoid flicker
             WM_PAINT => {
                 if let Some(state) = state_mut(hwnd) {
-                    // 常時オートフィット（#1829）のデバウンスを張る唯一の場所。印を立てる側
-                    // （`sync_model_layout` / `relabel_headers`）は `hwnd` を持たないうえ、
-                    // 内容や列が変わった経路は必ず無効化してここへ来る。非表示の間は来ないが、
-                    // 印は残るので現れたときに合う。
+                    // The only place that arms the debounce of the always-on autofit (#1829). The
+                    // side that sets the mark (`sync_model_layout` / `relabel_headers`) has no
+                    // `hwnd`, and a route where the content or the columns changed always
+                    // invalidates and comes here. It does not come while hidden, but the mark
+                    // remains, so it fits when the view appears.
                     autofit::arm_if_dirty(hwnd, state);
-                    // 一致マーカー（#2294）の一致集合を今の状態へ合わせる。変わっていれば帯を
-                    // 無効化するので、`BeginPaint` より前（更新領域が確定する前）に呼ぶ。
+                    // Bring the match set of the match markers (#2294) to the current state. If it
+                    // changed, the band is invalidated, so call it before `BeginPaint` (before the
+                    // update region is settled).
                     scroll_markers::refresh(hwnd, state);
                     renderer::paint(hwnd, state);
                 } else {
@@ -2681,12 +2966,14 @@ unsafe extern "system" fn dispatch(
                 }
                 LRESULT(0)
             }
-            // インラインリネーム（#899）の EDIT 背景・文字色。EDIT は自前描画しないため、
-            // ダーク/ライトの追随はこのブラシと文字色で行う。
+            // The EDIT background and text color of the inline rename (#899). The EDIT is not
+            // self-painted, so following dark/light is done with this brush and text color.
             //
-            // 地は `Palette::bg` ではなく [`inline_edit::ground`]（#1430）。EDIT は文字を不透明
-            // 背景で描くので、行矩形を実際に塗るのは**ブラシではなくここの `SetBkColor`** で、
-            // ここだけ地色のままにすると交互行色の帯の行で編集枠の中だけ白く抜ける。
+            // The ground is not `Palette::bg` but [`inline_edit::ground`] (#1430). The EDIT draws
+            // text on an opaque background, so what actually paints the row rectangle is **not the
+            // brush but the `SetBkColor` here**, and if only this stayed the ground color, the
+            // inside of the edit frame alone would show white on a row of an alternating row color
+            // band.
             WM_CTLCOLOREDIT => {
                 let colors = state_mut(hwnd).and_then(|s| {
                     inline_edit::brush(s).map(|b| (b, s.palette.text, inline_edit::ground(s)))
@@ -2701,20 +2988,21 @@ unsafe extern "system" fn dispatch(
                     None => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
             }
-            // インラインリネームの終了要求（EDIT のサブクラスがポストする）。
+            // A request to finish the inline rename (posted by the EDIT's subclass).
             ILVM_INLINE_FINISH => {
                 inline_edit::finish(hwnd, wparam.0 != 0, lparam.0 as i32);
                 LRESULT(0)
             }
             m if m == ILVM_NAV_EDGE => {
-                // 見出しフォーカス（#1292）が残ったままだと、その下の行移動へ渡らない
-                // （WM_KEYDOWN の「扱わないキーは見出しを外してから通常処理へ」と同じ扱い）。
+                // If the heading focus (#1292) stayed, it would not pass on to the row movement
+                // beneath it (handled the same as "a key that is not handled drops the heading and
+                // goes to the normal handling" in WM_KEYDOWN).
                 group_focus::drop_focus(hwnd);
                 let (to_end, extend) = decode_nav_edge(wparam);
                 if let Some(state) = state_mut(hwnd) {
                     input::handle_edge_nav(hwnd, state, to_end, extend);
                 }
-                // 借用を手放してから WM_KEYDOWN と同じ後処理を通す。
+                // Release the borrow and then go through the same post-processing as WM_KEYDOWN.
                 notify_after_key_nav(hwnd);
                 LRESULT(0)
             }
@@ -2722,11 +3010,13 @@ unsafe extern "system" fn dispatch(
                 if let Some(state) = state_mut(hwnd) {
                     let width = (lparam.0 & 0xFFFF) as i32;
                     let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
-                    // 幅が変われば常時オートフィット（#1829）の答えも変わる。**クライアント幅は
-                    // 列幅の上限**（`autofit::fitted_width` → `clamp_width`）なので、狭いペインで
-                    // 上限に張り付いた列は広げても省略されたまま、広いペインで決めた列は狭めると
-                    // 画面外へはみ出したままになる。内容も列構成も変わらないので、ここで印を
-                    // 立てないとその一覧を見ているあいだ二度と合わない。
+                    // If the width changes, the answer of the always-on autofit (#1829) changes
+                    // too. **The client width is the upper bound of the column width**
+                    // (`autofit::fitted_width` → `clamp_width`), so a column stuck at the upper
+                    // bound in a narrow pane stays truncated even when widened, and a column fitted
+                    // in a wide pane stays sticking out of the screen when narrowed. Neither the
+                    // content nor the column configuration changes, so unless the mark is set here,
+                    // it never fits again while that list is being viewed.
                     let width_changed = width != state.client_width;
                     if width_changed {
                         autofit::mark_dirty(state);
@@ -2734,30 +3024,37 @@ unsafe extern "system" fn dispatch(
                     state.viewport_height = height;
                     state.client_width = width;
                     state.layouter.set_viewport_height(height);
-                    // 幅が変われば、収まる列も変わる（#1422）。広げれば隠れていた列が戻る。
+                    // If the width changes, the columns that fit change too (#1422). Widening
+                    // brings back the columns that were hidden.
                     if width_changed {
                         refresh_auto_hide(state);
                     }
-                    // ツリーモードは名前列をクライアント幅へ追従させる。
+                    // Tree mode makes the name column follow the client width.
                     sync_tree_column_width(state);
-                    // グリッドモードは幅が変わると列数が変わるため反映する（#535）。
+                    // Grid mode reflects it because the number of columns changes with the width
+                    // (#535).
                     sync_grid_layout(state);
                     update_scrollbar(hwnd, state);
                 }
-                // 編集中のインラインリネーム（#899）を新しい行位置へ追従させる。
+                // Make the inline rename being edited (#899) follow the new row position.
                 inline_edit::reposition(hwnd);
-                // 全面を無効化する（#1967）。クラススタイルは `CS_DBLCLKS` のみで、親のレイアウトも
-                // `DeferWindowPos` で新たに露出した帯しか無効化しないため、**拡大前のクライアント
-                // 矩形ぶんの画素はそのまま保持される**。そしてその画素の「正しい姿」は変わっている
-                // ——`set_viewport_height` の `clamp_scroll` でスクロール位置が丸まり、
-                // `sync_tree_column_width` で名前列の幅＝ラベルの中間省略も変わる。締めなければ
-                // 次に何かが全面を無効化するまで古い描画が残る（アイコンの非同期解決などは項目単位の
-                // 無効化しかしないので、部分的に上書きされてさらに読みにくくなる）。
+                // Invalidate everything (#1967). The class style is only `CS_DBLCLKS`, and the
+                // parent's layout also invalidates only the newly exposed band with
+                // `DeferWindowPos`, so **the pixels of the client rectangle from before the
+                // enlargement are retained as they are**. And the "correct look" of those pixels
+                // has changed — the scroll position is rounded by the `clamp_scroll` of
+                // `set_viewport_height`, and the width of the name column = the middle ellipsis of
+                // labels also changes with `sync_tree_column_width`. Unless this is wrapped up, the
+                // old drawing remains until something else invalidates everything (the asynchronous
+                // resolution of icons and the like invalidates only per item, so it would be
+                // partially overwritten and become even harder to read).
                 //
-                // 保持された領域だけに絞る最適化は入れない。このビューの他のミューテーターは全て
-                // 全面無効化で締めており、`paint` 側が `GetUpdateRgn` で更新領域に絞って描く。
+                // No optimization limiting it to the retained region is introduced. All the other
+                // mutators of this view wrap up with a full invalidation, and the `paint` side
+                // draws limited to the update region with `GetUpdateRgn`.
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
-                // リサイズで可視範囲が変わる。スクロールではないので scrolling は触らない。
+                // Resizing changes the visible range. It is not scrolling, so scrolling is not
+                // touched.
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
@@ -2769,17 +3066,19 @@ unsafe extern "system" fn dispatch(
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
-            // Ctrl+ホイールは表示段の変更（#883・Explorer 準拠）で、スクロールはしない。
-            // ガードでツリーを外しているのは、段を持たないツリーで Ctrl を押しているだけで
-            // スクロールが死なないようにするため（外すと下の通常アームへ落ちて従来どおり動く）。
+            // Ctrl+wheel changes the display tier (#883, following Explorer) and does not scroll.
+            // The guard excludes the tree so that merely holding Ctrl in the tree, which has no
+            // tiers, does not kill scrolling (excluded, it falls to the normal arm below and works
+            // as before).
             WM_MOUSEWHEEL
                 if wparam.0 & MK_CONTROL_BIT != 0
                     && state_mut(hwnd).is_some_and(|s| s.mode != ViewMode::Tree) =>
             {
                 let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                 if shift_display_ladder(hwnd, wheel_delta) {
-                    // 段が実際に動いたときだけ親へ通知する（両端でさらに回しても no-op）。
-                    // 借用は `shift_display_ladder` 内で閉じており、ここでは保持していない。
+                    // Notify the parent only when the tier actually moved (turning further at
+                    // either end is a no-op). The borrow is closed inside `shift_display_ladder`
+                    // and is not held here.
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_ICON_SIZE_CHANGED);
                 }
                 LRESULT(0)
@@ -2787,8 +3086,9 @@ unsafe extern "system" fn dispatch(
             WM_MOUSEWHEEL => {
                 if let Some(state) = state_mut(hwnd) {
                     let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    // グリッドはセル高が大きく、そのまま notch あたり 3 セルだと速すぎるため、
-                    // 詳細表示の 1 行相当（スケール後 ROW_HEIGHT）を 1 ステップにする（#535）。
+                    // The grid has a large cell height, and 3 cells per notch as they are would be
+                    // too fast, so one step is made the equivalent of one row of the details
+                    // display (the scaled ROW_HEIGHT) (#535).
                     let row_h = if state.mode == ViewMode::Grid {
                         (ROW_HEIGHT * state.dpi as i32 / 96).max(1)
                     } else {
@@ -2809,8 +3109,9 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == AUTOSCROLL_TIMER_ID => {
-                // 端ホバーの自動スクロールはラバーバンド（#838）と D&D（#590）が同じタイマーを
-                // 使う（同時には起きない）。進行中のほうが処理する。
+                // The auto-scroll on edge hover uses the same timer for the rubber band (#838) and
+                // D&D (#590) (they do not happen at the same time). Whichever is in progress
+                // handles it.
                 if !rubber_band::on_autoscroll_tick(hwnd) {
                     dnd::on_autoscroll_tick(hwnd);
                 }
@@ -2821,12 +3122,12 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == INFOTIP_TIMER_ID => {
-                // hover 滞留が閾値を超えた（#896）。
+                // The hover dwell exceeded the threshold (#896).
                 show_info_tip(hwnd);
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == HOVER_FADE_TIMER_ID => {
-                // hover のフェードを 1 コマ進める（#682）。
+                // Advance the hover fade by one frame (#682).
                 on_hover_fade_tick(hwnd);
                 LRESULT(0)
             }
@@ -2836,41 +3137,46 @@ unsafe extern "system" fn dispatch(
                 }
                 LRESULT(0)
             }
-            // 常時オートフィット（#1829）。内容・列構成の変化が静まったので全列を合わせ直す。
+            // The always-on autofit (#1829). The changes to content and column configuration have
+            // settled, so all columns are refit.
             WM_TIMER if wparam.0 == AUTOFIT_TIMER_ID => {
                 autofit::run_pending(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                // 列リサイズ（#834）進行中はヘッダー境界ドラッグに追従する（最優先）。
+                // While a column resize (#834) is in progress, follow the header border drag (top
+                // priority).
                 if state_mut(hwnd).is_some_and(|s| s.columns.resize.is_some()) {
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     update_column_resize(hwnd, x);
                     LRESULT(0)
                 }
-                // 内部 D&D（#587）進行中のみドラッグ追従。それ以外は既定処理。
+                // Follow the drag only while the internal D&D (#587) is in progress. Otherwise
+                // default handling.
                 else if state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     dnd::on_drag_move(hwnd, wparam.0);
                     LRESULT(0)
                 }
-                // ラバーバンド（#838）進行中は矩形を伸ばす。hover 追跡はしない（選択中のため）。
+                // While the rubber band (#838) is in progress, stretch the rectangle. No hover
+                // tracking (because a selection is in progress).
                 else if state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     rubber_band::on_mouse_move(hwnd, x, y);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.gesture.is_some()) {
-                    // マウスジェスチャ（#1436）の追跡中は方向列を積む。hover 追跡はしない。
+                    // While a mouse gesture (#1436) is being tracked, accumulate the direction
+                    // sequence. No hover tracking.
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     gesture::on_move(hwnd, x, y);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| s.dnd.rdrag.is_some()) {
-                    // 右ボタンドラッグ（#590）: 閾値超えの移動で右ドラッグを開始する。
+                    // Right button drag (#590): movement beyond the threshold starts a right drag.
                     dnd::maybe_begin_right_drag(hwnd);
                     LRESULT(0)
                 } else {
-                    // hover 行の追跡（#731）。
+                    // Tracking of the hover row (#731).
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     on_hover_move(hwnd, x, y);
@@ -2878,8 +3184,9 @@ unsafe extern "system" fn dispatch(
                 }
             }
             WM_MOUSELEAVE => {
-                // カーソルがビューを離れたら hover を消す（#731）。フェード（#682）でも
-                // 「離れる」は行から行への移動と同じ扱いで、直前の行が退場していく。
+                // When the cursor leaves the view, clear hover (#731). For the fade (#682) too,
+                // "leaving" is treated the same as moving from row to row, and the previous row
+                // fades out.
                 if let Some(state) = state_mut(hwnd) {
                     state.hover.mouse_tracking = false;
                     set_hover_target(hwnd, state, None);
@@ -2887,7 +3194,7 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                // 列リサイズ（#834）を確定し、親へ列幅保存を通知する。
+                // Confirm the column resize (#834) and notify the parent to save the column widths.
                 if state_mut(hwnd).is_some_and(|s| s.columns.resize.is_some()) {
                     if finish_column_resize(hwnd) {
                         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_COLUMN_RESIZED);
@@ -2897,8 +3204,8 @@ unsafe extern "system" fn dispatch(
                     dnd::finish_drag(hwnd, wparam.0);
                     LRESULT(0)
                 } else if state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
-                    // ラバーバンド（#838）を確定する。選択はそのまま残す。離した位置は最後の
-                    // 矩形として反映されるため、ここで渡す。
+                    // Confirm the rubber band (#838). The selection is left as it is. The release
+                    // position is reflected as the last rectangle, so it is passed here.
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     rubber_band::finish(hwnd, x, y);
@@ -2908,15 +3215,17 @@ unsafe extern "system" fn dispatch(
                 }
             }
             WM_SETCURSOR => {
-                // 内部 D&D 中は、ソース／対象どちらのビューが受けても（クラスカーソルへ戻されないよう）
-                // グローバルなドラッグカーソルを再設定する。それ以外は既定処理に委ねる。
+                // During the internal D&D, whichever view receives it, source or target, set the
+                // global drag cursor again (so that it is not reverted to the class cursor).
+                // Otherwise leave it to the default handling.
                 if is_drag_in_progress()
                     && let Some(cursor) = global_drag_cursor()
                 {
                     SetCursor(Some(cursor));
                     LRESULT(1)
                 } else if column_resize_cursor_wanted(hwnd) {
-                    // 列境界グリップ上／列リサイズ中は左右リサイズカーソル（#834）。
+                    // Over a column border grip, or during a column resize, the left-right resize
+                    // cursor (#834).
                     let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
                     SetCursor(Some(cursor));
                     LRESULT(1)
@@ -2925,37 +3234,42 @@ unsafe extern "system" fn dispatch(
                 }
             }
             WM_CAPTURECHANGED => {
-                // キャプチャを失ったらドラッグを安全に中断する（ハイライト消去・カーソル復帰）。
-                // 右ボタンドラッグの保留中なら破棄する（#590）。列リサイズ（#834）も中断する
-                // （確定は WM_LBUTTONUP 側で col_resize を take 済みのため、ここに残るのは横取り等の
-                // 異常系だけ。幅は最後に反映済みの状態で確定させず捨てる）。
+                // When the capture is lost, safely abort the drag (clear the highlight, restore the
+                // cursor). Discard a pending right button drag (#590). The column resize (#834) is
+                // also aborted (the confirmation already took col_resize on the WM_LBUTTONUP side,
+                // so what remains here is only abnormal cases such as an intercept. The width is
+                // discarded rather than confirmed in the last reflected state).
                 if let Some(state) = state_mut(hwnd) {
                     state.dnd.rdrag = None;
                     state.columns.resize = None;
-                    // マウスジェスチャ（#1436）の追跡も捨てる（離す前に奪われた＝実行しない）。
+                    // Also discard the tracking of the mouse gesture (#1436) (taken away before the
+                    // release = not executed).
                     gesture::cancel(state);
                 }
                 dnd::cancel_drag(hwnd);
-                // ラバーバンド（#838）も中断し、開始時点の選択へ戻す。
+                // Also abort the rubber band (#838) and return to the selection at the start.
                 rubber_band::cancel(hwnd);
                 LRESULT(0)
             }
             m if m == ILVM_DRAG_OVER => {
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                // wparam ＝ ドロップ可否（1 で可）。可否に依らず自動スクロールは動かす。
+                // wparam = whether it can be dropped (1 for yes). The auto-scroll runs regardless
+                // of the answer.
                 dnd::on_drag_over_target(hwnd, x, y, wparam.0 != 0);
                 LRESULT(0)
             }
             m if m == ILVM_DRAG_LEAVE => {
-                // 自動スクロール・スプリングタイマーを止め、ハイライトを消す（対象から離脱・ドロップ確定）。
+                // Stop the auto-scroll and spring timers and clear the highlight (leaving the
+                // target, drop confirmed).
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), SPRING_TIMER_ID);
                 if let Some(state) = state_mut(hwnd) {
                     state.dnd.autoscroll_dir = 0;
                     state.dnd.spring_target = None;
-                    // ビューから離脱したので再武装を戻す（遷移先の一覧が届かないまま離れた場合に
-                    // このビューへ戻ってきてもスプリングが死んだままにならないようにする, #902）。
+                    // Having left the view, return the arming (so that if the drag left without the
+                    // destination list arriving, the spring does not stay dead when it comes back
+                    // to this view, #902).
                     state.dnd.spring_disarmed = false;
                     if state.dnd.drop_highlight != DropHighlight::None {
                         state.dnd.drop_highlight = DropHighlight::None;
@@ -2966,61 +3280,71 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                // ホイールスクロール・キー入力を受けられるようフォーカスを得る。
+                // Take focus so that wheel scrolling and key input can be received.
                 let _ = SetFocus(Some(hwnd));
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                // 前の押下の控え（#1737）は、この押下がダブルクリックの 1 打目でなければ用済み。
-                // 控え直すのは下の `handle_click` の直前だけ。
+                // The note (#1737) from the previous press is no longer needed unless this press is
+                // the first strike of a double-click. It is noted again only just before
+                // `handle_click` below.
                 if let Some(state) = state_mut(hwnd) {
                     state.pre_modifier_click = None;
                 }
-                // 列ヘッダー境界のグリップを掴んだら列リサイズを開始する（#834）。ソート判定より
-                // 先に見て、境界上ではソートせずリサイズを優先する。
+                // If the grip of a column header border is grabbed, start a column resize (#834).
+                // It is checked before the sort decision, so that on the border resizing takes
+                // priority and no sort happens.
                 if let Some(col) = state_mut(hwnd).and_then(|s| resize_target_at(s, x, y)) {
                     begin_column_resize(hwnd, col, x);
                     return LRESULT(0);
                 }
                 let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
-                // 列ヘッダー上のクリックはソート要求（#540 Phase 2）。トグルを計算して保留に立て、
-                // 借用を手放してから親へ通知する。行のクリック処理（選択変更・D&D）には進めない。
+                // A click on a column header is a sort request (#540 Phase 2). Compute the toggle,
+                // set it pending, release the borrow and then notify the parent. It does not
+                // proceed to the row click handling (selection change, D&D).
                 if header_click_to_pending_sort(hwnd, x, y, ctrl) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
-                // グループ見出し行のクリックは折りたたみ/展開（#880）。見出し行は「行の無い余白」
-                // ではないので、ラバーバンド（#838）の開始判定より先に捌かないと、見出しから
-                // ドラッグしたときに矩形選択が始まってしまう。
+                // A click on a group heading row collapses/expands (#880). A heading row is not "a
+                // blank area with no rows", so unless it is dealt with before the start decision of
+                // the rubber band (#838), a rectangle selection would start when dragging from a
+                // heading.
                 if view_ops::toggle_group_header_at(hwnd, x, y) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
                     return LRESULT(0);
                 }
-                // 内部 D&D（#587）: 行上で押されたら DragDetect で閾値超えの移動を待つ。閾値を
-                // 超えたら通常クリック（選択変更）を行わずにドラッグを開始し、複数選択を保持する。
+                // Internal D&D (#587): when pressed on a row, wait with DragDetect for movement
+                // beyond the threshold. Once beyond it, start the drag without doing the normal
+                // click (selection change), and keep the multiple selection.
                 let grabbed = state_mut(hwnd).and_then(|s| dnd::drag_candidate_index(s, x, y));
                 if let Some(grabbed) = grabbed {
                     let mut pt = POINT { x, y };
                     let _ = ClientToScreen(hwnd, &mut pt);
                     if DragDetect(hwnd, pt).as_bool() {
-                        // ペイロードを確定（未チェックなら掴んだ行を単独選択）してから分岐する。
+                        // Settle the payload (if nothing is checked, select the grabbed row alone)
+                        // and then branch.
                         if let Some(state) = state_mut(hwnd)
                             && !state.selection.has_any_checked()
                         {
                             state.selection.select_single(grabbed);
                         }
-                        // 転送ソースにできない項目はドラッグを開始しない（#656）:
-                        // - 実体（バイトストリーム）を持たない合成コンテナ（クラウドセクションの
-                        //   サービスルート・SharePoint サイトノード・OneDrive プレースホルダー）
-                        // - ドライブルート（C:\ 等。Explorer 同様コピー/移動不可）
-                        // 実フォルダー・ファイルは従来どおり掴める。
+                        // Items that cannot be a transfer source do not start a drag (#656):
+                        // - Synthetic containers with no real entity (byte stream) (the service
+                        //   roots of the cloud section, SharePoint site nodes, OneDrive
+                        //   placeholders)
+                        // - Drive roots (C:\ and the like. Like Explorer, copy/move is not
+                        //   possible)
+                        // Real folders and files can be grabbed as before.
                         //
-                        // **ピン留めセクションの行だけは例外**（#1899）。あちらで掴むのは登録
-                        // レコードであって参照先の実体ではないので、`C:\` やクラウドサービスの
-                        // ルートをピン留めしていると「ピンにできるのに並べ替えだけできない」
-                        // 行ができてしまう。除外は「掴めるようにする」ところまでで、転送元に
-                        // なれないことは変えない——下の分岐で OLE ドラッグ（`CF_HDROP`）を作らず
-                        // 手動内部 D&D へ直行させるので、セクションの外へ落としても既存の門番
-                        // （ルートは #1164 / 合成コンテナはソースが組めない）が止める。
+                        // **Only the rows of the Pinned section are an exception** (#1899). What is
+                        // grabbed there is a registration record, not the real entity it refers to,
+                        // so if `C:\` or the root of a cloud service is pinned, a row would result
+                        // that "can be pinned but only cannot be reordered". The exception goes
+                        // only as far as "making it grabbable" and does not change that it cannot
+                        // be a transfer source — the branch below goes straight to the manual
+                        // internal D&D without creating an OLE drag (`CF_HDROP`), so even if
+                        // dropped outside the section the existing gatekeepers (roots: #1164 /
+                        // synthetic containers: no source can be built) stop it.
                         let pinned_row = dnd::grabbed_pinned_row(hwnd);
                         let is_undraggable = state_mut(hwnd).is_some_and(|s| {
                             s.model
@@ -3029,8 +3353,9 @@ unsafe extern "system" fn dispatch(
                                 .is_some_and(|it| blocks_drag_start(&it.path, pinned_row))
                         });
                         if is_undraggable {
-                            // select_single で選択が変わっているため、行ハイライトを再描画してから
-                            // 抜ける（この分岐は begin_drag/handle_click と違い再描画を経ない）。
+                            // select_single changed the selection, so repaint the row highlight and
+                            // then leave (unlike begin_drag/handle_click, this branch does not go
+                            // through a repaint).
                             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
                                 Some(hwnd),
                                 None,
@@ -3038,14 +3363,16 @@ unsafe extern "system" fn dispatch(
                             );
                             return LRESULT(0);
                         }
-                        // ローカルは CF_HDROP、非ローカル（クラウド/アーカイブ）は遅延レンダリングの
-                        // 独自 IDataObject で OLE ドラッグ（外部/内部とも OS が振り分け, #597）。いずれも
-                        // 作れない場合のみ手動内部 D&D へフォールバックする。
+                        // Local uses CF_HDROP; non-local (cloud/archive) uses a custom IDataObject
+                        // with delayed rendering for an OLE drag (the OS dispatches both external
+                        // and internal, #597). Only when neither can be made does it fall back to
+                        // the manual internal D&D.
                         //
-                        // **転送元になれないピン行は OLE を試さない**（#1899）。ここで
-                        // `CF_HDROP` を作ると、ドライブルートのピンが「`C:\` のドラッグ」として
-                        // 外へ出ていく——別ボリュームへ落とせばドライブ丸ごとのコピーになる。
-                        // 手動内部 D&D なら宛先の解決が並べ替えか既存の門番かに閉じる。
+                        // **A pinned row that cannot be a transfer source does not try OLE**
+                        // (#1899). If `CF_HDROP` were created here, the pin of a drive root would
+                        // go out as "a drag of `C:\`" — dropping it on another volume would copy
+                        // the whole drive. With the manual internal D&D, the resolution of the
+                        // destination closes into either a reorder or an existing gatekeeper.
                         let record_only = state_mut(hwnd).is_some_and(|s| {
                             s.model
                                 .as_deref()
@@ -3060,19 +3387,21 @@ unsafe extern "system" fn dispatch(
                 }
                 let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
                 let shift = wparam.0 & MK_SHIFT_BIT != 0;
-                // ツリーの修飾キークリック（#1468）: `Alt` = 新規タブ、`Ctrl` = もう一方のペイン。
-                // 選択（＝ナビゲート）は動かさず、対象ノードだけ親へ渡す——中クリック（#1418）と
-                // 同じ規約で、ハイライトを動かさずに何度でも送れる。
+                // Modifier-key click in the tree (#1468): `Alt` = a new tab, `Ctrl` = the other
+                // pane. It does not move the selection (= navigate) and only hands the target node
+                // to the parent — by the same convention as the middle click (#1418), it can be
+                // sent any number of times without moving the highlight.
                 //
-                // **ここは D&D の分岐より後**でなければならない。`Ctrl+ドラッグ` はシェル標準の
-                // 「コピー」修飾で、上の `DragDetect` が閾値超えを拾って外部/内部 D&D へ入る。
-                // 判定を前へ出すと、ツリーからの `Ctrl+ドラッグ` が「もう一方のペインで開く」に
-                // 化けてコピーが始められなくなる。ここへ落ちてくるのは**閾値未満で離された**
-                // ＝クリックだったときだけ。
+                // **This must come after the D&D branch.** `Ctrl+drag` is the shell's standard
+                // "copy" modifier, and the `DragDetect` above picks up the move beyond the
+                // threshold and enters the external/internal D&D. If the decision were moved
+                // earlier, a `Ctrl+drag` from the tree would turn into "open in the other pane" and
+                // a copy could not be started. What falls through to here is only a press
+                // **released below the threshold** = a click.
                 //
-                // `Alt` は `wparam` に載らない（`MK_*` は Ctrl/Shift/ボタンのみ）ので
-                // `GetKeyState` で読む。判定そのものは [`modifier_click_action`] が持ち、
-                // ここは押下状態を渡すだけにしてある。
+                // `Alt` does not ride in `wparam` (`MK_*` covers only Ctrl/Shift/buttons), so it is
+                // read with `GetKeyState`. The decision itself is held by
+                // [`modifier_click_action`], and here only the pressed state is handed over.
                 if state_mut(hwnd).is_some_and(|s| s.mode == ViewMode::Tree) {
                     let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                     if let Some(action) = modifier_click_action(ctrl, alt) {
@@ -3090,12 +3419,14 @@ unsafe extern "system" fn dispatch(
                             notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TREE_MODIFIER_CLICK);
                             return LRESULT(0);
                         }
-                        // 行に当たらない（余白）ときは通知を送らず、通常の余白クリックへ落とす。
+                        // When no row is hit (a blank area), no notification is sent and it falls
+                        // to the normal blank-area click.
                     }
                 }
-                // ラバーバンド（#838）: 行の無い余白で押されたら、内部 D&D と同じく `DragDetect` で
-                // 閾値超えの移動を待つ。超えたら矩形選択、超えないまま離されたら下の
-                // `handle_click`（＝余白クリックで選択解除）へ落とす。
+                // Rubber band (#838): when pressed on a blank area with no rows, as with the
+                // internal D&D, wait with `DragDetect` for movement beyond the threshold. If beyond
+                // it, a rectangle selection; if released without exceeding, it falls to the
+                // `handle_click` below (= deselect by a blank-area click).
                 if state_mut(hwnd).is_some_and(|s| rubber_band::can_start(s, x, y)) {
                     let mut pt = POINT { x, y };
                     let _ = ClientToScreen(hwnd, &mut pt);
@@ -3105,9 +3436,11 @@ unsafe extern "system" fn dispatch(
                     }
                 }
                 if let Some(state) = state_mut(hwnd) {
-                    // 修飾クリックはチェックまで書き換える（#600）。この修飾の組にダブルクリックの
-                    // 割り当てがあるなら、2 打目でコマンドへ進んだときに戻せるよう控えておく
-                    // （#1737）。割り当てが無ければ 2 打目は従来どおりの活性化なので控えない。
+                    // A modifier click rewrites even the checks (#600). If this modifier
+                    // combination has a double-click assignment, note the state so that it can be
+                    // restored when the second strike proceeds to the command (#1737). If there is
+                    // no assignment, the second strike is the usual activation as before, so
+                    // nothing is noted.
                     if state.mode != ViewMode::Tree && (ctrl || shift) {
                         let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
                         let mods = binding::Modifiers { ctrl, shift, alt };
@@ -3120,48 +3453,57 @@ unsafe extern "system" fn dispatch(
                     }
                     input::handle_click(hwnd, state, x, y, ctrl, shift);
                 }
-                // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
+                // Release the borrow and then notify the parent of the tree expand request (lazy
+                // populate).
                 notify_expand_if_pending(hwnd);
-                // 展開/折りたたみ状態が変わったらツリー監視の再追従を親へ通知する (#537)。
+                // When the expanded/collapsed state changed, notify the parent so that the tree
+                // watching follows again (#537).
                 notify_tree_expansion_changed_if_pending(hwnd);
-                // ツリーモードで選択ノードが変わったら親へ通知（ナビゲーション駆動）。
+                // When the selected node changes in tree mode, notify the parent (drives
+                // navigation).
                 notify_tree_select_if_changed(hwnd);
-                // クリック（Shift 範囲選択等）でフォーカス追従スクロールが起き得るため通知。
+                // A click (Shift range selection and the like) can cause focus-following scrolling,
+                // so notify.
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
             WM_SETFOCUS => {
-                // インラインリネーム（#899）中にアプリが非アクティブ化され、復帰でフォーカスが
-                // 一覧へ戻された場合は EDIT へ引き渡す（そのままだとキー入力が一覧のコマンドとして
-                // 食われる）。委譲したらここで終わり。
+                // If the app was deactivated during an inline rename (#899) and focus was returned
+                // to the list on coming back, hand it over to the EDIT (as it is, key input would
+                // be eaten as list commands). Once delegated, it ends here.
                 if inline_edit::refocus_if_parked(hwnd) {
                     return LRESULT(0);
                 }
-                // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
-                // 即時フィルター中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
-                // （フィルター前のフォーカス行が隠れているケースの起点作り）。
+                // The counterpart of the native ListView's NM_SETFOCUS. The parent uses it to
+                // switch the active pane. During an instant filter (#642), if there is no visible
+                // focus row, select the first visible row (creating a starting point for the case
+                // where the pre-filter focus row is hidden).
                 if let Some(state) = state_mut(hwnd) {
                     ensure_filter_focus(state);
                 }
-                // 選択ハイライトをアクティブ色へ描き直す。
+                // Redraw the selection highlight in the active color.
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 notify_focus_gained(hwnd);
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
-                // フォーカスを失ったら選択ハイライトを非アクティブ色（淡色）へ描き直す。
+                // When focus is lost, redraw the selection highlight in the inactive color (grayed
+                // out).
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
-            // 中クリック（#1418）。行の上で離されたら、その行を「バックグラウンドの新規タブで
-            // 開く」対象として親へ渡す。
+            // Middle click (#1418). When released over a row, hand that row to the parent as the
+            // target of "open in a new background tab".
             //
-            // 押下ではなく**離した側**で決める（左ボタンのクローズ・タブバーの中クリックと同じ
-            // 規約）。フォーカスは移さない——見えている場所が変わらない操作なので、手元だけが
-            // 飛ぶのを避ける。行に当たらなければ通知ごと送らず `DefWindowProcW` へ通す。
+            // It is decided on **the release side**, not the press (the same convention as closing
+            // with the left button and the middle click on the tab bar). Focus is not moved — it is
+            // an operation that does not change what is visible, so as to avoid only the hand
+            // jumping. If no row is hit, no notification is sent and it is passed to
+            // `DefWindowProcW`.
             //
-            // モード分岐はここ 1 か所。ツリーは表示 index をノードハンドルまで解決してから置く
-            // （親が引く `item_map` の鍵がノードで、表示 index では引けない）。
+            // The mode branch is in this one place. The tree resolves the display index down to the
+            // node handle before storing it (the key of the `item_map` the parent looks up is the
+            // node, and a display index cannot look it up).
             WM_MBUTTONUP => {
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
@@ -3184,22 +3526,25 @@ unsafe extern "system" fn dispatch(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            // **ダブルクリック（`WM_RBUTTONDBLCLK`）も押下として同じに扱う**（#1436）。クラスに
-            // `CS_DBLCLKS` が付いている（ツリーのダブルクリック展開のため）ので、ジェスチャを続けて
-            // 素早く描くと 2 回目の押下はこちらで届く。既定処理へ流すと追跡が始まらず、離した位置で
-            // 右クリックメニューが開いてしまう。
+            // **A double-click (`WM_RBUTTONDBLCLK`) is also treated the same as a press** (#1436).
+            // The class has `CS_DBLCLKS` (for double-click expansion in the tree), so if gestures
+            // are drawn in quick succession the second press arrives as this one. Passing it to the
+            // default handling would not start tracking, and the right-click menu would open at the
+            // release position.
             WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
                 let _ = SetFocus(Some(hwnd));
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                // 右ボタンドラッグ（#590）: ドラッグ候補行で押されたら保留状態にして移動を待つ
-                // （DragDetect は左ボタン専用のため自前で閾値検出する）。閾値未満のまま離されたら
-                // 通常の右クリック（コンテキストメニュー）へ落とす（WM_RBUTTONUP で処理）。
+                // Right button drag (#590): when pressed on a drag candidate row, put it in a
+                // pending state and wait for movement (DragDetect is for the left button only, so
+                // the threshold is detected by itself). If released below the threshold, it falls
+                // to a normal right click (context menu) (handled in WM_RBUTTONUP).
                 //
-                // マウスジェスチャ（#1436）が有効なら、ドラッグ候補でない押下（と、`on_items =
-                // "gesture"` のときは候補行の押下も）はジェスチャの追跡へ回す。1 画も成立せずに
-                // 離されたら、ここで分かれなかった場合と同じ右クリックへ落とす（`gesture::finish`）。
-                // 振り分けの規則は `gesture::route_press` の 1 か所。
+                // If the mouse gesture (#1436) is enabled, a press that is not a drag candidate
+                // (and, when `on_items = "gesture"`, a press on a candidate row too) is sent to
+                // gesture tracking. If released without a single stroke being established, it falls
+                // to the same right click as if it had not been split off here (`gesture::finish`).
+                // The rule of dispatch is in the one place `gesture::route_press`.
                 let grabbed = state_mut(hwnd).and_then(|s| dnd::drag_candidate_index(s, x, y));
                 let mut start = POINT { x, y };
                 let _ = ClientToScreen(hwnd, &mut start);
@@ -3215,8 +3560,8 @@ unsafe extern "system" fn dispatch(
                     SetCapture(hwnd);
                     return LRESULT(0);
                 }
-                // ドラッグ候補でない（余白/チェックボックス/展開glyph/..）: 従来どおり選択＋
-                // DefWindowProc で WM_CONTEXTMENU を親へ発生させる。
+                // Not a drag candidate (blank area/checkbox/expand glyph/..): as before, select +
+                // let DefWindowProc raise WM_CONTEXTMENU to the parent.
                 if let Some(state) = state_mut(hwnd)
                     && let Some(index) = state.layouter.hit_test(x, y)
                 {
@@ -3230,8 +3575,9 @@ unsafe extern "system" fn dispatch(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_RBUTTONUP => {
-                // マウスジェスチャ（#1436）の追跡中なら、それを終わらせる。1 画も成立していなければ
-                // 通常の右クリック（下の右ドラッグ保留と同じく押下点でメニュー）。
+                // If a mouse gesture (#1436) is being tracked, end it. If not a single stroke was
+                // established, it is a normal right click (the menu at the press point, the same as
+                // the pending right drag below).
                 if let Some(release) = gesture::finish(hwnd) {
                     match release {
                         gesture::Release::Command(id) => gesture::run_command(hwnd, id),
@@ -3242,18 +3588,22 @@ unsafe extern "system" fn dispatch(
                     }
                     return LRESULT(0);
                 }
-                // 右ボタンドラッグの保留が閾値未満のまま離された＝通常の右クリック。キャプチャを解放し、
-                // 押下行を単独選択してコンテキストメニュー（WM_CONTEXTMENU）を手動発火する
-                // （保留中はキャプチャで WM_RBUTTONUP を受けており、DefWindowProc では出ないため）。
+                // A pending right button drag released below the threshold = a normal right click.
+                // Release the capture, select the pressed row alone and fire the context menu
+                // (WM_CONTEXTMENU) by hand (while pending, WM_RBUTTONUP is received through the
+                // capture and DefWindowProc does not produce it).
                 //
-                // **`WM_CONTEXTMENU` へ載せるのは押下点（`start`）で、解放位置ではない**（#1742
-                // レビュー P2）。選択するのは押下行（`grabbed`）なので、解放位置を載せると
-                // 受け手が再ヒットテストしたときに**選択と別のノードを指す**——行境界の近くで
-                // 押して閾値未満だけ動かして離すと、メニューの中身（ユーザーコマンドの対象・
-                // ピン留め判定）は解放位置の行、`IDM_TAB_OPEN_IN_NEW_TAB` のような選択で動く
-                // コマンドは押下行、と**同じメニューの中で対象が分裂する**。解放位置が余白なら
-                // ツリーではメニューごと出なくなる。押下点と選択を同じ行に揃えておけば、
-                // ヒットテストし直しても必ず同じノードに着く。
+                // **What is put on `WM_CONTEXTMENU` is the press point (`start`), not the release
+                // position** (#1742 review P2). What is selected is the pressed row (`grabbed`), so
+                // if the release position were put on it, the receiver's hit test again would
+                // **point at a node different from the selection** — pressing near a row border and
+                // moving only below the threshold before releasing would make the menu's contents
+                // (the target of user commands, the Pinned decision) follow the row at the release
+                // position, while commands that act on the selection such as
+                // `IDM_TAB_OPEN_IN_NEW_TAB` follow the pressed row, so **the target splits within
+                // the same menu**. If the release position is a blank area, in the tree the menu
+                // itself would not appear. If the press point and the selection are aligned to the
+                // same row, a hit test again always lands on the same node.
                 let pending = state_mut(hwnd).and_then(|s| s.dnd.rdrag.take());
                 if let Some((start, grabbed)) = pending {
                     let _ = ReleaseCapture();
@@ -3265,11 +3615,12 @@ unsafe extern "system" fn dispatch(
             WM_LBUTTONDBLCLK => {
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                // 列境界のダブルクリックは、その列のオートフィット（#1499）。**ソート判定より
-                // 前**に置く——境界も列ヘッダー帯の内側なので、後ろに置くと下の
-                // `header_click_to_pending_sort` が先に食い、境界を叩いたつもりが並べ替えになる
-                // （#1499 以前の実挙動）。`WM_LBUTTONDOWN` 側でリサイズ開始をソートより先に
-                // 見ているのと同じ順序を、ダブルクリックでも保つということ。
+                // A double-click on a column border autofits that column (#1499). It is placed
+                // **before the sort decision** — the border is also inside the column header band,
+                // so placed after it, the `header_click_to_pending_sort` below would eat it first
+                // and what was meant as hitting the border would become a sort (the actual behavior
+                // before #1499). That is, the same order as `WM_LBUTTONDOWN`, which looks at the
+                // start of a resize before the sort, is kept for the double-click too.
                 if let Some(col) = state_mut(hwnd)
                     .and_then(|s| resize_target_at(s, x, y).and_then(|i| column_id_at(s, i)))
                     && autofit::autofit(hwnd, autofit::Target::One(col))
@@ -3277,37 +3628,46 @@ unsafe extern "system" fn dispatch(
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_COLUMN_RESIZED);
                     return LRESULT(0);
                 }
-                // 列ヘッダー上のダブルクリック（同一列の素早い再クリック）は活性化（ファイルを開く）
-                // ではなくソートトグルとして扱う。これで高速/低速の再クリックが同じ挙動になる（#540 P2）。
-                // Ctrl+ダブルクリック（素早い Ctrl+再クリック）も `WM_LBUTTONDOWN` と同じ副キー操作。
+                // A double-click on a column header (a quick re-click on the same column) is
+                // treated as a sort toggle, not as activation (opening a file). This makes fast and
+                // slow re-clicks behave the same (#540 P2). Ctrl+double-click (a quick
+                // Ctrl+re-click) is also the same secondary key operation as `WM_LBUTTONDOWN`.
                 let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
                 if header_click_to_pending_sort(hwnd, x, y, ctrl) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
                     return LRESULT(0);
                 }
-                // グループ見出し行の再クリックも折りたたみ/展開として扱う（#880）。ここを
-                // 落とすと、素早い 2 連打の 2 打目が `WM_LBUTTONDBLCLK` として届く。見出し行は
-                // `hit_test` が `None`（見出しはアイテムではない）なので下の判定では「一覧の
-                // 余白」に見え、設定が on なら見出しを連打しただけで親フォルダーへ飛ぶ（#1506。
-                // #880 当時は `notify_activated` がヒットテストに関係なくフォーカス行を活性化
-                // していたため、`..` が開くという別の形で同じ事故になっていた）。列ヘッダーの
-                // ソート（直上）と同じく、高速/低速の再クリックを同じ挙動に揃える。
+                // A re-click on a group heading row is also treated as collapse/expand (#880). If
+                // this is dropped, the second strike of a quick double press arrives as
+                // `WM_LBUTTONDBLCLK`. For a heading row `hit_test` is `None` (a heading is not an
+                // item), so in the decision below it looks like "a blank area of the list", and if
+                // the setting is on, just pressing a heading repeatedly would jump to the parent
+                // folder (#1506. At the time of
+                // #880, `notify_activated` activated the focus row regardless of the hit test, so the
+                // same accident happened in a different form: `..` would open). As with the sort of
+                // the column header (just above), fast and slow re-clicks are made to behave the
+                // same.
                 if view_ops::toggle_group_header_at(hwnd, x, y) {
                     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
                     return LRESULT(0);
                 }
-                // コンテンツペイン（List/Grid, #535）のダブルクリックは、行の上なら活性化、
-                // 余白なら「上へ」（#1506）を親へ通知する。**修飾キー（Ctrl/Shift/Alt）が押されて
-                // いて `[navigation.double_click]` に割り当てがあれば、活性化の代わりにそのコマンド
-                // を実行する（#1737）**。1 打目の `WM_LBUTTONDOWN` で Ctrl は選択トグル・Shift は
-                // 範囲選択がチェックまで書き換えているため、対象を揃え直す（規則は
-                // `ItemListController::on_modifier_dblclick_command`）。Enter（VK_RETURN）経路・UIA Invoke はここを通らないので対象外。
-                // 振り分けは `input::dblclick_action` が 1 か所で決め、ここは結果を運ぶだけ。
+                // A double-click in the content pane (List/Grid, #535) notifies the parent of
+                // activation if over a row, or of "go up" (#1506) if over a blank area. **If a
+                // modifier key (Ctrl/Shift/Alt) is pressed and `[navigation.double_click]` has an
+                // assignment, that command is executed instead of activation (#1737)**. In the
+                // first strike's `WM_LBUTTONDOWN`, Ctrl (selection toggle) and Shift (range
+                // selection) have rewritten even the checks, so the target is aligned again (the
+                // rule is in `ItemListController::on_modifier_dblclick_command`). The Enter
+                // (VK_RETURN) route and UIA Invoke do not pass through here, so they are out of
+                // scope. The dispatch is decided in one place by `input::dblclick_action`, and here
+                // only the result is carried.
                 //
-                // 通知の送出は `ViewState` の借用を手放した後（親ハンドラーが再借用する）。
-                // 判定を先に済ませておくのは、下の `handle_dblclick` が**ツリーでは**展開に
-                // 伴って表示 index を動かすため——今は index を運ばないので結果は変わらないが、
-                // 「判定はクリック時点の状態で行う」という順序をここで固定しておく。
+                // The notification is sent after the borrow of `ViewState` is released (the parent
+                // handler borrows it again). The decision is made first because the
+                // `handle_dblclick` below moves the display index along with expansion **in the
+                // tree** — the index is not carried now so the result would not change, but the
+                // order "the decision is made with the state at the time of the click" is fixed
+                // here.
                 let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
                 let shift = wparam.0 & MK_SHIFT_BIT != 0;
                 let alt = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
@@ -3333,11 +3693,13 @@ unsafe extern "system" fn dispatch(
                         notify_parent(hwnd, ctrl_id_of(hwnd), code);
                     }
                     Some(input::DblClickAction::Command { index, id }) => {
-                        // 1 打目が書き換えた選択・チェックを控えへ戻してから、行を単独ハイライト
-                        // する（`on_modifier_dblclick_command`）。選択変更の親通知
-                        // （`ILVN_COMMAND_TARGET_CHANGED`）は `wnd_proc` 出口の
-                        // `notify_command_target_if_changed` が差分を見て送る——投函した
-                        // `WM_COMMAND` より先に届くので、コマンドは揃え直した対象で走る。
+                        // Return the selection and checks that the first strike rewrote to the
+                        // noted state, and then highlight the row alone
+                        // (`on_modifier_dblclick_command`). The parent notification of the
+                        // selection change (`ILVN_COMMAND_TARGET_CHANGED`) is sent by
+                        // `notify_command_target_if_changed` at the exit of `wnd_proc` after
+                        // looking at the difference — it arrives before the posted `WM_COMMAND`, so
+                        // the command runs on the realigned target.
                         if let Some(state) = state_mut(hwnd) {
                             let epoch = state.selection.structure_epoch();
                             let before = state
@@ -3361,28 +3723,31 @@ unsafe extern "system" fn dispatch(
             }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
-                // 内部 D&D（#587）中の Esc はドラッグを中断する。
+                // Esc during the internal D&D (#587) aborts the drag.
                 if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| s.dnd.dragging) {
                     let _ = ReleaseCapture();
                     dnd::cancel_drag(hwnd);
                     return LRESULT(0);
                 }
-                // ラバーバンド（#838）中の Esc も同様に中断し、開始時点の選択へ戻す。
-                // `ReleaseCapture` が誘発する `WM_CAPTURECHANGED` 経由の再入は no-op。
+                // Esc during the rubber band (#838) likewise aborts it and returns to the selection
+                // at the start. Re-entry through the `WM_CAPTURECHANGED` that `ReleaseCapture`
+                // induces is a no-op.
                 if vk == VK_ESCAPE.0 && state_mut(hwnd).is_some_and(|s| rubber_band::is_active(s)) {
                     let _ = ReleaseCapture();
                     rubber_band::cancel(hwnd);
                     return LRESULT(0);
                 }
-                // グループ見出し（#1292）のキー操作。見出しにフォーカスがある間は Enter / Space も
-                // 見出しのトグルへ回すため、行の活性化（VK_RETURN）より前に判定する。扱わないキーは
-                // ここで見出しフォーカスを外し、通常処理へ落ちる。
+                // Key operations on a group heading (#1292). While a heading has focus, Enter /
+                // Space are also routed to the heading toggle, so this is decided before the
+                // activation of a row (VK_RETURN). A key that is not handled drops the heading
+                // focus here and falls to the normal handling.
                 if group_focus::handle_keydown(hwnd, vk) {
                     notify_viewport_changed(hwnd);
                     return LRESULT(0);
                 }
-                // Enter / Backspace は選択状態を変えず、親へ活性化 / 上移動として通知する
-                // （ネイティブ LV の NM_RETURN / LVN_KEYDOWN(VK_BACK) 相当）。
+                // Enter / Backspace do not change the selection state and notify the parent as
+                // activation / go up (the counterparts of the native LV's NM_RETURN /
+                // LVN_KEYDOWN(VK_BACK)).
                 if vk == VK_RETURN.0 {
                     notify_activated(hwnd);
                     return LRESULT(0);
@@ -3391,8 +3756,9 @@ unsafe extern "system" fn dispatch(
                     notify_backspace(hwnd);
                     return LRESULT(0);
                 }
-                // ←/→（#1482）。ビューは事実を送るだけで、親が設定とペインを見て使う。
-                // 借用は判定だけで手放してから通知する（親ハンドラーが再借用するため）。
+                // ←/→ (#1482). The view only sends the fact, and the parent looks at the setting
+                // and the pane to use it. The borrow is released after only the decision, and then
+                // it notifies (because the parent handler borrows it again).
                 let side_arrow = state_mut(hwnd).and_then(|state| {
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -3415,8 +3781,9 @@ unsafe extern "system" fn dispatch(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                // `ViewState` がまだ生きているうちに UIA へ渡した木を切り離す（#1223）。
-                // `GWLP_USERDATA` を 0 にした後だとプロバイダーからランタイム ID を引けず空振りする。
+                // Cut off the tree handed to UIA while `ViewState` is still alive (#1223). After
+                // `GWLP_USERDATA` is set to 0, the runtime ID cannot be looked up from the provider
+                // and it misses.
                 uia::on_destroy(hwnd);
                 let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
@@ -3425,19 +3792,22 @@ unsafe extern "system" fn dispatch(
                 let _ = KillTimer(Some(hwnd), INFOTIP_AUTOPOP_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), HOVER_FADE_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), AUTOFIT_TIMER_ID);
-                // 外部ドロップ（#588）の IDropTarget 登録を解除する（new_with_mode と対称）。
+                // Revoke the IDropTarget registration of the external drop (#588) (symmetric with
+                // new_with_mode).
                 let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let mut state = Box::from_raw(ptr);
                     let _ = DeleteObject(state.font.into());
-                    // 編集中に破棄された場合の EDIT 背景ブラシ（#899）。子ウィンドウ自体は
-                    // 親の破棄で消えるが、GDI ブラシは明示解放しないとリークする。
+                    // The EDIT background brush (#899) for when the view is destroyed during an
+                    // edit. The child window itself goes away when the parent is destroyed, but a
+                    // GDI brush leaks unless it is released explicitly.
                     if let Some(brush) = inline_edit::take_brush(&mut state) {
                         let _ = DeleteObject(brush.into());
                     }
-                    // image_list（システム共有）は破棄しない。自前生成の custom_image_list のみ破棄する。
+                    // image_list (system-shared) is not destroyed. Only the self-created
+                    // custom_image_list is destroyed.
                     if let Some(list) = state.custom_image_list {
                         let _ = ImageList_Destroy(Some(list));
                     }
@@ -3450,7 +3820,7 @@ unsafe extern "system" fn dispatch(
     }
 }
 
-/// WM_VSCROLL のコマンドを処理してスクロール位置を更新する。
+/// Handles a WM_VSCROLL command and updates the scroll position.
 fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     let mut si = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -3486,17 +3856,20 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     sync_scroll_pos_scrolled(hwnd, state, prev_offset);
 }
 
-/// 即時フィルター中（#642）にフォーカスが入った際、可視のフォーカス行が無ければ起点を作る。
+/// When focus enters during an instant filter (#642), creates a starting point if there is no
+/// visible focus row.
 ///
-/// フィルター前のフォーカス行が隠れると `current` が `None` になり、リストへフォーカスを移しても
-/// 強調表示・矢印移動の起点が無くなる。可視の既存選択があればそこへフォーカスを寄せ、無ければ
-/// 先頭の可視行（`..` は避ける）を単独選択してフォーカスする。フィルター無効時・既にフォーカス行が
-/// あるとき・空一覧では何もしない（通常操作には干渉しない）。
+/// If the pre-filter focus row is hidden, `current` becomes `None`, and even after moving focus to
+/// the list there is no starting point for the highlight and arrow movement. If there is a visible
+/// existing selection, the focus is moved to it; otherwise the first visible row (avoiding `..`) is
+/// selected alone and focused. It does nothing when the filter is off, when there is already a
+/// focus row, or for an empty list (it does not interfere with normal operation).
 ///
-/// ツリーの絞り込み（#1447）にも同じく効く（`TreeItemModel::is_filtered`）。選択は通知なしで
-/// 置くので、ツリーでも移動は起きない。
+/// It works the same for the filtering of the tree (#1447) (`TreeItemModel::is_filtered`). The
+/// selection is placed without notification, so no movement happens in the tree either.
 fn ensure_filter_focus(state: &mut ViewState) {
-    // model 借用を閉じたブロック内で対象行を決め、所有値だけ取り出す（後段で selection を可変借用）。
+    // Decide the target row inside a block that closes the model borrow, and take out only owned
+    // values (the selection is borrowed mutably later).
     let target: Option<(usize, bool)> = {
         let Some(model) = state.model.as_deref() else {
             return;
