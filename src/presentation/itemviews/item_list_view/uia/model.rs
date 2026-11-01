@@ -1,43 +1,50 @@
-//! UIA プロバイダーの純粋ロジック（#1223）。
+//! The pure logic of the UIA provider (#1223).
 //!
-//! HWND にも COM にも触れない部分だけをここへ集める。要素の同一性（[`Element`]）とランタイム ID の
-//! 符号化、モード別のコントロール型、木の形（誰の子が誰か）、スクロール率の算術は、すべてこの
-//! モジュールで完結させて単体テストの対象にする。COM 側（[`root`](super::root) /
-//! [`row`](super::row) / [`cell`](super::cell) / [`header`](super::header)）は `ViewState` を読んで
-//! ここへ渡し、返ってきた答えをそのまま返すだけにしてある。
+//! Only the parts that touch neither an HWND nor COM are gathered here. The identity of elements
+//! ([`Element`]) and the encoding of runtime IDs, the control types per mode, the shape of the
+//! tree (whose child is whose) and the arithmetic of scroll percentages are all completed in this
+//! module and made the target of unit tests. The COM side ([`root`](super::root) /
+//! [`row`](super::row) / [`cell`](super::cell) / [`header`](super::header)) only reads the
+//! `ViewState`, passes it here, and returns the answer that comes back as is.
 //!
-//! # 木の形
+//! # The shape of the tree
 //!
-//! 詳細表示（List）だけが表形式で、列ヘッダーとセルを持つ。
+//! Only the Details view (List) is tabular, with column headers and cells.
 //!
 //! ```text
 //! Root (List / Tree)
-//! ├─ Header            ← List のみ
-//! │  └─ HeaderItem × 列数
-//! ├─ GroupHeader       ← グループ表示中（#880）だけ。行の並びに挟まる
-//! └─ Row × 件数
-//!    └─ Cell × 列数     ← List のみ
+//! ├─ Header            ← List only
+//! │  └─ HeaderItem × number of columns
+//! ├─ GroupHeader       ← only while grouped (#880). Sits in the sequence of rows
+//! └─ Row × number of items
+//!    └─ Cell × number of columns     ← List only
 //! ```
 //!
-//! ヘッダーを要素として公開するのは `ITableProvider::GetColumnHeaders` /
-//! `ITableItemProvider::GetColumnHeaderItems` が**ヘッダー要素そのもの**を返す契約だから。これを
-//! 空にすると Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
-//! 分からないまま読み上げられる。
+//! The header is exposed as an element because `ITableProvider::GetColumnHeaders` /
+//! `ITableItemProvider::GetColumnHeaderItems` have a contract to return **the header elements
+//! themselves**. If these were left empty, then even while claiming the Table pattern, assistive
+//! technology could not give columns names, and "12 KB" would be read aloud without saying which
+//! column the value belongs to.
 //!
-//! # グループ見出しは行の兄弟（#1292）
+//! # A group heading is a sibling of the rows (#1292)
 //!
-//! グループ見出しは配下の行を**含まない**。Root の子として、行と同じ並びの中に交ざる。UIA の
-//! 一般的なグループ表現は `List → Group → ListItem` の入れ子だが、ここでは採らない。
+//! A group heading does **not contain** the rows under it. As a child of Root, it mixes into the
+//! same sequence as the rows. The common UIA representation of a group is the nesting
+//! `List → Group → ListItem`, but it is not adopted here.
 //!
-//! - このビューの見出しは幾何・入力の両方で「行の一種」でしかなく（#880: 折りたたみは可視 index
-//!   から項目を落とす射影で、見出しは `Layouter` だけが知る追加行）、入れ子にすると Row の親が
-//!   「先頭の `..` は Root・それ以外は見出し」と動的に変わる。走査の分岐が増えた分だけ、
-//!   並べ替え直後に古いプロバイダーが別の親を答える経路も増える。
-//! - MSAA 側（[`accessible`](crate::presentation::itemviews::item_list_view::accessible)）は
-//!   単純要素が子を持てないので**入れ子にできない**。両者で木の形を変えると、同じビューの
-//!   同じ見出しが支援技術ごとに別の構造で見えることになる。
+//! - The headings of this view are nothing but "a kind of row" in both geometry and input (#880:
+//!   collapsing is a projection that drops items from the visible indexes, and a heading is an
+//!   extra row that only the `Layouter` knows), and nesting would make the parent of a Row change
+//!   dynamically as "the leading `..` is Root, the others are headings". As the branches of the
+//!   walk grow, so do the routes by which a stale provider answers a different parent right after
+//!   a sort.
+//! - The MSAA side ([`accessible`](crate::presentation::itemviews::item_list_view::accessible))
+//!   **cannot nest**, since a simple element cannot have children. If the shape of the tree were
+//!   changed on one of the two, the same heading of the same view would be seen with a different
+//!   structure by each assistive technology.
 //!
-//! 見出しの控えるコントロール型は `Group` で、名前（ラベルと件数）と ExpandCollapse を持つ。
+//! The control type a heading takes is `Group`, which has a name (label and count) and
+//! ExpandCollapse.
 
 use crate::presentation::itemviews::item_list_view::ViewMode;
 use crate::presentation::itemviews::layouter::{GroupLayout, RowKind};
@@ -54,52 +61,54 @@ use windows::Win32::UI::Accessibility::{
 };
 
 // ============================================================
-// 要素の同一性
+// The identity of elements
 // ============================================================
 
-/// UIA へ公開する要素。
+/// An element exposed to UIA.
 ///
-/// MSAA の child id（表示順 + 1）に相当するが、UIA は要素ごとにプロバイダーオブジェクトを要求する
-/// ため「どの要素か」を値として持ち回る必要がある。この enum が**唯一の座標系**で、COM 側の各
-/// プロバイダーはこれと HWND だけを持つ。
+/// It corresponds to MSAA's child id (display order + 1), but UIA requires a provider object per
+/// element, so "which element" has to be carried around as a value. This enum is **the only
+/// coordinate system**, and each provider on the COM side holds only this and the HWND.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Element {
-    /// ビュー自身（フラグメントルート）。
+    /// The view itself (the fragment root).
     Root,
-    /// 列ヘッダーの帯。
+    /// The band of column headers.
     Header,
-    /// 左から `0` 始まりの列ヘッダー項目。
+    /// A column header item, 0-based from the left.
     HeaderItem(usize),
-    /// 表示順 `0` 始まりの行。
+    /// A row, 0-based in display order.
     Row(usize),
-    /// グループ見出し（#1292）。値は [`GroupLayout`] のグループ位置。
+    /// A group heading (#1292). The value is the group position in [`GroupLayout`].
     GroupHeader(usize),
-    /// 行の中の列セル。
+    /// A column cell inside a row.
     Cell { row: usize, column: usize },
 }
 
-/// ランタイム ID の種別タグ。要素の種類ごとに別の名前空間にする。
+/// The kind tag of a runtime ID. Each kind of element gets its own namespace.
 const KIND_HEADER: i32 = 1;
-/// [`KIND_HEADER`] の項目版。
+/// The item version of [`KIND_HEADER`].
 const KIND_HEADER_ITEM: i32 = 2;
-/// 行。
+/// A row.
 const KIND_ROW: i32 = 3;
-/// セル。
+/// A cell.
 const KIND_CELL: i32 = 4;
-/// グループ見出し（#1292）。
+/// A group heading (#1292).
 const KIND_GROUP: i32 = 5;
 
 impl Element {
-    /// UIA のランタイム ID を組み立てる。ルートは `None`（ホストの HWND ベース ID を使う）。
+    /// Builds the UIA runtime ID. The root is `None` (it uses the host's HWND-based ID).
     ///
-    /// 先頭の [`UiaAppendRuntimeId`] は「この配列の前にホスト（HWND）の ID を継ぎ足せ」という
-    /// 予約値。これを付けないと別ウィンドウの同じ行と ID が衝突する。
+    /// The leading [`UiaAppendRuntimeId`] is a reserved value meaning "append the host's (HWND)
+    /// ID in front of this array". Without it, the ID would collide with the same row of another
+    /// window.
     ///
-    /// 要素には**自分の意味が変わり得る軸の世代**を混ぜる（[`Generation`]）。行は並びの世代、
-    /// ヘッダー項目は列構成の世代、セルは両方。これを入れないと「別のものなのに同じ ID」になり、
-    /// クライアントは同一要素だと信じて操作してしまう。混ぜておけば、指す先が変わった時点で ID が
-    /// 変わり、UIA からは別の要素として扱われる（併せて `Generation` の突き合わせが古い
-    /// プロバイダーを無効化する）。
+    /// The element mixes in **the generation of the axes on which its meaning can change**
+    /// ([`Generation`]): a row the generation of the order, a header item the generation of the
+    /// column layout, a cell both. Without this, "different things would have the same ID", and
+    /// the client would operate them believing they are the same element. With it mixed in, the
+    /// ID changes at the moment what it points at changes, and UIA treats it as a different
+    /// element (in addition, the matching of `Generation` invalidates stale providers).
     pub(super) fn runtime_id(self, generation: Generation) -> Option<Vec<i32>> {
         let rows = generation.rows_tag();
         let cols = generation.columns_tag();
@@ -118,13 +127,14 @@ impl Element {
         Some(id)
     }
 
-    /// この要素の意味が、行の並び・列構成のどちらに依存するか。
+    /// On which of the row order and the column layout the meaning of this element depends.
     ///
-    /// プロバイダーはこの軸だけを突き合わせる。関係の無い軸まで見ると、列を 1 つ隠しただけで
-    /// 全行の要素が無効になるといった過剰な作り直しが起きる。
+    /// A provider matches only these axes. Looking at unrelated axes as well causes excessive
+    /// rebuilding, such as every row's element becoming invalid just because one column was
+    /// hidden.
     pub(super) fn depends_on(self) -> Depends {
         match self {
-            // ルートはウィンドウそのもの。どちらでも意味が変わらない。
+            // The root is the window itself. Its meaning changes with neither.
             Element::Root => Depends {
                 rows: false,
                 columns: false,
@@ -133,7 +143,8 @@ impl Element {
                 rows: false,
                 columns: true,
             },
-            // 見出しも行の並びと一緒に作り直される（グループ基準の変更・畳み替え）。
+            // A heading is rebuilt together with the row order (changing the group criterion,
+            // toggling collapse).
             Element::Row(_) | Element::GroupHeader(_) => Depends {
                 rows: true,
                 columns: false,
@@ -146,27 +157,29 @@ impl Element {
     }
 }
 
-/// 要素の意味がどの軸に依存するか（[`Element::depends_on`]）。
+/// On which axes the meaning of an element depends ([`Element::depends_on`]).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct Depends {
     pub rows: bool,
     pub columns: bool,
 }
 
-/// 要素の意味を決める 2 つの版数。
+/// The two version numbers that decide the meaning of an element.
 ///
-/// - `rows`: 行の並び（`SelectionManager::structure_epoch`）。並べ替え・フィルター・同件数の
-///   差し替えで、同じ表示順インデックスが別の項目を指すようになる。
-/// - `columns`: 列構成（`column_signature`）。可視カラムの切替（#836）や「場所」列（#653）の
-///   増減で、同じ列番号が別の列を指すようになる。
+/// - `rows`: the row order (`SelectionManager::structure_epoch`). A sort, a filter or a swap to
+///   the same count makes the same display index point at a different item.
+/// - `columns`: the column layout (`column_signature`). Switching the visible columns (#836) or
+///   adding or removing the "Location" column (#653) makes the same column number point at a
+///   different column.
 ///
-/// プロバイダーは生成時の値を覚えておき、呼ばれるたびに現在の値と突き合わせる。これで
-/// 「並べ替え後に古い要素を操作して別のファイルを開く」「列を隠した後に古いセルが別の列の値を
-/// 返す」を防ぐ。
+/// A provider remembers the values from its creation and matches them against the current values
+/// on every call. This prevents "operating a stale element after a sort and opening a different
+/// file" and "a stale cell returning the value of a different column after a column was hidden".
 ///
-/// 安定 ID による再解決は採らない。`ItemModel::visible_index_of` は線形走査で、数万件の
-/// フォルダーでは 1 要素あたり O(n) になって走査全体が O(n²) に落ちる。ツリーモデルはそもそも
-/// `ItemModel::stable_id` を上書きしていない（既定の表示順インデックスが返る）。
+/// Re-resolution by stable ID is not adopted. `ItemModel::visible_index_of` is a linear scan, so
+/// in a folder of tens of thousands of items it costs O(n) per element and the whole walk drops
+/// to O(n²). The tree model does not override `ItemModel::stable_id` in the first place (the
+/// default display index is returned).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct Generation {
     rows: u64,
@@ -178,59 +191,64 @@ impl Generation {
         Generation { rows, columns }
     }
 
-    /// `other` が `depends` の軸で `self` と一致するか。
+    /// Whether `other` matches `self` on the axes of `depends`.
     pub(super) fn matches(self, other: Generation, depends: Depends) -> bool {
         (!depends.rows || self.rows == other.rows)
             && (!depends.columns || self.columns == other.columns)
     }
 
-    /// ランタイム ID へ混ぜる値。`i32` へ畳むので巡回するが、区別が要るのは隣り合う世代だけ
-    /// なので実害は無い。
+    /// The value mixed into the runtime ID. It wraps around because it is narrowed to `i32`, but
+    /// only adjacent generations need to be told apart, so there is no real harm.
     fn rows_tag(self) -> i32 {
         self.rows as u32 as i32
     }
 
-    /// [`Self::rows_tag`] の列構成版。
+    /// The column-layout version of [`Self::rows_tag`].
     fn columns_tag(self) -> i32 {
         self.columns as u32 as i32
     }
 }
 
 // ============================================================
-// 木の形
+// The shape of the tree
 // ============================================================
 
-/// 木の形を決める材料。`ViewState` から都度採る（保持しない）。
+/// The material that decides the shape of the tree. It is taken from the `ViewState` each time
+/// (not held).
 ///
-/// グループ行構成（#1292）はビューが持つものを借りる。数万件のフォルダーでは走査 1 回ごとに
-/// 複製すると効かないコストになるので、`ViewState` を読んでいる間に木を辿らせる。
+/// The group row layout (#1292) is borrowed from what the view holds. In a folder of tens of
+/// thousands of items, copying it on every walk would be an unaffordable cost, so the tree is
+/// walked while the `ViewState` is being read.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct Shape<'a> {
-    /// 表示中のアイテム件数（見出しは含まない）。
+    /// The number of items being displayed (headings not included).
     pub count: usize,
-    /// 列数。列を公開しないモードでは 0。
+    /// The number of columns. 0 in modes that do not expose columns.
     pub columns: usize,
-    /// グループ行構成。グループ化していない・見出しを持たない幾何では `None`。
+    /// The group row layout. `None` when not grouped, or in a geometry that has no headings.
     pub groups: Option<&'a GroupLayout>,
 }
 
 impl<'a> Shape<'a> {
-    /// 列（ヘッダー項目とセル）を公開する形か。
+    /// Whether it is a shape that exposes columns (header items and cells).
     pub(super) fn has_columns(&self) -> bool {
         self.columns > 0
     }
 
-    /// 見出しを含めた行数。Root の子（列ヘッダーを除く）の数でもある。
+    /// The number of rows including headings. It is also the number of Root's children (column
+    /// headers excluded).
     pub(super) fn total_rows(&self) -> usize {
         self.groups.map_or(self.count, |g| g.total_rows())
     }
 
-    /// `ViewState` の値からこのモードで意味のある形を作る。
+    /// Builds, from the values of the `ViewState`, the shape that is meaningful in this mode.
     ///
-    /// `columns` は [`mode_has_columns`] が真のときだけ効き、それ以外は 0 に畳む。判定をここ 1 箇所へ
-    /// 閉じ込めることで、木を辿る側（[`navigate`]）はモードを知らずに済む。グループ行構成は
-    /// **読み上げ順**（見出しとアイテムを 1 列に並べた順）で、詳細表示でもグリッド（#1291）でも
-    /// 同じ形なのでそのまま受け取る。画面上の配置がグリッドで多列になっても、木の形は変わらない。
+    /// `columns` takes effect only when [`mode_has_columns`] is true, and otherwise is reduced to
+    /// 0. Confining the decision to this one place lets the side that walks the tree
+    /// ([`navigate`]) not know the mode. The group row layout is in **reading order** (headings
+    /// and items lined up in one column) and has the same shape in the Details view and the grid
+    /// (#1291), so it is taken as is. Even when the on-screen arrangement becomes multi-column in
+    /// the grid, the shape of the tree does not change.
     pub(super) fn new(
         mode: ViewMode,
         count: usize,
@@ -245,7 +263,7 @@ impl<'a> Shape<'a> {
         }
     }
 
-    /// 行番号 `row` に居る要素。範囲外なら `None`。
+    /// The element at row number `row`. `None` if out of range.
     fn element_at_row(&self, row: usize) -> Option<Element> {
         match self.groups {
             None => (row < self.count).then_some(Element::Row(row)),
@@ -256,23 +274,25 @@ impl<'a> Shape<'a> {
         }
     }
 
-    /// 要素が占める行番号。行を占めない要素（ルート・列ヘッダー・セル）は `None`。
+    /// The row number an element occupies. Elements that occupy no row (the root, column headers,
+    /// cells) give `None`.
     fn row_of_element(&self, element: Element) -> Option<usize> {
         match (element, self.groups) {
             (Element::Row(index), None) => Some(index),
             (Element::Row(index), Some(groups)) => Some(groups.row_of_index(index)),
-            // グループ化していないビューに見出しは存在しない。
+            // A view that is not grouped has no headings.
             (Element::GroupHeader(g), Some(groups)) => groups.header_row(g),
             _ => None,
         }
     }
 }
 
-/// このモードが列（ヘッダー項目・セル）を持つか。
+/// Whether this mode has columns (header items, cells).
 ///
-/// List だけが表形式で、Tree は名前 1 列・Grid は列そのものが無い（`build_tree_metrics` /
-/// `build_grid_metrics`）。ツリーの名前列をセルとして公開すると行の名前と同じ値が 2 度並ぶので、
-/// 列数ではなくモードで決める。
+/// Only List is tabular; Tree has a single Name column and Grid has no columns at all
+/// (`build_tree_metrics` / `build_grid_metrics`). Exposing the tree's Name column as cells would
+/// line up the same value as the row's name twice, so this is decided by the mode rather than by
+/// the number of columns.
 pub(super) fn mode_has_columns(mode: ViewMode) -> bool {
     match mode {
         ViewMode::List => true,
@@ -280,17 +300,17 @@ pub(super) fn mode_has_columns(mode: ViewMode) -> bool {
     }
 }
 
-/// `from` から `direction` へ辿った先の要素。行き先が無ければ `None`。
+/// The element reached by walking from `from` in `direction`. `None` if there is no destination.
 ///
-/// ルートの親は返さない（UIA はホストプロバイダー経由でウィンドウへ辿る）。列を持たないモードでは
-/// ヘッダー系の要素を一切返さない——モード切替後も古いプロバイダーを握り続けるクライアントが
-/// いるため、ヘッダーから辿る場合も同じ判定を通す。
+/// The root's parent is not returned (UIA walks to the window via the host provider). In modes
+/// that have no columns, no header-type element is returned at all — some clients keep holding a
+/// stale provider after a mode switch, so walking from a header goes through the same decision.
 pub(super) fn navigate(
     shape: &Shape,
     from: Element,
     direction: NavigateDirection,
 ) -> Option<Element> {
-    /// ルートの最初の子。ヘッダーがあればヘッダー、無ければ先頭行。
+    /// The first child of the root: the header if there is one, otherwise the first row.
     fn first_child_of_root(shape: &Shape) -> Option<Element> {
         if shape.has_columns() {
             Some(Element::Header)
@@ -299,14 +319,16 @@ pub(super) fn navigate(
         }
     }
 
-    /// 行を占める要素（行・グループ見出し）の兄弟。行番号を ±1 して読み替える。
+    /// A sibling of an element that occupies a row (a row, a group heading). The row number is
+    /// shifted by ±1 and reinterpreted.
     fn sibling(shape: &Shape, from: Element, direction: NavigateDirection) -> Option<Element> {
         let row = shape.row_of_element(from)?;
         match direction {
             NavigateDirection_NextSibling => shape.element_at_row(row + 1),
             NavigateDirection_PreviousSibling => match row.checked_sub(1) {
                 Some(prev) => shape.element_at_row(prev),
-                // 先頭行の前はヘッダー（ヘッダーもルートの子なので兄弟として繋がる）。
+                // Before the first row comes the header (the header is also a child of the root, so
+                // it connects as a sibling).
                 None => shape.has_columns().then_some(Element::Header),
             },
             _ => None,
@@ -317,14 +339,15 @@ pub(super) fn navigate(
     match from {
         Element::Root => match direction {
             NavigateDirection_FirstChild => first_child_of_root(shape),
-            // 行が 1 件も無いときの最後の子はヘッダー（あれば）。
+            // When there are no rows at all, the last child is the header (if there is one).
             NavigateDirection_LastChild if rows > 0 => shape.element_at_row(rows - 1),
             NavigateDirection_LastChild => shape.has_columns().then_some(Element::Header),
             _ => None,
         },
         Element::Header => match direction {
             NavigateDirection_Parent => Some(Element::Root),
-            // ヘッダーはルートの最初の子。前の兄弟は無く、次は行領域の先頭。
+            // The header is the first child of the root. There is no previous sibling, and the next
+            // is the start of the row area.
             NavigateDirection_NextSibling if rows > 0 => shape.element_at_row(0),
             NavigateDirection_FirstChild if shape.has_columns() => Some(Element::HeaderItem(0)),
             NavigateDirection_LastChild if shape.has_columns() => {
@@ -354,7 +377,8 @@ pub(super) fn navigate(
             }),
             _ => sibling(shape, from, direction),
         },
-        // 見出しは配下の行を含まない（モジュール冒頭「グループ見出しは行の兄弟」）ので子を持たない。
+        // A heading does not contain the rows under it (see "A group heading is a sibling of the
+        // rows" at the top of the module), so it has no children.
         Element::GroupHeader(_) => match direction {
             NavigateDirection_Parent => Some(Element::Root),
             _ => sibling(shape, from, direction),
@@ -375,13 +399,15 @@ pub(super) fn navigate(
 }
 
 // ============================================================
-// コントロール型
+// Control types
 // ============================================================
 
-/// コンテナ自身のコントロール型。ツリーは Tree、一覧（List / Grid）は List。
+/// The control type of the container itself: Tree for the tree, List for the file list (List /
+/// Grid).
 ///
-/// 詳細表示でも `DataGrid` ではなく `List` を名乗る。UIA の仕様上 List は Grid / Table /
-/// Selection / Scroll パターンを持てるので、列を公開するために型を変える必要は無い。
+/// Even the Details view claims `List` rather than `DataGrid`. By the UIA specification List can
+/// have the Grid / Table / Selection / Scroll patterns, so there is no need to change the type in
+/// order to expose columns.
 pub(super) fn container_control_type(mode: ViewMode) -> UIA_CONTROLTYPE_ID {
     match mode {
         ViewMode::Tree => UIA_TreeControlTypeId,
@@ -389,7 +415,7 @@ pub(super) fn container_control_type(mode: ViewMode) -> UIA_CONTROLTYPE_ID {
     }
 }
 
-/// 行のコントロール型。コンテナの型と対で決まる。
+/// The control type of a row. It is decided as a pair with the container's type.
 pub(super) fn item_control_type(mode: ViewMode) -> UIA_CONTROLTYPE_ID {
     match mode {
         ViewMode::Tree => UIA_TreeItemControlTypeId,
@@ -397,35 +423,37 @@ pub(super) fn item_control_type(mode: ViewMode) -> UIA_CONTROLTYPE_ID {
     }
 }
 
-/// 要素のコントロール型。行・コンテナはモードで決まる。
+/// The control type of an element. Rows and the container are decided by the mode.
 pub(super) fn control_type(mode: ViewMode, element: Element) -> UIA_CONTROLTYPE_ID {
     match element {
         Element::Root => container_control_type(mode),
         Element::Header => UIA_HeaderControlTypeId,
         Element::HeaderItem(_) => UIA_HeaderItemControlTypeId,
         Element::Row(_) => item_control_type(mode),
-        // グループ見出し（#1292）。名前（ラベルと件数）と ExpandCollapse を持つ区切り。
+        // A group heading (#1292). A divider with a name (label and count) and ExpandCollapse.
         Element::GroupHeader(_) => UIA_GroupControlTypeId,
-        // セルは値を読ませるだけの要素。
+        // A cell is an element that only has its value read.
         Element::Cell { .. } => UIA_TextControlTypeId,
     }
 }
 
-/// 支援技術の「コンテンツビュー」に出す要素か。
+/// Whether an element appears in assistive technology's "content view".
 ///
-/// 列ヘッダーは表の**構造**であって中身ではない（UIA の Header / HeaderItem コントロール型は
-/// `IsContentElement = false` が規約）。コンテンツとして出すと、一覧を読み進めるたびに列名が
-/// 項目として読み上げられる。コントロールビューには残るので、`GetColumnHeaders` から辿る経路や
-/// 「どの列の値か」の解決には影響しない。
+/// Column headers are the **structure** of the table, not its contents (the convention for the
+/// Header / HeaderItem control types of UIA is `IsContentElement = false`). Exposing them as
+/// content would make the column names read aloud as items every time you read on through the
+/// list. They remain in the control view, so the route walked from `GetColumnHeaders` and the
+/// resolution of "which column the value belongs to" are not affected.
 pub(super) fn is_content_element(element: Element) -> bool {
     !matches!(element, Element::Header | Element::HeaderItem(_))
 }
 
-/// キーボードフォーカスを受け取れる要素か。
+/// Whether an element can receive the keyboard focus.
 ///
-/// フォーカスの単位はビュー自身・行・グループ見出しだけ。列ヘッダーとセルは Tab でも矢印でも
-/// 到達できないので、立てると支援技術が「そこへフォーカスを移せる」と誤解して行き止まりを作る。
-/// 見出しには ← で実際に到達できる（#1292）。
+/// The units of focus are only the view itself, rows and group headings. Column headers and cells
+/// cannot be reached by Tab or by the arrow keys, so setting it would make assistive technology
+/// misunderstand that "the focus can be moved there" and create a dead end. A heading can
+/// actually be reached with ← (#1292).
 pub(super) fn is_keyboard_focusable(element: Element) -> bool {
     matches!(
         element,
@@ -433,16 +461,18 @@ pub(super) fn is_keyboard_focusable(element: Element) -> bool {
     )
 }
 
-/// 行の補足情報（種類・サイズ・更新日時）を `FullDescription` として載せるか。
+/// Whether to put the supplementary information of a row (type, size, modified time) in as
+/// `FullDescription`.
 ///
-/// 列を公開するモード（List）では載せない。同じ値が列セルとしても並ぶため、載せると支援技術が
-/// 行の説明と各セルで二重に読み上げる。セルの無い Tree / Grid では、MSAA の `accDescription` と
-/// 同じ内容をここへ入れて情報量を揃える。
+/// It is not put in the mode that exposes columns (List). The same values also line up as column
+/// cells, so putting them in would make assistive technology read them twice, once in the row's
+/// description and once in each cell. In Tree / Grid, which have no cells, the same content as
+/// MSAA's `accDescription` is put in here to equalize the amount of information.
 pub(super) fn wants_full_description(mode: ViewMode) -> bool {
     !mode_has_columns(mode)
 }
 
-/// 展開状態。展開し得ないノード（ファイル）は `LeafNode`。
+/// The expand state. A node that cannot expand (a file) is `LeafNode`.
 pub(super) fn expand_collapse_state(expandable: bool, expanded: bool) -> ExpandCollapseState {
     if !expandable {
         ExpandCollapseState_LeafNode
@@ -454,10 +484,11 @@ pub(super) fn expand_collapse_state(expandable: bool, expanded: bool) -> ExpandC
 }
 
 // ============================================================
-// スクロール
+// Scrolling
 // ============================================================
 
-/// 縦スクロール率（0.0〜100.0）。スクロールできないなら [`UIA_ScrollPatternNoScroll`]。
+/// The vertical scroll percentage (0.0 to 100.0). [`UIA_ScrollPatternNoScroll`] if it cannot
+/// scroll.
 pub(super) fn scroll_percent(offset: i32, max_offset: i32) -> f64 {
     if max_offset <= 0 {
         return UIA_ScrollPatternNoScroll;
@@ -465,9 +496,9 @@ pub(super) fn scroll_percent(offset: i32, max_offset: i32) -> f64 {
     (offset.clamp(0, max_offset) as f64 / max_offset as f64) * 100.0
 }
 
-/// ビューポートがコンテンツ全体に占める割合（0.0〜100.0）。
+/// The proportion of the whole content that the viewport covers (0.0 to 100.0).
 ///
-/// コンテンツが空、またはビューポートに収まりきるなら 100（全部見えている）。
+/// If the content is empty or fits entirely in the viewport, 100 (everything is visible).
 pub(super) fn view_size_percent(viewport: i32, content: i32) -> f64 {
     if content <= 0 {
         return 100.0;
@@ -475,11 +506,11 @@ pub(super) fn view_size_percent(viewport: i32, content: i32) -> f64 {
     ((viewport.max(0) as f64 / content as f64) * 100.0).min(100.0)
 }
 
-/// `SetScrollPercent` の要求値をスクロールオフセット（px）へ写す。
+/// Maps the requested value of `SetScrollPercent` to a scroll offset (px).
 ///
-/// [`UIA_ScrollPatternNoScroll`] は「この軸は変えない」の意味なので `None`。範囲外の百分率も
-/// `None` を返し、呼び出し側が `E_INVALIDARG` にする（黙って丸めると、クライアントは要求が通ったと
-/// 解釈する）。
+/// [`UIA_ScrollPatternNoScroll`] means "leave this axis unchanged", so `None`. A percentage out of
+/// range also returns `None`, and the caller turns it into `E_INVALIDARG` (if it were silently
+/// rounded, the client would interpret the request as accepted).
 pub(super) fn offset_for_percent(percent: f64, max_offset: i32) -> Option<i32> {
     if percent == UIA_ScrollPatternNoScroll || !(0.0..=100.0).contains(&percent) {
         return None;
@@ -487,7 +518,8 @@ pub(super) fn offset_for_percent(percent: f64, max_offset: i32) -> Option<i32> {
     Some(((percent / 100.0) * max_offset as f64).round() as i32)
 }
 
-/// `Scroll` の刻みをスクロールオフセットの差分（px）へ写す。未知の刻みは `None`。
+/// Maps a step of `Scroll` to a difference of the scroll offset (px). An unknown step gives
+/// `None`.
 pub(super) fn scroll_delta(amount: ScrollAmount, row_height: i32, page_height: i32) -> Option<i32> {
     match amount {
         ScrollAmount_NoAmount => Some(0),
@@ -503,30 +535,32 @@ pub(super) fn scroll_delta(amount: ScrollAmount, row_height: i32, page_height: i
 mod tests {
     use super::*;
 
-    /// 表形式（List）の形。3 行 4 列。グループ化なし。
+    /// The tabular (List) shape. 3 rows, 4 columns. Not grouped.
     fn table() -> Shape<'static> {
         Shape::new(ViewMode::List, 3, 4, None)
     }
 
-    /// 列を持たない形（Tree）。3 行。
+    /// The shape without columns (Tree). 3 rows.
     fn flat() -> Shape<'static> {
         Shape::new(ViewMode::Tree, 3, 1, None)
     }
 
-    /// グループ表示（#1292）の形。`..` が 1 行、3 グループ（2 件 / 折りたたみ / 1 件）で
-    /// アイテム 4 件・見出し 3 行の計 7 行。
+    /// The shape of the grouped display (#1292): one `..` row, 3 groups (2 items / collapsed / 1
+    /// item), for 4 items and 3 heading rows, 7 rows in total.
     ///
-    /// 行の並び: `0=..` `1=見出し0` `2,3=アイテム` `4=見出し1（畳）` `5=見出し2` `6=アイテム`。
+    /// The row order: `0=..` `1=heading 0` `2,3=items` `4=heading 1 (collapsed)` `5=heading 2`
+    /// `6=item`.
     fn grouped_layout() -> GroupLayout {
         GroupLayout::new(1, vec![2, 0, 1])
     }
 
-    /// [`grouped_layout`] を使う表形式（List）の形。
+    /// The tabular (List) shape that uses [`grouped_layout`].
     fn grouped(layout: &GroupLayout) -> Shape<'_> {
         Shape::new(ViewMode::List, layout.item_count(), 4, Some(layout))
     }
 
-    /// 木の全要素（`table()` の形で到達し得るもの）。網羅を要するテストの走査元。
+    /// Every element of the tree (those reachable in the `table()` shape). The source of the scan
+    /// for tests that need exhaustiveness.
     fn all_elements() -> Vec<Element> {
         let mut v = vec![Element::Root, Element::Header];
         v.extend((0..4).map(Element::HeaderItem));
@@ -538,20 +572,20 @@ mod tests {
         v
     }
 
-    /// テスト用の世代（行の並び `rows`、列構成 `columns`）。
+    /// A generation for tests (row order `rows`, column layout `columns`).
     fn generation(rows: u64, columns: u64) -> Generation {
         Generation::new(rows, columns)
     }
 
     #[test]
     fn runtime_ids_are_prefixed_so_the_host_id_is_appended() {
-        // ルートはホスト（HWND）の ID をそのまま使うので自前の ID を持たない。
+        // The root uses the host's (HWND) ID as is, so it has no ID of its own.
         assert_eq!(Element::Root.runtime_id(generation(0, 0)), None);
         for element in all_elements().into_iter().filter(|e| *e != Element::Root) {
             let id = element
                 .runtime_id(generation(0, 0))
-                .expect("ルート以外は ID を持つ");
-            // 先頭を落とすと別ウィンドウの同じ行と ID が衝突する。
+                .expect("everything but the root has an ID");
+            // Dropping the leading value makes the ID collide with the same row of another window.
             assert_eq!(id[0], UiaAppendRuntimeId as i32, "{element:?}");
         }
     }
@@ -565,28 +599,32 @@ mod tests {
             .collect();
         for (i, (a, id_a)) in ids.iter().enumerate() {
             for (b, id_b) in &ids[i + 1..] {
-                assert_ne!(id_a, id_b, "{a:?} と {b:?} のランタイム ID が衝突している");
+                assert_ne!(id_a, id_b, "the runtime IDs of {a:?} and {b:?} collide");
             }
         }
-        // 「0 列目のヘッダー項目」と「行 0」は数字が同じでも別要素＝種別タグで分かれる。
+        // "The header item of column 0" and "row 0" are different elements even with the same
+        // number = they are told apart by the kind tag.
         assert_ne!(
             Element::HeaderItem(0).runtime_id(generation(0, 0)),
             Element::Row(0).runtime_id(generation(0, 0))
         );
     }
 
-    /// 要素の意味が変わる軸を動かしたら ID も変わり、関係の無い軸では変わらないこと。
+    /// The ID changes when an axis on which the element's meaning changes is moved, and does not
+    /// change on an unrelated axis.
     ///
-    /// 変わらないと「別のものなのに同じ ID」になってクライアントが誤操作し、余計に変わると
-    /// 列を 1 つ隠しただけで全行が作り直しになる。
+    /// If it does not change, "different things get the same ID" and the client operates them by
+    /// mistake; if it changes more than needed, hiding just one column makes every row be rebuilt.
     #[test]
     fn runtime_ids_track_exactly_the_axes_the_element_depends_on() {
         let table = [
-            // (要素, 行の並びが変わったら ID も変わる, 列構成が変わったら ID も変わる)
+            // (element, whether the ID changes when the row order changes, whether the ID changes
+            // when the column layout changes)
             (Element::Header, false, true),
             (Element::HeaderItem(1), false, true),
             (Element::Row(5), true, false),
-            // 見出しもグループ基準の切替・畳み替えで意味が変わる（#1292）。
+            // A heading also changes meaning when the group criterion is switched or collapse is
+            // toggled (#1292).
             (Element::GroupHeader(1), true, false),
             (Element::Cell { row: 5, column: 2 }, true, true),
         ];
@@ -595,14 +633,15 @@ mod tests {
             assert_eq!(
                 element.runtime_id(generation(2, 1)) != base,
                 rows_matter,
-                "{element:?}: 行の並びへの追従が期待と違う"
+                "{element:?}: following the row order differs from the expectation"
             );
             assert_eq!(
                 element.runtime_id(generation(1, 2)) != base,
                 columns_matter,
-                "{element:?}: 列構成への追従が期待と違う"
+                "{element:?}: following the column layout differs from the expectation"
             );
-            // `depends_on` と ID の作りが同じ軸を見ていること（片方だけ直す事故を防ぐ）。
+            // `depends_on` and the construction of the ID look at the same axes (to prevent the
+            // accident of fixing only one side).
             assert_eq!(element.depends_on().rows, rows_matter, "{element:?}");
             assert_eq!(element.depends_on().columns, columns_matter, "{element:?}");
         }
@@ -613,19 +652,20 @@ mod tests {
         let created = generation(1, 1);
         let rows_moved = generation(2, 1);
         let columns_changed = generation(1, 2);
-        // 行だけを見る要素は列構成の変化で無効化されない（逆も同じ）。
+        // An element that looks only at rows is not invalidated by a change of the column layout
+        // (and vice versa).
         let rows_only = Element::Row(0).depends_on();
         assert!(!created.matches(rows_moved, rows_only));
         assert!(created.matches(columns_changed, rows_only));
         let columns_only = Element::HeaderItem(0).depends_on();
         assert!(created.matches(rows_moved, columns_only));
         assert!(!created.matches(columns_changed, columns_only));
-        // 両方を見る要素はどちらが動いても無効化される。
+        // An element that looks at both is invalidated whichever moves.
         let both = Element::Cell { row: 0, column: 0 }.depends_on();
         assert!(!created.matches(rows_moved, both));
         assert!(!created.matches(columns_changed, both));
         assert!(created.matches(created, both));
-        // ルートはどちらでも無効化されない（ウィンドウそのもの）。
+        // The root is invalidated by neither (it is the window itself).
         let neither = Element::Root.depends_on();
         assert!(created.matches(rows_moved, neither));
         assert!(created.matches(columns_changed, neither));
@@ -635,9 +675,11 @@ mod tests {
     fn only_the_table_mode_exposes_columns() {
         assert!(table().has_columns());
         assert!(!flat().has_columns());
-        // グリッド（サムネイル）は列を持たない。列数を渡しても畳まれる。
+        // The grid (thumbnails) has no columns. Even if a column count is passed, it is reduced to
+        // 0.
         assert!(!Shape::new(ViewMode::Grid, 3, 4, None).has_columns());
-        // ツリーは名前 1 列を描くが、セルとしては公開しない（行の名前と二重になる）。
+        // The tree draws a single Name column, but does not expose it as cells (it would double
+        // the row's name).
         assert_eq!(Shape::new(ViewMode::Tree, 3, 1, None).columns, 0);
     }
 
@@ -652,12 +694,13 @@ mod tests {
             navigate(&s, Element::Root, NavigateDirection_LastChild),
             Some(Element::Row(2))
         );
-        // 列の無いモードでは先頭の子がそのまま先頭行。
+        // In a mode without columns, the first child is simply the first row.
         assert_eq!(
             navigate(&flat(), Element::Root, NavigateDirection_FirstChild),
             Some(Element::Row(0))
         );
-        // ルートの親・兄弟は返さない（ホストプロバイダー経由でウィンドウへ辿る）。
+        // The root's parent and siblings are not returned (UIA walks to the window via the host
+        // provider).
         for dir in [
             NavigateDirection_Parent,
             NavigateDirection_NextSibling,
@@ -670,7 +713,8 @@ mod tests {
     #[test]
     fn an_empty_table_still_shows_its_header() {
         let empty = Shape::new(ViewMode::List, 0, 4, None);
-        // 0 件でも列は存在する。ヘッダーを隠すと「列が無くなった」ように見える。
+        // Columns exist even with 0 items. Hiding the header would make it look as if "the columns
+        // are gone".
         assert_eq!(
             navigate(&empty, Element::Root, NavigateDirection_FirstChild),
             Some(Element::Header)
@@ -679,7 +723,7 @@ mod tests {
             navigate(&empty, Element::Root, NavigateDirection_LastChild),
             Some(Element::Header)
         );
-        // ヘッダーの次に並ぶデータ行は無い。
+        // There is no data row lined up after the header.
         assert_eq!(
             navigate(&empty, Element::Header, NavigateDirection_NextSibling),
             None
@@ -714,12 +758,13 @@ mod tests {
             navigate(&s, Element::Header, NavigateDirection_PreviousSibling),
             None
         );
-        // 逆向きも繋がっていないと、先頭行から上へ辿ったクライアントがヘッダーを見つけられない。
+        // If the reverse direction is not connected too, a client walking up from the first row
+        // cannot find the header.
         assert_eq!(
             navigate(&s, Element::Row(0), NavigateDirection_PreviousSibling),
             Some(Element::Header)
         );
-        // 列の無いモードでは先頭行の前は何も無い。
+        // In a mode without columns, there is nothing before the first row.
         assert_eq!(
             navigate(&flat(), Element::Row(0), NavigateDirection_PreviousSibling),
             None
@@ -765,7 +810,7 @@ mod tests {
             navigate(&s, Element::HeaderItem(0), NavigateDirection_Parent),
             Some(Element::Header)
         );
-        // ヘッダー項目は末端。
+        // A header item is a leaf.
         assert_eq!(
             navigate(&s, Element::HeaderItem(0), NavigateDirection_FirstChild),
             None
@@ -774,8 +819,9 @@ mod tests {
 
     #[test]
     fn a_stale_header_provider_yields_nothing_after_the_columns_are_gone() {
-        // モード切替（List → Tree）後もクライアントは古いプロバイダーを握り得る。列が無くなった
-        // 木でヘッダー項目を返すと、存在しない要素をクライアントが掴む。
+        // Even after a mode switch (List → Tree), a client may keep holding a stale provider. If a
+        // header item were returned in a tree whose columns are gone, the client would grab an
+        // element that does not exist.
         let s = flat();
         assert_eq!(
             navigate(&s, Element::Header, NavigateDirection_FirstChild),
@@ -823,7 +869,7 @@ mod tests {
             navigate(&s, Element::Row(1), NavigateDirection_LastChild),
             Some(Element::Cell { row: 1, column: 3 })
         );
-        // 列を持たないモードでは行が末端になる。
+        // In a mode without columns, the row is a leaf.
         assert_eq!(
             navigate(&flat(), Element::Row(1), NavigateDirection_FirstChild),
             None
@@ -846,7 +892,8 @@ mod tests {
             navigate(&s, cell, NavigateDirection_PreviousSibling),
             Some(Element::Cell { row: 1, column: 0 })
         );
-        // 行をまたがない（またぐと「表の次の行の先頭」に見えてしまう）。
+        // It does not cross rows (crossing would make it look like "the start of the next row of
+        // the table").
         assert_eq!(
             navigate(
                 &s,
@@ -867,55 +914,59 @@ mod tests {
             navigate(&s, cell, NavigateDirection_Parent),
             Some(Element::Row(1))
         );
-        // セルは末端。
+        // A cell is a leaf.
         assert_eq!(navigate(&s, cell, NavigateDirection_FirstChild), None);
         assert_eq!(navigate(&s, cell, NavigateDirection_LastChild), None);
     }
 
     #[test]
     fn every_element_but_the_root_can_walk_back_to_its_parent() {
-        // 親を返さない要素があると、クライアントは木の途中で上へ辿れなくなる。
+        // If any element does not return a parent, the client can no longer walk up in the middle
+        // of the tree.
         let layout = grouped_layout();
         let s = grouped(&layout);
         for element in all_elements() {
             let parent = navigate(&s, element, NavigateDirection_Parent);
             if element == Element::Root {
-                assert_eq!(parent, None, "ルートの親はホスト側が持つ");
+                assert_eq!(parent, None, "the host side holds the root's parent");
             } else {
-                assert!(parent.is_some(), "{element:?} の親が無い");
+                assert!(parent.is_some(), "{element:?} has no parent");
             }
         }
     }
 
-    // ---- グループ見出し（#1292）----
+    // ---- Group headings (#1292) ----
 
-    /// [`grouped_layout`] の行の並び。ルートの子を先頭から辿ったときに出るべき順序。
+    /// The row order of [`grouped_layout`]. The order that should come out when walking the
+    /// root's children from the start.
     ///
-    /// **走査（`navigate`）とこの期待値は同じ表から引く。** 片方だけ直すと、木を前から辿った
-    /// ときと後ろから辿ったときで別の並びが見える。
+    /// **The walk (`navigate`) and this expectation are drawn from the same table.** Fixing only
+    /// one side would make a different order visible when walking the tree forward and backward.
     const GROUPED_ORDER: &[Element] = &[
-        Element::Row(0),         // `..`（どのグループにも属さない）
-        Element::GroupHeader(0), // 2 件のグループ
+        Element::Row(0),         // `..` (belongs to no group)
+        Element::GroupHeader(0), // the group of 2 items
         Element::Row(1),
         Element::Row(2),
-        Element::GroupHeader(1), // 折りたたみ中＝配下の行は無い
-        Element::GroupHeader(2), // 折りたたみの直後にもう次の見出しが来る
+        Element::GroupHeader(1), // collapsed = no rows under it
+        Element::GroupHeader(2), // right after the collapsed one the next heading comes
         Element::Row(3),
     ];
 
-    /// 見出しは行と同じ並びに交ざり、前からも後ろからも同じ順序で辿れること。
+    /// Headings mix into the same sequence as the rows, and can be walked in the same order
+    /// forward and backward.
     #[test]
     fn group_headers_are_interleaved_with_rows_as_siblings() {
         let layout = grouped_layout();
         let s = grouped(&layout);
-        // ルートの最初の子は列ヘッダー、その次から行の並びが始まる。
+        // The first child of the root is the column header, and the sequence of rows starts after
+        // it.
         assert_eq!(
             navigate(&s, Element::Root, NavigateDirection_FirstChild),
             Some(Element::Header)
         );
         let mut forward = vec![
             navigate(&s, Element::Header, NavigateDirection_NextSibling)
-                .expect("ヘッダーの次は先頭行"),
+                .expect("the first row follows the header"),
         ];
         while let Some(next) = navigate(&s, *forward.last().unwrap(), NavigateDirection_NextSibling)
         {
@@ -923,9 +974,10 @@ mod tests {
         }
         assert_eq!(forward, GROUPED_ORDER);
 
-        // 後ろからも同じ並び。`LastChild` が末尾に一致することも同時に確かめる。
+        // The same order from the back. This also checks at the same time that `LastChild` matches
+        // the end.
         let mut backward =
-            vec![navigate(&s, Element::Root, NavigateDirection_LastChild).expect("最後の子がある")];
+            vec![navigate(&s, Element::Root, NavigateDirection_LastChild).expect("a last child")];
         while let Some(prev) = navigate(
             &s,
             *backward.last().unwrap(),
@@ -933,13 +985,15 @@ mod tests {
         ) {
             backward.push(prev);
         }
-        // 先頭行の前は列ヘッダー（行の並びの外）。そこで打ち切って比べる。
+        // Before the first row comes the column header (outside the sequence of rows). Cut off
+        // there and compare.
         assert_eq!(backward.pop(), Some(Element::Header));
         backward.reverse();
         assert_eq!(backward, GROUPED_ORDER);
     }
 
-    /// 見出しは配下の行を含まない（モジュール冒頭「グループ見出しは行の兄弟」）。
+    /// A heading does not contain the rows under it (see "A group heading is a sibling of the
+    /// rows" at the top of the module).
     #[test]
     fn group_headers_have_no_children() {
         let layout = grouped_layout();
@@ -951,7 +1005,7 @@ mod tests {
             navigate(&s, Element::GroupHeader(0), NavigateDirection_Parent),
             Some(Element::Root)
         );
-        // 行の子はセルのまま（見出しが親に割り込まない）。
+        // The children of a row stay cells (a heading does not cut in as the parent).
         assert_eq!(
             navigate(&s, Element::Row(1), NavigateDirection_Parent),
             Some(Element::Root)
@@ -962,8 +1016,8 @@ mod tests {
         );
     }
 
-    /// グループ化していないビューに見出しは存在しない（古いプロバイダーを握ったまま
-    /// グループ化を解除したクライアントが、見出しから木を辿れないこと）。
+    /// A view that is not grouped has no headings (a client that turned grouping off while
+    /// holding a stale provider cannot walk the tree from a heading).
     #[test]
     fn group_headers_vanish_when_grouping_is_off() {
         let s = table();
@@ -975,7 +1029,7 @@ mod tests {
         ] {
             assert_eq!(navigate(&s, Element::GroupHeader(0), dir), None, "{dir:?}");
         }
-        // 行の並びも従来どおり（見出しが挟まらない）。
+        // The row sequence is also as before (no heading in between).
         assert_eq!(
             navigate(&s, Element::Row(0), NavigateDirection_NextSibling),
             Some(Element::Row(1))
@@ -1011,7 +1065,7 @@ mod tests {
             control_type(ViewMode::List, Element::Cell { row: 0, column: 0 }),
             UIA_TextControlTypeId
         );
-        // グループ見出し（#1292）は表示モードに依らず Group。
+        // A group heading (#1292) is Group regardless of the display mode.
         assert_eq!(
             control_type(ViewMode::List, Element::GroupHeader(0)),
             UIA_GroupControlTypeId
@@ -1020,13 +1074,14 @@ mod tests {
 
     #[test]
     fn only_the_column_headers_are_kept_out_of_the_content_view() {
-        // 列名は表の構造。コンテンツに混ぜると一覧を読み進めるたびに項目として読み上げられる。
+        // Column names are the structure of the table. Mixed into the content, they would be read
+        // aloud as items every time you read on through the list.
         assert!(!is_content_element(Element::Header));
         assert!(!is_content_element(Element::HeaderItem(0)));
         for element in [
             Element::Root,
             Element::Row(0),
-            // 見出しは画面に見えている内容そのもの（#1292）。
+            // A heading is itself content visible on screen (#1292).
             Element::GroupHeader(0),
             Element::Cell { row: 0, column: 0 },
         ] {
@@ -1038,9 +1093,10 @@ mod tests {
     fn only_the_view_its_rows_and_group_headers_take_keyboard_focus() {
         assert!(is_keyboard_focusable(Element::Root));
         assert!(is_keyboard_focusable(Element::Row(3)));
-        // 見出しには ← で到達できる（#1292）。
+        // A heading can be reached with ← (#1292).
         assert!(is_keyboard_focusable(Element::GroupHeader(0)));
-        // 列ヘッダーとセルはキーボードで到達できない。立てると支援技術が行き止まりへ誘導する。
+        // Column headers and cells cannot be reached by keyboard. Setting it would lead assistive
+        // technology into a dead end.
         for element in [
             Element::Header,
             Element::HeaderItem(0),
@@ -1052,9 +1108,11 @@ mod tests {
 
     #[test]
     fn the_detail_text_moves_into_cells_where_cells_exist() {
-        // List はセルが同じ値を持つので行には載せない（二重読み上げになる）。
+        // In List the cells hold the same values, so they are not put on the row (it would be read
+        // twice).
         assert!(!wants_full_description(ViewMode::List));
-        // Tree / Grid はセルが無いので MSAA の accDescription と同じ内容を行へ載せる。
+        // Tree / Grid have no cells, so the same content as MSAA's accDescription is put on the
+        // row.
         assert!(wants_full_description(ViewMode::Tree));
         assert!(wants_full_description(ViewMode::Grid));
     }
@@ -1069,7 +1127,8 @@ mod tests {
             expand_collapse_state(true, false),
             ExpandCollapseState_Collapsed
         );
-        // 展開し得ないノードを Collapsed と言うと「開けば中身がある」と誤解される。
+        // Calling a node that cannot expand Collapsed would be misread as "opening it reveals
+        // contents".
         assert_eq!(
             expand_collapse_state(false, false),
             ExpandCollapseState_LeafNode
@@ -1085,14 +1144,15 @@ mod tests {
         assert_eq!(scroll_percent(0, 200), 0.0);
         assert_eq!(scroll_percent(100, 200), 50.0);
         assert_eq!(scroll_percent(200, 200), 100.0);
-        // 収まりきる（スクロール不能）は 0% ではなく「スクロールしない」の予約値。
+        // Fitting entirely (unable to scroll) is not 0% but the reserved value for "do not
+        // scroll".
         assert_eq!(scroll_percent(0, 0), UIA_ScrollPatternNoScroll);
     }
 
     #[test]
     fn view_size_percent_caps_at_the_whole_content() {
         assert_eq!(view_size_percent(100, 400), 25.0);
-        // ビューポートがコンテンツより大きい＝全部見えている。
+        // The viewport is larger than the content = everything is visible.
         assert_eq!(view_size_percent(500, 400), 100.0);
         assert_eq!(view_size_percent(100, 0), 100.0);
     }
@@ -1102,9 +1162,10 @@ mod tests {
         assert_eq!(offset_for_percent(0.0, 200), Some(0));
         assert_eq!(offset_for_percent(50.0, 200), Some(100));
         assert_eq!(offset_for_percent(100.0, 200), Some(200));
-        // 「この軸は変えない」。丸めて 0 にすると先頭へ飛んでしまう。
+        // "Leave this axis unchanged." Rounding it to 0 would jump to the top.
         assert_eq!(offset_for_percent(UIA_ScrollPatternNoScroll, 200), None);
-        // 範囲外は黙って丸めない（クライアントは要求が通ったと解釈するため）。
+        // Out of range is not silently rounded (because the client would interpret the request as
+        // accepted).
         assert_eq!(offset_for_percent(101.0, 200), None);
         assert_eq!(offset_for_percent(-0.5, 200), None);
     }

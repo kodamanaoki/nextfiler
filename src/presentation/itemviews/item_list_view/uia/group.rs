@@ -1,20 +1,23 @@
-//! グループ見出しのプロバイダー（#1292）。
+//! The provider of a group heading (#1292).
 //!
-//! 見出しは行と同じ並びに交ざる Root の子で、配下の行を**含まない**（[`model`](super::model)
-//! モジュール冒頭「グループ見出しは行の兄弟」）。`ViewState` は持たず、HWND・グループ位置・
-//! 生成時の並びの世代だけを握る（[`uia`](super) モジュール冒頭「遅延生成」）。
+//! A heading is a child of Root that mixes into the same sequence as the rows, and does **not
+//! contain** the rows under it (see "A group heading is a sibling of the rows" at the top of the
+//! [`model`](super::model) module). It does not hold a `ViewState`; it holds only the HWND, the
+//! group position and the order generation from creation (see "Lazy creation" at the top of the
+//! [`uia`](super) module).
 //!
-//! | パターン | 意味 |
+//! | Pattern | Meaning |
 //! | --- | --- |
-//! | ExpandCollapse | 折りたたみ・展開 |
-//! | Invoke | 既定の操作（＝折りたたみ状態の反転） |
-//! | ScrollItem | 画面内へスクロール |
+//! | ExpandCollapse | collapse / expand |
+//! | Invoke | the default operation (= flipping the collapsed state) |
+//! | ScrollItem | scroll into view |
 //!
-//! 折りたたみは利用者操作（見出しのクリック・← キー）と同じ
-//! [`view_ops::reorder_with_selection`] を通す。畳んだグループの項目を選択から落とす作法を
-//! ここへ書き写すと、片方だけ直る。
+//! Collapsing goes through the same [`view_ops::reorder_with_selection`] as a user operation
+//! (clicking a heading, the ← key). Copying the practice of dropping the items of a collapsed
+//! group from the selection into here would leave only one of the two fixed.
 //!
-//! SelectionItem は名乗らない。見出しは選択集合に入らず、ルートの `GetSelection` にも現れない。
+//! SelectionItem is not claimed. A heading does not enter the selection set and does not appear
+//! in the root's `GetSelection` either.
 
 use super::*;
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -29,7 +32,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{IUnknown, implement};
 
-/// グループ位置 `group` の見出し 1 つに対応する UIA プロバイダー。
+/// The UIA provider corresponding to one heading at group position `group`.
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -54,23 +57,25 @@ impl GroupProvider {
 }
 
 impl GroupProvider_Impl {
-    /// この見出しを指す [`Element`]。
+    /// The [`Element`] that points at this heading.
     fn element(&self) -> Element {
         Element::GroupHeader(self.group)
     }
 
-    /// `ViewState` を読んで `f` を適用する。ビューが既に無い・**この見出しが今の木に無い**なら
-    /// `UIA_E_ELEMENTNOTAVAILABLE`。
+    /// Reads the `ViewState` and applies `f`. If the view no longer exists, or **this heading is
+    /// not in the current tree**, `UIA_E_ELEMENTNOTAVAILABLE`.
     ///
-    /// 世代（[`Element::depends_on`](super::model::Element::depends_on)）だけでは足りない。
-    /// **グループ基準の解除は `structure_epoch` を進める経路を必ずしも通らず**、見出しは列構成にも
-    /// 依存しないので、解除前に作られたプロバイダーがそのまま通ってしまう。モデルの `group_spans`
-    /// はビューの幾何と別に更新されるため、素通しすると「木に出ていない見出し」の名前が読め、
-    /// ExpandCollapse / Invoke / SetFocus まで成功する——どこにも見えない要素を畳んだり、
-    /// そこへフォーカスを置けたりする。
+    /// The generation ([`Element::depends_on`](super::model::Element::depends_on)) alone is not
+    /// enough. **Turning off the group criterion does not necessarily go through the route that
+    /// advances `structure_epoch`**, and a heading does not depend on the column layout either, so
+    /// a provider created before the turn-off would pass as is. The model's `group_spans` is
+    /// updated separately from the view's geometry, so passing straight through would let the name
+    /// of a "heading that is not in the tree" be read, and even ExpandCollapse / Invoke / SetFocus
+    /// succeed — collapsing an element that is visible nowhere, or putting the focus on it.
     ///
-    /// そこで**幾何が見出しを持つこと**（`Layouter::group_layout`。グループ解除では `None`。
-    /// 表示モードは詳細・グリッドとも持つ。#1291）と**グループが実在すること**を毎回ここで確かめる。
+    /// So it is checked here every time that **the geometry has headings**
+    /// (`Layouter::group_layout`; `None` when grouping is turned off. Both the Details view and
+    /// the grid have them, #1291) and that **the group actually exists**.
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -87,7 +92,8 @@ impl GroupProvider_Impl {
         })
     }
 
-    /// 折りたたみを `collapsed` へ揃える。既にその状態なら何もしない。
+    /// Aligns the collapsed state to `collapsed`. If it is already in that state, nothing is
+    /// done.
     fn set_collapsed(&self, collapsed: bool) -> windows::core::Result<()> {
         let group = self.group;
         let changed = self.with_state(|state| Ok(span_of(state, group)?.collapsed != collapsed))?;
@@ -97,12 +103,12 @@ impl GroupProvider_Impl {
         self.toggle()
     }
 
-    /// 折りたたみ状態を反転する。利用者操作と同じ経路（モジュール冒頭）。
+    /// Flips the collapsed state. The same route as a user operation (top of the module).
     fn toggle(&self) -> windows::core::Result<()> {
         let hwnd = self.hwnd;
         let group = self.group;
-        // 存在確認は借用の中で済ませ、実際の変更は借用を手放してから行う
-        // （`reorder_with_selection` が自分で `ViewState` を取り直す）。
+        // The existence check is finished inside the borrow, and the actual change is made after
+        // releasing the borrow (`reorder_with_selection` re-takes the `ViewState` by itself).
         self.with_state(|_| Ok(()))?;
         view_ops::reorder_with_selection(hwnd, |model| model.toggle_group_collapsed(group));
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
@@ -110,7 +116,7 @@ impl GroupProvider_Impl {
     }
 }
 
-/// グループ `g` の定義。範囲外なら `E_INVALIDARG`。
+/// The definition of group `g`. Out of range gives `E_INVALIDARG`.
 fn span_of(
     state: &ViewState,
     g: usize,
@@ -144,14 +150,14 @@ impl IRawElementProviderSimple_Impl for GroupProvider_Impl {
         let element = self.element();
         self.with_state(|state| {
             Ok(match propertyid {
-                // 画面に描いているのと同じ「ラベル (件数)」（`group_header_text`）。
+                // "label (count)", the same as drawn on screen (`group_header_text`).
                 UIA_NamePropertyId => variant_string(&group_header_text(span_of(state, group)?)),
                 other => common_property(hwnd, state, element, other),
             })
         })
     }
 
-    /// 見出しはウィンドウを持たない。ホストプロバイダーはルートだけが返す。
+    /// A heading has no window. Only the root returns a host provider.
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
         Err(no_value())
     }
@@ -163,7 +169,8 @@ impl IRawElementProviderFragment_Impl for GroupProvider_Impl {
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
         let element = self.element();
-        // `Shape` はビューのグループ行構成を借りるので、走査も借用の中で済ませる。
+        // `Shape` borrows the view's group row layout, so the walk is also finished inside the
+        // borrow.
         let target = self.with_state(|state| {
             model::navigate(&shape_of(state), element, direction).ok_or_else(no_value)
         })?;
@@ -190,7 +197,7 @@ impl IRawElementProviderFragment_Impl for GroupProvider_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    /// キーボードフォーカスをこの見出しへ移す。ビュー自身のフォーカスも取る。
+    /// Moves the keyboard focus to this heading. The view itself takes the focus too.
     fn SetFocus(&self) -> windows::core::Result<()> {
         let group = self.group;
         self.with_state(|state| {
@@ -218,7 +225,7 @@ impl IExpandCollapseProvider_Impl for GroupProvider_Impl {
         self.set_collapsed(true)
     }
 
-    /// 見出しは必ず展開・折りたたみのどちらかで、`LeafNode` にはならない。
+    /// A heading is always either expanded or collapsed, and never `LeafNode`.
     fn ExpandCollapseState(&self) -> windows::core::Result<ExpandCollapseState> {
         let group = self.group;
         self.with_state(|state| {
@@ -231,7 +238,7 @@ impl IExpandCollapseProvider_Impl for GroupProvider_Impl {
 }
 
 impl IInvokeProvider_Impl for GroupProvider_Impl {
-    /// 既定の操作は折りたたみ状態の反転（見出しのクリックと同じ）。
+    /// The default operation is flipping the collapsed state (the same as clicking a heading).
     fn Invoke(&self) -> windows::core::Result<()> {
         self.toggle()
     }
@@ -249,7 +256,8 @@ impl IScrollItemProvider_Impl for GroupProvider_Impl {
             state.layouter.set_scroll_offset(offset);
             Ok(())
         })?;
-        // 借用を手放してから描画・スクロールバー同期を行う（hover の hit-test でビューを読み返す）。
+        // Release the borrow, then do the painting and the scroll bar sync (the hover hit-test
+        // reads this view back).
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return Err(element_not_available());
         };

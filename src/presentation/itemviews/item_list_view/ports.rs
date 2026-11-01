@@ -1,19 +1,23 @@
-//! アプリ層が依存するプレゼンテーション層ポート（[`ListViewOperation`] / [`TreeViewOperation`]）
-//! の本番実装。いずれもビューの inherent メソッドへ委譲するアダプタ層で、境界で i32↔usize を
-//! 変換する。
+//! The production implementation of the presentation-layer ports that the application layer
+//! depends on ([`ListViewOperation`] / [`TreeViewOperation`]). Both are adapter layers that
+//! delegate to the view's inherent methods, converting i32↔usize at the boundary.
 //!
-//! 委譲壁の削減方針（#888 検討結果）: 純粋転送のマクロ化は可読性を損なうため採らない。i32↔usize
-//! 変換や意味論写像（`is_selected`＝チェック判定 等）を担う正当なアダプタも多く、単純消去は
-//! できない。そこで本体（inherent API）から「ポートアダプタ」関心をファイル分離するに留め、
-//! 本体の見通しを確保する。
+//! Policy for reducing the delegation wall (the result of the #888 study): turning pure
+//! forwarding into a macro is not adopted because it would hurt readability. There are also many
+//! legitimate adapters that carry the i32↔usize conversion or a semantic mapping (`is_selected` =
+//! the check decision, and so on), so they cannot simply be eliminated. So we only separate the
+//! "port adapter" concern from the body (the inherent API) into its own file, to keep the body
+//! easy to survey.
 
 use super::*;
 
-/// アプリ層が依存するプレゼンテーション層ポート [`ListViewOperation`] の本番実装。
+/// The production implementation of the presentation-layer port [`ListViewOperation`] that the
+/// application layer depends on.
 ///
-/// 既存の i32 インデックス語彙とビューの `usize` を境界で変換する。意味論は二系統:
-/// `is_selected` は **チェック判定**（ファイル操作の対象集合）へ、
-/// `set_selected_item` 等は **ハイライト選択／フォーカス**へ写像する。
+/// It converts between the existing i32 index vocabulary and the view's `usize` at the boundary.
+/// The semantics have two systems: `is_selected` maps to the **check decision** (the
+/// file-operation target set), and `set_selected_item` and the like map to the **highlighted
+/// selection / focus**.
 impl crate::presentation::components::specs::ListViewOperation for ItemListView {
     fn get_handle(&self) -> HWND {
         self.get_handle()
@@ -28,7 +32,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
         self.set_visible(visible);
     }
     fn set_columns(&self, _theme: &Theme) {
-        // 列定義・ラベルはビューが現在の DPI・ロケールから作るため theme は使わない。
+        // The view builds the column definitions and labels from the current DPI and locale, so the
+        // theme is not used.
         self.set_columns();
     }
     fn update_column_headers(&self, _theme: &Theme) {
@@ -169,7 +174,7 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
         self.item_count() as i32
     }
     fn is_selected(&self, index: i32) -> bool {
-        // ネイティブ LV と同じく、`is_selected` はチェック状態を表す。
+        // As with the native LV, `is_selected` expresses the check state.
         index >= 0 && self.is_checked(index as usize)
     }
     fn toggle_selection(&self, index: i32) {
@@ -220,7 +225,8 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
         self.clear_selection_and_focus();
     }
     fn apply_theme(&self, theme: &Theme, _font: HFONT) {
-        // フォントはビューが theme から自前生成・破棄するため引数は使わない。
+        // The view creates and destroys the font from the theme by itself, so the argument is not
+        // used.
         self.apply_theme(theme);
     }
     fn set_inactive_dim(&self, alpha: u8) {
@@ -406,10 +412,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
 }
 
-/// アプリ層が依存するプレゼンテーション層ポート [`TreeViewOperation`] の本番実装（tree モード）。
+/// The production implementation of the presentation-layer port [`TreeViewOperation`] that the
+/// application layer depends on (tree mode).
 ///
-/// ネイティブ TreeView の HTREEITEM 語彙に代わり、安定なノードハンドル（`TreeItemModel` の
-/// アリーナ index）でツリーを駆動する。各メソッドは同名の inherent メソッドへ委譲する。
+/// In place of the HTREEITEM vocabulary of the native TreeView, it drives the tree with stable
+/// node handles (the arena index of `TreeItemModel`). Each method delegates to the inherent method
+/// of the same name.
 impl crate::presentation::components::specs::TreeViewOperation for ItemListView {
     fn get_handle(&self) -> HWND {
         self.get_handle()

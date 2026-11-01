@@ -1,20 +1,24 @@
-//! 列ヘッダー（帯と各項目）のプロバイダー（#1223）。
+//! The provider of column headers (the band and each item) (#1223).
 //!
-//! ヘッダーを要素として公開するのは、`ITableProvider::GetColumnHeaders` /
-//! `ITableItemProvider::GetColumnHeaderItems` が**ヘッダー要素そのもの**を返す契約だから。ここが
-//! 空だと Table パターンを名乗っても支援技術は列に名前を付けられず、「12 KB」がどの列の値か
-//! 分からないまま読み上げられる（[`cell`](super::cell) モジュール冒頭）。
+//! The header is exposed as an element because `ITableProvider::GetColumnHeaders` /
+//! `ITableItemProvider::GetColumnHeaderItems` have a contract to return **the header elements
+//! themselves**. If these are empty, then even while claiming the Table pattern, assistive
+//! technology cannot give columns names, and "12 KB" is read aloud without saying which column the
+//! value belongs to (see the top of the [`cell`](super::cell) module).
 //!
-//! 列ヘッダーはクリックでソートを切り替えられるが、Invoke パターンは公開しない。ヘッダーの
-//! クリックは「押す」ではなく「昇順・降順を切り替える」で、押すたびに意味が変わるため、押す前に
-//! どうなるかを説明できない。
+//! A column header can switch the sort by a click, but the Invoke pattern is not exposed. Clicking
+//! a header is not "press" but "toggle ascending / descending", and its meaning changes with each
+//! press, so what will happen cannot be described before pressing.
 //!
-//! 帯（[`HeaderProvider`]）と項目（[`HeaderItemProvider`]）は名前の決め方だけが違い、残りは
-//! 同型。UIA は要素 1 つにつきプロバイダー 1 つを要求するので型は分けざるを得ないが、中身は
-//! このモジュールの自由関数へ寄せて 1 か所にしてある。
+//! The band ([`HeaderProvider`]) and the item ([`HeaderItemProvider`]) differ only in how the name
+//! is decided and are otherwise of the same shape. UIA requires one provider per element, so the
+//! types have to be separate, but the contents are gathered into the free functions of this module
+//! in one place.
 //!
-//! どちらも生成時の**列構成の世代**を握る。可視カラムの切替（#836）や「場所」列（#653）の増減で
-//! 同じ列番号が別の列を指すようになるため、素通しすると古い `HeaderItem(1)` が別の列名を返す。
+//! Both hold the **column-layout generation** from creation. Switching the visible columns (#836)
+//! or adding or removing the "Location" column (#653) makes the same column number point at a
+//! different column, so passing straight through would make a stale `HeaderItem(1)` return the
+//! name of a different column.
 
 use super::*;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -26,10 +30,11 @@ use windows::Win32::UI::Accessibility::{
 use windows::core::{IUnknown, implement};
 
 // ============================================================
-// 帯と項目に共通の実装
+// Implementation shared by the band and the item
 // ============================================================
 
-/// 名前以外の UIA プロパティ。名前は要素ごとに決め方が違うので呼び出し側で先に処理する。
+/// The UIA properties other than the name. How the name is decided differs per element, so the
+/// caller handles it first.
 fn property(
     hwnd: HWND,
     element: Element,
@@ -41,7 +46,7 @@ fn property(
     })
 }
 
-/// 木を辿る。行き先が無ければ「該当なし」。
+/// Walks the tree. If there is no destination, "not applicable".
 fn navigate(
     hwnd: HWND,
     element: Element,
@@ -54,7 +59,7 @@ fn navigate(
     Ok(fragment_for(hwnd, target))
 }
 
-/// スクリーン座標の矩形。
+/// The rectangle in screen coordinates.
 fn bounds(hwnd: HWND, element: Element, generation: Generation) -> windows::core::Result<UiaRect> {
     let rect = with_generation(hwnd, element, generation, |state| {
         Ok(client_rect_of(state, element))
@@ -62,16 +67,16 @@ fn bounds(hwnd: HWND, element: Element, generation: Generation) -> windows::core
     Ok(bounding_rect(hwnd, rect))
 }
 
-/// ランタイム ID の SAFEARRAY。
+/// The SAFEARRAY of the runtime ID.
 fn runtime_id(element: Element, generation: Generation) -> windows::core::Result<*mut SAFEARRAY> {
     i32_array(&element.runtime_id(generation).ok_or_else(no_value)?)
 }
 
 // ============================================================
-// ヘッダー帯
+// The header band
 // ============================================================
 
-/// 列ヘッダーの帯。個々の見出しを束ねるだけの容器。
+/// The band of column headers. A container that only bundles the individual headers.
 #[implement(IRawElementProviderSimple, IRawElementProviderFragment)]
 pub(super) struct HeaderProvider {
     hwnd: HWND,
@@ -89,7 +94,7 @@ impl IRawElementProviderSimple_Impl for HeaderProvider_Impl {
         Ok(PROVIDER_OPTIONS)
     }
 
-    /// ヘッダーは操作パターンを持たない（クリックの意味はモジュール冒頭）。
+    /// The header has no operation patterns (the meaning of a click is at the top of the module).
     fn GetPatternProvider(&self, _patternid: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
         Err(no_value())
     }
@@ -126,7 +131,7 @@ impl IRawElementProviderFragment_Impl for HeaderProvider_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    /// ヘッダーはキーボードで到達できない（`IsKeyboardFocusable` も偽）。
+    /// The header cannot be reached by keyboard (`IsKeyboardFocusable` is false too).
     fn SetFocus(&self) -> windows::core::Result<()> {
         Err(no_value())
     }
@@ -137,10 +142,10 @@ impl IRawElementProviderFragment_Impl for HeaderProvider_Impl {
 }
 
 // ============================================================
-// ヘッダー項目
+// Header items
 // ============================================================
 
-/// 列ヘッダーの 1 項目（「名前」「サイズ」など）。
+/// One item of the column header ("Name", "Size", and so on).
 #[implement(IRawElementProviderSimple, IRawElementProviderFragment)]
 pub(super) struct HeaderItemProvider {
     hwnd: HWND,
@@ -163,7 +168,7 @@ impl HeaderItemProvider_Impl {
         Element::HeaderItem(self.column)
     }
 
-    /// 画面に描かれている見出しそのもの（列レジストリ #887 の i18n ラベル）。
+    /// The very header drawn on screen (the i18n label of the column registry, #887).
     fn label(&self) -> windows::core::Result<String> {
         let column = self.column;
         with_generation(self.hwnd, self.element(), self.generation, |state| {
