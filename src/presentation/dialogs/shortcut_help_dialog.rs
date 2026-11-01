@@ -1,27 +1,31 @@
-//! キーボードショートカット一覧（チートシート）ダイアログ（#906、`F1`）。
+//! The keyboard shortcuts list (cheat sheet) dialog (#906, `F1`).
 //!
-//! 表示する中身は一切持たない。行の生成は
-//! [`cheat_sheet::build`](crate::presentation::keyboard::cheat_sheet::build) が束縛テーブルと
-//! コマンドレジストリから組み立て、ここはそれを `SysListView32` へ流し込む「器」だけを担う。
+//! It holds no content to display at all. The rows are built by
+//! [`cheat_sheet::build`](crate::presentation::keyboard::cheat_sheet::build) from the binding table
+//! and the command registry, and this module is only the "container" that pours them into a
+//! `SysListView32`.
 //!
-//! ## 器の選び方
+//! ## Choosing the container
 //!
-//! 他の 19 種と同じく [`DialogHelper::register_and_create_window`] + [`dialog_wnd_proc`] の
-//! 経路に載せる。こうすると `WM_CREATE` の直後に `dialog_theme::apply_to_dialog` が走り、
-//! ダーク（#903）とハイコントラスト（#905）への追随が**この画面のために何も書かずに**付く
-//! （`SysListView32` の暗色化・ヘッダーの `DarkMode_ItemsView` まで込み）。
+//! As with the other 19 kinds, it goes on the route of [`DialogHelper::register_and_create_window`]
+//! + [`dialog_wnd_proc`]. That way `dialog_theme::apply_to_dialog` runs right after `WM_CREATE`,
+//! and following dark mode (#903) and high contrast (#905) comes **without writing anything for
+//! this screen** (including the darkening of the `SysListView32` and the header's
+//! `DarkMode_ItemsView`).
 //!
-//! カテゴリの見出しは ListView の**グループ表示**（`LVM_ENABLEGROUPVIEW`）で出す。見出しを
-//! 「キー列が空のダミー行」で代用すると、行の高さ・選択・キーボード移動が本物の行と同じに
-//! なってしまい、一覧として読みにくい。ただし見出しの**描画だけ**は
-//! [`DialogState::on_listview_custom_draw`] で引き取っている（テーマの色がダークで沈むため。
-//! 理由はそちらの項）。
+//! The category headings are shown with the ListView's **group view** (`LVM_ENABLEGROUPVIEW`). If a
+//! heading were substituted by a "dummy row with an empty key column", the row height, the
+//! selection and the keyboard movement would be the same as for a real row, which makes the list
+//! hard to read. However, **only the drawing** of the headings is taken over by
+//! [`DialogState::on_listview_custom_draw`] (because the theme's color sinks in dark mode; see that
+//! item for the reason).
 //!
-//! ## リサイズ
+//! ## Resizing
 //!
-//! 一覧は 60 行を超えるので `WS_THICKFRAME` で広げられるようにし、[`layout`] 1 か所で
-//! `WM_SIZE` と `WM_DPICHANGED` の両方を賄う。動作列の幅は「クライアント幅 − キー列 − 余白」で
-//! 毎回引き直すので、横に広げた分がそのまま説明文へ回る。
+//! The list exceeds 60 rows, so it can be enlarged with `WS_THICKFRAME`, and a single place,
+//! [`layout`], covers both `WM_SIZE` and `WM_DPICHANGED`. The width of the action column is
+//! recomputed each time as "client width − key column − margin", so whatever width is gained
+//! horizontally goes straight to the description.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -56,48 +60,51 @@ use crate::presentation::dialogs::dialog_theme;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::keyboard::cheat_sheet::{self, ShortcutCategory};
 
-// コントロール ID
+// Control IDs
 const ID_LISTVIEW: i32 = 101;
 const ID_HINT: i32 = 102;
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
 const ALL_CONTROL_IDS: [i32; 3] = [ID_LISTVIEW, ID_HINT, ID_BTN_CLOSE];
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 660;
 const DIALOG_CLIENT_HEIGHT: i32 = 560;
-/// 広げる方向は自由だが、これより小さくすると一覧が読めなくなる。
+/// Enlarging is free, but below this size the list becomes unreadable.
 const MIN_CLIENT_WIDTH: i32 = 480;
 const MIN_CLIENT_HEIGHT: i32 = 320;
 const MARGIN: i32 = 12;
 const HINT_HEIGHT: i32 = 18;
-/// ヒント行と一覧・区切り線の間。
+/// Between the hint line and the list / separator.
 const HINT_GAP: i32 = 8;
 const BUTTON_WIDTH: i32 = 96;
 const BUTTON_HEIGHT: i32 = 30;
-/// 区切り線とボタンの上下パディング。
+/// The padding above and below the buttons, from the separator.
 const BUTTON_BAND_PAD: i32 = 12;
-/// キー列の幅。最長は `Ctrl+Shift+A 〜 Ctrl+Shift+Z`。
+/// The width of the key column. The longest is `Ctrl+Shift+A to Ctrl+Shift+Z`.
 const KEYS_COLUMN_WIDTH: i32 = 210;
-/// 動作列の幅を出すときに縦スクロールバーぶん差し引く量。
+/// The amount subtracted for the vertical scroll bar when working out the width of the action
+/// column.
 const SCROLLBAR_ALLOWANCE: i32 = 24;
 
 fn s(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
 
-/// UTF-16 の NUL 終端バッファ。`LVITEMW` / `LVGROUP` へ渡すあいだ生存させる必要がある。
+/// A NUL-terminated UTF-16 buffer. It must stay alive while it is handed to `LVITEMW` /
+/// `LVGROUP`.
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 struct DialogState {
-    /// 表示する内容。`on_create` で 1 度だけ組み立てる。
+    /// The content to display. Built only once, in `on_create`.
     sheet: Vec<ShortcutCategory>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
-    /// 現在のクライアント高さ（px）。`button_area_top` が区切り線の位置を出すのに使う。
+    /// The current client height (px). `button_area_top` uses it to work out the position of the
+    /// separator.
     client_height: i32,
 }
 
@@ -113,9 +120,9 @@ impl DialogState {
             let _ = InitCommonControlsEx(&icce);
         }
 
-        // 一覧本体。読むだけの表なので、列ヘッダーのクリックソート（`LVS_NOSORTHEADER`）は
-        // 無効にする——カテゴリのグループ表示と並び替えは両立せず、押せるのに何も起きない
-        // ヘッダーになるため。
+        // The list itself. It is a read-only table, so click-sorting on the column header
+        // (`LVS_NOSORTHEADER`) is disabled — the category group view and sorting do not go
+        // together, and the header would be pressable yet do nothing.
         let lv_style = WINDOW_STYLE(
             WS_CHILD.0
                 | WS_VISIBLE.0
@@ -128,7 +135,7 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(lv_style)
-            .rect(MARGIN, MARGIN, 100, 100) // 実寸は layout() が入れる
+            .rect(MARGIN, MARGIN, 100, 100) // layout() fills in the real size
             .id(ID_LISTVIEW)
             .build()?;
 
@@ -150,7 +157,8 @@ impl DialogState {
         Ok(())
     }
 
-    /// 列・グループ・行を一覧へ流し込む。内容は生成時に確定するので 1 度きり。
+    /// Pours the columns, groups and rows into the list. The content is fixed at creation, so this
+    /// happens only once.
     fn populate(&self, window: HWND) {
         let Ok(lv) = (unsafe { GetDlgItem(Some(window), ID_LISTVIEW) }) else {
             return;
@@ -187,7 +195,7 @@ impl DialogState {
             }
         }
 
-        // グループ表示を有効にしてからグループと行を積む。
+        // Enable the group view, then stack the groups and rows.
         unsafe {
             SendMessageW(lv, LVM_ENABLEGROUPVIEW, Some(WPARAM(1)), Some(LPARAM(0)));
         }
@@ -207,7 +215,7 @@ impl DialogState {
                 SendMessageW(
                     lv,
                     LVM_INSERTGROUP,
-                    Some(WPARAM(usize::MAX)), // 末尾へ追加
+                    Some(WPARAM(usize::MAX)), // append at the end
                     Some(LPARAM(&mut group as *mut _ as isize)),
                 );
             }
@@ -255,12 +263,13 @@ impl DialogState {
         }
     }
 
-    /// 区切り線の y（クライアント座標）。ボタン帯の上辺。
+    /// The y of the separator (client coordinates). The top edge of the button band.
     fn separator_y(&self) -> i32 {
         self.client_height - s(BUTTON_BAND_PAD * 2 + BUTTON_HEIGHT, self.dpi)
     }
 
-    /// 現在のクライアントサイズに合わせて子を敷き直す。`WM_SIZE` と `WM_DPICHANGED` の共通経路。
+    /// Lays the children out again for the current client size. The route shared by `WM_SIZE` and
+    /// `WM_DPICHANGED`.
     fn layout(&self, window: HWND) {
         let dpi = self.dpi;
         let mut client = RECT::default();
@@ -292,7 +301,8 @@ impl DialogState {
             s(BUTTON_HEIGHT, dpi),
         );
 
-        // 動作列は残り幅いっぱい。キー列は固定なので、広げた分がそのまま説明文へ回る。
+        // The action column takes the whole remaining width. The key column is fixed, so whatever
+        // is gained by enlarging goes straight to the description.
         if let Ok(lv) = unsafe { GetDlgItem(Some(window), ID_LISTVIEW) } {
             let action_width =
                 (content_width - s(KEYS_COLUMN_WIDTH, dpi) - s(SCROLLBAR_ALLOWANCE, dpi)).max(0);
@@ -314,28 +324,30 @@ impl DialogState {
     }
 }
 
-/// グループ見出しの左インデント（96 DPI 基準）。OS 既定の見え方に寄せた実測値。
+/// The left indent of a group heading (based on 96 DPI). A measured value, chosen to match the OS
+/// default look.
 const GROUP_HEADER_INDENT: i32 = 4;
-/// 見出しの文字と、その右へ伸びる区切り線とのすき間。
+/// The gap between the heading's text and the rule extending to its right.
 const GROUP_HEADER_RULE_GAP: i32 = 8;
 
 impl DialogState {
-    /// グループ見出しを自前で描く（#906）。
+    /// Draws the group headings itself (#906).
     ///
-    /// **`clrText` の差し替えでは色が変わらない。** 行（`LVCDI_ITEM`）と違い、見出しの色は
-    /// テーマの `LVP_GROUPHEADER` から取られ、`NMLVCUSTOMDRAW::clrText` は無視される
-    /// （実測: `CDRF_NEWFONT` で色を渡しても `#272D79` のまま）。`LVM_SETTEXTCOLOR` も行にしか
-    /// 効かない。ダークでは暗い地（`#282828`）にこの濃い青がほとんど沈むため、`CDRF_SKIPDEFAULT`
-    /// で描画ごと引き取る。
+    /// **Replacing `clrText` does not change the color.** Unlike rows (`LVCDI_ITEM`), the heading's
+    /// color is taken from the theme's `LVP_GROUPHEADER`, and `NMLVCUSTOMDRAW::clrText` is ignored
+    /// (measured: passing a color with `CDRF_NEWFONT` still gives `#272D79`). `LVM_SETTEXTCOLOR`
+    /// works only on rows too. In dark mode this deep blue nearly sinks into the dark background
+    /// (`#282828`), so the drawing is taken over entirely with `CDRF_SKIPDEFAULT`.
     ///
-    /// **3 テーマとも自前で描く。** ダークだけ差し替えると 2 通りの見え方を抱えることになるし、
-    /// 見出しは本 Issue で新設した要素なので「ライトは現状維持」（#903）で守るべき既存の姿が
-    /// そもそも無い。色はすべて [`DialogPalette`](dialog_theme::DialogPalette) から取るので、
-    /// ハイコントラストではシステム色がそのまま入る。
+    /// **All three themes draw it themselves.** Replacing it only for dark would leave two looks to
+    /// carry, and the heading is an element newly added by this Issue, so there is no existing
+    /// appearance to protect under "keep light as it is" (#903). All colors are taken from
+    /// [`DialogPalette`](dialog_theme::DialogPalette), so in high contrast the system colors go in
+    /// as they are.
     ///
-    /// `dialog_theme` 側でテーマクラスを替える手もあるが、あのモジュールは接続管理・同期
-    /// プレビュー・一括リネームの一覧も見ているので、この 1 画面のためにグローバルな見た目は
-    /// 動かさない。
+    /// Changing the theme class on the `dialog_theme` side is also an option, but that module also
+    /// serves the lists of connection management, sync preview and batch rename, so the global
+    /// look is not touched for this one screen.
     fn on_listview_custom_draw(&self, window: HWND, lparam: LPARAM) -> LRESULT {
         let nmcd = lparam.0 as *mut NMLVCUSTOMDRAW;
         if nmcd.is_null() {
@@ -345,21 +357,25 @@ impl DialogState {
         if stage != CDDS_PREPAINT {
             return LRESULT(CDRF_DODEFAULT as isize);
         }
-        // **グループは `CDDS_ITEMPREPAINT` では来ない。** 行の描画と違い、見出しは
-        // `CDDS_PREPAINT` に `dwItemType = LVCDI_GROUP` を載せて 1 通ずつ届く（実測: 一覧本体の
-        // prepaint が `LVCDI_ITEMSLIST`、続いてグループごとに `LVCDI_GROUP`、行は
-        // `CDDS_ITEMPREPAINT` + `LVCDI_ITEM`）。`CDDS_ITEMPREPAINT` で待ち受けても永久に来ない。
+        // **A group does not arrive at `CDDS_ITEMPREPAINT`.** Unlike the drawing of rows, a heading
+        // arrives one at a time as `CDDS_PREPAINT` carrying `dwItemType = LVCDI_GROUP` (measured:
+        // the list body's prepaint is `LVCDI_ITEMSLIST`, followed by `LVCDI_GROUP` for each group,
+        // and rows are `CDDS_ITEMPREPAINT` + `LVCDI_ITEM`). Waiting at `CDDS_ITEMPREPAINT` never
+        // gets it.
         if item_type != LVCDI_GROUP {
-            // 一覧本体の prepaint。ここで打ち切らず、以降の通知を受け取り続ける。
+            // The list body's prepaint. Do not cut it off here; keep receiving the later
+            // notifications.
             return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
         }
         let (hdc, group_id) = unsafe { ((*nmcd).nmcd.hdc, (*nmcd).nmcd.dwItemSpec) };
         let Some(title) = self.sheet.get(group_id).map(|c| c.title.as_str()) else {
             return LRESULT(CDRF_DODEFAULT as isize);
         };
-        // **`nmcd.rc` は見出しではなくグループ全体の矩形**（実測: 見出し + 配下の全行で高さ
-        // 524px）。そのまま塗ると配下の行の地まで潰し、文字は群の中央＝行の裏に描かれて見えない。
-        // 見出しだけの矩形は `LVM_GETGROUPRECT` に `LVGGR_HEADER` で問い合わせる。
+        // **`nmcd.rc` is not the heading but the rectangle of the whole group** (measured: the
+        // heading plus all the rows under it, 524px high). Painting it as is would wipe out the
+        // background of the rows under it, and the text would be drawn at the center of the group,
+        // i.e. behind the rows, out of sight. The rectangle of the heading alone is queried with
+        // `LVM_GETGROUPRECT` and `LVGGR_HEADER`.
         let Some(header_rect) = self.group_header_rect(window, group_id) else {
             return LRESULT(CDRF_DODEFAULT as isize);
         };
@@ -367,10 +383,11 @@ impl DialogState {
         LRESULT(CDRF_SKIPDEFAULT as isize)
     }
 
-    /// グループ `group_id` の**見出し行だけ**の矩形（一覧のクライアント座標）。
+    /// The rectangle of **only the heading row** of the group `group_id` (the list's client
+    /// coordinates).
     fn group_header_rect(&self, window: HWND, group_id: usize) -> Option<RECT> {
         let lv = unsafe { GetDlgItem(Some(window), ID_LISTVIEW) }.ok()?;
-        // 入力として `top` に LVGGR_* を入れて渡す（この API 固有の作法）。
+        // Pass LVGGR_* in `top` as the input (a convention specific to this API).
         let mut rect = RECT {
             top: LVGGR_HEADER as i32,
             ..Default::default()
@@ -386,12 +403,14 @@ impl DialogState {
         (ok.0 != 0).then_some(rect)
     }
 
-    /// 見出し 1 本ぶんの描画。文字を左に置き、その右へ区切り線を引く（OS 既定と同じ形）。
+    /// Draws one heading. The text goes on the left, and a rule is drawn to its right (the same
+    /// form as the OS default).
     fn draw_group_header(&self, window: HWND, hdc: HDC, rect: RECT, title: &str) {
         let palette = dialog_theme::palette_for(window);
         let mut text: Vec<u16> = title.encode_utf16().collect();
         unsafe {
-            // 地は一覧の面と同じ。`CDRF_SKIPDEFAULT` は既定描画ごと止めるので自分で塗る。
+            // The background is the same as the list's surface. `CDRF_SKIPDEFAULT` stops the
+            // default drawing altogether, so paint it ourselves.
             let brush = CreateSolidBrush(palette.field_bg);
             let _ = FillRect(hdc, &rect, brush);
             let _ = DeleteObject(brush.into());
@@ -454,7 +473,7 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
-        // `Esc` は `IsDialogMessageW` が `IDCANCEL`（= `ID_CANCEL`）として届ける。
+        // `IsDialogMessageW` delivers `Esc` as `IDCANCEL` (= `ID_CANCEL`).
         if id == id::ID_CANCEL {
             DialogHelper::restore_parent_and_close(window);
         }
@@ -473,7 +492,8 @@ impl DialogHandler for DialogState {
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match message {
-            // カテゴリ見出しの描画（3 テーマとも自前。理由は `on_listview_custom_draw`）。
+            // The drawing of the category headings (all three themes draw it themselves; see
+            // `on_listview_custom_draw` for the reason).
             WM_NOTIFY => {
                 let hdr = lparam.0 as *const NMHDR;
                 if hdr.is_null() {
@@ -486,14 +506,14 @@ impl DialogHandler for DialogState {
             WM_SIZE => {
                 self.client_height = ((lparam.0 >> 16) & 0xFFFF) as i32;
                 self.layout(window);
-                // 区切り線とボタン帯は WM_PAINT で描くので、縮めたときに古い線が残らないよう
-                // 明示的に無効化する。
+                // The separator and the button band are drawn in WM_PAINT, so invalidate
+                // explicitly so that an old line does not remain when shrinking.
                 unsafe {
                     let _ = InvalidateRect(Some(window), None, true);
                 }
                 Some(LRESULT(0))
             }
-            // 一覧が読めなくなる大きさまで縮められないようにする。
+            // Do not allow shrinking down to a size at which the list becomes unreadable.
             WM_GETMINMAXINFO => {
                 let info = lparam.0 as *mut MINMAXINFO;
                 if info.is_null() {
@@ -521,8 +541,9 @@ impl DialogHandler for DialogState {
 
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
-            // 見出しの自前描画も同じフォントを選ぶので、ここを更新しないと見出しだけ旧 DPI の
-            // 字面のまま取り残される（`WM_SETFONT` を配った子とちぐはぐになる）。
+            // The headings' own drawing selects the same font, so unless this is updated only the
+            // headings are left behind with the old DPI's glyphs (out of step with the children
+            // that were given `WM_SETFONT`).
             self.h_font = new_font;
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
@@ -542,7 +563,8 @@ impl DialogHandler for DialogState {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        // 推奨矩形の適用で WM_SIZE が来るが、来ない実装差に備えて自分でも高さを取り直す。
+        // Applying the suggested rectangle brings a WM_SIZE, but in case an implementation differs
+        // and it does not arrive, re-read the height ourselves too.
         let mut client = RECT::default();
         if unsafe { GetClientRect(window, &mut client) }.is_ok() {
             self.client_height = client.bottom - client.top;
@@ -564,7 +586,8 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// ウィンドウスタイル。`WM_GETMINMAXINFO` の枠込みサイズ換算と生成で同じ値を使う。
+/// The window style. The same value is used for the frame-inclusive size conversion of
+/// `WM_GETMINMAXINFO` and for creation.
 fn dialog_style() -> WINDOW_STYLE {
     WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_THICKFRAME
 }
@@ -578,7 +601,7 @@ impl ShortcutHelpDialog {
         Self { parent }
     }
 
-    /// ショートカット一覧を開く（#906）。閉じるまで戻らない（モーダル）。
+    /// Opens the shortcuts list (#906). It does not return until it is closed (modal).
     pub fn show(&self, h_font: HFONT) -> anyhow::Result<()> {
         let dpi = unsafe { GetDpiForWindow(self.parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -609,7 +632,7 @@ impl ShortcutHelpDialog {
         })?;
 
         DialogHelper::run_modal_loop(self.parent, handle);
-        // モーダルなので `WM_DESTROY` では解放されない（所有権はここ）。
+        // It is modal, so it is not released at `WM_DESTROY` (ownership is here).
         unsafe {
             let _ = Rc::from_raw(state_ptr);
         }

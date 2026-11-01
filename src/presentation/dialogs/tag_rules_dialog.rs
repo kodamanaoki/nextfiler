@@ -1,25 +1,29 @@
-//! タグの自動付与ルールの編集ダイアログ（#1455）。
+//! The edit dialog of the tag auto-assignment rules (#1455).
 //!
-//! 一覧（評価順）と、右側の編集欄——配るタグ・条件・場所・有効——の組。作法は
-//! [`tag_manage_dialog`](super::tag_manage_dialog) と同じで、メモリ上の
-//! [`TagManager`] を書き換えて「変更したか」を返し、保存（`tags.toml`）は呼び出し側
-//! （`TagController`）が閉じた後にまとめて行う。
+//! A pair of a list (in evaluation order) and the edit fields on the right — the tag to assign,
+//! the condition, the location, enabled. The manners are the same as
+//! [`tag_manage_dialog`](super::tag_manage_dialog): it rewrites the in-memory [`TagManager`] and
+//! returns "whether anything changed", and the caller (`TagController`) saves (`tags.toml`) all at
+//! once after the dialog is closed.
 //!
-//! # 条件はここで検算してから入れる
+//! # The condition is verified here before it goes in
 //!
-//! 打った条件はそのまま持たず、[`parse_condition`] を通してから
-//! [`TagRule`] にする。効かないものを黙って抱えないための関門が 2 つある:
+//! The typed condition is not kept as is; it goes through [`parse_condition`] and then becomes a
+//! [`TagRule`]. There are two gates so that something that has no effect is not silently held:
 //!
-//! - **評価に I/O や走査が要るトークン**（`content:` / `empty:` / `tag:`）は落ちる。落ちた
-//!   ことを警告で伝えてから続ける——黙って消すと「書いたのに効かない」になり、拒むと
-//!   検索からコピーした条件が丸ごと通らなくなる。
-//! - **条件も場所も無いルールは拒む。** それは全項目に一致する指定で、押した瞬間に一覧が
-//!   一色になる。打ちかけを保存しただけでそうなるのは事故にしか見えない。
+//! - **Tokens whose evaluation needs I/O or a scan** (`content:` / `empty:` / `tag:`) are dropped.
+//!   The user is told with a warning that they were dropped, and then it continues — silently
+//!   removing them would give "I wrote it and it has no effect", and refusing them would make a
+//!   condition copied from a search fail as a whole.
+//! - **A rule with neither a condition nor a location is refused.** That is a specification that
+//!   matches every item, and the moment it is pressed the list becomes one solid color. It can
+//!   only look like an accident that merely saving a half-typed rule does this.
 //!
-//! # タグが 0 件なら作れない
+//! # With 0 tags, nothing can be created
 //!
-//! ルールは配る先のタグが要る。タグが 1 つも無いときは編集欄を出さず、先にタグを作るよう
-//! 促す（空のコンボボックスを置いて「追加」だけ押せる形にすると、押しても何も起きない）。
+//! A rule needs a tag to assign. When there is not even one tag, the edit fields are not shown and
+//! the user is prompted to create a tag first (if an empty combo box were placed and only "Add"
+//! could be pressed, pressing would do nothing).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,8 +52,8 @@ use crate::presentation::dialogs::control_builder::{
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-/// チェックボックスの状態値。`windows` クレートの `WindowsAndMessaging` に定数が無いため、
-/// `batch_rename_dialog` と同じく Win32 の値を直接置く。
+/// The state value of a check box. The `windows` crate's `WindowsAndMessaging` has no constant
+/// for it, so, as in `batch_rename_dialog`, the Win32 value is put in directly.
 const BST_CHECKED: usize = 1;
 
 const ID_LISTBOX: i32 = 101;
@@ -82,7 +86,7 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_BTN_CLOSE,
 ];
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN: i32 = 12;
 const LIST_X: i32 = MARGIN;
 const LIST_Y: i32 = MARGIN;
@@ -94,7 +98,8 @@ const LABEL_H: i32 = 18;
 const EDIT_H: i32 = 24;
 const TAG_LABEL_Y: i32 = LIST_Y; // 12
 const TAG_COMBO_Y: i32 = TAG_LABEL_Y + LABEL_H + 2; // 32
-/// ドロップダウンを開いたときの高さも含めた指定（COMBOBOX の作成規約）。
+/// A specification that includes the height when the drop-down is open (the COMBOBOX creation
+/// convention).
 const TAG_COMBO_DROPPED_H: i32 = 200;
 const CONDITION_LABEL_Y: i32 = TAG_COMBO_Y + EDIT_H + 8; // 64
 const CONDITION_EDIT_Y: i32 = CONDITION_LABEL_Y + LABEL_H + 2; // 84
@@ -102,15 +107,17 @@ const UNDER_LABEL_Y: i32 = CONDITION_EDIT_Y + EDIT_H + 8; // 116
 const UNDER_EDIT_Y: i32 = UNDER_LABEL_Y + LABEL_H + 2; // 136
 const CHECK_Y: i32 = UNDER_EDIT_Y + EDIT_H + 8; // 168
 const CHECK_H: i32 = 20;
-/// 使えるトークンの案内。**5 行ぶんの高さを取る。**
+/// The guide to the usable tokens. **It takes the height of 5 lines.**
 ///
-/// `STATIC` は `SS_LEFT` で折り返す（#967）が `SS_ENDELLIPSIS` を持たないので、足りない
-/// 行は省略記号も出さずに**黙って消える**（#1384 と同じ罠）。実機で数えると
-/// [`FIELD_W`] = 240 論理 px に載るのは**全角およそ 18 文字**で、この文面は 3 行前後になる。
-/// 2 行ぶんしか確保していなかったときは、後半の「`content:` / `empty:` / `tag:` は不可」が
-/// 丸ごと画面から消えていた——ダイアログが事前に伝えるべき制約が、そこだけ読めない状態
-/// だった。行数を見積もる代わりに**倍の余白を積む**のが、字幅の見積もりを外しても
-/// 文が消えない唯一の形である（ラベル側は逆に、1 行に収まる短さへ文面を詰めた）。
+/// A `STATIC` wraps with `SS_LEFT` (#967) but has no `SS_ENDELLIPSIS`, so lines that do not fit
+/// **silently disappear** without even an ellipsis (the same trap as #1384). Counting on a real
+/// machine, what fits in [`FIELD_W`] = 240 logical px is **about 18 full-width characters**, and
+/// this text comes to around 3 lines. When only 2 lines were reserved, the latter half, "`content:`
+/// / `empty:` / `tag:` cannot be used", vanished from the screen entirely — the constraint the
+/// dialog should tell in advance was the one thing that could not be read. Instead of estimating
+/// the number of lines, **piling on double the room** is the only form in which the sentence does
+/// not disappear even if the estimate of the character width is wrong (the label side, conversely,
+/// had its text compressed to a length that fits on one line).
 const HINT_Y: i32 = CHECK_Y + CHECK_H + 8; // 196
 const HINT_H: i32 = LABEL_H * 5;
 const SMALL_BTN_GAP: i32 = 4;
@@ -125,16 +132,16 @@ const BUTTON_Y: i32 = BUTTON_AREA_TOP + MARGIN; // 348
 const BTN_CLOSE_X: i32 = DIALOG_CLIENT_W - MARGIN - BTN_W; // 468
 const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 390
 
-/// 右の編集欄がボタン帯より下へはみ出していないこと。レイアウト定数を 1 つ動かすと
-/// 静かに崩れる関係なので、定数側で縛っておく。
+/// The edit fields on the right do not stick out below the button band. This relationship breaks
+/// silently if even one layout constant is moved, so it is pinned on the constant side.
 const _: () = assert!(SMALL_BTN_Y + SMALL_BTN_H <= LIST_Y + LIST_H);
 
 fn s(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
 
-/// 自動付与ルールの編集ダイアログを開く。戻り値は「ルールを変更したか」（呼び出し側が
-/// 保存の要否に使う）。
+/// Opens the edit dialog of the auto-assignment rules. The return value is "whether the rules were
+/// changed" (the caller uses it to decide whether to save).
 pub fn show(parent: HWND, store: &Arc<TagManager>, h_font: HFONT) -> bool {
     let dpi = unsafe {
         let d = GetDpiForWindow(parent);
@@ -183,19 +190,22 @@ pub fn show(parent: HWND, store: &Arc<TagManager>, h_font: HFONT) -> bool {
 
     DialogHelper::run_modal_loop(parent, handle);
 
-    // `Rc::from_raw` で所有権を取り戻してから読む（取り戻さないと生成側の 1 個が漏れる）。
+    // Take ownership back with `Rc::from_raw` before reading (otherwise the creator's one
+    // reference leaks).
     let state = unsafe { Rc::from_raw(state_ptr) };
     state.borrow().changed
 }
 
 struct DialogState {
     changed: bool,
-    /// 編集中のルール。**閉じるまでストアへ書かない**のではなく、変更のたびに
-    /// [`TagManager::set_rules`] で反映する——前処理を組み直す口がそこにしかなく、
-    /// 二重に持つと「一覧には出ているのに効かない」状態が生まれる。ここに持つのは
-    /// 一覧の描画と編集欄の読み書きのため。
+    /// The rules being edited. They are **not held back from the store until the dialog closes**;
+    /// each change is reflected with [`TagManager::set_rules`] — that is the only place that
+    /// rebuilds the preprocessing, and keeping two copies would create a state where "it appears
+    /// in the list but has no effect". They are held here for drawing the list and for reading and
+    /// writing the edit fields.
     rules: Vec<TagRule>,
-    /// タグ定義（コンボボックスの並び順）。ダイアログを開いているあいだは変わらない。
+    /// The tag definitions (the order of the combo box). They do not change while the dialog is
+    /// open.
     tags: Vec<Tag>,
     store: Arc<TagManager>,
     h_font: HFONT,
@@ -227,8 +237,9 @@ impl DialogState {
             ControlBuilder::new(window, dpi)
                 .class(w!("EDIT"))
                 .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
-                // 条件も場所も 1 行に収まらないことが多い。横スクロールを付けないと、
-                // 入力キャレットが右端で止まって続きが打てない（#985）。
+                // Neither the condition nor the location often fits on one line. Without a
+                // horizontal scroll, the input caret stops at the right edge and the user cannot
+                // type any further (#985).
                 .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
                 .rect(FIELD_X, y, FIELD_W, EDIT_H)
                 .id(ctrl_id)
@@ -316,7 +327,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect(x, SMALL_BTN_Y, SMALL_BTN_W, SMALL_BTN_H)
                 .id(ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // From the second one on, the buttons of the band go in the same group so that the
+            // arrow keys move to the neighbor (#1697).
             if index == 0 {
                 builder.build()?
             } else {
@@ -336,7 +348,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// 一覧を今のルールで組み直し、`select` の位置を選び直す。
+    /// Rebuilds the list from the current rules and selects the position `select` again.
     fn populate(&self, window: HWND, select: Option<usize>) {
         let Ok(listbox) = (unsafe { GetDlgItem(Some(window), ID_LISTBOX) }) else {
             return;
@@ -347,8 +359,9 @@ impl DialogState {
         for rule in &self.rules {
             add_string(listbox, LB_ADDSTRING, &self.rule_label(rule));
         }
-        // 削除で末尾が消えた場合は 1 つ手前へ寄せる。範囲外を渡すと選択なしになり、
-        // 続けて「更新」を押しても何も起きない理由が画面から読めない。
+        // If a deletion removed the last entry, move to the one before it. Passing an out-of-range
+        // index leaves nothing selected, and then even if "Update" is pressed, nothing happens and
+        // the screen gives no way to tell why.
         let index = select.map(|i| i.min(self.rules.len().saturating_sub(1)));
         if let Some(index) = index
             && !self.rules.is_empty()
@@ -360,10 +373,10 @@ impl DialogState {
         }
     }
 
-    /// 一覧の 1 行。「どのタグが・何に付くか」が読める順に並べる。
+    /// One row of the list. Arranged in an order that reads "which tag is attached to what".
     ///
-    /// 無効なルールには印を添える。付けないと、条件だけ見て「効いているのに一致しない」と
-    /// 誤読する（チェックボックスは選択中の 1 件しか映さない）。
+    /// A disabled rule gets a mark. Without it, looking only at the condition would be misread as
+    /// "it is in effect but does not match" (the check box shows only the one selected rule).
     fn rule_label(&self, rule: &TagRule) -> String {
         let name = self
             .tags
@@ -390,7 +403,7 @@ impl DialogState {
         }
     }
 
-    /// 選択中のルールを右側の入力欄へ写す。
+    /// Copies the selected rule into the input fields on the right.
     fn load_fields(&self, window: HWND, index: usize) {
         let Some(rule) = self.rules.get(index) else {
             return;
@@ -424,13 +437,14 @@ impl DialogState {
         self.tags.get(idx).map(|t| t.id.clone())
     }
 
-    /// 入力欄からルールを 1 件組む。組めない・組んでも効かないときは理由を出して `None`。
+    /// Builds one rule from the input fields. When it cannot be built, or has no effect even if
+    /// built, it shows the reason and returns `None`.
     ///
-    /// 「追加」と「更新」の両方がここを通る。検算を 2 か所に書くと、片方だけ通る抜け道が
-    /// できる。
+    /// Both "Add" and "Update" go through here. If the verification were written in two places, a
+    /// loophole would open that only one of them passes.
     fn rule_from_fields(&self, window: HWND) -> Option<TagRule> {
         let Some(tag) = self.selected_tag(window) else {
-            // タグが 1 つも無い（コンボが空）。先に作ってもらう。
+            // There is not even one tag (the combo is empty). Have the user create one first.
             warn(window, &crate::fl!("dialog-tag-rules-need-a-tag"));
             return None;
         };
@@ -462,21 +476,24 @@ impl DialogState {
             is_checked(window, ID_CHECK_ENABLED),
         );
         if rule.is_unbounded() {
-            // 条件も場所も無いルールは全項目に一致する。保存させると一覧が一色になる。
+            // A rule with neither a condition nor a location matches every item. Letting it be
+            // saved would turn the list one solid color.
             warn(window, &crate::fl!("dialog-tag-rules-needs-a-condition"));
             return None;
         }
         Some(rule)
     }
 
-    /// 編集結果をストアへ反映し、一覧を組み直す。
+    /// Reflects the edit result in the store and rebuilds the list.
     ///
-    /// **ストアへ渡すのが唯一の反映口**（[`TagManager::set_rules`]）。ここを通さずに
-    /// `self.rules` だけ書き換えると、前処理済みのルールが組み直されず、一覧には出ている
-    /// のに行に効かない状態になる。
+    /// **Handing it to the store is the only way to reflect it** ([`TagManager::set_rules`]). If
+    /// only `self.rules` were rewritten without going through it, the preprocessed rules would not
+    /// be rebuilt, and a state would arise where a rule appears in the list but has no effect on
+    /// the rows.
     fn commit(&mut self, window: HWND, select: Option<usize>) {
         self.store.set_rules(self.rules.clone());
-        // 定義に無いタグを指すルールは `set_rules` が落とすので、引き直して揃える。
+        // `set_rules` drops a rule that points to a tag missing from the definitions, so re-fetch
+        // to align.
         self.rules = self.store.rules();
         self.changed = true;
         self.populate(window, select);
@@ -522,9 +539,9 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         match id {
             ID_LISTBOX => {
-                // 拾うのは選択変更だけ。絞らないと `LBN_KILLFOCUS` でも欄が書き戻り、
-                // 入力欄へ値を流し込んでから「追加」を押しても選択中ルールの値が
-                // 登録される（#1946）。
+                // Pick up only the selection change. Unless this is narrowed, even `LBN_KILLFOCUS`
+                // writes the fields back, and even after typing values into the input fields,
+                // pressing "Add" registers the selected rule's values (#1946).
                 if code == LBN_SELCHANGE
                     && let Some(index) = Self::selected_index(window)
                 {
@@ -548,8 +565,9 @@ impl DialogHandler for DialogState {
                 }
             }
             ID_BTN_DELETE => {
-                // 削除は確認を挟まない。ルールは付与そのものではないので、消しても
-                // 手で付けたタグは 1 つも失われない（タグ削除が確認を挟むのとはここが違う）。
+                // Deletion gets no confirmation. A rule is not an assignment itself, so deleting it
+                // loses none of the tags attached by hand (this differs from tag deletion, which
+                // does ask for confirmation).
                 if let Some(index) = Self::selected_index(window)
                     && index < self.rules.len()
                 {
@@ -557,7 +575,7 @@ impl DialogHandler for DialogState {
                     self.commit(window, Some(index));
                 }
             }
-            // 2 = IDCANCEL（`IsDialogMessageW` が VK_ESCAPE を変換して送ってくる場合）
+            // 2 = IDCANCEL (when `IsDialogMessageW` converts VK_ESCAPE and sends it)
             ID_BTN_CLOSE | 2 => {
                 DialogHelper::restore_parent_and_close(window);
             }
@@ -582,7 +600,7 @@ fn set_text(window: HWND, ctrl_id: i32, text: &str) {
     }
 }
 
-/// 入力欄の中身（前後の空白は落とす）。
+/// The content of an input field (leading and trailing whitespace is dropped).
 fn text_of(window: HWND, ctrl_id: i32) -> String {
     let Ok(control) = (unsafe { GetDlgItem(Some(window), ctrl_id) }) else {
         return String::new();
@@ -629,7 +647,8 @@ fn warn(window: HWND, text: &str) {
     }
 }
 
-/// 続けてよいかを尋ねる。既定は「OK」ではなく利用者の明示操作に委ねる（`MB_OKCANCEL`）。
+/// Asks whether to continue. The default is not "OK"; it is left to the user's explicit action
+/// (`MB_OKCANCEL`).
 fn confirm(window: HWND, text: &str) -> bool {
     let result = unsafe {
         MessageBoxW(

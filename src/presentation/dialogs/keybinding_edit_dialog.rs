@@ -1,25 +1,29 @@
-//! キー割当 1 件の追加ダイアログ（#1409）。
+//! The dialog for adding one key assignment (#1409).
 //!
-//! 設定ダイアログの「キーバインド」パネル（[`panel_keybindings`]）から開く。押したキーを
-//! そのまま取り込む欄（1 打目・2 打目）と、効く場所（一覧とツリー / 一覧だけ / ツリーだけ）を
-//! 選ばせ、**その場で**予約キー・置き換えになる割当を知らせる。判定はすべて
-//! [`KeymapDraft::check`] に任せ、ここは表示と入力の受け口だけを持つ。
+//! It is opened from the "Key bindings" panel of the settings dialog ([`panel_keybindings`]). It
+//! has the user pick fields that take the pressed key as is (the first stroke and the second
+//! stroke) and where it applies (both the list and the tree / the list only / the tree only), and
+//! tells **on the spot** about assignments that would be reserved keys or replacements. All the
+//! judgment is left to [`KeymapDraft::check`], and this module holds only the display and the
+//! receiver of the input.
 //!
-//! # 取り込み欄
+//! # The capture field
 //!
-//! 読み取り専用の EDIT をサブクラス化し、押されたキーを chord にして窓のプロパティへ置き、
-//! 親へ [`CAPTURE_CHANGED`] を通知する。モーダルループの `IsDialogMessageW` は `Tab` / `Esc` /
-//! `Enter` と `Alt`+英字（ニーモニック）を入力欄へ配らずに処理するので、取り込みたいものだけ
-//! `WM_GETDLGCODE` で `DLGC_WANTMESSAGE` を返して受け取る（#2317 と同じ形）。
+//! A read-only EDIT is subclassed; it turns the pressed key into a chord, puts it in a window
+//! property, and notifies the parent with [`CAPTURE_CHANGED`]. The modal loop's
+//! `IsDialogMessageW` handles `Tab` / `Esc` / `Enter` and `Alt`+letter (mnemonics) without handing
+//! them to the input field, so only what should be captured is received by returning
+//! `DLGC_WANTMESSAGE` from `WM_GETDLGCODE` (the same form as #2317).
 //!
-//! - **1 打目の欄は `Tab` / `Esc` / `Enter` を欲しがらない。** 3 つとも 1 打目には割り当てられない
-//!   予約キーなので、取り込んでも「予約」と出すだけで、代わりにダイアログの操作（フォーカス移動・
-//!   キャンセル・OK）を失う。
-//! - **2 打目の欄は `Esc` だけを欲しがらない。** `Tab` / `Enter` はプレフィックスの後ろでは
-//!   割り当てられる（[`merge`](crate::presentation::keyboard::binding::merge) の
-//!   `key_sequence_allowed`）が、`Esc` は取消に使うので割り当てられない。
-//! - **`Alt+F4` / `Alt+Space` は取り込まない**（どちらも予約キーで、取り込むとダイアログを
-//!   閉じる・システムメニューを開く手段が無くなる）。
+//! - **The first-stroke field does not want `Tab` / `Esc` / `Enter`.** All three are reserved keys
+//!   that cannot be assigned as a first stroke, so capturing them would only show "reserved" while
+//!   losing the dialog's own operations (moving focus, canceling, OK).
+//! - **The second-stroke field does not want `Esc`, and only `Esc`.** `Tab` / `Enter` can be
+//!   assigned after a prefix (`key_sequence_allowed` of
+//!   [`merge`](crate::presentation::keyboard::binding::merge)), but `Esc` is used for canceling, so
+//!   it cannot be assigned.
+//! - **`Alt+F4` / `Alt+Space` are not captured** (both are reserved keys, and capturing them would
+//!   leave no way to close the dialog or open the system menu).
 //!
 //! [`panel_keybindings`]: crate::presentation::dialogs::settings_dialog::category::panel_keybindings
 
@@ -69,9 +73,10 @@ const ID_STATUS: i32 = 109;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-/// 取り込み欄が親へ送る `WM_COMMAND` の通知コード（`wParam` の HIWORD）。
+/// The notification code of the `WM_COMMAND` the capture field sends to its parent (the HIWORD of
+/// `wParam`).
 ///
-/// EDIT 自身の通知（`EN_*` は 0x0100〜0x0800）と重ならない値にする。
+/// It is a value that does not overlap the EDIT's own notifications (`EN_*` are 0x0100 to 0x0800).
 const CAPTURE_CHANGED: u32 = 0x4000;
 
 const CBS_DROPDOWNLIST: u32 = 0x0003;
@@ -90,8 +95,8 @@ const CLEAR_W: i32 = 72;
 const ROW_H: i32 = 22;
 const LABEL_H: i32 = 18;
 const STATUS_W: i32 = DIALOG_WIDTH - MARGIN * 2;
-/// 状態表示の行数。置き換えの警告は対象のコマンド名を並べるので長くなりうる
-/// （`the_status_messages_fit_in_both_languages` が縛る）。
+/// The number of lines of the status display. The replacement warning lists the names of the
+/// target commands, so it can get long (pinned by `the_status_messages_fit_in_both_languages`).
 const STATUS_LINES: i32 = 4;
 
 const COMMAND_Y: i32 = 12;
@@ -104,8 +109,8 @@ const BUTTON_Y: i32 = STATUS_Y + STATUS_H + 12 + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-/// (id, x, y, w, h) の 96 DPI 基準レイアウト。生成と DPI 変更時の再配置で共有する。
-/// コンボの高さはドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例）。
+/// The layout of (id, x, y, w, h) based on 96 DPI. Shared by creation and the repositioning at a
+/// DPI change. The height of the combo includes the drop-down (the `CBS_DROPDOWNLIST` convention).
 const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_COMMAND_LABEL, MARGIN, COMMAND_Y, STATUS_W, LABEL_H),
     (ID_FIRST_LABEL, MARGIN, FIRST_Y + 3, LABEL_W, LABEL_H),
@@ -138,22 +143,26 @@ fn all_control_ids() -> Vec<i32> {
         .collect()
 }
 
-/// 取り込んだキーの扱い。
+/// How a captured key is treated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Captured {
-    /// 修飾キーだけ（まだ本体のキーを待つ）。
+    /// Modifiers only (still waiting for the main key).
     ModifierOnly,
-    /// 設定ファイルに書けないキー（`,` やテンキーなど。[`parse::parse_chord`] が受けない）。
+    /// A key that cannot be written to the settings file (`,`, the numeric keypad, etc.;
+    /// [`parse::parse_chord`] does not accept it).
     Unsupported,
     Chord(Chord),
 }
 
-/// 押されたキーを chord にする（取り込み欄の判定部。Win32 に触れない純関数）。
+/// Turns the pressed key into a chord (the judging part of the capture field; a pure function that
+/// does not touch Win32).
 ///
-/// **設定ファイルへ書いて読み戻せる chord だけを受ける。** 書けないキーを取り込むと、保存した
-/// `[keybindings]` を次に読んだときに「パースできない」と警告されて黙って消える。往復できるかは
-/// [`parse::format_chord`] → [`parse::parse_chord`] で確かめる（受理できるキーの表を
-/// ここへ写さない——写すと、パーサーにキーを足したときにここだけ取り残される）。
+/// **Only a chord that can be written to the settings file and read back is accepted.** If a key
+/// that cannot be written were captured, the saved `[keybindings]` would be warned about as
+/// "cannot be parsed" the next time it is read and silently disappear. Whether it round-trips is
+/// checked with [`parse::format_chord`] → [`parse::parse_chord`] (the table of acceptable keys is
+/// not copied here — if it were, then when a key is added to the parser only this place would be
+/// left behind).
 pub fn captured_chord(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Captured {
     let modifiers = [
         VK_SHIFT,
@@ -183,9 +192,10 @@ pub fn captured_chord(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Captured {
     }
 }
 
-/// 取り込み欄が受け取るべきキーか（`WM_GETDLGCODE` の判定部）。`second` は 2 打目の欄。
+/// Whether this is a key the capture field should receive (the judging part of
+/// `WM_GETDLGCODE`). `second` is the second-stroke field.
 fn capture_wants(vk: u16, alt: bool, second: bool) -> bool {
-    // OS のウィンドウ操作（予約キー C）はダイアログへ残す。
+    // The OS's window operations (reserved key C) are left to the dialog.
     if alt && (vk == VK_F4.0 || vk == VK_SPACE.0) {
         return false;
     }
@@ -198,11 +208,13 @@ fn capture_wants(vk: u16, alt: bool, second: bool) -> bool {
     true
 }
 
-/// 割当先の表示名。内蔵はレジストリの表示名、ユーザー定義はエイリアス（F1 一覧と同じ書き方）。
+/// The display name of the assignment target. For a built-in it is the registry's display name,
+/// and for a user-defined one the alias (written the same way as the F1 list).
 ///
-/// [`command_registry::display_name`] は使わない。あれはメニュー用で、名前の後ろへタブと
-/// キー表記（`shortcut_label`、実効束縛表から導く）を付ける——キーを付け替える画面に編集前の
-/// キーが並び、絞り込みもその表記に当たってしまう。
+/// [`command_registry::display_name`] is not used. That one is for menus and appends a tab and
+/// the key notation (`shortcut_label`, derived from the effective binding table) after the name —
+/// the screen for re-assigning keys would then show the keys from before the edit, and the filter
+/// would match that notation too.
 pub fn target_label(target: &Target) -> String {
     match target {
         Target::Builtin(id) => command_registry::by_id(*id)
@@ -215,8 +227,9 @@ pub fn target_label(target: &Target) -> String {
     }
 }
 
-/// 効く場所の選択肢の表示名。`ScopeChoice::Both` はコマンド固有の scope で言い方が変わる
-/// （一覧専用のコマンドを「両方」と書くと、ツリーでも効くように読める）。
+/// The display name of the option for where it applies. `ScopeChoice::Both` is worded differently
+/// by the command's own scope (writing "both" for a list-only command would read as if it also
+/// worked in the tree).
 pub fn scope_choice_label(choice: ScopeChoice, intrinsic: Scope) -> String {
     let key = match (choice, intrinsic) {
         (ScopeChoice::Both, Scope::Any) => "keybinding-scope-both",
@@ -228,7 +241,8 @@ pub fn scope_choice_label(choice: ScopeChoice, intrinsic: Scope) -> String {
     crate::infrastructure::i18n::tr(key)
 }
 
-/// 入力の状態から状態表示の文言と OK の可否を決める（Win32 に触れない純関数）。
+/// Decides the status text and whether OK is available from the state of the input (a pure
+/// function that does not touch Win32).
 fn status_for(
     draft: &KeymapDraft,
     target: &Target,
@@ -280,7 +294,8 @@ fn status_for(
             Some(seq),
         );
     }
-    // 何も動かさずに済むのは、同じキー・同じ効く場所の割当がもうあるときだけ。
+    // Nothing needs to be moved only when an assignment with the same key and the same place where
+    // it applies already exists.
     let scope = match choice {
         ScopeChoice::Both => target.intrinsic_scope(),
         ScopeChoice::List => Scope::List,
@@ -298,13 +313,13 @@ fn status_for(
     }
 }
 
-/// 取り込み欄に置いた chord を引く（未取り込みなら `None`）。
+/// Fetches the chord placed in the capture field (`None` if nothing has been captured).
 fn captured_of(edit: HWND) -> Option<Captured> {
     let raw = unsafe { GetPropW(edit, w!("nf_captured")) }.0 as usize;
     decode_captured(raw)
 }
 
-/// [`Captured`] を窓のプロパティ（ポインタ幅の整数）へ詰める。0 は「未取り込み」。
+/// Packs a [`Captured`] into a window property (a pointer-width integer). 0 means "not captured".
 fn encode_captured(c: Captured) -> usize {
     match c {
         Captured::ModifierOnly => 0,
@@ -338,7 +353,7 @@ fn set_text(ctrl: HWND, text: &str) {
     }
 }
 
-/// 取り込み欄の中身を置き換え、表示を更新して親へ知らせる。
+/// Replaces the content of the capture field, updates the display and notifies the parent.
 fn store_capture(edit: HWND, captured: Option<Captured>) {
     let raw = captured.map_or(0, encode_captured);
     unsafe {
@@ -366,17 +381,19 @@ fn notify_parent(edit: HWND, ctrl_id: i32) {
     }
 }
 
-/// `Alt` が押されているか。
+/// Whether `Alt` is pressed.
 ///
-/// メッセージの種類（`WM_SYSKEYDOWN`）や `lParam` の bit29 では判定しない。`Ctrl` と同時に押した
-/// `Alt`（AltGr 相当）は `WM_KEYDOWN` で届き、bit29 も立たない——それで判定すると `Ctrl+Alt+F5` が
-/// `Ctrl+F5` として取り込まれ、別の割当を置き換えたうえ、押したキーでは何も起きない。押下時の
-/// 実判定（`key_event_filter` / 各ビューのハンドラー）と同じく `GetKeyState(VK_MENU)` で見る。
+/// It is not judged by the kind of message (`WM_SYSKEYDOWN`) or bit 29 of `lParam`. An `Alt`
+/// pressed together with `Ctrl` (the AltGr equivalent) arrives as `WM_KEYDOWN`, and bit 29 is not
+/// set either — judging by that would capture `Ctrl+Alt+F5` as `Ctrl+F5`, replacing another
+/// assignment, and pressing the key would do nothing. As in the real judgment at key press time
+/// (`key_event_filter` / each view's handler), it is read with `GetKeyState(VK_MENU)`.
 fn alt_pressed() -> bool {
     unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
 }
 
-/// 取り込み欄のサブクラス。押されたキーを chord にして置き、親へ [`CAPTURE_CHANGED`] を送る。
+/// The capture field's subclass. It turns the pressed key into a chord, places it, and sends
+/// [`CAPTURE_CHANGED`] to the parent.
 unsafe extern "system" fn capture_subclass_proc(
     window: HWND,
     message: u32,
@@ -420,8 +437,8 @@ unsafe extern "system" fn capture_subclass_proc(
             if !capture_wants(vk, alt, second) {
                 return call_old(message, wparam, lparam);
             }
-            // 対になる文字メッセージは用済み。読み取り専用の EDIT へ届くと警告音が鳴り、
-            // `WM_SYSCHAR` はニーモニックとして処理される。
+            // The paired character message is no longer needed. Reaching a read-only EDIT it would
+            // sound a beep, and `WM_SYSCHAR` would be handled as a mnemonic.
             let mut pending = MSG::default();
             unsafe {
                 let _ = PeekMessageW(&mut pending, Some(window), WM_CHAR, WM_CHAR, PM_REMOVE);
@@ -433,7 +450,8 @@ unsafe extern "system" fn capture_subclass_proc(
                     PM_REMOVE,
                 );
             }
-            // 押しっぱなしの繰り返しは取り直さない（同じ chord なので表示が瞬くだけ）。
+            // Auto-repeat from holding the key is not captured again (it is the same chord, so the
+            // display would only blink).
             let repeat = (lparam.0 >> 30) & 1 != 0;
             let captured = captured_chord(
                 vk,
@@ -449,7 +467,8 @@ unsafe extern "system" fn capture_subclass_proc(
             }
             LRESULT(0)
         }
-        // `F10` や `Alt` の離しを既定処理へ渡すとメニューの起動（`SC_KEYMENU`）になる。
+        // Handing the release of `F10` or `Alt` to the default handling would start the menu
+        // (`SC_KEYMENU`).
         WM_SYSKEYUP | WM_KEYUP => LRESULT(0),
         WM_CHAR | WM_SYSCHAR => LRESULT(0),
         WM_NCDESTROY => {
@@ -486,7 +505,8 @@ struct DialogState {
     target: Target,
     choices: Vec<ScopeChoice>,
     result: Option<(KeySeq, ScopeChoice)>,
-    /// いまの入力で OK を押したときに割り当てるキー列（割り当てられないなら `None`）。
+    /// The key sequence to assign if OK is pressed with the current input (`None` if it cannot be
+    /// assigned).
     pending: Option<KeySeq>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -546,7 +566,8 @@ impl DialogState {
                     }
                     unsafe {
                         SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(0)), None);
-                        // 選べるのが 1 つだけなら操作できる意味が無い（表示だけ残す）。
+                        // If only one can be chosen, there is no point in making it operable (only
+                        // the display remains).
                         let _ = EnableWindow(hwnd, self.choices.len() > 1);
                     }
                 }
@@ -588,7 +609,7 @@ impl DialogState {
             .unwrap_or(ScopeChoice::Both)
     }
 
-    /// 入力から状態表示と OK の可否を引き直す。
+    /// Re-derives the status display and whether OK is available from the input.
     fn refresh(&mut self, window: HWND) {
         let item = |ctrl_id| unsafe { GetDlgItem(Some(window), ctrl_id) }.ok();
         let first = item(ID_FIRST_EDIT).and_then(captured_of);
@@ -612,7 +633,7 @@ impl DialogState {
     }
 }
 
-/// `ControlBuilder` へ渡す DPI（0 は 96 扱い）。
+/// The DPI handed to `ControlBuilder` (0 is treated as 96).
 fn dpi_of(dpi: u32) -> u32 {
     if dpi == 0 { 96 } else { dpi }
 }
@@ -640,8 +661,9 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         match id {
             ID_OK_BTN => {
-                // 既定ボタンは `Enter` でも押される。無効なら何もしない（`EnableWindow` だけでは
-                // `IsDialogMessageW` の既定ボタン処理が `WM_COMMAND` を送ってくる）。
+                // The default button is also pressed by `Enter`. If it is disabled, do nothing
+                // (`EnableWindow` alone is not enough; the default-button handling of
+                // `IsDialogMessageW` still sends `WM_COMMAND`).
                 if let Some(seq) = self.pending {
                     self.result = Some((seq, self.selected_choice(window)));
                     DialogHelper::restore_parent_and_close(window);
@@ -733,11 +755,12 @@ impl DialogHandler for DialogState {
 pub struct KeybindingEditDialog;
 
 impl KeybindingEditDialog {
-    /// `target` へキーを 1 つ割り当てるモーダルダイアログを表示する。OK なら
-    /// （キー列, 効く場所）、キャンセルなら `None`。
+    /// Shows a modal dialog that assigns one key to `target`. On OK it returns (key sequence, where
+    /// it applies), and `None` on Cancel.
     ///
-    /// `draft` は**複製を受け取る**。パネルの `RefCell` を借りたままモーダルループへ入ると、
-    /// ループ中に届いた別のメッセージがパネルを借りに来たときに二重借用で落ちる。
+    /// `draft` **takes a copy**. If the modal loop were entered while the panel's `RefCell` was
+    /// still borrowed, another message arriving during the loop and coming to borrow the panel
+    /// would fail with a double borrow.
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -799,10 +822,11 @@ mod tests {
         VK_DELETE, VK_F2, VK_F9, VK_LEFT, VK_NUMPAD1, VK_OEM_COMMA,
     };
 
-    /// 設定ファイルへ書いて読み戻せるキーだけを受ける。
+    /// Only keys that can be written to the settings file and read back are accepted.
     ///
-    /// 落ちるのは、パーサーが受けないキー（`,` / テンキー）を取り込んでしまうとき——保存した
-    /// `[keybindings]` が次の読み込みで「パースできない」と警告されて黙って消える。
+    /// Fails when a key the parser does not accept (`,` / the numeric keypad) gets captured — the
+    /// saved `[keybindings]` would be warned about as "cannot be parsed" on the next load and
+    /// silently disappear.
     #[test]
     fn captured_chord_must_round_trip() {
         assert_eq!(
@@ -817,7 +841,7 @@ mod tests {
         for vk in [VK_DELETE.0, VK_LEFT.0, VK_SPACE.0, b'X' as u16, b'7' as u16] {
             assert!(
                 matches!(captured_chord(vk, false, true, true), Captured::Chord(_)),
-                "{vk:#x} は受けるはず"
+                "{vk:#x} should be accepted"
             );
         }
         for vk in [VK_OEM_COMMA.0, VK_NUMPAD1.0] {
@@ -834,15 +858,15 @@ mod tests {
         }
     }
 
-    /// 取り込み欄がダイアログの操作を奪わない。
+    /// The capture field does not steal the dialog's operations.
     ///
-    /// 落ちるのは、1 打目の欄が `Tab` / `Enter` / `Esc` を受け取ってフォーカス移動・OK・
-    /// キャンセルを失うとき、2 打目の欄が `Esc` を受け取って閉じられなくなるとき、`Alt+F4` を
-    /// 取り込んでしまうとき。
+    /// Fails when the first-stroke field takes `Tab` / `Enter` / `Esc` and loses moving focus, OK
+    /// and Cancel, when the second-stroke field takes `Esc` and the dialog can no longer be
+    /// closed, or when `Alt+F4` gets captured.
     #[test]
     fn capture_leaves_dialog_navigation_alone() {
         for vk in [VK_TAB.0, VK_RETURN.0, VK_ESCAPE.0] {
-            assert!(!capture_wants(vk, false, false), "1 打目: {vk:#x}");
+            assert!(!capture_wants(vk, false, false), "first stroke: {vk:#x}");
         }
         assert!(capture_wants(VK_TAB.0, false, true));
         assert!(capture_wants(VK_RETURN.0, false, true));
@@ -853,7 +877,7 @@ mod tests {
         assert!(capture_wants(b'X' as u16, true, false));
     }
 
-    /// 窓のプロパティへ詰めた値が元へ戻る。
+    /// A value packed into a window property comes back unchanged.
     #[test]
     fn captured_values_survive_the_property_encoding() {
         let chord = Chord {
@@ -868,7 +892,8 @@ mod tests {
         assert_eq!(decode_captured(0), None);
     }
 
-    /// 状態表示の判定。予約キーと書けないキーでは OK できず、置き換えは名前を出して OK できる。
+    /// The judgment of the status display. OK is impossible with a reserved key or a key that
+    /// cannot be written, and a replacement can be confirmed with OK while naming what is replaced.
     #[test]
     fn the_status_decides_whether_ok_is_possible() {
         let draft = KeymapDraft::from_config(&AppConfig::default());
@@ -883,7 +908,7 @@ mod tests {
         };
 
         let (_, none) = status_for(&draft, &target, None, None, ScopeChoice::Both);
-        assert_eq!(none, None, "未入力では OK できない");
+        assert_eq!(none, None, "OK is impossible with no input");
         let (_, reserved) = status_for(
             &draft,
             &target,
@@ -891,7 +916,7 @@ mod tests {
             None,
             ScopeChoice::Both,
         );
-        assert_eq!(reserved, None, "Shift+K は予約（インクリメンタルサーチ）");
+        assert_eq!(reserved, None, "Shift+K is reserved (incremental search)");
         let (_, unsupported) = status_for(
             &draft,
             &target,
@@ -907,11 +932,11 @@ mod tests {
             None,
             ScopeChoice::Both,
         );
-        assert!(replaced.is_some(), "F2 は置き換えて割り当てられる");
+        assert!(replaced.is_some(), "F2 can be assigned by replacing");
     }
 
-    /// 状態表示の文言は予約した行数に収まる（ja / en の両方で）。置き換えの警告は名前を
-    /// 2 件並べた長さで測る。
+    /// The status texts fit in the reserved number of lines (in both ja and en). The replacement
+    /// warning is measured at the length with two names lined up.
     #[test]
     fn the_status_messages_fit_in_both_languages() {
         use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
@@ -933,35 +958,37 @@ mod tests {
                 let rows = estimated_label_rows(&text, STATUS_W);
                 assert!(
                     rows <= STATUS_LINES,
-                    "{locale} の {key} が {rows} 行になる（{STATUS_LINES} 行まで）: {text}"
+                    "{key} in {locale} takes {rows} lines (up to {STATUS_LINES}): {text}"
                 );
             }
         }
     }
 
-    /// 割当先の表示名にはメニュー用のキー表記が混ざらない。
+    /// The display name of the assignment target carries no menu key notation.
     ///
-    /// 落ちるのは、メニュー用の `display_name`（名前＋タブ＋**既定表の**キー表記）を使ったとき——
-    /// キーを付け替える画面に古いキーが並び、絞り込みもその表記に当たる（セルフレビュー high）。
+    /// Fails when the menu's `display_name` (name + tab + the key notation **of the default
+    /// table**) is used — the screen for re-assigning keys would list the old keys, and the
+    /// filter would match that notation (self-review high).
     #[test]
     fn target_labels_carry_no_menu_accelerator() {
         crate::tests::i18n::init_i18n();
         for c in command_registry::COMMANDS {
             let label = target_label(&Target::Builtin(c.id));
-            assert!(!label.is_empty(), "{} の表示名が空", c.name);
+            assert!(!label.is_empty(), "the display name of {} is empty", c.name);
             assert!(
                 !label.contains('\t'),
-                "{} の表示名にタブ: {label:?}",
+                "the display name of {} has a tab: {label:?}",
                 c.name
             );
         }
     }
 
-    /// ダイアログのコントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。
+    /// The dialog's control ids do not duplicate each other (because applying the font and
+    /// repositioning look controls up by id).
     #[test]
     fn control_ids_are_unique() {
         let ids = all_control_ids();
         let unique: std::collections::BTreeSet<i32> = ids.iter().copied().collect();
-        assert_eq!(ids.len(), unique.len(), "id が重複している: {ids:?}");
+        assert_eq!(ids.len(), unique.len(), "ids are duplicated: {ids:?}");
     }
 }

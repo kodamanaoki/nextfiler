@@ -1,18 +1,19 @@
-//! 設定一式の書き出し / 読み込みの操作フロー（#1504）。
+//! The operation flow for exporting / importing the whole set of settings (#1504).
 //!
-//! 中核（アーカイブの形・検証・原子的な置き換え）は
-//! [`settings_archive`](crate::infrastructure::settings_archive)。ここが持つのは
-//! **利用者に見せる部分**——ファイルを選ばせ、置き換える前に確認を取り、結果と失敗を
-//! i18n の文言で出すところまで。
+//! The core (the archive's shape, its validation, the atomic replacement) lives in
+//! [`settings_archive`](crate::infrastructure::settings_archive). What this module owns is
+//! **the part shown to the user**: making them pick a file, asking for confirmation before
+//! replacing, and reporting the result and failures with i18n texts.
 //!
-//! 呼び出し口は 2 つある。設定ダイアログの「書き出しと読み込み」パネル
-//! （[`panel_settings_transfer`](super::settings_dialog::category::panel_settings_transfer)）と、
-//! メニュー / コマンドパレット / キー割当から来るコマンド（`IDM_SETTINGS_EXPORT` /
-//! `IDM_SETTINGS_IMPORT`）。**同じ操作なので流れも 1 本にする**——確認文言や検証の順序が
-//! 入口ごとに違うと、片方だけ「確認せずに置き換える」形へ倒れうる。
+//! There are two entry points. The "Export and Import" panel of the settings dialog
+//! ([`panel_settings_transfer`](super::settings_dialog::category::panel_settings_transfer)), and
+//! the commands that come from the menu / command palette / key bindings (`IDM_SETTINGS_EXPORT` /
+//! `IDM_SETTINGS_IMPORT`). **They are the same operation, so the flow is a single one too**: if
+//! the confirmation text or the order of validation differed per entry point, one of them could
+//! slip into a form that "replaces without confirming".
 //!
-//! 分かれるのは**読み込んだ後**だけ。設定ダイアログから来た場合はダイアログを閉じてから
-//! `AppMessage::SettingsImported` を投函する（[`run_import`] の doc 参照）。
+//! They diverge only **after the import**. When it came from the settings dialog, the dialog is
+//! closed first and then `AppMessage::SettingsImported` is posted (see the doc of [`run_import`]).
 
 use windows::Win32::Foundation::HWND;
 use windows::core::w;
@@ -21,9 +22,9 @@ use crate::infrastructure::app_paths;
 use crate::infrastructure::settings_archive::{self, SettingsArchiveError};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-/// 書き出しを実行する。
+/// Runs the export.
 ///
-/// `window` はファイル選択ダイアログとメッセージボックスの親。
+/// `window` is the parent of the file-selection dialog and the message boxes.
 pub fn run_export(window: HWND) {
     let Some(path) = choose_archive_path(window, ArchiveDialogKind::Save) else {
         return;
@@ -47,20 +48,20 @@ pub fn run_export(window: HWND) {
     }
 }
 
-/// 読み込みを実行する。実際に置き換えたら `true`。
+/// Runs the import. Returns `true` if it actually replaced the settings.
 ///
-/// **`AppMessage::SettingsImported` はここでは投げない。** 反映はツリーの組み直しや
-/// ペイン構成の切り替えまで含むので、モーダル（設定ダイアログ + 完了のメッセージボックス）が
-/// 出ている最中に走らせない——投函は呼び出し側が、ダイアログを閉じた後に行う。
-/// 戻り値はそのための合図でもある。
+/// **`AppMessage::SettingsImported` is not posted here.** Applying it includes rebuilding the tree
+/// and switching the pane layout, so it must not run while a modal (the settings dialog + the
+/// completion message box) is up; the caller posts it after closing the dialog. The return value
+/// is also the signal for that.
 pub fn run_import(window: HWND) -> bool {
     let Some(path) = choose_archive_path(window, ArchiveDialogKind::Open) else {
         return false;
     };
     let archive = std::path::PathBuf::from(&path);
 
-    // 先に中身を確かめてから訊く。「置き換えますか？」だけを出して、押した後に
-    // 「読めませんでした」と続けるより、選び直せる方が早い。
+    // Check the contents first, then ask. Letting the user pick again is faster than showing only
+    // "Do you want to replace?" and following it with "could not read it" after they press OK.
     let manifest = match settings_archive::inspect(&archive) {
         Ok(m) => m,
         Err(e) => {
@@ -100,7 +101,7 @@ pub fn run_import(window: HWND) -> bool {
     }
 }
 
-/// 失敗を利用者向けの文言にして出す。原因の詳細はログへ残す。
+/// Reports a failure in user-facing text. The details of the cause go to the log.
 fn report_error(window: HWND, error: &SettingsArchiveError) {
     log::warn!("Settings transfer failed: {error}");
     let title = crate::fl!("settings-transfer-error-title");
@@ -127,9 +128,10 @@ fn report_error(window: HWND, error: &SettingsArchiveError) {
             "settings-transfer-error-io",
             path = path.display().to_string()
         ),
-        // 「設定アーカイブとして読めない」で 1 つにまとめる。マニフェストが無い・壊れている・
-        // 知らないエントリが入っている・大きすぎる・そもそも zip ではない——利用者にとっては
-        // どれも「このファイルは選び直す」で、区別しても打つ手が変わらない。
+        // Group them into one message, "cannot be read as a settings archive": the manifest is
+        // missing, it is broken, an unknown entry is inside, it is too large, or it is not a zip
+        // at all. For the user every one of them means "pick this file again", and telling them
+        // apart would not change what they can do.
         SettingsArchiveError::Zip(_)
         | SettingsArchiveError::NotSettingsArchive
         | SettingsArchiveError::BrokenManifest(_)
@@ -141,19 +143,20 @@ fn report_error(window: HWND, error: &SettingsArchiveError) {
     DialogHelper::show_error_message(window, &title, &message);
 }
 
-/// アーカイブを選ぶダイアログの種類。
+/// The kind of dialog that picks an archive.
 enum ArchiveDialogKind {
-    /// 書き出し先を決める（既定のファイル名を入れる）。
+    /// Decides the export destination (fills in the default file name).
     Save,
-    /// 読み込むアーカイブを選ぶ。
+    /// Picks the archive to import.
     Open,
 }
 
-/// 書き出し先 / 読み込み元のアーカイブを選ばせる。キャンセルは `None`。
+/// Has the user pick the archive to export to / import from. Cancel is `None`.
 ///
-/// `IFileSaveDialog` と `IFileOpenDialog` は生成する CLSID と既定名の有無だけが違い、
-/// フィルターもタイトルの出し方も同じなので 1 本にまとめてある。どちらも `IFileDialog`
-/// を実装しているので、以降の操作は共通のインターフェース越しに書ける。
+/// `IFileSaveDialog` and `IFileOpenDialog` differ only in the CLSID they create and in whether
+/// there is a default name; the filter and the way the title is shown are the same, so they are
+/// folded into one function. Both implement `IFileDialog`, so the operations after that can be
+/// written through the common interface.
 fn choose_archive_path(parent: HWND, kind: ArchiveDialogKind) -> Option<String> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -163,8 +166,8 @@ fn choose_archive_path(parent: HWND, kind: ArchiveDialogKind) -> Option<String> 
         SIGDN_FILESYSPATH,
     };
 
-    // `SetFileTypes` / `SetTitle` / `SetFileName` は文字列を借用するだけなので、`Show` を
-    // 抜けるまで生存させる（先に落ちると表示が壊れる）。
+    // `SetFileTypes` / `SetTitle` / `SetFileName` only borrow the strings, so keep them alive until
+    // `Show` returns (if they were dropped earlier the display would break).
     let archive_label: Vec<u16> = crate::fl!("settings-transfer-filter-archive")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -176,8 +179,8 @@ fn choose_archive_path(parent: HWND, kind: ArchiveDialogKind) -> Option<String> 
     .encode_utf16()
     .chain(std::iter::once(0))
     .collect();
-    // 既定のファイル名は日付入りの ASCII 固定。世代を並べたときに順序が見えるので、
-    // 翻訳して分岐させる価値が無い。
+    // The default file name is fixed ASCII with a date. The order is visible when generations are
+    // lined up, so there is no point in translating it and branching on the locale.
     let default_name: Vec<u16> = format!(
         "nextfiler-settings-{}.zip",
         chrono::Local::now().format("%Y%m%d")
@@ -209,8 +212,9 @@ fn choose_archive_path(parent: HWND, kind: ArchiveDialogKind) -> Option<String> 
             };
             let _ = dialog.SetTitle(windows::core::PCWSTR(title.as_ptr()));
             let _ = dialog.SetFileTypes(&filters);
-            // 拡張子を省いて入力されたときに `.zip` を補う。読み込み側は名前で判断しないが、
-            // 拡張子の無いファイルは次に選び直すときにフィルターで見えなくなる。
+            // Append `.zip` when the user types a name without an extension. The import side does
+            // not judge by name, but a file without an extension would be hidden by the filter the
+            // next time it is picked.
             let _ = dialog.SetDefaultExtension(w!("zip"));
             dialog.Show(Some(parent)).ok()?;
             let item = dialog.GetResult().ok()?;
@@ -229,8 +233,8 @@ fn choose_archive_path(parent: HWND, kind: ArchiveDialogKind) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
-    /// ロケールごとの (言語名, ftl 全文)。`include_str!` はこのソースからの相対パスで
-    /// コンパイル時に解決される。
+    /// Per locale, (language name, the whole ftl). `include_str!` is resolved at compile time
+    /// relative to this source file.
     fn catalogs() -> [(&'static str, &'static str); 2] {
         [
             ("ja", include_str!("../../../assets/i18n/ja/nextfiler.ftl")),
@@ -243,11 +247,11 @@ mod tests {
             .any(|l| l.strip_prefix(key).is_some_and(|r| r.starts_with(" = ")))
     }
 
-    /// この機能が使う i18n キーが ja / en 両方に在る。
+    /// Every i18n key this feature uses exists in both ja and en.
     ///
-    /// `fl!` はフォールバック言語（en）だけをコンパイル時に検証するので、ja への追加漏れは
-    /// **画面にだけ**英語が出る形で通る。エラー文言はどれも「失敗したときにしか出ない」ので、
-    /// 通常の操作では気付けない。
+    /// `fl!` verifies only the fallback language (en) at compile time, so a key missed in ja gets
+    /// through as a form where English shows up **only on screen**. Every error text "appears only
+    /// when something fails", so it is not noticed in normal operation.
     #[test]
     fn every_message_exists_in_both_catalogs() {
         for key in [
@@ -274,7 +278,7 @@ mod tests {
             for (lang, src) in catalogs() {
                 assert!(
                     ftl_has_key(src, key),
-                    "i18n キー '{key}' が {lang} カタログに無い"
+                    "i18n key '{key}' is missing from the {lang} catalog"
                 );
             }
         }

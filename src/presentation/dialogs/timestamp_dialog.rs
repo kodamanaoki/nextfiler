@@ -24,27 +24,29 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::category::executable_prefix::read_edit;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 380;
 const MARGIN_LEFT: i32 = 20;
-const MARGIN_RIGHT: i32 = 12; // ボタン右端マージン（dialog_helper と同値）
-const CHK_WIDTH: i32 = 140; // 「アクセス日時を変更」が収まる幅
+const MARGIN_RIGHT: i32 = 12; // Right margin of the buttons (same value as dialog_helper)
+const CHK_WIDTH: i32 = 140; // A width in which "Change accessed" fits
 const GAP: i32 = 8;
 const DTP_X: i32 = MARGIN_LEFT + CHK_WIDTH + GAP; // 168
 const DTP_WIDTH: i32 = DIALOG_CLIENT_WIDTH - DTP_X - MARGIN_RIGHT; // 200
 const ROW_HEIGHT: i32 = 25;
 const ROW_SPACING: i32 = 34;
 
-// モード選択（#1465）。ラジオ 2 つ・シフト量の入力欄・書式のヒントが 3 種の行より上に載る。
+// Mode selection (#1465). The two radio buttons, the input field for the shift amount and the
+// format hint sit above the rows for the three kinds.
 const MODE0_Y: i32 = 16;
 const MODE_SPACING: i32 = 30;
 const MODE1_Y: i32 = MODE0_Y + MODE_SPACING; // 46
 const HINT_X: i32 = MARGIN_LEFT;
 const HINT_Y: i32 = MODE1_Y + ROW_HEIGHT + 6; // 77
 const HINT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT; // 348
-/// ヒントの予約行数。**明示的な改行を数えるだけでは足りない**——1 本が [`HINT_WIDTH`] に
-/// 収まらなければ折り返して行を増やし、予約が足りなければ下端が枠の外へ静かに切れる（#1384）。
-/// ja / en とも収まることは `the_hint_fits_the_reserved_height_in_both_languages` が縛る。
+/// The number of lines reserved for the hint. **Counting the explicit line breaks is not
+/// enough** — if one line does not fit in [`HINT_WIDTH`] it wraps and adds lines, and if the
+/// reservation falls short the bottom edge is silently cut off outside the frame (#1384). That ja
+/// and en both fit is pinned by `the_hint_fits_the_reserved_height_in_both_languages`.
 const HINT_ROWS: i32 = 3;
 const HINT_HEIGHT: i32 = LABEL_LINE_H * HINT_ROWS; // 60
 
@@ -54,7 +56,8 @@ const BUTTON_AREA_TOP_MARGIN: i32 = 12;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 272
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 314
 
-// 3 行（作成 / 更新 / アクセス）の順に固定。インデックスと FileTimestamps のフィールドが対応する。
+// Fixed to the order of three rows (created / modified / accessed). The index corresponds to the
+// fields of FileTimestamps.
 const ROW_COUNT: usize = 3;
 const CHK_IDS: [i32; ROW_COUNT] = [101, 103, 105];
 const DTP_IDS: [i32; ROW_COUNT] = [102, 104, 106];
@@ -63,20 +66,22 @@ const ID_MODE_RELATIVE: i32 = 108;
 const ID_SHIFT_EDIT: i32 = 109;
 const ID_SHIFT_HINT: i32 = 110;
 
-/// シフト量の初期値。**書式の見本を兼ねる**ので、空欄では始めない。
+/// The initial value of the shift amount. It **doubles as a sample of the format**, so it does not
+/// start empty.
 const ZERO_SHIFT: &str = "0:0:0 0:0:0";
 
-/// ダイアログが確定した「変更のしかた」（#1465）。
+/// The "way of changing" the dialog confirmed (#1465).
 ///
-/// 絶対指定は全項目へ同じ新日時を配れるが、相対シフトは**項目ごとに新日時が変わる**ので、
-/// ここでは新日時を作らず「どれを、どれだけずらすか」だけを返す。実際の日時を組み立てるのは
-/// 旧日時を持っている適用側（`FilePropertiesController`）で、モードによって新日時の作り方
-/// だけが分かれる。
+/// An absolute specification can hand the same new timestamp to every item, but a relative shift
+/// **changes the new timestamp per item**, so no new timestamp is built here and only "which ones,
+/// by how much" is returned. The actual timestamp is built by the applying side that holds the old
+/// timestamps (`FilePropertiesController`); only the way the new timestamp is made differs by mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimestampChangeSpec {
-    /// 絶対日時。チェックした種別のみ `Some`。
+    /// Absolute timestamps. `Some` only for the kinds that were checked.
     Absolute(FileTimestamps),
-    /// 元の日時からの相対シフト。`kinds` はチェックした種別で、`shift` は 3 種に共通の量。
+    /// A shift relative to the original timestamps. `kinds` are the kinds that were checked, and
+    /// `shift` is the amount common to the three kinds.
     Relative {
         kinds: TimestampKinds,
         shift: TimestampShift,
@@ -84,8 +89,8 @@ pub enum TimestampChangeSpec {
 }
 
 impl TimestampChangeSpec {
-    /// 変更する種別。どちらのモードでも同じ問い方ができるようにしておく（旧日時の捕捉は
-    /// モードに関わらずこの集合だけを見る）。
+    /// The kinds to change. It can be asked the same way in either mode (the capture of the old
+    /// timestamps looks only at this set, regardless of the mode).
     pub fn kinds(&self) -> TimestampKinds {
         match self {
             Self::Absolute(ts) => ts.kinds(),
@@ -93,7 +98,8 @@ impl TimestampChangeSpec {
         }
     }
 
-    /// 押しても何も起きない指定か（種別が 1 つも無い / シフト量が 0）。
+    /// Whether this is a specification for which pressing does nothing (no kind at all / the shift
+    /// amount is 0).
     pub fn is_no_change(&self) -> bool {
         match self {
             Self::Absolute(ts) => !ts.kinds().any(),
@@ -110,7 +116,8 @@ fn row_y(idx: usize) -> i32 {
     ROW0_Y + ROW_SPACING * idx as i32
 }
 
-/// 行インデックス（0=作成, 1=更新, 2=アクセス）がこの FS 能力で変更可能か（#939）。
+/// Whether the row index (0=created, 1=modified, 2=accessed) can be changed with this FS
+/// capability (#939).
 fn field_enabled(support: TimestampSupport, idx: usize) -> bool {
     matches!(
         (support, idx),
@@ -126,7 +133,7 @@ fn chk_label(idx: usize) -> String {
     }
 }
 
-/// 行インデックスに対応する初期日時を取り出す。
+/// Takes out the initial timestamp that corresponds to the row index.
 fn initial_for(initial: &FileTimestamps, idx: usize) -> Option<SystemTime> {
     match idx {
         0 => initial.created,
@@ -139,8 +146,8 @@ struct DialogState {
     window: HWND,
     chk: [HWND; ROW_COUNT],
     dtp: Vec<DateTimeField>,
-    /// 「日時をずらす」ラジオ。モードはこの 1 つのチェック状態が単一ソースで、別のフラグを
-    /// 持たない（持つと画面と食い違う経路が生まれる）。
+    /// The "Shift by" radio. The mode has this one check state as its single source and keeps no
+    /// separate flag (having one would create routes that disagree with the screen).
     mode_relative: HWND,
     shift_edit: HWND,
     initial: FileTimestamps,
@@ -156,8 +163,9 @@ impl DialogState {
         let dpi = self.dpi;
         let mut dtps = Vec::with_capacity(ROW_COUNT);
 
-        // モード選択（#1465）。群の先頭が「日時を指定」で、2 つ目は同じ群に足す
-        // （`GroupMember::Radio` は `WS_TABSTOP` も落とすので、Tab はラジオ群で 1 回だけ止まる）。
+        // Mode selection (#1465). The head of the group is "Set to", and the second is added to the
+        // same group (`GroupMember::Radio` also drops `WS_TABSTOP`, so Tab stops only once in the
+        // radio group).
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("dialog-timestamp-mode-absolute"))
@@ -174,8 +182,10 @@ impl DialogState {
             .id(ID_MODE_RELATIVE)
             .build()?;
 
-        // シフト量の入力欄。日時ピッカーと同じ x / 幅に置いて縦の線を揃える。
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
+        // The input field for the shift amount. Put it at the same x / width as the date-time
+        // pickers so that the vertical lines align.
+        // Without ES_AUTOHSCROLL, a single-line EDIT discards key input at the right edge of the
+        // display width (#985).
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .text(ZERO_SHIFT)
@@ -193,7 +203,7 @@ impl DialogState {
 
         for idx in 0..ROW_COUNT {
             let y = row_y(idx);
-            // 「変更する」チェックボックス（BS_AUTOCHECKBOX）。
+            // The "Change" check box (BS_AUTOCHECKBOX).
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&chk_label(idx))
@@ -202,7 +212,7 @@ impl DialogState {
                 .id(CHK_IDS[idx])
                 .build()?;
 
-            // 日時ピッカー。
+            // The date-time picker.
             let dtp = DateTimeField::new(
                 window,
                 DTP_IDS[idx],
@@ -225,7 +235,7 @@ impl DialogState {
             dtps.push(dtp);
         }
 
-        // OK/Cancel ボタン（右揃え）。
+        // OK/Cancel buttons (right-aligned).
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         let (x_ok, x_cancel) = (btn_xs[0], btn_xs[1]);
         DialogHelper::create_ok_cancel_buttons(
@@ -243,14 +253,15 @@ impl DialogState {
         Ok(dtps)
     }
 
-    /// 「日時をずらす」が選ばれているか。モードの単一ソース。
+    /// Whether "Shift by" is selected. The single source of the mode.
     fn is_relative(&self) -> bool {
         is_checked(self.mode_relative)
     }
 
-    /// チェック状態と FS 能力に応じて各行の活性を反映する。DTP はチェック時のみ有効で、
-    /// 相対シフトでは日時そのものを指定しないので**モードに関わらず無効**（チェックボックスは
-    /// 「どの種別をずらすか」として生きるので、こちらは能力だけで決まる）。
+    /// Reflects the enabled state of each row according to the check state and the FS capability.
+    /// The DTP is enabled only when checked, and since a relative shift does not specify the
+    /// timestamp itself it is **disabled regardless of the mode** (the check box stays alive as
+    /// "which kinds to shift", so it is decided by the capability alone).
     fn refresh_row_enabled(&self, idx: usize) {
         let supported = field_enabled(self.support, idx);
         let checked = is_checked(self.chk[idx]);
@@ -263,7 +274,7 @@ impl DialogState {
         }
     }
 
-    /// モードに応じて入力欄の活性を反映する。
+    /// Reflects the enabled state of the input fields according to the mode.
     fn refresh_mode(&self) {
         let relative = self.is_relative();
         unsafe {
@@ -274,7 +285,7 @@ impl DialogState {
         }
     }
 
-    /// チェックされている（かつ FS が対応している）種別の集合。
+    /// The set of kinds that are checked (and that the FS supports).
     fn checked_kinds(&self) -> TimestampKinds {
         let on = |idx: usize| field_enabled(self.support, idx) && is_checked(self.chk[idx]);
         TimestampKinds {
@@ -284,11 +295,12 @@ impl DialogState {
         }
     }
 
-    /// OK が押されたときの確定値。読めない綴りのときは知らせて `None`（ダイアログは閉じない）。
+    /// The value confirmed when OK is pressed. For an unreadable spelling it tells the user and
+    /// returns `None` (the dialog does not close).
     ///
-    /// 種別が 1 つもチェックされていなければシフト量は読まない——押しても何も起きない指定なのは
-    /// 絶対指定でも同じで、そちらだけ入力の綴りを咎めると「チェックを全部外したのに閉じられない」
-    /// になる。
+    /// If no kind is checked, the shift amount is not read — a specification for which pressing
+    /// does nothing is the same for an absolute specification, and blaming the spelling of the
+    /// input only here would give "I cleared every check and it still will not close".
     fn collect(&self, window: HWND) -> Option<TimestampChangeSpec> {
         let kinds = self.checked_kinds();
 
@@ -336,10 +348,11 @@ impl DialogState {
     }
 }
 
-/// `DateTimeField`（自前描画で font を自分に配る）以外の全コントロール id。
+/// All control ids other than `DateTimeField` (which draws itself and hands the font to itself).
 ///
-/// フォント適用と DPI 変更時の再適用で同じ一覧を使う。片方だけに足すと、DPI を変えたときだけ
-/// 一部のコントロールが前のフォントのままになる。
+/// The same list is used for applying the font and for re-applying it at a DPI change. If a
+/// control were added to only one of them, some controls would keep the previous font only when
+/// the DPI changes.
 fn non_dtp_ids() -> Vec<i32> {
     let mut ids = CHK_IDS.to_vec();
     ids.extend_from_slice(&[
@@ -378,7 +391,7 @@ impl DialogHandler for DialogState {
             if let Ok(chk) = unsafe { GetDlgItem(Some(window), chk_id) } {
                 self.chk[idx] = chk;
             }
-            // 初期はすべて未チェック（据え置き）。
+            // Initially everything is unchecked (left as is).
             set_checked(self.chk[idx], false);
         }
         for (id, slot) in [
@@ -389,7 +402,8 @@ impl DialogHandler for DialogState {
                 *slot = ctrl;
             }
         }
-        // 初期は絶対指定（#1465 以前と同じ画面）。能力とモードに応じて活性を配る。
+        // Initially absolute (the same screen as before #1465). Distribute the enabled states
+        // according to the capability and the mode.
         if let Ok(absolute) = unsafe { GetDlgItem(Some(window), ID_MODE_ABSOLUTE) } {
             set_checked(absolute, true);
         }
@@ -401,19 +415,19 @@ impl DialogHandler for DialogState {
         use crate::presentation::constants::id as const_id;
 
         if let Some(idx) = CHK_IDS.iter().position(|&c| c == id) {
-            // チェックボックス切り替え: DTP の活性を追随させる。
+            // Check box toggled: make the DTP's enabled state follow.
             self.refresh_row_enabled(idx);
             return LRESULT(0);
         }
 
         if id == ID_MODE_ABSOLUTE || id == ID_MODE_RELATIVE {
-            // モード切り替え: 日時ピッカーとシフト量の活性を入れ替える。
+            // Mode switched: swap the enabled states of the date-time pickers and the shift amount.
             self.refresh_mode();
             return LRESULT(0);
         }
 
         if id == const_id::ID_OK {
-            // 読めない綴りは閉じずに知らせる（`collect` が `None`）。
+            // An unreadable spelling is reported without closing (`collect` returns `None`).
             let Some(spec) = self.collect(window) else {
                 return LRESULT(0);
             };
@@ -463,7 +477,8 @@ impl DialogHandler for DialogState {
             );
         }
 
-        // モード選択・シフト量・ヒントを再配置（#1465）。生成時と同じ座標式を使う。
+        // Reposition the mode selection, the shift amount and the hint (#1465). The same coordinate
+        // expressions as at creation are used.
         unsafe {
             for (ctrl_id, x, y, w, h) in [
                 (
@@ -497,7 +512,7 @@ impl DialogHandler for DialogState {
             }
         }
 
-        // チェックボックスと DTP を再配置。
+        // Reposition the check boxes and the DTPs.
         unsafe {
             for (idx, &chk_id) in CHK_IDS.iter().enumerate() {
                 let y = row_y(idx);
@@ -522,7 +537,7 @@ impl DialogHandler for DialogState {
                 }
             }
 
-            // ボタン再配置（右揃え）。
+            // Reposition the buttons (right-aligned).
             let btn_xs =
                 DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
             for (btn_id, x) in [
@@ -566,12 +581,14 @@ impl TimestampDialog {
         Self { parent }
     }
 
-    /// 一括タイムスタンプ変更ダイアログを表示する（#939）。
+    /// Shows the bulk timestamp change dialog (#939).
     ///
-    /// `initial` は各日時ピッカーの初期値（通常はフォーカス項目の値）。`support` は FS の対応範囲で、
-    /// 変更不可の日時フィールドはチェックボックス/ピッカーが無効化される。戻り値は OK 時の
-    /// [`TimestampChangeSpec`]（絶対指定なら「チェックした種別のみ `Some`」の
-    /// [`FileTimestamps`]、相対シフトなら種別の集合とシフト量）、キャンセル時は `None`。
+    /// `initial` is the initial value of each date-time picker (normally the value of the focused
+    /// item). `support` is the range the FS supports, and the check boxes / pickers of timestamp
+    /// fields that cannot be changed are disabled. The return value is the
+    /// [`TimestampChangeSpec`] on OK (for an absolute specification, a [`FileTimestamps`] that is
+    /// `Some` only for the kinds that were checked; for a relative shift, the set of kinds and the
+    /// shift amount), and `None` on Cancel.
     pub fn show(
         &self,
         initial: FileTimestamps,
@@ -660,11 +677,13 @@ mod tests {
     use super::*;
     use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
 
-    /// 書式のヒントは**折り返しを含めて**予約した高さに収まる（ja / en の両方で）。
+    /// The format hint fits in the reserved height **including wrapping** (in both ja and en).
     ///
-    /// 明示的な改行を数えても意味がない——1 本が [`HINT_WIDTH`] を超えれば折り返して行を増やし、
-    /// 予約が足りなければ下端が枠の外へ静かに切れる（#1384）。書式を説明する唯一の場所なので、
-    /// 文言を伸ばしたらここで落ちるようにしておく。必要な行数は言語で違うので両方を測る。
+    /// Counting the explicit line breaks is meaningless — if one line exceeds [`HINT_WIDTH`] it
+    /// wraps and adds lines, and if the reservation falls short the bottom edge is silently cut
+    /// off outside the frame (#1384). It is the only place that explains the format, so it is made
+    /// to fail here when the text is lengthened. The number of lines needed differs by language,
+    /// so both are measured.
     #[test]
     fn the_hint_fits_the_reserved_height_in_both_languages() {
         for locale in ["ja", "en"] {
@@ -672,36 +691,40 @@ mod tests {
             let needed = estimated_label_rows(&text, HINT_WIDTH);
             assert!(
                 needed <= HINT_ROWS,
-                "{locale} のヒントが {needed} 行になる（予約は {HINT_ROWS} 行）: {text}"
+                "the {locale} hint takes {needed} lines ({HINT_ROWS} are reserved): {text}"
             );
         }
     }
 
-    /// 入力欄の初期値は**書式の見本を兼ねる**ので、パーサーが読めなければならない。
+    /// The initial value of the input field **doubles as a sample of the format**, so the parser
+    /// must be able to read it.
     ///
-    /// 構文を変えたときに見本だけが取り残されると、画面が「読めない綴り」を勧めることになる。
+    /// If only the sample is left behind when the syntax changes, the screen ends up recommending
+    /// an "unreadable spelling".
     #[test]
     fn the_prefilled_shift_is_readable_and_means_no_change() {
         let shift = TimestampShift::parse(ZERO_SHIFT)
-            .unwrap_or_else(|| panic!("{ZERO_SHIFT} を読めない（見本と構文が食い違っている）"));
-        assert!(shift.is_zero(), "見本が変更なしを表していない");
+            .unwrap_or_else(|| panic!("{ZERO_SHIFT} is unreadable (sample and syntax disagree)"));
+        assert!(shift.is_zero(), "the sample does not mean no change");
     }
 
-    /// 「押しても何も起きない指定」はモードによらず同じ判定で拾う。
+    /// A "specification for which pressing does nothing" is caught by the same judgment in either
+    /// mode.
     ///
-    /// 絶対指定の「1 つもチェックしていない」に相当するのが、相対シフトでは 2 つある——
-    /// 種別が空、またはシフト量が 0。どちらも投入せずに戻る側へ倒す。
+    /// What corresponds to "nothing is checked" in an absolute specification is two things in a
+    /// relative shift — the kinds are empty, or the shift amount is 0. Both fall to the side that
+    /// returns without submitting.
     #[test]
     fn a_specification_that_changes_nothing_is_recognised_in_both_modes() {
         let modified = TimestampKinds {
             modified: true,
             ..Default::default()
         };
-        let one_day = TimestampShift::parse("0:0:1 0:0:0").expect("読める");
+        let one_day = TimestampShift::parse("0:0:1 0:0:0").expect("readable");
 
         assert!(
             TimestampChangeSpec::Absolute(FileTimestamps::default()).is_no_change(),
-            "種別が 1 つも無い絶対指定は変更にならない"
+            "an absolute specification with no kind at all changes nothing"
         );
         assert!(
             TimestampChangeSpec::Relative {
@@ -709,7 +732,7 @@ mod tests {
                 shift: one_day,
             }
             .is_no_change(),
-            "種別が 1 つも無ければ、量があっても変更にならない"
+            "with no kind at all, it changes nothing even if there is an amount"
         );
         assert!(
             TimestampChangeSpec::Relative {
@@ -717,7 +740,7 @@ mod tests {
                 shift: TimestampShift::default(),
             }
             .is_no_change(),
-            "量が 0 なら、種別があっても変更にならない"
+            "with an amount of 0, it changes nothing even if there are kinds"
         );
         assert!(
             !TimestampChangeSpec::Relative {
@@ -725,11 +748,12 @@ mod tests {
                 shift: one_day,
             }
             .is_no_change(),
-            "種別も量もあるのに変更なしと判定してはならない"
+            "it must not be judged as no change when there are both kinds and an amount"
         );
     }
 
-    /// 変更する種別の問い方はモードで変わらない（旧日時の捕捉が 1 つで済むことの根拠）。
+    /// The way of asking for the kinds to change does not vary by mode (the grounds for the capture
+    /// of the old timestamps needing only one).
     #[test]
     fn the_kinds_to_change_read_the_same_in_both_modes() {
         let kinds = TimestampKinds {

@@ -1,17 +1,19 @@
-//! 起動の振り分け 1 件の追加・編集ダイアログ（#1384 / #1358）。
+//! The dialog for adding and editing one launch dispatch rule (#1384 / #1358).
 //!
-//! 設定ダイアログの「ビューアー」パネル（[`panel_viewer`]）と「開くアプリ」パネル
-//! （[`panel_open`]）から開く。編集するのは 2 つの値——対象のファイル名パターンと、起動する
-//! コマンドラインの前置き。
+//! It is opened from the "Viewer" panel ([`panel_viewer`]) and the "Open with" panel
+//! ([`panel_open`]) of the settings dialog. It edits two values — the file name pattern to match,
+//! and the prefix of the command line to launch.
 //!
-//! **どちらから開いても文言は同じ**にしてある。ここは「この名前をこのアプリで開く」という
-//! 1 行だけを扱い、それがどのコマンド（`V` か `X` か）の表なのかはパネル側の見出しが言う。
-//! 文言をコマンドごとに分けると、同じ入力欄に別の規約があるかのように読める。
+//! **The wording is the same whichever panel opens it.** This dialog deals only with the single
+//! line "open this name with this application", and which command's table it belongs to (`V` or
+//! `X`) is said by the heading on the panel side. If the wording were split per command, the same
+//! input field would read as if it had a different convention.
 //!
-//! 「参照…」で選んだパスの引用と入力欄の読み取りは
-//! [`executable_prefix`](crate::presentation::dialogs::settings_dialog::category::executable_prefix)
-//! を借りる。ここで自前の写しを持つと、**同じ書き方がフォールバックの欄では動くのに振り分けの
-//! 行では動かない**という利用者に説明の付かない差が生まれる（#855 / #1490 と同じ規約）。
+//! The quoting of the path chosen with "Browse..." and the reading of the input fields borrow
+//! [`executable_prefix`](crate::presentation::dialogs::settings_dialog::category::executable_prefix).
+//! If this module kept its own copy, it would create a difference that cannot be explained to the
+//! user — **the same notation works in the fallback field but not in a dispatch row** (the same
+//! convention as #855 / #1490).
 //!
 //! [`panel_viewer`]: crate::presentation::dialogs::settings_dialog::category::panel_viewer
 //! [`panel_open`]: crate::presentation::dialogs::settings_dialog::category::panel_open
@@ -53,7 +55,7 @@ const ID_HINT: i32 = 106;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-/// 前置きは「実行ファイルのパス + 引数」なので、標準の 400 では狭い。
+/// The prefix is "the path of the executable + arguments", so the standard 400 is too narrow.
 const DIALOG_WIDTH: i32 = 480;
 const MARGIN: i32 = 20;
 const FIELD_X: i32 = MARGIN;
@@ -63,12 +65,13 @@ const LABEL_H: i32 = 18;
 const LABEL_EDIT_GAP: i32 = 4;
 const FIELD_GAP: i32 = 12;
 const BROWSE_W: i32 = 88;
-/// 前置きの欄だけは右隣に「参照…」ボタンを置くぶん狭い。
+/// Only the prefix field is narrower, to make room for the "Browse..." button on its right.
 const COMMAND_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
-/// 前置きの欄に見えている行数（#1919）。
+/// The number of lines visible in the prefix field (#1919).
 ///
-/// 1 行に 1 つの前置きを書き、2 つ以上書くと開くときに選択メニューが出る。**1 行しか見えない
-/// と「複数書ける」ことが画面から分からない**ので、既定で数行ぶんの高さを取る。
+/// One prefix is written per line, and when two or more are written a selection menu appears at
+/// open time. **If only one line were visible, the screen would not show that "several can be
+/// written"**, so a height of several lines is taken by default.
 const COMMAND_EDIT_LINES: i32 = 4;
 const COMMAND_EDIT_H: i32 = EDIT_H * COMMAND_EDIT_LINES;
 
@@ -77,23 +80,26 @@ const PATTERNS_EDIT_Y: i32 = PATTERNS_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const COMMAND_LABEL_Y: i32 = PATTERNS_EDIT_Y + EDIT_H + FIELD_GAP;
 const COMMAND_EDIT_Y: i32 = COMMAND_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const HINT_Y: i32 = COMMAND_EDIT_Y + COMMAND_EDIT_H + FIELD_GAP;
-/// ヒントの論理行数。[`hint_text`] が `\r\n` で連結する本数と**同じ数**にする。
+/// The number of logical lines of the hint. It must be **the same number** as the lines that
+/// [`hint_text`] joins with `\r\n`.
 const HINT_LINES: i32 = 4;
-/// 論理 1 行が折り返して占めうる最大の行数。
+/// The maximum number of lines one logical line can occupy by wrapping.
 ///
-/// **明示的な改行の数を数えるだけでは足りない。** 1 本が [`FIELD_W`] に収まらなければ
-/// 折り返して 2 行を占め、予約が足りなければ下端が枠の外へ静かに切れる（#867 の凡例は
-/// 1 本が短かったので偶然成立していただけ）。実際に ja / en とも 2 行になる本があるので
-/// 2 を取り、収まっていることは `the_hint_fits_the_reserved_height_in_both_languages` が
-/// [`estimated_label_rows`] で縛る。
+/// **Counting the explicit line breaks is not enough.** If one line does not fit in [`FIELD_W`],
+/// it wraps and occupies 2 lines, and if the reservation falls short the bottom edge is silently
+/// cut off outside the frame (the legend of #867 held only by accident, because each of its lines
+/// was short). There are lines that take 2 lines in both ja and en, so 2 is taken, and that they
+/// fit is pinned by `the_hint_fits_the_reserved_height_in_both_languages` with
+/// [`estimated_label_rows`].
 const HINT_MAX_ROWS_PER_LINE: i32 = 2;
 const HINT_H: i32 = LABEL_LINE_H * HINT_LINES * HINT_MAX_ROWS_PER_LINE;
 const BUTTON_Y: i32 = HINT_Y + HINT_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-/// (id, x, y, w, h) の 96 DPI 基準レイアウト。生成と DPI 変更時の再配置で共有する
-/// （別々に書くと、片方だけ直して「DPI を変えるとレイアウトが崩れる」になる）。
+/// The layout of (id, x, y, w, h) based on 96 DPI. Shared by creation and the repositioning at a
+/// DPI change (if they were written separately, fixing only one would give "the layout breaks
+/// when the DPI changes").
 const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (
         ID_PATTERNS_LABEL,
@@ -129,10 +135,11 @@ fn all_control_ids() -> Vec<i32> {
         .collect()
 }
 
-/// ヒントを構成する i18n キー（[`HINT_LINES`] 本）。
+/// The i18n keys that make up the hint ([`HINT_LINES`] lines).
 ///
-/// 読み方は即時フィルター（`/`）と同一なので、ここで独自の説明を書かず「同じ書き方」と
-/// 伝える。高さの見積もりを縛るテストが同じ表を引けるよう、並びをここに置く。
+/// The way of reading is identical to the instant filter (`/`), so no separate explanation is
+/// written here and it just says "same notation". The order is kept here so that the test pinning
+/// the height estimate can look up the same table.
 const HINT_KEYS: [&str; HINT_LINES as usize] = [
     "launch-rule-edit-hint-example",
     "launch-rule-edit-hint-mask",
@@ -140,7 +147,7 @@ const HINT_KEYS: [&str; HINT_LINES as usize] = [
     "launch-rule-edit-hint-multiple",
 ];
 
-/// パターンの書き方の説明（[`HINT_LINES`] 本を改行で連結）。
+/// The explanation of how to write a pattern ([`HINT_LINES`] lines joined with line breaks).
 fn hint_text() -> String {
     HINT_KEYS
         .iter()
@@ -149,11 +156,13 @@ fn hint_text() -> String {
         .join("\r\n")
 }
 
-/// 前置きの欄のテキストを 1 行 1 件の並びへ割る（#1919）。空行と空白のみの行は落とす。
+/// Splits the text of the prefix field into a list of one entry per line (#1919). Empty lines and
+/// lines of only whitespace are dropped.
 ///
-/// 読み方は自動更新の除外・アイコンの拡張子指定（`panel_watch` / `panel_icons`）と同じ規約に
-/// 揃えてある——**複数行の欄は「1 行 1 件、空行は無視」**。ここだけ別の割り方にすると、同じ
-/// 見た目の欄が場所によって違う意味を持つ。
+/// The way of reading is aligned with the same convention as the auto-refresh exclusions and the
+/// icon extension specification (`panel_watch` / `panel_icons`) — **a multi-line field is "one
+/// entry per line, empty lines ignored"**. If only this place split differently, fields that look
+/// the same would mean different things in different places.
 fn commands_from_text(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -162,30 +171,36 @@ fn commands_from_text(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 振り分け 1 件を前置きの欄へ出す文字列にする（#1919）。[`commands_from_text`] の逆。
+/// Turns one dispatch rule into the string shown in the prefix field (#1919). The inverse of
+/// [`commands_from_text`].
 ///
-/// EDIT へ渡すので改行は `\r\n`。`\n` だけを渡すと 1 行に潰れて表示される。
+/// It is handed to an EDIT, so the line break is `\r\n`. Passing only `\n` is displayed collapsed
+/// into one line.
 fn text_from_commands(rule: &LaunchRuleConfig) -> String {
     rule.commands().join("\r\n")
 }
 
-/// 入力欄の 2 つの値から 1 件の振り分けを組む。組めなければ**足りない欄の id** を返す。
+/// Builds one dispatch rule from the two values of the input fields. If it cannot be built, it
+/// returns **the id of the missing field**.
 ///
-/// 両方の欄が必須。片方でも欠けたまま保存すると、その行は `AppConfig::viewer_rules()` が
-/// 実行時に落とすので**振り分けが効かない**——「保存できたのに効かない」を作らないよう、
-/// ここで止めて理由を出す。前置きの欄は**使える行が 1 つも無ければ**空欄と同じ扱い。
+/// Both fields are required. If it were saved with either one missing, that row would be dropped
+/// at run time by `AppConfig::viewer_rules()` and **the dispatch would have no effect** — to avoid
+/// creating "it saved but has no effect", it is stopped here and the reason is shown. The prefix
+/// field is treated the same as empty **when it has no usable line at all**.
 ///
-/// **空白のみは「空」として扱い、保存する値も trim する。** 値はここへ来る前に
-/// [`read_edit`] が trim しているが、その保証を別モジュールに預けたままにすると、あちらが
-/// trim をやめた瞬間にここが黙って空白だけの行を保存し始める（=上の「効かない行」が復活する）。
-/// 判定と保存する値をこの 1 か所で揃えておけば、`read_edit` の実装に関わらず成立する。
-/// 間の空白は引数の区切りなので残す。
+/// **Whitespace only is treated as "empty", and the value to be saved is trimmed too.** The value
+/// has been trimmed by [`read_edit`] before it gets here, but if that guarantee were left with
+/// another module, the moment that module stopped trimming this place would silently start saving
+/// whitespace-only rows (= the "row with no effect" above would be back). If the judgment and the
+/// saved value are aligned in this one place, it holds regardless of the implementation of
+/// `read_edit`. Whitespace in between separates the arguments, so it is kept.
 ///
-/// 2 行目以降は `commands` へ入れる（#1919）。**1 行しか書かなかったときは `commands` を
-/// `None` にする**——`Some(vec![])` を書くと、1 件しか登録していない行の TOML が #1358 の
-/// ときと変わってしまう。
+/// The second and later lines go into `commands` (#1919). **When only one line was written,
+/// `commands` is `None`** — writing `Some(vec![])` would make the TOML of a row that registers
+/// only one entry differ from what it was at #1358.
 ///
-/// コントロールを作らずに検証できるよう、`HWND` を受け取らない純粋な関数にしてある。
+/// It is a pure function that takes no `HWND`, so that it can be verified without creating
+/// controls.
 fn rule_from_inputs(patterns: &str, commands_text: &str) -> Result<LaunchRuleConfig, i32> {
     if patterns.trim().is_empty() {
         return Err(ID_PATTERNS_EDIT);
@@ -205,10 +220,11 @@ fn rule_from_inputs(patterns: &str, commands_text: &str) -> Result<LaunchRuleCon
 struct DialogState {
     result: Option<LaunchRuleConfig>,
     initial: LaunchRuleConfig,
-    /// この窓のタイトル（追加 / 編集）。入力を拒むときのモーダルにも**同じもの**を使う。
+    /// The title of this window (add / edit). **The same one** is used for the modal when input is
+    /// refused.
     ///
-    /// `show()` が出し分けた値をここへ持たせるのは、`reject()` が片方のキーを決め打ちすると
-    /// 追加中に「振り分けの編集」というタイトルのエラーが出るため（実機で確認済み）。
+    /// The value that `show()` selected is held here because if `reject()` hard-coded one of the
+    /// keys, an error titled "Edit rule" would appear while adding (confirmed on a real machine).
     title: String,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -217,11 +233,12 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
-        // 長いパスと引数を扱うのでどちらの欄にも要る。
+        // Without ES_AUTOHSCROLL, a single-line EDIT discards key input at the right edge of the
+        // display width (#985). Both fields handle long paths and arguments, so both need it.
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-        // 前置きの欄は 1 行 1 件の複数行（#1919）。**ES_WANTRETURN が無いと Enter が既定
-        // ボタン（OK）へ行き、改行を入れられない**（`panel_icons` の拡張子欄と同じ）。
+        // The prefix field is multi-line, one entry per line (#1919). **Without ES_WANTRETURN,
+        // Enter goes to the default button (OK) and a line break cannot be entered** (the same as
+        // the extension field of `panel_icons`).
         let command_edit_style = edit_style
             | WS_VSCROLL
             | WINDOW_STYLE(ES_MULTILINE as u32)
@@ -265,7 +282,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second of the button band. Keep the Win32 convention that the arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -285,15 +303,15 @@ impl DialogState {
         }
     }
 
-    /// 複数行の欄の**末尾が見える位置**までスクロールする（#1919）。
+    /// Scrolls the multi-line field to a position where **its end is visible** (#1919).
     ///
-    /// `SetWindowTextW` はスクロール位置を先頭へ戻すので、[`COMMAND_EDIT_LINES`] 行を超えた
-    /// 状態で「参照…」を押すと、足した行が枠の外に隠れて**何も起きていないように見える**。
-    /// キャレットを末尾へ置いてから見える位置まで送る。
+    /// `SetWindowTextW` returns the scroll position to the top, so pressing "Browse..." in a state
+    /// beyond [`COMMAND_EDIT_LINES`] lines would hide the added line outside the frame and **look
+    /// as if nothing happened**. Place the caret at the end and then scroll it into view.
     fn scroll_to_end(window: HWND, ctrl_id: i32) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
-                // `EM_SETSEL` の (-1, -1) は「選択なしで末尾へ」。
+                // `EM_SETSEL` with (-1, -1) means "to the end with no selection".
                 let _ = SendMessageW(ctrl, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
                 let _ = SendMessageW(ctrl, EM_SCROLLCARET, None, None);
             }
@@ -308,9 +326,10 @@ impl DialogState {
         }
     }
 
-    /// 入力を検証して 1 件の振り分けへまとめる。両方の欄が必須。
+    /// Validates the input and gathers it into one dispatch rule. Both fields are required.
     ///
-    /// 判定の本体は [`rule_from_inputs`]（コントロールを作らずに検証できる形）。
+    /// The body of the judgment is [`rule_from_inputs`] (a form that can be verified without
+    /// creating controls).
     fn validate_and_collect(&self, window: HWND) -> Option<LaunchRuleConfig> {
         let patterns = Self::get_text(window, ID_PATTERNS_EDIT);
         let command = Self::get_text(window, ID_COMMAND_EDIT);
@@ -324,7 +343,7 @@ impl DialogState {
         }
     }
 
-    /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
+    /// Refuses the input, shows the reason and returns focus to the relevant field.
     fn reject(&self, window: HWND, ctrl_id: i32) {
         DialogHelper::show_error_message(
             window,
@@ -356,8 +375,8 @@ impl DialogHandler for DialogState {
             ID_PATTERNS_EDIT,
             initial.patterns.as_deref().unwrap_or(""),
         );
-        // 前置きは 1 行 1 件で出す（#1919）。`command` だけを出すと、2 件目以降を持つ行を
-        // 開いて OK した瞬間にそれが消える。
+        // Show the prefix one entry per line (#1919). If only `command` were shown, opening a row
+        // that has a second or later entry and pressing OK would make those disappear.
         Self::set_text(window, ID_COMMAND_EDIT, &text_from_commands(&initial));
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_PATTERNS_EDIT) {
@@ -380,12 +399,14 @@ impl DialogHandler for DialogState {
                 if let Some(path) =
                     browse_executable(window, &crate::fl!("launch-rule-edit-browse-title"))
                 {
-                    // 前置きは起動時にそのまま先頭へ置かれるので、空白を含むパスは
-                    // ここで囲んでおく（フォールバックの欄と同じ扱い）。
+                    // The prefix is placed as is at the head at launch time, so a path that
+                    // contains whitespace is quoted here (the same treatment as the fallback
+                    // field).
                     //
-                    // **既にある行は消さず、末尾へ 1 行足す**（#1919）。欄ごと置き換えると、
-                    // 2 つ目のアプリを選ぶつもりで押した「参照…」が 1 つ目を消す。空欄なら
-                    // 足した 1 行がそのまま全体になるので、1 件だけ登録する使い方は変わらない。
+                    // **Existing lines are not erased; one line is appended at the end** (#1919).
+                    // If the whole field were replaced, "Browse..." pressed to choose a second
+                    // application would erase the first. If the field is empty, the one line added
+                    // becomes the whole, so the use of registering only one entry is unchanged.
                     let mut commands = commands_from_text(&Self::get_text(window, ID_COMMAND_EDIT));
                     commands.push(quote_if_needed(&path));
                     Self::set_text(window, ID_COMMAND_EDIT, &commands.join("\r\n"));
@@ -472,10 +493,10 @@ impl DialogHandler for DialogState {
 pub struct LaunchRuleEditDialog;
 
 impl LaunchRuleEditDialog {
-    /// 振り分け 1 件を追加・編集するモーダルダイアログを表示する。
+    /// Shows a modal dialog that adds or edits one dispatch rule.
     ///
-    /// `initial` が `Some` なら編集モード（値を初期表示）。OK なら入力内容、キャンセルなら
-    /// `None` を返す。
+    /// If `initial` is `Some`, it is edit mode (the values are shown initially). It returns the
+    /// input on OK and `None` on Cancel.
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -534,7 +555,8 @@ impl LaunchRuleEditDialog {
 mod tests {
     use super::*;
 
-    /// ヒントの論理行数は [`HINT_LINES`] と一致し、文言はすべて i18n から出る。
+    /// The number of logical lines of the hint matches [`HINT_LINES`], and every text comes from
+    /// i18n.
     #[test]
     fn the_hint_is_built_from_every_key_it_declares() {
         crate::tests::i18n::init_i18n();
@@ -543,24 +565,28 @@ mod tests {
         assert_eq!(
             hint.lines().count(),
             HINT_LINES as usize,
-            "ヒントの論理行数と宣言がずれている: {hint}"
+            "the number of logical lines of the hint disagrees with the declaration: {hint}"
         );
         for key in HINT_KEYS {
             let text = crate::infrastructure::i18n::tr(key);
             assert_ne!(
                 text, key,
-                "{key} が i18n に無い（キーがそのまま返っている）"
+                "{key} is not in i18n (the key itself was returned)"
             );
-            assert!(hint.contains(&text), "{key} の文言がヒントに無い: {hint}");
+            assert!(
+                hint.contains(&text),
+                "the text of {key} is not in the hint: {hint}"
+            );
         }
     }
 
-    /// ヒントは**折り返しを含めて**予約した高さに収まる（ja / en の両方で）。
+    /// The hint fits in the reserved height **including wrapping** (in both ja and en).
     ///
-    /// 明示的な改行の数だけを数えても意味がない——1 本が [`FIELD_W`] を超えれば折り返して
-    /// 2 行を占め、予約が足りなければ下端が枠の外へ静かに切れる。実際に切れて困るのは
-    /// 「ワイルドカードを含まない書き方は部分一致」という**いちばん誤解を招く行**なので、
-    /// 文言を伸ばしたらここで落ちるようにしておく。
+    /// Counting only the explicit line breaks is meaningless — if one line exceeds [`FIELD_W`] it
+    /// wraps and occupies 2 lines, and if the reservation falls short the bottom edge is silently
+    /// cut off outside the frame. What would really hurt if cut off is the line "a notation
+    /// without wildcards is a substring match", **the line most likely to cause a
+    /// misunderstanding**, so it is made to fail here when the text is lengthened.
     #[test]
     fn the_hint_fits_the_reserved_height_in_both_languages() {
         use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
@@ -573,51 +599,52 @@ mod tests {
                 let needed = estimated_label_rows(&text, FIELD_W);
                 assert!(
                     needed <= HINT_MAX_ROWS_PER_LINE,
-                    "{locale} の {key} が {needed} 行になる（1 本あたり {HINT_MAX_ROWS_PER_LINE} 行まで）: {text}"
+                    "{key} in {locale} takes {needed} lines (up to {HINT_MAX_ROWS_PER_LINE} per line): {text}"
                 );
                 rows += needed;
             }
             assert!(
                 rows <= reserved_rows,
-                "{locale} のヒントが {rows} 行必要なのに {reserved_rows} 行しか取っていない"
+                "the {locale} hint needs {rows} lines but only {reserved_rows} are reserved"
             );
         }
     }
 
-    /// **空白だけの入力は「空」として拒む**（PR #1905 レビュー P2）。
+    /// **Whitespace-only input is refused as "empty"** (PR #1905 review P2).
     ///
-    /// 通してしまうと、その行は `AppConfig::viewer_rules()` が実行時に落とすので
-    /// 「保存できたのに振り分けが効かない」になる——このダイアログが防いでいるものそのもの。
-    /// 拒む欄の id まで見るのは、フォーカスを戻す先が違えば利用者はどちらを直せばよいか
-    /// 分からないため。
+    /// If it were let through, that row would be dropped at run time by
+    /// `AppConfig::viewer_rules()` and become "it saved but the dispatch has no effect" — exactly
+    /// what this dialog prevents. The id of the refused field is checked as well because, if the
+    /// field focus returns to differed, the user would not know which one to fix.
     #[test]
     fn blank_and_whitespace_only_inputs_are_rejected() {
-        // (パターン, 前置き, フォーカスを戻す欄, 説明)
+        // (pattern, prefix, the field focus returns to, description)
         let cases = [
-            ("", "v.exe", ID_PATTERNS_EDIT, "パターンが空"),
-            ("   ", "v.exe", ID_PATTERNS_EDIT, "パターンが空白のみ"),
+            ("", "v.exe", ID_PATTERNS_EDIT, "the pattern is empty"),
+            ("   ", "v.exe", ID_PATTERNS_EDIT, "whitespace-only pattern"),
             (
                 "\t \u{3000}",
                 "v.exe",
                 ID_PATTERNS_EDIT,
-                "全角空白やタブでも空",
+                "full-width whitespace and tabs are empty too",
             ),
-            ("*.log", "", ID_COMMAND_EDIT, "前置きが空"),
-            ("*.log", "  ", ID_COMMAND_EDIT, "前置きが空白のみ"),
-            // 両方欠けているときは先に見るパターン欄へ戻す。
-            ("  ", "  ", ID_PATTERNS_EDIT, "両方が空白のみ"),
+            ("*.log", "", ID_COMMAND_EDIT, "the prefix is empty"),
+            ("*.log", "  ", ID_COMMAND_EDIT, "whitespace-only prefix"),
+            // When both are missing, return to the pattern field, which is looked at first.
+            ("  ", "  ", ID_PATTERNS_EDIT, "both are whitespace only"),
         ];
 
         for (patterns, command, expected_ctrl, desc) in cases {
             assert_eq!(
                 rule_from_inputs(patterns, command),
                 Err(expected_ctrl),
-                "{desc}: 拒否されるべき"
+                "{desc}: should be rejected"
             );
         }
     }
 
-    /// 揃っていれば通り、**前後の空白は落として**保存する（間の空白は引数の区切りなので残す）。
+    /// If both are present it passes, and is saved with **leading and trailing whitespace dropped**
+    /// (whitespace in between separates the arguments, so it is kept).
     #[test]
     fn a_complete_rule_is_accepted_with_its_edges_trimmed() {
         assert_eq!(
@@ -630,11 +657,12 @@ mod tests {
         );
     }
 
-    /// 前置きの欄は 1 行 1 件（#1919）。2 行目以降が `commands` へ入る。
+    /// The prefix field is one entry per line (#1919). The second and later lines go into
+    /// `commands`.
     ///
-    /// 各行の前後の空白は落とし、空行は飛ばす。**1 行しか書かなければ `commands` は
-    /// `None`** ——`Some(vec![])` を書くと、1 件だけ登録している行の TOML が #1358 の
-    /// ときと変わってしまう。
+    /// Leading and trailing whitespace of each line is dropped, and empty lines are skipped. **If
+    /// only one line is written, `commands` is `None`** — writing `Some(vec![])` would make the
+    /// TOML of a row that registers only one entry differ from what it was at #1358.
     #[test]
     fn several_lines_become_the_second_and_later_commands() {
         assert_eq!(
@@ -653,29 +681,32 @@ mod tests {
                 command: Some("md.exe".to_string()),
                 commands: None,
             }),
-            "1 行だけなら `commands` は書かない"
+            "`commands` is not written for a single line"
         );
     }
 
-    /// 空行しか無い前置きの欄は「空欄」と同じ扱い（#1919）。
+    /// A prefix field with only blank lines is treated the same as an "empty field" (#1919).
     ///
-    /// 改行があるぶん `trim` では空にならないので、**行へ割ってから数える**必要がある。
-    /// ここを取り違えると、改行だけの欄が「1 件書いてある」と通って実行時に落ちる行になる。
+    /// Because of the line breaks it does not become empty with `trim`, so it has to be **split
+    /// into lines and then counted**. If this is gotten wrong, a field of only line breaks passes
+    /// as "one entry is written" and becomes a row that is dropped at run time.
     #[test]
     fn a_command_field_of_blank_lines_is_rejected() {
         for text in ["\r\n\r\n", "  \r\n\t\r\n\u{3000}"] {
             assert_eq!(
                 rule_from_inputs("*.md", text),
                 Err(ID_COMMAND_EDIT),
-                "{text:?} は空欄と同じ"
+                "{text:?} is the same as an empty field"
             );
         }
     }
 
-    /// 編集で開いた行は、**2 件目以降を持ったまま**欄へ出て往復する（#1919）。
+    /// A row opened for editing is shown in the field **with its second and later entries kept**
+    /// and round-trips (#1919).
     ///
-    /// `command` だけを出していると、複数登録した行を開いて OK した瞬間に 2 件目以降が
-    /// 消える（`rule_from_inputs` は欄に見えているものしか組み立てられない）。
+    /// If only `command` were shown, opening a row with several registered entries and pressing OK
+    /// would make the second and later entries disappear (`rule_from_inputs` can only build what
+    /// is visible in the field).
     #[test]
     fn editing_a_multi_command_rule_round_trips_through_the_field() {
         let rule = LaunchRuleConfig {
@@ -689,10 +720,11 @@ mod tests {
         assert_eq!(rule_from_inputs("*.md", &text), Ok(rule));
     }
 
-    /// 「参照…」は欄を置き換えず、末尾へ 1 行足す（#1919）。
+    /// "Browse..." does not replace the field; it appends one line at the end (#1919).
     ///
-    /// 欄ごと置き換えると、2 つ目のアプリを選ぶつもりで押した「参照…」が 1 つ目を消す。
-    /// ここでは足し方の規則だけを押さえる（ファイル選択そのものはモーダルなので実機の領分）。
+    /// If the whole field were replaced, "Browse..." pressed to choose a second application would
+    /// erase the first. Only the rule for how to append is pinned here (the file selection itself
+    /// is modal, so it is a matter for in-app verification).
     #[test]
     fn browsing_appends_a_line_instead_of_replacing_the_field() {
         let mut commands = commands_from_text("md.exe\r\ncode.exe");
@@ -703,17 +735,19 @@ mod tests {
             "md.exe\r\ncode.exe\r\n\"C:\\a b\\notepad.exe\""
         );
 
-        // 空欄なら足した 1 行がそのまま全体になる（1 件だけ登録する使い方は変わらない）。
+        // If the field is empty, the one line added becomes the whole (the use of registering
+        // only one entry is unchanged).
         let mut from_empty = commands_from_text("");
         from_empty.push(quote_if_needed(r"C:\tools\v.exe"));
         assert_eq!(from_empty.join("\r\n"), r"C:\tools\v.exe");
     }
 
-    /// ダイアログのコントロール id は互いに重複しない（フォント適用と再配置が id で引くため）。
+    /// The dialog's control ids do not duplicate each other (because applying the font and
+    /// repositioning look controls up by id).
     #[test]
     fn control_ids_are_unique() {
         let ids = all_control_ids();
         let unique: std::collections::BTreeSet<i32> = ids.iter().copied().collect();
-        assert_eq!(ids.len(), unique.len(), "id が重複している: {ids:?}");
+        assert_eq!(ids.len(), unique.len(), "ids are duplicated: {ids:?}");
     }
 }

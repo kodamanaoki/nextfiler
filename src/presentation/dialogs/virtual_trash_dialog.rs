@@ -1,13 +1,16 @@
-//! 仮想ごみ箱の復元画面（#2714、移動メニュー「仮想ごみ箱を開く」／コマンドパレット
-//! `open-virtual-trash`）。
+//! The restore screen of the Virtual Trash (#2714; Go menu > "Open Virtual Trash" / command palette
+//! `open-virtual-trash`).
 //!
-//! 仮想ごみ箱（#1434）の退避は `Z` で戻せるが、取り消し履歴は再起動で消える。ここは退避フォルダーの
-//! `manifest.toml` を読み、退避した項目を「削除日時 / 名前 / 元の場所 / 状態」で新しい順に並べて、
-//! ［元に戻す］［完全に削除］［すべて空にする］の入口になる。
+//! What the Virtual Trash (#1434) set aside can be undone with `Z`, but the Undo history is lost
+//! on restart. This screen reads the `manifest.toml` of the set-aside folder, lists the set-aside
+//! items newest first by "Deleted / Name / Original location / Status", and is the entry point for
+//! [Restore], [Delete] and [Empty all].
 //!
-//! 画面は**選んだ行と押したボタンを返すだけ**で、ファイルにもジョブにも触れない（取り消し履歴
-//! #1463 と同じ作り）。恒久削除の確認も閉じた後に呼び出し側が出す——この窓の状態を借りたまま
-//! 確認のモーダルループを回すと、ループ中に届いた通知がこの窓の状態を借り直す。
+//! The screen **only returns the rows chosen and the button pressed**, and touches neither files
+//! nor jobs (the same design as the Undo history, #1463). The confirmation for permanent deletion
+//! is also shown by the caller after this window closes — if the confirmation's modal loop ran
+//! while this window's state was still borrowed, a notification arriving during the loop would
+//! borrow that state again.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,7 +41,7 @@ use crate::presentation::dialogs::dialog_helper::{
 };
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates a long text in the middle and keeps its end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_LISTVIEW: i32 = 100;
@@ -47,12 +50,12 @@ const ID_BTN_RESTORE: i32 = 102;
 const ID_BTN_DISCARD: i32 = 103;
 const ID_BTN_EMPTY: i32 = 104;
 const ID_BTN_OPEN_FOLDER: i32 = 105;
-/// 閉じるボタン。`Esc` は `IsDialogMessageW` が `IDCANCEL` として届けるので、この id で受ける。
+/// The Close button. `IsDialogMessageW` delivers `Esc` as `IDCANCEL`, so it is received by this id.
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
-/// 選択の取り直し（投函してまとめる。`undo_history_dialog` と同じ）。
+/// Re-reading the selection (posted so that it is coalesced; the same as `undo_history_dialog`).
 const WM_REFRESH_SELECTION: u32 = WM_APP + 1;
 
-// レイアウト（96 DPI 基準）。幅は `undo_history_dialog` に揃える。
+// Layout (based on 96 DPI). The width matches `undo_history_dialog`.
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -64,32 +67,36 @@ const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
 const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
-/// 右寄せの帯に並ぶボタンの数（元に戻す・完全に削除・すべて空にする・閉じる）。
+/// The number of buttons in the right-aligned band (Restore, Delete, Empty all, Close).
 const RIGHT_BUTTONS: i32 = 4;
-/// 左端の［フォルダーを開く］。文言が長いので右の帯より広くする。
+/// [Open folder] at the left edge. Its text is long, so it is wider than the buttons of the right
+/// band.
 const OPEN_FOLDER_W: i32 = 130;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// 「削除日時 / 名前 / 元の場所 / 状態」の初期幅。合計を [`CONTENT_W`] より少し小さくして
-/// あるのは縦スクロールバーのぶん。
+/// The initial widths of "Deleted / Name / Original location / Status". The total is a little
+/// smaller than [`CONTENT_W`] to leave room for the vertical scroll bar.
 const COL_WIDTHS: [i32; 4] = [130, 190, 280, 120];
 
-/// 押されたボタン。行は表示した `rows` の添字。
+/// The button that was pressed. Rows are indices into the `rows` that were shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VirtualTrashChoice {
-    /// 選んだ行を元の場所へ戻す（選択はすべて戻せる行）。
+    /// Restores the chosen rows to their original location (every row of the selection is
+    /// restorable).
     Restore(Vec<usize>),
-    /// 選んだ行を完全に削除する（確認は呼び出し側）。
+    /// Permanently deletes the chosen rows (the caller confirms).
     Discard(Vec<usize>),
-    /// 開いたときに見えていた退避をすべて完全に削除する（確認は呼び出し側）。
+    /// Permanently deletes every set-aside item that was visible when the dialog opened (the
+    /// caller confirms).
     EmptyAll,
-    /// 退避フォルダーを一覧で開く（手で中身を見る・運ぶ）。
+    /// Opens the set-aside folder in a file list (to look at the contents or carry them by hand).
     OpenFolder,
 }
 
 struct DialogState {
     rows: Vec<VirtualTrashRow>,
-    /// 退避単位が 1 つでもあるか（行の無い、manifest だけの単位も含む）。［すべて空にする］の可否。
+    /// Whether there is even one set-aside unit (including a unit with a manifest but no rows).
+    /// Whether [Empty all] is available.
     has_entries: bool,
     h_font: HFONT,
     dpi: u32,
@@ -98,16 +105,17 @@ struct DialogState {
     result: Option<VirtualTrashChoice>,
 }
 
-/// 選択の判定。要約行とボタンの有効状態はここから決める。
+/// The verdict on the selection. The summary line and the enabled state of the buttons are decided
+/// from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     NoneSelected,
-    /// すべて戻せる。`partial` は「一部のみ削除」の行を含むか。
+    /// All are restorable. `partial` tells whether it includes a "Partly deleted" row.
     Restorable {
         count: usize,
         partial: bool,
     },
-    /// 戻せない行を含む（完全に削除はできる）。
+    /// Includes a row that cannot be restored (permanent deletion is still possible).
     HasUnrestorable {
         unrestorable: usize,
     },
@@ -134,7 +142,7 @@ fn verdict(rows: &[VirtualTrashRow], selected: &[usize]) -> Verdict {
 impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Calling it several times is harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -142,7 +150,7 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // 複数選択（`LVS_SINGLESEL` を付けない）。
+        // Multiple selection (without `LVS_SINGLESEL`).
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -151,7 +159,7 @@ impl DialogState {
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization messages to the ListView just created.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(
@@ -193,7 +201,8 @@ impl DialogState {
             .id(ID_SUMMARY)
             .build()?;
 
-        // 左端の［フォルダーを開く］。退避フォルダーが無くても押せる（呼び出し側がトーストで伝える）。
+        // [Open folder] at the left edge. It can be pressed even when there is no set-aside folder
+        // (the caller tells the user with a toast).
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("virtual-trash-button-open-folder"))
@@ -202,9 +211,10 @@ impl DialogState {
             .id(ID_BTN_OPEN_FOLDER)
             .build()?;
 
-        // 右の帯。［元に戻す］［完全に削除］は選ぶまで無効、［すべて空にする］は退避が無ければ無効。
-        // 既定ボタンは［閉じる］——何も選んでいないときの Enter は何もしない（戻せる選択での
-        // Enter は `ID_OK` の腕で戻す）。
+        // The right band. [Restore] and [Delete] are disabled until something is chosen, and [Empty
+        // all] is disabled when nothing is set aside. The default button is [Close] — Enter with
+        // nothing chosen does nothing (Enter on a restorable selection restores in the `ID_OK`
+        // arm).
         let btn_xs = DialogHelper::calc_right_aligned_buttons(
             s(DIALOG_CLIENT_WIDTH, dpi),
             RIGHT_BUTTONS,
@@ -244,7 +254,8 @@ impl DialogState {
                 )
                 .id(ctrl_id);
             if i > 0 {
-                // 帯のボタンは矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+                // The buttons of the band go in the same group so that the arrow keys move to the
+                // neighbor (#1697).
                 builder = builder.group_member(GroupMember::Button);
             }
             builder.build()?;
@@ -280,7 +291,7 @@ impl DialogState {
     }
 
     fn fill_list(&self, window: HWND) {
-        // SAFETY: `window` の子として作った ListView へ行を挿す。
+        // SAFETY: Inserts rows into the ListView created as a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return;
@@ -315,7 +326,8 @@ impl DialogState {
         }
     }
 
-    /// ListView の選択を取り直し、要約行とボタンの有効状態へ映す。
+    /// Re-reads the ListView's selection and reflects it in the summary line and the enabled state
+    /// of the buttons.
     fn refresh_selection(&mut self, window: HWND) {
         self.selected = selected_rows(window);
         let verdict = verdict(&self.rows, &self.selected);
@@ -325,7 +337,8 @@ impl DialogState {
             summary_text(verdict)
         };
         let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。子窓は `window` が作ったもの。
+        // SAFETY: `wide` is null-terminated and is passed only for the duration of the call. The
+        // child windows were created by `window`.
         unsafe {
             if let Ok(label) = GetDlgItem(Some(window), ID_SUMMARY) {
                 let _ = SetWindowTextW(label, windows::core::PCWSTR(wide.as_mut_ptr()));
@@ -339,8 +352,9 @@ impl DialogState {
         }
     }
 
-    /// 押されたボタンを控えて閉じる。押せない状態なら何もしない（ボタンは無効でも、Enter と
-    /// ダブルクリックはボタンを通らずに［元に戻す］としてここへ来る）。
+    /// Notes the button that was pressed and closes. If it cannot be pressed in this state, it does
+    /// nothing (even when the button is disabled, Enter and a double click do not go through the
+    /// button and arrive here as [Restore]).
     fn choose(&mut self, window: HWND, ctrl_id: i32) {
         self.selected = selected_rows(window);
         let verdict = verdict(&self.rows, &self.selected);
@@ -360,10 +374,10 @@ impl DialogState {
     }
 }
 
-/// ListView の選択行を上から順に集める。
+/// Collects the ListView's selected rows from the top.
 fn selected_rows(window: HWND) -> Vec<usize> {
     let mut rows = Vec::new();
-    // SAFETY: `window` の子の ListView へ問い合わせるだけ。
+    // SAFETY: Only queries the ListView that is a child of `window`.
     unsafe {
         let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
             return rows;
@@ -425,8 +439,9 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
-            // Enter は既定ボタンを引けずに `IDOK` で届く（`undo_history_dialog` と同じ）。
-            // 一覧で選んで Enter を押したなら戻す意図なので、戻せる選択のときだけ確定する。
+            // Enter cannot look up the default button and arrives as `IDOK` (the same as
+            // `undo_history_dialog`). Pressing Enter after choosing in the list means the intent is
+            // to restore, so it is confirmed only for a restorable selection.
             id::ID_OK => self.choose(window, ID_BTN_RESTORE),
             ID_BTN_RESTORE | ID_BTN_DISCARD | ID_BTN_EMPTY | ID_BTN_OPEN_FOLDER => {
                 self.choose(window, ctrl_id)
@@ -449,21 +464,21 @@ impl DialogHandler for DialogState {
             self.refresh_selection(window);
             return Some(LRESULT(0));
         }
-        // ListView の選択変更とダブルクリックは WM_NOTIFY でしか届かない。
+        // A change of the ListView's selection and a double click arrive only through WM_NOTIFY.
         if message == WM_NOTIFY {
-            // SAFETY: WM_NOTIFY の lParam は送り手の NMHDR を指す。
+            // SAFETY: The lParam of WM_NOTIFY points to the sender's NMHDR.
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize {
                 if header.code == LVN_ITEMCHANGED {
-                    // SAFETY: LVN_ITEMCHANGED の lParam は NMLISTVIEW を指す。
+                    // SAFETY: The lParam of LVN_ITEMCHANGED points to an NMLISTVIEW.
                     let change = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                     let selection_changed = change.uChanged.contains(LVIF_STATE)
                         && ((change.uOldState ^ change.uNewState) & LVIS_SELECTED.0) != 0;
-                    // 全選択（Ctrl+A）は行数ぶんの通知を一度に送ってくるので、取り直しは投函して
-                    // 1 回にまとめる。
+                    // Select all (Ctrl+A) sends as many notifications as there are rows at once, so
+                    // the re-read is posted and coalesced into one.
                     if selection_changed && !self.refresh_posted {
                         self.refresh_posted = true;
-                        // SAFETY: 自分の窓へ投函するだけ。
+                        // SAFETY: Only posts to its own window.
                         unsafe {
                             let _ = PostMessageW(
                                 Some(window),
@@ -474,9 +489,10 @@ impl DialogHandler for DialogState {
                         }
                     }
                 } else if header.code == NM_DBLCLK {
-                    // 通知を送ってきた ListView の処理の最中に親ごと壊さないよう、［元に戻す］の
-                    // 押下として投函し、通知から戻った後に確定させる。
-                    // SAFETY: 自分の窓へ投函するだけ。
+                    // So as not to destroy the parent in the middle of the processing of the
+                    // ListView that sent the notification, post it as a press of [Restore] and
+                    // settle it after returning from the notification.
+                    // SAFETY: Only posts to its own window.
                     unsafe {
                         let _ = PostMessageW(
                             Some(window),
@@ -496,17 +512,19 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 仮想ごみ箱の復元画面を開く（モーダル）。ボタンで閉じたらその選択を返す。
+/// Opens the restore screen of the Virtual Trash (modal). If it is closed with a button, it
+/// returns that choice.
 ///
-/// 行は開いた時点の写し（[`trash_rows`](crate::presentation::components::virtual_trash::trash_rows)）。
-/// 返した添字を何に写すかは呼び出し側が同じ写しで決める。
+/// The rows are a snapshot taken when it opened
+/// ([`trash_rows`](crate::presentation::components::virtual_trash::trash_rows)). What the returned
+/// indices map to is decided by the caller from the same snapshot.
 pub fn show(
     parent: HWND,
     rows: Vec<VirtualTrashRow>,
     has_entries: bool,
     h_font: HFONT,
 ) -> Option<VirtualTrashChoice> {
-    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `parent` is a valid window. 0 means the query failed (fall to the default of 96).
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -536,8 +554,8 @@ pub fn show(
     let handle = match handle {
         Ok(handle) => handle,
         Err(e) => {
-            log::error!("仮想ごみ箱の画面を作成できませんでした: {e}");
-            // SAFETY: `register_and_create_window` が失敗した場合、所有権は移っていない。
+            log::error!("Could not create the Virtual Trash screen: {e}");
+            // SAFETY: If `register_and_create_window` failed, ownership has not been transferred.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -546,7 +564,8 @@ pub fn show(
     };
 
     DialogHelper::run_modal_loop(parent, handle);
-    // SAFETY: モーダルループを抜けた時点でウィンドウは破棄済み。ここで所有権を回収する。
+    // SAFETY: By the time the modal loop exits, the window has been destroyed. Ownership is
+    // reclaimed here.
     let state = unsafe { Rc::from_raw(state_ptr) };
     state.borrow_mut().result.take()
 }
@@ -566,8 +585,9 @@ mod tests {
         }
     }
 
-    /// 戻せない行が 1 つでも混ざれば［元に戻す］は押せない。部分削除の行は戻せるが、要約で
-    /// 結合になることを伝える。取り違えると落ちる。
+    /// If even one row that cannot be restored is mixed in, [Restore] cannot be pressed. A partly
+    /// deleted row can be restored, but the summary tells that it becomes a merge. Fails when these
+    /// are mixed up.
     #[test]
     fn verdict_blocks_restore_on_any_unrestorable_row() {
         let rows = vec![
@@ -597,7 +617,8 @@ mod tests {
         );
     }
 
-    /// 左の［フォルダーを開く］と右の帯がクライアント内に収まり、重ならないこと（DPI ごと）。
+    /// The left [Open folder] and the right band fit inside the client area and do not overlap (at
+    /// each DPI).
     #[test]
     fn the_buttons_fit_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -607,32 +628,34 @@ mod tests {
             assert_eq!(xs.len(), RIGHT_BUTTONS as usize);
             assert!(
                 s(MARGIN_H, dpi) + s(OPEN_FOLDER_W, dpi) < xs[0],
-                "{dpi} DPI: ［フォルダーを開く］が右の帯に重なる"
+                "{dpi} DPI: [Open folder] overlaps the right band"
             );
             for pair in xs.windows(2) {
                 assert!(
                     pair[0] + width <= pair[1],
-                    "{dpi} DPI: ボタンどうしが重なっている"
+                    "{dpi} DPI: the buttons overlap each other"
                 );
             }
             assert!(
                 xs[xs.len() - 1] + width <= client,
-                "{dpi} DPI: ボタンがクライアント右端をはみ出している"
+                "{dpi} DPI: a button extends past the right edge of the client area"
             );
         }
     }
 
-    /// 列の合計幅がリストの幅を超えないこと（超えると初期表示で横スクロールバーが出る）。
+    /// The total width of the columns does not exceed the width of the list (if it did, a
+    /// horizontal scroll bar would appear in the initial display).
     #[test]
     fn the_columns_fit_inside_the_list() {
         let total: i32 = COL_WIDTHS.iter().sum();
         assert!(
             total <= CONTENT_W,
-            "列の合計 {total}px がリストの幅 {CONTENT_W}px を超えている"
+            "the column total {total}px exceeds the list width {CONTENT_W}px"
         );
     }
 
-    /// 縦に積む要素が重ならず、ボタン帯までクライアント内に収まること。
+    /// The elements stacked vertically do not overlap, and everything down to the button band fits
+    /// inside the client area.
     #[test]
     fn the_rows_stack_downward_inside_the_client_area() {
         for dpi in [96u32, 120, 144, 150, 192] {

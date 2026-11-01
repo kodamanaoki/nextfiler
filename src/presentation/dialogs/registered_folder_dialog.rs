@@ -25,26 +25,26 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 const ID_LISTBOX: i32 = 101;
 const ID_BTN_GO: i32 = 102;
 const ID_BTN_CLOSE: i32 = 104;
-/// ［階層から選ぶ…］（#1359）。転送先として開いたときだけ作る。
+/// [Browse Tree…] (#1359). Created only when opened as a transfer destination.
 const ID_BTN_CASCADE: i32 = 105;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const DIALOG_CLIENT_W: i32 = 440;
 const MARGIN: i32 = 12;
 const LISTBOX_X: i32 = MARGIN;
 const LISTBOX_Y: i32 = MARGIN;
 const LISTBOX_W: i32 = DIALOG_CLIENT_W - MARGIN * 2; // 416
 const LISTBOX_H: i32 = 202;
-const BTN_W: i32 = 96; // ボタン幅（他ダイアログと統一）
-const BTN_H: i32 = 30; // ボタン高さ（他ダイアログと統一）
-const LISTBOX_SEPARATOR_GAP: i32 = 12; // リストボックス下端と区切り線の間のマージン
+const BTN_W: i32 = 96; // Button width (the same as other dialogs)
+const BTN_H: i32 = 30; // Button height (the same as other dialogs)
+const LISTBOX_SEPARATOR_GAP: i32 = 12; // Margin between the bottom of the list box and the separator
 const BUTTON_AREA_TOP: i32 = LISTBOX_Y + LISTBOX_H + LISTBOX_SEPARATOR_GAP; // 224
-const BUTTON_AREA_TOP_MARGIN: i32 = MARGIN; // 区切り線とボタンの間のマージン
+const BUTTON_AREA_TOP_MARGIN: i32 = MARGIN; // Margin between the separator and the buttons
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 236
 const BTN_GO_X: i32 = LISTBOX_X; // 12
 const BTN_CASCADE_X: i32 = BTN_GO_X + BTN_W + 8; // 116
 const BTN_CASCADE_W: i32 = 136;
-// 閉じるボタン右端をリストボックス右端に揃える
+// Align the right edge of the Close button with the right edge of the list box
 const BTN_CLOSE_X: i32 = LISTBOX_X + LISTBOX_W - BTN_W; // 332
 const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 278
 
@@ -56,13 +56,13 @@ pub struct RegisteredFolderDialog {
     parent: HWND,
 }
 
-/// ダイアログで選ばれたもの。
+/// What was picked in the dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisteredFolderPick {
-    /// 一覧の登録フォルダー（`RegisteredFolder::path`）。
+    /// A bookmark in the list (`RegisteredFolder::path`).
     Path(String),
-    /// ［階層から選ぶ…］（#1359）。呼び出し側がカスケード宛先メニューを開く。転送先として
-    /// 開いたとき（`action_label` が `Some`）しか返らない。
+    /// [Browse Tree…] (#1359). The caller opens the cascading destination menu. It is returned
+    /// only when the dialog was opened as a transfer destination (`action_label` is `Some`).
     Cascade,
 }
 
@@ -74,7 +74,7 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     action_label: String,
-    /// ［階層から選ぶ…］を出すか（#1359。転送先として開いたときだけ）。
+    /// Whether to show [Browse Tree…] (#1359; only when opened as a transfer destination).
     offer_cascade: bool,
 }
 
@@ -170,7 +170,7 @@ impl DialogState {
         if idx < 0 { None } else { Some(idx as usize) }
     }
 
-    /// リストボックスをサブクラス化して 1〜9 キーを親ダイアログへ転送する
+    /// Subclasses the list box and forwards the 1–9 keys to the parent dialog
     unsafe extern "system" fn listbox_subclass_proc(
         window: HWND,
         message: u32,
@@ -288,7 +288,7 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
         if let Some(listbox) = Self::get_listbox(window) {
-            // リストボックスをサブクラス化して 1〜9 キーを親ダイアログへ転送する
+            // Subclass the list box and forward the 1–9 keys to the parent dialog
             let old_proc = unsafe {
                 SetWindowLongPtrW(
                     listbox,
@@ -315,7 +315,7 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         match id {
-            // 1 = IDOK (IsDialogMessageW が VK_RETURN を変換して送ってくる場合)
+            // 1 = IDOK (when IsDialogMessageW converts VK_RETURN and sends it)
             ID_BTN_GO | 1 => {
                 if let Some(idx) = Self::get_selected_index(window) {
                     let folders = self.manager.get();
@@ -329,7 +329,7 @@ impl DialogHandler for DialogState {
                 self.result = Some(RegisteredFolderPick::Cascade);
                 DialogHelper::restore_parent_and_close(window);
             }
-            // 2 = IDCANCEL (IsDialogMessageW が VK_ESCAPE を変換して送ってくる場合)
+            // 2 = IDCANCEL (when IsDialogMessageW converts VK_ESCAPE and sends it)
             ID_BTN_CLOSE | 2 => {
                 DialogHelper::restore_parent_and_close(window);
             }
@@ -345,7 +345,7 @@ impl DialogHandler for DialogState {
         self.dpi = new_dpi;
         let dpi = new_dpi;
 
-        // フォントを新しい DPI 用に再生成して適用する
+        // Recreate the font for the new DPI and apply it
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
@@ -359,7 +359,7 @@ impl DialogHandler for DialogState {
             }
         }
 
-        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        // Move the window to the size and position Windows recommends
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -372,7 +372,7 @@ impl DialogHandler for DialogState {
             );
         }
 
-        // 子コントロールを新しい DPI に合わせて再配置する
+        // Reposition the child controls for the new DPI
         let repos = [
             (
                 ID_LISTBOX,
@@ -431,10 +431,11 @@ impl RegisteredFolderDialog {
         Self { parent }
     }
 
-    /// ダイアログを表示する。
-    /// action_label: 実行ボタンのラベル（None の場合はデフォルト「移動/Go」）
-    /// `action_label` が `Some`（転送先として開いたとき）だけ［階層から選ぶ…］（#1359）を出す。
-    /// 戻り値: (選ばれたもの or None, 変更があったか)
+    /// Shows the dialog.
+    /// action_label: the label of the action button (if None, the default "Go")
+    /// Only when `action_label` is `Some` (opened as a transfer destination) is [Browse Tree…]
+    /// (#1359) shown.
+    /// Returns: (what was picked or None, whether anything was changed)
     pub fn show(
         &self,
         manager: Arc<RegisteredFolderManager>,
@@ -509,8 +510,8 @@ mod tests {
     };
     use windows::core::PCWSTR;
 
-    /// 検証用のダイアログ相当。`IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、
-    /// 登録クラスでないただの窓で足りる。
+    /// A stand-in for the dialog under test. What `IsDialogMessageW` looks at is the styles of the
+    /// children, not the class, so a plain window that is not a registered class is enough.
     fn host() -> HWND {
         unsafe {
             CreateWindowExW(
@@ -528,11 +529,11 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない")
+        .expect("cannot create the test window")
     }
 
-    /// ナビゲーション用（`action_label` が `None`）には［階層から選ぶ…］を作らない（#1359）。
-    /// 作ると、移動先を選ぶだけの一覧から転送の導線が押せてしまう。
+    /// For navigation (`action_label` is `None`), [Browse Tree…] is not created (#1359). If it
+    /// were, the transfer route could be pressed from a list that only picks a move destination.
     #[test]
     fn the_cascade_button_exists_only_when_opened_as_a_transfer_destination() {
         let manager = RegisteredFolderManager::new();
@@ -541,7 +542,7 @@ mod tests {
             let host = host();
             unsafe {
                 DialogState::create_controls(host, &manager, HFONT::default(), 96, "移動", offer)
-                    .expect("コントロールを作れない");
+                    .expect("cannot create the controls");
             }
             assert_eq!(
                 unsafe { GetDlgItem(Some(host), ID_BTN_CASCADE) }.is_ok(),
@@ -554,8 +555,9 @@ mod tests {
         }
     }
 
-    /// リストボックスは `LBS_NOTIFY` で選んで使うもの（`delete_confirm_dialog` の `LBS_NOSEL` と
-    /// 違って読むだけではない）。実行・閉じるを含めた 3 つが巡回に載っていること（#1682）。
+    /// The list box is something to pick from with `LBS_NOTIFY` (unlike the `LBS_NOSEL` of
+    /// `delete_confirm_dialog`, it is not read-only). The three, including the action and Close
+    /// buttons, must be in the tab ring (#1682).
     #[test]
     fn the_list_and_both_buttons_are_reachable_by_tab() {
         let host = host();
@@ -563,11 +565,11 @@ mod tests {
         manager.add("C:\\".to_string());
         unsafe {
             DialogState::create_controls(host, &manager, HFONT::default(), 96, "移動", true)
-                .expect("コントロールを作れない");
+                .expect("cannot create the controls");
         }
 
-        let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("コントロールが無い");
-        // 巡回は生成順（Z オーダー）に従う。［階層から選ぶ…］（#1359）も巡回に載る。
+        let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("no such control");
+        // The ring follows the creation order (Z order). [Browse Tree…] (#1359) is in it too.
         let ring = [
             control(ID_LISTBOX),
             control(ID_BTN_GO),
@@ -577,11 +579,11 @@ mod tests {
 
         for (i, from) in ring.iter().enumerate() {
             let next =
-                unsafe { GetNextDlgTabItem(host, Some(*from), false) }.expect("巡回先を取れない");
+                unsafe { GetNextDlgTabItem(host, Some(*from), false) }.expect("no next tab stop");
             assert_eq!(
                 next,
                 ring[(i + 1) % ring.len()],
-                "巡回の {i} 番目から次へ回れない（WS_TABSTOP の欠落）"
+                "cannot move on from stop {i} of the tab ring (WS_TABSTOP missing)"
             );
         }
 
