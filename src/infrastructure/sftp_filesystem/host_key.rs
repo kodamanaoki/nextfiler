@@ -1,58 +1,61 @@
-//! SFTP ホスト鍵の TOFU（Trust On First Use）検証と known_hosts 永続化（#539）。
+//! TOFU (Trust On First Use) verification of SFTP host keys and known_hosts persistence (#539).
 //!
-//! SSH 接続のなりすまし（MITM）を防ぐため、サーバーが提示するホスト公開鍵の
-//! フィンガープリント（SHA256）を初回に記録し、以後は一致を要求する。
+//! To prevent impersonation of an SSH connection (MITM), the fingerprint (SHA256) of the host
+//! public key that the server presents is recorded the first time, and a match is required from
+//! then on.
 //!
-//! - **未知（New）**: 初回接続。UI が TOFU ダイアログで受理を確認し、受理なら
-//!   [`KnownHostsStore::insert`] で記録する。
-//! - **一致（Match）**: 記録済みと同一。そのまま接続してよい。
-//! - **不一致（Mismatch）**: 記録済みと異なる鍵。中間者攻撃かサーバー鍵の入れ替え。
-//!   既定では拒否し、UI が明示的な警告のうえでのみ更新を許す。
+//! - **Unknown (New)**: the first connection. The UI asks in the TOFU dialog whether to accept it,
+//!   and if accepted, it is recorded with [`KnownHostsStore::insert`].
+//! - **Match**: identical to the recorded one. It is fine to connect as is.
+//! - **Mismatch**: a key different from the recorded one. Either a man-in-the-middle attack or a
+//!   replaced server key. It is refused by default, and the UI allows an update only after an
+//!   explicit warning.
 //!
-//! フィンガープリント自体は秘匿情報ではないため、known_hosts は平文 JSON で保存する
-//! （資格情報は別途 DPAPI 暗号化。[`crate::infrastructure::credential`] 参照）。
-//! 本モジュールは russh 型に依存せず**文字列のフィンガープリントのみ**を扱うため、
-//! ネットワーク・鍵生成なしに単体テストできる。
+//! A fingerprint is not secret information, so known_hosts is stored as plain JSON (credentials
+//! are DPAPI-encrypted separately; see [`crate::infrastructure::credential`]). This module does
+//! not depend on russh types and handles **only the fingerprint as a string**, so it can be
+//! unit-tested without a network or key generation.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::fingerprint_store::FingerprintStore;
 use crate::infrastructure::json_file::StoreLoadProblem;
 use std::path::PathBuf;
 
-/// 記録済みホスト鍵と提示鍵の照合結果。
+/// The result of checking a presented key against the recorded host key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostKeyStatus {
-    /// 未知のホスト（初回接続）。TOFU 対象。
+    /// An unknown host (the first connection). Subject to TOFU.
     New,
-    /// 記録済みと一致。
+    /// Matches the recorded one.
     Match,
-    /// 記録済みと**不一致**（改竄・鍵入れ替えの疑い）。`stored` は記録済みの
-    /// フィンガープリント。
+    /// **Does not match** the recorded one (suspected tampering or key replacement). `stored` is
+    /// the recorded fingerprint.
     Mismatch { stored: String },
 }
 
-/// ホスト鍵検証中に捕捉した、サーバー提示鍵とその評価結果。
+/// The server-presented key captured during host key verification, with its evaluation result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedHostKey {
-    /// サーバーが提示した公開鍵の SHA256 フィンガープリント（`SHA256:...` 形式）。
+    /// The SHA256 fingerprint of the public key the server presented (`SHA256:...` format).
     pub fingerprint: String,
-    /// 記録済みとの照合結果。
+    /// The result of checking it against the recorded one.
     pub status: HostKeyStatus,
 }
 
-/// `host:port` をキーにホスト鍵フィンガープリントを永続化する known_hosts ストア。
+/// The known_hosts store that persists host key fingerprints keyed by `host:port`.
 ///
-/// スレッド横断で共有するため内部を [`std::sync::Mutex`] で保護する。1 プロセス内で
-/// [`std::sync::Arc`] 共有し、接続ハンドラー（検証）と UI（TOFU 受理での更新）が使う。
+/// It is shared across threads, so its inside is protected by a [`std::sync::Mutex`]. It is shared
+/// as an [`std::sync::Arc`] within one process and used by the connection handler (verification)
+/// and the UI (the update when a TOFU prompt is accepted).
 ///
-/// 中身は [`FingerprintStore`]（SFTP と証明書 TOFU の共通ストア）。
+/// The contents are a [`FingerprintStore`] (the store common to SFTP and certificate TOFU).
 pub struct KnownHostsStore {
     inner: FingerprintStore,
 }
 
 impl KnownHostsStore {
-    /// 既定の保存先 `<data_dir>/nextfiler/known_hosts.json` を使うストアを構築し、
-    /// 既存の内容をロードする。
+    /// Builds a store that uses the default location `<data_dir>/nextfiler/known_hosts.json` and
+    /// loads the existing contents.
     pub fn new() -> Self {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
@@ -60,25 +63,26 @@ impl KnownHostsStore {
         Self::with_path(path)
     }
 
-    /// 保存先ファイルを明示してストアを構築し、既存の内容をロードする。
+    /// Builds a store with an explicit file location and loads the existing contents.
     pub fn with_path(file_path: PathBuf) -> Self {
         Self {
             inner: FingerprintStore::with_path(file_path, "known_hosts"),
         }
     }
 
-    /// 読み込み時に問題があったか。接続フローが TOFU ダイアログで利用者へ知らせるために使う。
+    /// Whether there was a problem at load time. The connection flow uses it to tell the user in
+    /// the TOFU dialog.
     pub fn load_problem(&self) -> Option<StoreLoadProblem> {
         self.inner.load_problem()
     }
 
-    /// 記録済みフィンガープリントを返す（未記録なら `None`）。
-    /// [`Self::trust_for_session`] で入れたこのセッションだけの信頼も含む。
+    /// Returns the recorded fingerprint (`None` if none is recorded). It includes the
+    /// session-only trust added with [`Self::trust_for_session`].
     pub fn get(&self, host: &str, port: u16) -> Option<String> {
         self.inner.get(host, port)
     }
 
-    /// 提示されたフィンガープリントを記録済みと照合する（副作用なし）。
+    /// Checks the presented fingerprint against the recorded one (no side effects).
     pub fn evaluate(&self, host: &str, port: u16, presented: &str) -> HostKeyStatus {
         match self.get(host, port) {
             None => HostKeyStatus::New,
@@ -87,23 +91,24 @@ impl KnownHostsStore {
         }
     }
 
-    /// フィンガープリントを記録して永続化する（TOFU 受理・鍵更新の確定時に呼ぶ）。
-    /// 既存エントリは上書きする。
+    /// Records the fingerprint and persists it (called when a TOFU acceptance or a key update is
+    /// confirmed). An existing entry is overwritten.
     ///
-    /// ファイルへの書き込みが成功してからメモリへ反映する。失敗時（`Err`）はメモリを一切変えない
-    /// ので、記録されたことにはならない。保存できないが今回の接続は続けたい場合は
-    /// [`Self::trust_for_session`] を使う。
+    /// The memory is updated only after the write to the file succeeds. On failure (`Err`) the
+    /// memory is not changed at all, so nothing counts as recorded. To keep the current connection
+    /// going when it cannot be saved, use [`Self::trust_for_session`].
     pub fn insert(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
         self.inner.insert(host, port, fingerprint)
     }
 
-    /// このセッションだけ信頼する（ファイルへは書かない。再起動で消える）。
+    /// Trusts it for this session only (nothing is written to the file; it disappears on restart).
     pub fn trust_for_session(&self, host: &str, port: u16, fingerprint: &str) {
         self.inner.trust_for_session(host, port, fingerprint);
     }
 
-    /// ホストの記録を削除して永続化する（接続プロファイル削除時に呼ぶ）。存在しなければ何もしない。
-    /// セッション限りの信頼は常に消える。保存済みの記録はファイルの更新が成功してから消える。
+    /// Deletes the host's record and persists that (called when a connection profile is deleted).
+    /// Does nothing if it does not exist. Session-only trust is always dropped. A saved record is
+    /// dropped only after the update of the file succeeds.
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
         self.inner.remove(host, port)
     }
@@ -159,7 +164,7 @@ mod tests {
 
     #[test]
     fn test_port_disambiguates_host() {
-        // 同一ホストでも別ポートは別サービス。鍵を共有しない。
+        // Even on the same host, a different port is a different service. The key is not shared.
         let (_d, store) = temp_store();
         store.insert("example.com", 22, "SHA256:aaa").unwrap();
         assert_eq!(
@@ -185,7 +190,7 @@ mod tests {
             let store = KnownHostsStore::with_path(path.clone());
             store.insert("host", 22, "SHA256:persisted").unwrap();
         }
-        // 別インスタンスで再ロードしても記録が残る。
+        // The record remains even when reloaded by another instance.
         let reloaded = KnownHostsStore::with_path(path);
         assert_eq!(
             reloaded.get("host", 22).as_deref(),
@@ -197,7 +202,7 @@ mod tests {
     fn test_insert_overwrites_on_accepted_key_change() {
         let (_d, store) = temp_store();
         store.insert("host", 22, "SHA256:old").unwrap();
-        // 明示的な鍵更新（UI が警告のうえ受理した場合）。
+        // An explicit key update (when the UI accepted it after a warning).
         store.insert("host", 22, "SHA256:new").unwrap();
         assert_eq!(
             store.evaluate("host", 22, "SHA256:new"),
@@ -211,7 +216,7 @@ mod tests {
         store.insert("host", 22, "SHA256:abc").unwrap();
         store.remove("host", 22).unwrap();
         assert_eq!(store.evaluate("host", 22, "SHA256:abc"), HostKeyStatus::New);
-        // 存在しないホストの削除は何もしない（エラーにしない）。
+        // Deleting a nonexistent host does nothing (it is not an error).
         store.remove("host", 22).unwrap();
     }
 
@@ -235,11 +240,11 @@ mod tests {
             Some(StoreLoadProblem::Preserved(backup.clone()))
         );
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-        // 記録が読めなかったので b は未知として扱われる。
+        // The records could not be read, so b is treated as unknown.
         assert_eq!(store.evaluate("b", 22, "SHA256:bbb"), HostKeyStatus::New);
 
         store.insert("c", 22, "SHA256:ccc").unwrap();
-        // 退避した原本は a と b を含む壊れた JSON のまま残る。
+        // The original that was set aside remains as the broken JSON containing a and b.
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
     }
 
@@ -248,7 +253,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("known_hosts.json");
         std::fs::write(&path, b"{not valid json").unwrap();
-        // 退避先の名前を全部ディレクトリで塞いで、退避を失敗させる。
+        // Block every set-aside destination name with a directory, so that the set-aside fails.
         crate::infrastructure::json_file::block_all_backups(&path);
 
         let store = KnownHostsStore::with_path(path.clone());
@@ -285,7 +290,8 @@ mod tests {
         );
         store.insert("c", 22, "SHA256:ccc").unwrap();
 
-        // 本体は正しい JSON に置き換わったが、退避が残る間は問題として報告し続ける。
+        // The main file has been replaced by valid JSON, but while the set-aside copy remains it
+        // keeps being reported as a problem.
         let reloaded = KnownHostsStore::with_path(path.clone());
         assert_eq!(
             reloaded.load_problem(),
@@ -310,10 +316,11 @@ mod tests {
 
         let store = KnownHostsStore::with_path(path.clone());
         assert_eq!(store.load_problem(), Some(StoreLoadProblem::NotWritable));
-        // 拒否された insert はメモリにも残らない（#2876）。
+        // A refused insert does not remain in memory either (#2876).
         assert!(store.insert("c", 22, "SHA256:ccc").is_err());
         assert!(store.get("c", 22).is_none());
-        // セッション限りの信頼は入り、remove はファイルを書けず Err でも、その分は消える。
+        // Session-only trust gets in, and even though remove cannot write the file and returns
+        // Err, that part is dropped.
         store.trust_for_session("c", 22, "SHA256:ccc");
         assert!(store.get("c", 22).is_some());
         assert!(store.remove("c", 22).is_err());

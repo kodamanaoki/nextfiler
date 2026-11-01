@@ -1,18 +1,20 @@
-//! 名前付きパイプによるシングルインスタンス検出と IPC 搬送。
+//! Single-instance detection and IPC transport over a named pipe.
 //!
-//! # 単一インスタンス判定（レースフリー）
-//! 起動時に `FILE_FLAG_FIRST_PIPE_INSTANCE` 付きで [`CreateNamedPipeW`] を試みる。この旗は
-//! 「同名パイプの最初のインスタンスでなければ作成を失敗させる」ため、named mutex を併用せずとも
-//! 「最初に立ち上がった 1 プロセスだけがサーバーを保持できる」ことが OS レベルで保証される。
-//! - 作成成功 → 自分が第 1 インスタンス（[`InstanceRole::Primary`]）。受信ループを回す。
-//! - 作成失敗（`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`）→ 既存インスタンスあり
-//!   （[`InstanceRole::Secondary`]）。クライアントとしてコマンドを送って自身は終了する。
+//! # Single-instance decision (race-free)
+//! At startup it tries [`CreateNamedPipeW`] with `FILE_FLAG_FIRST_PIPE_INSTANCE`. This flag makes
+//! the creation fail unless it is the first instance of a pipe with that name, so the OS itself
+//! guarantees that only the one process that came up first can hold the server, without also using
+//! a named mutex.
+//! - Creation succeeds → this process is the first instance ([`InstanceRole::Primary`]). It runs
+//!   the receive loop.
+//! - Creation fails (`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`) → an instance already exists
+//!   ([`InstanceRole::Secondary`]). It sends the command as a client and exits.
 //!
-//! # 搬送
-//! 第 2 インスタンス（クライアント）は `std::fs` でパイプを開き、JSON 化した [`IpcCommand`] を
-//! 書き込んで閉じる。第 1 インスタンス（サーバー）は 1 接続 = 1 コマンドで、`ConnectNamedPipe`
-//! → EOF まで読取 → `DisconnectNamedPipe` を単一ハンドルで直列に繰り返す。低頻度用途のため
-//! 複数インスタンスは張らず、1 本のパイプで十分。
+//! # Transport
+//! The second instance (client) opens the pipe with `std::fs`, writes the [`IpcCommand`] encoded as
+//! JSON, and closes it. The first instance (server) handles 1 connection = 1 command, repeating
+//! `ConnectNamedPipe` → read until EOF → `DisconnectNamedPipe` serially on a single handle. Since
+//! the use is low-frequency, it does not create multiple instances; one pipe is enough.
 
 use super::protocol::IpcCommand;
 use crate::domain::error::AppError;
@@ -30,18 +32,20 @@ use windows::Win32::System::Pipes::{
 };
 use windows::core::PCWSTR;
 
-/// パイプ受信バッファのチャンクサイズ（コマンドは十数バイト〜数百バイト程度）。
+/// Chunk size of the pipe receive buffer (a command is about a dozen to a few hundred bytes).
 const READ_CHUNK: usize = 4096;
 
-/// クライアント接続失敗時のリトライ回数と間隔（サーバー起動直後の一瞬の未生成を吸収）。
+/// Retry count and interval when a client connection fails (absorbs the brief window right after
+/// the server starts in which the pipe is not yet created).
 const CLIENT_RETRIES: u32 = 20;
 const CLIENT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// 現在ユーザー向けのパイプ名を組み立てる（`\\.\pipe\nextfiler-<user>`）。
+/// Builds the pipe name for the current user (`\\.\pipe\nextfiler-<user>`).
 ///
-/// パイプ名前空間はマシングローバルなので、複数ユーザーの同時ログイン（RDP / 高速ユーザー
-/// 切り替え）で衝突しないよう `USERNAME` で修飾する。名前として不正な文字は取り除き、取得
-/// できない場合は固定名にフォールバックする。
+/// The pipe namespace is machine-global, so the name is qualified with `USERNAME` to avoid
+/// collisions when several users are logged in at once (RDP / fast user switching). Characters
+/// that are invalid in a name are removed, and if the user name cannot be obtained it falls back
+/// to a fixed name.
 pub fn pipe_name() -> String {
     let raw = std::env::var("USERNAME").unwrap_or_default();
     let sanitized: String = raw
@@ -56,29 +60,30 @@ pub fn pipe_name() -> String {
     format!(r"\\.\pipe\nextfiler-{user}")
 }
 
-/// このプロセスがシングルインスタンスのどちら側かを表す。
+/// Which side of the single-instance arrangement this process is on.
 pub enum InstanceRole {
-    /// 第 1 インスタンス。保持するサーバーで受信ループを回す。
+    /// The first instance. It runs the receive loop on the server it holds.
     Primary(PipeServer),
-    /// 既存インスタンスあり（`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`）。クライアントとして
-    /// コマンドを送る。
+    /// An instance already exists (`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`). It sends the
+    /// command as a client.
     Secondary,
-    /// パイプを作成できなかったが、既存インスタンスの有無も確定できない（予期しない
-    /// `CreateNamedPipeW` エラー）。要求を握り潰さないよう、呼び出し側は単独通常起動へ
-    /// フォールバックする（#487 レビュー P2）。
+    /// The pipe could not be created, but whether an instance already exists cannot be determined
+    /// either (an unexpected `CreateNamedPipeW` error). So that the request is not swallowed, the
+    /// caller falls back to a plain standalone startup (#487 review P2).
     Undetermined,
 }
 
-/// UTF-16 NUL 終端へ変換する。
+/// Converts to UTF-16 with a NUL terminator.
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// シングルインスタンスの役割を判定する。第 1 インスタンスならパイプサーバーを生成して返す。
+/// Decides the single-instance role. If this is the first instance, it creates and returns the pipe
+/// server.
 pub fn acquire(pipe_name: &str) -> InstanceRole {
     let wide = to_wide(pipe_name);
-    // SAFETY: wide は NUL 終端の有効なワイド文字列。FIRST_PIPE_INSTANCE により、既存インスタンス
-    // があればここで失敗する（＝自分は第 2 インスタンス）。
+    // SAFETY: wide is a valid NUL-terminated wide string. Because of FIRST_PIPE_INSTANCE, the call
+    // fails here if an instance already exists (i.e. this process is the second instance).
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
@@ -94,53 +99,59 @@ pub fn acquire(pipe_name: &str) -> InstanceRole {
     if !handle.is_invalid() {
         InstanceRole::Primary(PipeServer { handle })
     } else {
-        // SAFETY: 直前の CreateNamedPipeW 失敗直後に呼ぶ。
+        // SAFETY: called right after the CreateNamedPipeW failure.
         let err = unsafe { GetLastError() };
         if err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY {
-            // 既存インスタンスがパイプを保持している。
+            // An existing instance holds the pipe.
             InstanceRole::Secondary
         } else {
-            // 予期しない失敗。既存インスタンスの有無を確定できないため Undetermined を返し、
-            // 呼び出し側で単独通常起動へフォールバックさせる（要求を黙って失わない, #487 P2）。
+            // An unexpected failure. Since whether an instance exists cannot be determined, return
+            // Undetermined and let the caller fall back to a plain standalone startup (so the
+            // request is not silently lost, #487 P2).
             log::warn!("CreateNamedPipeW failed unexpectedly ({err:?}); cannot determine instance");
             InstanceRole::Undetermined
         }
     }
 }
 
-/// 第 1 インスタンスが保持するパイプサーバー。単一ハンドルで接続を直列処理する。
+/// The pipe server held by the first instance. It handles connections serially on a single handle.
 pub struct PipeServer {
     handle: HANDLE,
 }
 
-// SAFETY: HANDLE はカーネルオブジェクトへの参照で、生成スレッドと受信スレッドで同時使用しない
-// （move して受信スレッドが専有する）ため、スレッド間の move は安全。
+// SAFETY: HANDLE is a reference to a kernel object, and the creating thread and the receiving
+// thread never use it at the same time (it is moved and the receiving thread owns it exclusively),
+// so moving it between threads is safe.
 //
-// 要求元: `main.rs` の `std::thread::spawn(move || ipc_server.serve(…))`——受信ループを
-// 背景スレッドへ move する。`HANDLE` は `*mut c_void` を包むので自動では `Send` にならない。
-// `Sync` は要らない（共有せず move するだけ）。許可リストは `tests/unsafe_send_sync_test.rs`。
+// Requested by: `std::thread::spawn(move || ipc_server.serve(…))` in `main.rs` — it moves the
+// receive loop to a background thread. `HANDLE` wraps a `*mut c_void`, so it is not `Send`
+// automatically. `Sync` is not needed (it is only moved, not shared). The allow list is in
+// `tests/unsafe_send_sync_test.rs`.
 unsafe impl Send for PipeServer {}
 
 impl PipeServer {
-    /// 1 接続を受け入れて 1 コマンドを読み取る（ブロッキング）。
+    /// Accepts one connection and reads one command (blocking).
     ///
-    /// `ConnectNamedPipe` は通常クライアント接続までブロックするが、待つ前にクライアントが
-    /// 接続まで済ませていた場合は即座にエラーで戻る:
-    /// - `ERROR_PIPE_CONNECTED` — `ConnectNamedPipe` 呼出前に接続済み。
-    /// - `ERROR_NO_DATA` — 接続後、サーバーが待つ前に書き込み + close まで完了済み。
+    /// `ConnectNamedPipe` normally blocks until a client connects, but if the client had already
+    /// finished connecting before the wait began, it returns immediately with an error:
+    /// - `ERROR_PIPE_CONNECTED` — connected before `ConnectNamedPipe` was called.
+    /// - `ERROR_NO_DATA` — after connecting, the client had already finished writing and closing
+    ///   before the server waited.
     ///
-    /// パイプは `acquire`（`main` 冒頭）で作成されるが受信ループ開始は `MainWindow::new` 後の
-    /// ため、その間に第 2 プロセスが接続・書込・close を終えるとこの経路に入る。いずれの場合も
-    /// バッファに未読データが残るため、成功扱いにして必ず読み取る（#487 レビュー P1: 起動直後の
-    /// 要求を取りこぼさない）。それ以外のエラーは接続なしとみなし読み取りをスキップする。
+    /// The pipe is created by `acquire` (at the top of `main`), but the receive loop starts only
+    /// after `MainWindow::new`, so if a second process finishes connecting, writing, and closing in
+    /// between, it takes this path. In either case unread data remains in the buffer, so it is
+    /// treated as success and always read (#487 review P1: do not miss a request made right after
+    /// startup). Any other error is regarded as no connection and the read is skipped.
     ///
-    /// 戻り値は復元できたコマンド（未接続・パースエラー時は `None`）。
+    /// The return value is the restored command (`None` when there was no connection or a parse
+    /// error).
     pub fn accept_one(&self) -> Option<IpcCommand> {
-        // SAFETY: self.handle は acquire() が生成した有効なパイプハンドル。
+        // SAFETY: self.handle is a valid pipe handle created by acquire().
         let proceed = if unsafe { ConnectNamedPipe(self.handle, None) }.is_ok() {
             true
         } else {
-            // SAFETY: 直前の ConnectNamedPipe 失敗直後に呼ぶ。
+            // SAFETY: called right after the ConnectNamedPipe failure.
             let err = unsafe { GetLastError() };
             matches!(err, ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
         };
@@ -151,19 +162,21 @@ impl PipeServer {
             None
         };
 
-        // SAFETY: 同上。次の接続受け入れのため切断する。失敗しても継続する。
+        // SAFETY: same as above. Disconnects so the next connection can be accepted. It continues
+        // even if this fails.
         let _ = unsafe { DisconnectNamedPipe(self.handle) };
         cmd
     }
 
-    /// 受信ループ（ブロッキング）。背景スレッドから呼ぶこと。接続ごとに 1 コマンドを読み取り、
-    /// 復元できた [`IpcCommand`] を `on_command` へ渡す。ハンドルはプロセス終了まで解放しない。
+    /// The receive loop (blocking). Call it from a background thread. It reads one command per
+    /// connection and passes the restored [`IpcCommand`] to `on_command`. The handle is not
+    /// released until the process exits.
     pub fn serve<F: FnMut(IpcCommand)>(&self, mut on_command: F) {
         loop {
             match self.accept_one() {
                 Some(cmd) => on_command(cmd),
-                // 未接続の予期しないエラーで即時ループしないよう短く待つ（通常は ConnectNamedPipe が
-                // 接続までブロックするため空振りは稀）。
+                // Wait briefly so an unexpected not-connected error does not spin the loop at once
+                // (normally ConnectNamedPipe blocks until a connection, so an idle pass is rare).
                 None => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
         }
@@ -172,21 +185,22 @@ impl PipeServer {
 
 impl Drop for PipeServer {
     fn drop(&mut self) {
-        // SAFETY: handle は acquire() 由来の有効ハンドル。
+        // SAFETY: handle is a valid handle that came from acquire().
         let _ = unsafe { CloseHandle(self.handle) };
     }
 }
 
-/// 接続済みパイプから EOF まで読み取り、JSON を [`IpcCommand`] に復元する。
+/// Reads from a connected pipe until EOF and restores the JSON into an [`IpcCommand`].
 fn read_command(handle: HANDLE) -> Option<IpcCommand> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         let mut read: u32 = 0;
-        // SAFETY: handle は接続済みの有効なパイプ。chunk は有効なバッファ。
+        // SAFETY: handle is a valid connected pipe. chunk is a valid buffer.
         let ok = unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut read), None) };
         if ok.is_err() || read == 0 {
-            // クライアントが書き込み後にハンドルを閉じると ERROR_BROKEN_PIPE で抜ける（＝EOF）。
+            // When the client closes the handle after writing, the loop exits on ERROR_BROKEN_PIPE
+            // (i.e. EOF).
             break;
         }
         buf.extend_from_slice(&chunk[..read as usize]);
@@ -204,10 +218,11 @@ fn read_command(handle: HANDLE) -> Option<IpcCommand> {
     }
 }
 
-/// 第 2 インスタンスから第 1 インスタンスへコマンドを送る。
+/// Sends a command from the second instance to the first instance.
 ///
-/// パイプはクライアント側では通常のファイルとして扱えるため `std::fs` で開く。サーバー起動直後の
-/// 一瞬の未生成 / ビジーを吸収するため、短い間隔で数回リトライする。
+/// On the client side the pipe can be treated as an ordinary file, so it is opened with `std::fs`.
+/// To absorb the brief not-yet-created / busy window right after the server starts, it retries a
+/// few times at a short interval.
 pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
     let json = cmd
         .serialize()
@@ -223,7 +238,8 @@ pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
             Ok(mut file) => {
                 file.write_all(json.as_bytes())?;
                 file.flush()?;
-                // drop(file) で書き込み端が閉じ、サーバー側が EOF を検知して読み取りを完了する。
+                // drop(file) closes the write end, and the server side detects EOF and completes
+                // the read.
                 return Ok(());
             }
             Err(e) => {
@@ -245,12 +261,13 @@ mod tests {
 
     use std::path::PathBuf;
 
-    /// テスト専用のユニークなパイプ名（プロセス ID + サフィックスで衝突回避）。
+    /// A unique pipe name for tests only (the process ID + a suffix avoids collisions).
     fn test_pipe_name(suffix: &str) -> String {
         format!(r"\\.\pipe\nextfiler-test-{}-{suffix}", std::process::id())
     }
 
-    /// 2 回目の `acquire` は Secondary になる（`FILE_FLAG_FIRST_PIPE_INSTANCE` の単一保持）。
+    /// The second `acquire` becomes Secondary (`FILE_FLAG_FIRST_PIPE_INSTANCE` allows a single
+    /// holder).
     #[test]
     fn second_acquire_is_secondary() {
         let name = test_pipe_name("acq");
@@ -264,8 +281,9 @@ mod tests {
         }
     }
 
-    /// 起動時競合の再現: サーバーが `accept_one` を呼ぶ前にクライアントが接続・書込・close を
-    /// 完了しても、バッファの未読データを取りこぼさず回収する（#487 レビュー P1）。
+    /// Reproduces the startup race: even if the client finishes connecting, writing, and closing
+    /// before the server calls `accept_one`, the unread data in the buffer is collected without
+    /// being missed (#487 review P1).
     #[test]
     fn accept_one_reads_command_written_before_wait() {
         let name = test_pipe_name("race");
@@ -274,7 +292,8 @@ mod tests {
             other => panic!("expected Primary, got {:?}", role_label(&other)),
         };
         let cmd = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\race\test")]);
-        // accept_one 呼出前に送信を完走させる（send_command は書込後に close する）。
+        // Let the send run to completion before accept_one is called (send_command closes after
+        // writing).
         send_command(&name, &cmd).expect("client send should succeed");
         let received = server.accept_one();
         assert_eq!(received, Some(cmd));
@@ -288,7 +307,7 @@ mod tests {
         }
     }
 
-    /// パイプ名がユーザー修飾された正しい接頭辞を持つ。
+    /// The pipe name has the correct user-qualified prefix.
     #[test]
     fn pipe_name_has_prefix() {
         let name = pipe_name();
@@ -296,7 +315,7 @@ mod tests {
             name.starts_with(r"\\.\pipe\nextfiler-"),
             "unexpected pipe name: {name}"
         );
-        // 名前部分に不正文字（バックスラッシュ）が混入していない（接頭辞より後ろ）。
+        // No invalid character (backslash) has slipped into the name part (after the prefix).
         let suffix = &name[r"\\.\pipe\nextfiler-".len()..];
         assert!(!suffix.contains('\\'), "suffix must be sanitized: {suffix}");
         assert!(!suffix.is_empty(), "suffix must not be empty");

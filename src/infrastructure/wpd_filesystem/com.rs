@@ -1,30 +1,35 @@
-//! WPD COM API の薄い層（#1401）。
+//! A thin layer over the WPD COM API (#1401).
 //!
-//! デバイス列挙（`IPortableDeviceManager`）と、開いたデバイス 1 本ぶんの操作
-//! （[`WpdSession`]）を、`String` と [`WpdObject`] だけで受け渡す関数へ包む。COM の型は
-//! このファイルの外へ出さない。
+//! It wraps device enumeration (`IPortableDeviceManager`) and the operations on one opened device
+//! ([`WpdSession`]) into functions that exchange only `String` and [`WpdObject`]. COM types are not
+//! let out of this file.
 //!
-//! # アパートメントと `Send`
+//! # Apartments and `Send`
 //!
-//! 接続プールのセッションはスレッドをまたいで貸し出される（列挙の作業スレッド、STA のジョブ
-//! スレッド、UI スレッド）。デバイスは **`PortableDeviceFTM`**（free-threaded marshaler を
-//! 集約した実装）で生成する。FTM のオブジェクトはどのアパートメントからでもプロキシ無しで直接
-//! 呼べるので、[`WpdSession`] を別スレッドへ渡してよい（`unsafe impl Send`）。
-//! `PortableDevice`（アパートメント・スレッドの既定の実装）で生成すると、作ったアパートメント
-//! 以外からの呼び出しが `RPC_E_WRONG_THREAD` になる。
+//! The sessions of the connection pool are lent across threads (the enumeration worker thread, the
+//! STA job threads, the UI thread). The device is created with **`PortableDeviceFTM`** (an
+//! implementation that aggregates the free-threaded marshaler). An FTM object can be called
+//! directly from any apartment without a proxy, so a [`WpdSession`] may be handed to another thread
+//! (`unsafe impl Send`). If it is created with `PortableDevice` (the default apartment-threaded
+//! implementation), a call from any apartment other than the one that created it gives
+//! `RPC_E_WRONG_THREAD`.
 //!
-//! **FTM でも、生成したアパートメントが消えると使えなくなる**（実機 A208SH で実測）。当初は
-//! 呼び出しごとに `ComScope`（STA）を取って外していたため、COM 未初期化のスレッドでは
-//! 開いた直後にそのスレッドの STA が畳まれ、以後の呼び出しが `E_INVALIDARG`（0x80070057）に
-//! なった。プロセスに COM の利用者が他にいなければ（テスト）、解放時に ACCESS_VIOLATION で落ちる。
-//! 同じ呼び出し列でも、初期化を通しで保ったスレッドからは全部成功する。
+//! **Even with FTM, it becomes unusable when the apartment it was created in disappears**
+//! (measured on a real machine, A208SH). Originally a `ComScope` (STA) was taken and released for
+//! each call, so on a thread where COM was not initialized, that thread's STA was torn down right
+//! after opening, and subsequent calls gave `E_INVALIDARG` (0x80070057). If the process has no
+//! other COM user (tests), it crashes with ACCESS_VIOLATION on release. Even for the same call
+//! sequence, everything succeeds from a thread that kept its initialization throughout.
 //!
-//! そこで次の 2 点で、WPD のオブジェクトが**消えないアパートメント（プロセスの MTA）**に住むようにする。
+//! So, with the following two points, WPD objects are made to live in an **apartment that does not
+//! disappear (the process's MTA)**.
 //!
-//! - プロセスの MTA を `CoIncrementMTAUsage` で生かし続ける（[`keep_process_mta`]。一度だけ・解放しない）。
-//! - デバイスは MTA のスレッドで開く（[`WpdSession::open`] は使い捨ての MTA スレッドで生成して返す）。
-//!   各呼び出しの入口は [`mta_scope`]——未初期化のスレッドだけを MTA に入れ、STA のスレッド
-//!   （ジョブ・UI）はそのまま使う（FTM なので STA からも直接呼べる）。
+//! - The process's MTA is kept alive with `CoIncrementMTAUsage` ([`keep_process_mta`]. Exactly
+//!   once, never released).
+//! - The device is opened on an MTA thread ([`WpdSession::open`] creates it on a throwaway MTA
+//!   thread and returns it). The entrance of each call is [`mta_scope`] — only a thread that is
+//!   uninitialized is put into the MTA, and STA threads (jobs, UI) are used as they are (it is
+//!   FTM, so it can be called directly from an STA too).
 
 use super::object_tree::{ObjectSource, ROOT_ID, WpdObject, WpdObjectKind};
 use crate::domain::error::AppError;
@@ -63,36 +68,39 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{PSTF_LOCAL, VT_ERROR, VT_LPWSTR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PWSTR};
 
-/// プロセスの MTA を、以後ずっと生かしておく（モジュール doc）。
+/// Keeps the process's MTA alive from now on (module doc).
 ///
-/// MTA は、入っているスレッドが 1 本も無くなると畳まれ、そこに住む WPD のオブジェクトが
-/// 使えなくなる。`CoIncrementMTAUsage` はスレッドを持たずに MTA を保持する（Windows 8 以降）。
-/// クッキーは解放しない——WPD のオブジェクトはプールやキャッシュに残り、いつ最後の 1 つが
-/// 消えるかを数えられないため。
+/// An MTA is torn down when not a single thread remains in it, and the WPD objects living there
+/// become unusable. `CoIncrementMTAUsage` holds the MTA without owning a thread (Windows 8 and
+/// later). The cookie is not released — WPD objects remain in the pool and the cache, and it
+/// cannot be counted when the last one will disappear.
 fn keep_process_mta() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // SAFETY: 引数なしの COM 呼び出し。失敗しても以後の呼び出しが COM のエラーを返すだけ。
+        // SAFETY: a COM call with no arguments. Even if it fails, subsequent calls just return COM
+        // errors.
         if let Err(e) = unsafe { CoIncrementMTAUsage() } {
             log::warn!("WPD: CoIncrementMTAUsage failed: {e}");
         }
     });
 }
 
-/// WPD を呼ぶ間の COM 初期化。未初期化のスレッドだけを MTA に入れ、抜けるときに外す
-/// （[`ComScope::new_mta`]）。
+/// COM initialization while WPD is called. Only an uninitialized thread is put into the MTA, and
+/// released when leaving ([`ComScope::new_mta`]).
 ///
-/// 既に STA のスレッド（ジョブ・UI）では何もしない（FTM のオブジェクトは STA からも直接呼べる）。
-/// MTA は [`keep_process_mta`] が生かしているので、外してもオブジェクトは消えない。
+/// On a thread that is already an STA (jobs, UI), it does nothing (an FTM object can be called
+/// directly from an STA too). The MTA is kept alive by [`keep_process_mta`], so the objects do not
+/// disappear even when it is released.
 fn mta_scope() -> ComScope {
     keep_process_mta();
     ComScope::new_mta()
 }
 
-/// WPD 呼び出し 1 回の開始と終了を debug ログへ出す（`RUST_LOG=debug`）。
+/// Writes the start and end of each WPD call to the debug log (`RUST_LOG=debug`).
 ///
-/// MTP は 1 デバイスへの要求を直列に処理し、終わっていない転送が 1 本あると他の要求が全部
-/// 待たされる。止まったときにどの呼び出しが戻っていないかは、外からはこのログでしか分からない。
+/// MTP processes requests to one device serially, and if one unfinished transfer exists, all other
+/// requests are made to wait. When it stalls, which call has not returned can be known from the
+/// outside only through this log.
 struct Trace {
     op: &'static str,
     detail: String,
@@ -126,23 +134,24 @@ impl Drop for Trace {
     }
 }
 
-/// 接続中のデバイス 1 台（列挙結果）。
+/// One connected device (an enumeration result).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeviceInfo {
-    /// PnP デバイス ID（`\\?\usb#vid_…#{6ac27878-…}`）。`IPortableDevice::Open` へ渡す。
+    /// The PnP device ID (`\\?\usb#vid_…#{6ac27878-…}`). Passed to `IPortableDevice::Open`.
     pub pnp_id: String,
-    /// 利用者向けの名前（「Pixel 8」等）。取れなければ空。
+    /// The user-facing name (such as "Pixel 8"). Empty if it could not be obtained.
     pub friendly_name: String,
 }
 
-/// 接続中の WPD デバイスを列挙する。
+/// Enumerates the connected WPD devices.
 ///
-/// `RefreshDeviceList` を毎回呼ぶ——マネージャーは生成時点の一覧をキャッシュしており、
-/// 呼ばないと抜き差しが反映されない。列挙は OS 内のデバイス一覧を引くだけで、デバイスとは
-/// 通信しない（UI スレッドから呼んでも端末の応答を待たない）。
+/// `RefreshDeviceList` is called every time — the manager caches the list as of its creation, and
+/// without the call, plugging and unplugging is not reflected. The enumeration only looks up the
+/// OS's device list and does not talk to the devices (calling it from the UI thread does not wait
+/// for a device's response).
 pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, AppError> {
     let _com = mta_scope();
-    // SAFETY: COM 呼び出し。返された PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
+    // SAFETY: COM calls. The returned PWSTR comes from CoTaskMemAlloc and is freed here.
     unsafe {
         let manager: IPortableDeviceManager =
             CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER)
@@ -176,11 +185,11 @@ pub(crate) fn enumerate_devices() -> Result<Vec<DeviceInfo>, AppError> {
     }
 }
 
-/// `GetDeviceFriendlyName` は 2 回呼び（長さ → 本体）の形。
+/// `GetDeviceFriendlyName` is called twice (length → body).
 unsafe fn friendly_name(manager: &IPortableDeviceManager, pnp_id: &str) -> Option<String> {
     let id = HSTRING::from(pnp_id);
     let mut len = 0u32;
-    // SAFETY: 長さの問い合わせ（バッファ null）→ 確保したバッファへの書き込み。
+    // SAFETY: a query for the length (null buffer) → a write into the allocated buffer.
     unsafe {
         manager
             .GetDeviceFriendlyName(&id, PWSTR::null(), &mut len)
@@ -197,27 +206,28 @@ unsafe fn friendly_name(manager: &IPortableDeviceManager, pnp_id: &str) -> Optio
     }
 }
 
-/// 開いたデバイス 1 本。接続プールのセッションになる。
+/// One opened device. It becomes a session of the connection pool.
 pub(crate) struct WpdSession {
     device: IPortableDevice,
     content: IPortableDeviceContent,
     properties: IPortableDeviceProperties,
-    /// 利用者向けのデバイス名（[`AppError::DeviceBusy`] の文言に差し込む）。
+    /// The user-facing device name (plugged into the message of [`AppError::DeviceBusy`]).
     name: String,
 }
 
-// SAFETY: デバイスは `PortableDeviceFTM` で生成しており、そこから得たインターフェースは
-// free-threaded marshaler を集約した実体なので、どのアパートメントからも直接呼べる
-// （モジュール doc）。プールは 1 セッションを同時に 1 スレッドへしか貸さない。
+// SAFETY: the device is created with `PortableDeviceFTM`, and the interfaces obtained from it are
+// entities that aggregate the free-threaded marshaler, so they can be called directly from any
+// apartment (module doc). The pool lends one session to only one thread at a time.
 unsafe impl Send for WpdSession {}
 
 impl Drop for WpdSession {
     fn drop(&mut self) {
-        // ここで COM を初期化しない。初期化して Drop の末尾で外すと、フィールド（インター
-        // フェース）の解放はその後に走るので、未初期化のスレッドでは外した後の解放になる。
-        // オブジェクトは MTA に住み、MTA は生かしてあるので（モジュール doc）どのスレッドから
-        // 解放してよい。
-        // SAFETY: COM 呼び出し。閉じ損ねても参照解放で閉じるので結果は見ない。
+        // COM is not initialized here. If it were initialized and released at the end of Drop, the
+        // fields (interfaces) would be released after that, so on an uninitialized thread the
+        // release would happen after it was released. The objects live in the MTA and the MTA is
+        // kept alive (module doc), so they may be released from any thread.
+        // SAFETY: a COM call. Even if closing fails, the reference release closes it, so the
+        // result is not looked at.
         unsafe {
             let _ = self.device.Close();
         }
@@ -225,14 +235,15 @@ impl Drop for WpdSession {
 }
 
 impl WpdSession {
-    /// `pnp_id` のデバイスを開く。読み書きで開けなければ読み取り専用で開き直す
-    /// （PTP のカメラ等、書き込みアクセスを拒むデバイスがある）。
+    /// Opens the device `pnp_id`. If it cannot be opened for reading and writing, it is reopened
+    /// read-only (some devices, such as PTP cameras, refuse write access).
     ///
-    /// 呼び出し側のスレッドが STA（ジョブ・UI）でもオブジェクトが MTA に住むよう、使い捨ての
-    /// MTA スレッドで生成して返す（モジュール doc）。STA で生成すると、そのジョブスレッドが
-    /// 終わった後にプールから貸し出されたセッションが使えなくなる。
+    /// So that the object lives in the MTA even when the caller's thread is an STA (jobs, UI), it
+    /// is created on a throwaway MTA thread and returned (module doc). If it were created on the
+    /// STA, a session lent out from the pool after that job thread ended would become unusable.
     ///
-    /// 開けないときは [`open_error`] で写す（`name` はその文言に差し込むデバイス名）。
+    /// When it cannot be opened, it is mapped by [`open_error`] (`name` is the device name plugged
+    /// into its message).
     pub(crate) fn open(pnp_id: &str, name: &str) -> Result<Self, AppError> {
         let _trace = Trace::new("open", pnp_id);
         let id = pnp_id.to_string();
@@ -240,8 +251,8 @@ impl WpdSession {
         let opened = std::thread::spawn(move || {
             let _com = mta_scope();
             let id = HSTRING::from(id.as_str());
-            // 開き直しは何も変えないので、占有中なら待ってやり直す（2 本目のセッションを開く
-            // ときに 1 本目が転送中、など）。
+            // Opening changes nothing, so if it is occupied, wait and redo (for example, when
+            // opening a second session while the first is mid-transfer).
             match retry_busy("open", || {
                 Self::open_with(&id, &device_name, GENERIC_READ.0 | GENERIC_WRITE.0)
             }) {
@@ -256,7 +267,7 @@ impl WpdSession {
     }
 
     fn open_with(id: &HSTRING, name: &str, access: u32) -> windows::core::Result<Self> {
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             let info: IPortableDeviceValues =
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)?;
@@ -264,7 +275,8 @@ impl WpdSession {
             info.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1)?;
             info.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 0)?;
             info.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0)?;
-            // 既定の匿名レベルだとドライバーが呼び出し元を識別できず、一部の操作を拒む。
+            // At the default anonymous level, the driver cannot identify the caller and refuses
+            // some operations.
             info.SetUnsignedIntegerValue(
                 &WPD_CLIENT_SECURITY_QUALITY_OF_SERVICE,
                 SECURITY_IMPERSONATION.0,
@@ -284,19 +296,19 @@ impl WpdSession {
         }
     }
 
-    /// `object_id` の 1 オブジェクトのメタデータを引く。
+    /// Looks up the metadata of the one object `object_id`.
     pub(crate) fn object(&self, object_id: &str) -> Result<WpdObject, AppError> {
         let _trace = Trace::new("object", object_id);
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             let keys = metadata_keys().map_err(map_hresult)?;
             let values = retry_busy("object", || {
                 self.properties.GetValues(&HSTRING::from(object_id), &keys)
             })
             .map_err(|e| self.read_error(e))?;
-            // 名前の読めないオブジェクトを「無い」とは言わない（実在物かもしれない。
-            // `WpdObjectKind::Unreadable`）。読めない＝入出力の失敗として返す。
+            // An object whose name cannot be read is not called "absent" (it may be a real object.
+            // `WpdObjectKind::Unreadable`). Unreadable = returned as an I/O failure.
             if is_unreadable(&values) {
                 return Err(AppError::Io(io::Error::other(format!(
                     "WPD: the properties of {object_id} cannot be read (is the device locked?)"
@@ -306,10 +318,10 @@ impl WpdSession {
         }
     }
 
-    /// `parent_id` 直下の子オブジェクトの ID を列挙する。
+    /// Enumerates the IDs of the child objects directly under `parent_id`.
     ///
-    /// 占有中なら列挙を最初からやり直す（途中の `Next` だけをやり直すと、列挙子がどこまで
-    /// 進んだかの保証が無い）。
+    /// If it is occupied, the enumeration is redone from the start (redoing only the `Next` in the
+    /// middle gives no guarantee how far the enumerator had advanced).
     fn child_ids(&self, parent_id: &str) -> Result<Vec<String>, AppError> {
         let _trace = Trace::new("child_ids", parent_id);
         retry_busy("child_ids", || self.enumerate_child_ids(parent_id))
@@ -317,7 +329,8 @@ impl WpdSession {
     }
 
     fn enumerate_child_ids(&self, parent_id: &str) -> windows::core::Result<Vec<String>> {
-        // SAFETY: COM 呼び出し。`Next` が返した PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
+        // SAFETY: COM calls. The PWSTR that `Next` returned comes from CoTaskMemAlloc and is freed
+        // here.
         unsafe {
             let ids: IEnumPortableDeviceObjectIDs =
                 self.content
@@ -337,7 +350,7 @@ impl WpdSession {
                 if hr.is_err() {
                     return Err(hr.into());
                 }
-                // S_FALSE（要求より少ない）か 0 件で終わり。
+                // It ends on S_FALSE (fewer than requested) or 0 items.
                 if hr != HRESULT(0) || fetched == 0 {
                     break;
                 }
@@ -346,18 +359,19 @@ impl WpdSession {
         }
     }
 
-    /// 読み取り系の失敗を [`AppError`] へ。[`retry_busy`] で待っても `ERROR_BUSY` のままなら
-    /// [`AppError::DeviceBusy`]（転送中の案内）。実機 A208SH では、読むのを止めたダウンロードの
-    /// ストリームがあると、別セッションのダウンロード開始が 1 秒待っても拒まれた（wpd.md §7.1）。
+    /// Maps a read-side failure to [`AppError`]. If it is still `ERROR_BUSY` after waiting with
+    /// [`retry_busy`], [`AppError::DeviceBusy`] (guidance for a transfer in progress). On a real
+    /// machine, A208SH, when a download stream whose reading had stopped existed, even after
+    /// waiting 1 second the start of a download in another session was refused (wpd.md §7.1).
     fn read_error(&self, e: windows::core::Error) -> AppError {
         read_error_of(e, &self.name)
     }
 
-    /// `parent_id` 配下にフォルダーを作り、新しいオブジェクト ID を返す。
+    /// Creates a folder under `parent_id` and returns the new object ID.
     pub(crate) fn create_folder(&self, parent_id: &str, name: &str) -> Result<String, AppError> {
         let _trace = Trace::new("create_folder", format!("{parent_id}/{name}"));
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。返された ID は CoTaskMemAlloc 由来で、ここで解放する。
+        // SAFETY: COM calls. The returned ID comes from CoTaskMemAlloc and is freed here.
         unsafe {
             let values = new_object_values(
                 parent_id,
@@ -375,11 +389,11 @@ impl WpdSession {
         }
     }
 
-    /// `parent_id` 配下へ `size` バイトのファイルを書き込むストリームを開く。
+    /// Opens a stream for writing a file of `size` bytes under `parent_id`.
     ///
-    /// WPD はオブジェクトの作成時にサイズの申告を要する（MTP の SendObjectInfo）。データは
-    /// 返したストリームへ書き、[`WpdUpload::commit`] で確定する。確定せずに捨てると
-    /// オブジェクトは作られない。
+    /// WPD requires the size to be declared when an object is created (MTP's SendObjectInfo). The
+    /// data is written to the returned stream and committed with [`WpdUpload::commit`]. If it is
+    /// discarded without committing, the object is not created.
     pub(crate) fn begin_upload(
         &self,
         parent_id: &str,
@@ -388,7 +402,7 @@ impl WpdSession {
     ) -> Result<WpdUpload, AppError> {
         let _trace = Trace::new("begin_upload", format!("{parent_id}/{name} ({size} bytes)"));
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             let values = new_object_values(
                 parent_id,
@@ -418,11 +432,11 @@ impl WpdSession {
         }
     }
 
-    /// `object_id` の既定リソース（ファイルの中身）を読むストリームを開く。
+    /// Opens a stream for reading the default resource of `object_id` (the contents of the file).
     pub(crate) fn open_download(&self, object_id: &str) -> Result<WpdDownload, AppError> {
         let _trace = Trace::new("open_download", object_id);
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             let stream = retry_busy("open_download", || {
                 let resources = self.content.Transfer()?;
@@ -445,8 +459,8 @@ impl WpdSession {
         }
     }
 
-    /// `object_id` を（配下ごと）削除する。再帰削除を受け付けないデバイスでは、配下を先に
-    /// 1 件ずつ消してから自身を消す。
+    /// Deletes `object_id` (together with everything under it). On a device that does not accept
+    /// recursive deletion, the children are deleted one by one first, and then the object itself.
     pub(crate) fn delete(&self, object_id: &str) -> Result<(), AppError> {
         let _trace = Trace::new("delete", object_id);
         let _com = mta_scope();
@@ -456,7 +470,8 @@ impl WpdSession {
         }
     }
 
-    /// `object_id` 1 つだけを消す（子があればデバイスが拒む）。空フォルダーの削除用。
+    /// Deletes only `object_id` itself (the device refuses if it has children). For deleting an
+    /// empty folder.
     pub(crate) fn delete_single(&self, object_id: &str) -> Result<(), AppError> {
         let _trace = Trace::new("delete_single", object_id);
         let _com = mta_scope();
@@ -471,7 +486,7 @@ impl WpdSession {
     }
 
     fn delete_with(&self, object_id: &str, recursive: bool) -> Result<(), AppError> {
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             let ids: IPortableDevicePropVariantCollection = CoCreateInstance(
                 &PortableDevicePropVariantCollection,
@@ -481,16 +496,17 @@ impl WpdSession {
             .map_err(map_hresult)?;
             ids.Add(&PROPVARIANT::from(object_id))
                 .map_err(map_hresult)?;
-            // `Delete` は VT_LPWSTR の集合を要求する（`From<&str>` は VT_BSTR を作る）。
+            // `Delete` requires a collection of VT_LPWSTR (`From<&str>` makes a VT_BSTR).
             ids.ChangeType(VT_LPWSTR.0).map_err(map_hresult)?;
             let options = if recursive {
                 PORTABLE_DEVICE_DELETE_WITH_RECURSION
             } else {
                 PORTABLE_DEVICE_DELETE_NO_RECURSION
             };
-            // 項目単位で削除を拒まれても呼び出しは `S_FALSE` で返り（windows-rs では `Ok`）、
-            // 失敗は結果の集合に `VT_ERROR` で載る。見ないと拒まれた削除が成功に化け、
-            // キャッシュから消えたうえに削除済みとして記録される（PR #2753 のレビュー）。
+            // Even when a deletion is refused per item, the call returns `S_FALSE` (`Ok` in
+            // windows-rs), and the failure is carried in the result collection as `VT_ERROR`. If it
+            // is not looked at, a refused deletion turns into success, and it vanishes from the
+            // cache and is recorded as deleted (review of PR #2753).
             let mut results: Option<IPortableDevicePropVariantCollection> = None;
             self.content
                 .Delete(options.0 as u32, &ids, &mut results)
@@ -506,12 +522,12 @@ impl WpdSession {
         }
     }
 
-    /// `object_id` の名前を変える。名前の書き換えを受け付けないデバイスは
-    /// [`AppError::Unsupported`]。
+    /// Renames `object_id`. A device that does not accept rewriting the name gives
+    /// [`AppError::Unsupported`].
     pub(crate) fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError> {
         let _trace = Trace::new("rename", format!("{object_id} -> {new_name}"));
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             let values: IPortableDeviceValues =
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
@@ -524,13 +540,15 @@ impl WpdSession {
                 .properties
                 .SetValues(&HSTRING::from(object_id), &values)
                 .map_err(map_hresult)?;
-            // 呼び出し全体が成功でも、プロパティ単位の失敗は結果の集合に VT_ERROR で載る。
+            // Even if the call as a whole succeeds, a per-property failure is carried in the result
+            // collection as VT_ERROR.
             if let Ok(hr) = results.GetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME)
                 && hr.is_err()
             {
                 return Err(map_hresult(hr.into()));
             }
-            // 表示名（WPD_OBJECT_NAME）も揃える。拒まれても実名は変わっているので無視する。
+            // The display name (WPD_OBJECT_NAME) is aligned too. Even if refused, the real name has
+            // already changed, so it is ignored.
             if let Ok(display) = CoCreateInstance::<_, IPortableDeviceValues>(
                 &PortableDeviceValues,
                 None,
@@ -550,22 +568,23 @@ impl ObjectSource for WpdSession {
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError> {
         let _com = mta_scope();
         let ids = self.child_ids(parent_id)?;
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         let keys = unsafe { metadata_keys() }.map_err(map_hresult)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            // SAFETY: COM 呼び出し。
+            // SAFETY: COM calls.
             match retry_busy("children", || unsafe {
                 self.properties
                     .GetValues(&HSTRING::from(id.as_str()), &keys)
             }) {
                 Ok(values) => out.push(unsafe { to_object(&id, &values) }),
-                // 列挙と取得の間に消えた項目は飛ばす（端末側の操作と競合しうる）。
+                // An item that vanished between the enumeration and the fetch is skipped (it can
+                // race with an operation on the device side).
                 Err(e) if matches!(map_hresult(e.clone()), AppError::PathNotFound(_)) => {}
                 Err(e) => return Err(self.read_error(e)),
             }
         }
-        // ルート直下は機能オブジェクト（ストレージ）だけを見せる。
+        // Directly under the root, only functional objects (storages) are shown.
         if parent_id == ROOT_ID {
             out.retain(|o| o.kind == WpdObjectKind::Storage);
         }
@@ -573,28 +592,29 @@ impl ObjectSource for WpdSession {
     }
 }
 
-/// アップロード中のストリーム。[`commit`](Self::commit) で確定、drop だけなら破棄。
+/// A stream during an upload. Committed by [`commit`](Self::commit), and discarded if only
+/// dropped.
 pub(crate) struct WpdUpload {
     stream: IStream,
     buffer_size: usize,
 }
 
-// SAFETY: [`WpdSession`] と同じ（FTM のデバイスから得たストリーム）。
+// SAFETY: the same as [`WpdSession`] (a stream obtained from an FTM device).
 unsafe impl Send for WpdUpload {}
 
 impl WpdUpload {
-    /// デバイスが望む書き込み単位（小さすぎ・大きすぎは丸める）。
+    /// The write unit the device wants (too small or too large is rounded).
     pub(crate) fn buffer_size(&self) -> usize {
         self.buffer_size
     }
 
-    /// `buf` を書き切る。
+    /// Writes `buf` through to the end.
     pub(crate) fn write_all(&mut self, mut buf: &[u8]) -> io::Result<()> {
         let _com = mta_scope();
         while !buf.is_empty() {
             let mut written = 0u32;
             let chunk = buf.len().min(u32::MAX as usize) as u32;
-            // SAFETY: COM 呼び出し。`buf` は呼び出しの間生きている。
+            // SAFETY: a COM call. `buf` stays alive during the call.
             let hr = unsafe {
                 self.stream
                     .Write(buf.as_ptr().cast(), chunk, Some(&mut written))
@@ -613,11 +633,11 @@ impl WpdUpload {
         Ok(())
     }
 
-    /// 書き込みを確定し、作られたオブジェクトの ID を返す。
+    /// Commits the write and returns the ID of the created object.
     pub(crate) fn commit(self) -> Result<String, AppError> {
         let _trace = Trace::new("commit", String::new());
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。
+        // SAFETY: COM calls.
         unsafe {
             self.stream.Commit(STGC_DEFAULT).map_err(map_hresult)?;
             let data: IPortableDeviceDataStream = self.stream.cast().map_err(map_hresult)?;
@@ -626,11 +646,12 @@ impl WpdUpload {
         }
     }
 
-    /// 書きかけを捨てる（デバイスに半端なオブジェクトを残さない）。
+    /// Discards the write in progress (so no half-baked object is left on the device).
     pub(crate) fn cancel(self) {
         let _trace = Trace::new("cancel", String::new());
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し。失敗しても Commit していないのでオブジェクトは確定しない。
+        // SAFETY: COM calls. Even if it fails, Commit was not called, so the object is not
+        // committed.
         unsafe {
             if let Ok(data) = self.stream.cast::<IPortableDeviceDataStream>() {
                 let _ = data.Cancel();
@@ -639,16 +660,17 @@ impl WpdUpload {
     }
 }
 
-/// ダウンロード中のストリーム。
+/// A stream during a download.
 pub(crate) struct WpdDownload {
     stream: IStream,
 }
 
-// SAFETY: [`WpdSession`] と同じ（FTM のデバイスから得たストリーム）。
+// SAFETY: the same as [`WpdSession`] (a stream obtained from an FTM device).
 unsafe impl Send for WpdDownload {}
 
-// 読み取りの終わりを debug ログに残すためだけの Drop。開いたままのダウンロードがあると端末は
-// 他の要求を `ERROR_BUSY` で拒むので、止まったときに「読み終えて手放したか」を追えるようにする。
+// A Drop only to leave the end of reading in the debug log. While a download is left open the
+// device refuses other requests with `ERROR_BUSY`, so this makes it possible to trace, when it
+// stalls, whether "reading finished and it was released".
 impl Drop for WpdDownload {
     fn drop(&mut self) {
         log::debug!("WPD download released [{:?}]", std::thread::current().id());
@@ -660,7 +682,7 @@ impl WpdDownload {
         let _com = mta_scope();
         let mut read = 0u32;
         let len = buf.len().min(u32::MAX as usize) as u32;
-        // SAFETY: COM 呼び出し。`buf` は呼び出しの間生きている。
+        // SAFETY: a COM call. `buf` stays alive during the call.
         let hr = unsafe {
             self.stream
                 .Read(buf.as_mut_ptr().cast(), len, Some(&mut read))
@@ -672,9 +694,9 @@ impl WpdDownload {
     }
 }
 
-/// 列挙・stat で取るプロパティの集合。
+/// The set of properties fetched by enumeration and stat.
 unsafe fn metadata_keys() -> windows::core::Result<IPortableDeviceKeyCollection> {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: COM calls.
     unsafe {
         let keys: IPortableDeviceKeyCollection =
             CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)?;
@@ -691,16 +713,18 @@ unsafe fn metadata_keys() -> windows::core::Result<IPortableDeviceKeyCollection>
     }
 }
 
-/// 項目単位の結果の集合から、`VT_ERROR` の値（HRESULT）を並び順で取り出す。`VT_ERROR` で
-/// ない要素（成功を表す実装もある）は `None`。
+/// Takes the `VT_ERROR` values (HRESULT) out of the per-item result collection, in order. An
+/// element that is not `VT_ERROR` (some implementations express success that way) is `None`.
 unsafe fn item_codes(
     results: &IPortableDevicePropVariantCollection,
 ) -> windows::core::Result<Vec<Option<HRESULT>>> {
-    // SAFETY: COM 呼び出し。`GetAt` は値を書き込み先へ複製するので、ここで解放してよい。
+    // SAFETY: COM calls. `GetAt` duplicates the value into the write destination, so it may be
+    // released here.
     unsafe {
         let mut count = 0u32;
-        // windows-rs のメタデータは出力引数を `*const` で宣言しているが、実際は書き込まれる。
-        // 共有参照から書かせないよう、可変の場所から生ポインターを作って渡す。
+        // The windows-rs metadata declares the output argument as `*const`, but it is actually
+        // written to. So as not to make it write through a shared reference, a raw pointer is made
+        // from a mutable place and passed.
         results.GetCount(std::ptr::addr_of_mut!(count))?;
         let mut out = Vec::with_capacity(count as usize);
         for i in 0..count {
@@ -715,23 +739,29 @@ unsafe fn item_codes(
     }
 }
 
-/// 項目単位の結果のうち、最初の失敗（`VT_ERROR` の失敗コード）。全部成功なら `None`。
+/// The first failure (a `VT_ERROR` failure code) among the per-item results. `None` if all
+/// succeeded.
 fn first_item_error(codes: &[Option<HRESULT>]) -> Option<HRESULT> {
     codes.iter().flatten().copied().find(|hr| hr.is_err())
 }
 
-/// 列挙には載るのに名前が読めないオブジェクトか（[`WpdObjectKind::Unreadable`]）。
+/// Whether it is an object that appears in the enumeration but whose name cannot be read
+/// ([`WpdObjectKind::Unreadable`]).
 ///
-/// 実機 A208SH の画面ロック中に DCIM で実測: 子 5 件すべてが、`GetValues` は成功するのに名前・
-/// 元のファイル名・大きさ・更新日時がプロパティ単位で `ERROR_NOT_FOUND` になり、ID と種別だけが
-/// 返った（ロックを解除して抜き差しした後は、同じ DCIM の 5 件が名前付きで返った）。そのまま
-/// 並べると名前の代わりに ID（`oB44`）が出て、開くと端末が応答せず `ERROR_DEVICE_UNREACHABLE`
-/// まで待たされる。本当に消えたハンドルか、ロック中で読めないだけかは区別できないので、
-/// 一覧には出さず、不在の根拠にも使わない。
-/// 名前の 2 つが揃って `ERROR_NOT_FOUND` のときだけ該当する（どちらかが取れるなら読める）。
+/// Measured in DCIM on a real machine, A208SH, while its screen was locked: for all 5 children,
+/// `GetValues` succeeded but the name, original file name, size and modification time became
+/// `ERROR_NOT_FOUND` per property, and only the ID and kind were returned (after unlocking and
+/// replugging, the same 5 items of DCIM came back with names). Listed as they are, the ID (`oB44`)
+/// appears instead of the name, and opening one makes the device not respond, waiting until
+/// `ERROR_DEVICE_UNREACHABLE`. It cannot be told whether the handle really vanished or is just
+/// unreadable because of the lock, so it is not shown in listings and not used as ground for
+/// absence.
+/// It applies only when both names are `ERROR_NOT_FOUND` together (if either can be obtained, it is
+/// readable).
 unsafe fn is_unreadable(values: &IPortableDeviceValues) -> bool {
     let not_found = win32(ERROR_NOT_FOUND);
-    // SAFETY: COM 呼び出し。値が VT_ERROR でなければ Err になり「消えていない」側へ倒れる。
+    // SAFETY: COM calls. If a value is not VT_ERROR it becomes Err and falls to the "has not
+    // vanished" side.
     unsafe {
         [&WPD_OBJECT_NAME, &WPD_OBJECT_ORIGINAL_FILE_NAME]
             .into_iter()
@@ -739,10 +769,11 @@ unsafe fn is_unreadable(values: &IPortableDeviceValues) -> bool {
     }
 }
 
-/// 取得したプロパティから [`WpdObject`] を組む。欠けた値は既定に落とす
-/// （プロパティごとの対応はデバイス次第で、名前以外は欠けうる）。
+/// Builds a [`WpdObject`] from the fetched properties. Missing values fall to the default (which
+/// properties are supported depends on the device, and anything other than the name may be
+/// missing).
 unsafe fn to_object(id: &str, values: &IPortableDeviceValues) -> WpdObject {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: COM calls.
     unsafe {
         let content_type = values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE).ok();
         let kind = match content_type {
@@ -751,7 +782,7 @@ unsafe fn to_object(id: &str, values: &IPortableDeviceValues) -> WpdObject {
             Some(t) if t == WPD_CONTENT_TYPE_FOLDER => WpdObjectKind::Folder,
             _ => WpdObjectKind::File,
         };
-        // 実名は ORIGINAL_FILE_NAME。ストレージ（機能オブジェクト）は NAME しか持たない。
+        // The real name is ORIGINAL_FILE_NAME. A storage (a functional object) has only NAME.
         let name = string_value(values, &WPD_OBJECT_ORIGINAL_FILE_NAME)
             .filter(|s| !s.is_empty())
             .or_else(|| string_value(values, &WPD_OBJECT_NAME))
@@ -779,16 +810,16 @@ unsafe fn to_object(id: &str, values: &IPortableDeviceValues) -> WpdObject {
 }
 
 unsafe fn string_value(values: &IPortableDeviceValues, key: &PROPERTYKEY) -> Option<String> {
-    // SAFETY: COM 呼び出し。返された PWSTR は CoTaskMemAlloc 由来で、ここで解放する。
+    // SAFETY: a COM call. The returned PWSTR comes from CoTaskMemAlloc and is freed here.
     unsafe { values.GetStringValue(key).ok().map(|p| take_pwstr(p)) }
 }
 
-/// WPD の日時（VT_DATE、端末のローカル時刻）を UTC の [`SystemTime`] へ。
+/// Converts a WPD date-time (VT_DATE, the device's local time) to a UTC [`SystemTime`].
 fn system_time_of(value: &PROPVARIANT) -> Option<SystemTime> {
-    // SAFETY: 読み取りだけの変換。VT_DATE 以外なら Err で None に落ちる。
+    // SAFETY: a read-only conversion. If it is not VT_DATE, it is Err and falls to None.
     let ft: FILETIME = unsafe { PropVariantToFileTime(value, PSTF_LOCAL) }.ok()?;
     let ticks = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
-    // FILETIME は 1601-01-01 起点の 100ns 単位。0 は「値なし」。
+    // FILETIME counts 100ns units from 1601-01-01. 0 means "no value".
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
     if ticks == 0 {
         return None;
@@ -797,7 +828,7 @@ fn system_time_of(value: &PROPVARIANT) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_nanos(since_unix.saturating_mul(100)))
 }
 
-/// 新規オブジェクトのプロパティ集合を組む。
+/// Builds the property collection of a new object.
 unsafe fn new_object_values(
     parent_id: &str,
     name: &str,
@@ -805,13 +836,14 @@ unsafe fn new_object_values(
     format: &GUID,
     size: Option<u64>,
 ) -> windows::core::Result<IPortableDeviceValues> {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: COM calls.
     unsafe {
         let values: IPortableDeviceValues =
             CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)?;
         let name = HSTRING::from(name);
         values.SetStringValue(&WPD_OBJECT_PARENT_ID, &HSTRING::from(parent_id))?;
-        // 端末によって片方しか見ない（だいなの「フォルダ作成が失敗するデバイス」はこの類）ので両方入れる。
+        // Depending on the device only one of them is looked at (Daina Filer's "devices where
+        // folder creation fails" are of this kind), so both are set.
         values.SetStringValue(&WPD_OBJECT_NAME, &name)?;
         values.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, &name)?;
         values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, content_type)?;
@@ -823,12 +855,12 @@ unsafe fn new_object_values(
     }
 }
 
-/// CoTaskMemAlloc 由来の PWSTR を `String` にして解放する。
+/// Turns a PWSTR from CoTaskMemAlloc into a `String` and frees it.
 unsafe fn take_pwstr(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
     }
-    // SAFETY: 呼び出し側が CoTaskMemAlloc 由来の null 終端文字列を渡す。
+    // SAFETY: the caller passes a null-terminated string from CoTaskMemAlloc.
     unsafe {
         let s = p.to_string().unwrap_or_default();
         CoTaskMemFree(Some(p.0 as _));
@@ -848,26 +880,30 @@ fn is_not_supported(e: &AppError) -> bool {
     matches!(e, AppError::Unsupported)
 }
 
-/// 端末が要求を `ERROR_BUSY` で拒んだとき、読み取り系がやり直す前に待つ間隔（#2759）。
+/// The interval a read-side call waits before redoing when the device refused the request with
+/// `ERROR_BUSY` (#2759).
 ///
-/// MTP は 1 台への要求を同時に 1 本しか処理せず、重なると端末が `ERROR_BUSY` を返す
-/// （プールのセッションが 2 本あれば、一覧と転送は並びうる）。重なりは短いので、待ってやり直せば通る。
-/// 待ちの合計に上限を置く——拒まれ続けるならそのまま返す。
+/// MTP processes only one request at a time per device, and if they overlap the device returns
+/// `ERROR_BUSY` (with two sessions in the pool, a listing and a transfer can run side by side).
+/// The overlap is short, so waiting and redoing gets through. An upper limit is placed on the total
+/// wait — if it keeps being refused, it is returned as it is.
 const BUSY_RETRY_DELAYS: [Duration; 5] = [Duration::from_millis(200); 5];
 
 fn is_busy(e: &windows::core::Error) -> bool {
     e.code() == win32(ERROR_BUSY)
 }
 
-/// **読み取り系（やり直しても何も変えない呼び出し）だけ**を、`ERROR_BUSY` のあいだ
-/// [`BUSY_RETRY_DELAYS`] で待ってやり直す。書き込み（作成・書き込み・確定・改名・削除）には
-/// 使わない——接続型 FS の契約どおり、書き込みの再試行は呼び出し側が明示する。
+/// **Only read-side calls (calls whose redoing changes nothing)** are waited for with
+/// [`BUSY_RETRY_DELAYS`] and redone while `ERROR_BUSY` lasts. It is not used for writes (create,
+/// write, commit, rename, delete) — as the contract of the connection file systems says, retrying
+/// a write is made explicit by the caller.
 ///
-/// 呼び出し点は 5 か所で、どれも失敗を [`WpdSession::read_error`] で写す（`open` だけは
-/// [`open_error`]）: `WpdSession::open`（`Open`）・`object`（`GetValues`）・`child_ids`
-/// （`EnumObjects`〜`Next`）・`children`（項目ごとの `GetValues`）・`open_download`
-/// （`Transfer`〜`GetStream`）。**配線は COM に触れるので単体テストでは検出できない**
-/// （外すと案内が生の `Io` に戻る）。実機テスト `live_busy_is_retried_or_reported` で確かめる。
+/// There are 5 call sites, and each maps its failure with [`WpdSession::read_error`] (only `open`
+/// uses [`open_error`]): `WpdSession::open` (`Open`), `object` (`GetValues`), `child_ids`
+/// (`EnumObjects` to `Next`), `children` (`GetValues` per item), `open_download` (`Transfer` to
+/// `GetStream`). **The wiring touches COM, so a unit test cannot detect it** (if it is removed, the
+/// guidance reverts to a raw `Io`). It is confirmed by the real-machine test
+/// `live_busy_is_retried_or_reported`.
 fn retry_busy<T>(
     what: &str,
     op: impl FnMut() -> windows::core::Result<T>,
@@ -875,7 +911,7 @@ fn retry_busy<T>(
     retry_busy_with(what, &BUSY_RETRY_DELAYS, std::thread::sleep, op)
 }
 
-/// [`retry_busy`] の本体（待ち方をテストで差し替える）。
+/// The body of [`retry_busy`] (tests replace how it waits).
 fn retry_busy_with<T>(
     what: &str,
     delays: &[Duration],
@@ -900,7 +936,7 @@ fn retry_busy_with<T>(
     }
 }
 
-/// [`WpdSession::read_error`] の本体。`name` はデバイス名。
+/// The body of [`WpdSession::read_error`]. `name` is the device name.
 fn read_error_of(e: windows::core::Error, name: &str) -> AppError {
     if is_busy(&e) {
         return AppError::DeviceBusy(name.to_string());
@@ -908,7 +944,8 @@ fn read_error_of(e: windows::core::Error, name: &str) -> AppError {
     map_hresult(e)
 }
 
-/// 切断を示す HRESULT か（ケーブルを抜いた・端末がロックで応答を止めた）。
+/// Whether the HRESULT indicates a disconnection (the cable was pulled, or the device stopped
+/// responding because of a lock).
 fn is_disconnect(code: HRESULT) -> bool {
     code == E_WPD_DEVICE_NOT_OPEN
         || code == E_WPD_DEVICE_IS_HUNG
@@ -918,15 +955,17 @@ fn is_disconnect(code: HRESULT) -> bool {
             ERROR_GEN_FAILURE,
             ERROR_NOT_READY,
             ERROR_SEM_TIMEOUT,
-            // 画面ロック中や MTP が詰まったとき（実機 A208SH で実測）。抜き差しまで戻らないので、
-            // 検索・ジョブの残りを打ち切る側（`is_connection_lost`）に乗せる。
+            // While the screen is locked or MTP is jammed (measured on a real machine, A208SH). It
+            // does not recover until the device is unplugged and replugged, so it is put on the
+            // side where the rest of a search or job is cut off (`is_connection_lost`).
             ERROR_DEVICE_UNREACHABLE,
         ]
         .into_iter()
         .any(|w| code == win32(w))
 }
 
-/// 入出力の途中で出た HRESULT を `io::Error` へ（切断は再接続判定に乗る種別へ）。
+/// Converts an HRESULT that came up in the middle of I/O into an `io::Error` (a disconnection
+/// becomes a kind that is picked up by the reconnect decision).
 fn io_error_of(e: windows::core::Error) -> io::Error {
     let kind = if is_disconnect(e.code()) {
         ErrorKind::NotConnected
@@ -938,14 +977,16 @@ fn io_error_of(e: windows::core::Error) -> io::Error {
     io::Error::new(kind, format!("WPD: {e}"))
 }
 
-/// WPD の HRESULT を [`AppError`] へ写す。
+/// Maps a WPD HRESULT to [`AppError`].
 ///
-/// - 不在（`ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`）→ `PathNotFound`。
-///   キャッシュの ID が古かったときもこれになり、呼び出し側の引き直しの合図になる。
-/// - 切断 → `Io(NotConnected)`。接続プールの「1 回だけ再接続」と、検索・ジョブの
-///   「残りを打ち切る」判定（`is_connection_lost`）に乗る。
-/// - 非対応（`E_NOTIMPL` / `ERROR_NOT_SUPPORTED`）→ `Unsupported`。
-/// - 同名あり → `AlreadyExists`、拒否 → `PermissionDenied`。
+/// - Absence (`ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`) →
+///   `PathNotFound`. It is also what a stale cached ID gives, and it is the caller's signal to look
+///   up again.
+/// - Disconnection → `Io(NotConnected)`. It is picked up by the connection pool's "reconnect
+///   exactly once" and by the "cut off the rest" decision (`is_connection_lost`) of searches and
+///   jobs.
+/// - Not supported (`E_NOTIMPL` / `ERROR_NOT_SUPPORTED`) → `Unsupported`.
+/// - Same name exists → `AlreadyExists`, refusal → `PermissionDenied`.
 pub(crate) fn map_hresult(e: windows::core::Error) -> AppError {
     let code = e.code();
     if [ERROR_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
@@ -969,8 +1010,9 @@ pub(crate) fn map_hresult(e: windows::core::Error) -> AppError {
     AppError::Io(io_error_of(e))
 }
 
-/// [`WpdSession::open`] の開くスレッドの結末を返り値へ（開けなければ [`open_error`]、
-/// スレッドが panic したら未接続）。`name` はデバイス名。
+/// Turns the outcome of the opening thread of [`WpdSession::open`] into the return value
+/// ([`open_error`] if it could not be opened, not connected if the thread panicked). `name` is the
+/// device name.
 fn finish_open<T>(
     joined: std::thread::Result<windows::core::Result<T>>,
     pnp_id: &str,
@@ -989,15 +1031,15 @@ fn finish_open<T>(
     }
 }
 
-/// [`WpdSession::open`] で開けなかったときの写像（#2760）。`name` はデバイス名。
+/// The mapping when [`WpdSession::open`] could not open (#2760). `name` is the device name.
 ///
-/// - 占有中・応答なし（`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` /
-///   `ERROR_SEM_TIMEOUT`）→ `DeviceUnresponsive`。ケーブルはつながっているので、
-///   「つないでください」と案内しない。画面ロックではここへ来ない（`Open` は成功する、
-///   wpd.md §7）。
-/// - 不在・切断・その他の入出力エラー → `DeviceNotConnected`。`PathNotFound` のまま返すと
-///   `try_exists` が「その場所は無い」と表明してしまう。
-/// - 拒否などそれ以外は [`map_hresult`] のまま。
+/// - Occupied or not responding (`ERROR_BUSY` / `ERROR_DEVICE_UNREACHABLE` /
+///   `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`) → `DeviceUnresponsive`. The cable is connected,
+///   so it does not give the guidance "Connect it with a USB cable". A screen lock does not come
+///   here (`Open` succeeds, wpd.md §7).
+/// - Absence, disconnection, and other I/O errors → `DeviceNotConnected`. Returned as
+///   `PathNotFound`, `try_exists` would assert "that place does not exist".
+/// - Anything else, such as a refusal, stays as [`map_hresult`] gives it.
 fn open_error(e: windows::core::Error, name: &str) -> AppError {
     let code = e.code();
     if code == E_WPD_DEVICE_IS_HUNG
@@ -1020,7 +1062,8 @@ mod tests {
     use super::*;
     use crate::domain::connection_provider::is_disconnect_io_error;
 
-    /// `codes` を順に返す呼び出しを `retry_busy_with` に通し、結果・呼ばれた回数・待った間隔を返す。
+    /// Runs a call that returns `codes` in order through `retry_busy_with`, and returns the result,
+    /// the number of calls, and the intervals waited.
     fn run_retry(codes: &[HRESULT]) -> (windows::core::Result<u32>, usize, Vec<Duration>) {
         let mut calls = 0usize;
         let mut slept = Vec::new();
@@ -1041,7 +1084,7 @@ mod tests {
         (result, calls, slept)
     }
 
-    /// 占有中で拒まれても、待ってやり直せば通る（#2759）。
+    /// Even if refused because it is occupied, waiting and redoing gets through (#2759).
     #[test]
     fn busy_is_retried_then_succeeds() {
         let busy = win32(ERROR_BUSY);
@@ -1051,7 +1094,8 @@ mod tests {
         assert_eq!(slept, BUSY_RETRY_DELAYS[..2].to_vec());
     }
 
-    /// 拒まれ続けたら、待ちの上限で `ERROR_BUSY` のまま返す（いつまでも待たない）。
+    /// If it keeps being refused, it is returned as `ERROR_BUSY` at the wait limit (it does not
+    /// wait forever).
     #[test]
     fn busy_gives_up_after_limit() {
         let busy = win32(ERROR_BUSY);
@@ -1063,7 +1107,8 @@ mod tests {
         assert!(total <= Duration::from_secs(1), "{total:?}");
     }
 
-    /// 占有中以外のエラーはやり直さず、待たずに返す（不在・切断はそのまま上の層の判定へ）。
+    /// Errors other than occupied are not redone and are returned without waiting (absence and
+    /// disconnection go straight to the upper layer's decision).
     #[test]
     fn other_errors_are_not_retried() {
         for code in [
@@ -1079,8 +1124,8 @@ mod tests {
         }
     }
 
-    /// 待っても占有中のままの読み取りは `DeviceBusy`（転送中の案内）。それ以外は従来の写像のまま
-    /// （#2759）。
+    /// A read that is still occupied after waiting becomes `DeviceBusy` (guidance for a transfer in
+    /// progress). Anything else keeps the conventional mapping (#2759).
     #[test]
     fn busy_read_maps_to_device_busy() {
         let read = |code| read_error_of(windows::core::Error::from_hresult(code), "Pixel 8");
@@ -1098,7 +1143,8 @@ mod tests {
         );
     }
 
-    /// ケーブル抜去で返る HRESULT は再接続判定（`is_disconnect_io_error`）に乗る。
+    /// The HRESULTs returned when the cable is pulled are picked up by the reconnect decision
+    /// (`is_disconnect_io_error`).
     #[test]
     fn unplug_maps_to_disconnect() {
         for code in [
@@ -1112,15 +1158,17 @@ mod tests {
         }
     }
 
-    /// 不在は `PathNotFound`（`try_exists` が「無い」と表明し、キャッシュ引き直しの合図になる）。
+    /// Absence is `PathNotFound` (`try_exists` states "does not exist", and it is the signal to
+    /// look up the cache again).
     #[test]
     fn not_found_maps_to_path_not_found() {
         let err = map_hresult(windows::core::Error::from_hresult(win32(ERROR_NOT_FOUND)));
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
-    /// 開けなかった理由で文言を分ける（#2760）。占有中・応答なしは「応答しません」、
-    /// 不在・切断は「接続されていません」、拒否はそのまま。
+    /// The message is split by the reason it could not be opened (#2760). Occupied or not
+    /// responding gives "is not responding", absence or disconnection gives "is not connected", and
+    /// a refusal stays as it is.
     #[test]
     fn open_failure_splits_unresponsive_from_not_connected() {
         let open = |code| open_error(windows::core::Error::from_hresult(code), "Pixel 8");
@@ -1153,8 +1201,9 @@ mod tests {
         assert!(matches!(err, AppError::PermissionDenied(_)), "{err:?}");
     }
 
-    /// `open` の結末は `open_error` を通り（`map_hresult` のままだと未接続も応答なしも
-    /// `Io(NotConnected)` で出て、`try_exists` が不在と答える）、panic は未接続になる。
+    /// The outcome of `open` goes through `open_error` (with `map_hresult` as it is, both not
+    /// connected and not responding come out as `Io(NotConnected)`, and `try_exists` answers
+    /// absent), and a panic becomes not connected.
     #[test]
     fn open_thread_outcome_goes_through_open_error() {
         let failed = |code| {
@@ -1176,8 +1225,8 @@ mod tests {
         assert_eq!(finish_open(Ok(Ok(7)), "pnp", "Pixel 8").unwrap(), 7);
     }
 
-    /// `Delete` が項目単位で拒んだ削除（`VT_ERROR` の失敗コード）を成功にしない。`S_OK` の
-    /// `VT_ERROR` や `VT_ERROR` でない要素は成功扱い。
+    /// A deletion that `Delete` refused per item (a `VT_ERROR` failure code) is not made a success.
+    /// A `VT_ERROR` with `S_OK`, and an element that is not `VT_ERROR`, are treated as success.
     #[test]
     fn delete_item_errors_are_not_success() {
         assert_eq!(first_item_error(&[]), None);
@@ -1188,27 +1237,31 @@ mod tests {
         );
     }
 
-    /// `win32` は `HRESULT_FROM_WIN32` と同じ値を作る。
+    /// `win32` makes the same value as `HRESULT_FROM_WIN32`.
     #[test]
     fn win32_matches_hresult_from_win32() {
         assert_eq!(win32(ERROR_NOT_FOUND).0 as u32, 0x8007_0490);
         assert_eq!(win32(ERROR_ACCESS_DENIED), E_ACCESSDENIED);
     }
 
-    /// デバイスが無い開発機・CI でも列挙は空で成功する（エラーにしない）。
+    /// Even on a development machine or CI with no device, the enumeration succeeds with empty (it
+    /// does not make an error).
     #[test]
     fn enumerate_succeeds_without_devices() {
         assert!(enumerate_devices().is_ok());
     }
 
-    /// 実機（`#[ignore]`。端末をつないで手で回す）: 開くスレッドと使うスレッドが別で、
-    /// どちらも COM を保持しない——一覧の作業スレッドがプールのセッションを借りるのと同じ条件で、
-    /// 一覧・作成・書き込み・読み戻し・改名・削除が通る。
+    /// Real machine (`#[ignore]`. Connect a device and run it by hand): the opening thread and the
+    /// using thread are different, and neither holds COM — under the same condition as a
+    /// listing worker thread borrowing a pool session, listing, creating, writing, reading back,
+    /// renaming and deleting go through.
     ///
-    /// 呼び出しごとに STA を取って外していた版は、この条件のルートの列挙で `E_INVALIDARG` に
-    /// なり、テストプロセスは解放時に ACCESS_VIOLATION で落ちた（実機 A208SH で実測）。
-    /// 端末のストレージ直下に `nextfiler-live-test-<時刻>` を作り、最後に消す。
-    /// 他の実機テストと並行させると端末が `ERROR_BUSY` を返すので `--test-threads=1` で回す。
+    /// The version that took and released an STA on every call gave `E_INVALIDARG` on the root
+    /// enumeration under this condition, and the test process crashed with ACCESS_VIOLATION on
+    /// release (measured on a real machine, A208SH).
+    /// It creates `nextfiler-live-test-<timestamp>` directly under the device's storage and
+    /// deletes it at the end. Running it in parallel with other real-machine tests makes the device
+    /// return `ERROR_BUSY`, so run it with `--test-threads=1`.
     #[test]
     #[ignore]
     fn live_device_round_trip_across_threads() {
@@ -1225,8 +1278,9 @@ mod tests {
             let storages = session.children(ROOT_ID).unwrap();
             assert!(!storages.is_empty(), "no storage under the device root");
             let storage = storages[0].id.clone();
-            // ストレージ直下の各フォルダーを 1 段ずつ一覧する。実体の無い項目（名前が ID の
-            // まま）は出さず、どのフォルダーも端末の応答待ちで止まらない。
+            // List each folder directly under the storage, one level at a time. Items with no real
+            // entity (whose name is still the ID) are not shown, and no folder stalls waiting for
+            // the device's response.
             for folder in session.children(&storage).unwrap() {
                 let started = std::time::Instant::now();
                 let listed = match session.children(&folder.id) {
@@ -1246,7 +1300,7 @@ mod tests {
                     assert_ne!(item.name, item.id, "unnamed object under {}", folder.name);
                 }
             }
-            // 前の回が途中で落ちて残した作業フォルダーを片付ける。
+            // Clean up the work folder left behind by an earlier run that crashed midway.
             for leftover in session.children(&storage).unwrap() {
                 if leftover.name.starts_with("nextfiler-live-test-") {
                     eprintln!("removing leftover {}", leftover.name);
@@ -1289,15 +1343,16 @@ mod tests {
                 back.extend_from_slice(&buf[..n]);
             }
             assert!(back == body, "read back {} bytes", back.len());
-            // 読み取りストリームを開いたままだと改名は `ERROR_BUSY` で拒まれる。
+            // While a read stream is left open, a rename is refused with `ERROR_BUSY`.
             drop(download);
             match session.rename(&file, "データ 2.bin") {
                 Ok(()) => assert_eq!(session.object(&file).unwrap().name, "データ 2.bin"),
                 Err(e) => eprintln!("rename not supported by this device: {e}"),
             }
             let name = session.object(&file).unwrap().name;
-            // 上書き: 本物の書き込み経路（`WpdWriter`）で、同名の既存ファイルを置き換える。
-            // 同名を作らせない端末（Android）でも、一時名で書いて入れ替えるので通る。
+            // Overwrite: replace an existing file of the same name through the real write route
+            // (`WpdWriter`). Even on a device that does not allow same-name creation (Android), it
+            // goes through because it writes under a temporary name and swaps.
             {
                 use super::super::object_tree::ObjectIdCache;
                 use super::super::transfer::{UploadTarget, WpdWriter};
@@ -1326,7 +1381,8 @@ mod tests {
             assert_eq!(after[0].name, name);
             assert_eq!(after[0].size, 4);
             session.delete(&folder).unwrap();
-            // 削除がデバイスで効いたこと（呼び出しの成功だけでなく、一覧から消えていること）。
+            // The deletion took effect on the device (not only that the call succeeded, but that it
+            // is gone from the listing).
             let remaining = session.children(&storage).unwrap();
             assert!(
                 remaining.iter().all(|o| o.id != folder),
@@ -1339,18 +1395,19 @@ mod tests {
         drop(session);
     }
 
-    /// 実機（`#[ignore]`）: 同じ端末へ 2 本のセッションから要求を重ねる（#2759）。
+    /// Real machine (`#[ignore]`): overlaps requests from two sessions to the same device (#2759).
     ///
-    /// 実機 A208SH での実測（wpd.md §10）:
+    /// Measured on the real machine A208SH (wpd.md §10):
     ///
-    /// - ダウンロードの読み始めの直後に出した一覧は `ERROR_BUSY` で拒まれ、200ms 待つと通る
-    ///   → やり直しで通る。
-    /// - ダウンロードのストリームを開いたまま読むのを止めていると、別セッションのダウンロード開始は
-    ///   拒まれ続ける → 待ちの上限の後に `DeviceBusy`。メタデータ（`GetValues`）は通る。
-    /// - 一覧どうしを並べても拒まれない。
+    /// - A listing issued right after a download started reading is refused with `ERROR_BUSY`, and
+    ///   passes after waiting 200ms → it gets through by redoing.
+    /// - If a download stream is left open and reading is stopped, the start of a download in
+    ///   another session keeps being refused → `DeviceBusy` after the wait limit. Metadata
+    ///   (`GetValues`) goes through.
+    /// - Running listings side by side is not refused.
     ///
-    /// 端末のストレージ直下に `nextfiler-busy-test-<時刻>` を作り、最後に消す。
-    /// `--test-threads=1` で回す。
+    /// It creates `nextfiler-busy-test-<timestamp>` directly under the device's storage and deletes
+    /// it at the end. Run it with `--test-threads=1`.
     #[test]
     #[ignore]
     fn live_busy_is_retried_or_reported() {
@@ -1386,8 +1443,8 @@ mod tests {
         }
         let file = up.commit().unwrap();
 
-        // 読み始めの直後に出した一覧は、拒まれても待ってやり直して通る。
-        // セッションは Sync でないので、別スレッドへは move して返してもらう。
+        // A listing issued right after reading started gets through by waiting and redoing even if
+        // refused. A session is not Sync, so it is moved to the other thread and returned.
         let (opened_tx, opened_rx) = std::sync::mpsc::channel();
         let reader = {
             let file = file.clone();
@@ -1408,10 +1465,11 @@ mod tests {
         let s1 = reader.join().unwrap();
         eprintln!("children right after a download started: {waited:?}");
         assert_eq!(listed.unwrap().len(), 1);
-        // 重なりを作れていたこと（即答なら、やり直しの経路を通っていない）。
+        // That an overlap was really made (if it answered at once, the redo route was not passed).
         assert!(waited >= BUSY_RETRY_DELAYS[0], "{waited:?}");
 
-        // 読むのを止めたストリームがあると、2 本目のダウンロード開始は拒まれ続けて DeviceBusy。
+        // With a stream whose reading has stopped, the start of a second download keeps being
+        // refused and gives DeviceBusy.
         {
             let mut download = s1.open_download(&file).unwrap();
             let mut buf = vec![0u8; 65536];
@@ -1429,7 +1487,7 @@ mod tests {
             assert_eq!(s2.object(&file).unwrap().name, "data.bin");
         }
 
-        // 一覧どうしは並べても失敗しない。
+        // Listings run side by side do not fail.
         let lister = {
             let storage = storage.clone();
             std::thread::spawn(move || {
@@ -1446,12 +1504,12 @@ mod tests {
         s1.delete(&folder).unwrap();
     }
 
-    /// 名前の 2 つが揃って `ERROR_NOT_FOUND` の項目だけが「実体なし」。片方でも取れれば実在
-    /// （ストレージは `ORIGINAL_FILE_NAME` を持たず `NAME` だけ）。
+    /// Only an item whose two names are both `ERROR_NOT_FOUND` is "no real entity". If either can
+    /// be obtained, it really exists (a storage has no `ORIGINAL_FILE_NAME`, only `NAME`).
     #[test]
     fn unreadable_needs_both_names_not_found() {
         let _com = mta_scope();
-        // SAFETY: COM 呼び出し（デバイスに依存しない値の集合）。
+        // SAFETY: COM calls (a value collection that does not depend on a device).
         unsafe {
             let make = || -> IPortableDeviceValues {
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER).unwrap()

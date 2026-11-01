@@ -1,16 +1,15 @@
-//! 接続型（非HTTP）プロトコル FS の共通基盤（#890）。
+//! The common base of connection-type (non-HTTP) protocol file systems (#890).
 //!
-//! クラウド基盤（`RestCloudFileSystem<P>` / `GraphFileSystem<P>`）と対をなす**第 3 の基盤**。
-//! ステートフルな接続型プロトコル（SFTP #539 / FTP #871）の接続ライフサイクル
-//! （確立・プール・再利用・切断検出＋再接続・タイムアウト）を
-//! [`ConnectionPool`] へ、`FileSystem` /
-//! [`WritableFileSystem`] への橋渡し（列挙ストリーミング・`open_read`/`open_write`・件数ベース
-//! 進捗・cancel）を [`ConnectionFileSystem`] へ集約し、プロトコル固有点だけを
-//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) trait へ
-//! 切り出す。
+//! The **third base**, paired with the cloud bases (`RestCloudFileSystem<P>` /
+//! `GraphFileSystem<P>`). It gathers the connection lifecycle of stateful connection-type
+//! protocols (SFTP #539 / FTP #871) (establishment, pooling, reuse, disconnect detection +
+//! reconnection, timeouts) into [`ConnectionPool`], and the bridge to `FileSystem` /
+//! [`WritableFileSystem`] (streaming listing, `open_read`/`open_write`, count-based progress,
+//! cancel) into [`ConnectionFileSystem`], and cuts out only the protocol-specific points into the
+//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) trait.
 //!
-//! 新しい接続型プロトコルの追加は「[`ConnectionProvider`] の実装 1 つ + スキーム登録」に還元される
-//! （`docs/dev/development/filesystem_requirements.md` を参照）。
+//! Adding a new connection-type protocol boils down to "one [`ConnectionProvider`] implementation
+//! + a scheme registration" (see `docs/dev/development/filesystem_requirements.md`).
 //!
 //! [`ConnectionProvider`]: crate::domain::connection_provider::ConnectionProvider
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
@@ -37,46 +36,48 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-/// キャッシュ済みインスタンスを作った登録内容（#2877）。
+/// The registration content that created a cached instance (#2877).
 ///
-/// 接続ホルダーの `register` は、同じエンドポイントの再登録でこれが前回と等しければ、
-/// 新しいインスタンスを作らず配布済みのものを返す。置き換えて `retire` すると、資格情報を
-/// 何も変えない繋ぎ直しでも、そのインスタンスを握って実行中のジョブが次のファイルで
-/// `FileSystemRetired` になって途中で落ちるため。ユーザー名と資格情報（匿名なら `None`）が
-/// インスタンスの通信相手と権限を決めるので、この 2 つで「同じ登録か」を判定する。
+/// When the `register` of a connection holder re-registers the same endpoint and this equals the
+/// previous one, it returns the instance already handed out instead of creating a new one. If it
+/// were replaced and `retire`d, then even a reconnect that changes no credentials would make a
+/// running job holding that instance hit `FileSystemRetired` at the next file and fall over
+/// midway. The user name and the credentials (`None` if anonymous) decide the instance's
+/// communication partner and privileges, so "is it the same registration" is decided by these two.
 ///
-/// MEGA はログインのたびに別のセッションになるので、これを使わずログイン名（キー）だけで
-/// 判定する（`MegaConnections::register`、#2885）。
+/// MEGA becomes a different session on every login, so it does not use this and decides only by
+/// the login name (the key) (`MegaConnections::register`, #2885).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registration {
     pub username: Option<String>,
     pub credential: Option<Credential>,
 }
 
-/// 接続ホルダーのキャッシュの値: 配布するインスタンスと、それを作った登録内容。
+/// The value of a connection holder's cache: the instance to hand out, and the registration
+/// content that created it.
 pub type CachedFileSystem<F> = (Arc<F>, Registration);
 
-/// 接続型プロトコル共通の汎用ファイルシステム。プロトコル固有点を
-/// [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) に委ね、接続プール
-/// 経由の単位操作・件数ベースの進捗／cancel ループ・`FileSystem` /
-/// [`WritableFileSystem`] ブリッジを一手に担う。
+/// The generic file system common to connection-type protocols. It delegates the protocol-specific
+/// points to the [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider),
+/// and single-handedly takes on unit operations through the connection pool, the count-based
+/// progress / cancel loop, and the `FileSystem` / [`WritableFileSystem`] bridge.
 pub struct ConnectionFileSystem<P: ConnectionProvider> {
     pool: ConnectionPool<P>,
 }
 
 impl<P: ConnectionProvider> ConnectionFileSystem<P> {
-    /// 構築済みの接続プールからファイルシステムを構築する。
-    /// プールは遅延接続のため、この時点ではまだ接続しない。
+    /// Builds a file system from an already built connection pool.
+    /// The pool connects lazily, so it does not connect yet at this point.
     pub fn new(pool: ConnectionPool<P>) -> Self {
         Self { pool }
     }
 
-    /// 内包する接続プールを借用する。
+    /// Borrows the contained connection pool.
     pub fn pool(&self) -> &ConnectionPool<P> {
         &self.pool
     }
 
-    /// [`ProgressInfo`] を組み立てて進捗コールバックへ渡す（件数ベース、バイトは 0）。
+    /// Builds a [`ProgressInfo`] and passes it to the progress callback (count-based; bytes are 0).
     fn emit_progress(
         &self,
         callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -101,11 +102,12 @@ fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
 }
 
-// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+// ─── FileSystem trait implementation ───────────────────────────────────────
 
 impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
-    /// プロファイルの scheme から SFTP / FTP(S) の `VirtualPath` を組む（#2714）。既定ポートと
-    /// scheme は各ホルダーの `endpoint_profile` と対（`VirtualPath` → profile の逆写像）。
+    /// Builds the SFTP / FTP(S) `VirtualPath` from the profile's scheme (#2714). The default port
+    /// and scheme pair with each holder's `endpoint_profile` (the inverse mapping of `VirtualPath`
+    /// → profile).
     fn item_location(&self, path: &Path) -> Option<VirtualPath> {
         let profile = self.pool.profile();
         let port = profile.port;
@@ -125,7 +127,8 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
                 path,
                 secure: scheme == "ftps",
             }),
-            // WPD デバイス（#1401）。ホストはデバイス名、パスはデバイス内パス（`/` 始まり）。
+            // WPD device (#1401). The host is the device name, and the path is the in-device path
+            // (starting with `/`).
             "wpd" => Some(VirtualPath::Wpd {
                 device: profile.host.clone(),
                 path: if path.starts_with('/') {
@@ -147,7 +150,7 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         if is_cancelled(cancel) {
             return Err(AppError::OperationCancelled);
         }
-        // 列挙は冪等な読み取り → 切断時は再接続リトライ可。
+        // Listing is an idempotent read → on a disconnect, a reconnect retry is allowed.
         let mut items = self
             .pool
             .with_session_read(|s| self.pool.provider().list_dir(s, path))?;
@@ -160,11 +163,13 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `stat` の失敗を「無い」に畳まない（#2139）。SFTP の `NoSuchFile` と、FTP の 550 のうち
-    /// 不在の慣用句に一致したもの・親の `LIST` が全行解析できて名前が無いもの（`stat_from_listing`、
-    /// #2162）だけを provider が `PathNotFound` に写しているのでそれだけ `Ok(false)`。接続拒否・
-    /// 切断（再接続 1 回でも回復せず）・権限・判別できない 550・解析できない `LIST` 行の混在は
-    /// `Err` のまま上げ、タグ掃除が瞬断で「実体なし」に数えないようにする。
+    /// A `stat` failure is not folded into "does not exist" (#2139). The provider maps to
+    /// `PathNotFound` only SFTP's `NoSuchFile` and, among FTP's 550s, those matching an idiom for
+    /// nonexistence and those where the parent's `LIST` parsed fully and the name is absent
+    /// (`stat_from_listing`, #2162), so only those are `Ok(false)`. Connection refusal, a
+    /// disconnect (not recovered even by one reconnect), permission, an indistinguishable 550, and
+    /// a mix of unparsable `LIST` lines are raised as `Err` as they are, so that the tag cleanup
+    /// does not count them as "no real entity" on a momentary drop.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(
             self.pool
@@ -172,28 +177,34 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         )
     }
 
-    /// 大小区別はプロトコル固有点なので provider の宣言をそのまま公開する（#970）。
+    /// Case sensitivity is a protocol-specific point, so the provider's declaration is exposed as
+    /// is (#970).
     fn name_equivalence(&self) -> NameEquivalence {
         self.pool.provider().name_equivalence()
     }
 
-    /// 大小だけ違う綴りが同じ項目を指すかを、親の列挙が返す実表記で確かめる（#2804）。
+    /// Checks whether spellings that differ only in case point to the same item, using the real
+    /// spelling that the parent's listing returns (#2804).
     ///
-    /// 宣言は区別あり（[`NameEquivalence::Exact`]）でも、Windows ホストの SFTP / FTP サーバーは
-    /// 大小だけ違う綴りを同じ項目へ解決する。`realpath` は入力どおりの綴りを返すので使えない
-    /// （OpenSSH + drvfs で実測）。食い違う段ごとに親を列挙し、**両方の綴りが別々の項目として
-    /// 並ぶ**ときだけ別物とする。どちらかが並ばないのに両方が解決されているなら、サーバーが
-    /// 大小を畳んでいる。
+    /// Even when the declaration is case-sensitive ([`NameEquivalence::Exact`]), SFTP / FTP servers
+    /// on Windows hosts resolve spellings that differ only in case to the same item. `realpath`
+    /// returns the spelling as input, so it cannot be used (measured with OpenSSH + drvfs). The
+    /// parent is listed for each differing level, and the two are different things only when
+    /// **both spellings appear as separate items**. If one of them does not appear although both
+    /// resolve, the server folds case.
     ///
-    /// 大小を無視しても違う段があれば列挙せずに `false`。列挙の失敗はそのまま上げる——黙って
-    /// `false` に倒すと、出所自身への上書きへ進む。
+    /// If there is a level that differs even when case is ignored, it returns `false` without
+    /// listing. A listing failure is raised as is — silently falling to `false` would proceed to an
+    /// overwrite onto the source itself.
     ///
-    /// 列挙が読めなかった行を黙って捨てる provider（FTP の `LIST`）では、実在の綴りが「並ばない」に
-    /// 数えられうる。その誤りは「同じ項目」側（＝上書きせず Skip）に倒れ、出所を失う側には倒れない。
+    /// With a provider that silently discards lines the listing could not read (FTP's `LIST`), the
+    /// real spelling can be counted as "does not appear". That error falls to the "same item" side
+    /// (= Skip without overwriting), not to the side that loses the source.
     ///
-    /// 列挙は衝突した項目ごとに払い、覚えておかない（大小だけ違う綴りの衝突は稀で、覚えると
-    /// 他のクライアントの変更で古くなる）。大小を区別しないサーバーで大きなフォルダーを大小違いの
-    /// 宛先へ畳むと、配下の衝突の数だけ親を列挙する。
+    /// The listing is paid for each colliding item and not remembered (a collision of spellings
+    /// that differ only in case is rare, and what is remembered goes stale through other clients'
+    /// changes). Folding a large folder into a destination that differs in case on a server that
+    /// does not distinguish case lists the parent as many times as there are collisions below it.
     fn aliases_same_entry(&self, a: &Path, b: &Path) -> Result<bool, AppError> {
         let (a, b) = (NameEquivalence::Exact.key(a), NameEquivalence::Exact.key(b));
         let split = |s: &str| -> Vec<String> {
@@ -218,7 +229,8 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
             if x == y {
                 continue;
             }
-            // 親は `a` の綴りで引く（サーバーはそれを解決できる——`a` は実在する）。
+            // Look up the parent with the spelling of `a` (the server can resolve it — `a` really
+            // exists).
             let parent = PathBuf::from(format!("/{}", ca[..i].join("/")));
             let names = self
                 .pool
@@ -240,9 +252,10 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
             .with_session_read(|s| self.pool.provider().stat(s, path))
     }
 
-    /// provider が実パス（シンボリックリンク解決後）を返せるならそれを、返せない・接続できない
-    /// ときは入力のまま返す（#2805: シンボリックリンク越しの別名を出所自身と判定するため）。
-    /// 呼ぶのは衝突した項目だけ（`copy_one_item`）。1 往復かかるので UI スレッドから呼ばない。
+    /// Returns the real path (after symbolic link resolution) if the provider can return it, and
+    /// the input as is if it cannot or cannot connect (#2805: so that an alias through a symbolic
+    /// link is judged to be the source itself). Called only for colliding items
+    /// (`copy_one_item`). It takes one round trip, so do not call it from the UI thread.
     fn canonicalize_path(&self, path: &Path) -> PathBuf {
         self.pool
             .with_session_read(|s| self.pool.provider().canonicalize(s, path))
@@ -252,7 +265,8 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
     }
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
-        // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
+        // A transfer occupies one connection. On a healthy end, the lease returns the session to
+        // the pool.
         let lease = self.pool.acquire_lease()?;
         self.pool.provider().open_read(lease, path)
     }
@@ -261,20 +275,22 @@ impl<P: ConnectionProvider> FileSystem for ConnectionFileSystem<P> {
         Some(self)
     }
 
-    /// プールごと無効化する（#1593）。以後この FS 経由の操作はすべて
-    /// [`AppError::FileSystemRetired`] になる。詳細は [`ConnectionPool::retire`]。
+    /// Invalidates the whole pool (#1593). From then on every operation through this FS becomes
+    /// [`AppError::FileSystemRetired`]. See [`ConnectionPool::retire`] for details.
     fn retire(&self) {
         self.pool.retire();
     }
 }
 
-// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+// ─── WritableFileSystem trait implementation ───────────────────────────────
 
 impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
-    /// 連結はここで行い、[`ConnectionProvider::create_dir`] へは従来どおりフルパスを渡す
-    /// （#1855）。接続型はいずれもパスベースで `/` が本物の区切りなので、名前を provider まで
-    /// 運んでも各実装が連結し直すだけになる——SFTP の `mkdir` も FTP の `MKD` も引数はパス 1 本。
-    /// 名前と親を分けて渡す必要があるのは、**区切りを名前に持てるフラット id 系**だけ。
+    /// The joining is done here, and [`ConnectionProvider::create_dir`] is passed the full path as
+    /// before (#1855). All connection-type protocols are path-based with `/` as the real
+    /// separator, so even if the name were carried to the provider, each implementation would only
+    /// join it again — SFTP's `mkdir` and FTP's `MKD` both take one path as the argument. Passing
+    /// the name and the parent separately is needed only for **flat-id systems that can have a
+    /// separator in a name**.
     ///
     /// [`ConnectionProvider::create_dir`]: crate::domain::connection_provider::ConnectionProvider::create_dir
     fn create_dir_impl(
@@ -324,12 +340,14 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             .with_session_write(|s| self.pool.provider().remove_empty_dir(s, path))
     }
 
-    /// 接続型 FS（SFTP / FTP）はごみ箱を持たず、削除は常に恒久（#862）。
+    /// Connection file systems (SFTP / FTP) have no Recycle Bin, and deletion is always permanent
+    /// (#862).
     fn supports_permanent_delete(&self) -> bool {
         true
     }
 
-    /// プロトコルにごみ箱が無く削除は恒久なので、仮想ごみ箱へ退避できる（#1434）。
+    /// The protocol has no Recycle Bin and deletion is permanent, so items can be set aside into
+    /// the Virtual Trash (#1434).
     fn supports_virtual_trash(&self, _path: &Path) -> bool {
         true
     }
@@ -342,15 +360,17 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // 接続型 FS はごみ箱を持たない（恒久削除）→ 空 Vec を返し非可逆（Undo 対象外）とする。
+        // Connection file systems have no Recycle Bin (permanent deletion) → return an empty Vec
+        // and treat it as irreversible (not subject to Undo).
         self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
             .1
             .map(|()| Vec::new())
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
-    /// そこまでは消えている**——恒久削除なので、履歴から落とすと戻せないまま `Z` が
-    /// 一つ前の無関係な操作を取り消す。
+    /// Returns the results of what could be deleted even on failure (#1764). Items are deleted one
+    /// at a time, so **even if it fails midway, everything up to that point is already deleted** —
+    /// it is a permanent deletion, so if it were dropped from the history, `Z` would undo the
+    /// unrelated previous operation while this stays unrestorable.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -379,11 +399,13 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         )
     }
 
-    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    /// An ordinary deletion is permanent from the start, so this is the same as
+    /// [`Self::delete_items_partial`] (#1764).
     ///
-    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
-    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
-    /// 宣言できているかの門は既定と同じくここで通す。
+    /// The default implementation delegates to the non-partial version and so **drops the partial
+    /// results** — the fact that `Shift+Delete` deleted partway would not reach the history, and
+    /// the immediately following `Z` would undo the unrelated previous operation. The gate on
+    /// whether permanent deletion is declared is passed here just like the default.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -417,9 +439,10 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             if is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            // 宛先で名乗る名前（#1479）。出所の名前と同じなら `None` ＝ 従来の要求のまま。
-            // 判定は `dest_rename_at` へ寄せる——ここで 2 段の `Option` を書き下ろすと、
-            // 「出所と同じなら `None`」という比較がこの 1 か所だけ抜ける。
+            // The name to go by at the destination (#1479). `None` if it equals the source's name =
+            // the request stays as before. The decision is gathered into `dest_rename_at` — if the
+            // two-level `Option` were written out here, the comparison "`None` if the same as the
+            // source" would be missing at this one place.
             let new_name = crate::domain::file_system::dest_rename_at(
                 dest_names,
                 i,
@@ -432,7 +455,8 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             })?;
             self.emit_progress(progress_callback, src, i, total);
         }
-        // 実宛先（競合時の自動リネーム）を捕捉しない → 空 Vec（非可逆、Undo 対象外）。
+        // The actual destination (auto-rename on conflict) is not captured → empty Vec
+        // (irreversible, not subject to Undo).
         Ok(Vec::new())
     }
 
@@ -452,7 +476,7 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
             if is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            // 宛先で名乗る名前（#1479）。コピーと同じ扱い。
+            // The name to go by at the destination (#1479). Handled the same as copy.
             let new_name = crate::domain::file_system::dest_rename_at(
                 dest_names,
                 i,
@@ -474,10 +498,12 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
-        // 複製は provider の 1 呼び出し（COPY 1 本）で終わるので、途中で旗を見る場が無い（#2066）。
+        // A duplicate ends in one provider call (a single COPY), so there is no place to look at
+        // the flag midway (#2066).
         _cancellation_token: Option<&AtomicBool>,
     ) -> (Option<PathBuf>, Result<(), AppError>) {
-        // 1 往復で終わるので部分生成物は無い。成功なら宛先、失敗なら何も作っていない。
+        // It ends in one round trip, so there is no partial product. On success the destination, on
+        // failure nothing was created.
         let res = self.pool.with_session_write(|s| {
             self.pool
                 .provider()
@@ -489,13 +515,13 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         (made, res)
     }
 
-    /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。
+    /// Rewrites only the modified time (`created` / `accessed` are swallowed).
     ///
-    /// 受け付けるかは provider 側の宣言で決まる
-    /// （[`Self::timestamp_change_support`]）。宣言が `None` の provider では
-    /// [`ConnectionProvider::update_modified_time`] の既定が
-    /// [`AppError::Unsupported`] を返すため、呼び出し口の門番を抜けて届いても
-    /// **黙って成功したことにはならない**（#1828）。
+    /// Whether it is accepted is decided by the provider's declaration
+    /// ([`Self::timestamp_change_support`]). For a provider whose declaration is `None`, the
+    /// default of [`ConnectionProvider::update_modified_time`] returns [`AppError::Unsupported`],
+    /// so even if a call slips past the gatekeeper at the entry point it **does not silently count
+    /// as a success** (#1828).
     fn update_timestamps(
         &self,
         path: &Path,
@@ -512,16 +538,17 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         }
     }
 
-    /// タイムスタンプ変更の対応範囲は provider の宣言をそのまま返す（#1828）。
+    /// Returns the provider's declaration as is for the range of timestamp changes supported
+    /// (#1828).
     ///
-    /// 接続型はプロトコルごとに機構が別々なので、共通層で一律に決められない
-    /// （[`ConnectionProvider::timestamp_change_support`] に理由がある）。
+    /// The mechanism differs for each connection-type protocol, so the common layer cannot decide
+    /// it uniformly (the reason is in [`ConnectionProvider::timestamp_change_support`]).
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
         self.pool.provider().timestamp_change_support()
     }
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        // 接続型 FS は Windows 属性ビットを持たない → 無視（既定）。
+        // Connection file systems have no Windows attribute bits → ignore (the default).
         Ok(())
     }
 
@@ -532,7 +559,8 @@ impl<P: ConnectionProvider> WritableFileSystem for ConnectionFileSystem<P> {
         progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
-        // 転送は 1 本の接続を占有する。健全終了時はリースがセッションをプールへ返す。
+        // A transfer occupies one connection. On a healthy end, the lease returns the session to
+        // the pool.
         let lease = self.pool.acquire_lease()?;
         self.pool.provider().open_write(
             lease,
@@ -573,8 +601,8 @@ mod tests {
         ))
     }
 
-    /// `Registration` の `Debug`（`assert_eq!` の失敗メッセージにも出る）は、埋め込んだ
-    /// 資格情報のパスワードを伏せる（#2888）。
+    /// The `Debug` of `Registration` (which also appears in `assert_eq!` failure messages) hides
+    /// the password of the embedded credentials (#2888).
     #[test]
     fn test_registration_debug_redacts_password() {
         let reg = Registration {
@@ -591,10 +619,11 @@ mod tests {
         }
     }
 
-    /// `canonicalize_path` は provider の実パスを使い、解決できない（`None`）・接続できない
-    /// ときは入力のまま返す。
+    /// `canonicalize_path` uses the provider's real path, and returns the input as is when it
+    /// cannot be resolved (`None`) or cannot connect.
     ///
-    /// 落ちる条件: provider の結果を使わない、または失敗が空パス等に化けて別物どうしが同一視される。
+    /// Fails when: the provider's result is not used, or a failure turns into an empty path or the
+    /// like and different things get treated as identical.
     #[test]
     fn canonicalize_path_uses_the_provider_and_falls_back_to_the_input() {
         let remote = MockRemote::with_dirs(&["/"]);
@@ -606,17 +635,17 @@ mod tests {
         assert_eq!(
             fs.canonicalize_path(Path::new("/link/a.txt")),
             PathBuf::from("/real/a.txt"),
-            "provider が返した実パスを使う"
+            "uses the real path the provider returned"
         );
         assert_eq!(
             fs.canonicalize_path(Path::new("/failed/a.txt")),
             PathBuf::from("/failed/a.txt"),
-            "解決できない（None）なら入力のまま"
+            "the input as is when it cannot be resolved (None)"
         );
         assert_eq!(
             fs.canonicalize_path(Path::new("/unregistered/a.txt")),
             PathBuf::from("/unregistered/a.txt"),
-            "未登録も入力のまま"
+            "the input as is when unregistered too"
         );
 
         remote.refuse_connections();
@@ -626,14 +655,16 @@ mod tests {
         assert_eq!(
             fs.canonicalize_path(Path::new("/link/a.txt")),
             PathBuf::from("/link/a.txt"),
-            "接続できないときも入力のまま（空パスにならない）"
+            "the input as is when it cannot connect either (it does not become an empty path)"
         );
     }
 
-    /// プールに入ったセッションが切れていても、`canonicalize_path` は再接続して provider の
-    /// 実パスを返す（切断を `Ok(None)` に畳むと再接続されず入力のまま返る）。
+    /// Even if a session in the pool has dropped, `canonicalize_path` reconnects and returns the
+    /// provider's real path (if a disconnect were folded into `Ok(None)`, it would not reconnect
+    /// and would return the input as is).
     ///
-    /// 落ちる条件: provider の通信失敗が `with_session_read` に `Err` として届かず、再接続・再試行しない。
+    /// Fails when: a communication failure of the provider does not reach `with_session_read` as
+    /// `Err`, and it neither reconnects nor retries.
     #[test]
     fn canonicalize_path_reconnects_after_a_dropped_session() {
         let remote = MockRemote::with_dirs(&["/"]);
@@ -650,13 +681,14 @@ mod tests {
         assert_eq!(
             fs.canonicalize_path(Path::new("/link/a.txt")),
             PathBuf::from("/real/a.txt"),
-            "切れたセッションは再接続して実パスを引く"
+            "a dropped session reconnects and looks up the real path"
         );
     }
 
-    /// SFTP / FTP / FTPS の `item_location` は、各ホルダーの `endpoint_profile` に通すと FS 構築に
-    /// 使った profile と一致する（再起動後に同じ接続先へ解決できる identity）。ポート未指定は
-    /// 各プロトコルの既定へ、未対応 scheme は `None`。
+    /// The `item_location` of SFTP / FTP / FTPS, when passed through each holder's
+    /// `endpoint_profile`, matches the profile used to build the FS (an identity that can resolve
+    /// to the same destination after a restart). An unspecified port goes to each protocol's
+    /// default, and an unsupported scheme gives `None`.
     #[test]
     fn item_location_matches_resolver_identity() {
         use crate::infrastructure::{ftp_filesystem, sftp_filesystem};
@@ -679,7 +711,7 @@ mod tests {
             path,
         } = loc
         else {
-            panic!("sftp は VirtualPath::Sftp");
+            panic!("sftp is VirtualPath::Sftp");
         };
         assert_eq!(sftp_filesystem::endpoint_profile(&host, port, &user), sftp);
         assert_eq!(path, "/home/alice/a.txt");
@@ -697,7 +729,7 @@ mod tests {
                 secure: loc_secure,
             } = loc
             else {
-                panic!("ftp/ftps は VirtualPath::Ftp");
+                panic!("ftp/ftps is VirtualPath::Ftp");
             };
             assert_eq!(loc_secure, secure);
             assert_eq!(
@@ -707,7 +739,7 @@ mod tests {
             assert_eq!(path, "/pub/a.txt");
         }
 
-        // ポート未指定の profile は各プロトコルの既定ポート。
+        // A profile with no port specified gets each protocol's default port.
         let mut no_port = sftp_filesystem::endpoint_profile("h", 1, "");
         no_port.port = None;
         assert!(matches!(
@@ -725,7 +757,7 @@ mod tests {
             })
         ));
 
-        // WPD（#1401）はホストがデバイス名、パスがデバイス内パス。
+        // For WPD (#1401), the host is the device name and the path is the in-device path.
         let mut wpd = sftp.clone();
         wpd.scheme = "wpd".to_string();
         wpd.host = "Pixel 8 (2)".to_string();
@@ -737,7 +769,7 @@ mod tests {
             })
         );
 
-        // 未対応 scheme（テスト用の "mock"）は場所を表さない。
+        // An unsupported scheme (the test's "mock") does not denote a location.
         assert_eq!(
             fs_with(MockRemote::with_dirs(&["/"])).item_location(Path::new("/x")),
             None
@@ -758,27 +790,29 @@ mod tests {
         assert_eq!(names, vec!["a.txt", "sub"]);
     }
 
-    /// #970: 接続型プロトコルは既定で大小を区別する。ここがずれると一括リネームの
-    /// 衝突検出が `readme.txt` → `README.TXT` を「自分自身」と誤認する。
+    /// #970: Connection-type protocols distinguish case by default. If this drifts, the collision
+    /// detection of batch rename mistakes `readme.txt` → `README.TXT` for "itself".
     #[test]
     fn test_name_equivalence_follows_provider() {
         let fs = fs_with(MockRemote::with_dirs(&["/"]));
         assert_eq!(fs.name_equivalence(), NameEquivalence::Exact);
     }
 
-    /// 能力宣言は provider から素通しする（#1828）。宣言していない provider は
-    /// [`TimestampSupport::None`]。
+    /// The capability declaration passes straight through from the provider (#1828). A provider
+    /// that has not declared it gives [`TimestampSupport::None`].
     #[test]
     fn test_timestamp_change_support_follows_provider() {
         let fs = fs_with(MockRemote::with_dirs(&["/"]));
         assert_eq!(fs.timestamp_change_support(), TimestampSupport::None);
     }
 
-    /// 宣言していない provider へ更新日時が届いたら**エラーにする**（#1828）。
+    /// If a modified time reaches a provider that has not declared support, it **is made an
+    /// error** (#1828).
     ///
-    /// 呼び出し口（#939 のダイアログ / #1486 のフォルダー日時保持）は宣言で門番されるので
-    /// 通常は届かない。ここが `Ok(())` だと、門番を足し忘れた新しい経路が
-    /// 「変更しました」と言いながら値を変えない——最も気付きにくい壊れ方になる。
+    /// The entry points (the dialog of #939 / the folder time preservation of #1486) are guarded
+    /// by the declaration, so normally it does not reach here. If this were `Ok(())`, a new route
+    /// where the gatekeeper was forgotten would say "changed" without changing the value — the
+    /// hardest kind of breakage to notice.
     #[test]
     fn test_update_timestamps_fails_when_provider_does_not_declare_support() {
         let remote = MockRemote::with_dirs(&["/"]);
@@ -795,8 +829,9 @@ mod tests {
         assert!(matches!(result, Err(AppError::Unsupported)), "{result:?}");
     }
 
-    /// 更新日時を伴わない呼び出しは何もしない（作成日時・アクセス日時は接続型に無い）。
-    /// 非対応の provider でも**エラーにはしない**——書くものが無いだけで、失敗ではない。
+    /// A call that carries no modified time does nothing (connection file systems have no creation
+    /// or access times). Even for an unsupported provider it is **not made an error** — there is
+    /// simply nothing to write, which is not a failure.
     #[test]
     fn test_update_timestamps_without_modified_is_a_no_op() {
         let remote = MockRemote::with_dirs(&["/"]);
@@ -836,7 +871,7 @@ mod tests {
         assert_eq!(item.size, 5);
     }
 
-    /// #2139: `PathNotFound` だけが「確かに無い」。
+    /// #2139: Only `PathNotFound` means "definitely does not exist".
     #[test]
     fn test_try_exists_reports_a_missing_path_as_false() {
         let remote = MockRemote::with_dirs(&["/"]);
@@ -847,9 +882,10 @@ mod tests {
         assert!(!fs.try_exists(Path::new("/missing")).unwrap());
     }
 
-    /// #2139: 接続できない（サーバー停止・瞬断）は「分からない」であって「無い」ではない。
-    /// 上書きを落として既定（`Ok(exists)`）へ戻すと `Ok(false)` になり、タグ掃除が
-    /// `sftp://` のキーを実体なしに数える。`bool` の `exists` は従来どおり `false` に畳む。
+    /// #2139: Being unable to connect (server down, momentary drop) is "unknown", not "does not
+    /// exist". If the override were dropped and it went back to the default (`Ok(exists)`), it
+    /// would become `Ok(false)` and the tag cleanup would count the `sftp://` key as having no real
+    /// entity. The `bool` `exists` folds it into `false` as before.
     #[test]
     fn test_try_exists_propagates_a_connection_failure_and_exists_folds_it() {
         let remote = MockRemote::with_dirs(&["/"]);
@@ -860,20 +896,21 @@ mod tests {
         let result = fs.try_exists(Path::new("/a.txt"));
         assert!(
             matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
-            "接続拒否は理由ごと上げる: {result:?}"
+            "a refusal is raised with its reason: {result:?}"
         );
         assert!(!fs.exists(Path::new("/a.txt")));
     }
 
-    /// #2139 の変種: 生きていたセッションが落ち、プールの 1 回だけの再接続も拒否される枝
-    /// （`with_session_read` の 2 周目の `checkout` 失敗）。最初から接続できない枝とは
-    /// 通る場所が違うので別に固定する。
+    /// A variant of #2139: the branch where a live session drops and the pool's single reconnect is
+    /// also refused (the `checkout` failure of the second round of `with_session_read`). It passes
+    /// through a different place than the branch that cannot connect from the start, so it is
+    /// pinned separately.
     #[test]
     fn test_try_exists_propagates_a_disconnect_that_does_not_recover() {
         let remote = MockRemote::with_dirs(&["/"]);
         remote.put_file("/a.txt", b"hello");
         let fs = fs_with(remote.clone());
-        // 接続を確立してからそのセッションを殺し、再接続も拒否する。
+        // Establish a connection, then kill that session, and refuse reconnection as well.
         fs.pool()
             .with_session_read(|s| {
                 remote.kill_session(s);
@@ -885,7 +922,7 @@ mod tests {
         let result = fs.try_exists(Path::new("/a.txt"));
         assert!(
             matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused),
-            "再接続の失敗も理由ごと上げる: {result:?}"
+            "a reconnect failure is also raised with its reason: {result:?}"
         );
         assert!(!fs.exists(Path::new("/a.txt")));
     }
@@ -933,9 +970,10 @@ mod tests {
         assert!(fs.exists(Path::new("/newdir/f.txt")));
     }
 
-    /// 宣言は provider へ委譲される。既定の mock は false、`with_exclusive_create` の mock は true。
-    /// 委譲の override を消す（trait 既定の false に戻る）か、固定値を返すと落ちる。
-    /// 宣言した provider は `create_file` も既存を拒否し、中身を変えない。
+    /// The declaration is delegated to the provider. The default mock is false, and the mock of
+    /// `with_exclusive_create` is true. It fails if the delegating override is removed (going back
+    /// to the trait default of false) or a fixed value is returned. A provider that has declared it
+    /// also makes `create_file` reject an existing file and leaves its contents unchanged.
     #[test]
     fn exclusive_create_is_delegated_to_the_provider() {
         let fs = fs_with(MockRemote::with_dirs(&["/"]));
@@ -954,8 +992,9 @@ mod tests {
         assert_eq!(remote.read_file("/a.txt").unwrap(), b"keep");
     }
 
-    /// `needs_source_closed_before_write` は provider へ委譲される（#2796）。既定の mock は false、
-    /// 宣言した mock は true。委譲の override を消す（trait 既定の false に戻る）か、固定値を返すと落ちる。
+    /// `needs_source_closed_before_write` is delegated to the provider (#2796). The default mock is
+    /// false, and a mock that declares it is true. It fails if the delegating override is removed
+    /// (going back to the trait default of false) or a fixed value is returned.
     #[test]
     fn needs_source_closed_before_write_is_delegated_to_the_provider() {
         let fs = fs_with(MockRemote::with_dirs(&["/"]));
@@ -999,7 +1038,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(trashed.is_empty(), "接続型 FS は非可逆（空 Vec）");
+        assert!(
+            trashed.is_empty(),
+            "connection file systems are irreversible (empty Vec)"
+        );
         assert!(!fs.exists(Path::new("/a")));
         assert!(!fs.exists(Path::new("/b")));
         assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
@@ -1047,7 +1089,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(fs.exists(Path::new("/a.txt")), "コピー元は残る");
+        assert!(fs.exists(Path::new("/a.txt")), "the copy source remains");
         assert_eq!(
             remote.read_file("/dst/a.txt").as_deref(),
             Some(&b"data"[..])
@@ -1078,7 +1120,8 @@ mod tests {
 
     #[test]
     fn test_transfers_reuse_session_via_lease() {
-        // P2: open_read の転送が終わるとセッションがプールへ返り、次の転送で再利用される。
+        // P2: When the transfer of open_read ends, the session returns to the pool and is reused by
+        // the next transfer.
         let remote = MockRemote::with_dirs(&["/"]);
         remote.put_file("/a.bin", b"xy");
         let connects = remote.connect_count();
@@ -1088,9 +1131,9 @@ mod tests {
             let mut reader = fs.open_read(Path::new("/a.bin")).unwrap();
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
-            drop(reader); // リースが drop → セッションをプールへ返却
+            drop(reader); // The lease is dropped → the session is returned to the pool
         }
-        // 3 回の転送で接続は 1 回だけ（リース返却により再利用）。
+        // Only one connection for 3 transfers (reused through the lease return).
         assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1103,7 +1146,7 @@ mod tests {
 
     #[test]
     fn test_collect_directory_helper_bridges() {
-        // FileSystem の汎用ヘルパー（collect_directory）越しにも列挙できる。
+        // Listing also works through the generic helper of FileSystem (collect_directory).
         let remote = MockRemote::with_dirs(&["/"]);
         remote.put_file("/x", b"1");
         let fs = fs_with(remote);
@@ -1112,8 +1155,8 @@ mod tests {
         assert_eq!(items[0].name, "x");
     }
 
-    /// `remove_empty_dir`（#2029）は provider へ委譲される。空のディレクトリは消え、ツリーから
-    /// 消えたことは一覧で確認する。
+    /// `remove_empty_dir` (#2029) is delegated to the provider. An empty directory is removed, and
+    /// its disappearance from the tree is confirmed through the listing.
     #[test]
     fn test_remove_empty_dir_removes_an_empty_directory() {
         let remote = MockRemote::with_dirs(&["/", "/empty"]);
@@ -1121,14 +1164,14 @@ mod tests {
 
         let outcome = fs
             .remove_empty_dir(Path::new("/empty"))
-            .expect("空のディレクトリは消せること");
+            .expect("an empty directory must be removable");
         assert_eq!(outcome, EmptyDirRemoval::Removed);
 
         let items = collect_directory(&fs, Path::new("/")).unwrap();
         assert!(!items.iter().any(|i| i.name == "empty"));
     }
 
-    /// 子を持つディレクトリは `remove_empty_dir` が拒み、子は残る（#2029）。
+    /// A directory with children is refused by `remove_empty_dir`, and the children remain (#2029).
     #[test]
     fn test_remove_empty_dir_refuses_a_directory_with_children() {
         let remote = MockRemote::with_dirs(&["/", "/sub"]);
@@ -1136,12 +1179,17 @@ mod tests {
         let fs = fs_with(remote);
 
         let result = fs.remove_empty_dir(Path::new("/sub"));
-        assert!(result.is_err(), "空でないディレクトリを消せてはならない");
-        assert!(fs.exists(Path::new("/sub/a.txt")), "子が消えてしまった");
+        assert!(
+            result.is_err(),
+            "a non-empty directory must not be removable"
+        );
+        assert!(fs.exists(Path::new("/sub/a.txt")), "the child was deleted");
     }
 
-    /// 大小を区別しないサーバーでは、大小だけ違う綴りを同じ項目と判定する（#2804）。
-    /// 落ちる条件: 判定がパスの文字列比較のまま（`realpath` 相当の入力どおりの綴りでは揃わない）。
+    /// On a server that does not distinguish case, spellings that differ only in case are judged to
+    /// be the same item (#2804).
+    /// Fails when: the judgment stays a string comparison of paths (they do not line up with the
+    /// spelling as input, like `realpath`).
     #[test]
     fn aliases_same_entry_folds_case_on_insensitive_remote() {
         let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub"]);
@@ -1151,7 +1199,7 @@ mod tests {
 
         assert!(
             fs.exists(Path::new("/upload/SUB/a.txt")),
-            "前提: 大小違いでも解決される"
+            "premise: it resolves even with a different case"
         );
         assert!(
             fs.aliases_same_entry(
@@ -1160,7 +1208,8 @@ mod tests {
             )
             .unwrap()
         );
-        // 実在しない綴りどうし（どちらも列挙に並ばない）でも、解決されている以上は同じ項目。
+        // Even for spellings that do not really exist (neither appears in the listing), as long as
+        // they resolve they are the same item.
         assert!(
             fs.aliases_same_entry(
                 Path::new("/upload/SUB/A.TXT"),
@@ -1170,9 +1219,11 @@ mod tests {
         );
     }
 
-    /// 大小を区別するサーバーで大小違いの 2 項目が実在するなら、別物と判定する（#2804）。
-    /// 落ちる条件: 判定が単に大小を無視した比較で、実在する別ファイルを出所自身と取り違える
-    /// （利用者が頼んだ上書きを黙って飛ばす）。
+    /// On a server that distinguishes case, if two items that differ in case really exist, they are
+    /// judged to be different things (#2804).
+    /// Fails when: the judgment is merely a case-ignoring comparison and mistakes a different file
+    /// that really exists for the source itself (silently skipping the overwrite the user asked
+    /// for).
     #[test]
     fn aliases_same_entry_keeps_case_variants_apart_on_sensitive_remote() {
         let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub", "/upload/SUB"]);
@@ -1187,7 +1238,7 @@ mod tests {
             )
             .unwrap()
         );
-        // 大小を無視しても違う名前は、列挙するまでもなく別物。
+        // Names that differ even when case is ignored are different things without needing to list.
         assert!(
             !fs.aliases_same_entry(
                 Path::new("/upload/sub/a.txt"),
@@ -1197,7 +1248,8 @@ mod tests {
         );
     }
 
-    /// `src` を `dest_dir` へ［上書き］で運び、結果の種別を返す（同じインスタンスの中の転送）。
+    /// Carries `src` to `dest_dir` with [Overwrite] and returns the kind of the result (a transfer
+    /// within the same instance).
     fn copy_overwriting(
         fs: ConnectionFileSystem<MockConnectionProvider>,
         src: &str,
@@ -1230,10 +1282,13 @@ mod tests {
         outcomes.remove(0).kind
     }
 
-    /// 大小を区別しないサーバーで、宛先を大小だけ違う綴りで開いて［上書き］で運んでも、衝突の
-    /// 相手は出所自身なので飛ばす（#2804）。実サーバーの `open_write` は CREATE|TRUNCATE なので、
-    /// 上書きへ進むと読む前に出所が 0 バイトになり、移動はその後に出所を消す。
-    /// 落ちる条件: `copy_one_item` の「出所自身」判定が `aliases_same_entry` を問わない。
+    /// On a server that does not distinguish case, even if the destination is opened with a
+    /// spelling differing only in case and carried with [Overwrite], the collision partner is the
+    /// source itself, so it is skipped (#2804). The `open_write` of a real server is
+    /// CREATE|TRUNCATE, so proceeding to the overwrite would make the source 0 bytes before it is
+    /// read, and a move would delete the source afterwards.
+    /// Fails when: the "source itself" judgment of `copy_one_item` does not consult
+    /// `aliases_same_entry`.
     #[test]
     fn copy_within_case_insensitive_remote_skips_the_source_itself() {
         let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub"]);
@@ -1246,7 +1301,7 @@ mod tests {
                 kind,
                 crate::application::job_manager::ItemOutcomeKind::Skipped
             ),
-            "Skipped で返る（移動はこれで出所を消さない）: {kind:?}"
+            "Skipped is returned (so a move does not delete the source): {kind:?}"
         );
         assert_eq!(
             remote.read_file("/upload/sub/a.txt").as_deref(),
@@ -1254,8 +1309,10 @@ mod tests {
         );
     }
 
-    /// 大小を区別するサーバーで、大小だけ違う別ファイルへの［上書き］は従来どおり上書きする（#2804）。
-    /// 落ちる条件: 出所自身の判定が大小を無視して広がり、別ファイルへの上書きを飛ばす。
+    /// On a server that distinguishes case, an [Overwrite] onto a different file that differs only
+    /// in case overwrites as before (#2804).
+    /// Fails when: the source-itself judgment widens by ignoring case and skips the overwrite onto
+    /// a different file.
     #[test]
     fn copy_within_case_sensitive_remote_overwrites_a_case_variant() {
         let remote = MockRemote::with_dirs(&["/", "/upload", "/upload/sub", "/upload/SUB"]);
@@ -1268,7 +1325,7 @@ mod tests {
                 kind,
                 crate::application::job_manager::ItemOutcomeKind::Skipped
             ),
-            "別ファイルなので上書きする: {kind:?}"
+            "it is a different file so it overwrites: {kind:?}"
         );
         assert_eq!(
             remote.read_file("/upload/SUB/a.txt").as_deref(),

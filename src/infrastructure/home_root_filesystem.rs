@@ -1,30 +1,31 @@
-//! 「ホーム」（`home://`）の疑似 FS（#681）。
+//! The pseudo file system for "Home" (`home://`) (#681).
 //!
-//! 新規タブ／ツリー最上段の「ホーム」が指す疑似ルート。Explorer の「ホーム」・Files の
-//! 「Home」に相当する**カード型のホーム画面**（ドライブ／ピン留め／最近のファイル）を
-//! 表示する場所で、#656 の `drives://` / `cloud://` / `pinned://` と同型のセクション疑似
-//! ルートとして [`scheme_registry`](crate::application::navigator::scheme_registry) に載る。
-//! これによりアドレスバー・タブ・履歴・argv・ジャンプリスト判定が既存経路のまま動く。
+//! The pseudo root that "Home" points to, at the top of a new tab / the tree. It is the place that
+//! shows a **card-style home screen** (drives / pinned / recent files), the counterpart of
+//! Explorer's "Home" and Files' "Home", and it is listed in the
+//! [`scheme_registry`](crate::application::navigator::scheme_registry) as a section pseudo root of
+//! the same kind as `drives://` / `cloud://` / `pinned://` from #656. As a result the address bar,
+//! tabs, history, argv and jump-list checks keep working through the existing routes.
 //!
-//! **直下の項目は持たない**（[`build_home_children`] は常に空）。ホームの中身はディレクトリ
-//! 列挙ではなくカードビュー（`presentation::components::home_view`）が
-//! [`HomeModel`](crate::application::home_model::HomeModel) から直接描くもので、一覧に同じ
-//! ものを二重に持たせると「どちらが正か」が生まれる。ツリー上でも展開トグルを持たない
-//! （Explorer のナビゲーションペインのホームと同じ）。
+//! **It has no direct children** ([`build_home_children`] is always empty). The contents of Home
+//! are drawn straight from [`HomeModel`](crate::application::home_model::HomeModel) by the card
+//! view (`presentation::components::home_view`), not by a directory listing; if the list held the
+//! same things a second time, there would be a question of "which one is right". It also has no
+//! expand toggle in the tree (the same as Home in Explorer's navigation pane).
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
+//! Read-only (`as_writable` / `as_compressible` are `None`).
 
 use crate::domain::file_system::FileItem;
 
-/// `home://` 疑似パス本体。
+/// The pseudo path of `home://` itself.
 pub const HOME_ROOT_PATH: &str = "home://";
 
-/// 「ホーム」（`home://`）直下の項目を構築する（#681）。
+/// Builds the items directly under "Home" (`home://`) (#681).
 ///
-/// **常に空**。中身はカードビューが [`HomeModel`](crate::application::home_model::HomeModel)
-/// から描くため、列挙側には何も置かない。統合疑似 FS
-/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
-/// クロージャで注入される。
+/// **Always empty.** The card view draws the contents from
+/// [`HomeModel`](crate::application::home_model::HomeModel), so nothing is placed on the listing
+/// side. It is injected as a closure into the unified pseudo file system
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem).
 pub fn build_home_children() -> Vec<FileItem> {
     Vec::new()
 }
@@ -33,8 +34,8 @@ pub fn build_home_children() -> Vec<FileItem> {
 mod tests {
     use super::*;
 
-    /// ホームは列挙ではなくカードで見せる。ここに項目を足すと、カードと一覧という
-    /// 2 つの表示ソースができてしまう。
+    /// Home is shown as cards, not as a listing. Adding items here would create two display
+    /// sources: the cards and the list.
     #[test]
     fn test_home_lists_nothing() {
         assert!(build_home_children().is_empty());

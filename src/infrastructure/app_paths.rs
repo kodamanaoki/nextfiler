@@ -1,17 +1,18 @@
-//! アプリが持つデータファイル（`config.toml` / `tags.toml` / `tab_sets.toml` /
-//! `folder_sizes.toml` / `operation_log.jsonl`）の置き場所（#1317）。
+//! Where the app's data files (`config.toml` / `tags.toml` / `tab_sets.toml` /
+//! `folder_sizes.toml` / `operation_log.jsonl`) are kept (#1317).
 //!
-//! NextFiler はポータブル運用を前提に、設定を **実行ファイルの隣**へ置く（`%APPDATA%` では
-//! ない）。導出をファイルごとに書くと、`main` が `config.toml` を読む場所と別のモジュールが
-//! `tags.toml` を読む場所が食い違いうる——同じ「アプリのデータ置き場」を指すものは、ここ 1 か所
-//! から派生させる。
+//! NextFiler assumes portable use and puts its settings **next to the executable** (not in
+//! `%APPDATA%`). If the derivation were written separately for each file, the place where `main`
+//! reads `config.toml` and the place where another module reads `tags.toml` could drift apart —
+//! everything that points at the same "app data location" is derived from this one place.
 //!
-//! 実行ファイルのパスが取れない環境ではカレントディレクトリへ落とす。これは
-//! `ConfigRepository` が以前から持っていた振る舞いと同じで、起動を妨げないための最後の手段。
+//! In an environment where the executable's path cannot be obtained, it falls back to the current
+//! directory. This is the same behavior that `ConfigRepository` has always had, and is a last
+//! resort so as not to prevent startup.
 
 use std::path::PathBuf;
 
-/// アプリのデータファイルを置くディレクトリ（実行ファイルのある場所）。
+/// The directory where the app's data files are kept (where the executable is).
 pub fn data_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -19,32 +20,32 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 設定ファイル（`config.toml`）のパス。
+/// The path of the settings file (`config.toml`).
 pub fn config_file() -> PathBuf {
     data_dir().join("config.toml")
 }
 
-/// タグファイル（`tags.toml`, #1317）のパス。
+/// The path of the tag file (`tags.toml`, #1317).
 pub fn tags_file() -> PathBuf {
     data_dir().join("tags.toml")
 }
 
-/// タブセットファイル（`tab_sets.toml`, #1396）のパス。
+/// The path of the tab set file (`tab_sets.toml`, #1396).
 pub fn tab_sets_file() -> PathBuf {
     data_dir().join("tab_sets.toml")
 }
 
-/// フォルダーサイズキャッシュファイル（`folder_sizes.toml`, #1415）のパス。
+/// The path of the folder size cache file (`folder_sizes.toml`, #1415).
 pub fn folder_sizes_file() -> PathBuf {
     data_dir().join("folder_sizes.toml")
 }
 
-/// 永続操作ログ（`operation_log.jsonl`, #1449）のパス。
+/// The path of the persistent operation log (`operation_log.jsonl`, #1449).
 pub fn operation_log_file() -> PathBuf {
     data_dir().join("operation_log.jsonl")
 }
 
-/// 仮想ごみ箱（#1434）の退避フォルダー（`virtual-trash`）のパス。
+/// The path of the set-aside folder (`virtual-trash`) of the Virtual Trash (#1434).
 pub fn virtual_trash_dir() -> PathBuf {
     data_dir().join("virtual-trash")
 }
@@ -53,9 +54,9 @@ pub fn virtual_trash_dir() -> PathBuf {
 mod tests {
     use super::*;
 
-    /// 設定・タグ・タブセット・フォルダーサイズキャッシュは**同じディレクトリ**に置く。
-    /// 別々に導出していると、片方だけ相対パスへフォールバックしたときに離れた場所を
-    /// 読み書きする。
+    /// The settings, tags, tab sets and folder size cache go in the **same directory**. If they
+    /// were derived separately, then when only one fell back to a relative path they would read
+    /// and write distant places.
     #[test]
     fn config_and_tags_live_side_by_side() {
         assert_eq!(config_file().parent(), tags_file().parent());

@@ -52,7 +52,8 @@ pub fn init(language: Option<String>) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 実行時に言語を切り替える。既存のローダーを新しい言語設定で置き換える。
+/// Switches the language at run time. Replaces the existing loader with one built from the new
+/// language setting.
 pub fn change_language(language: Option<String>) -> Result<(), AppError> {
     let loader = build_loader(language)?;
     let mut guard = LOADER
@@ -62,16 +63,18 @@ pub fn change_language(language: Option<String>) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 現在ロードされている言語コードを返す（例: "ja", "en"）。
-/// i18n 未初期化の場合は None。
+/// Returns the language code currently loaded (for example "ja", "en").
+/// `None` if i18n has not been initialized.
 pub fn current_language_code() -> Option<String> {
     with_loader(|loader| language_code(loader?))
 }
 
-/// ローダーが解決している言語コード。[`with_loader`] のスナップショットの中から引くための形。
+/// The language code the loader resolves. This is the form for looking it up from inside a
+/// [`with_loader`] snapshot.
 ///
-/// [`current_language_code`] と導出を共有する——別々に書くと、片方だけ「地域まで含める」等に
-/// 変えたときに `<html lang>` と画面の言語が食い違う。
+/// It shares its derivation with [`current_language_code`] — if they were written separately,
+/// changing only one of them (for example to include the region) would make `<html lang>` and
+/// the language of the screen disagree.
 pub fn language_code(loader: &FluentLanguageLoader) -> Option<String> {
     loader
         .current_languages()
@@ -80,20 +83,24 @@ pub fn language_code(loader: &FluentLanguageLoader) -> Option<String> {
         .map(|l| l.language.to_string())
 }
 
-/// ローダーの read guard を **1 回だけ**取り、その間に複数の文言をまとめて解決する。
+/// Takes the loader's read guard **exactly once** and resolves several strings together while
+/// holding it.
 ///
-/// `fl!` / `tr` / [`current_language_code`] は呼び出しごとに lock を取り直すので、その間に
-/// [`change_language`] が挟まると**1 枚の画面の中でロケールが混ざる**。言語変更は再起動なしで
-/// 即時に効き（設定ダイアログの「言語」）、OAuth のコールバック待ちのようにワーカースレッドが
-/// 数十秒〜数分走る経路があるため、これは実際に起こりうる（#1658 / PR #1669 のレビュー指摘）。
-/// 複数の文言と言語コードが**揃っていなければならない**場面では、ここでスナップショットを取る。
+/// `fl!` / `tr` / [`current_language_code`] re-acquire the lock on every call, so if
+/// [`change_language`] slips in between them, **the locales get mixed within a single screen**.
+/// A language change takes effect immediately without a restart (the "Language" setting in the
+/// settings dialog), and there are routes where a worker thread runs for tens of seconds to
+/// minutes, such as waiting for an OAuth callback, so this can actually happen (pointed out in
+/// the review of #1658 / PR #1669). Where several strings and the language code **must be
+/// consistent**, take a snapshot here.
 ///
-/// `f` には初期化済みなら `Some(loader)`、未初期化・lock 破損なら `None` が渡る。中では
-/// `i18n_embed_fl::fl!(loader, "キー")` でリテラル ID を解決できる（キーの存在はコンパイル時に
-/// 検証される。`fl!` マクロと同じ）。
+/// `f` receives `Some(loader)` if initialized, and `None` if uninitialized or the lock is
+/// poisoned. Inside it, a literal ID can be resolved with `i18n_embed_fl::fl!(loader, "key")`
+/// (the existence of the key is verified at compile time, same as the `fl!` macro).
 ///
-/// **`f` の中で `fl!` / `tr` / `tr_args` / [`current_language_code`] を呼ばないこと。** 同じ
-/// スレッドで read lock を二重に取ることになり、`RwLock` の実装によってはデッドロックする。
+/// **Do not call `fl!` / `tr` / `tr_args` / [`current_language_code`] inside `f`.** That would
+/// take the read lock twice on the same thread, which can deadlock depending on the `RwLock`
+/// implementation.
 pub fn with_loader<T>(f: impl FnOnce(Option<&FluentLanguageLoader>) -> T) -> T {
     match LOADER.read() {
         Ok(guard) => f(guard.as_ref()),
@@ -101,15 +108,16 @@ pub fn with_loader<T>(f: impl FnOnce(Option<&FluentLanguageLoader>) -> T) -> T {
     }
 }
 
-/// 実行時に決まるメッセージ ID（リテラルでない）を解決する。`fl!` マクロはリテラル ID しか
-/// 受けないため、カタログのように動的な ID を引く場合に使う。
+/// Resolves a message ID that is decided at run time (not a literal). The `fl!` macro accepts
+/// only literal IDs, so this is for looking up dynamic IDs such as those in a catalog.
 ///
-/// **失敗を返さない**ので、呼び出し側は「キーが実在すること」を別の手段で保証すること
-/// （`cheat_sheet` の `every_message_key_is_translated_in_both_locales` が一例）。返る文字列は 2 通りで、混同しやすい:
+/// It **does not return a failure**, so the caller must guarantee by other means that "the key
+/// exists" (`every_message_key_is_translated_in_both_locales` in `cheat_sheet` is one example).
+/// The returned string takes one of two forms, which are easy to confuse:
 ///
-/// - **ローダー未初期化**（単体テスト・lock 失敗）: `message_id` をそのまま返す。
-/// - **初期化済みでキーが未定義**: `FluentLanguageLoader::get` が
-///   `No localization for id: "..."` を返す（実測。ID そのままではない）。
+/// - **Loader uninitialized** (unit tests, lock failure): returns `message_id` as it is.
+/// - **Initialized but the key is undefined**: `FluentLanguageLoader::get` returns
+///   `No localization for id: "..."` (measured; it is not the ID itself).
 pub fn tr(message_id: &str) -> String {
     match LOADER.read() {
         Ok(guard) => match guard.as_ref() {
@@ -120,10 +128,12 @@ pub fn tr(message_id: &str) -> String {
     }
 }
 
-/// 実行時に決まるメッセージ ID を、名前付き引数を差し込んで解決する。`fl!` マクロはキーも引数名も
-/// コンパイル時リテラルを要求するため、`AppError` のようにバリアント→(キー, 引数) の写像を単一の
-/// データ源（`AppError::message_key()` / `AppError::message_args()`）へ集約したいケースで使う。
-/// 引数が空なら `tr` と同じく引数無し解決にフォールバックする。未初期化/lock 失敗時は ID を返す。
+/// Resolves a message ID decided at run time, substituting named arguments. The `fl!` macro
+/// requires compile-time literals for both the key and the argument names, so this is for cases
+/// like `AppError`, where the mapping from variant to (key, arguments) is to be gathered into a
+/// single source of data (`AppError::message_key()` / `AppError::message_args()`). If the
+/// arguments are empty, it falls back to resolution without arguments, same as `tr`. When
+/// uninitialized or the lock fails, it returns the ID.
 pub fn tr_args(message_id: &str, args: &[(&str, String)]) -> String {
     match LOADER.read() {
         Ok(guard) => match guard.as_ref() {
@@ -142,28 +152,34 @@ pub fn tr_args(message_id: &str, args: &[(&str, String)]) -> String {
     }
 }
 
-/// `produce` の結果が `message_id` を [`tr`] と同じ経路で解決したものか。一致すればその値を
-/// `Ok` で返し、違えば実測を載せた `Err` を返す（#1663）。
+/// Whether the result of `produce` is `message_id` resolved by the same route as [`tr`]. If it
+/// matches, that value is returned as `Ok`; if not, an `Err` carrying the measurement is
+/// returned (#1663).
 ///
-/// # なぜ期待値を 2 回引くか
+/// # Why the expected value is looked up twice
 ///
-/// [`LOADER`] は**プロセス全体で 1 つ**で、単体テストでは未初期化のことが多い。未初期化なら
-/// `fl!` / `tr` はメッセージ ID をそのまま返すので、`assert_eq!(actual, "some-key")` と書けば
-/// 緑になる——が、同じテストバイナリでは多くのテストが `crate::tests::i18n::init_i18n` で
-/// 初期化するので、そちらが先に走ると訳文が返ってテスト順で落ちる。
+/// [`LOADER`] is **one for the whole process**, and in unit tests it is often uninitialized.
+/// When uninitialized, `fl!` / `tr` return the message ID as it is, so writing
+/// `assert_eq!(actual, "some-key")` turns green — but in the same test binary many tests
+/// initialize it with `crate::tests::i18n::init_i18n`, so if one of those runs first the
+/// translated text comes back and the test fails depending on the test order.
 ///
-/// 期待値を `tr` で作れば「両辺とも未解決／両辺とも訳文」で揃う……のは**期待値と実値を同じ
-/// 状態で引けたときだけ**で、両者は別々に lock を取るため、その合間に `init` が完了すると
-/// 片方だけ訳文になる（PR #1679 のレビュー指摘）。窓は狭いが、消えてはいない。
+/// If the expected value is built with `tr`, both sides line up as "both unresolved / both
+/// translated" … but **only when the expected and actual values are looked up in the same
+/// state**; the two take the lock separately, so if `init` completes in between, only one of
+/// them becomes translated text (pointed out in the review of PR #1679). The window is narrow,
+/// but it has not disappeared.
 ///
-/// そこで `produce` の**前後**で期待値を引き、どちらかと一致すればよいことにする。切り替えが
-/// 挟まっても、2 回のうち一方は必ず `produce` と同じ状態で引けている。
+/// So the expected value is looked up **before and after** `produce`, and it suffices that
+/// either one matches. Even if the switch slips in between, one of the two lookups was
+/// necessarily made in the same state as `produce`.
 ///
-/// # 何を見ていないか
+/// # What it does not cover
 ///
-/// 引数を差し込むメッセージ（`fl!("…", n = 1)`）は [`tr`] では引けないので対象外。同じ形が
-/// 要るなら、呼び出し側で期待値を前後 2 回引く（`file_operation_logic` の
-/// `test_get_operation_name_unknown` が一例）。
+/// A message that substitutes arguments (`fl!("…", n = 1)`) cannot be looked up with [`tr`], so
+/// it is out of scope. If the same form is needed, the caller looks up the expected value twice,
+/// before and after (`test_get_operation_name_unknown` in `file_operation_logic` is one
+/// example).
 pub fn resolved_like(message_id: &str, produce: impl FnOnce() -> String) -> Result<String, String> {
     let before = tr(message_id);
     let actual = produce();
@@ -172,7 +188,7 @@ pub fn resolved_like(message_id: &str, produce: impl FnOnce() -> String) -> Resu
         return Ok(actual);
     }
     Err(format!(
-        "{actual:?} は {message_id:?} の解決結果ではない（前 {before:?} / 後 {after:?}）"
+        "{actual:?} is not the resolved result of {message_id:?} (before {before:?} / after {after:?})"
     ))
 }
 
@@ -200,111 +216,132 @@ macro_rules! fl {
     }};
 }
 
-/// 画面に出る日本語の表記を揃える用語 `(正しい形, 誤って書かれやすい接頭辞)`。
+/// Terms that unify the Japanese spelling shown on screen, as `(correct form, prefix that is
+/// easily written wrongly)`.
 ///
-/// カタログに表示文字列を持たない用語は、かつて第 2 の表 `JA_DOC_TERMS`（#1637）にあり、
-/// Markdown 検査だけが読んでいた。#2858 でその検査ごと外した（下の「誰が読むか」）。
+/// Terms that have no display string in the catalog were once in a second table, `JA_DOC_TERMS`
+/// (#1637), which only the Markdown check read. #2858 removed it together with that check (see
+/// "Who reads it" below).
 ///
-/// #1595 では「登録フォルダー」13 か所のうち `dialog-settings-category-bookmarks` と
-/// `error-mutex-poison-registered` の 2 件だけが長音符を落としており、**設定ダイアログの中で**
-/// ツリーのカテゴリ名とダイアログタイトルが食い違っていた。キーの整合を見るテストは値を
-/// 読まないので、この種のずれは新しいキーを足すたびに黙って入る。
+/// In #1595, of the 13 places that write `登録フォルダー`, only two
+/// (`dialog-settings-category-bookmarks` and `error-mutex-poison-registered`) dropped the long
+/// vowel mark (`ー`), so **within the settings dialog** the tree's category name and the dialog
+/// title disagreed. The test that checks key consistency does not read the values, so this kind
+/// of drift slips in silently each time a new key is added.
 ///
-/// #1598 で残りの割れ——複合語の「フォルダ比較」「フォルダツリー」と `toolbar-mkdir` の
-/// 「新規フォルダ」——も長音符ありへ揃えたので、**「フォルダー」は語ごとの取り決めではなく
-/// 一般則として書ける**。「登録フォルダー」の行はこれに包含されるため畳んだ。
+/// #1598 also aligned the remaining splits — the compound words `フォルダ比較` and
+/// `フォルダツリー`, and `新規フォルダ` in `toolbar-mkdir` — to the form with the long vowel
+/// mark, so **`フォルダー` can be written as a general rule rather than a word-by-word
+/// agreement**. The `登録フォルダー` row is subsumed by it and was folded away.
 ///
-/// 語ごとに違う扱いをする用語が出たら行を足す。ただし**誤形は正形の真の接頭辞でなければ
-/// ならない**（[`term_usage`] が「その位置から正形が始まるか」で判定するため）。
-/// 「フォルダ比較 → フォルダー比較」のように語中で割れる形はこの表に載らない——**割れる
-/// 直前まで**を 1 行にするのが正しい書き方で、そのほうが行末の `新規フォルダ`（誤形を
-/// `フォルダ[^ー]` と書いて測ると行末が見えない）まで拾える。
+/// Add a row when a term appears that is treated differently word by word. However, **the wrong
+/// form must be a proper prefix of the correct form** ([`term_usage`] decides by "does the
+/// correct form start at that position"). A form that splits in the middle of a word, such as
+/// `フォルダ比較` → `フォルダー比較`, cannot be listed in this table — the correct way is to make
+/// a single row of the part **up to the point where it splits**, which also catches the
+/// `新規フォルダ` at the end of a line (measuring with the wrong form written as `フォルダ[^ー]`
+/// cannot see the end of a line).
 ///
-/// #1632 の「フィルター」も同じ形で足した。カタログの 4 件中 `placeholder-no-filter-match`
-/// だけが長音符ありで、**絞り込みが 0 件になった瞬間**にビュー中央のプレースホルダーと
-/// アドレスバーの cue banner が食い違っていた（#1595 と同型）。
+/// `フィルター` from #1632 was added in the same form. Of the 4 catalog entries, only
+/// `placeholder-no-filter-match` had the long vowel mark, and **the moment filtering narrowed
+/// to 0 items**, the placeholder in the middle of the view and the cue banner of the address bar
+/// disagreed (the same type as #1595).
 ///
-/// **正形は「カタカナ語には現在の表記基準どおり長音符を付ける」という原則で決まる。**
-/// 多数派がどちらかでは決めない。この原則は表の制約とも向きが一致する——誤形が正形の
-/// 真の接頭辞になる向き（長音符を足す側）だけがここに書けるので、「フィルタ」を正に
-/// すると機構ごと作り直しになる。#1632 の実測では長音符なしが 97%（422 か所中 409）
-/// だったが、少数派の「フィルター」へ寄せて 402 か所を機械置換し、残る 7 か所は
-/// 言い換えた。
+/// **The correct form is decided by the principle "katakana words take the long vowel mark
+/// according to the current orthography standard".** It is not decided by which form is in the
+/// majority. This principle also agrees in direction with the constraint of the table — only the
+/// direction where the wrong form is a proper prefix of the correct form (the side that adds
+/// the long vowel mark) can be written here, so making `フィルタ` the correct form would mean
+/// rebuilding the mechanism. In the measurement for #1632, the form without the long vowel mark
+/// was 97% (409 of 422 places), but we moved to the minority `フィルター`, replacing 402 places
+/// mechanically and rephrasing the remaining 7.
 ///
-/// #1636 の「ビューアー」「ブラウザー」も同じ原則で足した。この 2 語は #1595 / #1598 /
-/// #1632 と違って**カタログの中では割れていない**（7 件・2 件とも長音符なし）。割れて
-/// いたのは文書との間で、利用者向けの `docs/user/installation.md` の「既定のブラウザー」と
-/// 認証ダイアログの「ブラウザで認証を完了してください」が食い違っていた。長音符なし
-/// 284 か所（ビューア 92・ブラウザ 192）を機械置換し、**言い換えが要る派生語は 0 件**
-/// ——「ビューアアプリ」9 か所は「ビューアーアプリ」へそのまま伸ばせる。
+/// `ビューアー` and `ブラウザー` from #1636 were added on the same principle. Unlike #1595 /
+/// #1598 / #1632, these two words were **not split inside the catalog** (7 entries and 2
+/// entries, both without the long vowel mark). The split was between the catalog and the
+/// documents: `既定のブラウザー` in the user-facing `docs/user/installation.md` and
+/// `ブラウザで認証を完了してください` in the authentication dialog disagreed. We mechanically
+/// replaced 284 places without the long vowel mark (`ビューア` 92, `ブラウザ` 192), and there
+/// were **0 derived words that needed rephrasing** — the 9 places of `ビューアアプリ` could
+/// simply be extended to `ビューアーアプリ`.
 ///
-/// 誤形を数えるときは `ビューア(?!ー)` のように**否定先読みで測る**。`[^ー]` は行末に
-/// マッチしないうえ（上の `新規フォルダ` と同じ穴）、既に正形で書けている箇所を二重に
-/// 伸ばす（「ビューアー」→「ビューアーー」）のも防げない。
+/// When counting wrong forms, **measure with a negative lookahead** such as `ビューア(?!ー)`.
+/// `[^ー]` does not match at the end of a line (the same hole as `新規フォルダ` above), and it
+/// also cannot prevent doubly extending places already written in the correct form
+/// (`ビューアー` → `ビューアーー`).
 ///
-/// 長音符を足せない派生語（`フィルタリング`）は #1607 と同じく**データ側を寄せた**——
-/// 「フィルター処理」「絞り込み」へ言い換えてあり、除外は 1 つも持たない。ファイル
-/// ダイアログの種別やキーイベントの一般名詞も同じ表記へ揃える（語ごとの取り決めではない）。
+/// A derived word to which the long vowel mark cannot be added (`フィルタリング`) was handled
+/// by **moving the data side**, as in #1607 — it was rephrased to `フィルター処理` or `絞り込み`,
+/// and there is not a single exclusion. The types in the file dialog and the general nouns in
+/// key events are also aligned to the same spelling (it is not a word-by-word agreement).
 ///
-/// # 誰が読むか
+/// # Who reads it
 ///
-/// - `ja_catalog_uses_consistent_terminology`（このファイル）: ja カタログの表示文字列。
+/// - `ja_catalog_uses_consistent_terminology` (this file): the display strings of the ja
+///   catalog.
 ///
-/// #2858 までは `markdown_uses_consistent_terminology`（`tests/user_docs_test.rs`）もリポジトリ内の
-/// すべての Markdown をこの表と `JA_DOC_TERMS` で見ていた（#1607）。英語化（D2/D3、
-/// `docs/dev/development/english_policy.md` §2）で Markdown に日本語の文章が無くなり、残る
-/// 日本語の表記は `docs/dev/glossary.md` の日本語列だけになった。その列は `tests/glossary_test.rs`
-/// が「名指しした ja カタログの値に含まれること」を既に縛っており、カタログの表記はこの表が
-/// 見ている。Markdown 検査はその列を二重に見るだけになり、しかも用語が Markdown から消えた
-/// 時点で空回りガードが赤になるので、絞り込むのではなく `JA_DOC_TERMS` ごと外した。
+/// Until #2858, `markdown_uses_consistent_terminology` (`tests/user_docs_test.rs`) also checked
+/// all Markdown in the repository with this table and `JA_DOC_TERMS` (#1607). With the English
+/// translation (D2/D3, `docs/dev/development/english_policy.md` §2), Markdown no longer has
+/// Japanese prose, and the only Japanese spellings left are the Japanese column of
+/// `docs/dev/glossary.md`. `tests/glossary_test.rs` already binds that column to "is contained in
+/// the named ja catalog values", and this table checks the catalog's spelling. The Markdown check
+/// would only look at that column a second time, and its vacuity guard would turn red the moment
+/// a term disappeared from Markdown, so instead of narrowing it, it was removed together with
+/// `JA_DOC_TERMS`.
 ///
-/// `src/` のコメントは検査しない。長音符を落とせない箇所——`term_usage` の説明が誤形を
-/// **例として引用**しているこの doc コメント自身と、CP932 のバイト列から復号された期待値
-/// （`local_filesystem/archive.rs`）——を通すには allowlist が要り、それは検査を弱める。
-/// コメントは画面にも文書にも出ないので、#1595 / #1598 の実害（画面と文書の食い違い）は
-/// 上のカタログ検査で押さえられる（文書側は英語化で対象が無くなった）。
+/// Comments in `src/` are not checked. Letting through the places that cannot drop the long
+/// vowel mark — this doc comment itself, where the explanation of `term_usage` **quotes wrong
+/// forms as examples**, and the expected value decoded from CP932 bytes
+/// (`local_filesystem/archive.rs`) — would need an allowlist, which weakens the check. Comments
+/// appear neither on screen nor in documents, so the real harm of #1595 / #1598 (the screen and
+/// the documents disagreeing) is covered by the catalog check above (on the documents' side the
+/// English translation left nothing to check).
 ///
-/// ただし**カタログに載っていない表示文字列にはこのテストは届かない**。#1636 で
-/// `auth/oauth_token_provider.rs` の `"ブラウザーの起動に失敗しました"`（`AppError` に
-/// 直書き）が該当し、手で揃えた。
+/// However, **this test does not reach display strings that are not in the catalog**. In #1636
+/// this applied to `"ブラウザーの起動に失敗しました"` in `auth/oauth_token_provider.rs` (written
+/// directly into `AppError`), which was aligned by hand.
 ///
-/// この `AppError` の穴は #1652 で塞いだ——payload に直書きされていた 26 か所を
-/// `error-detail-*` キーへ移し、`tests/error_message_i18n_test.rs` が
-/// 「`AppError::<バリアント>` に続く括弧の中に日本語の文字列リテラルが無いこと」を縛る。
-/// 表記のゆれではなく**そもそも訳されていない**という一段深い問題だったので、`JA_TERMS`
-/// ではなく専用の検査で押さえている。
+/// This `AppError` hole was closed in #1652 — the 26 places written directly into payloads were
+/// moved to `error-detail-*` keys, and `tests/error_message_i18n_test.rs` binds "no Japanese
+/// string literal inside the parentheses following `AppError::<variant>`". It was a problem one
+/// level deeper — **not translated at all** rather than a spelling drift — so it is covered by a
+/// dedicated check rather than by `JA_TERMS`.
 ///
-/// #1658 で同じ穴の別の面——**利用者のブラウザーへ返す HTML**（OAuth の完了ページ）——も塞いだ。
-/// `tests/browser_page_i18n_test.rs` が「ブラウザーへ渡る文字列リテラルに日本語が無いこと」を
-/// 見る。こちらは場所ではなく**内容**で対象を決めるので、次に別のファイルでページを組み立てても
-/// 効く。したがって現在、`src/` の日本語リテラルのうち検査の対象になるのは
-/// 「`AppError` / `ErrorDetail` の payload」と「ブラウザーへ渡るもの」の 2 つで、残り
-/// （テストの assert 文言など、画面に出ないもの）はどの検査の対象でもない。
+/// #1658 also closed another face of the same hole — **the HTML returned to the user's
+/// browser** (the OAuth completion page). `tests/browser_page_i18n_test.rs` checks "no Japanese
+/// in the string literals handed to the browser". It decides its target by **content** rather
+/// than by location, so it still works when a page is assembled in another file next time.
+/// Hence, among the Japanese literals in `src/`, the ones currently subject to a check are two:
+/// "payloads of `AppError` / `ErrorDetail`" and "what is handed to the browser"; the rest
+/// (things that do not appear on screen, such as the assert messages of tests) are subject to no
+/// check at all.
 #[cfg(test)]
 pub(crate) const JA_TERMS: &[(&str, &str)] = &[
     ("フォルダー", "フォルダ"),
     ("フィルター", "フィルタ"),
     ("ビューアー", "ビューア"),
     ("ブラウザー", "ブラウザ"),
-    // #1490 で「エディター」がカタログの表示文字列になった。それまでは文書とコードの中
-    // だけの語で、`エディター` 24 / `エディタ` 14 に割れていた——**表示に出た瞬間に
-    // 兄弟の「ビューアー」と並んで見える**（設定ツリーの隣り合うカテゴリ）ので、
-    // 割れたままにできない。
+    // With #1490, `エディター` became a display string of the catalog. Until then it was a word
+    // only in documents and code, split as `エディター` 24 / `エディタ` 14 — **the moment it
+    // appears on screen it is seen next to its sibling `ビューアー`** (adjacent categories in the
+    // settings tree), so it cannot be left split.
     ("エディター", "エディタ"),
 ];
 
-/// [`JA_TERMS`] の 1 行について、`text` 内の `(出現数, 違反数)` を数える。
+/// For one row of [`JA_TERMS`], counts `(occurrences, violations)` within `text`.
 ///
-/// 出現数は誤形の接頭辞が現れた回数で、正しく書けている箇所も含む——**用語そのものが
-/// 消えたときに検査が空回りするのを呼び出し側が落とせるようにするため**。
+/// The occurrence count is the number of times the wrong-form prefix appears, including places
+/// written correctly — **so that the caller can fail when the term itself has disappeared and
+/// the check becomes vacuous**.
 ///
-/// 表の書き間違い（接頭辞になっていない・両者が同じ）はここで落とす。呼び出し側に置くと、
-/// 呼び出し側が増えたときに片方で書き忘れて検査が素通りする。
+/// A mistake in the table (not a prefix, or both the same) is rejected here. If it were placed
+/// in the callers, a caller added later could forget it and the check would slip through.
 #[cfg(test)]
 pub(crate) fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, usize) {
     assert!(
         canonical.starts_with(prefix) && canonical != prefix,
-        "JA_TERMS の `{prefix}` は `{canonical}` の真の接頭辞でなければならない"
+        "`{prefix}` in JA_TERMS must be a proper prefix of `{canonical}`"
     );
     let mut occurrences = 0usize;
     let mut violations = 0usize;
@@ -317,21 +354,23 @@ pub(crate) fn term_usage(text: &str, canonical: &str, prefix: &str) -> (usize, u
     (occurrences, violations)
 }
 
-/// `text` の中で `name` を大小無視で探し、`(バイト位置, 実際の綴り)` を返す。
+/// Searches `text` for `name` ignoring case and returns `(byte position, actual spelling)`.
 ///
-/// `to_lowercase()` した写しで位置を取ると、長さの変わる文字（`İ` など）が 1 つ入るだけで
-/// 以降の位置が元の文字列とずれる。元の文字列の上だけで見る。
+/// If positions are taken on a `to_lowercase()` copy, a single character whose length changes
+/// (such as `İ`) shifts all later positions relative to the original string. We look only at the
+/// original string.
 ///
-/// # 誰が読むか
+/// # Who reads it
 ///
-/// - `the_catalog_spells_the_product_name_the_same_way_everywhere`（このファイル）:
-///   カタログの**表示文字列**に出る製品名が [`APP_NAME`] と一致すること。
-/// - `the_product_name_is_spelled_one_of_three_ways`（`tests/product_name_test.rs`）:
-///   リポジトリ全体の綴りが 3 つの正形のどれかであること（#1662）。
+/// - `the_catalog_spells_the_product_name_the_same_way_everywhere` (this file): the product name
+///   that appears in the catalog's **display strings** matches [`APP_NAME`].
+/// - `the_product_name_is_spelled_one_of_three_ways` (`tests/product_name_test.rs`): the
+///   spelling across the whole repository is one of the 3 correct forms (#1662).
 ///
-/// 許される綴りは文脈で違う（カタログは [`APP_NAME`] のみ、リポジトリ全体は小文字・大文字も
-/// 正当）ので**方針は各検査が持つ**が、「どこに何と書かれているか」を読む部分を 2 つに割ると
-/// 片方だけ緩めてももう片方が緑のままになる（#1625 と同じ形）。読み手はここ 1 つに保つ。
+/// The permitted spellings differ by context (the catalog allows only [`APP_NAME`]; across the
+/// repository lowercase and uppercase are also legitimate), so **each check owns its policy**,
+/// but if the part that reads "what is written where" were split in two, loosening only one
+/// would leave the other green (the same form as #1625). The reader is kept in this one place.
 pub fn spellings_of<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
     let mut out = Vec::new();
     for at in 0..text.len() {
@@ -346,54 +385,61 @@ pub fn spellings_of<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
     out
 }
 
-/// `text` に日本語の表示に使う文字（ひらがな・カタカナ・漢字・和文の約物・全角形）が
-/// 含まれるか。
+/// Whether `text` contains characters used for Japanese display (hiragana, katakana, kanji,
+/// Japanese punctuation, full-width forms).
 ///
-/// # 誰が読むか
+/// # Who reads it
 ///
-/// - `error_detail_messages_are_translated_in_the_reference_locale`（このファイル）:
-///   en カタログの `error-detail-*` に日本語が写されていないこと。
-/// - `app_error_payloads_carry_no_japanese_literals`（`tests/error_message_i18n_test.rs`）:
-///   `AppError` の payload に日本語リテラルが直書きされていないこと。
+/// - `error_detail_messages_are_translated_in_the_reference_locale` (this file): Japanese has not
+///   been copied into the `error-detail-*` entries of the en catalog.
+/// - `app_error_payloads_carry_no_japanese_literals` (`tests/error_message_i18n_test.rs`): no
+///   Japanese literal is written directly into an `AppError` payload.
 ///
-/// 2 か所で同じ「日本語かどうか」を判定するので、符号位置の表は 1 つにしてある——片方だけ
-/// 範囲を足すと、もう片方が同じ文字を素通しする（#1607 で `term_usage` を共有したのと同じ形）。
+/// Two places make the same "is it Japanese" decision, so the table of code points is kept to
+/// one — if a range were added to only one, the other would let the same character through (the
+/// same form as sharing `term_usage` in #1607).
 pub fn contains_japanese(text: &str) -> bool {
     text.chars().any(|c| {
         matches!(c as u32,
-            0x3000..=0x303F   // 和文の約物（　、。「」〜）
-            | 0x3040..=0x309F // ひらがな
-            | 0x30A0..=0x30FF // カタカナ
-            | 0x3400..=0x4DBF // CJK 統合漢字 拡張 A
-            | 0x4E00..=0x9FFF // CJK 統合漢字
-            | 0xF900..=0xFAFF // CJK 互換漢字
-            | 0xFF01..=0xFF60 // 全角 ASCII
-            | 0xFF66..=0xFF9F // 半角カタカナ
+            0x3000..=0x303F   // Japanese punctuation (`　、。「」〜`)
+            | 0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF01..=0xFF60 // Full-width ASCII
+            | 0xFF66..=0xFF9F // Half-width katakana
         )
     })
 }
 
-/// メニュー文言のアクセスキー表記（末尾の `(&X)`）を読む、検査専用の共有部品（#1666）。
+/// A shared component only for checks, which reads the access key notation of menu strings (the
+/// trailing `(&X)`) (#1666).
 ///
-/// 読み手を使う側が 2 か所ある——カタログだけで測れる規約（このファイルの検査群）と、
-/// 「どの項目が同じメニューに並ぶか」を知らないと測れない重複（[`components::menu`] の検査）。
-/// 表記の読み取りを両方へ書くと、**片方だけ緩めてももう片方が緑のまま**になる（門番を 2 か所に
-/// 割ると片方を外しても通る、#1625 と同じ形）ので、読み手はここ 1 つに保つ。
+/// There are two users of the reader — the convention measurable from the catalog alone (the
+/// checks in this file), and the duplicates that cannot be measured without knowing "which items
+/// line up in the same menu" (the checks in [`components::menu`]). If the notation reading were
+/// written in both, **loosening only one would leave the other green** (if a gatekeeper is split
+/// in two places, removing one still passes, the same form as #1625), so the reader is kept in
+/// this one place.
 ///
 /// [`components::menu`]: crate::presentation::components::menu
 #[cfg(test)]
 pub(crate) mod menu_access_key {
     use std::collections::BTreeMap;
 
-    /// 文言の末尾に置かれたアクセスキー表記から文字を取る。`ネットワーク(&N)` なら `'N'`。
+    /// Takes the character from the access key notation placed at the end of a string. For
+    /// `ネットワーク(&N)` it is `'N'`.
     ///
-    /// **末尾にアンカーして測る**のが要点。`(&` を含むかどうかで測ると
-    /// `OneDrive (&Personal) Login` のように括弧が語の一部である文言を「表記あり」と読んで
-    /// しまう（#1666 の起票時に実在した形）。末尾の省略記号（`...` / `…`）は表記の外側なので
-    /// 先に落とす。
+    /// The point is to **measure anchored at the end**. Measuring by whether it contains `(&`
+    /// would read a string where the parentheses are part of the word, such as
+    /// `OneDrive (&Personal) Login`, as "has a notation" (a form that really existed when #1666
+    /// was filed). A trailing ellipsis (`...` / `…`) is outside the notation, so it is dropped
+    /// first.
     ///
-    /// インライン形式（`&Network`）と、末尾表記のほかに `&` が残っている文言は `None`。
-    /// 「アクセスキーが末尾の 1 か所に閉じている」ことまで含めてここで判定する。
+    /// The inline form (`&Network`), and a string in which an `&` remains besides the trailing
+    /// notation, give `None`. Whether "the access key is closed in the single place at the end"
+    /// is also decided here.
     pub(crate) fn of(label: &str) -> Option<char> {
         let trimmed = label.trim_end_matches(['.', '…', ' ', '\u{3000}']);
         let (head, key) = trimmed.strip_suffix(')')?.rsplit_once("(&")?;
@@ -405,10 +451,10 @@ pub(crate) mod menu_access_key {
         Some(access_key)
     }
 
-    /// ロケールごとの `menu-*` の表示文字列。
+    /// The display strings of `menu-*` for each locale.
     ///
-    /// グローバルのローダー（[`init`](super::init)）は触らない——初期化順に依存するテストは
-    /// 並行実行で稀に落ちる（#1663）。
+    /// It does not touch the global loader ([`init`](super::init)) — a test that depends on
+    /// initialization order occasionally fails under parallel execution (#1663).
     pub(crate) fn labels_by_locale() -> BTreeMap<String, BTreeMap<String, String>> {
         super::tests::locales()
             .into_iter()
@@ -423,28 +469,30 @@ pub(crate) mod menu_access_key {
     }
 }
 
-/// カタログ間のキー整合検証（#697）。
+/// Verification of key consistency between catalogs (#697).
 ///
-/// `fl!` はコンパイル時にキーの存在を検証するがフォールバック言語のカタログだけが対象で、
-/// もう一方への追加漏れは実行時 fallback で静かに通る。`tr` / `tr_args` に至っては未定義キーを
-/// そのまま画面に出す。ここでは埋め込み済みの ftl を実際の FTL パーサーで解析し、
-/// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
+/// `fl!` verifies the existence of a key at compile time, but only against the fallback
+/// language's catalog, and an omission of an addition to the other one passes silently through
+/// the run-time fallback. `tr` / `tr_args` even put an undefined key on screen as it is. Here
+/// the embedded ftl files are parsed with the actual FTL parser, and we verify that the set of
+/// keys of all locales and the set of variables each message references match.
 #[cfg(test)]
 mod tests {
     use super::{APP_NAME, JA_TERMS, Localizations, contains_japanese, spellings_of, term_usage};
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
-    /// 基準ロケール。他のロケールはすべてこれと同じキー集合を持たなければならない。
+    /// The reference locale. All other locales must have the same set of keys as this one.
     const REFERENCE_LOCALE: &str = "en";
 
-    /// メッセージ ID → そのメッセージが参照する変数名の集合。
+    /// Message ID → the set of variable names that message references.
     ///
-    /// 属性は `id.attr`、term は `-id` という ID で同じ空間に載せる（現時点の ftl は
-    /// どちらも使っていないが、使い始めた時点で自動的に検証対象になる）。
+    /// Attributes are placed in the same space with the ID `id.attr`, and terms with `-id` (the
+    /// current ftl files use neither, but they automatically become subject to verification the
+    /// moment they start to).
     type Catalog = BTreeMap<String, BTreeSet<String>>;
 
-    /// 埋め込まれた ftl を `(ロケール, パス)` として列挙する。ロケールはディレクトリ名。
+    /// Enumerates the embedded ftl files as `(locale, path)`. The locale is the directory name.
     fn embedded_catalogs() -> Vec<(String, String)> {
         let mut files: Vec<(String, String)> = Localizations::iter()
             .filter(|path| path.ends_with(".ftl"))
@@ -464,15 +512,16 @@ mod tests {
             .collect()
     }
 
-    /// 基準ロケールと突き合わせる相手のロケール一覧。
+    /// The list of locales to be matched against the reference locale.
     ///
-    /// 相手が 1 つも無いと以降の比較ループが空回りして**カタログを消すほど緑になる**ため、
-    /// 基準ロケールの存在と併せてここで落とす。
+    /// If there is not a single counterpart, the following comparison loops become vacuous and
+    /// **the more catalogs are deleted, the greener it gets**, so this fails here together with
+    /// the existence of the reference locale.
     fn comparison_locales() -> Vec<String> {
         let locales = locales();
         assert!(
             locales.contains(REFERENCE_LOCALE),
-            "基準ロケール {REFERENCE_LOCALE} のカタログが埋め込まれていない: {locales:?}"
+            "the catalog of the reference locale {REFERENCE_LOCALE} is not embedded: {locales:?}"
         );
         let others: Vec<String> = locales
             .into_iter()
@@ -480,41 +529,45 @@ mod tests {
             .collect();
         assert!(
             !others.is_empty(),
-            "{REFERENCE_LOCALE} と突き合わせるロケールが 1 つも無い"
+            "there is not a single locale to match against {REFERENCE_LOCALE}"
         );
         others
     }
 
     fn read_source(path: &str) -> String {
         let file = Localizations::get(path)
-            .unwrap_or_else(|| panic!("埋め込まれているはずの {path} を取得できない"));
+            .unwrap_or_else(|| panic!("cannot get {path}, which should be embedded"));
         String::from_utf8(file.data.into_owned())
-            .unwrap_or_else(|e| panic!("{path} が UTF-8 でない: {e}"))
+            .unwrap_or_else(|e| panic!("{path} is not UTF-8: {e}"))
     }
 
     fn parse_source<'a>(path: &str, source: &'a str) -> ast::Resource<&'a str> {
         match fluent_syntax::parser::parse(source) {
             Ok(resource) => resource,
-            Err((_, errors)) => panic!("{path}: FTL の構文エラー: {errors:?}"),
+            Err((_, errors)) => panic!("{path}: FTL syntax error: {errors:?}"),
         }
     }
 
-    /// ロケール 1 つ分の収集結果。
+    /// The collection result for one locale.
     #[derive(Default)]
     struct LocaleCatalog {
-        /// キー比較・変数比較に使うフラットなキー空間（`id` / `id.attr` / `-term`）。
+        /// The flat key space used for key comparison and variable comparison (`id` /
+        /// `id.attr` / `-term`).
         entries: Catalog,
-        /// `FluentBundle` と同じ ID 空間。message と term は **同じ表**に、term も
-        /// 先頭の `-` を外した素の名前で入る（`fluent_bundle::FluentBundle::add_resource`）。
-        /// 重複判定はフラットなキー空間ではなくこちらで行う必要がある。値を持たず属性だけの
-        /// メッセージは `entries` に親 ID が現れず、属性名が食い違えば衝突を取り逃がすため。
+        /// The same ID space as `FluentBundle`. Messages and terms go in **the same table**, and
+        /// a term also goes in under its bare name without the leading `-`
+        /// (`fluent_bundle::FluentBundle::add_resource`). The duplicate check must be done on
+        /// this rather than on the flat key space, because a message with only attributes and no
+        /// value does not show its parent ID in `entries`, and a collision would be missed if the
+        /// attribute names differ.
         entry_ids: BTreeSet<String>,
-        /// 同じ ID を二度定義した箇所。`add_resource` は **先の定義を残して後の定義を捨て**、
-        /// i18n-embed は `FluentError` をログに出すだけなので、実行時には黙って消える。
+        /// Places where the same ID was defined twice. `add_resource` **keeps the earlier
+        /// definition and discards the later one**, and i18n-embed only writes the `FluentError`
+        /// to the log, so at run time it silently disappears.
         duplicates: Vec<String>,
     }
 
-    /// ロケール配下の全 ftl をひとつのカタログにまとめる。
+    /// Gathers all ftl files under a locale into one catalog.
     fn catalog_for(locale: &str) -> LocaleCatalog {
         let mut collected = LocaleCatalog::default();
         for (file_locale, path) in embedded_catalogs() {
@@ -530,7 +583,8 @@ mod tests {
 
     fn collect_entries(resource: &ast::Resource<&str>, collected: &mut LocaleCatalog) {
         for entry in &resource.body {
-            // `id` は変数比較用のフラットなキー、`bundle_id` は FluentBundle の ID 空間。
+            // `id` is the flat key for variable comparison; `bundle_id` is FluentBundle's ID
+            // space.
             let (id, bundle_id, value, attributes) = match entry {
                 ast::Entry::Message(message) => (
                     message.id.name.to_string(),
@@ -552,8 +606,9 @@ mod tests {
             if let Some(pattern) = value {
                 collected.entries.insert(id.clone(), variables_in(pattern));
             }
-            // 属性名の重複も同じく先勝ちで黙って消えるが、こちらはエントリ内で閉じているので
-            // エントリ単位で見る（重複エントリぶんが二重計上されないように）。
+            // A duplicate attribute name likewise silently disappears with the first one winning,
+            // but that is closed within an entry, so look at it per entry (so that the duplicate
+            // entries are not counted twice).
             let mut seen_attributes = BTreeSet::new();
             for attribute in attributes {
                 let key = format!("{id}.{}", attribute.id.name);
@@ -624,10 +679,11 @@ mod tests {
         }
     }
 
-    /// ロケール配下の全 ftl から `ID → 画面に出るリテラル文字列` を集める。
+    /// Gathers `ID → literal string shown on screen` from all ftl files under a locale.
     ///
-    /// 上のキー・変数の検証はメッセージの**中身**を見ないので、値だけを見る検査はここから引く。
-    /// 拾う範囲は resolver が画面へ出すものに合わせる（[`collect_inline_text`] に一覧がある）。
+    /// The key and variable verification above does not look at the **content** of messages, so
+    /// checks that look only at values draw from here. The range collected matches what the
+    /// resolver puts on screen (the list is in [`collect_inline_text`]).
     pub(super) fn message_texts(locale: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (file_locale, path) in embedded_catalogs() {
@@ -640,7 +696,7 @@ mod tests {
         out
     }
 
-    /// ftl 1 本ぶんの `ID → 表示文字列`。
+    /// `ID → display string` for one ftl file.
     fn texts_in_source(path: &str, source: &str) -> BTreeMap<String, String> {
         let resource = parse_source(path, source);
         let mut out = BTreeMap::new();
@@ -691,8 +747,9 @@ mod tests {
     fn collect_expression_text(expression: &ast::Expression<&str>, text: &mut String) {
         match expression {
             ast::Expression::Inline(inline) => collect_inline_text(inline, text),
-            // select の各バリアントはどれも表示され得るので、改行で区切って 1 本に連結する
-            // （連結部が語の途中に見えて誤検出にならないように）。
+            // Every variant of a select can be displayed, so they are joined into one string
+            // separated by newlines (so that a join does not look like the middle of a word and
+            // cause a false detection).
             ast::Expression::Select { variants, .. } => {
                 for variant in variants {
                     text.push('\n');
@@ -702,38 +759,40 @@ mod tests {
         }
     }
 
-    /// インライン式のうち **resolver が文字列として画面へ出すもの**だけを拾う。
+    /// Collects only the inline expressions **that the resolver puts on screen as strings**.
     ///
-    /// catch-all で書くと、拾わない選択が意図なのか取りこぼしなのか区別が付かなくなる
-    /// ——実際 PR#1599 のレビューで、文字列リテラル（`key = { "登録フォルダ" }` は
-    /// そのまま表示される有効な書き方）を黙って捨てているのを指摘された。全変種を明示して、
-    /// 拾わないものには理由を書く。
+    /// If written with a catch-all, one cannot tell whether the choice not to collect is
+    /// intended or a miss — in fact the review of PR#1599 pointed out that string literals
+    /// (`key = { "登録フォルダ" }` is a valid way of writing that is displayed as is) were being
+    /// silently discarded. All variants are listed explicitly, and a reason is written for those
+    /// not collected.
     fn collect_inline_text(inline: &ast::InlineExpression<&str>, text: &mut String) {
         match inline {
             ast::InlineExpression::StringLiteral { value } => {
                 text.push_str(&unescape_string_literal(value))
             }
-            // `{ { $n -> ... } }` のような入れ子。中の文言も表示される。
+            // Nesting such as `{ { $n -> ... } }`. The text inside is displayed too.
             ast::InlineExpression::Placeable { expression } => {
                 collect_expression_text(expression, text)
             }
-            // 参照先のメッセージ／term は同じカタログの別エントリとして個別に検査される
-            // （ここで展開すると同じ文言を二重に数えることになる）。
+            // The referenced message / term is checked individually as another entry of the same
+            // catalog (expanding it here would count the same text twice).
             ast::InlineExpression::MessageReference { .. }
             | ast::InlineExpression::TermReference { .. } => {}
-            // 変数の値は実行時に決まり、数値はロケール依存の書式で出る。関数の引数は
-            // 書式の指定であって表示される文言ではない。いずれもカタログ上の文言を持たない。
+            // The value of a variable is decided at run time, and a number comes out in a
+            // locale-dependent format. A function argument is a format specification, not text
+            // that is displayed. None of them has text in the catalog.
             ast::InlineExpression::VariableReference { .. }
             | ast::InlineExpression::NumberLiteral { .. }
             | ast::InlineExpression::FunctionReference { .. } => {}
         }
     }
 
-    /// Fluent の文字列リテラルのエスケープを resolver と同じ形へ戻す。
+    /// Restores the escapes of a Fluent string literal to the same form as the resolver.
     ///
-    /// 構文上許されるのは `\\` / `\"` / `\uHHHH` / `\UHHHHHH` の 4 種類だけで、それ以外は
-    /// パースで落ちるためここへは来ない。戻さないと `登...` と書かれた誤表記を
-    /// 素通しする。
+    /// Syntactically only 4 kinds are permitted, `\\` / `\"` / `\uHHHH` / `\UHHHHHH`; anything
+    /// else fails in parsing and never gets here. Without restoring them, a wrong spelling
+    /// written as `登...` would slip through.
     fn unescape_string_literal(value: &str) -> String {
         let mut out = String::with_capacity(value.len());
         let mut chars = value.chars();
@@ -756,16 +815,17 @@ mod tests {
         let hex: String = chars.by_ref().take(digits).collect();
         match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
             Some(c) => out.push(c),
-            // サロゲート等の不正なコードポイントは resolver も U+FFFD にする。
+            // An invalid code point such as a surrogate becomes U+FFFD in the resolver too.
             None => out.push('\u{FFFD}'),
         }
     }
 
-    /// [`collect_text`] が resolver の出す文言を取りこぼさないこと。
+    /// [`collect_text`] does not miss the text the resolver emits.
     ///
-    /// **この収集が静かに漏らすと、下の用語検査も同じぶんだけ緩む**（漏れた書き方で誤表記を
-    /// 足しても違反 0 件で通る）。カタログ本体に検査専用のメッセージは置けないので、
-    /// ここだけ小さな ftl をその場で解析して形ごとに固定する。
+    /// **If this collection silently leaks, the terminology check below loosens by the same
+    /// amount** (even if a wrong spelling is added in the leaked form, it passes with 0
+    /// violations). A message only for the check cannot be placed in the catalog itself, so only
+    /// here a small ftl is parsed on the spot and pinned form by form.
     #[test]
     fn collect_text_covers_what_the_resolver_displays() {
         const SOURCE: &str = r#"plain = 登録フォルダー
@@ -780,11 +840,11 @@ selected = { $n ->
 }
 -term = 登録フォルダー
 "#;
-        let texts = texts_in_source("<collect_text の検査用>", SOURCE);
+        let texts = texts_in_source("<for testing collect_text>", SOURCE);
         let got = |key: &str| {
             texts
                 .get(key)
-                .unwrap_or_else(|| panic!("{key} を読めていない: {:?}", texts.keys()))
+                .unwrap_or_else(|| panic!("could not read {key}: {:?}", texts.keys()))
                 .as_str()
         };
 
@@ -792,30 +852,38 @@ selected = { $n ->
         assert_eq!(
             got("literal"),
             "登録フォルダー",
-            "文字列リテラルも表示される"
+            "a string literal is displayed too"
         );
-        // `\uHHHH` と `\UHHHHHH` の両方。戻さないと誤表記を素通しする。
-        assert_eq!(got("escaped"), "登録フォルダー", "エスケープを戻していない");
-        assert_eq!(got("quoted"), "\"登録フォルダー\"", "`\\\"` を戻していない");
+        // Both `\uHHHH` and `\UHHHHHH`. Without restoring them, a wrong spelling slips through.
+        assert_eq!(
+            got("escaped"),
+            "登録フォルダー",
+            "the escapes were not restored"
+        );
+        assert_eq!(
+            got("quoted"),
+            "\"登録フォルダー\"",
+            "`\\\"` was not restored"
+        );
         assert_eq!(
             got("nested"),
             "登録フォルダー",
-            "入れ子の placeable を辿れていない"
+            "could not follow the nested placeable"
         );
         assert_eq!(got("-term"), "登録フォルダー");
-        // 変数の値は実行時に決まるので、カタログ側には文言が無い。
+        // The value of a variable is decided at run time, so the catalog side has no text.
         assert_eq!(got("variable"), "");
-        // バリアントはどれも表示され得るので全部拾い、改行で区切る。
+        // Every variant can be displayed, so all are collected, separated by newlines.
         assert_eq!(got("selected"), "\n登録フォルダー\n登録フォルダーたち");
     }
 
-    /// ja カタログの表示文字列が [`JA_TERMS`] の表記で統一されていること。
+    /// The display strings of the ja catalog are unified in the spelling of [`JA_TERMS`].
     #[test]
     fn ja_catalog_uses_consistent_terminology() {
         let texts = message_texts("ja");
         assert!(
             !texts.is_empty(),
-            "ja カタログから 1 件もメッセージを読めなかった"
+            "could not read a single message from the ja catalog"
         );
 
         let mut violations = Vec::new();
@@ -828,81 +896,88 @@ selected = { $n ->
                     violations.push(format!("  {key} = {text}"));
                 }
             }
-            // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。
+            // If the term disappears from the catalog, it turns green with 0 violations. The
+            // vacuity is rejected here.
             assert!(
                 occurrences > 0,
-                "`{prefix}` が ja カタログに 1 件も無い。用語を変えたなら JA_TERMS も追随させる"
+                "`{prefix}` is not in the ja catalog even once. If you changed the term, update JA_TERMS too"
             );
         }
         assert!(
             violations.is_empty(),
-            "ja カタログの用語がゆれている。JA_TERMS の表記へ揃える:\n{}",
+            "the terms of the ja catalog are inconsistent. Align them to the spelling of JA_TERMS:\n{}",
             violations.join("\n")
         );
     }
 
-    /// アクセスキーを持たないことが正しい `menu-*`。
+    /// The `menu-*` entries for which having no access key is correct.
     ///
-    /// **選べない項目だけ**が載る。`menu-tags-empty` は「タグがありません」のプレースホルダーで、
-    /// 無効項目として並ぶ（`add_disabled_item`）ため打鍵で選ばれることがない。実行できる項目を
-    /// ここへ足すと、その項目のアクセスキーが黙って消せるようになる。
+    /// **Only items that cannot be selected** are listed. `menu-tags-empty` is the placeholder
+    /// for "no tags" (`タグがありません` in ja), which lines up as a disabled item
+    /// (`add_disabled_item`) and so is never selected by keystroke. Adding an executable item
+    /// here would make it possible to silently remove that item's access key.
     const MENU_KEYS_WITHOUT_ACCESS_KEY: &[&str] = &["menu-tags-empty"];
 
-    /// [`menu_access_key::of`] が**末尾の表記だけ**を読むこと（#1666）。
+    /// [`menu_access_key::of`] reads **only the trailing notation** (#1666).
     ///
-    /// この読み手が緩むと、下のメニュー検査 3 本と `components::menu` の重複検査が同じぶんだけ
-    /// 緩む（緩んだ形の文言を足しても違反 0 件で通る）。形ごとにここで固定する。
+    /// If this reader loosens, the 3 menu checks below and the duplicate check of
+    /// `components::menu` loosen by the same amount (even if a string of the loosened form is
+    /// added, it passes with 0 violations). Each form is pinned here.
     #[test]
     fn access_keys_are_read_only_from_the_end_of_the_label() {
         use super::menu_access_key::of;
         assert_eq!(of("ネットワーク(&N)"), Some('N'));
         assert_eq!(of("Network(&N)"), Some('N'));
-        // 省略記号は表記の外側。`...` と `…` の両方がカタログにある。
+        // The ellipsis is outside the notation. Both `...` and `…` are in the catalog.
         assert_eq!(of("ファイルの分割(&S)..."), Some('S'));
         assert_eq!(of("書庫の文字コードを指定(&Z)…"), Some('Z'));
-        // 数字も割り当ててある（`menu-s3-connect` ほか）。
+        // Digits are also assigned (`menu-s3-connect` and others).
         assert_eq!(of("Group by Name(&1)"), Some('1'));
-        // インライン形式は「表記が無い」と読む。これが #1666 で画面から消えていた形。
+        // The inline form is read as "no notation". This is the form that was missing from the
+        // screen in #1666.
         assert_eq!(of("&Network"), None);
         assert_eq!(of("Open in File E&xplorer"), None);
-        // 括弧が語の一部の文言。`(&` を含むかで測ると通ってしまう（起票時に実在した）。
+        // A string where the parentheses are part of the word. Measuring by whether it contains
+        // `(&` would let it through (it really existed when the issue was filed).
         assert_eq!(of("OneDrive (&Personal) Login"), None);
-        // 末尾に表記があっても、ほかに `&` が残っているものは通さない。
+        // Even with a trailing notation, one in which another `&` remains is not let through.
         assert_eq!(of("Ta&gs(&G)"), None);
         assert_eq!(of("アクセスキー無し"), None);
         assert_eq!(of("末尾が閉じていない(&N"), None);
         assert_eq!(of(""), None);
     }
 
-    /// すべてのロケールの `menu-*` が末尾 `(&X)` のアクセスキー表記を持つこと（#1666）。
+    /// The `menu-*` entries of every locale carry the trailing `(&X)` access key notation
+    /// (#1666).
     ///
-    /// 形式で**画面上の見え方が変わる**のが理由。`(&N)` は `&` が消えて `(N)` が文字として
-    /// 残るので常時見えるが、インライン `&` は下線頼みになり、メニューバーは Alt を押すまで、
-    /// 自前描画のポップアップ（`LABEL_TEXT_FLAGS` が `DT_HIDEPREFIX` 固定）に至っては
-    /// **一切**下線を出さない。起票時の en は 24 件がインライン形式で、英語のポップアップでは
-    /// アクセスキーの手がかりが画面上に皆無だった。
+    /// The reason is that the format **changes how it looks on screen**. In `(&N)` the `&`
+    /// disappears and `(N)` remains as characters, so it is always visible, but an inline `&`
+    /// relies on an underline, and the menu bar shows none until Alt is pressed, while the
+    /// self-drawn popup (`LABEL_TEXT_FLAGS` is fixed to `DT_HIDEPREFIX`) shows an underline
+    /// **never**. When the issue was filed, 24 entries of en were in the inline form, and in the
+    /// English popup there was no clue to the access key on screen at all.
     #[test]
     fn menu_labels_carry_a_trailing_access_key() {
         let labels_by_locale = super::menu_access_key::labels_by_locale();
         assert!(
             labels_by_locale.len() >= 2,
-            "突き合わせるロケールが足りない: {:?}",
+            "not enough locales to match against: {:?}",
             labels_by_locale.keys().collect::<Vec<_>>()
         );
 
         let mut violations = Vec::new();
         for (locale, labels) in &labels_by_locale {
-            // 空回り防止。キーの命名を変えたならこの下限も一緒に直す。
+            // Guard against vacuity. If the key naming changes, fix this lower bound too.
             assert!(
                 labels.len() >= 90,
-                "{locale} カタログの `menu-*` が {} 件しかない",
+                "the {locale} catalog has only {} `menu-*` entries",
                 labels.len()
             );
             for (key, label) in labels {
                 if MENU_KEYS_WITHOUT_ACCESS_KEY.contains(&key.as_str()) {
                     assert!(
                         !label.contains('&'),
-                        "  {locale}/{key} = {label}（許可リストにあるのにアクセスキーがある）"
+                        "  {locale}/{key} = {label} (it is on the allowlist but has an access key)"
                     );
                     continue;
                 }
@@ -913,22 +988,23 @@ selected = { $n ->
         }
         assert!(
             violations.is_empty(),
-            "メニュー文言は末尾 `(&X)` の形にすること（インライン `&` は画面に出ない）:\n{}",
+            "menu strings must take the trailing `(&X)` form (an inline `&` does not show on screen):\n{}",
             violations.join("\n")
         );
     }
 
-    /// 同じキーのアクセスキーがロケール間で一致すること（#1666）。
+    /// The access key of the same key agrees across locales (#1666).
     ///
-    /// 割り当てが割れていると、言語を切り替えただけで同じ操作の打鍵が変わる。起票時は
-    /// `menu-cloud-manage` が ja だけ `(&M)` を持ち en は無し、ログアウト 5 件は ja がサービスの
-    /// 頭文字・en が `Lo&gout` の `G` と、**有無と文字の両方**が食い違っていた。
+    /// If the assignments are split, merely switching the language changes the keystroke for the
+    /// same operation. When the issue was filed, `menu-cloud-manage` had `(&M)` only in ja and
+    /// none in en, and for the 5 logout entries ja used the initial of the service while en used
+    /// the `G` of `Lo&gout`, so **both presence and character** disagreed.
     #[test]
     fn menu_access_keys_agree_across_locales() {
         let labels_by_locale = super::menu_access_key::labels_by_locale();
         let reference = labels_by_locale
             .get(REFERENCE_LOCALE)
-            .unwrap_or_else(|| panic!("基準ロケール {REFERENCE_LOCALE} の `menu-*` が読めない"));
+            .unwrap_or_else(|| panic!("no `menu-*` for the reference locale {REFERENCE_LOCALE}"));
 
         let mut violations = Vec::new();
         for (locale, labels) in &labels_by_locale {
@@ -936,7 +1012,8 @@ selected = { $n ->
                 continue;
             }
             for (key, label) in labels {
-                // キー集合そのものの食い違いは `all_locales_have_identical_message_keys` が見る。
+                // A mismatch of the key sets themselves is covered by
+                // `all_locales_have_identical_message_keys`.
                 let Some(reference_label) = reference.get(key) else {
                     continue;
                 };
@@ -950,17 +1027,18 @@ selected = { $n ->
         }
         assert!(
             violations.is_empty(),
-            "アクセスキーがロケール間で食い違っている:\n{}",
+            "the access keys disagree across locales:\n{}",
             violations.join("\n")
         );
     }
 
-    /// ログインとログアウトが同じアクセスキーを持つこと（#1666）。
+    /// Login and logout have the same access key (#1666).
     ///
-    /// この 2 つは**メニューの同じ位置に差し替わる**（認証状態を見て `WM_INITMENUPOPUP` が
-    /// 入れ替える）。文字が違うと、同じ場所を同じキーで押せるかどうかが接続状態で変わる。
-    /// メニューバーのレイアウト（`MENUBAR`）にはログイン側しか載らないため、重複検査も
-    /// **ここが揃っていることを前提に**ログイン側だけを見ている。
+    /// These two are **swapped into the same position of the menu** (`WM_INITMENUPOPUP` swaps
+    /// them depending on the authentication state). If the characters differ, whether the same
+    /// place can be reached with the same key changes with the connection state. Only the login
+    /// side is placed in the menu bar layout (`MENUBAR`), so the duplicate check also looks only
+    /// at the login side, **on the premise that these agree**.
     #[test]
     fn login_and_logout_share_their_access_key() {
         let labels_by_locale = super::menu_access_key::labels_by_locale();
@@ -973,7 +1051,7 @@ selected = { $n ->
                 };
                 let logout_key = format!("{stem}-logout");
                 let Some(logout) = labels.get(&logout_key) else {
-                    violations.push(format!("  {locale}/{key} に対応する {logout_key} が無い"));
+                    violations.push(format!("  {locale}/{key} has no matching {logout_key}"));
                     continue;
                 };
                 pairs += 1;
@@ -982,25 +1060,27 @@ selected = { $n ->
                 }
             }
         }
-        // 空回り防止。クラウド 5 系統ぶんがロケールごとに並ぶ。
-        assert!(pairs >= 10, "ログイン/ログアウトの対が {pairs} 組しかない");
+        // Guard against vacuity. 5 cloud families line up per locale.
+        assert!(pairs >= 10, "there are only {pairs} login/logout pairs");
         assert!(
             violations.is_empty(),
-            "同じ位置に差し替わる項目のアクセスキーが揃っていない:\n{}",
+            "the access keys of items swapped into the same position do not agree:\n{}",
             violations.join("\n")
         );
     }
 
-    /// `AppError` の payload へ差し込む詳細文（`error-detail-*`、#1652）が基準ロケールで
-    /// **訳されている**こと。
+    /// The detail strings substituted into `AppError` payloads (`error-detail-*`, #1652) are
+    /// **translated** in the reference locale.
     ///
-    /// `tests/error_message_i18n_test.rs` はコード側に日本語リテラルを置かせないが、キーを
-    /// 足すついでに **en の値へ日本語をそのまま写す**のは止められない。それをやると payload を
-    /// カタログへ移した意味が消え、#1652 の現象（en ロケールで日本語が出る）がそのまま戻る。
+    /// `tests/error_message_i18n_test.rs` does not allow Japanese literals on the code side, but
+    /// it cannot stop **copying Japanese as is into an en value** in passing while adding a key.
+    /// Doing so would erase the point of moving payloads to the catalog, and the phenomenon of
+    /// #1652 (Japanese appearing in the en locale) would come straight back.
     ///
-    /// 対象を `error-detail-*` に絞るのは、en カタログ全体には**意図した日本語**があるため
-    /// （`settings-migemo-description` の「決算資料.xlsx」は、ローマ字入力で日本語ファイル名が
-    /// 引けるという説明そのもの）。全体へ広げると allowlist が要り、除外は検出漏れ側へ倒れる。
+    /// The target is limited to `error-detail-*` because the en catalog as a whole has
+    /// **intended Japanese** (`決算資料.xlsx` in `settings-migemo-description` is the very
+    /// explanation that a Japanese file name can be found by typing romaji). Widening it to the
+    /// whole would need an allowlist, and the exclusions fall to the side of missed detections.
     #[test]
     fn error_detail_messages_are_translated_in_the_reference_locale() {
         let texts = message_texts(REFERENCE_LOCALE);
@@ -1008,11 +1088,11 @@ selected = { $n ->
             .iter()
             .filter(|(key, _)| key.starts_with("error-detail-"))
             .collect();
-        // 空回り防止。キーの命名を変えたなら、この下限も一緒に直す。
+        // Guard against vacuity. If the key naming changes, fix this lower bound too.
         assert!(
             details.len() >= 20,
-            "{REFERENCE_LOCALE} カタログの `error-detail-*` が {} 件しかない。\
-             命名を変えたならこの検査も追随させる",
+            "the {REFERENCE_LOCALE} catalog has only {} `error-detail-*` entries. \
+             If you changed the naming, update this check too",
             details.len()
         );
         let untranslated: Vec<String> = details
@@ -1022,22 +1102,26 @@ selected = { $n ->
             .collect();
         assert!(
             untranslated.is_empty(),
-            "{REFERENCE_LOCALE} カタログの `error-detail-*` に日本語が残っている。\
-             payload をカタログへ移した意味が消える:\n{}",
+            "Japanese remains in `error-detail-*` of the {REFERENCE_LOCALE} catalog. \
+             That erases the point of moving payloads to the catalog:\n{}",
             untranslated.join("\n")
         );
     }
 
-    /// カタログの表示文字列に出る製品名が [`APP_NAME`] と綴りまで一致すること（#1658）。
+    /// The product name appearing in the catalog's display strings matches [`APP_NAME`] down to
+    /// the spelling (#1658).
     ///
-    /// 製品名は固有名詞なので変数にせず値へ直書きする規約（`ipc-forward-failed-message` /
-    /// `settings-transfer-*` など 12 か所）。**書けるということは間違って書けるということ**で、
-    /// #1658 の OAuth 完了ページは実際に f が小文字で書かれていた。カタログの値は全部が
-    /// 表示文字列なので、ここは例外なく [`APP_NAME`] と一致してよい。
+    /// The convention is that the product name, being a proper noun, is written directly into
+    /// values rather than made a variable (12 places such as `ipc-forward-failed-message` /
+    /// `settings-transfer-*`). **Being able to write it means being able to write it wrongly**,
+    /// and the OAuth completion page of #1658 was in fact written with a lowercase f. All values
+    /// in the catalog are display strings, so here they may match [`APP_NAME`] without
+    /// exception.
     ///
-    /// リポジトリ全体の綴りは `tests/product_name_test.rs` が別に固定している（#1662）。
-    /// あちらは実行ファイル名やクレート名の小文字・環境変数名の大文字も正当と認めるため、
-    /// **「表示文字列は [`APP_NAME`] ちょうど」という強い規約はここでしか測れない**。
+    /// The spelling across the whole repository is pinned separately by
+    /// `tests/product_name_test.rs` (#1662). That one also accepts lowercase for executable and
+    /// crate names and uppercase for environment variable names as legitimate, so **the strong
+    /// convention "display strings are exactly [`APP_NAME`]" can be measured only here**.
     #[test]
     fn the_catalog_spells_the_product_name_the_same_way_everywhere() {
         let mut occurrences = 0usize;
@@ -1047,43 +1131,44 @@ selected = { $n ->
                 for (at, found) in spellings_of(&text, APP_NAME) {
                     occurrences += 1;
                     if found != APP_NAME {
-                        wrong.push(format!("  {locale}: {key} = {text}（{at} 文字目 {found}）"));
+                        wrong.push(format!("  {locale}: {key} = {text} (at {at}: {found})"));
                     }
                 }
             }
         }
-        // 用語がカタログから消えると違反 0 件で緑になる。空回りはここで落とす。
+        // If the term disappears from the catalog, it turns green with 0 violations. The
+        // vacuity is rejected here.
         assert!(
             occurrences > 0,
-            "カタログの表示文字列に製品名が 1 件も無い。検査が空回りしている"
+            "the product name is not in the catalog's display strings even once. The check is vacuous"
         );
         assert!(
             wrong.is_empty(),
-            "カタログの製品名が `{APP_NAME}` と一致しない:\n{}",
+            "the product name in the catalog does not match `{APP_NAME}`:\n{}",
             wrong.join("\n")
         );
     }
 
-    /// [`contains_japanese`] が画面に出る字種を拾えること。
+    /// [`contains_japanese`] picks up the scripts that reach the screen.
     #[test]
     fn contains_japanese_covers_the_scripts_that_reach_the_screen() {
         for text in [
             "ひらがな",
             "カタカナ",
             "漢字",
-            "（）", // 全角括弧
-            "ｶﾀｶﾅ", // 半角カタカナ
-            "、",   // 読点
+            "（）", // full-width parentheses
+            "ｶﾀｶﾅ", // half-width katakana
+            "、",   // ideographic comma
         ] {
             assert!(
                 contains_japanese(text),
-                "{text:?} を日本語と判定できていない"
+                "{text:?} was not judged to be Japanese"
             );
         }
         for text in ["Not signed in", "SMB error (Win32=53)", "", "C:\\Users\\x"] {
             assert!(
                 !contains_japanese(text),
-                "{text:?} を誤って日本語と判定した"
+                "{text:?} was wrongly judged to be Japanese"
             );
         }
     }
@@ -1091,7 +1176,7 @@ selected = { $n ->
     #[test]
     fn catalogs_parse_without_syntax_errors() {
         let files = embedded_catalogs();
-        assert!(!files.is_empty(), "埋め込まれた ftl が 1 件も無い");
+        assert!(!files.is_empty(), "there is not a single embedded ftl file");
         for (_, path) in files {
             let source = read_source(&path);
             let resource = parse_source(&path, &source);
@@ -1103,7 +1188,10 @@ selected = { $n ->
                     _ => None,
                 })
                 .collect();
-            assert!(junk.is_empty(), "{path}: 解釈できない断片がある: {junk:?}");
+            assert!(
+                junk.is_empty(),
+                "{path}: there are unparsable fragments: {junk:?}"
+            );
         }
     }
 
@@ -1113,7 +1201,7 @@ selected = { $n ->
             let duplicates = catalog_for(&locale).duplicates;
             assert!(
                 duplicates.is_empty(),
-                "{locale}: ID が重複している（先の定義が残り、後の定義は黙って捨てられる）: {duplicates:?}"
+                "{locale}: duplicate IDs (the earlier definition remains and the later one is silently discarded): {duplicates:?}"
             );
         }
     }
@@ -1123,7 +1211,7 @@ selected = { $n ->
         let reference = catalog_for(REFERENCE_LOCALE).entries;
         assert!(
             !reference.is_empty(),
-            "基準ロケール {REFERENCE_LOCALE} のカタログが空"
+            "the catalog of the reference locale {REFERENCE_LOCALE} is empty"
         );
         for locale in comparison_locales() {
             let target = catalog_for(&locale).entries;
@@ -1137,24 +1225,25 @@ selected = { $n ->
                 .collect();
             assert!(
                 missing.is_empty() && extra.is_empty(),
-                "{locale} と {REFERENCE_LOCALE} でキーが一致しない\n  {locale} に不足: {missing:#?}\n  {locale} にのみ存在: {extra:#?}"
+                "keys do not match between {locale} and {REFERENCE_LOCALE}\n  missing in {locale}: {missing:#?}\n  only in {locale}: {extra:#?}"
             );
         }
     }
 
-    /// サービス名を差し込まなければならないメッセージ（キー, 必須変数）。
+    /// Messages into which the service name must be substituted (key, required variable).
     ///
-    /// `auth-dialog-*` は元々 SharePoint 固定の文言で、どのクラウドのログインでも
-    /// 「SharePoint ログイン / Microsoft のログイン画面」と出ていた（#1515）。
+    /// `auth-dialog-*` was originally wording fixed to SharePoint, and for the login of any cloud
+    /// it showed "SharePoint login / Microsoft's login screen" (#1515).
     const SERVICE_DEPENDENT_MESSAGES: &[(&str, &str)] = &[
         ("auth-dialog-title", "service"),
         ("auth-dialog-description", "service"),
     ];
 
-    /// [`SERVICE_DEPENDENT_MESSAGES`] が全ロケールで変数を参照し続けていることを検証する。
+    /// Verifies that [`SERVICE_DEPENDENT_MESSAGES`] keep referencing their variable in all
+    /// locales.
     ///
-    /// [`shared_messages_have_identical_variables`] は「ロケール間で一致」しか見ないため、
-    /// 全ロケールを揃って固定文言へ戻す退行は拾えない。
+    /// [`shared_messages_have_identical_variables`] only looks at "agreement between locales",
+    /// so it cannot catch a regression that reverts all locales together to fixed text.
     #[test]
     fn service_dependent_messages_reference_their_variable() {
         for locale in locales() {
@@ -1162,10 +1251,10 @@ selected = { $n ->
             for (key, variable) in SERVICE_DEPENDENT_MESSAGES {
                 let variables = entries
                     .get(*key)
-                    .unwrap_or_else(|| panic!("{locale}: {key} が無い"));
+                    .unwrap_or_else(|| panic!("{locale}: {key} is missing"));
                 assert!(
                     variables.contains(*variable),
-                    "{locale}: {key} が {{${variable}}} を参照していない（サービス名が固定文言に戻っている）: {variables:?}"
+                    "{locale}: {key} does not reference {{${variable}}} (the service name has reverted to fixed text): {variables:?}"
                 );
             }
         }
@@ -1176,7 +1265,7 @@ selected = { $n ->
         let reference = catalog_for(REFERENCE_LOCALE).entries;
         assert!(
             !reference.is_empty(),
-            "基準ロケール {REFERENCE_LOCALE} のカタログが空"
+            "the catalog of the reference locale {REFERENCE_LOCALE} is empty"
         );
         for locale in comparison_locales() {
             let target = catalog_for(&locale).entries;
@@ -1192,7 +1281,7 @@ selected = { $n ->
             }
             assert!(
                 mismatches.is_empty(),
-                "{locale} と {REFERENCE_LOCALE} で参照する変数が一致しない\n{}",
+                "the variables referenced differ between {locale} and {REFERENCE_LOCALE}\n{}",
                 mismatches.join("\n")
             );
         }

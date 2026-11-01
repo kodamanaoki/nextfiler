@@ -1,25 +1,27 @@
-//! シェルの「新規作成」テンプレート（`ShellNew`）の列挙と、そこからのファイル生成（#884）。
+//! Enumeration of the shell's "New" templates (`ShellNew`) and file creation from them (#884).
 //!
-//! Explorer の「新規作成」サブメニューは、レジストリ `HKCR\<拡張子>\ShellNew`（および
-//! `HKCR\<拡張子>\<ProgID>\ShellNew`）に登録された値からテンプレートを組み立てている。値の型は
-//! 4 種類あり、本モジュールが扱うのは実体をその場で作れる 3 種類:
+//! Explorer's "New" submenu builds its templates from values registered in the registry at
+//! `HKCR\<extension>\ShellNew` (and `HKCR\<extension>\<ProgID>\ShellNew`). There are four kinds
+//! of values, and this module handles the three whose real entity can be created on the spot:
 //!
-//! | 値名 | 意味 |
+//! | Value name | Meaning |
 //! | --- | --- |
-//! | `NullFile` | 0 バイトのファイルを作る |
-//! | `FileName` | ひな形ファイルをコピーする（`.docx` / `.xlsx` 等） |
-//! | `Data` | `REG_BINARY` のバイト列をそのまま書き出す（`.zip` 等） |
-//! | `Command` | **対象外**。アプリを起動して作らせる方式（`.contact` 等） |
-//! | `Handler` | **対象外**。COM ハンドラーに作らせる方式（`.lnk` / `.library-ms`） |
+//! | `NullFile` | Creates a 0-byte file |
+//! | `FileName` | Copies a template file (`.docx` / `.xlsx`, etc.) |
+//! | `Data` | Writes out the `REG_BINARY` bytes as they are (`.zip`, etc.) |
+//! | `Command` | **Out of scope.** A method that launches an application to create it (`.contact`, etc.) |
+//! | `Handler` | **Out of scope.** A method that has a COM handler create it (`.lnk` / `.library-ms`) |
 //!
-//! `Command` / `Handler` の 2 つは生成そのものを外へ委ねる方式で、生成物の名前もパスもこちらで
-//! 決められない。**同居する `NullFile` を拾って空ファイルを作ってはいけない**——`.lnk` は空だと
-//! ただの壊れたショートカット（`.library-ms` は `Config\NoEmptyFile` で明示的に禁じられている）。
+//! `Command` / `Handler` delegate the creation itself to the outside, and neither the name nor the
+//! path of the created item can be decided here. **Do not pick up a `NullFile` that sits alongside
+//! them and create an empty file** — an empty `.lnk` is just a broken shortcut (`.library-ms` is
+//! explicitly forbidden by `Config\NoEmptyFile`).
 //!
-//! 列挙は `HKCR` 直下の全キー走査を伴うため [`templates`] がプロセス内で 1 回だけ実行して
-//! キャッシュする（右クリックのたびに走らせると数百キーの `RegOpenKeyEx` が UI スレッドに乗る）。
-//! セッション中にアプリを新規インストールしても一覧へ反映されないが、Explorer 自身も同種の
-//! キャッシュを持つため実用上の差は無い。
+//! Enumeration involves scanning all keys directly under `HKCR`, so [`templates`] runs it only
+//! once in the process and caches it (running it on every right-click would put hundreds of
+//! `RegOpenKeyEx` calls on the UI thread). An application newly installed during the session is
+//! not reflected in the list, but Explorer itself has a similar cache, so there is no practical
+//! difference.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::registry::{RegKey, enum_subkeys};
@@ -30,29 +32,35 @@ use windows::core::PCWSTR;
 
 use crate::domain::shell_new::{ShellNewContent, ShellNewTemplate};
 
-/// 登録済みテンプレートの一覧（表示名の昇順）。初回呼び出しでレジストリを走査し、以降は
-/// キャッシュを返す。
+/// The list of registered templates (ascending by display name). The first call scans the
+/// registry, and later calls return the cache.
 pub fn templates() -> &'static [ShellNewTemplate] {
     static CACHE: OnceLock<Vec<ShellNewTemplate>> = OnceLock::new();
     CACHE.get_or_init(enumerate_templates)
 }
 
-/// テンプレートから `dest` を作る。
+/// Creates `dest` from a template.
 ///
-/// **3 種類とも宛先を `create_new` で排他的に確保してから中身を書く**。既存ファイルは上書きしない
-/// （呼び出し側が一意名・プレビューで名前を決めてから渡す規約で、こちらは最後の砦）。`FileName` を
-/// 「`exists` で確かめてから `std::fs::copy`」にすると、確かめてからコピーするまでに他のプロセスが
-/// 作った同名を上書きし、それを自分の生成物として履歴へ載せる（次の Undo がそのファイルをごみ箱へ
-/// 送る。PR#2694 レビュー P2）。
+/// **For all three kinds, the destination is claimed exclusively with `create_new` before the
+/// contents are written.** An existing file is not overwritten (the convention is that the caller
+/// decides the name by a unique name and a preview before handing it over, and this is the last
+/// line of defense). If `FileName` were "check with `exists`, then `std::fs::copy`", a same-named
+/// file that another process created between the check and the copy would be overwritten, and it
+/// would be recorded in the history as our own created item (the next Undo would send that file to
+/// the Recycle Bin; PR#2694 review P2).
 ///
-/// **中身の書き込みに失敗したら、確保した宛先を消してから失敗を返す**。容量不足や SMB の書き込み
-/// エラーで空や途中までのファイルが残ると、呼び出し側は失敗としか知らないので履歴に載らず、取り消せ
-/// ないまま残る（同 P2）。消すのは `create_new` で自分が作ったファイルだけなので、他人の物は消さない。
+/// **If writing the contents fails, the claimed destination is removed before the failure is
+/// returned.** If an empty or partly written file were left by running out of space or an SMB
+/// write error, the caller knows only the failure, so it would not be recorded in the history and
+/// would remain with no way to undo it (the same P2). Only the file we created with `create_new`
+/// is removed, so someone else's file is never removed.
 ///
-/// **消せなかったら、そのことを失敗に添えて返す**（[`TemplateCreateError::left_behind`]）。SMB の
-/// 切断が書き込みと後始末の両方を落とす、削除だけが拒否される場所で容量不足になる、などで作りかけは
-/// 残りうる。呼び出し側はそれを生成物として履歴へ載せる——載せないと変更が履歴から漏れ、全件が
-/// この形で失敗したときに次の Undo が 1 つ前の別の操作を取り消す（PR#2694 レビュー P2 の再指摘）。
+/// **If it could not be removed, that fact is attached to the failure and returned**
+/// ([`TemplateCreateError::left_behind`]). A half-made file can remain, for example when an SMB
+/// disconnect fails both the write and the cleanup, or when space runs out in a place where only
+/// deletion is denied. The caller records it in the history as a created item — if it did not,
+/// the change would leak out of the history, and when every case failed in this form the next Undo
+/// would undo another, earlier operation (the re-raising of PR#2694 review P2).
 pub fn create_from_template(
     template: &ShellNewTemplate,
     dest: &Path,
@@ -64,8 +72,8 @@ pub fn create_from_template(
             create_and_fill(dest, |f| f.write_all(bytes))
         }
         ShellNewContent::FileName(src) => {
-            // テンプレートの読み取りの拒否を書き込みの拒否と取り違えないよう、宛先を作る前に開く
-            // （開けなければ何も作らない）。
+            // Open it before creating the destination so that a denial of reading the template is
+            // not mistaken for a denial of writing (if it cannot be opened, nothing is created).
             let mut input = std::fs::File::open(src).map_err(|e| TemplateCreateError {
                 error: AppError::Io(e),
                 left_behind: false,
@@ -75,12 +83,13 @@ pub fn create_from_template(
     }
 }
 
-/// [`create_from_template`] の失敗。
+/// A failure of [`create_from_template`].
 #[derive(Debug)]
 pub struct TemplateCreateError {
     pub error: AppError,
-    /// 作りかけの宛先を消せずに残したか。真なら宛先は実在しうる（自分が `create_new` で作ったもの）
-    /// ので、呼び出し側は生成物として履歴へ載せる。
+    /// Whether a half-made destination was left because it could not be removed. If true, the
+    /// destination may exist (one we created with `create_new`), so the caller records it in the
+    /// history as a created item.
     pub left_behind: bool,
 }
 
@@ -90,8 +99,8 @@ impl From<TemplateCreateError> for AppError {
     }
 }
 
-/// `dest` を排他的に新規作成し、`fill` で中身を書く。`fill` が失敗したら作ったファイルを消して
-/// その失敗を返す（[`create_from_template`] の doc）。
+/// Creates `dest` exclusively and writes the contents with `fill`. If `fill` fails, the created
+/// file is removed and that failure is returned (the doc of [`create_from_template`]).
 fn create_and_fill(
     dest: &Path,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
@@ -99,14 +108,15 @@ fn create_and_fill(
     create_and_fill_with(dest, fill, |p| std::fs::remove_file(p))
 }
 
-/// [`create_and_fill`] の後始末（`remove`）を差し替えられる本体。後始末の失敗はテストで作り
-/// にくいので、ここを縫い目にする。
+/// The body of [`create_and_fill`] with its cleanup (`remove`) replaceable. A cleanup failure is
+/// hard to produce in a test, so this is made the seam.
 fn create_and_fill_with(
     dest: &Path,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     remove: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), TemplateCreateError> {
-    // 直接の書き込みなので昇格できない。宛先を作る呼び出しのアクセス拒否だけを専用の文言へ写す（#2343）。
+    // This is a direct write, so it cannot be elevated. Only the access denial of the call that
+    // creates the destination is mapped to a dedicated wording (#2343).
     let mut file = std::fs::File::create_new(dest).map_err(|e| TemplateCreateError {
         error: crate::infrastructure::local_filesystem::write_denied::admin_required_or(
             AppError::Io(e),
@@ -120,7 +130,7 @@ fn create_and_fill_with(
             Ok(()) => false,
             Err(remove_err) => {
                 log::warn!(
-                    "テンプレートの書き込みに失敗した生成物を消せませんでした: {} ({remove_err})",
+                    "Could not remove the created item whose template write failed: {} ({remove_err})",
                     dest.display()
                 );
                 true
@@ -135,14 +145,15 @@ fn create_and_fill_with(
 }
 
 // ============================================================
-// レジストリ走査
+// Registry scan
 // ============================================================
 
-/// `HKCR` 直下の拡張子キーを走査してテンプレートを集める。
+/// Scans the extension keys directly under `HKCR` and gathers the templates.
 fn enumerate_templates() -> Vec<ShellNewTemplate> {
     let mut out: Vec<ShellNewTemplate> = Vec::new();
     for ext in enum_subkeys(HKEY_CLASSES_ROOT, "") {
-        // 拡張子キーだけが対象（`.txt`）。ProgID キー（`txtfile`）や CLSID は対象外。
+        // Only extension keys are targets (`.txt`). ProgID keys (`txtfile`) and CLSIDs are out of
+        // scope.
         if !ext.starts_with('.') || ext.len() < 2 {
             continue;
         }
@@ -156,7 +167,8 @@ fn enumerate_templates() -> Vec<ShellNewTemplate> {
             content: found.content,
         });
     }
-    // 同じ拡張子が二重に載ることは無い（キー名は一意）。表示名で並べるとメニューが安定する。
+    // The same extension never appears twice (key names are unique). Sorting by display name keeps
+    // the menu stable.
     out.sort_by(|a, b| {
         a.display_name
             .cmp(&b.display_name)
@@ -165,10 +177,11 @@ fn enumerate_templates() -> Vec<ShellNewTemplate> {
     out
 }
 
-/// 拡張子キー配下から `ShellNew` の中身を探す。
+/// Looks for the contents of `ShellNew` under an extension key.
 ///
-/// 直下（`.txt\ShellNew`）だけでなく **ProgID を挟んだ位置**（`.docx\Word.Document.12\ShellNew`）も
-/// 見る。Office 系はこちらにしか登録しないため、直下だけを見ると主要なテンプレートが出ない。
+/// It looks not only directly under (`.txt\ShellNew`) but also at **a position with a ProgID in
+/// between** (`.docx\Word.Document.12\ShellNew`). The Office family registers only there, so
+/// looking only directly under would leave the main templates out.
 fn find_shell_new_content(ext: &str) -> Option<FoundShellNew> {
     let direct = format!("{ext}\\ShellNew");
     if let Some(content) = read_shell_new_values(&direct) {
@@ -190,29 +203,33 @@ fn find_shell_new_content(ext: &str) -> Option<FoundShellNew> {
         })
 }
 
-/// 見つかった `ShellNew` の在り処と中身。表示名の解決に「どのキーだったか」が要るためまとめて返す。
+/// Where the found `ShellNew` is and its contents. Returned together because resolving the display
+/// name needs to know "which key it was".
 struct FoundShellNew {
     content: ShellNewContent,
-    /// 採用した `ShellNew` キーのパス（`MenuText` / `ItemName` を読む先）。
+    /// The path of the adopted `ShellNew` key (where `MenuText` / `ItemName` are read from).
     key: String,
-    /// ProgID を挟んだ位置で見つかったときのその ProgID（`.zip\CompressedFolder\ShellNew` の
-    /// `CompressedFolder`）。**拡張子の既定 ProgID とは限らない**——`.zip` の既定は第三者アプリに
-    /// 奪われていることがあり、そちらの型名を出すとテンプレートの出所と食い違う。
+    /// The ProgID, when it was found at a position with a ProgID in between (the
+    /// `CompressedFolder` of `.zip\CompressedFolder\ShellNew`). **It is not necessarily the
+    /// default ProgID of the extension** — the default for `.zip` is sometimes taken over by a
+    /// third-party application, and showing that one's type name would disagree with the source
+    /// of the template.
     owner_progid: Option<String>,
 }
 
-/// `ShellNew` キーの値を読んで中身を決める。
+/// Reads the values of a `ShellNew` key and decides the contents.
 ///
-/// `Command` / `Handler` は生成をアプリ・COM ハンドラーに委ねる方式なので、**その ShellNew ごと
-/// 対象外**にする（他の値が同居していても採用しない）。実機の `.lnk` / `.library-ms` は
-/// `Handler` と `NullFile` を併記しており、後者を拾うと壊れた空ファイルができる。
+/// `Command` / `Handler` delegate the creation to an application / a COM handler, so **that whole
+/// ShellNew is out of scope** (it is not adopted even if other values sit alongside). On a real
+/// machine `.lnk` / `.library-ms` list both `Handler` and `NullFile`, and picking up the latter
+/// would produce a broken empty file.
 fn read_shell_new_values(subkey: &str) -> Option<ShellNewContent> {
     let key = RegKey::open(HKEY_CLASSES_ROOT, subkey)?;
     if key.value_exists("Command") || key.value_exists("Handler") {
         return None;
     }
-    // 優先順は「実体のあるひな形 > 埋め込みバイト列 > 空ファイル」。複数登録は稀だが、
-    // より情報量の多い方を採る。
+    // The priority is "a template with a real entity > embedded bytes > an empty file". Multiple
+    // registrations are rare, but the one with more information is adopted.
     if let Some(raw) = key.read_string("FileName")
         && let Some(path) = resolve_template_path(&raw)
     {
@@ -227,19 +244,24 @@ fn read_shell_new_values(subkey: &str) -> Option<ShellNewContent> {
     None
 }
 
-/// メニューに出す種別名を引く。Explorer と同じ順で候補を辿り、どれも引けなければ拡張子から
-/// 組み立てた汎用名（「TXT ファイル」）へ落とす。
+/// Looks up the type name shown in the menu. It follows the candidates in the same order as
+/// Explorer, and if none can be found, falls to a generic name built from the extension ("TXT
+/// File").
 ///
-/// 1. `ShellNew\MenuText` — Explorer がメニューに出す文言そのもの
-/// 2. **テンプレートを登録した ProgID** の型名（`.zip\CompressedFolder` → 「圧縮フォルダー」）
-/// 3. 拡張子の既定 ProgID の型名 — 直下登録（`.ext\ShellNew`）で 2 が無いときはこちら
+/// 1. `ShellNew\MenuText` — the very wording Explorer shows in the menu
+/// 2. The type name of **the ProgID that registered the template** (`.zip\CompressedFolder` →
+///    "Compressed (zipped) Folder")
+/// 3. The type name of the default ProgID of the extension — used when a direct registration
+///    (`.ext\ShellNew`) has no 2
 ///
-/// 型名はどちらの ProgID でも `FriendlyTypeName` → キーの既定値の順に見る。前者は
-/// `@shell32.dll,-30318` 形式の**間接参照**なので [`resolve_indirect_string`] で実体へ解決する
-/// （解決できなければ次の候補へ送る。間接参照のまま画面に出さない）。
+/// For either ProgID the type name is looked up in the order `FriendlyTypeName` → the default
+/// value of the key. The former is an **indirect reference** of the form `@shell32.dll,-30318`, so
+/// it is resolved to the real string by [`resolve_indirect_string`] (if it cannot be resolved it
+/// is sent on to the next candidate; an indirect reference is never shown on screen as it is).
 ///
-/// `ShellNew\ItemName` は**ここでは見ない**。あれは生成物の既定名（[`item_name_for`]）で、
-/// `.zip` では「新しい圧縮された (ZIP) フォルダー」とメニュー向けでない文言が入る。
+/// `ShellNew\ItemName` is **not looked at here**. That is the default name of the created item
+/// ([`item_name_for`]), and for `.zip` it holds a wording not meant for menus,
+/// `新しい圧縮された (ZIP) フォルダー`.
 fn display_name_for(ext: &str, found: &FoundShellNew) -> String {
     if let Some(name) = RegKey::open(HKEY_CLASSES_ROOT, &found.key)
         .and_then(|k| k.read_string("MenuText"))
@@ -260,7 +282,7 @@ fn display_name_for(ext: &str, found: &FoundShellNew) -> String {
     )
 }
 
-/// ProgID の型名（`FriendlyTypeName` → キーの既定値）。
+/// The type name of a ProgID (`FriendlyTypeName` → the default value of the key).
 fn progid_type_name(progid: &str) -> Option<String> {
     let key = RegKey::open(HKEY_CLASSES_ROOT, progid)?;
     key.read_string("FriendlyTypeName")
@@ -271,8 +293,9 @@ fn progid_type_name(progid: &str) -> Option<String> {
         })
 }
 
-/// 生成物の既定名（`ShellNew\ItemName`）を引く。拡張子込みで登録されていることがあるので、
-/// 末尾の拡張子は落として「基底名」に揃える（呼び出し側が拡張子を付け直す）。
+/// Looks up the default name of the created item (`ShellNew\ItemName`). It may be registered
+/// with the extension included, so the trailing extension is dropped to align it to the "base
+/// name" (the caller re-attaches the extension).
 fn item_name_for(found: &FoundShellNew) -> Option<String> {
     let ext = found.key.split('\\').next().unwrap_or_default();
     let raw = RegKey::open(HKEY_CLASSES_ROOT, &found.key)?.read_string("ItemName")?;
@@ -280,9 +303,11 @@ fn item_name_for(found: &FoundShellNew) -> Option<String> {
     (!stem.is_empty()).then_some(stem)
 }
 
-/// `name` の末尾が `ext` ならそれを落とす（大小無視）。落とさない場合は入力をそのまま返す。
+/// If the end of `name` is `ext`, drops it (ignoring case). If nothing is dropped, the input is
+/// returned as it is.
 fn strip_trailing_extension(name: &str, ext: &str) -> String {
-    // 切る位置は文字境界であることを確かめる（非 ASCII の拡張子でバイト数が食い違うと panic する）。
+    // Make sure the cut position is a character boundary (a non-ASCII extension with a mismatched
+    // byte count would panic).
     match name.len().checked_sub(ext.len()) {
         Some(cut)
             if !ext.is_empty()
@@ -295,9 +320,10 @@ fn strip_trailing_extension(name: &str, ext: &str) -> String {
     }
 }
 
-/// `@<dll>,-<id>` 形式の間接参照を実体の文字列へ解決する。`@` で始まらない値はそのまま返す。
-/// 解決できない（リソースが無い・DLL が読めない）場合は `None`——間接参照のまま画面へ出すより、
-/// 呼び出し側で次の候補へ送った方がよい。
+/// Resolves an indirect reference of the form `@<dll>,-<id>` to the real string. A value that does
+/// not start with `@` is returned as it is. If it cannot be resolved (no such resource, the DLL
+/// cannot be read), `None` — it is better for the caller to send it on to the next candidate than
+/// to show the indirect reference on screen as it is.
 fn resolve_indirect_string(raw: &str) -> Option<String> {
     use windows::Win32::UI::Shell::SHLoadIndirectString;
 
@@ -309,7 +335,8 @@ fn resolve_indirect_string(raw: &str) -> Option<String> {
         return Some(raw.to_string());
     }
     let src: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
-    // シェルのリソース文字列はメニュー 1 行に収まる長さ。上限を切っても切り詰まるだけで害は無い。
+    // A shell resource string is short enough to fit one menu line. Capping the length merely
+    // truncates it and does no harm.
     let mut buf = [0u16; 512];
     unsafe {
         SHLoadIndirectString(PCWSTR(src.as_ptr()), &mut buf, None).ok()?;
@@ -319,11 +346,12 @@ fn resolve_indirect_string(raw: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// `FileName` の値をひな形ファイルの実パスへ解決する。
+/// Resolves the value of `FileName` to the real path of the template file.
 ///
-/// 値は「ファイル名だけ」（`winword.doc`）で登録されるのが通例で、実体は `%SystemRoot%\ShellNew`
-/// 配下にある。絶対パスや環境変数入りで登録されている場合もあるため、展開してから判断する。
-/// 実在しないひな形は列挙時点で捨てる（メニューに出してから作成で失敗するより良い）。
+/// The value is usually registered as "a file name only" (`winword.doc`), and the real entity is
+/// under `%SystemRoot%\ShellNew`. It may also be registered as an absolute path or with
+/// environment variables, so it is expanded before judging. A template that does not exist is
+/// discarded at enumeration time (better than showing it in the menu and failing at creation).
 fn resolve_template_path(raw: &str) -> Option<PathBuf> {
     let expanded = expand_env(raw);
     let candidate = PathBuf::from(&expanded);
@@ -335,14 +363,16 @@ fn resolve_template_path(raw: &str) -> Option<PathBuf> {
     under_shell_new.is_file().then_some(under_shell_new)
 }
 
-/// `%VAR%` を展開する。未定義の変数は `%VAR%` のまま残す（`ExpandEnvironmentStringsW` と同じ規則）。
+/// Expands `%VAR%`. An undefined variable is left as `%VAR%` (the same rule as
+/// `ExpandEnvironmentStringsW`).
 pub(crate) fn expand_env(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(open) = rest.find('%') {
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
-        // 対になる `%` が無ければ以降は素通し（`50%` のような文字列を壊さない）。
+        // If there is no matching `%`, the rest passes through (so a string like `50%` is not
+        // broken).
         let Some(close) = after.find('%') else {
             out.push_str(&rest[open..]);
             return out;
@@ -366,8 +396,8 @@ pub(crate) fn expand_env(s: &str) -> String {
 mod tests {
     use super::*;
 
-    /// テンプレート（`FileName`）が読めないときの失敗は、書き込みのアクセス拒否ではないので
-    /// `WriteAccessDenied` に写さず、生の `Io` のまま返ること（#2343）。
+    /// A failure to read the template (`FileName`) is not a write access denial, so it must not be
+    /// mapped to `WriteAccessDenied` and must be returned as a raw `Io` (#2343).
     #[test]
     fn unreadable_file_name_template_is_not_write_access_denied() {
         let dir = tempfile::tempdir().unwrap();
@@ -379,7 +409,7 @@ mod tests {
         };
         let dest = dir.path().join("new.t");
         let err = create_from_template(&template, &dest).expect_err(
-            "読めないテンプレート（ディレクトリは File::open がアクセス拒否 5 になる）",
+            "unreadable template (File::open on a directory fails with access denied 5)",
         );
         assert!(
             matches!(&err.error, AppError::Io(e) if e.raw_os_error() == Some(5)),
@@ -388,43 +418,51 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    /// 実レジストリの列挙が不変条件を満たすこと。件数や特定の拡張子の有無は環境
-    /// （インストール済みアプリ）に依存するため主張しない。
+    /// The enumeration of the real registry satisfies the invariants. The count and the presence of
+    /// a specific extension depend on the environment (installed applications), so they are not
+    /// asserted.
     #[test]
     fn enumerated_templates_are_well_formed() {
         for t in templates() {
             assert!(
                 t.extension.starts_with('.') && t.extension.len() >= 2,
-                "拡張子キーだけを拾う: {:?}",
+                "only extension keys are picked up: {:?}",
                 t.extension
             );
-            assert!(!t.display_name.is_empty(), "種別名が空: {:?}", t.extension);
+            assert!(
+                !t.display_name.is_empty(),
+                "type name is empty: {:?}",
+                t.extension
+            );
             if let ShellNewContent::FileName(p) = &t.content {
                 assert!(
                     p.is_absolute(),
-                    "ひな形は解決済みの絶対パス: {}",
+                    "the template is a resolved absolute path: {}",
                     p.display()
                 );
             }
         }
     }
 
-    /// 生成を外部へ委ねる `Handler` / `Command` 型は列挙に載せないこと。
+    /// The `Handler` / `Command` kinds that delegate creation to the outside must not be in the
+    /// enumeration.
     ///
-    /// `.lnk` と `.library-ms` は Windows 標準の `Handler` 型で、`NullFile` を**併記している**。
-    /// 値の有無だけで拾うと「空の壊れたショートカット」を作るテンプレートがメニューに並ぶ
-    /// （実機のレジストリで確認した実際の落とし穴）。
+    /// `.lnk` and `.library-ms` are the standard Windows `Handler` kind and **also list**
+    /// `NullFile`. Picking up by the mere presence of a value would line up in the menu a template
+    /// that creates "an empty, broken shortcut" (a real pitfall confirmed in the registry of a
+    /// real machine).
     #[test]
     fn handler_backed_extensions_are_excluded() {
         for ext in [".lnk", ".library-ms", ".contact"] {
             assert!(
                 !templates().iter().any(|t| t.extension == ext),
-                "{ext} は Handler / Command 型なので載せない"
+                "{ext} is a Handler / Command kind, so it is not listed"
             );
         }
     }
 
-    /// `ItemName` に拡張子が含まれていても基底名へ揃えること（付け直しで二重にならない）。
+    /// Even if `ItemName` includes the extension, it is aligned to the base name (so it does not
+    /// double up on re-attaching).
     #[test]
     fn strip_trailing_extension_trims_only_matching_suffix() {
         let cases = [
@@ -432,9 +470,10 @@ mod tests {
             ("新しいフォルダー.ZIP", ".zip", "新しいフォルダー"),
             ("新しいフォルダー", ".zip", "新しいフォルダー"),
             ("archive.tar.gz", ".gz", "archive.tar"),
-            // 拡張子が空なら何も落とさない。
+            // Nothing is dropped if the extension is empty.
             ("名前", "", "名前"),
-            // 末尾がマルチバイトで、切る位置が文字境界にならない場合も壊れない。
+            // It does not break even when the end is multibyte and the cut position is not a
+            // character boundary.
             ("あ", ".z", "あ"),
         ];
         for (name, ext, expected) in cases {
@@ -446,24 +485,25 @@ mod tests {
         }
     }
 
-    /// キャッシュが同じ実体を返すこと（右クリックのたびに走査しない）。
+    /// The cache returns the same real entity (no scan on every right-click).
     #[test]
     fn templates_are_cached() {
         assert!(std::ptr::eq(templates(), templates()));
     }
 
-    /// `%VAR%` を含まない文字列はそのまま返り、含む場合は展開される。
+    /// A string that contains no `%VAR%` is returned as it is, and one that does is expanded.
     #[test]
     fn expand_env_expands_only_when_needed() {
         assert_eq!(expand_env("winword.doc"), "winword.doc");
         let expanded = expand_env("%SystemRoot%\\ShellNew");
         assert!(
             !expanded.contains('%'),
-            "環境変数が展開されていない: {expanded}"
+            "environment variable was not expanded: {expanded}"
         );
     }
 
-    /// 実在しないひな形は捨てる（メニューに出してから作成で失敗させない）。
+    /// A template that does not exist is discarded (so it is not shown in the menu and then made to
+    /// fail at creation).
     #[test]
     fn resolve_template_path_rejects_missing_file() {
         assert_eq!(resolve_template_path("no-such-template-file.xyz"), None);
@@ -473,7 +513,7 @@ mod tests {
         );
     }
 
-    /// 実在する絶対パスはそのまま採る。
+    /// An existing absolute path is adopted as it is.
     #[test]
     fn resolve_template_path_accepts_existing_absolute_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -485,7 +525,7 @@ mod tests {
         );
     }
 
-    /// 3 種類の中身がそれぞれ意図どおりのファイルを作ること。
+    /// Each of the three kinds of contents creates the intended file.
     #[test]
     fn create_from_template_writes_expected_content() {
         let dir = tempfile::tempdir().unwrap();
@@ -514,7 +554,8 @@ mod tests {
         }
     }
 
-    /// 既存ファイルは上書きしない（一意名の解決は呼び出し側の責務で、こちらは最後の砦）。
+    /// An existing file is not overwritten (resolving a unique name is the caller's responsibility,
+    /// and this is the last line of defense).
     #[test]
     fn create_from_template_never_overwrites() {
         let dir = tempfile::tempdir().unwrap();
@@ -539,8 +580,10 @@ mod tests {
         }
     }
 
-    /// 中身の書き込みに失敗したら、作りかけの宛先を消して失敗を返す（PR#2694 レビュー P2）。
-    /// 残すと呼び出し側は失敗としか知らず、履歴に載らない空／途中までのファイルが取り消せずに残る。
+    /// If writing the contents fails, the half-made destination is removed and the failure is
+    /// returned (PR#2694 review P2). If it were left, the caller would know only the failure, and
+    /// an empty / partly written file that is not in the history would remain with no way to undo
+    /// it.
     #[test]
     fn create_and_fill_removes_the_file_when_writing_fails() {
         use std::io::Write;
@@ -550,13 +593,16 @@ mod tests {
             f.write_all(b"half")?;
             Err(std::io::Error::other("disk full"))
         });
-        let err = result.expect_err("書き込みの失敗を返すべき");
-        assert!(!err.left_behind, "消せたので残していない");
-        assert!(!dest.exists(), "書きかけのファイルが残ってはならない");
+        let err = result.expect_err("should return the write failure");
+        assert!(
+            !err.left_behind,
+            "it was removed, so nothing is left behind"
+        );
+        assert!(!dest.exists(), "a half-written file must not remain");
     }
 
-    /// 後始末の削除まで失敗したら、作りかけを残したことを失敗に添える（呼び出し側が履歴へ載せる。
-    /// PR#2694 レビュー P2 の再指摘）。
+    /// If even the cleanup deletion fails, the fact that the half-made file was left is attached
+    /// to the failure (the caller records it in the history; the re-raising of PR#2694 review P2).
     #[test]
     fn create_and_fill_reports_a_file_it_could_not_remove() {
         use std::io::Write;
@@ -570,15 +616,19 @@ mod tests {
             },
             |_| Err(std::io::Error::other("delete denied")),
         )
-        .expect_err("書き込みの失敗を返すべき");
-        assert!(err.left_behind, "消せなかったことを返すべき");
+        .expect_err("should return the write failure");
+        assert!(
+            err.left_behind,
+            "should report that it could not be removed"
+        );
         assert!(
             dest.exists(),
-            "実際に残っている（だから履歴へ載せる必要がある）"
+            "it really remains (that is why it must be recorded in the history)"
         );
     }
 
-    /// 宛先が既にあれば `fill` を呼ばずに失敗し、既存を消さない（作っていない物は後始末しない）。
+    /// If the destination already exists, it fails without calling `fill` and does not remove the
+    /// existing one (what we did not create is not cleaned up).
     #[test]
     fn create_and_fill_leaves_an_existing_file_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -590,11 +640,12 @@ mod tests {
             Err(std::io::Error::other("unreachable"))
         });
         assert!(result.is_err());
-        assert!(!called, "既存なら中身を書きに行かない");
+        assert!(!called, "if it exists, the contents are not written");
         assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
     }
 
-    /// `FileName` のテンプレートが読めなければ、宛先を作らずに失敗する（空のファイルを残さない）。
+    /// If the `FileName` template cannot be read, it fails without creating the destination (no
+    /// empty file is left).
     #[test]
     fn unreadable_file_name_template_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();

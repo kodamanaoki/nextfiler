@@ -1,10 +1,12 @@
-//! テスト用のインメモリ接続 provider（#890）。
+//! An in-memory connection provider for tests (#890).
 //!
-//! 実ネットワーク・実プロトコルに依存せず、[`ConnectionPool`](super::ConnectionPool) /
-//! [`ConnectionFileSystem`](super::ConnectionFileSystem) の機構
-//! （遅延接続・セッション再利用・切断検出＋再接続・ストリーミング列挙・read/write・cancel）を
-//! 検証するための最小実装。共有インメモリツリー [`MockRemote`] を [`MockConnectionProvider`] が
-//! 操作し、[`MockRemote::kill_session`] で「セッション断」を任意に注入できる。
+//! A minimal implementation for verifying the mechanisms of
+//! [`ConnectionPool`](super::ConnectionPool) /
+//! [`ConnectionFileSystem`](super::ConnectionFileSystem) (lazy connection, session reuse,
+//! disconnect detection + reconnection, streaming listing, read/write, cancel) without depending on
+//! a real network or a real protocol. [`MockConnectionProvider`] operates on the shared in-memory
+//! tree [`MockRemote`], and a "session drop" can be injected at will with
+//! [`MockRemote::kill_session`].
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
@@ -18,26 +20,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// インメモリのエントリ（ディレクトリ or ファイル本体）。
+/// An in-memory entry (a directory or a file body).
 #[derive(Clone)]
 enum Entry {
     Dir,
     File(Vec<u8>),
 }
 
-/// テストが共有するインメモリ・リモートエンドポイント（Arc 共有・`Clone` で状態を共有）。
+/// The in-memory remote endpoint that tests share (shared through an Arc; `Clone` shares the
+/// state).
 #[derive(Clone)]
 pub struct MockRemote {
     connects: Arc<AtomicUsize>,
-    /// 立っていると `connect` が接続拒否（`ConnectionRefused`）で失敗する（#2139）。
+    /// When set, `connect` fails with a connection refusal (`ConnectionRefused`) (#2139).
     refuse_connections: Arc<AtomicBool>,
-    /// 立っていると、パスの各段を大小を無視して実在の綴りへ寄せる（Windows ホストの SFTP /
-    /// FTP サーバーの代役、#2804）。
+    /// When set, each level of a path is snapped to the real spelling ignoring case (a stand-in for
+    /// SFTP / FTP servers on Windows hosts, #2804).
     case_insensitive: Arc<AtomicBool>,
     tree: Arc<Mutex<BTreeMap<String, Entry>>>,
 }
 
-/// パスを正規化キー（`/` 区切り・末尾スラッシュ除去）へ変換する。
+/// Converts a path into a normalized key (`/`-separated, trailing slash removed).
 fn key(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if s.len() > 1 {
@@ -49,7 +52,7 @@ fn key(path: &Path) -> String {
     }
 }
 
-/// キーの親キー（ルートは親なし）。
+/// The parent key of a key (the root has no parent).
 fn parent_key(k: &str) -> Option<String> {
     if k == "/" {
         return None;
@@ -61,7 +64,7 @@ fn parent_key(k: &str) -> Option<String> {
     }
 }
 
-/// キー配下に `name` を連結したキー（ルート直下の二重スラッシュを避ける）。
+/// The key with `name` joined under a key (avoids a double slash directly under the root).
 fn join_key(dir: &str, name: &str) -> String {
     if dir == "/" {
         format!("/{name}")
@@ -70,13 +73,13 @@ fn join_key(dir: &str, name: &str) -> String {
     }
 }
 
-/// キーの末尾セグメント（表示名）。
+/// The last segment of a key (the display name).
 fn base_name(k: &str) -> String {
     k.rsplit('/').next().unwrap_or(k).to_string()
 }
 
 impl MockRemote {
-    /// 指定ディレクトリ群を持つリモートを作る。
+    /// Creates a remote that has the specified directories.
     pub fn with_dirs(dirs: &[&str]) -> Self {
         let mut tree = BTreeMap::new();
         for d in dirs {
@@ -90,26 +93,30 @@ impl MockRemote {
         }
     }
 
-    /// 以後の `connect` を接続拒否で失敗させる（サーバー停止・瞬断の代役、#2139）。
-    /// `kill_session` と違い再接続でも回復しないので、「読み口の失敗」を FS の外から作れる。
+    /// Makes later `connect`s fail with a connection refusal (a stand-in for a server down or a
+    /// momentary drop, #2139). Unlike `kill_session` it does not recover even on reconnection, so a
+    /// "failure on the read side" can be made from outside the FS.
     pub fn refuse_connections(&self) {
         self.refuse_connections.store(true, Ordering::SeqCst);
     }
 
-    /// 大小を区別しないサーバーにする（#2804）。以後の操作は、各段を実在の綴りへ寄せてから
-    /// 引く（無い段は書かれたまま）。列挙は実在の綴りを返す——`realpath` が入力どおりの綴りを
-    /// 返す実サーバー（OpenSSH + drvfs）と同じく、実表記を知る手段は列挙だけ。
+    /// Makes it a server that does not distinguish case (#2804). Later operations snap each level
+    /// to the real spelling before looking it up (a level that does not exist stays as written).
+    /// Listing returns the real spelling — as with a real server where `realpath` returns the
+    /// spelling as input (OpenSSH + drvfs), listing is the only way to learn the real spelling.
     pub fn make_case_insensitive(&self) {
         self.case_insensitive.store(true, Ordering::SeqCst);
     }
 
-    /// `path` を木のキーへ変換する。大小を区別しないなら各段を実在の綴りへ寄せる。
+    /// Converts `path` into a key of the tree. If case is not distinguished, each level is snapped
+    /// to the real spelling.
     fn key_of(&self, path: &Path) -> String {
         self.fold(key(path))
     }
 
-    /// キー `k` の各段を、大小を無視して実在の綴りへ寄せる（区別するサーバーではそのまま）。
-    /// 同じ綴りがあればそれを優先し、無ければ大小だけ違う実在の項目、それも無ければ書かれたまま。
+    /// Snaps each level of key `k` to the real spelling ignoring case (unchanged on a server that
+    /// distinguishes case). The same spelling takes priority if there is one, otherwise a real item
+    /// that differs only in case, and otherwise it stays as written.
     fn fold(&self, k: String) -> String {
         if !self.case_insensitive.load(Ordering::SeqCst) {
             return k;
@@ -133,12 +140,12 @@ impl MockRemote {
         resolved
     }
 
-    /// 接続確立回数のカウンタ（テストが `.load()` で観測する）。
+    /// The counter of connection establishments (tests observe it with `.load()`).
     pub fn connect_count(&self) -> Arc<AtomicUsize> {
         self.connects.clone()
     }
 
-    /// ファイルを投入する。
+    /// Puts in a file.
     pub fn put_file(&self, path: &str, bytes: &[u8]) {
         self.tree
             .lock()
@@ -146,7 +153,7 @@ impl MockRemote {
             .insert(key(Path::new(path)), Entry::File(bytes.to_vec()));
     }
 
-    /// ディレクトリを投入する。
+    /// Puts in a directory.
     pub fn put_dir(&self, path: &str) {
         self.tree
             .lock()
@@ -154,7 +161,7 @@ impl MockRemote {
             .insert(key(Path::new(path)), Entry::Dir);
     }
 
-    /// ファイル本体を読む（存在しない／ディレクトリなら `None`）。
+    /// Reads a file body (`None` if it does not exist or is a directory).
     pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
         let k = self.key_of(Path::new(path));
         match self.tree.lock().unwrap().get(&k) {
@@ -163,32 +170,37 @@ impl MockRemote {
         }
     }
 
-    /// セッションを「切断」状態にする（以後そのセッション上の操作は切断エラーを返す）。
+    /// Puts a session into the "disconnected" state (operations on that session afterwards return a
+    /// disconnect error).
     pub fn kill_session(&self, session: &MockSession) {
         session.alive.store(false, Ordering::SeqCst);
     }
 
-    /// セッションを「再利用不可」にする（切断はしないので操作は通る。プールは返却時に閉じる）。
+    /// Makes a session "not reusable" (it does not disconnect, so operations go through; the pool
+    /// closes it on return).
     pub fn spoil_session(&self, session: &MockSession) {
         session.reusable.store(false, Ordering::SeqCst);
     }
 }
 
-/// 確立済みセッション。`alive` が false になると切断扱い。
+/// An established session. It is treated as disconnected once `alive` becomes false.
 pub struct MockSession {
     alive: Arc<AtomicBool>,
-    /// false のとき `is_reusable` が false を返す（`spoil_session`）。
+    /// When false, `is_reusable` returns false (`spoil_session`).
     reusable: Arc<AtomicBool>,
 }
 
-/// インメモリ接続 provider。
+/// The in-memory connection provider.
 pub struct MockConnectionProvider {
     remote: MockRemote,
-    /// 排他的作成を宣言するか（既定 false）。true のとき `create_file` も既存を拒否する。
+    /// Whether it declares exclusive creation (default false). When true, `create_file` also
+    /// rejects an existing file.
     exclusive_create: bool,
-    /// 同一インスタンス内の転送で出所を先に閉じることを宣言するか（既定 false。#2796）。
+    /// Whether it declares that the source is closed first in a transfer within the same instance
+    /// (default false; #2796).
     needs_source_closed: bool,
-    /// `canonicalize` の結果の差し込み口（パス文字列 -> 結果。未登録は `None`。#2805）。
+    /// The injection point for the result of `canonicalize` (path string -> result; unregistered is
+    /// `None`; #2805).
     canonical: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
 }
 
@@ -202,7 +214,7 @@ impl MockConnectionProvider {
         }
     }
 
-    /// `canonicalize(path)` が `result` を返すようにする（#2805。未登録は `None`）。
+    /// Makes `canonicalize(path)` return `result` (#2805; unregistered is `None`).
     pub fn with_canonical(self, path: &str, result: Option<PathBuf>) -> Self {
         self.canonical
             .lock()
@@ -211,19 +223,21 @@ impl MockConnectionProvider {
         self
     }
 
-    /// `needs_source_closed_before_write` を宣言する provider にする（WPD 相当。#2796）。
+    /// Makes it a provider that declares `needs_source_closed_before_write` (equivalent to WPD;
+    /// #2796).
     pub fn with_needs_source_closed_before_write(mut self) -> Self {
         self.needs_source_closed = true;
         self
     }
 
-    /// 排他的作成を宣言し、`create_file` も既存を拒否する provider にする（宣言と実装を一致させる）。
+    /// Makes it a provider that declares exclusive creation and also rejects an existing file in
+    /// `create_file` (the declaration and the implementation are made to match).
     pub fn with_exclusive_create(mut self) -> Self {
         self.exclusive_create = true;
         self
     }
 
-    /// セッションが生きていることを確認する（死んでいれば切断エラー）。
+    /// Confirms that the session is alive (a disconnect error if it is dead).
     fn check_alive(session: &MockSession) -> Result<(), AppError> {
         if session.alive.load(Ordering::SeqCst) {
             Ok(())
@@ -386,8 +400,9 @@ impl ConnectionProvider for MockConnectionProvider {
         Self::check_alive(session)?;
         let tk = self.remote.key_of(target);
         let parent = parent_key(&tk).unwrap_or_else(|| "/".to_string());
-        // 新しい名前は寄せない。大小を区別しないサーバーでも、大小だけ違う名前への改名は綴りを
-        // 変える（Windows の改名と同じ）。親は `tk` が既に実在の綴りへ寄せてある。
+        // Do not snap the new name. Even on a server that does not distinguish case, a rename to a
+        // name that differs only in case changes the spelling (same as a rename on Windows). The
+        // parent has already been snapped to the real spelling by `tk`.
         let nk = join_key(&parent, new_name);
         let mut tree = self.remote.tree.lock().unwrap();
         let entry = tree.remove(&tk).ok_or(AppError::PathNotFound(tk))?;
@@ -399,7 +414,7 @@ impl ConnectionProvider for MockConnectionProvider {
         Self::check_alive(session)?;
         let k = self.remote.key_of(path);
         let mut tree = self.remote.tree.lock().unwrap();
-        // サブツリーごと削除する（ディレクトリ配下も消す）。
+        // Delete the whole subtree (also removes what is under a directory).
         let prefix = format!("{k}/");
         tree.retain(|entry_key, _| entry_key != &k && !entry_key.starts_with(&prefix));
         Ok(())
@@ -506,13 +521,13 @@ impl ConnectionProvider for MockConnectionProvider {
     }
 
     fn supports_native_transfer(&self) -> bool {
-        // copy_one / move_one を実装しているため native 転送を opt-in する。
+        // It implements copy_one / move_one, so it opts into native transfer.
         true
     }
 }
 
-/// リースで 1 本のセッションを占有するリーダー（占有ストリーミングの検証用）。
-/// drop で `_lease` が drop され、健全なセッションはプールへ返る。
+/// A reader that occupies one session through a lease (for verifying occupying streaming).
+/// On drop `_lease` is dropped, and a healthy session returns to the pool.
 struct MockReader {
     _lease: SessionLease<MockSession>,
     cursor: Cursor<Vec<u8>>,
@@ -524,8 +539,8 @@ impl Read for MockReader {
     }
 }
 
-/// リースで 1 本のセッションを占有するライター。flush / drop でリモートへコミットする。
-/// cancel（I/O 失敗）時はリースを poison してセッションをプールへ返さない。
+/// A writer that occupies one session through a lease. It commits to the remote on flush / drop.
+/// On cancel (an I/O failure) it poisons the lease and does not return the session to the pool.
 struct MockWriter {
     lease: SessionLease<MockSession>,
     remote: MockRemote,
@@ -558,7 +573,7 @@ impl Write for MockWriter {
             .map(|c| c.load(Ordering::Relaxed))
             .unwrap_or(false)
         {
-            // I/O 失敗扱い: 壊れた（中途）セッションをプールへ返さない。
+            // Treated as an I/O failure: do not return the broken (halfway) session to the pool.
             self.lease.poison();
             return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
         }
@@ -577,7 +592,7 @@ impl Write for MockWriter {
 
 impl Drop for MockWriter {
     fn drop(&mut self) {
-        // flush されずに drop された場合もコミットする。
+        // Commit also when dropped without being flushed.
         self.commit();
     }
 }

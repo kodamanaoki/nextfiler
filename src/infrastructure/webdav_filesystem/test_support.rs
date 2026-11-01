@@ -1,38 +1,40 @@
-//! WebDAV のテスト用ヘルパー（テストビルドのみ）。
+//! Test helpers for WebDAV (test builds only).
 //!
-//! `client` と `transfer` の双方が mockito のモックサーバーへ向いたクライアントを必要とする。
-//! 構築引数（証明書 TOFU ストア・タイムアウト・[`CertMode`]）を 1 箇所に置き、
-//! 片方だけ前提がずれるのを防ぐ。
+//! Both `client` and `transfer` need a client pointed at a mockito mock server. The construction
+//! arguments (the certificate TOFU store, the timeouts and the [`CertMode`]) are kept in one place
+//! so that the assumptions of only one of them cannot drift.
 
 use crate::infrastructure::cert_tofu::{CapturedCert, CertMode, CertStatus, TrustedCertsStore};
 use crate::infrastructure::webdav_filesystem::client::WebDavClient;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// mockito のモックサーバーへ向いた平文（`webdav://`）クライアントを作る。
+/// Builds a plain-text (`webdav://`) client pointed at a mockito mock server.
 ///
-/// 平文のため TLS / TOFU は絡まない（`trusted_certs` は使われない）。
+/// Being plain text, it involves neither TLS nor TOFU (`trusted_certs` is not used).
 pub(crate) fn mock_client(server: &mockito::Server) -> WebDavClient {
     mock_client_with_password(server, Some("secret"))
 }
 
-/// 資格情報を持たない（匿名）クライアント。`Authorization` を一切送らない経路の検証用。
+/// A client without credentials (anonymous). For verifying the route that sends no `Authorization`
+/// at all.
 pub(crate) fn anonymous_mock_client(server: &mockito::Server) -> WebDavClient {
     mock_client_with_password(server, None)
 }
 
-/// 実在しない HTTPS 接続先へ向いた（＝接続はしない）クライアント。`davs://` でだけ変わる
-/// 判断を、TLS サーバーを立てずに検証するためのもの。
+/// A client pointed at a nonexistent HTTPS destination (i.e. it never connects). It exists to
+/// verify decisions that change only for `davs://` without standing up a TLS server.
 pub(crate) fn secure_client(host: &str, port: u16) -> WebDavClient {
     secure_client_with_password(host, port, Some("secret"))
 }
 
-/// [`secure_client`] に、TLS ハンドシェイクの捕捉結果を差し込んだもの（#1035）。
+/// [`secure_client`] with the captured result of a TLS handshake plugged in (#1035).
 ///
-/// `platform_trusted` は「Windows 証明書ストアで検証できた証明書か」。TLS サーバーを立てずに
-/// `davs://` の分岐だけを確かめるためのもので、TOFU の照合結果は接続が成立した状態に合わせて
-/// [`CertStatus::Match`] にしておく。`password` が `None` なら匿名接続（Office 直リンクを
-/// 出しうるのは匿名のときだけ）。
+/// `platform_trusted` is "whether the certificate could be verified by the Windows certificate
+/// store". It exists only to check the `davs://` branches without standing up a TLS server, and
+/// the TOFU check result is set to [`CertStatus::Match`] to match the state in which the
+/// connection was established. A `password` of `None` means an anonymous connection (only an
+/// anonymous one can produce a direct Office link).
 pub(crate) fn secure_client_with_platform_trust(
     host: &str,
     port: u16,

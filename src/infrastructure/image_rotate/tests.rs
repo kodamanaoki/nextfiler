@@ -5,7 +5,8 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICJpegYCrCbSubsamplingOption,
 };
 
-/// 画素の並びが場所ごとに違う（回転の向きを取り違えると一致しない）、ほどほどに滑らかな絵。
+/// A moderately smooth picture whose pixel arrangement differs from place to place (mixing up the
+/// direction of rotation would not match).
 fn pattern_bgr(w: u32, h: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -18,7 +19,7 @@ fn pattern_bgr(w: u32, h: u32) -> Vec<u8> {
     v
 }
 
-/// WIC で画像を作る。`subsampling` は JPEG のときだけ使う。
+/// Creates an image with WIC. `subsampling` is used only for JPEG.
 fn encode(
     container: &GUID,
     w: u32,
@@ -50,7 +51,7 @@ fn jpeg(w: u32, h: u32, s: WICJpegYCrCbSubsamplingOption) -> Vec<u8> {
     encode(&GUID_ContainerFormatJpeg, w, h, Some(s))
 }
 
-/// 32bpp BGRA へ復号した画素。
+/// Pixels decoded to 32bpp BGRA.
 struct Pixels {
     w: u32,
     h: u32,
@@ -87,7 +88,7 @@ fn decode(bytes: &[u8]) -> Pixels {
     }
 }
 
-/// メモリ上で時計回りに 90 度回した画素（期待値）。
+/// Pixels rotated 90 degrees clockwise in memory (the expected value).
 fn rotated_cw(p: &Pixels) -> Pixels {
     let (w, h) = (p.w, p.h);
     let mut out = vec![0u8; p.bgra.len()];
@@ -113,7 +114,8 @@ fn rotated(p: &Pixels, turn: QuarterTurn) -> Pixels {
     }
 }
 
-/// 色チャンネルの最大差。寸法が違えば `u8::MAX + 1` 相当の大きな値。
+/// The maximum difference of the color channels. If the dimensions differ, a large value equivalent
+/// to `u8::MAX + 1`.
 fn max_diff(a: &Pixels, b: &Pixels) -> u32 {
     if (a.w, a.h) != (b.w, b.h) {
         return 1000;
@@ -134,8 +136,9 @@ fn rotate_ok(bytes: &[u8], turn: QuarterTurn, mode: RotateMode) -> (Vec<u8>, boo
     }
 }
 
-/// 無劣化の経路を通っていること。回して逆へ回すと、復号した画素が元と**完全に**一致する
-/// （再エンコードに落ちると往復で数十ずれる。#2016 の実測）。サンプリング 3 種 × 向き 2 種。
+/// The lossless route is taken. Rotating and then rotating back makes the decoded pixels match the
+/// original **exactly** (if it fell to re-encoding, the round trip would be off by tens; measured
+/// in #2016). 3 kinds of sampling × 2 directions.
 #[test]
 fn aligned_jpeg_round_trip_is_pixel_exact() {
     let _com = ComScope::new();
@@ -151,7 +154,8 @@ fn aligned_jpeg_round_trip_is_pixel_exact() {
             assert!(!reencoded);
             let mid = decode(&once);
             assert_eq!((mid.w, mid.h), (h, w), "{w}x{h} {turn:?}");
-            // 向きの取り違えを捕まえる（無劣化でも IDCT の丸めで数階調はずれる）。
+            // Catches a mix-up of direction (even when lossless, the IDCT rounding is off by a few
+            // levels).
             assert!(
                 max_diff(&mid, &rotated(&before, turn)) <= 8,
                 "{w}x{h} {turn:?}"
@@ -162,8 +166,10 @@ fn aligned_jpeg_round_trip_is_pixel_exact() {
     }
 }
 
-/// 回す向きに関わる辺だけが揃っていれば無劣化（右回転は高さ、左回転は幅）。もう一方の辺が
-/// 揃っていなくても、往復で画素が完全に一致する（セルフレビュー M2: 規則を WIC の実挙動で固定）。
+/// It is lossless if only the side that matters for the direction of rotation is aligned (the
+/// height for a right rotation, the width for a left rotation). Even if the other side is not
+/// aligned, the pixels match exactly after a round trip (self-review M2: the rule is pinned by the
+/// real behavior of WIC).
 #[test]
 fn half_aligned_jpeg_round_trip_is_pixel_exact() {
     let _com = ComScope::new();
@@ -175,7 +181,7 @@ fn half_aligned_jpeg_round_trip_is_pixel_exact() {
         let (once, reencoded) = rotate_ok(&original, turn, RotateMode::LosslessOnly);
         assert!(!reencoded);
         let (back, reencoded) = rotate_ok(&once, turn.inverse(), RotateMode::LosslessOnly);
-        assert!(!reencoded, "逆回転も無劣化で回せる寸法になる（{w}x{h}）");
+        assert!(!reencoded, "the reverse also rotates losslessly ({w}x{h})");
         assert_eq!(
             max_diff(&decode(&back), &decode(&original)),
             0,
@@ -184,7 +190,8 @@ fn half_aligned_jpeg_round_trip_is_pixel_exact() {
     }
 }
 
-/// 右回転は高さ、左回転は幅が MCU の倍数でないと、無劣化では回さない。
+/// Unless the height (right rotation) or the width (left rotation) is a multiple of the MCU, it is
+/// not rotated losslessly.
 #[test]
 fn unaligned_jpeg_needs_reencode_unless_allowed() {
     let _com = ComScope::new();
@@ -193,20 +200,21 @@ fn unaligned_jpeg_needs_reencode_unless_allowed() {
         rotate_bytes(&original, QuarterTurn::Clockwise, RotateMode::LosslessOnly).unwrap(),
         Encoded::NeedsReencode
     ));
-    // 幅は揃っているので左回転は無劣化で回る。
+    // The width is aligned, so a left rotation is lossless.
     let (_, reencoded) = rotate_ok(
         &original,
         QuarterTurn::CounterClockwise,
         RotateMode::LosslessOnly,
     );
     assert!(!reencoded);
-    // 許せば再エンコードで回り、そう報告する。
+    // If allowed, it rotates by re-encoding and reports so.
     let (bytes, reencoded) =
         rotate_ok(&original, QuarterTurn::Clockwise, RotateMode::AllowReencode);
     assert!(reencoded);
     let after = decode(&bytes);
     assert_eq!((after.w, after.h), (97, 160));
-    // 再エンコードなので一致はしないが、向きは合っている（逆向きとの差のほうがずっと大きい）。
+    // It is re-encoded, so it does not match, but the direction is right (the difference from the
+    // opposite direction is much larger).
     let right = max_diff(&after, &rotated_cw(&decode(&original)));
     let wrong = max_diff(
         &after,
@@ -217,8 +225,8 @@ fn unaligned_jpeg_needs_reencode_unless_allowed() {
 
 // ─── EXIF ────────────────────────────────────────────────────────────────
 
-/// `IFD0（Orientation・Exif IFD へのポインタ）/ Exif IFD（PixelX/YDimension）/ IFD1（埋め込み
-/// サムネイル）` を持つ APP1 を手で組む（WIC のエンコーダーはサムネイルを書けない）。
+/// Hand-builds an APP1 that has `IFD0 (Orientation, a pointer to the Exif IFD) / Exif IFD
+/// (PixelX/YDimension) / IFD1 (the embedded thumbnail)` (WIC's encoder cannot write a thumbnail).
 fn exif_app1(orientation: u16, px: u32, py: u32, thumb: &[u8]) -> Vec<u8> {
     fn entry(v: &mut Vec<u8>, tag: u16, typ: u16, value: u32) {
         v.extend(tag.to_le_bytes());
@@ -252,7 +260,7 @@ fn exif_app1(orientation: u16, px: u32, py: u32, thumb: &[u8]) -> Vec<u8> {
     app1
 }
 
-/// WIC が書いた JPEG の SOI の直後へ APP1 を差し込む。
+/// Inserts the APP1 right after the SOI of a JPEG that WIC wrote.
 fn with_exif(jpeg: &[u8], app1: &[u8]) -> Vec<u8> {
     let mut v = jpeg[..2].to_vec();
     v.extend(app1);
@@ -275,8 +283,8 @@ fn query(bytes: &[u8], name: PCWSTR) -> Option<PROPVARIANT> {
     }
 }
 
-/// メタデータを引き継ぎ（向きのタグは残す）、合わなくなるもの（埋め込みサムネイル・画素寸法）
-/// だけを直す。
+/// Carries over the metadata (the orientation tag is kept) and fixes only what no longer matches
+/// (the embedded thumbnail and the pixel dimensions).
 #[test]
 fn exif_is_kept_with_thumbnail_dropped_and_dimensions_swapped() {
     let _com = ComScope::new();
@@ -287,7 +295,7 @@ fn exif_is_kept_with_thumbnail_dropped_and_dimensions_swapped() {
     );
     assert!(
         query(&original, THUMBNAIL_QUERY).is_some(),
-        "前提: サムネイルが読める"
+        "premise: the thumbnail is readable"
     );
 
     let (rotated, _) = rotate_ok(&original, QuarterTurn::Clockwise, RotateMode::LosslessOnly);
@@ -296,11 +304,11 @@ fn exif_is_kept_with_thumbnail_dropped_and_dimensions_swapped() {
     assert_eq!(
         read_u16(ORIENTATION_QUERY),
         Some(6),
-        "向きのタグは書き換えない"
+        "the orientation tag is not rewritten"
     );
     assert!(
         query(&rotated, THUMBNAIL_QUERY).is_none(),
-        "古いサムネイルを残さない"
+        "the old thumbnail is not left behind"
     );
     assert_eq!(read_u32(PIXEL_X_QUERY), Some(96));
     assert_eq!(read_u32(PIXEL_Y_QUERY), Some(160));
@@ -308,8 +316,9 @@ fn exif_is_kept_with_thumbnail_dropped_and_dimensions_swapped() {
     assert_eq!((after.w, after.h), (96, 160));
 }
 
-/// 鏡像のタグ（2）では、見えている絵を右へ回すために画素を左へ回す。160×97 は左回転なら
-/// 無劣化（幅が揃っている）なので、同じ右回転の依頼でも鏡像なら再エンコードを要しない。
+/// With the mirror tag (2), the pixels are turned left in order to turn the visible picture right.
+/// 160×97 is lossless for a left rotation (the width is aligned), so even for the same right
+/// rotation request, a mirrored image needs no re-encoding.
 #[test]
 fn mirrored_orientation_turns_pixels_the_other_way() {
     let _com = ComScope::new();
@@ -329,7 +338,7 @@ fn mirrored_orientation_turns_pixels_the_other_way() {
     assert!(max_diff(&after, &rotated(&before, QuarterTurn::Clockwise)) > 8);
 }
 
-// ─── 可逆な形式・対象外 ─────────────────────────────────────────────────
+// ─── Lossless formats and unsupported ones ───────────────────────────────
 
 #[test]
 fn png_and_bmp_rotate_exactly() {
@@ -359,7 +368,7 @@ fn png_and_bmp_rotate_exactly() {
                     .GetContainerFormat()
                     .unwrap()
             };
-            assert_eq!(decoder_container, container, "形式を変えない");
+            assert_eq!(decoder_container, container, "the format does not change");
         }
     }
 }
@@ -382,7 +391,7 @@ fn other_formats_are_unsupported_and_garbage_is_an_error() {
     );
 }
 
-// ─── ファイルの置き換え ─────────────────────────────────────────────────
+// ─── Replacing the file ──────────────────────────────────────────────────
 
 fn set_attributes(path: &Path, attrs: u32) {
     use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
@@ -407,7 +416,7 @@ fn dir_names(dir: &Path) -> Vec<String> {
 const HIDDEN: u32 = 0x2;
 const READONLY: u32 = 0x1;
 
-/// その場で置き換え、属性（隠し）を保ち、作業用のファイルを残さない。
+/// Replaces in place, keeps the attributes (hidden), and leaves no working file behind.
 #[test]
 fn rotating_a_file_replaces_it_in_place() {
     let _com = ComScope::new();
@@ -422,11 +431,16 @@ fn rotating_a_file_replaces_it_in_place() {
     assert_eq!(result, RotateResult::Rotated { reencoded: false });
     let after = decode(&std::fs::read(&path).unwrap());
     assert_eq!((after.w, after.h), (96, 160));
-    assert_ne!(attributes(&path) & HIDDEN, 0, "隠し属性を落とさない");
+    assert_ne!(
+        attributes(&path) & HIDDEN,
+        0,
+        "the hidden attribute is not dropped"
+    );
     assert_eq!(dir_names(dir.path()), ["a.jpg"]);
 }
 
-/// 無劣化で回せない・対象外の形式は、ファイルに一切触れない（バイト列も mtime も）。
+/// A file that cannot be rotated losslessly, or of an unsupported format, is not touched at all
+/// (neither its bytes nor its mtime).
 #[test]
 fn files_not_rotated_are_untouched() {
     let _com = ComScope::new();
@@ -451,7 +465,8 @@ fn files_not_rotated_are_untouched() {
     assert_eq!(dir_names(dir.path()), ["a.jpg", "b.jpg"]);
 }
 
-/// 読み取り専用は書き込みの拒否として断り、元を変えず、属性も外さない。
+/// A read-only file is refused as a denial of writing, the original is not changed, and the
+/// attribute is not removed either.
 #[test]
 fn a_read_only_file_is_refused_and_untouched() {
     let _com = ComScope::new();
@@ -475,9 +490,10 @@ fn a_read_only_file_is_refused_and_untouched() {
     assert_eq!(dir_names(dir.path()), ["a.png"]);
 }
 
-/// リンクは回転器が実行時に断る（入口の判定を通らない Undo / Redo・再エンコードの頼み直しも
-/// ここで止まる）。リンクはリンクのまま、リンク先も変わらない（PR#2741 レビュー P2）。
-/// 落ちる条件: リンク先を読んでリンクそのものを通常のファイルへ置き換える。
+/// A link is refused by the rotator at run time (a re-request from Undo / Redo or re-encoding,
+/// which does not pass through the entry point's decision, is also stopped here). The link stays a
+/// link, and the link target does not change either (PR#2741 review P2).
+/// Fails when: it reads the link target and replaces the link itself with an ordinary file.
 #[test]
 fn a_symlink_is_refused_and_left_as_a_link() {
     let _com = ComScope::new();
@@ -487,8 +503,9 @@ fn a_symlink_is_refused_and_left_as_a_link() {
     let before = std::fs::read(&target).unwrap();
     let link = dir.path().join("link.jpg");
     if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
-        // シンボリックリンクの作成には開発者モードか特権が要る。作れない環境では測れない。
-        eprintln!("シンボリックリンクを作れないので省略: {e}");
+        // Creating a symbolic link needs Developer Mode or a privilege. It cannot be measured in an
+        // environment where one cannot be created.
+        eprintln!("skipped because a symbolic link cannot be created: {e}");
         return;
     }
     for mode in [RotateMode::LosslessOnly, RotateMode::AllowReencode] {

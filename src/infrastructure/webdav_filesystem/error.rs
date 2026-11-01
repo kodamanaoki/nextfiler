@@ -1,15 +1,17 @@
-//! WebDAV の HTTP ステータス・reqwest エラーを [`AppError`] へ写像する（#870）。
+//! Maps WebDAV HTTP statuses and reqwest errors to [`AppError`] (#870).
 //!
-//! WebDAV は HTTP 拡張（RFC 4918）のため、失敗は主にステータスコードで表される。
-//! FTP の応答文推定（`classify_550`）と違い、コードだけで種別が確定するものが多い。
+//! WebDAV is an HTTP extension (RFC 4918), so failures are mostly expressed by the status code.
+//! Unlike the FTP inference from the reply text (`classify_550`), the code alone settles the kind
+//! in many cases.
 
 use crate::domain::error::AppError;
 use reqwest::{Response, StatusCode};
 
-/// レスポンスの `Location` ヘッダーを取り出す（3xx の診断メッセージ用）。
+/// Extracts the `Location` header of a response (for the diagnostic message of a 3xx).
 ///
-/// ヘッダーが無い・ASCII として読めない場合は `None`。あくまで付加情報なので、
-/// 取れなければ黙って省く（[`redirect_message`] が転送先無しの文面へ落ちる）。
+/// `None` if there is no header or it cannot be read as ASCII. It is only additional information,
+/// so it is silently omitted when it cannot be obtained ([`redirect_message`] falls to the text
+/// without a destination).
 pub fn location_header(response: &Response) -> Option<&str> {
     response
         .headers()
@@ -18,52 +20,57 @@ pub fn location_header(response: &Response) -> Option<&str> {
         .ok()
 }
 
-/// 失敗ステータスを [`AppError`] へ写像する。
+/// Maps a failure status to [`AppError`].
 ///
-/// `context` は「どのパスへの何の操作か」を示す短い文字列で、メッセージへ含める
-/// （例: `"PROPFIND /dav/docs"`）。`location` は 3xx 応答の `Location` ヘッダー
-/// （持っていない呼び出し元は `None`）。
+/// `context` is a short string saying "which operation on which path", and is included in the
+/// message (e.g. `"PROPFIND /dav/docs"`). `location` is the `Location` header of a 3xx response
+/// (`None` for a caller that does not have one).
 pub fn map_status(status: StatusCode, location: Option<&str>, context: &str) -> AppError {
-    // 304 は転送先を持たず「リダイレクトされた」わけではないので通常の文面にする（本クライアントは
-    // 条件付き要求を送らないため実際には来ないが、来たときに誤誘導しないため）。
+    // A 304 has no destination and does not mean "redirected", so it gets the ordinary text (this
+    // client sends no conditional requests, so it does not actually arrive, but this keeps it from
+    // misleading if it ever does).
     let message = if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
         redirect_message(status, location, context)
     } else {
         format!("{context}: HTTP {status}")
     };
     match status {
-        // 401/407: 認証が必要／プロキシ認証。資格情報の誤りが典型。
+        // 401/407: authentication required / proxy authentication. Wrong credentials are typical.
         StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
             AppError::AuthenticationError(message.into())
         }
-        // 403: 認証は通ったが権限が無い。
+        // 403: authentication passed but there is no permission.
         StatusCode::FORBIDDEN => AppError::PermissionDenied(message),
-        // 404/410: 対象が無い。
+        // 404/410: the target does not exist.
         StatusCode::NOT_FOUND | StatusCode::GONE => AppError::PathNotFound(message),
-        // 405: MKCOL が既存コレクションに対して呼ばれた等（RFC 4918 9.3.1）。
+        // 405: MKCOL was called on an existing collection, etc. (RFC 4918 9.3.1).
         StatusCode::METHOD_NOT_ALLOWED => AppError::AlreadyExists(message),
-        // 409: 中間コレクションが無い（親ディレクトリ未作成）。パス不正として扱う。
+        // 409: an intermediate collection is missing (the parent directory has not been created).
+        // Treated as an invalid path.
         StatusCode::CONFLICT => AppError::InvalidPath(message.into()),
-        // 412: COPY/MOVE の Overwrite:F で宛先が既存。
+        // 412: the destination of COPY/MOVE already exists with Overwrite:F.
         StatusCode::PRECONDITION_FAILED => AppError::AlreadyExists(message),
-        // 423: LOCK 済み（ロックは本 Issue のスコープ外だが、他クライアントのロックには遭遇しうる）。
+        // 423: already LOCKed (locking is outside the scope of this Issue, but locks of other
+        // clients can be encountered).
         StatusCode::LOCKED => AppError::PermissionDenied(message),
-        // 507: 容量不足。
+        // 507: insufficient storage.
         StatusCode::INSUFFICIENT_STORAGE => AppError::Io(std::io::Error::other(message)),
-        // 3xx もここへ落ちる（リダイレクトは自動追従しないためクライアントまで届く）。
-        // パス指定の誤りとは限らない（http→https 昇格等）ので種別は Io のままにし、
-        // 切り分けの手掛かりはメッセージ側（[`redirect_message`]）に載せる。
+        // 3xx also falls here (redirects are not followed automatically, so they reach the
+        // client). It is not necessarily a mistake in the path (an http→https upgrade, etc.), so
+        // the kind stays Io and the hint for telling the causes apart goes in the message
+        // ([`redirect_message`]).
         _ => AppError::Io(std::io::Error::other(message)),
     }
 }
 
-/// 3xx 応答のメッセージを組み立てる。
+/// Builds the message for a 3xx response.
 ///
-/// リダイレクトを自動追従しない設計（[`WebDavClient`] のモジュールドキュメント参照）では、
-/// 3xx はそのまま失敗として表面化する。素の「HTTP 301」だけではユーザーに手掛かりが無いため、
-/// 典型的な原因と、あれば転送先（`Location`）を併記する。転送先が分かると
-/// 「コレクションの末尾 `/` 不足」か「ベース URL / スキームの誤り（http→https 昇格等）」かを
-/// その場で切り分けられる。
+/// In the design that does not follow redirects automatically (see the module documentation of
+/// [`WebDavClient`]), a 3xx surfaces as a failure as it is. A bare "HTTP 301" gives the user no
+/// hint, so the typical causes are written alongside it, together with the destination
+/// (`Location`) when there is one. Knowing the destination tells on the spot whether it is "a
+/// missing trailing `/` on a collection" or "a wrong base URL / scheme (an http→https upgrade,
+/// etc.)".
 ///
 /// [`WebDavClient`]: crate::infrastructure::webdav_filesystem::client::WebDavClient
 fn redirect_message(status: StatusCode, location: Option<&str>, context: &str) -> String {
@@ -78,17 +85,18 @@ fn redirect_message(status: StatusCode, location: Option<&str>, context: &str) -
     )
 }
 
-/// 失敗ステータスを [`std::io::Error`] へ写像する（`Read` / `Write` 契約用）。
+/// Maps a failure status to [`std::io::Error`] (for the `Read` / `Write` contract).
 ///
-/// 転送ストリームは [`std::io::Read`] / [`std::io::Write`] を実装するため
-/// [`AppError`] をそのまま返せない。メッセージは [`AppError`] の `Display`
-/// （`thiserror` 由来。例: `Authentication error: ...`）を使い、`Debug` 表記が
-/// そのままユーザーへ出るのを避ける。
+/// The transfer streams implement [`std::io::Read`] / [`std::io::Write`], so they cannot return
+/// [`AppError`] as it is. The message uses the `Display` of [`AppError`] (from `thiserror`, e.g.
+/// `Authentication error: ...`), which keeps the `Debug` notation from reaching the user as it
+/// is.
 ///
-/// あわせて種別を近い [`ErrorKind`](std::io::ErrorKind) へ落とす。上位で
-/// `AppError::Io` に畳まれても、権限・不在の区別だけは保てるようにするため。
+/// The kind is also lowered to the nearest [`ErrorKind`](std::io::ErrorKind), so that even if a
+/// higher layer folds it into `AppError::Io`, at least the distinction between permission and
+/// absence is kept.
 ///
-/// `location` は [`map_status`] と同じく 3xx の `Location` ヘッダー（[`location_header`]）。
+/// `location` is the `Location` header of a 3xx ([`location_header`]), as in [`map_status`].
 pub fn status_to_io_error(
     status: StatusCode,
     location: Option<&str>,
@@ -106,10 +114,11 @@ pub fn status_to_io_error(
     std::io::Error::new(kind, map_status(status, location, context).to_string())
 }
 
-/// reqwest のエラーを [`AppError`] へ写像する。
+/// Maps a reqwest error to [`AppError`].
 ///
-/// 接続断・タイムアウトは [`AppError::Io`] の切断系 [`std::io::ErrorKind`] を保って返し、
-/// 上位のリトライ判断（`is_disconnect_io_error` と同じ基準）を効かせられるようにする。
+/// A dropped connection or a timeout is returned keeping the disconnect-type
+/// [`std::io::ErrorKind`] of [`AppError::Io`], so that the retry decision of the upper layer (the
+/// same criterion as `is_disconnect_io_error`) can take effect.
 pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
     use std::io::ErrorKind;
     if error.is_timeout() {
@@ -124,9 +133,10 @@ pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
             format!("{context}: {error}"),
         ));
     }
-    // TLS ハンドシェイク失敗（証明書 TOFU 拒否を含む）は認証系として明示する。
-    // reqwest は TLS エラーを builder/request いずれにも分類しないことがあるため、
-    // メッセージから判定する（best-effort。誤判定してもエラー種別＝表示文言のみ変わる）。
+    // A TLS handshake failure (including a certificate TOFU rejection) is made explicit as an
+    // authentication kind. reqwest sometimes classifies a TLS error as neither builder nor
+    // request, so it is judged from the message (best-effort; even a misjudgment only changes the
+    // error kind, i.e. the displayed wording).
     let text = error.to_string();
     let lower = text.to_ascii_lowercase();
     if lower.contains("certificate") || lower.contains("tls") || lower.contains("handshake") {
@@ -169,7 +179,7 @@ mod tests {
 
     #[test]
     fn test_405_and_412_are_already_exists() {
-        // MKCOL で既存、COPY/MOVE の Overwrite:F で宛先既存。
+        // MKCOL on an existing one; COPY/MOVE with Overwrite:F onto an existing destination.
         assert!(matches!(
             map_status(StatusCode::METHOD_NOT_ALLOWED, None, "MKCOL /d"),
             AppError::AlreadyExists(_)
@@ -182,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_409_is_invalid_path() {
-        // 中間コレクション欠如（親が無い）。
+        // A missing intermediate collection (there is no parent).
         assert!(matches!(
             map_status(StatusCode::CONFLICT, None, "MKCOL /a/b"),
             AppError::InvalidPath(_)
@@ -204,7 +214,7 @@ mod tests {
         assert!(text.contains("PROPFIND /dav/docs"), "got {text}");
     }
 
-    /// 3xx が素の「HTTP 301」で終わらず、原因の手掛かりを伴うこと（#962）。
+    /// A 3xx does not end as a bare "HTTP 301" but comes with a hint about the cause (#962).
     #[test]
     fn test_redirect_message_carries_diagnostic_hint() {
         for status in [
@@ -232,20 +242,22 @@ mod tests {
             "DELETE /dav/docs",
         );
         let text = err.to_string();
-        // 転送先が分かると「末尾 `/`」か「スキーム/ベース URL」かをその場で切り分けられる。
+        // Knowing the destination tells on the spot whether it is the "trailing `/`" or the
+        // "scheme / base URL".
         assert!(text.contains("https://nas.local/dav/docs/"), "got {text}");
     }
 
     #[test]
     fn test_not_modified_is_not_described_as_a_redirect() {
-        // 3xx だが転送先を持たない。「末尾 / を確認せよ」は無関係な誘導になる。
+        // A 3xx, but with no destination. "Check the trailing /" would be an unrelated hint.
         let text = map_status(StatusCode::NOT_MODIFIED, None, "GET /a").to_string();
         assert!(!text.contains("redirected"), "got {text}");
     }
 
     #[test]
     fn test_redirect_is_io_error_not_path_error() {
-        // http→https 昇格等もあるため、パス不正（InvalidPath）に決めつけない。
+        // There are also cases such as an http→https upgrade, so it is not assumed to be an
+        // invalid path (InvalidPath).
         assert!(matches!(
             map_status(StatusCode::MOVED_PERMANENTLY, None, "PUT /a"),
             AppError::Io(_)
@@ -254,8 +266,8 @@ mod tests {
 
     #[test]
     fn test_redirect_reaches_transfer_streams_too() {
-        // GET / PUT は末尾 `/` 再試行が効かない（対象がファイル）ため、
-        // `Read` / `Write` 契約側でも同じ手掛かりが出ること。
+        // A trailing-`/` retry does not work for GET / PUT (the target is a file), so the same
+        // hint must appear on the `Read` / `Write` contract side too.
         let err = status_to_io_error(
             StatusCode::MOVED_PERMANENTLY,
             Some("https://nas.local/dav/a.txt"),
@@ -268,25 +280,29 @@ mod tests {
 
     #[test]
     fn test_status_to_io_error_uses_display_not_debug() {
-        // `{:?}`（Debug）だと `AuthenticationError("...")` のように型名が漏れる。
-        // Display（thiserror の #[error(...)]）を使うこと。
+        // With `{:?}` (Debug) the type name leaks, as in `AuthenticationError("...")`.
+        // Use Display (thiserror's #[error(...)]).
         let err = status_to_io_error(StatusCode::UNAUTHORIZED, None, "GET /a");
         let text = err.to_string();
         assert!(
             text.starts_with("Authentication error:"),
-            "Display 表記であること: {text}"
+            "must be in the Display notation: {text}"
         );
         assert!(
             !text.contains("AuthenticationError("),
-            "Debug 表記が混ざらないこと: {text}"
+            "the Debug notation must not be mixed in: {text}"
         );
-        assert!(text.contains("GET /a"), "文脈が含まれること: {text}");
+        assert!(
+            text.contains("GET /a"),
+            "the context must be included: {text}"
+        );
     }
 
     #[test]
     fn test_status_to_io_error_preserves_kind() {
         use std::io::ErrorKind;
-        // 上位で AppError::Io に畳まれても、権限・不在の区別は ErrorKind に残す。
+        // Even if a higher layer folds it into AppError::Io, the distinction between permission
+        // and absence is kept in the ErrorKind.
         for status in [
             StatusCode::UNAUTHORIZED,
             StatusCode::FORBIDDEN,
@@ -295,14 +311,14 @@ mod tests {
             assert_eq!(
                 status_to_io_error(status, None, "PUT /a").kind(),
                 ErrorKind::PermissionDenied,
-                "{status} は PermissionDenied"
+                "{status} is PermissionDenied"
             );
         }
         for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
             assert_eq!(
                 status_to_io_error(status, None, "GET /a").kind(),
                 ErrorKind::NotFound,
-                "{status} は NotFound"
+                "{status} is NotFound"
             );
         }
         assert_eq!(

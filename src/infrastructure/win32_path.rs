@@ -1,80 +1,88 @@
-//! Win32 へパスを渡すときの UTF-16 変換（#1198 / #1327）。
+//! UTF-16 conversion when passing paths to Win32 (#1198 / #1327).
 //!
-//! # ここが唯一の作り方
+//! # This is the only way to build them
 //!
-//! ローカルのパスを Win32 のファイル API へ渡すときは、このモジュールの入口だけを使う。
-//! `to_wide(path.as_os_str())` を直接渡すと、その呼び出しは `MAX_PATH`(260) を超えたパスで
-//! 黙って失敗する。**変換を 2 通り持つと、片方だけ直しても検査が緑になる**ため入口を
-//! 集約してある。
+//! When a local path is passed to a Win32 file API, use only the entry points of this module.
+//! Passing `to_wide(path.as_os_str())` directly makes that call fail silently on a path longer
+//! than `MAX_PATH` (260). The entry points are gathered here because **with two conversions,
+//! fixing only one of them leaves the checks green**.
 //!
-//! | 入口 | 何を指すか | 使う場所 |
+//! | Entry point | What it points at | Where to use it |
 //! | --- | --- | --- |
-//! | [`file_api_wide`] | 通常名前空間の解決を保つ | 既定。利用者が打った文字列をそのまま解決する経路 |
-//! | [`existing_item_wide`] / [`existing_dir_enum_pattern`] / [`existing_item_path`] | アプリが手にしている**その項目** | 一覧・照会・監視・容量（#1719）・属性 / 日時 / 署名検証（#1727）。異常名なら自動で `exact_wide` へ倒す |
-//! | [`exact_wide`] / [`exact_path`] | 名前そのもの（必ず verbatim 化） | 異常名の項目に対する操作（#1706） |
+//! | [`file_api_wide`] | Keeps the resolution of the ordinary namespace | The default. Routes that resolve a string the user typed as it is |
+//! | [`existing_item_wide`] / [`existing_dir_enum_pattern`] / [`existing_item_path`] | **That item** the app holds | Listing, querying, watching, size (#1719), attributes / timestamps / signature verification (#1727). Falls to `exact_wide` automatically for an abnormal name |
+//! | [`exact_wide`] / [`exact_path`] | The name itself (always made verbatim) | Operations on an item with an abnormal name (#1706) |
 //!
-//! 変換ではなく**照会**を行う入口が 1 つだけある——[`short_path`]（8.3 短縮名、#1413）。
-//! 実体に触るので、上の 3 入口と違い呼び出しにコストがある。
+//! There is exactly one entry point that does a **query** instead of a conversion —
+//! [`short_path`] (the 8.3 short name, #1413). It touches the real entity, so unlike the three
+//! entry points above, calling it has a cost.
 //!
-//! # API 系統で扱いが正反対（#1327 の実測）
+//! # The API families behave in opposite ways (measured in #1327)
 //!
-//! 300 文字の実在ディレクトリに対し、`longPathAware` マニフェストの有無を変えた 2 本の
-//! プローブで測った結果:
+//! Result of measuring an existing 300-character directory with two probes that differ in whether
+//! the `longPathAware` manifest is present:
 //!
-//! | API | manifest 無し・通常形式 | manifest 無し・`\\?\` | manifest 有り・通常形式 |
+//! | API | no manifest, ordinary form | no manifest, `\\?\` | manifest present, ordinary form |
 //! | --- | --- | --- | --- |
 //! | `GetFileAttributesW` | ERR(3) | **OK** | OK |
 //! | `FindFirstFileW` | ERR(3) | **OK** | OK |
 //! | `CreateFileW` | ERR(3) | **OK** | OK |
-//! | `GetLongPathNameW` | ERR(3) | OK（`\\?\` 付きで返る） | OK |
+//! | `GetLongPathNameW` | ERR(3) | OK (returned with the `\\?\` prefix) | OK |
 //! | `SHCreateItemFromParsingName` | OK | **ERR(0x80070057)** | OK |
 //!
-//! つまり:
+//! In short:
 //!
-//! - **ファイル API（kernel32）**: `\\?\` を付ければマニフェストもレジストリも要らずに通る。
-//!   ここが [`file_api_wide`] の担当。
-//! - **シェル API**（`SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW`）:
-//!   `\\?\` は **長さに関係なく `E_INVALIDARG`**。短いパスでも壊れるので**絶対に渡さない**。
-//!   通常形式なら長パスでも解決できる。この境界は `shell_api_rejects_verbatim_paths` で実測ごと
-//!   固定してある。
+//! - **File APIs (kernel32)**: with `\\?\` attached they work without the manifest or the registry
+//!   value. This is the job of [`file_api_wide`].
+//! - **Shell APIs** (`SHCreateItemFromParsingName` / `SHParseDisplayName` / `ShellExecuteW`):
+//!   `\\?\` gives **`E_INVALIDARG` regardless of length**. It breaks even short paths, so
+//!   **never pass it**. The ordinary form resolves even a long path. This boundary is pinned,
+//!   with the measurement, by `shell_api_rejects_verbatim_paths`.
 //!
-//! # マニフェストが効かない機械で壊れるのは「作成」だけ（#1705 の実測）
+//! # On a machine where the manifest has no effect, only "create" breaks (measured in #1705)
 //!
-//! `longPathAware` 宣言と上記レジストリの**論理積**が偽のとき（レジストリの既定は 0）、
-//! 上表の「manifest 無し・通常形式」の列がそのまま起きる。ただしシェル側で実際に壊れるのは
-//! `IFileOperation::NewItem`（フォルダーの新規作成）**だけ**で、リネーム・削除・コピー / 移動・
-//! プロパティ・アイコン・サムネイル・同期状態はいずれも 260 超で通った。
+//! When the **logical AND** of the `longPathAware` declaration and the registry value above is
+//! false (the registry default is 0), the "no manifest, ordinary form" column of the table above
+//! happens as it is. On the shell side, however, the only thing that actually breaks is
+//! `IFileOperation::NewItem` (creating a new folder) — rename, delete, copy / move, properties,
+//! icons, thumbnails and sync state all worked beyond 260.
 //!
-//! **8.3 短縮名への退避で説明してはいけない。** 短い名前を深く重ねて 8.3 短縮形が 314 文字に
-//! なる（＝退避しても 260 を超える）木でも通り、`SIGDN_FILESYSPATH` は長形のまま返った。
-//! これは実測であって契約ではないので、「長パス対応済み」とは書かない。詳細と、非シェル経路へ
-//! 落とさないと決めた理由は `docs/dev/specs/filesystem/path_handling.md` §4.8。
+//! **Do not explain it by falling back to 8.3 short names.** It worked even on a tree where short
+//! names stacked deeply make the 8.3 short form 314 characters (i.e. it exceeds 260 even after
+//! the fallback), and `SIGDN_FILESYSPATH` came back in the long form. This is a measurement, not
+//! a contract, so do not write "long paths are supported". For the details, and the reason it was
+//! decided not to fall to the non-shell route, see `docs/dev/specs/filesystem/path_handling.md`
+//! §4.8.
 //!
-//! # verbatim を外へ漏らさない
+//! # Do not leak verbatim outward
 //!
-//! 変換した形は Win32 の呼び出し口の中で閉じる。`GetLongPathNameW` のように**パスを返す**
-//! API は `\\?\` 付きのまま返してくるので、[`strip_verbatim_prefix`] で戻す。漏らすと
-//! アプリの持つパスの形が経路ごとに変わり、パス同士の突き合わせ（`transfer::match_key` と
-//! シェル捕捉側の `SIGDN_FILESYSPATH`）が一致しなくなる。
+//! The converted form stays closed inside the Win32 call site. An API that **returns a path**,
+//! such as `GetLongPathNameW`, returns it with the `\\?\` prefix still on, so it is restored with
+//! [`strip_verbatim_prefix`]. If it leaked, the shape of the paths the app holds would change
+//! per route, and matching paths against each other (`transfer::match_key` and the shell capture
+//! side's `SIGDN_FILESYSPATH`) would stop agreeing.
 //!
-//! # シェルで指せない名前がある（#1706）
+//! # Some names cannot be addressed by the shell (#1706)
 //!
-//! [`file_api_wide`] は「通常名前空間の解決に依存するパスは変換しない」と決めている
-//! ——これは**通常のパスを扱うための既定**で、異常名そのものを指したい呼び出しには合わない。
-//! 名前そのものを指す入口は [`exact_wide`] / [`exact_path`] のほうで、使ってよいのは
-//! [`is_shell_addressable`] が偽の項目に対する操作だけ。既定は変えない（#1198 の回帰防止）。
+//! [`file_api_wide`] decides "do not convert a path that depends on the resolution of the
+//! ordinary namespace" — this is **the default for handling ordinary paths**, and it does not fit
+//! a call that wants to point at an abnormal name itself. The entry points that point at the name
+//! itself are [`exact_wide`] / [`exact_path`], and they may be used only for operations on an
+//! item for which [`is_shell_addressable`] is false. The default is not changed (to prevent a
+//! regression of #1198).
 //!
-//! # 「その項目」を指したい呼び出しは既定では足りない（#1719）
+//! # A call that wants to point at "that item" is not served by the default (#1719)
 //!
-//! 一覧・照会・監視のように**実在する項目を既に手にしている**呼び出しでは、既定の変換は
-//! 失敗するだけでなく**隣の項目を指す**（`C:\dir\dotdir.\*` の列挙は隣の `dotdir` の中身を
-//! 返す。実測）。これらは [`existing_item_wide`] を通す——選び分けを 1 か所に置いてあり、
-//! 呼び出し側は「その項目を指したい」とだけ言えばよい。
+//! For a call that **already holds an existing item**, such as listing, querying or watching, the
+//! default conversion not only fails but **points at the neighboring item** (enumerating
+//! `C:\dir\dotdir.\*` returns the contents of the neighboring `dotdir`; measured). These go
+//! through [`existing_item_wide`] — the choice between the two is placed in one spot, and the
+//! caller only has to say "I want to point at that item".
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-/// パス区切り `\` の UTF-16 コードユニット。
+/// The UTF-16 code unit of the path separator `\`.
 const BACKSLASH: u16 = b'\\' as u16;
 const SLASH: u16 = b'/' as u16;
 /// `\\?\`
@@ -82,32 +90,36 @@ const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
 /// `UNC\`
 const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, BACKSLASH];
 
-/// verbatim 化すると**意味が変わる**パスか（#1198・PR#1204 レビュー指摘）。
+/// Whether making the path verbatim would **change its meaning** (#1198, a PR#1204 review
+/// finding).
 ///
-/// `\\?\` を付けると OS はパスを一切正規化しなくなる。通常名前空間が黙って行っている解決に
-/// 依存したパスをそのまま verbatim 化すると、**別のものを照会して健在なフォルダーを消えたことに
-/// してしまう**。実機で確かめた差は次のとおり（`foo\bar` だけが実在する状態での
-/// `GetFileAttributesW`）:
+/// With `\\?\` attached, the OS stops normalizing the path altogether. If a path that depends on
+/// the resolution the ordinary namespace silently performs is made verbatim as it is, **it queries
+/// something else and makes a healthy folder look gone**. The differences confirmed on a real
+/// machine are as follows (`GetFileAttributesW` when only `foo\bar` exists):
 ///
-/// | パス | 通常 | verbatim | `Path::exists()` |
+/// | Path | Ordinary | verbatim | `Path::exists()` |
 /// | --- | --- | --- | --- |
-/// | `foo.\bar`（中間の末尾ピリオド） | OK | err=3 | true |
-/// | `foo \bar`（中間の末尾スペース） | err=3 | err=3 | false |
-/// | `foo\bar.`（末尾ピリオド） | OK | err=2 | true |
-/// | `foo\bar `（末尾スペース） | OK | err=2 | true |
+/// | `foo.\bar` (trailing period in a middle segment) | OK | err=3 | true |
+/// | `foo \bar` (trailing space in a middle segment) | err=3 | err=3 | false |
+/// | `foo\bar.` (trailing period) | OK | err=2 | true |
+/// | `foo\bar ` (trailing space) | OK | err=2 | true |
 /// | `foo\.\bar` | OK | err=3 | true |
 ///
-/// 通常名前空間の結果を維持するため、**セグメントが `.` / `..` そのもの**か、**末尾がピリオド
-/// またはスペース**なら変換しない。変換しなくても短いパスは通常どおり照会できる（失うのは
-/// `MAX_PATH` 超での長パス対応だけで、この種の名前と長パスが同時に来ることは実質無い）。
+/// To keep the result of the ordinary namespace, a path is not converted when **a segment is `.`
+/// or `..` itself** or **it ends with a period or a space**. A short path can still be queried as
+/// usual without conversion (all that is lost is long path support beyond `MAX_PATH`, and a name
+/// of this kind arriving together with a long path practically never happens).
 ///
-/// この「変換しない」判断は**異常名（末尾ピリオド / スペース）の救済とは正面から衝突する**。
-/// 救済するなら通常名前空間の解決を捨てる決定が要るので、別の Issue で扱う。
+/// This decision "do not convert" **collides head-on with rescuing abnormal names (trailing
+/// period / space)**. Rescuing them requires a decision to drop the resolution of the ordinary
+/// namespace, so it is handled in a separate Issue.
 ///
-/// 判定に [`std::path::Path::components`] は**使えない**。途中の `.` は正規化されて列挙されない
-/// ため（`C:\foo\.\bar` は `foo`, `bar` の 2 つになる）ガードを素通りする。生の UTF-16 コード単位を
-/// 見るので、サロゲートを壊すこともない（区切りも `.` もスペースも ASCII なので、サロゲートの
-/// 下位単位と取り違える余地が無い）。
+/// [`std::path::Path::components`] **cannot be used** for the check. A `.` in the middle is
+/// normalized and not enumerated (`C:\foo\.\bar` becomes the two components `foo` and `bar`), so
+/// it would slip through the guard. Because it looks at raw UTF-16 code units, it does not break
+/// surrogates either (the separators, `.` and the space are all ASCII, so there is no room to
+/// mistake them for the trail unit of a surrogate).
 fn relies_on_win32_normalization(units: &[u16]) -> bool {
     const DOT: u16 = b'.' as u16;
     const SPACE: u16 = b' ' as u16;
@@ -116,55 +128,60 @@ fn relies_on_win32_normalization(units: &[u16]) -> bool {
     })
 }
 
-/// 拡張子を持たない**裸の**予約デバイス名（#1706）。
+/// **Bare** reserved device names that have no extension (#1706).
 ///
-/// `CON.txt` のように拡張子が付くと通常のファイルとして扱われる——kernel32 もシェルも
-/// `IFileOperation` も通る（実測）。弾く必要があるのは裸の形だけ。作成時の入力検証
-/// （`local_filesystem::validation::validate_new_file_name`）が語幹まで見て広く弾くのは別の
-/// 話で、あちらは「利用者が打ち間違えた」を止めるためのもの。
+/// Once an extension is attached, as in `CON.txt`, the name is treated as an ordinary file —
+/// kernel32, the shell and `IFileOperation` all accept it (measured). Only the bare form needs to
+/// be rejected. That the input validation at creation time
+/// (`local_filesystem::validation::validate_new_file_name`) looks as far as the stem and rejects
+/// broadly is a separate matter; that one exists to stop "the user mistyped".
 const RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// この名前をシェル API で指せるか（#1706）。
+/// Whether this name can be addressed by the shell API (#1706).
 ///
-/// 指せない名前に対しては `SHCreateItemFromParsingName` / `ILCreateFromPathW` /
-/// `SHCreateItemFromRelativeName` のいずれも失敗し、`IFileOperation` へ渡す `IShellItem` を
-/// 作れない。Windows 11 26200 / ローカル NTFS での実測（2026-08-16）:
+/// For a name that cannot be addressed, `SHCreateItemFromParsingName` / `ILCreateFromPathW` /
+/// `SHCreateItemFromRelativeName` all fail, and the `IShellItem` to hand to `IFileOperation`
+/// cannot be built. Measured on Windows 11 26200 / local NTFS (2026-08-16):
 ///
-/// | 名前 | 一覧 | kernel32 通常形式 | kernel32 `\\?\` | シェル解析名 |
+/// | Name | Listing | kernel32 ordinary form | kernel32 `\\?\` | Shell parsing name |
 /// | --- | --- | --- | --- | --- |
-/// | `foo.` / `foo ` | 実表記で返る | `ERROR_FILE_NOT_FOUND` | OK | `0x80070002` |
-/// | `CON` / `AUX` / `COM1`（裸） | 実表記で返る | OK（実体を指す） | OK | `0x800704B0` |
-/// | `CON.txt` / `PRN.txt` | 実表記で返る | OK | OK | **OK** |
+/// | `foo.` / `foo ` | Returned in the real spelling | `ERROR_FILE_NOT_FOUND` | OK | `0x80070002` |
+/// | `CON` / `AUX` / `COM1` (bare) | Returned in the real spelling | OK (points at the real entity) | OK | `0x800704B0` |
+/// | `CON.txt` / `PRN.txt` | Returned in the real spelling | OK | OK | **OK** |
 ///
-/// **末尾ピリオド / スペースでは通常形式が別のものを指しうる**のが厄介なところで、
-/// `CON.` の通常形式は末尾を落として実在する `CON` に解決される。だからこの述語が真の
-/// 項目に対しては [`exact_wide`] / [`exact_path`] を使う（通常形式で操作すると、
-/// **利用者が選んでいない別の項目**を消したりリネームしたりする）。
+/// The nasty part is that **with a trailing period / space the ordinary form can point at
+/// something else**: the ordinary form of `CON.` drops the trailing period and resolves to the
+/// existing `CON`. That is why, for an item for which this predicate is true, [`exact_wide`] /
+/// [`exact_path`] are used (operating through the ordinary form would delete or rename **another
+/// item the user did not choose**).
 ///
-/// 判定は生の UTF-16 コード単位で行う。`to_string_lossy()` を挟むと未対サロゲートを含む名前が
-/// U+FFFD へ置換されて別の名前になる（#1563）。区切りも `.` もスペースも予約名も ASCII なので、
-/// サロゲートの下位単位と取り違える余地は無い。
+/// The check is done on raw UTF-16 code units. Going through `to_string_lossy()` would replace a
+/// name containing a lone surrogate with U+FFFD and turn it into a different name (#1563). The
+/// separators, `.`, the space and the reserved names are all ASCII, so there is no room to
+/// mistake them for the trail unit of a surrogate.
 pub fn is_shell_addressable(name: &OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     let units: Vec<u16> = name.encode_wide().collect();
     !is_shell_unaddressable_units(&units)
 }
 
-/// パスのいずれかのセグメントがシェルで指せない名前か（#1706）。
+/// Whether any segment of the path is a name the shell cannot address (#1706).
 ///
-/// 祖先が異常名なら、その配下の項目もシェルでは指せない（`C:\dot.\child.txt` の解析名は
-/// 祖先の解決で失敗する）。だから葉だけでなく全セグメントを見る。
+/// If an ancestor has an abnormal name, the items under it cannot be addressed by the shell either
+/// (the parsing name of `C:\dot.\child.txt` fails in resolving the ancestor). That is why every
+/// segment is examined, not just the leaf.
 pub fn has_shell_unaddressable_component(path: &Path) -> bool {
     first_shell_unaddressable_component(path).is_some()
 }
 
-/// パスの中で**最初に**シェルで指せない名前になっているセグメントを返す（#1720）。
+/// Returns the **first** segment in the path that is a name the shell cannot address (#1720).
 ///
-/// [`has_shell_unaddressable_component`] の実体。エラー文言に「どの名前を直せばよいか」を
-/// 載せるために必要で、述語と別々に走査すると判定と表示がずれる（表示だけ別の規則になる）。
+/// The substance of [`has_shell_unaddressable_component`]. It is needed to put "which name should
+/// be fixed" in the error text, and scanning separately from the predicate would let the check
+/// and the display drift apart (only the display would follow a different rule).
 pub fn first_shell_unaddressable_component(path: &Path) -> Option<OsString> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -180,15 +197,15 @@ fn is_shell_unaddressable_units(seg: &[u16]) -> bool {
     if seg.is_empty() {
         return false;
     }
-    // `.` / `..` はパスの構文であって名前ではない。ここで真にすると、相対指定を含むパスが
-    // まるごと「異常名」に化けて exact 経路へ落ちる。
+    // `.` / `..` are path syntax, not names. Returning true here would turn a path containing a
+    // relative component wholesale into an "abnormal name" and drop it to the exact route.
     if seg == [DOT] || seg == [DOT, DOT] {
         return false;
     }
     if matches!(seg.last(), Some(&DOT) | Some(&SPACE)) {
         return true;
     }
-    // 予約デバイス名は ASCII なので、コード単位をそのまま ASCII として比べられる。
+    // Reserved device names are ASCII, so the code units can be compared directly as ASCII.
     RESERVED_DEVICE_NAMES.iter().any(|reserved| {
         reserved.len() == seg.len()
             && reserved
@@ -207,79 +224,88 @@ fn to_ascii_lower(u: u16) -> u16 {
     }
 }
 
-/// パスを Win32 の**ファイル API** へ渡す UTF-16（NUL 終端）へ変換する。可能なら
-/// **extended-length 形式**（`\\?\C:\…` / `\\?\UNC\server\share\…`）にする。
+/// Converts a path to the UTF-16 (NUL-terminated) to hand to a Win32 **file API**. When possible
+/// it makes the **extended-length form** (`\\?\C:\…` / `\\?\UNC\server\share\…`).
 ///
-/// シェル API へは渡さないこと（モジュール冒頭を参照。`\\?\` は短いパスでも `E_INVALIDARG`）。
+/// Do not pass the result to a shell API (see the module header; `\\?\` gives `E_INVALIDARG` even
+/// for a short path).
 ///
-/// # 変換しない場合
+/// # When it does not convert
 ///
-/// verbatim パスは OS 側で正規化されない（`.` / `..` が解決されず、`/` も区切りとして扱われない）。
-/// 変換すると意味が変わってしまうものはそのまま渡す:
+/// A verbatim path is not normalized by the OS (`.` / `..` are not resolved and `/` is not treated
+/// as a separator). What would change meaning if converted is passed as it is:
 ///
-/// - 相対パス（アーカイブ内部パス等）— 起点が無いので verbatim 化できない
-/// - 既に `\\?\` / `\\.\` で始まるもの — 二重に付けない
-/// - 通常名前空間の正規化に依存するもの（[`relies_on_win32_normalization`]）
+/// - A relative path (an archive-internal path, etc.) — there is no origin, so it cannot be made
+///   verbatim
+/// - One that already starts with `\\?\` / `\\.\` — the prefix is not attached twice
+/// - One that depends on the normalization of the ordinary namespace
+///   ([`relies_on_win32_normalization`])
 ///
-/// # 組み立ては UTF-16 コード単位のまま行う
+/// # Assembly stays in UTF-16 code units
 ///
-/// 途中で `to_string_lossy()` を挟むと、Windows で有効な**未対のサロゲート**を含むフォルダー名が
-/// U+FFFD へ置換され、**存在しない別のパス**を Win32 へ渡すことになる（#1563）。接頭辞の付加も
-/// `/`→`\` の置換も ASCII のコード単位だけを触るので、サロゲートに触れずに済む。
+/// Going through `to_string_lossy()` midway would replace a folder name containing a **lone
+/// surrogate**, which is valid on Windows, with U+FFFD, and hand Win32 **another path that does
+/// not exist** (#1563). Attaching the prefix and replacing `/` with `\` both touch only ASCII code
+/// units, so surrogates are left untouched.
 pub fn file_api_wide(path: &Path) -> Vec<u16> {
     convert(path, Resolution::ViaNormalNamespace)
 }
 
-/// パスを「**名前そのもの**」として Win32 のファイル API へ渡す UTF-16（NUL 終端）へ変換する。
+/// Converts a path to the UTF-16 (NUL-terminated) to hand to a Win32 file API as "**the name
+/// itself**".
 ///
-/// [`file_api_wide`] との違いは、通常名前空間の正規化に依存するパス（末尾ピリオド / スペース）も
-/// **必ず** verbatim 化すること。`C:\dir\foo.` は正規化後の `C:\dir\foo` ではなく `foo.` という
-/// 名前の項目そのものを指す。
+/// The difference from [`file_api_wide`] is that it **always** makes verbatim even a path that
+/// depends on the normalization of the ordinary namespace (trailing period / space).
+/// `C:\dir\foo.` points at the item literally named `foo.`, not at the normalized `C:\dir\foo`.
 ///
-/// 使ってよいのは [`is_shell_addressable`] が偽の項目に対する操作だけ（#1706）。通常のパスに
-/// 使うと `C:\foo.\bar` のような「通常名前空間なら解決できるパス」を取り逃がし、#1198 の
-/// 「表示中フォルダーが消えた」回帰を再現する。
+/// It may be used only for operations on an item for which [`is_shell_addressable`] is false
+/// (#1706). Used on an ordinary path it would miss "paths the ordinary namespace can resolve"
+/// such as `C:\foo.\bar`, and reproduce the #1198 regression "the displayed folder vanished".
 ///
-/// `.` / `..` は verbatim では解決されないので、**呼び出し前に正規化しておく**こと
-/// （`domain::virtual_path::normalize_path_buf`）。この関数は正規化しない。
+/// `.` / `..` are not resolved in verbatim form, so **normalize before calling**
+/// (`domain::virtual_path::normalize_path_buf`). This function does not normalize.
 pub fn exact_wide(path: &Path) -> Vec<u16> {
     convert(path, Resolution::ExactName)
 }
 
-/// アプリが持っている「**その項目**」を指す形へ変換する（#1719）。
+/// Converts to the form that points at "**that item**" the app holds (#1719).
 ///
-/// [`file_api_wide`]（既定）と [`exact_wide`]（名前そのもの）の**選び分けをここ 1 か所に置く**。
-/// 一覧・ツリー・設定の復元パスのように「実在する項目を既に手にしていて、それを照会・監視・
-/// 列挙したい」呼び出しはこれを通す。異常名なら `exact_wide`、それ以外は `file_api_wide`。
+/// **The choice between** [`file_api_wide`] (the default) **and** [`exact_wide`] (the name itself)
+/// **is placed in this one spot.** A call that "already holds an existing item and wants to query,
+/// watch or enumerate it", such as a listing, the tree or the restore path of the settings, goes
+/// through this. An abnormal name gets `exact_wide`, anything else gets `file_api_wide`.
 ///
-/// # なぜ既定のままではいけないか（実測。Windows 11 26200 / ローカル NTFS, 2026-08-16）
+/// # Why the default is not enough (measured. Windows 11 26200 / local NTFS, 2026-08-16)
 ///
-/// 通常名前空間は**セグメント末尾のピリオドを、途中のセグメントでも落とす**。つまり
-/// `C:\dir\dotdir.\*` の列挙は `C:\dir\dotdir\*` になる——隣に普通の `dotdir` が在れば
-/// **エラーにならず隣の中身が返る**。`FindFirstFileW` も `GetFileAttributesW` も成功するので、
-/// アプリからは正しく開けたようにしか見えない。
+/// The ordinary namespace **drops the trailing period of a segment, even in a middle segment**.
+/// That is, enumerating `C:\dir\dotdir.\*` becomes `C:\dir\dotdir\*` — if an ordinary `dotdir`
+/// sits next to it, **no error occurs and the neighbor's contents are returned**. Both
+/// `FindFirstFileW` and `GetFileAttributesW` succeed, so to the app it looks as if it were opened
+/// correctly.
 ///
-/// | 実在するもの | 既定の変換で `dotdir.` を一覧 | この入口で一覧 |
+/// | What exists | Listing `dotdir.` with the default conversion | Listing through this entry point |
 /// | --- | --- | --- |
-/// | `dotdir.` だけ | `ERROR_PATH_NOT_FOUND` | 自分の子 |
-/// | `dotdir.` と `dotdir` | **`dotdir` の子**（無言） | 自分の子 |
+/// | only `dotdir.` | `ERROR_PATH_NOT_FOUND` | its own children |
+/// | `dotdir.` and `dotdir` | **the children of `dotdir`** (silently) | its own children |
 ///
-/// **末尾スペースは途中のセグメントでは落ちない**（`C:\dir\spacedir \child.txt` は通常形式でも
-/// 実体に届く）ので、症状が出るのは末尾ピリオドと、パス末尾のセグメント（照会・監視・容量）
-/// だけ。ただし判定を 2 通りに割らない——[`has_shell_unaddressable_component`] が
-/// 真なら `exact_wide` へ倒す。exact 形はどちらの名前でも常に正しい実体を指す（実測）。
+/// **A trailing space is not dropped in a middle segment** (`C:\dir\spacedir \child.txt` reaches
+/// the real entity even in the ordinary form), so the symptom appears only for a trailing period
+/// and for the last segment of the path (query, watch, size). Still, the check is not split in
+/// two — when [`has_shell_unaddressable_component`] is true it falls to `exact_wide`. The exact
+/// form always points at the correct real entity for either name (measured).
 ///
-/// # 既定（[`file_api_wide`]）はそのまま残す
+/// # The default ([`file_api_wide`]) is left as it is
 ///
-/// `C:\foo.\bar` と打たれたとき通常名前空間なら `C:\foo\bar` に解決される、という #1198 の
-/// 保護は既定側に残る。この入口を使うのは「その名前の項目を手にしている」呼び出しだけで、
-/// 利用者が打った文字列をそのまま解決する経路（`.` / `..` を含むパス）では使わない
-/// （`.` / `..` は [`has_shell_unaddressable_component`] が偽を返すのでここでも変換されない）。
+/// The #1198 protection, that `C:\foo.\bar` typed by the user resolves to `C:\foo\bar` in the
+/// ordinary namespace, stays on the default side. This entry point is used only by calls that
+/// "hold the item of that name", and not by routes that resolve a string the user typed as it is
+/// (a path containing `.` / `..`) (`.` / `..` make [`has_shell_unaddressable_component`] return
+/// false, so they are not converted here either).
 ///
-/// ただし**異常名と `.` / `..` が同じパスに混ざると exact 側へ倒れ、そこでは `.` / `..` が
-/// 解決されない**（`C:\dotdir.\..\other`）。[`exact_wide`] と同じく、呼び出し前に
-/// `domain::virtual_path::normalize_path_buf` を通しておくこと（`list_directory` はそうしている）。
-/// この関数は正規化しない。
+/// However, **when an abnormal name and `.` / `..` are mixed in the same path, it falls to the
+/// exact side, where `.` / `..` are not resolved** (`C:\dotdir.\..\other`). As with
+/// [`exact_wide`], pass the path through `domain::virtual_path::normalize_path_buf` before the
+/// call (`list_directory` does so). This function does not normalize.
 pub fn existing_item_wide(path: &Path) -> Vec<u16> {
     if has_shell_unaddressable_component(path) {
         exact_wide(path)
@@ -288,47 +314,52 @@ pub fn existing_item_wide(path: &Path) -> Vec<u16> {
     }
 }
 
-/// [`exact_wide`] と同じ変換を `PathBuf` で返す（`std::fs` へ渡す用）。
+/// Returns the same conversion as [`exact_wide`] as a `PathBuf` (to hand to `std::fs`).
 ///
-/// `std::fs` は自前で `\\?\` を付けるが、その変換は通常名前空間の正規化を前提にした形なので、
-/// 末尾ピリオド / スペースの名前には届かない。**先に verbatim 形へ変換して渡す**と、std は
-/// 既に verbatim なパスをそのまま使う。再帰削除（`remove_dir_all`）のようにパスを自分で
-/// 組み立てて降りていく API でも、接頭辞は子へ引き継がれる。
+/// `std::fs` attaches `\\?\` by itself, but that conversion assumes the normalization of the
+/// ordinary namespace, so it does not reach a name with a trailing period / space. If you
+/// **convert to the verbatim form first and then pass it**, std uses an already-verbatim path as
+/// it is. Even for an API that builds paths itself as it descends, such as recursive deletion
+/// (`remove_dir_all`), the prefix is carried on to the children.
 pub fn exact_path(path: &Path) -> PathBuf {
     path_from_wide(exact_wide(path))
 }
 
-/// アプリが持っている「**その項目**」を指す形を `PathBuf` で返す（`std::fs` へ渡す用。#1727）。
+/// Returns the form that points at "**that item**" the app holds, as a `PathBuf` (to hand to
+/// `std::fs`; #1727).
 ///
-/// [`existing_item_wide`] の `std::fs` 版で、選び分けは同じ 1 か所（この関数は
-/// [`has_shell_unaddressable_component`] を自分で判定しない）。`std::fs` は自前で `\\?\` を
-/// 付けるが、その変換は通常名前空間の正規化を前提にした形なので、末尾ピリオド / スペースの
-/// 名前には届かず**隣の項目の情報を返す**（`symlink_metadata(r"C:\dir\dot.")` は `dot` を読む）。
+/// The `std::fs` version of [`existing_item_wide`]; the choice between the two is in the same one
+/// spot (this function does not decide [`has_shell_unaddressable_component`] by itself).
+/// `std::fs` attaches `\\?\` by itself, but that conversion assumes the normalization of the
+/// ordinary namespace, so it does not reach a name with a trailing period / space and **returns
+/// the information of a neighboring item** (`symlink_metadata(r"C:\dir\dot.")` reads `dot`).
 ///
-/// [`exact_path`] と同じく `.` / `..` は解決されないので、呼び出し前に
-/// `domain::virtual_path::normalize_path_buf` を通しておくこと。
+/// As with [`exact_path`], `.` / `..` are not resolved, so pass the path through
+/// `domain::virtual_path::normalize_path_buf` before the call.
 pub fn existing_item_path(path: &Path) -> PathBuf {
     path_from_wide(existing_item_wide(path))
 }
 
-/// NUL 終端の UTF-16 を `PathBuf` へ戻す（`std::fs` へ渡す形）。
+/// Turns NUL-terminated UTF-16 back into a `PathBuf` (the form to hand to `std::fs`).
 ///
-/// 終端を外す手順を [`exact_path`] と [`existing_item_path`] で 2 度書かない——片方だけ
-/// 外し忘れると、名前の末尾に NUL の付いた**存在しないパス**を `std::fs` へ渡すことになる。
+/// The step of removing the terminator is not written twice, in [`exact_path`] and
+/// [`existing_item_path`] — forgetting to remove it on only one side would hand `std::fs` a
+/// **path that does not exist**, with a NUL at the end of the name.
 fn path_from_wide(mut units: Vec<u16>) -> PathBuf {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
-    units.pop(); // NUL 終端を外す
+    units.pop(); // Remove the NUL terminator
     PathBuf::from(OsString::from_wide(&units))
 }
 
-/// パスの解決をどちらに寄せるか。
+/// Which way to lean the resolution of the path.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Resolution {
-    /// 通常名前空間の解決を保つ（既定。`C:\foo.\bar` は `C:\foo\bar` を指したまま）。
+    /// Keep the resolution of the ordinary namespace (the default. `C:\foo.\bar` keeps pointing at
+    /// `C:\foo\bar`).
     ViaNormalNamespace,
-    /// 名前そのものを指す（異常名の救済。#1706）。
+    /// Point at the name itself (rescuing an abnormal name; #1706).
     ExactName,
 }
 
@@ -346,13 +377,15 @@ fn convert(path: &Path, resolution: Resolution) -> Vec<u16> {
     if !path.is_absolute() {
         return terminated(units);
     }
-    // 通常名前空間の正規化に依存するパスは verbatim 化すると別のものを指す。
+    // A path that depends on the normalization of the ordinary namespace points at something else
+    // once made verbatim.
     if resolution == Resolution::ViaNormalNamespace && relies_on_win32_normalization(&units) {
         return terminated(units);
     }
 
-    // verbatim パスは `/` を区切りとして扱わないので `\` へ揃える。変換する場合にだけ行う
-    // （既に verbatim なパスの `/` は名前の一部かもしれず、触ると別物になる）。
+    // A verbatim path does not treat `/` as a separator, so align it to `\`. Done only when
+    // converting (the `/` of an already-verbatim path may be part of a name, and touching it
+    // would make it something else).
     let normalized = || -> Vec<u16> {
         units
             .iter()
@@ -367,28 +400,32 @@ fn convert(path: &Path, resolution: Resolution) -> Vec<u16> {
             out.extend_from_slice(&normalized());
             terminated(out)
         }
-        // `\\server\share\foo` → `\\?\UNC\server\share\foo`（先頭の `\\` を落として `UNC\` を挟む）
+        // `\\server\share\foo` → `\\?\UNC\server\share\foo` (drop the leading `\\` and insert
+        // `UNC\`)
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(_, _)) => {
             let body = normalized();
             let mut out = VERBATIM.to_vec();
             out.extend_from_slice(&UNC);
-            // `Prefix::UNC` は先頭が区切り 2 つであることを保証する。
+            // `Prefix::UNC` guarantees that the path starts with two separators.
             out.extend_from_slice(&body[2..]);
             terminated(out)
         }
-        // 既に verbatim（`VerbatimDisk` / `VerbatimUNC` / `Verbatim`）・デバイス名などはそのまま。
+        // Already verbatim (`VerbatimDisk` / `VerbatimUNC` / `Verbatim`), device names and the like
+        // are left as they are.
         _ => terminated(units),
     }
 }
 
-/// **実在するディレクトリ**の列挙パターン `<dir>\*`（NUL 終端）を組む。
+/// Builds the enumeration pattern `<dir>\*` (NUL-terminated) for an **existing directory**.
 ///
-/// [`existing_item_wide`] を通すので、長パスでも（#1327）異常名でも（#1719）`FindFirstFileW`
-/// が実体に届く。パターンを別途 `encode_wide()` から組み直すと、そこだけ変換が抜けて
-/// **長いフォルダーの一覧だけが空になる**／**異常名のフォルダーで隣の中身が出る**。
+/// It goes through [`existing_item_wide`], so `FindFirstFileW` reaches the real entity even for a
+/// long path (#1327) and an abnormal name (#1719). If the pattern were rebuilt separately from
+/// `encode_wide()`, the conversion would be missing just there, and **only the listing of a long
+/// folder would come back empty** / **a folder with an abnormal name would show its neighbor's
+/// contents**.
 pub fn existing_dir_enum_pattern(dir: &Path) -> Vec<u16> {
     let mut units = existing_item_wide(dir);
-    // 末尾の NUL を外してから区切りとワイルドカードを足す。
+    // Remove the trailing NUL, then add the separator and the wildcard.
     units.pop();
     if units.last() != Some(&BACKSLASH) {
         units.push(BACKSLASH);
@@ -398,22 +435,26 @@ pub fn existing_dir_enum_pattern(dir: &Path) -> Vec<u16> {
     units
 }
 
-/// 8.3 短縮名（`C:\PROGRA~1\a.txt`）を引く（#1413）。取得できなければ `None`。
+/// Looks up the 8.3 short name (`C:\PROGRA~1\a.txt`) (#1413). Returns `None` if it cannot be
+/// obtained.
 ///
-/// **このモジュールで唯一「実体に触る」入口**。`GetShortPathNameW` は
-/// [パスが実在しないと失敗する](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getshortpathnamew)
-/// （実測 2026-08-28: `C:\no\such\path` で `ERROR_PATH_NOT_FOUND`）ので、可否を先に問い合わせる
-/// 経路はファイル I/O を伴う。到達不能な共有では数十秒ブロックしうる（#881）ため、
-/// **メニューの有効条件には使わず**、利用者が明示的に実行したときにだけ呼ぶ。
+/// **The only entry point in this module that "touches the real entity".** `GetShortPathNameW`
+/// [fails if the path does not
+/// exist](https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getshortpathnamew)
+/// (measured 2026-08-28: `ERROR_PATH_NOT_FOUND` for `C:\no\such\path`), so a route that asks
+/// beforehand whether it is possible involves file I/O. On an unreachable share it can block for
+/// tens of seconds (#881), so **do not use it for the enabling condition of a menu**; call it only
+/// when the user runs it explicitly.
 ///
-/// 8.3 生成が無効なボリュームでは**失敗せず、短縮の要らない部分をそのまま返す**（実測:
-/// `C:\Windows\System32\drivers\etc\hosts` は入力と同一）。つまり戻り値が入力と等しいことは
-/// エラーではない。
+/// On a volume where 8.3 generation is disabled it **does not fail and returns the parts that
+/// need no shortening as they are** (measured: `C:\Windows\System32\drivers\etc\hosts` is
+/// identical to the input). That is, a return value equal to the input is not an error.
 ///
-/// 変換は [`existing_item_wide`]（アプリが手にしている「その項目」）を通すので長パス・異常名でも
-/// 届くが、その結果 `\\?\` 付きで返る（実測: `\\?\C:\Program Files` → `\\?\C:\PROGRA~1`）。
-/// **アプリの持つ形へ戻すため [`strip_verbatim_prefix`] を必ず通す**——ここを省くと、利用者が
-/// 8.3 を頼んだのに `\\?\` の付いた別形式が貼られる。
+/// The conversion goes through [`existing_item_wide`] ("that item" the app holds), so it reaches
+/// long paths and abnormal names, but as a result the value comes back with `\\?\` attached
+/// (measured: `\\?\C:\Program Files` → `\\?\C:\PROGRA~1`). **To return to the form the app holds,
+/// always pass it through [`strip_verbatim_prefix`]** — omit it here and, although the user asked
+/// for 8.3, a different format with `\\?\` attached gets pasted.
 pub fn short_path(path: &Path) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -422,14 +463,15 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
 
     let wide = existing_item_wide(path);
     let src = PCWSTR(wide.as_ptr());
-    // 1 回目は必要な長さ（NUL 込み）を訊く。0 は失敗。
+    // The first call asks for the required length (NUL included). 0 is a failure.
     let needed = unsafe { GetShortPathNameW(src, None) };
     if needed == 0 {
         return None;
     }
     let mut buf = vec![0u16; needed as usize];
     let written = unsafe { GetShortPathNameW(src, Some(&mut buf)) };
-    // 2 回目の戻り値は NUL を含まない長さ。0 と「バッファに収まらなかった」は失敗として扱う。
+    // The return value of the second call is the length without the NUL. 0 and "did not fit in the
+    // buffer" are treated as failures.
     if written == 0 || written as usize >= buf.len() {
         return None;
     }
@@ -437,21 +479,22 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&stripped)))
 }
 
-/// Win32 が返したパスから `\\?\` を剥がしてアプリが持つ形へ戻す。
+/// Strips `\\?\` from a path Win32 returned, to return to the form the app holds.
 ///
-/// `GetLongPathNameW` に verbatim を渡すと **verbatim のまま**返ってくる（実測: 300 文字の
-/// ディレクトリで戻り値 304 文字）。そのまま使うとアプリの持つパスの形が経路ごとに変わる。
+/// Passing a verbatim path to `GetLongPathNameW` returns it **still verbatim** (measured: a
+/// 300-character directory returns 304 characters). Used as it is, the shape of the paths the app
+/// holds would change per route.
 ///
-/// `\\?\UNC\server\share` は `\\server\share` へ戻す（`UNC\` を落として区切りを 2 つに戻す）。
-/// verbatim でないものはそのまま返す。
+/// `\\?\UNC\server\share` goes back to `\\server\share` (drop `UNC\` and restore the two
+/// separators). Anything not verbatim is returned as it is.
 pub fn strip_verbatim_prefix(units: &[u16]) -> Vec<u16> {
     if !units.starts_with(&VERBATIM) {
         return units.to_vec();
     }
     let rest = &units[VERBATIM.len()..];
     if rest.starts_with(&UNC) {
-        // `UNC\server\…` の `UNC` だけを落とす。残りは `\server\…` なので `\` を 1 つ足すと
-        // `\\server\…` になる。
+        // Drop only the `UNC` of `UNC\server\…`. The rest is `\server\…`, so adding one `\` makes
+        // it `\\server\…`.
         let mut out = vec![BACKSLASH];
         out.extend_from_slice(&rest[UNC.len() - 1..]);
         return out;
@@ -463,70 +506,75 @@ pub fn strip_verbatim_prefix(units: &[u16]) -> Vec<u16> {
 mod tests {
     use super::*;
 
-    /// NUL 終端を外して文字列で見る。
+    /// Removes the NUL terminator and views it as a string.
     fn text(p: &str) -> String {
         let w = file_api_wide(Path::new(p));
-        assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+        assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
         String::from_utf16_lossy(&w[..w.len() - 1])
     }
 
     #[test]
     fn file_api_wide_converts_only_what_it_may() {
-        // ドライブ / UNC は extended-length 形式へ。
+        // Drive / UNC go to the extended-length form.
         assert_eq!(text(r"C:\foo\bar"), r"\\?\C:\foo\bar");
         assert_eq!(text(r"\\server\share\foo"), r"\\?\UNC\server\share\foo");
-        // 区切りは `\` へ揃える（verbatim パスは `/` を区切りとして扱わない）。
+        // Separators are aligned to `\` (a verbatim path does not treat `/` as a separator).
         assert_eq!(text("C:/foo/bar"), r"\\?\C:\foo\bar");
-        // 二重付与しない。
+        // The prefix is not attached twice.
         assert_eq!(text(r"\\?\C:\foo"), r"\\?\C:\foo");
-        // `.` / `..` は verbatim では解決されないので触らない。**途中の `.` も**（`components()` は
-        // これを正規化して落とすため、そちらで判定すると素通りしてしまう）。
+        // `.` / `..` are not resolved in verbatim form, so they are left alone. **Including a `.`
+        // in the middle** (`components()` normalizes and drops it, so judging by that would let it
+        // slip through).
         assert_eq!(text(r"C:\foo\..\bar"), r"C:\foo\..\bar");
         assert_eq!(text(r"C:\foo\.\bar"), r"C:\foo\.\bar");
         assert_eq!(text(r"C:/foo/./bar"), r"C:/foo/./bar");
         assert_eq!(text(r"\\server\share\.\foo"), r"\\server\share\.\foo");
         assert_eq!(text(r"C:\foo\bar\.."), r"C:\foo\bar\..");
-        // **セグメント末尾のピリオド / スペースも通常名前空間で落とされる**ので変換しない。
-        // verbatim 化すると `foo.` を文字どおり探して、実在する `foo` を取り逃がす。
+        // **A trailing period / space of a segment is also dropped by the ordinary namespace**, so
+        // it is not converted. Made verbatim, it would look for `foo.` literally and miss the
+        // existing `foo`.
         assert_eq!(text(r"C:\foo.\bar"), r"C:\foo.\bar");
         assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
         assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
         assert_eq!(text("C:\\foo \\bar"), "C:\\foo \\bar");
-        // 名前の**途中**のピリオド／スペースは正規化されないので変換してよい。
+        // A period / space **in the middle** of a name is not normalized, so it may be converted.
         assert_eq!(text(r"C:\a.b\..c\d..e"), r"\\?\C:\a.b\..c\d..e");
         assert_eq!(text("C:\\a b\\c d"), "\\\\?\\C:\\a b\\c d");
-        // 相対パス（アーカイブ内部パス等）は起点が無いので変換できない。
+        // A relative path (an archive-internal path, etc.) has no origin, so it cannot be
+        // converted.
         assert_eq!(text(r"docs\readme.txt"), r"docs\readme.txt");
     }
 
-    /// `MAX_PATH` 超のパスは**必ず** verbatim 化される。
+    /// A path longer than `MAX_PATH` is **always** made verbatim.
     ///
-    /// この検査だけは実ファイルシステムにも `longPathAware` にも依存しない。開発機は
-    /// `LongPathsEnabled=1` なので、マニフェスト宣言を入れた後は FS を触る検査が
-    /// **変換が無くても緑になる**（#1327）。環境に肩代わりさせない門番をここに置く。
+    /// Only this check depends neither on a real file system nor on `longPathAware`. The
+    /// development machine has `LongPathsEnabled=1`, so once the manifest declaration is in, the
+    /// checks that touch the FS **stay green even without the conversion** (#1327). The
+    /// gatekeeper that does not let the environment cover for it is placed here.
     #[test]
     fn paths_longer_than_max_path_are_always_converted() {
         let long = format!(r"C:\{}", "s".repeat(300));
-        assert!(long.len() > 260, "前提: MAX_PATH 超");
+        assert!(long.len() > 260, "precondition: exceeds MAX_PATH");
         assert!(
             text(&long).starts_with(r"\\?\C:\"),
-            "MAX_PATH 超は verbatim 化する"
+            "a path beyond MAX_PATH is made verbatim"
         );
 
         let unc = format!(r"\\server\share\{}", "s".repeat(300));
         assert!(text(&unc).starts_with(r"\\?\UNC\server\share\"));
     }
 
-    /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）を欠落させないこと（#1563）。
+    /// A folder name that is not valid UTF-16 (a lone surrogate) must not be lost (#1563).
     ///
-    /// 組み立ての途中で `to_string_lossy()` を挟むとサロゲートが U+FFFD へ置換され、**存在しない
-    /// 別のパス**を Win32 へ渡す＝健在なフォルダーが消えたことになる。
+    /// Going through `to_string_lossy()` midway during assembly replaces the surrogate with
+    /// U+FFFD and hands Win32 **another path that does not exist**, i.e. a healthy folder looks
+    /// gone.
     #[test]
     fn file_api_wide_keeps_lone_surrogates() {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
-        // `C:\<未対サロゲート>\sub`
+        // `C:\<lone surrogate>\sub`
         let raw = [
             0x0043, 0x003A, 0x005C, 0xD800, 0x005C, 0x0073, 0x0075, 0x0062,
         ];
@@ -537,49 +585,55 @@ mod tests {
         expected.extend_from_slice(&raw);
         expected.push(0);
         assert_eq!(got, expected);
-        assert!(!got.contains(&0xFFFD), "置換文字が混ざってはいけない");
+        assert!(
+            !got.contains(&0xFFFD),
+            "the replacement character must not be mixed in"
+        );
     }
 
-    /// NUL 終端を外して文字列で見る（`existing_item_wide` 版）。
+    /// Removes the NUL terminator and views it as a string (the `existing_item_wide` version).
     fn existing(p: &str) -> String {
         let w = existing_item_wide(Path::new(p));
-        assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+        assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
         String::from_utf16_lossy(&w[..w.len() - 1])
     }
 
     fn pattern(p: &str) -> String {
         let w = existing_dir_enum_pattern(Path::new(p));
-        assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+        assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
         String::from_utf16_lossy(&w[..w.len() - 1])
     }
 
     #[test]
     fn enum_pattern_appends_the_wildcard_to_the_converted_path() {
         assert_eq!(pattern(r"C:\foo"), r"\\?\C:\foo\*");
-        // 既に区切りで終わっているなら足さない（`C:\` のルート）。
+        // Not added if it already ends with a separator (the root `C:\`).
         assert_eq!(pattern(r"C:\"), r"\\?\C:\*");
         assert_eq!(pattern(r"\\server\share"), r"\\?\UNC\server\share\*");
-        // 変換されないパスにもワイルドカードは付く（変換の有無と独立）。
+        // The wildcard is attached to a path that is not converted as well (independent of whether
+        // it is converted).
         assert_eq!(pattern(r"C:\foo\.\bar"), r"C:\foo\.\bar\*");
-        // 長パスは変換されたうえでパターンになる。
+        // A long path becomes a pattern after being converted.
         let long = format!(r"C:\{}", "s".repeat(300));
         assert!(pattern(&long).starts_with(r"\\?\C:\"));
         assert!(pattern(&long).ends_with(r"\*"));
     }
 
-    /// 「その項目を指す」入口は異常名を必ず verbatim 化する（#1719）。
+    /// The "point at that item" entry point always makes an abnormal name verbatim (#1719).
     ///
-    /// **既定（[`file_api_wide`]）と対で見る。** 既定が一緒に変換し始めたら #1198 の回帰
-    /// （利用者が打った `C:\foo.\bar` が `C:\foo\bar` に解決されなくなる）なので、同じ入力を
-    /// 並べて両方を固定する。
+    /// **Read it as a pair with the default ([`file_api_wide`]).** If the default started
+    /// converting as well, that would be a regression of #1198 (the `C:\foo.\bar` the user typed
+    /// would no longer resolve to `C:\foo\bar`), so the same inputs are lined up and both are
+    /// pinned.
     #[test]
     fn existing_item_wide_converts_abnormal_names_only() {
-        // 末尾ピリオド / スペース: 既定は据え置き、この入口は verbatim 化。
+        // Trailing period / space: the default stays as it is, this entry point makes it verbatim.
         assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
         assert_eq!(existing(r"C:\foo\bar."), r"\\?\C:\foo\bar.");
         assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
         assert_eq!(existing("C:\\foo\\bar "), "\\\\?\\C:\\foo\\bar ");
-        // 祖先が異常名でも同じ（配下の項目もその祖先を通らないと届かない）。
+        // The same when an ancestor has an abnormal name (the items under it cannot be reached
+        // without passing through that ancestor).
         assert_eq!(text(r"C:\foo.\bar"), r"C:\foo.\bar");
         assert_eq!(existing(r"C:\foo.\bar"), r"\\?\C:\foo.\bar");
         assert_eq!(
@@ -587,7 +641,7 @@ mod tests {
             r"\\?\UNC\server\share\foo.\bar"
         );
 
-        // 普通のパスは既定と 1 ビットも違わない。
+        // An ordinary path does not differ from the default by a single bit.
         for p in [
             r"C:\foo\bar",
             r"\\server\share\foo",
@@ -595,19 +649,25 @@ mod tests {
             r"C:\foo\CON.txt",
             r"docs\readme.txt",
         ] {
-            assert_eq!(existing(p), text(p), "{p} は既定と同じ形で渡る");
+            assert_eq!(
+                existing(p),
+                text(p),
+                "{p} is passed in the same form as the default"
+            );
         }
 
-        // `.` / `..` はパスの構文。ここを変換すると通常名前空間の解決が消える（#1198）。
+        // `.` / `..` are path syntax. Converting them would remove the resolution of the ordinary
+        // namespace (#1198).
         assert_eq!(existing(r"C:\foo\.\bar"), r"C:\foo\.\bar");
         assert_eq!(existing(r"C:\foo\..\bar"), r"C:\foo\..\bar");
         assert_eq!(existing(r"C:\foo\bar\.."), r"C:\foo\bar\..");
     }
 
-    /// 列挙パターンも「その項目」を指すこと（#1719）。
+    /// The enumeration pattern must also point at "that item" (#1719).
     ///
-    /// ここが既定の変換に戻ると、`C:\dir\dotdir.\*` は隣の `C:\dir\dotdir\*` を列挙する
-    /// ——**エラーにならず別のフォルダーの中身が出る**（実測）。
+    /// If this goes back to the default conversion, `C:\dir\dotdir.\*` enumerates the neighboring
+    /// `C:\dir\dotdir\*` — **no error occurs and the contents of another folder appear**
+    /// (measured).
     #[test]
     fn enum_pattern_points_at_the_abnormal_directory_itself() {
         assert_eq!(pattern(r"C:\dir\dotdir."), r"\\?\C:\dir\dotdir.\*");
@@ -616,7 +676,7 @@ mod tests {
             "\\\\?\\C:\\dir\\spacedir \\*"
         );
         assert_eq!(pattern(r"C:\dir\CON"), r"\\?\C:\dir\CON\*");
-        // 祖先が異常名のフォルダーを開く場合も同じ。
+        // The same when opening a folder whose ancestor has an abnormal name.
         assert_eq!(pattern(r"C:\dotdir.\sub"), r"\\?\C:\dotdir.\sub\*");
     }
 
@@ -628,47 +688,48 @@ mod tests {
         }
         assert_eq!(strip(r"\\?\C:\foo\bar"), r"C:\foo\bar");
         assert_eq!(strip(r"\\?\UNC\server\share\foo"), r"\\server\share\foo");
-        // verbatim でないものは触らない。
+        // Anything not verbatim is left alone.
         assert_eq!(strip(r"C:\foo\bar"), r"C:\foo\bar");
         assert_eq!(strip(r"\\server\share\foo"), r"\\server\share\foo");
         assert_eq!(strip(""), "");
     }
 
-    /// 何がシェルで指せないか（#1706）。
+    /// What the shell cannot address (#1706).
     ///
-    /// **粒度が要点**——`CON` は指せないが `CON.txt` は指せる（実測。拡張子が付くと
-    /// kernel32 もシェルも `IFileOperation` も通常のファイルとして扱う）。ここを「語幹が
-    /// 予約名」で判定すると、普通に扱える項目まで非シェル経路へ落ちて、ごみ箱送りも
-    /// シェル通知も理由なく失われる。
+    /// **The granularity is the point** — `CON` cannot be addressed but `CON.txt` can (measured:
+    /// once an extension is attached, kernel32, the shell and `IFileOperation` all treat it as an
+    /// ordinary file). If this were decided by "the stem is a reserved name", even items that can
+    /// be handled normally would fall to the non-shell route, and both sending to the Recycle Bin
+    /// and shell notifications would be lost for no reason.
     #[test]
     fn shell_unaddressable_names_are_the_measured_set() {
         use std::ffi::OsString;
 
         for name in [
-            // 末尾のピリオド / スペース（通常名前空間が落とす）
+            // Trailing period / space (dropped by the ordinary namespace)
             "dot.", "space ", "a..", "a  ", "CON.", "CON ",
-            // 裸の予約デバイス名（大文字小文字は問わない）
+            // Bare reserved device names (case does not matter)
             "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9",
         ] {
             assert!(
                 !is_shell_addressable(&OsString::from(name)),
-                "{name:?} はシェルで指せない"
+                "{name:?} cannot be addressed by the shell"
             );
         }
 
         for name in [
             "normal.txt",
-            // 予約名 + 拡張子は普通のファイル
+            // A reserved name + an extension is an ordinary file
             "CON.txt",
             "con.TXT",
             "PRN.txt",
             "COM1.log",
-            // 予約名を**含む**だけ
+            // Merely **contains** a reserved name
             "CONTACT",
             "COM10",
             "COM0",
             "LPT",
-            // 名前の途中のピリオド / スペース
+            // A period / space in the middle of a name
             "a.b",
             "a b",
             ".hidden",
@@ -676,12 +737,13 @@ mod tests {
         ] {
             assert!(
                 is_shell_addressable(&OsString::from(name)),
-                "{name:?} は普通に指せる"
+                "{name:?} can be addressed normally"
             );
         }
     }
 
-    /// 祖先が異常名なら配下もシェルでは指せない。`.` / `..` はパスの構文であって名前ではない。
+    /// If an ancestor has an abnormal name, what is under it cannot be addressed by the shell
+    /// either. `.` / `..` are path syntax, not names.
     #[test]
     fn unaddressable_component_looks_at_every_segment() {
         for path in [
@@ -693,37 +755,39 @@ mod tests {
         ] {
             assert!(
                 has_shell_unaddressable_component(Path::new(path)),
-                "{path} は異常名を含む"
+                "{path} contains an abnormal name"
             );
         }
         for path in [
             r"C:\dir\normal.txt",
             r"C:\dir\CON.txt",
-            // 相対指定はパスの構文。ここを真にすると通常のパスが exact 経路へ落ちる。
+            // A relative component is path syntax. Making it true would drop an ordinary path to
+            // the exact route.
             r"C:\foo\.\bar",
             r"C:\foo\..\bar",
             r"C:\foo\bar\..",
         ] {
             assert!(
                 !has_shell_unaddressable_component(Path::new(path)),
-                "{path} は異常名を含まない"
+                "{path} does not contain an abnormal name"
             );
         }
     }
 
-    /// `exact_wide` は [`file_api_wide`] が**あえて変換しない**ものを変換する（#1706）。
+    /// `exact_wide` converts what [`file_api_wide`] **deliberately does not convert** (#1706).
     ///
-    /// 2 つの入口の差がこの 1 点だけであることを、同じ入力を並べて固定する。既定側
-    /// （`file_api_wide`）が一緒に変換し始めたら #1198 の回帰なので、両方を同時に見る。
+    /// That this is the only difference between the two entry points is pinned by lining up the
+    /// same inputs. If the default side (`file_api_wide`) started converting as well, that would
+    /// be a regression of #1198, so both are looked at at once.
     #[test]
     fn exact_wide_converts_what_file_api_wide_leaves_alone() {
         fn exact(p: &str) -> String {
             let w = exact_wide(Path::new(p));
-            assert_eq!(w.last(), Some(&0), "NUL 終端されていること");
+            assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
             String::from_utf16_lossy(&w[..w.len() - 1])
         }
 
-        // 末尾ピリオド / スペースは exact 側だけが verbatim 化する。
+        // Only the exact side makes a trailing period / space verbatim.
         assert_eq!(text(r"C:\foo\bar."), r"C:\foo\bar.");
         assert_eq!(exact(r"C:\foo\bar."), r"\\?\C:\foo\bar.");
         assert_eq!(text("C:\\foo\\bar "), "C:\\foo\\bar ");
@@ -732,20 +796,21 @@ mod tests {
         assert_eq!(exact(r"C:\foo.\bar"), r"\\?\C:\foo.\bar");
         assert_eq!(exact(r"\\server\share\foo."), r"\\?\UNC\server\share\foo.");
 
-        // 予約名は既定側でも元から変換される（`relies_on_win32_normalization` に掛からない）。
+        // Reserved names are converted on the default side as well from the start (they do not hit
+        // `relies_on_win32_normalization`).
         assert_eq!(text(r"C:\foo\CON"), r"\\?\C:\foo\CON");
         assert_eq!(exact(r"C:\foo\CON"), r"\\?\C:\foo\CON");
 
-        // 変換できないもの（相対・既に verbatim）は exact でもそのまま。
+        // What cannot be converted (relative, already verbatim) stays as it is even for exact.
         assert_eq!(exact(r"docs\readme.txt"), r"docs\readme.txt");
         assert_eq!(exact(r"\\?\C:\foo."), r"\\?\C:\foo.");
     }
 
-    /// `exact_path` は `exact_wide` と同じ形を `PathBuf` で返す（`std::fs` へ渡す用）。
+    /// `exact_path` returns the same form as `exact_wide` as a `PathBuf` (to hand to `std::fs`).
     ///
-    /// **`std::fs` に通常形式のまま渡してはいけない**——`File::create(r"C:\dir\dot.")` は
-    /// 成功するが、できるのは `dot`（実測）。変換を挟まないと、消したい項目ではなく
-    /// **正規化後の別の名前**を触ることになる。
+    /// **Do not pass the ordinary form to `std::fs` as it is** — `File::create(r"C:\dir\dot.")`
+    /// succeeds, but what gets created is `dot` (measured). Without the conversion, it is not the
+    /// item you want to delete but **another, normalized name** that gets touched.
     #[test]
     fn exact_path_is_the_form_std_fs_needs() {
         assert_eq!(
@@ -756,19 +821,20 @@ mod tests {
             exact_path(Path::new("C:\\foo\\bar ")),
             PathBuf::from("\\\\?\\C:\\foo\\bar ")
         );
-        // NUL 終端が混ざっていないこと（`PathBuf` に残ると存在しないパスになる）。
+        // No NUL terminator is mixed in (if it stays in the `PathBuf`, the path does not exist).
         let p = exact_path(Path::new(r"C:\foo\bar."));
         assert!(!p.to_string_lossy().contains('\0'), "{p:?}");
     }
 
-    /// `existing_item_path` は `existing_item_wide` と同じ選び分けを `PathBuf` で返す（#1727）。
+    /// `existing_item_path` returns the same choice as `existing_item_wide` as a `PathBuf` (#1727).
     ///
-    /// **`exact_path` と対で見る。** こちらまで一律 verbatim 化したら、`std::fs` を通る読み取り
-    /// （`read_timestamps`）が `C:\foo.\bar` のような「通常名前空間なら解決できるパス」を
-    /// 取り逃がす＝ #1198 の回帰。異常名だけが exact 側へ倒れること。
+    /// **Read it as a pair with `exact_path`.** If this one were also made verbatim across the
+    /// board, a read through `std::fs` (`read_timestamps`) would miss "paths the ordinary
+    /// namespace can resolve" such as `C:\foo.\bar` — a regression of #1198. Only abnormal names
+    /// must fall to the exact side.
     #[test]
     fn existing_item_path_is_the_selection_in_pathbuf_form() {
-        // 異常名は verbatim（`exact_path` と同じ形）。
+        // Abnormal names are verbatim (the same form as `exact_path`).
         for p in [
             r"C:\foo\bar.",
             "C:\\foo\\bar ",
@@ -778,44 +844,50 @@ mod tests {
             assert_eq!(
                 existing_item_path(Path::new(p)),
                 exact_path(Path::new(p)),
-                "{p:?} は名前そのものを指す形になること"
+                "{p:?} must become the form that points at the name itself"
             );
         }
-        // 通常名前空間の解決に依存するパスは既定のまま（変換しない）。
+        // A path that depends on the resolution of the ordinary namespace stays default (not
+        // converted).
         assert_eq!(
             existing_item_path(Path::new(r"C:\foo\.\bar")),
             PathBuf::from(r"C:\foo\.\bar")
         );
-        // 普通のパスは長パス対応の verbatim 形になる。
+        // An ordinary path becomes the verbatim form that supports long paths.
         assert_eq!(
             existing_item_path(Path::new(r"C:\foo\bar")),
             PathBuf::from(r"\\?\C:\foo\bar")
         );
-        // NUL 終端が混ざっていないこと（`PathBuf` に残ると存在しないパスになる）。
+        // No NUL terminator is mixed in (if it stays in the `PathBuf`, the path does not exist).
         let p = existing_item_path(Path::new(r"C:\foo\bar."));
         assert!(!p.to_string_lossy().contains('\0'), "{p:?}");
     }
 
-    /// 判定も変換も未対サロゲートを壊さないこと（#1563）。
+    /// Neither the check nor the conversion may break a lone surrogate (#1563).
     #[test]
     fn abnormal_name_checks_keep_lone_surrogates() {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
-        // 未対サロゲート 1 つだけの名前。末尾はピリオドでもスペースでもなく予約名でもない。
+        // A name that is a single lone surrogate. The end is neither a period, a space nor a
+        // reserved name.
         let name = OsString::from_wide(&[0xD800]);
         assert!(is_shell_addressable(&name));
 
-        // 未対サロゲート + 末尾ピリオドは異常名。変換後もサロゲートが残ること。
-        let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x002E]; // `C:\<サロゲート>.`
+        // A lone surrogate + a trailing period is an abnormal name. The surrogate must remain
+        // after the conversion.
+        let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x002E]; // `C:\<surrogate>.`
         let path = OsString::from_wide(&raw);
         assert!(has_shell_unaddressable_component(Path::new(&path)));
         let got = exact_wide(Path::new(&path));
-        assert!(!got.contains(&0xFFFD), "置換文字が混ざってはいけない");
-        assert!(got.contains(&0xD800), "サロゲートが残ること");
+        assert!(
+            !got.contains(&0xFFFD),
+            "the replacement character must not be mixed in"
+        );
+        assert!(got.contains(&0xD800), "the surrogate must remain");
     }
 
-    /// 変換 → 剥がしで元へ戻ること（漏らさない側の往復）。
+    /// Convert → strip must return to the original (the round trip of the "do not leak" side).
     #[test]
     fn conversion_round_trips_back_to_the_input() {
         for p in [
@@ -827,30 +899,32 @@ mod tests {
             let mut wide = file_api_wide(Path::new(p));
             wide.pop(); // NUL
             let back = String::from_utf16_lossy(&strip_verbatim_prefix(&wide));
-            assert_eq!(back, p, "{p} は往復で元へ戻る");
+            assert_eq!(back, p, "{p} returns to the original in the round trip");
         }
     }
 
-    /// [`short_path`] は実在するものにだけ答え、`\\?\` を漏らさない（#1413）。
+    /// [`short_path`] answers only for what exists and does not leak `\\?\` (#1413).
     ///
-    /// **短縮名そのものは検証しない。** 8.3 の生成はボリューム単位で無効にでき、無効なら
-    /// `GetShortPathNameW` は失敗せず短縮の要らない部分をそのまま返す（実測 2026-08-28:
-    /// `C:\Windows\System32\drivers\etc\hosts` は入力と同一、`C:\Program Files` は
-    /// `C:\PROGRA~1`）。綴りを期待に固定すると、テスト機のボリューム設定を測っているだけの
-    /// テストになる。ここで縛るのは**この関数が守ると宣言した 2 つ**——実在しないものには
-    /// `None`、返す形に `\\?\` を付けない——に限る。
+    /// **It does not verify the short name itself.** 8.3 generation can be disabled per volume,
+    /// and when it is, `GetShortPathNameW` does not fail and returns the parts that need no
+    /// shortening as they are (measured 2026-08-28: `C:\Windows\System32\drivers\etc\hosts` is
+    /// identical to the input, `C:\Program Files` becomes `C:\PROGRA~1`). Pinning the spelling in
+    /// the expectation would make a test that merely measures the volume setting of the test
+    /// machine. What is bound here is limited to **the two things this function declares it
+    /// guarantees** — `None` for what does not exist, and no `\\?\` on the form it returns.
     #[test]
     fn short_path_answers_only_for_existing_items_and_never_leaks_verbatim() {
-        let dir = tempfile::TempDir::new().expect("一時ディレクトリ");
-        // 8.3 へ潰れる長さの名前（生成が有効なら `LONGDI~1` 相当になる）。
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        // A name long enough to collapse to 8.3 (becomes something like `LONGDI~1` if generation
+        // is enabled).
         let long = dir.path().join("long directory name");
-        std::fs::create_dir(&long).expect("作成");
+        std::fs::create_dir(&long).expect("create");
 
-        let got = short_path(&long).expect("実在するので取得できる");
+        let got = short_path(&long).expect("it exists, so it can be obtained");
         let text = got.to_string_lossy();
         assert!(
             !text.starts_with(r"\\?\"),
-            "アプリの持つ形へ戻すこと（`\\\\?\\` を漏らさない）: {text}"
+            "must return to the form the app holds (do not leak `\\\\?\\`): {text}"
         );
         assert!(
             text.to_ascii_uppercase().ends_with(
@@ -860,12 +934,12 @@ mod tests {
                     .to_string_lossy()
                     .to_ascii_uppercase()
             ) || text.contains('~'),
-            "長形のままか短縮形のどちらかであること: {text}"
+            "must be either the long form as it is or the short form: {text}"
         );
 
         assert!(
             short_path(&long.join("no-such-child")).is_none(),
-            "実在しないパスは None"
+            "a path that does not exist gives None"
         );
     }
 }

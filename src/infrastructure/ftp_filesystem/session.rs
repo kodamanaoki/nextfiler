@@ -1,15 +1,19 @@
-//! FTP / FTPS 接続の確立・認証・証明書 TOFU 検証・エラー写像（#871）。
+//! FTP / FTPS connection setup, authentication, certificate TOFU verification and error mapping
+//! (#871).
 //!
-//! suppaftp の**同期** `RustlsFtpStream` でホストへ接続し、`ftps://` のときは
-//! `into_secure`（Explicit AUTH TLS）で TLS へ昇格する。TLS のサーバー証明書は公的 CA
-//! チェーン検証ではなく、[`TrustedCertsStore`] による**指紋 TOFU**
-//! （[`crate::infrastructure::cert_tofu`]）で検証する（自己署名・社内 CA サーバーにも繋ぐため）。
+//! Connects to the host with the **synchronous** `RustlsFtpStream` of suppaftp, and upgrades to TLS
+//! with `into_secure` (Explicit AUTH TLS) for `ftps://`. The TLS server certificate is verified not
+//! by public CA chain validation but by the **fingerprint TOFU** of [`TrustedCertsStore`]
+//! ([`crate::infrastructure::cert_tofu`]) (so that self-signed and in-house CA servers can be
+//! reached too).
 //!
-//! `RustlsFtpStream` は `into_secure` を呼ばなければ内部の `DataStream::Tcp`（平文ソケット）で
-//! 動くため、平文 FTP と FTPS を**単一の Session 型**で扱える（enum 分岐が不要）。
+//! Unless `into_secure` is called, `RustlsFtpStream` works over the internal `DataStream::Tcp`
+//! (plain socket), so plain FTP and FTPS are handled by a **single Session type** (no enum
+//! branching is needed).
 //!
-//! すべて同期のため、[`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
-//! 契約へそのまま橋渡しでき、SFTP（russh）のような tokio ランタイムは不要。
+//! Everything is synchronous, so it bridges to the
+//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) contract as is,
+//! and no tokio runtime like SFTP's (russh) is needed.
 
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
@@ -23,49 +27,56 @@ use std::time::Duration;
 use suppaftp::types::{FileType as FtpFileType, Response};
 use suppaftp::{FtpError, Mode, RustlsConnector, RustlsFtpStream, Status};
 
-/// 確立済みの FTP / FTPS セッション（1 本の制御接続）。
+/// An established FTP / FTPS session (one control connection).
 ///
-/// [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) が保持し、
-/// 単位操作へ `&Session` として貸し出す。suppaftp の各コマンドは `&mut self` を要するが、
-/// [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) の契約は
-/// `&Session` を渡すため、[`RefCell`] の内部可変性で `&mut` を取り出す（プールは 1 セッションを
-/// 同時に 1 スレッド・1 操作しか貸さないため、実行時借用は決して衝突しない）。`RefCell` は
-/// `!Sync` だが、セッションは常に単一スレッドが専有するため問題ない（`Send` は満たす）。
+/// Held by the [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool)
+/// and lent to unit operations as `&Session`. Each suppaftp command needs `&mut self`, but the
+/// contract of [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
+/// passes `&Session`, so the `&mut` is taken out through the interior mutability of [`RefCell`]
+/// (the pool lends one session to only one thread and one operation at a time, so the runtime
+/// borrows never collide). `RefCell` is `!Sync`, but a session is always occupied by a single
+/// thread, so this is fine (`Send` is satisfied).
 ///
-/// 応答を途中まで読んで止まった失敗のあとは、制御接続の応答の同期がずれる（読み残しが次の
-/// コマンドの応答として読まれる）。そこで [`run`](Self::run) がそのような失敗を「壊れた」と記録し、
-/// プールへ戻さない（#2908）。
+/// After a failure that stopped partway through reading a reply, the reply synchronization of the
+/// control connection goes out of step (the unread remainder is read as the reply to the next
+/// command). So [`run`](Self::run) records such a failure as "broken" and does not return the
+/// session to the pool (#2908).
 pub struct FtpSession {
-    /// suppaftp の制御ストリーム。単位操作・転送はここへ委譲する。
+    /// The control stream of suppaftp. Unit operations and transfers delegate to it.
     ftp: std::cell::RefCell<RustlsFtpStream>,
-    /// 応答を途中まで読んで止まった失敗の記録。立ったらコマンドを送らず、プールへも戻さない。
+    /// Record of a failure that stopped partway through reading a reply. Once set, no command is
+    /// sent and the session is not returned to the pool.
     broken: std::cell::Cell<bool>,
 }
 
 impl FtpSession {
-    /// 制御ストリームを可変借用してクロージャを実行する。
+    /// Mutably borrows the control stream and runs the closure.
     ///
-    /// プールの排他保証により実行時借用は衝突しないが、万一の再入（同一スレッドでの二重借用）は
-    /// [`RefCell`] が panic で検出する（データ競合より安全側に倒す）。
+    /// The pool's exclusivity guarantee means runtime borrows do not collide, but on the off chance
+    /// of re-entry (a double borrow on the same thread) [`RefCell`] detects it with a panic
+    /// (falling to the safe side rather than a data race).
     ///
-    /// **このモジュールの外へは出さない**（#2908）。外からコマンドを送る経路は [`run`](Self::run)
-    /// だけにして、壊れたセッションの記録を素通りする道を型で塞ぐ。ソケットに直接触る用途は
-    /// [`quit`](Self::quit) と [`shutdown_control`](Self::shutdown_control) に分けてある。
+    /// **Not exposed outside this module** (#2908). The only route to send commands from outside is
+    /// [`run`](Self::run), so the type closes the path that would bypass the broken-session record.
+    /// The uses that touch the socket directly are split into [`quit`](Self::quit) and
+    /// [`shutdown_control`](Self::shutdown_control).
     fn with<R>(&self, f: impl FnOnce(&mut RustlsFtpStream) -> R) -> R {
         f(&mut self.ftp.borrow_mut())
     }
 
-    /// 制御接続へコマンドを送る単位操作の共通経路（#2908）。
+    /// The common route for unit operations that send commands to the control connection (#2908).
     ///
-    /// 壊れたと記録済みなら `f` を呼ばず（コマンドを送らず）`NotConnected` を返す。`NotConnected` は
-    /// 切断種別なので、プールはそのセッションを捨てる（読み取り操作なら新しい接続で 1 回だけ
-    /// 再試行する）。複数のコマンドを送る操作が途中で壊れたとき、残りのコマンドがずれた応答を
-    /// 読み進めないための関門。
+    /// If already recorded as broken, it does not call `f` (sends no command) and returns
+    /// `NotConnected`. `NotConnected` is a disconnect kind, so the pool discards that session (for
+    /// a read operation it retries only once on a new connection). A gate so that, when an
+    /// operation that sends several commands breaks partway, the remaining commands do not read
+    /// along on out-of-step replies.
     ///
-    /// `f` が失敗したとき、[`FtpError::UnexpectedResponse`] **以外**なら壊れたと記録する。
-    /// `UnexpectedResponse`（`426` など）は完全な 1 応答を読み終えているので同期は保たれる。
-    /// それ以外（`BadResponse`・`ConnectionError`・`SecureError` など）は応答を途中まで読んで
-    /// 止まった可能性があるか、状態が分からないので、安全側に倒して壊れたとみなす。
+    /// When `f` fails, anything **other than** [`FtpError::UnexpectedResponse`] is recorded as
+    /// broken. `UnexpectedResponse` (`426` etc.) has finished reading one complete reply, so the
+    /// synchronization is kept. Anything else (`BadResponse`, `ConnectionError`, `SecureError`,
+    /// etc.) may have stopped partway through reading a reply, or the state is unknown, so it falls
+    /// to the safe side and is regarded as broken.
     pub(crate) fn run<R>(
         &self,
         f: impl FnOnce(&mut RustlsFtpStream) -> suppaftp::FtpResult<R>,
@@ -85,20 +96,23 @@ impl FtpSession {
         result
     }
 
-    /// 応答の同期がずれたと記録されているか（プールが返却前に確かめる）。
+    /// Whether the reply synchronization is recorded as out of step (the pool checks it before
+    /// taking a session back).
     pub(crate) fn is_broken(&self) -> bool {
         self.broken.get()
     }
 
-    /// `QUIT` を送って制御接続を閉じる（best-effort。結果は見ない）。使い捨てのセッション
-    /// （資格情報の事前検証・証明書のプローブ）を閉じるときだけ使う。
+    /// Sends `QUIT` and closes the control connection (best-effort; the result is not looked at).
+    /// Used only when closing throwaway sessions (pre-verification of credentials, certificate
+    /// probes).
     pub(crate) fn quit(&self) {
         self.with(|ftp| {
             let _ = ftp.quit();
         });
     }
 
-    /// 制御ソケットを両方向とも `shutdown` する（中途の転送を捨てるとき。応答待ちを即座に失敗させる）。
+    /// `shutdown`s the control socket in both directions (when discarding a transfer midway; makes
+    /// a wait for a reply fail immediately).
     pub(crate) fn shutdown_control(&self) {
         self.with(|ftp| {
             let _ = ftp.get_ref().shutdown(std::net::Shutdown::Both);
@@ -106,7 +120,7 @@ impl FtpSession {
     }
 }
 
-/// `host:port` を最初の [`SocketAddr`] へ解決する。DNS 失敗は [`AppError::Io`] にする。
+/// Resolves `host:port` to the first [`SocketAddr`]. A DNS failure becomes [`AppError::Io`].
 fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, AppError> {
     (host, port)
         .to_socket_addrs()
@@ -120,7 +134,8 @@ fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, AppError> {
         })
 }
 
-/// タイムアウト付きの制御用 TCP ソケットを開く（接続確立＋各操作の read/write 上限を設定）。
+/// Opens a TCP socket for control with timeouts (sets the connection establishment limit plus the
+/// read/write limit of each operation).
 fn open_control_socket(
     host: &str,
     port: u16,
@@ -129,13 +144,14 @@ fn open_control_socket(
 ) -> Result<TcpStream, AppError> {
     let addr = resolve_addr(host, port)?;
     let tcp = TcpStream::connect_timeout(&addr, connect_timeout).map_err(AppError::Io)?;
-    // 無応答サーバーでのハングを防ぐため、制御チャネルの read/write に上限を設ける。
+    // To prevent a hang on an unresponsive server, put a limit on read/write of the control
+    // channel.
     let _ = tcp.set_read_timeout(Some(op_timeout));
     let _ = tcp.set_write_timeout(Some(op_timeout));
     Ok(tcp)
 }
 
-/// パッシブデータ接続にも同じタイムアウトを設定する `passive_stream_builder` を作る。
+/// Builds a `passive_stream_builder` that sets the same timeouts on passive data connections too.
 fn passive_builder(
     connect_timeout: Duration,
     op_timeout: Duration,
@@ -149,11 +165,12 @@ fn passive_builder(
     }
 }
 
-/// ホストへ接続し、`ftps://` なら TLS 昇格（証明書 TOFU 検証）と認証まで行う。
+/// Connects to the host and, for `ftps://`, goes as far as the TLS upgrade (certificate TOFU
+/// verification) and authentication.
 ///
-/// `cert_mode` が [`CertMode::CaptureOnly`] のときは証明書を受理して指紋だけ捕捉する
-/// （TOFU プローブ用。認証も行わないよう `authenticate=false` を渡すこと）。戻り値の
-/// [`CapturedCert`] は `secure` のときのみ `Some`。
+/// When `cert_mode` is [`CertMode::CaptureOnly`], it accepts the certificate and only captures the
+/// fingerprint (for the TOFU probe; pass `authenticate=false` so that it does not authenticate
+/// either). The returned [`CapturedCert`] is `Some` only when `secure`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn establish(
     host: &str,
@@ -168,28 +185,29 @@ pub(crate) fn establish(
     authenticate_after: bool,
 ) -> Result<(FtpSession, Option<CapturedCert>), AppError> {
     let tcp = open_control_socket(host, port, connect_timeout, op_timeout)?;
-    // connect_with_stream は 220 ウェルカムを読む。
+    // connect_with_stream reads the 220 welcome.
     let mut ftp = RustlsFtpStream::connect_with_stream(tcp).map_err(map_ftp_error)?;
-    // EPSV（拡張パッシブ）を既定にする。単一ポート・IPv6 対応で、多くのモダンサーバーが
-    // PASV より EPSV を正しく扱う（NAT 越えも安定）。
+    // Make EPSV (extended passive) the default. It uses a single port and supports IPv6, and many
+    // modern servers handle EPSV more correctly than PASV (also stable across NAT).
     ftp.set_mode(Mode::ExtendedPassive);
     ftp = ftp.passive_stream_builder(passive_builder(connect_timeout, op_timeout));
 
     let mut captured = None;
     if secure {
-        // OS の信頼判定（#1035）は要らない: FTPS の URL を外部アプリへ引き渡す経路が無く、
-        // 判定はハンドシェイクごとのチェーン構築ぶんだけ費用がかかる。
+        // The OS trust decision (#1035) is not needed: there is no route that hands an FTPS URL to
+        // an external app, and the decision costs a chain build on every handshake.
         let (tls_config, captured_cell) =
             build_tofu_tls_config(trusted_certs, host, port, cert_mode, None);
         let connector = RustlsConnector::from(tls_config);
-        // AUTH TLS → TLS ハンドシェイク（ここで verify_server_cert が呼ばれ指紋を捕捉）→ PBSZ/PROT。
+        // AUTH TLS → TLS handshake (verify_server_cert is called here and captures the fingerprint)
+        // → PBSZ/PROT.
         ftp = ftp.into_secure(connector, host).map_err(map_ftp_error)?;
         captured = captured_cell.lock().unwrap().clone();
     }
 
     if authenticate_after {
         authenticate(&mut ftp, user, credential)?;
-        // 常にバイナリ転送（テキスト変換で壊さない）。
+        // Always binary transfer (do not corrupt through text conversion).
         ftp.transfer_type(FtpFileType::Binary)
             .map_err(map_ftp_error)?;
     }
@@ -203,10 +221,12 @@ pub(crate) fn establish(
     ))
 }
 
-/// TOFU プローブ: FTPS の TLS ハンドシェイクだけ行いサーバー証明書の指紋を捕捉して切断する。
+/// TOFU probe: performs only the TLS handshake of FTPS, captures the fingerprint of the server
+/// certificate, and disconnects.
 ///
-/// 認証前に呼べる（TLS 昇格は login より前）。UI の TOFU ダイアログが評価結果
-/// （未知／一致／不一致）に応じて受理を確認し、受理なら記録してから通常接続する。
+/// Can be called before authentication (the TLS upgrade comes before login). The TOFU dialog of the
+/// UI asks for acceptance according to the evaluation result (unknown / match / mismatch), and on
+/// acceptance records it and then connects normally.
 pub(crate) fn probe_cert(
     host: &str,
     port: u16,
@@ -226,16 +246,18 @@ pub(crate) fn probe_cert(
         CertMode::CaptureOnly,
         false,
     )?;
-    // プローブは証明書取得だけが目的。制御接続を明示的に閉じる（best-effort）。
+    // The probe only aims to obtain the certificate. Close the control connection explicitly
+    // (best-effort).
     session.quit();
     captured.ok_or_else(|| {
         AppError::InternalError("FTPS server certificate was not captured during handshake".into())
     })
 }
 
-/// ユーザー名／パスワードでログインする。資格情報が `None` のときは匿名接続を試みる（パスワードは
-/// メールアドレス風の `anonymous@nextfiler`、ユーザー名はプロファイルの値で、空なら `anonymous`）。
-/// SFTP と異なり秘密鍵・OAuth は非対応。
+/// Logs in with a username / password. When the credential is `None`, it tries an anonymous
+/// connection (the password is the email-address-like `anonymous@nextfiler`, and the username is
+/// the profile's value, or `anonymous` if empty). Unlike SFTP, private keys and OAuth are not
+/// supported.
 fn authenticate(
     ftp: &mut RustlsFtpStream,
     profile_user: &str,
@@ -245,7 +267,7 @@ fn authenticate(
         Some(Credential::UsernamePassword {
             username, password, ..
         }) => {
-            // プロファイル（URL）のユーザーを優先し、空なら資格情報側を使う。
+            // Prefer the user of the profile (URL), and use the credential's if it is empty.
             let user = if !profile_user.is_empty() {
                 profile_user.to_string()
             } else {
@@ -254,7 +276,8 @@ fn authenticate(
             (user, password.clone())
         }
         None => {
-            // 匿名接続。慣例に従い user=anonymous、パスワードはメールアドレス風の任意文字列。
+            // Anonymous connection. By convention user=anonymous, and the password is an arbitrary
+            // email-address-like string.
             let user = if profile_user.is_empty() {
                 "anonymous".to_string()
             } else {
@@ -278,13 +301,14 @@ fn authenticate(
     ftp.login(&user, &password).map_err(map_ftp_error)
 }
 
-/// suppaftp の [`FtpError`] を [`AppError`] へ写像する。ソケット断は [`AppError::Io`] の切断系
-/// [`ErrorKind`] を保ったまま返し、プールの自動再接続（`is_disconnect_io_error`）を効かせる。
+/// Maps the suppaftp [`FtpError`] to [`AppError`]. A socket drop is returned as [`AppError::Io`]
+/// keeping its disconnect-kind [`ErrorKind`], so the pool's automatic reconnection
+/// (`is_disconnect_io_error`) takes effect.
 pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
     match error {
-        // 下層ソケットのエラーはそのまま（ErrorKind を保持）。
+        // Errors of the underlying socket pass as is (the ErrorKind is kept).
         FtpError::ConnectionError(io) => AppError::Io(io),
-        // TLS エラー（証明書 TOFU 拒否を含む）は認証系として明示する。
+        // TLS errors (including a certificate TOFU rejection) are stated as authentication errors.
         FtpError::SecureError(msg) => {
             AppError::AuthenticationError(format!("FTPS TLS error: {msg}").into())
         }
@@ -300,15 +324,16 @@ pub(crate) fn map_ftp_error(error: FtpError) -> AppError {
     }
 }
 
-/// FTP のレスポンスコードを [`AppError`] 種別へ対応させる。
+/// Maps an FTP response code to an [`AppError`] kind.
 fn map_response(resp: Response) -> AppError {
     let body = String::from_utf8_lossy(&resp.body).trim().to_string();
     match resp.status {
-        // 550 は「存在しない」以外に権限不足・MKD の『既に存在』もカバーする。単一コードでは
-        // 判別できないため、サーバーの応答文（英語慣用句）から推定して振り分ける。判別できない
-        // ものは「存在しない」に倒さず `Io` のまま（#2139）。
+        // Besides "does not exist", 550 also covers insufficient permission and MKD's "already
+        // exists". A single code cannot tell them apart, so they are sorted by inference from the
+        // server's reply text (English idioms). Anything indistinguishable stays `Io` rather than
+        // falling to "does not exist" (#2139).
         Status::FileUnavailable => classify_550(body),
-        // 530: 未ログイン（認証失敗）。
+        // 530: not logged in (authentication failure).
         Status::NotLoggedIn => AppError::AuthenticationError(body.into()),
         other => AppError::Io(std::io::Error::other(format!(
             "FTP error ({other:?}): {body}"
@@ -316,18 +341,21 @@ fn map_response(resp: Response) -> AppError {
     }
 }
 
-/// 550 応答の本文から [`AppError`] 種別を推定する。応答文はサーバー依存だが、権限不足・既存・
-/// 不在の慣用句は概ね共通のため、それらを拾う。**どれにも一致しない 550 は
-/// [`AppError::Io`] のまま**（#2139）。
+/// Infers the [`AppError`] kind from the body of a 550 reply. The reply text depends on the
+/// server, but the idioms for insufficient permission, already existing and nonexistent are
+/// largely common, so those are picked up. **A 550 that matches none of them stays
+/// [`AppError::Io`]** (#2139).
 ///
-/// かつては残りを [`AppError::PathNotFound`] にフォールバックしていたが、`PathNotFound` は
-/// `try_exists` が `Ok(false)`＝「確かに無い」に写す唯一の種別になり、タグ掃除の恒久削除の
-/// 根拠になる。非英語の応答文を返すサーバーの権限拒否まで「無い」に倒すと、実在する
-/// `ftp://` のキーが掃除される。判別できないものは「分からない」として残す側に倒す。
+/// It used to fall back to [`AppError::PathNotFound`] for the rest, but `PathNotFound` is the only
+/// kind that `try_exists` maps to `Ok(false)`, i.e. "definitely does not exist", and it becomes
+/// the basis for the permanent deletion of the tag cleanup. If even the permission denials of
+/// servers that return non-English reply text fell to "does not exist", the keys of `ftp://` items
+/// that really exist would be cleaned up. What cannot be told apart falls to the side of staying
+/// "unknown".
 ///
-/// **ベストエフォート**。部分文字列判定のため、ファイル名由来の誤分類（例:
-/// `nonexistent.dat not found` が `exist` に一致）は起こり得る。厳密化するなら操作文脈
-/// （MKD か DELE か等）を渡して分類する。
+/// **Best effort**. Because it is a substring check, misclassification derived from file names
+/// (e.g. `nonexistent.dat not found` matches `exist`) can happen. To make it strict, pass the
+/// operation context (MKD or DELE, etc.) and classify with it.
 fn classify_550(body: String) -> AppError {
     let lower = body.to_ascii_lowercase();
     if lower.contains("permission") || lower.contains("denied") || lower.contains("not allowed") {
@@ -335,15 +363,15 @@ fn classify_550(body: String) -> AppError {
     } else if is_not_found_idiom(&lower) {
         AppError::PathNotFound(body)
     } else if lower.contains("exist") {
-        // 「already exists」「directory exists」等（MKD の重複）。「does not exist」等は
-        // 上の不在の慣用句で先に拾っている。
+        // "already exists", "directory exists", etc. (a duplicate for MKD). "does not exist" and
+        // the like are picked up first by the nonexistence idioms above.
         AppError::AlreadyExists(body)
     } else {
         AppError::Io(std::io::Error::other(format!("FTP error (550): {body}")))
     }
 }
 
-/// 550 の本文が「無い」を言っているか（英語慣用句）。
+/// Whether the body of a 550 says "does not exist" (English idioms).
 fn is_not_found_idiom(lower: &str) -> bool {
     lower.contains("no such")
         || lower.contains("not exist")
@@ -384,7 +412,7 @@ mod tests {
 
     #[test]
     fn test_classify_550_not_exist_is_path_not_found() {
-        // 「does not exist」「no such file」は AlreadyExists ではなく PathNotFound。
+        // "does not exist" and "no such file" are PathNotFound, not AlreadyExists.
         for body in [
             "File does not exist",
             "550 No such file or directory",
@@ -398,9 +426,10 @@ mod tests {
         }
     }
 
-    /// 不在・権限・既存のどの慣用句にも一致しない 550 は `PathNotFound` に倒さない（#2139）。
-    /// 倒すと `try_exists` が `Ok(false)`＝「確かに無い」に写し、非英語サーバーの権限拒否で
-    /// 実在する `ftp://` のキーがタグ掃除に数えられる。
+    /// A 550 that matches none of the nonexistence, permission or already-exists idioms does not
+    /// fall to `PathNotFound` (#2139). If it did, `try_exists` would map it to `Ok(false)`, i.e.
+    /// "definitely does not exist", and on a permission denial from a non-English server the key of
+    /// a `ftp://` item that really exists would be counted in the tag cleanup.
     #[test]
     fn test_classify_550_ambiguous_is_not_path_not_found() {
         for body in [
@@ -425,7 +454,8 @@ mod tests {
 
     #[test]
     fn test_map_ftp_error_connection_preserves_kind() {
-        // 切断系 ErrorKind を保って Io へ写像し、プールの自動再接続を効かせる。
+        // Map to Io keeping the disconnect-kind ErrorKind, so the pool's automatic reconnection
+        // takes effect.
         let io = std::io::Error::new(ErrorKind::ConnectionReset, "reset");
         let mapped = map_ftp_error(FtpError::ConnectionError(io));
         match mapped {
@@ -436,7 +466,7 @@ mod tests {
 
     #[test]
     fn test_map_ftp_error_secure_is_auth_error() {
-        // 証明書 TOFU 拒否（SecureError）は認証エラーとして提示する。
+        // A certificate TOFU rejection (SecureError) is presented as an authentication error.
         let mapped = map_ftp_error(FtpError::SecureError("cert rejected".to_string()));
         assert!(matches!(mapped, AppError::AuthenticationError(_)));
     }

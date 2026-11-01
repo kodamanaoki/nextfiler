@@ -1,21 +1,23 @@
-//! WIC による画像デコードの共用モジュール。
+//! A shared module for image decoding with WIC.
 //!
-//! プレビュー（原寸, #795）とサムネイル（書庫内画像, #1445）の両方が使う。バイト列を WIC で
-//! 32bpp PBGRA のトップダウン DIB（`HBITMAP`）へデコードし、所有ラッパ [`WicDib`] で返す。
-//! `fit` を指定すると縦横比を保ったまま枠へ収める縮小デコードになる（拡大はしない）。
+//! Used by both the preview (full size, #795) and thumbnails (images inside archives, #1445). It
+//! decodes bytes with WIC into a 32bpp PBGRA top-down DIB (`HBITMAP`) and returns it in the owning
+//! wrapper [`WicDib`]. Specifying `fit` makes it a shrinking decode that fits the image into a
+//! frame while keeping the aspect ratio (it does not enlarge).
 //!
-//! COM は呼び出しスレッドで STA 初期化済みが前提（`JobManager` の Concurrent レーンが各ワーカー
-//! 起動時に [`crate::infrastructure::com_scope::ComScope`] で初期化する）。本モジュールでは追加の
-//! COM 初期化を行わない。
+//! COM is assumed to be STA-initialized on the calling thread (the Concurrent lane of `JobManager`
+//! initializes each worker with [`crate::infrastructure::com_scope::ComScope`] when it starts).
+//! This module does no additional COM initialization.
 
 use crate::application::preview::PreviewBitmap;
 use crate::application::roles_updater::ThumbBitmap;
 
-/// WIC でデコードした 32bpp DIB（`HBITMAP`）を所有し、Drop で `DeleteObject` する。
+/// Owns a 32bpp DIB (`HBITMAP`) decoded by WIC and calls `DeleteObject` on Drop.
 ///
-/// [`crate::infrastructure::thumbnail::GdiThumbBitmap`] と同型。ワーカースレッド → UI スレッドへ
-/// move で渡すため `Send`。所有権は一意（Clone 不可）で、落ちる全経路（キャンセル後破棄・差し替え）
-/// で解放されるためリークしない。
+/// The same kind as [`crate::infrastructure::thumbnail::GdiThumbBitmap`]. It is `Send` because it
+/// is passed from a worker thread to the UI thread by move. Ownership is unique (no Clone), and it
+/// is released on every path on which it is dropped (discard after cancel, replacement), so it does
+/// not leak.
 #[derive(Debug)]
 pub(crate) struct WicDib {
     hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
@@ -23,12 +25,13 @@ pub(crate) struct WicDib {
     height: i32,
 }
 
-// SAFETY: `HBITMAP` は GDI のプロセスグローバルなハンドルで生成スレッドに束縛されない。所有権は
-// 本ラッパで一意化されており（Clone 不可・move のみ）、別スレッドでの `DeleteObject` も安全。
+// SAFETY: `HBITMAP` is a process-global GDI handle and is not bound to the thread that created it.
+// Ownership is made unique by this wrapper (no Clone, move only), so `DeleteObject` on another
+// thread is safe too.
 //
-// 要求元: `PreviewBitmap: Send`（`src/application/preview.rs`）/ `ThumbBitmap: Send`
-// （`src/application/roles_updater.rs`）。`HBITMAP` は `*mut c_void` を包むので自動では `Send` に
-// ならない。許可リストは `tests/unsafe_send_sync_test.rs`。
+// Required by: `PreviewBitmap: Send` (`src/application/preview.rs`) / `ThumbBitmap: Send`
+// (`src/application/roles_updater.rs`). `HBITMAP` wraps a `*mut c_void`, so it is not `Send`
+// automatically. The allow list is `tests/unsafe_send_sync_test.rs`.
 unsafe impl Send for WicDib {}
 
 impl PreviewBitmap for WicDib {
@@ -61,21 +64,24 @@ impl Drop for WicDib {
     }
 }
 
-/// デコード後のピクセル総数の上限（幅 × 高さ）。入力バイト数（`MAX_IMAGE_BYTES`）だけでは
-/// 圧縮画像の**展開後**サイズを縛れないため、この上限で `CreateDIBSection` の確保量（× 4 バイト）を
-/// 抑える。40M ピクセル ≒ 160MB の DIB。超過はデコードせず [`ImageDecodeError::TooLarge`] とする。
-/// 判定は**元画像（フレーム）の寸法**に対して行う（縮小デコードでも元が巨大なら弾く）。
+/// The upper limit on the total pixel count after decoding (width × height). The input byte count
+/// (`MAX_IMAGE_BYTES`) alone cannot bound the size of a compressed image **after expansion**, so
+/// this limit caps the amount `CreateDIBSection` allocates (× 4 bytes). 40M pixels ≒ a 160MB DIB.
+/// Exceeding it is not decoded and becomes [`ImageDecodeError::TooLarge`]. The decision is made on
+/// **the dimensions of the original image (frame)** (even for a shrinking decode, a huge original
+/// is rejected).
 pub(crate) const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
-/// 画像デコードの失敗理由。`TooLarge`（展開後サイズ上限超過）と一般失敗を区別し、前者は
-/// メタ表示の `TooLarge`、後者は `DecodeFailed` へマップする。
+/// The reason an image decode failed. It distinguishes `TooLarge` (the size after expansion
+/// exceeded the limit) from a general failure; the former maps to the metadata display's `TooLarge`
+/// and the latter to `DecodeFailed`.
 pub(crate) enum ImageDecodeError {
     TooLarge,
     Failed,
 }
 
-/// 長辺が `fit` を超えるときだけ、縦横比を保って長辺 `fit` へ縮小した寸法を返す（短辺は
-/// `max(1, round)`）。拡大はしない。
+/// Only when the long side exceeds `fit`, returns the dimensions shrunk to a long side of `fit`
+/// while keeping the aspect ratio (the short side is `max(1, round)`). It does not enlarge.
 fn fit_dimensions(w: u32, h: u32, fit: u32) -> (u32, u32) {
     let long = w.max(h);
     if long <= fit {
@@ -91,13 +97,14 @@ fn fit_dimensions(w: u32, h: u32, fit: u32) -> (u32, u32) {
     (scale(w), scale(h))
 }
 
-/// バイト列を WIC でデコードし、32bpp PBGRA のトップダウン DIB（`HBITMAP`）を生成する。
+/// Decodes bytes with WIC and creates a 32bpp PBGRA top-down DIB (`HBITMAP`).
 ///
-/// `fit: None` は原寸（プレビュー）。`fit: Some(n)` は長辺が `n` を超えるときだけ縦横比を保って
-/// 長辺 `n` へ縮小する（拡大しない。サムネイル用）。
+/// `fit: None` is full size (preview). `fit: Some(n)` shrinks to a long side of `n` while keeping
+/// the aspect ratio only when the long side exceeds `n` (it does not enlarge; for thumbnails).
 ///
-/// PBGRA（乗算済みアルファ）で持つことで、描画側は `AlphaBlend`（`AC_SRC_ALPHA`）でホスト背景へ
-/// 合成できる（透過 PNG 等が正しく重なる）。COM は呼び出しスレッドで STA 初期化済みが前提。
+/// Holding it as PBGRA (premultiplied alpha) lets the drawing side composite it onto the host
+/// background with `AlphaBlend` (`AC_SRC_ALPHA`) (a transparent PNG etc. overlaps correctly). COM
+/// is assumed to be STA-initialized on the calling thread.
 pub(crate) fn decode_image_to_dib(
     bytes: &[u8],
     fit: Option<u32>,
@@ -114,10 +121,11 @@ pub(crate) fn decode_image_to_dib(
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::core::Interface;
 
-    // SAFETY: すべて COM 呼び出し。COM はワーカースレッドで STA 初期化済み。生成した各 COM
-    // オブジェクトは RAII（Drop で Release）され、`HBITMAP` は所有ラッパ `WicDib` へ
-    // 即格納して RAII 管理する。ピクセルコピー先は `CreateDIBSection` が確保した DIB メモリで、
-    // 出力の幅 × 高さ × 4 バイトちょうどのスライスに対してのみ書き込む。
+    // SAFETY: everything is a COM call. COM is already STA-initialized on the worker thread. Each
+    // COM object created is managed by RAII (Release on Drop), and the `HBITMAP` is stored
+    // immediately in the owning wrapper `WicDib` and managed by RAII. The pixel copy destination is
+    // the DIB memory that `CreateDIBSection` allocated, and writing happens only to a slice of
+    // exactly the output's width × height × 4 bytes.
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -128,8 +136,9 @@ pub(crate) fn decode_image_to_dib(
             .map_err(|_| ImageDecodeError::Failed)?;
         let frame = decoder.GetFrame(0).map_err(|_| ImageDecodeError::Failed)?;
 
-        // 元画像の寸法で上限を判定する。小さな圧縮入力でも巨大な w × h を宣言でき、直後の
-        // `CreateDIBSection` が数 GB を確保してメモリ枯渇し得るため、ここで確定的に弾く。
+        // Decide the limit by the dimensions of the original image. Even a small compressed input
+        // can declare a huge w × h, and the `CreateDIBSection` right after could allocate several
+        // GB and exhaust memory, so reject it deterministically here.
         let (mut src_w, mut src_h) = (0u32, 0u32);
         frame
             .GetSize(&mut src_w, &mut src_h)
@@ -141,7 +150,8 @@ pub(crate) fn decode_image_to_dib(
             return Err(ImageDecodeError::TooLarge);
         }
 
-        // 32bpp PBGRA へフォーマット変換する（元がパレット/グレースケール/CMYK 等でも一律 BGRA に）。
+        // Convert the format to 32bpp PBGRA (uniformly to BGRA even if the original is palette /
+        // grayscale / CMYK etc.).
         let converter = factory
             .CreateFormatConverter()
             .map_err(|_| ImageDecodeError::Failed)?;
@@ -156,7 +166,7 @@ pub(crate) fn decode_image_to_dib(
             )
             .map_err(|_| ImageDecodeError::Failed)?;
 
-        // 出力元。縮小が要るときだけスケーラを挟む（Fant 補間）。
+        // The output source. Insert a scaler only when shrinking is needed (Fant interpolation).
         let (w, h) = match fit {
             Some(n) if n >= 1 => fit_dimensions(src_w, src_h, n),
             _ => (src_w, src_h),
@@ -173,8 +183,8 @@ pub(crate) fn decode_image_to_dib(
             converter.cast().map_err(|_| ImageDecodeError::Failed)?
         };
 
-        // 過大な確保を防ぐガード（w*h*4 が usize/ i32 を溢れさせないこと）。上の上限を通っていれば
-        // 通常は溢れないが、防御的に確認する。
+        // A guard against an excessive allocation (w*h*4 must not overflow usize / i32). If the
+        // limit above has been passed it does not normally overflow, but check defensively.
         let (w_i32, h_i32) = (
             i32::try_from(w).map_err(|_| ImageDecodeError::Failed)?,
             i32::try_from(h).map_err(|_| ImageDecodeError::Failed)?,
@@ -186,13 +196,13 @@ pub(crate) fn decode_image_to_dib(
             .checked_mul(h as usize)
             .ok_or(ImageDecodeError::Failed)?;
 
-        // トップダウン（biHeight を負に）32bpp DIB を作る。CreateDIBSection が確保したメモリへ
-        // WIC が直接ピクセルを書き込む。
+        // Create a top-down (negative biHeight) 32bpp DIB. WIC writes the pixels directly into the
+        // memory that CreateDIBSection allocated.
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: w_i32,
-                biHeight: -h_i32, // 負 = トップダウン
+                biHeight: -h_i32, // negative = top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -214,7 +224,8 @@ pub(crate) fn decode_image_to_dib(
             return Err(ImageDecodeError::Failed);
         }
 
-        // DIB メモリへ直接コピー。失敗時は作成済み HBITMAP を破棄してから返す。
+        // Copy directly into the DIB memory. On failure, discard the HBITMAP that was created and
+        // then return.
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, buf_size);
         if source
             .CopyPixels(std::ptr::null(), stride as u32, dst)
@@ -238,9 +249,9 @@ pub(crate) fn decode_image_to_dib(
 mod tests {
     use super::*;
 
-    /// 24bpp の単色 BMP を手組みする（幅と高さを別々に指定できる）。
+    /// Hand-builds a single-color 24bpp BMP (width and height can be specified separately).
     fn make_bmp(width: i32, height: i32) -> Vec<u8> {
-        let row_bytes = (((width * 3) + 3) / 4) * 4; // 4 バイト境界へパディング
+        let row_bytes = (((width * 3) + 3) / 4) * 4; // padded to a 4-byte boundary
         let pixel_bytes = (row_bytes * height) as usize;
         let file_size = 54 + pixel_bytes;
         let mut buf = Vec::with_capacity(file_size);
@@ -304,7 +315,8 @@ mod tests {
 mod fit_tests {
     use super::fit_dimensions;
 
-    /// 縮小の境界値（COM 不要の純関数）。四捨五入・短辺の下限 1・拡大しないことを固定する。
+    /// Boundary values of shrinking (a pure function that needs no COM). Pins rounding, the lower
+    /// bound of 1 for the short side, and not enlarging.
     #[test]
     fn fit_dimensions_boundaries() {
         assert_eq!(fit_dimensions(96, 96, 96), (96, 96));

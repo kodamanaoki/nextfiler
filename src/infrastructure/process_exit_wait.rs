@@ -1,21 +1,25 @@
-//! 起動した外部プロセスの終了を、別スレッドで待って知らせる（#1458）。
+//! Waits on another thread for a launched external process to exit, and notifies (#1458).
 //!
-//! リモートファイルの編集で、エディターが閉じたらセッション（一時コピーと監視）を締めるために
-//! 使う。待つのはプロセスハンドルで、`WaitForMultipleObjects` に **プロセスと停止イベントの
-//! 2 本**を渡す。停止イベントがあるので、アプリ側の都合（セッションを先に締める・アプリ終了）
-//! で待ちをいつでも止められる——プロセスだけを `INFINITE` で待つと、エディターが閉じない限り
-//! スレッドが返らず、`Drop` の join で UI スレッドが固まる。
+//! Used in editing a remote file, to close the session (the temporary copy and the watch) when the
+//! editor is closed. What is waited on is the process handle, and `WaitForMultipleObjects` is given
+//! **two handles, the process and a stop event**. Thanks to the stop event, the wait can be
+//! stopped at any time for the app's own reasons (closing the session first, quitting the app) —
+//! if only the process were waited on with `INFINITE`, the thread would not return until the editor
+//! is closed, and the join in `Drop` would freeze the UI thread.
 //!
-//! 通知は**プロセス側が先に立ったときだけ**。停止で抜けたときは `on_exit` を呼ばない
-//! （締める側が自分で後始末するので、二重に締めない）。
+//! The notification is given **only when the process side was signaled first**. When it exits
+//! through the stop, `on_exit` is not called (the side that closes does its own cleanup, so it is
+//! not closed twice).
 //!
-//! # Send の扱い
+//! # Handling of Send
 //!
-//! `stop_event` は `HANDLE` でなく `isize` で持つ（[`DirectoryWatcher`] と同じ。
-//! `unsafe impl Send` を書かず自動導出に任せる）。別スレッドから行う操作は `SetEvent` だけで、
-//! スレッド安全。プロセスハンドルも整数にしてワーカーへ渡し（`HANDLE` は `Send` でない）、
-//! ワーカーが [`Owned`] に戻して待ち終えたあとに閉じる。停止イベントはワーカーに渡さず `Drop` が join のあとに閉じる——ワーカーが先に閉じると、
-//! ワーカーが自然終了した直後の `SetEvent` が再利用済みのハンドル値へ飛びうる。
+//! `stop_event` is held as an `isize`, not a `HANDLE` (the same as [`DirectoryWatcher`]; no
+//! `unsafe impl Send` is written and the automatic derivation is relied on). The only operation
+//! done from another thread is `SetEvent`, which is thread-safe. The process handle is also turned
+//! into an integer and handed to the worker (`HANDLE` is not `Send`), and the worker turns it back
+//! into an [`Owned`] and closes it after the wait is over. The stop event is not handed to the
+//! worker, and `Drop` closes it after the join — if the worker closed it first, a `SetEvent` right
+//! after the worker ended naturally could go to a handle value that has already been reused.
 //!
 //! [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
 
@@ -24,41 +28,45 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::core::{Owned, PCWSTR};
 
-/// プロセスの終了を待つスレッドのハンドル。`Drop` で待ちを止めて join する。
+/// The handle of the thread that waits for a process to exit. `Drop` stops the wait and joins.
 pub struct ProcessExitWaiter {
-    /// ワーカーへ停止を伝える手動リセットイベント（生ハンドルを `isize` で保持）。
+    /// A manual-reset event that tells the worker to stop (the raw handle is held as an `isize`).
     stop_event: isize,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ProcessExitWaiter {
-    /// `process` の終了を待つスレッドを起こす。プロセスが終了したら `on_exit` をワーカースレッドで
-    /// 1 回呼ぶ。`on_exit` は UI へ通知を投函する程度の軽いものを渡すこと（presentation 側で
-    /// `AppMessage` を組んで post するクロージャを想定）。
+    /// Starts a thread that waits for `process` to exit. When the process exits, `on_exit` is
+    /// called once on the worker thread. Pass an `on_exit` that is as light as posting a
+    /// notification to the UI (a closure that builds an `AppMessage` on the presentation side and
+    /// posts it is assumed).
     ///
-    /// イベントやスレッドを作れなかったときは `Err`（`process` はそのまま閉じられる）。
+    /// `Err` when the event or the thread could not be created (`process` is closed as it is).
     pub fn new(
         process: Owned<HANDLE>,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> windows::core::Result<Self> {
-        // SAFETY: 引数は既定値（属性なし・手動リセット・非シグナル・無名）。
+        // SAFETY: The arguments are the defaults (no attributes, manual reset, non-signaled,
+        // unnamed).
         let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
         let stop_raw = stop_event.0 as isize;
-        // `HANDLE` は `Send` でない（生ポインター）ので、プロセスハンドルも整数にしてワーカーへ
-        // 渡す。所有権はワーカーへ移り（ここでは Drop させない）、ワーカーが `Owned` に戻して閉じる。
-        // 別スレッドで行う操作は待機と `CloseHandle` だけで、どちらもスレッド親和性を持たない。
+        // `HANDLE` is not `Send` (a raw pointer), so the process handle is also turned into an
+        // integer and handed to the worker. Ownership moves to the worker (it is not dropped here),
+        // and the worker turns it back into an `Owned` and closes it. The only operations done on
+        // another thread are the wait and `CloseHandle`, and neither has thread affinity.
         let process_raw = std::mem::ManuallyDrop::new(process).0 as isize;
 
         let spawned = std::thread::Builder::new()
             .name("process-exit-wait".to_string())
             .spawn(move || {
-                // SAFETY: `new` が所有権ごと渡した、まだ閉じていないプロセスハンドル。
+                // SAFETY: A process handle, not yet closed, that `new` handed over with its
+                // ownership.
                 let process = unsafe { Owned::new(HANDLE(process_raw as *mut _)) };
                 let handles = [*process, HANDLE(stop_raw as *mut _)];
-                // SAFETY: 2 本とも有効なハンドル。`process` はこのスレッドが持ち、停止イベントは
-                //         `Drop` がこのスレッドを join するまで閉じない。
+                // SAFETY: Both are valid handles. This thread owns `process`, and the stop event is
+                //         not closed until `Drop` joins this thread.
                 let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-                // `process` はこの closure の終わりで Drop され、ハンドルが閉じる。
+                // `process` is dropped at the end of this closure, and the handle is closed.
                 if wait == WAIT_OBJECT_0 {
                     on_exit();
                 }
@@ -69,16 +77,17 @@ impl ProcessExitWaiter {
                 thread: Some(thread),
             }),
             Err(e) => {
-                // SAFETY: スレッドが起きなかったので、イベントもプロセスハンドルもまだこちらだけが
-                //         持っている。クロージャは整数しか捕まえていないので、ここで閉じないと
-                //         プロセスハンドルが漏れる（`ManuallyDrop` で `Owned` の Drop を外してある）。
+                // SAFETY: The thread did not start, so only this side still holds both the event
+                //         and the process handle. The closure captured only integers, so unless we
+                //         close here the process handle leaks (`ManuallyDrop` removed the Drop of
+                //         the `Owned`).
                 unsafe {
                     let _ = CloseHandle(stop_event);
                     let _ = CloseHandle(HANDLE(process_raw as *mut _));
                 }
                 Err(windows::core::Error::new(
                     windows::core::HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32),
-                    format!("プロセス終了待ちのスレッドを起こせない: {e}"),
+                    format!("could not start the thread that waits for the process to exit: {e}"),
                 ))
             }
         }
@@ -86,17 +95,18 @@ impl ProcessExitWaiter {
 }
 
 impl Drop for ProcessExitWaiter {
-    /// 待ちを止めて join する。`on_exit` は呼ばない。
+    /// Stops the wait and joins. `on_exit` is not called.
     fn drop(&mut self) {
         let stop = HANDLE(self.stop_event as *mut _);
-        // SAFETY: イベントを閉じるのはこの Drop だけで、まだ閉じていない。`SetEvent` はスレッド安全。
+        // SAFETY: This Drop is the only place that closes the event, and it is not closed yet.
+        //         `SetEvent` is thread-safe.
         unsafe {
             let _ = SetEvent(stop);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        // SAFETY: ワーカーを join 済み＝もうイベントを使う者は居ない。
+        // SAFETY: The worker has been joined, i.e. nobody uses the event any more.
         unsafe {
             let _ = CloseHandle(stop);
         }
@@ -115,15 +125,16 @@ mod tests {
         GetCurrentProcess, PROCESS_CREATION_FLAGS, TerminateProcess,
     };
 
-    /// コンソールウィンドウを出さずに起動する（`CREATE_NO_WINDOW`）。
+    /// Launches without showing a console window (`CREATE_NO_WINDOW`).
     fn spawn(command: &str) -> Owned<HANDLE> {
         let mut line = to_wide(OsStr::new(command));
         spawn_tracked(&mut line, None, PROCESS_CREATION_FLAGS(0x0800_0000))
-            .expect("cmd.exe を起動できる")
+            .expect("cmd.exe can be launched")
     }
 
-    /// 追跡して起動したプロセスが終わると、締切内に `on_exit` が呼ばれる。
-    /// 終了を待たない／通知を呼ばない実装だと、受信が締切で切れて落ちる。
+    /// When a process launched with tracking ends, `on_exit` is called within the deadline.
+    /// An implementation that does not wait for the exit / does not call the notification fails
+    /// because the receive times out at the deadline.
     #[test]
     fn tracked_spawn_signals_exit() {
         let process = spawn("cmd.exe /c exit 0");
@@ -134,19 +145,21 @@ mod tests {
                 let _ = tx.send(());
             }),
         )
-        .expect("waiter を作れる");
+        .expect("a waiter can be created");
         rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("プロセス終了が締切内に通知される");
+            .expect("the process exit is notified within the deadline");
     }
 
-    /// 長命プロセスの待ちは `Drop` で止まり（join が返る）、`on_exit` は呼ばれない。
-    /// 停止イベントを待ちに含めない実装だと join が返らず、締切で落ちる。
+    /// The wait on a long-lived process stops on `Drop` (the join returns), and `on_exit` is not
+    /// called. An implementation that does not include the stop event in the wait never returns
+    /// from the join and fails at the deadline.
     #[test]
     fn drop_stops_waiter_without_calling_on_exit() {
         let process = spawn("cmd.exe /c ping -n 30 127.0.0.1 >nul");
-        // 後始末用に、waiter へ渡す `process` とは別に同じプロセスのハンドルを複製して持つ。
+        // For cleanup, duplicate and keep a handle to the same process, separate from the `process`
+        // handed to the waiter.
         let mut duplicate = HANDLE::default();
-        // SAFETY: 現プロセスの中で、有効な `process` を複製する。
+        // SAFETY: Duplicates a valid `process` within the current process.
         unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
@@ -157,9 +170,9 @@ mod tests {
                 false,
                 DUPLICATE_SAME_ACCESS,
             )
-            .expect("ハンドルを複製できる");
+            .expect("the handle can be duplicated");
         }
-        // SAFETY: 複製で得た、こちらが閉じる責任を持つハンドル。
+        // SAFETY: A handle obtained by duplication, which we are responsible for closing.
         let duplicate = unsafe { Owned::new(duplicate) };
 
         let called = Arc::new(AtomicBool::new(false));
@@ -168,7 +181,7 @@ mod tests {
             process,
             Box::new(move || flag.store(true, Ordering::SeqCst)),
         )
-        .expect("waiter を作れる");
+        .expect("a waiter can be created");
 
         let (done_tx, done_rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -177,16 +190,16 @@ mod tests {
         });
         let joined = done_rx.recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT);
 
-        // 後始末（assert より先に。失敗しても長命プロセスを残さない）。
-        // SAFETY: `duplicate` は有効なプロセスハンドル。
+        // Cleanup (before the assert, so that a long-lived process is not left behind even on
+        // failure). SAFETY: `duplicate` is a valid process handle.
         unsafe {
             let _ = TerminateProcess(*duplicate, 1);
         }
 
-        joined.expect("Drop の join が締切内に返る");
+        joined.expect("the join of Drop returns within the deadline");
         assert!(
             !called.load(Ordering::SeqCst),
-            "停止で抜けたときは on_exit を呼ばない"
+            "on_exit is not called when exiting through the stop"
         );
     }
 }

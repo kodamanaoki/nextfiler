@@ -1,21 +1,25 @@
-//! FTP / FTPS 接続情報の永続化（#871）。
+//! Persistence of FTP / FTPS connection information (#871).
 //!
-//! 接続メタデータ（非秘匿）は汎用 [`JsonConnectionProfileStore`]（`connections/ftp.json`）へ、
-//! 資格情報（パスワード）は汎用 [`DpapiCredentialStore`]（`<credential_key>.dat`）へ DPAPI 暗号化
-//! して委譲する。`ftp://` と `ftps://` の両プロファイルは 1 つの JSON に同居し、各要素の
-//! `scheme`（`"ftp"` / `"ftps"`）と `credential_key`（scheme を含む）で区別する。SFTP のリポジトリ
-//! と同型（known_hosts の代わりに証明書 TOFU は [`crate::infrastructure::cert_tofu`] が別途担う）。
+//! Connection metadata (not secret) is delegated to the generic [`JsonConnectionProfileStore`]
+//! (`connections/ftp.json`), and credentials (password) are delegated, DPAPI-encrypted, to the
+//! generic [`DpapiCredentialStore`] (`<credential_key>.dat`). The profiles of both `ftp://` and
+//! `ftps://` live in a single JSON, and are told apart by the `scheme` (`"ftp"` / `"ftps"`) and the
+//! `credential_key` (which includes the scheme) of each element. Same shape as the SFTP repository
+//! (instead of known_hosts, the certificate TOFU is handled separately by
+//! [`crate::infrastructure::cert_tofu`]).
 
 use crate::domain::connection_profile::{ConnectionProfile, ConnectionProfileStore};
 use crate::domain::credential::{Credential, CredentialStore};
 use crate::domain::error::AppError;
 use crate::infrastructure::credential::{DpapiCredentialStore, JsonConnectionProfileStore};
 
-/// FTP プロファイル JSON のスキーム名（保存ファイル名 `connections/ftp.json` の基）。
-/// 個々のプロファイルの `scheme` は `"ftp"` / `"ftps"` で、本定数はストアの束ね名。
+/// Scheme name of the FTP profile JSON (the basis of the saved file name `connections/ftp.json`).
+/// The `scheme` of each profile is `"ftp"` / `"ftps"`; this constant is the bundling name of the
+/// store.
 pub(crate) const FTP_STORE_SCHEME: &str = "ftp";
 
-/// FTP / FTPS 接続情報の永続化リポジトリ。プロファイル（JSON 平文）と資格情報（DPAPI 暗号化）を扱う。
+/// Persistence repository of FTP / FTPS connection information. Handles profiles (plain JSON) and
+/// credentials (DPAPI-encrypted).
 pub struct FtpConnectionRepository {
     profile_store: JsonConnectionProfileStore,
 }
@@ -27,14 +31,16 @@ impl Default for FtpConnectionRepository {
 }
 
 impl FtpConnectionRepository {
-    /// 既定の保存先（`<data_dir>/nextfiler/connections/ftp.json` と DPAPI 既定パス）を使う。
+    /// Uses the default save locations (`<data_dir>/nextfiler/connections/ftp.json` and the default
+    /// DPAPI path).
     pub fn new() -> Self {
         Self {
             profile_store: JsonConnectionProfileStore::for_scheme(FTP_STORE_SCHEME),
         }
     }
 
-    /// テスト用: プロファイル JSON のパスを注入する（資格情報 DPAPI は既定パスのまま）。
+    /// For tests: injects the path of the profile JSON (the credential DPAPI keeps its default
+    /// path).
     #[cfg(test)]
     pub fn with_profile_path(path: std::path::PathBuf) -> Self {
         Self {
@@ -42,17 +48,17 @@ impl FtpConnectionRepository {
         }
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// Returns the list of saved connection profiles.
     pub fn load_all(&self) -> Vec<ConnectionProfile> {
         self.profile_store.load_all()
     }
 
-    /// プロファイル一覧を上書き保存する。
+    /// Overwrites and saves the profile list.
     pub fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
         self.profile_store.save_all(profiles)
     }
 
-    /// プロファイルを一覧へ追加（同一接続先は上書き）して保存する。
+    /// Adds a profile to the list (overwriting one for the same endpoint) and saves it.
     pub fn upsert_profile(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         let mut profiles = self.load_all();
         profiles.retain(|p| !p.same_endpoint(profile));
@@ -60,8 +66,8 @@ impl FtpConnectionRepository {
         self.save_all(&profiles)
     }
 
-    /// 同一接続先のプロファイルを一覧から取り除いて保存する（接続管理 UI の削除、#1329）。
-    /// 該当が無ければ書き込まない（冪等）。
+    /// Removes the profile of the same endpoint from the list and saves it (deletion in the
+    /// connection management UI, #1329). Writes nothing if there is no match (idempotent).
     pub fn delete_profile(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         let mut profiles = self.load_all();
         let before = profiles.len();
@@ -72,7 +78,7 @@ impl FtpConnectionRepository {
         self.save_all(&profiles)
     }
 
-    /// 資格情報を DPAPI で暗号化して保存する。
+    /// Encrypts the credential with DPAPI and saves it.
     pub fn save_credential(
         &self,
         profile: &ConnectionProfile,
@@ -81,7 +87,7 @@ impl FtpConnectionRepository {
         DpapiCredentialStore::with_key(&profile.credential_key()).save(credential)
     }
 
-    /// 保存済み資格情報を復号して返す。未保存・復号失敗は `None`。
+    /// Decrypts and returns the saved credential. `None` if unsaved or decryption fails.
     pub fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
         match DpapiCredentialStore::with_key(&profile.credential_key()).load() {
             Ok(cred) => cred,
@@ -96,7 +102,7 @@ impl FtpConnectionRepository {
         }
     }
 
-    /// 保存済み資格情報を削除する。
+    /// Deletes the saved credential.
     pub fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         DpapiCredentialStore::with_key(&profile.credential_key()).delete()
     }
@@ -130,22 +136,31 @@ mod tests {
             .unwrap();
         assert_eq!(repo.load_all().len(), 1);
 
-        // 同一エンドポイント（scheme/host/port/path）は上書き。
+        // The same endpoint (scheme/host/port/path) is overwritten.
         repo.upsert_profile(&profile("host", 21, "bob", false))
             .unwrap();
         let all = repo.load_all();
-        assert_eq!(all.len(), 1, "同一接続先は 1 件に上書き");
+        assert_eq!(
+            all.len(),
+            1,
+            "the same endpoint is overwritten into one entry"
+        );
         assert_eq!(all[0].username.as_deref(), Some("bob"));
 
-        // ftps は別スキーム＝別エンドポイント。
+        // ftps is a different scheme, i.e. a different endpoint.
         repo.upsert_profile(&profile("host", 21, "carol", true))
             .unwrap();
-        assert_eq!(repo.load_all().len(), 2, "ftp と ftps は別接続先");
+        assert_eq!(
+            repo.load_all().len(),
+            2,
+            "ftp and ftps are different endpoints"
+        );
     }
 
     #[test]
     fn test_ftp_and_ftps_have_distinct_credential_keys() {
-        // 同一 host/port でも ftp と ftps は別 credential_key（資格情報を取り違えない）。
+        // Even for the same host/port, ftp and ftps get different credential_keys (credentials are
+        // not mixed up).
         let plain = profile("host", 21, "u", false);
         let secure = profile("host", 21, "u", true);
         assert_eq!(plain.credential_key(), "ftp_host_p21");

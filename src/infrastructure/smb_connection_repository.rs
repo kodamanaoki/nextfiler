@@ -6,10 +6,11 @@ use crate::infrastructure::credential::{DpapiCredentialStore, JsonConnectionProf
 use serde::Deserialize;
 use std::path::PathBuf;
 
-/// SMB のスキーム名。
+/// The scheme name of SMB.
 const SMB_SCHEME: &str = "smb";
 
-/// 旧・接続設定メタデータの保存先（`smb_connections.json`）。新形式へ移行するために読む。
+/// The old storage location of the connection settings metadata (`smb_connections.json`). It is
+/// read in order to migrate to the new format.
 fn default_legacy_connections_path() -> PathBuf {
     let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
     path.push("nextfiler");
@@ -17,7 +18,7 @@ fn default_legacy_connections_path() -> PathBuf {
     path
 }
 
-/// 旧 `smb_connections.json` の 1 エントリ。移行時のデシリアライズにのみ使う。
+/// One entry of the old `smb_connections.json`. Used only for deserialization during migration.
 #[derive(Deserialize)]
 struct LegacySmbConnectionConfig {
     server: String,
@@ -32,7 +33,7 @@ struct LegacySmbConnectionConfig {
 
 impl LegacySmbConnectionConfig {
     fn into_profile(self) -> ConnectionProfile {
-        // username があれば資格情報（パスワード）を保存していたとみなす。
+        // If there is a username, it is assumed that a credential (password) had been saved.
         let credential_kind = self
             .username
             .as_ref()
@@ -50,12 +51,13 @@ impl LegacySmbConnectionConfig {
     }
 }
 
-/// SMB 接続情報の永続化を担当するリポジトリ。
+/// The repository in charge of persisting SMB connection information.
 ///
-/// 接続メタデータは汎用 [`JsonConnectionProfileStore`]（`connections/smb.json`）へ、パスワードは
-/// 汎用 [`DpapiCredentialStore`]（`smb_<server>_<share>.dat`）へ委譲する。旧 `smb_connections.json`
-/// および旧パスワード形式（`AuthToken.access_token` へパスワードを詰めた JSON）からは、初回アクセス
-/// 時に新形式へ遅延移行する。
+/// The connection metadata is delegated to the generic [`JsonConnectionProfileStore`]
+/// (`connections/smb.json`), and the password to the generic [`DpapiCredentialStore`]
+/// (`smb_<server>_<share>.dat`). From the old `smb_connections.json` and the old password format
+/// (JSON that packed the password into `AuthToken.access_token`), it migrates lazily to the new
+/// format on first access.
 pub struct SmbConnectionRepository {
     profile_store: JsonConnectionProfileStore,
     legacy_profiles_path: PathBuf,
@@ -75,7 +77,7 @@ impl SmbConnectionRepository {
         }
     }
 
-    /// テスト用: プロファイル JSON と旧 JSON のパスを注入する。
+    /// For tests: injects the paths of the profile JSON and the old JSON.
     #[cfg(test)]
     pub fn with_paths(profiles_path: PathBuf, legacy_path: PathBuf) -> Self {
         Self {
@@ -84,7 +86,8 @@ impl SmbConnectionRepository {
         }
     }
 
-    /// 新形式のプロファイルがまだ無く、旧 `smb_connections.json` があれば移行する。
+    /// If there is no new-format profile yet and the old `smb_connections.json` exists, migrates
+    /// it.
     fn migrate_legacy_profiles(&self) {
         if self.profile_store.exists() {
             return;
@@ -113,18 +116,19 @@ impl SmbConnectionRepository {
         }
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。旧形式があれば移行してから読む。
+    /// Returns the list of saved connection profiles. If the old format exists, migrates it before
+    /// reading.
     pub fn load_all(&self) -> Vec<ConnectionProfile> {
         self.migrate_legacy_profiles();
         self.profile_store.load_all()
     }
 
-    /// プロファイル一覧を上書き保存する。
+    /// Overwrites and saves the profile list.
     pub fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
         self.profile_store.save_all(profiles)
     }
 
-    /// 資格情報を DPAPI で暗号化して保存する。
+    /// Encrypts the credential with DPAPI and saves it.
     pub fn save_credential(
         &self,
         profile: &ConnectionProfile,
@@ -133,7 +137,8 @@ impl SmbConnectionRepository {
         DpapiCredentialStore::with_key(&profile.credential_key()).save(credential)
     }
 
-    /// 保存済み資格情報を復号して返す。旧パスワード形式は新形式へ移行してから返す。
+    /// Decrypts and returns the saved credential. The old password format is migrated to the new
+    /// format before it is returned.
     pub fn load_credential(&self, profile: &ConnectionProfile) -> Option<Credential> {
         let store = DpapiCredentialStore::with_key(&profile.credential_key());
         let bytes = match store.load_bytes() {
@@ -158,25 +163,27 @@ impl SmbConnectionRepository {
         Some(credential)
     }
 
-    /// 保存済み資格情報を削除する。
+    /// Deletes the saved credential.
     pub fn delete_credential(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         DpapiCredentialStore::with_key(&profile.credential_key()).delete()
     }
 
-    /// 復号済みバイト列から [`Credential`] を取り出す（新旧両形式に対応）。
+    /// Extracts a [`Credential`] from the decrypted bytes (supports both the new and old formats).
     ///
-    /// 返り値の `bool` は「旧形式のため新形式へ書き戻す必要があるか」。旧 SMB パスワードは
-    /// `AuthToken.access_token` にパスワードを詰めた JSON だったため、`profile` の username/domain
-    /// と組み合わせて [`Credential::UsernamePassword`] を復元する。DPAPI 非依存の純粋関数。
+    /// The returned `bool` is "whether it must be written back to the new format because it was the
+    /// old format". The old SMB password was JSON that packed the password into
+    /// `AuthToken.access_token`, so it is combined with the username/domain of `profile` to
+    /// restore a [`Credential::UsernamePassword`]. A pure function independent of DPAPI.
     fn parse_credential_bytes(
         bytes: &[u8],
         profile: &ConnectionProfile,
     ) -> Option<(Credential, bool)> {
-        // 新形式（Credential）を優先。
+        // The new format (Credential) takes priority.
         if let Ok(credential) = serde_json::from_slice::<Credential>(bytes) {
             return Some((credential, false));
         }
-        // 旧形式（AuthToken へパスワードを詰めた JSON）→ UsernamePassword へ復元。
+        // The old format (JSON that packed the password into AuthToken) → restored to
+        // UsernamePassword.
         if let Ok(token) = serde_json::from_slice::<AuthToken>(bytes) {
             let credential = Credential::UsernamePassword {
                 username: profile.username.clone().unwrap_or_default(),
@@ -206,7 +213,7 @@ mod tests {
         }
     }
 
-    // ── load_all / save_all（プロファイル JSON） ──────────────────────────────
+    // ── load_all / save_all (profile JSON) ──────────────────────────────
 
     #[test]
     fn test_load_all_nonexistent_returns_empty() {
@@ -233,7 +240,7 @@ mod tests {
         assert_eq!(loaded, profiles);
     }
 
-    // ── 旧 smb_connections.json からの移行 ────────────────────────────────────
+    // ── Migration from the old smb_connections.json ────────────────────────────────────
 
     #[test]
     fn test_migrate_legacy_profiles() {
@@ -241,7 +248,7 @@ mod tests {
         let profiles_path = dir.path().join("connections").join("smb.json");
         let legacy_path = dir.path().join("smb_connections.json");
 
-        // 旧形式の JSON を書いておく。
+        // Write old-format JSON beforehand.
         let legacy_json = r#"[
             {"server":"srv1","share":"docs","display_name":"Docs","username":"alice","domain":"CORP"},
             {"server":"srv2","share":"pub"}
@@ -263,12 +270,12 @@ mod tests {
             Some(CredentialKind::UsernamePassword)
         );
 
-        // username 無しは credential_kind も None。
+        // Without a username, credential_kind is also None.
         assert_eq!(loaded[1].host, "srv2");
         assert!(loaded[1].username.is_none());
         assert!(loaded[1].credential_kind.is_none());
 
-        // 新形式ファイルが作成されている。
+        // The new-format file has been created.
         assert!(profiles_path.exists());
     }
 
@@ -279,10 +286,11 @@ mod tests {
         let legacy_path = dir.path().join("smb_connections.json");
 
         let repo = SmbConnectionRepository::with_paths(profiles_path.clone(), legacy_path.clone());
-        // 新形式を先に保存する。
+        // Save the new format first.
         repo.save_all(&[profile("newsrv", "share")]).unwrap();
 
-        // 旧形式を後から置いても、新形式が優先され移行されない。
+        // Even if the old format is placed afterwards, the new format takes priority and no
+        // migration happens.
         std::fs::write(&legacy_path, r#"[{"server":"oldsrv","share":"old"}]"#).unwrap();
 
         let loaded = repo.load_all();
@@ -290,7 +298,7 @@ mod tests {
         assert_eq!(loaded[0].host, "newsrv");
     }
 
-    // ── parse_credential_bytes（新旧パスワード形式の判別） ────────────────────
+    // ── parse_credential_bytes (telling the new and old password formats apart) ──────────────
 
     #[test]
     fn test_parse_new_format_credential() {
@@ -309,7 +317,7 @@ mod tests {
 
     #[test]
     fn test_parse_legacy_password_rebuilds_username_password() {
-        // 旧形式: AuthToken.access_token にパスワードを詰めた JSON。
+        // Old format: JSON that packed the password into AuthToken.access_token.
         let legacy_token = AuthToken {
             access_token: "old_password".to_string(),
             refresh_token: None,
@@ -323,14 +331,17 @@ mod tests {
         let (parsed, needs_migration) =
             SmbConnectionRepository::parse_credential_bytes(&bytes, &prof).unwrap();
 
-        assert!(needs_migration, "旧形式は移行フラグが立つべき");
+        assert!(
+            needs_migration,
+            "the old format must raise the migration flag"
+        );
         match parsed {
             Credential::UsernamePassword {
                 username,
                 domain,
                 password,
             } => {
-                // profile の username / domain を使って復元する。
+                // Restore using the username / domain of profile.
                 assert_eq!(username, "user");
                 assert_eq!(domain.as_deref(), Some("CORP"));
                 assert_eq!(password, "old_password");
@@ -346,7 +357,8 @@ mod tests {
         assert!(result.is_none());
     }
 
-    // 実 DPAPI を用いた資格情報の往復は Windows の対話ユーザーが必要なため ignore。
+    // The round trip of a credential through real DPAPI needs an interactive Windows user, so it
+    // is ignored.
     #[test]
     #[ignore = "Requires Windows DPAPI access for the current interactive user"]
     fn test_save_and_load_credential_roundtrip_with_real_dpapi() {

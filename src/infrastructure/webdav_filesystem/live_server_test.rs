@@ -1,68 +1,75 @@
-//! 実 WebDAV サーバーに対するライブ検証（#870、`#[ignore]`・CI 非対象）。
+//! Live verification against a real WebDAV server (#870, `#[ignore]`, not run in CI).
 //!
-//! [`WebDavConnections`] ホルダー経由の end-to-end フロー（プロファイル/資格情報登録 →
-//! 遅延接続 → 列挙 → 作成 → アップロード → ダウンロード → サーバーサイド COPY/MOVE → 削除）を
-//! 検証する。
+//! It verifies the end-to-end flow through the [`WebDavConnections`] holder (profile / credential
+//! registration → lazy connection → enumeration → creation → upload → download → server-side
+//! COPY/MOVE → deletion).
 //!
-//! # FTP のライブテストと異なり接続先を環境変数で与える
+//! # Unlike the FTP live tests, the destination is given by environment variables
 //!
-//! FTP（#871）は公開テストサーバー `test.rebex.net` を直接指しているが、WebDAV には同等に
-//! 安定した読み書き可能な公開サーバーが無い（読み取り専用・停止済み・要サインアップの
-//! いずれか）。第三者サーバーの可用性にテストを縛らないため、接続先は環境変数で与える:
+//! FTP (#871) points directly at the public test server `test.rebex.net`, but for WebDAV there is
+//! no equally stable, writable public server (each is read-only, shut down, or requires
+//! signing up). So as not to tie the tests to the availability of a third-party server, the
+//! destination is given by environment variables:
 //!
 //! ```text
 //! set NEXTFILER_WEBDAV_HOST=cloud.example.com
-//! set NEXTFILER_WEBDAV_PORT=443            # 省略可（既定 443 / 平文なら 80）
-//! set NEXTFILER_WEBDAV_PATH=/remote.php/dav/files/alice   # 省略可（既定 /）
-//! set NEXTFILER_WEBDAV_USER=alice          # 省略時は認証なしで接続
+//! set NEXTFILER_WEBDAV_PORT=443            # optional (default 443 / 80 for plain text)
+//! set NEXTFILER_WEBDAV_PATH=/remote.php/dav/files/alice   # optional (default /)
+//! set NEXTFILER_WEBDAV_USER=alice          # when omitted, connects without authentication
 //! set NEXTFILER_WEBDAV_PASS=app-password
-//! set NEXTFILER_WEBDAV_PLAIN=1             # 指定時は webdav://（平文 HTTP）
-//! set NEXTFILER_WEBDAV_EXPECT_DIGEST=1     # 指定時は Digest への切替を必須とする（#961）
+//! set NEXTFILER_WEBDAV_PLAIN=1             # when specified, webdav:// (plain HTTP)
+//! set NEXTFILER_WEBDAV_EXPECT_DIGEST=1     # when specified, switching to Digest is required (#961)
 //! cargo test --lib webdav_filesystem::live_server_test -- --ignored --nocapture
 //! ```
 //!
-//! 環境変数が未設定なら**テストは何も検証せずに成功で抜ける**（`--ignored` を付けて全体を
-//! 流したときに、設定していない開発者の手元で失敗させないため）。書き込み系テストは
-//! `NEXTFILER_WEBDAV_PATH` 配下に一時ディレクトリを作り、最後に削除する。
+//! If the environment variables are not set, **a test exits successfully without verifying
+//! anything** (so that running everything with `--ignored` does not fail on the machine of a
+//! developer who has not set them). The tests that write create a temporary directory under
+//! `NEXTFILER_WEBDAV_PATH` and delete it at the end.
 //!
-//! # 検証済みのサーバー（最終確認 2026-07-23、#960 の 7 本目を含む）
+//! # Verified servers (last confirmed 2026-07-23, including the 7th test of #960)
 //!
-//! | サーバー | 構成 | 結果 |
+//! | Server | Configuration | Result |
 //! |---|---|---|
-//! | wsgidav 4.3.5 | 平文 HTTP（`webdav://localhost:8080/`） | 7/7 成功 |
-//! | wsgidav 4.3.5 | HTTPS・自己署名（`davs://localhost:8443/`、証明書 TOFU 経路） | 7/7 成功 |
-//! | Nextcloud 33.0.6 | 平文 HTTP・ベースパス `/remote.php/dav/files/alice/...` | 7/7 成功 |
-//! | wsgidav 4.3.5 | 平文 HTTP・**Digest のみ**（`accept_basic: false`、ポート 8082） | 7/7 成功 |
-//! | wsgidav 4.3.5 | HTTPS 自己署名・**Digest のみ**（ポート 8444、証明書 TOFU と併用） | 7/7 成功 |
+//! | wsgidav 4.3.5 | Plain HTTP (`webdav://localhost:8080/`) | 7/7 passed |
+//! | wsgidav 4.3.5 | HTTPS, self-signed (`davs://localhost:8443/`, certificate TOFU route) | 7/7 passed |
+//! | Nextcloud 33.0.6 | Plain HTTP, base path `/remote.php/dav/files/alice/...` | 7/7 passed |
+//! | wsgidav 4.3.5 | Plain HTTP, **Digest only** (`accept_basic: false`, port 8082) | 7/7 passed |
+//! | wsgidav 4.3.5 | HTTPS self-signed, **Digest only** (port 8444, together with certificate TOFU) | 7/7 passed |
 //!
-//! 作成日時（#1748）は 2026-08-18 に 2 台で実測した。`DAV:creationdate` を PROPFIND の要求に
-//! 足しても一覧は壊れず、上表のライブ 9 本もそのまま通る。
+//! The creation time (#1748) was measured on 2 servers on 2026-08-18. Adding `DAV:creationdate` to
+//! the PROPFIND request does not break the listing, and the 9 live tests in the table above still
+//! pass as they are.
 //!
-//! | サーバー | 結果 |
+//! | Server | Result |
 //! |---|---|
-//! | wsgidav 4.3.5（平文 8080） | 10/10 が値を返し、**うち 2 件が更新日時と別の時刻**（後から更新日時だけ動かしたファイル） |
-//! | Nextcloud 33（平文 8081・`/remote.php/dav/files/alice`） | ファイル 6 件は実日時。**コレクション 4 件は値に Unix エポックを返す** |
+//! | wsgidav 4.3.5 (plain 8080) | 10/10 return a value, **of which 2 are a time different from the update time** (files whose update time alone was moved afterwards) |
+//! | Nextcloud 33 (plain 8081, `/remote.php/dav/files/alice`) | 6 files have real times. **The 4 collections return the Unix epoch as the value** |
 //!
-//! **Nextcloud のエポックは番兵**で、コレクションの作成日時を持たないのに `creationdate` 自体は
-//! 返してくる。そのまま採ると一覧のフォルダーが全行「1970/01/01」と表示されるため、
-//! `parse_creation_date` が捨てて `None` にしている（修正後の実測は 6/10）。
+//! **The Nextcloud epoch is a sentinel**: it has no creation time for a collection but still
+//! returns `creationdate` itself. Taken as it is, every folder row in the listing would be
+//! displayed as "1970/01/01", so `parse_creation_date` throws it away and makes it `None` (the
+//! measurement after the fix is 6/10).
 //!
-//! wsgidav の応答では、同じ `<response>` の中でコレクションの `getcontentlength` が 404 の
-//! propstat で返っている＝「要求したが供給できないプロパティ」の経路もそこで実際に通っている。
+//! In wsgidav's response, the `getcontentlength` of a collection comes back in a 404 propstat
+//! within the same `<response>` — i.e. the route of "a property that was requested but cannot be
+//! supplied" is also actually exercised there.
 //!
-//! Digest の 2 行は「Basic を一切受け付けないサーバー」で、列挙・1 MiB のストリーミング往復・
-//! サーバーサイド COPY/MOVE・衝突解決までを含めて通ることを確認したもの（#961）。
-//! チャレンジは `Digest realm="/", nonce="...", algorithm=MD5, qop="auth"`。
+//! The 2 Digest rows are "servers that accept no Basic at all", and confirm that it passes through
+//! enumeration, a 1 MiB streaming round trip, server-side COPY/MOVE and even conflict resolution
+//! (#961). The challenge is `Digest realm="/", nonce="...", algorithm=MD5, qop="auth"`.
 //!
-//! 5 構成とも、種別判定の `PROPFIND` を廃した後（#960）のコレクション COPY / MOVE / 改名 /
-//! 再帰 DELETE が配下ごと正しく処理されることを確認している。wsgidav のアクセスログでは
-//! `COPY` / `MOVE` / `DELETE` が先行 `PROPFIND` なしの単発リクエストとして届き、`Depth` を
-//! 送っていないにもかかわらずサーバー側が `depth=infinity` と解釈していた。
+//! On all 5 configurations it was confirmed that, after the `PROPFIND` for the kind check was
+//! abolished (#960), COPY / MOVE / rename / recursive DELETE of a collection are handled correctly
+//! including everything under it. In wsgidav's access log, `COPY` / `MOVE` / `DELETE` arrived as
+//! single requests with no preceding `PROPFIND`, and the server interpreted them as
+//! `depth=infinity` although `Depth` was not sent.
 //!
-//! 実運用サーバー特有の点として、Nextcloud の**深いベースパス**（`/remote.php/dav/files/<user>`）
-//! でも一覧・往復・衝突解決が通ることを確認した。パーセントエンコードの往復は、共有直下に
-//! 意図的に置いた `plus+sign.txt`（`+`）・`special #hash & ampersand.txt`（`%23` / `%26`）・
-//! `spaces in name`（`%20`）・`日本語フォルダー`（非 ASCII）で 3 サーバーとも検証している。
+//! As a point specific to a production server, it was confirmed that listing, round trips and
+//! conflict resolution pass even with Nextcloud's **deep base path**
+//! (`/remote.php/dav/files/<user>`). The percent-encoding round trip was verified on all 3 servers
+//! with `plus+sign.txt` (`+`), `special #hash & ampersand.txt` (`%23` / `%26`), `spaces in name`
+//! (`%20`) and `日本語フォルダー` (non-ASCII), deliberately placed directly under the share.
 
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
@@ -77,17 +84,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// フルパスを `(親, 名前)` へ割って [`WritableFileSystem::create_dir`] を呼ぶ（#1855）。
+/// Splits a full path into `(parent, name)` and calls [`WritableFileSystem::create_dir`] (#1855).
 ///
-/// WebDAV はパスベースなので、テストが「作りたい場所」をフルパスで書けるほうが読みやすい。
-/// 割るのはここ 1 か所。
+/// WebDAV is path-based, so it reads better when a test can write "the place to create" as a full
+/// path. The splitting is done in this one place.
 fn mkdir(writable: &dyn WritableFileSystem, path: &Path) -> Result<PathBuf, AppError> {
-    let parent = path.parent().expect("親を持つパス");
-    let name = path.file_name().expect("名前を持つパス").to_string_lossy();
+    let parent = path.parent().expect("a path with a parent");
+    let name = path
+        .file_name()
+        .expect("a path with a name")
+        .to_string_lossy();
     writable.create_dir(parent, &name, None)
 }
 
-/// 環境変数から読んだ接続設定。
+/// The connection settings read from the environment variables.
 struct LiveConfig {
     host: String,
     port: u16,
@@ -97,7 +107,8 @@ struct LiveConfig {
     secure: bool,
 }
 
-/// 環境変数を読む。`NEXTFILER_WEBDAV_HOST` が未設定なら `None`（テストはスキップ扱い）。
+/// Reads the environment variables. `None` if `NEXTFILER_WEBDAV_HOST` is not set (the test is
+/// treated as skipped).
 fn live_config() -> Option<LiveConfig> {
     let host = std::env::var("NEXTFILER_WEBDAV_HOST").ok()?;
     if host.trim().is_empty() {
@@ -129,7 +140,7 @@ fn live_config() -> Option<LiveConfig> {
     })
 }
 
-/// 一時パスのホルダー（実データディレクトリを汚さない）。
+/// A holder at temporary paths (so the real data directory is not polluted).
 fn temp_holder() -> (tempfile::TempDir, WebDavConnections) {
     let dir = tempfile::tempdir().unwrap();
     let trusted = Arc::new(TrustedCertsStore::with_path(
@@ -139,19 +150,22 @@ fn temp_holder() -> (tempfile::TempDir, WebDavConnections) {
     (dir, WebDavConnections::with_parts(trusted, repo))
 }
 
-/// 設定を読み、TOFU 受理（HTTPS のみ）まで済ませた FS を返す。未設定なら `None`。
+/// Reads the settings and returns an FS that has gone through TOFU acceptance (HTTPS only).
+/// `None` if not set.
 fn connect() -> Option<(tempfile::TempDir, Arc<dyn FileSystem>, String)> {
     let cfg = live_config()?;
     let (dir, holder) = temp_holder();
 
-    // HTTPS は初回接続なので TOFU プローブ結果を無条件に信頼登録する（ライブ検証用途）。
+    // HTTPS is a first connection, so the result of the TOFU probe is unconditionally registered
+    // as trusted (for live verification).
     if cfg.secure {
         let captured = holder
             .probe_cert(&cfg.host, cfg.port)
             .expect("probe server certificate");
-        // 捕捉した指紋を出力する。サーバー側で控えている値（`openssl x509 -fingerprint
-        // -sha256` 等）と突き合わせて、実装の算出結果が正しいことを目視確認するため。
-        // 本実装の表記は `SHA256:` + 大文字 16 進（コロン無し）。
+        // Prints the captured fingerprint. It is for matching against the value noted on the server
+        // side (`openssl x509 -fingerprint -sha256`, etc.) to visually confirm that the
+        // implementation's computed result is correct. This implementation's notation is
+        // `SHA256:` + uppercase hexadecimal (no colons).
         eprintln!(
             "captured server certificate: {} (status: {:?})",
             captured.fingerprint, captured.status
@@ -174,12 +188,14 @@ fn connect() -> Option<(tempfile::TempDir, Arc<dyn FileSystem>, String)> {
     Some((dir, fs, cfg.base_path))
 }
 
-/// 作成日時（#1748）を実サーバーの PROPFIND から取れること。
+/// The creation time (#1748) can be obtained from a real server's PROPFIND.
 ///
-/// **`DAV:creationdate` は RFC 4918 の任意プロパティ**なので、対応しているサーバーでは値が
-/// 入り、対応していないサーバーでは `None` になる（どちらも正常）。ここで確かめたいのは
-/// **要求に足したせいで一覧そのものが壊れないこと**——サイズ・更新日時・種別が従来どおり
-/// 取れることを併せて見る。値が入ったときは更新日時と別々に解決されていることも見る。
+/// **`DAV:creationdate` is an optional property of RFC 4918**, so on a server that supports it the
+/// value is filled in, and on a server that does not it is `None` (both are normal). What we want
+/// to confirm here is **that the listing itself does not break because of adding it to the
+/// request** — together it also checks that the size, the update time and the kind are still
+/// obtained as before. When a value is filled in, it also checks that it is resolved separately
+/// from the update time.
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_list_reports_creation_date_without_breaking_the_listing() {
@@ -189,7 +205,7 @@ fn live_list_reports_creation_date_without_breaking_the_listing() {
     };
 
     let items = collect_directory(fs.as_ref(), Path::new(&base)).expect("list base path");
-    assert!(!items.is_empty(), "一覧が空になっていないこと");
+    assert!(!items.is_empty(), "the listing must not be empty");
 
     let mut with_created = 0usize;
     let mut differing = 0usize;
@@ -209,11 +225,11 @@ fn live_list_reports_creation_date_without_breaking_the_listing() {
         }
     }
 
-    // 更新日時は creationdate を足す前から取れていた。ここが空になっていたら、要求を
-    // 増やしたせいで応答の解釈が壊れている。
+    // The update time was already obtained before creationdate was added. If this is empty, the
+    // interpretation of the response broke because the request was extended.
     assert!(
         items.iter().any(|i| i.last_modified.is_some()),
-        "更新日時は従来どおり取れているべき"
+        "the update time should still be obtained as before"
     );
     eprintln!(
         "creationdate: {}/{} items carry a value ({} differ from last_modified)",
@@ -241,13 +257,13 @@ fn live_list_base_path() {
             item.size
         );
     }
-    // 一覧はフォルダー優先＋名前順に整列している。
+    // The listing is arranged folders first, then by name.
     let dirs_then_files: Vec<bool> = items.iter().map(|i| i.is_dir()).collect();
     let first_file = dirs_then_files.iter().position(|d| !d);
     if let Some(idx) = first_file {
         assert!(
             dirs_then_files[idx..].iter().all(|d| !d),
-            "フォルダー優先で整列されているべき"
+            "it should be arranged folders first"
         );
     }
 }
@@ -261,18 +277,19 @@ fn live_roundtrip_create_upload_copy_move_delete() {
     };
     let writable = fs.as_writable().expect("webdav is writable");
 
-    // 衝突しない作業ディレクトリを作る（プロセス ID を混ぜる）。
+    // Creates a working directory that does not collide (the process ID is mixed in).
     let work = format!(
         "{}/nextfiler-live-{}",
         base.trim_end_matches('/'),
         std::process::id()
     );
     let work_path = PathBuf::from(&work);
-    // panic 経路でもサーバー上に残さない（末尾の明示削除はガードに委ねる）。
+    // Nothing is left on the server even on a panic route (the explicit deletion at the end is left
+    // to the guard).
     let _guard = WorkDirGuard::create(&fs, work_path.clone());
-    assert!(fs.exists(&work_path), "作成したコレクションが存在すること");
+    assert!(fs.exists(&work_path), "the created collection must exist");
 
-    // アップロード（PUT のストリーミング経路）。
+    // Upload (the streaming route of PUT).
     let payload = b"nextfiler webdav live test payload";
     let file_path = PathBuf::from(format!("{work}/hello.txt"));
     {
@@ -280,27 +297,27 @@ fn live_roundtrip_create_upload_copy_move_delete() {
             .open_write(&file_path, Some(payload.len() as u64), None, None)
             .expect("open_write");
         writer.write_all(payload).expect("write payload");
-        // flush でサーバー応答を検査する（ここでエラーが表面化する契約）。
+        // flush checks the server response (the contract is that an error surfaces here).
         writer.flush().expect("flush commits the upload");
     }
 
-    // メタデータが取れること。
+    // The metadata can be obtained.
     let item = fs.get_item(&file_path).expect("stat uploaded file");
-    assert_eq!(item.size, payload.len() as u64, "サイズが一致すること");
+    assert_eq!(item.size, payload.len() as u64, "the size must match");
     assert!(!item.is_dir());
 
-    // ダウンロードして内容一致を確認する。
+    // Download and confirm that the content matches.
     let mut buf = Vec::new();
     fs.open_read(&file_path)
         .expect("open_read")
         .read_to_end(&mut buf)
         .expect("read body");
-    assert_eq!(buf, payload, "アップロードした内容と一致すること");
+    assert_eq!(buf, payload, "it must match the uploaded content");
 
-    // サーバーサイド COPY（supports_native_transfer = true の経路）。
+    // Server-side COPY (the route of supports_native_transfer = true).
     assert!(
         writable.supports_native_transfer(),
-        "WebDAV はサーバーサイド COPY/MOVE を持つ"
+        "WebDAV has server-side COPY/MOVE"
     );
     let copy_dir = PathBuf::from(format!("{work}/copied"));
     mkdir(writable, &copy_dir).expect("MKCOL copy dir");
@@ -319,34 +336,42 @@ fn live_roundtrip_create_upload_copy_move_delete() {
         )
         .expect("server-side COPY");
     let copied = PathBuf::from(format!("{work}/copied/hello.txt"));
-    assert!(fs.exists(&copied), "COPY 後にコピー先が存在すること");
-    assert!(fs.exists(&file_path), "COPY 後もコピー元が残ること");
+    assert!(
+        fs.exists(&copied),
+        "the copy destination must exist after COPY"
+    );
+    assert!(
+        fs.exists(&file_path),
+        "the copy source must remain after COPY"
+    );
 
-    // 改名（MOVE の同一ディレクトリ内利用）。
+    // Rename (using MOVE within the same directory).
     writable
         .rename(&file_path, "renamed.txt", None)
         .expect("MOVE rename");
     let renamed = PathBuf::from(format!("{work}/renamed.txt"));
-    assert!(fs.exists(&renamed), "改名後の名前で存在すること");
-    assert!(!fs.exists(&file_path), "旧名は消えていること");
+    assert!(fs.exists(&renamed), "it must exist under the new name");
+    assert!(!fs.exists(&file_path), "the old name must be gone");
 
-    // 後片付けは `WorkDirGuard` の Drop が行う（コレクションの再帰 DELETE）。
-    // 削除そのものの確認はここで明示的に 1 度だけ行う。
+    // The cleanup is done by the Drop of `WorkDirGuard` (a recursive DELETE of the collection).
+    // The deletion itself is explicitly checked once here.
     writable
         .delete_items(std::slice::from_ref(&work_path), None, None, None, None)
         .expect("DELETE work dir");
-    assert!(!fs.exists(&work_path), "削除後は存在しないこと");
+    assert!(!fs.exists(&work_path), "it must not exist after deletion");
 }
 
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_collection_copy_move_keeps_children() {
-    // コレクションの COPY / MOVE で**配下が付いてくる**ことを実サーバーで確かめる（#960）。
+    // Confirms on a real server that **everything under it comes along** with a COPY / MOVE of a
+    // collection (#960).
     //
-    // 対象がコレクションかを事前に調べるのをやめ、`Depth` を送らずに RFC 4918 §9.8.3 /
-    // §9.9.2 の既定（infinity）へ委ねている。ここが `Depth: 0` へ退行すると、**サーバーは
-    // 201 を返すのに中身が空のディレクトリができる**という静かな取りこぼしになる。
-    // モックでは「送ったヘッダー」しか見られないので、実サーバーでしか捕まらない。
+    // Checking in advance whether the target is a collection was dropped, and `Depth` is not sent,
+    // leaving it to the default (infinity) of RFC 4918 §9.8.3 / §9.9.2. If this regresses to
+    // `Depth: 0`, it becomes a silent miss in which **the server returns 201 but an empty
+    // directory is created**. A mock can only see "the header that was sent", so it is caught only
+    // by a real server.
     let Some((_d, fs, base)) = connect() else {
         eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
         return;
@@ -361,7 +386,7 @@ fn live_collection_copy_move_keeps_children() {
     let work_path = PathBuf::from(&work);
     let _guard = WorkDirGuard::create(&fs, work_path.clone());
 
-    // work/tree/leaf.txt と、コピー・移動の受け皿を用意する。
+    // Prepare work/tree/leaf.txt and the receivers for the copy and the move.
     let tree = PathBuf::from(format!("{work}/tree"));
     mkdir(writable, &tree).expect("MKCOL tree");
     let leaf = PathBuf::from(format!("{work}/tree/leaf.txt"));
@@ -381,7 +406,7 @@ fn live_collection_copy_move_keeps_children() {
     let delegate = crate::domain::job_ui::NoopJobUiDelegate;
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&delegate, false);
 
-    // COPY: 配下ごと複製されること（コピー元も残ること）。
+    // COPY: it is duplicated together with everything under it (the copy source also remains).
     writable
         .copy_items(
             std::slice::from_ref(&tree),
@@ -396,11 +421,14 @@ fn live_collection_copy_move_keeps_children() {
         .expect("server-side COPY of a collection");
     assert!(
         fs.exists(&PathBuf::from(format!("{work}/copy-dest/tree/leaf.txt"))),
-        "コレクションの COPY は配下ごと複製されること（Depth の取りこぼし検出）"
+        "a COPY of a collection must duplicate everything under it (detects a Depth miss)"
     );
-    assert!(fs.exists(&leaf), "COPY 後もコピー元の配下が残ること");
+    assert!(
+        fs.exists(&leaf),
+        "what is under the copy source must remain after COPY"
+    );
 
-    // MOVE: 配下ごと移り、元が消えること。
+    // MOVE: it moves together with everything under it, and the original is gone.
     writable
         .move_items(
             std::slice::from_ref(&tree),
@@ -415,11 +443,11 @@ fn live_collection_copy_move_keeps_children() {
         .expect("server-side MOVE of a collection");
     assert!(
         fs.exists(&PathBuf::from(format!("{work}/move-dest/tree/leaf.txt"))),
-        "コレクションの MOVE は配下ごと移ること"
+        "a MOVE of a collection must move everything under it"
     );
-    assert!(!fs.exists(&tree), "MOVE 後は移動元が消えていること");
+    assert!(!fs.exists(&tree), "the move source must be gone after MOVE");
 
-    // 改名（コレクション相手の MOVE）。
+    // Rename (a MOVE of a collection).
     let moved = PathBuf::from(format!("{work}/move-dest/tree"));
     writable
         .rename(&moved, "renamed-tree", None)
@@ -428,17 +456,18 @@ fn live_collection_copy_move_keeps_children() {
         fs.exists(&PathBuf::from(format!(
             "{work}/move-dest/renamed-tree/leaf.txt"
         ))),
-        "改名後も配下が付いてくること"
+        "everything under it must come along after the rename too"
     );
 
-    // 削除（コレクションの再帰 DELETE）。
+    // Deletion (a recursive DELETE of a collection).
     writable
         .delete_items(std::slice::from_ref(&move_dest), None, None, None, None)
         .expect("DELETE collection");
-    assert!(!fs.exists(&move_dest), "削除後は存在しないこと");
+    assert!(!fs.exists(&move_dest), "it must not exist after deletion");
 }
 
-/// 指定した選択を返すだけの `JobUiDelegate`（衝突解決の分岐を実サーバーで確かめるため）。
+/// A `JobUiDelegate` that only returns the given choice (to check the branches of conflict
+/// resolution on a real server).
 struct StubUi(crate::domain::job_ui::OverwriteChoice);
 
 impl crate::domain::job_ui::JobUiDelegate for StubUi {
@@ -451,20 +480,22 @@ impl crate::domain::job_ui::JobUiDelegate for StubUi {
     }
 }
 
-/// 作業ディレクトリをテスト終了時に必ず片付ける RAII ガード。
+/// An RAII guard that always cleans up the working directory when the test ends.
 ///
-/// 各テストは末尾で明示的に削除するが、途中の `assert!` が落ちるとそこで巻き戻るため、
-/// 実サーバー上に `nextfiler-*` が残る。ライブテストは同じサーバーへ繰り返し流すので、
-/// 失敗のたびに残骸が積み上がってしまう。`Drop` なら panic 経路でも片付く。
+/// Each test deletes it explicitly at the end, but if an `assert!` in the middle fails, it unwinds
+/// there and `nextfiler-*` is left on the real server. The live tests are run repeatedly against
+/// the same server, so debris would pile up with every failure. With `Drop`, it is cleaned up even
+/// on a panic route.
 ///
-/// 後始末なので失敗は伝播させず警告ログに留める（テスト結果を後始末の失敗で塗り替えない）。
+/// It is cleanup, so a failure is not propagated and is only kept to a warning log (the test
+/// result is not overwritten by a cleanup failure).
 struct WorkDirGuard {
     fs: Arc<dyn FileSystem>,
     path: PathBuf,
 }
 
 impl WorkDirGuard {
-    /// 作業ディレクトリを作成し、片付けを予約したガードを返す。
+    /// Creates the working directory and returns a guard with the cleanup reserved.
     fn create(fs: &Arc<dyn FileSystem>, path: PathBuf) -> Self {
         mkdir(fs.as_writable().expect("webdav is writable"), &path)
             .unwrap_or_else(|e| panic!("MKCOL {}: {e}", path.display()));
@@ -489,7 +520,7 @@ impl Drop for WorkDirGuard {
     }
 }
 
-/// ファイル全体を読み出す小さなヘルパー。
+/// A small helper that reads out a whole file.
 fn read_all(fs: &dyn FileSystem, path: &Path) -> Vec<u8> {
     let mut buf = Vec::new();
     fs.open_read(path)
@@ -502,12 +533,13 @@ fn read_all(fs: &dyn FileSystem, path: &Path) -> Vec<u8> {
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_existing_entries_are_addressable() {
-    // 一覧に出た項目を実際に「引ける」ことを確かめる。パーセントエンコードの往復
-    // （`encode_path` → サーバー → `href_to_server_path`）が壊れていると、一覧は出るのに
-    // stat / ダウンロード / 列挙が 404 になる、という形で表面化する。
+    // Confirms that the items that appeared in the listing can actually be "looked up". If the
+    // percent-encoding round trip (`encode_path` → server → `href_to_server_path`) is broken, it
+    // surfaces in the form that the listing appears but stat / download / enumeration get a 404.
     //
-    // 対象はサーバー上の実データをそのまま使う（名前をハードコードしない）。空白・多バイト・
-    // `+` や `#`・`&` を含む名前が置かれていれば、それらが自動的に検証対象になる。
+    // The real data on the server is used as it is (names are not hard-coded). If names containing
+    // spaces, multibyte characters, `+`, `#` or `&` are placed there, they automatically become
+    // verification targets.
     let Some((_d, fs, base)) = connect() else {
         eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
         return;
@@ -516,36 +548,38 @@ fn live_existing_entries_are_addressable() {
     let items = collect_directory(fs.as_ref(), Path::new(&base)).expect("list base path");
     assert!(
         !items.is_empty(),
-        "検証対象が無い（サーバーに何か置いてください）"
+        "there is nothing to verify (please place something on the server)"
     );
 
     for item in &items {
-        // 他のライブテストが作る一時作業ディレクトリ（`nextfiler-live-*` /
-        // `nextfiler-conflict-*`）は対象外。既定では同一プロセス内で並行実行されるため、
-        // 列挙した直後に相手のテストが削除してしまい 404 で落ちる（フレーク）ことがある。
+        // The temporary working directories that other live tests create (`nextfiler-live-*` /
+        // `nextfiler-conflict-*`) are excluded. By default they run in parallel within the same
+        // process, so the other test may delete one right after it was enumerated and this would
+        // fail with a 404 (a flake).
         if item.name.starts_with("nextfiler-") {
             continue;
         }
         if item.is_dir() {
-            // 空白・多バイトを含むディレクトリ名でも PROPFIND できること。
+            // PROPFIND must work even for directory names containing spaces or multibyte
+            // characters.
             let children = collect_directory(fs.as_ref(), &item.path)
                 .unwrap_or_else(|e| panic!("list dir {:?}: {e}", item.name));
             eprintln!("  [D] {} -> {} children", item.name, children.len());
         } else {
-            // stat とダウンロードが一致すること（`+` や `#` を含む名前が壊れていないか）。
+            // stat and the download must agree (that names containing `+` or `#` are not broken).
             let stat = fs
                 .get_item(&item.path)
                 .unwrap_or_else(|e| panic!("stat file {:?}: {e}", item.name));
             assert_eq!(
                 stat.size, item.size,
-                "{:?}: 一覧と stat でサイズが食い違う",
+                "{:?}: the size differs between the listing and stat",
                 item.name
             );
             let body = read_all(fs.as_ref(), &item.path);
             assert_eq!(
                 body.len() as u64,
                 item.size,
-                "{:?}: ダウンロードしたバイト数がサイズと一致しない",
+                "{:?}: the number of downloaded bytes does not match the size",
                 item.name
             );
             eprintln!("  [F] {} -> {} bytes OK", item.name, body.len());
@@ -556,8 +590,9 @@ fn live_existing_entries_are_addressable() {
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_copy_conflict_respects_skip_and_overwrite() {
-    // サーバーサイド COPY の衝突解決を実サーバーで確かめる。`supports_native_transfer = true`
-    // のため、この経路が同一サーバー内コピーの主経路になる（共通層のストリーミングは通らない）。
+    // Confirms the conflict resolution of server-side COPY on a real server. Because
+    // `supports_native_transfer = true`, this route is the main route for a copy within the same
+    // server (the common layer's streaming is not used).
     use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 
     let Some((_d, fs, base)) = connect() else {
@@ -574,7 +609,7 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
     let work_path = PathBuf::from(&work);
     let _guard = WorkDirGuard::create(&fs, work_path.clone());
 
-    // src/a.txt = "SOURCE"、dst/a.txt = "ORIGINAL"（衝突を作る）。
+    // src/a.txt = "SOURCE", dst/a.txt = "ORIGINAL" (creates a conflict).
     let src_dir = PathBuf::from(format!("{work}/src"));
     let dst_dir = PathBuf::from(format!("{work}/dst"));
     mkdir(writable, &src_dir).expect("MKCOL src");
@@ -592,7 +627,8 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
     put(&src_file, b"SOURCE");
     put(&dst_file, b"ORIGINAL");
 
-    // Skip: 宛先は元のままでなければならない（無確認上書きの回帰防止）。
+    // Skip: the destination must remain as it was (a regression guard against overwriting without
+    // confirmation).
     {
         let ui = StubUi(OverwriteChoice::Skip);
         let mut conflict = ConflictResolver::new(&ui, false);
@@ -611,11 +647,11 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
         assert_eq!(
             read_all(fs.as_ref(), &dst_file),
             b"ORIGINAL".to_vec(),
-            "Skip を選んだのに宛先が上書きされている"
+            "the destination was overwritten although Skip was chosen"
         );
     }
 
-    // Overwrite: 宛先が置き換わること（Overwrite: T がサーバーに受理されること）。
+    // Overwrite: the destination is replaced (Overwrite: T is accepted by the server).
     {
         let ui = StubUi(OverwriteChoice::Overwrite);
         let mut conflict = ConflictResolver::new(&ui, false);
@@ -634,26 +670,27 @@ fn live_copy_conflict_respects_skip_and_overwrite() {
         assert_eq!(
             read_all(fs.as_ref(), &dst_file),
             b"SOURCE".to_vec(),
-            "Overwrite を選んだのに宛先が置き換わっていない"
+            "the destination was not replaced although Overwrite was chosen"
         );
     }
 
-    // 後片付けは `WorkDirGuard` の Drop に任せる。
+    // The cleanup is left to the Drop of `WorkDirGuard`.
 }
 
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_large_file_streaming_and_progress() {
-    // 大きめのファイルで「メモリに載せきらないストリーミング」と「進捗通知」を確認する。
-    // 小さいファイルの往復だけでは、チャンク境界での進捗累積やサーバー側の
-    // `Content-Length` 受理といった、実運用で効く部分が検証できない。
+    // Confirms "streaming that does not hold everything in memory" and "progress notification" with
+    // a largish file. A round trip of small files alone cannot verify the parts that matter in real
+    // use, such as the accumulation of progress at chunk boundaries and the server's acceptance of
+    // `Content-Length`.
     let Some((_d, fs, base)) = connect() else {
         eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
         return;
     };
     let writable = fs.as_writable().expect("webdav is writable");
 
-    // --- 1) 既存の大きめファイル（binary/sample-1mb.bin 等）をダウンロードする ---
+    // --- 1) Download an existing largish file (binary/sample-1mb.bin, etc.) ---
     let binary_dir = PathBuf::from(format!("{}/binary", base.trim_end_matches('/')));
     if let Ok(children) = collect_directory(fs.as_ref(), &binary_dir) {
         for child in children.iter().filter(|c| !c.is_dir()) {
@@ -661,7 +698,7 @@ fn live_large_file_streaming_and_progress() {
             assert_eq!(
                 body.len() as u64,
                 child.size,
-                "{:?}: ストリーミングダウンロードのバイト数が一覧のサイズと一致しない",
+                "{:?}: the number of bytes of the streaming download does not match the size in the listing",
                 child.name
             );
             eprintln!(
@@ -672,7 +709,7 @@ fn live_large_file_streaming_and_progress() {
         }
     }
 
-    // --- 2) 1 MB を進捗コールバック付きでアップロードする ---
+    // --- 2) Upload 1 MB with a progress callback ---
     let work = PathBuf::from(format!(
         "{}/nextfiler-stream-{}",
         base.trim_end_matches('/'),
@@ -681,7 +718,7 @@ fn live_large_file_streaming_and_progress() {
     let _guard = WorkDirGuard::create(&fs, work.clone());
 
     const CHUNK: usize = 64 * 1024;
-    const CHUNKS: usize = 16; // 合計 1 MiB
+    const CHUNKS: usize = 16; // 1 MiB in total
     let total = (CHUNK * CHUNKS) as u64;
     let payload: Vec<u8> = (0..CHUNK * CHUNKS).map(|i| (i % 251) as u8).collect();
 
@@ -697,7 +734,7 @@ fn live_large_file_streaming_and_progress() {
                 None,
             )
             .expect("open_write");
-        // 実際の転送層と同じくチャンクに分けて書く（進捗が刻まれることを見るため）。
+        // Written in chunks, as the real transfer layer does (to see that progress is ticked).
         for chunk in payload.chunks(CHUNK) {
             w.write_all(chunk).expect("write chunk");
         }
@@ -713,39 +750,47 @@ fn live_large_file_streaming_and_progress() {
     );
     assert!(
         progress.len() >= 2,
-        "チャンクごとに進捗が通知されるべき: {progress:?}"
+        "progress should be notified for each chunk: {progress:?}"
     );
     assert!(
         progress.windows(2).all(|w| w[0] < w[1]),
-        "進捗は単調増加すべき: {progress:?}"
+        "progress should increase monotonically: {progress:?}"
     );
     assert_eq!(
         progress.last().copied(),
         Some(total),
-        "最終進捗が総バイト数と一致すべき"
+        "the final progress should match the total number of bytes"
     );
 
-    // --- 3) 往復して内容が壊れていないことを確認する ---
+    // --- 3) Round trip and confirm that the content is not corrupted ---
     let stat = fs.get_item(&target).expect("stat uploaded file");
-    assert_eq!(stat.size, total, "サーバー側のサイズが一致すること");
+    assert_eq!(stat.size, total, "the size on the server side must match");
     let downloaded = read_all(fs.as_ref(), &target);
-    assert_eq!(downloaded.len() as u64, total, "ダウンロードのバイト数");
-    assert_eq!(downloaded, payload, "内容が一致すること（バイナリ安全性）");
+    assert_eq!(
+        downloaded.len() as u64,
+        total,
+        "the number of downloaded bytes"
+    );
+    assert_eq!(
+        downloaded, payload,
+        "the content must match (binary safety)"
+    );
 
-    // 後片付けは `WorkDirGuard` の Drop に任せる。
+    // The cleanup is left to the Drop of `WorkDirGuard`.
 }
 
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_digest_authentication_is_negotiated() {
-    // Digest（#961）は**サーバーの提示に従って自動選択される**ため、上の各テストは
-    // Basic のサーバーでも Digest のサーバーでもそのまま通ってしまう。つまり
-    // 「Digest を要求するサーバーへ繋がること」は上の結果だけでは分からない。
-    // ここでは学習結果そのものを見て、どちらが選ばれたかを表に出す。
+    // Digest (#961) is **selected automatically following what the server presents**, so each of
+    // the tests above passes as it is on both a Basic server and a Digest server. That is, "that it
+    // connects to a server that demands Digest" cannot be known from the results above alone.
+    // Here the learned result itself is examined, and which one was chosen is brought to the
+    // surface.
     //
-    // Basic を受け付けるサーバーで Digest へ切り替わらないのは**正しい**挙動なので、
-    // 既定では選ばれた方式を報告するだけにする。Digest 専用サーバーへ向けたときは
-    // `NEXTFILER_WEBDAV_EXPECT_DIGEST=1` を付けて、切り替わったことを失敗で守る。
+    // Not switching to Digest on a server that accepts Basic is **correct** behavior, so by default
+    // it only reports the chosen method. When pointed at a Digest-only server, attach
+    // `NEXTFILER_WEBDAV_EXPECT_DIGEST=1` to protect the switch with a failure.
     let Some(cfg) = live_config() else {
         eprintln!("NEXTFILER_WEBDAV_HOST not set; skipping live WebDAV test");
         return;
@@ -774,7 +819,8 @@ fn live_digest_authentication_is_negotiated() {
         .expect("client builds without network access")
     };
 
-    // HTTPS なら TOFU で受理してから本接続する（`connect()` と同じ手順）。
+    // For HTTPS, accept with TOFU and then make the real connection (the same procedure as
+    // `connect()`).
     if cfg.secure {
         let probe = build("", None, CertMode::CaptureOnly);
         block_on_async(probe.probe_handshake())
@@ -787,7 +833,7 @@ fn live_digest_authentication_is_negotiated() {
     }
 
     let client = build(&cfg.user, Some(&password), CertMode::Strict);
-    // 資格情報が通ること自体は Basic でも Digest でも同じように成功する。
+    // That the credentials pass succeeds in the same way with Basic and with Digest.
     block_on_async(client.validate_access(&cfg.base_path))
         .expect("validate runtime")
         .expect("PROPFIND with the configured credentials");
@@ -800,34 +846,36 @@ fn live_digest_authentication_is_negotiated() {
     if std::env::var("NEXTFILER_WEBDAV_EXPECT_DIGEST").is_ok() {
         assert!(
             negotiated_digest,
-            "Digest を要求するサーバーのはずが 401 + WWW-Authenticate: Digest を受けていない"
+            "this should be a server that demands Digest, but it did not receive 401 + WWW-Authenticate: Digest"
         );
     } else if !negotiated_digest {
         eprintln!("server accepts Basic; set NEXTFILER_WEBDAV_EXPECT_DIGEST=1 to require Digest");
         return;
     }
 
-    // 転送前の nonce 取り直しが実サーバーで害を出さないこと（`OPTIONS` を投げるだけなので
-    // 対象が存在しなくてもよい）。この後の PUT/GET が通るかは他のライブテストが見ている。
+    // The nonce re-fetch before a transfer does no harm on a real server (it only sends `OPTIONS`,
+    // so the target need not exist). Whether the PUT/GET after it passes is looked at by the other
+    // live tests.
     let url = client.url_for(&format!("{}/nonexistent.bin", cfg.base_path), false);
     block_on_async(client.refresh_auth_for_transfer(&url)).expect("refresh runtime");
     assert!(
         client.uses_digest(),
-        "取り直しの後も Digest のままであるべき"
+        "it should still be Digest after the re-fetch"
     );
 }
 
-/// #1035: Office 直リンク（`document_url`）の出し分けが、実サーバー相手でも実機で確かめた
-/// 判定表どおりになることを確かめる。
+/// #1035: confirms that the choice of whether to issue the direct Office link (`document_url`)
+/// follows the judgment table confirmed on a real machine, even against a real server.
 ///
-/// HTTPS では「証明書を Windows の証明書ストアで検証できるか」がハンドシェイク中に決まり、
-/// そこへ「資格情報が要るか」（Office は認証を試みない）が重なる。期待値は環境変数で宣言する
-/// （省略時は報告のみ。任意のサーバーへ向けても落ちないようにするため）:
+/// With HTTPS, "whether the certificate can be verified by the Windows certificate store" is
+/// decided during the handshake, and on top of it comes "whether credentials are needed" (Office
+/// does not attempt authentication). The expected value is declared with an environment variable
+/// (when omitted it only reports, so that it does not fail when pointed at an arbitrary server):
 ///
-/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=1` — 直リンクを出すはず（HTTPS なら検証できる証明書
-///   ＋匿名、平文なら匿名）
-/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=0` — ブラウザーへ倒すはず（TOFU でだけ受理した証明書、
-///   または資格情報が要るサーバー）
+/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=1` — the direct link should be issued (for HTTPS, a
+///   verifiable certificate + anonymous; for plain text, anonymous)
+/// - `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=0` — it should fall to the browser (a certificate
+///   accepted only by TOFU, or a server that needs credentials)
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_platform_trust_gates_the_office_direct_link() {
@@ -839,8 +887,9 @@ fn live_platform_trust_gates_the_office_direct_link() {
         return;
     };
 
-    // 実行より先に列挙が走る（＝判定材料はハンドシェイクで揃っている）という前提そのものを
-    // 再現する。ここを飛ばすと未ハンドシェイクで必ず伏せる側に落ちる。
+    // Reproduces the premise itself that the enumeration runs before execution (i.e. the material
+    // for the judgment is already gathered by the handshake). If this is skipped, it always falls
+    // to the withholding side because there has been no handshake.
     collect_directory(fs.as_ref(), Path::new(&base)).expect("list base path");
 
     let web = fs
@@ -862,17 +911,17 @@ fn live_platform_trust_gates_the_office_direct_link() {
     );
     assert!(
         web.browser_url(&sample).is_ok(),
-        "ブラウザー経路は接続の形に関わらず残る（無反応にしない）"
+        "the browser route remains regardless of the shape of the connection (so the user is not left with no response)"
     );
 
     match std::env::var("NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK").as_deref() {
         Ok("1") => assert!(
             document.is_ok(),
-            "Office が開けると実機で確かめた構成では直リンクを出すべき"
+            "the direct link should be issued in a configuration confirmed on a real machine to be openable by Office"
         ),
         Ok("0") => assert!(
             document.is_err(),
-            "Office が開けない構成で直リンクを出すと、空の Office が起動して終わる"
+            "issuing the direct link in a configuration Office cannot open makes an empty Office start and that is all"
         ),
         _ => {
             eprintln!("set NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK=1/0 to assert the expected verdict")
@@ -880,7 +929,8 @@ fn live_platform_trust_gates_the_office_direct_link() {
     }
 }
 
-/// #2627: 実サーバーで `create_file` が既存の中身を変えない（`If-None-Match: *` → 412）こと。
+/// #2627: on a real server, `create_file` does not change the content of an existing file
+/// (`If-None-Match: *` → 412).
 #[test]
 #[ignore = "requires a real WebDAV server via NEXTFILER_WEBDAV_* environment variables"]
 fn live_exclusive_create_keeps_existing_content() {
@@ -895,7 +945,8 @@ fn live_exclusive_create_keeps_existing_content() {
         std::process::id()
     );
     let work_path = PathBuf::from(&work);
-    // panic 経路でもサーバー上に残さない（作業コレクションごと消える）。
+    // Nothing is left on the server even on a panic route (it goes away together with the working
+    // collection).
     let _guard = WorkDirGuard::create(&fs, work_path.clone());
 
     let existing = work_path.join("exists.txt");

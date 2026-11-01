@@ -1,21 +1,23 @@
-//! migemo 辞書ファイルの読み込み（#864）。
+//! Loading of the migemo dictionary file (#864).
 //!
-//! 辞書は同梱せず、利用者が置いたファイルを設定で指す。配布物によってエンコーディングが
-//! 違う（C/Migemo は utf-8 / cp932 / euc-jp の 3 種を配る）ので、ここで吸収してから
-//! [`MigemoDictionary`] へ渡す。
+//! The dictionary is not bundled; the settings point at a file that the user has placed. The
+//! encoding differs depending on the distribution (C/Migemo ships three kinds: utf-8 / cp932 /
+//! euc-jp), so it is absorbed here before being handed to [`MigemoDictionary`].
 //!
-//! 読み込みは**呼び出し側がワーカースレッドで回す**前提。実測で 2.6MB / 89,177 エントリの
-//! 辞書に 180ms（debug ビルド）かかり、ネットワークドライブ上に置かれればさらに伸びる。
-//! UI スレッドで待つと入力が固まる（#1198 と同型）。
+//! Loading assumes that **the caller runs it on a worker thread**. It was measured to take 180 ms
+//! (debug build) for a dictionary of 2.6 MB / 89,177 entries, and it takes longer still if the
+//! file is placed on a network drive. Waiting on the UI thread freezes input (the same type as
+//! #1198).
 
 use crate::application::migemo::MigemoDictionary;
 use crate::domain::error::AppError;
 use std::path::Path;
 
-/// 辞書ファイルを読み込む。
+/// Loads a dictionary file.
 ///
-/// 読めたが 1 件も登録できなかった場合（別形式のファイルを指した等）はエラーにする。
-/// 空の辞書を「読めた」として扱うと、設定を間違えても何も起きないまま原因が分からない。
+/// If it could be read but not a single entry could be registered (it pointed at a file of another
+/// format, etc.), it is an error. If an empty dictionary were treated as "loaded", nothing would
+/// happen even with a wrong setting and the cause would not be known.
 pub fn load(path: &Path) -> Result<MigemoDictionary, AppError> {
     let bytes = std::fs::read(path)?;
     let text = decode(&bytes);
@@ -30,11 +32,12 @@ pub fn load(path: &Path) -> Result<MigemoDictionary, AppError> {
     Ok(dict)
 }
 
-/// バイト列を文字列へ直す。
+/// Converts the bytes back into a string.
 ///
-/// UTF-8 → CP932 → EUC-JP の順に「置換の起きない」デコードを探し、どれも駄目なら
-/// UTF-8 の lossy に落ちる。CP932 と EUC-JP はどちらも多くのバイト列を受け付けてしまうため、
-/// **エラーが出なかったこと**を採用条件にする（先に試した順で決め打ちしない）。
+/// Looks, in the order UTF-8 → CP932 → EUC-JP, for a decoding in which "no replacement occurs",
+/// and if none works it falls to UTF-8 lossy. CP932 and EUC-JP both accept many byte sequences, so
+/// the adoption condition is **that no error occurred** (the order tried first is not decisive by
+/// itself).
 fn decode(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_string();
@@ -69,7 +72,7 @@ mod tests {
     #[test]
     fn loads_utf8_dictionary() {
         let file = write_temp("けっさん\t決算\r\n".as_bytes());
-        let dict = load(file.path()).expect("読み込める");
+        let dict = load(file.path()).expect("can be loaded");
         assert_eq!(
             words(&dict, "けっさん"),
             BTreeSet::from(["決算".to_string()])
@@ -78,12 +81,12 @@ mod tests {
 
     #[test]
     fn loads_cp932_dictionary() {
-        // C/Migemo は cp932 版の辞書も配布している。
+        // C/Migemo also distributes a cp932 version of the dictionary.
         let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode("けっさん\t決算\r\n");
-        assert!(!had_errors, "前提: cp932 で表現できる内容");
+        assert!(!had_errors, "premise: content representable in cp932");
         let file = write_temp(&bytes);
 
-        let dict = load(file.path()).expect("cp932 でも読み込める");
+        let dict = load(file.path()).expect("can be loaded even as cp932");
         assert_eq!(
             words(&dict, "けっさん"),
             BTreeSet::from(["決算".to_string()])
@@ -93,10 +96,10 @@ mod tests {
     #[test]
     fn loads_euc_jp_dictionary() {
         let (bytes, _, had_errors) = encoding_rs::EUC_JP.encode("けっさん\t決算\n");
-        assert!(!had_errors, "前提: euc-jp で表現できる内容");
+        assert!(!had_errors, "premise: content representable in euc-jp");
         let file = write_temp(&bytes);
 
-        let dict = load(file.path()).expect("euc-jp でも読み込める");
+        let dict = load(file.path()).expect("can be loaded even as euc-jp");
         assert_eq!(
             words(&dict, "けっさん"),
             BTreeSet::from(["決算".to_string()])
@@ -105,7 +108,7 @@ mod tests {
 
     #[test]
     fn rejects_a_file_with_no_entries() {
-        // 辞書でないファイルを指したときに「読めた」と答えない。
+        // When pointed at a file that is not a dictionary, it does not answer "loaded".
         let file = write_temp(b"not a dictionary at all\n");
         assert!(matches!(load(file.path()), Err(AppError::ConfigError(_)),));
     }
@@ -113,6 +116,6 @@ mod tests {
     #[test]
     fn reports_missing_file() {
         let err = load(Path::new("C:\\nonexistent\\migemo-dict")).unwrap_err();
-        assert!(matches!(err, AppError::Io(_)), "実際のエラー: {err:?}");
+        assert!(matches!(err, AppError::Io(_)), "actual error: {err:?}");
     }
 }

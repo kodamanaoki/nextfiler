@@ -1,35 +1,37 @@
-//! 外部プロセスを起動する共通部（#867 で #855 / #877 から抽出）。
+//! Common part for launching external processes (extracted from #855 / #877 in #867).
 //!
-//! 「登録されたアプリを起動する」経路は 3 つある——ビューアー（`V`、#855）・ターミナル
-//! （#877）・ユーザー定義外部コマンド（`Ctrl+U`、#867）。どれも同じ 2 つの決めごとに
-//! 従うため、コマンドラインの引用とプロセス生成をここへ集約する。各モジュールは
-//! 「何を起動するか」だけを持つ。
+//! There are three routes that "launch a registered app" — the viewer (`V`, #855), the terminal
+//! (#877), and user-defined external commands (`Ctrl+U`, #867). All of them follow the same two
+//! decisions, so command-line quoting and process creation are consolidated here. Each module
+//! holds only "what to launch".
 //!
-//! # 1. `CreateProcessW` を直接呼ぶ
+//! # 1. Call `CreateProcessW` directly
 //!
-//! - **`std::process::Command`**: 標準ハンドルを継承させるため、NextFiler をコンソールから
-//!   起動していると（`cargo run` 等）子プロセスの入出力が起動元の端末へ流れ込む
-//!   （#877 で A/B 実測）。
-//! - **`ShellExecuteW`**: 何も起動できなかった場合でも 32 より大きい値（＝成功）を返すことが
-//!   あり、起動できたかどうかの判断材料にならない。登録内容の打ち間違いを利用者へ返す
-//!   経路なので、失敗が失敗として返ることが要る。
+//! - **`std::process::Command`**: it makes the child inherit the standard handles, so if NextFiler
+//!   is started from a console (`cargo run`, etc.), the child process's input and output flow into
+//!   the terminal it was started from (measured with an A/B comparison in #877).
+//! - **`ShellExecuteW`**: it may return a value greater than 32 (= success) even when nothing could
+//!   be launched, so it is no basis for judging whether the launch succeeded. This is a route that
+//!   returns a typo in the registered content to the user, so a failure has to come back as a
+//!   failure.
 //!
-//! `lpApplicationName` は常に `None`。実行ファイルの検索を OS に任せると、PATH 上の名前だけの
-//! 登録（`notepad.exe`）もアプリ実行エイリアス（`wt.exe`）も解決される。
+//! `lpApplicationName` is always `None`. Leaving the executable search to the OS resolves both a
+//! registration that is only a name on PATH (`notepad.exe`) and an app execution alias (`wt.exe`).
 //!
-//! ただし**アプリが名前を決め打ちしている起動先**（ターミナル・エクスプローラー）は、
-//! コマンドラインに載せる前に [`resolve_program`] で絶対パスへ解決する。裸の名前は
-//! **現在ディレクトリを含む探索順**で解決されるため、そこに同名の exe を置かれると
-//! 別のバイナリが起動する（`runas` の経路では、それへ UAC の同意を与えてしまう）。
-//! 利用者が登録した外部コマンド（#855 / #867）は「利用者が書いた文字列をそのまま起動する」
-//! のが仕様なので、こちらは解決しない。
+//! However, **launch targets whose name the app hard-codes** (the terminal, Explorer) are resolved
+//! to an absolute path by [`resolve_program`] before being put on the command line. A bare name is
+//! resolved in a **search order that includes the current directory**, so if an exe of the same
+//! name is placed there, a different binary is launched (on the `runas` route, that would give it
+//! the UAC consent). An external command registered by the user (#855 / #867) is specified to
+//! "launch the string the user wrote as is", so it is not resolved.
 //!
-//! # 2. コマンドラインは UTF-16 のまま組み立てる
+//! # 2. Assemble the command line in UTF-16
 //!
-//! Windows のファイル名は妥当な UTF-16 とは限らない（未対のサロゲートを含みうる）。
-//! `to_string_lossy()` を挟むと U+FFFD へ置換され、**存在しない別のパス**が起動先へ渡る
-//! （起動自体は成功するので失敗にすら見えない）。パスは [`push_quoted`] / [`to_wide`] で
-//! `OsStr` から直接 `Vec<u16>` へ載せる。
+//! A Windows file name is not necessarily valid UTF-16 (it may contain a lone surrogate). Going
+//! through `to_string_lossy()` replaces it with U+FFFD, and a **different path that does not
+//! exist** is passed to the launch target (the launch itself succeeds, so it does not even look
+//! like a failure). Paths are put directly from `OsStr` into a `Vec<u16>` by [`push_quoted`] /
+//! [`to_wide`].
 
 use std::ffi::{OsStr, OsString};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -43,19 +45,21 @@ use windows::core::{Owned, PCWSTR, PWSTR};
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
 
-/// Win32 の引用規則で引数 1 個を囲んで `out` へ足す。
+/// Encloses one argument in Win32 quoting rules and appends it to `out`.
 ///
-/// `CommandLineToArgvW` で元の 1 個の文字列へ戻る形にする。`\` は**直後が `"` のときだけ**
-/// 意味を持つので、そこだけ手当てする:
+/// The result is shaped so that `CommandLineToArgvW` returns it to the original single string. `\`
+/// matters **only when followed by `"`**, so only that case is handled:
 ///
-/// - 閉じ引用符の直前の `\` は引用符をエスケープしてしまうため倍にする（`C:\` → `"C:\\"`）。
-///   怠るとドライブ直下や末尾が `\` のパスで引用符が食われ、起動先へ壊れたパス（`C:"`）が渡る。
-/// - 値の中の `"` は `\"` にし、その直前に連なる `\` も倍にする（`a\"b` → `"a\\\"b"`）。
-///   パスには `"` が現れないので以前は扱っていなかったが、ユーザーコマンドの `$I`（#1537）は
-///   任意の入力を 1 引数として渡すため、`a" b` が `"a" b"` になって `a` と `b` の 2 引数に
-///   割れていた（PR #2394 レビュー P2）。
+/// - A `\` right before the closing quote would escape the quote, so it is doubled (`C:\` →
+///   `"C:\\"`). If neglected, the quote is eaten for a drive root or a path ending in `\`, and a
+///   broken path (`C:"`) is passed to the launch target.
+/// - A `"` inside the value becomes `\"`, and the `\` run right before it is also doubled (`a\"b` →
+///   `"a\\\"b"`). Paths never contain `"`, so this was not handled before, but the user command's
+///   `$I` (#1537) passes arbitrary input as one argument, so `a" b` became `"a" b"` and split into
+///   the two arguments `a` and `b` (PR #2394 review P2).
 ///
-/// `"` を含まない値の出力はこれまでと同じ（パスの呼び出し元に影響しない）。
+/// The output for values containing no `"` is the same as before (it does not affect callers that
+/// pass paths).
 pub fn push_quoted(out: &mut Vec<u16>, value: &OsStr) {
     use std::os::windows::ffi::OsStrExt;
 
@@ -65,7 +69,7 @@ pub fn push_quoted(out: &mut Vec<u16>, value: &OsStr) {
         match unit {
             BACKSLASH => backslashes += 1,
             QUOTE => {
-                // 連なる `\` を倍にし、`"` 自身もエスケープする。
+                // Double the run of `\` and also escape the `"` itself.
                 out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2 + 1));
                 out.push(QUOTE);
                 backslashes = 0;
@@ -77,43 +81,45 @@ pub fn push_quoted(out: &mut Vec<u16>, value: &OsStr) {
             }
         }
     }
-    // 閉じ引用符の直前に来る `\` は倍にする。
+    // A `\` that comes right before the closing quote is doubled.
     out.extend(std::iter::repeat_n(BACKSLASH, backslashes * 2));
     out.push(QUOTE);
 }
 
-/// ワイド文字列（NUL 終端）へ変換する。`String` を経由しないので、妥当な UTF-16 でない
-/// ファイル名も欠落しない。
+/// Converts to a wide string (NUL-terminated). It does not go through `String`, so a file name
+/// that is not valid UTF-16 is not lost either.
 pub fn to_wide(value: &OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
     value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// 実行ファイル名（`wt.exe` 等）を**現在ディレクトリを見ずに**絶対パスへ解決する（#1360）。
-/// 見つからなければ `None`。
+/// Resolves an executable name (`wt.exe`, etc.) to an absolute path **without looking at the
+/// current directory** (#1360). `None` if it is not found.
 ///
-/// # なぜ裸の名前のまま渡さないか
+/// # Why not pass the bare name as is
 ///
-/// `CreateProcessW`（`lpApplicationName` が `None`）も `ShellExecuteExW` も、パスを含まない
-/// 実行ファイル名は**現在ディレクトリを含む探索順**で解決する。NextFiler の現在ディレクトリは
-/// ショートカットの「作業フォルダー」次第で書き込み可能な場所になりうるので、そこに同名の
-/// exe を置かれると**利用者が意図した端末のつもりで別のバイナリを起動する**。`runas` の
-/// 経路では、その別のバイナリへ UAC の同意を与えてしまう（PR #1629 のレビュー指摘）。
+/// Both `CreateProcessW` (with `lpApplicationName` as `None`) and `ShellExecuteExW` resolve an
+/// executable name that contains no path in a **search order that includes the current directory**.
+/// NextFiler's current directory can be a writable location depending on the shortcut's "working
+/// folder", so if an exe of the same name is placed there, **a different binary is launched while
+/// the user believes it is the intended terminal**. On the `runas` route, that would give the
+/// different binary the UAC consent (PR #1629 review finding).
 ///
-/// 実測（2026-08-14）では、`wt.exe` / `pwsh.exe` / `powershell.exe` のいずれも、同名 exe を
-/// 現在ディレクトリと `lpDirectory` の両方に置いても**本物が起動した**——`pwsh` と
-/// `powershell` は `App Paths` の登録がファイルシステム探索より先に効くため、`wt.exe` は
-/// アプリ実行エイリアスのため。だが**この保護は名前ごとにも環境ごとにも違う仕組みで、
-/// こちらが制御できない**（`App Paths` を持たない配置の `pwsh.exe` はファイルシステム探索へ
-/// 落ちる）。昇格を伴う起動で非保証の挙動に頼らない。
+/// In a measurement (2026-08-14), for each of `wt.exe` / `pwsh.exe` / `powershell.exe`, **the real
+/// one launched** even when an exe of the same name was placed in both the current directory and
+/// `lpDirectory` — `pwsh` and `powershell` because the `App Paths` registration takes effect before
+/// the file system search, and `wt.exe` because it is an app execution alias. But **this protection
+/// is a mechanism that differs by name and by environment, and we cannot control it** (a `pwsh.exe`
+/// in a layout without `App Paths` falls to the file system search). Do not rely on unguaranteed
+/// behavior in a launch that involves elevation.
 ///
-/// # 探索する場所
+/// # Where it searches
 ///
-/// システムディレクトリ → Windows ディレクトリ → `PATH` の**絶対パスのエントリ**だけ。
-/// 相対エントリ（`.` や `bin` など）は現在ディレクトリ基準で解決されるため落とす。
-/// システムディレクトリを先頭に置くのは、`PATH` を汚されても `powershell.exe` が
-/// System32 の実体に決まるようにするため。
+/// Only the system directory → the Windows directory → the **absolute-path entries** of `PATH`.
+/// Relative entries (`.`, `bin`, etc.) are dropped because they are resolved against the current
+/// directory. The system directory is put first so that `powershell.exe` is settled to the real
+/// one in System32 even if `PATH` is polluted.
 pub fn resolve_program(program: &str) -> Option<OsString> {
     use std::os::windows::ffi::OsStringExt;
 
@@ -121,10 +127,11 @@ pub fn resolve_program(program: &str) -> Option<OsString> {
     let file = to_wide(OsStr::new(program));
 
     let mut buffer = vec![0u16; 512];
-    // 1 回目で足りなければ必要長が返るので、取り直しは 1 回で足りる。
+    // If the first call is not enough, the required length is returned, so one retry is enough.
     for _ in 0..2 {
-        // SAFETY: 2 つの入力は NUL 終端のワイド文字列で呼び出し中は生存している。
-        //         `lpbuffer` は書き込み先で、返り値が実際の長さを教える。
+        // SAFETY: both inputs are NUL-terminated wide strings that live during the call.
+        //         `lpbuffer` is the write destination, and the return value tells the actual
+        //         length.
         let written = unsafe {
             SearchPathW(
                 PCWSTR(search_path.as_ptr()),
@@ -140,13 +147,13 @@ pub fn resolve_program(program: &str) -> Option<OsString> {
         if written < buffer.len() {
             return Some(OsString::from_wide(&buffer[..written]));
         }
-        // バッファ不足。返り値は NUL を含む必要長。
+        // The buffer is too small. The return value is the required length including the NUL.
         buffer = vec![0u16; written];
     }
     None
 }
 
-/// [`resolve_program`] が探索するディレクトリ列（`;` 区切り・NUL 終端）。
+/// The directory list that [`resolve_program`] searches (`;`-separated, NUL-terminated).
 fn safe_search_path() -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -158,8 +165,8 @@ fn safe_search_path() -> Vec<u16> {
         dirs.push(dir);
     }
     if let Some(path) = std::env::var_os("PATH") {
-        // `Path::is_absolute` は Windows では「プレフィックス + ルート」を要求するので、
-        // `.` も `bin` も `\dir`（カレントドライブ基準）も落ちる。
+        // `Path::is_absolute` requires a "prefix + root" on Windows, so `.`, `bin`, and `\dir`
+        // (based on the current drive) are all dropped.
         dirs.extend(
             std::env::split_paths(&path)
                 .filter(|entry| entry.is_absolute())
@@ -178,12 +185,13 @@ fn safe_search_path() -> Vec<u16> {
     joined
 }
 
-/// `GetSystemDirectoryW` / `GetWindowsDirectoryW` を呼んでパスを取る。
+/// Calls `GetSystemDirectoryW` / `GetWindowsDirectoryW` to get the path.
 fn system_directory(get: unsafe fn(Option<&mut [u16]>) -> u32) -> Option<OsString> {
     use std::os::windows::ffi::OsStringExt;
 
     let mut buffer = vec![0u16; 512];
-    // SAFETY: 渡すのは書き込み可能なバッファだけ。返り値が実際の長さ（NUL を含まない）。
+    // SAFETY: only a writable buffer is passed. The return value is the actual length (excluding
+    // the NUL).
     let written = unsafe { get(Some(&mut buffer)) } as usize;
     if written == 0 || written >= buffer.len() {
         return None;
@@ -191,30 +199,31 @@ fn system_directory(get: unsafe fn(Option<&mut [u16]>) -> u32) -> Option<OsStrin
     Some(OsString::from_wide(&buffer[..written]))
 }
 
-/// NUL 終端の `command_line` でプロセスを起動し、待たずに戻る。
+/// Launches a process with the NUL-terminated `command_line` and returns without waiting.
 ///
-/// `working_dir` は NUL 終端のワイド文字列（`None` なら NextFiler と同じ作業ディレクトリ）。
-/// `flags` は経路ごとの差で、コンソールアプリを起動するターミナル（#877）だけが
-/// `CREATE_NEW_CONSOLE` を渡す——GUI アプリ前提の経路に付けると、起動のたびに空の
-/// コンソールウィンドウが出る。
+/// `working_dir` is a NUL-terminated wide string (`None` means the same working directory as
+/// NextFiler). `flags` is the per-route difference, and only the terminal (#877), which launches a
+/// console app, passes `CREATE_NEW_CONSOLE` — attached to a route that assumes a GUI app, an empty
+/// console window would appear on every launch.
 ///
-/// ハンドルは継承させない（`bInheritHandles = false`）。起動したアプリはユーザーが閉じるまで
-/// 生きるので終了は待たず、こちらが持つハンドルだけ閉じる（閉じないとプロセスオブジェクトが
-/// 終了後も解放されない）。
+/// Handles are not inherited (`bInheritHandles = false`). The launched app lives until the user
+/// closes it, so we do not wait for it to exit and close only the handles we hold (if not closed,
+/// the process object is not released even after the process exits).
 pub fn spawn_detached(
     command_line: &mut [u16],
     working_dir: Option<&[u16]>,
     flags: PROCESS_CREATION_FLAGS,
 ) -> windows::core::Result<()> {
-    // 受け取ったプロセスハンドルは、使わないのでここで閉じる（`Owned` の Drop）。
+    // The received process handle is not used, so it is closed here (the `Owned` Drop).
     create_process(command_line, working_dir, flags).map(drop)
 }
 
-/// [`spawn_detached`] と同じ起動で、**プロセスのハンドルを呼び出し側へ渡す**（#1458）。
+/// The same launch as [`spawn_detached`], but **hands the process handle to the caller** (#1458).
 ///
-/// 外部エディターの終了を待つ（編集セッションを締める）ために使う。`hThread` はここで閉じ、
-/// `hProcess` だけを [`Owned`] で返す——落とせば Drop が `CloseHandle` するので、待たない
-/// 経路でも漏れない。引数の規約（NUL 終端・継承なし）は [`spawn_detached`] と同じ。
+/// It is used to wait for an external editor to exit (to close the editing session). `hThread` is
+/// closed here and only `hProcess` is returned as an [`Owned`] — if it is dropped, Drop calls
+/// `CloseHandle`, so nothing leaks even on a route that does not wait. The argument conventions
+/// (NUL-terminated, not inherited) are the same as [`spawn_detached`].
 pub fn spawn_tracked(
     command_line: &mut [u16],
     working_dir: Option<&[u16]>,
@@ -223,17 +232,21 @@ pub fn spawn_tracked(
     create_process(command_line, working_dir, flags)
 }
 
-/// `CreateProcessW` の呼び出し 1 本（[`spawn_detached`] / [`spawn_tracked`] の共通部）。
-/// `hThread` は閉じ、`hProcess` を所有ハンドルで返す。
+/// A single `CreateProcessW` call (the common part of [`spawn_detached`] / [`spawn_tracked`]).
+/// `hThread` is closed and `hProcess` is returned as an owned handle.
 fn create_process(
     command_line: &mut [u16],
     working_dir: Option<&[u16]>,
     flags: PROCESS_CREATION_FLAGS,
 ) -> windows::core::Result<Owned<HANDLE>> {
-    debug_assert_eq!(command_line.last(), Some(&0), "コマンドラインは NUL 終端");
+    debug_assert_eq!(
+        command_line.last(),
+        Some(&0),
+        "the command line is NUL-terminated"
+    );
     debug_assert!(
         working_dir.is_none_or(|dir| dir.last() == Some(&0)),
-        "作業ディレクトリは NUL 終端"
+        "the working directory is NUL-terminated"
     );
 
     let startup_info = STARTUPINFOW {
@@ -242,9 +255,9 @@ fn create_process(
     };
     let mut process_info = PROCESS_INFORMATION::default();
 
-    // SAFETY: 2 つのワイド文字列は NUL 終端で、呼び出し中は生存している（`CreateProcessW` は
-    //         コマンドラインバッファを書き換えることがあるため可変で渡す）。
-    //         `lpApplicationName` は `None`（PATH 解決を OS へ委ねる）。
+    // SAFETY: both wide strings are NUL-terminated and live during the call (`CreateProcessW` may
+    //         rewrite the command-line buffer, so it is passed mutably).
+    //         `lpApplicationName` is `None` (PATH resolution is left to the OS).
     unsafe {
         CreateProcessW(
             None,
@@ -260,8 +273,8 @@ fn create_process(
         )?;
     }
 
-    // SAFETY: 成功時にだけ返る、まだ閉じていない有効なハンドル 2 本。スレッドは使わないので閉じ、
-    //         プロセスの所有権は返り値の `Owned` が持つ。
+    // SAFETY: two valid handles, not yet closed, returned only on success. The thread is not used,
+    //         so it is closed, and ownership of the process is held by the returned `Owned`.
     unsafe {
         let _ = CloseHandle(process_info.hThread);
         Ok(Owned::new(process_info.hProcess))
@@ -276,15 +289,17 @@ mod tests {
     fn quoted(path: &str) -> String {
         let mut out = Vec::new();
         push_quoted(&mut out, Path::new(path).as_os_str());
-        String::from_utf16(&out).expect("妥当な UTF-16")
+        String::from_utf16(&out).expect("valid UTF-16")
     }
 
-    /// `push_quoted` で囲んだ値が、`CommandLineToArgvW` で**元の 1 個の文字列**へ戻る
-    /// （PR #2394 レビュー P2）。
+    /// A value enclosed by `push_quoted` returns to **the original single string** through
+    /// `CommandLineToArgvW` (PR #2394 review P2).
     ///
-    /// 期待する綴りを手で並べるのではなく、起動先が実際に使う解析器へ通して往復で見る。
-    /// 綴りの表だと「書いた期待値ごと間違えた」を拾えない。先頭に実行ファイル役の引数を
-    /// 置くのは、`CommandLineToArgvW` が先頭の引数だけ別の規則（`\` を解釈しない）で読むため。
+    /// Rather than lining up the expected spellings by hand, it passes the value through the parser
+    /// that the launch target actually uses and checks the round trip. A table of spellings cannot
+    /// catch "we got the expected value wrong along with the code". The argument in the
+    /// executable's role is placed first because `CommandLineToArgvW` reads only the first argument
+    /// under a different rule (it does not interpret `\`).
     #[test]
     fn quoted_values_round_trip_through_command_line_to_argv() {
         use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -310,9 +325,9 @@ mod tests {
 
             let mut argc = 0;
             let argv = unsafe { CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut argc) };
-            assert!(!argv.is_null(), "{value:?} の解析に失敗");
+            assert!(!argv.is_null(), "failed to parse {value:?}");
             let args: Vec<String> = (0..argc as usize)
-                .map(|i| unsafe { (*argv.add(i)).to_string() }.expect("妥当な UTF-16"))
+                .map(|i| unsafe { (*argv.add(i)).to_string() }.expect("valid UTF-16"))
                 .collect();
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(argv.cast())));
@@ -321,13 +336,14 @@ mod tests {
             assert_eq!(
                 args,
                 vec!["tool.exe".to_string(), value.to_string()],
-                "{value:?} が 1 個の引数として戻るべき（組み立て: {}）",
+                "{value:?} should come back as one argument (assembled: {})",
                 String::from_utf16_lossy(&line[..line.len() - 1])
             );
         }
     }
 
-    /// `"` を含まない値（パス）の綴りは従来どおり（PR #2394 で引用規則を広げても変えない）。
+    /// The spelling of values (paths) containing no `"` is as before (it does not change even
+    /// though PR #2394 widened the quoting rules).
     #[test]
     fn values_without_quotes_keep_their_spelling() {
         assert_eq!(quoted(r"C:\"), r#""C:\\""#);
@@ -335,20 +351,22 @@ mod tests {
         assert_eq!(quoted(r"\\server\share\"), r#""\\server\share\\""#);
     }
 
-    /// [`safe_search_path`] に**現在ディレクトリを持ち込まない**（#1360 / PR #1629）。
+    /// Does **not bring the current directory into** [`safe_search_path`] (#1360 / PR #1629).
     ///
-    /// `PATH` に相対エントリ（`.` や `bin`、カレントドライブ基準の `\tools`）が混ざっていると、
-    /// `SearchPathW` はそれを現在ディレクトリ基準で解決する——裸の名前を渡すのをやめた意味が
-    /// そこで消える。**環境変数の中身に依存せず**判定できるよう、`PATH` を差し替えて測る。
+    /// If `PATH` has relative entries mixed in (`.`, `bin`, `\tools` based on the current drive),
+    /// `SearchPathW` resolves them against the current directory — and the point of no longer
+    /// passing a bare name disappears there. `PATH` is swapped in and measured so that the decision
+    /// is made **without depending on the contents of the environment variable**.
     #[test]
     fn the_search_path_drops_relative_entries() {
-        // 他のテストと `PATH` を取り合わないよう、この 1 か所でだけ差し替えて元へ戻す。
+        // To avoid fighting other tests over `PATH`, swap it only in this one place and restore it.
         let saved = std::env::var_os("PATH");
-        // SAFETY: 単一スレッドで実行される 1 テスト内での差し替えで、最後に必ず戻す。
+        // SAFETY: a swap inside one test that runs on a single thread, and it is always restored at
+        // the end.
         unsafe {
             std::env::set_var("PATH", r".;bin;\tools;C:\abs\one;;D:\abs\two");
         }
-        let joined = String::from_utf16(&safe_search_path()).expect("妥当な UTF-16");
+        let joined = String::from_utf16(&safe_search_path()).expect("valid UTF-16");
         unsafe {
             match saved {
                 Some(value) => std::env::set_var("PATH", value),
@@ -359,60 +377,69 @@ mod tests {
         let entries: Vec<&str> = joined.trim_end_matches('\0').split(';').collect();
         assert!(
             entries.contains(&r"C:\abs\one") && entries.contains(&r"D:\abs\two"),
-            "絶対パスのエントリが落ちている: {entries:?}"
+            "absolute-path entries were dropped: {entries:?}"
         );
         for dropped in [".", "bin", r"\tools", ""] {
             assert!(
                 !entries.contains(&dropped),
-                "相対エントリ `{dropped}` が残っている: {entries:?}"
+                "the relative entry `{dropped}` remains: {entries:?}"
             );
         }
-        // システムディレクトリを先頭に置く（`PATH` を汚されても System32 の実体に決まる）。
+        // The system directory is put first (even if `PATH` is polluted, it is settled to the real
+        // one in System32).
         assert!(
             entries[0].to_ascii_lowercase().ends_with("system32"),
-            "先頭がシステムディレクトリでない: {entries:?}"
+            "the first entry is not the system directory: {entries:?}"
         );
     }
 
-    /// 実環境で解決でき、しかも**絶対パスの実体**に決まること。
+    /// It resolves in the real environment, and settles to **a real entity at an absolute path**.
     ///
-    /// `cmd.exe` は System32 にあり、どの Windows にも必ずある。
+    /// `cmd.exe` is in System32 and is always present on every Windows.
     #[test]
     fn resolve_program_returns_an_absolute_existing_path() {
-        let resolved = resolve_program("cmd.exe").expect("cmd.exe は必ず解決できる");
+        let resolved = resolve_program("cmd.exe").expect("cmd.exe can always be resolved");
         let path = Path::new(&resolved);
-        assert!(path.is_absolute(), "絶対パスでない: {}", path.display());
-        assert!(path.is_file(), "実体でない: {}", path.display());
+        assert!(
+            path.is_absolute(),
+            "not an absolute path: {}",
+            path.display()
+        );
+        assert!(path.is_file(), "not a real entity: {}", path.display());
     }
 
-    /// どこにも無い名前は `None`（呼び出し側は「その候補が居ない」として次へ進む）。
+    /// A name that exists nowhere is `None` (the caller moves on to the next one, treating it as
+    /// "that candidate is not there").
     #[test]
     fn resolve_program_reports_missing_programs() {
         assert!(resolve_program("nextfiler-no-such-program.exe").is_none());
     }
 
-    /// 末尾の `\` は倍にして閉じ引用符を守る。`"C:\"` のままでは `CommandLineToArgvW` が
-    /// 引用符をエスケープ済みとみなし、起動先へ `C:"` が渡る。
+    /// A trailing `\` is doubled to protect the closing quote. With `"C:\"` as is,
+    /// `CommandLineToArgvW` regards the quote as already escaped, and `C:"` is passed to the launch
+    /// target.
     #[test]
     fn trailing_backslashes_are_doubled_before_the_closing_quote() {
         assert_eq!(quoted(r"C:\"), r#""C:\\""#);
         assert_eq!(quoted(r"C:\dir\"), r#""C:\dir\\""#);
-        // 途中の `\` はそのまま。
+        // A `\` in the middle is left as is.
         assert_eq!(quoted(r"C:\dir\a.txt"), r#""C:\dir\a.txt""#);
-        // UNC の先頭 `\\` は閉じ引用符の直前ではないので倍にしない（倍にすると別のパス）。
+        // The leading `\\` of a UNC path is not right before the closing quote, so it is not
+        // doubled (doubling it would make a different path).
         assert_eq!(quoted(r"\\server\share\a.txt"), r#""\\server\share\a.txt""#);
     }
 
-    /// 妥当な UTF-16 でないファイル名（未対のサロゲート）も欠落させない。
+    /// A file name that is not valid UTF-16 (a lone surrogate) is not lost either.
     ///
-    /// `to_string_lossy()` を挟むとサロゲートが U+FFFD へ置換され、起動先には**存在しない
-    /// 別のファイル**が渡る（起動はするので、失敗にすら見えない）。
+    /// Going through `to_string_lossy()` replaces the surrogate with U+FFFD, and a **different file
+    /// that does not exist** is passed to the launch target (the launch happens, so it does not
+    /// even look like a failure).
     #[test]
     fn lone_surrogates_survive_quoting_and_conversion() {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
-        // `C:\<未対サロゲート>.txt`
+        // `C:\<lone surrogate>.txt`
         let raw = [
             0x0043, 0x003A, 0x005C, 0xD800, 0x002E, 0x0074, 0x0078, 0x0074,
         ];
@@ -424,10 +451,13 @@ mod tests {
         expected.extend_from_slice(&raw);
         expected.push(QUOTE);
         assert_eq!(quoted, expected);
-        assert!(!quoted.contains(&0xFFFD), "置換文字が混ざってはいけない");
+        assert!(
+            !quoted.contains(&0xFFFD),
+            "the replacement character must not be mixed in"
+        );
 
         let wide = to_wide(&path);
-        assert_eq!(wide.last(), Some(&0), "NUL 終端であること");
+        assert_eq!(wide.last(), Some(&0), "must be NUL-terminated");
         assert_eq!(&wide[..wide.len() - 1], raw.as_slice());
     }
 }

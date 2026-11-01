@@ -1,26 +1,27 @@
-//! ホーム画面（#681）の「最近のファイル」の供給元。
+//! The supplier of the "recent files" on the home screen (#681).
 //!
-//! Explorer の「最近使用した項目」と同じソース——シェルの Recent フォルダー
-//! （`FOLDERID_Recent` = `%APPDATA%\Microsoft\Windows\Recent`）に OS が並べる `.lnk`——を読む。
-//! NextFiler 独自の履歴（[`HistoryManager`](crate::application::history_manager)）は**訪問した
-//! フォルダー**の記録で、ファイルは載らない。ファイルの「最近」を独自に持つと、他アプリで
-//! 開いたファイルが出てこない別物になるため、OS のものをそのまま見る。
+//! Reads the same source as Explorer's "Recent items" — the `.lnk` files that the OS lines up in
+//! the shell's Recent folder (`FOLDERID_Recent` = `%APPDATA%\Microsoft\Windows\Recent`).
+//! NextFiler's own history ([`HistoryManager`](crate::application::history_manager)) is a record
+//! of **visited folders** and carries no files. If we kept our own "recent" for files, it would be
+//! something different that does not show files opened in other apps, so we look at the OS's list
+//! as it is.
 //!
-//! # UI スレッドから呼ばないこと
+//! # Do not call from the UI thread
 //!
-//! `.lnk` の解決（`IShellLinkW::Resolve`）と参照先の `metadata` は、参照先が応答しない
-//! ネットワーク共有でブロックしうる（`Path::exists()` が SMB で最大 47 秒待った実測がある,
-//! #1198）。呼び出し側は必ず背景スレッドで実行し、結果だけを UI スレッドへ返すこと
-//! （ホームビューは `HomeController` の背景ロードから呼ぶ）。
+//! Resolving a `.lnk` (`IShellLinkW::Resolve`) and the target's `metadata` can block on a network
+//! share whose target does not respond (`Path::exists()` was measured waiting up to 47 seconds on
+//! SMB, #1198). The caller must always run it on a background thread and return only the result to
+//! the UI thread (the home view calls it from the background load of `HomeController`).
 //!
-//! COM（アパートメントスレッド）初期化済みのスレッドで呼ぶこと。
+//! Call it on a thread where COM (apartment thread) has been initialized.
 
 use crate::domain::file_system::{FileItem, FileType};
 use std::path::PathBuf;
 use std::time::SystemTime;
 use windows::Win32::UI::Shell::{FOLDERID_Recent, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
-/// シェルの Recent フォルダーの実体パス。取得できなければ `None`。
+/// The real path of the shell's Recent folder. `None` if it cannot be obtained.
 fn recent_folder() -> Option<PathBuf> {
     unsafe {
         let pwstr = SHGetKnownFolderPath(&FOLDERID_Recent, KF_FLAG_DEFAULT, None).ok()?;
@@ -37,22 +38,25 @@ fn recent_folder() -> Option<PathBuf> {
     }
 }
 
-/// 最近使ったファイルを新しい順に最大 `limit` 件返す（#681）。
+/// Returns up to `limit` recently used files, newest first (#681).
 ///
-/// Recent フォルダーの `.lnk` を**ショートカット自身の更新時刻**の新しい順に見て、参照先が
-/// 実在する**ファイル**のものだけを拾う。`.lnk` の更新時刻はその項目を最後に開いた時刻で、
-/// 参照先ファイル自身の更新時刻ではない（後者で並べると、最後に開いた順にならない）。
+/// Looks at the `.lnk` files of the Recent folder in order of **the shortcut's own modification
+/// time**, newest first, and picks up only those whose target is an existing **file**. The
+/// modification time of a `.lnk` is the time the item was last opened, not the modification time
+/// of the target file itself (ordering by the latter would not give the order of last opened).
 ///
-/// 除外するもの:
+/// What is excluded:
 ///
-/// - 参照先がフォルダー — ここはファイルの一覧。フォルダーは「ピン留め」と履歴が受け持つ。
-/// - 参照先が消えている `.lnk` — Recent には削除済みファイルのリンクが残り続ける。開けない
-///   カードを出しても押せるものが無い。
-/// - 解決できない `.lnk`（名前空間項目を指すもの等）。
+/// - A target that is a folder — this is a list of files. Folders are the job of "Pinned" and the
+///   history.
+/// - A `.lnk` whose target is gone — Recent keeps the links of deleted files. A card that cannot
+///   be opened would give nothing to press.
+/// - A `.lnk` that cannot be resolved (one pointing at a namespace item, etc.).
 ///
-/// `limit` 件そろった時点で打ち切る。Recent フォルダーには数百件たまるので、全件を解決すると
-/// 表示しないものまで待つことになる。**ソートは全件に対して先に行う**（打ち切ってから並べると
-/// 「ディレクトリ列挙順の先頭 N 件」になり、新しい順にならない）。
+/// It cuts off as soon as `limit` entries are gathered. Hundreds accumulate in the Recent folder,
+/// so resolving all of them would mean waiting even for ones that are not shown. **Sorting is done
+/// first, over all of them** (sorting after cutting off would give "the first N in directory
+/// enumeration order", not the newest first).
 pub fn list_recent_files(limit: usize) -> Vec<FileItem> {
     let Some(folder) = recent_folder() else {
         return Vec::new();
@@ -61,7 +65,7 @@ pub fn list_recent_files(limit: usize) -> Vec<FileItem> {
         return Vec::new();
     };
 
-    // (最後に開いた時刻, `.lnk` のパス) を集めて新しい順に並べる。
+    // Gather (the time it was last opened, the `.lnk` path) and sort newest first.
     let mut links: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
@@ -75,11 +79,13 @@ pub fn list_recent_files(limit: usize) -> Vec<FileItem> {
             Some((used_at, path))
         })
         .collect();
-    // 新しい順（降順）。`sort_by_key` は降順を直接書けないのでキーを反転して使う。
+    // Newest first (descending). `sort_by_key` cannot express descending directly, so the key is
+    // reversed.
     links.sort_by_key(|(used_at, _)| std::cmp::Reverse(*used_at));
 
-    // 未準備メディア・切断済みマップドライブの参照先で「ディスクを挿入してください」ダイアログや
-    // 長い待ちが出ないようにする（`drives://` の列挙・容量取得と同じガード）。
+    // Keep the "Please insert a disk" dialog and long waits from appearing for targets on media
+    // that is not ready or on disconnected mapped drives (the same guard as the `drives://`
+    // enumeration and capacity query).
     crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
         let mut items = Vec::new();
         for (used_at, link) in links {
@@ -90,7 +96,7 @@ pub fn list_recent_files(limit: usize) -> Vec<FileItem> {
                 continue;
             };
             let Ok(meta) = std::fs::metadata(&target) else {
-                continue; // 参照先が消えている（Recent には残り続ける）。
+                continue; // The target is gone (Recent keeps the link).
             };
             if meta.is_dir() {
                 continue;
@@ -116,17 +122,19 @@ pub fn list_recent_files(limit: usize) -> Vec<FileItem> {
 mod tests {
     use super::*;
 
-    /// `limit` を超えて返さない。Recent フォルダーは数百件たまるので、上限が効かないと
-    /// 表示しないカードのために `.lnk` を解決し続けることになる。
+    /// Never returns more than `limit`. Hundreds accumulate in the Recent folder, so if the limit
+    /// did not work, `.lnk` files would keep being resolved for cards that are not shown.
     ///
-    /// 実行環境の Recent の中身に依存しないよう、**件数の上限だけ**を見る（0 件の環境でも通る）。
+    /// So as not to depend on the contents of the Recent folder of the environment it runs in, it
+    /// looks at **the upper bound of the count only** (it passes even in an environment with 0).
     #[test]
     fn respects_the_limit() {
         assert!(list_recent_files(3).len() <= 3);
         assert!(list_recent_files(0).is_empty());
     }
 
-    /// 返るのは常にファイル項目。フォルダーは「ピン留め」と履歴の担当で、ここに混ぜない。
+    /// Only file items are ever returned. Folders are the job of "Pinned" and the history, and are
+    /// not mixed in here.
     #[test]
     fn yields_only_files() {
         for item in list_recent_files(5) {

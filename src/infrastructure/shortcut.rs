@@ -1,19 +1,20 @@
-//! Windows ショートカット（`.lnk`）の生成（#590）と参照先の解決（#1054）。
+//! Creation of Windows shortcuts (`.lnk`) (#590) and resolution of their targets (#1054).
 //!
-//! [`ShortcutResolver`] の実装（[`NativeShortcutResolver`]）はリンクファイル全般の入口でもあり、
-//! `.url`（インターネットショートカット、#1055）は
-//! [`crate::infrastructure::internet_shortcut`] へ振り分ける。
+//! The implementation of [`ShortcutResolver`] ([`NativeShortcutResolver`]) is also the entry point
+//! for link files in general, and dispatches `.url` (internet shortcuts, #1055) to
+//! [`crate::infrastructure::internet_shortcut`].
 //!
-//! `IShellLinkW` で対象パスを指す `.lnk` を作り、`IPersistFile::Save` で保存する。逆向きに
-//! `IPersistFile::Load` + `IShellLinkW::Resolve` で既存の `.lnk` が指す先を読み取る。COM
-//! （アパートメントスレッド）初期化済みのスレッドから呼ぶこと（ジョブ実行スレッドは
-//! [`ComScope`](crate::infrastructure::com_scope::ComScope) で初期化済み、UI スレッドは
-//! `OleInitialize` 済み）。
+//! It creates a `.lnk` that points at the target path with `IShellLinkW` and saves it with
+//! `IPersistFile::Save`. In the opposite direction, it reads where an existing `.lnk` points with
+//! `IPersistFile::Load` + `IShellLinkW::Resolve`. Call it from a thread on which COM (an
+//! apartment thread) is initialized (job execution threads are initialized by
+//! [`ComScope`](crate::infrastructure::com_scope::ComScope), and the UI thread has called
+//! `OleInitialize`).
 //!
-//! シェル API へ渡せるのはローカル物理パスだけ（クラウド／アーカイブの URL 形パスは不可）
-//! なので、それ以外の FS 上のリンクファイルは
-//! [`ShortcutResolver::resolve_remote`] が `open_read()` → 一時ファイル → 同じ解釈、という
-//! 経路で扱う（#1062）。
+//! Only a local physical path can be handed to the shell API (a URL-style path of a cloud /
+//! archive is not allowed), so a link file on any other FS is handled by
+//! [`ShortcutResolver::resolve_remote`] through the route `open_read()` → temporary file → the
+//! same interpretation (#1062).
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::file_system::FileSystem;
@@ -32,14 +33,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Interface, PCWSTR};
 
-/// NUL 終端のワイド文字列へ変換する。
+/// Converts to a NUL-terminated wide string.
 fn wide(s: &OsStr) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_wide().collect();
     v.push(0);
     v
 }
 
-/// `target` を指すショートカット `.lnk` を `lnk_path` に作成する。作業ディレクトリは対象の親へ設定する。
+/// Creates a shortcut `.lnk` pointing at `target` at `lnk_path`. The working directory is set to
+/// the parent of the target.
 pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
     let target_w = wide(target.as_os_str());
     let lnk_w = wide(lnk_path.as_os_str());
@@ -59,8 +61,9 @@ pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
         }
         let persist: IPersistFile = link.cast().map_err(to_err)?;
         persist.Save(PCWSTR(lnk_w.as_ptr()), true).map_err(|e| {
-            // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
-            // ネットワークの場所などで写されなかった分は従来の文言のまま。
+            // This is a direct write, so it cannot be elevated. Access denied goes to a dedicated
+            // wording (#2343). What was not mapped, for example for a network location, keeps the
+            // conventional wording.
             let mapped = crate::infrastructure::local_filesystem::write_denied::admin_required_or(
                 AppError::Io(e.clone().into()),
                 lnk_path,
@@ -75,22 +78,24 @@ pub fn create_shortcut(target: &Path, lnk_path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// `IShellLinkW::Resolve` に渡すタイムアウト（ミリ秒）。
+/// The timeout (milliseconds) passed to `IShellLinkW::Resolve`.
 ///
-/// `SLR_NO_UI` は上位 16bit をタイムアウトとして解釈し、0 なら既定の 3000ms になる。解決は
-/// 背景ジョブで走るので UI は止まらないが、応答しない参照先で待ち続けても得るものは無いため
-/// 短めに切る。
+/// `SLR_NO_UI` interprets the upper 16 bits as the timeout, and 0 gives the default of 3000ms.
+/// Resolution runs in a background job, so the UI does not stop, but there is nothing to gain by
+/// waiting on a target that does not respond, so it is cut short.
 const RESOLVE_TIMEOUT_MS: u32 = 1000;
 
-/// `GetPath` 用バッファ長。`.lnk` が保持する参照先は実質 `MAX_PATH` 止まりだが、
-/// 長い UNC パスに備えて広めに取る（`GetPath` は `cch` を超えて書かない）。
+/// The buffer length for `GetPath`. The target a `.lnk` holds is effectively limited to
+/// `MAX_PATH`, but a wider buffer is taken to prepare for long UNC paths (`GetPath` does not write
+/// beyond `cch`).
 const PATH_BUF_LEN: usize = 1024;
 
-/// リンクファイルの [`ShortcutResolver`] 実装。`.lnk` は `IShellLinkW`（#1054）、`.url` は
-/// INI テキストの読み取り（#1055）へ振り分ける。
+/// The [`ShortcutResolver`] implementation for link files. `.lnk` is dispatched to `IShellLinkW`
+/// (#1054), and `.url` to reading INI text (#1055).
 ///
-/// 参照先の実体確認（`std::fs::metadata`）やリンクファイルの読み取りを含むため、応答しない
-/// ネットワーク共有では長時間ブロックしうる。UI スレッドではなく背景ジョブから呼ぶこと。
+/// It includes confirming the real entity of the target (`std::fs::metadata`) and reading the
+/// link file, so it can block for a long time on a network share that does not respond. Call it
+/// from a background job, not the UI thread.
 pub struct NativeShortcutResolver;
 
 impl ShortcutResolver for NativeShortcutResolver {
@@ -114,7 +119,8 @@ impl ShortcutResolver for NativeShortcutResolver {
         let Some(bytes) = read_link_bytes(fs, link_path) else {
             return ShortcutTarget::Unresolved;
         };
-        // 名前は `LinkKind` 由来の固定値だけで組み立てる（表示名は使わない）。
+        // The name is built only from fixed values derived from `LinkKind` (the display name is
+        // not used).
         let (_guard, temp_path) = match spill_to_temp(&bytes, "link", kind.extension()) {
             Ok(spilled) => spilled,
             Err(error) => {
@@ -123,47 +129,54 @@ impl ShortcutResolver for NativeShortcutResolver {
             }
         };
         match kind {
-            // リモートでは一般 Web URL も結果として持ち帰る（`.url` 自体をシェルへ渡せないので
-            // `Unresolved` に落とすとリンク先ではなく `.url` 項目その物が開いてしまう）。
+            // For a remote link, a general web URL is also brought back as the result (the `.url`
+            // itself cannot be handed to the shell, so falling to `Unresolved` would open the
+            // `.url` item itself rather than the link target).
             LinkKind::Internet => {
                 crate::infrastructure::internet_shortcut::resolve_remote_internet_shortcut(
                     &temp_path,
                 )
             }
-            // 参照先がファイルでも一時コピーの `.lnk` は実行できない（`ShellExecuteW` は非同期に
-            // 戻るため、直後に消える一時ディレクトリとレースする）。解決後のパスを返して
-            // 呼び出し側に直接実行させる。
+            // Even if the target is a file, the temporary copy of the `.lnk` cannot be executed
+            // (`ShellExecuteW` returns asynchronously, so it races with the temporary directory
+            // that disappears right after). Return the resolved path and have the caller execute
+            // it directly.
             LinkKind::Shell => resolve_lnk(&temp_path, FileTargetMode::ExecuteTarget),
         }
     }
 }
 
-/// リモート実体を一時ファイルへ落とすときに扱う最大バイト数。
+/// The maximum number of bytes handled when a remote real entity is written to a temporary file.
 ///
-/// 実物の `.lnk` は数 KB、`.url` は数百バイト。上限を設けるのは、拡張子だけ `.lnk` の巨大
-/// ファイルを掴まされたときにクラウドから丸ごと引かない／アーカイブから丸ごと展開しないため。
+/// A real `.lnk` is a few KB and a `.url` a few hundred bytes. The limit exists so that, when a
+/// huge file that merely has the `.lnk` extension is handed over, it is neither pulled whole from
+/// the cloud nor extracted whole from an archive.
 const MAX_REMOTE_LINK_BYTES: u64 = 1024 * 1024;
 
-/// リンクファイルの実体を [`MAX_REMOTE_LINK_BYTES`] まで読む。読めない／上限超過なら `None`
-/// （＝呼び出し側は `Unresolved` として従来経路へ落とす）。
+/// Reads the real entity of a link file up to [`MAX_REMOTE_LINK_BYTES`]. If it cannot be read or
+/// exceeds the limit, `None` (i.e. the caller falls to the conventional route as `Unresolved`).
 ///
-/// 上限は 2 段で効かせる。
+/// The limit takes effect in two stages.
 ///
-/// 1. **`get_item()` のサイズによる事前判定**（読みに行かずに済む速い経路）。ここで弾ければ
-///    クラウドへのダウンロード要求も、アーカイブの展開も起こさない。
-/// 2. **[`FileSystem::open_read_bounded`] による読み取り量の上限**。申告サイズは信用できない
-///    （zip はヘッダーの申告を見ずに読み切り、`.gz` の ISIZE は 2^32 の剰余、単体圧縮の
-///    `.bz2` / `.xz` / `.zst` / `.lz4` は列挙サイズが `0`）ため、非ゼロだが実際より小さい申告は
-///    前段を素通りする。`open_read()` + `take()` では手遅れになる FS があるので（アーカイブは
-///    エントリ全体を展開してから `Cursor` を返す）、上限は FS 側の入口に渡す（#1091）。
+/// 1. **A pre-check by the size from `get_item()`** (the fast route that avoids going to read).
+///    If it is rejected here, neither a download request to the cloud nor the extraction of an
+///    archive happens.
+/// 2. **A cap on the amount read by [`FileSystem::open_read_bounded`]**. The declared size cannot
+///    be trusted (zip reads to the end without looking at the declaration in the header, the ISIZE
+///    of `.gz` is a remainder modulo 2^32, and the listed size of a single-file compressed
+///    `.bz2` / `.xz` / `.zst` / `.lz4` is `0`), so a declaration that is nonzero but smaller than
+///    the actual size slips through the earlier stage. On some FSs `open_read()` + `take()` is too
+///    late (an archive extracts the whole entry before returning a `Cursor`), so the limit is
+///    passed to the FS-side entry point (#1091).
 ///
-/// **サイズ `0` は拒否しない。** `FileItem::size` に「不明」を表す値が無く `0` が代用される
-/// （単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は
-/// [`GzArchiveProvider`](crate::infrastructure::gz_provider) 等が `size = 0` で列挙する）が、
-/// 2. で展開量を抑えられるので読みに行っても安全で、そうしたアーカイブ直下のリンクファイルも
-/// 解決できる。
+/// **A size of `0` is not rejected.** `FileItem::size` has no value for "unknown" and `0` is
+/// substituted (for a single-file compressed `.bz2` / `.xz` / `.zst` / `.lz4`,
+/// [`GzArchiveProvider`](crate::infrastructure::gz_provider) and the like list `size = 0`), but
+/// the extracted amount can be held down by 2., so it is safe to go and read, and a link file
+/// directly in such an archive can also be resolved.
 ///
-/// `get_item()` が失敗する（未ログイン・項目が無い・API エラー）ときは読みに行かず `None`。
+/// When `get_item()` fails (not signed in, no such item, an API error), `None` without going to
+/// read.
 fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
     match fs.get_item(link_path) {
         Ok(item) if item.size > MAX_REMOTE_LINK_BYTES => {
@@ -183,8 +196,8 @@ fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
             return None;
         }
     }
-    // 上限 + 1 バイトまで読み、読めてしまったら超過と判定する。
-    // トークンは `ShortcutResolver::resolve_remote` に口が無いので `None`（#2108）。
+    // Read up to the limit + 1 byte, and if that much could be read, judge it as exceeding.
+    // The token is `None` because `ShortcutResolver::resolve_remote` has no slot for it (#2108).
     let mut reader = match fs.open_read_bounded(link_path, MAX_REMOTE_LINK_BYTES + 1, None) {
         Ok(reader) => reader,
         Err(error) => {
@@ -213,33 +226,35 @@ fn read_link_bytes(fs: &dyn FileSystem, link_path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// `lnk_path` が指す `.lnk` の参照先を解決する（#1054）。
+/// Resolves the target of the `.lnk` that `lnk_path` points at (#1054).
 ///
-/// `Resolve` には **`SLR_NO_UI` が必須**。付けないと参照先が見つからないときにシェルの修復
-/// ダイアログが出て、UI スレッドが操作待ちで固まる。`SLR_NOUPDATE` は追跡情報の書き戻しによる
-/// `.lnk` の更新を避けるため。
+/// `Resolve` **requires `SLR_NO_UI`**. Without it, when the target cannot be found the shell's
+/// repair dialog appears and the UI thread freezes waiting for an operation. `SLR_NOUPDATE` is to
+/// avoid updating the `.lnk` by writing the tracking information back.
 ///
-/// `GetPath` は名前空間項目を指す `.lnk` に対して S_FALSE（＝成功扱い）で空文字を返すので、
-/// HRESULT ではなくバッファの内容で判定する。
+/// `GetPath` returns an empty string with S_FALSE (= treated as success) for a `.lnk` that points
+/// at a namespace item, so the decision is made by the contents of the buffer, not the HRESULT.
 ///
-/// ディレクトリ／ファイル／リンク切れの判定は **`Resolve` の戻り値ではなく参照先の実体**で行う。
-/// `Resolve` は追跡による参照先の更新が仕事で、失敗しても `GetPath` は保存済みのパスを返す。
-/// 戻り値で切ると、追跡が効かなかっただけで実体はある `.lnk` をリンク切れ扱いして開けなくなる。
+/// The decision between directory / file / broken link is made by **the real entity of the
+/// target, not the return value of `Resolve`**. The job of `Resolve` is to update the target by
+/// tracking, and even when it fails `GetPath` returns the saved path. Cutting by the return value
+/// would treat a `.lnk` whose real entity exists, where only the tracking did not work, as a
+/// broken link and make it unopenable.
 pub fn resolve_shortcut(lnk_path: &Path) -> ShortcutTarget {
     resolve_lnk(lnk_path, FileTargetMode::ExecuteLink)
 }
 
-/// ファイル参照先を「どう実行させるか」。`.lnk` の**置き場所**で決まる（#1062）。
+/// "How to execute" a file target. It is decided by **where the `.lnk` is located** (#1062).
 enum FileTargetMode {
-    /// `.lnk` 自体をシェルで実行する（引数・作業ディレクトリ・表示状態が効く）。
-    /// シェルへパスを渡せるローカル物理パス上の `.lnk` 用。
+    /// Execute the `.lnk` itself with the shell (arguments, working directory and show state
+    /// take effect). For a `.lnk` on a local physical path whose path can be handed to the shell.
     ExecuteLink,
-    /// 解決後の参照先パスを直接実行する。リモート FS 上の `.lnk` はシェルへ渡せないため、
-    /// こちらを使う（引数・作業ディレクトリは失われる）。
+    /// Execute the resolved target path directly. A `.lnk` on a remote FS cannot be handed to
+    /// the shell, so this is used (arguments and working directory are lost).
     ExecuteTarget,
 }
 
-/// `.lnk` の参照先を読み、実体の種別で行き先を決める。
+/// Reads the target of a `.lnk` and decides the destination by the kind of the real entity.
 fn resolve_lnk(lnk_path: &Path, file_mode: FileTargetMode) -> ShortcutTarget {
     let Some(target) = read_link_target(lnk_path) else {
         return ShortcutTarget::Unresolved;
@@ -254,22 +269,25 @@ fn resolve_lnk(lnk_path: &Path, file_mode: FileTargetMode) -> ShortcutTarget {
     }
 }
 
-/// `.lnk` が指す参照先パスを読む。`.lnk` として読めない場合とパスを持たない場合は `None`。
+/// Reads the target path that a `.lnk` points at. `None` when it cannot be read as a `.lnk` and
+/// when it has no path.
 ///
-/// 参照先の**種別判定は行わない**（[`resolve_lnk`] の仕事）。ホーム画面の「最近のファイル」
-/// （#681）はシェルの Recent フォルダーに並ぶ `.lnk` の参照先だけが欲しいので、ここを直接使う。
+/// It **does not decide the kind** of the target (that is the job of [`resolve_lnk`]). The "recent
+/// files" of the Home screen (#681) want only the targets of the `.lnk`s lined up in the shell's
+/// Recent folder, so they use this directly.
 ///
-/// COM 初期化済みかつ **UI スレッド以外**から呼ぶこと。`Resolve` は参照先が応答しない共有で
-/// [`RESOLVE_TIMEOUT_MS`] まで待つ。
+/// Call it with COM initialized and from **a thread other than the UI thread**. On a share whose
+/// target does not respond, `Resolve` waits up to [`RESOLVE_TIMEOUT_MS`].
 pub(crate) fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
     let lnk_w = wide(lnk_path.as_os_str());
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
-        // 読み取り専用で開く。`.lnk` でないファイルはここで失敗する。
+        // Open read-only. A file that is not a `.lnk` fails here.
         persist.Load(PCWSTR(lnk_w.as_ptr()), STGM_READ).ok()?;
 
-        // 参照先が移動していれば追跡して更新する。失敗しても保存済みのパスは読めるので無視する。
+        // If the target has moved, track and update it. Even on failure the saved path can be
+        // read, so ignore it.
         let flags = (SLR_NO_UI.0 | SLR_NOUPDATE.0) as u32 | (RESOLVE_TIMEOUT_MS << 16);
         let _ = link.Resolve(HWND::default(), flags);
 
@@ -278,7 +296,8 @@ pub(crate) fn read_link_target(lnk_path: &Path) -> Option<PathBuf> {
             .ok()?;
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         if len == 0 {
-            // 名前空間項目（「コントロール パネル」等）を指す `.lnk`。パスが無いので判定できない。
+            // A `.lnk` that points at a namespace item ("Control Panel", etc.). It has no path, so
+            // it cannot be judged.
             return None;
         }
         Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
@@ -302,11 +321,11 @@ mod tests {
         let _com = ComScope::new();
         let r = create_shortcut(&target, &lnk);
         assert!(r.is_ok(), "create_shortcut failed: {r:?}");
-        assert!(lnk.exists(), ".lnk が作成されていない");
+        assert!(lnk.exists(), ".lnk was not created");
     }
 
-    /// 作成 → 解決のラウンドトリップ。ファイル参照先は `File`（＝解決後のパスではなく
-    /// `.lnk` 自体を実行させるため、パスを返さない）。
+    /// A create → resolve round trip. A file target is `File` (= the `.lnk` itself is executed
+    /// rather than the resolved path, so no path is returned).
     #[test]
     fn resolves_shortcut_to_file_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -319,7 +338,8 @@ mod tests {
         assert_eq!(resolve_shortcut(&lnk), ShortcutTarget::File);
     }
 
-    /// ディレクトリ参照先は解決後のパスつきで返る（ペイン内遷移の宛先になる）。
+    /// A directory target is returned with the resolved path (it becomes the destination of an
+    /// in-pane navigation).
     #[test]
     fn resolves_shortcut_to_directory_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -331,18 +351,19 @@ mod tests {
         create_shortcut(&target, &lnk).expect("create_shortcut failed");
         match resolve_shortcut(&lnk) {
             ShortcutTarget::Directory(resolved) => {
-                // シェルは大文字小文字を正規化しうるので比較は正規化後のパスで行う。
+                // The shell may normalize case, so compare using the normalized paths.
                 assert_eq!(
                     resolved.canonicalize().unwrap(),
                     target.canonicalize().unwrap()
                 );
             }
-            other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
+            other => panic!("should resolve as a directory target: {other:?}"),
         }
     }
 
-    /// 参照先を消した `.lnk` は `Broken`。呼び出し側がシェルへ渡さずに通知できるよう、
-    /// `Unresolved`（＝従来経路へフォールバック）とは区別する。
+    /// A `.lnk` whose target was removed is `Broken`. It is distinguished from `Unresolved` (=
+    /// fall back to the conventional route) so that the caller can notify without handing it to
+    /// the shell.
     #[test]
     fn resolves_broken_shortcut_as_broken() {
         let dir = tempfile::tempdir().unwrap();
@@ -357,15 +378,15 @@ mod tests {
             ShortcutTarget::Broken(shown) => {
                 assert!(
                     shown.contains("gone.txt"),
-                    "通知に出す参照先パスを含むべき: {shown}"
+                    "should contain the target path shown in the notification: {shown}"
                 );
             }
-            other => panic!("リンク切れとして解決されるべき: {other:?}"),
+            other => panic!("should resolve as a broken link: {other:?}"),
         }
     }
 
-    /// リゾルバーは拡張子で `.lnk` と `.url` を振り分ける（#1055）。`.url` を `IShellLinkW` へ
-    /// 渡すと必ず `Load` で失敗し、クラウドの `.url` が永久に開けなくなる。
+    /// The resolver dispatches `.lnk` and `.url` by extension (#1055). Handing a `.url` to
+    /// `IShellLinkW` always fails at `Load`, and a cloud `.url` could never be opened.
     #[test]
     fn dispatches_url_files_to_internet_shortcut_reader() {
         let dir = tempfile::tempdir().unwrap();
@@ -382,22 +403,23 @@ mod tests {
                 NativeShortcutResolver.resolve(&url_file),
                 ShortcutTarget::Location(_)
             ),
-            "`.url` は INI 読み取りへ振り分けられるべき"
+            "`.url` should be dispatched to the INI reader"
         );
     }
 
-    /// リモート FS 上のリンクファイルを、指定した中身で配信するモックを作る（#1062）。
+    /// Builds a mock that serves a link file on a remote FS with the given contents (#1062).
     ///
-    /// パスはクラウド相当の URL 形にする（`IPersistFile::Load` へは渡せない形）。
+    /// The path is made a cloud-like URL form (a form that cannot be handed to
+    /// `IPersistFile::Load`).
     fn remote_fs_serving(path: &str, bytes: Vec<u8>) -> Arc<MockFileSystem> {
         let fs = Arc::new(MockFileSystem::new(vec![path]));
         fs.set_read_data(PathBuf::from(path), bytes);
         fs
     }
 
-    /// `get_item()` のサイズを常に `0`（＝「不明」の代用値）で返す FS。中身は内側の
-    /// `MockFileSystem` が配信する。単体圧縮アーカイブ（`.bz2` / `.xz` / `.zst` / `.lz4`）の
-    /// 列挙を模す（#1091）。
+    /// An FS that always returns `0` (= the substitute value for "unknown") as the size from
+    /// `get_item()`. The contents are served by the inner `MockFileSystem`. It imitates the
+    /// listing of a single-file compressed archive (`.bz2` / `.xz` / `.zst` / `.lz4`) (#1091).
     struct ZeroSizedFs(Arc<MockFileSystem>);
 
     impl FileSystem for ZeroSizedFs {
@@ -438,8 +460,9 @@ mod tests {
         }
     }
 
-    /// クラウド上の `.lnk` がフォルダーを指していたら、一時ファイル経由で解決して
-    /// `Directory` を返す（#1062）。パスを直接 `IPersistFile::Load` へ渡す経路では解決できない。
+    /// If a `.lnk` on the cloud points at a folder, it is resolved via a temporary file and
+    /// `Directory` is returned (#1062). A route that hands the path directly to
+    /// `IPersistFile::Load` cannot resolve it.
     #[test]
     fn resolves_remote_shortcut_to_directory_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -458,14 +481,14 @@ mod tests {
                 resolved.canonicalize().unwrap(),
                 target.canonicalize().unwrap()
             ),
-            other => panic!("ディレクトリ参照先として解決されるべき: {other:?}"),
+            other => panic!("should resolve as a directory target: {other:?}"),
         }
     }
 
-    /// リモート上の `.lnk` のファイル参照先は**パス付き**で返す（#1062）。
+    /// The file target of a remote `.lnk` is returned **with a path** (#1062).
     ///
-    /// `File`（＝`.lnk` 自体を実行）を返すと、シェルへ渡せない `https://…` を実行しようとして
-    /// 無反応になる。
+    /// Returning `File` (= execute the `.lnk` itself) would try to execute an `https://…` that
+    /// cannot be handed to the shell, and nothing would happen.
     #[test]
     fn resolves_remote_shortcut_to_local_file_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -484,12 +507,13 @@ mod tests {
                 resolved.canonicalize().unwrap(),
                 target.canonicalize().unwrap()
             ),
-            other => panic!("参照先パス付きで返すべき: {other:?}"),
+            other => panic!("should return with the target path: {other:?}"),
         }
     }
 
-    /// クラウド上の `.lnk` は作成マシン固有のローカルパスを指していることが多く、リンク切れが
-    /// 常態（#1062 の注意点）。参照先パス付きの `Broken` にしてトーストで知らせる。
+    /// A `.lnk` on the cloud often points at a local path specific to the machine that created
+    /// it, so a broken link is the normal state (a caution of #1062). It is made a `Broken` with
+    /// the target path and announced by a toast.
     #[test]
     fn resolves_remote_shortcut_with_missing_target_as_broken() {
         let dir = tempfile::tempdir().unwrap();
@@ -508,14 +532,14 @@ mod tests {
         {
             ShortcutTarget::Broken(shown) => assert!(
                 shown.contains("gone.txt"),
-                "通知に出す参照先パスを含むべき: {shown}"
+                "should contain the target path shown in the notification: {shown}"
             ),
-            other => panic!("リンク切れとして解決されるべき: {other:?}"),
+            other => panic!("should resolve as a broken link: {other:?}"),
         }
     }
 
-    /// リモート上の `.url` も同じ経路（一時ファイル）で読む（#1062）。`.lnk` と読み方が違うので
-    /// `LinkKind` で振り分けられていることの確認。
+    /// A remote `.url` is also read by the same route (a temporary file) (#1062). Since it is read
+    /// differently from a `.lnk`, this confirms that it is dispatched by `LinkKind`.
     #[test]
     fn resolves_remote_internet_shortcut() {
         let _com = ComScope::new();
@@ -534,14 +558,15 @@ mod tests {
                 ),
                 ShortcutTarget::Location(_)
             ),
-            "`.url` は INI 読み取りへ振り分けられるべき"
+            "`.url` should be dispatched to the INI reader"
         );
     }
 
-    /// 上限を超えるファイルは `Unresolved`（＝従来経路）へ落とす（#1062）。
+    /// A file over the limit falls to `Unresolved` (= the conventional route) (#1062).
     ///
-    /// 申告サイズで弾ける場合は **`open_read*()` を呼ぶ前**に諦める（クラウドへのダウンロード
-    /// 要求もアーカイブの展開も起こさない速い経路）。
+    /// When it can be rejected by the declared size, give up **before calling `open_read*()`**
+    /// (the fast route that triggers neither a download request to the cloud nor the extraction of
+    /// an archive).
     #[test]
     fn falls_back_without_opening_oversized_link_file() {
         let _com = ComScope::new();
@@ -551,7 +576,7 @@ mod tests {
         assert_eq!(
             NativeShortcutResolver.resolve_remote(fs.as_ref(), Path::new(remote), LinkKind::Shell),
             ShortcutTarget::Unresolved,
-            "上限超過は従来経路へ落とすべき"
+            "exceeding the limit should fall to the conventional route"
         );
         assert!(
             !fs.get_calls().iter().any(|c| matches!(
@@ -559,16 +584,17 @@ mod tests {
                 crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
                     | crate::tests::mocks::file_system_mock::CallLog::OpenReadBounded(_, _)
             )),
-            "上限超過なら読みに行く前に諦めるべき: {:?}",
+            "exceeding the limit should give up before going to read: {:?}",
             fs.get_calls()
         );
     }
 
-    /// 読むときは **`open_read_bounded()` に上限を渡す**（#1091）。
+    /// When reading, **pass the limit to `open_read_bounded()`** (#1091).
     ///
-    /// 申告サイズは信用できない（zip はヘッダーを見ずに読み切り、`.gz` の ISIZE は 2^32 の
-    /// 剰余）。`open_read()` してから読み側で `take()` しても、アーカイブはエントリ全体を
-    /// 展開してから `Cursor` を返すため手遅れになる。
+    /// The declared size cannot be trusted (zip reads to the end without looking at the header,
+    /// and the ISIZE of `.gz` is a remainder modulo 2^32). Even if `take()` is applied on the
+    /// reading side after `open_read()`, it is too late, because an archive extracts the whole
+    /// entry before returning a `Cursor`.
     #[test]
     fn reads_link_file_through_bounded_entry_point() {
         let _com = ComScope::new();
@@ -592,7 +618,7 @@ mod tests {
                     limit
                 ) if *limit == MAX_REMOTE_LINK_BYTES + 1
             )),
-            "上限 + 1 を FS 側の入口へ渡すべき: {:?}",
+            "should pass the limit + 1 to the FS-side entry point: {:?}",
             fs.get_calls()
         );
         assert!(
@@ -600,24 +626,25 @@ mod tests {
                 c,
                 crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
             )),
-            "上限なしの open_read() を使ってはならない: {:?}",
+            "must not use open_read() without a limit: {:?}",
             fs.get_calls()
         );
     }
 
-    /// **サイズ 0（＝「不明」の代用値）でも読みに行く**（#1091）。
+    /// **It goes to read even with size 0 (= the substitute value for "unknown")** (#1091).
     ///
-    /// 単体圧縮の `.bz2` / `.xz` / `.zst` / `.lz4` は `GzArchiveProvider` 等が `size = 0` で
-    /// 列挙する。上限は `open_read_bounded()` が展開量そのもので効かせるため、0 を理由に
-    /// 諦める必要は無く、そうしたアーカイブ直下のリンクファイルも解決できる。
+    /// For a single-file compressed `.bz2` / `.xz` / `.zst` / `.lz4`, `GzArchiveProvider` and the
+    /// like list `size = 0`. The limit is enforced by `open_read_bounded()` on the extracted amount
+    /// itself, so there is no need to give up because of 0, and a link file directly in such an
+    /// archive can also be resolved.
     #[test]
     fn resolves_link_file_when_size_is_unknown_zero() {
         let _com = ComScope::new();
         let remote = "archive://single.bz2/team.url";
         let fs = Arc::new(MockFileSystem::new(vec![remote]));
-        // `get_item()` のサイズは 0 のまま（read_data を後から差し替えても size は
-        // read_data 由来なので、ここでは中身を入れつつ 0 サイズ FS を模す代わりに
-        // ZeroSizedFs で包む）。
+        // The size from `get_item()` stays 0 (even if read_data is replaced later, size derives
+        // from read_data, so here, instead of imitating a 0-size FS while putting in the
+        // contents, wrap it in ZeroSizedFs).
         fs.set_read_data(
             PathBuf::from(remote),
             b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec(),
@@ -633,11 +660,12 @@ mod tests {
                 ),
                 ShortcutTarget::WebUrl(_)
             ),
-            "サイズ不明（0）でも解決すべき"
+            "should resolve even with an unknown size (0)"
         );
     }
 
-    /// サイズを引けない（未ログイン・項目が無い・API エラー）ときも読みに行かない（#1062）。
+    /// It does not go to read either when the size cannot be fetched (not signed in, no such
+    /// item, an API error) (#1062).
     #[test]
     fn falls_back_without_opening_when_size_is_unknown() {
         let _com = ComScope::new();
@@ -654,15 +682,16 @@ mod tests {
                 c,
                 crate::tests::mocks::file_system_mock::CallLog::OpenRead(_)
             )),
-            "サイズを確かめられないなら読みに行かないべき: {:?}",
+            "should not go to read if the size cannot be confirmed: {:?}",
             fs.get_calls()
         );
     }
 
-    /// リモート `.url` が一般 Web URL を指していたら、その URL を持ち帰る（#1062）。
+    /// If a remote `.url` points at a general web URL, that URL is brought back (#1062).
     ///
-    /// `Unresolved` に落とすと従来経路が開くのは `.url` 項目その物（クラウドならその
-    /// `browser_url()`、アーカイブなら「開く先が無い」）で、リンク先へ到達できない。
+    /// Falling to `Unresolved` makes the conventional route open the `.url` item itself (its
+    /// `browser_url()` for the cloud, "no place to open it" for an archive), and the link target
+    /// cannot be reached.
     #[test]
     fn resolves_remote_internet_shortcut_to_web_url() {
         let _com = ComScope::new();
@@ -682,8 +711,8 @@ mod tests {
         );
     }
 
-    /// Web リンクでないスキームは持ち帰らない（従来経路へ）。解析結果をこちらから
-    /// `ShellExecuteW` へ渡すのは `http` / `https` に限る。
+    /// A scheme that is not a web link is not brought back (to the conventional route). Handing
+    /// the parsed result from here to `ShellExecuteW` is limited to `http` / `https`.
     #[test]
     fn falls_back_for_non_web_scheme_in_remote_internet_shortcut() {
         let _com = ComScope::new();
@@ -703,7 +732,8 @@ mod tests {
         );
     }
 
-    /// 読み取り自体が失敗する（未ログイン・API エラー）ときも `Unresolved` で無反応にしない。
+    /// Even when the read itself fails (not signed in, an API error), it ends as `Unresolved`
+    /// rather than leaving nothing happening.
     #[test]
     fn falls_back_when_remote_link_file_cannot_be_read() {
         let _com = ComScope::new();
@@ -717,7 +747,8 @@ mod tests {
         );
     }
 
-    /// `.lnk` として読めない中身（別形式のファイル）は `Unresolved`（＝従来経路 ＝ ブラウザー）。
+    /// Contents that cannot be read as a `.lnk` (a file of another format) are `Unresolved` (= the
+    /// conventional route = the browser).
     #[test]
     fn falls_back_when_remote_bytes_are_not_a_shortcut() {
         let _com = ComScope::new();
@@ -730,7 +761,8 @@ mod tests {
         );
     }
 
-    /// `.lnk` でないファイルや存在しないパスは `Unresolved`（＝従来経路へフォールバック）。
+    /// A file that is not a `.lnk` or a path that does not exist is `Unresolved` (= fall back to
+    /// the conventional route).
     #[test]
     fn resolves_non_shortcut_as_unresolved() {
         let dir = tempfile::tempdir().unwrap();

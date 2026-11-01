@@ -1,15 +1,17 @@
-//! FTP / FTPS 接続の共有ホルダー（#871）。
+//! The shared holder of FTP / FTPS connections (#871).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`FileSystem`] の取得）・
-//! 接続プロファイル／資格情報の永続化・証明書 TOFU を集約する。SFTP の
-//! [`SftpConnections`](crate::infrastructure::sftp_filesystem::SftpConnections) と同型だが、
-//! suppaftp は**同期**のため tokio ランタイムを持たず、ホスト鍵の代わりに FTPS 証明書 TOFU
-//! （[`TrustedCertsStore`]、[`crate::infrastructure::cert_tofu`]）を扱う。
+//! One instance is shared as an [`Arc`] across the whole app, and it gathers scheme resolution
+//! (obtaining a [`FileSystem`]), persistence of connection profiles / credentials, and certificate
+//! TOFU. Same shape as SFTP's
+//! [`SftpConnections`](crate::infrastructure::sftp_filesystem::SftpConnections), but suppaftp is
+//! **synchronous**, so it has no tokio runtime, and instead of host keys it handles the FTPS
+//! certificate TOFU ([`TrustedCertsStore`], [`crate::infrastructure::cert_tofu`]).
 //!
-//! # エンドポイント同一性
+//! # Endpoint identity
 //!
-//! エンドポイントは **(scheme, host, port)** で識別する（`ftp://` と `ftps://` は別エンドポイント。
-//! ユーザー名は含めない）。1 サーバー・1 スキームにつき 1 組のプロファイル／資格情報を保持する。
+//! An endpoint is identified by **(scheme, host, port)** (`ftp://` and `ftps://` are different
+//! endpoints; the user name is not included). One set of profile / credentials is kept per server
+//! and scheme.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -28,22 +30,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// 接続確立・プローブのタイムアウト。
+/// The timeout for establishing a connection and for the probe.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 各操作（read/write）のタイムアウト。
+/// The timeout of each operation (read/write).
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `ftp://` / `ftps://` のスキーム文字列を `secure` から返す。
+/// Returns the scheme string `ftp://` / `ftps://` from `secure`.
 fn scheme_str(secure: bool) -> &'static str {
     if secure { "ftps" } else { "ftp" }
 }
 
-/// (secure, host, port, user) から FTP のエンドポイントプロファイルを組み立てる。
-/// `path` は None（サーバー上のブラウズパスはエンドポイント識別子に含めない）。
+/// Builds the FTP endpoint profile from (secure, host, port, user).
+/// `path` is None (the browse path on the server is not part of the endpoint identifier).
 ///
-/// FTP / FTPS の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
-/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
-/// プロファイルを使う。
+/// The **single source** that decides the connection identity of FTP / FTPS. The connection
+/// management UI (#1329) decides with [`ConnectionProfile::same_endpoint`] whether an edit replaced
+/// the destination, so it uses a profile made here.
 pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
     ConnectionProfile {
         scheme: scheme_str(secure).to_string(),
@@ -57,16 +59,18 @@ pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> Conn
     }
 }
 
-/// FTP / FTPS 接続の共有ホルダー。
+/// The shared holder of FTP / FTPS connections.
 pub struct FtpConnections {
-    /// FTPS のサーバー証明書 TOFU 用ストア（接続と TOFU プローブで共有）。
+    /// The store for the TOFU of the FTPS server certificate (shared by connections and the TOFU
+    /// probe).
     trusted_certs: Arc<TrustedCertsStore>,
-    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    /// Persistence of profiles (JSON) / credentials (DPAPI).
     repository: FtpConnectionRepository,
-    /// エンドポイント（`credential_key`、scheme を含む）→ 生成済み [`FileSystem`] のキャッシュ。
+    /// A cache of endpoint (`credential_key`, including the scheme) → the created [`FileSystem`].
     ///
-    /// 値を `Arc<dyn FileSystem>` ではなく具象型で持つのは、切断（#1329）でプールの
-    /// [`ConnectionFileSystem::disconnect`] を呼ぶため。型消去は取り出すときに行う。
+    /// The value is held as the concrete type rather than `Arc<dyn FileSystem>` because a
+    /// disconnect (#1329) calls the pool's [`ConnectionFileSystem::disconnect`]. Type erasure is
+    /// done when the value is taken out.
     cache: RwLock<HashMap<String, CachedFileSystem<ConnectionFileSystem<FtpProvider>>>>,
 }
 
@@ -77,7 +81,7 @@ impl Default for FtpConnections {
 }
 
 impl FtpConnections {
-    /// 既定パスのストア／リポジトリでホルダーを構築する。
+    /// Builds the holder with a store / repository at the default paths.
     pub fn new() -> Self {
         Self {
             trusted_certs: Arc::new(TrustedCertsStore::for_scheme("ftp")),
@@ -86,7 +90,8 @@ impl FtpConnections {
         }
     }
 
-    /// テスト用: 一時パスの証明書ストア／リポジトリを注入して構築する（実データを汚さない）。
+    /// For tests: builds with an injected certificate store / repository at temporary paths (the
+    /// real data is not polluted).
     #[cfg(test)]
     pub(super) fn with_parts(
         trusted_certs: Arc<TrustedCertsStore>,
@@ -99,23 +104,24 @@ impl FtpConnections {
         }
     }
 
-    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    /// For tests: returns a holder with the default paths as an `Arc` (a dummy for wiring tests).
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
     }
 
-    /// 証明書 TOFU に使う信頼ストアを借用する。
+    /// Borrows the trust store used for certificate TOFU.
     pub fn trusted_certs(&self) -> &Arc<TrustedCertsStore> {
         &self.trusted_certs
     }
 
-    /// 新しい provider を作る（証明書ストアを共有）。
+    /// Creates a new provider (the certificate store is shared).
     fn new_provider(&self) -> FtpProvider {
         FtpProvider::new(self.trusted_certs.clone(), CONNECT_TIMEOUT, OP_TIMEOUT)
     }
 
-    /// プロファイルと資格情報から遅延接続の FS を構築する（この時点では繋がない）。
+    /// Builds a lazily connecting file system from a profile and credentials (it does not connect
+    /// at this point).
     fn build_fs(
         &self,
         profile: &ConnectionProfile,
@@ -125,23 +131,28 @@ impl FtpConnections {
         Arc::new(ConnectionFileSystem::new(pool))
     }
 
-    /// FTPS のサーバー証明書だけを取得する（TOFU プローブ）。UI が受理判断に使う。
+    /// Fetches only the FTPS server certificate (the TOFU probe). The UI uses it for the acceptance
+    /// decision.
     pub fn probe_cert(&self, host: &str, port: u16) -> Result<CapturedCert, AppError> {
         self.new_provider().probe_cert(host, port)
     }
 
-    /// サーバー証明書を信頼済みとして記録する（TOFU 受理・証明書更新の確定時）。
+    /// Records the server certificate as trusted (when a TOFU acceptance or a certificate update is
+    /// confirmed).
     pub fn trust_cert(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
         self.trusted_certs.insert(host, port, fingerprint)
     }
 
-    /// 資格情報を事前検証する: 実際に 1 本接続して認証まで通し、成功なら即座に切断する。
+    /// Pre-validates the credentials: actually opens one connection, goes through authentication,
+    /// and disconnects immediately on success.
     ///
-    /// [`register`](Self::register) は遅延接続の [`FileSystem`] を作るため、資格情報が誤っていても
-    /// この時点では失敗せず背景の初回列挙で初めて認証エラーになる（そのとき既に DPAPI 保存・
-    /// キャッシュ済みになりうる）。接続ダイアログのフローでは register の**前に**本関数で確かめ、
-    /// 失敗ならユーザーへ即時に提示して保存・キャッシュを回避する。FTPS は事前に
-    /// [`trust_cert`](Self::trust_cert) 済みであること（接続ダイアログは TOFU 受理後に呼ぶ）。
+    /// [`register`](Self::register) creates a lazily connecting [`FileSystem`], so even if the
+    /// credentials are wrong it does not fail at this point; it becomes an authentication error
+    /// only at the first background listing (by then the wrong credentials may already be saved
+    /// with DPAPI and cached). In the connect dialog flow, authentication is confirmed with this
+    /// function **before** register, and on failure it is presented to the user immediately,
+    /// avoiding the saving and caching. For FTPS, [`trust_cert`](Self::trust_cert) must already
+    /// have been done (the connect dialog calls this after the TOFU acceptance).
     pub fn probe_auth(
         &self,
         host: &str,
@@ -155,8 +166,8 @@ impl FtpConnections {
             .validate_connection(&profile, credential)
     }
 
-    /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
-    /// [`FileSystem`] を生成してキャッシュし、それを返す。
+    /// Called after the connect dialog completes: persists the profile (and optionally the
+    /// credentials), creates and caches a [`FileSystem`], and returns it.
     pub fn register(
         &self,
         host: &str,
@@ -172,8 +183,9 @@ impl FtpConnections {
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
         } else {
-            // 「保存しない」は**状態の宣言**。以前保存した `.dat` を残すと、編集でチェックを
-            // 外しても古い資格情報で再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
+            // "Do not save" is a **declaration of state**. If a previously saved `.dat` were left,
+            // then even after editing and unchecking the box, it could still reconnect
+            // automatically after a restart with the old credentials (a review finding in #1329).
             self.repository.delete_credential(&profile)?;
         }
         let key = profile.credential_key();
@@ -181,8 +193,9 @@ impl FtpConnections {
             username: profile.username.clone(),
             credential: Some(credential.clone()),
         };
-        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
-        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        // Replace and retire the old one only when the registration content changed (#2877). If
+        // it is the same, return the existing one — so that a reconnect that does not change the
+        // credentials does not bring down a running job holding the old instance.
         if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
             && *existing == registration
         {
@@ -195,23 +208,26 @@ impl FtpConnections {
             .unwrap()
             .insert(key, (fs.clone(), registration));
         if let Some((old, _)) = replaced {
-            // 変わった登録内容で置き換えられた旧インスタンスは無効化する
-            // （古い資格情報で通信を続けさせない）。
+            // Invalidate the old instance that was replaced by the changed registration content
+            // (do not let it keep communicating with the old credentials).
             old.retire();
         }
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
+    /// Returns the list of saved connection profiles (for the connection management UI #1329 and
+    /// for [`ConnectionRegistry`]).
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
 
-    /// エンドポイント (secure, host, port) の [`FileSystem`] を解決する（[`SchemeProvider`] から呼ぶ）。
+    /// Resolves the [`FileSystem`] of the endpoint (secure, host, port) (called from
+    /// [`SchemeProvider`]).
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済み資格情報から遅延生成する（アプリ
-    /// 再起動後も保存済み資格情報で再接続できる）。プロファイル／資格情報が未保存なら
-    /// [`AppError::ConnectionNotRegistered`] を返し、呼び出し側（ナビゲーション）が接続ダイアログへ誘導する。
+    /// On a cache hit it returns that. If not cached, it creates one lazily from the saved
+    /// credentials (so it can reconnect with the saved credentials even after the app restarts).
+    /// If the profile / credentials are not saved, it returns [`AppError::ConnectionNotRegistered`]
+    /// and the caller (navigation) guides the user to the connect dialog.
     ///
     /// [`SchemeProvider`]: crate::application::navigator scheme dispatch
     pub fn resolve(
@@ -225,7 +241,7 @@ impl FtpConnections {
             return Ok(fs.clone());
         }
         let scheme = scheme_str(secure);
-        // 保存済みプロファイルを (scheme, host, port) で引く。
+        // Look up the saved profile by (scheme, host, port).
         let profile = self
             .repository
             .load_all()
@@ -266,11 +282,12 @@ impl ConnectionRegistry for FtpConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    /// Removes it from the cache and **invalidates the removed instance** (#1593).
     ///
-    /// キャッシュから外すだけでは、既に `Arc` を配ったタブや実行中ジョブには届かない。
-    /// [`FileSystem::retire`] がプールを閉じて以後の貸出を止めるので、手放したエンドポイントへ
-    /// 新しい操作が流れることも、転送の返却でセッションがプールへ戻ることもなくなる。
+    /// Merely removing it from the cache does not reach the tabs and running jobs to which the
+    /// `Arc` was already handed out. [`FileSystem::retire`] closes the pool and stops further
+    /// lending, so neither does a new operation flow to the released endpoint, nor does a session
+    /// return to the pool when a transfer gives it back.
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -282,18 +299,21 @@ impl ConnectionRegistry for FtpConnections {
         }
     }
 
-    /// 秘密情報と信頼記録を先に消し、**どれかが失敗したらプロファイルは残したまま中断する**。
+    /// Deletes the secrets and the trust record first, and **if any of them fails, aborts with the
+    /// profile left in place**.
     ///
-    /// プロファイルを先に（あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から
-    /// 同じ操作をやり直せなくなり、消したかった資格情報や信頼記録が孤児として残る。順序と
-    /// 中断をそろえておけば、失敗しても行が残るので再実行できる（各削除は冪等）。
+    /// If the profile were deleted first (or the failure ignored), only the row would vanish from
+    /// the list, the same operation could not be retried from the UI, and the credentials and trust
+    /// record that were meant to be deleted would remain as orphans. If the order and the abort are
+    /// aligned, the row remains even on failure so it can be re-run (each deletion is idempotent).
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
         self.repository.delete_credential(profile)?;
         if let Some(port) = profile.port
             && !trust_record_is_shared_with_other_profile(&self.repository.load_all(), profile)
         {
-            // 証明書 TOFU は `ftp` / `ftps` で 1 つのストアを共有する（キーは host:port）。
+            // The certificate TOFU shares one store between `ftp` and `ftps` (the key is
+            // host:port).
             self.trusted_certs.remove(&profile.host, port)?;
         }
         self.repository.delete_profile(profile)
@@ -324,17 +344,22 @@ mod tests {
 
     #[test]
     fn test_endpoint_profile_key_includes_scheme_and_port() {
-        // (host, port) が同じでも secure（ftp/ftps）が違えば別キー。user は無視。
+        // Even with the same (host, port), a different secure (ftp/ftps) gives a different key.
+        // The user is ignored.
         let plain = endpoint_profile("host", 21, "alice", false).credential_key();
         let plain_other_user = endpoint_profile("host", 21, "bob", false).credential_key();
         let secure = endpoint_profile("host", 21, "alice", true).credential_key();
-        assert_eq!(plain, plain_other_user, "user 違いは同一キー");
+        assert_eq!(
+            plain, plain_other_user,
+            "a different user gives the same key"
+        );
         assert_eq!(plain, "ftp_host_p21");
         assert_eq!(secure, "ftps_host_p21");
-        assert_ne!(plain, secure, "ftp と ftps は別キー");
+        assert_ne!(plain, secure, "ftp and ftps give different keys");
     }
 
-    /// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+    /// A host name that does not collide with the DPAPI files of the real data directory
+    /// (`.invalid` is a reserved TLD).
     const TEST_HOST: &str = "ftp-registry-test.invalid";
 
     fn test_credential() -> Credential {
@@ -347,7 +372,7 @@ mod tests {
 
     #[test]
     fn test_registry_disconnect_keeps_the_saved_connection() {
-        // #1329: 切断は保存済み接続を消さない。
+        // #1329: A disconnect does not delete the saved connection.
         let (_d, h) = temp_holder();
         let profile = endpoint_profile(TEST_HOST, 21, "u", false);
 
@@ -360,10 +385,12 @@ mod tests {
         assert_eq!(ConnectionRegistry::list(&h).len(), 1);
     }
 
-    /// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+    /// **A disconnect or a deletion invalidates even the `Arc` that was already handed out**
+    /// (#1593).
     ///
-    /// キャッシュから外すだけでは、タブや実行中ジョブが掴んだままの FS でそのまま操作が
-    /// 通ってしまう。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+    /// Merely removing it from the cache would let operations go through as before on the file
+    /// system that a tab or a running job still holds. What is checked is not the state of the
+    /// holder but **that it can no longer be operated from where it was handed out**.
     #[test]
     fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
         for release in [
@@ -383,14 +410,15 @@ mod tests {
                     handed_out.get_item(std::path::Path::new("/pub")),
                     Err(AppError::FileSystemRetired(_))
                 ),
-                "手放した接続の FS は、配った先から操作できてはいけない"
+                "the FS of a released connection must not be operable from where it was handed out"
             );
         }
     }
 
-    /// #2877: 同じエンドポイントの再登録（接続管理の編集で host:port を変えない場合）は、
-    /// 既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、タブや実行中ジョブが
-    /// 掴んだ旧 FS が古い資格情報で通信を続けてしまう。
+    /// #2877: Re-registering the same endpoint (when an edit in connection management does not
+    /// change host:port) invalidates the old instance that was already handed out. With only a
+    /// cache replacement, the old file system held by a tab or a running job would keep
+    /// communicating with the old credentials.
     #[test]
     fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
         let (_d, h) = temp_holder();
@@ -405,28 +433,30 @@ mod tests {
                 handed_out.get_item(std::path::Path::new("/pub")),
                 Err(AppError::FileSystemRetired(_))
             ),
-            "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+            "the replaced old instance must not be operable from where it was handed out"
         );
         assert!(
             !std::ptr::eq(
                 Arc::as_ptr(&handed_out) as *const (),
                 Arc::as_ptr(&current) as *const ()
             ),
-            "再登録で新しいインスタンスが作られる"
+            "re-registration creates a new instance"
         );
-        // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+        // Do not call get_item on current (it would try a real connection). Only check that it is
+        // the current one in the cache.
         let resolved = h.resolve(TEST_HOST, 21, false).unwrap();
         assert!(
             std::ptr::eq(
                 Arc::as_ptr(&resolved) as *const (),
                 Arc::as_ptr(&current) as *const ()
             ),
-            "キャッシュ上の現行インスタンスは再登録で返った FS"
+            "the current instance in the cache is the FS returned by the re-registration"
         );
     }
 
-    /// #2877: ユーザー名は同じでパスワードだけを直した再登録も、登録内容が変わったものとして
-    /// 旧インスタンスを retire する。同一判定がユーザー名だけを見る形に退行すると、ここだけが落ちる。
+    /// #2877: A re-registration with the same user name that only corrects the password is also
+    /// treated as a changed registration and retires the old instance. If the sameness check
+    /// regresses to looking only at the user name, only this test fails.
     #[test]
     fn test_reregistering_with_only_a_new_password_retires_the_filesystem_already_handed_out() {
         let (_d, h) = temp_holder();
@@ -446,10 +476,11 @@ mod tests {
         ));
     }
 
-    /// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
-    /// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
-    /// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
-    /// （`get_item` は実接続を試みるので呼ばない）。
+    /// #2877: A reconnect that changes neither the credentials nor the user name (pressing OK in
+    /// the connection management edit without changing anything, etc.) does not replace the
+    /// instance that was handed out — if it were retired, a running job holding it would hit
+    /// `FileSystemRetired` at the next file and fall over midway. Only check that it is the same
+    /// instance (`get_item` is not called because it tries a real connection).
     #[test]
     fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
         let (_d, h) = temp_holder();
@@ -464,7 +495,7 @@ mod tests {
                 Arc::as_ptr(&handed_out) as *const (),
                 Arc::as_ptr(&again) as *const ()
             ),
-            "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+            "re-registering the same content returns the instance already handed out"
         );
         let resolved = h.resolve(TEST_HOST, 21, false).unwrap();
         assert!(
@@ -472,7 +503,7 @@ mod tests {
                 Arc::as_ptr(&resolved) as *const (),
                 Arc::as_ptr(&handed_out) as *const ()
             ),
-            "キャッシュ上のインスタンスも配布済みのまま"
+            "the instance in the cache also stays the one already handed out"
         );
     }
 
@@ -491,14 +522,15 @@ mod tests {
         assert!(ConnectionRegistry::list(&h).is_empty());
         assert!(
             h.trusted_certs().get(TEST_HOST, 990).is_none(),
-            "サーバー証明書の信頼記録も消える"
+            "the trust record of the server certificate is also removed"
         );
     }
 
     #[test]
     fn test_forget_keeps_the_cert_when_another_profile_shares_the_endpoint() {
-        // 明示 FTPS は 21 番のままなので、編集で ftp://h:21 → ftps://h:21 は現実に起きる。
-        // 新しい FTPS が受理した証明書を、置き換え前の FTP の削除が消してはいけない。
+        // Explicit FTPS stays on port 21, so an edit of ftp://h:21 → ftps://h:21 really happens.
+        // The deletion of the pre-replacement FTP must not remove the certificate that the new FTPS
+        // accepted.
         let (_d, h) = temp_holder();
         h.register(TEST_HOST, 21, "u", false, test_credential(), false)
             .unwrap();
@@ -511,17 +543,19 @@ mod tests {
         assert_eq!(
             h.trusted_certs().get(TEST_HOST, 21).as_deref(),
             Some("SHA256:ABC"),
-            "同じ host:port を使う ftps が残っているので証明書の記録は消さない"
+            "an ftps using the same host:port remains, so the certificate record is not removed"
         );
-        // 対照: その ftps も消せば、共有する相手がいなくなるので記録も消える。
+        // Contrast: if that ftps is removed too, there is no one left to share with, so the record
+        // is also removed.
         ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 21, "u", true)).unwrap();
         assert!(h.trusted_certs().get(TEST_HOST, 21).is_none());
     }
 
     #[test]
     fn test_forget_keeps_the_profile_when_the_trust_record_cannot_be_removed() {
-        // 先行する削除が失敗したらプロファイルは残す。消えてしまうと一覧から行が無くなり、
-        // UI から同じ操作をやり直せなくなる（＝孤児になった秘密情報を消す手段が無くなる）。
+        // If a preceding deletion fails, keep the profile. If it vanished, the row would disappear
+        // from the list and the same operation could not be retried from the UI (i.e. there would
+        // be no way to delete the orphaned secrets).
         let dir = tempfile::tempdir().unwrap();
         let certs_path = dir.path().join("ftp_trusted_certs.json");
         let trusted_certs = Arc::new(TrustedCertsStore::with_path(certs_path.clone()));
@@ -532,25 +566,29 @@ mod tests {
             .unwrap();
         h.trust_cert(TEST_HOST, 990, "SHA256:ABC").unwrap();
 
-        // 信頼ストアの保存先をディレクトリに差し替えて、書き込みだけを失敗させる。
+        // Swap the save location of the trust store for a directory, so that only the write fails.
         std::fs::remove_file(&certs_path).unwrap();
         std::fs::create_dir(&certs_path).unwrap();
 
         let result = ConnectionRegistry::forget(&h, &endpoint_profile(TEST_HOST, 990, "u", true));
 
-        assert!(result.is_err(), "書き込み失敗はエラーとして伝わること");
+        assert!(
+            result.is_err(),
+            "a write failure must propagate as an error"
+        );
         assert_eq!(
             ConnectionRegistry::list(&h).len(),
             1,
-            "プロファイルは残り、削除をやり直せること"
+            "the profile must remain so the deletion can be retried"
         );
     }
 
     #[test]
     fn test_register_without_saving_removes_a_previously_saved_credential() {
-        // 「保存しない」で登録し直したときに古い `.dat` が残ると、編集でチェックを外しても
-        // 再起動後に古い資格情報で自動再接続できてしまう。プロファイル側の記録で代替検証する
-        // （DPAPI は実データ領域を使うためテストでは書かない）。
+        // If an old `.dat` is left when re-registering with "do not save", then even after editing
+        // and unchecking the box, it could still reconnect automatically after a restart with the
+        // old credentials. Verify by proxy with the record on the profile side (DPAPI uses the real
+        // data area, so the test does not write to it).
         let (_d, h) = temp_holder();
         h.register(TEST_HOST, 21, "u", false, test_credential(), false)
             .unwrap();
@@ -558,13 +596,13 @@ mod tests {
         assert_eq!(profiles.len(), 1);
         assert!(
             profiles[0].credential_kind.is_some(),
-            "資格情報の種別はプロファイルに残る（再接続時の入力方式の案内に使う）"
+            "the credential kind remains on the profile (guides the input method on reconnect)"
         );
     }
 
     #[test]
     fn test_registry_forget_does_not_touch_the_other_scheme() {
-        // ftp:// と ftps:// は別エンドポイント。片方を消してももう片方は残る。
+        // ftp:// and ftps:// are different endpoints. Deleting one leaves the other.
         let (_d, h) = temp_holder();
         h.register(TEST_HOST, 21, "u", false, test_credential(), false)
             .unwrap();
@@ -576,7 +614,7 @@ mod tests {
 
         let rest = ConnectionRegistry::list(&h);
         assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].scheme, "ftps", "残るのは ftps 側: {rest:?}");
+        assert_eq!(rest[0].scheme, "ftps", "the ftps side remains: {rest:?}");
         assert!(ConnectionRegistry::is_mounted(
             &h,
             &endpoint_profile(TEST_HOST, 990, "u", true)

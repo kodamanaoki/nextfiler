@@ -1,21 +1,23 @@
-//! 外部差分ツール（既定候補は WinMerge）の検出と起動（#1382）。
+//! Detection and launch of an external diff tool (the default candidate is WinMerge) (#1382).
 //!
-//! 設定は `[diff] command` の**前置き 1 本**（`[editor]` / `[viewer]` と同じ流儀）で、
-//! 末尾へ左・右の絶対パスを 1 本ずつ引用して足す。起動は独自に `CreateProcessW` を呼ばず
-//! [`external_app_launch`](crate::infrastructure::external_app_launch) へ合流させる。
+//! The setting is **a single prefix** in `[diff] command` (the same style as `[editor]` /
+//! `[viewer]`), and the absolute paths of the left and right sides are quoted and appended at the
+//! end, one each. The launch does not call `CreateProcessW` on its own but joins
+//! [`external_app_launch`](crate::infrastructure::external_app_launch).
 
 use crate::domain::error::AppError;
 use crate::infrastructure::external_app_launch::{fits_command_line, open_in_external_app};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// WinMerge の実行ファイルの相対位置（インストール先の下）。
+/// The relative location of the WinMerge executable (under the install destination).
 const WINMERGE_RELATIVE: &str = r"WinMerge\WinMergeU.exe";
 
-/// WinMerge の既定の置き場所の候補（優先順）。環境変数が無いものは飛ばし、重複は除く。
+/// Candidates for the default location of WinMerge (in priority order). Those whose environment
+/// variable is missing are skipped, and duplicates are removed.
 ///
-/// 機械全体（`ProgramFiles` / `ProgramFiles(x86)`）とユーザー単位（`LOCALAPPDATA\Programs`）の
-/// 両方を見る——WinMerge のインストーラーは両方の形を作る。
+/// Both machine-wide (`ProgramFiles` / `ProgramFiles(x86)`) and per-user
+/// (`LOCALAPPDATA\Programs`) locations are looked at — the WinMerge installer creates both forms.
 pub fn winmerge_candidates(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     let roots = [
         env("ProgramFiles").map(PathBuf::from),
@@ -32,7 +34,8 @@ pub fn winmerge_candidates(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBu
     candidates
 }
 
-/// 候補のうち**最初に存在したもの**。環境変数と存在確認は注入できる。
+/// **The first candidate that exists.** The environment variables and the existence check can be
+/// injected.
 pub fn detect_winmerge_with(
     env: impl Fn(&str) -> Option<OsString>,
     exists: impl Fn(&Path) -> bool,
@@ -42,19 +45,20 @@ pub fn detect_winmerge_with(
         .find(|candidate| exists(candidate))
 }
 
-/// 実環境での WinMerge 検出。
+/// Detection of WinMerge in the real environment.
 ///
-/// 見る場所は Program Files と LOCALAPPDATA というローカルディスクだけなので、
-/// `is_file`（同期 stat）が SMB のように UI スレッドを長く止める懸念はない。
+/// The only places looked at are local disks, Program Files and LOCALAPPDATA, so there is no
+/// concern that `is_file` (a synchronous stat) stops the UI thread for long, as it would on SMB.
 pub fn detect_winmerge() -> Option<PathBuf> {
     detect_winmerge_with(|name| std::env::var_os(name), |path| path.is_file())
 }
 
-/// 差分ツールのコマンドライン前置きを決める。設定値があればそれ、無ければ検出した
-/// WinMerge のパスを引用した前置き。どちらも無ければ `None`（呼び出し側が案内を出す）。
+/// Decides the command-line prefix of the diff tool. The configured value if there is one,
+/// otherwise a prefix that quotes the path of the detected WinMerge. If neither exists, `None`
+/// (the caller shows guidance).
 ///
-/// 検出時は `/u`（最近使った項目へ載せない）だけを付ける。ほかのオプションは利用者の
-/// 好みが分かれるので、必要なら `[diff] command` へ明示してもらう。
+/// When detected, only `/u` (do not add to recent items) is attached. Other options are a matter
+/// of the user's taste, so if needed they are asked to state them explicitly in `[diff] command`.
 pub fn resolve_diff_command(
     configured: Option<&str>,
     detect: impl FnOnce() -> Option<PathBuf>,
@@ -65,14 +69,15 @@ pub fn resolve_diff_command(
     detect().map(|path| format!("\"{}\" /u", path.display()))
 }
 
-/// `command` の末尾へ `left` `right` を足したコマンドラインが `CreateProcessW` の上限に
-/// 収まるか。偽なら起動を試みず、呼び出し側が専用の理由で断ること（試すと
-/// 「登録したツールが悪い」という原因違いの案内になる）。
+/// Whether the command line made by appending `left` and `right` to `command` fits within the
+/// limit of `CreateProcessW`. If false, the launch must not be attempted, and the caller must
+/// refuse with a dedicated reason (trying would give guidance with the wrong cause, "the
+/// registered tool is bad").
 pub fn fits(command: &str, left: &Path, right: &Path) -> bool {
     fits_command_line(command, &[left.to_path_buf(), right.to_path_buf()])
 }
 
-/// 差分ツールを `left` `right` の順で起動する（1 プロセス）。
+/// Launches the diff tool with `left` then `right` (one process).
 pub fn launch_diff(command: &str, left: &Path, right: &Path) -> Result<(), AppError> {
     open_in_external_app(command, &[left.to_path_buf(), right.to_path_buf()])
 }
@@ -106,7 +111,7 @@ mod tests {
                 PathBuf::from(r"C:\Users\u\AppData\Local\Programs\WinMerge\WinMergeU.exe"),
             ]
         );
-        // 無い環境変数は飛ばし、同じ場所は 1 本にする。
+        // Missing environment variables are skipped, and the same location is made into one.
         assert_eq!(
             winmerge_candidates(env_of(&[
                 ("ProgramFiles", r"C:\P"),
@@ -133,7 +138,7 @@ mod tests {
     #[test]
     fn resolve_prefers_configured() {
         let resolved = resolve_diff_command(Some("mydiff.exe -x"), || {
-            panic!("設定があるときは検出しない")
+            panic!("does not detect when a setting exists")
         });
         assert_eq!(resolved.as_deref(), Some("mydiff.exe -x"));
         assert_eq!(resolve_diff_command(None, || None), None);

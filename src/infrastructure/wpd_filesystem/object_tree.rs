@@ -1,55 +1,61 @@
-//! デバイス内パス → WPD オブジェクト ID の解決（#1401）。
+//! Resolution of an in-device path to a WPD object ID (#1401).
 //!
-//! WPD のオブジェクトは**パスでなく ID で指す**（MTP のオブジェクトハンドル由来の不透明な文字列）。
-//! `wpd://端末/内部共有ストレージ/DCIM` の `/内部共有ストレージ/DCIM` を ID へ引くには、
-//! ルート（`DEVICE`）から 1 段ずつ子を列挙して名前で照合するしかない。MTP の列挙は 1 段ごとに
-//! デバイスとの往復が要るので、引いた結果は [`ObjectIdCache`] に溜めて次から省く。
+//! A WPD object is **pointed to by ID, not by path** (an opaque string derived from an MTP object
+//! handle). To look up `/内部共有ストレージ/DCIM` of `wpd://device/内部共有ストレージ/DCIM` to an
+//! ID, the only way is to enumerate the children one level at a time from the root (`DEVICE`) and
+//! check them by name. MTP enumeration needs a round trip to the device at every level, so the
+//! looked-up results are accumulated in [`ObjectIdCache`] and skipped from then on.
 //!
-//! # キャッシュが古くなる経路
+//! # How the cache goes stale
 //!
-//! 端末側でファイルを消した・別アプリが作り直した、などでキャッシュの ID は黙って無効になる。
-//! 解決の途中でキャッシュ由来の ID の子を引けなかったら、その接頭辞以下を捨ててルートから
-//! **1 回だけ**引き直す（[`ObjectIdCache::resolve`]）。解決し終えた ID そのものが古かった場合は
-//! 呼び出し側が [`Resolved::from_cache`] を見て同じ規則で引き直す。
+//! When a file is deleted on the device side, or another app recreates it, the cached ID silently
+//! becomes invalid. If, in the middle of a resolution, the children of a cache-derived ID cannot be
+//! looked up, everything under that prefix is discarded and it is looked up again from the root
+//! **exactly once** ([`ObjectIdCache::resolve`]). If the ID that the resolution finished with was
+//! itself stale, the caller looks at [`Resolved::from_cache`] and looks it up again by the same
+//! rule.
 //!
-//! # 列挙済みフォルダーでの不在
+//! # Absence in an enumerated folder
 //!
-//! 列挙したフォルダーは子の名前を全部知っているので、そこに無い名前は列挙し直さずに
-//! [`AppError::PathNotFound`] を返す。コピーで新しい名前を書くたびに宛先フォルダー（DCIM なら
-//! 数千件、1 件ごとにプロパティ取得の往復）を引き直さないため。端末側で増えた項目は、
-//! 一覧の再読み込み（`list_dir` は常にキャッシュを使わず列挙し、記録を差し替える）まで見えない。
-//! ファイル監視を持たない他の接続型 FS と同じ見え方。
+//! An enumerated folder knows all its children's names, so a name that is not there returns
+//! [`AppError::PathNotFound`] without enumerating again. This is so that the destination folder
+//! (thousands of items for DCIM, a round trip of property fetching for each) is not looked up again
+//! every time a copy writes a new name. Items added on the device side are not visible until the
+//! listing is reloaded (`list_dir` always enumerates without using the cache and replaces the
+//! record). The same visibility as the other connection file systems, which have no file watching.
 //!
-//! COM には触らない（列挙は [`ObjectSource`] 越し）。テストは偽のツリーで回す。
+//! It does not touch COM (enumeration goes through [`ObjectSource`]). Tests run on a fake tree.
 
 use crate::domain::error::AppError;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::SystemTime;
 
-/// デバイスオブジェクト（ルート）の ID。WPD の `WPD_DEVICE_OBJECT_ID` と同じ値。
+/// The ID of the device object (the root). The same value as WPD's `WPD_DEVICE_OBJECT_ID`.
 pub(crate) const ROOT_ID: &str = "DEVICE";
 
-/// オブジェクトの種別。ストレージ（機能オブジェクト）はフォルダーとして見せる。
+/// The kind of an object. A storage (a functional object) is shown as a folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WpdObjectKind {
     Storage,
     Folder,
     File,
-    /// 列挙には載るのに名前が読めないオブジェクト（端末が画面ロック中など）。本当に消えた
-    /// ハンドルか、一時的に読めないだけの実在物かは区別できない。一覧には出さず、これを含む
-    /// 列挙は「全件分かった」証拠に使わない（[`ObjectIdCache::record_children`]）。
+    /// An object that appears in the enumeration but whose name cannot be read (the device is on
+    /// its lock screen, etc.). It cannot be told apart whether it is a handle that really
+    /// vanished or a real object that is just temporarily unreadable. It is not shown in listings,
+    /// and an enumeration containing it is not used as evidence that "all items are known"
+    /// ([`ObjectIdCache::record_children`]).
     Unreadable,
 }
 
 impl WpdObjectKind {
-    /// 子を持ちうる（フォルダーとして降りられる）か。
+    /// Whether it can have children (can be descended into as a folder).
     pub(crate) fn is_container(self) -> bool {
         matches!(self, Self::Storage | Self::Folder)
     }
 }
 
-/// 列挙で得た 1 オブジェクト分のメタデータ。
+/// The metadata of one object obtained by enumeration.
 #[derive(Clone, Debug)]
 pub(crate) struct WpdObject {
     pub id: String,
@@ -59,13 +65,14 @@ pub(crate) struct WpdObject {
     pub modified: Option<SystemTime>,
 }
 
-/// 子オブジェクトの列挙元（実装は COM のセッション、テストは偽のツリー）。
+/// The enumeration source of child objects (implemented by a COM session; tests use a fake tree).
 pub(crate) trait ObjectSource {
     fn children(&self, parent_id: &str) -> Result<Vec<WpdObject>, AppError>;
 }
 
-/// デバイス内パスを区切りで分けた名前の列。`/` と `\` の両方を区切りとして受け、空要素は捨てる
-/// （`Path` の表記は呼び出し経路によって `/` 始まりにも `\` 混じりにもなるため）。
+/// A sequence of names obtained by splitting an in-device path at separators. Both `/` and `\` are
+/// accepted as separators, and empty elements are dropped (because the notation of a `Path` can
+/// start with `/` or contain `\` depending on the calling route).
 pub(crate) fn segments(path: &Path) -> Vec<String> {
     path.to_string_lossy()
         .split(['/', '\\'])
@@ -74,35 +81,38 @@ pub(crate) fn segments(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 名前の列からキャッシュのキー（`/a/b`）を作る。ルートは `/`。
+/// Builds a cache key (`/a/b`) from a sequence of names. The root is `/`.
 fn key_of(segs: &[String]) -> String {
     let mut key = String::from("/");
     key.push_str(&segs.join("/"));
     key
 }
 
-/// 解決結果。`from_cache` は、終点の ID をキャッシュから取ったか（＝古い可能性があるか）。
+/// The result of a resolution. `from_cache` says whether the final ID was taken from the cache
+/// (i.e. whether it may be stale).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
     pub id: String,
     pub from_cache: bool,
 }
 
-/// パス → オブジェクト ID のキャッシュ。1 デバイスにつき 1 つ持つ。
+/// The path → object ID cache. One is held per device.
 #[derive(Default)]
 pub(crate) struct ObjectIdCache {
     map: HashMap<String, String>,
-    /// 子を全件列挙して記録したフォルダーのキー。
+    /// The keys of folders whose children were all enumerated and recorded.
     listed: HashSet<String>,
 }
 
 impl ObjectIdCache {
-    /// `parent` 直下の列挙結果を記録する（列挙のついでに子の ID を溜める）。前回の列挙に
-    /// あって今回無い子は、その配下ごと捨てる。
+    /// Records the enumeration result directly under `parent` (accumulating the children's IDs as
+    /// a by-product of the enumeration). Children that were in the previous enumeration but are
+    /// absent now are discarded together with everything under them.
     ///
-    /// 名前の読めない子（[`WpdObjectKind::Unreadable`]）が混じっていたら、その親を「列挙済み」に
-    /// しない——読めなかった子が実在していたら、「列挙済みフォルダーに無い名前＝不在」の判定が
-    /// 実在物を「無い」と答え、上書きの確認を飛ばして同名の作成へ進んでしまう。
+    /// If children whose names cannot be read ([`WpdObjectKind::Unreadable`]) are mixed in, the
+    /// parent is not marked "enumerated" — if an unreadable child really exists, the decision
+    /// "a name not in an enumerated folder = absent" would answer that a real object is "absent",
+    /// skip the overwrite confirmation, and proceed to create under the same name.
     pub(crate) fn record_children(&mut self, parent: &Path, children: &[WpdObject]) {
         let mut segs = segments(parent);
         let parent_key = key_of(&segs);
@@ -138,26 +148,28 @@ impl ObjectIdCache {
         }
     }
 
-    /// 記録をすべて捨てる（デバイスを開き直したとき。ID はセッションをまたいで保たれない）。
+    /// Discards all records (when the device is reopened. IDs are not kept across sessions).
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.listed.clear();
     }
 
-    /// 1 件を記録する（作成・改名の直後）。
+    /// Records one entry (right after a creation or rename).
     pub(crate) fn insert(&mut self, path: &Path, id: String) {
         self.map.insert(key_of(&segments(path)), id);
     }
 
-    /// `path` の親を「列挙済み」でなくする（次の解決で親を列挙し直させる）。`path` について
-    /// 確かなことが言えなくなったとき（退避を元へ戻せなかった等）に使う。
+    /// Makes the parent of `path` no longer "enumerated" (so that the next resolution enumerates
+    /// the parent again). Used when nothing certain can be said about `path` any more (the
+    /// set-aside copy could not be returned, etc.).
     pub(crate) fn forget_listing_of_parent(&mut self, path: &Path) {
         let mut segs = segments(path);
         segs.pop();
         self.listed.remove(&key_of(&segs));
     }
 
-    /// `path` とその配下の記録を捨てる（削除・改名・古い ID を踏んだとき）。
+    /// Discards the records of `path` and everything under it (on deletion, rename, or hitting a
+    /// stale ID).
     pub(crate) fn invalidate(&mut self, path: &Path) {
         let key = key_of(&segments(path));
         let prefix = format!("{key}/");
@@ -166,10 +178,12 @@ impl ObjectIdCache {
         self.listed.retain(|k| !doomed(k));
     }
 
-    /// `path` を ID へ解決する。キャッシュにある最長の接頭辞から先だけを列挙で引く。
+    /// Resolves `path` to an ID. Only what lies beyond the longest prefix in the cache is looked up
+    /// by enumeration.
     ///
-    /// キャッシュ由来の ID の子を引けなかった（古い ID を踏んだ）ときは、その接頭辞以下を捨てて
-    /// ルートから 1 回だけ引き直す。名前が無いときは [`AppError::PathNotFound`]。
+    /// When the children of a cache-derived ID could not be looked up (a stale ID was hit),
+    /// everything under that prefix is discarded and it is looked up again from the root exactly
+    /// once. When the name does not exist, [`AppError::PathNotFound`].
     pub(crate) fn resolve(
         &mut self,
         source: &dyn ObjectSource,
@@ -185,7 +199,7 @@ impl ObjectIdCache {
         }
     }
 
-    /// キャッシュを使わずに解決し直す（終点の ID が古かったときの引き直し用）。
+    /// Resolves again without using the cache (for looking up again when the final ID was stale).
     pub(crate) fn resolve_fresh(
         &mut self,
         source: &dyn ObjectSource,
@@ -208,7 +222,7 @@ impl ObjectIdCache {
                 from_cache: false,
             });
         }
-        // キャッシュにある最長の接頭辞を探す（全体が当たればそのまま返す）。
+        // Look for the longest prefix in the cache (if the whole path hits, return it as it is).
         let mut start = 0usize;
         let mut current = ROOT_ID.to_string();
         if use_cache {
@@ -226,14 +240,15 @@ impl ObjectIdCache {
                 }
             }
         }
-        // 列挙済みのフォルダーに名前が無い（最長一致がそこで止まった）＝不在。
+        // The name is not in an enumerated folder (the longest match stopped there) = absent.
         if use_cache && self.listed.contains(&key_of(&segs[..start])) {
             return Err(WalkError::App(AppError::PathNotFound(key_of(segs))));
         }
         for depth in start..segs.len() {
             let children = match source.children(&current) {
                 Ok(children) => children,
-                // キャッシュ由来の ID の子を引けなかった＝古い ID の疑い。
+                // The children of a cache-derived ID could not be looked up = a stale ID is
+                // suspected.
                 Err(_) if depth == start && start > 0 => {
                     return Err(WalkError::StaleCache(start));
                 }
@@ -245,9 +260,10 @@ impl ObjectIdCache {
                 .iter()
                 .find(|c| c.kind != WpdObjectKind::Unreadable && c.name == segs[depth])
             else {
-                // 名前の読めない子が残っていたら、それが探している名前かもしれない。「無い」と
-                // 断定すると `try_exists` が実在物を不在と答え、上書きの確認を飛ばして新規作成へ
-                // 進む（PR #2753 のレビュー）。判定不能の入出力エラーにする。
+                // If unreadable children remain, one of them may be the name being looked for.
+                // Asserting "absent" would make `try_exists` answer that a real object is absent,
+                // skip the overwrite confirmation and proceed to a new creation (review of
+                // PR #2753). It is made an I/O error meaning "cannot be decided".
                 if children.iter().any(|c| c.kind == WpdObjectKind::Unreadable) {
                     return Err(WalkError::App(AppError::Io(std::io::Error::other(
                         format!(
@@ -272,7 +288,7 @@ impl ObjectIdCache {
 }
 
 enum WalkError {
-    /// 先頭 `n` 要素ぶんのキャッシュ由来 ID が使えなかった。
+    /// The cache-derived ID for the first `n` elements could not be used.
     StaleCache(usize),
     App(AppError),
 }
@@ -280,7 +296,8 @@ enum WalkError {
 impl WalkError {
     fn into_app(self) -> AppError {
         match self {
-            // 引き直しでもキャッシュを使わないので通常ここへは来ない。来たら不在として扱う。
+            // The lookup again does not use the cache either, so this normally does not come here.
+            // If it does, it is treated as absent.
             Self::StaleCache(_) => AppError::PathNotFound(String::new()),
             Self::App(e) => e,
         }
@@ -292,7 +309,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// 偽のオブジェクトツリー。`children` の呼び出し回数を数える。
+    /// A fake object tree. It counts the calls of `children`.
     struct FakeTree {
         nodes: RefCell<HashMap<String, Vec<WpdObject>>>,
         calls: RefCell<Vec<String>>,
@@ -309,7 +326,7 @@ mod tests {
     }
 
     impl FakeTree {
-        /// DEVICE → s1「内部共有ストレージ」→ f1「DCIM」→ f2「Camera」→ p1「a.jpg」
+        /// DEVICE → s1 (`内部共有ストレージ`) → f1 (`DCIM`) → f2 (`Camera`) → p1 (`a.jpg`)
         fn sample() -> Self {
             let mut nodes = HashMap::new();
             nodes.insert(
@@ -349,7 +366,8 @@ mod tests {
         }
     }
 
-    /// 名前を 1 段ずつ照合して ID に届く。日本語名も素通しで比べる。
+    /// Names are checked one level at a time to reach the ID. Japanese names are compared as they
+    /// are, passed straight through.
     #[test]
     fn resolves_by_name_from_root() {
         let tree = FakeTree::sample();
@@ -366,7 +384,7 @@ mod tests {
         );
     }
 
-    /// ルートはデバイスオブジェクトそのもの（列挙しない）。
+    /// The root is the device object itself (no enumeration).
     #[test]
     fn root_is_device_object() {
         let tree = FakeTree::sample();
@@ -375,7 +393,8 @@ mod tests {
         assert!(tree.calls.borrow().is_empty());
     }
 
-    /// 2 回目は列挙せずにキャッシュから返し、古い可能性を `from_cache` で知らせる。
+    /// The second time it returns from the cache without enumerating, and tells that it may be
+    /// stale through `from_cache`.
     #[test]
     fn second_resolve_uses_cache() {
         let tree = FakeTree::sample();
@@ -389,7 +408,8 @@ mod tests {
         assert_eq!(got.id, "f1");
     }
 
-    /// 途中のキャッシュ ID が古い（端末側で作り直された）とき、ルートから 1 回だけ引き直す。
+    /// When an intermediate cached ID is stale (it was recreated on the device side), it is looked
+    /// up again from the root exactly once.
     #[test]
     fn stale_prefix_is_refetched_once() {
         let tree = FakeTree::sample();
@@ -397,7 +417,7 @@ mod tests {
         cache
             .resolve(&tree, Path::new("/内部共有ストレージ/DCIM"))
             .unwrap();
-        // 端末側で DCIM が f1 → f9 に作り直された。
+        // DCIM was recreated on the device side, from f1 to f9.
         {
             let mut nodes = tree.nodes.borrow_mut();
             let camera = nodes.remove("f1").unwrap();
@@ -409,7 +429,7 @@ mod tests {
             .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/Camera"))
             .unwrap();
         assert_eq!(got.id, "f2");
-        // f1（古い）で 1 回失敗し、ルートから DEVICE → s1 → f9 と引き直す。
+        // It fails once with f1 (stale), and looks up again from the root as DEVICE → s1 → f9.
         assert_eq!(
             *tree.calls.borrow(),
             vec!["f1", ROOT_ID, "s1", "f9"]
@@ -419,7 +439,8 @@ mod tests {
         );
     }
 
-    /// 無い名前は `PathNotFound`（`try_exists` が「無い」と表明できる種別）。
+    /// A name that does not exist is `PathNotFound` (a kind with which `try_exists` can state
+    /// "does not exist").
     #[test]
     fn missing_name_is_path_not_found() {
         let tree = FakeTree::sample();
@@ -430,7 +451,7 @@ mod tests {
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
-    /// ファイルの下へは降りない（同名のフォルダーが無い限り不在）。
+    /// It does not descend below a file (absent unless a folder of the same name exists).
     #[test]
     fn cannot_descend_into_file() {
         let tree = FakeTree::sample();
@@ -441,7 +462,7 @@ mod tests {
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
-    /// 捨てるのは指定パスとその配下だけで、兄弟や親は残る。
+    /// Only the specified path and everything under it are discarded; siblings and parents remain.
     #[test]
     fn invalidate_drops_subtree_only() {
         let tree = FakeTree::sample();
@@ -460,8 +481,8 @@ mod tests {
         assert!(cache.map.contains_key("/内部共有ストレージ"));
     }
 
-    /// 列挙済みのフォルダーに無い名前は、列挙し直さずに不在と答える（コピーの宛先判定が
-    /// 1 件ごとに大きなフォルダーを引き直さない）。
+    /// A name not in an enumerated folder is answered as absent without enumerating again (the
+    /// destination check of a copy does not look up a large folder again for every item).
     #[test]
     fn listed_folder_answers_absence_without_enumeration() {
         let tree = FakeTree::sample();
@@ -478,7 +499,8 @@ mod tests {
         assert!(tree.calls.borrow().is_empty(), "{:?}", tree.calls.borrow());
     }
 
-    /// 列挙し直して消えていた子は、配下の記録ごと捨てる（古い ID を返さない）。
+    /// A child found vanished on re-enumeration is discarded together with the records under it (a
+    /// stale ID is not returned).
     #[test]
     fn relisting_drops_vanished_children() {
         let tree = FakeTree::sample();
@@ -486,7 +508,7 @@ mod tests {
         cache
             .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/Camera/a.jpg"))
             .unwrap();
-        // 端末側で DCIM が消えた。ストレージを列挙し直す。
+        // DCIM vanished on the device side. Enumerate the storage again.
         cache.record_children(
             Path::new("/内部共有ストレージ"),
             &[obj("x1", "memo.txt", WpdObjectKind::File)],
@@ -501,8 +523,8 @@ mod tests {
         assert!(cache.map.contains_key("/内部共有ストレージ/memo.txt"));
     }
 
-    /// 名前の読めない子が混じった列挙では、その親を「列挙済み」にしない（読めなかった子が
-    /// 実在するかもしれないので、無い名前を「不在」と断定しない）。
+    /// In an enumeration with unreadable children mixed in, the parent is not marked "enumerated"
+    /// (an unreadable child may really exist, so a missing name is not asserted "absent").
     #[test]
     fn unreadable_child_keeps_parent_unlisted() {
         let tree = FakeTree::sample();
@@ -519,13 +541,14 @@ mod tests {
         assert!(!cache.listed.contains("/内部共有ストレージ/DCIM"));
         assert!(!cache.map.contains_key("/内部共有ストレージ/DCIM/oB44"));
         tree.calls.borrow_mut().clear();
-        // 列挙済みでないので、無い名前は列挙し直して確かめる。
+        // It is not marked enumerated, so a missing name is confirmed by enumerating again.
         let _ = cache.resolve(&tree, Path::new("/内部共有ストレージ/DCIM/new.jpg"));
         assert!(!tree.calls.borrow().is_empty());
     }
 
-    /// 名前が見つからなくても、読めない子が残る列挙では「無い」と断定しない（判定不能の
-    /// 入出力エラー）。`PathNotFound` を返すと `try_exists` が実在物を不在と答える。
+    /// Even if the name is not found, in an enumeration where unreadable children remain, "absent"
+    /// is not asserted (an I/O error meaning "cannot be decided"). Returning `PathNotFound` would
+    /// make `try_exists` answer that a real object is absent.
     #[test]
     fn unreadable_sibling_makes_absence_undecidable() {
         let tree = FakeTree::sample();
@@ -541,7 +564,7 @@ mod tests {
             .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/a.jpg"))
             .unwrap_err();
         assert!(matches!(err, AppError::Io(_)), "{err:?}");
-        // 読める名前はそのまま解決できる。
+        // A readable name can be resolved as it is.
         assert_eq!(
             cache
                 .resolve(&tree, Path::new("/内部共有ストレージ/DCIM/Camera"))
@@ -551,7 +574,7 @@ mod tests {
         );
     }
 
-    /// `/` と `\` のどちらの表記でも同じキーに当たる。
+    /// Either notation, `/` or `\`, hits the same key.
     #[test]
     fn separators_are_interchangeable() {
         assert_eq!(

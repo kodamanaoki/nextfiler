@@ -1,29 +1,35 @@
-//! TLS サーバー証明書の TOFU（Trust On First Use）検証と信頼済み証明書の永続化。
+//! TOFU (Trust On First Use) verification of TLS server certificates and persistence of trusted
+//! certificates.
 //!
-//! FTPS（#871）と WebDAV over HTTPS（`davs://`、#870）は、公的 CA・社内 CA・自己署名と
-//! 様々な証明書を提示する。公的 CA だけを信頼するルート検証では自己署名・社内 CA のサーバー
-//! （NAS・セルフホストの Nextcloud/ownCloud 等）に繋がらないため、SFTP のホスト鍵 TOFU
-//! （[`crate::infrastructure::sftp_filesystem::host_key`]）と同思想で、サーバー証明書の
-//! フィンガープリント（SHA256 over DER）を初回に記録し以後は一致を要求する。
+//! FTPS (#871) and WebDAV over HTTPS (`davs://`, #870) present a variety of certificates: public
+//! CA, internal CA and self-signed. Root verification that trusts only public CAs cannot connect to
+//! servers with self-signed or internal-CA certificates (NAS, self-hosted Nextcloud/ownCloud,
+//! etc.), so, in the same spirit as the SFTP host key TOFU
+//! ([`crate::infrastructure::sftp_filesystem::host_key`]), the fingerprint of the server
+//! certificate (SHA256 over DER) is recorded the first time and a match is required afterwards.
 //!
-//! - **未知（New）**: 初回接続。UI が TOFU ダイアログで受理を確認し、受理なら
-//!   [`TrustedCertsStore::insert`] で記録する。
-//! - **一致（Match）**: 記録済みと同一。そのまま接続してよい。
-//! - **不一致（Mismatch）**: 記録済みと異なる証明書。中間者攻撃か証明書更新。既定では拒否し、
-//!   UI が明示的な警告のうえでのみ更新を許す（証明書更新でも改めて受理を求める）。
+//! - **Unknown (New)**: the first connection. The UI confirms acceptance in the TOFU dialog, and if
+//!   accepted records it with [`TrustedCertsStore::insert`].
+//! - **Match**: the same as the recorded one. It is fine to connect as it is.
+//! - **Mismatch**: a certificate different from the recorded one. Either a man-in-the-middle attack
+//!   or a certificate renewal. It is rejected by default, and the UI allows an update only after an
+//!   explicit warning (acceptance is asked for again even for a certificate renewal).
 //!
-//! フィンガープリント自体は秘匿情報ではないため平文 JSON で保存する（資格情報は別途 DPAPI
-//! 暗号化。[`crate::infrastructure::credential`] 参照）。信頼ストアはスキームごとに別ファイル
-//! （[`TrustedCertsStore::for_scheme`]）とし、FTPS と WebDAV の信頼を混同させない。
+//! The fingerprint itself is not confidential information, so it is saved as plain-text JSON
+//! (credentials are encrypted separately with DPAPI; see [`crate::infrastructure::credential`]).
+//! The trust store is a separate file per scheme ([`TrustedCertsStore::for_scheme`]), so that the
+//! trust of FTPS and WebDAV is not confused.
 //!
-//! # モジュール構成
+//! # Module structure
 //!
-//! - [`TrustedCertsStore`] / [`CertStatus`] / [`fingerprint_of_der`] — rustls 非依存の判定・永続化。
-//!   ネットワーク・TLS なしに単体テストできる。
-//! - [`TofuCertVerifier`] / [`build_tofu_tls_config`] — 上記を rustls の
-//!   [`ServerCertVerifier`] へ接続する層。プロトコル（FTPS / HTTPS）を問わず共用する。
-//! - [`platform_trust`] — TOFU とは**別に**、Windows の証明書ストアでも検証できるかを見る層
-//!   （#1035）。接続の可否はここでは変わらず、外部アプリへ URL を引き渡してよいかの材料になる。
+//! - [`TrustedCertsStore`] / [`CertStatus`] / [`fingerprint_of_der`] — decision and persistence
+//!   independent of rustls. Can be unit-tested without a network or TLS.
+//! - [`TofuCertVerifier`] / [`build_tofu_tls_config`] — the layer that connects the above to
+//!   rustls's [`ServerCertVerifier`]. Shared regardless of protocol (FTPS / HTTPS).
+//! - [`platform_trust`] — a layer that looks, **separately** from TOFU, at whether the certificate
+//!   can also be verified by the Windows certificate store (#1035). It does not change whether the
+//!   connection is allowed here, and becomes the material for deciding whether a URL may be handed
+//!   to an external app.
 
 pub mod platform_trust;
 
@@ -40,64 +46,72 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// 記録済み証明書と提示証明書の照合結果。
+/// The result of checking the presented certificate against the recorded one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CertStatus {
-    /// 未知のサーバー（初回接続）。TOFU 対象。
+    /// An unknown server (first connection). Subject to TOFU.
     New,
-    /// 記録済みと一致。
+    /// Matches the recorded one.
     Match,
-    /// 記録済みと**不一致**（中間者攻撃・証明書更新の疑い）。`stored` は記録済みの
-    /// フィンガープリント。
+    /// **Does not match** the recorded one (suspected man-in-the-middle attack or certificate
+    /// renewal). `stored` is the recorded fingerprint.
     Mismatch { stored: String },
 }
 
-/// TLS ハンドシェイクで捕捉した、サーバー提示証明書とその評価結果。
+/// The certificate the server presented, captured in the TLS handshake, and its evaluation result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedCert {
-    /// サーバーが提示したリーフ証明書の SHA256 フィンガープリント（`SHA256:HEX` 形式）。
+    /// The SHA256 fingerprint of the leaf certificate the server presented (in the `SHA256:HEX`
+    /// form).
     pub fingerprint: String,
-    /// 記録済みとの照合結果。
+    /// The result of checking against the recorded one.
     pub status: CertStatus,
-    /// 提示チェーンを **Windows の証明書ストア**でも検証できたか（#1035）。
+    /// Whether the presented chain could also be verified by the **Windows certificate store**
+    /// (#1035).
     ///
-    /// TOFU の可否（`status`）とは独立で、接続の成否には影響しない。**外部アプリ
-    /// （デスクトップ Office）へ URL を引き渡してよいか**の判断材料で、判定器を渡していない
-    /// 接続（FTPS）や検証できなかった場合は偽になる。
+    /// Independent of the TOFU verdict (`status`), and does not affect whether the connection
+    /// succeeds. It is the material for deciding **whether a URL may be handed to an external app
+    /// (desktop Office)**, and is false for a connection to which no verifier was passed (FTPS) or
+    /// when verification was not possible.
     pub platform_trusted: bool,
 }
 
-/// リーフ証明書（DER）の SHA256 フィンガープリントを `SHA256:HEX`（大文字16進）で返す。
+/// Returns the SHA256 fingerprint of a leaf certificate (DER) as `SHA256:HEX` (upper-case hex).
 ///
-/// SSH の `SHA256:base64` とは表記が異なるが、証明書指紋は大文字16進が慣例のため 16 進で表す。
+/// The notation differs from SSH's `SHA256:base64`, but certificate fingerprints conventionally use
+/// upper-case hex, so it is expressed in hex.
 pub fn fingerprint_of_der(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
     let hex: String = digest.iter().map(|b| format!("{b:02X}")).collect();
     format!("SHA256:{hex}")
 }
 
-/// `host:port` をキーに信頼済み証明書フィンガープリントを永続化するストア。
+/// A store that persists trusted certificate fingerprints keyed by `host:port`.
 ///
-/// スレッド横断で共有するため内部を [`Mutex`] で保護する。1 プロセス内で
-/// [`Arc`] 共有し、TLS 検証（照合）と UI（TOFU 受理での更新）が使う。
-/// [`crate::infrastructure::sftp_filesystem::host_key::KnownHostsStore`] の証明書版。
+/// It is shared across threads, so the inside is protected by a [`Mutex`]. It is shared as an
+/// [`Arc`] within one process, and used by TLS verification (checking) and the UI (updates on TOFU
+/// acceptance). The certificate version of
+/// [`crate::infrastructure::sftp_filesystem::host_key::KnownHostsStore`].
 ///
-/// 中身は [`FingerprintStore`]（SFTP と証明書 TOFU の共通ストア）。
+/// The contents are a [`FingerprintStore`] (the store common to SFTP and certificate TOFU).
 #[derive(Debug)]
 pub struct TrustedCertsStore {
     inner: FingerprintStore,
 }
 
-/// 削除しようとしている接続と**同じ (host, port)** を使う別のプロファイルが残るか（#1329）。
+/// Whether another profile remains that uses **the same (host, port)** as the connection about to
+/// be deleted (#1329).
 ///
-/// 信頼記録のキーは `host:port` だけで scheme を含まない。したがって 1 つのストアを共有する
-/// `ftp` / `ftps`（WebDAV なら `webdav` / `davs`）では、片方を消すともう片方の記録まで消える。
+/// The key of a trust record is only `host:port` and does not include the scheme. So for `ftp` /
+/// `ftps` (or `webdav` / `davs` for WebDAV), which share one store, deleting one also deletes the
+/// other's record.
 ///
-/// 現実に踏むのは**編集でスキームを切り替えた**ときで、`ftp://h:21` → `ftps://h:21` は
-/// 明示 FTPS（AUTH TLS）が 21 番のままなので普通に起こる。新しい FTPS 接続が証明書を受理・
-/// 保存した直後に、置き換え前の FTP プロファイルの削除が同じキーの記録を消してしまい、次の
-/// 再接続で「未登録の証明書」として TOFU を問い直すことになる。残る側が同じキーを使うなら
-/// 記録には手を出さない。
+/// What one really steps on is **switching the scheme by editing**: `ftp://h:21` -> `ftps://h:21`
+/// happens routinely because explicit FTPS (AUTH TLS) stays on port 21. Right after the new FTPS
+/// connection accepts and saves the certificate, the deletion of the FTP profile being replaced
+/// removes the record under the same key, and the next reconnect asks the TOFU question again as an
+/// "unregistered certificate". If the side that remains uses the same key, the record is left
+/// alone.
 pub fn trust_record_is_shared_with_other_profile(
     profiles: &[ConnectionProfile],
     target: &ConnectionProfile,
@@ -108,12 +122,13 @@ pub fn trust_record_is_shared_with_other_profile(
 }
 
 impl TrustedCertsStore {
-    /// スキーム専用の保存先 `<data_dir>/nextfiler/<scheme>_trusted_certs.json` を使うストアを
-    /// 構築し、既存の内容をロードする。
+    /// Builds a store that uses the scheme-specific save destination
+    /// `<data_dir>/nextfiler/<scheme>_trusted_certs.json`, and loads the existing contents.
     ///
-    /// スキームごとに分けるのは、FTPS と WebDAV(HTTPS) で同一ホストでも別サービス・別証明書で
-    /// あり得るため（信頼を混同させない）。`scheme="ftp"` のとき従来の
-    /// `ftp_trusted_certs.json` と一致するので、既存の信頼記録をそのまま引き継げる。
+    /// It is split per scheme because FTPS and WebDAV (HTTPS) may be separate services with
+    /// separate certificates even on the same host (so that trust is not confused). With
+    /// `scheme="ftp"` it matches the previous `ftp_trusted_certs.json`, so existing trust records
+    /// are carried over as they are.
     pub fn for_scheme(scheme: &str) -> Self {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
@@ -121,25 +136,27 @@ impl TrustedCertsStore {
         Self::with_path(path)
     }
 
-    /// 保存先ファイルを明示してストアを構築し、既存の内容をロードする。
+    /// Builds a store with the save destination file given explicitly, and loads the existing
+    /// contents.
     pub fn with_path(file_path: PathBuf) -> Self {
         Self {
             inner: FingerprintStore::with_path(file_path, "trusted certs"),
         }
     }
 
-    /// 読み込み時に問題があったか。接続フローが TOFU ダイアログで利用者へ知らせるために使う。
+    /// Whether there was a problem at load time. Used so that the connection flow can tell the user
+    /// in the TOFU dialog.
     pub fn load_problem(&self) -> Option<StoreLoadProblem> {
         self.inner.load_problem()
     }
 
-    /// 記録済みフィンガープリントを返す（未記録なら `None`）。
-    /// [`Self::trust_for_session`] で入れたこのセッションだけの信頼も含む。
+    /// Returns the recorded fingerprint (`None` if not recorded).
+    /// This includes trust for this session only that was put in with [`Self::trust_for_session`].
     pub fn get(&self, host: &str, port: u16) -> Option<String> {
         self.inner.get(host, port)
     }
 
-    /// 提示されたフィンガープリントを記録済みと照合する（副作用なし）。
+    /// Checks the presented fingerprint against the recorded one (no side effects).
     pub fn evaluate(&self, host: &str, port: u16, presented: &str) -> CertStatus {
         match self.get(host, port) {
             None => CertStatus::New,
@@ -148,68 +165,74 @@ impl TrustedCertsStore {
         }
     }
 
-    /// フィンガープリントを記録して永続化する（TOFU 受理・証明書更新の確定時に呼ぶ）。
-    /// 既存エントリは上書きする。
+    /// Records and persists the fingerprint (called when TOFU acceptance or a certificate renewal
+    /// is finalized). An existing entry is overwritten.
     ///
-    /// ファイルへの書き込みが成功してからメモリへ反映する。失敗時（`Err`）はメモリを一切変えない
-    /// ので、記録されたことにはならない。保存できないが今回の接続は続けたい場合は
-    /// [`Self::trust_for_session`] を使う。
+    /// It is reflected in memory after the write to the file succeeds. On failure (`Err`) memory is
+    /// not changed at all, so it does not count as recorded. If it cannot be saved but the current
+    /// connection should continue, use [`Self::trust_for_session`].
     pub fn insert(&self, host: &str, port: u16, fingerprint: &str) -> Result<(), AppError> {
         self.inner.insert(host, port, fingerprint)
     }
 
-    /// このセッションだけ信頼する（ファイルへは書かない。再起動で消える）。
+    /// Trusts for this session only (not written to the file; gone after a restart).
     pub fn trust_for_session(&self, host: &str, port: u16, fingerprint: &str) {
         self.inner.trust_for_session(host, port, fingerprint);
     }
 
-    /// サーバーの記録を削除して永続化する（接続プロファイル削除時に呼ぶ）。存在しなければ何もしない。
+    /// Deletes the server's record and persists that (called when a connection profile is deleted).
+    /// Does nothing if it does not exist.
     ///
-    /// 削除して**よいか**は [`trust_record_is_shared_with_other_profile`] で先に確かめること。
-    /// 記録のキーは `host:port` だけで scheme を含まないため、同じホスト・ポートを使う別
-    /// スキームの接続が残っていると巻き添えで消える。
+    /// Whether it is **fine to delete** must be confirmed first with
+    /// [`trust_record_is_shared_with_other_profile`]. The key of a record is only `host:port` and
+    /// does not include the scheme, so if a connection with a different scheme that uses the same
+    /// host and port remains, it is deleted as collateral.
     ///
-    /// セッション限りの信頼は常に消える。保存済みの記録はファイルの更新が成功してから消える。
+    /// Trust for the session only is always removed. A saved record is removed after the file
+    /// update succeeds.
     pub fn remove(&self, host: &str, port: u16) -> Result<(), AppError> {
         self.inner.remove(host, port)
     }
 }
 
-// ─── rustls 連携（TOFU 検証器）────────────────────────────────────────────
+// ─── rustls integration (TOFU verifier) ───────────────────────────────────
 
-/// 証明書検証ポリシー。
+/// The certificate verification policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertMode {
-    /// 記録済みかつ一致する証明書のみ受理する（通常接続）。
+    /// Accepts only a certificate that is recorded and matches (a normal connection).
     Strict,
-    /// どの証明書も受理し、提示証明書と評価結果を捕捉するだけにする（TOFU プローブ）。
+    /// Accepts any certificate and only captures the presented certificate and the evaluation
+    /// result (a TOFU probe).
     CaptureOnly,
 }
 
-/// ring を crypto backend にした CryptoProvider を返す（TLS 署名検証に使う）。
+/// Returns a CryptoProvider with ring as the crypto backend (used for TLS signature verification).
 ///
-/// reqwest を `rustls-no-provider` 構成にしている都合でプロセス既定が未設定になり得るため、
-/// プロセス既定に依存せず明示的に構築する。
+/// Because reqwest is configured as `rustls-no-provider`, the process default may be unset, so it
+/// is built explicitly without depending on the process default.
 fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// 指紋 TOFU でサーバー証明書を検証する rustls の [`ServerCertVerifier`]。
+/// The rustls [`ServerCertVerifier`] that verifies the server certificate with fingerprint TOFU.
 ///
-/// 公的 CA チェーンやホスト名は検証せず（TOFU がそれを置き換える）、リーフ証明書の SHA256
-/// 指紋を [`TrustedCertsStore`] と照合する。ハンドシェイク署名（サーバーが秘密鍵を保持する
-/// 証明）は crypto provider の既定アルゴリズムで検証し、なりすましを防ぐ。
+/// It does not verify the public CA chain or the host name (TOFU replaces that), and checks the
+/// SHA256 fingerprint of the leaf certificate against [`TrustedCertsStore`]. The handshake
+/// signature (proof that the server holds the private key) is verified with the default algorithms
+/// of the crypto provider, preventing impersonation.
 #[derive(Debug)]
 pub struct TofuCertVerifier {
     store: Arc<TrustedCertsStore>,
     host: String,
     port: u16,
     mode: CertMode,
-    /// 検証中に捕捉した提示証明書と評価結果（接続後に呼び出し側が参照する）。
+    /// The presented certificate and the evaluation result captured during verification (the caller
+    /// refers to it after the connection).
     captured: Arc<Mutex<Option<CapturedCert>>>,
     provider: Arc<CryptoProvider>,
-    /// OS の信頼設定でもチェーンを検証する判定器（#1035）。`None` なら判定しない
-    /// （＝ `platform_trusted` は常に偽）。
+    /// A verifier that also verifies the chain with the OS's trust settings (#1035). If `None`, no
+    /// verification is done (= `platform_trusted` is always false).
     chain_verifier: Option<Arc<dyn ChainVerifier>>,
 }
 
@@ -224,8 +247,9 @@ impl ServerCertVerifier for TofuCertVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let fingerprint = fingerprint_of_der(end_entity.as_ref());
         let status = self.store.evaluate(&self.host, self.port, &fingerprint);
-        // OS 側の検証はここ（ハンドシェイク中）で済ませる。提示チェーンが手元にあるのは
-        // この瞬間だけで、後から判定しようとすると接続をやり直す羽目になる（#1035）。
+        // The OS-side verification is done here (during the handshake). The presented chain is at
+        // hand only at this moment, and trying to decide later would mean redoing the connection
+        // (#1035).
         let platform_trusted = self.chain_verifier.as_ref().is_some_and(|verifier| {
             let mut chain: Vec<&[u8]> = Vec::with_capacity(1 + intermediates.len());
             chain.push(end_entity.as_ref());
@@ -238,7 +262,7 @@ impl ServerCertVerifier for TofuCertVerifier {
             platform_trusted,
         });
         match self.mode {
-            // TOFU プローブはどの証明書も受理して指紋を捕捉するだけ。
+            // A TOFU probe accepts any certificate and only captures the fingerprint.
             CertMode::CaptureOnly => Ok(ServerCertVerified::assertion()),
             CertMode::Strict => match status {
                 CertStatus::Match => Ok(ServerCertVerified::assertion()),
@@ -287,16 +311,18 @@ impl ServerCertVerifier for TofuCertVerifier {
     }
 }
 
-/// 指紋 TOFU 検証器を組み込んだ rustls [`ClientConfig`] を構築する。
+/// Builds a rustls [`ClientConfig`] with the fingerprint TOFU verifier built in.
 ///
-/// 戻り値の 2 番目は、ハンドシェイク中に捕捉した提示証明書を受け取るための共有セル。
-/// 接続後に参照して TOFU ダイアログの提示内容（指紋・照合結果）に使う
-/// （[`CertMode::CaptureOnly`] のプローブでは必ず埋まる）。
+/// The second return value is a shared cell for receiving the presented certificate captured during
+/// the handshake. It is referred to after the connection and used for what the TOFU dialog shows
+/// (the fingerprint and the check result) (it is always filled in a [`CertMode::CaptureOnly`]
+/// probe).
 ///
-/// `chain_verifier` を渡すと、TOFU とは別に OS の信頼設定でも検証して結果を
-/// [`CapturedCert::platform_trusted`] に載せる（#1035）。接続の可否は変わらない。外部アプリへ
-/// URL を引き渡す経路を持つプロトコルだけが渡す（WebDAV は
-/// [`WindowsChainVerifier`](platform_trust::WindowsChainVerifier)、FTPS は `None`）。
+/// If `chain_verifier` is passed, verification is also done with the OS's trust settings,
+/// separately from TOFU, and the result is put in [`CapturedCert::platform_trusted`] (#1035).
+/// Whether the connection is allowed does not change. Only protocols that have a route to hand a
+/// URL to an external app pass it (WebDAV passes
+/// [`WindowsChainVerifier`](platform_trust::WindowsChainVerifier), FTPS passes `None`).
 pub fn build_tofu_tls_config(
     store: Arc<TrustedCertsStore>,
     host: &str,
@@ -336,13 +362,13 @@ mod tests {
 
     #[test]
     fn test_fingerprint_of_der_is_stable_uppercase_hex() {
-        // 既知ベクタ: SHA256("") = e3b0c442...。大文字 16 進・`SHA256:` 接頭。
+        // Known vector: SHA256("") = e3b0c442.... Upper-case hex, `SHA256:` prefix.
         let fp = fingerprint_of_der(b"");
         assert_eq!(
             fp,
             "SHA256:E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
         );
-        // 同じ入力なら同じ指紋、違う入力なら違う指紋。
+        // The same input gives the same fingerprint, a different input a different one.
         assert_eq!(
             fingerprint_of_der(b"cert-bytes"),
             fingerprint_of_der(b"cert-bytes")
@@ -397,8 +423,9 @@ mod tests {
 
     #[test]
     fn test_trust_record_sharing_is_decided_by_host_and_port_only() {
-        // #1329: 信頼記録のキーは scheme を含まない。編集で ftp://h:21 → ftps://h:21 と
-        // 切り替えたとき、置き換え前の削除が新しい方の記録を巻き込まないための判定。
+        // #1329: The key of a trust record does not include the scheme. This is the decision that keeps
+        // the deletion of the pre-replacement profile from taking the newer one's record along when
+        // an edit switches ftp://h:21 -> ftps://h:21.
         let plain = tofu_profile("ftp", "h", Some(21));
         let secure = tofu_profile("ftps", "h", Some(21));
         let other_port = tofu_profile("ftps", "h", Some(990));
@@ -406,25 +433,25 @@ mod tests {
 
         assert!(
             trust_record_is_shared_with_other_profile(&[plain.clone(), secure], &plain),
-            "同じ host:port の別スキームが残るなら共有している"
+            "it is shared if a different scheme with the same host:port remains"
         );
         assert!(
             !trust_record_is_shared_with_other_profile(std::slice::from_ref(&plain), &plain),
-            "自分しかいなければ共有していない"
+            "it is not shared if there is only itself"
         );
         assert!(
             !trust_record_is_shared_with_other_profile(&[plain.clone(), other_port], &plain),
-            "ポートが違えば別のキー"
+            "a different port is a different key"
         );
         assert!(
             !trust_record_is_shared_with_other_profile(&[plain.clone(), other_host], &plain),
-            "ホストが違えば別のキー"
+            "a different host is a different key"
         );
     }
 
     #[test]
     fn test_port_disambiguates_host() {
-        // 同一ホストでも別ポートは別サービス。証明書を共有しない。
+        // A different port on the same host is a different service. The certificate is not shared.
         let (_d, store) = temp_store();
         store.insert("example.com", 21, "SHA256:AAA").unwrap();
         assert_eq!(
@@ -452,7 +479,7 @@ mod tests {
     fn test_insert_overwrites_on_accepted_cert_change() {
         let (_d, store) = temp_store();
         store.insert("host", 21, "SHA256:OLD").unwrap();
-        // 明示的な証明書更新（UI が警告のうえ受理した場合）。
+        // An explicit certificate renewal (the case where the UI accepted it after a warning).
         store.insert("host", 21, "SHA256:NEW").unwrap();
         assert_eq!(store.evaluate("host", 21, "SHA256:NEW"), CertStatus::Match);
     }
@@ -463,19 +490,20 @@ mod tests {
         store.insert("host", 21, "SHA256:ABC").unwrap();
         store.remove("host", 21).unwrap();
         assert_eq!(store.evaluate("host", 21, "SHA256:ABC"), CertStatus::New);
-        // 存在しないサーバーの削除は何もしない（エラーにしない）。
+        // Deleting a server that does not exist does nothing (it is not made an error).
         store.remove("host", 21).unwrap();
     }
 
     #[test]
     fn test_for_scheme_uses_separate_files_per_scheme() {
-        // FTPS と WebDAV(HTTPS) で信頼ストアを分離する（同一ホストでも別サービス）。
+        // The trust stores of FTPS and WebDAV (HTTPS) are separated (separate services even on the
+        // same host).
         let ftp = TrustedCertsStore::for_scheme("ftp");
         let webdav = TrustedCertsStore::for_scheme("webdav");
         assert_ne!(ftp.inner.file_path(), webdav.inner.file_path());
         assert!(
             ftp.inner.file_path().ends_with("ftp_trusted_certs.json"),
-            "既存 FTP 信頼記録を引き継ぐため従来のファイル名を保つ: {:?}",
+            "the previous file name is kept to carry over existing FTP trust records: {:?}",
             ftp.inner.file_path()
         );
         assert!(
@@ -488,14 +516,15 @@ mod tests {
 
     #[test]
     fn test_build_tofu_tls_config_constructs() {
-        // build_tofu_tls_config が期待する「ring provider が安全既定バージョンを持つ」不変条件。
+        // The invariant that build_tofu_tls_config expects: "the ring provider has the safe default
+        // versions".
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(TrustedCertsStore::with_path(
             dir.path().join("trusted_certs.json"),
         ));
         let (_config, captured) =
             build_tofu_tls_config(store, "example.com", 443, CertMode::CaptureOnly, None);
-        // ハンドシェイク前は未捕捉。
+        // Not captured before the handshake.
         assert!(captured.lock().unwrap().is_none());
     }
 
@@ -505,9 +534,10 @@ mod tests {
         assert!(!verifier.supported_verify_schemes().is_empty());
     }
 
-    // ─── OS 信頼判定の捕捉（#1035）──────────────────────────────────────
+    // ─── Capturing the OS trust verdict (#1035) ──────────────────────────
 
-    /// 常に決まった答えを返す [`ChainVerifier`]。Win32 を呼ばずに捕捉経路だけを検証する。
+    /// A [`ChainVerifier`] that always returns a fixed answer. Verifies only the capture route
+    /// without calling Win32.
     #[derive(Debug)]
     struct FixedChainVerifier(bool);
 
@@ -535,7 +565,7 @@ mod tests {
         }
     }
 
-    /// ハンドシェイクを 1 回通し、捕捉された [`CapturedCert`] を返す。
+    /// Runs one handshake and returns the captured [`CapturedCert`].
     fn capture_through_handshake(verifier: &TofuCertVerifier) -> CapturedCert {
         verifier
             .verify_server_cert(
@@ -545,18 +575,19 @@ mod tests {
                 &[],
                 UnixTime::now(),
             )
-            .expect("CaptureOnly はどの証明書も受理する");
+            .expect("CaptureOnly accepts any certificate");
         verifier
             .captured
             .lock()
             .unwrap()
             .clone()
-            .expect("ハンドシェイクで捕捉される")
+            .expect("it is captured in the handshake")
     }
 
     #[test]
     fn test_platform_trust_is_captured_during_handshake() {
-        // 判定器が真を返せば platform_trusted も真。TOFU の照合結果（未知 = New）とは独立。
+        // If the verifier returns true, platform_trusted is also true. Independent of the TOFU
+        // check result (unknown = New).
         let verifier = verifier_with_chain_verifier(
             CertMode::CaptureOnly,
             Some(Arc::new(FixedChainVerifier(true))),
@@ -577,7 +608,7 @@ mod tests {
 
     #[test]
     fn test_platform_trust_is_false_without_a_chain_verifier() {
-        // 判定器を渡さないプロトコル（FTPS）は「判定していない」＝偽に倒す。
+        // A protocol that passes no verifier (FTPS) is "not judged" = falls to false.
         let verifier = verifier_with_chain_verifier(CertMode::CaptureOnly, None);
         assert!(!capture_through_handshake(&verifier).platform_trusted);
     }
@@ -602,11 +633,11 @@ mod tests {
             Some(StoreLoadProblem::Preserved(backup.clone()))
         );
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
-        // 記録が読めなかったので b は未知として扱われる。
+        // The records could not be read, so b is treated as unknown.
         assert_eq!(store.evaluate("b", 21, "SHA256:bbb"), CertStatus::New);
 
         store.insert("c", 21, "SHA256:ccc").unwrap();
-        // 退避した原本は a と b を含む壊れた JSON のまま残る。
+        // The set-aside original stays as the broken JSON that contains a and b.
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
     }
 
@@ -615,7 +646,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trusted_certs.json");
         std::fs::write(&path, b"{not valid json").unwrap();
-        // 退避先の名前を全部ディレクトリで塞いで、退避を失敗させる。
+        // Block every set-aside destination name with a directory, so that setting aside fails.
         crate::infrastructure::json_file::block_all_backups(&path);
 
         let store = TrustedCertsStore::with_path(path.clone());
@@ -638,7 +669,8 @@ mod tests {
         );
         store.insert("c", 21, "SHA256:ccc").unwrap();
 
-        // 本体は正しい JSON に置き換わったが、退避が残る間は問題として報告し続ける。
+        // The main file was replaced with correct JSON, but while the set-aside copy remains it
+        // keeps being reported as a problem.
         let reloaded = TrustedCertsStore::with_path(path.clone());
         assert_eq!(
             reloaded.load_problem(),
@@ -660,10 +692,11 @@ mod tests {
 
         let store = TrustedCertsStore::with_path(path.clone());
         assert_eq!(store.load_problem(), Some(StoreLoadProblem::NotWritable));
-        // 拒否された insert はメモリにも残らない（#2876）。
+        // A rejected insert does not remain in memory either (#2876).
         assert!(store.insert("c", 21, "SHA256:ccc").is_err());
         assert!(store.get("c", 21).is_none());
-        // セッション限りの信頼は入り、remove はファイルを書けず Err でも、その分は消える。
+        // Trust for the session only goes in, and even though remove cannot write the file and
+        // returns Err, that share is removed.
         store.trust_for_session("c", 21, "SHA256:ccc");
         assert!(store.get("c", 21).is_some());
         assert!(store.remove("c", 21).is_err());

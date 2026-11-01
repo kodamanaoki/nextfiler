@@ -1,19 +1,20 @@
-//! FTP / FTPS プロバイダー（#871）。接続型 FS 基盤（#890）の
-//! [`ConnectionProvider`] を suppaftp（同期・rustls-ring）で実装する。
+//! FTP / FTPS provider (#871). Implements the [`ConnectionProvider`] of the connection file system
+//! base (#890) with suppaftp (synchronous, rustls-ring).
 //!
-//! `ftp://`（平文）と `ftps://`（Explicit TLS）を単一プロバイダーで扱い、TLS 昇格の要否は
-//! 接続プロファイルの `scheme`（`"ftp"` / `"ftps"`）で判定する。FTPS の証明書は指紋 TOFU
-//! （[`crate::infrastructure::cert_tofu`]）で検証する。suppaftp は同期のため tokio ランタイムは挟まない。
+//! A single provider handles `ftp://` (plain text) and `ftps://` (Explicit TLS), and whether a TLS
+//! upgrade is needed is decided by the `scheme` of the connection profile (`"ftp"` / `"ftps"`).
+//! The FTPS certificate is verified by fingerprint TOFU ([`crate::infrastructure::cert_tofu`]).
+//! suppaftp is synchronous, so no tokio runtime is interposed.
 //!
-//! # ネイティブ転送を opt-in しない理由
+//! # Why native transfer is not opted into
 //!
-//! 素の FTP プロトコルにはサーバーサイド copy が無く、
-//! [`supports_native_transfer`](ConnectionProvider::supports_native_transfer) の opt-in には
-//! `copy_one` と `move_one` の**双方**の実装が要る。そのため既定（`false`）のままとし、同一
-//! サーバー内の copy/move は共通層のクロス FS ストリーミング（copy=download+upload、
-//! move=copy+delete）へフォールバックさせる。単一項目の改名（F2）はサーバーサイドの
-//! [`rename`](ConnectionProvider::rename)（RNFR/RNTO）で高速に行える。同一サーバー move の
-//! RNFR/RNTO ネイティブ最適化は後続 Issue で検討する。
+//! The bare FTP protocol has no server-side copy, and opting into
+//! [`supports_native_transfer`](ConnectionProvider::supports_native_transfer) requires
+//! implementing **both** `copy_one` and `move_one`. So it stays at the default (`false`), and
+//! copy/move within the same server falls back to the cross-FS streaming of the common layer
+//! (copy = download + upload, move = copy + delete). Renaming a single item (F2) can be done fast
+//! with the server-side [`rename`](ConnectionProvider::rename) (RNFR/RNTO). A native RNFR/RNTO
+//! optimization of same-server move will be considered in a follow-up Issue.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_provider::{ConnectionProvider, SessionLease};
@@ -34,21 +35,21 @@ use std::time::Duration;
 use suppaftp::list::{File as FtpFile, ListParser};
 use suppaftp::{FtpError, Status};
 
-/// FTP の既定ポート（制御接続。Explicit FTPS も同じ 21）。
+/// The default FTP port (control connection; Explicit FTPS uses the same 21).
 pub const FTP_DEFAULT_PORT: u16 = 21;
 
-/// [`ConnectionProvider`] の FTP / FTPS 実装。
+/// The FTP / FTPS implementation of [`ConnectionProvider`].
 pub struct FtpProvider {
-    /// FTPS のサーバー証明書 TOFU に使う信頼ストア。
+    /// The trust store used for the TOFU of the FTPS server certificate.
     trusted_certs: Arc<TrustedCertsStore>,
-    /// 接続確立のタイムアウト。
+    /// Timeout for connection establishment.
     connect_timeout: Duration,
-    /// 各操作（read/write）のタイムアウト。
+    /// Timeout of each operation (read/write).
     op_timeout: Duration,
 }
 
 impl FtpProvider {
-    /// 信頼ストアとタイムアウトからプロバイダーを構築する。
+    /// Builds a provider from a trust store and timeouts.
     pub fn new(
         trusted_certs: Arc<TrustedCertsStore>,
         connect_timeout: Duration,
@@ -61,17 +62,20 @@ impl FtpProvider {
         }
     }
 
-    /// プロファイルが FTPS（`scheme == "ftps"`）かを返す。
+    /// Returns whether the profile is FTPS (`scheme == "ftps"`).
     fn is_secure(profile: &ConnectionProfile) -> bool {
         profile.scheme.eq_ignore_ascii_case("ftps")
     }
 
-    /// 資格情報を事前検証する: 1 本接続して認証まで通し、成功なら即座に切断する。
+    /// Pre-verifies the credential: connects once, goes through authentication, and disconnects
+    /// immediately on success.
     ///
-    /// 遅延接続の [`FileSystem`](crate::domain::file_system::FileSystem) は資格情報が誤っていても
-    /// この時点では失敗せず、背景の初回列挙で初めて認証エラーになる。接続ダイアログのフローでは
-    /// register の**前に**本関数で確かめ、失敗ならユーザーへ即時に提示して保存・キャッシュを回避する。
-    /// FTPS は事前に [`trust_cert`](TrustedCertsStore::insert) 済みであること（TOFU 受理後に呼ぶ）。
+    /// A lazily connected [`FileSystem`](crate::domain::file_system::FileSystem) does not fail at
+    /// this point even if the credential is wrong, and only becomes an authentication error in the
+    /// background first listing. In the connection dialog flow this function checks **before**
+    /// register, and on failure presents it to the user immediately, avoiding saving and caching.
+    /// For FTPS, [`trust_cert`](TrustedCertsStore::insert) must already be done (call after the
+    /// TOFU acceptance).
     pub fn validate_connection(
         &self,
         profile: &ConnectionProfile,
@@ -92,12 +96,13 @@ impl FtpProvider {
             CertMode::Strict,
             true,
         )?;
-        // 認証まで通ったので即座に切断する（best-effort）。
+        // Authentication went through, so disconnect immediately (best-effort).
         session.quit();
         Ok(())
     }
 
-    /// FTPS の TOFU プローブ: サーバー証明書の指紋を捕捉して返す（UI の受理判断用）。
+    /// FTPS TOFU probe: captures and returns the fingerprint of the server certificate (for the
+    /// UI's acceptance decision).
     pub fn probe_cert(&self, host: &str, port: u16) -> Result<CapturedCert, AppError> {
         probe_cert(
             host,
@@ -108,11 +113,12 @@ impl FtpProvider {
         )
     }
 
-    /// `path` の 1 項目のメタデータを、親ディレクトリの列挙から引く。
+    /// Looks up the metadata of one item at `path` from the listing of its parent directory.
     ///
-    /// FTP には単一項目 stat コマンドが無い（`SIZE` はファイル限定、`MDTM` も同様）。親を LIST
-    /// して名前一致する項目を返す。ルート `/` は合成のディレクトリ項目を返す。一覧の照合と
-    /// 「無い」「分からない」の振り分けは [`stat_from_listing`]。
+    /// FTP has no single-item stat command (`SIZE` is files only, and so is `MDTM`). It LISTs the
+    /// parent and returns the item whose name matches. The root `/` returns a synthesized
+    /// directory item. The matching against the listing and the sorting into "does not exist" /
+    /// "unknown" is done by [`stat_from_listing`].
     fn stat_via_parent(&self, session: &FtpSession, path: &Path) -> Result<FileItem, AppError> {
         let remote = to_remote_path(path);
         if remote == "/" {
@@ -131,25 +137,30 @@ impl FtpProvider {
     }
 }
 
-/// 親 `parent` の LIST 応答 `lines` から `remote` の項目を引く（[`FtpProvider::stat_via_parent`]
-/// の照合部。純関数にしてあるのはモックの FTP サーバー無しで振り分けを固定するため）。
+/// Looks up the item `remote` from the LIST reply `lines` of the parent `parent` (the matching
+/// part of [`FtpProvider::stat_via_parent`]; it is a pure function so that the sorting can be
+/// pinned down without a mock FTP server).
 ///
-/// 名前一致する行があれば `Ok`。無いときは、**解析できない行が 1 行でもあれば
-/// [`AppError::Io`]（分からない）**、全行が解析できたときだけ [`AppError::PathNotFound`]
-/// （確かに無い）にする（#2162）。`PathNotFound` は `try_exists` が `Ok(false)` に写す唯一の
-/// 種別で、タグ掃除の恒久削除（`is_confirmed_missing`）と表示中フォルダーの消滅判定
-/// （`presence_from_app_error`）の根拠になる。非標準の LIST 形式を返すサーバー、あるいは
-/// 一部の行だけ `parse_list_line` が受け付けないサーバーで、その行を黙って飛ばして「無い」と
-/// 表明すると、実在する `ftp://` のキーが掃除される。
+/// If a line matches the name, `Ok`. If none does, **if even one line could not be parsed it is
+/// [`AppError::Io`] (unknown)**, and only when every line could be parsed is it
+/// [`AppError::PathNotFound`] (definitely does not exist) (#2162). `PathNotFound` is the only kind
+/// that `try_exists` maps to `Ok(false)`, and it is the basis for the permanent deletion of the
+/// tag cleanup (`is_confirmed_missing`) and for the vanishing decision of the displayed folder
+/// (`presence_from_app_error`). On a server that returns a non-standard LIST format, or one where
+/// only some lines are not accepted by `parse_list_line`, silently skipping such a line and
+/// asserting "does not exist" would clean up the key of an `ftp://` item that really exists.
 ///
-/// `ls -l` を素通しするサーバー（busybox ftpd 等）が先頭に出す要約行 `total N` は、**同じ一覧に
-/// POSIX 形式の行が 1 つでもあるときだけ**非エントリ行として除外する（[`is_ls_total_header`]）。
-/// 無条件に除外すると、裸の名前だけを返すサーバーで `total 12` という実在ファイルが唯一の
-/// 行のとき、それを要約行として捨てて `PathNotFound` を返してしまう（防ぐはずの掃除が再発）。
-/// 逆に要約行を解析不能に数えると、busybox 系では不在の stat が**常に** `Io` になり掃除も
-/// 消滅判定も永久に効かなくなる。POSIX 行を伴わない `total N` だけの一覧（`ls -l` の空
-/// ディレクトリか、裸の名前の `total 12` か）は区別できないので「分からない」側に数える。
-/// 空白だけの行は常に無視する。
+/// The summary line `total N` that a server passing `ls -l` through (busybox ftpd, etc.) emits at
+/// the top is excluded as a non-entry line **only when the same listing has at least one
+/// POSIX-format line** ([`is_ls_total_header`]). If it were excluded unconditionally, then on a
+/// server that returns only bare names, when an item that really exists named `total 12` is the
+/// only line, it would be thrown away as a summary line and `PathNotFound` returned (the cleanup
+/// that this is meant to prevent would recur). Conversely, counting the summary line as
+/// unparsable would make the stat of an absent item **always** `Io` on busybox-like servers, and
+/// neither the cleanup nor the vanishing decision would ever take effect. A listing of only a
+/// `total N` without POSIX lines (an empty directory of `ls -l`, or a bare-name `total 12`)
+/// cannot be told apart, so it is counted on the "unknown" side. Whitespace-only lines are always
+/// ignored.
 fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<FileItem, AppError> {
     let target_name = base_name(remote);
     let mut unparsable = 0usize;
@@ -169,8 +180,9 @@ fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<F
             None if line.trim().is_empty() => {}
             None if index == 0 && is_ls_total_header(line) => ls_total_header = true,
             None => {
-                // 生の行を残す。`list_dir` も同じ行を無言で捨てるので、ここで記録しないと
-                // どのサーバーのどの行形式が `parse_list_line` を通らないのか後から分からない。
+                // Leave the raw line. `list_dir` also silently discards the same line, so without
+                // recording it here we could not tell afterwards which line format of which server
+                // does not pass `parse_list_line`.
                 log::warn!("FTP LIST of {parent}: unparsable line {line:?}");
                 unparsable += 1;
             }
@@ -195,8 +207,9 @@ fn stat_from_listing(lines: Vec<String>, parent: &str, remote: &str) -> Result<F
     Err(AppError::PathNotFound(remote.to_string()))
 }
 
-/// `ls -l` の先頭要約 `total N` の形か。形だけの判定で、要約行として扱ってよいかは
-/// [`stat_from_listing`] が一覧全体（POSIX 行の有無）から決める。
+/// Whether it has the shape of the leading summary `total N` of `ls -l`. This judges only the
+/// shape; whether it may be treated as a summary line is decided by [`stat_from_listing`] from the
+/// whole listing (the presence of POSIX lines).
 fn is_ls_total_header(line: &str) -> bool {
     line.trim()
         .strip_prefix("total ")
@@ -207,7 +220,7 @@ impl ConnectionProvider for FtpProvider {
     type Session = FtpSession;
 
     fn scheme(&self) -> &str {
-        // 単一プロバイダーで ftp/ftps を扱う。基底スキーム名を返す（情報用途）。
+        // A single provider handles ftp/ftps. Return the base scheme name (for information).
         "ftp"
     }
 
@@ -224,7 +237,8 @@ impl ConnectionProvider for FtpProvider {
         let host = &profile.host;
         let port = profile.port.unwrap_or(FTP_DEFAULT_PORT);
         let user = profile.username.as_deref().unwrap_or("");
-        // 接続確立には呼び出し側指定の timeout を、各操作には provider の op_timeout を使う。
+        // Use the caller-specified timeout for connection establishment, and the provider's
+        // op_timeout for each operation.
         let (session, _cert) = establish(
             host,
             port,
@@ -240,8 +254,9 @@ impl ConnectionProvider for FtpProvider {
         Ok(session)
     }
 
-    /// 応答を途中まで読んで止まった失敗（[`FtpSession::run`]）のあとのセッションは、制御接続の
-    /// 応答の同期がずれているので、プールへ戻さず閉じさせる（#2908）。
+    /// A session after a failure that stopped partway through reading a reply
+    /// ([`FtpSession::run`]) has the reply synchronization of its control connection out of step,
+    /// so it is closed instead of being returned to the pool (#2908).
     fn is_reusable(&self, session: &Self::Session) -> bool {
         !session.is_broken()
     }
@@ -283,8 +298,9 @@ impl ConnectionProvider for FtpProvider {
         base_name: &str,
     ) -> Result<PathBuf, AppError> {
         let full = join_remote(&to_remote_path(parent), base_name);
-        // FTP に touch は無いため、空バイト列を STOR して空ファイルを作る（既存なら切り詰め）。
-        // `put_file` は空のリーダーだと 1 度も書かず、FTPS で完了応答を 30 秒待つ（#2901）。
+        // FTP has no touch, so STOR an empty byte sequence to create an empty file (truncating if
+        // it exists). With an empty reader `put_file` never writes even once, and on FTPS waits 30
+        // seconds for the completion reply (#2901).
         session
             .run(|ftp| ftp.put_with_stream(&full).and_then(finish_upload))
             .map_err(map_ftp_error)?;
@@ -309,8 +325,8 @@ impl ConnectionProvider for FtpProvider {
         delete_recursive(session, &remote)
     }
 
-    /// `RMD` は主要サーバー（vsftpd / ProFTPD / pyftpdlib / IIS）が `rmdir(2)` 相当で、空でないと
-    /// 550 を返す（#2029）。
+    /// `RMD` on the major servers (vsftpd / ProFTPD / pyftpdlib / IIS) is equivalent to `rmdir(2)`,
+    /// and returns 550 if the directory is not empty (#2029).
     fn remove_empty_dir(
         &self,
         session: &Self::Session,
@@ -331,8 +347,9 @@ impl ConnectionProvider for FtpProvider {
     ) -> Result<(), AppError> {
         let remote = to_remote_path(path);
         let stamp = to_mfmt_timestamp(mtime)?;
-        // `MFMT`（RFC 3659 の草案由来・任意拡張）。suppaftp はコマンドを持たないので
-        // `custom_command` で直接送る。成功応答は 213（`213 Modify=<stamp>; <path>`）。
+        // `MFMT` (derived from a draft of RFC 3659; an optional extension). suppaftp has no such
+        // command, so send it directly with `custom_command`. The success reply is 213
+        // (`213 Modify=<stamp>; <path>`).
         session
             .run(|ftp| ftp.custom_command(format!("MFMT {stamp} {remote}"), &[Status::File]))
             .map(|_| ())
@@ -340,20 +357,22 @@ impl ConnectionProvider for FtpProvider {
     }
 
     fn timestamp_change_support(&self) -> TimestampSupport {
-        // FTP に持てるのは更新日時だけ（`MFMT`。作成/アクセス日時のコマンドは無い）ので
-        // `ModifiedOnly`（#1828）。
+        // FTP can hold only the modified time (`MFMT`; there is no command for creation / access
+        // times), so `ModifiedOnly` (#1828).
         //
-        // **`MFMT` は任意拡張**で、受け付けるかはサーバー次第。実測（#1828）:
+        // **`MFMT` is an optional extension**, and whether it is accepted depends on the server.
+        // Measured (#1828):
         //
-        // - vsftpd（alpine, `delfer/alpine-ftp-server`）… `FEAT` に `MFMT` が無く `500 Unknown
-        //   command.`。ファイルにもディレクトリにも効かない。
-        // - pyftpdlib … ファイルは通り、値も読み戻せる。**ディレクトリは `550 ... is not
-        //   retrievable`** で拒む。
+        // - vsftpd (alpine, `delfer/alpine-ftp-server`) … `FEAT` has no `MFMT`, and it replies
+        //   `500 Unknown command.`. It has no effect on files or directories.
+        // - pyftpdlib … files go through, and the value can be read back. **Directories are
+        //   rejected with `550 ... is not retrievable`**.
         //
-        // それでも `None` を宣言しないのは、`None` にすると対応サーバーでも入口ごと閉じて
-        // しまうため——サーバーが受け付けるかは実際に送るまで分からない。失敗は
-        // [`map_mfmt_error`] が返す（#939 のダイアログは失敗として報告し、#1486 のフォルダー
-        // 日時保持はベストエフォートなので warn ログに落ちる）。
+        // The reason for still not declaring `None` is that `None` would close the entry point
+        // altogether even for servers that support it — whether a server accepts it is not known
+        // until it is actually sent. The failure is returned by [`map_mfmt_error`] (the dialog of
+        // #939 reports it as a failure, and the folder time preservation of #1486 is best-effort,
+        // so it falls to a warn log).
         TimestampSupport::ModifiedOnly
     }
 
@@ -392,7 +411,7 @@ impl ConnectionProvider for FtpProvider {
     }
 
     fn finalize_listing(&self, items: &mut Vec<FileItem>) {
-        // フォルダー優先＋名前昇順（大文字小文字無視）。
+        // Folders first, then name ascending (case-insensitive).
         items.sort_by(|a, b| {
             b.is_dir()
                 .cmp(&a.is_dir())
@@ -401,23 +420,24 @@ impl ConnectionProvider for FtpProvider {
     }
 }
 
-/// LIST の生の行ベクタを取得する（`stat`・`delete_recursive` からも使う）。
+/// Gets the vector of raw LIST lines (also used by `stat` and `delete_recursive`).
 fn list_dir_raw(session: &FtpSession, dir: &str) -> Result<Vec<String>, AppError> {
     session
         .run(|ftp| ftp.list(Some(dir)))
         .map_err(map_ftp_error)
 }
 
-/// LIST の 1 行を [`FtpFile`] へ解析する。POSIX（`ls -l`）を優先し、失敗したら DOS 形式を試す。
-/// どちらでも解析できなければ `None`。列挙（`list_dir`）と再帰削除は `None` の行を飛ばすが、
-/// `stat` は「無い」を表明する根拠が要るので数える（[`stat_from_listing`]、#2162）。
+/// Parses one LIST line into an [`FtpFile`]. POSIX (`ls -l`) is preferred, and if it fails the DOS
+/// format is tried. `None` if neither can parse it. Listing (`list_dir`) and recursive deletion
+/// skip `None` lines, but `stat` needs grounds to assert "does not exist", so it counts them
+/// ([`stat_from_listing`], #2162).
 fn parse_list_line(line: &str) -> Option<FtpFile> {
     ListParser::parse_posix(line)
         .or_else(|_| ListParser::parse_dos(line))
         .ok()
 }
 
-/// [`FtpFile`] とサーバー上の絶対パスから [`FileItem`] を作る。
+/// Builds a [`FileItem`] from an [`FtpFile`] and the absolute path on the server.
 fn to_file_item(file: &FtpFile, remote_path: &str) -> FileItem {
     let file_type = if file.is_directory() {
         FileType::Directory
@@ -436,25 +456,27 @@ fn to_file_item(file: &FtpFile, remote_path: &str) -> FileItem {
     )
 }
 
-/// `path` を再帰削除する（ファイルは `DELE`、ディレクトリは配下を先に消してから `RMD`）。
+/// Recursively deletes `path` (`DELE` for a file; for a directory, delete the contents first and
+/// then `RMD`).
 ///
-/// 種別は **`DELE` を先に試す**方式で判定する。`DELE` はファイルなら成功し、ディレクトリなら
-/// 実質すべてのサーバーで 550 を返すため、失敗時にディレクトリとして再帰削除へフォールバックする。
-/// 「`LIST <path>` が成功したらディレクトリ」という判定は使えない: vsftpd / proftpd 等は
-/// `LIST <regular_file>` にそのファイル自身の行を返すため、ファイルをディレクトリと誤認して
-/// 削除に失敗する。
+/// The kind is decided by **trying `DELE` first**. `DELE` succeeds for a file and returns 550 on
+/// effectively every server for a directory, so on failure it falls back to recursive deletion as
+/// a directory. The decision "it is a directory if `LIST <path>` succeeds" cannot be used: vsftpd /
+/// proftpd and others return the file's own line for `LIST <regular_file>`, so a file would be
+/// mistaken for a directory and the deletion would fail.
 fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> {
-    // まず DELE（ファイル削除）を試す。成功すればファイルだった。
+    // Try DELE (file deletion) first. If it succeeds it was a file.
     match session.run(|ftp| ftp.rm(remote)) {
         Ok(()) => return Ok(()),
-        // セッションが壊れた失敗（応答を途中まで読んで止まった・接続の異常）は、ディレクトリの
-        // 合図ではない。LIST へ進むと `run` の `NotConnected` が返り、元の原因が消えるので、
-        // ここで元のエラーを返す（#2908）。
+        // A failure that broke the session (stopped partway through reading a reply, a connection
+        // abnormality) is not a sign of a directory. Going on to LIST would return `run`'s
+        // `NotConnected` and lose the original cause, so return the original error here (#2908).
         Err(e) if session.is_broken() => return Err(map_ftp_error(e)),
         Err(_) => {}
     }
-    // DELE 失敗＝ディレクトリ（またはアクセス不可）。配下を列挙して再帰削除し、最後に RMD する。
-    // ここで LIST が失敗する場合は真のエラー（存在しない・権限不足）なので伝播する。
+    // DELE failed = a directory (or inaccessible). List the contents, delete them recursively, and
+    // finally RMD. If LIST fails here it is a true error (nonexistent, insufficient permission),
+    // so propagate it.
     let lines = session
         .run(|ftp| ftp.list(Some(remote)))
         .map_err(map_ftp_error)?;
@@ -471,29 +493,33 @@ fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> 
     session.run(|ftp| ftp.rmdir(remote)).map_err(map_ftp_error)
 }
 
-/// `&Path`（サーバー上の絶対パス）を FTP が使う `/` 区切りの文字列へ変換する。
-/// Windows で `PathBuf` 経由に `\` が混ざっても `/` へ正規化し、空なら root `/` にする。
+/// Converts a `&Path` (an absolute path on the server) into the `/`-separated string that FTP
+/// uses. Even if `\` gets mixed in via `PathBuf` on Windows, it is normalized to `/`, and an empty
+/// path becomes root `/`.
 ///
-/// # 呼び出し規約
+/// # Calling convention
 ///
-/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のサーバー絶対パス**（`/pub/example`）で
-/// あって、正規 URL（`ftp://user@host:21/pub/example`）ではない。本関数は区切りを揃えるだけ
-/// なので、URL を渡されても**それらしいサーバーパスに化けてしまう**。そこで規約違反を
-/// [`debug_assert_server_path`] で検出して鳴らす（経緯は同関数のモジュール doc を参照）。
+/// What is passed is **a server absolute path derived from `VirtualPath::fs_boundary_path()`**
+/// (`/pub/example`), not a canonical URL (`ftp://user@host:21/pub/example`). This function only
+/// aligns the separators, so even if a URL is passed it **turns into a plausible-looking server
+/// path**. So a violation of the convention is detected and sounded by
+/// [`debug_assert_server_path`] (see the module doc of that function for the background).
 fn to_remote_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("FTP", &s);
     if s.is_empty() { "/".to_string() } else { s }
 }
 
-/// `MFMT` の日時引数（`YYYYMMDDHHMMSS`・**UTC**）を組む（#1828）。
+/// Builds the date-time argument of `MFMT` (`YYYYMMDDHHMMSS`, **UTC**) (#1828).
 ///
-/// RFC 3659 の時刻表現は GMT 固定で、ローカル時刻を送るとサーバーがずれた値を書き込む。
-/// 秒未満は表現できないので切り捨てる（`MFMT` の粒度が秒のため）。
+/// The time representation of RFC 3659 is fixed to GMT, and sending local time makes the server
+/// write a shifted value. Sub-second parts cannot be represented, so they are truncated (the
+/// granularity of `MFMT` is seconds).
 fn to_mfmt_timestamp(mtime: std::time::SystemTime) -> Result<String, AppError> {
     let secs = match mtime.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).ok(),
-        // 1970 年より前。`Err` の持つ差分は「エポックまでの長さ」なので符号を反転する。
+        // Before 1970. The difference an `Err` carries is "the length up to the epoch", so flip the
+        // sign.
         Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
     };
     let stamp = secs
@@ -507,12 +533,13 @@ fn to_mfmt_timestamp(mtime: std::time::SystemTime) -> Result<String, AppError> {
     Ok(stamp.format("%Y%m%d%H%M%S").to_string())
 }
 
-/// `MFMT` の失敗を写像する（#1828）。
+/// Maps a failure of `MFMT` (#1828).
 ///
-/// **未対応（500 / 502 / 504）は [`AppError::Unsupported`]** にする。`MFMT` は任意拡張で、
-/// 「このサーバーは日時を変えられない」は経路の失敗ではなく能力の不在だから。応答本文は
-/// `Unsupported` に載らないので、切り分けのためにここでログへ残す。それ以外（550 の権限不足・
-/// ディレクトリ拒否など）は通常の写像に委ねる。
+/// **Unsupported (500 / 502 / 504) becomes [`AppError::Unsupported`]**. `MFMT` is an optional
+/// extension, and "this server cannot change the time" is not a failure of the route but an
+/// absence of capability. The reply body does not ride on `Unsupported`, so it is left in the log
+/// here for diagnosis. Anything else (550 insufficient permission, directory rejection, etc.) is
+/// left to the ordinary mapping.
 fn map_mfmt_error(remote: &str, error: FtpError) -> AppError {
     if let FtpError::UnexpectedResponse(resp) = &error
         && matches!(
@@ -530,7 +557,7 @@ fn map_mfmt_error(remote: &str, error: FtpError) -> AppError {
     map_ftp_error(error)
 }
 
-/// ディレクトリパスと子名を `/` で連結する（重複スラッシュを作らない）。
+/// Joins a directory path and a child name with `/` (does not create duplicate slashes).
 fn join_remote(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
@@ -539,7 +566,7 @@ fn join_remote(dir: &str, name: &str) -> String {
     }
 }
 
-/// サーバーパスの末尾要素（表示名）を返す。root `/` は `/` を返す。
+/// Returns the last element (display name) of a server path. The root `/` returns `/`.
 fn base_name(remote: &str) -> String {
     let trimmed = remote.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -549,7 +576,8 @@ fn base_name(remote: &str) -> String {
     }
 }
 
-/// サーバーパスの親ディレクトリを返す（`rename` の宛先組み立て・`stat` 用）。
+/// Returns the parent directory of a server path (for assembling the destination of `rename`, and
+/// for `stat`).
 fn parent_remote(remote: &str) -> String {
     let trimmed = remote.trim_end_matches('/');
     match trimmed.rfind('/') {
@@ -570,20 +598,22 @@ mod tests {
         assert_eq!(to_remote_path(Path::new("")), "/");
     }
 
-    /// 呼び出し規約（#963）: 正規 URL を渡されたらデバッグビルドで落ちる。コントローラーが
-    /// `fs_boundary_path()` ではなく `to_path_buf()` を渡した取り違えを、サーバーのエラーでは
-    /// なくここで検出するため。リリースでは `log::warn!` のみで続行する。
+    /// Calling convention (#963): passing a canonical URL panics in debug builds. This is to detect
+    /// here, rather than through a server error, the mix-up where a controller passed
+    /// `to_path_buf()` instead of `fs_boundary_path()`. In release it only does `log::warn!` and
+    /// continues.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "正規 URL が渡された")]
+    #[should_panic(expected = "a canonical URL was passed")]
     fn test_to_remote_path_rejects_canonical_url() {
         let _ = to_remote_path(Path::new("ftp://demo@test.rebex.net:21/pub"));
     }
 
-    /// FTP は更新日時だけ変えられる（`MFMT`）と宣言する（#1828）。
+    /// Declares that FTP can change only the modified time (`MFMT`) (#1828).
     ///
-    /// `None` へ戻すと #939 のダイアログが日時欄ごと閉じ、#1486 のフォルダー日時保持は宛先が
-    /// FTP のとき黙って何もしなくなる。実装（`update_modified_time`）と対で固定する。
+    /// Going back to `None` would close the whole date-time field of the dialog of #939, and the
+    /// folder time preservation of #1486 would silently do nothing when the destination is FTP.
+    /// Pinned together with the implementation (`update_modified_time`).
     #[test]
     fn test_timestamp_change_support_is_modified_only_for_ftp() {
         let provider = FtpProvider::new(
@@ -599,8 +629,9 @@ mod tests {
         );
     }
 
-    /// FTP の空 STOR は既存を切り詰めるので、排他的作成を宣言してはならない（#2627）。
-    /// `true` にするとチェックサム作成が FTP でも有効になり、同名の既存ファイルを空にしうる。
+    /// An empty STOR on FTP truncates an existing file, so it must not declare exclusive creation
+    /// (#2627). Making it `true` would enable checksum creation on FTP too, which could empty an
+    /// existing file of the same name.
     #[test]
     fn ftp_does_not_declare_exclusive_create() {
         let provider = FtpProvider::new(
@@ -613,39 +644,43 @@ mod tests {
         assert!(!provider.supports_exclusive_create());
     }
 
-    /// `MFMT` の日時は **UTC**（RFC 3659 の時刻表現は GMT 固定）。ローカル時刻で送ると
-    /// サーバーがそのままずれた値を書き込む——サーバー側の応答は 213 で成功するので、
-    /// **ずれは実行時には見えない**。ここで固定する（#1828）。
+    /// The `MFMT` date-time is **UTC** (the time representation of RFC 3659 is fixed to GMT).
+    /// Sending local time makes the server write the shifted value as is — the server's reply is a
+    /// successful 213, so **the shift is invisible at runtime**. Pinned here (#1828).
     #[test]
     fn test_to_mfmt_timestamp_is_utc() {
-        // 2021-01-01T00:00:00Z。
+        // 2021-01-01T00:00:00Z.
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_609_459_200);
         assert_eq!(to_mfmt_timestamp(t).unwrap(), "20210101000000");
-        // エポックそのもの。
+        // The epoch itself.
         assert_eq!(
             to_mfmt_timestamp(std::time::UNIX_EPOCH).unwrap(),
             "19700101000000"
         );
     }
 
-    /// 秒未満は切り捨てる（`MFMT` の粒度は秒）。繰り上げると 1 秒先の日時が入る。
+    /// Sub-seconds are truncated (the granularity of `MFMT` is seconds). Rounding up would put in a
+    /// time one second ahead.
     #[test]
     fn test_to_mfmt_timestamp_truncates_subseconds() {
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_609_459_200_999);
         assert_eq!(to_mfmt_timestamp(t).unwrap(), "20210101000000");
     }
 
-    /// エポック以前も表せる（`MFMT` に下限は無い。受理するかはサーバー次第）。
+    /// Times before the epoch can also be represented (`MFMT` has no lower bound; whether the
+    /// server accepts it depends on the server).
     #[test]
     fn test_to_mfmt_timestamp_handles_pre_epoch() {
         let t = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
         assert_eq!(to_mfmt_timestamp(t).unwrap(), "19691231235959");
     }
 
-    /// 未対応サーバーの 500 / 502 / 504 は [`AppError::Unsupported`]（#1828）。
+    /// A 500 / 502 / 504 from a server that does not support it is [`AppError::Unsupported`]
+    /// (#1828).
     ///
-    /// `MFMT` は任意拡張なので、これは経路の失敗ではなく能力の不在。他の 5xx と同じ
-    /// [`AppError::Io`] に混ぜると、呼び出し側が「サーバーが対応していない」を見分けられない。
+    /// `MFMT` is an optional extension, so this is not a failure of the route but an absence of
+    /// capability. Mixing it into [`AppError::Io`] like other 5xx would leave the caller unable to
+    /// tell "the server does not support it".
     #[test]
     fn test_map_mfmt_error_reports_unsupported_for_unimplemented_command() {
         for status in [
@@ -661,7 +696,8 @@ mod tests {
         }
     }
 
-    /// 550 は従来どおりの写像（権限不足 / 存在しない）。ディレクトリを拒むサーバーもここへ来る。
+    /// 550 gets the mapping as before (insufficient permission / does not exist). Servers that
+    /// reject directories also come here.
     #[test]
     fn test_map_mfmt_error_keeps_ordinary_mapping_for_other_failures() {
         let err = map_mfmt_error(
@@ -704,7 +740,7 @@ mod tests {
 
     #[test]
     fn test_parse_list_line_posix() {
-        // 代表的な unix ls -l 形式を解析できる。
+        // The typical unix ls -l format can be parsed.
         let line = "-rw-r--r--   1 owner group        1024 Jan 01 12:00 hello.txt";
         let file = parse_list_line(line).expect("posix line should parse");
         assert_eq!(file.name(), "hello.txt");
@@ -740,7 +776,8 @@ mod tests {
         assert_eq!(item.size, 1024);
     }
 
-    /// 一致行があれば、他の行が解析できなくても `Ok`（一致が優先）。
+    /// If there is a matching line, `Ok` even when other lines cannot be parsed (the match takes
+    /// priority).
     #[test]
     fn test_stat_from_listing_finds_the_target_even_when_other_lines_are_unparsable() {
         let item = stat_from_listing(lines(&[GARBAGE, POSIX_FILE, GARBAGE]), "/pub", "/pub/a.txt")
@@ -748,7 +785,8 @@ mod tests {
         assert_eq!(item.path, PathBuf::from("/pub/a.txt"));
     }
 
-    /// 全行が解析でき名前が無いときだけ「確かに無い」（従来契約）。
+    /// "Definitely does not exist" only when every line parsed and the name is absent (the
+    /// previous contract).
     #[test]
     fn test_stat_from_listing_reports_not_found_only_when_every_line_parsed() {
         let err = stat_from_listing(lines(&[POSIX_DIR, POSIX_FILE]), "/pub", "/pub/missing.txt")
@@ -760,9 +798,9 @@ mod tests {
         assert!(!exists_from_lookup::<FileItem>(Err(err)).unwrap());
     }
 
-    /// 解析できない行が 1 行でもあれば、名前が無くても「無い」に倒さない（#2162）。
-    /// `PathNotFound` はタグ掃除の恒久削除の根拠なので、`exists_from_lookup` が `Err` のまま
-    /// 上げることまで固定する。
+    /// If even one line cannot be parsed, it does not fall to "does not exist" even when the name
+    /// is absent (#2162). `PathNotFound` is the basis for the permanent deletion of the tag
+    /// cleanup, so this also pins that `exists_from_lookup` raises it as `Err` as is.
     #[test]
     fn test_stat_from_listing_does_not_fold_unparsable_lines_into_not_found() {
         let err = stat_from_listing(lines(&[POSIX_DIR, GARBAGE]), "/pub", "/pub/missing.txt")
@@ -781,8 +819,10 @@ mod tests {
         assert!(exists_from_lookup::<FileItem>(Err(err)).is_err());
     }
 
-    /// `ls -l` の先頭要約 `total N` と空行は、POSIX 行を伴う一覧では非エントリ行なので解析不能に
-    /// 数えない。数えると busybox 系のサーバーで不在の stat が常に `Io` になり掃除が永久に効かない。
+    /// The leading summary `total N` of `ls -l` and blank lines are non-entry lines in a listing
+    /// that has POSIX lines, so they are not counted as unparsable. Counting them would make the
+    /// stat of an absent item always `Io` on busybox-like servers, and the cleanup would never take
+    /// effect.
     #[test]
     fn test_stat_from_listing_ignores_ls_total_header_and_blank_lines() {
         let err = stat_from_listing(
@@ -794,9 +834,10 @@ mod tests {
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
-    /// 裸の名前だけを返すサーバーで `total 12` という実在ファイルが唯一の行のとき、要約行として
-    /// 捨てて `PathNotFound` にしない（PR#2167 P2）。POSIX 行を伴わない `total N` は
-    /// `ls -l` の空ディレクトリと区別できないので「分からない」。
+    /// On a server that returns only bare names, when an item that really exists named `total 12`
+    /// is the only line, it is not thrown away as a summary line to give `PathNotFound` (PR#2167
+    /// P2). A `total N` without POSIX lines cannot be told apart from an empty directory of
+    /// `ls -l`, so it is "unknown".
     #[test]
     fn test_stat_from_listing_does_not_treat_a_lone_total_line_as_a_header() {
         for target in ["/pub/total 12", "/pub/missing.txt"] {
@@ -810,7 +851,7 @@ mod tests {
         }
     }
 
-    /// 先頭以外の `total N` は要約行でなく解析不能行。
+    /// A `total N` other than the first line is not a summary line but an unparsable line.
     #[test]
     fn test_stat_from_listing_counts_a_total_line_after_entries_as_unparsable() {
         let err = stat_from_listing(lines(&[POSIX_FILE, "total 12"]), "/pub", "/pub/missing.txt")
@@ -818,8 +859,8 @@ mod tests {
         assert!(matches!(err, AppError::Io(_)), "{err:?}");
     }
 
-    /// DOS 形式の行しか無い一覧の先頭 `total N` も要約行とは確定しない（`ls -l` の要約は
-    /// POSIX 形式にしか付かない）。
+    /// The leading `total N` of a listing that has only DOS-format lines is not confirmed as a
+    /// summary line either (the summary of `ls -l` accompanies only the POSIX format).
     #[test]
     fn test_stat_from_listing_needs_a_posix_entry_to_accept_the_total_header() {
         let dos = "01-01-24  12:00PM                 1024 a.txt";
@@ -833,7 +874,8 @@ mod tests {
     fn test_is_ls_total_header() {
         assert!(is_ls_total_header("total 12"));
         assert!(is_ls_total_header("  total 0  "));
-        // 数字が続かなければ `total` で始まるファイル名かもしれないので除外しない。
+        // If digits do not follow, it may be a file name starting with `total`, so do not exclude
+        // it.
         assert!(!is_ls_total_header("total"));
         assert!(!is_ls_total_header("total abc"));
         assert!(!is_ls_total_header("total 12 extra"));
@@ -841,10 +883,10 @@ mod tests {
         assert!(!is_ls_total_header(GARBAGE));
     }
 
-    /// 筋書きモックの記録。接続ごとの命令列（受けた順）。
+    /// Record of the scripted mock. The command sequence of each connection (in received order).
     type Commands = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
 
-    /// 筋書きモックの後始末。drop で accept ループを終わらせる。
+    /// Cleanup of the scripted mock. Ends the accept loop on drop.
     struct ScriptedServer {
         port: u16,
         commands: Commands,
@@ -871,8 +913,9 @@ mod tests {
         }
     }
 
-    /// 1 接続ぶんの筋書き。名前に `broken` を含む STOR / RNTO / DELE には、完了応答の前に壊れた行
-    /// `2x` を挟む。`aborted` を含む STOR は完全な `426` で失敗させる。
+    /// The script for one connection. For a STOR / RNTO / DELE whose name contains `broken`, it
+    /// inserts a broken line `2x` before the completion reply. A STOR containing `aborted` is made
+    /// to fail with a complete `426`.
     fn serve_connection(socket: std::net::TcpStream, commands: Commands, index: usize) {
         use std::io::{BufRead, BufReader};
         let _ = socket.set_nonblocking(false);
@@ -948,7 +991,7 @@ mod tests {
         }
     }
 
-    /// 接続を次々に受ける筋書きモックを起動する。
+    /// Starts a scripted mock that accepts connections one after another.
     fn scripted_server() -> ScriptedServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1034,13 +1077,14 @@ mod tests {
     fn assert_io_kind(result: Result<impl std::fmt::Debug, AppError>, kind: std::io::ErrorKind) {
         match result {
             Err(AppError::Io(e)) => assert_eq!(e.kind(), kind),
-            other => panic!("Io({kind:?}) を期待したが {other:?}"),
+            other => panic!("expected Io({kind:?}), got {other:?}"),
         }
     }
 
-    /// 完了応答の前に壊れた行が来た `create_file` のセッションは、プールへ戻らない（#2908）。
+    /// The session of a `create_file` where a broken line came before the completion reply does not
+    /// return to the pool (#2908).
     ///
-    /// 落ちる条件: 壊れたセッションが戻り、次の MKD が前の `226` を読んで失敗する。
+    /// Fails when: the broken session returns and the next MKD fails by reading the previous `226`.
     #[test]
     fn broken_reply_to_create_file_does_not_return_the_session_to_the_pool() {
         let server = scripted_server();
@@ -1052,13 +1096,14 @@ mod tests {
             pool.with_session_write(|s| provider.create_file(s, Path::new("/"), "broken.txt"));
         assert_io_kind(result, std::io::ErrorKind::InvalidData);
         pool.with_session_write(|s| provider.create_dir(s, Path::new("/d")))
-            .expect("新しい接続の MKD は成功する");
+            .expect("MKD on the new connection succeeds");
         assert_eq!(server.connections(), 2);
     }
 
-    /// 完了応答の前に壊れた行が来た RNTO のセッションも、プールへ戻らない（#2908）。
+    /// The session of an RNTO where a broken line came before the completion reply also does not
+    /// return to the pool (#2908).
     ///
-    /// 落ちる条件: 壊れたセッションが戻り、次の MKD が前の `250` を読んで失敗する。
+    /// Fails when: the broken session returns and the next MKD fails by reading the previous `250`.
     #[test]
     fn broken_reply_to_rename_does_not_return_the_session_to_the_pool() {
         let server = scripted_server();
@@ -1070,13 +1115,15 @@ mod tests {
             pool.with_session_write(|s| provider.rename(s, Path::new("/a.txt"), "broken.txt"));
         assert_io_kind(result, std::io::ErrorKind::InvalidData);
         pool.with_session_write(|s| provider.create_dir(s, Path::new("/d")))
-            .expect("新しい接続の MKD は成功する");
+            .expect("MKD on the new connection succeeds");
         assert_eq!(server.connections(), 2);
     }
 
-    /// 完全な失敗応答（`426`）は同期を崩さないので、セッションは戻る（#2908）。
+    /// A complete failure reply (`426`) does not break the synchronization, so the session returns
+    /// (#2908).
     ///
-    /// 落ちる条件: `UnexpectedResponse` まで壊れた扱いにする（判定が広すぎて毎回再接続する）。
+    /// Fails when: even `UnexpectedResponse` is treated as broken (the check is too broad and
+    /// reconnects every time).
     #[test]
     fn complete_failure_reply_keeps_the_session() {
         let server = scripted_server();
@@ -1086,15 +1133,16 @@ mod tests {
 
         let result =
             pool.with_session_write(|s| provider.create_file(s, Path::new("/"), "aborted.txt"));
-        assert!(result.is_err(), "426 は失敗として返る");
+        assert!(result.is_err(), "426 is returned as a failure");
         pool.with_session_write(|s| provider.create_dir(s, Path::new("/d")))
-            .expect("同じセッションの MKD は成功する");
+            .expect("MKD on the same session succeeds");
         assert_eq!(server.connections(), 1);
     }
 
-    /// 壊れたセッションには、以後のコマンドを送らない（#2908）。
+    /// No further commands are sent to a broken session (#2908).
     ///
-    /// 落ちる条件: `run` が壊れたセッションでもコマンドを送る（サーバーの命令列に MKD が載る）。
+    /// Fails when: `run` sends commands even on a broken session (MKD shows up in the server's
+    /// command sequence).
     #[test]
     fn broken_session_sends_no_further_commands() {
         let server = scripted_server();
@@ -1106,7 +1154,7 @@ mod tests {
                 Some(&mock_credential()),
                 Duration::from_secs(5),
             )
-            .expect("モックへ接続できる");
+            .expect("can connect to the mock");
 
         let result = provider.create_file(&session, Path::new("/"), "broken.txt");
         assert_io_kind(result, std::io::ErrorKind::InvalidData);
@@ -1115,15 +1163,16 @@ mod tests {
         assert_io_kind(result, std::io::ErrorKind::NotConnected);
         assert!(
             !server.commands_of(0).iter().any(|c| c.starts_with("MKD")),
-            "壊れたセッションへ MKD を送ってはならない: {:?}",
+            "MKD must not be sent to a broken session: {:?}",
             server.commands_of(0)
         );
     }
 
-    /// `DELE` が壊れた応答で失敗した削除は、ディレクトリとして LIST へ進まず元のエラーを返す（#2908）。
+    /// A deletion whose `DELE` failed with a broken reply does not go on to LIST as a directory and
+    /// returns the original error (#2908).
     ///
-    /// 落ちる条件: `delete_recursive` が `DELE` の失敗を一律に「ディレクトリ」と読み、`run` の
-    /// `NotConnected`（切断扱い）で元の原因を上書きする。
+    /// Fails when: `delete_recursive` reads every `DELE` failure as "a directory" and overwrites
+    /// the original cause with `run`'s `NotConnected` (treated as a disconnect).
     #[test]
     fn broken_reply_to_dele_returns_the_original_error() {
         let server = scripted_server();
@@ -1135,14 +1184,14 @@ mod tests {
                 Some(&mock_credential()),
                 Duration::from_secs(5),
             )
-            .expect("モックへ接続できる");
+            .expect("can connect to the mock");
 
         let result = provider.delete_one(&session, Path::new("/broken.txt"));
         assert_io_kind(result, std::io::ErrorKind::InvalidData);
         assert!(!provider.is_reusable(&session));
         assert!(
             !server.commands_of(0).iter().any(|c| c.starts_with("LIST")),
-            "壊れたセッションで LIST へ進んではならない: {:?}",
+            "must not go on to LIST on a broken session: {:?}",
             server.commands_of(0)
         );
     }

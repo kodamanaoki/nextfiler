@@ -1,14 +1,15 @@
-//! セクション疑似ルート（`pinned://` / `tag://` / `drives://` / `cloud://` / `wsl://` /
-//! `sync://`）共通の読み取り専用疑似 FS。
+//! A read-only pseudo file system shared by the section pseudo roots (`pinned://` / `tag://` /
+//! `drives://` / `cloud://` / `wsl://` / `sync://`).
 //!
-//! 各セクションは `FileSystem` 実装が完全同一で、差は「自ルートパス」「見出しの
-//! ローカライズ名」「自ルート直下の子項目を供給するロジック」の 3 点だけ。この 3 点を
-//! パラメーター化した単一実装へ統合する（#664）。子供給は各セクションの `build_*_children`
-//! （`drives_root_filesystem` / `cloud_root_filesystem` / `pinned_root_filesystem` など）を
-//! クロージャで注入する。ルート解決・ツリー展開との配線は
-//! [`section_spec`](crate::application::navigator) のレジストリが担う。
+//! The `FileSystem` implementation of every section is exactly the same; the only differences are
+//! three: "its own root path", "the localized name of the heading" and "the logic that supplies the
+//! child items directly under its own root". These three are merged into a single parameterized
+//! implementation (#664). Each section's `build_*_children` (`drives_root_filesystem` /
+//! `cloud_root_filesystem` / `pinned_root_filesystem` etc.) is injected as a closure to supply the
+//! children. The wiring to root resolution and tree expansion is handled by the registry of
+//! [`section_spec`](crate::application::navigator).
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は既定の `None`）。
+//! Read-only (`as_writable` / `as_compressible` are the default `None`).
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink};
@@ -16,12 +17,14 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 pub struct SectionRootFileSystem {
-    /// 自ルートの疑似パス（"drives://" 等）。列挙・存在判定の唯一のガード。
+    /// The pseudo path of its own root ("drives://" etc.). The only guard for listing and
+    /// existence checks.
     root_path: &'static str,
-    /// 見出しのローカライズ表示名を返す（タブ名・`get_item` で使う）。
+    /// Returns the localized display name of the heading (used for the tab name and `get_item`).
     display_name: fn() -> String,
-    /// 自ルート直下の項目を構築する。列挙ソース（ドライブ/有効サービス/ピン）は
-    /// セクション固有のため、依存をキャプチャしたクロージャで受け取る。
+    /// Builds the items directly under its own root. The listing source (drives / enabled
+    /// services / pins) is specific to each section, so it is received as a closure that captures
+    /// the dependencies.
     children: Box<dyn Fn() -> Vec<FileItem> + Send + Sync>,
 }
 
@@ -46,9 +49,10 @@ impl FileSystem for SectionRootFileSystem {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        // 自ルート以外は列挙不可。再帰列挙する消費側（転送・外部ドラッグ）が誤って
-        // 本 FS で子（実体パス）を辿った場合、同じ一覧を返し続けると無限再帰で
-        // スタックオーバーフローするため、エラーで確実に止める（#656 / #657 / #660）。
+        // Nothing but its own root can be listed. If a consumer that lists recursively (transfer,
+        // external drag) mistakenly follows a child (a real-entity path) through this FS, returning
+        // the same list over and over would overflow the stack by infinite recursion, so it is
+        // stopped reliably with an error (#656 / #657 / #660).
         if path.to_string_lossy() != self.root_path {
             return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
@@ -60,8 +64,9 @@ impl FileSystem for SectionRootFileSystem {
         path.to_string_lossy() == self.root_path
     }
 
-    /// セクションの固定配置（ドライブ文字順 / サービス配置 / ピン挿入順）を表示にも保つ。
-    /// 名前ソートすると意図した並びが崩れるため（#656 / #657）。
+    /// Keeps the section's fixed arrangement (drive-letter order / service arrangement / pin
+    /// insertion order) in the display as well, because sorting by name would break the intended
+    /// order (#656 / #657).
     fn preserves_listing_order(&self) -> bool {
         true
     }
@@ -70,13 +75,15 @@ impl FileSystem for SectionRootFileSystem {
         Ok(vec![])
     }
 
-    /// タブ名・各種表示で使う名前。アドレスバー表示と揃えてローカライズ名を返す。
+    /// The name used for the tab name and various displays. Returns the localized name, matching
+    /// the address bar display.
     fn get_display_name(&self, _path: &Path) -> Option<String> {
         Some((self.display_name)())
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        // 自ルート以外は本 FS の管轄外（list_directory と同じガード）。
+        // Anything but its own root is outside this FS's jurisdiction (the same guard as
+        // list_directory).
         if path.to_string_lossy() != self.root_path {
             return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
@@ -102,9 +109,10 @@ mod tests {
     use crate::infrastructure::tag_aggregate_filesystem::TAG_ROOT_PATH;
     use crate::infrastructure::wsl_root_filesystem::WSL_ROOT_PATH;
 
-    /// 本 FS を使う実セクションの疑似ルート（表示順）。実装は完全に共通なので、ガードは
-    /// **実際に配線される定数**を差し替えて同じ検査を回す（リテラル手打ち 1 本だと、
-    /// `drives://` に固有の綴りへ依存した実装へ退行しても気づけない）。
+    /// The pseudo roots of the real sections that use this FS (in display order). The
+    /// implementation is entirely shared, so the guard runs the same check while swapping in the
+    /// **constants that are actually wired** (with a single hand-typed literal, a regression to an
+    /// implementation that depends on the spelling specific to `drives://` would go unnoticed).
     const SECTION_ROOTS: [&str; 6] = [
         PINNED_ROOT_PATH,
         TAG_ROOT_PATH,
@@ -114,7 +122,8 @@ mod tests {
         SYNCED_ROOT_PATH,
     ];
 
-    /// 見出しの表示名。`display_name` は関数ポインタでキャプチャできないため定義で渡す。
+    /// The display name of the heading. `display_name` is a function pointer and cannot capture,
+    /// so it is passed as a definition.
     fn section_display_name() -> String {
         "セクション".to_string()
     }
@@ -148,17 +157,19 @@ mod tests {
         assert_eq!(items[0].path, std::path::PathBuf::from("C:\\"));
     }
 
-    /// 無限再帰ガード（#660）を**全セクションの実ルート定数**で検査する。
+    /// Checks the infinite-recursion guard (#660) with the **real root constants of all
+    /// sections**.
     ///
-    /// 自ルート以外は列挙・存在判定・`get_item` の 3 経路すべてを弾くこと。ここが緩むと、
-    /// 再帰列挙する消費側（転送・外部ドラッグ）が子（実体パス）を本 FS で辿った際に同じ
-    /// 一覧を返し続け、スタックオーバーフロー＝ハング相当の障害になる。
+    /// Anything but its own root must be rejected on all three routes: listing, existence check and
+    /// `get_item`. If this loosens, a consumer that lists recursively (transfer, external drag)
+    /// that follows a child (a real-entity path) through this FS keeps getting the same list back,
+    /// which causes a stack overflow, i.e. a failure equivalent to a hang.
     #[test]
     fn test_non_root_path_is_error() {
         for root in SECTION_ROOTS {
             let fs = fs_for(root);
 
-            // 自ルートだけが通る。
+            // Only its own root passes.
             assert!(
                 collect_directory(&fs, Path::new(root)).is_ok(),
                 "root={root}"
@@ -167,20 +178,24 @@ mod tests {
             assert!(fs.get_item(Path::new(root)).is_ok(), "root={root}");
 
             let mut non_roots = vec![
-                // 子として返す実体パス（再帰列挙が辿ってくる典型）。
+                // Real-entity paths returned as children (the typical ones a recursive listing
+                // follows).
                 "C:\\".to_string(),
                 r"\\wsl.localhost\Ubuntu".to_string(),
                 "gdrive://root".to_string(),
-                // 自ルートを接頭辞に持つパス。判定を前方一致へ緩めると通ってしまう。
+                // Paths that have its own root as a prefix. They would pass if the check were
+                // loosened to a prefix match.
                 format!("{root}sub"),
                 format!("{root}\\sub"),
-                // 「タグ」見出しの子は `tag://{id}` という**別の合成ビュー**（#1318）。
-                // 見出しの疑似 FS が引き受けると、集約の中身を見出しの一覧として返す。
+                // A child of the "Tags" heading is `tag://{id}`, a **separate synthetic view**
+                // (#1318). If the heading's pseudo FS took it on, it would return the contents of
+                // the aggregate as the heading's list.
                 format!("{TAG_ROOT_PATH}t1"),
-                // 空パス（判定を「ルートで始まる」等にした場合の抜け道）。
+                // The empty path (a loophole if the check were made "starts with the root" etc.).
                 String::new(),
             ];
-            // 他セクションの見出し。管轄はあくまで自ルート 1 点だけ。
+            // The headings of the other sections. The jurisdiction is strictly its own root and
+            // nothing else.
             non_roots.extend(
                 SECTION_ROOTS
                     .iter()

@@ -1,19 +1,20 @@
-//! フォルダーサイズキャッシュ（#1415）の永続化。`folder_sizes.toml` を読み書きする。
+//! Persistence of the folder size cache (#1415). Reads and writes `folder_sizes.toml`.
 //!
-//! # なぜ `config.toml` と別ファイルか
+//! # Why a separate file from `config.toml`
 //!
-//! [`tab_set_repository`](super::tab_set_repository) と同じ理由。設定は終了時に全体を
-//! 書き戻すため、同じファイルに同居させると設定が既定へ落ちた保存でキャッシュまで巻き添えで
-//! 消える。逆方向も同じで、キャッシュだけが壊れても設定には影響しない。
+//! Same reason as [`tab_set_repository`](super::tab_set_repository). The settings are written
+//! back as a whole on exit, so if the cache lived in the same file, a save in which the settings
+//! fell back to their defaults would take the cache down with it as collateral. The reverse holds
+//! as well: even if only the cache is corrupted, the settings are unaffected.
 //!
-//! # 壊れていた原本の扱い
+//! # Handling of a corrupted original
 //!
-//! `TabSetRepository` / `TagRepository` と違い、**このキャッシュは作り直せる**（測り直せば
-//! 同じ値が得られる）。読めない・解釈できない原本を `.invalid` へ退避する必要は無く、
-//! [`load`](FolderSizeCacheRepository::load) は失敗時に空の一覧を返すだけでよい
-//! （`log::warn` は残す）。
+//! Unlike `TabSetRepository` / `TagRepository`, **this cache can be rebuilt** (measuring again
+//! yields the same values). There is no need to set an unreadable or unparsable original aside
+//! to `.invalid`; [`load`](FolderSizeCacheRepository::load) only has to return an empty list on
+//! failure (the `log::warn` stays).
 //!
-//! # ファイル形式
+//! # File format
 //!
 //! ```toml
 //! version = 1
@@ -24,7 +25,7 @@
 //! files = 4
 //! dirs = 1
 //! measured_at = 1790000000
-//! modified = 1789999999   # 取得できなかった場合はキー自体を出さない
+//! modified = 1789999999   # the key itself is omitted when it could not be obtained
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -34,24 +35,25 @@ use std::path::{Path, PathBuf};
 
 use crate::application::folder_size_cache::FolderSizeCacheEntry;
 
-/// `folder_sizes.toml` のスキーマ版。
+/// Schema version of `folder_sizes.toml`.
 const CURRENT_FOLDER_SIZES_VERSION: u32 = 1;
 
-/// `folder_sizes.toml` の読み書き。
+/// Reads and writes `folder_sizes.toml`.
 pub struct FolderSizeCacheRepository {
     file_path: PathBuf,
 }
 
 impl FolderSizeCacheRepository {
-    /// 保存先のパスを指定して作る。
+    /// Creates a repository for the given save location.
     pub fn new(file_path: impl AsRef<Path>) -> Self {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
         }
     }
 
-    /// 読み込む。ファイルが無い・読めない・解釈できないときは、いずれも空の一覧を返す
-    /// （キャッシュは作り直せるので、起動を妨げる・原本を退避するといった扱いはしない）。
+    /// Loads the cache. When the file is missing, unreadable or unparsable, an empty list is
+    /// returned in every case (the cache can be rebuilt, so we neither block startup nor set the
+    /// original aside).
     pub fn load(&self) -> Vec<FolderSizeCacheEntry> {
         let content = match fs::read_to_string(&self.file_path) {
             Ok(content) => content,
@@ -62,8 +64,9 @@ impl FolderSizeCacheRepository {
             }
         };
         match toml::from_str::<FolderSizeCacheFile>(&content) {
-            // 版が違うファイルは読まない。v1 として解釈して保存すると、未知の版の内容を v1 で
-            // 上書きしてしまう（作り直せるキャッシュなので、空で始めて困ることはない）。
+            // A file of a different version is not read. Interpreting it as v1 and saving would
+            // overwrite the content of an unknown version with v1 (the cache can be rebuilt, so
+            // starting empty does no harm).
             Ok(file) if file.version != CURRENT_FOLDER_SIZES_VERSION => {
                 log::warn!(
                     "Unsupported folder size cache version {}, starting empty",
@@ -83,9 +86,10 @@ impl FolderSizeCacheRepository {
         }
     }
 
-    /// 書き込む。既存ファイルを直接 truncate して書き直さず、同じディレクトリの一時ファイルへ
-    /// **書き切って `sync_all` まで済ませてから**置き換える（`TabSetRepository::save` と同じ
-    /// 手順・同じ理由）。
+    /// Writes the cache. Instead of truncating the existing file and rewriting it in place, it
+    /// writes to a temporary file in the same directory and replaces the original **only after
+    /// the write is complete and `sync_all` has finished** (same procedure and same reason as
+    /// `TabSetRepository::save`).
     pub fn save(&self, entries: &[FolderSizeCacheEntry]) -> Result<(), Box<dyn std::error::Error>> {
         let file = FolderSizeCacheFile {
             version: CURRENT_FOLDER_SIZES_VERSION,
@@ -105,12 +109,13 @@ impl FolderSizeCacheRepository {
     }
 }
 
-// ─── ファイル表現（serde）────────────────────────────────────────────────────
-// application 層の `FolderSizeCacheEntry` に serde を付けず、この層だけに閉じる
-// （他のリポジトリと同じ層の作法）。
+// ─── File representation (serde) ─────────────────────────────────────────────
+// We do not put serde on the application layer's `FolderSizeCacheEntry`; it stays confined to
+// this layer (the same layering convention as the other repositories).
 
-/// `folder_sizes.toml` 全体。`#[serde(default)]` はコンテナ側に付ける（`TabSetFile` と同じ理由
-/// ——フィールド単位だと 1 項目欠けただけでファイル全体が既定へ落ちる）。
+/// The whole of `folder_sizes.toml`. `#[serde(default)]` goes on the container (same reason as
+/// `TabSetFile` — at field level, a single missing item sends the whole file back to the
+/// defaults).
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 struct FolderSizeCacheFile {
@@ -159,7 +164,7 @@ mod tests {
     use super::*;
 
     fn temp_repo() -> (tempfile::TempDir, FolderSizeCacheRepository) {
-        let dir = tempfile::tempdir().expect("一時ディレクトリを作れるはず");
+        let dir = tempfile::tempdir().expect("a temporary directory should be creatable");
         let repo = FolderSizeCacheRepository::new(dir.path().join("folder_sizes.toml"));
         (dir, repo)
     }
@@ -185,52 +190,55 @@ mod tests {
         ]
     }
 
-    /// `modified` が `Some` / `None` の両方で save → load が完全一致する。
+    /// save → load matches exactly, with `modified` both `Some` and `None`.
     #[test]
     fn round_trip() {
         let (_dir, repo) = temp_repo();
         let original = sample();
-        repo.save(&original).expect("保存できるはず");
+        repo.save(&original).expect("save should succeed");
 
         let loaded = repo.load();
         assert_eq!(loaded, original);
     }
 
-    /// `modified` が無いエントリは TOML に `modified` キー自体が出ない。
+    /// An entry without `modified` has no `modified` key at all in the TOML.
     #[test]
     fn missing_modified_is_omitted_from_the_file() {
         let (dir, repo) = temp_repo();
-        repo.save(&sample()).expect("保存できるはず");
+        repo.save(&sample()).expect("save should succeed");
         let text = fs::read_to_string(dir.path().join("folder_sizes.toml")).unwrap();
         assert!(
             text.contains("modified = 1789999999"),
-            "mtime があるほうは書かれるはず: {text}"
+            "the entry with an mtime should be written: {text}"
         );
-        // 2 件目（`no-mtime`）のブロックには `modified` キーが出ない。
+        // The block of the second entry (`no-mtime`) has no `modified` key.
         let no_mtime_block = text
             .split("url = \"file:///C:/no-mtime\"")
             .nth(1)
             .unwrap_or("");
         assert!(
             !no_mtime_block.contains("modified"),
-            "mtime が無ければ modified キーは出ないはず: {text}"
+            "without an mtime the modified key should not appear: {text}"
         );
     }
 
-    /// 解釈できないファイルは、退避せず空で起動できる（キャッシュは作り直せる）。
+    /// An unparsable file does not get set aside; startup proceeds empty (the cache can be
+    /// rebuilt).
     #[test]
     fn unparsable_file_starts_empty() {
         let (dir, repo) = temp_repo();
-        fs::write(dir.path().join("folder_sizes.toml"), "not toml [[[").expect("書けるはず");
+        fs::write(dir.path().join("folder_sizes.toml"), "not toml [[[")
+            .expect("should be writable");
 
         assert_eq!(repo.load(), Vec::new());
         assert!(
             !dir.path().join("folder_sizes.toml.invalid").exists(),
-            "作り直せるので退避しないはず"
+            "the cache can be rebuilt, so it should not be set aside"
         );
     }
 
-    /// 版の違うファイルは読まない（v1 として読んで保存すると未知の版を上書きする）。
+    /// A file of a different version is not read (reading it as v1 and saving would overwrite an
+    /// unknown version).
     #[test]
     fn a_different_version_starts_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -252,7 +260,7 @@ measured_at = 1
         assert!(FolderSizeCacheRepository::new(&path).load().is_empty());
     }
 
-    /// ファイルが無いのはエラーではない（初回起動の正常系）。
+    /// A missing file is not an error (the normal case on first launch).
     #[test]
     fn missing_file_is_not_an_error() {
         let (_dir, repo) = temp_repo();

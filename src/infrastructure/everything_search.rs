@@ -1,27 +1,33 @@
-//! voidtools Everything を `search://` の外部索引として使う（#651）。
+//! Uses voidtools Everything as the external index of `search://` (#651).
 //!
-//! 既定の再帰走査（`RecursiveWalkSearchBackend`）は大きなドライブで遅い。Everything が
-//! 常駐していれば NTFS の索引から即答できるので、ローカルフォルダーを基底とする検索を
-//! [`SearchIndex`] 経由で先取りし、居なければ・索引に無ければ**同じ `SearchFileSystem` が
-//! その場で走査へ落ちる**。結果が変わるのは速さだけで、行の実体（開く・消す・コピー）は
-//! すべてローカル FS へ委譲されたまま。
+//! The default recursive scan (`RecursiveWalkSearchBackend`) is slow on a large drive. If
+//! Everything is resident, it can answer at once from the NTFS index, so a search whose base is a
+//! local folder is taken in advance through [`SearchIndex`], and if Everything is not there, or the
+//! index does not have the base, **the same `SearchFileSystem` falls to a scan on the spot**. Only
+//! the speed of the result changes; the real entities of the rows (open, delete, copy) stay
+//! delegated to the local file system.
 //!
-//! 構成:
+//! Structure:
 //!
-//! - [`ipc`] — `WM_COPYDATA` の QUERY2 プロトコル（要求の組み立て・返信の解釈・返信窓と待ち）。
-//! - [`coverage`] — Everything の除外設定を読み、基底**全体**が索引にあるかを判定する。
-//! - [`syntax`] — [`SearchQuery`] → Everything の検索文字列と、引き受けない条件の判定。
-//! - [`EverythingIndex`] — 2 つを束ねた [`SearchIndex`] 実装。行の組み立て（所在・種別）もここ。
-//! - [`EverythingSearchBackend`] — 検索バックエンドのレジストリへ登録する
-//!   [`SearchBackendProvider`](crate::domain::search_backend::SearchBackendProvider) 実装。
+//! - [`ipc`] — the QUERY2 protocol of `WM_COPYDATA` (building the request, interpreting the reply,
+//!   the reply window and the wait).
+//! - [`coverage`] — reads Everything's exclusion settings and decides whether the **whole** base is
+//!   in the index.
+//! - [`syntax`] — [`SearchQuery`] → the Everything search string, and the decision about the
+//!   conditions it does not take on.
+//! - [`EverythingIndex`] — the [`SearchIndex`] implementation that binds the two. Building the rows
+//!   (location, kind) is here too.
+//! - [`EverythingSearchBackend`] — the
+//!   [`SearchBackendProvider`](crate::domain::search_backend::SearchBackendProvider)
+//!   implementation registered with the registry of search backends.
 //!
-//! **Everything の答えをそのまま信じない**のは他のサーバーサイド検索（#1301）と同じで、行は
-//! `SearchFileSystem` の `FilteringSink` で名前・種類・更新日時・タグを再照合してから出る。
-//! ここでは「索引で絞れるだけ絞る」。
+//! **Not trusting Everything's answer as it is** is the same as in the other server-side searches
+//! (#1301): a row comes out only after `FilteringSink` of `SearchFileSystem` has checked the name,
+//! kind, modification time and tags again. Here the rule is "narrow as far as the index can".
 //!
-//! 索引の鮮度は Everything に依る（NTFS は USN ジャーナルでほぼ即時、それ以外の媒体は再走査
-//! 間隔）。索引対象外の場所（既定ではネットワークドライブ・除外フォルダー）は
-//! [`SearchIndex::covers`] が偽を返して走査へ落ちる。
+//! The freshness of the index depends on Everything (NTFS is almost immediate through the USN
+//! journal; other media follow the rescan interval). A place outside the index (by default network
+//! drives and excluded folders) makes [`SearchIndex::covers`] return false and falls to a scan.
 
 pub mod coverage;
 pub mod ipc;
@@ -45,23 +51,26 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 
 pub use ipc::probe_version;
 
-/// 1 往復で受け取る行数。1000 件で ~250 KB・数十 ms（実測）。ページ境界でキャンセルを見る
-/// ので、これ以上大きくしても速くならず、取り消しの応答だけ鈍る。
+/// The number of rows received per round trip. 1000 rows are ~250 KB and tens of ms (measured).
+/// Cancellation is checked at page boundaries, so a larger page would not be faster and would only
+/// make the response to a cancel slower.
 const PAGE_SIZE: u32 = 1000;
 
-/// [`SearchIndex::covers`] の締切。Everything が新しいボリュームを索引化している最中は
-/// 返信が数秒遅れる（`subst` 直後に 7 秒を実測）。ここで待ち切れなければ走査へ落ちるだけで
-/// 結果は変わらないので、短めにして「Everything を待つより走査したほうが速い」場面を切る。
+/// The deadline of [`SearchIndex::covers`]. While Everything is indexing a new volume, the reply is
+/// delayed by several seconds (7 seconds was measured right after `subst`). If the wait does not
+/// finish here, it only falls to a scan and the result does not change, so the deadline is kept
+/// short to cut off the case where "scanning is faster than waiting for Everything".
 const COVERS_DEADLINE: Duration = Duration::from_secs(3);
 
-/// [`SearchIndex::search`] の 1 ページあたりの締切。途中で切れると走査へは落とせない
-/// （既に流した行が重複する）ので、こちらは余裕を持たせる。
+/// The deadline per page of [`SearchIndex::search`]. A search cut off midway cannot fall to a scan
+/// (the rows already streamed would be duplicated), so this one gets more slack.
 const PAGE_DEADLINE: Duration = Duration::from_secs(15);
 
-/// 「場所」列（#1303）の区切り。ローカル基底なので `\`。
+/// The separator of the "Location" column (#1303). `\`, because the base is local.
 const SEPARATOR: char = '\\';
 
-/// Everything の索引を [`SearchIndex`] として見せる。状態は持たない（窓は往復ごとに引く）。
+/// Presents the Everything index as a [`SearchIndex`]. It holds no state (the window is looked up
+/// on every round trip).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EverythingIndex;
 
@@ -78,8 +87,8 @@ impl SearchIndex for EverythingIndex {
             );
             return false;
         };
-        // 1.4.x 以外（1.5 alpha が 1.4 の窓を出しているとき）は設定の形が違い、被覆を証明
-        // できないので引き受けない。
+        // Anything other than 1.4.x (when a 1.5 alpha is showing a 1.4 window) has a different form
+        // of settings and cannot prove the coverage, so it is not taken on.
         match ipc::probe_version_parts(everything) {
             Some(parts) if ipc::is_supported_version(parts) => {}
             Some(parts) => {
@@ -105,15 +114,17 @@ impl SearchIndex for EverythingIndex {
             log::warn!("search(everything): could not create the reply window → recursive walk");
             return false;
         };
-        // 「基底配下に 1 件でもあるか」。索引に無い場所（ネットワーク・除外）と実在しない
-        // フォルダーは 0 件・エラー無しで返る（実測）ので、これが「答えられるか」の判定になる。
-        // 索引に載っているが本当に空のフォルダーも偽になるが、その走査は一瞬で終わる。
+        // "Is there at least one row under the base?" A place that is not in the index (network,
+        // excluded) and a folder that does not exist return 0 rows with no error (measured), so
+        // this is the decision of "can it answer". A folder that is in the index but really empty
+        // also gives false, but scanning it finishes instantly.
         let prefix = syntax::base_prefix(base);
         let probe = format!("\"{prefix}\"");
         match window.query(everything, &probe, 0, 1, COVERS_DEADLINE, cancel) {
-            // 1 件あっても、基底の一部が Everything の除外設定に当たっていれば索引はその部分を
-            // 返さず、後段の再照合は無いものを回収できない。設定を読んで基底**全体**の被覆を
-            // 確かめ、証明できなければ走査へ（[`coverage`]）。
+            // Even with one row, if part of the base hits Everything's exclusion settings the index
+            // does not return that part, and the later re-check cannot recover what is not there.
+            // Read the settings to confirm the coverage of the **whole** base, and if it cannot be
+            // proven, fall to a scan ([`coverage`]).
             Ok(reply) if reply.total > 0 => match coverage::base_fully_indexed(everything, &prefix)
             {
                 Ok(()) => true,
@@ -198,22 +209,26 @@ impl SearchIndex for EverythingIndex {
     }
 }
 
-/// 途中で返信が途絶えた。走査へは落とさず（重複するので）検索のエラーとして見せる。
+/// The replies stopped midway. It does not fall to a scan (that would duplicate rows) and is shown
+/// as a search error.
 fn no_reply() -> AppError {
     AppError::SearchUnsupported(ErrorDetail::key("search-everything-no-reply"))
 }
 
-/// 返信の行を一覧の項目へ組み替える。
+/// Turns the rows of the reply into list items.
 ///
-/// - **基底の外の行は捨てる。** 検索文字列の先頭に置いた `"C:\base\"` は全パスに対する
-///   部分一致で、ドライブ文字と `:` の並びはパスの途中に現れないので実際には前方一致に
-///   なるが、契約としてはここで確かめる。比較は**大文字小文字を無視**する——Everything は
-///   ディスク上の綴りで返し、基底は利用者が打った綴りのままだから。
-/// - 所在（`relative_dir`, #1303）は親フォルダーから基底を剥がした名前列。フォルダー単位で
-///   1 本作って `locations` で共有する（走査が 1 フレーム 1 本にしているのと同じ費用感）。
-///   正規ロケーションは `VirtualPath::Physical(親)`——ローカル基底では組み立てに application
-///   層の助けが要らない。
-/// - 種別はローカル FS の列挙（`local_filesystem::query`）と同じ規則で決める。
+/// - **Rows outside the base are dropped.** The `"C:\base\"` placed at the head of the search
+///   string is a partial match against the whole path, and a drive letter followed by `:` does not
+///   appear in the middle of a path, so in practice it behaves as a prefix match, but as a
+///   contract it is checked here. The comparison **ignores case** — because Everything returns the
+///   spelling on disk, while the base keeps the spelling the user typed.
+/// - The location (`relative_dir`, #1303) is the sequence of names left after stripping the base
+///   from the parent folder. One is built per folder and shared through `locations` (the same cost
+///   profile as the scan, which makes one per frame). The canonical location is
+///   `VirtualPath::Physical(parent)` — with a local base, building it needs no help from the
+///   application layer.
+/// - The kind is decided by the same rules as the listing of the local file system
+///   (`local_filesystem::query`).
 pub(crate) fn hits_to_items(
     prefix: &str,
     hits: Vec<Hit>,
@@ -228,7 +243,7 @@ pub(crate) fn hits_to_items(
                 );
                 return None;
             };
-            // 親の相対部分 = 剥がした残りからファイル名を除いたもの。
+            // The relative part of the parent = what is left after stripping, minus the file name.
             let relative_parent = rest.rfind(SEPARATOR).map(|cut| &rest[..cut]).unwrap_or("");
             let parent_len = hit.full_path.len() - rest.len() + relative_parent.len();
             let parent = &hit.full_path[..parent_len];
@@ -246,19 +261,21 @@ pub(crate) fn hits_to_items(
                 })
                 .clone();
             let is_directory = hit.is_folder || hit.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            // reparse tag は載せない（`reparse_tag` は 0 のまま）。Everything の IPC（QUERY2）の
-            // 要求フラグに tag は無く、取るには結果 1 件ごとに `FindFirstFileW` を引くしかない。
-            // そのため重複除去ファイル（tag 0x80000013）は、ローカル一覧（`classify_file_type`
-            // が File にする）と違ってここでは `Symlink` になる（#2407）。
+            // The reparse tag is not set (`reparse_tag` stays 0). The request flags of Everything's
+            // IPC (QUERY2) have no tag, and the only way to get it is to call `FindFirstFileW` for
+            // every result row. So a deduplicated file (tag 0x80000013) becomes `Symlink` here,
+            // unlike in the local listing (where `classify_file_type` makes it a File) (#2407).
             //
-            // 載せないで済むのは、この `FileItem` が**表示にしか使われない**から。検索ビューの FS
-            // （`SearchFileSystem`）は結果項目の `get_item` / `list_directory` を基底のローカル FS へ
-            // 委譲するので、コピー（`copy_one_item` は `get_item` で引き直す）・D&D（上位の
-            // `Symlink` は `resolve_kind` が `get_item` で引き直す）・集中複写・重複検索・
-            // フォルダーサイズは、どれも tag の載ったローカルの項目を見る。表示側は `Symlink` と
-            // `File` を区別しない（開く操作は同じ分岐、色分けも拡張子規則）。この行の
-            // `FileItem` をそのまま走査の判定（`is_opaque_reparse_point` 等）へ渡す経路を
-            // 足すなら、先に tag を引くこと。
+            // Leaving it out is fine because this `FileItem` is **used only for display**. The file
+            // system of the search view (`SearchFileSystem`) delegates `get_item` /
+            // `list_directory` of a result item to the local file system of the base, so copy
+            // (`copy_one_item` looks the item up again with `get_item`), drag and drop (for a
+            // `Symlink` at the upper level, `resolve_kind` looks it up again with `get_item`),
+            // flatten copy, duplicate search and folder size all see the local item that carries
+            // the tag. The display side does not distinguish `Symlink` from `File` (the open
+            // operation takes the same branch, and the coloring follows the extension rules). If a
+            // route is added that passes this row's `FileItem` as it is to the scan's decisions
+            // (`is_opaque_reparse_point` etc.), look up the tag first.
             let is_reparse = hit.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
             let file_type = if is_directory {
                 FileType::Directory
@@ -285,11 +302,12 @@ pub(crate) fn hits_to_items(
         .collect()
 }
 
-/// `haystack` が `prefix` で始まるか（大文字小文字を無視）を見て、残りを返す。
+/// Checks whether `haystack` starts with `prefix` (ignoring case) and returns the rest.
 ///
-/// 文字単位で小文字化して比べる。Windows のパス比較は厳密には NTFS の大文字表で行われるが、
-/// ここで見るのは「Everything が返した綴り」と「利用者が打った綴り」の同一パスなので、
-/// Unicode の単純な大文字小文字の違いを吸収できれば足りる。
+/// It compares character by character after lowercasing. Strictly, Windows compares paths with the
+/// NTFS upcase table, but what is looked at here is the same path in "the spelling Everything
+/// returned" and "the spelling the user typed", so absorbing simple Unicode case differences is
+/// enough.
 fn strip_prefix_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
     let mut rest = haystack.char_indices();
     let mut consumed = 0;
@@ -303,15 +321,18 @@ fn strip_prefix_ci<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&haystack[consumed..])
 }
 
-/// 検索バックエンドのレジストリへ登録する [`SearchBackendProvider`] 実装（#651）。
+/// The [`SearchBackendProvider`] implementation registered with the registry of search backends
+/// (#651).
 ///
-/// [`SearchIndex`] は「索引に基点を答えられるか」を知っているが、それは**列挙ワーカーから
-/// 外部プロセスへ往復して**しか分からない。レジストリの `supports` は UI スレッドから
-/// 呼ばれるため、ここでは静的な [`SearchIndex::supports_query`] だけを見る——IPC は打たない。
+/// [`SearchIndex`] knows "whether the index can answer for the origin", but that is known **only by
+/// a round trip from the listing worker to an external process**. `supports` of the registry is
+/// called from the UI thread, so here only the static [`SearchIndex::supports_query`] is looked at
+/// — no IPC is sent.
 ///
-/// 引き受けない条件（相対パス・疑似ルート・非ローカル基底・索引で表せないクエリ）は [`RecursiveWalkSearchBackend`](crate::infrastructure::search_filesystem::RecursiveWalkSearchBackend)
-/// が拾う。基点が実際に索引に載っているかは列挙時（`SearchFileSystem::list_directory`）に
-/// [`SearchIndex::covers`] が見る。
+/// The conditions it does not take on (a relative path, a pseudo root, a non-local base, a query
+/// the index cannot express) are picked up by [`RecursiveWalkSearchBackend`](crate::infrastructure::search_filesystem::RecursiveWalkSearchBackend).
+/// Whether the origin is really in the index is checked by [`SearchIndex::covers`] at listing time
+/// (`SearchFileSystem::list_directory`).
 pub struct EverythingSearchBackend {
     index: Arc<dyn SearchIndex>,
     local_fs: Arc<dyn FileSystem>,
@@ -336,9 +357,11 @@ impl EverythingSearchBackend {
 }
 
 impl SearchBackendProvider for EverythingSearchBackend {
-    /// **設定のスイッチはここでは見ない。** 見るのは列挙時（`SearchStrategy::Index`）の 1 か所
-    /// で、そこなら開いたままのタブにもオフ→オンの両方向で効く。ここで見ると、オフの間に
-    /// 開いたタブが走査バックエンドの FS で固まり、オンに戻しても索引を使わない。
+    /// **The settings switch is not looked at here.** It is looked at in one place, at listing time
+    /// (`SearchStrategy::Index`), and there it takes effect on tabs that stay open, in both
+    /// directions, off → on and on → off. If it were looked at here, a tab opened while it was off
+    /// would be fixed to the file system of the scan backend, and would not use the index even
+    /// after it is turned back on.
     fn supports(&self, base: &VirtualPath, query: &SearchQuery) -> bool {
         matches!(base, VirtualPath::Physical(p) if p.is_absolute())
             && self.index.supports_query(query)

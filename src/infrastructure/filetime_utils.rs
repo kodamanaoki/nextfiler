@@ -1,4 +1,4 @@
-//! Windows FILETIME と SystemTime の相互変換ユーティリティ
+//! Utilities for converting between Windows FILETIME and SystemTime
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::FILETIME;
@@ -18,7 +18,7 @@ impl std::fmt::Display for FileTimeError {
 
 impl std::error::Error for FileTimeError {}
 
-/// SystemTime を Windows FILETIME に変換する
+/// Converts a SystemTime to a Windows FILETIME
 pub fn system_time_to_filetime(time: SystemTime) -> Result<FILETIME, FileTimeError> {
     let duration = time
         .duration_since(UNIX_EPOCH)
@@ -30,7 +30,7 @@ pub fn system_time_to_filetime(time: SystemTime) -> Result<FILETIME, FileTimeErr
     })
 }
 
-/// Windows FILETIME を SystemTime に変換する
+/// Converts a Windows FILETIME to a SystemTime
 pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
     if ticks == 0 {

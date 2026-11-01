@@ -1,15 +1,15 @@
-//! WebDAV の転送ストリーム（#870）。同期の [`Read`] / [`Write`] と非同期 HTTP を橋渡しする。
+//! Transfer streams for WebDAV (#870). They bridge synchronous [`Read`] / [`Write`] and
+//! asynchronous HTTP.
 //!
-//! `FileSystem` の契約は同期だが reqwest は非同期のため、転送は**専用スレッド＋単一スレッド
-//! ランタイム**で走らせ、有界チャンネルでバイト列をやり取りする（メモリ使用量を抑えつつ
-//! 背圧をかける）。
+//! The `FileSystem` contract is synchronous but reqwest is asynchronous, so a transfer runs on a
+//! **dedicated thread with a single-threaded runtime** and exchanges bytes over a bounded channel
+//! (which applies backpressure while keeping memory use down).
 //!
-//! - **ダウンロード（GET）**: クラウド FS と共通の
-//!   [`spawn_streaming_download`] を再利用する。
-//! - **アップロード（PUT）**: 素の WebDAV にはチャンクアップロードセッションが無く（Nextcloud
-//!   固有拡張はスコープ外）、1 回の `PUT` でボディ全体を送る。全体をメモリに載せないよう、
-//!   同期 `write` が有界チャンネルへ送り、アップロードスレッドがそれを
-//!   [`reqwest::Body::wrap_stream`] のストリームとして消費する。
+//! - **Download (GET)**: reuses [`spawn_streaming_download`], shared with the cloud file systems.
+//! - **Upload (PUT)**: plain WebDAV has no chunked-upload session (Nextcloud's own extension is
+//!   out of scope), so the whole body is sent in one `PUT`. To avoid holding the whole body in
+//!   memory, the synchronous `write` sends into a bounded channel, and the upload thread consumes
+//!   it as a [`reqwest::Body::wrap_stream`] stream.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
@@ -22,15 +22,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
 
-/// アップロード 1 回で in-flight に留めるチャンク数。書き手を読み手の少し先に保ちつつ、
-/// メモリ使用量を「チャンクサイズ × 4」程度に抑える。
+/// The number of chunks kept in flight per upload. It keeps the writer slightly ahead of the
+/// reader while holding memory use to about "chunk size × 4".
 const UPLOAD_CHANNEL_CAPACITY: usize = 4;
 
-/// `GET` のレスポンスボディを同期 [`Read`] として返す。
+/// Returns the response body of a `GET` as a synchronous [`Read`].
 ///
-/// 非 2xx はボディを読む前にエラーへ写像する（HTML のエラーページを中身として
-/// 掴まされるのを防ぐ）。3xx も同様に失敗扱い（リダイレクトは自動追従しない。
-/// 対象はファイルのため末尾 `/` の補完も効かないので、`Location` を添えて表面化させる）。
+/// A non-2xx is mapped to an error before the body is read (so that an HTML error page is not
+/// taken as the contents). A 3xx is likewise treated as a failure (redirects are not followed
+/// automatically, and since the target is a file, completing a trailing `/` does not help either,
+/// so it is surfaced with the `Location` attached).
 pub(crate) fn open_read(
     request: RequestBuilder,
     context: String,
@@ -49,9 +50,10 @@ pub(crate) fn open_read(
     })
 }
 
-/// 有界チャンネルのバイト列を [`reqwest::Body::wrap_stream`] へ渡すためのストリーム。
+/// A stream for handing the bytes of a bounded channel to [`reqwest::Body::wrap_stream`].
 ///
-/// `tokio` の `Receiver::poll_recv` をそのまま [`futures_core::Stream`] へ写す薄い順応子。
+/// A thin adapter that maps `tokio`'s `Receiver::poll_recv` straight onto
+/// [`futures_core::Stream`].
 struct ChunkStream {
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
 }
@@ -64,18 +66,19 @@ impl futures_core::Stream for ChunkStream {
     }
 }
 
-/// `PUT` アップロード用のライター。
+/// The writer for `PUT` uploads.
 ///
-/// `write` は有界チャンネルへチャンクを送り（満杯ならブロックして背圧をかける）、
-/// `flush`（共通層が転送後に必ず呼ぶ）でチャンネルを閉じてサーバーの応答を待ち、
-/// ステータスを検査する。**サーバー側のエラーはここで初めて分かる**ため、`flush` で
-/// 必ず伝播する（FTP の `FtpWriter` と同じ設計）。
+/// `write` sends chunks into the bounded channel (blocking when it is full, which applies
+/// backpressure), and `flush` (which the common layer always calls after the transfer) closes the
+/// channel, waits for the server's response and checks the status. **A server-side error is only
+/// known at this point**, so it is always propagated by `flush` (the same design as FTP's
+/// `FtpWriter`).
 pub(crate) struct WebDavWriter {
-    /// アップロードスレッドへチャンクを送る。`None` は確定済み（EOF 送信済み）。
+    /// Sends chunks to the upload thread. `None` means finalized (EOF has been sent).
     tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-    /// アップロード完了（ステータス検査済み）の結果を受け取る。
+    /// Receives the result of the completed upload (status already checked).
     done: mpsc::Receiver<io::Result<()>>,
-    /// これまでに送った累積バイト数（進捗コールバック用）。
+    /// The cumulative number of bytes sent so far (for the progress callback).
     written: u64,
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -83,11 +86,12 @@ pub(crate) struct WebDavWriter {
 }
 
 impl WebDavWriter {
-    /// `PUT` リクエストをアップロードスレッドで開始し、そこへ書き込むライターを返す。
+    /// Starts the `PUT` request on the upload thread and returns a writer that writes into it.
     ///
-    /// `size_hint` が既知なら `Content-Length` を明示する。ストリーミングボディの既定は
-    /// chunked transfer-encoding だが、これを受け付けない WebDAV サーバー（一部の NAS・
-    /// 旧 IIS）があるため、サイズが分かるときは content-length 付きで送って互換性を優先する。
+    /// If `size_hint` is known, `Content-Length` is set explicitly. The default for a streaming
+    /// body is chunked transfer-encoding, but some WebDAV servers (some NAS devices, old IIS) do
+    /// not accept it, so when the size is known the body is sent with a content-length to favor
+    /// compatibility.
     pub(crate) fn start(
         request: RequestBuilder,
         size_hint: Option<u64>,
@@ -153,24 +157,25 @@ impl WebDavWriter {
             .unwrap_or(false)
     }
 
-    /// チャンネルを閉じてアップロードを確定し、サーバーの応答を検査する。
+    /// Closes the channel, finalizes the upload and checks the server's response.
     fn finalize(&mut self) -> io::Result<()> {
         if self.finalized {
             return Ok(());
         }
         self.finalized = true;
-        // 送信端を落とすとストリームが EOF になり、リクエストのボディが完結する。
+        // Dropping the sending end makes the stream reach EOF, which completes the request body.
         self.tx.take();
         match self.done.recv() {
             Ok(result) => result,
-            // アップロードスレッドが結果を返さず終了した（パニック等）。
+            // The upload thread ended without returning a result (a panic, etc.).
             Err(_) => Err(io::Error::other(
                 "WebDAV upload thread ended without reporting a result",
             )),
         }
     }
 
-    /// 中途アップロードを破棄する（キャンセル時）。送信端を落とせばリクエストは中断される。
+    /// Discards an upload in progress (on cancellation). Dropping the sending end aborts the
+    /// request.
     fn abort(&mut self) {
         self.finalized = true;
         self.tx.take();
@@ -181,8 +186,8 @@ impl Write for WebDavWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.is_cancelled() {
             self.abort();
-            // `ErrorKind::Interrupted` は `write_all` が再試行の合図として扱い無限ループに
-            // なるため使わない（FTP のライターと同じ判断）。
+            // `ErrorKind::Interrupted` is not used, because `write_all` treats it as a signal to
+            // retry and loops forever (the same decision as the FTP writer).
             return Err(io::Error::other("upload cancelled"));
         }
         let Some(tx) = self.tx.as_ref() else {
@@ -191,10 +196,11 @@ impl Write for WebDavWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        // 有界チャンネルが満杯ならここでブロックし、アップロード速度に合わせて背圧をかける。
-        // 呼び出し元はランタイム上ではなくジョブのワーカースレッドのため blocking_send でよい。
+        // If the bounded channel is full, block here and apply backpressure matching the upload
+        // speed. The caller is a job worker thread, not on the runtime, so blocking_send is fine.
         if tx.blocking_send(buf.to_vec()).is_err() {
-            // 受信側が消えた＝アップロードが失敗して終了している。確定処理で真因を取り出す。
+            // The receiving side is gone, i.e. the upload failed and ended. The finalization
+            // takes out the real cause.
             self.finalized = true;
             self.tx.take();
             return Err(match self.done.recv() {
@@ -210,7 +216,8 @@ impl Write for WebDavWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // 共通層は転送後にここを呼ぶ。確定してサーバー側エラーを伝播する。
+        // The common layer calls this after the transfer. Finalize and propagate a server-side
+        // error.
         self.finalize()
     }
 }
@@ -218,8 +225,9 @@ impl Write for WebDavWriter {
 impl Drop for WebDavWriter {
     fn drop(&mut self) {
         if !self.finalized {
-            // flush されずに drop された（保険）。Drop からはエラーを伝播できないため、
-            // 少なくともログに残して観測性を確保する（通常は共通層が flush 済みで no-op）。
+            // Dropped without a flush (a safety net). An error cannot be propagated from Drop, so
+            // it is at least logged to keep it observable (normally the common layer has already
+            // flushed and this is a no-op).
             if let Err(e) = self.finalize() {
                 log::warn!("WebDAV upload finalize on drop failed: {e}");
             }
@@ -231,8 +239,8 @@ impl Drop for WebDavWriter {
 mod tests {
     use super::*;
 
-    /// アップロードスレッドを起こさずにライターの状態遷移だけを検証するための構築子。
-    /// （`start` は実リクエストを要するため、ここではチャンネルを直接組み立てる。）
+    /// A constructor for verifying only the writer's state transitions without waking the upload
+    /// thread. (`start` needs a real request, so the channels are assembled directly here.)
     fn writer_with_channels() -> (
         WebDavWriter,
         tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -262,13 +270,16 @@ mod tests {
         assert_eq!(writer.write(b" world").unwrap(), 6);
         assert_eq!(rx.blocking_recv().as_deref(), Some(&b"hello"[..]));
         assert_eq!(rx.blocking_recv().as_deref(), Some(&b" world"[..]));
-        // 進捗は累積バイト数で通知される。
+        // Progress is reported as the cumulative number of bytes.
         assert_eq!(*seen.lock().unwrap(), vec![5, 11]);
 
-        // flush でチャンネルが閉じ、アップロード結果が伝播する。
+        // flush closes the channel and propagates the upload result.
         done_tx.send(Ok(())).unwrap();
         writer.flush().unwrap();
-        assert!(rx.blocking_recv().is_none(), "送信端が落ちて EOF になる");
+        assert!(
+            rx.blocking_recv().is_none(),
+            "the sending end is dropped and EOF is reached"
+        );
     }
 
     #[test]
@@ -279,7 +290,7 @@ mod tests {
             .unwrap();
         let err = writer
             .flush()
-            .expect_err("サーバーエラーは flush で表面化する");
+            .expect_err("a server error surfaces at flush");
         assert!(err.to_string().contains("507"), "got {err}");
     }
 
@@ -288,7 +299,8 @@ mod tests {
         let (mut writer, _rx, done_tx) = writer_with_channels();
         done_tx.send(Ok(())).unwrap();
         writer.flush().unwrap();
-        // 2 回目は確定済みなので何もせず成功する（drop からの再確定も同様）。
+        // The second one is already finalized, so it does nothing and succeeds (so does a
+        // re-finalization from drop).
         writer.flush().unwrap();
     }
 
@@ -297,7 +309,9 @@ mod tests {
         let (mut writer, _rx, done_tx) = writer_with_channels();
         done_tx.send(Ok(())).unwrap();
         writer.flush().unwrap();
-        let err = writer.write(b"x").expect_err("確定後の書き込みは失敗する");
+        let err = writer
+            .write(b"x")
+            .expect_err("a write after finalization fails");
         assert!(err.to_string().contains("already finalized"), "got {err}");
     }
 
@@ -306,8 +320,10 @@ mod tests {
         let (mut writer, _rx, _done_tx) = writer_with_channels();
         let cancel = Arc::new(AtomicBool::new(true));
         writer.cancel = Some(cancel);
-        let err = writer.write(b"x").expect_err("キャンセル時は中断エラー");
-        // `write_all` が再試行してしまう Interrupted は使わない。
+        let err = writer
+            .write(b"x")
+            .expect_err("an abort error on cancellation");
+        // Interrupted, which makes `write_all` retry, is not used.
         assert_ne!(err.kind(), io::ErrorKind::Interrupted);
         assert!(err.to_string().contains("cancelled"), "got {err}");
     }
@@ -319,11 +335,12 @@ mod tests {
         assert_eq!(writer.written, 0);
     }
 
-    // ─── リダイレクトの表面化（#962） ────────────────────────────────────
+    // ─── Surfacing redirects (#962) ──────────────────────────────────────
     //
-    // GET / PUT は対象がファイルのため末尾 `/` 再試行が効かない。3xx をそのまま失敗にし、
-    // `Location` を添えて表面化させる配線をモックサーバーで固定する。
-    // 転送は自前スレッド＋ランタイムで走るので、テストは同期（非 `#[tokio::test]`）で書く。
+    // A trailing-`/` retry does not work for GET / PUT because the target is a file. The wiring
+    // that makes a 3xx fail as it is and surfaces it with the `Location` attached is pinned with a
+    // mock server. The transfer runs on its own thread and runtime, so the tests are written
+    // synchronously (not `#[tokio::test]`).
 
     use crate::infrastructure::webdav_filesystem::test_support::mock_client;
 
@@ -345,7 +362,7 @@ mod tests {
             "GET /dav/a.txt".to_string(),
         )
         .err()
-        .expect("3xx はボディを読ませず失敗させる");
+        .expect("a 3xx fails without letting the body be read");
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");
@@ -372,9 +389,11 @@ mod tests {
             "PUT /dav/a.txt".to_string(),
         );
 
-        // サーバー側のエラーは flush（確定）で初めて分かる。
+        // A server-side error is only known at flush (finalization).
         let _ = writer.write(b"hello");
-        let err = writer.flush().expect_err("3xx は確定時に伝播する");
+        let err = writer
+            .flush()
+            .expect_err("a 3xx is propagated at finalization");
         let text = err.to_string();
         assert!(text.contains("redirected"), "got {text}");
         assert!(text.contains("https://nas.local/dav/a.txt"), "got {text}");

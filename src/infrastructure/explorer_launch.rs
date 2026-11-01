@@ -1,18 +1,20 @@
-//! カレントフォルダーを Windows のエクスプローラーで開く（#1360）。
+//! Opens the current folder in the Windows Explorer (#1360).
 //!
-//! 起動は [`crate::infrastructure::process_launch`] の共通部（`CreateProcessW` 直呼び）に
-//! 載せる。`ShellExecuteW` を使わないのは、何も起動できなくても成功を返すことがあり
-//! **失敗検出の材料にならない**ため（#877 / #1030）。
+//! The launch rides on the shared part of [`crate::infrastructure::process_launch`] (a direct
+//! `CreateProcessW` call). `ShellExecuteW` is not used because it can return success even when
+//! nothing could be launched, so it is **no basis for detecting failure** (#877 / #1030).
 //!
-//! `CREATE_NEW_CONSOLE` は付けない。ターミナル（#877）だけがコンソールアプリを起こすので
-//! あのフラグが要るのであって、GUI アプリに付けると起動のたびに空のコンソールが出る。
+//! `CREATE_NEW_CONSOLE` is not attached. Only the terminal (#877) starts a console application, so
+//! only it needs that flag, and attaching it to a GUI application would show an empty console on
+//! every launch.
 //!
-//! 作業ディレクトリ（`lpCurrentDirectory`）も渡さない。開く場所は引数で渡しており、
-//! こちらを渡すと**起動したプロセスがそのフォルダーを掴む**（削除・改名が弾かれる）。
+//! The working directory (`lpCurrentDirectory`) is not passed either. The place to open is passed
+//! as an argument, and if the working directory were passed, **the launched process would hold
+//! that folder** (deleting and renaming would be rejected).
 //!
-//! なお `explorer.exe` は起動するとすぐ終了し、実際の表示は常駐しているシェルのプロセスが
-//! 引き受ける。したがって `CreateProcessW` の成否で分かるのは「`explorer.exe` を起こせたか」
-//! までで、ウィンドウが出たかどうかまでは追えない。
+//! Note that `explorer.exe` exits soon after it starts, and the actual display is taken over by
+//! the resident shell process. Therefore what the success of `CreateProcessW` tells is only
+//! "whether `explorer.exe` could be started", and whether a window appeared cannot be followed.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::process_launch::{push_quoted, resolve_program, spawn_detached};
@@ -20,27 +22,28 @@ use std::ffi::OsStr;
 use std::path::Path;
 use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
-/// 起動する実行ファイル名。パス解決は `CreateProcessW` に委ねる。
+/// The executable file name to launch. Path resolution is left to `CreateProcessW`.
 const EXPLORER: &str = "explorer.exe";
 
-/// 起動に失敗したときトーストへ差し込む名前。
+/// The name inserted into the toast when the launch fails.
 ///
-/// `error-external-open` の文言（「対応するアプリがインストールされているか確認してください」）に
-/// 収まる形にする。
+/// It is made to fit the wording of `error-external-open` ("Check that the corresponding app is
+/// installed.").
 const EXPLORER_PRODUCT: &str = "Explorer";
 
-/// `dir` を開くコマンドライン（NUL 終端）。
+/// The command line (NUL-terminated) that opens `dir`.
 ///
-/// パスは `String` を経由せず **UTF-16 のまま**組み立てる（理由は
-/// [`process_launch`](crate::infrastructure::process_launch)）。引用するのは、`explorer.exe` が
-/// 受け取った文字列を `CommandLineToArgvW` の規則で解くため——空白はもちろん、`,` を含む
-/// フォルダー名も引用しないと途中で切られる（`explorer.exe` は `/select,<パス>` のように
-/// カンマを区切りに使う）。
+/// The path is assembled **as UTF-16** without going through a `String` (the reason is in
+/// [`process_launch`](crate::infrastructure::process_launch)). It is quoted because `explorer.exe`
+/// parses the string it receives by the rules of `CommandLineToArgvW` — not only whitespace, but
+/// also a folder name containing `,` is cut off midway unless quoted (`explorer.exe` uses the
+/// comma as a delimiter, as in `/select,<path>`).
 ///
-/// **カンマは実機で測った**（2026-08-14）。`…\1360\a,b` と `…\1360\a` を両方作ってから
-/// `CreateProcessW` へ同じ形で渡すと、引用したほうは `a,b` を開き、引用しないほうは
-/// **`a` を開いた**（起動は成功するので失敗にも見えない）。空白と違い、カンマは
-/// `CommandLineToArgvW` の段階では切れないので**引用しない実装でも一見動いてしまう**。
+/// **The comma was measured on a real machine** (2026-08-14). After creating both `…\1360\a,b` and
+/// `…\1360\a` and passing the same form to `CreateProcessW`, the quoted one opened `a,b` and the
+/// unquoted one **opened `a`** (the launch succeeds, so it does not even look like a failure).
+/// Unlike whitespace, a comma is not split at the `CommandLineToArgvW` stage, so **an
+/// implementation that does not quote seems to work at first glance**.
 fn command_line_for(program: &OsStr, dir: &Path) -> Vec<u16> {
     let mut command_line: Vec<u16> = Vec::new();
     push_quoted(&mut command_line, program);
@@ -50,26 +53,31 @@ fn command_line_for(program: &OsStr, dir: &Path) -> Vec<u16> {
     command_line
 }
 
-/// `dir` をエクスプローラーで開く。
+/// Opens `dir` in the Explorer.
 ///
-/// 起動できなければ [`AppError::ExternalOpenFailed`] を返す。呼び出し側は無反応にせず
-/// トーストで知らせること。
+/// If it cannot be launched, returns [`AppError::ExternalOpenFailed`]. The caller must announce it
+/// with a toast rather than leave nothing happening.
 pub fn open_in_explorer(dir: &Path) -> Result<(), AppError> {
-    // 実行ファイルは**現在ディレクトリを見ずに**解決する。裸の名前のままだと、そこに置かれた
-    // 同名の exe が起動しうる（理由は [`process_launch`](crate::infrastructure::process_launch)）。
+    // The executable is resolved **without looking at the current directory**. With a bare name, an
+    // exe of the same name placed there could be launched (the reason is in
+    // [`process_launch`](crate::infrastructure::process_launch)).
     let Some(program) = resolve_program(EXPLORER) else {
-        log::warn!("open_in_explorer: {EXPLORER} を解決できない");
+        log::warn!("open_in_explorer: could not resolve {EXPLORER}");
         return Err(AppError::ExternalOpenFailed(EXPLORER_PRODUCT.to_string()));
     };
     let mut command_line = command_line_for(&program, dir);
 
     match spawn_detached(&mut command_line, None, PROCESS_CREATION_FLAGS(0)) {
         Ok(()) => {
-            log::info!("open_in_explorer: {} で起動 ({})", EXPLORER, dir.display());
+            log::info!(
+                "open_in_explorer: launched with {} ({})",
+                EXPLORER,
+                dir.display()
+            );
             Ok(())
         }
         Err(error) => {
-            log::warn!("open_in_explorer: {} を起動できず ({error})", EXPLORER);
+            log::warn!("open_in_explorer: could not launch {} ({error})", EXPLORER);
             Err(AppError::ExternalOpenFailed(EXPLORER_PRODUCT.to_string()))
         }
     }
@@ -79,20 +87,20 @@ pub fn open_in_explorer(dir: &Path) -> Result<(), AppError> {
 mod tests {
     use super::*;
 
-    /// NUL 終端のコマンドラインを、比較しやすいよう文字列へ戻す。
+    /// Turns the NUL-terminated command line back into a string, to make it easy to compare.
     fn text(command_line: &[u16]) -> String {
-        assert_eq!(command_line.last(), Some(&0), "NUL 終端であること");
-        String::from_utf16(&command_line[..command_line.len() - 1]).expect("妥当な UTF-16")
+        assert_eq!(command_line.last(), Some(&0), "must be NUL-terminated");
+        String::from_utf16(&command_line[..command_line.len() - 1]).expect("valid UTF-16")
     }
 
-    /// 解決済みの実行ファイルパスを使う。テストは実環境の解決結果に依存しないよう、
-    /// 空白を含む固定のパスを渡す。
+    /// Uses an already-resolved executable path. So that the tests do not depend on the
+    /// resolution result of the real environment, a fixed path containing whitespace is passed.
     fn program() -> std::ffi::OsString {
         std::ffi::OsString::from(r"C:\Program Files\Fake\explorer.exe")
     }
 
-    /// **実行ファイルのパスも引用する**。解決先には空白が入りうるので、裸で置くと
-    /// `C:\Program` を起動しようとして失敗する。
+    /// **The path of the executable is quoted too.** The resolved location can contain
+    /// whitespace, so placed bare it would try to launch `C:\Program` and fail.
     #[test]
     fn the_program_path_is_quoted_too() {
         let command_line = command_line_for(&program(), Path::new(r"C:\work\project"));
@@ -114,21 +122,31 @@ mod tests {
         );
     }
 
-    /// 実環境で `explorer.exe` が解決でき、しかも**現在ディレクトリではなく**
-    /// Windows ディレクトリの実体に決まること（#1360 / PR #1629 のレビュー指摘）。
+    /// In the real environment `explorer.exe` can be resolved, and it settles on the real entity in
+    /// the Windows directory, **not the current directory** (#1360 / a review finding of PR #1629).
     #[test]
     fn explorer_resolves_to_an_absolute_path_outside_the_current_directory() {
-        let resolved = resolve_program(EXPLORER).expect("explorer.exe は必ず解決できる");
+        let resolved = resolve_program(EXPLORER).expect("explorer.exe must always be resolvable");
         let path = Path::new(&resolved);
-        assert!(path.is_absolute(), "絶対パスであること: {}", path.display());
-        assert!(path.is_file(), "実体を指していること: {}", path.display());
+        assert!(
+            path.is_absolute(),
+            "must be an absolute path: {}",
+            path.display()
+        );
+        assert!(
+            path.is_file(),
+            "must point at a real entity: {}",
+            path.display()
+        );
     }
 
-    /// 末尾の `\` は倍にして閉じ引用符を守る。`"C:\"` のままでは `CommandLineToArgvW` が
-    /// 引用符をエスケープ済みとみなし、`explorer.exe` へ `C:"` が渡る（ドライブ直下で必ず起きる）。
+    /// A trailing `\` is doubled to protect the closing quote. With `"C:\"` as it is,
+    /// `CommandLineToArgvW` would regard the quote as already escaped, and `C:"` would be passed to
+    /// `explorer.exe` (this always happens directly under a drive).
     ///
-    /// 引用規則そのものの検証は [`process_launch`](crate::infrastructure::process_launch) に
-    /// あるので、ここでは**この経路が実際にその規則を通っている**ことだけを見る。
+    /// The verification of the quoting rules themselves is in
+    /// [`process_launch`](crate::infrastructure::process_launch), so here we look only at the fact
+    /// that **this route actually goes through those rules**.
     #[test]
     fn trailing_backslashes_are_doubled_before_the_closing_quote() {
         let command_line = command_line_for(&program(), Path::new(r"C:\"));
@@ -138,7 +156,8 @@ mod tests {
         );
     }
 
-    /// UNC 共有もそのまま渡す。先頭の `\\` は閉じ引用符の直前ではないので倍にしない。
+    /// A UNC share is also passed as it is. The leading `\\` is not right before the closing quote,
+    /// so it is not doubled.
     #[test]
     fn unc_paths_are_passed_through_unchanged() {
         let command_line = command_line_for(&program(), Path::new(r"\\server\share\docs"));
@@ -148,8 +167,9 @@ mod tests {
         );
     }
 
-    /// `,` を含むフォルダー名を引用で守る。`explorer.exe` はカンマを引数の区切りに使うため
-    /// （`/select,<パス>`）、裸で渡すと途中で切られて別の場所が開く。
+    /// A folder name containing `,` is protected by quoting. `explorer.exe` uses the comma as an
+    /// argument delimiter (`/select,<path>`), so passed bare it is cut off midway and another place
+    /// opens.
     #[test]
     fn commas_in_folder_names_stay_inside_the_quotes() {
         let command_line = command_line_for(&program(), Path::new(r"C:\a,b\c"));
@@ -159,16 +179,17 @@ mod tests {
         );
     }
 
-    /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）も欠落させない。
+    /// A folder name that is not valid UTF-16 (a lone surrogate) is not lost either.
     ///
-    /// `to_string_lossy()` を挟むとサロゲートが U+FFFD へ置換され、**存在しない別のパス**が
-    /// 渡る（`explorer.exe` の起動自体は成功するので、失敗にすら見えない）。
+    /// Going through `to_string_lossy()` would replace the surrogate with U+FFFD, and **another
+    /// path that does not exist** would be passed (the launch of `explorer.exe` itself succeeds, so
+    /// it does not even look like a failure).
     #[test]
     fn lone_surrogates_in_folder_names_survive() {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
-        // `C:\<未対サロゲート>\`
+        // `C:\<lone surrogate>\`
         let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x005C];
         let dir = OsString::from_wide(&raw);
 
@@ -177,10 +198,10 @@ mod tests {
         let mut expected: Vec<u16> =
             r#""C:\Program Files\Fake\explorer.exe" ""#.encode_utf16().collect();
         expected.extend_from_slice(&raw);
-        // 末尾の `\` を倍にしてから閉じる。
+        // Double the trailing `\` and then close.
         expected.extend("\\\"".encode_utf16().chain(std::iter::once(0)));
         assert_eq!(command_line, expected);
-        // 置換文字が混ざっていないこと（U+FFFD）。
+        // No replacement character is mixed in (U+FFFD).
         assert!(!command_line.contains(&0xFFFD));
     }
 }

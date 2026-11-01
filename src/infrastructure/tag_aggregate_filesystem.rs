@@ -1,48 +1,56 @@
-//! タグの横断集約（`tag://{id}`）を供給する読み取り専用の疑似 FS（#1318）。
+//! A read-only pseudo file system that supplies the cross-cutting aggregation of a tag
+//! (`tag://{id}`) (#1318).
 //!
-//! ツリーの「タグ」セクションからタグを選ぶと、そのタグが付いた**あらゆる場所の実体**が
-//! 1 つの一覧に並ぶ。付与表（[`TagManager`]）が持つのはアイテムの正規 URL（#1317）なので、
-//! ここはそれを [`VirtualPath::from_string`] で復元し、**項目ごとに出所 FS を解決して**
-//! `get_item` で実体を引く。
+//! When a tag is selected from the tree's "Tags" section, the **real entities in every location**
+//! carrying that tag line up in a single list. What the assignment table ([`TagManager`]) holds is
+//! the canonical URL of an item (#1317), so this module restores it with
+//! [`VirtualPath::from_string`], **resolves the source file system for each item**, and fetches the
+//! real entity with `get_item`.
 //!
-//! # `pinned://` との違い
+//! # Difference from `pinned://`
 //!
-//! 「タグ」セクション見出し（`tag://`）そのものは `pinned://` と同型で、
-//! [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) に
-//! [`build_tag_children`] を注げば済む。違うのは**その子**——ピンの子は行き先が実体
-//! フォルダーで終わるが、タグの子は `tag://{id}` という**もう 1 段の合成ビュー**になる。
-//! この 1 段のために本モジュールがある。
+//! The "Tags" section heading (`tag://`) itself has the same shape as `pinned://`, and injecting
+//! [`build_tag_children`] into
+//! [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) is enough. What
+//! differs is **its children** — the destination of a pin's child ends at a real-entity folder, but
+//! a tag's child becomes `tag://{id}`, **one more level of synthetic view**. This module exists for
+//! that one level.
 //!
-//! また `build_pinned_children` は全項目を `FileType::Directory` 固定・サイズ 0 で返す
-//! （ピンはフォルダーだけなので成り立つ）。タグはファイルが主対象なので、種別・サイズ・
-//! 日時を実体から埋めなければ一覧として使えない。**保存はしない**——`tags.toml` に写した
-//! 値は別プロセスの更新で古くなり、画面が嘘をつく。そもそも「実体が消えたキーは列挙から
-//! 落とす」という要件が `get_item` を要求するので、写しても往復は減らない。
+//! Also, `build_pinned_children` returns every item with `FileType::Directory` fixed and size 0
+//! (which works because pins are only folders). Tags mainly target files, so the type, size and
+//! date must be filled in from the real entity, or the list cannot be used. **It is not stored**
+//! — values copied into `tags.toml` go stale through an update by another process, and the screen
+//! lies. In the first place, the requirement "drop a key whose real entity is gone from the
+//! listing" requires `get_item`, so copying would not reduce the round trips.
 //!
-//! # path 引数のディスパッチ規約
+//! # Dispatch convention for the path argument
 //!
-//! [`SearchFileSystem`](crate::infrastructure::search_filesystem) と同じ形をとる。渡された
-//! パスが**自分の集約ロケーション**（`tag://{id}`）なら合成応答、それ以外（結果項目の実体
-//! パス）は**その項目自身の FS へ委譲**する。委譲しないと「任意のパスに集約全体を返す」
-//! ことになり、再帰列挙（`collect_directory`）が無限再帰する。
+//! It takes the same form as [`SearchFileSystem`](crate::infrastructure::search_filesystem). If the
+//! given path is **its own aggregation location** (`tag://{id}`), it answers synthetically;
+//! otherwise (the real-entity path of a result item) it **delegates to that item's own FS**.
+//! Without delegation it would "return the whole aggregation for any path", and a recursive listing
+//! (`collect_directory`) would recurse infinitely.
 //!
-//! 違いは委譲先で、あちらは基底 FS 1 つ、こちらは**パスごとに解決**する
-//! （[`LocationFileSystemResolver`]）。タグの一覧はローカルとクラウドが同居する。
+//! The difference is the delegation target: there it is one base FS, here it is **resolved per
+//! path** ([`LocationFileSystemResolver`]). A tag's list has local and cloud items side by side.
 //!
-//! # 能力アクセサを持たない理由
+//! # Why it has no capability accessors
 //!
-//! `as_writable()` / `as_shell_actionable()` などは**引数にパスを取らない**。項目ごとに
-//! FS が違う一覧では、どの FS の能力を返せばよいか決めようがない——先頭項目の FS を返せば、
-//! 2 件目以降が黙って別の FS の実装で処理される。したがってすべて `None`（既定）にし、
-//! 項目ごとの解決が要る操作は**呼び出し側で**行う:
+//! `as_writable()` / `as_shell_actionable()` and the like **take no path argument**. In a list
+//! where the FS differs per item, there is no deciding which FS's capability to return — if the
+//! first item's FS were returned, the second and later items would be silently processed by another
+//! FS's implementation. So all of them are `None` (the default), and the operations that need
+//! per-item resolution are done **on the caller's side**:
 //!
-//! - コピー / 移動 … `is_cross_fs_listing` の経路（#1644）が項目ごとに FS を解決する。
-//! - 開く（実行・外部オープン）… `FileExecuteController` が同じ判定で項目の FS を引く。
-//! - 削除 … `DeleteJob` が項目ごとの出所 FS を受け、FS ごとに束ね直して消す（#1757）。
-//!   対象の収集はコピー / 移動と同じ `selection_transfer_sources` の 1 か所。
+//! - Copy / move … the `is_cross_fs_listing` route (#1644) resolves the FS per item.
+//! - Open (execute, external open) … `FileExecuteController` looks up the item's FS with the same
+//!   decision.
+//! - Delete … `DeleteJob` receives the source FS of each item, regroups them per FS and deletes
+//!   (#1757). The collection of targets is a single place, `selection_transfer_sources`, the same
+//!   as for copy / move.
 //!
-//! 集約ビュー「への」貼り付け・新規作成は、実体を持たない場所なので presentation 層が
-//! 事前に拒否する（`has_real_dest`）。
+//! Pasting or creating **into** the aggregation view is a place with no real entity, so the
+//! presentation layer rejects it beforehand (`has_real_dest`).
 
 use crate::application::tag_manager::TagManager;
 use crate::domain::error::AppError;
@@ -54,21 +62,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 「タグ」セクション見出しの疑似パス。スキーム接頭辞（domain の単一定義）そのもの。
+/// The pseudo path of the "Tags" section heading. It is the scheme prefix (the single definition in
+/// domain) itself.
 ///
-/// `pinned://` 等と違って**別の綴りを作らない**のは、集約ロケーション `tag://{id}` と
-/// 同じスキームで階層を表すため（詳細は [`TAG_URL_PREFIX`]）。
+/// Unlike `pinned://` etc., it **does not create a separate spelling**, because the hierarchy is
+/// expressed with the same scheme as the aggregation location `tag://{id}` (see
+/// [`TAG_URL_PREFIX`] for details).
 pub const TAG_ROOT_PATH: &str = TAG_URL_PREFIX;
 
-/// 一度に sink へ流す件数。クラウドの項目は 1 件につき 1 往復かかるので、全件そろうまで
-/// 待たずに届いた分から一覧へ出す（#533 のストリーミング列挙と同じ契約）。
+/// The number of items pushed to the sink at one time. A cloud item costs one round trip each, so
+/// instead of waiting until all are ready, those that have arrived are put into the list first (the
+/// same contract as the streaming listing of #533).
 const BATCH_SIZE: usize = 32;
 
-/// 「タグ」セクション（`tag://`）直下の項目＝定義済みタグを表示順（作成順）で構築する。
+/// Builds the items directly under the "Tags" section (`tag://`) = the defined tags, in display
+/// order (creation order).
 ///
-/// 行き先は `tag://{id}`。**名前ではなく ID を載せる**のは、改名で行き先が変わらない
-/// ようにするため（#1317 が付与表を ID 参照にしたのと同じ理由）——タブや履歴に残った
-/// ロケーションが、タグを改名しただけで迷子にならない。
+/// The destination is `tag://{id}`. The **ID, not the name, is carried** so that renaming does not
+/// change the destination (the same reason #1317 made the assignment table refer to IDs) — a
+/// location left in a tab or history does not get lost just because the tag was renamed.
 pub fn build_tag_children(store: &Option<Arc<TagManager>>) -> Vec<FileItem> {
     let Some(store) = store else {
         return Vec::new();
@@ -90,20 +102,23 @@ pub fn build_tag_children(store: &Option<Arc<TagManager>>) -> Vec<FileItem> {
         .collect()
 }
 
-/// タグ 1 件の集約ロケーション文字列（`tag://{id}`）。
+/// The aggregation location string of one tag (`tag://{id}`).
 fn tag_location(id: &TagId) -> String {
     format!("{TAG_URL_PREFIX}{id}")
 }
 
-/// タグを**場所・選択肢として出す面**の表示名（#1769）。一時タグなら
-/// `tag-temporary-label`（`{ $name }（一時）`）を、そうでなければ素の名前を返す。
+/// The display name for the **surfaces that present a tag as a place or a choice** (#1769). For a
+/// temporary tag it returns `tag-temporary-label` (`{ $name } (temporary)`), otherwise the plain
+/// name.
 ///
-/// 通す面は [`build_tag_children`]（ツリーの「タグ」直下）と [`tag_display_name`]
-/// （タブ名・パンくず経由）——タグを場所や選択肢として選ばせる箇所。**項目側の表示**
-/// （バッジ・「タグ」列・インフォチップ、いずれも [`TagStore::tags_for`] /
-/// [`TagStore::tags_for_item`] が返す [`Tag`] の `name` を直接使う）と `tag:` 検索
-/// （`TagRule` の条件照合）は素の名前のまま——項目に何十個も並ぶ場所で毎回「（一時）」を
-/// 付けると読みづらく、検索条件の一致にも一時かどうかは関係ないため。
+/// The surfaces that go through it are [`build_tag_children`] (directly under "Tags" in the tree)
+/// and [`tag_display_name`] (via the tab name and breadcrumbs) — the places where a tag is chosen
+/// as a place or a choice. **The item-side display** (badges, the "Tags" column and the info chip,
+/// all of which use the `name` of the [`Tag`] returned by [`TagStore::tags_for`] /
+/// [`TagStore::tags_for_item`] directly) and the `tag:` search (the condition check of `TagRule`)
+/// keep the plain name — putting "(temporary)" every time in a place where dozens of them line up
+/// on an item would be hard to read, and whether a tag is temporary has nothing to do with whether
+/// a search condition matches.
 pub fn tag_label(tag: &Tag) -> String {
     if tag.temporary {
         crate::fl!("tag-temporary-label", name = tag.name.as_str())
@@ -112,17 +127,18 @@ pub fn tag_label(tag: &Tag) -> String {
     }
 }
 
-/// タグの**名前**を定義表から引く（#1318）。`tag://{id}` の URL は安定 ID しか持たないので、
-/// 名前はここを通さないと出せない。
+/// Looks up the **name** of a tag from the definition table (#1318). The URL `tag://{id}` holds
+/// only the stable ID, so the name cannot be shown without going through here.
 ///
-/// **名前を出す全経路がここを通る**——タブ名（[`tag_view_label`] 経由）・パンくず
-/// （`breadcrumb::apply_tag_labels`）・ツリーのノード（[`build_tag_children`] が
-/// `TagStore::tags()` から直に取る同じ値）。
+/// **Every route that shows the name goes through here** — the tab name (via [`tag_view_label`]),
+/// the breadcrumbs (`breadcrumb::apply_tag_labels`), and the tree node ([`build_tag_children`]
+/// takes the same value directly from `TagStore::tags()`).
 ///
-/// 定義が見つからなければ ID へフォールバックする。開いたままタグを削除した場合に通る経路で、
-/// 空文字を返さないのが要点（名前の無い項目は描画側で扱いに困る, #487）。
+/// If the definition is not found, it falls back to the ID. This is the route taken when the tag is
+/// deleted while it is open, and the point is not to return an empty string (an item with no name
+/// is hard for the rendering side to handle, #487).
 ///
-/// 一時タグ（#1769）は [`tag_label`] を通した表示名（`… （一時）`）を返す。
+/// A temporary tag (#1769) returns the display name passed through [`tag_label`] (`… (temporary)`).
 pub fn tag_display_name(store: Option<&TagManager>, id: &TagId) -> String {
     store
         .and_then(|s| s.tags().into_iter().find(|t| &t.id == id))
@@ -131,25 +147,27 @@ pub fn tag_display_name(store: Option<&TagManager>, id: &TagId) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// タグ集約ロケーションの**単独で意味が通る表示名**（`タグ: 作業中`）。
+/// The **display name of a tag aggregation location that makes sense on its own** (`Tag: 作業中`).
 ///
-/// タブ名・`get_item` の名前に使う。**そこだけが「タグの中に居る」という文脈を自前で
-/// 示す必要がある**——タブは 1 枚で場所を表すので、名前だけだと普通のフォルダーと区別が
-/// 付かない。パンくずとツリーは親（「タグ」見出し）が文脈を出しているので、
-/// [`tag_display_name`] の素の名前を使う（「タグ > タグ: 作業中」にしない）。
+/// Used for the tab name and the name of `get_item`. **Only there does it need to show the context
+/// "inside a tag" by itself** — a tab expresses a place on its own, so the name alone cannot be
+/// told from an ordinary folder. The breadcrumbs and the tree use the plain name of
+/// [`tag_display_name`], because the parent (the "Tags" heading) already shows the context (it does
+/// not become `Tags > Tag: 作業中`).
 pub fn tag_view_label(store: Option<&TagManager>, id: &TagId) -> String {
     let name = tag_display_name(store, id);
     crate::fl!("tag-view-name", name = name.as_str())
 }
 
-/// 所在を遡るときのループ上限。パスの深さは実際にはこれよりずっと浅いので、効くのは
-/// `parent()` が縮まない形を返す FS を将来足してしまったときだけ（保険）。
+/// The loop limit when tracing a location back. Real path depths are far shallower than this, so
+/// it takes effect only if an FS is added in the future that returns a `parent()` that does not
+/// shrink (insurance).
 const MAX_LOCATION_DEPTH: usize = 256;
 
-/// 「場所」列（#1303）の区切り文字を、その項目の出所で決める。
+/// Decides the separator character of the "Location" column (#1303) by the item's source.
 ///
-/// バックスラッシュの世界は物理パス・アーカイブ内部パス・シェル名前空間で、残り
-/// （URL 系クラウド・SFTP / FTP / WebDAV / S3）は `/`。
+/// The backslash world is physical paths, archive-internal paths and the shell namespace; the rest
+/// (URL-style clouds, SFTP / FTP / WebDAV / S3) use `/`.
 fn location_separator(vpath: &VirtualPath) -> char {
     match vpath {
         VirtualPath::Physical(_) | VirtualPath::Archive { .. } | VirtualPath::Shell(_) => '\\',
@@ -157,25 +175,29 @@ fn location_separator(vpath: &VirtualPath) -> char {
     }
 }
 
-/// ロケーションが疑似ルートか——セクション見出し（`drives://` / `cloud://` / `tag://` …）と
-/// サービスの疑似ルート（`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://`）。
+/// Whether the location is a pseudo root — a section heading (`drives://` / `cloud://` / `tag://`
+/// …) or a service pseudo root (`onedrive-root://` / `sharepoint-root://` /
+/// `sharepoint-site://`).
 ///
-/// どちらも `Physical` にスキーム付きの文字列を入れた形で表され（#797）、判定は
-/// [`is_pseudo_root_path`] の 1 つに乗る。**実体のある場所ではない**ので、所在を遡るのは
-/// その 1 つ手前で止め、遡った先がここなら所在そのものを出さない。
+/// Both are expressed as a `Physical` holding a string with a scheme (#797), and the decision rides
+/// on the single [`is_pseudo_root_path`]. They are **not places with a real entity**, so tracing a
+/// location back stops one step before, and if the place traced back to is here, the location
+/// itself is not shown.
 fn is_section_root(vpath: &VirtualPath) -> bool {
     matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
 }
 
-/// 所在を「割り戻せない頭」と「名前の列」へ分ける（#1772）。
+/// Splits a location into a "head that cannot be split back" and a "list of names" (#1772).
 ///
-/// **文字列を割らずに [`VirtualPath::parent`] / [`VirtualPath::file_name`] で遡る。** 名前に
-/// 区切りを置ける FS（Google Drive はフォルダー名に `/` を置ける）でも境界を失わないのが
-/// 要点で、これは `RelativeLocation::from_joined` にはできない（#1645）。
+/// **It traces back with [`VirtualPath::parent`] / [`VirtualPath::file_name`] without splitting the
+/// string.** The point is not to lose the boundary even on an FS that can put a separator in a name
+/// (Google Drive can put `/` in a folder name), which `RelativeLocation::from_joined` cannot do
+/// (#1645).
 ///
-/// 遡りはセクション見出しの 1 つ手前で止め、そこを頭にする——ドライブルート `C:\`・
-/// サーバールート `sftp://alice@host:22/`・SharePoint のライブラリルート。頭は区切りの 2 連
-/// （`://`）を含みうるので割り戻せず、[`RelativeLocation::absolute`] の root として載せる。
+/// The trace stops one step before the section heading and takes that as the head — the drive root
+/// `C:\`, the server root `sftp://alice@host:22/`, the SharePoint library root. The head can
+/// contain a doubled separator (`://`) and so cannot be split back, so it is placed as the root of
+/// [`RelativeLocation::absolute`].
 fn decompose(location: &VirtualPath) -> (String, Vec<Arc<str>>) {
     let mut segments: Vec<Arc<str>> = Vec::new();
     let mut current = location.clone();
@@ -196,38 +218,42 @@ fn decompose(location: &VirtualPath) -> (String, Vec<Arc<str>>) {
     (current.address_bar_path(), segments)
 }
 
-/// 項目の「場所」＝親ロケーションの表示（#1303 / #1318）。導出できないものは `None`。
+/// The "location" of an item = the display of the parent location (#1303 / #1318). `None` for what
+/// cannot be derived.
 ///
-/// 検索結果の所在が**起点からの相対**なのに対し、タグ集約の所在は**絶対**になる。起点が
-/// 無いのだから相対にしようがなく、`C:\work\docs` の `docs` だけを見せても、別ドライブの
-/// 同名フォルダーと区別が付かない。
+/// While the location of a search result is **relative to the origin**, the location of a tag
+/// aggregation is **absolute**. There is no origin, so it cannot be made relative, and showing only
+/// `docs` of `C:\work\docs` could not be told from a same-named folder on another drive.
 ///
-/// # 割り戻せない頭はセグメントの外へ置く（#1772）
+/// # A head that cannot be split back is placed outside the segments (#1772)
 ///
-/// [`RelativeLocation`] は**セグメント列を正**とし、表示はそこから区切りで連結して導く
-/// （#1645。名前に区切りを置ける FS で階層再現の宛先を取り違えないための設計）。したがって
-/// **連結で元へ戻らない表記はセグメントにできない**——URL 形式の `sftp://host/…` は `://` が
-/// 区切りの 2 連なので、割ると空セグメントが落ちて `sftp:/host/…` に化ける。ローカルの
-/// `C:` や UNC の `\\server\share` も同じで、これらは「フォルダー名」ではない。
+/// [`RelativeLocation`] takes the **segment list as the truth** and derives the display by joining
+/// them with the separator (#1645; a design so that the destination of a hierarchy-preserving copy
+/// is not mixed up on an FS that can put a separator in a name). So **a notation that does not
+/// return to the original by joining cannot be a segment** — in the URL form `sftp://host/…`, `://`
+/// is a doubled separator, so splitting drops the empty segment and it turns into `sftp:/host/…`.
+/// The same goes for the local `C:` and the UNC `\\server\share`; these are not "folder names".
 ///
-/// そこで**割らずに [`decompose`] で遡り**、割り戻せない頭は
-/// [`RelativeLocation::absolute`] の root（表示専用）に、残りは真の名前の列として載せる。
+/// So it **traces back with [`decompose`] without splitting**, placing the head that cannot be
+/// split back as the root of [`RelativeLocation::absolute`] (display only) and the rest as a list
+/// of true names.
 ///
-/// 導いた表示が元の [`VirtualPath::address_bar_path`] と一致するかは最後に照合する。
-/// **バリアントごとの許可リストを持たない**のが要点で、遡りが噛み合わない FS を将来足しても
-/// 化けた文字列を出さずに空欄へ倒れる。末尾の区切り（ドライブルート `C:\`）だけは
-/// [`RelativeLocation`] 側が持たないので、比較の前に落とす。
+/// Whether the derived display matches the original [`VirtualPath::address_bar_path`] is checked at
+/// the end. The point is that it **keeps no allow-list per variant**, so even if an FS whose trace
+/// does not mesh is added in the future, it falls to blank instead of showing a garbled string.
+/// Only the trailing separator (the drive root `C:\`) is not held on the [`RelativeLocation`] side,
+/// so it is dropped before the comparison.
 ///
-/// # 親がセクション見出しなら所在は無い
+/// # If the parent is a section heading, there is no location
 ///
-/// 祖先を持たないパスがここへ落ちる。フラット ID のクラウド（Google Drive / Box）の付与キーは
-/// **その項目自身の不透明 ID**（#1317）なので、親を引くと実体のある場所ではなく
-/// 「クラウドドライブ」見出し（`cloud://`）へ飛ぶ。**バリアント名では判定しない**——
-/// `gdrive://` でも祖先チェーンが揃っていれば所在は出せるので、見ているのは
-/// 「親が見出しか」だけにする。
+/// A path with no ancestors falls here. The assignment key of a flat-ID cloud (Google Drive / Box)
+/// is **the opaque ID of the item itself** (#1317), so looking up the parent jumps not to a place
+/// with a real entity but to the "Cloud Drives" heading (`cloud://`). **It is not decided by the
+/// variant name** — even for `gdrive://`, the location can be shown if the ancestor chain is
+/// complete, so all that is looked at is "whether the parent is a heading".
 ///
-/// チェーンを API で調達してからここを通し直すのは [`item_location_or_ask_fs`] の役目で、
-/// **この関数は与えられたパスだけを見る**（#1778）。
+/// Procuring the chain with the API and passing it through here again is the job of
+/// [`item_location_or_ask_fs`], and **this function looks only at the path it is given** (#1778).
 fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
     let parent = vpath.parent()?;
     if is_section_root(&parent) {
@@ -240,18 +266,22 @@ fn item_location_of(vpath: &VirtualPath) -> Option<RelativeLocation> {
     (location.display() == display.trim_end_matches(separator)).then_some(location)
 }
 
-/// 1 件ぶんの「場所」。キーだけで出せなければ**出所 FS に祖先を補ってもらう**（#1778）。
+/// The "location" of one item. If it cannot be produced from the key alone, **the source FS is
+/// asked to supply the ancestors** (#1778).
 ///
-/// フラット ID のクラウド（Google Drive / Box）の付与キーは**その項目自身の不透明 ID**
-/// （#1317）なので、キーだけを遡っても「クラウドドライブ」見出しへ出てしまう。祖先は API を
-/// 引かなければ分からない——その口が [`FileSystem::resolve_virtual_path`] で、ここはその
-/// 戻り値へ**同じ [`item_location_of`] を通す**。所在の導出を 2 通り持たせないのが要点で、
-/// FS ごとに別の組み立てを書くと片方だけ直された形で綴りが割れる（#1645 / #1757）。
+/// The assignment key of a flat-ID cloud (Google Drive / Box) is **the opaque ID of the item
+/// itself** (#1317), so tracing back from the key alone lands on the "Cloud Drives" heading. The
+/// ancestors cannot be known without calling the API — that entry is
+/// [`FileSystem::resolve_virtual_path`], and here **the same [`item_location_of`] is applied to its
+/// return value**. The point is not to have two ways of deriving a location; if each FS wrote a
+/// different construction, only one of them would get fixed and the spelling would split (#1645 /
+/// #1757).
 ///
-/// 補完は**キーだけでは出せなかったときにだけ**要求する。1 件につき往復が増える（Box は深さに
-/// 依らず 1 回、Google Drive は段の数だけ＝祖先キャッシュで共有）ので、祖先が揃っているパスに
-/// まで撃たない。補えない FS では素通しの既定実装が同じ値を返すため、もう一度 `None` になって
-/// 空欄のままになる。
+/// The supplement is requested **only when the key alone could not produce it**. It adds round
+/// trips per item (Box once regardless of depth, Google Drive as many as the number of levels =
+/// shared by the ancestor cache), so it is not fired even at a path whose ancestors are complete.
+/// On an FS that cannot supply, the pass-through default implementation returns the same value, so
+/// it becomes `None` again and stays blank.
 fn item_location_or_ask_fs(
     fs: &Arc<dyn FileSystem>,
     vpath: &VirtualPath,
@@ -259,14 +289,17 @@ fn item_location_or_ask_fs(
     item_location_of(vpath).or_else(|| item_location_of(&fs.resolve_virtual_path(vpath.clone())))
 }
 
-/// 1 つのタグに付いたアイテムを、あらゆる場所から集めて見せる読み取り専用の疑似 FS。
+/// A read-only pseudo file system that gathers and shows the items carrying one tag from every
+/// location.
 pub struct TagAggregateFileSystem {
-    /// 付与表。列挙のたびに引き直す（付け外しは別ペインからも起こる）。
+    /// The assignment table. It is looked up again on every listing (assigning and removing can
+    /// also happen from another pane).
     store: Arc<TagManager>,
-    /// このビューが見ているタグ。
+    /// The tag this view is looking at.
     tag: TagId,
-    /// 項目 1 件ごとの出所 FS を解決する口。**このビュー自身は解決先に含まれない**ので、
-    /// 委譲が自分へ戻る循環は構造で起きない（`SchemeLocationResolver` 参照）。
+    /// The entry that resolves the source FS of each item. **This view itself is not included among
+    /// the resolution targets**, so a cycle where the delegation comes back to itself cannot occur
+    /// by construction (see `SchemeLocationResolver`).
     resolver: Arc<dyn LocationFileSystemResolver>,
 }
 
@@ -283,38 +316,43 @@ impl TagAggregateFileSystem {
         }
     }
 
-    /// このビュー自身のロケーション文字列。
+    /// The location string of this view itself.
     fn own_location(&self) -> String {
         tag_location(&self.tag)
     }
 
-    /// 渡されたパスがこのビュー自身か。偽なら結果項目の実体パスであり、委譲する。
+    /// Whether the given path is this view itself. If false, it is the real-entity path of a result
+    /// item and is delegated.
     ///
-    /// **接頭辞一致にしない。** `tag://` で始まるだけの別のタグ（`tag://t2`）をこの FS が
-    /// 引き受けると、開いているのと違うタグの中身が返る。判定は自分の 1 点だけ。
+    /// **It is not a prefix match.** If this FS took on another tag that merely starts with
+    /// `tag://` (`tag://t2`), the contents of a tag different from the one that is open would be
+    /// returned. The check is only for itself, a single point.
     fn is_own_location(&self, path: &Path) -> bool {
         path.to_string_lossy() == self.own_location()
     }
 
-    /// 表示名（タブ名・`get_item` の名前）。定義が消えていれば ID にフォールバックする。
+    /// The display name (the tab name and the name of `get_item`). If the definition is gone, it
+    /// falls back to the ID.
     ///
-    /// 開いたままタグを削除した場合に通る。空文字を返さないのが要点で、名前の無い項目は
-    /// 描画側で扱いに困る（#487）。
+    /// This route is taken when the tag is deleted while it is open. The point is not to return an
+    /// empty string, because an item with no name is hard for the rendering side to handle (#487).
     fn label(&self) -> String {
         tag_view_label(Some(&self.store), &self.tag)
     }
 
-    /// 実体パス（結果項目）を、その項目自身の FS と FS 境界パスへ解決する。
+    /// Resolves a real-entity path (a result item) to that item's own FS and the FS boundary path.
     ///
-    /// `tag://…` は**ここへ来てはならない**。来たら（手編集された `tags.toml` に集約 URL が
-    /// 書かれていた等）明示エラーで止める——素通しすると解決が自分へ戻り、
-    /// `collect_directory` が無限再帰する。
+    /// `tag://…` **must not come here**. If it does (an aggregation URL was written in a
+    /// hand-edited `tags.toml`, etc.), it is stopped with an explicit error — passing it through
+    /// would make the resolution come back to itself, and `collect_directory` would recurse
+    /// infinitely.
     ///
-    /// 解決は実在の門番を持たない `resolve_location_unverified`（#2142）。`resolve_location`
-    /// は書庫・シェルで「そのパスが在るか」を先に確かめるので、委譲先のメソッド（`get_item` /
-    /// `try_exists` / `open_read`…）と合わせて同じ書庫を 2 回読んでいた。実在の答えは委譲先の
-    /// 各メソッドが出す——無いパスの `try_exists` は門番の `Err(PathNotFound)` ではなく
-    /// `Ok(false)` になる（`try_exists` 本来の契約）。
+    /// The resolution is `resolve_location_unverified`, which has no existence gatekeeper (#2142).
+    /// `resolve_location` first checks "whether the path exists" for archives and the shell, so
+    /// together with the delegate's methods (`get_item` / `try_exists` / `open_read`…) it read the
+    /// same archive twice. The answer on existence comes from each of the delegate's methods — for
+    /// a path that does not exist, `try_exists` becomes `Ok(false)` rather than the gatekeeper's
+    /// `Err(PathNotFound)` (the original contract of `try_exists`).
     fn delegate(&self, path: &Path) -> Result<(Arc<dyn FileSystem>, PathBuf), AppError> {
         let raw = path.to_string_lossy();
         let vpath = VirtualPath::from_string(&raw);
@@ -325,23 +363,29 @@ impl TagAggregateFileSystem {
         Ok((fs, vpath.fs_boundary_path()))
     }
 
-    /// 付与済みキー 1 件を、一覧に出す [`FileItem`] へ起こす。出せないものは `None`。
+    /// Turns one assigned key into a [`FileItem`] to put in the list. `None` for what cannot be
+    /// produced.
     ///
-    /// `None` になるのは 3 通りで、いずれも**黙って落とす**のが正しい:
+    /// `None` happens in 3 ways, and in every one **silently dropping it** is correct:
     ///
-    /// - キーが集約 URL 自身（手編集された `tags.toml`）… 再帰の入口なので入れない。
-    /// - 出所 FS を解決できない（未ログインのクラウド・未設定の接続先）… その 1 件のために
-    ///   一覧全体をエラーにすると、ローカルのタグまで見えなくなる。
-    /// - 実体が無い（`get_item` が失敗）… 移動・削除された項目。`tags.toml` からの掃除は
-    ///   移動追従（#1319）の担当で、列挙は現状を見せるだけにする。
+    /// - The key is the aggregation URL itself (a hand-edited `tags.toml`) … it is the entrance of
+    ///   a recursion, so it is not let in.
+    /// - The source FS cannot be resolved (a cloud not logged in, an unconfigured connection
+    ///   destination) … if the whole list became an error for that one entry, even the local tags
+    ///   would become invisible.
+    /// - The real entity is absent (`get_item` fails) … an item that was moved or deleted. Cleaning
+    ///   it up from `tags.toml` is the job of move following (#1319), and the listing only shows
+    ///   the current state.
     ///
-    /// 実体の有無を答えるのは `get_item` の 1 回だけ。解決は門番なしの
-    /// `resolve_location_unverified`（#2142）——`resolve_location` の `try_exists` 門番を通すと
-    /// `archive://` のキーは項目 1 件につき書庫を 2 回読む。
+    /// The one that answers whether the real entity exists is `get_item`, once. The resolution is
+    /// the gatekeeper-less `resolve_location_unverified` (#2142) — passing through the `try_exists`
+    /// gatekeeper of `resolve_location` would make an `archive://` key read the archive twice per
+    /// item.
     ///
-    /// 解決は `ScopedLocationResolver` 経由（#2146）。1 回の列挙の中では同じ書庫
-    /// （`archive_path`）のキーが書庫 FS を共有する——共有しないと同じ書庫の項目が N 件あれば
-    /// 書庫 FS を N 回作り、ネスト書庫では項目ごとに内側を一時ファイルへ書き出す。
+    /// The resolution goes through `ScopedLocationResolver` (#2146). Within one listing, keys of
+    /// the same archive (`archive_path`) share the archive FS — without sharing, N items in the
+    /// same archive would create the archive FS N times, and for a nested archive the inner one
+    /// would be written to a temporary file per item.
     fn item_for_key(
         &self,
         resolver: &mut ScopedLocationResolver<'_>,
@@ -354,22 +398,25 @@ impl TagAggregateFileSystem {
         let fs = resolver.resolve_unverified(&vpath).ok()?;
         let resolved = fs.get_item(&vpath.fs_boundary_path()).ok()?;
 
-        // 行が持つパスは**付与キーそのもの**にする（`pinned://` と同じ規約）。ローカルは実体の
-        // 絶対パスにして、ダブルクリック・転送・ロール解決が通常のローカル項目と同じ経路で動く
-        // ようにする。それ以外は round-trip 可能な正規 URL のまま（`to_path_buf()` は
-        // GD / Box で ID に潰れて情報を失う）。
+        // The path the row holds is **the assignment key itself** (the same convention as
+        // `pinned://`). For a local item it is the absolute path of the real entity, so that double
+        // click, transfer and role resolution work through the same route as an ordinary local
+        // item. Anything else stays a canonical URL that can round-trip (`to_path_buf()` collapses
+        // to an ID on GD / Box and loses information).
         //
-        // **所在のために補完したチェーン（#1778）をここへ載せてはいけない。** 合成一覧の
-        // 同一性キーは行のパスから導かれる（`child_location_of` が `from_string` する）ので、
-        // `gdrive://{id}` が `gdrive://root:Google%20Drive/…/{id}:報告書` に変わると付与表の
-        // キーと一致しなくなり、集約ビュー上のバッジとタグ解除が黙って外れる。所在は
-        // 表示専用の `relative_dir` に閉じる。
+        // **The chain supplemented for the location (#1778) must not be put here.** The identity
+        // key of a synthetic list is derived from the row's path (`child_location_of` does
+        // `from_string`), so if `gdrive://{id}` changed into
+        // `gdrive://root:Google%20Drive/…/{id}:報告書`, it would no longer match the key of the
+        // assignment table, and the badge and the tag removal on the aggregation view would
+        // silently come off. The location is confined to the display-only `relative_dir`.
         let item_path = match &vpath {
             VirtualPath::Physical(p) => p.clone(),
             _ => PathBuf::from(vpath.to_canonical_url()),
         };
-        // 名前・種別・サイズ・日時は実体から。**`resolved.path` は使わない**——FS ごとに
-        // 何を載せるかが違う（ID だけ返す FS がある）ので、ロケーションはこちらで決める。
+        // The name, type, size and date come from the real entity. **`resolved.path` is not used**
+        // — what each FS puts in it differs (some FS return only the ID), so the location is
+        // decided here.
         Some(
             FileItem::new(
                 resolved.name,
@@ -380,8 +427,9 @@ impl TagAggregateFileSystem {
                 resolved.attributes,
             )
             .with_created(resolved.created)
-            // 細分種別（#1873）も実体から運ぶ。落とすと、この合成一覧から Box のブックマークを
-            // パスコピーしたときだけ `/file/{id}`（Box 内の 404）に戻る。
+            // The subkind (#1873) is also carried from the real entity. If it is dropped, only when
+            // the path of a Box bookmark is copied from this synthetic list does it go back to
+            // `/file/{id}` (a 404 inside Box).
             .with_subkind(resolved.subkind)
             .with_relative_dir(item_location_or_ask_fs(&fs, &vpath)),
         )
@@ -427,8 +475,9 @@ impl FileSystem for TagAggregateFileSystem {
 
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         if self.is_own_location(path) {
-            // 定義が残っているあいだは存在する。付与が 0 件でも「空のタグ」として開ける
-            // （空だから場所ごと消える、では削除との区別が付かない）。
+            // It exists as long as the definition remains. Even with 0 assignments it can be opened
+            // as an "empty tag" (if the place itself vanished because it is empty, it could not be
+            // told from deletion).
             return Ok(self.store.tags().iter().any(|t| t.id == self.tag));
         }
         let (fs, target) = self.delegate(path)?;
@@ -468,14 +517,15 @@ impl FileSystem for TagAggregateFileSystem {
         fs.open_read(&target)
     }
 
-    /// 委譲先へそのまま転送する（#1387。`open_read_bounded` と同じ理由）。
+    /// Forwards to the delegate as it is (#1387; the same reason as `open_read_bounded`).
     fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let (fs, target) = self.delegate(path)?;
         fs.open_read_for_verify(&target)
     }
 
-    /// 委譲先へそのまま転送する（#1091 と同じ理由）。既定実装（`open_read()` + `take()`）に
-    /// すると、項目がアーカイブ内のファイルだったときに全量展開へ戻る。
+    /// Forwards to the delegate as it is (the same reason as #1091). With the default
+    /// implementation (`open_read()` + `take()`), an item that is a file inside an archive would go
+    /// back to a full extraction.
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -486,8 +536,9 @@ impl FileSystem for TagAggregateFileSystem {
         fs.open_read_bounded(&target, limit, cancel)
     }
 
-    /// 委譲先へそのまま転送する（#2187、#1091 と同じ理由）。既定実装（`open_read()`）のままだと、
-    /// タグ一覧をコピー元にした項目が書庫の中にあっても鍵を尋ねる経路ごと消える。
+    /// Forwards to the delegate as it is (#2187; the same reason as #1091). With the default
+    /// implementation (`open_read()`), even when an item that has the tag list as its copy source
+    /// is inside an archive, the whole route that asks for the key would vanish.
     fn open_read_with_password(
         &self,
         path: &Path,
@@ -497,7 +548,8 @@ impl FileSystem for TagAggregateFileSystem {
         fs.open_read_with_password(&target, source)
     }
 
-    /// 委譲先へそのまま転送する。項目は委譲先の実体を指すので、識別子も委譲先で引く。
+    /// Forwards to the delegate as it is. The item points at the delegate's real entity, so the
+    /// identifier is also looked up on the delegate.
     fn file_identity(&self, path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
         let (fs, target) = self.delegate(path).ok()?;
         fs.file_identity(&target)
@@ -512,21 +564,22 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    /// 実体を持つ場所だけに応える最小の FS。`list_directory` に来たパスを記録して、
-    /// 委譲が**その FS へ**届いたことを確かめられるようにする。
+    /// A minimal FS that answers only for places with a real entity. It records the paths that come
+    /// to `list_directory`, so that it can be confirmed that the delegation reached **that FS**.
     struct StubFs {
-        /// パス → (種別, サイズ)。ここに無いパスは `get_item` が失敗する（＝実体が無い）。
+        /// Path → (type, size). A path not here fails in `get_item` (= no real entity).
         items: HashMap<String, (FileType, u64)>,
-        /// パス → 細分種別（#1873）。既定は空＝どの項目も持たない。
+        /// Path → subkind (#1873). The default is empty = no item has one.
         subkinds: HashMap<String, ItemSubkind>,
         listed: Mutex<Vec<String>>,
-        /// `try_exists` に来たパス（#2142）。集約側が実在の門番を再実装していないこと
-        /// （列挙中に 1 度も呼ばれない）を確かめる。
+        /// The paths that came to `try_exists` (#2142). Used to confirm that the aggregation side
+        /// has not reimplemented the existence gatekeeper (it is never called during a listing).
         probed: Mutex<Vec<String>>,
-        /// `get_item` に来たパス（#2142）。項目 1 件につき 1 回だけであることを確かめる。
+        /// The paths that came to `get_item` (#2142). Used to confirm that it is exactly once per
+        /// item.
         fetched: Mutex<Vec<String>>,
-        /// `true` なら `try_exists` は読み口の失敗として `Err` を返す
-        /// （#2127 の委譲テスト用。既定は無効）。
+        /// If `true`, `try_exists` returns `Err` as a failure of the reader (for the delegation
+        /// test of #2127; off by default).
         fail_exists: bool,
     }
 
@@ -545,7 +598,7 @@ mod tests {
             })
         }
 
-        /// `path` の項目が細分種別を持つ FS（Box のブックマーク相当、#1873）。
+        /// An FS where the item at `path` has a subkind (equivalent to a Box bookmark, #1873).
         fn with_subkind(path: &str, subkind: ItemSubkind) -> Arc<Self> {
             Arc::new(Self {
                 items: HashMap::from([(path.to_string(), (FileType::File, 0))]),
@@ -557,7 +610,7 @@ mod tests {
             })
         }
 
-        /// `try_exists` が常に `Err(Io)` を返す FS（委譲先の失敗を確かめる用）。
+        /// An FS whose `try_exists` always returns `Err(Io)` (to check the delegate's failure).
         fn failing_exists() -> Arc<Self> {
             Arc::new(Self {
                 items: HashMap::new(),
@@ -629,20 +682,22 @@ mod tests {
         }
     }
 
-    /// 接頭辞で FS を振り分けるスタブ解決器。**どれにも一致しないロケーションはエラー**で、
-    /// 未ログインのクラウド・未設定の接続先に相当する。
+    /// A stub resolver that sorts FS by prefix. **A location matching none of them is an error**,
+    /// which corresponds to a cloud not logged in or an unconfigured connection destination.
     ///
-    /// 答えるのは `resolve_location_unverified` だけで、`resolve_location` は常に
-    /// `PathNotFound`（#2142）。書庫・シェルの解決は実在の門番を持ち、集約側がそちらを引くと
-    /// 項目ごとに書庫を 2 回読む。門番が弾く形を固定しておくと、集約側の解決口を
-    /// `resolve_location` へ戻す変異で、本モジュールのうち**項目が出る／委譲先へ届くことを
-    /// 期待する**テストが赤になる（解決口に触れないテストは変異でも緑）。
+    /// Only `resolve_location_unverified` answers, and `resolve_location` is always `PathNotFound`
+    /// (#2142). The resolution for archives and the shell has an existence gatekeeper, and if the
+    /// aggregation side called that, it would read the archive twice per item. Fixing the shape
+    /// that the gatekeeper rejects makes a mutation that returns the aggregation side's resolution
+    /// entry to `resolve_location` turn red the tests in this module that **expect an item to
+    /// appear / the delegation to reach the delegate** (tests that do not touch the resolution
+    /// entry stay green even under the mutation).
     #[derive(Default)]
     struct StubResolver {
         by_prefix: Vec<(String, Arc<dyn FileSystem>)>,
-        /// `resolve_location_unverified` に来たロケーションの正規 URL（#2146）。
-        /// `ScopedLocationResolver` が同じ書庫を共有していれば、その書庫のキーが何件あっても
-        /// ここには 1 件しか積まれない。
+        /// The canonical URLs of the locations that came to `resolve_location_unverified` (#2146).
+        /// If `ScopedLocationResolver` shares the same archive, only one entry is accumulated here
+        /// however many keys that archive has.
         resolved: Mutex<Vec<String>>,
     }
 
@@ -681,7 +736,7 @@ mod tests {
         }
     }
 
-    /// タグ 1 つと、`keys` の付与を持つストア。
+    /// A store with one tag and the assignments of `keys`.
     fn store_with(keys: &[&str]) -> (Arc<TagManager>, TagId) {
         let store = Arc::new(TagManager::new());
         let tag = store.create("作業中", TagColor::Red).id;
@@ -701,7 +756,7 @@ mod tests {
         VirtualPath::from_string(path).to_canonical_url()
     }
 
-    // ─── build_tag_children（「タグ」見出しの中身）────────────────────────────
+    // ─── build_tag_children (the contents of the "Tags" heading) ─────────────────
 
     #[test]
     fn tag_children_point_at_the_id_not_the_name() {
@@ -710,11 +765,12 @@ mod tests {
         let second = store.create("あとで読む", TagColor::Blue).id;
         let items = build_tag_children(&Some(store));
 
-        // 表示は名前、行き先は ID。改名で行き先が変わらないための分担（#1317）。
+        // The display is the name, and the destination is the ID. This division keeps a rename from
+        // changing the destination (#1317).
         assert_eq!(
             items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             vec!["作業中", "あとで読む"],
-            "定義順（作成順）で並ぶ"
+            "lined up in definition order (creation order)"
         );
         assert_eq!(
             items
@@ -730,8 +786,9 @@ mod tests {
         assert!(build_tag_children(&None).is_empty());
     }
 
-    /// 一時タグ（#1769）は「タグ」直下の項目名にも `tag_display_name` の戻り値にも
-    /// `tag-temporary-label` が掛かる。場所・選択肢として出す面のラベルが揃うことを見る。
+    /// A temporary tag (#1769) gets `tag-temporary-label` both in the item name directly under
+    /// "Tags" and in the return value of `tag_display_name`. This checks that the labels of the
+    /// surfaces that present it as a place or a choice agree.
     #[test]
     fn temporary_tags_are_labelled_in_children_and_display_name() {
         crate::tests::i18n::init_i18n();
@@ -748,7 +805,8 @@ mod tests {
         assert_eq!(tag_display_name(Some(&store), &temp.id), expected);
     }
 
-    /// 通常タグは素の名前のまま——`tag-temporary-label` を掛けるのは一時タグだけ。
+    /// An ordinary tag keeps the plain name — `tag-temporary-label` is applied only to a temporary
+    /// tag.
     #[test]
     fn plain_tags_keep_their_name() {
         let store = Arc::new(TagManager::new());
@@ -759,10 +817,11 @@ mod tests {
         assert_eq!(tag_display_name(Some(&store), &plain), "作業中");
     }
 
-    // ─── 集約の列挙 ─────────────────────────────────────────────────────────
+    // ─── Listing of the aggregation ───────────────────────────────────────────
 
-    /// 付与されたアイテムが、**別々の FS にまたがっていても** 1 つの一覧に並ぶ。
-    /// 種別・サイズは実体から埋まる（`build_pinned_children` のようにディレクトリ固定にしない）。
+    /// Assigned items line up in a single list **even when they span separate FS**. The type and
+    /// size are filled in from the real entity (not fixed to directories like
+    /// `build_pinned_children`).
     #[test]
     fn lists_items_across_filesystems_with_real_metadata() {
         let local = StubFs::new(&[(r"C:\work\report.txt", FileType::File, 42)]);
@@ -783,16 +842,19 @@ mod tests {
         let report = items.iter().find(|i| i.name == "report.txt").unwrap();
         assert_eq!(report.file_type, FileType::File);
         assert_eq!(report.size, 42);
-        // 行のパスは**その項目自身の完全なロケーション**（ローカルは実体の絶対パス）。
+        // The row's path is **the item's own complete location** (for local, the absolute path of
+        // the real entity).
         assert_eq!(report.path, PathBuf::from(r"C:\work\report.txt"));
         let cloud_item = items.iter().find(|i| i.name == "abc123").unwrap();
         assert_eq!(cloud_item.path, PathBuf::from("gdrive://abc123"));
     }
 
-    /// 合成一覧は `FileItem` を**作り直す**ので、細分種別（#1873）も実体から運び直す。
+    /// A synthetic list **rebuilds** the `FileItem`, so the subkind (#1873) is also carried again
+    /// from the real entity.
     ///
-    /// 落とすと、集約ビューから Box のブックマークをパスコピーしたときだけ `/file/{id}`
-    /// （Box 内の 404）に戻る——通常の一覧では直っているので、症状はこの一覧に閉じる。
+    /// If it is dropped, only when the path of a Box bookmark is copied from the aggregation view
+    /// does it go back to `/file/{id}` (a 404 inside Box) — it is already fixed in an ordinary
+    /// list, so the symptom is confined to this list.
     #[test]
     fn carries_the_subkind_from_the_real_item() {
         let cloud = StubFs::with_subkind("48284096920", ItemSubkind::Bookmark);
@@ -810,8 +872,9 @@ mod tests {
         );
     }
 
-    /// 実体が消えたキーは列挙から落ちる。**残りは出る**のが要点で、1 件の欠落で一覧全体を
-    /// エラーにすると、消えたファイルが 1 つあるだけでタグが使えなくなる。
+    /// A key whose real entity is gone drops out of the listing. The point is that **the rest
+    /// appear**; if one missing entry made the whole list an error, a single vanished file would
+    /// make the tag unusable.
     #[test]
     fn drops_keys_whose_entity_is_gone() {
         let local = StubFs::new(&[(r"C:\work\alive.txt", FileType::File, 1)]);
@@ -829,8 +892,8 @@ mod tests {
         assert_eq!(names(&items), vec!["alive.txt"]);
     }
 
-    /// 出所 FS を解決できないキー（未ログインのクラウド等）も落ちる。ローカルのタグまで
-    /// 見えなくなってはいけない。
+    /// A key whose source FS cannot be resolved (a cloud not logged in, etc.) also drops out. Even
+    /// the local tags must not become invisible.
     #[test]
     fn drops_keys_whose_filesystem_cannot_be_resolved() {
         let local = StubFs::new(&[(r"C:\work\alive.txt", FileType::File, 1)]);
@@ -845,8 +908,9 @@ mod tests {
         assert_eq!(names(&items), vec!["alive.txt"]);
     }
 
-    /// 手編集された `tags.toml` に集約 URL が入っていても、**自分自身を列挙し返さない**。
-    /// 素通しすると解決が自分へ戻り、再帰列挙がスタックオーバーフローする（#660 と同型）。
+    /// Even if a hand-edited `tags.toml` contains an aggregation URL, it **does not list itself
+    /// again**. Passing it through would make the resolution come back to itself, and the recursive
+    /// listing would overflow the stack (the same kind as #660).
     #[test]
     fn never_recurses_through_a_tag_url_key() {
         let local = StubFs::new(&[(r"C:\work\alive.txt", FileType::File, 1)]);
@@ -858,10 +922,12 @@ mod tests {
         assert_eq!(names(&items), vec!["alive.txt"]);
     }
 
-    /// 出所 FS の解決は実在の門番を通さない（#2142）。書庫内の実在項目が一覧に出ることに
-    /// 加え、委譲先の `try_exists` は列挙中に **1 度も呼ばれず**、`get_item` は項目 1 件に
-    /// つき **1 回**。解決口を `resolve_location` へ戻す変異（`StubResolver` の門番が弾く）と、
-    /// 集約側で `try_exists` を先に引く変異（門番の再実装）で落ちる。
+    /// The resolution of the source FS does not pass through the existence gatekeeper (#2142). In
+    /// addition to an existing item inside an archive appearing in the list, the delegate's
+    /// `try_exists` is **never called** during the listing, and `get_item` is called **once** per
+    /// item. It fails under a mutation that returns the resolution entry to `resolve_location` (the
+    /// gatekeeper of `StubResolver` rejects it) and a mutation where the aggregation side calls
+    /// `try_exists` first (a reimplementation of the gatekeeper).
     #[test]
     fn archive_keys_are_resolved_without_the_existence_gate() {
         let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 7)]);
@@ -874,21 +940,26 @@ mod tests {
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
         assert_eq!(names(&items), vec!["x.txt"]);
-        assert_eq!(items[0].size, 7, "種別・サイズは実体から埋まる");
+        assert_eq!(
+            items[0].size, 7,
+            "type and size are filled in from the real entity"
+        );
         assert!(
             inner.probed().is_empty(),
-            "列挙は実在の門番を引かない（書庫を 2 回読む）: {:?}",
+            "the listing must not call the existence gatekeeper (it reads the archive twice): {:?}",
             inner.probed()
         );
         assert_eq!(
             inner.fetched(),
             vec![r"dir\x.txt".to_string()],
-            "実体は get_item の 1 回で引く"
+            "the real entity is fetched in a single get_item"
         );
     }
 
-    /// 書庫内の実体が消えたキーも `get_item` の失敗で落ちる（#2142）。門番を外しても
-    /// 「実体が無い項目は出ない」は変わらない——`item_for_key` の `.ok()?` を外す変異で落ちる。
+    /// A key whose entity inside an archive is gone also drops out through the failure of
+    /// `get_item` (#2142). Even with the gatekeeper removed, "an item with no real entity does not
+    /// appear" does not change — it fails under a mutation that removes the `.ok()?` of
+    /// `item_for_key`.
     #[test]
     fn drops_archive_keys_whose_entry_is_gone() {
         let inner = StubFs::new(&[(r"dir\alive.txt", FileType::File, 1)]);
@@ -904,21 +975,24 @@ mod tests {
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
         assert_eq!(names(&items), vec!["alive.txt"]);
-        // `items_with` の順は付与順を保証しないので並べてから比べる。
+        // The order of `items_with` does not guarantee the assignment order, so sort before
+        // comparing.
         let mut fetched = inner.fetched();
         fetched.sort();
         assert_eq!(
             fetched,
             vec![r"dir\alive.txt".to_string(), r"dir\deleted.txt".to_string()],
-            "無いキーも get_item で 1 回だけ確かめ、失敗で落とす"
+            "a missing key is also checked once with get_item and dropped on failure"
         );
     }
 
-    /// **同じ書庫を指すキーは 1 回の列挙で書庫 FS を 1 回しか解決しない**（#2146）。
+    /// **Keys pointing at the same archive resolve the archive FS only once in one listing**
+    /// (#2146).
     ///
-    /// `item_for_key` が `ScopedLocationResolver` を通さず `self.resolver` を直接引く変異に
-    /// 戻すと、`resolved` に 3 件（項目ごと）積まれて落ちる。実体の取得（`get_item`）は
-    /// 共有の対象外なので項目ごとに 1 回のまま。
+    /// If it is reverted by a mutation in which `item_for_key` calls `self.resolver` directly
+    /// without going through `ScopedLocationResolver`, 3 entries (one per item) accumulate in
+    /// `resolved` and it fails. Fetching the real entity (`get_item`) is outside the sharing, so it
+    /// stays once per item.
     #[test]
     fn listing_resolves_each_archive_once() {
         let archive = StubFs::new(&[
@@ -943,19 +1017,20 @@ mod tests {
         assert_eq!(
             resolver.resolved.lock().unwrap().len(),
             1,
-            "同じ書庫の 3 キーは 1 回しか解決しない"
+            "the 3 keys of the same archive are resolved only once"
         );
         assert_eq!(
             archive.fetched().len(),
             3,
-            "get_item は共有の対象外で項目ごとに 1 回"
+            "get_item is outside the sharing and runs once per item"
         );
     }
 
-    // ─── path 引数のディスパッチ規約 ─────────────────────────────────────────
+    // ─── Dispatch convention for the path argument ─────────────────────────────
 
-    /// 自ロケーション以外は**その項目自身の FS へ委譲**する。委譲しないと「任意のパスに
-    /// 集約全体を返す」ことになり、再帰列挙が無限再帰する。
+    /// Anything other than its own location is **delegated to that item's own FS**. Without
+    /// delegation it would "return the whole aggregation for any path", and the recursive listing
+    /// would recurse infinitely.
     #[test]
     fn delegates_real_paths_to_the_items_own_filesystem() {
         let local = StubFs::new(&[(r"C:\work\dir", FileType::Directory, 0)]);
@@ -976,13 +1051,15 @@ mod tests {
         assert!(fs.exists(Path::new(r"C:\work\dir")));
         assert_eq!(fs.get_item(Path::new(r"C:\work\dir")).unwrap().name, "dir");
 
-        // クラウドの行は **FS 境界形**（末尾 id）で届く。ロケーションのまま渡すと 404 になる。
+        // A cloud row arrives in the **FS boundary form** (trailing id). Passing it as the location
+        // would give a 404.
         assert!(collect_directory(&fs, Path::new("gdrive://abc123")).is_ok());
         assert_eq!(cloud.listed(), vec!["abc123".to_string()]);
     }
 
-    /// **委譲先の失敗は `try_exists` へそのまま伝わり、`exists` はそれを `false` に畳む**
-    /// （#2127）。`try_exists` が畳む変異、`exists` が失敗で panic する変異で落ちる。
+    /// **The delegate's failure is passed on as it is to `try_exists`, and `exists` folds it into
+    /// `false`** (#2127). It fails under a mutation where `try_exists` folds it, and a mutation
+    /// where `exists` panics on the failure.
     #[test]
     fn try_exists_delegates_the_failure() {
         let local = StubFs::failing_exists();
@@ -996,18 +1073,19 @@ mod tests {
         let result = fs.try_exists(Path::new(r"C:\work\dir"));
         assert!(
             matches!(&result, Err(AppError::Io(e)) if e.raw_os_error() == Some(59)),
-            "try_exists は委譲先の失敗をそのまま伝えるべき: {result:?}"
+            "try_exists should pass on the delegate's failure as it is: {result:?}"
         );
 
         assert!(
             !fs.exists(Path::new(r"C:\work\dir")),
-            "exists は失敗を false に畳むべき"
+            "exists should fold the failure into false"
         );
     }
 
-    /// 委譲先に無いパスの `try_exists` は **`Ok(false)`**（#2142）。解決を門番つきの
-    /// `resolve_location` で行うと、書庫内の無いエントリは門番の `Err(PathNotFound)` になり、
-    /// 「確かに無い」と「分からない」の区別（#2127）が呼び出し側に届かない。
+    /// `try_exists` for a path the delegate does not have is **`Ok(false)`** (#2142). If the
+    /// resolution were done with the gatekeeper-equipped `resolve_location`, an entry missing from
+    /// an archive would become the gatekeeper's `Err(PathNotFound)`, and the distinction between
+    /// "definitely missing" and "unknown" (#2127) would not reach the caller.
     #[test]
     fn try_exists_reports_a_missing_delegated_entry_as_false() {
         let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 1)]);
@@ -1021,25 +1099,25 @@ mod tests {
         let result = fs.try_exists(Path::new(r"archive:///C:/a.zip!/dir/missing.txt"));
         assert!(
             matches!(result, Ok(false)),
-            "確かに無いエントリは Ok(false) で答えるべき: {result:?}"
+            "an entry that definitely does not exist should be answered with Ok(false): {result:?}"
         );
         assert_eq!(
             inner.probed(),
             vec![r"dir\missing.txt".to_string()],
-            "実在の判定は委譲先の try_exists の 1 回"
+            "the existence check is a single try_exists on the delegate"
         );
         assert!(
             matches!(
                 fs.try_exists(Path::new(r"archive:///C:/a.zip!/dir/x.txt")),
                 Ok(true)
             ),
-            "在るエントリは Ok(true)"
+            "an entry that exists is Ok(true)"
         );
     }
 
-    /// `open_read_bounded` は中断トークンも委譲先の FS へそのまま転送する（#2108）。
-    /// `StubFs` は `open_read_bounded` を持たない（実体読み取りを試さない最小 FS）ため、
-    /// 転送を測れる [`MockFileSystem`] を使う。
+    /// `open_read_bounded` also forwards the cancel token as it is to the delegate's FS (#2108).
+    /// `StubFs` has no `open_read_bounded` (a minimal FS that does not try to read the real
+    /// entity), so [`MockFileSystem`], which can measure the forwarding, is used.
     #[test]
     fn bounded_read_forwards_the_cancel_token() {
         use crate::tests::mocks::file_system_mock::MockFileSystem;
@@ -1060,19 +1138,21 @@ mod tests {
         assert_eq!(
             *local.open_read_bounded_cancel_supplied.lock().unwrap(),
             vec![true],
-            "委譲先へキャンセルトークンも転送すべき"
+            "the cancel token should also be forwarded to the delegate"
         );
     }
 
-    /// `open_read_with_password` は委譲先へそのまま転送する（#2187）。既定実装（`open_read()`）
-    /// のままだと、タグ一覧をコピー元にした項目が書庫の中にあっても鍵を尋ねる経路ごと消える。
-    /// `MockFileSystem` は `open_read_with_password` を上書きしていない（既定のまま）ので、
-    /// 記録には自前の基底 FS を使う。
+    /// `open_read_with_password` is forwarded as it is to the delegate (#2187). With the default
+    /// implementation (`open_read()`), even when an item that has the tag list as its copy source
+    /// is inside an archive, the whole route that asks for the key would vanish. `MockFileSystem`
+    /// does not override `open_read_with_password` (it stays the default), so a base FS of our own
+    /// is used for recording.
     #[test]
     fn open_read_with_password_forwards_the_source() {
         use crate::tests::mocks::file_system_mock::MockFileSystem;
 
-        /// `open_read_with_password` に渡された `source` が `Some` だったかを記録する基底 FS。
+        /// A base FS that records whether the `source` passed to `open_read_with_password` was
+        /// `Some`.
         struct RecordingPasswordFs {
             inner: Arc<MockFileSystem>,
             seen_source: Mutex<Option<bool>>,
@@ -1134,25 +1214,27 @@ mod tests {
         assert_eq!(
             *local.seen_source.lock().unwrap(),
             Some(true),
-            "委譲先へ source が Some のまま届いていない"
+            "the source did not reach the delegate as Some"
         );
     }
 
-    /// **別のタグの集約ロケーションには応えない。** 接頭辞一致で引き受けると、開いているのと
-    /// 違うタグの中身が返る。
+    /// **It does not answer for another tag's aggregation location.** If it took one on by prefix
+    /// match, the contents of a tag different from the one that is open would be returned.
     #[test]
     fn does_not_answer_for_another_tags_location() {
         let (store, tag) = store_with(&[&local_url(r"C:\a.txt")]);
         let other = format!("tag://{tag}other");
         let fs = TagAggregateFileSystem::new(store, tag, Arc::new(StubResolver::default()));
 
-        // 解決器がタグを引き受けないので委譲も失敗する＝自分の中身は絶対に返らない。
+        // The resolver does not take on the tag, so the delegation also fails = its own contents
+        // are never returned.
         assert!(collect_directory(&fs, Path::new(&other)).is_err());
         assert!(!fs.exists(Path::new(&other)));
         assert!(fs.get_item(Path::new(&other)).is_err());
     }
 
-    /// 自ロケーションだけが合成応答を返す（名前はタグ名、種別はディレクトリ）。
+    /// Only its own location returns the synthetic answer (the name is the tag name, the type is
+    /// directory).
     #[test]
     fn answers_for_its_own_location() {
         crate::tests::i18n::init_i18n();
@@ -1160,7 +1242,10 @@ mod tests {
         let own = format!("tag://{tag}");
         let fs = TagAggregateFileSystem::new(store, tag, Arc::new(StubResolver::default()));
 
-        assert!(fs.exists(Path::new(&own)), "定義があるあいだは存在する");
+        assert!(
+            fs.exists(Path::new(&own)),
+            "it exists while the definition remains"
+        );
         let item = fs.get_item(Path::new(&own)).unwrap();
         assert_eq!(item.file_type, FileType::Directory);
         assert_eq!(item.name, crate::fl!("tag-view-name", name = "作業中"));
@@ -1170,7 +1255,8 @@ mod tests {
         );
     }
 
-    /// 開いたままタグを削除しても、名前は空にならず ID へ落ちる（#487: 空文字は描画側で困る）。
+    /// Even if the tag is deleted while it is open, the name does not become empty and falls to the
+    /// ID (#487: an empty string is a problem for the rendering side).
     #[test]
     fn falls_back_to_the_id_when_the_tag_is_deleted() {
         crate::tests::i18n::init_i18n();
@@ -1179,18 +1265,22 @@ mod tests {
         store.delete(&tag);
         let fs = TagAggregateFileSystem::new(store, tag.clone(), Arc::new(StubResolver::default()));
 
-        assert!(!fs.exists(Path::new(&own)), "定義が消えたら存在しない");
+        assert!(
+            !fs.exists(Path::new(&own)),
+            "it does not exist once the definition is gone"
+        );
         assert_eq!(
             fs.get_item(Path::new(&own)).unwrap().name,
             crate::fl!("tag-view-name", name = tag.as_str())
         );
     }
 
-    // ─── 能力アクセサ ───────────────────────────────────────────────────────
+    // ─── Capability accessors ─────────────────────────────────────────────────
 
-    /// 能力アクセサは**すべて `None`**（#1318）。項目ごとに FS が違う一覧では、パスを取らない
-    /// アクセサでどの FS を返すか決めようがない。ここが `Some` になると、先頭項目の FS の
-    /// 実装で 2 件目以降が黙って処理される。
+    /// The capability accessors are **all `None`** (#1318). In a list where the FS differs per
+    /// item, there is no deciding which FS to return from an accessor that takes no path. If this
+    /// becomes `Some`, the second and later items are silently processed by the implementation of
+    /// the first item's FS.
     #[test]
     fn exposes_no_capabilities() {
         let local = StubFs::new(&[(r"C:\a.txt", FileType::File, 1)]);
@@ -1207,9 +1297,10 @@ mod tests {
         assert!(fs.as_watchable().is_none());
     }
 
-    // ─── 「場所」列（#1303 / #1318）─────────────────────────────────────────
+    // ─── The "Location" column (#1303 / #1318) ────────────────────────────────
 
-    /// 所在は**親の絶対ロケーション**。起点が無いので相対にしようがない。
+    /// The location is **the parent's absolute location**. There is no origin, so it cannot be made
+    /// relative.
     #[test]
     fn items_carry_their_absolute_parent_as_location() {
         let local = StubFs::new(&[(r"C:\work\docs\report.txt", FileType::File, 1)]);
@@ -1221,10 +1312,14 @@ mod tests {
         );
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        let rel = items[0]
+            .relative_dir
+            .as_ref()
+            .expect("location is attached");
         assert_eq!(rel.display(), r"C:\work\docs");
-        // **ドライブレターはセグメントではない**（#1772）。`C:` はフォルダー名ではないので、
-        // 割り戻せない頭として root に載せ、セグメントには真のフォルダー名だけを置く。
+        // **A drive letter is not a segment** (#1772). `C:` is not a folder name, so it is placed
+        // in the root as a head that cannot be split back, and only true folder names go in the
+        // segments.
         assert_eq!(rel.root(), Some(r"C:\"));
         assert_eq!(
             rel.segments()
@@ -1235,19 +1330,20 @@ mod tests {
         );
     }
 
-    /// 祖先を持たないパスは、**それだけを見るかぎり**所在を出せない。フラット ID の
-    /// クラウドの付与キー（項目自身の ID）がこれで、親は実体のある場所ではなく
-    /// 「クラウドドライブ」見出し（`cloud://`）になる。
+    /// A path with no ancestors cannot yield a location **as long as only it is looked at**. The
+    /// assignment key of a flat-ID cloud (the item's own ID) is this, and the parent is not a place
+    /// with a real entity but the "Cloud Drives" heading (`cloud://`).
     ///
-    /// **落ちる理由はバリアント名ではなく「親がセクション見出し」**（#1772）。同じ
-    /// `GoogleDrive` でも祖先チェーンが揃っていれば所在が出ることを対で見る——ここを
-    /// バリアントで弾いていたら、FS が補ったチェーン（#1778）ごと巻き添えになる。
+    /// **The reason it drops is not the variant name but "the parent is a section heading"**
+    /// (#1772). The pair checks that even for the same `GoogleDrive`, the location appears if the
+    /// ancestor chain is complete — if this were rejected by variant, the chain the FS supplied
+    /// (#1778) would be caught in the collateral.
     #[test]
     fn a_key_without_ancestors_has_no_location_of_its_own() {
         let bare = VirtualPath::from_string("gdrive://abc123");
         assert!(
             bare.parent().is_some_and(|p| is_section_root(&p)),
-            "前提: 祖先を持たないキーの親はセクション見出し（`cloud://`）"
+            "premise: the parent of a key with no ancestors is a section heading (`cloud://`)"
         );
         assert!(item_location_of(&bare).is_none());
 
@@ -1263,8 +1359,9 @@ mod tests {
             Some("Google Drive/work".to_string())
         );
     }
-    /// ドライブ直下のファイルも所在を持つ。末尾の区切り（`C:\`）は連結側が持たないため、
-    /// 割り戻しの照合はそこを落としてから行う——落とさないと、この 1 ケースだけが空欄になる。
+    /// A file directly under a drive also has a location. The trailing separator (`C:\`) is not
+    /// held on the joining side, so the check of the split-back is done after dropping it — without
+    /// dropping it, only this one case would become blank.
     #[test]
     fn an_item_at_a_drive_root_still_carries_its_location() {
         let local = StubFs::new(&[(r"C:\report.txt", FileType::File, 1)]);
@@ -1276,19 +1373,23 @@ mod tests {
         );
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        let rel = items[0]
+            .relative_dir
+            .as_ref()
+            .expect("location is attached");
         assert_eq!(rel.display(), "C:");
     }
 
-    /// **URL 形式の所在は、頭を表示専用の root に載せて出す**（#1772）。
+    /// **A URL-form location is shown with the head placed in a display-only root** (#1772).
     ///
-    /// `://` は区切りの 2 連なので、連結済み文字列を割る形（`from_joined`）では空セグメントが
-    /// 落ちて `sftp:/host/…` に化ける（#1645 の「セグメント列が正」の裏返し）。そこで割らずに
-    /// 遡り、割り戻せない頭 `sftp://alice@example.com:22/` は
-    /// [`RelativeLocation::root`]、その下は真のフォルダー名だけをセグメントに置く。
+    /// `://` is a doubled separator, so in the form that splits the joined string (`from_joined`)
+    /// the empty segment drops and it turns into `sftp:/host/…` (the flip side of #1645's "the
+    /// segment list is the truth"). So it traces back without splitting, putting the head that
+    /// cannot be split back, `sftp://alice@example.com:22/`, in [`RelativeLocation::root`] and only
+    /// the true folder names below it in the segments.
     ///
-    /// ローカルと**対で**見るのが要点——頭の切り出しを間違えると、両方に所在が載って片方が
-    /// 化ける。
+    /// The point is to look at it **as a pair** with local — if the cut of the head is wrong, a
+    /// location is attached to both and one of them gets garbled.
     #[test]
     fn url_form_locations_keep_their_unsplittable_head_as_a_root() {
         let sftp_key = VirtualPath::Sftp {
@@ -1336,13 +1437,13 @@ mod tests {
             ]
         );
 
-        // セグメントは**真のフォルダー名だけ**。`sftp:`・`alice@example.com:22` は
-        // フォルダー名ではないので、割って混ぜてはならない。
+        // The segments are **only the true folder names**. `sftp:` and `alice@example.com:22` are
+        // not folder names, so they must not be split and mixed in.
         let remote_rel = items
             .iter()
             .find(|i| i.path.to_string_lossy().starts_with("sftp://"))
             .and_then(|i| i.relative_dir.as_ref())
-            .expect("所在が載る");
+            .expect("location is attached");
         assert_eq!(
             remote_rel
                 .segments()
@@ -1353,14 +1454,16 @@ mod tests {
         );
     }
 
-    /// 接続型・クラウドの各スキームが**同じ 1 本の一覧**で所在を出す（#1772）。
+    /// Each scheme of the connection file systems and clouds shows its location **in the same
+    /// single list** (#1772).
     ///
-    /// スキームごとに別々のテストへ割らないのは、タグの一覧が「ローカルとクラウドが同居する」
-    /// ものだから——1 件だけ通るのに混在で崩れる形（頭の切り出しが片方のスキームに引きずられる）
-    /// を、この 1 本で拾う。
+    /// It is not split into separate tests per scheme because a tag's list is one where "local and
+    /// cloud sit side by side" — a form that passes alone but breaks when mixed (the cut of the
+    /// head being dragged along by one scheme) is caught by this one test.
     ///
-    /// UNC も入れてあるのは、**これも `\\` が区切りの 2 連で今まで空欄だった**ため（Issue 本文に
-    /// は無い実測結果）。「URL 形式」だけの話ではないことをここで固定する。
+    /// UNC is included because **it too had been blank until now, with `\\` being a doubled
+    /// separator** (a measured result not in the Issue body). This pins that it is not a matter of
+    /// the "URL form" alone.
     #[test]
     fn every_scheme_carries_its_absolute_location_in_one_listing() {
         let webdav_key = VirtualPath::WebDav {
@@ -1379,8 +1482,9 @@ mod tests {
             secure: true,
         }
         .to_canonical_url();
-        // Seafile はライブラリを名前でなく repo_id で持つ（同名ライブラリが並ぶため、#2537）。
-        // 場所の列にも ID が出る——それを含めて「頭の切り出し」が崩れないことを見る。
+        // Seafile holds a library by repo_id, not by name (because same-named libraries line up,
+        // #2537). The ID also appears in the Location column — including that, this checks that the
+        // "cut of the head" does not break.
         let seafile_key = VirtualPath::Seafile {
             host: "seafile.example.com".to_string(),
             port: 443,
@@ -1483,9 +1587,10 @@ mod tests {
         );
     }
 
-    /// **サーバールート直下の項目も所在を持つ。** セグメントが空でも頭だけで場所は決まる
-    /// （#1772）——ドライブ直下（`C:`）の URL 版で、ここが `None` に倒れると
-    /// 「所在は root そのもの」を表せなくなる。
+    /// **An item directly under a server root also has a location.** Even with empty segments the
+    /// place is decided by the head alone (#1772) — it is the URL version of directly under a drive
+    /// (`C:`), and if this fell to `None`, "the location is the root itself" could no longer be
+    /// expressed.
     #[test]
     fn an_item_at_a_server_root_carries_the_root_alone() {
         let key = VirtualPath::Sftp {
@@ -1504,24 +1609,30 @@ mod tests {
         );
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        let rel = items[0]
+            .relative_dir
+            .as_ref()
+            .expect("location is attached");
         assert_eq!(rel.display(), "sftp://alice@example.com:22");
         assert!(rel.segments().is_empty());
     }
 
-    /// **アドレス欄と食い違う所在は出さない**（#1772 の照合ガード）。
+    /// **A location that disagrees with the address bar is not shown** (the check guard of #1772).
     ///
-    /// 実例は**表示名を持たない ID セグメント**。`gdrive://{id}` を `from_string` で復元すると
-    /// 親チェーンを失って名前が空になり、`join(child)` も `(child, "")` を積む。この形では
-    /// `address_bar_path` が名前を連結するので空の片が落ちて `Google Drive/` になるのに、
-    /// `file_name` は空名を ID で補って `1AbC` を返す——**同じ場所なのに綴りが 2 通り**。
-    /// どちらを出すかをここで決めてしまうと画面ごとに違う綴りが並ぶので、空欄に倒す。
+    /// A real example is **an ID segment with no display name**. Restoring `gdrive://{id}` with
+    /// `from_string` loses the parent chain and the name becomes empty, and `join(child)` also
+    /// pushes `(child, "")`. In this shape `address_bar_path` joins the names so the empty piece
+    /// drops and it becomes `Google Drive/`, while `file_name` fills the empty name with the ID and
+    /// returns `1AbC` — **two spellings for the same place**. If it were decided here which to
+    /// show, different spellings would line up on different screens, so it falls to blank.
     ///
-    /// 名前が揃っている同じチェーンでは出るので、**対で**見るのが要点——ガードごと外れると
-    /// 両方に載って片方がアドレス欄と食い違う。
+    /// The same chain with its names complete does appear, so the point is to look at it **as a
+    /// pair** — if the guard came off altogether, a location would be attached to both and one of
+    /// them would disagree with the address bar.
     ///
-    /// **バリアント名では判定していない**ことも、この 2 例が同じ `GoogleDrive` であることで
-    /// 示される。見ているのは「遡って組んだ表示がアドレス欄と一致するか」だけである。
+    /// That **it is not decided by variant name** is also shown by these 2 examples being the same
+    /// `GoogleDrive`. All that is looked at is "whether the display built by tracing back matches
+    /// the address bar".
     #[test]
     fn a_location_that_disagrees_with_the_address_bar_is_left_empty() {
         let nameless = VirtualPath::GoogleDrive {
@@ -1534,7 +1645,7 @@ mod tests {
         assert_eq!(
             nameless.parent().map(|p| p.address_bar_path()),
             Some("Google Drive/".to_string()),
-            "前提: 空の表示名はアドレス欄で空の片になる"
+            "premise: an empty display name becomes an empty piece in the address bar"
         );
         assert!(item_location_of(&nameless).is_none());
 
@@ -1551,15 +1662,18 @@ mod tests {
         );
     }
 
-    /// URL 形式のクラウドは**空白・非 ASCII を含む名前でも所在が出る**（#1779）。
+    /// A URL-form cloud **shows its location even for a name containing whitespace or non-ASCII**
+    /// (#1779).
     ///
-    /// かつてここで空欄に倒れていたのが Dropbox で、`address_bar_path` が URL をパーセント
-    /// エンコードされたまま返すのに `file_name` は復号していた。遡って組むと `…/My Work`、
-    /// アドレス欄は `…/My%20Work` で照合が必ず外れる。**直すべきは綴りのほうだった**ので、
-    /// #1779 で `address_bar_path` を復号へ揃え、ここは出る側へ移った。
+    /// What used to fall to blank here was Dropbox: `address_bar_path` returned the URL still
+    /// percent-encoded while `file_name` decoded it. Built by tracing back it was `…/My Work`,
+    /// while the address bar was `…/My%20Work`, so the check always failed. **It was the spelling
+    /// that should have been fixed**, so #1779 aligned `address_bar_path` to decoding, and this
+    /// case moved to the side that shows.
     ///
-    /// 綴りが 1 通りに揃っていた SharePoint / OneDrive と**同じ結果になる**ことを対で見る。
-    /// 片方だけ直すと、同じ名前のフォルダーがサービスによって出たり出なかったりする。
+    /// This checks as a pair that the result is **the same as** SharePoint / OneDrive, whose
+    /// spelling was already uniform. If only one were fixed, a folder of the same name would appear
+    /// or not depending on the service.
     #[test]
     fn url_shaped_clouds_report_the_location_with_decoded_names() {
         let dropbox = VirtualPath::Dropbox {
@@ -1579,11 +1693,11 @@ mod tests {
             Some("https://contoso-my.sharepoint.com/personal/u/Documents/My Work".to_string())
         );
 
-        // 日本語のフォルダー——`%E6%…` のまま出ていた最も日常的な形。
+        // A Japanese folder — the most everyday form, which used to appear as `%E6%…`.
         let ja = VirtualPath::Dropbox {
             url: "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E/a.txt".to_string(),
         };
-        let ja_location = item_location_of(&ja).expect("所在が載る");
+        let ja_location = item_location_of(&ja).expect("location is attached");
         assert_eq!(ja_location.display(), "https://www.dropbox.com/home/日本語");
         assert_eq!(
             ja_location
@@ -1595,11 +1709,12 @@ mod tests {
         );
     }
 
-    /// アーカイブ内部は**書庫ファイル自身がセグメントの 1 つ**になる（#1772）。
+    /// Inside an archive, **the archive file itself becomes one of the segments** (#1772).
     ///
-    /// 遡りは「セクション見出しの 1 つ手前」で止めるので、書庫の境界（`Archive` →
-    /// `Physical`）は素通しして最外のドライブルートまで届く。ここで止め方を間違えると、
-    /// 書庫の中の項目だけ所在が `C:\a.zip` で切れる。
+    /// The trace stops "one step before the section heading", so it passes straight through the
+    /// archive boundary (`Archive` → `Physical`) and reaches the outermost drive root. If the
+    /// stopping point were wrong here, only the items inside an archive would have their location
+    /// cut off at `C:\a.zip`.
     #[test]
     fn archive_internal_items_carry_the_archive_as_a_segment() {
         let inner = StubFs::new(&[(r"dir\x.txt", FileType::File, 1)]);
@@ -1611,7 +1726,10 @@ mod tests {
         );
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        let rel = items[0]
+            .relative_dir
+            .as_ref()
+            .expect("location is attached");
         assert_eq!(rel.display(), r"C:\a.zip\dir");
         assert_eq!(
             rel.segments()
@@ -1622,21 +1740,23 @@ mod tests {
         );
     }
 
-    // ─── フラット ID のクラウド（#1778）──────────────────────────────────────
+    // ─── Flat-ID clouds (#1778) ───────────────────────────────────────────────
 
-    /// フラット ID のクラウドを模した FS。付与キー（`gdrive://{id}`）は祖先を持たないので、
-    /// 所在は [`FileSystem::resolve_virtual_path`] が補ったチェーンからしか出せない。
+    /// An FS imitating a flat-ID cloud. The assignment key (`gdrive://{id}`) has no ancestors, so
+    /// the location can be produced only from the chain that [`FileSystem::resolve_virtual_path`]
+    /// supplies.
     struct FlatIdCloudFs {
-        /// ID → 表示名。ここに無い ID は `get_item` が失敗する（＝実体が無い）。
+        /// ID → display name. An ID not here fails in `get_item` (= no real entity).
         names: HashMap<String, String>,
-        /// ID → ルートからのチェーン。**無い ID は補完しない**（未対応 FS の側）。
+        /// ID → chain from the root. **An ID that is absent is not supplemented** (the side of an
+        /// unsupported FS).
         chains: HashMap<String, Vec<(String, String)>>,
-        /// 補完を要求された ID。撃たれていないことを確かめるために記録する。
+        /// The IDs for which a supplement was requested. Recorded to confirm that it was not fired.
         asked: Mutex<Vec<String>>,
     }
 
-    /// [`FlatIdCloudFs`] の 1 件ぶんの材料——`(ID, 表示名, ルートからの祖先チェーン)`。
-    /// チェーンが空なら「補完できない FS」を表す。
+    /// The material for one entry of [`FlatIdCloudFs`] — `(ID, display name, ancestor chain from
+    /// the root)`. An empty chain represents an "FS that cannot supplement".
     type CloudItemFixture<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
 
     impl FlatIdCloudFs {
@@ -1686,7 +1806,7 @@ mod tests {
         }
 
         fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-            // 境界パスは**裸の ID**（`VirtualPath::fs_boundary_path`）。
+            // The boundary path is the **bare ID** (`VirtualPath::fs_boundary_path`).
             let id = path.to_string_lossy().to_string();
             let Some(name) = self.names.get(&id) else {
                 return Err(AppError::PathNotFound(id));
@@ -1720,8 +1840,9 @@ mod tests {
         }
     }
 
-    /// 付与キーが祖先を持たない FS では、**FS に補ってもらった**チェーンから所在を出す
-    /// （#1778）。導出そのものは他の FS と同じ [`item_location_of`] を通す。
+    /// For an FS whose assignment key has no ancestors, the location is produced from the chain
+    /// **the FS was asked to supply** (#1778). The derivation itself goes through the same
+    /// [`item_location_of`] as other FS.
     #[test]
     fn flat_id_clouds_report_the_location_the_fs_filled_in() {
         let cloud = FlatIdCloudFs::new(&[(
@@ -1737,7 +1858,10 @@ mod tests {
         );
 
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        let rel = items[0].relative_dir.as_ref().expect("所在が載る");
+        let rel = items[0]
+            .relative_dir
+            .as_ref()
+            .expect("location is attached");
         assert_eq!(rel.display(), "Google Drive/work");
         assert_eq!(
             rel.segments()
@@ -1746,16 +1870,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["work"]
         );
-        assert_eq!(cloud.asked(), vec!["xyz"], "補完は 1 件につき 1 回だけ");
+        assert_eq!(
+            cloud.asked(),
+            vec!["xyz"],
+            "the supplement is requested exactly once per item"
+        );
     }
 
-    /// 所在を埋めても**行のパスは付与キーのまま**で、同一性キーが変わらない（#1778）。
+    /// Even when the location is filled in, **the row's path stays the assignment key** and the
+    /// identity key does not change (#1778).
     ///
-    /// 補完したチェーンを `FileItem.path` へ載せると、合成一覧の同一性キーは行のパスから
-    /// 導かれる（`child_location_of` が `from_string` する）ので
-    /// `gdrive://root:Google%20Drive/w1:work/xyz:報告書.docx` になり、付与表のキー
-    /// `gdrive://xyz` と一致しなくなる——集約ビューの上でだけバッジが消え、そこからの
-    /// タグ解除がどこも指さないキーへ流れる。**所在が出ることと対で**見る。
+    /// If the supplemented chain were put in `FileItem.path`, the identity key of the synthetic
+    /// list is derived from the row's path (`child_location_of` does `from_string`), so it would
+    /// become `gdrive://root:Google%20Drive/w1:work/xyz:報告書.docx` and no longer match the
+    /// assignment table's key `gdrive://xyz` — the badge would vanish only on the aggregation view,
+    /// and the tag removal from there would flow to a key that points nowhere. This is looked at
+    /// **as a pair with the location appearing**.
     #[test]
     fn filling_the_chain_does_not_move_the_identity_key() {
         use crate::application::navigator::item_identity_key;
@@ -1774,15 +1904,18 @@ mod tests {
 
         let listing = VirtualPath::from_string(&format!("tag://{tag}"));
         let items = collect_directory(&fs, Path::new(&format!("tag://{tag}"))).unwrap();
-        assert!(items[0].relative_dir.is_some(), "前提: 所在は埋まっている");
+        assert!(
+            items[0].relative_dir.is_some(),
+            "premise: the location is filled in"
+        );
         assert_eq!(
             item_identity_key(&listing, &items[0]).as_deref(),
             Some("gdrive://xyz"),
-            "一覧の行から引いた同一性キーが付与表のキーと一致する"
+            "the identity key taken from the list row matches the assignment table's key"
         );
     }
 
-    /// 補完できない FS では**空欄のまま**（#1778）。部分的な所在は出さない。
+    /// An FS that cannot supplement **stays blank** (#1778). A partial location is not shown.
     #[test]
     fn a_cloud_that_cannot_fill_the_chain_leaves_the_location_empty() {
         let cloud = FlatIdCloudFs::new(&[("xyz", "報告書.docx", &[])]);
@@ -1798,10 +1931,12 @@ mod tests {
         assert_eq!(cloud.asked(), vec!["xyz"]);
     }
 
-    /// 付与キーだけで所在が出る FS には**補完を要求しない**（#1778）。
+    /// An FS whose location comes out from the assignment key alone is **not asked for a
+    /// supplement** (#1778).
     ///
-    /// 補完は 1 件につき API 往復が増えるので、祖先が揃っているパスにまで撃たない。ローカルの
-    /// 項目で確かめる——ここが崩れると、タグ集約はローカルだけの一覧でもクラウドの口を叩く。
+    /// A supplement adds API round trips per item, so it is not fired even at a path whose
+    /// ancestors are complete. This is checked with a local item — if this breaks, the tag
+    /// aggregation hits the cloud's entry even for a list of local items only.
     #[test]
     fn locations_that_the_key_already_carries_do_not_ask_the_fs() {
         let cloud = FlatIdCloudFs::new(&[(

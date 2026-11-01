@@ -1,27 +1,33 @@
-//! 「WSL」セクション（`wsl://`）の中身を供給する読み取り専用の疑似 FS（#658）。
+//! A read-only pseudo file system that supplies the contents of the "WSL" section (`wsl://`)
+//! (#658).
 //!
-//! ツリーの「WSL」セクション見出しを ListView で開いたとき、登録済みの WSL ディストリビューション
-//! （`Ubuntu` 等）を項目として列挙する。実 FS を持たない合成ビューで、ツリーのセクション子構築
-//! （`build_tree_roots`）と同一ソース（[`wsl_distributions`]）から列挙する。
+//! When the tree's "WSL" section heading is opened in the ListView, it lists the registered WSL
+//! distributions (`Ubuntu` etc.) as items. It is a synthetic view with no real file system, and
+//! lists from the same source ([`wsl_distributions`]) as the tree's section-child construction
+//! (`build_tree_roots`).
 //!
-//! 各項目の `FileItem.path` は `\\wsl.localhost\<名前>` という **UNC 実パス**なので、配下の
-//! ブラウズは既存のローカル FS（UNC 対応）へそのまま乗る。専用の FS 実装は要らず、疑似 FS が
-//! 要るのは見出し直下の一覧だけ。
+//! The `FileItem.path` of each item is a **real UNC path** of the form `\\wsl.localhost\<name>`,
+//! so browsing below it rides directly on the existing local file system (UNC-aware). No file
+//! system implementation of its own is needed; the pseudo file system is required only for the
+//! list directly under the heading.
 //!
-//! ## 列挙をレジストリで行う理由
+//! ## Why the listing is done through the registry
 //!
-//! `\\wsl.localhost\` をサーバーとして共有列挙しても何も返らない（WSL の 9P プロバイダーは
-//! 共有列挙に応答しない。実機で確認済み）。`wsl.exe --list` はプロセス起動を伴い遅い。
-//! よって `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss` 配下の登録情報を直接読む。
-//! レジストリ読み取りだけなので WSL 未導入環境でも一瞬で「0 件」が返り、起動を遅くしない。
+//! Enumerating the shares of `\\wsl.localhost\` as a server returns nothing (WSL's 9P provider does
+//! not answer share enumeration; confirmed on a real machine). `wsl.exe --list` involves starting a
+//! process and is slow. So the registration information under
+//! `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss` is read directly. It is only a registry
+//! read, so even on a machine without WSL installed "0 items" comes back instantly and startup is
+//! not slowed down.
 //!
-//! ## シェル API を使わない
+//! ## Do not use the shell API
 //!
-//! 表示名もアイコンも **実 UNC パスに触らずに** 決める。`SHGetFileInfo` 等を
-//! `\\wsl.localhost\<名前>` へ投げると 9P マウントが起きてディストリビューションが起動する
-//! （`docker-desktop` まで巻き込む）。表示名はレジストリの `DistributionName` をそのまま使う。
+//! Both the display name and the icon are decided **without touching the real UNC path**. Passing
+//! `SHGetFileInfo` etc. to `\\wsl.localhost\<name>` triggers a 9P mount and starts the distribution
+//! (even `docker-desktop` gets dragged in). The display name uses the registry's
+//! `DistributionName` as it is.
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
+//! Read-only (`as_writable` / `as_compressible` are `None`).
 
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::WSL_UNC_PREFIX;
@@ -29,39 +35,42 @@ use crate::infrastructure::registry::{RegKey, enum_subkeys};
 use std::path::PathBuf;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
-/// `wsl://` 疑似パス本体。
+/// The pseudo path of `wsl://` itself.
 pub const WSL_ROOT_PATH: &str = "wsl://";
 
-/// 登録済みディストリビューションが並ぶレジストリキー（ユーザーごと）。
+/// The registry key under which the registered distributions are listed (per user).
 const LXSS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss";
 
-/// `State` 値のうち「インストール済みで使える」もの。導入中・削除中はこれ以外の値を持ち、
-/// 一覧に出しても開けないため除く。
+/// The `State` value that means "installed and usable". A distribution being installed or removed
+/// has another value, and is left out because it cannot be opened even if it is listed.
 const STATE_INSTALLED: u32 = 1;
 
-/// 登録済み WSL ディストリビューション 1 件。
+/// One registered WSL distribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WslDistribution {
-    /// レジストリの `DistributionName`（`Ubuntu-24.04` 等）。そのまま表示名に使う。
+    /// The registry's `DistributionName` (`Ubuntu-24.04` etc.). Used as the display name as it is.
     pub name: String,
-    /// ファイルシステムの入口となる UNC パス（`\\wsl.localhost\Ubuntu-24.04`）。
+    /// The UNC path that is the entrance to the file system (`\\wsl.localhost\Ubuntu-24.04`).
     pub unc_path: PathBuf,
 }
 
-/// 登録済み WSL ディストリビューションを名前の昇順で返す。WSL 未導入なら空。
+/// Returns the registered WSL distributions in ascending order of name. Empty when WSL is not
+/// installed.
 ///
-/// `Lxss` 直下のサブキーは GUID で、その並びに意味は無い。表示が実行ごとに揺れないよう
-/// 名前で並べ替える（大小無視。`Ubuntu` と `Ubuntu-24.04` のような組が安定して並ぶ）。
+/// The subkeys directly under `Lxss` are GUIDs, and their order has no meaning. They are sorted by
+/// name so that the display does not wobble from run to run (case-insensitive; a pair such as
+/// `Ubuntu` and `Ubuntu-24.04` lines up stably).
 ///
-/// Docker Desktop が作る `docker-desktop` 等も除外しない。`wsl --list` や Explorer の
-/// 「Linux」ノードと同じく、登録されているものをそのまま見せる。
+/// `docker-desktop` etc. created by Docker Desktop are not excluded either. As with `wsl --list`
+/// and Explorer's "Linux" node, what is registered is shown as it is.
 pub fn wsl_distributions() -> Vec<WslDistribution> {
     let mut out: Vec<WslDistribution> = enum_subkeys(HKEY_CURRENT_USER, LXSS_KEY)
         .into_iter()
         .filter_map(|guid| {
             let key = RegKey::open(HKEY_CURRENT_USER, &format!("{LXSS_KEY}\\{guid}"))?;
-            // `State` が無い版もあり得るため、読めないときは「入っている」側へ倒す
-            // （読めないだけで一覧から消すより、開けたら開ける方が害が小さい）。
+            // Some versions may have no `State`, so when it cannot be read it falls to the
+            // "installed" side (it does less harm to open one that opens than to drop it from the
+            // list just because it could not be read).
             if key
                 .read_dword("State")
                 .is_some_and(|s| s != STATE_INSTALLED)
@@ -69,7 +78,7 @@ pub fn wsl_distributions() -> Vec<WslDistribution> {
                 return None;
             }
             let name = key.read_string("DistributionName")?;
-            // 名前に区切りが混じると UNC の階層が狂う（共有名は 1 セグメント）。
+            // A separator in the name would break the UNC hierarchy (a share name is 1 segment).
             if name.contains(['\\', '/']) {
                 return None;
             }
@@ -83,11 +92,11 @@ pub fn wsl_distributions() -> Vec<WslDistribution> {
     out
 }
 
-/// 「WSL」セクション（`wsl://`）直下の項目を構築する（#658）。
+/// Builds the items directly under the "WSL" section (`wsl://`) (#658).
 ///
-/// 統合疑似 FS [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
-/// クロージャで注入される。空 Vec のときはセクション見出し自体を出さない（配線は
-/// `build_tree_roots`）。
+/// It is injected as a closure into the unified pseudo file system
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem). When the Vec is
+/// empty, the section heading itself is not shown (the wiring is in `build_tree_roots`).
 pub fn build_wsl_children() -> Vec<FileItem> {
     wsl_distributions()
         .into_iter()
@@ -100,38 +109,41 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::{VirtualPath, is_wsl_distro_root};
 
-    /// 実レジストリの列挙が不変条件を満たすこと。件数や特定のディストリビューション名は
-    /// 環境依存（WSL 未導入なら 0 件）なので主張しない。
+    /// The enumeration of the real registry must satisfy the invariants. The count and the names of
+    /// specific distributions are environment-dependent (0 items when WSL is not installed), so
+    /// they are not asserted.
     #[test]
     fn enumerated_distributions_are_well_formed() {
         for d in wsl_distributions() {
-            assert!(!d.name.is_empty(), "名前が空");
+            assert!(!d.name.is_empty(), "name is empty");
             assert!(
                 !d.name.contains(['\\', '/']),
-                "共有名は 1 セグメント: {:?}",
+                "share name is 1 segment: {:?}",
                 d.name
             );
             assert_eq!(
                 d.unc_path,
                 PathBuf::from(format!("{WSL_UNC_PREFIX}{}", d.name)),
-                "UNC は正規接頭辞 + 名前で組む"
+                "UNC is built as canonical prefix + name"
             );
-            // 組み立てた UNC は domain 側の「共有ルートちょうど」判定と噛み合う必要がある。
-            // ここがずれると親が `wsl://` にならず、ツリー同期とパンくずが壊れる。
+            // The assembled UNC must mesh with the domain side's "exactly a share root" check.
+            // If this drifts, the parent no longer becomes `wsl://`, and tree sync and the
+            // breadcrumbs break.
             assert!(
                 is_wsl_distro_root(&d.unc_path),
-                "共有ルートとして認識されない: {}",
+                "not recognized as a share root: {}",
                 d.unc_path.display()
             );
             assert_eq!(
                 VirtualPath::Physical(d.unc_path.clone()).parent(),
                 Some(VirtualPath::Physical(PathBuf::from(WSL_ROOT_PATH))),
-                "共有ルートの親は WSL セクション"
+                "the parent of a share root is the WSL section"
             );
         }
     }
 
-    /// 名前昇順（大小無視）で安定して並ぶこと。レジストリの GUID 順に依存しない。
+    /// They must line up stably in ascending name order (case-insensitive), not depending on the
+    /// registry's GUID order.
     #[test]
     fn distributions_are_sorted_by_name() {
         let names: Vec<String> = wsl_distributions().into_iter().map(|d| d.name).collect();
@@ -140,7 +152,8 @@ mod tests {
         assert_eq!(names, sorted);
     }
 
-    /// 一覧と `build_wsl_children` が同じソースを見ていること（表示名は `DistributionName`）。
+    /// The list and `build_wsl_children` must look at the same source (the display name is
+    /// `DistributionName`).
     #[test]
     fn children_mirror_the_distribution_list() {
         let dists = wsl_distributions();

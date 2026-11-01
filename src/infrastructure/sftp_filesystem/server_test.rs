@@ -1,11 +1,11 @@
-//! SFTP プロバイダーの end-to-end 統合テスト（#539）。
+//! End-to-end integration tests of the SFTP provider (#539).
 //!
-//! russh のサーバー側 + russh-sftp のサーバー側で**プロセス内 SFTP サーバー**を
-//! ループバック上に立て、[`SftpProvider`] を実プロトコルで検証する。外部サーバーや
-//! コンテナ無しで CI（windows-latest）でも走る。読み取り経路（ホスト鍵 TOFU →
-//! パスワード認証 → 列挙 → stat → ダウンロード）に加え、Phase 3 の**書き込み**経路
-//! （mkdir → create_file → open_write → 読み戻し → rename → 再帰削除、およびローカル→SFTP
-//! クロスコピー）も同じサーバー上で通しで確認する。
+//! An **in-process SFTP server** is stood up on loopback with the server side of russh + the
+//! server side of russh-sftp, and [`SftpProvider`] is verified over the real protocol. It runs in
+//! CI (windows-latest) too, without an external server or a container. In addition to the read
+//! route (host key TOFU → password authentication → listing → stat → download), the Phase 3
+//! **write** route (mkdir → create_file → open_write → read back → rename → recursive delete, and
+//! a local → SFTP cross copy) is also confirmed end to end on the same server.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::credential::{Credential, CredentialKind};
@@ -37,8 +37,8 @@ use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 
-/// テストサーバーの host 鍵（使い捨て ed25519）。rand のバージョン差を避けるため、
-/// 実行時生成ではなく固定 PEM を読み込む。
+/// The host key of the test server (a throwaway ed25519). To avoid differences between rand
+/// versions, a fixed PEM is loaded instead of generating one at run time.
 const TEST_HOST_KEY_PEM: &str = "\
 -----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -49,44 +49,47 @@ ALux03uvhX2YNxQxj4sMAAAAE25leHRmaWxlci1zZnRwLXRlc3QBAg==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-// ─── プロセス内 SFTP サーバー ──────────────────────────────────────────────
+// ─── The in-process SFTP server ─────────────────────────────────────────
 
-/// インメモリのサーバー FS。パスをキーにディレクトリ／ファイルを持つ。
+/// An in-memory server file system. It holds directories / files keyed by path.
 #[derive(Clone)]
 enum Node {
     Dir,
     File(Vec<u8>),
-    /// シンボリックリンク（`lstat` が `LNK` を返す。中身は辿らないので保持しない）。#1828
+    /// A symbolic link (`lstat` returns `LNK`. The contents are not followed, so they are not
+    /// held). #1828
     Symlink,
-    /// `lstat` の応答をテストが直接決める項目（#1828）。属性は任意フィールドなので、
-    /// **欠けた応答**（`permissions` を返さない等）を模すのに使う——ノード種別から組み立てる
-    /// [`attrs_for`] では表せない。
+    /// An item whose `lstat` response the test decides directly (#1828). Attributes are optional
+    /// fields, so this is used to imitate a **response with missing parts** (such as not returning
+    /// `permissions`) — which [`attrs_for`], which builds from the node kind, cannot express.
     Raw(FileAttributes),
 }
 
 type Tree = BTreeMap<String, Node>;
 
-/// 書き込みを検証できるよう `Arc<Mutex<Tree>>` で共有する（読み取りテストは書き換えないが、
-/// 同じ機構を共有するため型は揃える）。
+/// Shared as `Arc<Mutex<Tree>>` so that writes can be verified (the read tests do not rewrite it,
+/// but the type is kept the same because they share the same mechanism).
 type SharedTree = Arc<Mutex<Tree>>;
 
-/// `SSH_FXP_SETSTAT` で**サーバーが受け取ったそのままの属性**をパスごとに持つ（#1828）。
+/// Holds, per path, the **attributes exactly as the server received them** in `SSH_FXP_SETSTAT`
+/// (#1828).
 ///
-/// 値を `FileAttributes` のまま保つのが肝で、「送られなかった項目は `None` のまま」を
-/// テストから見える形にする——`size` や `permissions` が入っていれば、更新日時を直すだけの
-/// はずの操作がファイルを切り詰め／モードを書き換えていることになる。
-/// [`SftpHandler::stat`] はここに入った `atime` / `mtime` を返すので、書いた値の読み戻しも
-/// 同じ 1 つの状態で確かめられる。
+/// The point is to keep the value as `FileAttributes`, making "items that were not sent stay
+/// `None`" visible to the tests — if `size` or `permissions` is set, an operation that was only
+/// supposed to fix the modified time truncated the file / rewrote the mode. [`SftpHandler::stat`]
+/// returns the `atime` / `mtime` stored here, so reading back the written values can also be
+/// checked with the same single state.
 type SharedAttrs = Arc<Mutex<HashMap<String, FileAttributes>>>;
 
-/// 更新日時テストの種となるアクセス日時（2001-09-09T01:46:40Z）。
+/// The access time that seeds the modified-time tests (2001-09-09T01:46:40Z).
 ///
-/// `SETSTAT` の `ACMODTIME` はアクセス日時と更新日時を**対で**送るフラグなので、更新日時だけを
-/// 変えたいときも現在のアクセス日時を読んで詰め直す必要がある。0 以外の値を種にしておくと、
-/// 詰め直しを忘れた実装（russh-sftp は `None` を 0 として書き出す）が赤で落ちる。
+/// `ACMODTIME` of `SETSTAT` is a flag that sends the access time and the modified time **as a
+/// pair**, so even when only the modified time is to be changed, the current access time must be
+/// read and filled back in. Seeding with a nonzero value makes an implementation that forgot to
+/// fill it back in (russh-sftp writes `None` out as 0) fail red.
 const SEED_ATIME: u32 = 1_000_000_000;
 
-/// 更新日時テストの種となる更新日時（2005-03-18T01:58:31Z）。
+/// The modified time that seeds the modified-time tests (2005-03-18T01:58:31Z).
 const SEED_MTIME: u32 = 1_111_111_111;
 
 fn sample_tree() -> SharedTree {
@@ -104,7 +107,7 @@ fn sample_tree() -> SharedTree {
     Arc::new(Mutex::new(t))
 }
 
-/// 書き込みテスト用の初期ツリー（root と書き込み先ディレクトリのみ）。
+/// The initial tree for the write tests (only the root and the destination directory).
 fn writable_tree() -> SharedTree {
     let mut t = Tree::new();
     t.insert("/".to_string(), Node::Dir);
@@ -112,7 +115,7 @@ fn writable_tree() -> SharedTree {
     Arc::new(Mutex::new(t))
 }
 
-/// `path` の直下の子（フルパス）を返す。
+/// Returns the direct children (full paths) of `path`.
 fn children_of(tree: &Tree, dir: &str) -> Vec<String> {
     let prefix = if dir == "/" {
         "/".to_string()
@@ -172,14 +175,16 @@ fn attrs_for(node: &Node) -> FileAttributes {
 #[derive(Clone)]
 struct TestServer {
     tree: SharedTree,
-    /// `setstat` が受け取った属性（#1828）。
+    /// The attributes that `setstat` received (#1828).
     attrs: SharedAttrs,
-    /// 公開鍵認証で受理する唯一の鍵（`None` なら公開鍵認証を一切受理しない）。
-    /// SSH エージェント認証（#949）のテストで使う。
+    /// The only key accepted by public-key authentication (`None` means public-key
+    /// authentication is never accepted). Used by the tests of SSH agent authentication (#949).
     authorized_key: Option<PublicKey>,
-    /// 署名検証まで到達した公開鍵認証の試行回数（#949。「鍵を順に試す」の観測点）。
+    /// The number of public-key authentication attempts that reached signature verification
+    /// (#949. The observation point for "try the keys in order").
     publickey_attempts: Arc<AtomicUsize>,
-    /// `realpath` が解決する別名の表（リンク接頭辞 → 実接頭辞。#2805）。空なら解決しない。
+    /// The table of aliases that `realpath` resolves (link prefix → real prefix; #2805). If empty,
+    /// nothing is resolved.
     aliases: Arc<Vec<(String, String)>>,
 }
 
@@ -206,8 +211,9 @@ struct SshHandler {
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
-/// テストサーバーが受理する唯一のパスワード。誤資格情報は拒否し、認証事前検証
-/// （[`SftpProvider::validate_connection`]）の accept/reject 双方をテストできるようにする。
+/// The only password the test server accepts. Wrong credentials are rejected, so that both the
+/// accept and reject sides of the authentication pre-validation
+/// ([`SftpProvider::validate_connection`]) can be tested.
 const SERVER_PASSWORD: &str = "hunter2";
 
 impl russh::server::Handler for SshHandler {
@@ -224,11 +230,12 @@ impl russh::server::Handler for SshHandler {
         }
     }
 
-    /// 公開鍵認証。`authorized_key` と鍵素材が一致する鍵だけを受理する（署名検証は russh が
-    /// このメソッドの手前で済ませているため、ここは「その鍵を許可するか」だけを判断する）。
+    /// Public-key authentication. Accepts only a key whose key material matches `authorized_key`
+    /// (russh has already done the signature verification before this method, so here only "is
+    /// that key permitted" is decided).
     ///
-    /// `PublicKey` 同士の `==` はコメントも比較する。エージェント／プロトコル経由で届く鍵は
-    /// コメントを持たないため、`authorized_keys` と同じく **`key_data` で照合**する。
+    /// `==` between `PublicKey`s also compares the comment. A key that arrives via an agent / the
+    /// protocol has no comment, so, as with `authorized_keys`, it is **checked by `key_data`**.
     async fn auth_publickey(
         &mut self,
         _user: &str,
@@ -279,14 +286,15 @@ impl russh::server::Handler for SshHandler {
     }
 }
 
-/// インメモリツリーを SFTP プロトコルで公開する読み書きハンドラー。
+/// A read-write handler that exposes the in-memory tree over the SFTP protocol.
 struct SftpHandler {
     tree: SharedTree,
-    /// `setstat` で受け取った属性（`stat` の応答にも反映する）。
+    /// The attributes received by `setstat` (also reflected in the `stat` response).
     attrs: SharedAttrs,
-    /// 既に一覧を返した opendir ハンドル（次回 readdir で Eof を返す）。
+    /// The opendir handles that have already returned their listing (the next readdir returns
+    /// Eof).
     dir_read: HashSet<String>,
-    /// `realpath` が解決する別名の表（リンク接頭辞 → 実接頭辞。#2805）。
+    /// The table of aliases that `realpath` resolves (link prefix → real prefix; #2805).
     aliases: Arc<Vec<(String, String)>>,
 }
 
@@ -315,8 +323,9 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        // "." → "/"。別名表に一致する接頭辞（成分境界で）は実接頭辞へ置き換える（#2805。
-        // 実 OpenSSH の realpath はリンクを解決して返す）。それ以外はそのまま返す。
+        // "." → "/". A prefix that matches the alias table (at a component boundary) is replaced
+        // by the real prefix (#2805; the realpath of a real OpenSSH resolves links and returns
+        // the result). Anything else is returned as is.
         let resolved = if path == "." {
             "/".to_string()
         } else {
@@ -342,7 +351,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         let tree = self.tree.lock().await;
         let node = tree.get(&path).ok_or(StatusCode::NoSuchFile)?;
         let mut attrs = attrs_for(node);
-        // 種 / `setstat` で入った日時があればそれを返す（書いた値の読み戻し）。
+        // If there is a time put in by the seed / `setstat`, return it (reading back the written
+        // value).
         if let Some(stored) = self.attrs.lock().await.get(&path) {
             attrs.atime = stored.atime;
             attrs.mtime = stored.mtime;
@@ -391,7 +401,8 @@ impl russh_sftp::server::Handler for SftpHandler {
     ) -> Result<SftpHandle, Self::Error> {
         let mut tree = self.tree.lock().await;
         if pflags.contains(OpenFlags::WRITE) {
-            // 書き込みオープン。CREATE|TRUNCATE の `create` 相当。既存ディレクトリは不可。
+            // A write open. Equivalent to the `create` of CREATE|TRUNCATE. An existing directory
+            // is not allowed.
             match tree.get(&filename) {
                 Some(Node::Dir) => return Err(StatusCode::Failure),
                 _ => {
@@ -405,7 +416,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                 handle: filename,
             })
         } else {
-            // 読み取りオープン。既存ファイルのみ。
+            // A read open. Existing files only.
             match tree.get(&filename) {
                 Some(Node::File(_)) => Ok(SftpHandle {
                     id,
@@ -484,7 +495,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             }
             None => return Err(StatusCode::NoSuchFile),
         }
-        // 空ディレクトリのみ削除できる（OpenSSH と同じ）。
+        // Only an empty directory can be deleted (the same as OpenSSH).
         if !children_of(&tree, &path).is_empty() {
             return Err(StatusCode::Failure);
         }
@@ -518,10 +529,10 @@ impl russh_sftp::server::Handler for SftpHandler {
         Ok(ok_status(id))
     }
 
-    /// `SSH_FXP_SETSTAT`（#1828）。受け取った属性を**そのまま**控える。
+    /// `SSH_FXP_SETSTAT` (#1828). Records the received attributes **as they are**.
     ///
-    /// 実サーバーは立っているフラグの項目だけを適用するが、ここでは「何が送られてきたか」を
-    /// テストへ見せるのが目的なので、加工せずに保存する。
+    /// A real server applies only the items whose flags are set, but the purpose here is to show
+    /// the tests "what was sent", so they are stored without processing.
     async fn setstat(
         &mut self,
         id: u32,
@@ -540,21 +551,23 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 }
 
-/// ループバック上にテストサーバーを立て、`(port, ランタイム保持ガード)` を返す。
-/// ランタイムはテスト終了まで生かす（drop で受理ループが止まる）。
+/// Stands up the test server on loopback and returns `(port, a guard that keeps the runtime)`.
+/// Keep the runtime alive until the test ends (dropping it stops the accept loop).
 fn start_server(tree: SharedTree) -> (u16, Runtime) {
     let (port, rt, _attrs, _attempts) = start_server_with_authorized_key(tree, None);
     (port, rt)
 }
 
-/// [`start_server`] の属性つき版。第 3 要素で `setstat` が受け取った属性を覗ける（#1828）。
+/// The version of [`start_server`] with attributes. The third element lets you peek at the
+/// attributes `setstat` received (#1828).
 fn start_server_with_attrs(tree: SharedTree) -> (u16, Runtime, SharedAttrs) {
     let (port, rt, attrs, _attempts) = start_server_with_authorized_key(tree, None);
     (port, rt, attrs)
 }
 
-/// [`start_server`] の公開鍵認証つき版。`authorized_key` を渡すと、その鍵だけを
-/// `publickey` 認証で受理する。第 3 要素は署名検証まで到達した公開鍵認証の試行回数。
+/// The version of [`start_server`] with public-key authentication. If `authorized_key` is given,
+/// only that key is accepted by `publickey` authentication. The third element is the number of
+/// public-key authentication attempts that reached signature verification.
 fn start_server_with_authorized_key(
     tree: SharedTree,
     authorized_key: Option<PublicKey>,
@@ -562,8 +575,9 @@ fn start_server_with_authorized_key(
     start_server_full(tree, authorized_key, &[])
 }
 
-/// [`start_server`] の別名つき版。`aliases` は `(リンク接頭辞, 実接頭辞)` で、`realpath` だけが
-/// 解決する（#2805。他のハンドラーは変えないので、別名側にも同じ中身の Node を置いて見せる）。
+/// The version of [`start_server`] with aliases. `aliases` is `(link prefix, real prefix)`, and
+/// only `realpath` resolves it (#2805; the other handlers are not changed, so a Node with the
+/// same contents is placed on the alias side too to show it).
 fn start_server_with_aliases(tree: SharedTree, aliases: &[(&str, &str)]) -> (u16, Runtime) {
     let (port, rt, _attrs, _attempts) = start_server_full(tree, None, aliases);
     (port, rt)
@@ -584,7 +598,8 @@ fn start_server_full(
     let key = decode_secret_key(TEST_HOST_KEY_PEM, None).unwrap();
     let config = Arc::new(russh::server::Config {
         keys: vec![key],
-        // 既定は 1 秒。認証失敗を確かめるテストがその分だけ待たされるため短くする。
+        // The default is 1 second. A test that checks an authentication failure would be made to
+        // wait that long, so it is shortened.
         auth_rejection_time: Duration::from_millis(10),
         ..Default::default()
     });
@@ -608,7 +623,7 @@ fn start_server_full(
     (port, rt, attrs, publickey_attempts)
 }
 
-/// クライアント側（プロバイダー）のランタイム。
+/// The runtime on the client side (the provider).
 fn client_runtime() -> Arc<SftpRuntime> {
     Arc::new(SftpRuntime::new(
         Builder::new_multi_thread()
@@ -640,7 +655,7 @@ fn password_credential() -> Credential {
     }
 }
 
-/// ホスト鍵 TOFU → 列挙 → stat → ダウンロードを実プロトコルで通す。
+/// Runs host key TOFU → listing → stat → download over the real protocol.
 #[test]
 fn test_end_to_end_read_over_real_sftp() {
     let (port, _server_rt) = start_server(sample_tree());
@@ -651,7 +666,7 @@ fn test_end_to_end_read_over_real_sftp() {
     ));
     let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
 
-    // TOFU: 初回はホスト鍵が未知。プローブで取得して信頼登録する。
+    // TOFU: the host key is unknown the first time. Obtain it with the probe and register trust.
     let captured = provider
         .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
         .expect("host key probe should succeed");
@@ -661,47 +676,49 @@ fn test_end_to_end_read_over_real_sftp() {
         .insert("127.0.0.1", port, &captured.fingerprint)
         .unwrap();
 
-    // 信頼済みホストへ接続する FS を構築（プロバイダーは同じ known_hosts を共有）。
+    // Build a file system that connects to the trusted host (the provider shares the same
+    // known_hosts).
     let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // ルート列挙。
+    // List the root.
     let root = collect_directory(&fs, Path::new("/")).unwrap();
     let mut names: Vec<_> = root.iter().map(|i| i.name.clone()).collect();
     names.sort();
     assert_eq!(names, vec!["hello.txt", "sub"]);
-    // ディレクトリ／ファイルの別が取れている。
+    // The distinction between directory / file is obtained.
     let sub = root.iter().find(|i| i.name == "sub").unwrap();
     assert!(sub.is_dir());
     let hello = root.iter().find(|i| i.name == "hello.txt").unwrap();
     assert!(!hello.is_dir());
     assert_eq!(hello.size, 13);
 
-    // stat。
+    // stat.
     let item = fs.get_item(Path::new("/hello.txt")).unwrap();
     assert_eq!(item.name, "hello.txt");
     assert_eq!(item.size, 13);
 
-    // サブディレクトリ列挙。
+    // List the subdirectory.
     let sub_items = collect_directory(&fs, Path::new("/sub")).unwrap();
     assert_eq!(sub_items.len(), 1);
     assert_eq!(sub_items[0].name, "nested.bin");
     assert_eq!(sub_items[0].size, 200);
 
-    // ダウンロード（open_read → 全読み）。
+    // Download (open_read → read everything).
     let mut reader = fs.open_read(Path::new("/hello.txt")).unwrap();
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
     assert_eq!(buf, b"Hello, SFTP!\n");
 
-    // 大きめファイル（複数チャンクになり得る）も正しく読める。
+    // A larger file (which can become several chunks) is also read correctly.
     let mut reader = fs.open_read(Path::new("/sub/nested.bin")).unwrap();
     let mut buf = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
     assert_eq!(buf, (0u8..200).collect::<Vec<u8>>());
 }
 
-/// 記録済みと異なるホスト鍵は Strict 接続で拒否される（改竄検出）。
+/// A host key that differs from the recorded one is rejected by a Strict connection (tampering
+/// detection).
 #[test]
 fn test_connect_rejects_mismatched_host_key() {
     let (port, _server_rt) = start_server(sample_tree());
@@ -710,7 +727,7 @@ fn test_connect_rejects_mismatched_host_key() {
     let known_hosts = Arc::new(KnownHostsStore::with_path(
         known_hosts_dir.path().join("known_hosts.json"),
     ));
-    // わざと誤ったフィンガープリントを登録しておく。
+    // Deliberately register a wrong fingerprint.
     known_hosts
         .insert("127.0.0.1", port, "SHA256:bogusbogusbogus")
         .unwrap();
@@ -719,7 +736,7 @@ fn test_connect_rejects_mismatched_host_key() {
     let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // 接続時にホスト鍵不一致で失敗する（列挙が Err）。
+    // It fails on the host key mismatch at connection time (the listing is Err).
     let result = collect_directory(&fs, Path::new("/"));
     assert!(
         result.is_err(),
@@ -727,8 +744,8 @@ fn test_connect_rejects_mismatched_host_key() {
     );
 }
 
-/// 書き込み経路を実プロトコルで通す: mkdir → create_file → open_write → 読み戻し →
-/// rename → 再帰削除。
+/// Runs the write route over the real protocol: mkdir → create_file → open_write → read back →
+/// rename → recursive delete.
 #[test]
 fn test_end_to_end_write_over_real_sftp() {
     let (port, _server_rt) = start_server(writable_tree());
@@ -747,11 +764,11 @@ fn test_end_to_end_write_over_real_sftp() {
     let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // create_dir: 新しいディレクトリを作る。
+    // create_dir: create a new directory.
     fs.create_dir(Path::new("/upload"), "newdir", None).unwrap();
     assert!(fs.exists(Path::new("/upload/newdir")));
 
-    // create_file: 空ファイルを作る。
+    // create_file: create an empty file.
     let created = fs
         .create_file(Path::new("/upload/newdir"), "empty.txt", None)
         .unwrap();
@@ -762,7 +779,7 @@ fn test_end_to_end_write_over_real_sftp() {
     let stat = fs.get_item(Path::new("/upload/newdir/empty.txt")).unwrap();
     assert_eq!(stat.size, 0);
 
-    // open_write: バイト列をアップロードし、読み戻して一致を確認する。
+    // open_write: upload a byte sequence, read it back, and confirm it matches.
     let payload: Vec<u8> = (0u8..250).cycle().take(5000).collect();
     {
         use std::io::Write;
@@ -784,13 +801,13 @@ fn test_end_to_end_write_over_real_sftp() {
     std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
     assert_eq!(buf, payload, "uploaded bytes must round-trip");
 
-    // rename: 同一ディレクトリ内で改名する。
+    // rename: rename within the same directory.
     fs.rename(Path::new("/upload/data.bin"), "renamed.bin", None)
         .unwrap();
     assert!(!fs.exists(Path::new("/upload/data.bin")));
     assert!(fs.exists(Path::new("/upload/renamed.bin")));
 
-    // 再帰削除: 配下にファイルを持つディレクトリを消す。
+    // Recursive delete: delete a directory that has a file under it.
     fs.delete_items(
         &[std::path::PathBuf::from("/upload/newdir")],
         None,
@@ -802,7 +819,7 @@ fn test_end_to_end_write_over_real_sftp() {
     assert!(!fs.exists(Path::new("/upload/newdir")));
     assert!(!fs.exists(Path::new("/upload/newdir/empty.txt")));
 
-    // 単一ファイル削除。
+    // Delete a single file.
     fs.delete_items(
         &[std::path::PathBuf::from("/upload/renamed.bin")],
         None,
@@ -814,8 +831,8 @@ fn test_end_to_end_write_over_real_sftp() {
     assert!(!fs.exists(Path::new("/upload/renamed.bin")));
 }
 
-/// `remove_empty_dir`（#2029）用のツリー。空でないフォルダー（`/sub`）と空のフォルダー
-/// （`/empty`）を両方持つ。
+/// The tree for `remove_empty_dir` (#2029). It has both a non-empty folder (`/sub`) and an empty
+/// folder (`/empty`).
 fn remove_empty_dir_tree() -> SharedTree {
     let mut t = Tree::new();
     t.insert("/".to_string(), Node::Dir);
@@ -828,8 +845,9 @@ fn remove_empty_dir_tree() -> SharedTree {
     Arc::new(Mutex::new(t))
 }
 
-/// `SSH_FXP_RMDIR` は実サーバー（テストサーバーも同じ規約）で空のときだけ通る（#2029）。
-/// 子を持つフォルダーは `Err` で子を残し、空のフォルダーは `Ok(Removed)` で消える。
+/// `SSH_FXP_RMDIR` goes through only when the directory is empty on a real server (the test
+/// server follows the same convention) (#2029). A folder with children is `Err` and keeps its
+/// children, and an empty folder is deleted with `Ok(Removed)`.
 #[test]
 fn remove_empty_dir_over_real_sftp_only_removes_an_empty_directory() {
     let (port, _server_rt) = start_server(remove_empty_dir_tree());
@@ -848,38 +866,39 @@ fn remove_empty_dir_over_real_sftp_only_removes_an_empty_directory() {
     let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // 子を持つフォルダーは拒む。子は残る。
+    // A folder with children is refused. The children remain.
     let result = fs.remove_empty_dir(Path::new("/sub"));
-    assert!(result.is_err(), "空でないフォルダーを消せてはならない");
+    assert!(result.is_err(), "a non-empty folder must not be deleted");
     assert!(
         fs.exists(Path::new("/sub/nested.bin")),
-        "拒否された削除で子が消えてしまった"
+        "the children were deleted by the refused deletion"
     );
 
-    // 空のフォルダーは消える。
+    // An empty folder is deleted.
     let outcome = fs
         .remove_empty_dir(Path::new("/empty"))
-        .expect("空のフォルダーは消せること");
+        .expect("an empty folder must be deletable");
     assert_eq!(outcome, EmptyDirRemoval::Removed);
     let root = collect_directory(&fs, Path::new("/")).unwrap();
     assert!(
         !root.iter().any(|i| i.name == "empty"),
-        "一覧から消えていない"
+        "it was not removed from the listing"
     );
 }
 
-/// 更新日時の書き換え（#1828）を実プロトコルで通す。
+/// Runs rewriting the modified time (#1828) over the real protocol.
 ///
-/// 見るのは「更新日時が入ったか」だけではない——`SSH_FXP_SETSTAT` はフラグの立った項目を
-/// **まとめて**適用するので、更新日時を直すつもりの 1 回でファイルが切り詰められたり
-/// アクセス日時が 1970 年へ飛んだりしうる。サーバーが受け取った属性そのものを突き合わせる。
+/// What is checked is not only "whether the modified time went in" — `SSH_FXP_SETSTAT` applies the
+/// items whose flags are set **together**, so a single call meant only to fix the modified time
+/// can truncate the file or send the access time to 1970. The attributes the server received are
+/// matched as they are.
 #[test]
 fn test_update_modified_time_over_real_sftp() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
     seed_times(&server_attrs);
     let (fs, _known_hosts_dir) = connect_fs(port);
 
-    // 種の日時が読めていること（この後の「保たれた」の対照になる）。
+    // The seed time can be read (it is the control for the "was kept" below).
     let before = fs.get_item(Path::new("/upload/file.txt")).unwrap();
     assert_eq!(before.last_modified, Some(unix(SEED_MTIME)));
 
@@ -893,7 +912,8 @@ fn test_update_modified_time_over_real_sftp() {
     )
     .expect("SFTP should accept a modified-time change");
 
-    // 1. サーバーが受け取った属性: 更新日時は指定値、アクセス日時は**種のまま**。
+    // 1. The attributes the server received: the modified time is the specified value, and the
+    // access time is **still the seed**.
     let received = received_attrs(&server_attrs, "/upload/file.txt");
     assert_eq!(received.mtime, Some(1_700_000_000));
     assert_eq!(
@@ -902,18 +922,19 @@ fn test_update_modified_time_over_real_sftp() {
         "atime must be carried over; russh-sftp writes 0 (1970-01-01) when it is None"
     );
 
-    // 2. 更新日時以外は送らない。`size` が入れば切り詰め、`permissions` が入ればモード変更になる。
+    // 2. Nothing other than the modified time is sent. If `size` were set it would truncate, and
+    // if `permissions` were set it would change the mode.
     assert_eq!(received.size, None, "SETSTAT with a size would truncate");
     assert_eq!(received.permissions, None);
     assert_eq!(received.uid, None);
     assert_eq!(received.gid, None);
 
-    // 3. 読み戻しても同じ値。
+    // 3. Reading back gives the same value.
     let after = fs.get_item(Path::new("/upload/file.txt")).unwrap();
     assert_eq!(after.last_modified, Some(wanted));
 }
 
-/// フォルダーにも効く（#1486 のフォルダー日時保持が実際に使う対象）。
+/// It works on folders too (the target that the folder-time preservation of #1486 actually uses).
 #[test]
 fn test_update_modified_time_applies_to_directories_over_real_sftp() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
@@ -932,7 +953,7 @@ fn test_update_modified_time_applies_to_directories_over_real_sftp() {
     assert_eq!(after.last_modified, Some(wanted));
 }
 
-/// `modified` が無い呼び出しは何も送らない（作成日時・アクセス日時は SFTP v3 に無い）。
+/// A call without `modified` sends nothing (SFTP v3 has no creation time or access time).
 #[test]
 fn test_update_timestamps_without_modified_sends_nothing_over_real_sftp() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
@@ -954,16 +975,17 @@ fn test_update_timestamps_without_modified_sends_nothing_over_real_sftp() {
     );
 }
 
-/// SFTP v3 の日時は 32 ビット符号なし秒。表現できない日時は**送る前に**エラーにする（#1828）。
+/// The times of SFTP v3 are 32-bit unsigned seconds. A time that cannot be represented is made an
+/// error **before sending** (#1828).
 ///
-/// 丸めて送ると「設定できました」と出たうえで別の日時が入る。日時ピッカーは 2106 年より先も
-/// 1970 年より前も指せるので、到達しうる。
+/// Rounding and sending would show "set successfully" and then store a different date and time.
+/// The date-time picker can point beyond 2106 and before 1970, so this is reachable.
 #[test]
 fn test_update_modified_time_rejects_out_of_range_over_real_sftp() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
     let (fs, _known_hosts_dir) = connect_fs(port);
 
-    // 2106-02-07T06:28:16Z（u32 の上限 +1 秒）。
+    // 2106-02-07T06:28:16Z (the u32 limit + 1 second).
     let too_far = unix_u64(u32::MAX as u64 + 1);
     let err = fs
         .update_timestamps(
@@ -976,7 +998,7 @@ fn test_update_modified_time_rejects_out_of_range_over_real_sftp() {
         .expect_err("timestamps beyond 2106 cannot be represented in SFTP v3");
     assert!(matches!(err, AppError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput));
 
-    // 1969-12-31T23:59:59Z（エポック以前）。
+    // 1969-12-31T23:59:59Z (before the epoch).
     let before_epoch = std::time::UNIX_EPOCH - Duration::from_secs(1);
     let err = fs
         .update_timestamps(
@@ -995,11 +1017,11 @@ fn test_update_modified_time_rejects_out_of_range_over_real_sftp() {
     );
 }
 
-/// **シンボリックリンクへは送らない**（PR#1836 レビュー P2）。
+/// **Does not send to a symbolic link** (PR#1836 review P2).
 ///
-/// SFTP v3 に `lsetstat` は無く `SSH_FXP_SETSTAT` はリンクを辿るので、送れば選んだリンクではなく
-/// **リンク先の実体**の日時が変わる——別ディレクトリの無関係なファイルを書き換えうる。
-/// 辿るくらいなら断る。
+/// SFTP v3 has no `lsetstat` and `SSH_FXP_SETSTAT` follows links, so sending would change the time
+/// not of the selected link but of the **entity the link points to** — it could rewrite an
+/// unrelated file in another directory. It refuses rather than follow.
 #[test]
 fn test_update_modified_time_refuses_to_follow_a_symlink_over_real_sftp() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
@@ -1017,19 +1039,21 @@ fn test_update_modified_time_refuses_to_follow_a_symlink_over_real_sftp() {
         .expect_err("a symlink target must not be touched");
     assert!(matches!(err, AppError::Unsupported), "{err:?}");
 
-    // 種のまま＝SETSTAT が届いていない（届いていれば mtime が指定値になる）。
+    // Still the seed = SETSTAT did not arrive (if it had, mtime would be the specified value).
     assert_eq!(
         received_attrs(&server_attrs, "/upload/link").mtime,
         Some(SEED_MTIME)
     );
 }
 
-/// **種別を確定できない応答へも送らない**（PR#1836 レビュー P2 の再確認）。
+/// **Does not send to a response whose kind cannot be determined either** (a recheck of PR#1836
+/// review P2).
 ///
-/// `FileAttributes::is_symlink()` は種別ビットを `permissions` から読むので、サーバーが
-/// `permissions` を省くと**リンクでも `false`** を返す。「リンクを弾く」だけの実装はここを
-/// 素通りし、`SETSTAT` がリンク先の実体を書き換える——上のシンボリックリンクのテストが緑でも
-/// 元の欠陥はそのまま残る。日時は返しているので、失敗の理由が日時の欠落でないことも同時に示す。
+/// `FileAttributes::is_symlink()` reads the kind bits from `permissions`, so if the server omits
+/// `permissions` it returns **`false` even for a link**. An implementation that only "rejects
+/// links" slips through here, and `SETSTAT` rewrites the entity the link points to — even if the
+/// symbolic link test above is green, the original defect remains. The times are returned, so this
+/// also shows at the same time that the reason for the failure is not a missing time.
 #[test]
 fn test_update_modified_time_refuses_when_the_type_cannot_be_determined() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
@@ -1053,13 +1077,14 @@ fn test_update_modified_time_refuses_when_the_type_cannot_be_determined() {
     );
 }
 
-/// **アクセス日時を返さない項目へは送らない**（PR#1836 レビュー P2）。
+/// **Does not send to an item for which the access time is not returned** (PR#1836 review P2).
 ///
-/// `ACMODTIME` はアクセス日時と更新日時を対で送るフラグで、russh-sftp は `atime` が `None` でも
-/// 0（1970-01-01）を書き出す。現在値を詰め直せないなら、送れば必ずアクセス日時を壊す——
-/// UI は `ModifiedOnly` としてアクセス日時の欄を無効化しているのに、見えないところで別の属性が
-/// 変わることになる。SFTP の属性は任意フィールドなので、日時を返さない項目は実在しうる
-/// （フラグが 1 ビットなので、落ちるときはアクセス日時と更新日時が揃って落ちる）。
+/// `ACMODTIME` is a flag that sends the access time and the modified time as a pair, and
+/// russh-sftp writes 0 (1970-01-01) even when `atime` is `None`. If the current value cannot be
+/// filled back in, sending would certainly corrupt the access time — although the UI disables the
+/// access-time field as `ModifiedOnly`, a different attribute would change out of sight. SFTP
+/// attributes are optional fields, so items that do not return times can really exist (the flag is
+/// one bit, so when they are missing, the access time and the modified time are missing together).
 #[test]
 fn test_update_modified_time_refuses_when_the_server_reports_no_access_time() {
     let (port, _server_rt, server_attrs) = start_server_with_attrs(timestamped_tree());
@@ -1077,16 +1102,17 @@ fn test_update_modified_time_refuses_when_the_server_reports_no_access_time() {
         .expect_err("without a current access time the modified-only contract cannot be kept");
     assert!(matches!(err, AppError::Unsupported), "{err:?}");
 
-    // 種のまま（両方 `None`）＝ SETSTAT が届いていない。届いていれば両方 `Some` になる。
+    // Still the seed (both `None`) = SETSTAT did not arrive. If it had, both would be `Some`.
     let received = received_attrs(&server_attrs, "/upload/no-atime.txt");
     assert_eq!(received.mtime, None, "no SETSTAT should have arrived");
     assert_eq!(received.atime, None);
 }
 
-/// 能力宣言は provider から来る（#1828）。SFTP は `ModifiedOnly`。
+/// The capability declaration comes from the provider (#1828). SFTP is `ModifiedOnly`.
 ///
-/// この宣言が `None` に戻ると、#939 のダイアログは日時欄を無効化し、#1486 のフォルダー日時保持は
-/// 宛先が SFTP のとき黙って何もしなくなる。実装（`update_modified_time`）と対で固定する。
+/// If this declaration reverts to `None`, the dialog of #939 disables the time fields, and the
+/// folder-time preservation of #1486 silently does nothing when the destination is SFTP. It is
+/// pinned as a pair with the implementation (`update_modified_time`).
 #[test]
 fn test_timestamp_change_support_is_modified_only_for_sftp() {
     let (port, _server_rt) = start_server(timestamped_tree());
@@ -1097,7 +1123,7 @@ fn test_timestamp_change_support_is_modified_only_for_sftp() {
     );
 }
 
-/// 更新日時テスト用のツリー。ファイルとフォルダーを 1 つずつ持つ。
+/// The tree for the modified-time tests. It has one file and one folder.
 fn timestamped_tree() -> SharedTree {
     let mut t = Tree::new();
     t.insert("/".to_string(), Node::Dir);
@@ -1112,7 +1138,8 @@ fn timestamped_tree() -> SharedTree {
         "/upload/no-atime.txt".to_string(),
         Node::File(b"x".to_vec()),
     );
-    // `permissions` を返さないリンク。日時は返すので「読めるのに種別が分からない」形になる。
+    // A link that does not return `permissions`. It returns the times, so it takes the shape
+    // "readable but of unknown kind".
     t.insert(
         "/upload/link-no-perms".to_string(),
         Node::Raw(FileAttributes {
@@ -1124,7 +1151,7 @@ fn timestamped_tree() -> SharedTree {
     Arc::new(Mutex::new(t))
 }
 
-/// [`timestamped_tree`] の各項目へ種の日時を入れる（`stat` がこれを返す）。
+/// Puts the seed times into each item of [`timestamped_tree`] (`stat` returns them).
 fn seed_times(attrs: &SharedAttrs) {
     let seed = FileAttributes {
         atime: Some(SEED_ATIME),
@@ -1135,17 +1162,19 @@ fn seed_times(attrs: &SharedAttrs) {
     guard.insert("/upload/file.txt".to_string(), seed.clone());
     guard.insert("/upload/dir".to_string(), seed.clone());
     guard.insert("/upload/link".to_string(), seed);
-    // 日時を返さないサーバー／項目を模す（SFTP の属性は任意フィールド）。**両方**落とすのは、
-    // v3 の `ACMODTIME` がアクセス日時と更新日時をまとめて表す 1 ビットだから——「更新日時は
-    // 返すがアクセス日時は返さない」は線の上に存在しない（片方だけ `Some` で組んでも、
-    // russh-sftp はフラグを立てて相方を 0 として書き出す。実際それでこのテストは一度素通りした）。
+    // Imitates a server / item that does not return times (SFTP attributes are optional fields).
+    // **Both** are dropped because `ACMODTIME` of v3 is a single bit that stands for the access
+    // time and the modified time together — "returns the modified time but not the access time"
+    // does not exist on the wire (even if only one is built as `Some`, russh-sftp raises the flag
+    // and writes the partner out as 0; in fact this test slipped through once because of that).
     guard.insert("/upload/no-atime.txt".to_string(), FileAttributes::empty());
 }
 
-/// ホスト鍵 TOFU を済ませた接続済み FS を返す（更新日時テストの定型）。
+/// Returns a connected file system with the host key TOFU already done (the boilerplate of the
+/// modified-time tests).
 ///
-/// 第 2 要素の一時ディレクトリは known_hosts の置き場。**テストの終わりまで保持すること**
-/// （drop するとファイルごと消える）。
+/// The temporary directory in the second element is where known_hosts lives. **Keep it until the
+/// end of the test** (dropping it deletes the files with it).
 fn connect_fs(port: u16) -> (ConnectionFileSystem<SftpProvider>, tempfile::TempDir) {
     let runtime = client_runtime();
     let known_hosts_dir = tempfile::tempdir().unwrap();
@@ -1167,7 +1196,7 @@ fn connect_fs(port: u16) -> (ConnectionFileSystem<SftpProvider>, tempfile::TempD
     (fs, known_hosts_dir)
 }
 
-/// サーバーが `setstat` で受け取った属性を取り出す。
+/// Takes out the attributes the server received in `setstat`.
 fn received_attrs(attrs: &SharedAttrs, path: &str) -> FileAttributes {
     attrs
         .blocking_lock()
@@ -1176,12 +1205,12 @@ fn received_attrs(attrs: &SharedAttrs, path: &str) -> FileAttributes {
         .unwrap_or_else(|| panic!("no SETSTAT was received for {path}"))
 }
 
-/// `setstat` がそのパスへ届いたか（種を入れていないツリーで使う）。
+/// Whether `setstat` reached that path (used with a tree that has no seed).
 fn setstat_received(attrs: &SharedAttrs, path: &str) -> bool {
     attrs.blocking_lock().contains_key(path)
 }
 
-/// Unix 秒から [`SystemTime`](std::time::SystemTime) を作る。
+/// Builds a [`SystemTime`](std::time::SystemTime) from Unix seconds.
 fn unix(secs: u32) -> std::time::SystemTime {
     unix_u64(secs as u64)
 }
@@ -1190,21 +1219,23 @@ fn unix_u64(secs: u64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + Duration::from_secs(secs)
 }
 
-/// tokio ランタイムコンテキスト内（＝ UI スレッド相当）から同期 API を呼んでもパニックしない
-/// （#1324）。
+/// Calling the synchronous API from inside a tokio runtime context (= equivalent to the UI
+/// thread) does not panic (#1324).
 ///
-/// アプリは `#[tokio::main]` なので UI スレッドはランタイムコンテキストの中にある。そこから
-/// `FileSystem` の同期 API を呼ぶ経路が実在し（`clipboardcopy` / 外部への D&D は
-/// `FileSystem::get_item` を UI スレッドで同期に呼ぶ）、プロバイダーが所有ランタイムで素の
-/// `Runtime::block_on` を呼ぶと「Cannot start a runtime from within a runtime」でプロセスごと
-/// abort する。ここでは**プロバイダー所有とは別の**ランタイムの `block_on` の中で同期 API を
-/// 呼んで同じ文脈を作り、接続・列挙・stat（プロバイダー側）と書き込み・読み取りストリーム
-/// （`transfer.rs` 側）がパニックせずに完了することを確かめる。
+/// The app runs under `#[tokio::main]`, so the UI thread is inside a runtime context. A route
+/// that calls the synchronous API of `FileSystem` from there really exists (`clipboardcopy` / the
+/// drag & drop to the outside call `FileSystem::get_item` synchronously on the UI thread), and if
+/// the provider called a plain `Runtime::block_on` on its owned runtime, the whole process would
+/// abort with "Cannot start a runtime from within a runtime". Here the same context is created by
+/// calling the synchronous API inside the `block_on` of a runtime **separate from the one the
+/// provider owns**, and it is confirmed that connecting, listing and stat (the provider side) and
+/// the write and read streams (the `transfer.rs` side) complete without panicking.
 ///
-/// 文脈の作り方に注意: `Runtime::enter()` では**再現しない**。`enter()` が張るのは
-/// [`tokio::runtime::Handle`] だけで「このスレッドはランタイムを駆動中」フラグは立たず、
-/// `Runtime::block_on` は素通りする。パニックするのは *`block_on` の中* / ワーカースレッド上
-/// ——つまり `#[tokio::main]` が `rt.block_on(async { .. })` で回している UI スレッドそのもの。
+/// Mind how the context is created: it is **not reproduced** by `Runtime::enter()`. What
+/// `enter()` sets up is only the [`tokio::runtime::Handle`]; the "this thread is driving the
+/// runtime" flag is not raised, and `Runtime::block_on` passes straight through. What panics is
+/// *inside `block_on`* / on a worker thread — that is, the very UI thread that `#[tokio::main]`
+/// runs with `rt.block_on(async { .. })`.
 #[test]
 fn test_sync_api_inside_runtime_context_does_not_panic() {
     let (port, _server_rt) = start_server(writable_tree());
@@ -1223,24 +1254,26 @@ fn test_sync_api_inside_runtime_context_does_not_panic() {
     let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
     let fs = ConnectionFileSystem::new(pool);
 
-    // ここから下が「UI スレッド」の再現。アプリ本体のランタイム（プロバイダー所有のものとは
-    // 別インスタンス）の `block_on` の中で、同期 API をそのまま呼ぶ。
+    // From here on is the reproduction of the "UI thread". Inside the `block_on` of the app's own
+    // runtime (a separate instance from the one the provider owns), the synchronous API is called
+    // as is.
     let app_runtime = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
     app_runtime.block_on(async {
-        // 接続（プール確立）＋列挙。
+        // Connect (establish the pool) + list.
         let root = collect_directory(&fs, Path::new("/")).unwrap();
         let names: Vec<_> = root.iter().map(|i| i.name.clone()).collect();
         assert_eq!(names, vec!["upload"]);
 
-        // stat。`clipboardcopy` が選択項目ごとに呼ぶのがこれ（#1324 の再現点）。
+        // stat. This is what `clipboardcopy` calls for each selected item (the reproduction point
+        // of #1324).
         let item = fs.get_item(Path::new("/upload")).unwrap();
         assert!(item.is_dir());
 
-        // 書き込みストリーム（`SftpWriter::write` / `flush`）。
+        // The write stream (`SftpWriter::write` / `flush`).
         let payload: Vec<u8> = (0u8..250).cycle().take(3000).collect();
         {
             use std::io::Write;
@@ -1256,7 +1289,7 @@ fn test_sync_api_inside_runtime_context_does_not_panic() {
             writer.flush().unwrap();
         }
 
-        // 読み取りストリーム（`SftpReader::read`）。
+        // The read stream (`SftpReader::read`).
         let mut reader = fs.open_read(Path::new("/upload/in-runtime.bin")).unwrap();
         let mut buf = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut buf).unwrap();
@@ -1267,7 +1300,7 @@ fn test_sync_api_inside_runtime_context_does_not_panic() {
     });
 }
 
-/// キャンセルトークンが立っている open_write は最初の write で中断される。
+/// An open_write whose cancellation token is raised is aborted at the first write.
 #[test]
 fn test_open_write_honors_cancellation() {
     use std::io::Write;
@@ -1293,17 +1326,18 @@ fn test_open_write_honors_cancellation() {
     let mut writer = fs
         .open_write(Path::new("/upload/cancelled.bin"), None, None, Some(cancel))
         .unwrap();
-    // 中断は `ErrorKind::Other`（再試行されない種別）で返る。`write_all` は `Interrupted` を
-    // 再試行してしまうため、そこには該当させない。
+    // The abort is returned as `ErrorKind::Other` (a kind that is not retried). `write_all`
+    // would retry `Interrupted`, so it is not made to fall under that.
     let err = writer.write_all(b"never committed").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Other);
 }
 
-/// ローカル → SFTP のクロス FS コピーを実プロトコルで通す。ジョブ層の
-/// [`cross_fs_copy_items`](crate::application::job_manager::cross_fs_copy_items) が、実
-/// [`LocalFileSystem`](crate::infrastructure::local_filesystem::LocalFileSystem) の `open_read` と
-/// SFTP の `open_write` を橋渡しして 1 ファイルをアップロードすることを確認する（同一サーバー
-/// コピーではなく、別 FS 間ストリーミング経路の検証）。
+/// Runs a local → SFTP cross-FS copy over the real protocol. Confirms that the job layer's
+/// [`cross_fs_copy_items`](crate::application::job_manager::cross_fs_copy_items) bridges the
+/// `open_read` of the real
+/// [`LocalFileSystem`](crate::infrastructure::local_filesystem::LocalFileSystem) and the
+/// `open_write` of SFTP to upload one file (this verifies the streaming route between different
+/// file systems, not a same-server copy).
 #[test]
 fn test_cross_fs_copy_local_to_sftp() {
     use crate::application::job_manager::cross_fs_copy_items;
@@ -1312,7 +1346,7 @@ fn test_cross_fs_copy_local_to_sftp() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use std::io::Write as _;
 
-    // 宛先: in-process SFTP サーバー。
+    // The destination: the in-process SFTP server.
     let (port, _server_rt) = start_server(writable_tree());
     let runtime = client_runtime();
     let known_hosts_dir = tempfile::tempdir().unwrap();
@@ -1329,7 +1363,7 @@ fn test_cross_fs_copy_local_to_sftp() {
     let pool = ConnectionPool::new(provider, profile(port), Some(password_credential()));
     let dest_fs: Arc<dyn FileSystem> = Arc::new(ConnectionFileSystem::new(pool));
 
-    // 出所: 実ローカル FS 上の一時ファイル。
+    // The source: a temporary file on the real local file system.
     let src_dir = tempfile::tempdir().unwrap();
     let src_path = src_dir.path().join("local.txt");
     let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
@@ -1359,7 +1393,7 @@ fn test_cross_fs_copy_local_to_sftp() {
     result.expect("cross-fs copy local -> sftp should succeed");
     assert_eq!(outcomes.len(), 1);
 
-    // SFTP 側に同名でアップロードされ、バイトが一致する。
+    // It is uploaded under the same name on the SFTP side, and the bytes match.
     let uploaded = dest_fs.get_item(Path::new("/upload/local.txt")).unwrap();
     assert_eq!(uploaded.size, payload.len() as u64);
     let mut reader = dest_fs.open_read(Path::new("/upload/local.txt")).unwrap();
@@ -1371,16 +1405,19 @@ fn test_cross_fs_copy_local_to_sftp() {
     );
 }
 
-/// 同じ SFTP の中で、衝突の相手が出所自身になるファイルを［上書き］で運んでも、出所を切り詰めず
-/// 飛ばす（#2801）。SFTP の `open_write` は CREATE|TRUNCATE なので、上書きに進むと読む前に出所が
-/// 0 バイトになる。
+/// Within the same SFTP, even when a file whose conflict counterpart is the source itself is
+/// carried with [Overwrite], the source is skipped rather than truncated (#2801). The `open_write`
+/// of SFTP is CREATE|TRUNCATE, so proceeding to overwrite would make the source 0 bytes before it
+/// is read.
 ///
-/// 測るのはコピー（`cross_fs_copy_items`）の結果まで。移動が出所を消すのは `Copied` 系の項目だけ
-/// なので、ここで `Skipped` に返れば移動も出所を消さない——移動のジョブそのものはモックの
-/// `same_instance_skips_overwriting_the_source_itself` が回す。
+/// What is measured is only up to the result of the copy (`cross_fs_copy_items`). A move deletes
+/// the source only for `Copied`-kind items, so if it returns `Skipped` here, a move does not
+/// delete the source either — the move job itself is run by the mock's
+/// `same_instance_skips_overwriting_the_source_itself`.
 ///
-/// 落ちる条件: 同一インスタンスの「出所自身」判定が読み切る FS（WPD）に限られていて、上書きに
-/// 進む（中身が 0 バイトになる／結果が `Skipped` にならない）。
+/// Failing condition: the "is the source itself" check for the same instance is limited to file
+/// systems that read through (WPD), and it proceeds to overwrite (the contents become 0 bytes /
+/// the result does not become `Skipped`).
 #[test]
 fn test_cross_fs_copy_within_sftp_skips_the_source_itself() {
     use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
@@ -1417,21 +1454,23 @@ fn test_cross_fs_copy_within_sftp_skips_the_source_itself() {
     assert_eq!(outcomes.len(), 1);
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "Skipped で返る（移動はこれで出所を消さない）: {:?}",
+        "returns Skipped (a move does not delete the source because of this): {:?}",
         outcomes[0].kind
     );
-    assert_eq!(unfinished.len(), 1, "スキップとして一覧に載る");
+    assert_eq!(unfinished.len(), 1, "listed as a skip");
     match tree.blocking_lock().get("/upload/self.txt") {
-        Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "出所の中身が保たれる"),
-        _ => panic!("出所が残っていない"),
+        Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "the source contents are kept"),
+        _ => panic!("the source does not remain"),
     }
 }
 
-/// #2805: 出所と同じ実体へ**シンボリックリンク越し**に着く保存先（`/link` -> `/upload`）へ
-/// ［上書き］で複写しても、`realpath` で解決した実パスが出所と一致するので飛ばして出所を守る。
+/// #2805: Even when copying with [Overwrite] to a destination that reaches the same entity as the
+/// source **through a symbolic link** (`/link` -> `/upload`), the real path resolved with
+/// `realpath` matches the source, so it is skipped and the source is protected.
 ///
-/// 落ちる条件: `realpath` を引かず別物と判定して上書きに進む（SFTP の CREATE|TRUNCATE で出所が
-/// 切り詰まり、結果が `Skipped` にならない）。
+/// Failing condition: it does not look up `realpath`, judges them to be different things, and
+/// proceeds to overwrite (the source is truncated by the CREATE|TRUNCATE of SFTP, and the result
+/// does not become `Skipped`).
 #[test]
 fn test_cross_fs_copy_within_sftp_skips_the_source_through_a_symlink() {
     use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
@@ -1472,24 +1511,25 @@ fn test_cross_fs_copy_within_sftp_skips_the_source_through_a_symlink() {
     assert_eq!(outcomes.len(), 1);
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "リンク越しの出所自身も Skipped: {:?}",
+        "the source itself through the link is also Skipped: {:?}",
         outcomes[0].kind
     );
     for path in ["/upload/self.txt", "/link/self.txt"] {
         match tree.blocking_lock().get(path) {
-            Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "{path} の中身が保たれる"),
-            _ => panic!("{path} が残っていない"),
+            Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "{path} contents are kept"),
+            _ => panic!("{path} does not remain"),
         }
     }
 }
 
-/// #2805（PR#2807 レビュー P1）: **検索結果**を出所にしても、リンク越しの出所自身を飛ばす。
-/// `/link`（-> `/upload`）を起点に検索した `/link/self.txt` を `/upload` へ［上書き］で運ぶ。
-/// 出所 FS は検索のラッパー（`SearchFileSystem`）なので、正規化が基底へ委譲されていないと
-/// 宛先側だけが解決され、出所自身と分からない。
+/// #2805 (PR#2807 review P1): Even with **search results** as the source, the source itself
+/// through a link is skipped. `/link/self.txt`, found by searching from `/link` (-> `/upload`), is
+/// carried to `/upload` with [Overwrite]. The source file system is the search wrapper
+/// (`SearchFileSystem`), so unless the normalization is delegated to the base, only the
+/// destination side gets resolved and it is not recognized as the source itself.
 ///
-/// 落ちる条件: `SearchFileSystem::canonicalize_path` が既定の恒等に落ちて上書きへ進む
-/// （`Skipped` にならない）。
+/// Failing condition: `SearchFileSystem::canonicalize_path` falls to the default identity and
+/// proceeds to overwrite (the result does not become `Skipped`).
 #[test]
 fn test_cross_fs_copy_from_search_results_skips_the_source_through_a_symlink() {
     use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
@@ -1537,21 +1577,22 @@ fn test_cross_fs_copy_from_search_results_skips_the_source_through_a_symlink() {
     assert_eq!(outcomes.len(), 1);
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "検索結果からでもリンク越しの出所自身は Skipped: {:?}",
+        "the source itself through a link is Skipped even from search results: {:?}",
         outcomes[0].kind
     );
     for path in ["/upload/self.txt", "/link/self.txt"] {
         match tree.blocking_lock().get(path) {
-            Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "{path} の中身が保たれる"),
-            _ => panic!("{path} が残っていない"),
+            Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "{path} contents are kept"),
+            _ => panic!("{path} does not remain"),
         }
     }
 }
 
-/// #2805: リンク越しでも実体が**別のファイル**（`/link` -> `/other`）なら従来どおり上書きする。
+/// #2805: Even through a link, if the entity is **a different file** (`/link` -> `/other`), it is
+/// overwritten as before.
 ///
-/// 落ちる条件: リンク越しなら何でも飛ばす広すぎる判定（`/link/self.txt` が出所の payload に
-/// ならない／`Skipped` になる）。
+/// Failing condition: an overly broad check that skips anything behind a link (`/link/self.txt`
+/// does not become the payload of the source / it becomes `Skipped`).
 #[test]
 fn test_cross_fs_copy_within_sftp_still_overwrites_a_different_file_behind_a_symlink() {
     use crate::application::job_manager::{ItemOutcomeKind, cross_fs_copy_items};
@@ -1595,18 +1636,19 @@ fn test_cross_fs_copy_within_sftp_still_overwrites_a_different_file_behind_a_sym
     assert_eq!(outcomes.len(), 1);
     assert!(
         !matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "別の実体なら飛ばさない: {:?}",
+        "a different entity is not skipped: {:?}",
         outcomes[0].kind
     );
     match tree.blocking_lock().get("/link/self.txt") {
-        Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "出所の payload で上書きされる"),
-        _ => panic!("/link/self.txt が無い"),
+        Some(Node::File(bytes)) => assert_eq!(bytes, &payload, "overwritten by source payload"),
+        _ => panic!("/link/self.txt is missing"),
     }
 }
 
-/// 認証事前検証（[`SftpProvider::validate_connection`]）が、正しい資格情報では `Ok`、誤った
-/// パスワードでは `Err(AuthenticationError)` を返すことを実プロトコルで確認する。接続ダイアログの
-/// フローはこの結果で誤資格情報の保存・キャッシュを回避する。
+/// Confirms over the real protocol that the authentication pre-validation
+/// ([`SftpProvider::validate_connection`]) returns `Ok` for correct credentials and
+/// `Err(AuthenticationError)` for a wrong password. The connect dialog flow uses this result to
+/// avoid saving and caching wrong credentials.
 #[test]
 fn test_validate_connection_accepts_correct_rejects_wrong() {
     use crate::domain::error::AppError;
@@ -1618,7 +1660,7 @@ fn test_validate_connection_accepts_correct_rejects_wrong() {
         known_hosts_dir.path().join("known_hosts.json"),
     ));
     let provider = SftpProvider::new(runtime.clone(), known_hosts.clone());
-    // ホスト鍵は Strict 検証されるため、事前にプローブして信頼登録する。
+    // The host key is verified in Strict mode, so probe beforehand and register trust.
     let captured = provider
         .probe_host_key("127.0.0.1", port, Duration::from_secs(10))
         .unwrap();
@@ -1626,7 +1668,7 @@ fn test_validate_connection_accepts_correct_rejects_wrong() {
         .insert("127.0.0.1", port, &captured.fingerprint)
         .unwrap();
 
-    // 正しいパスワード → 認証成功で Ok。
+    // The correct password → authentication succeeds, so Ok.
     provider
         .validate_connection(
             &profile(port),
@@ -1635,7 +1677,7 @@ fn test_validate_connection_accepts_correct_rejects_wrong() {
         )
         .expect("correct credential must validate");
 
-    // 誤ったパスワード → サーバーが拒否し AuthenticationError。
+    // A wrong password → the server rejects it and AuthenticationError.
     let wrong = Credential::UsernamePassword {
         username: "alice".to_string(),
         domain: None,
@@ -1650,9 +1692,9 @@ fn test_validate_connection_accepts_correct_rejects_wrong() {
     );
 }
 
-// ─── SSH エージェント認証（#949） ──────────────────────────────────────────
+// ─── SSH agent authentication (#949) ────────────────────────────────────
 
-/// エージェントへ登録するテスト用クライアント鍵（使い捨て ed25519）。
+/// The client key for tests that is registered with the agent (a throwaway ed25519).
 const TEST_AGENT_KEY_PEM: &str = "\
 -----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -1663,7 +1705,7 @@ i6InLC+xYxohIdBlwaiLAAAAFG5leHRmaWxlci1hZ2VudC10ZXN0AQ==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-/// サーバーが許可していない別の鍵（拒否経路の検証用）。
+/// Another key the server does not permit (for verifying the rejection route).
 const TEST_OTHER_KEY_PEM: &str = "\
 -----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -1674,12 +1716,13 @@ CMnxbnYzwHk21mXOy9nnAAAAFW5leHRmaWxlci1hZ2VudC1vdGhlcg==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-/// エージェントとの往復に与える上限（テストの通常経路では到達しない十分な長さ）。
+/// The limit given to the round trips with the agent (long enough not to be reached on the normal
+/// route of the tests).
 const AGENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 接続を 1 本だけ供給する [`futures_core::Stream`]。`russh` のエージェントサーバー
-/// （`russh::keys::agent::server::serve`）はリスナーを `Stream` として受け取るため、
-/// プロセス内 duplex パイプ 1 本を「1 接続だけ受理するリスナー」として渡す。
+/// A [`futures_core::Stream`] that supplies just one connection. The agent server of `russh`
+/// (`russh::keys::agent::server::serve`) receives its listener as a `Stream`, so one in-process
+/// duplex pipe is passed as "a listener that accepts only one connection".
 struct OnceListener<S>(Option<S>);
 
 impl<S: Unpin> futures_core::Stream for OnceListener<S> {
@@ -1693,10 +1736,10 @@ impl<S: Unpin> futures_core::Stream for OnceListener<S> {
     }
 }
 
-/// プロセス内 SSH エージェントを立て、そこへ接続した `DynAgentClient` を返す。
+/// Stands up an in-process SSH agent and returns a `DynAgentClient` connected to it.
 ///
-/// エージェントは空の状態で起動し、鍵は `add_identity`（エージェントプロトコル）で登録する
-/// ため、鍵一覧・署名の往復が実プロトコルで走る。
+/// The agent starts empty and the keys are registered with `add_identity` (the agent protocol),
+/// so the round trips of the key list and signing run over the real protocol.
 async fn start_in_process_agent(keys: &[&str]) -> DynAgentClient {
     use russh::keys::agent::client::AgentClient;
     use russh::keys::agent::server;
@@ -1713,8 +1756,9 @@ async fn start_in_process_agent(keys: &[&str]) -> DynAgentClient {
     client
 }
 
-/// テストサーバーのホスト鍵を信頼済みにした known_hosts を作る（TOFU 済みの状態を再現）。
-/// プローブを介さず PEM から指紋を導くため、非同期文脈からでも安全に呼べる。
+/// Builds a known_hosts that trusts the host key of the test server (reproducing the state after
+/// TOFU). The fingerprint is derived from the PEM without going through the probe, so it is safe
+/// to call even from an async context.
 fn trusted_known_hosts(dir: &Path, port: u16) -> Arc<KnownHostsStore> {
     let store = Arc::new(KnownHostsStore::with_path(dir.join("known_hosts.json")));
     let fingerprint = decode_secret_key(TEST_HOST_KEY_PEM, None)
@@ -1730,7 +1774,7 @@ fn public_key_of(pem: &str) -> PublicKey {
     decode_secret_key(pem, None).unwrap().public_key().clone()
 }
 
-/// 信頼済みホストへ接続したハンドルを返す（認証は行わない）。
+/// Returns a handle connected to the trusted host (authentication is not performed).
 async fn connect_trusted(port: u16, known_hosts: Arc<KnownHostsStore>) -> Handle<ClientHandler> {
     session::connect_handle(
         Arc::new(russh::client::Config::default()),
@@ -1743,7 +1787,7 @@ async fn connect_trusted(port: u16, known_hosts: Arc<KnownHostsStore>) -> Handle
     .expect("host key is trusted, so the handshake must succeed")
 }
 
-/// エージェントが持つ鍵をサーバーが許可していれば認証が通る。
+/// Authentication goes through if the server permits a key the agent holds.
 #[test]
 fn test_agent_auth_succeeds_with_authorized_identity() {
     let (port, _server_rt, _attrs, _attempts) =
@@ -1761,8 +1805,8 @@ fn test_agent_auth_succeeds_with_authorized_identity() {
     });
 }
 
-/// サーバーが許可していない鍵しか持たないエージェントでは認証が失敗する
-/// （成功が「常に成功する実装」ではないことを固定する）。
+/// Authentication fails with an agent that holds only keys the server does not permit (this pins
+/// that the success is not from an "implementation that always succeeds").
 #[test]
 fn test_agent_auth_fails_when_no_identity_is_authorized() {
     let (port, _server_rt, _attrs, _attempts) =
@@ -1791,11 +1835,14 @@ fn test_agent_auth_fails_when_no_identity_is_authorized() {
     });
 }
 
-/// 鍵を 2 本持つエージェントでは、1 本目が拒否されても打ち切らず 2 本目で通る。
+/// With an agent that holds two keys, even if the first is rejected it does not give up and goes
+/// through with the second.
 ///
-/// エージェントが鍵を返す順序は保証されない（russh のエージェントサーバーは `HashMap` で
-/// 保持する）ため、登録順を前提にせず**実際に返ってきた順序を読んでから 2 本目を許可鍵に
-/// 設定**する。サーバー側の署名検証到達回数が 2 であることが「順に試した」の観測点。
+/// The order in which the agent returns keys is not guaranteed (the agent server of russh holds
+/// them in a `HashMap`), so, without assuming the registration order, **the order that actually
+/// came back is read first and the second is set as the permitted key**. The observation point for
+/// "tried in order" is that the number of times the server side reached signature verification is
+/// 2.
 #[test]
 fn test_agent_auth_tries_each_identity_in_turn() {
     let runtime = client_runtime();
@@ -1826,7 +1873,8 @@ fn test_agent_auth_tries_each_identity_in_turn() {
     );
 }
 
-/// 鍵を 1 本も持たないエージェントは、認証を試みる前に「鍵が無い」と分かるエラーになる。
+/// An agent that holds no key at all gives an error that says "there is no key" before any
+/// authentication is attempted.
 #[test]
 fn test_agent_auth_reports_empty_agent() {
     let (port, _server_rt, _attrs, _attempts) =
@@ -1853,11 +1901,12 @@ fn test_agent_auth_reports_empty_agent() {
     });
 }
 
-/// 応答しないエージェントを掴んだ場合、無期限に待たずタイムアウトする。
+/// If an unresponsive agent is grabbed, it times out instead of waiting indefinitely.
 ///
-/// 接続ダイアログの事前検証は **UI スレッドを同期でブロックしたまま**この経路を通るため、
-/// 上限が無いと UI がそのまま止まる。ここでは duplex の相手側を開いたまま何も書かない
-/// 「沈黙するエージェント」を作って、鍵一覧の取得が期限で打ち切られることを確かめる。
+/// The pre-validation of the connect dialog goes through this route **while it blocks the UI
+/// thread synchronously**, so without a limit the UI would simply freeze. Here a "silent agent"
+/// is made by keeping the other side of the duplex open and writing nothing, and it is confirmed
+/// that fetching the key list is cut off at the deadline.
 #[test]
 fn test_agent_auth_times_out_when_agent_never_responds() {
     let (port, _server_rt, _attrs, _attempts) =
@@ -1867,8 +1916,9 @@ fn test_agent_auth_times_out_when_agent_never_responds() {
     let runtime = client_runtime();
 
     runtime.block_on(async {
-        // 相手側（`_silent`）は開いたまま何も読み書きしない。drop すると EOF になって
-        // 「応答しない」ではなく「切断された」になってしまうため、束縛して生かしておく。
+        // The other side (`_silent`) stays open and neither reads nor writes anything. Dropping it
+        // would give EOF and make it "disconnected" rather than "unresponsive", so it is bound to
+        // keep it alive.
         let (client_io, _silent) = tokio::io::duplex(64 * 1024);
         let mut agent = russh::keys::agent::client::AgentClient::connect(client_io).dynamic();
         let mut handle = connect_trusted(port, known_hosts).await;
@@ -1887,8 +1937,8 @@ fn test_agent_auth_times_out_when_agent_never_responds() {
     });
 }
 
-/// 公開鍵認証を一切許可しないサーバー（既定の [`start_server`]）でも、
-/// エージェント経路は成功せずエラーになる。
+/// Even with a server that permits no public-key authentication at all (the default
+/// [`start_server`]), the agent route does not succeed and gives an error.
 #[test]
 fn test_agent_auth_fails_when_server_rejects_publickey() {
     let (port, _server_rt) = start_server(sample_tree());

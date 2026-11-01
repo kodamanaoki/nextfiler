@@ -1,44 +1,44 @@
-//! 設定ファイルのバージョン間 migration。
+//! Migration of the settings file between versions.
 //!
-//! 設定スキーマを破壊的に変更（キー名変更・型変更・フィールド廃止など）すると、
-//! ユーザーが既に持っている古い設定ファイルがそのままでは読めなくなる。
-//! これを防ぐため、設定ファイルにバージョン番号を持たせ、読み込み時に
-//! 古いバージョンの生の TOML 値を現行スキーマの形へ段階的に変換してから
-//! [`AppConfig`](crate::domain::config::AppConfig) へデシリアライズする。
+//! If the settings schema is changed destructively (renaming keys, changing types, retiring
+//! fields, and so on), old settings files that users already have can no longer be read as they
+//! are. To prevent this, the settings file carries a version number, and on load the raw TOML
+//! value of an old version is converted step by step into the shape of the current schema
+//! before being deserialized into [`AppConfig`](crate::domain::config::AppConfig).
 //!
 //! ```text
-//! config(v0) ──[migrate v0→v1]──[migrate v1→v2]──► AppConfig(現行)
+//! config(v0) ──[migrate v0→v1]──[migrate v1→v2]──► AppConfig(current)
 //! ```
 //!
-//! 各 [`Migration`] は生の [`toml::Value`] を直接書き換える。これにより
-//! キー名変更や廃止フィールドの統合といった、型付き構造体では表現しづらい
-//! 変換も柔軟に記述できる（Dolphin の `.upd` スクリプトに相当）。
+//! Each [`Migration`] rewrites the raw [`toml::Value`] directly. This makes it easy to describe
+//! conversions that are hard to express with typed structs, such as key renames and merging of
+//! retired fields (equivalent to Dolphin's `.upd` scripts).
 
 use crate::domain::config::CURRENT_CONFIG_VERSION;
 
-/// 設定スキーマの 1 バージョン分の変換ステップ。
+/// One version's worth of conversion step for the settings schema.
 pub struct Migration {
-    /// 変換元バージョン。
+    /// The source version.
     pub from: u32,
-    /// 変換先バージョン。
+    /// The target version.
     pub to: u32,
-    /// 生の TOML 値を `from` のスキーマから `to` のスキーマへ変換する。
+    /// Converts a raw TOML value from the `from` schema to the `to` schema.
     pub apply: fn(&mut toml::Value),
 }
 
-/// バージョン昇順に並んだ migration のチェーン。
+/// The chain of migrations, in ascending version order.
 ///
-/// `from`/`to` は 0 から `CURRENT_CONFIG_VERSION` まで 1 ずつ連続していなければ
-/// ならない（`test_migrations_chain_is_contiguous` で保証）。`migrate` はこの
-/// チェーンを順にたどって現在のバージョンを 1 段ずつ進めるため、途中の段を
-/// 省略するとそれ以降の migration がスキップされてしまう。
+/// `from`/`to` must be contiguous, advancing by 1 from 0 up to `CURRENT_CONFIG_VERSION`
+/// (guaranteed by `test_migrations_chain_is_contiguous`). `migrate` walks this chain in order and
+/// advances the current version one step at a time, so omitting a step in the middle would cause
+/// the later migrations to be skipped.
 ///
-/// 新しい破壊的スキーマ変更を入れるときは、`CURRENT_CONFIG_VERSION` を
-/// インクリメントした上で、ここへ連続する `Migration` を追加する。
+/// When introducing a new destructive schema change, increment `CURRENT_CONFIG_VERSION` and add a
+/// contiguous `Migration` here.
 ///
-/// v1 は version 導入前のスキーマ（v0）と構造的に互換なため、v0→v1 は実質的な
-/// 変換が不要だが、チェーンを途切れさせないよう no-op のエントリとして明示して
-/// おく（省略すると v1→v2 以降を versionless な既存 v0 設定がスキップしてしまう）。
+/// v1 is structurally compatible with the schema before versions were introduced (v0), so v0→v1
+/// needs no real conversion; it is nevertheless spelled out as a no-op entry so that the chain is
+/// not broken (if omitted, an existing versionless v0 config would skip v1→v2 and later).
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 0,
@@ -52,34 +52,39 @@ pub const MIGRATIONS: &[Migration] = &[
     },
 ];
 
-/// v1→v2: 空ユーザーの SFTP 正規 URL から `@` を落とす（#1232）。
+/// v1→v2: drops the `@` from the canonical URL of an SFTP location with an empty user (#1232).
 ///
-/// `VirtualPath::Sftp` の `to_canonical_url()` は user が空でも `sftp://@host:port/path`
-/// と `@` を出していたが、FTP / WebDAV および同バリアントの `address_bar_path` に
-/// 揃えて `sftp://host:port/path` を出すようになった。正規 URL を**文字列キーとして
-/// 等値比較する**永続データは、旧表記のままだと実行時に生成される新表記と一致せず
-/// 孤立するため、ここで書き換える。
+/// `VirtualPath::Sftp`'s `to_canonical_url()` used to emit `sftp://@host:port/path`, with the
+/// `@`, even when the user was empty; it now emits `sftp://host:port/path`, aligned with FTP /
+/// WebDAV and with the same variant's `address_bar_path`. Persistent data that **compares the
+/// canonical URL by equality as a string key** would, in the old spelling, no longer match the
+/// new spelling generated at run time and would be orphaned, so it is rewritten here.
 ///
-/// 対象は次の 3 つ。
+/// There are three targets.
 ///
-/// - `folder_views` のキー（`AppConfig::folder_view` は完全一致を優先し、無ければ大小を畳んで
-///   照合する。#2302。ここで書き換えるのは、sftp は畳まない対象なので旧表記のままだと
-///   実行時に生成される新表記と一致せず孤立するため）
-/// - `registered_folders[].path`（登録フォルダーのトグル／解除が `path` の等値比較）
-/// - `history.input_history` / `history.history`（いずれも `to_canonical_url()` の文字列を
-///   そのまま並べたもの）。とくに `input_history` は `HistoryManager::add_history` が
-///   保存文字列を `==` で重複排除するため、旧表記が残ると同じ場所へ移動したときに
-///   新表記が別項目として積まれ、アドレスバー履歴に見た目が同じ項目が二重に残る。
-///   変換で同一になった項目はここで畳む（先頭＝新しいほうを残す）。`history` は
-///   `current_index` が指す位置を壊さないよう、要素数を変えず表記だけ揃える。
+/// - The keys of `folder_views` (`AppConfig::folder_view` prefers an exact match and otherwise
+///   matches with case folded; #2302. The rewrite here is needed because sftp is not folded, so
+///   in the old spelling a key would not match the new spelling generated at run time and would
+///   be orphaned)
+/// - `registered_folders[].path` (toggling / removing a registered folder compares `path` by
+///   equality)
+/// - `history.input_history` / `history.history` (both are lists of `to_canonical_url()` strings
+///   as they are). In particular `HistoryManager::add_history` deduplicates `input_history` by
+///   `==` on the stored string, so if the old spelling remained, navigating to the same place
+///   would push the new spelling as a separate item, leaving two items that look identical in
+///   the address bar history. Items that became identical through the conversion are folded here
+///   (the first one — the newer one — is kept). `history` only has its spelling aligned,
+///   without changing the element count, so as not to break the position `current_index` points
+///   at.
 ///
-/// `pinned_folders` は対象外。`PinnedFolderManager::load_state` が読み込み時に
-/// `from_string().to_canonical_url()` で正規化するため、旧表記のまま読んでも新表記へ
-/// 揃い、次回保存で書き戻される。ペインパス・タブは `from_string` で解決するだけで
-/// 等値比較のキーにしないため、こちらも変換不要。
+/// `pinned_folders` is not a target. `PinnedFolderManager::load_state` normalizes with
+/// `from_string().to_canonical_url()` on load, so even if the old spelling is read it is aligned
+/// to the new one and written back on the next save. Pane paths and tabs are only resolved with
+/// `from_string` and are not used as equality keys, so they need no conversion either.
 ///
-/// 新表記のエントリが既に在る場合（手編集でしか起こらない）は書き換えずに残す。
-/// 明示的に書かれたほうを優先し、どちらの設定も失わないため。
+/// If an entry in the new spelling already exists (this can only happen through hand editing),
+/// it is left as it is without rewriting. The explicitly written one wins, so that neither
+/// setting is lost.
 fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
     if let Some(table) = value.get_mut("folder_views").and_then(|v| v.as_table_mut()) {
         let renames: Vec<(String, String)> = table
@@ -121,7 +126,8 @@ fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
         }
     }
 
-    // アドレスバーの入力履歴（新しい順）。変換後に同一となった項目は先頭だけ残す。
+    // The address bar input history (newest first). Items that became identical after the
+    // conversion keep only the first.
     if let Some(array) = history_array(value, "input_history") {
         let mut converted: Vec<toml::Value> = Vec::with_capacity(array.len());
         let mut seen: Vec<String> = Vec::new();
@@ -140,7 +146,7 @@ fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
         *array = converted;
     }
 
-    // 戻る／進むの履歴。`current_index` が位置を指すので要素は落とさない。
+    // The Back / Forward history. `current_index` points at a position, so no element is dropped.
     if let Some(array) = history_array(value, "history") {
         for entry in array.iter_mut() {
             let Some(new) = entry.as_str().and_then(strip_empty_sftp_user) else {
@@ -151,7 +157,7 @@ fn strip_empty_sftp_user_from_keys(value: &mut toml::Value) {
     }
 }
 
-/// `[history]` テーブル配下の文字列配列を取り出す。欠如していれば `None`。
+/// Extracts the string array under the `[history]` table. `None` if it is missing.
 fn history_array<'a>(value: &'a mut toml::Value, key: &str) -> Option<&'a mut Vec<toml::Value>> {
     value
         .get_mut("history")
@@ -159,31 +165,33 @@ fn history_array<'a>(value: &'a mut toml::Value, key: &str) -> Option<&'a mut Ve
         .and_then(|entries| entries.as_array_mut())
 }
 
-/// `sftp://@host:port/path`（空ユーザーの旧正規 URL）から `@` を落とす。
-/// 対象でなければ `None`。`sftp://user@host:…` は接頭辞が一致しないため素通りする。
+/// Drops the `@` from `sftp://@host:port/path` (the old canonical URL with an empty user).
+/// `None` if it is not a target. `sftp://user@host:…` passes through because the prefix does not
+/// match.
 fn strip_empty_sftp_user(url: &str) -> Option<String> {
     url.strip_prefix("sftp://@")
         .map(|rest| format!("sftp://{}", rest))
 }
 
-/// `from` バージョンの生の TOML 値を現行スキーマへ変換する。
+/// Converts a raw TOML value of version `from` to the current schema.
 ///
-/// `MIGRATIONS` を順にたどり、現在のバージョンと `from` が一致するステップを
-/// 適用してバージョンを 1 段ずつ進める。最後にトップレベルの `version`
-/// フィールドを実際に到達したバージョンへ更新する。戻り値は到達したバージョン
-/// （チェーンが連続している限り `CURRENT_CONFIG_VERSION`）。
+/// Walks `MIGRATIONS` in order, applies the step whose `from` matches the current version, and
+/// advances the version one step at a time. Finally it updates the top-level `version` field to
+/// the version actually reached. The return value is the version reached
+/// (`CURRENT_CONFIG_VERSION` as long as the chain is contiguous).
 ///
-/// `from` が `CURRENT_CONFIG_VERSION` より大きい（未来のバージョンで保存された）
-/// 場合は何も変換せず、`version` も書き換えない。新しいフィールドは
-/// `Option`/`#[serde(default)]` で吸収される前提で、そのままデシリアライズを試みる。
+/// If `from` is greater than `CURRENT_CONFIG_VERSION` (saved by a future version), nothing is
+/// converted and `version` is not rewritten either. On the premise that new fields are absorbed
+/// by `Option`/`#[serde(default)]`, deserialization is attempted as is.
 pub fn migrate(value: &mut toml::Value, from: u32) -> u32 {
     if from >= CURRENT_CONFIG_VERSION {
         return from;
     }
 
     let mut current = from;
-    // チェーンを順にたどり、現在のバージョンと from が一致するステップを適用して
-    // 1 段ずつ進める。MIGRATIONS は 0..CURRENT_CONFIG_VERSION まで連続している前提。
+    // Walk the chain in order, applying the step whose from matches the current version and
+    // advancing one step at a time. MIGRATIONS is assumed to be contiguous over
+    // 0..CURRENT_CONFIG_VERSION.
     for migration in MIGRATIONS {
         if migration.from == current {
             (migration.apply)(value);
@@ -191,7 +199,7 @@ pub fn migrate(value: &mut toml::Value, from: u32) -> u32 {
         }
     }
 
-    // version フィールドを実際に到達したバージョンへ更新する。
+    // Update the version field to the version actually reached.
     if let Some(table) = value.as_table_mut() {
         table.insert("version".to_string(), toml::Value::Integer(current as i64));
     }
@@ -199,7 +207,7 @@ pub fn migrate(value: &mut toml::Value, from: u32) -> u32 {
     current
 }
 
-/// 生の TOML 値からトップレベルの `version` を読み取る。欠如・非整数の場合は 0。
+/// Reads the top-level `version` from a raw TOML value. 0 if it is missing or not an integer.
 pub fn read_version(value: &toml::Value) -> u32 {
     value
         .get("version")
@@ -226,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_migrate_v0_sets_current_version() {
-        // version 欠如（v0）のファイルは現行バージョンへ引き上げられる。
+        // A file with no version (v0) is lifted to the current version.
         let mut value: toml::Value = toml::from_str("[window]\nwidth = 800").unwrap();
         let reached = migrate(&mut value, 0);
         assert_eq!(reached, CURRENT_CONFIG_VERSION);
@@ -246,27 +254,32 @@ mod tests {
 
     #[test]
     fn test_migrations_chain_is_contiguous() {
-        // MIGRATIONS は 0 から CURRENT_CONFIG_VERSION まで from/to が 1 ずつ連続して
-        // いなければならない。CURRENT_CONFIG_VERSION を上げたのに対応する migration を
-        // 追加し忘れると、versionless な既存設定が以降の migration をスキップしてしまう。
+        // In MIGRATIONS, from/to must be contiguous, advancing by 1 from 0 up to
+        // CURRENT_CONFIG_VERSION. If CURRENT_CONFIG_VERSION is raised but the corresponding
+        // migration is forgotten, an existing versionless config would skip the later
+        // migrations.
         let mut expected = 0;
         for m in MIGRATIONS {
-            assert_eq!(m.from, expected, "migration の from が連続していない");
+            assert_eq!(
+                m.from, expected,
+                "the migration `from` values are not contiguous"
+            );
             assert_eq!(
                 m.to,
                 expected + 1,
-                "migration は 1 バージョンずつ進めること"
+                "a migration must advance one version at a time"
             );
             expected = m.to;
         }
         assert_eq!(
             expected, CURRENT_CONFIG_VERSION,
-            "MIGRATIONS は CURRENT_CONFIG_VERSION まで到達すること"
+            "MIGRATIONS must reach CURRENT_CONFIG_VERSION"
         );
     }
 
-    /// `folder_views` のキー（`AppConfig::folder_view` が生キーで引く）から
-    /// 空ユーザーの `@` が落ち、値（ビュー設定）はそのまま移ること。
+    /// The empty-user `@` is dropped from the keys of `folder_views` (which
+    /// `AppConfig::folder_view` looks up by raw key), and the value (the view settings) moves
+    /// over as is.
     #[test]
     fn test_migrate_v1_to_v2_rewrites_folder_views_key() {
         let mut value: toml::Value = toml::from_str(
@@ -281,17 +294,17 @@ mod tests {
         let views = value["folder_views"].as_table().unwrap();
         assert!(
             !views.contains_key("sftp://@example.com:22/home"),
-            "旧キーが残っている"
+            "the old key remains"
         );
         let entry = views
             .get("sftp://example.com:22/home")
-            .expect("新キーへ移っていない");
+            .expect("did not move to the new key");
         assert_eq!(entry["sort_role"].as_str(), Some("size"));
         assert_eq!(entry["sort_descending"].as_bool(), Some(true));
     }
 
-    /// ユーザー名付きの SFTP と他スキームは書き換え対象外。`sftp://@` の接頭辞に
-    /// 一致するものだけを触ることを固定する。
+    /// SFTP with a user name and other schemes are not rewrite targets. This pins that only
+    /// entries matching the `sftp://@` prefix are touched.
     #[test]
     fn test_migrate_v1_to_v2_leaves_other_keys_untouched() {
         let mut value: toml::Value = toml::from_str(
@@ -313,8 +326,8 @@ mod tests {
         assert_eq!(views.len(), 3);
     }
 
-    /// 登録フォルダーは `path` の等値比較でトグル／解除するため、`path` も
-    /// 書き換える。ラベルなど同エントリの他フィールドは保持する。
+    /// Registered folders are toggled / removed by comparing `path` by equality, so `path` is
+    /// rewritten too. Other fields of the same entry, such as the label, are preserved.
     #[test]
     fn test_migrate_v1_to_v2_rewrites_registered_folder_path() {
         let mut value: toml::Value = toml::from_str(
@@ -333,14 +346,15 @@ mod tests {
             Some("sftp://example.com:22/srv")
         );
         assert_eq!(folders[0]["label"].as_str(), Some("配布"));
-        // ユーザー名付きは素通り。
+        // The one with a user name passes through.
         assert_eq!(
             folders[1]["path"].as_str(),
             Some("sftp://bob@example.com:22/srv")
         );
     }
 
-    /// 新表記が既に在る（手編集でしか起こらない）場合は書き換えず、双方を残す。
+    /// If the new spelling already exists (this can only happen through hand editing), nothing is
+    /// rewritten and both are kept.
     #[test]
     fn test_migrate_v1_to_v2_keeps_both_on_collision() {
         let mut value: toml::Value = toml::from_str(
@@ -357,18 +371,19 @@ mod tests {
         assert_eq!(
             views["sftp://@example.com:22/home"]["sort_role"].as_str(),
             Some("size"),
-            "旧キーを捨てている"
+            "the old key was discarded"
         );
         assert_eq!(
             views["sftp://example.com:22/home"]["sort_role"].as_str(),
             Some("name"),
-            "既存の新キーを上書きしている"
+            "the existing new key was overwritten"
         );
     }
 
-    /// アドレスバーの入力履歴も書き換える。`HistoryManager::add_history` は保存文字列を
-    /// `==` で重複排除するため、旧表記が残ると同じ場所へ移動したときに新表記が別項目
-    /// として積まれ、見た目が同じ項目が二重に残る。
+    /// The address bar input history is rewritten too. `HistoryManager::add_history`
+    /// deduplicates the stored string by `==`, so if the old spelling remained, navigating to the
+    /// same place would push the new spelling as a separate item, leaving two items that look
+    /// identical.
     #[test]
     fn test_migrate_v1_to_v2_rewrites_input_history() {
         let mut value: toml::Value = toml::from_str(
@@ -397,7 +412,8 @@ mod tests {
         );
     }
 
-    /// 変換の結果として重複した入力履歴は、先頭（新しいほう）だけ残して畳む。
+    /// Input history that became duplicated as a result of the conversion is folded, keeping only
+    /// the first (newer) one.
     #[test]
     fn test_migrate_v1_to_v2_dedups_input_history_after_rewrite() {
         let mut value: toml::Value = toml::from_str(
@@ -419,8 +435,9 @@ mod tests {
         assert_eq!(urls, vec!["sftp://example.com:22/home", "file:///C:/work"]);
     }
 
-    /// 戻る／進むの履歴は `current_index` が位置を指すため、表記だけ揃えて
-    /// 要素は落とさない（畳むと index が別の場所を指す）。
+    /// The Back / Forward history has `current_index` pointing at a position, so only the
+    /// spelling is aligned and no element is dropped (folding would make the index point at a
+    /// different place).
     #[test]
     fn test_migrate_v1_to_v2_keeps_navigation_history_positions() {
         let mut value: toml::Value = toml::from_str(
@@ -450,8 +467,8 @@ mod tests {
         assert_eq!(value["history"]["current_index"].as_integer(), Some(2));
     }
 
-    /// versionless（v0）の設定も v0→v1→v2 とチェーンをたどり、v1→v2 の変換が
-    /// 適用されること（段を飛ばすと旧キーが残る）。
+    /// A versionless (v0) config also walks the chain v0→v1→v2, and the v1→v2 conversion is
+    /// applied (skipping a step would leave the old key).
     #[test]
     fn test_migrate_v0_applies_v2_rewrite() {
         let mut value: toml::Value = toml::from_str(
@@ -469,7 +486,7 @@ mod tests {
 
     #[test]
     fn test_migrate_future_version_left_untouched() {
-        // 未来のバージョンで保存されたファイルは変換せずそのまま残す。
+        // A file saved by a future version is left as it is, without conversion.
         let future = CURRENT_CONFIG_VERSION + 5;
         let mut value: toml::Value =
             toml::from_str(&format!("version = {future}\n[window]\nwidth = 800")).unwrap();

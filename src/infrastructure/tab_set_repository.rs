@@ -1,35 +1,40 @@
-//! タブセット（#1396）の永続化。exe 隣の `tab_sets.toml` を読み書きする。
+//! Persistence of tab sets (#1396). Reads and writes `tab_sets.toml` next to the exe.
 //!
-//! # なぜ `config.toml` と別ファイルなのか
+//! # Why a separate file from `config.toml`
 //!
-//! 設定は終了時に**全体を書き戻す**（#1289 / #1290）。タブセットは使うほど数が増える利用者の
-//! 資産で、同じファイルに同居させると、設定が 1 度既定へ落ちた保存でタブセットまで巻き添えで
-//! 消える。[`tag_repository`](super::tag_repository) と同じ理由で分ける。
+//! The settings are **written back as a whole** on exit (#1289 / #1290). Tab sets are an asset
+//! of the user that grows the more they are used, so if they lived in the same file, a save in
+//! which the settings fell back to their defaults once would take the tab sets down with it as
+//! collateral. They are split for the same reason as [`tag_repository`](super::tag_repository).
 //!
-//! # なぜキャッシュを持たないか
+//! # Why there is no cache
 //!
-//! このリポジトリは状態を持たず、操作のたびにファイルを読む。設定の読み込み（インポートに
-//! よる置き換え）が別経路で `tab_sets.toml` を差し替えても、次の操作が古いメモリ上の
-//! キャッシュを読み返す心配が無い——再読込を明示的に呼ぶ必要が無い。
+//! This repository holds no state and reads the file on every operation. Even if loading the
+//! settings (a replacement by import) swaps out `tab_sets.toml` through another route, there is
+//! no risk that the next operation reads back a stale in-memory cache — there is no need to
+//! call a reload explicitly.
 //!
-//! # 壊れていた原本の扱い
+//! # Handling of a corrupted original
 //!
-//! 書き換える操作（保存・削除）は必ず [`TabSetRepository::load_for_update`] で読み直してから
-//! 書く。**判断は書く直前に毎回行う**（起動時に 1 回だけ決めて覚えておかない）:
+//! Operations that rewrite (save, delete) always re-read through
+//! [`TabSetRepository::load_for_update`] before writing. **The decision is made every time,
+//! just before writing** (it is not decided once at startup and remembered):
 //!
-//! - TOML として解釈できない原本は `tab_sets.toml.invalid` へ**複製**してから書き直す
-//!   （[`TagRepository`](super::tag_repository::TagRepository) と同じ）。複製できなければ書かない。
-//! - **読めなかった**（共有違反・ACL 等の I/O エラー）ときは書かない。同期フォルダーや
-//!   ウイルス対策が一瞬掴んでいるだけのことがあり、ここで空の一覧から書き直すと他のタブセットが
-//!   消える。次の操作でもう一度読みに行けばよいので、禁止を覚えておく必要も無い。
+//! - An original that cannot be parsed as TOML is **copied** to `tab_sets.toml.invalid` and then
+//!   rewritten (same as [`TagRepository`](super::tag_repository::TagRepository)). If the copy
+//!   cannot be made, nothing is written.
+//! - When it **could not be read** (an I/O error such as a sharing violation or ACL), nothing is
+//!   written. A sync folder or antivirus may merely be holding the file for a moment, and
+//!   rewriting from an empty list here would erase the other tab sets. The next operation can
+//!   simply try reading again, so there is no need to remember a prohibition either.
 //!
-//! # ファイル形式
+//! # File format
 //!
 //! ```toml
 //! version = 1
 //!
 //! [[sets]]
-//! name = "作業用"
+//! name = "Work"
 //! dual = true
 //! active_pane = 0
 //!
@@ -43,31 +48,35 @@
 //! active = 0
 //! ```
 //!
-//! タブのパスは `VirtualPath::to_canonical_url()` の文字列。この層では解釈しない。
+//! A tab's path is the string of `VirtualPath::to_canonical_url()`. This layer does not
+//! interpret it.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// `tab_sets.toml` のスキーマ版。読み込み側は将来の移行のために記録するだけで、現状は 1 のみ。
+/// Schema version of `tab_sets.toml`. The loading side only records it for future migrations; at
+/// present the only value is 1.
 const CURRENT_TAB_SETS_VERSION: u32 = 1;
 
-/// 読み込みに失敗した理由。呼び出し側が「原本を退避すべきか」を判断するために返す。
+/// The reason a load failed. Returned so that the caller can decide whether the original should
+/// be set aside.
 ///
-/// **ファイルが無いのは失敗ではない**（初回起動の正常系）ので、この型にはならない。
+/// **A missing file is not a failure** (the normal case on first launch), so it is never this
+/// type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabSetLoadFailure {
-    /// ファイルは在るが読めなかった（ACL・I/O エラー）。
+    /// The file exists but could not be read (ACL, I/O error).
     Read,
-    /// TOML として解釈できなかった。
+    /// It could not be parsed as TOML.
     Parse,
 }
 
-/// タブセット 1 件。
+/// One tab set.
 ///
-/// `#[serde(default)]` をコンテナに付けるのは [`TabSetFile`] と同じ理由——手で編集された
-/// ファイルで 1 項目欠けただけで、ファイル全体が読めなくなるのを避ける。
+/// `#[serde(default)]` goes on the container for the same reason as [`TabSetFile`] — to avoid a
+/// hand-edited file becoming entirely unreadable because of a single missing item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabSet {
@@ -77,36 +86,38 @@ pub struct TabSet {
     pub panes: Vec<TabSetPane>,
 }
 
-/// タブセットが持つペイン 1 つ分。
+/// One pane's worth of a tab set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabSetPane {
     pub tabs: Vec<String>,
     pub active: usize,
-    /// ロック中タブの索引（#1395）。空なら TOML に `locked` キー自体を出さない
-    /// （ロックを使っていない大多数のペインでファイルを膨らませないため）。
+    /// Indices of the locked tabs (#1395). When empty, the `locked` key itself is omitted from
+    /// the TOML (so the file is not bloated by the large majority of panes that use no locks).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locked: Vec<usize>,
 }
 
-/// `tab_sets.toml` の読み書き。
+/// Reads and writes `tab_sets.toml`.
 pub struct TabSetRepository {
     file_path: PathBuf,
 }
 
 impl TabSetRepository {
-    /// 保存先のパスを指定して作る。
+    /// Creates a repository for the given save location.
     pub fn new(file_path: impl AsRef<Path>) -> Self {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
         }
     }
 
-    /// 読み込む。失敗しても起動は妨げず、空の一覧で続行する（失敗内容は併せて返す）。
+    /// Loads the tab sets. Even on failure it does not block startup; it continues with an empty
+    /// list (the failure is returned alongside).
     ///
-    /// 失敗でないのは**ファイルが無いときだけ**。判定に `Path::exists()` を使わないのは
-    /// [`TagRepository::load`](super::tag_repository::TagRepository::load) と同じ理由で、
-    /// metadata の取得失敗まで「無い」に潰れ、退避されないまま上書きされるため。
+    /// The **only** non-failure is a missing file. `Path::exists()` is not used for the check,
+    /// for the same reason as [`TagRepository::load`](super::tag_repository::TagRepository::load):
+    /// a failure to get the metadata would collapse into "does not exist" and the file would be
+    /// overwritten without being set aside.
     pub fn load(&self) -> (Vec<TabSet>, Option<TabSetLoadFailure>) {
         let content = match fs::read_to_string(&self.file_path) {
             Ok(content) => content,
@@ -127,14 +138,16 @@ impl TabSetRepository {
         }
     }
 
-    /// 書き換える前に読む。返した一覧を変更して [`save`](Self::save) へ渡す。
+    /// Reads before rewriting. Modify the returned list and pass it to [`save`](Self::save).
     ///
-    /// `Err` のときは**書いてはいけない**（モジュール doc「壊れていた原本の扱い」）:
+    /// On `Err` you **must not write** (the module doc, "Handling of a corrupted original"):
     ///
-    /// - [`TabSetLoadFailure::Read`] — 読めなかった。原本には触らない。
-    /// - [`TabSetLoadFailure::Parse`] — 解釈できず、`.invalid` への複製にも失敗した。
+    /// - [`TabSetLoadFailure::Read`] — it could not be read. The original is left alone.
+    /// - [`TabSetLoadFailure::Parse`] — it could not be parsed, and the copy to `.invalid` also
+    ///   failed.
     ///
-    /// 解釈できなかったが複製できたときは空の一覧を返す（原本は `.invalid` に残っている）。
+    /// When it could not be parsed but the copy succeeded, an empty list is returned (the
+    /// original remains in `.invalid`).
     pub fn load_for_update(&self) -> Result<Vec<TabSet>, TabSetLoadFailure> {
         match self.load() {
             (sets, None) => Ok(sets),
@@ -146,12 +159,13 @@ impl TabSetRepository {
         }
     }
 
-    /// 書き込む。書き換える操作は [`load_for_update`](Self::load_for_update) が `Ok` を返した
-    /// ときだけここへ来ること。
+    /// Writes the tab sets. A rewriting operation must reach here only when
+    /// [`load_for_update`](Self::load_for_update) returned `Ok`.
     ///
-    /// 既存ファイルを直接 truncate して書き直さず、同じディレクトリの一時ファイルへ**書き切って
-    /// `sync_all` まで済ませてから**置き換える（[`TagRepository::save`](super::tag_repository::TagRepository::save)
-    /// と同じ手順・同じ理由）。
+    /// Instead of truncating the existing file and rewriting it in place, it writes to a
+    /// temporary file in the same directory and replaces the original **only after the write is
+    /// complete and `sync_all` has finished** (same procedure and same reason as
+    /// [`TagRepository::save`](super::tag_repository::TagRepository::save)).
     pub fn save(&self, sets: &[TabSet]) -> Result<(), Box<dyn std::error::Error>> {
         let file = TabSetFile {
             version: CURRENT_TAB_SETS_VERSION,
@@ -166,9 +180,9 @@ impl TabSetRepository {
         Ok(())
     }
 
-    /// 解釈できなかった `tab_sets.toml` を `tab_sets.toml.invalid` へ複製し、その保存先を返す。
-    /// 失敗したら `None`。`rename` ではなく `copy` なのは、退避に失敗しても原本をその場に
-    /// 残すため。
+    /// Copies the unparsable `tab_sets.toml` to `tab_sets.toml.invalid` and returns where it
+    /// went. `None` on failure. It is `copy` rather than `rename` so that the original stays in
+    /// place even if setting it aside fails.
     fn preserve_unparsable(&self) -> Option<PathBuf> {
         let mut name = self.file_path.clone().into_os_string();
         name.push(".invalid");
@@ -192,9 +206,11 @@ impl TabSetRepository {
     }
 }
 
-/// 名前の完全一致で既存を**同じ位置で**置き換え、無ければ末尾に追加する。
+/// Replaces an existing entry **in the same position** on an exact name match, or appends at
+/// the end if there is none.
 ///
-/// 位置を保つのは、一覧（メニュー・ダイアログ）の並びが上書き保存のたびに変わらないため。
+/// The position is kept so that the order of the lists (menu, dialog) does not change at every
+/// overwriting save.
 pub fn upsert(sets: &mut Vec<TabSet>, set: TabSet) {
     if let Some(existing) = sets.iter_mut().find(|s| s.name == set.name) {
         *existing = set;
@@ -203,22 +219,22 @@ pub fn upsert(sets: &mut Vec<TabSet>, set: TabSet) {
     }
 }
 
-/// 名前が一致した 1 件を削除する。削除できたら `true`。
+/// Deletes the one entry whose name matches. Returns `true` if it was deleted.
 pub fn remove(sets: &mut Vec<TabSet>, name: &str) -> bool {
     let before = sets.len();
     sets.retain(|s| s.name != name);
     sets.len() != before
 }
 
-/// 名前が一致するタブセットを探す。
+/// Finds the tab set whose name matches.
 pub fn find<'a>(sets: &'a [TabSet], name: &str) -> Option<&'a TabSet> {
     sets.iter().find(|s| s.name == name)
 }
 
-// ─── ファイル表現（serde）────────────────────────────────────────────────────
+// ─── File representation (serde) ─────────────────────────────────────────────
 
-/// `tab_sets.toml` 全体。`#[serde(default)]` は**コンテナ側**に付ける（#1289）。
-/// フィールド単位にすると、1 項目欠けただけでファイル全体が既定へ落ちる。
+/// The whole of `tab_sets.toml`. `#[serde(default)]` goes on the **container** (#1289).
+/// At field level, a single missing item sends the whole file back to the defaults.
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 struct TabSetFile {
@@ -231,7 +247,7 @@ mod tests {
     use super::*;
 
     fn temp_repo() -> (tempfile::TempDir, TabSetRepository) {
-        let dir = tempfile::tempdir().expect("一時ディレクトリを作れるはず");
+        let dir = tempfile::tempdir().expect("a temporary directory should be creatable");
         let repo = TabSetRepository::new(dir.path().join("tab_sets.toml"));
         (dir, repo)
     }
@@ -259,21 +275,21 @@ mod tests {
         }]
     }
 
-    /// タブ・ロック・active・active_pane の全フィールドが save → load で完全一致する。
-    /// どれか 1 つ落ちると、保存して開き直しただけでタブセットの内容が変わる。
+    /// Every field — tabs, locks, active, active_pane — matches exactly across save → load.
+    /// If any one is lost, merely saving and reopening changes the contents of the tab set.
     #[test]
     fn round_trip_preserves_tabs_locks_active_and_dual() {
         let (_dir, repo) = temp_repo();
         let original = sample();
-        repo.save(&original).expect("保存できるはず");
+        repo.save(&original).expect("save should succeed");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
         assert_eq!(loaded, original);
     }
 
-    /// ファイルが無いのは初回起動の正常系。失敗として扱うと、起動のたびに空の
-    /// `tab_sets.toml.invalid` が作られる。
+    /// A missing file is the normal case on first launch. If it were treated as a failure, an
+    /// empty `tab_sets.toml.invalid` would be created at every startup.
     #[test]
     fn missing_file_is_empty_not_failure() {
         let (_dir, repo) = temp_repo();
@@ -282,63 +298,71 @@ mod tests {
         assert_eq!(failure, None);
     }
 
-    /// 解釈できない原本は `.invalid` へ複製してから、空の一覧として書き換えを許す。
+    /// An unparsable original is copied to `.invalid`, and then rewriting is allowed as an empty
+    /// list.
     #[test]
     fn unparsable_file_is_preserved_before_update() {
         let (dir, repo) = temp_repo();
         let path = dir.path().join("tab_sets.toml");
-        fs::write(&path, "this is not toml [[[").expect("書けるはず");
+        fs::write(&path, "this is not toml [[[").expect("should be writable");
 
         assert_eq!(repo.load().1, Some(TabSetLoadFailure::Parse));
         let sets = repo
             .load_for_update()
-            .expect("退避できたので書き換えてよい");
+            .expect("it was set aside, so updating is allowed");
         assert!(sets.is_empty());
 
         let backup = dir.path().join("tab_sets.toml.invalid");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "this is not toml [[[");
-        assert!(path.exists(), "原本もその場に残る（rename ではなく copy）");
+        assert!(
+            path.exists(),
+            "the original also stays in place (copy, not rename)"
+        );
     }
 
-    /// 複製できなければ書き換えを許さない。許すと、空の一覧が唯一残っている原本を消す。
+    /// If the copy cannot be made, rewriting is not allowed. Otherwise an empty list would erase
+    /// the only remaining original.
     #[test]
     fn update_is_refused_when_the_broken_original_cannot_be_preserved() {
         let (dir, repo) = temp_repo();
-        fs::write(dir.path().join("tab_sets.toml"), "not toml [[[").expect("書けるはず");
-        // 退避先をディレクトリにしておくと `fs::copy` が失敗する。
-        fs::create_dir(dir.path().join("tab_sets.toml.invalid")).expect("作れるはず");
+        fs::write(dir.path().join("tab_sets.toml"), "not toml [[[").expect("should be writable");
+        // Making the set-aside destination a directory makes `fs::copy` fail.
+        fs::create_dir(dir.path().join("tab_sets.toml.invalid")).expect("should be creatable");
 
         assert_eq!(repo.load_for_update(), Err(TabSetLoadFailure::Parse));
     }
 
-    /// 禁止は覚えない: 退避先の障害が取り除かれれば、次の書き換えは通る（起動し直さなくてよい）。
+    /// The prohibition is not remembered: once the obstacle at the set-aside destination is
+    /// removed, the next rewrite goes through (no restart needed).
     #[test]
     fn a_refused_update_does_not_stick() {
         let (dir, repo) = temp_repo();
-        fs::write(dir.path().join("tab_sets.toml"), "not toml [[[").expect("書けるはず");
+        fs::write(dir.path().join("tab_sets.toml"), "not toml [[[").expect("should be writable");
         let blocker = dir.path().join("tab_sets.toml.invalid");
-        fs::create_dir(&blocker).expect("作れるはず");
+        fs::create_dir(&blocker).expect("should be creatable");
         assert!(repo.load_for_update().is_err());
 
-        fs::remove_dir(&blocker).expect("消せるはず");
+        fs::remove_dir(&blocker).expect("should be removable");
         assert_eq!(repo.load_for_update(), Ok(Vec::new()));
     }
 
-    /// **読めなかった**（I/O エラー）ときは書き換えを許さず、原本にも `.invalid` にも触らない。
-    /// 同期フォルダー等が一瞬掴んでいるだけでも、空の一覧から書き直すと他のタブセットが消える。
+    /// When it **could not be read** (an I/O error), rewriting is not allowed, and neither the
+    /// original nor `.invalid` is touched. Even if a sync folder or similar is only holding the
+    /// file for a moment, rewriting from an empty list would erase the other tab sets.
     #[test]
     fn unreadable_file_refuses_update_without_touching_it() {
         let (dir, repo) = temp_repo();
-        // パスをディレクトリにすると `read_to_string` が NotFound 以外で失敗する。
-        fs::create_dir(dir.path().join("tab_sets.toml")).expect("作れるはず");
+        // Making the path a directory makes `read_to_string` fail with something other than
+        // NotFound.
+        fs::create_dir(dir.path().join("tab_sets.toml")).expect("should be creatable");
 
         assert_eq!(repo.load().1, Some(TabSetLoadFailure::Read));
         assert_eq!(repo.load_for_update(), Err(TabSetLoadFailure::Read));
         assert!(!dir.path().join("tab_sets.toml.invalid").exists());
     }
 
-    /// 名前が一致する 2 件目を upsert すると、件数を変えずその位置で内容が置き換わる。
-    /// 新しい名前なら末尾に追加される。
+    /// Upserting a second entry with a matching name replaces the contents in that position
+    /// without changing the count. A new name is appended at the end.
     #[test]
     fn upsert_same_name_replaces_in_place() {
         let mut sets = vec![
@@ -389,7 +413,8 @@ mod tests {
         assert_eq!(sets[3].name, "d");
     }
 
-    /// 名前が一致した 1 件だけ消える。無い名前は何もせず `false`。
+    /// Only the one entry whose name matches is removed. A name that does not exist does nothing
+    /// and returns `false`.
     #[test]
     fn remove_by_name() {
         let mut sets = sample();
@@ -411,20 +436,23 @@ mod tests {
         assert_eq!(find(&sets, "作業用"), None);
     }
 
-    /// `locked` が空のペインは TOML に `locked` キー自体が出ない。
-    /// ロックを使っていない大多数のペインでファイルを膨らませないため。
+    /// A pane with an empty `locked` has no `locked` key at all in the TOML. This is so the file
+    /// is not bloated by the large majority of panes that use no locks.
     #[test]
     fn locked_is_omitted_when_empty() {
         let (dir, repo) = temp_repo();
-        repo.save(&sample()).expect("保存できるはず");
+        repo.save(&sample()).expect("save should succeed");
         let text = fs::read_to_string(dir.path().join("tab_sets.toml")).unwrap();
-        // 2 番目のペイン（locked が空）のブロックだけを見る必要は無い——1 番目は
-        // `locked = [0]` を持つので、"locked" という語自体が出ることは確認済み。
-        // ここでは空配列の明示 `locked = []` が出ないことを確かめる。
+        // There is no need to look at only the block of the second pane (empty `locked`) — the
+        // first one has `locked = [0]`, so the word "locked" itself is known to appear.
+        // Here we check that an explicit empty array `locked = []` does not appear.
         assert!(
             !text.contains("locked = []"),
-            "空の locked は書かれてはいけない: {text}"
+            "an empty locked must not be written: {text}"
         );
-        assert!(text.contains("locked"), "非空の locked は書かれる: {text}");
+        assert!(
+            text.contains("locked"),
+            "a non-empty locked is written: {text}"
+        );
     }
 }

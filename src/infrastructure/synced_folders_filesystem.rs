@@ -1,100 +1,124 @@
-//! 「クラウド同期フォルダー」セクション（`sync://`）の中身を供給する読み取り専用の疑似 FS（#1508）。
+//! A read-only pseudo file system that supplies the contents of the "Cloud sync folders" section
+//! (`sync://`) (#1508).
 //!
-//! OneDrive・iCloud Drive・Dropbox 等、同期クライアントが実フォルダーとして置く同期ルートを
-//! 検出して項目として列挙する。実 FS を持たない合成ビューで、ツリーのセクション子構築と同一ソース
-//! （[`synced_folders`]）から列挙する。各項目の `FileItem.path` は**ローカルの実パス**なので、
-//! 配下のブラウズは既存のローカル FS へそのまま乗る（専用 FS は要らない）。
+//! It detects the sync roots that a sync client places as real folders (OneDrive, iCloud Drive,
+//! Dropbox, etc.) and lists them as items. It is a synthetic view with no real file system, and
+//! lists from the same source ([`synced_folders`]) as the tree's section-child construction. The
+//! `FileItem.path` of each item is a **local real path**, so browsing below it rides directly on
+//! the existing local file system (no file system of its own is needed).
 //!
-//! ## 検出源
+//! ## Detection sources
 //!
-//! 1. **SyncRootManager**（主）: Cloud Files API の同期ルートは
-//!    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\<id>` に登録される。
-//!    OneDrive・iCloud for Windows 等がここに載る。`<id>\UserSyncRoots` の**値名が SID**で、
-//!    現ユーザーの SID の値だけが自分の同期ルートのパス（他ユーザー分は捨てる）。
-//!    Nutstore（坚果云）も専用の検出器は要らない（#2472、7.2.12 で実測）。サインインすると
-//!    クラウド全体を `Nutstore-mirror-root!<SID>!<アカウント>`（表示名 `Nutstore`、既定
-//!    `%USERPROFILE%\Nutstore\1`）で、「ローカルに同期」したフォルダーを 1 つずつ
-//!    `Nutstore-<名前>-<識別子>!<SID>!<アカウント>`（表示名 `Nutstore-<名前>`、同期先のパス）で
-//!    登録する（実測はクラウド側と同期先の名前がどちらも `ABC` の 1 例だけで、`<名前>` がどちらを指すかは
-//!    未確定。検出はこの名前を解析しない）。サインアウトすると全部を登録解除し、クラウド全体のフォルダーも
-//!    消える。ローカルに同期したフォルダーは普通のフォルダーとして残るが登録が無いので出ない。再サインインで
-//!    戻るのはクラウド全体の登録だけ。サインインしたまま終了すると登録もフォルダーも残る（実測）ので
-//!    出し続ける（他の Cloud Files 系と同じ）。ローカルに同期したフォルダーはクラウド全体の側で
-//!    ショートカット（`.lnk`）に置き換わるので、同期先をクラウド全体の外に置いた実測の範囲では 2 件の中身は
-//!    重ならない。
-//!    SeaDrive（Seafile の仮想ドライブ。2.0 以降）もここに載るので専用の検出器は要らない（#2473、
-//!    3.0.26 で実測）。登録はアカウントごとに `seadrive!<サーバー URL>!<アカウント>`（キー名に `/` を含む）で、
-//!    `DisplayNameResource` はリソース参照でなく生の `SeaDrive`、パスは `seadriveRoot`
-//!    （`HKCU\Software\SeaDrive\Seafile Drive Client\Settings`。全アカウント共通の親）配下の
-//!    アカウント別フォルダー。登録は起動のたびに作り直され、終了しても残り（OneDrive と同じく一覧に
-//!    出続ける）、アカウント削除（トークン失効時の自動削除も同じ経路）とアンインストールで消える。
-//!    3.x にログアウトは無く、アカウントの「Delete」がサインアウトに当たる（削除後に終了しても登録は
-//!    戻らない）。`seadriveRoot` とフォルダーはアンインストール後も残るので、検出源には使わない。
-//!    表示名はアカウントによらず `SeaDrive` なので、複数アカウントでは同名になり、
-//!    下の「同名の区別」で `SeaDrive (admin)` のようにアカウント別フォルダー名が添えられる（複数アカウントは
-//!    未実測）。
+//! 1. **SyncRootManager** (primary): The sync roots of the Cloud Files API are registered under
+//!    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager\<id>`. OneDrive,
+//!    iCloud for Windows, etc. are listed here. The **value name of `<id>\UserSyncRoots` is the
+//!    SID**, and only the value for the current user's SID is the path of their own sync root
+//!    (those for other users are discarded).
+//!    Nutstore (`坚果云`) needs no dedicated detector either (#2472, measured with 7.2.12). On
+//!    sign-in it registers the whole cloud as `Nutstore-mirror-root!<SID>!<account>` (display name
+//!    `Nutstore`, default `%USERPROFILE%\Nutstore\1`), and each folder "synced locally" one by one
+//!    as `Nutstore-<name>-<identifier>!<SID>!<account>` (display name `Nutstore-<name>`, the path
+//!    of the sync destination). (The measurement is a single example where the cloud-side name and
+//!    the sync-destination name are both `ABC`, so which of the two `<name>` refers to is not
+//!    settled. The detection does not parse this name.) On sign-out it unregisters everything, and
+//!    the folder of the whole cloud disappears too. A locally synced folder remains as an ordinary
+//!    folder but is not shown because it has no registration. Only the registration of the whole
+//!    cloud comes back on re-sign-in. If the app is closed while still signed in, both the
+//!    registrations and the folders remain (measured), so they keep being shown (the same as the
+//!    other Cloud Files kinds). A locally synced folder is replaced by a shortcut (`.lnk`) on the
+//!    side of the whole cloud, so within the measured range where the sync destination was placed
+//!    outside the whole cloud, the contents of the two entries do not overlap.
+//!    SeaDrive (Seafile's virtual drive; 2.0 and later) is also listed here, so it needs no
+//!    dedicated detector either (#2473, measured with 3.0.26). The registration is per account as
+//!    `seadrive!<server URL>!<account>` (the key name contains `/`), `DisplayNameResource` is the
+//!    raw `SeaDrive`, not a resource reference, and the path is the per-account folder under
+//!    `seadriveRoot` (`HKCU\Software\SeaDrive\Seafile Drive Client\Settings`; the parent common to
+//!    all accounts). The registration is recreated at every launch, remains after exit (it keeps
+//!    being listed, as with OneDrive), and disappears on account deletion (the automatic deletion
+//!    on token expiry takes the same route) and on uninstall. There is no logout in 3.x, and the
+//!    account's "Delete" corresponds to signing out (the registration does not come back even if
+//!    the app is closed after the deletion). `seadriveRoot` and the folders remain after
+//!    uninstall, so they are not used as a detection source. The display name is `SeaDrive`
+//!    regardless of the account, so with several accounts the names collide, and the per-account
+//!    folder name is appended like `SeaDrive (admin)` by "Telling same names apart" below (several
+//!    accounts are not measured).
 //!
-//! 2. **Dropbox の `info.json`**（補助）: Dropbox は Cloud Files に乗らない版があるため、
-//!    `info.json` の `personal` / `business` を読む。保存先は公式に `%LOCALAPPDATA%\Dropbox\` と
-//!    `%APPDATA%\Dropbox\` の 2 通りあるので両方を読む（同じパスは併合で 1 件になる）。
-//! 3. **Google Drive for desktop のミラーフォルダー**（補助、#2467）: ミラーモードの My Drive と
-//!    「マイパソコン」で同期するフォルダーは Cloud Files に乗らず、レジストリ
-//!    （`HKCU\Software\Google\DriveFS`）にもパスが無い。唯一の置き場所は
-//!    `%LOCALAPPDATA%\Google\DriveFS\root_preference_sqlite.db` の `roots` テーブル
-//!    （`title` / `last_seen_absolute_path`）なので、OS 同梱の `winsqlite3.dll` で読み取り専用に開く
-//!    （WAL モードで DriveFS が開いたままでも直接読めることを実測済み）。ストリーミングの仮想
-//!    ドライブ（`G:`）は「ドライブ」側に出る。DriveFS はストリーミングの My Drive を `roots` に
-//!    登録せず（ミラーからストリーミングへ切り替えると root が消える）、仮想ドライブ配下のフォルダーは
-//!    「マイパソコン」へ追加できない（「ファイル システムがサポートされていない」）ので、ストリーミングを
-//!    除く条件は要らない（2026-10-10 に DriveFS 132 で実測、#2546。旧版が `G:` に root を置くかは未実測）。
-//!    DriveFS がリムーバブル装置として拾い利用者が「無視」したメディア（`media.ignored = 1`。実測で
-//!    pCloud の `P:\`）の root は対象外。
-//!    アンインストール後に DB と実フォルダーが
-//!    残っても出さないよう、本体 `GoogleDriveFS.exe` の存在を先に確かめる。
-//! 4. **Box Drive**（補助、#2468）: 旧来の作りの Box Drive は Cloud Files に乗らず、同期ルート
-//!    （既定 `%USERPROFILE%\Box`）は Box の仮想ボリュームへのジャンクションになっている（実測、2.54）。
-//!    Cloud Files 版への切り替えは段階的展開で、法人は既定で旧来のまま。パスは
-//!    `HKCU\Software\Box\Box\preferences` の `sync_directory_path` から読み、`user_is_currently_logged_in`
-//!    が 0 なら出さない。本体 `Box.exe` の存在も先に確かめる。Cloud Files 版なら SyncRootManager にも
-//!    載るが、同じパスは併合で 1 件になる。
-//!    仮想ボリュームは DriveType 4（DRIVE_REMOTE）を名乗るが、ジャンクションは C: 上にあるので
-//!    `is_network_path` を通り、後段の存在確認がボリュームに触る。実測では、稼働中は 0.1ms 前後で応答し、
-//!    Box Drive を終了するとジャンクションごと外れて存在確認は即座に偽になる（止まったボリュームを指す
-//!    ジャンクションは残らない）。プロセスが生きたまま応答しない場合の所要時間は未実測。
-//! 5. **pCloud**（補助、#2470）: pCloud Drive 本体は仮想ドライブ（`HKCU\SOFTWARE\pCloud` の
-//!    `SyncDrive`、実測 `P:\`）で「ドライブ」側に出るので対象外。拾うのは「同期」機能の組
-//!    （ローカルフォルダー ⇔ pCloud のフォルダー）で、ローカル側は `%LOCALAPPDATA%\pCloud\data.db`
-//!    （SQLite・WAL）の `syncfolder.localpath` にしか無く、SyncRootManager にも載らない（実測）。
-//!    pCloud は稼働中ずっと DB を排他ロックで握るので `immutable=1` で開き直して読む。サインアウト
-//!    しても組は DB に残るので、サインイン状態（稼働中は `Logged`、終了後は DB の `auth` の有無）を
-//!    見て、サインアウト中なら出さない。本体 `AppPath` の存在も先に確かめる。
-//! 6. **MEGA Desktop App（旧 MEGAsync）**（補助、#2761）: SyncRootManager に載らない（6.7.0 で実測）。
-//!    同期・バックアップ 1 件ごとに、エクスプローラーのナビゲーションペインへ委譲フォルダーを登録する
-//!    （`HKCU\…\Explorer\Desktop\NameSpace\{同期 ID}` の既定値 `MEGA`、
-//!    `HKCU\Software\Classes\CLSID\{同期 ID}` の既定値が同期の名前、`DefaultIcon` が本体
-//!    `MEGAsync.exe`、`Instance\InitPropertyBag` の `TargetFolderPath` がローカルのパス）。
-//!    同期とバックアップは登録の形で見分けられないので両方出す。登録は削除で消えるが、一時停止・終了・
-//!    サインアウトでは残る（実測）ので、サインアウト中はデータフォルダーにセッションのキャッシュ
-//!    （`megaclient_statecache16_status_*.db`）が無いことで見分けて出さない。本体の存在も確かめる。
-//!    設定でナビゲーションペインへの表示を切ると登録ごと消え、出せない。暗号化された同期設定
-//!    （`megaclient_syncconfig_*`）と難読化された `MEGAsync.cfg` は読まない。
+//! 2. **Dropbox's `info.json`** (auxiliary): Some versions of Dropbox do not ride on Cloud Files,
+//!    so `personal` / `business` of `info.json` are read. There are officially two places it is
+//!    stored, `%LOCALAPPDATA%\Dropbox\` and `%APPDATA%\Dropbox\`, so both are read (the same path
+//!    becomes one entry by merging).
+//! 3. **The mirror folders of Google Drive for desktop** (auxiliary, #2467): The folders synced
+//!    with My Drive in mirror mode and with `マイパソコン` ("My Computer") do not ride on Cloud
+//!    Files, and the registry (`HKCU\Software\Google\DriveFS`) has no path either. The only place
+//!    is the `roots` table (`title` / `last_seen_absolute_path`) of
+//!    `%LOCALAPPDATA%\Google\DriveFS\root_preference_sqlite.db`, so it is opened read-only with the
+//!    OS-bundled `winsqlite3.dll` (confirmed by measurement that it can be read directly even
+//!    while DriveFS keeps it open in WAL mode). The streaming virtual drive (`G:`) appears on the
+//!    "Drives" side. DriveFS does not register the streaming My Drive in `roots` (the root
+//!    disappears when switching from mirror to streaming), and a folder under the virtual drive
+//!    cannot be added to `マイパソコン` (`ファイル システムがサポートされていない`, "the file system
+//!    is not supported"), so no condition to exclude streaming is needed (measured on 2026-10-10
+//!    with DriveFS 132, #2546; whether an older version places a root on `G:` is not measured).
+//!    A root of media that DriveFS picked up as a removable device and that the user "ignored"
+//!    (`無視`) (`media.ignored = 1`; measured to be pCloud's `P:\`) is excluded.
+//!    So as not to show them when the DB and the real folders remain after uninstall, the existence
+//!    of the main executable `GoogleDriveFS.exe` is checked first.
+//! 4. **Box Drive** (auxiliary, #2468): The legacy build of Box Drive does not ride on Cloud Files,
+//!    and its sync root (default `%USERPROFILE%\Box`) is a junction to Box's virtual volume
+//!    (measured, 2.54). The switch to the Cloud Files version is a staged rollout, and enterprises
+//!    stay on the legacy one by default. The path is read from `sync_directory_path` of
+//!    `HKCU\Software\Box\Box\preferences`, and it is not shown when `user_is_currently_logged_in`
+//!    is 0. The existence of the main executable `Box.exe` is also checked first. The Cloud Files
+//!    version is also listed in SyncRootManager, but the same path becomes one entry by merging.
+//!    The virtual volume claims DriveType 4 (DRIVE_REMOTE), but the junction is on C:, so it passes
+//!    `is_network_path` and the later existence check touches the volume. In measurement it
+//!    responds in about 0.1ms while running, and when Box Drive is closed the junction itself
+//!    disappears and the existence check becomes false immediately (no junction pointing at a
+//!    stopped volume remains). How long it takes when the process is alive but unresponsive is not
+//!    measured.
+//! 5. **pCloud** (auxiliary, #2470): The pCloud Drive main is a virtual drive (`SyncDrive` of
+//!    `HKCU\SOFTWARE\pCloud`, measured `P:\`) and appears on the "Drives" side, so it is out of
+//!    scope. What is picked up are the pairs of the "Sync" feature (local folder ⇔ pCloud folder);
+//!    the local side exists only in `syncfolder.localpath` of `%LOCALAPPDATA%\pCloud\data.db`
+//!    (SQLite, WAL), and is not listed in SyncRootManager either (measured). pCloud holds the DB
+//!    with an exclusive lock all the time it is running, so it is reopened and read with
+//!    `immutable=1`. The pairs remain in the DB even after sign-out, so the sign-in state (`Logged`
+//!    while running, the presence of `auth` in the DB after exit) is checked, and they are not
+//!    shown while signed out. The existence of the main `AppPath` is also checked first.
+//! 6. **MEGA Desktop App (formerly MEGAsync)** (auxiliary, #2761): It is not listed in
+//!    SyncRootManager (measured with 6.7.0). For each sync / backup it registers a delegate folder
+//!    in Explorer's navigation pane (the default value `MEGA` of
+//!    `HKCU\…\Explorer\Desktop\NameSpace\{sync ID}`, the default value of
+//!    `HKCU\Software\Classes\CLSID\{sync ID}` is the name of the sync, `DefaultIcon` is the main
+//!    `MEGAsync.exe`, and `TargetFolderPath` of `Instance\InitPropertyBag` is the local path).
+//!    A sync and a backup cannot be told apart by the shape of the registration, so both are shown.
+//!    The registration disappears on deletion but remains on pause, exit and sign-out (measured),
+//!    so while signed out they are told apart and not shown by the absence of the session cache
+//!    (`megaclient_statecache16_status_*.db`) in the data folder. The existence of the main
+//!    executable is also checked. If the display in the navigation pane is turned off in the
+//!    settings, the registration disappears with it and nothing can be shown. The encrypted sync
+//!    settings (`megaclient_syncconfig_*`) and the obfuscated `MEGAsync.cfg` are not read.
 //!
-//! ## 同名の区別（#2553）
+//! ## Telling same names apart (#2553)
 //!
-//! 表示名が同じ行（大小無視）が複数あると、ツリーでも一覧でも見分けがつかない。区別はクライアントの
-//! 責務で Explorer も同名を並べるが、ここでは同名グループの中だけ、区別がつく最短のパス片を ` (…)` で
-//! 添える（[`disambiguate_duplicate_names`]）。グループ全員に共通する末尾の要素は外す
-//! （`pCloud - Photos` の `C:\a\Photos` / `D:\b\Photos` は `(a)` / `(b)`）。衝突しない行の名前は変えない。
-//! 表示名は同一性に使われない（ツリーは `VirtualPath`、一覧の再読込はパス優先で復元する）ので、
-//! 名前が変わっても展開・選択の状態は飛ばない。
+//! When several rows have the same display name (case-insensitive), they cannot be told apart in
+//! the tree or in the list. Telling them apart is the client's responsibility, and Explorer also
+//! lines up the same names, but here, only within a group of the same name, the shortest path piece
+//! that tells them apart is appended as ` (…)` ([`disambiguate_duplicate_names`]). The trailing
+//! element common to every member of the group is dropped (`C:\a\Photos` / `D:\b\Photos` of
+//! `pCloud - Photos` become `(a)` / `(b)`). The names of rows that do not collide are not changed.
+//! The display name is not used for identity (the tree uses `VirtualPath`, and the list reload
+//! restores with the path first), so the expand / selection state does not get lost even if the
+//! name changes.
 //!
-//! ## UI スレッドを止めない
+//! ## Do not stall the UI thread
 //!
-//! ネットワーク越し（UNC・マップされたネットワークドライブ）の同期ルートは存在確認をせず除外する
-//! （`Path::exists()` は SMB で数十秒ブロックしうる）。判定は `is_network_path`（I/O なし）。
-//! ローカルパスの存在確認も `SEM_FAILCRITICALERRORS` で包み、未準備ドライブのダイアログを出さない。
+//! A sync root over a network (UNC, a mapped network drive) is excluded without an existence check
+//! (`Path::exists()` can block for tens of seconds on SMB). The decision is `is_network_path` (no
+//! I/O). The existence check of a local path is also wrapped in `SEM_FAILCRITICALERRORS` so that no
+//! dialog for an unready drive is shown.
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
+//! Read-only (`as_writable` / `as_compressible` are `None`).
 
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::drives_root_filesystem::with_fail_critical_errors;
@@ -107,37 +131,40 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::core::PCWSTR;
 
-/// `sync://` 疑似パス本体。
+/// The pseudo path of `sync://` itself.
 pub const SYNCED_ROOT_PATH: &str = "sync://";
 
-/// 同期ルートの登録が並ぶレジストリキー（マシン全体。ユーザーの区別は `UserSyncRoots` の値名）。
+/// The registry key under which the sync root registrations are listed (machine-wide; users are
+/// told apart by the value name of `UserSyncRoots`).
 const SYNC_ROOT_MANAGER_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
 
-/// 検出した同期フォルダー 1 件。
+/// One detected synced folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedFolder {
-    /// 表示名（`OneDrive - Personal`、`iCloud Drive`、`Dropbox` 等）。
+    /// The display name (`OneDrive - Personal`, `iCloud Drive`, `Dropbox`, etc.).
     pub name: String,
-    /// ローカルの実パス。
+    /// The local real path.
     pub path: PathBuf,
 }
 
-/// 値名（SID）で `UserSyncRoots` の値を引く読み取り口。無ければ `None`。
+/// The reader that looks up a value of `UserSyncRoots` by value name (SID). `None` if absent.
 type UserRootReader = Box<dyn Fn(&str) -> Option<String>>;
 
-/// SyncRootManager の登録 1 件ぶん（レジストリの読み取り口と生の表示名リソース）。
+/// One registration of SyncRootManager (the registry reader and the raw display name resource).
 pub(crate) struct SyncRootEntry {
-    /// `UserSyncRoots` の値を値名（SID）で引く。
+    /// Looks up a value of `UserSyncRoots` by value name (SID).
     pub read_user_root: UserRootReader,
-    /// `DisplayNameResource` の生の値。
+    /// The raw value of `DisplayNameResource`.
     pub display_name_resource: Option<String>,
 }
 
-/// 登録の列から、`sid` 自身の同期ルートだけを選んで [`SyncedFolder`] にする（純関数）。
+/// From a sequence of registrations, selects only the sync roots of `sid` itself and makes them
+/// [`SyncedFolder`]s (a pure function).
 ///
-/// - 自分の SID の値が無い登録（他ユーザー分だけ）は捨てる。
-/// - 表示名は `resolve(DisplayNameResource)`、`None`・空ならフォルダー名。どちらも無ければ捨てる。
+/// - A registration without a value for one's own SID (only for other users) is discarded.
+/// - The display name is `resolve(DisplayNameResource)`, or the folder name if that is `None` or
+///   empty. If neither exists, it is discarded.
 pub(crate) fn select_user_sync_roots(
     sid: &str,
     entries: Vec<SyncRootEntry>,
@@ -161,7 +188,7 @@ pub(crate) fn select_user_sync_roots(
         .collect()
 }
 
-/// SyncRootManager に登録された、現ユーザーの同期ルートを返す（存在確認はしない）。
+/// Returns the current user's sync roots registered in SyncRootManager (no existence check).
 fn sync_manager_roots() -> Vec<SyncedFolder> {
     let Some(sid) = current_user_sid() else {
         return Vec::new();
@@ -170,7 +197,7 @@ fn sync_manager_roots() -> Vec<SyncedFolder> {
         .into_iter()
         .filter_map(|id| {
             let base = format!(r"{SYNC_ROOT_MANAGER_KEY}\{id}");
-            // `UserSyncRoots` が無い登録は同期ルートを持たない。
+            // A registration without `UserSyncRoots` has no sync root.
             let roots = RegKey::open(HKEY_LOCAL_MACHINE, &format!(r"{base}\UserSyncRoots"))?;
             let display_name_resource = RegKey::open(HKEY_LOCAL_MACHINE, &base)
                 .and_then(|k| k.read_string("DisplayNameResource"));
@@ -183,8 +210,9 @@ fn sync_manager_roots() -> Vec<SyncedFolder> {
     select_user_sync_roots(sid, entries, resolve_display_name)
 }
 
-/// `DisplayNameResource` を表示名へ解決する。`@dll,-id` 形式は `SHLoadIndirectString` で引き、
-/// 失敗・空は `None`（呼び出し側でフォルダー名へ送る）。
+/// Resolves `DisplayNameResource` to a display name. The `@dll,-id` form is looked up with
+/// `SHLoadIndirectString`, and a failure or an empty result is `None` (the caller falls back to the
+/// folder name).
 fn resolve_display_name(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -195,20 +223,22 @@ fn resolve_display_name(raw: &str) -> Option<String> {
     }
     let src: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
     let mut buf = [0u16; 512];
-    // SAFETY: `src` は NUL 終端の有効な UTF-16。`buf` は有効な書き込み先でこの呼び出しの間だけ借りる。
+    // SAFETY: `src` is valid NUL-terminated UTF-16. `buf` is a valid write target, borrowed only
+    // for this call.
     unsafe { SHLoadIndirectString(PCWSTR(src.as_ptr()), &mut buf, None) }.ok()?;
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
     (!s.is_empty()).then_some(s)
 }
 
-/// Dropbox の `info.json` を解釈する。`personal` / `business` の `path`（非空の文字列）だけを拾う。
-/// 壊れた JSON・型違い・空 path は黙って無視する（外部ファイルなので panic しない）。
+/// Interprets Dropbox's `info.json`. It picks up only the `path` (a non-empty string) of
+/// `personal` / `business`. Broken JSON, a wrong type and an empty path are silently ignored (it is
+/// an external file, so it does not panic).
 pub(crate) fn parse_dropbox_info(json: &str) -> Vec<SyncedFolder> {
     let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
         return Vec::new();
     };
-    // ブランド名なので i18n しない。
+    // These are brand names, so they are not i18n'd.
     [("personal", "Dropbox"), ("business", "Dropbox Business")]
         .into_iter()
         .filter_map(|(key, name)| {
@@ -221,9 +251,10 @@ pub(crate) fn parse_dropbox_info(json: &str) -> Vec<SyncedFolder> {
         .collect()
 }
 
-/// Dropbox の `info.json` の置き場所の候補（読む順）。Dropbox 公式の記述では Windows の保存先は
-/// `%LOCALAPPDATA%\Dropbox\info.json` と `%APPDATA%\Dropbox\info.json` の 2 通りで、
-/// 片方だけ読むともう片方に置く環境で同期フォルダーを取りこぼす。
+/// The candidate locations of Dropbox's `info.json` (in reading order). According to Dropbox's
+/// official description, the storage place on Windows is one of two,
+/// `%LOCALAPPDATA%\Dropbox\info.json` and `%APPDATA%\Dropbox\info.json`, and reading only one
+/// misses the synced folder in an environment that puts it in the other.
 fn dropbox_info_candidates(local_app_data: Option<&Path>, app_data: Option<&Path>) -> Vec<PathBuf> {
     [local_app_data, app_data]
         .into_iter()
@@ -232,8 +263,8 @@ fn dropbox_info_candidates(local_app_data: Option<&Path>, app_data: Option<&Path
         .collect()
 }
 
-/// Dropbox の `info.json`（両保存先）から Dropbox のルートを読む。無ければ空。
-/// 両方にあって同じパスを指す場合は [`merge_synced_folders`] が 1 件にまとめる。
+/// Reads the Dropbox roots from Dropbox's `info.json` (both storage places). Empty if absent.
+/// When both exist and point at the same path, [`merge_synced_folders`] merges them into one.
 fn dropbox_roots() -> Vec<SyncedFolder> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
@@ -244,10 +275,11 @@ fn dropbox_roots() -> Vec<SyncedFolder> {
         .collect()
 }
 
-/// OS 同梱の `winsqlite3.dll`（Windows 10 以降）を読むだけの薄いラッパー（#2467）。
-/// 依存クレートと C のビルドを増やさないため、使う関数だけを実行時に解決する。静的インポート
-/// （raw-dylib）にしないのは、DLL が読めない環境で補助の検出源 1 つのためにアプリ全体が起動
-/// できなくなるのを避けるため。読めなければ検出源ごと空に縮退する。
+/// A thin wrapper that only reads the OS-bundled `winsqlite3.dll` (Windows 10 and later) (#2467).
+/// To avoid adding a dependency crate and a C build, only the functions in use are resolved at run
+/// time. It is not a static import (raw-dylib) so that, in an environment where the DLL cannot be
+/// loaded, the whole app does not fail to start because of one auxiliary detection source. If it
+/// cannot be loaded, the whole detection source degrades to empty.
 mod winsqlite {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::path::Path;
@@ -283,9 +315,10 @@ mod winsqlite {
     type ColumnBytes = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
     type Finalize = unsafe extern "system" fn(*mut c_void) -> c_int;
 
-    /// ドライブ文字で始まる絶対パスを `file:///C:/…?immutable=1` の URI にする（純関数）。
-    /// 区切りは `/` にし、英数字と `-._~/:` 以外のバイト（UTF-8）は `%XX` にする（`#` `?` `%` を
-    /// 素で書くと URI の区切りとして解釈され別のファイルを開く）。UNC・相対パスは `None`。
+    /// Makes an absolute path that starts with a drive letter into a `file:///C:/…?immutable=1` URI
+    /// (a pure function). The separator becomes `/`, and bytes (UTF-8) other than alphanumerics and
+    /// `-._~/:` become `%XX` (writing `#` `?` `%` as they are would be interpreted as URI
+    /// delimiters and open a different file). A UNC or relative path is `None`.
     pub(super) fn immutable_uri(path: &Path) -> Option<String> {
         let s = path.to_str()?;
         let b = s.as_bytes();
@@ -308,7 +341,7 @@ mod winsqlite {
         Some(uri)
     }
 
-    /// 解決済みの関数表。
+    /// The table of resolved functions.
     struct Api {
         open_v2: OpenV2,
         close: Close,
@@ -320,21 +353,25 @@ mod winsqlite {
         finalize: Finalize,
     }
 
-    /// System32 の `winsqlite3.dll` だけを読み（アプリのディレクトリの同名 DLL は拾わない）、
-    /// 関数をすべて解決できたときだけ `Some`。DLL はプロセス終了まで解放しない。
+    /// Loads only System32's `winsqlite3.dll` (a DLL of the same name in the app's directory is not
+    /// picked up), and is `Some` only when all the functions could be resolved. The DLL is not
+    /// released until the process exits.
     fn api() -> Option<&'static Api> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
         API.get_or_init(|| {
-            // SAFETY: 定数の DLL 名を System32 に限って読む。
+            // SAFETY: A constant DLL name is loaded from System32 only.
             let module =
                 unsafe { LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                     .ok()?;
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{
-                    // SAFETY: `module` は読み込み済みで解放しない。名前は NUL 終端の定数。
-                    let f = unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) }?;
-                    // SAFETY: SQLite の公開 API の C 宣言どおりのシグネチャへの変換（呼び出し規約は
-                    // x64 / ARM64 では C と同一）。同じサイズの関数ポインタ間の transmute。
+                    // SAFETY: `module` is loaded and never released. The name is a NUL-terminated
+                    // constant.
+                    let f =
+                        unsafe { GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr())) }?;
+                    // SAFETY: A conversion to the signature exactly as in the C declaration of the
+                    // public SQLite API (the calling convention is the same as C on x64 / ARM64).
+                    // A transmute between function pointers of the same size.
                     unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f) }
                 }};
             }
@@ -352,7 +389,8 @@ mod winsqlite {
         .as_ref()
     }
 
-    /// 開いた接続。破棄で閉じる（開くのに失敗しても確保されたハンドルは閉じる必要がある）。
+    /// An open connection. It is closed on drop (even if opening fails, the allocated handle has to
+    /// be closed).
     pub(super) struct Db {
         api: &'static Api,
         raw: *mut c_void,
@@ -361,13 +399,14 @@ mod winsqlite {
     impl Drop for Db {
         fn drop(&mut self) {
             if !self.raw.is_null() {
-                // SAFETY: `self.raw` は `sqlite3_open_v2` が返したハンドルで、ここで一度だけ閉じる。
+                // SAFETY: `self.raw` is the handle returned by `sqlite3_open_v2`, and it is closed
+                // only once, here.
                 unsafe { (self.api.close)(self.raw) };
             }
         }
     }
 
-    /// 準備済みの文。破棄で後始末する。
+    /// A prepared statement. It is cleaned up on drop.
     struct Stmt {
         api: &'static Api,
         raw: *mut c_void,
@@ -375,19 +414,22 @@ mod winsqlite {
 
     impl Drop for Stmt {
         fn drop(&mut self) {
-            // SAFETY: `self.raw` は `sqlite3_prepare_v2` が返した文（NULL も許される）で、一度だけ解放する。
+            // SAFETY: `self.raw` is the statement returned by `sqlite3_prepare_v2` (NULL is also
+            // allowed), and it is released only once.
             unsafe { (self.api.finalize)(self.raw) };
         }
     }
 
     impl Db {
-        /// `flags` で開く。`busy_ms` は他接続の書き込み中に待つ上限。DLL が読めなければ `None`。
+        /// Opens with `flags`. `busy_ms` is the upper limit of waiting while another connection is
+        /// writing. `None` if the DLL cannot be loaded.
         pub(super) fn open(path: &Path, flags: c_int, busy_ms: c_int) -> Option<Self> {
             Self::open_name(&CString::new(path.to_str()?).ok()?, flags, busy_ms)
         }
 
-        /// ロックも WAL も見ずに読み取り専用で開く（`immutable=1`）。他プロセスが排他ロックで
-        /// 握っている DB を読むための最後の手段で、WAL にしか無い最近の変更は見えない。
+        /// Opens read-only without looking at the lock or the WAL (`immutable=1`). It is the last
+        /// resort for reading a DB that another process holds with an exclusive lock, and recent
+        /// changes that exist only in the WAL are not visible.
         pub(super) fn open_immutable(path: &Path) -> Option<Self> {
             let uri = CString::new(immutable_uri(path)?).ok()?;
             Self::open_name(&uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, 0)
@@ -396,13 +438,13 @@ mod winsqlite {
         fn open_name(name: &CStr, flags: c_int, busy_ms: c_int) -> Option<Self> {
             let api = api()?;
             let mut raw = std::ptr::null_mut();
-            // SAFETY: `name` は NUL 終端の UTF-8。`raw` は書き込み先として有効。
+            // SAFETY: `name` is NUL-terminated UTF-8. `raw` is valid as a write target.
             let rc = unsafe { (api.open_v2)(name.as_ptr(), &mut raw, flags, std::ptr::null()) };
             let db = Db { api, raw };
             if rc != SQLITE_OK || raw.is_null() {
                 return None;
             }
-            // SAFETY: `db.raw` は開けた有効なハンドル。
+            // SAFETY: `db.raw` is a valid handle that was opened.
             unsafe { (api.busy_timeout)(db.raw, busy_ms) };
             Some(db)
         }
@@ -410,7 +452,8 @@ mod winsqlite {
         fn prepare(&self, sql: &str) -> Option<Stmt> {
             let sql = CString::new(sql).ok()?;
             let mut raw = std::ptr::null_mut();
-            // SAFETY: `self.raw` は有効な接続、`sql` は NUL 終端（`n_byte = -1`）。
+            // SAFETY: `self.raw` is a valid connection, and `sql` is NUL-terminated (`n_byte =
+            // -1`).
             let rc = unsafe {
                 (self.api.prepare_v2)(self.raw, sql.as_ptr(), -1, &mut raw, std::ptr::null_mut())
             };
@@ -418,19 +461,21 @@ mod winsqlite {
             (rc == SQLITE_OK && !raw.is_null()).then_some(stmt)
         }
 
-        /// `sql` を実行し、各行の先頭 `cols` 列を文字列で返す（NULL は空文字列）。
-        /// 途中のどこかで失敗したら `None`（部分的な結果は返さない）。
+        /// Runs `sql` and returns the first `cols` columns of each row as strings (NULL is an empty
+        /// string). If it fails anywhere along the way, `None` (a partial result is not returned).
         pub(super) fn query_text_rows(&self, sql: &str, cols: usize) -> Option<Vec<Vec<String>>> {
             let stmt = self.prepare(sql)?;
             let mut rows = Vec::new();
             loop {
-                // SAFETY: `stmt.raw` は準備済みの有効な文。
+                // SAFETY: `stmt.raw` is a valid prepared statement.
                 match unsafe { (self.api.step)(stmt.raw) } {
                     SQLITE_ROW => {
                         let row = (0..cols as c_int)
                             .map(|i| {
-                                // SAFETY: 行が得られた直後。`column_text` の指す領域は次の step まで有効で、
-                                // 長さは直後の `column_bytes` が返す（text を先に呼ぶのが規約）。
+                                // SAFETY: Right after a row was obtained. The region `column_text`
+                                // points to is valid until the next step, and the length is
+                                // returned by the `column_bytes` that follows (the convention is to
+                                // call text first).
                                 unsafe {
                                     let p = (self.api.column_text)(stmt.raw, i);
                                     if p.is_null() {
@@ -450,14 +495,14 @@ mod winsqlite {
             }
         }
 
-        /// 結果を捨てて文を 1 つ実行する（テストで DB を組み立てる用）。
+        /// Runs one statement, discarding the result (for building a DB in tests).
         #[cfg(test)]
         pub(super) fn exec(&self, sql: &str) -> bool {
             let Some(stmt) = self.prepare(sql) else {
                 return false;
             };
             loop {
-                // SAFETY: `stmt.raw` は準備済みの有効な文。
+                // SAFETY: `stmt.raw` is a valid prepared statement.
                 match unsafe { (self.api.step)(stmt.raw) } {
                     SQLITE_ROW => {}
                     SQLITE_DONE => return true,
@@ -468,26 +513,29 @@ mod winsqlite {
     }
 }
 
-/// Google Drive for desktop の DB の `roots` から読む SQL（列は `title`, `last_seen_absolute_path`）。
-/// DriveFS がリムーバブル装置として拾って利用者が「無視」した置き場所（`media.ignored = 1`。実測で
-/// pCloud の `P:\`）の root は同期先ではないので除く。`media` に対応行が無い root は残す。
-/// 列の無い（形の違う）DB は表が無いときと同じく空になる（除外条件を落とした SQL へ読み直すと、
-/// 書き込み中の BUSY でも無視したメディアが出てしまう）。
+/// The SQL that reads from `roots` in the DB of Google Drive for desktop (the columns are `title`,
+/// `last_seen_absolute_path`). A root at a location that DriveFS picked up as a removable device
+/// and that the user "ignored" (`media.ignored = 1`; measured to be pCloud's `P:\`) is not a sync
+/// destination, so it is excluded. A root with no corresponding row in `media` is kept. A DB
+/// without the column (a different shape) becomes empty, the same as when there is no table (if it
+/// were reread with SQL that drops the exclusion condition, an ignored media would appear even on a
+/// BUSY during a write).
 ///
-/// `media.fs_type` では絞らない（#2546）。値は OS が返すファイルシステム名の写し（NTFS = 4、
-/// FAT / FAT32 / exFAT = 2、DriveFS = 10）で、ストリーミングの仮想ドライブ `G:` は起動直後だけ 10 に
-/// なり、同じ起動中に OS 側の FAT32 が読まれて 2 へ上書きされる（実測、2026-10-10）。`<> 10` で
-/// 絞ると結果が起動直後かどうかで揺れるうえ、DriveFS はその仮想ドライブに root を置かない
-/// （モジュール doc）ので除く対象も無い。
+/// It does not filter by `media.fs_type` (#2546). The value is a copy of the file system name the
+/// OS returns (NTFS = 4, FAT / FAT32 / exFAT = 2, DriveFS = 10), and the streaming virtual drive
+/// `G:` is 10 only right after launch, and during the same launch the OS side's FAT32 is read and
+/// overwrites it to 2 (measured, 2026-10-10). Filtering with `<> 10` would make the result wobble
+/// depending on whether it is right after launch, and DriveFS does not place a root on that virtual
+/// drive (module doc), so there is nothing to exclude anyway.
 const GOOGLE_DRIVE_ROOTS_SQL: &str = "SELECT r.title, r.last_seen_absolute_path FROM roots r \
      LEFT JOIN media m ON m.media_id = r.media_id \
      WHERE COALESCE(m.ignored, 0) = 0";
 
-/// UI スレッドで呼ばれるので、DriveFS の書き込み中に待つのはこの程度まで。
+/// It is called on the UI thread, so waiting during a DriveFS write goes only up to this much.
 const GOOGLE_DRIVE_BUSY_MS: i32 = 200;
 
-/// 外部の設定から読んだパスの前後の空白と `\\?\` 接頭辞を外す（`\\?\UNC\srv\x` は `\\srv\x`。
-/// ネットワーク越しは後段で除外される）。
+/// Strips the surrounding whitespace and the `\\?\` prefix from a path read from an external
+/// setting (`\\?\UNC\srv\x` becomes `\\srv\x`; a path over a network is excluded later).
 fn strip_extended_prefix(raw: &str) -> String {
     let raw = raw.trim();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
@@ -497,10 +545,13 @@ fn strip_extended_prefix(raw: &str) -> String {
     }
 }
 
-/// `roots` の行 `(title, last_seen_absolute_path)` を [`SyncedFolder`] にする（純関数）。
+/// Makes the `roots` rows `(title, last_seen_absolute_path)` into [`SyncedFolder`]s (a pure
+/// function).
 ///
-/// - パスの `\\?\` 接頭辞は外す（`\\?\UNC\srv\x` は `\\srv\x`。ネットワーク越しは後段で除外される）。
-/// - 空のパスは捨てる。表示名は `Google Drive - <title>`、title が空ならフォルダー名。
+/// - The `\\?\` prefix of the path is stripped (`\\?\UNC\srv\x` becomes `\\srv\x`; a path over a
+///   network is excluded later).
+/// - An empty path is discarded. The display name is `Google Drive - <title>`, or the folder name
+///   if the title is empty.
 pub(crate) fn google_drive_folders_from_rows(rows: Vec<(String, String)>) -> Vec<SyncedFolder> {
     rows.into_iter()
         .filter_map(|(title, raw)| {
@@ -515,7 +566,7 @@ pub(crate) fn google_drive_folders_from_rows(rows: Vec<(String, String)>) -> Vec
             } else {
                 title.to_string()
             };
-            // ブランド名なので i18n しない（`OneDrive - Personal` と同じ形）。
+            // This is a brand name, so it is not i18n'd (the same form as `OneDrive - Personal`).
             Some(SyncedFolder {
                 name: format!("Google Drive - {label}"),
                 path,
@@ -524,8 +575,9 @@ pub(crate) fn google_drive_folders_from_rows(rows: Vec<(String, String)>) -> Vec
         .collect()
 }
 
-/// Google Drive for desktop の本体があるか。本体は `<root>\Google\Drive File Stream\<版>\GoogleDriveFS.exe`
-/// に置かれる（実測）ので、版フォルダーを 1 階層だけ見る。
+/// Whether the main part of Google Drive for desktop is present. The main executable is placed at
+/// `<root>\Google\Drive File Stream\<version>\GoogleDriveFS.exe` (measured), so only one level of
+/// version folders is looked at.
 fn google_drive_installed(program_files: &[PathBuf]) -> bool {
     program_files.iter().any(|root| {
         std::fs::read_dir(root.join("Google").join("Drive File Stream"))
@@ -536,7 +588,7 @@ fn google_drive_installed(program_files: &[PathBuf]) -> bool {
     })
 }
 
-/// SQLite の DB から `roots` の行を読む。開けない・壊れている・表が無い等はすべて空。
+/// Reads the `roots` rows from the SQLite DB. Cannot open, broken, no table, etc. are all empty.
 fn read_google_drive_rows(db: &Path) -> Vec<(String, String)> {
     winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, GOOGLE_DRIVE_BUSY_MS)
         .and_then(|db| db.query_text_rows(GOOGLE_DRIVE_ROOTS_SQL, 2))
@@ -550,7 +602,8 @@ fn read_google_drive_rows(db: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Google Drive for desktop のミラーフォルダーを返す（存在確認はしない）。未導入なら空。
+/// Returns the mirror folders of Google Drive for desktop (no existence check). Empty if it is not
+/// installed.
 fn google_drive_roots() -> Vec<SyncedFolder> {
     let program_files: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
@@ -569,16 +622,20 @@ fn google_drive_roots() -> Vec<SyncedFolder> {
     google_drive_folders_from_rows(read_google_drive_rows(&db))
 }
 
-/// Box Drive の設定（ユーザー単位）。`sync_directory_path` / `user_is_currently_logged_in` を持つ（実測）。
+/// Box Drive's settings (per user). It has `sync_directory_path` / `user_is_currently_logged_in`
+/// (measured).
 const BOX_PREFERENCES_KEY: &str = r"Software\Box\Box\preferences";
-/// Box Drive の導入情報（マシン全体）。`InstallPath` を持つ（実測）。
+/// Box Drive's installation information (machine-wide). It has `InstallPath` (measured).
 const BOX_INSTALL_KEY: &str = r"SOFTWARE\Box\Box";
 
-/// Box Drive の設定値から同期フォルダーを作る（純関数）。
+/// Makes a synced folder from Box Drive's setting values (a pure function).
 ///
-/// - 本体が無い（アンインストール後に設定だけ残った）、明示的にサインアウト中（`logged_in == Some(0)`）、
-///   パスが無い・空なら `None`。サインイン状態の値自体が無いときは出す（値の有無は版で変わりうる）。
-/// - パスの `\\?\` 接頭辞は外す。表示名はブランド名なので i18n しない。
+/// - `None` if the main executable is missing (only the settings remained after uninstall), if
+///   explicitly signed out (`logged_in == Some(0)`), or if the path is absent or empty. When the
+///   sign-in state value itself is absent, it is shown (whether the value exists can change by
+///   version).
+/// - The `\\?\` prefix of the path is stripped. The display name is a brand name, so it is not
+///   i18n'd.
 pub(crate) fn box_drive_folder(
     sync_dir: Option<String>,
     logged_in: Option<u32>,
@@ -594,7 +651,8 @@ pub(crate) fn box_drive_folder(
     })
 }
 
-/// Box Drive の本体があるか。`InstallPath\Box.exe`、無ければ `<Program Files>\Box\Box\Box.exe`。
+/// Whether the main part of Box Drive is present. `InstallPath\Box.exe`, or if absent,
+/// `<Program Files>\Box\Box\Box.exe`.
 fn box_drive_installed(install_path: Option<&Path>, program_files: &[PathBuf]) -> bool {
     install_path
         .map(|p| p.join("Box.exe"))
@@ -607,10 +665,11 @@ fn box_drive_installed(install_path: Option<&Path>, program_files: &[PathBuf]) -
         .any(|exe| exe.is_file())
 }
 
-/// Box Drive の同期ルートを返す（存在確認はしない）。未導入・未サインインなら空。
+/// Returns Box Drive's sync root (no existence check). Empty if not installed or not signed in.
 ///
-/// パスは `sync_root_folder.txt` ではなくレジストリから読む。txt は BOM も改行も無い 1 バイト文字で、
-/// 非 ASCII のパスの文字コードが決まらない（REG_SZ は UTF-16）。
+/// The path is read from the registry, not from `sync_root_folder.txt`. The txt is single-byte
+/// characters with neither a BOM nor a newline, so the character encoding of a non-ASCII path
+/// cannot be determined (REG_SZ is UTF-16).
 fn box_drive_roots() -> Vec<SyncedFolder> {
     let install_path = RegKey::open(HKEY_LOCAL_MACHINE, BOX_INSTALL_KEY)
         .and_then(|k| k.read_string("InstallPath"))
@@ -632,23 +691,27 @@ fn box_drive_roots() -> Vec<SyncedFolder> {
         .collect()
 }
 
-/// pCloud Drive の設定（ユーザー単位）。`AppPath` / `Logged` / `SyncDrive` を持つ（実測、いずれも REG_SZ）。
+/// pCloud Drive's settings (per user). It has `AppPath` / `Logged` / `SyncDrive` (measured, all
+/// REG_SZ).
 const PCLOUD_KEY: &str = r"SOFTWARE\pCloud";
 
-/// pCloud の DB から同期の組のローカル側を読む SQL（実測の `syncfolder` 表。`synctype` 1〜3 の
-/// 片方向・双方向を区別せずに出す）。
+/// The SQL that reads the local side of the sync pairs from pCloud's DB (the measured `syncfolder`
+/// table; it outputs `synctype` 1 to 3, one-way and two-way, without telling them apart).
 const PCLOUD_SYNC_SQL: &str = "SELECT localpath FROM syncfolder";
 
-/// サインイン中に保存される認証の有無だけを見る SQL（値そのものは読まない）。実測で、サインイン
-/// したまま終了すると `setting` に `auth` が残り、サインアウトすると消える。
+/// The SQL that looks only at the presence of the authentication saved while signed in (the value
+/// itself is not read). In measurement, if the app is closed while still signed in, `auth` remains
+/// in `setting`, and it disappears on sign-out.
 const PCLOUD_AUTH_SQL: &str = "SELECT 1 FROM setting WHERE id = 'auth' AND value <> ''";
 
-/// pCloud がサインイン中（または、サインインしたまま終了した）か（純関数）。
+/// Whether pCloud is signed in (or was closed while still signed in) (a pure function).
 ///
-/// `Logged`（REG_SZ）は稼働中だけ意味を持ち（実測: サインイン `"True"`・サインアウト `"False"`）、
-/// 終了すると、どちらから終了しても空文字になる。そのときは DB に認証が残っているかで決める
-/// （`has_auth` は必要なときだけ呼ぶ）。稼働中に DB を見ないのは、排他ロック越しの読み取りが
-/// WAL を見ないため。サインアウトしても同期の組は DB に残るので、この判定が無いと出続ける。
+/// `Logged` (REG_SZ) has meaning only while running (measured: signed in `"True"`, signed out
+/// `"False"`), and after exit it is an empty string whichever state it exited from. In that case it
+/// is decided by whether the authentication remains in the DB (`has_auth` is called only when
+/// needed). The DB is not looked at while running because a read through the exclusive lock does
+/// not see the WAL. The sync pairs remain in the DB even after sign-out, so without this decision
+/// they would keep being shown.
 pub(crate) fn pcloud_signed_in(logged: Option<&str>, has_auth: impl FnOnce() -> bool) -> bool {
     match logged.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("true") => true,
@@ -657,10 +720,11 @@ pub(crate) fn pcloud_signed_in(logged: Option<&str>, has_auth: impl FnOnce() -> 
     }
 }
 
-/// pCloud の同期の組のローカル側から同期フォルダーを作る（純関数）。
+/// Makes synced folders from the local side of pCloud's sync pairs (a pure function).
 ///
-/// パスの `\\?\` 接頭辞は外し、空は捨てる。表示名は `pCloud - <フォルダー名>`（ブランド名なので
-/// i18n しない）。ドライブ直下などフォルダー名が無ければパスそのもの。
+/// The `\\?\` prefix of the path is stripped and an empty one is discarded. The display name is
+/// `pCloud - <folder name>` (a brand name, so it is not i18n'd). If there is no folder name, such
+/// as directly under a drive, it is the path itself.
 pub(crate) fn pcloud_folders(local_paths: Vec<String>) -> Vec<SyncedFolder> {
     local_paths
         .into_iter()
@@ -682,14 +746,16 @@ pub(crate) fn pcloud_folders(local_paths: Vec<String>) -> Vec<SyncedFolder> {
         .collect()
 }
 
-/// pCloud の DB で `sql` を実行し、各行の先頭 `cols` 列を返す。開けない・壊れている・表が無い等は `None`。
+/// Runs `sql` on pCloud's DB and returns the first `cols` columns of each row. `None` if it cannot
+/// be opened, is broken, has no table, etc.
 ///
-/// pCloud は稼働中（サインアウト中も）DB を排他ロックで握り、読み取り専用でも `database is locked`
-/// になる（実測）。待っても解けないので待たずに諦め、ロックを無視する `immutable=1` で開き直す。
-/// こちらは WAL を読まないため、組を足してから pCloud がチェックポイントするまでの間はその組が
-/// 見えない（終了時には必ずチェックポイントされる）。また、ロックを取らないので pCloud が
-/// チェックポイントで本体へ書き戻している最中に読むと、その回は壊れた DB として空になりうる
-/// （次の列挙で戻る。混ざった値は後段の存在確認で落ちる）。
+/// pCloud holds the DB with an exclusive lock while running (also while signed out), and even a
+/// read-only open gives `database is locked` (measured). Waiting does not clear it, so it gives up
+/// without waiting and reopens with `immutable=1`, which ignores the lock. That does not read the
+/// WAL, so a pair is not visible between its being added and pCloud's checkpoint (it is always
+/// checkpointed on exit). Also, because no lock is taken, reading while pCloud is writing back to
+/// the main file in a checkpoint can, that time, see a broken DB and give empty (it recovers on the
+/// next listing; mixed values are dropped by the later existence check).
 fn query_pcloud_db(db: &Path, sql: &str, cols: usize) -> Option<Vec<Vec<String>>> {
     let query = |db: winsqlite::Db| db.query_text_rows(sql, cols);
     winsqlite::Db::open(db, winsqlite::SQLITE_OPEN_READONLY, 0)
@@ -697,7 +763,7 @@ fn query_pcloud_db(db: &Path, sql: &str, cols: usize) -> Option<Vec<Vec<String>>
         .or_else(|| winsqlite::Db::open_immutable(db).and_then(query))
 }
 
-/// pCloud の DB から同期の組のローカル側を読む。読めなければ空。
+/// Reads the local side of the sync pairs from pCloud's DB. Empty if it cannot be read.
 fn read_pcloud_rows(db: &Path) -> Vec<String> {
     query_pcloud_db(db, PCLOUD_SYNC_SQL, 1)
         .unwrap_or_default()
@@ -706,15 +772,16 @@ fn read_pcloud_rows(db: &Path) -> Vec<String> {
         .collect()
 }
 
-/// pCloud の DB に認証が保存されているか。読めなければ偽。
+/// Whether the authentication is saved in pCloud's DB. False if it cannot be read.
 fn pcloud_db_has_auth(db: &Path) -> bool {
     query_pcloud_db(db, PCLOUD_AUTH_SQL, 1).is_some_and(|rows| !rows.is_empty())
 }
 
-/// pCloud の同期フォルダーを返す（存在確認はしない）。未導入・サインアウト中なら空。
+/// Returns pCloud's synced folders (no existence check). Empty if not installed or signed out.
 ///
-/// `SyncDrive`（実測 `P:\`）は仮想ドライブで「ドライブ」側に出るので使わない。本体 `AppPath` が
-/// 無ければ（アンインストール後に設定と DB だけ残った）出さない。
+/// `SyncDrive` (measured `P:\`) is a virtual drive and appears on the "Drives" side, so it is not
+/// used. If the main `AppPath` is absent (only the settings and the DB remained after uninstall),
+/// they are not shown.
 fn pcloud_roots() -> Vec<SyncedFolder> {
     let key = RegKey::open(HKEY_CURRENT_USER, PCLOUD_KEY);
     let installed = key
@@ -732,34 +799,39 @@ fn pcloud_roots() -> Vec<SyncedFolder> {
     pcloud_folders(read_pcloud_rows(&db))
 }
 
-/// エクスプローラーのナビゲーションペインの登録（ユーザー単位）。サブキー名が CLSID。
+/// The registrations of Explorer's navigation pane (per user). The subkey name is the CLSID.
 const NAV_PANE_NAMESPACE_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace";
-/// MEGA が登録の目印に使う NameSpace の既定値（MEGA 自身もこの値で自分の登録を探す）。
+/// The NameSpace default value that MEGA uses as the mark of its registration (MEGA itself also
+/// looks for its own registration by this value).
 const MEGA_NAMESPACE_TAG: &str = "MEGA";
-/// MEGA の本体のファイル名（新名称の MEGA Desktop App でも旧名のまま。実測 6.7.0）。
+/// The file name of MEGA's main executable (still the old name even in the renamed MEGA Desktop
+/// App; measured 6.7.0).
 const MEGA_EXE_NAME: &str = "MEGAsync.exe";
 
-/// MEGA のナビゲーションペイン登録 1 件ぶんの生の値。
+/// The raw values of one MEGA navigation pane registration.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MegaPaneEntry {
-    /// `NameSpace\{CLSID}` の既定値（MEGA なら `MEGA`）。
+    /// The default value of `NameSpace\{CLSID}` (`MEGA` for MEGA).
     pub ns_default: Option<String>,
-    /// `CLSID\{CLSID}` の既定値（MEGA は同期の名前を書く）。
+    /// The default value of `CLSID\{CLSID}` (MEGA writes the name of the sync).
     pub sync_name: Option<String>,
-    /// `CLSID\{CLSID}\DefaultIcon` の既定値（MEGA は本体のパスを書く）。
+    /// The default value of `CLSID\{CLSID}\DefaultIcon` (MEGA writes the path of the main
+    /// executable).
     pub icon: Option<String>,
-    /// `CLSID\{CLSID}\Instance\InitPropertyBag` の `TargetFolderPath`。
+    /// `TargetFolderPath` of `CLSID\{CLSID}\Instance\InitPropertyBag`.
     pub target: Option<String>,
 }
 
-/// MEGA のナビゲーションペイン登録から同期フォルダーを作る（純関数）。
+/// Makes synced folders from MEGA's navigation pane registrations (a pure function).
 ///
-/// - NameSpace の既定値が `MEGA` で、アイコンが `MEGAsync.exe` を指し、そのファイルが在る
-///   （`exe_exists`）登録だけを拾う。他アプリの委譲フォルダーや、本体が消えた後の残骸は出さない。
-/// - パスの `\\?\` 接頭辞は外し、空は捨てる。
-/// - 表示名は同期の名前が `MEGA`（大小無視）なら `MEGA`、他は `MEGA - <名前>`（ブランド名なので
-///   i18n しない）。名前が無ければフォルダー名、それも無ければパスそのもの。
+/// - Only a registration whose NameSpace default value is `MEGA`, whose icon points at
+///   `MEGAsync.exe`, and whose file exists (`exe_exists`) is picked up. Other apps' delegate
+///   folders, and leftovers after the main executable is gone, are not shown.
+/// - The `\\?\` prefix of the path is stripped and an empty one is discarded.
+/// - The display name is `MEGA` if the sync's name is `MEGA` (case-insensitive), otherwise
+///   `MEGA - <name>` (a brand name, so it is not i18n'd). If there is no name, the folder name; if
+///   there is not even that, the path itself.
 pub(crate) fn mega_folders(
     entries: Vec<MegaPaneEntry>,
     mut exe_exists: impl FnMut(&Path) -> bool,
@@ -797,8 +869,9 @@ pub(crate) fn mega_folders(
         .collect()
 }
 
-/// `DefaultIcon` の値（`"C:\…\a.exe",0` のような引用符・アイコン番号付きの形も）からファイルの
-/// パスを取り出す（純関数）。実測 6.7.0 は素のパスだが、書き方は版で変わりうる。
+/// Extracts the file path from the value of `DefaultIcon` (including a form with quotes and an icon
+/// number such as `"C:\…\a.exe",0`) (a pure function). Measured 6.7.0 is a plain path, but the
+/// notation can change by version.
 fn icon_file_path(raw: &str) -> PathBuf {
     let s = raw.trim();
     let s = match s.rsplit_once(',') {
@@ -808,14 +881,16 @@ fn icon_file_path(raw: &str) -> PathBuf {
     PathBuf::from(s.trim().trim_matches('"'))
 }
 
-/// MEGA がサインイン中（または、サインインしたまま終了した）か（純関数）。`names` はデータフォルダー
-/// （`%LOCALAPPDATA%\Mega Limited\MEGAsync`）のファイル名。
+/// Whether MEGA is signed in (or was closed while still signed in) (a pure function). `names` are
+/// the file names in the data folder (`%LOCALAPPDATA%\Mega Limited\MEGAsync`).
 ///
-/// 実測（6.7.0）で、セッションのキャッシュ `megaclient_statecache16_status_<セッション>.db` は
-/// サインイン中と、サインインしたまま終了した後にあり、サインアウトで消える（サインインし直すと別の
-/// セッション名で戻る）。`megaclient_statecache16_prefs.db` はどの状態でも残る。そこで、`status_` が
-/// あれば真、無くて `prefs` があれば偽、どちらも無ければ（未起動・形式の変更で見分けられない）真に
-/// 倒す。`16` は DB の形式の番号なので固定しない（番号の直後の区切りで位置を固定して見る）。
+/// In measurement (6.7.0), the session cache `megaclient_statecache16_status_<session>.db` exists
+/// while signed in and after exit while still signed in, and disappears on sign-out (it comes back
+/// under a different session name when signing in again). `megaclient_statecache16_prefs.db`
+/// remains in every state. So, if `status_` exists it is true; if it is absent but `prefs` exists
+/// it is false; if neither exists (not yet launched, or a format change prevents telling), it falls
+/// to true. `16` is the number of the DB format, so it is not fixed (the position is fixed by
+/// looking at the separator right after the number).
 pub(crate) fn mega_signed_in<S: AsRef<str>>(names: &[S]) -> bool {
     let cache = |n: &str| {
         let n = n.to_ascii_lowercase();
@@ -830,17 +905,19 @@ pub(crate) fn mega_signed_in<S: AsRef<str>>(names: &[S]) -> bool {
     flags.iter().any(|&(status, _)| status) || !flags.iter().any(|&(_, prefs)| prefs)
 }
 
-/// MEGA の同期フォルダーを返す（存在確認はしない）。未導入・サインアウト中なら空。
+/// Returns MEGA's synced folders (no existence check). Empty if not installed or signed out.
 ///
-/// MEGA は同期・バックアップ 1 件ごとに、同期 ID を CLSID とするナビゲーションペインの登録を作り、
-/// 同期の削除で消す（ペインへの表示を設定で切っていると登録が無く、出せない）。一時停止・終了・
-/// サインアウトでは消えないので、サインアウト中は [`mega_signed_in`] で落とす。
+/// For each sync / backup, MEGA creates a navigation pane registration whose CLSID is the sync ID,
+/// and removes it when the sync is deleted (if the display in the pane is turned off in the
+/// settings, there is no registration and nothing can be shown). It is not removed on pause, exit
+/// or sign-out, so while signed out they are dropped with [`mega_signed_in`].
 fn mega_roots() -> Vec<SyncedFolder> {
     let read = |sub: &str, name: &str| {
         RegKey::open(HKEY_CURRENT_USER, sub).and_then(|k| k.read_string(name))
     };
-    // NameSpace には他アプリの登録も並ぶので、目印が `MEGA` の登録だけ CLSID 側を開く。
-    // `DefaultIcon` / `TargetFolderPath` は REG_EXPAND_SZ でありうるので展開してから渡す。
+    // NameSpace also lists other apps' registrations, so the CLSID side is opened only for a
+    // registration whose mark is `MEGA`. `DefaultIcon` / `TargetFolderPath` can be REG_EXPAND_SZ,
+    // so they are expanded before being passed on.
     let entries: Vec<MegaPaneEntry> = enum_subkeys(HKEY_CURRENT_USER, NAV_PANE_NAMESPACE_KEY)
         .into_iter()
         .filter_map(|clsid| {
@@ -877,15 +954,16 @@ fn mega_roots() -> Vec<SyncedFolder> {
     mega_folders(entries, Path::is_file)
 }
 
-/// 重複判定用のキー（末尾区切りを除き、大小無視）。
+/// The key for duplicate detection (without the trailing separator, case-insensitive).
 fn path_key(p: &Path) -> String {
     p.to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .to_lowercase()
 }
 
-/// 2 つの検出源を併合する。同じパス（末尾区切り・大小無視）は 1 件にし `primary` を優先。
-/// 結果は表示名（大小無視）、同名はパスで安定に並べる。
+/// Merges two detection sources. The same path (trailing separator and case ignored) becomes one
+/// entry, with `primary` taking priority. The result is ordered stably by display name
+/// (case-insensitive), and by path for the same name.
 pub(crate) fn merge_synced_folders(
     primary: Vec<SyncedFolder>,
     secondary: Vec<SyncedFolder>,
@@ -900,7 +978,7 @@ pub(crate) fn merge_synced_folders(
     out
 }
 
-/// パスの要素（接頭辞 `C:` と通常の名前。ルート区切りは除く）。
+/// The elements of a path (the prefix `C:` and ordinary names; the root separator is excluded).
 fn path_parts(p: &Path) -> Vec<String> {
     use std::path::Component;
     p.components()
@@ -912,10 +990,12 @@ fn path_parts(p: &Path) -> Vec<String> {
         .collect()
 }
 
-/// 同名グループ（2 件以上）に添える接尾辞を求める。グループ全員に共通する末尾の要素を外し
-/// （各行に 1 要素は残す）、残りの末尾 k 要素がグループ内で互いに異なり、かつ `accept`
-/// （添えた名前がグループ外の行の名前とぶつからないか）を満たす最小の k を使う。
-/// それでも決まらなければフルパス（要素へ分けると消える違い——`.` の有無など——も残る）。
+/// Finds the suffixes to append to a same-name group (2 or more entries). The trailing elements
+/// common to every member of the group are dropped (one element is kept per row), and the smallest
+/// k is used for which the remaining last k elements differ from each other within the group and
+/// satisfy `accept` (whether the appended name collides with the name of a row outside the group).
+/// If it still cannot be decided, the full path is used (differences that disappear when split into
+/// elements — such as the presence of `.` — also remain).
 fn distinguishing_suffixes(paths: &[&Path], accept: impl Fn(&[String]) -> bool) -> Vec<String> {
     let parts: Vec<Vec<String>> = paths.iter().map(|p| path_parts(p)).collect();
     let min_len = parts.iter().map(Vec::len).min().unwrap_or(0);
@@ -944,17 +1024,21 @@ fn distinguishing_suffixes(paths: &[&Path], accept: impl Fn(&[String]) -> bool) 
     paths.iter().map(|p| p.display().to_string()).collect()
 }
 
-/// 表示名が同じ行（大小無視）にだけ、区別がつく最短のパス片を ` (…)` で添える（#2553）。
-/// 衝突しない行は変えない。添えた名前が別の行の元の名前（`pCloud - Photos (a)` という同期フォルダー
-/// など）や、先に処理した別グループで添えた名前とぶつかる長さは使わず、さらに伸ばす（グループは
-/// 名前順に処理するので結果は入力順によらない）。結果は表示名（大小無視）→パスの順に並べ直す。
+/// Appends the shortest path piece that tells them apart, as ` (…)`, only to rows with the same
+/// display name (case-insensitive) (#2553). Rows that do not collide are not changed. A length
+/// whose appended name collides with another row's original name (a synced folder named
+/// `pCloud - Photos (a)`, for instance) or with a name appended in another group processed earlier
+/// is not used, and it is extended further (groups are processed in name order, so the result does
+/// not depend on the input order). The result is reordered by display name (case-insensitive) and
+/// then by path.
 pub(crate) fn disambiguate_duplicate_names(mut folders: Vec<SyncedFolder>) -> Vec<SyncedFolder> {
     let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
         std::collections::BTreeMap::new();
     for (i, f) in folders.iter().enumerate() {
         groups.entry(f.name.to_lowercase()).or_default().push(i);
     }
-    // 使用中の名前（大小無視）。元の名前すべてと、添え終えた名前を積む。
+    // The names in use (case-insensitive). All the original names and the names already appended
+    // are accumulated.
     let mut taken: std::collections::HashSet<String> = groups.keys().cloned().collect();
     for (base, idx) in groups.into_iter().filter(|(_, g)| g.len() > 1) {
         let paths: Vec<&Path> = idx.iter().map(|&i| folders[i].path.as_path()).collect();
@@ -972,19 +1056,21 @@ pub(crate) fn disambiguate_duplicate_names(mut folders: Vec<SyncedFolder>) -> Ve
     folders
 }
 
-/// 存在確認へ進んでよい形か（純関数）。相対パスとネットワーク越しは偽。
+/// Whether it is in a form that may proceed to the existence check (a pure function). A relative
+/// path and a path over a network are false.
 fn is_eligible_local_path(p: &Path, is_network: impl Fn(&Path) -> bool) -> bool {
     p.is_absolute() && !is_network(p)
 }
 
-/// ローカル絶対パスで実在するディレクトリか。ネットワーク越し（UNC・ネットワークドライブ）は
-/// 確認せず偽（SMB で UI スレッドが止まる）。
+/// Whether it is a directory that exists at a local absolute path. A path over a network (UNC,
+/// network drive) is false without checking (the UI thread would stall on SMB).
 fn is_local_existing_dir(p: &Path) -> bool {
     is_eligible_local_path(p, is_network_path) && with_fail_critical_errors(|| p.is_dir())
 }
 
-/// 検出した同期フォルダーを表示名順で返す。無ければ空。実在するローカルディレクトリだけ。
-/// 同名の区別は実在を確かめた後に行う（実在しない片割れのせいで残る 1 件に接尾辞が付かないよう）。
+/// Returns the detected synced folders in display-name order. Empty if there are none. Only local
+/// directories that exist. Telling same names apart is done after existence is confirmed (so that
+/// the one remaining entry does not get a suffix because of a counterpart that does not exist).
 pub fn synced_folders() -> Vec<SyncedFolder> {
     let mut secondary = dropbox_roots();
     secondary.extend(google_drive_roots());
@@ -998,7 +1084,7 @@ pub fn synced_folders() -> Vec<SyncedFolder> {
     disambiguate_duplicate_names(existing)
 }
 
-/// 「同期フォルダー」セクション（`sync://`）直下の項目を構築する（#1508）。
+/// Builds the items directly under the "Synced folders" section (`sync://`) (#1508).
 pub fn build_synced_children() -> Vec<FileItem> {
     synced_folders()
         .into_iter()
@@ -1038,11 +1124,12 @@ mod tests {
             r#"{"personal":{"path":3}}"#,
             "[]",
         ] {
-            assert!(parse_dropbox_info(json).is_empty(), "入力: {json:?}");
+            assert!(parse_dropbox_info(json).is_empty(), "input: {json:?}");
         }
     }
 
-    /// 公式の 2 つの保存先をどちらも候補に入れる（APPDATA 側だけの環境で取りこぼさない）。
+    /// Both of the two official storage places are included as candidates (an environment with only
+    /// the APPDATA side is not missed).
     #[test]
     fn dropbox_info_candidates_cover_local_and_roaming_app_data() {
         let local = Path::new(r"C:\Users\a\AppData\Local");
@@ -1086,7 +1173,8 @@ mod tests {
         v.iter().map(|f| f.name.as_str()).collect()
     }
 
-    /// 衝突しない行は名前も並びも変えない（OneDrive・Box 等の表示は従来どおり）。
+    /// Rows that do not collide change neither name nor order (the display of OneDrive, Box, etc.
+    /// stays as before).
     #[test]
     fn disambiguate_leaves_unique_names_untouched() {
         let input = vec![
@@ -1097,7 +1185,8 @@ mod tests {
         assert_eq!(disambiguate_duplicate_names(input.clone()), input);
     }
 
-    /// SeaDrive の複数アカウント：表示名は固定の `SeaDrive`、末尾がアカウント別フォルダー。
+    /// SeaDrive with several accounts: the display name is the fixed `SeaDrive`, and the tail is
+    /// the per-account folder.
     #[test]
     fn disambiguate_uses_last_component_for_seadrive_accounts() {
         let out = disambiguate_duplicate_names(vec![
@@ -1107,7 +1196,8 @@ mod tests {
         assert_eq!(names(&out), ["SeaDrive (admin)", "SeaDrive (alice)"]);
     }
 
-    /// グループ全員に共通する末尾（ここでは `Photos`）は区別に使えないので外し、その親で区別する。
+    /// The tail common to every member of the group (here `Photos`) cannot be used to tell them
+    /// apart, so it is dropped and they are told apart by its parent.
     #[test]
     fn disambiguate_skips_common_tail() {
         let out = disambiguate_duplicate_names(vec![
@@ -1115,12 +1205,13 @@ mod tests {
             folder("pCloud - Photos", r"D:\b\Photos"),
         ]);
         assert_eq!(names(&out), ["pCloud - Photos (a)", "pCloud - Photos (b)"]);
-        // 末尾以外が無ければドライブで区別する。
+        // If there is nothing but the tail, they are told apart by the drive.
         let out = disambiguate_duplicate_names(vec![folder("X", r"C:\x"), folder("X", r"D:\x")]);
         assert_eq!(names(&out), ["X (C:)", "X (D:)"]);
     }
 
-    /// 3 件で末尾 1 要素・2 要素が一部重なるときは、全員が区別できる長さまで伸ばす。
+    /// With 3 entries whose last 1 element and last 2 elements partly overlap, it is extended to a
+    /// length at which everyone can be told apart.
     #[test]
     fn disambiguate_extends_until_distinct_for_three() {
         let out = disambiguate_duplicate_names(vec![
@@ -1131,7 +1222,7 @@ mod tests {
         assert_eq!(names(&out), [r"S (u\x\a)", r"S (v\x\a)", r"S (w\y\b)"]);
     }
 
-    /// 同名の判定と区別は大小無視（並べ替えキーと揃える）。
+    /// Same-name detection and telling apart are case-insensitive (matching the sort key).
     #[test]
     fn disambiguate_groups_case_insensitively() {
         let out = disambiguate_duplicate_names(vec![
@@ -1139,14 +1230,15 @@ mod tests {
             folder("SeaDrive", r"C:\r\admin2"),
         ]);
         assert_eq!(names(&out), ["seadrive (Admin)", "SeaDrive (admin2)"]);
-        // 大小だけ違う末尾は区別にならないので、もう 1 段遡る。
+        // Tails that differ only in case do not tell them apart, so it goes back one more level.
         let out =
             disambiguate_duplicate_names(vec![folder("S", r"C:\p\Acc"), folder("S", r"D:\q\acc")]);
         assert_eq!(names(&out), ["S (p)", "S (q)"]);
     }
 
-    /// 添えた名前が別の行の元の名前とぶつかる長さは使わず、ぶつからない長さまで伸ばす
-    /// （ぶつかったまま並ぶと #2553 の症状が戻る）。
+    /// A length whose appended name collides with another row's original name is not used, and it
+    /// is extended to a length that does not collide (lining up while colliding would bring back
+    /// the symptom of #2553).
     #[test]
     fn disambiguate_avoids_colliding_with_other_original_names() {
         let out = disambiguate_duplicate_names(vec![
@@ -1165,9 +1257,10 @@ mod tests {
         assert_eq!(out[0].path, PathBuf::from(r"E:\Photos (a)"));
     }
 
-    /// 別々の同名グループで添えた名前同士もぶつけない（PR レビュー指摘の例）。
-    /// `pCloud - Photos` 群は `(a) (b)` / `(x)`、`pCloud - Photos (a)` 群は `(b)` / `(c)` を
-    /// 最短として選びうるが、それだと `pCloud - Photos (a) (b)` が 2 行になる。
+    /// Names appended in separate same-name groups must not collide with each other either (an
+    /// example pointed out in the PR review). The `pCloud - Photos` group could choose `(a) (b)` /
+    /// `(x)`, and the `pCloud - Photos (a)` group `(b)` / `(c)`, as the shortest, but then
+    /// `pCloud - Photos (a) (b)` would become 2 rows.
     #[test]
     fn disambiguate_avoids_collisions_between_generated_names() {
         let input = vec![
@@ -1181,17 +1274,18 @@ mod tests {
         for f in &out {
             assert!(
                 seen.insert(f.name.to_lowercase()),
-                "表示名が重複: {:?}",
+                "duplicate display names: {:?}",
                 names(&out)
             );
         }
-        // 入力順によらず同じ結果になる。
+        // The result is the same regardless of the input order.
         let mut reversed = input;
         reversed.reverse();
         assert_eq!(disambiguate_duplicate_names(reversed), out);
     }
 
-    /// 要素へ分けると同じになる（途中の `.` は要素から消える）組はフルパスで区別する。
+    /// A pair that becomes the same when split into elements (a `.` in the middle disappears from
+    /// the elements) is told apart by the full path.
     #[test]
     fn disambiguate_falls_back_to_full_path() {
         let out =
@@ -1199,7 +1293,8 @@ mod tests {
         assert_eq!(names(&out), [r"S (C:\a\.\b)", r"S (C:\a\b)"]);
     }
 
-    /// 添えた後も表示名（大小無視）→パスの順に並ぶ（ツリーは名前ソートせずこの順で取り付ける）。
+    /// Even after appending, they line up in the order of display name (case-insensitive) and then
+    /// path (the tree attaches them in this order without sorting by name).
     #[test]
     fn disambiguate_keeps_display_name_order() {
         let out = disambiguate_duplicate_names(vec![
@@ -1211,7 +1306,8 @@ mod tests {
         assert_eq!(names(&out), ["S (alpha)", "S (b)", "S (beta)", "T"]);
     }
 
-    /// 実レジストリの列挙が不変条件を満たすこと。件数は環境依存なので主張しない。
+    /// The enumeration of the real registry must satisfy the invariants. The count is
+    /// environment-dependent, so it is not asserted.
     #[test]
     fn enumerated_synced_folders_are_well_formed() {
         let all = synced_folders();
@@ -1219,26 +1315,30 @@ mod tests {
         for f in &all {
             assert!(
                 seen.insert(f.name.to_lowercase()),
-                "表示名が重複: {}",
+                "duplicate display name: {}",
                 f.name
             );
         }
         for f in all {
-            assert!(!f.name.is_empty(), "名前が空");
-            assert!(f.path.is_absolute(), "絶対パスでない: {}", f.path.display());
+            assert!(!f.name.is_empty(), "name is empty");
             assert!(
-                !f.path.to_string_lossy().starts_with(r"\\"),
-                "UNC は除外される: {}",
+                f.path.is_absolute(),
+                "not an absolute path: {}",
                 f.path.display()
             );
-            assert!(f.path.is_dir(), "ディレクトリでない: {}", f.path.display());
+            assert!(
+                !f.path.to_string_lossy().starts_with(r"\\"),
+                "UNC is excluded: {}",
+                f.path.display()
+            );
+            assert!(f.path.is_dir(), "not a directory: {}", f.path.display());
         }
     }
 
     const ME: &str = "S-1-5-21-1-2-3-1001";
     const OTHER: &str = "S-1-5-21-1-2-3-1002";
 
-    /// `UserSyncRoots` が `(値名=SID, パス)` を 1 つだけ持つ登録。
+    /// A registration whose `UserSyncRoots` has only one `(value name = SID, path)`.
     fn entry(user_root: (&'static str, &'static str), display: Option<&str>) -> SyncRootEntry {
         SyncRootEntry {
             read_user_root: Box::new(move |name| {
@@ -1268,7 +1368,8 @@ mod tests {
     #[test]
     fn select_falls_back_to_folder_name() {
         let root = r"C:\Users\a\iCloudDrive";
-        // resolve の結果（`None` は解決失敗、`Some("")` は空）と DisplayNameResource の組。
+        // Pairs of the result of resolve (`None` is a resolution failure, `Some("")` is empty) and
+        // DisplayNameResource.
         let cases = [
             (None, Some("")),
             (Some(""), Some("")),
@@ -1286,9 +1387,11 @@ mod tests {
         }
     }
 
-    /// `@` で始まらない `DisplayNameResource` はリソース参照でなく表示名そのもの（SeaDrive は
-    /// `SeaDrive` を生で書く。#2473 で実測）。前後の空白は落とし、空白だけなら `None`（呼び出し側の
-    /// `select_user_sync_roots` がフォルダー名へ送る。そちらは `select_falls_back_to_folder_name` が守る）。
+    /// A `DisplayNameResource` that does not start with `@` is the display name itself, not a
+    /// resource reference (SeaDrive writes `SeaDrive` raw; measured in #2473). Surrounding
+    /// whitespace is dropped, and whitespace only gives `None` (the caller's
+    /// `select_user_sync_roots` sends it to the folder name; that is guarded by
+    /// `select_falls_back_to_folder_name`).
     #[test]
     fn resolve_display_name_passes_plain_text_through() {
         assert_eq!(
@@ -1313,7 +1416,8 @@ mod tests {
         (title.to_string(), path.to_string())
     }
 
-    /// 実測（2026-10-06）の `roots` の形に加え、Files が報告する `\\?\` 付きの形も受ける。
+    /// In addition to the measured (2026-10-06) shape of `roots`, the form with `\\?\` that Files
+    /// reports is also accepted.
     #[test]
     fn google_drive_rows_strip_extended_prefix_and_name() {
         let got = google_drive_folders_from_rows(vec![
@@ -1335,7 +1439,8 @@ mod tests {
         );
     }
 
-    /// DriveFS が DB を WAL モードで開いたまま（実測の状況）でも、読み取り専用で直接読める。
+    /// Even while DriveFS keeps the DB open in WAL mode (the measured situation), it can be read
+    /// directly in read-only mode.
     #[test]
     fn read_google_drive_rows_reads_wal_db_while_writer_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -1348,17 +1453,18 @@ mod tests {
         .unwrap();
         for sql in [
             "PRAGMA journal_mode=WAL",
-            // 実測（2026-10-06）の DriveFS のスキーマから使う列だけを抜いたもの。
+            // Only the columns in use, taken from the measured (2026-10-06) DriveFS schema.
             "CREATE TABLE media (media_id TEXT PRIMARY KEY, last_mount_point TEXT NOT NULL, \
              fs_type INTEGER NOT NULL, ignored BOOL NOT NULL)",
             "CREATE TABLE roots (root_id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, \
              title TEXT NOT NULL, last_seen_absolute_path TEXT NOT NULL)",
-            // 実測（2026-10-10）の形。ストリーミングの仮想ドライブ `G:` は起動ごとに media 行が増え、
-            // fs_type は起動直後の 10 と、その後 OS の FAT32 で上書きされた 2 が混在する。実測では
-            // どちらにも root は載らないが、`stream-new` の root は「SQL が fs_type を見ない」ことの
-            // 表明として置く（`<> 10` を戻すと落ちる。#2546）。`usb` は「マイパソコン」でバックアップ
-            // する exFAT の USB（fs_type 2・ignored 0）で、4 に限定すると落ちる。
-            // `ignored`: 実測（2026-10-09）で pCloud の `P:\` が fs_type 2・ignored 1 で登録されていた。
+            // The measured (2026-10-10) shape. The streaming virtual drive `G:` adds a media row at
+            // every launch, and fs_type is a mix of the 10 right after launch and the 2 that the
+            // OS's FAT32 overwrote afterwards. In measurement no root is listed on either, but the
+            // root of `stream-new` is placed as an assertion that "the SQL does not look at
+            // fs_type" (it fails if `<> 10` is put back; #2546). `usb` is an exFAT USB backed up
+            // with `マイパソコン` (fs_type 2, ignored 0), and it fails if restricted to 4. `ignored`: In
+            // measurement (2026-10-09), pCloud's `P:\` was registered with fs_type 2 and ignored 1.
             "INSERT INTO media VALUES ('local', 'C:\\', 4, 0), ('stream-old', 'G:\\', 2, 0), \
              ('stream-new', 'G:\\', 10, 0), ('usb', 'E:\\', 2, 0), ('ignored', 'P:\\', 2, 1)",
             "INSERT INTO roots (media_id, title, last_seen_absolute_path) VALUES \
@@ -1372,7 +1478,7 @@ mod tests {
         }
         assert!(
             dir.path().join("root_preference_sqlite.db-wal").exists(),
-            "WAL になっていない"
+            "it is not in WAL mode"
         );
         let expected = vec![
             row("マイドライブ", r"C:\Users\a\マイドライブ"),
@@ -1383,16 +1489,17 @@ mod tests {
         assert_eq!(
             read_google_drive_rows(&db),
             expected,
-            "書き手が開いている間"
+            "while the writer is open"
         );
-        // DriveFS の終了後（`-wal` / `-shm` が片付いた状態）でも読める。
+        // It can be read even after DriveFS exits (with `-wal` / `-shm` cleaned up).
         drop(writer);
         assert!(!dir.path().join("root_preference_sqlite.db-wal").exists());
-        assert_eq!(read_google_drive_rows(&db), expected, "書き手が閉じた後");
+        assert_eq!(read_google_drive_rows(&db), expected, "after writer closed");
     }
 
-    /// `media` に `ignored` 列が無い（形の違う）DB は、除外条件を落として読み直さず空にする。
-    /// 読み直すと、同じ失敗（`None`）を返す書き込み中の BUSY でも無視したメディアの root が出てしまう。
+    /// A DB whose `media` has no `ignored` column (a different shape) becomes empty, without being
+    /// reread with the exclusion condition dropped. If it were reread, the root of an ignored media
+    /// would appear even on a BUSY during a write that returns the same failure (`None`).
     #[test]
     fn read_google_drive_rows_without_ignored_column_is_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -1425,7 +1532,7 @@ mod tests {
         let garbage = dir.path().join("garbage.db");
         std::fs::write(&garbage, b"not a sqlite database at all, just bytes").unwrap();
         assert!(read_google_drive_rows(&garbage).is_empty());
-        // 表の無い（形の違う）DB も空。
+        // A DB without the table (a different shape) is also empty.
         let other = dir.path().join("other.db");
         let w = winsqlite::Db::open(
             &other,
@@ -1438,7 +1545,8 @@ mod tests {
         assert!(read_google_drive_rows(&other).is_empty());
     }
 
-    /// 本体は版フォルダーの下。フォルダーだけ残っている（アンインストール後）なら未導入。
+    /// The main executable is under a version folder. If only the folder remains (after
+    /// uninstall), it is not installed.
     #[test]
     fn google_drive_installed_requires_versioned_exe() {
         let root = tempfile::tempdir().unwrap();
@@ -1449,14 +1557,14 @@ mod tests {
         let roots = [root.path().to_path_buf()];
         assert!(
             !google_drive_installed(&roots),
-            "版フォルダー外の exe は数えない"
+            "an exe outside the version folder is not counted"
         );
         std::fs::write(ver.join("GoogleDriveFS.exe"), b"").unwrap();
         assert!(google_drive_installed(&roots));
         assert!(!google_drive_installed(&[]));
     }
 
-    /// 実測の形（Box Drive 2.54・サインイン中）。
+    /// The measured shape (Box Drive 2.54, signed in).
     #[test]
     fn box_drive_folder_reads_path_when_installed_and_logged_in() {
         assert_eq!(
@@ -1466,11 +1574,12 @@ mod tests {
         assert_eq!(
             box_drive_folder(Some(r" D:\Box ".into()), None, true),
             Some(folder("Box", r"D:\Box")),
-            "サインイン状態の値が無い版でも出す"
+            "shown even on a version without the sign-in state value"
         );
     }
 
-    /// アンインストール後に設定だけ残った・サインアウト中・パスが無いときは出さない。
+    /// Not shown when only the settings remained after uninstall, when signed out, or when there is
+    /// no path.
     #[test]
     fn box_drive_folder_skips_uninstalled_or_logged_out() {
         let p = || Some(r"C:\Users\a\Box".to_string());
@@ -1489,7 +1598,7 @@ mod tests {
         assert_eq!(
             box_drive_folder(Some(r"\\?\UNC\srv\share\Box".into()), Some(1), true),
             Some(folder("Box", r"\\srv\share\Box")),
-            "UNC は相対パスでなく UNC に戻す（ネットワーク判定で落ちる形）"
+            "UNC goes back to UNC, not a relative path (the form the network check rejects)"
         );
     }
 
@@ -1510,7 +1619,8 @@ mod tests {
         assert!(box_drive_installed(None, &pfs));
     }
 
-    /// Cloud Files 版へ切り替わって SyncRootManager にも載ったとき、二重に出さない。
+    /// When it switches to the Cloud Files version and is also listed in SyncRootManager, it is not
+    /// shown twice.
     #[test]
     fn merge_dedupes_box_against_sync_root_manager() {
         let merged = merge_synced_folders(
@@ -1529,18 +1639,20 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// 実測（2026-10-09）の `Logged`: 稼働中はサインイン `"True"`・サインアウト `"False"` で、
-    /// DB は見ない（排他ロック越しの読み取りは WAL を見ないため）。
+    /// The measured (2026-10-09) `Logged`: while running, signed in is `"True"` and signed out is
+    /// `"False"`, and the DB is not looked at (a read through the exclusive lock does not see the
+    /// WAL).
     #[test]
     fn pcloud_signed_in_trusts_logged_while_running() {
-        let must_not_read = || panic!("稼働中に DB を読んだ");
+        let must_not_read = || panic!("the DB was read while running");
         assert!(pcloud_signed_in(Some("True"), must_not_read));
         assert!(!pcloud_signed_in(Some("False"), must_not_read));
         assert!(!pcloud_signed_in(Some(" false "), must_not_read));
     }
 
-    /// 終了後は、サインイン中から終了してもサインアウト後に終了しても `Logged` は `""`（実測）。
-    /// そのときは DB に残る認証の有無で決める。値が無い版も同じ扱い。
+    /// After exit, `Logged` is `""` whether it exited while signed in or after signing out
+    /// (measured). In that case it is decided by whether the authentication remains in the DB. A
+    /// version without the value is treated the same way.
     #[test]
     fn pcloud_signed_in_falls_back_to_db_auth_after_exit() {
         for logged in [Some(""), None] {
@@ -1571,7 +1683,8 @@ mod tests {
         );
     }
 
-    /// `#` `?` `%` を素で書くと URI の区切りになり、別のファイルを開く（または開けない）。
+    /// Writing `#` `?` `%` as they are makes them URI delimiters and opens a different file (or
+    /// fails to open).
     #[test]
     fn immutable_uri_escapes_special_characters() {
         assert_eq!(
@@ -1590,9 +1703,11 @@ mod tests {
         assert_eq!(winsqlite::immutable_uri(Path::new(r"data.db")), None);
     }
 
-    /// pCloud の稼働中の形（実測）: 書き手が排他ロック・WAL で DB を握ったままでも、待たずに読める。
-    /// 置き場所に特殊文字を含めて、URI の組み立てが実際に同じファイルを開くことも確かめる
-    /// （`?` は Windows のファイル名に使えないので、その符号化は純関数のテストだけで見る）。
+    /// The shape while pCloud is running (measured): even when the writer keeps holding the DB with
+    /// an exclusive lock and WAL, it can be read without waiting. The location includes special
+    /// characters, to also confirm that the URI construction actually opens the same file (`?`
+    /// cannot be used in a Windows file name, so its encoding is checked only by the pure function
+    /// test).
     #[test]
     fn read_pcloud_rows_reads_through_exclusive_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -1604,7 +1719,7 @@ mod tests {
             let w = winsqlite::Db::open(&db, flags, 1000).unwrap();
             for sql in [
                 "PRAGMA journal_mode=WAL",
-                // 実測（2026-10-09）の pCloud のスキーマ（外部キーは除く）。
+                // The measured (2026-10-09) pCloud schema (foreign keys excluded).
                 "CREATE TABLE syncfolder (id INTEGER PRIMARY KEY, folderid INTEGER, \
                  localpath VARCHAR(4096), synctype INTEGER, flags INTEGER, inode INTEGER, \
                  deviceid INTEGER)",
@@ -1617,28 +1732,33 @@ mod tests {
             }
         }
         let expected = paths(&[r"C:\tmp\pcloudsynctest", r"\\?\D:\Photos"]);
-        assert_eq!(read_pcloud_rows(&db), expected, "書き手が居ないとき");
+        assert_eq!(read_pcloud_rows(&db), expected, "when there is no writer");
 
         let writer = winsqlite::Db::open(&db, flags, 1000).unwrap();
         assert!(writer.exec("PRAGMA locking_mode=EXCLUSIVE"));
         assert!(writer.exec("UPDATE syncfolder SET flags = 1"));
         let normal = winsqlite::Db::open(&db, winsqlite::SQLITE_OPEN_READONLY, 0)
             .and_then(|d| d.query_text_rows(PCLOUD_SYNC_SQL, 1));
-        assert_eq!(normal, None, "排他ロックが効いていない（前提が崩れた）");
+        assert_eq!(
+            normal, None,
+            "the exclusive lock is not in effect (the premise broke)"
+        );
 
-        // 上限は既存の待ち（`GOOGLE_DRIVE_BUSY_MS` = 200ms）を流用する退行を捕まえられる値にする。
-        // 待たない実装では数 ms で戻る。
+        // The upper limit is a value that can catch a regression that reuses the existing wait
+        // (`GOOGLE_DRIVE_BUSY_MS` = 200ms). An implementation that does not wait returns in a few
+        // ms.
         let started = std::time::Instant::now();
-        assert_eq!(read_pcloud_rows(&db), expected, "排他ロック中");
-        assert!(pcloud_db_has_auth(&db), "排他ロック中");
+        assert_eq!(read_pcloud_rows(&db), expected, "under the exclusive lock");
+        assert!(pcloud_db_has_auth(&db), "under the exclusive lock");
         assert!(
             started.elapsed() < std::time::Duration::from_millis(150),
-            "ロックを待っている: {:?}",
+            "it is waiting for the lock: {:?}",
             started.elapsed()
         );
     }
 
-    /// サインアウトで `auth` が消えた DB（実測。`userid` などは残る）、空の `auth`、表の無い DB は偽。
+    /// A DB whose `auth` vanished on sign-out (measured; `userid` etc. remain), an empty `auth`,
+    /// and a DB without the table are false.
     #[test]
     fn pcloud_db_has_auth_requires_non_empty_auth() {
         let dir = tempfile::tempdir().unwrap();
@@ -1701,7 +1821,7 @@ mod tests {
 
     const MEGA_EXE: &str = r"C:\Users\a\AppData\Local\MEGAsync\MEGAsync.exe";
 
-    /// 実測の形（MEGA Desktop App 6.7.0・既定の同期 `MEGA`）。
+    /// The measured shape (MEGA Desktop App 6.7.0, the default sync `MEGA`).
     fn mega_entry(name: Option<&str>, target: &str) -> MegaPaneEntry {
         MegaPaneEntry {
             ns_default: Some("MEGA".into()),
@@ -1711,7 +1831,8 @@ mod tests {
         }
     }
 
-    /// 同期 1 組ごとの登録を全部拾い、既定の `MEGA` は `MEGA`、他は `MEGA - <名前>` にする。
+    /// Picks up the registration of every sync pair, making the default `MEGA` into `MEGA` and the
+    /// others into `MEGA - <name>`.
     #[test]
     fn mega_folders_reads_each_sync_entry() {
         let got = mega_folders(
@@ -1730,7 +1851,8 @@ mod tests {
         );
     }
 
-    /// 他アプリの委譲フォルダー・本体が消えた残骸・壊れた登録は出さない。
+    /// Other apps' delegate folders, leftovers after the main executable is gone, and broken
+    /// registrations are not shown.
     #[test]
     fn mega_folders_skips_foreign_or_broken_entries() {
         let ok = || mega_entry(Some("MEGA"), r"C:\Users\a\Documents\MEGA");
@@ -1763,7 +1885,7 @@ mod tests {
         assert_eq!(
             mega_folders(vec![ok()], |_| false),
             vec![],
-            "本体が無ければ（アンインストール後の残骸）出さない"
+            "not shown if the main executable is absent (a leftover after uninstall)"
         );
         let mut seen = Vec::new();
         mega_folders(vec![ok()], |p| {
@@ -1773,7 +1895,7 @@ mod tests {
         assert_eq!(
             seen,
             vec![PathBuf::from(MEGA_EXE)],
-            "確かめるのはアイコンの本体"
+            "what is checked is the main executable of the icon"
         );
     }
 
@@ -1786,16 +1908,17 @@ mod tests {
         assert_eq!(
             mega_folders(vec![mega_entry(None, r"E:\")], |_| true),
             vec![folder(r"MEGA - E:\", r"E:\")],
-            "ドライブ直下はパスそのもの"
+            "directly under a drive it is the path itself"
         );
         assert_eq!(
             mega_folders(vec![mega_entry(Some("mega"), r"D:\m")], |_| true),
             vec![folder("MEGA", r"D:\m")],
-            "既定名の判定は大小無視"
+            "the default-name check is case-insensitive"
         );
     }
 
-    /// `DefaultIcon` が引用符・アイコン番号付きで書かれても本体を見つける（版で書き方が変わりうる）。
+    /// The main executable is found even when `DefaultIcon` is written with quotes and an icon
+    /// number (the notation can change by version).
     #[test]
     fn mega_folders_accepts_quoted_icon_with_index() {
         for icon in [
@@ -1819,7 +1942,7 @@ mod tests {
         }
     }
 
-    /// 実測（6.7.0）のサインイン中・サインインしたまま終了の形。
+    /// The measured (6.7.0) shape while signed in and when closed while still signed in.
     #[test]
     fn mega_signed_in_when_session_status_cache_exists() {
         let names = [
@@ -1835,11 +1958,12 @@ mod tests {
                 "megaclient_statecache17_prefs.db",
                 "MEGACLIENT_STATECACHE17_STATUS_x.DB"
             ]),
-            "形式の番号と大小によらない"
+            "independent of the format number and case"
         );
     }
 
-    /// 実測のサインアウト後（稼働中・終了後とも）の形。同期の状態の DB は残るが `status_` は無い。
+    /// The measured shape after sign-out (both while running and after exit). The sync state DB
+    /// remains but there is no `status_`.
     #[test]
     fn mega_signed_out_when_only_prefs_remain() {
         let names = [
@@ -1855,7 +1979,7 @@ mod tests {
                 "megaclient_statecache16_prefs.db",
                 "megaclient_statecache16_status_x.db-wal"
             ]),
-            "WAL だけでは数えない"
+            "a WAL alone is not counted"
         );
         assert!(
             !mega_signed_in(&[
@@ -1863,11 +1987,12 @@ mod tests {
                 "megaclient_statecache16_ab_status_cd.db",
                 "megaclient_statecache16_x_prefs.db",
             ]),
-            "セッション名の中の `_status_` / `_prefs` は数えない（位置は番号の直後で固定）"
+            "`_status_` / `_prefs` inside a session name are not counted (position fixed after the number)"
         );
     }
 
-    /// データフォルダーが無い・読めない・形式が変わって見分けられないときは隠さない。
+    /// It is not hidden when the data folder is absent, cannot be read, or cannot be told because
+    /// the format changed.
     #[test]
     fn mega_signed_in_when_undecidable() {
         assert!(mega_signed_in::<&str>(&[]));

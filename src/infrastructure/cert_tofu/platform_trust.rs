@@ -1,22 +1,26 @@
-//! 提示されたサーバー証明書チェーンを **Windows の証明書ストア**で検証する（#1035）。
+//! Verifies the presented server certificate chain with the **Windows certificate store** (#1035).
 //!
-//! 本プロジェクトの TLS 検証は指紋 TOFU（親モジュール [`crate::infrastructure::cert_tofu`]）
-//! だけで、公的 CA チェーンもホスト名も見ない。それは自己署名の NAS へ繋ぐためには正しいが、
-//! 「この接続を**外部アプリ**（デスクトップ Office）へ引き渡してよいか」の判断には足りない。
-//! Office は NextFiler の TOFU 判断を知らず schannel で検証をやり直すため、こちらが繋がって
-//! いても向こうは TLS ハンドシェイクで切る。しかも `ShellExecuteW` は URI を渡した時点で成功を
-//! 返すので、**失敗を検出してフォールバックできない**（空の Office が起動して終わる）。
+//! This project's TLS verification is fingerprint TOFU alone (the parent module
+//! [`crate::infrastructure::cert_tofu`]) and looks at neither the public CA chain nor the host
+//! name. That is right for connecting to a self-signed NAS, but it is not enough to decide "may
+//! this connection be handed to an **external app** (desktop Office)". Office does not know
+//! NextFiler's TOFU decision and redoes verification with schannel, so even when we are connected,
+//! it drops the TLS handshake. Moreover, `ShellExecuteW` returns success at the moment the URI is
+//! passed, so **the failure cannot be detected and a fallback cannot be taken** (an empty Office
+//! launches and that is the end).
 //!
-//! そこで「Office / schannel と**同じ** Windows 証明書ストアで検証できる証明書か」を
-//! ハンドシェイク中に判定し、[`CapturedCert`](super::CapturedCert) へ持たせる。判定できる接続に
-//! 限って Office 直リンクを出す（[`WebDavFileSystem`](crate::infrastructure::webdav_filesystem)）。
+//! So whether "it is a certificate that can be verified by the **same** Windows certificate store
+//! as Office / schannel" is decided during the handshake and carried in
+//! [`CapturedCert`](super::CapturedCert). A direct Office link is shown only for connections where
+//! this can be decided ([`WebDavFileSystem`](crate::infrastructure::webdav_filesystem)).
 //!
-//! # 構成
+//! # Structure
 //!
-//! - [`ChainVerifier`] — DER チェーンとホスト名だけを受ける抽象。呼び出し側（rustls の検証器）は
-//!   Win32 を知らずに済み、テストは偽実装を挿せる。
-//! - [`WindowsChainVerifier`] — crypt32（`CertGetCertificateChain` +
-//!   `CertVerifyCertificateChainPolicy`）による実装。Win32 依存はこの型の中だけに閉じる。
+//! - [`ChainVerifier`] — an abstraction that receives only the DER chain and the host name. The
+//!   caller (rustls's verifier) can stay ignorant of Win32, and tests can plug in a fake
+//!   implementation.
+//! - [`WindowsChainVerifier`] — the implementation with crypt32 (`CertGetCertificateChain` +
+//!   `CertVerifyCertificateChainPolicy`). The Win32 dependency is confined within this type.
 
 use std::fmt::Debug;
 use std::ptr::null_mut;
@@ -36,18 +40,20 @@ use windows::Win32::Security::Cryptography::{
 };
 use windows_core::{PCSTR, PSTR, PWSTR};
 
-/// サーバー証明書チェーンを OS の信頼設定で検証する抽象。
+/// An abstraction that verifies a server certificate chain with the OS's trust settings.
 ///
-/// 引数は DER のリーフ ＋ 中間証明書（サーバーが提示した順）とホスト名だけで、rustls にも
-/// Win32 にも依存しない。真を返すのは「**外部アプリへ引き渡しても向こうが同じ判断をする**」と
-/// 言い切れるときだけで、判定できなければ偽に倒す（安全側 ＝ ブラウザー経路）。
+/// The arguments are only the DER leaf + intermediate certificates (in the order the server
+/// presented them) and the host name, and it depends on neither rustls nor Win32. It returns true
+/// only when it can be asserted that "**even if handed to an external app, the app will make the
+/// same decision**", and if it cannot decide, it falls to false (the safe side = the browser
+/// route).
 pub trait ChainVerifier: Debug + Send + Sync {
-    /// `chain[0]` をリーフ、以降を中間証明書として、`host` 向けのサーバー証明書として
-    /// 検証できるかを返す。
+    /// Returns whether, taking `chain[0]` as the leaf and the rest as intermediate certificates, it
+    /// can be verified as a server certificate for `host`.
     fn is_trusted(&self, chain: &[&[u8]], host: &str) -> bool;
 }
 
-/// Windows 証明書ストア（crypt32）でチェーンを検証する [`ChainVerifier`]。
+/// A [`ChainVerifier`] that verifies the chain with the Windows certificate store (crypt32).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsChainVerifier;
 
@@ -56,7 +62,8 @@ impl ChainVerifier for WindowsChainVerifier {
         match verify_chain(chain, Some(host)) {
             Ok(()) => true,
             Err(reason) => {
-                // 失敗は日常（自己署名の NAS が典型）。接続自体は TOFU で成立するため警告にしない。
+                // Failure is routine (a self-signed NAS is typical). The connection itself holds
+                // via TOFU, so it is not made a warning.
                 log::debug!("certificate chain is not trusted by Windows for {host}: {reason}");
                 false
             }
@@ -64,7 +71,7 @@ impl ChainVerifier for WindowsChainVerifier {
     }
 }
 
-/// `CertCreateCertificateContext` で作った証明書コンテキストの寿命管理。
+/// Lifetime management of a certificate context made with `CertCreateCertificateContext`.
 struct CertContextGuard(*mut CERT_CONTEXT);
 
 impl Drop for CertContextGuard {
@@ -75,7 +82,7 @@ impl Drop for CertContextGuard {
     }
 }
 
-/// `CertOpenStore` で開いたストアの寿命管理。
+/// Lifetime management of a store opened with `CertOpenStore`.
 struct CertStoreGuard(HCERTSTORE);
 
 impl Drop for CertStoreGuard {
@@ -86,7 +93,7 @@ impl Drop for CertStoreGuard {
     }
 }
 
-/// `CertGetCertificateChain` が構築したチェーンコンテキストの寿命管理。
+/// Lifetime management of the chain context built by `CertGetCertificateChain`.
 struct CertChainGuard(*mut CERT_CHAIN_CONTEXT);
 
 impl Drop for CertChainGuard {
@@ -95,49 +102,56 @@ impl Drop for CertChainGuard {
     }
 }
 
-/// 末尾に NUL を足した UTF-16 バッファへ変換する（`PWSTR` 用）。
+/// Converts to a UTF-16 buffer with a NUL appended at the end (for `PWSTR`).
 fn to_wide_nul(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// チェーンを構築して信頼ポリシーを適用する。成功なら `Ok(())`、それ以外は理由を返す。
+/// Builds the chain and applies the trust policy. `Ok(())` on success, otherwise returns the
+/// reason.
 ///
-/// `server_name` に `Some` を渡すと SSL ポリシー（`CERT_CHAIN_POLICY_SSL` ＋ `AUTHTYPE_SERVER`）で
-/// **ホスト名も照合する** — 指紋 TOFU は名前を一切見ないため、「Windows 的には有効だが別ホスト
-/// 向け」の証明書をここで落とさないと、Office へ渡してから無音で失敗する。`None` は連鎖検証
-/// だけの `CERT_CHAIN_POLICY_BASE`（名前照合を切り離してテストするための入口で、本番は常に
-/// `Some`）。
+/// Passing `Some` for `server_name` **also checks the host name** with the SSL policy
+/// (`CERT_CHAIN_POLICY_SSL` + `AUTHTYPE_SERVER`) — fingerprint TOFU looks at the name not at all,
+/// so unless a certificate that is "valid for Windows but for another host" is rejected here, it
+/// fails silently after being handed to Office. `None` is `CERT_CHAIN_POLICY_BASE`, which only
+/// validates the chain (an entry point for testing with the name check separated; production is
+/// always `Some`).
 ///
-/// # 用途（EKU）の要求
+/// # Requiring a usage (EKU)
 ///
-/// `RequestedUsage` に **TLS サーバー認証**（`szOID_PKIX_KP_SERVER_AUTH`）を指定する。
-/// 指定しないと用途で絞り込まれず、schannel が拒む「信頼 CA が発行しているが serverAuth では
-/// 使えない証明書」まで通してしまい、こちらだけ真になって Office 側で無音の失敗になる。
+/// `RequestedUsage` specifies **TLS server authentication** (`szOID_PKIX_KP_SERVER_AUTH`). Without
+/// it, nothing is narrowed by usage, and even a "certificate issued by a trusted CA but not usable
+/// for serverAuth", which schannel refuses, gets through; only this side would be true, and it
+/// would fail silently on the Office side.
 ///
-/// # ネットワークへ出ない
+/// # Does not go out to the network
 ///
-/// `CERT_CHAIN_DISABLE_AIA` で不足中間証明書の取得を抑止し、失効確認は
-/// `CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY` ＝ **キャッシュ済みの情報だけ**で行う。判定は
-/// ハンドシェイク中に走るため、ここで外向きの取得を始めると接続がその分待たされる。
-/// 中間証明書を送らないサーバーは「検証できない」と出るが、その帰結はブラウザー経路への
-/// フォールバックなので安全側に倒れる。
+/// `CERT_CHAIN_DISABLE_AIA` suppresses fetching missing intermediate certificates, and the
+/// revocation check is done with `CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY` = **only the cached
+/// information**. The decision runs during the handshake, so starting an outbound fetch here would
+/// make the connection wait that long. A server that does not send intermediate certificates gets
+/// "cannot be verified", but the consequence is a fallback to the browser route, so it falls to the
+/// safe side.
 ///
-/// 失効の扱いは非対称にする — **失効済みと分かっているものは落とし、不明は通す**
-/// （`CERT_CHAIN_POLICY_IGNORE_*_REV_UNKNOWN_FLAG`）。取りに行かない以上「不明」は普通に起こる
-/// ので、それを失敗にすると正常な証明書までブラウザー経路へ落ちて機能が死ぬ。一方でキャッシュ上
-/// 失効済みと分かっているものを通すと、schannel は拒むのにこちらは真 ＝ 避けたい偽陽性になる。
+/// Revocation is handled asymmetrically — **those known to be revoked are rejected, and unknown
+/// ones are passed** (`CERT_CHAIN_POLICY_IGNORE_*_REV_UNKNOWN_FLAG`). Since we do not go to fetch,
+/// "unknown" happens routinely, and making that a failure would drop even normal certificates to
+/// the browser route and kill the feature. On the other hand, passing one known from the cache to
+/// be revoked would be a false positive to avoid, where schannel refuses but this side is true.
 fn verify_chain(chain: &[&[u8]], server_name: Option<&str>) -> Result<(), String> {
     verify_chain_with(chain, server_name, szOID_PKIX_KP_SERVER_AUTH, None)
 }
 
-/// [`verify_chain`] の本体。
+/// The body of [`verify_chain`].
 ///
-/// テストのために 2 つだけ差し替えられるようにしてある（本番は前者が
-/// `szOID_PKIX_KP_SERVER_AUTH`、後者が `None` ＝ 既定のチェーンエンジン ＝ マシンの信頼設定）:
+/// Only two things can be swapped out, for tests (in production the former is
+/// `szOID_PKIX_KP_SERVER_AUTH` and the latter is `None` = the default chain engine = the machine's
+/// trust settings):
 ///
-/// - `usage_oid` — 要求する用途（EKU）。用途で確かに絞れていることを確かめる
-/// - `engine` — チェーンエンジン。信頼ルートを差し替えた専用エンジンを渡せば、**マシンの
-///   証明書ストアを一切変更せずに**「信頼できる CA が発行した証明書」側を検証できる
+/// - `usage_oid` — the requested usage (EKU). Confirms that it really is narrowed by usage
+/// - `engine` — the chain engine. If a dedicated engine with its trusted roots swapped is passed,
+///   the "certificate issued by a trusted CA" side can be verified **without changing the machine's
+///   certificate store at all**
 fn verify_chain_with(
     chain: &[&[u8]],
     server_name: Option<&str>,
@@ -158,7 +172,8 @@ fn verify_chain_with(
         }
         let leaf_context = CertContextGuard(leaf_context);
 
-        // 中間証明書は一時メモリストアへ入れ、チェーン構築の追加ストアとして渡す。
+        // Put the intermediate certificates in a temporary memory store, and pass it as the
+        // additional store for building the chain.
         let store = CertOpenStore(
             CERT_STORE_PROV_MEMORY,
             X509_ASN_ENCODING,
@@ -179,7 +194,7 @@ fn verify_chain_with(
             .map_err(|e| format!("CertAddEncodedCertificateToStore failed: {e}"))?;
         }
 
-        // 要求する用途。`para` が指すのでチェーン構築まで生かしておく。
+        // The requested usage. `para` points at it, so keep it alive until the chain is built.
         let mut usages = [PSTR(usage_oid.0.cast_mut())];
         let para = CERT_CHAIN_PARA {
             cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
@@ -209,7 +224,8 @@ fn verify_chain_with(
         .map_err(|e| format!("CertGetCertificateChain failed: {e}"))?;
         let chain_context = CertChainGuard(chain_context);
 
-        // SSL ポリシーの追加パラメーター。`policy_para` が指すので検証まで生かしておく。
+        // The additional parameters of the SSL policy. `policy_para` points at them, so keep them
+        // alive until verification.
         let mut name = server_name.map(to_wide_nul).unwrap_or_default();
         let mut ssl_para = HTTPSPolicyCallbackData {
             Anonymous: HTTPSPolicyCallbackData_0 {
@@ -219,8 +235,8 @@ fn verify_chain_with(
             fdwChecks: 0,
             pwszServerName: PWSTR(name.as_mut_ptr()),
         };
-        // 失効「不明」だけを許す（取りに行かない以上ふつうに起こる）。失効済みと分かって
-        // いるものは通さない。
+        // Allow only revocation "unknown" (it happens routinely since we do not go to fetch). Those
+        // known to be revoked are not passed.
         let ignore_unknown_revocation = CERT_CHAIN_POLICY_IGNORE_END_REV_UNKNOWN_FLAG
             | CERT_CHAIN_POLICY_IGNORE_CA_REV_UNKNOWN_FLAG
             | CERT_CHAIN_POLICY_IGNORE_CTL_SIGNER_REV_UNKNOWN_FLAG
@@ -276,11 +292,13 @@ mod tests {
         CertEnumCertificatesInStore, CertFreeCertificateChainEngine, CertOpenSystemStoreW,
     };
 
-    /// 自己署名証明書（CN / SAN = `nextfiler-selfsigned.invalid`、有効期限 2120 年）の DER。
+    /// The DER of a self-signed certificate (CN / SAN = `nextfiler-selfsigned.invalid`, valid until
+    /// the year 2120).
     ///
-    /// どの CA にも連なっていないため Windows では**常に**検証できない。期限切れで結果が
-    /// 変わらないよう遠い将来まで有効なものを固定値で置く（生成には秘密鍵が要り、実行時に
-    /// 作ると鍵生成のぶんテストが遅くなる）。
+    /// It is not chained to any CA, so it **can never** be verified on Windows. So that the result
+    /// does not change by expiry, one valid far into the future is placed as a fixed value
+    /// (generating one needs a private key, and doing it at run time would slow the test by the key
+    /// generation).
     const SELF_SIGNED_DER_BASE64: &str = concat!(
         "MIIC/jCCAeagAwIBAgIJAIcx8KcwNjp+MA0GCSqGSIb3DQEBCwUAMCcxJTAjBgNVBAMTHG5leHRmaWxlci1zZWxmc2ln",
         "bmVkLmludmFsaWQwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMCcxJTAjBgNVBAMTHG5leHRmaWxlci1z",
@@ -304,11 +322,12 @@ mod tests {
             .expect("fixture is valid base64")
     }
 
-    /// マシンの信頼ルートストアの証明書を DER で列挙する。
+    /// Enumerates the certificates of the machine's trusted root store as DER.
     ///
-    /// 空（＝ストアを開けない／1 件も読めない）のときは信頼できる証明書を使うテストを
-    /// スキップする。サンドボックス下のテストプロセスからは列挙結果が空になることがあり、
-    /// それは実装の欠陥ではないため失敗にしない。
+    /// When it is empty (= the store cannot be opened / not a single one can be read), tests that
+    /// use a trusted certificate are skipped. From a test process under a sandbox the enumeration
+    /// result can be empty, and that is not a defect in the implementation, so it is not made a
+    /// failure.
     pub(super) fn all_root_ders() -> Vec<Vec<u8>> {
         let mut ders = Vec::new();
         unsafe {
@@ -331,44 +350,49 @@ mod tests {
         ders
     }
 
-    /// 信頼ルートストアから、単体で連鎖検証を通せる証明書を 1 つ探す。
+    /// Finds, in the trusted root store, one certificate that passes chain verification on its own.
     ///
-    /// ルート証明書はそれ自身が信頼の起点なので、リーフとして渡してもチェーンは成立する。
-    /// 期限切れ・用途制限付きのルートも混ざっているため、**最初に通ったもの**を採る。
+    /// A root certificate is itself the origin of trust, so the chain holds even when it is passed
+    /// as a leaf. Expired roots and roots with usage restrictions are mixed in, so **the first one
+    /// that passes** is taken.
     pub(super) fn a_trusted_root_der() -> Option<Vec<u8>> {
         all_root_ders()
             .into_iter()
             .find(|der| verify_chain(&[der], None).is_ok())
     }
 
-    /// 信頼できる証明書が要るテストの前置き。ストアが空の環境ではスキップする。
+    /// The prefix of tests that need a trusted certificate. Skipped in an environment where the
+    /// store is empty.
     fn trusted_root_or_skip() -> Option<Vec<u8>> {
         if all_root_ders().is_empty() {
-            eprintln!("信頼ルートストアを列挙できない環境のためスキップする");
+            eprintln!("skipping because this environment cannot enumerate the trusted root store");
             return None;
         }
-        Some(a_trusted_root_der().expect("信頼ルートストアに検証できる証明書が 1 つも無い"))
+        Some(a_trusted_root_der().expect("the trusted root store has no verifiable certificate"))
     }
 
     #[test]
     fn test_self_signed_certificate_is_not_trusted() {
-        // 自己署名 ＝ #1030 で「Office が TLS ハンドシェイクで切る」ことを実機確認した構成。
-        // ここが真になると空の Office が起動して終わる経路が復活してしまう。
+        // Self-signed = the configuration for which #1030 confirmed on a real machine that "Office
+        // drops the TLS handshake". If this becomes true, the route where an empty Office launches
+        // and that is the end comes back.
         let der = self_signed_der();
         assert!(verify_chain(&[&der], Some(SELF_SIGNED_HOST)).is_err());
-        // ホスト名は合っている（SAN 一致）。落ちる理由は連鎖検証の側であることを押さえる。
+        // The host name matches (the SAN matches). Pins down that the reason for failing is on the
+        // chain verification side.
         assert!(verify_chain(&[&der], None).is_err());
         assert!(!WindowsChainVerifier.is_trusted(&[&der], SELF_SIGNED_HOST));
     }
 
     #[test]
     fn test_trusted_root_certificate_is_trusted() {
-        // 「信頼できる証明書」側。マシンの信頼ルートを借りて、検証が通る経路が実在することを
-        // 確かめる（固定値の証明書では失効・期限でいつか必ず壊れる）。
+        // The "trustworthy certificate" side. Borrows the machine's trusted roots to confirm that a
+        // route where verification passes really exists (a fixed-value certificate would always
+        // break someday through revocation or expiry).
         //
-        // 失効確認をキャッシュ限定で有効にしている（＝ほとんどの証明書で「不明」になる）ため、
-        // ここが通ることは「不明を失敗にしていない」ことの担保も兼ねる。倒すと正常な証明書まで
-        // ブラウザー経路へ落ちて機能が死ぬ。
+        // Revocation checking is enabled with the cache only (= "unknown" for most certificates),
+        // so this passing also guarantees that "unknown is not made a failure". If it were, even
+        // normal certificates would fall to the browser route and the feature would die.
         let Some(der) = trusted_root_or_skip() else {
             return;
         };
@@ -377,8 +401,9 @@ mod tests {
 
     #[test]
     fn test_host_name_mismatch_is_not_trusted() {
-        // 指紋 TOFU は名前を見ないので、名前照合はここでしか効かない。信頼ルートは
-        // サーバー証明書ではないため、SSL ポリシーを通せばホスト名で必ず落ちる。
+        // Fingerprint TOFU does not look at the name, so the name check works only here. A trusted
+        // root is not a server certificate, so passing it through the SSL policy always fails on
+        // the host name.
         let Some(der) = trusted_root_or_skip() else {
             return;
         };
@@ -386,13 +411,13 @@ mod tests {
         assert!(verify_chain(&[&der], Some("nas.example.invalid")).is_err());
     }
 
-    // ─── 信頼ストアを触らずに「信頼できる CA が発行した証明書」を検証する ──────
+    // ─── Verify a "certificate issued by a trusted CA" without touching the trust store ──────
     //
-    // 専用のチェーンエンジン（`hExclusiveRoot`）に固定値の CA だけを信頼ルートとして与える。
-    // マシンの証明書ストアを一切変更せずに済むので CI でも回り、実運用の HTTPS
-    // （CA → リーフの 2 段・SAN・EKU serverAuth）と同じ形を通せる。
+    // A dedicated chain engine (`hExclusiveRoot`) is given only the fixed-value CA as its trusted
+    // root. It changes the machine's certificate store not at all, so it also runs in CI, and can
+    // pass the same shape as real-world HTTPS (two levels CA -> leaf, SAN, EKU serverAuth).
 
-    /// テスト用 CA（`CN=NextFiler Fixture CA`、有効期限 2126 年）の DER。
+    /// The DER of the test CA (`CN=NextFiler Fixture CA`, valid until the year 2126).
     const FIXTURE_CA_DER_BASE64: &str = concat!(
         "MIIDVDCCAjygAwIBAgIUNm31Z/0FxC2q0Z1AUibFfiCi9l0wDQYJKoZIhvcNAQELBQAwQTEdMBsGA1UEAwwUTmV4dEZpbGVy",
         "IEZpeHR1cmUgQ0ExIDAeBgNVBAoMF05leHRGaWxlciBUZXN0IEZpeHR1cmVzMCAXDTI2MDcyNjA3MjcyN1oYDzIxMjYwNzAy",
@@ -408,7 +433,8 @@ mod tests {
         "lBHLUauXvcJ+O8By5pakKElzCotDz3nL7i5v/o7/rMGVBBQse79IbJX9PSxWUBylDZ1W0ZsWNUwPKFdVkub19g==",
     );
 
-    /// 上の CA が発行したサーバー証明書（SAN `nextfiler-fixture.invalid`、EKU serverAuth）。
+    /// A server certificate issued by the CA above (SAN `nextfiler-fixture.invalid`, EKU
+    /// serverAuth).
     const FIXTURE_LEAF_DER_BASE64: &str = concat!(
         "MIIDtDCCApygAwIBAgIUcudpZce5TMR+LV5tm1UdKaTjk2IwDQYJKoZIhvcNAQELBQAwQTEdMBsGA1UEAwwUTmV4dEZpbGVy",
         "IEZpeHR1cmUgQ0ExIDAeBgNVBAoMF05leHRGaWxlciBUZXN0IEZpeHR1cmVzMCAXDTI2MDcyNjA3MjcyN1oYDzIxMjYwNzAy",
@@ -435,7 +461,7 @@ mod tests {
             .expect("fixture is valid base64")
     }
 
-    /// 固定値 CA だけを信頼ルートに持つチェーンエンジン。`Drop` で解放する。
+    /// A chain engine that has only the fixed-value CA as its trusted root. Released on `Drop`.
     struct FixtureEngine {
         engine: HCERTCHAINENGINE,
         _root_store: CertStoreGuard,
@@ -481,11 +507,12 @@ mod tests {
         }
     }
 
-    /// 信頼できる CA が発行したサーバー証明書は、ホスト名が一致すれば検証できる。
+    /// A server certificate issued by a trusted CA can be verified if the host name matches.
     ///
-    /// 本番と同じ条件（serverAuth 要求・キャッシュ限定の失効確認・SSL ポリシー）を一度に通す
-    /// 経路で、**「不明」な失効情報で正常な証明書まで落としていない**ことの担保でもある
-    /// （PR#1040 レビュー [P1] の対応で失効確認を有効にしたため）。
+    /// This is a route that passes the same conditions as production at once (a serverAuth
+    /// requirement, a cache-only revocation check, the SSL policy), and also guarantees that **even
+    /// normal certificates are not rejected because of "unknown" revocation information** (since
+    /// the revocation check was enabled in response to the PR#1040 review [P1]).
     #[test]
     fn test_ca_issued_certificate_is_trusted_for_its_host() {
         let engine = FixtureEngine::new();
@@ -501,7 +528,8 @@ mod tests {
         );
     }
 
-    /// 同じ証明書でもホスト名が違えば検証できない（指紋 TOFU は名前を見ないので、ここが唯一の砦）。
+    /// Even the same certificate cannot be verified if the host name differs (fingerprint TOFU does
+    /// not look at the name, so this is the only bastion).
     #[test]
     fn test_ca_issued_certificate_is_rejected_for_another_host() {
         let engine = FixtureEngine::new();
@@ -517,12 +545,14 @@ mod tests {
         );
     }
 
-    /// TLS サーバー認証に使えない証明書は、信頼できる CA のものでも検証できない（PR#1040
-    /// レビュー [P1]）。`RequestedUsage` を指定しないと用途で絞られず、schannel が拒むものまで
-    /// 真になり、Office 側だけが失敗して空の Office が残る。
+    /// A certificate that cannot be used for TLS server authentication cannot be verified even if
+    /// it is from a trusted CA (PR#1040 review [P1]). Without specifying `RequestedUsage`, nothing
+    /// is narrowed by usage, even what schannel refuses becomes true, and only the Office side
+    /// fails, leaving an empty Office.
     ///
-    /// 材料は同じ証明書（EKU は serverAuth のみ）で、**要求する用途だけ**を変える。ほかの条件は
-    /// 上のテストで通ると分かっているので、落ちる理由は用途だと言い切れる。
+    /// The material is the same certificate (EKU is serverAuth only), and **only the requested
+    /// usage** is changed. The other conditions are known to pass in the test above, so it can be
+    /// asserted that the reason for failing is the usage.
     #[test]
     fn test_certificate_not_valid_for_the_requested_usage_is_rejected() {
         let engine = FixtureEngine::new();
@@ -538,7 +568,8 @@ mod tests {
         );
     }
 
-    /// 自己署名は、その CA を信頼しているエンジンで見ても検証できない（連鎖しないため）。
+    /// A self-signed certificate cannot be verified even by an engine that trusts that CA (because
+    /// it does not chain).
     #[test]
     fn test_self_signed_is_rejected_even_by_the_fixture_engine() {
         let engine = FixtureEngine::new();
@@ -556,7 +587,8 @@ mod tests {
 
     #[test]
     fn test_malformed_and_empty_chains_are_not_trusted() {
-        // 証明書として解析できない入力・空チェーンでも panic せず「信頼しない」に倒す。
+        // Even input that cannot be parsed as a certificate, or an empty chain, does not panic and
+        // falls to "not trusted".
         let garbage = vec![0x30, 0x82, 0x00, 0x01];
         assert!(!WindowsChainVerifier.is_trusted(&[&garbage], "nas.example.invalid"));
         assert!(!WindowsChainVerifier.is_trusted(&[], "nas.example.invalid"));

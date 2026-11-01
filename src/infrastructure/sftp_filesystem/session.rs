@@ -1,11 +1,11 @@
-//! SSH 接続の確立と SFTP セッション（#539）。
+//! Establishing the SSH connection and the SFTP session (#539).
 //!
-//! russh でホストへ接続し、ホスト鍵を [`KnownHostsStore`] で検証（TOFU）してから
-//! パスワード／秘密鍵／SSH エージェント（#949）で認証し、`sftp` サブシステムを開いて
-//! [`russh_sftp::client::SftpSession`] を得る。すべて async のため、呼び出し側
-//! （[`super::provider::SftpProvider`]）が所有する tokio ランタイム上で `block_on`
-//! して同期の [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider)
-//! 契約へ橋渡しする。
+//! Connects to the host with russh, verifies the host key with [`KnownHostsStore`] (TOFU),
+//! authenticates with a password / private key / SSH agent (#949), and opens the `sftp` subsystem
+//! to obtain a [`russh_sftp::client::SftpSession`]. Everything is async, so the caller
+//! ([`super::provider::SftpProvider`]) runs `block_on` on the tokio runtime it owns to bridge to
+//! the synchronous
+//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) contract.
 
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
@@ -21,22 +21,24 @@ use std::io::ErrorKind;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// ホスト鍵の受理ポリシー。
+/// The acceptance policy for host keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HostKeyMode {
-    /// 記録済みかつ一致する鍵のみ受理する（通常接続）。
+    /// Accepts only a key that is recorded and matches (a normal connection).
     Strict,
-    /// どの鍵も受理し、提示鍵と評価結果を捕捉するだけにする（TOFU プローブ）。
+    /// Accepts any key and only captures the presented key and its evaluation result (the TOFU
+    /// probe).
     CaptureOnly,
 }
 
-/// russh のクライアントハンドラー。ホスト鍵検証を [`KnownHostsStore`] へ委ねる。
+/// The russh client handler. It delegates host key verification to [`KnownHostsStore`].
 pub(crate) struct ClientHandler {
     known_hosts: Arc<KnownHostsStore>,
     host: String,
     port: u16,
     mode: HostKeyMode,
-    /// 検証中に捕捉したサーバー提示鍵（接続後に呼び出し側が参照する）。
+    /// The server-presented key captured during verification (the caller refers to it after
+    /// connecting).
     captured: Arc<Mutex<Option<CapturedHostKey>>>,
 }
 
@@ -47,9 +49,10 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        // ホスト証明書は、クライアントが `Preferred::host_key_certificates` で証明書アルゴリズムを
-        // 提示したときにしか来ない（russh 0.64 の既定は空で、本体も設定しない）。信頼する CA の
-        // 仕組みを持たないので、届いても受理しない（TOFU は素の鍵の指紋で行う）。
+        // A host certificate comes only when the client offers certificate algorithms through
+        // `Preferred::host_key_certificates` (the default of russh 0.64 is empty, and this code
+        // does not set it either). There is no trusted-CA mechanism, so even if one arrives it is
+        // not accepted (TOFU is done with the fingerprint of the plain key).
         let server_public_key = match server_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
             PublicKeyOrCertificate::Certificate(_) => return Ok(false),
@@ -70,24 +73,28 @@ impl client::Handler for ClientHandler {
     }
 }
 
-/// 確立済みの SFTP セッション（1 本の SSH 接続 + 開いた SFTP サブシステム）。
+/// An established SFTP session (one SSH connection + the opened SFTP subsystem).
 ///
-/// [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) が保持し、
-/// 単位操作へ `&SftpSession` として貸し出す。`Send` を満たす（プールを跨いで別スレッドの
-/// バックグラウンドジョブへ渡り得るため）。
+/// It is held by the
+/// [`ConnectionPool`](crate::infrastructure::connection_filesystem::ConnectionPool) and lent out
+/// to unit operations as `&SftpSession`. It satisfies `Send` (because it can be passed across the
+/// pool to a background job on another thread).
 pub struct SftpSession {
-    /// SSH 接続ハンドル。保持している間だけ接続が生きる（drop で切断）。
+    /// The SSH connection handle. The connection stays alive only while it is held (dropping it
+    /// disconnects).
     _ssh: Handle<ClientHandler>,
-    /// SFTP サブシステム。単位操作はここへ委譲する。
+    /// The SFTP subsystem. Unit operations delegate to it.
     pub(crate) sftp: RusshSftpSession,
 }
 
-/// ホスト鍵検証だけを行い、サーバー提示鍵を捕捉して切断する（TOFU プローブ）。
+/// Performs only host key verification, captures the server-presented key, and disconnects (the
+/// TOFU probe).
 ///
-/// 認証前の鍵交換で [`check_server_key`](ClientHandler::check_server_key) が呼ばれるため、
-/// 資格情報なしでホスト鍵のフィンガープリントと [`HostKeyStatus`] を得られる。UI の TOFU
-/// ダイアログが、本関数の結果（未知／一致／不一致）に応じて受理を確認し、受理なら
-/// [`KnownHostsStore::insert`] で記録してから通常接続する。
+/// [`check_server_key`](ClientHandler::check_server_key) is called in the key exchange before
+/// authentication, so the fingerprint of the host key and the [`HostKeyStatus`] are obtained
+/// without credentials. The UI's TOFU dialog asks whether to accept according to the result of
+/// this function (unknown / match / mismatch), and if accepted, records the key with
+/// [`KnownHostsStore::insert`] and then connects normally.
 pub(crate) async fn probe_host_key(
     config: Arc<client::Config>,
     host: &str,
@@ -100,13 +107,15 @@ pub(crate) async fn probe_host_key(
         known_hosts,
         host: host.to_string(),
         port,
-        // どの鍵も受理して捕捉するだけ（記録済みでなくてもハンドシェイクを通す）。
+        // Accepts any key and only captures it (the handshake goes through even if the key is not
+        // recorded).
         mode: HostKeyMode::CaptureOnly,
         captured: captured.clone(),
     };
     let connect_fut = client::connect(config, (host, port), handler);
-    // ハンドシェイク完了で check_server_key が呼ばれ、captured に鍵が入る。ハンドルは
-    // ここで drop し接続を閉じる（プローブは鍵取得だけが目的）。
+    // When the handshake completes, check_server_key is called and the key goes into captured.
+    // The handle is dropped here and the connection is closed (the probe's only purpose is to
+    // obtain the key).
     match tokio::time::timeout(connect_timeout, connect_fut).await {
         Ok(Ok(_handle)) => {}
         Ok(Err(e)) => return Err(map_ssh_error(e)),
@@ -126,11 +135,13 @@ pub(crate) async fn probe_host_key(
     })
 }
 
-/// ホストへ接続し、ホスト鍵検証（[`HostKeyMode::Strict`]）・認証・SFTP サブシステム確立まで
-/// 行う（async）。
+/// Connects to the host and goes as far as host key verification ([`HostKeyMode::Strict`]),
+/// authentication and establishing the SFTP subsystem (async).
 ///
-/// 未知／不一致のホスト鍵は [`check_server_key`](ClientHandler::check_server_key) が拒否し、
-/// 接続は [`AppError::AuthenticationError`] で失敗する（未知は TOFU 未受理、不一致は改竄疑い）。
+/// An unknown or mismatching host key is refused by
+/// [`check_server_key`](ClientHandler::check_server_key), and the connection fails with
+/// [`AppError::AuthenticationError`] (unknown means TOFU not yet accepted; mismatch means
+/// suspected tampering).
 pub(crate) async fn establish(
     config: Arc<client::Config>,
     host: &str,
@@ -144,7 +155,7 @@ pub(crate) async fn establish(
 
     authenticate(&mut handle, user, credential, connect_timeout).await?;
 
-    // SFTP サブシステムを開く。
+    // Open the SFTP subsystem.
     let channel = handle.channel_open_session().await.map_err(map_ssh_error)?;
     channel
         .request_subsystem(true, "sftp")
@@ -157,8 +168,9 @@ pub(crate) async fn establish(
     Ok(SftpSession { _ssh: handle, sftp })
 }
 
-/// ホストへ接続し、ホスト鍵検証（[`HostKeyMode::Strict`]）まで済ませたハンドルを返す
-/// （認証は行わない）。[`establish`] の前半で、認証方式ごとのテストからも使う。
+/// Connects to the host and returns a handle that has gone through host key verification
+/// ([`HostKeyMode::Strict`]) (authentication is not performed). It is the first half of
+/// [`establish`], and the tests for each authentication method use it too.
 pub(crate) async fn connect_handle(
     config: Arc<client::Config>,
     host: &str,
@@ -175,11 +187,12 @@ pub(crate) async fn connect_handle(
         captured: captured.clone(),
     };
 
-    // 接続確立に上限を設ける（無応答サーバーでのハングを防ぐ）。
+    // Put a limit on establishing the connection (prevents a hang on an unresponsive server).
     let connect_fut = client::connect(config, (host, port), handler);
     match tokio::time::timeout(connect_timeout, connect_fut).await {
         Ok(Ok(handle)) => Ok(handle),
-        // 接続失敗。ホスト鍵拒否（未知／不一致）なら分かりやすいメッセージにする。
+        // The connection failed. If the host key was refused (unknown / mismatch), make the
+        // message easy to understand.
         Ok(Err(e)) => Err(map_connect_error(e, &captured)),
         Err(_elapsed) => Err(AppError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
@@ -188,12 +201,14 @@ pub(crate) async fn connect_handle(
     }
 }
 
-/// パスワード／秘密鍵／SSH エージェントで認証する。SFTP は資格情報必須（匿名・OAuth は非対応）。
+/// Authenticates with a password / private key / SSH agent. SFTP requires credentials (anonymous
+/// and OAuth are not supported).
 ///
-/// `connect_timeout` はエージェント経路の往復（接続・鍵一覧）にも適用する。この関数は接続
-/// ダイアログの事前検証（[`SftpProvider::validate_connection`](super::provider::SftpProvider)）
-/// から **UI スレッドを同期でブロックしたまま**呼ばれるため、応答しないエージェントを掴んだ
-/// ときに上限が無いと UI がそのまま止まる。
+/// `connect_timeout` also applies to the round trips on the agent route (connecting and the key
+/// list). This function is called from the pre-validation of the connect dialog
+/// ([`SftpProvider::validate_connection`](super::provider::SftpProvider)) **while it blocks the UI
+/// thread synchronously**, so without a limit the UI would simply freeze when it grabs an
+/// unresponsive agent.
 async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     user: &str,
@@ -220,8 +235,8 @@ async fn authenticate(
             let key = load_secret_key(key_path, passphrase.as_deref()).map_err(|e| {
                 AppError::AuthenticationError(format!("failed to load private key: {e}").into())
             })?;
-            // RSA 鍵はサーバーが受け入れる最良のハッシュ（rsa-sha2-256/512）を選ぶ。
-            // 非 RSA 鍵では PrivateKeyWithHashAlg 側で無視される。
+            // For an RSA key, choose the best hash the server accepts (rsa-sha2-256/512). For a
+            // non-RSA key it is ignored on the PrivateKeyWithHashAlg side.
             let hash_alg: Option<HashAlg> = handle
                 .best_supported_rsa_hash()
                 .await
@@ -237,8 +252,9 @@ async fn authenticate(
         }
         Some(Credential::SshAgent { username }) => {
             let user = resolve_user(user, username)?;
-            // 上限は connect_agent が候補ごとに割り振る（総枠を外から被せると、先頭候補が
-            // 無応答のときに動作中の後続候補へフォールバックできない）。
+            // connect_agent allocates the limit per candidate (if the total budget were applied
+            // from outside, then when the first candidate is unresponsive it could not fall back
+            // to the working later candidates).
             let mut agent = connect_agent(connect_timeout).await?;
             return authenticate_with_agent(handle, user, &mut agent, connect_timeout).await;
         }
@@ -266,19 +282,20 @@ async fn authenticate(
     }
 }
 
-/// SSH エージェントが保持する鍵で公開鍵認証を行う（#949）。
+/// Performs public-key authentication with the keys the SSH agent holds (#949).
 ///
-/// エージェントは複数の鍵を持ちうるが、サーバーがどれを受け入れるかは事前に分からないため、
-/// `ssh` と同じく**保持順に 1 つずつ試す**。署名そのものはエージェント側で行われるため、
-/// 秘密鍵はこのプロセスに入らない。
+/// An agent can hold several keys, and which one the server accepts is not known in advance, so,
+/// as `ssh` does, it **tries them one at a time in the order held**. The signing itself is done
+/// on the agent side, so the private key never enters this process.
 ///
-/// 署名要求が失敗した場合（エージェントの確認ダイアログ拒否・鍵の削除など）は次の鍵へ進まず
-/// 中断する。russh は署名を返さずに抜けるため、その接続の認証ステートマシンは途中のままになり、
-/// 同じハンドルで次の鍵を試しても結果が信用できないため。
+/// If a signing request fails (the agent's confirmation dialog was refused, the key was deleted,
+/// and so on), it aborts without moving on to the next key. russh leaves without returning a
+/// signature, so the authentication state machine of that connection is left half-way, and the
+/// result of trying the next key on the same handle could not be trusted.
 ///
-/// `identity_timeout` は**鍵一覧の取得だけ**に適用する。署名要求には上限を設けない
-/// （`ssh-add -c` で登録した鍵はエージェントが確認ダイアログを出し、利用者の応答を待つのが
-/// 正常な振る舞いのため）。
+/// `identity_timeout` applies **only to fetching the key list**. No limit is put on the signing
+/// request (for a key registered with `ssh-add -c` the agent shows a confirmation dialog, and
+/// waiting for the user's answer is the normal behavior).
 pub(crate) async fn authenticate_with_agent(
     handle: &mut Handle<ClientHandler>,
     user: &str,
@@ -302,8 +319,8 @@ pub(crate) async fn authenticate_with_agent(
         ));
     }
 
-    // RSA 鍵はサーバーが受け入れる最良のハッシュ（rsa-sha2-256/512）を選ぶ。非 RSA 鍵では
-    // russh が署名要求のフラグを 0 に落とすため、そのまま渡してよい。
+    // For an RSA key, choose the best hash the server accepts (rsa-sha2-256/512). For a non-RSA
+    // key russh drops the flags of the signing request to 0, so it can be passed as is.
     let hash_alg: Option<HashAlg> = handle
         .best_supported_rsa_hash()
         .await
@@ -353,8 +370,8 @@ pub(crate) async fn authenticate_with_agent(
     ))
 }
 
-/// エージェントが期限内に応答しなかったときのエラー。既存の接続タイムアウトと同じ
-/// [`AppError::Io`]（[`ErrorKind::TimedOut`]）に揃える。
+/// The error for when the agent did not respond within the deadline. It is aligned with the
+/// existing connect timeout, [`AppError::Io`] ([`ErrorKind::TimedOut`]).
 fn agent_timeout_error(what: &str) -> AppError {
     AppError::Io(std::io::Error::new(
         ErrorKind::TimedOut,
@@ -362,7 +379,8 @@ fn agent_timeout_error(what: &str) -> AppError {
     ))
 }
 
-/// 接続に使うユーザー名を決める。プロファイル（URL）のユーザーを優先し、空なら資格情報側を使う。
+/// Decides the user name to connect with. The user of the profile (URL) takes priority, and if it
+/// is empty the credential's one is used.
 fn resolve_user<'a>(profile_user: &'a str, credential_user: &'a str) -> Result<&'a str, AppError> {
     let user = if !profile_user.is_empty() {
         profile_user
@@ -378,14 +396,15 @@ fn resolve_user<'a>(profile_user: &'a str, credential_user: &'a str) -> Result<&
     }
 }
 
-/// 接続確立エラーを [`AppError`] へ写像する。ホスト鍵拒否は捕捉した評価結果で
-/// 分かりやすいメッセージにする。
+/// Maps a connection establishment error to [`AppError`]. A host key refusal gets an
+/// easy-to-understand message from the captured evaluation result.
 fn map_connect_error(
     error: russh::Error,
     captured: &Arc<Mutex<Option<CapturedHostKey>>>,
 ) -> AppError {
-    // ホスト鍵拒否（check_server_key が false）は russh 内部でエラーになる。捕捉した
-    // 評価結果があれば、未知（TOFU 未受理）か不一致（改竄疑い）かを明示する。
+    // A host key refusal (check_server_key returning false) becomes an error inside russh. If
+    // there is a captured evaluation result, state whether the key is unknown (TOFU not yet
+    // accepted) or mismatching (suspected tampering).
     if let Some(captured) = captured.lock().unwrap().clone() {
         match captured.status {
             HostKeyStatus::New => {
@@ -409,13 +428,14 @@ fn map_connect_error(
     map_ssh_error(error)
 }
 
-/// russh のエラーを [`AppError`] へ写像する。ソケット断は [`AppError::Io`] の切断系
-/// [`ErrorKind`] へ落とし、プールの自動再接続（`is_disconnect_io_error`）を効かせる。
+/// Maps a russh error to [`AppError`]. A socket drop is lowered to a disconnect-kind
+/// [`ErrorKind`] of [`AppError::Io`], so that the pool's automatic reconnection
+/// (`is_disconnect_io_error`) takes effect.
 pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
     match error {
-        // 下層ソケットのエラーはそのまま（ErrorKind を保持）。
+        // An error of the underlying socket is passed through as is (the ErrorKind is kept).
         russh::Error::IO(e) => AppError::Io(e),
-        // 明示的な切断系はソケット断として扱う（プールが 1 回再接続する）。
+        // Explicit disconnect kinds are treated as a socket drop (the pool reconnects once).
         russh::Error::Disconnect
         | russh::Error::HUP
         | russh::Error::SendError
@@ -429,7 +449,7 @@ pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
         russh::Error::Elapsed(_) => {
             AppError::Io(std::io::Error::new(ErrorKind::TimedOut, error.to_string()))
         }
-        // 認証・鍵まわりは認証エラーへ。
+        // Authentication and key related errors go to the authentication error.
         russh::Error::NotAuthenticated
         | russh::Error::NoAuthMethod
         | russh::Error::UnsupportedAuthMethod
@@ -440,8 +460,8 @@ pub(crate) fn map_ssh_error(error: russh::Error) -> AppError {
     }
 }
 
-/// russh-sftp のエラーを [`AppError`] へ写像する。SFTP ステータスコードを既存の
-/// [`AppError`] 種別へ対応させ、チャネル断は切断系 [`AppError::Io`] にする。
+/// Maps a russh-sftp error to [`AppError`]. SFTP status codes are mapped to the existing
+/// [`AppError`] variants, and a channel drop becomes a disconnect-kind [`AppError::Io`].
 pub(crate) fn map_sftp_error(error: russh_sftp::client::error::Error) -> AppError {
     use russh_sftp::client::error::Error as SftpError;
     use russh_sftp::protocol::StatusCode;
@@ -454,7 +474,8 @@ pub(crate) fn map_sftp_error(error: russh_sftp::client::error::Error) -> AppErro
                 status.status_code, status.error_message
             ))),
         },
-        // チャネル／ソケット断は切断系として扱い、プールの再接続を効かせる。
+        // A channel / socket drop is treated as a disconnect kind, so that the pool's reconnection
+        // takes effect.
         SftpError::IO(msg) | SftpError::UnexpectedBehavior(msg) => {
             AppError::Io(std::io::Error::new(ErrorKind::ConnectionReset, msg))
         }

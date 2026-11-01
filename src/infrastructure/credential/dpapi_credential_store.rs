@@ -2,18 +2,20 @@ use crate::domain::credential::{Credential, CredentialStore};
 use crate::domain::error::AppError;
 use std::path::PathBuf;
 
-/// [`Credential`] を DPAPI 暗号化した JSON としてローカルファイルへ保存する汎用ストア。
+/// A general-purpose store that saves a [`Credential`] to a local file as DPAPI-encrypted JSON.
 ///
-/// 1 インスタンスが 1 つの資格情報（キー）に対応する。保存先は
-/// `<data_dir>/nextfiler/<key>.dat`。旧来の OAuth トークン（`tokens.dat` 等）や SMB パスワード
-/// （`smb_<server>_<share>.dat`）と同じ命名規則・同じ DPAPI プリミティブを使うため、既存
-/// ファイルをそのまま読み取り、新形式へ遅延移行できる（[`load_bytes`](Self::load_bytes)）。
+/// One instance corresponds to one credential (key). The save destination is
+/// `<data_dir>/nextfiler/<key>.dat`. It uses the same naming convention and the same DPAPI
+/// primitive as the older OAuth tokens (`tokens.dat`, etc.) and SMB passwords
+/// (`smb_<server>_<share>.dat`), so existing files can be read as they are and lazily migrated to
+/// the new format ([`load_bytes`](Self::load_bytes)).
 pub struct DpapiCredentialStore {
     file_path: PathBuf,
 }
 
 impl DpapiCredentialStore {
-    /// 指定キーに対応する `<data_dir>/nextfiler/<key>.dat` を保存先とするストアを生成する。
+    /// Creates a store whose save destination is `<data_dir>/nextfiler/<key>.dat` for the given
+    /// key.
     pub fn with_key(key: &str) -> Self {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
@@ -21,22 +23,23 @@ impl DpapiCredentialStore {
         Self { file_path: path }
     }
 
-    /// テスト用: 任意のファイルパスを注入する。
+    /// For tests: injects an arbitrary file path.
     #[cfg(test)]
     pub fn with_path(path: PathBuf) -> Self {
         Self { file_path: path }
     }
 
-    /// テスト用: 保存先ファイルパスを参照する。
+    /// For tests: refers to the save destination file path.
     #[cfg(test)]
     pub(crate) fn file_path(&self) -> &std::path::Path {
         &self.file_path
     }
 
-    /// 復号済みの生バイト列を返す。未保存なら `None`。
+    /// Returns the decrypted raw bytes. `None` if nothing is saved.
     ///
-    /// 新形式（[`Credential`] JSON）としてパースする前の生データを取り出すためのフックで、
-    /// 旧形式（素の `AuthToken` JSON 等）を検出して新形式へ移行する用途に使う。
+    /// A hook for taking out the raw data before it is parsed as the new format ([`Credential`]
+    /// JSON), used to detect the old format (a bare `AuthToken` JSON, etc.) and migrate it to the
+    /// new format.
     pub fn load_bytes(&self) -> Result<Option<Vec<u8>>, AppError> {
         if !self.file_path.exists() {
             return Ok(None);
@@ -110,7 +113,8 @@ mod tests {
         assert!(store.delete().is_ok());
     }
 
-    // 実 DPAPI を用いた save/load/delete の往復は Windows の対話ユーザーが必要なため ignore。
+    // The save/load/delete round trip using the real DPAPI needs an interactive Windows user, so it
+    // is ignored.
     #[test]
     #[ignore = "Requires Windows DPAPI access for the current interactive user"]
     fn test_save_load_delete_roundtrip_with_real_dpapi() {

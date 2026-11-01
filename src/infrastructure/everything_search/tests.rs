@@ -1,7 +1,8 @@
-//! Everything バックエンド（#651）のテスト。
+//! Tests of the Everything backend (#651).
 //!
-//! IPC のバイト列は手組みで固定する（Win32 に触れない純関数）。実際に常駐する Everything へ
-//! 投げるテストは `#[ignore]` で、開発機での実機検証（`--ignored`）にだけ回す。
+//! The IPC bytes are pinned by hand-built values (a pure function that does not touch Win32). Tests
+//! that send queries to a really resident Everything are `#[ignore]`, and run only for in-app
+//! verification on the development machine (`--ignored`).
 
 use super::ipc::{self, Hit, IpcError, REQUEST_FLAGS};
 use super::syntax::{base_prefix, build_search, supports_query};
@@ -16,10 +17,11 @@ fn q(text: &str) -> SearchQuery {
     SearchQuery::parse_omnibar_text(text)
 }
 
-// ─── 構文 ────────────────────────────────────────────────────────────────
+// ─── Syntax ──────────────────────────────────────────────────────────────
 
-/// 基底は末尾 `\` 付きで引用する。`C:\base2\` を `C:\base` の配下と取り違えない形で、
-/// 長パス接頭辞は索引の綴りに無いので剥がす。
+/// The base is quoted with a trailing `\`. In a form that does not mistake `C:\base2\` for
+/// something under `C:\base`, and the long-path prefix is stripped because the index's spelling
+/// does not have it.
 #[test]
 fn search_string_quotes_the_base_with_a_trailing_separator() {
     assert_eq!(base_prefix(Path::new(r"C:\Users\k")), r"C:\Users\k\");
@@ -31,14 +33,15 @@ fn search_string_quotes_the_base_with_a_trailing_separator() {
     );
 }
 
-/// 語は 1 つの引用句にする。引用の外では `|` が OR・`!` が NOT・`ext:` が関数になる。
+/// A word becomes one quoted phrase. Outside quotes `|` is OR, `!` is NOT and `ext:` is a function.
 #[test]
 fn search_string_quotes_the_term_as_one_literal_phrase() {
     let s = build_search(Path::new(r"C:\b"), &q("a|b !c ext:rs"));
     assert_eq!(s, r#""C:\b\" "a|b !c ext:rs""#);
 }
 
-/// 種類と日付の写像。拡張子グループは `;` 区切り、フォルダー / ファイルは関数、日付は `dm:>=`。
+/// The mapping of kind and date. An extension group is `;`-separated, folder / file are functions,
+/// and a date is `dm:>=`.
 #[test]
 fn search_string_maps_type_and_after() {
     let base = Path::new(r"C:\b");
@@ -54,19 +57,23 @@ fn search_string_maps_type_and_after() {
     );
 }
 
-/// 索引で正確に表せない条件は引き受けない（レジストリが走査へ進む）。`tag:` はローカルで
-/// 照合するので引き受ける。
+/// Conditions the index cannot express exactly are not taken on (the registry goes on to a scan).
+/// `tag:` is taken on because it is checked locally.
 #[test]
 fn supports_query_declines_what_the_index_cannot_express() {
-    // 単純なマスクは索引で全名一致として表せる（#2217、`NameMatcher` と同じ答え）。
+    // A simple mask can be expressed by the index as a whole-name match (#2217, the same answer as
+    // `NameMatcher`).
     assert!(supports_query(&q("rep*")));
     assert!(supports_query(&q("re?ort")));
-    // `[` はマスクでない語では文字集合の目印にならず、走査もリテラルで部分一致する。
+    // In a word that is not a mask, `[` is not a character-set marker, and the scan matches it
+    // partially as a literal too.
     assert!(supports_query(&q("[2024]report")));
-    // `;` / `[` を含むマスクは、引用内で両方リテラルになり OR / 文字集合と答えが違う。
+    // A mask that contains `;` / `[` has both literal inside quotes, so the answer differs from the
+    // OR / character set.
     assert!(!supports_query(&q("*.jpg;*.png")));
     assert!(!supports_query(&q("img[0-9]*")));
-    // 前後に空白がある語は `NameMatcher::parse` の trim と引用句の読みが食い違う。
+    // For a word with whitespace at either end, the trim of `NameMatcher::parse` and the reading of
+    // a quoted phrase disagree.
     assert!(!supports_query(&SearchQuery::new(" *.rs")));
     assert!(!supports_query(&SearchQuery::new("*.rs ")));
     assert!(!supports_query(&SearchQuery::new("say \"hi\"")));
@@ -76,9 +83,11 @@ fn supports_query_declines_what_the_index_cannot_express() {
         "report type:image after:2026-01-01 tag:work"
     )));
     assert!(supports_query(&q("type:rs")));
-    // `ext:` の値は引用で守れない。`;` は複数拡張子の区切りに、その他は演算子に読まれる。
+    // The value of `ext:` cannot be protected by quotes. `;` is read as the separator of several
+    // extensions and the others as operators.
     assert!(!supports_query(&q("type:foo;bar")));
-    // 正規表現の語は方言が別で走査の `regex` クレートと答えが揃わない（#1444）。
+    // A regular-expression word has a different dialect, and the answers do not line up with the
+    // `regex` crate of the scan (#1444).
     assert!(!supports_query(&q("m/^report/")));
     assert!(!supports_query(&q("type:a|b")));
     assert!(!supports_query(&q("type:a:b")));
@@ -86,7 +95,7 @@ fn supports_query_declines_what_the_index_cannot_express() {
     assert!(supports_query(&q("type:tar.gz")));
 }
 
-/// マスクも引用のまま渡す（引用内でもワイルドカードが効く。実測）。
+/// A mask is passed quoted as well (wildcards work inside quotes too; measured).
 #[test]
 fn search_string_quotes_a_mask_verbatim() {
     assert_eq!(
@@ -95,8 +104,9 @@ fn search_string_quotes_a_mask_verbatim() {
     );
 }
 
-/// `size:` / `before:` / `attr:` は索引へ送らない（後段の `ItemFilter` へ委ねる, #1356）。
-/// クエリ自体は引き受け、写像した検索文字列にこれらの条件が現れないことだけを見る。
+/// `size:` / `before:` / `attr:` are not sent to the index (they are left to the later
+/// `ItemFilter`, #1356). The query itself is taken on, and the only thing checked is that these
+/// conditions do not appear in the mapped search string.
 #[test]
 fn size_before_attr_are_left_to_the_post_filter() {
     let query = q("report size:>10MB before:2026-01-01 attr:hidden");
@@ -108,12 +118,13 @@ fn size_before_attr_are_left_to_the_post_filter() {
     assert!(!search.contains("dm:<"), "{search:?}");
 }
 
-// ─── 被覆（Everything.ini の索引範囲と除外設定）─────────────────────────
+// ─── Coverage (the index scope and exclusion settings of Everything.ini) ─
 
 use super::coverage::{IndexSettings, config_override, settings_file_for};
 
-/// 開発機の Everything 1.4.1.1032 の ini から、判定に関わる鍵だけを写したもの（`C:` を
-/// 丸ごと索引、`Q:` は `home\x` をルートに索引、除外なし）。
+/// Only the keys that matter for the decision, copied from the ini of Everything 1.4.1.1032 on the
+/// development machine (`C:` indexed as a whole, `Q:` indexed with `home\x` as its root, no
+/// exclusions).
 const INI_DEFAULT: &str = "[Everything]\r\n\
 exclude_list_enabled=1\r\n\
 exclude_hidden_files_and_folders=0\r\n\
@@ -132,13 +143,13 @@ exclude_folders=\r\n";
 fn ini(replacements: &[(&str, &str)]) -> IndexSettings {
     let mut text = INI_DEFAULT.to_string();
     for (from, to) in replacements {
-        assert!(text.contains(from), "{from} は INI_DEFAULT に無い");
+        assert!(text.contains(from), "{from} is not in INI_DEFAULT");
         text = text.replace(from, to);
     }
     IndexSettings::parse(&text)
 }
 
-/// 索引範囲: ボリューム丸ごと（`C:\`）と、ルート付きのボリューム（`Q:\home\x\`）。
+/// The index scope: a whole volume (`C:\`) and a volume with a root (`Q:\home\x\`).
 #[test]
 fn indexed_roots_come_from_volume_paths_and_roots() {
     let s = ini(&[]);
@@ -148,16 +159,17 @@ fn indexed_roots_come_from_volume_paths_and_roots() {
     assert_eq!(s.covers_fully(r"Q:\home\x\deep\"), Ok(()));
     assert!(
         s.covers_fully(r"Q:\home\").is_err(),
-        "ルートより上は一部しか索引に無い"
+        "above the root only part is in the index"
     );
     assert!(s.covers_fully(r"Q:\other\").is_err());
     assert!(
         s.covers_fully(r"D:\share\").is_err(),
-        "索引に無いボリューム"
+        "a volume that is not in the index"
     );
 }
 
-/// 「含めない」ボリュームと include-only を持つボリュームは範囲外。フォルダー索引は範囲内。
+/// A volume that is "not included" and a volume with include-only are out of scope. The folder
+/// index is in scope.
 #[test]
 fn excluded_and_include_only_volumes_do_not_count_as_roots() {
     let off = ini(&[("ntfs_volume_includes=1,1", "ntfs_volume_includes=1,0")]);
@@ -171,10 +183,11 @@ fn excluded_and_include_only_volumes_do_not_count_as_roots() {
     assert_eq!(
         only.covers_fully(r"C:\work\"),
         Ok(()),
-        "他のボリュームには効かない"
+        "it does not affect other volumes"
     );
 
-    // `folders=` は `exclude_folders=` の末尾にも現れるので、行頭ごと置き換える。
+    // `folders=` also appears at the end of `exclude_folders=`, so replace it together with the
+    // line start.
     let folder = ini(&[(
         "\r\nfolders=",
         "\r\nfolders=\"\\\\\\\\nas\\\\share\\\\docs\"",
@@ -183,7 +196,7 @@ fn excluded_and_include_only_volumes_do_not_count_as_roots() {
     assert!(folder.covers_fully(r"\\nas\share\").is_err());
 }
 
-/// 隠し/システムの除外・ファイル名パターンはどの基底にも掛かる。
+/// The hidden/system exclusions and file name patterns apply to every base.
 #[test]
 fn global_exclusions_make_every_base_uncovered() {
     let hidden = ini(&[(
@@ -195,33 +208,33 @@ fn global_exclusions_make_every_base_uncovered() {
     assert!(files.covers_fully(r"C:\work\").is_err());
 }
 
-/// 除外フォルダーは基底と重なるときだけ効く（内側・祖先・基底そのもの）。無関係な場所の
-/// 除外や、除外リスト自体が無効なら覆う。ワイルドカード入りはどこに掛かるか分からないので
-/// 覆わない扱い。
+/// An excluded folder matters only when it overlaps the base (inside, an ancestor, or the base
+/// itself). An exclusion of an unrelated place, or an exclusion list that is itself disabled, is
+/// covered. One with a wildcard is treated as not covered, because where it applies is unknown.
 #[test]
 fn excluded_folders_matter_only_when_they_overlap_the_base() {
     let with = |folders: &str| ini(&[("exclude_folders=", &format!("exclude_folders={folders}"))]);
     assert!(
         with(r"C:\work\private").covers_fully(r"C:\work\").is_err(),
-        "内側"
+        "inside"
     );
     assert!(
         with(r"c:\WORK").covers_fully(r"C:\work\sub\").is_err(),
-        "祖先（大小文字違い）"
+        "ancestor (different case)"
     );
     assert!(
         with(r"C:\work").covers_fully(r"C:\work\").is_err(),
-        "基底そのもの"
+        "the base itself"
     );
     assert!(
         with(r"D:\other;C:\workshop")
             .covers_fully(r"C:\work\")
             .is_ok(),
-        "無関係"
+        "unrelated"
     );
     assert!(
         with(r"*\node_modules").covers_fully(r"C:\work\").is_err(),
-        "ワイルドカード"
+        "wildcard"
     );
 
     let disabled = ini(&[
@@ -231,8 +244,9 @@ fn excluded_folders_matter_only_when_they_overlap_the_base() {
     assert_eq!(disabled.covers_fully(r"C:\work\"), Ok(()));
 }
 
-/// 設定の実体はコマンドラインの `-config` が最優先。無ければ実行ファイルの隣の `app_data` で
-/// 決まる: `app_data=1` なら `%APPDATA%` 側、無ければ（ポータブル）隣のファイル自身。
+/// `-config` on the command line has the highest priority for where the settings really are. If
+/// there is none, `app_data` beside the executable decides: with `app_data=1` the `%APPDATA%` side,
+/// otherwise (portable) the file beside it itself.
 #[test]
 fn settings_file_follows_config_override_then_the_app_data_flag() {
     let dir = tempfile::tempdir().unwrap();
@@ -250,17 +264,17 @@ fn settings_file_follows_config_override_then_the_app_data_flag() {
             r#""C:\tools\Everything.exe" -config "C:\my cfg\ev.ini""#
         ),
         Some(PathBuf::from(r"C:\my cfg\ev.ini")),
-        "引用付きの絶対パス"
+        "a quoted absolute path"
     );
     assert_eq!(
         settings_file_for(&exe, r#"Everything.exe -CONFIG custom.ini -startup"#),
         Some(dir.path().join("custom.ini")),
-        "相対パスは実行ファイルのフォルダー基準・大文字小文字を区別しない"
+        "a relative path is based on the executable's folder; case-insensitive"
     );
     assert_eq!(
         config_override(r#""C:\t\Everything.exe" -config"#),
         None,
-        "値が無い"
+        "no value"
     );
 
     std::fs::write(&beside, "[Everything]\r\napp_data=1\r\n").unwrap();
@@ -270,16 +284,17 @@ fn settings_file_follows_config_override_then_the_app_data_flag() {
     assert_eq!(
         settings_file_for(&exe, r#""C:\tools\Everything.exe""#),
         appdata,
-        "%APPDATA% 側（無ければ None）"
+        "the %APPDATA% side (None if it does not exist)"
     );
 }
 
-/// 引用カンマ形の中の `,` は区切りではない（Windows のフォルダー名に置ける）。単純に `,` で
-/// 割ると `"C:\\foo,bar"` が `C:\foo` と `bar` になり、除外の重なりも索引ルートも見落とす
-/// （PR#2096 のレビュー指摘）。`\"` のエスケープも同じ規則で読む。
+/// A `,` inside the quoted comma form is not a separator (a Windows folder name can contain it).
+/// Simply splitting on `,` would turn `"C:\\foo,bar"` into `C:\foo` and `bar`, and miss both the
+/// overlap with an exclusion and the index root (a review finding of PR#2096). The `\"` escape is
+/// read by the same rule.
 #[test]
 fn quoted_lists_keep_commas_and_escapes_inside_quotes() {
-    // 除外フォルダーがカンマ入り: 基底がその内側なら覆っていない。
+    // An excluded folder with a comma: if the base is inside it, it is not covered.
     let excluded = ini(&[(
         "exclude_folders=",
         r#"exclude_folders="C:\\foo,bar","D:\\x""#,
@@ -288,27 +303,28 @@ fn quoted_lists_keep_commas_and_escapes_inside_quotes() {
     assert!(excluded.covers_fully(r"C:\foo,bar\sub\").is_err());
     assert!(
         excluded.covers_fully(r"C:\foo\").is_ok(),
-        "`C:\\foo` は除外されていない"
+        "`C:\\foo` is not excluded"
     );
 
-    // フォルダー索引がカンマ入り: そのフォルダーの配下は範囲内、外は範囲外。
+    // A folder index entry with a comma: under that folder is in scope, outside is out of scope.
     let root = ini(&[("\r\nfolders=", "\r\nfolders=\"\\\\\\\\nas\\\\a,b\"")]);
     assert_eq!(root.covers_fully(r"\\nas\a,b\sub\"), Ok(()));
     assert!(root.covers_fully(r"\\nas\a\").is_err());
 
-    // ボリュームの並列一覧でも位置がずれない。
+    // Positions do not shift in the parallel lists of volumes either.
     let roots = ini(&[(
         r#"ntfs_volume_roots="","home\\x""#,
         r#"ntfs_volume_roots="","x,y""#,
     )]);
     assert_eq!(roots.roots, vec![r"C:\", r"Q:\x,y\"]);
 
-    // エスケープされた引用符。
+    // An escaped quote.
     let quoted = ini(&[("exclude_folders=", r#"exclude_folders="C:\\say \"hi\"""#)]);
     assert_eq!(quoted.folders, vec![r#"C:\say "hi""#]);
 }
 
-/// 索引を引き受けるのは 1.4.x だけ。1.5 alpha が 1.4 と同じ窓を出していても版で弾く。
+/// Only 1.4.x takes on the index. Even if the 1.5 alpha shows the same window as 1.4, it is
+/// rejected by version.
 #[test]
 fn only_everything_1_4_is_accepted_for_the_index() {
     assert!(ipc::is_supported_version([1, 4, 1, 1032]));
@@ -318,7 +334,8 @@ fn only_everything_1_4_is_accepted_for_the_index() {
     assert!(!ipc::is_supported_version([2, 0, 0, 0]));
 }
 
-/// スイッチは `/` でも始められる（公式のコマンドライン仕様）。前方一致では拾わない。
+/// A switch can start with `/` too (the official command line specification). A prefix match does
+/// not pick it up.
 #[test]
 fn config_override_accepts_slash_switches() {
     assert_eq!(
@@ -331,7 +348,7 @@ fn config_override_accepts_slash_switches() {
     );
     assert_eq!(config_override("Everything.exe -configx a.ini"), None);
 }
-// ─── IPC のバイト列 ──────────────────────────────────────────────────────
+// ─── IPC bytes ───────────────────────────────────────────────────────────
 
 #[test]
 fn request_layout_matches_the_query2_header() {
@@ -357,7 +374,8 @@ fn request_layout_matches_the_query2_header() {
     assert_eq!(*text.last().unwrap(), 0, "NUL terminated");
 }
 
-/// `EVERYTHING_IPC_LIST2` を手で組む。`items` は (flags, name, full_path, size, created, modified, attributes)。
+/// Builds `EVERYTHING_IPC_LIST2` by hand. `items` is (flags, name, full_path, size, created,
+/// modified, attributes).
 fn encode_reply(total: u32, items: &[(u32, &str, &str, u64, u64, u64, u32)]) -> Vec<u8> {
     let mut out = Vec::new();
     for dword in [
@@ -395,7 +413,7 @@ fn encode_reply(total: u32, items: &[(u32, &str, &str, u64, u64, u64, u32)]) -> 
     out
 }
 
-/// 1970-01-01 00:00:01 UTC の FILETIME。
+/// The FILETIME of 1970-01-01 00:00:01 UTC.
 const ONE_SECOND_AFTER_EPOCH: u64 = 116_444_736_000_000_000 + 10_000_000;
 
 #[test]
@@ -432,7 +450,7 @@ fn reply_parser_reads_query2_items_in_request_flag_order() {
     assert_eq!(folder.full_path, r"C:\Program Files");
     assert!(folder.is_folder);
     assert_eq!(folder.attributes, 0x11);
-    assert!(folder.created.is_none(), "FILETIME 0 は None");
+    assert!(folder.created.is_none(), "FILETIME 0 is None");
     assert_eq!(
         folder.modified,
         Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
@@ -454,7 +472,7 @@ fn reply_parser_rejects_a_truncated_buffer() {
             "cut at {cut}"
         );
     }
-    // 要求していないフラグ（未知ビット）が立った返信も壊れているとみなす。
+    // A reply with a flag that was not requested (an unknown bit) set is regarded as broken too.
     let mut odd = bytes.clone();
     odd[12..16].copy_from_slice(&0x8000_0000u32.to_le_bytes());
     assert!(matches!(
@@ -463,7 +481,7 @@ fn reply_parser_rejects_a_truncated_buffer() {
     ));
 }
 
-// ─── 行の組み立て ────────────────────────────────────────────────────────
+// ─── Building rows ───────────────────────────────────────────────────────
 
 fn hit(name: &str, full: &str, attrs: u32) -> Hit {
     Hit {
@@ -477,8 +495,9 @@ fn hit(name: &str, full: &str, attrs: u32) -> Hit {
     }
 }
 
-/// 所在は基点から見た親の名前列、基点直下は `None`、基点の外は捨てる。基底の綴りが違っても
-/// （大小文字）同じ行になる。
+/// The location is the sequence of parent names seen from the origin, directly under the origin it
+/// is `None`, and outside the origin it is dropped. Even if the spelling of the base differs (in
+/// case), the same rows result.
 #[test]
 fn hits_become_items_relative_to_the_base_and_outsiders_are_dropped() {
     let mut cache = HashMap::new();
@@ -499,7 +518,10 @@ fn hits_become_items_relative_to_the_base_and_outsiders_are_dropped() {
 
     let deep = &items[0];
     assert_eq!(deep.path, PathBuf::from(r"C:\base\a\b\f.txt"));
-    let rel = deep.relative_dir.as_ref().expect("深い行は所在を持つ");
+    let rel = deep
+        .relative_dir
+        .as_ref()
+        .expect("a deep row has a location");
     assert_eq!(rel.display(), r"a\b");
     assert_eq!(
         rel.location().cloned(),
@@ -507,18 +529,22 @@ fn hits_become_items_relative_to_the_base_and_outsiders_are_dropped() {
     );
     assert_eq!(deep.file_type, FileType::File);
 
-    assert!(items[1].relative_dir.is_none(), "基点直下は所在なし");
+    assert!(
+        items[1].relative_dir.is_none(),
+        "directly under the origin has no location"
+    );
     assert_eq!(items[1].file_type, FileType::Archive);
     assert_eq!(items[2].file_type, FileType::Directory);
     assert_eq!(items[3].file_type, FileType::Symlink);
     assert_eq!(items[3].relative_dir.as_ref().unwrap().display(), "a");
-    assert_eq!(cache.len(), 3, "所在はフォルダー単位で共有される");
+    assert_eq!(cache.len(), 3, "a location is shared per folder");
 }
 
-// ─── 実機 ───────────────────────────────────────────────────────────────
+// ─── Real machine ────────────────────────────────────────────────────────
 
-/// 常駐する Everything へ実際に投げる。CI には Everything が無いので `--ignored` 専用。
-/// 開発機（Everything 1.4.1.1032）での確認結果は `docs/dev/development/search_backends.md`。
+/// Sends queries to a really resident Everything. CI has no Everything, so this is `--ignored`
+/// only. The results confirmed on the development machine (Everything 1.4.1.1032) are in
+/// `docs/dev/development/search_backends.md`.
 #[test]
 #[ignore = "requires a running Everything on the developer machine"]
 fn live_everything_answers_for_the_repo_source_tree() {
@@ -544,7 +570,7 @@ fn live_everything_answers_for_the_repo_source_tree() {
     );
     assert!(hit.size > 0 && hit.last_modified.is_some());
 
-    // マスク（`*.rs`）は索引から答え、走査と同じ件数になる（#2217）。
+    // A mask (`*.rs`) is answered from the index and gives the same count as a scan (#2217).
     let mut mask_sink = VecSink::default();
     index
         .search(&src, &q("*.rs"), &mut mask_sink, None)
@@ -554,7 +580,7 @@ fn live_everything_answers_for_the_repo_source_tree() {
     assert!(ipc::probe_version().is_some());
     let parts = ipc::probe_version_parts(ipc::find_everything_window().unwrap()).unwrap();
     assert!(ipc::is_supported_version(parts), "{parts:?}");
-    // 被覆の証明に使うコマンドラインが、相手プロセスの PEB から実際に読めること。
+    // The command line used to prove coverage can really be read from the other process's PEB.
     let hwnd = ipc::find_everything_window().unwrap();
     let mut pid = 0u32;
     unsafe {
@@ -567,7 +593,8 @@ fn live_everything_answers_for_the_repo_source_tree() {
     );
 }
 
-/// `.rs` ファイル数を `std::fs::read_dir` の再帰だけで数える（索引を経由しない独立の答え）。
+/// Counts the `.rs` files by recursion with `std::fs::read_dir` alone (an independent answer that
+/// does not go through the index).
 fn count_rs_files(dir: &Path) -> usize {
     let mut count = 0;
     for entry in std::fs::read_dir(dir).unwrap() {

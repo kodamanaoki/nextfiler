@@ -1,17 +1,19 @@
-//! ネットワークドライブ（OS のネットワーク接続）の割り当てと切断（#1378）。
+//! Assigning and disconnecting network drives (the OS's network connections) (#1378).
 //!
-//! [`dos_device`](super::dos_device) の `subst` はローカルのフォルダーを文字へ張るだけで、
-//! ここで扱うのは `net use` 相当の **OS のネットワーク接続**（WNet）。切断
-//! （`WNetCancelConnection2W`）は `CONNECT_UPDATE_PROFILE` を付けるので、**永続割り当て
-//! （次回ログオンで復元されるもの）の記録も消える**——`subst` の解除とは取り返しの付き方が違う。
+//! The `subst` of [`dos_device`](super::dos_device) only attaches a local folder to a letter,
+//! whereas what is handled here is the **OS network connection** (WNet) equivalent to `net use`.
+//! Disconnecting (`WNetCancelConnection2W`) adds `CONNECT_UPDATE_PROFILE`, so **the record of a
+//! persistent assignment (one restored at the next logon) is erased too** — the way it can be
+//! undone differs from removing a `subst`.
 //!
-//! 割り当て自体の入力（文字・共有名・再接続・別の資格情報）は OS 標準のダイアログ
-//! （[`map_with_dialog`]）に任せ、自前の入力欄は持たない。アプリ内の保存接続（`smb.json`、
-//! #1329）とは別物で、この層はそちらに触れない。
+//! The input of the assignment itself (letter, share name, reconnect, alternate credentials) is
+//! left to the OS standard dialog ([`map_with_dialog`]), and the app has no input fields of its
+//! own. It is a different thing from the in-app saved connections (`smb.json`, #1329), and this
+//! layer does not touch those.
 //!
-//! 切断は使用中のファイルがあると待たされることがある（実測は無い）ため、呼び出し側は
-//! 背景スレッドで [`disconnect`] を呼ぶこと。[`drive_connection`] は接続情報を引くだけで
-//! UI スレッドから呼んでよい（根拠の実測はその doc）。
+//! A disconnect can be made to wait when a file is in use (not measured), so the caller must call
+//! [`disconnect`] on a background thread. [`drive_connection`] only looks up connection
+//! information and may be called from the UI thread (the measurement behind that is in its doc).
 
 use std::path::Path;
 
@@ -27,39 +29,44 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::domain::error::AppError;
 
-/// `WNetConnectionDialog1W` が利用者のキャンセルで返す値（`-1`）。
+/// The value `WNetConnectionDialog1W` returns when the user cancels (`-1`).
 const DIALOG_CANCELLED: u32 = 0xFFFF_FFFF;
 
-/// 切断で「接続が無い」（`ERROR_NOT_CONNECTED`）。
+/// "There is no connection" on disconnect (`ERROR_NOT_CONNECTED`).
 const ERROR_NOT_CONNECTED: u32 = 2250;
-/// 切断で「開いているファイル・検索がある」（`ERROR_OPEN_FILES`）。強制切断の確認へ進む。
+/// "There are open files or searches" on disconnect (`ERROR_OPEN_FILES`). Proceeds to the
+/// confirmation of a forced disconnect.
 const ERROR_OPEN_FILES: u32 = 2401;
-/// 切断で「デバイスが使用中」（`ERROR_DEVICE_IN_USE`）。強制しても外れないことがある。
+/// "The device is in use" on disconnect (`ERROR_DEVICE_IN_USE`). It may not come off even when
+/// forced.
 const ERROR_DEVICE_IN_USE: u32 = 2404;
 
-/// ドライブ文字の接続状態。
+/// The connection state of a drive letter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveConnection {
-    /// ネットワークドライブではない（ローカル・`subst`・未使用）。
+    /// Not a network drive (local, `subst`, or unused).
     NotNetwork,
-    /// 接続中。値は割り当て先の共有名（`\\srv\share`）。
+    /// Connected. The value is the share name of the assignment target (`\\srv\share`).
     Connected(String),
-    /// 永続割り当てだが今はサーバーへ未接続（エクスプローラーの赤い×）。値は共有名。
-    /// 切断（割り当ての削除）はできるので、[`Connected`](Self::Connected) と同じく対象に含める。
+    /// A persistent assignment that is not connected to the server now (the red × in Explorer).
+    /// The value is the share name. It can be disconnected (the assignment can be deleted), so it
+    /// is included in the targets just like [`Connected`](Self::Connected).
     Unavailable(String),
 }
 
 impl DriveConnection {
-    /// 切断の対象になるか（接続中か、永続割り当ての未接続）。
+    /// Whether it is a target of disconnecting (connected, or a persistent assignment that is not
+    /// connected).
     pub fn is_network(&self) -> bool {
         !matches!(self, Self::NotNetwork)
     }
 }
 
-/// `WNetGetConnectionW` の戻り値と（引けていれば）共有名から分類する純関数。
+/// A pure function that classifies from the return value of `WNetGetConnectionW` and (if it could
+/// be looked up) the share name.
 ///
-/// `ERROR_CONNECTION_UNAVAIL`（1201）は名前が返るので、`name` を保持して切断対象に残す。
-/// それ以外の失敗（`ERROR_NOT_CONNECTED` など）はネットワークドライブではない。
+/// `ERROR_CONNECTION_UNAVAIL` (1201) returns a name, so `name` is kept and the drive stays a
+/// disconnect target. Any other failure (such as `ERROR_NOT_CONNECTED`) is not a network drive.
 fn classify(code: u32, name: Option<String>) -> DriveConnection {
     match (code, name) {
         (c, Some(name)) if c == NO_ERROR.0 => DriveConnection::Connected(name),
@@ -68,14 +75,16 @@ fn classify(code: u32, name: Option<String>) -> DriveConnection {
     }
 }
 
-/// `letter:` の接続状態を引く。
+/// Looks up the connection state of `letter:`.
 ///
-/// 割り当て先は `WNetGetConnectionW`（`"Z:"` の形）で引く。リダイレクターが持つ接続情報を
-/// 引くだけで、開発機の実測（2026-10-10、50 回ずつ）はローカルのドライブで最大 1ms、接続中の
-/// NAS のドライブで初回 2.9ms・以後中央値 0.09ms だった。コマンドの有効条件（矢印キー 1 打ごと）
-/// と右クリックから呼んでよい根拠はこの実測で、サーバーへ繋がっていない永続割り当て（1201）と
-/// サードパーティのネットワークプロバイダーは未実測。
-/// `local_filesystem::resource_key` の UNC 正規化もここを単一ソースにする。
+/// The assignment target is looked up with `WNetGetConnectionW` (in the form `"Z:"`). It only
+/// looks up the connection information the redirector holds, and the measurement on the
+/// development machine (2026-10-10, 50 times each) was at most 1ms for a local drive, and for a
+/// drive of the connected NAS 2.9ms the first time and a median of 0.09ms afterwards. This
+/// measurement is the ground for calling it from the command's enabled condition (on every arrow
+/// key press) and from the right-click; a persistent assignment that is not connected to the
+/// server (1201) and third-party network providers have not been measured.
+/// The UNC normalization of `local_filesystem::resource_key` also uses this as its single source.
 pub fn drive_connection(letter: char) -> DriveConnection {
     if !letter.is_ascii_alphabetic() {
         return DriveConnection::NotNetwork;
@@ -85,7 +94,8 @@ pub fn drive_connection(letter: char) -> DriveConnection {
 
     let mut len: u32 = 260;
     let mut buf = vec![0u16; len as usize];
-    // SAFETY: `drive_wide` は NUL 終端。`buf` は書き込み先、`len` はその要素数（NUL 込み）。
+    // SAFETY: `drive_wide` is NUL-terminated. `buf` is the write destination, and `len` is its
+    // element count (NUL included).
     let mut result = unsafe {
         WNetGetConnectionW(
             PCWSTR(drive_wide.as_ptr()),
@@ -95,7 +105,8 @@ pub fn drive_connection(letter: char) -> DriveConnection {
     };
     if result == ERROR_MORE_DATA {
         buf = vec![0u16; len as usize];
-        // SAFETY: 同上。`len` は直前の呼び出しが返した必要サイズ。
+        // SAFETY: same as above. `len` is the required size the immediately preceding call
+        // returned.
         result = unsafe {
             WNetGetConnectionW(
                 PCWSTR(drive_wide.as_ptr()),
@@ -104,7 +115,8 @@ pub fn drive_connection(letter: char) -> DriveConnection {
             )
         };
     }
-    // 1201 でも名前は返る。他の失敗ではバッファが不定なので読まない。
+    // A name is returned even for 1201. On other failures the buffer is indeterminate, so it is
+    // not read.
     let name = (result == NO_ERROR || result == ERROR_CONNECTION_UNAVAIL).then(|| {
         if let Some(end) = buf.iter().position(|&c| c == 0) {
             buf.truncate(end);
@@ -114,13 +126,14 @@ pub fn drive_connection(letter: char) -> DriveConnection {
     classify(result.0, name)
 }
 
-/// OS 標準の「ネットワーク ドライブの割り当て」ダイアログを開く。
+/// Opens the OS standard "Map Network Drive" dialog.
 ///
-/// 文字の選択・再接続・別の資格情報は OS が受け持つ。`prefill` は共有名の初期値
-/// （`\\srv\share`）。成功なら割り当てられた文字、利用者のキャンセルなら `Ok(None)`。
-/// モーダルなので、**`WindowState` を借りたまま呼ばない**（呼び出し側の責務）。
+/// The OS takes care of choosing the letter, reconnecting and alternate credentials. `prefill` is
+/// the initial value of the share name (`\\srv\share`). On success it is the assigned letter, and
+/// `Ok(None)` if the user cancels. It is modal, so **do not call it while `WindowState` is
+/// borrowed** (the caller's responsibility).
 pub fn map_with_dialog(owner: HWND, prefill: Option<&str>) -> Result<Option<char>, AppError> {
-    // ダイアログが返すまで生きていればよい NUL 終端のワイド文字列。
+    // A NUL-terminated wide string that only has to stay alive until the dialog returns.
     let mut remote: Vec<u16> = prefill
         .map(|s| s.encode_utf16().chain(std::iter::once(0)).collect())
         .unwrap_or_default();
@@ -140,7 +153,7 @@ pub fn map_with_dialog(owner: HWND, prefill: Option<&str>) -> Result<Option<char
         dwFlags: DIALOG_FLAGS,
         ..Default::default()
     };
-    // SAFETY: `dialog` / `resource` / `remote` はこの呼び出しの間生きている。
+    // SAFETY: `dialog` / `resource` / `remote` stay alive during this call.
     let code = unsafe { WNetConnectionDialog1W(&mut dialog) }.0;
     match code {
         c if c == NO_ERROR.0 => Ok(drive_letter_of_index(dialog.dwDevNum)),
@@ -154,42 +167,46 @@ pub fn map_with_dialog(owner: HWND, prefill: Option<&str>) -> Result<Option<char
     }
 }
 
-/// 割り当てダイアログの `dwFlags`。初期値の有無にかかわらず `CONNDLG_USE_MRU` を付け、
-/// 共有名を入力できる（最近使ったパスの）コンボボックスにする。
+/// The `dwFlags` of the assignment dialog. Regardless of whether there is an initial value, it
+/// adds `CONNDLG_USE_MRU` to make the share name a combo box where one can type (of recently used
+/// paths).
 ///
-/// 無印は初期値の有無で別々に壊れる（2026-10-10、UIA で実測）:
-/// - 初期値あり・無印: 値は入るがフォルダー欄が**無効**（`IsEnabled = false`）になり、別の共有へ
-///   書き換えられない。
-/// - 初期値なし・無印: `CONNECTDLGSTRUCTW` の仕様では読み取り専用のパス表示へ既定化され、
-///   共有名を入力する入口が成立しない。
+/// Without a flag it breaks differently depending on whether there is an initial value
+/// (measured with UIA, 2026-10-10):
+/// - With an initial value, no flag: the value goes in, but the folder field becomes **disabled**
+///   (`IsEnabled = false`) and cannot be rewritten to another share.
+/// - Without an initial value, no flag: per the `CONNECTDLGSTRUCTW` specification it defaults to a
+///   read-only path display, and there is no entrance for typing a share name.
 ///
-/// `CONNDLG_USE_MRU` を付けると、どちらでもフォルダー欄は有効・編集可能で、初期値も入った
-/// まま残る。`CONNDLG_RO_PATH` は付けない（利用者が書き換えられなくなる）。
+/// With `CONNDLG_USE_MRU`, in both cases the folder field is enabled and editable, and the initial
+/// value also stays in. `CONNDLG_RO_PATH` is not added (the user could no longer rewrite it).
 const DIALOG_FLAGS: CONNECTDLGSTRUCT_FLAGS = CONNDLG_USE_MRU;
 
-/// `dwDevNum`（1 始まり、1 = `A`）を文字へ。範囲外は `None`。
+/// `dwDevNum` (1-based, 1 = `A`) to a letter. `None` when out of range.
 fn drive_letter_of_index(index: u32) -> Option<char> {
     (1..=26)
         .contains(&index)
         .then(|| (b'A' + (index - 1) as u8) as char)
 }
 
-/// [`disconnect`] の失敗。
+/// A failure of [`disconnect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectError {
-    /// 接続が無い（`ERROR_NOT_CONNECTED`, 2250）。
+    /// There is no connection (`ERROR_NOT_CONNECTED`, 2250).
     NotConnected,
-    /// 開いているファイル・検索がある（`ERROR_OPEN_FILES`, 2401）。強制切断の確認へ進む。
+    /// There are open files or searches (`ERROR_OPEN_FILES`, 2401). Proceeds to the confirmation
+    /// of a forced disconnect.
     OpenFiles,
-    /// デバイスが使用中（`ERROR_DEVICE_IN_USE`, 2404）。
+    /// The device is in use (`ERROR_DEVICE_IN_USE`, 2404).
     InUse,
-    /// その他の Win32 エラー。
+    /// Any other Win32 error.
     Other(u32),
-    /// 切る直前に引き直した接続先が、要求時に控えた接続先と違う（割り当て直された）。切っていない。
+    /// The destination looked up again just before disconnecting differs from the destination
+    /// noted at request time (it was reassigned). Nothing was disconnected.
     RemoteChanged,
 }
 
-/// `WNetCancelConnection2W` の戻り値を分類する純関数。
+/// A pure function that classifies the return value of `WNetCancelConnection2W`.
 fn classify_disconnect(code: u32) -> Result<(), DisconnectError> {
     match code {
         c if c == NO_ERROR.0 => Ok(()),
@@ -200,19 +217,23 @@ fn classify_disconnect(code: u32) -> Result<(), DisconnectError> {
     }
 }
 
-/// 2 つの接続先が同じ共有か（大文字小文字を区別しない。SMB のサーバー名・共有名は区別しない）。
+/// Whether two destinations are the same share (case-insensitive. SMB server names and share
+/// names are not case-sensitive).
 pub fn same_remote(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// `letter:` のネットワーク接続を切る。`force` なら開いているファイルがあっても切る。
+/// Disconnects the network connection of `letter:`. With `force`, it disconnects even when files
+/// are open.
 ///
-/// **切る直前に接続先を引き直し**、`expected_remote`（要求時に控えた接続先）と違えば切らずに
-/// [`DisconnectError::RemoteChanged`] を返す。要求から呼び出しまでに待ち（監視の解放）や
-/// 確認ダイアログが挟まり、その間に同じ文字が別の共有へ割り当て直されうるため。
+/// **It looks up the destination again just before disconnecting**, and if it differs from
+/// `expected_remote` (the destination noted at request time), it does not disconnect and returns
+/// [`DisconnectError::RemoteChanged`]. This is because a wait (releasing the watches) and a
+/// confirmation dialog sit between the request and the call, and in that time the same letter can
+/// be reassigned to another share.
 ///
-/// `CONNECT_UPDATE_PROFILE` を付けるので永続割り当ても消える。ブロックしうるため背景
-/// スレッドで呼ぶこと。
+/// It adds `CONNECT_UPDATE_PROFILE`, so a persistent assignment is erased too. It can block, so
+/// call it on a background thread.
 pub fn disconnect(letter: char, force: bool, expected_remote: &str) -> Result<(), DisconnectError> {
     match drive_connection(letter) {
         DriveConnection::Connected(now) | DriveConnection::Unavailable(now)
@@ -222,16 +243,17 @@ pub fn disconnect(letter: char, force: bool, expected_remote: &str) -> Result<()
     }
     let drive = format!("{}:", letter.to_ascii_uppercase());
     let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` は NUL 終端。
+    // SAFETY: `wide` is NUL-terminated.
     let code =
         unsafe { WNetCancelConnection2W(PCWSTR(wide.as_ptr()), CONNECT_UPDATE_PROFILE, force) }.0;
     classify_disconnect(code)
 }
 
-/// `\\server\share[\...]` から `\\server\share` を取り出す。`server` / `share` ともに
-/// 空でない 2 セグメントが要る（`\\server` だけなら share が無いので `None`）。
+/// Extracts `\\server\share` from `\\server\share[\...]`. Two segments, both `server` and `share`
+/// non-empty, are required (with `\\server` alone there is no share, so `None`).
 ///
-/// 大文字化などの正規化はしない——大小無視の比較は `JobManager` 側の比較器の仕事。
+/// No normalization such as uppercasing is done — the case-insensitive comparison is the job of
+/// the comparator on the `JobManager` side.
 pub(crate) fn share_of(unc: &str) -> Option<String> {
     let trimmed = unc.trim_start_matches('\\');
     let mut parts = trimmed.splitn(3, '\\');
@@ -240,8 +262,9 @@ pub(crate) fn share_of(unc: &str) -> Option<String> {
     Some(format!(r"\\{server}\{share}"))
 }
 
-/// UNC パス（`\\srv\share\a\b` / `\\?\UNC\srv\share\a`）の共有ルート `\\srv\share`。
-/// `\\srv` だけ・ドライブパス・相対パスは `None`（API は呼ばない文字列操作）。
+/// The share root `\\srv\share` of a UNC path (`\\srv\share\a\b` / `\\?\UNC\srv\share\a`).
+/// `\\srv` alone, a drive path or a relative path gives `None` (string manipulation that calls no
+/// API).
 pub fn share_root_of(path: &Path) -> Option<String> {
     let raw = path.to_string_lossy();
     let text = raw.as_ref();
@@ -262,9 +285,10 @@ pub fn share_root_of(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// フォルダー欄を編集可能に保つ `CONNDLG_USE_MRU` を常に付け、`CONNDLG_RO_PATH` は付けない。
-    /// 無印だと初期値ありでは欄が無効、初期値なしでは読み取り専用表示になり（実測と仕様,
-    /// PR#2557 P2）、共有名を入力・書き換えて割り当てる入口が成立しない。
+    /// Always adds `CONNDLG_USE_MRU`, which keeps the folder field editable, and never adds
+    /// `CONNDLG_RO_PATH`. Without a flag the field is disabled when there is an initial value and
+    /// shown read-only when there is none (measurement and specification, PR#2557 P2), and there
+    /// is no entrance for typing or rewriting a share name to assign it.
     #[test]
     fn dialog_flags_keep_the_path_editable() {
         assert_ne!(DIALOG_FLAGS.0 & CONNDLG_USE_MRU.0, 0);
@@ -274,15 +298,17 @@ mod tests {
         );
     }
 
-    /// 接続先の照合は大文字小文字を区別しない（SMB は区別しない）。違う共有は別物。
-    /// 区別すると、OS が返す綴りの揺れだけで切断を拒んでしまう。
+    /// The check of destinations is case-insensitive (SMB does not distinguish case). A different
+    /// share is a different thing. If case were distinguished, a mere variation in spelling
+    /// returned by the OS would make it refuse the disconnect.
     #[test]
     fn same_remote_ignores_case_only() {
         assert!(same_remote(r"\\SRV\Share", r"\\srv\share"));
         assert!(!same_remote(r"\\srv\A", r"\\srv\B"));
     }
 
-    /// 赤い×の永続割り当て（1201）を切断対象から落とさない。それ以外の失敗は対象外。
+    /// A persistent assignment with the red × (1201) is not dropped from the disconnect targets.
+    /// Any other failure is out of scope.
     #[test]
     fn classify_maps_wnet_codes() {
         let name = || Some(r"\\srv\share".to_string());
@@ -300,7 +326,7 @@ mod tests {
         assert!(!DriveConnection::NotNetwork.is_network());
     }
 
-    /// 2401 だけが強制切断の確認へ進む。他のコードを混ぜない。
+    /// Only 2401 proceeds to the confirmation of a forced disconnect. Other codes are not mixed in.
     #[test]
     fn classify_disconnect_maps_codes() {
         assert_eq!(classify_disconnect(0), Ok(()));

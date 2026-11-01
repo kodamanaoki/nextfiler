@@ -1,19 +1,22 @@
-//! ネイティブプレビュー解決バックエンド（#795 / #849）。
+//! The native preview resolution backend (#795 / #849).
 //!
-//! [`crate::application::preview::PreviewResolver`] の既定実装。拡張子で分類し、画像は WIC で
-//! 32bpp DIB へデコード、テキストは先頭プレフィックスを読んでエンコーディング判定する。いずれにも
-//! 該当しない形式は OS の IPreviewHandler（PDF 等）を試し、CLSID をレジストリから解決して
-//! [`PreviewResult::Handler`] を返す（#849）。ハンドラー未登録ならメタ表示へ落とす。
+//! The default implementation of [`crate::application::preview::PreviewResolver`]. It classifies by
+//! extension, decodes an image with WIC into a 32bpp DIB, and for text reads the head prefix and
+//! decides the encoding. For a format that matches neither, it tries the OS's IPreviewHandler (PDF
+//! etc.), resolves the CLSID from the registry and returns [`PreviewResult::Handler`] (#849). If no
+//! handler is registered, it falls to the metadata display.
 //!
-//! ハンドラーの実ホスティング（COM 生成・`DoPreview`）は STA 束縛のため UI スレッド（presentation
-//! 層）が担い、本モジュールは「CLSID 解決」と「実ファイルの用意（仮想ファイルは一時ファイルへ
-//! spill）」までを担う。CLSID は `u128` で運び application 層を windows 非依存に保つ。
+//! The real hosting of the handler (COM creation, `DoPreview`) is bound to an STA, so the UI thread
+//! (presentation layer) does it, and this module handles up to "CLSID resolution" and "preparing
+//! the real file (a virtual file is spilled to a temporary file)". The CLSID is carried as a `u128`
+//! to keep the application layer independent of windows.
 //!
-//! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA 初期化済み
-//! （[`crate::infrastructure::com_scope::ComScope`]）のため、本モジュールでは追加の COM 初期化を
-//! 行わない。WIC ファクトリはフリースレッドだが、STA 初期化済みスレッドからの生成で問題ない。
-//! UI 部品を持たず OS 機能への接続のみを担うため presentation ではなく infrastructure に置く
-//! （サムネイル [`crate::infrastructure::thumbnail`] と同方針）。
+//! COM is already STA-initialized by the Concurrent lane of `JobManager` when each worker thread
+//! starts ([`crate::infrastructure::com_scope::ComScope`]), so this module does no additional COM
+//! initialization. The WIC factory is free-threaded, but creating it from an STA-initialized thread
+//! is fine. It has no UI parts and only connects to OS functions, so it is placed in infrastructure
+//! rather than presentation (the same policy as the thumbnails,
+//! [`crate::infrastructure::thumbnail`]).
 
 use crate::application::preview::{
     self, MAX_HANDLER_SPILL_BYTES, MAX_IMAGE_BYTES, MetaReason, PreviewCategory, PreviewHandler,
@@ -25,7 +28,7 @@ use crate::infrastructure::temp_spill::spill_to_temp;
 use crate::infrastructure::wic_image::{ImageDecodeError, decode_image_to_dib};
 use std::io::Read;
 
-/// ネイティブプレビュー解決バックエンド。画像（WIC）とテキストをデコードする。
+/// The native preview resolution backend. It decodes images (WIC) and text.
 pub struct NativePreviewResolver;
 
 impl NativePreviewResolver {
@@ -33,32 +36,35 @@ impl NativePreviewResolver {
         Self
     }
 
-    /// 画像を WIC で 32bpp PBGRA の DIB へデコードする。サイズ上限超過はメタ（TooLarge）、
-    /// 読み取り/デコード失敗はメタ（DecodeFailed）へ落とす。
+    /// Decodes an image with WIC into a 32bpp PBGRA DIB. Exceeding the size limit falls to
+    /// metadata (TooLarge), and a read/decode failure falls to metadata (DecodeFailed).
     fn resolve_image(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        // サイズ既知で上限超過なら復号を試みない。
+        // If the size is known and over the limit, do not try to decode.
         if request.size > MAX_IMAGE_BYTES {
             return Ok(meta(request, MetaReason::TooLarge));
         }
-        // 上限 + 1 まで読む。上限を超えて読めた場合は TooLarge 扱い（サイズ未知の FS に備える）。
+        // Read up to the limit + 1. If more than the limit could be read, treat it as TooLarge (to
+        // prepare for a file system whose size is unknown).
         let (bytes, more) = read_bounded(request, MAX_IMAGE_BYTES as usize)?;
         if more {
             return Ok(meta(request, MetaReason::TooLarge));
         }
         match decode_image_to_dib(&bytes, None) {
             Ok(bitmap) => Ok(PreviewResult::Image(Box::new(bitmap))),
-            // デコード後のピクセル数が上限超過（小さな圧縮入力でも巨大展開になり得る）。
+            // The pixel count after decoding is over the limit (even a small compressed input can
+            // expand hugely).
             Err(ImageDecodeError::TooLarge) => Ok(meta(request, MetaReason::TooLarge)),
             Err(ImageDecodeError::Failed) => Ok(meta(request, MetaReason::DecodeFailed)),
         }
     }
 
-    /// テキストの先頭プレフィックスを読み、BOM/UTF-8 判定でデコードする。判定が付かない
-    /// バイト列はシステムの ANSI コードページで読む（[`ansi_default`]、#1361）。
+    /// Reads the head prefix of the text and decodes it by BOM/UTF-8 detection. Bytes that cannot
+    /// be decided are read with the system's ANSI code page ([`ansi_default`], #1361).
     ///
-    /// 読む量は**定数ではなく要求が持つ** [`PreviewRequest::text_limit`]（#2002）。同じ
-    /// ファイルを既定の 256KiB と全文の 8MiB で読み分けるのが「本文をすべて読み込む」の実体で、
-    /// ここで定数を見てしまうと再要求が同じ長さで返る。
+    /// The amount to read is **not a constant but what the request carries**,
+    /// [`PreviewRequest::text_limit`] (#2002). Reading the same file with the default 256KiB and
+    /// with the full-text 8MiB is the substance of "load the whole text", and if a constant were
+    /// looked at here, a re-request would come back with the same length.
     fn resolve_text(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
         let (bytes, more) = read_bounded(request, request.text_limit)?;
         let options = preview::DecodeOptions::auto(ansi_default());
@@ -66,26 +72,28 @@ impl NativePreviewResolver {
         Ok(PreviewResult::Text(text))
     }
 
-    /// 未対応形式を OS の IPreviewHandler でホストするための材料を用意する（#849）。
+    /// Prepares the material to host an unsupported format with the OS's IPreviewHandler (#849).
     ///
-    /// 拡張子からプレビューハンドラーの CLSID をレジストリで引き、見つからなければ `Meta(Unsupported)`。
-    /// 実ファイルは、ローカル実ファイルなら元パスをそのまま、仮想（クラウド/アーカイブ）なら
-    /// 一時ファイルへ書き出して渡す（上限超過は `Meta(TooLarge)`）。実際の COM 生成・`DoPreview`
-    /// は UI スレッド（presentation 層）が行う。
+    /// Looks up the CLSID of the preview handler from the extension in the registry, and if it is
+    /// not found, `Meta(Unsupported)`. For the real file, a local real file is passed with its
+    /// original path as is, and a virtual one (cloud/archive) is written to a temporary file and
+    /// passed (over the limit is `Meta(TooLarge)`). The actual COM creation and `DoPreview` are
+    /// done by the UI thread (presentation layer).
     fn resolve_handler(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        // 拡張子（ドット無し・小文字）。無ければハンドラーは引けない。
+        // The extension (no dot, lowercase). Without it the handler cannot be looked up.
         let Some(ext_bare) = logical_extension(request) else {
             return Ok(meta(request, MetaReason::Unsupported));
         };
 
-        // CLSID をレジストリから解決。未登録ならメタ表示へ。
+        // Resolve the CLSID from the registry. If unregistered, go to the metadata display.
         let Some(clsid) = resolve_preview_handler_clsid(&format!(".{ext_bare}")) else {
             return Ok(meta(request, MetaReason::Unsupported));
         };
 
-        // ハンドラーへ渡す実ファイルを用意する。
+        // Prepare the real file to pass to the handler.
         let (file_path, tempdir) = if request.is_virtual {
-            // 仮想ファイルは実体が無いため一時ファイルへ spill（上限ガード）。
+            // A virtual file has no real entity, so spill it to a temporary file (with a limit
+            // guard).
             if request.size > MAX_HANDLER_SPILL_BYTES {
                 return Ok(meta(request, MetaReason::TooLarge));
             }
@@ -95,11 +103,11 @@ impl NativePreviewResolver {
             }
             match spill_to_temp(&bytes, "preview", &ext_bare) {
                 Ok((dir, path)) => (path, Some(dir)),
-                // spill 失敗はメタ表示へ落とす（クラッシュしない）。
+                // A spill failure falls to the metadata display (no crash).
                 Err(_) => return Ok(meta(request, MetaReason::DecodeFailed)),
             }
         } else {
-            // ローカル実ファイルは元パスを直接渡す（spill 不要）。
+            // A local real file passes its original path directly (no spill needed).
             (request.path.clone(), None)
         };
 
@@ -107,7 +115,8 @@ impl NativePreviewResolver {
             clsid,
             file_path,
             _tempdir: tempdir,
-            // UI 側ホスティング失敗時のフォールバック（ハンドラーは登録済みなので DecodeFailed）。
+            // The fallback when hosting on the UI side fails (the handler is registered, so
+            // DecodeFailed).
             fallback_meta: meta_of(request, MetaReason::DecodeFailed),
         }))
     }
@@ -121,37 +130,42 @@ impl Default for NativePreviewResolver {
 
 impl PreviewResolver for NativePreviewResolver {
     fn resolve(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError> {
-        // 分類は論理ファイル名（display_name）由来の拡張子で行う。クラウド/アーカイブの opaque-ID
-        // path（`gdrive://<id>` 等）では path から拡張子を取れないため。
+        // Classification uses the extension from the logical file name (display_name), because the
+        // extension cannot be taken from the path for an opaque-ID path of cloud/archive
+        // (`gdrive://<id>` etc.).
         match preview::classify_ext(logical_extension(request).as_deref()) {
             PreviewCategory::Image => self.resolve_image(request),
             PreviewCategory::Text => self.resolve_text(request),
-            // 未対応形式は OS の IPreviewHandler を試し、未登録ならメタ表示へ落とす（#849）。
+            // An unsupported format tries the OS's IPreviewHandler, and if unregistered falls to
+            // the metadata display (#849).
             PreviewCategory::Other => self.resolve_handler(request),
         }
     }
 }
 
-/// BOM 無し・UTF-8 としても妥当でないテキストを読むときの既定エンコーディング（#1361）。
+/// The default encoding when reading text that has no BOM and is not valid UTF-8 either (#1361).
 ///
-/// システムの ANSI コードページ（`GetACP`）から導く——日本語 Windows なら 932 → Shift_JIS で、
-/// 従来 `from_utf8_lossy` で必ず化けていたファイルがそのまま読める。コードページはプロセスの
-/// 実行中に変わらないので 1 度だけ引いて憶える（テキストプレビューのたびに走る経路のため）。
+/// It is derived from the system's ANSI code page (`GetACP`) — on Japanese Windows that is 932 →
+/// Shift_JIS, and files that were always garbled by `from_utf8_lossy` before can be read as they
+/// are. The code page does not change while the process runs, so it is looked up once and
+/// remembered (because this route runs on every text preview).
 ///
-/// チェックサムファイルで検証（#1391）も同じ既定で読む。ジョブ（application）は Win32 に
-/// 触れないので、投入する UI 側がここで引いた値をジョブへ渡す。
+/// Verification with a checksum file (#1391) reads with the same default. A job (application) does
+/// not touch Win32, so the UI side that submits it passes the value looked up here to the job.
 pub(crate) fn ansi_default() -> preview::TextEncoding {
     static CACHED: std::sync::OnceLock<preview::TextEncoding> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        // SAFETY: 引数を取らず、プロセスの ANSI コードページ番号を返すだけの呼び出し。
+        // SAFETY: a call that takes no arguments and only returns the process's ANSI code page
+        // number.
         let codepage = unsafe { windows::Win32::Globalization::GetACP() };
         preview::TextEncoding::from_ansi_codepage(codepage)
     })
 }
 
-/// 分類・handler 解決に使う拡張子（ドット無し・小文字）。クラウド/アーカイブの opaque-ID path
-/// （`gdrive://<id>` 等）は path から拡張子を取れないため、論理ファイル名（`display_name`）を優先し、
-/// 無ければ path へフォールバックする。拡張子が無ければ `None`。
+/// The extension used for classification and handler resolution (no dot, lowercase). The extension
+/// cannot be taken from the path for an opaque-ID path of cloud/archive (`gdrive://<id>` etc.), so
+/// the logical file name (`display_name`) takes priority, and if it has none it falls back to the
+/// path. `None` if there is no extension.
 fn logical_extension(request: &PreviewRequest) -> Option<String> {
     std::path::Path::new(&request.display_name)
         .extension()
@@ -160,7 +174,7 @@ fn logical_extension(request: &PreviewRequest) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
-/// メタ情報（フォールバック表示の中身）を組み立てる。
+/// Builds the metadata (the content of the fallback display).
 fn meta_of(request: &PreviewRequest, reason: MetaReason) -> PreviewMeta {
     PreviewMeta {
         path: request.path.clone(),
@@ -172,22 +186,24 @@ fn meta_of(request: &PreviewRequest, reason: MetaReason) -> PreviewMeta {
     }
 }
 
-/// メタ表示（フォールバック）結果を組み立てる。
+/// Builds the metadata display (fallback) result.
 fn meta(request: &PreviewRequest, reason: MetaReason) -> PreviewResult {
     PreviewResult::Meta(meta_of(request, reason))
 }
 
-/// `request.fs.open_read_bounded` で先頭最大 `limit` バイトを読む。戻り値の 2 要素目は「上限を
-/// 超えてまだデータがあったか」（`limit + 1` バイト目が読めたか）。
+/// Reads at most `limit` bytes from the head with `request.fs.open_read_bounded`. The second
+/// element of the return value is "whether there was still data beyond the limit" (whether the
+/// `limit + 1`th byte could be read).
 ///
-/// 上限は**読み側の `take()` ではなく FS 側の入口**に渡す（#1091）。クラウド/接続型では
-/// `open_read()` のストリームを途中で drop すれば転送は止まるが、アーカイブの `open_read()` は
-/// エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、戻ってきた時点で手遅れになる。
-/// `request.size`（`get_item()` 由来）による事前ガードも、申告サイズが実際より小さい場合
-/// （zip の嘘ヘッダー・`.gz` の ISIZE の剰余）には効かない。
+/// The limit is passed to **the entry point on the file system side, not to `take()` on the reading
+/// side** (#1091). For cloud/connection file systems, dropping the stream of `open_read()` midway
+/// stops the transfer, but an archive's `open_read()` expands the whole entry into a `Vec<u8>`
+/// before returning a `Cursor`, so by the time it returns it is too late. A pre-guard by
+/// `request.size` (derived from `get_item()`) does not work either when the declared size is
+/// smaller than the real one (a lying header of a zip, the remainder of the ISIZE of a `.gz`).
 fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool), AppError> {
-    // limit + 1 まで読み、超過を検出する。
-    // プレビューは世代識別子で破棄するだけでトークンを持たない（#2108）。
+    // Read up to limit + 1 and detect the excess.
+    // A preview is only discarded by its generation identifier and holds no token (#2108).
     let mut reader = request
         .fs
         .open_read_bounded(&request.path, limit as u64 + 1, None)?;
@@ -200,21 +216,22 @@ fn read_bounded(request: &PreviewRequest, limit: usize) -> Result<(Vec<u8>, bool
     Ok((buf, more))
 }
 
-/// 拡張子（先頭ドット付き・小文字、例 `".pdf"`）に対応するプレビューハンドラーの CLSID を
-/// レジストリから解決する。見つからなければ `None`。CLSID は `u128` で返す（application 層を
-/// windows 非依存に保つ）。
+/// Resolves from the registry the CLSID of the preview handler for an extension (with the leading
+/// dot, lowercase, e.g. `".pdf"`). `None` if not found. The CLSID is returned as a `u128` (to keep
+/// the application layer independent of windows).
 ///
-/// 探索順（`IPreviewHandler` の shellex カテゴリ GUID `{8895b1c6-...}` の既定値を読む）:
-/// 1. `HKCR\.ext\shellex\{...}`（拡張子直下に登録するハンドラー）
-/// 2. `HKCR\.ext`（既定値 = ProgID）→ `HKCR\<ProgID>\shellex\{...}`
-/// 3. `HKCR\SystemFileAssociations\.ext\shellex\{...}`（システム関連付け）
+/// Search order (reads the default value of the shellex category GUID `{8895b1c6-...}` of
+/// `IPreviewHandler`):
+/// 1. `HKCR\.ext\shellex\{...}` (a handler registered directly under the extension)
+/// 2. `HKCR\.ext` (default value = ProgID) → `HKCR\<ProgID>\shellex\{...}`
+/// 3. `HKCR\SystemFileAssociations\.ext\shellex\{...}` (system associations)
 fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
     use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
 
-    /// プレビューハンドラー shellex カテゴリの GUID（`IPreviewHandler` の IID）。
+    /// The GUID of the preview handler shellex category (the IID of `IPreviewHandler`).
     const PREVIEW_SHELLEX: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 
-    // 1. 拡張子直下の shellex。
+    // 1. The shellex directly under the extension.
     if let Some(clsid) = read_reg_default(
         HKEY_CLASSES_ROOT,
         &format!("{ext_with_dot}\\shellex\\{PREVIEW_SHELLEX}"),
@@ -224,7 +241,7 @@ fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
         return Some(clsid);
     }
 
-    // 2. 拡張子 → ProgID → shellex。
+    // 2. Extension → ProgID → shellex.
     if let Some(progid) = read_reg_default(HKEY_CLASSES_ROOT, ext_with_dot)
         && let Some(clsid) = read_reg_default(
             HKEY_CLASSES_ROOT,
@@ -235,7 +252,7 @@ fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
         return Some(clsid);
     }
 
-    // 3. SystemFileAssociations。
+    // 3. SystemFileAssociations.
     read_reg_default(
         HKEY_CLASSES_ROOT,
         &format!("SystemFileAssociations\\{ext_with_dot}\\shellex\\{PREVIEW_SHELLEX}"),
@@ -243,18 +260,20 @@ fn resolve_preview_handler_clsid(ext_with_dot: &str) -> Option<u128> {
     .and_then(|s| parse_clsid_string(&s))
 }
 
-/// レジストリキーの既定値（`REG_SZ`）を文字列として読む。存在しない/読めない場合は `None`。
+/// Reads the default value (`REG_SZ`) of a registry key as a string. `None` if it does not exist or
+/// cannot be read.
 ///
-/// [`RegKey::read_string`] は名前が空文字のときキーの既定値を読む。
+/// [`RegKey::read_string`] reads the key's default value when the name is an empty string.
 fn read_reg_default(root: windows::Win32::System::Registry::HKEY, subkey: &str) -> Option<String> {
     RegKey::open(root, subkey).and_then(|k| k.read_string(""))
 }
 
-/// GUID 文字列（`"{8895B1C6-...}"` / ハイフン有無・大小問わず）を `u128` へ変換する。
+/// Converts a GUID string (`"{8895B1C6-...}"`, with or without hyphens, any case) to a `u128`.
 ///
-/// 波括弧とハイフンを除いた 32 桁の 16 進を big-endian の `u128` として解釈する。これは
-/// `windows::core::GUID::from_u128` の並び（`data1` を上位に置く）と一致するため、presentation 層で
-/// `GUID::from_u128` へ復元すれば元の CLSID に戻る。桁数不正・非 16 進は `None`。
+/// The 32 hexadecimal digits without braces and hyphens are interpreted as a big-endian `u128`.
+/// This matches the layout of `windows::core::GUID::from_u128` (`data1` goes in the upper bits), so
+/// restoring it with `GUID::from_u128` in the presentation layer returns the original CLSID. A
+/// wrong digit count or non-hexadecimal is `None`.
 fn parse_clsid_string(s: &str) -> Option<u128> {
     let hex: String = s
         .chars()
@@ -323,11 +342,12 @@ mod tests {
         }
     }
 
-    /// 全文の上限（#2002）を積んだ要求は、既定の上限で切られずにそこまで読める。
+    /// A request carrying the full-text limit (#2002) can read up to it without being cut at the
+    /// default limit.
     ///
-    /// **打ち切りの有無だけでなく実際の長さも見る**——`resolve_text` が定数を読んだままだと、
-    /// 「本文をすべて読み込む」が同じ 256KiB を返し、しかも `truncated` は正しく立つので
-    /// 注記の見た目だけでは気付けない。
+    /// **Look at the actual length, not only whether it was cut off** — if `resolve_text` kept
+    /// reading the constant, "load the whole text" would return the same 256KiB, and `truncated`
+    /// would still be raised correctly, so it cannot be noticed from the look of the note alone.
     #[test]
     fn a_request_carrying_the_full_limit_reads_past_the_default_one() {
         let resolver = NativePreviewResolver::new();
@@ -336,14 +356,22 @@ mod tests {
         req.text_limit = TEXT_PREVIEW_FULL_LIMIT_BYTES;
         match resolver.resolve(&req).unwrap() {
             PreviewResult::Text(t) => {
-                assert_eq!(t.text.len(), len, "全文の上限までは切らずに読むこと");
-                assert!(!t.truncated, "上限に届いていないので打ち切りではない");
+                assert_eq!(
+                    t.text.len(),
+                    len,
+                    "must read up to the full limit without cutting"
+                );
+                assert!(
+                    !t.truncated,
+                    "not a cut-off because the limit was not reached"
+                );
             }
             other => panic!("expected Text, got {other:?}"),
         }
     }
 
-    /// 全文の上限も超えるファイルはそこで打ち切る（外部ビューアーへ委ねる, #1384）。
+    /// A file that exceeds even the full-text limit is cut off there (left to an external viewer,
+    /// #1384).
     #[test]
     fn text_over_the_full_limit_is_still_truncated() {
         let resolver = NativePreviewResolver::new();
@@ -362,12 +390,13 @@ mod tests {
         }
     }
 
-    /// 読み取りは **`open_read_bounded()` に上限を渡して**行う（#1091）。
+    /// Reading is done by **passing the limit to `open_read_bounded()`** (#1091).
     ///
-    /// `open_read()` してから読み側で `take()` する形では、アーカイブがエントリ全体を展開して
-    /// から `Cursor` を返すため手遅れになる（`request.size` による事前ガードも、申告サイズが
-    /// 実際より小さい入力には効かない）。バイト数の比較では両者を区別できないので、呼び出し
-    /// そのものを固定する。
+    /// With the form that does `open_read()` and then `take()` on the reading side, an archive
+    /// expands the whole entry before returning a `Cursor`, so it is too late (a pre-guard by
+    /// `request.size` does not work for an input whose declared size is smaller than the real one
+    /// either). A comparison of byte counts cannot tell the two apart, so the call itself is
+    /// pinned.
     #[test]
     fn text_preview_reads_through_bounded_entry_point() {
         let resolver = NativePreviewResolver::new();
@@ -394,7 +423,7 @@ mod tests {
                 c,
                 CallLog::OpenReadBounded(_, limit) if *limit == TEXT_PREVIEW_LIMIT_BYTES as u64 + 1
             )),
-            "上限 + 1 を FS 側の入口へ渡すべき: {:?}",
+            "the limit + 1 must be passed to the file system's entry point: {:?}",
             mock.get_calls()
         );
         assert!(
@@ -402,18 +431,19 @@ mod tests {
                 .get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenRead(_))),
-            "上限なしの open_read() を使ってはならない: {:?}",
+            "open_read() without a limit must not be used: {:?}",
             mock.get_calls()
         );
     }
 
     #[test]
     fn parse_clsid_string_roundtrips_with_guid_from_u128() {
-        // 波括弧・ハイフン付きの標準表記。
+        // The standard notation with braces and hyphens.
         let clsid =
             parse_clsid_string("{8895B1C6-B41F-4C1C-A562-0D564250836F}").expect("valid guid");
         assert_eq!(clsid, 0x8895b1c6_b41f_4c1c_a562_0d564250836f);
-        // GUID::from_u128 で復元すると元の GUID になる（presentation 側の復元経路と一致）。
+        // Restoring with GUID::from_u128 gives the original GUID (the same as the restore route on
+        // the presentation side).
         let guid = windows::core::GUID::from_u128(clsid);
         assert_eq!(guid.data1, 0x8895b1c6);
         assert_eq!(guid.data2, 0xb41f);
@@ -425,9 +455,9 @@ mod tests {
     fn parse_clsid_string_rejects_malformed() {
         assert!(parse_clsid_string("").is_none());
         assert!(parse_clsid_string("not-a-guid").is_none());
-        // 桁数不足。
+        // Too few digits.
         assert!(parse_clsid_string("{8895B1C6}").is_none());
-        // 32 桁だが非 16 進を含む（G）。
+        // 32 digits but contains a non-hexadecimal character (G).
         assert!(parse_clsid_string("GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG").is_none());
     }
 
@@ -446,7 +476,8 @@ mod tests {
 
     #[test]
     fn logical_extension_prefers_display_name_over_opaque_path() {
-        // クラウド opaque-ID path（拡張子なし）でも display_name から拡張子を得る。
+        // Even for a cloud opaque-ID path (no extension), the extension is obtained from
+        // display_name.
         let mock = MockFileSystem::new(vec!["gdrive://abc123"]);
         let req = PreviewRequest {
             fs: Arc::new(mock),
@@ -459,7 +490,7 @@ mod tests {
         };
         assert_eq!(logical_extension(&req).as_deref(), Some("pdf"));
 
-        // display_name に拡張子が無ければ path へフォールバック。
+        // If display_name has no extension, fall back to the path.
         let mock2 = MockFileSystem::new(vec!["/x/a.txt"]);
         let req2 = PreviewRequest {
             fs: Arc::new(mock2),
@@ -475,8 +506,9 @@ mod tests {
 
     #[test]
     fn opaque_cloud_path_classifies_by_display_name() {
-        // path が opaque-ID（gdrive://<id>）でも、display_name の拡張子で分類され Text 経路に乗る。
-        // （修正前は path.extension() が None のため Other→handler で常に Unsupported に落ちていた。）
+        // Even when the path is an opaque ID (gdrive://<id>), it is classified by the extension of
+        // display_name and takes the Text route. (Before the fix, path.extension() was None, so it
+        // always fell Other → handler → Unsupported.)
         let resolver = NativePreviewResolver::new();
         let mock = MockFileSystem::new(vec!["gdrive://xyz"]);
         mock.set_read_data(PathBuf::from("gdrive://xyz"), b"cloud text".to_vec());
@@ -498,7 +530,8 @@ mod tests {
     #[test]
     fn oversized_image_falls_back_to_meta_too_large() {
         let resolver = NativePreviewResolver::new();
-        // 実バイトは小さいがサイズを上限超過に偽装（get_item 由来 size のガードを検証）。
+        // The real bytes are small but the size is faked to exceed the limit (verifies the guard on
+        // the size derived from get_item).
         let mock = MockFileSystem::new(vec!["/x/huge.png"]);
         mock.set_read_data(PathBuf::from("/x/huge.png"), vec![0u8; 8]);
         let req = PreviewRequest {
@@ -516,8 +549,8 @@ mod tests {
         }
     }
 
-    /// 実画像（手組み BMP）が WIC で DIB へデコードされることを確認する（Win32 WIC 必須のため
-    /// `windows-latest` CI でのみ実行）。
+    /// Confirms that a real image (a hand-built BMP) is decoded into a DIB by WIC (it needs Win32
+    /// WIC, so it runs only in the `windows-latest` CI).
     #[cfg(windows)]
     #[test]
     fn real_bmp_decodes_to_image() {
@@ -535,7 +568,7 @@ mod tests {
         }
     }
 
-    /// 幅・高さ `n` の単色 24bpp BMP を手組みする（外部エンコーダ不要）。
+    /// Hand-builds a single-color 24bpp BMP of width and height `n` (no external encoder needed).
     #[cfg(windows)]
     fn make_bmp(n: i32) -> Vec<u8> {
         let (width, height) = (n, n);

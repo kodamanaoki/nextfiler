@@ -1,22 +1,25 @@
-//! ネットワーク共有の到達性プローブ（#1376）。
+//! The reachability probe for network shares (#1376).
 //!
-//! 到達不能な IP の UNC へ `GetFileAttributesW` を掛けると、初回は約 21 秒ブロックする
-//! （直後の再問い合わせは SMB の否定キャッシュで即座に返る）。列挙の前に TCP 445 への
-//! 接続を短い予算で試し、応答が無いホストへは OS の長いタイムアウトを踏む前に失敗させる。
+//! Calling `GetFileAttributesW` on a UNC path with an unreachable IP blocks for about 21 seconds
+//! the first time (a re-query right after returns at once thanks to SMB's negative cache). Before
+//! enumerating, a TCP 445 connection is tried with a short budget, so that a host that does not
+//! respond fails before the OS's long timeout is stepped on.
 //!
-//! - 判定は**ホスト単位**で、結果はプロセス全域にキャッシュする（到達可 30 秒・不能 10 秒・
-//!   不明 10 秒）。
-//! - **拒否（`ConnectionRefused`）は到達可**として扱う。ホストは生きており、SMB の可否の判断は
-//!   OS に任せる。
-//! - **到達不能と言うのは、解決した全アドレスへの接続が予算いっぱい応答しなかったときだけ。**
-//!   アドレスは並列に試すので、IPv6 だけ塞がれていて IPv4 で通るホストは到達可になる。
-//!   名前解決の失敗・名前解決だけで予算を使い切った・その他のエラーは「分からない」で、
-//!   従来どおり OS の経路へ進める。
-//! - UNC とマップドライブ以外（ローカル・WebDAV リダイレクター・`DavWWWRoot`・tsclient・WSL）は
-//!   プローブしない。
+//! - The decision is **per host**, and the result is cached process-wide (reachable 30 seconds,
+//!   unreachable 10 seconds, unknown 10 seconds).
+//! - **A refusal (`ConnectionRefused`) is treated as reachable.** The host is alive, and the
+//!   judgment of whether SMB is possible is left to the OS.
+//! - **"Unreachable" is stated only when the connections to all the resolved addresses got no
+//!   response for the whole budget.** The addresses are tried in parallel, so a host where only
+//!   IPv6 is blocked but IPv4 gets through is reachable. A name-resolution failure, a budget used
+//!   up by name resolution alone, and any other error are "unknown", and proceed to the OS route
+//!   as before.
+//! - Anything other than UNC and mapped drives (local, the WebDAV redirector, `DavWWWRoot`,
+//!   tsclient, WSL) is not probed.
 //!
-//! 最大で予算ぶん呼び出し元を待たせる。UI スレッドから呼ぶのは、従来それ以上に長く止まっていた
-//! 経路（UNC 自動接続の `WNetAddConnection2W`・argv の `is_dir`）の前置きに限る。
+//! It makes the caller wait for the budget at most. Calling it from the UI thread is limited to
+//! the preamble of routes that used to stall for longer than that (`WNetAddConnection2W` of UNC
+//! auto-connect, and `is_dir` of argv).
 
 use std::collections::HashMap;
 use std::io;
@@ -27,46 +30,50 @@ use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// 到達性の判定結果。
+/// The result of a reachability decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reachability {
-    /// 応答があった（いずれかのアドレスへ接続成功、または明示的な拒否）。
+    /// There was a response (a connection to some address succeeded, or an explicit refusal).
     Reachable,
-    /// 解決した全アドレスへの接続が、予算いっぱい応答しなかった（タイムアウト）か経路が無い。
+    /// The connections to all the resolved addresses got no response for the whole budget
+    /// (timeout), or there is no route.
     Unreachable,
-    /// 判定できない（プローブ対象外・名前解決の失敗や予算切れ・その他のエラー）。
+    /// Cannot be decided (not a probe target, a name-resolution failure or an exhausted budget, or
+    /// any other error).
     Unknown,
 }
 
-/// 既定のタイムアウト（ミリ秒）。値の根拠は [`NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS`]。
+/// The default timeout (milliseconds). The ground for the value is
+/// [`NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS`].
 ///
 /// [`NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS`]: crate::domain::config::NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS
 pub const DEFAULT_TIMEOUT_MS: u32 = crate::domain::config::NETWORK_REACHABILITY_TIMEOUT_DEFAULT_MS;
-/// SMB のポート。
+/// The SMB port.
 const SMB_PORT: u16 = 445;
-/// 到達可の結果を保持する時間。
+/// How long a reachable result is kept.
 const REACHABLE_TTL: Duration = Duration::from_secs(30);
-/// 到達不能の結果を保持する時間。
+/// How long an unreachable result is kept.
 const UNREACHABLE_TTL: Duration = Duration::from_secs(10);
-/// 判定できなかった結果を保持する時間。保存しないと、名前解決の遅いホストへ入り直すたびに
-/// 予算ぶん待つ（UNC 自動接続では UI スレッドで）。
+/// How long an undecidable result is kept. Without keeping it, every re-entry into a host with
+/// slow name resolution waits for the budget (on the UI thread in UNC auto-connect).
 const UNKNOWN_TTL: Duration = Duration::from_secs(10);
-/// 並列に試すアドレスの上限。
+/// The upper limit of addresses tried in parallel.
 const MAX_ADDRS: usize = 8;
-/// 接続の打ち切り（`connect_timeout` が返る時刻）から結果を受け取るまでの猶予。
+/// The grace from the cut-off of a connection (the time `connect_timeout` returns) until the
+/// result is received.
 const COLLECT_GRACE: Duration = Duration::from_millis(250);
 
 static TIMEOUT_MS: AtomicU32 = AtomicU32::new(DEFAULT_TIMEOUT_MS);
 
-/// プローブの予算（ミリ秒）を設定する。`0` はプローブ無効。
+/// Sets the probe budget (milliseconds). `0` disables the probe.
 pub fn set_timeout_ms(ms: u32) {
     TIMEOUT_MS.store(ms, Ordering::Relaxed);
 }
 
-/// `path` のプローブ対象ホスト名を返す。対象外なら `None`。
+/// Returns the host name of `path` to probe. `None` if it is not a target.
 ///
-/// `resolve_drive` はドライブレターのパスを UNC（`\\server\share\...`）へ解く関数
-/// （マップドライブ用。ローカルドライブでは `None`）。ドライブレターのときだけ呼ぶ。
+/// `resolve_drive` is a function that resolves a drive-letter path to UNC (`\\server\share\...`)
+/// (for mapped drives; `None` for a local drive). It is called only for a drive letter.
 pub fn probe_target(
     path: &Path,
     resolve_drive: impl Fn(&Path) -> Option<String>,
@@ -88,7 +95,7 @@ fn is_drive_letter(text: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-/// UNC として読める綴りを `\\server\share\...` に揃える。UNC でなければ `None`。
+/// Aligns a spelling that can be read as UNC to `\\server\share\...`. `None` if it is not UNC.
 fn unc_text(text: &str) -> Option<String> {
     let norm = text.replace('/', "\\");
     let lower = norm.to_ascii_lowercase();
@@ -108,15 +115,16 @@ fn host_of_unc(unc: &str) -> Option<String> {
     let mut segments = unc.strip_prefix(r"\\")?.split('\\');
     let host = segments.next()?;
     if host.is_empty() || host.contains('@') {
-        // `\\host@SSL\...` / `\\host@8080\...` は WebDAV リダイレクター（SMB ではない）。
+        // `\\host@SSL\...` / `\\host@8080\...` is the WebDAV redirector (not SMB).
         return None;
     }
     let lower = host.to_ascii_lowercase();
     if matches!(lower.as_str(), "tsclient" | "wsl$" | "wsl.localhost") {
         return None;
     }
-    // 素の `\\host\DavWWWRoot\...` も WebDAV の正規の綴り（SMB が失敗した後に WebClient が
-    // 80 番で拾う）。445 を通さないホストなので、ここで止めると開けていた場所が開けなくなる。
+    // A plain `\\host\DavWWWRoot\...` is also a canonical WebDAV spelling (after SMB fails,
+    // WebClient picks it up on port 80). It is a host that does not pass 445, so stopping it here
+    // would make a place that used to open no longer open.
     if segments
         .next()
         .is_some_and(|share| share.eq_ignore_ascii_case("DavWWWRoot"))
@@ -126,8 +134,8 @@ fn host_of_unc(unc: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-/// 本番のドライブ解決（マップドライブ → UNC）。ネットワークドライブ（`DRIVE_REMOTE`）の
-/// ときだけ MPR へ問い合わせる——ローカルドライブの列挙のたびに WNet を呼ばない。
+/// The production drive resolution (mapped drive → UNC). It queries MPR only for a network drive
+/// (`DRIVE_REMOTE`) — WNet is not called on every enumeration of local drives.
 fn resolve_drive_prod(path: &Path) -> Option<String> {
     if !crate::infrastructure::network_path::is_network_path(path) {
         return None;
@@ -135,13 +143,14 @@ fn resolve_drive_prod(path: &Path) -> Option<String> {
     crate::infrastructure::local_filesystem::resource_key::unc_of(path)
 }
 
-/// 接続を 1 本試す関数。並列の各スレッドへ渡すので `Send + Sync`。
+/// A function that tries one connection. It is handed to each parallel thread, so `Send + Sync`.
 type Connector = Arc<dyn Fn(SocketAddr, Duration) -> io::Result<()> + Send + Sync>;
 
-/// `host:port` への到達性を `timeout` の予算内で調べる。名前解決も同じ予算に含める。
+/// Checks the reachability of `host:port` within the budget `timeout`. Name resolution is included
+/// in the same budget.
 pub fn probe_host(host: &str, port: u16, timeout: Duration) -> Reachability {
     let start = Instant::now();
-    // 名前解決はブロックしうるので別スレッドで行い、予算で待つ。
+    // Name resolution can block, so it runs on another thread and is waited for within the budget.
     let (tx, rx) = mpsc::channel();
     let name = host.to_string();
     std::thread::spawn(move || {
@@ -159,7 +168,7 @@ pub fn probe_host(host: &str, port: u16, timeout: Duration) -> Reachability {
         .checked_sub(start.elapsed())
         .filter(|d| !d.is_zero())
     else {
-        // 名前解決で予算を使い切った。接続は 1 本も試していないので「分からない」。
+        // The budget was used up by name resolution. Not one connection was tried, so "unknown".
         return Reachability::Unknown;
     };
     let connect: Connector =
@@ -167,13 +176,15 @@ pub fn probe_host(host: &str, port: u16, timeout: Duration) -> Reachability {
     probe_addrs(addrs, remaining, connect)
 }
 
-/// 解決済みの `addrs` へ**並列に**接続を試す（どれも同じ `budget`）。
+/// Tries connections to the resolved `addrs` **in parallel** (all with the same `budget`).
 ///
-/// 1 本ずつ順に試すと、先頭のアドレス（IPv6 など）が黙って捨てられたときに予算を使い切り、
-/// 残りを試さないまま「到達不能」と言ってしまう。並列なら全アドレスが予算いっぱい試される。
+/// Trying them one at a time would use up the budget when the first address (IPv6 or the like) is
+/// silently dropped, and say "unreachable" without trying the rest. In parallel, every address is
+/// tried for the whole budget.
 fn probe_addrs(addrs: Vec<SocketAddr>, budget: Duration, connect: Connector) -> Reachability {
-    // 上限で切り落としたアドレスは試していない。試した分が全部無応答でも、残りで通るかもしれない
-    // ので、そのときは到達不能と言い切らない（PR#2475 レビュー P2）。
+    // The addresses cut off by the upper limit have not been tried. Even if all the tried ones are
+    // unresponsive, the rest may get through, so in that case "unreachable" is not asserted
+    // (PR#2475 review P2).
     let untried = addrs.len() > MAX_ADDRS;
     let addrs: Vec<_> = addrs.into_iter().take(MAX_ADDRS).collect();
     let total = addrs.len();
@@ -203,8 +214,9 @@ fn probe_addrs(addrs: Vec<SocketAddr>, budget: Duration, connect: Connector) -> 
                     unreachable += 1;
                 }
             }
-            // 猶予を過ぎても返らない接続は、予算いっぱい応答が無かったものとして数える
-            // （`connect_timeout` は予算で打ち切るので、ここへ来るのはスレッドの起動遅れくらい）。
+            // A connection that does not return even after the grace is counted as one that got no
+            // response for the whole budget (`connect_timeout` cuts off at the budget, so what
+            // comes here is no more than a delay in thread startup).
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 unreachable += total - received;
                 break;
@@ -224,10 +236,10 @@ fn is_unreachable_error(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::TimedOut || matches!(e.raw_os_error(), Some(10060 | 10065 | 10051))
 }
 
-/// ホスト単位の結果キャッシュ。時刻は呼び出し側から渡す（テストで注入できる）。
+/// The per-host result cache. The time is passed in by the caller (tests can inject it).
 #[derive(Default)]
 struct ReachabilityCache {
-    /// 小文字化したホスト名 → (結果, 失効時刻)
+    /// Lowercased host name → (result, expiry time)
     entries: HashMap<String, (Reachability, Instant)>,
 }
 
@@ -259,7 +271,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// テスト用: このスレッドの間だけ `check_path` を `probe` に差し替えて `body` を実行する。
+/// For tests: runs `body` with `check_path` replaced by `probe` for this thread only.
 #[cfg(test)]
 pub fn with_probe_override<R>(
     probe: impl Fn(&Path) -> Reachability + 'static,
@@ -276,15 +288,17 @@ pub fn with_probe_override<R>(
     body()
 }
 
-/// `path` の到達性を調べる本番の入口。プローブ対象外・無効・不明は `Unknown`。
+/// The production entrance that checks the reachability of `path`. Not a probe target, disabled,
+/// or unknown gives `Unknown`.
 pub fn check_path(path: &Path) -> Reachability {
     verdict(path).0
 }
 
-/// `path` のサーバーが到達不能ならそのホスト名を返す（エラー表示用）。
+/// Returns the host name if the server of `path` is unreachable (for error display).
 ///
-/// 判定とホスト名を**同じ 1 回の解決**から取る。別々に解くと、間でマップが外れたときに
-/// 「到達不能」なのにホスト名が空になる。
+/// The decision and the host name are taken from **the same single resolution**. Resolved
+/// separately, if the mapping comes off in between, the result is "unreachable" with an empty host
+/// name.
 pub fn unreachable_host(path: &Path) -> Option<String> {
     match verdict(path) {
         (Reachability::Unreachable, host) => Some(host.unwrap_or_default()),
@@ -399,8 +413,9 @@ mod tests {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        // Windows は RST を受けても SYN を再送してから ECONNREFUSED を返す（実測で約 2.05 秒）。
-        // 既定の予算（2.5 秒）はこれを上回るよう決めてあるが、CI の揺れで切れないよう余裕を取る。
+        // Even on receiving an RST, Windows retransmits the SYN before returning ECONNREFUSED
+        // (about 2.05 seconds measured). The default budget (2.5 seconds) was chosen to exceed
+        // this, but leave some margin so that CI jitter does not cut it off.
         assert_eq!(
             probe_host("127.0.0.1", port, Duration::from_millis(6000)),
             Reachability::Reachable
@@ -424,7 +439,8 @@ mod tests {
             Some(Reachability::Reachable)
         );
         assert_eq!(c.get("b", t0 + Duration::from_secs(30)), None);
-        // 不明も短く覚える（名前解決の遅いホストへ入り直すたびに予算ぶん待たない）。
+        // Unknown is remembered for a short time too (so re-entering a host with slow name
+        // resolution does not wait for the budget every time).
         assert_eq!(
             c.get("u", t0 + Duration::from_secs(9)),
             Some(Reachability::Unknown)
@@ -436,8 +452,9 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// 先頭のアドレスが黙って捨てられても、後ろのアドレスで通れば到達可（レビュー H1）。
-    /// 1 本ずつ順に試す実装だと、先頭で予算を使い切って残りを試さずに到達不能と言う。
+    /// Even if the first address is silently dropped, it is reachable if a later address gets
+    /// through (review H1). An implementation that tries them one at a time uses up the budget on
+    /// the first and says unreachable without trying the rest.
     #[test]
     fn probe_addrs_tries_every_address_within_budget() {
         let v6 = addr("[fd00::1]:445");
@@ -456,10 +473,12 @@ mod tests {
         );
     }
 
-    /// 到達不能と言うのは全アドレスが応答しなかったときだけ。1 本でも別種の失敗なら不明。
+    /// "Unreachable" is stated only when all addresses did not respond. If even one failed in a
+    /// different way, it is unknown.
     #[test]
     fn probe_addrs_untried_addresses_are_not_unreachable() {
-        // 上限（8 件）を超える 9 件。試せる先頭 8 件は無応答で、試さない 9 件目だけが通るホスト。
+        // 9 addresses, exceeding the upper limit (8). A host where the first 8, which can be tried,
+        // are unresponsive and only the 9th, which is not tried, gets through.
         let addrs: Vec<SocketAddr> = (1..=MAX_ADDRS + 1)
             .map(|i| addr(&format!("192.0.2.{i}:445")))
             .collect();
@@ -474,7 +493,7 @@ mod tests {
         assert_ne!(
             probe_addrs(addrs, Duration::from_millis(100), connect),
             Reachability::Unreachable,
-            "試していないアドレスが残るのに到達不能と言い切った"
+            "asserted unreachable although untried addresses remain"
         );
     }
 
@@ -506,7 +525,8 @@ mod tests {
         );
     }
 
-    /// 到達不能のホスト名は判定と同じ 1 回の解決から取る（レビュー L2）。
+    /// The host name of an unreachable server is taken from the same single resolution as the
+    /// decision (review L2).
     #[test]
     fn unreachable_host_comes_with_the_verdict() {
         let p = Path::new(r"\\10.255.255.1\share");
@@ -534,7 +554,8 @@ mod tests {
             Reachability::Unknown
         );
         assert!(!called.get());
-        // 有効なら同じ入力でプローブし、結果をキャッシュする（2 回目は呼ばない）。
+        // When enabled, it probes with the same input and caches the result (the second time it is
+        // not called).
         let now = Instant::now();
         assert_eq!(
             check_with(p, 100, none, prober, &cache, now),
@@ -549,7 +570,8 @@ mod tests {
         assert!(!called.get());
     }
 
-    /// 実ネットワーク依存（ブラックホール宛）。`cargo test -- --ignored` で手動実行する。
+    /// Depends on the real network (aimed at a black hole). Run manually with
+    /// `cargo test -- --ignored`.
     #[test]
     #[ignore]
     fn probe_host_blackhole_times_out_within_budget() {

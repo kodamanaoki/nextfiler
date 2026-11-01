@@ -1,38 +1,44 @@
-//! クラウド同期状態の解決バックエンド（シェルプロパティ `System.StorageProviderState`, #1105）。
+//! The resolution backend for the cloud sync status (the shell property
+//! `System.StorageProviderState`, #1105).
 //!
-//! 可視範囲ロール解決層（[`crate::application::roles_updater`]）の `RoleKind::SyncStatus` を
-//! 解決する [`RoleResolver`] 実装。`SHGetPropertyStoreFromParsingName` でアイテムの
-//! プロパティストアを開き、`IPropertyStore::GetValue` で値を読む。UI 部品は持たず OS 機能への
-//! 接続のみを担うため presentation ではなく infrastructure に置く（[`super::thumbnail`] と同方針）。
+//! A [`RoleResolver`] implementation that resolves `RoleKind::SyncStatus` of the visible-range role
+//! resolution layer ([`crate::application::roles_updater`]). It opens the item's property store
+//! with `SHGetPropertyStoreFromParsingName` and reads the value with `IPropertyStore::GetValue`. It
+//! has no UI parts and is only responsible for connecting to an OS feature, so it is placed in
+//! infrastructure rather than presentation (the same policy as [`super::thumbnail`]).
 //!
-//! **なぜシェルのアイコンオーバーレイではないのか**: Windows 11 では OneDrive の同期状態は
-//! オーバーレイとして提供されない。#898 の実測で、オーバーレイハンドラーの `IsMemberOf` は S_OK を
-//! 返すのに `SHGetFileInfoW`（`SHGFI_OVERLAYINDEX`）も `IShellIconOverlay::GetOverlayIndex` も
-//! overlay 0 を返し、Explorer 自身も状態をアイコンではなく「状態」列に描いていることが確認された。
+//! **Why not the shell icon overlay**: On Windows 11 the sync status of OneDrive is not provided as
+//! an overlay. The measurement in #898 found that, although the overlay handler's `IsMemberOf`
+//! returns S_OK, both `SHGetFileInfoW` (`SHGFI_OVERLAYINDEX`) and
+//! `IShellIconOverlay::GetOverlayIndex` return overlay 0, and that Explorer itself draws the status
+//! not as an icon but in the "Status" column.
 //!
-//! **プロパティが空の Cloud Files プロバイダー（#2092）**: iCloud for Windows の sync root では
-//! 利用者ファイルとフォルダーで `System.StorageProviderState` が `VT_EMPTY` になる（同じ sync root
-//! でも `.localized` / `desktop.ini` は値を持つ）。プロパティ経路が値を返さなかった項目は
-//! `FindFirstFileW` で属性ビットと reparse tag（`dwReserved0`）を読み、
-//! [`SyncStatus::from_cloud_file_attributes`] で導く。非クラウド項目は REPARSE_POINT が無いので
-//! ここでも `None` のまま。追加コストはディレクトリ照会 1 回で、プロパティストアを開く
-//! コストに比べれば無視できる。
+//! **Cloud Files providers whose property is empty (#2092)**: In the sync root of iCloud for
+//! Windows, `System.StorageProviderState` is `VT_EMPTY` for user files and folders (even in the
+//! same sync root, `.localized` / `desktop.ini` have a value). For an item whose property route
+//! returned no value, the attribute bits and the reparse tag (`dwReserved0`) are read with
+//! `FindFirstFileW` and the status is derived with [`SyncStatus::from_cloud_file_attributes`]. A
+//! non-cloud item has no REPARSE_POINT, so it stays `None` here too. The additional cost is one
+//! directory query, which is negligible compared with the cost of opening the property store.
 //!
-//! **プレースホルダーは既定で偽装されている**（実測 2026-09-14）: cldflt はプロセスの
-//! 互換モードが `PHCM_DISGUISE_PLACEHOLDER`（本アプリの既定。`RtlQueryProcessPlaceholderCompatibilityMode`
-//! が 1 を返した）だと `FILE_ATTRIBUTE_REPARSE_POINT` と reparse tag を隠し、ハイドレート済みの
-//! iCloud ファイルは `0x20`（通常ファイルと区別不能）、フォルダーは `0x10` に見える
-//! （`PINNED` / `UNPINNED` / `RECALL_ON_DATA_ACCESS` は隠されない）。pwsh から `0x420` /
-//! `0x9000601A` が見えたのは pwsh が expose モードだったため。そこで属性の照会だけ
-//! **スレッド単位**で `PHCM_EXPOSE_PLACEHOLDERS` にして戻す（[`ExposePlaceholders`]）。
-//! プロセス全体を expose にすると OneDrive / iCloud の全項目に reparse 属性が立ち、
-//! `is_reparse_point()` でフォルダーへ降りるかを決める走査（エクスポート・検索など）が
-//! OneDrive のフォルダーへ降りなくなるので、範囲はこの 1 呼び出しに限る。
-//! （cloud tag のファイルは #2402 以降 `FileType::File` 型になるので、`Symlink` 扱いにはならない。）
+//! **Placeholders are disguised by default** (measured 2026-09-14): when the process's
+//! compatibility mode is `PHCM_DISGUISE_PLACEHOLDER` (this app's default;
+//! `RtlQueryProcessPlaceholderCompatibilityMode` returned 1), cldflt hides
+//! `FILE_ATTRIBUTE_REPARSE_POINT` and the reparse tag, so a hydrated iCloud file looks like `0x20`
+//! (indistinguishable from an ordinary file) and a folder looks like `0x10` (`PINNED` / `UNPINNED`
+//! / `RECALL_ON_DATA_ACCESS` are not hidden). That `0x420` / `0x9000601A` were visible from pwsh
+//! was because pwsh was in expose mode. So only the attribute query is switched to
+//! `PHCM_EXPOSE_PLACEHOLDERS` **per thread** and then put back ([`ExposePlaceholders`]). If the
+//! whole process were set to expose, every item of OneDrive / iCloud would get the reparse
+//! attribute, and a scan that decides with `is_reparse_point()` whether to descend into a folder
+//! (export, search, etc.) would stop descending into OneDrive folders, so the scope is limited to
+//! this one call. (A cloud-tag file has the `FileType::File` type since #2402, so it is not treated
+//! as a `Symlink`.)
 //!
-//! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA
-//! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
-//! のため、本モジュールでは追加の COM 初期化を行わない。
+//! COM has already been initialized as an STA (`COINIT_APARTMENTTHREADED`) by the Concurrent lane
+//! of `JobManager` when each worker thread starts
+//! ([`crate::infrastructure::com_scope::ComScope`]), so this module does no additional COM
+//! initialization.
 
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
@@ -51,35 +57,38 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-/// 同期状態を表すシェルプロパティの正規名。
+/// The canonical name of the shell property that represents the sync status.
 ///
-/// GUID + PID をハードコードせず `PSGetPropertyKeyFromName` で引く。プロパティスキーマは
-/// シェルが持っているので、名前で引けば SDK ヘッダーの写し間違いが起きない。
+/// The GUID + PID are not hard-coded; the key is looked up with `PSGetPropertyKeyFromName`. The
+/// shell holds the property schema, so looking it up by name avoids a transcription mistake from
+/// the SDK header.
 const STORAGE_PROVIDER_STATE: &str = "System.StorageProviderState";
 
-/// `System.StorageProviderState` の `PROPERTYKEY`。解決は 1 プロセス 1 回でよいのでキャッシュする
-/// （ロール解決は可視アイテムごとに走るため、毎回 propsys を叩かない）。解決失敗（環境に
-/// プロパティスキーマが無い）は `None` として記憶し、以後は常に「状態なし」を返す。
+/// The `PROPERTYKEY` of `System.StorageProviderState`. Resolution is needed only once per process,
+/// so it is cached (role resolution runs for every visible item, so propsys is not hit each time).
+/// A resolution failure (the environment has no property schema) is remembered as `None`, and from
+/// then on "no status" is always returned.
 fn storage_provider_state_key() -> Option<&'static PROPERTYKEY> {
     static KEY: OnceLock<Option<PROPERTYKEY>> = OnceLock::new();
     KEY.get_or_init(|| {
         let name = HSTRING::from(STORAGE_PROVIDER_STATE);
         let mut key = PROPERTYKEY::default();
-        // SAFETY: `name` は null 終端 UTF-16 として生存し、`key` は書き込み先として有効。
+        // SAFETY: `name` lives as null-terminated UTF-16, and `key` is valid as a write target.
         let hr = unsafe { PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key) };
         hr.ok().map(|_| key)
     })
     .as_ref()
 }
 
-/// 実パス `path` のクラウド同期状態を返す。クラウド同期対象でない（プロパティも Cloud Files の
-/// reparse point も持たない）項目や、取得に失敗した場合は `None`。
+/// Returns the cloud sync status of the real path `path`. `None` for an item that is not a cloud
+/// sync target (has neither the property nor a Cloud Files reparse point), or when retrieval
+/// fails.
 ///
-/// `System.StorageProviderState` が値を返せばそれを優先し（OneDrive）、返さなければ Cloud Files
-/// プレースホルダーの属性ビットへフォールバックする（iCloud for Windows, #2092）。
+/// If `System.StorageProviderState` returns a value, it takes priority (OneDrive); if not, it falls
+/// back to the attribute bits of a Cloud Files placeholder (iCloud for Windows, #2092).
 ///
-/// 1 アイテムごとにシェルのプロパティストアを開くため I/O を伴う。UI スレッドから直接呼ばず、
-/// ロール解決ジョブ（Concurrent レーン）から呼ぶこと。
+/// It opens the shell's property store for every item and so involves I/O. Do not call it directly
+/// from the UI thread; call it from a role resolution job (Concurrent lane).
 pub fn get_sync_status(path: &Path) -> Option<SyncStatus> {
     storage_provider_state(path).or_else(|| {
         let (attributes, reparse_tag) = cloud_file_attributes(path)?;
@@ -87,20 +96,22 @@ pub fn get_sync_status(path: &Path) -> Option<SyncStatus> {
     })
 }
 
-/// `System.StorageProviderState` から読んだ同期状態。プロパティが無い（`VT_EMPTY`）か取得に
-/// 失敗したら `None`。
+/// The sync status read from `System.StorageProviderState`. `None` if the property is absent
+/// (`VT_EMPTY`) or retrieval fails.
 fn storage_provider_state(path: &Path) -> Option<SyncStatus> {
     let key = storage_provider_state_key()?;
     let path_hstring = HSTRING::from(path.as_os_str());
-    // SAFETY: `path_hstring` は null 終端 UTF-16 として呼び出し中は生存する。COM はワーカー
-    // スレッドで STA 初期化済み。取得した `IPropertyStore` / `PROPVARIANT` は RAII で解放される。
+    // SAFETY: `path_hstring` lives as null-terminated UTF-16 for the duration of the call. COM has
+    // been STA-initialized on the worker thread. The obtained `IPropertyStore` / `PROPVARIANT` are
+    // released by RAII.
     unsafe {
         let store: IPropertyStore =
             SHGetPropertyStoreFromParsingName(PCWSTR(path_hstring.as_ptr()), None, GPS_DEFAULT)
                 .ok()?;
         let value = store.GetValue(key).ok()?;
-        // 非クラウド項目ではプロパティ自体が無く VT_EMPTY が返る。これは「取得失敗」ではなく
-        // 「同期状態を持たない」なので、呼び出し側では空セルになる。
+        // For a non-cloud item the property itself is absent and VT_EMPTY is returned. This is not
+        // a "retrieval failure" but "has no sync status", so it becomes an empty cell on the
+        // caller's side.
         if value.is_empty() {
             return None;
         }
@@ -109,22 +120,26 @@ fn storage_provider_state(path: &Path) -> Option<SyncStatus> {
     }
 }
 
-/// `PLACEHOLDER_COMPATIBILITY_MODE` の `PHCM_EXPOSE_PLACEHOLDERS`（ntifs.h。windows-rs には
-/// 関数だけあって定数が無い）。プレースホルダーの reparse point 属性と tag をそのまま見せる。
+/// `PHCM_EXPOSE_PLACEHOLDERS` of `PLACEHOLDER_COMPATIBILITY_MODE` (ntifs.h; windows-rs has the
+/// function but no constant). It shows the placeholder's reparse point attribute and tag as they
+/// are.
 const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
 
-/// 呼び出しスレッドのプレースホルダー互換モードを expose にし、drop で元へ戻す RAII。
+/// An RAII guard that sets the calling thread's placeholder compatibility mode to expose and
+/// restores it on drop.
 ///
-/// スレッド単位のモードはプロセス既定（`PHCM_APPLICATION_DEFAULT` = 0 で継承）より優先される。
-/// `RtlSetThreadPlaceholderCompatibilityMode` は直前のスレッドモードを返すので、それをそのまま
-/// 戻す。失敗（負値）を返したときは 0（プロセス既定へ戻す）を入れる。
+/// The per-thread mode takes priority over the process default (`PHCM_APPLICATION_DEFAULT` = 0,
+/// inherit). `RtlSetThreadPlaceholderCompatibilityMode` returns the previous thread mode, so that
+/// is restored as it is. When it returns a failure (a negative value), 0 (back to the process
+/// default) is put in.
 struct ExposePlaceholders {
     previous: i8,
 }
 
 impl ExposePlaceholders {
     fn new() -> Self {
-        // SAFETY: 呼び出しスレッドの状態を変えるだけで、引数もポインタも持たない。
+        // SAFETY: It only changes the calling thread's state and takes neither arguments nor
+        // pointers.
         let previous =
             unsafe { RtlSetThreadPlaceholderCompatibilityMode(PHCM_EXPOSE_PLACEHOLDERS) };
         Self {
@@ -135,27 +150,31 @@ impl ExposePlaceholders {
 
 impl Drop for ExposePlaceholders {
     fn drop(&mut self) {
-        // SAFETY: `new` と同じ。
+        // SAFETY: Same as `new`.
         unsafe {
             RtlSetThreadPlaceholderCompatibilityMode(self.previous);
         }
     }
 }
 
-/// `path` の属性ビットと reparse tag（`WIN32_FIND_DATAW.dwReserved0`）。不在や照会失敗は `None`。
+/// The attribute bits and the reparse tag (`WIN32_FIND_DATAW.dwReserved0`) of `path`. `None` for
+/// absence or a query failure.
 ///
-/// tag は REPARSE_POINT が立っている項目でだけ意味を持つ（それ以外は予約値）ので、無ければ 0 を
-/// 返す。異常名（末尾ピリオド / スペース, #1706）は `get_item` と同じ入口
-/// （[`win32_path::existing_item_wide`]）で名前そのものを指す形にする。
+/// The tag has meaning only for an item with REPARSE_POINT set (otherwise it is a reserved value),
+/// so 0 is returned when there is none. An abnormal name (trailing period / space, #1706) is made
+/// to point at the name itself through the same entry as `get_item`
+/// ([`win32_path::existing_item_wide`]).
 ///
-/// 照会の間だけ [`ExposePlaceholders`] で偽装を外す。外さないと cldflt が REPARSE_POINT と
-/// tag を隠し、ハイドレート済みの項目は通常ファイルと区別できない（モジュール doc）。
+/// The disguise is removed with [`ExposePlaceholders`] only during the query. Without that, cldflt
+/// hides REPARSE_POINT and the tag, and a hydrated item cannot be told from an ordinary file (the
+/// module doc).
 fn cloud_file_attributes(path: &Path) -> Option<(u32, u32)> {
     let wide = win32_path::existing_item_wide(path);
     let mut find_data = WIN32_FIND_DATAW::default();
     let _expose = ExposePlaceholders::new();
-    // SAFETY: `wide` は null 終端 UTF-16 として呼び出し中は生存し、`find_data` は書き込み先として
-    // 有効。得たハンドルは列挙を続けずに即 `FindClose` する。
+    // SAFETY: `wide` lives as null-terminated UTF-16 for the duration of the call, and `find_data`
+    // is valid as a write target. The obtained handle is closed immediately with `FindClose`
+    // without continuing the enumeration.
     unsafe {
         let handle = FindFirstFileW(PCWSTR(wide.as_ptr()), &mut find_data).ok()?;
         if handle == INVALID_HANDLE_VALUE {
@@ -172,15 +191,15 @@ fn cloud_file_attributes(path: &Path) -> Option<(u32, u32)> {
     Some((attributes, reparse_tag))
 }
 
-/// クラウド同期状態の解決バックエンド（#1105）。`RoleKind::SyncStatus` の投入時に submitter
-/// （`RolesController::submit_role_jobs`）が kind で選び分けて使う。
+/// The resolution backend for the cloud sync status (#1105). When `RoleKind::SyncStatus` is
+/// submitted, the submitter (`RolesController::submit_role_jobs`) picks it by kind.
 pub struct SyncStatusResolver;
 
 impl RoleResolver for SyncStatusResolver {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
-        // 選択配線上、本リゾルバへ来るのは SyncStatus のみ。他の kind は状態なしとして返す
-        // （アイコン等を返すと呼び出し側の kind/value 整合チェックで破棄されるだけなので、
-        // ここでは意味のある「状態なし」に倒す）。
+        // By the selection wiring, only SyncStatus reaches this resolver. Any other kind is
+        // returned as no status (returning an icon etc. would only be discarded by the caller's
+        // kind/value consistency check, so here it falls to a meaningful "no status").
         if kind != RoleKind::SyncStatus {
             return Ok(RoleValue::SyncStatus(None));
         }
@@ -188,12 +207,12 @@ impl RoleResolver for SyncStatusResolver {
     }
 }
 
-/// 1 アイテム分の同期状態。シェルへ実パスを渡してよい項目だけを対象にする。
+/// The sync status of one item. Only items whose real path may be handed to the shell are covered.
 ///
-/// - 仮想パス（クラウド URL/ID・アーカイブ内・WSL 共有ルート）は実体がローカルに無いか、
-///   触ると副作用がある（#658）ため対象外。
-/// - `..`（[`FileType::ParentDir`]）は親フォルダー自身を指すので、その状態を自分の行に
-///   出すと誤解を招く。Explorer にも `..` 行は無い。
+/// - A virtual path (cloud URL/ID, inside an archive, WSL share root) is excluded because the real
+///   entity is not local or touching it has a side effect (#658).
+/// - `..` ([`FileType::ParentDir`]) points at the parent folder itself, so showing that folder's
+///   status on its own row would mislead. Explorer has no `..` row either.
 fn sync_status_for(item: &RoleItem) -> Option<SyncStatus> {
     if item.is_virtual || item.file_type == FileType::ParentDir {
         return None;
@@ -221,18 +240,19 @@ mod tests {
         }
     }
 
-    /// プロパティ名からキーを引けること。ここが失敗すると全項目が「状態なし」になる。
+    /// The key must be resolvable from the property name. If this fails, every item becomes "no
+    /// status".
     #[test]
     fn storage_provider_state_key_resolves() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
         assert!(
             storage_provider_state_key().is_some(),
-            "System.StorageProviderState の PROPERTYKEY を解決できること"
+            "the PROPERTYKEY of System.StorageProviderState must be resolvable"
         );
     }
 
-    /// クラウド同期対象でないローカルファイルはプロパティを持たず `None`（＝空セル）になる。
-    /// 実測（2026-07-31）でも非 OneDrive 配下は値が空だった。
+    /// A local file that is not a cloud sync target has no property and becomes `None` (= an empty
+    /// cell). The measurement (2026-07-31) also showed an empty value outside OneDrive.
     #[test]
     fn non_cloud_local_file_has_no_sync_status() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -242,8 +262,8 @@ mod tests {
         assert_eq!(get_sync_status(&path), None);
     }
 
-    /// domain のローカル定数（`cloud_file_bits`）が windows-rs の SDK 定数と一致すること。
-    /// ここが崩れると属性フォールバックが別のビットを見る。
+    /// The domain's local constants (`cloud_file_bits`) must match the SDK constants of windows-rs.
+    /// If this breaks, the attribute fallback looks at different bits.
     #[test]
     fn attribute_constants_match_windows_sdk() {
         use crate::domain::sync_status::cloud_file_bits;
@@ -270,9 +290,9 @@ mod tests {
         );
     }
 
-    /// 属性の照会が終わったらスレッドの互換モードが元へ戻っていること。戻らないと、同じ
-    /// ワーカースレッドで後から走る列挙が OneDrive / iCloud の全ファイルを reparse point として
-    /// 見てしまう。
+    /// After the attribute query finishes, the thread's compatibility mode must be back to what it
+    /// was. If it is not, a listing that runs later on the same worker thread sees every file of
+    /// OneDrive / iCloud as a reparse point.
     #[test]
     fn placeholder_exposure_is_restored_after_the_query() {
         use windows::Wdk::Storage::FileSystem::RtlQueryThreadPlaceholderCompatibilityMode;
@@ -298,14 +318,16 @@ mod tests {
         );
     }
 
-    /// junction は reparse point だが Cloud Files ではないので、tag を読んだうえで `None` になる。
-    /// `dwReserved0` 以外を tag として読んでいたり、tag を見ずに REPARSE だけで判定していると落ちる。
+    /// A junction is a reparse point but not Cloud Files, so it becomes `None` after the tag is
+    /// read. Fails when something other than `dwReserved0` is read as the tag, or when the
+    /// decision is made on REPARSE alone without looking at the tag.
     #[test]
     fn junction_is_read_as_non_cloud_reparse_point() {
         use crate::domain::link::LinkKind;
         use windows::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
-        // `get_sync_status` はプロパティ経路を先に通る。COM 未初期化で `PSGetPropertyKeyFromName`
-        // が失敗すると `OnceLock` に `None` が残り、同プロセスの他テストが巻き添えになる。
+        // `get_sync_status` goes through the property route first. If `PSGetPropertyKeyFromName`
+        // fails because COM is not initialized, `None` is left in the `OnceLock` and the other
+        // tests in the same process suffer collateral damage.
         let _com = crate::infrastructure::com_scope::ComScope::new();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
@@ -317,7 +339,8 @@ mod tests {
             LinkKind::Junction,
         )
         .unwrap();
-        let (attributes, tag) = cloud_file_attributes(&link).expect("junction の属性を読めること");
+        let (attributes, tag) =
+            cloud_file_attributes(&link).expect("junction attributes can be read");
         assert_ne!(attributes & FILE_ATTRIBUTE_REPARSE_POINT.0, 0);
         assert_eq!(tag, IO_REPARSE_TAG_MOUNT_POINT);
         assert_eq!(
@@ -325,7 +348,7 @@ mod tests {
             None
         );
         assert_eq!(get_sync_status(&link), None);
-        // 通常ファイルは REPARSE_POINT が無く tag は 0。
+        // An ordinary file has no REPARSE_POINT and its tag is 0.
         let plain = dir.path().join("plain.txt");
         std::fs::write(&plain, b"x").unwrap();
         let (attributes, tag) = cloud_file_attributes(&plain).unwrap();
@@ -333,11 +356,13 @@ mod tests {
         assert_eq!(tag, 0);
     }
 
-    /// 開発機の iCloud for Windows 同期フォルダーで、プロパティが空の利用者ファイルとフォルダーが
-    /// 属性フォールバックで「このデバイスで使用可能」になること（#2092 の実機観測点。アプリと
-    /// 同じ API を同一環境で直接叩く）。フォルダーが無い環境では何も検証せずに通る。
+    /// In the iCloud for Windows synced folder on the development machine, a user file and a folder
+    /// whose property is empty must become "Available on this device" through the attribute
+    /// fallback (the real-machine observation point of #2092; it calls the same API as the app
+    /// directly in the same environment). In an environment without the folder it passes without
+    /// verifying anything.
     #[test]
-    #[ignore = "開発機の iCloud for Windows 同期フォルダー（%USERPROFILE%\\iCloudDrive）を要する"]
+    #[ignore = "requires the iCloud for Windows synced folder (%USERPROFILE%\\iCloudDrive) on the dev machine"]
     fn icloud_drive_items_resolve_via_attribute_fallback() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
         let Some(profile) = std::env::var_os("USERPROFILE") else {
@@ -345,7 +370,7 @@ mod tests {
         };
         let root = std::path::PathBuf::from(profile).join("iCloudDrive");
         if !root.is_dir() {
-            eprintln!("skip: {} が無い", root.display());
+            eprintln!("skip: {} does not exist", root.display());
             return;
         }
         let mut checked = 0;
@@ -361,7 +386,7 @@ mod tests {
             assert_eq!(
                 storage_provider_state(&path),
                 None,
-                "{}: 前提（プロパティが空）が変わった",
+                "{}: the premise (empty property) has changed",
                 path.display()
             );
             let probe = cloud_file_attributes(&path);
@@ -374,11 +399,14 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked > 0, "iCloudDrive 直下に *.pdf も Desktop も無い");
+        assert!(
+            checked > 0,
+            "there is neither a *.pdf nor a Desktop directly under iCloudDrive"
+        );
         eprintln!("checked {checked} items");
     }
 
-    /// 存在しないパスはエラーになるが panic せず `None` を返す。
+    /// A path that does not exist is an error but returns `None` without panicking.
     #[test]
     fn missing_path_returns_none() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -386,15 +414,16 @@ mod tests {
         assert_eq!(get_sync_status(&dir.path().join("no_such_file")), None);
     }
 
-    /// 仮想パスはシェルへ渡さない（クラウド URL/ID・アーカイブ内・WSL 共有ルート）。
-    /// ここが漏れると `wsl://` 一覧を開くだけでディストリビューションが起動する（#658）。
+    /// A virtual path is not handed to the shell (cloud URL/ID, inside an archive, WSL share root).
+    /// If this leaks, merely opening the `wsl://` list starts the distribution (#658).
     #[test]
     fn virtual_items_are_not_resolved() {
         let item = role_item("gdrive://abc123".into(), FileType::File, true);
         assert_eq!(sync_status_for(&item), None);
     }
 
-    /// `..` は親フォルダー自身を指すため対象外（親の状態を自分の行に出さない）。
+    /// `..` is excluded because it points at the parent folder itself (the parent's status is not
+    /// shown on its own row).
     #[test]
     fn parent_dir_row_is_not_resolved() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -403,7 +432,7 @@ mod tests {
         assert_eq!(sync_status_for(&item), None);
     }
 
-    /// リゾルバは `SyncStatus` 以外の kind でも panic せず「状態なし」を返す。
+    /// The resolver returns "no status" without panicking even for a kind other than `SyncStatus`.
     #[test]
     fn resolver_returns_sync_status_value() {
         let _com = crate::infrastructure::com_scope::ComScope::new();

@@ -1,41 +1,45 @@
-//! 接続型 FS 境界のパス呼び出し規約（#963）。
+//! Calling convention for paths at the connection file system boundary (#963).
 //!
-//! 接続型ファイルシステム（WebDAV / FTP / SFTP）の実装は、[`std::path::Path`] を受け取って
-//! サーバー上の絶対パス文字列へ変換する小さな関数を境界に持つ（`to_server_path` /
-//! `to_remote_path`）。そこへ渡してよいのは
-//! **[`VirtualPath::fs_boundary_path()`] 由来のサーバー絶対パス**（`/dav/docs`）であって、
-//! 正規 URL（`webdav://user@host:port/dav/docs`）ではない。
+//! The implementations of connection file systems (WebDAV / FTP / SFTP) each have, at their
+//! boundary, a small function that takes a [`std::path::Path`] and converts it into an absolute
+//! path string on the server (`to_server_path` / `to_remote_path`). What may be passed to it is
+//! **a server absolute path derived from [`VirtualPath::fs_boundary_path()`]** (`/dav/docs`), not a
+//! canonical URL (`webdav://user@host:port/dav/docs`).
 //!
-//! # なぜ表明が要るのか — 実際に事故になった（#870）
+//! # Why an assertion is needed — it actually caused an incident (#870)
 //!
-//! コントローラーが [`VirtualPath::to_path_buf()`]（接続型では正規 URL を返す）を FS へ渡して
-//! いたため、サーバーには次が送られていた:
+//! A controller was passing [`VirtualPath::to_path_buf()`] (which returns the canonical URL for
+//! connection file systems) to the file system, so the following was sent to the server:
 //!
 //! ```text
 //! "MKCOL /webdav://alice@localhost:8080/gui-crud-29788/" depth=0 -> 409 Conflict
 //! ```
 //!
-//! 境界の変換関数はどれも区切りを `/` へ揃えて先頭を整えるだけなので、URL を渡されても
-//! **それらしいサーバーパスに化けてしまう**。おかげで症状がサーバーの 409 としてしか出ず、
-//! 原因がコントローラー層のパス取り違えだと特定するのにアクセスログが必要だった。
-//! コントローラー側は #957 で [`VirtualPath::fs_boundary_path()`] へ移行済みだが、FS 操作を
-//! 呼ぶ箇所が増えるたびに再発の余地は残るため、境界側でも検出して鳴らす。
+//! Every conversion function at the boundary only normalizes the separators to `/` and tidies the
+//! beginning, so even when handed a URL it **turns into a plausible-looking server path**. As a
+//! result the symptom surfaced only as a 409 from the server, and the access log was needed to
+//! pinpoint the cause as a path mix-up in the controller layer. The controller side has already
+//! moved to [`VirtualPath::fs_boundary_path()`] in #957, but the room for a recurrence remains
+//! whenever the places that call file system operations increase, so the boundary side detects it
+//! and raises an alarm too.
 //!
 //! [`VirtualPath::fs_boundary_path()`]: crate::domain::virtual_path::VirtualPath::fs_boundary_path
 //! [`VirtualPath::to_path_buf()`]: crate::domain::virtual_path::VirtualPath::to_path_buf
 
-/// サーバーパスのはずの `raw` にスキーム（`://`）が紛れ込んでいないか検査する。
+/// Checks whether a scheme (`://`) has crept into `raw`, which is supposed to be a server path.
 ///
-/// 紛れ込んでいたら呼び出し側のパス取り違えなので、開発・テスト時は `debug_assert!` で落として
-/// 即座に気づけるようにし、リリースでは [`log::warn!`] を残して続行する（黙って 409 になるより
-/// 原因を追える）。`fs_label` は `"WebDAV"` / `"FTP"` / `"SFTP"` のような識別子。
+/// If one has, the caller mixed up the path, so during development and tests it fails with
+/// `debug_assert!` so that it is noticed at once, and in release it leaves a [`log::warn!`] and
+/// continues (the cause can be traced, unlike a silent 409). `fs_label` is an identifier such as
+/// `"WebDAV"` / `"FTP"` / `"SFTP"`.
 ///
-/// `#[track_caller]` を付けているので、パニック位置は本関数ではなく呼び出し元の変換関数を指す。
+/// `#[track_caller]` is attached, so the panic location points at the caller's conversion function
+/// rather than at this function.
 #[track_caller]
 pub(crate) fn debug_assert_server_path(fs_label: &str, raw: &str) {
     debug_assert!(
         !raw.contains("://"),
-        "{fs_label} FS へ正規 URL が渡された（fs_boundary_path() を使うこと）: {raw}"
+        "a canonical URL was passed to the {fs_label} FS (use fs_boundary_path()): {raw}"
     );
     if raw.contains("://") {
         log::warn!("{fs_label} FS received a URL instead of a server path: {raw}");
@@ -48,7 +52,7 @@ mod tests {
 
     #[test]
     fn accepts_server_absolute_paths() {
-        // 正しい入力では何も起きない（パニックしない）。
+        // Nothing happens with correct input (no panic).
         debug_assert_server_path("WebDAV", "/dav/docs");
         debug_assert_server_path("FTP", "/pub/example/readme.txt");
         debug_assert_server_path("SFTP", "/upload/日本語.txt");
@@ -56,18 +60,19 @@ mod tests {
         debug_assert_server_path("FTP", "");
     }
 
-    /// 名前に `:` を含むだけのサーバーパスは規約違反ではない（`://` の並びだけを見る）。
+    /// A server path whose name merely contains `:` is not a violation (only the `://` sequence
+    /// is looked at).
     #[test]
     fn colon_alone_is_not_a_violation() {
         debug_assert_server_path("SFTP", "/upload/12:34:56.log");
         debug_assert_server_path("FTP", "/pub/a:b");
     }
 
-    /// 規約違反（正規 URL）はデバッグビルドでパニックする。リリースでは `log::warn!` のみで
-    /// 続行するため、この検証は `debug_assertions` のときだけ行う。
+    /// A violation (a canonical URL) panics in a debug build. In release it only emits
+    /// `log::warn!` and continues, so this check is done only under `debug_assertions`.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "正規 URL が渡された")]
+    #[should_panic(expected = "a canonical URL was passed")]
     fn rejects_canonical_url() {
         debug_assert_server_path("WebDAV", "webdav://alice@localhost:8080/gui-crud");
     }

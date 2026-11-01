@@ -1,12 +1,12 @@
-//! インターネットショートカット（`.url`）の読み取り（#1055）。
+//! Reading internet shortcuts (`.url`) (#1055).
 //!
-//! `.url` は INI 形式のテキストファイルなので、`IUniformResourceLocatorW`（COM）を使わず
-//! 素直に読んで解釈する。解釈そのものは
-//! [`crate::domain::internet_shortcut`] にある純粋関数で、ここが担うのは
-//! **ファイルからバイト列を読むところだけ**。
+//! A `.url` is a text file in INI format, so it is read and interpreted plainly without using
+//! `IUniformResourceLocatorW` (COM). The interpretation itself is a pure function in
+//! [`crate::domain::internet_shortcut`], and what this module handles is
+//! **only the part that reads the bytes from the file**.
 //!
-//! 読み取りは応答しないネットワーク共有でブロックしうるため、`.lnk` と同じく背景ジョブから
-//! 呼ぶこと（`ShortcutResolveJob`）。
+//! The read can block on a network share that does not respond, so call it from a background job,
+//! as with `.lnk` (`ShortcutResolveJob`).
 
 use crate::domain::internet_shortcut::{
     cloud_location_for_url, is_browser_openable_url, parse_internet_shortcut,
@@ -14,26 +14,28 @@ use crate::domain::internet_shortcut::{
 use crate::domain::shortcut::ShortcutTarget;
 use std::path::Path;
 
-/// `.url` の中身に許す最大バイト数。
+/// The maximum number of bytes allowed in the contents of a `.url`.
 ///
-/// 実物は数百バイト。上限を設けるのは、拡張子だけ `.url` の巨大ファイルを掴まされたときに
-/// ワーカースレッドで丸ごと読み込まないため（読めなければ `Unresolved` ＝従来経路へ落ちる）。
+/// A real one is a few hundred bytes. The limit exists so that, when a huge file that merely has
+/// the `.url` extension is handed over, it is not read whole on the worker thread (if it cannot be
+/// read, it falls to `Unresolved` = the conventional route).
 const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
 
-/// `.url` のリンク先を解決する（#1055）。
+/// Resolves the link target of a `.url` (#1055).
 ///
-/// NextFiler でブラウズできるクラウドを指していれば [`ShortcutTarget::Location`]、それ以外
-/// （一般 Web URL / 構文でファイルと判る共有リンク / `URL=` を欠く・壊れた `.url` / 読めない）は
-/// [`ShortcutTarget::Unresolved`] を返し、呼び出し側は従来どおり `.url` 自体をシェルへ委譲する
-/// （＝既定ブラウザーが開く）。
+/// If it points at a cloud that NextFiler can browse, [`ShortcutTarget::Location`]; otherwise (a
+/// general web URL / a sharing link that the syntax shows to be a file / a `.url` lacking `URL=`
+/// or broken / unreadable) it returns [`ShortcutTarget::Unresolved`], and the caller delegates the
+/// `.url` itself to the shell as before (= the default browser opens).
 ///
-/// **`Location` は「候補」であって、フォルダーだと確定したわけではない。** 正規 URL が
-/// フォルダーかファイルかは URL の構文からは決められないため、確定は
-/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) が
-/// リンク先の FS へ `get_item()` を投げて行う（ここは FS を持たない）。
+/// **`Location` is a "candidate"; it is not confirmed to be a folder.** Whether a canonical URL is
+/// a folder or a file cannot be decided from the syntax of the URL, so the confirmation is done by
+/// [`ShortcutResolveJob`](crate::application::job_manager::ShortcutResolveJob) throwing
+/// `get_item()` at the FS of the link target (this module has no FS).
 ///
-/// `.lnk` と違い [`ShortcutTarget::Broken`] は返さない。リンク切れかどうかもリンク先の FS しか
-/// 知らず、到達できないリンクはジョブ側で `Unresolved` へ落ちてブラウザーで開かれる。
+/// Unlike `.lnk`, [`ShortcutTarget::Broken`] is not returned. Whether the link is broken is also
+/// known only to the FS of the link target, and a link that cannot be reached falls to
+/// `Unresolved` on the job side and is opened in the browser.
 pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
     let Some(content) = read_shortcut_text(url_path) else {
         return ShortcutTarget::Unresolved;
@@ -44,16 +46,18 @@ pub fn resolve_internet_shortcut(url_path: &Path) -> ShortcutTarget {
         .map_or(ShortcutTarget::Unresolved, ShortcutTarget::Location)
 }
 
-/// リモート FS 上の `.url`（一時ファイルへ落としたもの）のリンク先を解決する（#1062）。
+/// Resolves the link target of a `.url` on a remote FS (the one written to a temporary file)
+/// (#1062).
 ///
-/// ローカル版との違いは**一般 Web URL の扱い**だけ。ローカルでは `Unresolved` を返して `.url`
-/// 自体をシェルへ委ねれば埋め込み URL がブラウザーで開くが、リモートでは `.url` 自体をシェルへ
-/// 渡せないため、同じことをすると従来経路が開くのは**リンクファイルその物**（クラウドなら
-/// その `browser_url()`、アーカイブなら「開く先が無い」トースト）になり、リンク先へ到達
-/// できない。そこで解析した URL を [`ShortcutTarget::WebUrl`] として呼び出し側まで運ぶ。
+/// The only difference from the local version is **how a general web URL is handled**. Locally,
+/// returning `Unresolved` and leaving the `.url` itself to the shell opens the embedded URL in the
+/// browser, but remotely the `.url` itself cannot be handed to the shell, so doing the same would
+/// make the conventional route open **the link file itself** (for the cloud its `browser_url()`,
+/// for an archive a "no place to open it" toast), and the link target could not be reached. So the
+/// parsed URL is carried to the caller as [`ShortcutTarget::WebUrl`].
 ///
-/// ブラウザーへ直接渡すのは `http` / `https` に限る（[`is_browser_openable_url`]）。それ以外は
-/// [`ShortcutTarget::Unresolved`] で従来経路へ落とす。
+/// Only `http` / `https` are handed directly to the browser ([`is_browser_openable_url`]). Anything
+/// else falls to the conventional route with [`ShortcutTarget::Unresolved`].
 pub fn resolve_remote_internet_shortcut(url_path: &Path) -> ShortcutTarget {
     let Some(content) = read_shortcut_text(url_path) else {
         return ShortcutTarget::Unresolved;
@@ -71,10 +75,10 @@ pub fn resolve_remote_internet_shortcut(url_path: &Path) -> ShortcutTarget {
     ShortcutTarget::Unresolved
 }
 
-/// `.url` をテキストとして読む。読めない／大きすぎる場合は `None`。
+/// Reads a `.url` as text. `None` if it cannot be read or is too large.
 ///
-/// エンコードは UTF-8 とみなして lossy 変換する（`.url` の URL 部分は実質 ASCII）。BOM は
-/// 解釈側（`parse_internet_shortcut`）が落とす。
+/// The encoding is taken to be UTF-8 and converted lossily (the URL part of a `.url` is
+/// effectively ASCII). The BOM is dropped by the interpreting side (`parse_internet_shortcut`).
 fn read_shortcut_text(url_path: &Path) -> Option<String> {
     let too_large = std::fs::metadata(url_path)
         .map(|meta| meta.len() > MAX_URL_FILE_BYTES)
@@ -91,14 +95,14 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::VirtualPath;
 
-    /// `.url` を書き出してパスを返す。
+    /// Writes out a `.url` and returns its path.
     fn write_url_file(dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, content).unwrap();
         path
     }
 
-    /// SharePoint のフォルダー URL を持つ `.url` は遷移先として解決される。
+    /// A `.url` holding a SharePoint folder URL is resolved as a navigation destination.
     #[test]
     fn resolves_sharepoint_folder_url_to_location() {
         let dir = tempfile::tempdir().unwrap();
@@ -110,13 +114,13 @@ mod tests {
 
         match resolve_internet_shortcut(&path) {
             ShortcutTarget::Location(VirtualPath::SharePoint { url }) => {
-                assert!(url.contains("/sites/Team/"), "解決した URL: {url}");
+                assert!(url.contains("/sites/Team/"), "resolved URL: {url}");
             }
-            other => panic!("クラウドの場所として解決されるべき: {other:?}"),
+            other => panic!("should resolve as a cloud location: {other:?}"),
         }
     }
 
-    /// 一般 Web URL の `.url` は従来経路（＝ブラウザー）へ落とす。
+    /// A `.url` with a general web URL falls to the conventional route (= the browser).
     #[test]
     fn resolves_generic_web_url_as_unresolved() {
         let dir = tempfile::tempdir().unwrap();
@@ -128,7 +132,8 @@ mod tests {
         assert_eq!(resolve_internet_shortcut(&path), ShortcutTarget::Unresolved);
     }
 
-    /// `URL=` を欠く／壊れた `.url`、存在しないパスも従来経路へ落とす（無反応にしない）。
+    /// A `.url` lacking `URL=` or broken, and a path that does not exist, also fall to the
+    /// conventional route (nothing is left unresponsive).
     #[test]
     fn resolves_broken_url_file_as_unresolved() {
         let dir = tempfile::tempdir().unwrap();
@@ -154,7 +159,8 @@ mod tests {
         );
     }
 
-    /// 拡張子だけ `.url` の巨大ファイルは読み込まずに従来経路へ落とす。
+    /// A huge file that merely has the `.url` extension falls to the conventional route without
+    /// being read.
     #[test]
     fn skips_oversized_file() {
         let dir = tempfile::tempdir().unwrap();

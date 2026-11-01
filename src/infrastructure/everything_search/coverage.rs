@@ -1,40 +1,47 @@
-//! Everything の索引が基底**全体**を覆っているかの判定（#651, PR#2096 のレビュー指摘）。
+//! Decides whether Everything's index covers the **whole** base (#651, a review finding of
+//! PR#2096).
 //!
-//! `covers` の「基底配下に 1 件でもあるか」だけでは、基底の**一部**しか索引に無いケースを
-//! 「索引済み」と誤判定する。索引はその部分を返さず、後段の再照合は**無いものを回収できない**
-//! ので、走査と結果が食い違う。欠落は 2 方向から起きる:
+//! The "is there at least one row under the base" check of `covers` alone misjudges the case where
+//! only **part** of the base is in the index as "indexed". The index does not return that part, and
+//! the later re-check **cannot recover what is not there**, so the result diverges from a scan. The
+//! gaps arise from two directions:
 //!
-//! - **索引の範囲**（何を索引に入れるか）: NTFS/ReFS ボリュームの一覧（ボリュームごとに
-//!   「含める」「ルート」「include-only」）と、フォルダー索引（`folders`）。基底を丸ごと含む
-//!   ルートが 1 つも無ければ、基底の一部（例: `D:\share\public` だけが索引にあるときの
-//!   `D:\share`）は覆われていない。
-//! - **除外**（範囲の中から何を落とすか）: 除外フォルダー・ファイルパターン・隠し/システム。
+//! - **The index scope** (what goes into the index): the list of NTFS/ReFS volumes (per volume,
+//!   "include", "root" and "include-only") and the folder index (`folders`). If no root contains
+//!   the whole base, part of the base (e.g. `D:\share` when only `D:\share\public` is in the index)
+//!   is not covered.
+//! - **Exclusions** (what is dropped from within the scope): excluded folders, file patterns,
+//!   hidden/system.
 //!
-//! IPC 1.4 には「このパスは索引にあるか」を聞く手段が無いため、Everything 自身の設定
-//! （`Everything.ini`）を読んで両方を確かめる。倒し方は**保守的**——証明できないときは
-//! 「覆っていない」とみなして走査へ落とす。走査は遅いが取りこぼさない（Google Drive の
-//! サーバーサイド検索を引き受けなかったのと同じ選び方。`docs/dev/development/search_backends.md`）。
+//! IPC 1.4 has no way to ask "is this path in the index", so Everything's own settings
+//! (`Everything.ini`) are read to check both. The way it falls is **conservative** — when it cannot
+//! be proven, it is regarded as "not covered" and falls to a scan. A scan is slow but does not miss
+//! anything (the same choice as not taking on Google Drive's server-side search;
+//! `docs/dev/development/search_backends.md`).
 //!
-//! # 設定ファイルの場所
+//! # Where the settings file is
 //!
-//! 1. コマンドラインに `-config <ini>` があればそれ（公式仕様。実行ファイル相対も受ける）。
-//!    コマンドラインは IPC 窓のプロセスの PEB から読む。**読めなければ「覆っていない」**——
-//!    既定の場所を仮定すると、`-config` で除外を持つ設定を渡している運用でだけ静かに欠落する。
-//! 2. 実行ファイルの隣の `Everything.ini` に `app_data=1` があれば
-//!    `%APPDATA%\Everything\Everything.ini`、無ければ（ポータブル運用）その隣のファイル自身。
+//! 1. If the command line has `-config <ini>`, that file (official specification; a path relative
+//!    to the executable is accepted too). The command line is read from the PEB of the process that
+//!    owns the IPC window. **If it cannot be read, "not covered"** — assuming the default location
+//!    would silently lose rows only in an operation that passes settings with exclusions through
+//!    `-config`.
+//! 2. If `Everything.ini` beside the executable has `app_data=1`,
+//!    `%APPDATA%\Everything\Everything.ini`; otherwise (portable operation) the file beside it
+//!    itself.
 //!
-//! # 読む鍵（Everything 1.4.1 で実測した綴り）
+//! # Keys that are read (spellings measured with Everything 1.4.1)
 //!
-//! | 鍵 | 意味 | 判定 |
+//! | Key | Meaning | Decision |
 //! | --- | --- | --- |
-//! | `ntfs_volume_paths` / `_roots` / `_includes` / `_include_onlys`（`refs_` も同じ） | ボリュームごとの索引範囲（並列の一覧） | `includes=1` かつ include-only が空で、`path\root\` が基底の先頭に一致するものがあれば範囲内 |
-//! | `folders` | フォルダー索引の一覧 | 項目が基底の先頭に一致すれば範囲内 |
-//! | `exclude_hidden_files_and_folders=1` / `exclude_system_files_and_folders=1` | 隠し/システムを索引しない | 覆っていない（走査は隠し項目も列挙する） |
-//! | `exclude_list_enabled=1` かつ `exclude_files` / `include_only_files` が非空 | ファイル名のパターン | 覆っていない（どの基底にも掛かる） |
-//! | `exclude_list_enabled=1` かつ `exclude_folders` の項目が基底と重なる | フォルダーの除外 | 重なる（基底の内側・祖先・ワイルドカード入り）なら覆っていない |
+//! | `ntfs_volume_paths` / `_roots` / `_includes` / `_include_onlys` (same for `refs_`) | The index scope per volume (parallel lists) | In scope if there is an entry with `includes=1` and an empty include-only whose `path\root\` matches the head of the base |
+//! | `folders` | The list of the folder index | In scope if an entry matches the head of the base |
+//! | `exclude_hidden_files_and_folders=1` / `exclude_system_files_and_folders=1` | Do not index hidden/system items | Not covered (a scan lists hidden items too) |
+//! | `exclude_list_enabled=1` and `exclude_files` / `include_only_files` non-empty | File name patterns | Not covered (applies to every base) |
+//! | `exclude_list_enabled=1` and an entry of `exclude_folders` overlaps the base | Folder exclusion | If it overlaps (inside the base, an ancestor, or contains a wildcard), not covered |
 //!
-//! 一覧の書き方は 2 種類ある（`ntfs_volume_paths="C:","Q:"` の引用カンマ形と、
-//! `ntfs_volume_includes=1,1` の素のカンマ形。`exclude_folders` は `;` 区切り）。
+//! There are two ways to write a list (the quoted comma form of `ntfs_volume_paths="C:","Q:"` and
+//! the plain comma form of `ntfs_volume_includes=1,1`; `exclude_folders` is `;`-separated).
 
 use std::path::{Path, PathBuf};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
@@ -48,12 +55,13 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::PWSTR;
 
-/// `Everything.ini` のうち、被覆の判定に関わる設定。
+/// The settings of `Everything.ini` that matter for the coverage decision.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexSettings {
-    /// 索引に入れるルート（`X:\` / `X:\root\` / フォルダー索引の項目。いずれも末尾 `\`）。
-    /// 「含めない」ボリュームと include-only を持つボリュームは載せない（後者は一部しか
-    /// 索引に無いので、保守的に範囲外とみなす）。
+    /// The roots that go into the index (`X:\` / `X:\root\` / an entry of the folder index; all
+    /// with a trailing `\`). Volumes that are "not included" and volumes with include-only are not
+    /// listed (the latter has only part of it in the index, so it is conservatively regarded as out
+    /// of scope).
     pub roots: Vec<String>,
     pub list_enabled: bool,
     pub hidden: bool,
@@ -64,7 +72,7 @@ pub struct IndexSettings {
 }
 
 impl IndexSettings {
-    /// `Everything.ini` の本文から読む。無い鍵は Everything の既定。
+    /// Reads from the text of `Everything.ini`. A missing key takes Everything's default.
     pub fn parse(ini: &str) -> Self {
         let mut s = Self::default();
         let mut volumes: Vec<VolumeLists> = vec![VolumeLists::default(), VolumeLists::default()];
@@ -74,7 +82,8 @@ impl IndexSettings {
             };
             let value = value.trim_end_matches('\r');
             let key = key.trim();
-            // `ntfs_volume_*` / `refs_volume_*` はファイルシステムごとに同じ形の並列の一覧。
+            // `ntfs_volume_*` / `refs_volume_*` are parallel lists of the same shape for each file
+            // system.
             let volume = match key.split_once('_') {
                 Some(("ntfs", rest)) => Some((0usize, rest)),
                 Some(("refs", rest)) => Some((1usize, rest)),
@@ -111,8 +120,9 @@ impl IndexSettings {
         s
     }
 
-    /// 基底 `base_prefix`（`C:\base\` の形。[`super::syntax::base_prefix`]）の配下が**すべて**
-    /// 索引にあると言えるか。言えなければ理由（ログ用の英文）を返す。
+    /// Whether **everything** under the base `base_prefix` (in the form `C:\base\`;
+    /// [`super::syntax::base_prefix`]) can be said to be in the index. If not, returns the reason
+    /// (an English sentence for the log).
     pub fn covers_fully(&self, base_prefix: &str) -> Result<(), String> {
         let base = base_prefix.to_lowercase();
         if !self
@@ -150,7 +160,8 @@ impl IndexSettings {
         Ok(())
     }
 
-    /// 実行ファイルの隣の ini にある `app_data=1`（設定は `%APPDATA%` 側）か。
+    /// Whether the ini beside the executable has `app_data=1` (the settings are on the `%APPDATA%`
+    /// side).
     pub(crate) fn app_data_flag(beside_ini: &str) -> bool {
         beside_ini
             .lines()
@@ -158,7 +169,7 @@ impl IndexSettings {
     }
 }
 
-/// ボリュームごとの並列の一覧（`ntfs_volume_*` / `refs_volume_*`）。
+/// The parallel lists per volume (`ntfs_volume_*` / `refs_volume_*`).
 #[derive(Debug, Default)]
 struct VolumeLists {
     paths: Vec<String>,
@@ -168,8 +179,8 @@ struct VolumeLists {
 }
 
 impl VolumeLists {
-    /// 索引に含めているボリュームのルート（`C:\` / `Q:\home\x\`）。`includes` が `1` でない、
-    /// または include-only を持つボリュームは範囲外として落とす。
+    /// The roots of the volumes included in the index (`C:\` / `Q:\home\x\`). A volume whose
+    /// `includes` is not `1`, or that has include-only, is dropped as out of scope.
     fn indexed_roots(&self) -> Vec<String> {
         self.paths
             .iter()
@@ -188,7 +199,8 @@ impl VolumeLists {
     }
 }
 
-/// 位置に意味の無い一覧から空の項目を落とす（引用カンマ形は空を位置として残すため）。
+/// Drops empty entries from a list whose positions mean nothing (because the quoted comma form
+/// keeps an empty entry as a position).
 fn non_empty(items: Vec<String>) -> Vec<String> {
     items.into_iter().filter(|s| !s.is_empty()).collect()
 }
@@ -201,9 +213,10 @@ fn with_trailing_sep(path: &str) -> String {
     p
 }
 
-/// `"a","b"` の引用カンマ形・`1,1` の素のカンマ形・`a;b` の `;` 区切りを項目の列にする。
-/// 空の項目は**位置を保って**残す（並列の一覧で index がずれないため）。`;` 区切りは
-/// 空を捨てる（除外フォルダーの一覧に位置の意味は無い）。
+/// Turns the quoted comma form `"a","b"`, the plain comma form `1,1` and the `;` separation `a;b`
+/// into a sequence of entries. An empty entry is kept **with its position** (so that the indexes of
+/// parallel lists do not shift). The `;` separation drops empty entries (the list of excluded
+/// folders has no positional meaning).
 fn split_list(value: &str) -> Vec<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -214,8 +227,9 @@ fn split_list(value: &str) -> Vec<String> {
     } else if value.contains(',') && !value.contains(';') {
         value.split(',').map(|s| s.trim().to_string()).collect()
     } else {
-        // `;` 区切り。名前に `;` を含むフォルダーは表せないが、それは Everything 自身の
-        // 読み方と同じ（同じ切り方をすれば、Everything が除外している範囲と一致する）。
+        // `;` separation. A folder whose name contains `;` cannot be expressed, but that is the
+        // same as how Everything itself reads it (splitting the same way matches the range
+        // Everything excludes).
         value
             .split(';')
             .map(|s| s.trim().to_string())
@@ -224,16 +238,16 @@ fn split_list(value: &str) -> Vec<String> {
     }
 }
 
-/// 引用カンマ形（`"a","b"`）。**引用の中の `,` は区切りではない**（Windows のフォルダー名には
-/// `,` を置けるので、`"C:\foo,bar"` を `C:\foo` と `bar` に割ると除外の重なりを見落とす。
-/// PR#2096 のレビュー指摘）。引用の中では `\` が次の 1 文字をエスケープする
-/// （`"\\?\Volume{…}"` を実測。`\"` も同じ規則で読む）。引用されていない断片は
-/// そのまま 1 項目にする。
+/// The quoted comma form (`"a","b"`). **A `,` inside quotes is not a separator** (a Windows folder
+/// name can contain `,`, so splitting `"C:\foo,bar"` into `C:\foo` and `bar` would miss an overlap
+/// with an exclusion; a review finding of PR#2096). Inside quotes `\` escapes the next character
+/// (`"\\?\Volume{…}"` was measured; `\"` is read by the same rule). A fragment that is not quoted
+/// becomes one entry as it is.
 fn split_quoted_list(value: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut chars = value.chars().peekable();
     loop {
-        // 区切りと空白を読み飛ばす。
+        // Skip separators and whitespace.
         while matches!(chars.peek(), Some(c) if *c == ',' || c.is_whitespace()) {
             chars.next();
         }
@@ -269,20 +283,22 @@ fn split_quoted_list(value: &str) -> Vec<String> {
     items
 }
 
-/// 除外フォルダー `folder` が基底 `base_prefix` と重なるか（基底の内側・基底そのもの・
-/// 基底の祖先）。比較は末尾 `\` を揃えて大文字小文字を無視する。
+/// Whether the excluded folder `folder` overlaps the base `base_prefix` (inside the base, the base
+/// itself, or an ancestor of the base). The comparison aligns the trailing `\` and ignores case.
 fn overlaps(folder: &str, base_prefix: &str) -> bool {
     let folder = with_trailing_sep(folder).to_lowercase();
     let base = base_prefix.to_lowercase();
     folder.starts_with(&base) || base.starts_with(&folder)
 }
 
-/// IPC 窓 `everything` のプロセスの設定ファイルを読み、基底全体が索引にあるか判定する。
+/// Reads the settings file of the process that owns the IPC window `everything` and decides whether
+/// the whole base is in the index.
 ///
-/// 設定ファイルの場所を決められない・読めないときも `Err`（モジュールの説明を参照）。
+/// It is also `Err` when the location of the settings file cannot be determined or the file cannot
+/// be read (see the module description).
 pub fn base_fully_indexed(everything: HWND, base_prefix: &str) -> Result<(), String> {
     let mut pid = 0u32;
-    // SAFETY: `everything` は直前に見つけた窓。`pid` は有効な書き込み先。
+    // SAFETY: `everything` is the window found just before. `pid` is a valid write destination.
     unsafe { GetWindowThreadProcessId(everything, Some(&mut pid)) };
     if pid == 0 {
         return Err("could not identify the Everything process".into());
@@ -299,12 +315,13 @@ pub fn base_fully_indexed(everything: HWND, base_prefix: &str) -> Result<(), Str
         .map_err(|why| format!("{why} ({})", ini.display()))
 }
 
-/// 設定の実体がどこにあるかを決める。
+/// Decides where the settings really are.
 ///
-/// コマンドラインの `-config <ini>` が最優先（相対なら実行ファイルのフォルダー基準）。無ければ
-/// 実行ファイルの隣の `Everything.ini` を見て、`app_data=1` なら `%APPDATA%\Everything\Everything.ini`、
-/// それ以外（`app_data=0` か鍵が無い＝ポータブル）なら隣のファイル自身。隣のファイルが無ければ
-/// `%APPDATA%` 側だけを試す。
+/// `-config <ini>` on the command line has the highest priority (if relative, based on the
+/// executable's folder). If there is none, it looks at `Everything.ini` beside the executable, and
+/// with `app_data=1` it is `%APPDATA%\Everything\Everything.ini`; otherwise (`app_data=0` or no key
+/// = portable) the file beside it itself. If the file beside it does not exist, only the
+/// `%APPDATA%` side is tried.
 pub(crate) fn settings_file_for(exe: &Path, command_line: &str) -> Option<PathBuf> {
     let exe_dir = exe.parent()?;
     if let Some(custom) = config_override(command_line) {
@@ -325,10 +342,11 @@ pub(crate) fn settings_file_for(exe: &Path, command_line: &str) -> Option<PathBu
     }
 }
 
-/// コマンドラインの `-config <ini>` / `/config <ini>`（大文字小文字を区別しない。値は引用符付きでもよい）。
+/// `-config <ini>` / `/config <ini>` on the command line (case-insensitive; the value may be
+/// quoted).
 pub(crate) fn config_override(command_line: &str) -> Option<PathBuf> {
     let args = split_command_line(command_line);
-    // スイッチは `-` でも `/` でも始められる（公式のコマンドライン仕様）。
+    // A switch can start with `-` or `/` (the official command line specification).
     let is_config = |a: &String| {
         a.strip_prefix(['-', '/'])
             .is_some_and(|name| name.eq_ignore_ascii_case("config"))
@@ -339,8 +357,8 @@ pub(crate) fn config_override(command_line: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Windows のコマンドライン分割（`"…"` で空白を含む引数を囲む形）。エスケープ（`\"`）は
-/// パスに現れないので扱わない。
+/// Windows command-line splitting (an argument that contains whitespace is enclosed in `"…"`).
+/// Escapes (`\"`) do not appear in paths, so they are not handled.
 fn split_command_line(command_line: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
@@ -370,13 +388,14 @@ fn split_command_line(command_line: &str) -> Vec<String> {
     args
 }
 
-/// プロセスの実行ファイルのパス。
+/// The path of the process's executable.
 fn process_image_path(pid: u32) -> Option<PathBuf> {
-    // SAFETY: 失敗は `Result`。成功したハンドルはこの関数の中で閉じる。
+    // SAFETY: failure is a `Result`. A handle that succeeded is closed inside this function.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 32768];
     let mut len = buf.len() as u32;
-    // SAFETY: `handle` は有効。`buf` は `len` 文字ぶんの書き込み先で、`len` は実長で更新される。
+    // SAFETY: `handle` is valid. `buf` is a write destination of `len` characters, and `len` is
+    // updated to the actual length.
     let result = unsafe {
         QueryFullProcessImageNameW(
             handle,
@@ -392,12 +411,12 @@ fn process_image_path(pid: u32) -> Option<PathBuf> {
     )))
 }
 
-/// プロセスのコマンドライン。PEB → `RTL_USER_PROCESS_PARAMETERS.CommandLine` を読む。
+/// The command line of the process. Reads PEB → `RTL_USER_PROCESS_PARAMETERS.CommandLine`.
 ///
-/// 同じビット幅（x64 同士）を前提にしている。読めない（権限・保護プロセス・別ビット幅）ときは
-/// `None` で、呼び出し元は「覆っていない」へ倒す。
+/// It assumes the same bit width (x64 on both sides). When it cannot be read (permissions, a
+/// protected process, a different bit width) it is `None`, and the caller falls to "not covered".
 pub(crate) fn process_command_line(pid: u32) -> Option<String> {
-    // SAFETY: 失敗は `Result`。成功したハンドルはこの関数の中で閉じる。
+    // SAFETY: failure is a `Result`. A handle that succeeded is closed inside this function.
     let handle = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
@@ -414,7 +433,7 @@ pub(crate) fn process_command_line(pid: u32) -> Option<String> {
 fn read_command_line(handle: HANDLE) -> Option<String> {
     let mut info = PROCESS_BASIC_INFORMATION::default();
     let mut returned = 0u32;
-    // SAFETY: `info` は `PROCESS_BASIC_INFORMATION` ぶんの有効な書き込み先。
+    // SAFETY: `info` is a valid write destination for one `PROCESS_BASIC_INFORMATION`.
     let status = unsafe {
         NtQueryInformationProcess(
             handle,
@@ -428,7 +447,8 @@ fn read_command_line(handle: HANDLE) -> Option<String> {
         return None;
     }
     let mut peb = PEB::default();
-    // SAFETY: `peb` は `PEB` ぶんの有効な書き込み先。読み取り元は相手プロセスの PEB。
+    // SAFETY: `peb` is a valid write destination for one `PEB`. The source is the other process's
+    // PEB.
     unsafe {
         ReadProcessMemory(
             handle,
@@ -443,7 +463,7 @@ fn read_command_line(handle: HANDLE) -> Option<String> {
         return None;
     }
     let mut params = RTL_USER_PROCESS_PARAMETERS::default();
-    // SAFETY: `params` は構造体ぶんの有効な書き込み先。
+    // SAFETY: `params` is a valid write destination for the structure.
     unsafe {
         ReadProcessMemory(
             handle,
@@ -459,7 +479,8 @@ fn read_command_line(handle: HANDLE) -> Option<String> {
         return None;
     }
     let mut units = vec![0u16; len];
-    // SAFETY: `units` は `len` 文字ぶんの有効な書き込み先。読み取り元は相手の文字列バッファ。
+    // SAFETY: `units` is a valid write destination for `len` characters. The source is the other
+    // process's string buffer.
     unsafe {
         ReadProcessMemory(
             handle,
@@ -474,7 +495,7 @@ fn read_command_line(handle: HANDLE) -> Option<String> {
 }
 
 fn close(handle: HANDLE) {
-    // SAFETY: 自分が開いた有効なハンドル。
+    // SAFETY: a valid handle that we opened ourselves.
     unsafe {
         let _ = CloseHandle(handle);
     }
