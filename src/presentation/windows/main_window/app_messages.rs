@@ -18,7 +18,7 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
-/// サービス種別のログ表示名。
+/// The display name of a service kind in logs.
 fn service_log_label(service: ServiceType) -> &'static str {
     match service {
         ServiceType::SharePoint => "SharePoint",
@@ -31,7 +31,7 @@ fn service_log_label(service: ServiceType) -> &'static str {
     }
 }
 
-/// サービス種別に対応するバックグラウンドトークン更新タイマーの ID。
+/// The ID of the background token refresh timer that corresponds to a service kind.
 fn service_refresh_timer_id(service: ServiceType) -> usize {
     use crate::presentation::constants::timer::*;
     match service {
@@ -45,13 +45,14 @@ fn service_refresh_timer_id(service: ServiceType) -> usize {
     }
 }
 
-/// サービス種別に対応するバックグラウンドトークン更新タイマーを起動する（#779）。
+/// Starts the background token refresh timer that corresponds to a service kind (#779).
 ///
-/// タイマー ID は [`service_refresh_timer_id`]、間隔は `TOKEN_REFRESH_INTERVAL` から導出し、
-/// 起動ログも含めてここへ集約する。各ログイン成功ハンドラーの重複した `SetTimer` 呼び出しを畳む。
+/// The timer ID is derived from [`service_refresh_timer_id`] and the interval from
+/// `TOKEN_REFRESH_INTERVAL`, and both are gathered here together with the start log. This folds
+/// the duplicated `SetTimer` calls of each sign-in success handler.
 ///
 /// # Safety
-/// Win32 `SetTimer` を呼ぶため unsafe。
+/// Unsafe because it calls Win32 `SetTimer`.
 unsafe fn start_token_refresh_timer(hwnd: HWND, service: ServiceType) {
     let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
     let _ = unsafe {
@@ -68,8 +69,9 @@ unsafe fn start_token_refresh_timer(hwnd: HWND, service: ServiceType) {
     );
 }
 
-/// サービス種別に対応するクラウド FS ハンドルをクリアする。
-/// SharePoint と OneDrive for Business は認証を共有するため、SharePoint 失敗時は両方クリアする。
+/// Clears the cloud FS handle that corresponds to a service kind.
+/// SharePoint and OneDrive for Business share authentication, so on a SharePoint failure both are
+/// cleared.
 fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
     let cloud_fs = &state.services.cloud_fs;
     match service {
@@ -86,25 +88,29 @@ fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
     }
 }
 
-/// Bring-your-own-credentials 方式のクラウドサービス（Google Drive / Box）1 件の記述子。
+/// The descriptor of one cloud service of the bring-your-own-credentials kind (Google Drive /
+/// Box).
 ///
-/// これらは公式 secret を同梱せず、ユーザー登録の `client_id`（config.toml）と
-/// `client_secret`（DPAPI ストア）を実行中に差し替えられる。設定変更時、両ソースから
-/// 資格情報を読み直して実行中の [`AuthService`](crate::application::auth_service::AuthService)
-/// へ反映する処理（[`apply_byo_credentials`]）が、サービスごとの差分をここから引く（#792。
-/// GD/Box でほぼ同一だった約 40 行 × 2 をサービス記述子駆動の 1 本へ集約）。
+/// These do not ship an official secret, and the user-registered `client_id` (config.toml) and
+/// `client_secret` (DPAPI store) can be swapped while running. At a settings change, the
+/// processing ([`apply_byo_credentials`]) that reads the credentials again from both sources and
+/// applies them to the running [`AuthService`](crate::application::auth_service::AuthService)
+/// takes the per-service differences from here (#792. About 40 lines x 2, nearly identical for
+/// GD/Box, were gathered into one descriptor-driven function).
 struct ByoCredentialsSpec {
-    /// 認証サービス種別。`AuthService` 取得・タイマー ID・ログ表示名・FS クリアの引き先。
+    /// The authentication service kind. The key for getting the `AuthService`, the timer ID, the
+    /// log display name and the FS clearing.
     service: ServiceType,
-    /// `AppConfig` から `client_id` を取り出す（未設定は `None`）。
+    /// Takes `client_id` out of `AppConfig` (`None` if not set).
     client_id_from_config: fn(&AppConfig) -> Option<String>,
-    /// DPAPI シークレットストアの `client_secret` キー。
+    /// The `client_secret` key of the DPAPI secret store.
     secret_key: &'static str,
-    /// `(client_id, client_secret)` から `AuthConfig` を生成する。
+    /// Builds an `AuthConfig` from `(client_id, client_secret)`.
     make_config: fn(Option<String>, Option<String>) -> AuthConfig,
 }
 
-/// BYO 資格情報サービスの定義列（Google Drive → Box。[`on_settings_changed`] の反映順）。
+/// The list of definitions of BYO credentials services (Google Drive -> Box; the order in which
+/// [`on_settings_changed`] applies them).
 fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
     use crate::infrastructure::auth::dpapi_secret_store::{
         SECRET_KEY_BOX_CLIENT_SECRET, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
@@ -125,15 +131,17 @@ fn byo_credentials_specs() -> [ByoCredentialsSpec; 2] {
     ]
 }
 
-/// BYO 資格情報サービス 1 件について、config.toml の `client_id` と DPAPI ストアの
-/// `client_secret` を読み直し、実行中の `AuthService` の設定を差し替える（再起動不要）。
+/// For one BYO credentials service, reads again the `client_id` of config.toml and the
+/// `client_secret` of the DPAPI store and swaps the settings of the running `AuthService` (no
+/// restart needed).
 ///
-/// 資格情報が実際に変わった場合のみ、旧 OAuth client に紐づくセッション一式（保存トークン /
-/// refresh token・更新タイマー・クラウド FS ハンドル）を破棄して再ログインを促す。旧トークンは
-/// 旧 client に紐づくため、別 client へ変更するとそのままでは操作や期限切れ後の refresh が失敗する。
+/// Only when the credentials actually changed, the whole session tied to the old OAuth client
+/// (the saved token / refresh token, the refresh timer, the cloud FS handle) is discarded to
+/// prompt a sign-in again. The old token is tied to the old client, so if it is changed to
+/// another client, operations and the refresh after expiry would fail as they are.
 ///
 /// # Safety
-/// Win32 `KillTimer` を呼ぶため unsafe。
+/// Unsafe because it calls Win32 `KillTimer`.
 unsafe fn apply_byo_credentials(
     hwnd: HWND,
     state: &mut WindowState,
@@ -151,7 +159,7 @@ unsafe fn apply_byo_credentials(
     .unwrap_or(None);
     let new_config = (spec.make_config)(client_id, secret);
 
-    // 資格情報が実際に変わったかを差し替え前に判定する。
+    // Judge whether the credentials actually changed before swapping them.
     let (old_id, old_secret) = auth.current_credentials();
     let credentials_changed =
         old_id != new_config.client_id || old_secret != new_config.client_secret;
@@ -159,8 +167,8 @@ unsafe fn apply_byo_credentials(
     auth.update_config(new_config);
 
     if credentials_changed {
-        // 旧 credentials に紐づくセッション一式を破棄して再ログインを促す
-        // （handle_gd_logout / handle_box_logout と同等のクリーンアップ）。
+        // Discard the whole session tied to the old credentials to prompt a sign-in again
+        // (the same cleanup as handle_gd_logout / handle_box_logout).
         if let Err(e) = auth.logout() {
             log::error!(
                 "{} logout on credentials change failed: {e}",
@@ -174,8 +182,9 @@ unsafe fn apply_byo_credentials(
             )
         };
         clear_service_fs(state, spec.service);
-        // 資格情報の差し替えはログアウトと同じで、**利用者が明示的に**そのアカウントを
-        // 手放す操作。開いていたタブはホームへ退避させる（#1593）。
+        // Swapping the credentials is the same as signing out: an operation in which **the user
+        // explicitly** gives up that account. The tabs that were open are set aside to Home
+        // (#1593).
         crate::presentation::windows::window_state::FsInvalidationController::invalidate_logged_out(
             state,
             hwnd,
@@ -189,10 +198,11 @@ unsafe fn apply_byo_credentials(
     }
 }
 
-/// トークンリフレッシュ失敗時の共通処理。サービス種別からタイマー ID と FS クリア対象を導出する。
+/// The common processing when a token refresh fails. It derives the timer ID and the FS to clear
+/// from the service kind.
 ///
 /// # Safety
-/// Win32 API と生ポインタを使用するため unsafe。
+/// Unsafe because it uses Win32 APIs and raw pointers.
 unsafe fn handle_token_refresh_failed(
     hwnd: HWND,
     state_ptr: *mut WindowState,
@@ -208,17 +218,19 @@ unsafe fn handle_token_refresh_failed(
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
         clear_service_fs(state, service);
-        // ここでは**タブを退避させない**（#1593）。ログアウトや資格情報の差し替えと違って
-        // これは利用者の意思ではなく、ネットワークの一時的な不調でも起こる。開いていた場所を
-        // 勝手に畳むと、再ログインしたあと自分で戻り直すことになる。旧 FS を掴んだままでも
-        // トークンは消えているので、操作は認証エラーで止まる。
+        // **The tabs are not set aside** here (#1593). Unlike a sign-out or a credentials swap,
+        // this is not the user's intention and can also happen on a temporary network hiccup. If
+        // the location that was open were folded away on its own, the user would have to navigate
+        // back by hand after signing in again. Even while the old FS is still held, the token is
+        // gone, so operations stop with an authentication error.
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::KillTimer(
                 Some(hwnd),
                 service_refresh_timer_id(service),
             )
         };
-        // アイコンはクラウド接続状態が変わると update_state() で自動的に消える
+        // The icon disappears automatically in update_state() when the cloud connection state
+        // changes
         StatusUiController::update_status_bar(state);
     }
     LRESULT(0)
@@ -234,16 +246,19 @@ pub unsafe fn handle(
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
-    // #685: 集約後の単一ディスパッチ。全メッセージは WM_APP_DISPATCH で搬送され、ここで所有権を
-    // 回収して単一 match で分岐する。match の網羅性チェックが処理漏れをコンパイルエラー化する。
+    // #685: the single dispatch after consolidation. Every message is carried by WM_APP_DISPATCH,
+    // and here the ownership is reclaimed and branched with a single match. The exhaustiveness
+    // check of the match turns a missed handler into a compile error.
     use crate::presentation::windows::main_window::app_message::{
         AppMessage, InfoPaneAction, WM_APP_DISPATCH, from_lparam,
     };
     if msg == WM_APP_DISPATCH {
-        // 回収先行: null 判定より前に無条件で Box を回収し、box leak を構造的に防ぐ。
+        // Reclaim first: the Box is reclaimed unconditionally before the null check, which
+        // prevents a box leak structurally.
         let app_msg = unsafe { from_lparam(lparam) };
-        // 内蔵コマンドの列（#1536）が数えたモーダルなら、配送の前に比べる値を控える。印は投函側
-        // （`try_post_app_message`）が付ける。
+        // If it is a modal counted by a sequence of built-in commands (#1536), note the value to
+        // compare against before delivery. The mark is attached by the posting side
+        // (`try_post_app_message`).
         let counted_modal = (wparam.0
             == crate::presentation::windows::main_window::app_message::WPARAM_COUNTED_MODAL)
             .then(|| unsafe {
@@ -257,8 +272,10 @@ pub unsafe fn handle(
                         hwnd,
                         *payload,
                     );
-                    // 内蔵コマンドの列（#1536）はジョブの完了を待っている。完了処理が投入した
-                    // 再列挙まで見てから進むので、見直しは完了処理の**後**に置く。
+                    // The sequence of built-in commands (#1536) is waiting for the job to complete.
+                    // It advances only after seeing even the re-enumeration that the completion
+                    // handling submitted, so the review is placed **after** the completion
+                    // handling.
                     CommandSequenceController::schedule_check(unsafe { &mut *state_ptr }, hwnd);
                 }
             }
@@ -286,9 +303,11 @@ pub unsafe fn handle(
                         hwnd,
                         completion,
                     );
-                    // 列（#1536）は再列挙の完了も待つ（次のステップが古い一覧へ効かないように）。
+                    // The sequence (#1536) also waits for the completion of the re-enumeration (so
+                    // that the next step does not act on the old list).
                     CommandSequenceController::schedule_check(unsafe { &mut *state_ptr }, hwnd);
-                    // 列挙の最中に届いた WPD の抜き差しで控えた読み直し（#2758）。
+                    // The reload noted because of a WPD plugging or unplugging that arrived during
+                    // the enumeration (#2758).
                     crate::presentation::windows::window_state::WpdDeviceController::resume_deferred(
                         unsafe { &mut *state_ptr },
                     );
@@ -363,12 +382,14 @@ pub unsafe fn handle(
                     FolderSizeController::discard_cached_rows(unsafe { &mut *state_ptr }, &keys);
                 }
             }
-            // 子フォルダー 1 階層の列挙結果。宛先はジョブが運ぶ `target` が決める（#825 で
-            // パンくずのフライアウトがツリー展開と同じジョブ・レーン・通知経路に相乗りした）。
+            // The enumeration result of one level of child folders. The destination is decided by
+            // the `target` that the job carries (in #825 the breadcrumb flyout came to ride on the
+            // same job, lane and notification route as the tree expansion).
             AppMessage::TreeExpandComplete(completion) => {
                 if !state_ptr.is_null() {
-                    // 借用は枝ごとに作る。フライアウト側はポップアップのモーダルループを
-                    // 回すので、`&mut WindowState` を 1 つも生かしたまま入れない（#1725）。
+                    // The borrow is made per branch. The flyout side runs the modal loop of a
+                    // popup, so it must not be entered with any `&mut WindowState` kept alive
+                    // (#1725).
                     match completion.target {
                         ExpansionTarget::TreeNode(node) => {
                             TreeController::handle_tree_expansion_complete(
@@ -386,8 +407,9 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         },
-                        // パス編集中のサブフォルダー補完（#1377）。候補はドロップダウンへ流す
-                        // だけでモーダルを回さないので、`&mut WindowState` をそのまま渡せる。
+                        // The subfolder completion while editing a path (#1377). The candidates
+                        // are only fed to the dropdown and no modal is run, so `&mut WindowState`
+                        // can be passed as it is.
                         ExpansionTarget::PathCompletion => {
                             OmnibarController::on_path_completion_ready(
                                 unsafe { &mut *state_ptr },
@@ -395,8 +417,8 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         }
-                        // カスケード宛先メニュー（#1359）。受け箱へ入れてポップアップへ投函する
-                        // だけで、モーダルを回さず再入もしない。
+                        // The cascade destination menu (#1359). It only puts the result into the
+                        // inbox and posts to the popup; it runs no modal and does not re-enter.
                         ExpansionTarget::CascadeDestMenu => {
                             CascadeDestController::on_ready(
                                 unsafe { &mut *state_ptr },
@@ -404,8 +426,9 @@ pub unsafe fn handle(
                                 completion.result,
                             );
                         }
-                        // 移動先・宛先ダイアログの補完（#2317）。控えと照合して値で取り出し、
-                        // 借用を閉じてからダイアログへ同期で送る。
+                        // The completion of the move / destination dialogs (#2317). It is checked
+                        // against the note and taken out by value, and sent synchronously to the
+                        // dialog after the borrow is closed.
                         ExpansionTarget::DialogPathCompletion => {
                             let forward = DialogPathCompletionController::on_ready(
                                 unsafe { &mut *state_ptr },
@@ -418,8 +441,9 @@ pub unsafe fn handle(
                                 };
                             }
                         }
-                        // プレビューの送りが端に達して読んだ「親の一覧」（#1408）。ペインへは
-                        // 描かず、隣のフォルダーを 1 つ選んでそこへ移るためだけに使う。
+                        // The "parent's list" read when the preview advance reached the end
+                        // (#1408). It is not drawn into the pane; it is used only to choose one
+                        // neighboring folder and move there.
                         ExpansionTarget::PreviewSibling => {
                             PreviewAdvanceController::on_siblings_ready(
                                 unsafe { &mut *state_ptr },
@@ -440,7 +464,7 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // --- 仮想エントリの収集失敗 (#1521) ---
+            // --- Failure of the collection of virtual entries (#1521) ---
             AppMessage::VirtualEntriesFailed => {
                 if !state_ptr.is_null() {
                     FileOperationController::handle_virtual_entries_failed(unsafe {
@@ -448,7 +472,7 @@ pub unsafe fn handle(
                     });
                 }
             }
-            // --- アイテム状態オーバーレイの走査結果 (#479) ---
+            // --- Scan result of the item-state overlay (#479) ---
             AppMessage::OverlayStatesScanned { dir_key, states } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::OverlayController::handle_scanned(
@@ -458,7 +482,7 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // --- ステータスバーのディスク空き容量 (#1192) ---
+            // --- Free disk space in the status bar (#1192) ---
             AppMessage::DiskSpaceProbed { query, value } => {
                 if !state_ptr.is_null() {
                     StatusUiController::handle_disk_space_probed(
@@ -468,7 +492,7 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // --- ホーム画面の中身 (#681) ---
+            // --- Content of the Home screen (#681) ---
             AppMessage::HomeContentLoaded {
                 pane_index,
                 content,
@@ -482,32 +506,36 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // --- ローカルフォルダー監視 (#536/#537) ---
+            // --- Local folder watching (#536/#537) ---
             AppMessage::FsChanged { pane_index } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
-                    // 表示フォルダー自身が外部削除/リネームで消えていれば最寄りの祖先へフォール
-                    // バックし、差分適用はスキップする (#552)。健在なら従来どおり差分適用へ進む。
+                    // If the displayed folder itself was gone by an external delete / rename, fall
+                    // back to the nearest ancestor and skip the differential application (#552).
+                    // If it is alive, proceed to the differential application as before.
                     if !DirWatcherController::handle_self_deletion(state, hwnd, pane_index) {
                         DirWatcherController::apply_fs_events(state, hwnd, pane_index);
                     }
                 }
             }
-            // 監視イベントの per-item stat（#1206）の完了。背景で取ったメタデータで差分適用する。
+            // The per-item stat of watch events (#1206) has finished. The differential update is
+            // applied with the metadata taken in the background.
             AppMessage::FsEventsStatted(result) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
                     DirWatcherController::handle_fs_events_statted(state, hwnd, result);
                 }
             }
-            // 検索結果一覧の追従（#2250）の背景再照合完了。
+            // The background re-matching of the following (#2250) of a search result list has
+            // finished.
             AppMessage::SearchEventsRematched(result) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
                     DirWatcherController::handle_search_events_rematched(state, hwnd, result);
                 }
             }
-            // 表示中フォルダーの背景存在確認（#1198）の完了。消えていた場合だけ祖先へ移る。
+            // The background existence check (#1198) of the displayed folder has finished. Moves to
+            // an ancestor only if it was gone.
             AppMessage::FolderExistenceProbed {
                 pane_index,
                 path,
@@ -520,7 +548,8 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // 取り外し（#1495）で監視方針が変わった。要求元以外の窓が張り直す。
+            // The watch policy changed because of a removal (#1495). The windows other than the
+            // requesting one re-establish the watches.
             AppMessage::ReapplyWatchPolicy { resync } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -530,7 +559,7 @@ pub unsafe fn handle(
                     }
                 }
             }
-            // ドライブバー・ツリーの右クリック（#1495）。取り外しの入口の 1 つ。
+            // The right-click on the drive bar / tree (#1495). One of the entry points of removal.
             AppMessage::EjectDriveRequested { drive } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::EjectController::start(
@@ -540,7 +569,8 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // フォルダーのドライブ文字へのマウント / 解除（#1414）。入口はすべてここへ合流する。
+            // Mounting / unmounting a folder to a drive letter (#1414). All entry points merge
+            // here.
             AppMessage::MountFolderRequested { folder, letter } => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::window_state::DriveMountController::mount(
@@ -560,7 +590,7 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // ネットワークドライブの切断（#1378）。入口はすべてここへ合流する。
+            // Disconnecting a network drive (#1378). All entry points merge here.
             AppMessage::DisconnectNetworkDriveRequested {
                 letter,
                 force,
@@ -593,7 +623,8 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // 他の窓が `subst` を張った/外した（#1414）。`WM_DEVICECHANGE` と同じ再同期。
+            // Another window set up / removed a `subst` (#1414). The same resync as for
+            // `WM_DEVICECHANGE`.
             AppMessage::DrivesChanged => {
                 if !state_ptr.is_null() {
                     crate::presentation::windows::main_window::lifecycle::refresh_drive_views(
@@ -634,7 +665,7 @@ pub unsafe fn handle(
                     }
                 }
             }
-            // ツリー側の監視イベントの per-item stat（#1206）の完了。
+            // The per-item stat (#1206) of the watch events on the tree side has finished.
             AppMessage::TreeFsEventsStatted(result) => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -642,7 +673,7 @@ pub unsafe fn handle(
                 }
             }
 
-            // --- 認証（#687: ServiceType 駆動の共通処理へ集約）---
+            // --- Authentication (#687: gathered into common processing driven by ServiceType) ---
             AppMessage::LoginSuccess(service) => on_login_success(hwnd, state_ptr, service),
             AppMessage::LoginError(service, err) => on_login_error(hwnd, state_ptr, service, &err),
             AppMessage::TokenRefreshed(service) => on_token_refreshed(state_ptr, service),
@@ -650,7 +681,7 @@ pub unsafe fn handle(
                 handle_token_refresh_failed(hwnd, state_ptr, service, &err);
             },
 
-            // --- 同期メッセージ (SendMessage) ---
+            // --- Synchronous messages (SendMessage) ---
             AppMessage::KeyEvent { vkey } => {
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -796,8 +827,9 @@ pub unsafe fn handle(
             } => {
                 if !state_ptr.is_null() {
                     use crate::presentation::keyboard::tab_ops;
-                    // 対応づけ（行き先の検証・落とし先→`TransferMode`/挿入位置）は純関数
-                    // `drop_transfer` に切り出してある（掲載側と答えを揃えるため）。
+                    // The mapping (validating the destination, drop target -> `TransferMode` /
+                    // insertion position) is cut out into the pure function `drop_transfer` (so
+                    // that its answers match those of the listing side).
                     if let Some((mode, insert_at)) =
                         tab_ops::drop_transfer(from_pane, to_pane, target)
                     {
@@ -815,8 +847,9 @@ pub unsafe fn handle(
                 }
             }
 
-            // タブを一覧の右端へ運んで 2 ペイン化（#1497）。目印は `WindowState` の外に
-            // あるので、ペインが無い（`state_ptr` が null）ときも消すだけは行う。
+            // Carrying a tab to the right end of the list to split into 2 panes (#1497). The mark
+            // lives outside `WindowState`, so even when there is no pane (`state_ptr` is null) it
+            // is still removed.
             AppMessage::TabSplitHover { screen_pt } => {
                 use crate::presentation::components::split_drop_overlay;
                 use crate::presentation::keyboard::tab_ops;
@@ -846,9 +879,10 @@ pub unsafe fn handle(
                 }
             }
 
-            // ポップアップを開くアームは `&mut *state_ptr` を渡さない（#1725）。ハンドラーは
-            // モーダルループを回し、その間に別の `AppMessage` が同じ `state_ptr` から
-            // `&mut WindowState` を作って再入する。借用の区間割りは `popup_host` が持つ。
+            // The arms that open a popup do not pass `&mut *state_ptr` (#1725). The handler runs a
+            // modal loop, and meanwhile another `AppMessage` re-enters by making a
+            // `&mut WindowState` from the same `state_ptr`. The division of the borrow into
+            // sections is held by `popup_host`.
             AppMessage::ShowCommandOverflow { x, y } => unsafe {
                 StatusUiController::show_command_overflow(hwnd, x, y);
             },
@@ -897,15 +931,17 @@ pub unsafe fn handle(
             AppMessage::ShowOpenWithMenu(request) => unsafe {
                 crate::presentation::windows::window_state::open_with_menu::open(hwnd, request);
             },
-            // モーダルダイアログを開くアームも同じ理由で `&mut *state_ptr` を渡さない（#1940）。
-            // 各ハンドラーは `hwnd`（と押した時点で確定した値）だけを受け取り、借用を
-            // 「開く前 / モーダル中 / 閉じた後」の 3 区間へ自分で割る。
+            // The arm that opens a modal dialog does not pass `&mut *state_ptr` either, for the
+            // same reason (#1940). Each handler receives only `hwnd` (and the values fixed at the
+            // time of the press) and splits the borrow by itself into 3 sections: "before opening
+            // / during the modal / after closing".
             AppMessage::ShowModalDialog(kind) => unsafe {
                 open_modal_dialog(hwnd, state_ptr, kind);
             },
-            // 通知のアームも `&mut *state_ptr` を渡さない（#1957）。`MessageBoxW` は自前の
-            // モーダルループではないが、OS の中で投函済みの `AppMessage` を同じスレッドの
-            // `wnd_proc` へ配送するので、借用の重なり方は変わらない。
+            // The arm of the notification does not pass `&mut *state_ptr` either (#1957).
+            // `MessageBoxW` is not a modal loop of our own, but inside the OS it dispatches the
+            // already posted `AppMessage` to the `wnd_proc` of the same thread, so the way
+            // borrows overlap does not change.
             AppMessage::NotifyUser(notification) => unsafe {
                 notify_user(hwnd, state_ptr, notification);
             },
@@ -913,7 +949,7 @@ pub unsafe fn handle(
                 crate::presentation::windows::window_state::mark_preset_menu::open(hwnd, request);
             },
 
-            // --- パンくず（#676）---
+            // --- Breadcrumb (#676) ---
             AppMessage::BreadcrumbSegmentClicked { segment_index } => {
                 if !state_ptr.is_null() {
                     unsafe {
@@ -930,8 +966,8 @@ pub unsafe fn handle(
                     DialogPathCompletionController::on_request(unsafe { &mut *state_ptr }, request);
                 }
             }
-            // カスケード宛先メニュー（#1359）の列挙要求。ポップアップのモーダルループの中から
-            // 配られるが、ここは投入するだけでモーダルを回さない。
+            // The enumeration request of the cascade destination menu (#1359). It is dispatched
+            // from inside the modal loop of the popup, but here it only submits and runs no modal.
             AppMessage::CascadeDestListing { key } => {
                 if !state_ptr.is_null() {
                     CascadeDestController::on_listing_request(unsafe { &mut *state_ptr }, key);
@@ -949,7 +985,7 @@ pub unsafe fn handle(
                 x,
                 y,
             } => {
-                // ポップアップを開くので `&mut *state_ptr` を渡さない（#1725）。
+                // It opens a popup, so `&mut *state_ptr` is not passed (#1725).
                 unsafe {
                     OmnibarController::on_breadcrumb_flyout_requested(hwnd, segment_index, x, y);
                 }
@@ -960,10 +996,10 @@ pub unsafe fn handle(
                 x,
                 y,
             } => {
-                // ここだけ `&mut *state_ptr` を渡さない（#1714 のレビュー P2）。ハンドラーは
-                // ポップアップのモーダルループを回し、その間に別の `AppMessage` が同じ
-                // `state_ptr` から `&mut WindowState` を作って再入する。借用の区間は
-                // ハンドラー自身が `GWLP_USERDATA` から取り直して細切れに持つ。
+                // Only here `&mut *state_ptr` is not passed (review P2 of #1714). The handler runs
+                // the modal loop of a popup, and meanwhile another `AppMessage` re-enters by making
+                // a `&mut WindowState` from the same `state_ptr`. The handler itself takes the
+                // borrow again from `GWLP_USERDATA` and holds it in short sections.
                 unsafe {
                     OmnibarController::on_breadcrumb_context_menu_requested(
                         hwnd,
@@ -991,15 +1027,16 @@ pub unsafe fn handle(
                 x,
                 y,
             } => {
-                // ポップアップのモーダルループを回すので `&mut *state_ptr` を渡さない（#1714 /
-                // #1725。借用の区間はハンドラーが `popup_host::with_state` で取り直す）。
+                // It runs the modal loop of a popup, so `&mut *state_ptr` is not passed (#1714 /
+                // #1725. The handler takes the borrow sections again with
+                // `popup_host::with_state`).
                 unsafe {
                     FolderBarController::on_context_menu_requested(hwnd, index, generation, x, y);
                 }
             }
 
             AppMessage::FolderBarOverflowRequested { generation, x, y } => {
-                // 同上（ポップアップを開く）。
+                // Same as above (opens a popup).
                 unsafe {
                     FolderBarController::on_overflow_requested(hwnd, generation, x, y);
                 }
@@ -1069,15 +1106,17 @@ pub unsafe fn handle(
                     }
                 }
             }
-            // ホットキーからの格納（#2192）。投函から配達の間にアイコンが消えていれば
-            // （`Hide` でなければ）隠さない——戻す手段の無い窓を作らない。`WM_CLOSE` の腕と
-            // 同じ判定を、同じ `hide_to_tray`（config 保存つき）で通す。
+            // Storing to the tray from the hotkey (#2192). If the icon disappeared between the post
+            // and the delivery (that is, unless it is `Hide`), the window is not hidden — a window
+            // with no way to bring it back is not created. The same judgment as the `WM_CLOSE` arm
+            // goes through the same `hide_to_tray` (with the config save).
             //
-            // モーダルに押さえられている窓（`EnableWindow(FALSE)`）も隠さない。× / 最小化は
-            // 利用者入力なので無効化された窓には届かないが、投函済みの `AppMessage` は届く
-            // （`job_ui_delegate.rs`）。多窓で、前面でない窓が上書き確認や設定ダイアログを
-            // 出したままだと、その窓だけ隠れてダイアログが画面に浮く（`SW_HIDE` は owned popup
-            // へ連鎖しない、#2200）。
+            // A window held by a modal (`EnableWindow(FALSE)`) is not hidden either. × / minimize
+            // are user input and do not reach a disabled window, but an already posted
+            // `AppMessage` does (`job_ui_delegate.rs`). With several windows, if a window that is
+            // not in front leaves an overwrite confirmation or the settings dialog open, only that
+            // window gets hidden and the dialog floats on the screen (`SW_HIDE` does not cascade to
+            // owned popups, #2200).
             AppMessage::HideToTrayRequested => {
                 use crate::presentation::windows::resident::CloseDisposition;
                 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -1088,10 +1127,11 @@ pub unsafe fn handle(
                 }
             }
 
-            // --- 単発 ---
-            // ジョブ一覧（#2019）。**モードレスの窓**なので `ShowModalDialog` の系列には
-            // 載せない。開く側も更新する側も `&mut WindowState` を渡さず、借用は各関数が
-            // 自分で区切る（`open_modal_dialog` と同じ作法）。
+            // --- One-off ---
+            // The job list (#2019). It is a **modeless window**, so it is not put in the line of
+            // `ShowModalDialog`. Neither the opening side nor the updating side is passed
+            // `&mut WindowState`, and each function divides the borrow by itself (the same
+            // practice as `open_modal_dialog`).
             AppMessage::ShowJobList => unsafe {
                 open_job_list(hwnd, state_ptr);
             },
@@ -1101,7 +1141,8 @@ pub unsafe fn handle(
             AppMessage::SyncTree => {
                 if !state_ptr.is_null() {
                     unsafe {
-                        // 明示的なツリー同期要求: 同一 URL でも強制的に全 Panel を再同期する。
+                        // An explicit tree sync request: resyncs all Panels by force even for the
+                        // same URL.
                         PanelHost::reload(&mut *state_ptr, hwnd);
                     }
                 }
@@ -1130,8 +1171,9 @@ pub unsafe fn handle(
             AppMessage::InfoPaneAction(action) => {
                 use crate::presentation::windows::window_state::TagController;
                 if let InfoPaneAction::AddTag { screen_x, screen_y } = action {
-                    // ポップアップはモーダルループを回す。**`&mut WindowState` を作る前に**開く
-                    // （借用は `with_state` が区間ごとに取り直す, #1725）。
+                    // The popup runs a modal loop. It is opened **before making a
+                    // `&mut WindowState`** (`with_state` takes the borrow again per section,
+                    // #1725).
                     unsafe { TagController::open_quick_popup_at(hwnd, Some((screen_x, screen_y))) };
                 } else if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
@@ -1163,12 +1205,14 @@ pub unsafe fn handle(
                     CommandSequenceController::advance(unsafe { &mut *state_ptr }, hwnd);
                 }
             }
-            // 完了時アクション（#1460）。借用は開く前に閉じる（`open_job_list` と同じ区間割り）。
+            // The completion action (#1460). The borrow is closed before opening (the same division
+            // of sections as `open_job_list`).
             AppMessage::CheckFinishAction => unsafe {
                 open_finish_action_countdown(hwnd, state_ptr);
             },
-            // 注意喚起（#2669）。最小化からの復元は同期の `WM_SIZE` で `wnd_proc` へ再入するので、
-            // 借用は適用の前に閉じる（`open_finish_action_countdown` と同じ区間割り）。
+            // Calling attention (#2669). Restoring from minimized re-enters `wnd_proc` through a
+            // synchronous `WM_SIZE`, so the borrow is closed before applying (the same division of
+            // sections as `open_finish_action_countdown`).
             AppMessage::RequestAttention(reason) => unsafe {
                 request_attention(hwnd, state_ptr, reason);
             },
@@ -1201,8 +1245,9 @@ pub unsafe fn handle(
                 }
             }
             AppMessage::MigemoDictionaryLoaded => {
-                // 検索中に辞書が届いた（#864）。読み込み中に打たれた分はクエリが
-                // 末尾 1 文字へリセットされている場合があるので、打鍵列で評価し直す。
+                // The dictionary arrived during a search (#864). The query may have been reset to
+                // its last 1 character for what was typed during loading, so it is evaluated again
+                // from the sequence of keystrokes.
                 if !state_ptr.is_null() {
                     let state = unsafe { &mut *state_ptr };
                     crate::presentation::keyboard::KeyboardHandler::on_migemo_dictionary_loaded(
@@ -1218,9 +1263,11 @@ pub unsafe fn handle(
                 }
             }
 
-            // --- 外部連携 IPC（#487）---
-            // `NewWindow`（#798）だけは窓を建てるので `on_ipc_command` の `&mut WindowState`
-            // に入れない。パスの解釈（借用区間）と建てる区間を分け、`OpenWindow` と同じ形にする。
+            // --- External integration IPC (#487) ---
+            // Only `NewWindow` (#798) builds a window, so it cannot go into the
+            // `&mut WindowState` of `on_ipc_command`. The interpretation of paths (a borrow
+            // section) and the section that builds are separated, giving the same form as
+            // `OpenWindow`.
             AppMessage::IpcCommand(
                 crate::infrastructure::single_instance::IpcCommand::NewWindow(paths),
             ) => {
@@ -1240,29 +1287,31 @@ pub unsafe fn handle(
                 }
             }
 
-            // --- マルチウィンドウ（#798）---
+            // --- Multiple windows (#798) ---
             AppMessage::OpenWindow(open) => unsafe { open_window(hwnd, state_ptr, open) },
         }
-        // 内蔵コマンドの列（#1536）が数えたモーダルなら、閉じた（＝配送が戻った）ことを知らせる。
-        // 印は投函側（`try_post_app_message`）が付ける。各アームの中ではなくここに置くのは、
-        // モーダルを開くアームがどれでも漏れなく通る唯一の出口だから。
+        // If it is a modal counted by a sequence of built-in commands (#1536), report that it
+        // closed (= the delivery returned). The mark is attached by the posting side
+        // (`try_post_app_message`). It is placed here rather than inside each arm because this is
+        // the only exit that every arm opening a modal passes through without omission.
         if let Some(mark) = counted_modal {
             unsafe { CommandSequenceController::on_counted_modal_delivered(hwnd, state_ptr, mark) };
         }
         return Some(LRESULT(0));
     }
 
-    /// 新しい窓を建てる（[`AppMessage::OpenWindow`] の配送先, #798）。
+    /// Builds a new window (the delivery destination of [`AppMessage::OpenWindow`], #798).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）: **1. 建てる前**に共有サービス群の `Arc` を値で
-    /// 取り出して借用を閉じる → **2. 建てている間**は借用ゼロ（新しい窓の `WM_CREATE` が
-    /// この窓へ同期で届けるメッセージは普通に処理されてよい）→ **3. 建てた後**は何もしない
-    /// （前面化は `CreateWindowExW` の `WS_VISIBLE` が済ませる）。
+    /// The borrow has 3 sections (the same form as `popup_host`): **1. before building**, take out
+    /// the `Arc` of the shared services by value and close the borrow -> **2. while building**,
+    /// zero borrows (the messages that the `WM_CREATE` of the new window delivers synchronously to
+    /// this window may be processed normally) -> **3. after building**, do nothing (bringing it to
+    /// the front is done by the `WS_VISIBLE` of `CreateWindowExW`).
     ///
     /// # Safety
-    /// UI スレッドから、`state_ptr` が `hwnd` の `GWLP_USERDATA` であるときに呼ぶこと。
+    /// Call it from the UI thread, when `state_ptr` is the `GWLP_USERDATA` of `hwnd`.
     unsafe fn open_window(hwnd: HWND, state_ptr: *mut WindowState, open: WindowOpen) {
-        // --- 1. 建てる前 ---
+        // --- 1. Before building ---
         if state_ptr.is_null() {
             return;
         }
@@ -1270,7 +1319,7 @@ pub unsafe fn handle(
             log::warn!("OpenWindow: no shared services (headless state); ignored");
             return;
         };
-        // --- 2. 建てる: 借用ゼロ ---
+        // --- 2. Building: zero borrows ---
         match crate::presentation::windows::main_window::MainWindow::new(
             crate::infrastructure::i18n::APP_NAME,
             shared,
@@ -1282,15 +1331,17 @@ pub unsafe fn handle(
         }
     }
 
-    /// ログイン成功の共通ディスパッチ: サービス種別ごとの成功ハンドラーへ振り分ける。
-    /// SharePoint / OneDrive Personal は OneDrive Business 同時有効化やサイト登録など固有処理が
-    /// あるため専用ハンドラー、GD / Dropbox / Box はサービス非依存の `on_simple_cloud_login` へ集約する（#779）。
-    /// OneDrive for Business は SharePoint ログインに内包されるため、単独の LoginSuccess は届かない。
+    /// The common dispatch of a sign-in success: dispatches to the success handler per service
+    /// kind. SharePoint / OneDrive Personal have their own handlers because they have specific
+    /// processing such as enabling OneDrive Business at the same time and registering sites, while
+    /// GD / Dropbox / Box are gathered into the service-independent `on_simple_cloud_login` (#779).
+    /// OneDrive for Business is included in the SharePoint sign-in, so a standalone LoginSuccess
+    /// never arrives.
     fn on_login_success(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
         match service {
             ServiceType::SharePoint => on_sp_login_success(hwnd, state_ptr),
             ServiceType::OneDrivePersonal => on_odp_login_success(hwnd, state_ptr),
-            // GD / Dropbox / Box / pCloud はサービス非依存の 1 経路へ集約（#779）。
+            // GD / Dropbox / Box / pCloud are gathered into one service-independent route (#779).
             ServiceType::GoogleDrive
             | ServiceType::Dropbox
             | ServiceType::Box
@@ -1303,15 +1354,17 @@ pub unsafe fn handle(
         }
     }
 
-    /// ログイン失敗の共通処理: 実 `AppError` を `ErrorPresenter` 経由で表示し、
-    /// サービス別タイトルを添える。表示後はアクティブペインへフォーカス復帰する。
+    /// The common processing of a sign-in failure: shows the real `AppError` through the
+    /// `ErrorPresenter` with the per-service title attached. After showing it, the focus returns
+    /// to the active pane.
     fn on_login_error(
         hwnd: HWND,
         state_ptr: *mut WindowState,
         service: ServiceType,
         err: &AppError,
     ) {
-        // fl! はコンパイル時にキーリテラルを要求するため、サービス種別で分岐してタイトルを解決する。
+        // fl! requires a key literal at compile time, so the title is resolved by branching on the
+        // service kind.
         let title = match service {
             ServiceType::SharePoint | ServiceType::OneDriveBusiness => {
                 crate::fl!("error-sp-login-title")
@@ -1326,11 +1379,12 @@ pub unsafe fn handle(
             log::error!("{}: {}", title, err);
             return;
         }
-        // 通知は [`notify_user`] へ委ねる（#1957）。ここで `&mut *state_ptr` を作って
-        // `notify` を呼ぶと、モーダルで出たときに再入した `wnd_proc` が同じ `state_ptr` から
-        // 作る `&mut WindowState` と重なる。**この関数は `*mut WindowState` を受け取るので
-        // `tests/modal_dialog_borrow_test.rs` の遡りはここで止まる**——止まってよいのは
-        // 借用を自分で割っているからで、割らずに握るならその前提が崩れる。
+        // The notification is delegated to [`notify_user`] (#1957). If a `&mut *state_ptr` were
+        // made here and `notify` called, then when it appears as a modal the re-entered `wnd_proc`
+        // would overlap the `&mut WindowState` it makes from the same `state_ptr`. **This function
+        // takes a `*mut WindowState`, so the backtracking of `tests/modal_dialog_borrow_test.rs`
+        // stops here** — it may stop because the function splits the borrow by itself, and if it
+        // held the borrow without splitting, that premise would collapse.
         unsafe {
             notify_user(
                 hwnd,
@@ -1342,27 +1396,29 @@ pub unsafe fn handle(
                 },
             );
         }
-        // 閉じた後に**取り直して**続きをやる。引数の `state_ptr` を使い回さないのは、
-        // `Blocking` の通知はモーダルで出るため——その間に再入した `wnd_proc` が窓を壊して
-        // いれば `GWLP_USERDATA` は null になっており、そこで止まれる
-        // （`popup_host::state_of` のモジュールコメント）。
+        // After it closes, **take it again** and carry on. The `state_ptr` argument is not reused
+        // because a `Blocking` notification appears as a modal — if the `wnd_proc` re-entered in
+        // the meantime destroyed the window, `GWLP_USERDATA` is null, and it can stop there (the
+        // module comment of `popup_host::state_of`).
         use crate::presentation::windows::window_state::{LayoutController, popup_host};
         if let Some(state) = unsafe { popup_host::state_of(hwnd) } {
             LayoutController::restore_active_pane_focus(state);
         }
     }
 
-    /// 新しいリリースが見つかったときの通知（#803）。クリックでリリースページを開く
-    /// トーストを出すだけで、ダウンロードや自己更新は行わない。
+    /// The notification when a new release is found (#803). It only shows a toast that opens the
+    /// release page on click, and does not download or self-update.
     ///
-    /// 「最新版だった」「取得に失敗した」は通知しない（ユーザーが要求した操作ではないため、
-    /// 新版があるときだけ知らせる）。表示時間は既定より長めにして読み落としを防ぐ。
+    /// "It was the latest version" and "the fetch failed" are not notified (they are not an
+    /// operation the user requested, so the user is told only when there is a new version). The
+    /// display time is made longer than the default to prevent it from being overlooked.
     fn on_update_available(
         state: &mut WindowState,
         release: crate::domain::update_check::ReleaseInfo,
     ) {
         use crate::presentation::components::toast_notification::ToastOptions;
-        /// 更新通知トーストの表示時間 (ms)。既定の 3 秒では気づきにくい。
+        /// The display time (ms) of the update notification toast. The default 3 seconds is easy to
+        /// miss.
         const UPDATE_TOAST_DURATION_MS: u32 = 10_000;
 
         let Some(toast) = &mut state.ui.toast_manager else {
@@ -1379,18 +1435,22 @@ pub unsafe fn handle(
         );
     }
 
-    /// 設定ファイルを読めず全体が既定へ落ちたことを知らせる（#1290）。
+    /// Notifies that the settings file could not be read and the whole fell back to the default
+    /// (#1290).
     ///
-    /// 出さないと「書いたのに効かない」が実装のバグと区別できない。既定 3 秒では気づけない
-    /// ので更新通知（#803）と同じく長めに出す。文面が短いのはトーストを読み切れる長さに保つため
-    /// （#855 の当時は幅固定・単一行で溢れると省略記号に落ちた。#2772 で折り返すようになった）＝失敗の詳細は warn ログに残してある。
+    /// Without it, "I wrote it but it has no effect" cannot be told apart from a bug in the
+    /// implementation. The default 3 seconds is not enough to notice, so it is shown longer, as
+    /// with the update notification (#803). The text is short to keep the toast at a length that
+    /// can be read through (at the time of #855 the width was fixed and a single line fell to an
+    /// ellipsis when it overflowed; since #2772 it wraps), i.e. the details of the failure are left
+    /// in the warn log.
     fn on_config_load_failed(
         state: &mut WindowState,
         failure: crate::domain::config::ConfigLoadFailure,
         backup_dir: Option<String>,
     ) {
         use crate::presentation::components::toast_notification::ToastOptions;
-        /// 設定フォールバック通知の表示時間 (ms)。
+        /// The display time (ms) of the settings fallback notification.
         const CONFIG_TOAST_DURATION_MS: u32 = 10_000;
 
         let Some(toast) = &mut state.ui.toast_manager else {
@@ -1401,15 +1461,16 @@ pub unsafe fn handle(
         };
         let mut options = ToastOptions::warning(crate::fl!("toast-config-load-failed"))
             .with_duration(CONFIG_TOAST_DURATION_MS);
-        // 退避先そのものではなくフォルダーを開く。`.invalid` に関連付けは無く、ファイルを
-        // 直接開こうとすると「ファイルを開くプログラムの選択」に化ける。
+        // Open the folder, not the set-aside destination itself. There is no association for
+        // `.invalid`, and trying to open the file directly turns into the "choose a program to
+        // open the file" prompt.
         if let Some(dir) = backup_dir {
             options = options.with_click_uri(dir);
         }
         toast.show(options);
     }
 
-    /// トークンリフレッシュ成功の共通処理: ログ出力＋ステータスバー更新。
+    /// The common processing of a token refresh success: log output + status bar update.
     fn on_token_refreshed(state_ptr: *mut WindowState, service: ServiceType) {
         log::info!(
             "{} token refreshed successfully in background",
@@ -1431,7 +1492,8 @@ pub unsafe fn handle(
                 };
                 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
                 use std::sync::Arc;
-                // SharePoint と OneDrive for Business は同一の認証を共有するため、両方を有効化
+                // SharePoint and OneDrive for Business share the same authentication, so enable
+                // both
                 state
                     .services
                     .cloud_fs
@@ -1440,9 +1502,9 @@ pub unsafe fn handle(
                     OneDriveFileSystem::new(auth.clone(), OneDriveType::Business),
                 )));
                 StatusUiController::update_ui_state(state);
-                // OneDrive ツリーノードを最新の認証状態でリフレッシュ
+                // Refresh the OneDrive tree nodes with the latest authentication state
                 TreeController::refresh_onedrive_root_children(state);
-                // OneDrive ルートノードの Personal/Business を再展開
+                // Expand Personal/Business of the OneDrive root node again
                 {
                     use crate::domain::virtual_path::VirtualPath;
                     use crate::presentation::windows::window_state::tree_controller::ONEDRIVE_ROOT_PATH;
@@ -1454,7 +1516,7 @@ pub unsafe fn handle(
                         TreeController::populate_onedrive_root_children(state, hwnd, h_od);
                     }
                 }
-                // Business ペンディングナビゲーション: ルート URL を API で取得してナビゲート
+                // Business pending navigation: get the root URL with the API and navigate
                 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
                 if let Some(OneDrivePending::Business) =
                     state.ui.tree_view_state.pending_onedrive_nav.take()
@@ -1478,7 +1540,7 @@ pub unsafe fn handle(
                         );
                     }
                 }
-                // SharePoint サイト登録ペンディングがあれば処理する
+                // Process the SharePoint site registration pending, if there is one
                 if let Some((url, label)) = state.ui.tree_view_state.pending_sharepoint_site.take()
                 {
                     let label_opt = if label.is_empty() || label == url {
@@ -1493,7 +1555,7 @@ pub unsafe fn handle(
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::save_config(state, None);
                     FolderBarController::notify_changed();
-                    // SP ルートのダミー経由で再展開
+                    // Expand again via the dummy of the SP root
                     use crate::domain::virtual_path::VirtualPath;
                     use crate::presentation::windows::window_state::tree_controller::SHAREPOINT_ROOT_PATH;
                     use std::path::PathBuf;
@@ -1504,7 +1566,7 @@ pub unsafe fn handle(
                         TreeController::populate_sharepoint_root_children(state, hwnd, h_sp);
                     }
                 }
-                // SP ルートノード選択からのログインなら SP ルートを展開する
+                // If the sign-in came from selecting the SP root node, expand the SP root
                 if state.ui.tree_view_state.pending_sharepoint_root_expand {
                     state.ui.tree_view_state.pending_sharepoint_root_expand = false;
                     use crate::domain::virtual_path::VirtualPath;
@@ -1520,7 +1582,8 @@ pub unsafe fn handle(
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
-                // Start background token refresh timer (共有認証のため SP タイマー1本のみ)
+                // Start background token refresh timer (only the one SP timer, because the
+                // authentication is shared)
                 let interval =
                     crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
                 let _ = unsafe {
@@ -1554,9 +1617,9 @@ pub unsafe fn handle(
                     OneDriveFileSystem::new(auth.clone(), OneDriveType::Personal),
                 )));
                 StatusUiController::update_ui_state(state);
-                // OneDrive ツリーノードを最新の認証状態でリフレッシュ
+                // Refresh the OneDrive tree nodes with the latest authentication state
                 TreeController::refresh_onedrive_root_children(state);
-                // OneDrive ルートノードの Personal/Business を再展開
+                // Expand Personal/Business of the OneDrive root node again
                 {
                     use crate::domain::virtual_path::VirtualPath;
                     use crate::presentation::windows::window_state::tree_controller::ONEDRIVE_ROOT_PATH;
@@ -1568,7 +1631,7 @@ pub unsafe fn handle(
                         TreeController::populate_onedrive_root_children(state, hwnd, h_od);
                     }
                 }
-                // Personal ペンディングナビゲーション
+                // Personal pending navigation
                 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
                 if let Some(OneDrivePending::Personal) =
                     state.ui.tree_view_state.pending_onedrive_nav.take()
@@ -1590,13 +1653,15 @@ pub unsafe fn handle(
         }
     }
 
-    /// Google Drive / Dropbox / Box のログイン成功共通処理（#779）。
+    /// The common processing of a sign-in success for Google Drive / Dropbox / Box (#779).
     ///
-    /// FS 構築のみサービス固有（具象 `FileSystem` 型が異なり table 化できない）で、以降は
-    /// サービス非依存の 1 経路：UI 更新 → ID ベース（GD/Box）はツリールート子ロード →
-    /// pending ナビ（`service_type` 一致）or ルートへナビ → フォーカス復帰 → トークン更新
-    /// タイマー。ルート VirtualPath と `id_based` は統合スキームレジストリの記述子から引き、
-    /// 手書きルート再構築・バリアント個別 filter を排する。
+    /// Only the FS construction is service-specific (the concrete `FileSystem` types differ and
+    /// cannot be made into a table); from there on it is one service-independent route: UI update
+    /// -> for ID-based (GD/Box), load the children of the tree root -> pending navigation
+    /// (matching `service_type`) or navigate to the root -> restore the focus -> the token refresh
+    /// timer. The root VirtualPath and `id_based` are taken from the descriptor of the unified
+    /// scheme registry, which eliminates the hand-written root reconstruction and the per-variant
+    /// filter.
     fn on_simple_cloud_login(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
         if state_ptr.is_null() {
             return;
@@ -1606,12 +1671,14 @@ pub unsafe fn handle(
             return;
         };
         use std::sync::Arc;
-        // FS 構築のみサービス固有（具象 FileSystem 型が異なるため table 化できない）。
+        // Only the FS construction is service-specific (the concrete FileSystem types differ, so it
+        // cannot be made into a table).
         match service {
             ServiceType::GoogleDrive => {
                 use crate::infrastructure::google_drive_filesystem::google_drive_filesystem;
-                // 書き出し形式（#1885）は保管庫が持つ共有セルから受け取る。ここで既定を渡すと、
-                // ログインし直した瞬間から設定が効かなくなる。
+                // The export formats (#1885) are received from the shared cell that the vault
+                // holds. If the default were passed here, the setting would stop taking effect from
+                // the moment of signing in again.
                 let export_formats = state.services.cloud_fs.google_export_formats();
                 state
                     .services
@@ -1649,16 +1716,18 @@ pub unsafe fn handle(
         }
         StatusUiController::update_ui_state(state);
 
-        // ルート VirtualPath / id_based は統合スキームレジストリの記述子から引く（#777/#779、
-        // 手書き再構築による二重管理を解消）。
+        // The root VirtualPath / id_based are taken from the descriptor of the unified scheme
+        // registry (#777/#779, which eliminates the double management by hand-written
+        // reconstruction).
         let descriptor = crate::application::navigator::descriptor_for_service(service)
             .expect("simple cloud service is registered");
         let root = (descriptor
             .root_vpath
             .expect("cloud descriptor always has root_vpath"))();
 
-        // ID ベース（Google Drive / Box）はルートノードの子をロードしてツリー展開する。
-        // URL ベース（Dropbox）はルート直下を遅延展開のままにする（従来挙動）。
+        // ID-based (Google Drive / Box) loads the children of the root node and expands the tree.
+        // URL-based (Dropbox) leaves the level under the root lazily expanded (the existing
+        // behavior).
         if descriptor.id_based
             && let Some(h_root) = TreeController::find_tree_item_by_virtual_path(state, &root)
         {
@@ -1666,8 +1735,9 @@ pub unsafe fn handle(
             TreeController::populate_tree_children(state, hwnd, h_root, &path);
         }
 
-        // アドレスバー履歴からの pending ナビがあればそこへ、なければルートへ。該当判定は
-        // service_type 一致で行う（バリアント個別 match を廃す, #779）。
+        // If there is a pending navigation from the address bar history, go there; otherwise go to
+        // the root. The matching is judged by service_type (which abolishes the per-variant match,
+        // #779).
         let nav_target = state
             .ui
             .tree_view_state
@@ -1676,7 +1746,7 @@ pub unsafe fn handle(
             .filter(|p| p.service_type() == Some(service))
             .unwrap_or(root);
         let active_idx = state.ui.pane_manager.active_pane_index();
-        // 描画・ツリー同期は handle_list_dir_complete に集約。
+        // Drawing and tree sync are gathered in handle_list_dir_complete.
         NavigationController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
 
         use crate::presentation::windows::window_state::LayoutController;
@@ -1713,16 +1783,19 @@ pub unsafe fn handle(
                         log::error!("Failed to refresh pane {}: {}", pane_idx, e);
                     }
 
-                    // ホーム（#681）と一覧の入れ替えも列挙完了を待たず即時に行う。
+                    // The swap between Home (#681) and the list is also done at once, without
+                    // waiting for the enumeration to complete.
                     crate::presentation::windows::window_state::HomeController::sync(
                         state, hwnd, pane_idx,
                     );
 
-                    // タブ切替でアクティブ URL が変わるため、列挙完了を待たず即時に全 Panel へ
-                    // 通知する（キーボード Ctrl+PageUp/Down 経路と挙動を揃える）。
+                    // The active URL changes with the tab switch, so all Panels are notified at
+                    // once without waiting for the enumeration to complete (the behavior is aligned
+                    // with the keyboard Ctrl+PageUp/Down route).
                     PanelHost::url_changed(state, hwnd);
 
-                    // 切替後タブの表示フォルダーへ監視を張り替える (#536)。
+                    // Re-establish the watch on the folder displayed by the tab after the switch
+                    // (#536).
                     DirWatcherController::reattach_watcher(state, hwnd, pane_idx);
 
                     unsafe {
@@ -1740,9 +1813,9 @@ pub unsafe fn handle(
                         );
                     }
                 } else if pane_idx != state.ui.pane_manager.active_pane_index() {
-                    // 別ペインのタブをクリックしたときはアクティブペインだけ切り替える
+                    // When a tab of another pane is clicked, only the active pane is switched
                     state.ui.pane_manager.set_active_pane_index(pane_idx);
-                    // ペイン切替もアクティブ URL の変更。全 Panel へ通知する。
+                    // A pane switch is also a change of the active URL. Notify all Panels.
                     PanelHost::url_changed(state, hwnd);
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::restore_active_pane_focus(state);
@@ -1751,18 +1824,19 @@ pub unsafe fn handle(
         }
     }
 
-    /// 設定一式を読み込んだ（#1504）。
+    /// The settings were imported as a whole (#1504).
     ///
-    /// [`on_settings_changed`](Self::on_settings_changed) の前に、**メモリ側のホルダーを
-    /// ディスクから作り直す**。設定ダイアログの OK と違い、読み込みでは履歴・登録フォルダー・
-    /// ピン留め・タグが「今このセッションが握っている値」ではなく持ち込んだファイルの側で
-    /// 正しいため、読み直さないと次の保存でそれらだけ元へ戻る
-    /// （`LayoutController::reload_from_config` の doc 参照）。
+    /// Before [`on_settings_changed`](Self::on_settings_changed), **it rebuilds the in-memory
+    /// holders from the disk**. Unlike the OK of the settings dialog, with an import the history,
+    /// bookmarks, pins and tags are correct on the side of the imported file rather than "the
+    /// values this session currently holds", so without reading them again only those would revert
+    /// at the next save (see the doc of `LayoutController::reload_from_config`).
     ///
-    /// ツリーは無条件に組み直す。`on_settings_changed` の組み直しはクラウドの有効/無効が
-    /// 変わったときだけで、登録フォルダーとピン留めのセクションは対象外——**読み込みで
-    /// 一番変わるのがそこ**なので、変化の有無を見ずに作り直す（利用者が明示的に起こした
-    /// 一度きりの操作なので、畳まれ直す代償を払ってよい）。
+    /// The tree is rebuilt unconditionally. The rebuilding of `on_settings_changed` happens only
+    /// when the enabling/disabling of a cloud changed, and the bookmarks and Pinned sections are
+    /// out of its scope — **those are what change most on an import**, so it is rebuilt without
+    /// looking at whether anything changed (it is a one-time operation the user explicitly
+    /// triggered, so the cost of the tree being collapsed again may be paid).
     fn on_settings_imported(hwnd: HWND, state_ptr: *mut WindowState) {
         log::info!("Reapplying settings after import");
         if state_ptr.is_null() {
@@ -1771,8 +1845,9 @@ pub unsafe fn handle(
         {
             let state = unsafe { &mut *state_ptr };
             use crate::presentation::windows::window_state::LayoutController;
-            // タブの装飾（#1437）は全窓で共有しているので、読み直しで中身が変わるのは最初に
-            // これを処理した窓だけ。その窓が変わった場所を全窓へ届ける（後続の窓は差が無い）。
+            // The tab decorations (#1437) are shared by all windows, so the content changes on the
+            // re-read only in the window that processes this first. That window delivers the
+            // places that changed to all windows (the later windows see no difference).
             let decorations_before = state.services.tab_decoration_manager.to_config();
             LayoutController::reload_from_config(state);
             let decorations_after = state.services.tab_decoration_manager.to_config();
@@ -1792,7 +1867,7 @@ pub unsafe fn handle(
             MainWindowInitializer::rebuild_tree_roots(state);
         }
         on_settings_changed(hwnd, state_ptr);
-        // タグのバッジ・一覧の内容を持ち込んだ側で描き直す。
+        // Redraw the tag badges and the content of the lists with the imported side.
         let state = unsafe { &mut *state_ptr };
         PanelHost::reload(state, hwnd);
     }
@@ -1809,30 +1884,36 @@ pub unsafe fn handle(
             return;
         };
 
-        // キー割当・ジェスチャ・インクリメンタルサーチの起動修飾（#1409）。プロセスで 1 つの表を
-        // 差し替えるだけなので、全窓が同じことをしても結果は同じ（最後の 1 回が勝つ）。差分判定は
-        // 挟まない——マージは数百件の表を作り直すだけで、設定の保存 1 回につき窓の数しか走らない。
-        // 配列の既定（#1529）は起動時と同じく未確定なら判定して当てる（保存はしない——保存値の
-        // 確定は起動時の役目で、ここで書くと設定の保存と競合する）。
-        // 下の `apply_theme_all` より**先に**作り直すこと。コマンドバーのツールチップは
-        // そこで張り替わり、キー表記をこの表から導く（#2372）。
+        // The key assignments, gestures and the launch modifiers of the incremental search
+        // (#1409). It only swaps the one table per process, so the result is the same even if all
+        // windows do the same thing (the last one wins). No differential check is interposed — the
+        // merge only rebuilds a table of a few hundred entries, and runs only as many times as
+        // there are windows per save of the settings. The default of the layout (#1529) is judged
+        // and applied when not yet decided, as at startup (it is not saved — fixing the saved
+        // value is the job of startup, and writing it here would conflict with the saving of the
+        // settings). Rebuild it **before** the `apply_theme_all` below. The tooltips of the command
+        // bar are re-established there and derive the key notation from this table (#2372).
         {
             let mut config = config.clone();
             crate::infrastructure::keyboard_layout::fill_if_missing(&mut config);
             crate::presentation::keyboard::binding::reload_from_config(&config);
         }
-        // コマンドバーの構成（`[command_bar]`、#2604）。表を作り直した**直後に**同じ版から引く
-        // ——ユーザー定義コマンドのボタンは表の slot を id に持つので、版がずれると押したボタンが
-        // 別のエイリアスへ解ける。同じ構成なら帯は何もしない。
+        // The layout of the command bar (`[command_bar]`, #2604). It is taken from the same
+        // version **right after** the table is rebuilt — the buttons of user-defined commands
+        // hold the slot of the table as their id, so if the versions drift, the button that was
+        // pressed resolves to a different alias. If the layout is the same, the band does
+        // nothing.
         if let Some(tb) = state.ui.ui_components.toolbar.as_mut() {
             tb.set_layout(crate::presentation::keyboard::binding::command_bar());
         }
 
-        // クラウドの有効/無効が変わったときだけツリールートを再構築する（#639）。
-        // テーマ/フォント/言語のみの変更で毎回ツリーを畳まないよう、差分があるときに限る。
-        // 判定は統合スキームレジストリのクラウド記述子を反復し、各サービスのツリールート
-        // （記述子 `root_vpath`）が item_map に在るか（＝現在の表示状態）と設定上の有効/無効
-        // （記述子 `enabled`）を突き合わせる（#779。5 バリアント個別 any() を排す）。
+        // Rebuild the tree roots only when the enabling/disabling of a cloud changed (#639).
+        // So that the tree is not collapsed every time by a change of only the theme / font /
+        // language, it is limited to when there is a difference. The judgment iterates the cloud
+        // descriptors of the unified scheme registry and matches whether the tree root of each
+        // service (the descriptor's `root_vpath`) is in item_map (i.e. the current display state)
+        // against the enabled/disabled state in the settings (the descriptor's `enabled`) (#779,
+        // which eliminates the 5 per-variant any() calls).
         {
             let item_map = &state.ui.tree_view_state.item_map;
             let changed = crate::application::navigator::cloud_services()
@@ -1848,48 +1929,53 @@ pub unsafe fn handle(
             }
         }
 
-        // Google ネイティブ形式の書き出し形式（#1885）の反映。**セルの中身を入れ替えるだけ**
-        // ——生きている FS インスタンスは同じセルを見ているので、スロットを作り直す必要は
-        // ない（作り直すと `Arc::ptr_eq` による同一 FS 判定が開いているタブの分だけ壊れる）。
-        // 差分判定を挟まないのは、書き込みが `RwLock` 1 回で、引き直すものが何も無いため。
+        // Applying the export formats of Google native formats (#1885). **It only swaps the
+        // content of the cell** — the live FS instances look at the same cell, so there is no need
+        // to rebuild the slot (rebuilding would break the same-FS judgment by `Arc::ptr_eq` for
+        // as many tabs as are open). No differential check is interposed because the write is one
+        // `RwLock` operation and there is nothing to look up again.
         state
             .services
             .cloud_fs
             .set_google_export_formats(config.google_export_formats());
 
-        // 外部索引（Everything, #651）の反映。スイッチの中身を入れ替えるだけ——タブごとの
-        // レジストリは同じハンドルを見ているので組み直さない。
+        // Applying the external index (Everything, #651). It only swaps the content of the switch —
+        // the per-tab registries look at the same handle, so they are not rebuilt.
         state
             .services
             .cloud_fs
             .set_everything_search_enabled(config.everything_search_enabled());
 
-        // 自然順ソート（#1357）の反映。差分判定・全ペイン全タブとツリーへの適用・進行中の
-        // 背景ソートの陳腐化は `apply_natural_sort` が担う。
+        // Applying the natural-order sort (#1357). The differential check, the application to all
+        // panes, all tabs and the tree, and the invalidation of the background sort in progress
+        // are handled by `apply_natural_sort`.
         crate::presentation::windows::window_state::ViewSettingsController::apply_natural_sort(
             state,
             config.natural_sort_enabled(),
         );
 
-        // 常時オートフィット（#1829）の反映。差分判定・全ペイン全タブへの適用・off へ倒したときの
-        // 保存幅の引き直しは `apply_auto_fit_columns` が担う。
+        // Applying the always-on auto-fit (#1829). The differential check, the application to all
+        // panes and all tabs, and looking up the saved widths again when it falls to off are
+        // handled by `apply_auto_fit_columns`.
         crate::presentation::windows::window_state::ViewSettingsController::apply_auto_fit_columns(
             state,
             config.auto_fit_columns_enabled(),
         );
 
-        // 列の自動非表示（#1422）の反映。差分判定と全ペイン全タブへの再計算は
-        // `apply_auto_hide_columns` が担う。
+        // Applying the auto-hiding of columns (#1422). The differential check and the
+        // recalculation for all panes and all tabs are handled by `apply_auto_hide_columns`.
         crate::presentation::windows::window_state::ViewSettingsController::apply_auto_hide_columns(
             state,
             config.auto_hide_columns_enabled(),
         );
 
-        // 並列実行（#1475）の反映。旗は投入時に読まれるので、以後の投入から効く。
+        // Applying the parallel execution (#1475). The flag is read at submission, so it takes
+        // effect from later submissions.
         if let Some(jm) = &state.services.job_manager {
             jm.set_parallel_transfers(config.parallel_transfers());
-            // 仮想ごみ箱（#1434）の方針。並列実行と同じく投入時に読まれる。退避済みの分の
-            // 取り消しは記録が退避先を持つので、ここで切っても戻せる。
+            // The policy of the Virtual Trash (#1434). It is read at submission, like the parallel
+            // execution. The Undo of what has already been set aside is possible even if it is
+            // switched off here, because the record holds the set-aside destination.
             jm.set_virtual_trash(
                 crate::domain::virtual_trash::VirtualTrashPolicy::from_config(
                     &config,
@@ -1898,32 +1984,37 @@ pub unsafe fn handle(
                 ),
             );
         }
-        // 永続操作ログ（#1449）の保持件数。以後の記録から効く。
+        // The retained count of the persistent operation log (#1449). It takes effect from later
+        // records.
         crate::infrastructure::operation_log_repository::OperationLogWriter::global()
             .set_max_entries(config.operation_log_max_entries());
 
-        // ネットワーク到達性プローブの予算（#1376）の反映。列挙のたびに読まれるので、以後の
-        // ナビゲーションから効く。
+        // Applying the budget of the network reachability probe (#1376). It is read at every
+        // enumeration, so it takes effect from later navigations.
         crate::infrastructure::network_reachability::set_timeout_ms(
             config.network_reachability_timeout_ms(),
         );
 
-        // 自動更新のチューニング（#1375）の反映。デバウンス窓は監視スレッド生成時に渡し切り、
-        // 除外・閾値も装着時にしか見ないため、**変わったときは張り直す**まで込みで反映になる。
-        // 一時停止はセッション状態なのでここでは触らない（設定 OK で勝手に再開しない）。
+        // Applying the tuning of the auto refresh (#1375). The debounce window is handed over in
+        // full when the watcher thread is created, and the exclusions and thresholds are looked at
+        // only when the watch is attached, so applying them includes **re-establishing the watch
+        // when they change**. Pausing is session state, so it is not touched here (it does not
+        // resume by itself on the OK of the settings).
         if state.ui.watch.apply_config(&config) {
             crate::presentation::windows::window_state::DirWatcherController::reapply_watch_policy(
                 state, hwnd,
             );
         }
 
-        // プレビューの自動読み込みの除外（#1471）の反映。変わったときは、いま映しているものを
-        // 新しい除外で出し直すまで込み（選び直さないと効かない、にしない）。
+        // Applying the exclusions of the automatic loading of the preview (#1471). When they
+        // change, this includes showing again what is currently displayed under the new exclusions
+        // (it does not take effect only after choosing again).
         crate::presentation::windows::window_state::PreviewController::apply_config(state, &config);
 
-        // 常時非表示パターン（#1457）の反映。列挙時に落とすので、変わったときは全ペインの再列挙と
-        // 各ペインの現在フォルダーのツリーノードの取り直しまで込みで反映になる。一時解除は
-        // セッション状態なのでここでは触らない。
+        // Applying the always-hidden patterns (#1457). They are dropped at enumeration, so when
+        // they change, applying them includes re-enumerating all panes and refetching the tree node
+        // of the current folder of each pane. The temporary lift is session state, so it is not
+        // touched here.
         if state.ui.global_hide.apply_config(&config) {
             for pane_index in 0..state.ui.pane_manager.panes.len() {
                 let _ = NavigationController::refresh_pane(state, pane_index, None);
@@ -1931,10 +2022,11 @@ pub unsafe fn handle(
             TreeController::reload_current_folder_nodes(state, hwnd);
         }
 
-        // アイコン取得のチューニング（#1374）の反映。解決済みのアイコンは引き直さない限り
-        // 古い方針のまま残るので、**変わったときはツリーのルートと全ペインを引き直す**まで
-        // 込みで反映になる。ツリーのルート（ドライブ・ピン）は UI スレッドで同期取得した
-        // アイコンを持っており、可視ノードのロール解決では引き直されないため再構築が要る。
+        // Applying the tuning of icon fetching (#1374). Icons that are already resolved remain
+        // under the old policy unless they are fetched again, so applying it includes **fetching
+        // the tree roots and all panes again when it changes**. The tree roots (drives, pins) hold
+        // icons fetched synchronously on the UI thread and are not fetched again by the role
+        // resolution of the visible nodes, so a rebuild is needed.
         if crate::presentation::windows::window_state::RolesController::apply_icon_tuning(
             state, &config,
         ) {
@@ -1947,8 +2039,8 @@ pub unsafe fn handle(
             }
         }
 
-        // migemo 辞書の反映（#864）。辞書が変わっていなければ読み直さないので、
-        // migemo と無関係な設定変更でここを通っても実費は無い。
+        // Applying the migemo dictionary (#864). The dictionary is not reloaded unless it changed,
+        // so passing through here on a settings change unrelated to migemo costs nothing.
         {
             let migemo_config = config.migemo.clone().unwrap_or_default();
             state.ui.migemo.apply_config(
@@ -1957,16 +2049,18 @@ pub unsafe fn handle(
             );
         }
 
-        // インクリメンタルサーチの該当判定方式（#1469）。クエリが空でなければ組み直す。
+        // The matching mode of the incremental search (#1469). If the query is not empty, the
+        // matcher is rebuilt.
         state.ui.search_state.set_match_mode(
             crate::application::incremental_matcher::IncrementalMatchMode::from_config(
                 config.incremental_search.as_ref(),
             ),
         );
-        // 検索中に方式が変わって照合器が組み直ったら、ハイライトも新しい照合器へ差し替える。
+        // If the mode changed during a search and the matcher was rebuilt, the highlight is also
+        // swapped to the new matcher.
         crate::presentation::windows::window_state::SearchController::sync_highlight(state);
 
-        // テーマ・フォントの即時反映
+        // Immediate application of the theme and font
         let current_dpi = state.ui.theme_state.theme.dpi;
         let new_theme = crate::presentation::theme::Theme::new(&config.theme);
         state.ui.theme_state.theme = new_theme;
@@ -1974,24 +2068,24 @@ pub unsafe fn handle(
         use crate::presentation::windows::window_state::LayoutController;
         LayoutController::apply_theme_all(state, hwnd);
 
-        // デュアルペイン切り替え
+        // Switching the dual pane
         let want_dual = config.window.is_dual_pane;
         let have_dual = state.ui.pane_manager.panes.len() > 1;
         if want_dual != have_dual {
             PaneLifecycleController::set_dual_mode(state, want_dual, hwnd);
         }
 
-        // ツリービュー切り替え
+        // Switching the tree view
         let want_tree = config.window.show_tree_view;
         let have_tree = state.ui.layout_state.show_tree_view;
         if want_tree != have_tree {
             state.ui.layout_state.show_tree_view = want_tree;
             if !want_tree {
-                // 消えるツリーの絞り込みを畳む（#1447）。
+                // Dismiss the filter of the tree that disappears (#1447).
                 crate::presentation::windows::window_state::OmnibarController::dismiss_tree_filter_for_hidden_tree(
                     state, hwnd,
                 );
-                // ツリー選択のロックも外す（#1898）。
+                // Release the lock of the tree selection too (#1898).
                 crate::presentation::windows::window_state::TreeController::release_lock_without_realign(
                     state,
                 );
@@ -2000,18 +2094,19 @@ pub unsafe fn handle(
             }
         }
 
-        // ツールバー / ステータスバーの表示切替（#1505）。値を写してから
-        // `apply_bar_visibility` を通す——Mica の延長量とトーストの下端余白まで追随させるため、
-        // 下のレイアウト再計算だけでは足りない。
+        // The display switch of the toolbar / status bar (#1505). The values are copied and then
+        // passed through `apply_bar_visibility` — the recalculation of the layout below alone is
+        // not enough, because the extension of Mica and the bottom margin of toasts must follow.
         state.ui.layout_state.show_toolbar = config.window.show_toolbar;
         state.ui.layout_state.show_folder_bar = config.window.show_folder_bar;
-        // 登録フォルダーパネル（設定ダイアログ）は共有の manager を直接書き換える。OK で全窓へ
-        // 届くこの通知で、フォルダーバー（#1431）を世代で照合して張り替える。
+        // The bookmarks panel (settings dialog) rewrites the shared manager directly. With this
+        // notification that reaches all windows on OK, the folder bar (#1431) is checked against
+        // the generation and rebuilt.
         FolderBarController::sync(state);
         state.ui.layout_state.show_status_bar = config.window.show_status_bar;
         LayoutController::apply_bar_visibility(state, hwnd);
 
-        // レイアウト再計算
+        // Recalculate the layout
         unsafe {
             let mut rect = windows::Win32::Foundation::RECT::default();
             let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
@@ -2023,14 +2118,15 @@ pub unsafe fn handle(
             );
         }
 
-        // ツリービューを表示した場合は現在パスと同期（同一 URL でも強制再同期）
+        // When the tree view was shown, sync it with the current path (a forced resync even for the
+        // same URL)
         if want_tree && !have_tree {
             PanelHost::reload(state, hwnd);
         } else if !want_tree {
             LayoutController::restore_active_pane_focus(state);
         }
 
-        // 言語変更の即時反映
+        // Immediate application of a language change
         let new_lang = config.language.clone();
         let old_lang = state.ui.theme_state.language.clone();
         if new_lang != old_lang {
@@ -2038,38 +2134,45 @@ pub unsafe fn handle(
             if let Err(e) = crate::infrastructure::i18n::change_language(new_lang) {
                 log::error!("Failed to change language: {}", e);
             } else {
-                // 置いてある表示文字列を新しいロケールで作り直す。**何を作り直すかは
-                // `LocaleController::reapply` に集約してある**（#1667）——ここへ直接手続きを
-                // 足すと、次に `fl!` を常設表示へ足した人が同じ取り残しを作る。
+                // Rebuild the display strings that are kept in place with the new locale. **What to
+                // rebuild is gathered in `LocaleController::reapply`** (#1667) — if a procedure
+                // were added directly here, the next person who adds an `fl!` to a permanent
+                // display would leave the same stale text behind.
                 crate::presentation::windows::window_state::LocaleController::reapply(state);
             }
         }
 
-        // Google Drive / Box の BYO 資格情報の即時反映。config.toml の client_id と DPAPI ストアの
-        // client_secret を読み直し、実行中の AuthService を差し替える（再起動不要）。資格情報が実際に
-        // 変わった場合のみ、旧 client に紐づくセッション・タイマー・古いトークンを破棄して再ログインを
-        // 促す（#792。GD/Box でほぼ同一だった約 40 行 × 2 をサービス記述子駆動の 1 本へ集約）。
+        // Immediate application of the BYO credentials of Google Drive / Box. The client_id of
+        // config.toml and the client_secret of the DPAPI store are read again and the running
+        // AuthService is swapped (no restart needed). Only when the credentials actually changed,
+        // the session, timer and old token tied to the old client are discarded to prompt a sign-in
+        // again (#792. About 40 lines x 2, nearly identical for GD/Box, were gathered into one
+        // service-descriptor-driven function).
         for spec in byo_credentials_specs().iter() {
             unsafe { apply_byo_credentials(hwnd, state, &config, spec) };
         }
 
-        // ジャンプリストの「最近」可否（#799）を反映する。再起動を待たずに、既に公開済みの
-        // 履歴もこの直後の再公開で消える（off にした意味が即時に出る）。
+        // Apply whether the Jump List shows "Recent" (#799). Without waiting for a restart, the
+        // history that is already published also disappears in the republish right after this
+        // (the effect of turning it off shows up at once).
         state.services.jump_list_recent_enabled = config.jump_list_recent_enabled();
         crate::presentation::windows::window_state::JumpListController::refresh(state);
 
-        // 即時フィルター中の「上へ」を 2 段階にするか（#1442）。打鍵のたびに config を読み直さない
-        // ためのキャッシュなので、変更のたびにここで写す。
+        // Whether "go up" during an instant filter takes 2 steps (#1442). It is a cache so that the
+        // config is not read again at every keystroke, so it is copied here on every change.
         state.ui.ui_components.filter_clear_on_go_up = config.filter_clear_on_go_up();
 
-        // カーソル移動の 3 トグル（#1482）。起動時と同じ関数で写す。
+        // The 3 toggles of cursor movement (#1482). Copied with the same function as at startup.
         state.ui.ui_components.apply_cursor_navigation(&config);
 
-        // 常駐運用（#1441）の反映。プロセスに 1 つの物なので、全窓へ配られるこの通知で窓の
-        // 数だけ呼ばれるが `apply` は冪等（差分だけを OS に反映する）。失敗（他アプリが
-        // 握っているホットキー・config の手書き値が検証を通らない）はトーストで知らせる
-        // ——ログだけでは「書いたのに効かない」が実装のバグと区別できない（#1290 と同じ理由）。
-        // 窓の数だけ同じトーストが出ないよう、出すのは primary の窓だけ。
+        // Applying resident operation (#1441). It is one thing per process, so with this
+        // notification delivered to all windows it is called as many times as there are windows,
+        // but `apply` is idempotent (it applies only the difference to the OS). Failures (a hotkey
+        // held by another application, a handwritten value in the config that does not pass
+        // validation) are reported with a toast — a log alone cannot tell "I wrote it but it has
+        // no effect" apart from a bug in the implementation (the same reason as #1290). So that
+        // the same toast does not appear as many times as there are windows, only the primary
+        // window shows it.
         {
             let failures = crate::presentation::windows::resident::apply(&config);
             if crate::presentation::windows::window_registry::is_primary(hwnd) {
@@ -2077,12 +2180,14 @@ pub unsafe fn handle(
             }
         }
 
-        // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
+        // Notify all Panels of the settings change (a foothold equivalent to Dolphin's
+        // Panel::readSettings).
         PanelHost::refresh_settings(state, hwnd);
     }
 
-    /// `resident::apply` の失敗をトーストにする（#1441）。文面が短いのはトーストが幅固定・
-    /// 単一行のため（#855）＝理由の詳細は `apply` 側の warn ログに残る。
+    /// Turns the failures of `resident::apply` into toasts (#1441). The text is short because the
+    /// toast has a fixed width and a single line (#855), i.e. the details of the reason remain in
+    /// the warn log on the `apply` side.
     fn on_resident_apply_failures(
         state: &mut WindowState,
         failures: Vec<crate::presentation::windows::resident::ApplyFailure>,
@@ -2111,16 +2216,19 @@ pub unsafe fn handle(
         }
     }
 
-    /// 外部連携 IPC コマンドを実行する（#487）。第 1 インスタンス自身の起動引数も、第 2
-    /// インスタンスから受信した要求も、同一のこの経路で処理する。
+    /// Executes an external integration IPC command (#487). Both the startup arguments of the first
+    /// instance itself and the requests received from the second instance are processed through
+    /// this same route.
     ///
-    /// 受け取るパスはローカルの物理パスとは限らず、`https://…` / `gdrive://` / `sftp://` などの
-    /// スキーム付き文字列も同じ口から入る。`VirtualPath` への変換は
-    /// [`crate::infrastructure::single_instance::virtual_path_from_arg`] に集約してあり
-    /// （#1078）、ここで `VirtualPath::from_physical` を直接呼んではいけない。
+    /// The received path is not necessarily a local physical path, and strings with a scheme such
+    /// as `https://…` / `gdrive://` / `sftp://` also come in through the same entrance. The
+    /// conversion to `VirtualPath` is gathered in
+    /// [`crate::infrastructure::single_instance::virtual_path_from_arg`] (#1078), and
+    /// `VirtualPath::from_physical` must not be called directly here.
     ///
     /// # Safety
-    /// Win32 のウィンドウ操作（新規タブ生成・前面化）を行うため unsafe。
+    /// Unsafe because it performs Win32 window operations (creating a new tab, bringing to the
+    /// front).
     unsafe fn on_ipc_command(
         state: &mut WindowState,
         hwnd: HWND,
@@ -2130,7 +2238,7 @@ pub unsafe fn handle(
         use crate::presentation::windows::window_state::file_ops_properties::FilePropertiesController;
 
         match command {
-            // 各フォルダーを新規タブで開く。
+            // Open each folder in a new tab.
             IpcCommand::ShowFolders(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index();
                 for path in paths {
@@ -2143,15 +2251,16 @@ pub unsafe fn handle(
                 }
                 unsafe { bring_to_front(hwnd) };
             }
-            // 親フォルダーを開き、対象アイテムを選択する。親が無い（ドライブ直下・疑似パス・
-            // サービスのルート等）ならそのまま開く（分岐は `show_items_target` に集約、
-            // #1073 / #1078）。
+            // Open the parent folder and select the target item. If there is no parent (directly
+            // under a drive, a pseudo path, the root of a service, etc.), open it as it is (the
+            // branching is gathered in `show_items_target`, #1073 / #1078).
             IpcCommand::ShowItems(paths) => {
                 let pane_index = state.ui.pane_manager.active_pane_index();
                 for path in paths {
                     let (vpath, target_name) = {
-                        // アーカイブ成分の判定は実体を見る（ルーター経由）。ここで借用を畳んで
-                        // から下の `open_path_in_new_tab`（state 全体を取る）へ進む。
+                        // The judgment of the archive component looks at the real entity (through
+                        // the router). The borrow is closed here before proceeding to the
+                        // `open_path_in_new_tab` below (which takes the whole state).
                         let nav = &state.ui.pane_manager.panes[pane_index]
                             .active_tab()
                             .navigator;
@@ -2172,26 +2281,29 @@ pub unsafe fn handle(
                 }
                 unsafe { bring_to_front(hwnd) };
             }
-            // 各アイテムのプロパティシートを開く（シェルの properties verb）。スキーム付き
-            // パスの解釈と FS の解決はコントローラー側（#1078 / #1123）。
+            // Open the property sheet of each item (the shell's properties verb). The
+            // interpretation of paths with a scheme and the resolution of the FS are on the
+            // controller side (#1078 / #1123).
             IpcCommand::ShowItemProperties(paths) => {
                 for path in paths {
                     FilePropertiesController::handle_show_arg_properties(state, &path, hwnd);
                 }
                 unsafe { bring_to_front(hwnd) };
             }
-            // 引数なし二重起動: 既存ウィンドウを前面化するだけ。
+            // A second launch with no arguments: only bring the existing window to the front.
             IpcCommand::Activate => unsafe { bring_to_front(hwnd) },
-            // `handle` の腕が先に受ける（窓を建てるので `&mut WindowState` には入れない）。
+            // The arm of `handle` receives it first (it builds a window, so it cannot go into the
+            // `&mut WindowState`).
             IpcCommand::NewWindow(_) => {
                 log::warn!("IpcCommand::NewWindow reached on_ipc_command; ignored");
             }
         }
     }
 
-    /// `--new-window <paths>`（#798）をどのタブ列で建てるかへ落とす。パス無しなら config の
-    /// 起動時の判断（[`WindowOpen::Startup`]）。パスの解釈は `ShowFolders` と同じ
-    /// [`arg_to_vpath`]（`https://` / `gdrive://` も同じ口から入る）。
+    /// Reduces `--new-window <paths>` (#798) to the sequence of tabs to build the window with. With
+    /// no paths, it is the startup decision of the config ([`WindowOpen::Startup`]). The
+    /// interpretation of paths is the same [`arg_to_vpath`] as for `ShowFolders` (`https://` /
+    /// `gdrive://` also come in through the same entrance).
     fn ipc_new_window_open(state: &WindowState, paths: &[std::path::PathBuf]) -> WindowOpen {
         use crate::presentation::windows::window_state::startup_tabs::{StartupTab, StartupTabs};
         if paths.is_empty() {
@@ -2208,10 +2320,11 @@ pub unsafe fn handle(
         })
     }
 
-    /// argv / IPC のパス 1 件を `VirtualPath` へ変換する（#1078 / #1199）。
+    /// Converts one argv / IPC path to a `VirtualPath` (#1078 / #1199).
     ///
-    /// アーカイブ成分の判定は拡張子だけでは決められない（`foo.zip` という名前のディレクトリ・
-    /// ZIP 内の `assets.zip/` ディレクトリ）ので、実体を見る述語をルーター経由で渡す。
+    /// The judgment of the archive component cannot be decided by the extension alone (a
+    /// directory named `foo.zip`, a directory `assets.zip/` inside a ZIP), so a predicate that
+    /// looks at the real entity is passed through the router.
     fn arg_to_vpath(
         state: &WindowState,
         pane_index: usize,
@@ -2225,11 +2338,12 @@ pub unsafe fn handle(
         })
     }
 
-    /// 既存ウィンドウを前面化する。トレイ格納（非表示）なら表示し、最小化されていれば
-    /// 復元してから最前面へ（合流点は `resident::bring_to_front`、#1441）。
+    /// Brings the existing window to the front. If it is stored in the tray (hidden), it is
+    /// shown, and if it is minimized, it is restored and then brought to the very front (the merge
+    /// point is `resident::bring_to_front`, #1441).
     ///
     /// # Safety
-    /// Win32 のウィンドウ操作を行うため unsafe。
+    /// Unsafe because it performs Win32 window operations.
     unsafe fn bring_to_front(hwnd: HWND) {
         unsafe { crate::presentation::windows::resident::bring_to_front(hwnd) }
     }
@@ -2237,17 +2351,19 @@ pub unsafe fn handle(
     None
 }
 
-/// [`AppMessage::ShowModalDialog`] の配送先（#1940）。
+/// The delivery destination of [`AppMessage::ShowModalDialog`] (#1940).
 ///
-/// **どのハンドラーへも `&mut WindowState` を渡さない。** 渡した時点でここが借用を握った
-/// ままになり、モーダルループ中に再入した `wnd_proc` が `GWLP_USERDATA` から作る
-/// `&mut WindowState` と重なる（`popup_host` のモジュールコメント「関数の中を直しても
-/// 呼び出し元が握っていれば閉じない」）。借用の区間割りは各ハンドラーが自分で行う。
+/// **`&mut WindowState` is not passed to any handler.** The moment it is passed, this function
+/// stays holding the borrow, and it overlaps the `&mut WindowState` that the `wnd_proc`
+/// re-entered during the modal loop makes from `GWLP_USERDATA` (the module comment of
+/// `popup_host`: "fixing the inside of a function does not close it if the caller holds it").
+/// Each handler divides the borrow into sections by itself.
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
-/// テストは投函を捕まえてここを直に呼ぶ（`crate::tests::modal_pump`）ので `pub(crate)`。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
+/// Tests catch the post and call here directly (`crate::tests::modal_pump`), so it is
+/// `pub(crate)`.
 pub(crate) unsafe fn open_modal_dialog(
     hwnd: HWND,
     state_ptr: *mut WindowState,
@@ -2563,21 +2679,24 @@ pub(crate) unsafe fn open_modal_dialog(
     }
 }
 
-/// [`AppMessage::NotifyUser`] の配送先（#1957）。
+/// The delivery destination of [`AppMessage::NotifyUser`] (#1957).
 ///
-/// 借用は 2 区間（`popup_host` と同じ形。持ち帰る結果が無いので「閉じた後」は無い）:
+/// The borrow has 2 sections (the same form as `popup_host`; there is no result to bring back,
+/// so there is no "after closing"):
 ///
-/// 1. **出す前**——経路を決め、トーストならその場で出して終わる（トーストは
-///    `CreateWindowExW` するだけでメッセージを配送しない＝再入しない）。モーダルへ行くなら
-///    `Arc` を**値で**取り出して借用を閉じる。
-/// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
+/// 1. **Before showing** — decide the route, and if it is a toast, show it on the spot and finish
+///    (a toast only does `CreateWindowExW` and does not dispatch messages, i.e. it does not
+///    re-enter). If it goes to a modal, take out the `Arc` **by value** and close the borrow.
+/// 2. **During the modal** — zero borrows. The re-entered `AppMessage` may be processed
+///    normally.
 ///
-/// 経路の判定を `ErrorPresenter::routes_to_toast` から引くのは、ここで書き写すと
-/// `notify_parts` 側と食い違ったときに**借用を握ったままモーダルを開く**ため。
+/// The judgment of the route is taken from `ErrorPresenter::routes_to_toast` because, if it were
+/// copied out here, then when it drifted from the `notify_parts` side the modal would be opened
+/// **while still holding the borrow**.
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。
+/// `state_ptr` must point to a valid `WindowState` or be null.
 pub(crate) unsafe fn notify_user(
     hwnd: HWND,
     state_ptr: *mut WindowState,
@@ -2594,7 +2713,7 @@ pub(crate) unsafe fn notify_user(
         log::error!("{title}: {message}");
         return;
     }
-    // 区間 1。
+    // Section 1.
     let dialog_service = {
         let state = unsafe { &mut *state_ptr };
         if ErrorPresenter::routes_to_toast(severity, state.ui.toast_manager.is_some()) {
@@ -2610,7 +2729,7 @@ pub(crate) unsafe fn notify_user(
         }
         state.services.dialog_service.clone()
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     ErrorPresenter::notify_parts(
         dialog_service.as_ref(),
         None,
@@ -2621,31 +2740,35 @@ pub(crate) unsafe fn notify_user(
     );
 }
 
-/// 通知履歴の一覧を開く（#1411）。
+/// Opens the list of the notification history (#1411).
 ///
-/// **`WindowState` の借用をモーダルループへ持ち込まない**（#1725 と同じ規約）。
-/// `run_modal_loop` は自分が消費しないメッセージを配送するので、開いている間に届いた
-/// `AppMessage` が `GWLP_USERDATA` から別の `&mut WindowState` を作る。借用を 3 つの区間へ
-/// 割るのは `popup_host` と同じ形で、ここでは
+/// **The borrow of `WindowState` is not carried into the modal loop** (the same convention as
+/// #1725). `run_modal_loop` dispatches the messages it does not consume itself, so an
+/// `AppMessage` that arrives while it is open makes another `&mut WindowState` from
+/// `GWLP_USERDATA`. Dividing the borrow into three sections is the same form as `popup_host`, and
+/// here:
 ///
-/// 1. **開く前**——行と UI フォントを**値で**取り出す（借用はこのブロックで閉じる）。
-/// 2. **モーダル中**——借用ゼロ。再入した `AppMessage` は普通に処理されてよい。
-/// 3. **閉じた後**——何も触らない（この画面は読むだけで、持ち帰る結果が無い）。
+/// 1. **Before opening** — take out the rows and the UI font **by value** (the borrow is closed
+///    at this block).
+/// 2. **During the modal** — zero borrows. The re-entered `AppMessage` may be processed
+///    normally.
+/// 3. **After closing** — touch nothing (this screen only reads and has no result to bring back).
 ///
-/// ここが `hwnd` と生ポインタを受け取るのは、`&mut WindowState` を引数に取った時点で
-/// **呼び出し元が握ったまま**になるため（#1725 の「関数の中を直しても閉じない」）。
+/// This function takes `hwnd` and a raw pointer because the moment a `&mut WindowState` is taken
+/// as an argument, **the caller stays holding it** (#1725's "fixing the inside of a function does
+/// not close it").
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。
+/// `state_ptr` must point to a valid `WindowState` or be null.
 unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::notification_history_dialog as history_dialog;
 
     if state_ptr.is_null() {
         return;
     }
-    // 区間 1。`ui_font` は `Copy`、行は `String` の写しなので、どちらも `WindowState` を
-    // 借りていない値になる。
+    // Section 1. `ui_font` is `Copy` and the rows are copies of `String`, so both become values
+    // that do not borrow `WindowState`.
     let (rows, ui_font) = {
         let state = unsafe { &*state_ptr };
         let rows = state
@@ -2656,17 +2779,18 @@ unsafe fn open_notification_history(hwnd: HWND, state_ptr: *mut WindowState) {
             .unwrap_or_default();
         (rows, state.ui.theme_state.ui_font.unwrap_or_default())
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     history_dialog::show(hwnd, rows, ui_font);
 }
 
-/// 操作ログ（#1449）。借用の区切りは [`open_notification_history`] と同じで、`WindowState` から
-/// 取るのは UI フォントだけ。記録（`entries`）は書き込みスレッドが読み終えて運んできたもので、
-/// ここではファイルに触れない（`IDM_TOOLS_OPERATION_LOG` の腕を参照）。
+/// The operation log (#1449). The division of the borrow is the same as for
+/// [`open_notification_history`], and only the UI font is taken from `WindowState`. The records
+/// (`entries`) are what the writer thread finished reading and carried over, and here no file is
+/// touched (see the arm of `IDM_TOOLS_OPERATION_LOG`).
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。
+/// `state_ptr` must point to a valid `WindowState` or be null.
 unsafe fn open_operation_log(
     hwnd: HWND,
     state_ptr: *mut WindowState,
@@ -2678,13 +2802,13 @@ unsafe fn open_operation_log(
     if state_ptr.is_null() {
         return;
     }
-    // 区間 1。`ui_font` は `Copy`。
+    // Section 1. `ui_font` is `Copy`.
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
     let writer = OperationLogWriter::global();
-    // 文言は**開くたびに**現在のロケールで解決する（#1652）。
+    // The wording is resolved with the current locale **at every opening** (#1652).
     let labels = LogLabels {
         forward: &crate::fl!("operation-log-origin-forward"),
         undo: &crate::fl!("operation-log-origin-undo"),
@@ -2706,30 +2830,32 @@ unsafe fn open_operation_log(
             )
         },
     };
-    // 記録を止めている（保持件数 0）ときも、残っている過去の記録は見せる。
+    // Even when recording is stopped (retained count 0), the past records that remain are shown.
     let max = match writer.max_entries() {
         0 => usize::MAX,
         n => n,
     };
     let rows = newest_rows(&entries, max, &labels);
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     crate::presentation::dialogs::operation_log_dialog::show(hwnd, rows, ui_font);
 }
 
-/// 取り消し履歴（#1463）。選んで閉じたら、その段を取り消す。
+/// The undo history (#1463). When the user chooses and closes, that step is undone.
 ///
-/// 借用の区切りは [`open_notification_history`] と同じで、閉じた後にもう 1 区間ある。
-/// 返ってくるのは段の id だけで、取り消してよいかは
+/// The division of the borrow is the same as for [`open_notification_history`], with one more
+/// section after closing. What comes back is only the id of the step, and whether it may be
+/// undone is judged again by
 /// [`UndoController::start_selective_undo`](crate::presentation::windows::window_state::UndoController::start_selective_undo)
-/// が**今の履歴で**判定し直す——モーダルの間に届いた完了通知で履歴が動いていても、見たものと
-/// 違う段を取り消さない。
+/// **against the current history** — even if the history moved because of a completion
+/// notification that arrived during the modal, a step different from the one that was seen is not
+/// undone.
 unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::undo_history_dialog as history_dialog;
 
     if state_ptr.is_null() {
         return;
     }
-    // 区間 1。行と `ui_font`（`Copy`）は `WindowState` を借りていない値。
+    // Section 1. The rows and `ui_font` (`Copy`) are values that do not borrow `WindowState`.
     let (rows, ui_font) = {
         let state = unsafe { &*state_ptr };
         (
@@ -2737,23 +2863,26 @@ unsafe fn open_undo_history(hwnd: HWND, state_ptr: *mut WindowState) {
             state.ui.theme_state.ui_font.unwrap_or_default(),
         )
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     let Some(ids) = history_dialog::show(hwnd, rows, ui_font) else {
         return;
     };
-    // 区間 3。モーダルを抜けた後なので、可変の借用はこれ 1 つ。
+    // Section 3. This is after leaving the modal, so this is the only mutable borrow.
     let state = unsafe { &mut *state_ptr };
     crate::presentation::windows::window_state::UndoController::start_selective_undo(
         state, hwnd, ids,
     );
 }
 
-/// 仮想ごみ箱の復元画面（#2714）。閉じた後に、押されたボタンを実行する。
+/// The restore screen of the Virtual Trash (#2714). After it closes, the button that was pressed
+/// is executed.
 ///
-/// 借用の区切りは [`open_undo_history`] と同じで、恒久削除のときだけもう 1 区間ある——確認
-/// ダイアログ（モーダル）は画面を閉じた後、`WindowState` を借りていない区間で出す。行と退避単位の
-/// 写しは区間 1 で作った所有値で、返ってきた添字はこの同じ写しで引く（モーダルの間に別の削除が
-/// 退避単位を足しても、見ていない単位を戻したり消したりしない）。
+/// The division of the borrow is the same as for [`open_undo_history`], with one more section only
+/// for permanent deletion — the confirmation dialog (a modal) is shown after the screen closes, in
+/// a section that does not borrow `WindowState`. The copies of the rows and the set-aside units
+/// are owned values made in section 1, and the returned indices are looked up in this same copy
+/// (even if another deletion adds a set-aside unit during the modal, a unit that was not seen is
+/// neither restored nor deleted).
 unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::components::virtual_trash as vt;
     use crate::presentation::dialogs::virtual_trash_dialog::{self as dialog, VirtualTrashChoice};
@@ -2762,8 +2891,9 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
     if state_ptr.is_null() {
         return;
     }
-    // 区間 1。FS とフォントは所有値・`Copy`。退避フォルダーは exe の隣のローカルなので、ここで
-    // 読んでよい（`handle_go_virtual_trash` が存在確認を UI スレッドで行っていたのと同じ扱い）。
+    // Section 1. The FS and the fonts are owned values / `Copy`. The set-aside folder is local,
+    // next to the exe, so it may be read here (the same treatment as `handle_go_virtual_trash`
+    // doing the existence check on the UI thread).
     let (local_fs, ui_font, h_font, dialog_service) = {
         let state = unsafe { &*state_ptr };
         (
@@ -2783,13 +2913,13 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
         })
         .unwrap_or_default()
     });
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     let Some(choice) = dialog::show(hwnd, rows.clone(), !entries.is_empty(), ui_font) else {
         return;
     };
     let (paths, names) = match choice {
         VirtualTrashChoice::Restore(selected) => {
-            // 区間 3。モーダルを抜けた後なので、可変の借用はこれ 1 つ。
+            // Section 3. This is after leaving the modal, so this is the only mutable borrow.
             let state = unsafe { &mut *state_ptr };
             FileOperationController::submit_virtual_trash_restore(
                 state,
@@ -2807,8 +2937,10 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
         VirtualTrashChoice::Discard(selected) => vt::discard_targets(&entries, &rows, &selected),
         VirtualTrashChoice::EmptyAll => vt::empty_all_targets(&entries, &rows),
     };
-    // 区間 3（恒久削除）。確認はモーダルなので、まだ借用を作らない。名前の無い片付け（manifest
-    // だけの単位）しか無くても尋ねる——確認ダイアログは名前が空だと出ないので、単位の名前で補う。
+    // Section 3 (permanent deletion). The confirmation is a modal, so no borrow is made yet. It
+    // asks even when there is only cleanup without names (a unit that has only a manifest) — the
+    // confirmation dialog does not appear if the names are empty, so the names of the units fill
+    // in.
     let names = if names.is_empty() {
         paths
             .iter()
@@ -2820,24 +2952,24 @@ unsafe fn open_virtual_trash(hwnd: HWND, state_ptr: *mut WindowState) {
     if !dialog_service.show_delete_confirm_dialog(hwnd, &names, h_font, true, None) {
         return;
     }
-    // 区間 4。
+    // Section 4.
     let state = unsafe { &mut *state_ptr };
     FileOperationController::submit_virtual_trash_discard(state, hwnd, paths, root, local_fs);
 }
 
-/// ジョブ一覧の現在の行を組む（#2019 / #2020）。
+/// Builds the current rows of the job list (#2019 / #2020).
 ///
-/// 材料は 3 か所から来る——待機中か実行中かを知っているのは `JobManager` だけで
-/// （[`list_jobs`]）、対象の要約を持っているのは投入時に控えた UI 側の
-/// `pending_op_labels` だけ、完了したジョブは `job_history`（#2020）だけが持つ。
-/// `WindowState` を借りるのはこの関数の中だけで、返すのは所有値にする——窓へ押し込む
-/// 間に借用を残さないため。
+/// The material comes from 3 places — only the `JobManager` knows whether a job is waiting or
+/// running ([`list_jobs`]), only the `pending_op_labels` on the UI side, noted at submission,
+/// hold the summary of the targets, and only the `job_history` (#2020) holds completed jobs.
+/// `WindowState` is borrowed only inside this function, and what is returned is owned values — so
+/// that no borrow remains while the rows are pushed into the window.
 ///
 /// [`list_jobs`]: crate::application::job_manager::JobManager::list_jobs
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
 unsafe fn job_list_snapshot(
     state_ptr: *mut WindowState,
 ) -> crate::presentation::components::job_list::JobListSnapshot {
@@ -2849,7 +2981,8 @@ unsafe fn job_list_snapshot(
         return JobListSnapshot::default();
     }
     let state = unsafe { &*state_ptr };
-    // 文言は**呼ぶたびに**現在のロケールで解決する（#1652。`rows_for` と同じ扱い）。
+    // The wording is resolved with the current locale **at every call** (#1652; the same treatment
+    // as `rows_for`).
     let outcome_labels = OutcomeLabels {
         succeeded: &crate::fl!("job-list-outcome-succeeded"),
         incomplete: &crate::fl!("job-list-outcome-incomplete"),
@@ -2879,42 +3012,44 @@ unsafe fn job_list_snapshot(
     }
 }
 
-/// ジョブ一覧を開く（[`AppMessage::ShowJobList`] の配送先, #2019）。
+/// Opens the job list (the delivery destination of [`AppMessage::ShowJobList`], #2019).
 ///
-/// [`open_notification_history`] と同じ区間割りで、`WindowState` の借用は**開く前**で
-/// 閉じる。行もフォントも所有値・`Copy` なので、窓を作る呼び出しへ借用は持ち込まれない。
+/// The same division of sections as [`open_notification_history`]: the borrow of `WindowState` is
+/// closed **before opening**. The rows and the font are owned values / `Copy`, so no borrow is
+/// carried into the call that creates the window.
 ///
 /// [`AppMessage::ShowJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::ShowJobList
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
 unsafe fn open_job_list(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::job_list_dialog;
 
     if state_ptr.is_null() {
         return;
     }
-    // 区間 1。借用はこのブロックで閉じる。
+    // Section 1. The borrow is closed at this block.
     let rows = unsafe { job_list_snapshot(state_ptr) };
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     job_list_dialog::open(hwnd, rows, ui_font);
 }
 
-/// 完了時アクションのカウントダウンを開く（[`AppMessage::CheckFinishAction`] の配送先, #1460）。
+/// Opens the countdown of the completion action (the delivery destination of
+/// [`AppMessage::CheckFinishAction`], #1460).
 ///
-/// 投函から配送までの間に状況が変わりうるので、予約と「全窓が落ち着いている」をここで
-/// もう一度確かめる。既に開いていれば何もしない。
+/// The situation can change between the post and the delivery, so the reservation and "all
+/// windows have settled" are checked once more here. If it is already open, nothing is done.
 ///
 /// [`AppMessage::CheckFinishAction`]: crate::presentation::windows::main_window::app_message::AppMessage::CheckFinishAction
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
 unsafe fn open_finish_action_countdown(hwnd: HWND, state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::finish_action_countdown_dialog;
     use crate::presentation::windows::finish_action;
@@ -2926,29 +3061,32 @@ unsafe fn open_finish_action_countdown(hwnd: HWND, state_ptr: *mut WindowState) 
     if !action.is_reserved() || !finish_action::all_idle() {
         return;
     }
-    // 区間 1。`ui_font` は `Copy`。
+    // Section 1. `ui_font` is `Copy`.
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     finish_action_countdown_dialog::open(hwnd, action, ui_font);
 }
 
-/// 注意喚起を適用する（[`AppMessage::RequestAttention`] の配送先, #2669）。
+/// Applies the call for attention (the delivery destination of
+/// [`AppMessage::RequestAttention`], #2669).
 ///
-/// 落ち着いた遷移からの投函は、配送までの間に次のジョブ（新規フォルダーへの移動・列の次の
-/// ステップ）が投入されていれば鳴らさない——そのジョブの完了でもう一度投函される。
+/// A post from a settled transition does not sound if the next job (a move to a new folder, the
+/// next step of a sequence) was submitted before delivery — the completion of that job posts
+/// it again.
 ///
-/// **適用の前に `WindowState` の借用を閉じる。** 最小化からの復元（`ShowWindow`）は同期の
-/// `WM_SIZE` を送り、`layout.rs` のハンドラーが同じ `state_ptr` から `&mut WindowState` を
-/// 作る——借用を持ったまま入ると共有参照と可変参照が重なる。
+/// **The borrow of `WindowState` is closed before applying.** Restoring from minimized
+/// (`ShowWindow`) sends a synchronous `WM_SIZE`, and the handler in `layout.rs` makes a
+/// `&mut WindowState` from the same `state_ptr` — entering while holding a borrow would overlap a
+/// shared reference and a mutable reference.
 ///
 /// [`AppMessage::RequestAttention`]: crate::presentation::windows::main_window::app_message::AppMessage::RequestAttention
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
 unsafe fn request_attention(
     hwnd: HWND,
     state_ptr: *mut WindowState,
@@ -2959,7 +3097,7 @@ unsafe fn request_attention(
     if state_ptr.is_null() || !attention::should_apply(reason, finish_action::window_busy(hwnd)) {
         return;
     }
-    // 区間 1。設定は値で取り出す（`AppConfig` は `WindowState` を借りていない）。
+    // Section 1. The settings are taken out by value (`AppConfig` does not borrow `WindowState`).
     let config = {
         let state = unsafe { &*state_ptr };
         state
@@ -2969,19 +3107,20 @@ unsafe fn request_attention(
             .map(|repo| repo.load())
             .unwrap_or_default()
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     attention::apply(hwnd, &config, reason);
 }
 
-/// ジョブ一覧の行を組み直して押し込む（[`AppMessage::RefreshJobList`] の配送先, #2019）。
+/// Rebuilds the rows of the job list and pushes them in (the delivery destination of
+/// [`AppMessage::RefreshJobList`], #2019).
 ///
-/// 開いていなければ何もしない——閉じた直後に残っていた投函が 1 通届きうる。
+/// If it is not open, nothing is done — a post that was left right after closing can still arrive.
 ///
 /// [`AppMessage::RefreshJobList`]: crate::presentation::windows::main_window::app_message::AppMessage::RefreshJobList
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
 unsafe fn refresh_job_list(state_ptr: *mut WindowState) {
     use crate::presentation::dialogs::job_list_dialog;
 
@@ -2992,16 +3131,18 @@ unsafe fn refresh_job_list(state_ptr: *mut WindowState) {
     job_list_dialog::set_rows(window, rows);
 }
 
-/// ファイルタイプサマリーを開く（[`ModalDialogKind::FileTypeSummary`] の配送先, #1467）。
+/// Opens the file type summary (the delivery destination of
+/// [`ModalDialogKind::FileTypeSummary`], #1467).
 ///
-/// 集計は投函側で済んでいるので、ここで `WindowState` から取るのはフォントだけ。取り終えて
-/// から開く（[`open_notification_history`] と同じ区間割り）。
+/// The aggregation is already done on the posting side, so only the font is taken from
+/// `WindowState` here. It opens after the taking is finished (the same division of sections as
+/// [`open_notification_history`]).
 ///
 /// [`ModalDialogKind::FileTypeSummary`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::FileTypeSummary
 ///
 /// # Safety
 ///
-/// `state_ptr` は有効な `WindowState` を指すか null であること。UI スレッドから呼ぶこと。
+/// `state_ptr` must point to a valid `WindowState` or be null. Call it from the UI thread.
 unsafe fn open_file_type_summary(
     hwnd: HWND,
     state_ptr: *mut WindowState,
@@ -3013,11 +3154,11 @@ unsafe fn open_file_type_summary(
     if state_ptr.is_null() {
         return;
     }
-    // 区間 1。`ui_font` は `Copy` なので `WindowState` を借りていない値になる。
+    // Section 1. `ui_font` is `Copy`, so it becomes a value that does not borrow `WindowState`.
     let ui_font = {
         let state = unsafe { &*state_ptr };
         state.ui.theme_state.ui_font.unwrap_or_default()
     };
-    // 区間 2。借用は 1 つも生きていない。
+    // Section 2. No borrow is alive.
     file_type_summary_dialog::show(hwnd, all, selected, ui_font);
 }
