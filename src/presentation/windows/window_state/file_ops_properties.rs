@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
-/// モーダルダイアログの要求を投函する（#1940）。
+/// Posts a request for a modal dialog (#1940).
 ///
-/// この controller の入口はどれも `&mut WindowState` を握っているので、そこで開いてはいけない。
+/// Every entry point of this controller holds `&mut WindowState`, so the dialog must not be opened
+/// there.
 fn post_modal(
     window: HWND,
     kind: crate::presentation::windows::main_window::app_message::ModalDialogKind,
@@ -34,20 +35,23 @@ use crate::presentation::windows::main_window::app_message::ModalDialogKind;
 pub struct FilePropertiesController;
 
 impl FilePropertiesController {
-    /// カーソル行のプロパティシートを開く（`I` / `IDM_FILE_INFO`）。
+    /// Opens the property sheet of the cursor row (`I` / `IDM_FILE_INFO`).
     ///
-    /// **`..`（`ParentDir`）にカーソルがあるときは何もしない**（#1113）。`..` の `FileItem` は
-    /// **path が親フォルダー自身**（`local_filesystem/query.rs` の合成）なので、そのまま渡すと
-    /// 「`..` のプロパティ」ではなく**カレントの親フォルダーのプロパティ**が開く。読み取り専用で
-    /// データ被害は無いが、インラインリネーム（`start_inline_rename_at`）・一括リネーム（#935）・
-    /// 属性/日時（[`Self::collect_targets`]）・削除（#862）・複製（#1103）と同じく入口で落とす。
+    /// **Does nothing when the cursor is on `..` (`ParentDir`)** (#1113). The `FileItem` of `..`
+    /// has **a path that is the parent folder itself** (synthesized in
+    /// `local_filesystem/query.rs`), so passing it as is would open **the properties of the
+    /// current folder's parent**, not "the properties of `..`". It is read-only and does no data
+    /// damage, but it is dropped at the entry point, like inline rename (`start_inline_rename_at`),
+    /// batch rename (#935), attributes/timestamps ([`Self::collect_targets`]), delete (#862) and
+    /// duplicate (#1103).
     ///
-    /// パス指定版の入口（ツリーの `IDM_TREE_INFO` = [`Self::handle_show_tree_properties`] /
-    /// IPC の `ShowItemProperties` = [`Self::handle_show_arg_properties`]）は `..` を経由
-    /// しないので、ガードはこちらの入口だけでよい。
+    /// The entry points that take a path (the tree's `IDM_TREE_INFO` =
+    /// [`Self::handle_show_tree_properties`] / IPC's `ShowItemProperties` =
+    /// [`Self::handle_show_arg_properties`]) do not go through `..`, so the guard is needed only
+    /// at this entry point.
     ///
-    /// 開く FS は**そのペインの現在 FS**（従来はペインに関わらず `services.file_system` ＝
-    /// ローカル固定だった, #1123）。
+    /// The FS it opens with is **that pane's current FS** (it used to be `services.file_system`,
+    /// i.e. fixed to local, regardless of the pane, #1123).
     pub fn handle_show_file_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
         let path = NavigationController::get_focused_item(state, pane_index)
             .filter(|item| item.file_type != crate::domain::FileType::ParentDir)
@@ -64,10 +68,11 @@ impl FilePropertiesController {
         }
     }
 
-    /// ツリーで選択中のノードのプロパティシートを開く（`I` / `IDM_TREE_INFO`）。
+    /// Opens the property sheet of the node selected in the tree (`I` / `IDM_TREE_INFO`).
     ///
-    /// ツリーはペインの現在地とは独立に別 FS のノードを指せるため、FS はアクティブペインの
-    /// 現在 FS ではなく**そのノードの `VirtualPath` から解決**する（#1123）。
+    /// The tree can point at a node on another FS independently of the pane's current location,
+    /// so the FS is **resolved from that node's `VirtualPath`**, not taken from the active pane's
+    /// current FS (#1123).
     pub fn handle_show_tree_properties(state: &mut WindowState, window: HWND) {
         let Some(vpath) = TreeController::get_tree_selected_vpath(state) else {
             return;
@@ -75,14 +80,17 @@ impl FilePropertiesController {
         Self::show_vpath_properties(state, vpath, window);
     }
 
-    /// 外部から渡されたパスのプロパティシートを開く（IPC `ShowItemProperties`）。
+    /// Opens the property sheet of a path passed from outside (IPC `ShowItemProperties`).
     ///
-    /// `IpcCommand` は搬送形式に `PathBuf` を使うが中身はローカル物理パスとは限らないので、
-    /// 他の IPC コマンドと同じ [`virtual_path_from_arg`](crate::infrastructure::single_instance::virtual_path_from_arg)
-    /// でスキーム付きパスを解いてから FS を決める（#1078 / #1123）。
+    /// `IpcCommand` uses `PathBuf` as its transport form, but its content is not necessarily a
+    /// local physical path, so, like the other IPC commands, it resolves the scheme-qualified path
+    /// with
+    /// [`virtual_path_from_arg`](crate::infrastructure::single_instance::virtual_path_from_arg)
+    /// before deciding the FS (#1078 / #1123).
     ///
-    /// アーカイブ成分の判定（#1199）は実体を見るため、アクティブペインのルーター経由の述語を
-    /// 渡す。借用を先に畳んでから `show_vpath_properties`（`&mut WindowState`）へ進む。
+    /// The archive-component check (#1199) looks at the real entity, so a predicate going through
+    /// the active pane's router is passed. The borrow is closed first, and only then does it go on
+    /// to `show_vpath_properties` (`&mut WindowState`).
     pub fn handle_show_arg_properties(state: &mut WindowState, path: &Path, window: HWND) {
         let vpath = {
             let active_idx = state.ui.pane_manager.active_pane_index();
@@ -96,10 +104,11 @@ impl FilePropertiesController {
         Self::show_vpath_properties(state, vpath, window);
     }
 
-    /// `VirtualPath` の指す場所の FS を解決してからプロパティシートを開く。
+    /// Resolves the FS of the place a `VirtualPath` points at, then opens the property sheet.
     ///
-    /// 解決はアクティブペインの `Navigator`（＝`FileSystemRouter`）に委ねる。ルーターはパスの
-    /// スキームだけで FS を選ぶので、ペインの現在地がどこであっても結果は変わらない。
+    /// The resolution is delegated to the active pane's `Navigator` (= `FileSystemRouter`). The
+    /// router picks the FS by the path's scheme alone, so the result does not change wherever the
+    /// pane's current location is.
     fn show_vpath_properties(state: &mut WindowState, vpath: VirtualPath, window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let resolved = state.ui.pane_manager.panes[active_idx]
@@ -107,16 +116,19 @@ impl FilePropertiesController {
             .navigator
             .resolve_fs(&vpath);
         match resolved {
-            // FS へ渡すのは境界形（アーカイブなら内部パス、SharePoint なら生 URL 等）。#963
+            // What is passed to the FS is the boundary form (the internal path for an archive, the
+            // raw URL for SharePoint, etc.). #963
             Ok(fs) => Self::show_path_properties(state, &fs, vpath.fs_boundary_path(), window),
             Err(e) => Self::notify_error(window, &e),
         }
     }
 
-    /// 指定 FS の能力で OS のプロパティシートを開く（3 入口の合流点）。
+    /// Opens the OS property sheet with the capability of the given FS (the merge point of the 3
+    /// entry points).
     ///
-    /// シェル能力を持たない FS（クラウド / 接続型 / アーカイブ内）では**無反応にせず**
-    /// 非対応を toast で知らせ、起動に失敗したときも握り潰さず通知する（#1123）。
+    /// For an FS without shell capability (cloud / connection / inside an archive) it **does not
+    /// stay unresponsive** but reports "unsupported" in a toast, and it also reports a failed
+    /// launch instead of swallowing it (#1123).
     fn show_path_properties(
         state: &mut WindowState,
         fs: &Arc<dyn FileSystem>,
@@ -132,9 +144,10 @@ impl FilePropertiesController {
         }
     }
 
-    /// 属性変更ダイアログ（A キー, #939）。複数選択したローカル項目の属性（読み取り専用/隠し/
-    /// システム/アーカイブ/インデックス対象外/圧縮/暗号化、#1464）を 3 状態で一括変更する。
-    /// 属性を持たない FS（クラウド/アーカイブ）では toast で通知して開かない。
+    /// The attribute-change dialog (`A` key, #939). Changes in bulk, with 3 states, the attributes
+    /// (read-only / hidden / system / archive / not content-indexed / compressed / encrypted,
+    /// #1464) of the local items selected. For an FS without attributes (cloud / archive) it
+    /// reports in a toast and does not open.
     pub fn handle_show_properties(state: &mut WindowState, pane_index: usize, window: HWND) {
         let Some((active_fs, items)) = Self::collect_targets(state, pane_index) else {
             LayoutController::restore_focus(state);
@@ -143,38 +156,46 @@ impl FilePropertiesController {
         Self::apply_attribute_change(state, active_fs, items, window);
     }
 
-    /// ツリーで選択中のノードの属性変更ダイアログを開く（`A` / `IDM_TREE_ATTRIBUTES`, #1620）。
-    /// 以前はハンドラーが空スタブで、キーを消費したうえで何も起きなかった（#1527 と同型の穴）。
+    /// Opens the attribute-change dialog for the node selected in the tree (`A` /
+    /// `IDM_TREE_ATTRIBUTES`, #1620). The handler used to be an empty stub, and the key was
+    /// consumed with nothing happening (the same kind of hole as #1527).
     ///
-    /// リスト版（[`Self::handle_show_properties`]）との違いは**対象の決め方だけ**で、能力判定・
-    /// ダイアログ・ジョブ投入・Undo 記録は同じ [`Self::apply_attribute_change`] を通る。
+    /// The only difference from the list version ([`Self::handle_show_properties`]) is **how the
+    /// target is decided**; the capability check, the dialog, the job submission and the Undo
+    /// record all go through the same [`Self::apply_attribute_change`].
     ///
-    /// ダイアログは現在の属性を初期値に取らない（3 状態チェックボックスの初期状態は常に
-    /// 「変更しない」）ので、[`Self::tree_old_attributes`] で問い合わせるのは **Undo の旧属性**
-    /// のためだけ。
+    /// The dialog does not take the current attributes as initial values (the initial state of
+    /// the 3-state checkboxes is always "leave unchanged"), so what [`Self::tree_old_attributes`]
+    /// queries is **the old attributes for the Undo** only.
     ///
-    /// 対象外は 2 段。疑似ノード（セクション見出し・クラウド疑似ルート）は [`Self::tree_target`]
-    /// が、**実ドライブのルート**（`C:\`）はこの関数が落とす。どちらも警告トーストで返す。
+    /// Exclusion has 2 tiers. Pseudo nodes (section headings, cloud pseudo roots) are dropped by
+    /// [`Self::tree_target`], and the **root of a real drive** (`C:\`) is dropped by this function.
+    /// Both are returned with a warning toast.
     pub fn handle_show_tree_attributes(state: &mut WindowState, window: HWND) {
         let Some((fs, path)) =
             Self::tree_target(state, window, crate::fl!("toast-attr-unsupported"))
         else {
             return;
         };
-        // ルート（`C:\` のようなドライブ直下）は対象にしない。ツリーには実ドライブのノードが
-        // 並ぶので、疑似ルートのガードだけでは素通りする。理由は 2 つあり、どちらも実測:
+        // A root (directly under a drive, like `C:\`) is not a target. The tree lines up the nodes
+        // of real drives, so the pseudo-root guard alone lets it through. There are 2 reasons, both
+        // measured:
         //
-        // - **旧属性を取れない**。`FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND` を返す仕様で、
-        //   ルートを検索できない（`local_filesystem::tests::get_item_cannot_read_a_drive_root`
-        //   で固定）。旧属性の唯一の供給元が落ちる以上、この入口では始められない。
-        // - **書けても書かせない**。`GetFileAttributesW(r"C:\")` は `0x16`
-        //   ＝ `HIDDEN | SYSTEM | DIRECTORY` を返す。これを編集させるとドライブ自身の隠し/システム
-        //   属性を書き換えることになり、#1571 で「ドライブの実属性は素通ししない」（`0x16` を
-        //   そのまま使うと一覧からドライブが消える）と決めた方針に反する。
+        // - **The old attributes cannot be obtained.** `FindFirstFileW(r"C:\")` is specified to
+        //   return `ERROR_FILE_NOT_FOUND`, and a root cannot be searched (pinned by
+        //   `local_filesystem::tests::get_item_cannot_read_a_drive_root`). Since the only source
+        //   of the old attributes drops out, this entry point cannot start.
+        // - **Even if it could write, it must not.** `GetFileAttributesW(r"C:\")` returns `0x16`
+        //   = `HIDDEN | SYSTEM | DIRECTORY`. Letting the user edit this would rewrite the drive's
+        //   own hidden/system attributes, which goes against the policy decided in #1571 that "the
+        //   drive's real attributes are not passed through" (using `0x16` as is makes the drive
+        //   vanish from the list).
         //
-        // エラー通知ではなく非対応トーストで返すのは、これが「失敗」ではなく仕様上の対象外だから。
-        // `file_name()` が無いこととルートであることは同値なので、ダイアログの対象ラベルの取得と
-        // 同じ 1 か所で判定する（別々に書くと片方だけ条件がずれる）。
+        // It is returned with an "unsupported" toast, not an error notification, because this is
+        // not a "failure" but a target excluded by specification. "`file_name()` is absent" and
+        // "it is a root" are equivalent, so it is decided at the same single place as getting the
+        // dialog's target label (writing them separately would let only one of the conditions
+        // drift).
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
             Self::toast_warn(state, crate::fl!("toast-attr-unsupported"));
             return;
@@ -186,10 +207,11 @@ impl FilePropertiesController {
                 return;
             }
         };
-        // ツリーに並ぶのはフォルダー相当のノード。`file_type` はこの先の経路では使わない。
-        // **対象のパスは解決済みの境界形のまま**にし、`get_item` が返した形へは差し替えない
-        // （#1545 / #963）。属性が `None` になるのは非対応 FS のときだけで、その場合は合流点の
-        // 能力判定がトーストで止めるためこの値は使われない。
+        // What the tree lines up are folder-like nodes. `file_type` is not used on the routes
+        // beyond this point. **The target path is left as the already resolved boundary form** and
+        // is not swapped for the form `get_item` returned (#1545 / #963). The attributes are
+        // `None` only for an unsupported FS, and in that case the merge point's capability check
+        // stops it with a toast, so this value is not used.
         let item = FileItem::new(
             name,
             path,
@@ -201,17 +223,21 @@ impl FilePropertiesController {
         Self::apply_attribute_change(state, fs, vec![item], window);
     }
 
-    /// ツリー対象の**旧属性**を求める（#1620）。取れないときは `Err`＝操作を始めない。
+    /// Obtains the **old attributes** of the tree target (#1620). When they cannot be obtained it
+    /// is `Err` = the operation is not started.
     ///
-    /// 問い合わせるのは属性変更に対応する FS（＝ローカル FS とローカル基底の検索 FS）だけ。
-    /// 非対応 FS はこの先の能力照会でトーストになるだけなので、余計な往復（クラウドなら通信、
-    /// SMB なら UI スレッドのブロック）を投げない。
+    /// Only an FS that supports attribute change (= the local FS and a search FS based on a local
+    /// one) is queried. An unsupported FS just ends in a toast at the capability query further
+    /// on, so no needless round trip is issued (communication for the cloud, blocking the UI
+    /// thread for SMB).
     ///
-    /// **ツリーには `FileItem` が無いので、ここが旧属性の唯一の供給元**。取れないまま進むと
-    /// `old_attributes` に 0 を積むしかなく、[`OperationRecord::is_undoable`] は属性側の旧値を
-    /// 見ない（ビット集合に「空」を表す値が無いため, #1621）ので、その `Z` は**全属性クリアを
-    /// 書き戻す**——日時側のような黙った no-op ではなく、能動的な破壊になる。取得失敗は握り潰さず
-    /// 通知して中止する。
+    /// **The tree has no `FileItem`, so this is the only source of the old attributes.** If it
+    /// went on without them, the only choice would be to push 0 into `old_attributes`, and
+    /// [`OperationRecord::is_undoable`] does not look at the old value on the attribute side (the
+    /// bit set has no value that represents "empty", #1621), so its `Z` would **write back a
+    /// clear of all attributes** — not a silent no-op like on the timestamp side but active
+    /// destruction. A failure to obtain them is not swallowed; it is reported and the operation is
+    /// aborted.
     fn tree_old_attributes(fs: &Arc<dyn FileSystem>, path: &Path) -> Result<Option<u32>, AppError> {
         let supported = fs
             .as_writable()
@@ -222,8 +248,9 @@ impl FilePropertiesController {
         Ok(Some(fs.get_item(path)?.attributes))
     }
 
-    /// 属性変更の合流点。対象（`items`）と FS はリスト / ツリーそれぞれの入口が決め、ここから先
-    /// （能力判定・ダイアログ・ジョブ投入・Undo 記録）は共通（#1620）。
+    /// The merge point of attribute change. The target (`items`) and the FS are decided by the
+    /// list's and the tree's respective entry points, and from here on (capability check, dialog,
+    /// job submission, Undo record) it is common (#1620).
     fn apply_attribute_change(
         state: &mut WindowState,
         active_fs: Arc<dyn FileSystem>,
@@ -241,25 +268,29 @@ impl FilePropertiesController {
             LayoutController::restore_focus(state);
             return;
         }
-        // **ダイアログはここで開かず投函する**（#1940）。この関数は `&mut WindowState` を
-        // 握っており、`run_modal_loop` はその借用と重なる。対象（`items`）は押した時点で
-        // 確定させるので、そのまま連れていく。開くのは [`Self::open_attribute_change`]。
+        // **The dialog is posted, not opened here** (#1940). This function holds
+        // `&mut WindowState`, and `run_modal_loop` would overlap that borrow. The target
+        // (`items`) is fixed at the moment of the key press, so it is carried along as is. It is
+        // opened by [`Self::open_attribute_change`].
         post_modal(
             window,
             ModalDialogKind::AttributeChange { active_fs, items },
         );
     }
 
-    /// 属性変更ダイアログを開く（[`ModalDialogKind::AttributeChange`] の配送先, #1940）。
+    /// Opens the attribute-change dialog (the delivery target of
+    /// [`ModalDialogKind::AttributeChange`], #1940).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントだけを**値で**取る（対象は投函元が確定させている）。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して、ジョブ投入と Undo 記録へ進む。
+    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// 1. **Before opening** — take only the font, **by value** (the target was fixed by the
+    ///    poster).
+    /// 2. **During the modal** — zero borrows.
+    /// 3. **After closing** — take the borrow again and go on to job submission and the Undo
+    ///    record.
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` must be the main window, and this must be called from the UI thread.
     pub unsafe fn open_attribute_change(
         window: HWND,
         active_fs: Arc<dyn FileSystem>,
@@ -267,7 +298,7 @@ impl FilePropertiesController {
     ) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // 区間 1。
+        // Segment 1.
         let target_label = if items.len() == 1 {
             items[0].name.clone()
         } else {
@@ -279,11 +310,11 @@ impl FilePropertiesController {
             return;
         };
 
-        // 区間 2。
+        // Segment 2.
         let dialog = PropertyDialog::new(window);
         let result = dialog.show(&target_label, h_font);
 
-        // 区間 3。
+        // Segment 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -296,8 +327,9 @@ impl FilePropertiesController {
             return;
         }
 
-        // 各項目の新属性は現在の属性に付与/解除マスクを適用して求める。旧属性は Undo に使う。
-        // ジョブへは変更ビットの mask も渡し、適用時の実属性とマージさせる（#1464）。
+        // Each item's new attributes are obtained by applying the set/clear masks to its current
+        // attributes. The old attributes are used for the Undo. The job is also given the mask of
+        // the changed bits, and merges it with the real attributes at apply time (#1464).
         let mut undo_items = Vec::with_capacity(items.len());
         let mut entries: Vec<(PathBuf, u32, u32)> = Vec::with_capacity(items.len());
         let mask = change.set_mask | change.clear_mask;
@@ -312,8 +344,9 @@ impl FilePropertiesController {
             entries.push((item.path.clone(), new, mask));
         }
 
-        // 途中キャンセル・部分失敗でも「実際に適用できた分」だけが履歴へ載るよう、専用の
-        // ForwardBulkChange 文脈で登録する（#939）。
+        // It is registered in the dedicated ForwardBulkChange context so that, even with a
+        // mid-run cancel or a partial failure, only "the part that was actually applied" goes into
+        // the history (#939).
         let record = OperationRecord::SetAttributes {
             fs: active_fs.clone(),
             items: undo_items,
@@ -327,9 +360,10 @@ impl FilePropertiesController {
         LayoutController::restore_focus(state);
     }
 
-    /// タイムスタンプ変更ダイアログ（T キー, #939）。複数選択した項目の作成/更新/アクセス日時を
-    /// 個別に「変更する/しない」指定して一括変更する。FS の対応範囲（ローカル=3 種, GD=更新のみ,
-    /// その他=非対応）に応じて日時フィールドを無効化する。
+    /// The timestamp-change dialog (`T` key, #939). Changes in bulk the created / modified /
+    /// accessed timestamps of the items selected, with each one individually specified as
+    /// "change / do not change". The timestamp fields are disabled according to the FS's range of
+    /// support (local = 3 kinds, GD = modified only, others = unsupported).
     pub fn handle_update_timestamp(state: &mut WindowState, pane_index: usize, window: HWND) {
         let Some((active_fs, items)) = Self::collect_targets(state, pane_index) else {
             LayoutController::restore_focus(state);
@@ -339,23 +373,26 @@ impl FilePropertiesController {
         Self::apply_timestamp_change(state, active_fs, items, focused, window);
     }
 
-    /// ツリーで選択中のノードのタイムスタンプ変更ダイアログを開く（`T` / `IDM_TREE_TIMESTAMP`,
-    /// #1527）。以前はアームが空で、キーを消費したうえで何も起きなかった。
+    /// Opens the timestamp-change dialog for the node selected in the tree (`T` /
+    /// `IDM_TREE_TIMESTAMP`, #1527). The arm used to be empty, and the key was consumed with
+    /// nothing happening.
     ///
-    /// リスト版（[`Self::handle_update_timestamp`]）との違いは**対象の決め方だけ**で、能力判定・
-    /// ダイアログ・ジョブ投入・Undo 記録は同じ [`Self::apply_timestamp_change`] を通る。
-    /// reparse point をリンク自体として扱うガード（#1402）も FS 側の収束点
-    /// （`local_filesystem::crud::update_timestamps` の `FILE_FLAG_OPEN_REPARSE_POINT`）に
-    /// あるので、入口が 1 つ増えても効き続ける（#1274）。
+    /// The only difference from the list version ([`Self::handle_update_timestamp`]) is **how the
+    /// target is decided**; the capability check, the dialog, the job submission and the Undo
+    /// record all go through the same [`Self::apply_timestamp_change`]. The guard that treats a
+    /// reparse point as the link itself (#1402) is also at the FS-side convergence point
+    /// (`FILE_FLAG_OPEN_REPARSE_POINT` in `local_filesystem::crud::update_timestamps`), so it keeps
+    /// working even though there is one more entry point (#1274).
     pub fn handle_update_tree_timestamp(state: &mut WindowState, window: HWND) {
         let Some((fs, path)) =
             Self::tree_target(state, window, crate::fl!("toast-timestamp-unsupported"))
         else {
             return;
         };
-        // ツリーは `FileItem` を持たないので、ダイアログ初期値と Undo の旧値に使う
-        // `last_modified` を FS から取る。**対象のパスは解決済みの境界形のまま**にし、
-        // `get_item` が返した形へは差し替えない（#1545 / #963）。
+        // The tree has no `FileItem`, so the `last_modified` used for the dialog's initial values
+        // and the Undo's old value is taken from the FS. **The target path is left as the already
+        // resolved boundary form** and is not swapped for the form `get_item` returned
+        // (#1545 / #963).
         let last_modified = match Self::tree_old_modified(&fs, &path) {
             Ok(t) => t,
             Err(e) => {
@@ -367,8 +404,8 @@ impl FilePropertiesController {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        // ツリーに並ぶのはフォルダー相当のノード。`name` / `file_type` はこの先の経路
-        // （ダイアログ・ジョブ・Undo レコード）では使わない。
+        // What the tree lines up are folder-like nodes. `name` / `file_type` are not used on the
+        // routes beyond this point (dialog, job, Undo record).
         let item = FileItem::new(
             name,
             path,
@@ -380,22 +417,26 @@ impl FilePropertiesController {
         Self::apply_timestamp_change(state, fs, vec![item.clone()], Some(item), window);
     }
 
-    /// ツリー対象の**旧更新日時**を求める（#1527）。取れないときは `Err`＝操作を始めない。
+    /// Obtains the **old modified timestamp** of the tree target (#1527). When it cannot be
+    /// obtained it is `Err` = the operation is not started.
     ///
-    /// 問い合わせるのは「更新日時だけ対応」の FS（Google Drive）に限る。3 種対応（ローカル）は
-    /// [`Self::prefill_timestamps`] / [`Self::capture_old_timestamps`] が `read_timestamps` で
-    /// 実値を読むので不要、非対応 FS はこの先の能力照会でトーストになるだけなので、いずれも
-    /// 余計な往復（クラウドなら通信、SMB なら UI スレッドのブロック）を投げない。
+    /// Only an FS that supports "modified only" (Google Drive) is queried. For a 3-kind FS (local)
+    /// it is unnecessary because [`Self::prefill_timestamps`] / [`Self::capture_old_timestamps`]
+    /// read the real values with `read_timestamps`, and an unsupported FS just ends in a toast at
+    /// the capability query further on, so in neither case is a needless round trip issued
+    /// (communication for the cloud, blocking the UI thread for SMB).
     ///
-    /// **`ModifiedOnly` の FS では、ここが旧値の唯一の供給元**——`read_timestamps` を実装して
-    /// いるのはローカル FS だけなので、`capture_old_timestamps` のフォールバック
-    /// （`item.last_modified`）もこの値になる。取れないまま進むと旧日時の無い
-    /// `UpdateTimestamps` レコードが積まれる。それは
-    /// [`OperationRecord::is_undoable`] が非可逆と判定する（#1621）ので黙った no-op にはならないが、
-    /// **ツリーの対象は 1 件なので、進めば「変更はできたが取り消せない操作」にしかならない**。
-    /// 変更した後に `Z` で断られるより、始める前に通知して中止するほうがましなので握り潰さない。
-    /// リスト版は対象が複数で、旧値を取れた項目まで巻き込んで止めるのは行き過ぎなため、記録は
-    /// 残して可逆性だけ落とす（#541 の「統一履歴に全記録・可逆なものだけ Undo」）。
+    /// **For a `ModifiedOnly` FS, this is the only source of the old value** — only the local FS
+    /// implements `read_timestamps`, so the fallback of `capture_old_timestamps`
+    /// (`item.last_modified`) is also this value. If it went on without it, an `UpdateTimestamps`
+    /// record with no old timestamp would be pushed. [`OperationRecord::is_undoable`] judges that
+    /// to be irreversible (#1621), so it does not become a silent no-op, but **the tree's target
+    /// is a single item, so going on would only produce "an operation that was applied but cannot
+    /// be undone"**. Being refused by `Z` after the change is worse than reporting and aborting
+    /// before starting, so it is not swallowed. The list version has several targets, and stopping
+    /// everything, dragging in even the items whose old value could be obtained, would go too far,
+    /// so it keeps the record and drops only the reversibility (#541, "record everything in the
+    /// unified history, Undo only what is reversible").
     fn tree_old_modified(
         fs: &Arc<dyn FileSystem>,
         path: &Path,
@@ -410,31 +451,37 @@ impl FilePropertiesController {
         let item = fs.get_item(path)?;
         match item.last_modified {
             Some(t) => Ok(Some(t)),
-            // 更新日時を変えられると宣言しながら現在値を返さない FS。旧値を作れないので進めない。
+            // An FS that declares it can change the modified timestamp yet returns no current
+            // value. It cannot produce an old value, so it cannot proceed.
             None => Err(AppError::Unsupported),
         }
     }
 
-    /// ツリー選択ノードの (FS, **FS 境界形**パス) を一組で返す（#1545）。対象が無い / 疑似ノード /
-    /// FS を解決できないときは `None`。
+    /// Returns the (FS, **FS boundary-form** path) of the tree's selected node as a pair (#1545).
+    /// `None` when there is no target, it is a pseudo node, or the FS cannot be resolved.
     ///
-    /// 対象・FS・パス形は必ず一組で決める。だから**どちらも 1 つの `VirtualPath` から導く**——
-    /// 選択を 2 度読んで別々に取ると、その間に選択が動いたときパスと FS が食い違う。
-    /// `TreeController::get_tree_selected_path` の返す `to_path_buf()` は表示・ログ用のロッシー形で、
-    /// 接続型では正規 URL、アーカイブでは `書庫.zip\内部パス` になる。そのまま FS へ渡すと #870 の
-    /// 取り違えになり、接続型では `debug_assert_server_path`（#963）が鳴るため、FS へ渡してよいのは
-    /// [`VirtualPath::fs_boundary_path`] だけ。FS もアクティブペインのカレントではなくノードの
-    /// `VirtualPath` から解決する（ツリーはペインと別の場所を指せる, #1123）。
+    /// The target, the FS and the path form are always decided as a set. That is why **both are
+    /// derived from a single `VirtualPath`** — if the selection were read twice and taken
+    /// separately, the path and the FS would disagree should the selection move in between. The
+    /// `to_path_buf()` returned by `TreeController::get_tree_selected_path` is a lossy form for
+    /// display and logs, and becomes a canonical URL for a connection file system and
+    /// `archive.zip\internal-path` for an archive. Passing it to the FS as is would be the mix-up
+    /// of #870, and for a connection file system `debug_assert_server_path` (#963) would fire, so
+    /// only [`VirtualPath::fs_boundary_path`] may be passed to the FS. The FS is also resolved
+    /// from the node's `VirtualPath`, not from the active pane's current one (the tree can point
+    /// at a place different from the pane, #1123).
     ///
-    /// セクション見出し（`drives://` / `cloud://` / `pinned://`）とクラウド疑似ルートは実体を
-    /// 持たないので、FS の能力判定へ進む前に落とす。ここで弾かないとローカル FS へ解決され、
-    /// `pinned://` のような文字列を対象にダイアログが開いてしまう。ごみ箱・アーカイブ内・検索
-    /// 結果・非対応のクラウドは FS の能力照会（`timestamp_change_support` /
-    /// `supports_attribute_change`）で落ちるので、合流点（[`Self::apply_timestamp_change`] /
-    /// [`Self::apply_attribute_change`]）の判定が同じトーストで拾う。
+    /// Section headings (`drives://` / `cloud://` / `pinned://`) and cloud pseudo roots have no
+    /// real entity, so they are dropped before the FS capability check. If they were not rejected
+    /// here they would be resolved to the local FS, and the dialog would open for a string such as
+    /// `pinned://`. The Recycle Bin, inside an archive, search results and unsupported clouds are
+    /// dropped by the FS capability query (`timestamp_change_support` /
+    /// `supports_attribute_change`), so the check at the merge point
+    /// ([`Self::apply_timestamp_change`] / [`Self::apply_attribute_change`]) picks them up with the
+    /// same toast.
     ///
-    /// `unsupported_message` は疑似ノードを弾いたときのトースト文言。入口ごとに違うのはこれだけで、
-    /// 対象の決め方そのものは共有する（#1620）。
+    /// `unsupported_message` is the toast wording used when a pseudo node is rejected. This is the
+    /// only thing that differs per entry point; how the target is decided is shared (#1620).
     fn tree_target(
         state: &mut WindowState,
         window: HWND,
@@ -461,10 +508,12 @@ impl FilePropertiesController {
         }
     }
 
-    /// タイムスタンプ変更の合流点。対象（`items`）と FS はリスト / ツリーそれぞれの入口が決め、
-    /// ここから先（能力判定・ダイアログ・ジョブ投入・Undo 記録）は共通。
+    /// The merge point of timestamp change. The target (`items`) and the FS are decided by the
+    /// list's and the tree's respective entry points, and from here on (capability check, dialog,
+    /// job submission, Undo record) it is common.
     ///
-    /// `focused` はダイアログ初期値の由来（リストはカーソル行、ツリーは選択ノードそのもの）。
+    /// `focused` is where the dialog's initial values come from (the cursor row for the list, the
+    /// selected node itself for the tree).
     fn apply_timestamp_change(
         state: &mut WindowState,
         active_fs: Arc<dyn FileSystem>,
@@ -485,7 +534,7 @@ impl FilePropertiesController {
             return;
         }
 
-        // **ダイアログはここで開かず投函する**（#1940、属性変更と同じ理由）。
+        // **The dialog is posted, not opened here** (#1940; the same reason as attribute change).
         post_modal(
             window,
             ModalDialogKind::TimestampChange {
@@ -496,14 +545,16 @@ impl FilePropertiesController {
         );
     }
 
-    /// 日時変更ダイアログを開く（[`ModalDialogKind::TimestampChange`] の配送先, #1940）。
+    /// Opens the timestamp-change dialog (the delivery target of
+    /// [`ModalDialogKind::TimestampChange`], #1940).
     ///
-    /// 能力判定と対象の確定は投函元（[`Self::apply_timestamp_change`]）が済ませているので、
-    /// ここは「初期値を組む → 開く → 投入する」の 3 区間だけを持つ。
+    /// The capability check and the fixing of the target were done by the poster
+    /// ([`Self::apply_timestamp_change`]), so this has only the 3 segments "build the initial
+    /// values → open → submit".
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` must be the main window, and this must be called from the UI thread.
     pub unsafe fn open_timestamp_change(
         window: HWND,
         active_fs: Arc<dyn FileSystem>,
@@ -516,7 +567,7 @@ impl FilePropertiesController {
             .as_writable()
             .map(|w| w.timestamp_change_support())
             .unwrap_or(TimestampSupport::None);
-        // 区間 1。
+        // Segment 1.
         let initial = Self::prefill_timestamps(&active_fs, focused.as_ref(), support);
         let Some(h_font) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
@@ -524,11 +575,11 @@ impl FilePropertiesController {
             return;
         };
 
-        // 区間 2。
+        // Segment 2.
         let dialog = TimestampDialog::new(window);
         let result = dialog.show(initial, support, h_font);
 
-        // 区間 3。
+        // Segment 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -539,11 +590,13 @@ impl FilePropertiesController {
         Self::submit_timestamp_change(state, active_fs, items, spec, window);
     }
 
-    /// ダイアログが確定した指定を、対象ごとの新日時へ展開してジョブへ投入する（#1465）。
+    /// Expands the specification confirmed in the dialog into the new timestamps of each target and
+    /// submits them to the job (#1465).
     ///
-    /// ダイアログを開く手前（能力判定・対象の決定）と切り離してあるのは、**モードによって
-    /// 分かれるのは新日時の作り方だけ**で、旧日時の捕捉も履歴の登録も投入も共通だから。
-    /// ここだけを直接呼べばモーダルを開かずに展開を測れる。
+    /// It is separated from what comes before opening the dialog (capability check, deciding the
+    /// target) because **what differs by mode is only how the new timestamps are made**; capturing
+    /// the old timestamps, registering in the history and submitting are all common. Calling just
+    /// this directly lets the expansion be measured without opening the modal.
     fn submit_timestamp_change(
         state: &mut WindowState,
         active_fs: Arc<dyn FileSystem>,
@@ -557,8 +610,9 @@ impl FilePropertiesController {
         }
         let kinds = spec.kinds();
 
-        // 旧日時は変更する種別のみ捕捉する。Undo に使うのはどちらのモードでも同じで、
-        // 相対シフトではこれが**新日時の基準**そのものになる。
+        // The old timestamps are captured only for the kinds being changed. Their use for the Undo
+        // is the same in both modes, and in a relative shift they are **the basis of the new
+        // timestamps** itself.
         let mut undo_items = Vec::with_capacity(items.len());
         let mut entries: Vec<(PathBuf, FileTimestamps)> = Vec::with_capacity(items.len());
         let mut names: Vec<String> = Vec::with_capacity(items.len());
@@ -567,8 +621,9 @@ impl FilePropertiesController {
             let old = Self::capture_old_timestamps(&active_fs, item, kinds);
             let new = match spec {
                 TimestampChangeSpec::Absolute(ts) => ts,
-                // 元の日時を求められない項目は**その項目ごと**対象から外す。種別ごとに落とすと、
-                // チェックしたのに動かなかった日時が黙って残る（#1621 が嫌ったのと同じ形）。
+                // An item whose original timestamp cannot be obtained is dropped from the targets
+                // **as a whole item**. Dropping per kind would silently leave a timestamp that was
+                // checked but did not move (the same form that #1621 disliked).
                 TimestampChangeSpec::Relative { shift, .. } => {
                     match Self::shifted_timestamps(&old, kinds, &shift) {
                         Some(new) => new,
@@ -600,7 +655,8 @@ impl FilePropertiesController {
             return;
         }
 
-        // 属性変更と同じく、実際に適用できた subset だけを履歴へ載せる（#939）。
+        // As with attribute change, only the subset that was actually applied goes into the
+        // history (#939).
         let record = OperationRecord::UpdateTimestamps {
             fs: active_fs.clone(),
             items: undo_items,
@@ -614,21 +670,25 @@ impl FilePropertiesController {
         LayoutController::restore_focus(state);
     }
 
-    /// 選択項目のブロックを解除する（`IDM_FILE_UNBLOCK`, #1373）——`Zone.Identifier`
-    /// （Mark of the Web）ストリームの一括削除。Explorer のプロパティで 1 件ずつ行う
-    /// 「許可する」の一括版。
+    /// Unblocks the selected items (`IDM_FILE_UNBLOCK`, #1373) — bulk deletion of the
+    /// `Zone.Identifier` (Mark of the Web) stream. The bulk version of the "Unblock" that
+    /// Explorer's properties performs one item at a time.
     ///
-    /// - 対象は [`Self::collect_targets`]（一覧のマーク集合、無ければカーソル行。`..` は除外）。
-    /// - 能力判定は `WritableFileSystem::supports_zone_identifier_removal`（対応はローカル FS と
-    ///   ローカル基底の検索結果だけ）。非対応はトースト。
-    /// - **フォルダーが含まれるときだけ確認を出す**。フォルダーは配下を常に再帰するので、
-    ///   選択した数より多くの項目に触れる——その旨を訊く。ファイルだけなら無確認で投入する
-    ///   （害の無い操作で、Explorer の「許可する」も確認しない）。
-    /// - Undo 対象外。ストリームを作り直す逆操作には意味が無い。
+    /// - The targets are [`Self::collect_targets`] (the list's mark set, or the cursor row if
+    ///   there is none; `..` is excluded).
+    /// - The capability check is `WritableFileSystem::supports_zone_identifier_removal` (only the
+    ///   local FS and search results based on a local one support it). Unsupported ends in a
+    ///   toast.
+    /// - **A confirmation is shown only when a folder is included.** A folder is always recursed
+    ///   into, so it touches more items than the number selected — that is what is asked about.
+    ///   With files only it is submitted without confirmation (a harmless operation; Explorer's
+    ///   "Unblock" does not confirm either).
+    /// - Not subject to Undo. A reverse operation that recreates the stream is meaningless.
     ///
-    /// **ダイアログはここで開かず投函する**（#1940）。`&mut WindowState` を握ったまま
-    /// `MessageBoxW` へ入ると再入した `wnd_proc` の借用と重なる。対象は押した時点で確定させて
-    /// 連れていく（開くのは [`Self::confirm_unblock`]）。
+    /// **The dialog is posted, not opened here** (#1940). Entering `MessageBoxW` while holding
+    /// `&mut WindowState` would overlap the borrow of the re-entered `wnd_proc`. The target is
+    /// fixed at the moment of the key press and carried along (it is opened by
+    /// [`Self::confirm_unblock`]).
     pub fn handle_unblock(state: &mut WindowState, pane_index: usize, window: HWND) {
         let Some((fs, items)) = Self::collect_targets(state, pane_index) else {
             LayoutController::restore_focus(state);
@@ -653,15 +713,15 @@ impl FilePropertiesController {
         }
     }
 
-    /// ブロックの解除を確認し、承認されたらジョブを投入する
-    /// （[`ModalDialogKind::UnblockConfirm`] の配送先, #1373）。
+    /// Confirms the unblock and, if approved, submits the job (the delivery target of
+    /// [`ModalDialogKind::UnblockConfirm`], #1373).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）。門番（能力判定・対象の確定）は
-    /// [`Self::handle_unblock`] で済んでいる。
+    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper (capability
+    /// check, fixing the target) has already run in [`Self::handle_unblock`].
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call it from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn confirm_unblock(
         window: HWND,
         fs: Arc<dyn FileSystem>,
@@ -669,17 +729,17 @@ impl FilePropertiesController {
     ) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.services.dialog_service.clone())
         else {
             return;
         };
-        // --- 2. モーダル中: 借用ゼロ ---
+        // --- 2. During the modal: zero borrows ---
         let title = crate::fl!("confirm-unblock-title");
         let message = crate::fl!("confirm-unblock-message", count = items.len());
         let confirmed = dialog_service.show_confirm_dialog(Some(window), &title, &message);
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -690,11 +750,12 @@ impl FilePropertiesController {
         Self::start_unblock(state, fs, items);
     }
 
-    /// 承認済み（または確認不要）のブロック解除を投入する（#1373）。
+    /// Submits an unblock that is approved (or needs no confirmation) (#1373).
     ///
-    /// 実際に消した件数はジョブと共有するカウンターに溜まり、完了通知で
-    /// `pending_unblock` から引いてトーストに出す（`FileOperationController` の完了処理）。
-    /// Undo 文脈は登録しない（不可逆）。
+    /// The number actually removed accumulates in a counter shared with the job, and on the
+    /// completion notification it is looked up from `pending_unblock` and shown in the toast (the
+    /// completion handling of `FileOperationController`). No Undo context is registered
+    /// (irreversible).
     fn start_unblock(state: &mut WindowState, fs: Arc<dyn FileSystem>, items: Vec<FileItem>) {
         let target = if items.len() == 1 {
             items[0].name.clone()
@@ -715,14 +776,17 @@ impl FilePropertiesController {
         LayoutController::restore_focus(state);
     }
 
-    /// 対象ペインの現在 FS と選択項目（フォーカス行フォールバック込み）をまとめて取り出す。
+    /// Takes out together the target pane's current FS and the selected items (including the
+    /// focus-row fallback).
     ///
-    /// 親ディレクトリ擬似エントリ（`..`）は対象から除外する。`..` の `FileItem` は path が親
-    /// ディレクトリ自身を指すため、フォーカスフォールバックで拾うとカレントの親フォルダーの属性/
-    /// 日時を変えてしまう（batch_rename と同じ入口ガード, #939）。
+    /// The parent-directory pseudo entry (`..`) is excluded from the targets. The `FileItem` of
+    /// `..` has a path that points at the parent directory itself, so picking it up through the
+    /// focus fallback would change the attributes/timestamps of the current folder's parent (the
+    /// same entry guard as batch_rename, #939).
     ///
-    /// 範囲外の `pane_index` は `None`（`NavigationController::get_focused_item` と同じ規則,
-    /// #2181）。添字で引くと panic するが、呼び出し元は「対象なし」として畳めばよい。
+    /// An out-of-range `pane_index` is `None` (the same rule as
+    /// `NavigationController::get_focused_item`, #2181). Indexing would panic, but the caller only
+    /// has to fold it into "no target".
     fn collect_targets(
         state: &WindowState,
         pane_index: usize,
@@ -737,8 +801,9 @@ impl FilePropertiesController {
         Some((pane.get_current_fs(), items))
     }
 
-    /// ダイアログの初期値。更新日時はフォーカス項目の `last_modified`、作成/アクセス日時は
-    /// 3 種対応 FS（ローカル）のときだけ実ファイルから読み取る。
+    /// The dialog's initial values. The modified timestamp is the focused item's `last_modified`,
+    /// and the created/accessed timestamps are read from the real file only for a 3-kind FS
+    /// (local).
     fn prefill_timestamps(
         fs: &Arc<dyn FileSystem>,
         focused: Option<&FileItem>,
@@ -762,8 +827,9 @@ impl FilePropertiesController {
         ft
     }
 
-    /// Undo 用の旧日時を、変更する種別だけ捕捉する。ローカルは実ファイルから 3 種読み取り、
-    /// 読めない種別（GD の更新日時など）はフォーカス項目相当の `last_modified` にフォールバックする。
+    /// Captures the old timestamps for the Undo, only for the kinds being changed. Local reads the
+    /// 3 kinds from the real file, and a kind that cannot be read (GD's modified timestamp, etc.)
+    /// falls back to the `last_modified` equivalent to the focused item.
     fn capture_old_timestamps(
         fs: &Arc<dyn FileSystem>,
         item: &FileItem,
@@ -785,11 +851,13 @@ impl FilePropertiesController {
         old
     }
 
-    /// 旧日時をシフトして新日時を作る（#1465）。変更する種別のうち **1 つでも**基準を取れない、
-    /// あるいはシフト結果が表現できる範囲を外れるなら `None`＝この項目は対象から外す。
+    /// Makes the new timestamps by shifting the old ones (#1465). If **even one** of the kinds
+    /// being changed has no basis, or the shifted result falls outside the representable range, it
+    /// is `None` = this item is dropped from the targets.
     ///
-    /// 全か無かにするのは、種別ごとに落とすと「作成日時だけずれて更新日時は元のまま」という
-    /// 中途半端な結果が黙って残るため。件数は呼び出し側がトーストで知らせる。
+    /// It is all-or-nothing because dropping per kind would silently leave a half-done result such
+    /// as "only the created timestamp shifted and the modified one is as it was". The caller
+    /// reports the count in a toast.
     fn shifted_timestamps(
         old: &FileTimestamps,
         kinds: TimestampKinds,
@@ -817,8 +885,8 @@ impl FilePropertiesController {
         LayoutController::restore_focus(state);
     }
 
-    /// 失敗を severity どおりの経路（トースト / モーダル）で知らせる。`toast_manager` が
-    /// 未設定でもダイアログへフォールバックするので通知は落ちない。
+    /// Reports a failure by the route that matches its severity (toast / modal). Even if
+    /// `toast_manager` is unset it falls back to a dialog, so the notification is not lost.
     fn notify_error(window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
         crate::presentation::error_notification::ErrorPresenter::post_notify(window, &title, error);
@@ -838,7 +906,8 @@ mod tests {
     use crate::tests::mocks::file_system_mock::CallLog;
     use crate::tests::mocks::service_mock::MockDialogService;
     use crate::tests::mocks::ui_mock::{MockListView, MockTreeView};
-    // 通知も `AppMessage` の投函になった（#1957）ので、入口は配送まで回して観測する。
+    // Notifications are now posted as an `AppMessage` too (#1957), so the entry point is run
+    // through delivery and observed.
     use crate::tests::modal_pump::with_modal_pump;
 
     fn null_window() -> HWND {
@@ -856,12 +925,12 @@ mod tests {
         )
     }
 
-    /// 「アクティブペインの FS」と「`services.file_system`（本番ではローカル固定）」が
-    /// **別物**の状態を作る。戻り値は `(state, ローカル FS, ダイアログ)`。
+    /// Makes a state in which "the active pane's FS" and "`services.file_system` (fixed to local in
+    /// production)" are **different things**. The return value is `(state, local FS, dialog)`.
     ///
-    /// `create_test_state_with_fs` は両方に同じモックを据えるため、そのままでは #1123
-    /// （どのペインでも常にローカル FS を引く）がテストを素通りしてしまう。ペイン側と
-    /// ローカル側を分けて初めて「どちらの FS が呼ばれたか」で判定できる。
+    /// `create_test_state_with_fs` puts the same mock in both, so as is, #1123 (always picking the
+    /// local FS whichever pane) would slip past the tests. Only once the pane side and the local
+    /// side are separated can it be judged by "which FS was called".
     fn state_with_distinct_local_fs(
         pane_fs: Arc<MockFileSystem>,
     ) -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogService>) {
@@ -881,7 +950,8 @@ mod tests {
             .collect()
     }
 
-    /// ツリーに 1 ノードだけ据えて選択する（node→`VirtualPath` の登録込み）。
+    /// Sets just one node in the tree and selects it (including the node→`VirtualPath`
+    /// registration).
     fn select_single_tree_node(state: &mut WindowState, vpath: VirtualPath, item: FileItem) {
         let view = Box::new(MockTreeView::new(vec![item]));
         let node = view.root_nodes()[0];
@@ -890,7 +960,7 @@ mod tests {
         state.ui.tree_view_state.view = Some(view);
     }
 
-    /// 指定した 1 件だけを載せたリストビューを差し込み、その行にカーソルを置く。
+    /// Plugs in a list view carrying only the one given item and puts the cursor on its row.
     fn focus_single_item(state: &mut WindowState, item: FileItem) {
         let mock_lv = Box::new(MockListView::new());
         mock_lv.set_model(Box::new(FileItemModel::new(vec![item])));
@@ -909,11 +979,12 @@ mod tests {
         )
     }
 
-    /// #1113: 親ディレクトリ（`..`）にカーソルがあるときはプロパティを開かない。
+    /// #1113: When the cursor is on the parent directory (`..`), the properties are not opened.
     ///
-    /// `..` の `FileItem` は path が親フォルダー自身なので、通すと「`..` のプロパティ」ではなく
-    /// **カレントの親フォルダーのプロパティ**が開く。他の操作（インラインリネーム・一括リネーム・
-    /// 属性/日時の `collect_targets`・削除・複製 #1103）と同じく入口で落ちること。
+    /// The `FileItem` of `..` has a path that is the parent folder itself, so letting it through
+    /// would open **the properties of the current folder's parent**, not "the properties of
+    /// `..`". It must be dropped at the entry point, like the other operations (inline rename,
+    /// batch rename, `collect_targets` of attributes/timestamps, delete, duplicate #1103).
     #[test]
     fn properties_ignores_parent_dir_entry() {
         let fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -928,12 +999,13 @@ mod tests {
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::ShowProperties(_))),
-            "`..` に対してプロパティシートを開いてはならない: {:?}",
+            "the property sheet must not be opened for `..`: {:?}",
             fs.get_calls()
         );
     }
 
-    /// `..` ガードが通常項目まで巻き込んでいないこと（過剰ガードの回帰止め）。
+    /// The `..` guard must not catch ordinary items too (a regression stop against an
+    /// over-guard).
     #[test]
     fn properties_opens_for_normal_item() {
         let fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -957,16 +1029,16 @@ mod tests {
 
         assert!(
             fs.get_calls().contains(&CallLog::ShowProperties(path)),
-            "通常項目のプロパティは開くべき: {:?}",
+            "the properties of an ordinary item must be opened: {:?}",
             fs.get_calls()
         );
     }
 
-    /// #1123: 一覧の `I` は**アクティブペインの FS** でプロパティシートを開く。
+    /// #1123: `I` in the list opens the property sheet with **the active pane's FS**.
     ///
-    /// 従来は `services.file_system`（`main.rs` で `LocalFileSystem` 固定）から
-    /// `as_shell_actionable()` を引いていたため、クラウド上の項目でもローカルの
-    /// `ShellExecuteW` に URL / ID のパスが渡っていた。
+    /// It used to get `as_shell_actionable()` from `services.file_system` (fixed to
+    /// `LocalFileSystem` in `main.rs`), so even for an item on a cloud, a URL / ID path was passed
+    /// to the local `ShellExecuteW`.
     #[test]
     fn properties_uses_active_pane_fs() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -981,18 +1053,18 @@ mod tests {
         assert_eq!(
             shown_properties(&pane_fs),
             vec![path],
-            "ペインの FS でプロパティを開くべき"
+            "the properties must be opened with the pane's FS"
         );
         assert!(
             shown_properties(&local_fs).is_empty(),
-            "ローカル FS を引いてはならない: {:?}",
+            "the local FS must not be picked: {:?}",
             local_fs.get_calls()
         );
     }
 
-    /// #1123: シェル能力を持たない FS（クラウド / 接続型 / アーカイブ内）では、ローカル FS へ
-    /// フォールバックせずに何も開かない。無反応の解消は toast 側の役目（`toast_manager` は
-    /// ウィンドウを要するためテストでは未設定）。
+    /// #1123: For an FS without shell capability (cloud / connection / inside an archive),
+    /// nothing is opened and there is no fallback to the local FS. Resolving the unresponsiveness
+    /// is the toast's job (`toast_manager` needs a window, so it is unset in tests).
     #[test]
     fn properties_on_shell_incapable_fs_does_not_fall_back_to_local() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1005,16 +1077,16 @@ mod tests {
 
         assert!(
             shown_properties(&pane_fs).is_empty() && shown_properties(&local_fs).is_empty(),
-            "シェル能力の無い FS ではどの FS でもプロパティを開いてはならない: pane={:?} local={:?}",
+            "no FS may open the properties for an FS without shell capability: pane={:?} local={:?}",
             pane_fs.get_calls(),
             local_fs.get_calls()
         );
     }
 
-    /// #1123: プロパティシートの起動に失敗したら握り潰さず通知する。
+    /// #1123: If launching the property sheet fails, it is reported, not swallowed.
     ///
-    /// `toast_manager` 未設定の状態では `ErrorPresenter` がダイアログへフォールバックするので、
-    /// `MockDialogService` の記録で「通知が出たか」を観測できる。
+    /// With `toast_manager` unset, `ErrorPresenter` falls back to a dialog, so "whether a
+    /// notification appeared" can be observed in the `MockDialogService` record.
     #[test]
     fn properties_failure_is_reported() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
@@ -1031,14 +1103,15 @@ mod tests {
 
         assert!(
             !dialogs.error_calls.lock().unwrap().is_empty(),
-            "プロパティシートの起動失敗は通知されるべき"
+            "a failure to launch the property sheet must be reported"
         );
     }
 
-    /// #1123: ツリーの `I` は**選択ノードの `VirtualPath` から解決した FS** で開く。
+    /// #1123: `I` in the tree opens with **the FS resolved from the selected node's
+    /// `VirtualPath`**.
     ///
-    /// テスト状態ではルーターのローカル FS がペイン FS なので、物理パスのノードはペイン FS へ
-    /// 解決される。`services.file_system` が引かれていればこの assert が落ちる。
+    /// In the test state the router's local FS is the pane FS, so a node with a physical path is
+    /// resolved to the pane FS. If `services.file_system` were picked, this assert would fail.
     #[test]
     fn tree_properties_uses_resolved_fs() {
         let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]).shell_actionable());
@@ -1054,22 +1127,23 @@ mod tests {
         assert_eq!(
             shown_properties(&pane_fs),
             vec![PathBuf::from("C:\\dir")],
-            "ツリーノードの FS でプロパティを開くべき"
+            "the properties must be opened with the tree node's FS"
         );
         assert!(
             shown_properties(&local_fs).is_empty(),
-            "ローカル FS を引いてはならない: {:?}",
+            "the local FS must not be picked: {:?}",
             local_fs.get_calls()
         );
     }
 
-    /// 選択中ノードを `path` 1 件だけのツリーへ据える（`VirtualPath::from_string` で解決）。
+    /// Sets the selected node into a tree of just the one `path` (resolved with
+    /// `VirtualPath::from_string`).
     fn select_tree_node_at(state: &mut WindowState, path: &str, name: &str) {
         select_single_tree_node(state, VirtualPath::from_string(path), file_item(name, path));
     }
 
-    /// 疑似ノードを弾いたときのトースト文言だけが入口ごとに違うので、テストからも入口の別を
-    /// 表せるようにしておく（#1620）。
+    /// Only the toast wording used when a pseudo node is rejected differs per entry point, so the
+    /// distinction between entry points is made expressible from tests too (#1620).
     fn timestamp_target(
         state: &mut WindowState,
         window: HWND,
@@ -1081,11 +1155,13 @@ mod tests {
         )
     }
 
-    /// #1527 / #1620: ツリーの `T` / `A` は**ノードの `VirtualPath` から解決した FS** を対象にする。
+    /// #1527 / #1620: `T` / `A` in the tree target **the FS resolved from the node's
+    /// `VirtualPath`**.
     ///
-    /// ペインのカレント FS を別インスタンスへ差し替えても、ローカルノードの解決結果はルーターの
-    /// ローカル provider が持つ FS のままなので、両者はポインタで区別できる（#1545 と同じ型）。
-    /// ペイン側を引くと、ツリーが指すパスを別 FS へ投げることになる。
+    /// Even if the pane's current FS is swapped for another instance, the resolution result of a
+    /// local node stays the FS held by the router's local provider, so the two can be told apart
+    /// by pointer (the same pattern as #1545). Picking the pane side would throw the path the tree
+    /// points at to a different FS.
     #[test]
     fn tree_target_resolves_fs_from_the_node() {
         let mut state = create_test_state();
@@ -1097,28 +1173,32 @@ mod tests {
         select_tree_node_at(&mut state, "C:\\dir\\sub", "sub");
 
         let (fs, path) =
-            timestamp_target(&mut state, null_window()).expect("ローカルノードは対象になること");
+            timestamp_target(&mut state, null_window()).expect("a local node must be a target");
 
         assert!(
             !Arc::ptr_eq(&fs, &pane_fs),
-            "ツリーの対象 FS はノード由来。ペインのカレントを使ってはならない（#1545）"
+            "the tree's target FS comes from the node; the pane's current one must not be used (#1545)"
         );
         assert_eq!(
             path,
             PathBuf::from("C:\\dir\\sub"),
-            "ローカルは境界形もロッシー形も同じ（従来経路の非回帰）"
+            "for local, the boundary form and the lossy form are the same (non-regression of the old route)"
         );
     }
 
-    /// #1527 / #1545 / #1620: FS を解決できないノードでは対象を返さない＝ダイアログを開かない。
+    /// #1527 / #1545 / #1620: For a node whose FS cannot be resolved, no target is returned = the
+    /// dialog is not opened.
     ///
-    /// 接続型やアーカイブは（接続情報・実体が無いテストでは）解決に失敗する。この経路が
-    /// `None` を返さずパスだけで進むと、解決できていない FS 相当へ正規 URL や
-    /// `書庫.zip\内部パス` を投げることになる（#870 / #963）。
+    /// A connection file system or an archive fails to resolve (in a test without connection info
+    /// or a real entity). If this route went on with only the path instead of returning `None`, a
+    /// canonical URL or `archive.zip\internal-path` would be thrown at something equivalent to an
+    /// FS that has not been resolved (#870 / #963).
     ///
-    /// なお「境界形のパスを渡すこと」自体は、対象パスを FS 解決と**同じ `VirtualPath`** から
-    /// `fs_boundary_path()` で導く構造で保証している（ロッシー形を取る経路をこの関数から無くした）。
-    /// 境界形とロッシー形が食い違う FS はプロセス内で解決できないため、その分岐は実機検証で確かめる。
+    /// As for "passing the boundary-form path" itself, it is guaranteed by the structure that
+    /// derives the target path with `fs_boundary_path()` from **the same `VirtualPath`** as the FS
+    /// resolution (this function no longer has a route that takes the lossy form). An FS whose
+    /// boundary form and lossy form differ cannot be resolved in-process, so that branch is
+    /// confirmed by in-app verification.
     #[test]
     fn tree_target_is_none_when_fs_cannot_be_resolved() {
         for path in [
@@ -1131,15 +1211,16 @@ mod tests {
 
             assert!(
                 timestamp_target(&mut state, null_window()).is_none(),
-                "FS を解決できない {path} で対象を返してはならない"
+                "no target may be returned for {path}, whose FS cannot be resolved"
             );
         }
     }
 
-    /// #1527: セクション見出しとクラウド疑似ルートは実体を持たないので対象にしない。
+    /// #1527: Section headings and cloud pseudo roots have no real entity, so they are not
+    /// targets.
     ///
-    /// 弾かないと `pinned://` のような文字列がローカル FS へ解決され、見出しを選んだだけで
-    /// タイムスタンプ変更ダイアログが開く。
+    /// If they were not rejected, a string such as `pinned://` would be resolved to the local FS,
+    /// and merely selecting a heading would open the timestamp-change dialog.
     #[test]
     fn tree_target_rejects_pseudo_root_nodes() {
         for path in [
@@ -1154,26 +1235,29 @@ mod tests {
 
             assert!(
                 timestamp_target(&mut state, null_window()).is_none(),
-                "疑似ノード {path} を対象にしてはならない"
+                "the pseudo node {path} must not be a target"
             );
         }
     }
 
-    /// #1527: ツリー未選択（ツリー自体が無い場合も含む）は対象なし。
+    /// #1527: With nothing selected in the tree (including when there is no tree at all) there is
+    /// no target.
     #[test]
     fn tree_target_without_selection_is_none() {
         let mut state = create_test_state();
 
         assert!(
             timestamp_target(&mut state, null_window()).is_none(),
-            "選択ノードが無ければ対象は決まらない"
+            "without a selected node no target is decided"
         );
     }
 
-    /// #1527: タイムスタンプ変更に対応しない FS のノードでは、ダイアログもジョブも出さずに
-    /// 能力判定で止まる（`MockFileSystem` の `timestamp_change_support` は既定の `None`）。
+    /// #1527: For a node on an FS that does not support timestamp change, neither the dialog nor
+    /// the job appears; it stops at the capability check (`MockFileSystem`'s
+    /// `timestamp_change_support` defaults to `None`).
     ///
-    /// ツリーの `T` がリスト版と同じ能力判定を通ること＝入口ごとに条件が割れないことの確認。
+    /// This confirms that `T` in the tree goes through the same capability check as the list
+    /// version = the conditions do not split per entry point.
     #[test]
     fn tree_timestamp_on_unsupported_fs_submits_no_job() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
@@ -1186,24 +1270,25 @@ mod tests {
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::UpdateTimestamps(_))),
-            "非対応 FS でタイムスタンプを書き換えてはならない: {:?}",
+            "timestamps must not be rewritten on an unsupported FS: {:?}",
             fs.get_calls()
         );
     }
 
-    /// #1527: 「更新日時だけ対応」の FS（Google Drive 相当）では、旧更新日時を取れないまま
-    /// 操作を始めない。
+    /// #1527: For an FS that supports "modified only" (equivalent to Google Drive), the operation
+    /// is not started without the old modified timestamp.
     ///
-    /// この FS は `read_timestamps` を持たないので `get_item` が旧値の唯一の供給元になる。
-    /// 取れないまま進むと旧日時の無い `UpdateTimestamps` が積まれる——#1621 以降それは非可逆と
-    /// 判定されるので黙った no-op にはならないが、**ツリーの対象は 1 件なので「変更はできたが
-    /// 取り消せない操作」にしかならない**。取得失敗・値なしのどちらも `Err` で止める。
+    /// This FS has no `read_timestamps`, so `get_item` is the only source of the old value. If it
+    /// went on without it, an `UpdateTimestamps` with no old timestamp would be pushed — since
+    /// #1621 that is judged irreversible, so it does not become a silent no-op, but **the tree's
+    /// target is a single item, so it would only produce "an operation that was applied but cannot
+    /// be undone"**. Both a failure to obtain it and a missing value stop with `Err`.
     #[test]
     fn tree_old_modified_refuses_to_start_without_the_previous_value() {
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let path = Path::new("gdrive-file-id");
 
-        // 取れる: 旧値をそのまま返す
+        // Obtainable: the old value is returned as is
         let ok: Arc<dyn FileSystem> = Arc::new(
             MockFileSystem::new(vec![])
                 .timestamp_support(TimestampSupport::ModifiedOnly)
@@ -1214,7 +1299,7 @@ mod tests {
             Some(stamp)
         );
 
-        // 通信・認証エラー: 握り潰さずそのエラーを返す
+        // Communication / authentication error: the error is returned, not swallowed
         let failing = MockFileSystem::new(vec![])
             .timestamp_support(TimestampSupport::ModifiedOnly)
             .item_last_modified(stamp);
@@ -1222,23 +1307,26 @@ mod tests {
         let failing: Arc<dyn FileSystem> = Arc::new(failing);
         assert!(
             FilePropertiesController::tree_old_modified(&failing, path).is_err(),
-            "get_item が失敗したら操作を始めてはならない"
+            "the operation must not start if get_item fails"
         );
 
-        // 値なし（更新日時を変えられると言いながら現在値を返さない FS）
+        // No value (an FS that says it can change the modified timestamp but returns no current
+        // value)
         let no_value: Arc<dyn FileSystem> =
             Arc::new(MockFileSystem::new(vec![]).timestamp_support(TimestampSupport::ModifiedOnly));
         assert!(
             FilePropertiesController::tree_old_modified(&no_value, path).is_err(),
-            "旧更新日時が無いまま進んではならない"
+            "it must not go on without the old modified timestamp"
         );
     }
 
-    /// #1527: 3 種対応（ローカル）と非対応の FS では `get_item` を呼ばない。
+    /// #1527: `get_item` is not called for a 3-kind FS (local) or an unsupported FS.
     ///
-    /// 前者は `read_timestamps` が実値を読むので不要、後者は能力照会のトーストで止まるだけ。
-    /// `should_fail` を立てた FS でも `Ok(None)` が返ることが「問い合わせていない」証拠になる
-    /// （呼んでいれば `Err` になる）。クラウドなら無駄な通信、SMB なら UI スレッドのブロック。
+    /// For the former it is unnecessary because `read_timestamps` reads the real values, and the
+    /// latter just stops at the capability query's toast. That `Ok(None)` is returned even for an
+    /// FS with `should_fail` set is the evidence that "it was not queried" (had it been called,
+    /// the result would be `Err`). For a cloud it would be needless communication, and for SMB
+    /// blocking the UI thread.
     #[test]
     fn tree_old_modified_does_not_query_when_the_value_is_not_needed() {
         for support in [TimestampSupport::All, TimestampSupport::None] {
@@ -1249,15 +1337,17 @@ mod tests {
             assert_eq!(
                 FilePropertiesController::tree_old_modified(&fs, Path::new("C:\\dir")).unwrap(),
                 None,
-                "{support:?} では get_item を呼ばない"
+                "get_item is not called for {support:?}"
             );
         }
     }
 
-    /// #1620: 属性変更に対応しない FS のノードでは、ダイアログもジョブも出さずに能力判定で止まる
-    /// （`MockFileSystem` の `supports_attribute_change` は既定の `false`）。
+    /// #1620: For a node on an FS that does not support attribute change, neither the dialog nor
+    /// the job appears; it stops at the capability check (`MockFileSystem`'s
+    /// `supports_attribute_change` defaults to `false`).
     ///
-    /// ツリーの `A` がリスト版と同じ能力判定を通ること＝入口ごとに条件が割れないことの確認。
+    /// This confirms that `A` in the tree goes through the same capability check as the list
+    /// version = the conditions do not split per entry point.
     #[test]
     fn tree_attributes_on_unsupported_fs_submits_no_job() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
@@ -1270,21 +1360,24 @@ mod tests {
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::SetAttributes(_, _))),
-            "非対応 FS で属性を書き換えてはならない: {:?}",
+            "attributes must not be rewritten on an unsupported FS: {:?}",
             fs.get_calls()
         );
     }
 
-    /// #1620 / #1545: ツリーの `A` は**ノード由来の FS** へ問い合わせる（ペインのカレントではない）。
+    /// #1620 / #1545: `A` in the tree queries **the FS derived from the node** (not the pane's
+    /// current one).
     ///
-    /// この入口が [`FilePropertiesController::tree_target`] を通っていることの観測点でもある
-    /// （疑似ノードのガードはその共有分＝`tree_target_rejects_pseudo_root_nodes` で測る。テスト
-    /// 状態では疑似ノードが `as_writable() == None` の FS へ解決されるため、入口からはガードの
-    /// 有無を区別できない）。
+    /// This is also the observation point that this entry point goes through
+    /// [`FilePropertiesController::tree_target`] (the pseudo-node guard is measured in its shared
+    /// part, `tree_target_rejects_pseudo_root_nodes`; in the test state a pseudo node is resolved
+    /// to an FS with `as_writable() == None`, so the entry point cannot tell whether the guard is
+    /// present).
     ///
-    /// ノード由来の FS は属性非対応なので、正しく解決していれば合流点のトーストで止まり何も
-    /// 問い合わせない。ペイン側を引くと、属性対応を宣言しつつ必ず失敗する FS へ旧属性を
-    /// 問い合わせることになり、エラー通知が残る。
+    /// The node-derived FS does not support attributes, so if it is resolved correctly it stops at
+    /// the merge point's toast and queries nothing. Picking the pane side would query the old
+    /// attributes from an FS that declares attribute support yet always fails, leaving an error
+    /// notification.
     #[test]
     fn tree_attributes_resolve_fs_from_the_node_not_the_pane() {
         let node_fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
@@ -1302,17 +1395,18 @@ mod tests {
 
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "ツリーの対象 FS はノード由来。ペインのカレントを引いてはならない（#1545）"
+            "the tree's target FS comes from the node; the pane's current one must not be picked (#1545)"
         );
     }
 
-    /// #1620: 実ドライブのルート（`C:\`）は属性変更の対象にしない。
+    /// #1620: The root of a real drive (`C:\`) is not a target of attribute change.
     ///
-    /// 疑似ルートのガードは通ってしまう（`C:\` は実在するローカルパス）ので、この入口が自分で
-    /// 落とす。観測点は「FS へ何も問い合わせず、エラー通知も出さない」こと——属性変更に対応し、
-    /// かつ問い合わせれば必ず失敗する FS を据える。ガードを外すと `get_item(r"C:\")` が走り、
-    /// 本番でも `FindFirstFileW` がルートを検索できずエラーモーダルになる
-    /// （`local_filesystem::tests::get_item_cannot_read_a_drive_root` で実測を固定）。
+    /// It gets through the pseudo-root guard (`C:\` is a real local path), so this entry point
+    /// drops it itself. The observation point is "nothing is queried from the FS and no error
+    /// notification appears" — an FS that supports attribute change and always fails when queried
+    /// is set up. Without the guard, `get_item(r"C:\")` would run, and in production too
+    /// `FindFirstFileW` cannot search a root and an error modal would appear (measurement pinned
+    /// by `local_filesystem::tests::get_item_cannot_read_a_drive_root`).
     #[test]
     fn tree_attributes_on_a_drive_root_queries_nothing() {
         let fs = MockFileSystem::new(vec!["C:\\"]).attribute_change();
@@ -1325,28 +1419,31 @@ mod tests {
 
         assert!(
             dialogs.error_calls.lock().unwrap().is_empty(),
-            "ドライブルートは FS へ問い合わせる手前で落とす（エラーではなく非対応トースト）"
+            "a drive root is dropped before the FS is queried (an unsupported toast, not an error)"
         );
         assert!(
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::SetAttributes(_, _))),
-            "ドライブルートの属性を書き換えてはならない: {:?}",
+            "the attributes of a drive root must not be rewritten: {:?}",
             fs.get_calls()
         );
     }
 
-    /// #1620: ツリーの旧属性は FS の実測値。取れないときは操作を始めない。
+    /// #1620: The tree's old attributes are the FS's measured values. When they cannot be
+    /// obtained, the operation is not started.
     ///
-    /// ツリーには `FileItem` が無いので `get_item` が唯一の供給元。ここを握り潰して 0 を積むと、
-    /// `is_undoable` は属性側の旧値を見ない（#1621）ため `Z` が**全属性クリアを書き戻す**。
-    /// 日時側のような黙った no-op ではなく能動的な破壊なので、取得失敗は通知して中止する。
+    /// The tree has no `FileItem`, so `get_item` is the only source. If this were swallowed and 0
+    /// pushed, `is_undoable` does not look at the old value on the attribute side (#1621), so `Z`
+    /// would **write back a clear of all attributes**. That is active destruction, not a silent
+    /// no-op like on the timestamp side, so a failure to obtain them is reported and the
+    /// operation is aborted.
     #[test]
     fn tree_old_attributes_refuses_to_start_without_the_previous_value() {
         const READONLY_HIDDEN: u32 = 0x1 | 0x2;
         let path = Path::new("C:\\dir");
 
-        // 取れる: 実測値をそのまま返す（0 で埋めない）
+        // Obtainable: the measured value is returned as is (not filled with 0)
         let ok: Arc<dyn FileSystem> = Arc::new(
             MockFileSystem::new(vec!["C:\\dir"])
                 .attribute_change()
@@ -1357,7 +1454,7 @@ mod tests {
             Some(READONLY_HIDDEN)
         );
 
-        // 取得エラー: 握り潰さずそのエラーを返す
+        // Retrieval error: the error is returned, not swallowed
         let failing = MockFileSystem::new(vec!["C:\\dir"])
             .attribute_change()
             .item_attributes(READONLY_HIDDEN);
@@ -1365,15 +1462,16 @@ mod tests {
         let failing: Arc<dyn FileSystem> = Arc::new(failing);
         assert!(
             FilePropertiesController::tree_old_attributes(&failing, path).is_err(),
-            "get_item が失敗したら操作を始めてはならない"
+            "the operation must not start if get_item fails"
         );
     }
 
-    /// #1620: 属性変更に対応しない FS では `get_item` を呼ばない。
+    /// #1620: `get_item` is not called for an FS that does not support attribute change.
     ///
-    /// 能力照会のトーストで止まるだけなので、旧属性は要らない。`should_fail` を立てた FS でも
-    /// `Ok(None)` が返ることが「問い合わせていない」証拠になる（呼んでいれば `Err`）。
-    /// クラウドなら無駄な通信、SMB なら UI スレッドのブロックになる。
+    /// It just stops at the capability query's toast, so the old attributes are not needed. That
+    /// `Ok(None)` is returned even for an FS with `should_fail` set is the evidence that "it was
+    /// not queried" (had it been called, `Err`). For a cloud it would be needless communication,
+    /// and for SMB blocking the UI thread.
     #[test]
     fn tree_old_attributes_does_not_query_when_the_value_is_not_needed() {
         let fs = MockFileSystem::new(vec!["C:\\dir"]);
@@ -1383,17 +1481,19 @@ mod tests {
         assert_eq!(
             FilePropertiesController::tree_old_attributes(&fs, Path::new("C:\\dir")).unwrap(),
             None,
-            "属性非対応の FS では get_item を呼ばない"
+            "get_item is not called for an FS without attribute support"
         );
     }
 
-    /// #1621: 旧値を捕捉できない項目を含むレコードは可逆にならない。
+    /// #1621: A record containing an item whose old value could not be captured is not reversible.
     ///
-    /// リスト入口は対象が複数あるので、ツリー（#1527）のように「始めない」ではなく**記録は残して
-    /// 可逆性だけ落とす**（#541 の「統一履歴に全記録・可逆なものだけ Undo」）。ここで測るのは
-    /// `capture_old_timestamps` が実際に作る値——`read_timestamps` を実装しない FS（GD 相当の
-    /// `MockFileSystem`）では `item.last_modified` が唯一の供給元で、それが無ければ旧値は空になる。
-    /// この状態を可逆と見なすと Undo が `update_timestamps(None, None, None)` ＝成功扱いの no-op になる。
+    /// The list entry point has several targets, so unlike the tree (#1527) it does not "refuse to
+    /// start" but **keeps the record and drops only the reversibility** (#541, "record everything
+    /// in the unified history, Undo only what is reversible"). What is measured here is the value
+    /// that `capture_old_timestamps` actually produces — for an FS that does not implement
+    /// `read_timestamps` (a `MockFileSystem` equivalent to GD), `item.last_modified` is the only
+    /// source, and without it the old value is empty. Treating this state as reversible would make
+    /// the Undo a no-op that counts as success, `update_timestamps(None, None, None)`.
     #[test]
     fn list_record_is_not_undoable_when_the_old_value_cannot_be_captured() {
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
@@ -1426,19 +1526,19 @@ mod tests {
             FilePropertiesController::capture_old_timestamps(&fs, &without_old, spec.kinds())
                 .modified,
             None,
-            "旧値の供給元が無い（read_timestamps 非対応 かつ last_modified が空）"
+            "there is no source of the old value (read_timestamps unsupported and last_modified empty)"
         );
         assert!(
             !record(&without_old).is_undoable(),
-            "旧値を捕捉できなかった項目の操作を「取り消せる」と見なしてはならない"
+            "an operation on an item whose old value could not be captured must not count as undoable"
         );
         assert!(
             record(&with_old).is_undoable(),
-            "last_modified から旧値を捕捉できていれば従来どおり可逆"
+            "if the old value could be captured from last_modified, it is reversible as before"
         );
     }
 
-    /// #1123: IPC `ShowItemProperties` も引数のパスから解決した FS で開く。
+    /// #1123: IPC `ShowItemProperties` also opens with the FS resolved from the argument path.
     #[test]
     fn arg_properties_uses_resolved_fs() {
         let pane_fs = Arc::new(MockFileSystem::new(vec!["C:\\a.txt"]).shell_actionable());
@@ -1453,28 +1553,28 @@ mod tests {
         assert_eq!(
             shown_properties(&pane_fs),
             vec![PathBuf::from("C:\\a.txt")],
-            "引数パスから解決した FS でプロパティを開くべき"
+            "the properties must be opened with the FS resolved from the argument path"
         );
         assert!(
             shown_properties(&local_fs).is_empty(),
-            "ローカル FS を引いてはならない: {:?}",
+            "the local FS must not be picked: {:?}",
             local_fs.get_calls()
         );
     }
 
-    // ─── 相対シフト（#1465） ──────────────────────────────────────────────
+    // ─── Relative shift (#1465) ──────────────────────────────────────────────
 
-    /// ローカル時刻から `SystemTime` を作る。
+    /// Makes a `SystemTime` from a local time.
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> std::time::SystemTime {
         use chrono::TimeZone;
         chrono::Local
             .with_ymd_and_hms(y, mo, d, h, mi, s)
             .single()
-            .expect("基準日時を作れない")
+            .expect("cannot make the reference timestamp")
             .into()
     }
 
-    /// `SystemTime` をローカルの年月日時分秒へ戻す（比較用）。
+    /// Converts a `SystemTime` back to local year/month/day/hour/minute/second (for comparison).
     fn parts(t: std::time::SystemTime) -> (i32, u32, u32, u32, u32, u32) {
         use chrono::{Datelike, Timelike};
         let dt: chrono::DateTime<chrono::Local> = t.into();
@@ -1488,7 +1588,8 @@ mod tests {
         )
     }
 
-    /// 更新日時を持つ項目（`ModifiedOnly` の FS では、これが旧日時の唯一の供給元）。
+    /// An item that has a modified timestamp (for a `ModifiedOnly` FS, this is the only source of
+    /// the old timestamp).
     fn item_modified_at(name: &str, path: &str, modified: std::time::SystemTime) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -1500,7 +1601,7 @@ mod tests {
         )
     }
 
-    /// 更新日時だけを変更する指定。
+    /// A specification that changes only the modified timestamp.
     fn modified_only() -> crate::domain::file_system::TimestampKinds {
         TimestampKinds {
             modified: true,
@@ -1508,7 +1609,7 @@ mod tests {
         }
     }
 
-    /// 相対シフトを投入できる状態（ジョブマネージャー付き）と FS を作る。
+    /// Makes a state in which a relative shift can be submitted (with a job manager) and an FS.
     fn state_for_shift() -> (WindowState, Arc<MockFileSystem>) {
         let fs = Arc::new(
             MockFileSystem::new(vec!["C:\\dir\\a.txt", "C:\\dir\\b.txt"])
@@ -1521,7 +1622,8 @@ mod tests {
         (state, fs)
     }
 
-    /// 投入した一括変更の内訳（Undo 用に控えた旧日時と新日時）を取り出す。
+    /// Extracts the breakdown of the bulk change that was submitted (the old timestamps noted for
+    /// the Undo, and the new ones).
     fn submitted_timestamp_items(
         state: &WindowState,
     ) -> Vec<(PathBuf, FileTimestamps, FileTimestamps)> {
@@ -1545,11 +1647,13 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// #1465: 相対シフトの新日時は**項目ごとにその項目の旧日時から**求める。
+    /// #1465: The new timestamps of a relative shift are obtained **per item, from that item's
+    /// own old timestamp**.
     ///
-    /// 絶対指定は全項目へ同じ値を配れるが、相対シフトで同じことをすると（例えばフォーカス行の
-    /// 日時を全員に配ると）、選択した全ファイルの日時が 1 つに揃ってしまう——時計ズレ補正が
-    /// 壊すのは、まさに残したいはずの撮影順序になる。
+    /// An absolute specification can hand the same value to every item, but doing the same with a
+    /// relative shift (for example handing the focused row's timestamp to everyone) would make the
+    /// timestamps of all selected files the same — what a clock-drift correction would break is
+    /// exactly the shooting order that is supposed to be preserved.
     #[test]
     fn a_relative_shift_starts_from_each_item_own_timestamp() {
         let (mut state, fs) = state_for_shift();
@@ -1564,44 +1668,50 @@ mod tests {
             items,
             TimestampChangeSpec::Relative {
                 kinds: modified_only(),
-                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("読める"),
+                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("parseable"),
             },
             null_window(),
         );
 
         let submitted = submitted_timestamp_items(&state);
-        assert_eq!(submitted.len(), 2, "2 件とも投入されるべき");
+        assert_eq!(submitted.len(), 2, "both items must be submitted");
         assert_eq!(
             submitted
                 .iter()
-                .map(|(path, _, new)| (path.clone(), parts(new.modified.expect("新日時が無い"))))
+                .map(|(path, _, new)| (
+                    path.clone(),
+                    parts(new.modified.expect("no new timestamp"))
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 (PathBuf::from("C:\\dir\\a.txt"), (2026, 8, 29, 10, 0, 0)),
                 (PathBuf::from("C:\\dir\\b.txt"), (2020, 2, 28, 23, 30, 0)),
             ],
-            "各項目の旧日時から 1 日戻した値になっていない"
+            "each item is not the value one day back from its own old timestamp"
         );
         assert_eq!(
             submitted[0].1.modified.map(parts),
             Some((2026, 8, 30, 10, 0, 0)),
-            "旧日時は控えたまま（Undo はこれを書き戻す）"
+            "the old timestamp stays noted (the Undo writes this back)"
         );
     }
 
-    /// #1465: 元の日時を求められない項目は**その項目ごと**外し、投入は残りだけで続ける。
+    /// #1465: An item whose original timestamp cannot be obtained is dropped **as a whole item**,
+    /// and the submission continues with the rest only.
     ///
-    /// 種別ごとに落とすと「チェックしたのに動かなかった日時」が黙って残る（#1621 が嫌った
-    /// 黙った no-op と同じ形）。一方で、ツリー（#1527）のように「1 件でも欠けたら始めない」には
-    /// しない——リスト入口は対象が複数あるので、旧日時を取れた項目まで巻き込んで止めるのは
-    /// 行き過ぎになる（#1621 の可逆性判定と同じ按分）。件数はトーストで知らせる。
+    /// Dropping per kind would silently leave "a timestamp that was checked but did not move" (the
+    /// same form as the silent no-op that #1621 disliked). On the other hand it does not "refuse
+    /// to start if even one is missing" as the tree (#1527) does — the list entry point has
+    /// several targets, so stopping everything, dragging in even the items whose old timestamp
+    /// could be obtained, would go too far (the same apportionment as the reversibility check of
+    /// #1621). The count is reported in a toast.
     #[test]
     fn an_item_without_a_readable_timestamp_is_left_out_of_the_shift() {
         let (mut state, fs) = state_for_shift();
         let items = vec![
             item_modified_at("a.txt", "C:\\dir\\a.txt", at(2026, 8, 30, 10, 0, 0)),
-            // `ModifiedOnly` の FS は `read_timestamps` を持たないので、`last_modified` の
-            // 無い項目には旧日時の供給元が 1 つも無い。
+            // A `ModifiedOnly` FS has no `read_timestamps`, so an item without `last_modified` has
+            // no source of the old timestamp at all.
             file_item("b.txt", "C:\\dir\\b.txt"),
         ];
 
@@ -1611,7 +1721,7 @@ mod tests {
             items,
             TimestampChangeSpec::Relative {
                 kinds: modified_only(),
-                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("読める"),
+                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("parseable"),
             },
             null_window(),
         );
@@ -1623,14 +1733,16 @@ mod tests {
                 .map(|(p, _, _)| p.clone())
                 .collect::<Vec<_>>(),
             vec![PathBuf::from("C:\\dir\\a.txt")],
-            "旧日時を取れない項目を投入してはならない"
+            "an item whose old timestamp cannot be obtained must not be submitted"
         );
     }
 
-    /// #1465: 1 件も基準を取れなければジョブを投入しない（履歴も残さない）。
+    /// #1465: If not even one reference can be obtained, no job is submitted (and no history is
+    /// left either).
     ///
-    /// 空の `entries` を投げても `request_update_timestamps` は `None` を返すが、その手前で
-    /// 止めておかないと「何も起きないのに操作が 1 つ進んだ」ように見える。
+    /// Even if an empty `entries` were thrown, `request_update_timestamps` would return `None`,
+    /// but unless it is stopped before that, it would look as if "nothing happened yet an
+    /// operation advanced by one".
     #[test]
     fn a_shift_with_no_readable_item_submits_nothing() {
         let (mut state, fs) = state_for_shift();
@@ -1641,19 +1753,20 @@ mod tests {
             vec![file_item("a.txt", "C:\\dir\\a.txt")],
             TimestampChangeSpec::Relative {
                 kinds: modified_only(),
-                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("読める"),
+                shift: TimestampShift::parse("-0:0:1 0:0:0").expect("parseable"),
             },
             null_window(),
         );
 
-        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブを投入している");
+        assert_eq!(state.ui.processing_tasks_count, 0, "a job was submitted");
         assert!(
             submitted_timestamp_items(&state).is_empty(),
-            "履歴へ載せてはならない"
+            "nothing may be put into the history"
         );
     }
 
-    /// #1465: 量が 0 の相対シフトは、種別を 1 つもチェックしていない絶対指定と同じ扱い。
+    /// #1465: A relative shift of amount 0 is treated the same as an absolute specification with
+    /// no kind checked.
     #[test]
     fn a_zero_shift_submits_nothing() {
         let (mut state, fs) = state_for_shift();
@@ -1668,15 +1781,16 @@ mod tests {
             )],
             TimestampChangeSpec::Relative {
                 kinds: modified_only(),
-                shift: TimestampShift::parse("0:0:0 0:0:0").expect("読める"),
+                shift: TimestampShift::parse("0:0:0 0:0:0").expect("parseable"),
             },
             null_window(),
         );
 
-        assert_eq!(state.ui.processing_tasks_count, 0, "ジョブを投入している");
+        assert_eq!(state.ui.processing_tasks_count, 0, "a job was submitted");
     }
 
-    /// #1465: 絶対指定は従来どおり**全項目へ同じ新日時**を配る（非回帰）。
+    /// #1465: An absolute specification still hands **the same new timestamp to every item**, as
+    /// before (non-regression).
     #[test]
     fn an_absolute_specification_still_gives_every_item_the_same_value() {
         let (mut state, fs) = state_for_shift();
@@ -1703,16 +1817,19 @@ mod tests {
             assert_eq!(
                 new.modified,
                 Some(target),
-                "{} に別の値が配られた",
+                "a different value was handed to {}",
                 path.display()
             );
         }
     }
 
-    /// #1465: シフトの全か無か。変更する種別のうち 1 つでも基準が無ければ項目ごと外す。
+    /// #1465: A shift is all-or-nothing. If even one of the kinds being changed has no basis, the
+    /// whole item is dropped.
     ///
-    /// 種別ごとに落とすと「作成日時だけずれて更新日時は元のまま」という中途半端な結果が
-    /// 黙って残る。表現できる範囲を外れる結果も同じ扱いで、書けても直せない日時を作らない。
+    /// Dropping per kind would silently leave a half-done result such as "only the created
+    /// timestamp shifted and the modified one is as it was". A result outside the representable
+    /// range is treated the same way, so that no timestamp is made that can be written but not
+    /// fixed.
     #[test]
     fn a_shift_is_all_or_nothing_within_one_item() {
         let both = TimestampKinds {
@@ -1720,7 +1837,7 @@ mod tests {
             modified: true,
             ..Default::default()
         };
-        let one_day = TimestampShift::parse("0:0:1 0:0:0").expect("読める");
+        let one_day = TimestampShift::parse("0:0:1 0:0:0").expect("parseable");
         let old_both = FileTimestamps {
             created: Some(at(2026, 8, 30, 9, 0, 0)),
             modified: Some(at(2026, 8, 30, 10, 0, 0)),
@@ -1728,7 +1845,7 @@ mod tests {
         };
 
         let shifted = FilePropertiesController::shifted_timestamps(&old_both, both, &one_day)
-            .expect("両方に基準があるので求まる");
+            .expect("both have a basis, so it can be obtained");
         assert_eq!(
             (
                 shifted.created.map(parts),
@@ -1740,7 +1857,7 @@ mod tests {
                 Some((2026, 8, 31, 10, 0, 0)),
                 None
             ),
-            "チェックした種別だけをずらすべき"
+            "only the checked kinds must be shifted"
         );
 
         let missing_created = FileTimestamps {
@@ -1750,20 +1867,20 @@ mod tests {
         assert!(
             FilePropertiesController::shifted_timestamps(&missing_created, both, &one_day)
                 .is_none(),
-            "作成日時の基準が無いのに更新日時だけずらしてはならない"
+            "only the modified timestamp must not be shifted when the created one has no basis"
         );
 
-        let out_of_range = TimestampShift::parse("9999:0:0 0:0:0").expect("読める");
+        let out_of_range = TimestampShift::parse("9999:0:0 0:0:0").expect("parseable");
         assert!(
             FilePropertiesController::shifted_timestamps(&old_both, both, &out_of_range).is_none(),
-            "表現できる範囲を外れる結果を投入してはならない"
+            "a result outside the representable range must not be submitted"
         );
     }
 
-    // ===== ブロックの解除（#1373）=====
+    // ===== Unblock (#1373) =====
 
-    /// 解除に対応する FS を据え、ジョブ投入まで見られる状態を作る。戻り値は
-    /// `(state, ペイン FS, ダイアログ)`。
+    /// Sets up an FS that supports unblocking and makes a state in which the job submission can be
+    /// observed. The return value is `(state, pane FS, dialog)`.
     fn state_for_unblock(
         paths: Vec<&str>,
     ) -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogService>) {
@@ -1786,8 +1903,9 @@ mod tests {
         )
     }
 
-    /// 非対応 FS（`supports_zone_identifier_removal() == false`）ではジョブを起こさず、確認も
-    /// 出さない。トーストで返るだけ（`toast_manager` 未設定のテストでは無音）。
+    /// For an unsupported FS (`supports_zone_identifier_removal() == false`), no job is started
+    /// and no confirmation is shown either. It just returns with a toast (silent in a test where
+    /// `toast_manager` is unset).
     #[test]
     fn unblock_on_unsupported_fs_submits_no_job_and_asks_nothing() {
         let fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
@@ -1803,14 +1921,15 @@ mod tests {
 
         assert!(
             state.ui.pending_unblock.is_empty(),
-            "非対応 FS でジョブを起こしてはならない"
+            "no job may be started on an unsupported FS"
         );
         assert_eq!(state.ui.processing_tasks_count, 0);
         assert!(dialogs.confirm_calls.lock().unwrap().is_empty());
     }
 
-    /// ファイルだけの選択は**無確認で**投入する（Explorer の「許可する」も確認しない）。
-    /// 投入の記帳（`pending_unblock` の控え・処理中カウント）が揃うこと。
+    /// A selection of only files is submitted **without confirmation** (Explorer's "Unblock" does
+    /// not confirm either). The submission bookkeeping (the note in `pending_unblock`, the
+    /// processing count) must be complete.
     #[test]
     fn unblock_with_only_files_submits_without_confirm() {
         let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\a.txt"]);
@@ -1822,21 +1941,22 @@ mod tests {
 
         assert!(
             dialogs.confirm_calls.lock().unwrap().is_empty(),
-            "ファイルだけの選択で確認を出してはならない"
+            "no confirmation may be shown for a selection of only files"
         );
         assert_eq!(
             state.ui.pending_unblock.len(),
             1,
-            "件数カウンターが控えられていない"
+            "the count counter was not noted"
         );
         assert_eq!(state.ui.processing_tasks_count, 1);
         assert!(
             state.ui.undo.pending.is_empty(),
-            "不可逆な操作なので Undo 文脈を登録してはならない"
+            "it is irreversible, so no Undo context may be registered"
         );
     }
 
-    /// フォルダーが含まれる選択は確認を挟み、「いいえ」なら何も投入しない。
+    /// A selection that includes a folder goes through a confirmation, and on "No" nothing is
+    /// submitted.
     #[test]
     fn unblock_with_a_folder_asks_first_and_cancel_submits_nothing() {
         let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\sub"]);
@@ -1850,13 +1970,13 @@ mod tests {
         assert_eq!(
             dialogs.confirm_calls.lock().unwrap().len(),
             1,
-            "フォルダーを含む選択では確認を 1 回出すこと"
+            "a selection that includes a folder must show the confirmation once"
         );
         assert!(state.ui.pending_unblock.is_empty());
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
 
-    /// フォルダーが含まれる選択で「はい」なら、確認のあとに投入される。
+    /// For a selection that includes a folder, on "Yes" it is submitted after the confirmation.
     #[test]
     fn unblock_with_a_folder_submits_after_confirmation() {
         let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\sub"]);
@@ -1872,8 +1992,9 @@ mod tests {
         assert_eq!(state.ui.processing_tasks_count, 1);
     }
 
-    /// `..` にカーソルがあるときは対象にしない（`collect_targets` の入口ガード、#1113 と同型）。
-    /// 通すと**カレントの親フォルダー**の配下を丸ごと再帰することになる。
+    /// When the cursor is on `..` it is not a target (the entry guard of `collect_targets`, the
+    /// same kind as #1113). Letting it through would recurse over everything under **the current
+    /// folder's parent**.
     #[test]
     fn unblock_ignores_parent_dir_entry() {
         let (mut state, _fs, dialogs) = state_for_unblock(vec![]);
@@ -1888,9 +2009,10 @@ mod tests {
         assert_eq!(state.ui.processing_tasks_count, 0);
     }
 
-    // ---- collect_targets（#2181）----
+    // ---- collect_targets (#2181) ----
 
-    /// 範囲外の `pane_index` は `None`（添字で引いていた頃は index out of bounds で panic）。
+    /// An out-of-range `pane_index` is `None` (when it was looked up by index, it panicked with
+    /// index out of bounds).
     #[test]
     fn collect_targets_is_none_for_an_out_of_range_pane() {
         let fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
@@ -1901,10 +2023,12 @@ mod tests {
         assert!(FilePropertiesController::collect_targets(&state, 1).is_none());
     }
 
-    /// `Some` 側は従来どおり——そのペインの現在 FS と選択項目（フォーカス行フォールバック）。
+    /// The `Some` side is as before — that pane's current FS and the selected items (the
+    /// focus-row fallback).
     ///
-    /// ペインの FS と `services.file_system` を別物にしておく（`state_with_distinct_local_fs`）。
-    /// 同じ `Arc` だと、ローカル固定を返す退行（#1123 の形）でも通ってしまう。
+    /// The pane's FS and `services.file_system` are made different things
+    /// (`state_with_distinct_local_fs`). With the same `Arc`, even a regression that returns the
+    /// fixed local FS (the form of #1123) would pass.
     #[test]
     fn collect_targets_keeps_the_pane_fs_and_targets() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![r"C:\dir\a.txt"]));
@@ -1912,15 +2036,15 @@ mod tests {
         focus_single_item(&mut state, file_item("a.txt", r"C:\dir\a.txt"));
 
         let (got_fs, items) =
-            FilePropertiesController::collect_targets(&state, 0).expect("範囲内のペインは Some");
+            FilePropertiesController::collect_targets(&state, 0).expect("an in-range pane is Some");
 
         assert!(
             std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&pane_fs)),
-            "ペインの現在 FS を返すこと"
+            "it must return the pane's current FS"
         );
         assert!(
             !std::ptr::addr_eq(Arc::as_ptr(&got_fs), Arc::as_ptr(&local_fs)),
-            "services.file_system（ローカル固定）を返してはならない"
+            "it must not return services.file_system (fixed to local)"
         );
         assert_eq!(
             items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
@@ -1928,8 +2052,8 @@ mod tests {
         );
     }
 
-    /// 呼び出し元は `None` を「対象なし」へ畳む——確認もジョブも起こさない。
-    /// 添字で引いていた頃は入口ごと panic していた。
+    /// The caller folds `None` into "no target" — neither a confirmation nor a job is started.
+    /// When it was looked up by index, the whole entry point panicked.
     #[test]
     fn unblock_with_an_out_of_range_pane_does_nothing() {
         let (mut state, _fs, dialogs) = state_for_unblock(vec![r"C:\dir\a.txt"]);

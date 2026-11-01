@@ -1,33 +1,40 @@
-//! 似た名前のフォルダーへの自動仕分けコピー / 移動（#1368, あふw の SimilarCopy 由来）の
-//! コマンド本体。
+//! The command body of auto-sorting copy / move into similarly named folders (#1368; derived from
+//! AFxW's SimilarCopy).
 //!
-//! 流れ（除外してコピー / 移動 #1406 と同じ「押した時点で確定 → 投函 → ダイアログ → 投入」）:
+//! The flow (the same "fixed when the key is pressed → post → dialog → submit" as copy / move
+//! excluding patterns, #1406):
 //!
-//! 1. [`handle_similar_sort`](FileOperationController::handle_similar_sort) — 対象（一覧の選択）・
-//!    候補のフォルダー（走査対象ごと）・宛先を押した時点で確定させ、
-//!    [`ModalDialogKind::SimilarSort`] を投函する。
-//! 2. [`open_similar_sort`](FileOperationController::open_similar_sort)（配送先）— プレビューを開く。
-//! 3. [`finish_similar_sort`](FileOperationController::finish_similar_sort) — 確定した行に仕分け先の
-//!    サブフォルダー（[`TransferSource::rel_dir`]）を載せ、**通常の転送の合流点**
-//!    （[`FileOperationController::submit_transfer`]）へ渡す。
+//! 1. [`handle_similar_sort`](FileOperationController::handle_similar_sort) — fixes the targets
+//!    (the list's selection), the candidate folders (per scan target) and the destinations at the
+//!    moment of the key press, and posts [`ModalDialogKind::SimilarSort`].
+//! 2. [`open_similar_sort`](FileOperationController::open_similar_sort) (the delivery target) —
+//!    opens the preview.
+//! 3. [`finish_similar_sort`](FileOperationController::finish_similar_sort) — puts the sort
+//!    destination's subfolder ([`TransferSource::rel_dir`]) on the confirmed rows and hands them
+//!    to the **merge point of an ordinary transfer**
+//!    ([`FileOperationController::submit_transfer`]).
 //!
-//! # 1 回の転送に載せる
+//! # Carried in one transfer
 //!
-//! 宛先は走査対象のフォルダーそのもので、各項目は `rel_dir = [仕分け先の名前]` を持つ——階層を
-//! 保ったコピー / 移動（#1645）と同じ運び方。宛先ごとに転送を分けると、1 回の仕分けが Undo の
-//! 記録を仕分け先の数だけ積み、`Z` を N 回要求する（[`OperationRecord::Duplicate`] の doc が
-//! 退けた形）。配置は `PendingTransfer::from_sources` が項目ごとに記録へ残すので、Redo も同じ
-//! 仕分けをやり直す。
+//! The destination is the scan target folder itself, and each item has
+//! `rel_dir = [name of the sort destination]` — carried the same way as the
+//! hierarchy-preserving copy / move (#1645). If the transfer were split per destination, one sort
+//! would stack as many Undo records as there are sort destinations and require `Z` N times (the
+//! form that the doc of [`OperationRecord::Duplicate`] rejected). The placement is recorded per
+//! item by `PendingTransfer::from_sources`, so the Redo repeats the same sort.
 //!
-//! 合流点を通すので、操作前の確認（#1484）・無人モード（#1448）・タグ追従（#1319）・完了一覧
-//! （#1904）はそのまま効く。プレビューで確定しても、`before_move` / `before_copy` を有効にした
-//! 利用者にはもう一度訊く——確認の設定は入口ごとに意味を変えない（#1484 が合流点へ置いた理由）。
+//! Because it goes through the merge point, the pre-operation confirmation (#1484), unattended
+//! mode (#1448), tag following (#1319) and the completion list (#1904) all take effect as they
+//! are. Even after the preview is confirmed, a user who enabled `before_move` / `before_copy` is
+//! asked once more — the confirmation setting does not change meaning per entry point (the reason
+//! #1484 put it at the merge point).
 //!
-//! # 候補は一覧の表示行から採る
+//! # Candidates are taken from the displayed rows of the list
 //!
-//! 走査対象は「このフォルダー」と「反対側のペインのフォルダー」で、どちらもペインが既に
-//! 列挙している表示行（[`Pane::listed_folders`]）から候補を採る。UI スレッドで FS を列挙
-//! しない（SMB で数十秒止まりうる）。
+//! The scan targets are "this folder" and "the opposite pane's folder", and in both cases the
+//! candidates are taken from the displayed rows the pane has already enumerated
+//! ([`Pane::listed_folders`]). The UI thread does not enumerate the FS (it can stall for tens of
+//! seconds on SMB).
 //!
 //! [`OperationRecord::Duplicate`]: crate::presentation::windows::window_state::undo_controller::OperationRecord::Duplicate
 //! [`Pane::listed_folders`]: crate::presentation::components::pane::Pane::listed_folders
@@ -52,58 +59,63 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
-/// プレビューへ連れていく材料（押した時点で確定させたもの）。
+/// The material carried to the preview (fixed at the moment of the key press).
 ///
-/// **配送先は何も引き直さない**——モーダル中もナビゲーションや監視イベントは配送されるので、
-/// 閉じた後に選択や宛先を取り直すと、プレビューで見た内容と違う転送になる
-/// （[`FileOperationController::confirm_transfer_and_submit`] と同じ規約）。
+/// **The delivery target looks nothing up again** — navigation and watch events are still
+/// delivered during the modal, so re-taking the selection or the destination after it closes
+/// would give a transfer different from what the preview showed (the same convention as
+/// [`FileOperationController::confirm_transfer_and_submit`]).
 pub struct SimilarSortModal {
     pub(super) request: SimilarSortRequest,
-    /// `request.items` と同順・同数。
+    /// In the same order and of the same length as `request.items`.
     pub(super) sources: Vec<TransferSource>,
     pub(super) tag_keys: TagSourceKeys,
     pub(super) undo_src_dir: Option<PathBuf>,
-    /// `request.targets` と同順・同数。
+    /// In the same order and of the same length as `request.targets`.
     pub(super) dests: Vec<SortDest>,
 }
 
-/// 走査対象の宛先（そのフォルダー自身）。
+/// The destination of a scan target (that folder itself).
 pub(super) struct SortDest {
     pub(super) path: VirtualPath,
     pub(super) fs: Arc<dyn FileSystem>,
 }
 
-/// 仕分けの対象・候補にできる一覧か。
+/// Whether the listing can be a sort target / source of candidates.
 ///
-/// 断るのは、行が「その場所の直下」を表さない一覧——合成ビュー（検索結果・タグ集約）・
-/// 横断集約一覧（`pinned://` 等）・Shell 一覧（ごみ箱を含む）。検索結果のフォルダー行は任意の
-/// 深さにあり、カレント（`search:`）の下に `rel_dir` を継いでも実体の場所にならない。
+/// It refuses listings whose rows do not represent "directly under that place" — synthetic views
+/// (search results, tag aggregation), cross-FS aggregated listings (`pinned://` etc.) and Shell
+/// listings (including the Recycle Bin). A folder row of search results can be at any depth, and
+/// even if `rel_dir` is appended under the current folder (`search:`) it does not become a real
+/// location.
 fn sortable_listing(path: &VirtualPath) -> bool {
     !path.is_synthetic_view()
         && !crate::application::navigator::is_cross_fs_listing(path)
         && !path.is_shell()
 }
 
-/// 候補にしてはいけないフォルダーの添字。
+/// The indices of the folders that must not be candidates.
 ///
-/// 行き先が次のどれかになる候補を落とす——プレビューでは最高一致に見えるので、利用者が
-/// 止める手掛かりが無い:
+/// Drops the candidates whose destination would be one of the following — the preview shows them
+/// as the best match, so the user has no clue to stop it:
 ///
-/// - **選んだ項目そのもの**（自分の中へは運べない）。
-/// - **選んだフォルダーの配下**（自分の配下への移動 / コピー。ローカルはシェルが拒否するが、
-///   ストリーミングで運ぶ FS が拒否する保証は無い）。
-/// - **出所の今いるフォルダー**（反対側のペインが親を開いているとき。運んでも動かない転送に
-///   なり、衝突の方針しだいで自分自身への上書きになる）。通常の転送では
-///   `is_redundant_transfer` が落とす形だが、あちらは全項目の一致でしか判定しないので、行ごとに
-///   ここで落とす。
-/// - **同じ名前が複数あるフォルダー**（Google Drive など同名を許す FS）。運ぶときは名前で
-///   宛先を引き直す（`ensure_dest_subdir`）ので、プレビューで見た方へ入る保証が無い。
+/// - **The selected item itself** (it cannot be carried into itself).
+/// - **Under a selected folder** (a move / copy into its own subtree. Locally the shell refuses
+///   it, but there is no guarantee that an FS that carries by streaming refuses it).
+/// - **The folder the source currently sits in** (when the opposite pane has the parent open. The
+///   transfer would not move anything, and depending on the conflict policy it would overwrite the
+///   item with itself). An ordinary transfer has `is_redundant_transfer` drop this form, but that
+///   judges only when all items match, so it is dropped here row by row.
+/// - **A folder whose name appears more than once** (an FS that allows duplicate names, such as
+///   Google Drive). On carrying, the destination is looked up again by name
+///   (`ensure_dest_subdir`), so there is no guarantee that it goes into the one seen in the
+///   preview.
 ///
-/// 最初の 3 つ（パスの比較）は **`same_store` のときだけ**行う。一覧の行が持つ `FileItem::path`
-/// は保存先の中のパスでしかなく、別の保存先どうしでも綴りが一致しうる——SFTP / FTP はホストを
-/// 含まない `/work/ABC` を返すので、host-a の出所と host-b のフォルダーを比べると、正当な
-/// 仕分け先を「今いる場所」と誤って落とす（PR#2729 レビュー P2）。同名の除外は保存先に
-/// 関係なく要る。
+/// The first three (path comparisons) are done **only when `same_store`**. `FileItem::path` held
+/// by a list row is merely a path inside its store, and the spellings can coincide between
+/// different stores — SFTP / FTP return `/work/ABC` without the host, so comparing a source on
+/// host-a with a folder on host-b would wrongly drop a legitimate sort destination as "the place
+/// it is in now" (PR#2729 review P2). Dropping same names is needed regardless of the store.
 fn unreachable_candidates(
     folders: &[crate::domain::FileItem],
     selected: &[crate::domain::FileItem],
@@ -126,14 +138,17 @@ fn unreachable_candidates(
 }
 
 impl FileOperationController {
-    /// `sort-similar` の入口。
+    /// The entry point of `sort-similar`.
     ///
-    /// 断る順は転送の入口（`transfer_paths_inner`）に揃える: 空の選択は黙って戻り、ルートは
-    /// 「転送できません」、出所を組めなければ合流点（#2115）の文言。仕分けに固有の門番
-    /// （ツリー起点・場所・候補なし）はトーストで伝える。
+    /// The order of refusals matches the transfer entry point (`transfer_paths_inner`): an empty
+    /// selection returns silently, a root gets "Drives and cloud service roots cannot be copied or
+    /// moved", and if the sources cannot be built, the wording of the merge point (#2115) is used.
+    /// The gatekeepers specific to sorting (tree origin, location, no candidates) are reported in
+    /// a toast.
     pub fn handle_similar_sort(state: &mut WindowState, window: HWND) {
-        // 候補は一覧から採るので、対象も一覧の選択に限る。ツリーのノードを出所にすると、
-        // 「どのフォルダーの直下へ仕分けるか」が利用者の見ている場所とずれる。
+        // The candidates are taken from the list, so the targets are limited to the list's
+        // selection too. If a tree node were the source, "directly under which folder to sort"
+        // would drift from the place the user is looking at.
         if state.ui.layout_state.last_focused_pane == FocusedPane::TreeView {
             Self::warn_and_restore(state, crate::fl!("toast-similar-sort-tree"));
             return;
@@ -160,9 +175,10 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        // 保持フィルター（#2229）は付ける——メニューから選ぶコピー / 移動の入口で、F5 / F6 と
-        // 同じく「見えているものだけ」を運ぶ（候補も表示行から採っている）。マスク付きなら
-        // 合流点が設定に関わらず確認する。
+        // The held filter (#2229) is applied — this is a copy / move entry point chosen from the
+        // menu, and like F5 / F6 it carries "only what is visible" (the candidates are taken from
+        // the displayed rows too). If there is a mask, the merge point confirms regardless of the
+        // setting.
         let (sources, tag_keys) = match Self::selection_transfer_sources_scoped_with_tag_keys(
             state,
             TransferPlacement::Flat,
@@ -173,11 +189,12 @@ impl FileOperationController {
                 return;
             }
         };
-        // 出所は一覧の選択（`pane_selection_entries`）から同じ順で組まれる。数が合わなければ
-        // 行と出所を結べないので、黙って別の項目を運ぶより断る。
+        // The sources are built in the same order from the list's selection
+        // (`pane_selection_entries`). If the counts differ, rows and sources cannot be tied
+        // together, so refuse rather than silently carry a different item.
         if sources.len() != items.len() {
             log::error!(
-                "自動仕分け: 選択 {} 件に対して出所 {} 件",
+                "Auto-sort: {} selected items but {} sources",
                 items.len(),
                 sources.len()
             );
@@ -197,7 +214,7 @@ impl FileOperationController {
             Self::warn_and_restore(state, crate::fl!("toast-similar-sort-no-folders"));
             return;
         }
-        // どの走査対象でも 1 件も候補が無いなら、開いても実行できないプレビューになる。
+        // If no scan target has even one candidate, the preview would open but could not be run.
         let any_candidate = targets.iter().any(|t| {
             plan_sort(&sort_items, &t.folders, &t.excluded)
                 .iter()
@@ -207,8 +224,9 @@ impl FileOperationController {
             Self::warn_and_restore(state, crate::fl!("toast-similar-sort-no-candidates"));
             return;
         }
-        // 出所から消せない選択はコピーだけを選ばせる（転送の入口が移動を断るのと同じ 2 つ:
-        // 同期フォルダーのルート #2440、読み取り専用の場所からの移動 #1328）。
+        // A selection that cannot be removed from its source lets the user choose copy only (the
+        // same two cases in which the transfer entry point refuses a move: a synced-folder root
+        // #2440, and a move from a read-only location #1328).
         let move_allowed = !Self::synced_root_selection(state)
             && sources.iter().all(|s| s.fs.as_writable().is_some());
         let undo_src_dir = Self::selection_src_parent(state);
@@ -230,8 +248,8 @@ impl FileOperationController {
         );
     }
 
-    /// 走査対象（このフォルダー、反対側のペインのフォルダー）と、その宛先。候補のフォルダーが
-    /// 1 つも無い対象は並べない。
+    /// The scan targets (this folder, the opposite pane's folder) and their destinations. A target
+    /// with no candidate folder at all is not listed.
     fn similar_sort_targets(
         state: &WindowState,
         active_index: usize,
@@ -244,7 +262,7 @@ impl FileOperationController {
 
         let folders = panes[active_index].listed_folders();
         if !folders.is_empty() {
-            // 出所と同じペインの一覧なので、保存先は必ず同じ。
+            // This is the listing of the same pane as the source, so the store is always the same.
             let excluded = unreachable_candidates(&folders, selected, true);
             targets.push(SimilarSortTarget {
                 label: crate::fl!(
@@ -267,8 +285,10 @@ impl FileOperationController {
             if opposite != current && sortable_listing(opposite) {
                 let folders = panes[opposite_index].listed_folders();
                 if !folders.is_empty() {
-                    // 反対側が出所の親や選んだフォルダーの中を開いていることがある（PR 前の
-                    // セルフレビュー）。同じ規則で落とさないと、今いる場所や自分の配下へ運ぶ。
+                    // The opposite side may have the source's parent or the inside of a selected
+                    // folder open (self-review before the PR). Without dropping them by the same
+                    // rule, items would be carried into the place they are in now or into their
+                    // own subtree.
                     let same_store = crate::domain::file_system::is_same_store(
                         panes[active_index].get_current_fs().as_ref(),
                         panes[opposite_index].get_current_fs().as_ref(),
@@ -293,33 +313,34 @@ impl FileOperationController {
         (targets, dests)
     }
 
-    /// 自動仕分けのプレビュー（[`ModalDialogKind::SimilarSort`] の配送先）。
+    /// The preview of the auto-sort (the delivery target of [`ModalDialogKind::SimilarSort`]).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）。門番は [`Self::handle_similar_sort`] で済んでいる。
+    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper has already run
+    /// in [`Self::handle_similar_sort`].
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call it from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn open_similar_sort(window: HWND, modal: SimilarSortModal) {
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         let dialog_service = state.services.dialog_service.clone();
         let font = state.ui.theme_state.ui_font.unwrap_or_default();
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. During the modal: zero borrows of `WindowState` ---
         let choice = dialog_service.show_similar_sort_dialog(window, &modal.request, font);
 
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         Self::finish_similar_sort(state, window, modal, choice);
     }
 
-    /// プレビューを閉じた後（[`Self::open_similar_sort`] の 3 区間目）。`choice` が `None`
-    /// （キャンセル）なら何も運ばない。
+    /// After the preview closes (segment 3 of [`Self::open_similar_sort`]). If `choice` is `None`
+    /// (canceled), nothing is carried.
     pub(super) fn finish_similar_sort(
         state: &mut WindowState,
         window: HWND,
@@ -344,7 +365,8 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         };
-        // ダイアログは移動を選べないときコピーしか並べないが、確定値の側でも縛る。
+        // When a move cannot be chosen the dialog lists only copy, but the confirmed value is
+        // bound here as well.
         let is_move = choice.is_move && request.move_allowed;
         let picked: Vec<TransferSource> = choice
             .rows
@@ -352,8 +374,9 @@ impl FileOperationController {
             .filter_map(|&(item, folder)| {
                 let source = sources.get(item)?.clone();
                 let name = target.folders.get(folder)?.clone();
-                // 照合（`similar_name`）も同じ判定で絞っているが、宛先の下に切る段なので
-                // 投入元でも確かめる（`with_rel_segments` は検査しない）。
+                // The check (`similar_name`) narrows by the same test, but this is the step that
+                // creates a folder under the destination, so it is verified at the submitting
+                // side too (`with_rel_segments` does not check).
                 if !crate::domain::fs_boundary_path::is_plain_child_name(&name) {
                     return None;
                 }
@@ -411,8 +434,9 @@ mod tests {
         )
     }
 
-    /// 反対側のペインが出所の親を開いている: 出所の今いるフォルダーは候補にならない
-    /// （そこへ運ぶと動かない転送・自分自身への上書きになる）。
+    /// The opposite pane has the source's parent open: the folder the source currently sits in is
+    /// not a candidate (carrying there would be a transfer that moves nothing, or an overwrite of
+    /// the item with itself).
     #[test]
     fn source_parent_is_not_a_candidate() {
         let folders = [
@@ -423,7 +447,8 @@ mod tests {
         assert_eq!(unreachable_candidates(&folders, &selected, true), vec![0]);
     }
 
-    /// 反対側のペインが選んだフォルダーの中を開いている: 配下のフォルダーは候補にならない。
+    /// The opposite pane has the inside of a selected folder open: folders under it are not
+    /// candidates.
     #[test]
     fn folder_under_selected_folder_is_not_a_candidate() {
         let folders = [
@@ -434,7 +459,8 @@ mod tests {
         assert_eq!(unreachable_candidates(&folders, &selected, true), vec![0]);
     }
 
-    /// 選んだフォルダー自身は候補にならない。名前が前方一致するだけの兄弟は落とさない。
+    /// The selected folder itself is not a candidate. A sibling whose name merely shares a prefix
+    /// is not dropped.
     #[test]
     fn selected_folder_itself_is_not_a_candidate() {
         let folders = [item(r"C:\a\ABC", true), item(r"C:\a\ABC2", true)];
@@ -442,8 +468,8 @@ mod tests {
         assert_eq!(unreachable_candidates(&folders, &selected, true), vec![0]);
     }
 
-    /// 別の保存先（SFTP の別ホストなど）では、パスの綴りが一致しても今いる場所とはみなさない。
-    /// 同名の除外だけは残る。
+    /// In a different store (another SFTP host, etc.), a path whose spelling matches is not
+    /// regarded as the place it is in now. Only the exclusion of same names remains.
     #[test]
     fn path_rules_apply_only_within_the_same_store() {
         let folders = [
@@ -462,7 +488,8 @@ mod tests {
         );
     }
 
-    /// 同じ名前が複数あるフォルダー（同名を許す FS）は、どちらへ入るか決まらないので候補にしない。
+    /// A folder whose name appears more than once (an FS that allows duplicate names) is not a
+    /// candidate, because which one it goes into is undetermined.
     #[test]
     fn duplicated_folder_names_are_not_candidates() {
         let folders = [

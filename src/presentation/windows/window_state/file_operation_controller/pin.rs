@@ -1,8 +1,10 @@
-//! 「ピン留め」セクション（#657）の追加/解除ハンドラー。
+//! Add/remove handlers for the "Pinned" section (#657).
 //!
-//! 登録フォルダー（[`folder_registration`](super::folder_registration)）と同型で、対象は
-//! `PinnedFolderManager`。追加/解除のたびに config へ即保存し、ピン留めセクションのノードだけ
-//! を差分追加/削除して即時反映する（ツリー全体の再構築は行わない＝展開状態・選択を保つ, #657）。
+//! The shape is the same as for bookmarks ([`folder_registration`](super::folder_registration)),
+//! and the target is `PinnedFolderManager`. Every add/remove is saved to the config immediately,
+//! and only the nodes of the Pinned section are added/removed incrementally, so the change shows
+//! at once (the whole tree is not rebuilt, i.e. the expansion state and the selection are kept,
+//! #657).
 
 use super::FileOperationController;
 use crate::presentation::windows::window_state::NavigationController;
@@ -12,9 +14,9 @@ use crate::presentation::windows::window_state::tree_controller::TreeController;
 use windows::Win32::Foundation::HWND;
 
 impl FileOperationController {
-    /// `^`（VK_OEM_7。US 配列の既定は `=`、#1529）: アクティブペインのカレントフォルダーを
-    /// ピン留めにトグル追加/解除する。
-    /// シェルパス・セクション疑似ルート（pinned:// 等）はピン留め対象外。
+    /// `^` (VK_OEM_7; the default on a US layout is `=`, #1529): toggles the active pane's current
+    /// folder in Pinned (adds or removes it).
+    /// Shell paths and section pseudo roots (pinned:// etc.) cannot be pinned.
     pub fn handle_toggle_pinned_folder(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
@@ -28,13 +30,14 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// 右クリック: リストビューで選択中のフォルダーをピン留めにトグル追加/解除する。
-    /// 選択がディレクトリでない場合や、対象がピン留め不可の場合は何もしない。
+    /// Right click: toggles the folder selected in the list view in Pinned (adds or removes it).
+    /// Nothing happens if the selection is not a directory or the target cannot be pinned.
     pub fn handle_toggle_pinned_item(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index();
 
-        // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
-        // メニューラベル判定（main_window_actions）と同一の導出で、表示と動作を一致させる。
+        // Canonical URL of the focused item (the ID mapping of pinned:// and GD/Box listings,
+        // #657 review). It uses the same derivation as the menu-label check (main_window_actions),
+        // so the display and the behavior agree.
         let Some(path_str) = NavigationController::focused_dir_canonical_url(state, active_idx)
         else {
             LayoutController::restore_focus(state);
@@ -44,7 +47,8 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// ツリーのピンノードを右クリック→「ピン留めを解除」。ノードの実体パス（正規 URL）で解除する。
+    /// Right-click a pin node in the tree, then "Remove Pin". Unpins by the node's real path
+    /// (canonical URL).
     pub fn handle_unpin_tree_node(state: &mut WindowState, _window: HWND) {
         let Some(node) = state
             .ui
@@ -61,27 +65,30 @@ impl FileOperationController {
         Self::unpin_paths(state, &[vpath.to_canonical_url()]);
     }
 
-    /// 指定パス群（正規 URL）のピン留めを解除し、解除できた件数を返す（#1755）。
+    /// Unpins the given paths (canonical URLs) and returns how many could be unpinned (#1755).
     ///
-    /// 解除の**唯一の実行点**。右クリックの「ピン留めを解除」・`^` のトグル・`pinned://` 一覧と
-    /// ツリーのピンノードの `Delete` が、いずれもここへ合流する。後始末（config 即保存・
-    /// ジャンプリスト・ツリー差分・一覧とホームの追従・トースト）は 1 つずつしか無い。
+    /// The **only execution point** of unpinning. The right-click "Remove Pin", the `^` toggle,
+    /// and `Delete` on the `pinned://` listing and on a pin node in the tree all merge here. There
+    /// is exactly one cleanup (immediate config save, jump list, tree diff, following of the
+    /// listings and Home, toast).
     ///
-    /// 実体には触れない。ピンは**登録レコード**で、参照先のフォルダーではない——Explorer の
-    /// クイックアクセスもピン項目に `削除` verb を持たず「ピン留めを外す」だけを出す（実測）。
+    /// The real entity is not touched. A pin is a **registration record**, not the folder it points
+    /// to — Explorer's Quick access likewise has no Delete verb on a pinned item and offers only
+    /// "Unpin from Quick access" (measurement).
     pub(super) fn unpin_paths(state: &mut WindowState, paths: &[String]) -> usize {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
             return 0;
         };
-        // 解除できたものだけを後始末の対象にする（既に消えているピンでツリーを触らない）。
+        // Only the pins that could be removed get the cleanup (do not touch the tree for a pin that
+        // is already gone).
         let removed: Vec<String> = paths.iter().filter(|p| mgr.remove(p)).cloned().collect();
         if removed.is_empty() {
             return 0;
         }
         persist_pins(state);
         publish_jump_list(state);
-        // ツリー全体を再構築せず、ピン留めセクションのノードだけ差分更新する
-        // （現在の選択・他セクションの展開状態を保つ, #657）。
+        // Do not rebuild the whole tree; update only the nodes of the Pinned section incrementally
+        // (this keeps the current selection and the expansion state of the other sections, #657).
         for path_str in &removed {
             TreeController::remove_pin_from_tree(state, path_str);
         }
@@ -90,15 +97,16 @@ impl FileOperationController {
         removed.len()
     }
 
-    /// ピン `path`（正規 URL）を、現在の並びで `slot` 番目の手前へ移す（#1899）。並びが
-    /// 変わったら `true`。
+    /// Moves the pin `path` (canonical URL) to just before position `slot` in the current order
+    /// (#1899). Returns `true` if the order changed.
     ///
-    /// 並べ替えの**唯一の実行点**。後始末（config 即保存・ジャンプリスト・ツリー差分・
-    /// `pinned://` 一覧とホームの追従）はピンの増減とまったく同じものを共有する——散らすと
-    /// 「ツリーだけ動いて config は古い」が入口ごとに再発する。
+    /// The **only execution point** of reordering. Its cleanup (immediate config save, jump list,
+    /// tree diff, following of the `pinned://` listing and Home) is exactly the one shared with
+    /// adding and removing pins — if it were scattered, "only the tree moved and the config is
+    /// stale" would come back at every entry point.
     ///
-    /// トーストは出さない。増減と違い、**並びが動いたこと自体が目に見える**フィードバック
-    /// なので、ドラッグのたびに通知を積むと邪魔になるだけ。
+    /// No toast is shown. Unlike adding or removing, **the fact that the order moved is itself
+    /// visible** as feedback, so queuing a notification on every drag would only get in the way.
     pub(super) fn reorder_pin(state: &mut WindowState, path: &str, slot: usize) -> bool {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
             return false;
@@ -113,7 +121,8 @@ impl FileOperationController {
         true
     }
 
-    /// 指定パス（正規 URL）のピン留めをトグルし、config 保存・ツリー差分反映・toast まで行う。
+    /// Toggles the pin of the given path (canonical URL), through the config save, the tree diff
+    /// and the toast.
     fn toggle_pin(state: &mut WindowState, path_str: String) {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
             return;
@@ -131,12 +140,14 @@ impl FileOperationController {
     }
 }
 
-/// ピンを表示している場所——`pinned://` のペインと**ホーム画面**——を追従させる（#657 / #681）。
+/// Makes the places that show pins — the `pinned://` pane and the **Home screen** — follow the
+/// change (#657 / #681).
 ///
-/// ピン一覧は疑似 FS の合成ビューでファイル監視が効かない（`pinned://` は絶対パスでないため
-/// watcher 登録対象外）ので、追加/解除のたびにツリーの差分更新と同時にこちらも明示的に
-/// 追従させる。ホーム（#681）はピンをカードで持つので同じ扱いが要る——呼ばないと、
-/// `home://` を開いたまま別ペインやツリーからピンを増減してもカードが古いままになる。
+/// The pin listing is a synthetic view of a pseudo file system and file watching does not work on
+/// it (`pinned://` is not an absolute path, so it is not registered with the watcher), so on every
+/// add/remove this is made to follow explicitly, together with the incremental tree update. Home
+/// (#681) holds pins as cards and needs the same treatment — without this call, adding or removing
+/// a pin from another pane or the tree while `home://` stays open leaves the cards stale.
 fn refresh_pinned_listings(state: &mut WindowState) {
     let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
         .filter(|&i| {
@@ -152,15 +163,17 @@ fn refresh_pinned_listings(state: &mut WindowState) {
     crate::presentation::windows::window_state::HomeController::request_reload(state, window);
 }
 
-/// ピンの増減をタスクバーのジャンプリスト「ピン留め」へ反映する（#799）。
+/// Reflects adding and removing pins in the taskbar jump list "Pinned" (#799).
 ///
-/// ツリーと ListView の追従と同じ場所で行う。ジャンプリストはプロセスの外（シェル）に
-/// 永続化されるので、config 保存と同じく変更のたびに即時反映しておく。
+/// This is done at the same place as the following of the tree and the ListView. The jump list is
+/// persisted outside the process (in the shell), so, like the config save, it is updated
+/// immediately on every change.
 fn publish_jump_list(state: &mut WindowState) {
     crate::presentation::windows::window_state::JumpListController::refresh(state);
 }
 
-/// ピン一覧を config へ即保存する（クラッシュ耐性・登録フォルダーと同じ即時保存方針）。
+/// Saves the pin list to the config immediately (crash resilience; the same immediate-save policy
+/// as bookmarks).
 fn persist_pins(state: &WindowState) {
     let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
         return;
@@ -184,7 +197,8 @@ fn show_pin_toast(state: &mut WindowState, added: bool) {
     }
 }
 
-/// 解除のトースト。複数件は件数を出す（`pinned://` 一覧では一度に何件でも解除できる, #1755）。
+/// The toast for unpinning. For several pins it shows the count (the `pinned://` listing can
+/// unpin any number at once, #1755).
 fn show_unpin_toast(state: &mut WindowState, count: usize) {
     use crate::presentation::components::toast_notification::ToastOptions;
     if count > 1 {

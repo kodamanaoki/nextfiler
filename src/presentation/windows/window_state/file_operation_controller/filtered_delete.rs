@@ -1,14 +1,16 @@
-//! 条件付き削除（#2240）のコマンド本体。
+//! The command body of filtered delete (#2240).
 //!
-//! 保存したフィルター（`[[saved_filters]]`）を選び、フォルダーの配下は一致するファイルだけを
-//! 階層を保って集め、直接選んだファイルも一致するものだけを対象にする——収集の規則は
-//! [`FileOperationController::selection_transfer_sources_filtered_with_tag_keys`]（条件付き
-//! コピー / 移動, #1451）と同じ。確認前に対象件数を確定させる走査ジョブ（`FilteredDeleteScanJob`,
-//! 読み取りのみ）を投げ、完了後に確認ダイアログを出して**ごみ箱送りのみ**を投入する。フォルダー
-//! 自体は決して消さない。
+//! It picks a saved filter (`[[saved_filters]]`), collects only the matching files under a
+//! folder while keeping the hierarchy, and targets directly selected files only when they match
+//! too — the collection rules are the same as
+//! [`FileOperationController::selection_transfer_sources_filtered_with_tag_keys`] (filtered
+//! copy / move, #1451). It submits a scan job (`FilteredDeleteScanJob`, read-only) that fixes the
+//! number of targets before the confirmation, then, after it completes, shows the confirmation
+//! dialog and submits **a send to the Recycle Bin only**. The folders themselves are never
+//! deleted.
 //!
-//! 断る理由・文言は [`super::operations::filtered_refusal_message`] を共有する（動詞に依らず
-//! 同じ規則）。
+//! The reasons for refusing and their wording are shared with
+//! [`super::operations::filtered_refusal_message`] (the same rule regardless of the verb).
 
 use super::FileOperationController;
 use super::operations::filtered_refusal_message;
@@ -22,34 +24,38 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use crate::presentation::windows::window_state::state::WindowState;
 use windows::Win32::Foundation::HWND;
 
-/// 走査ジョブの完了で引く情報。
+/// Information looked up when the scan job completes.
 ///
-/// 登録名・条件は確認ダイアログの見出しに出す（[`FileOperationController::on_filtered_delete_scan_complete`]）。
+/// The registered name and the condition go into the heading of the confirmation dialog
+/// ([`FileOperationController::on_filtered_delete_scan_complete`]).
 pub struct PendingFilteredDelete {
     pub collected: std::sync::Arc<std::sync::Mutex<FilteredDeleteScan>>,
-    /// 選んだ保存フィルターの登録名。
+    /// The registered name of the chosen saved filter.
     pub filter_name: String,
-    /// 選んだ保存フィルターの条件式。
+    /// The condition expression of the chosen saved filter.
     pub query: String,
 }
 
-/// 横断集約一覧の行の所在（[`RelativeLocation::display`]）を、確認画面に出す所在の頭として
-/// `sources[i].rel_dir` に載せる。`locations` は `sources` と同順・同数であること。
+/// Puts the location of each row of a cross-FS aggregated listing ([`RelativeLocation::display`])
+/// into `sources[i].rel_dir` as the head of the location shown on the confirmation screen.
+/// `locations` must be in the same order and of the same length as `sources`.
 ///
-/// 境界形のパス（`TransferSource::path`）は使わない——Google Drive / Box では末尾のファイル
-/// ID だけで、親を割り出せない（PR#2242 再レビュー）。数が揃わない、または所在の無い行は
-/// 何も載せない（確認画面では名前だけになる）。
+/// The boundary-form path (`TransferSource::path`) is not used — on Google Drive / Box it is only
+/// the trailing file ID, and the parent cannot be derived from it (PR#2242 re-review). If the
+/// counts do not match, or a row has no location, nothing is put in (the confirmation screen then
+/// shows the name only).
 fn put_absolute_locations(sources: &mut [TransferSource], locations: &[Option<RelativeLocation>]) {
     if locations.len() != sources.len() {
         log::warn!(
-            "条件付き削除: 横断集約一覧の行数 {} と転送元 {} が揃わないため所在を載せない",
+            "Filtered delete: cross-FS listing rows ({}) and sources ({}) differ, so no location is set",
             locations.len(),
             sources.len()
         );
         return;
     }
     for (source, location) in sources.iter_mut().zip(locations) {
-        // ドライブ直下（`C:\`）の区切りは落とす——確認画面で `\` を足すので二重になる。
+        // Drop the separator at a drive root (`C:\`) — the confirmation screen adds a `\`, so it
+        // would be doubled.
         source.rel_dir = location
             .as_ref()
             .map(|r| r.display().trim_end_matches(['\\', '/']).to_string())
@@ -60,24 +66,27 @@ fn put_absolute_locations(sources: &mut [TransferSource], locations: &[Option<Re
 }
 
 impl FileOperationController {
-    /// `delete-filtered` の入口。選んだ保存フィルターの条件 `query` で対象を絞り、確認前走査
-    /// ジョブを投入する。実際の削除は走査完了後、確認ダイアログを経て投入する
-    /// （[`Self::on_filtered_delete_scan_complete`]）。
+    /// The entry point of `delete-filtered`. Narrows the targets by the chosen saved filter's
+    /// condition `query` and submits the pre-confirmation scan job. The actual deletion is
+    /// submitted after the scan completes, via the confirmation dialog
+    /// ([`Self::on_filtered_delete_scan_complete`]).
     pub fn handle_delete_filtered(
         state: &mut WindowState,
         window: HWND,
         query: &str,
         filter_name: &str,
     ) {
-        // 選択が空なら黙って戻る（`handle_transfer_filtered` と同じ規則）。
+        // If the selection is empty, return silently (the same rule as `handle_transfer_filtered`).
         if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
 
-        // ごみ箱の一覧・ピンのレコード・同期フォルダーのルート（ツリーの節の行・`sync://` 一覧の行）は
-        // 条件付き削除の対象にならない（`handle_delete_selection` と同じ判定だが、文言は条件付き削除専用——
-        // 「削除できません」ではなく「使えません」で、通常削除へ倒れないことを伝える）。
+        // The Recycle Bin listing, pin records and synced-folder roots (a tree section row, a row
+        // of the `sync://` listing) are not targets of filtered delete (the same check as
+        // `handle_delete_selection`, but the wording is specific to filtered delete — it says
+        // "isn't available" rather than "cannot be deleted", telling the user that it does not fall
+        // back to a normal delete).
         if Self::is_recycle_bin_list_selection(state)
             || Self::pin_record_selection(state).is_some()
             || Self::synced_root_selection(state)
@@ -111,10 +120,11 @@ impl FileOperationController {
             return;
         }
 
-        // 配置は `KeepFolders` で解決する——削除に宛先は無いが、一覧が載せた所在
-        // （再帰検索・検索結果の `FileItem::relative_dir`）を `rel_dir` へ写させるため。確認画面は
-        // `rel_dir\name` を並べるので、別フォルダーにある同名ファイルを直接選んでも見分けられる
-        // （PR#2242 レビュー P2）。`DeleteJob` は `rel_dir` を見ない。
+        // Resolve the placement with `KeepFolders` — a delete has no destination, but this makes
+        // the location the listing carries (`FileItem::relative_dir` of a recursive search or
+        // search results) get mapped into `rel_dir`. The confirmation screen lists `rel_dir\name`,
+        // so same-named files in different folders can be told apart even when selected directly
+        // (PR#2242 review P2). `DeleteJob` does not look at `rel_dir`.
         let cross_listing = state.ui.layout_state.last_focused_pane != FocusedPane::TreeView
             && crate::application::navigator::is_cross_fs_listing(
                 state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
@@ -131,25 +141,29 @@ impl FileOperationController {
                 return;
             }
         };
-        // 横断集約一覧（`tag://{id}` 等）は起点を持たず、配置は必ず `Flat` へ倒れる（所在が
-        // `rel_dir` に載らない——`placement_segments` は絶対所在を捨てる）。一覧の行が持つ
-        // **絶対所在の表示**（`RelativeLocation::display`, #1772。「場所」列と同じ文字列）を
-        // 所在の頭として載せ、確認画面ではフルパスで見せる。走査の展開はこの `rel_dir` を土台に
-        // `[フォルダー名, サブ…]` を積むので、フォルダー配下のファイルも同じ形になる。
+        // A cross-FS aggregated listing (`tag://{id}` etc.) has no origin, and its placement always
+        // falls to `Flat` (the location does not land in `rel_dir` — `placement_segments` discards
+        // the absolute location). The **display of the absolute location** that the listing's row
+        // holds (`RelativeLocation::display`, #1772; the same string as the "Location" column) is
+        // put in as the head of the location, so the confirmation screen shows the full path. The
+        // scan's expansion stacks `[folder name, sub…]` on top of this `rel_dir`, so the files
+        // under a folder take the same form.
         //
-        // 境界形のパス（`source.path`）から親を割り出してはいけない——Google Drive / Box の
-        // 境界形は末尾のファイル ID だけで、親を復元できない（PR#2242 再レビュー）。
+        // The parent must not be derived from the boundary-form path (`source.path`) — on Google
+        // Drive / Box the boundary form is only the trailing file ID, and the parent cannot be
+        // restored (PR#2242 re-review).
         //
-        // 行は `selection_sources_inner` が条件付きの転送元として選んだのと同じ関数・同じ順で
-        // 引き直す（横断集約一覧は解決できない行が 1 つでもあれば全体を `Err` にするので、
-        // 数も揃う）。揃わなければ所在を載せない側へ倒す。
+        // The rows are looked up again with the same function and in the same order that
+        // `selection_sources_inner` used to pick the filtered sources (a cross-FS aggregated
+        // listing makes the whole result `Err` if even one row cannot be resolved, so the counts
+        // match too). If they do not match, it falls to the side of not putting locations in.
         if cross_listing {
             let entries = Self::pane_selection_entries_matching(state, query);
             let locations: Vec<Option<RelativeLocation>> =
                 entries.into_iter().map(|(_, _, rel, _)| rel).collect();
             put_absolute_locations(&mut sources, &locations);
         }
-        // `..`（`ParentDir`）は対象にしない（`delete_paths_inner` と同じガード）。
+        // `..` (`ParentDir`) is not a target (the same guard as `delete_paths_inner`).
         sources.retain(|s| s.name != "..");
         if sources.is_empty() {
             crate::presentation::error_notification::ErrorPresenter::post_message(
@@ -186,14 +200,18 @@ impl FileOperationController {
         }
     }
 
-    /// 走査ジョブの完了で結果を確かめ、対象があれば確認ダイアログへ進む。
+    /// Checks the result when the scan job completes and, if there are targets, proceeds to the
+    /// confirmation dialog.
     ///
-    /// 呼び出し側（完了通知の汎用経路）が走査の進捗ダイアログを閉じたあとに呼ぶ——走査は
-    /// `GenericNoRefresh` で進捗ダイアログとキャンセルを持つので、閉じる前に確認を出すと
-    /// 進捗の上に重なる（重複ファイル検索 #879 と同じ）。確認は**開かず投函する**（#1942）。
+    /// The caller (the generic route for completion notifications) calls this after it has closed
+    /// the scan's progress dialog — the scan is `GenericNoRefresh` and has a progress dialog and
+    /// cancellation, so showing the confirmation before that closes would overlap the progress
+    /// (the same as the duplicate-file search, #879). The confirmation is **posted, not opened**
+    /// (#1942).
     ///
-    /// 確認は削除確認の設定（#1484）を見ずに常に出す。見出しには条件と、走査で確定した
-    /// 実際に消すファイル数を載せる。
+    /// The confirmation is always shown, without looking at the delete-confirmation setting
+    /// (#1484). The heading carries the condition and the number of files that will actually be
+    /// deleted, as fixed by the scan.
     pub fn on_filtered_delete_scan_complete(
         state: &mut WindowState,
         window: HWND,
@@ -221,8 +239,9 @@ impl FileOperationController {
             return;
         }
 
-        // ごみ箱へ送れない異常名（#1706）は確認より前に外す（外した分はトーストで知らせる）。
-        // 件数は外した後で数える——承認した数と実際に消える数をずらさない。
+        // Abnormal names that cannot be sent to the Recycle Bin (#1706) are removed before the
+        // confirmation (the removed ones are reported in a toast). The count is taken after the
+        // removal — so the approved number and the number actually deleted do not diverge.
         let Some(files) = Self::split_off_untrashable(window, files) else {
             LayoutController::restore_focus(state);
             return;
@@ -239,10 +258,12 @@ impl FileOperationController {
             })
             .collect();
 
-        // 条件の名前は利用者入力なので、見出しに出す前に双方向制御文字を開く（#1987 と同じ理由。
-        // 消す物を確かめる最後の画面で `<U+202E>` を含む登録名を開かず出すと、混同を招く名前を
-        // 見せたまま「はい」を押させてしまう）。
-        // 条件式も利用者入力なので同じく開く。
+        // The condition's name is user input, so bidirectional control characters are opened up
+        // (made visible) before it goes into the heading (the same reason as #1987: if the last
+        // screen for confirming what will be deleted shows a registered name containing
+        // `<U+202E>` without opening it, the user is made to press "Yes" while a confusing name is
+        // on display).
+        // The condition expression is user input too, so it is opened up the same way.
         let safe_filter_name = crate::domain::suspicious_name::display_safe(&filter_name);
         let safe_query = crate::domain::suspicious_name::display_safe(&query);
         let summary = crate::fl!(
@@ -275,12 +296,15 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    /// 横断集約一覧の同名ファイルは、行の絶対所在で見分ける（PR#2242 再レビュー）。
+    /// Same-named files in a cross-FS aggregated listing are told apart by the row's absolute
+    /// location (PR#2242 re-review).
     ///
-    /// Google Drive / Box の境界形パスは末尾のファイル ID だけなので、`path.parent()` から
-    /// 所在を割り出す形だと空になって `\a.log` が 2 行並ぶ。所在の表示を使えば区別できる。
+    /// The boundary-form path on Google Drive / Box is only the trailing file ID, so deriving the
+    /// location from `path.parent()` gives an empty one and two `\a.log` rows line up. Using the
+    /// location display tells them apart.
     ///
-    /// 落ちる条件: 境界形のパスから親を割り出す（ID 形のパスで所在が空になる）。
+    /// Fails when: the parent is derived from the boundary-form path (the location is empty for an
+    /// ID-form path).
     #[test]
     fn cross_listing_rows_use_the_location_display_not_the_boundary_path() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -295,7 +319,7 @@ mod tests {
                 vec![Arc::from("Projects"), Arc::from("2026")],
                 '/',
             ),
-            // ドライブ直下は区切りを二重にしない。
+            // Do not double the separator at a drive root.
             RelativeLocation::absolute("C:\\", vec![], '\\'),
         ];
 
@@ -304,12 +328,13 @@ mod tests {
         let heads: Vec<Vec<String>> = sources.iter().map(|s| s.rel_dir.clone()).collect();
         assert!(
             heads[0].len() == 1 && heads[0][0].ends_with("Projects/2026"),
-            "ID 形のパスでも所在の表示が載る: {heads:?}"
+            "the location display is put in even for an ID-form path: {heads:?}"
         );
         assert_eq!(heads[1], vec!["C:".to_string()]);
     }
 
-    /// 行数が揃わなければ何も載せない（別の行の所在を取り違えない）。
+    /// If the row counts do not match, nothing is put in (a location is never mixed up with
+    /// another row's).
     #[test]
     fn mismatched_rows_leave_the_location_empty() {
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));

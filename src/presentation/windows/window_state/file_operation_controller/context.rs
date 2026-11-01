@@ -6,8 +6,8 @@ use crate::presentation::windows::window_state::state::WindowState;
 use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-/// ファイル操作メソッドが共通して必要とするサービス群をまとめた構造体。
-/// タプル分解 + 複数 `.clone()` のパターンをこの一箇所に集約する。
+/// A struct that gathers the services the file-operation methods all need.
+/// It collects the tuple-destructuring + multiple `.clone()` pattern in this one place.
 pub struct OperationContext {
     pub active_fs: Arc<dyn FileSystem>,
     pub history: Vec<String>,
