@@ -1,21 +1,25 @@
-//! `ItemListView` のツリーノード公開 API と、非同期解決アイコン/サムネイル反映・リスト差分適用。
+//! The public tree node API of `ItemListView`, plus applying asynchronously resolved icons /
+//! thumbnails and applying list diffs.
 //!
-//! 元「ツリーモードの node ハンドル公開 API」節（#480 Phase G-3 実アプリ配線用）。駆動側
-//! （tree_controller）は HTREEITEM の代わりに安定なノードハンドル（アリーナ index）でツリーを
-//! 操作する。いずれもツリーモデル以外（List）では空/no-op に縮退する。状態アクセサ（`state_mut`
-//! 等）・自由関数・定数へは `use super::*` 経由で本体（[`super`]）に依存する。
+//! Originally the section "public node handle API for tree mode" (for the real-app wiring of #480
+//! Phase G-3). The driving side (tree_controller) operates the tree with stable node handles (arena
+//! indices) instead of HTREEITEM. All of them degrade to empty / no-op for anything other than a
+//! tree model (List). The state accessors (`state_mut`, etc.), free functions and constants depend
+//! on the main body ([`super`]) via `use super::*`.
 
 use super::*;
 
-/// 安定 ID `source_id` の項目が可視なら、その 1 件だけ部分再描画する（O(viewport)）。
+/// If the item with stable ID `source_id` is visible, repaints only that one item partially
+/// (O(viewport)).
 ///
-/// 非同期に解決した値（アイコン・サムネイル・セルテキスト）をビューへ入れた**直後**に呼ぶ。
-/// 不可視なら何もしない——値は側テーブルに残り、スクロールで可視化されたときに描かれる
-/// （露出した帯が `WM_PAINT` を呼ぶため, #1661）。
+/// Call it **right after** putting an asynchronously resolved value (icon, thumbnail, cell text)
+/// into the view. If it is not visible, nothing is done — the value stays in the side table and is
+/// drawn when scrolling makes it visible (the exposed band calls `WM_PAINT`, #1661).
 ///
-/// 同じ走査を書いていた 3 経路を 1 か所へ寄せてある。散らしておくと、値を入れる経路を足した
-/// ときに再描画だけ書き忘れ、**次に何かが全面を無効化するまで古い絵が残る**——実際
-/// `apply_resolved_thumbnail` がその状態で、毎ノッチの全面再描画に隠れていた（#1661）。
+/// The 3 routes that each wrote the same scan are gathered in one place. Left scattered, adding a
+/// route that puts in a value would forget to write only the repaint, and **a stale picture would
+/// remain until something next invalidates the whole surface** — indeed `apply_resolved_thumbnail`
+/// was in that state, hidden by the full repaint at every notch (#1661).
 fn invalidate_resolved(hwnd: HWND, state: &ViewState, source_id: usize) {
     let (start, end) = state.layouter.visible_range();
     let model = state.model.as_deref();
@@ -27,9 +31,11 @@ fn invalidate_resolved(hwnd: HWND, state: &ViewState, source_id: usize) {
     }
 }
 
-/// `Insert` の本体（[`ItemListView::apply_diff`]）。既に同名があれば重複挿入を避けて内容更新として
-/// 扱い（ADDED の重複/競合救済）、無ければ挿入する。返り値は `(結果, override 破棄, 内容依存の
-/// 解決値の破棄)`。旧名の無い `Rename`（列挙フィルタで落ちていた名前からの改名）も同じ経路を通る。
+/// The body of `Insert` ([`ItemListView::apply_diff`]). If the same name already exists, it avoids
+/// a duplicate insertion and treats it as a content update (rescue from a duplicate / race of
+/// ADDED); otherwise it inserts. The return value is `(result, override discarded, content-derived
+/// resolved values discarded)`. A `Rename` without an old name (a rename from a name that had been
+/// dropped by the enumeration filter) also goes through the same route.
 fn insert_or_update(
     flat: &mut crate::application::item_model::FileItemModel,
     item: FileItem,
@@ -39,7 +45,7 @@ fn insert_or_update(
         let old_disp = flat.visible_index_of(source_id);
         flat.update_item(&name, item)?;
         let new_disp = flat.visible_index_of(source_id);
-        // 内容更新扱い: アイコンは維持、サムネイルは無効化。
+        // Treated as a content update: keep the icon, invalidate the thumbnail.
         Some((
             ListDiffApplied {
                 old_pos: old_disp,
@@ -51,11 +57,12 @@ fn insert_or_update(
         ))
     } else {
         let pos = flat.insert_item(item);
-        // `pos` は `order` 上の位置。フィルター有効時は表示順 index と食い違うため、
-        // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
+        // `pos` is the position in `order`. With a filter enabled it disagrees with the display
+        // index, so get the stable ID by looking at order directly rather than through the
+        // display-order-dependent stable_id (#642).
         let source_id = flat.source_id_at_order(pos)?;
         let new_disp = flat.visible_index_of(source_id);
-        // 新規追加: 旧アイコン・旧サムネイルは存在しないので無効化不要。
+        // Newly added: no old icon or old thumbnail exists, so no invalidation is needed.
         Some((
             ListDiffApplied {
                 old_pos: None,
@@ -68,8 +75,9 @@ fn insert_or_update(
     }
 }
 
-/// `UpsertPath` の本体（[`ItemListView::apply_diff`]）。`insert_or_update` の path 版（#2250）。
-/// 既に同じ `path` の行があれば内容更新として扱い、無ければ挿入する。
+/// The body of `UpsertPath` ([`ItemListView::apply_diff`]). The path version of `insert_or_update`
+/// (#2250). If a row with the same `path` already exists, it is treated as a content update;
+/// otherwise it is inserted.
 fn insert_or_update_by_path(
     flat: &mut crate::application::item_model::FileItemModel,
     item: FileItem,
@@ -105,7 +113,8 @@ fn insert_or_update_by_path(
 }
 
 impl ItemListView {
-    /// ルートノードのハンドル列（表示順）。`set_model` 直後に呼び root→VirtualPath を登録する。
+    /// The sequence of root node handles (display order). Called right after `set_model` to
+    /// register root→VirtualPath.
     pub fn root_nodes(&self) -> Vec<usize> {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -114,7 +123,7 @@ impl ItemListView {
             .unwrap_or_default()
     }
 
-    /// ノード `node` の直下の子ハンドル列（表示順）。
+    /// The sequence of handles of the direct children of node `node` (display order).
     pub fn node_children(&self, node: usize) -> Vec<usize> {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -123,7 +132,8 @@ impl ItemListView {
             .unwrap_or_default()
     }
 
-    /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。
+    /// The display text of node `node` (it also holds display names that diverge from the path,
+    /// such as `gdrive://{id}`).
     pub fn node_text(&self, node: usize) -> Option<String> {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -131,13 +141,14 @@ impl ItemListView {
             .and_then(|t| t.node_text(node))
     }
 
-    /// ノード `node` の表示テキストを差し替える（ロケール切替の載せ直し用 #1675）。
+    /// Replaces the display text of node `node` (for re-applying on a locale switch, #1675).
     ///
-    /// ツリーの文字列は HWND ではなくモデルが持ち、描画のたびに読まれる。よってモデルを
-    /// 書き換えて**その行だけ**再描画すれば足り、ノードを作り直さないので展開状態・選択・
-    /// スクロール位置は一切動かない（`apply_resolved_icon_for_node` と同じ形）。
+    /// The tree's strings are held by the model, not by an HWND, and are read at every paint. So it
+    /// is enough to rewrite the model and repaint **only that row**; the nodes are not recreated,
+    /// so the expansion state, selection and scroll position do not move at all (the same shape as
+    /// `apply_resolved_icon_for_node`).
     ///
-    /// 並べ替えは起きない（[`TreeItemModel::set_node_text`] の制約）。
+    /// No sorting happens (a constraint of [`TreeItemModel::set_node_text`]).
     ///
     /// [`TreeItemModel::set_node_text`]: crate::application::tree_item_model::TreeItemModel::set_node_text
     pub fn set_node_text(&self, node: usize, text: String) {
@@ -153,14 +164,16 @@ impl ItemListView {
             }
             tree.visible_index_of(node)
         };
-        // 可視行のみ部分再描画。不可視なら新しい名前はモデルに保持され、可視化時に描画される。
+        // Partially repaint only a visible row. If not visible, the new name is held in the model
+        // and drawn when it becomes visible.
         if let Some(index) = visible_index {
             invalidate_item(self.handle, state, index);
         }
     }
 
-    /// ノード `node` の親ハンドル（ルートは `None`）。所属セクションで決まる性質（`pinned://`
-    /// 直下は改名不可 #1050）を駆動側が判定するのに使う。
+    /// The parent handle of node `node` (`None` for a root). The driving side uses it to judge a
+    /// property decided by the section it belongs to (directly under `pinned://` cannot be renamed,
+    /// #1050).
     pub fn node_parent(&self, node: usize) -> Option<usize> {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -168,8 +181,9 @@ impl ItemListView {
             .and_then(|t| t.node_parent(node))
     }
 
-    /// ノード `node` が子取得済みか。未ロードのコンテナ展開時に遅延ロードが要る判定に使う
-    /// （ネイティブ TreeView の「ダミー子あり」判定の置き換え）。
+    /// Whether node `node` has had its children fetched. Used to decide that lazy loading is needed
+    /// when expanding a container that is not loaded (a replacement for the native TreeView's
+    /// "has dummy child" check).
     pub fn is_node_loaded(&self, node: usize) -> bool {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -177,7 +191,8 @@ impl ItemListView {
             .is_some_and(|t| t.is_node_loaded(node))
     }
 
-    /// ノード `node` が現在展開されているか（ツリー監視 #537 の対象収集に使う）。
+    /// Whether node `node` is currently expanded (used to collect the targets of tree watching
+    /// #537).
     pub fn is_node_expanded(&self, node: usize) -> bool {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -185,8 +200,9 @@ impl ItemListView {
             .is_some_and(|t| t.is_node_expanded(node))
     }
 
-    /// ノード `node` が構造上可視か（全祖先が展開済み。ビューポート可視とは別 #537）。
-    /// 即時絞り込み（#1447）とは無関係——監視対象収集と展開状態の永続化が使う。
+    /// Whether node `node` is structurally visible (all ancestors are expanded. Separate from being
+    /// visible in the viewport, #537). Unrelated to the instant filter (#1447) — used by watch
+    /// target collection and by the persistence of the expansion state.
     pub fn is_node_visible(&self, node: usize) -> bool {
         unsafe { state_mut(self.handle) }
             .and_then(|s| s.model.as_deref())
@@ -194,8 +210,8 @@ impl ItemListView {
             .is_some_and(|t| t.is_structurally_visible(node))
     }
 
-    /// 現在ユーザー選択（フォーカス）されているノードハンドル。ネイティブ TreeView の
-    /// `get_selected_item` 相当。
+    /// The node handle currently selected (focused) by the user. The equivalent of the native
+    /// TreeView's `get_selected_item`.
     pub fn selected_node(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;
         let index = state.selection.current()?;
@@ -206,13 +222,15 @@ impl ItemListView {
             .node_at_visible(index)
     }
 
-    /// ノード `node` の解決済み実アイコンを反映する（ロール解決完了時に親から呼ぶ）。
-    /// 表示順 index ではなく安定なノードハンドルで **モデルへ** 保持するため、展開/折り畳みで
-    /// 行が動いても正しいノードへ反映できる。可視なら部分再描画する。
+    /// Applies the resolved real icon of node `node` (called from the parent when role resolution
+    /// completes). It is held **in the model** by the stable node handle, not by the display-order
+    /// index, so it can be applied to the correct node even if rows move on expand / collapse. If
+    /// visible, repaints partially.
     ///
-    /// **View 側の index キー override（`icon_overrides`）は使わない**。ツリーは展開/折り畳みで
-    /// 表示順 index が動き、index キーだと別ノードへ誤適用されるため。描画時は `data()` が
-    /// モデルの node キー override を畳んで返す。
+    /// **The view-side index-keyed override (`icon_overrides`) is not used**, because in the tree
+    /// the display-order index moves on expand / collapse and an index key would be wrongly applied
+    /// to a different node. At paint time `data()` folds in the model's node-keyed override and
+    /// returns it.
     pub fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -224,30 +242,34 @@ impl ItemListView {
             tree.set_node_icon(node, icon);
             tree.visible_index_of(node)
         };
-        // 可視行のみ部分再描画。不可視ならアイコンはモデルに保持され、可視化時に描画される。
+        // Partially repaint only a visible row. If not visible, the icon is held in the model and
+        // drawn when it becomes visible.
         if let Some(index) = visible_index {
             invalidate_item(self.handle, state, index);
         }
     }
 
-    /// ノード `node` を展開する（プログラム的展開。`sync_tree_with_current_path` 等から呼ぶ）。
-    /// 子取得（populate）は駆動側が別途行うため、ここでは可視状態のみ更新する。
+    /// Expands node `node` (programmatic expansion. Called from `sync_tree_with_current_path` and
+    /// the like). Fetching children (populate) is done separately by the driving side, so only the
+    /// visible state is updated here.
     pub fn expand_node(&self, node: usize) {
         self.set_node_expanded(node, true);
     }
 
-    /// ノード `node` を折り畳む。
+    /// Collapses node `node`.
     pub fn collapse_node(&self, node: usize) {
         self.set_node_expanded(node, false);
     }
 
-    /// すべてのノードを折り畳む（#1752。ツリーの余白メニューの「すべて折りたたむ」）。
+    /// Collapses all nodes (#1752. The "Collapse All" of the tree's margin menu).
     ///
-    /// 後始末は [`Self::collapse_node`] と同じ——違うのはモデルを 1 回だけ走る点だけなので、
-    /// 畳むノードが 0 件なら再レイアウトも再描画も起こさない。
+    /// The cleanup is the same as [`Self::collapse_node`] — the only difference is that it walks
+    /// the model just once, so if there are 0 nodes to collapse, neither a re-layout nor a repaint
+    /// happens.
     ///
-    /// 選択の着地は `restore_selection_to_node` に任せる——畳んだ結果不可視になったノードの
-    /// 扱いは 1 件ずつ畳んだときと同じで、ここに固有の規則は無い（最寄りの可視祖先へ落ちる）。
+    /// The landing of the selection is left to `restore_selection_to_node` — the handling of a node
+    /// that becomes invisible as a result of collapsing is the same as when collapsing one by one,
+    /// and there is no rule specific to this (it falls to the nearest visible ancestor).
     pub fn collapse_all_nodes(&self) {
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
@@ -269,12 +291,14 @@ impl ItemListView {
     }
 
     fn set_node_expanded(&self, node: usize, expanded: bool) {
-        // 展開/折り畳みで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        // Expand / collapse shifts the display index. An inline rename in progress is dismissed
+        // (#1050).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        // 展開/折り畳みで子の表示 index がズレても選択を同じノードへ維持する。
+        // Keep the selection on the same node even if expand / collapse shifts the display index
+        // of the children.
         let prev_selected = current_selected_node(state);
         let count = {
             let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
@@ -290,12 +314,14 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ノード `node` を単独選択・フォーカスし、可視へスクロールする（プログラム的選択）。
-    /// `ILVN_TREE_SELECTION_CHANGED` は**送出しない**（ナビのループ防止）。`last_selected_node`
-    /// を更新し、直後のユーザー操作が同一ノードなら重複通知しないようにする。
+    /// Selects and focuses node `node` alone, and scrolls it into view (programmatic selection).
+    /// `ILVN_TREE_SELECTION_CHANGED` is **not emitted** (to prevent a navigation loop). It updates
+    /// `last_selected_node` so that a user operation right after, on the same node, does not
+    /// notify twice.
     ///
-    /// 対象が表示されていなければ何もしない。ただし絞り込み中（#1447）は選択と
-    /// `last_selected_node` を外す（現在地が絞り込みで隠れるのは普通に起きるため）。
+    /// If the target is not displayed, nothing is done. However, while filtering (#1447), the
+    /// selection and `last_selected_node` are cleared (the current location being hidden by the
+    /// filter happens normally).
     pub fn select_node(&self, node: usize) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -303,8 +329,9 @@ impl ItemListView {
         let tree = state.model.as_deref().and_then(|m| m.as_tree());
         let filtered = tree.is_some_and(|t| t.filter_query().is_some());
         let Some(index) = tree.and_then(|t| t.visible_index_of(node)) else {
-            // 絞り込み（#1447）で対象が表示外なら、前の選択を残さない。残すと強調が現在地と
-            // 食い違い、その行をクリックしても `last_selected_node` と同じなので移動しない。
+            // If the target is out of view because of filtering (#1447), do not leave the previous
+            // selection. Leaving it would make the highlight disagree with the current location,
+            // and clicking that row would not navigate because it equals `last_selected_node`.
             if filtered {
                 state.selection.clear_selection();
                 state.tree.last_selected_node = None;
@@ -323,10 +350,11 @@ impl ItemListView {
         }
     }
 
-    /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
-    /// ネイティブ TreeView の単発 `insert_item` 相当（SharePoint サイト/ライブラリの動的追加用）。
+    /// Adds one child `item` to the expanded node `parent` and returns its handle (existing
+    /// children are kept). The equivalent of the native TreeView's single `insert_item` (for
+    /// dynamically adding SharePoint sites / libraries).
     pub fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
-        // 挿入で表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        // Insertion shifts the display index. An inline rename in progress is dismissed (#1050).
         inline_edit::cancel(self.handle);
         let state = (unsafe { state_mut(self.handle) })?;
         let prev_selected = current_selected_node(state);
@@ -343,10 +371,12 @@ impl ItemListView {
         Some(handle)
     }
 
-    /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルートの refresh 用）。
-    /// ネイティブ TreeView の `delete_children` + ダミー再挿入の置き換え。
+    /// Returns node `node` to "not expanded, not loaded, no children" (for refreshing a cloud
+    /// root). A replacement for the native TreeView's `delete_children` plus re-inserting the
+    /// dummy.
     pub fn reset_node_children(&self, node: usize) {
-        // 子ごと消えるため編集中の行が別ノードを指しうる。畳む（#1050）。
+        // The children disappear with it, so the row being edited could point to a different node.
+        // Dismiss it (#1050).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -366,10 +396,11 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// ノード `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら
-    /// `true`。子削除で表示 index がズレても選択を同じノードへ維持する。
+    /// Removes the child `child` of node `parent` (for REMOVED in the tree differential update
+    /// #549). `true` if it was removed. Keeps the selection on the same node even if deleting the
+    /// child shifts the display index.
     pub fn remove_child(&self, parent: usize, child: usize) -> bool {
-        // 除去で表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        // Removal shifts the display index. An inline rename in progress is dismissed (#1050).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -393,11 +424,12 @@ impl ItemListView {
         true
     }
 
-    /// ノード `parent` の子 `child` を、現在の並びで `slot` 番目の子の**手前**へ移す（ピン留めの
-    /// D&D 並べ替え #1899）。並びが変わったら `true`。並べ替えで表示 index がズレても選択を
-    /// 同じノードへ維持する（`remove_child` と同じ定型）。
+    /// Moves the child `child` of node `parent` to **before** the `slot`-th child in the current
+    /// order (D&D reordering of pins #1899). `true` if the order changed. Keeps the selection on
+    /// the same node even if the reordering shifts the display index (the same boilerplate as
+    /// `remove_child`).
     pub fn move_child(&self, parent: usize, child: usize, slot: usize) -> bool {
-        // 並べ替えで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
+        // Reordering shifts the display index. An inline rename in progress is dismissed (#1050).
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return false;
@@ -421,13 +453,16 @@ impl ItemListView {
         true
     }
 
-    /// ツリーのクライアント座標 `(x, y)` にある `(表示 index, ノード, 行の下半分か)`
-    /// （ピン留めの D&D 並べ替え #1899）。`true` が下半分。
+    /// The `(display index, node, whether in the lower half of the row)` at the tree's client
+    /// coordinates `(x, y)` (D&D reordering of pins #1899). `true` means the lower half.
     ///
-    /// 表示 index も返すのは、**挿入線を描く行**がそれだから。ノードだけ返すと、描く側が
-    /// もう一度ヒットテストを引くことになり、可否・投入と描画が別の行を指しうる。
+    /// The display index is also returned because it is **the row where the insertion line is
+    /// drawn**. If only the node were returned, the drawing side would have to run the hit test
+    /// again, and the accept/reject decision and the submission could point at a different row
+    /// than the drawing.
     ///
-    /// 上下の境目も枠と同じく `row_rect` から採る（挿入線を描くのも `row_rect` の上下辺）。
+    /// The boundary between the upper and lower halves is also taken from `row_rect`, like the
+    /// frame (the insertion line is also drawn at the upper and lower edges of `row_rect`).
     pub fn node_half_at(&self, x: i32, y: i32) -> Option<(usize, usize, bool)> {
         let state = unsafe { state_mut(self.handle) }?;
         if state.mode != ViewMode::Tree {
@@ -443,11 +478,13 @@ impl ItemListView {
         Some((index, node, y >= rect.y + rect.height / 2))
     }
 
-    /// ノード `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
-    /// （ツリー差分更新の RENAMED 用 #549）。並び替えで表示 index がズレても選択を同じノードへ維持する。
+    /// Replaces the source data of the child `child` of node `parent` with `item` and re-sorts the
+    /// display position (for RENAMED in the tree differential update #549). Keeps the selection on
+    /// the same node even if the sort shifts the display index.
     pub fn update_child(&self, parent: usize, child: usize, item: FileItem) {
-        // 並べ替えで表示 index がずれる。編集中のインラインリネームは畳む（#1050）。
-        // 自分の改名結果が差分で返ってくる経路もここを通るが、そのときは既に編集は終わっている。
+        // Sorting shifts the display index. An inline rename in progress is dismissed (#1050).
+        // The route where the result of our own rename comes back as a diff also passes here, but
+        // by then the editing has already ended.
         inline_edit::cancel(self.handle);
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -467,13 +504,14 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// カスタムアイコン（クラウドルートの SVG 等）を専用イメージリストへ追加し、
-    /// [`CUSTOM_ICON_BASE`] を加算した iIcon を返す（失敗時は -1）。
+    /// Adds a custom icon (the SVG of a cloud root, etc.) to a dedicated image list and returns the
+    /// iIcon with [`CUSTOM_ICON_BASE`] added (-1 on failure).
     ///
-    /// システムイメージリストの複製（スナップショット）は使わない。複製後にシェルへ
-    /// 新規登録されたファイル種別アイコンの index が複製の範囲外になり、以後その種別の
-    /// 行アイコンが空白描画になるため、カスタム分だけを独立リストに保持し、描画時に
-    /// iIcon のオフセットでどちらのリストか判別する（#656 レビュー）。
+    /// A copy (snapshot) of the system image list is not used. The index of a file type icon newly
+    /// registered with the shell after the copy falls outside the range of the copy, and from then
+    /// on the row icons of that type are drawn blank, so only the custom ones are kept in an
+    /// independent list, and at paint time which list an icon belongs to is told by the offset of
+    /// iIcon (#656 review).
     pub fn add_custom_icon(&self, icon: HICON) -> i32 {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return -1;
@@ -494,15 +532,16 @@ impl ItemListView {
         if idx < 0 { -1 } else { CUSTOM_ICON_BASE + idx }
     }
 
-    /// SVG リソースをカスタムアイコンとして登録し、その iIcon を返す（#656）。
-    /// 同じリソース・同じ色はビューごとに 1 回だけラスタライズ・登録し、以後はキャッシュを
-    /// 返す（cloud:// の再表示やツリー再構築でイメージリストが際限なく成長しないように）。
-    /// `tint` は `0xRRGGBB`（`None` は SVG の元色のまま）。
+    /// Registers an SVG resource as a custom icon and returns its iIcon (#656). The same resource
+    /// in the same color is rasterized and registered only once per view, and the cache is returned
+    /// from then on (so that the image list does not grow without bound on re-showing cloud:// or
+    /// rebuilding the tree). `tint` is `0xRRGGBB` (`None` keeps the original color of the SVG).
     ///
-    /// **キャッシュキーは `(res_id, tint)` の対。** res_id だけにすると、色違いを焼いた
-    /// とき 2 色目が 1 色目のキャッシュを引いて別タグが同じ絵になる（#1771）。
+    /// **The cache key is the pair `(res_id, tint)`.** With res_id alone, when baking different
+    /// colors the second color would pull the cache of the first and different tags would get the
+    /// same picture (#1771).
     ///
-    /// 失敗時は -1。
+    /// -1 on failure.
     pub fn custom_icon_from_svg(&self, res_id: u16, tint: Option<u32>) -> i32 {
         if let Some(state) = (unsafe { state_mut(self.handle) })
             && let Some(&idx) = state.svg_icon_cache.get(&(res_id, tint))
@@ -521,16 +560,18 @@ impl ItemListView {
             }
             Err(_) => -1,
         };
-        // 成功(iIcon)・失敗(-1)ともキャッシュする。SVG はビルド埋め込みで結果が変わらない
-        // ため、失敗リソースを毎回再ラスタライズしないよう -1 も記憶する。
+        // Cache both success (iIcon) and failure (-1). The SVG is embedded at build time and its
+        // result does not change, so -1 is remembered too, so as not to re-rasterize a failing
+        // resource every time.
         if let Some(state) = unsafe { state_mut(self.handle) } {
             state.svg_icon_cache.insert((res_id, tint), idx);
         }
         idx
     }
 
-    /// 現在可視（スクロール範囲内）なノードハンドル列。ロール解決の対象収集に使う
-    /// （ネイティブ TreeView の `viewport::get_visible_handles` 相当）。
+    /// The sequence of node handles currently visible (within the scroll range). Used to collect
+    /// the targets of role resolution (the equivalent of the native TreeView's
+    /// `viewport::get_visible_handles`).
     pub fn visible_nodes(&self) -> Vec<usize> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
@@ -544,11 +585,13 @@ impl ItemListView {
             .collect()
     }
 
-    /// 非同期に解決された実アイコンを 1 行へ反映する（解決完了時に親から呼ぶ）。
+    /// Applies an asynchronously resolved real icon to one row (called from the parent when
+    /// resolution completes).
     ///
-    /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。`source_id` は
-    /// モデルの安定 ID（[`ItemModel::stable_id`]）で、差分で表示 index がずれても正しい行へ
-    /// 反映できる (#548)。override へ保存し、可視範囲のみ走査して該当行を部分再描画する。
+    /// The equivalent of the native ListView's `set_list_view_icon` (`LVM_SETITEMW`). `source_id`
+    /// is the model's stable ID ([`ItemModel::stable_id`]), so it can be applied to the correct row
+    /// even if a diff shifts the display index (#548). It is stored in the override, and only the
+    /// visible range is scanned to repaint the matching row partially.
     pub fn apply_resolved_icon(&self, source_id: usize, icon: IconRef) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -557,11 +600,14 @@ impl ItemListView {
         invalidate_resolved(self.handle, state, source_id);
     }
 
-    /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列, #1105）。
+    /// Applies an asynchronously resolved cell text to one row and one column (the "Status" column,
+    /// #1105).
     ///
-    /// [`apply_resolved_icon`](Self::apply_resolved_icon) のテキスト版。`source_id` は同じくモデルの
-    /// 安定 ID で、差分で表示 index がずれても正しい行へ反映できる。`text` が空なら「値なし」として
-    /// エントリを消す（非クラウド項目は空セルのままにし、サイドテーブルを空文字で膨らませない）。
+    /// The text version of [`apply_resolved_icon`](Self::apply_resolved_icon). `source_id` is again
+    /// the model's stable ID, so it can be applied to the correct row even if a diff shifts the
+    /// display index. If `text` is empty, it is treated as "no value" and the entry is removed (a
+    /// non-cloud item is left as an empty cell, so the side table is not bloated with empty
+    /// strings).
     pub fn apply_resolved_cell_text(&self, source_id: usize, column: ColumnId, text: String) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -574,24 +620,26 @@ impl ItemListView {
                 super::CellOverride { text, stale: false },
             );
         }
-        // セルの中身が変わった＝常時オートフィット（#1829）の合わせ直しが要る。ここは
-        // `sync_model_layout` を通らない唯一の内容変化なので、印はこの場で立てる。**列が今の
-        // 表示に無くても立てる**——値は側テーブルに残り、その列を出した時点の幅に効く。
+        // The contents of the cell changed = the always-on autofit (#1829) needs a refit. This is
+        // the only content change that does not go through `sync_model_layout`, so the mark is set
+        // on the spot. **It is set even if the column is not in the current display** — the value
+        // stays in the side table and affects the width at the time that column is shown.
         autofit::mark_dirty(state);
-        // 当該列が今の表示に無ければ再描画不要（値は保持され、列を出したときに描かれる）。
+        // If the column is not in the current display, no repaint is needed (the value is kept and
+        // drawn when the column is shown).
         if !state.metrics.columns.iter().any(|c| c.column == column) {
             return;
         }
         invalidate_resolved(self.handle, state, source_id);
     }
 
-    /// 永続キャッシュ（#1415）から復元した値を 1 行 1 列へ反映する。
+    /// Applies a value restored from the persistent cache (#1415) to one row and one column.
     ///
-    /// [`apply_resolved_cell_text`](Self::apply_resolved_cell_text) と同じ入り口だが、値は
-    /// その場で測ったものではなく永続キャッシュから復元したものである印（`stale`）を立てて
-    /// 記録する。描画（`renderer`）は `stale` を見て文字色を薄くする。あとから実測
-    /// （`apply_resolved_cell_text`）が同じセルへ届けば `stale` は `false` へ更新され、
-    /// 薄い表示は消える。
+    /// The same entry as [`apply_resolved_cell_text`](Self::apply_resolved_cell_text), but it
+    /// records the value with the mark (`stale`) set that it is not one measured on the spot but
+    /// one restored from the persistent cache. Drawing (`renderer`) looks at `stale` and lightens
+    /// the text color. If a measurement later (`apply_resolved_cell_text`) reaches the same cell,
+    /// `stale` is updated to `false` and the dimmed display disappears.
     pub fn apply_cached_cell_text(&self, source_id: usize, column: ColumnId, text: String) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -611,14 +659,17 @@ impl ItemListView {
         invalidate_resolved(self.handle, state, source_id);
     }
 
-    /// 背景 stat（#2327）で陳腐化が分かった行について、サイズ列の**キャッシュ由来（stale）の
-    /// 上書きだけ**を外し、比較キー（[`FileItemModel::clear_measured_sizes`](
-    /// crate::application::item_model::FileItemModel::clear_measured_sizes)）も一緒に外す。
-    /// その場で測った上書き（stale でない）や、上書きの無い行には触らない。
+    /// For rows found stale by the background stat (#2327), removes **only the cache-derived
+    /// (stale) override** of the Size column, and removes the comparison key
+    /// ([`FileItemModel::clear_measured_sizes`](
+    /// crate::application::item_model::FileItemModel::clear_measured_sizes)) along with it.
+    /// Overrides measured on the spot (not stale) and rows without an override are not touched.
     ///
-    /// 状態の借用と `reorder_with_selection` の借用が重ならないよう、先に対象 id を集めて
-    /// 上書きを削除し、借用を手放してから並べ替えを呼ぶ。並びが変わらなくても、上書きを外した
-    /// 行は再描画が必要（表示が変わるため）。フラットモデル以外（ツリー）は何もしない。
+    /// So that the borrow of the state and the borrow of `reorder_with_selection` do not overlap,
+    /// the target ids are collected first and the overrides deleted, and the borrow is released
+    /// before calling the sort. Even if the order does not change, the rows whose override was
+    /// removed need a repaint (because the display changes). Nothing is done for anything other
+    /// than the flat model (the tree).
     pub fn discard_cached_sizes(&self, source_ids: &[usize]) -> bool {
         let mut cleared_ids: Vec<usize> = Vec::new();
         if let Some(state) = unsafe { state_mut(self.handle) } {
@@ -662,48 +713,55 @@ impl ItemListView {
         reordered
     }
 
-    /// 非同期に生成されたサムネイル（所有 `HBITMAP`）を安定 ID キーでビュー側 LRU キャッシュへ
-    /// 格納し、**グリッド（#535）で可視ならそのセルだけ描き直す**。ビュー未初期化時は `thumb` を
-    /// drop して `HBITMAP` を解放する。
+    /// Stores an asynchronously generated thumbnail (an owned `HBITMAP`) into the view-side LRU
+    /// cache keyed by stable ID, and **if visible in the grid (#535), redraws only that cell**. If
+    /// the view is not initialized, `thumb` is dropped and the `HBITMAP` freed.
     ///
-    /// 描き直しは #534 Phase 3 の時点では無かった（実描画が #535 まで無く、詳細表示には出さない
-    /// ため「格納のみ」で足りていた）。#535 の後も気付かなかったのは、**スクロールが毎ノッチ
-    /// 全面を無効化していて、次のスクロールが必ず塗り直していた**ため。#1661 でそれを露出した帯
-    /// だけに絞ったところ、可視セルに低解像度のプレースホルダーが残る形で表に出た。
+    /// The redraw did not exist at the time of #534 Phase 3 (actual drawing did not exist until
+    /// #535, and the Details display does not show it, so "store only" was enough). It went
+    /// unnoticed even after #535 because **scrolling invalidated the whole surface at every notch,
+    /// and the next scroll always repainted it**. When #1661 narrowed that to only the exposed
+    /// band, it surfaced as a low-resolution placeholder remaining in visible cells.
     ///
-    /// 戻り値は容量超過で退避された安定 ID の一覧。呼び出し側はこれを解決層の `resolved` から外し、
-    /// 再可視化時に再投入できるようにする（キャッシュ miss で二度と復元できない事態を防ぐ, #534）。
+    /// The return value is the list of stable IDs set aside because of exceeding the capacity. The
+    /// caller removes them from the resolution layer's `resolved` so that they can be resubmitted
+    /// when they become visible again (to prevent a state where they can never be restored because
+    /// of a cache miss, #534).
     pub fn apply_resolved_thumbnail(
         &self,
         source_id: usize,
         thumb: Box<dyn crate::application::roles_updater::ThumbBitmap>,
     ) -> Vec<usize> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            // ビュー破棄後など: thumb はここで drop され HBITMAP が解放される。
+            // E.g. after the view is destroyed: thumb is dropped here and the HBITMAP is freed.
             return Vec::new();
         };
         let evicted = state.thumbnails.insert(source_id, thumb);
-        // サムネイルを実際に描くのはグリッドだけ（詳細表示は出さない）。
+        // Only the grid actually draws thumbnails (the Details display does not show them).
         if state.mode == ViewMode::Grid {
             invalidate_resolved(self.handle, state, source_id);
         }
         evicted
     }
 
-    /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決済みアイコンへ反映する (#548)。
+    /// Applies one file system diff to the model, selection, scroll and resolved icons (#548).
     ///
-    /// 全 `set_model` 置換ではなく該当アイテムだけを更新し、スクロール offset と選択（安定 ID
-    /// 基準）を保持する。フラットモデル以外（ツリー）や対象不在時は `None` を返す。受信側は戻り値の
-    /// 表示位置で `roles_updater` を増分更新する。
+    /// Rather than replacing everything with `set_model`, it updates only the affected item and
+    /// keeps the scroll offset and the selection (based on stable IDs). Returns `None` for anything
+    /// other than the flat model (the tree) or when the target is absent. The receiving side
+    /// updates `roles_updater` incrementally with the display position of the return value.
     pub fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
-        // 追加/削除で表示 index がずれる。編集中のインラインリネーム（#899）は畳む。
-        // 自分の改名結果が差分で返ってくる経路もここを通り、そのときは既に編集は終わっている。
+        // Adding / deleting shifts the display index. An inline rename in progress (#899) is
+        // dismissed. The route where the result of our own rename comes back as a diff also passes
+        // here, and by then the editing has already ended.
         inline_edit::cancel(self.handle);
         let state = unsafe { state_mut(self.handle) }?;
 
-        // 変更前のハイライト選択・チェック集合・フォーカス・アンカーを **安定 ID** で退避する。
-        // 差分で全 index がずれても「同じアイテム」へ追従させる。特にチェック集合（ファイル操作
-        // 対象）を index のまま残すと、先頭挿入等でユーザー未選択のファイルへ操作が向くため必須。
+        // Set aside the highlighted selection, check set, focus and anchor from before the change
+        // by **stable ID**. Even if a diff shifts every index, they follow "the same item". It is
+        // essential especially for the check set (the target of file operations): if it were left
+        // as indices, an insertion at the head, etc. would aim the operation at files the user had
+        // not selected.
         let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
             idxs.into_iter()
                 .filter_map(|i| m.and_then(|m| m.stable_id(i)))
@@ -721,16 +779,19 @@ impl ItemListView {
             .anchor()
             .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
 
-        // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
-        // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
-        // `old_pos`/`new_pos` は **表示（フィルター後）インデックス**で返す。`PaneController` がこれを
-        // `roles_updater` の表示リスト位置として使うため、フィルターで非表示の項目が前にあっても
-        // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルター無効時は
-        // 表示 index == order 位置なので従来と同値（#642 レビュー指摘）。
-        // `drop_override` はアイコン（拡張子依存）、`drop_content_derived` は内容/パス依存の解決値
-        // ＝サムネイル（#534）と非同期セルテキスト（「状態」列, #1105）の無効化フラグ。内容更新
-        // （サイズ/日時変化）はアイコン不変でも両者は変わり得る（ローカル編集で同期状態が
-        // 「同期保留中」へ移る）ため独立させる。
+        // Change the model and get `(result, whether to discard the resolved icon override)`.
+        // Finish the model borrow within this block so that it does not collide with the later
+        // icon_overrides / selection borrows. `old_pos`/`new_pos` are returned as the **display
+        // (post-filter) index**. `PaneController` uses them as the display-list position of
+        // `roles_updater`, so they are resolved with `visible_index_of` (before and after the
+        // change) so as not to shift even if an item hidden by the filter lies before (`None` for a
+        // non-match). With the filter disabled, display index == order position, so the value is
+        // the same as before (#642 review finding). `drop_override` is the invalidation flag for
+        // the icon (extension-dependent), and `drop_content_derived` for the content/path-dependent
+        // resolved values = the thumbnail (#534) and the asynchronous cell text (the "Status"
+        // column, #1105). A content update (size / date change) can change both even if the icon is
+        // unchanged (a local edit moves the sync state to "Sync pending"), so they are kept
+        // independent.
         let (applied, drop_override, drop_content_derived): (ListDiffApplied, bool, bool) = {
             let flat = state.model.as_deref_mut()?.as_flat_mut()?;
             match diff {
@@ -739,7 +800,7 @@ impl ItemListView {
                     let source_id = flat.source_id_of(&name)?;
                     let old_disp = flat.visible_index_of(source_id);
                     flat.remove_item(&name)?;
-                    // 削除アイテムの解決済みアイコン・サムネイルを破棄。
+                    // Discard the resolved icon and thumbnail of the deleted item.
                     (
                         ListDiffApplied {
                             old_pos: old_disp,
@@ -755,8 +816,9 @@ impl ItemListView {
                     let old_disp = flat.visible_index_of(source_id);
                     flat.update_item(&name, item)?;
                     let new_disp = flat.visible_index_of(source_id);
-                    // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。ただし内容依存の
-                    // サムネイルは変わり得るため無効化する（#534）。
+                    // A content update (size / date) leaves the icon unchanged, so keep the
+                    // override. However, the content-dependent thumbnail can change, so invalidate
+                    // it (#534).
                     (
                         ListDiffApplied {
                             old_pos: old_disp,
@@ -772,8 +834,8 @@ impl ItemListView {
                         let old_disp = flat.visible_index_of(source_id);
                         flat.rename_item(&old_name, item)?;
                         let new_disp = flat.visible_index_of(source_id);
-                        // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
-                        // パス変化でサムネイルも無効化する。
+                        // A changed extension can change the icon, so discard the override and have
+                        // it resolved again. The path change also invalidates the thumbnail.
                         (
                             ListDiffApplied {
                                 old_pos: old_disp,
@@ -784,9 +846,11 @@ impl ItemListView {
                             true,
                         )
                     }
-                    // 旧名がモデルに無い＝列挙フィルタ（#835 / #1457）で落ちていた名前からの改名
-                    // （`a.tmp` → `a.txt`）。新名は stat 済みで実在するので挿入として扱う。ここで
-                    // `None` を返すと、フィルタから外れたファイルが次の再列挙まで現れない。
+                    // The old name is not in the model = a rename from a name that had been dropped
+                    // by the enumeration filter (#835 / #1457) (`a.tmp` → `a.txt`). The new name
+                    // has been stat'ed and exists, so treat it as an insertion. Returning `None`
+                    // here would keep a file that left the filter from appearing until the next
+                    // re-enumeration.
                     None => insert_or_update(flat, item)?,
                 },
                 ListDiff::UpsertPath(item) => insert_or_update_by_path(flat, item)?,
@@ -794,7 +858,7 @@ impl ItemListView {
                     let source_id = flat.source_id_of_path(&path)?;
                     let old_disp = flat.visible_index_of(source_id);
                     flat.remove_item_by_path(&path)?;
-                    // 削除アイテムの解決済みアイコン・サムネイルを破棄。
+                    // Discard the resolved icon and thumbnail of the deleted item.
                     (
                         ListDiffApplied {
                             old_pos: old_disp,
@@ -812,27 +876,31 @@ impl ItemListView {
             state.icon_overrides.remove(&applied.source_id);
         }
         if drop_content_derived {
-            // サムネイルは拡張子でなく内容/パスに依存する。削除・内容更新・改名で確実に無効化し、
-            // 旧 HBITMAP を解放する。再解決は呼び出し側の remove_role_item→再投入で行われ、Icon
-            // フォールバックで戻っても旧サムネイルが残らない（#534 PR レビュー指摘）。
+            // A thumbnail depends on the content/path, not the extension. Invalidate it reliably on
+            // delete, content update and rename, and free the old HBITMAP. Re-resolution is done by
+            // the caller's remove_role_item→resubmit, and even when it falls back to the Icon, the
+            // old thumbnail does not remain (#534 PR review finding).
             state.thumbnails.remove(applied.source_id);
-            // チップのサムネイル（#1435）も内容/パス依存。
+            // The chip's thumbnail (#1435) also depends on the content/path.
             state.tip_thumbs.remove(applied.source_id);
-            // 変わる前に頼んだ生成の結果も受け取らない（届くと古い絵がキャッシュへ戻る）。
+            // Also do not accept the result of a generation requested before the change (if it
+            // arrived, a stale picture would return to the cache).
             state.tip_requested.forget_if(applied.source_id);
-            // 非同期解決のセルテキスト（「状態」列, #1105）も同じ理由で無効化する。クラウド同期
-            // 状態は内容更新でも変わる（編集直後は「同期保留中」）ため、古い値を残さない。
+            // The asynchronously resolved cell text (the "Status" column, #1105) is invalidated for
+            // the same reason. The cloud sync state changes even on a content update (right after
+            // an edit it is "Sync pending"), so do not leave the stale value.
             state
                 .cell_overrides
                 .retain(|(sid, _), _| *sid != applied.source_id);
         }
 
-        // 件数を更新。set_item_count は clamp_scroll のみでスクロール offset（px）を保持する。
+        // Update the count. set_item_count only does clamp_scroll and keeps the scroll offset (px).
         let count = state.model.as_deref().map_or(0, |m| m.count());
         sync_model_layout(state);
 
-        // 退避した安定 ID を新しい表示 index へ再マップし、選択・チェック・フォーカス・アンカーを
-        // 「同じアイテム」へ追従させる（削除されたアイテムは visible_index_of=None で自然に脱落）。
+        // Remap the stable IDs set aside to the new display indices, and make the selection, check,
+        // focus and anchor follow "the same item" (a deleted item drops out naturally with
+        // visible_index_of=None).
         let m2 = state.model.as_deref();
         let to_idx = |sids: &[usize]| -> Vec<usize> {
             sids.iter()
@@ -844,11 +912,13 @@ impl ItemListView {
         let mut current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
         let mut anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
 
-        // 削除でフォーカス中アイテムが消えた場合、選択を失わず隣（削除位置に繰り上がった
-        // アイテム、末尾削除なら直前）へ移す (#546)。Remove は old_pos=Some / new_pos=None で
-        // 識別する。フル再列挙経路（refresh_pane の SelectionStrategy::Restore）が削除後も
-        // 選択を残すのに揃え、差分適用でも同じ操作感にする。複数選択で生存項目が残る場合は
-        // それらを維持し、フォーカスだけ隣へ寄せる。
+        // When the focused item disappears because of a deletion, move the focus to the neighbor
+        // (the item that moved up into the deleted position, or the one just before if the last was
+        // deleted) without losing the selection (#546). Remove is identified by old_pos=Some /
+        // new_pos=None. This matches the full re-enumeration route (SelectionStrategy::Restore of
+        // refresh_pane), which keeps the selection after a deletion, so the diff application gives
+        // the same feel. When surviving items remain in a multiple selection, keep them and move
+        // only the focus to the neighbor.
         if let Some(old_pos) = applied.old_pos
             && applied.new_pos.is_none()
             && cur_sid == Some(applied.source_id)
@@ -861,8 +931,9 @@ impl ItemListView {
             if anchor.is_none() {
                 anchor = Some(neighbor);
             }
-            // 新しい選択が画面外なら可視範囲へスクロールする（ensure_visible 相当をインライン
-            // 展開。state を既に可変借用中のため自己メソッドは呼べない）。
+            // If the new selection is off screen, scroll it into the visible range (the equivalent
+            // of ensure_visible expanded inline; state is already mutably borrowed, so the
+            // self method cannot be called).
             let offset = state.layouter.offset_to_reveal(neighbor);
             if offset != state.layouter.scroll_offset() {
                 state.layouter.set_scroll_offset(offset);

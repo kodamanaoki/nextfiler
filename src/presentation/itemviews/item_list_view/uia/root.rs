@@ -1,20 +1,20 @@
-//! フラグメントルート（ビュー自身）のプロバイダー（#1223）。
+//! The provider of the fragment root (the view itself) (#1223).
 //!
-//! 一覧・ツリーそのものを表す要素で、木の入口になる。ここだけがホストプロバイダー
-//! （`UiaHostProviderFromHwnd`）を返し、ウィンドウ由来のプロパティとランタイム ID の接頭辞を
-//! OS の実装へ委ねる。
+//! The element that represents the file list / tree itself, and the entry to the tree. Only this
+//! one returns the host provider (`UiaHostProviderFromHwnd`), leaving the properties that come
+//! from the window and the prefix of the runtime ID to the OS implementation.
 //!
-//! 公開するパターンは 4 つ。
+//! It exposes 4 patterns.
 //!
-//! | パターン | 意味 | 条件 |
+//! | Pattern | Meaning | Condition |
 //! | --- | --- | --- |
-//! | Selection | 選択集合と多重選択の可否 | 常時 |
-//! | Grid | 行数・列数とセルの引き当て | 列があるモード（List） |
-//! | Table | 列ヘッダーと行列の主従 | 同上 |
-//! | Scroll | 縦スクロール位置と可視割合 | 常時 |
+//! | Selection | the selection set and whether multiple selection is possible | always |
+//! | Grid | the row and column counts and cell lookup | a mode with columns (List) |
+//! | Table | column headers and row / column major order | same as above |
+//! | Scroll | the vertical scroll position and visible proportion | always |
 
-// `super`（[`uia`]）は親の `item_list_view` を丸ごと取り込んでいるので、この 1 行で
-// `ViewState` / `state_mut` / `Rect` などビュー側の型もそのまま使える。
+// `super` ([`uia`]) takes in the parent `item_list_view` wholesale, so with this one line the
+// view-side types such as `ViewState` / `state_mut` / `Rect` can be used as they are.
 use super::*;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -31,9 +31,10 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{IUnknown, implement};
 
-/// 一覧ビュー 1 つに対応する UIA フラグメントルート。
+/// The UIA fragment root corresponding to one list view.
 ///
-/// 状態は持たず HWND だけを握る（[`uia`](super) モジュール冒頭「寿命と再入」）。
+/// It holds no state and keeps only the HWND (see "Lifetime and re-entrancy" at the top of the
+/// [`uia`](super) module).
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -54,7 +55,8 @@ impl RootProvider {
 }
 
 impl RootProvider_Impl {
-    /// `ViewState` を読んで `f` を適用する。ビューが既に無ければ `UIA_E_ELEMENTNOTAVAILABLE`。
+    /// Reads the `ViewState` and applies `f`. If the view no longer exists,
+    /// `UIA_E_ELEMENTNOTAVAILABLE`.
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -62,13 +64,15 @@ impl RootProvider_Impl {
         f(unsafe { live_state(self.hwnd) }?)
     }
 
-    /// スクロールオフセットを `offset` へ移す（有効範囲へ丸めるのは `Layouter`）。
+    /// Moves the scroll offset to `offset` (rounding it into the valid range is done by
+    /// `Layouter`).
     fn scroll_to(&self, offset: i32) -> windows::core::Result<()> {
         self.with_state(|state| {
             state.layouter.set_scroll_offset(offset);
             Ok(())
         })?;
-        // 借用を手放してから描画・スクロールバー同期を行う（hover の hit-test でビューを読み返す）。
+        // Release the borrow, then do the painting and the scroll bar sync (the hover hit-test
+        // reads this view back).
         let Some(state) = (unsafe { state_mut(self.hwnd) }) else {
             return Err(element_not_available());
         };
@@ -87,17 +91,18 @@ impl IRawElementProviderSimple_Impl for RootProvider_Impl {
         match patternid {
             UIA_SelectionPatternId => Ok(self.to_interface::<ISelectionProvider>().into()),
             UIA_ScrollPatternId => Ok(self.to_interface::<IScrollProvider>().into()),
-            // 列が無いモード（ツリー・グリッド）で表を名乗ると、行数 × 0 列の空の表になる。
+            // Claiming a table in a mode without columns (tree, grid) would make an empty table of
+            // rows × 0 columns.
             UIA_GridPatternId if has_columns => Ok(self.to_interface::<IGridProvider>().into()),
             UIA_TablePatternId if has_columns => Ok(self.to_interface::<ITableProvider>().into()),
             _ => Err(no_value()),
         }
     }
 
-    /// 名前はウィンドウテキスト（`SetWindowTextW` で載せた i18n 名, #802）。
+    /// The name is the window text (the i18n name set with `SetWindowTextW`, #802).
     ///
-    /// ここで返さなくてもホストプロバイダーが同じ値を出すが、木を辿らずに名前だけを問い合わせる
-    /// クライアントのために自前でも返す。
+    /// The host provider gives the same value even if it is not returned here, but it is returned
+    /// here too for clients that query only the name without walking the tree.
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
         let hwnd = self.hwnd;
         self.with_state(|state| {
@@ -120,14 +125,15 @@ impl IRawElementProviderFragment_Impl for RootProvider_Impl {
         &self,
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
-        // `Shape` はビューのグループ行構成を借りるので、走査も借用の中で済ませる。
+        // `Shape` borrows the view's group row layout, so the walk is also finished inside the
+        // borrow.
         let target = self.with_state(|state| {
             model::navigate(&shape_of(state), Element::Root, direction).ok_or_else(no_value)
         })?;
         Ok(fragment_for(self.hwnd, target))
     }
 
-    /// ルートは自前のランタイム ID を持たない。ホスト（HWND）の ID がそのまま使われる。
+    /// The root has no runtime ID of its own. The host's (HWND) ID is used as is.
     fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
         Ok(std::ptr::null_mut())
     }
@@ -162,10 +168,11 @@ impl IRawElementProviderFragment_Impl for RootProvider_Impl {
 }
 
 impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
-    /// スクリーン座標の直下にある最も深い要素。
+    /// The deepest element directly under screen coordinates.
     ///
-    /// 行の上ならセル（列があるモード）まで降りる。ヘッダー帯の上ならヘッダー項目。どれにも
-    /// 当たらない余白ならルート自身を返す（クライアントは「ここは容器の地の部分」と読む）。
+    /// Over a row, it descends to the cell (in a mode with columns). Over the header band, it is
+    /// the header item. For a margin that hits none of them, the root itself is returned (the
+    /// client reads it as "this is the bare part of the container").
     fn ElementProviderFromPoint(
         &self,
         x: f64,
@@ -185,7 +192,7 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
                     .hit_test_column(x)
                     .filter(|c| *c < shape.columns)
             };
-            // ヘッダー帯（行領域の外）。列があるモードでしか存在しない。
+            // The header band (outside the row area). It exists only in a mode with columns.
             if shape.has_columns() && point.y < state.metrics.header_height {
                 return Ok(match column_at(point.x) {
                     Some(column) => Element::HeaderItem(column),
@@ -193,8 +200,8 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
                 });
             }
             let Some(row) = state.layouter.hit_test(point.x, point.y) else {
-                // 見出し行はアイテムの当たり判定に出てこない（#880）ので、別に問い合わせる。
-                // 見出しは子（セル）を持たないのでここで打ち止め。
+                // Heading rows do not show up in the item hit test (#880), so query them
+                // separately. A heading has no children (cells), so it stops here.
                 return Ok(state
                     .layouter
                     .hit_test_group_header(point.x, point.y)
@@ -208,8 +215,8 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
         Ok(fragment_for(hwnd, element))
     }
 
-    /// キーボードフォーカスのある子孫（行またはグループ見出し, #1292）。
-    /// ビューにフォーカスが無い、またはどこにも無ければ「該当なし」。
+    /// The descendant that holds the keyboard focus (a row or a group heading, #1292).
+    /// If the view does not have the focus, or nothing does, "not applicable".
     fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
         if !view_has_focus(self.hwnd) {
             return Err(no_value());
@@ -227,10 +234,11 @@ impl IRawElementProviderFragmentRoot_Impl for RootProvider_Impl {
 }
 
 impl ISelectionProvider_Impl for RootProvider_Impl {
-    /// 選択中の行すべてのプロバイダー。
+    /// The providers of all selected rows.
     ///
-    /// 全選択された数万件のフォルダーではその件数ぶんの要素を作ることになるが、これは
-    /// クライアントが明示的に要求した集合であり、間引くとクライアントは「これで全部」と読む。
+    /// In a folder of tens of thousands of items that is fully selected, this creates that many
+    /// elements, but this is a set the client explicitly requested, and if it were thinned out the
+    /// client would read it as "that is all of them".
     fn GetSelection(&self) -> windows::core::Result<*mut SAFEARRAY> {
         let hwnd = self.hwnd;
         let selected = self.with_state(|state| Ok(state.selection.selected_indices()))?;
@@ -241,13 +249,15 @@ impl ISelectionProvider_Impl for RootProvider_Impl {
         provider_array(&providers)
     }
 
-    /// ツリーは選択が常に 1 つ。一覧（List / Grid）は複数選択できる（[`ViewMode::selects_multiple`]。
-    /// この契約に反する選択要求は行側が同じモードの判定で断る, #2238）。
+    /// The tree always has exactly one selection. The file list (List / Grid) allows multiple
+    /// selection ([`ViewMode::selects_multiple`]. A selection request that violates this contract
+    /// is refused on the row side by the same mode's decision, #2238).
     fn CanSelectMultiple(&self) -> windows::core::Result<windows_core::BOOL> {
         self.with_state(|state| Ok(state.mode.selects_multiple().into()))
     }
 
-    /// 選択 0 件の状態を取り得る（起動直後・全解除後）。
+    /// The state of 0 selected items is possible (right after startup, after deselecting
+    /// everything).
     fn IsSelectionRequired(&self) -> windows::core::Result<windows_core::BOOL> {
         Ok(false.into())
     }
@@ -279,12 +289,13 @@ impl IGridProvider_Impl for RootProvider_Impl {
 }
 
 impl ITableProvider_Impl for RootProvider_Impl {
-    /// 行ヘッダーは持たない（行の見出しは名前列そのもの）。
+    /// There are no row headers (a row's heading is the Name column itself).
     fn GetRowHeaders(&self) -> windows::core::Result<*mut SAFEARRAY> {
         provider_array(&[])
     }
 
-    /// 列ヘッダー項目。これが空だと支援技術は「12 KB」がどの列の値か言えない。
+    /// The column header items. If this is empty, assistive technology cannot say which column
+    /// "12 KB" is the value of.
     fn GetColumnHeaders(&self) -> windows::core::Result<*mut SAFEARRAY> {
         let hwnd = self.hwnd;
         let columns = self.with_state(|state| Ok(shape_of(state).columns))?;
@@ -300,7 +311,8 @@ impl ITableProvider_Impl for RootProvider_Impl {
 }
 
 impl IScrollProvider_Impl for RootProvider_Impl {
-    /// 1 刻み＝1 行、大刻み＝1 ページ。横スクロールは持たないので `NoAmount` 以外は不正。
+    /// A small step = 1 row, a large step = 1 page. There is no horizontal scrolling, so anything
+    /// other than `NoAmount` is invalid.
     fn Scroll(
         &self,
         horizontalamount: ScrollAmount,
@@ -336,7 +348,7 @@ impl IScrollProvider_Impl for RootProvider_Impl {
         self.scroll_to(offset)
     }
 
-    /// 横スクロールは持たない（列は表示幅で切り詰める）。
+    /// There is no horizontal scrolling (columns are truncated at the display width).
     fn HorizontalScrollPercent(&self) -> windows::core::Result<f64> {
         Ok(UIA_ScrollPatternNoScroll)
     }

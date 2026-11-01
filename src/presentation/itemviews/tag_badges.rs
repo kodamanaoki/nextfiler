@@ -1,50 +1,59 @@
-//! ファイルタグ（#641 / #1317）の色解決と行への反映。
+//! Color resolution for file tags (#641 / #1317) and how they are applied to rows.
 //!
-//! [`TagManager`](crate::application::tag_manager::TagManager) が持つ付与を
-//! [`TagDecorator`] が [`ItemRoles`] へ載せる——アイコン枠の隅バッジ（`overlays`）と
-//! 「タグ」列のテキスト（`tags_text`）の 2 つ。描画そのものは renderer の `draw_overlays` が
-//! List / Grid 共通で行う（#887）。状態オーバーレイ（#479）の `overlay_badges` と同じ形で、
-//! 違うのは表の引き方だけ。
+//! [`TagDecorator`] puts the assignments held by
+//! [`TagManager`](crate::application::tag_manager::TagManager) into [`ItemRoles`] — two things:
+//! the corner badge of the icon frame (`overlays`) and the text of the "Tags" column
+//! (`tags_text`). The drawing itself is done by the renderer's `draw_overlays`, shared by List /
+//! Grid (#887). It has the same form as `overlay_badges` for the state overlays (#479); the only
+//! difference is how the table is looked up.
 //!
-//! 同じ色表からもう 1 つ出るのが、**タグそのものを表す行／ノードのアイコン色**
-//! （[`TagState::icon_tint_for_location`], #1771）。付いているタグを項目の隅へ出す上の 2 つと
-//! 違い、こちらは `tag://{id}` という**タグ自身**の見た目で、ツリーの「タグ」節の子と
-//! `tag://` の一覧が引く。表を共有するので、行の丸と一覧のアイコンで色がずれることはない。
+//! One more thing comes out of the same color table: **the icon color of the row / node that
+//! represents a tag itself** ([`TagState::icon_tint_for_location`], #1771). Unlike the two above,
+//! which show the tags attached to an item at its corner, this is the appearance of **the tag
+//! itself**, `tag://{id}`, and it is looked up by the children of the "Tags" section of the tree
+//! and by the `tag://` listing. Since the table is shared, the color never drifts between the dot
+//! on a row and the icon in a listing.
 //!
-//! # ディレクトリ単位にしない理由
+//! # Why it is not per directory
 //!
-//! #479 の状態オーバーレイは「1 フォルダーを 1 回走査した結果」なので `dir → パス → 状態` の
-//! 2 段だった。タグは走査で得るものではなく**アプリが持っている表そのもの**で、タブを渡り
-//! 歩いても育たない（付いているぶんしか無い）。したがって平坦な「正規 URL → タグ」1 段でよい。
+//! The state overlay of #479 was "the result of scanning one folder once", so it was two-level,
+//! `dir → path → state`. Tags are not obtained by scanning but are **the very table the app
+//! holds**, and they do not grow even as the user moves across tabs (there are only as many as
+//! are attached). So a flat, single-level "canonical URL → tags" is enough.
 //!
-//! # 隅は右上（#479 とぶつけない）
+//! # The corner is top right (do not collide with #479)
 //!
-//! 状態オーバーレイは右下を使う。タグを同じ隅へ置くと、Git 管理下のフォルダーでバッジが
-//! 重なって両方読めなくなる。
+//! The state overlay uses the bottom right. If tags were put in the same corner, the badges would
+//! overlap in a folder under Git and neither could be read.
 //!
-//! # 性能
+//! # Performance
 //!
-//! [`RowDecorator::decorate`] は**可視行ごと・再描画ごと**に走る。タグが 1 つも無いあいだは
-//! 読み取りロック 1 回で即戻る（大多数の利用者・大多数のフォルダーがこの経路）。付与がある
-//! ときだけ、その行の正規 URL を 1 つ組んでハッシュを 1 回引く。
+//! [`RowDecorator::decorate`] runs **for every visible row, on every repaint**. While there is
+//! not a single tag, it returns at once with one read lock (most users and most folders take this
+//! route). Only when there are assignments does it build one canonical URL for the row and do one
+//! hash lookup.
 //!
-//! 正規 URL の導出を装飾器の中で行うのは、**付与側と同じ関数**
-//! （[`item_identity_key`](crate::application::navigator::item_identity_key)）を通すため。
-//! 事前計算した表を渡す形にすると、その表を組む側が導出をもう 1 か所持つことになり、
-//! フラット ID のクラウド（#774）のような例外を片方だけ取りこぼす。
+//! The canonical URL is derived inside the decorator so that it passes through **the same
+//! function as the assigning side**
+//! ([`item_identity_key`](crate::application::navigator::item_identity_key)). If a precomputed
+//! table were handed in, whoever builds that table would hold the derivation in one more place,
+//! and an exception such as clouds with flat IDs (#774) would be missed by only one of them.
 //!
-//! # ハイコントラストで止めるのは「色」だけ
+//! # What high contrast stops is only the "color"
 //!
-//! ハイコントラスト時は色表を空にし、**バッジ（色の丸）だけ**を描かない（#905 / #865 / #479 と
-//! 同じ判断。コントラストを保証したい配色に、システムの想定外の色を混ぜない）。
+//! In high contrast the color table is emptied and **only the badge (the colored dot)** is not
+//! drawn (the same decision as #905 / #865 / #479: do not mix colors the system did not expect
+//! into a color scheme whose contrast is meant to be guaranteed).
 //!
-//! **タグ名・「タグ」列・インフォチップ・付与/解除メニューは残す。** 止めるべきは独自色の表現で
-//! あって機能そのものではない——ここを 1 つのフラグにまとめると、ハイコントラスト利用者だけが
-//! 非色覚的な手掛かり（タグ名）まで失い、付与も管理もできなくなる。そのため「機能が使えるか」
-//! （[`TagState::is_active`]、設定だけで決まる）と「色を描けるか」（色表が空でないか）を
-//! 別の軸として持つ。
+//! **The tag name, the "Tags" column, the info chip and the assign / unassign menu stay.** What
+//! should be stopped is the expression in custom colors, not the feature itself — if these were
+//! folded into one flag, only high-contrast users would lose even the non-color cue (the tag
+//! name) and could neither assign nor manage. So "whether the feature can be used"
+//! ([`TagState::is_active`], decided by the setting alone) and "whether colors can be drawn"
+//! (whether the color table is not empty) are held as separate axes.
 //!
-//! 設定 `[tags] enabled = false` は利用者自身の明示的なオプトアウトなので、こちらは全部止める。
+//! The setting `[tags] enabled = false` is the user's own explicit opt-out, so that one stops
+//! everything.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -63,18 +72,20 @@ use crate::domain::tag::{TagColor, TagId, TagStore};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::theme::color_tokens::ColorTokens;
 
-/// タグのバッジを置く隅。状態オーバーレイ（#479）の右下と重ならないようにする。
+/// The corner where the tag badge is placed. Kept from overlapping the bottom right of the state
+/// overlay (#479).
 const TAG_CORNER: OverlayCorner = OverlayCorner::TopRight;
 
-/// 色ごとの既定色（`0xRRGGBB`）。ライト/ダークの 2 面を 1 行で並べ、片方だけ足す事故を防ぐ
-/// （#865 / #479 の `DEFAULT_COLORS` と同じ形）。
+/// Default color per color (`0xRRGGBB`). The light and dark faces sit side by side on one line,
+/// which prevents the accident of adding only one of them (the same form as `DEFAULT_COLORS` in
+/// #865 / #479).
 ///
-/// 値は下地（`layer_fill_default`）に対し WCAG 2.1 の**非テキストコントラスト**（1.4.11）が
-/// 求める 3:1 以上を満たす（`default_colors_are_visible_on_both_themes` が検証）。
-/// 利用者が任意の hex を選べない（[`TagColor`] が固定パレット）のは、この検証を成り立たせる
-/// ためでもある。
+/// Each value meets the 3:1 or more that WCAG 2.1 requires for **non-text contrast** (1.4.11)
+/// against the ground (`layer_fill_default`) (`default_colors_are_visible_on_both_themes`
+/// verifies it). That the user cannot pick an arbitrary hex ([`TagColor`] is a fixed palette) is
+/// also so that this verification can hold.
 const DEFAULT_COLORS: &[(TagColor, u32, u32)] = &[
-    // (色, ライト, ダーク)
+    // (color, light, dark)
     (TagColor::Red, 0xB3261E, 0xFF8A80),
     (TagColor::Orange, 0x8A4B00, 0xF0B06A),
     (TagColor::Yellow, 0x6B5A00, 0xE8D264),
@@ -84,23 +95,27 @@ const DEFAULT_COLORS: &[(TagColor, u32, u32)] = &[
     (TagColor::Gray, 0x5A5A5A, 0xBDBDBD),
 ];
 
-/// 解決済みの色表と、タグ機能そのものの可否。
+/// The resolved color table, and whether the tag feature itself is available.
 ///
-/// 2 つを別に持つのが要点（モジュールドキュメント「ハイコントラストで止めるのは『色』だけ」）。
+/// Holding the two separately is the point (the module doc, "What high contrast stops is only the
+/// 'color'").
 #[derive(Debug, Default)]
 struct TagPalette {
-    /// タグ色 → 描画色。**空＝色の丸を描かない**（ハイコントラスト・設定で無効）。
+    /// Tag color → drawing color. **Empty = draw no colored dot** (high contrast, or disabled by a
+    /// setting).
     colors: HashMap<TagColor, COLORREF>,
-    /// タグ機能を使うか（設定 `[tags] enabled`）。ハイコントラストでは**落とさない**。
+    /// Whether the tag feature is used (the setting `[tags] enabled`). **Not cleared** in high
+    /// contrast.
     enabled: bool,
 }
 
-/// 色表とタグストアの共有ハンドル。`WindowState` が 1 つ持ち、各モデルへ差した
-/// [`TagDecorator`] とテーマ再適用が同じ実体を見る。
+/// Shared handle to the color table and the tag store. `WindowState` owns one, and the
+/// [`TagDecorator`] plugged into each model and theme re-application see the same instance.
 #[derive(Clone, Default)]
 pub struct TagState {
     palette: Arc<RwLock<TagPalette>>,
-    /// 付与の実体。`None` は「タグ機能そのものが配線されていない」（テスト等）。
+    /// The actual assignments. `None` means "the tag feature itself is not wired up" (tests,
+    /// etc.).
     store: Option<Arc<TagManager>>,
 }
 
@@ -112,10 +127,11 @@ impl TagState {
         }
     }
 
-    /// 現在のテーマ・設定から色表を作り直す（テーマ再適用・設定変更から呼ぶ）。
+    /// Rebuilds the color table from the current theme and settings (called on theme
+    /// re-application and on a settings change).
     ///
-    /// 付与そのものは触らない。色が変わっても付いているタグは変わらないので、
-    /// 次の再描画で新しい色になる。
+    /// Leaves the assignments themselves alone. A color change does not change which tags are
+    /// attached, so the next repaint uses the new colors.
     pub fn refresh_colors(&self, tokens: &ColorTokens, config: &AppConfig) {
         let colors = build_colors(tokens, config);
         let enabled = config.tags_enabled();
@@ -125,18 +141,20 @@ impl TagState {
         }
     }
 
-    /// タグ機能が使えるか（設定 `[tags] enabled` と、ストアが配線されているか）。
+    /// Whether the tag feature can be used (the setting `[tags] enabled`, and whether the store is
+    /// wired up).
     ///
-    /// **ハイコントラストでは落とさない。** 止めるのは色の丸だけで、タグ名の表示・付与/解除・
-    /// 管理は残す（モジュールドキュメント参照）。コンテキストメニューの「タグ」サブメニューを
-    /// 出すかどうかはこれで決める。
+    /// **Not cleared in high contrast.** Only the colored dot is stopped; showing tag names,
+    /// assigning / unassigning and management stay (see the module doc). Whether to show the
+    /// "Tags" submenu of the context menu is decided by this.
     pub fn is_active(&self) -> bool {
         self.store.is_some() && self.palette.read().map(|g| g.enabled).unwrap_or(false)
     }
 
-    /// メタデータ条件のルール（#2578）のうち、`item`（`scope` は `scope_witness`）へ効きうるものが
-    /// あるか。タグ機能が無効（`[tags] enabled`）・ストア無しなら偽——装飾器が何も載せないので、
-    /// 走査の需要にしない。一覧の全件走査を「値でタグが変わりうるファイルだけ」に絞るのに使う。
+    /// Whether any of the metadata-condition rules (#2578) can apply to `item` (`scope` is the
+    /// `scope_witness`). False if the tag feature is disabled (`[tags] enabled`) or there is no
+    /// store — the decorator puts nothing in, so it is not made a demand for scanning. Used to
+    /// narrow the full scan of a listing to "only the files whose tags can change by value".
     pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
         self.is_active()
             && self
@@ -145,44 +163,52 @@ impl TagState {
                 .is_some_and(|s| s.metadata_rules_apply_to(scope, item))
     }
 
-    /// メタデータ条件のルール（#2578）が 1 本でも有効か。タグ機能が無効・ストア無しなら偽。
+    /// Whether even one metadata-condition rule (#2578) is active. False if the tag feature is
+    /// disabled or there is no store.
     pub fn has_metadata_rules(&self) -> bool {
         self.is_active() && self.store.as_ref().is_some_and(|s| s.has_metadata_rules())
     }
 
-    /// タグ色の実効描画色（バッジと同じ表）。色を出さないとき（ハイコントラスト・設定で無効）は
-    /// `None`。詳細タブのチップの丸が引く（#1507）。
+    /// The effective drawing color of a tag color (the same table as the badge). `None` when no
+    /// color is shown (high contrast, or disabled by a setting). Looked up by the dot of the chip
+    /// in the Details tab (#1507).
     pub fn color_for(&self, color: TagColor) -> Option<COLORREF> {
         self.palette.read().ok()?.colors.get(&color).copied()
     }
 
-    /// 付与を読み書きするストア。タグ機能が配線されていなければ `None`。
+    /// The store that reads and writes assignments. `None` if the tag feature is not wired up.
     pub fn store(&self) -> Option<&Arc<TagManager>> {
         self.store.as_ref()
     }
 
-    /// タグの集約ロケーション（`tag://{id}`）を表す行／ノードのアイコンへ焼く色
-    /// （`0xRRGGBB`、#1771）。色を出さないときは `None`。
+    /// The color baked into the icon of the row / node that represents the aggregated tag location
+    /// (`tag://{id}`) (`0xRRGGBB`, #1771). `None` when no color is shown.
     ///
-    /// **ツリーの「タグ」節の子と `tag://` の一覧の行が同じ色を出すための 1 か所。**
-    /// 引くのは [`section_listing_icon`](crate::presentation::utils::section_listing_icon) だけで、
-    /// ツリーと一覧はそこを通る。色の決定を 2 か所に持つと、片方だけダークの実効色を
-    /// 当てた日にツリーと一覧で違う色が出る。
+    /// **The one place that makes the children of the "Tags" section of the tree and the rows of
+    /// the `tag://` listing show the same color.** Only
+    /// [`section_listing_icon`](crate::presentation::utils::section_listing_icon) looks it up, and
+    /// the tree and the listing both pass through it. If the color decision were held in two
+    /// places, the day only one of them applied the dark effective color, the tree and the
+    /// listing would show different colors.
     ///
-    /// 色はバッジ（#1317）とまったく同じ表（[`DEFAULT_COLORS`]）から引く。別に持つと、
-    /// 行の右上の丸と一覧のアイコンで色がずれる。
+    /// The color is looked up from exactly the same table as the badge (#1317)
+    /// ([`DEFAULT_COLORS`]). If held separately, the dot at the top right of a row and the icon in
+    /// a listing would drift in color.
     ///
-    /// `None` になるのは 4 通り——タグのロケーションでない・定義に無い ID（開いたまま
-    /// 削除した）・ハイコントラスト・設定で無効。呼び出し側はいずれも**素の値札アイコン**
-    /// へ落とす。ハイコントラストで止めるのが色だけなのはバッジと同じ判断で、タグ名も
-    /// ノードも消さない（モジュールドキュメント参照）。
+    /// It is `None` in four cases — not a tag location, an ID missing from the definitions
+    /// (deleted while it was still open), high contrast, and disabled by a setting. In every case
+    /// the caller falls back to the **plain price-tag icon**. That high contrast stops only the
+    /// color is the same decision as for the badge, and neither the tag name nor the node is
+    /// removed (see the module doc).
     ///
-    /// # 走査量
+    /// # Scan volume
     ///
-    /// 定義表を 1 度なめる（[`tag_display_name`](crate::infrastructure::tag_aggregate_filesystem::tag_display_name)
-    /// と同じ形）。呼ばれるのはセクション見出しの一覧——`tag://` なら行数がタグ件数そのもの
-    /// ——とツリーの「タグ」節の子だけで、10 万件ありうる通常のフォルダーはここへ来ない
-    /// （`is_section_listing` が行を見る前に落とす, #1266）。
+    /// Walks the definition table once (the same form as
+    /// [`tag_display_name`](crate::infrastructure::tag_aggregate_filesystem::tag_display_name)).
+    /// It is called only for the listing of a section heading — for `tag://` the row count is the
+    /// tag count itself — and for the children of the "Tags" section of the tree; an ordinary
+    /// folder that may have 100,000 items never reaches here (`is_section_listing` drops it
+    /// before looking at the rows, #1266).
     pub fn icon_tint_for_location(&self, path: &str) -> Option<u32> {
         let VirtualPath::TagQuery { id } = VirtualPath::from_string(path) else {
             return None;
@@ -194,8 +220,8 @@ impl TagState {
         palette.colors.get(&color).map(|c| colorref_to_rgb(*c))
     }
 
-    /// モデル構築（`build_list_model`）時に差す装飾器を返す。`dir` はそのモデルが表示している
-    /// ロケーションで、行の正規 URL を組むのに要る。
+    /// Returns the decorator to plug in when a model is built (`build_list_model`). `dir` is the
+    /// location that model shows, and is needed to build the canonical URL of a row.
     pub fn decorator(&self, dir: VirtualPath) -> TagDecorator {
         TagDecorator {
             palette: self.palette.clone(),
@@ -205,12 +231,13 @@ impl TagState {
     }
 }
 
-/// 付与済みタグを隅バッジと「タグ」列へ載せる [`RowDecorator`]（#1317）。
+/// A [`RowDecorator`] that puts assigned tags into the corner badge and the "Tags" column
+/// (#1317).
 #[derive(Clone)]
 pub struct TagDecorator {
     palette: Arc<RwLock<TagPalette>>,
     store: Option<Arc<TagManager>>,
-    /// この装飾器が付いたモデルが表示しているロケーション。
+    /// The location shown by the model this decorator is attached to.
     dir: VirtualPath,
 }
 
@@ -219,16 +246,17 @@ impl RowDecorator for TagDecorator {
         self.decorate_with_metadata(item, None, roles);
     }
 
-    /// メタデータ条件のルール（#2578）は、一覧モデルが走査で載せた値で評価する。`None`
-    /// （未走査・値なし）ではそのルールは一致しない。
+    /// A metadata-condition rule (#2578) is evaluated with the values the listing model put in by
+    /// scanning. With `None` (not scanned, or no value), that rule does not match.
     fn decorate_with_metadata(
         &self,
         item: &FileItem,
         metadata: Option<&MetadataSortValues>,
         roles: &mut ItemRoles,
     ) {
-        // `..` は隣のフォルダーの入口であって、このフォルダーの項目ではない（#865 / #479 と
-        // 同じ判断）。親のパスが入っているので、付けると親のタグが子の行に出る。
+        // `..` is the entry point to the neighboring folder, not an item of this folder (the same
+        // decision as #865 / #479). It carries the parent's path, so decorating it would show the
+        // parent's tags on the child's row.
         if item.file_type == FileType::ParentDir {
             return;
         }
@@ -239,37 +267,40 @@ impl RowDecorator for TagDecorator {
             return;
         };
         if !palette.enabled {
-            return; // 設定で無効（利用者自身のオプトアウト）。
+            return; // Disabled by a setting (the user's own opt-out).
         }
-        // ここから先は正規 URL を 1 つ組む。付与が 1 件も無いあいだに来ないよう、
-        // 先に安い判定で落としておく。
+        // From here on one canonical URL is built. Drop out early with a cheap check, so that we
+        // do not get here while there is not a single assignment.
         if store.is_empty() {
             return;
         }
         let Some(key) = item_identity_key(&self.dir, item) else {
-            return; // セクション見出しの配下など、覚えられない場所。
+            return; // A place that cannot be remembered, such as under a section heading.
         };
-        // 自動付与ルールの「場所」の限定は**祖先の証人**で判定する（#1455）。同一性キーで
-        // 代用できないのは、Google Drive / Box のそれが祖先を持たない不透明 ID だから。
-        // 階層パスの FS では所在と同じ値になるので、導出が 2 本走るのはクラウドのためだけ。
+        // The restriction of an auto-assignment rule's "location" is judged by the **ancestor
+        // witness** (#1455). The identity key cannot stand in for it because that of Google Drive /
+        // Box is an opaque ID with no ancestors. On a FS with hierarchical paths it is the same
+        // value as the location, so the two derivations run only for the sake of clouds.
         let scope = scope_witness(&self.dir, item);
-        // ルール由来（#1455）も含めて引く。手動付与とルールで別の口を通すと、片方だけ
-        // バッジに出て片方が「タグ」列にしか出ない、といった食い違いが生まれる。
+        // Look up including those that come from rules (#1455). If manual assignments and rules
+        // went through separate routes, a mismatch would arise, such as one appearing as a badge
+        // and the other only in the "Tags" column.
         let tags = store.tags_for_item(&key, scope.as_deref(), item, &|| metadata.cloned());
         if tags.is_empty() {
             return;
         }
-        // 色の丸は色表があるときだけ。ハイコントラストでは空になるので描かないが、
-        // 下の `tags_text` は**必ず**埋める——タグ名は非色覚的な手掛かりで、色を出せない
-        // ときこそ要る（「タグ」列とインフォチップがここを読む）。
+        // The colored dot only when there is a color table. In high contrast it is empty so nothing
+        // is drawn, but the `tags_text` below is **always** filled — the tag name is a non-color
+        // cue, and it is needed all the more when colors cannot be shown (the "Tags" column and
+        // the info chip read it here).
         for tag in &tags {
             if let Some(color) = palette.colors.get(&tag.color) {
                 roles.overlays.push(RowOverlay {
                     kind: OverlayKind::Dot { color: color.0 },
                     corner: TAG_CORNER,
-                    // 色だけで意味を伝えないための口（#479）。タグは利用者が名前を付けるので、
-                    // 静的なメッセージ ID では表せない——インフォチップ（#896）は
-                    // `tags_text` を読む。
+                    // The inlet for not conveying meaning by color alone (#479). The user names
+                    // tags, so they cannot be expressed by a static message ID — the info chip
+                    // (#896) reads `tags_text`.
                     label_key: None,
                 });
             }
@@ -282,9 +313,10 @@ impl RowDecorator for TagDecorator {
     }
 }
 
-/// 現在のテーマトークンと設定から「タグ色 → 描画色」表を組む。
+/// Builds the "tag color → drawing color" table from the current theme tokens and settings.
 ///
-/// ハイコントラストでは常に空（引数の設定値によらない）。設定で無効なときも空。
+/// Always empty in high contrast (regardless of the setting passed in). Also empty when disabled
+/// by a setting.
 fn build_colors(tokens: &ColorTokens, config: &AppConfig) -> HashMap<TagColor, COLORREF> {
     if !config.tags_enabled() {
         return HashMap::new();
@@ -295,9 +327,10 @@ fn build_colors(tokens: &ColorTokens, config: &AppConfig) -> HashMap<TagColor, C
         .collect()
 }
 
-/// [`DEFAULT_COLORS`] から `color` の実効描画色を引く。ハイコントラストでは常に `None`
-/// （タグ機能の有効/無効は問わない——呼び出し側がタグ以外の用途（タブの色帯 #1437）にも
-/// 使うため、ここでは `tags_enabled` を見ない）。
+/// Looks up the effective drawing color of `color` from [`DEFAULT_COLORS`]. Always `None` in high
+/// contrast (whether the tag feature is enabled does not matter — callers also use it for
+/// purposes other than tags (the color band of a tab, #1437), so `tags_enabled` is not looked at
+/// here).
 pub fn palette_colorref(color: TagColor, tokens: &ColorTokens) -> Option<COLORREF> {
     if tokens.high_contrast {
         return None;
@@ -309,13 +342,13 @@ pub fn palette_colorref(color: TagColor, tokens: &ColorTokens) -> Option<COLORRE
         .map(|(_, light, dk)| to_colorref(if dark { *dk } else { *light }))
 }
 
-/// `0xRRGGBB` を `COLORREF`（`0x00BBGGRR`）へ。
+/// Converts `0xRRGGBB` to a `COLORREF` (`0x00BBGGRR`).
 fn to_colorref(rgb: u32) -> COLORREF {
     let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
     COLORREF((b << 16) | (g << 8) | r)
 }
 
-/// `COLORREF`（`0x00BBGGRR`）を `0xRRGGBB` へ。
+/// Converts a `COLORREF` (`0x00BBGGRR`) to `0xRRGGBB`.
 fn colorref_to_rgb(color: COLORREF) -> u32 {
     let (b, g, r) = (
         (color.0 >> 16) & 0xFF,
@@ -325,13 +358,13 @@ fn colorref_to_rgb(color: COLORREF) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// 下地が暗いか（#865 / #479 の同名関数と同じ判断。テーマの `mode` ではなく実際の下地の
-/// 明るさで決める）。
+/// Whether the ground is dark (the same decision as the same-named function in #865 / #479:
+/// decided by the brightness of the actual ground, not by the theme's `mode`).
 fn is_dark_surface(bg: COLORREF) -> bool {
     relative_luminance(colorref_to_rgb(bg)) < 0.5
 }
 
-/// WCAG 2.1 の相対輝度（0.0..=1.0）。
+/// The WCAG 2.1 relative luminance (0.0..=1.0).
 fn relative_luminance(rgb: u32) -> f64 {
     let channel = |shift: u32| {
         let c = ((rgb >> shift) & 0xFF) as f64 / 255.0;
@@ -352,7 +385,7 @@ mod tests {
     use crate::presentation::theme::color_tokens::{AccentColors, SystemColors};
     use std::path::PathBuf;
 
-    /// バッジに要求するコントラスト比（WCAG 2.1 の非テキスト基準 1.4.11）。
+    /// The contrast ratio required of a badge (the WCAG 2.1 non-text criterion, 1.4.11).
     const MIN_CONTRAST_RATIO: f64 = 3.0;
 
     fn contrast_ratio(a: u32, b: u32) -> f64 {
@@ -391,12 +424,12 @@ mod tests {
         )
     }
 
-    /// タグを 2 つ定義し、`a.txt` へ両方付けた状態を作る。
+    /// Defines two tags and builds the state with both attached to `a.txt`.
     fn state_with_tags() -> (TagState, Arc<TagManager>, TagId, TagId) {
         let store = Arc::new(TagManager::new());
         let red = store.create("作業中", TagColor::Red).id;
         let blue = store.create("あとで読む", TagColor::Blue).id;
-        let key = item_identity_key(&dir(), &item("a.txt")).expect("導出できる");
+        let key = item_identity_key(&dir(), &item("a.txt")).expect("can be derived");
         store.assign(&key, &red);
         store.assign(&key, &blue);
         let state = TagState::new(store.clone());
@@ -419,21 +452,21 @@ mod tests {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(
                     ratio >= MIN_CONTRAST_RATIO,
-                    "{color:?} の {} 用色 #{fg:06X} は下地 #{bg:06X} に対し {ratio:.2}:1 で {MIN_CONTRAST_RATIO}:1 未満",
-                    if dark { "ダーク" } else { "ライト" },
+                    "{color:?}: the {} color #{fg:06X} is {ratio:.2}:1 against the ground #{bg:06X}, below {MIN_CONTRAST_RATIO}:1",
+                    if dark { "dark" } else { "light" },
                 );
             }
         }
     }
 
-    /// 色を足して描画色を忘れると、その色のタグだけ**静かにバッジが出なくなる**
-    /// （`decorate` は色を引けないタグを読み飛ばす）。
+    /// If a color is added and its drawing color is forgotten, only tags of that color **silently
+    /// stop showing a badge** (`decorate` skips a tag whose color cannot be looked up).
     #[test]
     fn every_palette_color_has_a_drawing_color_and_they_are_distinct() {
         for color in TagColor::ALL {
             assert!(
                 DEFAULT_COLORS.iter().any(|(c, _, _)| c == color),
-                "{color:?} の描画色が無い"
+                "{color:?} has no drawing color"
             );
         }
         assert_eq!(DEFAULT_COLORS.len(), TagColor::ALL.len());
@@ -445,7 +478,7 @@ mod tests {
             assert_eq!(
                 used.len(),
                 DEFAULT_COLORS.len(),
-                "同じ色を 2 つが使っている"
+                "two colors use the same color"
             );
         }
     }
@@ -462,19 +495,20 @@ mod tests {
             OverlayKind::Dot {
                 color: to_colorref(DEFAULT_COLORS[0].1).0
             },
-            "定義順の先頭（赤）が最初のバッジ"
+            "the first in definition order (red) is the first badge"
         );
-        // 列は付いているタグ全体を持つ（バッジは枠に収まるぶんしか描かれない）。
+        // The column holds all the attached tags (a badge is drawn only as far as it fits in the
+        // frame).
         assert_eq!(roles.tags_text, "作業中, あとで読む");
 
-        // タグの付いていない項目は無装飾のまま。
+        // An item with no tag stays undecorated.
         let untagged = decorate(&state, &item("b.txt"));
         assert!(untagged.overlays.is_empty());
         assert!(untagged.tags_text.is_empty());
     }
 
-    /// バッジの隅は状態オーバーレイ（#479）と別。同じ隅だと Git 管理下のフォルダーで
-    /// 重なって両方読めなくなる。
+    /// The badge's corner is separate from the state overlay's (#479). In the same corner, they
+    /// would overlap in a folder under Git and neither could be read.
     #[test]
     fn tag_badges_avoid_the_overlay_status_corner() {
         assert_ne!(TAG_CORNER, OverlayCorner::BottomRight);
@@ -483,7 +517,8 @@ mod tests {
     #[test]
     fn parent_dir_never_gets_a_badge() {
         let (state, store, red, _) = state_with_tags();
-        // 親フォルダー自身にタグを付けたうえで、`..` 行に出ないことを見る。
+        // Attach a tag to the parent folder itself, then check that it does not show on the `..`
+        // row.
         let parent_key = VirtualPath::from_physical(PathBuf::from(r"C:\work")).to_canonical_url();
         store.assign(&parent_key, &red);
 
@@ -500,46 +535,47 @@ mod tests {
         assert!(roles.tags_text.is_empty());
     }
 
-    /// #905: ハイコントラストでは独自色を混ぜない。**止めるのは色の丸だけ**で、タグ名・
-    /// 「タグ」列・インフォチップ・付与メニューは残す。
+    /// #905: do not mix in custom colors in high contrast. **Only the colored dot is stopped**;
+    /// the tag name, the "Tags" column, the info chip and the assign menu stay.
     ///
-    /// ここを 1 つのフラグにまとめると、ハイコントラスト利用者だけが非色覚的な手掛かりまで
-    /// 失い、付与も管理もできなくなる（PR#1322 レビュー指摘）。
+    /// If these were folded into one flag, only high-contrast users would lose even the non-color
+    /// cue and could neither assign nor manage (a PR#1322 review finding).
     #[test]
     fn high_contrast_drops_the_colored_dots_but_keeps_the_names() {
         let (state, _, _, _) = state_with_tags();
         state.refresh_colors(&hc_tokens(), &AppConfig::default());
 
         let roles = decorate(&state, &item("a.txt"));
-        assert!(roles.overlays.is_empty(), "色の丸は描かない");
+        assert!(roles.overlays.is_empty(), "no colored dot is drawn");
         assert_eq!(
             roles.tags_text, "作業中, あとで読む",
-            "タグ名は残す（列とインフォチップが読む）"
+            "the tag names stay (the column and the info chip read them)"
         );
         assert!(
             state.is_active(),
-            "付与/解除メニューはハイコントラストでも出す"
+            "the assign / unassign menu is shown even in high contrast"
         );
 
-        // 抜ければ、付け直さずに丸も出る。
+        // Once high contrast is left, the dots show again without reattaching.
         state.refresh_colors(&tokens(false), &AppConfig::default());
         assert_eq!(decorate(&state, &item("a.txt")).overlays.len(), 2);
     }
 
-    /// タグ自身のアイコン色（#1771）は**タグごとに違う**。ここが同じ値を返すようになると、
-    /// キャッシュキーを直しても別タグが同じ絵になる——決定点の段で固定しておく。
+    /// The icon color of the tag itself (#1771) **differs per tag**. If this started returning the
+    /// same value, different tags would get the same picture even after the cache key is fixed —
+    /// so it is pinned at the stage of the decision point.
     #[test]
     fn icon_tint_differs_per_tag_color() {
         let (state, _store, red, blue) = state_with_tags();
         let r = state.icon_tint_for_location(&format!("tag://{red}"));
         let b = state.icon_tint_for_location(&format!("tag://{blue}"));
-        assert_eq!(r, Some(0x00B3_261E), "赤タグ");
-        assert_eq!(b, Some(0x001A_5FB4), "青タグ");
+        assert_eq!(r, Some(0x00B3_261E), "red tag");
+        assert_eq!(b, Some(0x001A_5FB4), "blue tag");
         assert_ne!(r, b);
     }
 
-    /// 実効色はテーマで入れ替わる。バッジと同じ表を引くので、ライト固定で焼くと
-    /// ダークで丸とアイコンの色が食い違う。
+    /// The effective color swaps with the theme. It looks up the same table as the badge, so if it
+    /// were baked in as light only, the colors of the dot and the icon would disagree in dark.
     #[test]
     fn icon_tint_follows_theme() {
         let (state, _store, red, _blue) = state_with_tags();
@@ -549,8 +585,8 @@ mod tests {
         assert_eq!(state.icon_tint_for_location(&loc), Some(0x00FF_8A80));
     }
 
-    /// ハイコントラストでは色を出さない＝素の値札アイコンのまま（#1317 と同じ判断で、
-    /// 止めるのは独自色だけ。ノードそのものは消さない）。
+    /// In high contrast no color is shown, i.e. the plain price-tag icon stays (the same decision
+    /// as #1317: only the custom color is stopped, and the node itself is not removed).
     #[test]
     fn icon_tint_is_none_on_high_contrast() {
         let (state, _store, red, _blue) = state_with_tags();
@@ -558,7 +594,7 @@ mod tests {
         assert_eq!(state.icon_tint_for_location(&format!("tag://{red}")), None);
     }
 
-    /// 設定でタグを切ったときも色を出さない。
+    /// No color is shown when tags are turned off by a setting either.
     #[test]
     fn icon_tint_is_none_when_tags_disabled() {
         let (state, _store, red, _blue) = state_with_tags();
@@ -572,8 +608,9 @@ mod tests {
         assert_eq!(state.icon_tint_for_location(&format!("tag://{red}")), None);
     }
 
-    /// タグのロケーションでない行と、定義に無い ID は色を持たない。**クラウドのブランド
-    /// ロゴを単色に潰さない**ための関門でもある（同じ決定点をセクション見出しの一覧が通る）。
+    /// A row that is not a tag location, and an ID missing from the definitions, have no color.
+    /// It is also the gate that **keeps the brand logos of clouds from being flattened to a single
+    /// color** (the listing of a section heading passes through the same decision point).
     #[test]
     fn icon_tint_is_none_for_unknown_or_non_tag_path() {
         let (state, _store, _red, _blue) = state_with_tags();
@@ -588,7 +625,8 @@ mod tests {
         }
     }
 
-    /// 設定 `[tags] enabled = false` は利用者自身のオプトアウトなので、こちらは全部止める。
+    /// The setting `[tags] enabled = false` is the user's own opt-out, so that one stops
+    /// everything.
     #[test]
     fn the_config_switch_turns_tags_off_entirely() {
         let (state, _, _, _) = state_with_tags();
@@ -602,11 +640,12 @@ mod tests {
 
         let roles = decorate(&state, &item("a.txt"));
         assert!(roles.overlays.is_empty());
-        assert!(roles.tags_text.is_empty(), "名前も出さない");
-        assert!(!state.is_active(), "メニューも出さない");
+        assert!(roles.tags_text.is_empty(), "the names are not shown either");
+        assert!(!state.is_active(), "the menu is not shown either");
     }
 
-    /// 設定オフはハイコントラストより強い（ハイコントラスト中に設定を切ったら全部止まる）。
+    /// The setting being off is stronger than high contrast (if the setting is turned off during
+    /// high contrast, everything stops).
     #[test]
     fn the_config_switch_wins_over_high_contrast() {
         let (state, _, _, _) = state_with_tags();
@@ -629,8 +668,8 @@ mod tests {
         assert_ne!(light.get(&TagColor::Red), dark.get(&TagColor::Red));
     }
 
-    /// 装飾器が組むキーは**付与側と同じ関数**を通る。別々に導出すると、フラット ID の
-    /// クラウド（#774）で「付けたのに出ない」になる。
+    /// The key the decorator builds passes through **the same function as the assigning side**. If
+    /// derived separately, a cloud with flat IDs (#774) would get "attached but not shown".
     #[test]
     fn the_lookup_key_matches_the_one_used_when_assigning() {
         let store = Arc::new(TagManager::new());
@@ -646,8 +685,8 @@ mod tests {
             None,
             0,
         );
-        // 付与側と同じ導出。
-        let key = item_identity_key(&gdrive, &item).expect("Google Drive の項目");
+        // The same derivation as the assigning side.
+        let key = item_identity_key(&gdrive, &item).expect("a Google Drive item");
         store.assign(&key, &tag);
 
         let state = TagState::new(store);
@@ -666,10 +705,11 @@ mod tests {
         }
     }
 
-    // ---- 自動付与ルール（#1455）----
+    // ---- Auto-assignment rules (#1455) ----
 
-    /// メタデータ条件のルールのタグは、走査済みの値を渡した行にだけ出る（#2578）。値を渡さない
-    /// `decorate`（未走査）で出る、または値を渡しても出ないと落ちる。
+    /// The tag of a metadata-condition rule shows only on a row that is given the scanned values
+    /// (#2578). Fails if it shows with `decorate` that is given no values (not scanned), or does
+    /// not show even when values are given.
     #[test]
     fn rule_badge_appears_with_scanned_metadata() {
         let store = Arc::new(TagManager::new());
@@ -701,11 +741,12 @@ mod tests {
         state
             .decorator(dir())
             .decorate_with_metadata(&it, None, &mut without);
-        assert!(without.tags_text.is_empty(), "未走査は不一致");
+        assert!(without.tags_text.is_empty(), "not scanned means no match");
         assert!(decorate(&state, &it).tags_text.is_empty());
     }
 
-    /// タグ機能の無効（オプトアウト）では、メタデータ条件のルールがあっても走査の需要にしない。
+    /// When the tag feature is disabled (opt-out), metadata-condition rules are not made a demand
+    /// for scanning even if they exist.
     #[test]
     fn metadata_rules_are_not_demanded_when_tags_are_off() {
         let store = Arc::new(TagManager::new());
@@ -727,8 +768,8 @@ mod tests {
         assert!(!TagState::default().has_metadata_rules());
     }
 
-    /// ルールで付いたタグも、手で付けたものと同じくバッジと「タグ」列に出る。装飾器が
-    /// 手動付与だけを引いていると、ここが空になる。
+    /// A tag attached by a rule shows in the badge and the "Tags" column just like one attached by
+    /// hand. If the decorator looked up only manual assignments, this would be empty.
     #[test]
     fn a_rule_tag_reaches_the_badge_and_the_column() {
         let store = Arc::new(TagManager::new());
@@ -743,12 +784,12 @@ mod tests {
         assert_eq!(roles.tags_text, "作業中");
         assert_eq!(roles.overlays.len(), 1);
 
-        // 条件に合わない行は無装飾のまま。
+        // A row that does not meet the condition stays undecorated.
         assert!(decorate(&state, &item("report.txt")).tags_text.is_empty());
     }
 
-    /// 付与が 1 件も無くてもルールは効く。装飾器の早期打ち切りが付与だけを見ていると、
-    /// ここで黙って抜けてルールがまったく出ない。
+    /// Rules take effect even with not a single assignment. If the decorator's early cut-off looked
+    /// only at assignments, it would silently drop out here and no rule would show at all.
     #[test]
     fn rules_work_even_with_an_empty_assignment_table() {
         let store = Arc::new(TagManager::new());
@@ -756,14 +797,17 @@ mod tests {
         store.set_rules(vec![crate::application::tag_rule::TagRule::new(
             red, "*.bak", "", true,
         )]);
-        assert!(store.assigned_keys().is_empty(), "付与表は空");
+        assert!(
+            store.assigned_keys().is_empty(),
+            "the assignment table is empty"
+        );
 
         let state = TagState::new(store);
         state.refresh_colors(&tokens(false), &AppConfig::default());
         assert_eq!(decorate(&state, &item("a.bak")).tags_text, "作業中");
     }
 
-    /// `[tags] enabled = false` は利用者自身のオプトアウトなので、ルール由来も止まる。
+    /// `[tags] enabled = false` is the user's own opt-out, so those that come from rules stop too.
     #[test]
     fn the_opt_out_also_hides_rule_tags() {
         let store = Arc::new(TagManager::new());
@@ -783,7 +827,8 @@ mod tests {
         assert!(roles.tags_text.is_empty());
     }
 
-    /// ハイコントラストでの倒し方も手動付与と同じ——色の丸だけ落ち、タグ名は残る。
+    /// How it falls in high contrast is the same as for manual assignment — only the colored dot
+    /// drops, and the tag name stays.
     #[test]
     fn high_contrast_keeps_the_name_of_a_rule_tag() {
         let store = Arc::new(TagManager::new());
@@ -795,17 +840,18 @@ mod tests {
         state.refresh_colors(&hc_tokens(), &AppConfig::default());
 
         let roles = decorate(&state, &item("a.bak"));
-        assert!(roles.overlays.is_empty(), "色の丸は描かない");
-        assert_eq!(roles.tags_text, "作業中", "名前は残す");
+        assert!(roles.overlays.is_empty(), "no colored dot is drawn");
+        assert_eq!(roles.tags_text, "作業中", "the name stays");
     }
 
-    /// `..` はルールでも装飾しない。親のパスが入っているので、条件に当たると親のタグが
-    /// 子の行に出る（手動付与で塞いだのと同じ穴）。
+    /// `..` is not decorated by rules either. It carries the parent's path, so if it hit a
+    /// condition the parent's tags would show on the child's row (the same hole that was closed
+    /// for manual assignment).
     #[test]
     fn parent_dir_never_gets_a_rule_tag() {
         let store = Arc::new(TagManager::new());
         let red = store.create("作業中", TagColor::Red).id;
-        // `..` の名前そのものに当たる条件を意図して置く。
+        // Deliberately place a condition that hits the name of `..` itself.
         store.set_rules(vec![crate::application::tag_rule::TagRule::new(
             red,
             "type:folder",

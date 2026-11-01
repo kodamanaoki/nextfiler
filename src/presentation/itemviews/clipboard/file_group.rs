@@ -1,18 +1,23 @@
-//! 他アプリの仮想ファイル（`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`）の受け入れ（#874）。
+//! Accepting virtual files from other apps (`CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`)
+//! (#874).
 //!
-//! Outlook の添付やメール本体、圧縮ソフトのプレビューなど、実体パスを持たないデータは `CF_HDROP`
-//! では渡らず、記述子（何が何バイトあるか）と本体（`lindex` 指定で 1 件ずつ引く）に分かれて
-//! クリップボードへ載る。ここでは記述子を読んで**一時ディレクトリへ実体化**し、以降は
-//! ローカルファイルの貼り付け（#873）と同じ `evaluate_drop` → `submit_transfer` の経路へ流す。
-//! 宛先がクラウドでも既存のクロス FS 転送がそのまま使えるのが、この形に寄せる理由。
+//! Data that has no real path, such as an Outlook attachment or mail body, or a preview from a
+//! compression tool, does not come through `CF_HDROP`; it is placed on the clipboard split into
+//! descriptors (what is how many bytes) and bodies (pulled one by one with `lindex`). Here the
+//! descriptors are read and the data is **materialized into a temporary directory**, and from
+//! then on it flows into the same `evaluate_drop` → `submit_transfer` route as pasting local
+//! files (#873). The reason for fitting this shape is that the existing cross-FS transfer can be
+//! used as it is even when the destination is a cloud.
 //!
-//! 実体化は **UI スレッド上で同期的に**行う。`IDataObject` は取得したアパートメントに属し、
-//! ワーカースレッドへ渡すにはマーシャリング（`CoMarshalInterThreadInterfaceInStream`）が要る一方、
-//! この経路の実データはメール添付が主で小さいため、複雑さに見合わないと判断した。巨大なデータを
-//! 載せるアプリからの貼り付けでは、実体化の間 UI が止まる。
+//! Materialization is done **synchronously on the UI thread**. An `IDataObject` belongs to the
+//! apartment it was obtained in, and handing it to a worker thread needs marshaling
+//! (`CoMarshalInterThreadInterfaceInStream`), whereas the real data on this route is mostly mail
+//! attachments and small, so it was judged not worth the complexity. When pasting from an app
+//! that places huge data, the UI stops during materialization.
 //!
-//! 逆向き（NextFiler のクラウド／アーカイブを他アプリへ渡す側）は
-//! [`super::set_clipboard_virtual`] と [`virtual_data_object`](crate::presentation::itemviews::virtual_data_object)。
+//! The reverse direction (handing NextFiler's cloud / archive items to other apps) is
+//! [`super::set_clipboard_virtual`] and
+//! [`virtual_data_object`](crate::presentation::itemviews::virtual_data_object).
 
 use std::fs;
 use std::io::Write;
@@ -32,34 +37,39 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::HSTRING;
 
-/// クリップボードの仮想ファイル群を一時ディレクトリへ実体化した結果（#874）。
+/// The result of materializing the virtual files on the clipboard into a temporary directory
+/// (#874).
 pub struct MaterializedGroup {
-    /// 実体化先の一時ディレクトリ。転送ジョブの完了後に呼び出し側が削除する。
+    /// The temporary directory materialized into. The caller deletes it after the transfer job
+    /// completes.
     pub temp_dir: PathBuf,
-    /// 転送のソースになる top-level の絶対パス（`temp_dir` 直下）。空にはならない。
+    /// Absolute paths of the top-level items that become the transfer sources (directly under
+    /// `temp_dir`). Never empty.
     pub paths: Vec<PathBuf>,
 }
 
-/// 記述子 1 件分（実体化に必要な情報だけ）。
+/// One descriptor (only the information needed for materialization).
 struct GroupEntry {
-    /// グループ内の相対パス（区切り正規化・安全性検証済み）。
+    /// The path relative to the group (separators normalized, safety verified).
     rel_path: PathBuf,
     is_dir: bool,
 }
 
-/// クリップボードに仮想ファイル群（`CFSTR_FILEDESCRIPTORW`）が載っているか。メニューの活性
-/// 判定から呼ぶため、クリップボードを開かない `IsClipboardFormatAvailable` で確かめる。
+/// Whether the clipboard holds a group of virtual files (`CFSTR_FILEDESCRIPTORW`). It is called
+/// from the menu's enablement check, so it is determined with `IsClipboardFormatAvailable`,
+/// which does not open the clipboard.
 pub fn clipboard_has_file_group() -> bool {
     let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) };
     cf != 0 && unsafe { IsClipboardFormatAvailable(cf) }.is_ok()
 }
 
-/// クリップボードの仮想ファイル群を一時ディレクトリへ実体化する（#874）。載っていない・記述子が
-/// 読めない・1 件も実体化できなかったときは `None`（作りかけの一時ディレクトリは消す）。
+/// Materializes the virtual files on the clipboard into a temporary directory (#874). Returns
+/// `None` when none is placed, the descriptors cannot be read, or not a single one could be
+/// materialized (a half-made temporary directory is deleted).
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleGetClipboard` は STA COM を要求する）。
+/// Call it from a UI thread on which COM/OLE is initialized (`OleGetClipboard` requires STA COM).
 pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
     let data = unsafe { OleGetClipboard() }.ok()?;
     let entries = read_descriptors(&data)?;
@@ -69,11 +79,13 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
 
     let temp_dir = create_temp_dir()?;
     let single = entries.len() == 1;
-    // top-level 単位でバケット（一時サブディレクトリ `temp_dir/<n>/`）へ分離する。
-    // `FILEGROUPDESCRIPTORW` は同名エントリを複数含み得る（Outlook で同名添付を複数コピー等）。
-    // 全部を `temp_dir/<name>` へ書くと後のエントリが先を無言で上書きし、`top_level_names` の
-    // 重複排除で「成功扱いのまま 1 件だけ転送」になる。バケットで分ければ欠落なく転送できる
-    // （宛先での同名衝突は既存のクロス FS 転送が上書き確認で捌く）。
+    // Separate into buckets (temporary subdirectories `temp_dir/<n>/`) per top-level item.
+    // A `FILEGROUPDESCRIPTORW` can contain several entries of the same name (copying several
+    // attachments of the same name in Outlook, etc.). Writing them all to `temp_dir/<name>` would
+    // let a later entry silently overwrite an earlier one, and the deduplication in
+    // `top_level_names` would end in "only one is transferred while treated as a success".
+    // Splitting into buckets lets everything be transferred without loss (a same-name conflict at
+    // the destination is handled by the existing cross-FS transfer with an overwrite prompt).
     let (bucket_of, top_names) = assign_buckets(&entries);
 
     let mut ok = true;
@@ -96,7 +108,8 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
         }
     }
     if !ok {
-        // 一部だけ貼り付いた状態は「成功したように見えて中身が欠けている」ため作らない。
+        // A partly pasted state "looks like a success but is missing content", so it is not
+        // created.
         let _ = fs::remove_dir_all(&temp_dir);
         return None;
     }
@@ -113,11 +126,12 @@ pub fn materialize_clipboard_file_group() -> Option<MaterializedGroup> {
     Some(MaterializedGroup { temp_dir, paths })
 }
 
-/// `CFSTR_FILEDESCRIPTORW`（`FILEGROUPDESCRIPTORW`）を読んで記述子一覧にする。
+/// Reads `CFSTR_FILEDESCRIPTORW` (`FILEGROUPDESCRIPTORW`) into a list of descriptors.
 ///
-/// 中身は他アプリが作ったブロックなので、宣言された件数を鵜呑みにせず**実サイズと突き合わせる**。
-/// 相対名の検証（[`sanitize_rel_path`]）に 1 件でも落ちたら、一部だけ展開して残りを黙って捨てる
-/// のではなくグループ全体を諦める（`None`）。
+/// The content is a block made by another app, so the declared count is not taken at face value
+/// and is **checked against the actual size**. If even one entry fails the validation of the
+/// relative name ([`sanitize_rel_path`]), the whole group is given up (`None`) instead of
+/// extracting only some and silently dropping the rest.
 fn read_descriptors(data: &IDataObject) -> Option<Vec<GroupEntry>> {
     let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
     if cf == 0 {
@@ -150,12 +164,13 @@ fn read_descriptors(data: &IDataObject) -> Option<Vec<GroupEntry>> {
     }
 }
 
-/// `FILEGROUPDESCRIPTORW`（`cItems` + `FILEDESCRIPTORW` 配列, ともに `packed(1)`）を解釈する。
-/// `size` はブロックの実バイト数で、宣言件数がこれを超えていたら壊れたデータとして `None`。
+/// Interprets `FILEGROUPDESCRIPTORW` (`cItems` + an array of `FILEDESCRIPTORW`, both
+/// `packed(1)`). `size` is the actual byte count of the block, and if the declared count exceeds
+/// it, the data is treated as broken and the result is `None`.
 ///
 /// # Safety
 ///
-/// `p` は少なくとも `size` バイト読める有効なポインタであること。
+/// `p` must be a valid pointer from which at least `size` bytes can be read.
 unsafe fn parse_group_descriptor(p: *const u8, size: usize) -> Option<Vec<GroupEntry>> {
     let fd_size = std::mem::size_of::<FILEDESCRIPTORW>();
     if size < 4 {
@@ -167,16 +182,17 @@ unsafe fn parse_group_descriptor(p: *const u8, size: usize) -> Option<Vec<GroupE
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        // packed 構造体なので未アライン読みで丸ごとコピーしてから参照する。
+        // It is a packed struct, so copy it whole with an unaligned read before referring to it.
         let fd: FILEDESCRIPTORW =
             unsafe { std::ptr::read_unaligned(p.add(4 + i * fd_size) as *const FILEDESCRIPTORW) };
         let name_chars = fd.cFileName;
         let end = name_chars.iter().position(|&c| c == 0).unwrap_or(260);
         let name = String::from_utf16_lossy(&name_chars[..end]);
         let rel_path = sanitize_rel_path(&name)?;
-        // 属性は `FD_ATTRIBUTES` が立っているときだけ意味を持つ。フラグを見ずに読むと、
-        // 属性を埋めない送り手の未初期化値をディレクトリ指定と誤読し、本体のあるファイルを
-        // 空フォルダーとして作ってしまう。
+        // The attributes only mean something when `FD_ATTRIBUTES` is set. Reading them without
+        // looking at the flag would misread the uninitialized value of a sender that does not fill
+        // in the attributes as a directory specification, and create a file that has a body as an
+        // empty folder.
         let has_attrs = fd.dwFlags & FD_ATTRIBUTES.0 as u32 != 0;
         out.push(GroupEntry {
             rel_path,
@@ -186,11 +202,12 @@ unsafe fn parse_group_descriptor(p: *const u8, size: usize) -> Option<Vec<GroupE
     Some(out)
 }
 
-/// グループ内相対名を検証して `PathBuf` にする。想定外なら `None`。
+/// Validates a group-relative name and turns it into a `PathBuf`. `None` if it is unexpected.
 ///
-/// `cFileName` は送り手のアプリが自由に書ける文字列なので、そのまま一時ディレクトリへ join すると
-/// `..\..\` や `C:\` で**ディレクトリ外へ書き出せてしまう**。区切りは `\` / `/` の両方を受け、
-/// 各成分が空・`.`・`..`・ドライブ指定（`:` を含む）のいずれかなら弾く。
+/// `cFileName` is a string the sending app can write freely, so joining it to the temporary
+/// directory as it is would **let it write outside the directory** with `..\..\` or `C:\`. Both
+/// `\` and `/` are accepted as separators, and it is rejected if any component is empty, `.`,
+/// `..`, or a drive specification (containing `:`).
 fn sanitize_rel_path(name: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     let mut components = 0usize;
@@ -204,30 +221,35 @@ fn sanitize_rel_path(name: &str) -> Option<PathBuf> {
     if components == 0 { None } else { Some(out) }
 }
 
-/// 各エントリを top-level 単位のバケットへ割り当てる。返り値は `(エントリ→バケット番号,
-/// バケット順の top-level 名)`。バケット数は `top_names.len()`。各エントリは必ずどれかのバケットに
-/// 属し、その top-level が返却 `paths` に含まれる（＝どの記述子も転送から漏れない）。
+/// Assigns each entry to a bucket per top-level item. The return value is `(entry → bucket
+/// number, top-level names in bucket order)`. The number of buckets is `top_names.len()`. Every
+/// entry belongs to some bucket, and its top-level item is contained in the returned `paths`
+/// (i.e. no descriptor is left out of the transfer).
 ///
-/// 新しいバケットを開始する条件は次のいずれか。`FILEGROUPDESCRIPTORW` の記述子順（親→子の慣習）に
-/// 依存せず、先頭コンポーネントだけで判定する。
+/// A new bucket is started under one of the following conditions. It does not depend on the
+/// descriptor order of `FILEGROUPDESCRIPTORW` (the parent → child convention) and decides by the
+/// first component alone.
 ///
-/// - 単一コンポーネント（`a.txt` / `dir`）: それ自身が top-level。同名が連続しても必ず分ける。
-/// - 先頭コンポーネントが直前バケットの top-level 名と異なる（`dir1\a` の次に `dir2\b`）:
-///   親ディレクトリ記述子を持たないグループでも各 top-level を取りこぼさない。
-/// - 同じ `rel_path` が現在のバケットに既出（`dir\a` の次にまた `dir\a`）: 親記述子の無い同名
-///   フォルダー 2 つを別バケットに分け、実体化時の上書きを防ぐ。
+/// - A single component (`a.txt` / `dir`): it is a top-level item itself. It is always split even
+///   when the same name continues.
+/// - The first component differs from the top-level name of the previous bucket (`dir2\b` after
+///   `dir1\a`): no top-level item is missed even in a group without parent directory descriptors.
+/// - The same `rel_path` already appeared in the current bucket (`dir\a` again after `dir\a`):
+///   two same-name folders without parent descriptors are split into separate buckets, which
+///   prevents overwriting at materialization.
 ///
-/// 先頭が子から始まる異常な並びでも、その子の先頭コンポーネントを top-level 名としてバケットを
-/// 開始する（黙って捨てない）。
+/// Even in an abnormal order that starts with a child, a bucket is started with the first
+/// component of that child as the top-level name (it is not silently dropped).
 fn assign_buckets(entries: &[GroupEntry]) -> (Vec<usize>, Vec<PathBuf>) {
     use std::collections::HashSet;
 
     let mut bucket_of = Vec::with_capacity(entries.len());
     let mut top_names: Vec<PathBuf> = Vec::new();
-    // 現在のバケットに実体化済みの rel_path（完全同一パスの再出現で新バケットへ割る判定用）。
+    // The rel_paths already materialized in the current bucket (for deciding to split into a new
+    // bucket when exactly the same path reappears).
     let mut seen_in_bucket: HashSet<PathBuf> = HashSet::new();
     for entry in entries {
-        // `sanitize_rel_path` を通っているので先頭コンポーネントは必ず存在する。
+        // It has passed `sanitize_rel_path`, so the first component always exists.
         let first = PathBuf::from(
             entry
                 .rel_path
@@ -251,16 +273,17 @@ fn assign_buckets(entries: &[GroupEntry]) -> (Vec<usize>, Vec<PathBuf>) {
     (bucket_of, top_names)
 }
 
-/// `lindex = index` の `CFSTR_FILECONTENTS` を `dest` へ書き出す。成功で `true`。
+/// Writes `CFSTR_FILECONTENTS` with `lindex = index` to `dest`. `true` on success.
 ///
-/// 媒体は送り手が選ぶため 3 種すべて要求する。`IStream`（一般的なファイル）、`HGLOBAL`（小さい
-/// データ）、`IStorage`（Outlook のメール本体など複合ドキュメント）。
+/// The sender chooses the medium, so all three kinds are requested: `IStream` (ordinary files),
+/// `HGLOBAL` (small data), and `IStorage` (compound documents such as an Outlook mail body).
 ///
-/// `single`（グループが 1 件だけ）のときは `lindex = -1` での再取得も試す。`lindex` は本来
-/// グループ内の何番目かを指すが、単一データとして載せる送り手（.NET の `DataObject` や
-/// `OleFlushClipboard` 後の静的データ）は添字付き要求を `DV_E_FORMATETC` で断り、
-/// 「全体」を指す `-1` でしか渡さない。複数件のときは同じ中身を全エントリへ書いてしまうため
-/// フォールバックしない。
+/// When `single` (the group has only one entry), a fetch again with `lindex = -1` is also tried.
+/// `lindex` originally points at which one in the group, but a sender that places single data
+/// (.NET's `DataObject`, or static data after `OleFlushClipboard`) refuses an indexed request
+/// with `DV_E_FORMATETC` and hands the data over only with `-1`, which points at "the whole".
+/// With several entries, the same content would be written to every entry, so there is no
+/// fallback.
 fn write_contents(data: &IDataObject, index: usize, single: bool, dest: &Path) -> bool {
     let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) } as u16;
     if cf == 0 {
@@ -314,9 +337,9 @@ fn write_contents(data: &IDataObject, index: usize, single: bool, dest: &Path) -
     }
 }
 
-/// `IStream` の残り全体を `dest` へ書き出す。成功で `true`。
+/// Writes the whole remainder of the `IStream` to `dest`. `true` on success.
 ///
-/// `Read` は要求より少なく返してよい（`S_FALSE`）。0 バイト返却を終端とみなす。
+/// `Read` may return less than requested (`S_FALSE`). A return of 0 bytes is taken as the end.
 fn write_stream(stream: &IStream, dest: &Path) -> bool {
     let Ok(mut file) = fs::File::create(dest) else {
         return false;
@@ -344,7 +367,7 @@ fn write_stream(stream: &IStream, dest: &Path) -> bool {
     file.flush().is_ok()
 }
 
-/// `IStorage`（複合ドキュメント）を `dest` へ複合ファイルとして書き出す。成功で `true`。
+/// Writes the `IStorage` (compound document) to `dest` as a compound file. `true` on success.
 fn write_storage(storage: &IStorage, dest: &Path) -> bool {
     let path = HSTRING::from(dest.as_os_str());
     let mode = STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
@@ -359,8 +382,9 @@ fn write_storage(storage: &IStorage, dest: &Path) -> bool {
     }
 }
 
-/// 実体化先の一時ディレクトリを作る。他プロセス・同プロセスの連続貼り付けと衝突しないよう、
-/// プロセス ID・時刻・単調増加のカウンターを混ぜた名前にする。
+/// Creates the temporary directory to materialize into. To avoid colliding with other processes
+/// or with consecutive pastes in the same process, the name mixes the process ID, the time, and
+/// a monotonically increasing counter.
 fn create_temp_dir() -> Option<PathBuf> {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -394,7 +418,7 @@ mod tests {
             sanitize_rel_path("dir\\sub\\a.txt"),
             Some(PathBuf::from("dir").join("sub").join("a.txt"))
         );
-        // 送り手が `/` 区切りで書いてくることもある。
+        // A sender may also write with `/` separators.
         assert_eq!(
             sanitize_rel_path("dir/a.txt"),
             Some(PathBuf::from("dir").join("a.txt"))
@@ -403,7 +427,8 @@ mod tests {
 
     #[test]
     fn sanitize_rejects_escapes_out_of_the_temp_dir() {
-        // 親への遡上・絶対パス・ドライブ指定は一時ディレクトリの外へ書けてしまう。
+        // Going up to the parent, absolute paths and drive specifications can write outside the
+        // temporary directory.
         assert_eq!(sanitize_rel_path(".."), None);
         assert_eq!(sanitize_rel_path("..\\..\\evil.txt"), None);
         assert_eq!(sanitize_rel_path("C:\\evil.txt"), None);
@@ -412,8 +437,8 @@ mod tests {
         assert_eq!(sanitize_rel_path(""), None);
     }
 
-    /// `FILEGROUPDESCRIPTORW`（`cItems` + 記述子配列）のバイト列を組み立てる。送り手アプリが
-    /// 載せてくるブロックの再現。
+    /// Builds the byte sequence of a `FILEGROUPDESCRIPTORW` (`cItems` + a descriptor array). A
+    /// reproduction of the block a sending app places.
     fn group_bytes(items: &[(&str, bool)]) -> Vec<u8> {
         let fd_size = std::mem::size_of::<FILEDESCRIPTORW>();
         let mut buf = Vec::with_capacity(4 + items.len() * fd_size);
@@ -453,10 +478,11 @@ mod tests {
 
     #[test]
     fn directory_attribute_is_ignored_without_the_attributes_flag() {
-        // `FD_ATTRIBUTES` を立てない送り手の `dwFileAttributes` は未初期化値であり得る。
-        // それをディレクトリ指定と誤読すると、本体のあるファイルを空フォルダーとして作ってしまう。
+        // The `dwFileAttributes` of a sender that does not set `FD_ATTRIBUTES` can be an
+        // uninitialized value. Misreading it as a directory specification would create a file that
+        // has a body as an empty folder.
         let mut buf = group_bytes(&[("a.txt", true)]);
-        let flags_at = 4; // cItems の直後が dwFlags
+        let flags_at = 4; // dwFlags comes right after cItems
         buf[flags_at..flags_at + 4].copy_from_slice(&0u32.to_le_bytes());
         let parsed = unsafe { parse_group_descriptor(buf.as_ptr(), buf.len()) }.expect("parsed");
         assert!(!parsed[0].is_dir);
@@ -464,11 +490,12 @@ mod tests {
 
     #[test]
     fn rejects_group_descriptor_shorter_than_declared_count() {
-        // 件数だけ大きく宣言されたブロックを信じると、確保外を記述子として読んでしまう。
+        // Trusting a block that merely declares a large count would read memory outside the
+        // allocation as descriptors.
         let buf = group_bytes(&[("a.txt", false)]);
         let truncated = &buf[..buf.len() - 1];
         assert!(unsafe { parse_group_descriptor(truncated.as_ptr(), truncated.len()) }.is_none());
-        // ヘッダーだけ・空グループも受け付けない。
+        // A header-only or empty group is not accepted either.
         assert!(unsafe { parse_group_descriptor(buf.as_ptr(), 2) }.is_none());
         let empty = group_bytes(&[]);
         assert!(unsafe { parse_group_descriptor(empty.as_ptr(), empty.len()) }.is_none());
@@ -476,14 +503,16 @@ mod tests {
 
     #[test]
     fn rejects_whole_group_when_any_name_escapes_the_temp_dir() {
-        // 1 件でも危険な名前があれば、安全な残りだけ展開して成功に見せず全体を諦める。
+        // If even one name is dangerous, the whole is given up instead of extracting only the safe
+        // rest and making it look like a success.
         let buf = group_bytes(&[("ok.txt", false), ("..\\evil.txt", false)]);
         assert!(unsafe { parse_group_descriptor(buf.as_ptr(), buf.len()) }.is_none());
     }
 
     #[test]
     fn buckets_group_a_folder_with_its_descendants() {
-        // フォルダーとその子孫は 1 バケットにまとまり、次の top-level から新バケットになる。
+        // A folder and its descendants gather in one bucket, and the next top-level item starts a
+        // new bucket.
         let entries = vec![
             entry("dir", true),
             entry("dir\\a.txt", false),
@@ -500,8 +529,9 @@ mod tests {
 
     #[test]
     fn same_named_top_levels_land_in_separate_buckets() {
-        // ここが本 Issue の肝: 同名の top-level を同じパスへ上書きせず、別バケットへ分離する。
-        // 同名ファイル 2 つ。
+        // This is the crux of this Issue: same-name top-level items are not overwritten onto the
+        // same path but separated into different buckets.
+        // Two files of the same name.
         let (bucket_of, top_names) =
             assign_buckets(&[entry("a.txt", false), entry("a.txt", false)]);
         assert_eq!(bucket_of, vec![0, 1]);
@@ -509,7 +539,8 @@ mod tests {
         assert_eq!(top_names[0], PathBuf::from("a.txt"));
         assert_eq!(top_names[1], PathBuf::from("a.txt"));
 
-        // 同名フォルダー 2 つ（各々に子）。子は直近の top-level バケットへ入る。
+        // Two folders of the same name (each with a child). A child goes into the nearest
+        // top-level bucket.
         let entries = vec![
             entry("dir", true),
             entry("dir\\a.txt", false),
@@ -523,7 +554,8 @@ mod tests {
 
     #[test]
     fn bucket_starts_even_if_a_child_comes_first() {
-        // 異常な並び（先頭が子）でも 1 バケットは開始する（黙って捨てない）。
+        // Even in an abnormal order (starting with a child), a bucket is started (not silently
+        // dropped).
         let (bucket_of, top_names) = assign_buckets(&[entry("dir\\a.txt", false)]);
         assert_eq!(bucket_of, vec![0]);
         assert_eq!(top_names, vec![PathBuf::from("dir")]);
@@ -531,8 +563,9 @@ mod tests {
 
     #[test]
     fn distinct_top_levels_without_parent_descriptors_are_all_returned() {
-        // 親ディレクトリ記述子を持たないグループ（先頭コンポーネントが違う子だけ）でも、
-        // 各 top-level を取りこぼさない。記述子順の親→子慣習に依存しないことの回帰テスト。
+        // Even in a group without parent directory descriptors (only children whose first
+        // components differ), no top-level item is missed. A regression test that it does not
+        // depend on the parent → child convention of the descriptor order.
         let entries = vec![entry("dir1\\a.txt", false), entry("dir2\\b.txt", false)];
         let (bucket_of, top_names) = assign_buckets(&entries);
         assert_eq!(bucket_of, vec![0, 1]);
@@ -544,8 +577,8 @@ mod tests {
 
     #[test]
     fn same_path_children_without_parent_descriptors_split_into_buckets() {
-        // 親記述子の無い同名フォルダー 2 つ（完全同一 rel_path が再出現）も別バケットへ分け、
-        // 実体化時に上書きしない。
+        // Two same-name folders without parent descriptors (exactly the same rel_path reappears)
+        // are also split into separate buckets, so nothing is overwritten at materialization.
         let entries = vec![entry("dir\\a.txt", false), entry("dir\\a.txt", false)];
         let (bucket_of, top_names) = assign_buckets(&entries);
         assert_eq!(bucket_of, vec![0, 1]);

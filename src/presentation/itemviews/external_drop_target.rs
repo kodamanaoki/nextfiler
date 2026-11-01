@@ -1,24 +1,31 @@
-//! OLE 経由で届くドロップの受け口（#588 / #1730）。
+//! The receiver of drops arriving via OLE (#588 / #1730).
 //!
-//! `RegisterDragDrop` で登録する `IDropTarget` 実装。**受ける面（[`DropSurface`]）が違うだけで
-//! 中身は 1 つ**で、アイテムビュー（リストペイン／ツリー）とタブバーの両方に登録される。
-//! `CF_HDROP` で渡されるローカルパス群、または自インスタンス由来の仮想ドラッグ（#597）の選択を、
-//! 面から解決した宛先へコピー／移動する。可否判定・転送投入は
-//! [`FileOperationController`](crate::presentation::windows::window_state::FileOperationController)
-//! に委譲し、内部 D&D（#587）と同じ門番（`evaluate_drop`）・合流（`submit_transfer`）に乗せる。
+//! The `IDropTarget` implementation registered with `RegisterDragDrop`. **Only the receiving
+//! surface ([`DropSurface`]) differs; the content is one**, and it is registered for both the item
+//! views (list pane / tree) and the tab bar. It copies / moves the local paths handed over as
+//! `CF_HDROP`, or the selection of a virtual drag originating from our own instance (#597), to the
+//! destination resolved from the surface. The accept/reject decision and the transfer submission
+//! are delegated to
+//! [`FileOperationController`](crate::presentation::windows::window_state::FileOperationController),
+//! and ride on the same gatekeeper (`evaluate_drop`) and merge point (`submit_transfer`) as the
+//! internal D&D (#587).
 //!
-//! 面を 2 つに増やしても分岐が 2 か所（宛先の解決とハイライトの通知）で済むのは、宛先の指し方を
-//! [`DropDestination`] が吸収しているため。右ドラッグメニュー（#590）・仮想ドラッグ（#597）・
-//! move でもソースへ `COPY` を返す二重削除の抑止といった規約は、面によらず 1 つの実装が持つ。
+//! Even with the surfaces increased to two, the branching stays at two places (resolving the
+//! destination and notifying the highlight) because [`DropDestination`] absorbs how the destination
+//! is pointed at. The conventions — the right drag menu (#590), the virtual drag (#597), and the
+//! suppression of double deletion by returning `COPY` to the source even for a move — are held by
+//! one implementation regardless of the surface.
 //!
-//! ハイライト表示は内部 D&D と同じ私的メッセージ（ビューは `ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE`、
-//! 帯は `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE`）を送って駆動する。ドラッグ中のカーソルは OLE 既定
-//! （返した `DROPEFFECT` に追従してコピー／移動／禁止が自動表示される）に委ねるため、自前の
-//! カーソル制御は行わない。**右ドラッグメニュー表示中も同じ**——OLE が効果カーソルを元へ戻すのは
-//! `DoDragDrop` が復帰するとき（＝`Drop` の中で開いたメニューを閉じた後）だが、その間を矢印へ
-//! 直すのはここではなくメニュー側の仕事（#1741。`components::menu_builder::show_popup` が開く
-//! 直前に `SetCursor` する）。「メニューは開く直前のカーソル形を引き継ぐ」はドラッグ固有の話では
-//! ないので、面ごとにもドロップ経路にも書かない。
+//! The highlight display is driven by sending the same private messages as the internal D&D
+//! (`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` for views, `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE` for the
+//! band). The cursor during the drag is left to the OLE default (copy / move / forbidden are shown
+//! automatically following the returned `DROPEFFECT`), so no cursor control of our own is done.
+//! **The same holds while the right drag menu is shown** — OLE restores the effect cursor when
+//! `DoDragDrop` returns (= after closing the menu opened inside `Drop`), but fixing the cursor to
+//! an arrow in between is the menu's job, not this one's (#1741.
+//! `components::menu_builder::show_popup` calls `SetCursor` right before opening). "A menu inherits the cursor shape from just
+//! before it opens" is not specific to dragging, so it is written neither per surface nor in the
+//! drop route.
 
 use crate::presentation::components::popup_menu::MenuPopupStyle;
 use crate::presentation::components::specs::{
@@ -46,31 +53,36 @@ use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetParent, GetWindowLongPtrW};
 use windows::core::{Ref, implement};
 
-/// ドロップを受ける面（#1730）。COM 側と門番の間で「宛先をどう指すか」の違いを吸収する。
+/// The surface that receives drops (#1730). Absorbs, between the COM side and the gatekeeper, the
+/// difference in "how the destination is pointed at".
 #[derive(Clone, Copy)]
 pub enum DropSurface {
-    /// アイテムビュー（リストペイン／ツリー, #588）。宛先はビュー上の点。
+    /// An item view (list pane / tree, #588). The destination is a point on the view.
     View(HWND),
-    /// タブバー（#1730）。宛先は帯が当たり判定したタブで、**矩形も並び順も帯だけが知っている**。
+    /// The tab bar (#1730). The destination is the tab hit-tested by the band, and **only the band
+    /// knows the rectangles and the order**.
     TabBar(HWND),
-    /// フォルダーバー（#1431）。宛先はバーが当たり判定した登録フォルダーのボタン。
+    /// The folder bar (#1431). The destination is the button of a bookmark hit-tested by
+    /// the bar.
     FolderBar(HWND),
 }
 
 impl DropSurface {
-    /// `RegisterDragDrop` の登録先＝座標変換とドラッグ画像の基準になる窓。
+    /// The registration target of `RegisterDragDrop` = the window that is the basis for coordinate
+    /// conversion and the drag image.
     fn hwnd(self) -> HWND {
         match self {
             Self::View(h) | Self::TabBar(h) | Self::FolderBar(h) => h,
         }
     }
 
-    /// クライアント座標 `client` の宛先。`armed` はこのドラッグがファイルのドラッグか。
+    /// The destination at client coordinates `client`. `armed` is whether this drag is a file drag.
     ///
-    /// **帯は武装していなければ問い合わせない。** 帯への問い合わせは滞留の計測も進める
-    /// （#1498）ので、ブラウザーからのテキストドラッグで訊くとタブが勝手に切り替わる。
-    /// ビュー側は座標がそのまま宛先なので `armed` を見ない——見ると、可否に依らず続けるべき
-    /// 端の自動スクロール（#590）まで止まる。
+    /// **The band is not queried unless armed.** A query to the band also advances the dwell
+    /// measurement (#1498), so asking during a text drag from a browser would switch tabs on its
+    /// own. The view side does not look at `armed`, because the coordinates are the destination
+    /// as they are — looking at it would also stop the auto-scroll at the edge (#590), which should
+    /// continue regardless of whether a drop is possible.
     fn resolve_target(self, client: POINT, armed: bool) -> Option<DropDestination> {
         match self {
             Self::View(view) => Some(DropDestination::View {
@@ -81,18 +93,18 @@ impl DropSurface {
             Self::TabBar(bar) => armed
                 .then(|| tab_control::drop_destination_at(bar, client))
                 .flatten(),
-            // バーも帯と同じく、ファイルのドラッグでないときは問い合わせない（hover を出さない）。
+            // As with the band, the bar is not queried unless it is a file drag (no hover shown).
             Self::FolderBar(bar) => armed
                 .then(|| folder_bar::drop_destination_at(bar, client))
                 .flatten(),
         }
     }
 
-    /// ドラッグ位置を面へ通知する（ハイライト・端の自動スクロール）。
+    /// Notifies the surface of the drag position (highlight, auto-scroll at the edge).
     ///
-    /// 帯側が no-op なのは、[`Self::resolve_target`] の問い合わせが同じ通知を兼ねているため
-    /// （帯の hover は可否ではなく「いまどのタブを指しているか」で決まるので、`droppable` を
-    /// 渡す必要も無い）。
+    /// The band side is a no-op because the query of [`Self::resolve_target`] doubles as the same
+    /// notification (the band's hover is decided not by whether a drop is possible but by "which
+    /// tab is being pointed at now", so there is no need to pass `droppable`).
     fn notify_drag_over(self, client: POINT, droppable: bool) {
         match self {
             Self::View(view) => send_external_drag_over(view, client.x, client.y, droppable),
@@ -100,7 +112,7 @@ impl DropSurface {
         }
     }
 
-    /// ドラッグが離れた / 終わったことを面へ通知する。
+    /// Notifies the surface that the drag left or ended.
     fn notify_drag_leave(self) {
         match self {
             Self::View(view) => send_external_drag_leave(view),
@@ -109,78 +121,84 @@ impl DropSurface {
         }
     }
 
-    /// モーダル（右ドラッグメニュー #590）へ入る前に、面が持つ**タイマー**を畳む。
+    /// Before entering the modal (the right drag menu #590), folds up the **timers** the surface
+    /// has.
     ///
-    /// 帯の 700ms 自動切替（#1498）はメニューのメッセージ配布で発火するので、畳まないと
-    /// 押している最中にタブが切り替わる（宛先は解決済みなので転送先は変わらないが、表示が
-    /// 動くのは驚きが大きい）。`NFTB_DRAG_LEAVE` は冪等なので、ドロップ終端でもう一度
-    /// 送られても構わない。
+    /// The band's 700 ms auto-switch (#1498) fires through the menu's message dispatch, so without
+    /// folding it up the tab would switch while the button is held down (the destination is already
+    /// resolved so the transfer target does not change, but the display moving is a big surprise).
+    /// `NFTB_DRAG_LEAVE` is idempotent, so it does no harm if sent once more at the end of the
+    /// drop.
     ///
-    /// **ビュー側は何もしない。** あちらで畳めるのはドロップ先ハイライトで、これはメニューが
-    /// 出ている間こそ「どこへ落ちるか」を見せるもの。消すのは従来どおりドロップの最後。
+    /// **The view side does nothing.** What can be folded up there is the drop target highlight,
+    /// and that is exactly what shows "where it will land" while the menu is open. It is cleared at
+    /// the very end of the drop, as before.
     fn cancel_dwell_before_modal(self) {
         match self {
-            // フォルダーバーはタイマーを持たない。指しているボタンの強調はビューのハイライトと
-            // 同じく「どこへ落ちるか」を見せるものなので、メニュー中も残す。
+            // The folder bar has no timer. The emphasis of the button being pointed at, like the
+            // view's highlight, shows "where it will land", so it is left during the menu too.
             Self::View(_) | Self::FolderBar(_) => {}
             Self::TabBar(bar) => tab_control::send_drag_leave(bar),
         }
     }
 }
 
-/// 面 1 つに対応する `IDropTarget`。`RegisterDragDrop` が AddRef で保持し、
-/// `RevokeDragDrop` で解放される。`paths` は `DragEnter` で抽出した `CF_HDROP` のキャッシュ
-/// （`DragOver` 毎の再抽出を避ける）。
+/// The `IDropTarget` corresponding to one surface. `RegisterDragDrop` holds it with AddRef and
+/// `RevokeDragDrop` releases it. `paths` is the cache of the `CF_HDROP` extracted at `DragEnter`
+/// (to avoid re-extracting on every `DragOver`).
 #[implement(IDropTarget)]
 pub struct ExternalDropTarget {
-    /// ドロップを受ける面。
+    /// The surface that receives the drop.
     surface: DropSurface,
-    /// ドラッグ中のソースパス群（`CF_HDROP` 由来。非ファイルドラッグ時は空）。
+    /// The source paths during the drag (from `CF_HDROP`. Empty for a non-file drag).
     paths: RefCell<Vec<PathBuf>>,
-    /// OS 標準ドラッグ画像（半透明サムネイル）の描画を担うシェルヘルパー（#590）。生成失敗時は
-    /// `None`（画像なしで動作する）。ソース側（Explorer や NextFiler の `IDragSourceHelper`）が
-    /// `IDataObject` に仕込んだ画像ビットを、`DragEnter`/`Over`/`Leave`/`Drop` の委譲で OS に
-    /// 描かせる。
+    /// The shell helper that draws the OS-standard drag image (translucent thumbnail) (#590).
+    /// `None` if creation failed (it works without the image). Through delegation from
+    /// `DragEnter`/`Over`/`Leave`/`Drop`, it has the OS draw the image bits that the source side
+    /// (Explorer or NextFiler's `IDragSourceHelper`) placed in the `IDataObject`.
     helper: Option<IDropTargetHelper>,
-    /// このドラッグが右ボタンドラッグか（#590）。`DragEnter`/`DragOver` の `grfKeyState` に
-    /// `MK_RBUTTON` を見たら立てる。`Drop` でこれが立っていればコピー/移動/ショートカットのメニューを
-    /// 出す。`DragLeave`/`Drop` 完了で false へ戻す。
+    /// Whether this drag is a right-button drag (#590). Set when `MK_RBUTTON` is seen in the
+    /// `grfKeyState` of `DragEnter`/`DragOver`. If it is set at `Drop`, the copy / move / shortcut
+    /// menu is shown. Returned to false when `DragLeave`/`Drop` completes.
     right_drag: std::cell::Cell<bool>,
-    /// このドラッグが「NextFiler 自身が起こした仮想ファイルドラッグ」（クラウド/アーカイブ→外部,
-    /// #597）か。`CF_HDROP` が無く実体パスを持たないため、内部ペインへのドロップ時はソースを
-    /// アクティブペインの選択として `handle_internal_drop`（クロス FS 転送）へ合流させる。
+    /// Whether this drag is "a virtual file drag raised by NextFiler itself" (cloud / archive →
+    /// external, #597). It has no `CF_HDROP` and no real paths, so on a drop onto an internal pane
+    /// the source is merged, as the active pane's selection, into `handle_internal_drop` (the
+    /// cross-FS transfer).
     virtual_drag: std::cell::Cell<bool>,
-    /// ドラッグ中の `IDataObject`（`DragEnter` で控え、`DragLeave` / `Drop` で手放す）。
-    /// `DragOver` は受け取らないので、ドロップ説明（[`drop_description`]）を書き込むために持つ。
+    /// The `IDataObject` during the drag (noted at `DragEnter`, released at `DragLeave` / `Drop`).
+    /// `DragOver` does not receive it, so it is held in order to write the drop description
+    /// ([`drop_description`]).
     data: RefCell<Option<IDataObject>>,
-    /// この面が最後に書き込んだドロップ説明の宛先と効果。`None` は書いていない。同じなら
-    /// 書き直さず（`DragOver` はマウスが止まっていても繰り返し来るうえ、エクスプローラーからの
-    /// ドラッグではデータがプロセス越しのプロキシ）、外すのは自分が書いたときだけ（他の面や
-    /// ドラッグ元の説明は触らない）。
+    /// The destination and effect of the drop description this surface last wrote. `None` means
+    /// nothing was written. If the same, it is not rewritten (`DragOver` keeps coming repeatedly
+    /// even while the mouse is still, and in a drag from Explorer the data is a cross-process
+    /// proxy), and it is removed only if this surface wrote it (descriptions of other surfaces or
+    /// of the drag source are not touched).
     described: RefCell<Option<DescribedTarget>>,
-    /// ドラッグ画像の窓（[`drop_description::drag_window`]）。ドラッグごとに 1 回だけ引く
-    /// （`None` = まだ引いていない、`Some(None)` = 画像の無いドラッグ）。
+    /// The window of the drag image ([`drop_description::drag_window`]). Looked up only once per
+    /// drag (`None` = not looked up yet, `Some(None)` = a drag without an image).
     drag_window: std::cell::Cell<Option<Option<HWND>>>,
 }
 
 impl ExternalDropTarget {
-    /// アイテムビュー（リストペイン／ツリー, #588）に登録する受け口。
+    /// The receiver registered for an item view (list pane / tree, #588).
     pub fn new(view: HWND) -> Self {
         Self::for_surface(DropSurface::View(view))
     }
 
-    /// タブバー（#1730）に登録する受け口。
+    /// The receiver registered for the tab bar (#1730).
     pub fn for_tab_bar(bar: HWND) -> Self {
         Self::for_surface(DropSurface::TabBar(bar))
     }
 
-    /// フォルダーバー（#1431）に登録する受け口。
+    /// The receiver registered for the folder bar (#1431).
     pub fn for_folder_bar(bar: HWND) -> Self {
         Self::for_surface(DropSurface::FolderBar(bar))
     }
 
     fn for_surface(surface: DropSurface) -> Self {
-        // OleInitialize 済みの UI スレッドで生成する。失敗しても D&D 自体は機能する。
+        // Create it on the UI thread where OleInitialize is done. D&D itself works even on failure.
         let helper =
             unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
         Self {
@@ -195,9 +213,10 @@ impl ExternalDropTarget {
         }
     }
 
-    /// 親（メインウィンドウ）の `WindowState` を `GWLP_USERDATA` 経由で取り出し、親 HWND と
-    /// 共にクロージャへ渡す。内部 D&D の `drop_effect_for` と同じアクセス経路。親 HWND は
-    /// 転送完了メッセージの送信先（`submit_transfer` の `window`）として使う。
+    /// Takes out the parent's (main window's) `WindowState` via `GWLP_USERDATA` and hands it to the
+    /// closure together with the parent HWND. The same access route as the internal D&D's
+    /// `drop_effect_for`. The parent HWND is used as the destination of the transfer completion
+    /// message (the `window` of `submit_transfer`).
     fn with_state<R>(&self, f: impl FnOnce(HWND, &mut WindowState) -> R) -> Option<R> {
         unsafe {
             let parent = GetParent(self.surface.hwnd()).ok()?;
@@ -206,23 +225,25 @@ impl ExternalDropTarget {
         }
     }
 
-    /// このドラッグがファイルのドラッグか（#1498）。`CF_HDROP` を持つか、自インスタンス由来の
-    /// 仮想ドラッグ（#597）ならば真。**保持せず毎回導出する**——`DragEnter` で立てて `Drop` で
-    /// 畳む状態を別に持つと、`paths` を取り出したあとの判定が食い違う。
+    /// Whether this drag is a file drag (#1498). True if it has `CF_HDROP`, or is a virtual drag
+    /// (#597) originating from our own instance. **Derived every time, not held** — if a separate
+    /// state were kept that is set at `DragEnter` and folded up at `Drop`, the decision after
+    /// taking out `paths` would disagree.
     fn armed(&self) -> bool {
         self.virtual_drag.get() || !self.paths.borrow().is_empty()
     }
 
-    /// `*pdweffect` へ効果を書き込む。`IDropTarget` のトレイトメソッドは `unsafe` にできない
-    /// ため、raw ポインタの参照外しはこの private ヘルパーに閉じ込める。
+    /// Writes the effect to `*pdweffect`. The trait methods of `IDropTarget` cannot be made
+    /// `unsafe`, so the dereference of the raw pointer is confined to this private helper.
     fn write_effect(&self, pdweffect: *mut DROPEFFECT, effect: DROPEFFECT) {
         unsafe {
             *pdweffect = effect;
         }
     }
 
-    /// `*pdweffect` の入力側＝ドラッグ元が許す効果（`dwOKEffects`, #2447）を読む。null は OLE 規約上
-    /// 来ないので `DROPEFFECT_NONE`（何も許さない）扱い。参照外しは `write_effect` 同様ここに閉じ込める。
+    /// Reads the input side of `*pdweffect` = the effects the drag source allows (`dwOKEffects`,
+    /// #2447). A null does not come under the OLE convention, so it is treated as `DROPEFFECT_NONE`
+    /// (nothing allowed). The dereference is confined here, like `write_effect`.
     fn read_effect(&self, pdweffect: *const DROPEFFECT) -> DROPEFFECT {
         if pdweffect.is_null() {
             return DROPEFFECT_NONE;
@@ -230,9 +251,10 @@ impl ExternalDropTarget {
         unsafe { *pdweffect }
     }
 
-    /// 自インスタンス由来の仮想ドラッグ（#597）の内部ドロップを確定する。ソース＝アクティブペインの
-    /// 選択、宛先＝`target`。効果は左ドラッグなら修飾キー、右ドラッグならドロップ時メニューで決め、
-    /// `handle_internal_drop`（クロス FS 転送）へ合流する。投入したらその効果を返す。
+    /// Confirms an internal drop of a virtual drag (#597) originating from our own instance. Source
+    /// = the active pane's selection, destination = `target`. The effect is decided by the modifier
+    /// keys for a left drag and by the menu at drop time for a right drag, and merged into
+    /// `handle_internal_drop` (the cross-FS transfer). If submitted, returns that effect.
     fn submit_virtual_internal_drop(
         &self,
         target: DropDestination,
@@ -242,9 +264,9 @@ impl ExternalDropTarget {
         shift: bool,
         allowed: DROPEFFECT,
     ) -> Option<DropEffectKind> {
-        // 右ドラッグでもタグノード（#1770）ではメニューを出さない。コピー / 移動 /
-        // ショートカットのどれを選んでも付与になるメニューを見せるより、左ドラッグと同じ
-        // 判定へそのまま倒す。
+        // Even for a right drag, no menu is shown on a tag node (#1770). Rather than showing a menu
+        // where choosing any of copy / move / shortcut results in an assignment, fall straight to
+        // the same decision as a left drag.
         let right = right && !self.drop_assigns_tag(target);
         let effect: Option<DropEffectKind> = if right {
             let (link_eligible, style) = self
@@ -261,8 +283,9 @@ impl ExternalDropTarget {
                 .ok()
                 .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, items, style))
         } else {
-            // 修飾キーから内部 D&D と同じ判定（可否・既定 move/copy を含む）で効果を求め、
-            // ドラッグ元の許可効果で絞る（#2447）。
+            // Find the effect from the modifier keys with the same decision as the internal D&D
+            // (including accept/reject and the default move/copy), and narrow it by the effects the
+            // drag source allows (#2447).
             constrain_effect(allowed, ctrl, shift, |c, s| {
                 self.with_state(|_p, state| {
                     FileOperationController::drop_effect_at(state, target, c, s)
@@ -278,14 +301,16 @@ impl ExternalDropTarget {
         .and_then(|accepted| accepted.then_some(effect))
     }
 
-    /// その宛先へのドロップがタグの付与か（#1770）。`WindowState` が既に無ければ偽
-    /// （破棄途中のドロップ。従来どおりメニューへ流れ、下の門番が拒否する）。
+    /// Whether a drop onto that destination is a tag assignment (#1770). False if the `WindowState`
+    /// is already gone (a drop in the middle of destruction. As before it flows to the menu, and
+    /// the gatekeeper below refuses it).
     fn drop_assigns_tag(&self, target: DropDestination) -> bool {
         self.with_state(|_p, state| FileOperationController::drop_assigns_tag(state, target))
             .unwrap_or(false)
     }
 
-    /// スクリーン座標の `POINTL` を、登録先の窓のクライアント座標へ変換する。
+    /// Converts a `POINTL` in screen coordinates to the client coordinates of the registered
+    /// window.
     fn to_client(&self, pt: &POINTL) -> POINT {
         let mut p = POINT { x: pt.x, y: pt.y };
         unsafe {
@@ -294,9 +319,9 @@ impl ExternalDropTarget {
         p
     }
 
-    /// 現在のキャッシュ済みパスと座標・修飾キーから実ドロップ効果を求め、`*pdweffect` と
-    /// ハイライトを更新する。`DragEnter` / `DragOver` 共通。書き込んだ効果を返す
-    /// （`IDropTargetHelper` へ渡す）。
+    /// Finds the actual drop effect from the currently cached paths, the coordinates and the
+    /// modifier keys, and updates `*pdweffect` and the highlight. Common to `DragEnter` /
+    /// `DragOver`. Returns the effect written (to hand to `IDropTargetHelper`).
     fn update_effect(
         &self,
         key_state: MODIFIERKEYS_FLAGS,
@@ -305,20 +330,22 @@ impl ExternalDropTarget {
     ) -> (DROPEFFECT, Option<DescribedTarget>) {
         let ctrl = key_state.0 & MK_CONTROL.0 != 0;
         let shift = key_state.0 & MK_SHIFT.0 != 0;
-        // 右ボタンドラッグはドラッグ中ずっと MK_RBUTTON が立つ。一度見たら Drop まで保持する。
+        // A right-button drag has MK_RBUTTON set throughout the drag. Once seen, hold it until
+        // Drop.
         if key_state.0 & MK_RBUTTON.0 != 0 {
             self.right_drag.set(true);
         }
-        // ドラッグ元の許可効果。`write_effect` で上書きする前に読む（#2447）。
+        // The effects the drag source allows. Read before overwriting with `write_effect` (#2447).
         let allowed = self.read_effect(pdweffect);
         let client = self.to_client(pt);
         let virtual_drag = self.virtual_drag.get();
         let target = self.surface.resolve_target(client, self.armed());
         let paths = self.paths.borrow();
 
-        // 自インスタンス由来の仮想ドラッグ（#597）はソースがアクティブペインの選択。物理パスが無いため
-        // `drop_effect_at`（内部 D&D と同じ active-pane ソース判定）を使う。それ以外は `CF_HDROP` の
-        // ローカルパスをソースとする外部ドロップ判定。
+        // A virtual drag (#597) originating from our own instance has the active pane's selection
+        // as its source. It has no physical paths, so `drop_effect_at` (the same active-pane source
+        // decision as the internal D&D) is used. Anything else is the external drop decision with
+        // the local paths of `CF_HDROP` as the source.
         let effect = target.and_then(|target| {
             constrain_effect(allowed, ctrl, shift, |c, s| {
                 self.with_state(|_parent, state| {
@@ -334,9 +361,10 @@ impl ExternalDropTarget {
             })
         });
 
-        // 可否に依らず毎回ドラッグ位置を対象へ通知する（不可でも端の自動スクロールを継続させるため,
-        // #590）。ハイライトは可否フラグで出し分け。離脱・ドロップ時のハイライト消去は OLE の
-        // `DragLeave`/`Drop` が `notify_drag_leave` で行う。
+        // Notify the target of the drag position every time regardless of whether a drop is
+        // possible (to keep the auto-scroll at the edge going even when it is not, #590). The
+        // highlight is switched by the possibility flag. Clearing the highlight on leaving /
+        // dropping is done by OLE's `DragLeave`/`Drop` through `notify_drag_leave`.
         let (dweffect, droppable) = match effect {
             Some(kind) => (effect_to_dropeffect(kind), true),
             None => (DROPEFFECT_NONE, false),
@@ -344,8 +372,9 @@ impl ExternalDropTarget {
         self.surface.notify_drag_over(client, droppable);
         drop(paths);
         self.write_effect(pdweffect, dweffect);
-        // 宛先名は可のときだけ引く（禁止なら説明は出さないので、引くだけ無駄）。種類分けは
-        // 上の可否と同じ `resolve_drop_target` を通る（#2745）。
+        // Look up the destination name only when a drop is possible (no description is shown for a
+        // forbidden one, so looking it up is a waste). The classification goes through the same
+        // `resolve_drop_target` as the accept/reject decision above (#2745).
         let label = effect.and(target).and_then(|target| {
             self.with_state(|_p, state| FileOperationController::drop_label_at(state, target))
                 .flatten()
@@ -354,8 +383,8 @@ impl ExternalDropTarget {
         (dweffect, described)
     }
 
-    /// ドロップ説明（#1431 / #2745）を `target` に合わせて書き込む / 外す。対象が無いときは、
-    /// この面が書いた説明だけを外す。
+    /// Writes / removes the drop description (#1431 / #2745) to match `target`. When there is no
+    /// target, removes only the description this surface wrote.
     fn update_description(&self, target: Option<DescribedTarget>) {
         let data = self.data.borrow();
         let Some(data) = data.as_ref() else {
@@ -363,11 +392,13 @@ impl ExternalDropTarget {
         };
         let step = description_step(self.described.borrow().as_ref(), target);
         match step {
-            // **外した後も描き直しを知らせ続ける**（このドラッグで一度でも書いた＝ドラッグ画像の
-            // 窓を引いた後なら）。外した直後に 1 回知らせるだけでは、続く
-            // `IDropTargetHelper::DragOver` がシェルの控えた表示（前の文言）で作り直し、効果が
-            // 可のままだと前の文言が残る（実機で確認：右ドラッグでタグノードから通常のフォルダーへ
-            // 移ると「タグ「仕事」を付ける」が残った。禁止へ変わる外し方は印ごと消えるので出ない）。
+            // **Keep notifying the redraw even after removal** (if anything was written in this
+            // drag = after the window of the drag image was looked up). Notifying only once right
+            // after removal lets the following `IDropTargetHelper::DragOver` rebuild the display
+            // from the shell's noted display (the previous wording), and if the effect stays
+            // possible the previous wording remains (confirmed on a real machine: moving from a tag
+            // node to an ordinary folder with a right drag left `Add tag "仕事"`. A removal that
+            // turns into forbidden disappears along with the mark, so it does not show).
             DescriptionStep::Keep => {
                 if self.described.borrow().is_some() || self.drag_window.get().is_some() {
                     self.refresh_drag_image(data);
@@ -378,7 +409,8 @@ impl ExternalDropTarget {
                     *self.described.borrow_mut() = Some(want);
                     self.refresh_drag_image(data);
                 } else if self.described.borrow_mut().take().is_some() {
-                    // 書けない: 前に書いたもの（別の宛先の説明）を残さない。
+                    // Cannot write: do not leave what was written before (the description of a
+                    // different destination).
                     drop_description::clear(data);
                     self.refresh_drag_image(data);
                 }
@@ -391,7 +423,8 @@ impl ExternalDropTarget {
         }
     }
 
-    /// ドラッグ画像の窓へ描き直しを知らせる。窓はドラッグごとに 1 回だけ引いて控える。
+    /// Notifies the drag image window to redraw. The window is looked up only once per drag and
+    /// noted.
     fn refresh_drag_image(&self, data: &IDataObject) {
         let window = match self.drag_window.get() {
             Some(cached) => cached,
@@ -406,7 +439,8 @@ impl ExternalDropTarget {
         }
     }
 
-    /// ドラッグが離れた / 終わった。書いた説明を外し、控えた `IDataObject` を手放す。
+    /// The drag left or ended. Removes the description written and releases the noted
+    /// `IDataObject`.
     fn end_description(&self) {
         if let Some(data) = self.data.borrow_mut().take()
             && self.described.borrow_mut().take().is_some()
@@ -418,21 +452,24 @@ impl ExternalDropTarget {
     }
 }
 
-/// ドロップ説明（#1431 / #2745）の宛先と効果。この 2 つが同じなら文言も同じ。
+/// The destination and effect of the drop description (#1431 / #2745). If these two are the same,
+/// the wording is the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DescribedTarget {
     label: DropLabel,
     kind: DropEffectKind,
 }
 
-/// ドロップ説明を出す対象。**面を問わず、宛先を可で指しているとき**（#2745。最初は
-/// フォルダーバーだけだった #1431）。`label` は宛先ラベル（引けなければ `None`）、`effect` は
-/// 可否（`None` = 禁止）。禁止で出さないのは、「dstA へ移動」と言いながら落とせないのは嘘に
-/// なるため。
+/// The target for which a drop description is shown. **Regardless of the surface, when the
+/// destination is pointed at as droppable** (#2745. At first it was only the folder bar, #1431).
+/// `label` is the destination label (`None` if it cannot be looked up), `effect` is whether a drop
+/// is possible (`None` = forbidden). It is not shown for a forbidden one because saying "Move to
+/// dstA" while it cannot be dropped would be a lie.
 ///
-/// 右ドラッグの間も出さない——離すとメニューで効果を選ぶので、修飾キーから求めた「移動」
-/// 「コピー」はまだ決まっていない。**タグノードだけは出す**：右ドラッグでもメニューを出さず
-/// そのまま付与する（`Drop` の `drop_assigns_tag`, #1770）ので、出す文言はもう決まっている。
+/// It is not shown during a right drag either — on release the effect is chosen in the menu, so
+/// the "move" or "copy" found from the modifier keys is not decided yet. **Only a tag node shows
+/// it**: even for a right drag it assigns directly without showing a menu (`drop_assigns_tag` of
+/// `Drop`, #1770), so the wording to show is already decided.
 fn description_target(
     label: Option<DropLabel>,
     effect: Option<DropEffectKind>,
@@ -443,18 +480,19 @@ fn description_target(
         .then_some(DescribedTarget { label, kind })
 }
 
-/// ドロップ説明をどう動かすか。
+/// How to act on the drop description.
 #[derive(Debug, PartialEq, Eq)]
 enum DescriptionStep {
-    /// 今のままでよい（同じ宛先・同じ効果を書いてある／書いておらず書く対象も無い）。
+    /// Leave as it is (the same destination and effect are already written / nothing is written
+    /// and there is nothing to write).
     Keep,
-    /// 書く（宛先か効果が変わった）。
+    /// Write (the destination or effect changed).
     Set(DescribedTarget),
-    /// 自分が書いたものを外す。
+    /// Remove what we wrote.
     Clear,
 }
 
-/// 最後に書いた `last` と今の `want` から、ドロップ説明の動かし方を決める。
+/// Decides how to act on the drop description from the `last` written and the `want` now.
 fn description_step(
     last: Option<&DescribedTarget>,
     want: Option<DescribedTarget>,
@@ -467,8 +505,8 @@ fn description_step(
     }
 }
 
-/// `DropEffectKind` を OLE の `DROPEFFECT` ビットへ変換する。`Default` は呼び出し側で具体化済み
-/// （ここには来ない）だが、保守的に Copy を返す。
+/// Converts a `DropEffectKind` into OLE `DROPEFFECT` bits. `Default` has already been made
+/// concrete by the caller (it does not come here), but Copy is returned conservatively.
 fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
     match kind {
         DropEffectKind::Move => DROPEFFECT_MOVE,
@@ -477,22 +515,28 @@ fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
     }
 }
 
-/// ドラッグ元が許す効果 `allowed`（OLE の `dwOKEffects`）で、ターゲットの効果を絞る（#2447）。
+/// Narrows the target's effect by the effects `allowed` by the drag source (OLE's `dwOKEffects`)
+/// (#2447).
 ///
-/// OLE はターゲットが返す効果を `dwOKEffects` でマスクする規約で、許されない効果を返すと
-/// ドラッグ元が受け付けない。`effect_for(ctrl, shift)` は修飾キーから可否・既定（同一ボリュームなら
-/// 移動）を含めて効果を決める既存の判定（内部 D&D と同じ門番）で、ここはその結果を許可で絞るだけ。
-/// タグ付与（Link）やピン並べ替え（Move）も同じ判定を通るので同じマスクに掛かる。
+/// OLE's convention is that the effect the target returns is masked by `dwOKEffects`, and if an
+/// effect that is not allowed is returned the drag source does not accept it. `effect_for(ctrl,
+/// shift)` is the existing decision (the same gatekeeper as the internal D&D) that decides the
+/// effect from the modifier keys, including accept/reject and the default (move if on the same
+/// volume), and here that result is only narrowed by the permission. Tag assignment (Link) and pin
+/// reordering (Move) also go through the same decision, so they fall under the same mask.
 ///
-/// - 修飾キーあり（`ctrl || shift`）＝利用者の明示: その効果が許されていればそれ、許されなければ
-///   `None`。**別の効果へすり替えない**（Shift で移動を頼んだのにコピーされるのは驚きが大きい）。
-/// - 修飾なし＝既定: `effect_for(false, false)` が `None`（宛先・ソースとして不可）なら `None`。
-///   `Some` で許されていればそれ。許されなければ（コピーしか許さないドラッグ元への既定の移動など）
-///   コピー → 移動 → ショートカットの順に、`Some` で許された最初の効果へ倒す。ショートカットまで
-///   倒すのは、リンクしか許さないドラッグ元（Explorer は既定でショートカットを作る）で禁止に
-///   ならないため。コピーか移動が許されている限りそちらが先に採られる。
+/// - With a modifier key (`ctrl || shift`) = the user's explicit choice: that effect if allowed,
+///   otherwise `None`. **It is not swapped for another effect** (copying when a move was requested
+///   with Shift is a big surprise).
+/// - Without a modifier = the default: `None` if `effect_for(false, false)` is `None` (impossible
+///   as a destination or source). If `Some` and allowed, that. If not allowed (e.g. the default
+///   move for a drag source that allows only copy), it falls to the first effect that is `Some` and
+///   allowed, in the order copy → move → shortcut. It falls as far as shortcut so that a drag
+///   source that allows only link (Explorer creates a shortcut by default) does not end up
+///   forbidden. As long as copy or move is allowed, those are taken first.
 ///
-/// 「許されている」の判定は [`permits`]（効果自身のビットに加えて、受理を伝えるビットも要る）。
+/// The decision of "allowed" is [`permits`] (in addition to the effect's own bit, the bit that
+/// conveys acceptance is also required).
 fn constrain_effect(
     allowed: DROPEFFECT,
     ctrl: bool,
@@ -512,11 +556,12 @@ fn constrain_effect(
         .find_map(|(c, s)| effect_for(c, s).filter(|&k| permits(k)))
 }
 
-/// その効果を受理したことを `Drop` がドラッグ元へ伝える効果（#588 / #2447）。
+/// The effect by which `Drop` tells the drag source that it accepted that effect (#588 / #2447).
 ///
-/// **move でも `COPY`。** 本ジョブが copy+delete を非同期に行うので、`MOVE` を返すとドラッグ元が
-/// 出所を消して二重削除・競合になる。ピンの並べ替え（Move）も転送ではないので `COPY`
-/// （元フォルダーは消させない）。ショートカット作成・タグ付与（Link）は `LINK`。
+/// **`COPY` even for a move.** This job does copy+delete asynchronously, so returning `MOVE` would
+/// make the drag source delete the source, causing a double deletion and a race. Pin reordering
+/// (Move) is not a transfer either, so `COPY` (the original folder is not to be deleted).
+/// Creating a shortcut and assigning a tag (Link) are `LINK`.
 fn ack_effect(kind: DropEffectKind) -> DROPEFFECT {
     match kind {
         DropEffectKind::Link => DROPEFFECT_LINK,
@@ -524,21 +569,24 @@ fn ack_effect(kind: DropEffectKind) -> DROPEFFECT {
     }
 }
 
-/// ドラッグ元の許可 `allowed` でその効果を選んでよいか（#2447）。
+/// Whether that effect may be chosen under the drag source's permission `allowed` (#2447).
 ///
-/// 効果自身のビットに加えて、**受理を伝えるビット（[`ack_effect`]）も許されていること。**
-/// 移動は `COPY` で受理を伝えるので、`MOVE` しか許さない（`MOVE|LINK` も）ドラッグ元からは
-/// 移動しない——移動してから `NONE`（＝受理しなかった）や `LINK`（＝リンクを作った）を返すと、
-/// ドラッグ元は失敗や別の操作と受け取り、再試行や出所の片付けで非同期ジョブと競合する。
-/// 選べない効果はカーソル・右ドラッグメニュー・投入のどれでも選ばれないので、投入した
-/// ドロップの返却（[`accepted_effect`]）は必ず許可の内側に収まる。
+/// In addition to the effect's own bit, **the bit that conveys acceptance ([`ack_effect`]) must
+/// also be allowed.** A move conveys acceptance with `COPY`, so it does not move from a drag source
+/// that allows only `MOVE` (or `MOVE|LINK`) — if it moved and then returned `NONE` (= did not
+/// accept) or `LINK` (= created a link), the drag source would take it as a failure or a different
+/// operation, and a retry or the cleanup of the source would race with the asynchronous job. An
+/// effect that cannot be chosen is not chosen by the cursor, the right drag menu, or the
+/// submission, so the return of a submitted drop ([`accepted_effect`]) always stays within the
+/// permission.
 fn permits(allowed: DROPEFFECT, kind: DropEffectKind) -> bool {
     let need = effect_to_dropeffect(kind).0 | ack_effect(kind).0;
     allowed.0 & need == need
 }
 
-/// 右ドラッグのメニュー項目の可否（#2447）。各項目は [`permits`] で、ショートカットは加えて
-/// 宛先・ソースが作成に適う（`link_eligible`）ときだけ。
+/// Whether each item of the right drag menu is enabled (#2447). Each item is by [`permits`], and a
+/// shortcut additionally only when the destination and source are suitable for creating one
+/// (`link_eligible`).
 fn drop_menu_items(allowed: DROPEFFECT, link_eligible: bool) -> DropMenuItems {
     DropMenuItems {
         copy: permits(allowed, DropEffectKind::Copy),
@@ -547,8 +595,8 @@ fn drop_menu_items(allowed: DROPEFFECT, link_eligible: bool) -> DropMenuItems {
     }
 }
 
-/// `Drop` がドラッグ元へ返す効果。投入した効果 `submitted` を [`ack_effect`] で伝え、
-/// 投入しなかったら `NONE`。
+/// The effect `Drop` returns to the drag source. Conveys the submitted effect `submitted` with
+/// [`ack_effect`], and `NONE` if nothing was submitted.
 fn accepted_effect(submitted: Option<DropEffectKind>) -> DROPEFFECT {
     submitted.map_or(DROPEFFECT_NONE, ack_effect)
 }
@@ -562,7 +610,8 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let data: Option<&IDataObject> = pdataobj.ok().ok();
-        // 自インスタンス由来の仮想ドラッグ（#597）はソースをアクティブペインの選択に切り替える。
+        // A virtual drag (#597) originating from our own instance switches the source to the
+        // active pane's selection.
         let is_virtual = data
             .map(crate::presentation::itemviews::virtual_data_object::is_own_virtual_source)
             .unwrap_or(false);
@@ -584,9 +633,10 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                 let _ = helper.DragEnter(self.surface.hwnd(), data, &p, effect);
             }
         }
-        // ドロップ説明はヘルパーへ位置と効果を渡した**後**に書く。先に書くと、続くヘルパーの
-        // 呼び出しが表示を作り直して説明を拾わない（変わったときだけ書くので、取りこぼすと
-        // 次に変わるまで出ないまま。実機で確認）。
+        // Write the drop description **after** handing the position and effect to the helper. If
+        // written first, the following helper call rebuilds the display and does not pick up the
+        // description (it is written only on change, so if missed it stays hidden until the next
+        // change; confirmed on a real machine).
         self.update_description(described);
         Ok(())
     }
@@ -604,7 +654,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                 let _ = helper.DragOver(&p, effect);
             }
         }
-        // `DragEnter` と同じく、ヘルパーの後に書く。
+        // As with `DragEnter`, write it after the helper.
         self.update_description(described);
         Ok(())
     }
@@ -630,20 +680,24 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        // ドラッグ元の許可効果。`write_effect` で上書きする前に読む（#2447）。
+        // The effects the drag source allows. Read before overwriting with `write_effect` (#2447).
         let allowed = self.read_effect(pdweffect);
         let client = self.to_client(pt);
         let right = self.right_drag.replace(false);
-        // **宛先は武装を解く前に解決する。** `paths` を取り出したり `virtual_drag` を畳んだ後だと
-        // `armed()` が偽になり、帯への問い合わせ（＝当たり判定）が通らなくなる。
+        // **Resolve the destination before releasing the arming.** After taking out `paths` or
+        // folding up `virtual_drag`, `armed()` would be false and the query to the band (= the hit
+        // test) would not go through.
         let target = self.surface.resolve_target(client, self.armed());
         let virtual_drag = self.virtual_drag.replace(false);
-        // 宛先が決まったら、モーダルへ入る前に面のタイマーを畳む（右ドラッグメニューは下）。
+        // Once the destination is decided, fold up the surface's timers before entering the modal
+        // (the right drag menu is below).
         self.surface.cancel_dwell_before_modal();
-        // ドロップ説明（#1431）はドラッグ画像と一緒に役目を終える。右ドラッグのメニューの前に外す。
+        // The drop description (#1431) ends its role together with the drag image. Remove it before
+        // the right drag menu.
         self.end_description();
 
-        // ドラッグ画像の描画を先に終了させる（右ドラッグのメニュー表示前にゴーストを消す）。
+        // End the drawing of the drag image first (erase the ghost before the right drag menu is
+        // shown).
         if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
             let p = POINT { x: pt.x, y: pt.y };
             unsafe {
@@ -651,9 +705,9 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             }
         }
 
-        // 自インスタンス由来の仮想ドラッグ（#597）の内部ドロップ: 物理パスが無いため遅延レンダリング
-        // ではなく、ソース＝アクティブペインの選択として既存のクロス FS 転送（`handle_internal_drop`）
-        // へ合流させる。
+        // Internal drop of a virtual drag (#597) originating from our own instance: there are no
+        // physical paths, so rather than lazy rendering, merge it into the existing cross-FS
+        // transfer (`handle_internal_drop`) with the source = the active pane's selection.
         if virtual_drag {
             let ctrl = grfkeystate.0 & MK_CONTROL.0 != 0;
             let shift = grfkeystate.0 & MK_SHIFT.0 != 0;
@@ -666,19 +720,23 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             return Ok(());
         }
 
-        // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。決めた効果を
-        // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡し、受理の返却にも使う。
+        // Deciding the effect: the menu at drop time for a right drag, the modifier keys for a left
+        // drag. The decided effect is translated into the modifier key equivalent (ctrl/shift) and
+        // handed to handle_external_drop, and also used for the acceptance return.
         //
-        // **宛先が無いなら右ドラッグでもメニューを出さない。** 帯では `tab_at` が + ボタン・
-        // シェブロン・タブの無い余白で `None` を返す（ビューは常に `Some`）。ここを素通しすると
-        // 禁止カーソルの場所で離してもメニューが開き、選んでも下の門番が転送を拒否する＝
-        // 押せるのに何も起きない項目を見せることになる（PR#1739 レビュー P2）。
+        // **If there is no destination, no menu is shown even for a right drag.** In the band,
+        // `tab_at` returns `None` for the + button, the chevron and the margin with no tab (the
+        // view is always `Some`). If this were passed straight through, the menu would open even
+        // when released at a place with the forbidden cursor, and even when an item is chosen the
+        // gatekeeper below refuses the transfer = it would show an item that can be pressed but
+        // does nothing (PR#1739 review P2).
         let chosen: Option<DropEffectKind> = target.and_then(|target| {
-            // タグノード（#1770）では右ドラッグでもメニューを出さない（理由は
-            // `submit_virtual_internal_drop` と同じ）。修飾キーはどのみち付与では見ない。
+            // On a tag node (#1770) no menu is shown even for a right drag (the reason is the same
+            // as in `submit_virtual_internal_drop`). The modifier keys are not looked at for an
+            // assignment anyway.
             if !right || self.drop_assigns_tag(target) {
-                // 効果を許可で絞る（#2447）。借用は `paths` の読みだけで、このブロックを抜けると
-                // 閉じる。
+                // Narrow the effect by the permission (#2447). The borrow is only a read of
+                // `paths` and closes when leaving this block.
                 let paths = self.paths.borrow();
                 return constrain_effect(
                     allowed,
@@ -712,14 +770,16 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
                 .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, items, style))
         });
 
-        // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
-        // 削除を抑止する（非同期転送と source 削除の競合・二重削除を防ぐ）。
+        // Even for a move, this job does copy+delete, so COPY is returned to the source to suppress
+        // the deletion on the source app side (preventing the race between the asynchronous
+        // transfer and the source deletion, and a double deletion).
         let paths = std::mem::take(&mut *self.paths.borrow_mut());
-        // **`with_state` の外で呼ぶ**（#1957）。操作前の確認（#1484）が要るとき、この経路だけは
-        // 投函せず同期で訊く——戻り値がそのままドラッグ元へ返す `DROPEFFECT` になるので、
-        // 答えを待たずに戻ると「受理しなかった」と伝えた操作を後から実行することになる。
-        // 借用の区間割りは `handle_external_drop` が自分で持つ（`show_drop_menu` を borrow の
-        // 外で呼んでいるのと同じ形）。
+        // **Call it outside `with_state`** (#1957). When a confirmation before the operation
+        // (#1484) is needed, only this route asks synchronously instead of posting — the return
+        // value becomes the `DROPEFFECT` returned to the drag source as it is, so returning without
+        // waiting for the answer would later execute an operation that was reported as "not
+        // accepted". The partitioning of the borrow sections is held by `handle_external_drop`
+        // itself (the same form as calling `show_drop_menu` outside the borrow).
         let submitted = match (chosen, target) {
             (Some(kind), Some(target)) if !paths.is_empty() => {
                 let (ctrl, shift) = modifiers_for(kind);
@@ -743,8 +803,9 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
     }
 }
 
-/// 右ドラッグメニューで選んだ効果を、`handle_external_drop` が解釈する修飾キー相当 `(ctrl, shift)`
-/// へ翻訳する（コピー=Ctrl / 移動=Shift / ショートカット=Ctrl+Shift）。
+/// Translates the effect chosen in the right drag menu into the modifier key equivalent `(ctrl,
+/// shift)` that `handle_external_drop` interprets (copy = Ctrl / move = Shift / shortcut =
+/// Ctrl+Shift).
 fn modifiers_for(kind: DropEffectKind) -> (bool, bool) {
     match kind {
         DropEffectKind::Copy => (true, false),
@@ -762,22 +823,25 @@ mod tests {
     fn effect_kind_maps_to_dropeffect_bits() {
         assert_eq!(effect_to_dropeffect(DropEffectKind::Move), DROPEFFECT_MOVE);
         assert_eq!(effect_to_dropeffect(DropEffectKind::Copy), DROPEFFECT_COPY);
-        // Default は呼び出し側で具体化済みだが保守的に Copy。
+        // Default has been made concrete by the caller, but Copy conservatively.
         assert_eq!(
             effect_to_dropeffect(DropEffectKind::Default),
             DROPEFFECT_COPY
         );
     }
 
-    /// 選べる効果は受理を伝えるビットまで許されたものだけで、投入したドロップの返却は必ず
-    /// 許可の内側に収まる（#2447 / PR#2462 レビュー P2）。**落ちる条件**: MOVE しか許さない
-    /// （`MOVE|LINK` も）ドラッグ元から移動を選べる＝投入してから `NONE` や `LINK` を返す、
-    /// 返却が許可の外に出る・`MOVE` を返してドラッグ元に出所を消させる、全許可の結果が変わる。
+    /// The effects that can be chosen are only those allowed up to the bit that conveys
+    /// acceptance, and the return of a submitted drop always stays within the permission (#2447 /
+    /// PR#2462 review P2). **Fails when**: a move can be chosen from a drag source that allows only
+    /// MOVE (or `MOVE|LINK`) = it returns `NONE` or `LINK` after submitting, the return goes
+    /// outside the permission, `MOVE` is returned and makes the drag source delete the source, or
+    /// the result with everything allowed changes.
     #[test]
     fn permitted_effects_are_acknowledged_within_allowed_effects() {
         use DropEffectKind::{Copy, Link, Move};
         let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        // 許可の全組み合わせで、選べる効果の返却は許可の内側・MOVE ではない。
+        // For every combination of permissions, the return of a choosable effect is within the
+        // permission and is not MOVE.
         for bits in 0..8u32 {
             let allowed = DROPEFFECT(bits & all.0);
             for kind in [Copy, Move, Link] {
@@ -789,7 +853,8 @@ mod tests {
                 }
             }
         }
-        // MOVE しか許さないドラッグ元からは、カーソル・メニュー・投入のどれでも何も選ばれない。
+        // From a drag source that allows only MOVE, nothing is chosen by the cursor, the menu or
+        // the submission.
         for (c, s) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(constrain_effect(DROPEFFECT_MOVE, c, s, fake_effect), None);
         }
@@ -801,22 +866,22 @@ mod tests {
                 link: false
             }
         );
-        // MOVE|LINK は移動ではなくショートカットへ倒す（移動して LINK を返さない）。
+        // MOVE|LINK falls to a shortcut, not a move (it does not move and then return LINK).
         let move_link = DROPEFFECT_MOVE | DROPEFFECT_LINK;
         assert_eq!(
             constrain_effect(move_link, false, false, fake_effect),
             Some(Link)
         );
         assert_eq!(constrain_effect(move_link, false, true, fake_effect), None);
-        // 全許可は従来どおり。move の受理も COPY で伝える。
+        // With everything allowed, as before. The acceptance of a move is also conveyed with COPY.
         assert_eq!(accepted_effect(Some(Move)), DROPEFFECT_COPY);
         assert_eq!(accepted_effect(Some(Link)), DROPEFFECT_LINK);
         assert_eq!(accepted_effect(None), DROPEFFECT_NONE);
         assert!(permits(all, Move) && permits(all, Copy) && permits(all, Link));
     }
 
-    /// 右ドラッグのメニューは許されない項目を淡色にする。**落ちる条件**: COPY|LINK のドラッグで
-    /// ［移動］が選べる、ショートカットが宛先の適格を見ない。
+    /// The right drag menu grays out items that are not allowed. **Fails when**: [Move] can be
+    /// chosen in a COPY|LINK drag, or the shortcut does not look at the destination's eligibility.
     #[test]
     fn drop_menu_items_follow_allowed_effects() {
         let copy_link = DROPEFFECT_COPY | DROPEFFECT_LINK;
@@ -839,11 +904,12 @@ mod tests {
         );
     }
 
-    /// ドロップ説明は面を問わず、宛先を**可で**指しているときに出す（#2745）。不可（禁止
-    /// カーソル）・宛先名が引けないときは出さない。右ドラッグの間はタグノードだけ出す。
+    /// The drop description is shown regardless of the surface when the destination is pointed at
+    /// **as droppable** (#2745). It is not shown for impossible (forbidden cursor) or when the
+    /// destination name cannot be looked up. During a right drag, only a tag node shows it.
     ///
-    /// **落ちる条件**: 禁止でも出す／右ドラッグ中に「移動」と出す／右ドラッグのタグノードで
-    /// 出さない実装。
+    /// **Fails when**: an implementation shows it even for forbidden, shows "Move" during a right
+    /// drag, or does not show it for a tag node in a right drag.
     #[test]
     fn drop_description_follows_the_destination_while_droppable() {
         let into = || Some(DropLabel::Into("dstA".into()));
@@ -857,17 +923,21 @@ mod tests {
                 kind: DropEffectKind::Move
             })
         );
-        assert_eq!(description_target(into(), None, false), None, "不可");
-        assert_eq!(description_target(None, mv, false), None, "宛先名が無い");
+        assert_eq!(description_target(into(), None, false), None, "impossible");
+        assert_eq!(
+            description_target(None, mv, false),
+            None,
+            "no destination name"
+        );
         assert_eq!(
             description_target(into(), mv, true),
             None,
-            "右ドラッグは離してからメニューで効果を選ぶので出さない"
+            "a right drag chooses the effect in the menu after release, so nothing is shown"
         );
         assert_eq!(
             description_target(Some(DropLabel::Reorder), mv, true),
             None,
-            "並べ替えも右ドラッグでは出さない"
+            "reordering is not shown in a right drag either"
         );
         assert_eq!(
             description_target(tag(), link, true),
@@ -875,18 +945,19 @@ mod tests {
                 label: DropLabel::AssignTag("仕事".into()),
                 kind: DropEffectKind::Link
             }),
-            "タグノードは右ドラッグでもメニューを出さず付与するので出す"
+            "a tag node assigns without a menu even in a right drag, so it is shown"
         );
         assert_eq!(
             description_target(tag(), None, true),
             None,
-            "不可なら出さない"
+            "not shown if impossible"
         );
     }
 
-    /// ドロップ説明は変わったときだけ書き、外すのは自分が書いたときだけ。
-    /// 同じものを `DragOver` ごとに書き直す・書いていないのに外す（＝他の面やドラッグ元の説明を
-    /// 消す）・宛先から外れても残す、のどれでも落ちる。
+    /// The drop description is written only on change, and removed only when we wrote it. It fails
+    /// if any of these happens: the same thing is rewritten on every `DragOver`, it is removed
+    /// without having been written (= erasing the description of another surface or of the drag
+    /// source), or it remains after leaving the destination.
     #[test]
     fn drop_description_is_written_only_on_change() {
         let at = |name: &str, kind| {
@@ -904,17 +975,17 @@ mod tests {
         assert_eq!(
             description_step(at("a", mv).as_ref(), at("a", mv)),
             DescriptionStep::Keep,
-            "同じなら書き直さない"
+            "not rewritten if the same"
         );
         assert_eq!(
             description_step(at("a", mv).as_ref(), at("a", cp)),
             DescriptionStep::Set(at("a", cp).unwrap()),
-            "Ctrl で効果が変わった"
+            "the effect changed with Ctrl"
         );
         assert_eq!(
             description_step(at("a", mv).as_ref(), at("b", mv)),
             DescriptionStep::Set(at("b", mv).unwrap()),
-            "別の宛先へ移った"
+            "moved to a different destination"
         );
         let reorder = DescribedTarget {
             label: DropLabel::Reorder,
@@ -923,21 +994,21 @@ mod tests {
         assert_eq!(
             description_step(at("a", mv).as_ref(), Some(reorder.clone())),
             DescriptionStep::Set(reorder),
-            "効果が同じでも種類が変われば書き直す"
+            "rewritten if the kind changes even with the same effect"
         );
         assert_eq!(
             description_step(at("a", mv).as_ref(), None),
             DescriptionStep::Clear,
-            "宛先から外れたら外す"
+            "removed when leaving the destination"
         );
         assert_eq!(
             description_step(None, None),
             DescriptionStep::Keep,
-            "書いていないものは外さない（他者の説明を消さない）"
+            "what was not written is not removed (another party's description is not erased)"
         );
     }
 
-    /// effect_for のフェイク: 既定=Move・Ctrl=Copy・Shift=Move・Ctrl+Shift=Link。
+    /// A fake of effect_for: default = Move, Ctrl = Copy, Shift = Move, Ctrl+Shift = Link.
     fn fake_effect(ctrl: bool, shift: bool) -> Option<DropEffectKind> {
         Some(match (ctrl, shift) {
             (false, false) | (false, true) => DropEffectKind::Move,
@@ -946,15 +1017,16 @@ mod tests {
         })
     }
 
-    /// ドラッグ元の許可効果で絞る規則を守る。COPY|LINK のドラッグで既定・Shift が Move のまま
-    /// になる、明示の Ctrl/Shift が別効果へすり替わる、全許可の結果が従来から変わる、
-    /// 既定が不可（None）なのに他の効果へ倒れる、のどれでも落ちる。
+    /// Upholds the rule of narrowing by the effects the drag source allows. It fails if any of
+    /// these happens: the default and Shift stay Move in a COPY|LINK drag, an explicit Ctrl/Shift
+    /// is swapped for another effect, the result with everything allowed changes from before, or
+    /// it falls to another effect although the default is impossible (None).
     #[test]
     fn constrain_effect_masks_by_allowed_effects() {
         use DropEffectKind::{Copy, Link, Move};
         let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
         let copy_link = DROPEFFECT_COPY | DROPEFFECT_LINK;
-        // (許可, 既定, Ctrl, Shift, Ctrl+Shift)
+        // (allowed, default, Ctrl, Shift, Ctrl+Shift)
         let table = [
             (all, Some(Move), Some(Copy), Some(Move), Some(Link)),
             (copy_link, Some(Copy), Some(Copy), None, Some(Link)),
@@ -967,9 +1039,10 @@ mod tests {
             assert_eq!(got, [d, c, s, cs], "allowed = {}", allowed.0);
         }
 
-        // 既定が Copy のフェイク（別ボリューム）で MOVE|COPY を許すなら Copy のまま、COPY を
-        // 許さず MOVE しか無ければ Move へも倒さない（移動の受理は COPY で伝えるので、
-        // 移動してから許されない返却をすることになる。PR#2462 レビュー P2）。
+        // With a fake whose default is Copy (a different volume), if MOVE|COPY is allowed it stays
+        // Copy, and if COPY is not allowed and only MOVE exists it does not fall to Move either
+        // (the acceptance of a move is conveyed with COPY, so it would move and then make a return
+        // that is not allowed. PR#2462 review P2).
         let copy_default = |c: bool, s: bool| match (c, s) {
             (false, false) | (true, false) => Some(Copy),
             (false, true) => Some(Move),
@@ -980,7 +1053,8 @@ mod tests {
             None
         );
 
-        // 既定が None（宛先・ソースとして不可）なら、Ctrl が Some を返す形でも倒さない。
+        // If the default is None (impossible as a destination or source), it does not fall even in
+        // a form where Ctrl returns Some.
         let default_refused = |c: bool, s: bool| (c || s).then_some(Copy);
         assert_eq!(constrain_effect(all, false, false, default_refused), None);
     }

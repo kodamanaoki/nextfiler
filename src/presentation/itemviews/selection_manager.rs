@@ -1,82 +1,91 @@
-//! 選択・フォーカス状態を管理する `SelectionManager`（Dolphin の `KItemListSelectionManager` 相当）。
+//! `SelectionManager`, which manages the selection and focus state (the equivalent of Dolphin's
+//! `KItemListSelectionManager`).
 //!
-//! オーナードロー統一ビュー（[`ItemListView`](crate::presentation::itemviews::item_list_view)）が
-//! 保持する「どの行が選択／フォーカス／チェックされているか」を、Win32 にも `ItemModel` にも
-//! 依存しない純粋なインデックス集合演算として表現する。入力（マウス・キー）の解釈や `..`
-//! などの除外ポリシーは [`controller`](crate::presentation::itemviews::controller) が担い、本層は
-//! 渡されたインデックスをそのまま状態へ反映するだけに留める（単体テスト可能にするため）。
+//! It expresses "which rows are selected / focused / checked", held by the unified owner-draw
+//! view ([`ItemListView`](crate::presentation::itemviews::item_list_view)), as pure index-set
+//! operations that depend on neither Win32 nor `ItemModel`. The interpretation of input (mouse and
+//! keys) and exclusion policies such as `..` are the job of
+//! [`controller`](crate::presentation::itemviews::controller); this layer is limited to reflecting
+//! the indices it is given into the state as they are (so that it can be unit tested).
 //!
-//! 現行ネイティブ ListView と同じく、状態は 2 系統を独立に持つ:
+//! As with the current native ListView, it keeps two systems of state independently:
 //!
-//! - **ハイライト選択 / フォーカス**（`LVIS_SELECTED` / `LVIS_FOCUSED` 相当）— クリック・Shift・
-//!   Ctrl・矢印キーが操作する「現在行」と範囲ハイライト。
-//! - **チェック集合**（state image 相当）— Space・全選択・チェックボックスが操作する、ファイル
-//!   操作の対象集合。
+//! - **Highlighted selection / focus** (equivalent to `LVIS_SELECTED` / `LVIS_FOCUSED`) — the
+//!   "current row" and the range highlight that click, Shift, Ctrl and the arrow keys operate on.
+//! - **The check set** (equivalent to the state image) — the set of targets of file operations,
+//!   which Space, select-all and the checkboxes operate on.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 選択状態一式の写し（#838）。
+/// A copy of the whole selection state (#838).
 ///
-/// ラバーバンドは「ドラッグ開始時点の選択」を基準に加算（Ctrl 併用）し、中断時にはそこへ戻す
-/// ため、開始時の状態を控えておく必要がある。[`SelectionManager::snapshot`] で採り、
+/// The rubber band adds (with Ctrl) on top of "the selection at the moment the drag started" and
+/// returns to it on abort, so the state at the start has to be kept. It is taken with
+/// [`SelectionManager::snapshot`] and used by
 /// [`ItemListController::on_rubber_band`](crate::presentation::itemviews::controller::ItemListController::on_rubber_band)
-/// （加算のベース。`selected` / `checked` のみ参照）と [`SelectionManager::restore`]（中断時の
-/// 復元。フォーカス・アンカーも含めて戻す）が使う。
+/// (the base of the addition; only `selected` / `checked` are referenced) and by
+/// [`SelectionManager::restore`] (restoring on abort; it returns the focus and the anchor too).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SelectionSnapshot {
-    /// ハイライト選択されていたインデックス（昇順）。
+    /// The indices that were highlighted-selected (ascending).
     pub selected: Vec<usize>,
-    /// チェックされていたインデックス（昇順）。
+    /// The indices that were checked (ascending).
     pub checked: Vec<usize>,
-    /// フォーカス行。
+    /// The focused row.
     pub current: Option<usize>,
-    /// Shift 範囲選択のアンカー。
+    /// The anchor of Shift range selection.
     pub anchor: Option<usize>,
 }
 
-/// 表示が変わった項目を index で数え上げる上限（#1695）。超えたら [`ItemChanges::Full`] へ倒す。
+/// The upper limit on counting items whose display changed by index (#1695). Beyond it, fall to
+/// [`ItemChanges::Full`].
 ///
-/// 目安は「4K 最大化で見えている項目数」（詳細 60 行 / グリッド 150 セル）。無効化した矩形の
-/// **外接矩形**が `WM_PAINT` の `ps.rcPaint` になるため、離れた項目を数十件も積むと結局
-/// クライアント全面を描くことになり、絞る意味が無くなる。上限で倒しておけば、そこから先は
-/// 領域演算のぶんだけ全面より高くつく、ということも起きない。
+/// The guideline is "the number of items visible when maximized at 4K" (60 rows in Details / 150
+/// cells in the grid). The **bounding rectangle** of the invalidated rectangles becomes
+/// `WM_PAINT`'s `ps.rcPaint`, so piling up dozens of distant items ends up painting the whole
+/// client area anyway, and narrowing loses its point. If it falls at the limit, it also never
+/// happens that beyond that point it costs more than the whole area because of the region
+/// arithmetic.
 const MAX_CHANGED_ITEMS: usize = 64;
 
-/// 選択・フォーカス・チェックの変更で**表示が変わった項目**（#1695）。
+/// The **items whose display changed** through a change of selection, focus or check (#1695).
 ///
-/// [`SelectionManager::track_changes`] から [`SelectionManager::take_changes`] までの間に
-/// 触れた表示順 index を集めたもの。ビューはこれを見て、全面ではなく項目の矩形だけを
-/// 無効化する。
+/// It collects the display-order indices touched between [`SelectionManager::track_changes`] and
+/// [`SelectionManager::take_changes`]. The view looks at it and invalidates only the rectangles of
+/// the items rather than the whole area.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ItemChanges {
-    /// 表示は変わっていない（再描画不要）。
+    /// The display has not changed (no repaint needed).
     #[default]
     None,
-    /// この表示順 index の項目だけが変わった（昇順・重複なし）。
+    /// Only the items at these display-order indices changed (ascending, no duplicates).
     Items(Vec<usize>),
-    /// 全面を描き直す（[`MAX_CHANGED_ITEMS`] 超過・構造変更）。
+    /// Repaint the whole area (over [`MAX_CHANGED_ITEMS`], or a structural change).
     Full,
 }
 
-/// 表示が変わった項目の記録（#1695）。
+/// A record of the items whose display changed (#1695).
 ///
-/// **絞ってよいかを決める門番はここ 1 か所だけ。** 記録を [`SelectionManager`] の各ミューテーター
-/// へ寄せてあるのは、「どの項目の見た目が変わるか」を知っているのがそこだからで、
-/// [`controller`](crate::presentation::itemviews::controller) の分岐ごとに書き起こすと、分岐を
-/// 足した人が記録し忘れても**画面に古いハイライトが残るだけ**で検査は緑のまま通る。
+/// **The gatekeeper that decides whether narrowing is allowed is in this one place only.** The
+/// recording is pushed into each mutator of [`SelectionManager`] because that is where it is known
+/// "which items' appearance changes"; if it were written out per branch of the
+/// [`controller`](crate::presentation::itemviews::controller), then even if the person who adds a
+/// branch forgets to record, **only a stale highlight remains on screen** and the checks stay
+/// green.
 #[derive(Debug, Default)]
 struct ChangeLog {
-    /// 記録中か。入力経路（[`SelectionManager::track_changes`]）だけが立てる。既定は OFF で、
-    /// 一括マークのような全面再描画で足りる経路に費用を掛けない。
+    /// Whether recording is on. Only the input route ([`SelectionManager::track_changes`]) turns it
+    /// on. The default is OFF, so that routes for which a whole-area repaint suffices, such as a
+    /// bulk mark, are not charged the cost.
     tracking: bool,
-    /// 触れた表示順 index。
+    /// The display-order indices touched.
     items: std::collections::BTreeSet<usize>,
-    /// 上限を超えた（＝全面へ倒す）。
+    /// The limit was exceeded (i.e. fall to the whole area).
     overflow: bool,
 }
 
 impl ChangeLog {
-    /// 項目 `index` の表示が変わったと記録する。
+    /// Records that the display of item `index` changed.
     fn mark(&mut self, index: usize) {
         if !self.tracking || self.overflow {
             return;
@@ -87,18 +96,19 @@ impl ChangeLog {
         }
     }
 
-    /// フォーカスのように `Option` で持つ位置を記録する。
+    /// Records a position held as an `Option`, like the focus.
     fn mark_opt(&mut self, index: Option<usize>) {
         if let Some(index) = index {
             self.mark(index);
         }
     }
 
-    /// `len` 件の集合をまとめて記録する。
+    /// Records a set of `len` items at once.
     ///
-    /// **件数を先に見て倒す。** 10 万件を全選択した状態からの単独選択のように、記録する側が
-    /// 上限を大きく超えることは普通に起きる。`mark` の中で気付く形だと、そこまでの走査
-    /// （`BTreeSet` の全周）が 1 打鍵ごとに乗ってしまう。
+    /// **Look at the count first and fall.** It ordinarily happens that the side being recorded
+    /// greatly exceeds the limit, as with a single selection from a state where 100,000 items are
+    /// all selected. If it were noticed inside `mark`, the scan up to that point (a full pass of
+    /// the `BTreeSet`) would be added on every key stroke.
     fn mark_all(&mut self, len: usize, indices: impl IntoIterator<Item = usize>) {
         if !self.tracking || self.overflow {
             return;
@@ -112,12 +122,13 @@ impl ChangeLog {
         }
     }
 
-    /// `lo..=hi` の連続範囲を記録する。
+    /// Records the contiguous range `lo..=hi`.
     fn mark_range(&mut self, lo: usize, hi: usize) {
         self.mark_all(hi + 1 - lo, lo..=hi);
     }
 
-    /// 全面へ倒す。以後の記録は積まない（積んでも使わないため捨てる）。
+    /// Falls to the whole area. Later records are not accumulated (they would not be used even if
+    /// accumulated, so they are discarded).
     fn mark_full(&mut self) {
         if !self.tracking {
             return;
@@ -126,7 +137,7 @@ impl ChangeLog {
         self.items.clear();
     }
 
-    /// 記録を [`ItemChanges`] として取り出す。
+    /// Takes out the record as an [`ItemChanges`].
     fn take(&mut self) -> ItemChanges {
         let log = std::mem::take(self);
         if log.overflow {
@@ -139,29 +150,35 @@ impl ChangeLog {
     }
 }
 
-/// チェック集合の変化を**常時**記録するログ（#2237）。
+/// A log that records changes of the check set **at all times** (#2237).
 ///
-/// [`ChangeLog`] は「触れた行」をそのまま記録として使う（触れたが最終的に変わっていない行は
-/// [`ChangeLog::mark`] 側で弾かない）。チェックの通知は「実際に反転した行」でなければならない
-/// ——ラバーバンド（`clear_checks` → `set_checked` を毎マウス移動で繰り返す）や Shift 範囲選択の
-/// 張り直し（`clear_checks` → `extend_checks_over_range`）は、同じ行へ何度も触れた末に最終的な
-/// 値が変わっていないことが普通に起きる。そこで、[`Self::mark`] では**行ごとに最初に触れた時点の
-/// 値**だけを控え、[`Self::take`] で現在値と差し引いた行だけを返す。
+/// [`ChangeLog`] uses "the rows touched" as the record as they are (a row that was touched but
+/// ended up unchanged is not rejected on the [`ChangeLog::mark`] side). The check notification
+/// must be about "the rows that actually flipped" — with the rubber band (`clear_checks` →
+/// `set_checked` repeated on every mouse move) and the re-laying of a Shift range selection
+/// (`clear_checks` → `extend_checks_over_range`), it ordinarily happens that the same row is
+/// touched many times and the final value has not changed. So [`Self::mark`] keeps only **the
+/// value at the moment each row was first touched**, and [`Self::take`] returns only the rows
+/// that differ from the current value.
 ///
-/// [`ChangeLog`] と違い `track_changes` の囲いを持たない（常に記録する）。アクセシビリティ通知は
-/// コントローラーの入口を経由しない書き込み（`ItemModel` の差し替え等）でも取りこぼしたくないため。
+/// Unlike [`ChangeLog`], it has no `track_changes` bracket (it always records). This is because
+/// the accessibility notification should not miss writes that do not go through the controller's
+/// entry points (such as replacing the `ItemModel`).
 #[derive(Debug, Default)]
 struct CheckLog {
-    /// 行ごとに最初に触れた時点のチェック値。既に記録済みの行は上書きしない
-    /// （`entry().or_insert`）。同じ行に何度触れても、比較対象は常に「この記録区間が始まった
-    /// 時点の値」のまま——最終的な現在値との差し引きで、往復した行は自然に消える。
+    /// The check value at the moment each row was first touched. A row already recorded is not
+    /// overwritten (`entry().or_insert`). However many times the same row is touched, the
+    /// comparison target always remains "the value at the moment this recording section began" —
+    /// by netting against the final current value, a row that went back and forth disappears
+    /// naturally.
     before: BTreeMap<usize, bool>,
-    /// 上限を超えた（＝全面へ倒す）。
+    /// The limit was exceeded (i.e. fall to the whole area).
     overflow: bool,
 }
 
 impl CheckLog {
-    /// 項目 `index` に触れたと記録する。`before` は**書き込む直前**のチェック値。
+    /// Records that item `index` was touched. `before` is the check value **just before the
+    /// write**.
     fn mark(&mut self, index: usize, before: bool) {
         if self.overflow {
             return;
@@ -172,11 +189,13 @@ impl CheckLog {
         }
     }
 
-    /// `len` 件の集合をまとめて記録する（各要素は `(index, 書き込み直前の値)`）。
+    /// Records a set of `len` items at once (each element is `(index, value just before the
+    /// write)`).
     ///
-    /// **件数を先に見て倒す**（[`ChangeLog::mark_all`] と同じ理由）。10 万件を全チェックした
-    /// 状態からの `clear_checks` のように、記録する側が上限を大きく超えることは普通に起きる。
-    /// `mark` の中で気付く形だと、そこまでの走査が積まれてしまう。
+    /// **Look at the count first and fall** (the same reason as [`ChangeLog::mark_all`]). It
+    /// ordinarily happens that the side being recorded greatly exceeds the limit, as with
+    /// `clear_checks` from a state where 100,000 items are all checked. If it were noticed inside
+    /// `mark`, the scan up to that point would pile up.
     fn mark_all(&mut self, len: usize, indices: impl IntoIterator<Item = (usize, bool)>) {
         if self.overflow {
             return;
@@ -190,18 +209,21 @@ impl CheckLog {
         }
     }
 
-    /// 全面へ倒す。以後の記録は積まない（積んでも使わないため捨てる）。
+    /// Falls to the whole area. Later records are not accumulated (they would not be used even if
+    /// accumulated, so they are discarded).
     fn mark_full(&mut self) {
         self.overflow = true;
         self.before.clear();
     }
 
-    /// 記録を、現在のチェック集合 `checked` と差し引いた [`ItemChanges`] として取り出す。
-    /// 記録状態は取り出し後も維持する（常時記録なので囲いが無い）。
+    /// Takes out the record as an [`ItemChanges`] netted against the current check set `checked`.
+    /// The recording state is maintained after taking it out (it records at all times, so there is
+    /// no bracket).
     ///
-    /// **1 メッセージ内の全消し→付け直しを差し引く**。`before` に載る行は「区間の開始時点」の
-    /// 値なので、現在値と一致する行（触れたが最終的に変わっていない）は結果に含めない。
-    /// `Items` に載る行は必ず、区間の開始時点から反転している。
+    /// **It nets out a clear-all followed by a re-apply within one message.** A row in `before`
+    /// holds the value "at the start of the section", so a row that matches the current value
+    /// (touched but ended up unchanged) is not included in the result. A row in `Items` has always
+    /// flipped since the start of the section.
     fn take(&mut self, checked: &BTreeSet<usize>) -> ItemChanges {
         let log = std::mem::take(self);
         if log.overflow {
@@ -221,97 +243,119 @@ impl CheckLog {
     }
 }
 
-/// 行の選択・フォーカス・チェック状態を保持する。インデックスは表示順の 0 始まり連番。
+/// Holds the selection, focus and check state of the rows. Indices are 0-based sequential numbers
+/// in display order.
 #[derive(Debug, Default)]
 pub struct SelectionManager {
-    /// アイテム総数。範囲外インデックスの操作を弾くために保持する。
+    /// The total number of items. Held to reject operations on out-of-range indices.
     count: usize,
-    /// フォーカス行（現在行）。`None` は未確定。
+    /// The focused row (the current row). `None` is undetermined.
     current: Option<usize>,
-    /// Shift 範囲選択の起点。クリック・Ctrl クリック・修飾なし矢印で更新される。
+    /// The anchor of Shift range selection. Updated by click, Ctrl click and unmodified arrows.
     anchor: Option<usize>,
-    /// ハイライト選択集合。**直接触らず [`Self::sel`] / [`Self::sel_mut`] を通すこと**
-    /// （書き込み経路を 1 本にして `epoch` の進め忘れを防ぐため, #680）。
+    /// The highlighted selection set. **Do not touch it directly; go through [`Self::sel`] /
+    /// [`Self::sel_mut`]** (to make the write route single and prevent forgetting to advance
+    /// `epoch`, #680).
     selected_set: BTreeSet<usize>,
-    /// チェック集合（ファイル操作の対象）。
+    /// The check set (the targets of file operations).
     checked: BTreeSet<usize>,
-    /// ハイライト選択集合が変わるたびに進むカウンタ（#680）。
+    /// A counter that advances every time the highlighted selection set changes (#680).
     ///
-    /// ステータスバーの選択サマリ（合計サイズ）は集計が選択件数に比例するため、フォーカスが
-    /// 動いただけの再計算を避けたい。消費側はこの値をキーにキャッシュし、変わったときだけ
-    /// 集計し直す。一覧の差し替え・差分適用・フィルター・並べ替えもすべて `set_count` /
-    /// `remap`（＝選択集合への書き込み）を通るため、モデル内容が変わったケースもここで捉えられる。
+    /// The status bar's selection summary (total size) aggregates in proportion to the selection
+    /// count, so recomputation merely because the focus moved is to be avoided. Consumers cache
+    /// keyed by this value and re-aggregate only when it changes. Replacing the list, applying a
+    /// differential update, filtering and sorting all go through `set_count` / `remap` (i.e. a
+    /// write to the selection set), so the case where the model content changed is also caught
+    /// here.
     epoch: u64,
-    /// **並び自体**が変わるたびに進むカウンタ（#802）。[`Self::set_count`] と [`Self::remap`] だけが
-    /// 進める。
+    /// A counter that advances every time **the order itself** changes (#802). Only
+    /// [`Self::set_count`] and [`Self::remap`] advance it.
     ///
-    /// [`epoch`](Self::epoch) は選択集合の版数なので、選択が同じまま並びだけ変わった場合
-    /// （別フォルダーへ移動して件数が偶然一致した／並べ替えた／フィルターした）を区別できない。
-    /// 支援技術は「N 番目の項目」という整数 ID で行を指すため、並びが変われば同じ ID が別の項目を
-    /// 指すようになる。それを伝えるイベントを送るかどうかの判定材料。
+    /// [`epoch`](Self::epoch) is the version number of the selection set, so it cannot
+    /// distinguish the case where only the order changes while the selection stays the same
+    /// (moved to another folder and the count happened to match / sorted / filtered). Assistive
+    /// technology points at a row by the integer ID "the Nth item", so if the order changes, the
+    /// same ID comes to point at a different item. This is the material for deciding whether to
+    /// send the event that conveys that.
     ///
-    /// 件数の比較では足りず、この 2 メソッドを通す規約にしているのは、**並びを変える側に「通知を
-    /// 覚える」責務を持たせない**ため。経路が増えても、選択を追従させるためにどのみちここを通る。
+    /// Comparing counts is not enough, and the convention of going through these 2 methods exists
+    /// so as **not to give the side that changes the order the responsibility to "remember to
+    /// notify"**. Even if routes increase, they go through here anyway in order to make the
+    /// selection follow.
     structure_epoch: u64,
-    /// 表示が変わった項目の記録（#1695）。[`Self::track_changes`] を呼んだ間だけ集まる。
+    /// A record of the items whose display changed (#1695). It accumulates only while
+    /// [`Self::track_changes`] has been called.
     changes: ChangeLog,
-    /// チェック集合の変化を常時記録するログ（#2237）。[`Self::track_changes`] の囲いに依存せず、
-    /// 常に記録する。記録漏れを版数の縮退へ頼らず、[`CheckLog`] 自身が「最初に触れた値との
-    /// 差し引き」で正確な変化行を返す（構造的に記録漏れが起きない設計。詳細は [`CheckLog`]）。
-    /// 上限は [`MAX_CHANGED_ITEMS`] を共用する。
+    /// A log that records changes of the check set at all times (#2237). It does not depend on the
+    /// bracket of [`Self::track_changes`] and always records. Without relying on the degradation
+    /// of the version number for missed records, [`CheckLog`] itself returns the exact changed
+    /// rows by "netting against the value at first touch" (a design in which a missed record
+    /// structurally cannot occur; see [`CheckLog`] for details). It shares the limit
+    /// [`MAX_CHANGED_ITEMS`].
     check_log: CheckLog,
-    /// 範囲チェック（[`Self::extend_checks_over_range`]、#1423 M1）の土台となるチェック集合。
+    /// The check set that is the base of range checking ([`Self::extend_checks_over_range`], #1423
+    /// M1).
     ///
-    /// **範囲開始時点のチェック集合**を控えたもの。範囲操作は「base ∪ (範囲内で protected でない行)」
-    /// を結果とし、範囲から外れた行は base の状態へ戻る。`None` は「未確定（次の範囲操作で
-    /// 現在のチェック集合から取り直す）」を表す。
+    /// It keeps **the check set at the start of the range**. A range operation takes "base ∪ (rows
+    /// in the range that are not protected)" as the result, and rows that fall out of the range go
+    /// back to the state in base. `None` means "undetermined (take it again from the current check
+    /// set at the next range operation)".
     ///
-    /// **失効規則**: [`Self::checked_mut`]（範囲操作以外でチェックを書く経路）と
-    /// [`Self::set_anchor`]（アンカーを動かす経路）を通ると `None` に戻す。
-    /// [`select_range_to`](Self::select_range_to) / [`extend_range_to`](Self::extend_range_to) は
-    /// アンカーを保持する操作なので、ここでは失効させない（コメント参照）。
+    /// **Invalidation rule**: it returns to `None` when passing through [`Self::checked_mut`] (a
+    /// route that writes checks other than a range operation) and [`Self::set_anchor`] (a route
+    /// that moves the anchor). [`select_range_to`](Self::select_range_to) /
+    /// [`extend_range_to`](Self::extend_range_to) are operations that keep the anchor, so they do
+    /// not invalidate it here (see the comments).
     range_base: Option<BTreeSet<usize>>,
-    /// 直前に [`Self::extend_checks_over_range`] を適用した範囲 `(lo, hi)`。[`Self::range_base`] と
-    /// 同じ規則で失効する。前回範囲との差分だけを動かすための記憶。
+    /// The range `(lo, hi)` to which [`Self::extend_checks_over_range`] was last applied. It is
+    /// invalidated by the same rule as [`Self::range_base`]. A memory for moving only the
+    /// difference from the previous range.
     range_applied: Option<(usize, usize)>,
-    /// 範囲マーク（#1346）の起点。**中身は安定 ID**（[`ItemModel::stable_id`](crate::application::item_model::ItemModel::stable_id)
-    /// の戻り値）であって表示 index ではない——並べ替え・差分適用を挟んでも同じ項目を指し続ける
-    /// ため。解決は呼び出し側が [`ItemModel::visible_index_of`](crate::application::item_model::ItemModel::visible_index_of)
-    /// で行う（引けなければ起点なし扱い）。[`Self::reset`] で消す。[`Self::set_count`] /
-    /// [`Self::remap`] では触らない（安定 ID なので並びが変わっても失効させる理由がない）。
+    /// The anchor of the range mark (#1346). **The content is a stable ID** (the return value of
+    /// [`ItemModel::stable_id`](crate::application::item_model::ItemModel::stable_id)), not a
+    /// display index — so that it keeps pointing at the same item across sorting and differential
+    /// application. The caller resolves it with
+    /// [`ItemModel::visible_index_of`](crate::application::item_model::ItemModel::visible_index_of)
+    /// (if it cannot be looked up, it is treated as having no anchor). Cleared by
+    /// [`Self::reset`]. Not touched by [`Self::set_count`] / [`Self::remap`] (it is a stable ID, so
+    /// there is no reason to invalidate it even when the order changes).
     mark_anchor: Option<usize>,
-    /// チェック集合の版数（#2294 スクロールマーカーのキャッシュキー。#2424 でステータスバーの
-    /// 選択サマリのキャッシュキーと、コマンド対象の要約の差分検知にも使う）。
+    /// The version number of the check set (the cache key of the scroll markers in #2294. In #2424
+    /// it is also used as the cache key of the status bar's selection summary and for detecting
+    /// differences in the command-target summary).
     ///
-    /// [`Self::checked_mut`] と [`Self::write_checked_for_range`]（チェック集合を書き込む唯一
-    /// 2 経路）が触れるたびに進める。[`Self::epoch`] と同じく、実際に変わったかは見ずに常に
-    /// 進める保守的側。
+    /// Advanced every time [`Self::checked_mut`] and [`Self::write_checked_for_range`] (the only 2
+    /// routes that write the check set) touch it. As with [`Self::epoch`], it is on the
+    /// conservative side: it always advances without looking at whether anything actually
+    /// changed.
     check_epoch: u64,
 }
 
 impl SelectionManager {
-    /// 空の状態を作る。
+    /// Creates an empty state.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// ハイライト選択集合の読み取り。
+    /// Reads the highlighted selection set.
     fn sel(&self) -> &BTreeSet<usize> {
         &self.selected_set
     }
 
-    /// ハイライト選択集合の書き込み。触れた時点で [`Self::epoch`] を進める。
+    /// Writes the highlighted selection set. Advances [`Self::epoch`] at the moment it is touched.
     ///
-    /// 実際に中身が変わったかは見ずに常に進める（保守的側に倒す）。取りこぼすと選択サマリが
-    /// 古い値のまま残るが、余分に進めても再集計が 1 回増えるだけで正しさは損なわれない。
+    /// It always advances without looking at whether the content actually changed (falling to the
+    /// conservative side). If it were missed, the selection summary would remain at a stale value,
+    /// whereas advancing needlessly only adds one recomputation and does not harm correctness.
     fn sel_mut(&mut self) -> &mut BTreeSet<usize> {
         self.epoch = self.epoch.wrapping_add(1);
         &mut self.selected_set
     }
 
-    /// チェック集合の書き込み。触れた時点で範囲チェックの土台（[`Self::range_base`] /
-    /// [`Self::range_applied`]）を失効させる（範囲操作以外の経路でチェックが動いたので、次の
-    /// 範囲操作は現在のチェック集合から取り直す）。
+    /// Writes the check set. Invalidates the base of range checking ([`Self::range_base`] /
+    /// [`Self::range_applied`]) at the moment it is touched (checks moved through a route other
+    /// than a range operation, so the next range operation takes it again from the current check
+    /// set).
     fn checked_mut(&mut self) -> &mut BTreeSet<usize> {
         self.range_base = None;
         self.range_applied = None;
@@ -319,38 +363,45 @@ impl SelectionManager {
         &mut self.checked
     }
 
-    /// アンカーを設定する。触れた時点で範囲チェックの土台を失効させる（[`Self::checked_mut`]
-    /// と同じ理由。アンカーが動けば「範囲」の意味自体が変わるため）。
+    /// Sets the anchor. Invalidates the base of range checking at the moment it is touched (the
+    /// same reason as [`Self::checked_mut`]; if the anchor moves, the very meaning of the "range"
+    /// changes).
     ///
-    /// [`select_range_to`](Self::select_range_to) / [`extend_range_to`](Self::extend_range_to) は
-    /// アンカーを保持する操作なので、これらからは呼ばない（直書きのまま）。ここを経由すると、
-    /// Shift 範囲選択に連動したチェック（M2）が毎打鍵で base をリセットしてしまい壊れる。
+    /// [`select_range_to`](Self::select_range_to) / [`extend_range_to`](Self::extend_range_to) are
+    /// operations that keep the anchor, so they do not call this (they write directly as before).
+    /// If they went through here, the checks linked to Shift range selection (M2) would reset the
+    /// base on every key stroke and break.
     fn set_anchor(&mut self, anchor: Option<usize>) {
         self.anchor = anchor;
         self.range_base = None;
         self.range_applied = None;
     }
 
-    /// ハイライト選択集合の版数（#680）。値が同じなら選択集合は変わっていない。
+    /// The version number of the highlighted selection set (#680). If the value is the same, the
+    /// selection set has not changed.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
-    /// 並び（表示順に並んだ項目の集合）の版数（#802）。値が同じなら並びは変わっていない。
+    /// The version number of the order (the set of items arranged in display order) (#802). If the
+    /// value is the same, the order has not changed.
     pub fn structure_epoch(&self) -> u64 {
         self.structure_epoch
     }
 
-    /// チェック集合の版数（#2294）。値が同じならチェック集合は変わっていない。
+    /// The version number of the check set (#2294). If the value is the same, the check set has
+    /// not changed.
     pub fn check_epoch(&self) -> u64 {
         self.check_epoch
     }
 
-    /// 表示が変わった項目の記録を始める（#1695）。それまでの記録は捨てる。
+    /// Starts recording the items whose display changed (#1695). Discards the record up to then.
     ///
-    /// 入力 1 回ぶんを囲って使う（[`ItemListController`](crate::presentation::itemviews::controller::ItemListController)
-    /// の `on_*`）。囲いの外では記録しないので、一括マークや差分適用のように全面再描画で足りる
-    /// 経路には費用が乗らず、記録が持ち越されることもない。
+    /// Used bracketing one input (the `on_*` of
+    /// [`ItemListController`](crate::presentation::itemviews::controller::ItemListController)).
+    /// Nothing is recorded outside the bracket, so routes for which a whole-area repaint suffices,
+    /// such as a bulk mark or differential application, are not charged the cost, and the record
+    /// is never carried over.
     pub fn track_changes(&mut self) {
         self.changes = ChangeLog {
             tracking: true,
@@ -358,31 +409,35 @@ impl SelectionManager {
         };
     }
 
-    /// [`Self::track_changes`] 以降に表示が変わった項目を取り出し、記録を終える（#1695）。
+    /// Takes out the items whose display changed since [`Self::track_changes`] and ends the
+    /// recording (#1695).
     pub fn take_changes(&mut self) -> ItemChanges {
         self.changes.take()
     }
 
-    /// チェック集合の変化の記録を取り出す（#2237）。[`Self::take_changes`] と違い常時記録なので、
-    /// 取り出したあとも記録状態を維持する（次の呼び出しからの変化をまた拾える）。
+    /// Takes out the record of changes of the check set (#2237). Unlike [`Self::take_changes`] it
+    /// records at all times, so it maintains the recording state even after taking it out (it can
+    /// pick up changes from the next call again).
     pub fn take_check_changes(&mut self) -> ItemChanges {
         self.check_log.take(&self.checked)
     }
 
-    /// 並びが変わったことを記録する。[`Self::set_count`] / [`Self::remap`] から呼ぶ。
+    /// Records that the order changed. Called from [`Self::set_count`] / [`Self::remap`].
     ///
-    /// `epoch` と同じく、実際に並びが変わったかは見ずに常に進める（保守的側に倒す）。取りこぼすと
-    /// 支援技術が古い項目構造を保持したままになるが、余分に進めても通知が 1 回増えるだけ。
+    /// As with `epoch`, it always advances without looking at whether the order actually changed
+    /// (falling to the conservative side). If it were missed, assistive technology would keep the
+    /// old item structure, whereas advancing needlessly only adds one notification.
     fn bump_structure(&mut self) {
         self.structure_epoch = self.structure_epoch.wrapping_add(1);
     }
 
-    /// アイテム総数を設定する。範囲外になった状態は破棄する。
+    /// Sets the total number of items. State that became out of range is discarded.
     ///
-    /// 一覧の差し替え時に呼ぶ。フォーカス・アンカー・各集合のうち新しい件数を
-    /// 超えるものを取り除く。
+    /// Called when the list is replaced. Removes those of the focus, the anchor and each set that
+    /// exceed the new count.
     pub fn set_count(&mut self, count: usize) {
-        // 並び替え・差し替えは項目の中身ごと変わる（#1695）。index の集合では表せないので全面。
+        // Re-sorting and replacement change the items down to their content (#1695). It cannot be
+        // expressed as a set of indices, so the whole area.
         self.changes.mark_full();
         self.check_log.mark_full();
         self.bump_structure();
@@ -393,10 +448,12 @@ impl SelectionManager {
         self.checked_mut().retain(|&i| i < count);
     }
 
-    /// 差分適用（#548）に伴う再マップ。件数と、ハイライト選択・チェック集合・フォーカス・
-    /// アンカーを、呼び出し側が安定 ID で再計算した新インデックスへ一括で置き換える。
-    /// `set_count` が範囲外を落とすだけなのに対し、こちらは挿入/削除で全 index がずれても
-    /// 「同じアイテム」へ選択・チェックを追従させるために使う。範囲外は防御的に除外する。
+    /// The remap that accompanies differential application (#548). Replaces the count, the
+    /// highlighted selection, the check set, the focus and the anchor in one go with the new
+    /// indices that the caller recomputed by stable ID. Whereas `set_count` merely drops what is
+    /// out of range, this is used to make the selection and checks follow "the same item" even
+    /// when all indices shift due to insertions / deletions. Out-of-range indices are excluded
+    /// defensively.
     pub fn remap(
         &mut self,
         count: usize,
@@ -405,7 +462,7 @@ impl SelectionManager {
         current: Option<usize>,
         anchor: Option<usize>,
     ) {
-        // 差分適用は index の意味そのものが変わる（#1695）。
+        // Differential application changes the very meaning of the index (#1695).
         self.changes.mark_full();
         self.check_log.mark_full();
         self.bump_structure();
@@ -416,12 +473,13 @@ impl SelectionManager {
         self.set_anchor(anchor.filter(|&i| i < count));
     }
 
-    /// Shift 範囲選択の起点（アンカー）。差分再マップで安定 ID 退避に使う。
+    /// The origin (anchor) of Shift range selection. Used to set it aside by stable ID in a
+    /// differential remap.
     pub fn anchor(&self) -> Option<usize> {
         self.anchor
     }
 
-    /// 一覧の差し替えに伴い全状態を初期化する。
+    /// Initializes all state when the list is replaced.
     pub fn reset(&mut self) {
         self.changes.mark_full();
         self.check_log.mark_full();
@@ -432,17 +490,17 @@ impl SelectionManager {
         self.mark_anchor = None;
     }
 
-    /// 範囲マーク（#1346）の起点を設定する。`id` は安定 ID（表示 index ではない）。
+    /// Sets the anchor of the range mark (#1346). `id` is a stable ID (not a display index).
     pub fn set_mark_anchor(&mut self, id: Option<usize>) {
         self.mark_anchor = id;
     }
 
-    /// 範囲マーク（#1346）の起点（安定 ID）。
+    /// The anchor of the range mark (#1346) (a stable ID).
     pub fn mark_anchor(&self) -> Option<usize> {
         self.mark_anchor
     }
 
-    /// アイテム総数。
+    /// The total number of items.
     pub fn count(&self) -> usize {
         self.count
     }
@@ -451,43 +509,48 @@ impl SelectionManager {
         index < self.count
     }
 
-    // ---- ハイライト選択 / フォーカス ----
+    // ---- Highlighted selection / focus ----
 
-    /// フォーカス行。
+    /// The focused row.
     pub fn current(&self) -> Option<usize> {
         self.current
     }
 
-    /// `index` がハイライト選択されているか。
+    /// Whether `index` is highlighted-selected.
     pub fn is_selected(&self, index: usize) -> bool {
         self.sel().contains(&index)
     }
 
-    /// ハイライト選択されているインデックス（昇順）。
+    /// The indices that are highlighted-selected (ascending).
     pub fn selected_indices(&self) -> Vec<usize> {
         self.sel().iter().copied().collect()
     }
 
-    /// ハイライト選択インデックスを昇順で走査する（`Vec` を確保しない, #680）。
+    /// Scans the highlighted selection indices in ascending order (does not allocate a `Vec`,
+    /// #680).
     ///
-    /// ステータスバーの選択サマリは選択・フォーカスが動くたびに集計し直すため、10 万件を
-    /// 全選択した状態では [`Self::selected_indices`] の `Vec` 確保だけで無視できない。
-    /// 集計のように結果を持ち回らない用途はこちらを使う。
+    /// The status bar's selection summary is re-aggregated every time the selection or focus
+    /// moves, so in a state where 100,000 items are all selected, the `Vec` allocation of
+    /// [`Self::selected_indices`] alone is not negligible. Use this for purposes like aggregation
+    /// that do not carry the result around.
     pub fn selected_iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.sel().iter().copied()
     }
 
-    /// ハイライト選択されている件数（`BTreeSet::len` で O(1)）。要約の差分検知に使う。
+    /// The number of highlighted-selected items (O(1) with `BTreeSet::len`). Used to detect
+    /// differences in the summary.
     pub fn selected_count(&self) -> usize {
         self.sel().len()
     }
 
-    /// 修飾なしクリック相当: `index` 単独を選択し、フォーカスとアンカーを `index` に置く。
+    /// Equivalent to an unmodified click: selects `index` alone and puts the focus and the anchor
+    /// on `index`.
     pub fn select_single(&mut self, index: usize) {
         if !self.in_range(index) {
             return;
         }
-        // 消える側（今のハイライト）と、点く側（`index`）と、外れる側（今のフォーカス枠）。
+        // The side that disappears (the current highlight), the side that lights up (`index`), and
+        // the side that comes off (the current focus frame).
         self.changes
             .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
         self.changes.mark_opt(self.current);
@@ -498,7 +561,8 @@ impl SelectionManager {
         self.set_anchor(Some(index));
     }
 
-    /// Ctrl クリック相当: `index` の選択を反転し、フォーカスとアンカーを `index` に置く。
+    /// Equivalent to a Ctrl click: inverts the selection of `index` and puts the focus and the
+    /// anchor on `index`.
     pub fn toggle_select(&mut self, index: usize) {
         if !self.in_range(index) {
             return;
@@ -512,10 +576,10 @@ impl SelectionManager {
         self.set_anchor(Some(index));
     }
 
-    /// Shift クリック相当: アンカーから `index` までの範囲を選択する。
+    /// Equivalent to a Shift click: selects the range from the anchor to `index`.
     ///
-    /// アンカー未設定なら `index` を起点とみなす（単独選択と同じ）。アンカーは保持し、
-    /// フォーカスのみ `index` に移す。
+    /// If the anchor is not set, `index` is regarded as the anchor (the same as a single
+    /// selection). The anchor is kept and only the focus moves to `index`.
     pub fn select_range_to(&mut self, index: usize) {
         if !self.in_range(index) {
             return;
@@ -526,7 +590,8 @@ impl SelectionManager {
         } else {
             (index, anchor)
         };
-        // 置き換えなので、今のハイライト全部と新しい範囲の両方が変わる（#1695）。
+        // It is a replacement, so both the whole current highlight and the new range change
+        // (#1695).
         self.changes
             .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
         self.changes.mark_opt(self.current);
@@ -535,24 +600,28 @@ impl SelectionManager {
         for i in lo..=hi {
             self.sel_mut().insert(i);
         }
-        // `set_anchor` は使わない: この操作はアンカーを保持する（値が変わるのは未設定だった場合の
-        // 確定だけ）。ここを経由すると範囲チェック（M2）の土台が毎打鍵で失効してしまう。
+        // Do not use `set_anchor`: this operation keeps the anchor (the value changes only when an
+        // unset anchor is settled). Going through it would invalidate the base of range checking
+        // (M2) on every key stroke.
         self.anchor = Some(anchor);
         self.current = Some(index);
     }
 
-    /// アンカーから `index` までの範囲を、**既存の選択を保ったまま**選択へ加える（`remove` が偽）
-    /// / 選択から外す（真）。フォーカスは `index` に移し、アンカーは保持する。
+    /// Adds the range from the anchor to `index` to the selection **while keeping the existing
+    /// selection** (`remove` is false) / removes it from the selection (true). Moves the focus to
+    /// `index` and keeps the anchor.
     ///
-    /// [`select_range_to`](Self::select_range_to) が範囲で置き換える（Shift クリック相当）のに対し、
-    /// こちらは Ctrl+Shift クリック相当。支援技術が `SELFLAG_EXTENDSELECTION` を
-    /// `SELFLAG_ADDSELECTION` / `SELFLAG_REMOVESELECTION` と組み合わせて要求する
-    /// 「範囲を選択に加える／から外す」（#802）に対応する。置き換えで代用すると、
-    /// **利用者が積み上げた選択を黙って消す**ことになる。
+    /// Whereas [`select_range_to`](Self::select_range_to) replaces with the range (equivalent to a
+    /// Shift click), this is equivalent to a Ctrl+Shift click. It corresponds to the "add the
+    /// range to the selection / remove it from the selection" (#802) that assistive technology
+    /// requests by combining `SELFLAG_EXTENDSELECTION` with `SELFLAG_ADDSELECTION` /
+    /// `SELFLAG_REMOVESELECTION`. Substituting a replacement would **silently erase the selection
+    /// the user has built up**.
     ///
-    /// 動かした区間 `(lo, hi)`（閉区間）を返す。`index` が範囲外なら何もせず `None`。チェックを
-    /// 同じ区間へ連動させる呼び出し側（`ItemListController::on_accessible_select`、#2231）が、
-    /// アンカーの扱いを書き写さずに済むようにするため。
+    /// Returns the section `(lo, hi)` (a closed interval) that was moved. If `index` is out of
+    /// range, does nothing and returns `None`. This is so that the caller that links the checks to
+    /// the same section (`ItemListController::on_accessible_select`, #2231) does not need to copy
+    /// the handling of the anchor.
     pub fn extend_range_to(&mut self, index: usize, remove: bool) -> Option<(usize, usize)> {
         if !self.in_range(index) {
             return None;
@@ -573,19 +642,23 @@ impl SelectionManager {
                 set.insert(i);
             }
         }
-        // `select_range_to` と同じ理由で `set_anchor` は使わない（アンカーを保持する操作）。
+        // Do not use `set_anchor`, for the same reason as `select_range_to` (an operation that
+        // keeps the anchor).
         self.anchor = Some(anchor);
         self.current = Some(index);
         Some((lo, hi))
     }
 
-    /// ハイライト選択集合を `indices` で丸ごと置き換える（#838 ラバーバンド）。範囲外は捨てる。
+    /// Replaces the highlighted selection set wholesale with `indices` (#838 rubber band).
+    /// Out-of-range indices are discarded.
     ///
-    /// フォーカス・アンカーは触らない。矩形の追従では 1 回の移動ごとに選択集合が入れ替わる一方、
-    /// フォーカスは矩形の端に置き続けたいため、両者の更新契機を分けている。
+    /// The focus and anchor are not touched. While following the rectangle swaps the selection set
+    /// on every move, the focus is to stay at the edge of the rectangle, so the update triggers of
+    /// the two are kept separate.
     pub fn replace_selection(&mut self, indices: impl IntoIterator<Item = usize>) {
         let count = self.count;
-        // 入れ替えなので前後の両方（差集合ではなく和集合）が変わり得る（#1695）。
+        // It is a swap, so both before and after (the union, not the difference) can change
+        // (#1695).
         self.changes
             .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
         *self.sel_mut() = indices.into_iter().filter(|&i| i < count).collect();
@@ -593,7 +666,7 @@ impl SelectionManager {
             .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
     }
 
-    /// 現在の選択状態一式を控える（#838）。
+    /// Keeps a copy of the whole current selection state (#838).
     pub fn snapshot(&self) -> SelectionSnapshot {
         SelectionSnapshot {
             selected: self.selected_indices(),
@@ -603,11 +676,11 @@ impl SelectionManager {
         }
     }
 
-    /// 控えた [`SelectionSnapshot`] へ選択状態一式を戻す（#838 ドラッグ中断）。控えたあとに件数が
-    /// 減っていた場合に備え、範囲外は防御的に除外する。
+    /// Returns the whole selection state to the kept [`SelectionSnapshot`] (#838 drag abort). In
+    /// case the count decreased after it was kept, out-of-range indices are excluded defensively.
     pub fn restore(&mut self, snapshot: &SelectionSnapshot) {
         let count = self.count;
-        // 写しへの巻き戻しは選択もチェックも丸ごと入れ替わる（#1695）。
+        // Rolling back to the copy swaps out both the selection and the checks wholesale (#1695).
         self.changes.mark_full();
         self.check_log.mark_full();
         self.replace_selection(snapshot.selected.iter().copied());
@@ -621,9 +694,10 @@ impl SelectionManager {
         self.set_anchor(snapshot.anchor.filter(|&i| i < count));
     }
 
-    /// 矢印・Home・End によるフォーカス移動。
+    /// Focus movement by the arrows, Home and End.
     ///
-    /// `extend` が真（Shift 併用）ならアンカーからの範囲選択、偽なら `index` 単独選択。
+    /// If `extend` is true (with Shift), a range selection from the anchor; if false, a single
+    /// selection of `index`.
     pub fn move_to(&mut self, index: usize, extend: bool) {
         if extend {
             self.select_range_to(index);
@@ -632,8 +706,9 @@ impl SelectionManager {
         }
     }
 
-    /// ハイライト選択を変えずにフォーカス行（とアンカー）だけを `index` に置く（#642）。
-    /// 即時フィルターで元のフォーカス行が隠れた際、可視の既存選択へフォーカスを寄せるのに使う。
+    /// Puts only the focused row (and the anchor) on `index` without changing the highlighted
+    /// selection (#642). Used to move the focus to a visible existing selection when the original
+    /// focused row is hidden by the instant filter.
     pub fn set_focus(&mut self, index: usize) {
         if !self.in_range(index) {
             return;
@@ -644,7 +719,7 @@ impl SelectionManager {
         self.set_anchor(Some(index));
     }
 
-    /// ハイライト選択とフォーカス・アンカーをすべて解除する（チェックは保持）。
+    /// Clears all of the highlighted selection, the focus and the anchor (the checks are kept).
     pub fn clear_selection(&mut self) {
         self.changes
             .mark_all(self.selected_set.len(), self.selected_set.iter().copied());
@@ -654,12 +729,13 @@ impl SelectionManager {
         self.set_anchor(None);
     }
 
-    /// `index` 単独をハイライト選択から外す（チェックは保持）。
+    /// Removes `index` alone from the highlighted selection (the checks are kept).
     ///
-    /// `index` がフォーカス行・アンカーなら併せて解除する。ネイティブ ListView の
-    /// `remove_selection_and_focus`（`LVIS_SELECTED | LVIS_FOCUSED` を 1 行ぶん落とす）相当。
+    /// If `index` is the focused row or the anchor, it is cleared together. Equivalent to the
+    /// native ListView's `remove_selection_and_focus` (dropping `LVIS_SELECTED | LVIS_FOCUSED` for
+    /// one row).
     pub fn deselect(&mut self, index: usize) {
-        // フォーカス・アンカーが落ちるのは `index` と同じときだけなので、記録は 1 件で足りる。
+        // The focus and anchor drop only when they equal `index`, so one record is enough.
         self.changes.mark(index);
         self.sel_mut().remove(&index);
         if self.current == Some(index) {
@@ -670,52 +746,55 @@ impl SelectionManager {
         }
     }
 
-    // ---- チェック集合 ----
+    // ---- The check set ----
 
-    /// `index` がチェックされているか。
+    /// Whether `index` is checked.
     pub fn is_checked(&self, index: usize) -> bool {
         self.checked.contains(&index)
     }
 
-    /// チェックされているインデックス（昇順）。
+    /// The indices that are checked (ascending).
     pub fn checked_indices(&self) -> Vec<usize> {
         self.checked.iter().copied().collect()
     }
 
-    /// チェックされているインデックスを昇順で走査する（`Vec` を確保しない, #2424）。
+    /// Scans the checked indices in ascending order (does not allocate a `Vec`, #2424).
     ///
-    /// ステータスバーの選択サマリ（操作対象＝チェック集合の集計）が使う。10 万件をマークした
-    /// 状態では [`Self::checked_indices`] の `Vec` 確保だけで無視できない（[`Self::selected_iter`]
-    /// と同じ理由）。
+    /// Used by the status bar's selection summary (the operation target = the aggregation of the
+    /// check set). In a state where 100,000 items are marked, the `Vec` allocation of
+    /// [`Self::checked_indices`] alone is not negligible (the same reason as
+    /// [`Self::selected_iter`]).
     pub fn checked_iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.checked.iter().copied()
     }
 
-    /// チェックが 1 つでもあるか。
+    /// Whether there is even one check.
     pub fn has_any_checked(&self) -> bool {
         !self.checked.is_empty()
     }
 
-    /// チェックが**ちょうど 1 件**のとき、その表示順インデックス（#1501）。0 件でも 2 件以上でも
-    /// `None`（「1 件に定まらない」を 1 つの答えで表す）。
+    /// The display-order index when **exactly one** item is checked (#1501). `None` for 0 items and
+    /// for 2 or more (expresses "does not settle on one" with a single answer).
     ///
-    /// [`Self::checked_indices`] の `len()` で代用しないこと。あちらは `Vec` を確保するので、
-    /// 10 万件を全チェックした状態で「対象がちょうど 1 件か」を選択のたびに問い合わせる用途
-    /// （`CommandContext`）では確保だけが積み上がる。こちらは先頭 2 件を覗くだけで済む。
+    /// Do not substitute the `len()` of [`Self::checked_indices`]. That allocates a `Vec`, so for
+    /// the use of asking "is the target exactly one item" on every selection in a state where
+    /// 100,000 items are all checked (`CommandContext`), only the allocations pile up. This one
+    /// only needs to peek at the first 2 items.
     pub fn single_checked_index(&self) -> Option<usize> {
         let mut it = self.checked.iter();
         let first = *it.next()?;
         it.next().is_none().then_some(first)
     }
 
-    /// `index` のチェック状態を設定する。
+    /// Sets the check state of `index`.
     pub fn set_checked(&mut self, index: usize, checked: bool) {
         if !self.in_range(index) {
             return;
         }
         self.changes.mark(index);
-        // 実際に反転する行だけを、書き込む直前の値で記録する。同値の書き込みを積むと、
-        // 結果は差し引きで消えても上限の枠を食って `Full` へ早く倒れる。
+        // Record only the rows that actually flip, with the value just before the write. If
+        // same-value writes were accumulated, the result would vanish by netting, but they would
+        // eat into the limit and fall to `Full` sooner.
         let before = self.checked.contains(&index);
         if before != checked {
             self.check_log.mark(index, before);
@@ -727,7 +806,7 @@ impl SelectionManager {
         };
     }
 
-    /// `index` のチェックを反転する。
+    /// Inverts the check of `index`.
     pub fn toggle_check(&mut self, index: usize) {
         if !self.in_range(index) {
             return;
@@ -739,31 +818,32 @@ impl SelectionManager {
         }
     }
 
-    /// 全チェックを解除する。
+    /// Clears all checks.
     pub fn clear_checks(&mut self) {
         self.changes
             .mark_all(self.checked.len(), self.checked.iter().copied());
-        // 消える前は全員チェックされていた。
+        // Before disappearing, all of them were checked.
         self.check_log
             .mark_all(self.checked.len(), self.checked.iter().map(|&i| (i, true)));
         self.checked_mut().clear();
     }
 
-    // ---- 範囲チェック（#1423 M1: Shift 範囲選択にチェックを連動させる土台） ----
+    // ---- Range checking (#1423 M1: the base for linking checks to Shift range selection) ----
 
-    /// `range` のうち `other` に含まれない部分区間（最大 2 つ、`lo <= hi` の閉区間）。
+    /// The sub-sections of `range` that are not contained in `other` (at most 2, closed intervals
+    /// with `lo <= hi`).
     ///
-    /// [`Self::extend_checks_over_range`] が「前回範囲との差分だけ」を扱うための下請け。
-    /// アンカーは範囲操作の間ずっと固定なので、実際には `range` と `other` は必ず一方の端
-    /// （アンカー）を共有し、差分は高々どちらか一方の残り端になるが、ここでは一般の区間差分
-    /// として実装する。
+    /// A helper for [`Self::extend_checks_over_range`] to handle "only the difference from the
+    /// previous range". The anchor is fixed throughout a range operation, so in practice `range`
+    /// and `other` always share one end (the anchor) and the difference is at most the remaining
+    /// end on one side, but here it is implemented as a general interval difference.
     fn subtract_range(range: (usize, usize), other: Option<(usize, usize)>) -> Vec<(usize, usize)> {
         let (lo, hi) = range;
         let Some((olo, ohi)) = other else {
             return vec![(lo, hi)];
         };
         if ohi < lo || olo > hi {
-            // 重ならない。
+            // They do not overlap.
             return vec![(lo, hi)];
         }
         let mut parts = Vec::new();
@@ -776,12 +856,14 @@ impl SelectionManager {
         parts
     }
 
-    /// [`Self::extend_checks_over_range`] 専用のチェック書き込み。
+    /// The check write dedicated to [`Self::extend_checks_over_range`].
     ///
-    /// [`Self::checked_mut`] は経由しない（範囲チェック自身の書き込みで土台を失効させないため）。
-    /// 実際に値が変わった行だけ [`ChangeLog::mark`] へ記録する（#1695。既に望む状態の行を
-    /// 素通りさせて、無駄な再描画マークを積まないため）。[`CheckLog`]（#2237）も同じく、反転する行
-    /// だけを書き込み直前の値で記録する（同値の行は上限の枠を食うだけで結果に残らない）。
+    /// It does not go through [`Self::checked_mut`] (so that the range checking's own write does
+    /// not invalidate the base). Only rows whose value actually changed are recorded into
+    /// [`ChangeLog::mark`] (#1695; to let rows already in the desired state pass through and not
+    /// pile up useless repaint marks). [`CheckLog`] (#2237) likewise records only the rows that
+    /// flip, with the value just before the write (a same-value row would only eat into the limit
+    /// and not remain in the result).
     fn write_checked_for_range(&mut self, index: usize, checked: bool) {
         let before = self.checked.contains(&index);
         if before != checked {
@@ -798,19 +880,22 @@ impl SelectionManager {
         }
     }
 
-    /// アンカー〜フォーカスの範囲を、範囲開始時点のチェック集合（base）へ足し込む
-    /// （Shift 範囲選択にチェックを連動させる土台、#1423 M1）。
+    /// Adds the range from the anchor to the focus onto the check set at the start of the range
+    /// (base) (the base for linking checks to Shift range selection, #1423 M1).
     ///
-    /// 呼び出し前に [`select_range_to`](Self::select_range_to) 等でハイライトがアンカー〜現在行の
-    /// 範囲になっていること。アンカーかフォーカスが未確定（`None`）なら何もしない。
+    /// Before calling, the highlight must be the range from the anchor to the current row through
+    /// [`select_range_to`](Self::select_range_to) or the like. If the anchor or the focus is
+    /// undetermined (`None`), does nothing.
     ///
-    /// 結果のチェック集合は「base ∪ (範囲内で `protected` が偽の行)」。引き返して範囲から外れた
-    /// 行は base の状態（base に居ればチェック、居なければ非チェック）へ戻る。base は最初の
-    /// 呼び出しで現在のチェック集合から取り、以後の呼び出しでは使い回す
-    /// （[`Self::checked_mut`] / [`Self::set_anchor`] を通る操作で失効する）。
+    /// The resulting check set is "base ∪ (rows in the range where `protected` is false)". Rows
+    /// that turned back and fell out of the range return to their state in base (checked if they
+    /// are in base, unchecked if not). base is taken from the current check set at the first call
+    /// and reused in later calls (invalidated by operations that go through
+    /// [`Self::checked_mut`] / [`Self::set_anchor`]).
     ///
-    /// **前回範囲との差分だけを動かす**（[`Self::subtract_range`]）。10 万件の一覧で Shift+↓ を
-    /// 連打しても 1 打鍵あたり O(範囲の変化量) で済ませるため、区間全体を毎回作り直さない。
+    /// **Only the difference from the previous range is moved** ([`Self::subtract_range`]). So
+    /// that hammering Shift+↓ in a list of 100,000 items costs O(the amount of change in the
+    /// range) per key stroke, the whole section is not rebuilt each time.
     pub fn extend_checks_over_range(&mut self, protected: impl Fn(usize) -> bool) {
         let (Some(anchor), Some(current)) = (self.anchor, self.current) else {
             return;
@@ -821,15 +906,16 @@ impl SelectionManager {
             (current, anchor)
         };
 
-        // base を一時的に取り出す（`self.checked` を並行して書き換えるため、`&self.range_base` を
-        // 借りたままにはできない）。呼び出しの最後に必ず書き戻す。
+        // Take base out temporarily (since `self.checked` is rewritten in parallel,
+        // `&self.range_base` cannot be left borrowed). Always put it back at the end of the call.
         let base = self
             .range_base
             .take()
             .unwrap_or_else(|| self.checked.clone());
         let prev = self.range_applied;
 
-        // 前回の範囲にあって今回無い行: base の状態へ戻す。
+        // Rows that were in the previous range and are not in this one: return to the state in
+        // base.
         if let Some(prev) = prev {
             for (lo, hi) in Self::subtract_range(prev, Some(range)) {
                 for i in lo..=hi {
@@ -838,7 +924,8 @@ impl SelectionManager {
                 }
             }
         }
-        // 今回の範囲にあって前回無い行: base ∪ (protected でない行)。
+        // Rows that are in this range and were not in the previous one: base ∪ (rows that are not
+        // protected).
         for (lo, hi) in Self::subtract_range(range, prev) {
             for i in lo..=hi {
                 let should_check = base.contains(&i) || !protected(i);
@@ -867,7 +954,7 @@ mod tests {
         m.select_single(3);
         assert_eq!(m.selected_indices(), vec![3]);
         assert_eq!(m.current(), Some(3));
-        // 別の行を単独選択すると前の選択は消える。
+        // Single-selecting another row clears the previous selection.
         m.select_single(5);
         assert_eq!(m.selected_indices(), vec![5]);
         assert_eq!(m.current(), Some(5));
@@ -879,7 +966,7 @@ mod tests {
         m.select_single(2);
         m.toggle_select(4);
         assert_eq!(m.selected_indices(), vec![2, 4]);
-        // もう一度で外れる。
+        // Doing it once more removes it.
         m.toggle_select(4);
         assert_eq!(m.selected_indices(), vec![2]);
         assert_eq!(m.current(), Some(4));
@@ -888,11 +975,11 @@ mod tests {
     #[test]
     fn shift_click_selects_range_from_anchor() {
         let mut m = manager(10);
-        m.select_single(2); // アンカー = 2
+        m.select_single(2); // anchor = 2
         m.select_range_to(5);
         assert_eq!(m.selected_indices(), vec![2, 3, 4, 5]);
         assert_eq!(m.current(), Some(5));
-        // アンカーは保持。逆方向にも広げられる。
+        // The anchor is kept. It can also be widened in the opposite direction.
         m.select_range_to(0);
         assert_eq!(m.selected_indices(), vec![0, 1, 2]);
     }
@@ -908,8 +995,8 @@ mod tests {
     #[test]
     fn move_to_extends_or_replaces() {
         let mut m = manager(10);
-        m.select_single(3); // アンカー = 3
-        m.move_to(4, false); // 修飾なし → 単独・アンカー更新
+        m.select_single(3); // anchor = 3
+        m.move_to(4, false); // unmodified → single, anchor updated
         assert_eq!(m.selected_indices(), vec![4]);
         m.move_to(6, true); // Shift → 4..=6
         assert_eq!(m.selected_indices(), vec![4, 5, 6]);
@@ -931,15 +1018,15 @@ mod tests {
         let mut m = manager(10);
         m.select_single(2); // current = anchor = 2
         m.toggle_select(4); // current = anchor = 4, selected = {2,4}
-        // フォーカス・アンカーでない 2 を外す（current/anchor は 4 のまま）。
+        // Remove 2, which is neither the focus nor the anchor (current/anchor stay at 4).
         m.deselect(2);
         assert_eq!(m.selected_indices(), vec![4]);
         assert_eq!(m.current(), Some(4));
-        // フォーカス兼アンカーの 4 を外すと current/anchor も消える。
+        // Removing 4, which is both the focus and the anchor, also clears current/anchor.
         m.deselect(4);
         assert!(m.selected_indices().is_empty());
         assert_eq!(m.current(), None);
-        // チェックは保持される。
+        // The checks are kept.
         m.set_checked(3, true);
         m.deselect(3);
         assert!(m.is_checked(3));
@@ -959,7 +1046,7 @@ mod tests {
         assert!(!m.has_any_checked());
     }
 
-    /// `reset()`（一覧差し替え）は範囲マーク（#1346）の起点も消す。
+    /// `reset()` (list replacement) also clears the anchor of the range mark (#1346).
     #[test]
     fn reset_clears_mark_anchor() {
         let mut m = manager(10);
@@ -984,13 +1071,14 @@ mod tests {
         let mut m = manager(3);
         m.select_single(2);
         m.set_checked(2, true);
-        // 先頭に 1 件挿入された想定: 旧 index 2 のアイテムは新 index 3 へ（4 件）。
+        // Assume one item was inserted at the start: the item at old index 2 moves to new index 3
+        // (4 items).
         m.remap(4, [3], [3], Some(3), Some(3));
         assert_eq!(m.selected_indices(), vec![3]);
         assert_eq!(m.checked_indices(), vec![3]);
         assert_eq!(m.current(), Some(3));
         assert_eq!(m.anchor(), Some(3));
-        // 範囲外は防御的に除外。
+        // Out-of-range indices are excluded defensively.
         m.remap(2, [5], [1, 9], Some(5), Some(0));
         assert!(m.selected_indices().is_empty());
         assert_eq!(m.checked_indices(), vec![1]);
@@ -1001,23 +1089,24 @@ mod tests {
     #[test]
     fn set_count_drops_out_of_range_state() {
         let mut m = manager(10);
-        m.select_range_to(8); // 0..=8 を選択（アンカー無 → 8 単独）
+        m.select_range_to(8); // selects 0..=8 (no anchor → 8 alone)
         m.select_single(2);
         m.select_range_to(8); // 2..=8
         m.set_checked(7, true);
-        // 件数を 5 に縮める。
+        // Shrink the count to 5.
         m.set_count(5);
         assert_eq!(m.selected_indices(), vec![2, 3, 4]);
         assert!(!m.is_checked(7));
-        // current(=8) は範囲外なので消える。
+        // current (= 8) is out of range, so it is cleared.
         assert_eq!(m.current(), None);
     }
 
-    // ─── 選択 epoch（#680 ステータスバーの選択サマリのキャッシュキー） ─────────────
+    // ─── Selection epoch (#680, the cache key of the status bar's selection summary) ─────────────
     //
-    // 消費側（`ItemListView::selection_summary`）は epoch が同じ間キャッシュを返す。
-    // 「選択集合が変わったのに epoch が据え置き」は表示が古いまま残る不整合になるため、
-    // 変化する側／しない側の双方をここで固定する。
+    // The consumer (`ItemListView::selection_summary`) returns the cache while the epoch is the
+    // same. "The selection set changed but the epoch stayed put" would be an inconsistency in
+    // which the display remains stale, so both the side that changes and the side that does not
+    // are pinned down here.
 
     #[test]
     fn epoch_advances_when_the_selection_changes() {
@@ -1052,9 +1141,10 @@ mod tests {
         assert_advanced(&m, "reset");
     }
 
-    /// フォーカスだけの移動では epoch を進めない。ここが進むと、選択が変わっていない通知
-    /// （`ILVN_COMMAND_TARGET_CHANGED` は focus 変化でも飛ぶ）のたびに選択件数ぶんの再集計が
-    /// 走り、#680 のキャッシュが意味を失う。
+    /// A move of the focus alone does not advance the epoch. If it advanced, a re-aggregation
+    /// proportional to the selection count would run on every notification where the selection has
+    /// not changed (`ILVN_COMMAND_TARGET_CHANGED` is sent on a focus change too), and the cache of
+    /// #680 would lose its meaning.
     #[test]
     fn epoch_is_stable_for_focus_only_moves() {
         let mut m = SelectionManager::new();
@@ -1072,8 +1162,9 @@ mod tests {
         );
     }
 
-    /// チェック集合だけの操作でも epoch は進めない（ハイライト選択は変わらないため）。
-    /// Space のチェック切替は通知を飛ばすが、選択サマリは据え置きでよい。
+    /// An operation on the check set alone does not advance the epoch either (because the
+    /// highlighted selection does not change). Toggling a check with Space sends a notification,
+    /// but the selection summary may be left as it is.
     #[test]
     fn epoch_is_stable_for_check_only_changes() {
         let mut m = SelectionManager::new();
@@ -1092,16 +1183,17 @@ mod tests {
     #[test]
     fn extend_range_to_keeps_the_existing_selection() {
         let mut m = manager(10);
-        // Ctrl クリックで飛び地を作ってから、アンカーからの範囲を「加える」。
+        // Make an isolated spot with a Ctrl click, then "add" the range from the anchor.
         m.select_single(8);
         m.toggle_select(1);
         assert_eq!(m.selected_indices(), vec![1, 8]);
 
         m.extend_range_to(3, false);
-        // アンカー(1)〜3 が加わり、飛び地の 8 は残る。置き換え(select_range_to)なら消えていた。
+        // Anchor (1) to 3 is added, and the isolated 8 remains. A replacement (select_range_to)
+        // would have erased it.
         assert_eq!(m.selected_indices(), vec![1, 2, 3, 8]);
         assert_eq!(m.current(), Some(3));
-        assert_eq!(m.anchor(), Some(1), "アンカーは保持する");
+        assert_eq!(m.anchor(), Some(1), "the anchor is kept");
     }
 
     #[test]
@@ -1111,7 +1203,7 @@ mod tests {
         m.select_range_to(6);
         assert_eq!(m.selected_indices(), vec![0, 1, 2, 3, 4, 5, 6]);
 
-        // アンカーは 0 のままなので、0〜2 が外れる。
+        // The anchor stays at 0, so 0 to 2 are removed.
         m.extend_range_to(2, true);
         assert_eq!(m.selected_indices(), vec![3, 4, 5, 6]);
         assert_eq!(m.current(), Some(2));
@@ -1126,10 +1218,10 @@ mod tests {
 
         let before = m.selected_indices();
         m.extend_range_to(99, false);
-        assert_eq!(m.selected_indices(), before, "範囲外は何もしない");
+        assert_eq!(m.selected_indices(), before, "out of range does nothing");
     }
 
-    // ─── ラバーバンド（#838）が使うプリミティブ ─────────────────────
+    // ─── Primitives used by the rubber band (#838) ─────────────────────
 
     #[test]
     fn replace_selection_swaps_the_set_without_touching_focus_or_checks() {
@@ -1139,11 +1231,12 @@ mod tests {
 
         m.replace_selection([4, 5, 6]);
         assert_eq!(m.selected_indices(), vec![4, 5, 6]);
-        // 矩形の追従では選択集合だけが毎回入れ替わる。フォーカス・アンカー・チェックは別経路。
+        // While following the rectangle, only the selection set is swapped each time. The focus,
+        // anchor and checks go through a separate route.
         assert_eq!(m.current(), Some(2));
         assert_eq!(m.anchor(), Some(2));
         assert!(m.is_checked(7));
-        // 範囲外は捨てる。
+        // Out-of-range indices are discarded.
         m.replace_selection([1, 99]);
         assert_eq!(m.selected_indices(), vec![1]);
     }
@@ -1156,7 +1249,7 @@ mod tests {
         m.set_checked(1, true);
         let snapshot = m.snapshot();
 
-        // ドラッグ中の状態（矩形選択が全部を書き換えた想定）。
+        // The state during the drag (assuming the rectangle selection rewrote everything).
         m.replace_selection([0, 1, 2]);
         m.clear_checks();
         m.set_focus(0);
@@ -1174,7 +1267,7 @@ mod tests {
         m.select_single(8);
         m.set_checked(9, true);
         let snapshot = m.snapshot();
-        // 控えたあとに一覧が縮んだ（ドラッグ中の差し替え）。
+        // The list shrank after the copy was kept (a replacement during the drag).
         m.set_count(5);
         m.restore(&snapshot);
         assert!(m.selected_indices().is_empty());
@@ -1188,17 +1281,21 @@ mod tests {
         let mut m = manager(10);
         let before = m.structure_epoch();
 
-        // 選択・フォーカス・チェックの操作では並びは変わらない。
+        // Operations on selection, focus and checks do not change the order.
         m.select_single(3);
         m.toggle_select(5);
         m.set_focus(1);
         m.set_checked(2, true);
         assert_eq!(m.structure_epoch(), before);
 
-        // 一覧の差し替え（件数が同じでも）と差分再マップは並びを変え得る。
+        // A list replacement (even with the same count) and a differential remap can change the
+        // order.
         m.set_count(10);
         let after_set_count = m.structure_epoch();
-        assert_ne!(after_set_count, before, "件数が同じでも並びは変わり得る");
+        assert_ne!(
+            after_set_count, before,
+            "the order can change even with the same count"
+        );
 
         m.remap(10, [1usize], [], Some(1), Some(1));
         assert_ne!(m.structure_epoch(), after_set_count);
@@ -1220,7 +1317,7 @@ mod tests {
         m.clear_checks();
         assert_ne!(m.check_epoch(), before, "clear_checks");
 
-        // extend_checks_over_range はアンカー〜フォーカスの範囲が要る。
+        // extend_checks_over_range needs the range from the anchor to the focus.
         m.select_range_to(3);
         let before = m.check_epoch();
         m.extend_checks_over_range(|_| false);
@@ -1268,9 +1365,11 @@ mod tests {
         assert_eq!(m.checked_iter().collect::<Vec<_>>(), vec![2, 5, 7]);
     }
 
-    // ─── 表示が変わった項目の記録（#1695） ─────────────────────────────
+    // ─── The record of items whose display changed (#1695) ─────────────────────────────
 
-    /// 決定的な擬似乱数（線形合同法）。同じ操作列を毎回再現するため外部クレートに依らない。
+    /// A deterministic pseudo-random number generator (a linear congruential generator). It does
+    /// not depend on an external crate so as to reproduce the same sequence of operations every
+    /// time.
     struct Rng(u64);
 
     impl Rng {
@@ -1287,16 +1386,17 @@ mod tests {
         }
     }
 
-    /// 描画が 1 項目ぶんに見ている状態（選択・チェック・フォーカス枠）。
+    /// The state the painting looks at for one item (selection, check, focus frame).
     fn visual_state(m: &SelectionManager, count: usize) -> Vec<(bool, bool, bool)> {
         (0..count)
             .map(|i| (m.is_selected(i), m.is_checked(i), m.current() == Some(i)))
             .collect()
     }
 
-    /// 選択状態を変える操作を 1 つ選んで適用し、何をしたかを返す。
+    /// Picks and applies one operation that changes the selection state, and returns what it did.
     fn random_op(m: &mut SelectionManager, rng: &mut Rng, count: usize) -> String {
-        // `count` 自身（範囲外）も混ぜて、範囲ガードで抜ける経路も踏む。
+        // Mix in `count` itself (out of range) too, to also exercise the route that exits at the
+        // range guard.
         let index = rng.below(count + 1);
         match rng.below(12) {
             0 => {
@@ -1342,7 +1442,7 @@ mod tests {
                 m.toggle_check(index);
                 format!("toggle_check({index})")
             }
-            // 範囲チェック（#1423）。0 を `..` 相当の保護行として扱う。
+            // Range checking (#1423). Treats 0 as a protected row equivalent to `..`.
             10 => {
                 m.extend_checks_over_range(|i| i == 0);
                 "extend_checks_over_range(protect 0)".into()
@@ -1354,11 +1454,12 @@ mod tests {
         }
     }
 
-    /// **記録は、実際に見た目が変わった項目を必ず含む**（#1695）。
+    /// **The record always includes the items whose appearance actually changed** (#1695).
     ///
-    /// これがこの機構の唯一の安全性で、破れると「古いハイライトが画面に残る」形で壊れる
-    /// ——しかも各ミューテーターの単体テストは選択集合しか見ないので緑のまま通る。総当たりの
-    /// 前後比較と突き合わせておけば、どのミューテーターの `mark` を落としても赤くなる。
+    /// This is the only safety of this mechanism, and when it breaks it breaks in the form of "a
+    /// stale highlight remains on screen" — and the unit test of each mutator only looks at the
+    /// selection set, so it stays green. If it is checked against a brute-force before/after
+    /// comparison, dropping the `mark` of any mutator turns it red.
     #[test]
     fn tracked_changes_cover_every_item_whose_look_changed() {
         const COUNT: usize = 12;
@@ -1372,17 +1473,17 @@ mod tests {
             let after = visual_state(&m, COUNT);
             let differing: Vec<usize> = (0..COUNT).filter(|&i| before[i] != after[i]).collect();
             match &changes {
-                // 全面はどんな差分も覆う。
+                // The whole area covers any difference.
                 ItemChanges::Full => {}
                 ItemChanges::None => assert!(
                     differing.is_empty(),
-                    "step {step} {op}: 変化 {differing:?} があるのに記録が空"
+                    "step {step} {op}: the record is empty despite changes {differing:?}"
                 ),
                 ItemChanges::Items(items) => {
                     for i in &differing {
                         assert!(
                             items.contains(i),
-                            "step {step} {op}: 項目 {i} の変化が記録 {items:?} に無い"
+                            "step {step} {op}: the change of item {i} is not in the record {items:?}"
                         );
                     }
                 }
@@ -1390,14 +1491,17 @@ mod tests {
         }
     }
 
-    /// 範囲チェックの差分適用（#1423）は、一から計算した「土台 ∪ (範囲 − 保護行)」と常に一致する。
+    /// The differential application of range checking (#1423) always agrees with "base ∪ (range −
+    /// protected rows)" computed from scratch.
     ///
-    /// 差分適用が正しいのは「アンカーを動かす経路とチェックを書く経路が必ず土台を捨てる」前提の
-    /// 上だけ。その前提を破る書き込み（例: `set_anchor` を通さずにアンカーを付け替える
-    /// `remap`）が入ると、適用済み範囲がアンカーを共有しなくなり、次の差分が無関係な行を
-    /// 付け外しする。ここでは総当たりの操作列に一覧の再マップ（アンカーのずれ）を混ぜ、
-    /// 適用のたびに一から計算した結果と比べる。あわせて「適用済み範囲の片端は常にアンカー」を見る
-    /// ——これが崩れた時点で前提が破れている。
+    /// The differential application is correct only on the premise that "the route that moves the
+    /// anchor and the route that writes checks always discard the base". If a write that breaks
+    /// that premise gets in (for example, `remap`, which swaps the anchor without going through
+    /// `set_anchor`), the applied range no longer shares the anchor, and the next difference checks
+    /// and unchecks unrelated rows. Here a remap of the list (a shift of the anchor) is mixed into
+    /// the brute-force sequence of operations, and the result is compared with the one computed
+    /// from scratch at every application. It also checks that "one end of the applied range is
+    /// always the anchor" — the moment this breaks, the premise has been broken.
     #[test]
     fn range_checks_agree_with_the_from_scratch_formula() {
         const COUNT: usize = 12;
@@ -1405,7 +1509,8 @@ mod tests {
         let mut rng = Rng(0x1423);
         for step in 0..5000 {
             let op = if rng.below(40) == 0 {
-                // 挿入/削除でアンカーごと index がずれた再マップ（チェックとフォーカスは据え置き）。
+                // A remap in which the index, anchor included, shifted due to an insertion /
+                // deletion (the checks and the focus are left as they are).
                 let shifted = m.anchor.map(|a| (a + 1) % COUNT);
                 let (selected, checked, current) =
                     (m.selected_indices(), m.checked_indices(), m.current());
@@ -1417,7 +1522,7 @@ mod tests {
             if let Some((lo, hi)) = m.range_applied {
                 assert!(
                     m.anchor == Some(lo) || m.anchor == Some(hi),
-                    "step {step} {op}: 適用済み範囲 ({lo}, {hi}) がアンカー {:?} を共有しない",
+                    "step {step} {op}: the applied range ({lo}, {hi}) does not share the anchor {:?}",
                     m.anchor
                 );
             }
@@ -1440,7 +1545,8 @@ mod tests {
         m.select_single(10);
         m.track_changes();
         m.move_to(11, false);
-        // 矢印キー 1 打鍵の本命。移動元と移動先の 2 件だけ。
+        // The real target of one arrow key stroke. Only the 2 rows, the move source and the move
+        // destination.
         assert_eq!(m.take_changes(), ItemChanges::Items(vec![10, 11]));
     }
 
@@ -1466,7 +1572,7 @@ mod tests {
         let mut m = manager(1000);
         m.select_single(0);
         m.track_changes();
-        // 0..=63 の 64 件（上限ちょうど）。
+        // The 64 items 0..=63 (exactly the limit).
         m.select_range_to(MAX_CHANGED_ITEMS - 1);
         assert_eq!(
             m.take_changes(),
@@ -1474,11 +1580,11 @@ mod tests {
         );
     }
 
-    /// 1 件ずつ積んで上限を越える場合も倒れる。
+    /// It also falls when items are accumulated one at a time and exceed the limit.
     ///
-    /// 集合をまとめて渡す経路（[`ChangeLog::mark_all`]）は件数を先に見て倒すが、1 回の入力が
-    /// 何度も `mark` を呼んで積み上がることがある（Shift クリックの「範囲＋チェックの張り直し」）。
-    /// 積む側にも上限が要る。
+    /// The route that passes a set at once ([`ChangeLog::mark_all`]) looks at the count first and
+    /// falls, but a single input can call `mark` many times and accumulate (the "range + re-laying
+    /// of checks" of a Shift click). The accumulating side needs a limit too.
     #[test]
     fn marks_accumulated_one_by_one_also_fall_back_to_a_full_repaint() {
         let mut m = manager(1000);
@@ -1521,7 +1627,8 @@ mod tests {
     #[test]
     fn nothing_is_recorded_outside_a_tracking_scope() {
         let mut m = manager(10);
-        // 追跡していない間の変更は積まない（一括マーク等は全面再描画で足りる）。
+        // Changes made while not tracking are not accumulated (a whole-area repaint suffices for
+        // bulk marks and the like).
         m.select_single(3);
         m.toggle_check(4);
         assert_eq!(m.take_changes(), ItemChanges::None);
@@ -1532,7 +1639,7 @@ mod tests {
         let mut m = manager(10);
         m.track_changes();
         m.select_single(3);
-        // 次の入力の記録に前回ぶんが混ざらない。
+        // The previous input's records do not get mixed into the next input's record.
         m.track_changes();
         m.toggle_check(5);
         assert_eq!(m.take_changes(), ItemChanges::Items(vec![5]));
@@ -1543,27 +1650,28 @@ mod tests {
         let mut m = manager(10);
         m.select_single(3);
         m.track_changes();
-        // 範囲外は状態を変えないので記録も空（＝再描画しない）。
+        // Out of range does not change the state, so the record is empty too (i.e. no repaint).
         m.select_single(99);
         m.toggle_check(99);
         assert_eq!(m.take_changes(), ItemChanges::None);
     }
 
-    // ─── 範囲チェック（#1423 M1: Shift 範囲選択にチェックを連動させる土台） ───────────
+    // ─── Range checking (#1423 M1: the base for linking checks to Shift range selection)
+    // ───────────
 
     #[test]
     fn range_checks_add_the_span_to_the_base() {
         let mut m = manager(10);
         m.set_checked(8, true);
-        m.select_single(2); // アンカー = フォーカス = 2
-        m.select_range_to(4); // ハイライトは 2..=4
+        m.select_single(2); // anchor = focus = 2
+        m.select_range_to(4); // the highlight is 2..=4
         m.extend_checks_over_range(|_| false);
         assert_eq!(m.checked_indices(), vec![2, 3, 4, 8]);
     }
 
     #[test]
     fn retracting_a_range_restores_the_base_state() {
-        // base が 4 を含む場合: 縮めても 4 はチェックのまま残る。
+        // When base contains 4: even after shrinking, 4 remains checked.
         let mut m = manager(10);
         m.set_checked(4, true);
         m.select_single(2);
@@ -1575,10 +1683,10 @@ mod tests {
         assert_eq!(
             m.checked_indices(),
             vec![2, 3, 4],
-            "base に居た 4 はチェックのまま戻る"
+            "4, which was in base, goes back still checked"
         );
 
-        // base が 4 を含まない場合: 縮めると 4 のチェックは外れる。
+        // When base does not contain 4: shrinking unchecks 4.
         let mut m2 = manager(10);
         m2.select_single(2);
         m2.select_range_to(4);
@@ -1589,24 +1697,24 @@ mod tests {
         assert_eq!(
             m2.checked_indices(),
             vec![2, 3],
-            "base に居なかった 4 はチェックが外れる"
+            "4, which was not in base, gets unchecked"
         );
     }
 
     #[test]
     fn a_range_crossing_the_anchor_flips_cleanly() {
         let mut m = manager(10);
-        m.select_single(5); // アンカー = 5
+        m.select_single(5); // anchor = 5
         m.select_range_to(7);
         m.extend_checks_over_range(|_| false);
         assert_eq!(m.checked_indices(), vec![5, 6, 7]);
 
-        m.select_range_to(3); // アンカーを跨いで反対側へ
+        m.select_range_to(3); // crosses the anchor to the opposite side
         m.extend_checks_over_range(|_| false);
         assert_eq!(
             m.checked_indices(),
             vec![3, 4, 5],
-            "旧範囲の 6,7 は base(空) へ戻り、新範囲の 3,4 が加わる"
+            "6 and 7 of the old range return to base (empty), and 3 and 4 of the new range are added"
         );
     }
 
@@ -1614,9 +1722,9 @@ mod tests {
     fn protected_rows_are_never_checked_by_a_range() {
         let mut m = manager(10);
         m.select_single(2);
-        m.select_range_to(0); // ハイライトは 0..=2
+        m.select_range_to(0); // the highlight is 0..=2
         m.extend_checks_over_range(|i| i == 0);
-        assert!(!m.is_checked(0), "protected な行はチェックされない");
+        assert!(!m.is_checked(0), "a protected row is not checked");
         assert!(m.is_checked(1));
         assert!(m.is_checked(2));
     }
@@ -1626,22 +1734,22 @@ mod tests {
         let mut m = manager(10);
         m.select_single(2);
         m.select_range_to(4);
-        // 3 は protected → base(空) ∪ {2,4}（3 は除かれる）。
+        // 3 is protected → base (empty) ∪ {2,4} (3 is excluded).
         m.extend_checks_over_range(|i| i == 3);
         assert_eq!(m.checked_indices(), vec![2, 4]);
 
-        // 範囲操作以外の経路（Space 等）で 3 を直接チェックする。
+        // Check 3 directly through a route other than a range operation (Space etc.).
         m.set_checked(3, true);
         assert_eq!(m.checked_indices(), vec![2, 3, 4]);
 
-        // 同じアンカーのまま範囲を広げる。base を取り直していれば、直書きした 3 は新しい
-        // base に焼き込まれているので、protected でも消えない。
+        // Widen the range with the same anchor. If base was taken again, the directly written 3 has
+        // been baked into the new base, so it does not vanish even though it is protected.
         m.select_range_to(6);
         m.extend_checks_over_range(|i| i == 3);
         assert!(
             m.is_checked(3),
-            "set_checked が base を失効させていなければ、古い base(空) が使われ \
-             3 が protected として消える"
+            "unless set_checked invalidated base, the old base (empty) is used and \
+             3 vanishes as protected"
         );
     }
 
@@ -1653,13 +1761,13 @@ mod tests {
         m.extend_checks_over_range(|_| false);
         assert_eq!(m.checked_indices(), vec![2, 3, 4]);
 
-        m.select_single(6); // アンカー移動 → base を取り直す
+        m.select_single(6); // move the anchor → take base again
         m.select_range_to(7);
         m.extend_checks_over_range(|_| false);
         assert_eq!(
             m.checked_indices(),
             vec![2, 3, 4, 6, 7],
-            "前回範囲のチェックは新しい base に取り込まれて残る"
+            "the checks of the previous range are taken into the new base and remain"
         );
     }
 
@@ -1668,26 +1776,27 @@ mod tests {
         let mut m = manager(100);
         m.select_single(10);
         m.select_range_to(12);
-        m.extend_checks_over_range(|_| false); // 10..=12 をチェック
+        m.extend_checks_over_range(|_| false); // check 10..=12
 
         m.track_changes();
-        m.select_range_to(13); // ハイライトを 1 行だけ伸ばす
-        m.extend_checks_over_range(|_| false); // チェックも 13 だけ新規に加わる
+        m.select_range_to(13); // extend the highlight by just one row
+        m.extend_checks_over_range(|_| false); // only 13 is newly added to the checks too
         assert_eq!(
             m.take_changes(),
             ItemChanges::Items(vec![10, 11, 12, 13]),
-            "select_range_to の置き換えマーク＋新規チェック行だけが記録され、遠い行は含まれない"
+            "only the replacement marks of select_range_to + the newly checked row are recorded, and distant rows are not included"
         );
     }
 
-    // ─── チェック集合の常時記録（#2237） ─────────────────────────────────
+    // ─── Always-on recording of the check set (#2237) ─────────────────────────────────
 
     #[test]
     fn check_changes_are_recorded_without_track_changes() {
         let mut m = manager(10);
-        // `manager()` の `set_count` 自体が全面（#2237）を積むので、まず捨てる。
+        // The `set_count` of `manager()` itself accumulates the whole area (#2237), so discard it
+        // first.
         m.take_check_changes();
-        // `track_changes` を呼ばなくてもチェックの変化は常に記録される。
+        // Changes of checks are always recorded even without calling `track_changes`.
         m.set_checked(3, true);
         assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![3]));
     }
@@ -1697,7 +1806,7 @@ mod tests {
         let mut m = manager(10);
         m.set_checked(3, true);
         m.take_check_changes();
-        // 既にチェック済みの行へもう一度 true を立てても値は変わらない。
+        // Setting true again on a row that is already checked does not change the value.
         m.set_checked(3, true);
         assert_eq!(m.take_check_changes(), ItemChanges::None);
     }
@@ -1705,7 +1814,7 @@ mod tests {
     #[test]
     fn check_changes_overflow_to_full_past_the_cap() {
         let mut m = manager(1000);
-        m.take_check_changes(); // `set_count` の全面マークを捨てる（残すと実装に関係なく `Full` で通る）。
+        m.take_check_changes(); // discard the whole-area mark of `set_count` (if left, it passes with `Full` regardless of the implementation).
         for index in 0..=MAX_CHANGED_ITEMS {
             m.set_checked(index, true);
         }
@@ -1723,45 +1832,49 @@ mod tests {
     #[test]
     fn take_check_changes_keeps_recording() {
         let mut m = manager(10);
-        m.take_check_changes(); // `set_count` の全面マークを捨てる。
+        m.take_check_changes(); // discard the whole-area mark of `set_count`.
         m.set_checked(3, true);
         assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![3]));
-        // 取り出したあとも記録状態は続く（`track_changes` の再呼び出しは要らない）。
+        // The recording state continues even after taking it out (no need to call
+        // `track_changes` again).
         m.toggle_check(5);
         assert_eq!(m.take_check_changes(), ItemChanges::Items(vec![5]));
     }
 
-    /// ラバーバンドの再現: 毎マウス移動で `clear_checks` → `set_checked(true)` をやり直しても、
-    /// 最終的に元と同じチェック状態へ戻れば通知は無い（差し引きで消える）。
+    /// A reproduction of the rubber band: even if `clear_checks` → `set_checked(true)` is redone on
+    /// every mouse move, if it finally returns to the same check state as the original there is no
+    /// notification (it vanishes by netting).
     #[test]
     fn check_changes_net_out_clear_and_recheck() {
         let mut m = manager(10);
         m.set_checked(2, true);
         m.set_checked(3, true);
-        m.take_check_changes(); // 基準を確定させる。
+        m.take_check_changes(); // settle the reference.
 
-        // Shift 範囲選択の張り直し（`clear_checks` → `extend_checks_over_range` 相当）も同型。
+        // The re-laying of a Shift range selection (the equivalent of `clear_checks` →
+        // `extend_checks_over_range`) is of the same form.
         m.clear_checks();
         m.set_checked(2, true);
         m.set_checked(3, true);
         assert_eq!(
             m.take_check_changes(),
             ItemChanges::None,
-            "触れただけで最終的に変わっていない行は通知しない"
+            "a row that was merely touched and ended up unchanged is not notified"
         );
     }
 
-    /// **記録は、実際にチェックが反転した行と過不足なく一致する**（#2237）。
+    /// **The record matches exactly the rows whose check actually flipped** (#2237).
     ///
-    /// `tracked_changes_cover_every_item_whose_look_changed`（#1695）は「記録が差分を必ず含む」
-    /// （記録漏れが無い）ことしか縛らないが、チェックの常時ログは行が触れただけでは記録に残らない
-    /// 設計（[`CheckLog`]）なので、記録漏れと同じくらい「過剰な記録」も壊れうる。ここでは
-    /// `Items` を「触れた行の集合」ではなく「差分の行集合そのもの」と突き合わせる。
+    /// `tracked_changes_cover_every_item_whose_look_changed` (#1695) only constrains that "the
+    /// record always includes the difference" (no missed records), but the always-on log of checks
+    /// is designed (see [`CheckLog`]) so that merely touching a row does not leave it in the
+    /// record, so "excessive records" can break just as much as missed records. Here `Items` is
+    /// checked against "the set of rows of the difference itself", not "the set of rows touched".
     #[test]
     fn check_changes_are_exact_under_random_ops() {
         const COUNT: usize = 12;
         let mut m = manager(COUNT);
-        m.take_check_changes(); // `manager()` 由来の `Full` を捨てる。
+        m.take_check_changes(); // discard the `Full` that comes from `manager()`.
         let mut rng = Rng(0x2237);
         for step in 0..3000 {
             let before: Vec<bool> = (0..COUNT).map(|i| m.is_checked(i)).collect();
@@ -1770,15 +1883,15 @@ mod tests {
             let after: Vec<bool> = (0..COUNT).map(|i| m.is_checked(i)).collect();
             let differing: Vec<usize> = (0..COUNT).filter(|&i| before[i] != after[i]).collect();
             match &log {
-                // 上限超過はどんな差分も覆ってよい。
+                // Exceeding the limit may cover any difference.
                 ItemChanges::Full => {}
                 ItemChanges::None => assert!(
                     differing.is_empty(),
-                    "step {step} {op}: 変化 {differing:?} があるのに記録が空"
+                    "step {step} {op}: the record is empty despite changes {differing:?}"
                 ),
                 ItemChanges::Items(items) => assert_eq!(
                     items, &differing,
-                    "step {step} {op}: 記録 {items:?} が実際の差分 {differing:?} と一致しない"
+                    "step {step} {op}: the record {items:?} does not match the actual difference {differing:?}"
                 ),
             }
         }

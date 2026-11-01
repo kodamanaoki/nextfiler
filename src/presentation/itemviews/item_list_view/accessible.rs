@@ -1,48 +1,53 @@
-//! オーナードロー一覧ビューの MSAA（`IAccessible`）プロバイダー（#802）。
+//! MSAA (`IAccessible`) provider of the owner-draw list view (#802).
 //!
-//! [`ItemListView`] はファイル一覧（List / Grid）とフォルダーツリー（Tree）の両方を担う独自
-//! ウィンドウクラスで、行は自前描画・子ウィンドウを一切持たない。そのため既定の
-//! `DefWindowProcW` が返すクライアントオブジェクトは「名前も子も無い矩形」でしかなく、
-//! スクリーンリーダーからは中身が存在しないのと同じだった。ここで `WM_GETOBJECT` に応答して
-//! 行を要素として公開する。
+//! [`ItemListView`] is a custom window class that serves both the file list (List / Grid) and the
+//! folder tree (Tree); its rows are drawn by hand and it has no child windows at all. The client
+//! object that the default `DefWindowProcW` returns is therefore nothing more than a "rectangle
+//! with neither a name nor children", which to a screen reader is the same as having no content.
+//! Here we answer `WM_GETOBJECT` and expose the rows as elements.
 //!
-//! # UIA ネイティブプロバイダーとの関係
+//! # Relation to the UIA native provider
 //!
-//! UIA は要素 1 つにつきプロバイダーオブジェクト（`IRawElementProviderFragment`）が要るが、
-//! `IAccessible` の子は **整数 ID（child id）だけ**で表せる。本ビューは数万件を全件
-//! materialize せずに描く仮想ビューなので、行ごとに COM オブジェクトを作らずに済む MSAA を
-//! #802 では先に実装した。
+//! UIA needs one provider object (`IRawElementProviderFragment`) per element, whereas a child of
+//! `IAccessible` can be expressed by an **integer ID (child id) alone**. This view is a virtual
+//! view that draws tens of thousands of items without materializing all of them, so #802 first
+//! implemented MSAA, which does not need a COM object per row.
 //!
-//! ただしブリッジ越しでは選択集合・展開折りたたみ・列といったパターンの情報が落ちるため、
-//! #1223 で UIA ネイティブプロバイダー（[`uia`](super::uia)）を足した。両者は**併存**していて、
-//! `WM_GETOBJECT` の `OBJID_CLIENT` がここ、`UiaRootObjectId` があちら。MSAA クライアント
-//! （`tools/dump_accessibility_tree.ps1` を含む）の見え方はこのモジュールが決める。
+//! Through the bridge, however, the information of patterns such as the selection set, expand /
+//! collapse and columns is lost, so #1223 added the UIA native provider ([`uia`](super::uia)).
+//! The two **coexist**: `OBJID_CLIENT` of `WM_GETOBJECT` goes here, `UiaRootObjectId` goes there.
+//! How MSAA clients (including `tools/dump_accessibility_tree.ps1`) see the view is decided by
+//! this module.
 //!
-//! # child id の規約
+//! # The child id convention
 //!
-//! `CHILDID_SELF`（0）はビュー自身（コンテナ）。行は **表示順インデックス + 1** を child id に
-//! する（MSAA の子 ID は 1 始まりで、0 は自身の予約値）。変換は [`target_of`] /
-//! [`child_id_of`] が単一の定義元で、両方向の写像を突き合わせる形でテストしている。
+//! `CHILDID_SELF` (0) is the view itself (the container). A row uses its **display index + 1** as
+//! its child id (MSAA child IDs start at 1, and 0 is reserved for the object itself). The
+//! conversion has a single source of definition in [`target_of`] / [`child_id_of`], and the tests
+//! check the mapping by matching the two directions against each other.
 //!
-//! # 寿命と再入
+//! # Lifetime and re-entrancy
 //!
-//! 公開する COM オブジェクトは **HWND だけ**を持ち、呼ばれるたびに `GWLP_USERDATA` から
-//! [`ViewState`] を読み直す。`WM_DESTROY` が `ViewState` を解放して `GWLP_USERDATA` を 0 に
-//! するため、ビュー破棄後に生き残ったオブジェクトへの呼び出しは「状態なし」として
-//! `E_FAIL` を返せばよく、ビューの寿命を COM 参照カウントに縛られない。
+//! The COM objects we expose hold **only the HWND** and re-read [`ViewState`] from
+//! `GWLP_USERDATA` on every call. `WM_DESTROY` releases the `ViewState` and sets `GWLP_USERDATA`
+//! to 0, so a call on an object that outlived the view only has to return `E_FAIL` as "no state",
+//! and the lifetime of the view is not tied to the COM reference count.
 //!
-//! # イベント通知
+//! # Event notification
 //!
-//! フォーカス行・選択集合・チェック（#2237）・**並び**の変化は [`pending_events`] が
-//! **毎メッセージ後に導出して前回と比べる**方式で採る（`ILVN_COMMAND_TARGET_CHANGED` と同型）。変化させた側が通知を
-//! 覚える方式だと経路が増えるたびに漏れるが、この方式なら送出側に状態を持たせずに済む。
-//! 差分（[`PendingEvents`]）は MSAA（[`notify_changes`]）と UIA
-//! （[`uia::notify_changes`](super::uia::notify_changes)）の両方へ配る——「何が変わったか」の
-//! 記述であって、送出手段には依らない。
-//! 並びは件数ではなく `SelectionManager::structure_epoch` で見る（件数が同じでも並べ替えや
-//! 同件数のフォルダーへの移動で child id の指す先は変わる）。
-//! ビューの外から状態を変える経路（`set_model` 等）も再描画のため `invalidate()` を通るので、
-//! 続く `WM_PAINT` でこのフックに乗る。
+//! Changes of the focus row, the selection set, the checks (#2237) and the **order** are captured
+//! by [`pending_events`] by **deriving them after every message and comparing with the previous
+//! ones** (the same shape as `ILVN_COMMAND_TARGET_CHANGED`). If the side that made the change had
+//! to remember the notification, it would be missed every time a route is added; this approach
+//! needs no state on the sending side.
+//! The difference ([`PendingEvents`]) is handed to both MSAA ([`notify_changes`]) and UIA
+//! ([`uia::notify_changes`](super::uia::notify_changes)) — it is a description of "what
+//! changed" and does not depend on the means of sending.
+//! The order is watched by `SelectionManager::structure_epoch`, not by the count (even with the
+//! same count, a sort or a move to a folder with the same number of items changes what a child id
+//! points at).
+//! Routes that change state from outside the view (`set_model` and the like) also go through
+//! `invalidate()` for repainting, so the following `WM_PAINT` hooks into this.
 
 use super::*;
 use crate::presentation::itemviews::controller::AccessibleSelect;
@@ -60,9 +65,10 @@ use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_OUTLINE, ROLE_SYSTEM_OUTLINEITEM, SELFLAG_ADDSELECTION, SELFLAG_EXTENDSELECTION,
     SELFLAG_REMOVESELECTION, SELFLAG_TAKEFOCUS, SELFLAG_TAKESELECTION,
 };
-// `STATE_SYSTEM_FOCUSABLE` / `_INVISIBLE` / `_OFFSCREEN` だけは windows-rs のメタデータ上
-// `COMBOBOXINFO_BUTTON_STATE` 型として `UI::Controls` に置かれている（値は winuser.h の
-// STATE_SYSTEM_* と同一で、コンボボックス専用ではない）。素の u32 として使うため `.0` を取る。
+// Only `STATE_SYSTEM_FOCUSABLE` / `_INVISIBLE` / `_OFFSCREEN` are placed in `UI::Controls` as the
+// `COMBOBOXINFO_BUTTON_STATE` type in the windows-rs metadata (the values are identical to
+// STATE_SYSTEM_* of winuser.h and are not specific to combo boxes). We take `.0` to use them as
+// plain u32.
 use windows::Win32::UI::Controls::{
     STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN,
 };
@@ -76,23 +82,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, implement};
 
 // ============================================================
-// 純粋ロジック（HWND を要らない部分。単体テストの対象）
+// Pure logic (the part that needs no HWND; the target of unit tests)
 // ============================================================
 
-/// `IAccessible` のメソッドが受け取る `varChild` の指す先。
+/// What the `varChild` received by the methods of `IAccessible` points at.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Target {
-    /// ビュー自身（`CHILDID_SELF`）。
+    /// The view itself (`CHILDID_SELF`).
     Container,
-    /// 表示順 `index` の行。
+    /// The row at display index `index`.
     Item(usize),
-    /// グループ見出し（#1292）。値は [`GroupLayout`] のグループ位置。
+    /// A group heading (#1292). The value is the group position in [`GroupLayout`].
     Header(usize),
 }
 
-/// child id を [`Target`] へ写す。負値は不正（`None`）。
+/// Maps a child id to a [`Target`]. A negative value is invalid (`None`).
 ///
-/// `groups` はビューの現在のグループ行構成（グループ化していなければ `None`）。
+/// `groups` is the view's current group row layout (`None` when the view is not grouped).
 pub(super) fn target_of(child_id: i32, groups: Option<&GroupLayout>) -> Option<Target> {
     let row = match child_id {
         0 => return Some(Target::Container),
@@ -100,7 +106,7 @@ pub(super) fn target_of(child_id: i32, groups: Option<&GroupLayout>) -> Option<T
         _ => return None,
     };
     match groups {
-        // グループ化していなければ行番号＝表示順インデックス（#802 以来の対応）。
+        // Without grouping, the row number = the display index (the mapping since #802).
         None => Some(Target::Item(row)),
         Some(groups) => match groups.row_kind(row)? {
             RowKind::Item(index) => Some(Target::Item(index)),
@@ -109,8 +115,8 @@ pub(super) fn target_of(child_id: i32, groups: Option<&GroupLayout>) -> Option<T
     }
 }
 
-/// [`Target`] を child id へ写す（[`target_of`] の逆）。グループ化していないビューの見出しは
-/// 存在しないので `None`。
+/// Maps a [`Target`] to a child id (the inverse of [`target_of`]). A view that is not grouped has
+/// no headings, so that gives `None`.
 pub(super) fn child_id_of(target: Target, groups: Option<&GroupLayout>) -> Option<i32> {
     let row = match (target, groups) {
         (Target::Container, _) => return Some(CHILDID_SELF as i32),
@@ -122,12 +128,13 @@ pub(super) fn child_id_of(target: Target, groups: Option<&GroupLayout>) -> Optio
     Some(row as i32 + 1)
 }
 
-/// 表示順インデックスの child id。[`child_id_of`] の行版で、行は必ず child id を持つ。
+/// The child id of a display index. The row version of [`child_id_of`]; a row always has a child
+/// id.
 fn item_child_id(index: usize, groups: Option<&GroupLayout>) -> i32 {
     child_id_of(Target::Item(index), groups).unwrap_or_else(|| index as i32 + 1)
 }
 
-/// コンテナ自身のロール。ツリーは outline、一覧（List / Grid）は list。
+/// The role of the container itself: outline for the tree, list for the file list (List / Grid).
 pub(super) fn container_role(mode: ViewMode) -> u32 {
     match mode {
         ViewMode::Tree => ROLE_SYSTEM_OUTLINE,
@@ -135,7 +142,7 @@ pub(super) fn container_role(mode: ViewMode) -> u32 {
     }
 }
 
-/// 行のロール。コンテナのロールと対で決まる。
+/// The role of a row. It is decided as a pair with the container's role.
 pub(super) fn item_role(mode: ViewMode) -> u32 {
     match mode {
         ViewMode::Tree => ROLE_SYSTEM_OUTLINEITEM,
@@ -143,20 +150,23 @@ pub(super) fn item_role(mode: ViewMode) -> u32 {
     }
 }
 
-/// グループ見出しのロール（#1292）。表示モードには依らない（詳細表示・グリッド #1291 で同じ）。
+/// The role of a group heading (#1292). It does not depend on the display mode (the same for the
+/// Details view and the grid, #1291).
 ///
-/// MSAA の単純要素（child id で表す子）は**自分の子を持てない**ため、見出しは配下の行を含む
-/// コンテナにはできず、行と並ぶ兄弟として出す。`ROLE_SYSTEM_GROUPING` は「名前と展開状態を持つ
-/// 区切り」を表すロールで、Explorer のリストビューのグループもこれを名乗る。
+/// A simple MSAA element (a child expressed by a child id) **cannot have children of its own**,
+/// so a heading cannot be a container that holds the rows under it; it is exposed as a sibling
+/// that sits next to the rows. `ROLE_SYSTEM_GROUPING` is the role for "a divider with a name and
+/// an expanded state", and the groups of Explorer's list view claim it too.
 pub(super) fn header_role() -> u32 {
     ROLE_SYSTEM_GROUPING
 }
 
-/// コンテナ自身の状態ビット。
+/// The state bits of the container itself.
 ///
-/// 一覧は複数選択できる（`MULTISELECTABLE` / `EXTSELECTABLE`）が、ツリーは選択が常に 1 つなので
-/// 立てない（[`ViewMode::selects_multiple`]。この契約に反する `accSelect` は
-/// [`ViewMode::accepts_accessible_select`] で断る, #2238）。ビュー自身がキーボードフォーカスを持っているときだけ `FOCUSED` を立てる。
+/// The file list allows multiple selection (`MULTISELECTABLE` / `EXTSELECTABLE`), but the tree
+/// always has exactly one selection, so it does not set them ([`ViewMode::selects_multiple`]. An
+/// `accSelect` that violates this contract is refused by [`ViewMode::accepts_accessible_select`],
+/// #2238). `FOCUSED` is set only while the view itself holds the keyboard focus.
 pub(super) fn container_state(mode: ViewMode, view_focused: bool, visible: bool) -> u32 {
     let mut state = STATE_SYSTEM_FOCUSABLE.0;
     if view_focused {
@@ -171,33 +181,34 @@ pub(super) fn container_state(mode: ViewMode, view_focused: bool, visible: bool)
     state
 }
 
-/// 行の状態ビットを組み立てる材料。ビューの各所から集めた値をここへ集約してから
-/// [`item_state`] へ渡す（純粋関数にしてテスト可能にするため）。
+/// The material for building the state bits of a row. The values collected from various places in
+/// the view are gathered here and then passed to [`item_state`] (to make it a pure function that
+/// can be tested).
 #[derive(Copy, Clone, Default, Debug)]
 pub(super) struct ItemStateInput {
-    /// ハイライト選択されているか。
+    /// Whether it is in the highlighted selection.
     pub selected: bool,
-    /// フォーカス行（現在行）か。
+    /// Whether it is the focus row (the current row).
     pub focused: bool,
-    /// ビュー自身がキーボードフォーカスを持っているか。
+    /// Whether the view itself holds the keyboard focus.
     pub view_focused: bool,
-    /// 現在のスクロール位置で画面に出ているか。
+    /// Whether it is on screen at the current scroll position.
     pub on_screen: bool,
-    /// ビュー自身が可視か（隠しペインの行は丸ごと不可視）。
+    /// Whether the view itself is visible (the rows of a hidden pane are invisible as a whole).
     pub view_visible: bool,
-    /// 子を持ち得るノードか（ツリーのみ意味を持つ）。
+    /// Whether it is a node that can have children (meaningful only for the tree).
     pub expandable: bool,
-    /// 展開されているか（`expandable` のときのみ意味を持つ）。
+    /// Whether it is expanded (meaningful only when `expandable`).
     pub expanded: bool,
-    /// チェックボックスがオンか（ファイル操作の対象集合、#480）。
+    /// Whether the checkbox is on (the target set of file operations, #480).
     pub checked: bool,
 }
 
-/// 行の状態ビット。
+/// The state bits of a row.
 ///
-/// `FOCUSED` は「ビュー自身がフォーカスを持ち、かつその行がフォーカス行」のときだけ立てる。
-/// ビューが非アクティブなのに行が `FOCUSED` を主張すると、支援技術が実際のキーボードフォーカス
-/// 位置を見失う。
+/// `FOCUSED` is set only when "the view itself holds the focus and that row is the focus row".
+/// If a row claims `FOCUSED` while the view is inactive, assistive technology loses track of the
+/// actual keyboard focus position.
 pub(super) fn item_state(input: ItemStateInput) -> u32 {
     let mut state = STATE_SYSTEM_FOCUSABLE.0 | STATE_SYSTEM_SELECTABLE;
     if input.selected {
@@ -217,35 +228,37 @@ pub(super) fn item_state(input: ItemStateInput) -> u32 {
         };
     }
     if !input.view_visible {
-        // ビューごと隠れている（非表示ペイン・折り畳んだツリー領域）。
+        // The whole view is hidden (a hidden pane, a collapsed tree area).
         state |= STATE_SYSTEM_INVISIBLE.0;
     } else if !input.on_screen {
-        // ビューは見えているがスクロールで画面外。`INVISIBLE` とは意味が違い、
-        // 「スクロールすれば見える」を表す。
+        // The view is visible but this row is off screen by scrolling. This differs in meaning
+        // from `INVISIBLE`: it expresses "visible if you scroll".
         state |= STATE_SYSTEM_OFFSCREEN.0;
     }
     state
 }
 
-/// グループ見出しの状態ビットを組み立てる材料（#1292）。[`ItemStateInput`] の見出し版。
+/// The material for building the state bits of a group heading (#1292). The heading version of
+/// [`ItemStateInput`].
 #[derive(Copy, Clone, Default, Debug)]
 pub(super) struct HeaderStateInput {
-    /// この見出しがキーボードフォーカスを持っているか（`ViewState::focus_group`）。
+    /// Whether this heading holds the keyboard focus (`ViewState::focus_group`).
     pub focused: bool,
-    /// ビュー自身がキーボードフォーカスを持っているか。
+    /// Whether the view itself holds the keyboard focus.
     pub view_focused: bool,
-    /// 折りたたみ中か。
+    /// Whether it is collapsed.
     pub collapsed: bool,
-    /// 現在のスクロール位置で画面に出ているか。
+    /// Whether it is on screen at the current scroll position.
     pub on_screen: bool,
-    /// ビュー自身が可視か。
+    /// Whether the view itself is visible.
     pub view_visible: bool,
 }
 
-/// グループ見出しの状態ビット。
+/// The state bits of a group heading.
 ///
-/// **`SELECTABLE` は立てない。** 見出しは選択集合に入らない（`accSelection` にも現れない）ので、
-/// 立てると支援技術が「選べる」と誤解する。`FOCUSABLE` は立てる——← で実際に到達できる。
+/// **`SELECTABLE` is not set.** A heading does not enter the selection set (it does not appear in
+/// `accSelection` either), so setting it would make assistive technology think "it can be
+/// selected". `FOCUSABLE` is set — it can actually be reached with ←.
 pub(super) fn header_state(input: HeaderStateInput) -> u32 {
     let mut state = STATE_SYSTEM_FOCUSABLE.0;
     if input.focused && input.view_focused {
@@ -264,10 +277,12 @@ pub(super) fn header_state(input: HeaderStateInput) -> u32 {
     state
 }
 
-/// 補足情報（種類・サイズ・更新日時）を読み上げ用の 1 行へ連結する。
+/// Joins the supplementary information (type, size, modified time) into one line for reading
+/// aloud.
 ///
-/// 空の要素は落とす。`..`（親ディレクトリ）は種類も更新日時も空なので、結果も空になる。
-/// 区切りの句読点は言語ごとに違うため、`separator` は i18n カタログから渡す。
+/// Empty elements are dropped. `..` (the parent directory) has an empty type and an empty
+/// modified time, so the result is empty too. The separating punctuation differs by language, so
+/// `separator` is passed in from the i18n catalog.
 pub(super) fn join_details(parts: &[&str], separator: &str) -> String {
     parts
         .iter()
@@ -277,27 +292,31 @@ pub(super) fn join_details(parts: &[&str], separator: &str) -> String {
         .join(separator)
 }
 
-/// `accSelect` の `flagsSelect` を解釈した結果。
+/// The result of interpreting the `flagsSelect` of `accSelect`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct SelectRequest {
-    /// キーボードフォーカスをこの行へ移すか（`SELFLAG_TAKEFOCUS`）。
+    /// Whether to move the keyboard focus to this row (`SELFLAG_TAKEFOCUS`).
     pub take_focus: bool,
-    /// 選択集合の変更。`None` は「フォーカスだけ動かす」。
+    /// The change to the selection set. `None` means "only move the focus".
     pub change: Option<AccessibleSelect>,
 }
 
-/// `accSelect` のフラグを [`SelectRequest`] へ解釈する。不正な組み合わせは `None`。
+/// Interprets the flags of `accSelect` into a [`SelectRequest`]. An invalid combination gives
+/// `None`.
 ///
-/// MSAA の規約では選択フラグは排他で、`SELFLAG_TAKEFOCUS` だけが他と併用できる。例外は
-/// `SELFLAG_EXTENDSELECTION` で、`ADDSELECTION` / `REMOVESELECTION` と組み合わせると
-/// 「範囲を選択に**加える** / 範囲を選択**から外す**」になる。この 2 つを単なる範囲選択へ畳むと
-/// 既存の選択を置き換えてしまう（利用者が積み上げた選択が黙って消える）ので、別の操作として扱う。
+/// By the MSAA convention the selection flags are mutually exclusive, and only
+/// `SELFLAG_TAKEFOCUS` can be combined with the others. The exception is
+/// `SELFLAG_EXTENDSELECTION`: combined with `ADDSELECTION` / `REMOVESELECTION` it means "**add**
+/// the range to the selection / remove the range **from** the selection". Reducing these two to
+/// a plain range selection would replace the existing selection (the selection the user built up
+/// silently disappears), so they are handled as separate operations.
 pub(super) fn resolve_select(flags: u32) -> Option<SelectRequest> {
     let take = flags & SELFLAG_TAKESELECTION != 0;
     let extend = flags & SELFLAG_EXTENDSELECTION != 0;
     let add = flags & SELFLAG_ADDSELECTION != 0;
     let remove = flags & SELFLAG_REMOVESELECTION != 0;
-    // 「置き換え」と「加える／外す／広げる」は同時に成り立たない。加えると外すも同様。
+    // "Replace" and "add / remove / extend" cannot hold at the same time. Neither can add and
+    // remove.
     if (take && (extend || add || remove)) || (add && remove) {
         return None;
     }
@@ -311,69 +330,82 @@ pub(super) fn resolve_select(flags: u32) -> Option<SelectRequest> {
         _ => None,
     };
     let take_focus = flags & SELFLAG_TAKEFOCUS != 0;
-    // どのフラグも立っていない（`SELFLAG_NONE`）呼び出しは意味を持たない。
+    // A call with no flag set (`SELFLAG_NONE`) has no meaning.
     if !take_focus && change.is_none() {
         return None;
     }
     Some(SelectRequest { take_focus, change })
 }
 
-/// [`notify_changes`] が前回送出時の値として覚えるスナップショット。
+/// The snapshot that [`notify_changes`] remembers as the values of the previous send.
 ///
-/// これ自体は「何を変化とみなすか」の定義であり、比較は [`Snapshot::events_since`] が担う。
+/// This itself is the definition of "what counts as a change"; the comparison is done by
+/// [`Snapshot::events_since`].
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub(super) struct Snapshot {
-    /// フォーカス位置。行（表示順）またはグループ見出し（#1292）。どちらも無ければ `None`。
+    /// The focus position: a row (display order) or a group heading (#1292). `None` if neither.
     pub focus: Option<Target>,
-    /// 選択集合の版数（`SelectionManager::epoch`）。
+    /// The version number of the selection set (`SelectionManager::epoch`).
     pub selection_epoch: u64,
-    /// 並びの版数（`SelectionManager::structure_epoch`）。
+    /// The version number of the order (`SelectionManager::structure_epoch`).
     ///
-    /// **件数ではなく版数**を見る。件数が同じでも並びが変われば child id は別の項目を指す
-    /// （別フォルダーへ移動して件数が偶然一致した／並べ替えた／フィルターした）。件数比較だと
-    /// これらを取りこぼし、支援技術が古い項目構造をキャッシュしたままになる。
+    /// It watches the **version number, not the count**. Even with the same count, once the order
+    /// changes a child id points at a different item (moved to another folder where the count
+    /// happens to match / sorted / filtered). A count comparison misses these, and assistive
+    /// technology keeps caching the old item structure.
     pub structure_epoch: u64,
-    /// 列構成の版数（`column_signature`）。
+    /// The version number of the column layout (`column_signature`).
     ///
-    /// MSAA は列を公開しないので使わないが、UIA は列ヘッダーとセルを要素として出すため、可視
-    /// カラムの切替（#836）や「場所」列（#653）の増減で**同じ列番号が別の列を指す**ようになる。
-    /// これも並びと同じく「要素と実体の対応が変わった」なので、まとめてここで見る。
+    /// MSAA does not expose columns so it does not use this, but UIA exposes column headers and
+    /// cells as elements, so switching the visible columns (#836) or adding or removing the
+    /// "Location" column (#653) makes **the same column number point at a different column**.
+    /// Like the order, this is "the correspondence between elements and entities changed", so it
+    /// is watched here together.
     pub column_signature: u64,
-    /// ビュー自身がキーボードフォーカスを持っているか。
+    /// Whether the view itself holds the keyboard focus.
     pub view_focused: bool,
 }
 
-/// チェック（操作対象）集合の変化を、支援技術へ送るべき単位に絞ったもの（#2237）。
+/// The change of the check (operation target) set, narrowed down to the units that should be
+/// sent to assistive technology (#2237).
 ///
+/// The record of
 /// [`SelectionManager::take_check_changes`](crate::presentation::itemviews::selection_manager::SelectionManager::take_check_changes)
-/// の記録は「区間の開始時点から実際に反転した行」の常時ログ（差し引き済み。上限は #1695 と
-/// 同じ）だが、そのまま行ごとのイベントに翻訳すると、数万件の全チェック操作で大量の
-/// `NotifyWinEvent` / `UiaRaiseAutomationPropertyChangedEvent` を送ることになる。ここでは
-/// 「行ごとに送れる」場合と「送れないので縮退する」場合を分ける——**上限超過は無音にしない**
-/// （フォーカス行だけでも送る）。
+/// is an always-on log of "the rows that actually flipped since the start of the interval" (net
+/// of back-and-forth; the cap is the same as #1695), but translating it as is into per-row
+/// events would send a huge number of `NotifyWinEvent` /
+/// `UiaRaiseAutomationPropertyChangedEvent` for a check-all operation over tens of thousands of
+/// items. Here we separate the case "it can be sent per row" from the case "it cannot be sent so
+/// it degrades" — **exceeding the cap is not left silent** (at least the focus row is sent).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum CheckEvents {
-    /// 送るべきものはない。
+    /// There is nothing to send.
     #[default]
     None,
-    /// これらの表示順 index の行が変わった（記録が確かな反転、`protected` な行は除く）。
+    /// The rows at these display indexes changed (reliably recorded flips, excluding `protected`
+    /// rows).
     Rows(Vec<usize>),
-    /// どの行が変わったか特定できない（上限超過）。フォーカス行だけを縮退通知する。
-    /// フォーカスが行を指していない・`protected` なら何も送れない（[`CheckEvents::None`]）。
+    /// Which rows changed cannot be determined (the cap was exceeded). Only the focus row gets a
+    /// degraded notification. If the focus does not point at a row or it is `protected`, nothing
+    /// can be sent ([`CheckEvents::None`]).
     FocusRow(usize),
 }
 
-/// [`CheckEvents`] を求める純粋関数。
+/// A pure function that computes [`CheckEvents`].
 ///
-/// - `reorder` が真なら木ごと引き直させるので行ごとの通知は不要（送らない）。`..` のような
-///   保護行は状態自体が変わらないので、送らなくても支援技術のキャッシュは腐らない。
-/// - [`ItemChanges::Items`] は `SelectionManager::take_check_changes` が「最初に触れた値」と
-///   現在値を差し引いた結果なので、記録が確かな反転だけを含む。そのまま行ごとに送れる——ただし
-///   `protected` な行（フォルダーに入った直後の `..` 等）は除く。除いた結果 0 件なら `None`。
-/// - [`ItemChanges::Full`]（上限超過。書き忘れによる縮退はもう起きない設計、詳細は
-///   `SelectionManager::CheckLog`）は**無音にしない**。フォーカスが `protected` でない行を
-///   指していればそこだけ縮退通知し、見出し・フォーカス無し・コンテナ・保護行へは送らない。
-/// - [`ItemChanges::None`] はそもそも変化が無かったので送らない。
+/// - If `reorder` is true, the whole tree is re-fetched anyway, so no per-row notification is
+///   needed (none is sent). The state of a protected row such as `..` does not change itself, so
+///   assistive technology's cache does not go stale even if nothing is sent.
+/// - [`ItemChanges::Items`] is the result of `SelectionManager::take_check_changes` netting the
+///   "value at first touch" against the current value, so it contains only reliably recorded
+///   flips. It can be sent per row as is — except for `protected` rows (such as `..` right after
+///   entering a folder). If the result after removal is 0 rows, it is `None`.
+/// - [`ItemChanges::Full`] (the cap was exceeded; by design a degradation caused by a forgotten
+///   write no longer happens, see `SelectionManager::CheckLog` for details) is **not left
+///   silent**. If the focus points at a row that is not `protected`, only that row gets the
+///   degraded notification; nothing is sent to a heading, no focus, the container, or a
+///   protected row.
+/// - [`ItemChanges::None`] had no change in the first place, so nothing is sent.
 pub(super) fn check_events(
     reorder: bool,
     log: ItemChanges,
@@ -400,29 +432,32 @@ pub(super) fn check_events(
     }
 }
 
-/// 前回の通知以降に起きた変化。
+/// The changes that happened since the previous notification.
 ///
-/// **何が変わったかの記述であって、送出手段には依らない**。MSAA（WinEvent, [`notify_changes`]）と
-/// UIA（[`uia::notify_changes`](super::uia::notify_changes)）の両方がこれを受け取り、それぞれの
-/// 語彙へ翻訳する。差分は 1 度だけ採って両方へ配る（[`pending_events`]）。
+/// **It is a description of what changed and does not depend on the means of sending.** Both MSAA
+/// (WinEvent, [`notify_changes`]) and UIA ([`uia::notify_changes`](super::uia::notify_changes))
+/// receive this and translate it into their own vocabulary. The difference is taken just once
+/// and handed to both ([`pending_events`]).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct PendingEvents {
-    /// 並びが変わった＝要素と項目の対応が変わった。
+    /// The order changed, i.e. the correspondence between elements and items changed.
     pub reorder: bool,
-    /// 列構成が変わった＝列番号と実際の列の対応が変わった。
+    /// The column layout changed, i.e. the correspondence between column numbers and actual
+    /// columns changed.
     ///
-    /// MSAA は列を公開しないので使わない。UIA だけがこれを見て木を引き直させる。
+    /// MSAA does not expose columns so it does not use this. Only UIA looks at it and has the
+    /// tree re-fetched.
     pub columns: bool,
-    /// 選択集合が変わった。
+    /// The selection set changed.
     pub selection: bool,
-    /// フォーカス行が動いた、またはビューがフォーカスを得た。値は通知対象の要素。
+    /// The focus row moved, or the view gained the focus. The value is the element to notify.
     pub focus: Option<Target>,
-    /// チェック集合の変化（#2237）。
+    /// The change of the check set (#2237).
     pub checks: CheckEvents,
 }
 
 impl PendingEvents {
-    /// 送るべきものが 1 つでもあるか。
+    /// Whether there is anything at all to send.
     pub(super) fn any(&self) -> bool {
         self.reorder
             || self.columns
@@ -433,18 +468,19 @@ impl PendingEvents {
 }
 
 impl Snapshot {
-    /// `prev` から `self` への変化に対して送るべきイベントを求める。
+    /// Computes the events to send for the change from `prev` to `self`.
     ///
-    /// フォーカス通知は「行が動いたとき」だけでなく「ビューがフォーカスを得たとき」も要る
-    /// （ペイン切替では行が同じままフォーカスだけ移るため、行だけを見ていると無音になる）。
-    /// 逆にフォーカスを失ったときは送らない（フォーカス先のコントロールが自分で送る）。
+    /// The focus notification is needed not only "when the row moved" but also "when the view
+    /// gained the focus" (on a pane switch only the focus moves while the row stays the same, so
+    /// looking at the row alone would stay silent). Conversely, nothing is sent when the focus is
+    /// lost (the control that receives the focus sends it by itself).
     pub(super) fn events_since(&self, prev: &Snapshot) -> PendingEvents {
         let reorder = self.structure_epoch != prev.structure_epoch;
         let columns = self.column_signature != prev.column_signature;
         let selection = self.selection_epoch != prev.selection_epoch;
         let gained_focus = self.view_focused && !prev.view_focused;
         let moved = self.focus != prev.focus;
-        // フォーカス先が無いときはコンテナ自身が持つ（MSAA の規約）。
+        // When there is no focus target, the container itself holds it (the MSAA convention).
         let focus = if self.view_focused && (gained_focus || moved) {
             Some(self.focus.unwrap_or(Target::Container))
         } else {
@@ -455,18 +491,19 @@ impl Snapshot {
             columns,
             selection,
             focus,
-            // `checks` は `pending_events` がこの結果を受け取った後、チェックのログを見て
-            // 別に埋める（`events_since` は `Snapshot` の比較だけを担い、ログを持たない）。
+            // `checks` is filled in separately by `pending_events` after it receives this result,
+            // by looking at the check log (`events_since` only does the `Snapshot` comparison and
+            // holds no log).
             checks: CheckEvents::None,
         }
     }
 }
 
 // ============================================================
-// ViewState からの読み出し（HWND 依存）
+// Reading from ViewState (depends on the HWND)
 // ============================================================
 
-/// ビューの矩形を `RECT` へ。存在しない要素は `E_INVALIDARG`。
+/// Turns the view's rectangle into a `RECT`. An element that does not exist gives `E_INVALIDARG`.
 fn rect_of(rect: Option<Rect>) -> windows::core::Result<RECT> {
     let r = rect.ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
     Ok(RECT {
@@ -477,20 +514,21 @@ fn rect_of(rect: Option<Rect>) -> windows::core::Result<RECT> {
     })
 }
 
-/// 行の矩形（クライアント座標）。List / Tree は行、Grid はセル。
+/// The rectangle of a row (client coordinates): a row for List / Tree, a cell for Grid.
 ///
-/// 判断は [`renderer::item_rect`] に持たせる（#1933）。ここで同じ分岐を書き直すと、
-/// 一覧の見た目は合っているのに読み上げの bounding rect だけ別の場所を指す形で食い違う。
+/// The decision is left to [`renderer::item_rect`] (#1933). Rewriting the same branch here would
+/// make them diverge, in the form where the list looks right but only the bounding rect for
+/// reading aloud points at a different place.
 fn item_rect(state: &ViewState, index: usize) -> Option<Rect> {
     renderer::item_rect(state.mode, &state.layouter, index)
 }
 
-/// このビューがキーボードフォーカスを持っているか。
+/// Whether this view holds the keyboard focus.
 fn view_has_focus(hwnd: HWND) -> bool {
     unsafe { GetFocus() == hwnd }
 }
 
-/// 現在のフォーカス位置を [`Target`] で表す（#1292）。見出しが優先。
+/// Expresses the current focus position as a [`Target`] (#1292). A heading takes priority.
 pub(super) fn focus_target(state: &ViewState) -> Option<Target> {
     match group_focus::spot(state) {
         group_focus::FocusSpot::Header(g) => Some(Target::Header(g)),
@@ -499,7 +537,7 @@ pub(super) fn focus_target(state: &ViewState) -> Option<Target> {
     }
 }
 
-/// グループ `g` の定義。範囲外・グループ化していないときは `E_INVALIDARG`。
+/// The definition of group `g`. Out of range or not grouped gives `E_INVALIDARG`.
 fn span_at(
     state: &ViewState,
     g: usize,
@@ -511,7 +549,7 @@ fn span_at(
         .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
 }
 
-/// グループ `g` の見出しの状態ビットを現在の `ViewState` から組み立てる。
+/// Builds the state bits of the heading of group `g` from the current `ViewState`.
 fn header_state_of(hwnd: HWND, state: &ViewState, g: usize) -> windows::core::Result<u32> {
     let collapsed = span_at(state, g)?.collapsed;
     let (first, last) = state.layouter.visible_group_range();
@@ -524,7 +562,7 @@ fn header_state_of(hwnd: HWND, state: &ViewState, g: usize) -> windows::core::Re
     }))
 }
 
-/// 行の状態ビットを現在の `ViewState` から組み立てる。
+/// Builds the state bits of a row from the current `ViewState`.
 fn item_state_of(hwnd: HWND, state: &ViewState, index: usize) -> Option<u32> {
     let roles = state.model.as_deref()?.data(index)?;
     let (first, last) = state.layouter.visible_range();
@@ -541,10 +579,10 @@ fn item_state_of(hwnd: HWND, state: &ViewState, index: usize) -> Option<u32> {
 }
 
 // ============================================================
-// VARIANT ヘルパー
+// VARIANT helpers
 // ============================================================
 
-/// `VT_I4` の `VARIANT` を作る。
+/// Creates a `VARIANT` of `VT_I4`.
 fn variant_i4(value: i32) -> VARIANT {
     let mut variant = VARIANT::default();
     unsafe {
@@ -555,15 +593,15 @@ fn variant_i4(value: i32) -> VARIANT {
     variant
 }
 
-/// `VT_EMPTY` の `VARIANT`（「該当なし」）。
+/// A `VARIANT` of `VT_EMPTY` ("not applicable").
 fn variant_empty() -> VARIANT {
     VARIANT::default()
 }
 
-/// `varChild` から child id を取り出す。
+/// Extracts the child id from `varChild`.
 ///
-/// 規約上は `VT_I4` だが、`VT_EMPTY` を「自身」の意味で送るクライアントがあるため受け付ける。
-/// それ以外の型は不正。
+/// By the convention it is `VT_I4`, but some clients send `VT_EMPTY` to mean "itself", so it is
+/// accepted. Any other type is invalid.
 fn child_id_from(variant: &VARIANT) -> Option<i32> {
     unsafe {
         let inner = &*variant.Anonymous.Anonymous;
@@ -575,7 +613,8 @@ fn child_id_from(variant: &VARIANT) -> Option<i32> {
     }
 }
 
-/// `varChild` を [`Target`] へ解決する。不正な型・負値・存在しない行は `E_INVALIDARG`。
+/// Resolves `varChild` into a [`Target`]. An invalid type, a negative value, or a row that does
+/// not exist gives `E_INVALIDARG`.
 fn target_from(variant: &VARIANT, state: &ViewState) -> windows::core::Result<Target> {
     child_id_from(variant)
         .and_then(|id| target_of(id, state.layouter.group_layout()))
@@ -583,24 +622,26 @@ fn target_from(variant: &VARIANT, state: &ViewState) -> windows::core::Result<Ta
 }
 
 // ============================================================
-// IAccessible 実装
+// IAccessible implementation
 // ============================================================
 
-/// [`ItemListView`] 1 つに対応する MSAA プロバイダー。
+/// The MSAA provider corresponding to one [`ItemListView`].
 ///
-/// 状態は持たず HWND だけを握る（モジュール冒頭「寿命と再入」）。`WM_GETOBJECT` のたびに
-/// 新しく作られ、クライアントが手放した時点で解放される。
+/// It holds no state and keeps only the HWND (see "Lifetime and re-entrancy" at the top of the
+/// module). It is created anew on every `WM_GETOBJECT` and released when the client lets go of
+/// it.
 #[implement(IAccessible)]
 struct ItemListAccessible {
     hwnd: HWND,
 }
 
 impl ItemListAccessible {
-    /// `ViewState` を読んで `f` を適用する。ビューが既に無ければ `E_FAIL`。
+    /// Reads the `ViewState` and applies `f`. If the view no longer exists, `E_FAIL`.
     ///
-    /// クライアント（スクリーンリーダー）はこのオブジェクトをタブや窓の寿命を越えて保持し得る。
-    /// `WM_DESTROY` は `GWLP_USERDATA` を 0 に戻すのでそこは検出できるが、**`HWND` の値自体が
-    /// 別のウィンドウへ再利用される**ため、それだけでは足りない。クラスを照合してから読む。
+    /// A client (screen reader) may hold this object beyond the lifetime of a tab or a window.
+    /// `WM_DESTROY` resets `GWLP_USERDATA` to 0 so that can be detected, but **the `HWND` value
+    /// itself is reused for another window**, so that alone is not enough. The class is checked
+    /// before reading.
     fn with_state<R>(
         &self,
         f: impl FnOnce(&ViewState) -> windows::core::Result<R>,
@@ -608,7 +649,8 @@ impl ItemListAccessible {
         f(unsafe { live_state(self.hwnd) }?)
     }
 
-    /// `ViewState` を可変で読んで `f` を適用する。生存確認は [`Self::with_state`] と同じ。
+    /// Reads the `ViewState` mutably and applies `f`. The liveness check is the same as
+    /// [`Self::with_state`].
     fn with_state_mut<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -616,17 +658,19 @@ impl ItemListAccessible {
         f(unsafe { live_state(self.hwnd) }?)
     }
 
-    /// `varChild` を現在のグループ行構成で [`Target`] へ解決する（#1292）。
+    /// Resolves `varChild` into a [`Target`] with the current group row layout (#1292).
     ///
-    /// child id は**行番号 + 1** で、行番号がアイテムを指すか見出しを指すかはビューの状態次第。
-    /// 解決に `ViewState` が要るので、`target_from` を直接呼ぶ代わりにここを通す。
+    /// A child id is the **row number + 1**, and whether the row number points at an item or at a
+    /// heading depends on the view's state. Resolution needs the `ViewState`, so go through here
+    /// instead of calling `target_from` directly.
     fn target(&self, variant: &VARIANT) -> windows::core::Result<Target> {
         self.with_state(|state| target_from(variant, state))
     }
 
-    /// 支援技術からグループ見出しへキーボードフォーカスを移す（#1292）。
+    /// Moves the keyboard focus to a group heading from assistive technology (#1292).
     ///
-    /// 見出しは選択集合に入らないので、`SELFLAG_TAKEFOCUS` 以外のフラグを伴う要求は断る。
+    /// A heading does not enter the selection set, so a request that carries any flag other than
+    /// `SELFLAG_TAKEFOCUS` is refused.
     fn take_header_focus(&self, g: usize, flags: u32) -> windows::core::Result<()> {
         let invalid = || windows::core::Error::from(E_INVALIDARG);
         let request = resolve_select(flags).ok_or_else(invalid)?;
@@ -646,13 +690,15 @@ impl ItemListAccessible {
         Ok(())
     }
 
-    /// グループ `g` の折りたたみを反転する（見出しの既定アクション, #1292）。
+    /// Flips the collapsed state of group `g` (the default action of a heading, #1292).
     ///
-    /// 折りたたみ方は利用者操作（マウス・キーボード）と同じ [`view_ops::reorder_with_selection`]
-    /// を通す。畳んだグループの項目を選択から落とす作法をここへ書き写すと、片方だけ直る。
+    /// Collapsing goes through [`view_ops::reorder_with_selection`], the same as a user operation
+    /// (mouse, keyboard). Copying the practice of dropping the items of a collapsed group from the
+    /// selection into here would leave only one of the two fixed.
     fn toggle_header(&self, g: usize) -> windows::core::Result<()> {
         let hwnd = self.hwnd;
-        // 範囲外の見出しを黙って no-op にしない（クライアントは実行されたと解釈する）。
+        // Do not silently make an out-of-range heading a no-op (the client interprets it as
+        // executed).
         self.with_state(|state| span_at(state, g).map(|_| ()))?;
         view_ops::reorder_with_selection(hwnd, |model| model.toggle_group_collapsed(g));
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GROUP_CHANGED);
@@ -660,11 +706,12 @@ impl ItemListAccessible {
     }
 }
 
-/// 生きているビューの `ViewState` を取り出す。既に無ければ `E_FAIL`。
+/// Takes out the `ViewState` of a live view. If it no longer exists, `E_FAIL`.
 ///
 /// # Safety
 ///
-/// `state_mut` と同じく、UI スレッド単一・非再入の前提で短いスコープでのみ使う。
+/// Like `state_mut`, use it only in a short scope, on the premise of a single UI thread and no
+/// re-entrancy.
 unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState> {
     if !is_item_list_view(hwnd) {
         return Err(windows::core::Error::from(E_FAIL));
@@ -672,10 +719,12 @@ unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState>
     unsafe { state_mut(hwnd) }.ok_or_else(|| windows::core::Error::from(E_FAIL))
 }
 
-/// 表示順 `index` の行の表示ロールを取り出す。範囲外は `E_INVALIDARG`。
+/// Takes out the display roles of the row at display index `index`. Out of range gives
+/// `E_INVALIDARG`.
 ///
-/// `#[implement]` が生成する `ItemListAccessible_Impl` は本体型を Deref で見せるだけで
-/// 関連関数までは引き継がないため、インヘレントメソッドではなく自由関数にしてある。
+/// The `ItemListAccessible_Impl` generated by `#[implement]` only exposes the body type through
+/// Deref and does not carry over associated functions, so this is a free function rather than an
+/// inherent method.
 fn roles_at(
     state: &ViewState,
     index: usize,
@@ -687,9 +736,9 @@ fn roles_at(
         .ok_or_else(|| windows::core::Error::from(E_INVALIDARG))
 }
 
-// `IAccessible` は `IDispatch` を継承するため実装が要る。MSAA クライアントは
-// `IAccessible` の vtable を直接叩き、後期バインド（`Invoke`）は使わないため、
-// ここは規約どおり `E_NOTIMPL` を返す（型情報を持たないことの表明）。
+// `IAccessible` inherits from `IDispatch`, so an implementation is required. MSAA clients call the
+// vtable of `IAccessible` directly and do not use late binding (`Invoke`), so by convention these
+// return `E_NOTIMPL` (a declaration that there is no type information).
 impl IDispatch_Impl for ItemListAccessible_Impl {
     fn GetTypeInfoCount(&self) -> windows::core::Result<u32> {
         Ok(0)
@@ -732,7 +781,8 @@ impl IDispatch_Impl for ItemListAccessible_Impl {
 }
 
 impl IAccessible_Impl for ItemListAccessible_Impl {
-    /// 親はウィンドウオブジェクト（`OBJID_WINDOW`）。標準実装をそのまま返す。
+    /// The parent is the window object (`OBJID_WINDOW`). The standard implementation is returned
+    /// as is.
     fn accParent(&self) -> windows::core::Result<IDispatch> {
         unsafe {
             let mut ptr = std::ptr::null_mut();
@@ -742,8 +792,9 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
                 &IDispatch::IID,
                 &mut ptr,
             )?;
-            // 要求した IID がそのまま入って返る。成功時に null は来ない契約だが、
-            // `from_raw` は null を渡すと未定義動作なので念のため弾く。
+            // The requested IID comes back as is. The contract is that null does not come on
+            // success, but `from_raw` is undefined behavior when given null, so reject it to be
+            // safe.
             if ptr.is_null() {
                 return Err(windows::core::Error::from(E_FAIL));
             }
@@ -751,25 +802,27 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
     }
 
-    /// 子の数は**行数**（#1292）。グループ見出しも 1 行を占めるので子として数える。
-    /// グループ化していなければ行数＝アイテム件数で、#802 以来の値と変わらない。
+    /// The child count is the **row count** (#1292). A group heading occupies one row too, so it
+    /// is counted as a child. Without grouping, the row count = the item count, the same value as
+    /// since #802.
     fn accChildCount(&self) -> windows::core::Result<i32> {
         self.with_state(|state| Ok(state.layouter.total_rows() as i32))
     }
 
-    /// 行はすべて「単純要素」（自前の `IDispatch` を持たない child id）なので、規約どおり
-    /// `S_FALSE` を返す。クライアントは親 + child id の組で行を扱う。
+    /// Every row is a "simple element" (a child id without its own `IDispatch`), so by convention
+    /// `S_FALSE` is returned. The client handles a row as the pair of parent + child id.
     fn get_accChild(&self, _varchild: &VARIANT) -> windows::core::Result<IDispatch> {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// コンテナはウィンドウテキスト（i18n のアクセシブル名）、行はファイル名、
-    /// グループ見出しは画面に描いているのと同じ「ラベル (件数)」（#1292）。
+    /// The container is the window text (the i18n accessible name), a row is the file name, and a
+    /// group heading is "label (count)", the same as drawn on screen (#1292).
     ///
-    /// 行の名前は**画面に出ている綴り**（`display_name`。#1987）で、双方向制御文字は
-    /// `<U+202E>` へ開いてある。読み上げだけ実名にすると、見えているものと聞こえるものが
-    /// 食い違ううえ、「並びが反転している」という肝心の事実が支援技術の利用者にだけ
-    /// 伝わらない。UIA 側（`uia::row` / `uia::cell`）も同じ綴りで揃えてある。
+    /// The name of a row is the **spelling shown on screen** (`display_name`, #1987), with
+    /// bidirectional control characters spelled out as `<U+202E>`. If only the reading used the
+    /// real name, what is seen and what is heard would diverge, and the essential fact that "the
+    /// order is reversed" would not reach only the users of assistive technology. The UIA side
+    /// (`uia::row` / `uia::cell`) is aligned to the same spelling.
     fn get_accName(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         match self.target(varchild)? {
             Target::Container => Ok(BSTR::from(
@@ -786,12 +839,14 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
     }
 
-    /// 値は持たない（名前がすべて）。ツリーでも階層は `accNavigate` と状態で表す。
+    /// There is no value (the name is everything). Even in the tree, the hierarchy is expressed
+    /// by `accNavigate` and the state.
     fn get_accValue(&self, _varchild: &VARIANT) -> windows::core::Result<BSTR> {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// 行の補足情報（種類・サイズ・更新日時）。名前の後に読み上げられる。
+    /// The supplementary information of a row (type, size, modified time). It is read aloud after
+    /// the name.
     fn get_accDescription(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         let Target::Item(index) = self.target(varchild)? else {
             return Err(windows::core::Error::from(S_FALSE));
@@ -828,8 +883,9 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         self.with_state(|state| match target {
             Target::Header(g) => header_state_of(hwnd, state, g).map(|s| variant_i4(s as i32)),
             Target::Container => {
-                // 一覧そのものはテキスト入力の対象ではないので READONLY を立てる（Explorer の
-                // リストビューと同じ表明）。行の選択・実行はできるが、それは READONLY と両立する。
+                // The list itself is not a target of text input, so READONLY is set (the same
+                // declaration as Explorer's list view). Rows can be selected and executed, but that
+                // is compatible with READONLY.
                 let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
                 Ok(variant_i4(
                     (container_state(state.mode, view_has_focus(hwnd), visible)
@@ -860,8 +916,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Err(windows::core::Error::from(S_FALSE))
     }
 
-    /// キーボードフォーカスのある行、またはグループ見出し（#1292）。
-    /// ビュー自身にフォーカスが無ければ「該当なし」。
+    /// The row that holds the keyboard focus, or a group heading (#1292).
+    /// If the view itself does not have the focus, "not applicable".
     fn accFocus(&self) -> windows::core::Result<VARIANT> {
         if !view_has_focus(self.hwnd) {
             return Ok(variant_empty());
@@ -874,7 +930,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         })
     }
 
-    /// 選択集合。0 件は `VT_EMPTY`、1 件は `VT_I4`、複数件は `IEnumVARIANT`（MSAA の規約）。
+    /// The selection set. 0 items is `VT_EMPTY`, 1 item is `VT_I4`, several items are
+    /// `IEnumVARIANT` (the MSAA convention).
     fn accSelection(&self) -> windows::core::Result<VARIANT> {
         let selected: Vec<i32> = self.with_state(|state| {
             let groups = state.layouter.group_layout();
@@ -900,8 +957,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
     }
 
-    /// 行の既定アクションは「開く」（フォルダーなら進入、ファイルなら実行）。
-    /// グループ見出しは折りたたみ/展開なので、今の状態に応じて名前を変える（#1292）。
+    /// The default action of a row is "open" (enter for a folder, execute for a file).
+    /// A group heading is collapse / expand, so its name changes with the current state (#1292).
     fn get_accDefaultAction(&self, varchild: &VARIANT) -> windows::core::Result<BSTR> {
         match self.target(varchild)? {
             Target::Container => Err(windows::core::Error::from(S_FALSE)),
@@ -916,17 +973,18 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
     }
 
-    /// 支援技術からの選択操作。利用者のクリックと同じ
-    /// [`ItemListController::on_accessible_select`] へ流し、チェック（操作対象）も同じ規約で
-    /// 連動させる（#2231。直接 `SelectionManager` を触ると反転表示だけが動き、操作対象にならない）。
+    /// A selection operation from assistive technology. It is routed to the same
+    /// [`ItemListController::on_accessible_select`] as a user's click, and the checks (operation
+    /// targets) are linked by the same convention (#2231. Touching `SelectionManager` directly
+    /// would move only the highlight and would not make it an operation target).
     ///
-    /// グループ見出し（#1292）は選択集合に入らないので、受け付けるのは `SELFLAG_TAKEFOCUS`
-    /// だけ。選択フラグ付きの要求は `E_INVALIDARG` にする（黙って無視すると、クライアントは
-    /// 「見出しを選択した」と信じたまま進む）。
+    /// A group heading (#1292) does not enter the selection set, so the only thing accepted is
+    /// `SELFLAG_TAKEFOCUS`. A request with a selection flag gets `E_INVALIDARG` (if it were
+    /// silently ignored, the client would go on believing that "the heading was selected").
     ///
-    /// ツリーでは結果が単独選択に収まらない要求（他のノードが選ばれている状態の
-    /// `ADDSELECTION` や、アンカーと別のノードへの `EXTENDSELECTION`）も `E_INVALIDARG` にする
-    /// （#2238。UIA の `AddToSelection` と同じ述語）。
+    /// In the tree, a request whose result would not fit a single selection (`ADDSELECTION` while
+    /// another node is selected, or `EXTENDSELECTION` to a node other than the anchor) also gets
+    /// `E_INVALIDARG` (#2238. The same predicate as UIA's `AddToSelection`).
     fn accSelect(&self, flagsselect: i32, varchild: &VARIANT) -> windows::core::Result<()> {
         let target = self.target(varchild)?;
         if let Target::Header(g) = target {
@@ -942,8 +1000,9 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             let Some(model) = state.model.as_deref().filter(|m| index < m.count()) else {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             };
-            // ツリーは選択が常に 1 つ（`MULTISELECTABLE` を立てていない）。結果が単独選択に
-            // 収まらない要求は、フォーカス指定も含めて何も変えずに断る（UIA と同じ述語, #2238）。
+            // The tree always has exactly one selection (`MULTISELECTABLE` is not set). A request
+            // whose result would not fit a single selection is refused without changing anything,
+            // focus request included (the same predicate as UIA, #2238).
             if request.change.is_some_and(|c| {
                 !state
                     .mode
@@ -951,8 +1010,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             }) {
                 return Err(windows::core::Error::from(E_INVALIDARG));
             }
-            // 利用者操作と同じ規約（チェックの連動・`..` の保護）で反映する（#2231）。
-            // ツリーはチェックを持たないので連動させない。
+            // Apply it by the same convention as a user operation (check linking, protection of
+            // `..`) (#2231). The tree has no checks, so they are not linked.
             if let Some(change) = request.change {
                 let link_checks = state.mode != ViewMode::Tree;
                 ItemListController::on_accessible_select(
@@ -963,11 +1022,12 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
                     link_checks,
                 );
             }
-            // フォーカス指定は選択変更のあと。`deselect` はフォーカスも落とすので、
-            // 順序を逆にすると「外してフォーカスも当てる」要求で当たらなくなる。
+            // The focus request comes after the selection change. `deselect` drops the focus too,
+            // so with the order reversed a "deselect and also focus" request would not end up
+            // focused.
             if request.take_focus {
                 state.selection.set_focus(index);
-                // 行がフォーカスを取るなら、見出しは手放す（#1292）。
+                // If the row takes the focus, the heading lets go of it (#1292).
                 let _ = group_focus::clear(state);
             }
             Ok(())
@@ -983,8 +1043,9 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Ok(())
     }
 
-    /// スクリーン座標での位置。コンテナはクライアント矩形、行は行（Grid はセル）の矩形、
-    /// グループ見出しは見出し行の矩形（#1292）。
+    /// The position in screen coordinates. The container is the client rectangle, a row is the
+    /// rectangle of the row (the cell for Grid), and a group heading is the rectangle of the
+    /// heading row (#1292).
     fn accLocation(
         &self,
         pxleft: *mut i32,
@@ -1018,15 +1079,16 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         Ok(())
     }
 
-    /// 空間・論理ナビゲーション。
+    /// Spatial and logical navigation.
     ///
-    /// **行番号（見出し込み）の 1 次元の並び**として辿る（#1292）。child id がそのまま
-    /// `行番号 + 1` なので、走査はグループ行構成を読み解かずに child id の加減算で済む
-    /// （Grid も表示順で辿る点は従来どおり）。
+    /// It walks the **one-dimensional sequence of row numbers (headings included)** (#1292). A
+    /// child id is simply `row number + 1`, so the walk needs only addition and subtraction on the
+    /// child id without decoding the group row layout (Grid is also walked in display order, as
+    /// before).
     fn accNavigate(&self, navdir: i32, varstart: &VARIANT) -> windows::core::Result<VARIANT> {
         let (start, rows) = self
             .with_state(|state| Ok((target_from(varstart, state)?, state.layouter.total_rows())))?;
-        // 走査は child id 空間（1 始まり）で行う。`Container` は 0 で、子ではない。
+        // The walk is done in the child id space (1-based). `Container` is 0 and is not a child.
         let row = match start {
             Target::Container => None,
             Target::Item(_) | Target::Header(_) => self.with_state(|state| {
@@ -1043,12 +1105,13 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             (Some(r), NAVDIR_PREVIOUS | NAVDIR_UP | NAVDIR_LEFT) if r > 0 => Some(r - 1),
             _ => None,
         };
-        // 行き先が無いときは `VT_EMPTY` を S_OK で返す（クライアントは「これ以上無い」と読む）。
+        // When there is no destination, return `VT_EMPTY` with S_OK (the client reads it as "there
+        // is nothing further").
         Ok(next.map_or_else(variant_empty, |row| variant_i4(row + 1)))
     }
 
-    /// スクリーン座標のヒットテスト。行・グループ見出しの上なら child id、ビュー内の余白なら
-    /// 自身、外なら該当なし。
+    /// Hit test in screen coordinates. Over a row or a group heading it gives the child id, in the
+    /// margin inside the view it gives itself, outside it gives "not applicable".
     fn accHitTest(&self, xleft: i32, ytop: i32) -> windows::core::Result<VARIANT> {
         let hwnd = self.hwnd;
         let mut point = POINT { x: xleft, y: ytop };
@@ -1063,7 +1126,7 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         }
         self.with_state(|state| {
             let groups = state.layouter.group_layout();
-            // 見出し行はアイテムの当たり判定に出てこない（#880）ので、別に問い合わせる。
+            // Heading rows do not show up in the item hit test (#880), so query them separately.
             let target = match state.layouter.hit_test(point.x, point.y) {
                 Some(index) => Some(Target::Item(index)),
                 None => state
@@ -1078,8 +1141,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
         })
     }
 
-    /// 既定アクションの実行。行は「開く」（フォーカスを移してから Enter と同じ活性化通知）、
-    /// グループ見出しは折りたたみ/展開の反転（#1292）。
+    /// Executes the default action. A row is "open" (move the focus, then the same activation
+    /// notification as Enter), and a group heading is flipping collapse / expand (#1292).
     fn accDoDefaultAction(&self, varchild: &VARIANT) -> windows::core::Result<()> {
         let target = self.target(varchild)?;
         if let Target::Header(g) = target {
@@ -1097,7 +1160,8 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
             state.selection.select_single(index);
             Ok(())
         })?;
-        // 借用を手放してから親へ同期送信する（親はこのビューを読み返す）。
+        // Release the borrow, then send synchronously to the parent (the parent reads this view
+        // back).
         notify_activated(hwnd);
         Ok(())
     }
@@ -1115,10 +1179,11 @@ impl IAccessible_Impl for ItemListAccessible_Impl {
     }
 }
 
-/// 複数選択を `accSelection` で返すための `IEnumVARIANT`。
+/// The `IEnumVARIANT` for returning a multiple selection from `accSelection`.
 ///
-/// 生成時に child id のスナップショットを取る。列挙中に選択が変わっても、その回の列挙は
-/// 一貫した集合を返す（MSAA クライアントは Next を何度かに分けて呼ぶ）。
+/// A snapshot of the child ids is taken at creation. Even if the selection changes during
+/// enumeration, that enumeration returns a consistent set (MSAA clients call Next in several
+/// separate calls).
 #[implement(IEnumVARIANT)]
 struct SelectionEnum {
     child_ids: Vec<i32>,
@@ -1183,20 +1248,22 @@ impl IEnumVARIANT_Impl for SelectionEnum_Impl {
 }
 
 // ============================================================
-// ビューからの入口
+// Entry points from the view
 // ============================================================
 
-/// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。クライアント以外の object id は呼び出し側で弾く。
+/// The response to `WM_GETOBJECT` (`OBJID_CLIENT`). Object ids other than the client are
+/// rejected by the caller.
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     let accessible: IAccessible = ItemListAccessible { hwnd }.into();
     unsafe { LresultFromObject(&IAccessible::IID, wparam, &accessible) }
 }
 
-/// [`SelectionManager`] からチェックの変化ログを取り出し、[`check_events`] へ渡す。
+/// Takes the check change log out of [`SelectionManager`] and passes it to [`check_events`].
 ///
-/// HWND に依存しない（単体テストで [`SelectionManager`] を直接組み立てて呼べる）。
-/// **`reorder` のときも必ずログを取り出す**——取り出さずに置くと、並びが変わらなくなった
-/// 次のメッセージのログへ前回ぶんの記録が持ち越されてしまう（上限を超えて早期に `Full` へ倒れる）。
+/// It does not depend on an HWND (a unit test can build a [`SelectionManager`] directly and call
+/// it). **The log is always taken out even when `reorder`** — if it were left in place, the
+/// record of the previous round would be carried over into the log of the next message, after the
+/// order stopped changing (exceeding the cap and falling early to `Full`).
 fn take_check_events(
     selection: &mut SelectionManager,
     reorder: bool,
@@ -1207,11 +1274,13 @@ fn take_check_events(
     check_events(reorder, log, focus, protected)
 }
 
-/// 前回通知時のスナップショットと現在値を比べ、変化を取り出す（スナップショットも更新する）。
+/// Compares the snapshot at the previous notification with the current values and takes out the
+/// changes (the snapshot is updated too).
 ///
-/// 毎メッセージ後に 1 度だけ呼ぶ前提（モジュール冒頭「イベント通知」）。差分方式なので余分に
-/// 呼んでも無害で、呼び忘れは次のメッセージで回収される。**2 度呼ぶと 2 度目は空になる**ので、
-/// 結果は MSAA / UIA 双方の送出へ配ること。
+/// The premise is that it is called once after every message (see "Event notification" at the top
+/// of the module). Being a difference approach, an extra call is harmless and a missed call is
+/// recovered at the next message. **Calling it twice makes the second result empty**, so hand the
+/// result to the sending of both MSAA and UIA.
 pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return PendingEvents::default();
@@ -1232,19 +1301,22 @@ pub(super) fn pending_events(hwnd: HWND) -> PendingEvents {
     events
 }
 
-/// 変化を MSAA の WinEvent として送る。
+/// Sends the changes as MSAA WinEvents.
 ///
-/// `ViewState` の借用を手放してから呼ぶこと。WinEvent フックはインプロセスで同期的に走り得るため、
-/// クライアントがこのビューを読み返しても `ViewState` を二重借用しないようにする。
+/// Call it after releasing the borrow of `ViewState`. A WinEvent hook can run synchronously
+/// in-process, so this makes sure `ViewState` is not borrowed twice even if the client reads this
+/// view back.
 pub(super) fn notify_changes(hwnd: HWND, events: &PendingEvents) {
     let client = OBJID_CLIENT.0;
-    // child id は行番号ベース（#1292）なので、フォーカス先の解決に現在のグループ行構成が要る。
-    // 借用はこの式の中で閉じ、`NotifyWinEvent` の同期フックへは持ち込まない。
+    // A child id is row-number based (#1292), so resolving the focus target needs the current
+    // group row layout. The borrow closes inside this expression and is not carried into the
+    // synchronous hook of `NotifyWinEvent`.
     let focus_child = events.focus.and_then(|target| {
         let state = unsafe { state_mut(hwnd) }?;
         child_id_of(target, state.layouter.group_layout())
     });
-    // チェック変化の child id も同じ理由で借用をここに閉じ込めて Vec に集める（#2237）。
+    // For the same reason, the child ids of the check changes are gathered into a Vec with the
+    // borrow confined here (#2237).
     let check_children: Vec<i32> = {
         let rows: &[usize] = match &events.checks {
             CheckEvents::None => &[],
@@ -1255,7 +1327,7 @@ pub(super) fn notify_changes(hwnd: HWND, events: &PendingEvents) {
             Some(state) => {
                 let groups = state.layouter.group_layout();
                 rows.iter()
-                    // 折りたたみ等で行が今は存在しなければ飛ばす（`None`）。
+                    // Skip a row that no longer exists, e.g. through collapsing (`None`).
                     .filter_map(|&index| child_id_of(Target::Item(index), groups))
                     .collect()
             }
@@ -1276,27 +1348,29 @@ pub(super) fn notify_changes(hwnd: HWND, events: &PendingEvents) {
         }
         if let Some(child) = focus_child {
             NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, client, child);
-            // フォーカス行は Explorer と同じく選択の起点でもある。フォーカスだけが動いた
-            // ケースでも「今どれが対象か」を支援技術が追えるよう選択イベントも添える。
-            // 見出しは選択集合に入らないので添えない（#1292）。
+            // As in Explorer, the focus row is also the origin of the selection. Even when only the
+            // focus moved, a selection event is attached too so that assistive technology can
+            // follow "which one is the target now". A heading does not enter the selection set, so
+            // it is not attached (#1292).
             if matches!(events.focus, Some(Target::Item(_))) {
                 NotifyWinEvent(EVENT_OBJECT_SELECTION, hwnd, client, child);
             }
         }
-        // `CHILDID_SELF` では送らない（モジュール冒頭「通知」）。コンテナの `get_accState` には
-        // 子の可否・状態が入っておらず、`idChild` はイベント元（読み直す先）を指すだけなので、
-        // コンテナへ送ってもキャッシュ済みの子の状態は古いまま残る。
+        // Do not send it with `CHILDID_SELF` (see "Notification" at the top of the module). The
+        // container's `get_accState` does not contain the availability or state of the children,
+        // and `idChild` only points at the event source (where to re-read), so even if it were sent
+        // to the container the cached state of the children would stay stale.
         for child in check_children {
             NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, client, child);
         }
     }
 }
 
-/// ビュー生成直後にアクセシブル名を載せる（#802）。
+/// Sets the accessible name right after the view is created (#802).
 ///
-/// このクラスはウィンドウテキストを描画しないため、見た目には影響しない。MSAA/UIA は
-/// ウィンドウテキストをコントロールの名前として読むので、これだけで「名前の無いクライアント
-/// 領域」が「ファイル一覧」「フォルダーツリー」と呼ばれるようになる。
+/// This class does not draw the window text, so it has no effect on the appearance. MSAA/UIA read
+/// the window text as the control's name, so this alone makes the "client area without a name"
+/// get called "File list" / "Folder tree".
 pub(super) fn apply_accessible_name(hwnd: HWND, mode: ViewMode) {
     let name = match mode {
         ViewMode::Tree => crate::fl!("acc-name-folder-tree"),
@@ -1309,30 +1383,32 @@ pub(super) fn apply_accessible_name(hwnd: HWND, mode: ViewMode) {
 mod tests {
     use super::*;
 
-    /// グループ表示（#1292）の行構成。`..` が 1 行、3 グループ（2 件 / 折りたたみ / 1 件）。
+    /// The row layout of the grouped display (#1292): one `..` row, 3 groups (2 items / collapsed /
+    /// 1 item).
     ///
-    /// 行の並び: `0=..` `1=見出し0` `2,3=アイテム` `4=見出し1（畳）` `5=見出し2` `6=アイテム`。
+    /// The row order: `0=..` `1=heading 0` `2,3=items` `4=heading 1 (collapsed)` `5=heading 2`
+    /// `6=item`.
     fn grouped() -> GroupLayout {
         GroupLayout::new(1, vec![2, 0, 1])
     }
 
-    /// [`grouped`] の全行と child id の対応。**この 1 つの表から両方向を突き合わせる**
-    /// （片方だけ直す事故を防ぐ）。
+    /// The correspondence between every row of [`grouped`] and its child id. **Both directions
+    /// are matched against this one table** (to prevent the accident of fixing only one side).
     const GROUPED_ROWS: &[(i32, Target)] = &[
         (1, Target::Item(0)),   // `..`
-        (2, Target::Header(0)), // 見出し（2 件）
+        (2, Target::Header(0)), // heading (2 items)
         (3, Target::Item(1)),
         (4, Target::Item(2)),
-        (5, Target::Header(1)), // 折りたたみ中＝配下のアイテム行は無い
-        (6, Target::Header(2)), // 折りたたみの直後にもう次の見出しが来る
+        (5, Target::Header(1)), // collapsed = no item rows under it
+        (6, Target::Header(2)), // right after the collapsed one the next heading comes
         (7, Target::Item(3)),
     ];
 
     #[test]
     fn child_id_and_target_round_trip_without_groups() {
         for index in [0usize, 1, 41, 99_999] {
-            let id = child_id_of(Target::Item(index), None).expect("行は child id を持つ");
-            // グループ化していなければ #802 以来の「表示順 index + 1」のまま。
+            let id = child_id_of(Target::Item(index), None).expect("a row has a child id");
+            // Without grouping it stays "display index + 1" as since #802.
             assert_eq!(id, index as i32 + 1);
             assert_eq!(
                 target_of(id, None),
@@ -1340,7 +1416,7 @@ mod tests {
                 "child id {id}"
             );
         }
-        // 見出しはグループ化していないビューには存在しない。
+        // Headings do not exist in a view that is not grouped.
         assert_eq!(child_id_of(Target::Header(0), None), None);
     }
 
@@ -1351,17 +1427,17 @@ mod tests {
             assert_eq!(
                 target_of(*id, Some(&groups)),
                 Some(*target),
-                "child id {id} の解決"
+                "resolution of child id {id}"
             );
             assert_eq!(
                 child_id_of(*target, Some(&groups)),
                 Some(*id),
-                "{target:?} の child id"
+                "child id of {target:?}"
             );
         }
-        // 表が行を取りこぼしていないこと（行数と表の長さが一致する）。
+        // The table misses no row (the row count and the table length match).
         assert_eq!(groups.total_rows(), GROUPED_ROWS.len());
-        // 末尾より先の child id は解決できない。
+        // A child id past the end cannot be resolved.
         assert_eq!(
             target_of(GROUPED_ROWS.len() as i32 + 1, Some(&groups)),
             None
@@ -1379,7 +1455,7 @@ mod tests {
         }
     }
 
-    /// 見出しは選択できないが、← で到達できるのでフォーカスは受け取れる。
+    /// A heading cannot be selected, but it can be reached with ←, so it can receive the focus.
     #[test]
     fn group_headers_are_focusable_but_not_selectable() {
         let state = header_state(HeaderStateInput {
@@ -1393,7 +1469,7 @@ mod tests {
         assert_eq!(state & STATE_SYSTEM_SELECTED, 0);
     }
 
-    /// 折りたたみ状態がそのまま `EXPANDED` / `COLLAPSED` に出る。どちらか一方だけが立つ。
+    /// The collapsed state shows up as is in `EXPANDED` / `COLLAPSED`. Exactly one of them is set.
     #[test]
     fn group_headers_report_exactly_one_of_expanded_and_collapsed() {
         let base = HeaderStateInput {
@@ -1415,7 +1491,7 @@ mod tests {
         assert_eq!(collapsed & STATE_SYSTEM_EXPANDED, 0);
     }
 
-    /// 行と同じく、ビューが非アクティブなら見出しも `FOCUSED` を主張しない。
+    /// As with rows, a heading does not claim `FOCUSED` either while the view is inactive.
     #[test]
     fn group_headers_only_claim_focus_while_the_view_has_it() {
         let base = HeaderStateInput {
@@ -1440,7 +1516,8 @@ mod tests {
         );
     }
 
-    /// 画面外（スクロール）とビューごと不可視は別物。行の状態ビットと同じ区別をする。
+    /// Off screen (by scrolling) and the whole view being invisible are different things. The same
+    /// distinction as for the state bits of a row is made.
     #[test]
     fn group_headers_distinguish_offscreen_from_invisible() {
         let offscreen = header_state(HeaderStateInput {
@@ -1488,7 +1565,8 @@ mod tests {
         assert_ne!(hidden & STATE_SYSTEM_INVISIBLE.0, 0);
     }
 
-    /// 既定の材料（可視・ビューにフォーカスあり・無選択）。各テストは要る分だけ上書きする。
+    /// The default material (visible, the view has the focus, nothing selected). Each test
+    /// overrides only what it needs.
     fn base_input() -> ItemStateInput {
         ItemStateInput {
             view_focused: true,
@@ -1513,7 +1591,7 @@ mod tests {
             ..base_input()
         });
         assert_ne!(active & STATE_SYSTEM_FOCUSED, 0);
-        // ペインが非アクティブなら、行がフォーカス行でも FOCUSED は立てない。
+        // If the pane is inactive, FOCUSED is not set even when the row is the focus row.
         let inactive = item_state(ItemStateInput {
             focused: true,
             view_focused: false,
@@ -1524,14 +1602,14 @@ mod tests {
 
     #[test]
     fn offscreen_and_invisible_are_distinct() {
-        // スクロールで画面外＝OFFSCREEN のみ（「スクロールすれば見える」）。
+        // Off screen by scrolling = OFFSCREEN only ("visible if you scroll").
         let scrolled_away = item_state(ItemStateInput {
             on_screen: false,
             ..base_input()
         });
         assert_ne!(scrolled_away & STATE_SYSTEM_OFFSCREEN.0, 0);
         assert_eq!(scrolled_away & STATE_SYSTEM_INVISIBLE.0, 0);
-        // ビューごと非表示＝INVISIBLE のみ（OFFSCREEN は重ねない）。
+        // The whole view hidden = INVISIBLE only (OFFSCREEN is not layered on top).
         let hidden_view = item_state(ItemStateInput {
             on_screen: false,
             view_visible: false,
@@ -1556,7 +1634,7 @@ mod tests {
         });
         assert_ne!(collapsed & STATE_SYSTEM_COLLAPSED, 0);
         assert_eq!(collapsed & STATE_SYSTEM_EXPANDED, 0);
-        // 展開しないノード（ファイル）はどちらも立てない＝「畳まれている」と誤読させない。
+        // A node that does not expand (a file) sets neither = it is not misread as "collapsed".
         let leaf = item_state(base_input());
         assert_eq!(leaf & (STATE_SYSTEM_EXPANDED | STATE_SYSTEM_COLLAPSED), 0);
     }
@@ -1573,11 +1651,12 @@ mod tests {
 
     #[test]
     fn variant_round_trips_the_child_id() {
-        // `VARIANT` の組み立てと読み取りは unsafe な共用体操作なので、両方向を突き合わせる。
+        // Building and reading a `VARIANT` are unsafe union operations, so both directions are
+        // matched against each other.
         for id in [0i32, 1, 42, i32::MAX] {
             assert_eq!(child_id_from(&variant_i4(id)), Some(id), "child id {id}");
         }
-        // 一部のクライアントは「自身」を VT_EMPTY で送る。
+        // Some clients send "itself" as VT_EMPTY.
         assert_eq!(child_id_from(&variant_empty()), Some(CHILDID_SELF as i32));
     }
 
@@ -1607,7 +1686,8 @@ mod tests {
 
     #[test]
     fn extend_combined_with_add_or_remove_is_a_distinct_operation() {
-        // 単なる範囲選択へ畳むと既存の選択を置き換えてしまう（利用者の選択が黙って消える）。
+        // Reducing it to a plain range selection would replace the existing selection (the user's
+        // selection silently disappears).
         assert_eq!(
             resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION)
                 .unwrap()
@@ -1620,7 +1700,7 @@ mod tests {
                 .change,
             Some(AccessibleSelect::ExtendRemove)
         );
-        // フォーカス指定が乗っても操作の種類は変わらない。
+        // Adding a focus request does not change the kind of operation.
         let with_focus =
             resolve_select(SELFLAG_EXTENDSELECTION | SELFLAG_ADDSELECTION | SELFLAG_TAKEFOCUS)
                 .unwrap();
@@ -1637,7 +1717,7 @@ mod tests {
 
     #[test]
     fn contradictory_select_flags_are_rejected() {
-        // 「置き換え」と「加える／外す／広げる」は同時に成り立たない。
+        // "Replace" and "add / remove / extend" cannot hold at the same time.
         assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_ADDSELECTION).is_none());
         assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_REMOVESELECTION).is_none());
         assert!(resolve_select(SELFLAG_TAKESELECTION | SELFLAG_EXTENDSELECTION).is_none());
@@ -1648,7 +1728,7 @@ mod tests {
             )
             .is_none()
         );
-        // SELFLAG_NONE（何も要求しない）は操作にならない。
+        // SELFLAG_NONE (requesting nothing) is not an operation.
         assert!(resolve_select(0).is_none());
     }
 
@@ -1658,13 +1738,15 @@ mod tests {
             join_details(&["Folder", "", "2026/08/02"], ", "),
             "Folder, 2026/08/02"
         );
-        // `..`（親ディレクトリ）は種類も更新日時も空で、結果も空になる。
+        // `..` (the parent directory) has an empty type and an empty modified time, so the result
+        // is empty too.
         assert_eq!(join_details(&["", "", ""], ", "), "");
         assert_eq!(join_details(&["  ", "12 KB"], ", "), "12 KB");
         assert_eq!(join_details(&["Text", "12 KB"], "、"), "Text、12 KB");
     }
 
-    /// テスト用のスナップショット。第 3 引数は並びの版数、第 4 引数は列構成の版数。
+    /// A snapshot for tests. The 3rd argument is the version number of the order, the 4th is the
+    /// version number of the column layout.
     fn snap(
         focus: Option<Target>,
         epoch: u64,
@@ -1698,7 +1780,8 @@ mod tests {
 
     #[test]
     fn gaining_focus_emits_even_when_the_row_did_not_move() {
-        // ペイン切替は行が同じままフォーカスだけ移る。行の差分だけを見ていると無音になる。
+        // On a pane switch only the focus moves while the row stays the same. Looking only at the
+        // row difference would stay silent.
         let prev = snap(Some(Target::Item(3)), 7, 100, 0, false);
         let next = snap(Some(Target::Item(3)), 7, 100, 0, true);
         assert_eq!(next.events_since(&prev).focus, Some(Target::Item(3)));
@@ -1706,7 +1789,8 @@ mod tests {
 
     #[test]
     fn losing_focus_emits_nothing() {
-        // フォーカス先のコントロールが自分で送るため、失った側は黙る。
+        // The control that receives the focus sends it by itself, so the side that lost it stays
+        // silent.
         let prev = snap(Some(Target::Item(3)), 7, 100, 0, true);
         let next = snap(Some(Target::Item(3)), 7, 100, 0, false);
         assert_eq!(next.events_since(&prev).focus, None);
@@ -1719,8 +1803,9 @@ mod tests {
         let events = selection_changed.events_since(&prev);
         assert!(events.selection && !events.reorder);
 
-        // 並びの版数だけが進む＝件数も選択も同じまま順序が変わった（並べ替え・同件数の移動）。
-        // 件数を見ていた頃はこれを取りこぼしていた。
+        // Only the version number of the order advances = the order changed while the count and
+        // the selection stayed the same (a sort, a move to a folder with the same count). When the
+        // count was being watched, this was missed.
         let reordered = snap(Some(Target::Item(0)), 7, 101, 0, true);
         let events = reordered.events_since(&prev);
         assert!(events.reorder && !events.selection);
@@ -1728,8 +1813,10 @@ mod tests {
 
     #[test]
     fn a_column_change_is_its_own_event() {
-        // 可視カラムの切替（#836）や「場所」列（#653）の増減は行の並びを変えない。並びの版数だけを
-        // 見ていると、列番号と実際の列の対応が変わったことを支援技術へ伝えられない。
+        // Switching the visible columns (#836) or adding or removing the "Location" column (#653)
+        // does not change the order of rows. Watching only the version number of the order cannot
+        // tell assistive technology that the correspondence between column numbers and actual
+        // columns changed.
         let prev = snap(Some(Target::Item(0)), 7, 100, 0x12, true);
         let columns_changed = snap(Some(Target::Item(0)), 7, 100, 0x13, true);
         let events = columns_changed.events_since(&prev);
@@ -1766,7 +1853,7 @@ mod tests {
         }
     }
 
-    /// `checks` だけが立っていても `any()` は真になる（#2237）。
+    /// `any()` is true even when only `checks` is set (#2237).
     #[test]
     fn any_is_true_when_only_checks_changed() {
         let events = PendingEvents {
@@ -1787,7 +1874,7 @@ mod tests {
         assert_eq!(events, CheckEvents::Rows(vec![2, 5]));
     }
 
-    /// 上限超過（`Full`）は無音にせず、フォーカス行へ縮退する。
+    /// Exceeding the cap (`Full`) is not left silent; it degrades to the focus row.
     #[test]
     fn overflow_falls_back_to_the_focus_row() {
         let events = check_events(false, ItemChanges::Full, Some(Target::Item(3)), |_| false);
@@ -1819,14 +1906,15 @@ mod tests {
         }
     }
 
-    /// 保護行（`..`）はフォーカス行としての縮退通知にも使わない（#2237 セルフレビュー）。
+    /// A protected row (`..`) is not used for the degraded notification as a focus row either
+    /// (#2237 self-review).
     #[test]
     fn fallback_skips_a_protected_focus_row() {
         let events = check_events(false, ItemChanges::Full, Some(Target::Item(0)), |i| i == 0);
         assert_eq!(events, CheckEvents::None);
     }
 
-    /// `Items` からも保護行は除く。除いた結果が空なら `None`。
+    /// Protected rows are removed from `Items` too. If the result after removal is empty, `None`.
     #[test]
     fn rows_exclude_protected_indices() {
         let events = check_events(
@@ -1846,27 +1934,32 @@ mod tests {
         assert_eq!(all_protected, CheckEvents::None);
     }
 
-    /// `reorder` のときも `take_check_events` は必ずログを取り出す。取り出さずに置くと、次の
-    /// 呼び出し（並びが変わらなくなった後）のログへ前回ぶんが持ち越されてしまう。
+    /// `take_check_events` always takes the log out even when `reorder`. If it were left in
+    /// place, the previous round would be carried over into the log of the next call (after the
+    /// order stopped changing).
     #[test]
     fn reorder_still_drains_the_check_log() {
         let mut m = SelectionManager::new();
         m.set_count(10);
-        m.take_check_changes(); // `set_count` 由来の `Full` を捨てる。
+        m.take_check_changes(); // Discard the `Full` caused by `set_count`.
         m.set_checked(3, true);
 
         let events = take_check_events(&mut m, true, Some(Target::Item(3)), |_| false);
-        assert_eq!(events, CheckEvents::None, "reorder 中は送らない");
-        // ログは既に空になっているはず（持ち越されていない）。
+        assert_eq!(events, CheckEvents::None, "nothing is sent during reorder");
+        // The log should already be empty (nothing was carried over).
         let events = take_check_events(&mut m, false, Some(Target::Item(3)), |_| false);
-        assert_eq!(events, CheckEvents::None, "前回ぶんが持ち越されていない");
+        assert_eq!(
+            events,
+            CheckEvents::None,
+            "the previous round is not carried over"
+        );
     }
 
     #[test]
     fn check_events_come_from_the_log() {
         let mut m = SelectionManager::new();
         m.set_count(10);
-        m.take_check_changes(); // `set_count` 由来の `Full` を捨てる。
+        m.take_check_changes(); // Discard the `Full` caused by `set_count`.
         m.set_checked(3, true);
 
         let events = take_check_events(&mut m, false, Some(Target::Item(3)), |_| false);

@@ -1,20 +1,25 @@
-//! ビュー内のインラインリネーム（#899 リスト/グリッド、#1050 ツリー）。
+//! Inline rename inside the view (#899 list/grid, #1050 tree).
 //!
-//! Explorer の `F2` 相当。名前セルの矩形へ `EDIT` コントロールを重ね、拡張子を除く basename を
-//! 選択した状態で編集させる。確定すると親へ [`ILVN_RENAME_COMMIT`] を送り、親が
-//! [`ItemListView::take_pending_rename`](super::ItemListView::take_pending_rename) で
-//! `(表示 index, 新しい名前)` を引き取って既存の改名ジョブ経路（Undo 登録込み）へ流す。
-//! ツリーモードでは表示 index の代わりに**安定なノードハンドル**を返す
-//! （[`ItemListView::take_pending_rename_node`](super::ItemListView::take_pending_rename_node)）。
-//! ビュー側はファイルシステムを一切知らない。
+//! The counterpart of Explorer's `F2`. An `EDIT` control is laid over the rectangle of the name
+//! cell, and the user edits with the basename (without the extension) selected. On commit,
+//! [`ILVN_RENAME_COMMIT`] is sent to the parent, and the parent takes
+//! `(display index, new name)` with
+//! [`ItemListView::take_pending_rename`](super::ItemListView::take_pending_rename) and feeds it
+//! into the existing rename job route (including Undo registration). In tree mode, a **stable node
+//! handle** is returned instead of the display index
+//! ([`ItemListView::take_pending_rename_node`](super::ItemListView::take_pending_rename_node)).
+//! The view side knows nothing at all about the file system.
 //!
-//! 設計上のポイント:
-//! - EDIT の位置は [`renderer::name_cell_geometry`] / [`renderer::grid_label_rect`] が返す
-//!   **描画と同一の矩形**から求める。描画側と計算式が分かれると 1px ずれる。
-//! - 終了（確定/取消）は必ず [`ILVM_INLINE_FINISH`] の**ポスト**を経由する。`WM_KEYDOWN` や
-//!   `WM_KILLFOCUS` のハンドラー内で当の EDIT を `DestroyWindow` しないための緩衝。
-//! - EDIT には枠を付けない。非クライアント枠は OS 既定色でダークモードに追随しないため、
-//!   枠はビュー側が [`renderer::paint`] でテーマ色の 1px として描く。
+//! Design points:
+//! - The position of the EDIT is derived from the **same rectangle as the drawing** that
+//!   [`renderer::name_cell_geometry`] / [`renderer::grid_label_rect`] return. If the formula were
+//!   separate from the drawing side, it would be off by 1px.
+//! - Finishing (commit/cancel) always goes through a **post** of [`ILVM_INLINE_FINISH`]. It is a
+//!   buffer so that the EDIT itself is not `DestroyWindow`ed inside the `WM_KEYDOWN` or
+//!   `WM_KILLFOCUS` handler.
+//! - No border is given to the EDIT. The non-client border is in the OS default color and does not
+//!   follow dark mode, so the view side draws the border as a 1px line in the theme color in
+//!   [`renderer::paint`].
 
 use super::*;
 
@@ -27,101 +32,122 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_SETFONT,
 };
 
-/// EDIT サブクラスの識別子。
+/// The identifier of the EDIT subclass.
 const EDIT_SUBCLASS_ID: usize = 1;
-/// EDIT 子ウィンドウの子 ID。ビュー自身の `WM_NOTIFY` とは無関係で、識別用。
+/// The child ID of the EDIT child window. Unrelated to the view's own `WM_NOTIFY`; it is for
+/// identification.
 const EDIT_CTRL_ID: i32 = 1;
-/// 名前セルの矩形から EDIT を左右へ広げる量（96 DPI 基準）。テキストの左端が枠に張り付かない
-/// ようにする。上下は行高いっぱいを使うため広げない。
+/// The amount by which the EDIT is widened to the left and right of the name cell's rectangle
+/// (at 96 DPI). It keeps the left edge of the text from sticking to the border. It is not widened
+/// vertically, because the full row height is used.
 const EDIT_PAD_X: i32 = 2;
-/// 編集中の行がスクロールでヘッダーの下へ潜り込んだときに EDIT を退避させる y 座標。
+/// The y coordinate to which the EDIT is moved aside when the row being edited has scrolled under
+/// the header.
 ///
-/// `ShowWindow(SW_HIDE)` は使えない。**フォーカスを持つウィンドウを隠すとフォーカスが外れ**、
-/// フォーカス喪失＝確定の経路を誘発して編集が勝手に終わってしまう（実機で確認）。位置を動かす
-/// だけならフォーカスは保たれる。
+/// `ShowWindow(SW_HIDE)` cannot be used. **Hiding the window that has the focus takes the focus
+/// away**, which triggers the focus-loss = commit route and the editing ends on its own
+/// (confirmed on a real machine). Merely moving the position keeps the focus.
 const PARKED_Y: i32 = -30000;
 
-/// インラインリネームの進行状態（[`ViewState`] が 1 つ持つ）。
+/// The progress state of the inline rename (one is held by [`ViewState`]).
 #[derive(Default)]
 pub(super) struct InlineEdit {
-    /// 重ねている EDIT。編集中のみ `Some`。
+    /// The EDIT being laid over. `Some` only while editing.
     hwnd: Option<HWND>,
-    /// 編集対象の表示 index。
+    /// The display index of the edit target.
     index: usize,
-    /// 編集対象のノードハンドル（ツリーモードのみ `Some`, #1050）。
+    /// The node handle of the edit target (`Some` only in tree mode, #1050).
     ///
-    /// ツリーは差分更新（#549）や遅延ロードで表示 index が動くため、確定を表示 index で親へ
-    /// 渡すと別ノードを改名しかねない。展開/折り畳みで不変なアリーナ index を確定キーにする。
+    /// In the tree the display index moves with differential updates (#549) and lazy loading, so
+    /// handing the commit to the parent by display index could rename another node. The arena
+    /// index, which does not change on expand/collapse, is made the commit key.
     node: Option<usize>,
-    /// 編集開始時の名前。無変更なら改名を投げないための基準。
+    /// The name when editing started. The reference for not issuing a rename if unchanged.
     original: String,
-    /// 行を表示名でなく**実名（パス末尾）で編集する一覧**か（Shell 一覧, #2414）。
+    /// Whether this is a **list whose rows are edited by real name (the end of the path) rather
+    /// than the display name** (Shell list, #2414).
     ///
-    /// 無変更の `Tab` 続行（[`reveal_and_begin`]）は親を通らずビューの中で隣の行を開くので、
-    /// 親が渡す上書きが届かない。この旗が立っていれば、隣の行も行のパス末尾から始める——
-    /// 立てないと隣の行が表示名（拡張子が落ちる）で開き、そのまま Enter で拡張子を落とす改名になる。
+    /// An unchanged `Tab` continuation ([`reveal_and_begin`]) opens the neighboring row inside the
+    /// view without going through the parent, so the override the parent passes does not reach it.
+    /// While this flag is set, the neighboring row also starts from the end of the row's path —
+    /// without it the neighboring row would open with the display name (the extension dropped),
+    /// and pressing Enter as it is would be a rename that drops the extension.
     ///
-    /// **一覧の性質であって、その行で実名が取れたかではない**（PR#2425 レビュー P2）。続行が
-    /// パス末尾の無い行（「PC」のドライブ `C:\`）を通っても落とさない——落とすと、そこから
-    /// `Shift+Tab` で戻った実体の行が表示名で始まる。
+    /// **It is a property of the list, not whether the real name could be obtained for that row**
+    /// (PR#2425 review P2). It is not cleared even when the continuation passes through a row with
+    /// no end of path (the drive `C:\` under "This PC") — clearing it would make the real row
+    /// returned to from there with `Shift+Tab` start with the display name.
     named_by_path: bool,
-    /// 編集対象がディレクトリか（#1453 の `F2` 巡回で拡張子を持たない扱いにするため）。
+    /// Whether the edit target is a directory (so that the `F2` cycling of #1453 treats it as
+    /// having no extension).
     is_dir: bool,
-    /// `F2` 再押下での選択範囲の段（#1453）。0 = 幹 / 1 = 拡張子 / 2 = 全体。開始直後は
-    /// 幹が選ばれている（[`basename_selection_end`]）ので 0 から始め、押すたびに 1 つ進める。
+    /// The stage of the selection range on pressing `F2` again (#1453). 0 = stem / 1 = extension /
+    /// 2 = whole. Right after starting, the stem is selected ([`basename_selection_end`]), so it
+    /// starts from 0 and advances by 1 at each press.
     cycle: u8,
-    /// EDIT の背景ブラシ（`WM_CTLCOLOREDIT` で返す）。編集終了時に破棄する。
+    /// The EDIT's background brush (returned from `WM_CTLCOLOREDIT`). Destroyed when editing ends.
     brush: Option<HBRUSH>,
-    /// 終了処理の再入防止。`DestroyWindow` が誘発する `WM_KILLFOCUS` で二重に走らせない。
+    /// Prevents re-entry of the finishing process. Keeps it from running twice because of the
+    /// `WM_KILLFOCUS` that `DestroyWindow` triggers.
     finishing: bool,
-    /// アプリの非アクティブ化でフォーカスを手放したまま編集を続けている状態。
+    /// The state of continuing to edit while having given up the focus because the app was
+    /// deactivated.
     ///
-    /// 別アプリへ切り替えると EDIT は `WM_KILLFOCUS`（`wparam` = NULL）を受けるが、編集は
-    /// 畳まない。戻ってきたとき Windows がフォーカスを**リストビュー側**へ戻すことがあり、
-    /// そのままだとキー入力が一覧のコマンド（`A` = 属性変更 等）として食われる。この旗が
-    /// 立っている間の `WM_SETFOCUS` は EDIT へ委譲する（[`refocus_if_parked`]）。
+    /// When switching to another app, the EDIT receives `WM_KILLFOCUS` (`wparam` = NULL), but the
+    /// editing is not collapsed. On returning, Windows may give the focus back to the **list view
+    /// side**, and as it is, key input would be eaten as list commands (`A` = change attributes,
+    /// etc.). While this flag is set, `WM_SETFOCUS` is delegated to the EDIT
+    /// ([`refocus_if_parked`]).
     focus_parked: bool,
-    /// 確定した `(表示 index, ノードハンドル, 新しい名前)`。親が `take_pending_rename`
-    /// （リスト/グリッド）または `take_pending_rename_node`（ツリー）で引き取る。
+    /// The committed `(display index, node handle, new name)`. The parent takes it with
+    /// `take_pending_rename` (list/grid) or `take_pending_rename_node` (tree).
     pending: Option<(usize, Option<usize>, String)>,
-    /// `Tab` / `Shift+Tab` で続けて編集したい**隣の行の表示 index**（#1453）。
+    /// The **display index of the neighboring row** to continue editing with `Tab` /
+    /// `Shift+Tab` (#1453).
     ///
-    /// 改名を伴う `Tab` では、確定した改名が着地した時点で再列挙・監視差分がモデルを作り直し、
-    /// その経路がことごとく [`cancel`] を呼ぶ。そのため隣の行の編集は**ここで開くのではなく**、
-    /// 親へ渡して「一覧が落ち着いた最後に開く」既存の保留機構（#884）へ載せる。表示 index は
-    /// 再列挙で意味を失うので、**親が確定の時点で名前と実体パスへ解決してから**積む。
-    /// 改名を伴わない `Tab` はモデルが動かないので [`finish`] がその場で開く。
+    /// With a `Tab` that involves a rename, at the moment the committed rename lands,
+    /// re-enumeration and the watch diff rebuild the model, and those routes without exception call
+    /// [`cancel`]. So the editing of the neighboring row is **not opened here** but handed to the
+    /// parent and put onto the existing pending mechanism (#884) that "opens at the end, once the
+    /// list has settled". The display index loses its meaning on re-enumeration, so **the parent
+    /// resolves it into a name and a real path at the time of the commit** before stacking it. A
+    /// `Tab` without a rename does not move the model, so [`finish`] opens it on the spot.
     advance: Option<usize>,
 }
 
 // ============================================================
-// 問い合わせ
+// Queries
 // ============================================================
 
-/// EDIT を重ねているか（編集中か）。
+/// Whether an EDIT is laid over (i.e. whether editing is in progress).
 pub(super) fn is_editing(state: &ViewState) -> bool {
     state.inline.hwnd.is_some()
 }
 
-/// 表示順 `index` の行を編集中か（描画側が名前テキストを省くのに使う）。
+/// Whether the row at display order `index` is being edited (used by the drawing side to omit the
+/// name text).
 pub(super) fn is_editing_index(state: &ViewState, index: usize) -> bool {
     is_editing(state) && state.inline.index == index
 }
 
-/// EDIT の背景ブラシ（`WM_CTLCOLOREDIT` 用）。
+/// The EDIT's background brush (for `WM_CTLCOLOREDIT`).
 pub(super) fn brush(state: &ViewState) -> Option<HBRUSH> {
     state.inline.brush
 }
 
-/// 編集中の `EDIT` が乗る**その行の地**（#1430）。交互行色で帯を敷いた行なら帯の色。
+/// **The ground of the row** the `EDIT` being edited sits on (#1430). For a row laid with a band
+/// by alternating row colors, it is the band's color.
 ///
-/// # ブラシと DC の背景色の両方がこれを使う
+/// # Both the brush and the DC's background color use this
 ///
-/// `WM_CTLCOLOREDIT` は**戻り値のブラシ**と `SetBkColor` で入れた**DC の背景色**の 2 つを返す。
-/// EDIT は文字を不透明背景で描くので、行矩形のほぼ全面を塗るのは**後者**であり、ブラシの色は
-/// 文字の下端にわずかに残るだけになる。片方だけ帯の色にすると「ブラシは正しいのに枠の中だけ
-/// 地色に戻る」という形で静かに外れる（#1430 の実機検証で実際に踏み、EDIT 3980 画素のうち
-/// 帯の色は 199 画素＝走査線 1 本ぶんしか残っていなかった）。**採る口をここ 1 つにする。**
+/// `WM_CTLCOLOREDIT` returns two things: **the brush in the return value** and **the DC's
+/// background color** set with `SetBkColor`. The EDIT draws text on an opaque background, so it is
+/// the **latter** that paints almost the whole row rectangle, and the brush color remains only
+/// slightly at the lower edge of the text. If only one of them is given the band color, it
+/// quietly goes wrong in the form "the brush is right but only inside the frame goes back to the
+/// ground color" (actually stepped on in the real-machine verification of #1430, where of the
+/// EDIT's 3980 pixels only 199 pixels = one scan line's worth were left in the band color).
+/// **Make this the single place to take it from.**
 pub(super) fn ground(state: &ViewState) -> COLORREF {
     row_ground(
         renderer::view_stripe_color(state.mode, state.alternating_fill),
@@ -130,21 +156,23 @@ pub(super) fn ground(state: &ViewState) -> COLORREF {
     )
 }
 
-/// [`ground`] の判断そのもの（Win32 非依存）。`stripe` は
-/// [`renderer::view_stripe_color`] の結果で、`None` は帯を敷かないビュー。
+/// The decision of [`ground`] itself (Win32-independent). `stripe` is the result of
+/// [`renderer::view_stripe_color`], and `None` is a view that lays no band.
 fn row_ground(stripe: Option<COLORREF>, index: usize, bg: COLORREF) -> COLORREF {
     stripe
         .filter(|_| renderer::row_is_striped(index))
         .unwrap_or(bg)
 }
 
-/// 背景ブラシの所有権を取り出す（`WM_DESTROY` での解放用）。編集中にビューが破棄されると
-/// [`finish`] を通らないため、破棄側がここで引き取って `DeleteObject` する。
+/// Takes out the ownership of the background brush (for releasing in `WM_DESTROY`). If the view
+/// is destroyed during editing, [`finish`] is not passed through, so the destroying side takes it
+/// here and calls `DeleteObject`.
 pub(super) fn take_brush(state: &mut ViewState) -> Option<HBRUSH> {
     state.inline.brush.take()
 }
 
-/// 編集中の EDIT を縁取る 1px 枠の矩形（EDIT の外側 1px）。編集していなければ `None`。
+/// The rectangle of the 1px frame that outlines the EDIT being edited (1px outside the EDIT).
+/// `None` if not editing.
 pub(super) fn frame_rect(state: &ViewState) -> Option<RECT> {
     state.inline.hwnd?;
     let r = edit_rect(state, state.inline.index)?;
@@ -156,12 +184,13 @@ pub(super) fn frame_rect(state: &ViewState) -> Option<RECT> {
     })
 }
 
-/// 確定した `(表示 index, 新しい名前)` を取り出す（取り出すとクリアする）。ツリーの確定
-/// （ノードハンドル基準）はここでは返さない（[`take_pending_node`] が受け持つ）。
+/// Takes out the committed `(display index, new name)` (it is cleared once taken). A tree commit
+/// (keyed by node handle) is not returned here ([`take_pending_node`] handles it).
 pub(super) fn take_pending(state: &mut ViewState) -> Option<(usize, String)> {
     match state.inline.pending.take()? {
         (index, None, name) => Some((index, name)),
-        // ツリーの確定を表示 index で流すと別ノードを改名しかねない。取り違えても捨てず戻す。
+        // Passing a tree commit by display index could rename another node. Even if mixed up, it
+        // is not thrown away but put back.
         other => {
             state.inline.pending = Some(other);
             None
@@ -169,15 +198,16 @@ pub(super) fn take_pending(state: &mut ViewState) -> Option<(usize, String)> {
     }
 }
 
-/// `Tab` / `Shift+Tab` で続けて編集したい隣の行の**表示 index** を取り出す（取り出すとクリア
-/// する、#1453）。改名の確定と対で親が引き取り、**その場で名前と実体パスへ解決してから**
-/// 保留値として積む（再列挙をまたぐと表示 index は別の行を指す）。
+/// Takes out the **display index** of the neighboring row to continue editing with `Tab` /
+/// `Shift+Tab` (it is cleared once taken, #1453). The parent takes it as a pair with the rename
+/// commit, and **resolves it on the spot into a name and a real path** before stacking it as a
+/// pending value (across a re-enumeration the display index points at another row).
 pub(super) fn take_pending_advance(state: &mut ViewState) -> Option<usize> {
     state.inline.advance.take()
 }
 
-/// 確定した `(ノードハンドル, 新しい名前)` を取り出す（取り出すとクリアする、#1050）。
-/// ツリーモード以外の確定はここでは返さない。
+/// Takes out the committed `(node handle, new name)` (it is cleared once taken, #1050).
+/// A commit from anything but tree mode is not returned here.
 pub(super) fn take_pending_node(state: &mut ViewState) -> Option<(usize, String)> {
     match state.inline.pending.take()? {
         (_, Some(node), name) => Some((node, name)),
@@ -189,30 +219,33 @@ pub(super) fn take_pending_node(state: &mut ViewState) -> Option<(usize, String)
 }
 
 // ============================================================
-// 開始 / 追従 / 終了
+// Start / follow / finish
 // ============================================================
 
-/// 表示順 `index` の行でインライン編集を開始する。開始できたら `true`。
+/// Starts inline editing on the row at display order `index`. `true` if it could start.
 ///
-/// 範囲外・`..`（親ディレクトリ）では開始しない（呼び出し側がダイアログへフォールバックする）。
-/// ツリーモードでは確定キーにするノードハンドルを控える（#1050）。**改名してよいノードかの
-/// 判断はここでは行わない**（ビューは FS もセクション構成も知らない）。呼び出し側の責務。
+/// It does not start when out of range or on `..` (the parent directory) (the caller falls back
+/// to the dialog). In tree mode the node handle to be used as the commit key is noted (#1050).
+/// **Whether the node may be renamed is not decided here** (the view knows neither the FS nor the
+/// section structure). That is the caller's responsibility.
 ///
-/// `initial` があれば EDIT の初期テキスト・basename の選択範囲・`state.inline.original`（無変更判定）に
-/// 行の表示名の代わりにそれを使う（#2414）。`..` の判定は行の表示名のまま。`named_by_path` は
-/// 続行へ引き継ぐ「実名で編集する一覧か」（[`InlineEdit::named_by_path`]）。
+/// If `initial` is given, it is used instead of the row's display name for the EDIT's initial
+/// text, the basename selection range, and `state.inline.original` (the unchanged check) (#2414).
+/// The check for `..` stays on the row's display name. `named_by_path` is "whether this is a list
+/// edited by real name" handed over to the continuation ([`InlineEdit::named_by_path`]).
 pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_path: bool) -> bool {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return false;
     };
-    // 既に編集中なら「その場編集が効いている」として `true` を返す。`false`（＝開始できない）に
-    // すると呼び出し側がダイアログへフォールバックし、`F2` の二度押しで編集中の EDIT の上に
-    // 改名ダイアログが開いてしまう（実機で確認）。
+    // If already editing, return `true` as "in-place editing is in effect". With `false` (= could
+    // not start), the caller would fall back to the dialog, and pressing `F2` twice would open
+    // the rename dialog on top of the EDIT being edited (confirmed on a real machine).
     if state.inline.hwnd.is_some() {
         return true;
     }
     let node = if state.mode == ViewMode::Tree {
-        // ツリーは確定までにノードが動き得るのでハンドルが要る。引けないなら開始しない。
+        // In the tree the node can move before the commit, so a handle is needed. If it cannot be
+        // looked up, it does not start.
         let Some(node) = state
             .model
             .as_deref()
@@ -228,7 +261,8 @@ pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_pa
     let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
         return false;
     };
-    // `..` はカレントの親そのものを指すため改名対象にしない（一括リネームと同じ扱い）。
+    // `..` points at the parent of the current location itself, so it is not a rename target (the
+    // same handling as batch rename).
     if roles.name == ".." {
         return false;
     }
@@ -236,12 +270,12 @@ pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_pa
         return false;
     };
 
-    // 名前を編集対象にし、拡張子を除く basename を選択する。
+    // Make the name the edit target and select the basename without the extension.
     let edit_name = initial.map_or_else(|| roles.name.clone(), str::to_string);
     let text: Vec<u16> = edit_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut style = WS_CHILD.0 | WS_VISIBLE.0 | ES_AUTOHSCROLL as u32;
     if state.mode == ViewMode::Grid {
-        // グリッドのラベルは中央寄せなので、編集中も揃えたままにする。
+        // A grid label is center-aligned, so keep it aligned while editing too.
         style |= ES_CENTER as u32;
     }
     let edit = unsafe {
@@ -272,7 +306,8 @@ pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_pa
             Some(LPARAM(1)),
         );
         let _ = SetWindowSubclass(edit, Some(edit_subclass_proc), EDIT_SUBCLASS_ID, 0);
-        // 拡張子を除く部分を選択（Explorer と同じ）。ディレクトリ・先頭ドットは全選択。
+        // Select the part without the extension (the same as Explorer). A directory or a leading
+        // dot selects everything.
         let sel_end = basename_selection_end(&edit_name, roles.is_dir);
         SendMessageW(
             edit,
@@ -290,12 +325,12 @@ pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_pa
     state.inline.original = edit_name;
     state.inline.named_by_path = named_by_path;
     state.inline.finishing = false;
-    // `EDIT` の地は**その行の地**（#1430）。`state.inline.index` は上で入れてあるので
-    // `ground` がそこから引く（`WM_CTLCOLOREDIT` の `SetBkColor` も同じ口を使う）。
+    // The `EDIT`'s ground is **that row's ground** (#1430). `state.inline.index` was put in above,
+    // so `ground` draws from it (the `SetBkColor` of `WM_CTLCOLOREDIT` uses the same place too).
     state.inline.brush = Some(unsafe { CreateSolidBrush(ground(state)) });
 
-    // ここから先は [`ViewState`] の借用を手放してから。`SetFocus` はリストビューへ
-    // `WM_KILLFOCUS` を**同期で**送り、その中で `state_mut` が再取得される。
+    // From here on, only after releasing the borrow of [`ViewState`]. `SetFocus` sends
+    // `WM_KILLFOCUS` to the list view **synchronously**, and `state_mut` is re-acquired inside it.
     unsafe {
         let _ = SetFocus(Some(edit));
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -303,13 +338,16 @@ pub(super) fn begin(hwnd: HWND, index: usize, initial: Option<&str>, named_by_pa
     true
 }
 
-/// スクロール・リサイズで行が動いたとき EDIT を追従させる。編集していなければ何もしない。
+/// Makes the EDIT follow when a row moves through scrolling or resizing. Does nothing if not
+/// editing.
 ///
-/// 行が Explorer と同じくスクロールアウトしても編集は続く。ビューポート下端より下へ出た分は
-/// 親のクライアント領域で自然にクリップされるが、**ヘッダーより上**へ来た行はそのままだと
-/// 列ヘッダーの上に EDIT が重なって見えるため、[`PARKED_Y`] へ退避させる。
+/// As in Explorer, editing continues even when the row scrolls out. The part that goes below the
+/// bottom edge of the viewport is naturally clipped by the parent's client area, but for a row
+/// that comes **above the header**, the EDIT would look overlapped on the column header as it is,
+/// so it is moved aside to [`PARKED_Y`].
 pub(super) fn reposition(hwnd: HWND) {
-    // 位置の算出までで [`ViewState`] の借用を閉じる（ウィンドウ操作は借用の外で行う）。
+    // Close the borrow of [`ViewState`] once the position has been computed (window operations
+    // are done outside the borrow).
     let Some((edit, rect, parked)) = ({
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
@@ -333,13 +371,16 @@ pub(super) fn reposition(hwnd: HWND) {
     }
 }
 
-/// 編集を終了する。`commit` なら入力内容を確定して親へ通知し、そうでなければ破棄する。
+/// Finishes editing. With `commit`, the input is committed and the parent is notified; otherwise
+/// it is discarded.
 ///
-/// 確定しても「空 / 前後空白を除いて元と同じ」なら通知しない（無変更＝取消と同じ）。
+/// Even when committing, no notification is sent if it is "empty / the same as the original apart
+/// from leading and trailing whitespace" (unchanged = the same as canceling).
 ///
-/// `advance` は `Tab` / `Shift+Tab` の続行要求（#1453）。`0` = 移らない / 正 = 次の行 /
-/// 負 = 前の行。改名を投げるなら隣の行の**名前**を [`InlineEdit::advance`] へ控えて親に委ね、
-/// 投げないならここでそのまま次の編集を開く。
+/// `advance` is the continuation request of `Tab` / `Shift+Tab` (#1453). `0` = do not move /
+/// positive = the next row / negative = the previous row. If a rename is to be issued, the
+/// **name** of the neighboring row is noted in [`InlineEdit::advance`] and left to the parent; if
+/// not, the next edit is opened right here.
 pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
@@ -359,12 +400,13 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
     let index = state.inline.index;
     let node = state.inline.node.take();
     let original = std::mem::take(&mut state.inline.original);
-    // 隣の行は**モデルが動く前**に決める。改名が着地すると再列挙で表示順が変わり、
-    // 「Tab を押した時点の隣」ではなくなる。
+    // Decide the neighboring row **before the model moves**. When a rename lands, re-enumeration
+    // changes the display order, and it is no longer "the neighbor at the moment Tab was pressed".
     //
-    // ツリー（#1050）では移らない——可視順にはセクション見出し・ドライブ・クラウドルート・
-    // ピン留めといった**改名できない疑似ノード**が混じるが、どれがそれかの判断はビューには
-    // 書けない（ビューは FS もセクション構成も知らない）。`Tab` は `Enter` と同じ確定終了。
+    // In the tree (#1050) it does not move — the visible order is mixed with **pseudo nodes that
+    // cannot be renamed**, such as section headings, drives, cloud roots and pins, but the view
+    // cannot be written to decide which ones they are (the view knows neither the FS nor the
+    // section structure). `Tab` is a commit-and-finish, the same as `Enter`.
     let next = if advance != 0 && state.mode != ViewMode::Tree {
         next_editable(state, index, advance > 0)
     } else {
@@ -375,9 +417,10 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
     let brush = state.inline.brush.take();
 
     unsafe {
-        // フォーカスをビューへ戻すのは **EDIT がまだフォーカスを持っているときだけ**（`Enter` /
-        // `Esc` 経路）。フォーカス喪失で確定した場合はユーザーが既に他のコントロール（他ペイン・
-        // ツリー・アドレスバー）を選んでいるので、そこから奪い返してはいけない。
+        // Return the focus to the view **only when the EDIT still has the focus** (the `Enter` /
+        // `Esc` route). When the commit came from focus loss, the user has already chosen another
+        // control (another pane, the tree, the address bar), so it must not be taken back from
+        // there.
         let had_focus = GetFocus() == edit;
         if had_focus {
             let _ = SetFocus(Some(hwnd));
@@ -389,7 +432,8 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 
-    // 借用を手放してから親へ通知する（親は `take_pending_rename` でこのビューを読み返す）。
+    // Notify the parent after releasing the borrow (the parent reads this view back with
+    // `take_pending_rename`).
     let commit_name = typed.and_then(|t| {
         let trimmed = t.trim();
         (!trimmed.is_empty() && trimmed != original).then(|| trimmed.to_string())
@@ -412,8 +456,9 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
         }
     };
 
-    // ここから先は [`ViewState`] の借用の外。`notify_parent` は親を同期で呼び、親はこのビューを
-    // 読み返す。`reveal_and_begin` も `state_mut` を取り直す。
+    // From here on, outside the borrow of [`ViewState`]. `notify_parent` calls the parent
+    // synchronously, and the parent reads this view back. `reveal_and_begin` also re-acquires
+    // `state_mut`.
     if notify {
         notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_RENAME_COMMIT);
     } else if let Some(next_index) = start_now {
@@ -421,23 +466,26 @@ pub(super) fn finish(hwnd: HWND, commit: bool, advance: i32) {
     }
 }
 
-/// 続行先の行を選択し、見える位置まで送ってからその場編集を開く（#1453）。
+/// Selects the continuation row, scrolls it into view, and then opens in-place editing (#1453).
 ///
-/// **[`begin`] を直に呼んではいけない。** [`Layouter::row_rect`](crate::presentation::itemviews::layouter::Layouter::row_rect)
-/// はビューポートの外でもスクロール量を引いただけの座標を返すため、画面の外に——見えないのに
-/// フォーカスだけ持つ——EDIT ができてしまう。最下端の行から `Tab` を押すと必ずそうなる。
+/// **[`begin`] must not be called directly.**
+/// [`Layouter::row_rect`](crate::presentation::itemviews::layouter::Layouter::row_rect) returns
+/// coordinates with only the scroll amount subtracted even outside the viewport, so an EDIT —
+/// invisible yet holding the focus — would end up outside the screen. Pressing `Tab` from the
+/// bottom-most row always does this.
 ///
-/// 遅延経路（`FileOperationController::try_begin_pending_inline_rename`）が「選択 →
-/// `ensure_visible` → 開始」の 3 手を踏むのと同じ手順をここでも踏む。カーソルを動かすのは
-/// 画面のためだけではない: 動かさないと `Tab` で送った後に `Esc` で抜けたとき、カーソルが
-/// 編集していた行ではなく最初の行に残り、以後の `Delete` などが別の行に当たる。
+/// The same procedure is followed here as the deferred route
+/// (`FileOperationController::try_begin_pending_inline_rename`) takes in its 3 steps of "select →
+/// `ensure_visible` → start". Moving the cursor is not only for the screen: without it, leaving
+/// with `Esc` after advancing with `Tab` would leave the cursor on the first row instead of the
+/// row that was edited, and a later `Delete` and the like would hit another row.
 fn reveal_and_begin(hwnd: HWND, index: usize) {
     let (scrolled, initial, named_by_path) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        // 実名で編集する一覧なら隣の行も実名で（#2414、`named_by_path` の doc）。旗は行に
-        // よらず引き継ぐ。
+        // If this is a list edited by real name, the neighboring row is also edited by real name
+        // (#2414, the doc of `named_by_path`). The flag is handed over regardless of the row.
         let named_by_path = state.inline.named_by_path;
         let initial = continuation_initial(
             named_by_path,
@@ -452,26 +500,31 @@ fn reveal_and_begin(hwnd: HWND, index: usize) {
         let scrolled = offset != state.layouter.scroll_offset();
         if scrolled {
             state.layouter.set_scroll_offset(offset);
-            // スクロールバーの反映と再描画。`begin` の `edit_rect` はこの後の位置で計算される。
+            // Reflect the scroll bar and redraw. The `edit_rect` of `begin` is computed at the
+            // position after this.
             sync_scroll_pos(hwnd, state);
         }
         (scrolled, initial, named_by_path)
     };
-    // 借用の外で、可視範囲が動いたことを親へ知らせる（#1116）。`sync_scroll_pos` が合わせるのは
-    // スクロールバーと再描画だけで、通知は送らない。送らないと `Tab` を繰り返して初期の先読み
-    // 範囲より先へ出たとき、新しく現れた行のアイコン／サムネイルが投入されず仮表示のまま残る。
-    // 遅延経路も同じ理由で `update_roles_viewport_for_active_tab` を明示的に呼んでいる。
+    // Outside the borrow, tell the parent that the visible range moved (#1116). What
+    // `sync_scroll_pos` aligns is only the scroll bar and the redraw, and it sends no
+    // notification. Without it, when repeated `Tab` goes past the initial prefetch range, the
+    // icons / thumbnails of newly appearing rows are not submitted and stay as provisional
+    // display. The deferred route also calls `update_roles_viewport_for_active_tab` explicitly
+    // for the same reason.
     if scrolled {
         notify_viewport_changed(hwnd);
     }
     begin(hwnd, index, initial.as_deref(), named_by_path);
 }
 
-/// 無変更の `Tab` 続行で隣の行（パス `row_path`）を開くときの初期テキスト（#2414）。
+/// The initial text when an unchanged `Tab` continuation opens the neighboring row (path
+/// `row_path`) (#2414).
 ///
-/// 直前の編集が実名で始まっていなければ `None`（行の表示名のまま）。始まっていたなら、その行の
-/// パス末尾。パス末尾が取れない行も `None` へ倒す——確定時の門番（親の `commit_inline_rename`）が
-/// 行を検証するので、ここで開始を止める必要は無い。
+/// `None` (the row's display name as it is) if the previous edit did not start with the real
+/// name. If it did, the end of that row's path. A row whose end of path cannot be obtained also
+/// falls to `None` — the gatekeeper at commit time (the parent's `commit_inline_rename`) verifies
+/// the row, so there is no need to stop the start here.
 fn continuation_initial(named_by_path: bool, row_path: Option<&std::path::Path>) -> Option<String> {
     if !named_by_path {
         return None;
@@ -481,24 +534,27 @@ fn continuation_initial(named_by_path: bool, row_path: Option<&std::path::Path>)
         .map(|n| n.to_string_lossy().into_owned())
 }
 
-/// `Tab` の続行先をどう開くか（#1453）。どちらも表示 index だが、**その index が意味を持つ
-/// 期間**が違う: `Now` はこの場で使い切る一方、`Deferred` は親が確定の時点で名前と実体パスへ
-/// 解決してから預かる（再列挙をまたいだ index は別の行を指す）。
+/// How to open the continuation target of `Tab` (#1453). Both are display indexes, but **the
+/// period during which that index has meaning** differs: `Now` is used up on the spot, whereas
+/// `Deferred` is entrusted after the parent resolves it into a name and a real path at the time
+/// of the commit (an index that has crossed a re-enumeration points at another row).
 #[derive(Debug, PartialEq, Eq)]
 enum AdvancePlan {
-    /// 移らない（端に達した / `Tab` ではなかった / ツリー）。
+    /// Do not move (reached the edge / it was not `Tab` / tree).
     None,
-    /// **今ここで**この表示 index の編集を開く。
+    /// Open the editing of this display index **right here, now**.
     Now(usize),
-    /// この表示 index を親へ預け、一覧が落ち着いてから開いてもらう。
+    /// Entrust this display index to the parent and have it opened after the list has settled.
     Deferred(usize),
 }
 
-/// `Tab` の続行を「今ここで開く」か「親へ預けて待つ」かに振り分ける（#1453）。
+/// Sorts the continuation of `Tab` into "open right here, now" or "entrust to the parent and
+/// wait" (#1453).
 ///
-/// 分かれ目は**改名を投げるか**。投げるなら完了後の再列挙と監視差分がモデルを作り直し、その
-/// 経路が軒並み [`cancel`] を呼ぶので、ここで開いた編集は数百 ms で消える。投げないなら
-/// （名前が無変更・空白のみ）一覧は動かないので、その場で開いてよい。
+/// The dividing line is **whether a rename is issued**. If it is, the re-enumeration and the watch
+/// diff after completion rebuild the model and those routes across the board call [`cancel`], so
+/// an edit opened here vanishes within a few hundred ms. If not (the name is unchanged or only
+/// whitespace), the list does not move, so it may be opened on the spot.
 fn advance_plan(renaming: bool, next: Option<usize>) -> AdvancePlan {
     match (renaming, next) {
         (_, None) => AdvancePlan::None,
@@ -507,36 +563,42 @@ fn advance_plan(renaming: bool, next: Option<usize>) -> AdvancePlan {
     }
 }
 
-/// `Tab` / `Shift+Tab` の移動先の表示 index（#1453）。移れないときは `None`。
+/// The display index of the destination of `Tab` / `Shift+Tab` (#1453). `None` when it cannot
+/// move.
 fn next_editable(state: &ViewState, index: usize, forward: bool) -> Option<usize> {
     let model = state.model.as_deref()?;
-    // `..` は改名対象にしない（[`begin`] が弾く）。表示順の先頭にしか現れない。
+    // `..` is not a rename target ([`begin`] rejects it). It only appears at the head of the
+    // display order.
     let first_is_parent = model.data(0).is_some_and(|r| r.name == "..");
     advance_index(model.count(), index, forward, first_is_parent)
 }
 
-/// 編集中なら破棄する。一覧の差し替え・ソート・フィルターなど、表示 index が意味を失う操作の前に
-/// 呼ぶ。確定はしない（意図しない改名を起こさない側へ倒す）。
+/// Discards the edit if editing. Call it before an operation that makes the display index lose
+/// its meaning, such as swapping the list, sorting, or filtering. It does not commit (it falls to
+/// the side that does not cause an unintended rename).
 pub(super) fn cancel(hwnd: HWND) {
     finish(hwnd, false, 0);
 }
 
 // ============================================================
-// 幾何
+// Geometry
 // ============================================================
 
-/// グリッドの `EDIT` の高さ（#1624）。
+/// The height of the grid's `EDIT` (#1624).
 ///
-/// ラベル領域はフォント 1 行ぶんで、`EDIT` も単一行なので同じ高さで足りる。ただし詳細表示の
-/// 行高（`ROW_HEIGHT`）を下限に置く——既定フォントでは行高 19px < 20px なので従来と同じ見た目の
-/// まま、**ユーザーが大きいフォントを指定したときだけ行高側が効く**。`ROW_HEIGHT` だけで決めると、
-/// 行高がそれを超えるフォントで編集枠が 1 行ぶんに足りなくなる（ラベル枠と同じ食い違いが
-/// 編集中にだけ出る）。引数の並びは `IconSize::cell_height_px` と揃える。
+/// The label area is one line of the font, and the `EDIT` is also single-line, so the same height
+/// is enough. However, the row height of the Details view (`ROW_HEIGHT`) is set as the lower
+/// bound — with the default font the row height of 19px < 20px, so it looks the same as before,
+/// and **the row-height side takes effect only when the user specifies a large font**. Deciding
+/// by `ROW_HEIGHT` alone would leave the edit frame short of one line for a font whose line height
+/// exceeds it (the same mismatch as with the label frame would appear only during editing). The
+/// order of the arguments is aligned with `IconSize::cell_height_px`.
 fn grid_edit_height(dpi: u32, label_line_height: i32) -> i32 {
     label_line_height.max(ROW_HEIGHT * dpi as i32 / 96).max(1)
 }
 
-/// EDIT を置く矩形。名前セル（List/Tree）またはラベル（Grid）の**描画と同じ**矩形から求める。
+/// The rectangle in which to place the EDIT. It is derived from the **same rectangle as the
+/// drawing** of the name cell (List/Tree) or the label (Grid).
 fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
     let pad = (EDIT_PAD_X * state.dpi as i32 / 96).max(1);
     if state.mode == ViewMode::Grid {
@@ -559,39 +621,42 @@ fn edit_rect(state: &ViewState, index: usize) -> Option<RECT> {
     })
 }
 
-/// 名前の長さ（UTF-16 単位）。`EM_SETSEL` は UTF-16 の添字で数える。
+/// The length of the name (in UTF-16 units). `EM_SETSEL` counts by UTF-16 offsets.
 fn utf16_len(s: &str) -> i32 {
     s.encode_utf16().count() as i32
 }
 
-/// 拡張子を区切るドットの位置（UTF-16 単位）。拡張子を持たない名前は `None`。
+/// The position of the dot that separates the extension (in UTF-16 units). `None` for a name
+/// without an extension.
 ///
-/// ディレクトリは拡張子を持たない扱い。`.gitignore` のような先頭ドットのみの名前も
-/// 「拡張子だけ」ではなく本体とみなす（Explorer と同じ）。
+/// A directory is treated as having no extension. A name with only a leading dot, such as
+/// `.gitignore`, is also regarded as the body, not "just an extension" (the same as Explorer).
 fn extension_dot(name: &str, is_dir: bool) -> Option<i32> {
     if is_dir {
         return None;
     }
     match name.rfind('.') {
-        // 先頭ドット（`.gitignore`）は拡張子ではない。
+        // A leading dot (`.gitignore`) is not an extension.
         Some(0) | None => None,
         Some(pos) => Some(utf16_len(&name[..pos])),
     }
 }
 
-/// 拡張子を除く basename の終端（UTF-16 単位）。`EM_SETSEL` の選択終端に使う。
-/// 拡張子を持たない名前では全選択になる。
+/// The end of the basename without the extension (in UTF-16 units). Used as the selection end of
+/// `EM_SETSEL`. For a name without an extension, everything is selected.
 pub(super) fn basename_selection_end(name: &str, is_dir: bool) -> i32 {
     extension_dot(name, is_dir).unwrap_or_else(|| utf16_len(name))
 }
 
-/// `F2` 再押下での選択範囲の巡回（#1453）。段は 0 = 幹 / 1 = 拡張子 / 2 = 全体。
+/// The cycling of the selection range on pressing `F2` again (#1453). The stage is 0 = stem /
+/// 1 = extension / 2 = whole.
 ///
-/// **拡張子を持たない名前（ディレクトリ・ドット無し・先頭ドットのみ）は常に全体**を返す。
-/// 段を進めても選択が変わらないのが正しい——選び分ける対象が無い。
+/// **A name without an extension (a directory, no dot, or only a leading dot) always returns the
+/// whole.** It is correct that advancing the stage does not change the selection — there is
+/// nothing to choose between.
 ///
-/// 拡張子の段は区切りのドットを**含まない**。ドットまで選ぶと打ち換えで拡張子の区切り自体が
-/// 消え、`readme.txt` を `readmemd` にしてしまう。
+/// The extension stage does **not include** the separating dot. Selecting up to the dot would make
+/// the extension's separator itself vanish on retyping, turning `readme.txt` into `readmemd`.
 pub(super) fn selection_cycle(name: &str, is_dir: bool, step: u8) -> (i32, i32) {
     let all = (0, utf16_len(name));
     let Some(dot) = extension_dot(name, is_dir) else {
@@ -604,13 +669,16 @@ pub(super) fn selection_cycle(name: &str, is_dir: bool, step: u8) -> (i32, i32) 
     }
 }
 
-/// `Tab` / `Shift+Tab` の移動先の表示 index（#1453）。移れないときは `None`。
+/// The display index of the destination of `Tab` / `Shift+Tab` (#1453). `None` when it cannot
+/// move.
 ///
-/// **端で折り返さない**。折り返すと、一覧の末尾で `Tab` を押し続けたときに一巡して既に
-/// 打ち換えた行へ戻り、同じ行を二度編集させてしまう。端に達したら編集を終える。
+/// **It does not wrap at the edges.** If it wrapped, holding `Tab` at the end of the list would go
+/// around once and return to a row already retyped, making the same row be edited twice. On
+/// reaching an edge, editing ends.
 ///
-/// `first_is_parent` が真なら表示 index 0 は `..` で、[`begin`] が編集を拒む行なので飛ばす
-/// ——飛ばさないと `Shift+Tab` が「編集が始まらないまま終わる」空振りになる。
+/// If `first_is_parent` is true, display index 0 is `..`, a row that [`begin`] refuses to edit,
+/// so it is skipped — without skipping, `Shift+Tab` would end in a miss where "editing never
+/// starts".
 fn advance_index(
     count: usize,
     current: usize,
@@ -626,7 +694,7 @@ fn advance_index(
     }
 }
 
-/// ウィンドウテキストを `String` で読む。
+/// Reads the window text as a `String`.
 fn window_text(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -640,15 +708,15 @@ fn window_text(hwnd: HWND) -> String {
 }
 
 // ============================================================
-// EDIT のサブクラス
+// The EDIT subclass
 // ============================================================
 
-/// 重ねた EDIT のサブクラスプロシージャ。
+/// The subclass procedure of the overlaid EDIT.
 ///
-/// `Enter` 確定 / `Esc` 取消 / フォーカス喪失は確定（Explorer 準拠）。いずれも当の EDIT を
-/// 自身のメッセージハンドラー内で破棄しないよう、親へ [`ILVM_INLINE_FINISH`] をポストして委ねる。
-/// `Enter` / `Esc` の `WM_CHAR` は単一行 EDIT が処理できず警告音（`MessageBeep`）を鳴らすため
-/// ここで捨てる。
+/// `Enter` commits, `Esc` cancels, and focus loss commits (following Explorer). In every case,
+/// [`ILVM_INLINE_FINISH`] is posted to the parent and left to it, so that the EDIT itself is not
+/// destroyed inside its own message handler. The `WM_CHAR` of `Enter` / `Esc` cannot be handled
+/// by a single-line EDIT and sounds a beep (`MessageBeep`), so it is discarded here.
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -664,35 +732,39 @@ unsafe extern "system" fn edit_subclass_proc(
                 post_finish(hwnd, commit, 0);
                 LRESULT(0)
             }
-            // `Tab` / `Shift+Tab`: 確定して次 / 前の行の編集へ続ける（#1453）。
+            // `Tab` / `Shift+Tab`: commit and continue to editing the next / previous row (#1453).
             WM_KEYDOWN if wparam.0 as u16 == VK_TAB.0 => {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                 post_finish(hwnd, true, if shift { -1 } else { 1 });
                 LRESULT(0)
             }
-            // `F2` 再押下: 幹 → 拡張子 → 全体 と選択範囲を巡回する（#1453）。編集中の `F2` は
-            // [`KeyEventFilter`] が横取りを打ち切るのでここまで素通しで届く。
+            // `F2` pressed again: cycle the selection range stem → extension → whole (#1453). While
+            // editing, `F2` reaches here as a pass-through because [`KeyEventFilter`] stops
+            // intercepting it.
             WM_KEYDOWN if wparam.0 as u16 == VK_F2.0 => {
                 cycle_selection(hwnd);
                 LRESULT(0)
             }
-            // CR / ESC / Tab の文字入力は握り潰す（警告音の抑止）。単一行 EDIT はどれも
-            // 処理できず `MessageBeep` を鳴らす。
+            // Swallow the character input of CR / ESC / Tab (suppressing the beep). A single-line
+            // EDIT cannot handle any of them and sounds `MessageBeep`.
             WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B || wparam.0 == 0x09 => LRESULT(0),
-            // ホイールは**フォーカスのある窓**へ届くため、編集中はすべてこの EDIT が受け取る。
-            // 単一行 EDIT は縦スクロールを持たず何も起きないので、一覧へ回して従来どおり
-            // スクロールさせる（一覧側の処理が `reposition` で EDIT を行に追従させる）。
+            // The wheel reaches the **window that has the focus**, so during editing this EDIT
+            // receives all of it. A single-line EDIT has no vertical scrolling and nothing
+            // happens, so it is passed on to the list and scrolls as before (the list's handling
+            // makes the EDIT follow the row with `reposition`).
             WM_MOUSEWHEEL => match GetParent(hwnd) {
                 Ok(parent) => SendMessageW(parent, msg, Some(wparam), Some(lparam)),
                 Err(_) => LRESULT(0),
             },
             WM_KILLFOCUS => {
-                // `wparam` はフォーカスを受け取る窓。**別アプリへ切り替わった（Alt+Tab 等）ときは
-                // NULL** で、これで確定してしまうと「ちょっと他のウィンドウを見て戻る」だけで
-                // 改名が走る。アプリ内の他コントロールへ移ったときだけ確定する（Explorer も
-                // 非アクティブ化では編集を閉じない）。
+                // `wparam` is the window receiving the focus. **When switching to another app
+                // (Alt+Tab, etc.) it is NULL**, and committing on that would run a rename just by
+                // "glancing at another window and coming back". Commit only when the focus moved
+                // to another control inside the app (Explorer also does not close the editing on
+                // deactivation).
                 //
-                // ただし**畳んでいる最中の EDIT に届いた分は捨てる**（[`is_active_edit`]）。
+                // However, **what reached an EDIT that is in the middle of collapsing is
+                // discarded** ([`is_active_edit`]).
                 match focus_loss(is_active_edit(hwnd), wparam.0 != 0) {
                     FocusLoss::Commit => post_finish(hwnd, true, 0),
                     FocusLoss::Park => park_focus(hwnd),
@@ -709,27 +781,30 @@ unsafe extern "system" fn edit_subclass_proc(
     }
 }
 
-/// `WM_KILLFOCUS` を受けた EDIT が取るべき道（#899 / #1453）。
+/// The path an EDIT that received `WM_KILLFOCUS` should take (#899 / #1453).
 #[derive(Debug, PartialEq, Eq)]
 enum FocusLoss {
-    /// 何もしない。既に畳み始めた EDIT に届いた分。
+    /// Do nothing. What reached an EDIT that had already started collapsing.
     Ignore,
-    /// 確定して終わる。アプリ内の他コントロール（他ペイン・ツリー・アドレスバー）へ移った。
+    /// Commit and finish. The focus moved to another control inside the app (another pane, the
+    /// tree, the address bar).
     Commit,
-    /// フォーカスだけ手放して編集は続ける。アプリの非アクティブ化（`wparam` = NULL）。
+    /// Give up only the focus and continue editing. The app was deactivated (`wparam` = NULL).
     Park,
 }
 
-/// `WM_KILLFOCUS` の振り分け（#899 / #1453）。
+/// The dispatch of `WM_KILLFOCUS` (#899 / #1453).
 ///
-/// `active` は「その EDIT がまだビューの編集中の EDIT か」。**畳んでいる最中の EDIT を弾くのが
-/// 要**で、これが無いと `Tab` の続行が壊れる: [`finish`] は `SetFocus` でフォーカスをビューへ
-/// 戻すが、旧 EDIT はまだ破棄されておらずサブクラスも生きているので `WM_KILLFOCUS`
-/// （`wparam` = ビュー ≠ NULL）を受け、**確定要求をもう 1 通キューへ積む**。`finish` はその直後に
-/// 次の行の編集を開くため、滞留した 1 通が**開いたばかりの新しい EDIT を閉じてしまう**
-/// （実機で確認: 開いた約 7ms 後に消えた。`state.inline.hwnd` が新ハンドルへ入れ替わっているので
-/// `finishing` の再入ガードも効かない）。改名を伴う `Tab` が無事だったのは、開くのが 112ms 後の
-/// 遅延経路で、その頃には滞留分が処理し終わっていたため。
+/// `active` is "whether that EDIT is still the view's EDIT being edited". **Rejecting an EDIT in
+/// the middle of collapsing is the crux**, and without it the `Tab` continuation breaks:
+/// [`finish`] returns the focus to the view with `SetFocus`, but the old EDIT has not been
+/// destroyed yet and its subclass is still alive, so it receives `WM_KILLFOCUS` (`wparam` = the
+/// view, not NULL) and **queues one more commit request**. `finish` opens the next row's editing
+/// right after that, so the one stuck request **closes the new EDIT that has just been opened**
+/// (confirmed on a real machine: it vanished about 7ms after opening. `state.inline.hwnd` has
+/// been swapped to the new handle, so the re-entry guard of `finishing` does not work either). The
+/// `Tab` that involves a rename was fine because the opening is on the deferred route 112ms
+/// later, by which time the stuck request had finished being processed.
 fn focus_loss(active: bool, to_window: bool) -> FocusLoss {
     match (active, to_window) {
         (false, _) => FocusLoss::Ignore,
@@ -738,8 +813,9 @@ fn focus_loss(active: bool, to_window: bool) -> FocusLoss {
     }
 }
 
-/// この EDIT がまだビューの「編集中の EDIT」か。[`finish`] は畳み始めに
-/// `state.inline.hwnd` を落とすので、そこから外れていれば後始末の最中に届いた通知だと分かる。
+/// Whether this EDIT is still the view's "EDIT being edited". [`finish`] drops
+/// `state.inline.hwnd` when it starts collapsing, so if it is no longer there, the notification
+/// is known to have arrived in the middle of the cleanup.
 fn is_active_edit(edit: HWND) -> bool {
     let Ok(parent) = (unsafe { GetParent(edit) }) else {
         return false;
@@ -747,9 +823,9 @@ fn is_active_edit(edit: HWND) -> bool {
     unsafe { state_mut(parent) }.is_some_and(|s| s.inline.hwnd == Some(edit))
 }
 
-/// アプリの非アクティブ化でフォーカスを手放したことを親ビューへ記録する。
+/// Records in the parent view that the focus was given up because the app was deactivated.
 ///
-/// 戻ってきたときにフォーカスを EDIT へ引き戻すための目印（[`refocus_if_parked`]）。
+/// A marker for pulling the focus back to the EDIT on return ([`refocus_if_parked`]).
 fn park_focus(edit: HWND) {
     let Ok(parent) = (unsafe { GetParent(edit) }) else {
         return;
@@ -761,12 +837,14 @@ fn park_focus(edit: HWND) {
     }
 }
 
-/// リストビューがフォーカスを得たとき、それが「アプリ復帰でフォーカスが一覧へ戻された」ものなら
-/// EDIT へ委譲する。委譲したら `true`（呼び出し側は以降のフォーカス処理を行わない）。
+/// When the list view gains the focus, if it is a case of "the focus was returned to the list on
+/// returning to the app", delegates to the EDIT. Returns `true` if delegated (the caller does no
+/// further focus processing).
 ///
-/// EDIT は破棄していないため、フォーカスを戻すだけで**キャレット位置と選択範囲はそのまま**
-/// 復元される。ユーザーが一覧をクリックした場合はこの旗が立たない（EDIT の `WM_KILLFOCUS` の
-/// `wparam` に移動先が入るため確定側へ進む）ので、クリックでの確定を妨げない。
+/// The EDIT was not destroyed, so just returning the focus restores **the caret position and the
+/// selection range as they were**. When the user clicks the list, this flag is not set (the
+/// destination goes into the `wparam` of the EDIT's `WM_KILLFOCUS`, so it proceeds to the commit
+/// side), so it does not hinder committing by a click.
 pub(super) fn refocus_if_parked(hwnd: HWND) -> bool {
     let edit = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
@@ -789,8 +867,9 @@ pub(super) fn refocus_if_parked(hwnd: HWND) -> bool {
     }
 }
 
-/// 親ビューへ終了要求をポストする。実際の破棄はビューの `ILVM_INLINE_FINISH` 処理で行う。
-/// `advance` は `Tab` の続行要求（`0` = 移らない / 正 = 次の行 / 負 = 前の行、#1453）。
+/// Posts a finish request to the parent view. The actual destruction is done in the view's
+/// `ILVM_INLINE_FINISH` handling. `advance` is the continuation request of `Tab` (`0` = do not
+/// move / positive = the next row / negative = the previous row, #1453).
 fn post_finish(edit: HWND, commit: bool, advance: i32) {
     let Ok(parent) = (unsafe { GetParent(edit) }) else {
         return;
@@ -805,10 +884,11 @@ fn post_finish(edit: HWND, commit: bool, advance: i32) {
     }
 }
 
-/// `F2` 再押下で選択範囲を 1 段進める（#1453）。
+/// Advances the selection range by one stage on pressing `F2` again (#1453).
 ///
-/// 範囲は**現在の EDIT のテキスト**から計算する。開始時の名前で計算すると、既に打ち換えた後の
-/// `F2` が別の場所を選ぶ。ディレクトリかどうかだけは打鍵で変わらないので開始時の値を使う。
+/// The range is computed from **the current text of the EDIT**. Computing it from the name at
+/// the start would make an `F2` after retyping select a different place. Only whether it is a
+/// directory does not change with keystrokes, so the value from the start is used.
 fn cycle_selection(edit: HWND) {
     let Ok(parent) = (unsafe { GetParent(edit) }) else {
         return;
@@ -839,9 +919,11 @@ mod tests {
         selection_cycle,
     };
 
-    /// 無変更の `Tab` 続行（ビューの中で隣の行を開く経路）は、直前の編集が実名で始まっていれば
-    /// 隣の行もパス末尾から始める（#2414）。旗を見ない実装だと Shell 一覧の隣の行が表示名
-    /// （拡張子が落ちる）で開き、見ない側へ倒すと通常の一覧の行まで上書きされる。
+    /// An unchanged `Tab` continuation (the route that opens the neighboring row inside the view)
+    /// starts the neighboring row from the end of the path too if the previous edit started with
+    /// the real name (#2414). An implementation that ignores the flag would open the neighboring
+    /// row of a Shell list with the display name (the extension dropped), and falling to the side
+    /// that ignores it would overwrite even the rows of an ordinary list.
     #[test]
     fn a_tab_continuation_keeps_naming_rows_by_their_path() {
         let row = std::path::Path::new(r"C:\Users\u\Desktop\report.txt");
@@ -851,88 +933,93 @@ mod tests {
         );
         assert_eq!(continuation_initial(false, Some(row)), None);
         assert_eq!(continuation_initial(true, None), None);
-        // 根の行（`C:\`）はパス末尾が無いので表示名で開くしかないが、旗は `reveal_and_begin` が
-        // 行によらず引き継ぐ（PR#2425 レビュー P2）。その次の行はまた実名で始まる。
+        // A root row (`C:\`) has no end of path, so it can only be opened with the display name,
+        // but the flag is handed over by `reveal_and_begin` regardless of the row (PR#2425 review
+        // P2). The row after that starts with the real name again.
         let root = std::path::Path::new(r"C:\");
         assert_eq!(continuation_initial(true, Some(root)), None);
     }
 
-    /// #1430: 編集枠の地は**その行の地**。帯の行なら帯の色、それ以外はビューの地。
+    /// #1430: the edit box's ground is **that row's ground**. For a band row, the band's color;
+    /// otherwise, the view's ground.
     ///
-    /// この値は `WM_CTLCOLOREDIT` が返すブラシと、そこで `SetBkColor` へ入れる DC の背景色の
-    /// **両方**が使う。実機では後者が行矩形のほぼ全面を塗るので、片方だけ地色に戻すと
-    /// 「帯の行で編集枠の中だけ白く抜ける」という形で外れる（実測で確認済み）。採る口を
-    /// 1 つにしてある以上、ここが正しければ両方が正しい。
+    /// This value is used by **both** the brush that `WM_CTLCOLOREDIT` returns and the DC's
+    /// background color put into `SetBkColor` there. On a real machine the latter paints almost the
+    /// whole row rectangle, so if only one of them goes back to the ground color, it goes wrong in
+    /// the form "only the inside of the edit box shows white in a band row" (confirmed by
+    /// measurement). Since the place to take it from is made single, if this is right, both are
+    /// right.
     #[test]
     fn the_edit_box_sits_on_the_ground_of_its_own_row() {
         const BG: COLORREF = COLORREF(0x00F9_F9F9);
         const STRIPE: COLORREF = COLORREF(0x00F0_F0F0);
 
-        // 帯を敷くビュー: 奇数行は帯、偶数行は地。
+        // A view that lays bands: odd rows are bands, even rows are the ground.
         assert_eq!(row_ground(Some(STRIPE), 1, BG), STRIPE);
         assert_eq!(row_ground(Some(STRIPE), 3, BG), STRIPE);
         assert_eq!(row_ground(Some(STRIPE), 0, BG), BG);
         assert_eq!(row_ground(Some(STRIPE), 2, BG), BG);
 
-        // 帯を敷かないビュー（設定オフ・グリッド・ツリー）はどの行も地。
+        // A view that lays no bands (setting off, grid, tree) has the ground on every row.
         for index in 0..4 {
             assert_eq!(row_ground(None, index, BG), BG, "index={index}");
         }
     }
 
-    /// グリッドの `EDIT` 高がラベルの行高に追随する（#1624）。
+    /// The grid `EDIT` height follows the label's line height (#1624).
     ///
-    /// 既定フォントでは詳細表示の行高（`ROW_HEIGHT`）側が効いて従来と同じ見た目のまま、
-    /// **ユーザーが大きいフォントを指定したときだけ行高が効く**。行高の項を落とす変異は
-    /// 「大きいフォント」の行で落ちる（既定フォントだけ見ていると気付けない）。
+    /// With the default font the Details row height (`ROW_HEIGHT`) side takes effect and it looks
+    /// the same as before, and **the line height takes effect only when the user specifies a large
+    /// font**. A mutation that drops the line-height term fails on the "large font" rows (it
+    /// cannot be noticed by looking at the default font alone).
     #[test]
     fn the_grid_edit_box_follows_the_label_line_height() {
-        // (DPI, ラベル行高, 期待, 説明)
+        // (DPI, label line height, expected, description)
         let cases: &[(u32, i32, i32, &str)] = &[
             (
                 96,
                 19,
                 ROW_HEIGHT,
-                "既定フォント（行高 19 < 20）は従来どおり行高 20",
+                "the default font (line height 19 < 20) gives line height 20 as before",
             ),
-            (96, 33, 33, "大きいフォントでは行高が効く"),
+            (96, 33, 33, "with a large font the line height takes effect"),
             (
                 144,
                 28,
                 30,
-                "144 DPI の既定フォント（28 < 30）はスケール後の行高",
+                "the 144 DPI default font (28 < 30) gives the scaled line height",
             ),
-            (144, 40, 40, "144 DPI でも大きいフォントは行高が効く"),
-            (96, 0, ROW_HEIGHT, "行高が測れなかった場合も潰れない"),
+            (144, 40, 40, "a large font takes effect at 144 DPI too"),
+            (96, 0, ROW_HEIGHT, "no collapse if line height unmeasured"),
         ];
         for (dpi, line_height, expected, why) in cases {
             assert_eq!(
                 grid_edit_height(*dpi, *line_height),
                 *expected,
-                "dpi={dpi} 行高={line_height}: {why}"
+                "dpi={dpi} line height={line_height}: {why}"
             );
         }
     }
 
-    /// 拡張子を除く basename の選択範囲（#899）。Explorer と同じく、拡張子の無い名前・
-    /// ディレクトリ・先頭ドットのみの名前は全選択になる。
+    /// The selection range of the basename without the extension (#899). As in Explorer, a name
+    /// without an extension, a directory, and a name with only a leading dot are fully selected.
     #[test]
     fn basename_selection_excludes_extension() {
-        // (名前, ディレクトリか, 期待する選択終端, 説明)
+        // (name, is a directory, expected selection end, description)
         let cases: &[(&str, bool, i32, &str)] = &[
-            ("readme.txt", false, 6, "拡張子の直前まで"),
-            ("archive.tar.gz", false, 11, "最後のドットまでが basename"),
-            ("Makefile", false, 8, "拡張子が無ければ全選択"),
-            (".gitignore", false, 10, "先頭ドットは拡張子ではない"),
-            ("src", true, 3, "ディレクトリは全選択"),
+            ("readme.txt", false, 6, "up to just before the extension"),
+            ("archive.tar.gz", false, 11, "basename: up to last dot"),
+            ("Makefile", false, 8, "no extension: all selected"),
+            (".gitignore", false, 10, "a leading dot is not an extension"),
+            ("src", true, 3, "a directory is fully selected"),
             (
                 "node_modules.bak",
                 true,
                 16,
-                "ドットがあってもディレクトリは全選択",
+                "a directory is fully selected even with a dot",
             ),
-            ("", false, 0, "空名は空選択"),
-            ("日本語の名前.txt", false, 6, "UTF-16 単位で数える"),
+            ("", false, 0, "an empty name gives an empty selection"),
+            ("日本語の名前.txt", false, 6, "counted in UTF-16 units"),
         ];
         for (name, is_dir, expected, why) in cases {
             assert_eq!(
@@ -943,95 +1030,97 @@ mod tests {
         }
     }
 
-    /// `F2` 再押下の選択巡回（#1453）。幹 → 拡張子 → 全体 → 幹 と一周し、**拡張子を持たない
-    /// 名前はどの段でも全体**（選び分ける対象が無い）。
+    /// The selection cycling of pressing `F2` again (#1453). It goes around once: stem →
+    /// extension → whole → stem, and **a name without an extension is the whole at every stage**
+    /// (there is nothing to choose between).
     ///
-    /// 拡張子の段が区切りのドットを含まないことも測る。含めてしまうと打ち換えで区切り自体が
-    /// 消え、`readme.txt` が `readmemd` になる。
+    /// It also measures that the extension stage does not include the separating dot. Including it
+    /// would make the separator itself vanish on retyping, turning `readme.txt` into `readmemd`.
     #[test]
     fn f2_cycles_the_selection_between_stem_extension_and_whole_name() {
-        /// (名前, ディレクトリか, 段, 期待する選択, 説明)
+        /// (name, is a directory, stage, expected selection, description)
         type Case = (&'static str, bool, u8, (i32, i32), &'static str);
         let cases: &[Case] = &[
-            ("readme.txt", false, 0, (0, 6), "0 段目は幹（開始時と同じ）"),
+            ("readme.txt", false, 0, (0, 6), "stage 0: stem, as at start"),
             (
                 "readme.txt",
                 false,
                 1,
                 (7, 10),
-                "1 段目は拡張子。ドットは含めない",
+                "stage 1 is the extension. The dot is not included",
             ),
-            ("readme.txt", false, 2, (0, 10), "2 段目は全体"),
-            ("readme.txt", false, 3, (0, 6), "3 段目で幹へ戻る"),
+            ("readme.txt", false, 2, (0, 10), "stage 2 is the whole"),
+            ("readme.txt", false, 3, (0, 6), "stage 3: back to the stem"),
             (
                 "archive.tar.gz",
                 false,
                 1,
                 (12, 14),
-                "拡張子は最後のドットから後ろだけ",
+                "the extension is only what follows the last dot",
             ),
-            ("Makefile", false, 1, (0, 8), "拡張子が無ければ常に全体"),
-            ("Makefile", false, 2, (0, 8), "段を進めても全体のまま"),
+            ("Makefile", false, 1, (0, 8), "whole if no extension"),
+            ("Makefile", false, 2, (0, 8), "stays whole as stages go on"),
             (
                 ".gitignore",
                 false,
                 1,
                 (0, 10),
-                "先頭ドットは拡張子ではないので全体",
+                "a leading dot is not an extension, so the whole",
             ),
-            ("src", true, 1, (0, 3), "ディレクトリは全体"),
+            ("src", true, 1, (0, 3), "a directory is the whole"),
             (
                 "node_modules.bak",
                 true,
                 1,
                 (0, 16),
-                "ドットがあってもディレクトリは全体",
+                "a directory is the whole even with a dot",
             ),
             (
                 "日本語の名前.txt",
                 false,
                 1,
                 (7, 10),
-                "UTF-16 単位で数える（EM_SETSEL の添字）",
+                "counted in UTF-16 units (the offsets of EM_SETSEL)",
             ),
         ];
         for (name, is_dir, step, expected, why) in cases {
             assert_eq!(
                 selection_cycle(name, *is_dir, *step),
                 *expected,
-                "{name:?} (dir={is_dir}) 段={step}: {why}"
+                "{name:?} (dir={is_dir}) stage={step}: {why}"
             );
         }
     }
 
-    /// `Tab` / `Shift+Tab` の移動先（#1453）。**端で折り返さず**、`..` は飛ばす。
+    /// The destination of `Tab` / `Shift+Tab` (#1453). **It does not wrap at the edges**, and `..`
+    /// is skipped.
     ///
-    /// 折り返すと一覧の末尾で押し続けたとき一巡して既に打ち換えた行へ戻る。`..` は
-    /// [`super::begin`] が編集を拒む行なので、そこへ移すと「編集が始まらないまま終わる」空振りに
-    /// なる。
+    /// Wrapping would, when held at the end of the list, go around once and return to a row
+    /// already retyped. `..` is a row that [`super::begin`] refuses to edit, so moving there would
+    /// end in a miss where "editing never starts".
     #[test]
     fn tab_moves_to_the_neighbouring_row_without_wrapping() {
-        /// (行数, 現在行, 前進か, 先頭が `..` か, 期待, 説明)
+        /// (row count, current row, forward, whether the head is `..`, expected, description)
         type Case = (usize, usize, bool, bool, Option<usize>, &'static str);
         let cases: &[Case] = &[
-            (3, 0, true, false, Some(1), "Tab は次の行へ"),
+            (3, 0, true, false, Some(1), "Tab goes to the next row"),
             (
                 3,
                 2,
                 true,
                 false,
                 None,
-                "末尾から先へは進まない（折り返さない）",
+                "does not advance past the end (no wrapping)",
             ),
-            (3, 2, false, false, Some(1), "Shift+Tab は前の行へ"),
-            (3, 0, false, false, None, "先頭より前へは戻らない"),
+            (3, 2, false, false, Some(1), "Shift+Tab: previous row"),
+            (3, 0, false, false, None, "does not go back before the head"),
             (
                 3,
                 1,
                 false,
                 true,
                 None,
-                "先頭が `..` なら Shift+Tab は行き止まり（`..` は改名できない）",
+                "if the head is `..`, Shift+Tab is a dead end (`..` cannot be renamed)",
             ),
             (
                 3,
@@ -1039,10 +1128,10 @@ mod tests {
                 false,
                 true,
                 Some(1),
-                "`..` でない行へ戻るのは妨げない",
+                "going back to a row that is not `..` is not hindered",
             ),
-            (1, 0, true, false, None, "1 行しかなければ移らない"),
-            (0, 0, true, false, None, "空の一覧では移らない"),
+            (1, 0, true, false, None, "no move with only 1 row"),
+            (0, 0, true, false, None, "does not move in an empty list"),
         ];
         for (count, current, forward, first_is_parent, expected, why) in cases {
             assert_eq!(
@@ -1053,59 +1142,62 @@ mod tests {
         }
     }
 
-    /// 続行先を「今開く」か「親へ預ける」かの振り分け（#1453）。
+    /// The dispatch of the continuation target into "open now" or "entrust to the parent"
+    /// (#1453).
     ///
-    /// **改名を投げるかどうか**だけで決まる。投げるなら完了後の再列挙がモデルを作り直して
-    /// インライン編集を畳むので、ここで開いた編集は残らない。2 つのアームを入れ替える変異は
-    /// 両方の行で落ちる。
+    /// It is decided by **whether a rename is issued** alone. If it is, the re-enumeration after
+    /// completion rebuilds the model and collapses the inline editing, so an edit opened here does
+    /// not remain. A mutation that swaps the two arms fails on both rows.
     #[test]
     fn tab_defers_the_next_edit_only_when_a_rename_is_submitted() {
         assert_eq!(
             advance_plan(false, Some(4)),
             AdvancePlan::Now(4),
-            "改名を投げないなら一覧は動かないので、その場で次の行を開く"
+            "if no rename is issued the list does not move, so the next row is opened on the spot"
         );
         assert_eq!(
             advance_plan(true, Some(4)),
             AdvancePlan::Deferred(4),
-            "改名を投げるなら親へ預けて一覧が落ち着くのを待つ（親が名前とパスへ解決する）"
+            "if a rename is issued, it is entrusted to the parent to wait for the list to settle (the parent resolves it into a name and a path)"
         );
         assert_eq!(
             advance_plan(true, None),
             AdvancePlan::None,
-            "移動先が無ければ（端・ツリー）続行しない"
+            "if there is no destination (edge, tree), it does not continue"
         );
         assert_eq!(advance_plan(false, None), AdvancePlan::None);
     }
 
-    /// 畳んでいる最中の EDIT に届いた `WM_KILLFOCUS` は捨てる（#1453）。
+    /// A `WM_KILLFOCUS` that reached an EDIT in the middle of collapsing is discarded (#1453).
     ///
-    /// これが無いと `Tab` の続行が壊れる: `finish` の `SetFocus`（ビューへ戻す）で旧 EDIT が
-    /// 確定要求をもう 1 通積み、その滞留分が**直後に開いた次の EDIT**を閉じる。実機では開いた
-    /// 約 7ms 後に消えていた。`active` を見ない変異（＝常に `to_window` だけで決める）は
-    /// 1 行目で落ちる。
+    /// Without it, the `Tab` continuation breaks: with the `SetFocus` of `finish` (returning it to
+    /// the view), the old EDIT queues one more commit request, and that stuck request closes **the
+    /// next EDIT opened right after**. On a real machine it vanished about 7ms after opening. A
+    /// mutation that does not look at `active` (= always decides by `to_window` alone) fails on
+    /// the 1st row.
     #[test]
     fn a_kill_focus_on_an_already_finishing_edit_is_ignored() {
-        // (まだ編集中の EDIT か, フォーカスの移動先があるか, 期待, 説明)
+        // (whether it is the EDIT still being edited, whether there is a focus destination,
+        // expected, description)
         let cases: &[(bool, bool, FocusLoss, &str)] = &[
             (
                 false,
                 true,
                 FocusLoss::Ignore,
-                "畳み始めた EDIT の分は捨てる（次の編集を閉じさせない）",
+                "what reached an EDIT that started collapsing is discarded (the next edit is not closed)",
             ),
-            (false, false, FocusLoss::Ignore, "非アクティブ化でも同じ"),
+            (false, false, FocusLoss::Ignore, "the same on deactivation"),
             (
                 true,
                 true,
                 FocusLoss::Commit,
-                "アプリ内の他コントロールへ移ったら確定",
+                "commit when the focus moved to another control inside the app",
             ),
             (
                 true,
                 false,
                 FocusLoss::Park,
-                "別アプリへ切り替わっただけなら編集を続ける",
+                "editing continues if the app merely switched to another app",
             ),
         ];
         for (active, to_window, expected, why) in cases {

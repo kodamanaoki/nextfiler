@@ -1,18 +1,22 @@
-//! 選択ローカルパス群からシェル製オブジェクト（`IDataObject` / `IContextMenu` 等）を得る共有ヘルパー。
-//! 対象の親フォルダーが揃っているかで 2 つの経路を使い分ける。
+//! Shared helpers that obtain shell-made objects (`IDataObject` / `IContextMenu`, etc.) from the
+//! selected local paths. Two routes are used depending on whether the parent folders of the
+//! targets are the same.
 //!
-//! - [`shell_ui_object_of`]（**同一フォルダー内前提**）: 親フォルダーの `IShellFolder` へバインドし、
-//!   子（単一階層）の相対 PIDL 群を `GetUIObjectOf` へ渡す Explorer と同じ手順。ファイルマネージャの
-//!   ドラッグ元・右クリック対象は常にアクティブペインの現在ディレクトリ＝単一の親フォルダーのため、
-//!   ドラッグ元（#589, [`super::drag_source`]）とシェルコンテキストメニュー（#797,
-//!   [`super::shell_context_menu`]）がこれを共有する。
-//! - [`shell_data_object_of`]（**親が揃っていなくてよい**）: 絶対 PIDL 群から `IShellItemArray` を作り
-//!   `BindToHandler(BHID_DataObject)` でデータオブジェクトを得る。`pinned://` 一覧のように別々の親の
-//!   項目を複数選択し得るクリップボード投入（#872, [`super::clipboard`]）が使う。
+//! - [`shell_ui_object_of`] (**assumes the same folder**): the same procedure as Explorer — bind to
+//!   the `IShellFolder` of the parent folder and pass the relative PIDLs of the children (single
+//!   level) to `GetUIObjectOf`. The drag source and right-click target of a file manager are
+//!   always the current directory of the active pane = a single parent folder, so the drag source
+//!   (#589, [`super::drag_source`]) and the shell context menu (#797,
+//!   [`super::shell_context_menu`]) share it.
+//! - [`shell_data_object_of`] (**the parents need not be the same**): creates an
+//!   `IShellItemArray` from absolute PIDLs and obtains the data object with
+//!   `BindToHandler(BHID_DataObject)`. It is used by clipboard placement (#872,
+//!   [`super::clipboard`]), where items of different parents may be multi-selected, as in a
+//!   `pinned://` listing.
 //!
-//! 逆方向（データオブジェクト → パス群）の [`hdrop_paths`] もここに置く。外部ドロップ
-//! （#588, [`super::external_drop_target`]）とクリップボードからの貼り付け（#873,
-//! [`super::clipboard`]）が同じ抽出を使う。
+//! [`hdrop_paths`] for the opposite direction (data object → paths) is also placed here. The
+//! external drop (#588, [`super::external_drop_target`]) and pasting from the clipboard (#873,
+//! [`super::clipboard`]) use the same extraction.
 
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -28,15 +32,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Interface, PCWSTR};
 
-/// `IDataObject` から `CF_HDROP` のローカルパス群を取り出す。非ファイルドラッグや取得失敗は空。
+/// Extracts the local paths of `CF_HDROP` from an `IDataObject`. A non-file drag or a failure to
+/// obtain yields empty.
 ///
-/// 外部ドロップ（#588）とクリップボードからの貼り付け（#873）が共有する。どちらも入口が
-/// `IDataObject`（前者は `IDropTarget::DragEnter` の引数、後者は `OleGetClipboard` の戻り）と
-/// いうだけで、以降の扱いは同じ。
+/// Shared by the external drop (#588) and pasting from the clipboard (#873). The only difference is
+/// that the entry point is an `IDataObject` (the argument of `IDropTarget::DragEnter` for the
+/// former, the return of `OleGetClipboard` for the latter); the handling after that is the same.
 ///
 /// # Safety
 ///
-/// COM 初期化済みスレッド（本アプリのメイン UI スレッド）から呼ぶこと。
+/// Call from a COM-initialized thread (the main UI thread of this app).
 pub(crate) unsafe fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
     let fmt = FORMATETC {
         cfFormat: CF_HDROP.0,
@@ -55,15 +60,17 @@ pub(crate) unsafe fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
     }
 }
 
-/// `HDROP`（`DROPFILES` ヘッダ＋NUL 区切り・二重 NUL 終端のパス列）からパス群を取り出す。
+/// Extracts the paths from an `HDROP` (a `DROPFILES` header + a NUL-separated,
+/// double-NUL-terminated path list).
 ///
-/// [`hdrop_paths`] から解放責務（`GetData` / `ReleaseStgMedium`）を除いた解析部分。長さは項目ごとに
-/// `DragQueryFileW` へ問い合わせて確保するため、`MAX_PATH` 超のパスも切り詰めない。
+/// The parsing part of [`hdrop_paths`], minus the responsibility of releasing (`GetData` /
+/// `ReleaseStgMedium`). The length is queried per item with `DragQueryFileW` to allocate, so paths
+/// longer than `MAX_PATH` are not truncated either.
 ///
 /// # Safety
 ///
-/// `hdrop` は有効な `DROPFILES` バッファ（`GetData` の戻り、または `GlobalAlloc` で組んだもの）を
-/// 指すこと。本関数は解放しない。
+/// `hdrop` must point to a valid `DROPFILES` buffer (the return of `GetData`, or one built with
+/// `GlobalAlloc`). This function does not free it.
 pub(crate) unsafe fn paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
     unsafe {
         let count = DragQueryFileW(hdrop, u32::MAX, None);
@@ -75,8 +82,8 @@ pub(crate) unsafe fn paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
             }
             let mut buf = vec![0u16; len as usize + 1];
             let written = DragQueryFileW(hdrop, i, Some(&mut buf));
-            // `String` を経由しない。Explorer が渡してくる名前は妥当な UTF-16 とは限らず、
-            // U+FFFD へ落ちたパスは実在しないものになる（#1563）。
+            // Do not go through `String`. A name that Explorer hands over is not necessarily valid
+            // UTF-16, and a path that collapsed to U+FFFD becomes one that does not exist (#1563).
             paths.push(PathBuf::from(std::ffi::OsString::from_wide(
                 &buf[..written as usize],
             )));
@@ -85,36 +92,38 @@ pub(crate) unsafe fn paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
     }
 }
 
-/// ワイド文字列（NUL 終端）へ変換する。
+/// Converts to a wide string (NUL-terminated).
 pub(crate) fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_wide().collect();
     v.push(0);
     v
 }
 
-/// 選択ローカルパス群から、**親フォルダーが揃っていなくても** シェル製 `IDataObject` を作る（#872）。
+/// Creates a shell-made `IDataObject` from the selected local paths, **even if the parent folders
+/// are not the same** (#872).
 ///
-/// 各パスの**絶対** PIDL から `SHCreateShellItemArrayFromIDLists` で `IShellItemArray` を作り、
-/// `BindToHandler(BHID_DataObject)` でデータオブジェクトを得る。単一の親へバインドする
-/// [`shell_ui_object_of`] と違い、`pinned://` 一覧のように別々の親にあるピンを複数選択した場合でも
-/// 1 つのデータオブジェクトへまとめられる。全パスが同一親のときも同じ結果（`CF_HDROP` /
-/// `Shell IDList Array` を備えたシェル標準のデータオブジェクト）になるため、クリップボード投入は
-/// こちらを使う（ドラッグ元 [`super::drag_source`] は Explorer と同一手順を保つため従来どおり
-/// [`shell_ui_object_of`]）。失敗時 `None`。
+/// Creates an `IShellItemArray` with `SHCreateShellItemArrayFromIDLists` from the **absolute**
+/// PIDL of each path, and obtains the data object with `BindToHandler(BHID_DataObject)`. Unlike
+/// [`shell_ui_object_of`], which binds to a single parent, even when pins in different parents are
+/// multi-selected, as in a `pinned://` listing, they can be gathered into one data object. When
+/// all paths have the same parent the result is the same too (the shell's standard data object
+/// with `CF_HDROP` / `Shell IDList Array`), so clipboard placement uses this one (the drag source
+/// [`super::drag_source`] keeps [`shell_ui_object_of`] as before to keep the same procedure as
+/// Explorer). `None` on failure.
 ///
-/// なお `SHCreateDataObject` に `pidlFolder = NULL` と絶対 PIDL を渡す形は使えない。`apidl` は
-/// `pidlFolder` からの**相対** PIDL 前提のため、エラーにはならないがファイル形式を一切持たない
-/// 空のデータオブジェクトができてしまう（実測: クリップボードに `CF_HDROP` が載らない）。
+/// Note that passing `pidlFolder = NULL` and absolute PIDLs to `SHCreateDataObject` does not work.
+/// `apidl` presumes PIDLs **relative** to `pidlFolder`, so it is not an error but yields an empty
+/// data object with no file formats at all (measured: `CF_HDROP` is not put on the clipboard).
 ///
 /// # Safety
 ///
-/// COM 初期化済みスレッド（本アプリのメイン UI スレッド）から呼ぶこと。
+/// Call from a COM-initialized thread (the main UI thread of this app).
 pub(crate) unsafe fn shell_data_object_of(paths: &[PathBuf]) -> Option<IDataObject> {
     if paths.is_empty() {
         return None;
     }
     unsafe {
-        // 絶対 PIDL を集める。1 つでも作れなければ全部解放して諦める。
+        // Collect the absolute PIDLs. If even one cannot be created, free them all and give up.
         let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
         let mut ok = true;
         for p in paths {
@@ -145,19 +154,21 @@ pub(crate) unsafe fn shell_data_object_of(paths: &[PathBuf]) -> Option<IDataObje
     }
 }
 
-/// 選択ローカルパス群（同一フォルダー内前提）から、その親フォルダーの `IShellFolder` 経由で
-/// 子 PIDL 群に対するシェル UI オブジェクト `T`（`IDataObject` / `IContextMenu` 等）を取得する。
-/// 失敗時 `None`。
+/// From the selected local paths (assumed to be in the same folder), obtains the shell UI object
+/// `T` (`IDataObject` / `IContextMenu`, etc.) for the child PIDLs via the `IShellFolder` of their
+/// parent folder. `None` on failure.
 ///
 /// # Safety
 ///
-/// COM 初期化済みスレッド（本アプリのメイン UI スレッド）から呼ぶこと。`SHGetDesktopFolder` /
-/// `BindToObject` / `ParseDisplayName` / `GetUIObjectOf` は COM を要求する。
+/// Call from a COM-initialized thread (the main UI thread of this app). `SHGetDesktopFolder` /
+/// `BindToObject` / `ParseDisplayName` / `GetUIObjectOf` require COM.
 pub(crate) unsafe fn shell_ui_object_of<T: Interface>(paths: &[PathBuf]) -> Option<T> {
     let parent = paths.first()?.parent()?;
-    // 本手順は「単一の親フォルダーへバインドし子は basename で解決する」前提のため、選択が複数の親に
-    // またがる場合（例: pinned:// の別々の親のピンを複数選択）は成立しない。先頭親に同名項目が
-    // あると選択外の項目へ解決され得るため、全パスが同一親であることを検証し、外れたら `None`。
+    // This procedure presumes "bind to a single parent folder and resolve the children by
+    // basename", so it does not hold when the selection spans several parents (e.g. multi-selecting
+    // pins of different parents in pinned://). An item of the same name in the first parent could
+    // be resolved to an item outside the selection, so verify that all paths have the same parent
+    // and return `None` if not.
     if !paths.iter().all(|p| p.parent() == Some(parent)) {
         return None;
     }
@@ -172,7 +183,7 @@ pub(crate) unsafe fn shell_ui_object_of<T: Interface>(paths: &[PathBuf]) -> Opti
         ILFree(Some(parent_pidl));
         let psf = bound.ok()?;
 
-        // 子（ファイル名・単一階層）の相対 PIDL を集める。
+        // Collect the relative PIDLs of the children (file name, single level).
         let mut child_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
         let mut ok = true;
         for p in paths {
@@ -226,9 +237,10 @@ pub(crate) mod tests {
     use windows::Win32::UI::Shell::DROPFILES;
     use windows::core::{BOOL, HRESULT, Ref, Result as WinResult, implement};
 
-    /// `DROPFILES` ヘッダ＋パス列（NUL 区切り・末尾は空文字列で終端＝二重 NUL）のバイト列を組む。
-    /// `wide=false` のときは `fWide=FALSE` の ANSI 列にする（`DragQueryFileW` はヘッダのこのフラグを
-    /// 見て解釈を切り替えるため、非 Explorer ソースが送る ANSI も同じ経路で扱える）。
+    /// Builds the bytes of a `DROPFILES` header + path list (NUL-separated, terminated by an empty
+    /// string at the end = double NUL). When `wide=false`, it makes an ANSI list with
+    /// `fWide=FALSE` (`DragQueryFileW` switches its interpretation by looking at this flag of the
+    /// header, so the ANSI sent by non-Explorer sources is handled by the same route).
     fn dropfiles_bytes(paths: &[&str], wide: bool) -> Vec<u8> {
         let header = DROPFILES {
             pFiles: std::mem::size_of::<DROPFILES>() as u32,
@@ -263,7 +275,7 @@ pub(crate) mod tests {
         buf
     }
 
-    /// バイト列を `HGLOBAL` へ載せる。所有権は呼び出し側。
+    /// Puts the bytes on an `HGLOBAL`. Ownership is the caller's.
     unsafe fn alloc_hglobal(bytes: &[u8]) -> HGLOBAL {
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).expect("GlobalAlloc");
@@ -275,7 +287,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `DROPFILES` バッファを載せた `HGLOBAL` を保持し、`Drop` で解放する。
+    /// Holds an `HGLOBAL` carrying a `DROPFILES` buffer and frees it in `Drop`.
     struct HDropBuffer(HGLOBAL);
 
     impl HDropBuffer {
@@ -296,7 +308,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// ワイド文字の `DROPFILES` を組んで解析し、文字列として取り出す。
+    /// Builds and parses a wide-character `DROPFILES`, and extracts the result as strings.
     fn parse_wide(paths: &[&str]) -> Vec<String> {
         let buf = HDropBuffer::new(paths, true);
         unsafe { paths_from_hdrop(buf.hdrop()) }
@@ -312,7 +324,8 @@ pub(crate) mod tests {
 
     #[test]
     fn multiple_paths_keep_order_and_spaces() {
-        // Explorer からの複数選択ドロップ。区切りは NUL なので空白入りパスも 1 項目のまま。
+        // A multi-selection drop from Explorer. The separator is NUL, so a path with spaces stays
+        // one item.
         let input = [
             r"C:\dir\a.txt",
             r"C:\dir\b b\c.txt",
@@ -323,21 +336,21 @@ pub(crate) mod tests {
 
     #[test]
     fn unicode_paths_survive_including_surrogate_pairs() {
-        // 日本語（BMP）とサロゲートペア（絵文字・UTF-16 で 2 単位）が混ざっても、長さ問い合わせは
-        // UTF-16 単位数で返るためバッファ確保が破綻しない。
+        // Even when Japanese (BMP) and surrogate pairs (emoji, 2 units in UTF-16) are mixed, the
+        // length query returns the number of UTF-16 units, so buffer allocation does not break.
         let input = [r"C:\フォルダー\日本語ファイル.txt", r"C:\dir\🐈🗂️.txt"];
         assert_eq!(parse_wide(&input), input.to_vec());
     }
 
     #[test]
     fn empty_list_yields_no_paths() {
-        // 非ファイルドラッグでも `CF_HDROP` 自体は空で載り得る。
+        // Even for a non-file drag, `CF_HDROP` itself may be carried as empty.
         assert!(parse_wide(&[]).is_empty());
     }
 
     #[test]
     fn long_path_is_not_truncated() {
-        // 長さは項目ごとに問い合わせて確保するため、MAX_PATH(260) 超でも切れない。
+        // The length is queried per item to allocate, so it is not cut even beyond MAX_PATH(260).
         let long = format!(r"\\?\C:\{}\file.txt", "a".repeat(300));
         assert_eq!(parse_wide(&[&long]), vec![long.clone()]);
         assert!(long.len() > 260);
@@ -345,7 +358,8 @@ pub(crate) mod tests {
 
     #[test]
     fn ansi_list_is_decoded() {
-        // `fWide=FALSE` のソース（ANSI）でも `DragQueryFileW` がワイドへ変換して返す。
+        // Even for a source with `fWide=FALSE` (ANSI), `DragQueryFileW` converts to wide and
+        // returns.
         let buf = HDropBuffer::new(&[r"C:\dir\a.txt", r"C:\dir\b.txt"], false);
         let paths = unsafe { paths_from_hdrop(buf.hdrop()) };
         assert_eq!(
@@ -357,9 +371,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// `CF_HDROP` を供給するテスト用データオブジェクト。`paths` が `None` なら `CF_HDROP` を持たない
-    /// ドラッグ（テキスト等）を模す。`GetData` は規約どおり呼び出しごとに新しい `HGLOBAL` を返し、
-    /// 所有権は受領側（`ReleaseStgMedium`）へ渡す。貼り付けの完了処理のテスト（#1433）も使う。
+    /// A test data object that supplies `CF_HDROP`. If `paths` is `None`, it imitates a drag
+    /// without `CF_HDROP` (text, etc.). `GetData` returns a new `HGLOBAL` on every call, as the
+    /// contract requires, and hands ownership to the receiver (`ReleaseStgMedium`). The test of the
+    /// completion handling of pasting (#1433) uses it too.
     #[implement(IDataObject)]
     pub(crate) struct HdropDataObject {
         pub(crate) paths: Option<Vec<String>>,
@@ -447,16 +462,17 @@ pub(crate) mod tests {
 
     #[test]
     fn hdrop_paths_is_empty_without_cf_hdrop() {
-        // テキストのみのドラッグ等。`GetData` の失敗は「パス無し」として扱い、呼び出し側の
-        // ドロップ判定（`external_drop_effect_at`）が不可を返す。
+        // A text-only drag, etc. A `GetData` failure is treated as "no paths", and the caller's
+        // drop decision (`external_drop_effect_at`) returns not-allowed.
         let data: IDataObject = HdropDataObject { paths: None }.into();
         assert!(unsafe { hdrop_paths(&data) }.is_empty());
     }
 
     #[test]
     fn hdrop_paths_can_be_read_repeatedly() {
-        // `GetData` は毎回新しいコピーを渡し `ReleaseStgMedium` で解放される契約。使い回しの
-        // データオブジェクト（`DragEnter` と `Drop` で 2 回引く）でも 2 回目が空にならない。
+        // The contract is that `GetData` hands over a new copy every time and it is freed with
+        // `ReleaseStgMedium`. Even a reused data object (pulled twice, at `DragEnter` and `Drop`)
+        // does not come up empty the second time.
         let data: IDataObject = HdropDataObject {
             paths: Some(vec![r"C:\dir\a.txt".into()]),
         }

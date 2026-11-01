@@ -1,46 +1,50 @@
-//! 選択項目を「クリップボードへ載せるテキスト」へ変換する純粋ロジック（#863）。
+//! Pure logic that converts the selected items into "the text to place on the clipboard"
+//! (#863).
 //!
-//! [`PathTextKind`] の 3 種（フルパス / 名前のみ / 親フォルダーのパス）ごとに、選択エントリ群を
-//! CRLF 区切りの 1 本の文字列へまとめる。**Win32 API を呼ばない**ため、全 FS バリアントを
-//! ユニットテストで検証できる（実際のクリップボード投入は
-//! [`set_clipboard_text`](super::set_clipboard_text)）。唯一 API を要する 8.3 短縮名だけは
-//! 解決関数を [`PathFormatter`] が外から受け取る（#1413）。`\\?\` 化に使う
-//! [`exact_path`](crate::infrastructure::win32_path::exact_path) は純粋な文字列変換なので
-//! そのまま呼ぶ。
+//! For each of the three kinds of [`PathTextKind`] (full path / name only / path of the parent
+//! folder), the selected entries are gathered into one CRLF-separated string. It **does not call
+//! any Win32 API**, so every FS variant can be verified by unit tests (the actual placing on the
+//! clipboard is [`set_clipboard_text`](super::set_clipboard_text)). Only the 8.3 short name needs
+//! an API, and its resolver function is received from outside by [`PathFormatter`] (#1413).
+//! [`exact_path`](crate::infrastructure::win32_path::exact_path), used for the `\\?\` form, is a
+//! pure string conversion and is called as it is.
 //!
-//! ## 文字列化の方針
+//! ## Policy for turning into a string
 //!
-//! 「貼り付け先で実際に使えること」を最優先し、FS の種類ごとに表現を変える。
+//! "Actually usable at the paste destination" comes first, so the representation changes per kind
+//! of FS.
 //!
-//! | バリアント | 出力 | 主な貼り付け先 |
+//! | Variant | Output | Main paste destination |
 //! |---|---|---|
-//! | ローカル / UNC | ネイティブ物理パス（`C:\dir\a.txt`） | Explorer・コマンドライン |
-//! | アーカイブ | `archive:///C:/a.zip!/dir/f.txt` | NextFiler のアドレスバー |
-//! | OneDrive / SharePoint / Dropbox | 保持している `https://…`（元々 webUrl） | ブラウザー・アドレスバー |
-//! | Google Drive | `https://drive.google.com/open?id=…` | ブラウザー |
-//! | Box | `https://app.box.com/{file,folder,web_link}/…` | ブラウザー |
-//! | WebDAV | `https://host/path`（`davs://` を素の HTTP(S) URL へ） | ブラウザー |
-//! | SFTP / FTP / FTPS | `sftp://user@host:22/path` 等のスキーム URL | NextFiler のアドレスバー |
+//! | Local / UNC | native physical path (`C:\dir\a.txt`) | Explorer, command line |
+//! | Archive | `archive:///C:/a.zip!/dir/f.txt` | NextFiler's address bar |
+//! | OneDrive / SharePoint / Dropbox | the held `https://…` (originally a webUrl) | browser, address bar |
+//! | Google Drive | `https://drive.google.com/open?id=…` | browser |
+//! | Box | `https://app.box.com/{file,folder,web_link}/…` | browser |
+//! | WebDAV | `https://host/path` (`davs://` turned into a plain HTTP(S) URL) | browser |
+//! | SFTP / FTP / FTPS | scheme URLs such as `sftp://user@host:22/path` | NextFiler's address bar |
 //!
-//! Google Drive と Box は ID から Web URL を**合成**するため、ブラウザーでは開けるが NextFiler の
-//! アドレスバーへは貼り戻せない（`https://drive.google.com/open?id=…` → `gdrive://` の復元には
-//! API 往復が要る）。逆にアーカイブと SFTP/FTP はブラウザーで開ける形式が存在しないため、
-//! アドレスバーへ貼り戻せる正規表現を採る。OneDrive / SharePoint / Dropbox は
-//! [`VirtualPath`] が保持している値がそもそも webUrl なので両立する。
+//! Google Drive and Box **synthesize** the Web URL from the ID, so it can be opened in a browser
+//! but cannot be pasted back into NextFiler's address bar (restoring `gdrive://` from
+//! `https://drive.google.com/open?id=…` needs an API round trip). Conversely, archives and
+//! SFTP/FTP have no format that a browser can open, so the canonical representation that can be
+//! pasted back into the address bar is adopted. For OneDrive / SharePoint / Dropbox, the value
+//! [`VirtualPath`] holds is already a webUrl, so both are satisfied.
 //!
-//! ## 種別は往復せず、列挙が運んでくる（#1873）
+//! ## The kind is carried by the enumeration, not fetched by a round trip (#1873)
 //!
-//! Box の一覧には `web_link`（ブックマーク）が並び、その Web URL は `/web_link/{id}` で、
-//! `/file/{id}` と取り違えると Box 内の 404 を指す。**ここで API 往復して訊く道は無い**
-//! ——`V` 押下から同期で走る UI スレッドの処理なので、複数選択なら 1 件ごとに往復すること
-//! になる（実行経路 `browser_url` が 1 往復を払えるのは、利用者が明示的に開いた 1 項目に
-//! 対する 1 要求だから）。
+//! A Box listing contains `web_link` (bookmarks), whose Web URL is `/web_link/{id}`, and mixing it
+//! up with `/file/{id}` points at a 404 inside Box. **There is no way to ask by an API round trip
+//! here** — this is processing that runs synchronously on the UI thread from the `V` press, so a
+//! multiple selection would mean one round trip per item (the execution route `browser_url` can
+//! afford one round trip because it is one request for the one item the user explicitly opened).
 //!
-//! そこで種別は列挙のときに一緒に運ぶ。`FileItem::subkind`
-//! （[`ItemSubkind`]）を [`SelectedEntry`] がそのまま持ち、[`BoxItemKind::from_item`] が
-//! URL の経路へ写す。**この射影は [`SelectedEntry::from_file_item`] 1 か所**で、呼び出し側
-//! （`file_operation_controller`）が組み立て直さないようにしてある——落とすと壊れるのが
-//! 「貼り付けたテキストが 404 を指す」という、テストを持たない側の症状だったため（#1859）。
+//! So the kind is carried along at enumeration time. [`SelectedEntry`] holds `FileItem::subkind`
+//! ([`ItemSubkind`]) as it is, and [`BoxItemKind::from_item`] maps it onto the URL route.
+//! **This projection is in exactly one place, [`SelectedEntry::from_file_item`]**, so that the
+//! caller (`file_operation_controller`) does not reassemble it — because what broke when it was
+//! dropped was the symptom "the pasted text points at a 404", on the side that has no test
+//! (#1859).
 
 use crate::application::navigator::row_location_of;
 use crate::domain::cloud_web_url::{
@@ -50,73 +54,84 @@ use crate::domain::file_system::{FileItem, ItemSubkind};
 use crate::domain::virtual_path::{VirtualPath, is_pseudo_root_path};
 use std::path::{Path, PathBuf};
 
-/// クリップボードへ載せるパステキストの種類（#863）。
+/// The kinds of path text to place on the clipboard (#863).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PathTextKind {
-    /// 項目自身のフルパス。
+    /// The full path of the item itself.
     Full,
-    /// 項目の名前のみ（拡張子を含む）。
+    /// Only the name of the item (including the extension).
     Name,
-    /// 項目が属するフォルダーのパス。
+    /// The path of the folder the item belongs to.
     Parent,
 }
 
-/// パス文字列の書式（#1413）。
+/// The format of the path string (#1413).
 ///
-/// [`PathTextKind`] が「**何を**出すか」なのに対し、こちらは「**どう綴るか**」。組み合わせるのは
-/// [`PathTextKind::Full`] だけで、名前 / 親フォルダーのパスは常に [`Native`](Self::Native)。
+/// Whereas [`PathTextKind`] is "**what** to output", this is "**how to spell it**". Only
+/// [`PathTextKind::Full`] is combined with it; the name / the path of the parent folder is always
+/// [`Native`](Self::Native).
 ///
-/// # 物理パス以外は基底表現のまま
+/// # Anything but a physical path stays in the base representation
 ///
-/// 区切りの入れ替え・`\\?\`・8.3 は **Windows のローカル / UNC パスにしか意味が無い**。
-/// クラウドの Web URL やアーカイブの正規 URL は形式を変えると壊れるだけなので、
-/// [`VirtualPath::Physical`] 以外では変換せず基底表現（モジュール冒頭の表）をそのまま出す。
-/// 唯一 [`Quoted`](Self::Quoted) だけは全 FS へ効く——空白を含む URL を貼るときにも要るため。
+/// Swapping separators, `\\?\` and 8.3 **only make sense for Windows local / UNC paths**. A
+/// cloud Web URL or an archive's canonical URL would only break if its form were changed, so
+/// anything other than [`VirtualPath::Physical`] is not converted and the base representation
+/// (the table at the top of the module) is output as it is. Only [`Quoted`](Self::Quoted)
+/// applies to every FS — it is also needed when pasting a URL that contains spaces.
 ///
-/// **行を落とさない**のは意図的で、混在選択（ローカル + クラウド）で「頼んだ形式にできない
-/// 項目だけ黙って消える」ほうが害が大きい。件数トーストは常に選択と一致する。
+/// **Not dropping rows** is intentional: in a mixed selection (local + cloud), "only the items
+/// that cannot take the requested format silently vanish" does more harm. The count toast always
+/// matches the selection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PathFormat {
-    /// そのまま（`C:\dir\a.txt`）。既存の「フルパスのコピー」（#863）の綴り。
+    /// As it is (`C:\dir\a.txt`). The spelling of the existing "copy full path" (#863).
     #[default]
     Native,
-    /// 二重引用符で囲む（`"C:\dir\a.txt"`）。空白を含むパスをコマンドラインへ貼る用。
+    /// Enclosed in double quotes (`"C:\dir\a.txt"`). For pasting a path that contains spaces into
+    /// a command line.
     ///
-    /// 名前に `"` を含む項目（ローカルでは作れないがクラウドでは作れる）でも**エスケープは
-    /// しない**。Windows のコマンドライン引数に `"` を含めるエスケープ規則はシェルごとに
-    /// 違い、ここで 1 つに決めると別のシェルでは壊れるため。
+    /// Even for an item whose name contains `"` (it cannot be created locally but can be in the
+    /// cloud), **no escaping is done**. The escaping rules for putting `"` in a Windows command
+    /// line argument differ from shell to shell, and fixing one here would break in other shells.
     Quoted,
-    /// 区切りをフォワードスラッシュへ（`C:/dir/a.txt`）。Git Bash・WSL・多くのツールが受ける。
+    /// Separators turned into forward slashes (`C:/dir/a.txt`). Accepted by Git Bash, WSL and many
+    /// tools.
     ForwardSlash,
-    /// 区切りを二重バックスラッシュへ（`C:\\dir\\a.txt`）。ソースコード / JSON への埋め込み用。
+    /// Separators turned into double backslashes (`C:\\dir\\a.txt`). For embedding in source code
+    /// / JSON.
     DoubleBackslash,
-    /// extended-length 形式（`\\?\C:\dir\a.txt` / `\\?\UNC\server\share\a.txt`）。
-    /// 変換は [`exact_path`](crate::infrastructure::win32_path::exact_path) が持つ
-    /// （二重付与しない・相対は触らない）。
+    /// The extended-length form (`\\?\C:\dir\a.txt` / `\\?\UNC\server\share\a.txt`).
+    /// The conversion is held by [`exact_path`](crate::infrastructure::win32_path::exact_path)
+    /// (it does not apply the prefix twice, and does not touch relative paths).
     Extended,
-    /// 8.3 短縮形式（`C:\PROGRA~1\a.txt`）。**唯一 Win32 API を要する**形式で、解決は
-    /// [`PathFormatter::short_name`] へ注入する。取得できなければその項目は
-    /// [`Native`](Self::Native) のまま出し、[`CopiedText::short_name_missing`] で数える。
+    /// The 8.3 short form (`C:\PROGRA~1\a.txt`). The **only form that needs a Win32 API**, and
+    /// the resolution is injected into [`PathFormatter::short_name`]. If it cannot be obtained,
+    /// the item is output as [`Native`](Self::Native) and counted in
+    /// [`CopiedText::short_name_missing`].
     Short83,
 }
 
-/// 8.3 短縮名の解決関数。実体は
-/// [`win32_path::short_path`](crate::infrastructure::win32_path::short_path) で、テストは
-/// スタブを渡す。取得できないとき（8.3 生成が無効なボリューム / 実在しないパス）は `None`。
+/// The resolver function for 8.3 short names. The real one is
+/// [`win32_path::short_path`](crate::infrastructure::win32_path::short_path), and tests pass a
+/// stub. `None` when it cannot be obtained (a volume with 8.3 generation disabled / a path that
+/// does not exist).
 pub type ShortNameResolver = fn(&Path) -> Option<PathBuf>;
 
-/// [`PathFormatter::native`] が持つ解決関数。[`PathFormat::Short83`] 以外からは呼ばれないので
-/// 到達しない（到達しても `None` で 8.3 を諦めるだけ）。
+/// The resolver function held by [`PathFormatter::native`]. It is not called from anything but
+/// [`PathFormat::Short83`], so it is unreachable (even if reached, it only gives up on 8.3 with
+/// `None`).
 fn no_short_name(_: &Path) -> Option<PathBuf> {
     None
 }
 
-/// 書式と、その適用に要る外部依存（8.3 の解決）を 1 つにまとめたもの（#1413）。
+/// A format together with the external dependency its application needs (the 8.3 resolution),
+/// bundled into one (#1413).
 ///
-/// 解決関数を [`build_text`] の引数に平置きせず束ねるのは、**8.3 以外の書式では使わない**
-/// 引数が常に見えていると、呼び出し側が「何か渡さないといけない」と考えて別の関数を
-/// 生やす誘因になるため。[`native`](Self::native) を既定として置き、8.3 を使う経路だけが
-/// 解決関数を意識する。
+/// The resolver function is bundled instead of laid flat as an argument of [`build_text`]
+/// because, if an argument **unused by every format but 8.3** were always visible, callers would
+/// think "something must be passed" and it would invite growing another function.
+/// [`native`](Self::native) is placed as the default, and only the route that uses 8.3 is aware
+/// of the resolver function.
 #[derive(Clone, Copy)]
 pub struct PathFormatter {
     format: PathFormat,
@@ -124,7 +139,7 @@ pub struct PathFormatter {
 }
 
 impl PathFormatter {
-    /// 変換しない書式（既存経路の既定）。
+    /// The format that does not convert (the default of the existing route).
     pub const fn native() -> Self {
         Self {
             format: PathFormat::Native,
@@ -132,18 +147,20 @@ impl PathFormatter {
         }
     }
 
-    /// 書式と 8.3 の解決関数を指定する。
+    /// Specifies the format and the 8.3 resolver function.
     pub const fn new(format: PathFormat, short_name: ShortNameResolver) -> Self {
         Self { format, short_name }
     }
 
-    /// 基底表現 `base`（[`path_text`] の出力）を書式へ写す。
+    /// Maps the base representation `base` (the output of [`path_text`]) onto the format.
     ///
-    /// 戻り値の `bool` は「8.3 を求められたのに取得できなかった」——呼び出し側が数えて
-    /// 利用者へ知らせる。物理パス以外で 8.3 を選んだ場合は**偽**（そもそも 8.3 が
-    /// 存在し得ない表現なので、取得の失敗として数えると常時警告になる）。
+    /// The `bool` in the return value means "8.3 was requested but could not be obtained" — the
+    /// caller counts it and tells the user. When 8.3 is chosen for something other than a physical
+    /// path, it is **false** (it is a representation in which 8.3 cannot exist in the first place,
+    /// so counting it as a failure to obtain would produce a constant warning).
     fn apply(&self, vpath: &VirtualPath, base: String) -> (String, bool) {
-        // 引用符だけは表現の種類に依らず効く（空白を含む URL にも要る）。
+        // Only the quotes apply regardless of the kind of representation (also needed for a URL
+        // that contains spaces).
         if self.format == PathFormat::Quoted {
             return (format!("\"{base}\""), false);
         }
@@ -151,7 +168,7 @@ impl PathFormatter {
             return (base, false);
         };
         match self.format {
-            // `Quoted` は上で処理済み（網羅のためだけにここへ並ぶ）。
+            // `Quoted` is already handled above (listed here only for exhaustiveness).
             PathFormat::Native | PathFormat::Quoted => (base, false),
             PathFormat::ForwardSlash => (base.replace('\\', "/"), false),
             PathFormat::DoubleBackslash => (base.replace('\\', "\\\\"), false),
@@ -169,35 +186,37 @@ impl PathFormatter {
     }
 }
 
-/// 1 選択エントリ。`path` は項目の位置、`name` は一覧に出ている**実名**、`is_dir` は
-/// フォルダーか。
+/// One selected entry. `path` is the item's location, `name` is the **real name** shown in the
+/// list, and `is_dir` tells whether it is a folder.
 ///
-/// `name` をパスから導かないのは、Google Drive / Box のパス末尾が ID（表示名が空のことがある）
-/// で、パス由来だと `0B1x…` のような ID が名前として出てしまうため。`is_dir` と `subkind` は
-/// Box の Web URL が種別ごとに別形式（`/file/{id}` / `/folder/{id}` / `/web_link/{id}`）な
-/// ことにだけ効く。
+/// `name` is not derived from the path because the end of a Google Drive / Box path is an ID (the
+/// display name may be empty), and if it came from the path, an ID such as `0B1x…` would come out
+/// as the name. `is_dir` and `subkind` only matter because the Box Web URL has a different form
+/// per kind (`/file/{id}` / `/folder/{id}` / `/web_link/{id}`).
 pub struct SelectedEntry {
     pub path: VirtualPath,
     pub name: String,
     pub is_dir: bool,
-    /// [`FileItem::subkind`] をそのまま。種別を知り得ない選択元（ツリーのノード＝常に
-    /// フォルダー）は `None`。
+    /// [`FileItem::subkind`] as it is. `None` for a selection source that cannot know the kind
+    /// (a tree node = always a folder).
     pub subkind: Option<ItemSubkind>,
 }
 
 impl SelectedEntry {
-    /// 一覧の選択（[`FileItem`]）を貼り付け用の 1 エントリへ射影する（#1873）。
+    /// Projects a selection of the list ([`FileItem`]) onto one entry for pasting (#1873).
     ///
-    /// **`FileItem` から落として良い情報をここで決める。** 呼び出し側で組み立てると、
-    /// 種別を運び忘れても壊れるのは「貼り付けたテキストのリンク先」だけで、コンパイラも
-    /// 既存のテストも黙る（#1859 で実際にそうなった）。
+    /// **What may be dropped from `FileItem` is decided here.** If the caller assembled it, then
+    /// even if it forgot to carry the kind, all that would break is "the link target of the
+    /// pasted text", while the compiler and the existing tests stay silent (that is what actually
+    /// happened in #1859).
     ///
-    /// `FileItem::path` は FS **境界パス**（SFTP の `/home/alice/a.txt`、書庫内の `sub/f.txt`）で、
-    /// そのスキーム・ホストを持たない。所在は一覧を表示しているカレント `current` から
-    /// [`row_location_of`] で組む（`from_string` で読むと `Physical` に化ける, #2434）。
+    /// `FileItem::path` is an FS **boundary path** (SFTP's `/home/alice/a.txt`, `sub/f.txt` inside
+    /// an archive) and has no scheme or host. The location is built with [`row_location_of`] from
+    /// the current location `current` that the list is showing (reading it with `from_string`
+    /// turns it into `Physical`, #2434).
     ///
-    /// `is_dir` は [`FileType::is_dir`]——`..`（`FileType::ParentDir`）も真になるが、
-    /// 呼び出し側の `get_selected_file_items` が先に除いているので届かない。
+    /// `is_dir` is [`FileType::is_dir`] — `..` (`FileType::ParentDir`) also becomes true, but the
+    /// caller's `get_selected_file_items` removes it first, so it never arrives.
     ///
     /// [`FileType::is_dir`]: crate::domain::file_system::FileType::is_dir
     pub fn from_file_item(item: FileItem, current: &VirtualPath) -> Self {
@@ -210,38 +229,42 @@ impl SelectedEntry {
     }
 }
 
-/// クリップボードへ載せる文字列と、実際にコピーした件数。
+/// The string to place on the clipboard, and the number actually copied.
 pub struct CopiedText {
-    /// クリップボードへ載せる CRLF 区切りの文字列。
+    /// The CRLF-separated string to place on the clipboard.
     pub text: String,
-    /// コピーした項目数（トーストの表示に使う）。`text` の改行を数え直すと、名前に改行を
-    /// 含む項目（クラウド FS では作れてしまう）や空文字の名前で件数が狂うため、行を組み立てた
-    /// 時点の数をそのまま持つ。
+    /// The number of copied items (used for the toast). Counting the line breaks of `text` again
+    /// would get the count wrong for an item whose name contains a line break (which can be
+    /// created on cloud FSs) or for an empty name, so the number at the time the lines were
+    /// assembled is kept as it is.
     pub count: usize,
-    /// [`PathFormat::Short83`] を求められたのに短縮名を取得できず、元のパスのまま出した
-    /// 項目の数（#1413）。他の書式では常に 0。
+    /// The number of items for which [`PathFormat::Short83`] was requested but the short name
+    /// could not be obtained, so the original path was output (#1413). Always 0 for other
+    /// formats.
     ///
-    /// 呼び出し側はこれが 0 でないときだけ別の文言で知らせる。**黙って別の形式を貼るのが
-    /// 一番まずい**——利用者は 8.3 のつもりで受け取った文字列を、8.3 でしか通らない場所へ
-    /// 貼ろうとする。
+    /// The caller tells the user with a separate message only when this is not 0. **Silently
+    /// pasting a different format is the worst** — the user would try to paste a string they
+    /// received believing it to be 8.3 into a place that only accepts 8.3.
     pub short_name_missing: usize,
 }
 
-/// 選択エントリ群をクリップボード用の 1 本のテキストにする。
+/// Turns the selected entries into one text for the clipboard.
 ///
-/// 区切りは **CRLF**（Windows のテキスト貼り付け先に合わせる）、末尾改行は付けない（引用符の
-/// 有無は [`PathFormat`] 次第）。[`PathTextKind::Parent`] は順序を保ったまま重複を除く（同一フォルダー内の複数選択で
-/// 同じパスが並ぶのを避ける。`search://` の結果のように複数フォルダーへまたがる選択では
-/// 複数行になる）。親を持たない項目（ルート）は行を作らない。
+/// The separator is **CRLF** (to match Windows text paste destinations), and no trailing line
+/// break is added (whether there are quotes depends on [`PathFormat`]).
+/// [`PathTextKind::Parent`] removes duplicates while keeping the order (to avoid the same path
+/// appearing several times for a multiple selection inside one folder; for a selection that
+/// spans several folders, such as the result of `search://`, it becomes several lines). An item
+/// without a parent (a root) produces no line.
 ///
-/// パスとして出す 2 種（[`PathTextKind::Full`] / [`PathTextKind::Parent`]）は
-/// [`is_navigation_pseudo_path`] に当たる項目を飛ばす。名前は表示ラベルとして意味を持つので
-/// [`PathTextKind::Name`] は飛ばさない。
+/// The two kinds that output a path ([`PathTextKind::Full`] / [`PathTextKind::Parent`]) skip
+/// items that match [`is_navigation_pseudo_path`]. A name has meaning as a display label, so
+/// [`PathTextKind::Name`] does not skip them.
 ///
-/// 綴りは `formatter` が決める（#1413）。[`PathTextKind::Name`] は**書式の対象外**——名前は
-/// パスではないので、区切りの入れ替えも `\\?\` も 8.3 も意味を持たない。
+/// The spelling is decided by `formatter` (#1413). [`PathTextKind::Name`] is **outside the
+/// format** — a name is not a path, so swapping separators, `\\?\` and 8.3 have no meaning for it.
 ///
-/// 生成できる行が 1 つも無いときは `None`（呼び出し側はクリップボードを触らない）。
+/// `None` when no line can be produced (the caller does not touch the clipboard).
 pub fn build_text(
     entries: &[SelectedEntry],
     kind: PathTextKind,
@@ -264,7 +287,7 @@ pub fn build_text(
                 if let Some(parent) = entry.path.parent()
                     && !is_navigation_pseudo_path(&parent)
                 {
-                    // 親は必ずフォルダー（細分種別も持たない）。
+                    // A parent is always a folder (and has no subkind either).
                     let text = path_text(&parent, true, None);
                     if !lines.contains(&text) {
                         lines.push(text);
@@ -283,44 +306,49 @@ pub fn build_text(
     })
 }
 
-/// ツリーのナビゲーション階層専用の疑似パス（`drives://` / `cloud://` / `pinned://` /
-/// `onedrive-root://` / `sharepoint-root://` / `sharepoint-site://`）か。
+/// Whether it is a pseudo path used only for the tree's navigation hierarchy (`drives://` /
+/// `cloud://` / `pinned://` / `onedrive-root://` / `sharepoint-root://` /
+/// `sharepoint-site://`).
 ///
-/// [`VirtualPath::parent`] が返すのは**ファイルシステム上の親ではなくツリー階層の親**で、
-/// `C:\` の親は `drives://`、クラウドのサービスルートの親は `cloud://` になる（#656 のセクション
-/// 階層）。これらはセクション見出しであってパスではないため、貼り付けても使えない文字列が
-/// クリップボードへ入ってしまう。`V` / `Shift+V` を `Scope::Any` にしてツリー選択も対象にした
-/// 結果、ツリーで「ドライブ」等を選ぶだけで到達できるので、パスとして出す経路から除外する。
+/// What [`VirtualPath::parent`] returns is **the parent in the tree hierarchy, not the parent on
+/// the file system**: the parent of `C:\` is `drives://`, and the parent of a cloud service root
+/// is `cloud://` (the section hierarchy of #656). These are section headings, not paths, so a
+/// string that cannot be used even when pasted would end up on the clipboard. With `V` /
+/// `Shift+V` made `Scope::Any` so that the tree selection is also covered, it can be reached just
+/// by selecting "Drives" or the like in the tree, so they are excluded from the route that
+/// outputs paths.
 fn is_navigation_pseudo_path(vpath: &VirtualPath) -> bool {
     matches!(vpath, VirtualPath::Physical(p) if is_pseudo_root_path(p))
 }
 
-/// 1 つの [`VirtualPath`] を貼り付け用の文字列にする。`is_dir`（フォルダーか）と `subkind`
-/// （細分種別）は Box のみ使用。
+/// Turns one [`VirtualPath`] into a string for pasting. `is_dir` (whether it is a folder) and
+/// `subkind` (the subkind) are used by Box only.
 ///
-/// 方針はモジュール冒頭の表を参照。
+/// For the policy, see the table at the top of the module.
 pub fn path_text(vpath: &VirtualPath, is_dir: bool, subkind: Option<ItemSubkind>) -> String {
     match vpath {
-        // ローカル / UNC はネイティブ物理パス。Explorer やコマンドラインへそのまま貼れる形が
-        // 圧倒的に多い用途なので、`file:///C:/…` にはしない。ナビゲーション用の疑似パス
-        // （`pinned://` 等）はここへ来る前に [`build_text`] が弾く。
+        // Local / UNC is the native physical path. The overwhelmingly common use is a form that
+        // can be pasted as it is into Explorer or a command line, so it does not become
+        // `file:///C:/…`. A pseudo path for navigation (`pinned://` etc.) is rejected by
+        // [`build_text`] before it gets here.
         VirtualPath::Physical(p) => p.to_string_lossy().to_string(),
-        // アーカイブ内はネイティブ表記（`C:\a.zip\f.txt`）にすると存在しないパスになるため、
-        // アドレスバーへ貼り戻せる正規 URL を使う。
+        // Inside an archive, the native notation (`C:\a.zip\f.txt`) would be a path that does not
+        // exist, so the canonical URL that can be pasted back into the address bar is used.
         VirtualPath::Archive { .. } => vpath.to_canonical_url(),
-        // これらは VirtualPath が保持している値がそもそも webUrl。ブラウザーでもアドレスバーでも
-        // そのまま通る。
+        // For these, the value VirtualPath holds is already a webUrl. It works as it is in a
+        // browser and in the address bar alike.
         VirtualPath::OneDrive { url }
         | VirtualPath::SharePoint { url }
         | VirtualPath::Dropbox { url } => url.clone(),
         VirtualPath::GoogleDrive { segments } => google_drive_web_url(last_segment_id(segments)),
-        // 種別ごとに経路が違う（`/file` / `/folder` / `/web_link`）。ブックマークは列挙が
-        // 運んできた `subkind` でしか判別できない（#1873）。
+        // The route differs per kind (`/file` / `/folder` / `/web_link`). A bookmark can only be
+        // told apart by the `subkind` the enumeration carried (#1873).
         VirtualPath::Box { segments } => box_web_url(
             last_segment_id(segments),
             BoxItemKind::from_item(is_dir, subkind),
         ),
-        // WebDAV は中身が素の HTTP(S) なので、ブラウザーで開ける URL へ戻す。
+        // WebDAV is plain HTTP(S) underneath, so it is turned back into a URL that opens in a
+        // browser.
         VirtualPath::WebDav {
             host,
             port,
@@ -328,14 +356,15 @@ pub fn path_text(vpath: &VirtualPath, is_dir: bool, subkind: Option<ItemSubkind>
             secure,
             ..
         } => webdav_web_url(host, *port, path, *secure),
-        // SFTP / FTP / FTPS はブラウザーで開ける形式が無い。人間可読でアドレスバーへ貼り戻せる
-        // スキーム URL をそのまま使う。検索ロケーション（`search://`）も同様。
+        // SFTP / FTP / FTPS have no form that a browser can open. The human-readable scheme URL
+        // that can be pasted back into the address bar is used as it is. The same goes for a
+        // search location (`search://`).
         _ => vpath.address_bar_path(),
     }
 }
 
-/// ID チェーン（`(id, 表示名)` の並び）の末尾＝その項目自身の ID。空なら `""`
-/// （URL 合成側がサービスごとのルート扱いへ落とす）。
+/// The end of the ID chain (a sequence of `(id, display name)`) = the ID of the item itself.
+/// `""` if empty (the URL synthesis side falls back to treating it as the root of each service).
 fn last_segment_id(segments: &[(String, String)]) -> &str {
     segments.last().map(|(id, _)| id.as_str()).unwrap_or("")
 }
@@ -358,23 +387,24 @@ mod tests {
         entry(path, name, false)
     }
 
-    /// 生成テキストだけを見るテスト用ヘルパー（件数は個別に検証する）。
+    /// A test helper that looks only at the generated text (the count is verified separately).
     fn text(entries: &[SelectedEntry], kind: PathTextKind) -> String {
         build_text(entries, kind, &PathFormatter::native())
             .unwrap()
             .text
     }
 
-    /// 細分種別を持たない項目の [`path_text`]。Box 以外の FS は `subkind` を見ないので、
-    /// バリアントごとの表現を確かめるテストはこちらを使う（Box の 3 種別は
-    /// [`path_text`] を直に呼んで確かめる）。
+    /// [`path_text`] for an item without a subkind. FSs other than Box do not look at `subkind`,
+    /// so the tests that check the representation per variant use this (the three kinds of Box
+    /// are checked by calling [`path_text`] directly).
     fn item_text(vpath: &VirtualPath, is_dir: bool) -> String {
         path_text(vpath, is_dir, None)
     }
 
     #[test]
     fn local_paths_stay_native() {
-        // Explorer / コマンドラインへ貼る用途が主なので `file://` 化しない。
+        // The main use is pasting into Explorer / a command line, so it does not become
+        // `file://`.
         assert_eq!(
             item_text(
                 &VirtualPath::Physical(PathBuf::from("C:\\dir\\a.txt")),
@@ -382,7 +412,7 @@ mod tests {
             ),
             "C:\\dir\\a.txt"
         );
-        // UNC も物理表記のまま。
+        // UNC also stays in the physical notation.
         assert_eq!(
             item_text(
                 &VirtualPath::Physical(PathBuf::from("\\\\srv\\share\\f.txt")),
@@ -390,7 +420,7 @@ mod tests {
             ),
             "\\\\srv\\share\\f.txt"
         );
-        // ドライブルートは末尾の `\` を保つ（address_bar_path と違い加工しない）。
+        // A drive root keeps the trailing `\` (unlike address_bar_path, it is not processed).
         assert_eq!(
             item_text(&VirtualPath::Physical(PathBuf::from("C:\\")), true),
             "C:\\"
@@ -399,15 +429,21 @@ mod tests {
 
     #[test]
     fn archive_uses_canonical_url() {
-        // `C:\a.zip\dir\f.txt` は実在しないパスになるため、アドレスバーへ貼り戻せる URL を出す。
+        // `C:\a.zip\dir\f.txt` would be a path that does not exist, so a URL that can be pasted
+        // back into the address bar is output.
         let vp = VirtualPath::from_string("archive:///C:/a.zip!/dir/f.txt");
-        assert!(matches!(vp, VirtualPath::Archive { .. }), "前提: {:?}", vp);
+        assert!(
+            matches!(vp, VirtualPath::Archive { .. }),
+            "precondition: {:?}",
+            vp
+        );
         assert_eq!(item_text(&vp, false), "archive:///C:/a.zip!/dir/f.txt");
     }
 
     #[test]
     fn google_drive_becomes_browser_url() {
-        // 末尾セグメントの ID から `open?id=` を作る。ファイル / フォルダーの区別は要らない。
+        // `open?id=` is made from the ID of the last segment. No file / folder distinction is
+        // needed.
         let vp = VirtualPath::GoogleDrive {
             segments: vec![
                 ("root".into(), "Google Drive".into()),
@@ -419,7 +455,7 @@ mod tests {
             item_text(&vp, false),
             "https://drive.google.com/open?id=0B2y"
         );
-        // ルートは ID を持たないのでマイドライブの固定 URL。
+        // The root has no ID, so it is the fixed URL of My Drive.
         let root = VirtualPath::GoogleDrive {
             segments: vec![("root".into(), "Google Drive".into())],
         };
@@ -431,7 +467,7 @@ mod tests {
 
     #[test]
     fn box_web_url_distinguishes_file_and_folder() {
-        // Box の Web URL はファイルとフォルダーで経路が違うため is_dir で分ける。
+        // The Box Web URL has a different route for files and folders, so it is split by is_dir.
         let vp = VirtualPath::Box {
             segments: vec![
                 ("0".into(), "Box".into()),
@@ -440,16 +476,16 @@ mod tests {
         };
         assert_eq!(item_text(&vp, false), "https://app.box.com/file/123");
         assert_eq!(item_text(&vp, true), "https://app.box.com/folder/123");
-        // ルート（ID = 0）は is_dir に依らずフォルダー。
+        // The root (ID = 0) is a folder regardless of is_dir.
         let root = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
         assert_eq!(item_text(&root, false), "https://app.box.com/folder/0");
     }
 
-    /// ブックマーク（`web_link`）は 3 つ目の経路（#1873）。実測 2026-08-26（#1859）:
-    /// `/file/{web_link の id}` は Box 内の 404 で、`/web_link/{id}` は Box 側が参照先へ
-    /// リダイレクトする。
+    /// A bookmark (`web_link`) is the third route (#1873). Measured 2026-08-26 (#1859):
+    /// `/file/{id of the web_link}` is a 404 inside Box, while `/web_link/{id}` is redirected by
+    /// Box to the referenced target.
     #[test]
     fn box_bookmark_uses_web_link_route() {
         let vp = VirtualPath::Box {
@@ -462,15 +498,16 @@ mod tests {
             path_text(&vp, false, Some(ItemSubkind::Bookmark)),
             "https://app.box.com/web_link/48284096920"
         );
-        // 種別が届かなければ従来どおりファイル URL。**この違いが #1873 の症状そのもの**。
+        // If the kind does not arrive, it is the file URL as before. **This difference is the
+        // symptom of #1873 itself.**
         assert_eq!(
             path_text(&vp, false, None),
             "https://app.box.com/file/48284096920"
         );
     }
 
-    /// 選択行の射影で細分種別が落ちないこと（#1873）。ここが `None` に潰れると、URL の
-    /// 綴りだけが静かに 404 へ戻る。
+    /// The subkind is not dropped in the projection of a selected row (#1873). If it collapses to
+    /// `None` here, only the spelling of the URL quietly goes back to a 404.
     #[test]
     fn selected_entry_carries_subkind_from_the_listing() {
         use crate::domain::file_system::{FileItem, FileType};
@@ -492,7 +529,7 @@ mod tests {
             "https://app.box.com/web_link/48284096920"
         );
 
-        // 通常のファイルは種別を持たないまま（退行の見張り）。
+        // An ordinary file stays without a kind (a watch against regression).
         let plain = FileItem::new(
             "memo.txt".to_string(),
             PathBuf::from("box://123"),
@@ -528,8 +565,8 @@ mod tests {
         )
     }
 
-    /// 接続型 FS の行は境界パスを持つ。`from_string` で読むと Physical になり、貼り付けた
-    /// テキストからスキーム・ホスト・ポートが落ちる（#2434）。
+    /// A row of a connection file system has a boundary path. Reading it with `from_string` makes
+    /// it Physical, and the scheme, host and port drop out of the pasted text (#2434).
     #[test]
     fn from_file_item_on_sftp_keeps_scheme_host_port() {
         let current = VirtualPath::from_string("sftp://alice@host:22/home/alice");
@@ -541,7 +578,7 @@ mod tests {
         let full = text(std::slice::from_ref(&entry), PathTextKind::Full);
         assert!(full.starts_with("sftp://"), "{full}");
         assert!(full.contains("host"), "{full}");
-        // 親フォルダーのコピーも SFTP の URL になる。
+        // Copying the parent folder also gives an SFTP URL.
         let parent = text(&[entry], PathTextKind::Parent);
         assert!(parent.starts_with("sftp://"), "{parent}");
         assert!(parent.ends_with("/home/alice"), "{parent}");
@@ -561,7 +598,7 @@ mod tests {
 
     #[test]
     fn graph_and_dropbox_pass_through_their_web_url() {
-        // これらは VirtualPath が保持している値がそのまま webUrl。
+        // For these, the value VirtualPath holds is the webUrl as it is.
         let od = VirtualPath::OneDrive {
             url: "https://contoso-my.sharepoint.com/personal/u/Documents/r.xlsx".into(),
         };
@@ -577,7 +614,8 @@ mod tests {
 
     #[test]
     fn webdav_becomes_plain_http_url() {
-        // `davs://` はブラウザーが解釈できないので素の HTTPS へ。ユーザー名は落とす。
+        // A browser cannot interpret `davs://`, so it becomes plain HTTPS. The user name is
+        // dropped.
         let vp = VirtualPath::WebDav {
             host: "example.com".into(),
             port: 8443,
@@ -586,7 +624,7 @@ mod tests {
             secure: true,
         };
         assert_eq!(item_text(&vp, false), "https://example.com:8443/dav/f.txt");
-        // 既定ポートは省く。
+        // The default port is omitted.
         let default_https = VirtualPath::WebDav {
             host: "example.com".into(),
             port: 443,
@@ -598,7 +636,7 @@ mod tests {
             item_text(&default_https, false),
             "https://example.com/dav/f.txt"
         );
-        // 平文は http。
+        // Plain text is http.
         let plain = VirtualPath::WebDav {
             host: "example.com".into(),
             port: 80,
@@ -607,7 +645,8 @@ mod tests {
             secure: false,
         };
         assert_eq!(item_text(&plain, false), "http://example.com/dav/f.txt");
-        // path はデコード済みなので、URL として壊れないようセグメント単位で再エンコードする。
+        // path is already decoded, so it is re-encoded per segment so that it does not break as a
+        // URL.
         let spaced = VirtualPath::WebDav {
             host: "example.com".into(),
             port: 443,
@@ -623,7 +662,8 @@ mod tests {
 
     #[test]
     fn sftp_keeps_scheme_url() {
-        // ブラウザーで開ける形式が無いので、アドレスバーへ貼り戻せるスキーム URL のまま。
+        // There is no form a browser can open, so it stays the scheme URL that can be pasted back
+        // into the address bar.
         let vp = VirtualPath::Sftp {
             host: "example.com".into(),
             port: 22,
@@ -651,8 +691,8 @@ mod tests {
 
     #[test]
     fn count_is_line_count_not_derived_from_text() {
-        // 件数はテキストの改行から数え直さない。クラウド FS では名前に改行を含む項目を作れ、
-        // 数え直すと 2 件が 3 件に化ける。
+        // The count is not recounted from the line breaks of the text. On cloud FSs an item whose
+        // name contains a line break can be created, and recounting would turn 2 items into 3.
         let entries = vec![
             local("C:\\dir\\a.txt", "a\nb.txt"),
             local("C:\\dir\\c.txt", "c.txt"),
@@ -663,7 +703,7 @@ mod tests {
                 .count,
             2
         );
-        // 空の名前でも 1 件として数える（数え直すと 0 件になる）。
+        // Even an empty name is counted as 1 item (recounting would give 0).
         let empty_name = vec![local("C:\\dir\\a.txt", "")];
         assert_eq!(
             build_text(&empty_name, PathTextKind::Name, &PathFormatter::native())
@@ -671,7 +711,7 @@ mod tests {
                 .count,
             1
         );
-        // 親の重複除去後は「行数」＝実際にコピーしたフォルダー数。
+        // After deduplicating parents, "number of lines" = the number of folders actually copied.
         let same_dir = vec![
             local("C:\\dir\\a.txt", "a.txt"),
             local("C:\\dir\\b.txt", "b.txt"),
@@ -686,7 +726,7 @@ mod tests {
 
     #[test]
     fn name_uses_real_name_not_path_tail() {
-        // Google Drive のパス末尾は ID。一覧に出ている実名を使う。
+        // The end of a Google Drive path is an ID. The real name shown in the list is used.
         let entries = vec![SelectedEntry {
             path: VirtualPath::GoogleDrive {
                 segments: vec![
@@ -703,8 +743,8 @@ mod tests {
 
     #[test]
     fn parent_dedupes_preserving_order() {
-        // 同一フォルダー内の複数選択は 1 行。複数フォルダーにまたがる選択（search:// の結果等）は
-        // 出現順で複数行。
+        // A multiple selection inside one folder is 1 line. A selection that spans several folders
+        // (the result of search://, etc.) is several lines in order of appearance.
         let entries = vec![
             local("C:\\x\\a.txt", "a.txt"),
             local("C:\\y\\b.txt", "b.txt"),
@@ -715,7 +755,7 @@ mod tests {
 
     #[test]
     fn parent_of_google_drive_item_is_parent_folder_url() {
-        // 親は必ずフォルダーなので Box のような種別分岐の曖昧さが無い。
+        // A parent is always a folder, so there is no ambiguity of kind branching as with Box.
         let entries = vec![SelectedEntry {
             path: VirtualPath::GoogleDrive {
                 segments: vec![
@@ -736,8 +776,8 @@ mod tests {
 
     #[test]
     fn parent_of_drive_root_is_not_copied() {
-        // `VirtualPath::parent()` はツリー階層を返すため、`C:\` の親は `drives://`（セクション
-        // 見出し）。貼り付け先で使えないので行を作らない。
+        // `VirtualPath::parent()` returns the tree hierarchy, so the parent of `C:\` is `drives://`
+        // (a section heading). It cannot be used at the paste destination, so no line is made.
         let drive_root = vec![SelectedEntry {
             path: VirtualPath::Physical(PathBuf::from("C:\\")),
             name: "C:\\".into(),
@@ -748,14 +788,14 @@ mod tests {
             VirtualPath::Physical(PathBuf::from("C:\\"))
                 .parent()
                 .is_some(),
-            "前提: ドライブルートはツリー階層上の親を持つ"
+            "precondition: a drive root has a parent in the tree hierarchy"
         );
         assert!(build_text(&drive_root, PathTextKind::Parent, &PathFormatter::native()).is_none());
     }
 
     #[test]
     fn parent_of_cloud_service_root_is_not_copied() {
-        // クラウドのサービスルートの親も `cloud://` セクション。
+        // The parent of a cloud service root is also the `cloud://` section.
         let gdrive_root = vec![SelectedEntry {
             path: VirtualPath::GoogleDrive {
                 segments: vec![("root".into(), "Google Drive".into())],
@@ -796,8 +836,9 @@ mod tests {
 
     #[test]
     fn section_pseudo_root_itself_is_not_copied_as_path() {
-        // ツリーで「ドライブ」「クラウドドライブ」等のセクションを選んだ場合、その "パス" は
-        // 内部トークンなのでフルパスコピーの対象にしない。名前は表示ラベルとして意味を持つので残す。
+        // When a section such as "Drives" or "Cloud Drives" is selected in the tree, its "path" is
+        // an internal token, so it is not a target of the full path copy. A name has meaning as a
+        // display label, so it is kept.
         for pseudo in ["drives://", "cloud://", "pinned://", "onedrive-root://"] {
             let entries = vec![SelectedEntry {
                 path: VirtualPath::Physical(PathBuf::from(pseudo)),
@@ -807,7 +848,7 @@ mod tests {
             }];
             assert!(
                 build_text(&entries, PathTextKind::Full, &PathFormatter::native()).is_none(),
-                "{pseudo} がフルパスとしてコピーされている"
+                "{pseudo} was copied as a full path"
             );
             assert_eq!(text(&entries, PathTextKind::Name), "セクション");
         }
@@ -815,7 +856,8 @@ mod tests {
 
     #[test]
     fn pseudo_paths_are_skipped_without_dropping_real_ones() {
-        // 疑似パスと実パスが混在する選択では、実パスだけが残る（件数もその数になる）。
+        // In a selection that mixes pseudo paths and real paths, only the real paths remain (the
+        // count becomes that number too).
         let entries = vec![
             SelectedEntry {
                 path: VirtualPath::Physical(PathBuf::from("C:\\")),
@@ -836,29 +878,32 @@ mod tests {
         assert!(build_text(&[], PathTextKind::Parent, &PathFormatter::native()).is_none());
     }
 
-    // ===== 書式（#1413）=====
+    // ===== Formats (#1413) =====
 
-    /// 8.3 が常に引ける世界。短縮名は「セグメントを `~1` へ潰す」だけの見せかけで、
-    /// ここで確かめたいのは**解決結果がそのまま出ること**（実際の綴りは Win32 の担当）。
+    /// A world where 8.3 can always be looked up. The short name is a mere imitation that "squashes
+    /// segments into `~1`", and what is to be confirmed here is that **the resolution result comes
+    /// out as it is** (the actual spelling is Win32's business).
     fn short_ok(path: &Path) -> Option<PathBuf> {
         Some(PathBuf::from(
             path.to_string_lossy().replace("Program Files", "PROGRA~1"),
         ))
     }
 
-    /// 8.3 を引けない世界（生成が無効なボリューム / 実在しないパス）。
+    /// A world where 8.3 cannot be looked up (a volume with generation disabled / a path that does
+    /// not exist).
     fn short_unavailable(_: &Path) -> Option<PathBuf> {
         None
     }
 
     thread_local! {
-        /// [`short_recording`] が訊かれたパス。`ShortNameResolver` は捕捉を持てない素の関数
-        /// ポインターなので、記録はここへ置く（テストは 1 本ずつ別スレッドで走る）。
+        /// The paths [`short_recording`] was asked about. `ShortNameResolver` is a bare function
+        /// pointer that cannot hold a capture, so the record is placed here (each test runs on a
+        /// separate thread).
         static ASKED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// 「誰について訊かれたか」を記録する解決器。物理パス以外へ書式の適用経路が伸びていないかを
-    /// **直接**測るために使う。
+    /// A resolver that records "who was asked about". It is used to measure **directly** whether
+    /// the route that applies a format has extended to anything but physical paths.
     fn short_recording(path: &Path) -> Option<PathBuf> {
         ASKED.with(|a| a.borrow_mut().push(path.to_path_buf()));
         None
@@ -895,7 +940,8 @@ mod tests {
 
     #[test]
     fn quoting_wraps_every_representation() {
-        // 引用符だけは物理パス以外にも効く（空白を含む URL を貼るときに要る）。
+        // Only the quotes also apply to non-physical paths (needed when pasting a URL that contains
+        // spaces).
         let entries = [
             local("C:\\Program Files\\a.txt", "a.txt"),
             entry("sftp://user@host:22/srv/b.txt", "b.txt", false),
@@ -919,7 +965,8 @@ mod tests {
             ),
             "\\\\?\\UNC\\server\\share\\b.txt"
         );
-        // 既に verbatim なパスへ二重に付けない（変換は `exact_path` が持つ）。
+        // The prefix is not applied twice to a path that is already verbatim (the conversion is
+        // held by `exact_path`).
         assert_eq!(
             formatted_text(
                 &[local("\\\\?\\C:\\dir\\a.txt", "a.txt")],
@@ -939,11 +986,13 @@ mod tests {
         assert_eq!(copied.short_name_missing, 0);
     }
 
-    /// 短縮名を引けなかった項目は**元のパスのまま出し、数える**。
+    /// An item whose short name could not be looked up is **output as the original path and
+    /// counted**.
     ///
-    /// 行ごと落とすと件数トーストが選択と食い違い、黙って元のパスを出すと利用者は 8.3 の
-    /// つもりの文字列を 8.3 でしか通らない場所へ貼る。どちらでもない第 3 の振る舞いとして
-    /// 「出すが数える」を選んである。
+    /// Dropping the whole row would make the count toast disagree with the selection, and silently
+    /// outputting the original path would make the user paste a string they take for 8.3 into a
+    /// place that only accepts 8.3. As a third behavior that is neither, "output but count" was
+    /// chosen.
     #[test]
     fn short_form_falls_back_and_counts_what_it_could_not_resolve() {
         let entries = [
@@ -961,18 +1010,21 @@ mod tests {
         assert_eq!(copied.short_name_missing, 2);
     }
 
-    /// 書式の適用経路は**物理パスにしか伸びない**（#1413）。
+    /// The route that applies a format **extends only to physical paths** (#1413).
     ///
-    /// # なぜ出力の比較では測れないか
+    /// # Why it cannot be measured by comparing the output
     ///
-    /// 素直に「非物理の項目を各書式へ通しても文字列が変わらない」と書くと、**門番を外しても
-    /// 緑のまま**になる（実測: `let VirtualPath::Physical(path) = vpath else` を消して
-    /// 全項目を物理として扱っても、この形の検査は通った）。非物理の基底表現は URL なので
-    /// 置換する `\` を 1 つも含まず、絶対パスでもないため `exact_path` も素通りする——
-    /// **変換が噛む材料が無いだけ**で、門番が効いていることの証拠にならない。
+    /// Writing it naively as "passing non-physical items through each format does not change the
+    /// string" would **stay green even with the gatekeeper removed** (measured: even after
+    /// deleting `let VirtualPath::Physical(path) = vpath else` and treating every item as
+    /// physical, a check of this form passed). The base representation of a non-physical item is a
+    /// URL, so it contains no `\` to replace and is not an absolute path either, so `exact_path`
+    /// also passes it through — there is **merely nothing for the conversion to bite on**, which
+    /// is no evidence that the gatekeeper works.
     ///
-    /// そこで唯一「呼ばれたかどうか」が観測できる 8.3 の解決器で測る。門番を外すと
-    /// クラウドやアーカイブの項目についても解決器が訊かれ、この検査が落ちる。
+    /// So it is measured with the 8.3 resolver, the only thing for which "whether it was called"
+    /// can be observed. With the gatekeeper removed, the resolver is asked about cloud and archive
+    /// items too, and this check fails.
     #[test]
     fn the_format_pipeline_is_never_entered_for_non_physical_paths() {
         ASKED.with(|a| a.borrow_mut().clear());
@@ -993,19 +1045,23 @@ mod tests {
         assert_eq!(
             asked,
             vec![PathBuf::from("C:\\dir\\a.txt")],
-            "解決器へ渡ってよいのは物理パスだけ"
+            "only physical paths may be passed to the resolver"
         );
-        // 行は落とさない（混在選択で「その形式にできない項目だけ消える」ほうが害が大きい）。
+        // Rows are not dropped (in a mixed selection, "only the items that cannot take that format
+        // vanish" does more harm).
         assert_eq!(copied.count, 4);
-        // 8.3 が存在し得ない表現を「取れなかった」と数えると、クラウドを選んでいるだけで
-        // 毎回警告トーストが出る。数えるのは物理パスの失敗だけ。
+        // Counting a representation in which 8.3 cannot exist as "could not be obtained" would
+        // show a warning toast every time just for selecting the cloud. Only the failures of
+        // physical paths are counted.
         assert_eq!(copied.short_name_missing, 1);
     }
 
-    /// 非物理の表現は基底表現のまま出る（引用符を除く全書式）。
+    /// A non-physical representation comes out as the base representation (in every format except
+    /// the quotes).
     ///
-    /// 上の検査が「経路に入らない」ことを測るのに対し、こちらは**出てくる文字列**を固定する
-    /// 回帰の柵。単独では門番の有無を判別できない（理由は上のとおり）。
+    /// Whereas the check above measures that it "does not enter the route", this is a regression
+    /// fence that pins down **the string that comes out**. On its own it cannot tell whether the
+    /// gatekeeper is there (for the reason given above).
     #[test]
     fn non_physical_representations_are_left_alone() {
         let cases = [
@@ -1029,16 +1085,17 @@ mod tests {
                 assert_eq!(
                     formatted_text(&entries, format),
                     expected,
-                    "{input} を {format:?} で変換してはいけない"
+                    "{input} must not be converted by {format:?}"
                 );
             }
         }
     }
 
-    /// 名前 / 親フォルダーのパスは書式の対象外。
+    /// The name / the path of the parent folder is outside the format.
     ///
-    /// 名前はパスではないので綴りを替える意味が無く、親フォルダーのパスは書式違いの
-    /// コマンドを持たない（書式を渡せる形にはなっているので、無視することを固定する）。
+    /// A name is not a path, so changing its spelling is meaningless, and the path of the parent
+    /// folder has no commands per format (the shape does allow passing a format, so ignoring it is
+    /// pinned down).
     #[test]
     fn name_and_parent_ignore_the_format() {
         let entries = [local("C:\\dir\\a.txt", "a.txt")];
@@ -1057,7 +1114,8 @@ mod tests {
         );
     }
 
-    /// 既定の書式は既存の綴りを 1 文字も変えない（#863 の回帰防止）。
+    /// The default format does not change the existing spelling by even one character (guards
+    /// against regression of #863).
     #[test]
     fn the_native_format_matches_the_pre_existing_spelling() {
         let entries = [

@@ -218,6 +218,15 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 孤児 | orphan | `finish_action::Ledger` | A window destroyed while it was still processing; its remaining jobs can no longer be counted, so the finish action is withdrawn. |
 | 地色ベール | background-color veil | `inactive_dim_alpha` | The translucent layer that dims the inactive pane. |
 | 副キー | secondary key | | A later key of a multi-level sort, used when the earlier keys are equal. |
+| スプリングローディング | spring-loaded navigation | `SPRING_TIMER_ID` | Holding a drag over a folder until it opens: the tree expands the node (#590) and the list makes a *spring transition* into the folder (#902). |
+| ラバーバンド | rubber band | `item_list_view::rubber_band` | The rectangle dragged out from an empty part of the list; the items it intersects are selected and marked (#838). |
+| ハイライト選択 | highlighted selection | | The rows drawn as selected in the item view, as opposed to the marks (マーク, *mark*). |
+| 起点 / アンカー | anchor | `SelectionManager::anchor`, `SelectionManager::mark_anchor` | The fixed end of a range selection extended with `Shift` (`anchor`). The *mark anchor* (`mark_anchor`) is the stable ID of the row marked last, which *Mark range from last mark* uses as the start of its range (#1346). |
+| チェック集合 | check set | `SelectionManager::check_epoch` | The set of marked items held by the item view; its version (`check_epoch`) advances on every write. |
+| 表示段 / 梯子 | display tier / ladder | `Ladder` | One step of the view's size order that `Ctrl`+wheel moves along (Details → Medium → Large → Extra Large), and that order itself. |
+| 据え付け口 | install point | `install_metrics` | The single function through which new column metrics reach the item view, so that a change of columns is always noticed (#1829). |
+| 凍結ドラッグソース | frozen drag source | `FrozenDragSource` | The drag source kept unchanged after a spring transition replaced the list under it, so that the drop still carries the original items (#902). |
+| マークの控え | note of the marks | | The marks saved before a file operation (such as a drag) so that *Restore marks* can bring them back (#1394); a drag that carried nothing discards it (#2463). |
 | 島 | island | | An opaque surface laid on the Mica or Acrylic backdrop, such as the field of the breadcrumb and the address bar or a menu on its translucent backing (#2609). |
 | 隔離 | quarantine | `handler_session` | Refusing to run a preview handler (by CLSID) again while an earlier call of it has not come back, and showing the fallback instead. |
 | タブ列 | tab strip | | The row of tabs inside the tab bar, as opposed to the new-tab button and the chevron next to it. |

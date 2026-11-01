@@ -1,19 +1,24 @@
-//! `ItemListView` のマウスジェスチャ（#1436）。
+//! Mouse gestures of `ItemListView` (#1436).
 //!
-//! 右ボタンを押したまま動かした方向列（[`GestureTracker`]）を追い、離した時点の列に割り当てられた
-//! コマンドを実行する。方向列の認識とコマンドの解決は Win32 に依らない側（`domain::mouse_gesture` と
-//! `keyboard::binding`）が持ち、ここはキャプチャ・軌跡チップ・実行の投函だけを担う。
+//! Tracks the direction sequence ([`GestureTracker`]) of moving with the right button held down,
+//! and runs the command assigned to the sequence at the moment of release. Recognizing the
+//! direction sequence and resolving the command are held by the side that does not depend on Win32
+//! (`domain::mouse_gesture` and `keyboard::binding`); this file is responsible only for the
+//! capture, the trail chip and posting the run.
 //!
-//! ## 右ドラッグ（#590）との住み分け
+//! ## Division of labor with the right drag (#590)
 //!
-//! 押下位置がドラッグ候補の行なら、既定（`on_items = "drag"`）は従来どおり右ドラッグの保留
-//! （`DndState::rdrag`）へ入り、ジェスチャは始めない。余白・チェックボックス・展開 glyph・`..` で
-//! 押したときと、`on_items = "gesture"` で行の上を押したときだけここへ来る。
+//! If the press position is a drag candidate row, the default (`on_items = "drag"`) enters the
+//! pending state of the right drag (`DndState::rdrag`) as before and does not start a gesture. Only
+//! a press on the margin, the checkbox, the expand glyph or `..`, and a press on a row with
+//! `on_items = "gesture"`, come here.
 //!
-//! ## 1 画も成立しないまま離したとき
+//! ## Release without any stroke established
 //!
-//! 通常の右クリックとしてコンテキストメニューを出す。載せる座標は**押下点**（#1742 と同じ理由。
-//! 選択は押下時点の行に揃えてあるので、解放位置を載せると受け手の再ヒットテストが別の行を指しうる）。
+//! It is treated as an ordinary right click and shows the context menu. The coordinates attached
+//! are the **press point** (for the same reason as #1742. The selection is aligned to the row at
+//! the time of the press, so attaching the release position could make the receiver's re-hit-test
+//! point at a different row).
 
 use super::*;
 use crate::domain::mouse_gesture::{DEFAULT_STROKE_PX_96DPI, Gesture, GestureTracker};
@@ -22,39 +27,43 @@ use crate::presentation::components::info_tip::InfoTipContent;
 use crate::presentation::keyboard::binding;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_COMMAND};
 
-/// ジェスチャの追跡中の状態。`WM_RBUTTONDOWN` で立て、`WM_RBUTTONUP` / `WM_CAPTURECHANGED` で捨てる。
+/// The state while a gesture is being tracked. Set on `WM_RBUTTONDOWN`, discarded on
+/// `WM_RBUTTONUP` / `WM_CAPTURECHANGED`.
 pub(super) struct Pending {
     tracker: GestureTracker,
-    /// 押下点（スクリーン座標）。1 画も成立しなかったときのコンテキストメニューに載せる。
+    /// The press point (screen coordinates). Attached to the context menu when no stroke was
+    /// established.
     start: POINT,
-    /// 押下位置のドラッグ候補行（`on_items = "gesture"` で行の上を押したときだけ `Some`）。
-    /// 1 画も成立しなかったときは、右ドラッグ保留の解放と同じくこの行を単独選択する。
+    /// The drag candidate row at the press position (`Some` only when a row was pressed with
+    /// `on_items = "gesture"`). When no stroke was established, this row is selected alone, the
+    /// same as on the release of a pending right drag.
     grabbed: Option<usize>,
 }
 
 #[cfg(test)]
 impl Pending {
-    /// これまでに確定した方向列（テスト用）。
+    /// The direction sequence confirmed so far (for tests).
     pub(super) fn gesture_for_test(&self) -> &Gesture {
         self.tracker.gesture()
     }
 }
 
-/// 離したときに何をするか。
+/// What to do on release.
 #[derive(Debug, PartialEq)]
 pub(super) enum Release {
-    /// 割り当てられたコマンドを実行する。
+    /// Run the assigned command.
     Command(usize),
-    /// 方向列はあるが割り当てが無い。何もしない（メニューも出さない）。
+    /// There is a direction sequence but no assignment. Do nothing (no menu either).
     Unassigned,
-    /// 1 画も成立していない。通常の右クリックとして扱う。
+    /// No stroke was established. Treated as an ordinary right click.
     Click {
         start: POINT,
         grabbed: Option<usize>,
     },
 }
 
-/// 離した時点の方向列から、することを決める。`lookup` は方向列 → コマンド id。
+/// Decides what to do from the direction sequence at the moment of release. `lookup` maps a
+/// direction sequence to a command id.
 fn classify(pending: &Pending, lookup: impl Fn(&Gesture) -> Option<usize>) -> Release {
     if !pending.tracker.has_stroke() {
         return Release::Click {
@@ -68,22 +77,24 @@ fn classify(pending: &Pending, lookup: impl Fn(&Gesture) -> Option<usize>) -> Re
     }
 }
 
-/// 右ボタンの押下をどこへ回すか。
+/// Where to route a right-button press.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Press {
-    /// ジェスチャの追跡を始める。
+    /// Start tracking a gesture.
     Gesture,
-    /// 右ドラッグ（#590）の保留へ入る。
+    /// Enter the pending state of a right drag (#590).
     RightDrag,
-    /// どちらも始めない（従来どおり `DefWindowProc` が右クリックメニューを出す）。
+    /// Start neither (as before, `DefWindowProc` shows the right-click menu).
     Plain,
 }
 
-/// 押下の振り分け。`candidate` は押下位置がドラッグ候補の行か、`enabled` はジェスチャに
-/// 割り当てが 1 件でもあるか、`on_items` は `on_items = "gesture"` か。
+/// Dispatches a press. `candidate` is whether the press position is a drag candidate row,
+/// `enabled` is whether the gestures have even one assignment, and `on_items` is whether
+/// `on_items = "gesture"`.
 ///
-/// **行の上は既定で右ドラッグ**。ジェスチャを優先するのは `on_items = "gesture"` のときだけで、
-/// ここが崩れると既定設定のまま行の上の右ドラッグ（コピー/移動）が使えなくなる。
+/// **On a row, the default is the right drag.** The gesture takes priority only with
+/// `on_items = "gesture"`; if this breaks, the right drag on a row (copy / move) becomes unusable
+/// with the default settings.
 pub(super) fn route_press(candidate: bool, enabled: bool, on_items: bool) -> Press {
     match (candidate, enabled) {
         (true, true) if on_items => Press::Gesture,
@@ -93,7 +104,8 @@ pub(super) fn route_press(candidate: bool, enabled: bool, on_items: bool) -> Pre
     }
 }
 
-/// 設定から振り分けを決める（[`route_press`] の実引数を束縛表から引く）。
+/// Decides the dispatch from the settings (looks up the actual arguments of [`route_press`] in the
+/// binding table).
 pub(super) fn route_press_from_config(candidate: bool) -> Press {
     route_press(
         candidate,
@@ -102,16 +114,17 @@ pub(super) fn route_press_from_config(candidate: bool) -> Press {
     )
 }
 
-/// 押下を受けて追跡を始める。`start` はスクリーン座標。
+/// Starts tracking on a press. `start` is in screen coordinates.
 ///
-/// **キャプチャを先に取る**（タブバーと同じ作法）。状態を先に立てると、取得に伴う
-/// `WM_CAPTURECHANGED` がいま立てた状態を消しうる。
+/// **Take the capture first** (the same practice as the tab bar). If the state were set first, the
+/// `WM_CAPTURECHANGED` that comes with acquiring the capture could erase the state just set.
 pub(super) fn arm(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
     unsafe {
         SetCapture(hwnd);
     }
     if let Some(state) = unsafe { state_mut(hwnd) } {
-        // 行の上のインフォチップ（#896）は軌跡チップと同じ窓なので、表示待ちも含めて畳んでおく。
+        // The info tip over a row (#896) is the same window as the trail chip, so collapse it,
+        // including its show-wait.
         cancel_info_tip(hwnd, state);
         let stroke = DEFAULT_STROKE_PX_96DPI * state.dpi as i32 / 96;
         state.gesture = Some(Pending {
@@ -122,11 +135,12 @@ pub(super) fn arm(hwnd: HWND, start: POINT, grabbed: Option<usize>) {
     }
 }
 
-/// 追跡中の移動。`(x, y)` は `WM_MOUSEMOVE` のクライアント座標。方向が 1 つ増えたら軌跡チップを
-/// 更新する。
+/// A move while tracking. `(x, y)` is the client coordinates of `WM_MOUSEMOVE`. When one more
+/// direction is added, the trail chip is updated.
 ///
-/// 座標は `GetCursorPos` でなくメッセージから取る。押下点（`arm` の `start`）も同じくメッセージ
-/// 由来なので座標系が揃い、テストから `WM_MOUSEMOVE` を送って駆動できる。
+/// The coordinates are taken from the message, not from `GetCursorPos`. The press point (the
+/// `start` of `arm`) also comes from a message, so the coordinate systems agree, and a test can
+/// drive it by sending `WM_MOUSEMOVE`.
 pub(super) fn on_move(hwnd: HWND, x: i32, y: i32) {
     let mut cur = POINT { x, y };
     let _ = unsafe { ClientToScreen(hwnd, &mut cur) };
@@ -140,7 +154,7 @@ pub(super) fn on_move(hwnd: HWND, x: i32, y: i32) {
         return;
     }
     let content = tip_content(pending.tracker.gesture(), state.mode == ViewMode::Tree);
-    // ポップアップのオーナーはトップレベルウィンドウでなければならない（このビューは子窓）。
+    // The owner of the popup must be a top-level window (this view is a child window).
     let owner = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let (palette, dpi) = (state.tip_palette, state.dpi);
     state
@@ -148,7 +162,8 @@ pub(super) fn on_move(hwnd: HWND, x: i32, y: i32) {
         .show(owner, &content, None, palette, dpi, cur);
 }
 
-/// 軌跡チップの内容。1 行目に方向列（矢印）、2 行目に割り当てられたコマンド名。
+/// The content of the trail chip. The first line is the direction sequence (arrows), the second
+/// line the name of the assigned command.
 fn tip_content(gesture: &Gesture, tree: bool) -> InfoTipContent {
     let command = gesture_command_for(gesture, tree)
         .and_then(command_label)
@@ -159,15 +174,17 @@ fn tip_content(gesture: &Gesture, tree: bool) -> InfoTipContent {
     }
 }
 
-/// `gesture` に割り当てられたコマンドのうち、このビュー（ツリーか一覧か）で効くもの。
+/// Of the commands assigned to `gesture`, the one that applies in this view (tree or list).
 ///
-/// `[keybindings]` と同じく、一覧専用（[`Scope::List`]）のコマンドはツリーでは、ツリー専用は
-/// 一覧では引かない（キー操作で「一覧専用の操作はツリーでは何も起きない」のと揃える）。
+/// As with `[keybindings]`, a list-only ([`Scope::List`]) command is not looked up in the tree, and
+/// a tree-only one is not looked up in the list (to match the key operation, where "a list-only
+/// operation does nothing in the tree").
 fn gesture_command_for(gesture: &Gesture, tree: bool) -> Option<usize> {
     binding::gesture_command(gesture).filter(|&id| applies_in(id, tree))
 }
 
-/// コマンド `id` がこのビューで効くか。登録に無い id（ユーザー定義コマンドの名指し帯）は常に効く。
+/// Whether the command `id` applies in this view. An id not in the registry (the named band of
+/// user-defined commands) always applies.
 fn applies_in(id: usize, tree: bool) -> bool {
     match command_registry::by_id(id).map(|c| c.scope) {
         Some(Scope::List) => !tree,
@@ -176,7 +193,8 @@ fn applies_in(id: usize, tree: bool) -> bool {
     }
 }
 
-/// コマンド id の表示名。ユーザー定義コマンドの名指し帯（#1344）はエイリアスをそのまま出す。
+/// The display name of a command id. The named band of user-defined commands (#1344) shows the
+/// alias as it is.
 fn command_label(id: usize) -> Option<String> {
     if let Some(alias) = binding::user_command_alias(id) {
         return Some(alias);
@@ -184,10 +202,11 @@ fn command_label(id: usize) -> Option<String> {
     command_registry::by_id(id).map(|c| crate::infrastructure::i18n::tr(c.name_key))
 }
 
-/// `WM_RBUTTONUP` で追跡中なら終わらせ、することを返す。追跡していなければ `None`。
+/// If tracking at `WM_RBUTTONUP`, ends it and returns what to do. `None` if not tracking.
 ///
-/// 状態を**取り出してから**キャプチャを放す。`ReleaseCapture` は `WM_CAPTURECHANGED` を同期で
-/// 呼ぶので、先に放すとそちらの破棄が先に走り、ここで読む状態が消えている。
+/// Release the capture **after taking out** the state. `ReleaseCapture` calls `WM_CAPTURECHANGED`
+/// synchronously, so releasing first would run its discard first, and the state read here would
+/// already be gone.
 pub(super) fn finish(hwnd: HWND) -> Option<Release> {
     let pending = unsafe { state_mut(hwnd) }.and_then(|s| s.gesture.take())?;
     unsafe {
@@ -203,23 +222,26 @@ pub(super) fn finish(hwnd: HWND) -> Option<Release> {
     Some(classify(&pending, |g| gesture_command_for(g, tree)))
 }
 
-/// キャプチャを失った等で追跡を捨てる。追跡していたときだけ軌跡チップを隠す。
+/// Discards the tracking when the capture is lost, etc. Hides the trail chip only if it was being
+/// tracked.
 pub(super) fn cancel(state: &mut ViewState) {
     if state.gesture.take().is_some() {
         state.info_tip.hide();
     }
 }
 
-/// 割り当てられたコマンドを実行する。
+/// Runs the assigned command.
 ///
-/// **投函する**（`PostMessageW`）。いまはビューの `wnd_proc` の中で、メイン窓の `WindowState` を
-/// 握っていないが、コマンドは一覧の差し替え（戻る・上へ）でこのビュー自身のモデルを置き換える。
-/// 同期で送ると、この `WM_RBUTTONUP` 処理の途中でビュー状態が書き換わる。
+/// **Post it** (`PostMessageW`). Right now we are inside the view's `wnd_proc` and do not hold the
+/// main window's `WindowState`, but the command replaces this view's own model by swapping the list
+/// (back, up). Sending it synchronously would rewrite the view state in the middle of this
+/// `WM_RBUTTONUP` handling.
 ///
-/// **名指し帯の id（ユーザー定義コマンド、#1344）は投函する前にエイリアスへ解決する。** 帯の id は
-/// 実効表の版ごとの slot 番号で、投函から受信までの間に設定の OK で表が作り直されると、同じ番号が
-/// 別のエイリアスを指しうる（#1409。PR#2370 レビュー P2）。キー押下は同期で解決するので id のままで
-/// よく、後回しにするのはここだけ。
+/// **An id of the named band (user-defined commands, #1344) is resolved to the alias before
+/// posting.** The id of the band is the slot number per version of the effective table, and if the
+/// table is rebuilt by OK in the settings between the post and the receipt, the same number can
+/// point to a different alias (#1409. PR#2370 review P2). A key press is resolved synchronously, so
+/// the id can stay as it is; this is the only place that defers it.
 pub(super) fn run_command(hwnd: HWND, id: usize) {
     use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
@@ -234,15 +256,17 @@ pub(super) fn run_command(hwnd: HWND, id: usize) {
     }
 }
 
-/// 投函する形（[`run_command`] の判定部）。
+/// The form to post (the decision part of [`run_command`]).
 #[derive(Debug, PartialEq, Eq)]
 enum Posted {
-    /// 名指し帯の id を、投函の時点の表で解決したエイリアス。
+    /// The alias into which an id of the named band was resolved with the table at the time of the
+    /// post.
     Alias(String),
     Command(usize),
 }
 
-/// 名指し帯の id ならいまの表でエイリアスへ解決し、それ以外は id のまま運ぶ。
+/// An id of the named band is resolved to the alias with the current table; anything else is
+/// carried as the id.
 fn posted_form(id: usize, alias_of: impl Fn(usize) -> Option<String>) -> Posted {
     match alias_of(id) {
         Some(alias) => Posted::Alias(alias),
@@ -254,10 +278,11 @@ fn posted_form(id: usize, alias_of: impl Fn(usize) -> Option<String>) -> Posted 
 mod tests {
     use super::*;
 
-    /// 名指し帯の id は投函前にエイリアスへ解決される（#1409 / PR#2370 レビュー P2）。
+    /// An id of the named band is resolved to the alias before posting (#1409 / PR#2370 review P2).
     ///
-    /// 落ちるのは、帯の id をそのまま投函に載せたとき——受け取るまでに表が作り直されると、同じ
-    /// slot が別のエイリアスを指して別の外部プロセスが起動する。
+    /// It fails when the id of the band is put into the post as it is — if the table is rebuilt
+    /// before receipt, the same slot points to a different alias and a different external process
+    /// is launched.
     #[test]
     fn alias_band_ids_travel_as_aliases() {
         use crate::presentation::components::menu;
@@ -288,10 +313,11 @@ mod tests {
 
     #[test]
     fn press_on_row_defaults_to_right_drag() {
-        // 既定（on_items = "drag"）では行の上は右ドラッグ。ジェスチャが有効でも奪わない。
+        // By default (on_items = "drag"), a press on a row is a right drag. It is not taken away
+        // even if gestures are enabled.
         assert_eq!(route_press(true, true, false), Press::RightDrag);
         assert_eq!(route_press(true, false, false), Press::RightDrag);
-        // 割り当てが 1 件も無ければ on_items = "gesture" でも右ドラッグのまま。
+        // With no assignment at all, it stays a right drag even with on_items = "gesture".
         assert_eq!(route_press(true, false, true), Press::RightDrag);
         assert_eq!(route_press(true, true, true), Press::Gesture);
     }
@@ -308,17 +334,18 @@ mod tests {
         let list_only = command_registry::COMMANDS
             .iter()
             .find(|c| c.scope == Scope::List)
-            .expect("一覧専用コマンドが 1 つも無い");
+            .expect("there is no list-only command at all");
         assert!(applies_in(list_only.id, false));
         assert!(!applies_in(list_only.id, true));
-        // 名指し帯（登録に無い id）はどちらでも効く。
+        // The named band (an id not in the registry) applies in both.
         let alias = crate::presentation::components::menu::USER_ALIAS_CMD_FIRST;
         assert!(applies_in(alias, true));
     }
 
     #[test]
     fn release_without_stroke_is_a_click_at_press_point() {
-        // 閾値未満の移動だけで離した: コマンドの有無に関わらず右クリック扱い。
+        // Released after moves below the threshold only: treated as a right click whether or not a
+        // command exists.
         let p = pending(&[(10, 5)], Some(3));
         assert_eq!(
             classify(&p, |_| Some(42)),
@@ -341,7 +368,8 @@ mod tests {
 
     #[test]
     fn release_with_unassigned_gesture_does_nothing() {
-        // 1 画でも成立していればメニューには落ちない（ジェスチャを諦めたつもりでメニューが出ない）。
+        // If even one stroke was established, it does not fall back to the menu (so no menu appears
+        // when the user thinks they gave up the gesture).
         let p = pending(&[(0, 30)], None);
         assert_eq!(classify(&p, |_| None), Release::Unassigned);
     }

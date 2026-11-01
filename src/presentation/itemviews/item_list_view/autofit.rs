@@ -1,55 +1,67 @@
-//! 詳細表示の列幅オートフィット（#1499）。
+//! Column width autofit for the Details view (#1499).
 //!
-//! 列の内容（ヘッダーラベルと全行のセルテキスト）が収まる幅を求めて列へ適用する。入口は
-//! **列境界のダブルクリック**とヘッダー右クリックメニューの 2 つで、確定した幅は列ドラッグ
-//! （#834）と同じ経路——`ColumnState.widths` の上書き ＋ `pending_widths` ＋
-//! `ILVN_COLUMN_RESIZED`——で `ViewProperties.column_widths` へ保存される。
+//! Finds the width at which a column's content (the header label and the cell text of every row)
+//! fits and applies it to the column. There are two entry points, a **double-click on a column
+//! boundary** and the header right-click menu, and the width that is decided is saved to
+//! `ViewProperties.column_widths` through the same route as a column drag (#834) — the override of
+//! `ColumnState.widths` + `pending_widths` + `ILVN_COLUMN_RESIZED`.
 //!
-//! # 全件測ると止まる
+//! # Measuring every row stalls the UI
 //!
-//! 1 行 1 列の幅は `DrawTextW`（`DT_CALCRECT`）で測る。描く側と同じ関数でないと丸めが 1px
-//! ずれ、幅ぴったりに合わせたはずの末尾が `DT_END_ELLIPSIS` に食われる（#1470 と同じ理由）。
-//! ただしこれは 1 件 **≈24µs**（本ワークツリーの debug ビルド実測。日本語はフォントリンクを
-//! 通る）で、10 万件のフォルダーで全件測ると 2 秒級 UI が止まる。GDI 支配の処理は release でも
-//! 縮まない（#1688 の実測）ので、ビルドを変えても解決しない。
+//! The width of one cell is measured with `DrawTextW` (`DT_CALCRECT`). Unless it is the same
+//! function the drawing side uses, the rounding is off by 1 px, and the tail of a text that was
+//! supposed to be fitted exactly gets eaten by `DT_END_ELLIPSIS` (the same reason as #1470). But
+//! this costs **≈24µs** per item (measured on a debug build in this worktree; Japanese goes
+//! through font linking), so measuring every row of a folder with 100,000 items stalls the UI for
+//! seconds. Work dominated by GDI does not shrink even in release (measured in #1688), so changing
+//! the build does not solve it.
 //!
-//! そこで **GDI を使わない見積もりで候補を上位 [`SHORTLIST_LIMIT`] 件へ絞ってから実測**する。
-//! 件数がこの上限以下のフォルダーでは全行が候補に入るので**結果は全件実測と同じ**になり、
-//! 上限を超える一覧でだけ「見積もりの順位付けが上位 N 件を取り違えたら数 px 足りない」という
-//! 誤差が入りうる（そのとき起きるのは、その 1 行だけが従来どおり「…」で省略されること）。
-//! 上限は伏せずに仕様書（`docs/dev/specs/ui/listview.md`）へ書いてある。
+//! So **narrow the candidates to the top [`SHORTLIST_LIMIT`] with an estimate that does not use
+//! GDI, and only then measure them**. In a folder whose item count is at or below this limit every
+//! row becomes a candidate, so **the result is the same as measuring every row**, and only in a
+//! listing that exceeds the limit can an error creep in: "if the ranking by the estimate gets the
+//! top N wrong, the column is a few px short" (what happens then is that only that one row is
+//! abbreviated with "…" as before). The limit is written openly in the specification
+//! (`docs/dev/specs/ui/listview.md`).
 //!
-//! 見積もりは `GetCharWidth32W` で引いた **ASCII の実文字送り**と、それ以外を 1em
-//! （`tmHeight`）とみなした和。ASCII 名は実幅にごく近く、日本語名は全角 1em で数えられる。
+//! The estimate is the sum of the **real ASCII character advances** looked up with
+//! `GetCharWidth32W` and 1em (`tmHeight`) for everything else. An ASCII name comes very close to
+//! its real width, and a Japanese name is counted as full-width 1em per character.
 //!
-//! 合わせる相手は**そのとき一覧に載っている行**（フィルター後の可視集合）。ストリーミング列挙
-//! （#533）の途中なら、その時点までに届いた行に合う。押した瞬間の見た目に合わせるという意味で、
-//! これが素直な挙動になる。
+//! What it fits to is **the rows in the list at that moment** (the visible set after filtering).
+//! In the middle of a streaming enumeration (#533), it fits the rows that have arrived by then.
+//! In the sense of fitting what looked like that at the moment of the press, this is the natural
+//! behavior.
 //!
-//! # 常時オートフィット（#1829）
+//! # Always-on autofit (#1829)
 //!
-//! 設定 `[columns] auto_fit` が on のあいだは、上の 2 つの入口に加えて**内容や列構成が変わる
-//! たびに全列を合わせ直す**。追随すべき点は多い（列挙完了・ストリーミングの各バッチ・即時
-//! フィルター #642・可視カラム切替 #836・表示モード・DPI / テーマ再適用・ロケール切替・
-//! 非同期ロール解決の着地 #1105）ので、**入口を数えずに合流点で印を立てる**:
+//! While the setting `[columns] auto_fit` is on, in addition to the two entry points above, **all
+//! columns are refit every time the content or the column configuration changes**. There are many
+//! points to follow (enumeration completion, each batch of streaming, the instant filter #642,
+//! switching the visible columns #836, the display mode, DPI / theme re-application, a locale
+//! switch, the landing of asynchronous role resolution #1105), so **instead of counting entry
+//! points, set the mark at the merge points**:
 //!
-//! - 内容の変化 → [`super::sync_model_layout`]。モデルを触る 16 経路がすべてここを通る。
-//! - 列構成・ヘッダーラベルの変化 → [`super::relabel_headers`]。列を作り直す 6 経路と
-//!   ロケール切替がここを通る（通っていることは `the_column_metrics_have_a_single_install_point`
-//!   が走査で固定する）。
+//! - Content change → [`super::sync_model_layout`]. All 16 routes that touch the model pass
+//!   through here.
+//! - Change of the column configuration or the header labels → [`super::relabel_headers`]. The 6
+//!   routes that rebuild the columns and the locale switch pass through here (that they do is
+//!   pinned by a scan in `the_column_metrics_have_a_single_install_point`).
 //!
-//! 実行はそこでは行わず、[`mark_dirty`] が印を立て、次の `WM_PAINT` が
-//! [`arm_if_dirty`] で [`DEBOUNCE_MS`] のタイマーを張る。**タイマーは張り直しでデバウンスされる**
-//! ので、256 件ごとに届くストリーミングのバッチ（`local_filesystem::query::LISTING_BATCH_SIZE`）
-//! では 1 度も走らず、列挙が落ち着いてから 1 回だけ合わせる。即時実行にすると初回バッチの
-//! 256 件に合わせてから完了時に合わせ直す二段跳ねになり、10 万件では「モデル 1 周」
-//! （release 実測 ≈105ms / debug ≈617ms）がバッチ数ぶん積み上がる。
+//! The run itself is not done there: [`mark_dirty`] sets the mark, and the next `WM_PAINT` arms
+//! a timer of [`DEBOUNCE_MS`] with [`arm_if_dirty`]. **The timer is debounced by re-arming**, so
+//! it never runs on the streaming batches that arrive 256 items at a time
+//! (`local_filesystem::query::LISTING_BATCH_SIZE`); it fits just once, after the enumeration has
+//! settled. If it ran immediately, it would fit to the 256 items of the first batch and refit on
+//! completion, a two-step jump, and with 100,000 items the "one pass over the model" (measured at
+//! ≈105ms in release / ≈617ms in debug) would pile up once per batch.
 //!
-//! **on のあいだ幅は保存しない。** オートフィットの結果もドラッグで変えた幅も
-//! `ViewProperties.column_widths` へは書かない（[`super::stage_pending_widths`] が止める）。
-//! 書いてしまうと、開いたフォルダーの数だけ「最後に見たときの内容幅」が config へ溜まり、
-//! off に戻した利用者には身に覚えのない幅が残る。off の間の保存済みの幅はそのまま無傷で、
-//! off に戻せば復活する。
+//! **While it is on, widths are not saved.** Neither the result of autofit nor a width changed by
+//! dragging is written to `ViewProperties.column_widths` ([`super::stage_pending_widths`] stops
+//! it). If it were written, as many "content widths as of the last time it was seen" as there are
+//! folders opened would accumulate in the config, and a user who turned it back off would be left
+//! with widths they have no memory of. The saved widths from while it was off stay untouched and
+//! come back once it is turned off again.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -65,58 +77,64 @@ use super::super::columns::{self, ColumnId};
 use super::{ViewMode, ViewState};
 
 // ============================================================
-// 常時オートフィット（#1829）
+// Always-on autofit (#1829)
 // ============================================================
 
-/// 常時オートフィットが有効か——**プロセス全体で 1 つ**。
+/// Whether always-on autofit is enabled — **one for the whole process**.
 ///
-/// ビューごとに配らないのは、`ItemListView::new` が受け取るのが `&Theme` だけで、設定を渡す
-/// 口を新設すると「新しいタブにだけ効かない」形の穴が開くため（#1430 の doc が挙げている
-/// `set_inactive_dim` の穴と同じ）。自然順ソート（`application::name_sort::NATURAL_SORT`）と
-/// 同じ位置づけで、初期値は設定の既定と同じ定数から取る。
+/// It is not handed out per view because all `ItemListView::new` receives is a `&Theme`, and
+/// adding a new inlet for settings would open a hole of the form "it does not take effect only on
+/// new tabs" (the same as the `set_inactive_dim` hole that the doc of #1430 mentions). It is
+/// positioned like the natural sort (`application::name_sort::NATURAL_SORT`), and the initial value
+/// is taken from the same constant as the setting's default.
 static AUTO_FIT: AtomicBool = AtomicBool::new(crate::domain::config::DEFAULT_AUTO_FIT_COLUMNS);
 
-/// 常時オートフィット（#1829）が有効か。
+/// Whether always-on autofit (#1829) is enabled.
 pub fn auto_fit_columns_enabled() -> bool {
     AUTO_FIT.load(AtomicOrdering::Relaxed)
 }
 
-/// 常時オートフィットの有効/無効を設定する。起動時の設定反映と、設定ダイアログでの変更時に
-/// 呼ぶ。**開いているビューへの反映は呼び出し側の仕事**
-/// （`ViewSettingsController::apply_auto_fit_columns`）。
+/// Sets whether always-on autofit is enabled. Called when the settings are applied at startup and
+/// when they are changed in the settings dialog. **Reflecting it in the views that are already
+/// open is the caller's job** (`ViewSettingsController::apply_auto_fit_columns`).
 pub fn set_auto_fit_columns_enabled(enabled: bool) {
     AUTO_FIT.store(enabled, AtomicOrdering::Relaxed);
 }
 
-/// 印が立ってから実際に合わせるまでの待ち（ミリ秒）。
+/// The wait (in milliseconds) from when the mark is set until the fit actually runs.
 ///
-/// ストリーミング列挙のバッチ間隔より長く、操作の手応えを損なわない範囲。短くするとバッチごとに
-/// 走り、長くすると「開いてしばらく合っていない」時間が延びる。
+/// Longer than the interval between batches of a streaming enumeration, and within a range that
+/// does not hurt the responsiveness of operations. If shorter, it runs on every batch; if longer,
+/// the time in which "it has not been fitted for a while after opening" grows.
 pub(super) const DEBOUNCE_MS: u32 = 150;
 
-/// 内容・列構成が変わったので合わせ直す必要がある、と印を立てる（#1829）。
+/// Sets the mark that says the content or the column configuration changed and a refit is needed
+/// (#1829).
 ///
-/// **設定の on/off は見ない。** ここで off を見て捨てると、設定を on にした瞬間に印が無く、
-/// 次に内容が変わるまで合わないビューが残る。実際に走らせるかは [`arm_if_dirty`] が決める。
+/// **Does not look at the setting's on/off.** If it looked at off here and discarded the mark, a
+/// view would be left with no mark at the moment the setting is turned on, and would not be fitted
+/// until the content changes next. Whether it actually runs is decided by [`arm_if_dirty`].
 ///
-/// 併せて「張り済み」を落とす。デバウンスが数え直すのは**新しい変化が来たとき**で、描画が
-/// 来ただけのときではない（[`arm_if_dirty`] を参照）。
+/// Also clears "armed". What the debounce counts again is **when a new change arrives**, not when
+/// merely a paint arrives (see [`arm_if_dirty`]).
 pub(super) fn mark_dirty(state: &mut ViewState) {
     state.columns.autofit_dirty = true;
     state.columns.autofit_armed = false;
 }
 
-/// 印が立っていれば、合わせ直すタイマーを張る（#1829）。`WM_PAINT` から呼ぶ。
+/// Arms the refit timer if the mark is set (#1829). Called from `WM_PAINT`.
 ///
-/// 同じ ID で張り直すとタイマーは先頭から数え直すので、これがそのままデバウンスになる。ただし
-/// **張り直すのは新しい印が来たときだけ**（`autofit_armed`）。毎 `WM_PAINT` で無条件に張り直すと
-/// 測っているのが「内容の静穏」ではなく「描画の静穏」になり、一覧の上でマウスを動かしている
-/// あいだ（hover の行単位無効化が 1 コマごとに `WM_PAINT` を呼ぶ）はいつまでも明けない。
+/// Re-arming with the same ID makes the timer count again from the start, so this is the debounce
+/// itself. But **it re-arms only when a new mark arrives** (`autofit_armed`). If it re-armed
+/// unconditionally on every `WM_PAINT`, what is measured would be the "quiet of painting" instead
+/// of the "quiet of the content", and while the mouse is moving over the list (the per-row
+/// invalidation of hover calls `WM_PAINT` on every frame) it would never run out.
 ///
-/// **印はここでは落とさない**——落とすのは実際に合わせた [`run_pending`] だけ。詳細表示でない
-/// あいだ・列をドラッグしているあいだは張らずに印を残す（前者は詳細へ戻ったときに、後者は
-/// 手を離した後の変化で合わせる。ドラッグ中に全列の幅が入れ替わると、掴んでいる境界が
-/// `resize.orig_width` 基準で書き戻されて見た目だけ跳ねる）。
+/// **The mark is not cleared here** — only [`run_pending`], which actually fit, clears it. While
+/// the view is not Details and while a column is being dragged, it leaves the mark without arming
+/// (the former fits when the view returns to Details, the latter on a change after the button is
+/// released. If the widths of all columns were swapped during a drag, the boundary being held would
+/// be written back based on `resize.orig_width` and only the appearance would jump).
 pub(super) fn arm_if_dirty(hwnd: HWND, state: &mut ViewState) {
     if !state.columns.autofit_dirty
         || state.columns.autofit_armed
@@ -132,17 +150,18 @@ pub(super) fn arm_if_dirty(hwnd: HWND, state: &mut ViewState) {
     }
 }
 
-/// デバウンスが明けた。全列を合わせ直す（#1829）。`WM_TIMER` から呼ぶ。
+/// The debounce has run out. Refits all columns (#1829). Called from `WM_TIMER`.
 ///
-/// 幅は [`super::stage_pending_widths`] が止めるので config へは書かれない。合わせられなかった
-/// 回（`client_width` が未確定・DC を取れない・詳細表示でない）は**印を残す**——落とすと、
-/// 次に内容が変わるまで合わないビューになる。
+/// The widths are stopped by [`super::stage_pending_widths`], so they are not written to the
+/// config. A round that could not fit (`client_width` is not settled, the DC could not be
+/// obtained, or the view is not Details) **leaves the mark** — if it were cleared, the view would
+/// not be fitted until the content changes next.
 pub(super) fn run_pending(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), super::AUTOFIT_TIMER_ID);
     }
     {
-        // `autofit` が自分で `state_mut` を取り直すので、可変借用はここで手放す。
+        // `autofit` re-acquires `state_mut` itself, so the mutable borrow is released here.
         let Some(state) = (unsafe { super::state_mut(hwnd) }) else {
             return;
         };
@@ -151,16 +170,19 @@ pub(super) fn run_pending(hwnd: HWND) {
             state.columns.autofit_dirty = false;
             return;
         }
-        // 幅が未確定（`WM_SIZE` 前・最小化中でクライアントが 0）なら合わせない。`clamp_width` が
-        // 上限を掛けない枝へ入り、画面に入らない幅で確定してしまう。印は残して次の描画へ回す。
+        // Do not fit while the width is not settled (before `WM_SIZE`, or minimized with a client
+        // of 0). `clamp_width` would enter the branch that applies no upper bound and settle on a
+        // width that does not fit on the screen. Leave the mark and defer to the next paint.
         if state.client_width <= 0 {
             return;
         }
-        // **列ドラッグ中かはここでも見る。** [`arm_if_dirty`] が抑えるのは新しい予約だけで、
-        // 予約済みのタイマーはドラッグ開始で止めていない。張ってから 150ms 以内に境界を掴むと
-        // ここがドラッグの最中に走り、全列の幅が入れ替わったところへ次の `WM_MOUSEMOVE` が
-        // 掴んだ列だけを `resize.orig_width` 基準で書き戻す——避けたはずの跳ねがそのまま起きる
-        // （PR#1983 レビュー P2）。印は残し、手を離した後に `finish_column_resize` が張り直す。
+        // **Whether a column is being dragged is checked here too.** What [`arm_if_dirty`]
+        // suppresses is only a new reservation; a timer that is already reserved is not stopped
+        // when a drag starts. If a boundary is grabbed within 150ms of arming, this would run in
+        // the middle of the drag, and on top of the swapped widths of all columns the next
+        // `WM_MOUSEMOVE` would write back only the grabbed column based on `resize.orig_width` —
+        // the very jump that was meant to be avoided happens as is (PR#1983 review P2). Leave the
+        // mark, and `finish_column_resize` arms again after the button is released.
         if state.columns.resize.is_some() {
             return;
         }
@@ -169,17 +191,20 @@ pub(super) fn run_pending(hwnd: HWND) {
         if let Some(state) = unsafe { super::state_mut(hwnd) } {
             state.columns.autofit_dirty = false;
         }
-        // 幅が変わったので、開いているインラインリネーム（#899）の EDIT を新しい名前セルへ
-        // 追従させる。`WM_SIZE` と同じ扱い——「状態」列の解決やストリーミングのバッチは編集を
-        // 畳まないので、**編集中に着地する経路が実在する**。
+        // Since the widths changed, make the EDIT of an open inline rename (#899) follow the new
+        // name cell. Treated the same as `WM_SIZE` — the resolution of the "Status" column and
+        // the streaming batches do not collapse an edit, so **a route that lands during an edit
+        // really exists**.
         super::inline_edit::reposition(hwnd);
     }
 }
 
-/// テストの間だけ常時オートフィットの有効/無効を固定する RAII ガード（#1829）。
+/// An RAII guard that pins whether always-on autofit is enabled for the duration of a test
+/// (#1829).
 ///
-/// フラグはプロセス全体で 1 つなので、`cargo test` の並列実行では触るテスト同士が影響し合う。
-/// 専用の `Mutex` で直列化し、`Drop` で元の値へ戻す（`name_sort::NaturalSortGuard` と同じ形）。
+/// The flag is one per process, so tests that touch it affect each other when `cargo test` runs
+/// in parallel. A dedicated `Mutex` serializes them, and `Drop` restores the original value (the
+/// same form as `name_sort::NaturalSortGuard`).
 #[cfg(test)]
 pub(crate) struct AutoFitGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -190,7 +215,8 @@ pub(crate) struct AutoFitGuard {
 impl AutoFitGuard {
     pub(crate) fn set(enabled: bool) -> Self {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        // 別のテストが panic して毒されていても、守っているのは単なる bool なので続行できる。
+        // Even if another test panicked and poisoned it, what it guards is a mere bool, so we can
+        // carry on.
         let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous = auto_fit_columns_enabled();
         set_auto_fit_columns_enabled(enabled);
@@ -208,48 +234,52 @@ impl Drop for AutoFitGuard {
     }
 }
 
-/// 実測する候補の上限（#1499）。件数がこれ以下の一覧は全行を実測するので、結果は全件実測と
-/// 厳密に同じになる。1 件 ≈24µs（debug 実測）なので、上限に張り付いても実測は 50ms 程度。
+/// The upper limit of candidates to measure (#1499). A listing at or below this count measures
+/// every row, so the result is exactly the same as measuring every row. At ≈24µs per item (measured
+/// in debug), even sticking to the limit the measuring takes about 50ms.
 pub(super) const SHORTLIST_LIMIT: usize = 2_000;
 
-/// オートフィットの対象（#1499）。
+/// The target of autofit (#1499).
 ///
-/// 列は**安定 ID で指す**。表示上の並び順 index を持ち回ると、右クリックしてからメニューを
-/// 選ぶまでの間に可視カラムが変わった場合に別の列を掴む（#1440 で塞いだのと同じ形）。
+/// A column is **pointed at by its stable ID**. If the sort-order display index were carried
+/// around, the wrong column would be grabbed when the visible columns change between the
+/// right-click and the menu choice (the same form as what #1440 closed).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Target {
-    /// 指定の 1 列だけ。
+    /// Just the one specified column.
     One(ColumnId),
-    /// 現在表示中の全列。
+    /// All columns currently shown.
     All,
 }
 
 // ============================================================
-// 幅の見積もり（GDI を使わない）
+// Width estimate (without GDI)
 // ============================================================
 
-/// 実測前の並べ替えに使う、GDI を呼ばない文字幅の見積もり（#1499）。
+/// An estimate of text width that does not call GDI, used for sorting before measuring (#1499).
 ///
-/// **上界ではなく推定値**である。候補の順位付けにしか使わないので、多少外れても効くのは
-/// 「上限を超える一覧で候補に入れそこねた行が 1 つ省略される」ところまでで、幅そのものは
-/// 常に実測値から決まる。
+/// It is an **estimate, not an upper bound**. It is used only to rank candidates, so even if it is
+/// somewhat off, the effect stops at "in a listing that exceeds the limit, a row that failed to
+/// make the candidates is abbreviated"; the width itself is always decided by the measured value.
 pub(super) struct WidthGuess {
-    /// `0x20..=0x7E` の文字送り（`GetCharWidth32W` の実値）。
+    /// The character advances for `0x20..=0x7E` (the real values of `GetCharWidth32W`).
     ascii: [i32; 95],
-    /// ASCII 以外 1 文字（UTF-16 1 単位）ぶんの見積もり。全角はおおむね 1em に収まる。
+    /// The estimate for one non-ASCII character (one UTF-16 unit). A full-width character roughly
+    /// fits in 1em.
     other: i32,
 }
 
 impl WidthGuess {
-    /// `hdc` に選択中のフォントから見積もり表を作る。
+    /// Builds the estimate table from the font selected into `hdc`.
     ///
     /// # Safety
-    /// `hdc` は有効な DC で、描画用フォントが選択済みであること。
+    /// `hdc` must be a valid DC with the drawing font already selected.
     pub(super) unsafe fn from_dc(hdc: HDC) -> Self {
         let em = unsafe { crate::presentation::text_draw::line_height(hdc) };
         let mut ascii = [em; 95];
         let mut buf = [0i32; 95];
-        // 引けないフォント（シンボル等）では全部 1em のままにしておく。順位付けが粗くなるだけ。
+        // For a font that cannot be looked up (symbol fonts, etc.), leave everything at 1em. The
+        // ranking just gets coarser.
         if unsafe { GetCharWidth32W(hdc, 0x20, 0x7E, buf.as_mut_ptr()) }.as_bool() {
             for (dst, src) in ascii.iter_mut().zip(buf.iter()) {
                 *dst = (*src).max(0);
@@ -258,12 +288,12 @@ impl WidthGuess {
         Self { ascii, other: em }
     }
 
-    /// `text` を 1 行で描くのに要る幅の見積もり。
+    /// An estimate of the width needed to draw `text` on one line.
     pub(super) fn estimate(&self, text: &str) -> i32 {
         text.encode_utf16().fold(0i32, |acc, u| {
             let w = match usize::from(u).checked_sub(0x20) {
                 Some(i) if u <= 0x7E => self.ascii[i],
-                // 制御文字は描かれないので 0、それ以外（非 ASCII）は 1em。
+                // Control characters are not drawn, so 0; anything else (non-ASCII) is 1em.
                 Some(_) => self.other,
                 None => 0,
             };
@@ -273,16 +303,18 @@ impl WidthGuess {
 }
 
 // ============================================================
-// 候補の絞り込み（純粋・テスト可能）
+// Narrowing the candidates (pure, testable)
 // ============================================================
 
-/// 見積もりの大きい順に最大 `limit` 件だけ残す候補集合（#1499）。
+/// A candidate set that keeps only the `limit` largest estimates (#1499).
 ///
-/// `limit` に届くまでは無条件で取り込み、以降は**最小の候補を上回るときだけ**入れ替える。
-/// 文字列の複製は取り込むと決まってから行う。
+/// Candidates are taken in unconditionally until `limit` is reached, and after that one is
+/// swapped in **only when it exceeds the smallest candidate**. The string is copied only after it
+/// has been decided to take it in.
 pub(super) struct Shortlist {
     limit: usize,
-    /// `(見積もり, テキスト)`。`Reverse` で最小値が先頭に来る（＝押し出す相手が O(1) で分かる）。
+    /// `(estimate, text)`. `Reverse` puts the minimum at the front (i.e. the one to push out is
+    /// known in O(1)).
     heap: BinaryHeap<Reverse<(i32, String)>>,
 }
 
@@ -294,14 +326,15 @@ impl Shortlist {
         }
     }
 
-    /// 候補を 1 件差し出す。空文字列は幅に効かないので捨てる。
+    /// Offers one candidate. An empty string has no effect on width, so it is dropped.
     pub(super) fn offer(&mut self, text: &str, guess: &WidthGuess) {
         if text.is_empty() {
             return;
         }
         let est = guess.estimate(text);
         if self.heap.len() >= self.limit {
-            // 現在の最小を上回らないなら複製もしない。同値は入れ替えない（複製を減らす）。
+            // If it does not exceed the current minimum, do not even copy it. Equal values are not
+            // swapped (to reduce copying).
             match self.heap.peek() {
                 Some(Reverse((min_est, _))) if est <= *min_est => return,
                 _ => {
@@ -312,8 +345,9 @@ impl Shortlist {
         self.heap.push(Reverse((est, text.to_string())));
     }
 
-    /// 実測にかける候補を取り出す。同じ綴りは 1 回しか測らない（種類・サイズ・日時の列は
-    /// 同じ値が大量に並ぶので、ここで潰さないと同一文字列を上限いっぱい測ることになる）。
+    /// Takes out the candidates to measure. The same spelling is measured only once (the Type,
+    /// Size and date columns have the same value in large numbers, so unless they are collapsed
+    /// here, the same string would be measured up to the limit).
     pub(super) fn into_texts(self) -> Vec<String> {
         let mut texts: Vec<String> = self.heap.into_iter().map(|Reverse((_, t))| t).collect();
         texts.sort_unstable();
@@ -323,14 +357,16 @@ impl Shortlist {
 }
 
 // ============================================================
-// 適用
+// Applying
 // ============================================================
 
-/// `target` の列をオートフィットする（#1499）。幅を 1 列でも決められたら `true`（呼び出し側が
-/// `ILVN_COLUMN_RESIZED` を親へ送り、config へ保存させる）。
+/// Autofits the columns of `target` (#1499). Returns `true` if the width of even one column could
+/// be decided (the caller sends `ILVN_COLUMN_RESIZED` to the parent and has it saved to the
+/// config).
 ///
-/// ヘッダーを持たない Tree/Grid モードでは何もしない。「場所」列（#653）は幅を永続化しない
-/// 列なので、幅は合わせるが `pending_widths` には載せない（#834 と同じ扱い）。
+/// Does nothing in Tree/Grid mode, which has no header. The "Location" column (#653) is a column
+/// whose width is not persisted, so its width is fitted but not put into `pending_widths` (the
+/// same treatment as #834).
 pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     let Some(state) = (unsafe { super::state_mut(hwnd) }) else {
         return false;
@@ -338,10 +374,11 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     if state.mode != ViewMode::List || state.metrics.columns.is_empty() {
         return false;
     }
-    // 全列のときは、合わせた結果で列が出入りする（#1422）。内容へ縮めた列のぶん空いた幅へ
-    // 隠れていた列が戻ると、その列は既定幅のまま一度も測られていない。戻った列も測り、
-    // その幅で判定し直す——を、測っていない列が無くなるまで繰り返す。測った列は二度と
-    // 測らないので、繰り返しは列数で頭打ちになる。
+    // With all columns, columns come and go as a result of fitting (#1422). When a column that
+    // had been hidden returns into the width freed by the columns shrunk to their content, that
+    // column has never been measured and still has its default width. Measure the returned column
+    // too and judge again with that width — repeating until no unmeasured column is left. A
+    // measured column is never measured again, so the repetition is capped by the column count.
     let mut measured: Vec<ColumnId> = Vec::new();
     let mut pending = std::collections::BTreeMap::new();
     loop {
@@ -366,7 +403,8 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
             break;
         }
 
-        // 描画と同じフォントを選んだ DC で測る（別のフォントで測ると、合わせたはずの幅に収まらない）。
+        // Measure with a DC that has the same font as the drawing selected (measuring with another
+        // font does not fit within the width that was supposed to be fitted).
         let widths: Vec<(usize, i32)> = unsafe {
             let hdc = GetDC(Some(hwnd));
             if hdc.is_invalid() {
@@ -374,9 +412,10 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
             }
             let old = SelectObject(hdc, HGDIOBJ(state.font.0));
             let guess = WidthGuess::from_dc(hdc);
-            // 候補の絞り込みは**一覧を 1 周する間に対象列ぶんまとめて**行う。列ごとに周回すると、
-            // 全列オートフィットで `ItemModel::data`（1 件あたり文字列を数本組み立てる）を列数倍
-            // 呼ぶことになり、絞り込みで削ったぶんがそのまま戻ってくる。
+            // Narrow the candidates **for all target columns together in one pass over the list**.
+            // If it went around once per column, autofit of all columns would call
+            // `ItemModel::data` (which builds several strings per item) as many times as there are
+            // columns, and what the narrowing saved would come straight back.
             let shortlists = collect_candidates(state, &guess, &targets);
             let widths = targets
                 .iter()
@@ -390,11 +429,12 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
 
         measured.extend(targets.iter().map(|&i| state.metrics.columns[i].column));
         pending.extend(apply(state, &widths));
-        // 全列を内容へ合わせると合計がクライアント幅を超えうる。そのときは優先度の低い列から
-        // 隠す（#1422）。1 列だけのときは判定しない——合わせた当の列が真っ先に消えることがある
-        // （`refresh_auto_hide` の doc）。隠したときに `install_metrics` が立てる印は、残った列が
-        // もう合っているので常時オートフィットの `run_pending` が直後に落とす（合わせ直しは
-        // 起きない）。
+        // Fitting all columns to their content can make the total exceed the client width. In that
+        // case hide columns starting from the lowest priority (#1422). With only one column, do not
+        // judge — the very column that was just fitted can be the first to disappear (the doc of
+        // `refresh_auto_hide`). The mark that `install_metrics` sets when columns are hidden is
+        // cleared right after by `run_pending` of always-on autofit, since the remaining columns
+        // are already fitted (no refit happens).
         if target != Target::All || !super::refresh_auto_hide(state) {
             break;
         }
@@ -402,8 +442,9 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     if measured.is_empty() {
         return false;
     }
-    // 保存へ渡すのは全回ぶんをまとめて 1 度だけ。回ごとに渡すと pending は上書きなので、
-    // 最後の回に測った列（＝戻ってきた列）の幅しか config へ届かない。
+    // Hand over to saving once, with all rounds together. If handed over per round, pending is
+    // overwritten, so only the widths of the columns measured in the last round (i.e. the
+    // returned columns) would reach the config.
     super::stage_pending_widths(state, pending);
     super::update_scrollbar(hwnd, state);
     unsafe {
@@ -412,12 +453,14 @@ pub(super) fn autofit(hwnd: HWND, target: Target) -> bool {
     true
 }
 
-/// 求めた幅（device px）を列と上書き（96dpi 論理 px）へ入れ、親へ渡す pending に載せる分を返す。
+/// Puts the widths found (device px) into the columns and the overrides (96dpi logical px), and
+/// returns the part to put into the pending that is handed to the parent.
 ///
-/// **オートフィットした列だけ**を pending に載せる。未指定の列まで載せるとフォルダー個別値として
-/// 固定され、`resolved_column_widths` の列単位フォールバックが壊れる（#834 と同じ規約）。
-/// 載せるのは呼び出し側（[`autofit`]）で、全回ぶんをまとめて [`super::stage_pending_widths`] へ
-/// 1 度だけ渡す。常時オートフィット中（#1829）はそこが保存そのものを止める。
+/// Puts **only the autofitted columns** into pending. If even unspecified columns were put in,
+/// they would be fixed as per-folder values and the per-column fallback of
+/// `resolved_column_widths` would break (the same convention as #834). The caller ([`autofit`])
+/// does the putting, handing all rounds together to [`super::stage_pending_widths`] just once.
+/// During always-on autofit (#1829), that is where saving itself is stopped.
 fn apply(
     state: &mut ViewState,
     widths: &[(usize, i32)],
@@ -439,12 +482,15 @@ fn apply(
     pending
 }
 
-/// 対象列ぶんの実測候補を、一覧を 1 周する間にまとめて集める（#1499）。
+/// Collects the candidates to measure for the target columns together, in one pass over the list
+/// (#1499).
 ///
-/// 戻り値は **`targets` と 1 対 1 で同じ並び**。範囲外の index を `filter_map` で落とすと、以降の
-/// `zip` が 1 つずれて「別の列の候補で幅を決める」形の取り違えになるので、落とさず `None` の枠を
-/// 残す（現状の呼び出し口はどれも有効な index を渡すが、崩れたときに静かに間違えない形にする）。
-/// モデルが無いビューでは空の候補列が並ぶ（ヘッダーラベルだけで幅が決まる）。
+/// The return value is **in the same order as `targets`, one to one**. If an out-of-range index
+/// were dropped with `filter_map`, the following `zip` would shift by one and mix things up in the
+/// form "the width is decided from another column's candidates", so it is not dropped and a `None`
+/// slot is kept (every current caller passes a valid index, but this makes it a form that does
+/// not silently go wrong if that breaks). In a view with no model, empty candidate lists line up
+/// (the width is decided by the header label alone).
 fn collect_candidates(
     state: &ViewState,
     guess: &WidthGuess,
@@ -466,8 +512,9 @@ fn collect_candidates(
             let stable_id = model.stable_id(row);
             for (column, list) in cols.iter().zip(lists.iter_mut()) {
                 let Some(column) = *column else { continue };
-                // 名前列はここで既に無害化済み（#1987）。描く側と同じ綴りを測らないと、
-                // 広がった `<U+202E>` のぶん列幅が足りず末尾が「…」に食われる。
+                // The Name column is already sanitized by this point (#1987). Unless the same
+                // spelling as the drawing side is measured, the column width falls short by the
+                // expanded `<U+202E>` and the tail is eaten by "…".
                 list.offer(
                     &super::effective_cell_text(&state.cell_overrides, stable_id, column, &roles),
                     guess,
@@ -478,11 +525,13 @@ fn collect_candidates(
     lists.into_iter().map(Shortlist::into_texts).collect()
 }
 
-/// ヘッダーラベル（実測幅 `label`）由来の下限。左右パディングに、三角（主キー）の予約幅を足し、
-/// ソートできる列（`sortable`）にはさらに序数（副キー、#1462）の予約幅を足す。どちらも現在の
-/// ソートに関わらず常に見込む（列がいつ主・副キーになっても省略されない）。ソートできない列
-/// （場所・状態など）は副キーにならないので序数の幅は要らない。三角の幅は #1499 以来すべての
-/// 列で見込んでおり、ここでは変えない。
+/// The lower bound that comes from the header label (measured width `label`). Adds the reserved
+/// width of the triangle (primary key) to the left and right padding, and for a sortable column
+/// (`sortable`) adds the reserved width of the ordinal (secondary key, #1462) as well. Both are
+/// always counted regardless of the current sort (the label is not abbreviated whenever the
+/// column becomes the primary or secondary key). A column that cannot be sorted (Location, Status,
+/// etc.) never becomes a secondary key, so it needs no ordinal width. The triangle width has been
+/// counted for every column since #1499 and is not changed here.
 fn header_label_floor(label: i32, sortable: bool, scale: impl Fn(i32) -> i32) -> i32 {
     let ordinal = if sortable {
         scale(super::SORT_ORDINAL_WIDTH)
@@ -492,24 +541,28 @@ fn header_label_floor(label: i32, sortable: bool, scale: impl Fn(i32) -> i32) ->
     label + super::CELL_PADDING * 2 + scale(super::SORT_INDICATOR_WIDTH) + ordinal
 }
 
-/// 列 `index` の内容が収まる幅（device px）。`candidates` は [`collect_candidates`] が絞った
-/// セル文字列。
+/// The width (device px) at which the content of column `index` fits. `candidates` are the cell
+/// strings narrowed by [`collect_candidates`].
 ///
-/// ヘッダーラベル（＋ソートインジケータと副キー序数の予約幅、[`header_label_floor`]）を下限にし、
-/// そこへ各セルの幅を重ねる。
-/// **インジケータ幅は現在ソート中かに関わらず常に見込む**——ソート列が移ると同じ幅でラベルが
-/// 削られるため、「合わせた直後は入っていたのに並べ替えたら…になる」を避ける。
+/// Takes the header label (plus the reserved width of the sort indicator and the secondary-key
+/// ordinal, [`header_label_floor`]) as the lower bound and layers the width of each cell on top.
+/// **The indicator width is always counted regardless of whether the column is currently sorted**
+/// — when the sort column moves, the label would be cut by the same width, so this avoids "it fit
+/// right after fitting, but after sorting it becomes …".
 ///
-/// 上限はクライアント幅。1 件の極端に長い名前で列が画面外まで伸び、他の列へ手が届かなくなる
-/// のを防ぐ。下限は列ドラッグと同じ [`col_min_width`](super::col_min_width)（名前列だけ広い・#1911）。
+/// The upper bound is the client width. This prevents one extremely long name from stretching a
+/// column off the screen and putting the other columns out of reach. The lower bound is the same
+/// [`col_min_width`](super::col_min_width) as column dragging (only the Name column is wider,
+/// #1911).
 fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<String>) -> i32 {
     let scale = |v: i32| v * state.dpi as i32 / 96;
     let Some(spec) = state.metrics.columns.get(index) else {
         return scale(super::COL_MIN_WIDTH);
     };
 
-    // セルの左オフセット（名前列はチェックボックス＋アイコンぶん内側から始まる）と右余白。
-    // 描画側（`name_cell_geometry`）から引いて二重定義を作らない。
+    // The left offset of the cell (the Name column starts inside by the checkbox + icon) and the
+    // right margin. Taken from the drawing side (`name_cell_geometry`) so as not to create a
+    // second definition.
     let text_left = if spec.column == columns::NAME {
         super::renderer::name_cell_geometry(state, 0, 0, state.metrics.row_height, 0, 0)
             .text
@@ -519,7 +572,7 @@ fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<Strin
     };
     let extra = text_left + super::CELL_PADDING;
 
-    // ヘッダーラベル由来の下限。
+    // The lower bound that comes from the header label.
     let header = state.headers.get(index).map(String::as_str).unwrap_or("");
     let mut widest = if header.is_empty() {
         0
@@ -539,14 +592,16 @@ fn fitted_width(state: &ViewState, hdc: HDC, index: usize, candidates: Vec<Strin
     )
 }
 
-/// 求めた内容幅を列幅の下限・上限で挟む（#1499）。
+/// Clamps the content width found between the lower and upper bounds of a column width (#1499).
 ///
-/// 上限はクライアント幅だが、**下限を下回らせない**。`i32::clamp` は `min > max` で panic するので、
-/// ペインを最小幅より狭くしたときにここが落ちる（`min` で押さえずに `client_width` をそのまま
-/// 上限にすると、実際にその状態を作れる）。
+/// The upper bound is the client width, but **it is not allowed to fall below the lower bound**.
+/// `i32::clamp` panics when `min > max`, so this would crash when the pane is made narrower than
+/// the minimum width (if `client_width` were used as the upper bound as is, without holding it up
+/// with `min`, that state can actually be produced).
 ///
-/// `client_width` が 0——`WM_SIZE` 前でまだ幅が確定していないビュー——では上限を掛けない。
-/// 0 を上限にすると、内容がどうであれ最小幅へ潰れる。
+/// When `client_width` is 0 — a view whose width is not yet settled before `WM_SIZE` — no upper
+/// bound is applied. With 0 as the upper bound, the column would collapse to the minimum width
+/// whatever the content.
 fn clamp_width(widest: i32, min: i32, client_width: i32) -> i32 {
     let max = if client_width > 0 {
         client_width.max(min)
@@ -560,8 +615,10 @@ fn clamp_width(widest: i32, min: i32, client_width: i32) -> i32 {
 mod tests {
     use super::*;
 
-    /// ヘッダーラベル由来の下限は、ソートできる列では三角（主キー）と序数（副キー、#1462）の
-    /// 予約幅を常に含む。序数分を落とすと、列があとから副キーになったときにラベルが省略記号になる。
+    /// The lower bound from the header label always includes the reserved widths of the triangle
+    /// (primary key) and the ordinal (secondary key, #1462) for a sortable column. If the ordinal
+    /// part is dropped, the label turns into an ellipsis when the column later becomes a secondary
+    /// key.
     #[test]
     fn header_floor_always_reserves_triangle_and_ordinal() {
         use super::super::{CELL_PADDING, SORT_INDICATOR_WIDTH, SORT_ORDINAL_WIDTH};
@@ -574,18 +631,18 @@ mod tests {
         assert_eq!(
             header_label_floor(50, true, double) - header_label_floor(50, true, identity),
             SORT_INDICATOR_WIDTH + SORT_ORDINAL_WIDTH,
-            "予約幅は DPI スケールに従う"
+            "the reserved width follows the DPI scale"
         );
-        // ソートできない列（場所・状態など）は副キーにならないので序数の幅を見込まない。三角の
-        // 幅は従来どおり見込む。
+        // A column that cannot be sorted (Location, Status, etc.) never becomes a secondary key, so
+        // the ordinal width is not counted. The triangle width is counted as before.
         assert_eq!(
             header_label_floor(50, false, identity),
             50 + CELL_PADDING * 2 + SORT_INDICATOR_WIDTH
         );
     }
 
-    /// 見積もりは実測の代わりではなく順位付け専用だが、**長い文字列ほど大きい**という単調性が
-    /// 無いと候補選びが機能しない。
+    /// The estimate is not a substitute for measuring but exists only for ranking, yet candidate
+    /// selection does not work without the monotonicity that **a longer string is larger**.
     #[test]
     fn estimate_grows_with_the_text() {
         let guess = WidthGuess {
@@ -594,14 +651,15 @@ mod tests {
         };
         assert_eq!(guess.estimate(""), 0);
         assert_eq!(guess.estimate("abc"), 24);
-        assert_eq!(guess.estimate("日本語"), 57, "非 ASCII は 1em で数える");
+        assert_eq!(guess.estimate("日本語"), 57, "non-ASCII is counted as 1em");
         assert!(
             guess.estimate("日本語") > guess.estimate("abc"),
-            "同じ文字数なら全角のほうが広いと見積もる"
+            "with the same character count, full-width is estimated wider"
         );
     }
 
-    /// 上限以下なら全件が候補に残る＝結果は全件実測と同じになる。
+    /// At or below the limit, every row stays in the candidates, i.e. the result is the same as
+    /// measuring every row.
     #[test]
     fn shortlist_keeps_everything_under_the_limit() {
         let guess = WidthGuess {
@@ -617,8 +675,9 @@ mod tests {
         assert_eq!(texts, vec!["a", "bb", "ccc"]);
     }
 
-    /// 上限を超えたら**見積もりの大きい順**に残る。小さいものから捨てないと、絞り込みが
-    /// 「先着順」になって一番広い行を落とす。
+    /// Beyond the limit, candidates stay **in descending order of the estimate**. Unless the
+    /// smaller ones are discarded first, the narrowing becomes "first come, first served" and
+    /// drops the widest row.
     #[test]
     fn shortlist_keeps_the_widest_candidates() {
         let guess = WidthGuess {
@@ -634,7 +693,8 @@ mod tests {
         assert_eq!(texts, vec!["aaaa", "aaaaaaaa"]);
     }
 
-    /// 同じ綴りは 1 回しか測らない（種類・日時の列は同じ値が大量に並ぶ）。空文字列は候補にしない。
+    /// The same spelling is measured only once (the Type and date columns have the same value in
+    /// large numbers). An empty string is not made a candidate.
     #[test]
     fn shortlist_drops_duplicates_and_blanks() {
         let guess = WidthGuess {
@@ -648,24 +708,29 @@ mod tests {
         assert_eq!(list.into_texts(), vec!["txt"]);
     }
 
-    /// 幅の挟み込み。**ペインが最小幅より狭くても落ちない**ことが要点で、`client_width` を
-    /// そのまま上限にすると `min > max` で `clamp` が panic する。
+    /// Clamping the width. The point is that it **does not crash even when the pane is narrower
+    /// than the minimum width**; using `client_width` as the upper bound as is makes `clamp` panic
+    /// with `min > max`.
     #[test]
     fn clamp_width_never_inverts_its_bounds() {
-        // 通常。内容幅が上下限の内側ならそのまま。
+        // Normal. If the content width is within the bounds, it stays as is.
         assert_eq!(clamp_width(200, 40, 800), 200);
-        // 内容が広すぎればクライアント幅で頭打ち（1 件の長い名前で列が画面外へ出ない）。
+        // If the content is too wide, it is capped at the client width (one long name does not push
+        // a column off the screen).
         assert_eq!(clamp_width(5000, 40, 800), 800);
-        // 内容が狭すぎれば最小幅。
+        // If the content is too narrow, the minimum width.
         assert_eq!(clamp_width(5, 40, 800), 40);
-        // クライアントが最小幅より狭い——panic せず最小幅を返す。
+        // The client is narrower than the minimum width — returns the minimum width without a
+        // panic.
         assert_eq!(clamp_width(200, 40, 10), 40);
         assert_eq!(clamp_width(5, 40, 10), 40);
-        // 幅が未確定（WM_SIZE 前）なら上限を掛けない。最小幅へ潰さない。
+        // If the width is not settled (before WM_SIZE), no upper bound is applied. It does not
+        // collapse to the minimum width.
         assert_eq!(clamp_width(5000, 40, 0), 5000);
     }
 
-    /// 上限を超える入力でも、候補の数は上限を超えない（実測回数の上限がここで決まる）。
+    /// Even for input beyond the limit, the number of candidates does not exceed the limit (the
+    /// cap on the number of measurements is decided here).
     #[test]
     fn shortlist_never_exceeds_the_limit() {
         let guess = WidthGuess {

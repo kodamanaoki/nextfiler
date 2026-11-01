@@ -1,16 +1,16 @@
-//! 仮想エントリの収集が reparse point を辿らないこと（#1535）。
+//! Collecting virtual entries does not follow a reparse point (#1535).
 //!
-//! 出所を**本物の `LocalFileSystem`** にするのが要点である。ローカル FS はディレクトリの
-//! ジャンクションを `FileType::Symlink` ではなく `FileType::Directory` +
-//! `FILE_ATTRIBUTE_REPARSE_POINT` として返すため、`resolve_kind` が「フォルダー」と判定して
-//! 降りていく。モックで属性ビットを立てただけでは「本当にそう列挙されるか」を確かめたことに
-//! ならない（`cross_fs_reparse_tests` / `reparse_point_tests` と同じ理由）。
+//! The point is to make the source the **real `LocalFileSystem`**. The local FS returns a directory
+//! junction not as `FileType::Symlink` but as `FileType::Directory` +
+//! `FILE_ATTRIBUTE_REPARSE_POINT`, so `resolve_kind` judges it a "folder" and descends into it.
+//! Merely setting the attribute bit in a mock does not confirm that "it is really enumerated that
+//! way" (the same reason as `cross_fs_reparse_tests` / `reparse_point_tests`).
 //!
-//! ローカル FS がこの入口へ来ること自体は `is_same_filesystem`（インスタンス同一性）を抜けた
-//! 場合に限られるが、`SearchFileSystem` は検索結果項目の列挙を基底 FS へそのまま委譲するので、
-//! ローカル検索結果からのドラッグはまさにこの形になる。SFTP / FTP 側（`FileType::Symlink` +
-//! `attributes = 0`）は属性ビットを持たないため、`collect` のモックテスト
-//! （`symlink_child_is_not_descended`）が受け持つ。
+//! The local FS reaches this entry point only when it gets past `is_same_filesystem` (instance
+//! identity), but `SearchFileSystem` delegates the enumeration of search result items straight to
+//! the base FS, so a drag from local search results takes exactly this form. The SFTP / FTP side
+//! (`FileType::Symlink` + `attributes = 0`) has no attribute bit, so the mock test of `collect`
+//! (`symlink_child_is_not_descended`) covers it.
 
 use super::collect::{Collected, SourceItem, collect_entries};
 use crate::domain::error::AppError;
@@ -22,12 +22,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tempfile::TempDir;
 
-/// 本物のローカル FS を出所にして `collect_entries` を走らせる。
+/// Runs `collect_entries` with the real local FS as the source.
 ///
-/// **別スレッド + `recv_timeout` で囲む。** ガードが無いと junction cycle を際限なく降り、
-/// 止まるのは `MAX_PATH` に当たったときだけ——という偶然の歯止めに頼った状態になる。歯止めが
-/// 効かない条件（起点が短い / 将来 `\\?\` 形式へ寄せる）へ回帰したとき、素直に呼んでいると
-/// テスト全体がハングして「落ちた」ではなく「終わらない」になり、CI で原因が読めない。
+/// **Wrap it in a separate thread + `recv_timeout`.** Without a guard it would descend a junction
+/// cycle without limit, and the only thing that stops it is hitting `MAX_PATH` — a state relying on
+/// an accidental brake. When it regresses to a condition where the brake does not work (the origin
+/// is short / it is moved to the `\\?\` form in the future), calling it plainly would hang the
+/// whole test, which becomes "never ends" rather than "failed", and the cause cannot be read in CI.
 fn collect_from_local(top: Vec<SourceItem>) -> Collected {
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
 
@@ -38,12 +39,13 @@ fn collect_from_local(top: Vec<SourceItem>) -> Collected {
     });
     let out: Result<Collected, AppError> = rx
         .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-        .expect("収集が返らない — reparse point を辿って junction cycle に入っている (#1535)");
+        .expect("collection never returned: followed reparse points into a junction cycle (#1535)");
     handle.join().unwrap();
-    out.expect("収集は成功する")
+    out.expect("collection succeeds")
 }
 
-/// 上位項目（フォルダー）1 件。ローカル FS のフォルダーは列挙でも `FileType::Directory`。
+/// One top-level item (a folder). A folder on the local FS is `FileType::Directory` in enumeration
+/// too.
 fn top_dir(rel_name: &str, path: &Path) -> SourceItem {
     SourceItem {
         path: path.to_path_buf(),
@@ -55,16 +57,17 @@ fn top_dir(rel_name: &str, path: &Path) -> SourceItem {
     }
 }
 
-/// 相対表示名を列挙順に依存しない形（ソート済み）で取り出す。`FindFirstFileW` の返す順序は
-/// ディレクトリの内部順であって、テストが決められるものではない。
+/// Extracts the relative display names in a form independent of the enumeration order (sorted).
+/// The order `FindFirstFileW` returns is the directory's internal order, not something a test can
+/// decide.
 fn sorted_names(out: &Collected) -> Vec<String> {
     let mut names: Vec<String> = out.entries.iter().map(|e| e.rel_name.clone()).collect();
     names.sort();
     names
 }
 
-/// `root/inner` の中に `root` 自身（＝祖先）を指すジャンクションを 1 つ置いた木を作る。
-/// 返すのは `(TempDir, root)`。`TempDir` は生かしておかないと消える。
+/// Builds a tree with one junction inside `root/inner` that points to `root` itself (= an
+/// ancestor). Returns `(TempDir, root)`. The `TempDir` disappears unless kept alive.
 fn tree_with_ancestor_junction() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("root");
@@ -75,10 +78,10 @@ fn tree_with_ancestor_junction() -> (TempDir, PathBuf) {
     (tmp, root)
 }
 
-/// 配下のジャンクションには降りない。記述子にも載せない。
+/// Does not descend into a junction underneath, and does not put it in the descriptors either.
 ///
-/// ガードが無ければ `root\inner\up\inner\up\...` と際限なく深くなり、`MAX_PATH` に当たるまで
-/// 終わらない（#1516 の実測では 42 階層）。
+/// Without the guard it would go on deepening without limit as `root\inner\up\inner\up\...`, and
+/// would not end until it hits `MAX_PATH` (42 levels as measured in #1516).
 #[test]
 fn descendant_junction_is_not_descended() {
     let (_tmp, root) = tree_with_ancestor_junction();
@@ -88,17 +91,18 @@ fn descendant_junction_is_not_descended() {
     assert_eq!(
         sorted_names(&out),
         vec!["root", "root\\inner", "root\\inner\\f.txt"],
-        "ジャンクション自身もその配下も記述子に載せない"
+        "neither the junction itself nor what is under it goes into the descriptors"
     );
     assert_eq!(
         out.retained_tops,
         vec![0],
-        "省略した事実は由来する上位項目に帰属する（外部 MOVE で出所を消させないため）"
+        "the fact of omission is attributed to the top-level item it came from (so an external MOVE does not delete the source)"
     );
 }
 
-/// リンクを含まない選択では `retained_tops` は空——つまり外部 MOVE の元削除は従来どおり行われる。
-/// ここが空にならないと、リンクと無関係なドラッグまで移動できなくなる。
+/// For a selection without links, `retained_tops` is empty — that is, deleting the source of an
+/// external MOVE is done as before. If this does not come out empty, even drags unrelated to links
+/// could no longer be moved.
 #[test]
 fn tree_without_links_reports_no_retained_tops() {
     let tmp = TempDir::new().unwrap();
@@ -115,9 +119,10 @@ fn tree_without_links_reports_no_retained_tops() {
     assert!(out.retained_tops.is_empty());
 }
 
-/// **省略は「リンクを含んでいた上位項目」だけに帰属する。** 複数選択のうち 1 つがリンクを抱えて
-/// いても、他の上位項目は運びきっているので外部 MOVE で消してよい。深い階層で省略した場合も、
-/// 起点の上位項目まで遡って帰属することを同時に確かめる。
+/// **The omission is attributed only to "the top-level item that contained the link".** Even if
+/// one of several selected items holds a link, the other top-level items were carried completely,
+/// so they may be deleted by an external MOVE. It also confirms that an omission at a deep level is
+/// attributed by tracing back to the originating top-level item.
 #[test]
 fn retained_tops_names_only_the_affected_top() {
     let (_tmp, root) = tree_with_ancestor_junction();
@@ -140,11 +145,12 @@ fn retained_tops_names_only_the_affected_top() {
     assert_eq!(
         out.retained_tops,
         vec![1],
-        "省略が起きたのは添字 1（root）の 2 段下。添字 0（clean）は巻き込まない"
+        "the omission happened two levels below index 1 (root). Index 0 (clean) is not involved"
     );
 }
 
-/// 利用者が掴んだ上位項目がジャンクションなら 1 段降りる（意図してリンクを選んだケース）。
+/// If the top-level item the user grabbed is a junction, descend one level (the case where the
+/// user chose the link on purpose).
 #[test]
 fn top_level_junction_is_descended_once() {
     let tmp = TempDir::new().unwrap();
@@ -160,12 +166,13 @@ fn top_level_junction_is_descended_once() {
     assert_eq!(
         sorted_names(&out),
         vec!["link", "link\\a.txt", "link\\sub", "link\\sub\\deep.bin"],
-        "リンク先の中身は渡る（相対名はリンクの表示名から始まる）"
+        "the contents of the link target are handed over (the relative names start from the display name of the link)"
     );
 }
 
-/// 祖先を指すジャンクションを**上位項目に選んでも**有限で終わる。1 段降りた先の子は再び
-/// ガードを通るため、`up` → `root` → `inner` → （`up` は落ちる）で打ち止めになる。
+/// Even if a junction pointing to an ancestor is **chosen as a top-level item**, it ends
+/// finitely. The children one level down go through the guard again, so it stops at `up` → `root`
+/// → `inner` → (`up` is dropped).
 #[test]
 fn top_level_ancestor_junction_terminates() {
     let (_tmp, root) = tree_with_ancestor_junction();
@@ -176,15 +183,16 @@ fn top_level_ancestor_junction_terminates() {
     assert_eq!(
         sorted_names(&out),
         vec!["up", "up\\inner", "up\\inner\\f.txt"],
-        "1 段降りた先の子ジャンクションは落ちる"
+        "a child junction one level down is dropped"
     );
 }
 
-/// ファイルのシンボリックリンクも配下から落とす。実体の二重転送を避けるためで、フォルダーの
-/// リンクと規則を揃える（`FileType::Symlink` としても属性ビットとしても弾かれる）。
+/// A file symlink is also dropped from underneath. This is to avoid transferring the real entity
+/// twice, and matches the rule for folder links (it is rejected both as `FileType::Symlink` and as
+/// an attribute bit).
 ///
-/// シンボリックリンクの作成には特権が要るので、無い環境ではスキップする。ジャンクション側の
-/// テストは必ず走るため、これだけで全体が緑になることはない。
+/// Creating a symlink needs a privilege, so it is skipped in an environment without one. The
+/// junction-side tests always run, so this alone can never make the whole thing green.
 #[test]
 fn descendant_file_symlink_is_skipped() {
     let tmp = TempDir::new().unwrap();
@@ -201,6 +209,6 @@ fn descendant_file_symlink_is_skipped() {
     assert_eq!(
         sorted_names(&out),
         vec!["root", "root\\real.txt"],
-        "リンクは記述子に載せない（実体は 1 回だけ渡る）"
+        "the link is not put in the descriptors (the real entity is handed over only once)"
     );
 }

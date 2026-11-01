@@ -1,39 +1,44 @@
-//! クラウド／アーカイブ FS → 外部アプリ（Explorer 等）へのドラッグ（遅延レンダリング, #597）。
+//! Drag from a cloud / archive FS to an external app (Explorer, etc.) (delayed rendering, #597).
 //!
-//! 既存の NextFiler→外部ドラッグ（#589）は `CF_HDROP`（物理ファイルパスの配列）でデータを渡すため、
-//! `gdrive://<id>` 等の仮想パスやアーカイブ内の未展開ファイルは実体が無く渡せない。本モジュールは
-//! **遅延レンダリング**で非ローカルソースを外部へ供給する独自 [`IDataObject`] を提供する。
+//! The existing NextFiler → external drag (#589) hands over data as `CF_HDROP` (an array of
+//! physical file paths), so virtual paths such as `gdrive://<id>` and not-yet-extracted files
+//! inside an archive have no real entity and cannot be handed over. This module provides its own
+//! [`IDataObject`] that supplies a non-local source to the outside by **delayed rendering**.
 //!
-//! - `CFSTR_FILEDESCRIPTORW`（`FILEGROUPDESCRIPTORW`）: ドラッグ中はファイル名・サイズ・属性の
-//!   メタ情報のみ提供する。
-//! - `CFSTR_FILECONTENTS`（`TYMED_ISTREAM`, `lindex=i`）: ドロップ先が i 番目のファイルを要求した
-//!   瞬間に [`FileSystem::open_read`] でその場ダウンロード／展開し、[`ReadStream`]（`IStream`）で
-//!   本体を供給する。
+//! - `CFSTR_FILEDESCRIPTORW` (`FILEGROUPDESCRIPTORW`): during the drag, provides only the
+//!   meta information of file name, size and attributes.
+//! - `CFSTR_FILECONTENTS` (`TYMED_ISTREAM`, `lindex=i`): at the moment the drop target requests the
+//!   i-th file, downloads / extracts it on the spot with [`FileSystem::open_read`] and supplies
+//!   the body through a [`ReadStream`] (`IStream`).
 //!
-//! `IDataObjectAsyncCapability` を実装してドロップ後の本体転送をドロップ先のワーカースレッドで
-//! 行わせ、`DoDragDrop` を即座に返して UI スレッドを固めない。`windows` の `#[implement]` は既定で
-//! アジャイル（フリースレッドマーシャラ）のため、クロスプロセスの `IStream::Read` は OS の RPC
-//! ワーカースレッド上で実行され、UI スレッドを巻き込まない。
+//! It implements `IDataObjectAsyncCapability` so that the body transfer after the drop is done on
+//! the drop target's worker thread, and `DoDragDrop` returns immediately without freezing the UI
+//! thread. `#[implement]` of `windows` is agile (a free-threaded marshaler) by default, so a
+//! cross-process `IStream::Read` is executed on an OS RPC worker thread and does not involve the
+//! UI thread.
 //!
-//! 同じデータオブジェクトをクリップボードへも載せる（#874,
-//! [`make_virtual_clipboard_data_object`]）。D&D との違いは 2 点で、(1) 効果の伝え方が
-//! `DoDragDrop` の `dwOKEffects` ではなく `CFSTR_PREFERREDDROPEFFECT`（貼り付け側が読む形式）に
-//! なるため自前で供給する、(2) move（カット）は扱わない。遅延レンダリングのまま元を消すと、
-//! 貼り付けが起きる前・複数回貼り付け・そもそも貼り付けられずに終わる、のいずれとも整合しない
-//! ため、クリップボードはコピー固定にする（`allow_move = false`, `move_sources` 空）。
+//! The same data object is also put on the clipboard (#874,
+//! [`make_virtual_clipboard_data_object`]). There are two differences from the D&D: (1) the way the
+//! effect is conveyed is `CFSTR_PREFERREDDROPEFFECT` (a format the pasting side reads) rather than
+//! `dwOKEffects` of `DoDragDrop`, so it is supplied on its own, and (2) move (cut) is not handled.
+//! Deleting the source while rendering is delayed is consistent with none of: before the paste
+//! happens, pasting several times, or never being pasted at all, so the clipboard is fixed to copy
+//! (`allow_move = false`, `move_sources` empty).
 //!
-//! # エントリ列そのものも遅延解決する（#1521）
+//! # The entry list itself is also resolved lazily (#1521)
 //!
-//! 記述子（`CFSTR_FILEDESCRIPTORW`）に載せるエントリ列は、フォルダーを含む選択では配下の
-//! **再帰列挙**になる。これを D&D 開始時／クリップボード投入時に行うと、非ローカル FS では
-//! その間 UI スレッドが固まる。そこでエントリ列は [`collect::EntrySet`] が背景スレッドで用意し、
-//! `GetData` が要求された時点で待ち合わせる（[`collect`] のモジュールドキュメント参照）。
-//! ドラッグ開始とクリップボード投入は待たないので、UI スレッドは止まらない。
+//! The entry list put into the descriptors (`CFSTR_FILEDESCRIPTORW`) becomes a **recursive
+//! enumeration** of what is underneath for a selection that includes folders. Doing this at the
+//! start of the D&D / at clipboard placement would freeze the UI thread in the meantime on a
+//! non-local FS. So the entry list is prepared by [`collect::EntrySet`] on a background thread,
+//! and awaited at the time `GetData` is requested (see the module documentation of [`collect`]).
+//! Drag start and clipboard placement do not wait, so the UI thread does not stop.
 
 pub mod collect;
 
-/// 収集が reparse point を辿らないこと（#1535）。本物のローカル FS と実ジャンクションを使うため、
-/// モックで完結する [`collect`] 内のテストとは別ファイルにしている。
+/// Collection does not follow a reparse point (#1535). It uses the real local FS and a real
+/// junction, so it is in a separate file from the tests inside [`collect`] that are self-contained
+/// with mocks.
 #[cfg(test)]
 mod collect_reparse_tests;
 
@@ -71,16 +76,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
 
-/// 「NextFiler 自身が載せた仮想データ」を識別する私的クリップボード形式。内部ペインへ
-/// ドロップ（#597）／貼り付け（#874）されたとき、受け側が遅延レンダリングではなく効率的な
-/// クロス FS 転送（`handle_internal_drop` / `submit_transfer`）へ合流できるよう、データには
-/// 自プロセス ID を載せて同一インスタンス由来かを確認する。
+/// A private clipboard format that identifies "virtual data that NextFiler itself put". When it is
+/// dropped (#597) / pasted (#874) into an internal pane, the data carries the own process ID so
+/// that the receiving side can confirm it comes from the same instance and join the efficient
+/// cross-FS transfer (`handle_internal_drop` / `submit_transfer`) instead of delayed rendering.
 const VIRTUAL_SOURCE_FORMAT: PCWSTR = w!("NextFilerVirtualSource");
 
-/// 渡された `IDataObject` が「このプロセス自身の」仮想ファイルのドラッグ／クリップボード投入か
-/// 判定する。マーカー形式のデータ（自プロセス ID）が現在のプロセス ID と一致するときだけ `true`。
-/// 別アプリ／別インスタンスの仮想データでは `false`（自分の選択・自分の記録をソースに誤用しない
-/// ため）。
+/// Judges whether the given `IDataObject` is a drag / clipboard placement of virtual files "of
+/// this very process". Returns `true` only when the marker-format data (the own process ID) matches
+/// the current process ID. It is `false` for virtual data of another app / another instance (so
+/// that one's own selection and one's own record are not misused as the source).
 pub fn is_own_virtual_source(data: &IDataObject) -> bool {
     let cf = unsafe { RegisterClipboardFormatW(VIRTUAL_SOURCE_FORMAT) } as u16;
     let fmt = FORMATETC {
@@ -107,43 +112,48 @@ pub fn is_own_virtual_source(data: &IDataObject) -> bool {
     }
 }
 
-/// ドラッグするエントリ 1 件のメタ情報。`FILEGROUPDESCRIPTORW` の 1 記述子に対応する。
+/// Meta information of one dragged entry. Corresponds to one descriptor of
+/// `FILEGROUPDESCRIPTORW`.
 #[derive(Clone, Debug)]
 pub struct VirtualEntry {
-    /// FS 上のパス（`gdrive://<id>` やアーカイブ内相対パス）。`is_dir` のときは未使用。
+    /// Path on the FS (`gdrive://<id>` or a relative path inside an archive). Unused when `is_dir`.
     pub path: PathBuf,
-    /// ドラッグ内での相対表示名。フォルダー配下は `"dir/sub/file"`（Phase 3）。
+    /// Relative display name within the drag. Underneath a folder it is `"dir/sub/file"`
+    /// (Phase 3).
     ///
-    /// **変換して書き出す項目では出所の名前と違う**（#1874。`メモ` → `メモ.docx`）。
+    /// **For an item that is converted when written out it differs from the name of the source**
+    /// (#1874; `メモ` → `メモ.docx`).
     pub rel_name: String,
-    /// バイトサイズ。`None` は**不明**（#1874）。
+    /// Size in bytes. `None` is **unknown** (#1874).
     ///
-    /// **`0` と区別する。** `0` は「空のファイル」という確かな答えで、記述子はそう名乗って
-    /// よい。分からないものを `0` と名乗ると、ドロップ先は空ファイルを作る準備をする。
-    /// [`make_descriptor`] は `None` のとき `FD_FILESIZE` を立てず、「サイズは書いていない」と
-    /// 伝える。
+    /// **Distinguish it from `0`.** `0` is the firm answer "an empty file", and the descriptor may
+    /// advertise that. If something unknown were advertised as `0`, the drop target would prepare
+    /// to create an empty file. When `None`, [`make_descriptor`] does not set `FD_FILESIZE` and
+    /// conveys that "the size is not written".
     pub size: Option<u64>,
-    /// ディレクトリか。`true` のとき本体（`CFSTR_FILECONTENTS`）は供給しない。
+    /// Whether it is a directory. When `true`, the body (`CFSTR_FILECONTENTS`) is not supplied.
     pub is_dir: bool,
-    /// 変換して書き出す項目なら、その計画（#1874）。本体（`CFSTR_FILECONTENTS`）を要求
-    /// されたときに [`FileSystem::open_read`] ではなく
+    /// For an item that is converted when written out, its plan (#1874). When the body
+    /// (`CFSTR_FILECONTENTS`) is requested, it goes through
     /// [`ExportableFileSystem::open_export`](crate::domain::file_system::ExportableFileSystem::open_export)
-    /// を通す。
+    /// rather than [`FileSystem::open_read`].
     ///
-    /// **記述子を組んだときと同じ計画を使う**——名前だけ `.docx` にして中身を別の形式で
-    /// 返す形が作れないよう、判断を 1 回に閉じる。
+    /// **Use the same plan as when the descriptor was built** — the decision is closed into a
+    /// single time so that a form cannot be produced that gives only the name `.docx` and returns
+    /// the contents in another format.
     pub export: Option<ExportPlan>,
 }
 
-// ===================== IStream（遅延レンダリングの本体供給） =====================
+// ===================== IStream (supplying the body of delayed rendering) =====================
 
 struct ReadStreamState {
     reader: Box<dyn Read + Send>,
     pos: u64,
 }
 
-/// `Box<dyn Read>` を前方読み取り専用の `IStream` として公開するラッパー。`Read` は逐次 pull、
-/// `Stat` は既知サイズ返却、`Seek` は現在位置取得と前方スキップのみ対応する（巻き戻し不可）。
+/// A wrapper that exposes a `Box<dyn Read>` as a forward-read-only `IStream`. `Read` pulls
+/// sequentially, `Stat` returns the known size, and `Seek` supports only getting the current
+/// position and skipping forward (no rewinding).
 #[implement(IStream)]
 struct ReadStream {
     inner: Mutex<ReadStreamState>,
@@ -206,7 +216,7 @@ impl IStream_Impl for ReadStream_Impl {
             return Err(STG_E_INVALIDFUNCTION.into());
         };
         if target < st.pos as i64 {
-            // 前方読み取り専用ストリームのため巻き戻しは不可。
+            // This is a forward-read-only stream, so rewinding is not possible.
             return Err(STG_E_INVALIDFUNCTION.into());
         }
         let mut to_skip = target as u64 - st.pos;
@@ -302,74 +312,88 @@ impl IStream_Impl for ReadStream_Impl {
     }
 }
 
-// ===================== IDataObject（仮想ファイルの記述子＋本体供給） =====================
+// ============== IDataObject (descriptors of virtual files + supplying the body) ==============
 
-/// 非ローカル→外部 move 完了後の元削除要求のペイロード（`AppMessage::VirtualMoveDelete`）。
-/// `EndOperation`（非同期転送完了）がワーカースレッドから投函し、UI スレッドのハンドラーが
-/// `submit_delete` で FS-aware・Undo 連携の削除を投入する。
+/// Payload of the source-deletion request after a non-local → external move completes
+/// (`AppMessage::VirtualMoveDelete`). `EndOperation` (async transfer completion) posts it from the
+/// worker thread, and the UI-thread handler submits an FS-aware, Undo-integrated deletion with
+/// `submit_delete`.
 pub struct VirtualMoveDeletePayload {
     pub fs: Arc<dyn FileSystem>,
-    /// 削除対象の top-level（path, 表示名）。ドラッグ起動時に確定（後続の選択変更に影響されない）。
+    /// The top-level (path, display name) to delete. Settled when the drag starts (not affected by
+    /// later selection changes).
     pub items: Vec<(PathBuf, String)>,
 }
 
-/// 非ローカルソースを外部へ供給する独自 `IDataObject`。`CFSTR_FILEDESCRIPTORW` と
-/// `CFSTR_FILECONTENTS` のみを生成し、ドラッグ画像等のヘルパー書き込み（`SetData`）は受理して
-/// 破棄する。`performed_effect` はドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で通知した実効果
-/// （move 判定用, Phase 4）。
+/// A dedicated `IDataObject` that supplies a non-local source to the outside. It produces only
+/// `CFSTR_FILEDESCRIPTORW` and `CFSTR_FILECONTENTS`, and accepts and discards helper writes such as
+/// the drag image (`SetData`). `performed_effect` is the actual effect the drop target notified
+/// with `CFSTR_PERFORMEDDROPEFFECT` (for the move decision, Phase 4).
 ///
-/// `IDataObjectAsyncCapability` で非同期転送を有効化（`async_mode` 既定 true）するため、ドロップ
-/// 完了（`DoDragDrop` 復帰）後も `GetData`/`open_read` がワーカースレッドで継続し得る。よって外部
-/// move の元削除は転送中の読み取りと衝突しないよう `EndOperation` まで遅延し、`main_hwnd` へ
-/// `AppMessage::VirtualMoveDelete` を投函して UI スレッドに委ねる。
+/// `IDataObjectAsyncCapability` enables async transfer (`async_mode` defaults to true), so
+/// `GetData`/`open_read` may continue on a worker thread even after the drop completes (the return
+/// of `DoDragDrop`). Therefore the source deletion of an external move is deferred until
+/// `EndOperation` so that it does not collide with reads during the transfer, and
+/// `AppMessage::VirtualMoveDelete` is posted to `main_hwnd` to leave it to the UI thread.
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 struct VirtualFileDataObject {
     fs: Arc<dyn FileSystem>,
-    /// 記述子に載せるエントリ列。収集が終わっていなければ `GetData` を呼んだスレッドが待つ（#1521）。
+    /// The entry list to put into the descriptors. If the collection has not finished, the thread
+    /// that called `GetData` waits (#1521).
     entries: Arc<EntrySet>,
-    /// 外部 move 完了時の削除対象 top-level（path, 表示名）。
+    /// The top-level (path, display name) to delete when an external move completes.
     move_sources: Vec<(PathBuf, String)>,
-    /// 削除要求の投函先メインウィンドウ（`WindowState` を持つ）。`HWND` は Send でないため isize で保持。
+    /// The main window to post the deletion request to (it holds the `WindowState`). `HWND` is not
+    /// Send, so it is held as isize.
     main_hwnd: isize,
-    /// 書き込み可能ソースか（move 元削除が可能か）。読み取り専用アーカイブは false。
+    /// Whether the source is writable (whether deleting the source of a move is possible). A
+    /// read-only archive is false.
     allow_move: bool,
-    /// `CFSTR_PREFERREDDROPEFFECT` として供給する効果（#874）。クリップボード投入時のみ
-    /// `Some(DROPEFFECT_COPY)`。D&D は効果を `DoDragDrop` の `dwOKEffects` で伝えるため `None`。
+    /// The effect supplied as `CFSTR_PREFERREDDROPEFFECT` (#874). `Some(DROPEFFECT_COPY)` only at
+    /// clipboard placement. D&D conveys the effect through `dwOKEffects` of `DoDragDrop`, so
+    /// `None`.
     preferred_effect: Option<u32>,
     cf_filedescriptor: u16,
     cf_filecontents: u16,
     cf_preferred: u16,
     cf_performed: u16,
     cf_marker: u16,
-    /// ドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で通知した実効果。値が `DROPEFFECT_NONE`
-    /// （＝最適化 move でターゲットが元を削除済み／効果なし）でも「通知された」ことに意味があるため、
-    /// 通知の有無は [`Self::performed_notified`] で別に持つ（値だけでは初期値と区別できない）。
+    /// The actual effect the drop target notified with `CFSTR_PERFORMEDDROPEFFECT`. Even when the
+    /// value is `DROPEFFECT_NONE` (= in an optimized move the target already deleted the source /
+    /// no effect), the fact that it "was notified" is meaningful, so whether it was notified is
+    /// held separately in [`Self::performed_notified`] (the value alone cannot be told from the
+    /// initial value).
     performed_effect: Arc<AtomicU32>,
-    /// `SetData(CFSTR_PERFORMEDDROPEFFECT)` を受け取ったか。`false` のときだけ `DoDragDrop` の返却
-    /// 効果／`EndOperation` の `dwEffects` へフォールバックしてよい。
+    /// Whether `SetData(CFSTR_PERFORMEDDROPEFFECT)` was received. Only when `false` may it fall
+    /// back to the effect returned by `DoDragDrop` / `dwEffects` of `EndOperation`.
     performed_notified: Arc<AtomicBool>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
-    /// `StartOperation` が呼ばれた（＝ドロップ先が非同期転送を採用した）か。`run_virtual_file_drag`
-    /// が `DoDragDrop` 復帰後に参照し、true なら元削除を `EndOperation` に委ねる。
+    /// Whether `StartOperation` was called (= the drop target adopted async transfer).
+    /// `run_virtual_file_drag` consults it after `DoDragDrop` returns, and if true it leaves the
+    /// source deletion to `EndOperation`.
     async_started: Arc<AtomicBool>,
-    /// 元削除要求を二重投函しないためのガード。
+    /// A guard so that the source-deletion request is not posted twice.
     delete_posted: AtomicBool,
 }
 
-/// 外部 move の完了で**消してよい** top-level だけを返す（#1535）。
+/// Returns only the top-level items **that may be deleted** when an external move completes
+/// (#1535).
 ///
-/// 消してよいのは「運びきった」項目だけである。配下のリンクを省略した上位項目は宛先にリンクが
-/// 作られていないため、消すとリンク先の実体が無傷でもリンクそのものが黙って失われる
-/// （`copy_one_item` が `skipped_descendant` で防いでいるのと同じ。#1516）。収集が未完了／失敗の
-/// ときは 1 件も返さない——記述子が渡っていない＝何も転送されていないため。
+/// Only items that were "carried completely" may be deleted. For a top-level item whose link
+/// underneath was omitted, the link was not created at the destination, so deleting would silently
+/// lose the link itself even though the real entity at the link target is intact (the same as what
+/// `copy_one_item` prevents with `skipped_descendant`; #1516). When the collection is incomplete /
+/// failed, nothing is returned — the descriptors were not handed over = nothing was transferred.
 ///
-/// **元削除の経路は非同期（`EndOperation`）と同期フォールバック（`run_virtual_file_drag` の戻り）の
-/// 2 つあるので、判定はここ 1 箇所に集約する。** 入口ごとに書くと入口を足すたび取りこぼす
-/// （#1274 で 3 度再発したのと同じ形）。
+/// **There are two routes for source deletion, async (`EndOperation`) and the synchronous fallback
+/// (the return of `run_virtual_file_drag`), so the decision is concentrated in this one place.**
+/// Writing it per entry point misses one each time an entry point is added (the same form as what
+/// recurred three times in #1274).
 ///
-/// `move_sources` は収集の入力 `top` と同じ並び（`drag_source_virtual_entries` が同一の `Vec` から
-/// 両方を作る）なので、[`Collected::retained_tops`] の添字がそのまま対応する。
+/// `move_sources` has the same order as the collection's input `top`
+/// (`drag_source_virtual_entries` builds both from the same `Vec`), so the indexes of
+/// [`Collected::retained_tops`] correspond as they are.
 fn deletable_move_sources(
     entries: &EntrySet,
     move_sources: &[(PathBuf, String)],
@@ -385,11 +409,12 @@ fn deletable_move_sources(
         .collect()
 }
 
-/// 同期フォールバック（`DoDragDrop` 復帰時点）で即時削除すべき top-level を決める。
+/// Decides the top-level items to delete immediately in the synchronous fallback (at the time
+/// `DoDragDrop` returns).
 ///
-/// [`run_virtual_file_drag`] から切り出しているのは、モーダルの `DoDragDrop` に入らずにこの判定
-/// だけをテストで固定するため。非同期経路（[`VirtualFileDataObject::post_move_delete_if_needed`]）
-/// と同じ [`deletable_move_sources`] を通す。
+/// It is split out of [`run_virtual_file_drag`] so that this decision alone can be pinned by a test
+/// without entering the modal `DoDragDrop`. It goes through the same [`deletable_move_sources`] as
+/// the async route ([`VirtualFileDataObject::post_move_delete_if_needed`]).
 fn sync_fallback_delete_targets(
     allow_move: bool,
     effective: u32,
@@ -426,8 +451,9 @@ impl VirtualFileDataObject {
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
             performed_notified: Arc::new(AtomicBool::new(false)),
-            // 非同期転送を広告し、ドロップ先（Explorer 等）にワーカースレッドで本体を引かせて
-            // `DoDragDrop` を即時復帰させる（UI スレッドを固めない, #597 主目的）。
+            // Advertise async transfer, so the drop target (Explorer, etc.) pulls the body on a
+            // worker thread and `DoDragDrop` returns immediately (the UI thread is not frozen,
+            // the main purpose of #597).
             async_mode: AtomicBool::new(true),
             in_operation: AtomicBool::new(false),
             async_started: Arc::new(AtomicBool::new(false)),
@@ -435,13 +461,17 @@ impl VirtualFileDataObject {
         }
     }
 
-    /// 外部 move 完了時、転送が完了した `EndOperation` の時点で元削除要求を UI スレッドへ投函する。
-    /// 二重投函はガードし、書き込み可能ソース・move 効果・削除対象ありのときだけ送る。
+    /// When an external move completes, posts the source-deletion request to the UI thread at the
+    /// time of `EndOperation`, when the transfer has finished. A double post is guarded against,
+    /// and it is sent only for a writable source, a move effect, and when there is something to
+    /// delete.
     ///
-    /// **運びきっていない top-level は消さない**（#1535）。収集が配下のリンクを省略した上位項目は
-    /// 宛先にリンクが作られていないため、消すとリンク先の実体が無傷でもリンクそのものが黙って
-    /// 失われる（`copy_one_item` が `skipped_descendant` で防いでいるのと同じ。#1516）。収集が
-    /// 完了していない／失敗した場合も同様に消さない——「運びきった」と確認できていないため。
+    /// **A top-level item that was not carried completely is not deleted** (#1535). For a
+    /// top-level item whose link underneath the collection omitted, the link was not created at the
+    /// destination, so deleting would silently lose the link itself even though the real entity at
+    /// the link target is intact (the same as what `copy_one_item` prevents with
+    /// `skipped_descendant`; #1516). It is likewise not deleted when the collection has not
+    /// completed / failed — because it is not confirmed to have been "carried completely".
     fn post_move_delete_if_needed(&self, effective: u32) {
         if !self.allow_move
             || effective & DROPEFFECT_MOVE.0 == 0
@@ -474,18 +504,19 @@ impl VirtualFileDataObject {
     }
 }
 
-/// データオブジェクトが誰にも要らなくなったら、進行中の収集を打ち切る（#1521）。
+/// When nobody needs the data object any more, cuts off the collection in progress (#1521).
 ///
-/// ドラッグならドロップされずに終わったとき、クリップボードなら別のデータで置き換えられた
-/// ときにここへ来る。非同期転送の最中は OS 側が参照を持っているため、途中で切れる心配はない。
+/// It comes here when a drag ended without being dropped, and for the clipboard when it was
+/// replaced by other data. During an async transfer the OS side holds a reference, so there is no
+/// worry of it being cut off midway.
 impl Drop for VirtualFileDataObject {
     fn drop(&mut self) {
         self.entries.cancel();
     }
 }
 
-/// `FILEGROUPDESCRIPTORW`（`cItems` + `FILEDESCRIPTORW` 配列, ともに `packed(1)`）をバイト列へ
-/// 直列化する。`open_read` に依存しない純粋関数。
+/// Serializes a `FILEGROUPDESCRIPTORW` (`cItems` + a `FILEDESCRIPTORW` array, both `packed(1)`)
+/// into bytes. A pure function that does not depend on `open_read`.
 fn serialize_group_descriptor(entries: &[VirtualEntry]) -> Vec<u8> {
     let fd_size = std::mem::size_of::<FILEDESCRIPTORW>();
     let mut buf = Vec::with_capacity(4 + entries.len() * fd_size);
@@ -498,12 +529,13 @@ fn serialize_group_descriptor(entries: &[VirtualEntry]) -> Vec<u8> {
     buf
 }
 
-/// 1 エントリの `FILEDESCRIPTORW` を組み立てる。
-/// **サイズを知らないなら `FD_FILESIZE` を立てない**（#1874）。`FILEDESCRIPTORW` の各
-/// フィールドはフラグで有効／無効が決まる仕様なので、「書いていない」と言う手段がある。
-/// 変換して書き出す項目（Google ネイティブ形式）の実バイト数は `export` の応答まで分からず、
-/// 一覧の値は本体バイトの量ではない——立てたまま嘘の値を入れると、ドロップ先はその総量で
-/// 進捗と空き容量を判断する。
+/// Builds the `FILEDESCRIPTORW` of one entry.
+/// **If the size is not known, do not set `FD_FILESIZE`** (#1874). Each field of
+/// `FILEDESCRIPTORW` is valid / invalid according to a flag by specification, so there is a way
+/// to say "not written". The real byte count of an item converted when written out (a Google
+/// native format) is not known until the response of `export`, and the list's value is not the
+/// amount of body bytes — if the flag were left set with a false value in it, the drop target
+/// would judge progress and free space by that total.
 fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
     let mut fd = FILEDESCRIPTORW::default();
     let mut flags = FD_UNICODE.0 as u32 | FD_ATTRIBUTES.0 as u32;
@@ -523,8 +555,9 @@ fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
         fd.nFileSizeHigh = (size >> 32) as u32;
         fd.nFileSizeLow = (size & 0xFFFF_FFFF) as u32;
     }
-    // cFileName は 260 要素。末尾 NUL を残すため最大 259 要素まで。packed 構造体のフィールドへ
-    // 直接参照を取ると未アライン参照になるため、ローカル配列を組んでから丸ごと代入する。
+    // cFileName has 260 elements. Up to 259 elements at most, to leave the trailing NUL. Taking a
+    // direct reference to a field of a packed struct would be an unaligned reference, so build a
+    // local array and assign it whole.
     let mut name = [0u16; 260];
     for (i, c) in entry.rel_name.encode_utf16().take(259).enumerate() {
         name[i] = c;
@@ -533,19 +566,21 @@ fn make_descriptor(entry: &VirtualEntry) -> FILEDESCRIPTORW {
     fd
 }
 
-/// ドロップ／貼り付けの実効果を決める。`performed` は `CFSTR_PERFORMEDDROPEFFECT` でドロップ先が
-/// `SetData` 通知した実結果（権威ある経路）で、**通知されていれば値が `DROPEFFECT_NONE` でも**
-/// それを採る。`reported`（`DoDragDrop` の返却効果／`EndOperation` の `dwEffects`）へ落とすのは
-/// 通知が一切無かったとき（`None`）だけ。
+/// Decides the actual effect of a drop / paste. `performed` is the actual result (the
+/// authoritative route) that the drop target notified with `SetData` of
+/// `CFSTR_PERFORMEDDROPEFFECT`, and **if it was notified, it is taken even when the value is
+/// `DROPEFFECT_NONE`**. It falls back to `reported` (the effect returned by `DoDragDrop` /
+/// `dwEffects` of `EndOperation`) only when there was no notification at all (`None`).
 ///
-/// 通知された `NONE` は「最適化 move でターゲットが元を削除済み」または「効果なし」を意味するため、
-/// ここで `reported` の `MOVE` へフォールバックすると元をもう一度消してデータ損失になる。ローカル
-/// パスのドラッグ（[`super::drag_source::should_delete_source`]）と同じ扱い。
+/// A notified `NONE` means "the target already deleted the source in an optimized move" or "no
+/// effect", so falling back to the `MOVE` of `reported` here would delete the source a second time
+/// and lose data. The same handling as the drag of local paths
+/// ([`super::drag_source::should_delete_source`]).
 fn effective_effect(performed: Option<u32>, reported: u32) -> u32 {
     performed.unwrap_or(reported)
 }
 
-/// `TYMED_HGLOBAL` の `FORMATETC`（`DVASPECT_CONTENT` / 全体）を作る。
+/// Builds a `FORMATETC` of `TYMED_HGLOBAL` (`DVASPECT_CONTENT` / whole).
 fn hglobal_format(cf: u16) -> FORMATETC {
     FORMATETC {
         cfFormat: cf,
@@ -556,7 +591,7 @@ fn hglobal_format(cf: u16) -> FORMATETC {
     }
 }
 
-/// `HGLOBAL` を保持する `STGMEDIUM`（受領側が `ReleaseStgMedium` で解放）を作る。
+/// Builds a `STGMEDIUM` that holds an `HGLOBAL` (the receiver frees it with `ReleaseStgMedium`).
 fn hglobal_medium(h: HGLOBAL) -> STGMEDIUM {
     STGMEDIUM {
         tymed: TYMED_HGLOBAL.0 as u32,
@@ -565,7 +600,7 @@ fn hglobal_medium(h: HGLOBAL) -> STGMEDIUM {
     }
 }
 
-/// `IStream` を保持する `STGMEDIUM`（受領側が `Release` で解放）を作る。
+/// Builds a `STGMEDIUM` that holds an `IStream` (the receiver frees it with `Release`).
 fn istream_medium(stream: IStream) -> STGMEDIUM {
     STGMEDIUM {
         tymed: TYMED_ISTREAM.0 as u32,
@@ -576,7 +611,7 @@ fn istream_medium(stream: IStream) -> STGMEDIUM {
     }
 }
 
-/// バイト列を移動可能・ゼロ初期化（`GHND`）の `HGLOBAL` へコピーする。
+/// Copies the bytes into a movable, zero-initialized (`GHND`) `HGLOBAL`.
 unsafe fn alloc_hglobal(bytes: &[u8]) -> WinResult<HGLOBAL> {
     let h = unsafe { GlobalAlloc(GHND, bytes.len())? };
     let p = unsafe { GlobalLock(h) } as *mut u8;
@@ -594,8 +629,8 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
         let f = unsafe { &*pformatetcin };
         if f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-            // 収集が終わっていなければここで待つ（#1521）。呼び出し元はドロップ先／貼り付け先の
-            // スレッドで、NextFiler の UI スレッドではない。
+            // If the collection has not finished, wait here (#1521). The caller is a thread of the
+            // drop target / paste target, not the UI thread of NextFiler.
             let collected = self
                 .entries
                 .wait()
@@ -609,8 +644,8 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             } else {
                 f.lindex as usize
             };
-            // 本体要求は記述子の後に来るので通常は待たない（記述子の索引が前提なので、
-            // 同じエントリ列を見る必要がある）。
+            // The body request comes after the descriptors, so normally it does not wait (it
+            // presumes the descriptors' index, so it must see the same entry list).
             let collected = self
                 .entries
                 .wait()
@@ -622,10 +657,11 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             if entry.is_dir {
                 return Err(DV_E_FORMATETC.into());
             }
-            // 変換して書き出す項目は `export` を通す（#1874）。**記述子を組んだときの計画を
-            // そのまま使う**ので、名乗った名前と中身の形式が食い違わない。応答が名乗った
-            // 実バイト数はここで初めて分かるため、`IStream::Stat` にはそれを載せる
-            // （記述子の時点では分からなかった値が、本体を渡す段では確定している）。
+            // An item converted when written out goes through `export` (#1874). It **uses the plan
+            // from when the descriptor was built as is**, so the advertised name and the format of
+            // the contents do not disagree. The real byte count the response advertised is first
+            // known here, so put it in `IStream::Stat` (a value that was unknown at the descriptor
+            // stage is settled at the stage of handing over the body).
             let (reader, size) = match &entry.export {
                 Some(plan) => self
                     .fs
@@ -644,7 +680,8 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             let stream: IStream = ReadStream::new(reader, size).into();
             Ok(istream_medium(stream))
         } else if f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
-            // 自インスタンス識別用に自プロセス ID を載せる（内部ドロップ／内部貼り付け判定用）。
+            // Put the own process ID to identify the own instance (for judging an internal drop /
+            // internal paste).
             let pid = unsafe { GetCurrentProcessId() };
             let h = unsafe { alloc_hglobal(&pid.to_ne_bytes())? };
             Ok(hglobal_medium(h))
@@ -652,8 +689,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             && f.cfFormat == self.cf_preferred
             && f.tymed & TYMED_HGLOBAL.0 as u32 != 0
         {
-            // クリップボード（#874）の貼り付け側は `dwOKEffects` を見られないため、この形式で
-            // コピー／移動を知る。仮想データはコピー固定（`make_virtual_clipboard_data_object`）。
+            // The pasting side of the clipboard (#874) cannot see `dwOKEffects`, so it learns copy
+            // / move through this format. Virtual data is fixed to copy
+            // (`make_virtual_clipboard_data_object`).
             let h = unsafe { alloc_hglobal(&effect.to_ne_bytes())? };
             Ok(hglobal_medium(h))
         } else {
@@ -699,14 +737,16 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         frelease: BOOL,
     ) -> WinResult<()> {
         let f = unsafe { &*pformatetc };
-        // ドロップ先が通知する実効果（move 判定用, Phase 4）だけ拾い、他のヘルパー書き込みは破棄する。
+        // Pick up only the actual effect the drop target notifies (for the move decision, Phase 4),
+        // and discard other helper writes.
         if f.cfFormat == self.cf_performed {
             let medium = unsafe { &*pmedium };
             if medium.tymed == TYMED_HGLOBAL.0 as u32 {
                 let p = unsafe { GlobalLock(medium.u.hGlobal) } as *const u32;
                 if !p.is_null() {
                     self.performed_effect.store(unsafe { *p }, Ordering::SeqCst);
-                    // 値を先に置いてから通知済みを立てる（読み手が true を見たら値は確定している）。
+                    // Place the value first and then set notified (when a reader sees true, the
+                    // value is settled).
                     self.performed_notified.store(true, Ordering::SeqCst);
                     unsafe {
                         let _ = GlobalUnlock(medium.u.hGlobal);
@@ -724,8 +764,9 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         if dwdirection != DATADIR_GET.0 as u32 {
             return Err(E_NOTIMPL.into());
         }
-        // マーカーも列挙に載せる。クリップボード経由（#874）では受け側が `GetData` を試す前に
-        // `IsClipboardFormatAvailable` で自前データかを判定でき、そちらは列挙結果に基づくため。
+        // Put the marker in the enumeration too. Via the clipboard (#874), the receiving side can
+        // judge whether it is its own data with `IsClipboardFormatAvailable` before trying
+        // `GetData`, and that is based on the enumeration result.
         let mut fmts = vec![
             hglobal_format(self.cf_filedescriptor),
             FORMATETC {
@@ -777,8 +818,9 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         _pbcreserved: Ref<windows::Win32::System::Com::IBindCtx>,
     ) -> WinResult<()> {
         self.in_operation.store(true, Ordering::SeqCst);
-        // 非同期転送が採用された印。run_virtual_file_drag が DoDragDrop 復帰後に参照し、
-        // 元削除を EndOperation 側へ委ねる（即時削除しない）。
+        // A mark that async transfer was adopted. run_virtual_file_drag consults it after
+        // DoDragDrop returns, and leaves the source deletion to the EndOperation side (it does not
+        // delete immediately).
         self.async_started.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -794,8 +836,10 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         dweffects: u32,
     ) -> WinResult<()> {
         self.in_operation.store(false, Ordering::SeqCst);
-        // 転送完了後（本体読み取りが終わってから）に外部 move の元削除を投函する。実効果は
-        // performed（権威ある通知）を最優先し、通知が無いときだけ EndOperation の dwEffects を使う。
+        // After the transfer completes (once the body reads have finished), post the source
+        // deletion of an external move. For the actual effect, performed (the authoritative
+        // notification) has top priority, and the dwEffects of EndOperation is used only when
+        // there is no notification.
         if hresult.is_ok() {
             let performed = self.performed_notified.load(Ordering::SeqCst);
             let performed = performed.then(|| self.performed_effect.load(Ordering::SeqCst));
@@ -805,48 +849,56 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
     }
 }
 
-/// 仮想ドラッグの `dwOKEffects`（[`run_virtual_file_drag`] の doc を参照）。move は書き込み可能な
-/// ソースだけ、link は常に。規則はローカルのドラッグと 1 本（[`file_drag_ok_effects`]、#2447）。
+/// The `dwOKEffects` of a virtual drag (see the doc of [`run_virtual_file_drag`]). Move only for a
+/// writable source, link always. The rule is one with the local drag ([`file_drag_ok_effects`],
+/// #2447).
 ///
 /// [`file_drag_ok_effects`]: super::drag_source::file_drag_ok_effects
 fn ok_effects(allow_move: bool) -> DROPEFFECT {
     super::drag_source::file_drag_ok_effects(allow_move)
 }
 
-/// 非ローカルソース（クラウド／アーカイブ）の選択エントリで `DoDragDrop` を起動する（モーダル）。
+/// Starts `DoDragDrop` (modal) with the selected entries of a non-local source (cloud / archive).
 ///
-/// `dwOKEffects` に move を含めるのは書き込み可能なソース（クラウド）だけ。これは内部ドロップ
-/// （`handle_internal_drop`）のクロス FS move を成立させ（OLE はターゲット効果を `dwOKEffects` で
-/// マスクするため COPY だけだと move が NONE になる）、かつ外部 move 後の元削除を可能にするため。
-/// 読み取り専用ソース（アーカイブ）は COPY に留める。
+/// Move is included in `dwOKEffects` only for a writable source (cloud). This is to make the
+/// cross-FS move of an internal drop (`handle_internal_drop`) work (OLE masks the target effect
+/// with `dwOKEffects`, so with COPY alone a move becomes NONE) and to make source deletion after an
+/// external move possible. A read-only source (archive) is kept at COPY.
 ///
-/// **link は常に含める**（#1770）。ツリーのタグノードへのドロップは `DROPEFFECT_LINK` で
-/// 答える（コピーでも移動でもないタグの付与）ので、ここに無いと OLE が NONE へマスクして
-/// **クラウド / アーカイブの項目だけタグノードで禁止カーソルになる**（実機で踏んだ。ローカルの
-/// `CF_HDROP` ドラッグは `drag_source.rs` が元から link を含めている）。link は元削除の判定
-/// （`sync_fallback_delete_targets` / `post_move_delete_if_needed`）で move に数えないので、
-/// 外部のドロップ先が link を選んでも出所は消えない。
+/// **Link is always included** (#1770). A drop onto a tag node of the tree is answered with
+/// `DROPEFFECT_LINK` (tag assignment, which is neither copy nor move), so without it here OLE masks
+/// it to NONE and **only cloud / archive items get the prohibited cursor on a tag node** (hit on a
+/// real machine; the local `CF_HDROP` drag already included link in `drag_source.rs`). Link is not
+/// counted as a move in the source-deletion decision (`sync_fallback_delete_targets` /
+/// `post_move_delete_if_needed`), so even if an external drop target chooses link, the source is
+/// not deleted.
 ///
-/// `main_hwnd` は `WindowState` を持つメインウィンドウ（非同期転送完了時の元削除要求の投函先）。
-/// `move_sources` は外部 move 完了時に削除する top-level（path, 表示名）。
+/// `main_hwnd` is the main window that holds the `WindowState` (where the source-deletion request
+/// is posted when the async transfer completes). `move_sources` is the top-level (path, display
+/// name) to delete when an external move completes.
 ///
-/// `entries` は**収集中でもよい**（#1521）。`DoDragDrop` は待たずに始まり、記述子が要求された
-/// 時点でドロップ先のスレッドが待ち合わせる。空判定（早期 return）は上位項目の件数で行うので、
-/// ここも収集の完了を待たない。ドロップまで至らなかった場合は復帰時に収集を打ち切る。
+/// `entries` **may be mid-collection** (#1521). `DoDragDrop` starts without waiting, and the drop
+/// target's thread waits when the descriptors are requested. The emptiness check (early return) is
+/// done by the number of top-level items, so it does not wait for the collection to complete
+/// either. If it never reached a drop, the collection is cut off on return.
 ///
-/// 戻り値は [`VirtualDragOutcome`]。`delete_targets` は「**同期フォールバック**で呼び出し側が即時に
-/// 削除すべき top-level」で、空なら削除しない。`transferred` はドラッグが何かを運んだか（判定は
-/// [`virtual_drag_transferred`]。呼び出し側がマークの控えを残すか取り消すかに使う, #2463）。
-/// 非同期転送が採用された（`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため
-/// 常に空。ドロップ先が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は
-/// 完了済みなので、書き込み可能ソース・MOVE のときに対象を返す。内部ドロップは
-/// `ExternalDropTarget` が受理したら `COPY`（タグ付与は `LINK`）、しなければ `NONE` を返し、
-/// どちらでも performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため空。
+/// The return value is [`VirtualDragOutcome`]. `delete_targets` is the "top-level items the caller
+/// should delete immediately in the **synchronous fallback**", and if empty nothing is deleted.
+/// `transferred` is whether the drag carried anything (judged by [`virtual_drag_transferred`]; the
+/// caller uses it to decide whether to keep or discard the note of the marks, #2463). When async
+/// transfer was adopted (`StartOperation` was called), source deletion is left to `EndOperation`,
+/// so it is always empty. Only when the drop target did not take async and it became a synchronous
+/// drop is the transfer already complete at the time `DoDragDrop` returns, so the targets are
+/// returned for a writable source and MOVE. An internal drop returns `COPY` (`LINK` for tag
+/// assignment) if `ExternalDropTarget` accepted it and `NONE` if not, and in neither case sets
+/// performed (`handle_internal_drop` has already deleted the source on a move), so it is empty.
 ///
-/// **bool ではなく対象そのものを返す**のは、配下のリンクを省略した top-level を削除対象から外す
-/// 必要があるため（#1535）。bool だと呼び出し側が「全 top-level」を復元してしまい、非同期経路だけ
-/// 直しても同期フォールバックに同じ穴が残る。判定は [`deletable_move_sources`] に集約している。
-/// エントリが空なら `DoDragDrop` へ入らず `transferred` は偽。
+/// **It returns the targets themselves rather than a bool** because the top-level items whose link
+/// underneath was omitted have to be taken out of the deletion targets (#1535). With a bool the
+/// caller would restore "all top-level items", and even if only the async route were fixed the
+/// same hole would remain in the synchronous fallback. The decision is concentrated in
+/// [`deletable_move_sources`]. If the entries are empty it does not enter `DoDragDrop` and
+/// `transferred` is false.
 pub fn run_virtual_file_drag(
     main_hwnd: HWND,
     fs: Arc<dyn FileSystem>,
@@ -861,7 +913,8 @@ pub fn run_virtual_file_drag(
         };
     }
     let allow_move = fs.as_writable().is_some();
-    // 効果は `dwOKEffects` で伝わるため `CFSTR_PREFERREDDROPEFFECT` は供給しない（None）。
+    // The effect is conveyed by `dwOKEffects`, so `CFSTR_PREFERREDDROPEFFECT` is not supplied
+    // (None).
     let pending = entries.clone();
     let sources = move_sources.clone();
     let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move, None);
@@ -880,7 +933,8 @@ pub fn run_virtual_file_drag(
         .then(|| performed.load(Ordering::SeqCst));
     let transferred = virtual_drag_transferred(started_async, effect.0, performed);
 
-    // 非同期転送が採用されたら元削除は EndOperation が遅延実行する（転送中の読み取りと衝突させない）。
+    // If async transfer was adopted, EndOperation defers the source deletion (so it does not
+    // collide with reads during the transfer).
     if started_async {
         return VirtualDragOutcome {
             delete_targets: Vec::new(),
@@ -888,13 +942,15 @@ pub fn run_virtual_file_drag(
         };
     }
 
-    // 非同期転送に入っていないなら、この時点で記述子はもう要求されない（同期ドロップなら
-    // `DoDragDrop` の復帰時点で読み終わっている）。走ったままの収集があれば打ち切る（#1521）。
-    // ドロップされずに終わったドラッグ——内部ペインへのドロップを含む——がここに来る。
+    // If async transfer was not entered, the descriptors are no longer requested at this point (for
+    // a synchronous drop, reading has finished by the time `DoDragDrop` returns). Cut off any
+    // collection still running (#1521). A drag that ended without being dropped — including a drop
+    // onto an internal pane — comes here.
     pending.cancel();
 
-    // 同期フォールバック: DoDragDrop 復帰時点で転送は完了済み。performed（権威ある通知）を最優先し、
-    // 通知が無いときだけ DoDragDrop の返却効果にフォールバックして move 判定する。
+    // Synchronous fallback: the transfer is already complete when DoDragDrop returns. performed
+    // (the authoritative notification) has top priority, and only when there is no notification
+    // does it fall back to the effect DoDragDrop returned to make the move decision.
     let effective = effective_effect(performed, effect.0);
     VirtualDragOutcome {
         delete_targets: sync_fallback_delete_targets(allow_move, effective, &pending, &sources),
@@ -902,28 +958,32 @@ pub fn run_virtual_file_drag(
     }
 }
 
-/// [`run_virtual_file_drag`] の結果。
+/// The result of [`run_virtual_file_drag`].
 pub struct VirtualDragOutcome {
-    /// 同期フォールバックで呼び出し側が即時に削除すべき top-level（空なら削除しない）。
+    /// The top-level items the caller should delete immediately in the synchronous fallback (if
+    /// empty, nothing is deleted).
     pub delete_targets: Vec<(PathBuf, String)>,
-    /// ドラッグが何かを運んだか（[`virtual_drag_transferred`]）。
+    /// Whether the drag carried anything ([`virtual_drag_transferred`]).
     pub transferred: bool,
 }
 
-/// 仮想ドラッグが何かを運んだか（#2463）。非同期転送が採用された（`StartOperation` が呼ばれた）なら
-/// 運んでいる。同期経路は [`drag_transferred`](super::drag_source::drag_transferred) と同じ規則。
+/// Whether a virtual drag carried anything (#2463). If async transfer was adopted
+/// (`StartOperation` was called), it has carried. The synchronous route follows the same rule as
+/// [`drag_transferred`](super::drag_source::drag_transferred).
 fn virtual_drag_transferred(async_started: bool, returned: u32, performed: Option<u32>) -> bool {
     async_started
         || super::drag_source::drag_transferred(DROPEFFECT(returned), performed.map(DROPEFFECT))
 }
 
-/// 非ローカルソース（クラウド／アーカイブ）の選択エントリを、クリップボードへ載せられる
-/// `IDataObject` にする（#874）。中身は D&D（[`run_virtual_file_drag`]）と同じ遅延レンダリングで、
-/// 貼り付け側が `CFSTR_FILECONTENTS` を要求した瞬間に [`FileSystem::open_read`] が走る。
+/// Turns the selected entries of a non-local source (cloud / archive) into an `IDataObject` that
+/// can be put on the clipboard (#874). The content is the same delayed rendering as the D&D
+/// ([`run_virtual_file_drag`]), and [`FileSystem::open_read`] runs the moment the pasting side
+/// requests `CFSTR_FILECONTENTS`.
 ///
-/// 効果は `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_COPY` 固定。move（カット）を扱わないのは、
-/// 遅延レンダリングでは「いつ・何回貼り付けられるか」が確定せず、元削除の契機を定義できない
-/// ため（Issue #874 の方針）。`allow_move = false` なので `EndOperation` からの元削除要求も出ない。
+/// The effect is fixed to `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_COPY`. Move (cut) is not handled
+/// because with delayed rendering "when and how many times it is pasted" is not settled, so the
+/// trigger for source deletion cannot be defined (the policy of Issue #874). `allow_move = false`,
+/// so no source-deletion request comes from `EndOperation` either.
 pub fn make_virtual_clipboard_data_object(
     fs: Arc<dyn FileSystem>,
     entries: Arc<EntrySet>,
@@ -931,7 +991,8 @@ pub fn make_virtual_clipboard_data_object(
     VirtualFileDataObject::new(
         fs,
         entries,
-        // 元削除はしない（コピー固定）ため、削除対象も投函先ウィンドウも持たない。
+        // No source deletion (fixed to copy), so it has neither deletion targets nor a window to
+        // post to.
         Vec::new(),
         HWND::default(),
         false,
@@ -973,7 +1034,7 @@ mod tests {
         let entries = vec![file_entry("a.txt", 10), file_entry("b.bin", 0x1_0000_0002)];
         let buf = serialize_group_descriptor(&entries);
 
-        // 先頭 4 バイトは cItems、続いて FILEDESCRIPTORW が連続する。
+        // The first 4 bytes are cItems, followed by consecutive FILEDESCRIPTORWs.
         assert_eq!(buf.len(), 4 + 2 * fd_size);
         assert_eq!(u32::from_le_bytes(buf[..4].try_into().unwrap()), 2);
     }
@@ -987,7 +1048,7 @@ mod tests {
         assert_eq!(high, 1);
         assert_eq!(low, 5);
         let name: String = {
-            // packed フィールドへの参照を避けるため配列を丸ごとコピーしてから走査する。
+            // To avoid a reference to a packed field, copy the array whole and then scan it.
             let chars = fd.cFileName;
             let end = chars.iter().position(|&c| c == 0).unwrap_or(260);
             String::from_utf16_lossy(&chars[..end])
@@ -995,7 +1056,7 @@ mod tests {
         assert_eq!(name, "hello.txt");
     }
 
-    /// テスト用のデータオブジェクトを作る（中身は引かないので FS は空モックでよい）。
+    /// Builds a data object for tests (the content is not pulled, so an empty mock FS will do).
     fn clipboard_object() -> IDataObject {
         make_virtual_clipboard_data_object(
             Arc::new(MockFileSystem::new(vec![])),
@@ -1003,7 +1064,7 @@ mod tests {
         )
     }
 
-    /// `TYMED_HGLOBAL` の形式を `data` から引いて `DWORD` として読む。
+    /// Pulls a `TYMED_HGLOBAL` format from `data` and reads it as a `DWORD`.
     fn read_dword_format(data: &IDataObject, cf: u16) -> Option<u32> {
         let fmt = hglobal_format(cf);
         unsafe {
@@ -1023,8 +1084,8 @@ mod tests {
 
     #[test]
     fn clipboard_object_advertises_copy_as_preferred_effect() {
-        // クリップボードの貼り付け側は `dwOKEffects` を見られないため、この形式が唯一の手がかり。
-        // 仮想データはコピー固定（カットは扱わない）。
+        // The pasting side of the clipboard cannot see `dwOKEffects`, so this format is the only
+        // clue. Virtual data is fixed to copy (cut is not handled).
         let data = clipboard_object();
         let cf = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) } as u16;
         assert_eq!(unsafe { data.QueryGetData(&hglobal_format(cf)) }, S_OK);
@@ -1033,8 +1094,9 @@ mod tests {
 
     #[test]
     fn drag_object_does_not_advertise_preferred_effect() {
-        // D&D は効果を `DoDragDrop` の `dwOKEffects` で伝えるため、この形式は供給しない
-        // （供給するとドロップ先が修飾キーより優先して読み、Ctrl / Shift が効かなくなり得る）。
+        // D&D conveys the effect through `dwOKEffects` of `DoDragDrop`, so this format is not
+        // supplied (if it were, the drop target might read it in preference to the modifier keys
+        // and Ctrl / Shift might stop working).
         let data: IDataObject = VirtualFileDataObject::new(
             Arc::new(MockFileSystem::new(vec![])),
             EntrySet::ready(vec![file_entry("a.txt", 3)]),
@@ -1051,8 +1113,9 @@ mod tests {
 
     #[test]
     fn clipboard_object_is_recognized_as_own_virtual_source() {
-        // 自インスタンス由来と分かるからこそ、貼り付け側は遅延レンダリングを経由せず
-        // 記録済みソースからのクロス FS 転送へ合流できる（#874）。
+        // Precisely because it is recognized as coming from the own instance, the pasting side can
+        // join the cross-FS transfer from the recorded source without going through delayed
+        // rendering (#874).
         assert!(is_own_virtual_source(&clipboard_object()));
     }
 
@@ -1070,7 +1133,7 @@ mod tests {
         assert_eq!(attrs, FILE_ATTRIBUTE_DIRECTORY.0);
     }
 
-    // ===================== エントリ列の遅延解決（#1521） =====================
+    // ===================== Lazy resolution of the entry list (#1521) =====================
 
     fn dir_source(path: &str, rel_name: &str) -> collect::SourceItem {
         collect::SourceItem {
@@ -1083,7 +1146,7 @@ mod tests {
         }
     }
 
-    /// 直下に `f.txt` を 1 件だけ持つフォルダー `gdrive://d` の FS。
+    /// An FS with a folder `gdrive://d` that has just one `f.txt` directly under it.
     fn fs_with_one_child() -> Arc<MockFileSystem> {
         let fs = MockFileSystem::new(vec!["gdrive://d"]);
         fs.set_directory_listing(
@@ -1100,7 +1163,8 @@ mod tests {
         Arc::new(fs)
     }
 
-    /// `CFSTR_FILEDESCRIPTORW` を引いて記述子の件数（先頭 4 バイトの `cItems`）を返す。
+    /// Pulls `CFSTR_FILEDESCRIPTORW` and returns the number of descriptors (`cItems`, the first 4
+    /// bytes).
     fn descriptor_count(data: &IDataObject) -> WinResult<u32> {
         let cf = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) } as u16;
         let mut medium = unsafe { data.GetData(&hglobal_format(cf)) }?;
@@ -1113,13 +1177,13 @@ mod tests {
         }
     }
 
-    /// 収集を待たずに作ったデータオブジェクトからでも、記述子には**平坦化済みの全件**
-    /// （フォルダー記述子＋配下）が出てくる。
+    /// Even from a data object built without waiting for the collection, the descriptors come out
+    /// as **all the flattened entries** (the folder descriptor + what is underneath).
     ///
-    /// 「まだ終わっていない収集を待つ」こと自体は
-    /// [`collect`] 側（`spawn_returns_before_the_slow_listing_finishes` /
-    /// `cancel_while_pending_releases_waiters`）が遅い FS で固定している。ここで見るのは
-    /// データオブジェクトが収集結果を正しく引き当てることまで。
+    /// "Waiting for a collection that has not finished yet" itself is pinned on the [`collect`]
+    /// side (`spawn_returns_before_the_slow_listing_finishes` /
+    /// `cancel_while_pending_releases_waiters`) with a slow FS. What is checked here goes only as
+    /// far as the data object correctly picking up the collection result.
     #[test]
     fn descriptor_is_served_from_a_background_collection() {
         let fs = fs_with_one_child();
@@ -1136,11 +1200,12 @@ mod tests {
         assert_eq!(descriptor_count(&data).expect("descriptor"), 2);
     }
 
-    /// 収集が失敗したら記述子は供給しない（`DV_E_FORMATETC`＝形式が無い、ではなく転送エラー）。
-    /// 同期実装ではドラッグ開始そのものを取りやめていた分岐に対応する。
+    /// If the collection failed, the descriptors are not supplied (a transfer error, not
+    /// `DV_E_FORMATETC` = "no such format"). It corresponds to the branch that abandoned starting
+    /// the drag itself in the synchronous implementation.
     #[test]
     fn descriptor_fails_when_the_collection_failed() {
-        // 実在しないフォルダー＝列挙が `PathNotFound` で落ちる。
+        // A folder that does not exist = the enumeration fails with `PathNotFound`.
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://missing", "d")], None);
         let data: IDataObject =
@@ -1153,8 +1218,8 @@ mod tests {
         );
     }
 
-    /// データオブジェクトを手放したら収集は打ち切られる（ドロップされずに終わったドラッグ、
-    /// 別のデータで置き換えられたクリップボード）。
+    /// When the data object is released, the collection is cut off (a drag that ended without being
+    /// dropped, a clipboard replaced by other data).
     #[test]
     fn dropping_the_data_object_cancels_the_collection() {
         let fs = fs_with_one_child();
@@ -1165,13 +1230,13 @@ mod tests {
         drop(obj);
         assert!(
             set.is_cancelled(),
-            "手放したら走り続けない（打ち切りを要求する）"
+            "once released it does not keep running (a cut-off is requested)"
         );
     }
 
-    // ===================== 記述子（FILEGROUPDESCRIPTORW） =====================
+    // ===================== Descriptors (FILEGROUPDESCRIPTORW) =====================
 
-    /// `FILEDESCRIPTORW::cFileName`（NUL 終端まで）を文字列にする。
+    /// Turns `FILEDESCRIPTORW::cFileName` (up to the NUL terminator) into a string.
     fn descriptor_name(fd: &FILEDESCRIPTORW) -> String {
         let chars = fd.cFileName;
         let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
@@ -1180,7 +1245,8 @@ mod tests {
 
     #[test]
     fn descriptor_keeps_relative_path_and_unicode() {
-        // Phase 3 のフォルダー配下は `"dir/sub/file"` の相対名で渡る（区切りは維持する）。
+        // Underneath a folder (Phase 3), it is handed over with a relative name `"dir/sub/file"`
+        // (the separator is kept).
         let entry = VirtualEntry {
             path: PathBuf::from("gdrive://abc"),
             rel_name: "フォルダー/サブ/ファイル 🐈.txt".to_string(),
@@ -1196,8 +1262,8 @@ mod tests {
 
     #[test]
     fn descriptor_name_is_truncated_leaving_a_terminator() {
-        // `cFileName` は 260 要素。259 要素まで詰めて末尾 NUL を必ず残す（残さないと受け側が
-        // 隣のフィールドまで読む）。
+        // `cFileName` has 260 elements. Pack up to 259 elements and always leave the trailing NUL
+        // (otherwise the receiving side reads into the neighboring field).
         let long = "a".repeat(400);
         let entry = VirtualEntry {
             path: PathBuf::from("x"),
@@ -1214,7 +1280,8 @@ mod tests {
 
     #[test]
     fn file_descriptor_flags_include_size_and_progress() {
-        // サイズを広告しないとドロップ先が進捗を出せない。ディレクトリはサイズを持たない。
+        // Unless the size is advertised, the drop target cannot show progress. A directory has no
+        // size.
         let file = make_descriptor(&file_entry("a.txt", 7));
         let flags = file.dwFlags;
         assert_ne!(flags & FD_FILESIZE.0 as u32, 0);
@@ -1232,14 +1299,15 @@ mod tests {
         assert_eq!(dir_flags & FD_FILESIZE.0 as u32, 0);
     }
 
-    /// **サイズを知らないファイルは `FD_FILESIZE` を立てない**（#1874）。
+    /// **A file whose size is unknown does not get `FD_FILESIZE` set** (#1874).
     ///
-    /// 変換して書き出す項目（Google ネイティブ形式）の実バイト数は `export` の応答まで
-    /// 分からない。`0` を名乗ると「空のファイル」という確かな答えになってしまい、ドロップ先は
-    /// その総量で進捗と空き容量を判断する。フラグを下ろすのが「書いていない」の言い方。
+    /// The real byte count of an item converted when written out (a Google native format) is not
+    /// known until the response of `export`. Advertising `0` would become the firm answer "an
+    /// empty file", and the drop target would judge progress and free space by that total.
+    /// Lowering the flag is the way to say "not written".
     ///
-    /// **`0` バイトのファイルとは区別する。** 下の腕でフラグが立つことまで見ないと、
-    /// 「常に立てない」実装が緑になる。
+    /// **Distinguish it from a file of `0` bytes.** Unless the test also checks that the flag is
+    /// set in the arm below, an "never set" implementation would come out green.
     #[test]
     fn descriptor_omits_the_size_when_it_is_unknown() {
         let unknown = make_descriptor(&VirtualEntry {
@@ -1249,26 +1317,27 @@ mod tests {
             is_dir: false,
             export: None,
         });
-        // packed 構造体のフィールドへ参照を取ると未アライン参照になるので、先に写す。
+        // Taking a reference to a field of a packed struct would be an unaligned reference, so
+        // copy first.
         let unknown_flags = unknown.dwFlags;
         let (low, high) = (unknown.nFileSizeLow, unknown.nFileSizeHigh);
         assert_eq!(
             unknown_flags & FD_FILESIZE.0 as u32,
             0,
-            "分からない総量を名乗らないこと"
+            "an unknown total must not be advertised"
         );
         assert_eq!((low, high), (0, 0));
         assert_ne!(
             unknown_flags & FD_PROGRESSUI.0 as u32,
             0,
-            "総量が不明でも進捗 UI は要求する"
+            "the progress UI is requested even if the total is unknown"
         );
 
         let empty_flags = make_descriptor(&file_entry("empty.txt", 0)).dwFlags;
         assert_ne!(
             empty_flags & FD_FILESIZE.0 as u32,
             0,
-            "0 バイトは「確かな答え」なので名乗ること"
+            "0 bytes is a \"firm answer\", so it must be advertised"
         );
     }
 
@@ -1281,7 +1350,8 @@ mod tests {
 
     #[test]
     fn empty_entries_do_not_start_a_drag() {
-        // エントリなしでは `DoDragDrop`（モーダル）へ入らずに抜ける。元削除も当然しない。
+        // With no entries it leaves without entering `DoDragDrop` (modal). Of course it does not
+        // delete the source either.
         assert!(
             run_virtual_file_drag(
                 HWND::default(),
@@ -1295,8 +1365,9 @@ mod tests {
         );
     }
 
-    /// 非同期転送の採用は転送あり（#2463）。**落ちる条件**: `async_started` を見ない（非同期で運んだ
-    /// のに返却 NONE のまま控えを取り消す）、同期の受理を数えない。
+    /// Adopting async transfer counts as a transfer (#2463). **Fails when**: `async_started` is not
+    /// looked at (the note is discarded with the returned NONE even though it carried
+    /// asynchronously), or a synchronous acceptance is not counted.
     #[test]
     fn async_operation_counts_as_a_transfer() {
         assert!(virtual_drag_transferred(true, 0, None));
@@ -1304,11 +1375,11 @@ mod tests {
         assert!(virtual_drag_transferred(false, DROPEFFECT_COPY.0, None));
     }
 
-    // ===================== 実効果の判定 =====================
+    // ===================== Deciding the actual effect =====================
 
     #[test]
     fn performed_effect_wins_over_reported() {
-        // ドロップ先が `SetData` で通知した実結果が権威。
+        // The actual result the drop target notified with `SetData` is authoritative.
         assert_eq!(
             effective_effect(Some(DROPEFFECT_COPY.0), DROPEFFECT_MOVE.0),
             DROPEFFECT_COPY.0
@@ -1321,8 +1392,9 @@ mod tests {
 
     #[test]
     fn notified_none_does_not_fall_back_to_reported() {
-        // 通知された `NONE`（最適化 move でターゲットが元を削除済み／効果なし）を「通知なし」と
-        // 取り違えて `reported` の MOVE へ落とすと、元をもう一度消してデータ損失になる。
+        // If a notified `NONE` (in an optimized move the target already deleted the source / no
+        // effect) were mistaken for "no notification" and fell to the MOVE of `reported`, the
+        // source would be deleted a second time and data would be lost.
         assert_eq!(
             effective_effect(Some(DROPEFFECT_NONE.0), DROPEFFECT_MOVE.0),
             DROPEFFECT_NONE.0
@@ -1331,12 +1403,13 @@ mod tests {
 
     #[test]
     fn reported_effect_is_used_without_performed() {
-        // 通知が一切無い（`None`）ときだけ返却効果へフォールバックする。
+        // Only when there is no notification at all (`None`) does it fall back to the returned
+        // effect.
         assert_eq!(effective_effect(None, DROPEFFECT_MOVE.0), DROPEFFECT_MOVE.0);
         assert_eq!(effective_effect(None, DROPEFFECT_NONE.0), DROPEFFECT_NONE.0);
     }
 
-    // ===================== ReadStream（遅延レンダリングの本体供給） =====================
+    // ============== ReadStream (supplying the body of delayed rendering) ==============
 
     fn read_stream(data: &[u8]) -> IStream {
         ReadStream::new(
@@ -1346,7 +1419,7 @@ mod tests {
         .into()
     }
 
-    /// `IStream::Read` を 1 回呼び、読めたバイトを返す。
+    /// Calls `IStream::Read` once and returns the bytes that could be read.
     fn read_once(stream: &IStream, want: usize) -> (HRESULT, Vec<u8>) {
         let mut buf = vec![0u8; want];
         let mut got = 0u32;
@@ -1374,7 +1447,8 @@ mod tests {
 
     #[test]
     fn read_stream_reports_eof_as_zero_bytes() {
-        // EOF はエラーではなく「0 バイト読めた」。E_FAIL を返すとドロップ先が転送失敗と見なす。
+        // EOF is not an error but "0 bytes were read". Returning E_FAIL would make the drop target
+        // regard it as a transfer failure.
         let stream = read_stream(b"ab");
         let _ = read_once(&stream, 2);
         let (hr, got) = read_once(&stream, 2);
@@ -1420,8 +1494,8 @@ mod tests {
 
     #[test]
     fn read_stream_rejects_rewind() {
-        // 前方読み取り専用（元は `open_read` の逐次ストリーム）。巻き戻しを黙って無視すると
-        // ドロップ先が同じ範囲を二重に書く。
+        // Forward-read-only (originally a sequential stream from `open_read`). If a rewind were
+        // silently ignored, the drop target would write the same range twice.
         let stream = read_stream(b"abcdefghij");
         let _ = read_once(&stream, 5);
         let err = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.expect_err("rewind");
@@ -1439,7 +1513,7 @@ mod tests {
 
     #[test]
     fn read_stream_stat_reports_declared_size() {
-        // ドロップ先はここで見たサイズで進捗と割り当てを決める。
+        // The drop target decides progress and allocation by the size it sees here.
         let stream = read_stream(b"abcde");
         let mut stat = STATSTG::default();
         unsafe { stream.Stat(&mut stat, STATFLAG(0)) }.expect("stat");
@@ -1466,7 +1540,8 @@ mod tests {
                 .code(),
             STG_E_INVALIDFUNCTION
         );
-        // Commit / Revert は読み取り専用でも成功扱い（ドロップ先が締めのつもりで呼ぶ）。
+        // Commit / Revert are treated as successful even for a read-only stream (the drop target
+        // calls them as a finishing step).
         unsafe { stream.Commit(STGC(0)) }.expect("commit");
         unsafe { stream.Revert() }.expect("revert");
     }
@@ -1485,14 +1560,15 @@ mod tests {
         unsafe { dest.Seek(0, STREAM_SEEK_SET, None) }.expect("rewind dest");
         let (_, got) = read_once(&dest, 16);
         assert_eq!(got, b"abcdef");
-        // コピー分だけ進み、残りは元のストリームから続けて読める。
+        // It advanced only by the copied amount, and the rest can be read on from the original
+        // stream.
         let (_, rest) = read_once(&stream, 16);
         assert_eq!(rest, b"ghij");
     }
 
-    // ===================== IDataObject（形式の供給） =====================
+    // ===================== IDataObject (supplying formats) =====================
 
-    /// 指定ファイルの中身を返す `MockFileSystem`。
+    /// A `MockFileSystem` that returns the contents of the specified files.
     fn fs_with(files: &[(&str, &[u8])]) -> Arc<MockFileSystem> {
         let fs = MockFileSystem::new(files.iter().map(|(name, _)| *name).collect());
         for (name, data) in files {
@@ -1523,7 +1599,7 @@ mod tests {
         }
     }
 
-    /// `CFSTR_FILECONTENTS` を引いて `IStream` を取り出す。
+    /// Pulls `CFSTR_FILECONTENTS` and takes out the `IStream`.
     fn file_contents(data: &IDataObject, index: i32) -> WinResult<IStream> {
         unsafe {
             let mut medium = data.GetData(&contents_format(index))?;
@@ -1536,10 +1612,13 @@ mod tests {
 
     #[test]
     fn file_contents_streams_bytes_from_the_file_system() {
-        // 遅延レンダリングの本体: ドロップ先が要求した瞬間に `open_read` が走る。
+        // The body of delayed rendering: `open_read` runs the moment the drop target requests it.
         let fs = fs_with(&[("gdrive://a", b"hello virtual world")]);
         let data = drag_object(fs.clone(), vec![file_entry("gdrive://a", 19)]);
-        assert!(fs.get_calls().is_empty(), "要求前に読んではいけない");
+        assert!(
+            fs.get_calls().is_empty(),
+            "must not read before the request"
+        );
 
         let stream = file_contents(&data, 0).expect("stream");
         let (_, got) = read_once(&stream, 64);
@@ -1561,7 +1640,7 @@ mod tests {
 
     #[test]
     fn negative_lindex_falls_back_to_the_first_entry() {
-        // 単一ファイルのとき `lindex = -1` で引くドロップ先がある。
+        // Some drop targets pull with `lindex = -1` for a single file.
         let fs = fs_with(&[("gdrive://a", b"only")]);
         let data = drag_object(fs, vec![file_entry("gdrive://a", 4)]);
         let (_, got) = read_once(&file_contents(&data, -1).expect("stream"), 16);
@@ -1580,7 +1659,8 @@ mod tests {
 
     #[test]
     fn directory_entry_supplies_no_contents() {
-        // ディレクトリは記述子だけ渡し、本体はドロップ先が配下エントリで作る。
+        // For a directory only the descriptor is handed over, and the drop target builds the body
+        // from the entries underneath.
         let data = drag_object(
             Arc::new(MockFileSystem::new(vec![])),
             vec![VirtualEntry {
@@ -1599,7 +1679,8 @@ mod tests {
 
     #[test]
     fn open_read_failure_becomes_e_fail() {
-        // ダウンロード失敗は `DV_E_FORMATETC`（形式が無い）ではなく転送エラーとして返す。
+        // A download failure is returned as a transfer error, not `DV_E_FORMATETC` ("no such
+        // format").
         let data = drag_object(
             Arc::new(MockFileSystem::new(vec!["gdrive://a"])),
             vec![file_entry("gdrive://a", 1)],
@@ -1636,7 +1717,7 @@ mod tests {
         let cf = unsafe { RegisterClipboardFormatW(w!("NextFilerNoSuchFormat")) } as u16;
         let fmt = hglobal_format(cf);
         assert_eq!(unsafe { data.QueryGetData(&fmt) }, S_FALSE);
-        // `STGMEDIUM` は Debug を持たないため、成功側を捨ててからエラーを取り出す。
+        // `STGMEDIUM` has no Debug, so discard the success side and then take out the error.
         let err = unsafe { data.GetData(&fmt) }
             .map(|_| ())
             .expect_err("unknown");
@@ -1645,7 +1726,8 @@ mod tests {
 
     #[test]
     fn tymed_must_match_the_format() {
-        // 記述子は HGLOBAL、本体は ISTREAM。`tymed` が噛み合わなければ供給しない。
+        // The descriptors are HGLOBAL and the body is ISTREAM. If `tymed` does not match, it is not
+        // supplied.
         let data = drag_object(
             Arc::new(MockFileSystem::new(vec![])),
             vec![file_entry("a", 1)],
@@ -1664,7 +1746,7 @@ mod tests {
         assert_eq!(unsafe { data.QueryGetData(&contents_as_hglobal) }, S_FALSE);
     }
 
-    /// `EnumFormatEtc(DATADIR_GET)` の列挙結果を集める。
+    /// Collects the enumeration result of `EnumFormatEtc(DATADIR_GET)`.
     fn enumerated_formats(data: &IDataObject) -> Vec<FORMATETC> {
         let e = unsafe { data.EnumFormatEtc(DATADIR_GET.0 as u32) }.expect("enum");
         let mut out = Vec::new();
@@ -1686,11 +1768,11 @@ mod tests {
             Arc::new(MockFileSystem::new(vec![])),
             vec![file_entry("a", 1)],
         );
-        // D&D は記述子・本体・自インスタンスのマーカーの 3 形式。
+        // D&D has 3 formats: the descriptors, the body and the marker of the own instance.
         assert_eq!(enumerated_formats(&drag).len(), 3);
-        // クリップボード（#874）は `CFSTR_PREFERREDDROPEFFECT` が加わって 4 形式。
+        // The clipboard (#874) adds `CFSTR_PREFERREDDROPEFFECT`, for 4 formats.
         assert_eq!(enumerated_formats(&clipboard_object()).len(), 4);
-        // 書き込み方向は扱わない。
+        // The write direction is not handled.
         assert_eq!(
             unsafe { drag.EnumFormatEtc(DATADIR_SET.0 as u32) }
                 .expect_err("set")
@@ -1699,7 +1781,7 @@ mod tests {
         );
     }
 
-    // ===================== SetData / 非同期転送 =====================
+    // ===================== SetData / async transfer =====================
 
     fn move_object(main_hwnd: HWND, allow_move: bool) -> VirtualFileDataObject {
         VirtualFileDataObject::new(
@@ -1712,18 +1794,19 @@ mod tests {
         )
     }
 
-    /// `SetData` で `DWORD` 1 個の `TYMED_HGLOBAL` を渡す（ドロップ先の通知を模す）。
+    /// Passes a `TYMED_HGLOBAL` of one `DWORD` with `SetData` (imitating the drop target's
+    /// notification).
     fn set_dword_format(data: &IDataObject, cf: u16, value: u32) {
         unsafe {
             let h = alloc_hglobal(&value.to_ne_bytes()).expect("alloc");
             let medium = hglobal_medium(h);
-            // `frelease = true` なのでデータオブジェクト側が解放する（OLE の通常の呼び方）。
+            // `frelease = true`, so the data object side frees it (the usual way OLE calls).
             data.SetData(&hglobal_format(cf), &medium, true)
                 .expect("SetData");
         }
     }
 
-    /// `CFSTR_PERFORMEDDROPEFFECT` のクリップボード形式 ID。
+    /// The clipboard format ID of `CFSTR_PERFORMEDDROPEFFECT`.
     fn performed_cf() -> u16 {
         unsafe { RegisterClipboardFormatW(w!("Performed DropEffect")) as u16 }
     }
@@ -1741,7 +1824,8 @@ mod tests {
 
     #[test]
     fn set_data_none_is_recorded_as_a_notification() {
-        // 値が `NONE` でも「通知された」ことは記録する。値だけでは初期値と区別できない。
+        // Even when the value is `NONE`, the fact that it "was notified" is recorded. The value
+        // alone cannot be told from the initial value.
         let obj = move_object(HWND::default(), true);
         let performed = obj.performed_effect.clone();
         let notified = obj.performed_notified.clone();
@@ -1753,7 +1837,8 @@ mod tests {
 
     #[test]
     fn set_data_discards_other_formats() {
-        // ドラッグ画像等のヘルパー書き込みは受理して捨てる（拒否するとヘルパーが失敗扱いにする）。
+        // Helper writes such as the drag image are accepted and discarded (if rejected, the helper
+        // treats it as a failure).
         let obj = move_object(HWND::default(), true);
         let performed = obj.performed_effect.clone();
         let notified = obj.performed_notified.clone();
@@ -1766,7 +1851,8 @@ mod tests {
 
     #[test]
     fn async_mode_is_advertised_and_togglable() {
-        // 既定 true（ドロップ先のワーカースレッドで本体を引かせ、UI スレッドを固めない, #597）。
+        // The default is true (the drop target's worker thread pulls the body, and the UI thread is
+        // not frozen, #597).
         let obj: IDataObjectAsyncCapability = move_object(HWND::default(), true).into();
         assert!(unsafe { obj.GetAsyncMode() }.expect("get").as_bool());
         unsafe { obj.SetAsyncMode(false) }.expect("set");
@@ -1782,17 +1868,18 @@ mod tests {
 
         unsafe { async_obj.StartOperation(None::<&IBindCtx>) }.expect("start");
         assert!(unsafe { async_obj.InOperation() }.expect("in").as_bool());
-        // `run_virtual_file_drag` はこの印を見て「元削除は EndOperation に委ねる」と判断する。
+        // `run_virtual_file_drag` looks at this mark and judges "leave the source deletion to
+        // EndOperation".
         assert!(started.load(Ordering::SeqCst));
 
         unsafe { async_obj.EndOperation(S_OK, None::<&IBindCtx>, DROPEFFECT_COPY.0) }.expect("end");
         assert!(!unsafe { async_obj.InOperation() }.expect("in").as_bool());
     }
 
-    // ===================== 外部 move 完了後の元削除要求 =====================
+    // ============== Source-deletion request after an external move completes ==============
 
-    /// 既定処理へ委譲するだけのウィンドウプロシージャ。`WM_APP_DISPATCH` はディスパッチせず
-    /// `PeekMessageW` で直接回収するため、ここへは来ない。
+    /// A window procedure that merely delegates to the default processing. `WM_APP_DISPATCH` is
+    /// not dispatched but collected directly with `PeekMessageW`, so it never comes here.
     unsafe extern "system" fn message_only_proc(
         hwnd: HWND,
         msg: u32,
@@ -1802,13 +1889,14 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    /// 投函先のメッセージ専用ウィンドウ。`Drop` で破棄する。
+    /// A message-only window to post to. Destroyed in `Drop`.
     struct MessageWindow(HWND);
 
     impl MessageWindow {
         fn new() -> Self {
             use std::sync::atomic::AtomicU32;
-            // テストは並列に走るためクラス名を一意にする（同名の再登録は失敗する）。
+            // Tests run in parallel, so make the class name unique (re-registering the same name
+            // fails).
             static SEQ: AtomicU32 = AtomicU32::new(0);
             let name: Vec<u16> = format!(
                 "NextFilerVirtualMoveDeleteTest{}\0",
@@ -1842,8 +1930,9 @@ mod tests {
             }
         }
 
-        /// 溜まった `WM_APP_DISPATCH` を回収し、`VirtualMoveDelete` の削除対象一覧を返す。
-        /// 所有権は `from_lparam` で回収する（投函されたままだと `Box` が漏れる）。
+        /// Collects the accumulated `WM_APP_DISPATCH` and returns the lists of deletion targets of
+        /// `VirtualMoveDelete`. Ownership is reclaimed with `from_lparam` (if left posted, the
+        /// `Box` leaks).
         fn drain_move_deletes(&self) -> Vec<Vec<(PathBuf, String)>> {
             let mut out = Vec::new();
             let mut msg = MSG::default();
@@ -1859,7 +1948,8 @@ mod tests {
             out
         }
 
-        /// 溜まった `WM_APP_DISPATCH` を回収し、`VirtualEntriesFailed`（#1521）の件数を返す。
+        /// Collects the accumulated `WM_APP_DISPATCH` and returns the number of
+        /// `VirtualEntriesFailed` (#1521).
         fn drain_entries_failed(&self) -> usize {
             let mut count = 0;
             let mut msg = MSG::default();
@@ -1876,18 +1966,19 @@ mod tests {
         }
     }
 
-    /// 収集が失敗したら UI スレッドへ警告を投函する（#1521）。非同期化で失敗の観測点がここしか
-    /// 無くなるため、投函が落ちると利用者には何も伝わらないまま貼り付けだけが失敗する。
+    /// If the collection fails, a warning is posted to the UI thread (#1521). With asynchrony this
+    /// is the only place left to observe the failure, so if the post dropped out, only the paste
+    /// would fail with nothing reaching the user.
     #[test]
     fn failed_collection_posts_a_warning_to_the_ui_thread() {
         let window = MessageWindow::new();
-        // 実在しないフォルダー＝列挙が失敗する。
+        // A folder that does not exist = the enumeration fails.
         let set = EntrySet::spawn(
             Arc::new(MockFileSystem::new(vec![])),
             vec![dir_source("gdrive://missing", "d")],
             Some(window.0.0 as isize),
         );
-        assert!(set.wait().is_none(), "収集は失敗する");
+        assert!(set.wait().is_none(), "collection fails");
         assert_eq!(window.drain_entries_failed(), 1);
     }
 
@@ -1904,7 +1995,8 @@ mod tests {
         let window = MessageWindow::new();
         let obj = move_object(window.0, true);
         obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
-        // 二重投函ガード: 同じドラッグで 2 回呼ばれても削除要求は 1 通だけ（二重削除＝データ損失）。
+        // Double-post guard: even if called twice for the same drag, only one deletion request
+        // (double deletion = data loss).
         obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
 
         let posted = window.drain_move_deletes();
@@ -1926,14 +2018,15 @@ mod tests {
 
     #[test]
     fn move_delete_is_not_posted_from_read_only_source() {
-        // 読み取り専用（アーカイブ）は元を消せない。
+        // A read-only source (archive) cannot have its source deleted.
         let window = MessageWindow::new();
         let obj = move_object(window.0, false);
         obj.post_move_delete_if_needed(DROPEFFECT_MOVE.0);
         assert!(window.drain_move_deletes().is_empty());
     }
 
-    /// 直下にリンク 1 件を持つフォルダー `gdrive://<name>` の列挙を仕込む（SFTP 相当）。
+    /// Sets up the enumeration of a folder `gdrive://<name>` that has one link directly under it
+    /// (equivalent to SFTP).
     fn add_dir_with_link(fs: &MockFileSystem, name: &str) {
         let dir = format!("gdrive://{name}");
         fs.set_directory_listing(
@@ -1949,9 +2042,10 @@ mod tests {
         );
     }
 
-    /// **配下のリンクを省略した top-level は外部 MOVE で消さない**（#1535）。宛先にリンクは作られて
-    /// いないので、消すとリンクそのものが黙って失われる（`copy_one_item` の `skipped_descendant`
-    /// と同じ規則）。同じ選択に含まれるリンク無しの項目は従来どおり消してよい。
+    /// **A top-level item whose link underneath was omitted is not deleted by an external MOVE**
+    /// (#1535). The link was not created at the destination, so deleting would silently lose the
+    /// link itself (the same rule as `skipped_descendant` of `copy_one_item`). Items without links
+    /// in the same selection may be deleted as before.
     #[test]
     fn move_delete_excludes_tops_whose_links_were_skipped() {
         let window = MessageWindow::new();
@@ -1977,7 +2071,7 @@ mod tests {
             ],
             None,
         );
-        assert!(set.wait().is_some(), "収集は成功する");
+        assert!(set.wait().is_some(), "collection succeeds");
         let obj = VirtualFileDataObject::new(
             fs,
             set,
@@ -1997,11 +2091,12 @@ mod tests {
         assert_eq!(
             posted[0],
             vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
-            "リンクを省略した withlink は削除対象から外れる"
+            "withlink, whose link was omitted, drops out of the deletion targets"
         );
     }
 
-    /// 全ての top-level がリンクを省略していたら削除要求そのものを出さない（空の要求を投げない）。
+    /// If every top-level item omitted a link, the deletion request itself is not issued (an empty
+    /// request is not thrown).
     #[test]
     fn move_delete_is_not_posted_when_every_top_skipped_links() {
         let window = MessageWindow::new();
@@ -2024,10 +2119,11 @@ mod tests {
         assert!(window.drain_move_deletes().is_empty());
     }
 
-    /// **同期フォールバック経路も同じ絞り込みを通る**（#1535）。`run_virtual_file_drag` は
-    /// `DoDragDrop`（モーダル）に入るためテストから丸ごとは走らせられないので、両経路が共有する
-    /// [`deletable_move_sources`] を直接固定する。ここが bool を返していた頃は、呼び出し側
-    /// （`item_list_view/dnd.rs`）が手元の全 top-level を復元して削除へ渡していた。
+    /// **The synchronous fallback route also goes through the same narrowing** (#1535).
+    /// `run_virtual_file_drag` enters `DoDragDrop` (modal) and so cannot be run whole from a test,
+    /// so [`deletable_move_sources`], which both routes share, is pinned directly. Back when this
+    /// returned a bool, the caller (`item_list_view/dnd.rs`) restored all the top-level items it
+    /// had at hand and passed them to deletion.
     #[test]
     fn deletable_move_sources_is_shared_by_both_delete_paths() {
         let fs = MockFileSystem::new(vec!["gdrive://withlink", "gdrive://clean"]);
@@ -2050,19 +2146,22 @@ mod tests {
         assert_eq!(
             deletable_move_sources(&set, &sources),
             vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
-            "リンクを省略した top は消してよい対象に含めない"
+            "a top whose link was omitted is not included in the items that may be deleted"
         );
     }
 
-    /// **変換して書き出した top は外部 MOVE で消さない**（#1874 / PR#1884 レビュー P1）。
+    /// **A top that was converted when written out is not deleted by an external MOVE** (#1874 /
+    /// PR#1884 review P1).
     ///
-    /// application の `copy_one_item` は同じ不変条件を `ItemOutcomeKind::Converted` で守るが、
-    /// **外部 D&D はそこを通らない**——削除の判断点が別（`deletable_move_sources`）なので、
-    /// 対で塞がないと**外へドラッグしたときだけ**出所の Google ドキュメントが消える。
-    /// Drive の削除はごみ箱を経由しないので復元できない。
+    /// `copy_one_item` of the application guards the same invariant with
+    /// `ItemOutcomeKind::Converted`, but **the external D&D does not pass through there** — the
+    /// deletion decision point is separate (`deletable_move_sources`), so unless it is closed as a
+    /// pair, the source Google document disappears **only when dragged outside**. Deletion on Drive
+    /// does not go through a trash, so it cannot be restored.
     ///
-    /// ファイルだけの選択（`EntrySet::ready`）とフォルダー混じりの選択（`EntrySet::spawn`）で
-    /// **両方**見るのは、`ready` が `retained_tops` を空で作っていた形だと前者だけ穴が残るため。
+    /// Both a selection of files only (`EntrySet::ready`) and a selection mixed with folders
+    /// (`EntrySet::spawn`) are checked **because** in the form where `ready` built `retained_tops`
+    /// empty, a hole would remain for the former alone.
     #[test]
     fn converted_tops_are_not_deleted_by_an_external_move() {
         use crate::domain::file_system::ExportPlan;
@@ -2076,7 +2175,7 @@ mod tests {
             (PathBuf::from("gdrive://BIN"), "写真.jpg".to_string()),
         ];
 
-        // ファイルのみの選択（往復ゼロの経路）。
+        // A selection of files only (the route with zero round trips).
         let ready = EntrySet::ready(vec![
             VirtualEntry {
                 path: PathBuf::from("gdrive://DOC"),
@@ -2096,20 +2195,22 @@ mod tests {
         assert_eq!(
             deletable_move_sources(&ready, &sources),
             vec![(PathBuf::from("gdrive://BIN"), "写真.jpg".to_string())],
-            "変換した top は消してよい対象に含めない（そのまま運んだ top は従来どおり含める）"
+            "a converted top is not included in the items that may be deleted (a top carried as is is included as before)"
         );
 
-        // 同期フォールバックの判定も同じ 1 本を通る。
+        // The synchronous fallback's decision goes through the same single route.
         assert_eq!(
             sync_fallback_delete_targets(true, DROPEFFECT_MOVE.0, &ready, &sources),
             vec![(PathBuf::from("gdrive://BIN"), "写真.jpg".to_string())],
         );
     }
 
-    /// **配下に変換対象を含むフォルダーも消さない**（#1874 / PR#1884 レビュー P1）。
+    /// **A folder containing a conversion target underneath is not deleted either** (#1874 /
+    /// PR#1884 review P1).
     ///
-    /// 上のテストは上位項目そのものが変換対象の形。フォルダーを外へドラッグすると、
-    /// 変換は**配下**で起きるので、収集の再帰が top へ帰属させないと同じ穴が残る。
+    /// The test above is the form where the top-level item itself is the conversion target. When a
+    /// folder is dragged outside, the conversion happens **underneath**, so unless the collection's
+    /// recursion attributes it to the top, the same hole remains.
     #[test]
     fn a_top_folder_holding_a_converted_child_is_not_deleted_either() {
         use crate::domain::file_system::ItemSubkind;
@@ -2148,13 +2249,14 @@ mod tests {
         assert_eq!(
             deletable_move_sources(&set, &sources),
             vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
-            "変換対象を配下に抱えた top は消してよい対象に含めない"
+            "a top holding a conversion target underneath is not included in the items that may be deleted"
         );
     }
 
-    /// **同期フォールバックの判定そのもの**を固定する（#1535）。`run_virtual_file_drag` は
-    /// `DoDragDrop`（モーダル）に入るのでテストから走らせられないため、`DoDragDrop` 復帰後の
-    /// 判定だけを切り出した `sync_fallback_delete_targets` を直接呼ぶ。
+    /// Pins **the decision of the synchronous fallback itself** (#1535). `run_virtual_file_drag`
+    /// enters `DoDragDrop` (modal) and so cannot be run from a test, so it calls
+    /// `sync_fallback_delete_targets` directly, which splits out only the decision after
+    /// `DoDragDrop` returns.
     #[test]
     fn sync_fallback_filters_tops_whose_links_were_skipped() {
         let fs = MockFileSystem::new(vec!["gdrive://withlink", "gdrive://clean"]);
@@ -2177,30 +2279,33 @@ mod tests {
         assert_eq!(
             sync_fallback_delete_targets(true, DROPEFFECT_MOVE.0, &set, &sources),
             vec![(PathBuf::from("gdrive://clean"), "clean".to_string())],
-            "MOVE でもリンクを省略した top は削除しない"
+            "a top whose link was omitted is not deleted even on MOVE"
         );
         assert!(
             sync_fallback_delete_targets(true, DROPEFFECT_COPY.0, &set, &sources).is_empty(),
-            "COPY は元を消さない"
+            "COPY does not delete the source"
         );
         assert!(
             sync_fallback_delete_targets(false, DROPEFFECT_MOVE.0, &set, &sources).is_empty(),
-            "読み取り専用ソースは元を消せない"
+            "a read-only source cannot have its source deleted"
         );
     }
 
-    /// 収集を**進ませない** FS。`list_directory` は送り手（テスト）が解放するまで返らないので、
-    /// [`EntrySet`] は確実に `Pending` のままになる（#1690）。
+    /// An FS that **does not let the collection progress**. `list_directory` does not return until
+    /// the sender (the test) releases it, so [`EntrySet`] reliably stays `Pending` (#1690).
     ///
-    /// 「`spawn` の直後に `cancel` すれば `Ready` にならない」は**競争**であって保証ではない。
-    /// 対象 1 件のモックでは収集が一瞬で終わり、`cancel` を書き込む前にワーカーが `finish` を
-    /// 終えていれば `Ready` になる（`finish` は `Pending` のときだけ書き換えるので後着は効かない）。
-    /// 実際、`spawn` の直後に 50ms 待つ変異を入れると必ず赤くなる。
+    /// "If `cancel` right after `spawn`, it does not become `Ready`" is a **race**, not a
+    /// guarantee. With a one-item mock the collection finishes in an instant, and if the worker
+    /// finishes `finish` before `cancel` is written, it becomes `Ready` (`finish` rewrites only
+    /// when `Pending`, so a latecomer has no effect). In fact, introducing a mutation that waits
+    /// 50ms right after `spawn` always turns it red.
     ///
-    /// 待ちを `Receiver` にしているのは後始末のため。assert が panic して送り手が落ちても `recv`
-    /// は `Err` で返るので、関門を開ける後始末を書き忘れても待ちワーカーが残らない。
+    /// The wait is made a `Receiver` for cleanup. Even if an assert panics and the sender is
+    /// dropped, `recv` returns with `Err`, so even if the cleanup that opens the gate is forgotten,
+    /// no waiting worker remains.
     struct BlockingFs {
-        /// 解放の合図を受ける端。`Receiver` は `Sync` でないので `Mutex` に入れる。
+        /// The end that receives the release signal. `Receiver` is not `Sync`, so it is put in a
+        /// `Mutex`.
         gate: Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
@@ -2211,8 +2316,9 @@ mod tests {
             _sink: &mut dyn crate::domain::ListingSink,
             _cancel: Option<&AtomicBool>,
         ) -> Result<(), crate::domain::error::AppError> {
-            // キャンセルは見ない。見てしまうと「打ち切りが間に合うか」の競争に戻る。
-            let _ = self.gate.lock().expect("関門").recv();
+            // Do not look at the cancellation. If it did, it would go back to the race of "does the
+            // cut-off make it in time".
+            let _ = self.gate.lock().expect("gate").recv();
             Ok(())
         }
 
@@ -2229,16 +2335,18 @@ mod tests {
             path: &std::path::Path,
         ) -> Result<crate::domain::FileItem, crate::domain::error::AppError> {
             panic!(
-                "#1521: 種別の決まっている項目に stat を撃っている: {}",
+                "#1521: stat fired at an item whose kind is already decided: {}",
                 path.display()
             );
         }
     }
 
-    /// 収集が終わっていなければ 1 件も返さない（同期フォールバックが「運びきった」と誤認しない）。
+    /// If the collection has not finished, nothing is returned (so the synchronous fallback does
+    /// not mistake it for "carried completely").
     ///
-    /// 未完了は**関門つき FS で確定させる**（[`BlockingFs`] 参照）。`spawn` → `cancel` の先着に
-    /// 頼ると、収集が先に終わって `Ready` になった実行が赤くなる（#1690）。
+    /// Incompleteness is **settled with a gated FS** (see [`BlockingFs`]). Relying on who arrives
+    /// first between `spawn` → `cancel` would turn red the runs where the collection finished first
+    /// and became `Ready` (#1690).
     #[test]
     fn deletable_move_sources_is_empty_while_pending() {
         let (release, gate) = std::sync::mpsc::channel::<()>();
@@ -2250,23 +2358,23 @@ mod tests {
 
         assert!(
             set.is_pending(),
-            "前提: 関門を開けていないので収集は終わらない"
+            "premise: the gate has not been opened, so the collection does not finish"
         );
         assert!(deletable_move_sources(&set, &sources).is_empty());
 
-        // 関門を開けてワーカーを畳んでから抜ける。
+        // Open the gate and wind up the worker before leaving.
         drop(release);
         let _ = set.wait();
     }
 
-    /// 収集が失敗していたら削除要求を出さない。記述子が渡っていない＝何も転送されていないのに
-    /// 出所を消すと、まるごと失われる。
+    /// If the collection failed, the deletion request is not issued. The descriptors were not
+    /// handed over = nothing was transferred, so deleting the source would lose it entirely.
     #[test]
     fn move_delete_is_not_posted_when_collection_failed() {
         let window = MessageWindow::new();
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let set = EntrySet::spawn(fs.clone(), vec![dir_source("gdrive://missing", "d")], None);
-        assert!(set.wait().is_none(), "収集は失敗する");
+        assert!(set.wait().is_none(), "collection fails");
         let obj = VirtualFileDataObject::new(
             fs,
             set,
@@ -2296,8 +2404,9 @@ mod tests {
         assert!(window.drain_move_deletes().is_empty());
     }
 
-    /// `EndOperation(dwEffects)` を通し、ドロップ先の `SetData(CFSTR_PERFORMEDDROPEFFECT)` の有無を
-    /// `performed` で切り替える。戻り値は投函された元削除要求の件数。
+    /// Goes through `EndOperation(dwEffects)`, switching with `performed` whether the drop target
+    /// sent `SetData(CFSTR_PERFORMEDDROPEFFECT)`. The return value is the number of source-deletion
+    /// requests posted.
     fn end_operation_delete_count(performed: Option<u32>, reported: u32) -> usize {
         let window = MessageWindow::new();
         let data: IDataObject = move_object(window.0, true).into();
@@ -2311,23 +2420,24 @@ mod tests {
         window.drain_move_deletes().len()
     }
 
-    /// 仮想ドラッグの `dwOKEffects` は **link を常に含む**（#1770）。ツリーのタグノードへの
-    /// ドロップは `DROPEFFECT_LINK` で答えるので、ここに無いと OLE が NONE へマスクし、
-    /// クラウド / アーカイブの項目だけタグノードで禁止カーソルになる（実機で踏んだ）。
-    /// move は書き込み可能なソースだけ（従来どおり）。
+    /// The `dwOKEffects` of a virtual drag **always includes link** (#1770). A drop onto a tag node
+    /// of the tree is answered with `DROPEFFECT_LINK`, so without it here OLE masks it to NONE and
+    /// only cloud / archive items get the prohibited cursor on a tag node (hit on a real machine).
+    /// Move is for writable sources only (as before).
     #[test]
     fn virtual_drag_always_allows_link_and_moves_only_writable_sources() {
-        for (allow_move, why) in [(true, "クラウド"), (false, "アーカイブ")] {
+        for (allow_move, why) in [(true, "cloud"), (false, "archive")] {
             let ok = ok_effects(allow_move);
-            assert_ne!(ok & DROPEFFECT_LINK, DROPEFFECT_NONE, "link を許す: {why}");
-            assert_ne!(ok & DROPEFFECT_COPY, DROPEFFECT_NONE, "copy を許す: {why}");
+            assert_ne!(ok & DROPEFFECT_LINK, DROPEFFECT_NONE, "allows link: {why}");
+            assert_ne!(ok & DROPEFFECT_COPY, DROPEFFECT_NONE, "allows copy: {why}");
             assert_eq!(
                 (ok & DROPEFFECT_MOVE) != DROPEFFECT_NONE,
                 allow_move,
-                "move は書き込み可能なときだけ: {why}"
+                "move only when writable: {why}"
             );
         }
-        // link は元削除の判定で move に数えない（外部が link を選んでも出所は消えない）。
+        // Link is not counted as a move in the source-deletion decision (even if an external
+        // target chooses link, the source is not deleted).
         assert!(
             sync_fallback_delete_targets(
                 true,
@@ -2341,19 +2451,20 @@ mod tests {
 
     #[test]
     fn end_operation_falls_back_to_reported_without_notification() {
-        // ドロップ先が `CFSTR_PERFORMEDDROPEFFECT` を返さない場合だけ `dwEffects` を使う。
+        // `dwEffects` is used only when the drop target does not return
+        // `CFSTR_PERFORMEDDROPEFFECT`.
         assert_eq!(end_operation_delete_count(None, DROPEFFECT_MOVE.0), 1);
         assert_eq!(end_operation_delete_count(None, DROPEFFECT_COPY.0), 0);
     }
 
     #[test]
     fn end_operation_prefers_performed_effect_over_reported() {
-        // performed = COPY を通知されたら、`dwEffects` が MOVE でも消さない。
+        // If performed = COPY was notified, it is not deleted even if `dwEffects` is MOVE.
         assert_eq!(
             end_operation_delete_count(Some(DROPEFFECT_COPY.0), DROPEFFECT_MOVE.0),
             0
         );
-        // 逆に performed = MOVE なら `dwEffects` が COPY でも消す。
+        // Conversely, if performed = MOVE, it is deleted even if `dwEffects` is COPY.
         assert_eq!(
             end_operation_delete_count(Some(DROPEFFECT_MOVE.0), DROPEFFECT_COPY.0),
             1
@@ -2362,9 +2473,11 @@ mod tests {
 
     #[test]
     fn notified_none_does_not_delete_even_when_reported_move() {
-        // 最適化 move（ターゲットが元を削除済み）／効果なしの通知。`dwEffects` の MOVE へ落ちて
-        // 元削除を投函すると二重削除＝データ損失になる。`performed_notified` を持たず値だけを
-        // 見ていると、初期値の `NONE` と区別できずここが素通りする。
+        // A notification of an optimized move (the target already deleted the source) / no effect.
+        // If it fell to the MOVE of `dwEffects` and posted the source deletion, it would be a
+        // double deletion = data loss. If only the value were looked at without
+        // `performed_notified`, it could not be told from the initial `NONE` and this would slip
+        // through.
         assert_eq!(
             end_operation_delete_count(Some(DROPEFFECT_NONE.0), DROPEFFECT_MOVE.0),
             0
@@ -2373,7 +2486,7 @@ mod tests {
 
     #[test]
     fn failed_end_operation_does_not_delete_the_source() {
-        // 転送が失敗したのに元を消したらデータ損失。
+        // Deleting the source although the transfer failed would be data loss.
         let window = MessageWindow::new();
         let async_obj: IDataObjectAsyncCapability = move_object(window.0, true).into();
         unsafe { async_obj.EndOperation(E_FAIL, None::<&IBindCtx>, DROPEFFECT_MOVE.0) }

@@ -1,36 +1,40 @@
-//! 選択ローカルファイルの Windows クリップボード連携（#872）。
+//! Windows clipboard integration for selected local files (#872).
 //!
-//! [`shell_binding::shell_data_object_of`](super::shell_binding::shell_data_object_of)（絶対 PIDL 経路。
-//! D&D #589 と違い親フォルダーが揃っていなくてもよい）でシェル製 `IDataObject` を作り、
-//! `OleSetClipboard` でクリップボードへ載せる。カットは
-//! `CFSTR_PREFERREDDROPEFFECT` に `DROPEFFECT_MOVE` を積み、貼り付け側（Explorer 等）へ移動を
-//! 指示する（Explorer 準拠）。ローカル FS 限定（呼び出し側が
-//! [`drag_source_local_paths`](crate::presentation::windows::window_state::file_operation_controller::FileOperationController::drag_source_local_paths)
-//! で保証）。
+//! A shell-made `IDataObject` is created with
+//! [`shell_binding::shell_data_object_of`](super::shell_binding::shell_data_object_of) (the
+//! absolute PIDL route; unlike D&D #589, the parent folders need not be aligned) and placed on the
+//! clipboard with `OleSetClipboard`. For a cut, `DROPEFFECT_MOVE` is stacked onto
+//! `CFSTR_PREFERREDDROPEFFECT` to instruct the paste side (Explorer, etc.) to move (following
+//! Explorer). It is limited to the local FS (guaranteed by the caller with
+//! [`drag_source_local_paths`](crate::presentation::windows::window_state::file_operation_controller::FileOperationController::drag_source_local_paths)).
 //!
-//! カット表示（薄表示）の寿命は [`ClipboardState`] が持つ。切り取った項目の絶対パス集合を
-//! 保持し、各リストモデルへ差した [`CutDecorator`] がその集合に含まれる行を薄表示にする。
-//! クリップボード内容が別アプリ／自前のコピー等で変わったら `WM_CLIPBOARDUPDATE` を機に
-//! [`ClipboardState::is_superseded`] で確認し、差し替わっていれば解除する。
+//! The lifetime of the cut display (dimmed display) is held by [`ClipboardState`]. It keeps the
+//! set of absolute paths of the cut items, and the [`CutDecorator`] attached to each list model
+//! shows the rows contained in that set dimmed. When the clipboard content changes through another
+//! app or our own copy, etc., it is checked with [`ClipboardState::is_superseded`] on
+//! `WM_CLIPBOARDUPDATE`, and cleared if it has been replaced.
 //!
-//! 終了時は [`flush_if_owned`] で、**自分が載せたデータがまだクリップボード上にあるときだけ**
-//! `OleFlushClipboard` する（アプリ終了後も貼り付けられるようにするため）。
+//! At exit, [`flush_if_owned`] calls `OleFlushClipboard` **only when the data we placed is still
+//! on the clipboard** (so that it can still be pasted after the app exits).
 //!
-//! 受け取り側（貼り付け, #873）は [`get_clipboard_transfer`]。`OleGetClipboard` で得た
-//! データオブジェクトから [`shell_binding::hdrop_paths`](super::shell_binding::hdrop_paths) で
-//! `CF_HDROP` を取り出し、`CFSTR_PREFERREDDROPEFFECT` で copy / move を決める（外部ドロップ
-//! #588 と同じパス群・同じ判定材料になるので、以降は `evaluate_drop` → `submit_transfer` の
-//! 既存経路へそのまま流せる）。move を実行したら [`set_performed_drop_effect`] で
-//! `CFSTR_PERFORMEDDROPEFFECT` を書き戻し、切り取り元アプリへ完了を伝える。
+//! The receiving side (paste, #873) is [`get_clipboard_transfer`]. It takes `CF_HDROP` out of the
+//! data object obtained with `OleGetClipboard` using
+//! [`shell_binding::hdrop_paths`](super::shell_binding::hdrop_paths), and decides copy / move from
+//! `CFSTR_PREFERREDDROPEFFECT` (it becomes the same group of paths and the same material for the
+//! decision as the external drop #588, so from there it can flow as it is into the existing route
+//! of `evaluate_drop` → `submit_transfer`). Once a move has been performed,
+//! `CFSTR_PERFORMEDDROPEFFECT` is written back with [`set_performed_drop_effect`] to tell the
+//! cut source app that it is complete.
 //!
-//! パス文字列のテキストコピー（#863）は [`set_clipboard_text`] が担い、載せる文字列の組み立ては
-//! [`path_text`] にある。
+//! Text copy of path strings (#863) is handled by [`set_clipboard_text`], and the assembly of the
+//! string to place is in [`path_text`].
 //!
-//! 仮想ファイル（クラウド／アーカイブ, #874）は実体パスが無く `CF_HDROP` に載らないため、
-//! 送り出しは [`set_clipboard_virtual`]（遅延レンダリングの独自 `IDataObject`。D&D #597 と同じ
-//! 実装）、受け入れは [`file_group`]（`CFSTR_FILEDESCRIPTORW` を一時ディレクトリへ実体化）が担う。
-//! 自前で載せた仮想データを自インスタンスで貼り付けるときだけは、遅延レンダリングを経由せず
-//! [`ClipboardState::own_virtual_source`] の記録から直接クロス FS 転送へ合流する。
+//! Virtual files (cloud / archive, #874) have no real path and do not fit in `CF_HDROP`, so
+//! sending out is handled by [`set_clipboard_virtual`] (the delayed-rendering own `IDataObject`;
+//! the same implementation as D&D #597), and accepting by [`file_group`] (it materializes
+//! `CFSTR_FILEDESCRIPTORW` into a temporary directory). Only when pasting virtual data we placed
+//! ourselves into our own instance, delayed rendering is not gone through, and the record of
+//! [`ClipboardState::own_virtual_source`] merges directly into the cross-FS transfer.
 
 pub mod file_group;
 pub mod history;
@@ -64,49 +68,53 @@ use super::virtual_data_object::{
     collect::EntrySet, is_own_virtual_source, make_virtual_clipboard_data_object,
 };
 
-/// 選択ローカルパス群をシェル製 `IDataObject` にしてクリップボードへ載せる。`cut` のとき
-/// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与する。成功で `true`、失敗で `false`。
+/// Places the selected local paths on the clipboard as a shell-made `IDataObject`. When `cut`,
+/// `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` is assigned. `true` on success, `false` on
+/// failure.
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（本アプリのメインウィンドウは `OleInitialize`
-/// 済み）。`shell_data_object_of` / `OleSetClipboard` は STA COM を要求する。
+/// Call it from a UI thread on which COM/OLE is initialized (this app's main window has had
+/// `OleInitialize` done). `shell_data_object_of` / `OleSetClipboard` require STA COM.
 pub fn set_clipboard_paths(paths: &[PathBuf], cut: bool) -> bool {
     if paths.is_empty() {
         return false;
     }
-    // 親フォルダーが揃っていなくてもよい絶対 PIDL 経路を使う。`pinned://` 一覧のピンは別々の親に
-    // あり得るため、単一親前提の `shell_ui_object_of`（ドラッグ元と共通）では作れない選択がある。
+    // Use the absolute PIDL route, which does not need the parent folders to be aligned. The pins
+    // of a `pinned://` listing can have different parents, so there are selections that cannot be
+    // made with `shell_ui_object_of` (shared with the drag source), which assumes a single parent.
     let Some(data) = (unsafe { super::shell_binding::shell_data_object_of(paths) }) else {
         return false;
     };
     if cut && !set_preferred_drop_effect(&data, DROPEFFECT_MOVE) {
-        // カット指示を積めなければ、移動のつもりが単なるコピーとして貼られる誤動作を避けるため
-        // クリップボード投入自体を中止する。
+        // If the cut instruction cannot be stacked, placing on the clipboard itself is aborted,
+        // to avoid the malfunction of what was meant as a move being pasted as a mere copy.
         return false;
     }
-    // OleSetClipboard はデータオブジェクトへの参照を内部保持するため、投入後にこの `data` を
-    // 手放してもクリップボード内容は生き続ける（カット表示の追跡はシーケンス番号で行う）。
+    // OleSetClipboard keeps a reference to the data object internally, so even if this `data` is
+    // released after placing, the clipboard content stays alive (the cut display is tracked by
+    // the sequence number).
     unsafe { OleSetClipboard(&data) }.is_ok()
 }
 
-/// 非ローカル（クラウド／アーカイブ）の選択エントリを遅延レンダリングの `IDataObject`
-/// （#597 と同じ実装）でクリップボードへ載せる（#874）。成功で `true`。
+/// Places the selected non-local (cloud / archive) entries on the clipboard as a
+/// delayed-rendering `IDataObject` (the same implementation as #597) (#874). `true` on success.
 ///
-/// 実体は載せず、貼り付け側が `CFSTR_FILECONTENTS` を要求した時点で `open_read` が走る。
-/// つまり**このデータはアプリが生きている間だけ有効**で、終了時の扱いは [`flush_if_owned`] が
-/// 決める（仮想データは flush しない）。
+/// The real data is not placed; `open_read` runs when the paste side requests
+/// `CFSTR_FILECONTENTS`. That is, **this data is valid only while the app is alive**, and how it
+/// is handled at exit is decided by [`flush_if_owned`] (virtual data is not flushed).
 ///
-/// `entries` は収集中でもよい（#1521）。フォルダーを含む選択の再帰列挙は背景スレッドで進み、
-/// 貼り付け側が記述子を要求した時点で**そのスレッドが**待ち合わせる。つまりコピー操作自体は
-/// 即座に完了し、UI スレッドは列挙を待たない。
+/// `entries` may still be under collection (#1521). The recursive enumeration of a selection that
+/// contains folders proceeds on a background thread, and **that thread** is waited for when the
+/// paste side requests the descriptors. That is, the copy operation itself completes immediately,
+/// and the UI thread does not wait for the enumeration.
 ///
-/// カット（move）は扱わない。[`make_virtual_clipboard_data_object`] のとおり効果はコピー固定で、
-/// 呼び出し側（`handle_clipboard_transfer`）が非ローカルのカットを先に弾く。
+/// Cut (move) is not handled. As in [`make_virtual_clipboard_data_object`], the effect is fixed to
+/// copy, and the caller (`handle_clipboard_transfer`) rejects a non-local cut first.
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleSetClipboard` は STA COM を要求する）。
+/// Call it from a UI thread on which COM/OLE is initialized (`OleSetClipboard` requires STA COM).
 pub fn set_clipboard_virtual(fs: Arc<dyn FileSystem>, entries: Arc<EntrySet>) -> bool {
     if entries.is_empty() {
         return false;
@@ -115,25 +123,29 @@ pub fn set_clipboard_virtual(fs: Arc<dyn FileSystem>, entries: Arc<EntrySet>) ->
     unsafe { OleSetClipboard(&data) }.is_ok()
 }
 
-/// `data` に `CFSTR_PREFERREDDROPEFFECT`（=`effect`）を `SetData` する。成功で `true`。
+/// Calls `SetData` on `data` with `CFSTR_PREFERREDDROPEFFECT` (= `effect`). `true` on success.
 fn set_preferred_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
     set_effect_format(data, w!("Preferred DropEffect"), effect)
 }
 
-/// `data` に `CFSTR_PERFORMEDDROPEFFECT`（=`effect`）を `SetData` する（#873）。成功で `true`。
+/// Calls `SetData` on `data` with `CFSTR_PERFORMEDDROPEFFECT` (= `effect`) (#873). `true` on
+/// success.
 ///
-/// 貼り付け先（＝こちら）が **実際に何をしたか** を切り取り元アプリへ伝えるための形式。
-/// `DROPEFFECT_MOVE` は「移動は元の削除まで含めて貼り付け側で完了した」の意味で、元アプリは
-/// 自分では削除せず、切り取り表示（Explorer の薄表示）だけを解除する。NextFiler の move ジョブは
-/// 外部ドロップ（#588）と同じく copy + delete を自前で行うため、これが正しい申告になる。
+/// A format for telling the cut source app **what the paste destination (= us) actually did**.
+/// `DROPEFFECT_MOVE` means "the move, including the deletion of the original, was completed on the
+/// paste side", and the source app does not delete on its own and only clears the cut display
+/// (Explorer's dimmed display). NextFiler's move job does copy + delete itself, as with the
+/// external drop (#588), so this is the correct declaration.
 pub fn set_performed_drop_effect(data: &IDataObject, effect: DROPEFFECT) -> bool {
     set_effect_format(data, w!("Performed DropEffect"), effect)
 }
 
-/// `DROPEFFECT` 1 個を値に持つクリップボード形式（`name` で登録）を `data` へ `SetData` する。
+/// Calls `SetData` on `data` with a clipboard format (registered by `name`) whose value is one
+/// `DROPEFFECT`.
 ///
-/// 4 バイトの `HGLOBAL`（`DWORD` = `DROPEFFECT`）を作り、`fRelease = TRUE` で所有権をデータ
-/// オブジェクトへ渡す。`SetData` が失敗したときは所有権が移らないため `HGLOBAL` を解放する。
+/// A 4-byte `HGLOBAL` (`DWORD` = `DROPEFFECT`) is made, and ownership is handed to the data
+/// object with `fRelease = TRUE`. When `SetData` fails, ownership does not move, so the `HGLOBAL`
+/// is freed.
 fn set_effect_format(data: &IDataObject, name: PCWSTR, effect: DROPEFFECT) -> bool {
     let cf = unsafe { RegisterClipboardFormatW(name) } as u16;
     if cf == 0 {
@@ -154,10 +166,10 @@ fn set_effect_format(data: &IDataObject, name: PCWSTR, effect: DROPEFFECT) -> bo
         u: STGMEDIUM_0 { hGlobal: hglobal },
         pUnkForRelease: ManuallyDrop::new(None),
     };
-    // fRelease = TRUE: 成功時はデータオブジェクトが hGlobal の解放責任を持つ。
+    // fRelease = TRUE: on success the data object is responsible for freeing hGlobal.
     let ok = unsafe { data.SetData(&fmt, &medium, true) }.is_ok();
     if !ok {
-        // 所有権が移っていないので自分で解放する（リーク防止）。
+        // Ownership has not moved, so free it ourselves (to prevent a leak).
         unsafe {
             let _ = GlobalFree(Some(hglobal));
         }
@@ -165,28 +177,31 @@ fn set_effect_format(data: &IDataObject, name: PCWSTR, effect: DROPEFFECT) -> bo
     ok
 }
 
-/// テキストを `CF_UNICODETEXT` としてクリップボードへ載せる（#863）。成功で `true`。
+/// Places text on the clipboard as `CF_UNICODETEXT` (#863). `true` on success.
 ///
-/// #872 の [`set_clipboard_paths`] が OLE 経路（`OleSetClipboard` + シェル製 `IDataObject`）なのに対し、
-/// こちらは古典 API（`OpenClipboard` → `EmptyClipboard` → `SetClipboardData`）を使う。テキストは
-/// 遅延レンダリングが要らず実体（`HGLOBAL`）をそのまま置けるので、OLE を挟む理由が無く、
-/// アプリ終了時のフラッシュ（[`flush_if_owned`]）も不要になる。
+/// Whereas [`set_clipboard_paths`] of #872 is the OLE route (`OleSetClipboard` + a shell-made
+/// `IDataObject`), this uses the classic API (`OpenClipboard` → `EmptyClipboard` →
+/// `SetClipboardData`). Text does not need delayed rendering and the real data (`HGLOBAL`) can
+/// be placed as it is, so there is no reason to go through OLE, and the flush at app exit
+/// ([`flush_if_owned`]) becomes unnecessary too.
 ///
-/// [`ClipboardState`] の所有記録（`own_seq`）は**更新しない**。これによりクリップボードの
-/// シーケンス番号が進んだままになり、`WM_CLIPBOARDUPDATE` で [`ClipboardState::is_superseded`] が
-/// `true` を返してカット薄表示が解除される（クリップボードの中身を実際に置き換えたのだから正しい）。
+/// The ownership record of [`ClipboardState`] (`own_seq`) is **not updated**. As a result the
+/// clipboard's sequence number stays advanced, [`ClipboardState::is_superseded`] returns `true`
+/// on `WM_CLIPBOARDUPDATE`, and the dimmed display of cut items is cleared (which is correct,
+/// since the clipboard content was actually replaced).
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// UI スレッドから呼ぶこと。`owner` はクリップボードの所有者になるウィンドウ。
+/// Call it from the UI thread. `owner` is the window that becomes the owner of the clipboard.
 pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
-    // 確保は **クリップボードを開く前** に済ませる。`EmptyClipboard` の後で確保に失敗すると、
-    // ユーザーの以前のクリップボード内容を消しただけで何も載らない状態になるため。
+    // The allocation is done **before opening the clipboard**. If the allocation failed after
+    // `EmptyClipboard`, the user's previous clipboard content would just be erased and nothing
+    // would be placed.
     let Some(hglobal) = alloc_utf16(text) else {
         return false;
     };
 
-    // 他アプリがクリップボードを開いている間は失敗するため、短時間だけ再試行する。
+    // It fails while another app has the clipboard open, so retry for a short time only.
     if !open_clipboard_with_retry(owner) {
         log::warn!("OpenClipboard failed; clipboard is busy");
         unsafe {
@@ -196,7 +211,7 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     }
 
     let ok = unsafe { EmptyClipboard() }.is_ok()
-        // 成功時はクリップボードが HGLOBAL の所有者になるので解放しない。
+        // On success the clipboard becomes the owner of the HGLOBAL, so it is not freed.
         && match unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0))) } {
             Ok(_) => true,
             Err(e) => {
@@ -205,7 +220,7 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
             }
         };
     if !ok {
-        // 所有権が移っていないので自分で解放する（リーク防止）。
+        // Ownership has not moved, so free it ourselves (to prevent a leak).
         unsafe {
             let _ = GlobalFree(Some(hglobal));
         }
@@ -217,11 +232,12 @@ pub fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     ok
 }
 
-/// クリップボードの `CF_UNICODETEXT` を読む（#1365）。テキストが無い・開けないなら `None`。
+/// Reads `CF_UNICODETEXT` from the clipboard (#1365). `None` if there is no text or it cannot be
+/// opened.
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// UI スレッドから呼ぶこと。`owner` はクリップボードを開くウィンドウ。
+/// Call it from the UI thread. `owner` is the window that opens the clipboard.
 pub fn get_clipboard_text(owner: HWND) -> Option<String> {
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
         return None;
@@ -238,8 +254,8 @@ pub fn get_clipboard_text(owner: HWND) -> Option<String> {
             if ptr.is_null() {
                 return None;
             }
-            // 末尾の NUL までを読む。確保サイズ（バイト）を上限にして、NUL の無いデータでも
-            // 確保の外を読まない。
+            // Read up to the trailing NUL. The allocation size (in bytes) is the upper limit, so
+            // even data without a NUL does not read outside the allocation.
             let max = unsafe { GlobalSize(hglobal) } / 2;
             let units = unsafe { std::slice::from_raw_parts(ptr, max) };
             let len = units.iter().position(|&u| u == 0).unwrap_or(max);
@@ -255,15 +271,16 @@ pub fn get_clipboard_text(owner: HWND) -> Option<String> {
     text
 }
 
-/// 画像の登録形式 `"PNG"` のクリップボード形式番号（#1367）。ブラウザーや Office が `CF_DIB` と
-/// 並べて載せる。アルファを含めて元のまま持てるので、`CF_DIB` より優先して読む。
+/// The clipboard format number of the registered image format `"PNG"` (#1367). Browsers and
+/// Office place it alongside `CF_DIB`. It can hold the original including alpha, so it is read in
+/// preference to `CF_DIB`.
 fn png_clipboard_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
-/// クリップボードに、ファイルとして貼り付けられるテキストか画像が載っているか（#1367）。
-/// [`clipboard_has_files`] と同じく、クリップボードを開かない `IsClipboardFormatAvailable` で
-/// 確かめる（メニューの活性判定から毎回呼ぶため）。
+/// Whether the clipboard holds text or an image that can be pasted as a file (#1367). As with
+/// [`clipboard_has_files`], it is determined with `IsClipboardFormatAvailable`, which does not
+/// open the clipboard (because it is called every time from the menu's enablement check).
 pub fn clipboard_has_pastable_content() -> bool {
     [
         CF_UNICODETEXT.0 as u32,
@@ -274,22 +291,22 @@ pub fn clipboard_has_pastable_content() -> bool {
     .any(|cf| cf != 0 && unsafe { IsClipboardFormatAvailable(cf) }.is_ok())
 }
 
-/// クリップボードから読んだ画像（#1367）。中身の解釈（PNG の検証・`CF_DIB` の変換）は
-/// [`crate::application::smart_paste`] が行う。
+/// An image read from the clipboard (#1367). Interpreting the content (verifying the PNG,
+/// converting `CF_DIB`) is done by [`crate::application::smart_paste`].
 pub enum ClipboardImage {
-    /// 登録形式 `"PNG"` のバイト列（未検証）。
+    /// The bytes of the registered format `"PNG"` (unverified).
     Png(Vec<u8>),
-    /// `CF_DIB` のバイト列（`BITMAPINFOHEADER` で始まるパック DIB、未検証）。
+    /// The bytes of `CF_DIB` (a packed DIB starting with `BITMAPINFOHEADER`, unverified).
     Dib(Vec<u8>),
 }
 
-/// クリップボードの画像を読む（#1367）。`"PNG"` があればそれを、無ければ `CF_DIB` を返す。
-/// どちらも無い・開けないなら `None`。`CF_DIB` は `CF_BITMAP` / `CF_DIBV5` しか無いときも
-/// OS が合成して返す。
+/// Reads the image on the clipboard (#1367). Returns `"PNG"` if there is one, otherwise
+/// `CF_DIB`. `None` if neither exists or it cannot be opened. `CF_DIB` is synthesized and
+/// returned by the OS even when only `CF_BITMAP` / `CF_DIBV5` exist.
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// UI スレッドから呼ぶこと。`owner` はクリップボードを開くウィンドウ。
+/// Call it from the UI thread. `owner` is the window that opens the clipboard.
 pub fn get_clipboard_image(owner: HWND) -> Option<ClipboardImage> {
     let png = png_clipboard_format();
     let has_png = png != 0 && unsafe { IsClipboardFormatAvailable(png) }.is_ok();
@@ -317,8 +334,9 @@ pub fn get_clipboard_image(owner: HWND) -> Option<ClipboardImage> {
     image
 }
 
-/// 開いているクリップボードから `cf` の `HGLOBAL` を丸ごと複製する。確保サイズ（`GlobalSize`）を
-/// 上限に読むので、送り手が中身の長さを偽っても確保の外は読まない。
+/// Duplicates the whole `HGLOBAL` of `cf` from the open clipboard. It reads with the allocation
+/// size (`GlobalSize`) as the upper limit, so even if the sender misstates the length of the
+/// content, nothing outside the allocation is read.
 fn read_open_clipboard_bytes(cf: u32) -> Option<Vec<u8>> {
     let handle = unsafe { GetClipboardData(cf) }.ok()?;
     let hglobal = HGLOBAL(handle.0);
@@ -334,20 +352,21 @@ fn read_open_clipboard_bytes(cf: u32) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// プレビュー中の画像を `CF_DIB` でクリップボードへ載せる（#1488）。
+/// Places the image being previewed on the clipboard as `CF_DIB` (#1488).
 ///
-/// `pixels` はトップダウン 32bpp PBGRA（プレビューが持っている形そのまま）、`width` /
-/// `height` はその実寸。載せるバイト列の組み立ては [`dib_bytes_from_pbgra`] が純関数で行い、
-/// ここは確保と `SetClipboardData` だけを担う。
+/// `pixels` is top-down 32bpp PBGRA (exactly the form the preview holds), and `width` / `height`
+/// are its actual size. Assembling the bytes to place is done by [`dib_bytes_from_pbgra`] as a
+/// pure function, and this takes care only of the allocation and `SetClipboardData`.
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// UI スレッドから呼ぶこと。`owner` はクリップボードの所有者になるウィンドウ。
+/// Call it from the UI thread. `owner` is the window that becomes the owner of the clipboard.
 pub fn set_clipboard_image(owner: HWND, pixels: &[u32], width: i32, height: i32) -> bool {
     let Some(bytes) = dib_bytes_from_pbgra(pixels, width, height) else {
         return false;
     };
-    // 確保はクリップボードを開く前に済ませる（`set_clipboard_text` と同じ理由）。
+    // The allocation is done before opening the clipboard (for the same reason as
+    // `set_clipboard_text`).
     let Some(hglobal) = alloc_bytes(&bytes) else {
         return false;
     };
@@ -361,7 +380,7 @@ pub fn set_clipboard_image(owner: HWND, pixels: &[u32], width: i32, height: i32)
     }
 
     let ok = unsafe { EmptyClipboard() }.is_ok()
-        // 成功時はクリップボードが HGLOBAL の所有者になるので解放しない。
+        // On success the clipboard becomes the owner of the HGLOBAL, so it is not freed.
         && match unsafe { SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hglobal.0))) } {
             Ok(_) => true,
             Err(e) => {
@@ -381,30 +400,32 @@ pub fn set_clipboard_image(owner: HWND, pixels: &[u32], width: i32, height: i32)
     ok
 }
 
-/// トップダウン 32bpp PBGRA を `CF_DIB` のバイト列（`BITMAPINFOHEADER` ＋ 画素）へ組み立てる。
+/// Assembles top-down 32bpp PBGRA into the bytes of a `CF_DIB` (`BITMAPINFOHEADER` + pixels).
 ///
-/// ## 24bpp・不透明・白合成にする理由
+/// ## Why 24bpp, opaque, composited onto white
 ///
-/// プレビューが持っているのは**乗算済みアルファ**（PBGRA）である。これをそのまま 32bpp の
-/// `CF_DIB` に載せると、受け側の大半（ペイント・Word・Excel）は `CF_DIB` にアルファが無い
-/// 前提で BGR の 3 バイトだけを読むため、**半透明の部分が黒へ沈む**（乗算済みなので、
-/// 透明なほど値が 0 に近い）。かといってアルファを持てる `CF_DIBV5` だけを載せると、
-/// V5 を読まない受け側では何も貼れない。
+/// What the preview holds is **premultiplied alpha** (PBGRA). Placing it as it is in a 32bpp
+/// `CF_DIB` would make most receivers (Paint, Word, Excel) read only the 3 bytes of BGR, on the
+/// premise that `CF_DIB` has no alpha, so **the semi-transparent parts sink into black** (being
+/// premultiplied, the more transparent, the closer the value is to 0). On the other hand, placing
+/// only `CF_DIBV5`, which can hold alpha, would paste nothing in receivers that do not read V5.
 ///
-/// そこで**白い紙の上に置いた見た目**へ合成してから 24bpp で載せる。貼り付け先の地は
-/// 白であることが多く、透過を失う代わりにどの受け側でも同じ絵になる。
+/// So it is composited into **the look of being laid on white paper** and then placed as 24bpp.
+/// The ground at the paste destination is often white, and in exchange for losing transparency
+/// every receiver gets the same picture.
 ///
-/// ## ボトムアップと 4 バイト境界
+/// ## Bottom-up and 4-byte boundaries
 ///
-/// `CF_DIB` は `biHeight` が正（＝ボトムアップ、先頭行が画像の最下行）で読まれるのが普通で、
-/// 各行は 4 バイト境界へ詰める。24bpp では幅が 4 の倍数でないかぎり詰め物が入り、これを
-/// 忘れると**斜めに歪んだ絵**が貼られる。
+/// `CF_DIB` is normally read with a positive `biHeight` (= bottom-up, the first row is the
+/// bottom row of the image), and each row is padded to a 4-byte boundary. At 24bpp padding enters
+/// unless the width is a multiple of 4, and forgetting it pastes an **obliquely distorted
+/// picture**.
 fn dib_bytes_from_pbgra(pixels: &[u32], width: i32, height: i32) -> Option<Vec<u8>> {
     let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
     if w == 0 || h == 0 || pixels.len() < w.checked_mul(h)? {
         return None;
     }
-    // 24bpp の行の長さ（4 バイト境界へ切り上げ）。
+    // The length of a 24bpp row (rounded up to a 4-byte boundary).
     let stride = w.checked_mul(3)?.checked_add(3)? & !3usize;
     let header = std::mem::size_of::<BITMAPINFOHEADER>();
     let image_size = stride.checked_mul(h)?;
@@ -413,27 +434,28 @@ fn dib_bytes_from_pbgra(pixels: &[u32], width: i32, height: i32) -> Option<Vec<u
     let bih = BITMAPINFOHEADER {
         biSize: header as u32,
         biWidth: width,
-        biHeight: height, // 正 = ボトムアップ
+        biHeight: height, // positive = bottom-up
         biPlanes: 1,
         biBitCount: 24,
         biCompression: BI_RGB.0,
         biSizeImage: u32::try_from(image_size).ok()?,
         ..Default::default()
     };
-    // SAFETY: `BITMAPINFOHEADER` は POD（`repr(C)` の整数だけ）で、書き込み先は同じ大きさを
-    // 確保済みのバッファ先頭。
+    // SAFETY: `BITMAPINFOHEADER` is POD (only `repr(C)` integers), and the write destination is
+    // the head of a buffer already allocated with the same size.
     out[..header].copy_from_slice(unsafe {
         std::slice::from_raw_parts(&bih as *const _ as *const u8, header)
     });
 
     for y in 0..h {
-        // 出力の先頭行は画像の最下行（ボトムアップ）。
+        // The first row of the output is the bottom row of the image (bottom-up).
         let src_row = h - 1 - y;
         let mut p = header + y * stride;
         for x in 0..w {
             let [b, g, r, a] = pixels[src_row * w + x].to_le_bytes();
-            // 乗算済みの値に「白の残り」を足すと、白地へ重ねた見た目になる
-            // （`c + 255 * (1 - a)`。a = 255 なら c のまま、a = 0 なら白）。
+            // Adding "the remainder of white" to the premultiplied value gives the look of being
+            // laid on a white ground (`c + 255 * (1 - a)`. With a = 255 it stays c, with a = 0 it
+            // is white).
             let rest = 255 - a as u32;
             out[p] = (b as u32 + rest).min(255) as u8;
             out[p + 1] = (g as u32 + rest).min(255) as u8;
@@ -444,7 +466,7 @@ fn dib_bytes_from_pbgra(pixels: &[u32], width: i32, height: i32) -> Option<Vec<u
     Some(out)
 }
 
-/// `bytes` をそのまま収めた移動可能 `HGLOBAL` を確保する。失敗時 `None`。
+/// Allocates a movable `HGLOBAL` holding `bytes` as they are. `None` on failure.
 fn alloc_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
     unsafe {
         let h = GlobalAlloc(GHND, bytes.len()).ok()?;
@@ -459,7 +481,7 @@ fn alloc_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
     }
 }
 
-/// `text` を UTF-16 + 終端 NUL にした移動可能 `HGLOBAL` を確保する。失敗時 `None`。
+/// Allocates a movable `HGLOBAL` holding `text` as UTF-16 + a terminating NUL. `None` on failure.
 fn alloc_utf16(text: &str) -> Option<HGLOBAL> {
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
@@ -476,9 +498,11 @@ fn alloc_utf16(text: &str) -> Option<HGLOBAL> {
     }
 }
 
-/// `OpenClipboard` を短時間だけ再試行する。他プロセスが開いている間は失敗するため。
+/// Retries `OpenClipboard` for a short time only, because it fails while another process has it
+/// open.
 ///
-/// 合計待ち時間は 100ms 未満に抑える（UI スレッドを止めるため）。それでも取れなければ諦める。
+/// The total wait time is kept under 100ms (because it stops the UI thread). If it still cannot
+/// be obtained, it gives up.
 fn open_clipboard_with_retry(owner: HWND) -> bool {
     const ATTEMPTS: u32 = 5;
     const WAIT_MS: u32 = 20;
@@ -493,7 +517,8 @@ fn open_clipboard_with_retry(owner: HWND) -> bool {
     false
 }
 
-/// `DWORD` 1 個ぶんの移動可能・ゼロ初期化 `HGLOBAL` を確保し、`value` を書き込む。失敗時 `None`。
+/// Allocates a movable, zero-initialized `HGLOBAL` for one `DWORD` and writes `value`. `None` on
+/// failure.
 fn alloc_dword(value: u32) -> Option<HGLOBAL> {
     unsafe {
         let h = GlobalAlloc(GHND, 4).ok()?;
@@ -508,38 +533,42 @@ fn alloc_dword(value: u32) -> Option<HGLOBAL> {
     }
 }
 
-/// クリップボードから取り出した貼り付け 1 回分（#873）。
+/// One paste's worth taken out of the clipboard (#873).
 pub struct ClipboardPaste {
-    /// `CF_HDROP` のローカル絶対パス群（空にはならない）。
+    /// The local absolute paths of `CF_HDROP` (never empty).
     pub paths: Vec<PathBuf>,
-    /// 切り取り由来（`CFSTR_PREFERREDDROPEFFECT` に `DROPEFFECT_MOVE`）か。
+    /// Whether it comes from a cut (`DROPEFFECT_MOVE` in `CFSTR_PREFERREDDROPEFFECT`).
     pub is_move: bool,
-    /// 取り出し元のデータオブジェクト。move 実行後の [`set_performed_drop_effect`] 書き戻しに使う。
+    /// The data object it was taken from. Used for writing back with
+    /// [`set_performed_drop_effect`] after the move is performed.
     pub data: IDataObject,
 }
 
-/// クリップボードに貼り付け可能なファイルが載っているか（#873, #874）。メニューの活性判定から
-/// 呼ぶため、クリップボードを開かない `IsClipboardFormatAvailable` で確かめる。
+/// Whether the clipboard holds files that can be pasted (#873, #874). It is called from the
+/// menu's enablement check, so it is determined with `IsClipboardFormatAvailable`, which does not
+/// open the clipboard.
 ///
-/// 実体パスの `CF_HDROP` に加え、仮想ファイル（`CFSTR_FILEDESCRIPTORW`。他アプリの添付も、
-/// 自前で載せたクラウド／アーカイブも同じ形式）も貼り付けられる（#874）。
+/// In addition to `CF_HDROP` with real paths, virtual files (`CFSTR_FILEDESCRIPTORW`; an
+/// attachment from another app and the cloud / archive items we placed ourselves are the same
+/// format) can also be pasted (#874).
 pub fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
         || file_group::clipboard_has_file_group()
 }
 
-/// クリップボードから貼り付け 1 回分を取り出す（#873）。ファイルが載っていなければ `None`。
+/// Takes one paste's worth out of the clipboard (#873). `None` if no files are placed.
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleGetClipboard` は STA COM を要求する）。
+/// Call it from a UI thread on which COM/OLE is initialized (`OleGetClipboard` requires STA COM).
 pub fn get_clipboard_transfer() -> Option<ClipboardPaste> {
     let data = unsafe { OleGetClipboard() }.ok()?;
     let paths = unsafe { super::shell_binding::hdrop_paths(&data) };
     if paths.is_empty() {
         return None;
     }
-    // 形式が無い（＝Explorer の「コピー」など）ときはコピー扱い。Explorer も既定はコピー。
+    // When the format is absent (= Explorer's "Copy", etc.), it is treated as a copy. Explorer
+    // also defaults to copy.
     let is_move = read_drop_effect(&data, w!("Preferred DropEffect")).is_some_and(effect_is_move);
     Some(ClipboardPaste {
         paths,
@@ -548,12 +577,13 @@ pub fn get_clipboard_transfer() -> Option<ClipboardPaste> {
     })
 }
 
-/// `name` で登録されるクリップボード形式（`DWORD` = `DROPEFFECT`）を `data` から読む。
-/// 形式が無い・取得できない・中身が `DWORD` 未満なら `None`。
+/// Reads the clipboard format registered under `name` (`DWORD` = `DROPEFFECT`) from `data`.
+/// `None` if the format is absent, cannot be obtained, or the content is smaller than a `DWORD`.
 ///
-/// 中身は他アプリが作ったブロックなので、`DWORD` として読む前に **媒体種別とサイズを必ず確認**
-/// する。`GetData` は要求した `tymed` 以外を返し得るし、4 バイト未満のブロックを無検査で
-/// `*const u32` として読むと領域外参照になる。
+/// The content is a block made by another app, so before reading it as a `DWORD`, **the medium
+/// type and the size must be checked**. `GetData` can return a `tymed` other than the one
+/// requested, and reading a block of fewer than 4 bytes as `*const u32` without a check would be
+/// an out-of-bounds reference.
 fn read_drop_effect(data: &IDataObject, name: PCWSTR) -> Option<u32> {
     let cf = unsafe { RegisterClipboardFormatW(name) } as u16;
     if cf == 0 {
@@ -587,59 +617,68 @@ fn read_drop_effect(data: &IDataObject, name: PCWSTR) -> Option<u32> {
     }
 }
 
-/// `DROPEFFECT` のビット列が移動を指しているか（#873）。
+/// Whether the bit string of `DROPEFFECT` points at a move (#873).
 ///
-/// 元アプリは複数ビット（例 `COPY | MOVE`）を立てられる。Explorer は移動ビットが立っていれば
-/// 移動として扱うため、それに合わせる。
+/// The source app can set several bits (e.g. `COPY | MOVE`). Explorer treats it as a move if the
+/// move bit is set, so this matches that.
 fn effect_is_move(bits: u32) -> bool {
     bits & DROPEFFECT_MOVE.0 != 0
 }
 
-/// アプリ全体で 1 つのクリップボード関連状態（#872）。
+/// The clipboard-related state, one for the whole app (#872).
 ///
-/// - `paths`: 切り取り中（薄表示中）のローカル絶対パス集合。モデルへ差す [`CutDecorator`] と
-///   `Arc` 共有し、renderer が薄表示に使う。空＝薄表示なし。
-/// - `own_seq`: **自前の最後の `OleSetClipboard` 直後**のクリップボードシーケンス番号（コピー／
-///   カット共通）。現在値と比べることで「自分が載せたものがまだクリップボード上か」を判定する。
-///   薄表示の解除（`WM_CLIPBOARDUPDATE`）と、終了時フラッシュの可否判定の両方に使う。
+/// - `paths`: the set of local absolute paths being cut (shown dimmed). It is shared via `Arc`
+///   with the [`CutDecorator`] attached to the models, and the renderer uses it for the dimmed
+///   display. Empty = no dimmed display.
+/// - `own_seq`: the clipboard sequence number **right after our own last `OleSetClipboard`**
+///   (common to copy / cut). By comparing it with the current value, "is what we placed still on
+///   the clipboard" is decided. It is used both for clearing the dimmed display
+///   (`WM_CLIPBOARDUPDATE`) and for deciding whether to flush at exit.
 ///
-/// シーケンス番号方式を採るのは、`OleIsCurrentClipboard` が windows-rs では `Result<()>` を返し
-/// S_OK（current）と S_FALSE（not current）を潰してしまい両者を区別できないため。番号が一致する
-/// ことと自分のデータが載ったままであることは等価（クリップボードが変わるたび番号は進む）。
+/// The sequence number approach is taken because `OleIsCurrentClipboard` returns `Result<()>` in
+/// windows-rs and collapses S_OK (current) and S_FALSE (not current), so the two cannot be told
+/// apart. That the numbers match is equivalent to our data still being on the clipboard (the
+/// number advances every time the clipboard changes).
 #[derive(Default)]
 pub struct ClipboardState {
-    /// 切り取り中のローカル絶対パス集合。空＝カット薄表示なし。
+    /// The set of local absolute paths being cut. Empty = no dimmed display of cut items.
     paths: Arc<Mutex<HashSet<PathBuf>>>,
-    /// 自前の最後の `OleSetClipboard` 直後のシーケンス番号。まだ載せていなければ `None`。
+    /// The sequence number right after our own last `OleSetClipboard`. `None` if nothing has been
+    /// placed yet.
     own_seq: Option<u32>,
-    /// 直近の投入が仮想データ（#874）だったときの元ソース。ローカル投入では `None`。
-    /// 有効なのは `own_seq` が現在値と一致する間だけで、参照は
-    /// [`own_virtual_source`](Self::own_virtual_source) を通す。
+    /// The original source when the latest placement was virtual data (#874). `None` for a local
+    /// placement. It is valid only while `own_seq` matches the current value, and it is
+    /// referenced through [`own_virtual_source`](Self::own_virtual_source).
     virtual_source: Option<VirtualClipboardSource>,
-    /// 自前で載せた中身の履歴（#1433）。記録は投入の合流点
-    /// （`FileOperationController::place_on_clipboard`）だけが行う。
+    /// The history of what we placed ourselves (#1433). Only the merge point of placement
+    /// (`FileOperationController::place_on_clipboard`) records it.
     history: history::ClipboardHistory,
 }
 
-/// 自前でクリップボードへ載せた仮想データ（#874）の元ソース。
+/// The original source of virtual data (#874) that we placed on the clipboard ourselves.
 ///
-/// 自インスタンス内での貼り付けを、遅延レンダリング（`IStream` 経由の実体化）ではなく既存の
-/// クロス FS 転送ジョブへ合流させるために持つ。D&D 側で内部ドロップを `handle_internal_drop` へ
-/// 合流させるのと同じ意図だが、あちらがソースを「アクティブペインの選択」で復元できるのに対し、
-/// クリップボードはコピーから貼り付けまでの間に選択もペインも変わるため、投入時点の値を記録する。
+/// Kept so that a paste inside our own instance merges into the existing cross-FS transfer job
+/// instead of delayed rendering (materialization via `IStream`). It has the same intent as
+/// merging an internal drop into `handle_internal_drop` on the D&D side, but whereas the D&D side
+/// can restore the source from "the active pane's selection", the selection and the panes change
+/// between the copy and the paste on the clipboard, so the values at the time of placement are
+/// recorded.
 #[derive(Clone)]
 pub struct VirtualClipboardSource {
-    /// コピー元の FS。
+    /// The FS copied from.
     pub fs: Arc<dyn FileSystem>,
-    /// top-level の（パス, 表示名）。フラット ID の FS（Google Drive）では名前をパスから
-    /// 復元できないため、選択時点の表示名を併せて持つ（#467 と同じ理由）。
+    /// The (path, display name) of the top-level items. On a flat-ID FS (Google Drive) the name
+    /// cannot be restored from the path, so the display name at the time of selection is kept
+    /// together (the same reason as #467).
     pub items: Vec<(PathBuf, String)>,
-    /// コピー時に確定した転送追従（#1319）の出所キー表（`(出所 FS, 項目パス) → 同一性キー`,
-    /// #2069 / #2073）。
+    /// The source key table of transfer following (#1319) fixed at copy time (`(source FS, item
+    /// path) → identity key`, #2069 / #2073).
     ///
-    /// `items` のパスは境界形（接続型は `/remote/a.txt`、ツリーの GD/Box ノードは末尾 ID）なので
-    /// そこからは復元できない。貼り付けは選択やペインが変わった後にも起きるため、**コピーした
-    /// 時点で**キーまで確定して写す（`FrozenDragSource::transfer_tag_keys` と同型）。
+    /// The paths of `items` are in boundary form (`/remote/a.txt` for a connection FS, the
+    /// trailing ID for a GD/Box node of the tree), so they cannot be restored from them. A paste
+    /// can also happen after the selection or the panes have changed, so the keys are fixed **at
+    /// the time of the copy** and mapped as they are (the same shape as
+    /// `FrozenDragSource::transfer_tag_keys`).
     pub tag_keys: crate::application::tag_follow::TagSourceKeys,
 }
 
@@ -648,36 +687,38 @@ impl ClipboardState {
         Self::default()
     }
 
-    /// モデル構築（`build_list_model`）時に [`CutDecorator`] へ差す共有ハンドルを返す。
+    /// Returns the shared handle attached to [`CutDecorator`] when a model is built
+    /// (`build_list_model`).
     pub fn decorator(&self) -> CutDecorator {
         CutDecorator {
             paths: self.paths.clone(),
         }
     }
 
-    /// クリップボード履歴（#1433）。
+    /// The clipboard history (#1433).
     pub fn history(&self) -> &history::ClipboardHistory {
         &self.history
     }
 
-    /// クリップボード履歴（#1433）への書き込み。
+    /// Writing to the clipboard history (#1433).
     pub fn history_mut(&mut self) -> &mut history::ClipboardHistory {
         &mut self.history
     }
 
-    /// カット薄表示中の項目があるか。
+    /// Whether there are items shown dimmed as cut.
     pub fn is_cut_active(&self) -> bool {
         !self.paths.lock().unwrap().is_empty()
     }
 
-    /// 自前のコピー投入を記録する（薄表示はしない）。`OleSetClipboard` 成功の**直後**に呼ぶこと。
+    /// Records our own copy placement (no dimmed display). Call it **right after**
+    /// `OleSetClipboard` succeeds.
     pub fn mark_copy(&mut self) {
         self.own_seq = Some(unsafe { GetClipboardSequenceNumber() });
         self.virtual_source = None;
     }
 
-    /// 切り取り集合を `paths` に設定し、投入を記録する。`OleSetClipboard` 成功の**直後**に呼ぶこと
-    /// （記録する番号が自分の投入後の値になる）。
+    /// Sets the cut set to `paths` and records the placement. Call it **right after**
+    /// `OleSetClipboard` succeeds (so that the recorded number is the value after our placement).
     pub fn mark_cut(&mut self, paths: &[PathBuf]) {
         {
             let mut set = self.paths.lock().unwrap();
@@ -688,8 +729,8 @@ impl ClipboardState {
         self.virtual_source = None;
     }
 
-    /// 仮想データ（クラウド／アーカイブ, #874）のコピー投入を記録する。`OleSetClipboard` 成功の
-    /// **直後**に呼ぶこと。カットは無いので薄表示は扱わない。
+    /// Records the copy placement of virtual data (cloud / archive, #874). Call it **right after**
+    /// `OleSetClipboard` succeeds. There is no cut, so the dimmed display is not handled.
     pub fn mark_virtual_copy(
         &mut self,
         fs: Arc<dyn FileSystem>,
@@ -704,10 +745,11 @@ impl ClipboardState {
         });
     }
 
-    /// 自分が載せた仮想データがまだクリップボード上にあるときだけ、その元ソースを返す（#874）。
+    /// Returns the original source only while the virtual data we placed is still on the
+    /// clipboard (#874).
     ///
-    /// 別アプリのコピーで差し替わっていれば `None`。呼び出し側（貼り付け）はさらに
-    /// [`clipboard_is_own_virtual`] でクリップボード実体側のマーカーも確かめる。
+    /// `None` if it was replaced by another app's copy. The caller (paste) additionally checks the
+    /// marker on the clipboard's real data side with [`clipboard_is_own_virtual`].
     pub fn own_virtual_source(&self) -> Option<&VirtualClipboardSource> {
         if !self.owns_clipboard() {
             return None;
@@ -715,8 +757,9 @@ impl ClipboardState {
         self.virtual_source.as_ref()
     }
 
-    /// カット薄表示だけを解除する（集合を空にする）。表示状態が変わったら `true`。
-    /// `own_seq`（クリップボード所有の記録）は薄表示とは独立なので触らない。
+    /// Clears only the dimmed display of cut items (empties the set). `true` if the display state
+    /// changed. `own_seq` (the record of clipboard ownership) is independent of the dimmed display,
+    /// so it is not touched.
     pub fn clear_cut(&mut self) -> bool {
         let mut set = self.paths.lock().unwrap();
         let was_nonempty = !set.is_empty();
@@ -724,10 +767,12 @@ impl ClipboardState {
         was_nonempty
     }
 
-    /// 自前の投入以降にクリップボードが差し替わったか。まだ何も載せていなければ `false`。
+    /// Whether the clipboard has been replaced since our own placement. `false` if nothing has
+    /// been placed yet.
     ///
-    /// `WM_CLIPBOARDUPDATE` は自前の `OleSetClipboard` でも飛ぶが、そのときは記録済み番号と現在値が
-    /// 一致するため `false`（薄表示を解除しない）。別アプリのコピーで番号が進むと `true`。
+    /// `WM_CLIPBOARDUPDATE` is also sent for our own `OleSetClipboard`, but then the recorded
+    /// number matches the current value, so it is `false` (the dimmed display is not cleared).
+    /// When another app's copy advances the number, it is `true`.
     pub fn is_superseded(&self) -> bool {
         match self.own_seq {
             Some(seq) => (unsafe { GetClipboardSequenceNumber() }) != seq,
@@ -735,7 +780,8 @@ impl ClipboardState {
         }
     }
 
-    /// 自分が載せたデータがまだクリップボード上にあるか（終了時フラッシュの可否判定, #872）。
+    /// Whether the data we placed is still on the clipboard (deciding whether to flush at exit,
+    /// #872).
     pub fn owns_clipboard(&self) -> bool {
         match self.own_seq {
             Some(seq) => (unsafe { GetClipboardSequenceNumber() }) == seq,
@@ -744,19 +790,21 @@ impl ClipboardState {
     }
 }
 
-/// 終了時に、**自分が載せたデータがまだクリップボード上にある場合だけ** OLE クリップボードを
-/// フラッシュする（#872）。
+/// At exit, flushes the OLE clipboard **only when the data we placed is still on the clipboard**
+/// (#872).
 ///
-/// `OleSetClipboard` はデータオブジェクトへの参照しか残さないため、flush せずにプロセスが終わると
-/// コピー／カットした内容を他アプリで貼り付けられなくなる。一方 `OleFlushClipboard` は「非所有なら
-/// 何もしない」API ではなく、現在のクリップボード上のデータオブジェクトをレンダリングしてポインタを
-/// 解放する。無条件に呼ぶと、ユーザーが他アプリでコピーしてから NextFiler を閉じた場合に、その
-/// **別アプリの遅延データまで** こちらが flush してしまう。そのため所有判定を必ず挟む。
+/// `OleSetClipboard` leaves only a reference to the data object, so if the process ends without a
+/// flush, the content that was copied / cut can no longer be pasted in other apps. On the other
+/// hand, `OleFlushClipboard` is not an API that "does nothing if not the owner"; it renders the
+/// data object currently on the clipboard and releases the pointer. Calling it unconditionally
+/// would, when the user copied in another app and then closed NextFiler, make us flush **even that
+/// other app's delayed data**. So an ownership check must always be put in between.
 ///
-/// 載せたのが仮想データ（クラウド／アーカイブ, #874）のときは **flush しない**。flush は載っている
-/// 記述子すべての本体を実体化する動作なので、選択次第では終了時にクラウドからの全ダウンロード
-/// （＝アプリが終わらない・通信量が発生する）を招く。この場合はアプリの終了とともにクリップボード
-/// 上のデータが無効になり、以後の貼り付けは失敗する（遅延レンダリングの性質どおりの挙動）。
+/// When what we placed is virtual data (cloud / archive, #874), **do not flush**. A flush
+/// materializes the bodies of all the placed descriptors, so depending on the selection it would
+/// cause a full download from the cloud at exit (= the app does not finish, and traffic is
+/// incurred). In this case the data on the clipboard becomes invalid when the app exits, and
+/// later pastes fail (the behavior that follows from the nature of delayed rendering).
 pub fn flush_if_owned(state: &ClipboardState) {
     if !state.owns_clipboard() {
         return;
@@ -770,14 +818,15 @@ pub fn flush_if_owned(state: &ClipboardState) {
     }
 }
 
-/// クリップボード上のデータが「このプロセス自身が載せた仮想データ」か（#874）。
+/// Whether the data on the clipboard is "virtual data placed by this very process" (#874).
 ///
-/// [`ClipboardState::own_virtual_source`] がアプリ側の記録なのに対し、こちらはクリップボード実体を
-/// 見る。両方を満たすときだけ内部貼り付けの効率経路（記録済みソースからのクロス FS 転送）へ入る。
+/// Whereas [`ClipboardState::own_virtual_source`] is the app-side record, this looks at the
+/// clipboard's real data. Only when both hold does it enter the efficient route of the internal
+/// paste (cross-FS transfer from the recorded source).
 ///
-/// # Safety 前提
+/// # Safety preconditions
 ///
-/// COM/OLE 初期化済みの UI スレッドから呼ぶこと（`OleGetClipboard` は STA COM を要求する）。
+/// Call it from a UI thread on which COM/OLE is initialized (`OleGetClipboard` requires STA COM).
 pub fn clipboard_is_own_virtual() -> bool {
     match unsafe { OleGetClipboard() } {
         Ok(data) => is_own_virtual_source(&data),
@@ -785,17 +834,19 @@ pub fn clipboard_is_own_virtual() -> bool {
     }
 }
 
-/// 切り取り中パス集合を参照して該当行を薄表示にする [`RowDecorator`]（#872）。
+/// A [`RowDecorator`] that refers to the set of paths being cut and shows the matching rows
+/// dimmed (#872).
 ///
-/// [`ClipboardState`] と `Arc` 共有した集合を読むだけの軽量な装飾で、`data()`（可視行ごと・
-/// 再描画ごと）から呼ばれても問題ない。集合が空なら常に無装飾＝現行描画と一致する。
+/// A lightweight decoration that only reads the set shared with [`ClipboardState`] via `Arc`, so
+/// it is fine to be called from `data()` (per visible row, per redraw). When the set is empty,
+/// there is always no decoration = it matches the current drawing.
 #[derive(Clone)]
 pub struct CutDecorator {
     paths: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl CutDecorator {
-    /// この行のパスが切り取り中か。
+    /// Whether this row's path is being cut.
     fn is_cut(&self, path: &Path) -> bool {
         let set = self.paths.lock().unwrap();
         !set.is_empty() && set.contains(path)
@@ -836,7 +887,7 @@ mod tests {
     fn default_state_is_inactive_and_never_dims() {
         let state = ClipboardState::new();
         assert!(!state.is_cut_active());
-        // 集合が空なら、どのパスも薄表示にしない（＝現行描画と一致）。
+        // When the set is empty, no path is dimmed (= it matches the current drawing).
         assert!(!dimmed(&state.decorator(), "C:\\a.txt"));
     }
 
@@ -849,10 +900,10 @@ mod tests {
         ]);
         assert!(state.is_cut_active());
         let dec = state.decorator();
-        // 切り取り集合に含まれるパスだけ薄表示。
+        // Only the paths contained in the cut set are dimmed.
         assert!(dimmed(&dec, "C:\\dir\\a.txt"));
         assert!(dimmed(&dec, "C:\\dir\\b.txt"));
-        // 含まれないパスは無装飾。
+        // Paths not contained have no decoration.
         assert!(!dimmed(&dec, "C:\\dir\\c.txt"));
     }
 
@@ -860,16 +911,17 @@ mod tests {
     fn clear_removes_dim_and_deactivates() {
         let mut state = ClipboardState::new();
         state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
-        // 既存モデルへ差した装飾ハンドルは、clear 後に同じ集合を見て薄表示をやめる（Arc 共有）。
+        // A decoration handle attached to an existing model looks at the same set after clear and
+        // stops the dimmed display (shared via Arc).
         let dec = state.decorator();
         assert!(dimmed(&dec, "C:\\dir\\a.txt"));
 
         let changed = state.clear_cut();
-        assert!(changed, "カット中からの clear は表示状態を変える");
+        assert!(changed, "clear while cut changes the display state");
         assert!(!state.is_cut_active());
         assert!(!dimmed(&dec, "C:\\dir\\a.txt"));
 
-        // 既に無装飾なら clear は何も変えない。
+        // If there is already no decoration, clear changes nothing.
         assert!(!state.clear_cut());
     }
 
@@ -879,15 +931,16 @@ mod tests {
         state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
         state.mark_cut(&[PathBuf::from("C:\\dir\\b.txt")]);
         let dec = state.decorator();
-        // 旧集合は置き換わる。
+        // The old set is replaced.
         assert!(!dimmed(&dec, "C:\\dir\\a.txt"));
         assert!(dimmed(&dec, "C:\\dir\\b.txt"));
     }
 
     #[test]
     fn nothing_placed_means_not_owner_and_not_superseded() {
-        // 一度もクリップボードへ載せていなければ、終了時フラッシュも薄表示解除も走らせない。
-        // （無条件フラッシュは他アプリの遅延データを巻き込むため、既定は「所有していない」）
+        // If nothing has ever been placed on the clipboard, neither the flush at exit nor the
+        // clearing of the dimmed display runs. (An unconditional flush would drag in another
+        // app's delayed data, so the default is "not the owner")
         let state = ClipboardState::new();
         assert!(!state.owns_clipboard());
         assert!(!state.is_superseded());
@@ -895,12 +948,12 @@ mod tests {
 
     #[test]
     fn mark_copy_records_ownership_without_dimming() {
-        // コピーは薄表示しないが、終了時フラッシュのために所有は記録する。
+        // A copy is not dimmed, but ownership is recorded for the flush at exit.
         let mut state = ClipboardState::new();
         state.mark_copy();
         assert!(!state.is_cut_active());
         assert!(!dimmed(&state.decorator(), "C:\\dir\\a.txt"));
-        // 記録直後はクリップボードが動いていないので所有したまま。
+        // Right after recording, the clipboard has not moved, so it is still owned.
         assert!(state.owns_clipboard());
         assert!(!state.is_superseded());
     }
@@ -909,11 +962,12 @@ mod tests {
     fn preferred_effect_move_bit_decides_paste_mode() {
         use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE};
 
-        // 切り取り（Explorer / #872 いずれも MOVE 単独）。
+        // Cut (MOVE alone, in both Explorer and #872).
         assert!(effect_is_move(DROPEFFECT_MOVE.0));
-        // 元アプリは候補を複数立てられる。MOVE が含まれていれば移動として扱う（Explorer 準拠）。
+        // The source app can set several candidates. If MOVE is included, it is treated as a move
+        // (following Explorer).
         assert!(effect_is_move(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0));
-        // コピー・リンク・効果なしは移動ではない＝コピー貼り付け。
+        // Copy, link and no effect are not a move = a copy paste.
         assert!(!effect_is_move(DROPEFFECT_COPY.0));
         assert!(!effect_is_move(DROPEFFECT_LINK.0));
         assert!(!effect_is_move(DROPEFFECT_NONE.0));
@@ -925,7 +979,8 @@ mod tests {
 
     #[test]
     fn virtual_copy_records_source_without_dimming() {
-        // 仮想データ（#874）はコピーのみ。薄表示は付けず、貼り付け用にソースだけ覚える。
+        // Virtual data (#874) is copy only. No dimmed display is applied, and only the source is
+        // remembered for pasting.
         let mut state = ClipboardState::new();
         state.mark_virtual_copy(
             mock_fs(),
@@ -934,17 +989,18 @@ mod tests {
         );
         assert!(!state.is_cut_active());
         assert!(!dimmed(&state.decorator(), "gdrive://1"));
-        let source = state.own_virtual_source().expect("記録されている");
+        let source = state.own_virtual_source().expect("recorded");
         assert_eq!(source.items.len(), 1);
         assert_eq!(source.items[0].1, "a.txt");
     }
 
-    /// コピー時に確定したタグの出所キー表を覚える（#1319 / #2069）。
+    /// Remembers the source key table of tags fixed at copy time (#1319 / #2069).
     ///
-    /// 接続型 FS の `items` は境界形（`/remote/a.txt`）なので、これが無いと貼り付け側が
-    /// 出所の付与（`sftp://host/remote/a.txt`）を引けない。貼り付けは選択やペインが変わった
-    /// 後にも起きるため、**その時点で一覧やツリーを見に行く形では間に合わない**——コピー時点で
-    /// 確定させた表をそのまま写す。
+    /// The `items` of a connection file system are in boundary form (`/remote/a.txt`), so without
+    /// this the paste side cannot look up the source's assignment (`sftp://host/remote/a.txt`). A
+    /// paste can also happen after the selection or the panes have changed, so **going to look at
+    /// the list or the tree at that point is too late** — the table fixed at copy time is mapped
+    /// as it is.
     #[test]
     fn virtual_copy_remembers_the_tag_keys_confirmed_at_copy_time() {
         use std::collections::HashMap;
@@ -963,14 +1019,14 @@ mod tests {
             vec![(PathBuf::from("/remote/a.txt"), "a.txt".to_string())],
             tag_keys.clone(),
         );
-        let source = state.own_virtual_source().expect("記録されている");
+        let source = state.own_virtual_source().expect("recorded");
         assert_eq!(source.tag_keys, tag_keys);
     }
 
     #[test]
     fn local_copy_or_cut_replaces_the_virtual_source() {
-        // ローカルを載せ直した後も仮想ソースが残っていると、貼り付けが古いクラウド項目を
-        // 転送してしまう（クリップボードの中身と食い違う）。
+        // If the virtual source remained even after local items were placed again, the paste
+        // would transfer old cloud items (disagreeing with the clipboard content).
         let mut state = ClipboardState::new();
         state.mark_virtual_copy(
             mock_fs(),
@@ -991,9 +1047,10 @@ mod tests {
 
     #[test]
     fn clear_cut_keeps_ownership_record() {
-        // 薄表示の解除と「自分が載せたか」は別軸。カット解除後も所有記録は残す
-        // （解除は WM_CLIPBOARDUPDATE でも走るが、そこで所有まで失わせると
-        //   自前カット直後の通知で終了時フラッシュが効かなくなる）。
+        // Clearing the dimmed display and "whether we placed it" are separate axes. The ownership
+        // record is kept even after the cut is cleared (the clearing also runs on
+        // WM_CLIPBOARDUPDATE, and losing ownership there too would make the flush at exit stop
+        // working at the notification right after our own cut).
         let mut state = ClipboardState::new();
         state.mark_cut(&[PathBuf::from("C:\\dir\\a.txt")]);
         assert!(state.owns_clipboard());
@@ -1002,87 +1059,96 @@ mod tests {
         assert!(state.owns_clipboard());
     }
 
-    // ---- CF_DIB の組み立て（#1488）----
+    // ---- Assembling CF_DIB (#1488) ----
 
-    /// PBGRA を 1 画素ぶん組む（`u32` は little-endian で B, G, R, A の順）。
+    /// Assembles one pixel of PBGRA (`u32` is little-endian in the order B, G, R, A).
     fn px(b: u8, g: u8, r: u8, a: u8) -> u32 {
         u32::from_le_bytes([b, g, r, a])
     }
 
-    /// ヘッダーを飛ばして `y` 行目（出力の並びのまま）の生バイトを取り出す。
+    /// Skips the header and takes out the raw bytes of row `y` (in the order of the output).
     fn dib_row(bytes: &[u8], stride: usize, y: usize) -> &[u8] {
         let header = std::mem::size_of::<BITMAPINFOHEADER>();
         &bytes[header + y * stride..header + (y + 1) * stride]
     }
 
-    /// **出力はボトムアップ。** `CF_DIB` は `biHeight` が正なら先頭行が画像の最下行として
-    /// 読まれるので、トップダウンのまま載せると**上下逆さまに貼られる**。
+    /// **The output is bottom-up.** `CF_DIB` is read with its first row as the bottom row of the
+    /// image when `biHeight` is positive, so placing it as top-down would paste it **upside
+    /// down**.
     #[test]
     fn dib_rows_are_bottom_up() {
-        // 幅 4（＝詰め物が入らない）・高さ 2。上の行を赤、下の行を青にする。
+        // Width 4 (= no padding enters), height 2. The upper row is red and the lower row is blue.
         let red = px(0, 0, 255, 255);
         let blue = px(255, 0, 0, 255);
         let pixels = vec![red, red, red, red, blue, blue, blue, blue];
-        let out = dib_bytes_from_pbgra(&pixels, 4, 2).expect("組み立てられる");
-        // 先頭行には画像の最下行（青）が来る。
+        let out = dib_bytes_from_pbgra(&pixels, 4, 2).expect("can be assembled");
+        // The bottom row of the image (blue) comes first.
         assert_eq!(&dib_row(&out, 12, 0)[..3], &[255, 0, 0]);
         assert_eq!(&dib_row(&out, 12, 1)[..3], &[0, 0, 255]);
     }
 
-    /// **乗算済みアルファは白へ合成する。** そのまま載せると、受け側が BGR しか読まないため
-    /// 半透明の部分が黒へ沈む（乗算済みなので透明なほど値が 0 に近い）。
+    /// **Premultiplied alpha is composited onto white.** Placed as it is, the semi-transparent
+    /// parts sink into black because the receiver reads only BGR (being premultiplied, the more
+    /// transparent, the closer the value is to 0).
     #[test]
     fn premultiplied_pixels_are_composited_over_white() {
-        // 完全に透明（乗算済みなので全チャンネル 0）→ 白になる。
+        // Fully transparent (all channels 0 since premultiplied) → becomes white.
         let clear = px(0, 0, 0, 0);
-        // 半透明の赤（乗算済み: R = 255 * 0.5 ≒ 128）→ 白と混ざったピンクになる。
+        // Semi-transparent red (premultiplied: R = 255 * 0.5 ≒ 128) → becomes pink mixed with
+        // white.
         let half_red = px(0, 0, 128, 128);
-        // 不透明な黒 → 黒のまま（合成で持ち上がってはいけない）。
+        // Opaque black → stays black (it must not be lifted by the compositing).
         let black = px(0, 0, 0, 255);
         let out = dib_bytes_from_pbgra(&[clear, half_red, black, black], 4, 1).unwrap();
         let row = dib_row(&out, 12, 0);
-        assert_eq!(&row[0..3], &[255, 255, 255], "透明は白");
-        assert_eq!(&row[3..6], &[127, 127, 255], "半透明の赤は白寄りの赤");
-        assert_eq!(&row[6..9], &[0, 0, 0], "不透明な黒は黒のまま");
+        assert_eq!(&row[0..3], &[255, 255, 255], "transparent is white");
+        assert_eq!(
+            &row[3..6],
+            &[127, 127, 255],
+            "semi-transparent red is whitish red"
+        );
+        assert_eq!(&row[6..9], &[0, 0, 0], "opaque black stays black");
     }
 
-    /// **行は 4 バイト境界へ詰める。** 24bpp では幅が 4 の倍数でないと詰め物が入り、
-    /// 忘れると 1 行ずつずれて**斜めに歪んだ絵**が貼られる。
+    /// **Rows are padded to a 4-byte boundary.** At 24bpp padding enters unless the width is a
+    /// multiple of 4, and forgetting it shifts every row and pastes an **obliquely distorted
+    /// picture**.
     #[test]
     fn rows_are_padded_to_four_bytes() {
-        // 幅 3 → 3 * 3 = 9 バイトを 12 へ切り上げる。
+        // Width 3 → 3 * 3 = 9 bytes rounded up to 12.
         let white = px(255, 255, 255, 255);
         let out = dib_bytes_from_pbgra(&[white; 6], 3, 2).unwrap();
         let header = std::mem::size_of::<BITMAPINFOHEADER>();
-        assert_eq!(out.len(), header + 12 * 2, "行あたり 12 バイト × 2 行");
-        // 詰め物の 3 バイトは触らない（ゼロのまま）。
+        assert_eq!(out.len(), header + 12 * 2, "12 bytes per row x 2 rows");
+        // The 3 bytes of padding are not touched (they stay zero).
         assert_eq!(&dib_row(&out, 12, 0)[9..12], &[0, 0, 0]);
     }
 
-    /// ヘッダーが宣言する画素の量と、実際に載せたバイト数が一致する。
+    /// The amount of pixels the header declares matches the number of bytes actually placed.
     #[test]
     fn the_header_declares_the_actual_payload_size() {
         let white = px(255, 255, 255, 255);
         let out = dib_bytes_from_pbgra(&[white; 6], 3, 2).unwrap();
         let header = std::mem::size_of::<BITMAPINFOHEADER>();
-        // SAFETY: 直前に同じ型を書き込んだバッファの先頭を読み戻すだけ。
+        // SAFETY: only reads back the head of a buffer into which the same type was just written.
         let bih: BITMAPINFOHEADER =
             unsafe { std::ptr::read_unaligned(out.as_ptr() as *const BITMAPINFOHEADER) };
         assert_eq!(bih.biSize, header as u32);
         assert_eq!(bih.biWidth, 3);
-        assert_eq!(bih.biHeight, 2, "正 = ボトムアップ");
+        assert_eq!(bih.biHeight, 2, "positive = bottom-up");
         assert_eq!(bih.biBitCount, 24);
         assert_eq!(bih.biPlanes, 1);
         assert_eq!(bih.biSizeImage as usize, out.len() - header);
     }
 
-    /// 寸法と画素数が食い違う入力では何も返さない（境界外を読まない）。
+    /// An input whose dimensions and pixel count disagree returns nothing (nothing out of bounds
+    /// is read).
     #[test]
     fn a_short_or_degenerate_source_yields_nothing() {
         let white = px(255, 255, 255, 255);
         assert!(
             dib_bytes_from_pbgra(&[white; 3], 4, 2).is_none(),
-            "画素不足"
+            "not enough pixels"
         );
         assert!(dib_bytes_from_pbgra(&[white], 0, 1).is_none());
         assert!(dib_bytes_from_pbgra(&[white], 1, 0).is_none());

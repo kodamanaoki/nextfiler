@@ -1,25 +1,29 @@
-//! ドラッグ中のカーソル脇に出る説明文（`CFSTR_DROPDESCRIPTION`、#1431）。
+//! The description text shown beside the cursor during a drag (`CFSTR_DROPDESCRIPTION`, #1431).
 //!
-//! エクスプローラーがフォルダーの上で出す「dstA へ移動」と同じ仕組み。ドロップ先が
-//! ドラッグ中の `IDataObject` へ `DROPDESCRIPTION` を `SetData` すると、ドラッグ画像を描く
-//! シェル（`IDropTargetHelper`）がカーソルの横に文言を出す。
+//! The same mechanism as the "Move to dstA" that Explorer shows over a folder. When the drop target
+//! does `SetData` of a `DROPDESCRIPTION` on the `IDataObject` being dragged, the shell that draws
+//! the drag image (`IDropTargetHelper`) shows the wording beside the cursor.
 //!
-//! 最初はフォルダーバーだけに出した（背の低いバーのボタンはシェルのドラッグ画像に覆われて、
-//! 指しているボタンの強調が見えないため。実機で確認）。#2745 でタブバー・一覧・ツリーへ広げた。
-//! どの面も同じ受け口（[`ExternalDropTarget`]）を通り、宛先名と文言の種類は
-//! [`DropLabel`]（`FileOperationController::drop_label_at`）が決める。
+//! At first it was shown only on the folder bar (the buttons of a short bar are covered by the
+//! shell's drag image, so the highlight of the button being pointed at could not be seen; confirmed
+//! on a real machine). #2745 extended it to the tab bar, the list and the tree. Every surface goes
+//! through the same receiver ([`ExternalDropTarget`]), and the destination name and the kind of
+//! wording are decided by [`DropLabel`] (`FileOperationController::drop_label_at`).
 //!
-//! # 出るための条件（実機で確認）
+//! # Conditions for it to appear (confirmed on a real machine)
 //!
-//! - 説明を出している間は `DragOver` のたびにドラッグ画像の窓へ描き直しを知らせる
-//!   （[`post_update`]）。書き込むだけ・書き換えた直後に 1 回知らせるだけでは出ない。
-//! - ドラッグ元が説明文を許している（`DSH_ALLOWDROPDESCRIPTIONTEXT`）。エクスプローラーは
-//!   立てている。NextFiler 自身のドラッグは `drag_source::run_file_drag` が立てる——その結果、
-//!   NextFiler から**外部**（エクスプローラー・デスクトップ）へドラッグしたときも、相手が書く
-//!   説明（「移動先: …」など）が出るようになった（エクスプローラー同士のドラッグと同じ見た目）。
-//! - **クラウド・書庫が元の仮想ドラッグ（#597、`run_virtual_file_drag`）では出ない。**
-//!   ドラッグ画像そのものを作らず（`DoDragDrop` を画像なしで呼ぶ）、自前のデータオブジェクトは
-//!   `SetData` を受けて捨てる。説明はドラッグ画像の窓が描くので、画像の無いドラッグには出せない。
+//! - While a description is shown, the window of the drag image is notified to redraw on every
+//!   `DragOver` ([`post_update`]). Writing it, or notifying once right after rewriting it, is not
+//!   enough for it to appear.
+//! - The drag source allows description text (`DSH_ALLOWDROPDESCRIPTIONTEXT`). Explorer sets it.
+//!   NextFiler's own drag sets it in `drag_source::run_file_drag` — as a result, when dragging from
+//!   NextFiler to the **outside** (Explorer, the desktop), the description the other side writes
+//!   ("Move to: …" and the like) now also appears (the same look as a drag between Explorer
+//!   windows).
+//! - **It does not appear in a virtual drag that originates in the cloud or an archive (#597,
+//!   `run_virtual_file_drag`).** It does not create the drag image itself (it calls `DoDragDrop`
+//!   without an image), and its own data object receives `SetData` and discards it. The description
+//!   is drawn by the window of the drag image, so it cannot be shown for a drag without an image.
 //!
 //! [`ExternalDropTarget`]: super::external_drop_target::ExternalDropTarget
 
@@ -39,11 +43,13 @@ use windows::core::w;
 
 use crate::presentation::components::specs::{DropEffectKind, DropLabel};
 
-/// 宛先 `label` へ効果 `kind` で落とすときの画像の種類・文言・差し込み（`%1` に入る名前）。
+/// The image kind, the wording and the insert (the name that goes into `%1`) for dropping onto the
+/// destination `label` with the effect `kind`.
 ///
-/// 転送（[`DropLabel::Into`]）は効果ごとに「移動 / コピー / ショートカットを作成」。
-/// タグの付与（#1770）と並べ替え（#1899）は転送ではないので、効果の文言を使わない——
-/// 並べ替えのカーソルは移動だが「〜へ移動」と書くと、ピンの参照先を動かすように読める。
+/// A transfer ([`DropLabel::Into`]) reads "Move / Copy / Create shortcut" per effect. Tag
+/// assignment (#1770) and reordering (#1899) are not transfers, so they do not use the effect
+/// wording — the reorder cursor is a move, but writing "Move to …" would read as moving what the
+/// pin refers to.
 pub(crate) fn description_for(
     label: &DropLabel,
     kind: DropEffectKind,
@@ -68,19 +74,21 @@ pub(crate) fn description_for(
     }
 }
 
-/// 宛先 `label` へ効果 `kind` で落とす、という説明を載せる。
+/// Puts the description "dropping onto the destination `label` with the effect `kind`" on the data.
 pub(crate) fn set(data: &IDataObject, label: &DropLabel, kind: DropEffectKind) -> bool {
     let (image, message, insert) = description_for(label, kind);
     write(data, image, &message, &insert)
 }
 
-/// 説明を外す（シェル既定の表示へ戻す）。ボタンから外れた・ドラッグが離れた／終わったとき。
+/// Removes the description (returns to the shell's default display). For when the pointer left the
+/// button, or the drag left or ended.
 pub(crate) fn clear(data: &IDataObject) -> bool {
     write(data, DROPIMAGE_INVALID, "", "")
 }
 
-/// UTF-16 で `dst`（終端 NUL 込みで収まる長さ）へ詰める。溢れる分は切る。サロゲートペアの
-/// 途中では切らない（末尾に上位サロゲートだけが残ると不正な文字が出る）。
+/// Packs the text as UTF-16 into `dst` (a length that fits including the terminating NUL). What
+/// overflows is cut. It does not cut in the middle of a surrogate pair (if only a high surrogate
+/// were left at the end, an invalid character would appear).
 fn copy_wide(dst: &mut [u16; 260], text: &str) {
     let mut wide: Vec<u16> = text.encode_utf16().take(dst.len() - 1).collect();
     if text.encode_utf16().count() > wide.len()
@@ -97,7 +105,8 @@ fn write(data: &IDataObject, image: DROPIMAGETYPE, message: &str, insert: &str) 
     if cf == 0 {
         return false;
     }
-    // `DROPDESCRIPTION` は packed（1 バイト境界）なので、フィールドへの参照を作らず値で組む。
+    // `DROPDESCRIPTION` is packed (1-byte alignment), so build it by value without making
+    // references to its fields.
     let mut sz_message = [0u16; 260];
     let mut sz_insert = [0u16; 260];
     copy_wide(&mut sz_message, message);
@@ -133,7 +142,8 @@ fn write(data: &IDataObject, image: DROPIMAGETYPE, message: &str, insert: &str) 
         u: STGMEDIUM_0 { hGlobal: hglobal },
         pUnkForRelease: ManuallyDrop::new(None),
     };
-    // fRelease = TRUE: 成功時はデータオブジェクトが hGlobal を解放する（clipboard.rs と同じ作法）。
+    // fRelease = TRUE: on success the data object frees hGlobal (the same practice as
+    // clipboard.rs).
     let ok = unsafe { data.SetData(&fmt, &medium, true) }.is_ok();
     if !ok {
         unsafe {
@@ -144,9 +154,9 @@ fn write(data: &IDataObject, image: DROPIMAGETYPE, message: &str, insert: &str) 
     true
 }
 
-/// ドラッグ画像を描いている窓（シェルがデータの `DragWindow` 形式に `DWORD` で置く）。
-/// 画像の無いドラッグでは `None`。データがプロセス越しのプロキシのこともあるので、呼び出し側は
-/// ドラッグごとに 1 回だけ引いて控える。
+/// The window that draws the drag image (the shell puts it as a `DWORD` in the `DragWindow` format
+/// of the data). `None` for a drag without an image. The data may be a cross-process proxy, so the
+/// caller looks it up only once per drag and notes it.
 pub(crate) fn drag_window(data: &IDataObject) -> Option<HWND> {
     use windows::Win32::System::Ole::ReleaseStgMedium;
 
@@ -177,14 +187,15 @@ pub(crate) fn drag_window(data: &IDataObject) -> Option<HWND> {
     }
 }
 
-/// ドラッグ画像の窓 `window` に描き直しを知らせる（`DDWM_UPDATEWINDOW` = `WM_USER + 3`。
-/// shlobj の未公開定数で、DragDropLib 等と同じ値）。
+/// Notifies the drag image window `window` to redraw (`DDWM_UPDATEWINDOW` = `WM_USER + 3`. An
+/// undocumented constant of shlobj, the same value as DragDropLib and others).
 ///
-/// **説明を出している間は `DragOver` のたびに送る**（実機で確認）。書き換えた直後に 1 回送る
-/// だけでは、シェルがそのあとの `IDropTargetHelper::DragOver` で表示を作り直して説明を落とし、
-/// 次に書き換えるまで出ないままになる。外した後も同じで、呼び出し側はそのドラッグで一度でも
-/// 書いたなら送り続ける（#2745）。投函 1 回なので毎回でも軽い（重い `SetData` は説明が
-/// 変わったときだけ）。
+/// **While a description is shown, send it on every `DragOver`** (confirmed on a real machine). If
+/// it is sent only once right after rewriting, the shell rebuilds the display in the following
+/// `IDropTargetHelper::DragOver` and drops the description, and it stays hidden until the next
+/// rewrite. The same holds after it is removed, so once the caller has written at all in that drag
+/// it keeps sending (#2745). It is a single post, so even every time is light (the heavy `SetData`
+/// happens only when the description changes).
 pub(crate) fn post_update(window: HWND) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_USER};
@@ -211,16 +222,18 @@ mod tests {
             assert_eq!(got, image, "{kind:?}");
             assert!(
                 message.contains("%1"),
-                "{kind:?}: 宛先の差し込み口が無い: {message}"
+                "{kind:?}: no insert point for the destination: {message}"
             );
             assert_eq!(insert, "dstA");
         }
     }
 
-    /// タグの付与（#1770）と並べ替え（#1899）は転送ではない。効果（付与は Link、並べ替えは
-    /// Move）の文言を流用せず、それぞれ専用の文言になる。
+    /// Tag assignment (#1770) and reordering (#1899) are not transfers. They do not reuse the
+    /// wording of the effect (Link for assignment, Move for reordering) and each gets its own
+    /// wording.
     ///
-    /// **落ちる条件**: 並べ替えに「〜へ移動」、タグノードに「〜にショートカットを作成」を出す実装。
+    /// **Fails when**: an implementation shows "Move to …" for reordering, or "Create shortcut in
+    /// …" for a tag node.
     #[test]
     fn tag_assignment_and_reorder_do_not_read_as_transfers() {
         crate::tests::i18n::init_i18n();
@@ -230,7 +243,7 @@ mod tests {
         assert_eq!(message, crate::fl!("drop-desc-tag"));
         assert!(
             message.contains("%1"),
-            "タグ名の差し込み口が無い: {message}"
+            "no insert point for the tag name: {message}"
         );
         assert_eq!(insert, "仕事");
 
@@ -245,23 +258,28 @@ mod tests {
     fn long_text_is_truncated_with_a_terminator() {
         let mut buf = [0xFFFFu16; 260];
         copy_wide(&mut buf, &"あ".repeat(400));
-        assert_eq!(buf[259], 0, "終端 NUL が収まる");
+        assert_eq!(buf[259], 0, "the terminating NUL fits");
         assert_eq!(buf[258], "あ".encode_utf16().next().unwrap());
     }
 
     #[test]
     fn truncation_does_not_split_a_surrogate_pair() {
-        // 258 単位の「あ」の後ろに絵文字（2 単位）。259 単位で切ると上位サロゲートだけが残る。
+        // An emoji (2 units) after 258 units of `あ`. Cutting at 259 units leaves only the high
+        // surrogate.
         let text = format!("{}😀", "あ".repeat(258));
         let mut buf = [0xFFFFu16; 260];
         copy_wide(&mut buf, &text);
-        assert_eq!(buf[258], 0, "絵文字は丸ごと落とし、ペアの片割れを残さない");
+        assert_eq!(
+            buf[258], 0,
+            "the emoji is dropped whole, leaving no half of the pair"
+        );
         assert_eq!(buf[257], "あ".encode_utf16().next().unwrap());
     }
 
-    /// シェル製のデータオブジェクトへ書いて読み戻す。packed な `DROPDESCRIPTION` の詰め方
-    /// （種類・文言・差し込み）と、`clear` が `DROPIMAGE_INVALID` を書くことを確かめる。
-    /// ドラッグ画像の窓（`DragWindow`）が無いデータでも書き込みは成功する（描き直しは何もしない）。
+    /// Writes to a shell-made data object and reads it back. Checks how the packed
+    /// `DROPDESCRIPTION` is laid out (kind, wording, insert) and that `clear` writes
+    /// `DROPIMAGE_INVALID`. The write succeeds even for data without a drag image window
+    /// (`DragWindow`) (the redraw does nothing).
     #[test]
     fn written_description_reads_back() {
         crate::tests::i18n::init_i18n();
@@ -269,8 +287,8 @@ mod tests {
         use windows::Win32::UI::Shell::SHCreateDataObject;
 
         let _com = crate::infrastructure::com_scope::ComScope::new();
-        let data: IDataObject = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>) }
-            .expect("データオブジェクト");
+        let data: IDataObject =
+            unsafe { SHCreateDataObject(None, None, None::<&IDataObject>) }.expect("data object");
         let read = |data: &IDataObject| -> (DROPIMAGETYPE, String, String) {
             let cf = unsafe { RegisterClipboardFormatW(w!("DropDescription")) } as u16;
             let fmt = FORMATETC {
@@ -281,7 +299,7 @@ mod tests {
                 tymed: TYMED_HGLOBAL.0 as u32,
             };
             unsafe {
-                let mut medium = data.GetData(&fmt).expect("書いた形式が読める");
+                let mut medium = data.GetData(&fmt).expect("the written format can be read");
                 let p = GlobalLock(medium.u.hGlobal) as *const DROPDESCRIPTION;
                 let d = p.read_unaligned();
                 let _ = GlobalUnlock(medium.u.hGlobal);
@@ -304,7 +322,10 @@ mod tests {
 
         assert!(clear(&data));
         let (ty, message, insert) = read(&data);
-        assert_eq!(ty, DROPIMAGE_INVALID, "clear はシェル既定の表示へ戻す");
+        assert_eq!(
+            ty, DROPIMAGE_INVALID,
+            "clear returns to the shell's default display"
+        );
         assert_eq!((message.as_str(), insert.as_str()), ("", ""));
     }
 }

@@ -1,56 +1,60 @@
-//! オーナードロー一覧ビューの UI Automation ネイティブプロバイダー（#1223）。
+//! UI Automation native provider of the owner-draw list view (#1223).
 //!
-//! #802 で入れた MSAA（[`accessible`](super::accessible)）はナレーター / NVDA から
-//! **OS の MSAA-UIA ブリッジ越し**に読まれる。ブリッジは名前・ロール・状態しか運べないため、
-//! 選択集合・展開折りたたみ・列といった「パターン」で表される情報が落ちる。ここでは
-//! `IRawElementProviderSimple` / `IRawElementProviderFragment` /
-//! `IRawElementProviderFragmentRoot` を実装して、それらを直接公開する。
+//! The MSAA ([`accessible`](super::accessible)) introduced in #802 is read by Narrator / NVDA
+//! **through the OS's MSAA-UIA bridge**. The bridge can carry only the name, role and state, so
+//! the information expressed by "patterns", such as the selection set, expand / collapse and
+//! columns, is lost. Here we implement `IRawElementProviderSimple` /
+//! `IRawElementProviderFragment` / `IRawElementProviderFragmentRoot` and expose these directly.
 //!
-//! MSAA 実装は**併存させる**。`WM_GETOBJECT` は `OBJID_CLIENT` を MSAA へ、`UiaRootObjectId` を
-//! こちらへ振り分ける。MSAA クライアント（`tools/dump_accessibility_tree.ps1` を含む）の見え方は
-//! 変わらない。
+//! The MSAA implementation **coexists**. `WM_GETOBJECT` dispatches `OBJID_CLIENT` to MSAA and
+//! `UiaRootObjectId` to this module. How MSAA clients (including
+//! `tools/dump_accessibility_tree.ps1`) see the view does not change.
 //!
-//! # 遅延生成
+//! # Lazy creation
 //!
-//! MSAA の `IAccessible` は子を整数 ID だけで表せたが、UIA は要素 1 つにつきプロバイダー
-//! オブジェクトを要求する。本ビューは数万件を全件 materialize せずに描く仮想ビューなので、
-//! **要求された要素だけ**をその場で作る。各プロバイダーが持つのは HWND と
-//! [`Element`](model::Element)（行番号・列番号）だけで、値は呼ばれるたびに `GWLP_USERDATA` から
-//! `ViewState` を読み直す。走査コストは 1 要素あたり定数で、木全体を保持しない。
+//! MSAA's `IAccessible` could express a child by an integer ID alone, but UIA requires one
+//! provider object per element. This view is a virtual view that draws tens of thousands of items
+//! without materializing all of them, so it creates **only the requested element** on the spot.
+//! What each provider holds is only the HWND and an [`Element`](model::Element) (row number,
+//! column number), and the values re-read the `ViewState` from `GWLP_USERDATA` on every call. The
+//! scan cost is constant per element, and the whole tree is not held.
 //!
-//! # 寿命と再入
+//! # Lifetime and re-entrancy
 //!
-//! MSAA 実装と同じ規約。`WM_DESTROY` が `ViewState` を解放して `GWLP_USERDATA` を 0 にするため、
-//! ビュー破棄後に生き残ったプロバイダーへの呼び出しは `UIA_E_ELEMENTNOTAVAILABLE` を返せばよい。
-//! **`HWND` の値自体が別のウィンドウへ再利用される**ので、`GWLP_USERDATA` を読む前にウィンドウ
-//! クラスを照合する（[`live_state`]）。
+//! The same convention as the MSAA implementation. `WM_DESTROY` releases the `ViewState` and sets
+//! `GWLP_USERDATA` to 0, so a call on a provider that outlived the view only has to return
+//! `UIA_E_ELEMENTNOTAVAILABLE`. **The `HWND` value itself is reused for another window**, so the
+//! window class is checked before reading `GWLP_USERDATA` ([`live_state`]).
 //!
-//! # スレッド
+//! # Threads
 //!
-//! UIA は既定でワーカースレッドからプロバイダーを呼ぶ。`ViewState` は UI スレッド単一・非再入の
-//! 前提で書かれているため、[`PROVIDER_OPTIONS`] に `ProviderOptions_UseComThreading` を立てて
-//! COM のアパートメント（UI スレッドの STA）へ寄せてもらう。これを落とすとデータ競合になる。
+//! By default UIA calls providers from a worker thread. `ViewState` is written on the premise of a
+//! single UI thread and no re-entrancy, so we set `ProviderOptions_UseComThreading` in
+//! [`PROVIDER_OPTIONS`] and have the calls moved onto the COM apartment (the STA of the UI
+//! thread). Dropping this causes data races.
 //!
-//! # 「該当なし」の返し方
+//! # How "not applicable" is returned
 //!
-//! UIA の規約では「そのパターンは持たない」「その方向に要素は無い」は本来 **S_OK ＋ 出力 NULL**。
-//! だが windows-rs 0.62.2 の `#[implement]` が生成する vtable は、戻り値が `Result<I>` で NULL を
-//! 表現できず、しかも `Err` のとき**出力へ何も書かずに**その HRESULT を返す。ここでコード 0 の
-//! `Error`（`Error::empty()`）を返すと「S_OK なのに出力が未初期化のまま」になり、[out] 引数は
-//! 呼び出し元が初期化しない前提の COM 規約に反する——呼び出し元がごみポインタを COM
-//! インターフェースとして使い得る。
+//! By the UIA convention, "this pattern is not held" and "there is no element in that direction"
+//! are properly **S_OK + output NULL**. But the vtable that `#[implement]` of windows-rs 0.62.2
+//! generates cannot express NULL with a return value of `Result<I>`, and on `Err` it returns that
+//! HRESULT **without writing anything to the output**. Returning an `Error` with code 0
+//! (`Error::empty()`) here would leave the output uninitialized despite S_OK, which violates the
+//! COM convention that the caller does not initialize an [out] argument — the caller could use a
+//! garbage pointer as a COM interface.
 //!
-//! そこで[`no_value`] は**失敗 HRESULT（`E_NOTIMPL`）**を返す。失敗時に [out] 引数を読むことは
-//! COM 規約で禁じられているので、書かないままでも安全側に倒れる。UIAutomationCore はこれを
-//! 「そのパターン無し」「その方向に要素なし」として扱い、木の走査もパターンの解決も S_OK ＋ NULL
-//! を返した場合と同じ結果になる（実測で確認）。
+//! So [`no_value`] returns a **failure HRESULT (`E_NOTIMPL`)**. Reading an [out] argument on
+//! failure is forbidden by the COM convention, so leaving it unwritten falls to the safe side.
+//! UIAutomationCore treats this as "no such pattern" / "no element in that direction", and both
+//! the tree walk and the pattern resolution give the same result as when S_OK + NULL is returned
+//! (confirmed by measurement).
 //!
-//! ビューが既に無い場合だけは意味が違うので、[`element_not_available`] で
-//! `UIA_E_ELEMENTNOTAVAILABLE` を返して区別する。
+//! Only when the view no longer exists does the meaning differ, so that is distinguished by
+//! returning `UIA_E_ELEMENTNOTAVAILABLE` via [`element_not_available`].
 
-// UIA のプロパティ ID・パターン ID は windows-rs でも `UIA_NamePropertyId` のような
-// キャメルケースの定数として生成されている。`match` の腕に定数を書くとこの lint が鳴るが、
-// 名前は OS 側の定義そのもので変えられない。
+// The property IDs and pattern IDs of UIA are generated by windows-rs as camel-case constants
+// such as `UIA_NamePropertyId`. Writing a constant in a `match` arm triggers this lint, but the
+// names are the OS's own definitions and cannot be changed.
 #![allow(non_upper_case_globals)]
 
 mod cell;
@@ -80,37 +84,41 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use windows::core::{BSTR, Interface};
-// `#[implement]` が生成する `*_Impl` 型で `to_interface`（自分の別インターフェースを取り出す）を
-// 使うためのトレイト。各パターンの `GetPatternProvider` が要るので、子モジュールへも配る。
+// The trait for using `to_interface` (taking out another interface of itself) on the `*_Impl`
+// types that `#[implement]` generates. The `GetPatternProvider` of each pattern needs it, so it is
+// handed to the child modules too.
 use windows_core::IUnknownImpl;
 
-/// プロバイダーの動作オプション。モジュール冒頭「スレッド」を参照。
+/// The behavior options of the provider. See "Threads" at the top of the module.
 const PROVIDER_OPTIONS: ProviderOptions =
     ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0);
 
 // ============================================================
-// 共通ヘルパー
+// Common helpers
 // ============================================================
 
-/// 「そのパターンは持たない」「その方向に要素は無い」（モジュール冒頭「『該当なし』の返し方」）。
+/// "This pattern is not held" / "there is no element in that direction" (see "How 'not
+/// applicable' is returned" at the top of the module).
 ///
-/// 本来の規約は S_OK ＋ 出力 NULL だが、windows-rs では出力へ NULL を書けない。失敗 HRESULT なら
-/// 呼び出し元が [out] を読まないことが規約で保証されるので、こちらへ倒す。
+/// The proper convention is S_OK + output NULL, but windows-rs cannot write NULL to the output.
+/// With a failure HRESULT the convention guarantees that the caller does not read the [out], so
+/// we fall to this side.
 fn no_value() -> windows::core::Error {
     windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL)
 }
 
-/// ビューが既に無いことを表す HRESULT。
+/// The HRESULT that says the view no longer exists.
 fn element_not_available() -> windows::core::Error {
     windows::core::Error::from(windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
 
-/// 生きているビューの `ViewState` を取り出す。既に無ければ `UIA_E_ELEMENTNOTAVAILABLE`。
+/// Takes out the `ViewState` of a live view. If it no longer exists, `UIA_E_ELEMENTNOTAVAILABLE`.
 ///
 /// # Safety
 ///
-/// `state_mut` と同じく、UI スレッド単一・非再入の前提で短いスコープでのみ使う
-/// （モジュール冒頭「スレッド」で UIA 側の呼び出しを UI スレッドへ寄せている）。
+/// Like `state_mut`, use it only in a short scope, on the premise of a single UI thread and no
+/// re-entrancy (UIA-side calls are moved onto the UI thread by "Threads" at the top of the
+/// module).
 unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState> {
     if !is_item_list_view(hwnd) {
         return Err(element_not_available());
@@ -118,24 +126,27 @@ unsafe fn live_state<'a>(hwnd: HWND) -> windows::core::Result<&'a mut ViewState>
     unsafe { state_mut(hwnd) }.ok_or_else(element_not_available)
 }
 
-/// 現在の世代（行の並びと列構成）。
+/// The current generation (the row order and the column layout).
 ///
-/// 各プロバイダーは生成時のこの値を覚え、呼ばれるたびに**自分が依存する軸だけ**を突き合わせる
-/// （[`Generation`] / [`Element::depends_on`]）。ビューが既に無ければ既定値を返す——どのみち
-/// 以後の呼び出しは [`element_not_available`] で弾かれる。
+/// Each provider remembers this value from its creation, and on every call matches **only the
+/// axes it depends on** ([`Generation`] / [`Element::depends_on`]). If the view no longer exists,
+/// the default value is returned — all later calls get rejected by [`element_not_available`]
+/// anyway.
 fn current_generation(hwnd: HWND) -> Generation {
     unsafe { live_state(hwnd) }.map_or(Generation::new(0, 0), |state| generation_of(state))
 }
 
-/// `ViewState` から現在の世代を採る。
+/// Takes the current generation from the `ViewState`.
 fn generation_of(state: &ViewState) -> Generation {
     Generation::new(state.selection.structure_epoch(), column_signature(state))
 }
 
-/// 生成時の世代 `created` が今も通用するかを確かめてから `ViewState` を渡す。
+/// Checks that the generation `created` at creation still holds, then hands over the
+/// `ViewState`.
 ///
-/// 各プロバイダーの `with_state` はこれを通る。素通しすると、並べ替え後や列の切替後に古い要素が
-/// **別の項目・別の列**を読み・操作してしまう（#1223 レビュー）。
+/// The `with_state` of each provider goes through this. Passing straight through would let a
+/// stale element read and operate on **a different item or a different column** after a sort or
+/// a column switch (#1223 review).
 fn with_generation<R>(
     hwnd: HWND,
     element: Element,
@@ -149,10 +160,11 @@ fn with_generation<R>(
     f(state)
 }
 
-/// 現在の `ViewState` から木の形を採る。
+/// Takes the shape of the tree from the current `ViewState`.
 ///
-/// グループ行構成を借りるため、返り値は `state` の借用に縛られる（[`Shape`]）。木を辿る側は
-/// `with_state` の中で [`model::navigate`] まで済ませること。
+/// It borrows the group row layout, so the return value is bound to the borrow of `state`
+/// ([`Shape`]). The side that walks the tree must finish through [`model::navigate`] inside
+/// `with_state`.
 fn shape_of(state: &ViewState) -> Shape<'_> {
     Shape::new(
         state.mode,
@@ -162,12 +174,13 @@ fn shape_of(state: &ViewState) -> Shape<'_> {
     )
 }
 
-/// このビューがキーボードフォーカスを持っているか。
+/// Whether this view holds the keyboard focus.
 fn view_has_focus(hwnd: HWND) -> bool {
     unsafe { GetFocus() == hwnd }
 }
 
-/// 表示順 `index` の行の表示ロールを取り出す。範囲外は `E_INVALIDARG`。
+/// Takes out the display roles of the row at display index `index`. Out of range gives
+/// `E_INVALIDARG`.
 fn roles_at(
     state: &ViewState,
     index: usize,
@@ -180,15 +193,17 @@ fn roles_at(
 }
 
 // ============================================================
-// プロバイダーの生成
+// Creating providers
 // ============================================================
 
-/// 要素に対応するフラグメントプロバイダーをその場で作る（モジュール冒頭「遅延生成」）。
+/// Creates the fragment provider corresponding to an element on the spot (see "Lazy creation" at
+/// the top of the module).
 ///
-/// ルート以外には**その時点の世代**（行の並び・列構成）を焼き込む。以後の呼び出しでは現在の値と
-/// 突き合わせ、自分が依存する軸で食い違えば `UIA_E_ELEMENTNOTAVAILABLE` にする。並べ替えや列の
-/// 切替で添字の指す先が変わったあと、クライアントが握ったままの要素を操作して**別のファイルを
-/// 開く**／**別の列の値を読む**のを防ぐ。
+/// For everything except the root, **the generation at that time** (the row order and the column
+/// layout) is baked in. On later calls it is matched against the current value, and a mismatch on
+/// an axis it depends on gives `UIA_E_ELEMENTNOTAVAILABLE`. This prevents a client from operating
+/// an element it kept holding after a sort or a column switch changed what an index points at,
+/// and **opening a different file** / **reading the value of a different column**.
 fn fragment_for(hwnd: HWND, element: Element) -> IRawElementProviderFragment {
     let generation = current_generation(hwnd);
     match element {
@@ -205,18 +220,18 @@ fn fragment_for(hwnd: HWND, element: Element) -> IRawElementProviderFragment {
     }
 }
 
-/// [`fragment_for`] の `IRawElementProviderSimple` 版。
+/// The `IRawElementProviderSimple` version of [`fragment_for`].
 fn simple_for(hwnd: HWND, element: Element) -> windows::core::Result<IRawElementProviderSimple> {
     fragment_for(hwnd, element).cast()
 }
 
-/// このビューのフラグメントルート。
+/// The fragment root of this view.
 fn fragment_root_for(hwnd: HWND) -> IRawElementProviderFragmentRoot {
     root::RootProvider::new(hwnd).into()
 }
 
-/// ルートだけが返すホストプロバイダー。ウィンドウ由来のプロパティ（HWND・非クライアント領域・
-/// ランタイム ID の接頭辞）を OS の実装に任せる。
+/// The host provider that only the root returns. It leaves the properties that come from the
+/// window (the HWND, the non-client area, the prefix of the runtime ID) to the OS implementation.
 fn host_provider(hwnd: HWND) -> windows::core::Result<IRawElementProviderSimple> {
     unsafe { UiaHostProviderFromHwnd(hwnd) }
 }
@@ -225,12 +240,12 @@ fn host_provider(hwnd: HWND) -> windows::core::Result<IRawElementProviderSimple>
 // VARIANT / SAFEARRAY
 // ============================================================
 
-/// 「このプロパティは持たない」を表す `VT_EMPTY`。UIA は既定値へフォールバックする。
+/// The `VT_EMPTY` that says "this property is not held". UIA falls back to the default value.
 fn variant_empty() -> VARIANT {
     VARIANT::default()
 }
 
-/// `VT_I4` の `VARIANT`。
+/// A `VARIANT` of `VT_I4`.
 fn variant_i4(value: i32) -> VARIANT {
     let mut variant = VARIANT::default();
     unsafe {
@@ -241,7 +256,7 @@ fn variant_i4(value: i32) -> VARIANT {
     variant
 }
 
-/// `VT_BOOL` の `VARIANT`。COM の `VARIANT_TRUE` は `1` ではなく `-1`。
+/// A `VARIANT` of `VT_BOOL`. COM's `VARIANT_TRUE` is `-1`, not `1`.
 fn variant_bool(value: bool) -> VARIANT {
     let mut variant = VARIANT::default();
     unsafe {
@@ -252,11 +267,11 @@ fn variant_bool(value: bool) -> VARIANT {
     variant
 }
 
-/// `VT_BSTR` の `VARIANT`。空文字は `VT_EMPTY`（「値なし」）にする。
+/// A `VARIANT` of `VT_BSTR`. An empty string becomes `VT_EMPTY` ("no value").
 ///
-/// `BSTR` の所有権は `VARIANT` ごと呼び出し元（UIAutomationCore）へ渡り、あちらの
-/// `VariantClear` が解放する。windows-rs の `VARIANT` は `Drop` を持たないため、
-/// `ManuallyDrop` へ入れた時点でこちら側は手を引く。
+/// Ownership of the `BSTR` passes along with the `VARIANT` to the caller (UIAutomationCore), whose
+/// `VariantClear` releases it. The `VARIANT` of windows-rs has no `Drop`, so once it is put in
+/// `ManuallyDrop` this side lets go.
 fn variant_string(value: &str) -> VARIANT {
     if value.is_empty() {
         return variant_empty();
@@ -270,7 +285,7 @@ fn variant_string(value: &str) -> VARIANT {
     variant
 }
 
-/// `i32` の SAFEARRAY を作る（ランタイム ID 用）。
+/// Creates a SAFEARRAY of `i32` (for the runtime ID).
 fn i32_array(values: &[i32]) -> windows::core::Result<*mut SAFEARRAY> {
     unsafe {
         let array = SafeArrayCreateVector(VT_I4, 0, values.len() as u32);
@@ -294,10 +309,10 @@ fn i32_array(values: &[i32]) -> windows::core::Result<*mut SAFEARRAY> {
     }
 }
 
-/// プロバイダーの SAFEARRAY を作る（`GetSelection` / `GetColumnHeaders` 用）。
+/// Creates a SAFEARRAY of providers (for `GetSelection` / `GetColumnHeaders`).
 ///
-/// `SafeArrayPutElement` は `VT_UNKNOWN` 要素に対して自前で `AddRef` するため、渡した
-/// インターフェースの参照は呼び出し側が保持したまま（`Vec` の drop で `Release`）でよい。
+/// `SafeArrayPutElement` does its own `AddRef` on a `VT_UNKNOWN` element, so the caller may keep
+/// holding the reference to the interface it passed (`Release` on the drop of the `Vec`).
 fn provider_array(
     providers: &[IRawElementProviderSimple],
 ) -> windows::core::Result<*mut SAFEARRAY> {
@@ -320,17 +335,17 @@ fn provider_array(
 }
 
 // ============================================================
-// 幾何
+// Geometry
 // ============================================================
 
-/// 要素のクライアント座標矩形。存在しない要素は `None`。
+/// The client-coordinate rectangle of an element. An element that does not exist gives `None`.
 ///
-/// 行はスクロールで画面外にもなり得る（そのときの矩形は「スクロールすればそこに出る」位置）。
-/// 画面外かどうかは `IsOffscreen` が別に伝える。
+/// A row can also be off screen by scrolling (the rectangle then is the position "where it would
+/// appear if you scrolled"). Whether it is off screen is conveyed separately by `IsOffscreen`.
 fn client_rect_of(state: &ViewState, element: Element) -> Option<Rect> {
     let header_height = state.metrics.header_height;
     match element {
-        // ルートの矩形はホストプロバイダー（ウィンドウ）が持つ。
+        // The root's rectangle is held by the host provider (the window).
         Element::Root => None,
         Element::Header => Some(Rect {
             x: 0,
@@ -348,15 +363,17 @@ fn client_rect_of(state: &ViewState, element: Element) -> Option<Rect> {
                 height: header_height,
             })
         }
-        // 行かセルかの判断は `renderer` の口へ寄せる（#1933）。ここで書き直すと、一覧の
-        // 見た目は合っているのに UIA の bounding rect だけ別の場所を指す形で食い違う。
+        // The decision between row and cell is left to the entry of `renderer` (#1933). Rewriting
+        // it here would make them diverge, in the form where the list looks right but only the
+        // UIA bounding rect points at a different place.
         Element::Row(index) => renderer::item_rect(state.mode, &state.layouter, index),
         Element::GroupHeader(g) => state.layouter.header_rect(g),
         Element::Cell { row, column } => state.layouter.column_rect(row, column),
     }
 }
 
-/// クライアント座標の矩形をスクリーン座標の [`UiaRect`] へ写す。`None` は空矩形（＝位置なし）。
+/// Maps a client-coordinate rectangle to a screen-coordinate [`UiaRect`]. `None` is an empty
+/// rectangle (i.e. no position).
 fn bounding_rect(hwnd: HWND, rect: Option<Rect>) -> UiaRect {
     let Some(rect) = rect else {
         return UiaRect::default();
@@ -376,22 +393,24 @@ fn bounding_rect(hwnd: HWND, rect: Option<Rect>) -> UiaRect {
     }
 }
 
-/// 要素が現在のスクロール位置で画面に出ていないか。
+/// Whether an element is not on screen at the current scroll position.
 ///
-/// ビューごと隠れている（非表示ペイン）場合もすべての要素が画面外。行はスクロール位置で決まり、
-/// セルは属する行に従う。列ヘッダーは行領域の外に固定されているのでビューの可視性だけで決まる。
+/// When the whole view is hidden (a hidden pane), every element is off screen as well. A row is
+/// decided by the scroll position, and a cell follows the row it belongs to. A column header is
+/// fixed outside the row area, so it is decided by the visibility of the view alone.
 fn is_offscreen(hwnd: HWND, state: &ViewState, element: Element) -> bool {
     if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return true;
     }
-    /// 表示順 `index` の行が可視範囲の外か。
+    /// Whether the row at display index `index` is outside the visible range.
     fn row_offscreen(state: &ViewState, index: usize) -> bool {
         let (first, last) = state.layouter.visible_range();
         index < first || index >= last
     }
     match element {
         Element::Root | Element::Header | Element::HeaderItem(_) => false,
-        // 見出しは可視 index を占めない（#880）ので、アイテムの可視範囲では測れない。
+        // A heading does not occupy a visible index (#880), so it cannot be measured by the
+        // visible range of items.
         Element::GroupHeader(g) => {
             let (first, last) = state.layouter.visible_group_range();
             g < first || g >= last
@@ -402,11 +421,12 @@ fn is_offscreen(hwnd: HWND, state: &ViewState, element: Element) -> bool {
 }
 
 // ============================================================
-// 共通プロパティ
+// Common properties
 // ============================================================
 
-/// どの要素にも共通する UIA プロパティ。各プロバイダーが自分固有のプロパティを先に処理し、
-/// 拾わなかったものをここへ流す。知らないプロパティは `VT_EMPTY`（UIA が既定値へ落とす）。
+/// The UIA properties common to every element. Each provider handles its own properties first
+/// and passes whatever it did not pick up to here. An unknown property gives `VT_EMPTY` (UIA falls
+/// back to the default value).
 fn common_property(
     hwnd: HWND,
     state: &ViewState,
@@ -415,7 +435,8 @@ fn common_property(
 ) -> VARIANT {
     match property {
         UIA_ControlTypePropertyId => variant_i4(model::control_type(state.mode, element).0),
-        // コントロールビューには全要素が出る。コンテンツビューからは列ヘッダーだけを外す。
+        // Every element appears in the control view. Only the column header is excluded from the
+        // content view.
         UIA_IsControlElementPropertyId => variant_bool(true),
         UIA_IsContentElementPropertyId => variant_bool(model::is_content_element(element)),
         UIA_IsEnabledPropertyId => variant_bool(true),
@@ -426,10 +447,11 @@ fn common_property(
     }
 }
 
-/// 要素が今キーボードフォーカスを持っているか。
+/// Whether an element holds the keyboard focus now.
 ///
-/// ビューが非アクティブなら誰も持たない。フォーカス行も見出し（#1292）も無いときだけビュー自身が
-/// 持つ（MSAA 側で `FOCUSED` をコンテナへ落とすのと同じ規約）。
+/// If the view is inactive, nobody holds it. Only when there is neither a focus row nor a heading
+/// (#1292) does the view itself hold it (the same convention as dropping `FOCUSED` onto the
+/// container on the MSAA side).
 fn has_keyboard_focus(hwnd: HWND, state: &ViewState, element: Element) -> bool {
     if !view_has_focus(hwnd) {
         return false;
@@ -444,14 +466,14 @@ fn has_keyboard_focus(hwnd: HWND, state: &ViewState, element: Element) -> bool {
 }
 
 // ============================================================
-// ビューからの入口
+// Entry points from the view
 // ============================================================
 
-/// `WM_GETOBJECT`（`UiaRootObjectId`）への応答。
+/// The response to `WM_GETOBJECT` (`UiaRootObjectId`).
 ///
-/// ルートプロバイダーは `ViewState` に 1 つだけ持って使い回す。UIA はこれを何度も要求するので
-/// 都度作ると無駄が出るのと、`WM_DESTROY` で [`on_destroy`] が**渡したのと同じオブジェクト**を
-/// `UiaDisconnectProvider` へ渡せるようにするため。
+/// The root provider is held once in the `ViewState` and reused. UIA requests it many times, so
+/// creating it each time would be wasteful, and this also lets [`on_destroy`] hand **the same
+/// object that was handed out** to `UiaDisconnectProvider` at `WM_DESTROY`.
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let Some(root) = cached_root(hwnd) else {
         return LRESULT(0);
@@ -459,7 +481,7 @@ pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESU
     unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &root) }
 }
 
-/// `ViewState` が持つルートプロバイダー。初回に作って以降は使い回す。
+/// The root provider held by the `ViewState`. Created the first time and reused afterwards.
 fn cached_root(hwnd: HWND) -> Option<IRawElementProviderSimple> {
     let state = unsafe { live_state(hwnd) }.ok()?;
     if state.uia_root.is_none() {
@@ -468,13 +490,15 @@ fn cached_root(hwnd: HWND) -> Option<IRawElementProviderSimple> {
     state.uia_root.clone()
 }
 
-/// 変化した内容を UIA イベントとして送る。
+/// Sends what changed as UIA events.
 ///
-/// 何が変わったかの判定は MSAA 側と同じ差分（[`accessible::PendingEvents`]）を使う。変化させた側に
-/// 通知を覚えさせない方式なので、送出先が 2 つに増えても取りこぼしの経路は増えない。
+/// The decision of what changed uses the same difference as the MSAA side
+/// ([`accessible::PendingEvents`]). The side that made the change is not made to remember the
+/// notification, so even when the sending targets grow to two, the routes for missing a
+/// notification do not grow.
 ///
-/// 誰も聞いていないときはプロバイダーを作らずに帰る。行が数万件あるビューでは、毎メッセージごとに
-/// COM オブジェクトを作る費用が無視できない。
+/// When nobody is listening, it returns without creating providers. In a view with tens of
+/// thousands of rows, the cost of creating COM objects on every message is not negligible.
 pub(super) fn notify_changes(hwnd: HWND, events: &accessible::PendingEvents) {
     if !events.any() || !unsafe { UiaClientsAreListening() }.as_bool() {
         return;
@@ -483,9 +507,11 @@ pub(super) fn notify_changes(hwnd: HWND, events: &accessible::PendingEvents) {
         return;
     };
     unsafe {
-        // 「子の対応が変わった」。どの子がどう変わったかは持たないので、丸ごと引き直させる。
-        // 列構成の変化（可視カラムの切替・「場所」列の増減）も同じ扱い——列ヘッダーとセルは
-        // 列番号で自分を指すので、番号と実際の列の対応が変われば要素が別物になる。
+        // "The correspondence of the children changed." We do not hold which child changed or how,
+        // so the whole thing is re-fetched. A change of the column layout (switching the visible
+        // columns, adding or removing the "Location" column) is treated the same — column headers
+        // and cells point at themselves by column number, so when the correspondence between
+        // numbers and actual columns changes, the elements become different things.
         if events.reorder || events.columns {
             let _ = UiaRaiseStructureChangedEvent(
                 &root,
@@ -495,8 +521,9 @@ pub(super) fn notify_changes(hwnd: HWND, events: &accessible::PendingEvents) {
             );
         }
         if events.selection {
-            // 選択集合の差分は持たない（版数だけ）。個々の要素イベントではなくコンテナの
-            // 「選択が無効になった」を送るのが UIA の規約どおりの表明。
+            // We do not hold a difference of the selection set (only the version number). Sending
+            // the container's "selection became invalid" rather than per-element events is the
+            // declaration that follows the UIA convention.
             let _ = UiaRaiseAutomationEvent(&root, UIA_Selection_InvalidatedEventId);
         }
     }
@@ -514,15 +541,16 @@ pub(super) fn notify_changes(hwnd: HWND, events: &accessible::PendingEvents) {
     };
     unsafe {
         let _ = UiaRaiseAutomationEvent(&provider, UIA_AutomationFocusChangedEventId);
-        // フォーカス行は Explorer と同じく選択の起点でもある。MSAA 側が
-        // `EVENT_OBJECT_SELECTION` を添えるのと同じ意図で、行なら選択イベントも送る。
+        // As in Explorer, the focus row is also the origin of the selection. With the same intent
+        // as the MSAA side attaching `EVENT_OBJECT_SELECTION`, a selection event is sent too when
+        // it is a row.
         if matches!(element, Element::Row(_)) {
             let _ = UiaRaiseAutomationEvent(&provider, UIA_SelectionItem_ElementSelectedEventId);
         }
     }
 }
 
-/// `ToggleState` を `VT_I4` の `VARIANT` へ。
+/// Turns a `ToggleState` into a `VARIANT` of `VT_I4`.
 fn toggle_state_variant(checked: bool) -> VARIANT {
     variant_i4(if checked {
         ToggleState_On.0
@@ -531,19 +559,22 @@ fn toggle_state_variant(checked: bool) -> VARIANT {
     })
 }
 
-/// チェック（操作対象）集合の変化を `Toggle` パターンの `UIA_ToggleToggleStatePropertyId` として
-/// 送る（#2237）。
+/// Sends the change of the check (operation target) set as `UIA_ToggleToggleStatePropertyId` of
+/// the `Toggle` pattern (#2237).
 ///
-/// 状態の読み出し（`ViewState` の借用）は先にまとめて終え、`UiaRaiseAutomationPropertyChangedEvent`
-/// はその外で呼ぶ（[`uia`](self) モジュール冒頭「寿命と再入」と同じ理由）。**Toggle パターンを
-/// 名乗らない行には送らない**——ツリー（チェックを持たない）と保護行（`..`。
-/// `controller::is_protected`、[`row`](super::row) の `GetPatternProvider` と同じ判定）。
+/// The reading of state (the borrow of `ViewState`) is finished up front in one go, and
+/// `UiaRaiseAutomationPropertyChangedEvent` is called outside it (for the same reason as
+/// "Lifetime and re-entrancy" at the top of the [`uia`](self) module). **It does not send to rows
+/// that do not claim the Toggle pattern** — the tree (which has no checks) and protected rows
+/// (`..`; `controller::is_protected`, the same decision as `GetPatternProvider` of
+/// [`row`](super::row)).
 ///
-/// [`accessible::CheckEvents::Rows`] の各 index は `take_check_changes` を採った時点では存在した
-/// 行でも、この関数を呼ぶまでの間にグループが折りたたまれて表示順から消えていることがある
-/// （`accessible::child_id_of` が `None` を返す＝MSAA 側の `notify_changes` が `check_children` を
-/// 絞るのと同じ判定）。揃えておかないと、UIA 側だけが存在しない行へプロバイダーを作ろうとして
-/// 空振りする。
+/// Each index of [`accessible::CheckEvents::Rows`] may be a row that existed when
+/// `take_check_changes` was taken, but by the time this function is called its group may have
+/// been collapsed and the row gone from the display order (`accessible::child_id_of` returns
+/// `None` = the same decision as the MSAA side's `notify_changes` narrowing `check_children`).
+/// If they are not aligned, only the UIA side would try to create a provider for a row that does
+/// not exist and come up empty.
 fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
     struct Change {
         index: usize,
@@ -563,11 +594,13 @@ fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
         let groups = state.layouter.group_layout();
         let rows: Vec<(usize, bool)> = match checks {
             accessible::CheckEvents::None => Vec::new(),
-            // `SelectionManager::take_check_changes` は「区間の開始時点から現在値まで実際に
-            // 反転した行」だけを `Items` として返す（差し引き済み）。よって `Rows` に載る行は
-            // 必ず反転しており、旧値は新値の反転で確実に正しい。
+            // `SelectionManager::take_check_changes` returns as `Items` only "the rows that
+            // actually flipped from the start of the interval to the current value" (netted).
+            // So every row listed in `Rows` has certainly flipped, and the old value is reliably
+            // right as the inverse of the new value.
             accessible::CheckEvents::Rows(rows) => rows.iter().map(|&i| (i, false)).collect(),
-            // `FocusRow` は縮退通知（何が変わったか特定できない）なので旧値は「不明」。
+            // `FocusRow` is a degraded notification (what changed cannot be determined), so the
+            // old value is "unknown".
             accessible::CheckEvents::FocusRow(index) => vec![(*index, true)],
         };
         rows.into_iter()
@@ -603,15 +636,16 @@ fn notify_check_changes(hwnd: HWND, checks: &accessible::CheckEvents) {
     }
 }
 
-/// `WM_DESTROY` の先頭で呼ぶ。UIA へ渡した木を切り離すよう頼む。
+/// Called at the start of `WM_DESTROY`. Asks UIA to disconnect the tree that was handed to it.
 ///
-/// `ViewState` がまだ生きているうちに呼ぶこと。`GWLP_USERDATA` を 0 にした後だと
-/// `UiaDisconnectProvider` がプロバイダーを辿れず、確実に空振りする。
+/// Call it while the `ViewState` is still alive. After `GWLP_USERDATA` is set to 0,
+/// `UiaDisconnectProvider` cannot follow the provider and certainly comes up empty.
 ///
-/// **best-effort**。ルートは自前のランタイム ID を持たない（ホストの HWND ベース ID を使う）ので、
-/// UIA 側が切り離しに失敗し得る。失敗しても、破棄後のプロバイダーへの呼び出しは
-/// `UIA_E_ELEMENTNOTAVAILABLE` を返す（モジュール冒頭「寿命と再入」）ため、クライアントから見た
-/// 最終的な状態は同じ。差は「いつ気付くか」だけなので、失敗は握り潰してよい。
+/// **Best-effort.** The root has no runtime ID of its own (it uses the host's HWND-based ID), so
+/// UIA may fail to disconnect. Even on failure, a call on a provider after destruction returns
+/// `UIA_E_ELEMENTNOTAVAILABLE` (see "Lifetime and re-entrancy" at the top of the module), so the
+/// final state as seen from the client is the same. The only difference is "when it notices", so
+/// the failure may be swallowed.
 pub(super) fn on_destroy(hwnd: HWND) {
     let Some(state) = (unsafe { state_mut(hwnd) }) else {
         return;
@@ -624,14 +658,14 @@ pub(super) fn on_destroy(hwnd: HWND) {
     }
 }
 
-/// クライアント矩形（ヒットテスト用）。
+/// The client rectangle (for hit tests).
 fn client_bounds(hwnd: HWND) -> windows::core::Result<RECT> {
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc)? };
     Ok(rc)
 }
 
-/// スクリーン座標をクライアント座標へ写す。
+/// Maps screen coordinates to client coordinates.
 fn to_client(hwnd: HWND, x: f64, y: f64) -> POINT {
     let mut point = POINT {
         x: x as i32,

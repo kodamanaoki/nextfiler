@@ -1,111 +1,129 @@
-//! 列レジストリ（#887）。列を固定 enum ではなく **データ**（[`ColumnDef`] の静的テーブル）として
-//! 定義し、ラベル・セル値供給・ソートロール・既定幅・config 文字列・トグル可否をここへ集約する。
+//! Column registry (#887). Defines columns not as a fixed enum but as **data** (a static table of
+//! [`ColumnDef`]), and gathers the label, cell value supply, sort role, default width, config
+//! string and toggleability here.
 //!
-//! 従来は列を 1 種足すたびに `Column` enum・`ItemRoles`・`SortRole`・設定文字列マップ・renderer・
-//! layouter の既定列と、6 箇所以上の `match` を手編集する必要があった。本レジストリ導入後は
-//! [`BUILTIN_COLUMNS`] へ [`ColumnDef`] を 1 行足すだけで、ラベル／値供給／ソート／既定幅／
-//! config キーがすべて揃う（`value` に [`ItemRoles`](crate::application::item_model::ItemRoles) から
-//! 値を引く 1 クロージャを書くだけ）。
+//! Formerly, every time a column was added, 6 or more `match`es had to be hand-edited: the
+//! `Column` enum, `ItemRoles`, `SortRole`, the settings string map, the renderer, and the
+//! layouter's default columns. With this registry, just adding one [`ColumnDef`] line to
+//! [`BUILTIN_COLUMNS`] brings the label / value supply / sort / default width / config key all
+//! into place (all that is needed is to write one closure in `value` that pulls the value from
+//! [`ItemRoles`](crate::application::item_model::ItemRoles)).
 //!
-//! 列の識別子 [`ColumnId`] は `&'static str` を包む軽量値で、そのまま config 永続化の文字列表現
-//! （`ViewProperties.visible_columns` / `ViewProperties.column_widths` のキー）と `HashMap` キーを
-//! 兼ねる。
+//! The column identifier [`ColumnId`] is a lightweight value wrapping a `&'static str`, and it
+//! doubles as the string form persisted to the config (the keys of `ViewProperties.visible_columns`
+//! / `ViewProperties.column_widths`) and as a `HashMap` key.
 
 use crate::application::item_model::{ItemRoles, SortRole};
 use crate::application::roles_updater::RoleKind;
 use crate::domain::item_metadata::MetadataField;
 
-/// 列の安定 ID（#887）。内部は `&'static str` で、`Copy`/`Hash`/`Eq` を満たすため列幅マップの
-/// キーにも使える。[`as_str`](Self::as_str) が config 永続化用の安定文字列（= 内部の str）を返す。
+/// The stable ID of a column (#887). Internally a `&'static str`; since it satisfies
+/// `Copy`/`Hash`/`Eq` it can also be used as a key of the column width map.
+/// [`as_str`](Self::as_str) returns the stable string for config persistence (= the inner str).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ColumnId(pub &'static str);
 
 impl ColumnId {
-    /// config 永続化・列幅マップキー用の安定文字列（= 内部の `&'static str`）。
+    /// The stable string for config persistence and the column width map key (= the inner
+    /// `&'static str`).
     pub fn as_str(self) -> &'static str {
         self.0
     }
 }
 
-/// 1 列の定義（#887）。ラベル・セル値供給・ソート可否・既定幅を 1 レコードへ集約する。
+/// The definition of one column (#887). Gathers the label, cell value supply, sortability and
+/// default width into one record.
 pub struct ColumnDef {
-    /// 安定 ID（config 文字列・列幅マップキーを兼ねる）。
+    /// The stable ID (doubles as the config string and the column width map key).
     pub id: ColumnId,
-    /// i18n メッセージ ID。`fl!` マクロはリテラル専用のため、動的キーは
-    /// [`tr`](crate::infrastructure::i18n::tr) で解決する。
+    /// The i18n message ID. The `fl!` macro takes literals only, so a dynamic key is resolved with
+    /// [`tr`](crate::infrastructure::i18n::tr).
     pub label_key: &'static str,
-    /// 既定列幅（96dpi 論理 px）。DPI スケールは呼び出し側で行う。
+    /// The default column width (96dpi logical px). The caller applies DPI scaling.
     pub default_width: i32,
-    /// テキストを右寄せするか（サイズ列など）。
+    /// Whether the text is right-aligned (the Size column, etc.).
     pub right_aligned: bool,
-    /// クリックで適用するソートロール（#540）。ソート非対応の列（場所 #653）は `None`。
+    /// The sort role applied by a click (#540). `None` for a column that does not support sorting
+    /// (Location, #653).
     pub sort_role: Option<SortRole>,
-    /// 行データ [`ItemRoles`] から当該列のセルテキストを取り出す。
+    /// Takes out the cell text of this column from the row data [`ItemRoles`].
     ///
-    /// [`resolved_role`](Self::resolved_role) が `Some` の列（値が `FileItem` から同期的に導けない
-    /// 列）では使われない。それらは常に空文字を返す実装にしておく。
+    /// Not used for a column whose [`resolved_role`](Self::resolved_role) is `Some` (a column
+    /// whose value cannot be derived synchronously from `FileItem`). Those are implemented to
+    /// always return an empty string.
     pub value: fn(&ItemRoles) -> &str,
-    /// ユーザーがヘッダーメニューでトグルできる基本列か（#836）。場所列（#653）は検索結果で
-    /// 自動増減する別軸のため `false`。[`BUILTIN_COLUMNS`] 内での並び順が、トグル可能な基本列の
-    /// **正準順**（Name 先頭）を兼ねる。
+    /// Whether this is a basic column the user can toggle in the header menu (#836). The Location
+    /// column (#653) is `false` because it is a separate axis that comes and goes automatically
+    /// with search results. The order within [`BUILTIN_COLUMNS`] doubles as the **canonical
+    /// order** of the toggleable basic columns (Name first).
     pub toggleable: bool,
-    /// 新しく開いたフォルダーで既定表示にするか（#1105）。[`toggleable`](Self::toggleable) が真でも
-    /// これが偽なら、ユーザーがヘッダーメニューで足すまで出ない。1 アイテムごとの I/O を伴う列
-    /// （「状態」列）を、必要なフォルダーでだけ有効にするための軸。
+    /// Whether it is shown by default in a newly opened folder (#1105). Even if
+    /// [`toggleable`](Self::toggleable) is true, when this is false it does not appear until the
+    /// user adds it in the header menu. An axis for enabling a column that involves I/O for every
+    /// item (the "Status" column) only in the folders that need it.
     pub default_visible: bool,
-    /// 値を非同期のロール解決（[`crate::application::roles_updater`]）で埋める列か（#1105）。
+    /// Whether the value is filled by asynchronous role resolution
+    /// ([`crate::application::roles_updater`]) (#1105).
     ///
-    /// `None` なら [`value`](Self::value) が行データから同期的にセルテキストを供給する（従来の列）。
-    /// `Some(kind)` なら値は `FileItem` から導けず 1 アイテム単位の I/O が要るため、ビュー側の
-    /// サイドテーブル（安定 ID キー）へ解決結果を格納し、描画時にそこから引く。解決済みアイコンが
-    /// `icon_overrides` に載るのと同じ仕組みで、列が可視のときだけ投入される。
+    /// With `None`, [`value`](Self::value) supplies the cell text synchronously from the row data
+    /// (the conventional columns). With `Some(kind)`, the value cannot be derived from `FileItem`
+    /// and needs I/O per item, so the resolved result is stored in the view's side table (keyed
+    /// by stable ID) and looked up from there when drawing. It works the same way as a resolved
+    /// icon landing in `icon_overrides`, and is submitted only while the column is visible.
     pub resolved_role: Option<RoleKind>,
-    /// ペインが狭く列幅の合計がクライアント幅を超えるとき、この列を隠す順序（#1422）。
-    /// **値が小さい列ほど先に隠す**。`None` は決して隠さない列（名前列）。値は列間で重複しない。
-    /// 手動の可視集合（`visible_columns`）とは独立で、一時的に描画から外すだけの軸。
+    /// The order in which this column is hidden when the pane is narrow and the sum of the column
+    /// widths exceeds the client width (#1422). **The smaller the value, the earlier it is
+    /// hidden.** `None` is a column that is never hidden (the Name column). Values do not repeat
+    /// across columns. Independent of the manual visible set (`visible_columns`), an axis that
+    /// only takes the column out of drawing temporarily.
     pub hide_priority: Option<u8>,
 }
 
-/// 表示名列（`ItemRoles.name`）。名前列は必須・先頭・トグル対象外の特別扱いがあるため定数で参照する。
+/// The display name column (`ItemRoles.name`). The Name column is referenced by a constant because
+/// it is special-cased: required, first, and exempt from toggling.
 pub const NAME: ColumnId = ColumnId("name");
-/// サイズ列（`ItemRoles.size_text`）。
+/// The size column (`ItemRoles.size_text`).
 pub const SIZE: ColumnId = ColumnId("size");
-/// 種別列（`ItemRoles.type_text`）。
+/// The kind column (`ItemRoles.type_text`).
 pub const TYPE: ColumnId = ColumnId("type");
-/// 更新日時列（`ItemRoles.modified_text`）。
+/// The modified time column (`ItemRoles.modified_text`).
 pub const MODIFIED: ColumnId = ColumnId("modified");
-/// 作成日時列（`ItemRoles.created_text`, #1500）。値は列挙から同期的に引けるが、**概念を持たず
-/// 供給できない FS がある**ため既定非表示（S3・SFTP/FTP・書庫・Dropbox。#1748）。
+/// The created time column (`ItemRoles.created_text`, #1500). The value can be derived
+/// synchronously from the enumeration, but it is hidden by default because **some FSes have no
+/// such concept and cannot supply it** (S3, SFTP/FTP, archives, Dropbox; #1748).
 pub const CREATED: ColumnId = ColumnId("created");
-/// クラウド同期状態列（#1105）。値は非同期のロール解決（`RoleKind::SyncStatus`）で埋まるため
-/// `ItemRoles` には対応フィールドが無い。既定非表示。
+/// The cloud sync status column (#1105). The value is filled by asynchronous role resolution
+/// (`RoleKind::SyncStatus`), so `ItemRoles` has no corresponding field. Hidden by default.
 pub const STATUS: ColumnId = ColumnId("status");
-/// `Zone.Identifier` のゾーン列（#1373）。値は非同期のロール解決（`RoleKind::ZoneId`）。
-/// 既定非表示。
+/// The `Zone.Identifier` zone column (#1373). The value comes from asynchronous role resolution
+/// (`RoleKind::ZoneId`). Hidden by default.
 pub const ZONE: ColumnId = ColumnId("zone");
-/// タグ列（`ItemRoles.tags_text`, #1317）。値は同期的に引けるが、供給元は FS の外
-/// （タグストア）なので `RowDecorator` が `ItemRoles` へ埋める。既定非表示。
+/// The tag column (`ItemRoles.tags_text`, #1317). The value can be derived synchronously, but its
+/// source is outside the FS (the tag store), so `RowDecorator` fills it into `ItemRoles`. Hidden
+/// by default.
 pub const TAGS: ColumnId = ColumnId("tags");
-/// 撮影日時列（`System.Photo.DateTaken`, #1385）。値は非同期のロール解決（`RoleKind::Metadata`）。
-/// 以下の画像サイズ・タイトル・アーティスト・アルバム・ページ数の各列も同じで、既定非表示。
+/// The date taken column (`System.Photo.DateTaken`, #1385). The value comes from asynchronous role
+/// resolution (`RoleKind::Metadata`). The image size, title, artist, album and page count columns
+/// below are the same, and hidden by default.
 pub const DATE_TAKEN: ColumnId = ColumnId("date_taken");
-/// 画像サイズ列（`System.Image.HorizontalSize` / `VerticalSize`, #1385）。
+/// The image size column (`System.Image.HorizontalSize` / `VerticalSize`, #1385).
 pub const DIMENSIONS: ColumnId = ColumnId("dimensions");
-/// タイトル列（`System.Title`, #1385）。
+/// The title column (`System.Title`, #1385).
 pub const TITLE: ColumnId = ColumnId("title");
-/// アーティスト列（`System.Music.Artist`, #1385）。
+/// The artist column (`System.Music.Artist`, #1385).
 pub const ARTIST: ColumnId = ColumnId("artist");
-/// アルバム列（`System.Music.AlbumTitle`, #1385）。
+/// The album column (`System.Music.AlbumTitle`, #1385).
 pub const ALBUM: ColumnId = ColumnId("album");
-/// ページ数列（`System.Document.PageCount`, #1385）。
+/// The page count column (`System.Document.PageCount`, #1385).
 pub const PAGES: ColumnId = ColumnId("pages");
-/// 場所列（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる自動軸（#653）。
+/// The location column (`ItemRoles.location_text`). An automatic axis that appears only when
+/// search results (`search://`) are shown (#653).
 pub const LOCATION: ColumnId = ColumnId("location");
 
-/// 組み込み列の定義テーブル（#887）。並び順は「基本列の正準順
-/// （Name→Size→Type→Modified→Created→Status→Zone→Tags→メタデータ 6 列）」で、末尾に自動軸の
-/// 場所列を置く。
-/// 列を足すときはここへ [`ColumnDef`] を 1 行追加する。
+/// The definition table of the built-in columns (#887). The order is "the canonical order of the
+/// basic columns (Name→Size→Type→Modified→Created→Status→Zone→Tags→the 6 metadata columns)", with
+/// the automatic-axis Location column at the end.
+/// When adding a column, add one [`ColumnDef`] line here.
 static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
         id: NAME,
@@ -117,7 +135,7 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         toggleable: true,
         default_visible: true,
         resolved_role: None,
-        // 名前列は決して隠さない（#1422）。
+        // The Name column is never hidden (#1422).
         hide_priority: None,
     },
     ColumnDef {
@@ -159,33 +177,39 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
         id: CREATED,
         label_key: "label-col-created",
-        // 更新日時と同じ書式（`%Y/%m/%d %H:%M`）なので同じ幅で足りる。
+        // The same format as the modified time (`%Y/%m/%d %H:%M`), so the same width suffices.
         default_width: 152,
         right_aligned: false,
         sort_role: Some(SortRole::CreatedTime),
         value: |r| &r.created_text,
         toggleable: true,
-        // 既定では出さない。Explorer / Files も「作成日時」は既定非表示で、供給できない FS が
-        // ある（S3・SFTP/FTP・書庫・Dropbox では `----` にしかならない）ぶん既定に置く価値が薄い。
+        // Not shown by default. Explorer / Files also hide "Created" by default, and since there
+        // are FSes that cannot supply it (it only ever becomes `----` on S3, SFTP/FTP, archives
+        // and Dropbox), there is little value in making it a default.
         default_visible: false,
-        // 値は列挙結果（`FileItem.created`）から同期的に引ける。非同期解決の経路は通らない。
+        // The value can be derived synchronously from the enumeration result (`FileItem.created`).
+        // It does not go through the asynchronous resolution route.
         resolved_role: None,
         hide_priority: Some(10),
     },
     ColumnDef {
         id: STATUS,
         label_key: "label-col-status",
-        // 最長ラベルが既定幅で切れないようにする。ja「このデバイスで常に使用可能」は全角 13 文字
-        // （実測 96dpi 換算で約 165px）、en "Always available on this device" は 31 文字で約 195px。
-        // セルは左右 `CELL_PADDING`（各 4px）を引くため、これらに余裕を持たせた幅を既定にする。
+        // Keep the longest label from being cut off at the default width. The ja
+        // `このデバイスで常に使用可能` is 13 full-width characters (about 165px measured, converted
+        // to 96dpi), and the en "Always available on this device" is 31 characters, about 195px.
+        // A cell subtracts `CELL_PADDING` on both sides (4px each), so the default width is set
+        // with some margin over these.
         default_width: 224,
         right_aligned: false,
-        // ソート対象外。値が非同期解決で後から届くため、クリック時点では未解決の行が混ざる。
+        // Not sortable. The value arrives later through asynchronous resolution, so rows that are
+        // still unresolved at the moment of the click would be mixed in.
         sort_role: None,
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにシェルのプロパティストアを開くため、既定では出さない（#1105）。
+        // Not shown by default because the shell property store is opened for every item (#1105).
         default_visible: false,
         resolved_role: Some(RoleKind::SyncStatus),
         hide_priority: Some(8),
@@ -193,17 +217,20 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
     ColumnDef {
         id: ZONE,
         label_key: "label-col-zone",
-        // 最長ラベルが既定幅で切れないようにする。ja「ローカル イントラネット」は 12 文字
-        // （実測 96dpi 換算で約 150px）、en "Restricted sites" は 16 文字で約 100px。セルは
-        // 左右 `CELL_PADDING`（各 4px）を引くため、これらに余裕を持たせた幅を既定にする。
+        // Keep the longest label from being cut off at the default width. The ja
+        // `ローカル イントラネット` is 12 characters (about 150px measured, converted to 96dpi), and
+        // the en "Restricted sites" is 16 characters, about 100px. A cell subtracts `CELL_PADDING`
+        // on both sides (4px each), so the default width is set with some margin over these.
         default_width: 160,
         right_aligned: false,
-        // ソート対象外。値が非同期解決で後から届くため、クリック時点では未解決の行が混ざる。
+        // Not sortable. The value arrives later through asynchronous resolution, so rows that are
+        // still unresolved at the moment of the click would be mixed in.
         sort_role: None,
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとに Zone.Identifier ストリームを開くため、既定では出さない（#1373）。
+        // Not shown by default because the Zone.Identifier stream is opened for every item (#1373).
         default_visible: false,
         resolved_role: Some(RoleKind::ZoneId),
         hide_priority: Some(7),
@@ -213,15 +240,18 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-tags",
         default_width: 160,
         right_aligned: false,
-        // ソート対象外。値は「付いているタグ名を定義順に連ねた文字列」で、辞書順に並べても
-        // 意味のある順序にならない（先頭タグが同じ行の中では 2 番目のタグ名で並ぶ）。タグで
-        // まとめて見たいときは横断集約ビュー（#1318）が受け持つ。
+        // Not sortable. The value is "a string chaining the attached tag names in definition
+        // order", and sorting it in dictionary order gives no meaningful order (among rows with the
+        // same first tag, they would be ordered by the second tag name). Viewing things grouped by
+        // tag is the job of the aggregated view (#1318).
         sort_role: None,
         value: |r| &r.tags_text,
         toggleable: true,
-        // タグを 1 つも使っていない利用者には空列にしかならないので、既定では出さない。
+        // Not shown by default because it would only be an empty column for a user who uses no
+        // tags at all.
         default_visible: false,
-        // 値は同期的に引ける（タグストアはメモリ上）。非同期解決の経路は通らない。
+        // The value can be derived synchronously (the tag store is in memory). It does not go
+        // through the asynchronous resolution route.
         resolved_role: None,
         hide_priority: Some(9),
     },
@@ -230,13 +260,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-date-taken",
         default_width: 152,
         right_aligned: false,
-        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
-        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        // Can be sorted by the metadata value (#1385). An item with no value goes last in both
+        // ascending and descending order, and sorting reads every unscanned file of the folder
+        // being shown (`MetadataSortController`).
         sort_role: Some(SortRole::Metadata(MetadataField::DateTaken)),
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        // Not shown by default because a property handler reads the file body for every item
+        // (#1385).
         default_visible: false,
         resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(6),
@@ -246,13 +279,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-dimensions",
         default_width: 110,
         right_aligned: false,
-        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
-        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        // Can be sorted by the metadata value (#1385). An item with no value goes last in both
+        // ascending and descending order, and sorting reads every unscanned file of the folder
+        // being shown (`MetadataSortController`).
         sort_role: Some(SortRole::Metadata(MetadataField::Dimensions)),
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        // Not shown by default because a property handler reads the file body for every item
+        // (#1385).
         default_visible: false,
         resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(5),
@@ -262,13 +298,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-title",
         default_width: 200,
         right_aligned: false,
-        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
-        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        // Can be sorted by the metadata value (#1385). An item with no value goes last in both
+        // ascending and descending order, and sorting reads every unscanned file of the folder
+        // being shown (`MetadataSortController`).
         sort_role: Some(SortRole::Metadata(MetadataField::Title)),
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        // Not shown by default because a property handler reads the file body for every item
+        // (#1385).
         default_visible: false,
         resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(4),
@@ -278,13 +317,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-artist",
         default_width: 160,
         right_aligned: false,
-        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
-        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        // Can be sorted by the metadata value (#1385). An item with no value goes last in both
+        // ascending and descending order, and sorting reads every unscanned file of the folder
+        // being shown (`MetadataSortController`).
         sort_role: Some(SortRole::Metadata(MetadataField::Artist)),
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        // Not shown by default because a property handler reads the file body for every item
+        // (#1385).
         default_visible: false,
         resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(3),
@@ -294,13 +336,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-album",
         default_width: 160,
         right_aligned: false,
-        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
-        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        // Can be sorted by the metadata value (#1385). An item with no value goes last in both
+        // ascending and descending order, and sorting reads every unscanned file of the folder
+        // being shown (`MetadataSortController`).
         sort_role: Some(SortRole::Metadata(MetadataField::Album)),
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        // Not shown by default because a property handler reads the file body for every item
+        // (#1385).
         default_visible: false,
         resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(2),
@@ -310,13 +355,16 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         label_key: "label-col-pages",
         default_width: 80,
         right_aligned: true,
-        // メタデータの値で並べられる（#1385）。値の無い項目は昇順・降順どちらでも末尾で、
-        // 並べるときは表示中フォルダーの未走査ファイルを全件読む（`MetadataSortController`）。
+        // Can be sorted by the metadata value (#1385). An item with no value goes last in both
+        // ascending and descending order, and sorting reads every unscanned file of the folder
+        // being shown (`MetadataSortController`).
         sort_role: Some(SortRole::Metadata(MetadataField::PageCount)),
-        // 値は `ItemRoles` から導けない。描画は解決済みサイドテーブルから引く（`resolved_role`）。
+        // The value cannot be derived from `ItemRoles`. Drawing looks it up from the resolved side
+        // table (`resolved_role`).
         value: |_| "",
         toggleable: true,
-        // 1 アイテムごとにプロパティハンドラーがファイル本文を読むため、既定では出さない（#1385）。
+        // Not shown by default because a property handler reads the file body for every item
+        // (#1385).
         default_visible: false,
         resolved_role: Some(RoleKind::Metadata),
         hide_priority: Some(1),
@@ -329,36 +377,41 @@ static BUILTIN_COLUMNS: &[ColumnDef] = &[
         sort_role: None,
         value: |r| &r.location_text,
         toggleable: false,
-        // 検索結果でのみ自動で現れる別軸。可視カラム集合（#836）の対象外。
+        // A separate axis that appears automatically only in search results. Outside the visible
+        // column set (#836).
         default_visible: false,
         resolved_role: None,
         hide_priority: Some(14),
     },
 ];
 
-/// 幅が足りないときに列を隠す順序（#1422）。値が小さいほど先に隠す。`None` は隠さない列
-/// （名前列）と未知 ID。残す優先度は 名前 ＞ 場所 ＞ 更新日時 ＞ サイズ ＞ 種類 ＞ 作成日時 ＞
-/// タグ ＞ 状態 ＞ ゾーン ＞ 撮影日時 ＞ 画像サイズ ＞ タイトル ＞ アーティスト ＞ アルバム ＞
-/// ページ数（#1385。メタデータ列は既定非表示で、出した利用者が狭いペインで先に手放してよい列）。
+/// The order in which columns are hidden when there is not enough width (#1422). The smaller the
+/// value, the earlier it is hidden. `None` is for a column that is never hidden (the Name column)
+/// and for an unknown ID. The priority of keeping is Name > Location > Modified > Size > Type >
+/// Created > Tags > Status > Zone > Date taken > Dimensions > Title > Artist > Album > Pages
+/// (#1385. The metadata columns are hidden by default, and a user who showed them can let them go
+/// first in a narrow pane).
 pub fn hide_priority(id: ColumnId) -> Option<u8> {
     column_def(id).and_then(|d| d.hide_priority)
 }
 
-/// ID から列定義を引く。未知 ID は `None`。
+/// Looks up a column definition by ID. `None` for an unknown ID.
 pub fn column_def(id: ColumnId) -> Option<&'static ColumnDef> {
     BUILTIN_COLUMNS.iter().find(|d| d.id == id)
 }
 
-/// トグル可能列 ↔ ヘッダーの列選択メニューのコマンド id（#836 / #1105 / #1317）。
+/// Toggleable column ↔ the command id of the header's column selection menu (#836 / #1105 /
+/// #1317).
 ///
-/// ヘッダーメニューはまだレジストリ非駆動で、項目を列ごとに手で並べている（#887 の「未対応」）。
-/// **`toggleable: true` にしただけでは列は出せない**——メニュー項目とコマンド分岐が無ければ、
-/// 利用者はその列を一生表示できない。対応をここへ 1 か所に集め、
-/// `every_toggleable_column_has_a_menu_command` が抜けを赤にする。
+/// The header menu is not yet driven by the registry, and its items are lined up by hand per
+/// column (the "not supported" of #887). **Setting `toggleable: true` alone does not make a
+/// column showable** — without a menu item and a command branch, the user can never show that
+/// column. The correspondence is gathered in this one place, and
+/// `every_toggleable_column_has_a_menu_command` turns a gap red.
 ///
-/// メニュー構築側（`main_window_actions`）はこの表を引いて項目を作る。コマンド分岐
-/// （`command_handler::view`）は `dispatch_commands!` がリテラル id を要求するため個別のままだが、
-/// そちらの抜けは `every_command_id_reaches_a_handler` が捕まえる。
+/// The menu-building side (`main_window_actions`) looks up this table to build the items. The
+/// command branch (`command_handler::view`) stays individual because `dispatch_commands!`
+/// requires literal ids, but a gap there is caught by `every_command_id_reaches_a_handler`.
 pub fn toggle_command_id(id: ColumnId) -> Option<usize> {
     use crate::presentation::components::menu;
     match id {
@@ -380,36 +433,40 @@ pub fn toggle_command_id(id: ColumnId) -> Option<usize> {
     }
 }
 
-/// config 文字列から列 ID を復元する（[`ColumnId::as_str`] の逆）。未知文字列は `None`。
+/// Restores a column ID from a config string (the inverse of [`ColumnId::as_str`]). `None` for an
+/// unknown string.
 pub fn column_by_config_str(s: &str) -> Option<ColumnId> {
     BUILTIN_COLUMNS.iter().find(|d| d.id.0 == s).map(|d| d.id)
 }
 
-/// レジストリ内での位置。未知 ID は `None`。
+/// The position within the registry. `None` for an unknown ID.
 ///
-/// 「今どの列がどの順で並んでいるか」を小さな値へ畳むために使う（支援技術へ公開する列要素の
-/// 同一性判定, #1223）。文字列 ID をそのまま比較すると割り当てが要るので、固定テーブルの
-/// 添字へ落とす。
+/// Used to fold "which columns are lined up now, in what order" into a small value (the identity
+/// check of the column elements exposed to assistive technology, #1223). Comparing string IDs
+/// as they are would need allocation, so it is reduced to an index into the fixed table.
 pub fn column_index(id: ColumnId) -> Option<usize> {
     BUILTIN_COLUMNS.iter().position(|d| d.id == id)
 }
 
-/// レジストリの列数。[`column_index`] が返し得る値の上限を知るために使う。
+/// The number of columns in the registry. Used to know the upper bound of the values
+/// [`column_index`] can return.
 pub fn column_count() -> usize {
     BUILTIN_COLUMNS.len()
 }
 
-/// レジストリに載っている**すべての**列の ID を定義順で返す。
+/// Returns the IDs of **all** columns in the registry, in definition order.
 ///
-/// [`toggleable_columns`] と違い、自動増減する場所列（#653）も含む。「この列だけが〜する」
-/// を検査するときの対照集合で、列を 1 つ足したら自動でその列も検査対象になる（列名を
-/// 手で並べた表だと、新しい列が静かに検査を迂回する）。
+/// Unlike [`toggleable_columns`], it also includes the automatically coming-and-going Location
+/// column (#653). It is the control set when checking "only this column does ...", and when one
+/// column is added that column automatically becomes a check target as well (with a table that
+/// lists column names by hand, a new column would silently bypass the check).
 pub fn all_columns() -> impl Iterator<Item = ColumnId> {
     BUILTIN_COLUMNS.iter().map(|d| d.id)
 }
 
-/// トグル可能な基本列の ID を正準順で返す（#836）。Name が先頭。ヘッダーの列選択メニューに
-/// 並ぶ集合であり、**既定の可視カラム集合ではない**（既定は [`default_columns`]）。
+/// Returns the IDs of the toggleable basic columns in canonical order (#836). Name is first. It is
+/// the set lined up in the header's column selection menu, and **not the default visible column
+/// set** (the default is [`default_columns`]).
 pub fn toggleable_columns() -> impl Iterator<Item = ColumnId> {
     BUILTIN_COLUMNS
         .iter()
@@ -417,11 +474,12 @@ pub fn toggleable_columns() -> impl Iterator<Item = ColumnId> {
         .map(|d| d.id)
 }
 
-/// 保存済み設定が無いフォルダーで最初に表示する列を正準順で返す（#1105）。
+/// Returns, in canonical order, the columns shown first in a folder with no saved settings
+/// (#1105).
 ///
-/// [`toggleable_columns`] から `default_visible` が偽の列（「状態」列）を除いた集合。トグル可否と
-/// 既定表示を分けているのは、1 アイテムごとの I/O を伴う列を「出せるが既定では出さない」に
-/// できるようにするため。
+/// The set of [`toggleable_columns`] minus the columns whose `default_visible` is false (the
+/// "Status" column). Toggleability and default display are separated so that a column involving
+/// I/O for every item can be made "showable but not shown by default".
 pub fn default_columns() -> impl Iterator<Item = ColumnId> {
     BUILTIN_COLUMNS
         .iter()
@@ -429,14 +487,16 @@ pub fn default_columns() -> impl Iterator<Item = ColumnId> {
         .map(|d| d.id)
 }
 
-/// 当該列の値を非同期ロール解決で埋めるか（#1105）。`Some(kind)` なら描画時にビュー側の
-/// 解決済みサイドテーブルから引き、可視のあいだだけ `kind` を投入する。
+/// Whether the value of this column is filled by asynchronous role resolution (#1105). With
+/// `Some(kind)`, drawing looks it up from the view's resolved side table, and `kind` is submitted
+/// only while the column is visible.
 pub fn resolved_role(id: ColumnId) -> Option<RoleKind> {
     column_def(id).and_then(|d| d.resolved_role)
 }
 
-/// メタデータ列（#1385）と、それが表す [`MetadataField`] の対応。`RoleKind::Metadata` の解決結果を
-/// 6 列へ配る側（`handle_role_resolved`）と [`metadata_field`] の単一ソース。
+/// The correspondence between the metadata columns (#1385) and the [`MetadataField`] each
+/// represents. The single source for the side that distributes the resolution result of
+/// `RoleKind::Metadata` to the 6 columns (`handle_role_resolved`) and for [`metadata_field`].
 pub const METADATA_COLUMNS: [(ColumnId, MetadataField); 6] = [
     (DATE_TAKEN, MetadataField::DateTaken),
     (DIMENSIONS, MetadataField::Dimensions),
@@ -446,7 +506,7 @@ pub const METADATA_COLUMNS: [(ColumnId, MetadataField); 6] = [
     (PAGES, MetadataField::PageCount),
 ];
 
-/// メタデータ列なら、それが表すフィールド。それ以外は `None`。
+/// For a metadata column, the field it represents. `None` otherwise.
 pub fn metadata_field(id: ColumnId) -> Option<MetadataField> {
     METADATA_COLUMNS
         .iter()
@@ -454,7 +514,8 @@ pub fn metadata_field(id: ColumnId) -> Option<MetadataField> {
         .map(|(_, f)| *f)
 }
 
-/// ソートロールに対応する列 ID（ソートインジケータ位置の決定に使う, #540）。無ければ `None`。
+/// The column ID corresponding to a sort role (used to decide the position of the sort indicator,
+/// #540). `None` if there is none.
 pub fn column_for_sort_role(role: SortRole) -> Option<ColumnId> {
     BUILTIN_COLUMNS
         .iter()
@@ -462,12 +523,13 @@ pub fn column_for_sort_role(role: SortRole) -> Option<ColumnId> {
         .map(|d| d.id)
 }
 
-/// 列のローカライズ済みヘッダーラベル。未知 ID は ID 文字列をそのまま返す。
+/// The localized header label of a column. For an unknown ID, returns the ID string as is.
 ///
-/// ラベルを**データ**（`label_key`）として持つため、`fl!` マクロ（リテラル専用・キー存在をコンパイル
-/// 時検査）ではなく動的解決の [`tr`](crate::infrastructure::i18n::tr) を使う。トレードオフとして、
-/// `label_key` に typo/欠落があってもビルドは通り、実行時に ID 文字列がそのまま表示される。列を追加
-/// する際は `assets/i18n/{en,ja}/nextfiler.ftl` に対応キーを必ず足すこと。
+/// Because the label is held as **data** (`label_key`), it uses the dynamically resolving
+/// [`tr`](crate::infrastructure::i18n::tr) rather than the `fl!` macro (literals only, key
+/// existence checked at compile time). As a trade-off, a typo or omission in `label_key` still
+/// builds, and the ID string is shown as is at run time. When adding a column, always add the
+/// corresponding key to `assets/i18n/{en,ja}/nextfiler.ftl`.
 pub fn column_label(id: ColumnId) -> String {
     match column_def(id) {
         Some(d) => crate::infrastructure::i18n::tr(d.label_key),
@@ -475,7 +537,8 @@ pub fn column_label(id: ColumnId) -> String {
     }
 }
 
-/// 行データ [`ItemRoles`] から当該列のセルテキストを取り出す。未知 ID は空文字。
+/// Takes out the cell text of this column from the row data [`ItemRoles`]. An empty string for an
+/// unknown ID.
 pub fn cell_text(id: ColumnId, roles: &ItemRoles) -> &str {
     match column_def(id) {
         Some(d) => (d.value)(roles),
@@ -483,17 +546,19 @@ pub fn cell_text(id: ColumnId, roles: &ItemRoles) -> &str {
     }
 }
 
-/// 列のクリックソートロール（#540）。ソート非対応（場所列 #653・状態列 #1105）や未知 ID は `None`。
+/// The click sort role of a column (#540). `None` for a column that does not support sorting (the
+/// Location column #653, the Status column #1105) and for an unknown ID.
 pub fn sort_role(id: ColumnId) -> Option<SortRole> {
     column_def(id).and_then(|d| d.sort_role)
 }
 
-/// 列の既定幅（96dpi 論理 px）。未知 ID は名前列相当の広めの既定へフォールバックする。
+/// The default width of a column (96dpi logical px). An unknown ID falls back to a wide default
+/// equivalent to the Name column.
 pub fn default_width(id: ColumnId) -> i32 {
     column_def(id).map(|d| d.default_width).unwrap_or(240)
 }
 
-/// 列のテキスト右寄せ属性。未知 ID は左寄せ。
+/// The right-alignment attribute of a column's text. Left-aligned for an unknown ID.
 pub fn right_aligned(id: ColumnId) -> bool {
     column_def(id).map(|d| d.right_aligned).unwrap_or(false)
 }
@@ -508,10 +573,14 @@ mod tests {
         for id in all_columns() {
             let p = hide_priority(id);
             if id == NAME {
-                assert_eq!(p, None, "名前列は隠さない");
+                assert_eq!(p, None, "the Name column is never hidden");
             } else {
-                let p = p.unwrap_or_else(|| panic!("{} に hide_priority が無い", id.as_str()));
-                assert!(seen.insert(p), "{} の優先度 {p} が重複", id.as_str());
+                let p = p.unwrap_or_else(|| panic!("{} has no hide_priority", id.as_str()));
+                assert!(
+                    seen.insert(p),
+                    "priority {p} of {} is duplicated",
+                    id.as_str()
+                );
             }
         }
     }
@@ -519,8 +588,8 @@ mod tests {
     #[test]
     fn hide_priority_orders_metadata_first_zone_next_and_location_last() {
         let p = |id| hide_priority(id).unwrap();
-        // メタデータ列（#1385）が最初に隠れる。中ではページ数 ＜ アルバム ＜ アーティスト ＜
-        // タイトル ＜ 画像サイズ ＜ 撮影日時。
+        // The metadata columns (#1385) are hidden first. Among them: Pages < Album < Artist <
+        // Title < Dimensions < Date taken.
         assert!(p(PAGES) < p(ALBUM) && p(ALBUM) < p(ARTIST) && p(ARTIST) < p(TITLE));
         assert!(p(TITLE) < p(DIMENSIONS) && p(DIMENSIONS) < p(DATE_TAKEN));
         assert!(p(DATE_TAKEN) < p(ZONE));
@@ -531,20 +600,21 @@ mod tests {
 
     #[test]
     fn config_str_roundtrips_all_builtins() {
-        // 全組み込み列が as_str → column_by_config_str で往復すること（config 永続化の安定性）。
+        // Every built-in column round-trips through as_str → column_by_config_str (stability of
+        // config persistence).
         for id in [
             NAME, SIZE, TYPE, MODIFIED, CREATED, STATUS, ZONE, TAGS, DATE_TAKEN, DIMENSIONS, TITLE,
             ARTIST, ALBUM, PAGES, LOCATION,
         ] {
             assert_eq!(column_by_config_str(id.as_str()), Some(id));
         }
-        // 安定文字列値を固定（変えると既存 config が読めなくなる）。
+        // Pin the stable string values (changing them makes existing configs unreadable).
         assert_eq!(NAME.as_str(), "name");
         assert_eq!(MODIFIED.as_str(), "modified");
         assert_eq!(CREATED.as_str(), "created");
         assert_eq!(STATUS.as_str(), "status");
         assert_eq!(ZONE.as_str(), "zone");
-        // メタデータ列（#1385）の config 文字列も固定。
+        // The config strings of the metadata columns (#1385) are pinned too.
         assert_eq!(DATE_TAKEN.as_str(), "date_taken");
         assert_eq!(DIMENSIONS.as_str(), "dimensions");
         assert_eq!(TITLE.as_str(), "title");
@@ -552,7 +622,7 @@ mod tests {
         assert_eq!(ALBUM.as_str(), "album");
         assert_eq!(PAGES.as_str(), "pages");
         assert_eq!(LOCATION.as_str(), "location");
-        // 未知・空・大文字は None。
+        // Unknown, empty and capitalized strings give None.
         assert_eq!(column_by_config_str("bogus"), None);
         assert_eq!(column_by_config_str(""), None);
         assert_eq!(column_by_config_str("Name"), None);
@@ -566,42 +636,51 @@ mod tests {
         ];
         let mut seen = Vec::new();
         for id in ids {
-            let index = column_index(id).expect("組み込み列は必ず引ける");
-            assert!(index < column_count(), "{id:?} の添字が範囲外");
-            assert!(!seen.contains(&index), "{id:?} の添字が他と衝突している");
+            let index = column_index(id).expect("a built-in column can always be looked up");
+            assert!(
+                index < column_count(),
+                "the index of {id:?} is out of range"
+            );
+            assert!(
+                !seen.contains(&index),
+                "the index of {id:?} collides with another"
+            );
             seen.push(index);
         }
-        // 全列を数え上げている（レジストリへ列を足したらこのテストも足す）。
+        // Every column is enumerated (when a column is added to the registry, add it to this test
+        // too).
         assert_eq!(seen.len(), column_count());
         assert_eq!(column_index(ColumnId("bogus")), None);
     }
 
-    /// トグル可能列には必ずメニューのコマンド id がある（#1317）。
+    /// A toggleable column always has a menu command id (#1317).
     ///
-    /// `toggleable: true` にしただけでは列は出せない——ヘッダーメニューの項目とコマンド分岐が
-    /// 無ければ、利用者はその列を一生表示できない。レジストリへ 1 行足しただけで満足すると
-    /// 「定義はあるのに出せない列」が静かに増えるので、ここで赤にする。
+    /// Setting `toggleable: true` alone does not make a column showable — without a header menu
+    /// item and a command branch, the user can never show that column. If one were satisfied with
+    /// just adding a line to the registry, "columns that are defined but cannot be shown" would
+    /// silently increase, so this turns it red.
     #[test]
     fn every_toggleable_column_has_a_menu_command() {
         let mut seen = Vec::new();
         for id in toggleable_columns() {
-            let cmd = toggle_command_id(id)
-                .unwrap_or_else(|| panic!("{id:?} にメニューのコマンド id が無い"));
+            let cmd =
+                toggle_command_id(id).unwrap_or_else(|| panic!("{id:?} has no menu command id"));
             assert!(
                 !seen.contains(&cmd),
-                "{id:?} のコマンド id が他の列と衝突している"
+                "the command id of {id:?} collides with another column"
             );
             seen.push(cmd);
         }
-        // トグルできない列（場所列）はコマンドを持たない。
+        // A column that cannot be toggled (the Location column) has no command.
         assert_eq!(toggle_command_id(LOCATION), None);
         assert_eq!(toggle_command_id(ColumnId("bogus")), None);
     }
 
     #[test]
     fn toggleable_columns_are_canonical_base_set() {
-        // トグル可能列は Name→Size→Type→Modified→Created→Status→Zone→Tags→メタデータ 6 列の
-        // 正準順、場所列は含まない（#836 / #653 / #1317 / #1500 / #1373 / #1385）。
+        // The toggleable columns are in the canonical order Name→Size→Type→Modified→Created→
+        // Status→Zone→Tags→the 6 metadata columns, and exclude the Location column (#836 / #653 /
+        // #1317 / #1500 / #1373 / #1385).
         let cols: Vec<ColumnId> = toggleable_columns().collect();
         assert_eq!(
             cols,
@@ -613,10 +692,11 @@ mod tests {
         assert!(!cols.contains(&LOCATION));
     }
 
-    /// 既定表示はトグル可能列より狭い。「状態」列（#1105）は 1 アイテムごとの I/O を伴うため、
-    /// 「ゾーン」列（#1373）も同じく 1 アイテムごとの I/O を伴うため、「タグ」列（#1317）は
-    /// タグを使っていなければ空列にしかならないため、「作成日時」列（#1500）は供給する FS が
-    /// 限られるため、メニューには並ぶが最初は出ない。
+    /// The default display is narrower than the toggleable columns. The "Status" column (#1105)
+    /// involves I/O for every item, the "Zone" column (#1373) likewise involves I/O for every
+    /// item, the "Tags" column (#1317) would only be an empty column if no tags are used, and the
+    /// "Created" column (#1500) is supplied by only a limited set of FSes, so they are lined up in
+    /// the menu but not shown at first.
     #[test]
     fn default_columns_exclude_the_optional_columns() {
         let defaults: Vec<ColumnId> = default_columns().collect();
@@ -628,12 +708,12 @@ mod tests {
             assert!(toggleable.contains(&hidden), "{hidden:?}");
             assert!(!defaults.contains(&hidden), "{hidden:?}");
         }
-        // 既定集合はトグル可能列の部分集合で、正準順も保つ。
+        // The default set is a subset of the toggleable columns and also keeps the canonical order.
         assert!(defaults.iter().all(|c| toggleable.contains(c)));
     }
 
-    /// 非同期解決の対象列は「状態」「ゾーン」とメタデータ 6 列だけ。他の列は `ItemRoles` から
-    /// 同期で値が引ける。
+    /// The columns resolved asynchronously are only "Status", "Zone" and the 6 metadata columns.
+    /// The other columns get their values synchronously from `ItemRoles`.
     #[test]
     fn only_the_status_zone_and_metadata_columns_are_resolved_asynchronously() {
         assert_eq!(resolved_role(STATUS), Some(RoleKind::SyncStatus));
@@ -641,14 +721,16 @@ mod tests {
         for (id, _) in METADATA_COLUMNS {
             assert_eq!(resolved_role(id), Some(RoleKind::Metadata), "{id:?}");
         }
-        // タグ（#1317）は供給元が FS の外だが、値はメモリ上のストアから同期で引ける
-        // （`RowDecorator` が `ItemRoles` へ埋める）ので非同期解決の経路は通らない。
+        // Tags (#1317) have their source outside the FS, but the value can be obtained
+        // synchronously from the in-memory store (`RowDecorator` fills it into `ItemRoles`), so
+        // they do not go through the asynchronous resolution route.
         for id in [NAME, SIZE, TYPE, MODIFIED, CREATED, TAGS, LOCATION] {
             assert_eq!(resolved_role(id), None, "{id:?}");
         }
     }
 
-    /// 「ゾーン」列は既定非表示で、トグル可能列に入り、非同期解決ロールを持つ（#1373）。
+    /// The "Zone" column is hidden by default, is among the toggleable columns, and has an
+    /// asynchronous resolution role (#1373).
     #[test]
     fn zone_column_is_toggleable_hidden_by_default_and_resolved_asynchronously() {
         assert_eq!(resolved_role(ZONE), Some(RoleKind::ZoneId));
@@ -656,7 +738,8 @@ mod tests {
         assert!(toggleable_columns().collect::<Vec<_>>().contains(&ZONE));
     }
 
-    /// 非同期解決の列は `value` を使わない。誤って行データを引かないよう空文字であること。
+    /// A column resolved asynchronously does not use `value`. It must be an empty string so that
+    /// row data is not looked up by mistake.
     #[test]
     fn resolved_columns_supply_no_synchronous_text() {
         let roles = ItemRoles {
@@ -671,8 +754,8 @@ mod tests {
         }
     }
 
-    /// メタデータ列の表（#1385）: 6 列がそれぞれ別のフィールドに対応し、フィールド全種を覆う。
-    /// ページ数だけが右寄せ。
+    /// The table of metadata columns (#1385): each of the 6 columns corresponds to a different
+    /// field, and together they cover every kind of field. Only the page count is right-aligned.
     #[test]
     fn metadata_columns_map_one_to_one_onto_fields() {
         let mut fields: Vec<MetadataField> = METADATA_COLUMNS.iter().map(|(_, f)| *f).collect();
@@ -688,9 +771,10 @@ mod tests {
         assert_eq!(metadata_field(ZONE), None);
     }
 
-    /// 6 列のラベルキーが en/ja 双方の ftl に定義されていること（#1385）。ラベルは動的キー解決
-    /// （`tr`）で、テストの i18n ローダーは未初期化＝ID をそのまま返すため、解決結果では欠落を
-    /// 検出できない。ftl 本文を直接見る。
+    /// The label keys of the 6 columns are defined in both the en and ja ftl (#1385). Labels use
+    /// dynamic key resolution (`tr`), and the test's i18n loader is uninitialized, i.e. it returns
+    /// the ID as is, so a missing key cannot be detected from the resolved result. Look at the ftl
+    /// body directly.
     #[test]
     fn metadata_column_labels_exist_in_both_catalogs() {
         const EN: &str = include_str!("../../../assets/i18n/en/nextfiler.ftl");
@@ -700,7 +784,7 @@ mod tests {
             for (name, catalog) in [("en", EN), ("ja", JA)] {
                 assert!(
                     catalog.lines().any(|l| l.starts_with(&format!("{key} ="))),
-                    "{name} に {key} が無い"
+                    "{key} is missing from {name}"
                 );
             }
         }
@@ -708,8 +792,9 @@ mod tests {
 
     #[test]
     fn sort_role_maps_columns_and_location_is_unsortable() {
-        // 場所列（#653）・状態列（#1105）・ゾーン列（#1373）・タグ列（#1317）はソートロールを
-        // 持たない。他 5 列は対応ロールを返す。メタデータ 6 列は `metadata_columns_are_sortable`。
+        // The Location column (#653), the Status column (#1105), the Zone column (#1373) and the
+        // Tags column (#1317) have no sort role. The other 5 columns return the corresponding
+        // role. The 6 metadata columns are covered by `metadata_columns_are_sortable`.
         assert_eq!(sort_role(LOCATION), None);
         assert_eq!(sort_role(STATUS), None);
         assert_eq!(sort_role(ZONE), None);
@@ -721,8 +806,9 @@ mod tests {
         assert_eq!(sort_role(CREATED), Some(SortRole::CreatedTime));
     }
 
-    /// メタデータ 6 列（#1385）は列ごとに別の `SortRole::Metadata(field)` を持ち、ロールから
-    /// 列へ引き戻せる（ソートインジケータの位置・ヘッダークリックの往復）。
+    /// The 6 metadata columns (#1385) each have a different `SortRole::Metadata(field)`, and can
+    /// be traced from the role back to the column (the position of the sort indicator, and the
+    /// round trip of a header click).
     #[test]
     fn metadata_columns_are_sortable() {
         let mut roles = Vec::new();
@@ -734,7 +820,7 @@ mod tests {
         }
         for (i, a) in roles.iter().enumerate() {
             for b in &roles[i + 1..] {
-                assert_ne!(a, b, "列ごとに別のロール");
+                assert_ne!(a, b, "a different role per column");
             }
         }
     }
@@ -768,7 +854,8 @@ mod tests {
         assert_eq!(cell_text(SIZE, &roles), "1,234");
         assert_eq!(cell_text(TYPE, &roles), "TXT");
         assert_eq!(cell_text(MODIFIED, &roles), "2026/05/30 12:00");
-        // 更新日時と取り違えていないこと（同じ書式なので値を変えて区別する）。
+        // It must not be mixed up with the modified time (the format is the same, so the values
+        // are made different to tell them apart).
         assert_eq!(cell_text(CREATED, &roles), "2026/01/02 09:30");
         assert_eq!(cell_text(LOCATION, &roles), "reports\\2024");
     }

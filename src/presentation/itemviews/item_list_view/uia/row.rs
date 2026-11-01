@@ -1,29 +1,33 @@
-//! 行（一覧の項目 / ツリーのノード）のプロバイダー（#1223）。
+//! The provider of a row (an item of the file list / a node of the tree) (#1223).
 //!
-//! `ViewState` は持たず、HWND・表示順インデックス・生成時の並びの世代だけを握る。数万件のうち
-//! UIA が要求した行のぶんだけ作られ、クライアントが手放した時点で消える
-//! （[`uia`](super) モジュール冒頭「遅延生成」）。
+//! It does not hold a `ViewState`; it holds only the HWND, the display index and the order
+//! generation from creation. Out of tens of thousands, only the rows UIA requested are created,
+//! and they disappear as soon as the client lets go (see "Lazy creation" at the top of the
+//! [`uia`](super) module).
 //!
-//! | パターン | 意味 | 条件 |
+//! | Pattern | Meaning | Condition |
 //! | --- | --- | --- |
-//! | SelectionItem | 選択・選択への追加／除外 | 常時 |
-//! | Invoke | 開く（フォルダーは進入、ファイルは実行） | 常時 |
-//! | ScrollItem | 画面内へスクロール | 常時 |
-//! | ExpandCollapse | 展開・折りたたみ | ツリーの展開し得るノード |
-//! | Toggle | 操作対象チェック（#480） | 一覧（List / Grid）の `..` 以外 |
+//! | SelectionItem | select, add to / remove from the selection | always |
+//! | Invoke | open (enter a folder, execute a file) | always |
+//! | ScrollItem | scroll into view | always |
+//! | ExpandCollapse | expand / collapse | an expandable node of the tree |
+//! | Toggle | operation-target check (#480) | anything but `..` in the file list (List / Grid) |
 //!
-//! 操作はすべて**利用者の操作と同じ経路**へ流す。展開はキー操作と同じ
-//! [`input::on_tree_toggle`] を通し（子が未ロードなら遅延ロードが要るため、可視状態だけを変える
-//! `expand_node` では中身が空のまま開く）、実行は Enter と同じ `ILVN_ITEM_ACTIVATED` を親へ送り、
-//! チェックは [`ItemListController::on_toggle_check`] を通す（`SelectionManager` を直接触ると
-//! `..` の保護規約を迂回する）。選択は [`ItemListController::on_accessible_select`] を通し、
-//! 一覧ではクリックと同じくチェックも連動させる（#2231。直接触るとハイライトだけが動き、
-//! 反転表示されているのに操作対象にならない）。
+//! Every operation is routed through **the same route as a user operation**. Expanding goes
+//! through the same [`input::on_tree_toggle`] as the key operation (when the children are not
+//! loaded yet, lazy loading is needed, so `expand_node`, which only changes the visible state,
+//! would open with empty contents); executing sends the same `ILVN_ITEM_ACTIVATED` as Enter to
+//! the parent; checking goes through [`ItemListController::on_toggle_check`] (touching
+//! `SelectionManager` directly would bypass the protection convention for `..`). Selection goes
+//! through [`ItemListController::on_accessible_select`], and in the file list the checks are
+//! linked as with a click (#2231. Touching it directly would move only the highlight, and a row
+//! that is highlighted would not become an operation target).
 //!
-//! 公開した契約と操作も食い違わせない。ツリーはルートが `CanSelectMultiple = false` を返すので、
-//! 結果が単独選択に収まらない要求（他のノードが選ばれている状態の `AddToSelection`）は
-//! `UIA_E_INVALIDOPERATION` で断る。判定は MSAA `accSelect` と共有する
-//! [`ViewMode::accepts_accessible_select`]（#2238）。
+//! The exposed contract and the operations must not diverge either. In the tree the root returns
+//! `CanSelectMultiple = false`, so a request whose result would not fit a single selection
+//! (`AddToSelection` while another node is selected) is refused with `UIA_E_INVALIDOPERATION`.
+//! The decision is [`ViewMode::accepts_accessible_select`], shared with MSAA `accSelect`
+//! (#2238).
 
 use super::*;
 use crate::presentation::itemviews::controller::AccessibleSelect;
@@ -43,7 +47,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{IUnknown, implement};
 
-/// 表示順 `index` の行 1 つに対応する UIA プロバイダー。
+/// The UIA provider corresponding to one row at display index `index`.
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -70,17 +74,18 @@ impl RowProvider {
 }
 
 impl RowProvider_Impl {
-    /// この行を指す [`Element`]。
+    /// The [`Element`] that points at this row.
     fn element(&self) -> Element {
         Element::Row(self.index)
     }
 
-    /// `ViewState` を読んで `f` を適用する。
+    /// Reads the `ViewState` and applies `f`.
     ///
-    /// ビューが既に無い場合と、**並びが作成時から変わっている**場合は
-    /// `UIA_E_ELEMENTNOTAVAILABLE`。クライアントはこのプロバイダーを並べ替え・フィルター・
-    /// 差し替えを跨いで握り続けるが、表示順インデックスの指す先はそこで変わる。素通しすると
-    /// 「同じ要素」のつもりで別の項目を読み・選択し・**別のファイルを開く**（#1223 レビュー）。
+    /// When the view no longer exists, and when **the order has changed since creation**, it is
+    /// `UIA_E_ELEMENTNOTAVAILABLE`. A client keeps holding this provider across sorts, filters and
+    /// swaps, but what a display index points at changes there. Passing straight through would
+    /// read and select a different item and **open a different file**, all meant as "the same
+    /// element" (#1223 review).
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -88,11 +93,11 @@ impl RowProvider_Impl {
         with_generation(self.hwnd, self.element(), self.generation, f)
     }
 
-    /// 行が今も存在することを確かめてから `f` を適用する。
+    /// Checks that the row still exists, then applies `f`.
     ///
-    /// 世代が同じでも件数だけが減ることはある（`set_count` は世代を進めるので実際には
-    /// 前段で弾かれるが、範囲チェックを外すと `SelectionManager` を範囲外の index で操作する
-    /// 経路が残る）。
+    /// Even with the same generation, only the count can shrink (`set_count` advances the
+    /// generation so it is actually rejected earlier, but if the range check were removed, a
+    /// route would remain that operates `SelectionManager` with an out-of-range index).
     fn with_live_row<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -106,14 +111,15 @@ impl RowProvider_Impl {
         })
     }
 
-    /// 支援技術からの選択要求を、利用者のクリックと同じ
-    /// [`ItemListController::on_accessible_select`] へ流す（#2231）。`SelectionManager` を直接
-    /// 触るとハイライトだけが動き、チェック（操作対象）が連動しない。ツリーはチェックを持たない
-    /// ので連動させない。呼び出し元は [`Self::with_live_row`] で行の生存を確かめていること。
+    /// Routes a selection request from assistive technology to the same
+    /// [`ItemListController::on_accessible_select`] as a user's click (#2231). Touching
+    /// `SelectionManager` directly would move only the highlight, and the checks (operation
+    /// targets) would not be linked. The tree has no checks, so they are not linked. The caller
+    /// must have confirmed the row is alive with [`Self::with_live_row`].
     ///
-    /// ツリーは選択が常に 1 つ（ルートの `CanSelectMultiple` も偽）なので、結果が単独選択に
-    /// 収まらない要求は `UIA_E_INVALIDOPERATION` で断る。判定は MSAA `accSelect` と同じ述語
-    /// （#2238）。
+    /// The tree always has exactly one selection (the root's `CanSelectMultiple` is false too), so
+    /// a request whose result would not fit a single selection is refused with
+    /// `UIA_E_INVALIDOPERATION`. The decision is the same predicate as MSAA `accSelect` (#2238).
     fn apply_select(
         &self,
         state: &mut ViewState,
@@ -139,10 +145,11 @@ impl RowProvider_Impl {
         Ok(())
     }
 
-    /// この行がチェック対象にできない保護行（`..`）か。
+    /// Whether this row is a protected row (`..`) that cannot be made a check target.
     ///
-    /// 判定は利用者操作と同じ [`ItemListController`] の規約を使う。ここで別に書くと、規約が
-    /// 変わったときに支援技術の経路だけ取り残される。
+    /// The decision uses the same convention of [`ItemListController`] as a user operation. If it
+    /// were written separately here, only the assistive technology route would be left stale when
+    /// the convention changes.
     fn is_protected_row(&self) -> windows::core::Result<bool> {
         let index = self.index;
         self.with_state(|state| {
@@ -152,7 +159,7 @@ impl RowProvider_Impl {
         })
     }
 
-    /// 展開状態。ツリー以外・展開し得ないノードは `LeafNode`。
+    /// The expand state. Outside the tree, and for nodes that cannot expand, `LeafNode`.
     fn expand_state(&self) -> windows::core::Result<ExpandCollapseState> {
         let index = self.index;
         self.with_state(|state| {
@@ -167,10 +174,10 @@ impl RowProvider_Impl {
         })
     }
 
-    /// 展開状態を `expanded` へ揃える。既にその状態なら何もしない。
+    /// Aligns the expand state to `expanded`. If it is already in that state, nothing is done.
     ///
-    /// 選択は動かさない（`select = false`）。UIA の Expand / Collapse は「開く／閉じる」だけを
-    /// 意味し、ナビゲーションを伴わない。トグル glyph のクリックと同じ扱いにする。
+    /// The selection is not moved (`select = false`). UIA's Expand / Collapse mean only "open /
+    /// close" and involve no navigation. It is treated the same as a click on the toggle glyph.
     fn set_expanded(&self, expanded: bool) -> windows::core::Result<()> {
         let hwnd = self.hwnd;
         let index = self.index;
@@ -191,15 +198,15 @@ impl RowProvider_Impl {
         if !changed {
             return Ok(());
         }
-        // 借用を手放してから親へ同期送信する（親はこのビューを読み返す）。展開で子が未ロードなら
-        // ここで遅延ロードが走る。
+        // Release the borrow, then send synchronously to the parent (the parent reads this view
+        // back). If expanding finds the children not loaded yet, lazy loading runs here.
         notify_expand_if_pending(hwnd);
         notify_tree_expansion_changed_if_pending(hwnd);
         notify_viewport_changed(hwnd);
         Ok(())
     }
 
-    /// 選択変更を反映して再描画する。
+    /// Reflects the selection change and repaints.
     fn invalidate(&self) {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
@@ -207,7 +214,7 @@ impl RowProvider_Impl {
     }
 }
 
-/// 「その操作はこの要素では成り立たない」を表す HRESULT。
+/// The HRESULT that says "that operation does not hold for this element".
 fn invalid_operation() -> windows::core::Error {
     windows::core::Error::from(windows::core::HRESULT(UIA_E_INVALIDOPERATION as i32))
 }
@@ -222,12 +229,14 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
             UIA_SelectionItemPatternId => Ok(self.to_interface::<ISelectionItemProvider>().into()),
             UIA_InvokePatternId => Ok(self.to_interface::<IInvokeProvider>().into()),
             UIA_ScrollItemPatternId => Ok(self.to_interface::<IScrollItemProvider>().into()),
-            // 展開し得ないノードで名乗ると「開けば中身がある」と誤解される。
+            // Claiming it on a node that cannot expand would be misread as "opening it reveals
+            // contents".
             UIA_ExpandCollapsePatternId if self.expand_state()? != ExpandCollapseState_LeafNode => {
                 Ok(self.to_interface::<IExpandCollapseProvider>().into())
             }
-            // チェックボックスはツリーには無い（一覧の操作対象集合, #480）。`..` は利用者操作でも
-            // チェックできないので、支援技術にも「できる」と言わない。
+            // The tree has no checkboxes (the operation-target set of the file list, #480). `..`
+            // cannot be checked by a user operation either, so assistive technology is not told
+            // "it can" either.
             UIA_TogglePatternId
                 if self.with_state(|s| Ok(s.mode != ViewMode::Tree))?
                     && !self.is_protected_row()? =>
@@ -244,14 +253,16 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
         let element = self.element();
         self.with_state(|state| {
             Ok(match propertyid {
-                // 支援技術へ渡すのも**画面に出ている綴り**（#1987）。名前セル
-                // （`cell::text` → `effective_cell_text`）が既に開いた綴りを返すので、
-                // ここを実名のままにすると同じ項目が行と名前セルで別の文字列を名乗る。
+                // What is handed to assistive technology is also **the spelling shown on screen**
+                // (#1987). The Name cell (`cell::text` → `effective_cell_text`) already returns
+                // the spelled-out form, so leaving the real name here would make the same item
+                // claim different strings in the row and in the Name cell.
                 UIA_NamePropertyId => {
                     variant_string(&super::super::display_name(&roles_at(state, index)?))
                 }
-                // セルの無いモードでは、MSAA の accDescription と同じ内容をここへ載せる
-                // （List はセルが同じ値を持つので載せない, [`model::wants_full_description`]）。
+                // In a mode without cells, the same content as MSAA's accDescription is put here
+                // (List is not given it because its cells hold the same values,
+                // [`model::wants_full_description`]).
                 UIA_FullDescriptionPropertyId if model::wants_full_description(state.mode) => {
                     let roles = roles_at(state, index)?;
                     let separator = crate::fl!("acc-detail-separator");
@@ -260,7 +271,7 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
                         &separator,
                     ))
                 }
-                // ツリーの階層（1 始まり）。支援技術が「レベル 3」と読み上げる。
+                // The tree depth (1-based). Assistive technology reads it aloud as "level 3".
                 UIA_LevelPropertyId if state.mode == ViewMode::Tree => {
                     variant_i4(roles_at(state, index)?.level as i32 + 1)
                 }
@@ -269,7 +280,7 @@ impl IRawElementProviderSimple_Impl for RowProvider_Impl {
         })
     }
 
-    /// 行はウィンドウを持たない。ホストプロバイダーはルートだけが返す。
+    /// A row has no window. Only the root returns a host provider.
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
         Err(no_value())
     }
@@ -281,7 +292,8 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
         let element = self.element();
-        // `Shape` はビューのグループ行構成を借りるので、走査も借用の中で済ませる。
+        // `Shape` borrows the view's group row layout, so the walk is also finished inside the
+        // borrow.
         let target = self.with_state(|state| {
             model::navigate(&shape_of(state), element, direction).ok_or_else(no_value)
         })?;
@@ -308,7 +320,7 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    /// キーボードフォーカスをこの行へ移す。ビュー自身のフォーカスも取る。
+    /// Moves the keyboard focus to this row. The view itself takes the focus too.
     fn SetFocus(&self) -> windows::core::Result<()> {
         let index = self.index;
         self.with_live_row(|state| {
@@ -328,26 +340,29 @@ impl IRawElementProviderFragment_Impl for RowProvider_Impl {
 }
 
 impl ISelectionItemProvider_Impl for RowProvider_Impl {
-    /// この行だけを選択する（他は解除）。無修飾クリック相当で、チェックは変えない。
+    /// Selects only this row (the others are deselected). Equivalent to an unmodified click, and
+    /// does not change the checks.
     fn Select(&self) -> windows::core::Result<()> {
         self.with_live_row(|state| self.apply_select(state, AccessibleSelect::Take))?;
         self.invalidate();
         Ok(())
     }
 
-    /// 既存の選択を保ったまま加える（Ctrl クリック相当）。一覧ではハイライト中の行をすべて
-    /// チェックする（既に選ばれている行なら何も変えない）。
+    /// Adds to the selection while keeping the existing one (equivalent to a Ctrl+click). In the
+    /// file list, all highlighted rows are checked (if the row is already selected, nothing is
+    /// changed).
     ///
-    /// ツリーでは、他の項目が選ばれている状態なら [`Self::apply_select`] が
-    /// `UIA_E_INVALIDOPERATION` で断る（自分だけが選ばれている／何も選ばれていないなら、
-    /// 結果が単独選択に一致するので受け付ける）。
+    /// In the tree, if another item is selected, [`Self::apply_select`] refuses with
+    /// `UIA_E_INVALIDOPERATION` (if only this row is selected / nothing is selected, the result
+    /// matches a single selection so it is accepted).
     fn AddToSelection(&self) -> windows::core::Result<()> {
         self.with_live_row(|state| self.apply_select(state, AccessibleSelect::Add))?;
         self.invalidate();
         Ok(())
     }
 
-    /// 選択から外す（Ctrl クリックでの解除相当）。一覧ではチェックも外す。
+    /// Removes from the selection (equivalent to deselecting with a Ctrl+click). In the file list
+    /// the check is removed too.
     fn RemoveFromSelection(&self) -> windows::core::Result<()> {
         self.with_live_row(|state| self.apply_select(state, AccessibleSelect::Remove))?;
         self.invalidate();
@@ -379,7 +394,8 @@ impl IExpandCollapseProvider_Impl for RowProvider_Impl {
 }
 
 impl IInvokeProvider_Impl for RowProvider_Impl {
-    /// 既定の操作は「開く」。フォーカスを移してから、Enter と同じ活性化通知を親へ送る。
+    /// The default operation is "open". After moving the focus, it sends the same activation
+    /// notification as Enter to the parent.
     fn Invoke(&self) -> windows::core::Result<()> {
         let hwnd = self.hwnd;
         let index = self.index;
@@ -387,7 +403,8 @@ impl IInvokeProvider_Impl for RowProvider_Impl {
             state.selection.select_single(index);
             Ok(())
         })?;
-        // 借用を手放してから親へ同期送信する（親はこのビューを読み返す）。
+        // Release the borrow, then send synchronously to the parent (the parent reads this view
+        // back).
         notify_activated(hwnd);
         Ok(())
     }
@@ -402,7 +419,8 @@ impl IScrollItemProvider_Impl for RowProvider_Impl {
             state.layouter.set_scroll_offset(offset);
             Ok(())
         })?;
-        // 借用を手放してから描画・スクロールバー同期を行う（hover の hit-test でビューを読み返す）。
+        // Release the borrow, then do the painting and the scroll bar sync (the hover hit-test
+        // reads this view back).
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return Err(element_not_available());
         };
@@ -412,11 +430,12 @@ impl IScrollItemProvider_Impl for RowProvider_Impl {
 }
 
 impl IToggleProvider_Impl for RowProvider_Impl {
-    /// ファイル操作の対象集合（#480 のチェックボックス）を反転する。
+    /// Flips the file-operation target set (the checkbox of #480).
     ///
-    /// `SelectionManager` を直接触らず、利用者操作と同じ [`ItemListController::on_toggle_check`]
-    /// を通す。あちらが持つ `..` の保護規約を迂回すると、支援技術からだけ親フォルダーを操作対象に
-    /// でき、以後のコマンドの対象へ混ざる（#1223 レビュー）。
+    /// It does not touch `SelectionManager` directly and goes through the same
+    /// [`ItemListController::on_toggle_check`] as a user operation. Bypassing the protection
+    /// convention for `..` that lives there would let only assistive technology make the parent
+    /// folder an operation target, mixing it into the targets of later commands (#1223 review).
     fn Toggle(&self) -> windows::core::Result<()> {
         let index = self.index;
         self.with_live_row(|state| {

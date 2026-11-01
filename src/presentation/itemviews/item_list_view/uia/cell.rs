@@ -1,12 +1,13 @@
-//! 列セル（詳細表示の 1 マス）のプロバイダー（#1223）。
+//! The provider of a column cell (one square of the Details view) (#1223).
 //!
-//! MSAA では種類・サイズ・更新日時を 1 本の文字列へ連結して行の説明にしていた（`accDescription`）。
-//! UIA では 1 マスずつを要素として出すので、支援技術は「サイズ列は 12 KB」と列を指して読める。
-//! そのために [`ITableItemProvider::GetColumnHeaderItems`] が
-//! [`Element::HeaderItem`] を返し、値と列名が結び付く。
+//! In MSAA, the type, size and modified time were joined into one string and used as the row's
+//! description (`accDescription`). UIA exposes each square as an element, so assistive technology
+//! can read by pointing at the column, as in "the Size column is 12 KB". For that,
+//! [`ITableItemProvider::GetColumnHeaderItems`] returns [`Element::HeaderItem`], and the value and
+//! the column name are tied together.
 //!
-//! セルはフォーカスも選択も持たない。値を読ませるだけの要素なので Value パターン（読み取り専用）
-//! だけを公開する。
+//! A cell has neither focus nor selection. It is an element that only has its value read, so only
+//! the Value pattern (read-only) is exposed.
 
 use super::*;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -20,7 +21,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{BSTR, IUnknown, implement};
 
-/// 行 `row` の `column` 列目のセル。
+/// The cell at column `column` of row `row`.
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -47,7 +48,7 @@ impl CellProvider {
 }
 
 impl CellProvider_Impl {
-    /// このセルを指す [`Element`]。
+    /// The [`Element`] that points at this cell.
     fn element(&self) -> Element {
         Element::Cell {
             row: self.row,
@@ -55,11 +56,12 @@ impl CellProvider_Impl {
         }
     }
 
-    /// `ViewState` を読んで `f` を適用する。
+    /// Reads the `ViewState` and applies `f`.
     ///
-    /// ビューが既に無い場合と、**並びまたは列構成が作成時から変わっている**場合は
-    /// `UIA_E_ELEMENTNOTAVAILABLE`。セルは行と列の両方で自分を指すため、どちらが動いても
-    /// 指す先が変わる（行と同じ規約。[`row`](super::row) を参照）。
+    /// When the view no longer exists, and when **the order or the column layout has changed since
+    /// creation**, it is `UIA_E_ELEMENTNOTAVAILABLE`. A cell points at itself by both row and
+    /// column, so what it points at changes whichever moves (the same convention as a row; see
+    /// [`row`](super::row)).
     fn with_state<R>(
         &self,
         f: impl FnOnce(&mut ViewState) -> windows::core::Result<R>,
@@ -67,10 +69,11 @@ impl CellProvider_Impl {
         with_generation(self.hwnd, self.element(), self.generation, f)
     }
 
-    /// このセルに実際に描かれているテキスト。
+    /// The text actually drawn in this cell.
     ///
-    /// 値が非同期解決で埋まる列（「状態」列 #1105）は描画と同じくビュー側のサイドテーブルから
-    /// 引く。未解決なら空文字で、描画されているものと食い違わせない。
+    /// For a column whose value is filled by asynchronous resolution (the "Status" column, #1105),
+    /// it is looked up from the view-side side table, the same as when drawing. If unresolved, it
+    /// is the empty string, so as not to diverge from what is drawn.
     fn text(&self) -> windows::core::Result<String> {
         let row = self.row;
         let column = self.column;
@@ -104,8 +107,8 @@ impl IRawElementProviderSimple_Impl for CellProvider_Impl {
     }
 
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
-        // 名前と値は同じセルテキスト。Name しか読まないクライアントと Value を読む
-        // クライアントの両方が同じ内容を得るようにする。
+        // The name and the value are the same cell text, so that both clients that read only Name
+        // and clients that read Value get the same content.
         if propertyid == UIA_NamePropertyId {
             return Ok(variant_string(&self.text()?));
         }
@@ -125,7 +128,8 @@ impl IRawElementProviderFragment_Impl for CellProvider_Impl {
         direction: NavigateDirection,
     ) -> windows::core::Result<IRawElementProviderFragment> {
         let element = self.element();
-        // `Shape` はビューのグループ行構成を借りるので、走査も借用の中で済ませる。
+        // `Shape` borrows the view's group row layout, so the walk is also finished inside the
+        // borrow.
         let target = self.with_state(|state| {
             model::navigate(&shape_of(state), element, direction).ok_or_else(no_value)
         })?;
@@ -152,7 +156,8 @@ impl IRawElementProviderFragment_Impl for CellProvider_Impl {
         Ok(std::ptr::null_mut())
     }
 
-    /// セルはフォーカスを受け取れない（`IsKeyboardFocusable` も偽）。行がフォーカスの単位。
+    /// A cell cannot receive the focus (`IsKeyboardFocusable` is false too). The row is the unit of
+    /// focus.
     fn SetFocus(&self) -> windows::core::Result<()> {
         Err(no_value())
     }
@@ -171,7 +176,7 @@ impl IGridItemProvider_Impl for CellProvider_Impl {
         Ok(self.column as i32)
     }
 
-    /// セルの結合は無い。
+    /// There is no cell merging.
     fn RowSpan(&self) -> windows::core::Result<i32> {
         Ok(1)
     }
@@ -186,12 +191,13 @@ impl IGridItemProvider_Impl for CellProvider_Impl {
 }
 
 impl ITableItemProvider_Impl for CellProvider_Impl {
-    /// 行ヘッダーは持たない（[`root`](super::root) の `GetRowHeaders` と対）。
+    /// There are no row headers (paired with `GetRowHeaders` of [`root`](super::root)).
     fn GetRowHeaderItems(&self) -> windows::core::Result<*mut SAFEARRAY> {
         provider_array(&[])
     }
 
-    /// このセルが属する列のヘッダー項目。これが空だと値だけが読み上げられ、どの列か分からない。
+    /// The header item of the column this cell belongs to. If this is empty, only the value is
+    /// read aloud and it is unclear which column it is.
     fn GetColumnHeaderItems(&self) -> windows::core::Result<*mut SAFEARRAY> {
         let header = simple_for(self.hwnd, Element::HeaderItem(self.column))?;
         provider_array(&[header])
@@ -199,7 +205,8 @@ impl ITableItemProvider_Impl for CellProvider_Impl {
 }
 
 impl IValueProvider_Impl for CellProvider_Impl {
-    /// 一覧は表示専用。書き換え要求は受け付けない（改名はインラインリネーム #899 の担当）。
+    /// The file list is display-only. Rewrite requests are not accepted (renaming is the job of
+    /// inline rename, #899).
     fn SetValue(&self, _val: &windows::core::PCWSTR) -> windows::core::Result<()> {
         Err(windows::core::Error::from(
             windows::Win32::Foundation::E_ACCESSDENIED,

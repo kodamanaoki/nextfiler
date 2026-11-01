@@ -1,98 +1,118 @@
-//! 拡張子別の色分け表示と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）、
-//! 更新日時の経過時間による色分け（#1416）、属性による色分けと作成日時の経過時間による
-//! 色分け（#1438）。
+//! Color coding by extension and grayed-out display of hidden files (#865), the warning color for
+//! disguised names (#1372), color coding by the elapsed time of the modified time (#1416), and
+//! color coding by attribute and by the elapsed time of the created time (#1438).
 //!
-//! 一覧の**名前**の文字色を拡張子グループ（実行 / 書庫 / 画像 / 動画 / 音声 / 文書）ごとに変える
-//! （色が及ぶ範囲は renderer 側の責務。サイズ・種類・更新日時の列は既定色のまま）。
-//! グループと拡張子の対応は [`FileTypeGroup`] が単一定義として持ち、ここは
-//! 「グループ → テーマごとの色」だけを決める。
+//! Changes the text color of the **name** in the list per extension group (executable / archive /
+//! image / video / audio / document). (How far the color reaches is the renderer's responsibility;
+//! the Size, Type and Modified columns keep the default color.) The correspondence between groups
+//! and extensions is held as the single definition by [`FileTypeGroup`], and this module decides
+//! only "group → color per theme".
 //!
-//! # 仕組み
+//! # How it works
 //!
-//! 解決済みの色は [`FileColorTable`]（拡張子 → `COLORREF` の平坦なマップ）に事前展開し、
-//! [`FileColorDecorator`] が `Arc<RwLock<_>>` 越しに読む。`RowDecorator::decorate` は
-//! **可視行ごと・再描画ごと**に走るため、グループを 1 つずつ舐めて拡張子リストを線形探索する
-//! ような実装にはしない（トレイトの doc が禁じている）。
+//! The resolved colors are pre-expanded into [`FileColorTable`] (a flat map from extension to
+//! `COLORREF`), and [`FileColorDecorator`] reads it through an `Arc<RwLock<_>>`.
+//! `RowDecorator::decorate` runs **for every visible row, on every repaint**, so it is not
+//! implemented in a way that goes through the groups one by one and does a linear search of the
+//! extension lists (the trait's doc forbids that).
 //!
-//! 表の再計算はテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。設定変更
-//! （`AppMessage::SettingsChanged`）も同じ関数を通るので、フックはこの 1 か所で足りる。
-//! モデルは `Arc` を共有しているだけなので、色が変わってもモデルを組み直す必要はない
-//! （次の再描画で新しい色が出る）。
+//! The recomputation of the table rides on theme re-application
+//! (`LayoutController::apply_theme_all`). A settings change (`AppMessage::SettingsChanged`) goes
+//! through the same function, so one hook in this place is enough. The models merely share an
+//! `Arc`, so there is no need to rebuild a model when a color changes (the next repaint shows the
+//! new color).
 //!
-//! # 偽装名の警告（#1372）
+//! # Warning for disguised names (#1372)
 //!
-//! 偽装を狙って組まれた名前（判定は [`domain::suspicious_name`]）は、拡張子グループの色を
-//! **上書きして**警告色で描く。優先度を装飾器の並び順で表さず 1 つの [`RowDecorator`] の中で
-//! 解決するのは、両者が同じ `ItemRoles::text_color` を奪い合うため——別々の装飾器にすると
-//! 「警告が拡張子色より後」という不変条件が `RowDecorators::into_vec` の並びに埋もれ、
-//! 並べ替えた瞬間に警告が静かに消える。
+//! A name put together with the aim of disguise (judged by [`domain::suspicious_name`]) is drawn
+//! in the warning color, **overriding** the extension group's color. The priority is resolved
+//! inside one [`RowDecorator`] rather than expressed by the order of decorators because the two
+//! fight over the same `ItemRoles::text_color` — with separate decorators, the invariant "the
+//! warning comes after the extension color" would be buried in the order of
+//! `RowDecorators::into_vec`, and the moment that order is changed the warning silently
+//! disappears.
 //!
-//! 警告は拡張子別色分けの `enabled` から**独立**している（隠しファイルの淡色化と同じ）。
-//! 装飾の好みで切った巻き添えに、誤実行を防ぐための表示まで黙ってはいけない。
+//! The warning is **independent** of the `enabled` of extension color coding (the same as the
+//! graying out of hidden files). A display meant to prevent mistaken execution must not be
+//! silenced as collateral of turning off a decoration preference.
 //!
 //! [`domain::suspicious_name`]: crate::domain::suspicious_name
 //!
-//! # 経過時間の色分け（#1416）
+//! # Color coding by elapsed time (#1416)
 //!
-//! 最終更新からの経過時間を 4 つの帯（[`AgeBand`]）に分け、**更新日時列**の文字色を帯ごとに
-//! 変える。上の 2 つが名前列（[`ItemRoles::text_color`]）なのに対しこちらは
-//! [`ItemRoles::modified_color`] を使うので、同じ行で両方が同時に出る——だから上の 2 つと違って
-//! 優先度を決める必要が無く、[`RowDecorator`] の並び順にも依存しない。
+//! Divides the time elapsed since the last modification into 4 bands ([`AgeBand`]), and changes
+//! the text color of the **Modified column** per band. Whereas the two above are on the Name
+//! column ([`ItemRoles::text_color`]), this uses [`ItemRoles::modified_color`], so both appear at
+//! the same time on the same row — hence, unlike the two above, there is no need to decide a
+//! priority, and it does not depend on the order of [`RowDecorator`]s either.
 //!
-//! ここだけ**既定が無効**（オプトイン）。拡張子色は該当する種別だけ・警告は稀な名前だけに付くが、
-//! 経過時間はどの行にも必ず 1 つ当てはまるので、既定で入れると一覧の見た目が全行変わる。
+//! Only this one is **disabled by default** (opt-in). The extension color is applied only to the
+//! kinds that match and the warning only to rare names, but the elapsed time always matches
+//! exactly one band on every row, so turning it on by default would change the look of every row
+//! of the list.
 //!
-//! 帯の判定は描画のたびに現在時刻から行う（色表には帯の**色**しか持たない）。表の側に
-//! 「今」を畳み込むと、テーマも設定も変えずに開きっぱなしにしたウィンドウで時刻が凍る。
+//! The band is judged from the current time at every draw (the color table holds only the
+//! **colors** of the bands). If "now" were folded into the table side, the time would freeze in a
+//! window left open without changing the theme or the settings.
 //!
 //! [`ItemRoles::text_color`]: crate::application::item_model::ItemRoles::text_color
 //! [`ItemRoles::modified_color`]: crate::application::item_model::ItemRoles::modified_color
 //!
-//! # 属性による色分け（#1438）
+//! # Color coding by attribute (#1438)
 //!
-//! 読み取り専用・システムといった属性（[`FileAttrKind`]）を持つ項目の**名前**を専用の色で描く。
-//! 乗る列は名前列なので、拡張子グループの色・偽装名の警告と同じ [`ItemRoles::text_color`] を
-//! 奪い合う。優先順位は **偽装名 > 属性 > 拡張子**で、警告と同じ理由から 1 つの
-//! [`RowDecorator`] の中で解決する。属性が拡張子より上なのは、属性が**この項目 1 つの状態**を
-//! 表すのに対し拡張子は**種別という集合**を表すからで、既定オフのこちらを入れたのは
-//! 利用者自身だから——切り替えた本人が期待するのは「属性が見える」ことのほう。
+//! Draws the **name** of an item that has an attribute ([`FileAttrKind`]) such as read-only or
+//! system in a dedicated color. The column it rides on is the Name column, so it fights over the
+//! same [`ItemRoles::text_color`] as the extension group color and the disguised-name warning. The
+//! priority is **disguised name > attribute > extension**, and, for the same reason as the
+//! warning, it is resolved inside one [`RowDecorator`]. The attribute ranks above the extension
+//! because an attribute expresses **the state of this one item** whereas an extension expresses
+//! **a set called a kind**, and it was the user who turned this default-off one on — what the
+//! person who switched it on expects is that "the attribute shows".
 //!
-//! 規則は**順序付きの表**で、最初に当たった規則の色を採る。属性ごとに固定の色を持つ形に
-//! しないのは、将来 #1474 の評価式基盤が入ったとき `attr = "readonly"` を `when = "<式>"` へ
-//! 置き換えるだけで伸ばせるようにするため。
+//! The rules are an **ordered table**, and the color of the first rule that hits is taken. The
+//! reason it is not a form with a fixed color per attribute is so that, when the evaluation
+//! expression foundation of #1474 arrives in the future, it can be extended just by replacing
+//! `attr = "readonly"` with `when = "<expression>"`.
 //!
-//! **既定の 2 規則（読み取り専用・システム）は同じ 1 色を使う。** 名前列には既に 6 グループ +
-//! 警告の 7 色相が乗っており、実測すると**どの既存色からも 40° 離せる色相は 1 本しか残って
-//! いない**（最大の隙間は `Video` 32.6° と `Image` 137.6° の間の 105°）。属性ごとに色相を
-//! 割ると、その 40°——`MIN_WARNING_HUE_DISTANCE` が警告色に課しているのと同じ門——を
-//! 守れない。区別したい利用者は規則ごとに色を書けば分かれる。
+//! **The 2 default rules (read-only and system) use the same single color.** The Name column
+//! already carries 7 hues, the 6 groups + the warning, and when measured **only one hue remains
+//! that can be kept 40° away from every existing color** (the largest gap is 105°, between
+//! `Video` at 32.6° and `Image` at 137.6°). If a hue were assigned per attribute, that 40° — the
+//! same gate that `MIN_WARNING_HUE_DISTANCE` imposes on the warning color — could not be kept. A
+//! user who wants to tell them apart can write a color per rule.
 //!
-//! 隠し属性を既定の規則に入れないのは、既に淡色表示（`dim_hidden`）という別の表し方が
-//! あるため（規則には書ける）。ディレクトリを丸ごと除外しないのは拡張子色分けとの違いで、
-//! **属性はフォルダーにも意味がある**（システムフォルダー・隠しフォルダー・NTFS 圧縮/暗号化）。
-//! ただし **`READONLY` だけはフォルダーで意味が違う**——詳細は
-//! [`FileAttrKind::applies_to_dir`]。
+//! The hidden attribute is left out of the default rules because there is already another way of
+//! expressing it, the grayed-out display (`dim_hidden`) (it can be written in a rule).
+//! Directories are not excluded wholesale, which differs from extension color coding, because
+//! **attributes have meaning for folders too** (system folders, hidden folders, NTFS
+//! compression/encryption). But **`READONLY` alone means something different on a folder** — see
+//! [`FileAttrKind::applies_to_dir`] for details.
 //!
-//! # 作成日時の経過時間の色分け（#1438）
+//! # Color coding by the elapsed time of the created time (#1438)
 //!
-//! [`AgeBand`] の帯と色表を更新日時列と**そのまま共用**し、作成日時列（#1500）へ
-//! [`ItemRoles::created_color`] として乗せる。色表を分けないのは、帯の色が
-//! 「新しい＝暖色・古い＝寒色」という 1 つの意味を表すものだから——列ごとに別の色にすると、
-//! 同じ「24 時間以内」が列によって違う色になって意味が崩れる。ロールを分けるのは逆に
-//! 必須で、同じ行で更新と作成の帯が違うのは普通（作ってから何度も直したファイル）。
+//! Shares the bands and the color table of [`AgeBand`] **as they are** with the Modified column,
+//! and puts them on the Created column (#1500) as [`ItemRoles::created_color`]. The color table
+//! is not split because the color of a band expresses one meaning, "new = warm color, old = cool
+//! color" — if each column had different colors, the same "within 24 hours" would be a different
+//! color depending on the column and the meaning would collapse. Splitting the role is, on the
+//! contrary, a must, because it is normal for the modified and created bands to differ on the same
+//! row (a file that was edited many times after it was created).
 //!
-//! こちらも**既定は無効**。作成日時列そのものが既定非表示（供給しない FS がある。#1748）
-//! なので、有効にしても列を出すまでは何も変わらない。
+//! This one is also **disabled by default**. The Created column itself is hidden by default (some
+//! FSes do not supply it; #1748), so even if it is enabled, nothing changes until the column is
+//! shown.
 //!
 //! [`ItemRoles::created_color`]: crate::application::item_model::ItemRoles::created_color
 //!
-//! # ハイコントラスト
+//! # High contrast
 //!
-//! ハイコントラスト時は表を空にし、色分けを一切行わない（#905 と同じ理由。コントラストを
-//! 保証したい配色に、システムの想定外の色を混ぜない）。隠しファイルの淡色化も、偽装名の
-//! 警告色も、経過時間の色分けも、属性の色分けも同様に止める（警告そのものを消すのではなく、
-//! **色で伝えるのをやめる**——ハイコントラストは色ではなく形で区別する配色なので、色を足しても
-//! 伝わらない）。
+//! In high contrast the table is emptied and no color coding is done at all (the same reason as
+//! #905: do not mix colors the system did not expect into a color scheme whose contrast is meant
+//! to be guaranteed). The graying out of hidden files, the warning color for disguised names, the
+//! color coding by elapsed time and the color coding by attribute are all stopped likewise (this
+//! does not remove the warning itself but **stops conveying it by color** — high contrast is a
+//! color scheme that distinguishes by shape rather than color, so adding color would not get
+//! through).
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -111,12 +131,14 @@ use crate::domain::file_type_group::FileTypeGroup;
 use crate::domain::suspicious_name::suspicion;
 use crate::presentation::theme::color_tokens::{ColorTokens, parse_hex_rgb, to_colorref};
 
-/// グループごとの既定色（`0xRRGGBB`）。ライト/ダークの 2 面を 1 行で並べ、片方だけ足す事故を防ぐ。
+/// Default color per group (`0xRRGGBB`). The light and dark faces sit side by side on one line,
+/// which prevents the accident of adding only one of them.
 ///
-/// 値はテーマ既定の下地（`layer_fill_default`）に対し WCAG 2.1 の本文基準 4.5:1 以上の
-/// コントラスト比を満たすよう選んである（`default_colors_are_readable_on_both_themes` が検証）。
+/// The values are chosen to meet the WCAG 2.1 body-text criterion of a 4.5:1 or higher contrast
+/// ratio against the theme's default ground (`layer_fill_default`)
+/// (`default_colors_are_readable_on_both_themes` verifies it).
 const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
-    // (グループ, ライト, ダーク)
+    // (group, light, dark)
     (FileTypeGroup::Executable, 0xB3261E, 0xFF8A80),
     (FileTypeGroup::Archive, 0x7A3E9D, 0xD9A6F2),
     (FileTypeGroup::Image, 0x136F2E, 0x6FD98A),
@@ -125,49 +147,56 @@ const DEFAULT_COLORS: &[(FileTypeGroup, u32, u32)] = &[
     (FileTypeGroup::Document, 0x1A5FB4, 0x8AB8F0),
 ];
 
-/// 偽装名の警告色（`0xRRGGBB`。ライト, ダーク）。#1372。
+/// The warning color for disguised names (`0xRRGGBB`; light, dark). #1372.
 ///
-/// # なぜ橙ではないか
+/// # Why it is not orange
 ///
-/// 元となった As/R は橙を使い、Issue も既定を橙系としていた。しかしこのアプリでは橙が
-/// 既に埋まっている——`Video` の既定色が色相 ≈32°、`Executable` が ≈3° で、その間に
-/// 警告橙を置くと**最も警告対象になりやすい実行ファイルの色**から 10° ほどしか離れない。
-/// 「最優先の警告」が既存グループと見分けられないのでは意味がないため、マゼンタ系を採る。
+/// The As/R that this came from uses orange, and the Issue also made the default orange-ish. But
+/// in this app orange is already taken — the default color of `Video` has a hue of ≈32° and
+/// `Executable` ≈3°, and if a warning orange were placed between them it would be only about 10°
+/// away from **the color of executables, the most likely target of a warning**. A "top-priority
+/// warning" that cannot be told apart from an existing group is pointless, so a magenta-ish color
+/// is taken.
 ///
-/// 色相環で最も混みやすいのは `Executable`（≈3°）と `Archive`（≈278°）の間で、そこを
-/// 二等分する位置が採り得る最大の余裕（約 42°）になる。ライト・ダークとも**その二等分点を
-/// 狙って**あり、`warning_color_is_distinct_from_every_group_color` が
-/// `MIN_WARNING_HUE_DISTANCE`（40°）を門にして守る。
-/// ダーク側を素直に「ライトを明るくした色」にすると `Executable` のダーク色（`#FF8A80`）と
-/// R・G が同値になり、**最も弁別が要る組み合わせ**（偽装名 vs 素の実行ファイル）が
-/// いちばん近くなるので、青を足して離してある。
+/// The most crowded part of the hue circle is between `Executable` (≈3°) and `Archive` (≈278°),
+/// and the position that bisects it gives the largest margin that can be had (about 42°). Both
+/// light and dark **aim at that bisecting point**, and
+/// `warning_color_is_distinct_from_every_group_color` guards it with `MIN_WARNING_HUE_DISTANCE`
+/// (40°) as the gate. If the dark side were simply made "the light color brightened", its R and G
+/// would equal those of the dark color of `Executable` (`#FF8A80`), and **the combination where
+/// discrimination is most needed** (a disguised name vs. a plain executable) would become the
+/// closest, so blue is added to move it away.
 const SUSPICIOUS_COLOR: (u32, u32) = (0xA3006E, 0xFF82D1);
 
-/// 属性による色分け（#1438）が見る属性。config の `attr` に書く綴りと 1 対 1 に対応する。
+/// The attribute that color coding by attribute (#1438) looks at. In one-to-one correspondence
+/// with the spelling written in `attr` of the config.
 ///
-/// `FILE_ATTRIBUTE_*` を直接書かせず enum を挟むのは、`attributes` に載り得るビットのうち
-/// **色分けの材料として意味があるものだけ**を通すため。`DIRECTORY` は `is_dir` で表せるし、
-/// `REPARSE_POINT` は再帰走査のガード（#1402）が使う内部の都合で、どちらも「この項目を
-/// 目立たせたい」という利用者の語彙ではない。
+/// The enum is put in between, rather than having users write `FILE_ATTRIBUTE_*` directly, in
+/// order to let through **only the bits that make sense as material for color coding** among the
+/// bits that can appear in `attributes`. `DIRECTORY` can be expressed by `is_dir`, and
+/// `REPARSE_POINT` is an internal matter used by the guard of recursive scanning (#1402); neither
+/// is in the vocabulary of a user who "wants to make this item stand out".
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FileAttrKind {
-    /// 読み取り専用（`FILE_ATTRIBUTE_READONLY`）。
+    /// Read-only (`FILE_ATTRIBUTE_READONLY`).
     ReadOnly,
-    /// 隠し（`FILE_ATTRIBUTE_HIDDEN`）。既定の規則には入らない（淡色表示 `dim_hidden` がある）。
+    /// Hidden (`FILE_ATTRIBUTE_HIDDEN`). Not in the default rules (there is the grayed-out display
+    /// `dim_hidden`).
     Hidden,
-    /// システム（`FILE_ATTRIBUTE_SYSTEM`）。
+    /// System (`FILE_ATTRIBUTE_SYSTEM`).
     System,
-    /// アーカイブ（`FILE_ATTRIBUTE_ARCHIVE`）。**書庫グループ（`FileTypeGroup::Archive`）とは
-    /// 別物**で、ほぼ全てのファイルに立っているので既定の規則には入らない。
+    /// Archive (`FILE_ATTRIBUTE_ARCHIVE`). **A different thing from the archive group
+    /// (`FileTypeGroup::Archive`)**; it is set on almost every file, so it is not in the default
+    /// rules.
     Archive,
-    /// NTFS 圧縮（`FILE_ATTRIBUTE_COMPRESSED`）。
+    /// NTFS compression (`FILE_ATTRIBUTE_COMPRESSED`).
     Compressed,
-    /// NTFS 暗号化（`FILE_ATTRIBUTE_ENCRYPTED`）。
+    /// NTFS encryption (`FILE_ATTRIBUTE_ENCRYPTED`).
     Encrypted,
 }
 
 impl FileAttrKind {
-    /// 全属性。config の綴りを検査する走査に使う。
+    /// All attributes. Used by the scan that checks the config spellings.
     pub const ALL: [FileAttrKind; 6] = [
         FileAttrKind::ReadOnly,
         FileAttrKind::Hidden,
@@ -177,7 +206,7 @@ impl FileAttrKind {
         FileAttrKind::Encrypted,
     ];
 
-    /// config キー用の安定文字列。
+    /// The stable string for the config key.
     pub fn as_str(self) -> &'static str {
         match self {
             FileAttrKind::ReadOnly => "readonly",
@@ -189,15 +218,17 @@ impl FileAttrKind {
         }
     }
 
-    /// config 文字列から復元する（[`as_str`](Self::as_str) の逆）。未知の綴りは `None`。
+    /// Restores from a config string (the inverse of [`as_str`](Self::as_str)). `None` for an
+    /// unknown spelling.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
-    /// 対応する `FILE_ATTRIBUTE_*` のビット。
+    /// The corresponding `FILE_ATTRIBUTE_*` bit.
     ///
-    /// 値を書かず `windows` クレートの定数から取る。手で書いた `0x800` が実は別の属性だった、
-    /// という取り違えは読み直しても気付けない（#1946 と同じ形）。
+    /// The value is not written out but taken from the constants of the `windows` crate. A mix-up
+    /// such as a hand-written `0x800` turning out to be a different attribute cannot be noticed
+    /// even by rereading (the same form as #1946).
     fn bit(self) -> u32 {
         match self {
             FileAttrKind::ReadOnly => FILE_ATTRIBUTE_READONLY.0,
@@ -209,66 +240,72 @@ impl FileAttrKind {
         }
     }
 
-    /// ディレクトリに対して**その属性が言葉どおりの意味を持つ**か。
+    /// Whether **the attribute has its literal meaning** for a directory.
     ///
-    /// `READONLY` だけが `false`。**フォルダーに立つこのビットは「読み取り専用」ではなく
-    /// 「カスタム表示あり（`desktop.ini` を持つ）」の印**で、Microsoft のドキュメントも
-    /// ディレクトリでは honored されないと明記している。実測（開発機・2026-09-05）でも
-    /// ユーザープロファイル直下 62 フォルダー中 **13 が `READONLY`**——Desktop / Documents /
-    /// Downloads / Pictures / OneDrive が並ぶ。当ててしまうと**最もよく開くフォルダーが軒並み
-    /// 属性色**になり、色が何も伝えなくなる（#1571 が `SFGAO_READONLY` を実属性へ写さなかったのと
-    /// 同じ形の取り違え）。
+    /// Only `READONLY` is `false`. **On a folder this bit is not "read-only" but the mark of "has a
+    /// custom view (has a `desktop.ini`)"**, and Microsoft's documentation also states that it is
+    /// not honored on directories. In a measurement too (the dev machine, 2026-09-05), **13 of the
+    /// 62 folders** directly under the user profile are `READONLY` — Desktop / Documents /
+    /// Downloads / Pictures / OneDrive line up. If it were applied, **the most frequently opened
+    /// folders would all get the attribute color** and the color would convey nothing (a mix-up of
+    /// the same form as #1571 not mapping `SFGAO_READONLY` onto the real attributes).
     ///
-    /// 他の属性はフォルダーでも意味が変わらない（システムフォルダー・隠しフォルダー・
-    /// NTFS 圧縮/暗号化はディレクトリ単位で付く）。
+    /// The other attributes keep their meaning on folders (system folders, hidden folders and NTFS
+    /// compression/encryption are set per directory).
     ///
-    /// **これは規則表の唯一の例外**——`attr = "readonly"` と書いた利用者でも、フォルダーには
-    /// 色が付かない（他は「解釈できない行だけ捨てる」で、書いた行は必ず効く）。#1474 の
-    /// 評価式基盤で `when = "<式>"` を書けるようになったら、この例外は
-    /// `readonly && !is_dir` を利用者が自分で書ける形になって消せる。
+    /// **This is the only exception in the rule table** — even a user who wrote `attr =
+    /// "readonly"` gets no color on folders (otherwise "only lines that cannot be interpreted are
+    /// dropped", and a line that was written always takes effect). Once `when = "<expression>"`
+    /// can be written with the evaluation expression foundation of #1474, this exception becomes
+    /// a form where users can write `readonly && !is_dir` themselves, and can be removed.
     fn applies_to_dir(self) -> bool {
         !matches!(self, FileAttrKind::ReadOnly)
     }
 }
 
-/// 属性の色分けを有効にしたときに使う既定の規則（#1438）。**並びが評価順**。
+/// The default rules used when color coding by attribute is enabled (#1438). **The order is the
+/// evaluation order.**
 ///
-/// 2 規則とも同じ色になる（[`DEFAULT_ATTRIBUTE_COLOR`]）。理由はモジュール doc の
-/// 「属性による色分け」——名前列に残っている色相の隙間が 1 本しかない。
+/// Both rules get the same color ([`DEFAULT_ATTRIBUTE_COLOR`]). The reason is in the module doc,
+/// "Color coding by attribute" — only one gap of hue remains on the Name column.
 const DEFAULT_ATTRIBUTE_RULES: &[FileAttrKind] = &[FileAttrKind::ReadOnly, FileAttrKind::System];
 
-/// 属性の色（`0xRRGGBB`。ライト, ダーク）。#1438。
+/// The attribute color (`0xRRGGBB`; light, dark). #1438.
 ///
-/// 色相 ≈85°（黄緑）は、既存 7 色（6 グループ + 偽装名の警告）の色相を実測して**唯一
-/// 40° 以上の余裕が残っていた隙間**（`Video` 32.6° と `Image` 137.6° の間）の中央。
-/// `attribute_color_is_distinct_from_every_group_color` が門になって守る。
+/// The hue ≈85° (yellow-green) is the middle of **the only gap where a margin of 40° or more
+/// remained** when the hues of the 7 existing colors (the 6 groups + the disguised-name warning)
+/// were measured (between `Video` at 32.6° and `Image` at 137.6°).
+/// `attribute_color_is_distinct_from_every_group_color` guards it as the gate.
 ///
-/// ライト/ダークとも同じ色相に置き、明度だけで下地に合わせてある——ここで色相を動かすと
-/// 「テーマを切り替えたら属性色が別の意味に見える」ことになる。
+/// Both light and dark are placed at the same hue and fitted to the ground by brightness alone —
+/// if the hue moved here, "the attribute color would look like a different meaning after
+/// switching the theme".
 const DEFAULT_ATTRIBUTE_COLOR: (u32, u32) = (0x467800, 0xA5D364);
 
-/// 更新日時の経過時間の帯（#1416）。並び順が新しい順で、そのまま
-/// `FileColorTable` が持つ色表の添字になる。
+/// The bands of elapsed time since the modified time (#1416). The order is newest first, and it
+/// is the index of the color table that `FileColorTable` holds as it is.
 ///
-/// 境界は固定（24 時間 / 7 日 / 30 日）で設定にしない。帯の数と境界を可変にすると、
-/// 「既定色と帯が 1 対 1 に対応する」という前提が崩れて上書きの規約が書けなくなる。
+/// The boundaries are fixed (24 hours / 7 days / 30 days) and not made a setting. If the number
+/// of bands and the boundaries were variable, the premise "the default colors and the bands
+/// correspond one to one" would collapse and the convention for overrides could not be written.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum AgeBand {
-    /// 24 時間以内。
+    /// Within 24 hours.
     Day,
-    /// 7 日以内。
+    /// Within 7 days.
     Week,
-    /// 30 日以内。
+    /// Within 30 days.
     Month,
-    /// それ以前。
+    /// Older than that.
     Older,
 }
 
 impl AgeBand {
-    /// 新しい順の全帯。config 上書きの走査と既定色の添字を兼ねる。
+    /// All bands, newest first. Doubles as the scan for config overrides and the index of the
+    /// default colors.
     pub const ALL: [AgeBand; 4] = [AgeBand::Day, AgeBand::Week, AgeBand::Month, AgeBand::Older];
 
-    /// config キー用の安定文字列。
+    /// The stable string for the config key.
     pub fn as_str(self) -> &'static str {
         match self {
             AgeBand::Day => "day",
@@ -278,12 +315,13 @@ impl AgeBand {
         }
     }
 
-    /// config 文字列から帯を復元する（[`as_str`](Self::as_str) の逆）。未知の綴りは `None`。
+    /// Restores a band from a config string (the inverse of [`as_str`](Self::as_str)). `None` for
+    /// an unknown spelling.
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.as_str() == s)
     }
 
-    /// [`ALL`](Self::ALL) 内での位置（＝色表の添字）。
+    /// The position within [`ALL`](Self::ALL) (= the index of the color table).
     fn index(self) -> usize {
         match self {
             AgeBand::Day => 0,
@@ -293,7 +331,8 @@ impl AgeBand {
         }
     }
 
-    /// 経過時間が属する帯。境界ちょうどは**新しい側**（「24 時間以内」に 24 時間を含む）。
+    /// The band that an elapsed time belongs to. Exactly on a boundary goes to **the newer side**
+    /// ("within 24 hours" includes 24 hours).
     fn of(elapsed: Duration) -> Self {
         const DAY: Duration = Duration::from_secs(24 * 60 * 60);
         const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -310,63 +349,75 @@ impl AgeBand {
     }
 }
 
-/// 帯ごとの既定色（`0xRRGGBB`。ライト, ダーク）。[`AgeBand::ALL`] と同じ並び。
+/// Default color per band (`0xRRGGBB`; light, dark). The same order as [`AgeBand::ALL`].
 ///
-/// 新しいほど暖色・古いほど寒色という「熱」の並びにしてある（One Commander の hot/cold）。
-/// 隣り合う帯の色相が近いのはランプとして正しいので、弁別の門は色相距離ではなく
-/// **CIELAB の ΔE**（`age_bands_are_mutually_distinguishable` が検証）。色相距離を門にすると
-/// 4 帯を虹色に散らすことを強いられ、「どちらが新しいか」が読めなくなる。
+/// Laid out as a "heat" ordering: the newer, the warmer, and the older, the cooler (the hot/cold of
+/// One Commander). That adjacent bands have close hues is right for a ramp, so the gate for
+/// discrimination is not the hue distance but **the ΔE of CIELAB**
+/// (`age_bands_are_mutually_distinguishable` verifies it). With hue distance as the gate, the 4
+/// bands would be forced to scatter across the rainbow, and "which is newer" could no longer be
+/// read.
 ///
-/// 拡張子グループの色（[`DEFAULT_COLORS`]）と色相が近い組み合わせはあるが、両者は
-/// **別々の列**に出るので取り違えようがない（名前列＝拡張子・更新日時列＝経過時間）。
+/// Some combinations have hues close to the color of an extension group ([`DEFAULT_COLORS`]), but
+/// the two appear in **separate columns**, so they cannot be mixed up (Name column = extension,
+/// Modified column = elapsed time).
 const DEFAULT_AGE_COLORS: &[(AgeBand, u32, u32)] = &[
-    // (帯, ライト, ダーク)
+    // (band, light, dark)
     (AgeBand::Day, 0xC43E00, 0xFF9E6B),
     (AgeBand::Week, 0x8A6A00, 0xE0C060),
     (AgeBand::Month, 0x1A6E5E, 0x66D6BC),
     (AgeBand::Older, 0x5B6270, 0xA8B0BE),
 ];
 
-/// 解決済みの「拡張子 → 行テキスト色」表。
+/// The resolved "extension → row text color" table.
 ///
-/// 空の表＝色分けなし（設定で無効・ハイコントラスト）。キーが `&'static str` なのは
-/// [`FileTypeGroup::extensions`] の静的表をそのまま借りるため（1 行ごとの文字列確保が無い）。
+/// An empty table = no color coding (disabled by a setting, or high contrast). The key is a
+/// `&'static str` so as to borrow the static table of [`FileTypeGroup::extensions`] as it is (no
+/// string allocation per row).
 #[derive(Debug, Default)]
 pub struct FileColorTable {
     by_extension: HashMap<&'static str, COLORREF>,
-    /// 隠し属性の項目を淡色にするか。
+    /// Whether to gray out items with the hidden attribute.
     dim_hidden: bool,
-    /// 偽装名（#1372）に塗る警告色。`None` は警告なし（設定で無効・ハイコントラスト）。
-    /// 判定そのものを走らせるかの門でもあるので、無効時は名前の走査も起きない。
+    /// The warning color painted on disguised names (#1372). `None` means no warning (disabled by
+    /// a setting, or high contrast). It is also the gate for whether the judgment itself runs, so
+    /// when disabled the scan of names does not happen either.
     suspicious: Option<COLORREF>,
-    /// 更新日時列に塗る経過時間の色（#1416）。[`AgeBand::ALL`] と同じ並び。
-    /// `None` は色分けなし（**既定**・設定で無効・ハイコントラスト）。判定の門でもあるので、
-    /// 無効時は現在時刻の取得すら起きない。
+    /// The elapsed-time colors painted on the Modified column (#1416). The same order as
+    /// [`AgeBand::ALL`]. `None` means no color coding (**the default**, disabled by a setting, or
+    /// high contrast). It is also the gate for the judgment, so when disabled even fetching the
+    /// current time does not happen.
     age: Option<[COLORREF; AgeBand::ALL.len()]>,
-    /// 作成日時列に塗る経過時間の色（#1438）。中身は [`age`](Self::age) と**同じ色表**で、
-    /// 列ごとに独立した門として持つ（片方だけ有効にできる）。`None` は色分けなし（**既定**）。
+    /// The elapsed-time colors painted on the Created column (#1438). The content is **the same
+    /// color table** as [`age`](Self::age), held as a gate independent per column (only one of
+    /// them can be enabled). `None` means no color coding (**the default**).
     created_age: Option<[COLORREF; AgeBand::ALL.len()]>,
-    /// 属性による名前の色（#1438）。`(属性, 色)` を**評価順**に並べたもので、最初に当たった
-    /// 規則の色を使う。空＝色分けなし（**既定**・設定で無効・ハイコントラスト・規則が 1 つも
-    /// 解釈できなかった）。判定の門でもあるので、空なら属性の照合すら起きない。
+    /// The name color by attribute (#1438). `(attribute, color)` pairs lined up in **evaluation
+    /// order**, and the color of the first rule that hits is used. Empty = no color coding (**the
+    /// default**, disabled by a setting, high contrast, or not a single rule could be
+    /// interpreted). It is also the gate for the judgment, so when empty even the matching of
+    /// attributes does not happen.
     ///
-    /// ビットではなく [`FileAttrKind`] を持つのは、当たり判定がビットだけで決まらないため
-    /// （[`FileAttrKind::applies_to_dir`]）。
+    /// It holds [`FileAttrKind`] rather than bits because whether a hit happens is not decided by
+    /// the bits alone ([`FileAttrKind::applies_to_dir`]).
     attributes: Vec<(FileAttrKind, COLORREF)>,
 }
 
 impl FileColorTable {
-    /// 現在のテーマトークンと設定から表を組む。
+    /// Builds the table from the current theme tokens and settings.
     ///
-    /// ハイコントラストでは常に空・淡色化なしになる（引数の設定値によらない）。
+    /// In high contrast it is always empty with no graying out (regardless of the setting passed
+    /// in).
     pub fn build(tokens: &ColorTokens, config: &AppConfig) -> Self {
         if tokens.high_contrast {
             return Self::default();
         }
-        // 下地の明暗はすべての色が使うので、`enabled` の早期 return より前に決める。
+        // Every color uses whether the ground is dark, so decide it before the early return on
+        // `enabled`.
         let dark = is_dark_surface(tokens.layer_fill_default);
-        // 経過時間の帯の色表は更新日時列と作成日時列で共用する。**組むのは 1 回**——
-        // 列ごとに `resolve_age_colors` を呼ぶと、壊れた上書きの警告ログが 2 度出る。
+        // The color table of the elapsed-time bands is shared by the Modified and Created
+        // columns. **Build it once** — calling `resolve_age_colors` per column would log the
+        // warning for a broken override twice.
         let (age_modified, age_created) = (
             config.modified_age_colors_enabled(),
             config.created_age_colors_enabled(),
@@ -375,19 +426,22 @@ impl FileColorTable {
         let mut table = Self {
             by_extension: HashMap::new(),
             dim_hidden: config.dim_hidden_files(),
-            // 警告色（#1372）は `enabled` より手前で解決する。拡張子別の色分けを切っても
-            // 警告は残る（`dim_hidden` と同じ独立性）。
+            // The warning color (#1372) is resolved before `enabled`. Even if color coding by
+            // extension is turned off, the warning remains (the same independence as
+            // `dim_hidden`).
             suspicious: config
                 .warn_suspicious_names()
                 .then(|| to_colorref(resolve_suspicious_rgb(config, dark))),
-            // 経過時間の色（#1416 / #1438）も `enabled` より手前。乗る列が別
-            // （名前列 / 更新日時列 / 作成日時列）で、片方を切ったらもう片方も切る、
-            // という関係が無い。
+            // The elapsed-time colors (#1416 / #1438) are also before `enabled`. The columns they
+            // ride on are separate (Name column / Modified column / Created column), and there is
+            // no relation where turning one off turns the other off too.
             age: if age_modified { bands } else { None },
             created_age: if age_created { bands } else { None },
-            // 属性の色（#1438）も `enabled` より手前だが、こちらは**同じ名前列**に乗る。
-            // それでも独立にしてあるのは、拡張子色分けが「種別を色で表す」装飾の好みなのに対し、
-            // 属性色は「この項目の扱いに注意が要る」という状態の表示だから（`dim_hidden` と同じ）。
+            // The attribute color (#1438) is also before `enabled`, but this one rides on **the
+            // same Name column**. It is still made independent because extension color coding is
+            // a decoration preference that "expresses a kind by color", whereas the attribute
+            // color is a display of the state "this item needs care in handling" (the same as
+            // `dim_hidden`).
             attributes: if config.attribute_colors_enabled() {
                 resolve_attribute_rules(config, dark)
             } else {
@@ -399,14 +453,15 @@ impl FileColorTable {
         }
         let overrides = config.file_color_overrides(dark);
         for (group, light_rgb, dark_rgb) in DEFAULT_COLORS {
-            // 設定の上書きは項目ごとに解釈する。読めない色・未知のグループ名は
-            // そのエントリだけ捨て、他のグループの色は既定のまま生かす。
+            // Settings overrides are interpreted entry by entry. An unreadable color or an unknown
+            // group name drops only that entry, and the colors of the other groups stay at their
+            // defaults.
             let rgb = match overrides.get(group.as_str()) {
                 Some(text) => match parse_hex_rgb(text) {
                     Some(rgb) => rgb,
                     None => {
                         log::warn!(
-                            "[file_colors] グループ {} の色 {text:?} を解釈できないため既定を使う",
+                            "[file_colors] cannot interpret the color {text:?} of group {}; using the default",
                             group.as_str()
                         );
                         if dark { *dark_rgb } else { *light_rgb }
@@ -427,16 +482,17 @@ impl FileColorTable {
         }
         for key in overrides.keys() {
             if FileTypeGroup::parse(key).is_none() {
-                log::warn!("[file_colors] 未知のグループ名 {key:?} を無視する");
+                log::warn!("[file_colors] ignoring the unknown group name {key:?}");
             }
         }
         table
     }
 
-    /// 拡張子（ドットなし）に対応する色。未登録なら `None`。
+    /// The color for an extension (without the dot). `None` if unregistered.
     ///
-    /// 静的表は ASCII 小文字なので、まず入力をそのまま引き、外れたときだけ小文字化して
-    /// 引き直す。ほとんどの拡張子は既に小文字で、1 行ごとの確保を避けられる。
+    /// The static table is ASCII lowercase, so the input is first looked up as it is, and only on
+    /// a miss lowercased and looked up again. Most extensions are already lowercase, which avoids
+    /// an allocation per row.
     fn color_for_extension(&self, ext: &str) -> Option<COLORREF> {
         if let Some(color) = self.by_extension.get(ext) {
             return Some(*color);
@@ -448,15 +504,17 @@ impl FileColorTable {
         None
     }
 
-    /// 属性ビット集合に**最初に当たった**規則の色（#1438）。当たらなければ `None`。
+    /// The color of the rule that **first hits** a set of attribute bits (#1438). `None` if none
+    /// hits.
     ///
-    /// 走査は規則の並び順そのもの。規則は多くて 6 本（[`FileAttrKind::ALL`] の数）で、
-    /// 1 本ずつのビット判定しか無いので `decorate` が可視行ごとに呼んでも問題にならない。
+    /// The scan is the order of the rules itself. There are at most 6 rules (the count of
+    /// [`FileAttrKind::ALL`]) and each is only a bit test, so it is no problem even if `decorate`
+    /// calls it for every visible row.
     ///
-    /// `is_dir` を取るのは、ディレクトリでは意味が変わる属性があるため
-    /// （[`FileAttrKind::applies_to_dir`]）。当たらない規則は**飛ばして次を見る**——
-    /// そこで走査を打ち切ると、`readonly` を先頭に書いた利用者の 2 本目以降が
-    /// フォルダーに対してだけ効かなくなる。
+    /// `is_dir` is taken because some attributes change meaning on directories
+    /// ([`FileAttrKind::applies_to_dir`]). A rule that does not hit is **skipped and the next one
+    /// is looked at** — if the scan were cut off there, from the second rule on, the rules of a
+    /// user who wrote `readonly` first would stop working only for folders.
     fn attribute_color(&self, attributes: u32, is_dir: bool) -> Option<COLORREF> {
         self.attributes
             .iter()
@@ -465,26 +523,32 @@ impl FileColorTable {
     }
 }
 
-/// 設定と下地の明暗から警告色（`0xRRGGBB`）を決める。読めない上書きは既定へ倒す。
+/// Decides the warning color (`0xRRGGBB`) from the settings and whether the ground is dark. An
+/// unreadable override falls to the default.
 ///
-/// グループ色の上書きと同じく「壊れた 1 行で機能ごと落とさない」——警告色が読めないから
-/// といって警告を出さなくなるのは、設定の書き損じが安全機能を黙らせることになる。
+/// As with the group color overrides, "a single broken line does not take down the whole feature"
+/// — to stop showing the warning just because its color cannot be read would let a slip in the
+/// settings silence a safety feature.
 fn resolve_suspicious_rgb(config: &AppConfig, dark: bool) -> u32 {
     let (light_rgb, dark_rgb) = SUSPICIOUS_COLOR;
     let fallback = if dark { dark_rgb } else { light_rgb };
     match config.suspicious_name_color(dark) {
         Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
-            log::warn!("[file_colors] 偽装名の警告色 {text:?} を解釈できないため既定を使う");
+            log::warn!(
+                "[file_colors] cannot interpret the disguised-name warning color {text:?}; using the default"
+            );
             fallback
         }),
         None => fallback,
     }
 }
 
-/// 設定と下地の明暗から経過時間の帯ごとの色（#1416）を決める。
+/// Decides the color of each elapsed-time band (#1416) from the settings and whether the ground is
+/// dark.
 ///
-/// グループ色の上書きと同じく「壊れた 1 行で機能ごと落とさない」——読めない色・未知の帯名は
-/// そのエントリだけ捨て、他の帯は既定のまま生かす。
+/// As with the group color overrides, "a single broken line does not take down the whole feature"
+/// — an unreadable color or an unknown band name drops only that entry, and the other bands stay
+/// at their defaults.
 fn resolve_age_colors(config: &AppConfig, dark: bool) -> [COLORREF; AgeBand::ALL.len()] {
     let overrides = config.modified_age_color_overrides(dark);
     let mut colors = [COLORREF(0); AgeBand::ALL.len()];
@@ -493,7 +557,7 @@ fn resolve_age_colors(config: &AppConfig, dark: bool) -> [COLORREF; AgeBand::ALL
         let rgb = match overrides.get(band.as_str()) {
             Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
                 log::warn!(
-                    "[file_colors] 経過時間の帯 {} の色 {text:?} を解釈できないため既定を使う",
+                    "[file_colors] cannot interpret the color {text:?} of elapsed-time band {}; using the default",
                     band.as_str()
                 );
                 fallback
@@ -504,22 +568,24 @@ fn resolve_age_colors(config: &AppConfig, dark: bool) -> [COLORREF; AgeBand::ALL
     }
     for key in overrides.keys() {
         if AgeBand::parse(key).is_none() {
-            log::warn!("[file_colors] 未知の経過時間の帯 {key:?} を無視する");
+            log::warn!("[file_colors] ignoring the unknown elapsed-time band {key:?}");
         }
     }
     colors
 }
 
-/// 設定と下地の明暗から属性の色分け規則（#1438）を評価順に組む。
+/// Builds the attribute color coding rules (#1438) in evaluation order from the settings and
+/// whether the ground is dark.
 ///
-/// 規則を**書いていない**（`None`）なら内蔵既定（[`DEFAULT_ATTRIBUTE_RULES`]）を使い、
-/// **空の表を書いた**（`Some(&[])`）なら規則なしになる。両者を潰すと、空の表を書いた利用者に
-/// 既定の規則が戻ってくる。
+/// If rules were **not written** (`None`), the built-in defaults ([`DEFAULT_ATTRIBUTE_RULES`]) are
+/// used, and if an **empty table was written** (`Some(&[])`), there are no rules. If the two were
+/// collapsed together, the default rules would come back to a user who wrote an empty table.
 ///
-/// グループ色の上書きと同じく「壊れた 1 行で機能ごと落とさない」——属性名の無い行・未知の
-/// 属性名の行はその行だけ捨て、読めない色は既定色へ倒して規則自体は生かす。**全部の行が
-/// 落ちたら規則なし**で、そこで内蔵既定へ戻したりはしない（利用者が置き換えた規則が
-/// 黙って復活するほうが説明が付かない）。
+/// As with the group color overrides, "a single broken line does not take down the whole feature"
+/// — a line with no attribute name or with an unknown attribute name drops only that line, and an
+/// unreadable color falls to the default color while the rule itself is kept. **If every line is
+/// dropped there are no rules**, and it does not go back to the built-in defaults there (rules
+/// that the user replaced silently coming back would be harder to explain).
 fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(FileAttrKind, COLORREF)> {
     let (light_rgb, dark_rgb) = DEFAULT_ATTRIBUTE_COLOR;
     let fallback = if dark { dark_rgb } else { light_rgb };
@@ -532,11 +598,13 @@ fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(FileAttrKind,
     let mut rules = Vec::with_capacity(configured.len());
     for rule in configured {
         let Some(name) = rule.attr.as_deref() else {
-            log::warn!("[file_colors] 属性名の無い色分け規則を無視する");
+            log::warn!("[file_colors] ignoring a color coding rule with no attribute name");
             continue;
         };
         let Some(kind) = FileAttrKind::parse(name) else {
-            log::warn!("[file_colors] 未知の属性名 {name:?} の色分け規則を無視する");
+            log::warn!(
+                "[file_colors] ignoring the color coding rule of the unknown attribute name {name:?}"
+            );
             continue;
         };
         let text = if dark {
@@ -546,7 +614,7 @@ fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(FileAttrKind,
         };
         let rgb = match text {
             Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
-                log::warn!("[file_colors] 属性 {name} の色 {text:?} を解釈できないため既定を使う");
+                log::warn!("[file_colors] cannot interpret the color {text:?} of attribute {name}; using the default");
                 fallback
             }),
             None => fallback,
@@ -556,18 +624,19 @@ fn resolve_attribute_rules(config: &AppConfig, dark: bool) -> Vec<(FileAttrKind,
     rules
 }
 
-/// `time` から今までの経過時間。
+/// The time elapsed from `time` until now.
 ///
-/// 未来の日時（クロック差・書庫やクラウドの申告値）は `duration_since` が `Err` を返す。
-/// 経過 0＝最も新しい帯へ倒す（「古い」と誤って伝えるより無難）。
+/// For a future date (a clock skew, or a value reported by an archive or a cloud),
+/// `duration_since` returns `Err`. It falls to elapsed 0, i.e. the newest band (safer than wrongly
+/// conveying "old").
 fn elapsed_since(time: SystemTime) -> Duration {
     SystemTime::now()
         .duration_since(time)
         .unwrap_or(Duration::ZERO)
 }
 
-/// 色表の共有ハンドル。`WindowState` が 1 つ持ち、各モデルの
-/// [`FileColorDecorator`] とテーマ再適用が同じ実体を見る。
+/// Shared handle to the color table. `WindowState` owns one, and the [`FileColorDecorator`] of each
+/// model and theme re-application see the same instance.
 #[derive(Clone, Default)]
 pub struct FileColorState {
     table: Arc<RwLock<FileColorTable>>,
@@ -578,8 +647,9 @@ impl FileColorState {
         Self::default()
     }
 
-    /// 現在のテーマ・設定から色表を作り直す（テーマ再適用・設定変更から呼ぶ）。
-    /// 既存のモデルは `Arc` 越しに同じ実体を見ているため、次の再描画で新しい色になる。
+    /// Rebuilds the color table from the current theme and settings (called on theme
+    /// re-application and on a settings change). The existing models see the same instance through
+    /// the `Arc`, so the next repaint uses the new colors.
     pub fn refresh(&self, tokens: &ColorTokens, config: &AppConfig) {
         let table = FileColorTable::build(tokens, config);
         if let Ok(mut guard) = self.table.write() {
@@ -587,7 +657,7 @@ impl FileColorState {
         }
     }
 
-    /// モデル構築（`build_list_model`）時に差す装飾器を返す。
+    /// Returns the decorator to plug in when a model is built (`build_list_model`).
     pub fn decorator(&self) -> FileColorDecorator {
         FileColorDecorator {
             table: self.table.clone(),
@@ -595,8 +665,8 @@ impl FileColorState {
     }
 }
 
-/// 拡張子グループの色と隠しファイルの淡色表示（#865）、偽装名の警告色（#1372）を行う
-/// [`RowDecorator`]。
+/// A [`RowDecorator`] that applies the extension group colors, the grayed-out display of hidden
+/// files (#865) and the warning color for disguised names (#1372).
 #[derive(Clone)]
 pub struct FileColorDecorator {
     table: Arc<RwLock<FileColorTable>>,
@@ -604,43 +674,51 @@ pub struct FileColorDecorator {
 
 impl RowDecorator for FileColorDecorator {
     fn decorate(&self, item: &FileItem, roles: &mut ItemRoles) {
-        // `..` は隣接フォルダーの入口であって、そのフォルダーの項目ではない。属性も名前も
-        // 親のものが入り得るので、色分け・淡色化のどちらの対象にもしない（#1274 / #1103 と同型）。
+        // `..` is the entry point to the adjacent folder, not an item of that folder. Both its
+        // attributes and its name may be the parent's, so it is made a target of neither color
+        // coding nor graying out (the same shape as #1274 / #1103).
         if item.file_type == FileType::ParentDir {
             return;
         }
         let Ok(table) = self.table.read() else {
             return;
         };
-        // 偽装名の警告（#1372）が拡張子グループの色に**優先する**。`invoice.pdf.exe` は
-        // 実行ファイルでもあるが、ここで実行ファイル色を出しては「実行ファイルだと分かる形で
-        // 表示されている」ことになり、警告の意味が消える。
+        // The disguised-name warning (#1372) **takes priority over** the extension group color.
+        // `invoice.pdf.exe` is also an executable, but showing the executable color here would
+        // mean "it is displayed in a form that reveals it is an executable", and the meaning of
+        // the warning would vanish.
         //
-        // 表が警告色を持たない（設定で無効・ハイコントラスト）ときは短絡して、名前の走査
-        // （`suspicion`）自体を起こさない——`decorate` は可視行ごと・再描画ごとに走る。
+        // When the table has no warning color (disabled by a setting, or high contrast), short-
+        // circuit so that the scan of the name (`suspicion`) itself does not happen — `decorate`
+        // runs for every visible row and every repaint.
         if let Some(color) = table.suspicious
             && suspicion(&item.name, item.is_dir()).is_some()
         {
             roles.text_color = Some(color.0);
         }
-        // 属性の色（#1438）は拡張子グループの色に**優先する**。属性はこの項目 1 つの状態を
-        // 表すのに対し、拡張子はその種別＝集合の話で、既定オフのこちらを入れたのは利用者自身
-        // だから——切り替えた本人が期待するのは「属性が見える」ことのほう。
+        // The attribute color (#1438) **takes priority over** the extension group color. An
+        // attribute expresses the state of this one item, whereas an extension is about its kind,
+        // i.e. a set, and it was the user who turned this default-off one on — what the person who
+        // switched it on expects is that "the attribute shows".
         //
-        // **ディレクトリを除外しない。** 拡張子色分けは中身の種別を表すのでフォルダーに
-        // 付けないが、読み取り専用フォルダー・システムフォルダーは属性そのものに意味がある。
+        // **Directories are not excluded.** Extension color coding expresses the kind of the
+        // content and so is not applied to folders, but for read-only folders and system folders
+        // the attribute itself has meaning.
         //
-        // 表が規則を持たない（既定・設定で無効・ハイコントラスト）ときは短絡して、属性の
-        // 照合すら起こさない——`decorate` は可視行ごと・再描画ごとに走る。
+        // When the table has no rules (the default, disabled by a setting, or high contrast),
+        // short-circuit so that even the matching of attributes does not happen — `decorate` runs
+        // for every visible row and every repaint.
         else if let Some(color) = table.attribute_color(item.attributes, item.is_dir()) {
             roles.text_color = Some(color.0);
         }
-        // ディレクトリは拡張子を持ち得る（`foo.bak\`）が、グループ分けは中身の種別を表すもの
-        // なので付けない。検索の `type=` フィルターが `!item.is_dir()` を課すのと同じ判断。
+        // A directory can have an extension (`foo.bak\`), but the grouping expresses the kind of
+        // the content, so it is not applied. The same decision as the `type=` filter of search
+        // imposing `!item.is_dir()`.
         //
-        // 拡張子は `path` ではなく実名から取る（[`FileItem::extension_str`]）。Google Drive / Box は
-        // `path` が `gdrive://{id}` / `box://{id}` の不透明 ID で拡張子を持たず、`path` を見ると
-        // これらの FS のファイルが**丸ごと無色**になる。
+        // The extension is taken from the real name, not from `path`
+        // ([`FileItem::extension_str`]). On Google Drive / Box, `path` is an opaque ID such as
+        // `gdrive://{id}` / `box://{id}` with no extension, and looking at `path` would leave the
+        // files of those FSes **entirely uncolored**.
         else if !item.is_dir()
             && let Some(ext) = item.extension_str()
             && let Some(color) = table.color_for_extension(ext)
@@ -650,21 +728,25 @@ impl RowDecorator for FileColorDecorator {
         if table.dim_hidden && item.is_hidden() {
             roles.dimmed = true;
         }
-        // 更新日時列の経過時間色（#1416）。名前列とは別のロールなので、上の拡張子色・警告色と
-        // 奪い合わない（同じ行に両方出る）。
+        // The elapsed-time color of the Modified column (#1416). It is a role separate from the
+        // Name column, so it does not fight over it with the extension color and warning color
+        // above (both appear on the same row).
         //
-        // 表が色を持たない（既定・設定で無効・ハイコントラスト）ときは短絡して、現在時刻の
-        // 取得すら起こさない——`decorate` は可視行ごと・再描画ごとに走り、さらに列幅の
-        // オートフィット（#1829）の候補集めは**モデル全周**で `data()` を引く。日時を持たない FS の
-        // 項目（`last_modified: None`）は更新日時列も `----` なので、色も付けない。
+        // When the table has no colors (the default, disabled by a setting, or high contrast),
+        // short-circuit so that even fetching the current time does not happen — `decorate` runs
+        // for every visible row and every repaint, and moreover the candidate collection of column
+        // width autofit (#1829) calls `data()` over **the whole model**. For an item of a FS that
+        // has no date (`last_modified: None`), the Modified column is `----` too, so no color is
+        // applied.
         if let Some(age) = table.age
             && let Some(modified) = item.last_modified
         {
             roles.modified_color = Some(age[AgeBand::of(elapsed_since(modified)).index()].0);
         }
-        // 作成日時列の経過時間色（#1438）。色表は上と同じだが門は別で、更新日時列だけ・
-        // 作成日時列だけ、のどちらでも有効にできる。作成日時を持たない FS（S3・SFTP/FTP・
-        // 書庫・Dropbox。#1748）の項目は列も `----` なので、色も付けない。
+        // The elapsed-time color of the Created column (#1438). The color table is the same as
+        // above, but the gate is separate, so either the Modified column only or the Created
+        // column only can be enabled. For an item of a FS that has no created time (S3, SFTP/FTP,
+        // archives, Dropbox; #1748), the column is `----` too, so no color is applied.
         if let Some(age) = table.created_age
             && let Some(created) = item.created
         {
@@ -673,19 +755,22 @@ impl RowDecorator for FileColorDecorator {
     }
 }
 
-// 綴りの解釈（`parse_hex_rgb`）と `COLORREF` への変換（`to_colorref`）は
-// `presentation::theme::color_tokens` から借りる。交互行色（#1430）も設定から色を受けるので、
-// 受け付ける綴りが 2 か所で少しずつずれないよう解釈器を 1 本にしてある。
+// The interpretation of spellings (`parse_hex_rgb`) and the conversion to `COLORREF`
+// (`to_colorref`) are borrowed from `presentation::theme::color_tokens`. The alternating row color
+// (#1430) also receives its color from the settings, so there is a single interpreter to keep the
+// accepted spellings from drifting apart slightly in two places.
 
-/// 下地が暗いか。ダーク/ライトのどちらの既定色を採るかの判定に使う。
+/// Whether the ground is dark. Used to decide whether to take the dark or the light default
+/// colors.
 ///
-/// テーマの `mode` ではなく**実際の下地の明るさ**で決めるのは、`ThemeMode::System` の解決結果を
-/// ここで再現しないため。トークンは既に解決済みの色なので、それを見れば必ず一致する。
+/// It is decided by **the brightness of the actual ground** rather than the theme's `mode` so as
+/// not to reproduce the resolution result of `ThemeMode::System` here. The tokens are already
+/// resolved colors, so looking at them always agrees.
 fn is_dark_surface(bg: COLORREF) -> bool {
     relative_luminance(colorref_to_rgb(bg)) < 0.5
 }
 
-/// `COLORREF`（`0x00BBGGRR`）を `0xRRGGBB` へ。
+/// Converts a `COLORREF` (`0x00BBGGRR`) to `0xRRGGBB`.
 fn colorref_to_rgb(color: COLORREF) -> u32 {
     let (b, g, r) = (
         (color.0 >> 16) & 0xFF,
@@ -695,7 +780,7 @@ fn colorref_to_rgb(color: COLORREF) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// WCAG 2.1 の相対輝度（0.0..=1.0）。
+/// The WCAG 2.1 relative luminance (0.0..=1.0).
 fn relative_luminance(rgb: u32) -> f64 {
     let channel = |shift: u32| {
         let c = ((rgb >> shift) & 0xFF) as f64 / 255.0;
@@ -716,10 +801,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    /// 既定色に要求するコントラスト比（WCAG 2.1 の本文テキスト基準）。
+    /// The contrast ratio required of the default colors (the WCAG 2.1 body-text criterion).
     const MIN_CONTRAST_RATIO: f64 = 4.5;
 
-    /// WCAG 2.1 のコントラスト比（1.0..=21.0）。
+    /// The WCAG 2.1 contrast ratio (1.0..=21.0).
     fn contrast_ratio(a: u32, b: u32) -> f64 {
         let (la, lb) = (relative_luminance(a), relative_luminance(b));
         let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
@@ -730,13 +815,13 @@ mod tests {
         ColorTokens::new(dark, AccentColors::DEFAULT)
     }
 
-    /// ローカル FS の項目（`path` の末尾が `name` と一致する）。
+    /// An item of the local FS (the end of `path` matches `name`).
     fn item(name: &str, file_type: FileType, attributes: u32) -> FileItem {
         item_at(name, &format!("C:\\dir\\{name}"), file_type, attributes)
     }
 
-    /// `name` と `path` を独立に与える。フラット ID の FS（`gdrive://` / `box://`）のように、
-    /// パスから実名を復元できない項目を組み立てるため。
+    /// Gives `name` and `path` independently. This is to build an item whose real name cannot be
+    /// restored from the path, like a FS with flat IDs (`gdrive://` / `box://`).
     fn item_at(name: &str, path: &str, file_type: FileType, attributes: u32) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -754,16 +839,18 @@ mod tests {
         roles
     }
 
-    /// 既定を素直に使う設定（セクションごと無い旧 config と同じ状態）。
+    /// A configuration that simply uses the defaults (the same state as an old config that lacks
+    /// the whole section).
     fn default_config() -> AppConfig {
         AppConfig::default()
     }
 
     #[test]
     fn default_colors_are_readable_on_both_themes() {
-        // 受け入れ基準「ライト/ダーク両テーマで可読性が保たれる」を目視でなく検査で押さえる。
-        // 色を足す・変えるときはここが門になる。偽装名の警告色（#1372）も同じ門を通す
-        // ——最優先で目に入るべき色が、下地に沈んでいては本末転倒。
+        // Pins the acceptance criterion "legibility is kept in both the light and dark themes" by
+        // a check rather than by eye. When a color is added or changed, this is the gate. The
+        // disguised-name warning color (#1372) also goes through the same gate — a color that
+        // should catch the eye first would defeat its purpose if it sank into the ground.
         for dark in [false, true] {
             let bg = colorref_to_rgb(tokens(dark).layer_fill_default);
             let warning = if dark {
@@ -781,31 +868,33 @@ mod tests {
                 .map(|(group, light_rgb, dark_rgb)| {
                     (group.as_str(), if dark { *dark_rgb } else { *light_rgb })
                 })
-                .chain([("偽装名の警告", warning), ("属性", attribute)]);
+                .chain([("disguised name", warning), ("attribute", attribute)]);
             for (label, fg) in subjects {
                 let ratio = contrast_ratio(fg, bg);
                 assert!(
                     ratio >= MIN_CONTRAST_RATIO,
-                    "{label} の {} 用色 #{fg:06X} は下地 #{bg:06X} に対し {ratio:.2}:1 で {MIN_CONTRAST_RATIO}:1 未満",
-                    if dark { "ダーク" } else { "ライト" },
+                    "{label}: the {} color #{fg:06X} is {ratio:.2}:1 against the ground #{bg:06X}, below {MIN_CONTRAST_RATIO}:1",
+                    if dark { "dark" } else { "light" },
                 );
             }
         }
     }
 
-    /// 警告色に要求する、どのグループ色からの色相差（度）。
+    /// The hue difference (in degrees) required of the warning color from every group color.
     ///
-    /// 「最優先の警告」は一目で他と違って見えなければ意味がない。Issue が挙げた橙は
-    /// `Video`（≈32°）と `Executable`（≈3°）に挟まれてこの距離を取れず、既定を
-    /// マゼンタ系にした理由そのものがここに書いてある。
+    /// A "top-priority warning" is pointless unless it looks different from the others at a
+    /// glance. The orange the Issue named was sandwiched between `Video` (≈32°) and `Executable`
+    /// (≈3°) and could not keep this distance; the very reason the default was made magenta-ish
+    /// is written here.
     ///
-    /// 値は**採り得る最大（`Executable` と `Archive` の間を二等分した約 42°）のすぐ下**に
-    /// 置いてある。緩めると「門は通るが実際には近い」色を見逃す——実際、最初のダーク既定
-    /// `#FF8AC8` は `Executable` のダーク色と 36.5° しか離れておらず、門が 25° だったために
-    /// 素通りしていた（セルフレビュー medium）。
+    /// The value is placed **just below the maximum that can be had (about 42°, bisecting the gap
+    /// between `Executable` and `Archive`)**. If loosened, a color that "passes the gate but is
+    /// actually close" would be missed — in fact the first dark default `#FF8AC8` was only 36.5°
+    /// from the dark color of `Executable`, and slipped through because the gate was 25° (a
+    /// self-review medium).
     const MIN_WARNING_HUE_DISTANCE: f64 = 40.0;
 
-    /// `0xRRGGBB` の色相（0..360 度）。無彩色（R=G=B）は `None`。
+    /// The hue of `0xRRGGBB` (0..360 degrees). `None` for an achromatic color (R=G=B).
     fn hue_degrees(rgb: u32) -> Option<f64> {
         let (r, g, b) = (
             ((rgb >> 16) & 0xFF) as f64 / 255.0,
@@ -828,7 +917,7 @@ mod tests {
         Some((h * 60.0).rem_euclid(360.0))
     }
 
-    /// 色相環上の最短距離（0..=180 度）。
+    /// The shortest distance on the hue circle (0..=180 degrees).
     fn hue_distance(a: f64, b: f64) -> f64 {
         let d = (a - b).abs().rem_euclid(360.0);
         d.min(360.0 - d)
@@ -836,9 +925,10 @@ mod tests {
 
     #[test]
     fn warning_color_is_distinct_from_every_group_color() {
-        // 警告色を拡張子グループのどれかと同系にすると、「最優先の警告」がただの
-        // 別グループに見える。既定色を変えるときはここが門になる（橙を選ぶと
-        // `executable` / `video` との距離で落ちる）。
+        // If the warning color were made the same family as any of the extension groups, the
+        // "top-priority warning" would just look like another group. When the default colors are
+        // changed, this is the gate (choosing orange fails on the distance to `executable` /
+        // `video`).
         for dark in [false, true] {
             let warning = if dark {
                 SUSPICIOUS_COLOR.1
@@ -846,7 +936,7 @@ mod tests {
                 SUSPICIOUS_COLOR.0
             };
             let warning_hue = hue_degrees(warning)
-                .unwrap_or_else(|| panic!("警告色 #{warning:06X} が無彩色で色相を持たない"));
+                .unwrap_or_else(|| panic!("warning color #{warning:06X} is achromatic, no hue"));
             for (group, light_rgb, dark_rgb) in DEFAULT_COLORS {
                 let fg = if dark { *dark_rgb } else { *light_rgb };
                 let Some(group_hue) = hue_degrees(fg) else {
@@ -855,9 +945,9 @@ mod tests {
                 let distance = hue_distance(warning_hue, group_hue);
                 assert!(
                     distance >= MIN_WARNING_HUE_DISTANCE,
-                    "警告色 #{warning:06X}（色相 {warning_hue:.0}°）は {} の {} 用色 #{fg:06X}（{group_hue:.0}°）と {distance:.0}° しか離れていない",
+                    "warning color #{warning:06X} (hue {warning_hue:.0}°) is only {distance:.0}° away from the {} {} color #{fg:06X} ({group_hue:.0}°)",
                     group.as_str(),
-                    if dark { "ダーク" } else { "ライト" },
+                    if dark { "dark" } else { "light" },
                 );
             }
         }
@@ -865,23 +955,23 @@ mod tests {
 
     #[test]
     fn default_colors_cover_every_extension_backed_group() {
-        // 拡張子を持つグループに色を割り当て忘れると、そのグループだけ静かに無色になる。
-        // グループを足したらここで落ちる。
+        // If a group that has extensions is left without an assigned color, only that group
+        // silently ends up uncolored. This fails when a group is added.
         for group in FileTypeGroup::ALL {
             let has_extensions = !group.extensions().is_empty();
             let has_color = DEFAULT_COLORS.iter().any(|(g, _, _)| g == group);
             assert_eq!(
                 has_extensions,
                 has_color,
-                "{} の拡張子表と既定色の有無が食い違う",
+                "the extension table and the default color of {} disagree",
                 group.as_str()
             );
         }
     }
 
-    /// `config.toml.example` の `# [file_colors.<section>]` ブロックから
-    /// 「キー → `0xRRGGBB`」を読む。`section` は拡張子グループの `light` / `dark`（#865）と
-    /// 経過時間の帯の `age_light` / `age_dark`（#1416）のいずれか。
+    /// Reads "key → `0xRRGGBB`" from the `# [file_colors.<section>]` block of
+    /// `config.toml.example`. `section` is one of `light` / `dark` of the extension groups (#865)
+    /// and `age_light` / `age_dark` of the elapsed-time bands (#1416).
     fn documented_colors(section: &str) -> BTreeMap<String, u32> {
         let example = include_str!("../../../config.toml.example");
         let header = format!("# [file_colors.{section}]");
@@ -896,7 +986,7 @@ mod tests {
             if !inside {
                 continue;
             }
-            // コメント記号だけの行・非コメント行でブロックの終わり。
+            // A line of only the comment marker, or a non-comment line, ends the block.
             let Some(body) = line.strip_prefix("# ") else {
                 break;
             };
@@ -904,17 +994,18 @@ mod tests {
                 break;
             };
             let rgb = parse_hex_rgb(value.trim().trim_matches('"'))
-                .unwrap_or_else(|| panic!("example の {section} 行が読めない: {line}"));
+                .unwrap_or_else(|| panic!("cannot read the {section} line of the example: {line}"));
             out.insert(name.trim().to_string(), rgb);
         }
-        assert!(!out.is_empty(), "example に {header} ブロックが無い");
+        assert!(!out.is_empty(), "the example has no {header} block");
         out
     }
 
     #[test]
     fn config_example_documents_the_current_defaults() {
-        // 既定色やグループを変えたのに `config.toml.example` が古いまま、という drift を止める
-        // （キーバインド一覧が `binding.rs` の表と同期しているのと同じ狙い）。
+        // Stops drift where the default colors or groups were changed but `config.toml.example`
+        // stays stale (the same aim as the key binding list being in sync with the table in
+        // `binding.rs`).
         for (theme, dark) in [("light", false), ("dark", true)] {
             let documented = documented_colors(theme);
             let actual: BTreeMap<String, u32> = DEFAULT_COLORS
@@ -923,7 +1014,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 documented, actual,
-                "config.toml.example の [file_colors.{theme}] が既定色と食い違う"
+                "[file_colors.{theme}] of config.toml.example disagrees with the default colors"
             );
         }
     }
@@ -932,21 +1023,21 @@ mod tests {
     fn light_and_dark_resolve_to_different_colors() {
         let light = FileColorTable::build(&tokens(false), &default_config());
         let dark = FileColorTable::build(&tokens(true), &default_config());
-        let l = light.color_for_extension("exe").expect("ライトで色がない");
-        let d = dark.color_for_extension("exe").expect("ダークで色がない");
-        assert_ne!(l, d, "テーマで色が切り替わっていない");
+        let l = light.color_for_extension("exe").expect("no color in light");
+        let d = dark.color_for_extension("exe").expect("no color in dark");
+        assert_ne!(l, d, "the color does not switch with the theme");
     }
 
     #[test]
     fn known_extension_gets_group_color() {
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
-        let expected = to_colorref(DEFAULT_COLORS[0].1).0; // Executable / ライト
+        let expected = to_colorref(DEFAULT_COLORS[0].1).0; // Executable / light
         assert_eq!(
             decorate(&state, &item("setup.exe", FileType::File, 0)).text_color,
             Some(expected)
         );
-        // 大文字の拡張子も同じ色になる。
+        // An uppercase extension gets the same color.
         assert_eq!(
             decorate(&state, &item("SETUP.EXE", FileType::File, 0)).text_color,
             Some(expected)
@@ -955,25 +1046,26 @@ mod tests {
 
     #[test]
     fn flat_id_filesystems_are_colored_by_display_name() {
-        // Google Drive / Box の `path` は `gdrive://{id}` / `box://{id}` という不透明 ID で、
-        // 拡張子を持たない。`path` から拡張子を取る実装ではこれらの FS のファイルが丸ごと
-        // 無色になる（PR#1285 レビュー P2）。判定は実名（`name`）から行う。
+        // The `path` of Google Drive / Box is an opaque ID such as `gdrive://{id}` /
+        // `box://{id}`, with no extension. An implementation that takes the extension from `path`
+        // would leave the files of these FSes entirely uncolored (PR#1285 review P2). The judgment
+        // is made from the real name (`name`).
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
-        let document = to_colorref(DEFAULT_COLORS[5].1).0; // Document / ライト
+        let document = to_colorref(DEFAULT_COLORS[5].1).0; // Document / light
         for path in ["gdrive://1a2B3c4D5e", "box://1234567890"] {
             assert_eq!(
                 decorate(&state, &item_at("report.pdf", path, FileType::File, 0)).text_color,
                 Some(document),
-                "{path} が実名で色分けされない"
+                "{path} is not color coded by its real name"
             );
         }
     }
 
     #[test]
     fn opaque_id_path_is_never_read_as_an_extension() {
-        // 逆向きの守り: ID に `.` が紛れ込んでも、それを拡張子と誤読して色を付けない。
-        // 実名に拡張子が無ければ無色が正しい。
+        // The guard in the opposite direction: even if a `.` slips into the ID, it is not misread
+        // as an extension and colored. If the real name has no extension, uncolored is correct.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         assert_eq!(
@@ -998,7 +1090,7 @@ mod tests {
             decorate(&state, &item("noext", FileType::File, 0)).text_color,
             None
         );
-        // 拡張子付きのディレクトリ（`foo.zip\`）は書庫ではないので色を付けない。
+        // A directory with an extension (`foo.zip\`) is not an archive, so no color is applied.
         assert_eq!(
             decorate(&state, &item("foo.zip", FileType::Directory, 0)).text_color,
             None
@@ -1012,7 +1104,7 @@ mod tests {
         state.refresh(&tokens(false), &default_config());
         assert!(decorate(&state, &item("secret.txt", FileType::File, HIDDEN)).dimmed);
         assert!(!decorate(&state, &item("plain.txt", FileType::File, 0)).dimmed);
-        // `..` は親の属性を持ち得るが、装飾の対象にしない。
+        // `..` may carry the parent's attributes, but it is not made a decoration target.
         let parent = decorate(&state, &item("..", FileType::ParentDir, HIDDEN));
         assert!(!parent.dimmed);
         assert_eq!(parent.text_color, None);
@@ -1020,7 +1112,8 @@ mod tests {
 
     #[test]
     fn hidden_dimming_survives_disabled_coloring() {
-        // `enabled=false` は色分けだけを切る。淡色表示は独立した設定なので残る。
+        // `enabled=false` turns off only the color coding. The grayed-out display is an
+        // independent setting, so it remains.
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 enabled: Some(false),
@@ -1049,7 +1142,7 @@ mod tests {
         let state = FileColorState::new();
         state.refresh(&tokens(false), &config);
         assert!(!decorate(&state, &item("secret.txt", FileType::File, 0x2)).dimmed);
-        // 色分けのほうは生きている。
+        // The color coding is still alive.
         assert!(
             decorate(&state, &item("setup.exe", FileType::File, 0))
                 .text_color
@@ -1059,8 +1152,9 @@ mod tests {
 
     #[test]
     fn high_contrast_disables_both_axes() {
-        // #905: ハイコントラストでは独自色も淡色化も入れない（設定が有効でも）。
-        // ハイコントラスト黒（既定の「ハイコントラスト #1」相当）を与える。
+        // #905: neither custom colors nor graying out are applied in high contrast (even if the
+        // setting is enabled). Give it high contrast black (equivalent to the default "High
+        // Contrast #1").
         let hc = ColorTokens::high_contrast(SystemColors {
             window: COLORREF(0x00_00_00_00),
             window_text: COLORREF(0x00_FF_FF_FF),
@@ -1094,7 +1188,7 @@ mod tests {
             table.color_for_extension("exe"),
             Some(to_colorref(0x123456))
         );
-        // 書いていないグループは既定のまま。
+        // A group that was not written stays at its default.
         assert_eq!(
             table.color_for_extension("zip"),
             Some(to_colorref(DEFAULT_COLORS[1].1))
@@ -1103,7 +1197,8 @@ mod tests {
 
     #[test]
     fn broken_override_entries_do_not_take_down_the_rest() {
-        // 壊れた 1 行で表全体が空になったり、既定へ総崩れしたりしないこと。
+        // A single broken line must not empty the whole table or collapse everything to the
+        // defaults.
         let mut light = BTreeMap::new();
         light.insert("executable".to_string(), "not-a-color".to_string());
         light.insert("nonexistent-group".to_string(), "#FFFFFF".to_string());
@@ -1116,24 +1211,24 @@ mod tests {
             ..AppConfig::default()
         };
         let table = FileColorTable::build(&tokens(false), &config);
-        // 読めない色のグループは既定へ倒れる。
+        // A group with an unreadable color falls to the default.
         assert_eq!(
             table.color_for_extension("exe"),
             Some(to_colorref(DEFAULT_COLORS[0].1))
         );
-        // 正しく書けた別グループは反映される。
+        // Another group that was written correctly is reflected.
         assert_eq!(
             table.color_for_extension("zip"),
             Some(to_colorref(0x654321))
         );
     }
 
-    /// `parse_hex_rgb` / `to_colorref` の綴りの受け付け方そのものは、実装のある
-    /// `theme::color_tokens` 側で固定してある（#1430 で共有した）。ここは**この モジュール固有の
-    /// `colorref_to_rgb` との往復**だけを見る。
+    /// How `parse_hex_rgb` / `to_colorref` accept spellings is itself pinned on the
+    /// `theme::color_tokens` side where they are implemented (shared in #1430). This only looks at
+    /// **the round trip with this module's own `colorref_to_rgb`**.
     #[test]
     fn colorref_conversion_round_trips() {
-        // COLORREF は 0x00BBGGRR。R と B を取り違えると赤と青が入れ替わる。
+        // COLORREF is 0x00BBGGRR. Mixing up R and B swaps red and blue.
         assert_eq!(to_colorref(0xFF0000), COLORREF(0x0000_00FF));
         assert_eq!(to_colorref(0x0000FF), COLORREF(0x00FF_0000));
         for rgb in [0x000000, 0xFFFFFF, 0x123456, 0xA1B2C3] {
@@ -1149,7 +1244,8 @@ mod tests {
 
     #[test]
     fn refresh_swaps_colors_for_live_decorators() {
-        // テーマ変更でモデルを組み直さずに済むこと（装飾器は Arc 共有の表を見る）。
+        // A theme change must not require rebuilding the models (the decorator sees the table
+        // shared through the Arc).
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         let decorator = state.decorator();
@@ -1164,24 +1260,25 @@ mod tests {
         assert_ne!(before.text_color, after.text_color);
     }
 
-    // --- 偽装名の警告色（#1372） ---------------------------------------------
+    // --- Warning color for disguised names (#1372) ---------------------------
 
-    /// そのテーマでの警告色（`ItemRoles::text_color` に入る生値）。
+    /// The warning color for that theme (the raw value that goes into `ItemRoles::text_color`).
     fn warning(dark: bool) -> Option<u32> {
         let (light_rgb, dark_rgb) = SUSPICIOUS_COLOR;
         Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
     }
 
-    /// `# [file_colors]` ブロック**の中**から `# <key> = "#RRGGBB"` を読む。
+    /// Reads `# <key> = "#RRGGBB"` from **inside** the `# [file_colors]` block.
     ///
-    /// `documented_colors` と同じくヘッダーからブロックを切り出す。example 全体を総なめに
-    /// すると、将来別のセクションに同名のキーが現れたとき `[file_colors]` の行が古いままでも
-    /// テストが通ってしまう＝drift 検出が危険側へ空回りする。
+    /// Like `documented_colors`, it cuts the block out starting from the header. If the whole
+    /// example were swept, then when a same-named key appears in another section in the future,
+    /// the test would pass even with the `[file_colors]` line stale = drift detection would spin
+    /// idle to the dangerous side.
     ///
-    /// ブロックの終わりは「コメントでない行」か「次の `# [...]` ヘッダー」。説明文の行や
-    /// 区切りの `#` 単独行は読み飛ばす（`documented_colors` が `=` の無い行で打ち切るのとは
-    /// 違い、こちらのブロックには散文が挟まっている）。値の後ろにコメントが続いても
-    /// 拾えるよう、引用符の中だけを見る。
+    /// The block ends at "a line that is not a comment" or "the next `# [...]` header". Lines of
+    /// explanatory text and the lone `#` separator lines are skipped (unlike `documented_colors`,
+    /// which cuts off at a line without `=`, this block has prose interleaved). To pick up the
+    /// value even when a comment follows it, only the inside of the quotes is looked at.
     fn documented_scalar_color(key: &str) -> u32 {
         let example = include_str!("../../../config.toml.example");
         let mut inside = false;
@@ -1209,16 +1306,17 @@ mod tests {
             let quoted = value
                 .split('"')
                 .nth(1)
-                .unwrap_or_else(|| panic!("example の {key} 行に引用符付きの色が無い: {line}"));
+                .unwrap_or_else(|| panic!("example line {key} has no quoted color: {line}"));
             return parse_hex_rgb(quoted)
-                .unwrap_or_else(|| panic!("example の {key} 行が読めない: {line}"));
+                .unwrap_or_else(|| panic!("cannot read example line {key}: {line}"));
         }
-        panic!("example の [file_colors] ブロックに {key} の行が無い");
+        panic!("the [file_colors] block of the example has no {key} line");
     }
 
     #[test]
     fn config_example_documents_the_warning_color() {
-        // グループ色と同じく、既定を変えたのに example が古いまま、という drift を止める。
+        // As with the group colors, stops drift where the default was changed but the example
+        // stays stale.
         assert_eq!(
             documented_scalar_color("suspicious_light"),
             SUSPICIOUS_COLOR.0
@@ -1233,8 +1331,8 @@ mod tests {
     fn suspicious_names_get_the_warning_color() {
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
-        // 3 つの規則それぞれが実際に色まで届くこと（domain の判定が通っていても、
-        // 装飾器が `suspicion` を呼んでいなければここで落ちる）。
+        // Each of the 3 rules must actually reach the color (even if the domain judgment passes,
+        // this fails if the decorator does not call `suspicion`).
         for name in [
             "photo\u{202E}gnp.exe",
             "document.txt          .exe",
@@ -1243,15 +1341,16 @@ mod tests {
             assert_eq!(
                 decorate(&state, &item(name, FileType::File, 0)).text_color,
                 warning(false),
-                "{name} が警告色にならない"
+                "{name} does not get the warning color"
             );
         }
     }
 
     #[test]
     fn the_warning_outranks_the_extension_color() {
-        // `invoice.pdf.exe` は実行ファイルでもある。ここで実行ファイル色が出ると
-        // 「実行ファイルだと分かる形で表示されている」ことになり、警告の意味が消える。
+        // `invoice.pdf.exe` is also an executable. If the executable color showed here, it would
+        // mean "it is displayed in a form that reveals it is an executable", and the meaning of
+        // the warning would vanish.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         let executable = to_colorref(DEFAULT_COLORS[0].1).0;
@@ -1268,7 +1367,7 @@ mod tests {
             assert_eq!(
                 decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
                 warning(dark),
-                "dark={dark} で警告色がテーマに追随しない"
+                "the warning color does not follow the theme with dark={dark}"
             );
         }
     }
@@ -1277,12 +1376,14 @@ mod tests {
     fn suspicious_directories_are_warned_by_name_only() {
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
-        // 双方向制御文字はフォルダー名でも表示順を壊すので警告する。
+        // A bidirectional control character breaks the display order in a folder name too, so it
+        // is warned about.
         assert_eq!(
             decorate(&state, &item("資料\u{202E}", FileType::Directory, 0)).text_color,
             warning(false)
         );
-        // 拡張子由来の規則はフォルダーには当てない（中身の種別を表さないため）。
+        // Rules that derive from the extension are not applied to folders (since they do not
+        // express the kind of the content).
         assert_eq!(
             decorate(&state, &item("invoice.pdf.exe", FileType::Directory, 0)).text_color,
             None
@@ -1291,8 +1392,8 @@ mod tests {
 
     #[test]
     fn parent_dir_is_never_warned() {
-        // `..` は隣接フォルダーの入口で、名前も属性も親のものが入り得る。早期 return を
-        // 警告より後ろへ動かすとここで落ちる。
+        // `..` is the entry point to the adjacent folder, and both its name and attributes may be
+        // the parent's. If the early return is moved after the warning, this fails.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         assert_eq!(
@@ -1307,7 +1408,8 @@ mod tests {
 
     #[test]
     fn ordinary_names_keep_their_group_color() {
-        // 逆向きの守り: 警告を足したことで普通のファイルの色が変わってはいけない。
+        // The guard in the opposite direction: adding the warning must not change the color of
+        // ordinary files.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         assert_eq!(
@@ -1322,8 +1424,9 @@ mod tests {
 
     #[test]
     fn the_warning_survives_disabled_coloring() {
-        // 装飾（拡張子別色分け）を切っても、誤実行を防ぐための警告は残る。
-        // `dim_hidden` と同じ独立性——`enabled` の早期 return より手前で解決している。
+        // Even if the decoration (color coding by extension) is turned off, the warning meant to
+        // prevent mistaken execution remains. The same independence as `dim_hidden` — it is
+        // resolved before the early return on `enabled`.
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 enabled: Some(false),
@@ -1337,7 +1440,7 @@ mod tests {
             decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
             warning(false)
         );
-        // 普通の実行ファイルは無色（色分けは確かに切れている）。
+        // An ordinary executable is uncolored (the color coding is indeed off).
         assert_eq!(
             decorate(&state, &item("setup.exe", FileType::File, 0)).text_color,
             None
@@ -1355,12 +1458,12 @@ mod tests {
         };
         let state = FileColorState::new();
         state.refresh(&tokens(false), &config);
-        // 警告は消え、拡張子グループの色（実行ファイル）へ戻る。
+        // The warning disappears and it returns to the extension group's color (executable).
         assert_eq!(
             decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
             Some(to_colorref(DEFAULT_COLORS[0].1).0)
         );
-        // 拡張子を持たない偽装名は完全に無色。
+        // A disguised name with no extension is completely uncolored.
         assert_eq!(
             decorate(&state, &item("資料\u{202E}", FileType::Directory, 0)).text_color,
             None
@@ -1369,8 +1472,9 @@ mod tests {
 
     #[test]
     fn high_contrast_drops_the_warning_too() {
-        // #905 と同じ判断。ハイコントラストは色ではなく形で区別する配色なので、
-        // 警告色を混ぜてもコントラストを崩すだけで何も伝わらない。
+        // The same decision as #905. High contrast is a color scheme that distinguishes by shape
+        // rather than color, so mixing in a warning color only breaks the contrast and conveys
+        // nothing.
         let hc = ColorTokens::high_contrast(SystemColors {
             window: COLORREF(0x00_00_00_00),
             window_text: COLORREF(0x00_FF_FF_FF),
@@ -1403,14 +1507,15 @@ mod tests {
             assert_eq!(
                 decorate(&state, &item("invoice.pdf.exe", FileType::File, 0)).text_color,
                 Some(to_colorref(expected).0),
-                "dark={dark} で上書きが効かない"
+                "the override does not take effect with dark={dark}"
             );
         }
     }
 
     #[test]
     fn broken_warning_color_falls_back_instead_of_silencing_the_warning() {
-        // 設定の書き損じで安全機能が黙るのが最悪。読めない色は既定へ倒し、警告は出し続ける。
+        // The worst case is a slip in the settings silencing a safety feature. An unreadable color
+        // falls to the default, and the warning keeps being shown.
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 suspicious_light: Some("not-a-color".to_string()),
@@ -1428,7 +1533,8 @@ mod tests {
 
     #[test]
     fn hidden_suspicious_items_are_dimmed_and_still_warned() {
-        // 警告と `dimmed` は別のフィールド。早期 return で警告を返すと淡色化が落ちる。
+        // The warning and `dimmed` are separate fields. If the warning returned early, the graying
+        // out would be lost.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         let roles = decorate(&state, &item("invoice.pdf.exe", FileType::File, 0x2));
@@ -1438,9 +1544,9 @@ mod tests {
 
     #[test]
     fn the_warning_defaults_to_on_through_the_decorator() {
-        // `[file_colors]` セクションはあるが警告のキーが無い旧 config。アクセサ単体の既定
-        // （`test_suspicious_name_warning_defaults_to_on`）とは別に、**装飾器まで通して**
-        // 既定 ON を固定する。
+        // An old config that has a `[file_colors]` section but no warning key. Apart from the
+        // default of the accessor alone (`test_suspicious_name_warning_defaults_to_on`), this pins
+        // the default ON **through the decorator**.
         let config = AppConfig {
             file_colors: Some(FileColorConfig::default()),
             ..AppConfig::default()
@@ -1455,9 +1561,10 @@ mod tests {
 
     #[test]
     fn non_directory_file_types_go_through_the_extension_rules() {
-        // `FileItem::is_dir()` は `Directory` のみ真。書庫・シンボリックリンク・シェル
-        // 名前空間の項目は「ファイル」として拡張子規則に掛かる（拡張子別色分けと同じ扱い）。
-        // `is_dir()` を `FileType::is_dir()`（`ParentDir` も含む）へ取り違えると変わる。
+        // `FileItem::is_dir()` is true only for `Directory`. Items that are archives, symbolic
+        // links or shell namespace entries fall under the extension rules as "files" (the same
+        // treatment as color coding by extension). It changes if `is_dir()` is mixed up with
+        // `FileType::is_dir()` (which also includes `ParentDir`).
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         for file_type in [
@@ -1469,15 +1576,16 @@ mod tests {
             assert_eq!(
                 decorate(&state, &item("invoice.pdf.exe", file_type, 0)).text_color,
                 warning(false),
-                "{file_type:?} が拡張子規則の対象になっていない"
+                "{file_type:?} is not a target of the extension rules"
             );
         }
     }
 
     #[test]
     fn flat_id_filesystems_are_warned_by_display_name() {
-        // 拡張子別色分けと同じ穴（PR#1285 レビュー P2）を警告側でも塞ぐ。判定材料は
-        // `path` ではなく実名——`gdrive://` の不透明 ID には偽装名が現れない。
+        // Close the same hole as color coding by extension (PR#1285 review P2) on the warning side
+        // too. The material for the judgment is the real name, not `path` — a disguised name does
+        // not appear in the opaque ID of `gdrive://`.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         assert_eq!(
@@ -1491,17 +1599,21 @@ mod tests {
     }
 
     // ============================================================
-    // 更新日時の経過時間による色分け（#1416）
+    // Color coding by the elapsed time of the modified time (#1416)
     // ============================================================
 
-    /// 帯どうしに要求する CIELAB の色差（ΔE76）。「隣の帯と見分けが付く」の門。
+    /// The CIELAB color difference (ΔE76) required between bands. The gate for "distinguishable
+    /// from the adjacent band".
     ///
-    /// hot→cold のランプは隣接帯の**色相が近いのが正しい**ので、#1372 の警告色が使う
-    /// 色相距離の門は流用できない（流用すると 4 帯を虹色に散らすことを強いられ、
-    /// 「どちらが新しいか」が読めなくなる）。25 は「並べて置けば別の色だと分かる」の目安。
+    /// In a hot→cold ramp it is **right for the hues of adjacent bands to be close**, so the hue
+    /// distance gate used by the warning color of #1372 cannot be reused (reusing it would force
+    /// the 4 bands to scatter across the rainbow, and "which is newer" could no longer be read).
+    /// 25 is a rule of thumb for "you can tell they are different colors when placed side by
+    /// side".
     const MIN_BAND_DELTA_E: f64 = 25.0;
 
-    /// 経過時間の色分けだけを有効にした設定（他の軸は既定のまま）。
+    /// A configuration that enables only color coding by elapsed time (other axes stay at their
+    /// defaults).
     fn age_config() -> AppConfig {
         AppConfig {
             file_colors: Some(FileColorConfig {
@@ -1512,13 +1624,14 @@ mod tests {
         }
     }
 
-    /// 帯の既定色（`ItemRoles::modified_color` と同じ `COLORREF` の生値）。
+    /// The default color of a band (the raw `COLORREF` value, the same as
+    /// `ItemRoles::modified_color`).
     fn age_color(band: AgeBand, dark: bool) -> Option<u32> {
         let (_, light_rgb, dark_rgb) = DEFAULT_AGE_COLORS[band.index()];
         Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
     }
 
-    /// 更新日時が「今から `elapsed` 前」の項目。
+    /// An item whose modified time is "`elapsed` before now".
     fn aged_item(name: &str, elapsed: Duration) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -1530,7 +1643,8 @@ mod tests {
         )
     }
 
-    /// sRGB（`0xRRGGBB`）を CIELAB（D65・2°）へ。逆ガンマは [`relative_luminance`] と同じ。
+    /// Converts sRGB (`0xRRGGBB`) to CIELAB (D65, 2°). The inverse gamma is the same as
+    /// [`relative_luminance`].
     fn lab(rgb: u32) -> [f64; 3] {
         let channel = |shift: u32| {
             let c = ((rgb >> shift) & 0xFF) as f64 / 255.0;
@@ -1555,7 +1669,7 @@ mod tests {
         [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
     }
 
-    /// CIELAB の色差（ΔE76）。
+    /// The CIELAB color difference (ΔE76).
     fn delta_e(a: u32, b: u32) -> f64 {
         let (la, lb) = (lab(a), lab(b));
         ((la[0] - lb[0]).powi(2) + (la[1] - lb[1]).powi(2) + (la[2] - lb[2]).powi(2)).sqrt()
@@ -1563,14 +1677,15 @@ mod tests {
 
     #[test]
     fn age_bands_split_at_the_documented_boundaries() {
-        // 境界そのものは純関数で押さえる。装飾器越しに測ると `SystemTime::now()` を 2 回
-        // （項目の組み立てと `decorate`）呼ぶことになり、境界ちょうどの経過時間は必ず
-        // 数マイクロ秒はみ出して隣の帯へ落ちる＝負荷次第で色が変わる検査になる。
+        // The boundaries themselves are pinned with a pure function. Measuring through the
+        // decorator would call `SystemTime::now()` twice (building the item and `decorate`), and
+        // an elapsed time exactly on a boundary would always overshoot by a few microseconds and
+        // fall into the adjacent band = a check whose color changes with the load.
         let h = |hours: u64| Duration::from_secs(hours * 60 * 60);
         for (elapsed, expected) in [
             (Duration::ZERO, AgeBand::Day),
             (h(23), AgeBand::Day),
-            // 境界ちょうどは新しい側（「24 時間以内」に 24 時間を含む）。
+            // Exactly on a boundary goes to the newer side ("within 24 hours" includes 24 hours).
             (h(24), AgeBand::Day),
             (h(24) + Duration::from_secs(1), AgeBand::Week),
             (h(24 * 7), AgeBand::Week),
@@ -1582,19 +1697,21 @@ mod tests {
             assert_eq!(
                 AgeBand::of(elapsed),
                 expected,
-                "経過 {elapsed:?} の帯が違う"
+                "the band is wrong for elapsed {elapsed:?}"
             );
         }
     }
 
     #[test]
     fn each_band_paints_the_modified_column() {
-        // 帯の代表値は境界から十分離しておく（上のテストが境界を持つ）。
+        // Keep the representative value of a band well away from the boundaries (the test above
+        // holds the boundaries).
         //
-        // **両テーマを `FileColorTable::build` に通す**。定数表どうしを比べるだけだと、
-        // `resolve_age_colors` の `if dark { .. } else { .. }` を取り違えてもコントラストの門
-        // （定数表しか見ない）ごと素通りし、ダークの下地にライト用の暗い色が乗る
-        // （セルフレビュー medium）。
+        // **Run both themes through `FileColorTable::build`.** If only the constant tables were
+        // compared with each other, a mix-up of the `if dark { .. } else { .. }` in
+        // `resolve_age_colors` would slip through together with the contrast gate (which looks
+        // only at the constant table), and a dark color meant for light would sit on the dark
+        // ground (a self-review medium).
         for dark in [false, true] {
             let state = FileColorState::new();
             state.refresh(&tokens(dark), &age_config());
@@ -1611,7 +1728,7 @@ mod tests {
                 assert_eq!(
                     roles.modified_color,
                     age_color(band, dark),
-                    "{hours} 時間前が {band:?}（dark={dark}）で塗られていない"
+                    "{hours} hours ago is not painted with {band:?} (dark={dark})"
                 );
             }
         }
@@ -1619,8 +1736,9 @@ mod tests {
 
     #[test]
     fn an_age_override_applies_per_theme() {
-        // 上書きの解決もテーマを跨がない。`resolve_age_colors` が引くマップを取り違えると、
-        // ライトに書いた色がダークでも出る（またはその逆）。
+        // The resolution of overrides does not cross themes either. If the map that
+        // `resolve_age_colors` looks up is mixed up, a color written for light also shows in dark
+        // (or the reverse).
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 age_colors: Some(true),
@@ -1636,31 +1754,37 @@ mod tests {
             assert_eq!(
                 decorate(&state, &aged_item("a.txt", Duration::from_secs(3600))).modified_color,
                 Some(to_colorref(expected).0),
-                "dark={dark} で別テーマの上書きを引いている"
+                "the override of the other theme is looked up with dark={dark}"
             );
         }
     }
 
     #[test]
     fn the_age_color_never_lands_on_the_name() {
-        // 名前列は拡張子色（#865）／偽装名の警告（#1372）の領分。ロールを取り違えると、
-        // 経過時間の色が名前を上書きして拡張子の区別が消える。
+        // The Name column is the domain of the extension color (#865) / the disguised-name warning
+        // (#1372). If the roles are mixed up, the elapsed-time color overwrites the name and the
+        // distinction by extension is lost.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &age_config());
         let roles = decorate(&state, &aged_item("setup.exe", Duration::from_secs(3600)));
         let executable = to_colorref(DEFAULT_COLORS[0].1).0;
-        assert_eq!(roles.text_color, Some(executable), "名前が拡張子色でない");
+        assert_eq!(
+            roles.text_color,
+            Some(executable),
+            "the name is not the extension color"
+        );
         assert_eq!(roles.modified_color, age_color(AgeBand::Day, false));
         assert_ne!(
             roles.text_color, roles.modified_color,
-            "名前と更新日時が同じ色になっている（ロールを取り違えた）"
+            "the name and the modified time have the same color (the roles were mixed up)"
         );
     }
 
     #[test]
     fn a_future_timestamp_is_treated_as_the_newest_band() {
-        // クロック差や、書庫・クラウドが申告する未来の日時。`duration_since` が `Err` を返す
-        // 側へ倒れるので、扱いを決めておかないと「最も古い」と真逆に伝わる。
+        // A clock skew, or a future date reported by an archive or a cloud. It falls to the side
+        // where `duration_since` returns `Err`, so unless the handling is decided, it would convey
+        // "oldest", the exact opposite.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &age_config());
         let future = FileItem::new(
@@ -1679,8 +1803,8 @@ mod tests {
 
     #[test]
     fn an_item_without_a_timestamp_gets_no_age_color() {
-        // 更新日時を供給しない FS・個々の項目（列は `----`）。色だけ付くと、
-        // 値が無いセルが「ある帯に属している」ように見える。
+        // A FS or an individual item that supplies no modified time (the column is `----`). If only
+        // a color were applied, a cell with no value would look like it "belongs to some band".
         let state = FileColorState::new();
         state.refresh(&tokens(false), &age_config());
         assert_eq!(
@@ -1691,7 +1815,8 @@ mod tests {
 
     #[test]
     fn the_parent_entry_gets_no_age_color() {
-        // `..` は隣接フォルダーの入口で、更新日時列も空（#1274 / #1103 と同型）。
+        // `..` is the entry point to the adjacent folder, and its Modified column is empty too
+        // (the same shape as #1274 / #1103).
         let state = FileColorState::new();
         state.refresh(&tokens(false), &age_config());
         let mut parent = aged_item("..", Duration::from_secs(3600));
@@ -1701,8 +1826,8 @@ mod tests {
 
     #[test]
     fn directories_are_colored_by_age_too() {
-        // 拡張子色はディレクトリに付けないが、経過時間は「いつ触ったか」でありフォルダーにも
-        // 意味がある（更新日時列にも値が出ている）。
+        // The extension color is not applied to directories, but the elapsed time is "when it was
+        // touched" and has meaning for folders too (the Modified column also shows a value).
         let state = FileColorState::new();
         state.refresh(&tokens(false), &age_config());
         let mut dir = aged_item("work", Duration::from_secs(3600));
@@ -1715,7 +1840,8 @@ mod tests {
 
     #[test]
     fn age_colors_are_off_unless_asked_for() {
-        // 既定はオプトイン。対象が全ファイルなので、既定で入ると一覧の見た目が全行変わる。
+        // The default is opt-in. Every file is a target, so turning it on by default would change
+        // the look of every row of the list.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
         assert_eq!(
@@ -1726,9 +1852,10 @@ mod tests {
 
     #[test]
     fn the_two_color_axes_switch_independently() {
-        // 乗る列が別（名前列 / 更新日時列）なので、片方を切ってももう片方は残る。
+        // The columns they ride on are separate (Name column / Modified column), so turning one off
+        // leaves the other.
         let aged = aged_item("setup.exe", Duration::from_secs(3600));
-        // 拡張子色を切って経過時間だけ有効に。
+        // Turn off the extension color and enable only the elapsed time.
         let ext_off = AppConfig {
             file_colors: Some(FileColorConfig {
                 enabled: Some(false),
@@ -1741,18 +1868,20 @@ mod tests {
         let state = FileColorState::new();
         state.refresh(&tokens(false), &ext_off);
         let roles = decorate(&state, &aged);
-        assert_eq!(roles.text_color, None, "拡張子色が残っている");
+        assert_eq!(roles.text_color, None, "the extension color remains");
         assert_eq!(roles.modified_color, age_color(AgeBand::Day, false));
-        // 逆向き: 経過時間を切っても拡張子色は残る（既定の組み合わせ）。
+        // The opposite direction: even if the elapsed time is turned off, the extension color
+        // remains (the default combination).
         state.refresh(&tokens(false), &default_config());
         let roles = decorate(&state, &aged);
         assert_eq!(roles.text_color, Some(to_colorref(DEFAULT_COLORS[0].1).0));
-        assert_eq!(roles.modified_color, None, "経過時間の色が残っている");
+        assert_eq!(roles.modified_color, None, "the elapsed-time color remains");
     }
 
     #[test]
     fn high_contrast_drops_the_age_colors_too() {
-        // #905 と同じ判断。ハイコントラストは色ではなく形で区別する配色。
+        // The same decision as #905. High contrast is a color scheme that distinguishes by shape
+        // rather than color.
         let hc = ColorTokens::high_contrast(SystemColors {
             window: COLORREF(0x00_00_00_00),
             window_text: COLORREF(0x00_FF_FF_FF),
@@ -1775,14 +1904,15 @@ mod tests {
             assert_ne!(
                 age_color(band, false),
                 age_color(band, true),
-                "{band:?} でテーマが切り替わっていない"
+                "{band:?} does not switch with the theme"
             );
         }
     }
 
     #[test]
     fn a_broken_age_override_only_drops_its_own_band() {
-        // `[file_colors.light]` と同じ規約。1 行の書き損じで機能ごと落とさない。
+        // The same convention as `[file_colors.light]`. A slip in a single line does not take down
+        // the whole feature.
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 age_colors: Some(true),
@@ -1797,12 +1927,12 @@ mod tests {
         };
         let state = FileColorState::new();
         state.refresh(&tokens(false), &config);
-        // 読めない色の帯は既定へ。
+        // A band with an unreadable color falls to the default.
         assert_eq!(
             decorate(&state, &aged_item("a.txt", Duration::from_secs(3600))).modified_color,
             age_color(AgeBand::Day, false)
         );
-        // 読める上書きは効く。
+        // A readable override takes effect.
         assert_eq!(
             decorate(
                 &state,
@@ -1811,7 +1941,7 @@ mod tests {
             .modified_color,
             Some(to_colorref(0x123456).0)
         );
-        // 未知の帯名は無視され、他の帯を壊さない。
+        // An unknown band name is ignored and does not break the other bands.
         assert_eq!(
             decorate(
                 &state,
@@ -1824,12 +1954,16 @@ mod tests {
 
     #[test]
     fn every_band_has_a_default_color_on_both_themes() {
-        // 帯を 1 つ足して既定色の行を書き忘れると、その帯だけ黒（`COLORREF(0)`）で塗られる
-        // ——`resolve_age_colors` は配列を 0 で初期化するので、抜けは色として現れる。
+        // If a band is added and its default color line is forgotten, only that band is painted
+        // black (`COLORREF(0)`) — `resolve_age_colors` initializes the array with 0, so a gap
+        // shows up as a color.
         assert_eq!(DEFAULT_AGE_COLORS.len(), AgeBand::ALL.len());
         for (i, band) in AgeBand::ALL.into_iter().enumerate() {
-            assert_eq!(DEFAULT_AGE_COLORS[i].0, band, "既定色の並びが ALL と違う");
-            assert_eq!(band.index(), i, "index() が ALL の位置と違う");
+            assert_eq!(
+                DEFAULT_AGE_COLORS[i].0, band,
+                "the order of default colors differs from ALL"
+            );
+            assert_eq!(band.index(), i, "index() differs from the position in ALL");
             assert_eq!(AgeBand::parse(band.as_str()), Some(band));
         }
         assert_eq!(AgeBand::parse("bogus"), None);
@@ -1837,7 +1971,8 @@ mod tests {
 
     #[test]
     fn default_age_colors_are_readable_on_both_themes() {
-        // #865 の既定色と同じ門（WCAG 2.1 本文基準）。更新日時列も本文なので基準は同じ。
+        // The same gate as the default colors of #865 (the WCAG 2.1 body-text criterion). The
+        // Modified column is body text too, so the criterion is the same.
         for dark in [false, true] {
             let bg = colorref_to_rgb(tokens(dark).layer_fill_default);
             for (band, light_rgb, dark_rgb) in DEFAULT_AGE_COLORS {
@@ -1845,9 +1980,9 @@ mod tests {
                 let ratio = contrast_ratio(rgb, bg);
                 assert!(
                     ratio >= MIN_CONTRAST_RATIO,
-                    "{} の {} 既定色 #{rgb:06X} のコントラストが {ratio:.2}:1 しかない",
+                    "the default color #{rgb:06X} of {} ({}) has a contrast of only {ratio:.2}:1",
                     band.as_str(),
-                    if dark { "ダーク" } else { "ライト" }
+                    if dark { "dark" } else { "light" }
                 );
             }
         }
@@ -1855,20 +1990,22 @@ mod tests {
 
     #[test]
     fn age_bands_are_mutually_distinguishable() {
-        // ランプは隣接帯の色相が近いのが正しいので、門は色相距離ではなく色差（ΔE76）。
-        // ここを緩めると「1 週間以内と 1 か月以内が同じ色に見える」が通ってしまう。
+        // In a ramp it is right for the hues of adjacent bands to be close, so the gate is the
+        // color difference (ΔE76), not the hue distance. If this is loosened, "within a week and
+        // within a month look like the same color" gets through.
         //
-        // **通常の文字色（`text_primary`）も同じ集合に入れる**。帯どうしだけを比べると、
-        // ある帯が「色分けを切ったときの色」とほぼ同じでも門を通り、その帯だけ何も伝わらない
-        // 状態になる（セルフレビュー low）。灰色寄りの `older` がいちばん近いので、そこが門。
+        // **The normal text color (`text_primary`) is put into the same set too.** If only the
+        // bands were compared with each other, a band nearly equal to "the color when color coding
+        // is off" would pass the gate, and only that band would convey nothing (a self-review
+        // low). The grayish `older` is the closest, so that is where the gate bites.
         for dark in [false, true] {
-            let theme = if dark { "ダーク" } else { "ライト" };
+            let theme = if dark { "dark" } else { "light" };
             let mut colors: Vec<(&str, u32)> = DEFAULT_AGE_COLORS
                 .iter()
                 .map(|(band, light, dk)| (band.as_str(), if dark { *dk } else { *light }))
                 .collect();
             colors.push((
-                "（通常の文字色）",
+                "(normal text color)",
                 colorref_to_rgb(tokens(dark).text_primary),
             ));
             for (i, (name_a, a)) in colors.iter().enumerate() {
@@ -1876,7 +2013,7 @@ mod tests {
                     let d = delta_e(*a, *b);
                     assert!(
                         d >= MIN_BAND_DELTA_E,
-                        "{name_a} と {name_b} の{theme}既定色が ΔE {d:.1} しか離れていない"
+                        "the {theme} default colors of {name_a} and {name_b} are only ΔE {d:.1} apart"
                     );
                 }
             }
@@ -1885,7 +2022,7 @@ mod tests {
 
     #[test]
     fn config_example_documents_the_current_age_defaults() {
-        // #865 の色表と同じ drift 検出を経過時間の帯にも掛ける。
+        // Apply the same drift detection as the color table of #865 to the elapsed-time bands too.
         for (section, dark) in [("age_light", false), ("age_dark", true)] {
             let documented = documented_colors(section);
             let actual: BTreeMap<String, u32> = DEFAULT_AGE_COLORS
@@ -1894,15 +2031,16 @@ mod tests {
                 .collect();
             assert_eq!(
                 documented, actual,
-                "config.toml.example の [file_colors.{section}] が既定色と食い違う"
+                "[file_colors.{section}] of config.toml.example disagrees with the default colors"
             );
         }
     }
 
-    // --- 属性による色分け（#1438） -----------------------------------------
+    // --- Color coding by attribute (#1438) ---------------------------------
 
-    /// Win32 の属性ビット。テストが読み手として値を持ち、実装（`FileAttrKind::bit`）が
-    /// `windows` クレートの定数から取る値と一致することを `attribute_bits_match_win32` で突き合わせる。
+    /// The Win32 attribute bits. The test holds the values as a reader, and
+    /// `attribute_bits_match_win32` checks that they match the values the implementation
+    /// (`FileAttrKind::bit`) takes from the constants of the `windows` crate.
     const READONLY: u32 = 0x0000_0001;
     const HIDDEN_BIT: u32 = 0x0000_0002;
     const SYSTEM: u32 = 0x0000_0004;
@@ -1910,7 +2048,8 @@ mod tests {
     const COMPRESSED: u32 = 0x0000_0800;
     const ENCRYPTED: u32 = 0x0000_4000;
 
-    /// 属性の色分けだけを有効にした設定（規則は内蔵既定）。
+    /// A configuration that enables only color coding by attribute (the rules are the built-in
+    /// defaults).
     fn attr_config() -> AppConfig {
         AppConfig {
             file_colors: Some(FileColorConfig {
@@ -1921,7 +2060,7 @@ mod tests {
         }
     }
 
-    /// 属性の色分けを有効にし、規則を明示した設定。
+    /// A configuration that enables color coding by attribute and specifies the rules explicitly.
     fn attr_config_with(rules: Vec<AttributeRuleConfig>) -> AppConfig {
         AppConfig {
             file_colors: Some(FileColorConfig {
@@ -1941,7 +2080,8 @@ mod tests {
         }
     }
 
-    /// 属性の既定色（`ItemRoles::text_color` と同じ `COLORREF` の生値）。
+    /// The default color of an attribute (the raw `COLORREF` value, the same as
+    /// `ItemRoles::text_color`).
     fn attr_color(dark: bool) -> Option<u32> {
         let (light_rgb, dark_rgb) = DEFAULT_ATTRIBUTE_COLOR;
         Some(to_colorref(if dark { dark_rgb } else { light_rgb }).0)
@@ -1949,8 +2089,9 @@ mod tests {
 
     #[test]
     fn attribute_bits_match_win32() {
-        // `FileAttrKind::bit` は `windows` クレートの定数から取る。綴りを取り違えても
-        // コンパイルは通る（どれも同じ型の定数）ので、値そのものを突き合わせる。
+        // `FileAttrKind::bit` takes its values from the constants of the `windows` crate. Even if
+        // a spelling is mixed up it still compiles (they are all constants of the same type), so
+        // the values themselves are matched.
         let pairs = [
             (FileAttrKind::ReadOnly, READONLY),
             (FileAttrKind::Hidden, HIDDEN_BIT),
@@ -1963,11 +2104,15 @@ mod tests {
             assert_eq!(
                 kind.bit(),
                 expected,
-                "{} のビットが Win32 の値と違う",
+                "the bit of {} differs from the Win32 value",
                 kind.as_str()
             );
         }
-        assert_eq!(pairs.len(), FileAttrKind::ALL.len(), "属性が増減している");
+        assert_eq!(
+            pairs.len(),
+            FileAttrKind::ALL.len(),
+            "attributes were added or removed"
+        );
     }
 
     #[test]
@@ -1979,15 +2124,16 @@ mod tests {
         assert_eq!(
             FileAttrKind::parse("ReadOnly"),
             None,
-            "綴りは大小を区別する"
+            "spellings are case-sensitive"
         );
     }
 
     #[test]
     fn attribute_color_is_distinct_from_every_group_color() {
-        // 属性色は名前列で拡張子グループの色を置き換える。同系色にすると「緑の名前」が
-        // 画像なのか属性付きなのか読めなくなるので、警告色（#1372）と同じ門を通す。
-        // 既定色を変えるときはここが門になる。
+        // The attribute color replaces the extension group color on the Name column. If it were
+        // made a similar color, a "green name" could no longer be read as an image or as having an
+        // attribute, so it goes through the same gate as the warning color (#1372). When the
+        // default colors are changed, this is the gate.
         for dark in [false, true] {
             let attribute = if dark {
                 DEFAULT_ATTRIBUTE_COLOR.1
@@ -1995,7 +2141,7 @@ mod tests {
                 DEFAULT_ATTRIBUTE_COLOR.0
             };
             let attribute_hue = hue_degrees(attribute)
-                .unwrap_or_else(|| panic!("属性色 #{attribute:06X} が無彩色で色相を持たない"));
+                .unwrap_or_else(|| panic!("attribute color #{attribute:06X} is achromatic"));
             let warning = if dark {
                 SUSPICIOUS_COLOR.1
             } else {
@@ -2006,7 +2152,7 @@ mod tests {
                 .map(|(group, light_rgb, dark_rgb)| {
                     (group.as_str(), if dark { *dark_rgb } else { *light_rgb })
                 })
-                .chain(std::iter::once(("偽装名の警告", warning)));
+                .chain(std::iter::once(("disguised name", warning)));
             for (label, fg) in others {
                 let Some(other_hue) = hue_degrees(fg) else {
                     continue;
@@ -2014,8 +2160,8 @@ mod tests {
                 let distance = hue_distance(attribute_hue, other_hue);
                 assert!(
                     distance >= MIN_WARNING_HUE_DISTANCE,
-                    "属性色 #{attribute:06X}（色相 {attribute_hue:.0}°）は {label} の {} 用色 #{fg:06X}（{other_hue:.0}°）と {distance:.0}° しか離れていない",
-                    if dark { "ダーク" } else { "ライト" },
+                    "attribute color #{attribute:06X} (hue {attribute_hue:.0}°) is only {distance:.0}° away from the {label} {} color #{fg:06X} ({other_hue:.0}°)",
+                    if dark { "dark" } else { "light" },
                 );
             }
         }
@@ -2023,7 +2169,8 @@ mod tests {
 
     #[test]
     fn attribute_colors_are_off_unless_asked_for() {
-        // 既定オフ。名前列で拡張子色を上書きする軸なので、勝手に入ると既存の色の意味が変わる。
+        // Off by default. It is an axis that overrides the extension color on the Name column, so
+        // if it came on by itself the meaning of the existing colors would change.
         assert!(!AppConfig::default().attribute_colors_enabled());
         let state = FileColorState::new();
         state.refresh(&tokens(false), &default_config());
@@ -2041,7 +2188,7 @@ mod tests {
                 assert_eq!(
                     roles.text_color,
                     attr_color(dark),
-                    "属性 {bit:#x} に既定色が付かない"
+                    "the default color is not applied to attribute {bit:#x}"
                 );
             }
         }
@@ -2049,26 +2196,31 @@ mod tests {
 
     #[test]
     fn attributes_outside_the_default_rules_are_not_painted() {
-        // アーカイブ属性はほぼ全ファイルに立っており、隠しは淡色表示が受け持つ。
-        // 既定の規則に入れると、一覧の大半が属性色になるか、表し方が二重になる。
+        // The archive attribute is set on almost every file, and hidden is covered by the
+        // grayed-out display. If put into the default rules, most of the list would take the
+        // attribute color, or there would be two ways of expressing it.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &attr_config());
         for bit in [ARCHIVE_BIT, HIDDEN_BIT, COMPRESSED, ENCRYPTED] {
             let roles = decorate(&state, &item("notes.unknownext", FileType::File, bit));
             assert_eq!(
                 roles.text_color, None,
-                "属性 {bit:#x} が既定の規則で塗られている"
+                "attribute {bit:#x} is painted by the default rules"
             );
         }
     }
 
     #[test]
     fn the_attribute_color_outranks_the_extension_color() {
-        // 拡張子色が勝つと、属性を出すために設定を入れた利用者に何も見えない。
+        // If the extension color won, a user who turned the setting on to show attributes would see
+        // nothing.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &attr_config());
         let plain = decorate(&state, &item("setup.exe", FileType::File, 0));
-        assert!(plain.text_color.is_some(), "前提: exe には拡張子色が付く");
+        assert!(
+            plain.text_color.is_some(),
+            "premise: an exe gets an extension color"
+        );
         let readonly = decorate(&state, &item("setup.exe", FileType::File, READONLY));
         assert_eq!(readonly.text_color, attr_color(false));
         assert_ne!(readonly.text_color, plain.text_color);
@@ -2076,8 +2228,9 @@ mod tests {
 
     #[test]
     fn the_warning_outranks_the_attribute_color() {
-        // 偽装名は誤実行を防ぐための表示で、属性より上。属性色で塗ってしまうと
-        // 「読み取り専用なだけの普通のファイル」に見える。
+        // A disguised name is a display meant to prevent mistaken execution, and ranks above
+        // attributes. If it were painted with the attribute color, it would look like "an ordinary
+        // file that is merely read-only".
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 attribute_colors: Some(true),
@@ -2093,22 +2246,24 @@ mod tests {
 
     #[test]
     fn a_readonly_directory_is_not_painted() {
-        // **フォルダーの `READONLY` は「読み取り専用」ではなく「カスタム表示あり
-        // （`desktop.ini`）」の印**。実測（開発機・2026-09-05）でユーザープロファイル直下は
-        // 62 フォルダー中 13 がこのビットを持ち、Desktop / Documents / Downloads / Pictures /
-        // OneDrive が並ぶ。当てると最もよく開くフォルダーが軒並み属性色になる。
+        // **`READONLY` on a folder is not "read-only" but the mark of "has a custom view
+        // (`desktop.ini`)"**. In a measurement (the dev machine, 2026-09-05), 13 of the 62 folders
+        // directly under the user profile have this bit, and Desktop / Documents / Downloads /
+        // Pictures / OneDrive line up. If it were applied, the most frequently opened folders
+        // would all get the attribute color.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &attr_config());
         let dir = decorate(&state, &item("Documents", FileType::Directory, READONLY));
         assert_eq!(dir.text_color, None);
-        // ファイルの `READONLY` は言葉どおりの意味なので当たる（除外はフォルダーだけ）。
+        // `READONLY` on a file has its literal meaning, so it hits (only folders are excluded).
         let file = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
         assert_eq!(file.text_color, attr_color(false));
     }
 
     #[test]
     fn a_skipped_rule_does_not_stop_the_scan() {
-        // `readonly` を先頭に書いたフォルダーで走査を打ち切ると、2 本目以降が効かなくなる。
+        // If the scan were cut off at a folder for a user who wrote `readonly` first, the second
+        // and later rules would stop working.
         let config = attr_config_with(vec![
             rule("readonly", Some("#111111"), None),
             rule("system", Some("#222222"), None),
@@ -2121,8 +2276,9 @@ mod tests {
 
     #[test]
     fn directories_get_the_attribute_color_but_the_parent_entry_does_not() {
-        // 拡張子色分けと違ってフォルダーを除外しない（システムフォルダー・読み取り専用
-        // フォルダーは属性そのものに意味がある）。`..` はどの装飾の対象にもしない。
+        // Unlike color coding by extension, folders are not excluded (for system folders and
+        // read-only folders the attribute itself has meaning). `..` is made a target of no
+        // decoration.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &attr_config());
         let dir = decorate(
@@ -2136,8 +2292,9 @@ mod tests {
 
     #[test]
     fn items_without_attributes_are_untouched() {
-        // クラウド・書庫・SFTP は属性を持たず 0 を入れる（`filesystem_requirements.md`）。
-        // ビット判定が「0 にも当たる」形だと、それらの FS で一覧が丸ごと属性色になる。
+        // Clouds, archives and SFTP have no attributes and put 0 (`filesystem_requirements.md`).
+        // If the bit test were of a form that "also hits 0", the whole list on those FSes would
+        // take the attribute color.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &attr_config());
         let roles = decorate(&state, &item_at("doc", "gdrive://xyz", FileType::File, 0));
@@ -2146,7 +2303,8 @@ mod tests {
 
     #[test]
     fn the_first_matching_rule_wins() {
-        // 並びが評価順。後ろの規則が勝つと、利用者が書いた順序に意味が無くなる。
+        // The order is the evaluation order. If a later rule won, the order the user wrote would
+        // have no meaning.
         let config = attr_config_with(vec![
             rule("system", Some("#112233"), None),
             rule("readonly", Some("#445566"), None),
@@ -2164,19 +2322,20 @@ mod tests {
 
     #[test]
     fn written_rules_replace_the_built_in_ones() {
-        // 継ぎ足しにすると「書いた規則がどこへ入るか」を利用者が決められない。
+        // If they were appended, the user could not decide "where the rules they wrote go".
         let config = attr_config_with(vec![rule("compressed", Some("#0000FF"), None)]);
         let state = FileColorState::new();
         state.refresh(&tokens(false), &config);
         let compressed = decorate(&state, &item("a.unknownext", FileType::File, COMPRESSED));
         assert_eq!(compressed.text_color, Some(to_colorref(0x0000FF).0));
         let readonly = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
-        assert_eq!(readonly.text_color, None, "既定の規則が残っている");
+        assert_eq!(readonly.text_color, None, "the default rules remain");
     }
 
     #[test]
     fn an_empty_rule_table_is_not_the_same_as_writing_nothing() {
-        // `Some(&[])`（空の表を書いた）で既定が戻ってくるのは説明が付かない。
+        // It would be hard to explain the defaults coming back on `Some(&[])` (an empty table was
+        // written).
         let state = FileColorState::new();
         state.refresh(&tokens(false), &attr_config_with(Vec::new()));
         let roles = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
@@ -2207,8 +2366,9 @@ mod tests {
 
     #[test]
     fn broken_attribute_rules_only_drop_their_own_row() {
-        // 壊れた 1 行で機能ごと落とさない。読めない色は既定色へ倒して規則自体は生かし、
-        // 属性名の無い行・未知の属性名の行だけを捨てる。
+        // A single broken line does not take down the whole feature. An unreadable color falls to
+        // the default color while the rule itself is kept, and only a line with no attribute name
+        // or with an unknown attribute name is dropped.
         let config = attr_config_with(vec![
             AttributeRuleConfig {
                 attr: None,
@@ -2225,7 +2385,7 @@ mod tests {
         assert_eq!(
             system.text_color,
             attr_color(false),
-            "読めない色は既定へ倒す"
+            "an unreadable color falls to the default"
         );
         let readonly = decorate(&state, &item("a.unknownext", FileType::File, READONLY));
         assert_eq!(readonly.text_color, Some(to_colorref(0x123456).0));
@@ -2233,7 +2393,8 @@ mod tests {
 
     #[test]
     fn all_rules_broken_means_no_attribute_color() {
-        // 全部落ちたときに内蔵既定へ戻すと、利用者が置き換えた規則が黙って復活する。
+        // If it went back to the built-in defaults when all were dropped, the rules the user
+        // replaced would silently come back.
         let config = attr_config_with(vec![rule("nosuchattr", Some("#FFFFFF"), None)]);
         let state = FileColorState::new();
         state.refresh(&tokens(false), &config);
@@ -2246,7 +2407,8 @@ mod tests {
 
     #[test]
     fn the_attribute_color_survives_disabled_coloring() {
-        // 拡張子別の色分けを切っても属性色は残る（`dim_hidden` と同じ独立性）。
+        // Even if color coding by extension is turned off, the attribute color remains (the same
+        // independence as `dim_hidden`).
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 enabled: Some(false),
@@ -2273,17 +2435,21 @@ mod tests {
 
     #[test]
     fn hidden_attribute_items_can_be_both_dimmed_and_colored() {
-        // 淡色（行の状態）と属性色（名前の色）は別の軸なので同時に効く。
+        // Graying out (the state of the row) and the attribute color (the color of the name) are
+        // separate axes, so they take effect at the same time.
         let config = attr_config_with(vec![rule("hidden", None, None)]);
         let state = FileColorState::new();
         state.refresh(&tokens(false), &config);
         let roles = decorate(&state, &item("a.txt", FileType::File, HIDDEN_BIT));
         assert_eq!(roles.text_color, attr_color(false));
-        assert!(roles.dimmed, "隠し属性の淡色表示まで止まっている");
+        assert!(
+            roles.dimmed,
+            "even the grayed-out display of the hidden attribute has stopped"
+        );
     }
 
-    /// `config.toml.example` の `[[file_colors.attribute_rules]]` ブロックを読む。
-    /// `(属性名, ライト色, ダーク色)` を書かれた順に返す。
+    /// Reads the `[[file_colors.attribute_rules]]` blocks of `config.toml.example`. Returns
+    /// `(attribute name, light color, dark color)` in the order written.
     fn documented_attribute_rules() -> Vec<(String, u32, u32)> {
         let example = include_str!("../../../config.toml.example");
         let mut out = Vec::new();
@@ -2323,14 +2489,15 @@ mod tests {
         flush(&mut current, &mut out);
         assert!(
             !out.is_empty(),
-            "example に [[file_colors.attribute_rules]] ブロックが無い"
+            "the example has no [[file_colors.attribute_rules]] block"
         );
         out
     }
 
     #[test]
     fn config_example_documents_the_current_attribute_defaults() {
-        // #865 / #1416 と同じ drift 検出。example の先頭 2 ブロックが内蔵既定そのもの。
+        // The same drift detection as #865 / #1416. The first 2 blocks of the example are the
+        // built-in defaults themselves.
         let documented = documented_attribute_rules();
         let expected: Vec<(String, u32, u32)> = DEFAULT_ATTRIBUTE_RULES
             .iter()
@@ -2345,26 +2512,30 @@ mod tests {
         assert_eq!(
             documented[..expected.len()],
             expected[..],
-            "config.toml.example の [[file_colors.attribute_rules]] が内蔵既定と食い違う"
+            "[[file_colors.attribute_rules]] of config.toml.example disagrees with the built-in defaults"
         );
     }
 
-    /// `config.toml.example` が**例として配る**規則の色に要求する色相距離（度）。
+    /// The hue distance (in degrees) required of the colors of the rules that `config.toml.example`
+    /// **hands out as examples**.
     ///
-    /// 内蔵既定に課す [`MIN_WARNING_HUE_DISTANCE`]（40°）より緩いのは、既定色と違って
-    /// この色を採るかどうかは利用者が選ぶため。それでも門を置くのは、**例はそのまま
-    /// 写される**から——`config_repository` の検査が example を全行 uncomment して読ませている
-    /// とおり、ここが利用者の唯一の入口になる。
+    /// It is looser than the [`MIN_WARNING_HUE_DISTANCE`] (40°) imposed on the built-in defaults
+    /// because, unlike the default colors, whether to adopt these colors is the user's choice.
+    /// The gate is still placed because **the example is copied as is** — as the check in
+    /// `config_repository` uncomments every line of the example and reads it, this is the users'
+    /// only entry point.
     ///
-    /// 30° は「既にグループ色どうしが取っている最小距離」（`Audio` 181.1° と `Document` 213.1°
-    /// の 32.0°）のすぐ下。これ以上緩めると**同一色**を配っても門を通る——実際、最初の例は
-    /// 圧縮属性に `document` グループとビット単位で同じ色を書いており、コメントだけが
-    /// 「色相が近い」と誤って主張していた（セルフレビュー medium）。
+    /// 30° is just below "the smallest distance that the group colors already keep from each
+    /// other" (32.0° between `Audio` at 181.1° and `Document` at 213.1°). Loosened further, even
+    /// handing out the **identical color** would pass the gate — in fact the first example wrote,
+    /// for the compressed attribute, a color bit-for-bit the same as the `document` group, while
+    /// only the comment wrongly claimed "the hue is close" (a self-review medium).
     const MIN_EXAMPLE_HUE_DISTANCE: f64 = 30.0;
 
     #[test]
     fn config_example_rule_colors_are_distinguishable() {
-        // 既定の 2 規則は同じ 1 色なので、比較対象から属性色そのものは外す（自分との距離 0°）。
+        // The 2 default rules are the same single color, so the attribute color itself is left out
+        // of the comparison targets (a distance of 0° from itself).
         for (dark, attribute) in [
             (false, DEFAULT_ATTRIBUTE_COLOR.0),
             (true, DEFAULT_ATTRIBUTE_COLOR.1),
@@ -2382,12 +2553,12 @@ mod tests {
                         if dark { *dark_rgb } else { *light_rgb },
                     )
                 })
-                .chain([("偽装名の警告".to_string(), warning)])
+                .chain([("disguised name".to_string(), warning)])
                 .collect();
             for (attr, light_rgb, dark_rgb) in documented_attribute_rules() {
                 let rgb = if dark { dark_rgb } else { light_rgb };
                 if rgb == attribute {
-                    continue; // 既定の属性色をそのまま書いた規則（既定の 2 本）。
+                    continue; // A rule that wrote the default attribute color as is (the 2 defaults).
                 }
                 let Some(rule_hue) = hue_degrees(rgb) else {
                     continue;
@@ -2399,8 +2570,8 @@ mod tests {
                     let distance = hue_distance(rule_hue, other_hue);
                     assert!(
                         distance >= MIN_EXAMPLE_HUE_DISTANCE,
-                        "example の attr = {attr:?} に書いた {} 用色 #{rgb:06X}（色相 {rule_hue:.0}°）は {label} の #{fg:06X}（{other_hue:.0}°）と {distance:.0}° しか離れていない",
-                        if dark { "ダーク" } else { "ライト" },
+                        "the {} color #{rgb:06X} (hue {rule_hue:.0}°) written for attr = {attr:?} in the example is only {distance:.0}° away from #{fg:06X} ({other_hue:.0}°) of {label}",
+                        if dark { "dark" } else { "light" },
                     );
                 }
             }
@@ -2409,18 +2580,20 @@ mod tests {
 
     #[test]
     fn config_example_only_names_real_attributes() {
-        // example に書いた綴りが実装で解釈できないと、そのまま写した利用者の規則が黙って落ちる。
+        // If a spelling written in the example cannot be interpreted by the implementation, the
+        // rule of a user who copied it as is would silently be dropped.
         for (attr, _, _) in documented_attribute_rules() {
             assert!(
                 FileAttrKind::parse(&attr).is_some(),
-                "config.toml.example の attr = {attr:?} を解釈できない"
+                "cannot interpret attr = {attr:?} of config.toml.example"
             );
         }
     }
 
-    // --- 作成日時の経過時間の色分け（#1438） -------------------------------
+    // --- Color coding by the elapsed time of the created time (#1438) ------
 
-    /// 作成日時だけを「今から `elapsed` 前」にした項目（更新日時は持たせない）。
+    /// An item with only the created time set to "`elapsed` before now" (no modified time is
+    /// given).
     fn created_item(name: &str, elapsed: Duration) -> FileItem {
         let mut item = FileItem::new(
             name.to_string(),
@@ -2434,7 +2607,7 @@ mod tests {
         item
     }
 
-    /// 作成日時の色分けだけを有効にした設定。
+    /// A configuration that enables only color coding by the created time.
     fn created_age_config() -> AppConfig {
         AppConfig {
             file_colors: Some(FileColorConfig {
@@ -2470,7 +2643,7 @@ mod tests {
                 assert_eq!(
                     roles.created_color,
                     age_color(band, dark),
-                    "{:?} の色が作成日時列へ載らない",
+                    "the color of {:?} does not land on the Created column",
                     band
                 );
             }
@@ -2479,8 +2652,9 @@ mod tests {
 
     #[test]
     fn the_two_date_columns_switch_independently() {
-        // 色表は共用するが門は別。片方だけ有効にしたときにもう片方の列が色付くと、
-        // 「更新はまだ新しいのに作成も暖色」といった読み違いが起きる。
+        // The color table is shared but the gate is separate. If the other column got colored when
+        // only one is enabled, a misreading such as "the modification is still recent and the
+        // creation is also a warm color" would arise.
         let both = AppConfig {
             file_colors: Some(FileColorConfig {
                 age_colors: Some(true),
@@ -2511,8 +2685,9 @@ mod tests {
 
     #[test]
     fn the_two_date_columns_share_one_band_table() {
-        // 帯の色は「新しい＝暖色」という 1 つの意味。列ごとに別の色表を持つと、同じ
-        // 「24 時間以内」が列によって違う色になる。上書きも 1 か所で両方に効く。
+        // The color of a band has one meaning, "new = warm color". If each column had a separate
+        // color table, the same "within 24 hours" would be a different color depending on the
+        // column. An override also takes effect on both from one place.
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 age_colors: Some(true),
@@ -2533,7 +2708,8 @@ mod tests {
 
     #[test]
     fn an_item_without_a_created_time_gets_no_color() {
-        // 作成日時を供給しない FS（S3・SFTP/FTP・書庫・Dropbox。#1748）は列も `----`。
+        // A FS that supplies no created time (S3, SFTP/FTP, archives, Dropbox; #1748) has `----` in
+        // the column too.
         let state = FileColorState::new();
         state.refresh(&tokens(false), &created_age_config());
         let roles = decorate(&state, &aged_item("a.txt", Duration::from_secs(60)));
@@ -2573,9 +2749,10 @@ mod tests {
 
     #[test]
     fn neither_date_color_lands_on_the_name() {
-        // 経過時間の色は日時列だけ。名前列（拡張子色・警告色・属性色）へ漏れると、
-        // どちらの軸の色か読めなくなる。#1416 の同名の検査は更新日時列だけを見ており、
-        // 作成日時列を足したぶんをここで測る。
+        // The elapsed-time colors go on the date columns only. If they leaked onto the Name column
+        // (extension color, warning color, attribute color), it could no longer be read which
+        // axis a color belongs to. The same-named check of #1416 looks only at the Modified
+        // column, and the part added by the Created column is measured here.
         let config = AppConfig {
             file_colors: Some(FileColorConfig {
                 age_colors: Some(true),
