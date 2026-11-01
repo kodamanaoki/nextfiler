@@ -203,7 +203,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 後続 | follower | | A request queued behind the one currently prompting for the same archive key. |
 | 武装 | arming / arm | `arm_pinned_drag` | Readying a drag of a pinned item so that a drop inside the section reorders instead of moving the real folder. |
 | 天井 | ceiling | `is_archive_root` | The top of a file system's own jurisdiction, such as an archive root: above it is another file system, so a walk up for an existing ancestor stops there. |
-| 横断集約一覧 | cross-FS aggregated listing | `cross_fs_listing_*` | A list whose rows point at real items on several file systems, such as the Pinned section (`pinned://`) or a tag view; operations resolve the file system per row. |
+| 横断集約一覧 | cross-FS aggregated listing | `is_cross_fs_listing` | A list whose rows point at real items on several file systems, such as the Pinned section (`pinned://`) or a tag view; operations resolve the file system per row. |
 | 最後の砦 | last line of defense | | The final check that refuses an operation even when every entry point before it missed the case, such as the writability check at submission. |
 | 任意選択 Undo | selective Undo | `undo_controller::selective` | Undoing an entry picked from the history list instead of the top one; its *blockers* (阻害元, `undo_blockers`) are the later entries whose items overlap with it. |
 | 専用経路 | dedicated route | `CompletionRoute::Dedicated` | A job whose result is carried by a dedicated `AppMessage` variant to the controller that waits for it, so the generic completion handling ignores its completion notification. |

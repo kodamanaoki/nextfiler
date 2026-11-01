@@ -243,11 +243,11 @@ struct CreateDirRequest {
     active_idx: usize,
     /// Where to create (= the current folder of that pane).
     current: VirtualPath,
-    /// Whether to offer "move the selected items into this folder".
+    /// Whether to offer "Move the selected items into it".
     offer_move: bool,
     /// The initial value of that checkbox.
     prefer_move: bool,
-    /// The initial value of "open this folder after creating" (the previous choice).
+    /// The initial value of "Open the new folder after creating it" (the previous choice).
     entered_last_time: bool,
 }
 
@@ -1890,9 +1890,9 @@ impl FileOperationController {
         // opening the real entity for an archive), so it is not something to trigger on every plain
         // creation. The actual resolution comes after the dialog.
         let offer_move = Self::can_offer_move_into_new_dir(state);
-        // The initial value of "open this folder after creating" is the previous choice (#1483).
-        // Reading and writing the settings is done from the UI thread by convention (the same
-        // manner as `last_extract_skip_single_root` of extraction).
+        // The initial value of "Open the new folder after creating it" is the previous choice
+        // (#1483). Reading and writing the settings is done from the UI thread by convention (the
+        // same manner as `last_extract_skip_single_root` of extraction).
         let entered_last_time = state
             .services
             .config_repository
@@ -2179,7 +2179,7 @@ impl FileOperationController {
         NavigationController::navigate_to_path(state, window, pending.pane_index, target, None);
     }
 
-    /// Whether "move the selected items into this folder" may be offered (#1412).
+    /// Whether "Move the selected items into it" may be offered (#1412).
     ///
     /// **Only when the list has the focus and the selection is not empty.** The tree is excluded
     /// because the tree's selection is "the place itself" — it could end up putting the current
@@ -2222,8 +2222,8 @@ impl FileOperationController {
         // The root of a synced folder cannot be moved (#2440). A defense not reachable from the
         // current UI — the offer is limited to list focus (`can_offer_move_into_new_dir`), and in a
         // `sync://` listing the current folder is read-only and the creation itself is refused. It
-        // is placed so that the sync root is not moved even if the offer conditions or the rules
-        // for the creation destination change.
+        // is placed so that the synced-folder root is not moved even if the offer conditions or the
+        // rules for the creation destination change.
         if Self::synced_root_selection(state) {
             Self::warn_and_restore(state, crate::fl!("toast-synced-root-not-movable"));
             return None;
@@ -4367,7 +4367,7 @@ impl FileOperationController {
     ///
     /// The held filter is the user's declaration of intent to "target only what is visible on the
     /// screen right now", so it is attached only to **the entries the user chooses as copy /
-    /// move** (menu, key, internal D&D, transfer to a registered folder). It is not attached to
+    /// move** (menu, key, internal D&D, transfer to a bookmark). It is not attached to
     /// other verbs — the reason differs per verb.
     ///
     /// - **Delete** is not an operation that narrows the amount carried, and leaving things
@@ -4704,9 +4704,9 @@ impl FileOperationController {
     /// delete become "would succeed if run, yet grayed out in the menu" (or the reverse).
     ///
     /// **Only `sync://` is made false even when `is_cross_fs_listing` is true** (#2440). Its rows
-    /// resolve the FS per row (copy goes through), but move and delete of a sync root are refused
-    /// by the gatekeeper (`synced_root_selection`), so the menu does not enable them — avoid
-    /// creating "clickable but refused".
+    /// resolve the FS per row (copy goes through), but move and delete of a synced-folder root are
+    /// refused by the gatekeeper (`synced_root_selection`), so the menu does not enable them —
+    /// avoid creating "clickable but refused".
     pub(crate) fn rows_resolve_own_fs(current: &VirtualPath) -> bool {
         (crate::application::navigator::is_cross_fs_listing(current)
             && !crate::presentation::utils::is_synced_root(current))
@@ -4822,7 +4822,7 @@ impl FileOperationController {
     /// `placement` is the placement at the destination (#1645). Only for
     /// [`TransferPlacement::KeepFolders`] is the location the listing carried reproduced under the
     /// destination (hierarchy-preserving copy / move). The other entries (D&D, paste, transfer to
-    /// a registered folder) remain [`TransferPlacement::Flat`] as before.
+    /// a bookmark) remain [`TransferPlacement::Flat`] as before.
     ///
     /// There are 3 ways to decide the destination, and the branch is **in this one place**
     /// (#1403):
@@ -5789,7 +5789,7 @@ impl FileOperationController {
             // confirmation (#1484), a lift, and a transfer with a mask post a confirmation dialog
             // and return `None`, and are submitted later if approved. Returning false here would
             // tell the drag source of a virtual drag `NONE` (not accepted) even though the
-            // transfer runs, and the noted marks would also be canceled. Count it as accepted once
+            // transfer runs, and the noted marks would also be discarded. Count it as accepted once
             // it has proceeded to submission. Over-reporting happens when the user cancels in the
             // confirmation dialog (the note is updated as specified, and COPY is returned to the
             // virtual drag's source — the source is not erased by an internal drop, so there is no
@@ -6927,8 +6927,8 @@ impl FileOperationController {
     /// The merge point that places our own contents onto the OS clipboard (#872 / #874 / #1433).
     /// Returns `true` on success.
     ///
-    /// Both "copy / cut to the clipboard" and the re-placement of "paste from the clipboard
-    /// history" go through here. Placing, recording the submission (`mark_*`), attaching and
+    /// Both "Copy to Clipboard" / "Cut to Clipboard" and the re-placement of "Paste from Clipboard
+    /// History" go through here. Placing, recording the submission (`mark_*`), attaching and
     /// detaching the dimmed display, and recording into the history are gathered in one place, so
     /// whichever side places it, the flush at exit, the route choice of the paste, and the order
     /// of the history are the same.
@@ -7262,13 +7262,13 @@ impl FileOperationController {
     /// Re-places generation `id` of the clipboard history (#1433) onto the clipboard and pastes it
     /// into the active pane's current folder.
     ///
-    /// The re-placement goes through the same merge point as "copy / cut to the clipboard"
-    /// ([`place_on_clipboard`](Self::place_on_clipboard)), and the paste goes through the same
-    /// [`paste_to`](Self::paste_to) as [`handle_clipboard_paste`](Self::handle_clipboard_paste).
-    /// So a cut generation becomes a move and reports its completion, a virtual-data generation
-    /// enters our own efficient route, and the chosen generation moves to the head of the history.
-    /// The chosen generation remains as the clipboard contents (it can also be pasted into
-    /// Explorer).
+    /// The re-placement goes through the same merge point as "Copy to Clipboard" / "Cut to
+    /// Clipboard" ([`place_on_clipboard`](Self::place_on_clipboard)), and the paste goes through
+    /// the same [`paste_to`](Self::paste_to) as
+    /// [`handle_clipboard_paste`](Self::handle_clipboard_paste). So a cut generation becomes a move
+    /// and reports its completion, a virtual-data generation enters our own efficient route, and
+    /// the chosen generation moves to the head of the history. The chosen generation remains as the
+    /// clipboard contents (it can also be pasted into Explorer).
     ///
     /// If the destination is not writable, refuse **before re-placing** — having the clipboard
     /// contents swapped merely by choosing in a place where it cannot be pasted would be a side
@@ -8561,7 +8561,7 @@ impl FileOperationController {
     /// The registration index arrives paired with the generation at which it was counted, and if
     /// the list changed during the drag it is rejected (because the same index could point to a
     /// different folder). The FS is resolved with the active pane's navigator, the same as the
-    /// transfer to a registered folder (`finish_registered_transfer`) and a tree node. Even if a
+    /// transfer to a bookmark (`finish_registered_transfer`) and a tree node. Even if a
     /// synthetic view (a search result, a tag listing) has been registered, it is not made a
     /// destination.
     fn resolve_registered_folder_drop_target(
@@ -8618,7 +8618,7 @@ impl FileOperationController {
         Some((path.clone(), tab.navigator.get_current_fs()))
     }
 
-    /// Transfers the selected items to one of the registered folders
+    /// Transfers the selected items to one of the bookmarks
     /// (`IDM_*_TO_REGISTERED_FOLDER`).
     ///
     /// The dialog is opened by posting (#1942). **The target is fixed from the selection at the
@@ -8654,7 +8654,7 @@ impl FileOperationController {
     /// resolution declines. The refusal of a root that copy / move lets through at the entry point
     /// (#1164) and the refusal of a read-only source for a move (#1328) never existed at this
     /// entry point and have not been added now (whether to add gatekeepers to an entry point that
-    /// only chooses the destination from the registered folders is a separate decision). The
+    /// only chooses the destination from the bookmarks is a separate decision). The
     /// destination-side refusal (a synthetic view, #2256) is in
     /// [`finish_registered_transfer`](Self::finish_registered_transfer), after the destination is
     /// decided.
@@ -8679,7 +8679,7 @@ impl FileOperationController {
         );
     }
 
-    /// Transfers the selected items to the folder chosen in the registered folders' hierarchical
+    /// Transfers the selected items to the folder chosen in the bookmarks' hierarchical
     /// menu (the cascade destination menu, #1359) (`copy-to-folder-menu` /
     /// `move-to-folder-menu`).
     ///
@@ -8709,7 +8709,7 @@ impl FileOperationController {
         );
     }
 
-    /// Fixes the target of a transfer to a registered folder (the list dialog / the cascade
+    /// Fixes the target of a transfer to a bookmark (the list dialog / the cascade
     /// destination menu, #1359). When it does not transfer (no target, a move that includes a
     /// synced-folder root, zero registrations, or the source cannot be built), it notifies and
     /// returns `None`. The source cannot be built either because the target's FS cannot be looked
@@ -8726,8 +8726,8 @@ impl FileOperationController {
         TagSourceKeys,
     )> {
         // If the selection is empty, return silently (including a state where the cursor is only
-        // on `..`, #1274). This is placed before the check for registered folders so as not to say
-        // "no registered folders" when there is no target.
+        // on `..`, #1274). This is placed before the check for bookmarks so as not to say
+        // "No bookmarks" when there is no target.
         if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
             return None;
@@ -8753,7 +8753,7 @@ impl FileOperationController {
             return None;
         }
         // Resolve the target and the source FS as a pair per item. The destination is merely chosen
-        // from the registered folders, so the placement is always `Flat` (hierarchy-preserving
+        // from the bookmarks, so the placement is always `Flat` (hierarchy-preserving
         // copy and flatten copy do not exist at this entry point).
         // When the source could not be built — the target's FS cannot be looked up (for the tree,
         // signed out or connection lost #1545; for a synthetic listing, the service of that row
@@ -8772,7 +8772,7 @@ impl FileOperationController {
         Some((state.ui.pane_manager.active_pane_index(), sources, tag_keys))
     }
 
-    /// Opens the list of registered folders as the transfer destination (the delivery target of
+    /// Opens the list of bookmarks as the transfer destination (the delivery target of
     /// [`ModalDialogKind::TransferToRegisteredFolder`], #1942).
     ///
     /// The borrow is split into 3 segments "before opening / during the modal / after closing"
@@ -8854,7 +8854,7 @@ impl FileOperationController {
         );
     }
 
-    /// The common part after the destination of a transfer to a registered folder (the list
+    /// The common part after the destination of a transfer to a bookmark (the list
     /// dialog / the cascade destination menu, #1359) has been decided. If `dest` is `None`
     /// (closed without choosing), it only restores the focus.
     ///
@@ -10648,7 +10648,7 @@ impl FileOperationController {
     /// Tells the user that the source could not be built (the FS cannot be looked up, or the place
     /// cannot be a source, [`SourceResolveFailure`]) and returns the focus to the listing (#2115).
     ///
-    /// The **only outlet** for transfer, link creation, transfer to a registered folder, delete,
+    /// The **only outlet** for transfer, link creation, transfer to a bookmark, delete,
     /// compress, extract, rename, and lift. If each entry point held its own wording, a silent
     /// no-op would come back when an entry point is added (delete and compress actually were so).
     /// It is made a modal because that is the presentation that transfer (#1545) was already
@@ -18571,7 +18571,7 @@ mod tests {
 
     /// The commit of a manual internal D&D (`ILVN_DROP`) returns whether it was accepted to the
     /// drag source's view as an LRESULT (1 / 0) (#2463). The view looks at this alone to decide
-    /// whether to keep or cancel the note of the preceding mark.
+    /// whether to keep or discard the note of the preceding mark.
     ///
     /// **Fails when**: the notification arm discards the result of `handle_drop` and returns a
     /// fixed value (with a fixed 0, the note is canceled on every accepted manual D&D; with a

@@ -983,7 +983,8 @@ impl FileOperationController {
             error.as_deref(),
             &rows,
             &if report.is_some_and(|r| has_verify_rows(&r.unfinished)) {
-                // "Not carried" does not fit a row that was carried but does not match (#1387).
+                // "Items not transferred" does not fit a row that was carried but does not match
+                // (#1387).
                 if is_move {
                     crate::fl!("job-list-detail-unfinished-verify-move", count = rows.len())
                 } else {
@@ -2621,7 +2622,7 @@ mod tests {
             .collect()
     }
 
-    /// "Move the selected items into this folder" is offered only **when the list has focus and
+    /// "Move the selected items into it" is offered only **when the list has focus and
     /// there is a selection** (#1412). When opened from the dedicated command, the check is on
     /// from the start.
     ///
