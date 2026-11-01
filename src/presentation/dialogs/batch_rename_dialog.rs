@@ -2656,7 +2656,7 @@ impl DialogState {
                 // fields by hand and then choose the same item again — that is, the most natural
                 // operation, "I want to put it back". From the user's side, the name is shown
                 // but it does not come back. `CBN_SELENDOK`, which represents the confirmation
-                // of the selection itself, is also routed to the same path. Even if both arrive,
+                // of the selection itself, also goes through the same route. Even if both arrive,
                 // [`apply_preset`](DialogState::apply_preset) only writes the same values, so the
                 // result does not change when it takes effect twice. **`CBN_SELENDCANCEL` /
                 // `CBN_CLOSEUP`, which are sent on cancel (Esc), are not picked up** — if they

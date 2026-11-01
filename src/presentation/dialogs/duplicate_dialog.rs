@@ -945,8 +945,8 @@ mod tests {
         assert_eq!(rows[1].path, PathBuf::from(r"C:\work\b\photo.jpg"));
     }
 
-    /// "Everything but the first" always keeps the head of each group. **A selection in which
-    /// everything disappears cannot be made.**
+    /// "Select All But First in Each Set" always keeps the head of each group. **A selection in
+    /// which everything disappears cannot be made.**
     #[test]
     fn extra_selection_always_keeps_one_per_group() {
         let rows = duplicate_rows(&scan());

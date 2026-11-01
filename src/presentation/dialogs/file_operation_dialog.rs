@@ -1357,7 +1357,7 @@ impl DialogState {
     ///
     /// `↑` / `↓` select a candidate, `Tab` (without `Shift`) confirms and goes to the next level,
     /// and `Esc` closes only the candidates. If they are closed it does nothing and returns `false`
-    /// (leaving the existing cycling through history / bookmarks, focus traversal and canceling
+    /// (leaving the existing cycling through history / bookmarks, focus cycle and canceling
     /// the dialog).
     fn on_completion_key(&mut self, window: HWND, vk: u16) -> bool {
         let text = Self::get_edit_text(self.edit_handle);
@@ -1410,7 +1410,7 @@ impl DialogState {
 
         // Only while the candidates are open does the input field receive `Tab` and `Esc` (#2317).
         // The modal loop's `IsDialogMessageW` handles them without delivering them to the input
-        // field (`Tab` is focus traversal, `Esc` is `IDCANCEL`), so writing only the `WM_KEYDOWN`
+        // field (`Tab` is focus cycle, `Esc` is `IDCANCEL`), so writing only the `WM_KEYDOWN`
         // branch would never be reached (the same kind of problem as #1410).
         if message == WM_GETDLGCODE {
             let code = call_old(message, wparam, lparam);
@@ -2031,7 +2031,7 @@ impl DialogState {
             );
         }
 
-        // Rows are created in declaration order. Tab traversal follows the creation order (Z
+        // Rows are created in declaration order. The Tab cycle follows the creation order (Z
         // order), so it goes name field → each row → OK/Cancel.
         let mut extra_handles = Vec::with_capacity(extra.len());
         for (index, kind) in extra.iter().enumerate() {
@@ -2043,7 +2043,7 @@ impl DialogState {
 
         let button_y = s(button_y_96(extra.len()));
         // The "Assist" of a single rename (#2676) is at the left end of the button band. It adds no
-        // row, so the height does not change. It is created before OK / Cancel, so Tab traversal
+        // row, so the height does not change. It is created before OK / Cancel, so the Tab cycle
         // goes input field → Assist → OK → Cancel.
         if rename_assist {
             let (x, y, w, h) = Self::assist_button_rect(extra.len(), dpi);

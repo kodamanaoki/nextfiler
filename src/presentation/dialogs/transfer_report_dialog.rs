@@ -394,7 +394,8 @@ pub fn show(
     }));
     let state_ptr = Rc::into_raw(state.clone());
 
-    // "Items Not Copied" does not fit a verification row (carried but does not match, etc.) (#1387).
+    // "Items Not Copied" does not fit a verification row (carried but does not match, etc.)
+    // (#1387).
     let title = report_title(report_kind(is_move, has_verify));
     let handle = DialogHelper::register_and_create_window(WindowCreateParams {
         parent,

@@ -661,13 +661,13 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("window.left_tabs", "State storage (tab session)"),
     (
         "window.left_active_tab_index",
-        "State storage (session of the tabs)",
+        "State storage (tab session)",
     ),
     ("window.left_locked_tabs", "State storage (tab session)"),
     ("window.right_tabs", "State storage (tab session)"),
     (
         "window.right_active_tab_index",
-        "State storage (session of the tabs)",
+        "State storage (tab session)",
     ),
     ("window.right_locked_tabs", "State storage (tab session)"),
     ("window.preview_visible", "State storage (preview shown)"),

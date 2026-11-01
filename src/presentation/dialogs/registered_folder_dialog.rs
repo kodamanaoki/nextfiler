@@ -557,7 +557,7 @@ mod tests {
 
     /// The list box is something to pick from with `LBS_NOTIFY` (unlike the `LBS_NOSEL` of
     /// `delete_confirm_dialog`, it is not read-only). The three, including the action and Close
-    /// buttons, must be in the tab ring (#1682).
+    /// buttons, must be in the Tab cycle (#1682).
     #[test]
     fn the_list_and_both_buttons_are_reachable_by_tab() {
         let host = host();
@@ -569,7 +569,7 @@ mod tests {
         }
 
         let control = |id: i32| unsafe { GetDlgItem(Some(host), id) }.expect("no such control");
-        // The ring follows the creation order (Z order). [Browse Tree…] (#1359) is in it too.
+        // The cycle follows the creation order (Z order). [Browse Tree…] (#1359) is in it too.
         let ring = [
             control(ID_LISTBOX),
             control(ID_BTN_GO),
@@ -583,7 +583,7 @@ mod tests {
             assert_eq!(
                 next,
                 ring[(i + 1) % ring.len()],
-                "cannot move on from stop {i} of the tab ring (WS_TABSTOP missing)"
+                "cannot move on from stop {i} of the Tab cycle (WS_TABSTOP missing)"
             );
         }
 
