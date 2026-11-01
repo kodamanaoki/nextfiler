@@ -1,21 +1,25 @@
-//! 「ファイル操作 > タイムスタンプ」パネル（#1486 / #1485）。運んだフォルダーの更新日時を
-//! 保持するかどうかと、更新日時の比較で「同時刻」とみなす許容差を決める。
+//! The "File operations > Timestamps" panel (#1486 / #1485). It decides whether the modification
+//! time of a carried folder is preserved, and the tolerance within which modification times
+//! compared are regarded as the "same time".
 //!
-//! [`panel_file_operations`](super::panel_file_operations) と**同じ `[file_operations]`
-//! セクション**を触るので、書き戻しは clone-modify-write（[`SettingsPanel::write_to_config`]
-//! の規約）で、自分が持つキーだけを書き換える。
+//! It touches the **same `[file_operations]` section** as
+//! [`panel_file_operations`](super::panel_file_operations), so the write-back is
+//! clone-modify-write (the convention of [`SettingsPanel::write_to_config`]) and rewrites only the
+//! keys this panel owns.
 //!
-//! # 既定の向きが 2 つで違う
+//! # The two defaults point in different directions
 //!
-//! - **フォルダーの更新日時**（#1486）は既定オフ＝現行挙動。既にあるフォルダーへ混ぜて運ぶと
-//!   宛先フォルダー自身の日時まで出所のものになるため、利用者が選んだときだけ書き換える。
-//! - **許容差**（#1485）は空欄＝既定 2 秒で、こちらは「無効」ではない。FAT/exFAT と DOS 時刻の
-//!   粒度がそもそも 2 秒で、比較マーク（#861）とフォルダー同期（#940）は #1485 以前から同じ
-//!   2 秒を効かせていた。`0` と書いたときだけ厳密比較になる。
+//! - **The folder modification time** (#1486) defaults to off = the current behavior. When a
+//!   folder is merged into an existing one while carrying, even the destination folder's own times
+//!   would become those of the source, so it is rewritten only when the user chooses it.
+//! - **The tolerance** (#1485) is blank = the default of 2 seconds, and this one is not
+//!   "disabled". The granularity of FAT/exFAT and DOS time is 2 seconds to begin with, and the
+//!   comparison mark (#861) and folder synchronization (#940) had applied the same 2 seconds
+//!   since before #1485. Only writing `0` makes the comparison exact.
 //!
-//! 数値欄は `ES_NUMBER` で数字以外を弾き、読み出し時に
-//! [`MAX_TOLERANCE_SECS`] へクランプする（`watch` / `icons` パネルと同じ規約——**保存値と
-//! 実際に効く値をずらさない**）。
+//! The numeric field rejects non-digits with `ES_NUMBER` and clamps to [`MAX_TOLERANCE_SECS`]
+//! when read (the same convention as the `watch` / `icons` panels — **never let the saved value
+//! and the value that actually takes effect drift apart**).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -33,34 +37,40 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（2000 番台は操作前の確認）。
+// Control ids are split into a band of one hundred per panel (the 2000s are the confirmations
+// before an operation).
 pub const ID_TIMESTAMPS_DIR_TIMES_CHECK: i32 = 2100;
 pub const ID_TIMESTAMPS_DIR_TIMES_DESC: i32 = 2101;
 pub const ID_TIMESTAMPS_TOLERANCE_LABEL: i32 = 2102;
 pub const ID_TIMESTAMPS_TOLERANCE_EDIT: i32 = 2103;
 pub const ID_TIMESTAMPS_TOLERANCE_DESC: i32 = 2104;
 
-// `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
-// ここで定義する（値は winuser.h）。
+// The `windows` crate does not expose the button style and message constants, so they are
+// defined here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 行送りは 96dpi 換算で 20px。**ページ全体の説明は置かない**——2 つの設定はどちらも自分の
-// 説明ラベルを持っており、上に総論を重ねると 446px の枠に許容差の説明が入らなくなる。
+// The line pitch is 20px at 96dpi. **No description for the whole page is placed** — both of the
+// two settings have their own description label, and stacking an overview above would leave no
+// room for the tolerance's description in the 446px frame.
 //
-// フォルダーの更新日時（#1486）の説明は **7 行ぶん**。幅 442 は全角およそ 27 文字で、ja の
-// 文面は実測 5 行・en はそれより長い（アクセス権パネルに置いてあったときと同じ見積もり）。
+// The description of the folder modification time (#1486) gets room for **7 lines**. A width of
+// 442 is about 27 full-width characters, and the ja text measured 5 lines while en is longer than
+// that (the same estimate as when it sat in the Permissions panel).
 const DIR_TIMES: (i32, i32, i32, i32) = (16, 12, 460, 20);
 const DIR_TIMES_DESC: (i32, i32, i32, i32) = (34, 34, 442, 140);
-// 許容差（#1485）。説明は **10 行ぶん**。較正は `panel_unattended.rs` の実測（幅 460・
-// en 507 文字が 8 行）で、**en 1 行あたりおよそ 63 文字**。この文面は en 494 文字＝約 8 行
-// なので 200px（10 行）は 2 行ぶんの余裕がある。**ja だけ見て決めない**——ja は 216 文字＝
-// 約 8 行で、同じ文面でも en のほうが先に溢れる（#1448 で 2 度踏んだ形）。
-// 「0 で厳密」「3600 で夏時間」といった詳細は docs 側に置き、ここは長くしない。
-// OK/キャンセルの領域（446）の手前で止める。
+// The tolerance (#1485). The description gets room for **10 lines**. The calibration is the
+// measurement in `panel_unattended.rs` (width 460, 507 en characters in 8 lines), which gives
+// **about 63 en characters per line**. This text is 494 en characters = about 8 lines, so 200px
+// (10 lines) has 2 lines of slack. **Do not decide by looking only at ja** — ja is 216 characters
+// = about 8 lines, and even for the same text en overflows first (a shape stepped on twice in
+// #1448).
+// Details such as "0 means exact" and "3600 means daylight saving time" are left to the docs, and
+// this text is not made longer.
+// It stops short of the OK/Cancel area (446).
 const TOLERANCE_LABEL: (i32, i32, i32, i32) = (16, 186, 460, 20);
 const TOLERANCE_EDIT: (i32, i32, i32, i32) = (16, 208, 120, 24);
 const TOLERANCE_DESC: (i32, i32, i32, i32) = (16, 238, 460, 200);
@@ -73,36 +83,38 @@ const ALL_IDS: [i32; 5] = [
     ID_TIMESTAMPS_TOLERANCE_DESC,
 ];
 
-/// タイムスタンプカテゴリのパネル。
+/// The panel of the Timestamps category.
 pub struct TimestampsPanel {
     container: HWND,
     dir_times: HWND,
     tolerance: HWND,
 }
 
-/// 数値入力欄に出す初期値。`None`（既定のまま）は空欄。
+/// The initial value shown in the numeric input field. `None` (left at the default) is blank.
 fn number_text(value: Option<u32>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-/// チェックボックスが入っているか。
+/// Whether the check box is checked.
 fn is_checked(ctrl: HWND) -> bool {
-    // SAFETY: `ctrl` はこのパネルが保持する有効なチェックボックス。
+    // SAFETY: `ctrl` is the valid check box this panel holds.
     let state =
         unsafe { SendMessageW(ctrl, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     state == BST_CHECKED
 }
 
-/// 入力された秒数を保存する形にする。
+/// Turns the entered number of seconds into the form to be saved.
 ///
-/// 空欄（`None`）はキーごと書かない＝既定 2 秒。桁あふれも `None` へ倒す——**入力を捨てて
-/// 既定で動く**ほうが、途中まで読んだ数字で動くより説明が付く（`watch` パネルと同じ規約）。
-/// 範囲内の値は上限へクランプして保存し、保存値と実際に効く値をずらさない。
+/// A blank (`None`) writes no key at all = the default of 2 seconds. An overflow also falls to
+/// `None` — **discarding the input and running with the default** is easier to explain than
+/// running with a partially read number (the same convention as the `watch` panel). A value in
+/// range is clamped to the upper limit and saved, so the saved value and the value that actually
+/// takes effect do not drift apart.
 fn clamp_tolerance(typed: Option<u32>) -> Option<u32> {
     typed.map(|secs| secs.min(MAX_TOLERANCE_SECS))
 }
 
-/// 数値入力欄を読む。空欄と、数値として読めない入力は `None`。
+/// Reads the numeric input field. A blank, or input that cannot be read as a number, is `None`.
 fn read_number(hwnd: HWND) -> Option<u32> {
     let text = read_edit(hwnd);
     if text.is_empty() {
@@ -111,7 +123,7 @@ fn read_number(hwnd: HWND) -> Option<u32> {
     text.parse::<u32>().ok()
 }
 
-/// EDIT の内容を取り出す（前後の空白は落とす）。
+/// Takes out the contents of the EDIT (leading and trailing whitespace is dropped).
 fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -126,7 +138,7 @@ fn read_edit(hwnd: HWND) -> String {
     }
 }
 
-/// タイムスタンプパネルのコントロールを生成する。
+/// Creates the controls of the Timestamps panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -144,7 +156,7 @@ pub fn create(
         .rect(DIR_TIMES.0, DIR_TIMES.1, DIR_TIMES.2, DIR_TIMES.3)
         .id(ID_TIMESTAMPS_DIR_TIMES_CHECK)
         .build()?;
-    // SAFETY: `dir_times` は直前に作った有効なチェックボックス。
+    // SAFETY: `dir_times` is the valid check box created just above.
     unsafe {
         let check = if file_operations.preserve_dir_timestamps.unwrap_or(false) {
             BST_CHECKED
@@ -223,8 +235,8 @@ impl SettingsPanel for TimestampsPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。アクセス権のキーは
-        // `panel_file_operations` が持つので、ここでは触らない。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). The permission
+        // keys belong to `panel_file_operations`, so they are not touched here.
         let mut file_operations = config.file_operations.clone().unwrap_or_default();
         file_operations.preserve_dir_timestamps = Some(is_checked(self.dir_times));
         file_operations.timestamp_tolerance_secs = clamp_tolerance(read_number(self.tolerance));
@@ -271,8 +283,9 @@ mod tests {
     use super::*;
     use crate::domain::timestamp_tolerance::{DEFAULT_TOLERANCE_SECS, TimestampTolerance};
 
-    /// 空欄は「キーを書かない」＝既定。`0` は**書く**——厳密比較は既定とは別の選択なので、
-    /// 同じ `None` へ畳むと利用者が選べなくなる。
+    /// A blank means "write no key" = the default. `0` **is written** — an exact comparison is a
+    /// choice separate from the default, so folding it into the same `None` would leave the user
+    /// unable to choose it.
     #[test]
     fn an_empty_field_is_absent_but_zero_is_saved() {
         assert_eq!(clamp_tolerance(None), None);
@@ -287,8 +300,9 @@ mod tests {
         );
     }
 
-    /// 保存する値も上限でクランプする。保存値と実際に効く値がずれると、設定を見ても挙動が
-    /// 説明できない（#1420 と同じ形）。
+    /// The saved value is also clamped to the upper limit. If the saved value and the value that
+    /// actually takes effect drift apart, the behavior cannot be explained even by looking at the
+    /// settings (the same shape as #1420).
     #[test]
     fn the_saved_value_is_clamped_like_the_resolved_one() {
         assert_eq!(clamp_tolerance(Some(u32::MAX)), Some(MAX_TOLERANCE_SECS));
@@ -299,8 +313,8 @@ mod tests {
         assert_eq!(clamp_tolerance(Some(3600)), Some(3600));
     }
 
-    /// 初期表示は保存値そのまま。空欄と `0` を見分けられないと、開いて閉じるだけで
-    /// 厳密比較が既定へ戻る。
+    /// The initial display is the saved value as it is. If a blank and `0` cannot be told apart,
+    /// merely opening and closing returns the exact comparison to the default.
     #[test]
     fn the_field_shows_the_saved_value_verbatim() {
         assert_eq!(number_text(None), "");

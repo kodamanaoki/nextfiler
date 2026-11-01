@@ -1,14 +1,18 @@
-//! 「ファイル操作 > 仮想ごみ箱」パネル（#1434 / #2715）。ごみ箱の無い保存先で削除した
-//! 項目の保持日数と、1 回の削除で退避できるサイズの上限を決める。
+//! The "File operations > Virtual Trash" panel (#1434 / #2715). It decides the number of days to
+//! keep items deleted on a destination without a Recycle Bin, and the upper limit of the size that
+//! can be set aside by one deletion.
 //!
-//! [`panel_file_operations`](super::panel_file_operations) と**同じ `[file_operations]`
-//! セクション**を触るので、書き戻しは clone-modify-write（[`SettingsPanel::write_to_config`]
-//! の規約）で、自分が持つ 2 キーだけを書き換える。
+//! It touches the **same `[file_operations]` section** as
+//! [`panel_file_operations`](super::panel_file_operations), so the write-back is
+//! clone-modify-write (the convention of [`SettingsPanel::write_to_config`]) and rewrites only the
+//! 2 keys this panel owns.
 //!
-//! 数値欄は `ES_NUMBER` で数字以外を弾き、保存前に [`Config::virtual_trash_days`] /
-//! [`Config::virtual_trash_max_bytes`] と同じ範囲へクランプする——**保存値と実際に効く値を
-//! ずらさない**。空欄と、数字以外を含む入力は `None`（キーを書かない＝既定）。数字だけの桁あふれは上限へ飽和させる。
-//! 日数の `0` は「使わない」という別の選択なので `Some(0)` として書く。
+//! The numeric fields reject non-digits with `ES_NUMBER` and clamp, before saving, to the same
+//! range as [`Config::virtual_trash_days`] / [`Config::virtual_trash_max_bytes`] — **never let the
+//! saved value and the value that actually takes effect drift apart**. A blank, and input that
+//! contains non-digits, is `None` (no key is written = the default). An overflow of digits only is
+//! saturated to the upper limit. A `0` for the days is a separate choice, "not used", so it is
+//! written as `Some(0)`.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -28,7 +32,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（3400 番台は注意喚起）。
+// Control ids are split into a band of one hundred per panel (the 3400s are Attention).
 pub const ID_VTRASH_DESC: i32 = 3500;
 pub const ID_VTRASH_DAYS_LABEL: i32 = 3501;
 pub const ID_VTRASH_DAYS_EDIT: i32 = 3502;
@@ -37,20 +41,21 @@ pub const ID_VTRASH_MAX_LABEL: i32 = 3504;
 pub const ID_VTRASH_MAX_EDIT: i32 = 3505;
 pub const ID_VTRASH_MAX_DESC: i32 = 3506;
 
-// 行送りは 96dpi 換算で 20px。較正は `panel_unattended.rs` の実測（幅 460・en 507 文字が
-// 8 行）で、**en 1 行あたりおよそ 63 文字**。**ja だけ見て決めない**——同じ文面でも en の
-// ほうが先に溢れる（#1448 で 2 度踏んだ形）。OK/キャンセルの領域（446）の手前で止める。
+// The line pitch is 20px at 96dpi. The calibration is the measurement in `panel_unattended.rs`
+// (width 460, 507 en characters in 8 lines), which gives **about 63 en characters per line**.
+// **Do not decide by looking only at ja** — even for the same text en overflows first (a shape
+// stepped on twice in #1448). It stops short of the OK/Cancel area (446).
 //
-// ページ説明: en 約 270 文字＝約 5 行。枠は 100px（5 行）。
+// Page description: about 270 en characters = about 5 lines. The frame is 100px (5 lines).
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
 const DAYS_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 20);
 const DAYS_EDIT: (i32, i32, i32, i32) = (16, 142, 120, 24);
-// 日数の説明: en 約 290 文字＝約 5 行。枠は 100px（5 行）。
+// Days description: about 290 en characters = about 5 lines. The frame is 100px (5 lines).
 const DAYS_DESC: (i32, i32, i32, i32) = (16, 172, 460, 100);
 const MAX_LABEL: (i32, i32, i32, i32) = (16, 280, 460, 20);
 const MAX_EDIT: (i32, i32, i32, i32) = (16, 302, 120, 24);
-// 上限の説明: en 約 200 文字＝約 4 行。枠は 100px（5 行）で下端 432。**どの説明も文面を
-// 伸ばさないこと**——下に 14px しか残っていない。
+// Limit description: about 200 en characters = about 4 lines. The frame is 100px (5 lines) and the
+// bottom edge is 432. **Do not lengthen the text of any description** — only 14px is left below.
 const MAX_DESC: (i32, i32, i32, i32) = (16, 332, 460, 100);
 
 const ALL_IDS: [i32; 7] = [
@@ -63,33 +68,36 @@ const ALL_IDS: [i32; 7] = [
     ID_VTRASH_MAX_DESC,
 ];
 
-/// 仮想ごみ箱カテゴリのパネル。
+/// The panel of the Virtual Trash category.
 pub struct VirtualTrashPanel {
     container: HWND,
     days: HWND,
     max_mb: HWND,
 }
 
-/// 数値入力欄に出す初期値。`None`（既定のまま）は空欄。
+/// The initial value shown in the numeric input field. `None` (left at the default) is blank.
 fn number_text<T: ToString>(value: Option<T>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-/// 入力された保持日数を保存する形にする。`0` は「使わない」として残す。
+/// Turns the entered number of days to keep into the form to be saved. `0` is kept as "not used".
 fn clamp_days(typed: Option<u32>) -> Option<u32> {
     typed.map(|days| days.min(MAX_VIRTUAL_TRASH_DAYS))
 }
 
-/// 入力された上限（MB）を保存する形にする。`AppConfig::virtual_trash_max_bytes` と同じ範囲。
+/// Turns the entered limit (MB) into the form to be saved. The same range as
+/// `AppConfig::virtual_trash_max_bytes`.
 fn clamp_max_mb(typed: Option<u64>) -> Option<u64> {
     typed.map(|mb| mb.clamp(1, MAX_VIRTUAL_TRASH_MAX_MB))
 }
 
-/// 入力欄の文字列を数値にする。空欄と、数字以外を含む入力（貼り付け）は `None`。
+/// Turns the string in the input field into a number. A blank, and input containing non-digits
+/// (a paste), is `None`.
 ///
-/// **数字だけの桁あふれは `saturated` へ飽和させる**。`None`（＝既定）へ倒すと、上限より大きい
-/// 値を打った利用者が 1 桁多いだけで黙って既定の 7 日に戻され、入力の大小と効く値が単調で
-/// なくなる。飽和させれば後段のクランプで上限になる。
+/// **An overflow of digits only is saturated to `saturated`.** If it fell to `None` (= the
+/// default), a user who typed a value larger than the limit would be silently returned to the
+/// default of 7 days by one extra digit, and the size of the input and the value that takes effect
+/// would no longer be monotonic. If saturated, the later clamp turns it into the upper limit.
 fn parse_number<T: std::str::FromStr>(text: &str, saturated: T) -> Option<T> {
     if text.is_empty() {
         return None;
@@ -101,12 +109,12 @@ fn parse_number<T: std::str::FromStr>(text: &str, saturated: T) -> Option<T> {
     }
 }
 
-/// 数値入力欄を読む。規則は [`parse_number`]。
+/// Reads the numeric input field. The rules are in [`parse_number`].
 fn read_number<T: std::str::FromStr>(hwnd: HWND, saturated: T) -> Option<T> {
     parse_number(&read_edit(hwnd), saturated)
 }
 
-/// EDIT の内容を取り出す（前後の空白は落とす）。
+/// Takes out the contents of the EDIT (leading and trailing whitespace is dropped).
 fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -121,7 +129,7 @@ fn read_edit(hwnd: HWND) -> String {
     }
 }
 
-/// 仮想ごみ箱パネルのコントロールを生成する。
+/// Creates the controls of the Virtual Trash panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -212,7 +220,8 @@ impl SettingsPanel for VirtualTrashPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。他のキーは触らない。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). Other keys are
+        // not touched.
         let mut file_operations = config.file_operations.clone().unwrap_or_default();
         file_operations.virtual_trash_days = clamp_days(read_number(self.days, u32::MAX));
         file_operations.virtual_trash_max_mb = clamp_max_mb(read_number(self.max_mb, u64::MAX));
@@ -280,8 +289,9 @@ mod tests {
         }
     }
 
-    /// 空欄は「キーを書かない」＝既定 7 日。`0` は**書く**——「使わない」は既定とは別の選択
-    /// なので、同じ `None` へ畳むと利用者が選べなくなる。
+    /// A blank means "write no key" = the default of 7 days. `0` **is written** — "not used" is a
+    /// choice separate from the default, so folding it into the same `None` would leave the user
+    /// unable to choose it.
     #[test]
     fn an_empty_field_is_absent_but_zero_days_is_saved() {
         assert_eq!(clamp_days(None), None);
@@ -290,9 +300,10 @@ mod tests {
         assert_eq!(with_days(clamp_days(Some(0))).virtual_trash_days(), 0);
     }
 
-    /// 保存値を読み側（`AppConfig::virtual_trash_*`）で解釈した結果が、打った値をそのまま
-    /// 解釈した結果と一致し、保存値自体が範囲内であること。ずれると設定ファイルを見ても
-    /// 挙動が説明できない。
+    /// The result of interpreting the saved value on the reading side
+    /// (`AppConfig::virtual_trash_*`) matches the result of interpreting the typed value as it
+    /// is, and the saved value itself is within range. If they drift apart, the behavior cannot be
+    /// explained even by looking at the settings file.
     #[test]
     fn the_saved_value_resolves_like_the_typed_one() {
         for v in [0u32, 1, 7, 3650, 3651, u32::MAX] {
@@ -318,8 +329,8 @@ mod tests {
         }
     }
 
-    /// 初期表示は保存値そのまま。空欄と `0` を見分けられないと、開いて閉じるだけで
-    /// 「使わない」が既定へ戻る。
+    /// The initial display is the saved value as it is. If a blank and `0` cannot be told apart,
+    /// merely opening and closing returns "not used" to the default.
     #[test]
     fn the_field_shows_the_saved_value_verbatim() {
         assert_eq!(number_text::<u32>(None), "");
@@ -328,7 +339,8 @@ mod tests {
         assert_eq!(number_text(Some(1_048_576u64)), "1048576");
     }
 
-    /// 自分の 2 キーだけを書き、他のキーを残す。数字だけの桁あふれは上限へ飽和する。
+    /// Writes only its own 2 keys and leaves the other keys. An overflow of digits only saturates
+    /// to the upper limit.
     #[test]
     fn write_to_config_touches_only_its_own_keys() {
         let host = PanelHost::visible();
@@ -341,7 +353,7 @@ mod tests {
             ..Default::default()
         };
         let panel = create(host.container(), HFONT::default(), 96, &config)
-            .expect("仮想ごみ箱のパネルを作れない");
+            .expect("cannot create the Virtual Trash panel");
 
         let days = host.control(ID_VTRASH_DAYS_EDIT);
         let max = host.control(ID_VTRASH_MAX_EDIT);
@@ -354,14 +366,15 @@ mod tests {
         }
         panel.write_to_config(&mut config);
 
-        let saved = config.file_operations.expect("file_operations が消えた");
+        let saved = config.file_operations.expect("file_operations disappeared");
         assert_eq!(saved.virtual_trash_days, Some(30));
         assert_eq!(saved.virtual_trash_max_mb, Some(MAX_VIRTUAL_TRASH_MAX_MB));
         assert_eq!(saved.copy_acl.as_deref(), Some("preserve"));
     }
 
-    /// 数字だけの桁あふれは飽和値、数字以外を含む入力と空欄は `None`。桁あふれを `None` へ
-    /// 倒すと、上限を 1 桁超えて打っただけで黙って既定（7 日）に戻る。
+    /// An overflow of digits only gives the saturated value; input containing non-digits and a
+    /// blank are `None`. If the overflow fell to `None`, typing just one digit beyond the limit
+    /// would silently return to the default (7 days).
     #[test]
     fn digit_overflow_saturates_instead_of_falling_back_to_the_default() {
         assert_eq!(parse_number("", u32::MAX), None);

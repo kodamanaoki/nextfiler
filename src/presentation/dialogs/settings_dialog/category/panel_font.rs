@@ -34,10 +34,10 @@ const FONT_IDS: [i32; 4] = [
     ID_FONT_SIZE_EDIT,
 ];
 
-/// フォントカテゴリのパネル。フォント名エディットとサイズスピンを保持する。
+/// The panel of the Font category. It holds the font name edit and the size spin.
 ///
-/// テーマモード（`ThemePanel`）と同じ `config.theme` を共有するが、
-/// index 順（テーマ=4 → フォント=5）で clone→変更→格納するため互いを破壊しない。
+/// It shares the same `config.theme` as the theme mode (`ThemePanel`), but since they clone,
+/// modify and store in index order (Theme=4 → Font=5), they do not destroy each other.
 pub struct FontPanel {
     container: HWND,
     family_edit: HWND,
@@ -45,7 +45,7 @@ pub struct FontPanel {
     size_spin: HWND,
 }
 
-/// フォントパネルのコントロールを生成する。
+/// Creates the controls of the Font panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,

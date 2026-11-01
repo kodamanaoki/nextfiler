@@ -1,13 +1,16 @@
-//! 「詳細設定 > 設定一覧」パネル（#2809）。`config.toml` のキーを about:config のように一覧し、
-//! 専用パネルの無いキーを 1 つずつ編集する。
+//! The "Advanced > All Settings" panel (#2809). It lists the keys of `config.toml` like
+//! about:config and edits, one at a time, the keys that have no dedicated panel.
 //!
-//! 一覧に出すキーは [`config_catalog::CATALOG`]。編集は [`ConfigDraft`] に溜め、OK 押下時に
-//! **変えたキーだけ**を書き戻す（何も変えていなければ config に触れない）。
+//! The keys shown in the list are [`config_catalog::CATALOG`]. Edits accumulate in a
+//! [`ConfigDraft`], and on OK **only the changed keys** are written back (if nothing was changed,
+//! the config is not touched).
 //!
-//! **専用パネルのあるキーと表の配列は読み取り専用。** 専用パネルは OK のとき開いた時点の自分の
-//! 値で書き戻すので、一覧から書いても消える。値は見せ、編集欄・［適用］・［既定に戻す］は
-//! 無効にして、専用パネルがあれば［パネルを開く］だけ有効にする。ダイアログ本体への依頼は
-//! [`WM_SETTINGS_OPEN_CATEGORY`] を投函するだけで、受けて選択を切り替えるのは本体の仕事。
+//! **Keys that have a dedicated panel, and arrays of tables, are read-only.** A dedicated panel
+//! writes back its own value from the time it was opened when OK is pressed, so anything written
+//! from the list would be erased. The value is shown, the edit field, [Apply] and [Reset to
+//! default] are disabled, and when there is a dedicated panel only [Open panel] is enabled. The
+//! request to the dialog itself just posts [`WM_SETTINGS_OPEN_CATEGORY`]; receiving it and
+//! switching the selection is the dialog's job.
 
 mod draft;
 
@@ -43,7 +46,7 @@ use super::CATEGORIES;
 use super::config_catalog::{ConfigKeySpec, KeyKind};
 use draft::{ConfigDraft, State, candidates, hint, is_read_only, parse_edit};
 
-// コントロール id はダイアログ全体で一意にする（#855）。3702 番までが使用中。
+// Control ids are unique across the whole dialog (#855). Up to 3702 is in use.
 pub const ID_CL_FILTER_LABEL: i32 = 3710;
 pub const ID_CL_FILTER: i32 = 3711;
 pub const ID_CL_LIST: i32 = 3712;
@@ -65,10 +68,12 @@ const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u32 = 1;
 
-/// (id, x, y, w, h) の 96 DPI 基準レイアウト。パネル領域は 520×446（`settings_dialog/layout.rs`）。
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// (`settings_dialog/layout.rs`).
 ///
-/// 値の編集は EDIT と COMBOBOX を同じ位置に重ね、種類で片方だけ見せる。コンボの高さには
-/// ドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+/// For editing the value, an EDIT and a COMBOBOX are overlaid at the same position, and only one
+/// of them is shown depending on the kind. The combo's height includes the drop-down part (the
+/// `CBS_DROPDOWNLIST` convention; the closed height is automatic).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CL_FILTER_LABEL, 16, 13, 90, 18),
     (ID_CL_FILTER, 110, 10, 240, 24),
@@ -83,14 +88,15 @@ const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CL_MESSAGE, 16, 384, 488, 40),
 ];
 
-/// 一覧の列幅（96 DPI 基準）。合計は一覧の幅から縦スクロールバーぶんを引いた程度。
+/// The column widths of the list (96 DPI-based). The total is about the list's width minus the
+/// vertical scroll bar.
 const COLUMN_WIDTHS: [i32; 3] = [220, 170, 70];
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 設定一覧カテゴリのパネル。
+/// The panel of the All Settings category.
 pub struct ConfigListPanel {
     container: HWND,
     list: HWND,
@@ -98,19 +104,21 @@ pub struct ConfigListPanel {
     edit: HWND,
     combo: HWND,
     draft: RefCell<ConfigDraft>,
-    /// いま一覧に出ている行（行の並び順）。
+    /// The rows currently shown in the list (in row order).
     shown: RefCell<Vec<&'static ConfigKeySpec>>,
-    /// 一覧の組み直し・行の更新中。それが起こす `LVN_ITEMCHANGED` を無視する。
+    /// The list is being rebuilt or a row is being updated. The `LVN_ITEMCHANGED` it causes is
+    /// ignored.
     repopulating: Cell<bool>,
-    /// 値の欄を利用者が変えたが、まだ［適用］していない。
+    /// The user changed the value field but has not pressed [Apply] yet.
     ///
-    /// 値の欄で Enter を押すとダイアログの既定ボタン（OK）が走る。［適用］を押す前の入力が
-    /// そこで黙って捨てられないよう、OK の保存より前にこれを確定する
-    /// （[`commit_pending`](SettingsPanel::commit_pending)。受け付けなければ保存しない）。
+    /// Pressing Enter in the value field runs the dialog's default button (OK). So that input made
+    /// before pressing [Apply] is not silently discarded there, this is committed before OK's save
+    /// (see [`commit_pending`](SettingsPanel::commit_pending); if it is not accepted, nothing is
+    /// saved).
     pending: Cell<bool>,
 }
 
-/// 設定一覧パネルのコントロールを生成する。
+/// Creates the controls of the All Settings panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -159,12 +167,14 @@ fn build(
                     | LVS_SHOWSELALWAYS
                     | LVS_SINGLESEL,
             )),
-            // 初期は不可視。選んだキーの種類で EDIT とどちらかを見せる。
+            // Initially invisible. Depending on the kind of the selected key, either this or the
+            // EDIT is shown.
             ID_CL_COMBO => builder
                 .class(w!("COMBOBOX"))
                 .style(WS_CHILD | WINDOW_STYLE(CBS_DROPDOWNLIST)),
             ID_CL_BTN_APPLY => builder.class(w!("BUTTON")),
-            // 右の縦並びは矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // The vertical stack on the right is put in the same group so that the arrow keys can
+            // move to the neighbor (#1697).
             ID_CL_BTN_RESET | ID_CL_BTN_OPEN => builder
                 .class(w!("BUTTON"))
                 .group_member(GroupMember::Button),
@@ -311,10 +321,11 @@ impl ConfigListPanel {
         }
     }
 
-    /// 一覧を組み直す。`keep` のキーの行があれば選び直す（無ければ選択なし）。
+    /// Rebuilds the list. If there is a row for the `keep` key, it is selected again (otherwise
+    /// nothing is selected).
     ///
-    /// 行の中身は先に組み終えてから ListView へ送る——送っている間に飛ぶ `LVN_ITEMCHANGED` が
-    /// `RefCell` を借りに来るため。
+    /// The contents of the rows are assembled first and then sent to the ListView — because the
+    /// `LVN_ITEMCHANGED` that fires while sending comes to borrow the `RefCell`.
     fn populate(&self, keep: Option<&'static str>) {
         let rows = self.draft.borrow().rows(&Self::text_of(self.filter));
         let texts: Vec<[String; 3]> = rows.iter().map(|spec| self.row_texts(spec)).collect();
@@ -336,7 +347,7 @@ impl ConfigListPanel {
         self.refresh_editor();
     }
 
-    /// 選択行の「値」「状態」列だけを書き換える。
+    /// Rewrites only the "Value" and "State" columns of the selected row.
     fn refresh_row(&self, spec: &'static ConfigKeySpec) {
         let Some(row) = self.shown.borrow().iter().position(|s| s.key == spec.key) else {
             return;
@@ -371,8 +382,9 @@ impl ConfigListPanel {
         }
     }
 
-    /// 選んだキーに合わせて、編集欄・ボタン・ヒントを更新する。値の欄を入れ直すので、
-    /// ［適用］していない入力は捨てる（行を選び直したら、前の行の入力は持ち越さない）。
+    /// Updates the edit field, the buttons and the hint to match the selected key. Because the
+    /// value field is refilled, input that has not been applied with [Apply] is discarded (when a
+    /// row is selected again, the previous row's input is not carried over).
     fn refresh_editor(&self) {
         self.fill_editor();
         self.pending.set(false);
@@ -420,7 +432,8 @@ impl ConfigListPanel {
             }
             None => {
                 self.show_editor(false);
-                // 未設定の入力欄は空（既定の表示は「値」列にある）。表の配列は件数を見せる。
+                // The input field of an unset key is empty (the default is shown in the "Value"
+                // column). An array of tables shows its count.
                 let text = match (&current, spec.kind) {
                     (None, _) => String::new(),
                     (Some(_), KeyKind::TableArray | KeyKind::Literal) => shown,
@@ -439,7 +452,7 @@ impl ConfigListPanel {
         self.set_enabled(ID_CL_BTN_OPEN, spec.owner.is_some());
     }
 
-    /// `combo` を見せるなら EDIT を隠す（逆も）。
+    /// If `combo` is shown, the EDIT is hidden (and vice versa).
     fn show_editor(&self, combo: bool) {
         unsafe {
             let _ = ShowWindow(self.combo, if combo { SW_SHOW } else { SW_HIDE });
@@ -471,7 +484,8 @@ impl ConfigListPanel {
         }
     }
 
-    /// 入力された値（コンボなら選んだ候補、入力欄なら文字列）。コンボで未選択なら `None`。
+    /// The entered value (the chosen candidate for the combo, the string for the input field).
+    /// `None` if nothing is selected in the combo.
     fn input_text(&self, spec: &ConfigKeySpec) -> Option<String> {
         match candidates(spec) {
             Some(options) => {
@@ -483,7 +497,8 @@ impl ConfigListPanel {
         }
     }
 
-    /// 結果を反映する。成功なら行と編集欄を更新し、失敗なら理由をメッセージ欄に出す。
+    /// Reflects the result. On success it updates the row and the edit field; on failure it shows
+    /// the reason in the message field.
     fn finish(&self, spec: &'static ConfigKeySpec, result: Result<(), draft::Reject>) {
         match result {
             Ok(()) => {
@@ -521,7 +536,8 @@ impl ConfigListPanel {
         let Some(index) = CATEGORIES.iter().position(|c| c.id == owner) else {
             return;
         };
-        // 送らず投函する: いまの `on_command` を抜けてから、本体がツリーの選択を切り替える。
+        // Post instead of sending: after leaving the current `on_command`, the dialog switches the
+        // tree selection.
         unsafe {
             let _ = PostMessageW(
                 Some(window),
@@ -542,8 +558,9 @@ impl SettingsPanel for ConfigListPanel {
         self.draft.borrow().write(config);
     }
 
-    /// ［適用］していない入力を［適用］と同じ経路で確定する。受け付けなければ理由を
-    /// メッセージ欄に出して `false`（OK は保存も閉じもしない）。
+    /// Commits input that has not been applied with [Apply] through the same route as [Apply]. If
+    /// it is not accepted, the reason is shown in the message field and this returns `false` (OK
+    /// neither saves nor closes).
     fn commit_pending(&self) -> bool {
         if !self.pending.get() {
             return true;
@@ -610,7 +627,8 @@ impl SettingsPanel for ConfigListPanel {
             ID_CL_BTN_OPEN if code == BN_CLICKED => self.handle_open(window),
             ID_CL_EDIT if code == EN_CHANGE => self.pending.set(true),
             ID_CL_COMBO if code == CBN_SELCHANGE => self.pending.set(true),
-            // 値の入力欄・コンボ・ボタンのほかの通知は何もしない（自分の id なので処理済み）。
+            // Other notifications from the value input field, the combo and the buttons do nothing
+            // (they are our own ids, so they are handled).
             ID_CL_EDIT | ID_CL_COMBO | ID_CL_BTN_APPLY | ID_CL_BTN_RESET | ID_CL_BTN_OPEN => {}
             _ => return false,
         }
@@ -633,12 +651,12 @@ mod tests {
     use super::*;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// 配置がパネルの枠（520×446）からはみ出さない。
+    /// The placement does not stick out of the panel's frame (520×446).
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} が右へはみ出す");
-            assert!(y + height <= 446, "id={id} が下へはみ出す");
+            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
+            assert!(y + height <= 446, "id={id} sticks out at the bottom");
         }
         assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= 488 - 20);
     }
@@ -652,7 +670,8 @@ mod tests {
             .and_then(|n| n.reachability_timeout_ms)
     }
 
-    /// 実物のコントロールでパネルを作り、`key` の行を選んだ状態にする。
+    /// Builds the panel with real controls and puts it in the state where the row of `key` is
+    /// selected.
     fn panel_with_selected(host: &PanelHost, key: &str) -> ConfigListPanel {
         let panel = build(host.container(), HFONT::default(), 96, &Config::default()).unwrap();
         let row = panel
@@ -671,26 +690,27 @@ mod tests {
         unsafe {
             let _ = SetWindowTextW(panel.edit, PCWSTR(text.as_ptr()));
         }
-        // 利用者の入力なら EN_CHANGE が転送されて届く。
+        // For user input, EN_CHANGE is forwarded and arrives.
         panel.on_command(panel.container, ID_CL_EDIT, EN_CHANGE);
     }
 
-    /// 値の欄に入れて［適用］せずに OK（値の欄の Enter は既定ボタンの OK）を押しても、入力が
-    /// 捨てられずに書かれる。
+    /// Even if the value is typed into the field and OK is pressed without [Apply] (Enter in the
+    /// value field is the default button, OK), the input is written rather than discarded.
     #[test]
     fn an_unapplied_input_is_written_on_ok() {
         let host = PanelHost::visible();
         let panel = panel_with_selected(&host, TIMEOUT);
         type_into_value(&panel, "1500");
 
-        assert!(panel.commit_pending(), "受け付ける入力は確定できる");
+        assert!(panel.commit_pending(), "acceptable input can be committed");
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert_eq!(timeout_of(&config), Some(1500));
     }
 
-    /// 行を選び直したら、前の行の未適用の入力は持ち越さない。プログラムが値の欄を入れ直した
-    /// だけでも書かない（未適用の印は利用者の入力でだけ立つ）。
+    /// When a row is selected again, the previous row's unapplied input is not carried over. It is
+    /// not written even when only the program refilled the value field (the unapplied mark is set
+    /// only by user input).
     #[test]
     fn selecting_another_row_drops_the_unapplied_input() {
         let host = PanelHost::visible();
@@ -704,24 +724,25 @@ mod tests {
         assert_eq!(timeout_of(&config), None);
     }
 
-    /// 受け付けない未適用の入力では OK が止まる。理由は［適用］と同じくメッセージ欄に出て、
-    /// 入力は欄に残る（ログに書くだけで閉じると、保存されたように見えたまま入力が消える）。
+    /// Unapplied input that is not accepted stops OK. The reason appears in the message field just
+    /// as with [Apply], and the input stays in the field (if it were only written to the log and
+    /// the dialog closed, the input would vanish while looking as if it had been saved).
     #[test]
     fn a_rejected_unapplied_input_stops_ok_and_shows_why() {
         let host = PanelHost::visible();
         let panel = panel_with_selected(&host, TIMEOUT);
         type_into_value(&panel, "abc");
 
-        assert!(!panel.commit_pending(), "不正な入力で OK を止める");
+        assert!(!panel.commit_pending(), "invalid input stops OK");
         let message = ConfigListPanel::text_of(panel.control(ID_CL_MESSAGE).unwrap());
         assert_eq!(message, draft::Reject::NotANumber.message());
         assert_eq!(
             ConfigListPanel::text_of(panel.edit),
             "abc",
-            "入力を消さない"
+            "the input is not erased"
         );
 
-        // 直してから OK すれば通る（未確定の印は拒否では消えない）。
+        // After fixing it, OK goes through (the uncommitted mark is not cleared by a rejection).
         type_into_value(&panel, "1500");
         assert!(panel.commit_pending());
         let mut config = Config::default();

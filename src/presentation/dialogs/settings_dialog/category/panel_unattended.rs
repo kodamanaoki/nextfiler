@@ -1,23 +1,28 @@
-//! 「確認 > 無人モード」パネル（#1448）。
+//! The "Confirmations > Unattended" panel (#1448).
 //!
-//! コピー / 移動で同名の項目に当たったときの既定動作を先に決めておき、確認ダイアログを
-//! 出さずに流す。「ファイル操作」パネルと分けてあるのは、あちらが「運ぶときに何を保つか」
-//! （アクセス権・フォルダーの更新日時）の設定で、こちらは「どこで手を止めるか」だから。
+//! It decides in advance what to do when a copy / move runs into an item with the same name, and
+//! lets the job run without showing a confirmation dialog. It is kept apart from the "File
+//! operations" panel because that one holds the settings for "what to preserve while carrying"
+//! (permissions, folder modification times), while this one is about "where to stop and ask".
 //!
-//! **「確認」はグループ**で、その下に確認を**増やす**側
-//! （[`panel_confirm_before`](super::panel_confirm_before), #1484）と**減らす**側（ここ）が
-//! 並ぶ。1 枚に収めなかったのは高さが足りなかったからで（パネル領域は 96dpi 換算で 446px、
-//! 無人モードだけで 378px を使う）、**同じ枝の下に並べる**ことで #1448 の「増やす設定と
-//! 減らす設定が別の場所にあると、利用者はどちらか一方しか見つけられない」は保っている。
+//! **"Confirmations" is a group**, and under it the side that **adds** confirmations
+//! ([`panel_confirm_before`](super::panel_confirm_before), #1484) and the side that **removes**
+//! them (this one) sit next to each other. It was not fit into a single panel because the height
+//! was not enough (the panel area is 446px at 96dpi, and the unattended mode alone uses 378px);
+//! putting them **under the same branch** keeps #1448's point that "if the settings that add and
+//! the settings that remove confirmations are in different places, the user finds only one of
+//! them".
 //!
-//! 選択肢の並びは [`UnattendedPolicy::CHOICES`] が単一ソース（宛先入力ダイアログの「衝突時」
-//! コンボ #2017 と共有）で、表示名は型そのものから
-//! `match` で引き、保存値は `as_config_str` が書く（「ファイル操作」パネルと同じ規約。
-//! 並び順と綴りを別々に書き並べると、選択肢を 1 つ挟んだ瞬間にラベルと保存値が入れ違い、
-//! しかも「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る）。
+//! The order of the choices has a single source in [`UnattendedPolicy::CHOICES`] (shared with the
+//! "Conflict" combo of the destination input dialog, #2017); the display name is looked up from
+//! the type itself with `match`, and the saved value is written by `as_config_str` (the same
+//! convention as the "File operations" panel. If the order and the spelling were written side by
+//! side separately, the moment one choice is inserted the labels and the saved values would be
+//! swapped, and yet the "index <-> config string round trip" test would stay green because both
+//! come from the same array).
 //!
-//! **既定は「確認する」＝現行挙動**。ここが上書きへ倒れると、設定を触っていない利用者の
-//! コピーが黙って既存を壊す。
+//! **The default is "Ask (default)" = the current behavior.** If this fell to overwrite, the copies
+//! of a user who never touched the settings would silently destroy existing items.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -32,7 +37,8 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに帯を分ける（1600 番台はファイル操作、1800 番台はエディター）。
+// Control ids are split into a band per panel (the 1600s are file operations, the 1800s the
+// editor).
 pub const ID_CONFIRM_DESC_LABEL: i32 = 1900;
 pub const ID_CONFIRM_UNATTENDED_LABEL: i32 = 1901;
 pub const ID_CONFIRM_UNATTENDED_COMBO: i32 = 1902;
@@ -43,7 +49,8 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// 選択肢 1 つの表示名。並び順とは独立に、選択肢そのものから引く。
+/// The display name of one choice. It is looked up from the choice itself, independent of the
+/// order.
 fn choice_label(choice: Option<UnattendedPolicy>) -> String {
     match choice {
         None => crate::fl!("settings-confirm-automation-unattended-off"),
@@ -60,19 +67,23 @@ fn choice_label(choice: Option<UnattendedPolicy>) -> String {
     }
 }
 
-// 行送りは 96dpi 換算で 20px（他のパネルと同じ見積もり）。説明は 5 行ぶん取る——幅 460 は
-// 全角およそ 30 文字で、ja の文面は実測 3 行・en はそれより長い。
+// The line pitch is 20px at 96dpi (the same estimate as the other panels). The description gets
+// room for 5 lines — a width of 460 is about 30 full-width characters, and the ja text measured 3
+// lines while en is longer than that.
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
-// **2 行ぶん取る。** en の文言（`Unattended mode (what to do when an item has the same name)`）が
-// このパネルで最長で、実測（144DPI / Yu Gothic UI）では幅ちょうど 1 行に収まったが**余裕が
-// 0px** だった。文言を数文字足すか UI フォントが 1 段大きい環境では 2 行になり、STATIC は
-// 溢れた行を黙って切る。
+// **Room for 2 lines.** The en text (`Unattended mode (what to do when an item has the same name)`)
+// is the longest in this panel, and in the measurement (144DPI / Yu Gothic UI) it fit in exactly 1
+// line in width but with **0px of slack**. If a few characters are added to the text, or on a
+// setup where the UI font is one size larger, it becomes 2 lines, and STATIC silently clips the
+// overflowing line.
 const UNATTENDED_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 40);
-// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+// The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
+// height is automatic).
 const UNATTENDED_COMBO: (i32, i32, i32, i32) = (16, 164, 460, 200);
-// 説明はコンボの**閉じた**高さぶんを空けた下。**9 行ぶん**取る——en の文面は実測（144DPI /
-// Yu Gothic UI）で 8 行あり、7 行ぶん（=140）では最後の語が切れた。ja は 6 行なので、
-// **日本語だけ見ていると気付けない**。STATIC は余った高さを描かないが、足りない行は黙って切る。
+// The description sits below the combo, leaving room for its **closed** height. It gets room for
+// **9 lines** — the en text measured 8 lines (144DPI / Yu Gothic UI), and with room for 7 lines
+// (=140) the last word was cut off. ja is 6 lines, so **you cannot notice it by looking only at
+// Japanese**. STATIC does not draw the leftover height, but it silently cuts lines that do not fit.
 const UNATTENDED_DESC: (i32, i32, i32, i32) = (16, 198, 460, 180);
 
 const ALL_IDS: [i32; 4] = [
@@ -82,14 +93,14 @@ const ALL_IDS: [i32; 4] = [
     ID_CONFIRM_UNATTENDED_DESC,
 ];
 
-/// 無人モードカテゴリのパネル。
+/// The panel of the Unattended category.
 pub struct UnattendedPanel {
     container: HWND,
     unattended: HWND,
 }
 
-/// 保存済みの綴りをコンボの選択 index にする。未知の文字列は先頭（確認する）へ倒れる
-/// （[`UnattendedPolicy::from_config_str`] と同じ扱い）。
+/// Turns the saved spelling into the combo's selected index. An unknown string falls to the first
+/// entry (Ask) (the same handling as [`UnattendedPolicy::from_config_str`]).
 fn unattended_index(value: Option<&str>) -> usize {
     let resolved = UnattendedPolicy::from_config_str(value);
     UnattendedPolicy::CHOICES
@@ -98,7 +109,7 @@ fn unattended_index(value: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
-/// 無人モードパネルのコントロールを生成する。
+/// Creates the controls of the Unattended panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -140,7 +151,7 @@ pub fn create(
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` は NUL 終端で、`SendMessageW` の呼び出し中は生存している。
+        // SAFETY: `wide` is NUL-terminated and stays alive during the `SendMessageW` call.
         unsafe {
             SendMessageW(
                 unattended,
@@ -150,7 +161,7 @@ pub fn create(
             );
         }
     }
-    // SAFETY: `unattended` は直前に作った有効なコンボボックス。
+    // SAFETY: `unattended` is the valid combo box created just above.
     unsafe {
         SendMessageW(
             unattended,
@@ -189,10 +200,11 @@ impl SettingsPanel for UnattendedPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。同じ
-        // `[file_operations]` を「ファイル操作」パネルも触るので、走査順に依存しない。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). The "File
+        // operations" panel also touches the same `[file_operations]`, so this does not depend on
+        // the scan order.
         let mut file_operations = config.file_operations.clone().unwrap_or_default();
-        // SAFETY: `self.unattended` はこのパネルが保持する有効なコンボボックス。
+        // SAFETY: `self.unattended` is the valid combo box this panel holds.
         let index = unsafe {
             SendMessageW(
                 self.unattended,
@@ -202,7 +214,7 @@ impl SettingsPanel for UnattendedPanel {
             )
             .0
         };
-        // 範囲外（未選択の -1 を含む）は先頭＝確認するへ倒す。
+        // Out of range (including -1 for no selection) falls to the first entry = Ask.
         let choice = usize::try_from(index)
             .ok()
             .and_then(|i| UnattendedPolicy::CHOICES.get(i))
@@ -256,8 +268,9 @@ mod tests {
     use super::*;
     use crate::domain::config::FileOperationsConfig;
 
-    /// コンボの並びと config 文字列が 1 対 1 で往復する。並び順と保存値を別々に書くと、
-    /// 選択肢を 1 つ挟んだ瞬間に別の方針が保存される。
+    /// The combo's order and the config string round-trip one to one. If the order and the saved
+    /// value were written separately, the moment one choice is inserted a different policy would
+    /// be saved.
     #[test]
     fn choice_index_and_config_string_round_trip() {
         for (index, choice) in UnattendedPolicy::CHOICES.iter().enumerate() {
@@ -268,9 +281,9 @@ mod tests {
         }
     }
 
-    /// 未設定・未知の綴りは先頭（＝確認する）を選ぶ。**先頭が現行挙動であること自体**を
-    /// 固定する——並びを入れ替えると、設定を触っていない利用者のコピーが黙って上書きを
-    /// 始める。
+    /// An unset or unknown spelling selects the first entry (= Ask). This pins **the fact that the
+    /// first entry is the current behavior** — if the order is swapped, the copies of a user who
+    /// never touched the settings start silently overwriting.
     #[test]
     fn the_first_choice_is_the_current_behaviour() {
         assert_eq!(unattended_index(None), 0);
@@ -278,11 +291,11 @@ mod tests {
         assert_eq!(
             UnattendedPolicy::CHOICES[0],
             None,
-            "先頭は「確認する」でなければならない"
+            "the first entry must be \"Ask\""
         );
     }
 
-    /// 設定に既に入っている値がコンボの初期選択になる。
+    /// A value already in the settings becomes the combo's initial selection.
     #[test]
     fn saved_values_select_their_own_entry() {
         let saved = FileOperationsConfig {
@@ -309,12 +322,14 @@ mod tests {
         );
     }
 
-    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる（#1384 の測定器）。
+    /// A label that wraps fits in the reserved number of lines in **both ja and en** (the
+    /// measuring instrument of #1384).
     ///
-    /// このパネルの高さは #1448 が**実機で 2 度切ってから**決めた値（ラベルの余裕 0px と、
-    /// en だけ 8 行必要なのに 7 行しか取っていなかった説明）。式で縛っておかないと、文言を
-    /// 1 文足した次の回に同じ形で戻る——`ja は 6 行で収まるので日本語だけ見ていると
-    /// 気付けない`。
+    /// The height of this panel is a value #1448 settled on **after being cut twice on a real
+    /// machine** (the label's 0px of slack, and the description that took only 7 lines although en
+    /// alone needed 8). Unless it is bound by a formula, the same shape comes back the next time a
+    /// sentence is added to the text — `ja fits in 6 lines, so you cannot notice it by looking
+    /// only at Japanese`.
     #[test]
     fn label_heights_fit_both_languages() {
         use crate::presentation::dialogs::layout_constants::{
@@ -326,19 +341,19 @@ mod tests {
                 "settings-confirm-automation-description",
                 DESC.2,
                 DESC.3,
-                "説明",
+                "description",
             ),
             (
                 "settings-confirm-automation-unattended-label",
                 UNATTENDED_LABEL.2,
                 UNATTENDED_LABEL.3,
-                "無人モードの見出し",
+                "unattended mode heading",
             ),
             (
                 "settings-confirm-automation-unattended-description",
                 UNATTENDED_DESC.2,
                 UNATTENDED_DESC.3,
-                "無人モードの説明",
+                "unattended mode description",
             ),
         ];
 
@@ -349,15 +364,16 @@ mod tests {
                 let reserved = reserved_label_rows(height);
                 assert!(
                     needed <= reserved,
-                    "{locale} の{what}（{key}）が {needed} 行必要なのに {reserved} 行しか\
-                     取っていない: {text}"
+                    "the {what} ({key}) in {locale} needs {needed} lines but only {reserved} \
+                     are reserved: {text}"
                 );
             }
         }
     }
 
-    /// 表示名は選択肢ごとに違う。同じ文言が 2 つ並ぶと、利用者はどちらを選んだか分からない
-    /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
+    /// Each choice has its own display name. If the same text appears twice, the user saves the
+    /// settings without knowing which one they chose (a mis-copied i18n key shows up in this
+    /// form).
     #[test]
     fn every_choice_has_its_own_label() {
         let labels: Vec<String> = UnattendedPolicy::CHOICES

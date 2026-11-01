@@ -18,13 +18,13 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// 言語カテゴリのパネル。言語選択コンボボックスを保持する。
+/// The panel of the Language category. It holds the language selection combo box.
 pub struct LanguagePanel {
     container: HWND,
     combo: HWND,
 }
 
-/// 言語パネルのコントロールを生成する。
+/// Creates the controls of the Language panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,

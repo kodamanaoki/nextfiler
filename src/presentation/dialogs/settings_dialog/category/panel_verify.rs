@@ -1,14 +1,16 @@
-//! 「ファイル操作 > 検証」パネル（#1387 / #2621）。コピーの後、および移動で出所を消す前に、
-//! 出所と宛先を読み直して照合するかの**既定**を選ぶ。
+//! The "File operations > Verification" panel (#1387 / #2621). It chooses the **default** for
+//! whether to read back the source and the destination and check them, after a copy and before a
+//! move deletes the source.
 //!
-//! [`panel_parallel`](super::panel_parallel) などと**同じ `[file_operations]` セクション**を
-//! 触るページなので、書き戻しは clone-modify-write（[`SettingsPanel::write_to_config`] の規約）で、
-//! 自分が持つキーだけを書き換える。
+//! It is a page that touches the **same `[file_operations]` section** as
+//! [`panel_parallel`](super::panel_parallel) and others, so the write-back is clone-modify-write
+//! (the convention of [`SettingsPanel::write_to_config`]) and rewrites only the keys this panel
+//! owns.
 //!
-//! # 既定がオフである理由
+//! # Why the default is off
 //!
-//! 照合は読み直しの分だけ転送時間を増やす。利用者が選んだときだけ有効にし、宛先入力ダイアログで
-//! 1 回ごとに切り替えられる。
+//! Verification adds to the transfer time by the amount of the read-back. It is enabled only when
+//! the user chooses it, and it can be switched per operation in the destination input dialog.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -22,64 +24,65 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（3200 番台までは使用済み）。
+// Control ids are split into a band of one hundred per panel (up to the 3200s is used).
 pub const ID_VERIFY_CHECK: i32 = 3300;
 pub const ID_VERIFY_DESC: i32 = 3301;
 pub const ID_VERIFY_MOVE_CHECK: i32 = 3302;
 
-// `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
-// ここで定義する（値は winuser.h）。
+// The `windows` crate does not expose the button style and message constants, so they are
+// defined here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi 換算。説明は en で 8 行前後を見込む（`panel_timestamps.rs` の較正メモ「en 1 行あたり
-// およそ 63 文字」を参照）。
+// 96dpi-based. The description is expected to take around 8 lines in en (see the calibration note
+// "about 63 en characters per line" in `panel_timestamps.rs`).
 const CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
 const MOVE_CHECK: (i32, i32, i32, i32) = (16, 36, 460, 20);
 const DESC: (i32, i32, i32, i32) = (34, 62, 442, 220);
 
 const ALL_IDS: [i32; 3] = [ID_VERIFY_CHECK, ID_VERIFY_DESC, ID_VERIFY_MOVE_CHECK];
 
-/// 検証カテゴリのパネル。
+/// The panel of the Verification category.
 pub struct VerifyPanel {
     container: HWND,
     check: HWND,
     move_check: HWND,
 }
 
-/// チェックボックスが入っているか。
+/// Whether the check box is checked.
 fn is_checked(ctrl: HWND) -> bool {
-    // SAFETY: `ctrl` はこのパネルが保持する有効なチェックボックス。
+    // SAFETY: `ctrl` is the valid check box this panel holds.
     let state =
         unsafe { SendMessageW(ctrl, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     state == BST_CHECKED
 }
 
-/// 読み込み時の初期チェック状態。`None`/`Some(false)` は未チェック（既定＝照合しない）。
+/// The initial check state on load. `None`/`Some(false)` is unchecked (default = no verification).
 fn initial_check(value: Option<bool>) -> bool {
     value.unwrap_or(false)
 }
 
-/// チェック状態を `[file_operations] verify_after_copy` へ書く（clone-modify-write）。
-/// 他のキーはそのまま保つ。ウィンドウ無しで測れるよう `write_to_config` から切り出してある。
+/// Writes the check state to `[file_operations] verify_after_copy` (clone-modify-write). Other
+/// keys are kept as they are. It is split out of `write_to_config` so that it can be measured
+/// without a window.
 fn apply_check(config: &mut Config, checked: bool) {
     let mut file_operations = config.file_operations.clone().unwrap_or_default();
     file_operations.verify_after_copy = Some(checked);
     config.file_operations = Some(file_operations);
 }
 
-/// チェック状態を `[file_operations] verify_after_move` へ書く（#2621、`apply_check` と同じ
-/// clone-modify-write）。
+/// Writes the check state to `[file_operations] verify_after_move` (#2621, the same
+/// clone-modify-write as `apply_check`).
 fn apply_move_check(config: &mut Config, checked: bool) {
     let mut file_operations = config.file_operations.clone().unwrap_or_default();
     file_operations.verify_after_move = Some(checked);
     config.file_operations = Some(file_operations);
 }
 
-/// 検証パネルのコントロールを生成する。
+/// Creates the controls of the Verification panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -95,7 +98,7 @@ pub fn create(
         .rect(CHECK.0, CHECK.1, CHECK.2, CHECK.3)
         .id(ID_VERIFY_CHECK)
         .build()?;
-    // SAFETY: `check` は直前に作った有効なチェックボックス。
+    // SAFETY: `check` is the valid check box created just above.
     unsafe {
         let state = if initial_check(file_operations.verify_after_copy) {
             BST_CHECKED
@@ -112,7 +115,7 @@ pub fn create(
         .rect(MOVE_CHECK.0, MOVE_CHECK.1, MOVE_CHECK.2, MOVE_CHECK.3)
         .id(ID_VERIFY_MOVE_CHECK)
         .build()?;
-    // SAFETY: `move_check` は直前に作った有効なチェックボックス。
+    // SAFETY: `move_check` is the valid check box created just above.
     unsafe {
         let state = if initial_check(file_operations.verify_after_move) {
             BST_CHECKED
@@ -148,8 +151,9 @@ impl SettingsPanel for VerifyPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。他のキー（アクセス権・
-        // タイムスタンプ・並列実行）は自分のパネルが持つので、ここでは触らない。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). The other keys
+        // (permissions, timestamps, parallel execution) belong to their own panels, so they are
+        // not touched here.
         apply_check(config, is_checked(self.check));
         apply_move_check(config, is_checked(self.move_check));
     }
@@ -187,8 +191,9 @@ impl SettingsPanel for VerifyPanel {
 mod tests {
     use super::*;
 
-    /// 読み込み時の初期表示は保存値どおり。`None`/`Some(false)` は未チェック、`Some(true)` は
-    /// チェック済み——ここがずれると、開いて閉じるだけで既定と違う値が書き戻される。
+    /// The initial display on load follows the saved value. `None`/`Some(false)` is unchecked and
+    /// `Some(true)` is checked — if this drifts, merely opening and closing writes back a value
+    /// different from the default.
     #[test]
     fn initial_check_follows_the_saved_value() {
         assert!(!initial_check(None));
@@ -196,8 +201,8 @@ mod tests {
         assert!(initial_check(Some(true)));
     }
 
-    /// 書き戻しは自分のキーだけを変える。true / false の両方が保存値へ出て、隣のページが持つ
-    /// 欄（並列実行など）は消えない。
+    /// The write-back changes only its own key. Both true and false come out as the saved value,
+    /// and the fields held by the neighboring pages (parallel execution and so on) are not erased.
     #[test]
     fn apply_check_writes_only_its_own_key() {
         use crate::domain::config::FileOperationsConfig;
@@ -221,8 +226,9 @@ mod tests {
         assert_eq!(saved.parallel_transfers, Some(true));
     }
 
-    /// 移動の書き戻し（#2621）も自分のキーだけを変える。コピー側の値・隣のページの欄は消えず、
-    /// コピー側の書き戻しも移動側を巻き込まない。
+    /// The move's write-back (#2621) also changes only its own key. The copy side's value and the
+    /// neighboring pages' fields are not erased, and the copy side's write-back does not drag the
+    /// move side along either.
     #[test]
     fn apply_move_check_writes_only_its_own_key() {
         use crate::domain::config::FileOperationsConfig;

@@ -30,19 +30,20 @@ const ALL_IDS: [i32; 5] = [
     ID_BOX_CLIENT_SECRET_EDIT,
 ];
 
-/// Box 認証情報（BYO credentials）カテゴリのパネル。
+/// The panel of the Box credentials (BYO credentials) category.
 ///
-/// `client_id` は config.toml、`client_secret` は DPAPI ストアに保存する
-/// （toml には secret を残さない）。
+/// `client_id` is saved to config.toml and `client_secret` to the DPAPI store (the secret is not
+/// left in the toml).
 pub struct BoxPanel {
     container: HWND,
     client_id: HWND,
     client_secret: HWND,
 }
 
-/// Box 認証情報パネルのコントロールを生成する。
+/// Creates the controls of the Box credentials panel.
 ///
-/// `client_id` は config.toml、`client_secret` は DPAPI ストアから読み込んで初期値とする。
+/// `client_id` is read from config.toml and `client_secret` from the DPAPI store as the initial
+/// values.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -60,7 +61,7 @@ pub fn create(
         .flatten()
         .unwrap_or_default();
 
-    // 説明（Bring-your-own credentials の案内）
+    // The description (guidance on bring-your-own credentials)
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-box-description"))
         .rect(16, 12, 460, 56)
@@ -76,7 +77,7 @@ pub fn create(
     let client_id = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&client_id_init)
-        // ES_AUTOHSCROLL: 長い client_id を横スクロールで入力・表示できるようにする
+        // ES_AUTOHSCROLL: lets a long client_id be typed and shown with horizontal scrolling
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(16, 104, 460, 24)
         .id(ID_BOX_CLIENT_ID_EDIT)
@@ -118,10 +119,10 @@ impl SettingsPanel for BoxPanel {
 
         let mut box_cfg = config.box_storage.clone().unwrap_or_default();
         box_cfg.client_id = client_id;
-        box_cfg.client_secret = None; // toml には secret を残さない
+        box_cfg.client_secret = None; // do not leave the secret in the toml
         config.box_storage = Some(box_cfg);
 
-        // client_secret は DPAPI ストアへ保存する（toml には書かない）。
+        // client_secret is saved to the DPAPI store (it is not written to the toml).
         let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
         let result = match &client_secret {
             Some(secret) => store.save(secret),
@@ -167,7 +168,7 @@ impl SettingsPanel for BoxPanel {
     }
 }
 
-/// エディットからトリム済みテキストを読み取る。空欄は `None`。
+/// Reads the trimmed text from the edit. A blank is `None`.
 fn read_edit(hwnd: HWND) -> Option<String> {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);

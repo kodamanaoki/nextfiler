@@ -1,16 +1,20 @@
-//! 「カスタマイズ > コマンドバー」パネル（#2605）。`[command_bar]`（#2604）の並びを編集する。
+//! The "Customize > Command bar" panel (#2605). It edits the order of `[command_bar]` (#2604).
 //!
-//! 左の一覧（検索つき）が追加できるコマンド、右の一覧が今の並びで、帯のボタン → 境界行 →
-//! 「…」の中身を 1 本で見せる。どちらもアイコン（帯で描くのと同じグリフ）と名前を並べるので、
-//! 右の一覧がそのままプレビューになる。境界をまたぐ移動（帯の末尾で「下へ」→「…」の先頭）は
-//! 編集モデル [`CommandBarDraft`] が持つ。
+//! The left list (with search) holds the commands that can be added, and the right list is the
+//! current order, showing the bar's buttons → the boundary row → the contents of the "…" menu as a
+//! single list. Both lists put an icon (the same glyph that the bar draws) next to the name, so the
+//! right list works as the preview as it is. Moving across the boundary ("Move down" at the end of
+//! the bar → the head of the "…" menu) is held by the editing model [`CommandBarDraft`].
 //!
-//! **何も変えていなければ書き戻さない**——手書きの `[command_bar]`（不明名・表記ゆれ）を
-//! 正規化して壊さないため。変えたときは正規名で両方の列を書き直し、既定と同じならセクションごと
-//! 消す。保存した並びは再起動せずに効く（`SettingsChanged` → `binding::command_bar()`）。
+//! **If nothing was changed, nothing is written back** — so that a hand-written `[command_bar]`
+//! (unknown names, spelling variants) is not normalized and broken. When something was changed,
+//! both columns are rewritten with the canonical names, and if the result equals the default, the
+//! whole section is removed. The saved order takes effect without a restart (`SettingsChanged` →
+//! `binding::command_bar()`).
 //!
-//! ユーザー定義コマンドの候補は、キーバインドのパネルと同じく**ダイアログを開いた時点の登録**から
-//! 作る（同じダイアログで付け足したエイリアスは開き直すまで出ない）。
+//! The candidates for user-defined commands are built, as in the key bindings panel, from the
+//! registrations **at the time the dialog was opened** (an alias added in the same dialog does not
+//! appear until it is reopened).
 
 use std::cell::{Cell, RefCell};
 
@@ -45,7 +49,7 @@ use crate::presentation::glyph_icon::{self, glyph};
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はダイアログ全体で一意にする（#855）。3700 番台までが使用中。
+// Control ids are unique across the whole dialog (#855). Up to the 3700s is in use.
 pub const ID_CB_FILTER_LABEL: i32 = 3900;
 pub const ID_CB_FILTER: i32 = 3901;
 pub const ID_CB_CANDIDATES: i32 = 3902;
@@ -62,10 +66,11 @@ pub const ID_CB_NOTE: i32 = 3912;
 
 const EN_CHANGE: u32 = 0x0300;
 const BN_CLICKED: u32 = 0;
-/// 行にアイコンを置かない（区切り線・境界）。`LVITEMW::iImage` の特別値。
+/// Put no icon on the row (separator, boundary). A special value of `LVITEMW::iImage`.
 const I_IMAGENONE: i32 = -2;
 
-/// (id, x, y, w, h) の 96 DPI 基準レイアウト。パネル領域は 520×446（`settings_dialog/layout.rs`）。
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_FILTER_LABEL, 16, 13, 60, 18),
     (ID_CB_FILTER, 80, 10, 136, 24),
@@ -82,10 +87,11 @@ const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_CB_NOTE, 184, 410, 320, 32),
 ];
 
-/// 一覧の列幅を一覧の幅から引く分（縦スクロールバーと枠）。96 DPI 基準。
+/// The amount subtracted from the list's width to get the column width (the vertical scroll bar
+/// and the frame). 96 DPI-based.
 const COLUMN_MARGIN: i32 = 24;
 
-/// 行のアイコンの大きさ（96 DPI 基準）。
+/// The size of a row's icon (96 DPI-based).
 const ICON_PX: i32 = 16;
 
 fn wide(text: &str) -> Vec<u16> {
@@ -97,8 +103,9 @@ fn layout_of(ctrl_id: i32) -> (i32, i32, i32, i32) {
     (x, y, width, height)
 }
 
-/// イメージリストに載せるグリフの並び（index がそのまま `iImage`）。配線済みの内蔵コマンドの
-/// glyph と、ユーザー定義コマンド（ターミナル）・glyph の無いコマンド（稲妻）。
+/// The sequence of glyphs put in the image list (the index is the `iImage` as it is). The glyphs
+/// of the wired built-in commands, plus the user-defined command (terminal) and the command
+/// without a glyph (lightning bolt).
 fn glyph_table() -> Vec<u16> {
     let mut table = vec![glyph::LIGHTNING_BOLT, glyph::TERMINAL];
     for c in command_registry::COMMANDS.iter().filter(|c| c.in_palette) {
@@ -111,8 +118,9 @@ fn glyph_table() -> Vec<u16> {
     table
 }
 
-/// `glyphs` を `dpi` の大きさ・`color` 色で描いたイメージリスト。描けなかったグリフは稲妻で
-/// 穴を埋める——詰めると以降の index がずれて別の絵が出るため。
+/// An image list with `glyphs` drawn at the size for `dpi` in `color`. A glyph that could not be
+/// drawn fills the hole with the lightning bolt — because closing up would shift the later
+/// indexes and a different picture would appear.
 fn build_image_list(glyphs: &[u16], dpi: u32, color: COLORREF) -> HIMAGELIST {
     let size = s(ICON_PX, dpi);
     let list =
@@ -145,7 +153,7 @@ fn build_image_list(glyphs: &[u16], dpi: u32, color: COLORREF) -> HIMAGELIST {
     list
 }
 
-/// コマンドバーカテゴリのパネル。
+/// The panel of the Command bar category.
 pub struct CommandBarPanel {
     container: HWND,
     filter: HWND,
@@ -154,15 +162,16 @@ pub struct CommandBarPanel {
     draft: RefCell<CommandBarDraft>,
     glyphs: Vec<u16>,
     icon_color: COLORREF,
-    /// いま左の一覧に出ている候補（行の並び順）。
+    /// The candidates currently shown in the left list (in row order).
     shown_candidates: RefCell<Vec<DraftItem>>,
-    /// いま右の一覧に出ている行（行の並び順）。
+    /// The rows currently shown in the right list (in row order).
     shown_rows: RefCell<Vec<Row>>,
-    /// 一覧の組み直し中。組み直しが起こす `LVN_ITEMCHANGED` をまとめて最後に 1 回だけ扱う。
+    /// The lists are being rebuilt. The `LVN_ITEMCHANGED` that the rebuild causes is handled
+    /// together, only once at the end.
     repopulating: Cell<bool>,
 }
 
-/// コマンドバーパネルのコントロールを生成する。
+/// Creates the controls of the Command bar panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -211,7 +220,8 @@ pub fn create(
                 .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32)),
             ID_CB_CANDIDATES | ID_CB_LAYOUT => builder.class(WC_LISTVIEWW).style(list_style),
             ID_CB_BTN_ADD_PRIMARY | ID_CB_BTN_UP | ID_CB_BTN_RESET => builder.class(w!("BUTTON")),
-            // ボタンの並びは矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // The row of buttons is put in the same group so that the arrow keys can move to the
+            // neighbor (#1697).
             ID_CB_BTN_ADD_OVERFLOW | ID_CB_BTN_DOWN | ID_CB_BTN_REMOVE | ID_CB_BTN_SEPARATOR => {
                 builder
                     .class(w!("BUTTON"))
@@ -275,8 +285,8 @@ pub fn create(
     Ok(Box::new(panel))
 }
 
-/// 一覧へイメージリストを差し込み、差し替えた古いほうを破棄する（一覧は自分が持つリストを
-/// 破棄時に壊すので、`LVS_SHAREIMAGELISTS` は付けない）。
+/// Sets the image list on the list and destroys the old one that was replaced (the list destroys
+/// the list it owns when it is destroyed, so `LVS_SHAREIMAGELISTS` is not set).
 fn set_image_list(list: HWND, images: HIMAGELIST) {
     let old = unsafe {
         SendMessageW(
@@ -324,7 +334,7 @@ fn select_index(list: HWND, row: usize) {
     }
 }
 
-/// 一覧を `(テキスト, アイコンの index)` の並びで作り直す。
+/// Rebuilds the list from a sequence of `(text, icon index)`.
 fn fill(list: HWND, rows: &[(String, i32)]) {
     unsafe {
         SendMessageW(list, LVM_DELETEALLITEMS, None, None);
@@ -375,7 +385,8 @@ impl CommandBarPanel {
         }
     }
 
-    /// 左の一覧（候補）を組み直す。`keep` は選び直す行（範囲外は末尾へ寄せる）。
+    /// Rebuilds the left list (the candidates). `keep` is the row to select again (out of range is
+    /// pulled to the end).
     fn populate_candidates(&self, keep: Option<usize>) {
         let candidates = self.draft.borrow().candidates(&self.filter_text());
         let rows: Vec<(String, i32)> = candidates
@@ -395,7 +406,7 @@ impl CommandBarPanel {
         self.update_buttons();
     }
 
-    /// 右の一覧（並び）を組み直す。`keep` は選び直す位置。
+    /// Rebuilds the right list (the order). `keep` is the position to select again.
     fn populate_layout(&self, keep: Option<(Column, usize)>) {
         let rows = self.draft.borrow().rows();
         let texts: Vec<(String, i32)> = rows
@@ -423,8 +434,9 @@ impl CommandBarPanel {
         self.update_buttons();
     }
 
-    /// 並びを変えたあとに両方の一覧を組み直す（配置済みかどうかで候補も変わる）。左の選択は
-    /// 同じ位置に残す——足した直後なら次の候補になり、続けて足せる。
+    /// Rebuilds both lists after the order changed (the candidates also change depending on
+    /// whether an item is already placed). The left selection stays at the same position — right
+    /// after an addition it becomes the next candidate, so items can be added one after another.
     fn populate(&self, keep_row: Option<(Column, usize)>) {
         self.populate_candidates(selected_index(self.candidates));
         self.populate_layout(keep_row);
@@ -441,8 +453,9 @@ impl CommandBarPanel {
         self.shown_rows.borrow().get(index).cloned()
     }
 
-    /// `column` へ足すときの挿入位置。選んだ行が同じ列にあればその直後、境界を選んでいて
-    /// 「…」へ足すなら「…」の先頭（境界の直下）、それ以外は列の末尾（`None`）。
+    /// The insertion position when adding to `column`. If the selected row is in the same column,
+    /// right after it; if the boundary is selected and the item is added to the "…" menu, the head
+    /// of the "…" menu (right below the boundary); otherwise the end of the column (`None`).
     fn insertion_point(&self, column: Column) -> Option<usize> {
         match self.selected_row() {
             Some(Row::Item {
@@ -453,7 +466,8 @@ impl CommandBarPanel {
         }
     }
 
-    /// 区切り線を足す位置（選んだ行の直後）。整えると消える位置なら `None`。
+    /// The position to add a separator (right after the selected row). `None` if it is a position
+    /// that disappears when tidied up.
     fn separator_point(&self) -> Option<(Column, usize)> {
         let Some(Row::Item { column, index, .. }) = self.selected_row() else {
             return None;
@@ -549,7 +563,7 @@ impl SettingsPanel for CommandBarPanel {
 
     fn write_to_config(&self, config: &mut Config) {
         let draft = self.draft.borrow();
-        // 無変更なら手書きの `[command_bar]` に触れない（モジュール冒頭）。
+        // If nothing changed, the hand-written `[command_bar]` is not touched (top of the module).
         if draft.is_dirty() {
             config.command_bar = draft.to_config();
         }
@@ -584,7 +598,7 @@ impl SettingsPanel for CommandBarPanel {
                     Some(LPARAM(s(width - COLUMN_MARGIN, dpi) as isize)),
                 );
             }
-            // アイコンの大きさも DPI に合わせて焼き直す。
+            // The icon size is also re-rendered to match the DPI.
             set_image_list(list, build_image_list(&self.glyphs, dpi, self.icon_color));
         }
     }
@@ -601,8 +615,9 @@ impl SettingsPanel for CommandBarPanel {
     fn on_command(&self, _window: HWND, id: i32, code: u32) -> bool {
         match id {
             ID_CB_FILTER => {
-                // 検索は候補だけを組み直す。並びまで組み直すと右の選択が消え、「選んだ行の直後へ
-                // 追加」の基準を失う。
+                // A search rebuilds only the candidates. If the order were rebuilt too, the right
+                // selection would vanish and the reference for "add right after the selected row"
+                // would be lost.
                 if code == EN_CHANGE {
                     self.populate_candidates(Some(0));
                 }
@@ -641,24 +656,25 @@ impl SettingsPanel for CommandBarPanel {
 mod tests {
     use super::*;
 
-    /// 配置がパネルの枠（520×446）からはみ出さず、コントロールどうしが重ならない。
+    /// The placement does not stick out of the panel's frame (520×446), and the controls do not
+    /// overlap each other.
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} が右へはみ出す");
-            assert!(y + height <= 446, "id={id} が下へはみ出す");
+            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
+            assert!(y + height <= 446, "id={id} sticks out at the bottom");
         }
         for (i, a) in LAYOUT.iter().enumerate() {
             for b in &LAYOUT[i + 1..] {
                 let overlap =
                     a.1 < b.1 + b.3 && b.1 < a.1 + a.3 && a.2 < b.2 + b.4 && b.2 < a.2 + a.4;
-                assert!(!overlap, "id={} と id={} が重なる", a.0, b.0);
+                assert!(!overlap, "id={} and id={} overlap", a.0, b.0);
             }
         }
     }
 
-    /// 候補に出うる全コマンドのグリフがイメージリストの表に載っている（載っていないと
-    /// アイコンの無い行になる）。
+    /// The glyphs of all commands that can appear as candidates are in the image list's table
+    /// (if one is missing, the row has no icon).
     #[test]
     fn every_candidate_glyph_is_in_the_table() {
         crate::tests::i18n::init_i18n();
@@ -673,12 +689,16 @@ mod tests {
             .chain([DraftItem::User("x".into())]);
         for item in items {
             if let Some(g) = item.glyph() {
-                assert!(table.contains(&g), "{item:?} のグリフ {g:#x} が表に無い");
+                assert!(
+                    table.contains(&g),
+                    "the glyph {g:#x} of {item:?} is not in the table"
+                );
             }
         }
     }
 
-    /// 編集してから OK すると `[command_bar]` を書き、何もしなければ書かない（実物のパネルで）。
+    /// Pressing OK after editing writes `[command_bar]`, and doing nothing writes nothing (with the
+    /// real panel).
     #[test]
     fn the_panel_writes_only_when_edited() {
         use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
@@ -689,16 +709,24 @@ mod tests {
         let panel = create(host.container(), HFONT::default(), 96, &config).expect("create");
 
         panel.write_to_config(&mut config);
-        assert_eq!(config.command_bar, None, "無変更では書かない");
+        assert_eq!(
+            config.command_bar, None,
+            "nothing is written when unchanged"
+        );
 
-        // 候補の先頭を選んで「帯に追加」。
+        // Select the first candidate and press "Add to bar".
         select_index(host.control(ID_CB_CANDIDATES), 0);
         assert!(panel.on_command(host.container(), ID_CB_BTN_ADD_PRIMARY, BN_CLICKED));
         panel.write_to_config(&mut config);
-        let written = config.command_bar.clone().expect("編集したら書く");
-        assert_eq!(written.primary.unwrap().len(), 9, "既定の 8 要素 + 1");
+        let written = config.command_bar.clone().expect("written after editing");
+        assert_eq!(
+            written.primary.unwrap().len(),
+            9,
+            "the default 8 elements + 1"
+        );
 
-        // 検索欄を打っても並びの選択は残る（選んだ行の直後へ足す基準を失わない）。
+        // Typing in the search field keeps the selection in the order (the reference for adding
+        // right after the selected row is not lost).
         let layout = host.control(ID_CB_LAYOUT);
         select_index(layout, 2);
         let text = wide("refresh");
@@ -709,10 +737,15 @@ mod tests {
             );
         }
         assert!(panel.on_command(host.container(), ID_CB_FILTER, EN_CHANGE));
-        assert_eq!(selected_index(layout), Some(2), "検索で並びの選択が消えた");
+        assert_eq!(
+            selected_index(layout),
+            Some(2),
+            "the search cleared the selection in the order"
+        );
 
-        // 既定に戻すと、開いた時点（既定）と同じなので書かない。OK はダイアログを開いた時点の
-        // config の複製へ書くので、ここでも元の config へ書かせる。
+        // Resetting to the default is the same as the state when opened (the default), so nothing
+        // is written. OK writes to a copy of the config from when the dialog was opened, so here
+        // too it writes to the original config.
         assert!(panel.on_command(host.container(), ID_CB_BTN_RESET, BN_CLICKED));
         let mut fresh = Config::default();
         panel.write_to_config(&mut fresh);

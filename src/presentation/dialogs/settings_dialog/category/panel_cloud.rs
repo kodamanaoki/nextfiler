@@ -24,11 +24,12 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 「ネットワーク › サービス」カテゴリのパネル。各サービスの有効/無効チェックボックスを保持する。
+/// The panel of the "Network › Services" category. It holds the enable / disable check boxes of
+/// each service.
 ///
-/// `enabled` を書くセクションは Google Drive / Box パネルが `client_id` を書くセクションと
-/// 同じなので、`write_to_config` は clone-modify-write する（走査順に依存しない。
-/// [`SettingsPanel::write_to_config`] の規約）。
+/// The section that `enabled` is written to is the same as the section that the Google Drive / Box
+/// panels write `client_id` to, so `write_to_config` does clone-modify-write (it does not depend
+/// on the scan order; the convention of [`SettingsPanel::write_to_config`]).
 pub struct CloudPanel {
     container: HWND,
     sharepoint: HWND,
@@ -39,10 +40,12 @@ pub struct CloudPanel {
     pcloud: HWND,
 }
 
-/// 説明ラベルの矩形（96 DPI 基準）。2 行の説明が見切れないよう高さを確保する。
+/// The rectangle of the description label (96 DPI-based). The height is reserved so that the
+/// 2-line description is not cut off.
 const DESC_RECT: (i32, i32, i32, i32) = (16, 12, 460, 56);
 
-/// 各チェックボックスの y 座標（96 DPI 基準）。表示順に対応。説明ラベル下から開始する。
+/// The y coordinate of each check box (96 DPI-based). It corresponds to the display order and
+/// starts below the description label.
 const ROW_Y: [i32; 6] = [76, 108, 140, 172, 204, 236];
 
 const ALL_IDS: [i32; 7] = [
@@ -55,21 +58,22 @@ const ALL_IDS: [i32; 7] = [
     ID_CHECK_PCLOUD,
 ];
 
-/// クラウドパネルのコントロールを生成する。
+/// Creates the controls of the cloud panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
     config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
-    // 説明（無効化したサービスは左ペインから隠れる旨）
+    // The description (that a disabled service is hidden from the left pane)
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-cloud-description"))
         .rect(DESC_RECT.0, DESC_RECT.1, DESC_RECT.2, DESC_RECT.3)
         .id(ID_CLOUD_DESC_LABEL)
         .build()?;
 
-    // ラベルは fl! がリテラル必須のためサービスごとに直書きする。ツリー表示名を流用。
+    // fl! requires a literal, so the label is written out directly for each service. The tree
+    // display name is reused.
     let sharepoint = make_check(
         parent,
         dpi,
@@ -132,7 +136,7 @@ pub fn create(
     }))
 }
 
-/// チェックボックスを 1 つ生成し、初期チェック状態を設定する。
+/// Creates one check box and sets its initial check state.
 fn make_check(
     parent: HWND,
     dpi: u32,
@@ -170,8 +174,9 @@ impl SettingsPanel for CloudPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // 各 *Config の enabled へ反映する（#639）。
-        // config 構造体が未生成のサービスは unwrap_or_default で生成してから設定する。
+        // Reflect it in the `enabled` of each *Config (#639).
+        // For a service whose config struct has not been created yet, create it with
+        // unwrap_or_default and then set it.
         let mut sp = config.sharepoint.clone().unwrap_or_default();
         sp.enabled = Some(Self::is_checked(self.sharepoint));
         config.sharepoint = Some(sp);

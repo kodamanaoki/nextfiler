@@ -1,18 +1,24 @@
-//! 「カスタマイズ > キーバインド」パネル（#1409）。コマンドごとの割当を確認・追加・削除・既定へ戻す。
+//! The "Customize > Key bindings" panel (#1409). It checks, adds, deletes and resets to the
+//! default the assignments of each command.
 //!
-//! 上の一覧（ListView）がコマンド・現在のキー・既定のキーを並べ、選んだコマンドのキーが下の
-//! 一覧に 1 件ずつ出る。1 件の追加は [`KeybindingEditDialog`] で行う。
+//! The upper list (ListView) lines up the commands, their current keys and their default keys,
+//! and the keys of the selected command appear one per row in the lower list. Adding one entry is
+//! done with [`KeybindingEditDialog`].
 //!
-//! 編集はすべて [`KeymapDraft`] に当て、OK 押下時に `[keybindings]` へ書き戻す。**何も変えて
-//! いなければ書き戻さない**——手書きの `[keybindings]`（コメント・並び・効いていない行）を
-//! 整形し直して壊さないため。変えたときは既定との差分から作り直すので、元々効いていなかった
-//! 手書きの行（不明なコマンド名など）は残らない。保存した割当は再起動せずに効く
-//! （`SettingsChanged` → `binding::reload_from_config`）。
+//! All edits are applied to a [`KeymapDraft`], and written back to `[keybindings]` when OK is
+//! pressed. **If nothing was changed, nothing is written back** — so that a hand-written
+//! `[keybindings]` (comments, order, lines that have no effect) is not reformatted and broken.
+//! When something was changed, it is rebuilt from the difference against the default, so
+//! hand-written lines that had no effect to begin with (such as unknown command names) do not
+//! remain. The saved assignments take effect without a restart (`SettingsChanged` →
+//! `binding::reload_from_config`).
 //!
-//! **ユーザー定義コマンドの行はダイアログを開いた時点の登録から作る。** パネルどうしは OK まで
-//! 値を共有しないので、同じダイアログの「ユーザーコマンド」でエイリアスを付け足した登録は
-//! 開き直すまで一覧に出ず、エイリアスを変えた登録の割当は古いエイリアスのまま書き戻される
-//! （読み込み時に「不明なコマンド名」として無視される——手書きでエイリアスを変えたときと同じ）。
+//! **The rows of user-defined commands are built from the registrations at the time the dialog
+//! was opened.** The panels do not share values until OK, so a registration to which an alias was
+//! added in the "User commands" panel of the same dialog does not appear in the list until it is
+//! reopened, and the assignment of a registration whose alias was changed is written back with the
+//! old alias (it is ignored on load as an "unknown command name" — the same as when the alias is
+//! changed by hand).
 //!
 //! [`KeybindingEditDialog`]: crate::presentation::dialogs::keybinding_edit_dialog::KeybindingEditDialog
 
@@ -49,7 +55,7 @@ use crate::presentation::keyboard::binding::keymap_draft::{DraftBinding, KeymapD
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はダイアログ全体で一意にする（#855）。2900 番台までが使用中。
+// Control ids are unique across the whole dialog (#855). Up to the 2900s is in use.
 pub const ID_KB_FILTER_LABEL: i32 = 3000;
 pub const ID_KB_FILTER: i32 = 3001;
 pub const ID_KB_LIST: i32 = 3002;
@@ -65,7 +71,8 @@ const EN_CHANGE: u32 = 0x0300;
 const LBN_SELCHANGE: u32 = 1;
 const BN_CLICKED: u32 = 0;
 
-/// (id, x, y, w, h) の 96 DPI 基準レイアウト。パネル領域は 520×446（`settings_dialog/layout.rs`）。
+/// The 96 DPI-based layout of (id, x, y, w, h). The panel area is 520×446
+/// (`settings_dialog/layout.rs`).
 const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_KB_FILTER_LABEL, 16, 13, 90, 18),
     (ID_KB_FILTER, 110, 10, 240, 24),
@@ -79,10 +86,12 @@ const LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_KB_NOTE, 184, 386, 320, 40),
 ];
 
-/// コマンド一覧の列幅（96 DPI 基準）。合計は一覧の幅から縦スクロールバーぶんを引いた程度。
+/// The column widths of the command list (96 DPI-based). The total is about the list's width
+/// minus the vertical scroll bar.
 const COLUMN_WIDTHS: [i32; 3] = [210, 140, 110];
 
-/// 一覧に並べるカテゴリの順（F1 のショートカット一覧と同じ、`Category` の宣言順）。
+/// The order of the categories lined up in the list (the same as the F1 shortcut list, the
+/// declaration order of `Category`).
 const CATEGORY_ORDER: [Category; 6] = [
     Category::Navigation,
     Category::FileOps,
@@ -92,8 +101,9 @@ const CATEGORY_ORDER: [Category; 6] = [
     Category::Misc,
 ];
 
-/// 割当を持てるコマンドの全部。内蔵コマンドはカテゴリ順・宣言順、続けてエイリアスを持つ
-/// ユーザー定義コマンド（#1344。`[keybindings]` から名指しできるのはエイリアスのある登録だけ）。
+/// All the commands that can hold an assignment. The built-in commands in category order and
+/// declaration order, followed by the user-defined commands that have an alias (#1344; only a
+/// registration with an alias can be named from `[keybindings]`).
 fn bindable_targets(config: &Config) -> Vec<Target> {
     let mut targets: Vec<Target> = CATEGORY_ORDER
         .iter()
@@ -112,9 +122,10 @@ fn bindable_targets(config: &Config) -> Vec<Target> {
     targets
 }
 
-/// 1 件の割当の表記。文脈別の節（`strict`）に書いた割当だけ「一覧だけ / ツリーだけ」を添える
-/// （平らな割当はコマンド固有の文脈で効くので、添えると一覧専用のコマンドが全部「一覧だけ」に
-/// なって読みにくい）。
+/// The notation of one assignment. Only an assignment written in a per-context section
+/// (`strict`) gets "(list only)" / "(tree only)" appended (a flat assignment takes effect in the
+/// command's own context, so appending it would turn every list-only command into "(list only)"
+/// and make it hard to read).
 fn binding_label(b: &DraftBinding) -> String {
     let suffix = match (b.strict, b.scope) {
         (true, Scope::List) => crate::fl!("settings-keybindings-scope-list"),
@@ -132,7 +143,7 @@ fn keys_text(bindings: &[DraftBinding]) -> String {
         .join(", ")
 }
 
-/// コマンド一覧の 1 行。
+/// One row of the command list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
     target: Target,
@@ -141,9 +152,10 @@ struct Row {
     defaults: String,
 }
 
-/// 一覧の行を組む（Win32 に触れない純関数）。`filter` は大文字小文字を無視した部分一致で、
-/// 表示名・コマンド名・現在のキー・既定のキーのどれかに当たれば残す（キーから逆に引けるように。
-/// 「このキーに今何が割り当たっているか」を確かめる手段がこれしか無い）。
+/// Builds the rows of the list (a pure function that does not touch Win32). `filter` is a
+/// case-insensitive partial match, and a row is kept if it hits any of the display name, the
+/// command name, the current keys or the default keys (so that you can look up in reverse from a
+/// key; this is the only way to check "what is currently assigned to this key").
 fn rows(draft: &KeymapDraft, targets: &[Target], filter: &str) -> Vec<Row> {
     let needle = filter.trim().to_lowercase();
     targets
@@ -167,7 +179,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// キーバインドカテゴリのパネル。
+/// The panel of the Key bindings category.
 pub struct KeybindingsPanel {
     container: HWND,
     list: HWND,
@@ -176,15 +188,16 @@ pub struct KeybindingsPanel {
     h_font: HFONT,
     draft: RefCell<KeymapDraft>,
     targets: Vec<Target>,
-    /// いま一覧に出ている行の割当先（行の並び順）。
+    /// The assignment targets of the rows currently shown in the list (in row order).
     shown: RefCell<Vec<Target>>,
-    /// いま下の一覧に出ている割当（行の並び順）。
+    /// The assignments currently shown in the lower list (in row order).
     shown_keys: RefCell<Vec<DraftBinding>>,
-    /// 一覧の組み直し中。組み直しが起こす `LVN_ITEMCHANGED` を、組み直しの最後の 1 回にまとめる。
+    /// The list is being rebuilt. The `LVN_ITEMCHANGED` that the rebuild causes is gathered into
+    /// a single one at the end of the rebuild.
     repopulating: Cell<bool>,
 }
 
-/// キーバインドパネルのコントロールを生成する。
+/// Creates the controls of the Key bindings panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -231,7 +244,8 @@ pub fn create(
                 .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
                 .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | LIST_BOX_SELECTABLE),
             ID_KB_BTN_ADD => builder.class(w!("BUTTON")),
-            // 右の縦並びは矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // The vertical stack on the right is put in the same group so that the arrow keys can
+            // move to the neighbor (#1697).
             ID_KB_BTN_REMOVE | ID_KB_BTN_RESET => builder
                 .class(w!("BUTTON"))
                 .group_member(GroupMember::Button),
@@ -287,7 +301,8 @@ pub fn create(
         filter: item(ID_KB_FILTER),
         h_font,
         draft: RefCell::new(KeymapDraft::from_config(&{
-            // 既定列と差分の基準を、実際に効いている表（起動時に配列を判定して作った表）と揃える。
+            // Align the reference for the default column and the difference with the table that is
+            // actually in effect (the table built by detecting the layout at startup).
             let mut config = config.clone();
             crate::infrastructure::keyboard_layout::fill_if_missing(&mut config);
             config
@@ -330,10 +345,12 @@ impl KeybindingsPanel {
         self.shown.borrow().get(row).cloned()
     }
 
-    /// コマンド一覧を組み直す。`keep` の行があれば選び直す（無ければ選択なし）。
+    /// Rebuilds the command list. If there is a row for `keep`, it is selected again (otherwise
+    /// nothing is selected).
     ///
-    /// 行の中身は先に組み終えてから ListView へ送る——送っている間に飛ぶ `LVN_ITEMCHANGED` が
-    /// [`refresh_keys`](Self::refresh_keys) を呼んで `RefCell` を借りに来るため。
+    /// The contents of the rows are assembled first and then sent to the ListView — because the
+    /// `LVN_ITEMCHANGED` that fires while sending calls [`refresh_keys`](Self::refresh_keys) and
+    /// comes to borrow the `RefCell`.
     fn populate(&self, keep: Option<Target>) {
         let built = rows(&self.draft.borrow(), &self.targets, &self.filter_text());
         *self.shown.borrow_mut() = built.iter().map(|r| r.target.clone()).collect();
@@ -395,7 +412,8 @@ impl KeybindingsPanel {
         }
     }
 
-    /// 選んだコマンドのキーを下の一覧へ出し、ボタンの有効/無効を合わせる。
+    /// Shows the keys of the selected command in the lower list and sets the buttons' enabled /
+    /// disabled state to match.
     fn refresh_keys(&self) {
         let target = self.selected_target();
         let bindings = target
@@ -452,7 +470,7 @@ impl KeybindingsPanel {
         let Some(target) = self.selected_target() else {
             return;
         };
-        // 借用をモーダルループの外へ持ち出さない（複製を渡す）。
+        // Do not carry the borrow out into the modal loop (pass a copy).
         let draft = self.draft.borrow().clone();
         let Some((seq, choice)) =
             KeybindingEditDialog::show(window, self.h_font, draft, target.clone())
@@ -460,8 +478,9 @@ impl KeybindingsPanel {
             return;
         };
         if let Err(rejection) = self.draft.borrow_mut().assign(seq, choice, target.clone()) {
-            // ダイアログが同じ判定で OK を止めているので、ここへ来るのは判定が食い違ったときだけ。
-            log::warn!("keybindings panel: 割当を受け付けませんでした: {rejection:?}");
+            // The dialog stops OK with the same check, so we get here only when the checks
+            // disagree.
+            log::warn!("keybindings panel: the assignment was not accepted: {rejection:?}");
         }
         self.populate(Some(target));
     }
@@ -496,7 +515,7 @@ impl SettingsPanel for KeybindingsPanel {
 
     fn write_to_config(&self, config: &mut Config) {
         let draft = self.draft.borrow();
-        // 無変更なら手書きの `[keybindings]` に触れない（モジュール冒頭）。
+        // If nothing changed, the hand-written `[keybindings]` is not touched (top of the module).
         if draft.is_dirty() {
             config.keybindings = draft.to_entries();
         }
@@ -579,10 +598,12 @@ mod tests {
     use crate::presentation::components::menu;
     use std::collections::BTreeMap;
 
-    /// 内蔵コマンドは全部並び、エイリアスを持つユーザー定義コマンドも並ぶ。
+    /// All built-in commands are listed, and the user-defined commands that have an alias are
+    /// listed too.
     ///
-    /// 落ちるのは、レジストリのコマンドが一覧から漏れる（＝ GUI から割り当てられないコマンドが
-    /// できる、#1530 の再来）か、`[keybindings]` から名指しできる登録が漏れるとき。
+    /// Fails when a command of the registry is missing from the list (= a command that cannot be
+    /// assigned from the GUI appears, a return of #1530), or when a registration that can be named
+    /// from `[keybindings]` is missing.
     #[test]
     fn every_bindable_command_is_listed() {
         let config = config_with_user();
@@ -609,7 +630,8 @@ mod tests {
         }
     }
 
-    /// 絞り込みはキーからも引ける（「このキーに今何が割り当たっているか」の手段）。
+    /// The filter can also look up by key (the way to check "what is currently assigned to this
+    /// key").
     #[test]
     fn the_filter_matches_names_and_keys() {
         crate::tests::i18n::init_i18n();
@@ -627,7 +649,10 @@ mod tests {
         assert_eq!(by_key.len(), 1, "{by_key:?}");
         assert_eq!(by_key[0].target, Target::Builtin(menu::IDM_DIR_NEW));
         assert!(by_key[0].keys.contains("F9"));
-        assert!(by_key[0].defaults.contains('K'), "既定は K のまま見える");
+        assert!(
+            by_key[0].defaults.contains('K'),
+            "the default stays visible as K"
+        );
 
         let by_name = rows(&draft, &targets, "NEW-FOLDER");
         assert!(
@@ -639,7 +664,8 @@ mod tests {
         assert_eq!(rows(&draft, &targets, "").len(), targets.len());
     }
 
-    /// 文脈別の節に書いた割当だけ「一覧だけ / ツリーだけ」を添える。
+    /// Only an assignment written in a per-context section gets "(list only)" / "(tree only)"
+    /// appended.
     #[test]
     fn only_scoped_bindings_carry_a_suffix() {
         crate::tests::i18n::init_i18n();
@@ -657,12 +683,12 @@ mod tests {
         assert_ne!(binding_label(&scoped), plain.seq.display());
     }
 
-    /// 配置がパネルの枠（520×446）からはみ出さない。
+    /// The placement does not stick out of the panel's frame (520×446).
     #[test]
     fn the_controls_fit_inside_the_panel() {
         for &(id, x, y, width, height) in LAYOUT {
-            assert!(x + width <= 520 - 8, "id={id} が右へはみ出す");
-            assert!(y + height <= 446, "id={id} が下へはみ出す");
+            assert!(x + width <= 520 - 8, "id={id} sticks out to the right");
+            assert!(y + height <= 446, "id={id} sticks out at the bottom");
         }
         assert!(COLUMN_WIDTHS.iter().sum::<i32>() <= 488 - 20);
     }
