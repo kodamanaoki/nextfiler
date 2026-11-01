@@ -1,7 +1,8 @@
-//! 日時入力欄の採寸と描画（#996）。
+//! Measuring and drawing of the date-time input field (#996).
 //!
-//! 配色は [`dialog_theme::palette_for`] から取る。ダイアログ本体には作成時のモードが
-//! 凍結されている（#903）ので、親を引いて同じ面を使えば開いている窓の中で明暗が混ざらない。
+//! The colors are taken from [`dialog_theme::palette_for`]. The dialog itself has the mode at the
+//! time of its creation frozen in (#903), so if we look up the parent and use the same surface,
+//! light and dark do not get mixed inside an open window.
 
 use super::model::Segment;
 use super::state::FieldState;
@@ -17,15 +18,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetParent};
 
-/// Fluent アイコンの上下シェブロン。スピンボタンのグリフに使う。
+/// The up and down chevrons of the Fluent icons. Used as the glyphs of the spin button.
 const GLYPH_CHEVRON_UP: u16 = 0xE70E;
 const GLYPH_CHEVRON_DOWN: u16 = 0xE70D;
 
-/// 96 DPI 基準の左右余白。
+/// Left and right padding at the 96 DPI baseline.
 const PADDING_X: i32 = 5;
-/// 96 DPI 基準のスピンボタン幅。標準の up-down コントロールに合わせる。
+/// Spin button width at the 96 DPI baseline. Matches the standard up-down control.
 const SPIN_WIDTH: i32 = 17;
-/// 96 DPI 基準のシェブロン描画サイズ。
+/// Chevron drawing size at the 96 DPI baseline.
 const CHEVRON_SIZE: i32 = 8;
 
 fn scale(v: i32, dpi: u32) -> i32 {
@@ -37,16 +38,16 @@ pub(crate) fn dpi_of(window: HWND) -> u32 {
     if dpi == 0 { 96 } else { dpi }
 }
 
-/// 採寸結果。クリック位置の判定と描画で共用する。
+/// The measurement result. Shared by click-position hit testing and drawing.
 pub(crate) struct Layout {
-    /// セグメントごとの矩形（`Editor::segments` と同じ添字）。
+    /// The rectangle of each segment (same indexes as `Editor::segments`).
     pub rects: Vec<RECT>,
-    /// スピンボタン全体。上半分が増、下半分が減。
+    /// The whole spin button. The upper half increments, the lower half decrements.
     pub spin: RECT,
 }
 
 impl Layout {
-    /// 点を含むセグメントの添字。
+    /// The index of the segment containing the point.
     pub fn segment_at(&self, x: i32, y: i32) -> Option<usize> {
         self.rects
             .iter()
@@ -58,13 +59,13 @@ impl Layout {
     }
 }
 
-/// このダイアログ（親）に凍結された配色。
+/// The colors frozen into this dialog (the parent).
 pub(crate) fn palette(window: HWND) -> DialogPalette {
     let host = unsafe { GetParent(window) }.unwrap_or(window);
     dialog_theme::palette_for(host)
 }
 
-/// セグメント列を左から並べて採寸する。
+/// Measures the segment sequence by laying it out from the left.
 pub(crate) fn compute(window: HWND, state: &FieldState) -> Layout {
     let dpi = dpi_of(window);
     let mut client = RECT::default();
@@ -116,7 +117,8 @@ fn text_width(hdc: HDC, text: &str) -> i32 {
     }
 }
 
-/// `WM_PAINT` ハンドラー。ダブルバッファリングで枠・値・スピンボタンを描く。
+/// The `WM_PAINT` handler. Draws the border, the value and the spin button with double
+/// buffering.
 pub(crate) unsafe fn paint(window: HWND, state: &FieldState) -> LRESULT {
     unsafe {
         let mut client = RECT::default();
@@ -176,7 +178,8 @@ unsafe fn paint_into(hdc: HDC, window: HWND, client: &RECT, state: &FieldState) 
             SelectObject(hdc, state.font.into());
         }
         for (index, rect) in layout.rects.iter().enumerate() {
-            // スピンボタンへ食い込む分は描かない（狭い幅で値が潜り込むのを防ぐ）。
+            // Do not draw what cuts into the spin button (keeps the value from running under it
+            // when the width is narrow).
             if rect.left >= layout.spin.left {
                 break;
             }
@@ -213,7 +216,8 @@ unsafe fn paint_into(hdc: HDC, window: HWND, client: &RECT, state: &FieldState) 
     }
 }
 
-/// 上下 2 段のスピンボタンを描く。押下中の段はテーマの選択色で塗る。
+/// Draws the two-tier (up and down) spin button. The tier being pressed is filled with the
+/// theme's selection color.
 unsafe fn draw_spin(
     hdc: HDC,
     window: HWND,

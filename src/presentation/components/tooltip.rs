@@ -1,11 +1,12 @@
-//! 矩形単位のツールチップ（`TOOLTIPS_CLASS` の薄いラッパー）。
+//! A per-rectangle tooltip (a thin wrapper over `TOOLTIPS_CLASS`).
 //!
-//! 対象ウィンドウのクライアント矩形へツールを割り当てる形（`TTF_SUBCLASS`）で使う。
-//! 自前描画のコントロールは子ウィンドウを持たないため、ツールチップも「HWND ごと」ではなく
-//! 「矩形ごと」に登録する必要がある。
+//! It is used by assigning tools to the client rectangle of the target window
+//! (`TTF_SUBCLASS`). A self-drawn control has no child windows, so the tooltip also has to be
+//! registered "per rectangle" rather than "per HWND".
 //!
-//! 表示文字列は `TTTOOLINFOW.lpszText` がポインタを保持し続けるため、[`Tooltip`] 側で
-//! UTF-16 バッファに寿命を持たせる。呼び出し側の一時変数を渡すと解放後に読まれる。
+//! `TTTOOLINFOW.lpszText` keeps holding the pointer to the display string, so [`Tooltip`] owns
+//! the UTF-16 buffers and gives them their lifetime. If the caller passed a temporary, it would
+//! be read after it was freed.
 
 use std::mem;
 
@@ -19,17 +20,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-/// `target` の矩形群に紐づくツールチップ。
+/// A tooltip tied to the rectangles of `target`.
 pub struct Tooltip {
     hwnd: HWND,
     target: HWND,
-    /// ツール i の表示文字列。`lpszText` が指し続けるため手放さない。
+    /// The display string of tool i. `lpszText` keeps pointing at it, so it is never released.
     texts: Vec<Vec<u16>>,
 }
 
 impl Tooltip {
-    /// `count` 個のツールを `target` へ事前登録したツールチップを作る。
-    /// 各ツールの矩形と文字列は [`set_tool`](Self::set_tool) で与える。
+    /// Creates a tooltip with `count` tools pre-registered on `target`.
+    /// The rectangle and string of each tool are given with [`set_tool`](Self::set_tool).
     pub fn new(parent: HWND, target: HWND, count: usize) -> Option<Self> {
         let hwnd = unsafe {
             CreateWindowExW(
@@ -76,7 +77,8 @@ impl Tooltip {
         })
     }
 
-    /// ツール `index` の矩形と表示文字列を更新する。範囲外の `index` は無視する。
+    /// Updates the rectangle and display string of tool `index`. An out-of-range `index` is
+    /// ignored.
     pub fn set_tool(&mut self, index: usize, rect: RECT, text: &str) {
         let Some(slot) = self.texts.get_mut(index) else {
             return;

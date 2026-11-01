@@ -3,9 +3,9 @@ use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::HWND;
 
-/// UIコントロールを生成するための抽象インターフェース
+/// Abstract interface for creating UI controls
 pub trait ViewFactory: Send + Sync {
-    /// ListView（オーナードロー統一ビュー）を生成する。
+    /// Creates a ListView (the unified owner-drawn view).
     fn create_list_view(
         &self,
         parent: HWND,
@@ -13,7 +13,7 @@ pub trait ViewFactory: Send + Sync {
         theme: &Theme,
     ) -> anyhow::Result<Box<dyn ListViewOperation>>;
 
-    /// TabControl を生成する
+    /// Creates a TabControl
     fn create_tab_control(
         &self,
         parent: HWND,

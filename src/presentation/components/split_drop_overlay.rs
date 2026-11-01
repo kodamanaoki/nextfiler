@@ -1,17 +1,21 @@
-//! タブを一覧の右端へ運んでいる間（#1497）、新しいペインが現れる範囲を示す半透明の目印。
+//! A semi-transparent marker that shows the range where a new pane will appear, while a tab is
+//! being carried to the right edge of the list (#1497).
 //!
-//! 一覧・ホームビューの子窓の**上**に重ねる必要があるので、親（メインウィンドウ）の
-//! `WM_PAINT` では描けない（子が覆う）。所有者付きの `WS_POPUP` を `WS_EX_LAYERED` で
-//! 透かし、`WS_EX_TRANSPARENT` ＋ `HTTRANSPARENT` でマウスを奪わない。
+//! It must be overlaid **on top of** the child windows of the list and the home view, so it
+//! cannot be drawn in the parent's (the main window's) `WM_PAINT` (the children cover it). An
+//! owned `WS_POPUP` is made see-through with `WS_EX_LAYERED`, and it does not steal the mouse
+//! thanks to `WS_EX_TRANSPARENT` + `HTTRANSPARENT`.
 //!
-//! **窓はスレッドに 1 つだけで、出し入れは [`show`] / [`hide`] の自由関数。** 消す側は
-//! タブバーのドラッグが終わる全経路（`event_handler::abandon_cross_drag`）で、そこには
-//! 親が `&mut WindowState` を借りている最中に呼ばれる経路（`TabControl::forget_press`）が
-//! ある。`WindowState` に窓を持たせると消すために親へ `SendMessage` することになり、
-//! 排他参照が重なる。ここは `WindowState` を一切見ない。
+//! **There is only one window per thread, and showing and hiding it are the free functions
+//! [`show`] / [`hide`].** The hiding side is every route on which a tab-bar drag ends
+//! (`event_handler::abandon_cross_drag`), and among them is a route that is called while the
+//! parent has `&mut WindowState` borrowed (`TabControl::forget_press`). If the window were held
+//! by `WindowState`, hiding it would require a `SendMessage` to the parent, and the exclusive
+//! references would overlap. This module never looks at `WindowState`.
 //!
-//! ハイコントラストでは塗らず、外周の枠だけを `COLOR_HIGHLIGHT` 相当で描く（色ではなく形で
-//! 区別する。内側はカラーキーで抜く）。
+//! In high contrast it does not fill, and draws only the outer frame in the equivalent of
+//! `COLOR_HIGHLIGHT` (distinguishing by shape rather than color. The inside is cut out with a
+//! color key).
 
 use std::cell::Cell;
 use std::sync::Once;
@@ -35,20 +39,23 @@ use crate::presentation::theme::Theme;
 static CLASS_ONCE: Once = Once::new();
 const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerSplitDropOverlay");
 
-/// 通常時の不透明度（0..=255）。下の一覧が読める程度に透かす。
+/// The opacity in the normal state (0..=255). Made see-through enough that the list underneath
+/// can be read.
 const FILL_ALPHA: u8 = 0x50;
-/// ハイコントラストの枠の太さ（96 DPI 基準）。
+/// The frame thickness in high contrast (at the 96 DPI baseline).
 const HC_FRAME_WIDTH: i32 = 3;
-/// ハイコントラストで内側を抜くカラーキー。枠の色（`COLOR_HIGHLIGHT`）と一致すると枠まで
-/// 抜けるので、[`colors_for`] は一致したら 1 だけずらす。
+/// The color key that cuts out the inside in high contrast. If it matched the frame color
+/// (`COLOR_HIGHLIGHT`), the frame would be cut out too, so [`colors_for`] shifts it by 1 when
+/// they match.
 const COLOR_KEY: COLORREF = COLORREF(0x00FF00FF);
 
-/// 描画に使う色。`WM_PAINT` は `WindowState` を見ないので、[`show`] がここへ控える。
+/// The colors used for drawing. `WM_PAINT` does not look at `WindowState`, so [`show`] stores
+/// them here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Look {
-    /// 通常時は塗り色、ハイコントラストでは枠の色。
+    /// The fill color in the normal state, the frame color in high contrast.
     color: COLORREF,
-    /// `Some(px)` ならハイコントラスト（枠だけ）。
+    /// If `Some(px)`, high contrast (the frame only).
     frame: Option<i32>,
 }
 
@@ -62,7 +69,7 @@ thread_local! {
     };
 }
 
-/// テーマから目印の見た目を決める。
+/// Decides the look of the marker from the theme.
 fn look_for(theme: &Theme) -> Look {
     let colors = theme.colors();
     if colors.high_contrast {
@@ -82,7 +89,8 @@ fn look_for(theme: &Theme) -> Look {
     }
 }
 
-/// `owner` の上、スクリーン座標 `rect` に目印を出す（既に出ていれば動かすだけ）。
+/// Shows the marker above `owner` at screen coordinates `rect` (if already shown, it is merely
+/// moved).
 pub fn show(owner: HWND, rect: RECT, theme: &Theme) {
     if owner.0.is_null() || rect.right <= rect.left || rect.bottom <= rect.top {
         hide();
@@ -115,7 +123,8 @@ pub fn show(owner: HWND, rect: RECT, theme: &Theme) {
     }
 }
 
-/// 目印を消す。出ていなければ何もしない。**`WindowState` を借りている最中から呼んでよい。**
+/// Hides the marker. Does nothing if it is not shown. **May be called while `WindowState` is
+/// borrowed.**
 pub fn hide() {
     if let Some(hwnd) = OVERLAY.with(Cell::get)
         && unsafe { IsWindow(Some(hwnd)) }.as_bool()
@@ -126,8 +135,9 @@ pub fn hide() {
     }
 }
 
-/// 所有者が `owner` の窓を返す。無ければ（初回・所有者が破棄されて道連れになった・別の
-/// メインウィンドウだった）作り直す。
+/// Returns the window whose owner is `owner`. If there is none (the first time, the owner was
+/// destroyed and it was taken down with it, or it belonged to a different main window), it is
+/// recreated.
 fn ensure_window(owner: HWND) -> Option<HWND> {
     if let Some(hwnd) = OVERLAY.with(Cell::get) {
         if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -175,14 +185,15 @@ fn ensure_window(owner: HWND) -> Option<HWND> {
 
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        // マウスを奪わない。下の一覧へ素通しする。
+        // Does not steal the mouse. It passes straight through to the list underneath.
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_PAINT => {
             unsafe { paint(hwnd) };
             LRESULT(0)
         }
-        // 所有者（メインウィンドウ）の破棄で道連れになったら控えを捨てる。残すと、同じ HWND
-        // 値が別の窓に再利用されたとき `hide` がその窓を隠しうる。
+        // If it is taken down with the destruction of the owner (the main window), discard the
+        // stored handle. If it were left, `hide` could hide a different window when the same
+        // HWND value is reused for it.
         WM_DESTROY => {
             OVERLAY.with(|cell| {
                 if cell.get() == Some(hwnd) {

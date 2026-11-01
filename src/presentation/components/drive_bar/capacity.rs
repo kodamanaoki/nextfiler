@@ -1,39 +1,46 @@
-//! DriveBar（#881）の空き容量表示。
+//! The free-space display of the DriveBar (#881).
 //!
-//! 表示先は 2 か所:
+//! It is shown in two places:
 //!
-//! - **ドロップダウン項目**: 各ドライブに「空き / 全体」を併記し、ドライブを切り替えなくても
-//!   容量を比べられるようにする（ステータスバー #680 は現在ドライブぶんしか出せない）。
-//!   ポップアップメニューは項目ごとのツールチップを持てないため、`\t` 区切りの右寄せ列で表す。
-//! - **島（フィールド）のツールチップ**: 選択中ドライブの容量。折りたたみ時に hover で読める。
+//! - **Dropdown items**: each drive gets "free / total" alongside, so that capacities can be
+//!   compared without switching drives (the status bar, #680, can only show the current
+//!   drive). A popup menu cannot have a tooltip per item, so it is expressed as a right-aligned
+//!   column separated by `\t`.
+//! - **The tooltip of the island (field)**: the capacity of the selected drive. It can be read
+//!   on hover while the dropdown is collapsed.
 //!
-//! 問い合わせ（`GetDiskFreeSpaceExW`）は常時ポーリングせず、ドロップダウンを開いた時と
-//! hover 開始時にだけ走る（Issue #881 の「ナビゲーション時・ジョブ完了時に更新」に相当する
-//! ユーザー操作の節目）。取得できないドライブ（メディア無し・切断済みマップドライブ等）は
-//! 容量を出さずドライブ名だけにフォールバックする。**一度取れたドライブが取れなくなったら
-//! キャッシュから消す**（[`finish_probe`]）。残すと無くなったドライブの古い数字を出し続ける。
+//! The query (`GetDiskFreeSpaceExW`) is not polled continuously; it runs only when the dropdown
+//! is opened and when a hover starts (the user-operation milestones that correspond to Issue
+//! #881's "update on navigation and on job completion"). A drive whose capacity cannot be
+//! obtained (no media, a disconnected network drive, etc.) falls back to showing only the drive
+//! name without the capacity. **When a drive that was once obtained can no longer be obtained,
+//! it is removed from the cache** ([`finish_probe`]). Leaving it would keep showing the old
+//! numbers of a drive that is gone.
 //!
-//! 同じドライブへの問い合わせは**同時 1 本**に絞る（[`begin_probe`]）。hover は島からの離脱・
-//! 再進入のたびに走るため、絞らないと遅いドライブ上でマウスを往復させるだけでスレッドが
-//! 際限なく積み上がる。さらにドライブ構成には**世代**を持たせ（[`clear_cache`] で進む）、
-//! 問い合わせ中にホットプラグで再構築が起きたら旧ワーカーの結果を捨てる。捨てないと、
-//! ドライブ文字が別デバイスへ再割り当てされたときに旧デバイスの容量が復活する。
+//! Queries to the same drive are limited to **one at a time** ([`begin_probe`]). A hover runs
+//! on every leave and re-entry of the island, so without the limit, merely moving the mouse back
+//! and forth over a slow drive would pile up threads without bound. In addition, the drive
+//! configuration carries a **generation** (advanced by [`clear_cache`]), and if a hot-plug
+//! rebuild happens during a query, the result of the old worker is discarded. Without that, when
+//! a drive letter is reassigned to a different device, the capacity of the old device would come
+//! back.
 //!
-//! # UI スレッドを塞がないこと（実測）
+//! # Not blocking the UI thread (measured)
 //!
-//! **`GetDiskFreeSpaceExW` は速いとは限らない。** 実機のマップネットワークドライブ
-//! （`\\NAS\Share`）で**接続中かつコールドのとき 5,841ms**（ウォームは 1ms）を計測した
-//! （ローカル固定ディスクとメディア無しの光学ドライブはいずれも 0ms）。
-//! `with_fail_critical_errors` が抑えるのは「ディスクを挿入してください」ダイアログと
-//! **切断済み**ドライブの待ちだけで（切断中の同 NAS は 390µs で `ERROR_NOT_READY` を返す。
-//! 包まないと何十秒も返らない）、**接続中のドライブの遅さは抑えられない**。全ドライブを
-//! UI スレッドで同期問い合わせすると、ドロップダウンを開いた瞬間にアプリが数秒固まる。
+//! **`GetDiskFreeSpaceExW` is not necessarily fast.** On a real machine, a network drive
+//! (`\\NAS\Share`) took **5,841ms when connected and cold** (1ms when warm) (a local fixed disk
+//! and an optical drive without media were both 0ms).
+//! What `with_fail_critical_errors` suppresses is only the "Please insert a disk" dialog and the
+//! wait on **disconnected** drives (the same NAS while disconnected returns `ERROR_NOT_READY` in
+//! 390µs; without the wrapper it does not return for tens of seconds), and it **cannot suppress
+//! the slowness of a connected drive**. If all drives were queried synchronously on the UI
+//! thread, the app would freeze for several seconds the moment the dropdown is opened.
 //!
-//! そこで問い合わせは背景スレッドへ出す。**待つのはドロップダウンだけ**（[`PROBE_BUDGET`] が
-//! 上限。メニュー文字列はその場で確定させる必要があるため）で、hover・選択変更は
-//! [`Duration::ZERO`] ＝ 投げっぱなしにする。間に合わなかったドライブは容量を出さず、遅れて
-//! 返った値はキャッシュに載って次回以降に出る（容量は秒単位で変わるものではないので、1 回
-//! 遅れて出て困ることはない）。
+//! So the queries are issued to a background thread. **Only the dropdown waits** ([`PROBE_BUDGET`]
+//! is the limit; the menu strings must be fixed on the spot), while hover and selection changes
+//! use [`Duration::ZERO`], i.e. fire and forget. A drive that did not make it shows no capacity,
+//! and a value that returns late lands in the cache and appears from the next time on (the
+//! capacity does not change on a scale of seconds, so showing it one time late is no problem).
 
 use super::state::DriveBarState;
 use crate::presentation::components::tooltip::Tooltip;
@@ -45,24 +52,29 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// ドロップダウンを開くときに背景スレッドの結果を待つ上限。メニュー文字列はその場で確定させる
-/// 必要があるため、ここだけは少しだけ待つ。ローカル固定ディスクは実測 0ms なので、通常のドライブ
-/// 構成では一度も待たされない。遅いリモートドライブだけがこの上限で打ち切られ、次回表示へ回る。
+/// The upper limit for waiting on the results of the background threads when the dropdown is
+/// opened. The menu strings must be fixed on the spot, so only here do we wait a little. A
+/// local fixed disk was measured at 0ms, so with a normal drive configuration there is never any
+/// waiting. Only a slow remote drive is cut off at this limit and is deferred to the next
+/// display.
 pub(crate) const PROBE_BUDGET: Duration = Duration::from_millis(400);
 
-/// 背景スレッドが書き、UI スレッドが読む共有状態。
+/// The shared state that the background threads write and the UI thread reads.
 #[derive(Default)]
 pub(crate) struct CapacityState {
-    /// ドライブ文字列 → `(空き, 総容量)`。**問い合わせに失敗したドライブは載せない**
-    /// （下の [`finish_probe`] が消す）。
+    /// Drive string → `(free, total capacity)`. **A drive whose query failed is not put in**
+    /// ([`finish_probe`] below removes it).
     values: HashMap<String, (u64, u64)>,
-    /// 問い合わせ中のドライブ。同じドライブへ重複してワーカーを起こさないための印。
+    /// The drives being queried. A mark so that duplicate workers are not started for the same
+    /// drive.
     in_flight: HashSet<String>,
-    /// ドライブ構成の世代。[`clear_cache`] で進む。ワーカーは開始時の世代を持ち歩き、完了時に
-    /// **一致するときだけ**結果を反映する。
+    /// The generation of the drive configuration. Advanced by [`clear_cache`]. A worker carries
+    /// the generation from its start, and on completion reflects the result **only if it
+    /// matches**.
     ///
-    /// これが無いと、遅いドライブの問い合わせ中にホットプラグ（#661）でドライブ文字が別デバイス
-    /// へ再割り当てされたとき、**旧デバイスの容量がクリア後に復活する**。
+    /// Without it, if a drive letter is reassigned to a different device by hot plug (#661)
+    /// while a slow drive is being queried, **the capacity of the old device comes back after
+    /// the clear**.
     generation: u64,
 }
 
@@ -72,13 +84,15 @@ pub(crate) fn new_cache() -> CapacityCache {
     CapacityCache::default()
 }
 
-/// `drive` の問い合わせを開始してよいか。開始できるなら印を立て、**そのときの世代**を返す。
+/// Whether a query for `drive` may be started. If it can be started, the mark is set and **the
+/// generation at that time** is returned.
 ///
-/// **既に問い合わせ中なら `None`**（重複起動しない）。hover は島からの離脱・再進入のたびに
-/// 起きるため、印を立てないと 5.8 秒級のリモートドライブ上でマウスを往復させるだけで同じ
-/// `GetDiskFreeSpaceExW` を待つスレッドが際限なく積み上がる。
+/// **`None` if a query is already in progress** (no duplicate start). A hover happens on every
+/// leave and re-entry of the island, so without setting the mark, merely moving the mouse back
+/// and forth over a remote drive of the 5.8-second class would pile up threads waiting on the
+/// same `GetDiskFreeSpaceExW` without bound.
 ///
-/// 返した世代は [`finish_probe`] へそのまま渡すこと。
+/// Pass the returned generation as is to [`finish_probe`].
 fn begin_probe(cache: &CapacityCache, drive: &str) -> Option<u64> {
     let mut state = cache.lock().ok()?;
     if !state.in_flight.insert(drive.to_string()) {
@@ -87,15 +101,18 @@ fn begin_probe(cache: &CapacityCache, drive: &str) -> Option<u64> {
     Some(state.generation)
 }
 
-/// 問い合わせ結果を反映し、[`begin_probe`] の印を下ろす。
+/// Reflects the query result and clears the mark of [`begin_probe`].
 ///
-/// **取得できなかったドライブはキャッシュから消す。** 更新しないだけだと、一度成功したドライブが
-/// 切断・メディア排出・一時エラーになった後も旧容量を出し続け、「取得できないドライブは名前のみ／
-/// ツールチップなし」という契約が破れる。
+/// **A drive that could not be obtained is removed from the cache.** If it were merely not
+/// updated, a drive that once succeeded would keep showing its old capacity even after it was
+/// disconnected, its media was ejected or a transient error occurred, which breaks the contract
+/// "a drive that cannot be obtained gets the name only / no tooltip".
 ///
-/// **世代が進んでいたら何もしない。** そのワーカーが見ていたのは今とは別のドライブ構成なので、
-/// 値を書けば消したはずの旧デバイスの容量が復活する。印も触らない — [`clear_cache`] が印ごと
-/// 流しており、今ある印は**新しい**問い合わせのものだから（下ろすと同時 1 本の不変条件が壊れる）。
+/// **If the generation has advanced, it does nothing.** What that worker saw was a different
+/// drive configuration from the current one, so writing the value would bring back the capacity
+/// of an old device that was supposed to be removed. It does not touch the mark either —
+/// [`clear_cache`] flushed the marks along with it, and the mark that exists now belongs to a
+/// **new** query (clearing it would break the invariant of one at a time).
 fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>, generation: u64) {
     let Ok(mut state) = cache.lock() else {
         return;
@@ -114,8 +131,8 @@ fn finish_probe(cache: &CapacityCache, drive: &str, probed: Option<(u64, u64)>, 
     state.in_flight.remove(drive);
 }
 
-/// スレッドを起こせなかった問い合わせの印を下ろす。**値には触らない** — 問い合わせに失敗した
-/// わけではないので、既知の容量を消す理由がない。
+/// Clears the mark of a query whose thread could not be started. **It does not touch the
+/// value** — the query did not fail, so there is no reason to remove a known capacity.
 fn cancel_probe(cache: &CapacityCache, drive: &str, generation: u64) {
     if let Ok(mut state) = cache.lock()
         && state.generation == generation
@@ -124,12 +141,14 @@ fn cancel_probe(cache: &CapacityCache, drive: &str, generation: u64) {
     }
 }
 
-/// キャッシュを空にして世代を進める。ドライブ構成の作り直し（ホットプラグ #661 の
-/// `clear_drives`）で呼ぶ。
+/// Empties the cache and advances the generation. Called when the drive configuration is rebuilt
+/// (`clear_drives` for hot plug, #661).
 ///
-/// 同じドライブ文字が別のデバイスへ再割り当てされうるため、値を持ち越すと**別デバイスの容量**を
-/// 出してしまう。進行中の印も流す。残すと、旧デバイス向けのワーカーが終わるまで新しい問い合わせが
-/// 始められない。世代を進めることで、その旧ワーカーが後から結果を書き戻すこともできなくなる。
+/// The same drive letter can be reassigned to a different device, so carrying the values over
+/// would show **the capacity of a different device**. The in-progress marks are flushed too. If
+/// they were left, a new query could not be started until the worker for the old device
+/// finished. By advancing the generation, that old worker also becomes unable to write its
+/// result back later.
 pub(crate) fn clear_cache(cache: &CapacityCache) {
     if let Ok(mut state) = cache.lock() {
         state.values.clear();
@@ -138,7 +157,7 @@ pub(crate) fn clear_cache(cache: &CapacityCache) {
     }
 }
 
-/// キャッシュの現在値のスナップショット。
+/// A snapshot of the current values of the cache.
 fn snapshot(cache: &CapacityCache) -> HashMap<String, (u64, u64)> {
     cache
         .lock()
@@ -146,16 +165,20 @@ fn snapshot(cache: &CapacityCache) -> HashMap<String, (u64, u64)> {
         .unwrap_or_default()
 }
 
-/// `drives` の容量を背景スレッドで問い合わせ、`budget` 以内に返ったぶんをキャッシュへ反映して
-/// から、キャッシュ全体のスナップショットを返す。**UI スレッドはこの上限しか待たない。**
+/// Queries the capacities of `drives` on background threads, reflects those that returned within
+/// `budget` into the cache, and then returns a snapshot of the whole cache. **The UI thread
+/// waits only for this limit.**
 ///
-/// `budget` が [`Duration::ZERO`] なら一切待たず、スレッドを投げてその時点のキャッシュを返す。
-/// hover や選択同期のような**受動的な契機**はこちらを使う（マウスが通り過ぎるだけで数百 ms
-/// 固まってはいけない）。値は 1 テンポ遅れるが、容量は秒単位で変わるものではない。
+/// If `budget` is [`Duration::ZERO`], it does not wait at all; it fires off the threads and
+/// returns the cache as it is at that moment. **Passive triggers** such as hover and selection
+/// synchronization use this (the UI must not freeze for hundreds of ms just because the mouse
+/// passes by). The values lag by one beat, but the capacity does not change on a scale of
+/// seconds.
 ///
-/// 打ち切られたスレッドは放置してよい。結果はキャッシュ経由でしか読まないので、遅れて完了しても
-/// 次回の表示に載るだけで害はない。背景スレッド化と `with_fail_critical_errors` の適用は
-/// [`spawn_disk_free_total`] に委ねる。
+/// A thread that was cut off may be left alone. The result is read only through the cache, so
+/// even if it completes late, it merely lands in the next display and does no harm. Moving to a
+/// background thread and applying `with_fail_critical_errors` are delegated to
+/// [`spawn_disk_free_total`].
 pub(crate) fn probe(
     drives: &[String],
     cache: &CapacityCache,
@@ -164,7 +187,8 @@ pub(crate) fn probe(
     let (tx, rx) = mpsc::channel();
     let mut spawned = 0usize;
     for drive in drives {
-        // 既に問い合わせ中のドライブは飛ばす。値は進行中のワーカーがキャッシュへ入れる。
+        // Skip a drive that is already being queried. The in-progress worker puts the value in the
+        // cache.
         let Some(generation) = begin_probe(cache, drive) else {
             continue;
         };
@@ -172,8 +196,8 @@ pub(crate) fn probe(
         let worker_drive = drive.clone();
         let worker_cache = Arc::clone(cache);
         let worker_tx = tx.clone();
-        // 背景スレッド化と `with_fail_critical_errors` の適用は `spawn_disk_free_total` が担う
-        // （ステータスバー #1192 と共有する単一ソース）。
+        // Moving to a background thread and applying `with_fail_critical_errors` are handled by
+        // `spawn_disk_free_total` (the single source shared with the status bar, #1192).
         let spawned_ok = spawn_disk_free_total(PathBuf::from(&drive), move |probed| {
             finish_probe(&worker_cache, &worker_drive, probed, generation);
             let _ = worker_tx.send(());
@@ -181,11 +205,12 @@ pub(crate) fn probe(
         if spawned_ok {
             spawned += 1;
         } else {
-            // 起こせなかったら印を下ろす。残したままだとそのドライブが二度と問い合わされない。
+            // If it could not be started, clear the mark. Left in place, that drive would never
+            // be queried again.
             cancel_probe(cache, &key, generation);
         }
     }
-    drop(tx); // 全ワーカーが落ちたら recv がすぐ返るように、こちら側の送信端を手放す。
+    drop(tx); // Release our sending end so that recv returns right away once all workers are gone.
 
     let deadline = Instant::now() + budget;
     for _ in 0..spawned {
@@ -200,18 +225,19 @@ pub(crate) fn probe(
     snapshot(cache)
 }
 
-/// キャッシュ済みの `(空き, 総容量)` を文言（「空き 120.5 GB / 全体 465.8 GB」）へ変換する。
-/// 未取得のドライブは `None`（＝容量を出さない）。
+/// Converts the cached `(free, total capacity)` into text ("Free 120.5 GB / 465.8 GB").
+/// A drive that has not been obtained gives `None` (= no capacity is shown).
 pub(crate) fn capacity_text(cache: &HashMap<String, (u64, u64)>, drive: &str) -> Option<String> {
     let &(free, total) = cache.get(drive)?;
     Some(format_disk_free_total(free, total))
 }
 
-/// ドロップダウン項目の表示文字列（純粋）。
+/// The display string of a dropdown item (pure).
 ///
-/// `AppendMenuW` の `MF_STRING` は `\t` 以降をアクセラレータ列として**右寄せ**するため、
-/// ドライブ名と容量が縦に揃う。容量を取れないドライブはドライブ名のみ（`\t` を入れると
-/// 空の右列ぶん余白が空くだけになる）。
+/// `MF_STRING` of `AppendMenuW` **right-aligns** everything after `\t` as the accelerator
+/// column, so the drive names and the capacities line up vertically. A drive whose capacity
+/// cannot be obtained gets the drive name only (adding `\t` would merely leave a gap for the
+/// empty right column).
 pub(crate) fn menu_item_text(drive: &str, capacity: Option<&str>) -> String {
     match capacity {
         Some(cap) => format!("{drive}\t{cap}"),
@@ -219,10 +245,12 @@ pub(crate) fn menu_item_text(drive: &str, capacity: Option<&str>) -> String {
     }
 }
 
-/// 島のツールチップ文字列（純粋）。容量を取れないときは**空文字**。
+/// The tooltip string of the island (pure). An **empty string** when the capacity cannot be
+/// obtained.
 ///
-/// 空にするとツールチップ自体が出ない。容量が無ければ島のラベル（ドライブ名）と同じ内容しか
-/// 残らず、hover のたびに同じ文字列を出すだけのノイズになるため。
+/// Making it empty means the tooltip itself is not shown. Without a capacity, only the same
+/// content as the island's label (the drive name) would remain, and it would be mere noise that
+/// shows the same string on every hover.
 pub(crate) fn tooltip_text(drive: &str, capacity: Option<&str>) -> String {
     match capacity {
         Some(cap) => crate::fl!("drive-bar-tooltip", drive = drive, capacity = cap),
@@ -230,17 +258,20 @@ pub(crate) fn tooltip_text(drive: &str, capacity: Option<&str>) -> String {
     }
 }
 
-/// 選択中ドライブの容量をツールチップへ張り直す（矩形は島のクライアント全体）。
-/// 未選択・ツールチップ生成失敗時は何もしない。
+/// Re-sets the tooltip with the capacity of the selected drive (the rectangle is the whole
+/// client area of the island). Does nothing when nothing is selected or tooltip creation
+/// failed.
 ///
-/// **この経路は UI スレッドを 1ms も待たせない。** `restart_probe` が `true`（hover 開始・選択
-/// 変更）なら次回に備えて背景問い合わせを投げるだけで、表示にはその時点のキャッシュを使う。
-/// hover はマウスが通り過ぎるだけでも起きるので、ここで待つと素通りのたびにカクつく。
-/// `false`（リサイズ）ではスレッドも起こさない — リサイズはドラッグ中に連続で飛ぶため。
+/// **This route never makes the UI thread wait even 1ms.** When `restart_probe` is `true`
+/// (hover start / selection change), it only fires off a background query in preparation for
+/// the next time, and the display uses the cache as it is at that moment. A hover happens even
+/// when the mouse merely passes by, so waiting here would stutter on every pass-through. With
+/// `false` (resize) it does not even start a thread — because resizes arrive continuously
+/// during a drag.
 ///
-/// 初回 hover でも値が出るのは、起動時の選択確定（`select_drive_from_path`）が同じ問い合わせを
-/// 先に投げているから。ローカル固定ディスクは実測 0ms なので、ユーザーが hover する頃には
-/// キャッシュに載っている。
+/// The value appears even on the first hover because the selection commit at startup
+/// (`select_drive_from_path`) has already fired the same query. A local fixed disk was measured
+/// at 0ms, so by the time the user hovers it is already in the cache.
 pub(crate) fn refresh_tooltip(state: &DriveBarState, window: HWND, restart_probe: bool) {
     let Ok(mut slot) = state.tooltip.try_borrow_mut() else {
         return;
@@ -270,7 +301,8 @@ pub(crate) fn refresh_tooltip(state: &DriveBarState, window: HWND, restart_probe
     tooltip.set_tool(0, rect, &text);
 }
 
-/// 島に紐づくツールチップ（ツール 1 個）を作る。失敗時は `None`（容量表示だけが落ちる）。
+/// Creates the tooltip tied to the island (one tool). `None` on failure (only the capacity
+/// display is lost).
 pub(crate) fn create_tooltip(parent: HWND, target: HWND) -> Option<Tooltip> {
     Tooltip::new(parent, target, 1)
 }
@@ -281,7 +313,8 @@ mod tests {
 
     #[test]
     fn menu_item_puts_capacity_in_the_right_aligned_column() {
-        // `\t` 以降が右寄せ列。ドライブ名と容量の間に区切りを自前で入れない。
+        // Everything after `\t` is the right-aligned column. Do not insert a separator of our own
+        // between the drive name and the capacity.
         assert_eq!(
             menu_item_text("C:\\", Some("空き 120.5 GB / 全体 465.8 GB")),
             "C:\\\t空き 120.5 GB / 全体 465.8 GB"
@@ -290,21 +323,23 @@ mod tests {
 
     #[test]
     fn menu_item_without_capacity_is_the_bare_drive() {
-        // メディア無しの光学ドライブ・切断済みマップドライブ。`\t` を付けると空の右列ぶん
-        // 余白が空くだけなので付けない。
+        // An optical drive without media, a disconnected network drive. Adding `\t` would merely
+        // leave a gap for the empty right column, so it is not added.
         assert_eq!(menu_item_text("E:\\", None), "E:\\");
     }
 
     #[test]
     fn tooltip_is_empty_without_capacity() {
-        // 空文字はツールチップを出さないことを意味する（島のラベルと同内容の重複を避ける）。
+        // An empty string means no tooltip is shown (avoids duplicating the same content as the
+        // island's label).
         assert!(tooltip_text("E:\\", None).is_empty());
     }
 
     #[test]
     fn capacity_text_is_none_for_a_drive_that_never_answered() {
-        // 予算内に返らなかった／取得に失敗したドライブはキャッシュに載らない。表示側は
-        // 「値が無い」を素直に受け取り、ドライブ名だけにフォールバックする。
+        // A drive that did not return within the budget / failed to be obtained does not land in
+        // the cache. The display side takes "no value" at face value and falls back to the drive
+        // name only.
         let cache = HashMap::from([("C:\\".to_string(), (1u64, 2u64))]);
         assert!(capacity_text(&cache, "L:\\").is_none());
         assert!(capacity_text(&cache, "C:\\").is_some());
@@ -312,10 +347,11 @@ mod tests {
 
     #[test]
     fn probe_returns_within_the_budget_even_when_a_drive_hangs() {
-        // 遅いドライブがあっても UI スレッドは PROBE_BUDGET しか待たない、が本命の性質。
-        // 実機のマップネットワークドライブはコールドで 5.8 秒かかり、同期で回すとその間
-        // アプリが固まる。存在しないドライブレターを大量に混ぜて、返りが遅くても
-        // 予算内で切り上げることを見る。
+        // The real property is that even with a slow drive, the UI thread waits only for
+        // PROBE_BUDGET. On a real machine a network drive takes 5.8 seconds when cold, and
+        // running it synchronously would freeze the app for that time. Mix in many nonexistent
+        // drive letters and check that it cuts off within the budget even if the returns are
+        // slow.
         let drives: Vec<String> = ('A'..='Z').map(|c| format!("{c}:\\")).collect();
         let cache = new_cache();
         let started = Instant::now();
@@ -323,14 +359,15 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed < PROBE_BUDGET * 3,
-            "予算を大きく超えて待っている: {elapsed:?}"
+            "waited far beyond the budget: {elapsed:?}"
         );
     }
 
     #[test]
     fn probe_with_zero_budget_does_not_wait() {
-        // hover・選択同期はこの経路を通る。ワーカーを投げるだけで即座に返り、UI スレッドを
-        // 待たせない（島をマウスが素通りするたびに数百 ms 固まってはいけない）。
+        // Hover and selection synchronization go through this route. It returns immediately after
+        // firing off the workers and does not make the UI thread wait (the UI must not freeze for
+        // hundreds of ms every time the mouse passes over the island).
         let drives: Vec<String> = ('A'..='Z').map(|c| format!("{c}:\\")).collect();
         let cache = new_cache();
         let started = Instant::now();
@@ -338,90 +375,95 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed < PROBE_BUDGET,
-            "ゼロ予算なのに待っている: {elapsed:?}"
+            "waited despite a zero budget: {elapsed:?}"
         );
     }
 
     #[test]
     fn failed_probe_drops_the_previous_value() {
-        // 一度成功したドライブが切断・メディア排出・一時エラーになったら、旧容量を残さない。
-        // 更新しないだけだと「取得できないドライブは名前のみ」の契約が破れ、無くなったドライブの
-        // 古い数字を出し続ける。
+        // When a drive that once succeeded gets disconnected, has its media ejected or hits a
+        // transient error, the old capacity must not be kept. If it were merely not updated, the
+        // contract "a drive that cannot be obtained gets the name only" would break, and the old
+        // numbers of a drive that is gone would keep being shown.
         let cache = new_cache();
-        let generation = begin_probe(&cache, "L:\\").expect("1 本目は開始できる");
+        let generation = begin_probe(&cache, "L:\\").expect("the first one can start");
         finish_probe(&cache, "L:\\", Some((10, 20)), generation);
         assert_eq!(snapshot(&cache).get("L:\\"), Some(&(10, 20)));
 
-        let generation = begin_probe(&cache, "L:\\").expect("完了後は再び開始できる");
+        let generation = begin_probe(&cache, "L:\\").expect("can start again after completion");
         finish_probe(&cache, "L:\\", None, generation);
         assert!(
             !snapshot(&cache).contains_key("L:\\"),
-            "取得失敗後も旧容量が残っている"
+            "the old capacity remains after the failed query"
         );
     }
 
     #[test]
     fn begin_probe_rejects_a_drive_already_in_flight() {
-        // hover は島からの離脱・再進入のたびに来る。印が無いと 5.8 秒級のリモートドライブ上で
-        // マウスを往復させるだけで同じ問い合わせのスレッドが際限なく積み上がる。
+        // A hover comes on every leave and re-entry of the island. Without the mark, merely moving
+        // the mouse back and forth over a remote drive of the 5.8-second class would pile up
+        // threads for the same query without bound.
         let cache = new_cache();
-        let generation = begin_probe(&cache, "L:\\").expect("1 本目は開始できる");
+        let generation = begin_probe(&cache, "L:\\").expect("the first one can start");
         assert!(
             begin_probe(&cache, "L:\\").is_none(),
-            "進行中なら重複起動しない"
+            "no duplicate start while in progress"
         );
         assert!(
             begin_probe(&cache, "C:\\").is_some(),
-            "別ドライブは独立して開始できる"
+            "a different drive can start independently"
         );
 
         finish_probe(&cache, "L:\\", None, generation);
         assert!(
             begin_probe(&cache, "L:\\").is_some(),
-            "完了後は再び開始できる"
+            "can start again after completion"
         );
     }
 
     #[test]
     fn stale_worker_cannot_resurrect_a_value_after_a_rebuild() {
-        // 遅い E: の問い合わせ中に WM_DEVICECHANGE で一覧が再構築され、E: が別デバイスへ割り当て
-        // 直された場面。旧ワーカーが後から成功を書き戻すと、消したはずの**別デバイスの容量**が
-        // 復活する。世代が進んでいれば書き戻せないこと。
+        // A scene where, during the query of a slow E:, the list is rebuilt by WM_DEVICECHANGE and
+        // E: is assigned to a different device again. If the old worker later writes its success
+        // back, **the capacity of the different device** that was supposed to be removed comes
+        // back. It must not be able to write back once the generation has advanced.
         let cache = new_cache();
-        let stale = begin_probe(&cache, "E:\\").expect("開始できる");
+        let stale = begin_probe(&cache, "E:\\").expect("can start");
         clear_cache(&cache);
         finish_probe(&cache, "E:\\", Some((1, 2)), stale);
         assert!(
             !snapshot(&cache).contains_key("E:\\"),
-            "旧世代のワーカーが値を復活させている"
+            "a worker of the old generation resurrected the value"
         );
     }
 
     #[test]
     fn rebuild_lets_a_new_probe_start_without_waiting_for_the_stale_one() {
-        // `clear_cache` が印を残すと、旧デバイス向けの遅いワーカーが終わるまで新しい問い合わせを
-        // 始められない。印ごと流すこと。
+        // If `clear_cache` left the marks, a new query could not be started until the slow worker
+        // for the old device finished. The marks must be flushed along with it.
         let cache = new_cache();
-        let stale = begin_probe(&cache, "E:\\").expect("開始できる");
+        let stale = begin_probe(&cache, "E:\\").expect("can start");
         clear_cache(&cache);
-        let fresh = begin_probe(&cache, "E:\\").expect("再構築後はすぐ開始できる");
-        assert_ne!(stale, fresh, "世代が進んでいない");
+        let fresh = begin_probe(&cache, "E:\\").expect("can start right away after the rebuild");
+        assert_ne!(stale, fresh, "the generation has not advanced");
 
-        // 旧ワーカーの完了が、**新しい**問い合わせの印を下ろしてしまわないこと
-        // （下ろすと同じドライブへ 2 本目が走り、同時 1 本の不変条件が壊れる）。
+        // The completion of the old worker must not clear the mark of the **new** query
+        // (clearing it would run a second query on the same drive and break the invariant of
+        // one at a time).
         finish_probe(&cache, "E:\\", Some((1, 2)), stale);
         assert!(
             begin_probe(&cache, "E:\\").is_none(),
-            "旧世代の完了が新しい問い合わせの印を下ろしている"
+            "the completion of the old generation cleared the mark of the new query"
         );
     }
 
     #[test]
     fn clear_cache_drops_values_for_reassigned_drive_letters() {
-        // ホットプラグ再構築（`clear_drives`）では、同じドライブ文字が別デバイスへ割り当て
-        // 直されうる。持ち越すと別デバイスの容量を出す。
+        // On a hot-plug rebuild (`clear_drives`), the same drive letter can be assigned to a
+        // different device again. Carrying the value over would show the capacity of the
+        // different device.
         let cache = new_cache();
-        let generation = begin_probe(&cache, "E:\\").expect("開始できる");
+        let generation = begin_probe(&cache, "E:\\").expect("can start");
         finish_probe(&cache, "E:\\", Some((1, 2)), generation);
         clear_cache(&cache);
         assert!(!snapshot(&cache).contains_key("E:\\"));
@@ -429,30 +471,36 @@ mod tests {
 
     #[test]
     fn probe_keeps_earlier_cache_entries() {
-        // 予算に間に合わず遅れて返った値が「次に開いたとき」に出るための土台。既にキャッシュへ
-        // 載っている項目は、後続の probe が返すスナップショットにも必ず含まれる。
-        // ワーカーの完走時間に依存させない（負荷で揺れない）よう、対象ドライブは空で検証する。
+        // The foundation for a value that returned late, missing the budget, to appear "the next
+        // time it is opened". An entry that is already in the cache is always included in the
+        // snapshot returned by a follower probe. To avoid depending on how long the workers take
+        // to finish (so that load does not make it flaky), the target drive list is verified
+        // empty.
         let cache = new_cache();
-        let generation = begin_probe(&cache, "Z:\\").expect("開始できる");
+        let generation = begin_probe(&cache, "Z:\\").expect("can start");
         finish_probe(&cache, "Z:\\", Some((10, 20)), generation);
         let carried = probe(&[], &cache, Duration::ZERO);
         assert_eq!(
             carried.get("Z:\\"),
             Some(&(10, 20)),
-            "既存のキャッシュ項目が消えている"
+            "an existing cache entry disappeared"
         );
     }
 
     #[test]
     fn tooltip_interpolates_both_drive_and_capacity() {
-        // 差し込みを見るので i18n を実際に読み込む（未初期化だと message-id がそのまま返り、
-        // 引数が落ちていても気付けない）。
+        // We are checking interpolation, so actually load the i18n (if uninitialized, the
+        // message-id is returned as is, and a dropped argument would go unnoticed).
         crate::tests::i18n::init_i18n();
 
-        // 実行環境の言語（en/ja）で語順・区切りが変わるため、文面ではなく**両引数が現れること**を
-        // 見る。容量は整形済みの不透明な文字列として渡るのでセンチネルで足りる。
+        // The word order and separators change with the language of the environment (en/ja), so
+        // check not the wording but that **both arguments appear**. The capacity is passed as an
+        // already-formatted opaque string, so a sentinel is enough.
         let text = tooltip_text("C:\\", Some("<capacity>"));
-        assert!(text.contains("C:\\"), "ドライブ名が落ちている: {text}");
-        assert!(text.contains("<capacity>"), "容量が落ちている: {text}");
+        assert!(text.contains("C:\\"), "the drive name is missing: {text}");
+        assert!(
+            text.contains("<capacity>"),
+            "the capacity is missing: {text}"
+        );
     }
 }

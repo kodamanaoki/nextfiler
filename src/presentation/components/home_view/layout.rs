@@ -1,36 +1,39 @@
-//! ホーム画面（#681）のカード配置。Win32 に触れない純粋な `i32` 幾何演算だけを持つ。
+//! The card layout of the home screen (#681). It holds only pure `i32` geometry that does not
+//! touch Win32.
 //!
-//! セクション見出しの下にカードを左から並べ、幅が足りなくなったら折り返す（Files の Home と
-//! 同じ流し込み）。カード寸法はセクションごとに違う——ドライブは容量バーを抱えるので背が高く、
-//! ピン留めは名前だけなので小さい。
+//! Cards are lined up from the left under a section heading, and wrap when the width runs out
+//! (the same flow as Files' Home). The card dimensions differ per section — a drive card is
+//! tall because it holds a capacity bar, and a pinned card is small because it has only a name.
 //!
-//! 座標は**コンテンツ座標**（先頭を y=0 とし、スクロール量を引かない）で返す。スクロールは
-//! 描画時に引くだけにしておくと、レイアウトの再計算がリサイズとモデル差し替えのときだけで済む。
+//! Coordinates are returned in **content coordinates** (the top is y=0, and the scroll amount is
+//! not subtracted). If the scroll amount is subtracted only at drawing time, the layout needs to
+//! be recomputed only on a resize or a model swap.
 //!
-//! DPI スケーリングは [`HomeMetrics::scaled`] で外から与える（本層はスケール後の px しか扱わない、
-//! [`Layouter`](crate::presentation::itemviews::layouter::Layouter) と同じ約束）。
+//! DPI scaling is given from outside through [`HomeMetrics::scaled`] (this layer handles only
+//! px after scaling, the same convention as
+//! [`Layouter`](crate::presentation::itemviews::layouter::Layouter)).
 
 use crate::application::home_model::{HomeModel, HomeSectionId};
 use crate::presentation::itemviews::layouter::Rect;
 
-/// レイアウト定数（96 DPI 基準の論理ピクセル）。
+/// Layout constants (logical pixels at the 96 DPI baseline).
 ///
-/// 角丸 4px は Fluent の `ControlCornerRadius`（#671 / Issue #681 の対応方針 3）。カード寸法は
-/// 「ドライブ名＋容量バー＋空き容量テキスト」「フォルダー名 1 行」「ファイル名＋所在 1 行」が
-/// 収まる最小に寄せてある。
+/// The 4px corner radius is Fluent's `ControlCornerRadius` (#671 / policy 3 of Issue #681). The
+/// card dimensions are kept to the minimum that fits "drive name + capacity bar + free-space
+/// text", "one line of folder name" and "file name + one line of location".
 pub const PAGE_PADDING_X: i32 = 20;
 pub const PAGE_PADDING_TOP: i32 = 16;
 pub const PAGE_PADDING_BOTTOM: i32 = 20;
-/// 見出しの行の高さ（テキストとその下の余白を含む）。
+/// The height of a heading row (including the text and the margin below it).
 pub const SECTION_HEADER_HEIGHT: i32 = 32;
-/// 直前のセクションの最終行とその次の見出しの間。
+/// The gap between the last row of the previous section and the next heading.
 pub const SECTION_GAP: i32 = 16;
-/// カード同士の間隔（横・縦とも）。
+/// The gap between cards (both horizontal and vertical).
 pub const CARD_GAP: i32 = 10;
-/// カードの角丸半径。
+/// The corner radius of a card.
 pub const CARD_RADIUS: i32 = 4;
 
-/// スケール後のレイアウト寸法。
+/// The layout dimensions after scaling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HomeMetrics {
     pub page_padding_x: i32,
@@ -40,16 +43,16 @@ pub struct HomeMetrics {
     pub section_gap: i32,
     pub card_gap: i32,
     pub card_radius: i32,
-    /// ドライブカード `(幅, 高さ)`。
+    /// The drive card `(width, height)`.
     pub drive_card: (i32, i32),
-    /// ピン留め（フォルダー）カード `(幅, 高さ)`。
+    /// The pinned (folder) card `(width, height)`.
     pub folder_card: (i32, i32),
-    /// 最近のファイルカード `(幅, 高さ)`。
+    /// The recent-file card `(width, height)`.
     pub file_card: (i32, i32),
 }
 
 impl HomeMetrics {
-    /// 論理ピクセル → 実ピクセルの変換（`Theme::scale`）を与えて組み立てる。
+    /// Builds it by being given the logical-pixel to actual-pixel conversion (`Theme::scale`).
     pub fn scaled(scale: impl Fn(i32) -> i32) -> Self {
         Self {
             page_padding_x: scale(PAGE_PADDING_X),
@@ -59,18 +62,19 @@ impl HomeMetrics {
             section_gap: scale(SECTION_GAP),
             card_gap: scale(CARD_GAP),
             card_radius: scale(CARD_RADIUS),
-            // 幅は「1 ペインに 2 枚並ぶこと」を下限に実測で決めた。単一ペイン・150% DPI・
-            // 1024px 幅の窓で、ビューのクライアント幅は 749px、そこから**縦スクロールバー**
-            // （実測 26px）とページ余白 60px を引いて内容幅が 663px（論理 442px）になる。
-            // 232px でも 220px でも 2 枚目が入らず 1 列に落ちた（スクロールバーぶんを
-            // 見落としていた）。210px なら 2 枚（210*2 + 間隔 10 = 430 ≤ 442）収まる。
+            // The width was decided by measurement, with "two fit in one pane" as the lower bound.
+            // In a single pane, at 150% DPI, in a 1024px-wide window, the view's client width is
+            // 749px, and subtracting the **vertical scrollbar** (measured 26px) and the page
+            // margins of 60px gives a content width of 663px (442px logical). With 232px or even
+            // 220px the second card did not fit and it fell to a single column (the scrollbar's
+            // share had been overlooked). With 210px, two fit (210*2 + gap 10 = 430 ≤ 442).
             drive_card: (scale(210), scale(84)),
             folder_card: (scale(168), scale(52)),
             file_card: (scale(210), scale(52)),
         }
     }
 
-    /// セクション種別ごとのカード寸法。
+    /// The card dimensions for each section kind.
     pub fn card_size(&self, id: HomeSectionId) -> (i32, i32) {
         match id {
             HomeSectionId::Drives => self.drive_card,
@@ -80,41 +84,43 @@ impl HomeMetrics {
     }
 }
 
-/// 配置済みの見出し 1 つ。
+/// One heading that has been placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacedHeader {
-    /// [`HomeModel::sections`] の添字。
+    /// An index into [`HomeModel::sections`].
     pub section_index: usize,
     pub rect: Rect,
 }
 
-/// 配置済みのカード 1 枚。
+/// One card that has been placed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlacedCard {
-    /// 全セクションを通した**通し番号**（セクション順・カード順にフラット化したもの）。
-    /// フォーカス・ホバー・ヒットテストはこの番号で扱う。
+    /// The **serial number** across all sections (flattened in section order and card order).
+    /// Focus, hover and hit testing are handled by this number.
     pub card_index: usize,
-    /// [`HomeModel::sections`] の添字。
+    /// An index into [`HomeModel::sections`].
     pub section_index: usize,
-    /// セクション内の添字。
+    /// The index within the section.
     pub index_in_section: usize,
     pub rect: Rect,
 }
 
-/// ページ全体の配置結果。
+/// The layout result for the whole page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HomeLayout {
     pub headers: Vec<PlacedHeader>,
     pub cards: Vec<PlacedCard>,
-    /// 下端の余白まで含めた総コンテンツ高（px）。スクロール範囲の分母。
+    /// The total content height (px), including the margin at the bottom. The denominator of the
+    /// scroll range.
     pub content_height: i32,
 }
 
-/// モデルとビューポート幅からカードを流し込む。
+/// Flows the cards in from the model and the viewport width.
 ///
-/// 1 行に並ぶ枚数は `(内容幅 + カード間隔) / (カード幅 + カード間隔)` で、**最低 1 枚**。
-/// 最低 1 を割らないと、ペインを極端に狭めたときに 0 除算やカードの消失が起きる（狭いときは
-/// はみ出したまま 1 枚を並べる。横スクロールは持たない）。
+/// The number per row is `(content width + card gap) / (card width + card gap)`, with a
+/// **minimum of 1**. Without clamping at 1, extremely narrowing the pane would cause a division
+/// by 0 or cards to vanish (when narrow, one card is laid out overflowing. There is no
+/// horizontal scrolling).
 pub fn layout(model: &HomeModel, metrics: &HomeMetrics, viewport_width: i32) -> HomeLayout {
     let content_width = (viewport_width - metrics.page_padding_x * 2).max(1);
     let mut headers = Vec::new();
@@ -168,36 +174,39 @@ pub fn layout(model: &HomeModel, metrics: &HomeMetrics, viewport_width: i32) -> 
     }
 }
 
-/// 1 行に並ぶカード枚数（最低 1）。
+/// The number of cards per row (minimum 1).
 fn columns_per_row(content_width: i32, card_width: i32, gap: i32) -> usize {
     (((content_width + gap) / (card_width + gap)).max(1)) as usize
 }
 
-/// カード内側の余白（96 DPI 基準）。
+/// The padding inside a card (at the 96 DPI baseline).
 pub const CARD_PADDING: i32 = 10;
-/// カード内のアイコンの一辺（96 DPI 基準）。システムイメージリストの大アイコンと同寸。
+/// The side length of the icon inside a card (at the 96 DPI baseline). The same size as the
+/// large icons of the system image list.
 pub const CARD_ICON_SIZE: i32 = 32;
-/// 容量バーの高さ（96 DPI 基準）。
+/// The height of the capacity bar (at the 96 DPI baseline).
 pub const CAPACITY_BAR_HEIGHT: i32 = 6;
 
-/// カード 1 枚の内部パーツの矩形（すべてコンテンツ座標）。
+/// The rectangles of the internal parts of one card (all in content coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardParts {
-    /// アイコン（正方形）。
+    /// The icon (a square).
     pub icon: Rect,
-    /// 見出し（1 行）。
+    /// The heading (one line).
     pub title: Rect,
-    /// 副題（1 行）。容量文言・ファイルの所在。無い場合も矩形は返る（描かなければよい）。
+    /// The subtitle (one line). The capacity text or the location of a file. The rectangle is
+    /// returned even when there is none (it is enough not to draw it).
     pub subtitle: Rect,
-    /// 容量バー。`has_bar` が false のときは高さ 0。
+    /// The capacity bar. Height 0 when `has_bar` is false.
     pub bar: Rect,
 }
 
-/// カード矩形を内部パーツへ割り付ける。
+/// Assigns the card rectangle to the internal parts.
 ///
-/// `has_bar` が true（ドライブカード）のときは「アイコン＋見出し」の下にバーと容量文言を敷く
-/// 2 段組、false のときはアイコンの右に見出しと副題を積む 1 段組。`scale` は
-/// [`HomeMetrics::scaled`] と同じ論理 px → 実 px の変換。
+/// When `has_bar` is true (a drive card), it is a two-tier arrangement with the bar and the
+/// capacity text laid under "icon + heading"; when false, it is a one-tier arrangement with the
+/// heading and the subtitle stacked to the right of the icon. `scale` is the same logical px →
+/// actual px conversion as [`HomeMetrics::scaled`].
 pub fn card_parts(rect: Rect, has_bar: bool, scale: impl Fn(i32) -> i32) -> CardParts {
     let pad = scale(CARD_PADDING);
     let icon_size = scale(CARD_ICON_SIZE);
@@ -206,7 +215,7 @@ pub fn card_parts(rect: Rect, has_bar: bool, scale: impl Fn(i32) -> i32) -> Card
     let text_w = (rect.x + rect.width - pad - text_x).max(0);
 
     if has_bar {
-        // 上段: アイコン＋ドライブ名。下段: 容量バー → 空き容量テキスト。
+        // Upper tier: icon + drive name. Lower tier: capacity bar → free-space text.
         let icon = Rect {
             x: rect.x + pad,
             y: rect.y + pad,
@@ -239,7 +248,7 @@ pub fn card_parts(rect: Rect, has_bar: bool, scale: impl Fn(i32) -> i32) -> Card
             bar,
         }
     } else {
-        // アイコンは縦中央、右に見出しと副題を積む。
+        // The icon is vertically centered, with the heading and the subtitle stacked to its right.
         let icon = Rect {
             x: rect.x + pad,
             y: rect.y + (rect.height - icon_size) / 2,
@@ -274,12 +283,13 @@ pub fn card_parts(rect: Rect, has_bar: bool, scale: impl Fn(i32) -> i32) -> Card
 }
 
 impl HomeLayout {
-    /// 通し番号のカード矩形（コンテンツ座標）。
+    /// The card rectangle for a serial number (content coordinates).
     pub fn card_rect(&self, card_index: usize) -> Option<Rect> {
         self.cards.get(card_index).map(|c| c.rect)
     }
 
-    /// ビューポート座標 `(x, y)` に当たるカードの通し番号。カードの外（余白・見出し）は `None`。
+    /// The serial number of the card hit by viewport coordinates `(x, y)`. `None` outside the
+    /// cards (margins, headings).
     pub fn hit_test(&self, x: i32, y: i32, scroll_offset: i32) -> Option<usize> {
         let content_y = y + scroll_offset;
         self.cards
@@ -293,10 +303,12 @@ impl HomeLayout {
             .map(|c| c.card_index)
     }
 
-    /// `card_index` の全体が見えるための最小スクロール量（px）。既に見えているならそのまま返す。
+    /// The minimum scroll amount (px) for all of `card_index` to be visible. If it is already
+    /// visible, the current amount is returned as is.
     ///
-    /// カードがビューポートより高い場合（極端な縮小時）は**上端合わせ**にする。下端合わせにすると
-    /// カードの見出しが隠れて何のカードか分からなくなる。
+    /// When the card is taller than the viewport (at extreme shrinking), it is **aligned to the
+    /// top edge**. Aligning to the bottom edge would hide the card's heading, and it would not be
+    /// clear what card it is.
     pub fn reveal_offset(
         &self,
         card_index: usize,
@@ -316,14 +328,17 @@ impl HomeLayout {
         offset.clamp(0, max_scroll.max(0))
     }
 
-    /// 上下キーの移動先。**同じ行の中では x 中心が最も近いカード**を選ぶ。
+    /// The destination of the up and down keys. **Within the same row, it picks the card whose x
+    /// center is the nearest.**
     ///
-    /// 通し番号を ±1 する（＝左右キーと同じ）ようにすると、折り返しの都合で真上・真下ではない
-    /// カードへ飛ぶ。`down` が false なら上方向。移動先が無ければ `None`。
+    /// If the serial number were simply moved by ±1 (= the same as the left and right keys), it
+    /// would jump, because of the wrapping, to a card that is not directly above or below. The
+    /// direction is up when `down` is false. `None` if there is no destination.
     pub fn vertical_neighbor(&self, card_index: usize, down: bool) -> Option<usize> {
         let from = self.card_rect(card_index)?;
         let from_center = from.x + from.width / 2;
-        // 直近の別の行（上/下で最も近い y）を求め、その行の中から x 中心が近いものを選ぶ。
+        // Find the nearest other row (the nearest y above / below), and pick from that row the
+        // card whose x center is closest.
         let target_y = self
             .cards
             .iter()
@@ -350,20 +365,21 @@ mod tests {
     use crate::application::home_model::{HomeCard, HomeCardKind, HomeSection};
     use std::path::PathBuf;
 
-    /// スケールなし（96 DPI 相当）の寸法。
+    /// Dimensions without scaling (equivalent to 96 DPI).
     fn metrics() -> HomeMetrics {
         HomeMetrics::scaled(|v| v)
     }
 
-    /// ドライブカードが 1 行 4 枚並ぶビューポート幅。
+    /// The viewport width at which drive cards line up four per row.
     ///
-    /// 内容幅 = 1000 - 20*2 = 960、`(960 + 10) / (210 + 10)` = 4。折り返しと上下移動の
-    /// テストはこの「4 枚/行」を前提に書いてあるので、**カード幅を変えたらここで揃える**
-    /// （下の [`four_cards_per_row_at_the_test_width`] が前提そのものを検査する）。
+    /// Content width = 1000 - 20*2 = 960, `(960 + 10) / (210 + 10)` = 4. The wrapping and
+    /// vertical-movement tests are written on the premise of these "4 per row", so **if the card
+    /// width is changed, align it here** (the [`four_cards_per_row_at_the_test_width`] below
+    /// checks the premise itself).
     const FOUR_COLUMN_WIDTH: i32 = 1000;
 
-    /// テストの前提（1 行 4 枚）が成り立っていること。これが崩れると、折り返し・上下移動の
-    /// テストが**別の配置を検査したまま緑**になる。
+    /// The tests' premise (4 per row) holds. If this breaks, the wrapping and vertical-movement
+    /// tests **stay green while checking a different layout**.
     #[test]
     fn four_cards_per_row_at_the_test_width() {
         let m = model(vec![section(HomeSectionId::Drives, 4)]);
@@ -372,7 +388,7 @@ mod tests {
         assert_eq!(
             l.cards.iter().filter(|c| c.rect.y == row0).count(),
             4,
-            "テスト幅で 1 行 4 枚になっていない"
+            "there are not 4 per row at the test width"
         );
     }
 
@@ -404,8 +420,8 @@ mod tests {
         HomeModel { sections }
     }
 
-    /// 通し番号はセクション順・カード順のフラット化。ヒットテストとフォーカスがこの番号を
-    /// 共有するので、ここがずれると「押したカードと違う場所が開く」。
+    /// Serial numbers are the flattening in section order and card order. Hit testing and focus
+    /// share this number, so if it drifts, "a place different from the card pressed opens".
     #[test]
     fn card_indices_are_flattened_across_sections() {
         let m = model(vec![
@@ -422,7 +438,7 @@ mod tests {
         assert_eq!(l.cards[2].index_in_section, 0);
     }
 
-    /// 幅が足りなくなったら折り返す（1 行 4 枚 = [`FOUR_COLUMN_WIDTH`]）。
+    /// Wraps when the width runs out (4 per row = [`FOUR_COLUMN_WIDTH`]).
     #[test]
     fn cards_wrap_at_the_viewport_width() {
         let m = model(vec![section(HomeSectionId::Drives, 6)]);
@@ -430,23 +446,30 @@ mod tests {
         let row0_y = l.cards[0].rect.y;
         assert!(
             l.cards[..4].iter().all(|c| c.rect.y == row0_y),
-            "1 行目は 4 枚"
+            "the first row has 4"
         );
-        assert!(l.cards[4].rect.y > row0_y, "5 枚目は次の行へ折り返す");
-        assert_eq!(l.cards[4].rect.x, l.cards[0].rect.x, "折り返しは左端から");
+        assert!(l.cards[4].rect.y > row0_y, "the 5th wraps to the next row");
+        assert_eq!(
+            l.cards[4].rect.x, l.cards[0].rect.x,
+            "wrapping starts from the left edge"
+        );
     }
 
-    /// どれだけ狭くても 1 行 1 枚は並べる（0 枚にすると 0 除算・カード消失になる）。
+    /// However narrow, one card per row is still placed (0 would mean a division by 0 and
+    /// vanishing cards).
     #[test]
     fn a_narrow_viewport_still_places_one_card_per_row() {
         let m = model(vec![section(HomeSectionId::Drives, 3)]);
         let l = layout(&m, &metrics(), 40);
         assert_eq!(l.cards.len(), 3);
         let ys: Vec<_> = l.cards.iter().map(|c| c.rect.y).collect();
-        assert!(ys[0] < ys[1] && ys[1] < ys[2], "全カードが縦に積まれる");
+        assert!(
+            ys[0] < ys[1] && ys[1] < ys[2],
+            "all cards are stacked vertically"
+        );
     }
 
-    /// カード寸法はセクションごとに違う（ドライブは容量バーのぶん背が高い）。
+    /// The card dimensions differ per section (a drive is taller by the capacity bar).
     #[test]
     fn card_size_depends_on_the_section() {
         let m = model(vec![
@@ -464,11 +487,12 @@ mod tests {
         );
     }
 
-    /// セクションは重ならず、見出し → カード → 次の見出し の順に下へ積まれる。
+    /// Sections do not overlap and are stacked downward in the order heading → cards → next
+    /// heading.
     #[test]
     fn sections_stack_without_overlapping() {
         let m = model(vec![
-            section(HomeSectionId::Drives, 5), // 4 枚/行 → 2 行
+            section(HomeSectionId::Drives, 5), // 4 per row → 2 rows
             section(HomeSectionId::Pinned, 1),
         ]);
         let met = metrics();
@@ -480,88 +504,95 @@ mod tests {
             .unwrap();
         assert!(
             l.headers[1].rect.y >= last_drive_bottom + met.section_gap,
-            "2 つ目の見出しが 1 つ目のカードに食い込んでいる"
+            "the second heading cuts into the cards of the first"
         );
         assert!(l.cards[5].rect.y >= l.headers[1].rect.y + met.section_header_height);
         assert!(
             l.content_height >= l.cards[5].rect.y + l.cards[5].rect.height,
-            "総高がカードの下端に届いていない"
+            "the total height does not reach the bottom of the cards"
         );
     }
 
-    /// 空のモデルでもレイアウトは成立する（プレースホルダーだけを出す状態）。
+    /// The layout holds even for an empty model (the state that shows only the placeholder).
     #[test]
     fn an_empty_model_has_no_cards() {
         let l = layout(&HomeModel::default(), &metrics(), FOUR_COLUMN_WIDTH);
         assert!(l.cards.is_empty() && l.headers.is_empty());
-        assert!(l.content_height > 0, "余白ぶんの高さは残る");
+        assert!(l.content_height > 0, "the height of the margins remains");
     }
 
-    /// ヒットテストはスクロール量を加味する。カードの外（見出し・余白）は当たらない。
+    /// Hit testing accounts for the scroll amount. Outside the cards (headings, margins) does not
+    /// hit.
     #[test]
     fn hit_test_accounts_for_scrolling() {
         let m = model(vec![section(HomeSectionId::Drives, 2)]);
         let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         let r = l.cards[0].rect;
         assert_eq!(l.hit_test(r.x + 1, r.y + 1, 0), Some(0));
-        // 同じ画面座標でも、下へスクロールしていれば別の（あるいは無い）位置を指す。
+        // Even at the same screen coordinates, if scrolled down it points at a different (or no)
+        // position.
         assert_eq!(l.hit_test(r.x + 1, r.y + 1, r.height * 10), None);
-        // スクロール後にカードの位置へ当てれば当たる。
+        // Aiming at the card's position after scrolling hits.
         assert_eq!(l.hit_test(r.x + 1, r.y + 1 - 5, 5), Some(0));
-        // 見出しの行はカードではない。
+        // The heading row is not a card.
         assert_eq!(l.hit_test(r.x + 1, l.headers[0].rect.y + 1, 0), None);
     }
 
-    /// 上下キーは「真上・真下に最も近いカード」へ動く。通し番号 ±1 だと折り返しで斜めに飛ぶ。
+    /// The up and down keys move to "the card nearest directly above / below". With the serial
+    /// number ±1, it would jump diagonally because of the wrapping.
     #[test]
     fn vertical_movement_picks_the_nearest_card_in_the_next_row() {
-        let m = model(vec![section(HomeSectionId::Drives, 6)]); // 4 枚/行
+        let m = model(vec![section(HomeSectionId::Drives, 6)]); // 4 per row
         let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
-        // 1 行目の 2 枚目（index 1）の真下は 2 行目の 2 枚目（index 5）。
+        // Directly below the 2nd card of the 1st row (index 1) is the 2nd card of the 2nd row
+        // (index 5).
         assert_eq!(l.vertical_neighbor(1, true), Some(5));
         assert_eq!(l.vertical_neighbor(5, false), Some(1));
-        // 1 行目から上、最終行から下は無い。
+        // There is nothing above the first row, and nothing below the last row.
         assert_eq!(l.vertical_neighbor(0, false), None);
         assert_eq!(l.vertical_neighbor(4, true), None);
     }
 
-    /// 行に真下のカードが無い位置（最終行が短い）では、その行で最も近いカードへ寄せる。
+    /// At a position where the row has no card directly below (the last row is short), it shifts
+    /// to the nearest card in that row.
     #[test]
     fn vertical_movement_falls_back_to_the_closest_card_in_a_short_row() {
-        let m = model(vec![section(HomeSectionId::Drives, 5)]); // 2 行目は 1 枚だけ
+        let m = model(vec![section(HomeSectionId::Drives, 5)]); // the 2nd row has only 1
         let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         assert_eq!(
             l.vertical_neighbor(3, true),
             Some(4),
-            "最終行の唯一のカードへ"
+            "to the only card of the last row"
         );
     }
 
-    /// スクロール追従。見えていれば動かさず、外れていれば最小量だけ動かす。
+    /// Scroll following. If visible it does not move, and if out of view it moves by the minimum
+    /// amount.
     #[test]
     fn reveal_offset_moves_the_minimum_amount() {
         let m = model(vec![section(HomeSectionId::Drives, 12)]);
         let l = layout(&m, &metrics(), FOUR_COLUMN_WIDTH);
         let viewport = 200;
         let max = (l.content_height - viewport).max(0);
-        // 先頭は見えている。
+        // The first one is visible.
         assert_eq!(l.reveal_offset(0, 0, viewport, max), 0);
-        // 下の行は下端合わせ。
+        // A row below is aligned to the bottom edge.
         let last = l.cards.len() - 1;
         let rect = l.card_rect(last).unwrap();
         assert_eq!(
             l.reveal_offset(last, 0, viewport, max),
             (rect.y + rect.height - viewport).min(max)
         );
-        // 上へ戻るときは上端合わせ＝**そのカードの上端**であって、ページの先頭ではない
-        // （先頭まで戻すと、見出しぶん余計に動く）。
+        // When going back up, it is aligned to the top = **that card's top edge**, not the start
+        // of the page (going back to the start would move extra by the heading).
         assert_eq!(
             l.reveal_offset(0, max, viewport, max),
             l.card_rect(0).unwrap().y
         );
     }
 
-    /// カードの内部パーツはカードの内側に収まる。はみ出すとカード同士で文字が重なる。
+    /// The internal parts of a card fit inside the card. If they stick out, the text of adjacent
+    /// cards overlaps.
     #[test]
     fn card_parts_stay_inside_the_card() {
         let met = metrics();
@@ -592,22 +623,23 @@ mod tests {
                 ("subtitle", parts.subtitle),
                 ("bar", parts.bar),
             ] {
-                assert!(part.x >= rect.x, "{name} が左へはみ出している");
+                assert!(part.x >= rect.x, "{name} sticks out to the left");
                 assert!(
                     part.x + part.width <= rect.x + rect.width,
-                    "{name} が右へはみ出している"
+                    "{name} sticks out to the right"
                 );
-                assert!(part.y >= rect.y, "{name} が上へはみ出している");
+                assert!(part.y >= rect.y, "{name} sticks out above");
                 assert!(
                     part.y + part.height <= rect.y + rect.height,
-                    "{name} が下へはみ出している"
+                    "{name} sticks out below"
                 );
             }
         }
     }
 
-    /// バーを持たないカードでは高さ 0 を返す（描画側が「無い」と判断できる形）。
-    /// 適当な矩形を返すと、フォルダーカードに容量バーの溝だけが描かれてしまう。
+    /// A card without a bar reports a height of 0 (a form from which the drawing side can judge
+    /// "there is none"). Returning an arbitrary rectangle would draw only the groove of a
+    /// capacity bar on a folder card.
     #[test]
     fn a_card_without_a_bar_reports_zero_height() {
         let met = metrics();
@@ -621,7 +653,8 @@ mod tests {
         assert!(card_parts(rect, true, |v| v).bar.height > 0);
     }
 
-    /// 見出しと副題は縦に重ならない（重なると 2 行が同じ場所に描かれて潰れる）。
+    /// The heading and the subtitle do not overlap vertically (if they overlapped, the 2 lines
+    /// would be drawn in the same place and get crushed).
     #[test]
     fn title_and_subtitle_do_not_overlap() {
         let met = metrics();
@@ -641,12 +674,13 @@ mod tests {
             );
             assert!(
                 parts.subtitle.y >= parts.title.y + parts.title.height,
-                "見出しと副題が重なっている"
+                "the heading and the subtitle overlap"
             );
         }
     }
 
-    /// カードがビューポートより高いときは上端合わせ（下端合わせだと見出しが隠れる）。
+    /// When a card is taller than the viewport, it is aligned to the top edge (aligning to the
+    /// bottom edge would hide the heading).
     #[test]
     fn a_card_taller_than_the_viewport_is_aligned_to_its_top() {
         let m = model(vec![section(HomeSectionId::Drives, 3)]);

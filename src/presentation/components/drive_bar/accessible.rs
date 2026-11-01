@@ -1,17 +1,18 @@
-//! ドライブバー（#832）の項目を支援技術へ公開する（#1222）。
+//! Exposes the items of the drive bar (#832) to assistive technology (#1222).
 //!
-//! COM の作法・child id の規約・WinEvent の送出は
-//! [`accessibility::bar`](crate::presentation::accessibility::bar) が持つ。ここが担うのは
-//! 「今どのドライブが選ばれ、他に何があるか」を数え上げることだけ。
+//! The COM conventions, the child id rules and the sending of WinEvents are held by
+//! [`accessibility::bar`](crate::presentation::accessibility::bar). All this module does is
+//! enumerate "which drive is selected now, and what else there is".
 //!
-//! # 閉じていてもドライブ一覧を公開する
+//! # The drive list is exposed even while closed
 //!
-//! このバーはシステム COMBOBOX を置き換えた自前描画で（#832）、ドロップダウンは
-//! 自前ポップアップ（#853）。**開いている間**のメニュー項目はポップアップ自身
-//! （`popup_menu::accessible`）が公開するが、閉じている間は
-//! 「選択中のドライブ名が書かれた島」でしかない。それだけだと支援技術は「他にどのドライブが
-//! あるか」を言えず、ドロップダウンを開かせないと選択肢を伝えられない。COMBOBOX として
-//! 全ドライブを子に並べ、画面に出ていないものは `OFFSCREEN` として報告する。
+//! This bar is a self-drawn replacement of the system COMBOBOX (#832), and the dropdown is a
+//! self-drawn popup (#853). While it is **open**, the popup itself (`popup_menu::accessible`)
+//! exposes the menu items, but while it is closed it is nothing but "an island with the name of
+//! the selected drive written on it". With only that, assistive technology cannot say "which
+//! other drives there are", and it cannot convey the choices without making the user open the
+//! dropdown. So it lines up all the drives as children of the COMBOBOX, and reports those not
+//! on screen as `OFFSCREEN`.
 
 use super::CLASS_NAME;
 use super::event_handler;
@@ -25,18 +26,18 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetClientRect, GetWindowLongPtrW};
 
-/// このバーの実装を共通プロバイダーへ渡す口。
+/// The hook that hands this bar's implementation to the common provider.
 const ACCESS: BarAccess = BarAccess {
     snapshot,
     invoke: do_default_action,
     focus_item: None,
 };
 
-/// 生きているドライブバーの状態。既に無ければ `None`。
+/// The state of a live drive bar. `None` if it is already gone.
 ///
 /// # Safety
 ///
-/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+/// Use it only in a short scope, on the premise of a single UI thread and no re-entrancy.
 unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a DriveBarState> {
     if !bar::is_class(hwnd, CLASS_NAME) {
         return None;
@@ -44,7 +45,7 @@ unsafe fn live_state<'a>(hwnd: HWND) -> Option<&'a DriveBarState> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DriveBarState).as_ref() }
 }
 
-/// 現在のドライブ一覧を数え上げる。
+/// Enumerates the current drive list.
 fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
     let state = unsafe { live_state(hwnd) }?;
     let bar_focused = bar::has_focus(hwnd);
@@ -62,8 +63,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
         .iter()
         .enumerate()
         .map(|(index, drive)| {
-            // 島に描かれているのは選択中のドライブだけ。残りはドロップダウンを開いて初めて
-            // 画面に出る（`OFFSCREEN` は「操作すれば辿り着ける」の意味）。
+            // Only the selected drive is drawn on the island. The rest appear on screen only once
+            // the dropdown is opened (`OFFSCREEN` means "reachable by operating it").
             let is_selected = selected == Some(index);
             BarItem {
                 name: drive.clone(),
@@ -71,8 +72,8 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
                 state: bar::item_state(ItemStateInput {
                     selectable: true,
                     selected: is_selected,
-                    // 項目単位のキーボードフォーカスは持たない（フォーカスは島そのものに載り、
-                    // 下矢印 / F4 でドロップダウンが開く）。
+                    // There is no per-item keyboard focus (the focus sits on the island itself,
+                    // and the Down arrow / F4 opens the dropdown).
                     focusable: false,
                     available: true,
                     on_screen: is_selected,
@@ -88,15 +89,16 @@ fn snapshot(hwnd: HWND) -> Option<BarSnapshot> {
 
     Some(BarSnapshot {
         role: ROLE_SYSTEM_COMBOBOX,
-        // 島はドロップダウンを持つ。ここを言わないと支援技術が「開ける」ことを伝えられない。
+        // The island has a dropdown. Without saying so, assistive technology cannot tell that it
+        // "can be opened".
         extra_state: STATE_SYSTEM_HASPOPUP,
-        // フォーカスは Win32 のもの（クリックで受け取る帯）。
+        // The focus belongs to Win32 (the bar receives it on click).
         focus_authority: None,
         items,
     })
 }
 
-/// 表示順 `index` のドライブを選び、そのルートへ移動する。
+/// Selects the drive at display order `index` and navigates to its root.
 fn do_default_action(hwnd: HWND, index: usize) -> bool {
     let Some(state) = (unsafe { live_state(hwnd) }) else {
         return false;
@@ -104,18 +106,19 @@ fn do_default_action(hwnd: HWND, index: usize) -> bool {
     if index >= state.drives.borrow().len() {
         return false;
     }
-    // `drives` の借用はここで閉じている（`choose_drive` は親へ同期送信し、親はこのバーの
-    // ドライブ一覧を読み返し得る）。
+    // The borrow of `drives` is closed here (`choose_drive` sends synchronously to the parent,
+    // and the parent may read this bar's drive list back).
     unsafe { event_handler::choose_drive(state, hwnd, index) };
     true
 }
 
-/// `WM_GETOBJECT`（`OBJID_CLIENT`）への応答。
+/// The response to `WM_GETOBJECT` (`OBJID_CLIENT`).
 pub(super) fn on_get_object(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     bar::on_get_object(hwnd, wparam, ACCESS)
 }
 
-/// 前回通知時から変わっていれば WinEvent を送る。毎メッセージ後に呼ぶ前提。
+/// Sends a WinEvent if anything changed since the last notification. Meant to be called after
+/// every message.
 pub(super) fn notify_changes(hwnd: HWND) {
     let events = {
         let Some(state) = (unsafe { live_state(hwnd) }) else {
@@ -123,12 +126,12 @@ pub(super) fn notify_changes(hwnd: HWND) {
         };
         let selected = state.selected.get();
         let current = BarSignature {
-            // ドライブ構成はホットプラグ（#661）で入れ替わる。
+            // The drive configuration is swapped by hot plug (#661).
             structure: bar::digest(state.drives.borrow().iter().map(|d| d.as_str())),
-            // ドライブ項目に可否の概念は無い（一覧に載っている＝選べる）。
+            // A drive item has no notion of availability (listed = selectable).
             states: 0,
             item_count: state.drives.borrow().len(),
-            // 項目単位のフォーカスは持たない。フォーカスは島そのものに載る。
+            // There is no per-item focus. The focus sits on the island itself.
             focused: None,
             selected,
             bar_focused: bar::has_focus(hwnd),
@@ -138,7 +141,7 @@ pub(super) fn notify_changes(hwnd: HWND) {
         state.last_a11y.set(last);
         events
     };
-    // 借用を手放してから送る。WinEvent フックはインプロセスで同期的に走り得るため、
-    // クライアントがこのバーを読み返しても `drives` を二重借用しない。
+    // Send after releasing the borrow. A WinEvent hook can run synchronously in-process, so even
+    // if the client reads this bar back, `drives` is not borrowed twice.
     bar::emit(hwnd, events);
 }

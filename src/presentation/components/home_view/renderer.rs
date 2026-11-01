@@ -1,15 +1,17 @@
-//! ホームビュー（#681）の描画。
+//! Drawing of the home view (#681).
 //!
-//! オフスクリーン DC へ描いてから `BitBlt` する（ダブルバッファリング）。カードの角丸は
-//! GDI の `RoundRect` だと 4px で階段が目立つため [`AaCanvas`] のアンチエイリアス描画を使う
-//! （#675 と同じ理由）。GDI+ を取れない環境では角丸を諦めて矩形で塗る（見た目が落ちるだけで
-//! 機能は落とさない）。
+//! It draws into an offscreen DC and then `BitBlt`s (double buffering). With GDI's `RoundRect`,
+//! the stair-stepping of 4px corners is conspicuous, so the card corners use the anti-aliased
+//! drawing of [`AaCanvas`] (the same reason as #675). In an environment where GDI+ cannot be
+//! obtained, the rounded corners are given up and the card is painted as a rectangle (only the
+//! look degrades; the functionality is not lost).
 //!
-//! **可視範囲だけ描く。** カードは数百枚にはならないが、スクロールのたびに全カードへ
-//! `DrawTextW` と `ImageList_Draw` を走らせる理由も無い。
+//! **Only the visible range is drawn.** The cards do not reach hundreds, but there is no reason
+//! to run `DrawTextW` and `ImageList_Draw` on all cards at every scroll either.
 //!
-//! ハイコントラスト（#905）では面の濃淡を使わない。カードは地と同色＋枠線で示し、hover と
-//! フォーカスは枠の色だけで区別する。
+//! In high contrast (#905), shades of the fill are not used. A card is shown with the same color
+//! as the background plus a border line, and hover and focus are distinguished only by the border
+//! color.
 
 use super::layout::{CardParts, card_parts};
 use super::state::HomeViewState;
@@ -28,10 +30,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Controls::{ILD_TRANSPARENT, ImageList_Draw};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// 空きがこの割合を下回ったら容量バーを警告色にする（Explorer と同じ「残りわずか」の閾値）。
+/// When the free space falls below this ratio, the capacity bar takes the warning color (the
+/// same "running low" threshold as Explorer).
 const LOW_SPACE_RATIO: f64 = 0.10;
 
-/// `WM_PAINT` ハンドラー。
+/// The `WM_PAINT` handler.
 pub(crate) unsafe fn paint(window: HWND, state: &HomeViewState) -> LRESULT {
     unsafe {
         let mut client = RECT::default();
@@ -47,11 +50,12 @@ pub(crate) unsafe fn paint(window: HWND, state: &HomeViewState) -> LRESULT {
 
         paint_into(mem_dc, &client, state);
 
-        // 非アクティブペインの減光（#1429）。一覧と同じく、描き終えたバックバッファへ地色の
-        // ベールを 1 枚乗せる。一覧はヘッダー帯を残すが、ホームには列ヘッダーが無いので
-        // クライアント全面が対象になる。`alpha == 0`（アクティブ側・設定オフ・ハイコントラスト）
-        // なら `fill_translucent` が即座に返る。範囲を更新矩形で絞るのも一覧と同じ理由
-        // （hover のフェードは 1 枚のカードだけを再描画する）。
+        // Dimming of the inactive pane (#1429). As with the list, one veil of the background color
+        // is laid over the finished back buffer. The list leaves its header band, but the home
+        // has no column header, so the whole client area is the target. If `alpha == 0` (the
+        // active side, the setting off, high contrast), `fill_translucent` returns immediately.
+        // Narrowing the range to the update rectangle is also for the same reason as the list (a
+        // hover fade redraws only a single card).
         crate::presentation::paint::fill_translucent(
             mem_dc,
             RECT {
@@ -73,7 +77,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &HomeViewState) -> LRESULT {
     }
 }
 
-/// バッファ DC へページ全体を描く。
+/// Draws the whole page into the buffer DC.
 unsafe fn paint_into(hdc: HDC, client: &RECT, state: &HomeViewState) {
     unsafe {
         let colors = state.colors.get();
@@ -88,10 +92,11 @@ unsafe fn paint_into(hdc: HDC, client: &RECT, state: &HomeViewState) {
         let dpi = state.dpi.get();
         let scale = move |v: i32| v * dpi as i32 / 96;
 
-        // カードが 1 枚も無いときは中央に一言だけ出す（#897 のリストプレースホルダーと同じ
-        // 考え方で、無反応に見せない）。**収集中と「本当に空」を区別する**——収集は NAS を
-        // 含む構成で 5 秒前後かかり、その間「表示できる項目がありません」と言い切ると直後に
-        // カードが現れて嘘になる。
+        // When there is not a single card, show a single word in the center (the same idea as the
+        // list placeholder of #897, so that it does not look unresponsive). **Distinguish
+        // "collecting" from "truly empty"** — collection takes around 5 seconds in a configuration
+        // that includes a NAS, and asserting "Nothing to show here" during that time would turn
+        // out to be a lie when the cards appear right after.
         if content.model.sections.is_empty() {
             let message = if content.loaded {
                 crate::fl!("home-empty")
@@ -165,7 +170,7 @@ unsafe fn paint_into(hdc: HDC, client: &RECT, state: &HomeViewState) {
     }
 }
 
-/// カード 1 枚。
+/// One card.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_card(
     hdc: HDC,
@@ -182,7 +187,8 @@ unsafe fn draw_card(
 ) {
     unsafe {
         let hc = colors.high_contrast;
-        // カードの面は不透明なので、地の色との補間で hover を表せる（#682）。
+        // The card's fill is opaque, so the hover can be expressed by interpolating with the
+        // background color (#682).
         let fill = if hc {
             colors.card_bg
         } else {
@@ -203,7 +209,8 @@ unsafe fn draw_card(
                 }
             }
             None => {
-                // GDI+ が使えない環境。角丸は諦めるが、面と枠は必ず出す。
+                // An environment where GDI+ is unavailable. The rounded corners are given up, but
+                // the fill and the border are always drawn.
                 let brush = CreateSolidBrush(fill);
                 let _ = FillRect(hdc, &win_rect, brush);
                 let _ = DeleteObject(brush.into());
@@ -229,8 +236,9 @@ unsafe fn draw_card(
 
         match &card.kind {
             HomeCardKind::Drive { capacity } => {
-                // 取得できていないドライブはバーも数値も出さない。0 として描くと
-                // 「空きゼロ」に見える（メディア無し・切断済みマップドライブ）。
+                // A drive whose capacity could not be obtained shows neither the bar nor the
+                // numbers. Drawing it as 0 would look like "zero free space" (no media, a
+                // disconnected network drive).
                 if let &Some((free, total)) = capacity
                     && total > 0
                 {
@@ -260,7 +268,8 @@ unsafe fn draw_card(
     }
 }
 
-/// 容量バー。溝を敷いてから使用領域を重ねる。空きが 10% を切ったら警告色。
+/// The capacity bar. Lay the groove first and then overlay the used area. The warning color when
+/// the free space drops below 10%.
 unsafe fn draw_capacity_bar(
     hdc: HDC,
     canvas: Option<&AaCanvas>,
@@ -275,8 +284,9 @@ unsafe fn draw_capacity_bar(
             return;
         }
         let used = total.saturating_sub(free);
-        // 幅は「使用率 × バー幅」。使用量が 0 でないのに 0px にならないよう、
-        // 1px 以上あるときは切り上げずとも見えるだけの幅は残す。
+        // The width is "usage ratio × bar width". So that it does not become 0px when the usage
+        // is not 0, when it is 1px or more, a width that is visible even without rounding up is
+        // kept.
         let used_width = ((used as f64 / total as f64) * bar.width as f64).round() as i32;
         let used_width = used_width.clamp(if used > 0 { 1 } else { 0 }, bar.width);
         let low = (free as f64 / total as f64) < LOW_SPACE_RATIO;
@@ -285,7 +295,8 @@ unsafe fn draw_capacity_bar(
         } else {
             colors.bar_fill
         };
-        // 溝とバーの角丸はバー高の半分（丸い端）。ハイコントラストでは角丸を落とす。
+        // The corner radius of the groove and the bar is half the bar height (rounded ends). In
+        // high contrast the rounded corners are dropped.
         let radius = if colors.high_contrast {
             0
         } else {
@@ -302,7 +313,8 @@ unsafe fn draw_capacity_bar(
                     c.fill_round_rect(to_rect(used_rect), radius, fill);
                 }
                 if colors.high_contrast {
-                    // 面の濃淡が使えないので、溝の輪郭を線で示す。
+                    // Shades of the fill cannot be used, so show the outline of the groove with a
+                    // line.
                     c.frame_round_rect(to_rect(bar), radius, colors.card_border, 1.0);
                 }
             }
@@ -320,7 +332,8 @@ unsafe fn draw_capacity_bar(
     }
 }
 
-/// システムイメージリストの大アイコンを描く。索引が負（未解決）なら何も描かない。
+/// Draws a large icon of the system image list. If the index is negative (unresolved), nothing is
+/// drawn.
 unsafe fn draw_icon(hdc: HDC, icon_index: i32, rect: Rect) {
     if icon_index < 0 {
         return;
@@ -334,19 +347,23 @@ unsafe fn draw_icon(hdc: HDC, icon_index: i32, rect: Rect) {
     }
 }
 
-/// 1 行テキスト。フォントが未設定（`HFONT` が無効）のときは既定フォントで描く。
+/// A single line of text. When the font is unset (`HFONT` is invalid), it is drawn with the
+/// default font.
 ///
-/// ここを通る文字列には**ファイル名・フォルダー名が混ざる**（最近のファイルのカード見出しと
-/// その所在、ドライブのラベル）ので、双方向制御文字を `<U+202E>` の綴りへ開いてから描く
-/// （#1987）。ホーム画面のカードは 1 クリックでシェルの実行経路へ直行する面なのに一覧の
-/// 警告色（#1372）が乗らないため、開かないとここだけ対策が無い状態になる。
+/// The strings that pass through here **include file names and folder names** (the card headings
+/// of recent files and their locations, the labels of drives), so bidirectional control
+/// characters are expanded into the spelling `<U+202E>` before drawing (#1987). A card on the
+/// home screen is a surface that goes straight to the shell's execution route with one click,
+/// yet the list's warning color (#1372) is not applied to it, so without the expansion this
+/// would be the one place with no countermeasure.
 ///
-/// **呼び出し側ではなくこの関数で開く**のは、ここがホーム画面で文字を出す唯一の口だから。
-/// カードの種類が増えても素の名前が漏れる枝は作れない。ローカライズ済みの見出し
-/// （`home-empty` 等）も通るが、そちらは制御文字を含まないので借用のまま素通りする。
+/// It is expanded **in this function rather than in the caller** because this is the only
+/// outlet through which the home screen emits text. Even if the kinds of cards increase, no
+/// branch can be made that leaks a raw name. The localized headings (`home-empty` etc.) also pass
+/// through, but they contain no control characters, so they pass through as borrowed.
 ///
-/// `HomeCard::title` そのものは書き換えない——`ActivatedCard::name` としてファイルの実行経路の
-/// 拡張子判定に使われるため（`ItemRoles::name` と同じ罠）。
+/// `HomeCard::title` itself is not rewritten — it is used as `ActivatedCard::name` for the
+/// extension detection of the file execution route (the same trap as `ItemRoles::name`).
 unsafe fn draw_text(
     hdc: HDC,
     font: HFONT,
@@ -372,7 +389,7 @@ unsafe fn draw_text(
     }
 }
 
-/// GDI+ が使えないときの 1px 枠。
+/// A 1px border for when GDI+ is unavailable.
 unsafe fn frame_rect(hdc: HDC, rect: RECT, color: COLORREF) {
     unsafe {
         let brush = CreateSolidBrush(color);
@@ -381,7 +398,7 @@ unsafe fn frame_rect(hdc: HDC, rect: RECT, color: COLORREF) {
     }
 }
 
-/// コンテンツ座標 → ビューポート座標。
+/// Content coordinates → viewport coordinates.
 fn shift(rect: Rect, scroll: i32) -> Rect {
     Rect {
         y: rect.y - scroll,
@@ -398,7 +415,8 @@ fn to_rect(rect: Rect) -> RECT {
     }
 }
 
-/// ビューポート（クライアント矩形）と縦方向で交差するか。横は常にクライアント内なので見ない。
+/// Whether it intersects the viewport (the client rectangle) vertically. Horizontally it is
+/// always inside the client, so it is not checked.
 fn intersects(rect: &Rect, client: &RECT) -> bool {
     rect.y < client.bottom && rect.y + rect.height > client.top
 }
@@ -407,8 +425,9 @@ fn intersects(rect: &Rect, client: &RECT) -> bool {
 mod tests {
     use super::*;
 
-    /// 可視判定は上下にはみ出したカードを落とす。1px でも掛かっていれば描く
-    /// （落とすとスクロール中に上下端のカードが消える）。
+    /// The visibility check drops cards that stick out above or below. If even 1px overlaps, it
+    /// is drawn (dropping it would make the cards at the top and bottom edges vanish while
+    /// scrolling).
     #[test]
     fn visibility_includes_partially_visible_cards() {
         let client = RECT {
@@ -424,13 +443,19 @@ mod tests {
             height: 50,
         };
         assert!(intersects(&card(0), &client));
-        assert!(intersects(&card(-49), &client), "上端に 1px 掛かっている");
-        assert!(!intersects(&card(-50), &client), "完全に上へ外れている");
-        assert!(intersects(&card(599), &client), "下端に 1px 掛かっている");
-        assert!(!intersects(&card(600), &client), "完全に下へ外れている");
+        assert!(
+            intersects(&card(-49), &client),
+            "overlaps the top edge by 1px"
+        );
+        assert!(!intersects(&card(-50), &client), "entirely outside above");
+        assert!(
+            intersects(&card(599), &client),
+            "overlaps the bottom edge by 1px"
+        );
+        assert!(!intersects(&card(600), &client), "entirely outside below");
     }
 
-    /// スクロールは y だけを動かす（x を動かすとカードが横へずれる）。
+    /// Scrolling moves only y (moving x would shift the cards sideways).
     #[test]
     fn scrolling_only_moves_vertically() {
         let r = Rect {

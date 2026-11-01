@@ -1,18 +1,21 @@
-//! 登録フォルダー常設バー（#1431）。
+//! The persistent folder bar of bookmarks (#1431).
 //!
-//! ヘッダー帯（Mica, #822）のコマンドバー行の下に置く 3 行目。登録フォルダー
-//! （[`RegisteredFolderManager`]）を 1 件 1 ボタンで並べ、クリックで移動、中クリックで新しい
-//! タブ、右クリックで［新しいタブで開く・もう一方のペインで開く］、ファイルのドロップで
-//! そのフォルダーへコピー / 移動する（ドロップの受け口は
-//! [`ExternalDropTarget`](crate::presentation::itemviews::external_drop_target) の面の 1 つ）。
+//! The third row, placed below the command bar row of the header band (Mica, #822). It lines up
+//! the bookmarks ([`RegisteredFolderManager`]) one button per entry: a click navigates, a
+//! middle-click opens a new tab, a right-click offers [Open in New Tab / Open in Other Pane],
+//! and dropping files copies / moves them to that folder (the drop catcher is one of the
+//! surfaces of
+//! [`ExternalDropTarget`](crate::presentation::itemviews::external_drop_target)).
 //!
-//! 描画・hover・親への通知はパンくず（#676）とコマンドバー（#677）の流儀に揃える。自前の
-//! ウィンドウクラスを登録し、状態は `GWLP_USERDATA` に置いた `Box<FolderBarState>` の生ポインタで
-//! 参照する。**メインウィンドウの直接の子**として作る——ドロップの受け口が `GetParent` の
-//! `GWLP_USERDATA` から `WindowState` を引くため。
+//! Drawing, hover and notification to the parent follow the style of the breadcrumb (#676) and
+//! the command bar (#677). It registers its own window class, and the state is referenced
+//! through a raw pointer to a `Box<FolderBarState>` placed in `GWLP_USERDATA`. It is created as
+//! a **direct child of the main window** — because the drop catcher looks up the `WindowState`
+//! from the `GWLP_USERDATA` of `GetParent`.
 //!
-//! 入りきらない登録フォルダーは末尾の「»」から一覧ポップアップで開く（先頭を優先して並べる。
-//! 登録順は利用者が並べ替えた優先順位なので、後ろから溢れさせる）。
+//! Bookmarks that do not fit are opened from the trailing "»" as a list popup (the leading ones
+//! are laid out first. The registration order is the priority the user arranged, so the overflow
+//! spills from the back).
 //!
 //! [`RegisteredFolderManager`]: crate::application::registered_folder_manager::RegisteredFolderManager
 
@@ -43,36 +46,41 @@ mod state;
 
 use state::{ButtonLayout, FolderBarColors, FolderBarState};
 
-/// ウィンドウクラス名。登録・生成・[`accessible`] のクラス照合の単一の定義元。
+/// The window class name. The single definition for registration, creation and the class check
+/// of [`accessible`].
 pub(crate) const CLASS_NAME: windows::core::PCWSTR = w!("NextFilerFolderBar");
 
-/// hover のフェード（#682）を進める `SetTimer` の ID。
+/// The `SetTimer` ID that advances the hover fade (#682).
 const HOVER_FADE_TIMER_ID: usize = 1;
 
-/// ファイルのドラッグ位置を問い合わせる私用メッセージ（#1431）。`lparam` はクライアント座標
-/// （`MAKELPARAM(x, y)`）。戻り値は「指している登録の index + 1」（0 = どこも指していない）。
-/// 問い合わせは hover の表示も兼ねる（タブバーの `NFTB_DRAG_OVER` と同じ形）。
+/// A private message that queries the file drag position (#1431). `lparam` is the client
+/// coordinates (`MAKELPARAM(x, y)`). The return value is "the index + 1 of the bookmark being
+/// pointed at" (0 = pointing at nothing). The query also serves as the hover display (the same
+/// form as `NFTB_DRAG_OVER` of the tab bar).
 pub(crate) const NFFB_DRAG_OVER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x31;
-/// ドラッグがバーを離れた・終わった（hover を消す）。
+/// The drag left the bar / ended (clears the hover).
 pub(crate) const NFFB_DRAG_LEAVE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 0x32;
 
-// 寸法（96dpi 基準）。帯の行の高さそのものは `constants::layout::FOLDER_BAR_HEIGHT`。
+// Dimensions (at the 96dpi baseline). The height of the band row itself is
+// `constants::layout::FOLDER_BAR_HEIGHT`.
 const SIDE_PADDING: i32 = 4;
 const BUTTON_GAP: i32 = 2;
 const BUTTON_PADDING: i32 = 6;
 const ICON_SIZE: i32 = 16;
 const ICON_TEXT_GAP: i32 = 4;
-/// 1 ボタンの最大幅。長いラベルは省略記号で切る（ツールチップにフルパス）。
+/// The maximum width of one button. A long label is cut with an ellipsis (the full path is in
+/// the tooltip).
 const BUTTON_MAX_WIDTH: i32 = 200;
 const CHEVRON_WIDTH: i32 = 28;
 const VERTICAL_INSET: i32 = 2;
 const CORNER_RADIUS: i32 = 4;
 
-/// ツールチップの最小の確保数。登録がこれを超えたら作り直す。
+/// The minimum number of tooltip tools to allocate. Recreated when the bookmarks exceed it.
 const TOOLTIP_MIN_CAPACITY: usize = 16;
 
-/// ファイルのドラッグがバーのクライアント座標 `pt` にあるときの宛先（#1431）。問い合わせは
-/// 指しているボタンの強調も兼ねる（[`NFFB_DRAG_OVER`]）。ボタン以外・一覧未受領なら `None`。
+/// The destination when a file drag is at the bar's client coordinates `pt` (#1431). The query
+/// also serves to highlight the button being pointed at ([`NFFB_DRAG_OVER`]). `None` if it is
+/// not over a button or the list has not been received.
 pub(crate) fn drop_destination_at(
     bar: HWND,
     pt: windows::Win32::Foundation::POINT,
@@ -87,7 +95,8 @@ pub(crate) fn drop_destination_at(
         )
     };
     let index = usize::try_from(hit.0).ok()?.checked_sub(1)?;
-    // 世代は index と同じ状態から読む（UI スレッドで、`wnd_proc` の外から短く読むだけ）。
+    // Read the generation from the same state as the index (on the UI thread, only a brief read
+    // from outside `wnd_proc`).
     let generation = unsafe {
         (GetWindowLongPtrW(bar, GWLP_USERDATA) as *const FolderBarState)
             .as_ref()?
@@ -101,7 +110,7 @@ pub(crate) fn drop_destination_at(
     )
 }
 
-/// ファイルのドラッグがバーから外れた / 終わった（[`NFFB_DRAG_LEAVE`]）。
+/// A file drag left the bar / ended ([`NFFB_DRAG_LEAVE`]).
 pub(crate) fn send_drag_leave(bar: HWND) {
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SendMessageW(bar, NFFB_DRAG_LEAVE, None, None);
@@ -112,12 +121,13 @@ fn scale(px: i32, dpi: u32) -> i32 {
     px * dpi as i32 / 96
 }
 
-/// 幅 `widths` のボタンを `avail` に先頭から並べるとき、何個置けるか（#1431）。2 つ目の値は
-/// 「»」を置くか。
+/// How many buttons of widths `widths` fit when laid out from the front in `avail` (#1431). The
+/// second value is whether to place the "»".
 ///
-/// 全部入るなら「»」は置かない。入らないときは「»」の幅（`chevron_w` と手前の間隔）を**先に
-/// 確保**して、残りに入るところまで並べる（はみ出して描くより落とす。コマンドバーと同じ規則）。
-/// 1 個も入らなくても「»」は置く——それが入りきらなかった全部への入口になる。
+/// If everything fits, no "»" is placed. If not, the width of the "»" (`chevron_w` plus the gap
+/// before it) is **reserved first**, and buttons are laid out as far as the rest allows (drop
+/// rather than draw overflowing; the same rule as the command bar). Even if not a single one
+/// fits, the "»" is placed — it becomes the entry point to everything that did not fit.
 pub(crate) fn fit_count(widths: &[i32], avail: i32, gap: i32, chevron_w: i32) -> (usize, bool) {
     let total: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1).max(0);
     if total <= avail {
@@ -159,9 +169,9 @@ impl FolderBar {
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             };
-            RegisterClassExW(&wc); // 既登録エラーは無視
+            RegisterClassExW(&wc); // Ignore the already-registered error
 
-            // 既定は非表示。`layout_header` が `show_folder_bar` を見て可視にする。
+            // Hidden by default. `layout_header` looks at `show_folder_bar` and makes it visible.
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS_NAME,
@@ -185,9 +195,11 @@ impl FolderBar {
             );
             Self::apply_accessible_name_to(handle);
 
-            // ボタンへのファイルのドロップ（コピー / 移動）を受ける。一覧・ツリー・タブバーと同じ
-            // COM 実装に面を 1 つ渡すだけで、可否カーソル・修飾キー・右ドラッグメニュー・
-            // 仮想ドラッグ・move の二重削除抑止を共有する。解放は `Drop` の `RevokeDragDrop`。
+            // Accept file drops (copy / move) onto the buttons. Just handing one surface to the
+            // same COM implementation as the list, the tree and the tab bar shares the
+            // allowed/denied cursor, the modifier keys, the right-drag menu, the virtual drag and
+            // the suppression of double deletion on move. It is released by `RevokeDragDrop` in
+            // `Drop`.
             let target: windows::Win32::System::Ole::IDropTarget =
                 crate::presentation::itemviews::external_drop_target::ExternalDropTarget::for_folder_bar(
                     handle,
@@ -272,7 +284,8 @@ impl FolderBar {
         }
     }
 
-    /// ラベルのピクセル幅。フォント未設定時は文字数 × 8px（96dpi）の近似。
+    /// The pixel width of a label. When no font is set, an approximation of the number of
+    /// characters × 8px (96dpi).
     fn measure_text_width(&self, text: &str) -> i32 {
         let approx = || text.chars().count() as i32 * scale(8, self.state.dpi);
         if self.handle.is_invalid() || self.state.font.is_invalid() || text.is_empty() {
@@ -293,7 +306,7 @@ impl FolderBar {
         }
     }
 
-    /// ボタン列を組み直す（幅・登録・フォント・DPI が変わるたび）。
+    /// Rebuilds the button row (every time the width, the bookmarks, the font or the DPI change).
     fn recompute_layout(&mut self) {
         let dpi = self.state.dpi;
         self.state.layouts.clear();
@@ -377,7 +390,8 @@ impl FolderBar {
             });
         }
 
-        // 消えた項目に残った状態を落とす（別の項目が光る・押下が残るのを防ぐ）。
+        // Drop the state left on an item that disappeared (prevents a different item from
+        // lighting up and a press from lingering).
         let alive = |zone: Option<state::HitZone>, st: &FolderBarState| match zone {
             Some(state::HitZone::Button(i)) => st.layout_of(i).is_some(),
             Some(state::HitZone::Chevron) => st.chevron_rect.is_some(),
@@ -391,7 +405,7 @@ impl FolderBar {
         }
     }
 
-    /// ツールチップを並べたボタン + 「»」に張り替える。
+    /// Re-sets the tooltips for the laid-out buttons + the "»".
     fn refresh_tooltips(&mut self) {
         self.ensure_tooltip_capacity();
         let Some(tooltip) = &mut self.tooltip else {
@@ -413,7 +427,8 @@ impl FolderBar {
         }
     }
 
-    /// 並べうる数（登録数 + 「»」）ぶんのツールを確保する。足りなければ作り直す。
+    /// Allocates tools for the number that can be laid out (the number of bookmarks + the "»").
+    /// Recreates them if there are not enough.
     fn ensure_tooltip_capacity(&mut self) {
         let needed = (self.state.items.len() + 1).max(TOOLTIP_MIN_CAPACITY);
         if self.tooltip.is_some() && self.tooltip_capacity >= needed {
@@ -442,7 +457,7 @@ impl FolderBar {
         }
     }
 
-    /// フォルダーのグリフを現在の色・DPI で焼き直す。
+    /// Re-renders the folder glyph with the current color and DPI.
     fn rebuild_icon(&mut self) {
         if let Some(old) = self.state.folder_icon.take() {
             unsafe {
@@ -469,7 +484,8 @@ impl FolderBarOperation for FolderBar {
         self.state.generation = Some(generation);
         if self.state.items != folders {
             self.state.items = folders;
-            // 項目が入れ替わった。押下・hover の位置は別の項目を指しうる。
+            // The items were swapped. The press and hover positions may now point at a different
+            // item.
             self.state.pressed = None;
             self.state.middle_pressed = None;
             self.state.right_pressed = None;
@@ -567,7 +583,7 @@ mod tests {
         }
     }
 
-    /// HWND を持たないダミー（フォント未設定なので文字幅は近似）。
+    /// A dummy without an HWND (no font is set, so the text width is approximate).
     fn make_bar(width: i32, labels: &[&str]) -> FolderBar {
         let mut state = Box::new(FolderBarState::new());
         state.client_width = width;
@@ -590,12 +606,15 @@ mod tests {
         assert_eq!(fit_count(&[], 100, 2, 28), (0, false));
     }
 
-    /// 入らないときは「»」の幅を先に確保し、末尾から「»」へ回す（先頭＝利用者の優先順位を残す）。
+    /// When they do not fit, the width of the "»" is reserved first, and the tail is moved into
+    /// the "»" (the head = the user's priority is kept).
     #[test]
     fn overflow_moves_tail_into_chevron() {
-        // 3 個で 154 > 153。「»」(28) と間隔 (2) を引いた 123 に入るのは 2 個（50+2+50=102）。
+        // 3 buttons need 154 > 153. In the 123 left after subtracting the "»" (28) and the gap
+        // (2), 2 fit (50+2+50=102).
         assert_eq!(fit_count(&[50, 50, 50], 153, 2, 28), (2, true));
-        // 1 個も入らなくても「»」は置く（入りきらなかった全部への入口）。
+        // Even if not a single one fits, the "»" is placed (the entry point to everything that
+        // did not fit).
         assert_eq!(fit_count(&[200], 100, 2, 28), (0, true));
     }
 
@@ -609,16 +628,20 @@ mod tests {
             max_w
         );
         assert!(bar.state.layouts[1].rect.right - bar.state.layouts[1].rect.left < max_w);
-        // ラベル矩形はボタンの内側（省略記号が効く）。
+        // The label rectangle is inside the button (so the ellipsis takes effect).
         let l = &bar.state.layouts[0];
         assert!(l.text_rect.right <= l.rect.right);
     }
 
-    /// 並べたボタンは登録の index を先頭から順に持つ。ずれると別のフォルダーへ移動・ドロップする。
+    /// The laid-out buttons hold the bookmark index in order from the front. If they drift, a
+    /// click navigates, or a drop goes, to a different folder.
     #[test]
     fn layout_index_maps_to_folder_index() {
         let bar = make_bar(260, &["alpha", "beta", "gamma", "delta", "epsilon"]);
-        assert!(bar.state.chevron_rect.is_some(), "この幅では溢れる前提");
+        assert!(
+            bar.state.chevron_rect.is_some(),
+            "the premise is that it overflows at this width"
+        );
         for (slot, layout) in bar.state.layouts.iter().enumerate() {
             assert_eq!(layout.index, slot);
         }
@@ -626,9 +649,9 @@ mod tests {
         assert_eq!(
             bar.state.hidden_indices(),
             (shown..5).collect::<Vec<_>>(),
-            "「»」に並べるのは並べきれなかった末尾"
+            "what goes into the \"»\" is the tail that did not fit"
         );
-        // 矩形は帯の内側。
+        // The rectangles are inside the band.
         for l in &bar.state.layouts {
             assert!(l.rect.right <= 260 - scale(SIDE_PADDING, 96));
         }
@@ -637,7 +660,7 @@ mod tests {
         assert_eq!(
             bar.state.focus_order().last(),
             Some(&HitZone::Chevron),
-            "キーボード移動の末尾は「»」"
+            "the end of the keyboard traversal is the \"»\""
         );
     }
 

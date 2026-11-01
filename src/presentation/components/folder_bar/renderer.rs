@@ -1,9 +1,10 @@
-//! 登録フォルダー常設バー（#1431）の描画。
+//! Drawing of the persistent bookmark folder bar (#1431).
 //!
-//! コマンドバー（#677）と同じく、通常時はボタンの枠も塗りも描かず帯と一体にし、hover /
-//! pressed / ドラッグの指し先のときだけ角丸バックプレートを敷く。ラベルはパンくず（#676）と
-//! 同じく、Mica 上では `DrawThemeTextEx`（[`TextTheme`]）でアルファ付きに載せる（GDI の
-//! `DrawTextW` はアルファ 0 で消える）。
+//! As with the command bar (#677), in the normal state neither the border nor the fill of a
+//! button is drawn, so it merges with the band, and a rounded-corner backplate is laid down
+//! only on hover / pressed / when it is the target of a drag. As with the breadcrumb (#676), the
+//! label is put on with alpha using `DrawThemeTextEx` ([`TextTheme`]) on Mica (GDI's `DrawTextW`
+//! disappears with alpha 0).
 
 use super::state::{FolderBarState, HitZone};
 use super::{CORNER_RADIUS, scale};
@@ -19,8 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
 
-/// 入りきらなかった登録フォルダーへの入口。ブラウザーのブックマークバーと同じ「»」を UI フォントで
-/// 描く（コマンドバーの「…」はコマンドの溢れで、意味が違うので形も分ける）。
+/// The entry point to the bookmarks that did not fit. The same "»" as a browser's bookmarks bar
+/// is drawn in the UI font (the command bar's "…" is the overflow of commands, which means
+/// something different, so the shape is kept distinct too).
 const CHEVRON_TEXT: &str = "»";
 
 pub(crate) unsafe fn paint(window: HWND, state: &FolderBarState) -> LRESULT {
@@ -181,10 +183,11 @@ unsafe fn draw_text(
     }
 }
 
-/// hover / 押下 / ドラッグの指し先 / フォーカスのバックプレート。
+/// The backplate for hover / press / drag target / focus.
 ///
-/// コマンドバーの `draw_button` と同じ規則: ハイコントラスト（#905）は塗らずに 1px 枠、
-/// 押下は即時、hover はフェード（#682）の濃さ、フォーカス枠は状態に依らず描く。
+/// The same rules as the command bar's `draw_button`: high contrast (#905) gets a 1px border
+/// without a fill, a press is immediate, hover uses the intensity of the fade (#682), and the
+/// focus frame is drawn regardless of the state.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_backplate(
     hdc: HDC,
