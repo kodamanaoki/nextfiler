@@ -8,33 +8,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// アドレスバー COMBOBOX の EDIT／リストの配色（#833 / #2609）。サブクラスの `WM_CTLCOLOR*` が参照する。
-/// `brush` が `Some` のときだけ自前の色で描き、`None`（ハイコントラスト）は既定描画へフォールバックする。
+/// The colors of the address bar COMBOBOX's EDIT / list (#833 / #2609). Referenced by the
+/// subclass's `WM_CTLCOLOR*`. Only when `brush` is `Some` is it drawn in its own colors; `None`
+/// (high contrast) falls back to the default drawing.
 struct ComboTheme {
     brush: Option<windows::Win32::Graphics::Gdi::HBRUSH>,
     text: COLORREF,
     bg: COLORREF,
 }
 
-/// サブクラス識別子（1 コントロールにつき一意であればよい）。
+/// The subclass identifier (it only has to be unique per control).
 const COMBO_SUBCLASS_ID: usize = 1;
 
 pub struct AddressBar {
     handle: HWND,
-    /// ダーク配色データ（サブクラスへ `dwRefData` として渡すため生存が安定な生ポインタで保持）。
-    /// アプリ生存 = このコントロール生存のため、明示解放せずプロセス終了時に OS へ委ねる
-    /// （サブクラスの `WM_NCDESTROY` と Drop の二重解放を避ける）。
+    /// The dark color data (held as a raw pointer with a stable lifetime, to pass to the subclass
+    /// as `dwRefData`). Application lifetime = this control's lifetime, so it is not freed
+    /// explicitly but left to the OS at process exit (avoiding a double free between the
+    /// subclass's `WM_NCDESTROY` and Drop).
     theme: *mut ComboTheme,
-    /// [`set_path`](AddressBarOperation::set_path) で書き込んだが、まだ `edit_changed_by_user` に
-    /// 照合されていない文字列（#1377）。照合は**1 回で使い切る**——控えを残し続けると、利用者が
-    /// 打鍵でたまたま同じ文字列へ戻ったとき（`C:\P` → `C:\Pe` → Backspace）まで書き換えと
-    /// 誤認して補完が追従しない。
+    /// The string written by [`set_path`](AddressBarOperation::set_path) that has not yet been
+    /// checked by `edit_changed_by_user` (#1377). The check is **used up once** — if the record
+    /// were kept, even when the user happens to type back to the same string (`C:\P` → `C:\Pe` →
+    /// Backspace) it would be mistaken for a rewrite and the completion would not follow.
     pending_set_text: std::cell::RefCell<Option<String>>,
 }
 
-/// COMBOBOX のサブクラスプロシージャ（#833）。システム COMBOBOX は内部 EDIT／ドロップダウン
-/// リストが送る `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` を自身で処理し親（メインウィンドウ）へ
-/// 転送しない。そのため COMBOBOX 自体をサブクラス化してここで暗色ブラシ・文字色を返す。
+/// The COMBOBOX's subclass procedure (#833). The system COMBOBOX handles the `WM_CTLCOLOREDIT` /
+/// `WM_CTLCOLORLISTBOX` sent by its internal EDIT / dropdown list itself and does not forward them
+/// to the parent (the main window). So the COMBOBOX itself is subclassed and returns the dark
+/// brush and text color here.
 unsafe extern "system" fn combo_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -79,15 +82,16 @@ impl AddressBar {
                 0,
                 0,
                 0,
-                200, // 高さはレイアウト時に更新されるが、初期値としてドロップダウン分を確保
+                200, // Height is updated at layout; initially reserves room for the dropdown
                 Some(parent),
                 Some(HMENU(id as isize as *mut _)),
                 None,
                 None,
             )?;
 
-            // ダーク配色データを確保し COMBOBOX をサブクラス化する（#833）。COMBOBOX は内部
-            // EDIT／リストの WM_CTLCOLOR* を親へ転送しないため、ここで捕まえて暗色を返す。
+            // Allocates the dark color data and subclasses the COMBOBOX (#833). The COMBOBOX does
+            // not forward the internal EDIT / list's WM_CTLCOLOR* to the parent, so they are
+            // caught here and the dark colors are returned.
             let theme = Box::into_raw(Box::new(ComboTheme {
                 brush: None,
                 text: COLORREF(0),
@@ -111,12 +115,14 @@ impl AddressBar {
         }
     }
 
-    /// 支援技術向けの名前（#802）を載せる。この COMBOBOX はウィンドウテキストが「表示中の
-    /// パス」そのものなので `SetWindowTextW` では名前を載せられない。動的アノテーションで
-    /// 名前プロパティだけを差し替える（ラベル用の STATIC を増やさずに済む）。
+    /// Sets the name for assistive technology (#802). The window text of this COMBOBOX is the
+    /// "path being displayed" itself, so the name cannot be set with `SetWindowTextW`. Only the
+    /// name property is replaced with a dynamic annotation (which saves adding a STATIC for a
+    /// label).
     ///
-    /// **生成時とロケール切替（#1667）の両方がここを通る。** 載せ方は他のコントロールと違うが、
-    /// 1 度きり書き込む点は同じで、ローダーの差し替えでは書き戻らない。
+    /// **Both creation and the locale switch (#1667) go through here.** The way it is set differs
+    /// from other controls, but it is the same in that it is written once, and swapping the loader
+    /// does not write it back.
     fn apply_accessible_name_to(handle: HWND) {
         crate::presentation::accessibility::annotate_accessible_name(
             handle,
@@ -124,11 +130,12 @@ impl AddressBar {
         );
     }
 
-    /// COMBOBOX の EDIT 子（`COMBOBOXINFO::hwndItem`）。取得できなければ `None`。
+    /// The COMBOBOX's EDIT child (`COMBOBOXINFO::hwndItem`). `None` if it cannot be obtained.
     ///
-    /// `EM_*` は EDIT 向けメッセージで COMBOBOX 本体は受け取らないため、cue banner（#644）・
-    /// 単語削除（#1139）・全選択（#1547）はいずれもこの子 HWND へ送る。同じ `GetComboBoxInfo`
-    /// を各所で書き写すと、送り先を取り違えた実装が紛れても他と見比べられない。
+    /// `EM_*` are messages for an EDIT and the COMBOBOX itself does not receive them, so the cue
+    /// banner (#644), word deletion (#1139) and select-all (#1547) all send to this child HWND. If
+    /// the same `GetComboBoxInfo` were copied out at each site, an implementation that got the
+    /// destination wrong could slip in without being comparable against the others.
     fn edit_child(&self) -> Option<HWND> {
         use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo};
         unsafe {
@@ -150,13 +157,15 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         Self::apply_accessible_name_to(self.handle);
     }
 
-    /// システム COMBOBOX をダークモードへ追随させる（#833）。編集モードでヘッダー帯を不透明化
-    /// （案A）しても、COMBOBOX 自体はダークテーマ未適用だと白背景黒文字のままになる。
-    /// `DarkMode_CFD` テーマと `AllowDarkModeForWindow` を COMBOBOX 本体・EDIT 子・ドロップダウン
-    /// リストへ適用して非クライアント（ドロップダウンボタン／枠／スクロールバー）を暗くし、
-    /// EDIT／リストのクライアント背景色・文字色はサブクラスの `WM_CTLCOLOR*` が返すブラシで与える。
-    /// ブラシはライトでも作り、編集時の地をパンくずの島（#2609）と同じ面の色にそろえる。
-    /// `field` が `None`（ハイコントラスト）のときだけ既定描画へフォールバックする（システム色）。
+    /// Makes the system COMBOBOX follow dark mode (#833). Even if the header band is made opaque in
+    /// edit mode (plan A), the COMBOBOX itself stays black text on a white background unless the
+    /// dark theme is applied. The `DarkMode_CFD` theme and `AllowDarkModeForWindow` are applied to
+    /// the COMBOBOX itself, the EDIT child and the dropdown list to darken the non-client parts
+    /// (the dropdown button / border / scrollbar), and the client background color and text color
+    /// of the EDIT / list are given by the brush the subclass's `WM_CTLCOLOR*` returns. The brush
+    /// is made in light mode too, to match the background while editing to the same surface color
+    /// as the breadcrumb's island (#2609). Only when `field` is `None` (high contrast) does it
+    /// fall back to the default drawing (system colors).
     fn apply_field_theme(&self, is_dark: bool, field: Option<(COLORREF, COLORREF)>) {
         use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, InvalidateRect};
         use windows::Win32::UI::Controls::{COMBOBOXINFO, GetComboBoxInfo, SetWindowTheme};
@@ -166,9 +175,10 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 ..Default::default()
             };
             let have_info = GetComboBoxInfo(self.handle, &mut info).is_ok();
-            // EDIT 子（hwndItem）はテーマを当てない: DarkMode_CFD を当てるとテーマ描画が
-            // WM_CTLCOLOREDIT の送出を抑止し、暗色ブラシを返せなくなる（実測）。EDIT の背景は
-            // WM_CTLCOLOREDIT のブラシで暗くする。
+            // The EDIT child (hwndItem) is not themed: applying DarkMode_CFD makes the themed
+            // drawing suppress sending WM_CTLCOLOREDIT, so the dark brush can no longer be
+            // returned (measured). The EDIT's background is darkened with the WM_CTLCOLOREDIT
+            // brush.
             let targets = [
                 self.handle,
                 if have_info {
@@ -190,9 +200,10 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 let _ = SetWindowTheme(h, sub, PCWSTR::null());
             }
 
-            // サブクラスが参照するブラシ・色を更新する。旧ブラシは破棄し、`field` があるとき
-            // （ライト／ダーク）だけ作り直す。ライトでも塗るのは、編集時の地をパンくずの島
-            // （#2609）と同じ色にして切り替えで面の色が跳ばないようにするため。
+            // Updates the brush and colors the subclass refers to. The old brush is destroyed and
+            // recreated only when `field` is present (light / dark). It is painted in light mode
+            // too so that the background while editing has the same color as the breadcrumb's
+            // island (#2609) and the surface color does not jump on switching.
             if !self.theme.is_null() {
                 let t = &mut *self.theme;
                 if let Some(old) = t.brush.take() {
@@ -204,7 +215,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                     t.bg = bg;
                 }
             }
-            // 新しい配色で EDIT／本体を塗り直す。
+            // Repaints the EDIT / the control itself with the new colors.
             let _ = InvalidateRect(Some(self.handle), None, true);
         }
     }
@@ -242,8 +253,8 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn set_path(&self, path: &str) {
-        // 書き込む**前**に控える。`SetWindowTextW` が `CBN_EDITCHANGE` を同期に出しても、
-        // 受け側の `edit_changed_by_user` がもう一致を見るように。
+        // Record it **before** writing. So that even if `SetWindowTextW` emits `CBN_EDITCHANGE`
+        // synchronously, the receiving `edit_changed_by_user` already sees the match.
         *self.pending_set_text.borrow_mut() = Some(path.to_string());
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -272,7 +283,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         if index.0 < 0 {
             return None;
         }
-        // CB_SETITEMDATA で格納した nav_path があればそちらを返す
+        // If there is a nav_path stored with CB_SETITEMDATA, return that
         let data = unsafe {
             SendMessageW(
                 self.handle,
@@ -285,7 +296,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             let nav_str = unsafe { &*(data.0 as *const String) };
             return Some(nav_str.clone());
         }
-        // フォールバック: アイテムテキストを返す
+        // Fallback: return the item text
         let len = unsafe {
             SendMessageW(
                 self.handle,
@@ -315,7 +326,8 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 
     fn add_history_display(&self, display: &str, nav: &str) {
         unsafe {
-            // nav ベースで重複排除（display が同じでも nav が異なるエントリを誤削除しない）
+            // Deduplicate by nav (do not wrongly delete an entry with a different nav even if the
+            // display is the same)
             let count = SendMessageW(self.handle, CB_GETCOUNT, None, None).0;
             for i in (0..count).rev() {
                 let data =
@@ -326,7 +338,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                     break;
                 }
             }
-            // 先頭に追加
+            // Add at the head
             let display_wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
             SendMessageW(
                 self.handle,
@@ -334,7 +346,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 Some(WPARAM(0)),
                 Some(LPARAM(display_wide.as_ptr() as isize)),
             );
-            // nav_path をアイテムデータとして格納（Box<String> の生ポインタ）
+            // Store nav_path as the item data (a raw pointer of Box<String>)
             let nav_boxed = Box::new(nav.to_string());
             let nav_ptr = Box::into_raw(nav_boxed) as isize;
             SendMessageW(
@@ -352,10 +364,11 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             return;
         };
         unsafe {
-            // #1547: `CB_SETEDITSEL` は LOWORD＝開始・HIWORD＝終了で、LOWORD が `-1` だと
-            // **選択解除**になる。`LPARAM(-1)` は両ワードとも `0xFFFF` のため意図と逆に倒れて
-            // いた。EDIT 子への `EM_SETSEL(0, -1)` なら位置が 32bit で `-1`＝末尾の一義であり、
-            // 単語削除（§4.3）と送り先も揃う。
+            // #1547: `CB_SETEDITSEL` takes LOWORD = start and HIWORD = end, and a LOWORD of `-1`
+            // means **clear the selection**. `LPARAM(-1)` has `0xFFFF` in both words, so it went
+            // the opposite way from the intent. With `EM_SETSEL(0, -1)` to the EDIT child the
+            // positions are 32-bit and `-1` unambiguously means the end, and the destination also
+            // matches word deletion (§4.3).
             SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
@@ -366,8 +379,9 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             return;
         };
         unsafe {
-            // 開始＝終了＝末尾で「選択なし・キャレットは末尾」。`select_all` と同じく EDIT 子へ
-            // 送る（`CB_SETEDITSEL` は LOWORD/HIWORD が 16bit で `-1` の意味が違う, #1547）。
+            // Start = end = the end means "no selection, caret at the end". Like `select_all`, it
+            // is sent to the EDIT child (`CB_SETEDITSEL` has 16-bit LOWORD/HIWORD and `-1` means
+            // something different, #1547).
             let len = GetWindowTextLengthW(edit) as usize;
             SendMessageW(
                 edit,
@@ -402,7 +416,8 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn set_cue_banner(&self, text: Option<&str>) {
-        // COMBOBOX 自体は EM_SETCUEBANNER を受けない。EDIT 子 HWND を取得して転送する。
+        // The COMBOBOX itself does not receive EM_SETCUEBANNER. Get the EDIT child's HWND and
+        // forward to it.
         use windows::Win32::UI::Controls::EM_SETCUEBANNER;
         let Some(edit) = self.edit_child() else {
             return;
@@ -427,7 +442,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             SendMessageW(
                 self.handle,
                 CB_SHOWDROPDOWN,
-                Some(WPARAM(0)), // FALSE = 閉じる
+                Some(WPARAM(0)), // FALSE = close
                 None,
             );
         }
@@ -435,9 +450,10 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 
     fn clear_items(&self) {
         unsafe {
-            // CB_RESETCONTENT は「リストボックスと EDIT の両方」を消す（MS 公式ドキュメント）。
-            // コマンドモードの候補再構築では入力中の EDIT テキストを保持したいので、EDIT に触れない
-            // CB_DELETESTRING で末尾から 1 項目ずつ削除する（itemdata の Box もここで解放する）。
+            // CB_RESETCONTENT clears "both the list box and the EDIT" (the official MS
+            // documentation). When rebuilding the candidates in command mode we want to keep the
+            // EDIT text being typed, so items are deleted one at a time from the end with
+            // CB_DELETESTRING, which does not touch the EDIT (the itemdata Box is also freed here).
             let mut count = SendMessageW(self.handle, CB_GETCOUNT, None, None).0;
             while count > 0 {
                 let i = count - 1;
@@ -469,7 +485,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             SendMessageW(
                 self.handle,
                 CB_SHOWDROPDOWN,
-                Some(WPARAM(1)), // TRUE = 開く
+                Some(WPARAM(1)), // TRUE = open
                 None,
             );
         }
@@ -491,8 +507,10 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             }
         }
         self.show_dropdown();
-        // 開いた拍子の自動選択（前方一致の行＝ほぼ先頭候補）を外す。残すと最初の `↓` が 2 行目へ
-        // 進んで先頭候補を飛ばす。`CB_SETCURSEL(-1)` は EDIT も空にするので、文字列は後で戻す。
+        // Removes the automatic selection made at the moment of opening (the prefix-match row =
+        // nearly always the first candidate). If left, the first `↓` goes to the second row and
+        // skips the first candidate. `CB_SETCURSEL(-1)` also empties the EDIT, so the string is
+        // restored afterwards.
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL;
             SendMessageW(self.handle, CB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
@@ -518,7 +536,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn edit_changed_by_user(&self) -> bool {
-        // 控えは 1 回で使い切る（`pending_set_text` の説明）。
+        // The record is used up once (see the explanation of `pending_set_text`).
         let pending = self.pending_set_text.borrow_mut().take();
         pending.as_deref() != Some(self.get_path().as_str())
     }
@@ -533,8 +551,8 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 
     fn delete_word_backwards(&self) {
-        // `EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで COMBOBOX 本体は受け取らない。
-        // `set_cue_banner` / `select_all` と同じく EDIT 子（`hwndItem`）へ送る。
+        // `EM_GETSEL` / `EM_SETSEL` are messages for an EDIT and the COMBOBOX itself does not
+        // receive them. Like `set_cue_banner` / `select_all`, send to the EDIT child (`hwndItem`).
         use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
         let Some(edit) = self.edit_child() else {
             return;
@@ -559,8 +577,9 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             final_text_u16.extend_from_slice(&text_u16[to..]);
             final_text_u16.push(0);
 
-            // テキストは COMBOBOX 本体へ設定する（`set_path` と同じ経路。EDIT 子へ反映される）。
-            // キャレットは書き換えで先頭へ戻るため、そのあとで削除開始位置へ置き直す。
+            // The text is set on the COMBOBOX itself (the same route as `set_path`; it is
+            // reflected into the EDIT child). The caret returns to the start on a rewrite, so it
+            // is placed back at the deletion start afterwards.
             let _ = SetWindowTextW(self.handle, PCWSTR(final_text_u16.as_ptr()));
             SendMessageW(
                 edit,
@@ -568,10 +587,11 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
                 Some(WPARAM(from)),
                 Some(LPARAM(from as isize)),
             );
-            // 単語削除も利用者の編集なので、パス補完（#1377）へ入力の変化を知らせる。
-            // `SetWindowTextW` が `CBN_EDITCHANGE` を出すかに依らないよう自分で**投函**する
-            // （送ると、キー処理が `&WindowState` を握ったまま親の `wnd_proc` へ入る）。
-            // 本物の通知も来た場合は 2 度目が同じ入力を同じ親で絞り直すだけで害は無い。
+            // Word deletion is also a user edit, so tell the path completion (#1377) that the input
+            // changed. To not depend on whether `SetWindowTextW` emits `CBN_EDITCHANGE`, we
+            // **post** it ourselves (sending would enter the parent's `wnd_proc` while the key
+            // handling still holds `&WindowState`). If the real notification arrives too, the
+            // second one only re-filters the same input in the same parent, which does no harm.
             use windows::Win32::UI::WindowsAndMessaging::{
                 CBN_EDITCHANGE, GetDlgCtrlID, GetParent, PostMessageW, WM_COMMAND,
             };
@@ -588,16 +608,17 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     }
 }
 
-/// Ctrl+Backspace（#1139）で削除する範囲 `[from, to)` を UTF-16 単位で求める。削除対象が
-/// 無ければ `None`。
+/// Finds, in UTF-16 units, the range `[from, to)` to delete for Ctrl+Backspace (#1139). `None` if
+/// there is nothing to delete.
 ///
-/// 選択がある（`sel_start != sel_end`）ときは**選択部分だけ**を削除する。Windows の EDIT 既定と
-/// 同じで、選択を残したまま手前の語を削ると入力中のテキストが飛び飛びに欠ける。
-/// 選択が無いときはキャレット直前の区切り文字を読み飛ばしてから、その手前のセグメント先頭まで
-/// 遡る（`C:\Users\user\` → `C:\Users\`）。
+/// When there is a selection (`sel_start != sel_end`), **only the selected part** is deleted. This
+/// is the same as the Windows EDIT default; deleting the preceding word while leaving the
+/// selection would leave the text being typed with scattered gaps. When there is no selection, it
+/// skips the separators right before the caret and then goes back to the start of the segment
+/// before them (`C:\Users\user\` → `C:\Users\`).
 ///
-/// 本番の [`AddressBar`] と `MockAddressBar` の双方がこれを呼ぶ。規則を二重に書くと
-/// モック経由のテストが本番との乖離を検出できなくなる。
+/// Both the production [`AddressBar`] and `MockAddressBar` call this. If the rule were written
+/// twice, tests going through the mock could not detect a divergence from production.
 pub(crate) fn word_delete_range(
     text: &[u16],
     sel_start: usize,
@@ -633,8 +654,9 @@ fn is_word_boundary_char(c: u16) -> bool {
 mod tests {
     use super::word_delete_range;
 
-    /// `word_delete_range` の入出力を文字列で書けるようにする。`|` がキャレット、
-    /// `[` `]` で囲んだ範囲が選択。戻り値は削除後の文字列。
+    /// Makes the input and output of `word_delete_range` writable as strings. `|` is the caret,
+    /// and the range enclosed by `[` `]` is the selection. The return value is the string after
+    /// deletion.
     fn delete(text_with_caret: &str) -> Option<String> {
         let (text, sel_start, sel_end) = parse_marks(text_with_caret);
         let u16s: Vec<u16> = text.encode_utf16().collect();
@@ -644,8 +666,9 @@ mod tests {
         Some(String::from_utf16_lossy(&kept))
     }
 
-    /// マーク付き文字列を（マーク除去後のテキスト, 選択開始, 選択終了）へ分解する。
-    /// 位置は UTF-16 単位で数える（マークはすべて ASCII なので char 単位と一致する）。
+    /// Decomposes a marked string into (the text with the marks removed, selection start,
+    /// selection end). Positions are counted in UTF-16 units (all the marks are ASCII, so this
+    /// matches counting in chars).
     fn parse_marks(s: &str) -> (String, usize, usize) {
         let mut text = String::new();
         let mut marks = Vec::new();
@@ -658,7 +681,7 @@ mod tests {
         match marks.as_slice() {
             [caret] => (text, *caret, *caret),
             [start, end] => (text, *start, *end),
-            _ => panic!("キャレット `|` か選択 `[` `]` をちょうど 1 組置くこと: {s}"),
+            _ => panic!("place exactly one caret `|` or one selection `[` `]`: {s}"),
         }
     }
 
@@ -667,26 +690,27 @@ mod tests {
         assert_eq!(
             delete("C:\\Users\\user\\|").as_deref(),
             Some("C:\\Users\\"),
-            "末尾の区切り文字を読み飛ばして直前のセグメントごと消す"
+            "skips the trailing separators and deletes the whole preceding segment"
         );
         assert_eq!(
             delete("C:\\Users\\user|").as_deref(),
             Some("C:\\Users\\"),
-            "区切り文字で終わっていない場合はセグメント本体だけ消す"
+            "when it does not end in a separator, deletes just the segment body"
         );
         assert_eq!(
             delete("C:\\Users\\|").as_deref(),
             Some("C:\\"),
-            "繰り返すと 1 段ずつ浅くなる"
+            "repeating makes it one level shallower each time"
         );
         assert_eq!(
             delete("C:\\|").as_deref(),
             Some(""),
-            "ドライブ文字まで消える"
+            "it deletes up to the drive letter"
         );
     }
 
-    /// 区切り文字はパス以外にも `/`・空白・タブを含む（`search://` や語区切りのため）。
+    /// Besides path separators, the separators include `/`, space and tab (for `search://` and
+    /// word boundaries).
     #[test]
     fn treats_slash_space_and_tab_as_boundaries() {
         assert_eq!(delete("sftp://host/dir|").as_deref(), Some("sftp://host/"));
@@ -694,64 +718,72 @@ mod tests {
         assert_eq!(delete("foo\tbar|").as_deref(), Some("foo\t"));
     }
 
-    /// キャレットより後ろのテキストは残す（行頭寄りで押した場合）。
+    /// The text after the caret is kept (when pressed near the start of the line).
     #[test]
     fn keeps_the_text_after_the_caret() {
         assert_eq!(
             delete("C:\\Users\\|user").as_deref(),
             Some("C:\\user"),
-            "後続の `user` は残る"
+            "the following `user` remains"
         );
     }
 
-    /// 選択があるときは選択部分だけを消す（手前の語には手を付けない）。
+    /// When there is a selection, only the selected part is deleted (the preceding word is left
+    /// untouched).
     #[test]
     fn deletes_only_the_selection_when_there_is_one() {
         assert_eq!(delete("C:\\Users\\[user]").as_deref(), Some("C:\\Users\\"));
         assert_eq!(
             delete("C:\\[Users\\user]").as_deref(),
             Some("C:\\"),
-            "複数セグメントにまたがる選択もそのまま消える"
+            "a selection spanning multiple segments is deleted as it is"
         );
         assert_eq!(
             delete("C:\\Us[er]s").as_deref(),
             Some("C:\\Uss"),
-            "選択が語の途中でも手前の語まで巻き込まない"
+            "even if the selection is mid-word, the preceding word is not dragged in"
         );
     }
 
-    /// 削除対象が無ければ何もしない。
+    /// Does nothing when there is nothing to delete.
     #[test]
     fn returns_none_when_there_is_nothing_to_delete() {
-        assert_eq!(delete("|").as_deref(), None, "空文字列");
-        assert_eq!(delete("|C:\\Users").as_deref(), None, "キャレットが先頭");
+        assert_eq!(delete("|").as_deref(), None, "empty string");
+        assert_eq!(delete("|C:\\Users").as_deref(), None, "caret at the start");
     }
 
-    /// `EM_GETSEL` が返す位置がテキスト長を超えていても範囲外アクセスにしない
-    /// （マーク記法では書けないので直接呼ぶ）。
-    /// `MockAddressBar` が保持する選択範囲が、本物の `EM_GETSEL` / `EM_SETSEL` と同じ役割を
-    /// 果たすこと（#1547）。`set_path` は選択を落としてキャレットを末尾へ、`select_all` は
-    /// 全体を選び、`delete_word_backwards` はその選択を読んで**選択部分だけ**を消す。
+    /// Even if the position `EM_GETSEL` returns exceeds the text length, it must not become an
+    /// out-of-range access (it cannot be written in the mark notation, so it is called directly).
+    /// The selection range held by `MockAddressBar` must play the same role as the real
+    /// `EM_GETSEL` / `EM_SETSEL` (#1547). `set_path` drops the selection and puts the caret at the
+    /// end, `select_all` selects everything, and `delete_word_backwards` reads that selection and
+    /// deletes **only the selected part**.
     ///
-    /// モックが選択を無視して「常にキャレット末尾」のままだと、全選択して打ち直す経路の
-    /// テストが本番と別の筋道を通ってしまう。
+    /// If the mock ignored the selection and stayed at "always the caret at the end", the test of
+    /// the route that selects all and retypes would take a different path from production.
     #[test]
     fn the_mock_tracks_the_selection_like_the_real_edit_control() {
         use crate::presentation::components::specs::AddressBarOperation;
         use crate::tests::mocks::MockAddressBar;
 
         let ab = MockAddressBar::new();
-        // 末尾の位置は文字数で決まるので、パスの綴りから引く（直書きすると例示パスを
-        // 変えたときにここだけ取り残される。#1511 のサニタイズで実際に落ちた）。
+        // The position of the end is determined by the character count, so derive it from the
+        // path's spelling (if hard-coded, it would be left behind here alone when the example path
+        // is changed; it actually failed in the sanitization of #1511).
         const PATH: &str = "C:\\Users\\user";
         let end = PATH.encode_utf16().count();
         ab.set_path(PATH);
-        assert_eq!(ab.selection(), (end, end), "書き込み直後は選択なし・末尾");
+        assert_eq!(
+            ab.selection(),
+            (end, end),
+            "right after writing: no selection, at the end"
+        );
 
         ab.select_all();
         assert_eq!(ab.selection(), (0, end));
 
-        // 全選択のまま Ctrl+Backspace を打つと、手前の語まで巻き込まず選択だけが消える。
+        // Pressing Ctrl+Backspace with everything selected deletes just the selection, without
+        // dragging in the preceding word.
         ab.delete_word_backwards();
         assert_eq!(ab.path(), "");
         assert_eq!(ab.selection(), (0, 0));

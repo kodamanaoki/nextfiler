@@ -1,19 +1,21 @@
-//! コマンドバー（#677）に並ぶコマンドの**レイアウト**（帯へ直接置く主ボタンと、「…」
-//! オーバーフローへ収める低頻度コマンドの並び）。
+//! The **layout** of the commands lined up on the command bar (#677): the primary buttons placed
+//! directly on the bar, and the order of the low-frequency commands tucked into the "…" overflow.
 //!
-//! コマンドのメタデータ（表示名・glyph・ショートカット表記）と有効条件は
-//! [`command_registry`](crate::presentation::command_registry) が単一ソースとして持つ（#876）。
-//! ここは id の並びだけを宣言し、実体はレジストリを引く。
+//! The metadata of a command (display name, glyph, shortcut notation) and its enabling condition
+//! are held as the single source by [`command_registry`](crate::presentation::command_registry)
+//! (#876). This module declares only the order of ids, and looks the substance up in the registry.
 //!
-//! 並びは既定（[`default_layout`]、#677/#1038 の現行構成）に、`config.toml` の `[command_bar]`
-//! （#2604）を重ねて決まる。名前の解決（内蔵コマンド名・エイリアス・ユーザー定義コマンドの alias）は
-//! 実効表（[`binding`](crate::presentation::keyboard::binding)）の構築時に [`resolve_layout`] で行い、
-//! 帯は `binding::command_bar()` から [`CommandBarLayout`] を得る。
+//! The order is decided by overlaying the `[command_bar]` of `config.toml` (#2604) on the default
+//! ([`default_layout`], the current configuration of #677/#1038). Name resolution (built-in
+//! command names, aliases, the alias of user-defined commands) is done by [`resolve_layout`] when
+//! the effective table ([`binding`](crate::presentation::keyboard::binding)) is built, and the bar
+//! obtains a [`CommandBarLayout`] from `binding::command_bar()`.
 //!
-//! 各コマンドは [`menu`](crate::presentation::components::menu) の `IDM_*` をそのまま持ち、
-//! クリック時は `WM_COMMAND(IDM_*)` を親へ送るだけで既存の
-//! [`CommandHandler`](crate::presentation::command_handler::CommandHandler) へ合流する。
-//! メニュー・コマンドパレット（#42）と同じ経路のため、コマンドバー専用のディスパッチは無い。
+//! Each command holds its [`menu`](crate::presentation::components::menu) `IDM_*` as it is, and a
+//! click only sends `WM_COMMAND(IDM_*)` to the parent, joining the existing
+//! [`CommandHandler`](crate::presentation::command_handler::CommandHandler). It is the same route
+//! as the menu and the command palette (#42), so there is no dispatch dedicated to the command
+//! bar.
 
 use crate::domain::config::CommandBarConfig;
 use crate::presentation::command_registry;
@@ -24,11 +26,13 @@ pub use crate::presentation::command_registry::CommandContext;
 
 pub mod draft;
 
-/// 既定構成で帯へ直接並べるボタン。Explorer のコマンドバーに倣い、先頭にナビゲーション群
-/// （戻る / 進む / 上へ、#1038）を置き、続けて選択に対する頻出操作を並べる。
+/// The buttons placed directly on the bar in the default configuration. Following Explorer's
+/// command bar, the navigation group (Back / Forward / Up, #1038) comes first, followed by the
+/// frequent operations on the selection.
 ///
-/// **既定構成（[`default_layout`]）の材料でしかない。** 帯が実際に並べるのは
-/// `[command_bar]`（#2604）を重ねた実効構成なので、モジュールの外へは出さない。
+/// **This is only material for the default configuration ([`default_layout`]).** What the bar
+/// actually lays out is the effective configuration with `[command_bar]` (#2604) overlaid, so
+/// this is not exposed outside the module.
 const PRIMARY: &[usize] = &[
     menu::IDM_NAV_BACK,
     menu::IDM_NAV_FORWARD,
@@ -39,14 +43,16 @@ const PRIMARY: &[usize] = &[
     menu::IDM_EDIT_DELETE,
 ];
 
-/// [`PRIMARY`] のうち、**直前に区切り線を入れる**位置（インデックス）。性質の違う群の境目を
-/// 視覚的に分ける（#1038）。先頭（0）は左に群が無いため指定しても無視される。
+/// The positions (indices) in [`PRIMARY`] that **get a separator right before them**. They
+/// visually divide groups of different nature (#1038). The start (0) has no group on its left, so
+/// specifying it is ignored.
 ///
-/// ここに書けるのは「主ボタン群の内側」の区切りだけで、主ボタン群と「…」の間の 1 本は
-/// レイアウト上必ず引かれる（[`Toolbar::recompute_layout`](super::Toolbar::recompute_layout)）。
+/// Only separators "inside the primary button group" can be written here; the single one between
+/// the primary button group and the "…" is always drawn by the layout
+/// ([`Toolbar::recompute_layout`](super::Toolbar::recompute_layout)).
 const PRIMARY_GROUP_BREAKS: &[usize] = &[3];
 
-/// 既定構成で「…」オーバーフローメニューへ収める低頻度コマンド。
+/// The low-frequency commands tucked into the "…" overflow menu in the default configuration.
 const OVERFLOW: &[usize] = &[
     menu::IDM_DIR_NEW,
     menu::IDM_VIEW_GRID,
@@ -55,18 +61,19 @@ const OVERFLOW: &[usize] = &[
     menu::IDM_FILE_PROPERTIES,
 ];
 
-/// `id` のコマンドが `ctx` の文脈で実行可能か。判定は
-/// [`command_registry::enabled`](crate::presentation::command_registry::enabled) に委譲する。
+/// Whether the command `id` can run in the context `ctx`. The judgment is delegated to
+/// [`command_registry::enabled`](crate::presentation::command_registry::enabled).
 pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
     command_registry::enabled(id, ctx)
 }
 
-/// `id` のコマンドの平文の表示名（ツールチップ・読み上げ用。ショートカットは付けない）。
+/// The plain display name of the command `id` (for tooltips and speech; no shortcut is appended).
 ///
-/// 内蔵コマンドはレジストリの `name_key`。ユーザー定義コマンドの名指し帯（#1344）はレジストリに
-/// 無いので、マウスジェスチャの表示（`gesture::command_label`）と同じくエイリアスをそのまま出す
-/// ——表示名を引くには設定の読み直し（ファイル I/O）が要り、ツールチップの張り替えのたびに
-/// それを走らせたくない。
+/// For a built-in command it is the registry's `name_key`. The named-command band of user-defined
+/// commands (#1344) is not in the registry, so, like the mouse gesture display
+/// (`gesture::command_label`), the alias is shown as it is — looking up the display name needs
+/// re-reading the settings (file I/O), and we do not want to run that on every re-attachment of
+/// a tooltip.
 pub fn label(id: usize) -> String {
     if let Some(c) = command_registry::by_id(id) {
         return crate::infrastructure::i18n::tr(c.name_key);
@@ -74,11 +81,12 @@ pub fn label(id: usize) -> String {
     crate::presentation::keyboard::binding::user_command_alias(id).unwrap_or_default()
 }
 
-/// `id` のコマンドの表示名（メニュー用にショートカットをタブ区切りで併記）。
+/// The display name of the command `id` (with the shortcut appended, tab-separated, for menus).
 ///
-/// 内蔵コマンドは [`command_registry::display_name`] に委譲する。名指し帯は [`label`] に、
-/// 同じ実効表から導いたショートカット表記を添える（`[keybindings]` で同じエイリアスを
-/// 割り当てていれば、帯の id と束縛の id は同じ slot を指す）。
+/// A built-in command is delegated to [`command_registry::display_name`]. For the named-command
+/// band, [`label`] gets the shortcut notation derived from the same effective table appended (if
+/// the same alias is assigned in `[keybindings]`, the bar's id and the binding's id point at the
+/// same slot).
 pub fn display_name(id: usize) -> String {
     if command_registry::by_id(id).is_some() {
         return command_registry::display_name(id);
@@ -90,20 +98,21 @@ pub fn display_name(id: usize) -> String {
     }
 }
 
-/// 「…」オーバーフローメニューの 1 行（#2604）。
+/// One row of the "…" overflow menu (#2604).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowItem {
-    /// コマンド。`enabled` は現在の文脈で実行できるか。
+    /// A command. `enabled` is whether it can run in the current context.
     Command { id: usize, enabled: bool },
-    /// 区切り線。
+    /// A separator.
     Separator,
 }
 
-/// 主ボタン列を「ボタンの id 列」と「直前に区切り線を入れるボタンの位置」へ分ける。
+/// Splits the primary button list into "the list of button ids" and "the positions of buttons that
+/// get a separator right before them".
 ///
-/// 帯のレイアウト（`recompute_layout`）はボタン単位で幅を詰めるので、区切り線は要素ではなく
-/// 「i 番目のボタンの手前」として持つ。先頭の区切り線（左に群が無い）と連続した区切り線は
-/// 位置が重なるだけで 1 本にしかならない。
+/// The bar's layout (`recompute_layout`) packs the width button by button, so a separator is held
+/// not as an element but as "before the i-th button". A leading separator (no group on its left)
+/// and consecutive separators only overlap in position and yield just one line.
 pub fn split_primary(entries: &[CommandBarEntry]) -> (Vec<usize>, Vec<usize>) {
     let mut ids = Vec::new();
     let mut breaks = Vec::new();
@@ -123,35 +132,37 @@ pub fn split_primary(entries: &[CommandBarEntry]) -> (Vec<usize>, Vec<usize>) {
     (ids, breaks)
 }
 
-/// コマンドバーの並びの 1 要素（#2604）。
+/// One element of the command bar's order (#2604).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandBarEntry {
-    /// コマンド（`IDM_*`、またはユーザー定義コマンドの名指し帯 id）。
+    /// A command (`IDM_*`, or the named-command band id of a user-defined command).
     Command(usize),
-    /// 区切り線。
+    /// A separator.
     Separator,
 }
 
-/// コマンドバーの実効構成（#2604）。
+/// The effective configuration of the command bar (#2604).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandBarLayout {
-    /// 帯へ直接置く並び。
+    /// The order placed directly on the bar.
     pub primary: Vec<CommandBarEntry>,
-    /// 「…」オーバーフローへ収める並び。
+    /// The order tucked into the "…" overflow.
     pub overflow: Vec<CommandBarEntry>,
 }
 
 impl Default for CommandBarLayout {
-    /// 空ではなく既定構成（`Effective::default()` でコマンドバーが空にならないように）。
+    /// The default configuration, not empty (so that the command bar does not become empty with
+    /// `Effective::default()`).
     fn default() -> Self {
         default_layout()
     }
 }
 
-/// `[command_bar]` で区切り線を表す語（コマンド名と同じ正規化で比べる）。
+/// The word that stands for a separator in `[command_bar]` (compared with the same normalization
+/// as command names).
 pub const SEPARATOR_TOKEN: &str = "separator";
 
-/// 既定の構成（[`PRIMARY`] / [`PRIMARY_GROUP_BREAKS`] / [`OVERFLOW`] と同一）。
+/// The default configuration (identical to [`PRIMARY`] / [`PRIMARY_GROUP_BREAKS`] / [`OVERFLOW`]).
 pub fn default_layout() -> CommandBarLayout {
     let mut primary = Vec::new();
     for (i, &id) in PRIMARY.iter().enumerate() {
@@ -169,12 +180,15 @@ pub fn default_layout() -> CommandBarLayout {
     }
 }
 
-/// `[command_bar]` を既定へ重ねた実効構成を作る純関数（#2604）。
+/// A pure function that builds the effective configuration by overlaying `[command_bar]` on the
+/// default (#2604).
 ///
-/// `resolve` は名前 → コマンド id（内蔵コマンド名・エイリアス、ユーザー定義コマンドの alias）。
-/// 列が無ければ既定の該当列、`Some(vec![])` は空のまま。不明名・`WM_COMMAND` に配線されていない
-/// コマンド（`in_palette == false`）・重複（primary → overflow の順で先勝ち、両列をまたぐ）は
-/// 警告して捨てる。区切り線は採否の決まった後で、連続を 1 つに・先頭末尾を除去する。
+/// `resolve` is name → command id (built-in command names, aliases, the alias of user-defined
+/// commands). If a list is absent, the corresponding default list is used; `Some(vec![])` stays
+/// empty. Unknown names, commands not wired to `WM_COMMAND` (`in_palette == false`) and duplicates
+/// (first wins in the order primary → overflow, across both lists) are dropped with a warning.
+/// Separators are handled after acceptance is decided: consecutive ones are merged into one and
+/// those at the start and end are removed.
 pub fn resolve_layout(
     config: Option<&CommandBarConfig>,
     mut resolve: impl FnMut(&str) -> Option<usize>,
@@ -188,14 +202,16 @@ pub fn resolve_layout(
      -> Vec<CommandBarEntry> {
         let mut out = Vec::new();
         let Some(list) = list else {
-            // 既定へ落ちた列も重複除去を通す。早期に返すと、その列の id が `seen` へ入らず
-            // （もう片方の列が既定の `copy` を重ねて置ける）、既定の列の側も相手の列との重複を
-            // 検査されない（`primary` に `new-folder` を書くと「…」の既定にも残る）。
+            // A list that fell back to the default also goes through deduplication. Returning early
+            // would keep that list's ids out of `seen` (so the other list could place the default
+            // `copy` on top of it), and the default list would also not be checked for duplicates
+            // against the other list (writing `new-folder` in `primary` would leave it in the
+            // default of the "…" too).
             for e in fallback {
                 match e {
                     CommandBarEntry::Command(id) if seen.contains(&id) => {
                         log::info!(
-                            "command_bar.{which}: 既定の列の id={id} はもう片方の列に配置済みのため外します。"
+                            "command_bar.{which}: id={id} of the default list is already placed in the other list, so it is removed."
                         );
                     }
                     CommandBarEntry::Command(id) => {
@@ -213,19 +229,21 @@ pub fn resolve_layout(
                 continue;
             }
             let Some(id) = resolve(s) else {
-                log::warn!("command_bar.{which}: 不明なコマンド名 '{s}'。無視します。");
+                log::warn!("command_bar.{which}: unknown command name '{s}'. Ignoring it.");
                 continue;
             };
             if let Some(c) = command_registry::by_id(id)
                 && !c.in_palette
             {
                 log::warn!(
-                    "command_bar.{which}: '{s}' はコマンドバーから実行できないコマンドです。無視します。"
+                    "command_bar.{which}: '{s}' is a command that cannot be run from the command bar. Ignoring it."
                 );
                 continue;
             }
             if seen.contains(&id) {
-                log::warn!("command_bar.{which}: '{s}' は既に配置済みです。後の指定を無視します。");
+                log::warn!(
+                    "command_bar.{which}: '{s}' is already placed. Ignoring the later specification."
+                );
                 continue;
             }
             seen.push(id);
@@ -246,7 +264,7 @@ pub fn resolve_layout(
     CommandBarLayout { primary, overflow }
 }
 
-/// 連続する区切り線を 1 つにし、先頭・末尾の区切り線を除く。
+/// Merges consecutive separators into one, and removes separators at the start and end.
 fn normalize_separators(entries: Vec<CommandBarEntry>) -> Vec<CommandBarEntry> {
     let mut out: Vec<CommandBarEntry> = Vec::with_capacity(entries.len());
     for e in entries {
@@ -263,8 +281,8 @@ fn normalize_separators(entries: Vec<CommandBarEntry>) -> Vec<CommandBarEntry> {
     out
 }
 
-/// 帯のボタンに描くグリフ。レジストリに glyph があればそれ、ユーザー定義コマンド（名指し帯）は
-/// ターミナル、どちらも無ければ仮グリフ（稲妻）。
+/// The glyph drawn on a bar button. The registry's glyph if it has one; for a user-defined command
+/// (the named-command band) the terminal; if neither, a stand-in glyph (a lightning bolt).
 pub fn glyph_for(id: usize) -> u16 {
     if let Some(g) = command_registry::by_id(id).and_then(|c| c.glyph) {
         return g;
@@ -280,10 +298,11 @@ pub fn glyph_for(id: usize) -> u16 {
 mod tests {
     use super::*;
 
-    /// 既定構成の主ボタンはレジストリに glyph を持つこと。
+    /// The primary buttons of the default configuration must have a glyph in the registry.
     ///
-    /// 欠けても [`glyph_for`] が仮グリフ（稲妻）へ黙ってフォールバックするため、実行しないと
-    /// 気付けない（欠けたボタンがすべて同じ稲妻の絵になる）。宣言時点で落とす。
+    /// Even if one is missing, [`glyph_for`] silently falls back to the stand-in glyph (a
+    /// lightning bolt), so it goes unnoticed unless run (every button with a missing glyph would
+    /// look like the same lightning bolt). Fail it at declaration time.
     #[test]
     fn every_default_primary_command_has_a_glyph() {
         for e in default_layout().primary {
@@ -291,62 +310,69 @@ mod tests {
                 continue;
             };
             let c = command_registry::by_id(id)
-                .unwrap_or_else(|| panic!("主ボタン id={id} がレジストリに無い"));
-            assert!(c.glyph.is_some(), "主ボタン {} は glyph を持つ", c.name_key);
+                .unwrap_or_else(|| panic!("primary button id={id} is not in the registry"));
+            assert!(
+                c.glyph.is_some(),
+                "primary button {} has a glyph",
+                c.name_key
+            );
         }
     }
 
-    /// 「…」に載るコマンドはレジストリにあり、メニューへ出せる表示名を持つこと。
+    /// A command on the "…" must be in the registry and have a display name that can go in the
+    /// menu.
     #[test]
     fn every_overflow_command_has_a_display_name() {
         for &id in OVERFLOW {
             assert!(
                 command_registry::by_id(id).is_some(),
-                "オーバーフロー id={id} がレジストリに無い"
+                "overflow id={id} is not in the registry"
             );
             assert!(
                 !display_name(id).is_empty(),
-                "オーバーフロー id={id} の表示名が空"
+                "the display name of overflow id={id} is empty"
             );
         }
     }
 
-    /// 同じコマンドを帯と「…」の両方へ出さないこと。#1038 で `IDM_NAV_UP` を
-    /// `OVERFLOW` から `PRIMARY` へ移したときのような取り残しを防ぐ。
+    /// The same command must not appear on both the bar and the "…". This prevents a leftover like
+    /// when `IDM_NAV_UP` was moved from `OVERFLOW` to `PRIMARY` in #1038.
     #[test]
     fn primary_and_overflow_do_not_overlap() {
         for &id in PRIMARY {
             assert!(
                 !OVERFLOW.contains(&id),
-                "id={id} が PRIMARY と OVERFLOW の両方に載っている"
+                "id={id} is listed in both PRIMARY and OVERFLOW"
             );
         }
     }
 
-    /// 同じリスト内で同じコマンドを 2 度並べないこと。
+    /// The same command must not be listed twice within the same list.
     #[test]
     fn each_list_has_no_duplicates() {
         for list in [PRIMARY, OVERFLOW] {
             let mut seen = std::collections::HashSet::new();
             for &id in list {
-                assert!(seen.insert(id), "id={id} が同じリストに重複掲載されている");
+                assert!(seen.insert(id), "id={id} is listed twice in the same list");
             }
         }
     }
 
-    /// 区切り線の位置は主ボタンの範囲内で、群の境目として意味を持つこと（先頭・末尾の外は不可）。
+    /// A separator position must be within the primary buttons and meaningful as a group boundary
+    /// (not outside the start or end).
     #[test]
     fn group_breaks_point_inside_the_primary_list() {
         for &i in PRIMARY_GROUP_BREAKS {
             assert!(
                 i > 0 && i < PRIMARY.len(),
-                "区切り位置 {i} は 1..{} の範囲",
+                "separator position {i} is within 1..{}",
                 PRIMARY.len()
             );
         }
     }
 
-    /// ナビゲーション群（戻る / 進む / 上へ）が帯の先頭に、その直後に区切り線が来ること（#1038）。
+    /// The navigation group (Back / Forward / Up) must lead the bar, with a separator right after
+    /// it (#1038).
     #[test]
     fn navigation_group_leads_the_bar() {
         assert_eq!(
@@ -355,7 +381,7 @@ mod tests {
         );
         assert!(
             PRIMARY_GROUP_BREAKS.contains(&3),
-            "ナビ群とファイル操作群の間に区切り線を入れる"
+            "put a separator between the navigation group and the file-operation group"
         );
     }
 
@@ -375,7 +401,8 @@ mod tests {
         }
     }
 
-    /// 既定構成が旧定数（PRIMARY / PRIMARY_GROUP_BREAKS / OVERFLOW）と同一であること。
+    /// The default configuration must be identical to the old constants (PRIMARY /
+    /// PRIMARY_GROUP_BREAKS / OVERFLOW).
     #[test]
     fn default_layout_matches_the_previous_constants() {
         use CommandBarEntry::{Command, Separator};
@@ -401,19 +428,19 @@ mod tests {
         assert_eq!(CommandBarLayout::default(), l);
     }
 
-    /// 既定構成の全コマンドが WM_COMMAND に配線されている（in_palette）こと。
+    /// Every command of the default configuration must be wired to WM_COMMAND (in_palette).
     #[test]
     fn default_commands_are_wired_to_wm_command() {
         let l = default_layout();
         for e in l.primary.iter().chain(&l.overflow) {
             if let CommandBarEntry::Command(id) = e {
                 let c = command_registry::by_id(*id).expect("registry");
-                assert!(c.in_palette, "{} は in_palette", c.name_key);
+                assert!(c.in_palette, "{} is in_palette", c.name_key);
             }
         }
     }
 
-    /// 列ごとに独立して既定へ落ちること。
+    /// Each list must fall back to the default independently.
     #[test]
     fn missing_lists_fall_back_to_default_per_list() {
         let d = default_layout();
@@ -424,7 +451,7 @@ mod tests {
         assert_eq!(l.overflow, d.overflow);
     }
 
-    /// `Some(vec![])` は既定へ落ちず空のまま。
+    /// `Some(vec![])` does not fall back to the default and stays empty.
     #[test]
     fn empty_list_stays_empty() {
         let c = cfg(Some(&[]), None);
@@ -433,13 +460,13 @@ mod tests {
         assert_eq!(l.overflow, default_layout().overflow);
     }
 
-    /// 不明名と未配線（in_palette=false）のコマンドが落ちること。
+    /// Unknown names and unwired (in_palette=false) commands must be dropped.
     #[test]
     fn unknown_and_unwired_names_are_skipped() {
         let unwired = command_registry::COMMANDS
             .iter()
             .find(|c| !c.in_palette)
-            .expect("in_palette=false のコマンドが 1 件ある");
+            .expect("there is one command with in_palette=false");
         let unwired_id = unwired.id;
         let c = cfg(Some(&["copy", "no-such", "unwired", "move"]), Some(&[]));
         let l = resolve_layout(Some(&c), |n| {
@@ -452,7 +479,7 @@ mod tests {
         assert_eq!(l.primary, vec![cmd("copy"), cmd("move")]);
     }
 
-    /// 重複は先勝ち（列内・列をまたぐ）。
+    /// For duplicates, the first wins (within a list and across lists).
     #[test]
     fn duplicates_keep_the_first_across_both_lists() {
         let c = cfg(Some(&["copy", "move", "copy"]), Some(&["copy", "rename"]));
@@ -461,25 +488,28 @@ mod tests {
         assert_eq!(l.overflow, vec![cmd("rename")]);
     }
 
-    /// 片方の列だけ書いたとき、既定へ落ちた列とも重複を除くこと（primary 先勝ち）。
-    /// 既定へ落ちた列を素通しすると、同じコマンドが帯と「…」の両方に出る。
+    /// When only one list is written, duplicates must also be removed against the list that fell
+    /// back to the default (primary wins). If the defaulted list slipped through, the same command
+    /// would appear on both the bar and the "…".
     #[test]
     fn duplicates_are_removed_against_a_defaulted_list() {
-        // primary だけ書く: 既定の overflow から new-folder が外れる。
+        // Write only primary: new-folder is removed from the default overflow.
         let c = cfg(Some(&["go-back", "new-folder"]), None);
         let l = resolve_layout(Some(&c), by_name_id);
         assert_eq!(l.primary, vec![cmd("go-back"), cmd("new-folder")]);
         assert!(!l.overflow.contains(&cmd("new-folder")));
         assert_eq!(l.overflow.len(), default_layout().overflow.len() - 1);
 
-        // overflow だけ書く: 既定の primary にある copy は帯に残り、「…」側が落ちる。
+        // Write only overflow: copy in the default primary stays on the bar, and the "…" side
+        // drops it.
         let c = cfg(None, Some(&["copy", "toggle-tree"]));
         let l = resolve_layout(Some(&c), by_name_id);
         assert_eq!(l.primary, default_layout().primary);
         assert_eq!(l.overflow, vec![cmd("toggle-tree")]);
     }
 
-    /// 区切り線の連続・先頭・末尾の詰め。捨てたコマンドで隣り合った区切りも詰める。
+    /// Collapsing consecutive, leading and trailing separators. Separators that became adjacent
+    /// because of a dropped command are collapsed too.
     #[test]
     fn separators_are_collapsed_and_trimmed() {
         use CommandBarEntry::Separator;
@@ -505,7 +535,7 @@ mod tests {
         assert_eq!(l.primary, vec![cmd("copy"), Separator, cmd("move")]);
     }
 
-    /// 区切り語は大小・ハイフンを無視する（コマンド名と同じ正規化）。
+    /// The separator word ignores case and hyphens (the same normalization as command names).
     #[test]
     fn separator_token_is_case_and_hyphen_insensitive() {
         use CommandBarEntry::Separator;
@@ -526,8 +556,8 @@ mod tests {
         );
     }
 
-    /// 区切り語はコマンド解決より先に見るので、同名のコマンド語があると区切りが奪われる。
-    /// そうなっていないこと。
+    /// The separator word is looked at before command resolution, so a command word of the same
+    /// name would steal the separator. It must not be so.
     #[test]
     fn separator_token_is_not_a_command_word() {
         let sep = command_registry::normalize_word(SEPARATOR_TOKEN);
@@ -540,24 +570,26 @@ mod tests {
         assert!(command_registry::by_name(SEPARATOR_TOKEN).is_none());
     }
 
-    /// glyph 有りはそのグリフ、無い内蔵は稲妻、ユーザー定義の名指し帯はターミナル。
+    /// One with a glyph gets that glyph, a built-in without one gets a lightning bolt, and the
+    /// user-defined named-command band gets the terminal.
     #[test]
     fn glyph_for_falls_back() {
         let with = command_registry::COMMANDS
             .iter()
             .find(|c| c.glyph.is_some())
-            .expect("glyph 有り");
+            .expect("has a glyph");
         assert_eq!(Some(glyph_for(with.id)), with.glyph);
         let without = command_registry::COMMANDS
             .iter()
             .find(|c| c.glyph.is_none())
-            .expect("glyph 無しの内蔵コマンドが 1 件ある");
+            .expect("there is one built-in command without a glyph");
         assert_eq!(glyph_for(without.id), glyph::LIGHTNING_BOLT);
         assert_eq!(glyph_for(menu::USER_ALIAS_CMD_FIRST), glyph::TERMINAL);
     }
 
-    /// 既定構成を分けると、旧定数（`PRIMARY` / `PRIMARY_GROUP_BREAKS`）そのものになること。
-    /// 帯の区切り位置はここから取るので、ずれると #1038 の群の境目が動く。
+    /// Splitting the default configuration must yield exactly the old constants (`PRIMARY` /
+    /// `PRIMARY_GROUP_BREAKS`). The bar's separator positions are taken from here, so if it drifts
+    /// the group boundary of #1038 moves.
     #[test]
     fn splitting_the_default_primary_yields_the_previous_breaks() {
         let (ids, breaks) = split_primary(&default_layout().primary);
@@ -565,8 +597,9 @@ mod tests {
         assert_eq!(breaks, PRIMARY_GROUP_BREAKS);
     }
 
-    /// 区切り線は「次のボタンの手前」になる。先頭・連続・末尾は位置を作らない
-    /// （`resolve_layout` を通らない並びが来ても、帯に宙に浮いた罫線や重なった罫線を作らない）。
+    /// A separator becomes "before the next button". Leading, consecutive and trailing ones make
+    /// no position (even if an order that did not go through `resolve_layout` arrives, no dangling
+    /// or overlapping rule is made on the bar).
     #[test]
     fn split_primary_ignores_leading_repeated_and_trailing_separators() {
         use CommandBarEntry::{Command, Separator};
@@ -584,7 +617,7 @@ mod tests {
         assert_eq!(split_primary(&[]), (vec![], vec![]));
     }
 
-    /// 内蔵コマンドの表示名はレジストリの `name_key` そのもの。
+    /// The display name of a built-in command is exactly the registry's `name_key`.
     #[test]
     fn label_uses_the_registry_for_builtin_commands() {
         crate::tests::i18n::init_i18n();

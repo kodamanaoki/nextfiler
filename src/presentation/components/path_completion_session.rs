@@ -1,10 +1,12 @@
-//! EDIT ベースの入力欄（移動先・宛先ダイアログ, #2317）向けの補完状態機械。
+//! A completion state machine for EDIT-based input fields (the go-to and destination dialogs,
+//! #2317).
 //!
-//! Omnibar の COMBOBOX 向け（`omnibar_path_completion.rs`）は Win32 の COMBOBOX を直に触るが、
-//! ダイアログの EDIT は独自のポップアップを組み合わせる必要があり、状態遷移も Win32 から切り
-//! 離しておいたほうが検証しやすい。ここは `Win32` を一切持たず、操作ごとに「呼び出し側が適用
-//! する効果」の列 [`CompletionEffect`] を返すだけの純粋な状態機械にする。並び順・照合・親の
-//! 解決規則は [`path_completion`] をそのまま使う（規則の二重化はしない）。
+//! The one for the Omnibar's COMBOBOX (`omnibar_path_completion.rs`) touches the Win32 COMBOBOX
+//! directly, but a dialog's EDIT has to be combined with a popup of its own, and the state
+//! transitions are easier to verify when kept apart from Win32. This is a pure state machine that
+//! holds no `Win32` at all and only returns, per operation, a list [`CompletionEffect`] of "the
+//! effects the caller applies". The ordering, matching and parent resolution rules use
+//! [`path_completion`] as they are (the rules are not duplicated).
 //!
 //! [`path_completion`]: crate::presentation::components::path_completion
 
@@ -13,33 +15,35 @@ use super::path_completion::{
     split_input,
 };
 
-/// 呼び出し側（Win32 側）が適用する効果。
+/// An effect the caller (the Win32 side) applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionEffect {
-    /// 入力欄の文字列をプログラムで書き換える（呼び出し側は打鍵と区別して変更通知を無視する）。
+    /// Rewrites the input field's string programmatically (the caller tells it apart from
+    /// keystrokes and ignores the change notification).
     SetText(String),
-    /// 候補を（開き直して）並べる。`items` は [`candidate_text`] 済みの表示文字列。
+    /// Lists the candidates (reopening). `items` are display strings already passed through
+    /// [`candidate_text`].
     Show {
         items: Vec<String>,
         selected: Option<usize>,
     },
-    /// 候補リストの選択行だけを変える（開いたまま）。
+    /// Changes only the selected row of the candidate list (it stays open).
     Select(usize),
-    /// 候補を閉じる。
+    /// Closes the candidates.
     Hide,
-    /// 親の綴り `parent_text` の子フォルダー列挙を要求する（前の要求があれば呼び出し側/主窓が
-    /// 取り消す）。
+    /// Requests the enumeration of the child folders of the parent's spelling `parent_text` (the
+    /// caller / main window cancels the previous request, if any).
     Request(String),
-    /// 取得中の列挙を取り消す。
+    /// Cancels the enumeration being fetched.
     Cancel,
 }
 
-/// 取得済みかどうか。
+/// Whether the listing has been fetched.
 #[derive(Debug)]
 enum Listing {
-    /// 列挙を投げて到着待ち。
+    /// The enumeration was posted and its arrival is awaited.
     Pending,
-    /// 到着済みの子フォルダー名。
+    /// The child folder names that have arrived.
     Ready(Vec<String>),
 }
 
@@ -49,10 +53,10 @@ impl Default for Listing {
     }
 }
 
-/// 補完の状態機械本体。
+/// The completion state machine itself.
 ///
-/// `parent_text` が `None` のときは「補完対象外の入力」を表し、`listing` / `shown` / `selected` /
-/// `open` は無意味（初期値のまま）。
+/// When `parent_text` is `None` it stands for "an input that is not a completion target", and
+/// `listing` / `shown` / `selected` / `open` are meaningless (left at their initial values).
 #[derive(Debug, Default)]
 pub struct PathCompletionSession {
     parent_text: Option<String>,
@@ -60,14 +64,17 @@ pub struct PathCompletionSession {
     shown: Vec<String>,
     selected: Option<usize>,
     open: bool,
-    /// フォルダーエイリアスの親（`/名前\`・`~\`、#1461）も補完するか。確定でエイリアスを展開する
-    /// 入口（移動先・コピー / 移動 / 展開 / リンクの宛先ダイアログ、#2706）だけ真——展開しない
-    /// 入口で補完だけ展開すると、候補に出た `C:\p\src` と確定で開く `\proj\src` が別の場所になる。
+    /// Whether to also complete the parents of folder aliases (`/name\`, `~\`, #1461). True only
+    /// for entry points that expand the alias on accept (the go-to dialog and the destination
+    /// dialogs of copy / move / extract / link, #2706) — if an entry point that does not expand
+    /// had only the completion expand, the `C:\p\src` shown as a candidate and the `\proj\src`
+    /// opened on accept would be different places.
     location_aliases: bool,
 }
 
 impl PathCompletionSession {
-    /// フォルダーエイリアスの親も補完するセッション（[`Self::location_aliases`] の doc）。
+    /// A session that also completes the parents of folder aliases (the doc of
+    /// [`Self::location_aliases`]).
     pub fn with_location_aliases() -> Self {
         Self {
             location_aliases: true,
@@ -75,23 +82,26 @@ impl PathCompletionSession {
         }
     }
 
-    /// フォルダーエイリアスの親も補完するか。列挙を頼むとき主窓へ一緒に伝える。
+    /// Whether to also complete the parents of folder aliases. Passed along to the main window
+    /// when asking for an enumeration.
     pub fn location_aliases(&self) -> bool {
         self.location_aliases
     }
 
-    /// 候補が**開いて見えている**か。
+    /// Whether the candidates are **open and visible**.
     pub fn is_open(&self) -> bool {
         self.open
     }
 
-    /// 利用者の打鍵（入力欄の内容が変わった）。
+    /// A user keystroke (the content of the input field changed).
     ///
-    /// 親が変わらなければ、取得済み（`Ready`）なら絞り直すだけ、取得中（`Pending`）なら何もしない
-    /// （到着時に今の入力で絞る）。**Omnibar と違い、要求を出した親が主窓側の解決失敗などで
-    /// 一度も到着しなくても `Pending` のまま残す**——同じ親への打鍵のたびに要求を出し直さない
-    /// ため。親が変われば旧状態を畳んでから、補完してよい親（[`parent_location`]）なら新しい
-    /// 列挙を要求する。
+    /// If the parent is unchanged, it only re-filters when the list has been fetched (`Ready`) and
+    /// does nothing while it is being fetched (`Pending`; it filters with the then-current input
+    /// on arrival). **Unlike the Omnibar, it stays `Pending` even if the parent that a request
+    /// was issued for never arrives, for example because the main window failed to resolve it**
+    /// — so that a request is not reissued on every keystroke in the same parent. If the parent
+    /// changes, it clears the old state and then, if the parent may be completed
+    /// ([`parent_location`]), requests a new enumeration.
     pub fn on_user_edit(&mut self, text: &str) -> Vec<CompletionEffect> {
         let Some((parent, partial)) = split_input(text) else {
             return self.fold();
@@ -107,8 +117,9 @@ impl PathCompletionSession {
             };
         }
         let mut effects = self.fold();
-        // エイリアスの親（#1461）はここでは展開できない（登録一覧を持たない）ので、形だけで
-        // 頼む。展開できなければ主窓側が列挙を投げず、`Pending` のまま残る（上の doc）。
+        // An alias parent (#1461) cannot be expanded here (this holds no bookmark list), so it is
+        // requested by its form alone. If it cannot be expanded, the main window does not post the
+        // enumeration and it stays `Pending` (the doc above).
         if parent_location(parent).is_some()
             || (self.location_aliases && is_alias_parent_form(parent))
         {
@@ -119,13 +130,16 @@ impl PathCompletionSession {
         effects
     }
 
-    /// 親の列挙が到着したとき。`Pending` かつ `parent_text` が一致するときだけ受け取る。
-    /// 一致しない到着（親を切り替えた後に届いた古い結果）は捨てる。
+    /// When the enumeration of a parent arrives. It is accepted only when `Pending` and
+    /// `parent_text` matches. An arrival that does not match (an old result that arrived after the
+    /// parent was switched) is dropped.
     ///
-    /// `focused` は入力欄がいまフォーカスを持っているか。持っていなければ一覧は受け取るが
-    /// **候補は開かない**——取得中に `Tab` やクリックで別のコントロールへ移った場合、フォーカス
-    /// 喪失の [`dismiss`](Self::dismiss) は候補がまだ開いていないので何もしておらず、ここで開くと
-    /// 利用者が離れた入力欄の下に候補だけが出る。入力欄へ戻って打てば、取得済みの一覧で絞って出す。
+    /// `focused` is whether the input field currently has focus. If it does not, the list is
+    /// accepted but **the candidates are not opened** — if the user moved to another control with
+    /// `Tab` or a click while fetching, the [`dismiss`](Self::dismiss) on focus loss did nothing
+    /// because the candidates were not open yet, and opening them here would show only the
+    /// candidates under an input field the user has left. If the user returns to the field and
+    /// types, they are filtered and shown from the list already fetched.
     pub fn on_listing(
         &mut self,
         parent_text: &str,
@@ -150,9 +164,10 @@ impl PathCompletionSession {
         }
     }
 
-    /// `↑`（`down=false`）/ `↓`（`down=true`）。開いていなければ `None`（呼び出し側は従来の
-    /// ↑↓＝履歴/登録フォルダー循環へ）。範囲端では止まる。動いたら選択行を書き、入力欄へも
-    /// 反映する（`Select` と `SetText` のみ。列挙は要求しない）。
+    /// `↑` (`down=false`) / `↓` (`down=true`). `None` if not open (the caller falls back to the
+    /// existing ↑↓ = history / bookmark cycling). It stops at the ends of the range. When it moves,
+    /// it writes the selected row and reflects it into the input field too (only `Select` and
+    /// `SetText`; no enumeration is requested).
     pub fn move_selection(&mut self, down: bool) -> Option<Vec<CompletionEffect>> {
         if !self.open {
             return None;
@@ -174,9 +189,10 @@ impl PathCompletionSession {
         ])
     }
 
-    /// 候補を確定する（`Tab`）。開いていなければ `None`。選択行の [`candidate_text`] が
-    /// `current_text` と一致すればその行、そうでなければ先頭を採る（COMBOBOX と同じ理由：開いた
-    /// 拍子の自動選択が実際の入力と食い違うことがあるため）。
+    /// Accepts a candidate (`Tab`). `None` if not open. If the [`candidate_text`] of the selected
+    /// row matches `current_text` it takes that row, otherwise the first one (the same reason as
+    /// the COMBOBOX: the automatic selection at the moment of opening can disagree with the actual
+    /// input).
     pub fn accept(&mut self, current_text: &str) -> Option<Vec<CompletionEffect>> {
         if !self.open {
             return None;
@@ -191,8 +207,8 @@ impl PathCompletionSession {
         Some(self.accept_chosen(&parent, &chosen))
     }
 
-    /// 候補のクリック（`index` 行目）。開いていて範囲内なら [`accept`](Self::accept) と同じ流れで
-    /// その行を採る。
+    /// A click on a candidate (row `index`). If open and in range, takes that row by the same flow
+    /// as [`accept`](Self::accept).
     pub fn accept_index(&mut self, index: usize) -> Option<Vec<CompletionEffect>> {
         if !self.open {
             return None;
@@ -202,11 +218,12 @@ impl PathCompletionSession {
         Some(self.accept_chosen(&parent, &chosen))
     }
 
-    /// `accept` / `accept_index` の共通部分。`[Hide, SetText(next)]` に続けて、次の階層への
-    /// `on_user_edit` の効果を連結する。
+    /// The part common to `accept` / `accept_index`. Concatenates the effects of `on_user_edit`
+    /// for the next level after `[Hide, SetText(next)]`.
     ///
-    /// `on_user_edit` を呼ぶ前に `open` を畳んでおく——次の階層の親は必ず今の親と違うので
-    /// `on_user_edit` 側でも旧状態を畳むが、`open` を残したままだと `Hide` が二重に出る。
+    /// `open` is cleared before calling `on_user_edit` — the parent of the next level always
+    /// differs from the current one, so `on_user_edit` clears the old state too, but if `open` were
+    /// left set, `Hide` would be emitted twice.
     fn accept_chosen(&mut self, parent: &str, name: &str) -> Vec<CompletionEffect> {
         let next = accept_text(parent, name);
         self.open = false;
@@ -220,8 +237,8 @@ impl PathCompletionSession {
         effects
     }
 
-    /// 候補を閉じる（`Esc`・フォーカス喪失・窓の移動）。開いていれば `Some([Hide])`（取得済みの
-    /// 一覧は残す＝続けて打てばまた絞る）。開いていなければ `None`。
+    /// Closes the candidates (`Esc`, focus loss, moving the window). `Some([Hide])` if open (the
+    /// list already fetched is kept = typing on filters again). `None` if not open.
     pub fn dismiss(&mut self) -> Option<Vec<CompletionEffect>> {
         if !self.open {
             return None;
@@ -232,12 +249,13 @@ impl PathCompletionSession {
         Some(vec![CompletionEffect::Hide])
     }
 
-    /// ダイアログの破棄。開いていれば `Hide`、取得中なら `Cancel`、状態を空にする。
+    /// Dialog destruction. `Hide` if open, `Cancel` if fetching, and the state is emptied.
     pub fn reset(&mut self) -> Vec<CompletionEffect> {
         self.fold()
     }
 
-    /// 表示規則。0 件なら（開いていたときだけ）閉じる。0 件でなければ並べて `Show` を返す。
+    /// The display rule. With 0 matches it closes (only if it was open). Otherwise it lists them
+    /// and returns `Show`.
     fn show(
         &mut self,
         parent_text: &str,
@@ -269,7 +287,7 @@ impl PathCompletionSession {
         }]
     }
 
-    /// 旧状態を畳んで空にする（開いていれば `Hide`、取得中なら `Cancel`）。
+    /// Clears the old state and empties it (`Hide` if open, `Cancel` if fetching).
     fn fold(&mut self) -> Vec<CompletionEffect> {
         let effects = if self.open {
             vec![CompletionEffect::Hide]
@@ -295,7 +313,7 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
-    /// 同じ親への打鍵は列挙を要求し直さない。
+    /// Typing in the same parent does not request the enumeration again.
     #[test]
     fn typing_in_the_same_parent_requests_once() {
         let mut s = PathCompletionSession::default();
@@ -306,7 +324,8 @@ mod tests {
         assert_eq!(s.on_user_edit(r"C:\Wi"), Vec::new());
     }
 
-    /// 親が変わったら古い要求は取り消し、新しい要求を出す。古い親の到着は捨てる。
+    /// When the parent changes, the old request is canceled and a new request is issued. An
+    /// arrival for the old parent is dropped.
     #[test]
     fn listing_for_another_parent_is_dropped() {
         let mut s = PathCompletionSession::default();
@@ -324,7 +343,7 @@ mod tests {
         );
     }
 
-    /// 取得中に打ち進めた入力の partial で絞って表示する。
+    /// Filters and shows by the partial of the input typed further while fetching.
     #[test]
     fn listing_is_filtered_by_the_text_at_arrival() {
         let mut s = PathCompletionSession::default();
@@ -341,12 +360,12 @@ mod tests {
         assert!(s.is_open());
     }
 
-    /// ↑ / ↓ は選択と入力欄の書き換えだけで、列挙は要求しない。範囲端で止まり、閉じていれば
-    /// `None`。
+    /// ↑ / ↓ only select and rewrite the input field, and request no enumeration. They stop at the
+    /// ends of the range, and return `None` when closed.
     #[test]
     fn arrows_select_and_write_without_requesting() {
         let mut s = PathCompletionSession::default();
-        assert_eq!(s.move_selection(true), None, "閉じていれば None");
+        assert_eq!(s.move_selection(true), None, "None when closed");
 
         s.on_user_edit(r"C:\P");
         s.on_listing(
@@ -371,7 +390,7 @@ mod tests {
                 CompletionEffect::SetText(r"C:\ProgramData".to_string())
             ])
         );
-        assert_eq!(s.move_selection(true), Some(Vec::new()), "末尾で止まる");
+        assert_eq!(s.move_selection(true), Some(Vec::new()), "stops at the end");
         assert_eq!(
             s.move_selection(false),
             Some(vec![
@@ -379,14 +398,18 @@ mod tests {
                 CompletionEffect::SetText(r"C:\Program Files".to_string())
             ])
         );
-        assert_eq!(s.move_selection(false), Some(Vec::new()), "先頭で止まる");
+        assert_eq!(
+            s.move_selection(false),
+            Some(Vec::new()),
+            "stops at the start"
+        );
     }
 
-    /// `Tab` は選択行の文字列が入力欄と一致すればそれを、食い違えば先頭を採り、次の階層の
-    /// 列挙を要求する。
+    /// `Tab` takes the selected row if its string matches the input field, the first row if they
+    /// disagree, and requests the enumeration of the next level.
     #[test]
     fn tab_takes_the_selected_row_only_when_the_text_matches_else_the_first() {
-        // 選択行と入力欄が一致 → その行。
+        // The selected row and the input field match → that row.
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
         s.on_listing(
@@ -396,8 +419,8 @@ mod tests {
             true,
         );
         s.move_selection(true);
-        s.move_selection(true); // ProgramData を選択
-        let effects = s.accept(r"C:\ProgramData").expect("開いている");
+        s.move_selection(true); // selects ProgramData
+        let effects = s.accept(r"C:\ProgramData").expect("is open");
         assert_eq!(
             effects,
             vec![
@@ -407,7 +430,7 @@ mod tests {
             ]
         );
 
-        // 選択行と入力欄が食い違う → 先頭を採る。
+        // The selected row and the input field disagree → takes the first.
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
         s.on_listing(
@@ -417,8 +440,8 @@ mod tests {
             true,
         );
         s.move_selection(true);
-        s.move_selection(true); // ProgramData を選択
-        let effects = s.accept(r"C:\Pro").expect("開いている");
+        s.move_selection(true); // selects ProgramData
+        let effects = s.accept(r"C:\Pro").expect("is open");
         assert_eq!(
             effects,
             vec![
@@ -429,8 +452,9 @@ mod tests {
         );
     }
 
-    /// `Esc` は候補だけを閉じる。2 回目（既に閉じている）は `None`（呼び出し側で素通し）。その後
-    /// の打鍵は取得済みの一覧をそのまま使い、要求を出し直さない。
+    /// `Esc` closes only the candidates. The second time (already closed) it returns `None` (the
+    /// caller passes the key through). Keystrokes after that use the list already fetched as it
+    /// is, and do not reissue the request.
     #[test]
     fn esc_closes_only_the_candidates_then_passes_through() {
         let mut s = PathCompletionSession::default();
@@ -448,21 +472,26 @@ mod tests {
                 items: vec![r"C:\Windows".to_string()],
                 selected: None,
             }],
-            "要求を出し直さず、取得済みの一覧で再表示する"
+            "shows again with the list already fetched, without reissuing the request"
         );
     }
 
-    /// 空の（または失敗の）列挙は何も表示せず、同じ親への打鍵で要求し直さない。
+    /// An empty (or failed) enumeration shows nothing, and typing in the same parent does not
+    /// request again.
     #[test]
     fn empty_or_failed_listing_shows_nothing_and_is_not_retried() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\W");
         assert_eq!(s.on_listing(r"C:\", Vec::new(), r"C:\W", true), Vec::new());
         assert!(!s.is_open());
-        assert_eq!(s.on_user_edit(r"C:\Wi"), Vec::new(), "要求し直さない");
+        assert_eq!(
+            s.on_user_edit(r"C:\Wi"),
+            Vec::new(),
+            "does not request again"
+        );
     }
 
-    /// 補完してよい親でなければ何も起きない（列挙を要求しない）。
+    /// Nothing happens unless the parent may be completed (no enumeration is requested).
     #[test]
     fn uncompletable_parents_request_nothing() {
         for text in [
@@ -477,8 +506,10 @@ mod tests {
         }
     }
 
-    /// エイリアスの親（#1461）は、エイリアスを展開する入口のセッションでだけ形で主窓へ頼む
-    /// （展開は主窓側）。`/$ラベル` と `/` 単独は頼まない。展開しない入口（既定）は頼まない。
+    /// An alias parent (#1461) is asked of the main window by its form only in the session of an
+    /// entry point that expands aliases (the expansion is on the main window's side). `/$label`
+    /// and a lone `/` are not asked. An entry point that does not expand (the default) does not
+    /// ask.
     #[test]
     fn alias_parents_are_requested_by_form_only_where_aliases_expand() {
         for (text, parent) in [(r"/proj\s", r"/proj\"), ("~/do", "~/")] {
@@ -489,7 +520,11 @@ mod tests {
                 "{text}"
             );
             let mut s = PathCompletionSession::default();
-            assert_eq!(s.on_user_edit(text), Vec::new(), "宛先ダイアログ: {text}");
+            assert_eq!(
+                s.on_user_edit(text),
+                Vec::new(),
+                "destination dialog: {text}"
+            );
         }
         for text in ["/pro", r"/$USB\x", r"//srv\x"] {
             let mut s = PathCompletionSession::with_location_aliases();
@@ -497,14 +532,14 @@ mod tests {
         }
     }
 
-    /// 確定した後、打鍵で確定直後と同じ綴りへ戻ってくれば、要求を出し直さず取得済みの一覧を
-    /// また表示する。
+    /// After accepting, if keystrokes bring the text back to the same spelling as right after the
+    /// accept, the list already fetched is shown again without reissuing the request.
     #[test]
     fn typing_back_to_the_accepted_text_follows() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\Pro");
         s.on_listing(r"C:\", names(&["ProgramData"]), r"C:\Pro", true);
-        let effects = s.accept(r"C:\ProgramData").expect("開いている");
+        let effects = s.accept(r"C:\ProgramData").expect("is open");
         assert!(effects.contains(&CompletionEffect::Request(r"C:\ProgramData\".to_string())));
 
         let show = s.on_listing(
@@ -515,17 +550,18 @@ mod tests {
         );
         assert!(matches!(&show[0], CompletionEffect::Show { items, .. } if items.len() == 2));
 
-        // 一致なしで候補が閉じる。
+        // With no match, the candidates close.
         assert_eq!(
             s.on_user_edit(r"C:\ProgramData\zz"),
             vec![CompletionEffect::Hide]
         );
-        // 確定時の綴りへ戻ると、また 2 件表示する。
+        // Returning to the spelling at the time of the accept shows the 2 entries again.
         let show_again = s.on_user_edit(r"C:\ProgramData\");
         assert!(matches!(&show_again[0], CompletionEffect::Show { items, .. } if items.len() == 2));
     }
 
-    /// 候補のクリックはその行を採る（選択・入力欄の一致は問わない）。
+    /// A click on a candidate takes that row (whether the selection or the input field matches
+    /// does not matter).
     #[test]
     fn click_accepts_that_row() {
         let mut s = PathCompletionSession::default();
@@ -536,7 +572,7 @@ mod tests {
             r"C:\Pro",
             true,
         );
-        let effects = s.accept_index(1).expect("開いている");
+        let effects = s.accept_index(1).expect("is open");
         assert_eq!(
             effects[..2],
             [
@@ -546,8 +582,9 @@ mod tests {
         );
     }
 
-    /// 取得中に入力欄からフォーカスが離れていたら、届いた一覧で候補を開かない。戻って打てば
-    /// 取得済みの一覧で出す（要求し直さない）。
+    /// If focus left the input field while fetching, the list that arrived does not open the
+    /// candidates. If the user returns and types, they are shown from the list already fetched
+    /// (no new request).
     #[test]
     fn a_listing_arriving_after_focus_left_does_not_open() {
         let mut s = PathCompletionSession::default();
@@ -563,12 +600,12 @@ mod tests {
         );
     }
 
-    /// ダイアログ破棄（`reset`）は取得中の列挙を取り消す。
+    /// Dialog destruction (`reset`) cancels the enumeration being fetched.
     #[test]
     fn reset_cancels_a_pending_listing() {
         let mut s = PathCompletionSession::default();
         s.on_user_edit(r"C:\W");
         assert_eq!(s.reset(), vec![CompletionEffect::Cancel]);
-        assert_eq!(s.reset(), Vec::new(), "既に空なら何もしない");
+        assert_eq!(s.reset(), Vec::new(), "does nothing when already empty");
     }
 }
