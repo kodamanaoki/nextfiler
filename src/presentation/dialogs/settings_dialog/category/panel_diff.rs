@@ -1,13 +1,16 @@
-//! 「外部アプリ > 差分ツール」パネル（#1382）。「差分ツールで比較」が起動するコマンドを決める。
+//! The "External apps > Diff tool" panel (#1382). It decides the command that
+//! "Compare with diff tool" launches.
 //!
-//! 保持するのは実行ファイルのパスではなく**コマンドラインの前置き**で、規約はエディター
-//! （#1490）・ビューアー（#855）と同じ——「参照…」の扱いと入力欄の読み取りは
-//! [`executable_prefix`](super::executable_prefix) を共有する。
+//! What is held is not the path of an executable but the **prefix of a command line**, and the
+//! convention is the same as the editor (#1490) and the viewer (#855) — the handling of
+//! "Browse..." and the reading of the input field are shared through
+//! [`executable_prefix`](super::executable_prefix).
 //!
-//! 入力欄は未設定のとき空のままにする（検出した WinMerge のパスを欄へ書き込まない）。書き込むと
-//! 保存のたびに「明示指定」へ化け、WinMerge を入れ替えても古いパスが残る。検出結果は欄の下の
-//! ラベルに出す。検出は**パネルを作るとき 1 回**だけ（ダイアログを開くたびで足り、
-//! 再描画のたびに走らせない）。
+//! The input field is left empty when unset (the detected WinMerge path is not written into the
+//! field). If it were written, it would turn into an "explicit specification" on every save, and
+//! the old path would remain even after WinMerge is replaced. The detection result is shown in the
+//! label below the field. Detection happens **only once, when the panel is created** (once per
+//! dialog opening is enough; it is not run on every redraw).
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -24,8 +27,8 @@ use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに帯を分ける。2900 番台（2900〜2999）はこのパネル専用
-// （既存パネルは 2800 番台までが使用中）。
+// Control ids are split into a band per panel. The 2900s (2900 to 2999) are dedicated to this
+// panel (the existing panels use up to the 2800s).
 pub const ID_DIFF_DESC_LABEL: i32 = 2900;
 pub const ID_DIFF_COMMAND_LABEL: i32 = 2901;
 pub const ID_DIFF_COMMAND_EDIT: i32 = 2902;
@@ -33,11 +36,12 @@ pub const ID_DIFF_BTN_BROWSE: i32 = 2903;
 pub const ID_DIFF_HINT_LABEL: i32 = 2904;
 pub const ID_DIFF_DETECTED_LABEL: i32 = 2905;
 
-// 行送りは 96dpi 換算で 20px。
+// The line pitch is 20px at 96dpi.
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 60);
 const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 80, 300, 20);
 const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 104, 356, 24);
-// 入力欄の右隣。16 + 356 + 8 = 380（右端は入力欄と揃えて 476）。
+// Right next to the input field. 16 + 356 + 8 = 380 (the right edge is aligned with the input
+// field, at 476).
 const BROWSE: (i32, i32, i32, i32) = (380, 104, 96, 24);
 const HINT_LABEL: (i32, i32, i32, i32) = (16, 136, 460, 20);
 const DETECTED_LABEL: (i32, i32, i32, i32) = (16, 158, 460, 40);
@@ -51,17 +55,19 @@ const ALL_IDS: [i32; 6] = [
     ID_DIFF_DETECTED_LABEL,
 ];
 
-/// 差分ツールカテゴリのパネル。
+/// The panel of the Diff tool category.
 pub struct DiffPanel {
     container: HWND,
     command: HWND,
 }
 
-/// 入力欄の文字列を保存値にする。空白だけなら `None`（`[diff]` ごと書かない）。
+/// Turns the string in the input field into the value to save. If it is only whitespace, `None`
+/// (the whole `[diff]` is not written).
 ///
-/// エディターパネルのように `Some("")` を書き残さないのは、こちらは `[diff]` に値が
-/// `command` 1 つしか無く、`config.diff = None` で旧 config の指定も一緒に消えるため。
-/// `write_to_config` が HWND を要求してテストから呼べないので関数へ出してある。
+/// It does not leave a `Some("")` behind as the editor panel does because `[diff]` here has only
+/// one value, `command`, and `config.diff = None` also erases the old config's setting along with
+/// it. It is split out into a function because `write_to_config` requires an HWND and cannot be
+/// called from a test.
 fn diff_from_input(typed: &str) -> Option<DiffConfig> {
     let typed = typed.trim();
     (!typed.is_empty()).then(|| DiffConfig {
@@ -69,7 +75,7 @@ fn diff_from_input(typed: &str) -> Option<DiffConfig> {
     })
 }
 
-/// 検出結果の説明文。
+/// The description text of the detection result.
 fn detected_text(detected: Option<&std::path::Path>) -> String {
     match detected {
         Some(path) => crate::fl!("settings-diff-detected", path = path.display().to_string()),
@@ -77,7 +83,7 @@ fn detected_text(detected: Option<&std::path::Path>) -> String {
     }
 }
 
-/// 差分ツールパネルのコントロールを生成する。
+/// Creates the controls of the Diff tool panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -107,7 +113,8 @@ pub fn create(
     let command = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(diff.command.as_deref().unwrap_or_default())
-        // ES_AUTOHSCROLL: 長いパス + 引数を横スクロールで入力・表示できるようにする。
+        // ES_AUTOHSCROLL: lets a long path plus arguments be typed and shown with horizontal
+        // scrolling.
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(
             COMMAND_EDIT.0,
@@ -219,7 +226,8 @@ impl SettingsPanel for DiffPanel {
 mod tests {
     use super::*;
 
-    /// 空欄・空白だけの入力は `[diff]` ごと消す（旧 config の指定を残さない）。
+    /// A blank or whitespace-only input erases the whole `[diff]` (the old config's setting is not
+    /// left behind).
     #[test]
     fn blank_command_clears_diff() {
         assert_eq!(diff_from_input(""), None);
@@ -234,7 +242,7 @@ mod tests {
         assert_eq!(config.diff_command(), None);
     }
 
-    /// 入力は前後の空白を落として保存する。
+    /// The input is saved with leading and trailing whitespace dropped.
     #[test]
     fn typed_command_is_trimmed_and_kept() {
         assert_eq!(
@@ -245,7 +253,7 @@ mod tests {
         );
     }
 
-    /// 検出結果の文言は、見つかったときだけパスを含む。
+    /// The detection result text contains the path only when it was found.
     #[test]
     fn detected_text_differs_by_detection() {
         let found = detected_text(Some(std::path::Path::new(r"C:\WinMerge\WinMergeU.exe")));

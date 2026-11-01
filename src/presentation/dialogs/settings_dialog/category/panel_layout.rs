@@ -1,10 +1,10 @@
-//! 「表示 > レイアウト」パネル（#2589）。窓に出す部品（ペイン・ツリー・ツールバー・ステータスバー・
-//! フォルダーバー）の表示を切り替える。
+//! The "View > Layout" panel (#2589). It switches the display of the parts shown in the window
+//! (panes, tree, toolbar, status bar, folder bar).
 //!
-//! #2589 まで「表示」パネル（`panel_display.rs`）にあった 4 つ（2 画面・ツリー・ツールバー・
-//! ステータスバー）に、登録フォルダーのパネルにあったフォルダーバー（#1431）を足した。
-//! すべて `[window]` セクションのキーで、config のキーは変えていない。表示メニューの切替と
-//! 同じ値を書く。
+//! To the four that were in the "View" panel (`panel_display.rs`) until #2589 (dual pane, tree,
+//! toolbar, status bar), it adds the folder bar (#1431) that was in the Bookmarks panel. All are
+//! keys of the `[window]` section, and the config keys are unchanged. They write the same values
+//! as the View menu's toggles.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -18,26 +18,30 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// 400 番台は「表示」パネルから id の値ごと引き継いだ（空き番は詰め直さない）。フォルダーバーは
-// 「登録フォルダー」パネルの 708 を使い回さず、このパネルの 3600 番台から取った。
+// The 400s were taken over from the "View" panel along with the id values (the vacant numbers are
+// not renumbered). The folder bar does not reuse the Bookmarks panel's 708 and was taken from this
+// panel's 3600s.
 pub const ID_CHECK_DUAL_PANE: i32 = 400;
 pub const ID_CHECK_TREE_VIEW: i32 = 401;
 pub const ID_CHECK_TOOLBAR: i32 = 410;
 pub const ID_CHECK_STATUS_BAR: i32 = 411;
 pub const ID_CHECK_FOLDER_BAR: i32 = 3600;
 
-// 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
-// 見る**（座標を両方へ書くと、行を足した人が片方だけ直して DPI 変更でパネルが崩れる。#1505）。
+// The row rectangles (96dpi-based, `(x, y, width, height)`). **`create` and `reposition` look only
+// at this table** (if the coordinates were written in both, whoever adds a row would fix only one
+// of them and the panel would break on a DPI change; #1505).
 const ROW_DUAL_PANE: (i32, i32, i32, i32) = (16, 16, 300, 24);
 const ROW_TREE_VIEW: (i32, i32, i32, i32) = (16, 48, 300, 24);
 const ROW_TOOLBAR: (i32, i32, i32, i32) = (16, 80, 300, 24);
 const ROW_STATUS_BAR: (i32, i32, i32, i32) = (16, 112, 300, 24);
 const ROW_FOLDER_BAR: (i32, i32, i32, i32) = (16, 144, 300, 24);
 
-/// 生成順に並べた行の矩形。`reposition` が [`LayoutPanel::controls_in_row_order`] と
-/// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
+/// The row rectangles in creation order. `reposition` pairs them with
+/// [`LayoutPanel::controls_in_row_order`] as an **array of the same length**, so growing only one
+/// of them does not compile.
 ///
-/// 件数は `LAYOUT_IDS` とも突き合わせる（`the_rows_stack_without_overlapping_inside_the_panel`）。
+/// The count is also checked against `LAYOUT_IDS`
+/// (`the_rows_stack_without_overlapping_inside_the_panel`).
 const ROWS: [(i32, i32, i32, i32); 5] = [
     ROW_DUAL_PANE,
     ROW_TREE_VIEW,
@@ -52,8 +56,8 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
-/// システム既定の見た目のまま残る）。
+/// The targets of font application. Labels are included too (if they were not, the dialog's font
+/// would not be applied and they would keep the system default look).
 const LAYOUT_IDS: [i32; ROWS.len()] = [
     ID_CHECK_DUAL_PANE,
     ID_CHECK_TREE_VIEW,
@@ -62,8 +66,8 @@ const LAYOUT_IDS: [i32; ROWS.len()] = [
     ID_CHECK_FOLDER_BAR,
 ];
 
-/// レイアウトカテゴリのパネル。2 画面 / ツリー / ツールバー / ステータスバー / フォルダーバーの
-/// 表示のチェックボックスを保持する。
+/// The panel of the Layout category. It holds the check boxes for showing the dual pane / tree /
+/// toolbar / status bar / folder bar.
 pub struct LayoutPanel {
     container: HWND,
     dual_pane: HWND,
@@ -73,7 +77,7 @@ pub struct LayoutPanel {
     folder_bar: HWND,
 }
 
-/// レイアウトパネルのコントロールを生成する。
+/// Creates the controls of the Layout panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -82,8 +86,9 @@ pub fn create(
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
 
-    // 生成順がそのまま Tab 順（メインループに `IsDialogMessage` が無く、順序は z オーダー）。
-    // 既定は `WindowConfig::default` から埋まるので、フィールドの無い旧 config もそれに従う。
+    // The creation order is the Tab order as it is (the main loop has no `IsDialogMessage`, and the
+    // order is the z-order). The defaults are filled from `WindowConfig::default`, so an old config
+    // without the field follows it too.
     let make = |text: String, row: (i32, i32, i32, i32), id: i32, on: bool| {
         let hwnd = ControlBuilder::new(parent, dpi)
             .class(w!("BUTTON"))
@@ -111,7 +116,7 @@ pub fn create(
         ID_CHECK_TREE_VIEW,
         config.window.show_tree_view,
     )?;
-    // ツールバー / ステータスバーの表示（#1505）。表示メニューのトグルと同じ値を書く。
+    // Showing the toolbar / status bar (#1505). It writes the same value as the View menu's toggle.
     let toolbar = make(
         crate::fl!("settings-display-toolbar"),
         ROW_TOOLBAR,
@@ -124,7 +129,7 @@ pub fn create(
         ID_CHECK_STATUS_BAR,
         config.window.show_status_bar,
     )?;
-    // フォルダーバー（#1431）。#2589 まで「登録フォルダー」パネルにあった。
+    // The folder bar (#1431). It was in the Bookmarks panel until #2589.
     let folder_bar = make(
         crate::fl!("settings-bookmark-show-folder-bar"),
         ROW_FOLDER_BAR,
@@ -145,10 +150,10 @@ pub fn create(
 }
 
 impl LayoutPanel {
-    /// `ROWS` と 1:1 で対応する、生成順のコントロール。
+    /// The controls in creation order, corresponding 1:1 to `ROWS`.
     ///
-    /// 長さを `ROWS` と同じに固定してあるので、行を足して片方だけ直すとコンパイルが
-    /// 通らない（`zip` で組むと末尾が黙って落ちる）。
+    /// The length is fixed to be the same as `ROWS`, so adding a row and fixing only one of them
+    /// does not compile (if built with `zip`, the tail would be silently dropped).
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
             self.dual_pane,
@@ -176,16 +181,18 @@ impl SettingsPanel for LayoutPanel {
         config.window.show_tree_view = Self::is_checked(self.tree_view);
         config.window.show_toolbar = Self::is_checked(self.toolbar);
         config.window.show_status_bar = Self::is_checked(self.status_bar);
-        // 初期値はディスク上の config。表示メニューの切替（`IDM_VIEW_FOLDER_BAR`）がその場で
-        // config を保存するので、ここで無条件に書いても窓の今の表示状態を古い値へ戻さない。
+        // The initial value is the config on disk. The View menu's toggle (`IDM_VIEW_FOLDER_BAR`)
+        // saves the config on the spot, so writing unconditionally here does not revert the
+        // window's current display state to an old value.
         config.window.show_folder_bar = Self::is_checked(self.folder_bar);
     }
 
     fn reposition(&self, dpi: u32) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
         unsafe {
-            // 座標は `create` と同じ表（`ROWS`）から引く。ここへ数値を書き写すと、行を足した
-            // 人が片方だけ直して DPI 変更でパネルが崩れる（#1505 のレビュー指摘）。
+            // The coordinates are taken from the same table as `create` (`ROWS`). If the numbers
+            // were copied here, whoever adds a row would fix only one of them and the panel would
+            // break on a DPI change (a review finding of #1505).
             for (hwnd, r) in self.controls_in_row_order().into_iter().zip(ROWS) {
                 let _ = SetWindowPos(
                     hwnd,
@@ -210,11 +217,13 @@ mod tests {
     use super::*;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// 行が重ならず、生成順どおりに上から下へ積まれ、パネルの中に収まること（#1505）。
+    /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
+    /// the panel (#1505).
     ///
-    /// 生成順はそのまま Tab 順（メインループに `IsDialogMessage` が無く、順序は z オーダー）
-    /// なので、**y が単調増加でないと Tab が画面を上下に飛ぶ**。件数を `LAYOUT_IDS` と
-    /// 突き合わせるので、コントロールを足して `ROWS` へ載せ忘れても落ちる。
+    /// The creation order is the Tab order as it is (the main loop has no `IsDialogMessage`, and
+    /// the order is the z-order), so **unless y increases monotonically, Tab jumps up and down the
+    /// screen**. The count is checked against `LAYOUT_IDS`, so it also fails when a control is
+    /// added but forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
@@ -222,63 +231,65 @@ mod tests {
         assert_eq!(
             ROWS.len(),
             LAYOUT_IDS.len(),
-            "行の表とフォント適用の対象が食い違っている（コントロールを足して片方へ載せ忘れた）"
+            "the row table and the font targets disagree (a control was added but left out of one)"
         );
 
         let mut previous_bottom = 0;
         for (index, &(x, y, width, height)) in ROWS.iter().enumerate() {
-            assert_eq!(x, 16, "行 {index}: 左端は揃える");
-            assert!(width > 0 && height > 0, "行 {index}: 大きさが 0");
+            assert_eq!(x, 16, "row {index}: the left edge must be aligned");
+            assert!(width > 0 && height > 0, "row {index}: the size is 0");
             assert!(
                 y >= previous_bottom,
-                "行 {index}: y={y} が直前の行の下端 {previous_bottom} と重なる（生成順＝Tab 順なので、\
-                 差し込んだら以降を下げること）"
+                "row {index}: y={y} overlaps the bottom edge {previous_bottom} of the previous row \
+                 (creation order = Tab order, so when inserting, move the following ones down)"
             );
             previous_bottom = y + height;
         }
         assert!(
             previous_bottom <= BUTTON_AREA_TOP,
-            "最下端 {previous_bottom} がパネルの高さ {BUTTON_AREA_TOP} を超えている"
+            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
         );
     }
 
-    /// パネル内のコントロールが Tab 巡回に入り、チェックボックスは 1 つずつ群を閉じる（#1681）。
+    /// The controls in the panel take part in the Tab cycle, and each check box closes its own
+    /// group (#1681).
     ///
-    /// 測るのは `IsDialogMessageW` が Tab / 矢印キーの行き先を決めるのに使うのと同じ 2 関数。
-    /// パネルは入れ物（`WS_EX_CONTROLPARENT`）の中にあるので、**群の判定が入れ物越しでも
-    /// 効くこと**まで一緒に確かめている。
+    /// What is measured is the same 2 functions that `IsDialogMessageW` uses to decide where Tab /
+    /// the arrow keys go. The panel sits inside a container (`WS_EX_CONTROLPARENT`), so this also
+    /// checks that **the group determination works across the container**.
     #[test]
     fn the_checkboxes_are_reachable_by_tab_and_each_closes_its_group() {
         let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("レイアウトパネルを作れない");
+            .expect("cannot create the layout panel");
 
         let dual = host.control(ID_CHECK_DUAL_PANE);
         assert_eq!(
             host.next_tab_item(host.start()),
             dual,
-            "パネル先頭のチェックボックスへ Tab が届かない"
+            "Tab does not reach the first check box of the panel"
         );
         assert_eq!(
             host.next_tab_item(dual),
             host.control(ID_CHECK_TREE_VIEW),
-            "Tab が次のチェックボックスへ進まない"
+            "Tab does not advance to the next check box"
         );
 
-        // 1 コントロール 1 群。**STATIC も群の一員になる**（`GetNextDlgGroupItem` は
-        // `WS_TABSTOP` を見ない）ので、閉じていないと矢印キーが隣へ着地する（#1697）。
+        // One control per group. **A STATIC also becomes a member of a group**
+        // (`GetNextDlgGroupItem` does not look at `WS_TABSTOP`), so unless it is closed, the arrow
+        // keys land on the neighbor (#1697).
         for id in LAYOUT_IDS {
             let hwnd = host.control(id);
             assert_eq!(
                 host.next_group_item(hwnd),
                 hwnd,
-                "id={id} のチェックボックスの群が隣まで伸びている"
+                "the group of the check box id={id} extends to the neighbor"
             );
         }
     }
 
-    /// 初期状態は config を映し、書き戻しで 5 つとも `[window]` へ届く（フォルダーバーは
-    /// 登録フォルダーのパネルから移したので、ここで落ちると保存されなくなる）。
+    /// The initial state mirrors the config, and a write-back delivers all five to `[window]` (the
+    /// folder bar was moved from the Bookmarks panel, so if this fails it stops being saved).
     #[test]
     fn the_panel_round_trips_all_five_window_flags() {
         let host = PanelHost::visible();
@@ -289,7 +300,7 @@ mod tests {
         config.window.show_status_bar = true;
         config.window.show_folder_bar = true;
         let panel = create(host.container(), HFONT::default(), 96, &config)
-            .expect("レイアウトパネルを作れない");
+            .expect("cannot create the layout panel");
 
         let state = LAYOUT_IDS.map(|id| LayoutPanel::is_checked(host.control(id)));
         assert_eq!(state, [false, true, false, true, true]);

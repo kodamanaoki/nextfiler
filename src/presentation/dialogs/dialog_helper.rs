@@ -15,10 +15,12 @@ pub const BUTTON_HEIGHT: i32 = 30;
 pub const BUTTON_GAP: i32 = 12;
 pub const MARGIN_RIGHT: i32 = 12;
 
-/// 左上 `origin`・大きさ `width`×`height` の窓を、`work` の内側へ収まるよう寄せた左上（#1537）。
+/// The top-left of a window with top-left `origin` and size `width`×`height`, shifted to fit inside
+/// `work` (#1537).
 ///
-/// 収まっているなら動かさない。`work` より大きい窓は**左上を揃える**——下端や右端を揃えると
-/// タイトルバーが画面外に出て、掴んで動かすこともできなくなるため。
+/// If it already fits it is not moved. A window larger than `work` **aligns its top-left** — if the
+/// bottom or right edge were aligned instead, the title bar would go off screen and the window
+/// could not be grabbed and moved.
 fn fit_into_work_area(origin: (i32, i32), width: i32, height: i32, work: &RECT) -> (i32, i32) {
     let (x, y) = origin;
     (
@@ -27,19 +29,22 @@ fn fit_into_work_area(origin: (i32, i32), width: i32, height: i32, work: &RECT) 
     )
 }
 
-/// 作成に使うスタイル。**テストでは画面に出さず、最前面にも置かない**（#2682）。
+/// The styles used for creation. **In tests the window is neither shown on screen nor placed
+/// topmost** (#2682).
 ///
-/// `cargo test` はバックグラウンドで回すもので、利用者の画面に窓を出してはいけない。テストは
-/// 親無し（`HWND::default()`）で開くことが多く、親の矩形が無いと [`DialogHelper::center_in_parent`]
-/// は原点中心の位置を返すため、`WS_VISIBLE` の窓は画面左上に 1/4 だけ見える（実測: 完了時
-/// アクションのカウントダウンがフル実行 1 回で 10 回、`WS_EX_TOPMOST` 付きで出ていた）。個々の
-/// テストに外させるのでなく、ダイアログの作成が通るここで落とす。
+/// `cargo test` runs in the background and must not put windows on the user's screen. Tests often
+/// open a dialog without a parent (`HWND::default()`), and without a parent rectangle
+/// [`DialogHelper::center_in_parent`] returns a position centered on the origin, so a `WS_VISIBLE`
+/// window shows only a quarter of itself at the top-left of the screen (measured: the countdown of
+/// the completion action appeared 10 times in one full run, with `WS_EX_TOPMOST`). Instead of
+/// making each test drop the flags, they are dropped here, where dialog creation passes through.
 ///
-/// 効くのは**作成時のスタイルだけ**。作成後に `ShowWindow` / `SWP_SHOWWINDOW` で出す経路（進捗
-/// ダイアログの `reveal` など）はここを通らないので、生きた窓へそれを呼ぶテストは画面に出る。
-/// また不可視で作ると、作成時の表示と活性化（`WM_SHOWWINDOW` / `WM_ACTIVATE` / `WM_SETFOCUS`）は
-/// 起きない——送ったメッセージや `EnableWindow` の処理は変わらないが、活性化に頼る経路をテストする
-/// なら製品と同じ状態ではない。
+/// Only the **creation-time styles** are affected. Routes that show the window after creation with
+/// `ShowWindow` / `SWP_SHOWWINDOW` (such as `reveal` of the progress dialog) do not pass through
+/// here, so a test that calls them on a live window does appear on screen. Also, when the window is
+/// created invisible, the show and activation at creation (`WM_SHOWWINDOW` / `WM_ACTIVATE` /
+/// `WM_SETFOCUS`) do not happen — the handling of sent messages and `EnableWindow` does not change,
+/// but a test of a route that relies on activation is not in the same state as the product.
 #[cfg(test)]
 fn creation_styles(
     style: WINDOW_STYLE,
@@ -74,17 +79,18 @@ pub struct WindowCreateParams<'a> {
     pub wnd_proc:
         unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> windows::Win32::Foundation::LRESULT,
     pub state_ptr: *mut core::ffi::c_void,
-    /// DPIスケーリング対応のウィンドウサイズ計算に使用するDPI。
-    /// 0の場合はDPI非対応の `AdjustWindowRectEx` を使用する（後方互換）。
+    /// The DPI used for the DPI-aware window size calculation.
+    /// If 0, the non-DPI-aware `AdjustWindowRectEx` is used (backward compatibility).
     pub dpi: u32,
 }
 
 impl DialogHelper {
-    /// 親ウィンドウの中央に配置するための座標を計算する。
+    /// Calculates the coordinates for centering on the parent window.
     ///
-    /// 中央に置いた結果が**親のモニターの作業領域からはみ出すなら内側へ寄せる**（#1537）。
-    /// 親より背の高いダイアログ（設定ダイアログから開くユーザーコマンドの編集ダイアログ等）を
-    /// そのまま中央に置くと上端が画面外へ出て、タイトルバーを掴めなくなる。
+    /// If the centered result **sticks out of the work area of the parent's monitor, it is shifted
+    /// inward** (#1537). A dialog taller than its parent (such as the user-command edit dialog
+    /// opened from the settings dialog), if simply centered, has its top edge go off screen and
+    /// the title bar can no longer be grabbed.
     pub fn center_in_parent(parent: HWND, width: i32, height: i32) -> (i32, i32) {
         let mut rect = RECT::default();
         let has_parent_rect = unsafe { GetWindowRect(parent, &mut rect) }.is_ok();
@@ -95,7 +101,8 @@ impl DialogHelper {
             rect.left + (p_width - width) / 2,
             rect.top + (p_height - height) / 2,
         );
-        // 親が無い（矩形が取れない）ときは従来どおり。どのモニターへ寄せるかの手掛かりが無い。
+        // With no parent (no rectangle available) it is as before. There is no clue for which
+        // monitor to shift toward.
         if !has_parent_rect {
             return centered;
         }
@@ -105,7 +112,7 @@ impl DialogHelper {
         }
     }
 
-    /// `window` のあるモニターの作業領域（スクリーン座標）。
+    /// The work area (in screen coordinates) of the monitor that `window` is on.
     fn work_area_of(window: HWND) -> Option<RECT> {
         use windows::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -123,8 +130,8 @@ impl DialogHelper {
         }
     }
 
-    /// ウィンドウのスタイルと拡張スタイルに基づいて、クライアント領域を確保するためのウィンドウサイズを計算する。
-    /// `dpi` が 0 の場合は DPI 非対応の `AdjustWindowRectEx` を使用する。
+    /// Calculates, from the window style and extended style, the window size that secures the
+    /// client area. If `dpi` is 0, the non-DPI-aware `AdjustWindowRectEx` is used.
     pub fn calculate_window_size(
         client_width: i32,
         client_height: i32,
@@ -148,7 +155,7 @@ impl DialogHelper {
         (rect.right - rect.left, rect.bottom - rect.top)
     }
 
-    /// ダイアログウィンドウを登録して作成する
+    /// Registers and creates the dialog window.
     pub fn register_and_create_window(params: WindowCreateParams) -> anyhow::Result<HWND> {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -178,11 +185,12 @@ impl DialogHelper {
                 hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
                     (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
                 ),
-                // タイトルバーのアプリアイコン（#2193）。`WNDCLASSW` に `hIconSm` は無いが、
-                // `hIcon` がリソース由来（`LR_SHARED`）なら OS が同じリソースから小アイコンを
-                // 探す。クラスは最初のダイアログで 1 回だけ登録されるので、ここはシステム DPI
-                // の大きさ。ダイアログ自身の DPI への付け直しは生成直後の `apply_app_icon`。
-                // 引けなければ NULL＝OS 既定のアプリケーションアイコン。
+                // The app icon of the title bar (#2193). `WNDCLASSW` has no `hIconSm`, but if
+                // `hIcon` comes from a resource (`LR_SHARED`), the OS looks up the small icon
+                // from the same resource. The class is registered only once, at the first
+                // dialog, so this is the system DPI size. Re-applying at the dialog's own DPI is
+                // `apply_app_icon` right after creation. If it cannot be loaded, NULL = the OS
+                // default application icon.
                 hIcon: crate::presentation::icon_helper::app_icon(GetSystemMetrics(SM_CXICON))
                     .unwrap_or_default(),
                 ..Default::default()
@@ -223,9 +231,10 @@ impl DialogHelper {
                 ))
             })?;
 
-            // クラスのアイコンはシステム DPI の大きさ。副モニター（別 DPI）で開くダイアログの
-            // タイトルバーではぼけるので、主窓と同じくダイアログの DPI で付け直す（#2193）。
-            // `dpi == 0` は DPI 非対応の旧経路なのでクラスのアイコンのまま。
+            // The class icon is the system DPI size. It would look blurry in the title bar of a
+            // dialog opened on a secondary monitor (a different DPI), so, as for the main window,
+            // it is re-applied at the dialog's DPI (#2193). `dpi == 0` is the old non-DPI-aware
+            // route, so the class icon stays.
             if params.dpi > 0 {
                 crate::presentation::icon_helper::apply_app_icon(hwnd, params.dpi);
             }
@@ -234,13 +243,14 @@ impl DialogHelper {
         }
     }
 
-    /// 親ウィンドウの状態を復帰させてダイアログを閉じる
+    /// Restores the state of the parent window and closes the dialog.
     ///
-    /// 復帰させるのは**この 1 枚が最後だったときだけ**（#1973）。外側のモーダルがまだ同じ親を
-    /// 押さえていれば親は無効のまま——判断は [`modal_parent::release`] が持つ。
+    /// The parent is restored **only when this one was the last** (#1973). If an outer modal still
+    /// holds the same parent, the parent stays disabled — the decision belongs to
+    /// [`modal_parent::release`].
     ///
-    /// 順序は「戻してから壊す」で固定する。無効なオーナーを残したまま `DestroyWindow` すると、
-    /// 活性化が親ではなく他アプリのウィンドウへ飛ぶ。
+    /// The order is fixed as "restore, then destroy". If `DestroyWindow` is called while a disabled
+    /// owner is left, activation jumps to a window of another application instead of the parent.
     pub fn restore_parent_and_close(window: HWND) {
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
         use windows::Win32::UI::WindowsAndMessaging::GetParent;
@@ -248,7 +258,8 @@ impl DialogHelper {
         unsafe {
             let parent = GetParent(window);
             if let Ok(p) = parent {
-                // 戻り値は「親へフォーカスを移してよいか」。まだ無効なら移さない。
+                // The return value is "whether the focus may move to the parent". If it is still
+                // disabled, the focus is not moved.
                 if modal_parent::release(p, window) {
                     let _ = SetFocus(Some(p));
                 }
@@ -257,12 +268,12 @@ impl DialogHelper {
         }
     }
 
-    /// システムアイコンを表示するSTATICコントロールを作成する
+    /// Creates a STATIC control that shows a system icon.
     ///
-    /// `icon_id` には `IDI_WARNING` / `IDI_QUESTION` 等のシステムアイコン識別子を渡す。
-    /// コントロールはダイアログの左上（x=12, y=12 を dpi スケール済み）に配置される。
-    /// アイコンサイズは `GetSystemMetricsForDpi(SM_CXICON, dpi)` に基づく。
-    /// 戻り値は (コントロールHWND, アイコンサイズpx)。
+    /// Pass a system icon identifier such as `IDI_WARNING` / `IDI_QUESTION` as `icon_id`.
+    /// The control is placed at the top-left of the dialog (x=12, y=12, already scaled by dpi).
+    /// The icon size is based on `GetSystemMetricsForDpi(SM_CXICON, dpi)`.
+    /// Returns (control HWND, icon size in px).
     pub fn create_icon_control(
         window: HWND,
         icon_id: PCWSTR,
@@ -280,10 +291,11 @@ impl DialogHelper {
             let icon_size = GetSystemMetricsForDpi(SM_CXICON, dpi);
             let pos = 12 * dpi as i32 / 96;
 
-            // LoadImageW でアイコンを現在のモニターの DPI に合わせた明示的なサイズで読み込む。
-            // LoadIconW はシステム DPI（プライマリモニター）固定のサイズを返すため、
-            // マルチモニター環境で DPI が異なるとアイコンサイズがレイアウトと一致しない。
-            // LR_SHARED でシステムアイコンをロード（サイズはシステムデフォルト）
+            // LoadImageW loads the icon at an explicit size matched to the DPI of the current
+            // monitor. LoadIconW returns a size fixed to the system DPI (the primary monitor), so
+            // with different DPIs in a multi-monitor environment the icon size does not match
+            // the layout.
+            // Load the system icon with LR_SHARED (the size is the system default)
             let shared_handle =
                 LoadImageW(None, icon_id, IMAGE_ICON, 0, 0, LR_SHARED).map_err(|e| {
                     anyhow::anyhow!(crate::fl!(
@@ -291,7 +303,8 @@ impl DialogHelper {
                         message = e.to_string()
                     ))
                 })?;
-            // CopyImage で指定サイズにリサイズ（LR_COPYDELETEORG で元ハンドルを解放）
+            // Resize to the specified size with CopyImage (LR_COPYDELETEORG releases the original
+            // handle)
             let icon_handle = CopyImage(
                 shared_handle,
                 IMAGE_ICON,
@@ -318,33 +331,37 @@ impl DialogHelper {
         }
     }
 
-    /// ダイアログ幅とボタン数から右揃えのボタンX座標リストを計算する
+    /// Calculates the list of X coordinates of right-aligned buttons from the dialog width and the
+    /// number of buttons.
     ///
-    /// 戻り値は左端ボタンから順に各ボタンの左上X座標を格納したVec。
-    /// ボタン幅・ギャップ・右マージンは `dpi` でスケーリングされる（96 を渡すとスケーリングなし）。
+    /// Returns a Vec that holds the top-left X coordinate of each button, starting from the
+    /// leftmost button. The button width, gap and right margin are scaled by `dpi` (passing 96
+    /// means no scaling).
     pub fn calc_right_aligned_buttons(dialog_width: i32, button_count: i32, dpi: u32) -> Vec<i32> {
         let s = |v: i32| v * dpi as i32 / 96;
         (0..button_count)
             .map(|i| {
-                let k = button_count - i; // 右端からの順位（1=最右）
+                let k = button_count - i; // rank from the right edge (1 = rightmost)
                 dialog_width - s(MARGIN_RIGHT) - k * s(BUTTON_WIDTH) - (k - 1) * s(BUTTON_GAP)
             })
             .collect()
     }
 
-    /// OK/Cancelボタンを作成する
+    /// Creates the OK/Cancel buttons.
     ///
-    /// ボタン幅・高さは `dpi` でスケーリングされる（96 を渡すとスケーリングなし）。
+    /// The button width and height are scaled by `dpi` (passing 96 means no scaling).
     ///
-    /// 両ボタンは Tab 巡回に入る。`IsDialogMessageW`（`run_modal_loop`）の巡回は
-    /// `GetNextDlgTabItem` が拾うコントロール＝ `WS_TABSTOP` を持つものだけを対象にするため、
-    /// 落ちるとキーボードだけで確定／取り消しを選べなくなる（#1665）。ビットは
-    /// [`ControlBuilder`](super::control_builder::ControlBuilder) がクラスから付ける（#1682）。
+    /// Both buttons take part in the Tab cycle. The cycling of `IsDialogMessageW`
+    /// (`run_modal_loop`) only covers the controls that `GetNextDlgTabItem` picks up, i.e. those
+    /// with `WS_TABSTOP`, so if the bit is lost the keyboard alone can no longer choose
+    /// confirm/cancel (#1665). The bit is set from the class by
+    /// [`ControlBuilder`](super::control_builder::ControlBuilder) (#1682).
     ///
-    /// 矢印キーでは 2 つが 1 つの群として行き来する（キャンセルが
-    /// [`GroupMember::Button`](super::control_builder::GroupMember::Button) を宣言している）。
-    /// **OK 側が群を閉じることには別の役目もある**——ラジオ群がダイアログの末尾に来る形では、
-    /// ここで閉じないと群がその手前のコンテナを越えて OK まで伸びる（#1697 の実測）。
+    /// With the arrow keys the two move back and forth as one group (Cancel declares
+    /// [`GroupMember::Button`](super::control_builder::GroupMember::Button)).
+    /// **The OK side closing the group has another role too** — when a radio group comes at the end
+    /// of the dialog, unless it is closed here the group extends past the container before it all
+    /// the way to OK (measured in #1697).
     pub fn create_ok_cancel_buttons(
         window: HWND,
         ok_x: i32,
@@ -384,7 +401,7 @@ impl DialogHelper {
         Ok(())
     }
 
-    /// WM_CREATE時に状態ポインタを保存する
+    /// Stores the state pointer at WM_CREATE.
     pub fn store_state_ptr(window: HWND, lparam: LPARAM) -> *const core::ffi::c_void {
         use windows::Win32::UI::WindowsAndMessaging::{
             CREATESTRUCTW, GWLP_USERDATA, SetWindowLongPtrW,
@@ -397,21 +414,21 @@ impl DialogHelper {
         }
     }
 
-    /// ウィンドウから状態ポインタを取得する
+    /// Gets the state pointer from the window.
     pub fn get_state_ptr<T>(window: HWND) -> *const std::cell::RefCell<T> {
         use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const std::cell::RefCell<T> }
     }
 
-    /// 状態ポインタを 0 にクリアする。
+    /// Clears the state pointer to 0.
     ///
-    /// 非モーダルダイアログを `WM_DESTROY` で解放した後に呼び、`GWLP_USERDATA` に
-    /// 解放済みポインタが残らないようにする。後続の `WM_NCDESTROY` は 0 を読んで
-    /// null チェックで弾かれるため、解放済みメモリに触れない。
+    /// Call this after freeing a modeless dialog at `WM_DESTROY`, so that no freed pointer is left
+    /// in `GWLP_USERDATA`. The following `WM_NCDESTROY` reads 0 and is rejected by the null check,
+    /// so it does not touch freed memory.
     ///
-    /// 状態を借用中のハンドラーの中で窓が壊れた場合は、解放はそのフレームの末尾
-    /// （`handler::finish_destroy`）で `WM_NCDESTROY` の後に起こり、ここは空振りする
-    /// （窓がもう無いので、読む者も残っていない）。
+    /// If the window is destroyed inside a handler that is borrowing the state, the freeing happens
+    /// at the end of that frame (`handler::finish_destroy`), after `WM_NCDESTROY`, and this is a
+    /// no-op (the window is already gone, so no reader is left).
     pub fn clear_state_ptr(window: HWND) {
         use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, SetWindowLongPtrW};
         unsafe {
@@ -419,37 +436,39 @@ impl DialogHelper {
         }
     }
 
-    /// モーダルメッセージループを実行する
+    /// Runs the modal message loop.
     ///
-    /// 親の無効化は**押さえているダイアログの集合**で持つ（#1973）。重なった状態で内側が
-    /// 抜けても、外側がまだ押さえていれば親は無効のまま。
+    /// The disabling of the parent is kept as a **set of the dialogs holding it** (#1973). Even if
+    /// the inner one leaves while they are stacked, the parent stays disabled as long as the outer
+    /// one still holds it.
     pub fn run_modal_loop(parent: HWND, handle: HWND) {
         unsafe {
-            // 親ウィンドウを無効化（最初の 1 枚のときだけ実際に無効化される）
+            // Disable the parent window (it is actually disabled only for the first one)
             modal_parent::hold(parent, handle);
 
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
-                // IsDialogMessage でTAB/Shift+TABフォーカス移動・ESC・Enterを処理する
+                // IsDialogMessage handles TAB/Shift+TAB focus movement, ESC and Enter
                 if !IsDialogMessageW(handle, &message).as_bool() {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }
 
-                // ウィンドウが破棄されたらループを抜ける
+                // Leave the loop once the window is destroyed
                 if !IsWindow(Some(handle)).as_bool() {
                     break;
                 }
             }
 
-            // `restore_parent_and_close` を通らずに閉じた経路（親ごと壊れる `WM_CLOSE`・
-            // 自前の `DestroyWindow`）のための後始末。通っていれば同じダイアログの 2 度目
-            // なので、集合にもう居らず何も起きない。
+            // Cleanup for the routes that closed without passing through
+            // `restore_parent_and_close` (a `WM_CLOSE` that breaks together with the parent, a
+            // `DestroyWindow` of its own). If it did pass through, this is the second time for the
+            // same dialog, so it is no longer in the set and nothing happens.
             let _ = modal_parent::release(parent, handle);
         }
     }
 
-    /// 指定したコントロールID群にフォントを適用する
+    /// Applies the font to the specified group of control IDs.
     pub fn apply_font_to_controls(hwnd: HWND, ids: &[i32], h_font: HFONT) {
         use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
 
@@ -467,18 +486,18 @@ impl DialogHelper {
         }
     }
 
-    /// 指定 DPI に対応したダイアログ用フォントを生成する（タイプランプ Body 14px）。
+    /// Creates the dialog font for the specified DPI (type ramp Body 14px).
     ///
-    /// ユーザー設定のフォントは尊重せず、タイプランプの既定
-    /// （Segoe UI Variable Text / 欠如時 Segoe UI）を用いる（従来の挙動を踏襲）。
-    /// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+    /// The user-configured font is not honored; the type ramp default (Segoe UI Variable Text, or
+    /// Segoe UI when it is missing) is used (following the previous behavior). The caller is
+    /// responsible for releasing the font with `DeleteObject` when it is no longer needed.
     pub fn create_dialog_font(dpi: u32) -> Option<HFONT> {
         use crate::presentation::theme::{TextStyle, typography};
         let font = typography::create_font(TextStyle::Body, dpi, None, None);
         if font.is_invalid() { None } else { Some(font) }
     }
 
-    /// エラーメッセージボックスを表示する
+    /// Shows an error message box.
     pub fn show_error_message(parent: HWND, title: &str, message: &str) {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -496,11 +515,11 @@ impl DialogHelper {
         }
     }
 
-    /// 完了メッセージボックスを表示する。
+    /// Shows a completion message box.
     ///
-    /// [`show_error_message`](Self::show_error_message) と分けてあるのは、あちらが
-    /// `MB_ICONERROR` を出すため——成功の知らせにエラーのアイコンが付くと、読む前に
-    /// 「失敗した」と伝わってしまう。
+    /// It is separate from [`show_error_message`](Self::show_error_message) because that one shows
+    /// `MB_ICONERROR` — if a success notice carried the error icon, it would say "it failed"
+    /// before it is even read.
     pub fn show_info_message(parent: HWND, title: &str, message: &str) {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
@@ -518,11 +537,12 @@ impl DialogHelper {
         }
     }
 
-    /// はい／いいえの確認メッセージボックスを表示する。「はい」が押されたら true。
+    /// Shows a Yes/No confirmation message box. Returns true if "Yes" is pressed.
     ///
-    /// TOFU の受理（未知のホスト鍵・証明書）や、保存済み接続の削除のような**元に戻せない
-    /// 操作**の直前に使う。既定は「いいえ」側にしない（`MB_DEFBUTTON2` は指定しない）——
-    /// 既存の TOFU 確認と挙動を揃えるため。
+    /// Use it right before an **operation that cannot be undone**, such as accepting a TOFU (an
+    /// unknown host key or certificate) or deleting a saved connection. The default is not on the
+    /// "No" side (`MB_DEFBUTTON2` is not specified) — to match the behavior of the existing TOFU
+    /// confirmation.
     pub fn confirm_yes_no(parent: HWND, title: &str, message: &str) -> bool {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -543,7 +563,7 @@ impl DialogHelper {
         result == IDYES
     }
 
-    /// ログイン確認ダイアログを表示する。OK なら true を返す。
+    /// Shows the sign-in confirmation dialog. Returns true on OK.
     pub fn show_login_confirm(parent: HWND, service_name: &str) -> bool {
         use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -567,13 +587,14 @@ impl DialogHelper {
         result == IDOK
     }
 
-    /// フォルダー選択ダイアログ（`IFileOpenDialog` + `FOS_PICKFOLDERS`）を出し、選ばれた
-    /// フォルダーのファイルシステムパスを返す。取り消し・失敗はいずれも `None`。
+    /// Shows the folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`) and returns the file
+    /// system path of the chosen folder. Cancel and failure are both `None`.
     ///
-    /// 設定ダイアログの複数のパネル（登録フォルダー #1329 / 起動時に開く場所 #1472）が
-    /// 同じものを出すのでここへ寄せてある。`SIGDN_FILESYSPATH` を使うので、選ばれたのが
-    /// ライブラリや「PC」のような**実体のない項目**なら取得に失敗して `None` になる
-    /// ——入力欄へ疑似パスが入り込まない側へ倒れる。
+    /// Several panels of the settings dialog (bookmarks #1329 / the location to open at startup
+    /// #1472) show the same thing, so it is gathered here. It uses `SIGDN_FILESYSPATH`, so if what
+    /// was chosen is an **item with no real entity**, such as a library or "This PC", the
+    /// retrieval fails and the result is `None` — it falls to the side where no pseudo path gets
+    /// into the input field.
     pub fn browse_for_folder(parent: HWND) -> Option<String> {
         use crate::infrastructure::com_scope::ComScope;
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -616,9 +637,9 @@ mod tests {
     };
     use windows::core::w;
 
-    /// 中央配置の結果を作業領域へ収める（#1537）。実機では主モニター 150% で、設定ダイアログの
-    /// 中央に置いたユーザーコマンド編集ダイアログの上端が y=-30 になり、タイトルバーが画面外へ
-    /// 出ていた。
+    /// Fits the result of the centering into the work area (#1537). On a real machine with the
+    /// primary monitor at 150%, the top edge of the user-command edit dialog, centered on the
+    /// settings dialog, was at y=-30 and the title bar went off screen.
     #[test]
     fn a_dialog_is_pulled_back_inside_the_work_area() {
         let work = RECT {
@@ -627,28 +648,29 @@ mod tests {
             right: 3840,
             bottom: 2088,
         };
-        // (説明, 中央配置の左上, 幅, 高さ, 期待する左上)
+        // (description, top-left of the centering, width, height, expected top-left)
         let cases = [
-            ("収まっていれば動かさない", (100, 200), 800, 600, (100, 200)),
-            ("上へはみ出せば上端へ", (342, -30), 922, 1190, (342, 0)),
+            ("not moved if it fits", (100, 200), 800, 600, (100, 200)),
+            ("above: to the top edge", (342, -30), 922, 1190, (342, 0)),
             (
-                "下へはみ出せば上へずらす",
+                "shifted up if it sticks out below",
                 (100, 1800),
                 800,
                 600,
                 (100, 1488),
             ),
             (
-                "右へはみ出せば左へずらす",
+                "shifted left if it sticks out to the right",
                 (3500, 100),
                 800,
                 600,
                 (3040, 100),
             ),
-            ("左へはみ出せば左端へ", (-50, 100), 800, 600, (0, 100)),
-            // 作業領域より大きい窓はタイトルバー（左上）を見える側に揃える。
+            ("left: to the left edge", (-50, 100), 800, 600, (0, 100)),
+            // A window larger than the work area aligns the title bar (top-left) to the visible
+            // side.
             (
-                "領域より大きければ左上を揃える",
+                "top-left aligned if larger than the area",
                 (-10, -10),
                 4000,
                 2200,
@@ -663,7 +685,8 @@ mod tests {
             );
         }
 
-        // 原点にない作業領域（副モニター・上にタスクバー）でもその内側へ寄せる。
+        // A work area that is not at the origin (a secondary monitor, with the taskbar on top) is
+        // also shifted to fit inside it.
         let secondary = RECT {
             left: 3840,
             top: 509,
@@ -680,8 +703,9 @@ mod tests {
         );
     }
 
-    /// 検証用のダイアログ相当。実物と同じく登録クラスではないただの窓で、
-    /// `IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、これで足りる。
+    /// A stand-in for a dialog for verification. As with the real thing, it is a plain window that
+    /// is not of a registered class, and `IsDialogMessageW` looks at the styles of the children
+    /// rather than the class, so this is enough.
     fn host() -> HWND {
         unsafe {
             CreateWindowExW(
@@ -699,39 +723,40 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない")
+        .expect("cannot create the verification window")
     }
 
-    /// ボタンより前に作られる入力欄。巡回の起点になる。
+    /// An input field created before the buttons. It is the origin of the cycle.
     ///
-    /// **`ControlBuilder` で作る**——素の `CreateWindowExW` で建てると `WS_GROUP` が無く、
-    /// 矢印キーの群がボタン帯からここへ回り込む（子リストの端は群の境界にならない。#1697）。
-    /// production のダイアログはどれもビルダー越しなので、足場だけ違う形にすると測る形が
-    /// 実物と変わる。
+    /// **Create it with `ControlBuilder`** — if it is built with a bare `CreateWindowExW` there is
+    /// no `WS_GROUP`, and the arrow-key group wraps around from the button row to here (the end of
+    /// the child list is not a group boundary; #1697). Every production dialog goes through the
+    /// builder, so if only the scaffolding took a different form, the form being measured would
+    /// differ from the real one.
     fn edit(host: HWND) -> HWND {
         crate::presentation::dialogs::control_builder::ControlBuilder::new(host, 96)
             .class(w!("EDIT"))
             .rect(0, 0, 200, 24)
             .build()
-            .expect("検証用の入力欄を作れない")
+            .expect("cannot create the verification input field")
     }
 
     fn style_of(hwnd: HWND) -> u32 {
         unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
     }
 
-    /// `IsDialogMessageW` が Tab で次のコントロールを決めるのに使うのと同じ関数。
+    /// The same function that `IsDialogMessageW` uses to decide the next control on Tab.
     fn next_tab_item(host: HWND, from: HWND) -> HWND {
-        unsafe { GetNextDlgTabItem(host, Some(from), false) }.expect("巡回先を取れない")
+        unsafe { GetNextDlgTabItem(host, Some(from), false) }.expect("cannot get the cycle target")
     }
 
     fn buttons(host: HWND) -> (HWND, HWND) {
         DialogHelper::create_ok_cancel_buttons(host, 0, 40, 120, 40, HFONT::default(), 96)
-            .expect("OK/キャンセルを作れない");
+            .expect("cannot create OK/Cancel");
         unsafe {
             (
-                GetDlgItem(Some(host), id::ID_OK).expect("OK が見つからない"),
-                GetDlgItem(Some(host), id::ID_CANCEL).expect("キャンセルが見つからない"),
+                GetDlgItem(Some(host), id::ID_OK).expect("OK not found"),
+                GetDlgItem(Some(host), id::ID_CANCEL).expect("Cancel not found"),
             )
         }
     }
@@ -744,12 +769,12 @@ mod tests {
         assert_ne!(
             style_of(ok) & WS_TABSTOP.0,
             0,
-            "OK に WS_TABSTOP が無い（Tab 巡回から外れる）"
+            "OK has no WS_TABSTOP (it falls out of the Tab cycle)"
         );
         assert_ne!(
             style_of(cancel) & WS_TABSTOP.0,
             0,
-            "キャンセルに WS_TABSTOP が無い（Tab 巡回から外れる）"
+            "Cancel has no WS_TABSTOP (it falls out of the Tab cycle)"
         );
 
         unsafe {
@@ -757,21 +782,29 @@ mod tests {
         }
     }
 
-    /// スタイルビットではなく**到達できること**を測る。`IsDialogMessageW` は
-    /// 登録クラスの窓（＝このアプリのダイアログ全部）では `GetNextDlgTabItem` +
-    /// `SetFocus` で巡回するので、ここが実際の経路と同じ判定になる。
+    /// Measures **reachability**, not the style bit. In a window of a registered class (= every
+    /// dialog of this app) `IsDialogMessageW` cycles with `GetNextDlgTabItem` + `SetFocus`, so
+    /// this is the same judgment as the real route.
     #[test]
     fn the_tab_cycle_runs_from_the_input_through_ok_to_cancel() {
         let host = host();
         let edit = edit(host);
         let (ok, cancel) = buttons(host);
 
-        assert_eq!(next_tab_item(host, edit), ok, "入力欄の次が OK でない");
-        assert_eq!(next_tab_item(host, ok), cancel, "OK の次がキャンセルでない");
+        assert_eq!(
+            next_tab_item(host, edit),
+            ok,
+            "the input field is not followed by OK"
+        );
+        assert_eq!(
+            next_tab_item(host, ok),
+            cancel,
+            "OK is not followed by Cancel"
+        );
         assert_eq!(
             next_tab_item(host, cancel),
             edit,
-            "キャンセルから入力欄へ折り返さない"
+            "does not wrap from Cancel to the input field"
         );
 
         unsafe {
@@ -779,10 +812,10 @@ mod tests {
         }
     }
 
-    /// 矢印キーはボタン帯の中だけを行き来し、入力欄へは出ない（#1697）。
+    /// The arrow keys move only within the button row and do not leave to the input field (#1697).
     ///
-    /// 測るのは `IsDialogMessageW` が矢印キーで使うのと同じ `GetNextDlgGroupItem`。
-    /// スタイルビットでは群がどこまで伸びているか分からない。
+    /// What it measures is the same `GetNextDlgGroupItem` that `IsDialogMessageW` uses for the
+    /// arrow keys. The style bits do not tell how far a group extends.
     #[test]
     fn the_arrow_keys_move_between_ok_and_cancel_only() {
         use windows::Win32::UI::WindowsAndMessaging::GetNextDlgGroupItem;
@@ -791,12 +824,17 @@ mod tests {
         let edit = edit(host);
         let (ok, cancel) = buttons(host);
         let next = |from: HWND| {
-            unsafe { GetNextDlgGroupItem(host, Some(from), false) }.expect("群内の移動先を取れない")
+            unsafe { GetNextDlgGroupItem(host, Some(from), false) }
+                .expect("cannot get the in-group target")
         };
 
-        assert_eq!(next(ok), cancel, "OK からキャンセルへ移らない");
-        assert_eq!(next(cancel), ok, "キャンセルから OK へ折り返さない");
-        assert_eq!(next(edit), edit, "入力欄がボタン帯と同じ群に入っている");
+        assert_eq!(next(ok), cancel, "does not move from OK to Cancel");
+        assert_eq!(next(cancel), ok, "does not wrap from Cancel to OK");
+        assert_eq!(
+            next(edit),
+            edit,
+            "the input field is in the same group as the button row"
+        );
 
         unsafe {
             let _ = DestroyWindow(host);
@@ -804,23 +842,24 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // 入れ子のモーダルと親の無効化（#1973）
+    // Nested modals and the disabling of the parent (#1973)
     // -----------------------------------------------------------------------
 
     thread_local! {
-        /// `run_modal_loop` を回している最中に観測した `IsWindowEnabled(parent)`。
+        /// The `IsWindowEnabled(parent)` observed while `run_modal_loop` is running.
         ///
-        /// ループの中は外から測れないので、配送されたメッセージを受けた側で控えておく。
-        /// スレッドごとに分かれているので、テストが並行に走っても混ざらない。
+        /// The inside of the loop cannot be measured from outside, so the side that receives the
+        /// delivered message notes it. It is separate per thread, so tests running in parallel do
+        /// not mix.
         static PARENT_ENABLED_DURING_LOOP: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
     }
 
-    /// `WM_APP` を受けたら自分を壊す検証用のダイアログ。
+    /// A dialog for verification that destroys itself when it receives `WM_APP`.
     ///
-    /// `run_modal_loop` は `GetMessageW` で待つので、テストから回すには**先に投函しておいた
-    /// 1 通で必ず抜ける**形が要る。壊れた時点で `!IsWindow(handle)` が成り立ってループが
-    /// 抜けるため、ブロックしない。
+    /// `run_modal_loop` waits in `GetMessageW`, so to run it from a test it needs a form that
+    /// **always leaves on the one message posted beforehand**. Once the window is destroyed,
+    /// `!IsWindow(handle)` holds and the loop leaves, so it does not block.
     unsafe extern "system" fn self_closing_proc(
         window: HWND,
         message: u32,
@@ -843,10 +882,12 @@ mod tests {
         }
     }
 
-    /// 親に owned されたモーダル相当の窓。実物と同じ `register_and_create_window` で建てる。
+    /// A window equivalent to a modal, owned by the parent. It is built with the same
+    /// `register_and_create_window` as the real thing.
     ///
-    /// 表示はしない——`EnableWindow` / `IsWindowEnabled` は可視性を見ないので測るのに要らず、
-    /// CI に窓を出さない側へ倒す（#1922）。
+    /// It is not shown — `EnableWindow` / `IsWindowEnabled` do not look at visibility, so showing
+    /// it is not needed for measuring, and it falls to the side of not putting windows on the CI
+    /// (#1922).
     fn modal_window(parent: HWND) -> HWND {
         DialogHelper::register_and_create_window(WindowCreateParams {
             parent,
@@ -860,7 +901,7 @@ mod tests {
             state_ptr: std::ptr::null_mut(),
             dpi: 96,
         })
-        .expect("検証用のモーダル窓を作れない")
+        .expect("cannot create the verification modal window")
     }
 
     fn is_enabled(window: HWND) -> bool {
@@ -868,19 +909,21 @@ mod tests {
         unsafe { IsWindowEnabled(window).as_bool() }
     }
 
-    /// ループへ入る前に投函しておく。最初の `GetMessageW` がこれを受け取る。
+    /// Post it before entering the loop. The first `GetMessageW` receives it.
     fn post_self_close(window: HWND) {
         use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
         unsafe {
             PostMessageW(Some(window), WM_APP, WPARAM(0), LPARAM(0))
-                .expect("検証用の投函に失敗した");
+                .expect("failed to post for verification");
         }
     }
 
-    /// **テストで作るダイアログは、`WS_VISIBLE` / `WS_EX_TOPMOST` を頼んでも画面に出ない**（#2682）。
+    /// **A dialog created under test does not appear on screen even if `WS_VISIBLE` /
+    /// `WS_EX_TOPMOST` is requested** (#2682).
     ///
-    /// 親無しの窓は原点中心に置かれ、可視なら CI 中に利用者の画面左上へ出る（完了時アクションの
-    /// カウントダウンが最前面で出ていた）。ガードを外すとこのテストが落ちる。
+    /// A window with no parent is placed centered on the origin, and if visible it appears at the
+    /// top-left of the user's screen during CI (the countdown of the completion action appeared
+    /// topmost). This test fails if the guard is removed.
     #[test]
     fn a_dialog_created_under_test_is_neither_visible_nor_topmost() {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -899,20 +942,25 @@ mod tests {
             state_ptr: std::ptr::null_mut(),
             dpi: 96,
         })
-        .expect("検証用の窓を作れない");
+        .expect("cannot create the verification window");
 
-        // SAFETY: 直前に作った自前の窓。測ってから壊す。
+        // SAFETY: A window of our own, created just before. Measure it, then destroy it.
         let (visible, ex) = unsafe {
             let visible = IsWindowVisible(window).as_bool();
             let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
             let _ = DestroyWindow(window);
             (visible, ex)
         };
-        assert!(!visible, "テストで作った窓が画面に出ている");
-        assert_eq!(ex & WS_EX_TOPMOST.0, 0, "テストで作った窓が最前面にいる");
+        assert!(!visible, "the window created in the test is on screen");
+        assert_eq!(
+            ex & WS_EX_TOPMOST.0,
+            0,
+            "the window created in the test is topmost"
+        );
     }
 
-    /// 閉じ口その 1。外側がまだ開いているのに内側を閉じただけで主窓が動くのが #1973 の症状。
+    /// Closing route 1. The symptom of #1973 is that the main window becomes live merely by
+    /// closing the inner modal while the outer one is still open.
     #[test]
     fn closing_the_inner_modal_keeps_the_parent_disabled() {
         let parent = host();
@@ -923,24 +971,28 @@ mod tests {
         modal_parent::hold(parent, inner);
         assert!(
             !is_enabled(parent),
-            "モーダルを開いたのに親が無効になっていない"
+            "the parent is not disabled although the modals are open"
         );
 
         DialogHelper::restore_parent_and_close(inner);
         assert!(
             !is_enabled(parent),
-            "外側がまだ開いているのに、内側を閉じただけで親が有効へ戻った"
+            "the parent was re-enabled merely by closing the inner one while the outer one is open"
         );
 
         DialogHelper::restore_parent_and_close(outer);
-        assert!(is_enabled(parent), "最後の 1 枚を閉じても親が無効のまま");
+        assert!(
+            is_enabled(parent),
+            "the parent stays disabled after closing the last one"
+        );
 
         unsafe {
             let _ = DestroyWindow(parent);
         }
     }
 
-    /// 閉じ口その 2。`run_modal_loop` の出口も、外側が押さえていれば戻さない。
+    /// Closing route 2. The exit of `run_modal_loop` too does not restore the parent if the outer
+    /// one still holds it.
     #[test]
     fn the_inner_modal_loop_leaves_the_parent_disabled() {
         let parent = host();
@@ -955,11 +1007,11 @@ mod tests {
         assert_eq!(
             PARENT_ENABLED_DURING_LOOP.with(|seen| seen.get()),
             Some(false),
-            "モーダルループが回っている最中に親が有効だった"
+            "the parent was enabled while the modal loop was running"
         );
         assert!(
             !is_enabled(parent),
-            "外側がまだ開いているのに、内側のループを抜けただけで親が有効へ戻った"
+            "the parent was re-enabled merely by leaving the inner loop while the outer one is open"
         );
 
         let _ = modal_parent::release(parent, outer);
@@ -969,7 +1021,8 @@ mod tests {
         }
     }
 
-    /// 対。1 枚しか無ければループを抜けた時点で親は有効へ戻る（過剰に無効化しない）。
+    /// The counterpart. If there is only one, the parent returns to enabled the moment the loop
+    /// leaves (it does not over-disable).
     #[test]
     fn the_only_modal_re_enables_the_parent_when_its_loop_ends() {
         let parent = host();
@@ -981,11 +1034,11 @@ mod tests {
         assert_eq!(
             PARENT_ENABLED_DURING_LOOP.with(|seen| seen.get()),
             Some(false),
-            "モーダルループが回っている最中に親が有効だった"
+            "the parent was enabled while the modal loop was running"
         );
         assert!(
             is_enabled(parent),
-            "1 枚だけのモーダルを閉じても親が無効のまま"
+            "the parent stays disabled after closing a lone modal"
         );
 
         unsafe {

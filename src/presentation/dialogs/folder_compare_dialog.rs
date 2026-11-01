@@ -1,9 +1,10 @@
-//! フォルダー比較マーク（#861）の条件選択ダイアログ。
+//! The condition-selection dialog of the folder-comparison mark (#861).
 //!
-//! 逆ペインのパスを示したうえで、マーク対象にする差分（欠落 / 新しい / サイズ相違 / 逆ペインにも
-//! 存在 / 同名で同サイズ / 内容が一致、#1349）をチェックボックスで選ばせる。判定そのものは
-//! [`folder_compare`](crate::application::folder_compare) が持ち、ここは
-//! [`CompareCriteria`] を組み立てるだけ。
+//! After showing the path of the opposite pane, it lets the user pick with check boxes which
+//! differences to mark (missing / newer / different size / also in the other pane / same name and
+//! size / identical contents, #1349). The judgment itself belongs to
+//! [`folder_compare`](crate::application::folder_compare); this dialog only builds a
+//! [`CompareCriteria`].
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,10 +23,10 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (relative to 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 400;
 const MARGIN_LEFT: i32 = 20;
-const MARGIN_RIGHT: i32 = 12; // ボタン右端マージン（dialog_helper と同値）
+const MARGIN_RIGHT: i32 = 12; // Right margin of the buttons (same value as dialog_helper)
 const CONTENT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT;
 const LABEL_Y: i32 = 16;
 const LABEL_HEIGHT: i32 = 20;
@@ -39,8 +40,8 @@ const BUTTON_WIDTH: i32 = 96;
 const BUTTON_HEIGHT: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
-/// 行の順序は [`CompareCriteria`] のフィールド順（欠落 / 新しい / サイズ相違 / 逆ペインにも
-/// 存在 / 同名で同サイズ / 内容が一致、#1349）に対応する。
+/// The row order matches the field order of [`CompareCriteria`] (missing / newer / different size
+/// / also in the other pane / same name and size / identical contents, #1349).
 const ROW_COUNT: usize = 6;
 const CHK_IDS: [i32; ROW_COUNT] = [101, 102, 103, 104, 105, 106];
 const LABEL_ID: i32 = 100;
@@ -49,11 +50,13 @@ type RowLabel = fn() -> String;
 type CriteriaGetter = fn(&CompareCriteria) -> bool;
 type CriteriaSetter = fn(&mut CompareCriteria, bool);
 
-/// 行ごとのラベルと条件アクセサ。順序は [`CHK_IDS`] と同じ（チェックボックスの表示順）。
+/// The label and the condition accessors of each row. The order is the same as [`CHK_IDS`] (the
+/// display order of the check boxes).
 ///
-/// **ラベルとアクセサを同じ要素に置く。** 別々の表にすると、どちらかの順序を入れ替えても
-/// 型は通り、「同名で同サイズ」のチェックが「内容が一致」を選ぶといった取り違えが黙って
-/// 生まれる。`chk_label` / `initial_for` / `read_criteria` はここを表引きするだけにする。
+/// **Keep the label and the accessors in the same element.** With separate tables, reordering
+/// either one still type-checks, and a mix-up such as the "Files with the same name and size" check
+/// box selecting "Files with identical contents (reads files)" appears silently. `chk_label` /
+/// `initial_for` / `read_criteria` only look this table up.
 const ROWS: [(RowLabel, CriteriaGetter, CriteriaSetter); ROW_COUNT] = [
     (
         || crate::fl!("dialog-compare-missing"),
@@ -87,8 +90,9 @@ const ROWS: [(RowLabel, CriteriaGetter, CriteriaSetter); ROW_COUNT] = [
     ),
 ];
 
-/// `SS_PATHELLIPSIS`。長いパスを途中で省略し、末尾（どのフォルダーかを判別しやすい部分）を
-/// 残す STATIC スタイル。windows crate が定数を公開していないため実値で持つ。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates a long path in the middle and keeps its end
+/// (the part that makes it easy to tell which folder it is). The windows crate does not expose the
+/// constant, so the real value is held here.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 fn s(v: i32, dpi: u32) -> i32 {
@@ -103,7 +107,7 @@ fn chk_label(idx: usize) -> String {
     ROWS[idx].0()
 }
 
-/// 行インデックスに対応する条件の初期値を取り出す。
+/// Takes out the initial value of the condition that corresponds to a row index.
 fn initial_for(criteria: CompareCriteria, idx: usize) -> bool {
     ROWS[idx].1(&criteria)
 }
@@ -121,7 +125,7 @@ fn set_checked(hwnd: HWND, checked: bool) {
 
 struct DialogState {
     chk: [HWND; ROW_COUNT],
-    /// 逆ペインのパス（見出しに出すだけ）。
+    /// The path of the opposite pane (only shown in the heading).
     other_path: String,
     initial: CompareCriteria,
     result: Option<CompareCriteria>,
@@ -134,8 +138,9 @@ impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
 
-        // 見出し: どのフォルダーと比較するのかを示す。長いパスは SS_PATHELLIPSIS で
-        // 途中を省略し、末尾（＝どのフォルダーかを判別しやすい部分）を残す。
+        // Heading: shows which folder is compared against. A long path is abbreviated in the
+        // middle by SS_PATHELLIPSIS, keeping its end (i.e. the part that makes it easy to tell
+        // which folder it is).
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!(
                 "dialog-compare-other-pane",
@@ -156,7 +161,7 @@ impl DialogState {
                 .build()?;
         }
 
-        // OK/Cancel ボタン（右揃え）。
+        // OK/Cancel buttons (right-aligned).
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
@@ -174,7 +179,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// 現在のチェック状態から条件を読み取る。
+    /// Reads the criteria from the current check states.
     fn read_criteria(&self) -> CompareCriteria {
         let mut criteria = CompareCriteria {
             missing: false,
@@ -313,11 +318,11 @@ impl FolderCompareDialog {
         Self { parent }
     }
 
-    /// 比較条件の選択ダイアログを表示する（#861）。
+    /// Shows the dialog that selects the comparison criteria (#861).
     ///
-    /// `other_path` は比較相手（逆ペイン）の表示用パス、`initial` はチェックボックスの初期値
-    /// （呼び出し側が前回選んだ条件を渡す）。戻り値は OK 時に選ばれた [`CompareCriteria`]、
-    /// キャンセル時は `None`。
+    /// `other_path` is the display path of the comparison counterpart (the opposite pane), and
+    /// `initial` is the initial value of the check boxes (the caller passes the criteria chosen
+    /// last time). The return value is the [`CompareCriteria`] chosen on OK, or `None` on cancel.
     pub fn show(
         &self,
         other_path: &str,

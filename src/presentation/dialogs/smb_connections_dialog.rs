@@ -25,24 +25,24 @@ use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreatePara
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::smb_connect_dialog::{SmbConnectDialog, SmbConnectInitial};
 
-// コントロール ID
+// Control IDs
 const ID_LISTVIEW: i32 = 101;
 const ID_BTN_NEW: i32 = 102;
 const ID_BTN_RECONNECT: i32 = 103;
 const ID_BTN_REMOVE: i32 = 104;
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 492;
-const MARGIN_H: i32 = 12; // 左右マージン（= dialog_helper の MARGIN_RIGHT と一致）
+const MARGIN_H: i32 = 12; // The left and right margin (= matches MARGIN_RIGHT of dialog_helper)
 const LISTVIEW_X: i32 = MARGIN_H; // 12
 const LISTVIEW_Y: i32 = 12;
 const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2; // 468
 const LISTVIEW_HEIGHT: i32 = 190;
-const LISTVIEW_COL_WIDTHS: [i32; 3] = [160, 160, 120]; // 各カラム幅（96 DPI 基準）
-const LISTVIEW_SEPARATOR_GAP: i32 = 12; // リストビュー下端と区切り線の間のマージン
+const LISTVIEW_COL_WIDTHS: [i32; 3] = [160, 160, 120]; // The width of each column (96 DPI)
+const LISTVIEW_SEPARATOR_GAP: i32 = 12; // The margin between the list view bottom and the separator
 const BUTTON_AREA_TOP_Y: i32 = LISTVIEW_Y + LISTVIEW_HEIGHT + LISTVIEW_SEPARATOR_GAP; // 214
-const BUTTON_Y: i32 = BUTTON_AREA_TOP_Y + 12; // 226  (グレーエリア内の上パディング)
+const BUTTON_Y: i32 = BUTTON_AREA_TOP_Y + 12; // 226  (top padding inside the gray area)
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12; // 268
 
@@ -66,7 +66,7 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // CommonControls 初期化
+        // Initialize CommonControls
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -85,7 +85,7 @@ impl DialogState {
             .id(ID_LISTVIEW)
             .build()?;
 
-        // ListView 拡張スタイル
+        // ListView extended styles
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(
@@ -99,7 +99,7 @@ impl DialogState {
             }
         }
 
-        // カラム追加
+        // Add the columns
         let col_defs: &[(&str, i32)] = &[
             (
                 &crate::fl!("smb-connections-dialog-col-server"),
@@ -135,7 +135,7 @@ impl DialogState {
             }
         }
 
-        // ボタン（右揃え: New / Reconnect / Remove / Close の順）
+        // The buttons (right-aligned: in the order New / Reconnect / Remove / Close)
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 4, dpi);
         let btn_labels = [
             (crate::fl!("smb-connections-dialog-btn-new"), ID_BTN_NEW),
@@ -156,7 +156,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(*x, s(BUTTON_Y, dpi), s(96, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // From the second one of the band on, place them in the same group so that arrow keys
+            // move to the neighbor (#1697).
             if index == 0 {
                 builder.build()?
             } else {
@@ -164,13 +165,13 @@ impl DialogState {
             };
         }
 
-        // フォント適用
+        // Apply the font
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
 
         Ok(())
     }
 
-    /// ListView に接続一覧を再描画する。
+    /// Redraws the connection list in the ListView.
     fn refresh_list(window: HWND) {
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -204,7 +205,7 @@ impl DialogState {
                     Some(LPARAM(&mut item as *mut _ as isize)),
                 );
 
-                // share 列
+                // The share column
                 let mut share_wide: Vec<u16> =
                     share.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut sub1 = LVITEMW {
@@ -222,7 +223,7 @@ impl DialogState {
                     Some(LPARAM(&mut sub1 as *mut _ as isize)),
                 );
 
-                // status 列
+                // The status column
                 let mut status_wide: Vec<u16> =
                     status.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut sub2 = LVITEMW {
@@ -244,7 +245,7 @@ impl DialogState {
         Self::update_button_states(window);
     }
 
-    /// 選択行有無に応じてボタンの有効・無効を切り替える。
+    /// Enables or disables the buttons depending on whether a row is selected.
     fn update_button_states(window: HWND) {
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -261,7 +262,7 @@ impl DialogState {
         }
     }
 
-    /// 選択されている行のインデックスを返す。
+    /// Returns the index of the selected row.
     fn selected_index(window: HWND) -> Option<i32> {
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -278,9 +279,9 @@ impl DialogState {
 }
 
 impl DialogState {
-    /// 接続ダイアログを開いて接続し、成功したら保存して一覧を更新する。
-    /// 入力で直りうる失敗（[`SmbConnectInitial::retry_after`]）なら、書き換えた後の入力と username を
-    /// 埋めて開き直す。
+    /// Opens the connection dialog and connects, and if it succeeds, saves and updates the list.
+    /// If the failure can be fixed by the input ([`SmbConnectInitial::retry_after`]), reopens the
+    /// dialog filled with the edited input and the username.
     fn prompt_and_connect(window: HWND, h_font: HFONT, mut initial: SmbConnectInitial) {
         use crate::infrastructure::smb_filesystem::SmbConnectionManager;
         loop {
@@ -295,9 +296,10 @@ impl DialogState {
                     Self::refresh_list(window);
                     return;
                 }
-                // このダイアログは独自 wndproc で WindowState / dialog_service / toast_manager を
-                // 持たず、かつ AppError を「接続に失敗しました: {…}」等の操作固有メッセージで包んで
-                // modal 内表示する。汎用の ErrorPresenter::post_notify は適用せず、意図的に例外とする（#696）。
+                // This dialog has its own wndproc and holds no WindowState / dialog_service /
+                // toast_manager, and it wraps an AppError in an operation-specific message such as
+                // "Failed to connect: {…}" and shows it inside the modal loop. The generic
+                // ErrorPresenter::post_notify is not applied, as a deliberate exception (#696).
                 Err(e) => {
                     DialogHelper::show_error_message(
                         window,
@@ -310,8 +312,10 @@ impl DialogState {
                                 )
                         ),
                     );
-                    // ダイアログから送った入力の失敗なので、共有名の誤り（67 / 1244）や直前の失敗の
-                    // 残り（31）でも開き直す（#2503）。［再接続］ボタン自身の失敗の分岐とは別。
+                    // This is a failure of input sent from the dialog, so it reopens even for a
+                    // wrong share name (67 / 1244) or the remainder of the previous failure (31)
+                    // (#2503). This is separate from the branch for the failure of the [Reconnect]
+                    // button itself.
                     match SmbConnectInitial::retry_after(&e, &r) {
                         Some(next) => initial = next,
                         None => return,
@@ -366,10 +370,12 @@ impl DialogHandler for DialogState {
                                     ),
                                 );
 
-                                // 認証系の失敗なら username を埋めた接続ダイアログで再入力させる。
-                                // 一覧ダイアログの wndproc は &mut WindowState を握らないので、
-                                // 直に入れ子で開いてよい（［新規］と同じ）。#1940 の投函はメイン窓を
-                                // 親にしペイン移動まで行うので不適。
+                                // For an authentication failure, have the user enter it again
+                                // in the connection dialog filled with the username. The
+                                // wndproc of the list dialog does not hold &mut WindowState, so
+                                // it may open the dialog directly, nested (the same as
+                                // [New Connection...]). The post of #1940 takes the main window
+                                // as the parent and even moves the pane, so it is unsuitable.
                                 if is_smb_auth_failure(&e) {
                                     Self::prompt_and_connect(
                                         window,
@@ -418,7 +424,7 @@ impl DialogHandler for DialogState {
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
         self.dpi = new_dpi;
 
-        // フォントを新しい DPI 用に再生成して適用する
+        // Recreate the font for the new DPI and apply it
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -428,7 +434,7 @@ impl DialogHandler for DialogState {
             }
         }
 
-        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        // Move the window to the size and position recommended by Windows
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -441,7 +447,7 @@ impl DialogHandler for DialogState {
             );
         }
 
-        // 全子コントロールを新しい DPI に合わせて再配置する
+        // Rearrange all child controls to fit the new DPI
         let dpi = new_dpi;
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
@@ -454,7 +460,7 @@ impl DialogHandler for DialogState {
                     s(LISTVIEW_HEIGHT, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                // カラム幅を新しい DPI に合わせて更新する
+                // Update the column widths to fit the new DPI
                 for (i, &w) in LISTVIEW_COL_WIDTHS.iter().enumerate() {
                     SendMessageW(
                         lv,
@@ -514,7 +520,7 @@ impl DialogHandler for DialogState {
 pub struct SmbConnectionsDialog;
 
 impl SmbConnectionsDialog {
-    /// 管理ダイアログをモーダルで表示する。
+    /// Shows the management dialog modally.
     pub fn show(parent: HWND, h_font: HFONT) {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };

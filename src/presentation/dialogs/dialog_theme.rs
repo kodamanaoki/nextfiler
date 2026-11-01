@@ -1,63 +1,71 @@
-//! ダイアログ共通のテーマ配色（#903）。
+//! The theme palette shared by the dialogs (#903).
 //!
-//! `src/presentation/dialogs/` のダイアログはいずれも真の Win32 ダイアログではなく、
-//! [`DialogHelper::register_and_create_window`](super::dialog_helper::DialogHelper::register_and_create_window)
-//! で登録した自前クラスのポップアップウィンドウである。したがって `WM_CTLCOLORDLG` は飛ばず、
-//! 背景は `WNDCLASS.hbrBackground`（`COLOR_WINDOW+1` 固定）で塗られる。ダークモードは
-//! 共通 wnd_proc（[`super::handler::dialog_wnd_proc`]）が
+//! None of the dialogs in `src/presentation/dialogs/` is a true Win32 dialog; each is a popup
+//! window of its own class registered with
+//! [`DialogHelper::register_and_create_window`](super::dialog_helper::DialogHelper::register_and_create_window).
+//! Therefore `WM_CTLCOLORDLG` is never sent, and the background is painted with
+//! `WNDCLASS.hbrBackground` (fixed to `COLOR_WINDOW+1`). Dark mode is realized by the shared
+//! wnd_proc ([`super::handler::dialog_wnd_proc`]) in 3 points:
 //!
-//! 1. `WM_ERASEBKGND` を自前で塗る
-//! 2. `WM_CTLCOLOR*` へ暗色ブラシを返す（[`on_ctl_color`]）
-//! 3. `WM_CREATE` 後に子コントロールへ `SetWindowTheme` を配る（[`apply_to_dialog`]）
+//! 1. It paints `WM_ERASEBKGND` by itself
+//! 2. It returns a dark brush for `WM_CTLCOLOR*` ([`on_ctl_color`])
+//! 3. After `WM_CREATE` it hands `SetWindowTheme` to the child controls ([`apply_to_dialog`])
 //!
-//! の 3 点で実現する。本モジュールはその配色（[`DialogPalette`]）とブラシを一元管理する。
+//! This module manages that palette ([`DialogPalette`]) and the brushes in one place.
 //!
-//! 唯一 OS のテーマに任せられないのがラジオボタンのラベルで、そこだけ自前で描く
-//! （[`needs_own_label`] に理由と実測。#1671）。
+//! The only thing that cannot be left to the OS theme is the label of a radio button, and only
+//! that is drawn by ourselves ([`needs_own_label`] has the reason and the measurement; #1671).
 //!
-//! # ライトモードはほぼ現状維持
+//! # Light mode is almost unchanged
 //!
-//! 受け入れ条件はダークテーマのみを要求しており、19 種のダイアログのレイアウトは白地
-//! （`COLOR_WINDOW`）前提で組まれている。ライトのパレットは現行の描画が使っている
-//! システム色そのものを入れ、共通 wnd_proc もライト時は基本的に従来経路へ落とす。
+//! The acceptance criteria require the dark theme only, and the layouts of the 19 kinds of dialogs
+//! are built on the premise of a white background (`COLOR_WINDOW`). The light palette holds
+//! exactly the system colors that the current drawing uses, and the shared wnd_proc also falls to
+//! the previous route in light for the most part.
 //!
-//! 唯一の例外が `WM_CTLCOLORSTATIC` で、ここだけはライトでも答える（#1263）。既定処理が
-//! 返すのはクラスの背景ブラシ＝`COLOR_BTNFACE` なので、落とすとラベルがダイアログの地から
-//! 浮いて灰色の帯になる。同じ理由で [`apply_to_dialog`] の子孫走査もライトで行う——コンテナ
-//! （子を抱える `STATIC`）の子はダイアログ本体へ届かず、コンテナ自身に答えさせる必要がある。
+//! The only exception is `WM_CTLCOLORSTATIC`, which is answered even in light (#1263). What the
+//! default processing returns is the class background brush = `COLOR_BTNFACE`, so if it were
+//! dropped, labels would float off the dialog background and form a gray band. For the same reason
+//! the descendant scan of [`apply_to_dialog`] is also done in light — the children of a container
+//! (a `STATIC` that holds children) do not reach the dialog body, and the container itself has to
+//! answer.
 //!
-//! # ハイコントラスト（#905）
+//! # High contrast (#905)
 //!
-//! **3 本目の分岐は要らない。** ライトのパレットは `GetSysColor` の写しそのもので、
-//! ハイコントラストではその戻り値がハイコントラストの配色になるため、ライト経路がそのまま
-//! 正解の配色を返す。`is_dark == false` なら [`on_ctl_color`] は `WM_CTLCOLORSTATIC` の地を
-//! `COLOR_WINDOW` に揃えるだけで文字色には触れず、それ以外は `None` を返して OS の既定描画へ
-//! 落ちるので、システムコントロールも OS のハイコントラストテーマで描かれる。
+//! **A third branch is not needed.** The light palette is exactly a copy of `GetSysColor`, and in
+//! high contrast its return values are the high-contrast colors, so the light route returns the
+//! correct colors as it is. With `is_dark == false`, [`on_ctl_color`] only aligns the background
+//! of `WM_CTLCOLORSTATIC` to `COLOR_WINDOW` without touching the text color, and otherwise returns
+//! `None` and falls to the OS default drawing, so the system controls are also drawn in the OS
+//! high-contrast theme.
 //!
-//! 必要なのは 2 点だけ:
+//! Only 2 points are needed:
 //!
-//! 1. ハイコントラスト中は設定が `Dark` でも暗色経路へ行かせない（[`resolve_is_dark`]）
-//! 2. 配色が変わったら [`Surface`] を作り直す（[`publish`] と [`CacheKey`]）。`GetSysColor`
-//!    の値はブラシごとキャッシュへ焼き付いているので、作り直さないと旧配色のまま残る。
-//!    判定はハイコントラストの ON/OFF ではなく**導出後のライトパレットそのもの**で行う
-//!    （ハイコントラストを有効にしたままテーマだけ入れ替えると、ON/OFF もアクセントも変わらず
-//!    色だけが変わるため。個々のシステム色を並べる作りは [`CacheKey`] の項を参照）
+//! 1. During high contrast, do not let it go to the dark route even if the setting is `Dark`
+//!    ([`resolve_is_dark`])
+//! 2. When the colors change, rebuild the [`Surface`] ([`publish`] and [`CacheKey`]). The values of
+//!    `GetSysColor` are burned into the cache together with the brushes, so unless it is rebuilt
+//!    the old colors remain. The judgment is made not by high contrast ON/OFF but by **the derived
+//!    light palette itself** (if only the theme is swapped while high contrast stays enabled,
+//!    neither ON/OFF nor the accent changes and only the colors change. For the design that lists
+//!    the individual system colors, see the section of [`CacheKey`])
 //!
-//! # 追随のタイミング
+//! # Timing of following
 //!
-//! テーマ設定は [`publish`] で `LayoutController::apply_theme_all` から流し込む。ここは
-//! 起動時・設定適用・システム設定変更（`WM_SETTINGCHANGE "ImmersiveColorSet"` /
-//! `WM_SETTINGCHANGE SPI_SETHIGHCONTRAST` / `WM_THEMECHANGED`）・DPI 変更（`WM_DPICHANGED`）の
-//! すべてが通る唯一の点。
+//! The theme setting is poured in from `LayoutController::apply_theme_all` through [`publish`].
+//! This is the single point that startup, applying settings, system setting changes
+//! (`WM_SETTINGCHANGE "ImmersiveColorSet"` / `WM_SETTINGCHANGE SPI_SETHIGHCONTRAST` /
+//! `WM_THEMECHANGED`) and DPI changes (`WM_DPICHANGED`) all pass through.
 //!
-//! 実効モード（`ThemeMode::System` の解決）を決めるのは [`apply_to_dialog`] ただ 1 点で、
-//! 決めた値はそのダイアログが閉じるまでウィンドウプロパティへ凍結される（[`palette_for`]）。
-//! ここを問い合わせのたびに解決し直す作りにすると、開いたままのダイアログで背景と
-//! `WM_CTLCOLOR*` だけが新モードへ動き、`SetWindowTheme` やサブクラスを作成時にしか
-//! 掛けていない子（ネストしたパネル・ボタン・入力欄の枠）が旧モードのまま取り残されて
-//! 混在する。凍結しておけば、開いている窓は最後まで一貫し、次に開いた窓が新しいモードで
-//! 出る（受け入れ条件も「次回表示時に追随」）。設定より先にシステム側が切り替わっていても、
-//! 解決はダイアログ生成時に走るので追随する。
+//! Deciding the effective mode (resolving `ThemeMode::System`) is done at the single point
+//! [`apply_to_dialog`], and the decided value is frozen into a window property until that dialog
+//! is closed ([`palette_for`]). If it were designed to resolve again at every query, then in a
+//! dialog left open only the background and `WM_CTLCOLOR*` would move to the new mode, while the
+//! children on which `SetWindowTheme` or a subclass is applied only at creation (nested panels,
+//! buttons, the borders of input fields) would be left in the old mode, and the two would mix.
+//! With the freeze, an open window stays consistent to the end, and the next window opened comes up
+//! in the new mode (the acceptance criterion too is "follow at the next display"). Even if the
+//! system switched before the setting, the resolution runs at dialog creation, so it follows.
 
 use std::sync::Mutex;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
@@ -77,44 +85,49 @@ use crate::presentation::dark_mode;
 use crate::presentation::theme::color_tokens::{self, AccentColors};
 use crate::presentation::theme::{ColorTokens, ThemeMode, is_system_dark_mode};
 
-/// ダイアログとその子コントロールの配色。
+/// The colors of a dialog and its child controls.
 ///
-/// ダークは #671 のカラートークンから、ライトは現行描画が使っているシステム色から導く。
+/// Dark is derived from the color tokens of #671, and light from the system colors that the
+/// current drawing uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DialogPalette {
-    /// ダークテーマか。共通 wnd_proc はこれで従来経路と暗色経路を分ける。
+    /// Whether it is the dark theme. The shared wnd_proc uses this to split the previous route from
+    /// the dark route.
     pub is_dark: bool,
-    /// ダイアログの地。`WM_ERASEBKGND` と `WM_CTLCOLORSTATIC` の戻りブラシ。
+    /// The dialog background. The brush returned for `WM_ERASEBKGND` and `WM_CTLCOLORSTATIC`.
     pub window_bg: COLORREF,
-    /// ラベル等の文字色。
+    /// The text color of labels and the like.
     pub text: COLORREF,
-    /// 無効・読み取り専用の文字色。
+    /// The text color of disabled / read-only items.
     pub text_disabled: COLORREF,
-    /// 入力欄（EDIT / LISTBOX）の地。
+    /// The background of input fields (EDIT / LISTBOX).
     pub field_bg: COLORREF,
-    /// 入力欄の文字色。
+    /// The text color of input fields.
     pub field_text: COLORREF,
-    /// 入力欄の 1px 枠（[`install_field_border_subclass`] が `WS_EX_CLIENTEDGE` の窪み枠に
-    /// 上描きする色）。
+    /// The 1px border of an input field (the color that [`install_field_border_subclass`] paints
+    /// over the recessed frame of `WS_EX_CLIENTEDGE`).
     pub field_border: COLORREF,
-    /// 入力欄の中で選択されている部分の地（日時入力欄の選択フィールド #996）。
+    /// The background of the selected part inside an input field (the selected field of the date
+    /// and time input field, #996).
     pub field_selection: COLORREF,
-    /// 同上の文字色。
+    /// The text color of the same.
     pub field_selection_text: COLORREF,
-    /// ボタン帯（[`DialogHandler::button_area_top`](super::handler::DialogHandler::button_area_top)）の地。
+    /// The background of the button row
+    /// ([`DialogHandler::button_area_top`](super::handler::DialogHandler::button_area_top)).
     pub button_area_bg: COLORREF,
-    /// ボタン帯上辺の区切り線。
+    /// The separator line on the top edge of the button row.
     pub separator: COLORREF,
-    /// 地の上に置く「強調テキスト」の色（#801 の「新しい」「大きい」）。
+    /// The color of the "emphasis text" placed on the background (the "newer" / "larger" of #801).
     ///
-    /// ハイコントラストでは `COLOR_HOTLIGHT` がそのまま入る。ハイコントラストのテーマは
-    /// 「地の上で読める前景色」しか定義しないため、任意の色を持ち込むと読めなくなる。
-    /// なお色は装飾で、意味そのものはラベルの文言が担う（色を見なくても伝わる #905）。
+    /// In high contrast `COLOR_HOTLIGHT` goes in as it is. A high-contrast theme defines only
+    /// "foreground colors that can be read on the background", so bringing in an arbitrary color
+    /// would make it unreadable. Note that the color is decoration, and the meaning itself is
+    /// carried by the wording of the label (it is conveyed without looking at the color; #905).
     pub emphasis: COLORREF,
 }
 
 impl DialogPalette {
-    /// 実効モードから配色を組み立てる。
+    /// Builds the palette from the effective mode.
     fn build(is_dark: bool, accent: AccentColors) -> Self {
         if is_dark {
             let t = ColorTokens::new(true, accent);
@@ -123,24 +136,27 @@ impl DialogPalette {
                 window_bg: t.solid_background_base,
                 text: t.text_primary,
                 text_disabled: t.text_disabled,
-                // 入力欄はダイアログの地より一段前へ出るコンテンツレイヤーに載せる。
+                // An input field is put on a content layer that comes one step in front of the
+                // dialog background.
                 field_bg: t.layer_fill_default,
                 field_text: t.text_primary,
                 field_border: t.control_stroke_on_layer,
-                // 選択部分はアクセントで塗る（OS の入力欄が `COLOR_HIGHLIGHT` を使うのと同じ
-                // 役割）。アクセントは利用者が変えられるため、文字は明度から選ぶ。
+                // The selected part is painted with the accent (the same role as the OS input
+                // field using `COLOR_HIGHLIGHT`). The user can change the accent, so the text is
+                // chosen from the lightness.
                 field_selection: t.accent_fill_default,
                 field_selection_text: readable_on(t.accent_fill_default),
-                // ライトの `COLOR_BTNFACE` が `COLOR_WINDOW` からわずかに沈むのと同じ関係を、
-                // ダークでは地より一段持ち上げて作る。
+                // The same relation as light's `COLOR_BTNFACE` sinking slightly from
+                // `COLOR_WINDOW` is made in dark by lifting one step above the background.
                 button_area_bg: t.subtle_fill_secondary,
                 separator: t.divider_stroke_default,
-                // 「情報の強調」トークン。地の上に置く文字色として使う。
+                // The "information emphasis" token. Used as a text color placed on the background.
                 emphasis: t.system_fill_attention,
             }
         } else {
-            // ライトは現行描画と同じシステム色。見た目を一切変えないための写しであり、
-            // ここをカラートークンへ寄せる変更は本 Issue の範囲外。
+            // Light uses the same system colors as the current drawing. It is a copy meant to
+            // change the look not at all, and moving this to color tokens is outside the scope of
+            // this Issue.
             let sys = |i| COLORREF(unsafe { GetSysColor(i) });
             Self {
                 is_dark: false,
@@ -160,12 +176,12 @@ impl DialogPalette {
     }
 }
 
-/// `bg` の上で読める文字色（黒か白）を返す。
+/// Returns a text color (black or white) that can be read on `bg`.
 ///
-/// アクセント由来の面は利用者の設定で明るくも暗くもなるため、固定の白／黒では潰れる。
-/// 係数は ITU-R BT.601 の輝度。
+/// A surface derived from the accent can become light or dark depending on the user's setting, so
+/// fixed white / black would be unreadable. The coefficients are the luma of ITU-R BT.601.
 fn readable_on(bg: COLORREF) -> COLORREF {
-    // COLORREF は 0x00BBGGRR。
+    // COLORREF is 0x00BBGGRR.
     let r = bg.0 & 0xFF;
     let g = (bg.0 >> 8) & 0xFF;
     let b = (bg.0 >> 16) & 0xFF;
@@ -177,9 +193,9 @@ fn readable_on(bg: COLORREF) -> COLORREF {
     }
 }
 
-/// 明暗いずれか一方ぶんの配色と、その色で塗るブラシ。
+/// The palette for either one of light or dark, and the brushes painted with those colors.
 ///
-/// `HBRUSH` は `Send` でないため `isize` で保持する（UI スレッド単一で使う）。
+/// `HBRUSH` is not `Send`, so it is held as an `isize` (used on the UI thread alone).
 struct Surface {
     palette: DialogPalette,
     window_brush: isize,
@@ -211,12 +227,12 @@ impl Drop for Surface {
     }
 }
 
-/// 設定されたテーマと、明暗ぶんの配色キャッシュ。
+/// The configured theme, and the palette cache for light and dark.
 ///
-/// 明暗を**両方**保持するのが要点で、表示中のダイアログが自分の作成時モードを凍結したまま
-/// （[`palette_for`]）塗り続けられるようにする。1 面だけ持って実効モードで差し替える作りだと、
-/// 開いたままのダイアログが背景だけ新モードに変わり、`SetWindowTheme` 済みの子は旧モードの
-/// まま、という混在が起きる。
+/// The point is to keep **both** light and dark, so that a dialog on display can keep painting with
+/// its own creation-time mode frozen ([`palette_for`]). With a design that held only one surface
+/// and swapped it by the effective mode, a dialog left open would have only its background change
+/// to the new mode while the children already given `SetWindowTheme` stay in the old mode, a mix.
 struct ThemeCache {
     mode: ThemeMode,
     key: CacheKey,
@@ -224,35 +240,38 @@ struct ThemeCache {
     light: Surface,
 }
 
-/// キャッシュした [`Surface`] が今も正しいかを決める入力一式（#905）。
+/// The full set of inputs that decides whether a cached [`Surface`] is still correct (#905).
 ///
-/// [`Surface`] は色を `HBRUSH` へ焼き込むので、**組み立ての元になった値が 1 つでも変われば
-/// 作り直す**。メイン UI 側は `Theme::refresh_colors()` が毎回システム色を読み直すため、
-/// ここを取りこぼすとダイアログだけが旧配色で取り残される。
+/// [`Surface`] burns colors into an `HBRUSH`, so **it is rebuilt if even one of the values it was
+/// built from changes**. On the main UI side `Theme::refresh_colors()` re-reads the system colors
+/// every time, so if this is missed only the dialogs are left behind with the old colors.
 ///
-/// # なぜシステム色の一覧ではなくパレットそのものを持つのか
+/// # Why hold the palette itself rather than a list of system colors
 ///
-/// ライト面は `GetSysColor` を複数本読む（`COLOR_WINDOW` / `COLOR_WINDOWTEXT` / `COLOR_GRAYTEXT`
-/// / `COLOR_BTNSHADOW` / `COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT` / `COLOR_BTNFACE`）。キーに
-/// 「読んでいるはずの色」を並べる作りにすると、[`DialogPalette::build`] 側で色が増減するたびに
-/// 二重管理が生じ、片方を直し忘れた分がそのまま「作り直されないブラシ」になる。
+/// The light surface reads several `GetSysColor` values (`COLOR_WINDOW` / `COLOR_WINDOWTEXT` /
+/// `COLOR_GRAYTEXT` / `COLOR_BTNSHADOW` / `COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT` /
+/// `COLOR_BTNFACE`). If the key were built by listing "the colors it is supposed to read", then
+/// every time a color is added or removed on the [`DialogPalette::build`] side a double management
+/// arises, and whatever was forgotten on one side becomes a "brush that is never rebuilt" as it
+/// is.
 ///
-/// そこで**導出後のパレットそのもの**を持つ。ライト面が読む色が何本であっても、値が変われば
-/// パレットが変わり、キーも変わる。取りこぼしが構造的に起こらない。
+/// So it holds **the derived palette itself**. However many colors the light surface reads, if the
+/// values change the palette changes, and so does the key. A miss cannot happen structurally.
 ///
-/// ダーク面は `ColorTokens::new(true, accent)` 由来でシステム色を一切読まないため、
-/// [`accent`](Self::accent) だけで十分に表せる。
+/// The dark surface is derived from `ColorTokens::new(true, accent)` and reads no system color at
+/// all, so [`accent`](Self::accent) alone is enough to represent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
     accent: AccentColors,
-    /// ハイコントラストが有効か。[`resolve_is_dark`] が実効モードを決めるのに使う。
+    /// Whether high contrast is enabled. [`resolve_is_dark`] uses it to decide the effective mode.
     high_contrast: bool,
-    /// ライト面の実配色。システム色を読む唯一の面なので、これが変われば作り直す。
+    /// The real colors of the light surface. It is the only surface that reads system colors, so it
+    /// is rebuilt when this changes.
     light: DialogPalette,
 }
 
 impl CacheKey {
-    /// 現在の OS 状態と与えられたアクセントからキーを作る。
+    /// Builds the key from the current OS state and the given accent.
     fn current(accent: AccentColors) -> Self {
         Self {
             accent,
@@ -279,10 +298,11 @@ impl ThemeCache {
 
 static CACHE: Mutex<Option<ThemeCache>> = Mutex::new(None);
 
-/// `ThemeMode` を実効的な明暗へ解決する。`System` はレジストリを読む。
+/// Resolves `ThemeMode` to an effective light or dark. `System` reads the registry.
 ///
-/// `high_contrast` が真なら設定に関わらずライト（＝システム色をそのまま使う経路）へ倒す。
-/// 利用者がアクセシビリティのために選んだ配色を、アプリのテーマ設定で上書きしないため（#905）。
+/// If `high_contrast` is true it falls to light (= the route that uses the system colors as they
+/// are) regardless of the setting. This is so that the colors the user chose for accessibility are
+/// not overwritten by the app's theme setting (#905).
 fn resolve_is_dark(mode: ThemeMode, high_contrast: bool) -> bool {
     if high_contrast {
         return false;
@@ -294,15 +314,16 @@ fn resolve_is_dark(mode: ThemeMode, high_contrast: bool) -> bool {
     }
 }
 
-/// アプリのテーマ設定をダイアログ側へ流し込む。
+/// Pours the app's theme setting into the dialog side.
 ///
-/// `LayoutController::apply_theme_all` から呼ぶ。`accent` を受け取るのは、問い合わせのたびに
-/// WinRT の `UISettings` を叩かずにトークンを組み直せるようにするため。
+/// Called from `LayoutController::apply_theme_all`. It receives `accent` so that the tokens can be
+/// rebuilt without hitting WinRT's `UISettings` at every query.
 pub fn publish(mode: ThemeMode, accent: AccentColors) {
     let key = CacheKey::current(accent);
     with_cache_mut(|cache| {
-        // 面はブラシへ色を焼き込んでいるので、組み立ての元（[`CacheKey`]）が変われば作り直す。
-        // ここを漏らすと、切り替え後に開き直したダイアログまで旧配色のまま出る（#905）。
+        // A surface burns colors into brushes, so it is rebuilt when what it was built from
+        // ([`CacheKey`]) changes. If this is missed, even a dialog reopened after the switch comes
+        // up in the old colors (#905).
         if cache.key != key {
             *cache = ThemeCache::new(mode, key);
         } else {
@@ -312,8 +333,9 @@ pub fn publish(mode: ThemeMode, accent: AccentColors) {
 }
 
 fn with_cache_mut<R>(f: impl FnOnce(&mut ThemeCache) -> R) -> R {
-    // 毒された Mutex でも配色を返せないと描画が壊れるため、中身を取り出して続行する。
-    // クリティカルセクションは色の組み立てだけで、途中で panic する経路は無い。
+    // Drawing breaks unless the palette can be returned even from a poisoned Mutex, so the
+    // contents are taken out and it continues. The critical section is only the building of colors,
+    // and there is no route that panics midway.
     let mut guard = match CACHE.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -327,47 +349,50 @@ fn with_cache_mut<R>(f: impl FnOnce(&mut ThemeCache) -> R) -> R {
     f(cache)
 }
 
-/// 設定モードから実効モードを解決する。**ダイアログを作る瞬間にだけ**呼ぶこと
-/// （表示中のダイアログはこれを呼ばず、凍結済みの値を使う）。
+/// Resolves the effective mode from the setting mode. Call it **only at the moment a dialog is
+/// created** (a dialog on display does not call it and uses the frozen value).
 fn resolve_current() -> bool {
     with_cache_mut(|c| resolve_is_dark(c.mode, c.key.high_contrast))
 }
 
-/// 指定モードの配色。
+/// The palette for the specified mode.
 ///
-/// 通常の描画は窓に凍結されたモードを読む [`palette_for`] を使う。明暗を名指しで欲しいのは
-/// 明暗を跨いで振る舞いを固定したいときだけ（テストなど）。
+/// Normal drawing uses [`palette_for`], which reads the mode frozen on the window. Asking for light
+/// or dark by name is only for when behavior must be pinned across light and dark (tests and the
+/// like).
 pub(crate) fn palette_of(is_dark: bool) -> DialogPalette {
     with_cache_mut(|c| c.surface(is_dark).palette)
 }
 
-/// `window` に凍結された配色。凍結されていなければ現在の実効モードで解決する
-/// （[`apply_to_dialog`] より前に届いた描画メッセージ向けのフォールバック）。
+/// The palette frozen on `window`. If it is not frozen, it is resolved with the current effective
+/// mode (a fallback for drawing messages that arrive before [`apply_to_dialog`]).
 pub fn palette_for(window: HWND) -> DialogPalette {
     palette_of(frozen_is_dark(window).unwrap_or_else(resolve_current))
 }
 
-/// ダイアログの地を塗るブラシ。`WM_ERASEBKGND` / `WM_CTLCOLOR*` の戻り値に使う。
+/// The brush that paints the dialog background. Used for the return value of `WM_ERASEBKGND` /
+/// `WM_CTLCOLOR*`.
 pub fn window_brush(is_dark: bool) -> HBRUSH {
     with_cache_mut(|c| HBRUSH(c.surface(is_dark).window_brush as *mut _))
 }
 
-/// 入力欄の地を塗るブラシ。
+/// The brush that paints the background of input fields.
 pub fn field_brush(is_dark: bool) -> HBRUSH {
     with_cache_mut(|c| HBRUSH(c.surface(is_dark).field_brush as *mut _))
 }
 
 // ============================================================
-// モードの凍結
+// Freezing the mode
 // ============================================================
 
-/// 作成時に解決した明暗を保持するプロパティ名。
+/// The name of the property that holds the light or dark resolved at creation.
 ///
-/// 値は 0 と「未設定」を区別するため 1（ライト）/ 2（ダーク）で入れる。
+/// The value is stored as 1 (light) / 2 (dark) to tell it apart from 0, "not set".
 const PROP_IS_DARK: PCWSTR = w!("nextfiler_dlg_theme_is_dark");
 
-/// `window` に作成時のモードを焼き付ける。以後この窓の描画は設定変更やシステムの
-/// 明暗切替に追随しない（受け入れ条件は「次回表示時に追随」）。
+/// Burns the creation-time mode into `window`. From then on the drawing of this window does not
+/// follow setting changes or the system's light/dark switch (the acceptance criterion is "follow
+/// at the next display").
 fn freeze_is_dark(window: HWND, is_dark: bool) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::UI::WindowsAndMessaging::SetPropW;
@@ -386,7 +411,7 @@ fn frozen_is_dark(window: HWND) -> Option<bool> {
     }
 }
 
-/// 焼き付けたモードを外す。ウィンドウ破棄時（`WM_NCDESTROY`）に呼ぶこと。
+/// Removes the burned-in mode. Call it when the window is destroyed (`WM_NCDESTROY`).
 pub fn release(window: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::RemovePropW;
     unsafe {
@@ -398,39 +423,43 @@ pub fn release(window: HWND) {
 // WM_CTLCOLOR*
 // ============================================================
 
-/// `WM_CTLCOLOR*` に対して何の面で塗るか。描画から切り離した判定の結果（[`ctl_color_fill`]）。
+/// What surface to paint for `WM_CTLCOLOR*`. The result of a judgment separated from drawing
+/// ([`ctl_color_fill`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CtlColorFill {
-    /// 入力欄の面（[`DialogPalette::field_bg`]）で塗る。
+    /// Paint with the input field surface ([`DialogPalette::field_bg`]).
     Field,
-    /// ダイアログの地（[`static_bg_brush`]）で塗る。
+    /// Paint with the dialog background ([`static_bg_brush`]).
     Window,
-    /// 答えず、呼び出し元の既定処理へ落とす。
+    /// Do not answer, and fall to the caller's default processing.
     Default,
 }
 
-/// `WM_CTLCOLOR*` の応答を決める。
+/// Decides the response to `WM_CTLCOLOR*`.
 ///
-/// `is_edit` はメッセージ元のコントロールが `EDIT` クラスかどうか（読み取り専用／無効な EDIT は
-/// `WM_CTLCOLORSTATIC` で来るため、`WM_CTLCOLORSTATIC` のときだけ意味を持つ）。
+/// `is_edit` is whether the control that is the source of the message is of the `EDIT` class (a
+/// read-only / disabled EDIT comes as `WM_CTLCOLORSTATIC`, so it only matters for
+/// `WM_CTLCOLORSTATIC`).
 ///
-/// # ライトでも `WM_CTLCOLORSTATIC` に答える（#1263）
+/// # `WM_CTLCOLORSTATIC` is answered in light too (#1263)
 ///
-/// ライトの配色は `GetSysColor` の写しなので、入力欄・ボタンは OS の既定描画がそのまま正解で
-/// `Default` へ落とせる。**`STATIC` だけは落とせない**——既定処理が返すのはクラスの背景ブラシ
-/// ＝ `COLOR_BTNFACE` で、ダイアログの地（`COLOR_WINDOW`）から浮いて灰色の帯になる。
-/// ダイアログ本体はもともとこの分岐を自前で持っていたが、コンテナ（設定ダイアログのパネル）の
-/// 子はダイアログ本体へ届かないため、ラベルだけが帯のまま残っていた。分岐をここへ寄せて
-/// 本体とコンテナが同じ答えを返すようにする。
+/// The light palette is a copy of `GetSysColor`, so for input fields and buttons the OS default
+/// drawing is the correct answer as it is and can fall to `Default`. **Only `STATIC` cannot be
+/// dropped** — what the default processing returns is the class background brush =
+/// `COLOR_BTNFACE`, which floats off the dialog background (`COLOR_WINDOW`) and forms a gray band.
+/// The dialog body originally had this branch on its own, but the children of a container (a panel
+/// of the settings dialog) do not reach the dialog body, so only the labels stayed as a band. The
+/// branch is gathered here so that the body and the container return the same answer.
 ///
-/// なお `STATIC` はクラスを問わず地の色で答える（ライトは `field_bg == window_bg` なので
-/// 読み取り専用 EDIT を分ける必要が無い）。ここで EDIT を `Default` へ落とすと、ライトの
-/// 無効な入力欄が `COLOR_BTNFACE` へ退行する。
+/// Note that `STATIC` is answered with the background color regardless of the class (in light
+/// `field_bg == window_bg`, so there is no need to separate a read-only EDIT). If an EDIT were
+/// dropped to `Default` here, a disabled input field in light would regress to `COLOR_BTNFACE`.
 fn ctl_color_fill(is_dark: bool, message: u32, is_edit: bool) -> CtlColorFill {
     match message {
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX if is_dark => CtlColorFill::Field,
-        // 読み取り専用／無効な EDIT は WM_CTLCOLORSTATIC で来る。ダークではダイアログの地に
-        // 溶けると入力欄に見えなくなるため、EDIT だけはフィールド色へ振り分ける。
+        // A read-only / disabled EDIT comes as WM_CTLCOLORSTATIC. In dark, melting into the dialog
+        // background would make it stop looking like an input field, so only an EDIT is sorted to
+        // the field color.
         WM_CTLCOLORSTATIC if is_dark && is_edit => CtlColorFill::Field,
         WM_CTLCOLORSTATIC => CtlColorFill::Window,
         WM_CTLCOLORBTN if is_dark => CtlColorFill::Window,
@@ -438,27 +467,30 @@ fn ctl_color_fill(is_dark: bool, message: u32, is_edit: bool) -> CtlColorFill {
     }
 }
 
-/// `WM_CTLCOLOR*` へテーマの配色を与える。
+/// Gives the theme palette to `WM_CTLCOLOR*`.
 ///
-/// `host` はメッセージを受け取った側（ダイアログ本体、またはコンテナ）で、そこに凍結された
-/// モードで塗る。対象外のメッセージ・配色を持ち込まない組み合わせでは `None` を返し、
-/// 呼び出し元の従来経路へ落とす（判定は [`ctl_color_fill`]）。共通 wnd_proc とコンテナ用
-/// サブクラス（[`install_container_subclass`]）の双方から使う。
+/// `host` is the side that received the message (the dialog body, or a container), and it paints
+/// with the mode frozen there. For a message out of scope, or a combination that brings in no
+/// palette, it returns `None` and falls to the caller's previous route (the judgment is
+/// [`ctl_color_fill`]). It is used from both the shared wnd_proc and the container subclass
+/// ([`install_container_subclass`]).
 pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     let p = palette_for(host);
     let hdc = HDC(wparam.0 as *mut _);
     let ctl = HWND(lparam.0 as *mut _);
-    // クラス名の取得はダークの `WM_CTLCOLORSTATIC` でしか要らないので、そこでだけ払う。
+    // Getting the class name is needed only for the dark `WM_CTLCOLORSTATIC`, so the cost is paid
+    // only there.
     let is_edit = p.is_dark
         && message == WM_CTLCOLORSTATIC
         && class_name_of(ctl).eq_ignore_ascii_case("EDIT");
 
     match ctl_color_fill(p.is_dark, message, is_edit) {
         CtlColorFill::Field => {
-            // 有効／無効を見るのは `WM_CTLCOLORSTATIC` へ化けて来た EDIT だけ。EDIT・LISTBOX が
-            // 自分のメッセージで来ている間は有効として塗る（`WM_CTLCOLORLISTBOX` は無効でも
-            // `WM_CTLCOLORSTATIC` に化けないので、ここで `is_enabled` を見ると無効な LISTBOX の
-            // 文字色が #903 から変わってしまう）。
+            // Enabled/disabled is looked at only for an EDIT that arrived disguised as
+            // `WM_CTLCOLORSTATIC`. While an EDIT / LISTBOX arrives with its own message it is
+            // painted as enabled (`WM_CTLCOLORLISTBOX` does not disguise itself as
+            // `WM_CTLCOLORSTATIC` even when disabled, so looking at `is_enabled` here would change
+            // the text color of a disabled LISTBOX from #903).
             let enabled = message != WM_CTLCOLORSTATIC || is_enabled(ctl);
             Some(fill_field(hdc, &p, enabled))
         }
@@ -467,9 +499,10 @@ pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = SetBkMode(hdc, TRANSPARENT);
             }
             if p.is_dark {
-                // 文字色を持ち込むのはダークだけ。ライトとハイコントラストでは OS の既定
-                // （有効なら `COLOR_WINDOWTEXT`、無効なら `COLOR_GRAYTEXT`）がそのまま正解で、
-                // 焼き付け済みのパレットから塗ると設定変更後にずれる余地を作るだけになる。
+                // The text color is brought in only for dark. In light and high contrast the OS
+                // default (`COLOR_WINDOWTEXT` if enabled, `COLOR_GRAYTEXT` if disabled) is the
+                // correct answer as it is, and painting from the burned-in palette would only
+                // create room for drift after a setting change.
                 unsafe {
                     SetTextColor(
                         hdc,
@@ -488,13 +521,15 @@ pub fn on_ctl_color(host: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) ->
     }
 }
 
-/// ダイアログの地を塗るブラシ（`WM_CTLCOLORSTATIC` / `WM_CTLCOLORBTN` の戻り値）。
+/// The brush that paints the dialog background (the return value of `WM_CTLCOLORSTATIC` /
+/// `WM_CTLCOLORBTN`).
 ///
-/// ライトは [`window_brush`] のキャッシュではなく `GetSysColorBrush` を返す。キャッシュの
-/// ブラシは [`publish`] が [`CacheKey`] の変化を見て作り直すまで組み立て時の `GetSysColor` の
-/// 値を保持するのに対し、システムブラシは常に現在のシステム色で塗る。ライトの地は
-/// `COLOR_WINDOW` そのもの（[`DialogPalette::build`]）なので、追随の遅れる余地がないほうを採る。
-/// ダークの地はシステム色から導けないため、キャッシュのブラシを使うほかない。
+/// For light it returns `GetSysColorBrush`, not the cache of [`window_brush`]. The cached brush
+/// holds the `GetSysColor` value at build time until [`publish`] sees a change of [`CacheKey`] and
+/// rebuilds it, whereas a system brush always paints with the current system colors. The light
+/// background is `COLOR_WINDOW` itself ([`DialogPalette::build`]), so the one with no room for
+/// delayed following is chosen. The dark background cannot be derived from the system colors, so
+/// there is no choice but to use the cached brush.
 pub fn static_bg_brush(p: &DialogPalette) -> HBRUSH {
     if p.is_dark {
         window_brush(true)
@@ -523,23 +558,24 @@ fn is_enabled(hwnd: HWND) -> bool {
 }
 
 // ============================================================
-// SetWindowTheme の配布
+// Distribution of SetWindowTheme
 // ============================================================
 
-/// ダイアログ本体と全子孫コントロールへテーマを適用する。
+/// Applies the theme to the dialog body and all descendant controls.
 ///
-/// `WM_CREATE`（＝各ダイアログの `on_create` でコントロールを作り切ったあと）から 1 回呼ぶ。
-/// ここが実効モードを解決する唯一の点で、解決した値はこのダイアログが閉じるまで凍結される
-/// （[`freeze_is_dark`]）。
+/// Called once from `WM_CREATE` (= after each dialog has finished creating its controls in
+/// `on_create`). This is the only point that resolves the effective mode, and the resolved value
+/// is frozen until this dialog is closed ([`freeze_is_dark`]).
 ///
-/// # ライトでも子孫を辿る（#1263）
+/// # Descendants are walked in light too (#1263)
 ///
-/// 暗色を持ち込む処理（`SetWindowTheme` の配布・入力欄の枠描画）はダークだけの話だが、
-/// **コンテナ用サブクラスの設置は明暗どちらでも要る**。子を抱える `STATIC`（設定ダイアログの
-/// パネル）の子が出す `WM_CTLCOLORSTATIC` はダイアログ本体ではなくコンテナへ飛ぶので、
-/// ここで辿らないとライトのラベルが既定処理の `COLOR_BTNFACE` で灰色の帯になる。
-/// 以前はこの関数がライトで早期 return しており、[`on_ctl_color`] をライト対応させても
-/// コンテナにサブクラスが無いままで効かない。
+/// The processing that brings in dark colors (the distribution of `SetWindowTheme`, the border
+/// drawing of input fields) concerns dark only, but **installing the container subclass is needed
+/// in both light and dark**. The `WM_CTLCOLORSTATIC` issued by a child of a `STATIC` that holds
+/// children (a panel of the settings dialog) goes to the container, not the dialog body, so
+/// unless it is walked here, labels in light get the default processing's `COLOR_BTNFACE` and
+/// become a gray band. This function used to return early in light, and even after making
+/// [`on_ctl_color`] light-aware it had no effect while the container had no subclass.
 pub fn apply_to_dialog(window: HWND) {
     let is_dark = resolve_current();
     freeze_is_dark(window, is_dark);
@@ -550,7 +586,7 @@ pub fn apply_to_dialog(window: HWND) {
     theme_children(window, &palette_of(is_dark));
 }
 
-/// タイトルバーの明暗をテーマへ揃える。
+/// Aligns the light/dark of the title bar to the theme.
 fn set_immersive_dark_titlebar(window: HWND, is_dark: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     let dark: u32 = u32::from(is_dark);
@@ -564,7 +600,7 @@ fn set_immersive_dark_titlebar(window: HWND, is_dark: bool) {
     }
 }
 
-/// 直下の子を左から順に辿ってテーマを適用する。
+/// Walks the direct children in order from the left and applies the theme.
 fn theme_children(parent: HWND, p: &DialogPalette) {
     let mut child = unsafe { GetWindow(parent, GW_CHILD) }.unwrap_or_default();
     while !child.0.is_null() {
@@ -573,7 +609,7 @@ fn theme_children(parent: HWND, p: &DialogPalette) {
     }
 }
 
-/// コントロール 1 個を処理する。暗色化はダークだけ、コンテナの走査は明暗共通。
+/// Handles one control. Darkening is for dark only; the container scan is common to light and dark.
 fn theme_control(hwnd: HWND, p: &DialogPalette) {
     let class = class_name_of(hwnd);
     if p.is_dark {
@@ -581,36 +617,38 @@ fn theme_control(hwnd: HWND, p: &DialogPalette) {
     }
 
     if is_composite(&class) {
-        // COMBOBOX の内側 EDIT へ `SetWindowTheme` を掛けると `WM_CTLCOLOREDIT` が飛ばなくなり
-        // 暗色ブラシを返せない（#833 実測）。ListView のヘッダー等も同様に内部構造なので、
-        // 複合コントロールの内側へは降りない。
+        // If `SetWindowTheme` is applied to the inner EDIT of a COMBOBOX, `WM_CTLCOLOREDIT` is no
+        // longer sent and a dark brush cannot be returned (measured in #833). The header of a
+        // ListView and the like are internal structure too, so it does not descend into the inside
+        // of a composite control.
         return;
     }
     if has_children(hwnd) {
-        // 設定ダイアログのパネルのように、子を抱える STATIC は「コンテナ」として振る舞う。
-        // 子の `WM_CTLCOLOR*` はダイアログではなくこのコンテナへ飛ぶため、サブクラスして
-        // 自分で答えさせる（ライトでも要る。#1263）。
+        // A STATIC that holds children, like a panel of the settings dialog, behaves as a
+        // "container". The `WM_CTLCOLOR*` of the children goes to this container, not the dialog,
+        // so it is subclassed to answer by itself (needed in light too; #1263).
         install_container_subclass(hwnd, p.is_dark);
         theme_children(hwnd, p);
     }
 }
 
-/// コントロール 1 個へクラス別のダークテーマを適用する。ダークでのみ呼ぶ。
+/// Applies the per-class dark theme to one control. Called only in dark.
 fn darken_control(hwnd: HWND, class: &str, p: &DialogPalette) {
     dark_mode::allow_dark_mode_for_window(hwnd, true);
 
     match class {
-        // 押しボタン・チェック・ラジオ。グリフと文字色はテーマが暗色で描く——**ラジオの
-        // ラベルだけは例外**で、テーマがその文字色を持たないので自前で描く（#1671）。
+        // Push buttons, check boxes and radios. The theme draws the glyph and the text color in
+        // dark — **the label of a radio is the only exception**, and since the theme has no text
+        // color for it, it is drawn by ourselves (#1671).
         "Button" | "BUTTON" | "ScrollBar" | "SCROLLBAR" => {
             set_theme(hwnd, w!("DarkMode_Explorer"));
             if needs_own_label(class, window_style(hwnd)) {
                 install_radio_label_subclass(hwnd);
             }
         }
-        // 枠付き入力欄。`CFD`（Common File Dialog）のダーク枠を借りる。LISTBOX もファイル
-        // ダイアログの一覧と同じ扱いで、`DarkMode_Explorer` では `WS_EX_CLIENTEDGE` が
-        // 明色のまま残る（実測）。
+        // Input fields with a border. The dark border of `CFD` (Common File Dialog) is borrowed.
+        // LISTBOX is treated the same as the list of the file dialog, and with `DarkMode_Explorer`
+        // the `WS_EX_CLIENTEDGE` stays light (measured).
         "Edit" | "EDIT" | "ListBox" | "LISTBOX" | "ComboBox" | "COMBOBOX" | "ComboBoxEx32"
         | "SysDateTimePick32" => {
             set_theme(hwnd, w!("DarkMode_CFD"));
@@ -624,8 +662,9 @@ fn darken_control(hwnd: HWND, class: &str, p: &DialogPalette) {
             send_color(hwnd, LVM_SETBKCOLOR, p.field_bg);
             send_color(hwnd, LVM_SETTEXTBKCOLOR, p.field_bg);
             send_color(hwnd, LVM_SETTEXTCOLOR, p.field_text);
-            // ヘッダーは ListView が内部で作る別ウィンドウで、親のテーマを継がない。
-            // 明示的に取りに行かないと白いまま残る（実測）。
+            // The header is a separate window that the ListView creates internally, and it does not
+            // inherit the parent's theme. Unless it is fetched explicitly it stays white
+            // (measured).
             let header = send_message(hwnd, LVM_GETHEADER);
             if !header.0.is_null() {
                 dark_mode::allow_dark_mode_for_window(header, true);
@@ -639,14 +678,15 @@ fn darken_control(hwnd: HWND, class: &str, p: &DialogPalette) {
             send_color(hwnd, TVM_SETBKCOLOR, p.field_bg);
             send_color(hwnd, TVM_SETTEXTCOLOR, p.field_text);
         }
-        // プログレスバーには OS のダークテーマが無い（`DarkMode_*` クラスが存在しない）。
-        // 素の見た目のままにする。
+        // The progress bar has no OS dark theme (no `DarkMode_*` class exists). It is left with its
+        // plain look.
         "msctls_progress32" => {}
         _ => {}
     }
 }
 
-/// 内部に自前の子ウィンドウを持ち、外から触ってはいけないコントロールか。
+/// Whether it is a control that has child windows of its own inside and must not be touched from
+/// outside.
 fn is_composite(class: &str) -> bool {
     matches!(
         class,
@@ -674,7 +714,7 @@ fn send_color(hwnd: HWND, message: u32, color: COLORREF) {
     }
 }
 
-/// 戻り値がウィンドウハンドルのメッセージ（`LVM_GETHEADER` 等）を送る。
+/// Sends a message whose return value is a window handle (`LVM_GETHEADER` and the like).
 fn send_message(hwnd: HWND, message: u32) -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
     HWND(unsafe { SendMessageW(hwnd, message, None, None) }.0 as *mut _)
@@ -687,7 +727,7 @@ fn has_children(hwnd: HWND) -> bool {
         .is_null()
 }
 
-/// ウィンドウクラス名を取得する。取得できなければ空文字列。
+/// Gets the window class name. An empty string if it cannot be obtained.
 fn class_name_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -698,15 +738,16 @@ fn class_name_of(hwnd: HWND) -> String {
 }
 
 // ============================================================
-// コンテナ用サブクラス
+// Container subclass
 // ============================================================
 
-/// サブクラス前の wnd_proc を退避するプロパティ名。コンテナ用。
+/// The name of the property that sets aside the pre-subclass wnd_proc. For containers.
 const PROP_OLD_PROC: PCWSTR = w!("nextfiler_dlg_theme_old_proc");
-/// 同上。入力欄の枠描画用。
+/// Same as above. For the border drawing of input fields.
 const PROP_FIELD_OLD_PROC: PCWSTR = w!("nextfiler_dlg_field_old_proc");
 
-/// サブクラスを掛け、退避した wnd_proc を返す。すでに掛かっていれば 0 を返す。
+/// Applies the subclass and returns the wnd_proc that was set aside. Returns 0 if it is already
+/// applied.
 fn subclass(
     hwnd: HWND,
     prop: PCWSTR,
@@ -729,7 +770,7 @@ fn subclass(
     }
 }
 
-/// 退避した wnd_proc へ転送する。`WM_NCDESTROY` ではサブクラスを外す。
+/// Forwards to the wnd_proc that was set aside. At `WM_NCDESTROY` the subclass is removed.
 fn forward(hwnd: HWND, prop: PCWSTR, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetPropW, RemovePropW, SetWindowLongPtrW,
@@ -747,8 +788,8 @@ fn forward(hwnd: HWND, prop: PCWSTR, message: u32, wparam: WPARAM, lparam: LPARA
         }
         release(hwnd);
     }
-    // SAFETY: `old_proc` は `SetWindowLongPtrW(GWLP_WNDPROC)` が返した直前の wnd_proc であり、
-    //         同一シグネチャの関数ポインタとして呼び出せる。
+    // SAFETY: `old_proc` is the previous wnd_proc returned by `SetWindowLongPtrW(GWLP_WNDPROC)`,
+    //         and can be called as a function pointer of the same signature.
     unsafe {
         CallWindowProcW(
             Some(std::mem::transmute::<
@@ -764,22 +805,24 @@ fn forward(hwnd: HWND, prop: PCWSTR, message: u32, wparam: WPARAM, lparam: LPARA
 }
 
 // ============================================================
-// 入力欄の枠
+// Border of input fields
 // ============================================================
 
-/// 入力欄の `WS_EX_CLIENTEDGE` の窪み枠をテーマ色の 1px 枠へ差し替えるサブクラスを掛ける。
+/// Applies a subclass that replaces the recessed frame of `WS_EX_CLIENTEDGE` of an input field with
+/// a 1px frame in the theme color.
 ///
-/// 窪み枠は非クライアント領域で `DefWindowProc` が描き、そこはダークテーマを一切見ない
-/// （実測: コントロールによって純白 #FFFFFF や #9B9B9B が残る）。かといって
-/// `WS_EX_CLIENTEDGE` を外すと枠が完全に消えて入力欄に見えなくなる（`DarkMode_CFD` は
-/// 枠なしの EDIT に枠を描かない）ため、窪み枠は残したまま上から塗り替える。
+/// The recessed frame is drawn by `DefWindowProc` in the non-client area, and that never looks at
+/// the dark theme (measured: depending on the control, pure white #FFFFFF or #9B9B9B remains). On
+/// the other hand, removing `WS_EX_CLIENTEDGE` makes the frame vanish completely and the field no
+/// longer looks like an input field (`DarkMode_CFD` does not draw a border on a borderless EDIT),
+/// so the recessed frame is kept and painted over from above.
 fn install_field_border_subclass(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SetWindowPos, WS_EX_CLIENTEDGE,
     };
 
-    // 窪み枠を持たないコントロール（枠なしで置かれている入力欄）は塗る場所が無い。
+    // A control without a recessed frame (an input field placed borderless) has no place to paint.
     let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     if ex & WS_EX_CLIENTEDGE.0 as isize == 0 {
         return;
@@ -787,9 +830,9 @@ fn install_field_border_subclass(hwnd: HWND) {
     if subclass(hwnd, PROP_FIELD_OLD_PROC, field_border_subclass_proc) == 0 {
         return;
     }
-    // 枠を描くのは自分の `WM_NCPAINT` なので、モードもこのコントロール自身へ焼き付ける。
+    // The border is drawn by our own `WM_NCPAINT`, so the mode is burned into this control itself.
     freeze_is_dark(hwnd, true);
-    // 枠を描き直させる（サブクラス前に描かれた明色の窪み枠を消す）。
+    // Make it redraw the border (erase the light recessed frame drawn before the subclass).
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -813,14 +856,15 @@ unsafe extern "system" fn field_border_subclass_proc(
 
     let res = forward(window, PROP_FIELD_OLD_PROC, message, wparam, lparam);
     if message == WM_NCPAINT {
-        // 既定の描画（窪み枠とスクロールバー）を通したうえで、外周 2px だけ塗り替える。
-        // スクロールバーは枠の内側なので潰さない。
+        // After passing through the default drawing (the recessed frame and the scroll bar), only
+        // the outer 2px is painted over. The scroll bar is inside the frame, so it is not covered.
         paint_field_border(window);
     }
     res
 }
 
-/// 非クライアント領域の外周 2px を、テーマの枠色（外側 1px）と入力欄の地（内側 1px）で塗る。
+/// Paints the outer 2px of the non-client area with the theme's border color (outer 1px) and the
+/// background of the input field (inner 1px).
 fn paint_field_border(window: HWND) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{FrameRect, GetWindowDC, ReleaseDC};
@@ -839,7 +883,8 @@ fn paint_field_border(window: HWND) {
         if hdc.is_invalid() {
             return;
         }
-        // GetWindowDC の原点はウィンドウ左上なので、矩形もウィンドウ相対へ畳む。
+        // The origin of GetWindowDC is the top-left of the window, so the rectangle is also folded
+        // into window-relative coordinates.
         let outer = RECT {
             left: 0,
             top: 0,
@@ -861,20 +906,23 @@ fn paint_field_border(window: HWND) {
     }
 }
 
-/// 子を抱えるコンテナへ `WM_CTLCOLOR*` を処理するサブクラスを掛ける。
+/// Applies a subclass that handles `WM_CTLCOLOR*` to a container that holds children.
 ///
-/// 二重適用は退避プロパティの有無で防ぐ。既存のサブクラス（設定ダイアログの
-/// `bm_panel_subclass_proc` 等）が居ても、その手前に挟まって残りを転送するだけなので壊さない。
+/// Double application is prevented by the presence of the set-aside property. Even if an existing
+/// subclass (such as `bm_panel_subclass_proc` of the settings dialog) is there, this only sits in
+/// front of it and forwards the rest, so nothing is broken.
 ///
-/// ライト（`is_dark == false`）でも掛ける。[`on_ctl_color`] がライトの `WM_CTLCOLORSTATIC` に
-/// 答えるのはこのサブクラス経由で、掛けないままだと既定処理の `COLOR_BTNFACE` が返って
-/// ラベルが灰色の帯になる（#1263）。ライトで答えない他のメッセージは [`forward`] が退避先へ
-/// 素通しするので、サブクラスが増えても振る舞いは変わらない。
+/// It is applied in light (`is_dark == false`) too. [`on_ctl_color`] answers light's
+/// `WM_CTLCOLORSTATIC` through this subclass, and if it were not applied, the default processing's
+/// `COLOR_BTNFACE` would be returned and the labels would become a gray band (#1263). Other
+/// messages that light does not answer are passed straight through to the set-aside destination by
+/// [`forward`], so the behavior does not change even though subclasses increase.
 fn install_container_subclass(hwnd: HWND, is_dark: bool) {
     if subclass(hwnd, PROP_OLD_PROC, container_subclass_proc) == 0 {
         return;
     }
-    // 子の `WM_CTLCOLOR*` に答えるのはこのコンテナなので、モードもここへ焼き付ける。
+    // This container is what answers the `WM_CTLCOLOR*` of the children, so the mode is burned in
+    // here too.
     freeze_is_dark(hwnd, is_dark);
 }
 
@@ -895,36 +943,42 @@ unsafe extern "system" fn container_subclass_proc(
 }
 
 // ============================================================
-// ラジオボタンのラベル（#1671）
+// Labels of radio buttons (#1671)
 // ============================================================
 
-/// `Button` テーマの `BP_RADIOBUTTON` パート。
+/// The `BP_RADIOBUTTON` part of the `Button` theme.
 const BP_RADIOBUTTON: i32 = 2;
-/// `RBS_UNCHECKEDNORMAL`。未選択の基準状態で、ホット / 押下 / 無効が +1 / +2 / +3 と続く。
+/// `RBS_UNCHECKEDNORMAL`. The base state of unselected; hot / pressed / disabled follow as +1 / +2
+/// / +3.
 const RBS_UNCHECKED_NORMAL: i32 = 1;
-/// `RBS_CHECKEDNORMAL`。選択済みの基準状態。並びは未選択側と同じ。
+/// `RBS_CHECKEDNORMAL`. The base state of selected. The order is the same as the unselected side.
 const RBS_CHECKED_NORMAL: i32 = 5;
 
-/// サブクラス前の wnd_proc を退避するプロパティ名。ラジオのラベル描画用。
+/// The name of the property that sets aside the pre-subclass wnd_proc. For the label drawing of
+/// radios.
 const PROP_RADIO_OLD_PROC: PCWSTR = w!("nextfiler_dlg_radio_old_proc");
 
-/// ラベルを自前で描く必要があるコントロールか。
+/// Whether it is a control whose label must be drawn by ourselves.
 ///
-/// # なぜラジオだけなのか（#1671）
+/// # Why only radios (#1671)
 ///
-/// テーマ済みの `BUTTON` はラベルを自分で描き、その文字色は
-/// `GetThemeColor(part, state, TMT_TEXTCOLOR)` から取る。ところが **`BP_RADIOBUTTON` パートは
-/// この属性を持たない**——`DarkMode_Explorer` / `DarkMode_CFD` / `Explorer` / 既定のどれで開いても
-/// `E_ELEMENTNOTFOUND (0x80070490)` が返る（実測）。属性が無いと既定の黒へ落ちるため、ライトでは
-/// 正解だがダークでは地に沈む。`BP_CHECKBOX` は `#FFFFFF` を持つので同じテーマ名でも白く出る。
+/// A themed `BUTTON` draws its label by itself and takes the text color from
+/// `GetThemeColor(part, state, TMT_TEXTCOLOR)`. But **the `BP_RADIOBUTTON` part does not have this
+/// attribute** — whether it is opened with `DarkMode_Explorer` / `DarkMode_CFD` / `Explorer` or
+/// the default, `E_ELEMENTNOTFOUND (0x80070490)` is returned (measured). Without the attribute it
+/// falls to the default black, which is correct in light but sinks into the background in dark.
+/// `BP_CHECKBOX` has `#FFFFFF`, so even with the same theme name it comes out white.
 ///
-/// `WM_CTLCOLORSTATIC` で文字色を渡しても効かない（テーマ済みボタンは DC の色を見ない）。
-/// `NM_CUSTOMDRAW` の `CDDS_PREPAINT` で `SetTextColor` しても同じく黒のままで、テーマを外すと
-/// 文字色は直る代わりにグリフが古典描画（白い丸）へ落ちる——いずれも実測で潰した。残るのは
-/// **グリフはテーマに描かせ、ラベルだけ自前で描く**形だけで、それがこのサブクラスにあたる。
+/// Passing a text color with `WM_CTLCOLORSTATIC` has no effect (a themed button does not look at
+/// the color of the DC). Calling `SetTextColor` in `CDDS_PREPAINT` of `NM_CUSTOMDRAW` stays black
+/// in the same way, and removing the theme fixes the text color but drops the glyph to classic
+/// drawing (a white circle) — each was ruled out by measurement. What remains is only the form
+/// **where the theme draws the glyph and we draw only the label**, and that is what this subclass
+/// is.
 ///
-/// 判定に明暗を含めないのは、呼ぶ側が [`darken_control`]（ダークでしか通らない）1 か所だからで、
-/// ここへ `is_dark` を持ち込むと同じ条件が 2 か所に増える。
+/// The judgment does not include light/dark because the caller is the single place
+/// [`darken_control`] (which is passed only in dark), and bringing `is_dark` in here would make the
+/// same condition appear in 2 places.
 fn needs_own_label(class: &str, style: u32) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         BS_AUTORADIOBUTTON, BS_LEFTTEXT, BS_MULTILINE, BS_PUSHLIKE, BS_RADIOBUTTON, BS_TYPEMASK,
@@ -933,13 +987,15 @@ fn needs_own_label(class: &str, style: u32) -> bool {
     if !class.eq_ignore_ascii_case("BUTTON") {
         return false;
     }
-    // 押しボタンとして描かれるラジオ（`BS_PUSHLIKE`）は `BP_PUSHBUTTON` パートで描かれ、
-    // そちらはテーマが文字色を持つ（実測 `#FFFFFF`）ので触らない。
+    // A radio drawn as a push button (`BS_PUSHLIKE`) is drawn with the `BP_PUSHBUTTON` part, for
+    // which the theme has a text color (measured `#FFFFFF`), so it is not touched.
     //
-    // **[`paint_radio`] が組めない配置も外す**——グリフを右へ置く `BS_LEFTTEXT` と、ラベルを
-    // 折り返す `BS_MULTILINE`。引き受けると色が直る代わりに並びが崩れる（前者は左右が逆、
-    // 後者は 1 行に潰れて切れる）ので、色より配置を優先して既定描画へ残す。アプリのラジオ
-    // 12 個はどれもこの形を使っておらず、使い出したらここと [`paint_radio`] を対で足すことになる。
+    // **Layouts that [`paint_radio`] cannot build are excluded too** — `BS_LEFTTEXT`, which puts
+    // the glyph on the right, and `BS_MULTILINE`, which wraps the label. Taking them on would fix
+    // the color but break the arrangement (the former reverses left and right, the latter
+    // collapses to one row and gets cut off), so the arrangement is prioritized over the color
+    // and they are left to the default drawing. None of the app's 12 radios uses these forms, and
+    // if one starts to, this and [`paint_radio`] will have to be extended as a pair.
     if style & (BS_PUSHLIKE as u32 | BS_LEFTTEXT as u32 | BS_MULTILINE as u32) != 0 {
         return false;
     }
@@ -949,8 +1005,9 @@ fn needs_own_label(class: &str, style: u32) -> bool {
     )
 }
 
-/// テーマのパート状態を決める。`RBS_*` は未選択 4 つ・選択済み 4 つが
-/// 「通常 / ホット / 押下 / 無効」の順に並ぶので、基準値からの相対で表せる。
+/// Decides the part state of the theme. `RBS_*` has 4 unselected and 4 selected states lined up in
+/// the order "normal / hot / pressed / disabled", so they can be expressed relative to the base
+/// value.
 fn radio_part_state(checked: bool, enabled: bool, pushed: bool, hot: bool) -> i32 {
     let base = if checked {
         RBS_CHECKED_NORMAL
@@ -968,11 +1025,11 @@ fn radio_part_state(checked: bool, enabled: bool, pushed: bool, hot: bool) -> i3
     }
 }
 
-/// グリフ幅からラベルの左端までの間隔。
+/// The gap from the glyph width to the left edge of the label.
 ///
-/// OS の描画を採寸して決めた（144dpi・グリフ幅 20px でラベルの最左インクが x=26、
-/// `glyph_w / 4 == 5` を足した位置と一致）。DPI はグリフ幅に乗っているので、比で持てば
-/// 別の DPI でも追随する。
+/// Decided by measuring the OS drawing (at 144dpi with a glyph width of 20px the leftmost ink of
+/// the label is at x=26, which matches the position with `glyph_w / 4 == 5` added). The DPI is
+/// carried in the glyph width, so holding it as a ratio follows other DPIs too.
 fn radio_label_gap(glyph_width: i32) -> i32 {
     glyph_width / 4
 }
@@ -982,12 +1039,12 @@ fn window_style(hwnd: HWND) -> u32 {
     unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
 }
 
-/// ラジオのラベルを自前で描くサブクラスを掛ける。ダークでのみ呼ぶ。
+/// Applies a subclass that draws the label of a radio by ourselves. Called only in dark.
 fn install_radio_label_subclass(hwnd: HWND) {
     if subclass(hwnd, PROP_RADIO_OLD_PROC, radio_label_subclass_proc) == 0 {
         return;
     }
-    // 描くのはこのコントロール自身なので、モードもここへ焼き付ける（[`palette_for`]）。
+    // This control itself does the drawing, so the mode is burned in here (see [`palette_for`]).
     freeze_is_dark(hwnd, true);
 }
 
@@ -1001,22 +1058,23 @@ unsafe extern "system" fn radio_label_subclass_proc(
     use windows::Win32::UI::Controls::{CloseThemeData, OpenThemeData};
     use windows::Win32::UI::WindowsAndMessaging::{WM_ERASEBKGND, WM_PAINT, WM_PRINTCLIENT};
 
-    // 描画に関わる 3 つ以外はテーマを開かずに素通しする（`OpenThemeData` はマウス移動の
-    // たびに払ってよい値段ではない）。
+    // Everything other than the 3 related to drawing passes straight through without opening the
+    // theme (`OpenThemeData` is not a price that may be paid at every mouse move).
     if !matches!(message, WM_ERASEBKGND | WM_PAINT | WM_PRINTCLIENT) {
         return forward(window, PROP_RADIO_OLD_PROC, message, wparam, lparam);
     }
-    // グリフはテーマにしか描けない。開けないなら自前描画へ入らず既定へ返す——テーマが
-    // 無いときは `WM_CTLCOLORSTATIC` の文字色がそのまま効くので、色は既定描画でも正しい（実測）。
+    // Only the theme can draw the glyph. If it cannot be opened, it does not enter its own drawing
+    // and returns to the default — when there is no theme, the text color of `WM_CTLCOLORSTATIC`
+    // takes effect as it is, so the color is correct even with the default drawing (measured).
     let theme = unsafe { OpenThemeData(Some(window), w!("Button")) };
     if theme.0 == 0 {
         return forward(window, PROP_RADIO_OLD_PROC, message, wparam, lparam);
     }
 
     let result = match message {
-        // 地は `WM_PAINT` で全面塗り直すので、先に消させない（消してから描くまでの間が
-        // ちらつきの種になる。`WM_ERASEBKGND` は `WM_PAINT` とは別のメッセージで、そこだけ
-        // 合成に載ることがある）。
+        // The background is repainted entirely at `WM_PAINT`, so it is not erased first (the gap
+        // between erasing and drawing is a seed of flicker. `WM_ERASEBKGND` is a message separate
+        // from `WM_PAINT`, and only it can end up in the composition).
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1027,8 +1085,9 @@ unsafe extern "system" fn radio_label_subclass_proc(
             }
             LRESULT(0)
         }
-        // `PrintWindow` / `WM_PRINTCLIENT` は画面と同じ絵を要求する経路。`WM_PAINT` と
-        // 同じ描画を通さないと、実機検証で撮った画像だけが既定描画（黒文字）になる。
+        // `PrintWindow` / `WM_PRINTCLIENT` is a route that asks for the same picture as the screen.
+        // Unless it goes through the same drawing as `WM_PAINT`, only the images captured in
+        // real-machine verification come out with the default drawing (black text).
         _ => {
             paint_radio(window, HDC(wparam.0 as *mut _), theme);
             LRESULT(0)
@@ -1040,7 +1099,8 @@ unsafe extern "system" fn radio_label_subclass_proc(
     result
 }
 
-/// ラジオ 1 個を描く。グリフはテーマ、ラベルはテーマの配色で自前描画する。
+/// Draws one radio. The glyph is by the theme, and the label is drawn by ourselves with the theme's
+/// colors.
 fn paint_radio(window: HWND, hdc: HDC, theme: windows::Win32::UI::Controls::HTHEME) {
     use windows::Win32::Foundation::{RECT, SIZE};
     use windows::Win32::Graphics::Gdi::{
@@ -1051,7 +1111,8 @@ fn paint_radio(window: HWND, hdc: HDC, theme: windows::Win32::UI::Controls::HTHE
         BM_GETSTATE, BST_FOCUS, BST_PUSHED, GetClientRect, SendMessageW, UISF_HIDEACCEL,
         UISF_HIDEFOCUS, WM_GETFONT, WM_QUERYUISTATE,
     };
-    // `BST_CHECKED` / `BST_HOT` は `Win32::UI::Controls` 側にある（前者は状態の列挙型）。
+    // `BST_CHECKED` / `BST_HOT` are on the `Win32::UI::Controls` side (the former is an enumeration
+    // type of states).
     use windows::Win32::UI::Controls::{BST_CHECKED, BST_HOT};
 
     let p = palette_for(window);
@@ -1072,8 +1133,8 @@ fn paint_radio(window: HWND, hdc: HDC, theme: windows::Win32::UI::Controls::HTHE
         btn_state & BST_HOT != 0,
     );
 
-    // グリフ。テーマが寸法を持たないことは無いが、持たなければラベルだけ描いて済ませる
-    // （文字が消えるより丸が消えるほうが軽い）。
+    // The glyph. It is not expected that the theme has no dimensions, but if it has none, only the
+    // label is drawn and it is left at that (losing the circle is lighter than losing the text).
     let glyph: SIZE =
         unsafe { GetThemePartSize(theme, Some(hdc), BP_RADIOBUTTON, state, None, TS_DRAW) }
             .unwrap_or(SIZE { cx: 0, cy: 0 });
@@ -1090,7 +1151,8 @@ fn paint_radio(window: HWND, hdc: HDC, theme: windows::Win32::UI::Controls::HTHE
         }
     }
 
-    // ラベル。`&` の下線とフォーカス枠の出し方は OS の既定に合わせる（`WM_QUERYUISTATE`）。
+    // The label. How the `&` underline and the focus rectangle are shown follows the OS default
+    // (`WM_QUERYUISTATE`).
     let ui_state = unsafe { SendMessageW(window, WM_QUERYUISTATE, None, None) }.0 as u32;
     let mut format = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
     if ui_state & UISF_HIDEACCEL != 0 {
@@ -1121,7 +1183,7 @@ fn paint_radio(window: HWND, hdc: HDC, theme: windows::Win32::UI::Controls::HTHE
     }
 }
 
-/// ラベルの実寸を測ってフォーカス枠を描く。
+/// Measures the real size of the label and draws the focus rectangle.
 fn draw_focus_rect(
     hdc: HDC,
     client: &windows::Win32::Foundation::RECT,
@@ -1150,7 +1212,7 @@ fn draw_focus_rect(
     }
 }
 
-/// ウィンドウテキストを終端 NUL 抜きで読む。
+/// Reads the window text without the terminating NUL.
 fn window_text(window: HWND) -> Vec<u16> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
     let len = unsafe { GetWindowTextLengthW(window) };
@@ -1184,17 +1246,15 @@ mod tests {
 
     #[test]
     fn high_contrast_overrides_every_theme_setting() {
-        // ハイコントラストではライト経路（＝`GetSysColor` そのまま）だけを使う。設定が Dark でも
-        // 暗色パレットへ行かせない（#905）。
+        // In high contrast only the light route (= `GetSysColor` as it is) is used. Even if the
+        // setting is Dark it is not let go to the dark palette (#905).
         for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
-            assert!(
-                !resolve_is_dark(mode, true),
-                "{mode:?} でダークへ倒れている"
-            );
+            assert!(!resolve_is_dark(mode, true), "{mode:?} fell to dark");
         }
     }
 
-    /// ハイコントラスト黒に近い合成ライトパレット。`GetSysColor` に依存せずキーの比較だけを見る。
+    /// A synthetic light palette close to high contrast black. It does not depend on `GetSysColor`
+    /// and only looks at the key comparison.
     fn hc_black_palette() -> DialogPalette {
         DialogPalette {
             is_dark: false,
@@ -1222,9 +1282,10 @@ mod tests {
 
     #[test]
     fn cache_key_notices_a_palette_swap_within_high_contrast() {
-        // ハイコントラストを有効にしたまま黒系→白系のテーマへ移ると、`high_contrast` も
-        // accent も変わらないまま配色だけが変わる。ここを取りこぼすと、閉じて開き直した
-        // ダイアログまで旧配色のブラシで塗られ続ける（PR#1107 のレビュー指摘）。
+        // If the theme moves from a black one to a white one while high contrast stays enabled,
+        // neither `high_contrast` nor the accent changes and only the colors change. If this is
+        // missed, even a dialog closed and reopened keeps being painted with brushes of the old
+        // colors (pointed out in the PR#1107 review).
         let black = hc_black_key();
         let white = CacheKey {
             light: DialogPalette {
@@ -1234,15 +1295,16 @@ mod tests {
             },
             ..black
         };
-        assert_ne!(black, white, "配色の入れ替えを検出できていない");
+        assert_ne!(black, white, "a swap of the palette was not detected");
     }
 
     #[test]
     fn cache_key_notices_the_button_area_colors_alone() {
-        // `COLOR_BTNFACE` / `COLOR_BTNSHADOW` は `window_bg` とは別に
-        // `button_area_bg` / `field_border` / `separator` へ焼き込まれる。キーへ「読んでいる
-        // はずのシステム色」を並べる作りだとこの 2 色を書き漏らし、ボタン帯と枠だけ旧色で
-        // 残る（PR#1107 レビューの再指摘）。パレットそのものをキーにしていれば検出できる。
+        // `COLOR_BTNFACE` / `COLOR_BTNSHADOW` are burned into `button_area_bg` / `field_border` /
+        // `separator` separately from `window_bg`. A design that lists "the system colors it is
+        // supposed to read" in the key would forget these 2 colors, and only the button row and
+        // the border would stay in the old colors (pointed out again in the PR#1107 review). It
+        // can be detected if the palette itself is the key.
         let base = hc_black_key();
         for changed in [
             DialogPalette {
@@ -1268,15 +1330,16 @@ mod tests {
                     light: changed,
                     ..base
                 },
-                "ボタン帯／枠の色だけの変化を検出できていない: {changed:?}"
+                "a change of only the button row / border color was not detected: {changed:?}"
             );
         }
     }
 
     #[test]
     fn cache_key_covers_every_system_color_the_light_palette_reads() {
-        // キーが「導出後のパレットそのもの」であることを固定する。ここが個々のシステム色の
-        // 写しへ戻ると、`DialogPalette::build` が読む色が増えたときに取りこぼしが復活する。
+        // Pins that the key is "the derived palette itself". If this goes back to a copy of the
+        // individual system colors, the miss comes back when the colors that
+        // `DialogPalette::build` reads increase.
         let key = CacheKey::current(AccentColors::DEFAULT);
         assert_eq!(
             key.light,
@@ -1286,14 +1349,14 @@ mod tests {
 
     #[test]
     fn cache_key_is_stable_when_nothing_changed() {
-        // 逆に、何も変わっていなければ作り直さない（開いているダイアログのブラシを
-        // 差し替えてしまわないため）。
+        // Conversely, if nothing changed it is not rebuilt (so that the brushes of an open dialog
+        // are not swapped out).
         let key = CacheKey {
             high_contrast: false,
             ..hc_black_key()
         };
         assert_eq!(key, key);
-        // 変わる入力それぞれで作り直しが起きること。
+        // A rebuild happens for each input that changes.
         assert_ne!(
             key,
             CacheKey {
@@ -1315,8 +1378,9 @@ mod tests {
 
     #[test]
     fn light_palette_is_the_high_contrast_palette() {
-        // ハイコントラスト対応の土台は「ライト分岐がシステム色の写しであること」。ここが
-        // 固定値へ変わると、ハイコントラストでダイアログだけ白地に戻る（#905）。
+        // The foundation of high contrast support is "the light branch is a copy of the system
+        // colors". If this changes to fixed values, only the dialogs return to a white background
+        // in high contrast (#905).
         let p = DialogPalette::build(false, AccentColors::DEFAULT);
         let sys = |i| COLORREF(unsafe { GetSysColor(i) });
         assert_eq!(p.window_bg, sys(COLOR_WINDOW));
@@ -1327,8 +1391,9 @@ mod tests {
 
     #[test]
     fn both_surfaces_stay_available_at_once() {
-        // 表示中のダイアログが作成時モードのまま塗り続けられるよう、明暗の配色とブラシは
-        // 同時に生きている必要がある（片方を実効モードで差し替える作りだと混在する）。
+        // So that a dialog on display can keep painting in its creation-time mode, the palettes and
+        // brushes of light and dark must be alive at the same time (a design that swaps one by the
+        // effective mode would mix them).
         let dark = palette_of(true);
         let light = palette_of(false);
         assert!(dark.is_dark);
@@ -1355,20 +1420,23 @@ mod tests {
 
     #[test]
     fn dark_palette_separates_the_field_from_the_dialog_ground() {
-        // 入力欄が地に溶けると枠のない EDIT が見えなくなる。面が分かれていることを固定する。
+        // If the input field melts into the background, a borderless EDIT becomes invisible. Pins
+        // that the surfaces are separate.
         let p = DialogPalette::build(true, AccentColors::DEFAULT);
         assert_ne!(p.field_bg, p.window_bg);
         assert_ne!(p.button_area_bg, p.window_bg);
-        // 枠は入力欄の地からも背景からも見分けが付くこと（`WS_EX_CLIENTEDGE` の窪み枠を
-        // これで塗り替える。同色だと入力欄の輪郭が消える）。
+        // The border must be distinguishable from both the input field's background and the
+        // dialog background (the recessed frame of `WS_EX_CLIENTEDGE` is painted over with this.
+        // If it were the same color, the outline of the input field would vanish).
         assert_ne!(p.field_border, p.field_bg);
         assert_ne!(p.field_border, p.window_bg);
     }
 
     #[test]
     fn dark_field_selection_stays_readable() {
-        // 日時入力欄の選択フィールド（#996）。地と同色だと選択が見えず、文字が地に沈むと
-        // 値が読めなくなる。どちらも起きないことを固定する。
+        // The selected field of the date and time input field (#996). If it were the same color as
+        // the background the selection would be invisible, and if the text sank into the
+        // background the value could not be read. Pins that neither happens.
         let p = DialogPalette::build(true, AccentColors::DEFAULT);
         assert_ne!(p.field_selection, p.field_bg);
         assert_ne!(p.field_selection_text, p.field_selection);
@@ -1376,14 +1444,15 @@ mod tests {
 
     #[test]
     fn readable_text_follows_the_background_brightness() {
-        // 明るいアクセントには黒、暗いアクセントには白。
+        // Black for a light accent, white for a dark accent.
         assert_eq!(readable_on(COLORREF(0x00FFFFFF)), COLORREF(0x000000));
         assert_eq!(readable_on(COLORREF(0x00000000)), COLORREF(0x00FFFFFF));
     }
 
     #[test]
     fn light_palette_keeps_the_current_system_colors() {
-        // ライトは現行描画の写し。ここが崩れると既存ダイアログの見た目が変わる。
+        // Light is a copy of the current drawing. If this breaks, the look of the existing dialogs
+        // changes.
         let p = DialogPalette::build(false, AccentColors::DEFAULT);
         assert!(!p.is_dark);
         assert_eq!(p.window_bg, COLORREF(unsafe { GetSysColor(COLOR_WINDOW) }));
@@ -1400,15 +1469,17 @@ mod tests {
             p.separator,
             COLORREF(unsafe { GetSysColor(COLOR_BTNSHADOW) })
         );
-        // 強調テキスト（#801）はハイコントラストでも読める前景色を借りる。固定色へ変えると
-        // ハイコントラストで地に沈む。
+        // The emphasis text (#801) borrows a foreground color that is readable in high contrast
+        // too. If it were changed to a fixed color it would sink into the background in high
+        // contrast.
         assert_eq!(p.emphasis, COLORREF(unsafe { GetSysColor(COLOR_HOTLIGHT) }));
     }
 
     #[test]
     fn emphasis_is_distinguishable_from_the_plain_text() {
-        // 強調が通常文字と同色だと、色による補助が消えて文言だけが頼りになる（文言だけでも
-        // 意味は通るが、色を持つ以上は見分けが付くこと）。
+        // If the emphasis is the same color as the normal text, the aid by color vanishes and only
+        // the wording is relied on (the meaning gets across with the wording alone, but since it
+        // has a color, it must be distinguishable).
         for is_dark in [true, false] {
             let p = DialogPalette::build(is_dark, AccentColors::DEFAULT);
             assert_ne!(p.emphasis, p.text, "is_dark={is_dark}");
@@ -1416,81 +1487,81 @@ mod tests {
         }
     }
 
-    /// `ctl_color_fill` の入力と期待値。`(is_dark, message, is_edit) -> fill`。
+    /// The inputs and expected values of `ctl_color_fill`. `(is_dark, message, is_edit) -> fill`.
     fn fill_cases() -> Vec<(bool, u32, bool, CtlColorFill, &'static str)> {
         vec![
-            // --- #1263 の本題: ライトの STATIC には答える ---
+            // --- The heart of #1263: a STATIC in light is answered ---
             (
                 false,
                 WM_CTLCOLORSTATIC,
                 false,
                 CtlColorFill::Window,
-                "ライトのラベル: 既定処理へ落とすと COLOR_BTNFACE の灰色の帯になる",
+                "label in light: dropping it to the default processing makes a COLOR_BTNFACE gray band",
             ),
             (
                 false,
                 WM_CTLCOLORSTATIC,
                 true,
                 CtlColorFill::Window,
-                "ライトの読み取り専用/無効 EDIT: ライトは field_bg == window_bg なので地の色で答える",
+                "read-only/disabled EDIT in light: light has field_bg == window_bg, so it is answered with the background color",
             ),
-            // --- ライトの残りは OS の既定描画がそのまま正解 ---
+            // --- The rest of light: the OS default drawing is the correct answer as it is ---
             (
                 false,
                 WM_CTLCOLOREDIT,
                 false,
                 CtlColorFill::Default,
-                "ライトの入力欄",
+                "input field in light",
             ),
             (
                 false,
                 WM_CTLCOLORLISTBOX,
                 false,
                 CtlColorFill::Default,
-                "ライトのリストボックス",
+                "list box in light",
             ),
             (
                 false,
                 WM_CTLCOLORBTN,
                 false,
                 CtlColorFill::Default,
-                "ライトのボタン",
+                "button in light",
             ),
-            // --- ダークは #903 の従来どおり ---
+            // --- Dark is as before in #903 ---
             (
                 true,
                 WM_CTLCOLORSTATIC,
                 false,
                 CtlColorFill::Window,
-                "ダークのラベル",
+                "label in dark",
             ),
             (
                 true,
                 WM_CTLCOLORSTATIC,
                 true,
                 CtlColorFill::Field,
-                "ダークの読み取り専用/無効 EDIT: 地に溶けると入力欄に見えない",
+                "read-only/disabled EDIT in dark: melting into the background it would not look like an input field",
             ),
             (
                 true,
                 WM_CTLCOLOREDIT,
                 false,
                 CtlColorFill::Field,
-                "ダークの入力欄",
+                "input field in dark",
             ),
             (
                 true,
                 WM_CTLCOLORLISTBOX,
                 false,
                 CtlColorFill::Field,
-                "ダークのリストボックス",
+                "list box in dark",
             ),
             (
                 true,
                 WM_CTLCOLORBTN,
                 false,
                 CtlColorFill::Window,
-                "ダークのボタン",
+                "button in dark",
             ),
         ]
     }
@@ -1508,21 +1579,23 @@ mod tests {
 
     #[test]
     fn light_never_falls_back_for_a_label() {
-        // #1263 の退行ガード。ライトの `WM_CTLCOLORSTATIC` を `Default` へ戻すと、
-        // 既定処理がクラスの背景ブラシ（`COLOR_BTNFACE`）を返してラベルが灰色の帯になる。
-        // EDIT かどうかに関わらず答えること（ライトで EDIT だけ落とすと無効な入力欄が退行する）。
+        // The regression guard for #1263. If light's `WM_CTLCOLORSTATIC` is returned to `Default`,
+        // the default processing returns the class background brush (`COLOR_BTNFACE`) and the
+        // labels become a gray band. It must be answered whether or not it is an EDIT (if only the
+        // EDIT is dropped in light, a disabled input field regresses).
         for is_edit in [false, true] {
             assert_ne!(
                 ctl_color_fill(false, WM_CTLCOLORSTATIC, is_edit),
                 CtlColorFill::Default,
-                "ライトの STATIC が既定処理へ落ちている (is_edit={is_edit})"
+                "a STATIC in light fell to the default processing (is_edit={is_edit})"
             );
         }
     }
 
     #[test]
     fn unrelated_messages_are_left_alone() {
-        // `WM_CTLCOLOR*` 以外を掴むと、コンテナ用サブクラスが無関係なメッセージまで奪う。
+        // If anything other than `WM_CTLCOLOR*` is grabbed, the container subclass takes even
+        // unrelated messages.
         for is_dark in [true, false] {
             assert_eq!(
                 ctl_color_fill(is_dark, WM_CTLCOLORDLG, false),
@@ -1534,7 +1607,7 @@ mod tests {
 
     #[test]
     fn composite_controls_are_not_descended_into() {
-        // COMBOBOX の内側 EDIT へテーマを掛けると WM_CTLCOLOREDIT が止まる（#833）。
+        // If the theme is applied to the inner EDIT of a COMBOBOX, WM_CTLCOLOREDIT stops (#833).
         for class in [
             "COMBOBOX",
             "ComboBoxEx32",
@@ -1542,15 +1615,18 @@ mod tests {
             "SysTreeView32",
             "SysDateTimePick32",
         ] {
-            assert!(is_composite(class), "{class} は複合コントロール扱いのはず");
+            assert!(
+                is_composite(class),
+                "{class} should be treated as a composite control"
+            );
         }
         for class in ["EDIT", "BUTTON", "STATIC", "LISTBOX"] {
-            assert!(!is_composite(class), "{class} は複合コントロールではない");
+            assert!(!is_composite(class), "{class} is not a composite control");
         }
     }
 
     // ============================================================
-    // ラジオボタンのラベル（#1671）
+    // Labels of radio buttons (#1671)
     // ============================================================
 
     #[test]
@@ -1563,25 +1639,29 @@ mod tests {
         let radio = BS_AUTORADIOBUTTON as u32;
         assert!(needs_own_label("BUTTON", radio));
         assert!(needs_own_label("Button", BS_RADIOBUTTON as u32));
-        // 押しボタンとして描かれるラジオは `BP_PUSHBUTTON` パートで描かれ、そちらはテーマが
-        // 文字色を持つ。奪うと押しボタンの見た目を自前で作り直す羽目になる。
+        // A radio drawn as a push button is drawn with the `BP_PUSHBUTTON` part, for which the
+        // theme has a text color. Taking it over would force us to rebuild the look of a push
+        // button by ourselves.
         assert!(!needs_own_label("BUTTON", radio | BS_PUSHLIKE as u32));
-        // グリフ右・ラベル左の並びも、折り返しも `paint_radio` が組めない。
-        // 色より並びのほうが壊れるので引き受けない。
+        // `paint_radio` cannot build either the arrangement with the glyph on the right and the
+        // label on the left, or the wrapping. The arrangement breaks worse than the color, so
+        // they are not taken on.
         assert!(!needs_own_label("BUTTON", radio | BS_LEFTTEXT as u32));
         assert!(!needs_own_label("BUTTON", radio | BS_MULTILINE as u32));
-        // チェックボックスと押しボタンはテーマの文字色が効いている（#1671 の症状が出ない側）。
+        // For check boxes and push buttons the theme's text color takes effect (the side where the
+        // symptom of #1671 does not appear).
         assert!(!needs_own_label("BUTTON", BS_AUTOCHECKBOX as u32));
         assert!(!needs_own_label("BUTTON", BS_PUSHBUTTON as u32));
-        // BUTTON 以外は「ラジオのスタイル値」に見える bit が立っていても対象外。
+        // Anything other than BUTTON is out of scope even if bits that look like a "radio style
+        // value" are set.
         assert!(!needs_own_label("STATIC", radio));
         assert!(!needs_own_label("ScrollBar", radio));
     }
 
     #[test]
     fn the_radio_part_state_follows_the_button_state() {
-        // `RBS_*` は未選択 4 つ・選択済み 4 つが「通常 / ホット / 押下 / 無効」の順に並ぶ。
-        // 優先順位（無効 > 押下 > ホット）も含めて固定する。
+        // `RBS_*` has 4 unselected and 4 selected states lined up in the order "normal / hot /
+        // pressed / disabled". This pins them including the priority (disabled > pressed > hot).
         assert_eq!(radio_part_state(false, true, false, false), 1);
         assert_eq!(radio_part_state(false, true, false, true), 2);
         assert_eq!(radio_part_state(false, true, true, true), 3);
@@ -1594,12 +1674,14 @@ mod tests {
 
     #[test]
     fn the_label_gap_matches_the_os_layout() {
-        // OS の描画を採寸して決めた比（144dpi・グリフ幅 20px でラベル左端 +5px）。
+        // The ratio decided by measuring the OS drawing (at 144dpi with a glyph width of 20px the
+        // left edge of the label is +5px).
         assert_eq!(radio_label_gap(20), 5);
         assert_eq!(radio_label_gap(13), 3);
     }
 
-    /// 検証用のダイアログ相当。親はダイアログ本体と同じく暗色で答えるようにしておく。
+    /// A stand-in for a dialog for verification. The parent is set to answer in dark, as the
+    /// dialog body does.
     fn dark_host() -> HWND {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
@@ -1620,7 +1702,7 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない");
+        .expect("cannot create the verification window");
         freeze_is_dark(host, true);
         install_container_subclass(host, true);
         host
@@ -1646,7 +1728,7 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ボタンを作れない")
+        .expect("cannot create the verification button")
     }
 
     fn has_radio_subclass(hwnd: HWND) -> bool {
@@ -1668,11 +1750,11 @@ mod tests {
 
         assert!(
             has_radio_subclass(radio),
-            "ラジオにラベル描画のサブクラスが載っていない"
+            "the label-drawing subclass is not on the radio"
         );
         assert!(
             !has_radio_subclass(check),
-            "チェックボックスまで奪っている（テーマの文字色が効く側）"
+            "it takes over even the check box (the side where the theme's text color takes effect)"
         );
 
         unsafe {
@@ -1682,7 +1764,8 @@ mod tests {
 
     #[test]
     fn theming_leaves_light_mode_untouched() {
-        // ライト（とハイコントラスト）では既定描画の黒が正解。自前描画へ入れてはいけない。
+        // In light (and high contrast) the black of the default drawing is correct. It must not go
+        // into our own drawing.
         use windows::Win32::UI::WindowsAndMessaging::{BS_AUTORADIOBUTTON, DestroyWindow};
 
         let host = dark_host();
@@ -1690,15 +1773,19 @@ mod tests {
 
         theme_children(host, &palette_of(false));
 
-        assert!(!has_radio_subclass(radio), "ライトでも自前描画へ入っている");
+        assert!(
+            !has_radio_subclass(radio),
+            "it enters its own drawing even in light"
+        );
 
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// グリフの幅。ここが取れない＝ `Button` テーマが開けていないということで、そのときは
-    /// 既定描画へ落ちて症状自体が出ない（＝何も測れていない）ので、黙って通さず落とす。
+    /// The width of the glyph. Failing to get it = the `Button` theme could not be opened, and then
+    /// it falls to the default drawing and the symptom itself does not appear (= nothing is being
+    /// measured), so it is made to fail instead of passing silently.
     fn radio_glyph_width(radio: HWND) -> i32 {
         use windows::Win32::UI::Controls::{
             CloseThemeData, GetThemePartSize, OpenThemeData, TS_DRAW,
@@ -1707,8 +1794,9 @@ mod tests {
             let theme = OpenThemeData(Some(radio), w!("Button"));
             assert_ne!(
                 theme.0, 0,
-                "Button テーマを開けない。この検証はテーマ済みボタンの描画を見るもので、\
-                 開けない環境では症状が再現しない"
+                "cannot open the Button theme. This verification looks at the drawing of a themed \
+                 button, and in an environment where it cannot be opened the symptom does not \
+                 reproduce"
             );
             let size = GetThemePartSize(
                 theme,
@@ -1718,7 +1806,7 @@ mod tests {
                 None,
                 TS_DRAW,
             )
-            .expect("グリフの寸法を取れない");
+            .expect("cannot get the glyph size");
             let _ = CloseThemeData(theme);
             size.cx
         }
@@ -1726,10 +1814,11 @@ mod tests {
 
     #[test]
     fn the_dark_radio_label_is_drawn_in_the_palette_text_color() {
-        // #1671 の本体。テーマの `BP_RADIOBUTTON` は文字色を持たないため、既定描画のままだと
-        // ラベルが黒で出て地（#202020）に沈む。実際に描かせて画素で見る——判定を
-        // `SetWindowTheme` の呼び方や `GetThemeColor` の戻り値で代用すると、OS 側の事情が
-        // 変わったときに「緑のまま沈む」ことになる。
+        // The heart of #1671. The theme's `BP_RADIOBUTTON` has no text color, so with the default
+        // drawing the label comes out black and sinks into the background (#202020). It is actually
+        // drawn and looked at by pixels — if the judgment were substituted by how `SetWindowTheme`
+        // is called or the return value of `GetThemeColor`, then when the OS side changes it would
+        // "sink while staying green".
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
             DIB_RGB_COLORS, DeleteDC, GetDC, ReleaseDC, SelectObject,
@@ -1740,7 +1829,7 @@ mod tests {
 
         const WIDTH: i32 = 400;
         const HEIGHT: i32 = 28;
-        /// `PRF_CLIENT`。
+        /// `PRF_CLIENT`.
         const PRF_CLIENT: isize = 0x0000_0004;
 
         let host = dark_host();
@@ -1750,9 +1839,9 @@ mod tests {
         let p = palette_of(true);
         let expected = p.text.0 & 0x00FF_FFFF;
         let expected_ground = p.window_bg.0 & 0x00FF_FFFF;
-        // グリフは見ない。選択中の丸はアクセント色、未選択の輪は明るい灰で、どちらも
-        // 文字色に近い画素を含みうるため、ここを混ぜると「ラベルが黒でも緑」になる
-        // （変異検証で実際に踏んだ）。
+        // The glyph is not looked at. The selected circle is the accent color and the unselected
+        // ring is a light gray, and both can contain pixels close to the text color, so mixing them
+        // in makes it "green even with a black label" (actually hit in mutation verification).
         let label_left = radio_glyph_width(radio);
 
         unsafe {
@@ -1763,7 +1852,8 @@ mod tests {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: WIDTH,
-                    // 上から下へ並ぶ DIB（走査線の向きを気にせず添字で引けるようにする）。
+                    // A top-down DIB (so that it can be indexed without caring about the scan line
+                    // direction).
                     biHeight: -HEIGHT,
                     biPlanes: 1,
                     biBitCount: 32,
@@ -1773,7 +1863,7 @@ mod tests {
                 ..Default::default()
             };
             let dib = CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                .expect("DIB を作れない");
+                .expect("cannot create the DIB");
             let old = SelectObject(mem, dib.into());
 
             SendMessageW(
@@ -1807,16 +1897,18 @@ mod tests {
             ReleaseDC(None, screen);
             let _ = DestroyWindow(host);
 
-            // 地と文字の両方を見る。片方だけだと「地が白で文字が黒」（＝既定描画に戻った
-            // 状態）を通してしまう——実際に変異検証で踏んだ。
+            // Both the background and the text are looked at. With only one of them, "white
+            // background with black text" (= the state returned to the default drawing) would get
+            // through — actually hit in mutation verification.
             assert_eq!(
                 ground, expected_ground,
-                "ラベルの地がダイアログの地ではない（既定描画に戻っている）"
+                "the background of the label is not the dialog background (it is back to the \
+                 default drawing)"
             );
             assert!(
                 hits > 0,
-                "ダークのラジオのラベルがパレットの文字色 #{expected:06X} で描かれていない\
-                 （地に沈んでいる）"
+                "the label of the dark radio is not drawn in the palette's text color \
+                 #{expected:06X} (it sinks into the background)"
             );
         }
     }

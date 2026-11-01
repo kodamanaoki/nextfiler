@@ -41,12 +41,14 @@ use panel::{EmptyPanel, SettingsPanel, WM_SETTINGS_OPEN_CATEGORY};
 
 struct DialogState {
     hwnd_tree: HWND,
-    /// ツリーノード。インデックスは `CATEGORIES` の並び（＝パネル index）。選択に合わせて
-    /// グループを開閉する（[`DialogState::expand_only_root_of`]）ために持つ。
+    /// The tree nodes. The index follows `CATEGORIES` (= the panel index). Held so that the
+    /// groups can be expanded and collapsed to follow the selection
+    /// ([`DialogState::expand_only_root_of`]).
     tree_items: Vec<HTREEITEM>,
-    /// カテゴリパネル群。インデックスがツリーノードの lParam（パネル ID）に対応する。
-    /// 各パネルは自身のコントロール HWND を保持し、値の read/write・再配置・
-    /// フォント適用・コマンド処理を `SettingsPanel` 越しに自己完結で行う。
+    /// The category panels. The index corresponds to the tree node's lParam (the panel ID).
+    /// Each panel holds the HWNDs of its own controls and handles reading and writing values,
+    /// repositioning, applying the font and processing commands by itself, through
+    /// `SettingsPanel`.
     panels: Vec<Box<dyn SettingsPanel>>,
     current_panel: usize,
     h_font: HFONT,
@@ -54,8 +56,8 @@ struct DialogState {
     dpi: u32,
     config_store: Arc<dyn ConfigStore>,
     registered_folder_manager: Arc<RegisteredFolderManager>,
-    /// migemo 辞書の読み込み状態（#864）。`MigemoState` は `Arc` 共有なので、
-    /// これを複製してもメインウィンドウが持つものと同じスロットを指す。
+    /// The loading state of the migemo dictionary (#864). `MigemoState` is shared through an `Arc`,
+    /// so a clone of it still points at the same slot the main window holds.
     migemo: crate::presentation::windows::window_state::MigemoState,
 }
 
@@ -90,16 +92,17 @@ impl DialogState {
         }
     }
 
-    /// カテゴリパネルの入れ物を 1 つ作る。
+    /// Creates one container for a category panel.
     ///
-    /// **入れ物を作るのはここだけ**にしてある。`hosts_controls()` が要点で、付けないと
-    /// パネル内のコントロールは `WS_TABSTOP` を持っていても `GetNextDlgTabItem` の候補に
-    /// 入らず、Tab が OK とキャンセルだけを行き来する（#1681）。付け忘れではなく到達経路の
-    /// 問題なので、スタイルを 1 つずつ見ても気付けない——縛りは
-    /// `the_controls_inside_a_panel_container_join_the_tab_cycle` が実物の HWND で掛ける。
+    /// **This is the only place that creates a container.** `hosts_controls()` is the key: without
+    /// it the controls inside the panel do not become candidates of `GetNextDlgTabItem` even when
+    /// they have `WS_TABSTOP`, and Tab only goes back and forth between OK and Cancel (#1681). It
+    /// is not a forgotten flag but a problem of the reachability route, so checking the styles one
+    /// by one does not reveal it — `the_controls_inside_a_panel_container_join_the_tab_cycle`
+    /// binds it with real HWNDs.
     ///
-    /// `rect` はスケール済みの座標・サイズ。`visible` は起動時に見えているカテゴリだけ真で、
-    /// 以降の切替は `switch_panel` の `ShowWindow` が行う。
+    /// `rect` is the scaled position and size. `visible` is true only for the category that is
+    /// visible at startup; later switches are done by `ShowWindow` in `switch_panel`.
     fn create_panel_container(
         window: HWND,
         dpi: u32,
@@ -121,16 +124,21 @@ impl DialogState {
             .build()
     }
 
-    /// `index` のノードが属するグループだけを開き、ほかのグループを畳む（#2589）。
+    /// Expands only the group that the node at `index` belongs to and collapses the other groups
+    /// (#2589).
     ///
-    /// 全グループを開くと 52 行になり、ツリー（高さ ~446px）に収まらない。畳めばルート 14 行が
-    /// 一度に見える。`index` 自身のグループは畳まないので、選択行がツリーから隠れることはない
-    /// （選択を含むノードを畳むと選択が親へ移り、`TVN_SELCHANGED` がもう 1 度飛ぶ）。
+    /// Expanding every group makes 52 rows, which do not fit in the tree (height ~446px).
+    /// Collapsing them shows the 14 root rows at once. The group of `index` itself is not
+    /// collapsed, so the selected row is never hidden from the tree (collapsing a node that
+    /// contains the selection moves the selection to its parent, and `TVN_SELCHANGED` is sent once
+    /// more).
     ///
-    /// 開閉で飛ぶ `TVN_ITEMEXPANDING` / `TVN_ITEMEXPANDED` は、状態を借用中のこの呼び出しの中で
-    /// 届くので `dialog_wnd_proc` の `try_borrow_mut` が失敗して既定処理（＝開閉を許す）へ落ちる。
+    /// `TVN_ITEMEXPANDING` / `TVN_ITEMEXPANDED`, sent by the expanding and collapsing, arrive
+    /// inside this call while the state is borrowed, so `try_borrow_mut` in `dialog_wnd_proc`
+    /// fails and they fall to the default handling (= the expanding or collapsing is allowed).
     ///
-    /// 選択の変化から呼ぶのはマウスで選んだときだけ（[`reshapes_tree`]）。
+    /// It is called from a selection change only when the node was selected with the mouse
+    /// ([`reshapes_tree`]).
     fn expand_only_root_of(hwnd_tree: HWND, tree_items: &[HTREEITEM], index: usize) {
         let open = category::root_of(index);
         for (i, (spec, item)) in CATEGORIES.iter().zip(tree_items).enumerate() {
@@ -149,8 +157,8 @@ impl DialogState {
         }
     }
 
-    /// ツリー・各カテゴリパネルを生成する。
-    /// 戻り値: (ツリーの HWND, インデックス順のツリーノード, インデックス順のパネル群)。
+    /// Creates the tree and each category panel.
+    /// Returns: (the HWND of the tree, the tree nodes in index order, the panels in index order).
     #[allow(clippy::type_complexity)]
     fn create_controls(
         window: HWND,
@@ -191,12 +199,13 @@ impl DialogState {
         let right_w = s(DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH, dpi);
         let right_h = s(BUTTON_AREA_TOP, dpi);
 
-        // 以降はカテゴリ定義（category.rs の `CATEGORIES`）を走査するだけで、コンテナ・
-        // ツリーノード・パネルが揃う。index（= ツリーノードの lParam = パネル ID）は
-        // `CATEGORIES` の並び順そのもの。
+        // From here on, just scanning the category definitions (`CATEGORIES` in category.rs)
+        // produces the containers, tree nodes and panels. The index (= the tree node's lParam =
+        // the panel ID) is the order of `CATEGORIES` itself.
         let mut containers: Vec<HWND> = Vec::with_capacity(CATEGORIES.len());
         for i in 0..CATEGORIES.len() {
-            // 起動時に見えているのは先頭カテゴリのパネル（`current_panel` の初期値と対応）。
+            // The panel of the first category is the one visible at startup (it matches the
+            // initial value of `current_panel`).
             containers.push(Self::create_panel_container(
                 window,
                 dpi,
@@ -206,9 +215,9 @@ impl DialogState {
             )?);
         }
 
-        // ツリーノード挿入。親は `CATEGORIES` 上で必ず自分より前に定義されている
-        // （`category::tests::parent_ids_exist_and_precede_children` が保証）ので、
-        // 既に挿入済みのものから親 `HTREEITEM` を引ける。
+        // Insert the tree nodes. A parent is always defined before its children in `CATEGORIES`
+        // (guaranteed by `category::tests::parent_ids_exist_and_precede_children`), so the parent
+        // `HTREEITEM` can be looked up among those already inserted.
         let mut items: Vec<(&'static str, HTREEITEM)> = Vec::with_capacity(CATEGORIES.len());
         for (i, spec) in CATEGORIES.iter().enumerate() {
             let parent = spec
@@ -220,7 +229,8 @@ impl DialogState {
                         .map(|(_, item)| *item)
                 })
                 .unwrap_or(TVI_ROOT);
-            // 表示名は実行時に決まるキーで引くため `fl!`（リテラル必須）ではなく `tr`。
+            // The display name is looked up by a key decided at run time, so it uses `tr`, not
+            // `fl!` (which requires a literal).
             let item = Self::insert_tree_node(
                 hwnd_tree,
                 &crate::infrastructure::i18n::tr(spec.i18n_key),
@@ -231,11 +241,12 @@ impl DialogState {
         }
 
         let tree_items: Vec<HTREEITEM> = items.iter().map(|(_, item)| *item).collect();
-        // 開いておくのは初期選択（index 0）のグループだけ。以降は選択の変化に合わせて
-        // `on_message` が開閉する。
+        // Only the group of the initial selection (index 0) is left open. After that, `on_message`
+        // expands and collapses the groups to follow the selection changes.
         Self::expand_only_root_of(hwnd_tree, &tree_items, 0);
         unsafe {
-            // 初期選択は先頭カテゴリ（index 0 = 起動時に可視のパネル）。
+            // The initial selection is the first category (index 0 = the panel visible at
+            // startup).
             if let Some((_, first)) = items.first() {
                 SendMessageW(
                     hwnd_tree,
@@ -253,8 +264,8 @@ impl DialogState {
             migemo,
         };
 
-        // パネルはツリーノードの lParam（= パネル ID）と一致する index 順に並べる。
-        // コントロールを持たないグルーピング用の親カテゴリは EmptyPanel。
+        // The panels are lined up in the index order that matches the tree node's lParam (= the
+        // panel ID). A parent category that only groups and has no controls gets an EmptyPanel.
         let mut panels: Vec<Box<dyn SettingsPanel>> = Vec::with_capacity(CATEGORIES.len());
         for (spec, container) in CATEGORIES.iter().zip(containers) {
             panels.push(match spec.make_panel {
@@ -277,14 +288,17 @@ impl DialogState {
         Ok((hwnd_tree, tree_items, panels))
     }
 
-    /// パネルの依頼（[`WM_SETTINGS_OPEN_CATEGORY`]）で `index` のカテゴリへ移る（#2809）。
+    /// Moves to the category at `index` at the request of a panel
+    /// ([`WM_SETTINGS_OPEN_CATEGORY`]) (#2809).
     ///
-    /// `TVM_SELECTITEM` が同期で返す `TVN_SELCHANGED` は、状態を借用中のこの呼び出しの中で届くので
-    /// `dialog_wnd_proc` の `try_borrow_mut` が失敗して既定処理へ落ちる——**パネルの切り替えは
-    /// 通知に任せられない**ので、ここで自分で行う。開閉も同じ理由で先に済ませておく。
+    /// The `TVN_SELCHANGED` that `TVM_SELECTITEM` sends synchronously arrives inside this call
+    /// while the state is borrowed, so `try_borrow_mut` in `dialog_wnd_proc` fails and it falls to
+    /// the default handling — **the panel switch cannot be left to the notification**, so it is
+    /// done here directly. The expanding and collapsing is done first for the same reason.
     ///
-    /// 依頼したボタンは隠れるパネルの上にあり、フォーカスを持ったまま見えなくなる。キーボードの
-    /// 行き場が無くなるので、フォーカスはツリーへ移す。
+    /// The button that made the request sits on the panel that is about to be hidden, and it
+    /// becomes invisible while holding the focus. The keyboard would have nowhere to go, so the
+    /// focus is moved to the tree.
     fn open_category(&mut self, index: usize) {
         let Some(item) = self.tree_items.get(index).copied() else {
             return;
@@ -315,10 +329,11 @@ impl DialogState {
         self.current_panel = new_idx;
     }
 
-    /// ボタンを持つカテゴリパネルのサブクラスプロシージャ。
+    /// The subclass procedure of a category panel that has buttons.
     ///
-    /// 子ボタンの `WM_COMMAND` はコンテナ（パネル）へ届くが、コマンドを捌くのはダイアログ本体
-    /// なので、そこへ転送する。転送しないとボタンが押しても無反応になる。
+    /// The `WM_COMMAND` of a child button reaches the container (the panel), but the dialog itself
+    /// handles the commands, so it is forwarded there. Without the forwarding, pressing the button
+    /// does nothing.
     unsafe extern "system" fn panel_subclass_proc(
         window: HWND,
         message: u32,
@@ -334,8 +349,10 @@ impl DialogState {
             return LRESULT(0);
         }
 
-        // ListView の選択変更（#1409）だけは本体へも知らせる。横取りはせず、コンテナの既定処理
-        // （テーマのサブクラスなど）にもそのまま渡す——戻り値に意味のある通知を潰さないため。
+        // Only the selection change of a ListView (#1409) is also reported to the dialog itself. It
+        // is not intercepted, and is passed on as is to the container's default handling (the
+        // theme subclass and so on) — so as not to swallow a notification whose return value
+        // matters.
         if message == WM_NOTIFY
             && lparam.0 != 0
             && unsafe { (*(lparam.0 as *const NMHDR)).code } == LVN_ITEMCHANGED
@@ -374,11 +391,12 @@ impl DialogHandler for DialogState {
                 self.tree_items = tree_items;
                 self.panels = panels;
 
-                // ボタンを持つパネル（登録フォルダーの追加/削除/並べ替え、ビューアーの「参照…」）は
-                // パネル内の WM_COMMAND をダイアログ本体へ転送するようサブクラス化する。
-                // 対象は index の直書きではなく各パネル自身の申告（`forwards_commands`）で決める
-                // ——パネルを足すときに直す場所を 1 か所に保つため（#855）。
-                // プロパティはウィンドウごとに独立なので、同じ名前を使い回してよい。
+                // Panels that have buttons (adding, deleting and reordering bookmarks, the
+                // "Browse..." of the viewer) are subclassed so that the WM_COMMAND inside the panel
+                // is forwarded to the dialog itself. The targets are decided by each panel's own
+                // declaration (`forwards_commands`), not by hard-coded indexes — so that there is
+                // one place to fix when a panel is added (#855). Properties are independent per
+                // window, so the same name can be reused.
                 for panel in self.panels.iter().filter(|p| p.forwards_commands()) {
                     let container = panel.container();
                     let old_proc = unsafe {
@@ -433,7 +451,8 @@ impl DialogHandler for DialogState {
                 }
                 return Some(LRESULT(0));
             }
-            // パネルの ListView から転送された選択変更（#1409。`panel_subclass_proc`）。
+            // The selection change forwarded from a panel's ListView (#1409;
+            // `panel_subclass_proc`).
             if code == LVN_ITEMCHANGED {
                 let id = unsafe { (*nmhdr).idFrom } as i32;
                 for p in &self.panels {
@@ -449,8 +468,8 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         if id == const_id::ID_OK {
-            // 未確定の入力を受け付けないパネルがあれば、保存せずそこを見せる。理由はパネルが
-            // 自分で出している（`SettingsPanel::commit_pending`）。
+            // If a panel refuses its unconfirmed input, nothing is saved and that panel is shown.
+            // The panel gives the reason itself (`SettingsPanel::commit_pending`).
             if let Some(index) = self.panels.iter().position(|p| !p.commit_pending()) {
                 self.open_category(index);
                 return LRESULT(0);
@@ -458,9 +477,10 @@ impl DialogHandler for DialogState {
 
             let mut config = self.config_store.load();
 
-            // 各パネルが自身のコントロール値を config（および DPAPI）へ書き出す。
-            // 同じ config セクションを触るパネルはどれも clone-modify-write するので、
-            // 走査順（index 順）には依存しない（`category::CATEGORIES` の doc）。
+            // Each panel writes the values of its own controls to the config (and to DPAPI).
+            // Every panel that touches the same config section does clone-modify-write, so the
+            // result does not depend on the scan order (index order) (see the doc of
+            // `category::CATEGORIES`).
             for p in &self.panels {
                 p.write_to_config(&mut config);
             }
@@ -468,8 +488,9 @@ impl DialogHandler for DialogState {
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
             } else {
-                // 全窓へ（#798）。テーマ・ペイン構成・ソートの適用は窓ローカルの仕事なので、
-                // 親窓 1 つに送ると他の窓は再起動まで古い設定のままになる。
+                // To all windows (#798). Applying the theme, the pane layout and the sort is each
+                // window's own job, so sending to the one parent window would leave the other
+                // windows on the old settings until a restart.
                 crate::presentation::windows::window_registry::broadcast(|| {
                     crate::presentation::windows::main_window::app_message::AppMessage::SettingsChanged
                 });
@@ -479,9 +500,10 @@ impl DialogHandler for DialogState {
         } else if id == const_id::ID_CANCEL {
             DialogHelper::restore_parent_and_close(window);
         } else {
-            // 登録フォルダーパネルのボタン等、パネル固有のコマンドを委譲する。
-            // 通知コードもそのまま渡す——ここで落とすと、共通ハンドラーで塞いだ穴
-            // （#1946）がパネル 1 段下にそっくり残る。
+            // Delegate the panel-specific commands, such as the buttons of the bookmarks panel.
+            // The notification code is passed on as is — dropping it here would leave the hole
+            // that was closed in the common handler (#1946) exactly as it was one level below, in
+            // the panel.
             for p in &self.panels {
                 if p.on_command(window, id, code) {
                     break;
@@ -656,14 +678,17 @@ impl SettingsDialog {
     }
 }
 
-/// 選択の変化のうち、グループの開閉をやり直すもの（#2589）。**マウスで選んだときだけ。**
+/// The selection changes that redo the expanding and collapsing of the groups (#2589). **Only when
+/// the node was selected with the mouse.**
 ///
-/// - `TVC_UNKNOWN` は、選択を含むグループを利用者が [-] で畳んだときにも来る（コントロールが
-///   選択を親へ移す）。ここで開き直すと、畳む処理の最中に逆向きの `TVM_EXPAND` を入れ子で送り、
-///   畳んだはずのグループが開き直る。
-/// - `TVC_BYKEYBOARD` で開閉すると、↑ で前のグループの見出しへ移った瞬間にそこが開き、次の ↑ が
-///   さらに上の見出しへ飛ぶので、↑ だけでは前のグループの子に一度も止まれない。キーボードでは
-///   TreeView 標準の ← / → で開閉する。
+/// - `TVC_UNKNOWN` also arrives when the user collapses the group that contains the selection with
+///   [-] (the control moves the selection to the parent). Expanding again here would send the
+///   opposite `TVM_EXPAND`, nested, in the middle of the collapsing, and the group that was just
+///   collapsed would open again.
+/// - If `TVC_BYKEYBOARD` expanded and collapsed, the moment ↑ moved to the heading of the previous
+///   group it would open, and the next ↑ would jump to the heading above it, so ↑ alone could
+///   never stop on a child of the previous group. With the keyboard, the groups are expanded and
+///   collapsed with the standard TreeView ← / →.
 fn reshapes_tree(action: NM_TREEVIEW_ACTION) -> bool {
     action == TVC_BYMOUSE
 }
@@ -673,8 +698,9 @@ mod tests {
     use super::*;
     use panel::test_support::PanelHost;
 
-    /// 開閉をやり直すのはマウスで選んだときだけ。キーボード・畳みに伴う移動（`TVC_UNKNOWN`）で
-    /// 開閉すると、↑ で前のグループの子へ止まれない／畳んだグループが開き直る（#2589）。
+    /// The expanding and collapsing is redone only when the node was selected with the mouse. If
+    /// the keyboard or the move that accompanies a collapse (`TVC_UNKNOWN`) triggered it, ↑ could
+    /// not stop on a child of the previous group, and a collapsed group would open again (#2589).
     #[test]
     fn only_a_mouse_click_reshapes_the_tree() {
         use windows::Win32::UI::Controls::{TVC_BYKEYBOARD, TVC_UNKNOWN};
@@ -683,10 +709,12 @@ mod tests {
         assert!(!reshapes_tree(TVC_UNKNOWN));
     }
 
-    /// 実物の TreeView で、選んだノードのグループだけが開き、ほかのグループは畳まれる（#2589）。
+    /// In a real TreeView, only the group of the selected node opens and the other groups are
+    /// collapsed (#2589).
     ///
-    /// `root_of` の純粋関数テストだけでは、ルートを取り違えて開閉を送る先を誤っても、
-    /// 畳み忘れても素通りする。開閉状態は `TVM_GETITEMSTATE` の `TVIS_EXPANDED` で読む。
+    /// A pure-function test of `root_of` alone would pass even if the root were mistaken and the
+    /// expanding or collapsing were sent to the wrong target, or if a collapse were forgotten. The
+    /// expanded state is read from `TVIS_EXPANDED` through `TVM_GETITEMSTATE`.
     #[test]
     fn only_the_group_of_the_selected_node_stays_expanded() {
         use windows::Win32::UI::Controls::{TVIS_EXPANDED, TVM_GETITEMSTATE};
@@ -732,23 +760,24 @@ mod tests {
         let index_of = |id: &str| CATEGORIES.iter().position(|c| c.id == id).unwrap();
 
         DialogState::expand_only_root_of(tree, &items, 0);
-        assert_eq!(expanded_roots(), ["general"], "初期表示");
+        assert_eq!(expanded_roots(), ["general"], "initial display");
 
         DialogState::expand_only_root_of(tree, &items, index_of("layout"));
-        assert_eq!(expanded_roots(), ["view"], "リーフを選ぶとそのグループだけ");
+        assert_eq!(expanded_roots(), ["view"], "a leaf opens only its group");
 
         DialogState::expand_only_root_of(tree, &items, index_of("customize"));
-        assert_eq!(expanded_roots(), ["customize"], "グループを選ぶと自分だけ");
+        assert_eq!(expanded_roots(), ["customize"], "a group opens only itself");
     }
 
-    /// パネル内のコントロールを引くための id（実物のパネルとは無関係の任意の値。ただし
-    /// `PanelHost` が建てるボタン帯の `ID_OK` / `ID_CANCEL` とは重ねない）。
+    /// The id for looking up a control inside the panel (an arbitrary value unrelated to the real
+    /// panels; it must not overlap the `ID_OK` / `ID_CANCEL` of the button row that `PanelHost`
+    /// builds).
     const ID_PROBE: i32 = 9001;
 
-    /// #1681: パネル内のコントロールが Tab 巡回に入る。
+    /// #1681: The controls inside a panel join the Tab cycle.
     ///
-    /// 測るのは**スタイルビットではなく到達可能性**——欠けていたときも子は `WS_TABSTOP` を
-    /// 持っていたので、ビットを 1 つずつ見る検査では素通りする。
+    /// What it measures is **reachability, not the style bits** — the children had `WS_TABSTOP`
+    /// even when the flag was missing, so a check that looks at the bits one by one passes.
     #[test]
     fn the_controls_inside_a_panel_container_join_the_tab_cycle() {
         let host = PanelHost::visible();
@@ -757,13 +786,14 @@ mod tests {
         assert_eq!(
             host.next_tab_item(host.start()),
             control,
-            "パネル内のコントロールへ Tab が届かない"
+            "Tab does not reach the control inside the panel"
         );
     }
 
-    /// 隠れているカテゴリのコントロールは巡回に混ざらない。`switch_panel` は入れ物ごと
-    /// `ShowWindow` するので、**不可視の入れ物には降りない**という性質にそのまま乗っている。
-    /// 乗っている以上、性質のほうを固定しておく。
+    /// The controls of a hidden category do not mix into the cycle. `switch_panel` calls
+    /// `ShowWindow` on the container as a whole, so it relies directly on the property that
+    /// **the cycle does not descend into an invisible container**. Since it relies on it, the
+    /// property itself is pinned.
     #[test]
     fn a_hidden_panel_keeps_its_controls_out_of_the_cycle() {
         let host = PanelHost::hidden();
@@ -772,19 +802,20 @@ mod tests {
         let next = host.next_tab_item(host.start());
         assert_ne!(
             next, control,
-            "隠れたパネルのコントロールが巡回に入っている"
+            "a control of the hidden panel is in the cycle"
         );
         assert_eq!(
             next,
             host.ok(),
-            "巡回先が入れ物を飛ばしてボタン帯へ行かない"
+            "the cycle does not skip the container and go to the button row"
         );
     }
 
-    /// #1697: パネルの群がボタン帯まで伸びていない。
+    /// #1697: The panel's group does not extend to the button row.
     ///
-    /// 入れ物を越えて伸びると、パネル末尾のコントロールから下矢印で OK へ抜ける
-    /// （Issue の実測はここからさらにキャンセル・カテゴリツリーまで進んだ）。
+    /// If it extended past the container, the Down arrow from the last control of the panel would
+    /// get out to OK (the measurement in the Issue went further from there, to Cancel and the
+    /// category tree).
     #[test]
     fn the_arrow_key_cycle_does_not_reach_the_button_row_from_a_panel() {
         let host = PanelHost::visible();
@@ -793,25 +824,26 @@ mod tests {
         assert_eq!(
             host.next_group_item(control),
             control,
-            "パネル内のコントロールから矢印キーでボタン帯へ抜ける"
+            "an arrow key gets out from a control inside the panel to the button row"
         );
         assert_eq!(
             host.next_group_item(host.ok()),
             host.cancel(),
-            "ボタン帯の中では矢印キーで隣へ移る"
+            "inside the button row, an arrow key moves to the neighbor"
         );
         assert_eq!(
             host.next_group_item(host.cancel()),
             host.ok(),
-            "ボタン帯から先頭へ折り返さない（群がパネル側まで伸びている）"
+            "does not wrap from the button row to the start (the group extends to the panel side)"
         );
     }
 
-    /// #1697: 群を閉じる役目は**パネルの外にもある**。
+    /// #1697: The job of closing a group **also lies outside the panel**.
     ///
-    /// パネルの末尾がラジオ群だと、群を閉じる後続のコントロールがパネル内に無い。実測では
-    /// このとき OK 側の `WS_GROUP` が無いと群がコンテナを越えて OK まで伸びた——**パネルの
-    /// 先頭を閉じるだけでは足りない**。ボタン帯もビルダー既定で閉じているので成り立つ。
+    /// If the end of a panel is a radio group, there is no following control inside the panel to
+    /// close the group. In the measurement, without the `WS_GROUP` on the OK side the group
+    /// extended past the container to OK — **closing the start of the panel is not enough**. It
+    /// holds because the button row is also closed by the builder's default.
     #[test]
     fn a_radio_group_at_the_end_of_a_panel_is_closed_by_the_button_row() {
         let host = PanelHost::visible();
@@ -821,7 +853,7 @@ mod tests {
         assert_eq!(
             host.next_group_item(member),
             first,
-            "末尾のラジオ群がボタン帯まで伸びている"
+            "the radio group at the end extends to the button row"
         );
     }
 }

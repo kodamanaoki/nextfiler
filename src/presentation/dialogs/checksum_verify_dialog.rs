@@ -1,12 +1,13 @@
-//! #1391 チェックサムファイルで検証の結果ダイアログ。
+//! #1391 The result dialog of "Verify with Checksum File".
 //!
-//! 行・文言の組み立ては純関数にしてユニットテストで押さえる（`file_verify_dialog` と同じ形）。
-//! Win32 の部分（[`ChecksumVerifyDialog`]）は閉じるだけのモーダルで、計算はここでは行わない
-//! （`VerifyChecksumJob` が済ませている）。
+//! The assembly of rows and wording is made pure functions and pinned by unit tests (the same
+//! shape as `file_verify_dialog`). The Win32 part ([`ChecksumVerifyDialog`]) is a modal that only
+//! closes, and does no calculation here (`VerifyChecksumJob` has already finished it).
 //!
-//! **ファイルの検証（#643）のダイアログは流用しない。** あちらは「1 ファイル × 複数項目」の
-//! 表と期待値の貼り付け欄を持つ画面で、こちらは「チェックサムに書かれた行 × 結論」の表。
-//! 列も操作も重ならない。
+//! **The dialog of "Verify Files" (#643) is not reused.** That one is a screen with a table of "1
+//! file × several items" and a field to paste the expected value into, while this one is a table of
+//! "lines written in the checksum file × conclusion". Neither the columns nor the operations
+//! overlap.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -37,7 +38,7 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::itemviews::clipboard::set_clipboard_text;
 
-/// 状態の重い順の並び位置（小さいほど先頭）。
+/// The sort position by severity of the state, heaviest first (the smaller, the nearer the top).
 fn severity(verdict: &ChecksumVerdict) -> u8 {
     match verdict {
         ChecksumVerdict::Mismatch => 0,
@@ -80,20 +81,21 @@ fn problem_text(problem: &ChecksumSourceProblem) -> String {
     }
 }
 
-/// 一覧とコピー文の列。
+/// The columns of the list and of the copied text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Column {
     Status,
-    /// 行の由来のチェックサムファイル（#2629）。2 つ以上を検証したときだけ出す。
+    /// The checksum file a row comes from (#2629). Shown only when 2 or more were verified.
     Source,
     File,
     Algorithm,
 }
 
-/// 検証したチェックサムファイルが 2 つ以上なら「チェックサム」列を足す（#2629）。ファイルごとに
-/// 作った `*.sha256` をまとめて検証すると、同じ名前の行が複数のファイルに現れ、どれが不一致か
-/// 見分けられない。1 つのときは由来が自明なので 3 列のまま。問題のあったファイルも数に入れる
-/// （その行も由来の列で名前を示す）。
+/// Adds the "Checksum file" column when 2 or more checksum files were verified (#2629). If the
+/// `*.sha256` files created per file are verified together, the same name appears in the lines of
+/// several files and it cannot be told which one is a mismatch. With only 1 the source is
+/// self-evident, so it stays at 3 columns. A file that had a problem is counted too (its line also
+/// shows the name in the source column).
 fn columns(outcome: &ChecksumVerifyOutcome) -> Vec<Column> {
     if outcome.sources.len() >= 2 {
         vec![
@@ -116,17 +118,20 @@ fn column_header(column: Column) -> String {
     }
 }
 
-/// 列見出し。一覧とコピー文で同じものを使う。
+/// The column headings. The list and the copied text use the same ones.
 pub fn column_headers(outcome: &ChecksumVerifyOutcome) -> Vec<String> {
     columns(outcome).into_iter().map(column_header).collect()
 }
 
-/// 一覧の行（列は [`column_headers`] の並び）。チェックサムファイル自体の問題を先頭に、
-/// 続いて行を状態の重い順（同じ状態内は元の順）に並べる。
+/// The rows of the list (the columns are in the order of [`column_headers`]). Problems of the
+/// checksum files themselves come first, followed by the rows from the heaviest state down (the
+/// original order within the same state).
 ///
-/// 問題のあったファイルの行は、由来の列があればそこに名前を入れてファイル列を空にする
-/// （同じ名前を 2 列に出さない）。無ければファイル列に入れる。全部が問題の行でもファイル列は
-/// 残す（列の構成はチェックサムファイルの数だけで決め、コピー文の列数を中身で変えない）。
+/// For the row of a file that had a problem, the name goes into the source column if there is one,
+/// and the File column is left empty (the same name is not shown in 2 columns). If there is none,
+/// it goes into the File column. The File column is kept even when every row is a problem row (the
+/// column layout is decided only by the number of checksum files, and the number of columns of the
+/// copied text does not change with the contents).
 pub fn verify_rows(outcome: &ChecksumVerifyOutcome) -> Vec<Vec<String>> {
     let columns = columns(outcome);
     let has_source = columns.contains(&Column::Source);
@@ -172,7 +177,7 @@ pub fn verify_rows(outcome: &ChecksumVerifyOutcome) -> Vec<Vec<String>> {
     rows
 }
 
-/// 状態ごとの件数。
+/// The count for each state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VerifyCounts {
     pub matched: usize,
@@ -180,7 +185,7 @@ pub struct VerifyCounts {
     pub missing: usize,
     pub unreadable: usize,
     pub unresolvable: usize,
-    /// チェックサムファイル内の読めなかった行（全 source の合計）。
+    /// Lines in the checksum files that could not be read (the total over all sources).
     pub unreadable_lines: usize,
 }
 
@@ -192,7 +197,8 @@ pub fn verify_counts(outcome: &ChecksumVerifyOutcome) -> VerifyCounts {
             ChecksumVerdict::Mismatch => counts.mismatched += 1,
             ChecksumVerdict::Missing => counts.missing += 1,
             ChecksumVerdict::Unreadable(_) => counts.unreadable += 1,
-            // 同名で決められない行も「場所を解決できません」の件数に入れる（行の文言は別）。
+            // A row that cannot be decided because of a shared name is also counted under "Cannot
+            // resolve location" (the wording of the row itself is different).
             ChecksumVerdict::Unresolvable | ChecksumVerdict::Ambiguous => counts.unresolvable += 1,
         }
     }
@@ -200,7 +206,7 @@ pub fn verify_counts(outcome: &ChecksumVerifyOutcome) -> VerifyCounts {
     counts
 }
 
-/// 要約 1 行。0 件のときは付加文言を出さない。
+/// The 1-line summary. When the count is 0, the additional wording is not shown.
 pub fn summary_text(outcome: &ChecksumVerifyOutcome) -> String {
     let counts = verify_counts(outcome);
     let mut text = crate::fl!(
@@ -225,7 +231,8 @@ pub fn summary_text(outcome: &ChecksumVerifyOutcome) -> String {
     text
 }
 
-/// クリップボード用。列見出し、行（タブ区切り・CRLF）、空行、要約の順。
+/// For the clipboard. In order: the column headings, the rows (tab-separated, CRLF), a blank line,
+/// and the summary.
 pub fn copy_text(outcome: &ChecksumVerifyOutcome) -> String {
     let mut text = column_headers(outcome).join("\t");
     text.push_str("\r\n");
@@ -242,8 +249,9 @@ const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
 const ID_COPY: i32 = 102;
 
-// レイアウト（96 DPI 基準）。幅は file_verify_dialog と同じ理由で広げない（150% の実機で
-// 親ウィンドウ中央に寄せた結果が画面外へ出る）。
+// Layout (relative to 96 DPI). The width is not widened, for the same reason as in
+// file_verify_dialog (on a 150% real machine the result of centering on the parent window goes off
+// the screen).
 const DIALOG_CLIENT_WIDTH: i32 = 680;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -257,9 +265,10 @@ const BUTTON_W: i32 = 120;
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// 列の初期幅（96 DPI 基準）。ファイル列以外は行を入れたあと内容ちょうどへ詰め直し、
-/// 残りをファイル列へ回す（[`DialogState::fit_columns`]）。合計が [`CONTENT_W`] になるよう、
-/// 由来の列があるときはファイル列の分から取る。
+/// The initial width of a column (relative to 96 DPI). Columns other than the File column are
+/// re-packed to exactly fit their content after the rows are inserted, and the rest goes to the
+/// File column ([`DialogState::fit_columns`]). So that the total becomes [`CONTENT_W`], when there
+/// is a source column its width is taken from the File column's share.
 fn initial_width(column: Column, has_source: bool) -> i32 {
     match column {
         Column::Status => 160,
@@ -270,14 +279,15 @@ fn initial_width(column: Column, has_source: bool) -> i32 {
     }
 }
 
-/// `LVSCW_AUTOSIZE`（`windows` クレートが定数を公開していない）。
+/// `LVSCW_AUTOSIZE` (the `windows` crate does not expose the constant).
 const LVSCW_AUTOSIZE: isize = -1;
 
-/// 詰め直した列に足す余白（96 DPI 基準）。比例フォントで行ごとに実幅が違うのを吸収する
-/// （file_verify_dialog の実機で、ちょうどの幅では 1 行だけ省略記号になった）。
+/// The slack added to a re-packed column (relative to 96 DPI). It absorbs the fact that the real
+/// width differs per row with a proportional font (on a real machine with file_verify_dialog, with
+/// the exact width only 1 row turned into an ellipsis).
 const COLUMN_SLACK: i32 = 12;
 
-/// ファイル列をこれ以上は縮めない幅（96 DPI 基準）。
+/// The width below which the File column is not shrunk (relative to 96 DPI).
 const FILE_COLUMN_MIN_W: i32 = 160;
 
 struct DialogState {
@@ -338,17 +348,20 @@ impl DialogState {
             }
         }
 
-        // 要約は省略させない（件数が切れると肝心の「不一致 n」が読めない）。2 行目へ折り返す
-        // 余地は無いが、文言は短く、幅 648 で ja / en とも収まる。
+        // Do not let the summary be abbreviated (if the counts are cut off, the essential
+        // "mismatch n" cannot be read). There is no room to wrap onto a 2nd line, but the wording
+        // is short and fits in the width 648 in both ja and en.
         ControlBuilder::new(window, dpi)
             .style(WS_CHILD | WS_VISIBLE)
             .rect(MARGIN_H, SUMMARY_Y, CONTENT_W, ROW_H)
             .id(ID_SUMMARY)
             .build()?;
 
-        // 「結果をコピー(C)」は標準幅（`BUTTON_WIDTH` = 96）に収まらないので [`BUTTON_W`] で並べる。
-        // `calc_right_aligned_buttons` は標準幅を前提に位置を返すため使えない——渡すと幅の差の分だけ
-        // 右へはみ出し、［閉じる］が窓の右端に接した（150% の実機で確認）。
+        // "Copy Results" does not fit in the standard width (`BUTTON_WIDTH` = 96), so the buttons
+        // are laid out with [`BUTTON_W`]. `calc_right_aligned_buttons` cannot be used because it
+        // returns positions on the premise of the standard width — passing it would stick out to
+        // the right by the width difference, and [Close] touched the right edge of the window
+        // (confirmed on a 150% real machine).
         let button_w = s(BUTTON_W, dpi);
         let close_x = s(DIALOG_CLIENT_WIDTH, dpi) - s(MARGIN_RIGHT, dpi) - button_w;
         let btn_xs = [close_x - s(BUTTON_GAP, dpi) - button_w, close_x];
@@ -414,21 +427,26 @@ impl DialogState {
         self.fit_columns(lv);
     }
 
-    /// ファイル列以外を内容ちょうど（＋余白）へ詰め直し、残りをファイル列へ回す。
+    /// Re-packs the columns other than the File column to exactly their content (plus slack), and
+    /// gives the rest to the File column.
     ///
-    /// 列幅を文言の長さから決め打てない（比例フォント＋DPI、#643 の知見）。**行を入れたあとで
-    /// なければ効かない**（`LVSCW_AUTOSIZE` が見るのは入っているセル）。ファイル列が下限を
-    /// 割るときは横スクロールバーに任せる——結論の列を削って省略記号にするよりよい。
+    /// The column widths cannot be fixed in advance from the length of the wording (proportional
+    /// font + DPI, a finding of #643). **It has no effect unless it runs after the rows are
+    /// inserted** (`LVSCW_AUTOSIZE` looks at the cells that are in). When the File column would
+    /// fall below the lower limit, it is left to the horizontal scroll bar — better than cutting
+    /// the conclusion column down to an ellipsis.
     fn fit_columns(&self, lv: HWND) {
         if self.rows.is_empty() {
             return;
         }
         let dpi = self.dpi;
         unsafe {
-            // `LVSCW_AUTOSIZE` は見出しを見ない。中身が短い列（`a.md5` だけの「チェックサム」、
-            // MD5 だけの「Algorithm」）で見出しが省略記号になるので、見出しの文字幅も下限にする。
-            // `LVSCW_AUTOSIZE_USEHEADER` は使えない——最後の列（方式）では窓の残り幅まで伸ばし、
-            // ファイル列へ回す分を奪う（150% の実機で方式列が 350px になった）。
+            // `LVSCW_AUTOSIZE` does not look at the heading. In a column with short content (the
+            // "Checksum file" column holding only `a.md5`, the "Algorithm" column holding only MD5)
+            // the heading turns into an ellipsis, so the text width of the heading is also made a
+            // lower limit. `LVSCW_AUTOSIZE_USEHEADER` cannot be used — for the last column
+            // (Algorithm) it stretches to the remaining width of the window and takes the share
+            // meant for the File column (the Algorithm column became 350px on a 150% real machine).
             let fit = |index: usize| -> isize {
                 SendMessageW(
                     lv,
@@ -505,10 +523,11 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
-            // モーダル中は toast を出せないので、失敗はログへ残す（file_verify_dialog と同じ）。
+            // A toast cannot be shown during a modal, so the failure is left in the log (the same
+            // as file_verify_dialog).
             ID_COPY => {
                 if !set_clipboard_text(window, &copy_text(&self.outcome)) {
-                    log::warn!("チェックサムの検証結果をクリップボードへコピーできませんでした");
+                    log::warn!("Could not copy the checksum verification result to the clipboard");
                 }
             }
             id::ID_CANCEL => DialogHelper::restore_parent_and_close(window),
@@ -531,7 +550,7 @@ impl ChecksumVerifyDialog {
         Self { parent }
     }
 
-    /// 検証結果を表示する。閉じるだけなので戻り値は持たない。
+    /// Shows the verification result. It only closes, so it has no return value.
     pub fn show(&self, outcome: ChecksumVerifyOutcome, h_font: HFONT) -> anyhow::Result<()> {
         let dpi = unsafe { GetDpiForWindow(self.parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -657,7 +676,8 @@ mod tests {
         let rows = verify_rows(&o);
         let dash = crate::fl!("file-verify-no-algorithm");
         assert_eq!(rows.len(), 4);
-        // 4 つを検証したので由来の列がある。問題の行は名前を由来の列に入れ、ファイル列は空。
+        // 4 were verified, so there is a source column. A problem row puts the name in the source
+        // column and leaves the File column empty.
         assert_eq!(
             rows[0],
             [
@@ -690,7 +710,8 @@ mod tests {
         assert_eq!(rows[3][3], HashAlgorithm::Sha256.label());
     }
 
-    /// 1 つだけなら列は 3 つのまま、問題の行も名前をファイル列に出す。
+    /// With only 1, the columns stay at 3, and a problem row also shows the name in the File
+    /// column.
     #[test]
     fn one_source_keeps_three_columns() {
         crate::tests::i18n::init_i18n();
@@ -726,7 +747,8 @@ mod tests {
         );
     }
 
-    /// 2 つ以上なら由来の列が足され、同じ名前の行をどのファイルから来たかで見分けられる。
+    /// With 2 or more, a source column is added, and rows with the same name can be told apart by
+    /// which file they came from.
     #[test]
     fn two_sources_add_the_source_column() {
         crate::tests::i18n::init_i18n();
@@ -751,7 +773,8 @@ mod tests {
             ]
         );
         let rows = verify_rows(&o);
-        // 不一致が先頭へ並ぶ。どちらも同じ x.txt だが、由来の列で区別できる。
+        // The mismatch is lined up first. Both are the same x.txt, but the source column tells them
+        // apart.
         assert_eq!(
             rows[0],
             [
@@ -771,7 +794,8 @@ mod tests {
         );
     }
 
-    /// コピー文の見出しと各行は一覧と同じ列数・並び。
+    /// The heading and each row of the copied text have the same number and order of columns as the
+    /// list.
     #[test]
     fn copy_text_header_matches_the_columns() {
         crate::tests::i18n::init_i18n();
@@ -832,7 +856,8 @@ mod tests {
                 unreadable_lines: 0
             }
         );
-        // 0 件のときは付加文言が出ない（要約は基本文だけ）。
+        // With a count of 0 the additional wording is not shown (the summary is the base sentence
+        // only).
         assert_eq!(
             summary_text(&o),
             crate::fl!(

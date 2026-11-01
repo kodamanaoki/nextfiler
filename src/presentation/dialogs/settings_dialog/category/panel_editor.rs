@@ -1,12 +1,14 @@
-//! 「外部アプリ > エディター」パネル（#1490）。`E` で開くエディターと、複数選択時の扱いを決める。
+//! The "External apps > Editor" panel (#1490). It decides the editor that `E` opens and how a
+//! multiple selection is handled.
 //!
-//! 保持するのは実行ファイルのパスではなく**コマンドラインの前置き**で、規約はビューアー
-//! （#855）とまったく同じ——「参照…」の扱いと入力欄の読み取りは
-//! [`executable_prefix`](super::executable_prefix) を共有する。
+//! What it holds is not the path of an executable but the **prefix of a command line**, and the
+//! convention is exactly the same as the viewer (#855) — the handling of "Browse..." and the
+//! reading of the input field are shared through [`executable_prefix`](super::executable_prefix).
 //!
-//! 複数選択の選択肢は [`MODES`] が単一ソースで、`write_to_config` はそこから引いた
-//! [`EditorMultiple::as_config_value`] を書く。並び順と config 文字列を別々に書くと、
-//! 選択肢を 1 つ挟んだ瞬間に保存値がずれる（`panel_icons` と同じ形）。
+//! The single source for the choices on multiple selection is [`MODES`], and `write_to_config`
+//! writes the [`EditorMultiple::as_config_value`] looked up from it. If the order and the config
+//! strings were written separately, the stored value would drift the moment one choice was
+//! inserted (the same shape as `panel_icons`).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -27,7 +29,7 @@ use super::executable_prefix::{browse_executable, quote_if_needed, read_edit};
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに帯を分ける（1700 番台までが使用中）。
+// Control ids are split into one band per panel (in use up to the 1700s).
 pub const ID_EDITOR_DESC_LABEL: i32 = 1800;
 pub const ID_EDITOR_COMMAND_LABEL: i32 = 1801;
 pub const ID_EDITOR_COMMAND_EDIT: i32 = 1802;
@@ -42,18 +44,21 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// コンボの並び（**単一ソース**）。表示名も保存値もここから導く。
+/// The order of the combo (the **single source**). Both the display names and the stored values
+/// are derived from here.
 const MODES: [EditorMultiple; 3] = [
     EditorMultiple::Focused,
     EditorMultiple::Together,
     EditorMultiple::Separate,
 ];
 
-/// 選択肢 1 つの表示名。
+/// The display name of one choice.
 ///
-/// **並び順とは独立に、値そのものから引く。** 表示名を [`MODES`] とは別の配列に書き並べると、
-/// 片方の順序を入れ替えた瞬間にラベルと保存値が入れ違い、しかも「index ↔ config 文字列の
-/// 往復」テストは両方が同じ配列由来なので緑のまま通る（`panel_icons` が変異検証で踏んだ形）。
+/// **It is looked up from the value itself, independently of the order.** If the display names
+/// were written in an array separate from [`MODES`], the moment the order of one was swapped the
+/// labels and the stored values would be crossed, and the "index ↔ config string round trip" test
+/// would still pass green because both come from the same array (the shape `panel_icons` stepped
+/// on in the mutation check).
 fn mode_label(mode: EditorMultiple) -> String {
     match mode {
         EditorMultiple::Focused => crate::fl!("settings-editor-multiple-focused"),
@@ -62,14 +67,16 @@ fn mode_label(mode: EditorMultiple) -> String {
     }
 }
 
-// 行送りは 96dpi 換算で 20px（144dpi 実測 30px）。説明は 4 行ぶん取る。
+// The line pitch is 20px in 96dpi units (30px measured at 144dpi). The description takes 4 lines.
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
 const COMMAND_LABEL: (i32, i32, i32, i32) = (16, 108, 200, 20);
 const COMMAND_EDIT: (i32, i32, i32, i32) = (16, 132, 356, 24);
-// 入力欄の右隣。16 + 356 + 8 = 380（右端は入力欄と揃えて 476）。
+// Right next to the input field. 16 + 356 + 8 = 380 (the right edge is 476, aligned with the
+// input field).
 const BROWSE: (i32, i32, i32, i32) = (380, 132, 96, 24);
 const MULTIPLE_LABEL: (i32, i32, i32, i32) = (16, 168, 460, 40);
-// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
+// height is automatic).
 const MULTIPLE_COMBO: (i32, i32, i32, i32) = (16, 212, 300, 200);
 const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, 244, 460, 40);
 const THRESHOLD_EDIT: (i32, i32, i32, i32) = (16, 288, 120, 24);
@@ -85,7 +92,7 @@ const ALL_IDS: [i32; 8] = [
     ID_EDITOR_THRESHOLD_EDIT,
 ];
 
-/// エディターカテゴリのパネル。
+/// The panel of the Editor category.
 pub struct EditorPanel {
     container: HWND,
     command: HWND,
@@ -93,33 +100,35 @@ pub struct EditorPanel {
     threshold: HWND,
 }
 
-/// 保存済みのモード文字列をコンボの選択 index にする。未知の文字列は既定へ倒れる
-/// （[`EditorMultiple::from_config_value`] と同じ扱い）。
+/// Turns the stored mode string into the combo's selection index. An unknown string falls to the
+/// default (handled the same as [`EditorMultiple::from_config_value`]).
 fn mode_index(mode: Option<&str>) -> usize {
     let resolved = EditorMultiple::from_config_value(mode);
     MODES.iter().position(|m| *m == resolved).unwrap_or(0)
 }
 
-/// 確認閾値の入力欄に出す初期値。`None`（既定のまま）は空欄。
+/// The initial value shown in the confirmation threshold input field. `None` (left at the default)
+/// is blank.
 fn threshold_text(value: Option<i64>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-/// 入力された閾値を保存値へ丸める。空欄は `None`（＝既定）。
+/// Rounds the typed threshold into the stored value. A blank is `None` (= default).
 ///
-/// 保存値と実際に効く値を揃えるため、書き出し側でもクランプする
-/// （[`AppConfig::editor_confirm_threshold`](Config::editor_confirm_threshold) と同じ上限）。
-/// 手で書いた config を守るために読み出し側のクランプも残す。
+/// To make the stored value match the value that actually takes effect, it clamps on the write
+/// side as well (the same upper bound as
+/// [`AppConfig::editor_confirm_threshold`](Config::editor_confirm_threshold)). The clamp on the
+/// read side stays too, to protect a hand-written config.
 ///
-/// `write_to_config` の中に直接書かず関数へ出してあるのは、`write_to_config` が HWND を要求して
-/// テストから呼べないため。中に置いたままだとテスト側で丸め方を書き写すことになり、
-/// **実装のクランプを外しても書き写しのほうが緑を出し続ける**（`panel_icons` が変異検証で
-/// 踏んだ形）。
+/// It is put in a function instead of being written directly inside `write_to_config` because
+/// `write_to_config` requires an HWND and cannot be called from a test. If left inside, the test
+/// would have to copy the rounding, and **the copy would stay green even with the implementation's
+/// clamp removed** (the shape `panel_icons` stepped on in the mutation check).
 fn clamp_threshold(typed: Option<i64>) -> Option<i64> {
     typed.map(|count| count.clamp(0, MAX_LAUNCH_CONFIRM_THRESHOLD))
 }
 
-/// エディターパネルのコントロールを生成する。
+/// Creates the controls of the editor panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -148,7 +157,8 @@ pub fn create(
     let command = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(editor.command.as_deref().unwrap_or_default())
-        // ES_AUTOHSCROLL: 長いパス + 引数を横スクロールで入力・表示できるようにする。
+        // ES_AUTOHSCROLL: lets a long path + arguments be typed and shown with horizontal
+        // scrolling.
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(
             COMMAND_EDIT.0,
@@ -189,7 +199,8 @@ pub fn create(
         .id(ID_EDITOR_MULTIPLE_COMBO)
         .build()?;
 
-    // 表示名は `MODES` の並び順で入れる（`write_to_config` が index で引き直す）。
+    // The display names are added in the order of `MODES` (`write_to_config` looks them up again by
+    // index).
     for label in MODES.map(mode_label) {
         let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -259,12 +270,12 @@ impl SettingsPanel for EditorPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`).
         let mut editor = config.editor.clone().unwrap_or_default();
-        // 空欄も `Some("")` として書き出す。`None` へ畳むと serde の
-        // `skip_serializing_if` でキーごと消え、**旧 config の値が残ったまま**になる
-        // （「指定を消したのに E がまだそのアプリで開く」）。未指定の判定は
-        // `AppConfig::editor_command` が空白トリムで一元的に行う。
+        // A blank is also written out as `Some("")`. Collapsing it to `None` would make serde's
+        // `skip_serializing_if` remove the key altogether, leaving **the old config's value in
+        // place** ("I removed the setting but E still opens that app"). The "not specified"
+        // decision is made in one place by `AppConfig::editor_command` with a whitespace trim.
         editor.command = Some(read_edit(self.command));
         let index = unsafe {
             SendMessageW(
@@ -343,11 +354,13 @@ impl SettingsPanel for EditorPanel {
     }
 }
 
-/// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` に倒す。
+/// Reads a numeric input field. A blank field is `None` (left at the default), and input that
+/// cannot be read as a number also falls to `None`.
 ///
-/// `ES_NUMBER` が数字以外の入力を弾くので、ここへ来る非数値は事実上「空欄」と桁あふれだけ。
-/// 桁あふれを既定へ倒すのは、**入力を捨てて既定で動く**ほうが、途中まで読んだ数字で動くより
-/// 説明が付くため（`panel_icons` / `panel_watch` と同じ判断）。
+/// `ES_NUMBER` rejects anything but digits, so the only non-numeric input that gets here is
+/// effectively "blank" and overflow. Overflow falls to the default because **discarding the input
+/// and running on the default** is easier to explain than running on a half-read number (the same
+/// judgment as `panel_icons` / `panel_watch`).
 fn read_number(hwnd: HWND) -> Option<i64> {
     let text = read_edit(hwnd);
     if text.is_empty() {
@@ -361,48 +374,52 @@ mod tests {
     use super::*;
     use crate::domain::config::EditorConfig;
 
-    /// コンボの並びと config 文字列の往復。選択肢を挟んでも保存値がずれない。
+    /// The round trip between the order of the combo and the config strings. The stored value does
+    /// not drift even if a choice is inserted.
     ///
-    /// 表示名は `MODES` とは別に `match` で引いているので、この往復が通ることと
-    /// 「ラベルが値に対応していること」は独立している（`panel_icons` の教訓）。
+    /// The display names are looked up with a `match` separately from `MODES`, so this round trip
+    /// passing and "the labels corresponding to the values" are independent (the lesson of
+    /// `panel_icons`).
     #[test]
     fn the_combo_index_round_trips_through_the_config_value() {
         for (index, mode) in MODES.iter().enumerate() {
             assert_eq!(
                 mode_index(Some(mode.as_config_value())),
                 index,
-                "{mode:?} は index {index} に対応すべき"
+                "{mode:?} should correspond to index {index}"
             );
         }
     }
 
-    /// 未設定・未知の文字列は既定（カーソル行 1 件）の index へ倒れる。
+    /// Unset and unknown strings fall to the index of the default (the single cursor row).
     ///
-    /// **設定を触っていない環境の挙動が変わらない**ことが、この行の受け入れ条件そのもの。
+    /// That **the behavior of an environment that never touched the settings does not change** is
+    /// the acceptance condition of this row itself.
     #[test]
     fn unknown_and_missing_values_fall_back_to_the_default_index() {
         let default_index = MODES
             .iter()
             .position(|m| *m == EditorMultiple::default())
-            .expect("既定が並びに含まれること");
+            .expect("the default is included in the order");
         assert_eq!(mode_index(None), default_index);
         assert_eq!(mode_index(Some("")), default_index);
         assert_eq!(mode_index(Some("parallel")), default_index);
     }
 
-    /// 閾値は書き出し側でもクランプする。空欄は「既定のまま」で、`0` は「確認しない」。
+    /// The threshold is clamped on the write side too. A blank means "left at the default", and `0`
+    /// means "no confirmation".
     ///
-    /// `0` を下限へ丸めないのは、それが利用者の明示的な「確認を出すな」だから
-    /// （`panel_icons` のタイムアウトと同じ扱い）。
+    /// `0` is not rounded up to the lower bound because it is the user's explicit "do not ask for
+    /// confirmation" (handled the same as the timeout of `panel_icons`).
     #[test]
     fn the_threshold_is_clamped_on_write() {
-        assert_eq!(clamp_threshold(None), None, "空欄は既定のまま");
-        assert_eq!(clamp_threshold(Some(0)), Some(0), "0 は確認しない");
+        assert_eq!(clamp_threshold(None), None, "a blank stays at the default");
+        assert_eq!(clamp_threshold(Some(0)), Some(0), "0 means no confirmation");
         assert_eq!(clamp_threshold(Some(25)), Some(25));
         assert_eq!(
             clamp_threshold(Some(-5)),
             Some(0),
-            "負値は 0（確認しない）へ寄せる"
+            "a negative value is pulled to 0 (no confirmation)"
         );
         assert_eq!(
             clamp_threshold(Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1)),
@@ -410,9 +427,10 @@ mod tests {
         );
     }
 
-    /// パネルが書き出す前置きは空欄でも `Some("")`。`None` にすると
-    /// `skip_serializing_if = "Option::is_none"` でキーごと消え、旧 config の指定が
-    /// 生き残る（＝設定で消したのに `E` がまだそのアプリで開く）。
+    /// The prefix the panel writes out is `Some("")` even for a blank. With `None`,
+    /// `skip_serializing_if = "Option::is_none"` would remove the key altogether and the old
+    /// config's specification would survive (i.e. `E` still opens that app even though it was
+    /// cleared in the settings).
     #[test]
     fn cleared_command_is_written_as_empty_not_absent() {
         let mut config = Config {
@@ -423,7 +441,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 入力欄を空にした状態の書き出しを、コントロールを作らずに再現する。
+        // Reproduce the write with the input field emptied, without creating controls.
         let mut editor = config.editor.clone().unwrap_or_default();
         editor.command = Some(String::new());
         config.editor = Some(editor);
@@ -432,7 +450,7 @@ mod tests {
         assert_eq!(
             config.editor_command(),
             None,
-            "空文字列は未指定として解決されるべき"
+            "an empty string should resolve as not specified"
         );
     }
 }

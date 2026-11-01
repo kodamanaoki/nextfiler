@@ -50,7 +50,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (at 96 DPI)
 const DIALOG_WIDTH: i32 = 480;
 const DIALOG_MARGIN_X: i32 = 12;
 const EDIT_Y: i32 = 15;
@@ -60,43 +60,52 @@ const BUTTON_TOP_MARGIN: i32 = 12;
 const BUTTON_HEIGHT: i32 = 30;
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
-// 任意行（#866 の形式選択 / #868 の分割サイズ / #1650 のパスワード）。入力欄の下に 0 本以上
-// 差し込む。行はすべて「ラベル + コントロール」で高さも揃っているので、レイアウト定数は
-// 共有し、**縦位置だけが行番号の関数**になる。
+// Optional rows (the format choice of #866 / the split size of #868 / the password of #1650).
+// Zero or more of them are inserted below the input field. Every row is "label + control" with
+// the same height, so the layout constants are shared and **only the vertical position is a
+// function of the row number**.
 const EXTRA_ROW_GAP: i32 = 10;
 const EXTRA_LABEL_W: i32 = 64;
 const EXTRA_LABEL_GAP: i32 = 8;
 const EXTRA_CONTROL_H: i32 = 24;
-/// COMBOBOX は `CreateWindowExW` に渡した高さが**ドロップダウンを開いたときの高さ**になる
-/// （閉じた状態の高さはフォントから自動で決まる）。全候補が見える程度を確保する。
-/// EDIT にはこの読み替えが無いので、行の高さは種別ごとに [`ExtraShape::create_h`] で決める。
+/// For a COMBOBOX, the height passed to `CreateWindowExW` becomes the height **when the dropdown
+/// is open** (the height of the closed state is decided automatically from the font). Reserve
+/// enough to show all the candidates. An EDIT has no such reinterpretation, so the height of a
+/// row is decided per kind by [`ExtraShape::create_h`].
 const EXTRA_COMBO_DROPPED_H: i32 = 220;
 
-/// 行のコントロール ID は行番号から導く。ラベルと本体で別の基底を使うのは、
-/// `WM_COMMAND` の通知（`CBN_SELCHANGE`）から**行番号を引き戻す**ため。
+/// The control IDs of a row are derived from the row number. The label and the body use different
+/// bases so that the **row number can be recovered** from a `WM_COMMAND` notification
+/// (`CBN_SELCHANGE`).
 const ID_EXTRA_LABEL_BASE: i32 = 300;
 const ID_EXTRA_CONTROL_BASE: i32 = 400;
 
-/// `BM_GETCHECK` / `BM_SETCHECK` の値。windows クレートは `WPARAM` へそのまま渡せる形で
-/// 公開していないので、`batch_rename_dialog` と同じく数値で持つ。
+/// The values of `BM_GETCHECK` / `BM_SETCHECK`. The windows crate does not expose them in a form
+/// that can be passed straight to `WPARAM`, so they are held as numbers, as in
+/// `batch_rename_dialog`.
 const BST_UNCHECKED: usize = 0;
 const BST_CHECKED: usize = 1;
 
-/// 単体リネームの「補助」ボタン（#2676）。任意行の ID 空間（300〜499）の外に置く。
+/// The "Assist" button of a single rename (#2676). It is placed outside the ID space of the
+/// optional rows (300–499).
 const ID_RENAME_ASSIST: i32 = 600;
-/// 補助メニューの項目 ID の起点。`TrackPopupMenu` は選ばれなかったとき 0 を返すので 1 以上。
+/// The starting point of the assist menu item IDs. `TrackPopupMenu` returns 0 when nothing was
+/// chosen, so they start at 1 or above.
 const ID_ASSIST_MENU_FIRST: usize = 1000;
-/// 「日付を挿入」の書式。一括リネームの差し込みメニューの「年月日」（`{created:%Y-%m-%d}`）と
-/// 同じ綴り。「日時を挿入」は日時トークンの既定書式
-/// （[`DEFAULT_DATE_FORMAT`](crate::application::rename_tokens::DEFAULT_DATE_FORMAT)）。
+/// The format of "Insert today's date". It is the same spelling as the "Date created (Y-M-D)"
+/// entry (`{created:%Y-%m-%d}`) of the insert menu of batch rename. "Insert the current date and
+/// time" uses the default format of the date-time token
+/// ([`DEFAULT_DATE_FORMAT`](crate::application::rename_tokens::DEFAULT_DATE_FORMAT)).
 const ASSIST_DATE_FORMAT: &str = "%Y-%m-%d";
 
-/// 単体リネームの補助（#2676）。メニューの項目と `Alt` キーの両方がここを引く。
+/// The assists of a single rename (#2676). Both the menu items and the `Alt` keys go through
+/// here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssistAction {
     InsertDate,
     InsertDateTime,
-    /// 開いた時点の名前の一部を貼り付ける（あふw の拡張改名の ALT+F / ALT+W / ALT+E）。
+    /// Pastes a part of the name at the time the dialog was opened (ALT+F / ALT+W / ALT+E of
+    /// AFxW's extended rename).
     Paste(NamePart),
     StripCopy,
     StripLeadingDigits,
@@ -104,7 +113,7 @@ enum AssistAction {
 }
 
 impl AssistAction {
-    /// メニューの並び。`None` は区切り線。
+    /// The order of the menu. `None` is a separator.
     const MENU: [Option<AssistAction>; 10] = [
         Some(Self::InsertDate),
         Some(Self::InsertDateTime),
@@ -131,11 +140,12 @@ impl AssistAction {
         }
     }
 
-    /// 入力欄で効く `Alt` + 英字の仮想キー。メニューにもこの表記を併記する。
+    /// The `Alt` + letter virtual key that works in the input field. The menu shows the same
+    /// notation alongside.
     ///
-    /// `Ctrl` + 英字にしないのは、入力欄の既定（`Ctrl+A` 全選択・`Ctrl+Z` 取り消しなど）を
-    /// 奪わないため。`Alt` + 英字はモーダルループの中だけで
-    /// 届くので、主窓の束縛とは衝突しない。
+    /// It is not `Ctrl` + letter so as not to take away the input field's defaults (`Ctrl+A`
+    /// select all, `Ctrl+Z` undo, and so on). `Alt` + letter reaches only inside the modal loop,
+    /// so it does not collide with the bindings of the main window.
     const fn alt_key(self) -> Option<u8> {
         match self {
             Self::Paste(NamePart::Whole) => Some(b'F'),
@@ -159,8 +169,9 @@ impl AssistAction {
     }
 }
 
-/// 補助 1 回ぶんの入力欄の書き換え（UTF-16 単位）。`range` を `text` で置き換え、キャレットを
-/// `caret`（`None` なら挿入した文字列の直後＝`EM_REPLACESEL` の既定）へ置く。
+/// The rewrite of the input field for one assist (in UTF-16 units). It replaces `range` with
+/// `text` and puts the caret at `caret` (for `None`, right after the inserted string, i.e. the
+/// default of `EM_REPLACESEL`).
 #[derive(Debug, PartialEq, Eq)]
 struct AssistEdit {
     range: (usize, usize),
@@ -168,14 +179,16 @@ struct AssistEdit {
     caret: Option<usize>,
 }
 
-/// 補助 1 回ぶんの書き換えを決める。何も変わらないなら `None`。
+/// Decides the rewrite for one assist. `None` if nothing changes.
 ///
-/// `text` は入力欄の今の文字列、`selection` はその選択、`pristine` は開いてからまだ入力欄が
-/// 編集されていないか、`original` は開いた時点の名前、`now` は挿入する日時。挿入は
-/// [`insertion_range`] の規則（開いた直後の全選択なら語幹の末尾）に従う。ただし**名前全体の
-/// 貼り付けだけは常に選択を置き換える**——全選択して `Alt+F` は「元の名前に戻す」操作で、
-/// 語幹の末尾へ挿すと `reportreport.txt.txt` になる。整形は入力欄全体を置き換えてキャレットを
-/// 語幹の末尾へ置く。
+/// `text` is the current string of the input field, `selection` is its selection, `pristine` is
+/// whether the input field has not been edited yet since the dialog opened, `original` is the
+/// name at the time the dialog opened, and `now` is the date and time to insert. An insertion
+/// follows the rule of [`insertion_range`] (right after opening with everything selected, it goes
+/// to the end of the stem). However, **pasting the whole name alone always replaces the
+/// selection** — selecting everything and pressing `Alt+F` is the operation "restore the original
+/// name", and inserting at the end of the stem would give `reportreport.txt.txt`. A cleanup
+/// replaces the whole input field and puts the caret at the end of the stem.
 fn plan_assist(
     action: AssistAction,
     text: &str,
@@ -218,13 +231,14 @@ const fn id_extra_label(index: usize) -> i32 {
 const fn id_extra_control(index: usize) -> i32 {
     ID_EXTRA_CONTROL_BASE + index as i32
 }
-/// コントロール ID から行番号を引く。任意行の本体でなければ `None`
-/// （範囲内かどうかは呼び出し側が行数で確かめる）。
+/// Gets the row number from a control ID. `None` if it is not the body of an optional row (the
+/// caller checks against the row count whether it is in range).
 fn extra_row_index(id: i32) -> Option<usize> {
     usize::try_from(id - ID_EXTRA_CONTROL_BASE).ok()
 }
 
-// 導出定数（96 DPI 基準）。任意行が無いときは #866 以前と同じ 51 / 63 / 105 になる。
+// Derived constants (at 96 DPI). With no optional rows they are the same 51 / 63 / 105 as before
+// #866.
 // EDIT_BOTTOM = EDIT_Y + EDIT_H = 39
 // button_area_top = EDIT_BOTTOM + extra_rows_h + SEPARATOR_GAP
 // BUTTON_Y = button_area_top + BUTTON_TOP_MARGIN
@@ -232,7 +246,7 @@ fn extra_row_index(id: i32) -> Option<usize> {
 const fn extra_rows_h(rows: usize) -> i32 {
     rows as i32 * (EXTRA_ROW_GAP + EXTRA_CONTROL_H)
 }
-/// `index` 行目の上端（96 DPI 基準）。
+/// The top edge of row `index` (at 96 DPI).
 const fn extra_row_y_96(index: usize) -> i32 {
     EDIT_Y + EDIT_H + EXTRA_ROW_GAP + index as i32 * (EXTRA_ROW_GAP + EXTRA_CONTROL_H)
 }
@@ -249,94 +263,112 @@ const fn dialog_height(rows: usize) -> i32 {
 pub struct FileOperationDialog {
     parent: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
-    /// サブフォルダー補完（#2317）の列挙を頼む主窓。[`with_path_completion`](Self::with_path_completion)
-    /// を通した入口だけ `Some`（リネームや名前の入力では補完しない）。
+    /// The main window asked to enumerate for subfolder completion (#2317). `Some` only for the
+    /// entries that went through [`with_path_completion`](Self::with_path_completion) (rename and
+    /// name input do not complete).
     path_completion: Option<HWND>,
-    /// 補完でフォルダーエイリアスの親（`/名前\`・`~\`、#1461）も展開するか。
-    /// [`with_location_aliases`](Self::with_location_aliases) を通した入口だけ真。
+    /// Whether completion also expands the parent of a folder alias (`/name\`, `~\`, #1461).
+    /// True only for the entries that went through
+    /// [`with_location_aliases`](Self::with_location_aliases).
     location_aliases: bool,
 }
 
-/// 圧縮ダイアログで確定した内容（#866 の形式 + #1650 のパスワード + #1454 の圧縮レベル）。
+/// What was confirmed in the compress dialog (the format of #866 + the password of #1650 + the
+/// compression level of #1454).
 ///
-/// 組で返していたのを名前付きにしたのは、`(String, ArchiveFormat, String)` の 3 つめが
-/// パスワードであることが呼び出し側から読めなくなったため。**どれも「画面に出ていた値」**で、
-/// 名前欄の拡張子との調停や鍵と形式の突き合わせは呼び出し側が行う
-/// （[`FileOperationDialog::show_compress`] の約束）。
+/// It was changed from a tuple to a named struct because the caller could no longer tell that the
+/// third element of `(String, ArchiveFormat, String)` is the password. **Every field is "the value
+/// that was on the screen"**, and the caller reconciles the extension in the name field and
+/// matches the key with the format (the contract of [`FileOperationDialog::show_compress`]).
 ///
-/// [`Debug`] は実装しない（鍵がログへ落ちる経路を作らないため。#1397 と同じ規約）。
+/// [`Debug`] is not implemented (so as not to create a route for the key to fall into a log; the
+/// same convention as #1397).
 pub struct CompressChoice {
-    /// 入力されたアーカイブ名。
+    /// The archive name that was entered.
     pub name: String,
-    /// 形式コンボで選ばれていた形式。
+    /// The format that was selected in the format combo.
     pub format: ArchiveFormat,
-    /// 圧縮レベルコンボで選ばれていた段階。圧縮を持たない形式（TAR）では使われない。
+    /// The level that was selected in the compression level combo. Not used for a format without
+    /// compression (TAR).
     pub level: CompressionLevel,
-    /// パスワード欄の文字列。空なら暗号化しない。
+    /// The string in the password field. If empty, no encryption.
     pub password: String,
-    /// 「選択項目ごとに個別のアーカイブを作成」が入っていたか（#1478）。
+    /// Whether "Create a separate archive for each selected item (named after each item)" was
+    /// checked (#1478).
     ///
-    /// 真のとき[`name`](Self::name) の**名前部分は使われない**（出力名は各項目名から作られる）が、
-    /// 打たれた拡張子は単一モードと同じく形式の指定として効き続ける
-    /// （[`ArchiveFormat::resolve_for_name`] の規約）。値の使い分けは呼び出し側の責任で、
-    /// ここが返すのは画面に出ていたチェック状態だけである。
+    /// When true, the **name part of [`name`](Self::name) is not used** (the output names are made
+    /// from the item names), but the typed extension continues to act as the format specification
+    /// just as in the single mode (the convention of [`ArchiveFormat::resolve_for_name`]). How to
+    /// use the value is the caller's responsibility; all this returns is the check state that was
+    /// on the screen.
     pub separate: bool,
 }
 
-/// 宛先入力ダイアログに出す検証チェックの種類と初期値（#2621）。コピーは「コピー後に検証」、
-/// 移動は「出所を消す前に検証」で文言が違うため、向きと値を一緒に運ぶ。
+/// The kind and initial value of the verification check shown in the destination input dialog
+/// (#2621). The wording differs — a copy says "Verify after copying" and a move says "Verify
+/// before deleting the source" — so the direction and the value are carried together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferVerifyRow {
-    /// コピー。値は設定 `verify_after_copy` から解いた初期値。
+    /// Copy. The value is the initial value resolved from the setting `verify_after_copy`.
     Copy(bool),
-    /// 移動。値は設定 `verify_after_move` から解いた初期値。
+    /// Move. The value is the initial value resolved from the setting `verify_after_move`.
     Move(bool),
 }
 
-/// コピー / 移動の宛先入力ダイアログで確定した内容（#2017 の衝突方針 + #1473 の名前）。
+/// What was confirmed in the destination input dialog of a copy / move (the conflict policy of
+/// #2017 + the name of #1473).
 ///
-/// 組で返していたのを名前付きにしたのは [`CompressChoice`] と同じ理由（3 つめが何かを
-/// 呼び出し側から読めるように）。**どれも「画面に出ていた値」**で、名前の検証や空の扱いは
-/// 呼び出し側（`renamed_sources`）が行う。
+/// It was changed from a tuple to a named struct for the same reason as [`CompressChoice`] (so
+/// that the caller can tell what the third element is). **Every field is "the value that was on
+/// the screen"**, and the validation of the name and the handling of an empty one are done by the
+/// caller (`renamed_sources`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferDestChoice {
-    /// 入力された宛先。
+    /// The destination that was entered.
     pub dest: String,
-    /// 「衝突時」コンボで選ばれていた方針（`None`＝確認する）。
+    /// The policy that was selected in the "Conflict" combo (`None` = ask).
     pub policy: Option<UnattendedPolicy>,
-    /// 名前欄の文字列。行が無いダイアログ（素の `C` / `M`）では `None`。行があれば空でも `Some`。
+    /// The string in the name field. `None` for a dialog without that row (a plain `C` / `M`).
+    /// If the row exists, it is `Some` even when empty.
     pub new_name: Option<String>,
-    /// 「コピー後に検証する」チェックの状態（#1387）。行が無い（移動の）ダイアログでは `None`。
+    /// The state of the "Verify after copying" check (#1387). `None` for a dialog without that
+    /// row (a move's).
     pub verify: Option<bool>,
 }
 
-/// リンク作成の宛先入力で確定した内容（#1342）。どれも「画面に出ていた値」。
+/// What was confirmed in the destination input for creating a link (#1342). Every field is "the
+/// value that was on the screen".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateLinkChoice {
     pub dest: String,
     pub mode: crate::domain::link::LinkMode,
 }
 
-/// 任意行の本体コントロールの見た目。**レイアウトが知る必要のあることだけ**をここに出す。
+/// The look of the body control of an optional row. Only **what the layout needs to know** is
+/// exposed here.
 ///
-/// 行を足すたびにレイアウト計算へ分岐が増えないよう、位置と幅は共通のままにして、
-/// 種別ごとに変わるのは「どのウィンドウクラスか」「作成時の高さをいくつで渡すか」だけに
-/// 絞ってある。#1454（圧縮レベル＝コンボ）はこの列挙に何も足さずに載り、#1478（個別圧縮＝
-/// チェックボックス）は 1 バリアントの追加だけで済む。
+/// So that the layout calculation does not grow a branch every time a row is added, the position
+/// and the width stay common, and all that changes per kind is "which window class" and "what
+/// height is passed at creation". #1454 (compression level = combo) rode on this enum without
+/// adding anything, and #1478 (separate archives = check box) needed only one added variant.
 enum ExtraShape {
-    /// COMBOBOX。`editable` が真なら `CBS_DROPDOWN`（候補以外も手で打てる）。
+    /// COMBOBOX. If `editable` is true, `CBS_DROPDOWN` (something other than the candidates can
+    /// also be typed).
     Combo { editable: bool },
-    /// 単一行の EDIT。`password` が真なら伏せ字（#1650）、偽なら素の入力欄（#1473 の名前行）。
-    /// `numeric` が真なら数字だけを受け付ける（`ES_NUMBER`。#2677 の複製数）。
+    /// A single-line EDIT. If `password` is true, it masks the input (#1650); if false, it is a
+    /// plain input field (the name row of #1473). If `numeric` is true, it accepts digits only
+    /// (`ES_NUMBER`; the number of copies of #2677).
     Edit { password: bool, numeric: bool },
-    /// チェックボックス（#1412）。**文字は自分で描く**ので左のラベル列を使わず、行の幅を
-    /// まるごと使う（`BS_AUTOCHECKBOX` は `needs_own_label` が偽＝ボタン自身がテキストを持つ、
-    /// [`dialog_theme`](crate::presentation::dialogs::dialog_theme) の規約）。
+    /// A check box (#1412). **It draws its text itself**, so it does not use the label column on
+    /// the left and uses the whole width of the row (`BS_AUTOCHECKBOX` has `needs_own_label`
+    /// false, i.e. the button itself holds the text; the convention of
+    /// [`dialog_theme`](crate::presentation::dialogs::dialog_theme)).
     Checkbox,
 }
 
 impl ExtraShape {
-    /// `CreateWindowExW` へ渡す高さ。COMBOBOX だけは「開いたときの高さ」として解釈される。
+    /// The height passed to `CreateWindowExW`. Only a COMBOBOX interprets it as the height "when
+    /// open".
     const fn create_h(&self) -> i32 {
         match self {
             Self::Combo { .. } => EXTRA_COMBO_DROPPED_H,
@@ -344,8 +376,8 @@ impl ExtraShape {
         }
     }
 
-    /// 左に別のラベルコントロールを置くか。偽なら行のテキストは本体が自分で持ち、本体の矩形は
-    /// ラベル列ぶんまで左へ広がる。
+    /// Whether a separate label control is placed on the left. If false, the body holds the text
+    /// of the row itself, and the rectangle of the body extends left over the label column.
     const fn has_label(&self) -> bool {
         match self {
             Self::Combo { .. } | Self::Edit { .. } => true,
@@ -354,113 +386,131 @@ impl ExtraShape {
     }
 }
 
-/// 入力欄の下に差し込む任意行の中身。行を持たない用途（リネーム・展開先入力など）では空。
+/// The contents of an optional row inserted below the input field. Empty for uses without rows
+/// (rename, extract destination input, and so on).
 ///
-/// 形式（#866）・サイズ（#868）・パスワード（#1650）で違うのは**コントロールの種類と値の
-/// 読み書き**だけで、レイアウトもフォント適用も DPI 追従も同じ。行そのものを 1 つに束ねて
-/// おくと、4 つ目の用途が来てもレイアウト側に手を入れずに済む。
+/// What differs among format (#866), size (#868) and password (#1650) is **only the kind of
+/// control and how its value is read and written**; the layout, the font application and the DPI
+/// following are the same. Bundling the rows into one means a fourth use needs no change on the
+/// layout side.
 #[derive(Clone)]
 enum ExtraRowKind {
-    /// アーカイブ形式の選択（#866）。候補から選ぶだけなので `CBS_DROPDOWNLIST`。
+    /// The choice of archive format (#866). It is only chosen from candidates, so
+    /// `CBS_DROPDOWNLIST`.
     Format(ArchiveFormat),
-    /// 分割サイズ（#868）。プリセットから選ぶことも手で書くこともできるので `CBS_DROPDOWN`
-    /// （編集可能）。確定値はコンボの編集欄の文字列そのもの——プリセットの表示は
-    /// [`parse_split_size`](crate::domain::split_size::parse_split_size) が読める綴りに
-    /// してあるため、選んでも打っても同じ経路で解釈できる。
+    /// The split size (#868). It can be chosen from presets or written by hand, so
+    /// `CBS_DROPDOWN` (editable). The confirmed value is the string of the combo's edit field
+    /// itself — the presets are displayed in a spelling that
+    /// [`parse_split_size`](crate::domain::split_size::parse_split_size) can read, so whether
+    /// chosen or typed they are interpreted by the same route.
     Size { text: String, choices: Vec<String> },
-    /// 圧縮レベルの選択（#1454）。候補から選ぶだけなので `CBS_DROPDOWNLIST`。
+    /// The choice of compression level (#1454). It is only chosen from candidates, so
+    /// `CBS_DROPDOWNLIST`.
     ///
-    /// **候補は形式で変わる**（[`ArchiveFormat::compression_levels`]）ので、形式行と違って
-    /// 一覧を行に持つ。`Size` が候補を持つのと同じ形だが、あちらは開いてから変わらない
-    /// のに対し、こちらは形式コンボの変更に合わせて
-    /// [`sync_level_row`](DialogState::sync_level_row) が入れ替える。
+    /// **The candidates change with the format** ([`ArchiveFormat::compression_levels`]), so,
+    /// unlike the format row, the row holds the list. It has the same shape as `Size` holding its
+    /// candidates, but whereas those do not change after opening, these are swapped by
+    /// [`sync_level_row`](DialogState::sync_level_row) as the format combo changes.
     ///
-    /// 候補から外れたときの `selected` は**表示に合わせて寄せる**（無圧縮の ZIP から
-    /// TAR + gzip へ移ると最速になる）。控えだけ元のレベルを覚えておけば ZIP へ戻したときに
-    /// 復元できるが、そうすると**画面に出ていない値を返す**ことになる——このダイアログは
-    /// 「見えているものをそのまま返す」（[`FileOperationDialog::show_compress`]）で揃えてある。
+    /// When it falls out of the candidates, `selected` is **moved to match the display** (going
+    /// from a ZIP with no compression to TAR + gzip makes it Fastest). If only the held value
+    /// remembered the original level, it could be restored when going back to ZIP, but that would
+    /// mean **returning a value that is not on the screen** — this dialog is aligned on "returning
+    /// what is visible as it is" ([`FileOperationDialog::show_compress`]).
     Level {
         selected: CompressionLevel,
         choices: Vec<CompressionLevel>,
     },
-    /// 書庫に掛けるパスワード（#1650）。空なら暗号化しない。
+    /// The password applied to the archive (#1650). If empty, no encryption.
     ///
-    /// 値はこの行と戻り値にしか現れない。履歴（`HistoryManager`）へは渡さない——
-    /// 名前欄と違い、ここは**履歴に残ってはいけない**種類の入力である
-    /// （[`ArchivePasswordDialog`](crate::presentation::dialogs::archive_password_dialog) と同じ規約）。
+    /// The value appears only in this row and in the return value. It is not passed to the history
+    /// (`HistoryManager`) — unlike the name field, this is the kind of input that **must not stay
+    /// in the history** (the same convention as
+    /// [`ArchivePasswordDialog`](crate::presentation::dialogs::archive_password_dialog)).
     Password(String),
-    /// 作ったフォルダーへ選択項目をまとめて移動するか（#1412）。
+    /// Whether to move the selected items into the created folder all at once (#1412).
     ///
-    /// この行を持たせるのは新規フォルダー作成だけで、しかも**移動できる選択があるときだけ**。
-    /// 行の有無が「Shift+Enter に意味があるか」も兼ねている——リネームや圧縮の Enter が
-    /// 修飾キーで別物へ化けないのは、そちらにこの行が無いからである。
+    /// Only the new folder creation has this row, and even then **only when there is a selection
+    /// that can be moved**. The presence of the row also serves as "whether Shift+Enter means
+    /// something" — Enter in rename or compress does not turn into something else with a modifier
+    /// key because those have no such row.
     MoveSelection(bool),
-    /// 書庫の中身が単一のフォルダーだけなら、その階層を作らずに展開するか（#1364）。
+    /// Whether, if the contents of the archive are only a single folder, to extract without
+    /// creating that level (#1364).
     ///
-    /// [`MoveSelection`](Self::MoveSelection) と同じチェックボックスだが、**Shift+Enter の
-    /// 意味づけは持たない**——あちらの修飾は [`move_selection_row`] が名指しで引くので、
-    /// チェックボックスを持つ行が増えても展開ダイアログの Enter は素のままである。
+    /// It is the same check box as [`MoveSelection`](Self::MoveSelection), but it **has no
+    /// Shift+Enter meaning** — that modifier is looked up by name by [`move_selection_row`], so
+    /// even if more rows with check boxes are added, Enter in the extract dialog stays plain.
     SkipSingleRoot(bool),
-    /// 作ったフォルダーをそのまま開くか（#1483）。
+    /// Whether to open the created folder as it is (#1483).
     ///
-    /// [`SkipSingleRoot`](Self::SkipSingleRoot) と同じくチェックボックスで、Shift+Enter の
-    /// 意味づけは持たない。**この行だけは選択の有無に依らず常に出す**——中で作業を始めたいか
-    /// どうかは、いま何が選ばれているかと関係が無いため。初期値は前回の選択
-    /// （設定 `last_create_dir_enter_created`）。
+    /// It is a check box like [`SkipSingleRoot`](Self::SkipSingleRoot) and has no Shift+Enter
+    /// meaning. **Only this row is always shown regardless of whether there is a selection** —
+    /// whether the user wants to start working inside has nothing to do with what is selected
+    /// right now. The initial value is the previous choice (the setting
+    /// `last_create_dir_enter_created`).
     EnterCreatedDir(bool),
-    /// 選択項目を 1 つにまとめず、項目ごとに別の書庫を作るか（#1478）。
+    /// Whether to create a separate archive per item instead of combining the selected items into
+    /// one (#1478).
     ///
-    /// [`SkipSingleRoot`](Self::SkipSingleRoot) と同じくチェックボックスで、Shift+Enter の
-    /// 意味づけは持たない。**初期値は常に偽**——記憶すると、次に「まとめて 1 つ」を作りたい
-    /// 利用者が、名前欄に打った名前が使われないまま N 個の書庫を受け取ることになる。
+    /// It is a check box like [`SkipSingleRoot`](Self::SkipSingleRoot) and has no Shift+Enter
+    /// meaning. **The initial value is always false** — if it were remembered, the next user who
+    /// wants to create "one combined archive" would receive N archives with the name typed in the
+    /// name field unused.
     SeparateArchives(bool),
-    /// その転送 1 回だけの同名衝突の方針（#2017）。候補は `UnattendedPolicy::CHOICES` の並び、
-    /// 初期値は設定 `[file_operations] unattended`。`None` は「確認する」。
+    /// The policy for a same-name conflict for that one transfer only (#2017). The candidates
+    /// follow the order of `UnattendedPolicy::CHOICES`, and the initial value is the setting
+    /// `[file_operations] unattended`. `None` is "Ask".
     ///
-    /// この行を持たせるのはコピー / 移動の宛先入力（`show_transfer_dest`）だけ。Shift+Enter の
-    /// 意味づけは持たない。
+    /// Only the destination input of a copy / move (`show_transfer_dest`) has this row. It has no
+    /// Shift+Enter meaning.
     ConflictPolicy(Option<UnattendedPolicy>),
-    /// 宛先で名乗る名前（#1473 別名でコピー / 移動）。初期値は出所の項目名。
+    /// The name to take at the destination (#1473 copy / move under another name). The initial
+    /// value is the name of the source item.
     ///
-    /// この行を持たせるのは `copy-as` / `move-as` から開いた宛先入力（`show_transfer_dest` に
-    /// `rename_from` が渡ったとき）だけで、素の `C` / `M` のダイアログには出ない。空のまま・
-    /// 出所と同じ名前で確定したときの扱い（素のコピー / 移動へ倒す）と、名前の検証
-    /// （`is_generatable_name`）は呼び出し側が行う——ここが返すのは打たれた文字列そのもの。
-    /// Shift+Enter の意味づけは持たない。
+    /// Only the destination input opened from `copy-as` / `move-as` (when `rename_from` is passed
+    /// to `show_transfer_dest`) has this row; it does not appear in the dialog of a plain `C` /
+    /// `M`. The handling when it is left empty or confirmed with the same name as the source (fall
+    /// to a plain copy / move) and the validation of the name (`is_generatable_name`) are done by
+    /// the caller — all this returns is the typed string itself. It has no Shift+Enter meaning.
     DestName(String),
-    /// リンクの種類（#1342）。候補は `LinkModeChoice::ALL` の並び（シンボリックリンク /
-    /// ハードリンクかジャンクション）。
+    /// The kind of link (#1342). The candidates follow the order of `LinkModeChoice::ALL`
+    /// (symbolic link / hard link or junction).
     ///
-    /// 候補から選ぶだけなので `CBS_DROPDOWNLIST`。この行を持たせるのはリンク作成の宛先入力
-    /// （`show_create_link`）だけ。Shift+Enter の意味づけは持たない。
+    /// It is only chosen from candidates, so `CBS_DROPDOWNLIST`. Only the destination input for
+    /// creating a link (`show_create_link`) has this row. It has no Shift+Enter meaning.
     LinkMode(LinkModeChoice),
-    /// シンボリックリンクを相対パスで保存するか（#1342）。チェックボックス。
+    /// Whether to store a symbolic link with a relative path (#1342). A check box.
     ///
-    /// ハードリンク / ジャンクションでは読まれない（画面に出ていた値をそのまま返し、畳むのは
-    /// [`link_mode_value`]）。
+    /// It is not read for a hard link / junction (the value that was on the screen is returned as
+    /// it is, and the folding is done by [`link_mode_value`]).
     RelativeLink(bool),
-    /// コピー後に出所と宛先を読み直して照合するか（#1387）。チェックボックス。
+    /// Whether to re-read and check the source against the destination after copying (#1387). A
+    /// check box.
     ///
-    /// この行を持たせるのはコピーの宛先入力（`show_transfer_dest` に [`TransferVerifyRow::Copy`]
-    /// が渡ったとき）だけ。移動は [`VerifyBeforeSourceDelete`](Self::VerifyBeforeSourceDelete)。
-    /// 初期値は設定 `[file_operations] verify_after_copy`。Shift+Enter の意味づけは持たない。
+    /// Only the destination input of a copy has this row (when [`TransferVerifyRow::Copy`] is
+    /// passed to `show_transfer_dest`). A move uses
+    /// [`VerifyBeforeSourceDelete`](Self::VerifyBeforeSourceDelete). The initial value is the
+    /// setting `[file_operations] verify_after_copy`. It has no Shift+Enter meaning.
     VerifyAfterCopy(bool),
-    /// 移動で出所を消す前に出所と宛先を照合するか（#2621）。チェックボックス。
+    /// Whether to check the source against the destination before deleting the source in a move
+    /// (#2621). A check box.
     ///
-    /// 移動の宛先入力（[`TransferVerifyRow::Move`]）にだけ出る。文言がコピーと違う（「消す前に」）
-    /// ので別の変種にしてある。初期値は設定 `[file_operations] verify_after_move`。
-    /// Shift+Enter の意味づけは持たない。
+    /// It appears only in the destination input of a move ([`TransferVerifyRow::Move`]). The
+    /// wording differs from the copy's ("before deleting"), so it is a separate variant. The
+    /// initial value is the setting `[file_operations] verify_after_move`. It has no Shift+Enter
+    /// meaning.
     VerifyBeforeSourceDelete(bool),
-    /// 複製数（#2677）。数字だけの EDIT。初期値は `1`。
+    /// The number of copies (#2677). A digits-only EDIT. The initial value is `1`.
     ///
-    /// この行を持たせるのは単一項目の複製の名前入力（`show_duplicate`）だけ。値は打たれた
-    /// 文字列のまま返し、範囲の検証（`parse_duplicate_count`）は呼び出し側が行う。Shift+Enter の
-    /// 意味づけは持たない。
+    /// Only the name input of duplicating a single item (`show_duplicate`) has this row. The value
+    /// is returned as the typed string, and the validation of the range
+    /// (`parse_duplicate_count`) is done by the caller. It has no Shift+Enter meaning.
     CopyCount(String),
 }
 
-/// 「種類」コンボの候補（#1342）。`LinkMode` からフラグを外したもの——相対パスは別のチェック
-/// 行が持つ。
+/// The candidates of the "Type" combo (#1342). `LinkMode` with the flag removed — the relative
+/// path is held by a separate check row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkModeChoice {
     Symbolic,
@@ -479,8 +529,9 @@ impl LinkModeChoice {
 }
 
 impl ExtraRowKind {
-    /// 行のテキストの i18n キー。ラベルを持つ行（[`ExtraShape::has_label`]）では左のラベルへ、
-    /// 持たない行（チェックボックス）では本体コントロール自身へ入る。
+    /// The i18n key of the row's text. For a row with a label ([`ExtraShape::has_label`]) it goes
+    /// into the label on the left; for a row without one (a check box) it goes into the body
+    /// control itself.
     fn text_key(&self) -> &'static str {
         match self {
             Self::Format(_) => "op-compress-format-label",
@@ -501,7 +552,7 @@ impl ExtraRowKind {
         }
     }
 
-    /// 本体コントロールの見た目。
+    /// The look of the body control.
     fn shape(&self) -> ExtraShape {
         match self {
             Self::Format(_) | Self::Level { .. } | Self::ConflictPolicy(_) | Self::LinkMode(_) => {
@@ -530,22 +581,25 @@ impl ExtraRowKind {
         }
     }
 
-    /// ドロップダウンに並べる候補（宣言順）。コンボ以外では空。
+    /// The candidates listed in the dropdown (in declaration order). Empty for anything but a
+    /// combo.
     fn items(&self) -> Vec<String> {
         match self {
-            // 並び順は `ArchiveFormat::ALL` そのまま。インデックスで引き戻すので順序が命。
+            // The order is `ArchiveFormat::ALL` as it is. It is looked up back by index, so the
+            // order is vital.
             Self::Format(_) => ArchiveFormat::ALL
                 .iter()
                 .map(|f| f.label().to_string())
                 .collect(),
-            // 段階名は固有名詞ではないので訳す（形式名との違い）。並びは弱い順のまま。
+            // The level names are not proper nouns, so they are translated (unlike the format
+            // names). The order stays weakest first.
             Self::Level { choices, .. } => choices
                 .iter()
                 .map(|level| crate::infrastructure::i18n::tr(level.label_key()))
                 .collect(),
             Self::Size { choices, .. } => choices.clone(),
-            // 並び順は `UnattendedPolicy::CHOICES` そのまま（設定ダイアログの「無人モード」
-            // コンボと同じ単一ソース）。
+            // The order is `UnattendedPolicy::CHOICES` as it is (the same single source as the
+            // "Unattended mode" combo of the settings dialog).
             Self::ConflictPolicy(_) => UnattendedPolicy::CHOICES
                 .iter()
                 .map(|choice| conflict_choice_label(*choice))
@@ -560,7 +614,8 @@ impl ExtraRowKind {
             | Self::RelativeLink(_)
             | Self::VerifyAfterCopy(_)
             | Self::VerifyBeforeSourceDelete(_) => Vec::new(),
-            // 並び順は `LinkModeChoice::ALL` そのまま。インデックスで引き戻すので順序が命。
+            // The order is `LinkModeChoice::ALL` as it is. It is looked up back by index, so the
+            // order is vital.
             Self::LinkMode(_) => LinkModeChoice::ALL
                 .iter()
                 .map(|choice| crate::infrastructure::i18n::tr(choice.label_key()))
@@ -568,7 +623,8 @@ impl ExtraRowKind {
         }
     }
 
-    /// 最初に選んでおく候補の位置。文字列で初期化する種別では `None`。
+    /// The position of the candidate to select initially. `None` for kinds initialized by a
+    /// string.
     fn initial_index(&self) -> Option<usize> {
         match self {
             Self::Format(selected) => ArchiveFormat::ALL.iter().position(|f| f == selected),
@@ -591,7 +647,7 @@ impl ExtraRowKind {
         }
     }
 
-    /// 最初に入れる文字列。候補の選択で初期化する種別では `None`。
+    /// The string to put in initially. `None` for kinds initialized by selecting a candidate.
     fn initial_text(&self) -> Option<&str> {
         match self {
             Self::Format(_)
@@ -610,7 +666,7 @@ impl ExtraRowKind {
         }
     }
 
-    /// 最初のチェック状態。チェックボックス以外の種別では `None`。
+    /// The initial check state. `None` for kinds other than a check box.
     fn initial_check(&self) -> Option<bool> {
         match self {
             Self::MoveSelection(checked)
@@ -631,7 +687,8 @@ impl ExtraRowKind {
         }
     }
 
-    /// 確定時にコントロールから現在値を読み直す。`CBN_SELCHANGE` を取りこぼしても値がずれない。
+    /// Re-reads the current value from the control on confirmation. The value does not drift even
+    /// if a `CBN_SELCHANGE` is missed.
     fn refresh_from(&mut self, control: HWND) {
         match self {
             Self::Format(selected) => {
@@ -639,8 +696,9 @@ impl ExtraRowKind {
                     *selected = current;
                 }
             }
-            // 候補が空（TAR）のときは `CB_ERR` が返るので、控えをそのまま残す。返した値は
-            // 書き出し側で使われない（圧縮を持たない形式なので）。
+            // When the candidates are empty (TAR), `CB_ERR` is returned, so the held value is left
+            // as it is. The returned value is not used on the writing side (the format has no
+            // compression).
             Self::Level { selected, choices } => {
                 if let Some(current) =
                     DialogState::selected_index(control).and_then(|i| choices.get(i))
@@ -662,7 +720,8 @@ impl ExtraRowKind {
                     *selected = *current;
                 }
             }
-            // 編集欄を持つ種別は、候補を選んでも手で打っても文字列が最新の値。
+            // For kinds with an edit field, the string is the latest value whether a candidate was
+            // chosen or the text was typed.
             Self::Size { text, .. } => *text = DialogState::get_edit_text(control),
             Self::Password(text) | Self::DestName(text) | Self::CopyCount(text) => {
                 *text = DialogState::get_edit_text(control)
@@ -680,10 +739,12 @@ impl ExtraRowKind {
     }
 }
 
-/// 衝突時コンボの選択肢 1 つの表示名（#2017）。並び順とは独立に、選択肢そのものから引く。
+/// The display name of one choice of the conflict combo (#2017). It is looked up from the choice
+/// itself, independently of the order.
 ///
-/// 設定パネル（`panel_unattended.rs`）の文言（「確認せずに上書きする」等）を流用しないのは、
-/// あちらが「以後ずっと」の既定動作の説明で、ここは「この転送だけ」の選択だから。
+/// The wording of the settings panel (`panel_unattended.rs`; "Overwrite without asking" and so
+/// on) is not reused because that explains the default behavior "from now on", whereas this is a
+/// choice for "this transfer only".
 fn conflict_choice_label(choice: Option<UnattendedPolicy>) -> String {
     match choice {
         None => crate::fl!("op-transfer-conflict-ask"),
@@ -694,44 +755,48 @@ fn conflict_choice_label(choice: Option<UnattendedPolicy>) -> String {
     }
 }
 
-/// 作った任意行のハンドル ＝ `(ラベル（持つ行だけ）, 本体)`。
+/// The handles of a created optional row = `(label (only for rows that have one), body)`.
 type ExtraRowHandles = (Option<HWND>, HWND);
 
-/// 任意行の状態（HWND は `on_create` で埋まる）。
+/// The state of an optional row (the HWNDs are filled in by `on_create`).
 struct ExtraRow {
-    /// 左のラベル。自分でテキストを持つ種別（チェックボックス）では `None`。
+    /// The label on the left. `None` for kinds that hold their own text (a check box).
     label: Option<HWND>,
     control: HWND,
     kind: ExtraRowKind,
 }
 
-/// 「選択項目を移動する」行の位置（#1412）。持たないダイアログでは `None`。
+/// The position of the "move the selected items" row (#1412). `None` for a dialog without it.
 ///
-/// Shift+Enter の意味づけ（この行のチェックを立ててから確定する）と、戻り値の組み立ての
-/// **両方がこの 1 つの述語を引く**。別々に列挙すると、行を持たないダイアログで Shift+Enter が
-/// 素の Enter と違う結末になる形を作れてしまう。
+/// The Shift+Enter meaning (check this row and then confirm) and the assembly of the return value
+/// **both go through this one predicate**. If they were enumerated separately, it would be
+/// possible to build a form where Shift+Enter has a different outcome from a plain Enter in a
+/// dialog without the row.
 fn move_selection_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> Option<usize> {
     kinds
         .into_iter()
         .position(|kind| matches!(kind, ExtraRowKind::MoveSelection(_)))
 }
 
-/// 開いた時点でフォーカスを置く任意行の位置（#1473）。持たないダイアログでは `None`＝入力欄。
+/// The position of the optional row that gets the focus when the dialog opens (#1473). `None` for
+/// a dialog without it = the input field.
 ///
-/// 名前の行だけがこれに当たる。宛先の入力欄より下に並ぶ行へ先にフォーカスを置くのは、
-/// 別名でコピー / 移動では**宛先は反対ペインのままで名前だけ変える**のが典型だから。
-/// 引き当てを述語にしてあるのは [`move_selection_row`] と同じ理由（位置を決め打ちしない）。
+/// Only the name row matches. The focus is put first on a row that sits below the destination
+/// input field because in copy / move under another name the typical case is that **the
+/// destination stays the opposite pane and only the name changes**. The lookup is a predicate for
+/// the same reason as [`move_selection_row`] (the position is not hard-coded).
 fn initial_focus_row<'a>(kinds: impl IntoIterator<Item = &'a ExtraRowKind>) -> Option<usize> {
     kinds
         .into_iter()
         .position(|kind| matches!(kind, ExtraRowKind::DestName(_)))
 }
 
-/// 新規フォルダー作成ダイアログが載せる任意行（#1412 の移動 / #1483 の進入）。
+/// The optional rows the new folder dialog carries (the move of #1412 / the entering of #1483).
 ///
-/// 並びがそのまま画面の上から下になる。**移動の行は選択があるときだけ、進入の行は常に**——
-/// 出す条件が行ごとに違うので、組み立てを [`FileOperationDialog::show_create_dir`] の中へ
-/// 書かずにここへ出しておく（[`compress_rows`] と同じ理由で、読み取り側と対で直せるように）。
+/// The order is the screen order from top to bottom. **The move row only when there is a
+/// selection, the enter row always** — the condition for showing differs per row, so the assembly
+/// is put out here instead of being written inside [`FileOperationDialog::show_create_dir`] (for
+/// the same reason as [`compress_rows`], so that it can be fixed as a pair with the reading side).
 fn create_dir_rows(
     offer_move: bool,
     move_initially_checked: bool,
@@ -745,12 +810,14 @@ fn create_dir_rows(
     rows
 }
 
-/// 複製の名前入力が載せる任意行（#2677 の複製数）。読み取りは [`duplicate_count_value`]。
+/// The optional row the name input of a duplicate carries (the number of copies of #2677). It is
+/// read by [`duplicate_count_value`].
 fn duplicate_rows() -> Vec<ExtraRowKind> {
     vec![ExtraRowKind::CopyCount("1".to_string())]
 }
 
-/// 確定した任意行から複製数欄の文字列を取り出す（[`duplicate_rows`] の対）。
+/// Extracts the string of the number-of-copies field from the confirmed optional rows (the pair
+/// of [`duplicate_rows`]).
 fn duplicate_count_value(extra: Vec<ExtraRowKind>) -> String {
     extra
         .into_iter()
@@ -761,11 +828,12 @@ fn duplicate_count_value(extra: Vec<ExtraRowKind>) -> String {
         .unwrap_or_default()
 }
 
-/// 圧縮ダイアログが載せる任意行（#866 の形式 / #1454 の圧縮レベル / #1650 のパスワード /
-/// #1478 の個別圧縮）。
+/// The optional rows the compress dialog carries (the format of #866 / the compression level of
+/// #1454 / the password of #1650 / the separate archives of #1478).
 ///
-/// 並びがそのまま画面の上から下になる。組み立てと読み取り（[`compress_choice`]）を隣に
-/// 置いてあるのは、行を 1 つ足すときに**両方**を直させるため。
+/// The order is the screen order from top to bottom. The assembly and the reading
+/// ([`compress_choice`]) are placed next to each other so that adding one row forces **both** to
+/// be fixed.
 fn compress_rows(
     initial_format: ArchiveFormat,
     initial_level: CompressionLevel,
@@ -774,24 +842,27 @@ fn compress_rows(
         ExtraRowKind::Format(initial_format),
         ExtraRowKind::Level {
             selected: initial_level,
-            // 実際の候補は `sync_level_row` が形式に合わせて入れる。ここで初期形式ぶんを
-            // 組み立てると、同じ規則が 2 か所になる。
+            // The actual candidates are put in by `sync_level_row` to match the format. If the
+            // ones for the initial format were assembled here, the same rule would live in two
+            // places.
             choices: Vec::new(),
         },
         ExtraRowKind::Password(String::new()),
-        // 形式・レベルと違い、**前回の状態は覚えない**（`ExtraRowKind::SeparateArchives` 参照）。
+        // Unlike the format and the level, it **does not remember the previous state** (see
+        // `ExtraRowKind::SeparateArchives`).
         ExtraRowKind::SeparateArchives(false),
     ]
 }
 
-/// 圧縮レベル行が、いま選ばれている形式に対して**どうあるべきか**（#1454）。
+/// **What the compression level row should be** for the format currently selected (#1454).
 ///
-/// 返すのは `(候補, 選ばせる段階)`。候補が空なら欄は無効（圧縮を持たない形式）で、
-/// そのとき選ばせる段階も `None` になる。
+/// What it returns is `(candidates, level to select)`. If the candidates are empty, the field is
+/// disabled (a format without compression), and then the level to select is also `None`.
 ///
-/// Win32 の呼び出しから切り離してあるのは、規則そのもの——「候補は形式が決める」
-/// 「選択はできるだけ保つ」「圧縮が無ければ欄ごと無効」——をテストで縛るため。
-/// [`sync_level_row`](DialogState::sync_level_row) はこの答えをコントロールへ写すだけにする。
+/// It is separated from the Win32 calls so that the rules themselves — "the format decides the
+/// candidates", "keep the selection as far as possible", "with no compression, disable the whole
+/// field" — can be pinned by tests. [`sync_level_row`](DialogState::sync_level_row) only maps this
+/// answer onto the control.
 fn level_row_state(
     format: ArchiveFormat,
     selected: CompressionLevel,
@@ -799,7 +870,8 @@ fn level_row_state(
     (format.compression_levels(), format.nearest_level(selected))
 }
 
-/// 確定した任意行から圧縮ダイアログの答えを組み立てる（[`compress_rows`] の対）。
+/// Assembles the compress dialog's answer from the confirmed optional rows (the pair of
+/// [`compress_rows`]).
 fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
     let mut format = None;
     let mut level = None;
@@ -824,7 +896,8 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
             | ExtraRowKind::VerifyBeforeSourceDelete(_) => {}
         }
     }
-    // 行が消える経路は無いが、既定（ZIP / 標準）へ倒して型で穴を塞いでおく。
+    // There is no route by which a row disappears, but fall to the default (ZIP / Normal) to close
+    // the hole by type.
     CompressChoice {
         name,
         format: format.unwrap_or_default(),
@@ -834,31 +907,34 @@ fn compress_choice(name: String, extra: Vec<ExtraRowKind>) -> CompressChoice {
     }
 }
 
-/// 任意行の確定値から「選択項目を移動する」の答えを取り出す（#1412）。行が無ければ偽。
+/// Extracts the answer to "move the selected items" from the confirmed values of the optional
+/// rows (#1412). False if the row is absent.
 fn move_selection_value(kinds: &[ExtraRowKind]) -> bool {
     kinds
         .iter()
         .any(|kind| matches!(kind, ExtraRowKind::MoveSelection(true)))
 }
 
-/// 任意行の確定値から「作成後にこのフォルダーを開く」の答えを取り出す（#1483）。
+/// Extracts the answer to "Open the new folder after creating it" from the confirmed values of the
+/// optional rows (#1483).
 fn enter_created_dir_value(kinds: &[ExtraRowKind]) -> bool {
     kinds
         .iter()
         .any(|kind| matches!(kind, ExtraRowKind::EnterCreatedDir(true)))
 }
 
-/// コピー / 移動の宛先入力ダイアログが載せる任意行（#2017 / #1473）。
+/// The optional rows the destination input dialog of a copy / move carries (#2017 / #1473).
 ///
-/// 並びは「名前（別名でコピー / 移動のときだけ）→ 衝突時 → 検証（`initial_verify` が `Some` のとき）」。
-/// `initial_verify` はコピーなら [`TransferVerifyRow::Copy`]（コピー後に検証）、移動なら
-/// [`TransferVerifyRow::Move`]（出所を消す前に検証、#2621）で、その値が検証チェックの初期値。
-/// `None` では行を出さない。
+/// The order is "name (only for copy / move under another name) → conflict → verification (when
+/// `initial_verify` is `Some`)". `initial_verify` is [`TransferVerifyRow::Copy`] (verify after
+/// copying) for a copy and [`TransferVerifyRow::Move`] (verify before deleting the source, #2621)
+/// for a move, and its value is the initial value of the verification check. With `None` the row
+/// is not shown.
 ///
-/// 名前の行は `rename_from` が
-/// あるときだけ出す——素の `C` / `M` に名前欄が出ると、打ち間違いで意図しない改名が起きる
-/// 余地ができる。組み立てと読み取り（[`conflict_policy_value`] / [`dest_name_value`]）を
-/// 隣に置く（[`compress_rows`] と同じ理由）。
+/// The name row is shown only when `rename_from` is present — if a name field appeared in a plain
+/// `C` / `M`, a typo could cause an unintended rename. The assembly and the reading
+/// ([`conflict_policy_value`] / [`dest_name_value`]) are placed next to each other (for the same
+/// reason as [`compress_rows`]).
 fn transfer_dest_rows(
     initial: Option<UnattendedPolicy>,
     rename_from: Option<&str>,
@@ -879,8 +955,9 @@ fn transfer_dest_rows(
     rows
 }
 
-/// 任意行の確定値から検証の答えを取り出す（[`transfer_dest_rows`] の対、#1387 / #2621）。
-/// コピー・移動どちらの行でも値を返し、行が無ければ `None`。
+/// Extracts the verification answer from the confirmed values of the optional rows (the pair of
+/// [`transfer_dest_rows`], #1387 / #2621). It returns the value for either the copy's or the
+/// move's row, and `None` if there is no row.
 fn verify_value(kinds: &[ExtraRowKind]) -> Option<bool> {
     kinds.iter().find_map(|kind| match kind {
         ExtraRowKind::VerifyAfterCopy(v) | ExtraRowKind::VerifyBeforeSourceDelete(v) => Some(*v),
@@ -888,9 +965,11 @@ fn verify_value(kinds: &[ExtraRowKind]) -> Option<bool> {
     })
 }
 
-/// 任意行の確定値から「宛先で名乗る名前」を取り出す（[`transfer_dest_rows`] の対、#1473）。
-/// 行が無ければ `None`。**行があれば空文字列でも `Some`**——空をどう扱うかは呼び出し側の規則
-/// （出所の名前のまま）で、ここで `None` へ畳むと「行が無かった」と区別できなくなる。
+/// Extracts "the name to take at the destination" from the confirmed values of the optional rows
+/// (the pair of [`transfer_dest_rows`], #1473). `None` if there is no row. **If the row exists it
+/// is `Some` even for an empty string** — how to treat an empty one is the caller's rule (keep the
+/// source's name), and folding it into `None` here would make it indistinguishable from "there was
+/// no row".
 fn dest_name_value(kinds: &[ExtraRowKind]) -> Option<String> {
     kinds.iter().find_map(|kind| match kind {
         ExtraRowKind::DestName(name) => Some(name.clone()),
@@ -898,8 +977,8 @@ fn dest_name_value(kinds: &[ExtraRowKind]) -> Option<String> {
     })
 }
 
-/// 任意行の確定値から「この転送の衝突方針」を取り出す（[`transfer_dest_rows`] の対）。
-/// 行が無ければ「確認する」相当の `None`。
+/// Extracts "the conflict policy of this transfer" from the confirmed values of the optional rows
+/// (the pair of [`transfer_dest_rows`]). If there is no row, `None`, equivalent to "Ask".
 fn conflict_policy_value(kinds: &[ExtraRowKind]) -> Option<UnattendedPolicy> {
     kinds
         .iter()
@@ -910,9 +989,10 @@ fn conflict_policy_value(kinds: &[ExtraRowKind]) -> Option<UnattendedPolicy> {
         .flatten()
 }
 
-/// リンク作成の宛先入力ダイアログが載せる任意行（#1342）。「種類」コンボと「相対パスで作成」
-/// チェックの 2 行固定。並びと組み立て・読み取り（[`link_mode_value`]）を隣に置く
-/// （[`compress_rows`] と同じ理由）。
+/// The optional rows the destination input dialog for creating a link carries (#1342). Fixed at
+/// two rows: the "Type" combo and the "Store the target as a relative path (symbolic links only)"
+/// check. The order, the assembly and the reading ([`link_mode_value`]) are placed next to each
+/// other (for the same reason as [`compress_rows`]).
 fn create_link_rows(initial: crate::domain::link::LinkMode) -> Vec<ExtraRowKind> {
     let (choice, relative) = match initial {
         crate::domain::link::LinkMode::Symbolic { relative } => {
@@ -926,9 +1006,10 @@ fn create_link_rows(initial: crate::domain::link::LinkMode) -> Vec<ExtraRowKind>
     ]
 }
 
-/// 任意行の確定値から「リンクの種類」を取り出す（[`create_link_rows`] の対、#1342）。
-/// 「種類」コンボが `Symbolic` のときだけ「相対パスで作成」チェックの値を畳み込む。
-/// 行が無ければ `Symbolic { relative: false }`。
+/// Extracts "the kind of link" from the confirmed values of the optional rows (the pair of
+/// [`create_link_rows`], #1342). The value of the "Store the target as a relative path" check is
+/// folded in only when the "Type" combo is `Symbolic`. If there is no row, `Symbolic { relative:
+/// false }`.
 fn link_mode_value(kinds: &[ExtraRowKind]) -> crate::domain::link::LinkMode {
     let choice = kinds.iter().find_map(|kind| match kind {
         ExtraRowKind::LinkMode(c) => Some(*c),
@@ -951,22 +1032,27 @@ enum DialogMode {
     RegisteredFolder { cursor: usize, saved_text: String },
 }
 
-/// 入力欄の書き換えの出所（#2317）。循環のモードを抜けるかどうかを決める。
+/// The origin of a rewrite of the input field (#2317). It decides whether to leave the cycling
+/// mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditSource {
-    /// 履歴・登録フォルダーの循環（と、その `Esc` による復元）が書いた。モードは書いた側が決める。
+    /// Written by the cycling through history / bookmarks (and its restore by `Esc`). The writing
+    /// side decides the mode.
     Cycling,
-    /// 利用者の打鍵。
+    /// The user's keystrokes.
     User,
-    /// 補完の候補の選択・確定。
+    /// Selecting or confirming a completion candidate.
     Completion,
 }
 
 impl DialogMode {
-    /// 入力欄が書き換わった後のモード。循環以外の書き換えは循環を抜ける。
+    /// The mode after the input field is rewritten. A rewrite other than cycling leaves the
+    /// cycling.
     ///
-    /// 循環中の確定は入力欄の文字列ではなく循環で選んだ場所を返す（`on_command`）ので、抜けないと
-    /// 利用者が打った文字列も、補完で選んだ候補も捨てられて、見えている宛先と違う場所へ運ばれる。
+    /// Confirming during cycling returns the place chosen by the cycling, not the string in the
+    /// input field (`on_command`), so without leaving it both the string the user typed and the
+    /// candidate chosen by completion would be discarded, and the user would be carried to a place
+    /// other than the visible destination.
     fn after_edit(&mut self, source: EditSource) {
         if source != EditSource::Cycling {
             *self = DialogMode::Normal;
@@ -974,16 +1060,17 @@ impl DialogMode {
     }
 }
 
-/// 入力欄のサブフォルダー補完（#2317）。
+/// Subfolder completion of the input field (#2317).
 ///
-/// 状態と規則は [`PathCompletionSession`]、候補の窓は [`CandidatePopup`]、列挙は主窓
-/// （[`AppMessage::DialogPathCompletion`] で頼み、[`WM_NF_PATH_COMPLETION_LISTING`] で届く）。
-/// ここはそれらを入力欄のメッセージへつなぐだけ。
+/// The state and rules are in [`PathCompletionSession`], the candidate window is
+/// [`CandidatePopup`], and the enumeration is done by the main window (asked with
+/// [`AppMessage::DialogPathCompletion`] and delivered with [`WM_NF_PATH_COMPLETION_LISTING`]).
+/// This only connects them to the messages of the input field.
 struct DialogCompletion {
-    /// 列挙を頼む主窓。
+    /// The main window asked to enumerate.
     main: HWND,
     session: PathCompletionSession,
-    /// 入力欄ができてから（`on_create`）作る。
+    /// Created after the input field exists (`on_create`).
     popup: Option<CandidatePopup>,
 }
 
@@ -999,34 +1086,39 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     registered_folder_manager: Arc<RegisteredFolderManager>,
-    /// 任意行（#866 の形式選択 / #868 の分割サイズ / #1650 のパスワード）。宣言順に上から
-    /// 並び、レイアウトはこの本数ぶん伸びる。空なら #866 以前と同じ見た目になる。
+    /// Optional rows (the format choice of #866 / the split size of #868 / the password of #1650).
+    /// They are lined up from the top in declaration order, and the layout grows by this many
+    /// rows. If empty, the appearance is the same as before #866.
     extra_rows: Vec<ExtraRow>,
-    /// 名前欄が空のままでは確定させない（#1871）。真にするのは新規フォルダー作成
-    /// （[`FileOperationDialog::show_create_dir`]）だけ。
+    /// Do not accept confirmation while the name field is empty (#1871). Only new folder creation
+    /// ([`FileOperationDialog::show_create_dir`]) sets it to true.
     require_name: bool,
-    /// 改行を含むテキストの貼り付けを `" | "` 区切りの 1 行へ畳む（#1365）。真にするのは
-    /// 新規フォルダー作成だけ——`|` と改行が「フォルダー名の区切り」になるのはそこだけで、
-    /// 他の入力（パス・名前）では従来どおり入力欄の既定の貼り付けに任せる。
+    /// Fold the paste of text containing line breaks into one line separated by `" | "` (#1365).
+    /// Only new folder creation sets it to true — `|` and line breaks act as "folder name
+    /// separators" only there, and for other inputs (paths, names) the paste is left to the input
+    /// field's default as before.
     join_pasted_lines: bool,
-    /// 入力欄をプログラムで書き換えている最中か。書き換えで届く `EN_CHANGE` を打鍵と区別する
-    /// （補完を始めない・履歴 / 登録フォルダーの循環を抜けない）。
+    /// Whether the input field is being rewritten programmatically. It distinguishes the
+    /// `EN_CHANGE` that arrives from the rewrite from keystrokes (it does not start completion
+    /// and does not leave the cycling through history / bookmarks).
     programmatic_edit: bool,
-    /// サブフォルダー補完（#2317）。補完を有効にした入口だけ `Some`。
+    /// Subfolder completion (#2317). `Some` only for the entries with completion enabled.
     completion: Option<DialogCompletion>,
-    /// 単体リネームの補助（#2676）。開いた時点の名前（`Alt+F/W/E` の貼り付け元）。
-    /// [`FileOperationDialog::show_rename`] だけが `Some` にし、そのときだけ「補助」ボタンと
-    /// `Alt` キーが効く——複製名・タブ名・宛先などの入力には出さない。
+    /// The assist of a single rename (#2676). The name at the time the dialog was opened (the
+    /// source of the `Alt+F/W/E` paste). Only [`FileOperationDialog::show_rename`] sets it to
+    /// `Some`, and only then do the "Assist" button and the `Alt` keys work — they are not shown
+    /// for inputs such as the duplicate name, the tab name or the destination.
     rename_assist: Option<String>,
-    /// 開いてからまだ入力欄が編集されていないか（#2676）。真の間だけ、全選択への挿入を
-    /// 「語幹の末尾へ」と読む（[`insertion_range`]）。打鍵と補助の適用で落ちる。
+    /// Whether the input field has not been edited yet since the dialog opened (#2676). Only while
+    /// true is an insertion into a full selection read as "to the end of the stem"
+    /// ([`insertion_range`]). It drops on a keystroke and on applying an assist.
     assist_pristine: bool,
 }
 
-/// 確定（OK / Enter / Shift+Enter）を受け付けてよいか（#1871）。
+/// Whether confirmation (OK / Enter / Shift+Enter) may be accepted (#1871).
 ///
-/// `require_name` が偽なら常に受け付ける——空を弾くのは新規フォルダー作成だけで、
-/// リネームや展開先は従来どおり呼び出し側が扱う。
+/// If `require_name` is false it is always accepted — only new folder creation rejects an empty
+/// name, and rename and the extract destination are handled by the caller as before.
 fn accepts_confirmation(require_name: bool, name: &str) -> bool {
     !require_name || !name.is_empty()
 }
@@ -1059,10 +1151,12 @@ impl DialogState {
         }
     }
 
-    /// 入力欄をプログラムで書き換える（履歴・登録フォルダーの循環、`Esc` の復元）。
+    /// Rewrites the input field programmatically (cycling through history / bookmarks, the restore
+    /// by `Esc`).
     ///
-    /// 借用を外してから書くので `EN_CHANGE` は `on_message` まで届く（OK の有効・無効を
-    /// 合わせるため）。打鍵とは見なさないよう、書いている間だけ `programmatic_edit` を立てる。
+    /// It writes after releasing the borrow, so the `EN_CHANGE` reaches `on_message` (to match the
+    /// enabled / disabled state of OK). So that it is not taken for a keystroke,
+    /// `programmatic_edit` is set only while writing.
     fn write_edit_programmatically(cell: &RefCell<DialogState>, text: &str) {
         let edit_handle = {
             let mut state = cell.borrow_mut();
@@ -1073,11 +1167,13 @@ impl DialogState {
         cell.borrow_mut().programmatic_edit = false;
     }
 
-    /// 補完の効果を画面と主窓へ写す（#2317）。
+    /// Maps the effects of completion onto the screen and the main window (#2317).
     ///
-    /// `self` を借りたまま書くので、`SetText` の書き換えの `EN_CHANGE` は `dialog_wnd_proc` の
-    /// `try_borrow_mut` で弾かれて `on_message` に届かない（打鍵として補完へ戻らない）。その
-    /// `EN_CHANGE` が担うはずの 2 つ——循環のモードを抜けることと OK の有効・無効——はここで行う。
+    /// It writes while still borrowing `self`, so the `EN_CHANGE` of the `SetText` rewrite is
+    /// rejected by the `try_borrow_mut` of `dialog_wnd_proc` and does not reach `on_message` (it
+    /// does not come back to completion as a keystroke). The two things that `EN_CHANGE` would
+    /// have done — leaving the cycling mode and the enabled / disabled state of OK — are done
+    /// here.
     fn apply_completion(&mut self, window: HWND, effects: Vec<CompletionEffect>) {
         let (edit_handle, font) = (self.edit_handle, self.h_font);
         let Some(completion) = self.completion.as_mut() else {
@@ -1106,8 +1202,9 @@ impl DialogState {
                         popup.hide();
                     }
                 }
-                // 主窓へは同期で送る。主窓の受け側は列挙を投げるだけで、このダイアログへは
-                // 送り返さない（結果は後で `TreeExpandComplete` から届く）。
+                // Send to the main window synchronously. The receiving side of the main window only
+                // dispatches the enumeration and does not send anything back to this dialog (the
+                // result arrives later from `TreeExpandComplete`).
                 CompletionEffect::Request(parent_text) => {
                     send_app_message(
                         completion.main,
@@ -1133,12 +1230,13 @@ impl DialogState {
         }
     }
 
-    /// 補助 1 回を入力欄へ当てる（#2676）。リネームの入口でなければ何もしない。
+    /// Applies one assist to the input field (#2676). Does nothing unless this is a rename entry.
     ///
-    /// `EM_REPLACESEL`（WPARAM = TRUE）で書くので `Ctrl+Z` で戻せる。呼び出し側は `self` を
-    /// 借りたままなので、書き換えの `EN_CHANGE` は `dialog_wnd_proc` の借用に弾かれて
-    /// `on_message` へ届かない。そこが担う「循環のモードを抜ける」をここで行う——抜けないと、
-    /// 履歴を循環中に整形したとき、確定が整形後の文字列ではなく履歴の項目を返す。
+    /// It writes with `EM_REPLACESEL` (WPARAM = TRUE), so `Ctrl+Z` can undo it. The caller still
+    /// borrows `self`, so the `EN_CHANGE` of the rewrite is rejected by the borrow in
+    /// `dialog_wnd_proc` and does not reach `on_message`. The "leave the cycling mode" that it
+    /// would have done is done here — without it, when a cleanup is applied during cycling through
+    /// the history, confirming would return the history item instead of the cleaned-up string.
     fn apply_assist(&mut self, window: HWND, action: AssistAction) {
         let Some(original) = self.rename_assist.as_deref() else {
             return;
@@ -1195,7 +1293,7 @@ impl DialogState {
         }
     }
 
-    /// 「補助」ボタンの直下にメニューを出し、選ばれた補助を返す（#2676）。
+    /// Shows the menu right below the "Assist" button and returns the chosen assist (#2676).
     fn pick_assist(window: HWND) -> Option<AssistAction> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
@@ -1235,14 +1333,16 @@ impl DialogState {
         }
     }
 
-    /// 候補が開いているか（#2317）。`↑` / `↓` / `Tab` / `Esc` の意味が変わる条件。
+    /// Whether the candidates are open (#2317). The condition under which the meaning of `↑` /
+    /// `↓` / `Tab` / `Esc` changes.
     fn completion_open(&self) -> bool {
         self.completion
             .as_ref()
             .is_some_and(|completion| completion.session.is_open())
     }
 
-    /// 候補を閉じる（フォーカス喪失・ダイアログの移動や非活性化）。取得済みの一覧は残す。
+    /// Closes the candidates (focus loss, moving or deactivating the dialog). The list already
+    /// fetched is kept.
     fn dismiss_completion(&mut self, window: HWND) {
         if let Some(effects) = self
             .completion
@@ -1253,11 +1353,12 @@ impl DialogState {
         }
     }
 
-    /// 候補が開いている間のキー（#2317）。消費したら `true`。
+    /// Keys while the candidates are open (#2317). Returns `true` if consumed.
     ///
-    /// `↑` / `↓` は候補の選択、`Tab`（`Shift` なし）は確定して次の階層へ、`Esc` は候補だけを
-    /// 閉じる。閉じていれば何もせず `false`（従来の履歴・登録フォルダーの循環、フォーカス巡回、
-    /// ダイアログの取り消しへ）。
+    /// `↑` / `↓` select a candidate, `Tab` (without `Shift`) confirms and goes to the next level,
+    /// and `Esc` closes only the candidates. If they are closed it does nothing and returns `false`
+    /// (leaving the existing cycling through history / bookmarks, focus cycle and canceling
+    /// the dialog).
     fn on_completion_key(&mut self, window: HWND, vk: u16) -> bool {
         let text = Self::get_edit_text(self.edit_handle);
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -1307,9 +1408,10 @@ impl DialogState {
             )
         };
 
-        // 候補が開いている間だけ `Tab` と `Esc` を入力欄が受け取る（#2317）。モーダルループの
-        // `IsDialogMessageW` はこれらを入力欄へ配らずに処理する（`Tab` はフォーカス巡回、`Esc` は
-        // `IDCANCEL`）ので、`WM_KEYDOWN` の分岐だけを書いても一度も通らない（#1410 と同型）。
+        // Only while the candidates are open does the input field receive `Tab` and `Esc` (#2317).
+        // The modal loop's `IsDialogMessageW` handles them without delivering them to the input
+        // field (`Tab` is focus cycle, `Esc` is `IDCANCEL`), so writing only the `WM_KEYDOWN`
+        // branch would never be reached (the same kind of problem as #1410).
         if message == WM_GETDLGCODE {
             let code = call_old(message, wparam, lparam);
             let msg = lparam.0 as *const MSG;
@@ -1329,10 +1431,11 @@ impl DialogState {
             };
         }
 
-        // 新規フォルダー作成（#1365）: 複数行の貼り付けを `" | "` 区切りの 1 行へ畳んで入れる。
-        // 1 行の入力欄は既定の貼り付けで改行以降を落とす／記号として入れるので、行ごとに
-        // フォルダーを作る「改行区切りのリストを貼る」使い方が成り立たない。改行を含まない
-        // テキストは既定の貼り付けに任せる（選択範囲の置き換え・取り消しの挙動を変えない）。
+        // New folder creation (#1365): fold a multi-line paste into one line separated by
+        // `" | "` and insert it. A single-line input field's default paste drops everything after
+        // the line break / inserts it as a symbol, so the use of "pasting a newline-separated
+        // list" to create one folder per line does not work. Text without a line break is left to
+        // the default paste (the behavior of replacing the selection and of undo is not changed).
         if message == WM_PASTE
             && unsafe { (*state_ptr).try_borrow() }.is_ok_and(|state| state.join_pasted_lines)
             && let Some(text) =
@@ -1342,7 +1445,7 @@ impl DialogState {
             let joined = crate::domain::bulk_dir_spec::join_pasted_lines(&text);
             let wide: Vec<u16> = joined.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
-                // wParam = TRUE: 取り消し（Ctrl+Z）で貼り付け前へ戻せるようにする。
+                // wParam = TRUE: lets undo (Ctrl+Z) return to before the paste.
                 let _ = SendMessageW(
                     window,
                     EM_REPLACESEL,
@@ -1359,9 +1462,10 @@ impl DialogState {
             state.dismiss_completion(parent_hwnd);
         }
 
-        // 単体リネームの `Alt+F/W/E`（#2676）: 開いた時点の名前の全体 / 語幹 / 拡張子を貼る。
-        // `Alt` + 英字は `WM_SYSKEYDOWN` で入力欄へ届く（ビット 29 が `Alt` 押下）。対になる
-        // `WM_SYSCHAR` はキューに残っていて、放置するとニーモニック不一致で警告音が鳴るので捨てる。
+        // `Alt+F/W/E` of a single rename (#2676): paste the whole name / stem / extension at the
+        // time the dialog was opened. `Alt` + letter reaches the input field as `WM_SYSKEYDOWN`
+        // (bit 29 means `Alt` is pressed). The paired `WM_SYSCHAR` stays in the queue and, if left,
+        // a beep sounds because of the mnemonic mismatch, so discard it.
         if message == WM_SYSKEYDOWN
             && lparam.0 & (1 << 29) != 0
             && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0
@@ -1393,7 +1497,8 @@ impl DialogState {
             {
                 drop(state);
                 if vk == VK_TAB.0 || vk == VK_ESCAPE.0 {
-                    // 対になる `WM_CHAR`（`\t` / ESC）は用済み。入力欄へ届くと警告音が鳴る。
+                    // The paired `WM_CHAR` (`\t` / ESC) is spent. If it reaches the input field, a
+                    // beep sounds.
                     let mut pending = MSG::default();
                     unsafe {
                         let _ =
@@ -1439,7 +1544,7 @@ impl DialogState {
                 match &state.mode {
                     DialogMode::Normal => {
                         if vk == VK_UP.0 {
-                            // 履歴モードへ遷移
+                            // Transition to history mode
                             if state.history.is_empty() {
                                 return LRESULT(0);
                             }
@@ -1456,7 +1561,7 @@ impl DialogState {
                                 &first_display,
                             );
                         } else {
-                            // 登録フォルダーモードへ遷移
+                            // Transition to bookmark mode
                             let folders = state.registered_folder_manager.get();
                             if folders.is_empty() {
                                 return LRESULT(0);
@@ -1482,7 +1587,7 @@ impl DialogState {
                         let history_len = state.history.len();
 
                         if vk == VK_UP.0 {
-                            // 古い履歴へ（末尾で停止）
+                            // To an older history entry (stops at the end)
                             if cursor + 1 < history_len {
                                 let new_cursor = cursor + 1;
                                 let path = state.history[new_cursor].clone();
@@ -1495,7 +1600,7 @@ impl DialogState {
                                 Self::write_edit_programmatically(unsafe { &*state_ptr }, &display);
                             }
                         } else {
-                            // 新しい履歴へ、または Normal に戻る
+                            // To a newer history entry, or back to Normal
                             if cursor == 0 {
                                 state.mode = DialogMode::Normal;
                                 drop(state);
@@ -1523,7 +1628,7 @@ impl DialogState {
                         let folders = state.registered_folder_manager.get();
 
                         if vk == VK_DOWN.0 {
-                            // 次の登録フォルダーへ（末尾で停止）
+                            // To the next bookmark (stops at the end)
                             if cursor + 1 < folders.len() {
                                 let new_cursor = cursor + 1;
                                 let path = folders[new_cursor].path.clone();
@@ -1536,7 +1641,7 @@ impl DialogState {
                                 Self::write_edit_programmatically(unsafe { &*state_ptr }, &display);
                             }
                         } else {
-                            // 前の登録フォルダーへ、または Normal に戻る
+                            // To the previous bookmark, or back to Normal
                             if cursor == 0 {
                                 state.mode = DialogMode::Normal;
                                 drop(state);
@@ -1566,10 +1671,12 @@ impl DialogState {
         call_old(message, wparam, lparam)
     }
 
-    /// 任意行の本体コントロールの矩形（実 DPI）。作成時も DPI 変更時も**同じ式**を通す。
+    /// The rectangle of the body control of an optional row (at the actual DPI). Both creation and
+    /// a DPI change go through **the same expression**.
     ///
-    /// ラベルを持たない行（チェックボックス）はラベル列ぶんまで左へ広がる——文字を自分で
-    /// 描くので、ラベル列を空けたままだと 64 論理 px ぶん右へずれた行に見える。
+    /// A row without a label (a check box) extends left over the label column — it draws its text
+    /// itself, so leaving the label column empty would make the row look shifted right by 64
+    /// logical px.
     fn extra_control_rect(index: usize, shape: &ExtraShape, dpi: u32) -> (i32, i32, i32, i32) {
         let s = |v: i32| v * dpi as i32 / 96;
         let x = if shape.has_label() {
@@ -1585,19 +1692,20 @@ impl DialogState {
         )
     }
 
-    /// 任意行のラベルの矩形（実 DPI）。
+    /// The rectangle of the label of an optional row (at the actual DPI).
     fn extra_label_rect(index: usize, dpi: u32) -> (i32, i32, i32, i32) {
         let s = |v: i32| v * dpi as i32 / 96;
         (
             s(DIALOG_MARGIN_X),
-            // ラベルは 1 行ぶん下げて本体の文字位置と目線を合わせる。
+            // The label is lowered a little so that its text lines up with the body's text.
             s(extra_row_y_96(index)) + s(4),
             s(EXTRA_LABEL_W),
             s(EXTRA_CONTROL_H),
         )
     }
 
-    /// `index` 行目を作る。ラベル（持つ行だけ）と本体の HWND を返す。
+    /// Creates row `index`. Returns the HWNDs of the label (only for rows that have one) and the
+    /// body.
     unsafe fn create_extra_row(
         window: HWND,
         h_font: HFONT,
@@ -1627,7 +1735,8 @@ impl DialogState {
             .rect_raw(x, y, w, h)
             .id(id_extra_control(index));
         builder = match &shape {
-            // 編集可能（`CBS_DROPDOWN`）にするのはサイズ行だけ。形式は候補以外を受け付けない。
+            // Only the size row is editable (`CBS_DROPDOWN`). The format accepts nothing but the
+            // candidates.
             ExtraShape::Combo { editable } => {
                 let combo_kind = if *editable {
                     CBS_DROPDOWN
@@ -1638,8 +1747,9 @@ impl DialogState {
                     .class(windows::core::w!("COMBOBOX"))
                     .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(combo_kind as u32))
             }
-            // `ES_AUTOHSCROLL` が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
-            // パスワードも名前も表示幅より長くなりうるため必須。
+            // Without `ES_AUTOHSCROLL`, a single-line EDIT discards key input at the right edge of
+            // the display width (#985). Required because both a password and a name can be longer
+            // than the display width.
             ExtraShape::Edit { password, numeric } => {
                 let mut style = WS_CHILD
                     | WS_VISIBLE
@@ -1647,7 +1757,8 @@ impl DialogState {
                 if *password {
                     style |= WINDOW_STYLE(ES_PASSWORD as u32);
                 }
-                // 数字以外の打鍵を EDIT 自身が拒む（貼り付けは通るので、値の検証は呼び出し側）。
+                // The EDIT itself rejects keystrokes other than digits (a paste gets through, so
+                // the validation of the value is on the caller).
                 if *numeric {
                     style |=
                         WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_NUMBER as u32);
@@ -1657,8 +1768,8 @@ impl DialogState {
                     .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
                     .style(style)
             }
-            // 文字はボタン自身が持つ（左のラベルは作らない）。`WS_TABSTOP` はクラス由来で
-            // 付く（#1682）ので、ここでは指定しない。
+            // The button itself holds the text (no label is created on the left). `WS_TABSTOP` is
+            // set from the class (#1682), so it is not specified here.
             ExtraShape::Checkbox => builder
                 .class(windows::core::w!("BUTTON"))
                 .text(&text)
@@ -1688,10 +1799,12 @@ impl DialogState {
             if let Some(index) = kind.initial_index() {
                 let _ = SendMessageW(control, CB_SETCURSEL, Some(WPARAM(index)), Some(LPARAM(0)));
             }
-            // 文字列で初期化する種別（編集可能コンボ・パスワード）は候補の選択を使わない
-            // （候補に無い値も初期値にできる＝手で打った任意サイズをそのまま出せる）。
-            // `set_edit_text` を使わないのは、あちらが続けて送る `EM_SETSEL` が EDIT 専用で
-            // COMBOBOX には効かないため（無視されるだけだが、効かないメッセージを送る形を残さない）。
+            // Kinds initialized by a string (the editable combo, the password) do not use the
+            // selection of a candidate (a value that is not among the candidates can also be the
+            // initial value = an arbitrary size typed by hand can be shown as it is).
+            // `set_edit_text` is not used because the `EM_SETSEL` it sends next is for EDIT only
+            // and has no effect on a COMBOBOX (it would merely be ignored, but a form that sends
+            // an ineffective message is not left in place).
             if let Some(text) = kind.initial_text() {
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = SetWindowTextW(control, PCWSTR(wide.as_ptr()));
@@ -1704,7 +1817,7 @@ impl DialogState {
         Ok((label, control))
     }
 
-    /// 形式行が現在指している形式。形式行を持たないダイアログでは `None`。
+    /// The format the format row currently points at. `None` for a dialog without a format row.
     fn current_format(&self) -> Option<ArchiveFormat> {
         self.extra_rows.iter().find_map(|row| match row.kind {
             ExtraRowKind::Format(format) => Some(format),
@@ -1712,20 +1825,23 @@ impl DialogState {
         })
     }
 
-    /// パスワード行の可否を、いま選ばれている形式に合わせる（#1650）。
+    /// Matches whether the password row is usable to the format currently selected (#1650).
     ///
-    /// 行を出し入れせず**無効化**で表すのは、出し入れするとダイアログの高さと下の行の位置が
-    /// 形式を変えるたびに動くため。グレーアウトなら「この形式では使えない」ことが見えたまま
-    /// レイアウトが静止する。
+    /// The row is expressed by **disabling** it rather than showing and hiding it because showing
+    /// and hiding would move the dialog's height and the position of the rows below every time the
+    /// format changes. With graying out, the layout stays still while it remains visible that
+    /// "this format cannot use it".
     ///
-    /// **無効にするときは中身も消す。** 無効な `EDIT` は打ち直せないので、鍵を残したまま
-    /// tar 系へ切り替えると、確定時の拒否（[`CompressOptions::new`]）に当たったあと
-    /// 「パスワードを消す」も「対応形式を選ぶ」もその場でできない行き止まりになる
-    /// （消すにはいったん形式を戻すしかない）。消しておけば tar 系はそのまま鍵なしで通り、
-    /// 拒否が残るのは**欄が有効なまま名前欄へ tar の拡張子を打った**経路だけになる。
+    /// **When disabling it, the contents are cleared too.** A disabled `EDIT` cannot be retyped,
+    /// so if the key were left in place and the format switched to a tar family, then after
+    /// hitting the rejection at confirmation ([`CompressOptions::new`]) the user would be in a
+    /// dead end where neither "delete the password" nor "choose a supported format" can be done on
+    /// the spot (the only way to clear it is to switch the format back first). If it is cleared, a
+    /// tar family passes through without a key as it is, and the rejection remains only on the
+    /// route where **a tar extension is typed into the name field while the field is enabled**.
     ///
-    /// 形式行を持たないダイアログ（分割・リネーム）では何もしない——パスワード行も無いので、
-    /// 走査は空振りに終わる。
+    /// For a dialog without a format row (split, rename) it does nothing — there is no password
+    /// row either, so the scan ends as a no-op.
     ///
     /// [`CompressOptions::new`]: crate::domain::archive_format::CompressOptions::new
     fn sync_password_row_enabled(&mut self) {
@@ -1741,8 +1857,9 @@ impl DialogState {
                 let _ = EnableWindow(row.control, enabled);
             }
             if !enabled {
-                // 控えの `text` は確定時にしか読み直さないので、**空かどうかで判断しない**。
-                // 打鍵はコントロール側にしか無く、控えが空でも欄には残っていることがある。
+                // The held `text` is re-read only at confirmation, so **do not judge by whether it
+                // is empty**. Keystrokes exist only on the control side, and even if the held
+                // value is empty something may remain in the field.
                 text.clear();
                 unsafe {
                     let _ = SetWindowTextW(row.control, w!(""));
@@ -1751,13 +1868,13 @@ impl DialogState {
         }
     }
 
-    /// チェックボックスが今チェックされているか（#1412）。
+    /// Whether the check box is checked now (#1412).
     fn is_checked(control: HWND) -> bool {
         let state = unsafe { SendMessageW(control, BM_GETCHECK, None, None) };
         state.0 as usize == BST_CHECKED
     }
 
-    /// チェックボックスのチェック状態を設定する（#1412）。
+    /// Sets the check state of the check box (#1412).
     fn set_checked(control: HWND, checked: bool) {
         let state = if checked { BST_CHECKED } else { BST_UNCHECKED };
         unsafe {
@@ -1765,31 +1882,37 @@ impl DialogState {
         }
     }
 
-    /// コンボの現在選択の位置。選択が無い（`CB_ERR` = -1）ときは `None`。
+    /// The position of the combo's current selection. `None` when there is no selection
+    /// (`CB_ERR` = -1).
     fn selected_index(combo: HWND) -> Option<usize> {
         let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))) };
         usize::try_from(index.0).ok()
     }
 
-    /// コンボの現在選択から形式を引く。選択が無い（`CB_ERR`）ときは `None`。
+    /// Looks up the format from the combo's current selection. `None` when there is no selection
+    /// (`CB_ERR`).
     fn selected_format(combo: HWND) -> Option<ArchiveFormat> {
         Self::selected_index(combo).and_then(|i| ArchiveFormat::ALL.get(i).copied())
     }
 
-    /// 圧縮レベル行の候補を、いま選ばれている形式に合わせて入れ替える（#1454）。
+    /// Swaps the candidates of the compression level row to match the format currently selected
+    /// (#1454).
     ///
-    /// 形式によって選べる段階が違う（[`ArchiveFormat::compression_levels`]）ので、
-    /// パスワード行のように有効・無効を切り替えるだけでは足りない——`.tar.gz` に
-    /// 「無圧縮」が並んだままだと、選べてしまう。中身ごと差し替える。
+    /// The levels that can be chosen differ by format ([`ArchiveFormat::compression_levels`]), so
+    /// merely switching enabled / disabled as with the password row is not enough — if "Store (no
+    /// compression)" stayed in the list for `.tar.gz`, it could be selected. The contents are
+    /// swapped wholesale.
     ///
-    /// **選択はできるだけ保つ**（[`ArchiveFormat::nearest_level`]）。ZIP で「最高圧縮」に
-    /// してから `.tar.xz` へ移ったとき、毎回「標準」へ戻されるのでは選び直しになる。
-    /// 候補から外れたレベル（`.tar.gz` の「無圧縮」）は寄せた先が控えにも入る——
-    /// このダイアログは見えているものをそのまま返す約束なので、控えだけ元の値を覚える形は
-    /// 採らない。
+    /// **The selection is kept as far as possible** ([`ArchiveFormat::nearest_level`]). If the
+    /// user chose "Best" with ZIP and then moved to `.tar.xz`, being put back to "Normal" every
+    /// time would force choosing again. For a level that falls out of the candidates ("Store (no
+    /// compression)" of `.tar.gz`), the level it was moved to is also put into the held value —
+    /// this dialog promises to return what is visible as it is, so it does not take the form where
+    /// only the held value remembers the original value.
     ///
-    /// 圧縮を持たない TAR では候補が空になり、欄は無効化される。控えのレベルはそのまま残る
-    /// ので、形式を戻せば元の選択が戻る。
+    /// For TAR, which has no compression, the candidates become empty and the field is disabled.
+    /// The held level stays as it is, so switching the format back restores the original
+    /// selection.
     fn sync_level_row(&mut self) {
         let Some(format) = self.current_format() else {
             return;
@@ -1840,12 +1963,13 @@ impl DialogState {
         }
     }
 
-    /// 名前欄の中身に合わせて OK ボタンの有効・無効を合わせる（#1871）。
+    /// Matches the enabled / disabled state of the OK button to the contents of the name field
+    /// (#1871).
     ///
-    /// **これは見え方であって関門ではない。** 実際に確定を止めるのは `on_command` の
-    /// `ID_OK` 分岐（[`accepts_confirmation`]）で、こちらはボタンだけを見て「なぜ Enter が
-    /// 効かないのか」が分かるようにするためのもの。`require_name` が偽のダイアログでは何も
-    /// しない。
+    /// **This is appearance, not a gate.** What actually stops confirmation is the `ID_OK` branch
+    /// of `on_command` ([`accepts_confirmation`]); this exists only so that looking at the button
+    /// tells "why Enter does not work". It does nothing for a dialog whose `require_name` is
+    /// false.
     fn sync_ok_enabled(&self, window: HWND) {
         if !self.require_name {
             return;
@@ -1859,8 +1983,9 @@ impl DialogState {
         }
     }
 
-    /// 「補助」ボタンの矩形（実 DPI, #2676）。作成時も DPI 変更時も同じ式を通す。
-    /// 縦位置と大きさは OK / Cancel と揃え、左端は入力欄と揃える。
+    /// The rectangle of the "Assist" button (at the actual DPI, #2676). Both creation and a DPI
+    /// change go through the same expression. The vertical position and size match OK / Cancel,
+    /// and the left edge matches the input field.
     fn assist_button_rect(rows: usize, dpi: u32) -> (i32, i32, i32, i32) {
         let s = |v: i32| v * dpi as i32 / 96;
         (
@@ -1880,11 +2005,12 @@ impl DialogState {
     ) -> anyhow::Result<(HWND, Vec<ExtraRowHandles>)> {
         let s = |v: i32| v * dpi as i32 / 96;
 
-        // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
+        // Edit Box (the width is computed as DIALOG_WIDTH - DIALOG_MARGIN_X * 2 with each part
+        // scaled individually)
         let edit_w = s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2;
-        // Tab 巡回から外れると、いったん他のコントロールへ移ったあとキーボードでここへ
-        // 戻れない（形式コンボ #866 を足して初めて「戻る」操作が要るようになった）。
-        // `WS_TABSTOP` は `ControlBuilder` がクラスから付ける（#1682）。
+        // If it is dropped from the Tab order, once the focus has moved to another control the
+        // keyboard cannot return here (a "go back" operation became necessary only after the
+        // format combo #866 was added). `ControlBuilder` sets `WS_TABSTOP` from the class (#1682).
         let edit_h = ControlBuilder::new(window, dpi)
             .class(windows::core::w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
@@ -1905,8 +2031,8 @@ impl DialogState {
             );
         }
 
-        // 行は宣言順に作る。Tab 巡回は生成順（Z オーダー）に従うので、名前欄 → 各行 →
-        // OK/Cancel の順に回る。
+        // Rows are created in declaration order. The Tab cycle follows the creation order (Z
+        // order), so it goes name field → each row → OK/Cancel.
         let mut extra_handles = Vec::with_capacity(extra.len());
         for (index, kind) in extra.iter().enumerate() {
             extra_handles
@@ -1916,8 +2042,9 @@ impl DialogState {
         use crate::presentation::constants::id;
 
         let button_y = s(button_y_96(extra.len()));
-        // 単体リネームの「補助」（#2676）はボタン帯の左端。行を足さないので高さは変わらない。
-        // OK / Cancel より先に作るので、Tab 巡回は 入力欄 → 補助 → OK → Cancel。
+        // The "Assist" of a single rename (#2676) is at the left end of the button band. It adds no
+        // row, so the height does not change. It is created before OK / Cancel, so the Tab cycle
+        // goes input field → Assist → OK → Cancel.
         if rename_assist {
             let (x, y, w, h) = Self::assist_button_rect(extra.len(), dpi);
             let button = ControlBuilder::new(window, dpi)
@@ -1937,7 +2064,7 @@ impl DialogState {
             }
         }
 
-        // OK/Cancel Buttons（右揃え）
+        // OK/Cancel Buttons (right-aligned)
         let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
@@ -1984,15 +2111,17 @@ impl DialogHandler for DialogState {
             row.label = label;
             row.control = control;
         }
-        // 形式に依存する行（パスワード・圧縮レベル）を初期選択に合わせておく。
+        // Match the rows that depend on the format (password, compression level) to the initial
+        // selection.
         self.sync_password_row_enabled();
         self.sync_level_row();
 
         self.window = window;
         self.edit_handle = edit_h;
-        // 一括作成（#1365）はフォルダー構造のコピーを丸ごと貼り付ける。入力欄の既定の上限
-        // （約 3 万字）は打鍵と同じく `EM_REPLACESEL` にも掛かり、超えた分を**名前の途中で**
-        // 黙って落とす——切れた末尾の項目が別名のフォルダーとして作られる。0 で上限を外す。
+        // Batch creation (#1365) pastes a whole copy of a folder structure. The input field's
+        // default limit (about 30,000 characters) applies to `EM_REPLACESEL` just as it does to
+        // keystrokes, and silently drops the excess **in the middle of a name** — the truncated
+        // last item would be created as a folder with a different name. 0 removes the limit.
         if self.join_pasted_lines {
             unsafe {
                 let _ = SendMessageW(edit_h, EM_SETLIMITTEXT, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -2030,8 +2159,9 @@ impl DialogHandler for DialogState {
             let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
             let _ = SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
-        // 初期フォーカスは名前の行があればそちら（#1473。利用者が変えたいのは名前のほう）、
-        // 無ければ従来どおり入力欄。どちらも全選択にしておき、打ち始めれば置き換わる。
+        // The initial focus goes to the name row if there is one (#1473; what the user wants to
+        // change is the name), otherwise to the input field as before. Both are fully selected, so
+        // typing replaces them.
         let focus_target = initial_focus_row(self.extra_rows.iter().map(|r| &r.kind))
             .map(|index| self.extra_rows[index].control)
             .unwrap_or(edit_handle);
@@ -2041,7 +2171,8 @@ impl DialogHandler for DialogState {
             }
             let _ = SetFocus(Some(focus_target));
         }
-        // 新規フォルダー作成は初期値が空なので、開いた時点で OK は無効から始まる（#1871）。
+        // New folder creation starts with an empty initial value, so OK starts disabled when the
+        // dialog opens (#1871).
         self.sync_ok_enabled(window);
 
         LRESULT(0)
@@ -2054,7 +2185,7 @@ impl DialogHandler for DialogState {
         unsafe {
             use crate::presentation::constants::id as const_id;
 
-            // ダイアログ本体を推奨サイズ・位置へ移動
+            // Move the dialog itself to the suggested size and position
             let _ = SetWindowPos(
                 window,
                 None,
@@ -2067,7 +2198,7 @@ impl DialogHandler for DialogState {
                 ),
             );
 
-            // フォントを新 DPI サイズで再生成して全コントロールへ適用
+            // Recreate the font at the new DPI size and apply it to all controls
             if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
                 if let Some(old) = self.owned_font.take() {
                     let _ = DeleteObject(old.into());
@@ -2079,21 +2210,22 @@ impl DialogHandler for DialogState {
                     &[const_id::ID_OK, const_id::ID_CANCEL, ID_RENAME_ASSIST],
                     new_font,
                 );
-                // EditBox にもフォントを適用する
+                // Apply the font to the EditBox too
                 let _ = SendMessageW(
                     self.edit_handle,
                     WM_SETFONT,
                     Some(WPARAM(new_font.0 as usize)),
                     Some(LPARAM(1)),
                 );
-                // 任意行はコントロール ID で引ける（`apply_font_to_controls` に任せる）。
+                // The optional rows can be looked up by control ID (left to
+                // `apply_font_to_controls`).
                 let extra_ids: Vec<i32> = (0..self.extra_rows.len())
                     .flat_map(|i| [id_extra_label(i), id_extra_control(i)])
                     .collect();
                 DialogHelper::apply_font_to_controls(window, &extra_ids, new_font);
             }
 
-            // EditBox を再配置（GWLP_USERDATA には親 HWND が格納されているので触らない）
+            // Reposition the EditBox (GWLP_USERDATA holds the parent HWND, so do not touch it)
             let _ = MoveWindow(
                 self.edit_handle,
                 s(DIALOG_MARGIN_X),
@@ -2103,8 +2235,9 @@ impl DialogHandler for DialogState {
                 true,
             );
 
-            // 任意行を再配置（作成時と**同じ式**で組み立てる。位置の決め方が 2 か所に割れると
-            // 片方だけ直したときに DPI を跨いだ瞬間だけずれる）
+            // Reposition the optional rows (built with **the same expression** as at creation. If
+            // the way of deciding the position split into two places, fixing only one of them
+            // would cause a shift only at the moment of crossing a DPI)
             for (index, row) in self.extra_rows.iter().enumerate() {
                 if let Some(label) = row.label {
                     let (lx, ly, lw, lh) = Self::extra_label_rect(index, new_dpi);
@@ -2114,7 +2247,7 @@ impl DialogHandler for DialogState {
                 let _ = MoveWindow(row.control, cx, cy, cw, ch, true);
             }
 
-            // OK/Cancel ボタンを再配置
+            // Reposition the OK/Cancel buttons
             let button_y = s(button_y_96(self.extra_rows.len()));
             let btn_w = new_dpi as i32; // dialog_helper::BUTTON_WIDTH (96) * new_dpi / 96
             let btn_h = s(BUTTON_HEIGHT);
@@ -2151,24 +2284,27 @@ impl DialogHandler for DialogState {
         use crate::presentation::constants::id as const_id;
 
         if id == const_id::ID_OK {
-            // Shift を押しながらの確定は「選択項目を移動する」行を立ててから確定する（#1412）。
+            // Confirming while holding Shift checks the "move the selected items" row and then
+            // confirms (#1412).
             //
-            // **判定はここ（確定の合流点）に置く。** 入力欄のサブクラスで `WM_KEYDOWN` の
-            // `VK_RETURN` を見る形にすると実行時に一度も通らない——モーダルループの
-            // `IsDialogMessageW` が Enter を先に処理して、`WM_KEYDOWN` を入力欄へ配らずに
-            // `WM_COMMAND`(ID_OK) を投げるためである（#1410 と同型。単体テストは純粋関数だけを
-            // 見ていたので両端から気付けなかった）。ここなら Enter・Shift+Enter・OK ボタンの
-            // クリックがすべて通る。
+            // **The judgment is placed here (the merge point of confirmation).** If it looked at
+            // `VK_RETURN` of `WM_KEYDOWN` in the input field's subclass, it would never be reached
+            // at runtime — the modal loop's `IsDialogMessageW` handles Enter first and posts
+            // `WM_COMMAND`(ID_OK) without delivering `WM_KEYDOWN` to the input field (the same kind
+            // of problem as #1410; the unit tests looked only at pure functions, so it could not be
+            // noticed from either end). Here, Enter, Shift+Enter and a click on the OK button all
+            // pass through.
             //
-            // 行を持たないダイアログ（リネーム・圧縮・分割・展開先）では
-            // [`move_selection_row`] が `None` を返すので、Shift の有無で結末は変わらない。
+            // For a dialog without the row (rename, compress, split, extract destination),
+            // [`move_selection_row`] returns `None`, so the outcome does not change with or
+            // without Shift.
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             if shift
                 && let Some(index) = move_selection_row(self.extra_rows.iter().map(|r| &r.kind))
             {
                 Self::set_checked(self.extra_rows[index].control, true);
             }
-            // 履歴/登録フォルダー循環中は nav_path（display_path 形式）を返す
+            // During cycling through history / bookmarks, return nav_path (display_path form)
             let result = match &self.mode {
                 DialogMode::History { cursor, .. } => self
                     .history
@@ -2183,18 +2319,20 @@ impl DialogHandler for DialogState {
                     .unwrap_or_else(|| Self::get_edit_text(self.edit_handle)),
                 DialogMode::Normal => Self::get_edit_text(self.edit_handle),
             };
-            // 名前が要るのに空なら**確定しない**（#1871）。判定をここへ置くのは Shift+Enter と
-            // 同じ理由で、Enter・Shift+Enter・OK クリックが通る唯一の合流点だからである。
-            // 素通しすると空文字が `WritableFileSystem::create_dir` まで届き、FS ごとに
-            // ばらばらの落ち方（ローカルは打っていない名前で `AlreadyExists`、WebDAV は 405）に
-            // なる。FS 側にも関門があるが、ここで閉じなければジョブもトーストも起きない。
+            // If a name is required but empty, **do not confirm** (#1871). The judgment is placed
+            // here for the same reason as Shift+Enter: it is the only merge point that Enter,
+            // Shift+Enter and an OK click all pass through. If let through, the empty string would
+            // reach `WritableFileSystem::create_dir` and fail differently on each FS (local gives
+            // `AlreadyExists` for a name that was not typed, WebDAV gives 405). The FS side has a
+            // gate too, but unless it is closed here neither a job nor a toast happens.
             if !accepts_confirmation(self.require_name, &result) {
                 unsafe {
                     let _ = SetFocus(Some(self.edit_handle));
                 }
                 return LRESULT(0);
             }
-            // 各行から読み直す。`CBN_SELCHANGE` を取りこぼしても確定値がずれない。
+            // Re-read from each row. The confirmed value does not drift even if a `CBN_SELCHANGE`
+            // is missed.
             for row in self.extra_rows.iter_mut() {
                 let control = row.control;
                 row.kind.refresh_from(control);
@@ -2206,7 +2344,8 @@ impl DialogHandler for DialogState {
             self.result_path = None;
             DialogHelper::restore_parent_and_close(window);
         } else if id == ID_RENAME_ASSIST && self.rename_assist.is_some() {
-            // 取り消したときも入力欄へ戻す（ボタンにフォーカスを残すと Enter が補助を開き直す）。
+            // Return to the input field even when canceled (if the focus stayed on the button,
+            // Enter would reopen the assist).
             match Self::pick_assist(window) {
                 Some(action) => self.apply_assist(window, action),
                 None => unsafe {
@@ -2222,15 +2361,17 @@ impl DialogHandler for DialogState {
         Some(s(button_area_top_96(self.extra_rows.len())))
     }
 
-    /// 形式コンボの選択変更を拾う（#866）。
+    /// Picks up a selection change of the format combo (#866).
     ///
-    /// **通知コードは `on_command` にも届く（#1946）が、ここは `on_message` に残す**——
-    /// 名前欄には制御 id を振っておらず `LPARAM` に載る HWND でしか見分けられないため、
-    /// id と通知コードしか受け取らない `on_command` では書けない。`CBN_SELCHANGE` 以外は
-    /// `None` を返して通常の経路へ流す。
+    /// **The notification code also reaches `on_command` (#1946), but this stays in
+    /// `on_message`** — the name field has no control id and can be told apart only by the HWND
+    /// carried in `LPARAM`, so it cannot be written in `on_command`, which receives only the id
+    /// and the notification code. Anything other than `CBN_SELCHANGE` returns `None` and flows to
+    /// the normal route.
     ///
-    /// **名前欄を書き換えるのは形式行だけ**。サイズ行（#868）で候補を選んでも出力名は
-    /// 変わらない——サイズはパート名に現れないので、名前へ反映するものが無い。
+    /// **Only the format row rewrites the name field.** Choosing a candidate in the size row
+    /// (#868) does not change the output name — the size does not appear in the part names, so
+    /// there is nothing to reflect in the name.
     fn on_message(
         &mut self,
         window: HWND,
@@ -2239,11 +2380,13 @@ impl DialogHandler for DialogState {
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match message {
-            // 主窓からの列挙結果（#2317）。載せ物は送信側のスタックにあり、送信中だけ読める。
+            // The enumeration result from the main window (#2317). The payload lives on the
+            // sender's stack and can be read only while the send is in progress.
             WM_NF_PATH_COMPLETION_LISTING => {
                 let listing = unsafe { &*(lparam.0 as *const DialogPathListing) };
                 let text = Self::get_edit_text(self.edit_handle);
-                // 取得中にフォーカスが入力欄を離れていたら候補は開かない（`on_listing` の約束）。
+                // If the focus left the input field during the fetch, the candidates do not open
+                // (the contract of `on_listing`).
                 let focused = unsafe { GetFocus() } == self.edit_handle;
                 if let Some(completion) = self.completion.as_mut() {
                     let effects = completion.session.on_listing(
@@ -2256,7 +2399,7 @@ impl DialogHandler for DialogState {
                 }
                 return Some(LRESULT(0));
             }
-            // 候補の行のクリック（#2317）。フォーカスは入力欄に残っている。
+            // A click on a candidate row (#2317). The focus stays in the input field.
             WM_NF_PATH_COMPLETION_PICK => {
                 if let Some(effects) = self
                     .completion
@@ -2267,8 +2410,8 @@ impl DialogHandler for DialogState {
                 }
                 return Some(LRESULT(0));
             }
-            // 候補の窓は入力欄の位置へ置いたまま追従しないので、ダイアログが動いたら・
-            // 非活性になったら閉じる。
+            // The candidate window is placed at the input field's position and does not follow it,
+            // so close it when the dialog moves or is deactivated.
             WM_MOVE => {
                 self.dismiss_completion(window);
                 return None;
@@ -2281,9 +2424,10 @@ impl DialogHandler for DialogState {
             _ => return None,
         }
         let notify = ((wparam.0 >> 16) & 0xFFFF) as u32;
-        // 名前欄の編集を拾って OK の有効・無効を合わせる（#1871）。名前欄には制御 id を
-        // 振っていないので、`LPARAM` に載る HWND で見分ける。`None` を返して通常の
-        // `WM_COMMAND` 経路へも流す——ここで吸うと `ID_OK` 等が届かなくなる。
+        // Pick up edits of the name field and match the enabled / disabled state of OK (#1871).
+        // The name field has no control id, so tell it by the HWND carried in `LPARAM`. Return
+        // `None` so it also flows to the normal `WM_COMMAND` route — absorbing it here would stop
+        // `ID_OK` and the like from arriving.
         if notify == EN_CHANGE && lparam.0 == self.edit_handle.0 as isize {
             self.sync_ok_enabled(window);
             if self.programmatic_edit {
@@ -2310,13 +2454,13 @@ impl DialogHandler for DialogState {
             return Some(LRESULT(0));
         };
 
-        // パスワード行の可否（#1650）と圧縮レベルの候補（#1454）は形式で決まる。
-        // 形式を変えた直後に反映する。
+        // Whether the password row is usable (#1650) and the candidates of the compression level
+        // (#1454) are decided by the format. Reflect them right after the format is changed.
         self.sync_password_row_enabled();
         self.sync_level_row();
 
-        // 名前欄の拡張子を選んだ形式へ追従させる。ユーザーが名前部分を編集していても
-        // 拡張子だけを差し替えるので、入力内容は失われない。
+        // Make the extension in the name field follow the chosen format. Even if the user has
+        // edited the name part, only the extension is replaced, so what was entered is not lost.
         let edit_handle = self.edit_handle;
         let current = Self::get_edit_text(edit_handle);
         let updated = selected.replace_extension(&current);
@@ -2342,19 +2486,23 @@ impl FileOperationDialog {
         }
     }
 
-    /// 補完がフォルダーエイリアスの親（#1461）も展開するようにする。**確定でもエイリアスを
-    /// 展開する入口（移動先・コピー / 移動 / 展開 / リンクの宛先ダイアログ、#2706）だけ**が
-    /// 付ける。展開しない入口に付けると、候補に出た場所と確定で開く場所が食い違う。
+    /// Makes completion also expand the parent of a folder alias (#1461). **Only the entries that
+    /// also expand aliases on confirmation (the destination dialogs of move-to, copy / move,
+    /// extract and link, #2706)** attach it. If attached to an entry that does not expand them,
+    /// the place shown as a candidate and the place opened on confirmation would disagree.
     pub fn with_location_aliases(mut self) -> Self {
         self.location_aliases = true;
         self
     }
 
-    /// 入力欄にサブフォルダーの補完を付ける（#2317）。`main` は列挙を頼む主窓。
+    /// Attaches subfolder completion to the input field (#2317). `main` is the main window asked
+    /// to enumerate.
     ///
-    /// 付けるのはフォルダーの場所を打つ入口（移動先・コピー / 移動の宛先・展開先・リンクの
-    /// 宛先）だけ。開く側は `WindowState` の借用を持たない区間（#1940 の区間 2）にいること——
-    /// 打鍵のたびに主窓へ同期で送り、主窓はそこで `&mut WindowState` を作る。
+    /// It is attached only to the entries where a folder location is typed (move-to, the
+    /// destination of copy / move, the extract destination, the link destination). The opening
+    /// side must be in a segment that holds no borrow of `WindowState` (segment 2 of #1940) —
+    /// every keystroke is sent synchronously to the main window, which builds a `&mut
+    /// WindowState` there.
     pub fn with_path_completion(mut self, main: HWND) -> Self {
         self.path_completion = Some(main);
         self
@@ -2380,12 +2528,13 @@ impl FileOperationDialog {
             .map(|(name, _)| name))
     }
 
-    /// 単体リネームとして表示する（#2676）。
+    /// Shows it as a single rename (#2676).
     ///
-    /// [`show`](Self::show) と違うのは、ボタン帯の左端に「補助」ボタン（日付・日時の挿入、
-    /// 現在名の部分の貼り付け、「コピー」や数字の除去）が付き、入力欄で `Alt+F/W/E`
-    /// （開いた時点の名前の全体 / 拡張子以外 / 拡張子のみ）が効くことだけ。戻り値は入力欄の
-    /// 文字列そのもの。
+    /// The only differences from [`show`](Self::show) are that the "Assist..." button (inserting
+    /// the date or date and time, pasting a part of the current name, removing "Copy" or digits)
+    /// is attached at the left end of the button band, and that `Alt+F/W/E` (the whole name /
+    /// without the extension / the extension only, as of when the dialog was opened) works in the
+    /// input field. The return value is the string of the input field itself.
     pub fn show_rename(
         &self,
         title: &str,
@@ -2406,18 +2555,20 @@ impl FileOperationDialog {
             .map(|(name, _)| name))
     }
 
-    /// 新規フォルダー作成として表示する（#1412 / #1483）。
+    /// Shows it as new folder creation (#1412 / #1483).
     ///
-    /// `offer_move` が真のときだけ「選択項目をこのフォルダーへ移動する」チェックボックスを
-    /// 1 行足す。`move_initially_checked` はその初期値で、専用コマンド
-    /// （`IDM_DIR_NEW_WITH_SELECTION`）から開いたときに真になる。
+    /// Only when `offer_move` is true does it add one row with the "Move the selected items into
+    /// it" check box. `move_initially_checked` is its initial value, and it is true when the
+    /// dialog is opened from the dedicated command (`IDM_DIR_NEW_WITH_SELECTION`).
     ///
-    /// 「作成後にこのフォルダーを開く」（#1483）は**常に出す**。中で作業を始めたいかどうかは
-    /// 選択の有無と関係が無く、`enter_initially_checked` は前回の選択（設定
-    /// `last_create_dir_enter_created`）である。
+    /// "Open the new folder after creating it" (#1483) is **always shown**. Whether the user wants
+    /// to start working inside has nothing to do with whether there is a selection, and
+    /// `enter_initially_checked` is the previous choice (the setting
+    /// `last_create_dir_enter_created`).
     ///
-    /// 戻り値は `(名前, 移動するか, 開くか)`。移動の行が無い（`offer_move` が偽）なら 2 つめは
-    /// 常に偽——Shift+Enter もその場合は素の Enter と同じ結末になる。
+    /// The return value is `(name, whether to move, whether to open)`. If there is no move row
+    /// (`offer_move` is false), the second element is always false — Shift+Enter also has the same
+    /// outcome as a plain Enter in that case.
     pub fn show_create_dir(
         &self,
         title: &str,
@@ -2439,11 +2590,12 @@ impl FileOperationDialog {
             }))
     }
 
-    /// 複製数の欄付きで表示する（単一項目の複製専用、#2677）。
+    /// Shows it with the number-of-copies field (only for duplicating a single item, #2677).
     ///
-    /// 戻り値は「入力された名前」と「複製数欄の文字列」の組。文字列のまま返すのは分割サイズ
-    /// （[`show_with_size`](Self::show_with_size)）と同じ理由で、解釈できない値の扱い（トーストで
-    /// 知らせる）は呼び出し側の責任。
+    /// The return value is the pair of "the name that was entered" and "the string of the
+    /// number-of-copies field". It is returned as a string for the same reason as the split size
+    /// ([`show_with_size`](Self::show_with_size)); how to handle a value that cannot be
+    /// interpreted (notify with a toast) is the caller's responsibility.
     pub fn show_duplicate(
         &self,
         title: &str,
@@ -2459,19 +2611,21 @@ impl FileOperationDialog {
                 h_font,
                 duplicate_rows(),
                 false,
-                // 単体リネームの補助（#2676）は複製には付けない（他の呼び出しと同じ）。#2693 と
-                // #2691 が別々に通って組み合わさったときに欠けた引数。
+                // The assist of a single rename (#2676) is not attached to a duplicate (the same as
+                // the other calls). An argument that was missing when #2693 and #2691 went in
+                // separately and were combined.
                 None,
             )?
             .map(|(name, extra)| (name, duplicate_count_value(extra))))
     }
 
-    /// 分割サイズのコンボ付きで表示する（分割専用、#868）。
+    /// Shows it with the split size combo (only for split, #868).
     ///
-    /// 戻り値は「入力されたパートの基底名」と「サイズ欄の文字列」の組。文字列のまま返すのは、
-    /// プリセットを選んでも手で打っても同じ 1 本のパーサー
-    /// （[`parse_split_size`](crate::domain::split_size::parse_split_size)）で解釈するため。
-    /// 解釈できない綴りの扱い（トーストで知らせる）は呼び出し側の責任。
+    /// The return value is the pair of "the base name of the parts that was entered" and "the
+    /// string of the size field". It is returned as a string so that a preset chosen and a value
+    /// typed by hand are both interpreted by the same single parser
+    /// ([`parse_split_size`](crate::domain::split_size::parse_split_size)). How to handle a
+    /// spelling that cannot be interpreted (notify with a toast) is the caller's responsibility.
     pub fn show_with_size(
         &self,
         title: &str,
@@ -2507,16 +2661,18 @@ impl FileOperationDialog {
             }))
     }
 
-    /// 形式コンボ・圧縮レベルコンボ・パスワード欄付きで表示する（圧縮専用、#866 / #1650 /
-    /// #1454）。
+    /// Shows it with the format combo, the compression level combo and the password field (only
+    /// for compress, #866 / #1650 / #1454).
     ///
-    /// `initial_level` はそのまま選べるとは限らない（形式ごとに候補が違う）。選べない
-    /// レベルは開いた時点で最も近いものへ寄る（[`ArchiveFormat::nearest_level`]）。
+    /// `initial_level` cannot always be selected as it is (the candidates differ per format). A
+    /// level that cannot be selected moves to the nearest one when the dialog opens
+    /// ([`ArchiveFormat::nearest_level`]).
     ///
-    /// 名前と形式が食い違う（手で `.7z` と打ちながらコンボは ZIP のまま、など）場合の
-    /// 調停は [`ArchiveFormat::resolve_for_name`] が担当する——ここでは**見えているものを
-    /// そのまま**返す。パスワードと形式の突き合わせも同じ理由で呼び出し側
-    /// （[`CompressOptions::new`](crate::domain::archive_format::CompressOptions::new)）が行う。
+    /// The reconciliation when the name and the format disagree (such as typing `.7z` by hand
+    /// while the combo stays at ZIP) is handled by [`ArchiveFormat::resolve_for_name`] — here
+    /// **what is visible is returned as it is**. Matching the password with the format is also
+    /// done by the caller for the same reason
+    /// ([`CompressOptions::new`](crate::domain::archive_format::CompressOptions::new)).
     pub fn show_compress(
         &self,
         title: &str,
@@ -2539,14 +2695,17 @@ impl FileOperationDialog {
             .map(|(name, extra)| compress_choice(name, extra)))
     }
 
-    /// 展開先の入力欄に「単一フォルダーの階層を作らない」チェックを添えて表示する（#1364）。
+    /// Shows the extract destination input field with the "Skip the top folder if the archive
+    /// contains only one" check attached (#1364).
     ///
-    /// 戻り値は「入力された展開先」と確定時のチェック状態の組。**書庫の中身を見て決めるのは
-    /// ここではない**——剥がせる書庫かどうかは展開側（`SingleRootProbe`）が判定するので、
-    /// ここが返すのは利用者の意思だけである。
+    /// The return value is the pair of "the extract destination that was entered" and the check
+    /// state at confirmation. **Deciding by looking at the contents of the archive is not done
+    /// here** — whether the archive can be stripped is judged by the extract side
+    /// (`SingleRootProbe`), so all this returns is the user's intent.
     ///
-    /// 部分展開（アーカイブ内の選択を取り出す経路）はこの入口を使わない。あちらは利用者が
-    /// 項目を名指ししているので、選んだフォルダーを黙って剥がすのは意図に反する。
+    /// A partial extract (the route that takes out a selection inside an archive) does not use
+    /// this entry. There the user names the items explicitly, so silently stripping the chosen
+    /// folder would go against the intent.
     pub fn show_extract(
         &self,
         title: &str,
@@ -2573,26 +2732,31 @@ impl FileOperationDialog {
             }))
     }
 
-    /// コピー / 移動の宛先入力に、その転送 1 回だけの同名衝突の方針コンボを添えて表示する
-    /// （#2017）。初期値は呼び出し側が設定 `[file_operations] unattended` から渡す。
+    /// Shows the destination input of a copy / move with a combo for the policy on a same-name
+    /// conflict for that one transfer only (#2017). The caller passes the initial value from the
+    /// setting `[file_operations] unattended`.
     ///
-    /// 戻り値の 2 つめは確定時にコンボで選ばれていた方針（`None`＝確認する）で、**ここが
-    /// 返すのは利用者の意思だけ**——設定へは書き戻さない（1 回きり）。1 ペインのコピー / 移動と、
-    /// 2 ペインで `ask_transfer_destination` をオンにしたときの両方がこの入口を使う。
+    /// The second element of the return value is the policy that was selected in the combo at
+    /// confirmation (`None` = ask), and **all this returns is the user's intent** — it is not
+    /// written back to the settings (one time only). Both the one-pane copy / move and the
+    /// two-pane case with `ask_transfer_destination` turned on use this entry.
     ///
-    /// `show_input_dialog`（複製名・展開先など）と別の入口にしてあるのは `show_create_dir` と
-    /// 同じ理由で、この行を**この用途にだけ**載せるため。
+    /// It is a separate entry from `show_input_dialog` (duplicate name, extract destination and so
+    /// on) for the same reason as `show_create_dir`: to put this row **only on this use**.
     ///
-    /// `rename_from` があれば「名前」の行（#1473 別名でコピー / 移動）が衝突時コンボの上に
-    /// 並び、初期値はその出所名、**初期フォーカスもその行**（利用者が変えたいのは名前のほう
-    /// で、宛先は反対ペインのままが多い）。戻り値の `new_name` は確定時の名前欄の文字列で、
-    /// 行が無ければ `None`。空や出所と同じ名前をどう扱うかは呼び出し側の規則。
+    /// If `rename_from` is present, the "Name" row (#1473 copy / move under another name) is
+    /// placed above the conflict combo, its initial value is that source name, and **the initial
+    /// focus is also on that row** (what the user wants to change is the name, and the destination
+    /// often stays the opposite pane). The returned `new_name` is the string of the name field at
+    /// confirmation, and `None` if there is no row. How to treat an empty name or one equal to the
+    /// source is the caller's rule.
     ///
-    /// `initial_verify` が `Some` なら、検証チェックが衝突時コンボの下に並び、初期値はその値。
-    /// コピー（[`TransferVerifyRow::Copy`]、設定 `verify_after_copy`）は「コピー後に検証する」
-    /// （#1387）、移動（[`TransferVerifyRow::Move`]、設定 `verify_after_move`）は「出所を消す前に
-    /// 検証する」（#2621）。`None` では行を出さない。戻り値の `verify` は確定時のチェック状態で、
-    /// 行が無ければ `None`。
+    /// If `initial_verify` is `Some`, the verification check is placed below the conflict combo
+    /// with that value as its initial value. A copy ([`TransferVerifyRow::Copy`], setting
+    /// `verify_after_copy`) gets "Verify after copying" (#1387), and a move
+    /// ([`TransferVerifyRow::Move`], setting `verify_after_move`) gets "Verify before deleting the
+    /// source" (#2621). With `None` the row is not shown. The returned `verify` is the check state
+    /// at confirmation, and `None` if there is no row.
     #[allow(clippy::too_many_arguments)]
     pub fn show_transfer_dest(
         &self,
@@ -2622,7 +2786,8 @@ impl FileOperationDialog {
             }))
     }
 
-    /// リンク作成の宛先入力（#1342）。「種類」コンボと「相対パスで作成」チェックを添える。
+    /// The destination input for creating a link (#1342). It attaches the "Type" combo and the
+    /// "Store the target as a relative path (symbolic links only)" check.
     pub fn show_create_link(
         &self,
         title: &str,
@@ -2679,7 +2844,8 @@ impl FileOperationDialog {
             owned_font: None,
             dpi,
             registered_folder_manager: self.registered_folder_manager.clone(),
-            // HWND は `on_create` で埋まる。ここでは行の並びと初期値だけを持たせる。
+            // The HWNDs are filled in by `on_create`. Here only the order of the rows and their
+            // initial values are held.
             extra_rows: initial_extra
                 .iter()
                 .cloned()
@@ -2690,7 +2856,8 @@ impl FileOperationDialog {
                 })
                 .collect(),
             require_name,
-            // 名前を必須にするのも貼り付けを畳むのも新規フォルダー作成だけ（同じ入口の 2 つの性質）。
+            // Only new folder creation requires a name and folds pastes (two properties of the same
+            // entry).
             join_pasted_lines: require_name,
             programmatic_edit: false,
             completion: self.path_completion.map(|main| DialogCompletion {
@@ -2732,10 +2899,12 @@ impl FileOperationDialog {
 
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
-        // 補完の後始末（#2317）: 取得中の列挙を取り消して主窓の控えを空にする。`on_destroy` では
-        // できない——OK / Enter / Esc / × はどれも `dialog_wnd_proc` が状態を借りたまま
-        // `DestroyWindow` する（`on_command` / `on_close`）ので、そこで届く `WM_DESTROY` は借用に
-        // 弾かれて `on_destroy` まで来ない。ループを抜けたここはどの閉じ方でも必ず通る。
+        // Cleanup of completion (#2317): cancel the enumeration in progress and empty the main
+        // window's held data. It cannot be done in `on_destroy` — OK / Enter / Esc / × all make
+        // `dialog_wnd_proc` call `DestroyWindow` while still borrowing the state (`on_command` /
+        // `on_close`), so the `WM_DESTROY` that arrives there is rejected by the borrow and never
+        // reaches `on_destroy`. Here, after leaving the loop, is always passed through whichever
+        // way the dialog was closed.
         {
             let mut state = state.borrow_mut();
             if let Some(effects) = state
@@ -2748,7 +2917,8 @@ impl FileOperationDialog {
             state.completion = None;
         }
         let state = state.borrow();
-        // 任意行の確定値を宣言順のまま返す。行が無い経路の呼び出し側は空の `Vec` を捨てる。
+        // Return the confirmed values of the optional rows in declaration order. A caller on a
+        // route without rows discards the empty `Vec`.
         let extra: Vec<ExtraRowKind> = state.extra_rows.iter().map(|r| r.kind.clone()).collect();
         let res = state.result_path.clone().map(|name| (name, extra));
         Ok(res)
@@ -2759,8 +2929,9 @@ impl FileOperationDialog {
 mod tests {
     use super::*;
 
-    /// 循環中に利用者が打つ・補完で候補を選ぶと循環を抜ける（抜けないと確定が循環で選んだ場所を
-    /// 返し、見えている宛先と違う場所へ運ぶ）。循環自身の書き換えではモードを保つ。
+    /// Typing during cycling, or choosing a candidate by completion, leaves the cycling (without
+    /// leaving, confirming would return the place chosen by the cycling and carry the user to a
+    /// place other than the visible destination). A rewrite by the cycling itself keeps the mode.
     #[test]
     fn edits_other_than_cycling_leave_the_cycling_mode() {
         let cycling = || DialogMode::History {
@@ -2783,10 +2954,11 @@ mod tests {
         assert!(matches!(mode, DialogMode::History { cursor: 1, .. }));
     }
 
-    /// 名前が要るダイアログ（新規フォルダー作成）は**空のままでは確定しない**（#1871）。
+    /// A dialog that requires a name (new folder creation) **does not confirm while it is empty**
+    /// (#1871).
     ///
-    /// 空白だけの名前は弾かない——S3 や POSIX の SFTP には実在しうる名前で、「どの FS にも
-    /// 存在し得ない」という関門の根拠が空にしか当てはまらないため。
+    /// A whitespace-only name is not rejected — it can be a real name on S3 or POSIX SFTP, and the
+    /// grounds of the gate, "cannot exist on any FS", apply only to the empty string.
     #[test]
     fn a_dialog_that_requires_a_name_does_not_confirm_an_empty_one() {
         assert!(!accepts_confirmation(true, ""));
@@ -2794,18 +2966,21 @@ mod tests {
         assert!(accepts_confirmation(true, " "));
     }
 
-    /// 名前を要らないダイアログ（リネーム・圧縮・分割・展開先）の挙動は変えない（#1871）。
+    /// The behavior of dialogs that do not require a name (rename, compress, split, extract
+    /// destination) is not changed (#1871).
     ///
-    /// ここを一律で弾く形にすると、空の扱いを呼び出し側が決めている経路
-    /// （`submit_single_rename` は空・無変更を無視する）と二重になる。
+    /// If an empty name were rejected uniformly here, it would overlap with the routes where the
+    /// caller decides how to treat an empty one (`submit_single_rename` ignores an empty or
+    /// unchanged name).
     #[test]
     fn the_other_dialogs_confirm_whatever_is_typed() {
         assert!(accepts_confirmation(false, ""));
         assert!(accepts_confirmation(false, "a.zip"));
     }
 
-    /// レイアウトの導出定数は、任意行が無いときに #866 以前の値（51 / 63 / 105）へ戻る。
-    /// ここがずれると、圧縮・分割以外の全ダイアログ（リネーム・新規作成・展開先）の見た目が変わる。
+    /// With no optional rows, the derived layout constants return to the values from before #866
+    /// (51 / 63 / 105). If they drift, the appearance of every dialog other than compress and
+    /// split (rename, new creation, extract destination) changes.
     #[test]
     fn layout_without_the_extra_row_matches_the_pre_866_values() {
         assert_eq!(button_area_top_96(0), 51);
@@ -2813,8 +2988,9 @@ mod tests {
         assert_eq!(dialog_height(0), 105);
     }
 
-    /// 「補助」ボタン（#2676）はボタン帯の左端に OK / Cancel と同じ高さで並び、行を足さない
-    /// （リネームのダイアログの高さは補助の有無で変わらない）。OK に重ならないことも見る。
+    /// The "Assist..." button (#2676) sits at the left end of the button band at the same height as
+    /// OK / Cancel and adds no row (the height of the rename dialog does not change with or
+    /// without the assist). It is also checked that it does not overlap OK.
     #[test]
     fn the_assist_button_sits_left_in_the_button_row() {
         for dpi in [96, 144] {
@@ -2824,15 +3000,17 @@ mod tests {
             assert_eq!(h, s(BUTTON_HEIGHT));
             assert_eq!(x, s(DIALOG_MARGIN_X));
             let ok_x = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi)[0];
-            assert!(x + w < ok_x, "{dpi} DPI で補助ボタンが OK に重なる");
+            assert!(x + w < ok_x, "the Assist button overlaps OK at {dpi} DPI");
         }
-        // 任意行の ID 空間（ラベル 300〜、本体 400〜。本体の基底から先は 100 本ぶん）の外に
-        // 置く。中にあると `CBN_SELCHANGE` の行判別やフォントの再適用が補助ボタンを行と取り違える。
+        // Place it outside the ID space of the optional rows (labels from 300, bodies from 400; 100
+        // IDs from the body base onward). If it were inside, the row detection of `CBN_SELCHANGE`
+        // and the re-application of the font would mistake the Assist button for a row.
         let row_space_end = ID_EXTRA_CONTROL_BASE + (ID_EXTRA_CONTROL_BASE - ID_EXTRA_LABEL_BASE);
         assert!(ID_RENAME_ASSIST >= row_space_end);
     }
 
-    /// メニューの項目 ID は並びの位置から往復する。区切り線と範囲外は補助にならない。
+    /// The menu item IDs round-trip with the position in the order. A separator and an
+    /// out-of-range ID do not become an assist.
     #[test]
     fn assist_menu_ids_round_trip() {
         for (index, entry) in AssistAction::MENU.iter().enumerate() {
@@ -2848,7 +3026,8 @@ mod tests {
         );
     }
 
-    /// `Alt+F/W/E` は貼り付けの 3 種だけに当たり、メニューの表記と同じ表から引く。
+    /// `Alt+F/W/E` match only the three kinds of paste and are looked up from the same table as
+    /// the menu's notation.
     #[test]
     fn alt_keys_name_only_the_paste_actions() {
         assert_eq!(
@@ -2863,7 +3042,7 @@ mod tests {
             AssistAction::from_alt_key(u16::from(b'E')),
             Some(AssistAction::Paste(NamePart::Extension))
         );
-        // ボタンのニーモニック（`Alt+A`）は入力欄で横取りしない。
+        // The button's mnemonic (`Alt+A`) is not intercepted in the input field.
         assert_eq!(AssistAction::from_alt_key(u16::from(b'A')), None);
     }
 
@@ -2874,8 +3053,9 @@ mod tests {
             .unwrap()
     }
 
-    /// 挿入は全選択（開いた直後）で名前を消さず語幹の末尾へ入り、書式は一括リネームの
-    /// 日時トークンと同じ綴りになる。
+    /// An insertion with everything selected (right after opening) does not erase the name and
+    /// goes to the end of the stem, and the format is the same spelling as the date-time token of
+    /// batch rename.
     #[test]
     fn inserting_into_a_freshly_opened_name_keeps_the_name() {
         let now = fixed_now();
@@ -2894,7 +3074,8 @@ mod tests {
                 .map(|edit| edit.text),
             Some("20261017_090807".to_string())
         );
-        // キャレット位置へはそのまま。貼り付け元は入力欄ではなく開いた時点の名前。
+        // At the caret position as it is. The paste source is the name at the time the dialog was
+        // opened, not the input field.
         assert_eq!(
             plan_assist(
                 AssistAction::Paste(NamePart::Stem),
@@ -2910,7 +3091,8 @@ mod tests {
                 caret: None
             })
         );
-        // 全選択して `Alt+F` は元の名前に戻す（語幹の末尾へ挿さない）。
+        // Selecting everything and pressing `Alt+F` restores the original name (it is not inserted
+        // at the end of the stem).
         assert_eq!(
             plan_assist(
                 AssistAction::Paste(NamePart::Whole),
@@ -2926,12 +3108,13 @@ mod tests {
                 caret: None
             })
         );
-        // 利用者が編集した後の全選択は、日付の挿入でもふつうに置き換える。
+        // A full selection after the user has edited is replaced normally, even for inserting a
+        // date.
         assert_eq!(
             plan_assist(AssistAction::InsertDate, text, all, false, text, &now).map(|e| e.range),
             Some((0, 10))
         );
-        // 拡張子の無い名前の「拡張子のみ」は何もしない。
+        // "Extension only" for a name without an extension does nothing.
         assert_eq!(
             plan_assist(
                 AssistAction::Paste(NamePart::Extension),
@@ -2945,7 +3128,8 @@ mod tests {
         );
     }
 
-    /// 整形は入力欄の今の文字列全体を置き換え、キャレットを語幹の末尾へ置く。変わらなければ何もしない。
+    /// A cleanup replaces the whole current string of the input field and puts the caret at the
+    /// end of the stem. If nothing changes, it does nothing.
     #[test]
     fn stripping_replaces_the_whole_text_and_parks_the_caret_at_the_stem_end() {
         let now = fixed_now();
@@ -2990,10 +3174,12 @@ mod tests {
         );
     }
 
-    /// 任意行があるぶんだけ、ボタン帯とダイアログ高さが**行数に比例して**下がる。
+    /// The button band and the dialog height move down **in proportion to the number of rows** by
+    /// the amount of the optional rows.
     ///
-    /// 1 本のときだけを固定していると、複数行にしたときに 2 本目以降が下の要素を押し下げない
-    /// （＝ボタンに重なる）実装でも緑のままになる。
+    /// If only the single-row case were pinned, an implementation in which the second and later
+    /// rows do not push down the elements below (i.e. they overlap the buttons) would stay green
+    /// with multiple rows.
     #[test]
     fn the_extra_rows_shift_everything_below_them_by_the_same_amount() {
         let unit = EXTRA_ROW_GAP + EXTRA_CONTROL_H;
@@ -3006,27 +3192,28 @@ mod tests {
         }
     }
 
-    /// 各行は入力欄の下端より下に置かれ、重ならず、ボタン帯の区切り線に食い込まない。
+    /// Each row is placed below the bottom edge of the input field, does not overlap, and does not
+    /// cut into the separator line of the button band.
     #[test]
     fn the_extra_rows_sit_between_the_edit_and_the_button_area() {
-        const ROWS: usize = 3; // 圧縮ダイアログ（形式 + 圧縮レベル + パスワード）
+        const ROWS: usize = 3; // The compress dialog (format + compression level + password)
         assert!(extra_row_y_96(0) >= EDIT_Y + EDIT_H);
         for index in 0..ROWS {
             assert!(
                 extra_row_y_96(index) + EXTRA_CONTROL_H <= button_area_top_96(ROWS),
-                "{index} 行目がボタン帯へ食い込む"
+                "row {index} cuts into the button band"
             );
             if index > 0 {
                 assert!(
                     extra_row_y_96(index) >= extra_row_y_96(index - 1) + EXTRA_CONTROL_H,
-                    "{index} 行目が直前の行に重なる"
+                    "row {index} overlaps the row before it"
                 );
             }
         }
     }
 
-    /// コントロール ID から行番号を引き戻せる（`CBN_SELCHANGE` の行判別）。ラベルの ID を
-    /// 本体の ID と取り違えないことも含めて固定する。
+    /// The row number can be recovered from the control ID (the row detection of
+    /// `CBN_SELCHANGE`). It also pins that the label's ID is not mistaken for the body's ID.
     #[test]
     fn control_ids_round_trip_to_their_row_index() {
         for index in 0..4 {
@@ -3035,9 +3222,10 @@ mod tests {
         }
     }
 
-    /// 用途ごとのコントロールの作り分け。サイズ行（#868）だけが編集可能なコンボで、初期値は
-    /// 候補の選択ではなく文字列で入る（候補に無い任意サイズも初期値にできる）。形式行（#866）は
-    /// その逆で、パスワード行（#1650）は伏せ字の EDIT。
+    /// How the controls are built differently per use. Only the size row (#868) is an editable
+    /// combo, and its initial value goes in as a string rather than as a candidate selection (an
+    /// arbitrary size that is not among the candidates can also be the initial value). The format
+    /// row (#866) is the opposite, and the password row (#1650) is a masked EDIT.
     #[test]
     fn each_row_kind_builds_its_own_control() {
         crate::tests::i18n::init_i18n();
@@ -3068,7 +3256,8 @@ mod tests {
         assert_eq!(size.text_key(), "op-split-size-label");
         assert_eq!(size.initial_check(), None);
 
-        // 圧縮レベル行（#1454）は形式行と同じ選ぶだけのコンボだが、候補は行が持つ。
+        // The compression level row (#1454) is a choose-only combo like the format row, but the
+        // row holds the candidates.
         let level = ExtraRowKind::Level {
             selected: CompressionLevel::Best,
             choices: ArchiveFormat::TarGz.compression_levels().to_vec(),
@@ -3092,7 +3281,7 @@ mod tests {
                 .iter()
                 .map(|l| crate::infrastructure::i18n::tr(l.label_key()))
                 .collect::<Vec<_>>(),
-            "候補は形式が出す段階を弱い順にそのまま並べる"
+            "the candidates are the levels the format offers, in weakest-first order as they are"
         );
         assert_eq!(level.text_key(), "op-compress-level-label");
         assert_eq!(level.initial_check(), None);
@@ -3111,7 +3300,8 @@ mod tests {
         assert_eq!(password.text_key(), "op-compress-password-label");
         assert_eq!(password.initial_check(), None);
 
-        // 移動の可否（#1412）はチェックボックス。文字列でも候補でもなくチェック状態で初期化する。
+        // Whether to move (#1412) is a check box. It is initialized by the check state, not by a
+        // string or a candidate.
         let move_selection = ExtraRowKind::MoveSelection(true);
         assert!(matches!(move_selection.shape(), ExtraShape::Checkbox));
         assert_eq!(move_selection.initial_text(), None);
@@ -3120,7 +3310,7 @@ mod tests {
         assert_eq!(move_selection.text_key(), "op-create-dir-move-selection");
         assert_eq!(move_selection.initial_check(), Some(true));
 
-        // 進入の可否（#1483）もチェックボックス。
+        // Whether to enter (#1483) is also a check box.
         let enter = ExtraRowKind::EnterCreatedDir(true);
         assert!(matches!(enter.shape(), ExtraShape::Checkbox));
         assert_eq!(enter.initial_text(), None);
@@ -3133,8 +3323,9 @@ mod tests {
             Some(false)
         );
 
-        // 個別圧縮（#1478）もチェックボックス。**初期値を真で見ている**のは、既定（偽）と
-        // 同じ値で固定すると「初期値を読まない」変異が素通りするため。
+        // Separate archives (#1478) is also a check box. **The initial value is checked as true**
+        // because pinning it to the same value as the default (false) would let a "does not read
+        // the initial value" mutation pass through.
         let separate = ExtraRowKind::SeparateArchives(true);
         assert!(matches!(separate.shape(), ExtraShape::Checkbox));
         assert_eq!(separate.initial_text(), None);
@@ -3147,8 +3338,8 @@ mod tests {
             Some(false)
         );
 
-        // 衝突時（#2017）は形式・レベルと同じ選ぶだけのコンボだが、候補は
-        // `UnattendedPolicy::CHOICES` から作る。
+        // Conflict (#2017) is a choose-only combo like the format and the level, but the candidates
+        // are built from `UnattendedPolicy::CHOICES`.
         let conflict = ExtraRowKind::ConflictPolicy(Some(UnattendedPolicy::Overwrite));
         assert!(matches!(
             conflict.shape(),
@@ -3166,11 +3357,12 @@ mod tests {
         assert_eq!(conflict.initial_check(), None);
     }
 
-    /// 新規フォルダー作成の行は、移動（選択があるときだけ）→ 進入（常に）の順（#1412 / #1483）。
+    /// The rows of new folder creation are in the order move (only when there is a selection) →
+    /// enter (always) (#1412 / #1483).
     ///
-    /// 「常に」の側をここで縛るのが要点——`offer_move` に巻き込んで出す実装にすると、選択が
-    /// 無いまま `K` を押した利用者にはチェックボックスが一度も現れず、記憶した設定を切り替える
-    /// 手立てが無くなる。
+    /// The point is to pin the "always" side here — if the implementation were to show it tied to
+    /// `offer_move`, a user who presses `K` with no selection would never see the check box and
+    /// would have no way to switch the remembered setting.
     #[test]
     fn the_create_dir_dialog_always_offers_entering_the_new_folder() {
         let with_selection = create_dir_rows(true, true, false);
@@ -3188,7 +3380,7 @@ mod tests {
         assert_eq!(
             without_selection.len(),
             1,
-            "選択が無いときに出るのは進入の行だけ"
+            "with no selection only the enter row appears"
         );
         assert!(matches!(
             without_selection[0],
@@ -3196,10 +3388,11 @@ mod tests {
         ));
     }
 
-    /// `Shift+Enter` の意味づけは移動の行にしか無い（#1412）。進入の行（#1483）を足しても
-    /// 移らないことを、行が増えるたびに縛り直す。
+    /// The `Shift+Enter` meaning exists only on the move row (#1412). Each time a row is added,
+    /// this re-pins that adding the enter row (#1483) does not carry it over.
     ///
-    /// 位置で見ているので、**進入の行が先頭に来ても**引かれるのは移動の行でなければならない。
+    /// It is looked at by position, so **even if the enter row comes first**, what is picked must
+    /// be the move row.
     #[test]
     fn shift_enter_still_names_only_the_move_row() {
         let rows = create_dir_rows(true, false, false);
@@ -3209,10 +3402,11 @@ mod tests {
         assert_eq!(
             move_selection_row(&enter_only),
             None,
-            "進入の行だけのダイアログで Shift+Enter が意味を持ってはいけない"
+            "Shift+Enter must not mean anything in a dialog with only the enter row"
         );
 
-        // 進入の行が確定値に混ざっても、移動の答えは移動の行だけから作られる。
+        // Even if the enter row is mixed into the confirmed values, the move answer is built from
+        // the move row alone.
         assert!(!move_selection_value(&[ExtraRowKind::EnterCreatedDir(
             true
         )]));
@@ -3221,10 +3415,11 @@ mod tests {
         )]));
     }
 
-    /// 圧縮ダイアログの行は「形式 → 圧縮レベル → パスワード → 個別圧縮」の 4 本
-    /// （#866 / #1454 / #1650 / #1478）。
+    /// The rows of the compress dialog are four: "format → compression level → password →
+    /// separate archives" (#866 / #1454 / #1650 / #1478).
     ///
-    /// 並びは画面の上から下そのものなので、入れ替わると欄とラベルの対応が変わる。
+    /// The order is the screen order from top to bottom, so if it is swapped the correspondence
+    /// between fields and labels changes.
     #[test]
     fn the_compress_dialog_stacks_format_level_and_password() {
         let rows = compress_rows(ArchiveFormat::SevenZ, CompressionLevel::Best);
@@ -3241,55 +3436,62 @@ mod tests {
             }
         ));
         assert!(matches!(&rows[2], ExtraRowKind::Password(p) if p.is_empty()));
-        // 形式・レベルと違い、個別圧縮は**常に外れた状態で開く**（設定へ覚えない）。
+        // Unlike the format and the level, separate archives **always opens unchecked** (it is not
+        // remembered in the settings).
         assert!(matches!(rows[3], ExtraRowKind::SeparateArchives(false)));
 
-        // レベル行の候補は開いてから形式に合わせて入る（ここで作ると規則が 2 か所になる）。
+        // The candidates of the level row are put in after opening to match the format (building
+        // them here would put the rule in two places).
         assert!(
             matches!(&rows[1], ExtraRowKind::Level { choices, .. } if choices.is_empty()),
-            "候補の決定は sync_level_row の 1 か所だけであるべき"
+            "the candidates should be decided in one place only, sync_level_row"
         );
     }
 
-    /// 形式を切り替えたときにレベル行がどうなるか（#1454）。`sync_level_row` はこの答えを
-    /// コントロールへ写すだけなので、規則の側をここで固定する。
+    /// What happens to the level row when the format is switched (#1454). `sync_level_row` only
+    /// maps this answer onto the control, so the rule side is pinned here.
     #[test]
     fn the_level_row_follows_the_format() {
-        // 圧縮を持たない形式では候補が空＝欄を無効にし、選ばせる段階も無い。
+        // For a format without compression, the candidates are empty = the field is disabled and
+        // there is no level to select.
         let (levels, kept) = level_row_state(ArchiveFormat::Tar, CompressionLevel::Best);
-        assert!(levels.is_empty(), "TAR に候補があってはいけない");
+        assert!(levels.is_empty(), "TAR must have no candidates");
         assert_eq!(kept, None);
 
-        // 選べる段階はそのまま保つ（毎回既定へ戻されると選び直しになる）。
+        // A level that can be selected is kept as it is (being put back to the default every time
+        // would force choosing again).
         let (levels, kept) = level_row_state(ArchiveFormat::TarXz, CompressionLevel::Best);
         assert_eq!(levels, CompressionLevel::WITHOUT_STORE);
         assert_eq!(kept, Some(CompressionLevel::Best));
 
-        // 選べない段階（tar 系の無圧縮）は最も近い段階へ寄る。
+        // A level that cannot be selected (no compression in a tar family) moves to the nearest
+        // one.
         let (levels, kept) = level_row_state(ArchiveFormat::TarGz, CompressionLevel::Store);
         assert_eq!(levels, CompressionLevel::WITHOUT_STORE);
         assert_eq!(kept, Some(CompressionLevel::Fastest));
 
-        // 寄せた先は必ず候補の中にある（どの形式・どの段階から来ても）。
+        // The level it moves to is always among the candidates (from whichever format and
+        // whichever level).
         for format in ArchiveFormat::ALL {
             for selected in CompressionLevel::ALL {
                 let (levels, kept) = level_row_state(*format, *selected);
                 match kept {
                     Some(level) => assert!(
                         levels.contains(&level),
-                        "{format:?}/{selected:?}: 候補に無い {level:?} を選ばせようとしている"
+                        "{format:?}/{selected:?}: selects {level:?}, which is not a candidate"
                     ),
                     None => assert!(
                         levels.is_empty(),
-                        "{format:?}/{selected:?}: 候補があるのに何も選ばせない"
+                        "{format:?}/{selected:?}: selects nothing although there are candidates"
                     ),
                 }
             }
         }
     }
 
-    /// 確定した行から答えを組み立てる向き（#1454）。**どの行がどのフィールドになるか**を
-    /// 固定する——3 つのうち 2 つが文字列と列挙で、取り違えても型検査は通る。
+    /// The direction of assembling the answer from the confirmed rows (#1454). It pins **which row
+    /// becomes which field** — of the three, two are a string and an enum, and a mix-up would
+    /// still pass the type check.
     #[test]
     fn the_compress_answer_takes_each_field_from_its_own_row() {
         let choice = compress_choice(
@@ -3308,20 +3510,25 @@ mod tests {
         assert_eq!(choice.format, ArchiveFormat::SevenZ);
         assert_eq!(choice.level, CompressionLevel::Store);
         assert_eq!(choice.password, "hunter2");
-        assert!(choice.separate, "個別圧縮のチェックが答えへ届かない");
+        assert!(
+            choice.separate,
+            "the separate archives check does not reach the answer"
+        );
 
-        // 行が欠けた組み立て（起こらないはずの形）は既定へ倒す。空の鍵＝暗号化しない。
+        // An assembly with missing rows (a form that should not occur) falls to the default. An
+        // empty key = no encryption.
         let fallback = compress_choice("plain.zip".to_string(), Vec::new());
         assert_eq!(fallback.format, ArchiveFormat::default());
         assert_eq!(fallback.level, CompressionLevel::default());
         assert!(fallback.password.is_empty());
-        assert!(!fallback.separate, "行が無ければまとめて 1 つ");
+        assert!(!fallback.separate, "with no row it is one combined archive");
     }
 
-    /// 宛先入力ダイアログが載せる行は「衝突時」コンボの 1 本だけ（#2017）。
+    /// The destination input dialog carries only one row, the "Conflict" combo (#2017).
     ///
-    /// 候補・並び・初期位置は `UnattendedPolicy::CHOICES` をそのまま引く——ここで別の並びを
-    /// 作ると、設定ダイアログの「無人モード」コンボと選択肢の対応がずれる。
+    /// The candidates, the order and the initial position are taken as they are from
+    /// `UnattendedPolicy::CHOICES` — if a different order were made here, the correspondence of
+    /// choices with the "Unattended mode" combo of the settings dialog would drift.
     #[test]
     fn the_transfer_dest_dialog_stacks_the_conflict_row() {
         let rows = transfer_dest_rows(Some(UnattendedPolicy::KeepNewer), None, None);
@@ -3344,13 +3551,14 @@ mod tests {
         assert_eq!(
             transfer_dest_rows(None, None, None)[0].initial_index(),
             Some(0),
-            "「確認する」は CHOICES の先頭"
+            "\"Ask\" is the first of CHOICES"
         );
         assert_eq!(rows[0].initial_text(), None);
         assert_eq!(rows[0].initial_check(), None);
     }
 
-    /// 確定した行から答えを取り出す向き（[`transfer_dest_rows`] の対、#2017）。
+    /// The direction of extracting the answer from the confirmed rows (the pair of
+    /// [`transfer_dest_rows`], #2017).
     #[test]
     fn the_transfer_answer_takes_the_policy_from_its_row() {
         assert_eq!(
@@ -3360,24 +3568,24 @@ mod tests {
         assert_eq!(
             conflict_policy_value(&[ExtraRowKind::ConflictPolicy(None)]),
             None,
-            "行はあるが「確認する」が選ばれている"
+            "the row exists but \"Ask\" is selected"
         );
         assert_eq!(
             conflict_policy_value(&[]),
             None,
-            "行が無ければ「確認する」相当"
+            "with no row it is equivalent to \"Ask\""
         );
         assert_eq!(
             conflict_policy_value(&[ExtraRowKind::SkipSingleRoot(true)]),
             None,
-            "無関係な行しか無いときも「確認する」相当"
+            "with only unrelated rows it is also equivalent to \"Ask\""
         );
     }
 
-    /// 衝突時コンボは Shift+Enter の意味づけを持たない（#2017）。
+    /// The conflict combo has no Shift+Enter meaning (#2017).
     ///
-    /// 修飾を引くのは [`move_selection_row`] の 1 本だけなので、コンボ行が増えても
-    /// 宛先入力ダイアログの Shift+Enter が別物へ化けてはいけない。
+    /// The modifier is looked up only by [`move_selection_row`], so even if combo rows are added,
+    /// Shift+Enter in the destination input dialog must not turn into something else.
     #[test]
     fn the_conflict_row_does_not_claim_shift_enter() {
         assert_eq!(
@@ -3386,11 +3594,11 @@ mod tests {
         );
     }
 
-    /// 個別圧縮のチェックは Shift+Enter の意味づけを持たない（#1478）。
+    /// The separate archives check has no Shift+Enter meaning (#1478).
     ///
-    /// 修飾を引くのは [`move_selection_row`] の 1 本だけで、そこが**行の種別を名指しで**見ている。
-    /// 行の有無や位置で判っていると、チェックボックスを持つ行が増えた瞬間に
-    /// 圧縮ダイアログの Shift+Enter が別物へ化ける。
+    /// The modifier is looked up only by [`move_selection_row`], and that looks at **the kind of
+    /// row by name**. If it were judged by the presence or position of rows, the moment a row with
+    /// a check box was added, Shift+Enter in the compress dialog would turn into something else.
     #[test]
     fn the_separate_archives_row_does_not_claim_shift_enter() {
         assert_eq!(
@@ -3410,10 +3618,12 @@ mod tests {
         );
     }
 
-    /// チェックボックスの行だけがラベル列を使わず、行の幅をまるごと使う（#1412）。
+    /// Only the check box row does not use the label column and uses the whole width of the row
+    /// (#1412).
     ///
-    /// ラベルを作らない種別で左端がずれたままだと、文字を自分で描くぶん 64 論理 px 右へ
-    /// 押し出された行に見える。作成時と DPI 変更時が**同じ式**を通ることも併せて固定する。
+    /// If the left edge stayed shifted for a kind that creates no label, the row, which draws its
+    /// text itself, would look pushed 64 logical px to the right. It also pins that creation and a
+    /// DPI change go through **the same expression**.
     #[test]
     fn only_the_checkbox_row_spans_the_label_column() {
         assert!(ExtraShape::Combo { editable: false }.has_label());
@@ -3448,7 +3658,10 @@ mod tests {
                 },
                 dpi as u32,
             );
-            assert!(px > cx, "ラベルを持つ行はラベル列のぶん右から始まる");
+            assert!(
+                px > cx,
+                "a row with a label starts to the right by the label column"
+            );
             let (nx, _, _, _) = DialogState::extra_control_rect(
                 0,
                 &ExtraShape::Edit {
@@ -3457,14 +3670,19 @@ mod tests {
                 },
                 dpi as u32,
             );
-            assert_eq!(nx, px, "名前の行は伏せ字かどうかに関わらず同じ矩形");
+            assert_eq!(
+                nx, px,
+                "the name row has the same rectangle regardless of masking"
+            );
         }
     }
 
-    /// 「選択項目を移動する」行の引き当てと確定値の読み取り（#1412）。
+    /// The lookup of the "Move the selected items into it" row and the reading of its confirmed
+    /// value (#1412).
     ///
-    /// 行が無いダイアログで真になってはいけない——Shift+Enter の意味づけも戻り値も同じ
-    /// 述語を引くので、ここが緩むとリネームの Shift+Enter が別物へ化ける。
+    /// It must not be true in a dialog without the row — both the Shift+Enter meaning and the
+    /// return value go through the same predicate, so if this loosens, Shift+Enter in rename turns
+    /// into something else.
     #[test]
     fn the_move_selection_row_is_found_only_when_it_is_there() {
         let without = [
@@ -3484,7 +3702,8 @@ mod tests {
         assert_eq!(move_selection_row(&checked), Some(0));
         assert!(move_selection_value(&checked));
 
-        // 行の位置は決め打ちしない（圧縮のように前へ別の行が並ぶ用途が足されても引ける）。
+        // The position of the row is not hard-coded (it is found even if a use is added where
+        // other rows come before it, as in compress).
         let after_others = [
             ExtraRowKind::Format(ArchiveFormat::Zip),
             ExtraRowKind::MoveSelection(true),
@@ -3493,8 +3712,9 @@ mod tests {
         assert!(move_selection_value(&after_others));
     }
 
-    /// COMBOBOX だけは作成時の高さが「開いたときの高さ」として解釈される（EDIT は行の高さ
-    /// そのまま）。ここを揃えてしまうと、コンボのドロップダウンが 1 行ぶんしか開かない。
+    /// Only a COMBOBOX has its creation height interpreted as the "height when open" (an EDIT
+    /// takes the row height as it is). If they were made the same, the combo's dropdown would open
+    /// only one row tall.
     #[test]
     fn only_the_combo_asks_for_the_dropped_down_height() {
         assert_eq!(
@@ -3523,11 +3743,13 @@ mod tests {
         );
     }
 
-    /// 名前の行は `rename_from` があるときだけ、衝突時コンボの上に並ぶ（#1473）。
+    /// The name row is placed above the conflict combo only when `rename_from` is present
+    /// (#1473).
     ///
-    /// 落ちる条件: `None` で名前の行が出る（素の `C` / `M` に名前欄が漏れ、打ち間違いで改名が
-    /// 起きる余地ができる）、または `Some` で並びが「名前 → 衝突時」でない（`400+index` の id を
-    /// 前提にした実機の観測と、初期フォーカスの行がずれる）。
+    /// Fails when: the name row appears for `None` (the name field leaks into a plain `C` / `M`,
+    /// leaving room for an unintended rename through a typo), or for `Some` the order is not
+    /// "name → conflict" (the observation on a real machine that assumes ids of `400+index` and
+    /// the row of the initial focus drift apart).
     #[test]
     fn transfer_dest_rows_add_the_name_row_only_when_renaming() {
         let plain = transfer_dest_rows(Some(UnattendedPolicy::Skip), None, None);
@@ -3539,7 +3761,7 @@ mod tests {
         assert_eq!(
             initial_focus_row(&plain),
             None,
-            "名前の行が無ければ入力欄へ"
+            "without a name row, the focus goes to the input field"
         );
 
         let renaming = transfer_dest_rows(None, Some("a.txt"), None);
@@ -3549,7 +3771,7 @@ mod tests {
         assert_eq!(
             initial_focus_row(&renaming),
             Some(0),
-            "初期フォーカスは名前の行"
+            "the initial focus is on the name row"
         );
 
         let name = ExtraRowKind::DestName("a.txt".to_string());
@@ -3567,11 +3789,13 @@ mod tests {
         assert_eq!(name.text_key(), "op-transfer-as-name-label");
     }
 
-    /// 検証の行はコピー（`op-transfer-verify`）にも移動（`op-transfer-verify-move`）にも、
-    /// 衝突時コンボの後ろに初期値どおりに並ぶ（#1387 / #2621）。`None` には出さない。
+    /// The verification row, for both a copy (`op-transfer-verify`) and a move
+    /// (`op-transfer-verify-move`), is placed after the conflict combo with the given initial
+    /// value (#1387 / #2621). It is not shown for `None`.
     ///
-    /// 落ちる条件: 移動で行が出ない、コピーと移動で文言キーが混ざる、`None` で行が出る、
-    /// 初期値が渡した値と食い違う、名前の行があっても並びが「名前 → 衝突時 → 検証」でなくなる。
+    /// Fails when: the row does not appear for a move, the wording keys get mixed between copy and
+    /// move, the row appears for `None`, the initial value disagrees with the value passed in, or
+    /// even with a name row the order stops being "name → conflict → verification".
     #[test]
     fn transfer_dest_rows_has_verify_for_copy_and_move() {
         for initial in [true, false] {
@@ -3609,14 +3833,15 @@ mod tests {
                 kind,
                 ExtraRowKind::VerifyAfterCopy(_) | ExtraRowKind::VerifyBeforeSourceDelete(_)
             )),
-            "検証の行が出ている"
+            "a verification row appears"
         );
     }
 
-    /// 検証の確定値は、行があればそのチェック状態、無ければ `None`（#1387）。
+    /// The confirmed value of verification is the check state of the row if there is one, and
+    /// `None` otherwise (#1387).
     ///
-    /// 落ちる条件: 行が無いのに `Some` を返す、または偽を `None` へ畳む（呼び出し側が
-    /// 「移動で行が無い」と「外された」を区別できなくなる）。
+    /// Fails when: it returns `Some` although there is no row, or it folds false into `None` (the
+    /// caller could no longer tell "a move with no row" from "unchecked").
     #[test]
     fn verify_value_round_trips_the_row() {
         for v in [true, false] {
@@ -3641,10 +3866,11 @@ mod tests {
         assert_eq!(verify_value(&[]), None);
     }
 
-    /// 名前欄の確定値は、行が無ければ `None`、行があれば空でも `Some`（#1473）。
+    /// The confirmed value of the name field is `None` if there is no row, and `Some` even when
+    /// empty if the row exists (#1473).
     ///
-    /// 落ちる条件: 行が無いのに `Some` を返す、または空文字列を `None` へ畳む（呼び出し側が
-    /// 「行が無かった」と「空にされた」を区別できなくなる）。
+    /// Fails when: it returns `Some` although there is no row, or it folds an empty string into
+    /// `None` (the caller could no longer tell "there was no row" from "it was emptied").
     #[test]
     fn dest_name_value_is_none_without_the_row() {
         assert_eq!(dest_name_value(&transfer_dest_rows(None, None, None)), None);
@@ -3664,15 +3890,17 @@ mod tests {
                 None
             )),
             Some(UnattendedPolicy::KeepBoth),
-            "名前の行が前に並んでも衝突時の値は引ける"
+            "the conflict value can be found even with the name row placed before it"
         );
     }
 
     #[test]
     fn duplicate_rows_are_a_numeric_count_edit_starting_at_one() {
-        // #2677: 複製の名前入力が載せるのは複製数の 1 行だけ。数字だけの EDIT で、ラベルを持ち、
-        // 初期値は 1（触らずに確定すれば従来どおり 1 個）。読み取りは打たれた文字列のまま。
-        // 落ちる条件: 行数がずれる、数字の制限が外れる、初期値が 1 でない、読み戻しが別の行を拾う。
+        // #2677: The name input of a duplicate carries only one row, the number of copies. It is a
+        // digits-only EDIT with a label, and the initial value is 1 (confirming without touching
+        // it gives one copy as before). It is read as the typed string.
+        // Fails when: the row count drifts, the digits-only restriction is lifted, the initial
+        // value is not 1, or the read-back picks up a different row.
         let rows = duplicate_rows();
         assert_eq!(rows.len(), 1);
         assert!(matches!(
@@ -3696,10 +3924,12 @@ mod tests {
         assert_eq!(duplicate_count_value(Vec::new()), "");
     }
 
-    /// リンク作成の宛先入力は「種類」コンボと「相対パスで作成」チェックの 2 行固定（#1342）。
+    /// The destination input for creating a link is fixed at two rows: the "Type" combo and the
+    /// "Store the target as a relative path (symbolic links only)" check (#1342).
     ///
-    /// 落ちる条件: 行数がずれる、コンボが編集可能（`CBS_DROPDOWN`）になる、候補数が
-    /// `LinkModeChoice::ALL` と合わない、初期選択が渡した `initial` と食い違う。
+    /// Fails when: the row count drifts, the combo becomes editable (`CBS_DROPDOWN`), the number
+    /// of candidates does not match `LinkModeChoice::ALL`, or the initial selection disagrees
+    /// with the `initial` passed in.
     #[test]
     fn create_link_rows_are_a_combo_and_a_checkbox() {
         let rows = create_link_rows(crate::domain::link::LinkMode::Symbolic { relative: false });
@@ -3722,8 +3952,8 @@ mod tests {
         assert_eq!(hard[0].initial_index(), Some(1));
     }
 
-    /// 「相対パスで作成」チェックは、コンボが `Symbolic` のときだけ `LinkMode` へ畳まれる
-    /// （#1342）。`HardOrJunction` のときはチェックの値を無視する。
+    /// The "Store the target as a relative path" check is folded into `LinkMode` only when the
+    /// combo is `Symbolic` (#1342). When it is `HardOrJunction`, the check's value is ignored.
     #[test]
     fn link_mode_value_folds_the_relative_checkbox_into_symbolic() {
         assert_eq!(
@@ -3746,8 +3976,9 @@ mod tests {
         );
     }
 
-    /// リンク作成の行は、選択項目移動（#1412）と同じチェックボックスの形を借りていても
-    /// Shift+Enter の意味づけは持たない（[`move_selection_row`] が名指しで引く行だけが特別）。
+    /// The rows for creating a link have no Shift+Enter meaning even though they borrow the same
+    /// check box form as moving the selected items (#1412) (only the row that
+    /// [`move_selection_row`] looks up by name is special).
     #[test]
     fn create_link_rows_have_no_shift_enter_meaning() {
         let rows = create_link_rows(crate::domain::link::LinkMode::HardOrJunction);

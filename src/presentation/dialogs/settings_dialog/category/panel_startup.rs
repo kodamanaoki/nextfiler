@@ -1,17 +1,21 @@
-//! 「全般 > 起動」パネル（#1472）。起動時にどこを開くかと常駐運用（#1441）。
+//! The "General > Startup" panel (#1472). Where to open at startup, and resident operation
+//! (#1441).
 //!
-//! 3 択（前回のセッションを復元 / 指定したフォルダー / ホーム）のラジオと、固定フォルダーの
-//! 入力欄・「参照…」ボタンを持つ。値の意味と既定の倒し方は
-//! [`AppConfig::startup_location`](crate::domain::config::AppConfig::startup_location) が
-//! 単独で持ち、ここは綴りを書き出すだけの窓口である。
+//! It has a three-way radio ("Restore the previous session" / "Open a fixed folder" / "Open
+//! Home"), and an input field and a "Browse..." button for the fixed folder. The meaning of the
+//! values and how the default is fallen back to are held solely by
+//! [`AppConfig::startup_location`](crate::domain::config::AppConfig::startup_location); this is
+//! only a gateway that writes out the spelling.
 //!
-//! 常駐運用は 3 つの欄——Windows サインイン時の自動起動（[`StartupRegistrar`] 越しに
-//! レジストリを直接読み書き）、トレイ格納（`[resident] tray`）、前面化のグローバルホットキー
-//! （`[resident] hotkey`、hotkey コントロールと
-//! [`validate_global_hotkey`](crate::presentation::keyboard::global_hotkey::validate_global_hotkey)
-//! 越し）。スタートアップ登録だけは config に値を持たない。OK で**チェック済みなら毎回**
-//! 今の exe のパスで書き直し（値の有無しか見ていないので、exe を移した後の古いパスを
-//! そのまま残さない）、チェックを外したときだけ値を消す。
+//! Resident operation has three fields — automatic launch at Windows sign-in (reads and writes the
+//! registry directly through [`StartupRegistrar`]), storing in the tray (`[resident] tray`), and
+//! the global hotkey for bringing the window to the front (`[resident] hotkey`, through the hotkey
+//! control and
+//! [`validate_global_hotkey`](crate::presentation::keyboard::global_hotkey::validate_global_hotkey)).
+//! Only the startup registration holds no value in the config. On OK, **whenever it is checked**
+//! it is rewritten with the path of the current exe (it looks only at whether a value exists, so
+//! an old path from before the exe was moved is not left as it is), and the value is removed only
+//! when the check is cleared.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -43,9 +47,9 @@ use crate::presentation::keyboard::global_hotkey::{
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（1600 番台まで使用中）。
-// **`WM_COMMAND` をダイアログ本体へ転送するパネル**なので、id がダイアログ全体で一意でないと
-// `DialogState::on_command` のパネル走査が別パネルの id を掴む。
+// The control ids are divided into a band of 100 per panel (the 1600s are in use). This is a
+// **panel that forwards `WM_COMMAND` to the dialog itself**, so unless the ids are unique across
+// the whole dialog, the panel scan of `DialogState::on_command` grabs the id of another panel.
 pub const ID_STARTUP_LABEL: i32 = 1700;
 pub const ID_STARTUP_RADIO_RESTORE: i32 = 1701;
 pub const ID_STARTUP_RADIO_FOLDER: i32 = 1702;
@@ -58,26 +62,28 @@ pub const ID_STARTUP_HOTKEY_LABEL: i32 = 1708;
 pub const ID_STARTUP_HOTKEY: i32 = 1709;
 pub const ID_STARTUP_HOTKEY_STATUS: i32 = 1710;
 
-// 行の矩形（96dpi 換算・`(x, y, width, height)`）。**`create` と `reposition` はこの表だけを
-// 見る**（`panel_layout.rs` / `panel_theme.rs` と同じ流儀。座標を両方へ書くと、行を足した人が
-// 片方だけ直して DPI 変更でパネルが崩れる）。
+// The rectangles of the rows (at 96 dpi, `(x, y, width, height)`). **`create` and `reposition`
+// look only at this table** (the same style as `panel_layout.rs` / `panel_theme.rs`; if the
+// coordinates were written in both, whoever added a row would fix only one of them and the panel
+// would break on a DPI change).
 const ROW_LABEL: (i32, i32, i32, i32) = (16, 16, 440, 20);
 const ROW_RESTORE: (i32, i32, i32, i32) = (16, 40, 440, 24);
 const ROW_FOLDER: (i32, i32, i32, i32) = (16, 68, 440, 24);
 const ROW_HOME: (i32, i32, i32, i32) = (16, 96, 440, 24);
-// 固定フォルダーの入力欄は、どのラジオに属するかが分かるよう 1 段下げる。右端（476）は
-// ビューアーパネルの入力欄と揃えてある。
+// The input field of the fixed folder is indented one level so that it is clear which radio it
+// belongs to. The right edge (476) is aligned with the input field of the viewer panel.
 const ROW_FOLDER_EDIT: (i32, i32, i32, i32) = (36, 128, 336, 24);
 const ROW_BROWSE: (i32, i32, i32, i32) = (380, 128, 96, 24);
-// 常駐運用（#1441）の 5 行。`ROW_BROWSE`（y=128, h=24）の下に続く。
+// The five rows of resident operation (#1441). They continue below `ROW_BROWSE` (y=128, h=24).
 const ROW_REGISTER: (i32, i32, i32, i32) = (16, 168, 460, 24);
 const ROW_TRAY: (i32, i32, i32, i32) = (16, 196, 460, 24);
 const ROW_HOTKEY_LABEL: (i32, i32, i32, i32) = (16, 232, 460, 20);
 const ROW_HOTKEY: (i32, i32, i32, i32) = (36, 256, 200, 24);
 const ROW_HOTKEY_STATUS: (i32, i32, i32, i32) = (36, 286, 440, 44);
 
-/// 生成順に並べた行の矩形。`reposition` が [`StartupPanel::controls_in_row_order`] と
-/// **同じ長さの配列**として対にするので、片方だけ増やすとコンパイルが通らない。
+/// The rectangles of the rows in creation order. `reposition` pairs it with
+/// [`StartupPanel::controls_in_row_order`] as an **array of the same length**, so adding to only
+/// one of them does not compile.
 const ROWS: [(i32, i32, i32, i32); 11] = [
     ROW_LABEL,
     ROW_RESTORE,
@@ -92,8 +98,8 @@ const ROWS: [(i32, i32, i32, i32); 11] = [
     ROW_HOTKEY_STATUS,
 ];
 
-/// フォント適用の対象。ラベルも含める（含めないとダイアログのフォントが当たらず、
-/// システム既定の見た目のまま残る）。件数は `ROWS` と突き合わせる。
+/// The targets for applying the font. Labels are included (otherwise the dialog's font is not
+/// applied and they stay in the system default look). The count is matched against `ROWS`.
 const STARTUP_IDS: [i32; 11] = [
     ID_STARTUP_LABEL,
     ID_STARTUP_RADIO_RESTORE,
@@ -112,7 +118,7 @@ const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 起動カテゴリのパネル。
+/// The panel of the Startup category.
 pub struct StartupPanel {
     container: HWND,
     label: HWND,
@@ -127,12 +133,13 @@ pub struct StartupPanel {
     hotkey: HWND,
     hotkey_status: HWND,
     registrar: Box<dyn StartupRegistrar>,
-    /// 開いたときの登録状態。「外した」（登録済み → 未チェック）の判定に使う。
+    /// The registration state at the time it was opened. Used to decide "cleared" (registered →
+    /// unchecked).
     registered_at_open: bool,
 }
 
-/// 起動パネルのコントロールを生成する（実レジストリを読み書きする
-/// [`RunKeyRegistrar`] 越し）。
+/// Creates the controls of the Startup panel (through [`RunKeyRegistrar`], which reads and writes
+/// the real registry).
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -148,9 +155,9 @@ pub fn create(
     )
 }
 
-/// 起動パネルのコントロールを生成する。`registrar` はテストで記録用の実装へ差し替える
-/// （実レジストリを読む [`create`] はテストから呼ばない——読むだけでも開発機の `Run` 値で
-/// 結果が変わる）。
+/// Creates the controls of the Startup panel. `registrar` is replaced with a recording
+/// implementation in tests (the tests do not call [`create`], which reads the real registry —
+/// even just reading makes the result change with the `Run` value on the development machine).
 pub fn create_with(
     parent: HWND,
     h_font: HFONT,
@@ -167,8 +174,9 @@ pub fn create_with(
         .id(ID_STARTUP_LABEL)
         .build()?;
 
-    // ラジオ 3 つは**z オーダー上で連続**していなければならない（`GetNextDlgGroupItem` は
-    // z オーダーを歩く）。入力欄を途中へ挟むと群がそこで切れ、矢印キーが「ホーム」へ届かない。
+    // The three radios must be **contiguous in the z order** (`GetNextDlgGroupItem` walks the z
+    // order). If an input field were put in between, the group would be cut there and the arrow
+    // keys would not reach "Open Home".
     let restore = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-startup-restore"))
@@ -195,12 +203,12 @@ pub fn create_with(
         .id(ID_STARTUP_RADIO_HOME)
         .build()?;
 
-    // ラジオの群はここで閉じる——`ControlBuilder` が既定で `WS_GROUP` を付けるので、
-    // 閉じるために書くことは無い（#1697）。
+    // The radio group is closed here — `ControlBuilder` adds `WS_GROUP` by default, so there is
+    // nothing to write in order to close it (#1697).
     let folder_edit = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(config.window.startup_folder.as_deref().unwrap_or_default())
-        // ES_AUTOHSCROLL: 長いパスを横スクロールで入力・表示できるようにする。
+        // ES_AUTOHSCROLL: lets a long path be entered and shown with horizontal scrolling.
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
         .rect(
             ROW_FOLDER_EDIT.0,
@@ -218,7 +226,8 @@ pub fn create_with(
         .id(ID_STARTUP_BTN_BROWSE)
         .build()?;
 
-    // レジストリは開くときに 1 回だけ読む（初期チェックと「変わったか」の基準を同じ値にする）。
+    // The registry is read only once, when opening (so that the initial check and the baseline for
+    // "did it change" are the same value).
     let registered_at_open = registrar.is_registered();
     let register_check = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
@@ -277,8 +286,9 @@ pub fn create_with(
         .id(ID_STARTUP_HOTKEY_LABEL)
         .build()?;
 
-    // `msctls_hotkey32` は `InitCommonControlsEx` で明示的に登録しないと生成に失敗する
-    // （`ICC_LISTVIEW_CLASSES` 等とは別枠。#1441 の hotkey コントロールで新規に使う）。
+    // `msctls_hotkey32` fails to be created unless it is explicitly registered with
+    // `InitCommonControlsEx` (a separate slot from `ICC_LISTVIEW_CLASSES` and the like; it is used
+    // newly by the hotkey control of #1441).
     unsafe {
         let icce = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -293,8 +303,9 @@ pub fn create_with(
         .id(ID_STARTUP_HOTKEY)
         .build()?;
     unsafe {
-        // 修飾なし・Shift 単独は不可にし、押されたら `Ctrl+Alt` へ置き換える
-        // （`[keybindings]` と同じ「修飾キーが 1 つ以上」の制約を入力の時点でも示す）。
+        // No modifier and Shift alone are disallowed, and when pressed they are replaced with
+        // `Ctrl+Alt` (this shows, at the point of input too, the same "at least one modifier key"
+        // constraint as `[keybindings]`).
         SendMessageW(
             hotkey,
             HKM_SETRULES,
@@ -328,8 +339,9 @@ pub fn create_with(
         .id(ID_STARTUP_HOTKEY_STATUS)
         .build()?;
 
-    // 初期選択は `startup_location()` から引く。**未設定・未知の値・行き先の無い
-    // `"folder"` はすべて「復元」側**で、その倒し方はアクセサ 1 か所が持つ。
+    // The initial selection is looked up from `startup_location()`. **Unset, an unknown value and
+    // a `"folder"` with no destination all fall to the "Restore the previous session" side**, and
+    // how they fall is held in one place, the accessor.
     let selected = match config.startup_location() {
         StartupLocation::Restore => ID_STARTUP_RADIO_RESTORE,
         StartupLocation::Folder(_) => ID_STARTUP_RADIO_FOLDER,
@@ -372,10 +384,10 @@ pub fn create_with(
 }
 
 impl StartupPanel {
-    /// `ROWS` と 1:1 で対応する、生成順のコントロール。
+    /// The controls in creation order, in 1:1 correspondence with `ROWS`.
     ///
-    /// 長さを `ROWS` と同じに固定してあるので、行を足して片方だけ直すとコンパイルが
-    /// 通らない（`zip` で組むと末尾が黙って落ちる）。
+    /// The length is fixed to be the same as `ROWS`, so adding a row and fixing only one of them
+    /// does not compile (with a `zip`, the tail would silently be dropped).
     fn controls_in_row_order(&self) -> [HWND; ROWS.len()] {
         [
             self.label,
@@ -398,7 +410,8 @@ impl StartupPanel {
         r == BST_CHECKED
     }
 
-    /// hotkey コントロールの現在値を読み、ステータスラベルの文言を検証結果へ差し替える。
+    /// Reads the current value of the hotkey control and replaces the text of the status label
+    /// with the result of the validation.
     fn refresh_hotkey_status(&self) {
         let word = unsafe {
             SendMessageW(self.hotkey, HKM_GETHOTKEY, Some(WPARAM(0)), Some(LPARAM(0))).0 as u16
@@ -413,8 +426,9 @@ impl StartupPanel {
     }
 }
 
-/// hotkey コントロールの語（`HKM_GETHOTKEY` の戻り値）から、ステータスラベルへ出す文言を決める
-/// 純粋関数。未入力・検証を通る chord は通常の説明文、検証に落ちる chord は理由別の警告文。
+/// A pure function that decides the text to put in the status label from the word of the hotkey
+/// control (the return value of `HKM_GETHOTKEY`). No input and a chord that passes the validation
+/// get the ordinary explanation, and a chord that fails the validation gets a warning by reason.
 fn hotkey_status_text(word: u16) -> String {
     match from_hotkey_control(word) {
         None => crate::fl!("settings-startup-hotkey-note"),
@@ -426,7 +440,8 @@ fn hotkey_status_text(word: u16) -> String {
             Err(HotkeyRejection::Reserved) => {
                 crate::fl!("settings-startup-hotkey-invalid-reserved")
             }
-            // hotkey コントロールは config に書けないキー（テンキー・OEM 記号）も受ける。
+            // The hotkey control also accepts keys that cannot be written to the config (numpad,
+            // OEM symbols).
             Err(HotkeyRejection::Unparsable(_)) => {
                 crate::fl!("settings-startup-hotkey-invalid-key")
             }
@@ -440,8 +455,9 @@ impl SettingsPanel for StartupPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // **既定側（復元）も明示的に書き出す。** 書かないと、固定フォルダーから戻したときに
-        // 旧値が残り、切り替えたつもりが効かない（#1261 / #1712 と同じ理由）。
+        // **The default side (restore) is also written out explicitly.** If it were not, the old
+        // value would remain when going back from the fixed folder, and a switch that was meant to
+        // take effect would not (the same reason as #1261 / #1712).
         config.window.startup_location = Some(
             if Self::is_checked(self.home) {
                 STARTUP_LOCATION_HOME
@@ -452,12 +468,14 @@ impl SettingsPanel for StartupPanel {
             }
             .to_string(),
         );
-        // 入力欄は**モードに関わらず**書き出す。復元やホームへ切り替えたときに消してしまうと、
-        // 固定フォルダーへ戻すたびに指定し直しになる（`startup_location()` はモードが
-        // `"folder"` でなければこの値を見ないので、残っていても効かない）。
+        // The input field is written out **regardless of the mode**. If it were erased when
+        // switching to restore or Home, the folder would have to be specified again every time the
+        // user went back to the fixed folder (`startup_location()` does not look at this value
+        // unless the mode is `"folder"`, so it has no effect even if it remains).
         config.window.startup_folder = Some(read_edit(self.folder_edit));
 
-        // **既定側（オフ）も明示的に書く**（上の起動場所と同じ理由）。
+        // **The default side (off) is also written explicitly** (the same reason as the startup
+        // location above).
         let resident = config.resident.get_or_insert_with(Default::default);
         resident.tray = Some(Self::is_checked(self.tray_check));
 
@@ -468,15 +486,17 @@ impl SettingsPanel for StartupPanel {
             .filter(|&chord| validate_global_hotkey(chord).is_ok())
             .map(format_chord);
 
-        // スタートアップ登録。**チェック済みなら毎回**今の exe のパスで書き直す——
-        // `is_registered` は値の有無しか見ないので、exe を移した（ポータブル運用・ビルドの
-        // 置き場所の変更）後の古いパスは書き直さない限り残り、サインイン時に何も起きない
-        // のにパネルは「登録済み」を示し続ける。書き込みは HKCU の自アプリ値 1 個で安価。
-        // 外したときは、開いたときに登録されていた場合だけ消す（元から無ければ触らない）。
+        // The startup registration. **Whenever it is checked**, it is rewritten with the path of
+        // the current exe — `is_registered` looks only at whether a value exists, so after the exe
+        // was moved (portable operation, a change of the build location) the old path remains
+        // unless it is rewritten, and nothing happens at sign-in while the panel keeps showing
+        // "registered". The write is a single value of this app under HKCU and is cheap. When it is
+        // cleared, the value is removed only if it was registered when the panel was opened (if
+        // there was none to begin with, it is not touched).
         let checked = Self::is_checked(self.register_check);
         let write = checked || self.registered_at_open;
         if write && let Err(e) = self.registrar.set_registered(checked) {
-            log::error!("スタートアップ登録の変更に失敗しました: {e}");
+            log::error!("Failed to change the startup registration: {e}");
             DialogHelper::show_error_message(
                 self.container,
                 &crate::fl!("dialog-settings-title"),
@@ -488,7 +508,7 @@ impl SettingsPanel for StartupPanel {
     fn reposition(&self, dpi: u32) {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
         unsafe {
-            // 座標は `create` と同じ表（`ROWS`）から引く。
+            // The coordinates come from the same table as `create` (`ROWS`).
             for (hwnd, r) in self.controls_in_row_order().into_iter().zip(ROWS) {
                 let _ = SetWindowPos(
                     hwnd,
@@ -523,9 +543,10 @@ impl SettingsPanel for StartupPanel {
                 }
                 true
             }
-            // ラジオを押すたびに引き直す。押されたラジオの id で決め打ちにすると、
-            // キーボードで群を移った場合（`WM_COMMAND` は来るが押下の意味が違う）に
-            // 実際のチェック状態とずれる。
+            // Looked up again each time a radio is pressed. If it were hard-wired by the id of the
+            // radio that was pressed, it would drift from the actual check state when the group is
+            // moved through with the keyboard (`WM_COMMAND` arrives but the press means something
+            // different).
             ID_STARTUP_RADIO_RESTORE | ID_STARTUP_RADIO_FOLDER | ID_STARTUP_RADIO_HOME => {
                 set_folder_controls_enabled(
                     self.folder_edit,
@@ -543,10 +564,11 @@ impl SettingsPanel for StartupPanel {
     }
 }
 
-/// 固定フォルダーの入力欄と「参照…」の有効/無効を、そのモードが選ばれているかに揃える。
+/// Aligns the enabled/disabled state of the fixed folder's input field and "Browse..." with
+/// whether that mode is selected.
 ///
-/// `create` と `on_command` の両方から呼ぶ。片方だけにすると「開いた直後だけ噛み合っていない」
-/// （あるいはその逆）になる。
+/// It is called from both `create` and `on_command`. With only one of them, it would be "out of
+/// step only right after opening" (or the reverse).
 fn set_folder_controls_enabled(folder_edit: HWND, browse: HWND, enabled: bool) {
     unsafe {
         let _ = EnableWindow(folder_edit, enabled);
@@ -554,7 +576,7 @@ fn set_folder_controls_enabled(folder_edit: HWND, browse: HWND, enabled: bool) {
     }
 }
 
-/// 入力欄の現在値（前後の空白を落とす）。
+/// The current value of an input field (leading and trailing spaces dropped).
 fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -601,7 +623,7 @@ mod tests {
         }
     }
 
-    /// スタートアップ登録の書き手を記録するだけの、テスト専用の `StartupRegistrar`。
+    /// A test-only `StartupRegistrar` that only records the writer of the startup registration.
     struct RecordingRegistrar {
         registered: Cell<bool>,
         calls: RefCell<Vec<bool>>,
@@ -628,9 +650,9 @@ mod tests {
         }
     }
 
-    /// `RecordingRegistrar` を `create_with` へ渡せる `Box<dyn StartupRegistrar>` にする。
-    /// `Rc` はテスト側からも同じインスタンスを読むための共有で、`Box` は `create_with` の
-    /// シグネチャが要求する所有権の形。
+    /// Makes `RecordingRegistrar` into a `Box<dyn StartupRegistrar>` that can be passed to
+    /// `create_with`. The `Rc` is shared so that the test side can read the same instance too, and
+    /// the `Box` is the form of ownership that the signature of `create_with` requires.
     struct SharedRegistrar(Rc<RecordingRegistrar>);
 
     impl StartupRegistrar for SharedRegistrar {
@@ -647,11 +669,13 @@ mod tests {
         Box::new(SharedRegistrar(Rc::clone(registrar)))
     }
 
-    /// 行が重ならず、生成順どおりに上から下へ積まれ、パネルの中に収まること（#1505 と同型）。
+    /// The rows do not overlap, are stacked from top to bottom in creation order, and fit inside
+    /// the panel (the same type as #1505).
     ///
-    /// 生成順はそのまま Tab 順（メインループに `IsDialogMessage` が無く、順序は z オーダー）
-    /// なので、**y が単調増加でないと Tab が画面を上下に飛ぶ**。件数を `STARTUP_IDS` と
-    /// 突き合わせるので、コントロールを足して `ROWS` へ載せ忘れても落ちる。
+    /// The creation order is the Tab order as it is (the main loop has no `IsDialogMessage`, and
+    /// the order is the z order), so **unless y increases monotonically, Tab jumps up and down the
+    /// screen**. The count is matched against `STARTUP_IDS`, so it also fails if a control is added
+    /// and forgotten in `ROWS`.
     #[test]
     fn the_rows_stack_without_overlapping_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
@@ -659,45 +683,50 @@ mod tests {
         assert_eq!(
             ROWS.len(),
             STARTUP_IDS.len(),
-            "行の表とフォント適用の対象が食い違っている（コントロールを足して片方へ載せ忘れた）"
+            "the row table and the font targets disagree (a control was added to only one)"
         );
 
         let mut previous_bottom = 0;
         for (index, &(x, y, width, height)) in ROWS.iter().enumerate() {
-            assert!(x >= 16, "行 {index}: 左端がパネルの余白より内側");
-            assert!(width > 0 && height > 0, "行 {index}: 大きさが 0");
-            // 入力欄と「参照…」は同じ行に並ぶので、下端が同じ行だけ重なりを許す。
+            assert!(x >= 16, "row {index}: left edge inside the panel margin");
+            assert!(width > 0 && height > 0, "row {index}: size is 0");
+            // The input field and "Browse..." sit on the same row, so overlap is allowed only for
+            // a row whose bottom edge is the same.
             assert!(
                 y >= previous_bottom || y + height == previous_bottom,
-                "行 {index}: y={y} が直前の行の下端 {previous_bottom} と重なる（生成順＝Tab 順\
-                 なので、差し込んだら以降を下げること）"
+                "row {index}: y={y} overlaps the bottom edge {previous_bottom} of the previous row \
+                 (creation order = Tab order, so when inserting, move the rest down)"
             );
             previous_bottom = previous_bottom.max(y + height);
         }
         assert!(
             previous_bottom <= BUTTON_AREA_TOP,
-            "最下端 {previous_bottom} がパネルの高さ {BUTTON_AREA_TOP} を超えている"
+            "the bottom edge {previous_bottom} exceeds the panel height {BUTTON_AREA_TOP}"
         );
     }
 
-    /// 入力欄と「参照…」が横に並び、重ならないこと（`ROWS` の縦の検査だけでは見えない）。
+    /// The input field and "Browse..." sit side by side and do not overlap (the vertical check of
+    /// `ROWS` alone does not show this).
     #[test]
     fn the_folder_edit_and_browse_button_sit_side_by_side() {
-        assert_eq!(ROW_FOLDER_EDIT.1, ROW_BROWSE.1, "同じ行に並ぶ");
+        assert_eq!(ROW_FOLDER_EDIT.1, ROW_BROWSE.1, "they sit on the same row");
         assert!(
             ROW_FOLDER_EDIT.0 + ROW_FOLDER_EDIT.2 <= ROW_BROWSE.0,
-            "入力欄がボタンへ食い込んでいる"
+            "the input field cuts into the button"
         );
     }
 
-    /// #1681 / #1697: ラジオが 1 つの群を作り、Tab は群をまたいで次のコントロールへ進む。
+    /// #1681 / #1697: The radios form one group, and Tab goes across the group to the next
+    /// control.
     ///
-    /// 測るのは `IsDialogMessageW` が Tab / 矢印キーの行き先を決めるのに使うのと同じ 2 関数。
-    /// **入力欄をラジオの間へ挟むと群が切れる**ので、「ホーム」まで矢印で辿れることを見る。
+    /// What it measures is the same two functions that `IsDialogMessageW` uses to decide where Tab
+    /// and the arrow keys go. **Putting the input field between the radios cuts the group**, so it
+    /// checks that "Open Home" can be reached with the arrow keys.
     #[test]
     fn the_startup_radios_form_one_group_reachable_by_tab() {
         let host = PanelHost::visible();
-        // 固定フォルダーで開く（入力欄が有効でないと `GetNextDlgTabItem` が飛ばす）。
+        // Open with the fixed folder (`GetNextDlgTabItem` skips the input field unless it is
+        // enabled).
         create_with(
             host.container(),
             HFONT::default(),
@@ -705,46 +734,47 @@ mod tests {
             &config_with(Some(STARTUP_LOCATION_FOLDER), Some("D:\\work")),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         let restore = host.control(ID_STARTUP_RADIO_RESTORE);
         let folder = host.control(ID_STARTUP_RADIO_FOLDER);
         let home = host.control(ID_STARTUP_RADIO_HOME);
         let edit = host.control(ID_STARTUP_FOLDER_EDIT);
 
-        // Tab が止まるのは**選ばれているラジオ**。`BM_SETCHECK` は自動ラジオの `WS_TABSTOP`
-        // を選択側へ移すので、群の先頭（復元）ではなく現在の選択（固定フォルダー）へ届く。
+        // Tab stops at **the selected radio**. `BM_SETCHECK` moves the `WS_TABSTOP` of an auto
+        // radio to the selected one, so it arrives at the current selection (the fixed folder),
+        // not at the head of the group (restore).
         assert_eq!(
             host.next_tab_item(host.start()),
             folder,
-            "パネルのラジオ群へ Tab が届かない"
+            "Tab does not reach the panel's radio group"
         );
         assert_eq!(
             host.next_tab_item(folder),
             edit,
-            "Tab はラジオ群をまたいで入力欄へ進む（群の残りは飛ばす）"
+            "Tab goes across the radio group to the input field (the rest of the group is skipped)"
         );
 
         assert_eq!(
             host.next_group_item(restore),
             folder,
-            "矢印で 2 つ目へ移らない"
+            "the arrow key does not move to the second one"
         );
         assert_eq!(
             host.next_group_item(folder),
             home,
-            "矢印で 3 つ目へ移らない（入力欄が群を切っている）"
+            "the arrow key does not move to the third one (the input field cuts the group)"
         );
         assert_eq!(
             host.next_group_item(home),
             restore,
-            "群の末尾から先頭へ折り返さない（入力欄まで伸びている）"
+            "does not wrap from the end of the group to the start (it extends to the input field)"
         );
     }
 
-    /// 復元・ホームで開いたときは、無効化した入力欄と「参照…」を Tab が飛ばす
-    /// （`GetNextDlgTabItem` は無効なコントロールに止まらない）。効かない欄でキャレットが
-    /// 止まらないので、無効化はキーボード操作の側でも正しく働く。
+    /// When opened with restore or Home, Tab skips the disabled input field and "Browse..."
+    /// (`GetNextDlgTabItem` does not stop on a disabled control). The caret does not stop on a
+    /// field that has no effect, so the disabling also works correctly for keyboard operation.
     #[test]
     fn tab_skips_the_folder_controls_while_they_are_disabled() {
         let host = PanelHost::visible();
@@ -755,14 +785,15 @@ mod tests {
             &Config::default(),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         let next = host.next_tab_item(host.control(ID_STARTUP_RADIO_RESTORE));
         assert_ne!(next, host.control(ID_STARTUP_FOLDER_EDIT));
         assert_ne!(next, host.control(ID_STARTUP_BTN_BROWSE));
     }
 
-    /// 未設定の config は「前回のセッションを復元」で開き、固定フォルダーの入力欄は無効。
+    /// An unset config opens on "Restore the previous session", and the input field of the fixed
+    /// folder is disabled.
     #[test]
     fn an_unset_config_opens_on_restore_with_the_folder_controls_disabled() {
         let host = PanelHost::visible();
@@ -773,7 +804,7 @@ mod tests {
             &Config::default(),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         assert!(StartupPanel::is_checked(
             host.control(ID_STARTUP_RADIO_RESTORE)
@@ -786,12 +817,13 @@ mod tests {
         ));
         assert!(
             !unsafe { IsWindowEnabled(host.control(ID_STARTUP_FOLDER_EDIT)) }.as_bool(),
-            "復元モードで固定フォルダーの入力欄が有効になっている"
+            "the fixed folder's input field is enabled in restore mode"
         );
         assert!(!unsafe { IsWindowEnabled(host.control(ID_STARTUP_BTN_BROWSE)) }.as_bool());
     }
 
-    /// 保存済みのモードでラジオの初期選択が決まり、固定フォルダーのときだけ入力欄が有効。
+    /// The saved mode decides the initial selection of the radios, and the input field is enabled
+    /// only for the fixed folder.
     #[test]
     fn the_saved_mode_decides_the_initial_selection() {
         let cases = [
@@ -808,7 +840,7 @@ mod tests {
                 &config_with(Some(location), Some("D:\\work")),
                 boxed(&RecordingRegistrar::new(false)),
             )
-            .expect("起動パネルを作れない");
+            .expect("cannot create the startup panel");
 
             for id in [
                 ID_STARTUP_RADIO_RESTORE,
@@ -818,19 +850,20 @@ mod tests {
                 assert_eq!(
                     StartupPanel::is_checked(host.control(id)),
                     id == expected,
-                    "{location}: id={id} の選択状態"
+                    "{location}: selection state of id={id}"
                 );
             }
             assert_eq!(
                 unsafe { IsWindowEnabled(host.control(ID_STARTUP_FOLDER_EDIT)) }.as_bool(),
                 folder_enabled,
-                "{location}: 入力欄の有効状態"
+                "{location}: enabled state of the input field"
             );
         }
     }
 
-    /// 「固定フォルダー」なのに行き先が空の config は、**復元側**を選んで開く。
-    /// アクセサ（`startup_location()`）の倒し方と画面が食い違わないことを見る。
+    /// A config that is "Open a fixed folder" but has an empty destination opens with **the restore
+    /// side** selected. This checks that the screen does not disagree with how the accessor
+    /// (`startup_location()`) falls.
     #[test]
     fn a_folder_mode_without_a_destination_opens_on_restore() {
         let host = PanelHost::visible();
@@ -841,7 +874,7 @@ mod tests {
             &config_with(Some(STARTUP_LOCATION_FOLDER), Some("   ")),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         assert!(StartupPanel::is_checked(
             host.control(ID_STARTUP_RADIO_RESTORE)
@@ -851,7 +884,8 @@ mod tests {
         ));
     }
 
-    /// ラジオを押すと入力欄の有効/無効が追随する（`on_command` の配線）。
+    /// Pressing a radio makes the enabled/disabled state of the input field follow (the wiring of
+    /// `on_command`).
     #[test]
     fn switching_the_mode_toggles_the_folder_controls() {
         let host = PanelHost::visible();
@@ -862,14 +896,14 @@ mod tests {
             &Config::default(),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         let folder = host.control(ID_STARTUP_RADIO_FOLDER);
         let restore = host.control(ID_STARTUP_RADIO_RESTORE);
         let edit = host.control(ID_STARTUP_FOLDER_EDIT);
 
-        // `BS_AUTORADIOBUTTON` の自動選択はユーザー入力でしか起きないので、押下と同じ状態を
-        // 直接作ってから通知だけを流す。
+        // The automatic selection of `BS_AUTORADIOBUTTON` happens only on user input, so the same
+        // state as a press is created directly, and then only the notification is sent.
         unsafe {
             SendMessageW(
                 folder,
@@ -887,7 +921,7 @@ mod tests {
         assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_FOLDER, BN_CLICKED));
         assert!(
             unsafe { IsWindowEnabled(edit) }.as_bool(),
-            "固定フォルダーを選んでも入力欄が無効のまま"
+            "the input field stays disabled even after choosing the fixed folder"
         );
 
         unsafe {
@@ -907,12 +941,13 @@ mod tests {
         assert!(panel.on_command(host.container(), ID_STARTUP_RADIO_RESTORE, BN_CLICKED));
         assert!(
             !unsafe { IsWindowEnabled(edit) }.as_bool(),
-            "復元へ戻しても入力欄が有効のまま"
+            "the input field stays enabled even after going back to restore"
         );
     }
 
-    /// OK 時は**選んだモードを必ず書き出す**。既定側を書かないと、固定フォルダーから
-    /// 復元へ戻したときに旧値が残って切り替えが効かない（#1261 / #1712 と同じ形）。
+    /// On OK, **the selected mode is always written out**. If the default side were not written,
+    /// the old value would remain when going back from the fixed folder to restore and the switch
+    /// would have no effect (the same form as #1261 / #1712).
     #[test]
     fn writing_back_always_records_the_selected_mode() {
         let host = PanelHost::visible();
@@ -923,9 +958,9 @@ mod tests {
             &config_with(Some(STARTUP_LOCATION_FOLDER), Some("D:\\work")),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
-        // 固定フォルダーのまま書き出す。
+        // Write out with the fixed folder as it is.
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert_eq!(
@@ -933,7 +968,8 @@ mod tests {
             StartupLocation::Folder("D:\\work")
         );
 
-        // 復元へ戻すと、綴りも「復元」に置き換わる（キーが消えるのではない）。
+        // Going back to restore replaces the spelling with "restore" too (the key does not
+        // disappear).
         unsafe {
             SendMessageW(
                 host.control(ID_STARTUP_RADIO_FOLDER),
@@ -955,11 +991,13 @@ mod tests {
             Some(STARTUP_LOCATION_RESTORE)
         );
         assert_eq!(config.startup_location(), StartupLocation::Restore);
-        // 行き先は消さない。復元・ホームへ寄り道しても、戻したときに指定し直しにならない。
+        // The destination is not erased. Even after a detour to restore or Home, it does not have
+        // to be specified again when going back.
         assert_eq!(config.window.startup_folder.as_deref(), Some("D:\\work"));
     }
 
-    /// 未設定の config・未登録のレジストラで開くと、常駐運用の 3 欄はすべてオフ。
+    /// Opened with an unset config and an unregistered registrar, all three fields of resident
+    /// operation are off.
     #[test]
     fn an_unset_config_leaves_resident_controls_off() {
         crate::tests::i18n::init_i18n();
@@ -971,7 +1009,7 @@ mod tests {
             &Config::default(),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         assert!(!StartupPanel::is_checked(
             host.control(ID_STARTUP_REGISTER_CHECK)
@@ -988,14 +1026,14 @@ mod tests {
             )
             .0
         };
-        assert_eq!(word, 0, "未入力のはずの hotkey コントロール");
+        assert_eq!(word, 0, "the hotkey control that should be empty");
         assert_eq!(
             read_edit(host.control(ID_STARTUP_HOTKEY_STATUS)),
             crate::fl!("settings-startup-hotkey-note")
         );
     }
 
-    /// 保存済みの `[resident]` の値でチェックボックスと hotkey コントロールが初期化される。
+    /// The check boxes and the hotkey control are initialized from the saved `[resident]` values.
     #[test]
     fn saved_resident_values_seed_the_controls() {
         let host = PanelHost::visible();
@@ -1006,7 +1044,7 @@ mod tests {
             &config_with_resident(Some(true), Some("Ctrl+Alt+F12")),
             boxed(&RecordingRegistrar::new(true)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         assert!(StartupPanel::is_checked(
             host.control(ID_STARTUP_REGISTER_CHECK)
@@ -1024,17 +1062,18 @@ mod tests {
             )
             .0 as u16
         };
-        assert_eq!(word & 0xFF, VK_F12.0, "下位バイトは仮想キー");
+        assert_eq!(word & 0xFF, VK_F12.0, "the low byte is the virtual key");
         let flags = (word >> 8) as u32;
         assert_eq!(
             flags & (HOTKEYF_CONTROL | HOTKEYF_ALT),
             HOTKEYF_CONTROL | HOTKEYF_ALT,
-            "上位バイトに Ctrl / Alt が立つ"
+            "Ctrl / Alt are set in the high byte"
         );
     }
 
-    /// トレイのチェックと hotkey コントロールの値が `write_to_config` で書き戻される。
-    /// トレイを off に戻して書くと `resident.tray == Some(false)`（キーが消えるのではない）。
+    /// The tray check and the value of the hotkey control are written back by `write_to_config`.
+    /// Writing after setting the tray back to off gives `resident.tray == Some(false)` (the key
+    /// does not disappear).
     #[test]
     fn writing_back_records_tray_and_hotkey() {
         let host = PanelHost::visible();
@@ -1045,7 +1084,7 @@ mod tests {
             &Config::default(),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
         unsafe {
             SendMessageW(
@@ -1089,11 +1128,12 @@ mod tests {
         assert_eq!(
             config.resident.as_ref().and_then(|r| r.tray),
             Some(false),
-            "off に戻したら resident.tray がキーごと消えるのではなく Some(false) になる"
+            "after going back to off, resident.tray becomes Some(false), not removed with its key"
         );
     }
 
-    /// 検証を通らない chord は書き出さず（`None`）、ステータスラベルが理由別の文言へ変わる。
+    /// A chord that fails the validation is not written out (`None`), and the status label changes
+    /// to the text for that reason.
     #[test]
     fn an_invalid_hotkey_is_dropped_and_reported() {
         crate::tests::i18n::init_i18n();
@@ -1105,9 +1145,10 @@ mod tests {
             &Config::default(),
             boxed(&RecordingRegistrar::new(false)),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
-        // `Ctrl`+英字は既定では予約でない（#2585）ので、予約の代表は `Ctrl+Shift`+英字（逆方向サーチ）。
+        // `Ctrl`+letter is not reserved by default (#2585), so the representative of a reserved
+        // chord is `Ctrl+Shift`+letter (reverse search).
         let ctrl_shift_e = Chord {
             key: VK_E.0,
             ctrl: true,
@@ -1153,8 +1194,9 @@ mod tests {
         );
     }
 
-    /// スタートアップ登録は、チェック済みなら毎回書き直し（exe の移動に追随）、外したときは
-    /// 開いたときに登録されていた場合だけ消す。元から無くて外れたままなら触らない。
+    /// The startup registration is rewritten every time while checked (following a move of the
+    /// exe), and when cleared it is removed only if it was registered when opened. If it was absent
+    /// to begin with and stays cleared, it is not touched.
     #[test]
     fn writing_back_rewrites_the_run_value_while_checked_and_removes_it_when_unchecked() {
         let host = PanelHost::visible();
@@ -1166,14 +1208,14 @@ mod tests {
             &Config::default(),
             boxed(&registrar),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
 
-        // 未登録のまま書く → 呼ばれない。
+        // Write while unregistered -> not called.
         let mut config = Config::default();
         panel.write_to_config(&mut config);
         assert!(registrar.calls.borrow().is_empty());
 
-        // チェックして書く → true で 1 回呼ばれる。
+        // Check and write -> called once with true.
         unsafe {
             SendMessageW(
                 host.control(ID_STARTUP_REGISTER_CHECK),
@@ -1184,11 +1226,12 @@ mod tests {
         }
         panel.write_to_config(&mut config);
         assert_eq!(*registrar.calls.borrow(), vec![true]);
-        // もう一度 OK → チェック済みなので**また**書く（古いパスを残さない）。
+        // OK once more -> it is checked, so it writes **again** (an old path is not left).
         panel.write_to_config(&mut config);
         assert_eq!(*registrar.calls.borrow(), vec![true, true]);
 
-        // 登録済みで開いてチェックを外さず書く → 今のパスで書き直す。外して書く → 消す。
+        // Open while registered and write without clearing the check -> rewrite with the current
+        // path. Clear and write -> remove.
         let host2 = PanelHost::visible();
         let registrar2 = RecordingRegistrar::new(true);
         let panel2 = create_with(
@@ -1198,7 +1241,7 @@ mod tests {
             &Config::default(),
             boxed(&registrar2),
         )
-        .expect("起動パネルを作れない");
+        .expect("cannot create the startup panel");
         let mut config2 = Config::default();
         panel2.write_to_config(&mut config2);
         assert_eq!(*registrar2.calls.borrow(), vec![true]);
@@ -1215,7 +1258,7 @@ mod tests {
         assert!(!registrar2.is_registered());
     }
 
-    /// `hotkey_status_text` は純粋関数として、語だけから文言を決める。
+    /// `hotkey_status_text` is a pure function and decides the text from the word alone.
     #[test]
     fn hotkey_status_text_follows_validation() {
         crate::tests::i18n::init_i18n();
@@ -1224,7 +1267,8 @@ mod tests {
             crate::fl!("settings-startup-hotkey-note")
         );
 
-        // `Ctrl`+英字は既定では予約でない（#2585）ので、予約の代表は `Ctrl+Shift`+英字（逆方向サーチ）。
+        // `Ctrl`+letter is not reserved by default (#2585), so the representative of a reserved
+        // chord is `Ctrl+Shift`+letter (reverse search).
         let ctrl_shift_e = Chord {
             key: VK_E.0,
             ctrl: true,
@@ -1258,7 +1302,7 @@ mod tests {
             crate::fl!("settings-startup-hotkey-note")
         );
 
-        // hotkey コントロールが受けても config に書けないキー（テンキー）。
+        // A key that the hotkey control accepts but that cannot be written to the config (numpad).
         let ctrl_alt_numpad0 = Chord {
             key: windows::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD0.0,
             ctrl: true,

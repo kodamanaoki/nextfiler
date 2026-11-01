@@ -7,29 +7,32 @@ use windows::core::PCWSTR;
 
 use super::dialog_helper::scale_to_dpi;
 
-/// 選択して使う LISTBOX のスタイル（`LBS_NOSEL` の読ませるだけの一覧とは別）。
+/// Style of a LISTBOX used for selecting (distinct from the read-only list of `LBS_NOSEL`).
 ///
-/// **値を手で書かない。** `LBS_NOTIFY` が無い LISTBOX は選択が変わっても `LBN_SELCHANGE` を
-/// 親へ送らず、`WM_COMMAND` は「フォーカスが入った／外れた」（`LBN_SETFOCUS` /
-/// `LBN_KILLFOCUS`）しか届かない。#1946 の時点では 7 か所すべてが
-/// `WINDOW_STYLE(0x0100) // LBS_NOTIFY` と書いていたが、`LBS_NOTIFY` は `0x0001` で、
-/// `0x0100` は `LBS_NOINTEGRALHEIGHT` だった——**選択の通知は 1 つも出ていなかった**。
-/// それでも「行を選ぶと編集欄に載る」が動いて見えたのは、フォーカスが一覧へ入るときの
-/// `LBN_SETFOCUS` を id だけの分岐が拾っていたからで、**それ自体が #1946 の「編集中の欄が
-/// 選択行の値へ戻る」症状の実体**だった。id だけで分岐していると、通知が 1 つも来ていない
-/// ことに気付けない。
+/// **Do not write the value by hand.** A LISTBOX without `LBS_NOTIFY` does not send
+/// `LBN_SELCHANGE` to its parent when the selection changes, and `WM_COMMAND` only brings "focus
+/// entered / left" (`LBN_SETFOCUS` / `LBN_KILLFOCUS`). At the time of #1946 all 7 places wrote
+/// `WINDOW_STYLE(0x0100) // LBS_NOTIFY`, but `LBS_NOTIFY` is `0x0001` and `0x0100` is
+/// `LBS_NOINTEGRALHEIGHT` — **not a single selection notification was being sent**. Even so,
+/// "selecting a row puts it in the edit field" appeared to work, because a branch on the id alone
+/// picked up the `LBN_SETFOCUS` sent when the focus enters the list, and **that was itself the
+/// substance of #1946's symptom, "the field being edited reverts to the value of the selected
+/// row"**. Branching on the id alone makes it impossible to notice that no notification arrives at
+/// all.
 ///
-/// `LBS_NOINTEGRALHEIGHT` は**残す**。落とすと Win32 が高さを行数の倍数へ丸めるので、
-/// `LIST_H` を前提に組んである各ダイアログのレイアウト定数とずれる。
+/// `LBS_NOINTEGRALHEIGHT` is **kept**. If it is dropped, Win32 rounds the height to a multiple of
+/// the row count, which drifts from the layout constants of each dialog that are built on
+/// `LIST_H`.
 pub const LIST_BOX_SELECTABLE: WINDOW_STYLE =
     WINDOW_STYLE(LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32);
 
-/// Tab 巡回に入るべきコントロールのクラス名（小文字）。
+/// Class names (lowercase) of the controls that should take part in the Tab cycle.
 ///
-/// `IsDialogMessageW`（`DialogHelper::run_modal_loop`）の巡回は `GetNextDlgTabItem` が拾う
-/// もの＝ `WS_TABSTOP` を持つコントロールだけを対象にする。ここに載るクラスは
-/// [`ControlBuilder::build`] が `WS_TABSTOP` を自動で付けるので、**付け忘れが起こらない**。
-/// 巡回へ入れたくないものは [`ControlBuilder::no_tab_stop`] で理由つきに外す（#1682）。
+/// The cycling of `IsDialogMessageW` (`DialogHelper::run_modal_loop`) only covers what
+/// `GetNextDlgTabItem` picks up, i.e. the controls that have `WS_TABSTOP`. A class listed here gets
+/// `WS_TABSTOP` automatically from [`ControlBuilder::build`], so **forgetting to add it cannot
+/// happen**. What should stay out of the cycle is removed with a reason through
+/// [`ControlBuilder::no_tab_stop`] (#1682).
 const TAB_STOP_CLASSES: [&str; 8] = [
     "button",
     "edit",
@@ -38,66 +41,74 @@ const TAB_STOP_CLASSES: [&str; 8] = [
     "syslistview32",   // WC_LISTVIEWW
     "systreeview32",   // WC_TREEVIEWW
     "msctls_updown32", // UPDOWN_CLASS
-    "msctls_hotkey32", // HOTKEY_CLASSW（#1441 のグローバルホットキー欄）
+    "msctls_hotkey32", // HOTKEY_CLASSW (the global hotkey field of #1441)
 ];
 
-/// 対話コントロールを Tab 巡回から外す理由。
+/// Why an interactive control is taken out of the Tab cycle.
 ///
-/// 外すこと自体は正しい場合があるが、**黙って外れる**のが #1665 / #1682 の事故だった。
-/// 理由を型で選ばせて、意図と付け忘れを読み分けられるようにする。
+/// Taking it out is sometimes right, but **being removed silently** was the accident of #1665 /
+/// #1682. The reason is chosen as a type so that intent can be told apart from a forgotten flag.
 ///
-/// ラジオ群の 2 番目以降はここではなく [`GroupMember::Radio`] で宣言する——Tab から外れるのは
-/// 「前の群に属する」ことの結果なので、宣言を 2 か所に割らない（#1625）。
+/// The second and later members of a radio group are declared with [`GroupMember::Radio`], not
+/// here — leaving the Tab cycle is a consequence of "belonging to the previous group", so the
+/// declaration is not split across two places (#1625).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoTabStop {
-    /// 選択できないリスト（`LBS_NOSEL` 等）。読ませるだけで操作対象ではない。
+    /// A list that cannot be selected (`LBS_NOSEL` and the like). It is only there to be read, not
+    /// something to operate.
     ReadOnlyList,
-    /// バディ（`UDS_AUTOBUDDY`）に従うスピナー。入力欄側が巡回に入っていれば足りる。
+    /// A spinner that follows its buddy (`UDS_AUTOBUDDY`). It is enough that the input field is in
+    /// the cycle.
     BuddySpinner,
-    /// 読ませるだけの読み取り専用テキスト（長い見出しをスクロールで読ませる複数行 EDIT）。
-    /// 操作対象ではなく、複数行 EDIT がフォーカスを持つと Enter / Esc を既定ボタンへ流さずに
-    /// 食いうるので巡回に入れない（スクロールはマウスで、全文は MSAA でも読める）。
+    /// Read-only text that is only there to be read (a multi-line EDIT that lets the user read a
+    /// long heading by scrolling). It is not something to operate, and a multi-line EDIT that has
+    /// the focus can swallow Enter / Esc instead of passing them to the default button, so it stays
+    /// out of the cycle (scrolling is by mouse, and the whole text can also be read through MSAA).
     ReadOnlyText,
 }
 
-/// 直前のコントロールが始めた群に属することの宣言（＝ `WS_GROUP` を付けない）。
+/// Declaration that a control belongs to the group started by the previous control (= `WS_GROUP`
+/// is not set).
 ///
-/// 矢印キーの巡回（`GetNextDlgGroupItem`）は「`WS_GROUP` を持つコントロールから次に
-/// `WS_GROUP` を持つコントロールまで」を 1 つの群として扱う。[`ControlBuilder::build`] は
-/// 既定で `WS_GROUP` を付ける（＝ 1 コントロール 1 群で、矢印キーはフォーカスを動かさない）
-/// ので、**続けたいときだけ**ここで理由を選ぶ。
+/// The arrow-key cycling (`GetNextDlgGroupItem`) treats "from a control with `WS_GROUP` to the
+/// next control with `WS_GROUP`" as one group. [`ControlBuilder::build`] sets `WS_GROUP` by default
+/// (= one control per group, and the arrow keys do not move the focus), so a reason is chosen here
+/// **only when the group should continue**.
 ///
-/// 既定を「閉じる」にしてあるのは #1697 の事故がどれも**閉じ忘れ**だったから——境界が無いと
-/// 群はコンテナを越えて伸び、設定パネルの末尾から下矢印で OK / キャンセル / カテゴリツリーへ
-/// 抜けていた。`GetNextDlgGroupItem` は Tab の `GetNextDlgTabItem` と違って `WS_TABSTOP` を
-/// 見ないので、ラベルや説明文（STATIC）も群の一員になる点も効いている。
+/// The default is "closed" because the accidents of #1697 were all **forgetting to close** — with
+/// no boundary the group extends across the container, and from the end of the settings panel the
+/// Down arrow escaped to OK / Cancel / the category tree. It also matters that
+/// `GetNextDlgGroupItem`, unlike the Tab counterpart `GetNextDlgTabItem`, does not look at
+/// `WS_TABSTOP`, so labels and descriptions (STATIC) are members of the group too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMember {
-    /// ラジオ群の 2 番目以降。Win32 の作法では群の先頭だけが `WS_GROUP | WS_TABSTOP` を持ち、
-    /// 群の中は矢印キーで移るので、**`WS_TABSTOP` も落ちる**（全員に付けると Tab がラジオの
-    /// 数だけ止まる）。
+    /// The second and later members of a radio group. By Win32 convention only the first of the
+    /// group has `WS_GROUP | WS_TABSTOP` and the arrow keys move within the group, so
+    /// **`WS_TABSTOP` is dropped too** (if everyone had it, Tab would stop as many times as there
+    /// are radios).
     Radio,
-    /// ボタン帯の 2 個目以降（OK の隣のキャンセルなど）。矢印キーで隣のボタンへ移れる
-    /// Win32 の作法を残すためのもので、Tab では 1 つずつ止まる（`WS_TABSTOP` は付いたまま）。
+    /// The second and later buttons of a button row (Cancel next to OK, and so on). This keeps the
+    /// Win32 convention that the arrow keys move to the neighboring button, and Tab stops at each
+    /// one (`WS_TABSTOP` stays set).
     Button,
 }
 
 impl GroupMember {
-    /// この群の一員が Tab 巡回にも入るか。
+    /// Whether a member of this group also takes part in the Tab cycle.
     fn keeps_tab_stop(self) -> bool {
         matches!(self, GroupMember::Button)
     }
 }
 
-/// DPI スケーリングを自動適用する Win32 コントロール生成ビルダー。
+/// A builder that creates Win32 controls and applies DPI scaling automatically.
 ///
-/// 座標・サイズは 96 DPI 基準の値を `rect()` で渡す（`build()` 内で自動スケール）。
-/// すでにスケール済みの値は `rect_raw()` で渡す。
+/// Pass coordinates and sizes at 96 DPI to `rect()` (they are scaled automatically in `build()`).
+/// Pass values that are already scaled to `rect_raw()`.
 ///
-/// `WS_TABSTOP` は [`style`](Self::style) では渡さない。クラスから自動で決まり
-/// （[`TAB_STOP_CLASSES`]）、外すときだけ [`no_tab_stop`](Self::no_tab_stop) を書く。
-/// `WS_GROUP` も同じで、既定で付き、続けるときだけ
-/// [`group_member`](Self::group_member) を書く。
+/// `WS_TABSTOP` is not passed through [`style`](Self::style). It is decided automatically from the
+/// class ([`TAB_STOP_CLASSES`]), and [`no_tab_stop`](Self::no_tab_stop) is written only to remove
+/// it. `WS_GROUP` is the same: it is set by default, and
+/// [`group_member`](Self::group_member) is written only to continue a group.
 pub struct ControlBuilder {
     parent: HWND,
     dpi: u32,
@@ -155,7 +166,7 @@ impl ControlBuilder {
         self
     }
 
-    /// 96 DPI 基準の座標・サイズを指定する（`build()` 内で DPI スケールを適用）
+    /// Specifies coordinates and sizes at 96 DPI (DPI scaling is applied in `build()`).
     pub fn rect(mut self, x: i32, y: i32, w: i32, h: i32) -> Self {
         self.x = x;
         self.y = y;
@@ -165,7 +176,7 @@ impl ControlBuilder {
         self
     }
 
-    /// すでにスケール済みの座標・サイズを指定する（DPI スケールを適用しない）
+    /// Specifies coordinates and sizes that are already scaled (DPI scaling is not applied).
     pub fn rect_raw(mut self, x: i32, y: i32, w: i32, h: i32) -> Self {
         self.x = x;
         self.y = y;
@@ -180,43 +191,48 @@ impl ControlBuilder {
         self
     }
 
-    /// このコントロールを Tab 巡回から外す（既定では [`TAB_STOP_CLASSES`] に載るクラスへ
-    /// `WS_TABSTOP` が付く）。理由を選ぶことで、意図的な離脱と付け忘れを読み分けられる。
+    /// Takes this control out of the Tab cycle (by default `WS_TABSTOP` is set on the classes
+    /// listed in [`TAB_STOP_CLASSES`]). Choosing a reason tells an intentional exit apart from a
+    /// forgotten flag.
     pub fn no_tab_stop(mut self, reason: NoTabStop) -> Self {
         self.no_tab_stop = Some(reason);
         self
     }
 
-    /// このコントロールを**直前のコントロールが始めた群に足す**（既定では 1 コントロールが
-    /// 1 つの群になり、矢印キーはフォーカスを動かさない）。
+    /// **Adds this control to the group started by the previous control** (by default one control
+    /// is one group, and the arrow keys do not move the focus).
     ///
-    /// 理由を選ぶことで、群を続ける意図と閉じ忘れを読み分けられる。[`GroupMember::Radio`] は
-    /// `WS_TABSTOP` も落とすので、ラジオ群の 2 番目以降に
-    /// [`no_tab_stop`](Self::no_tab_stop) を併記する必要はない。
+    /// Choosing a reason tells the intent to continue a group apart from forgetting to close it.
+    /// [`GroupMember::Radio`] drops `WS_TABSTOP` too, so there is no need to also write
+    /// [`no_tab_stop`](Self::no_tab_stop) on the second and later members of a radio group.
     pub fn group_member(mut self, reason: GroupMember) -> Self {
         self.group_member = Some(reason);
         self
     }
 
-    /// 子コントロールを載せる入れ物として作る（`WS_EX_CONTROLPARENT`）。
+    /// Creates this as a container that hosts child controls (`WS_EX_CONTROLPARENT`).
     ///
-    /// `IsDialogMessageW` は非ダイアログ窓では `GetNextDlgTabItem` で巡回するが、この拡張
-    /// スタイルを持たない子の**さらに子**へは降りない。宣言し忘れると、載せたコントロールは
-    /// `WS_TABSTOP` を持っていても巡回の候補に入らない——**付け忘れではなく到達経路の問題**
-    /// なので、外し方（[`no_tab_stop`](Self::no_tab_stop)）とは別に入れ物側で 1 回宣言する
-    /// （#1681）。
+    /// In a non-dialog window `IsDialogMessageW` cycles with `GetNextDlgTabItem`, but it does not
+    /// descend into **the children of** a child that lacks this extended style. If the declaration
+    /// is forgotten, the hosted controls are not candidates for the cycle even though they have
+    /// `WS_TABSTOP` — **this is a problem of the reach route, not of a forgotten flag**, so it is
+    /// declared once on the container side, separately from how to remove one
+    /// ([`no_tab_stop`](Self::no_tab_stop)) (#1681).
     ///
-    /// 入れ物自身は巡回に入らない（既定クラスの STATIC に `WS_TABSTOP` は付かない）。
+    /// The container itself does not take part in the cycle (`WS_TABSTOP` is not set on a STATIC of
+    /// the default class).
     pub fn hosts_controls(mut self) -> Self {
         self.ex_style |= WS_EX_CONTROLPARENT;
         self
     }
 
-    /// クラス名が Tab 巡回の対象か。Win32 のクラス名は大文字小文字を区別しないので揃えて比べる。
+    /// Whether the class name is a target of the Tab cycle. Win32 class names are case-insensitive,
+    /// so they are compared after normalizing the case.
     ///
-    /// `PCWSTR` はクラス**アトム**（上位ワードが 0 の整数）も表せる。文字列として読むと
-    /// アドレス 0x0000xxxx を辿ってしまうので、その形は先に弾く。`.class()` へはクラス名しか
-    /// 渡さない決まりで（`tests/dialog_tabstop_test.rs` が縛る）、ここは最後の安全網。
+    /// `PCWSTR` can also represent a class **atom** (an integer whose high word is 0). Reading it
+    /// as a string would follow the address 0x0000xxxx, so that form is rejected first. The rule is
+    /// that only class names are passed to `.class()` (`tests/dialog_tabstop_test.rs` pins this),
+    /// and this is the last safety net.
     fn takes_tab_stop(class: PCWSTR) -> bool {
         if (class.0 as usize) >> 16 == 0 {
             return false;
@@ -230,7 +246,8 @@ impl ControlBuilder {
     pub fn build(self) -> anyhow::Result<HWND> {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
-        // 群は既定で閉じる。続けるものだけが `group_member` を宣言している（#1697）。
+        // A group is closed by default. Only those that continue one declare `group_member`
+        // (#1697).
         let mut style = self.style;
         if self.group_member.is_none() {
             style |= WS_GROUP;
@@ -292,7 +309,8 @@ mod tests {
     };
     use windows::core::w;
 
-    /// 検証用の親窓。`dialog_helper` のテストと同じく、登録クラスではないただの窓で足りる。
+    /// The parent window for verification. As in the `dialog_helper` tests, a plain window that is
+    /// not of a registered class is enough.
     fn host() -> HWND {
         unsafe {
             CreateWindowExW(
@@ -310,7 +328,7 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない")
+        .expect("cannot create the verification window")
     }
 
     fn style_of(hwnd: HWND) -> u32 {
@@ -326,15 +344,16 @@ mod tests {
             .class(class)
             .rect(0, 0, 80, 24)
             .build()
-            .expect("コントロールを作れない")
+            .expect("cannot create the control")
     }
 
     fn class_name(class: PCWSTR) -> String {
         unsafe { class.to_string() }.unwrap_or_default()
     }
 
-    /// 呼び出し側が `WS_TABSTOP` を書かなくても、対話コントロールなら巡回に入る。
-    /// #1665 / #1682 の欠落はどれも「書き忘れ」だったので、既定側を正解にして起こらなくする。
+    /// An interactive control takes part in the cycle even if the caller does not write
+    /// `WS_TABSTOP`. The gaps of #1665 / #1682 were all "forgot to write it", so the default side
+    /// is made the correct one so that they cannot happen.
     #[test]
     fn interactive_classes_get_a_tab_stop_without_being_asked() {
         let host = host();
@@ -351,7 +370,7 @@ mod tests {
             let hwnd = build_on(host, class);
             assert!(
                 has_tab_stop(hwnd),
-                "{} に WS_TABSTOP が付かない（Tab 巡回から外れる）",
+                "{} did not get WS_TABSTOP (it falls out of the Tab cycle)",
                 class_name(class)
             );
         }
@@ -361,7 +380,8 @@ mod tests {
         }
     }
 
-    /// 表示専用のクラスには付けない。付けると Tab がラベルやプログレスバーで止まる。
+    /// It is not set on display-only classes. If it were, Tab would stop at labels and progress
+    /// bars.
     #[test]
     fn display_only_classes_stay_out_of_the_cycle() {
         let host = host();
@@ -370,7 +390,7 @@ mod tests {
             let hwnd = build_on(host, class);
             assert!(
                 !has_tab_stop(hwnd),
-                "{} に WS_TABSTOP が付いてしまう",
+                "{} wrongly got WS_TABSTOP",
                 class_name(class)
             );
         }
@@ -380,17 +400,19 @@ mod tests {
         }
     }
 
-    /// クラスアトムを渡されても、文字列として読みに行かない（読むと 0x0000xxxx を辿る）。
+    /// Even if a class atom is passed, it is not read as a string (reading it would follow
+    /// 0x0000xxxx).
     #[test]
     fn a_class_atom_is_not_read_as_a_string() {
-        // 実在の窓は作らない。判定関数だけを直接叩く。
+        // No real window is created. Only the predicate is called directly.
         assert!(
             !ControlBuilder::takes_tab_stop(PCWSTR(0xC017 as *const u16)),
-            "アトム値を文字列として読もうとしている"
+            "it is trying to read the atom value as a string"
         );
     }
 
-    /// `.class()` を書かない既定は STATIC（ラベル）。既定で巡回に入られては困る。
+    /// The default when `.class()` is not written is STATIC (a label). It must not enter the cycle
+    /// by default.
     #[test]
     fn the_default_class_is_a_label_and_stays_out_of_the_cycle() {
         let host = host();
@@ -398,17 +420,18 @@ mod tests {
             .text("ラベル")
             .rect(0, 0, 80, 24)
             .build()
-            .expect("ラベルを作れない");
+            .expect("cannot create the label");
 
-        assert!(!has_tab_stop(hwnd), "既定クラスに WS_TABSTOP が付いている");
+        assert!(!has_tab_stop(hwnd), "the default class has WS_TABSTOP");
 
         unsafe {
             let _ = DestroyWindow(host);
         }
     }
 
-    /// 意図的な離脱。理由の値そのものは挙動を変えない（読み手のための区別）ので、
-    /// どれを選んでも巡回から外れることを確かめる。
+    /// An intentional exit. The reason value itself does not change the behavior (it is a
+    /// distinction for the reader), so this confirms that the control leaves the cycle whichever is
+    /// chosen.
     #[test]
     fn no_tab_stop_removes_an_interactive_control_from_the_cycle() {
         let host = host();
@@ -423,8 +446,8 @@ mod tests {
                 .no_tab_stop(reason)
                 .rect(0, 0, 80, 24)
                 .build()
-                .expect("コントロールを作れない");
-            assert!(!has_tab_stop(hwnd), "{reason:?} で外れていない");
+                .expect("cannot create the control");
+            assert!(!has_tab_stop(hwnd), "{reason:?} did not remove it");
         }
 
         unsafe {
@@ -432,26 +455,27 @@ mod tests {
         }
     }
 
-    /// 入れ物に載せた子へ、ダイアログ本体から `GetNextDlgTabItem` が届くか。
+    /// Whether `GetNextDlgTabItem` reaches the child hosted in the container from the dialog body.
     ///
-    /// 測るのは**スタイルビットではなく到達可能性**。#1681 の子は `WS_TABSTOP` を持っていた
-    /// のに巡回へ入らなかったので、ビットを見るだけの検査では素通りする。
+    /// What it measures is **reachability, not the style bit**. The child of #1681 had
+    /// `WS_TABSTOP` yet did not enter the cycle, so a check that only looks at the bit passes it
+    /// through.
     fn child_of_container_is_reachable(declare: bool) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::GetNextDlgTabItem;
 
         let host = host();
-        // 巡回の起点。入れ物より前に作る（Z オーダー＝巡回順）。
+        // The origin of the cycle. It is created before the container (Z order = cycle order).
         let start = build_on(host, w!("EDIT"));
 
         let mut container = ControlBuilder::new(host, 96).rect(0, 0, 300, 200);
         if declare {
             container = container.hosts_controls();
         }
-        let container = container.build().expect("入れ物を作れない");
+        let container = container.build().expect("cannot create the container");
         let child = build_on(container, w!("BUTTON"));
 
-        let next =
-            unsafe { GetNextDlgTabItem(host, Some(start), false) }.expect("巡回先を取れない");
+        let next = unsafe { GetNextDlgTabItem(host, Some(start), false) }
+            .expect("cannot get the next item in the cycle");
 
         unsafe {
             let _ = DestroyWindow(host);
@@ -459,25 +483,26 @@ mod tests {
         next == child
     }
 
-    /// #1681 の再現。入れ物が名乗らないと、載せたコントロールは巡回から丸ごと落ちる。
+    /// Reproduces #1681. If the container does not declare itself, the hosted controls drop out of
+    /// the cycle entirely.
     #[test]
     fn a_container_that_does_not_declare_itself_hides_its_children() {
         assert!(
             !child_of_container_is_reachable(false),
-            "宣言なしで孫へ届いてしまう（この前提が崩れたら hosts_controls は不要になる）"
+            "the grandchild is reached without the declaration (hosts_controls is unnecessary)"
         );
     }
 
-    /// `hosts_controls()` を書けば、入れ物の中のコントロールが巡回に入る。
+    /// If `hosts_controls()` is written, the controls inside the container enter the cycle.
     #[test]
     fn a_container_that_declares_itself_exposes_its_children() {
         assert!(
             child_of_container_is_reachable(true),
-            "hosts_controls() を付けても孫へ届かない"
+            "the grandchild is not reached even with hosts_controls()"
         );
     }
 
-    /// 自動付与は `.style()` で渡したビットを消さない。
+    /// The automatic assignment does not erase the bits passed through `.style()`.
     #[test]
     fn the_style_passed_by_the_caller_survives() {
         use windows::Win32::UI::WindowsAndMessaging::BS_AUTORADIOBUTTON;
@@ -488,16 +513,16 @@ mod tests {
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32))
             .rect(0, 0, 80, 24)
             .build()
-            .expect("ラジオを作れない");
+            .expect("cannot create the radio");
 
         let style = style_of(hwnd);
         assert_ne!(
             style & BS_AUTORADIOBUTTON as u32,
             0,
-            "BS_AUTORADIOBUTTON が落ちた"
+            "BS_AUTORADIOBUTTON was dropped"
         );
-        assert_ne!(style & WS_TABSTOP.0, 0, "WS_TABSTOP が付かない");
-        assert_ne!(style & WS_GROUP.0, 0, "WS_GROUP が付かない");
+        assert_ne!(style & WS_TABSTOP.0, 0, "WS_TABSTOP was not set");
+        assert_ne!(style & WS_GROUP.0, 0, "WS_GROUP was not set");
 
         unsafe {
             let _ = DestroyWindow(host);
@@ -508,8 +533,9 @@ mod tests {
         style_of(hwnd) & WS_GROUP.0 != 0
     }
 
-    /// 呼び出し側が何も書かなければ群は閉じる。#1697 の欠落はどれも**閉じ忘れ**だったので、
-    /// 既定側を正解にして起こらなくする（表示専用のクラスも群の一員になるので同じ扱い）。
+    /// If the caller writes nothing, the group is closed. The gaps of #1697 were all **forgetting
+    /// to close**, so the default side is made the correct one so that they cannot happen
+    /// (display-only classes are members of a group too, so they are treated the same).
     #[test]
     fn every_control_closes_its_group_without_being_asked() {
         let host = host();
@@ -518,7 +544,7 @@ mod tests {
             let hwnd = build_on(host, class);
             assert!(
                 has_group(hwnd),
-                "{} に WS_GROUP が付かない（前の群がここまで伸びる）",
+                "{} did not get WS_GROUP (the previous group extends to here)",
                 class_name(class)
             );
         }
@@ -528,8 +554,9 @@ mod tests {
         }
     }
 
-    /// 群を続ける宣言。ラジオは Tab からも外れ、ボタン帯は Tab に残る——**同じ 1 つの宣言から
-    /// 両方が決まる**ので、ラジオ群の 2 番目以降で `no_tab_stop` を書き忘れる形が無い。
+    /// The declaration that continues a group. A radio also leaves Tab, and a button row stays in
+    /// Tab — **both are decided from the same single declaration**, so there is no way to forget to
+    /// write `no_tab_stop` on the second and later members of a radio group.
     #[test]
     fn a_group_member_continues_the_previous_group() {
         let host = host();
@@ -540,12 +567,12 @@ mod tests {
                 .group_member(reason)
                 .rect(0, 0, 80, 24)
                 .build()
-                .expect("コントロールを作れない");
-            assert!(!has_group(hwnd), "{reason:?} で群が閉じている");
+                .expect("cannot create the control");
+            assert!(!has_group(hwnd), "{reason:?} closed the group");
             assert_eq!(
                 has_tab_stop(hwnd),
                 keeps_tab,
-                "{reason:?} の Tab 巡回への入り方が違う"
+                "{reason:?} takes part in the Tab cycle differently"
             );
         }
 
@@ -554,37 +581,46 @@ mod tests {
         }
     }
 
-    /// 矢印キーの行き先を実物の `HWND` で測る。スタイルビットを見るだけでは、群がどこまで
-    /// 伸びているかは分からない（#1697 の実測では OK 側だけに `WS_GROUP` を付けても
-    /// 群は閉じなかった）。
+    /// Measures where the arrow keys go with real `HWND`s. Looking at the style bits alone does not
+    /// tell how far a group extends (in the measurement of #1697, setting `WS_GROUP` on the OK side
+    /// only did not close the group).
     #[test]
     fn the_arrow_key_cycle_stays_inside_the_group() {
         use windows::Win32::UI::WindowsAndMessaging::GetNextDlgGroupItem;
 
         let host = host();
         let next = |from: HWND| {
-            unsafe { GetNextDlgGroupItem(host, Some(from), false) }.expect("群内の移動先を取れない")
+            unsafe { GetNextDlgGroupItem(host, Some(from), false) }
+                .expect("cannot get the in-group target")
         };
 
-        // ラジオ 3 個の群と、その後ろに続く独立したチェックボックス。
+        // A group of 3 radios, followed by an independent check box.
         let first = build_on(host, w!("BUTTON"));
         let second = ControlBuilder::new(host, 96)
             .class(w!("BUTTON"))
             .group_member(GroupMember::Radio)
             .rect(0, 0, 80, 24)
             .build()
-            .expect("ラジオを作れない");
+            .expect("cannot create the radio");
         let third = ControlBuilder::new(host, 96)
             .class(w!("BUTTON"))
             .group_member(GroupMember::Radio)
             .rect(0, 0, 80, 24)
             .build()
-            .expect("ラジオを作れない");
+            .expect("cannot create the radio");
         let outside = build_on(host, w!("BUTTON"));
 
-        assert_eq!(next(first), second, "群の中を進まない");
-        assert_eq!(next(third), first, "群の末尾から先頭へ折り返さない");
-        assert_eq!(next(outside), outside, "群を閉じたコントロールから外れる");
+        assert_eq!(next(first), second, "does not advance within the group");
+        assert_eq!(
+            next(third),
+            first,
+            "does not wrap from the end of the group to its start"
+        );
+        assert_eq!(
+            next(outside),
+            outside,
+            "leaves the control that closed the group"
+        );
 
         unsafe {
             let _ = DestroyWindow(host);

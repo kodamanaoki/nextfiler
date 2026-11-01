@@ -1,13 +1,14 @@
-//! ユーザー定義外部コマンド 1 件の追加・編集ダイアログ（#867）。
+//! The dialog for adding and editing one user-defined external command (#867).
 //!
-//! 設定ダイアログの「ユーザーコマンド」パネル（[`panel_user_commands`]）から開く。編集する
-//! のは登録 1 件の中身すべて——表示名・エイリアス（#1344）・実行ファイル・引数テンプレート・
-//! 作業ディレクトリ・掲載を絞るファイル名パターン（#1358）・チェック項目ごとの繰り返し実行
-//! （#1345）・右クリックメニューのスコープ（#1440 / #1735）。
+//! It is opened from the "User commands" panel ([`panel_user_commands`]) of the settings dialog.
+//! What it edits is everything in one registration — the display name, the alias (#1344), the
+//! executable, the argument template, the working directory, the file name pattern that narrows
+//! where it is listed (#1358), the repeated run per checked item (#1345), and the scope of the
+//! right-click menus (#1440 / #1735).
 //!
-//! 使えるマクロの一覧は [`CommandMacro::ALL`] から組み立てる。ここに手で書き写すと、
-//! マクロを足したときにダイアログの説明だけが古いまま残る（利用者にとっては「効かない
-//! マクロが書いてある」状態になる）。
+//! The list of usable macros is built from [`CommandMacro::ALL`]. If it were copied here by hand,
+//! then when a macro is added only the dialog's explanation would stay stale (for the user it
+//! would be a state where "a macro that does not work is written down").
 //!
 //! [`panel_user_commands`]: crate::presentation::dialogs::settings_dialog::category::panel_user_commands
 
@@ -48,12 +49,14 @@ const ID_ARGS_LABEL: i32 = 106;
 const ID_ARGS_EDIT: i32 = 107;
 const ID_WORKDIR_LABEL: i32 = 108;
 const ID_WORKDIR_EDIT: i32 = 109;
-/// 凡例の見出し（1 行・全幅）。マクロの行は下の 2 列へ分けて置く（#1537）。
+/// The heading of the legend (one line, full width). The macro rows are placed in the two columns
+/// below it (#1537).
 const ID_MACRO_LEGEND: i32 = 110;
-/// 凡例の左列・右列。スコープのチェックボックス（120〜）とぶつからない位置に置く。
+/// The left and right columns of the legend. Placed where they do not collide with the scope check
+/// boxes (120 onward).
 const ID_MACRO_LEGEND_LEFT: i32 = 130;
 const ID_MACRO_LEGEND_RIGHT: i32 = 131;
-/// 内蔵コマンドの列（#1536）。実行ファイルの代わりに書く。
+/// The list of built-in commands (#1536). Written instead of the executable.
 const ID_STEPS_LABEL: i32 = 132;
 const ID_STEPS_EDIT: i32 = 133;
 const ID_PATTERNS_LABEL: i32 = 114;
@@ -62,16 +65,18 @@ const ID_WHEN_LABEL: i32 = 117;
 const ID_WHEN_EDIT: i32 = 118;
 const ID_PER_ITEM_CHECK: i32 = 116;
 const ID_SCOPE_LABEL: i32 = 113;
-/// 右クリックメニューのスコープ（#1440）のチェックボックス id の先頭。
+/// The first check box id of the right-click menu scopes (#1440).
 ///
-/// [`ContextMenuScope::ALL`] の並び順 index を足して振る。スコープを足しても id を手で
-/// 増やさずに済む（既存の欄の id とぶつからないよう、上の連番から離した位置に置く）。
+/// Ids are assigned by adding the order index of [`ContextMenuScope::ALL`]. Even when a scope is
+/// added, the ids do not need to be increased by hand (they are placed away from the serial
+/// numbers above, so that they do not collide with the ids of the existing fields).
 const ID_SCOPE_CHECK_FIRST: i32 = 120;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-/// 引数テンプレートとマクロ凡例を並べるので、標準の 400 では狭い。凡例を 2 列にした
-/// （#1537）ので、1 列あたりに「綴り — 説明」が折り返さず収まる幅として 600 にしてある。
+/// The argument template and the macro legend are lined up, so the standard 400 is too narrow.
+/// The legend was made two columns (#1537), so 600 is a width in which one column holds
+/// "spelling — description" without wrapping.
 const DIALOG_WIDTH: i32 = 600;
 const MARGIN: i32 = 20;
 const FIELD_X: i32 = MARGIN;
@@ -81,7 +86,7 @@ const LABEL_H: i32 = 18;
 const LABEL_EDIT_GAP: i32 = 4;
 const FIELD_GAP: i32 = 12;
 const BROWSE_W: i32 = 88;
-/// 実行ファイル欄だけは右隣に「参照…」ボタンを置くぶん狭い。
+/// Only the executable field is narrower, to make room for the "Browse..." button on its right.
 const PROGRAM_EDIT_W: i32 = FIELD_W - BROWSE_W - 8;
 
 const NAME_LABEL_Y: i32 = 12;
@@ -103,39 +108,45 @@ const WHEN_EDIT_Y: i32 = WHEN_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const PER_ITEM_CHECK_Y: i32 = WHEN_EDIT_Y + EDIT_H + FIELD_GAP;
 const SCOPE_LABEL_Y: i32 = PER_ITEM_CHECK_Y + CHECK_H + FIELD_GAP;
 const SCOPE_FIRST_Y: i32 = SCOPE_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
-/// チェックボックス 1 行の高さ。
+/// The height of one check box row.
 const CHECK_H: i32 = 20;
-/// チェックボックスは見出しより少し内側へ寄せて、どの見出しに属するかを見せる。
+/// The check boxes are shifted a little inside the heading, to show which heading they belong to.
 const CHECK_INDENT: i32 = 12;
-/// スコープのチェックボックスは**縦に**並べる。横並びにするとスコープを足したときに幅が
-/// 足りなくなり、凡例（[`LEGEND_H`]）と同じ「足した分が静かに切れる」形になる。
+/// The scope check boxes are lined up **vertically**. Side by side, the width would run short when
+/// a scope is added, and it would take the same form as the legend ([`LEGEND_H`]), where "what was
+/// added is silently cut off".
 const SCOPE_BLOCK_H: i32 = CHECK_H * ContextMenuScope::ALL.len() as i32;
 const LEGEND_Y: i32 = SCOPE_FIRST_Y + SCOPE_BLOCK_H + FIELD_GAP;
-/// 凡例に並べる項目の数（マクロ全部 + 環境変数の 1 行, #1537）。
+/// The number of entries lined up in the legend (all macros + one line for environment variables,
+/// #1537).
 const LEGEND_ENTRY_COUNT: usize = CommandMacro::ALL.len() + 1;
-/// 凡例の 1 列あたりの行数。項目を左列から先に詰め、左列が多い側になる。
+/// The number of rows per column of the legend. Entries fill the left column first, so the left
+/// is the side with more.
 const LEGEND_ROWS: i32 = LEGEND_ENTRY_COUNT.div_ceil(2) as i32;
 const LEGEND_COLUMN_GAP: i32 = 16;
 const LEGEND_COLUMN_W: i32 = (FIELD_W - LEGEND_COLUMN_GAP) / 2;
 const LEGEND_BODY_Y: i32 = LEGEND_Y + LEGEND_LINE_H;
-/// 凡例は「見出し 1 行 + 2 列に分けたマクロの行」。行数から高さを出すので、マクロを足しても
-/// 切れない（定数で持つと足した分だけ静かに隠れる）。
+/// The legend is "one heading line + the macro rows split into 2 columns". The height is derived
+/// from the number of rows, so it is not cut off even when a macro is added (held as a constant,
+/// whatever was added would be silently hidden).
 ///
-/// 1 列だった頃は 1 マクロ 1 行で、#1537 でマクロが 11 個になると主モニター（150%）の
-/// 作業領域に収まらない高さになったため 2 列にした。
+/// When it was a single column it was one line per macro, and when #1537 made the macros 11 it
+/// grew to a height that did not fit in the work area of the primary monitor (150%), so it was
+/// made 2 columns.
 ///
-/// 行の高さは**実測**（ダイアログフォントで 144dpi 実測 30px ＝ 96dpi 換算 20px）。
-/// ラベル 1 行分の [`LABEL_H`] を流用して 16〜18 に置くと、最後の 1 行が枠の下へ落ちて
-/// 静かに切れる——実際 16 では `$O` の行が出なかった（#867 の実機検証で発見）。
+/// The row height is **measured** (30px measured at 144dpi with the dialog font = 20px converted
+/// to 96dpi). Reusing [`LABEL_H`], one label line, and setting it at 16 to 18 makes the last line
+/// drop below the frame and be silently cut off — in fact at 16 the `$O` row did not appear
+/// (found in the in-app verification of #867).
 const LEGEND_LINE_H: i32 = 20;
 const LEGEND_H: i32 = LEGEND_LINE_H * (LEGEND_ROWS + 1);
 const BUTTON_Y: i32 = LEGEND_Y + LEGEND_H + FIELD_GAP + BUTTON_AREA_TOP_MARGIN;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-/// フォントを適用するコントロール。**レイアウトから導出する**ので、スコープの
-/// チェックボックス（#1440）を足しても書き足す必要がない（漏れるとその行だけ
-/// システムフォントで描かれる）。
+/// The controls the font is applied to. They are **derived from the layout**, so even when a scope
+/// check box (#1440) is added nothing needs to be added here (if one were missed, only that row
+/// would be drawn with the system font).
 fn all_control_ids() -> Vec<i32> {
     field_layout()
         .into_iter()
@@ -144,10 +155,11 @@ fn all_control_ids() -> Vec<i32> {
         .collect()
 }
 
-/// 固定欄に続けてスコープのチェックボックス（#1440）を並べた完全なレイアウト。
+/// The complete layout in which the scope check boxes (#1440) follow the fixed fields.
 ///
-/// チェックボックスの行は [`ContextMenuScope::ALL`] から作る。ここへ手で書き写すと、
-/// スコープを足したときに「設定には書けるのにダイアログに出ない」ものができる。
+/// The check box rows are built from [`ContextMenuScope::ALL`]. If they were copied here by hand,
+/// then when a scope is added there would be one that "can be written in the settings but does
+/// not appear in the dialog".
 fn field_layout() -> Vec<(i32, i32, i32, i32, i32)> {
     let mut layout = FIELD_LAYOUT.to_vec();
     for index in 0..ContextMenuScope::ALL.len() {
@@ -162,11 +174,12 @@ fn field_layout() -> Vec<(i32, i32, i32, i32, i32)> {
     layout
 }
 
-/// (id, x, y, w, h) の 96 DPI 基準レイアウト。生成と DPI 変更時の再配置で共有する
-/// （別々に書くと、片方だけ直して「DPI を変えるとレイアウトが崩れる」になる）。
+/// The layout of (id, x, y, w, h) based on 96 DPI. Shared by creation and the repositioning at a
+/// DPI change (if they were written separately, fixing only one would give "the layout breaks
+/// when the DPI changes").
 ///
-/// スコープのチェックボックスは件数が [`ContextMenuScope::ALL`] 次第なので、ここではなく
-/// [`field_layout`] が足す。
+/// The number of scope check boxes depends on [`ContextMenuScope::ALL`], so [`field_layout`] adds
+/// them, not this constant.
 const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_NAME_LABEL, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
     (ID_NAME_EDIT, FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H),
@@ -203,8 +216,8 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     (ID_PATTERNS_EDIT, FIELD_X, PATTERNS_EDIT_Y, FIELD_W, EDIT_H),
     (ID_WHEN_LABEL, FIELD_X, WHEN_LABEL_Y, FIELD_W, LABEL_H),
     (ID_WHEN_EDIT, FIELD_X, WHEN_EDIT_Y, FIELD_W, EDIT_H),
-    // 反復実行（#1345）は見出しを持たない単独の選択肢なので、スコープのチェックボックス
-    // （見出しの下へぶら下がる）と違って字下げしない。
+    // The repeated run (#1345) is a stand-alone option with no heading, so unlike the scope check
+    // boxes (which hang below a heading) it is not indented.
     (
         ID_PER_ITEM_CHECK,
         FIELD_X,
@@ -230,16 +243,18 @@ const FIELD_LAYOUT: &[(i32, i32, i32, i32, i32)] = &[
     ),
 ];
 
-/// コントロール id がスコープのチェックボックス（#1440）なら、そのスコープを返す。
+/// If the control id is a scope check box (#1440), returns that scope.
 ///
-/// 生成・初期表示・収集がここ 1 か所を通ることで、id とスコープの対応が 3 か所へ割れない。
+/// Creation, the initial display and collection all pass through this one place, so the
+/// correspondence between ids and scopes does not split into 3 places.
 fn scope_at(ctrl_id: i32) -> Option<ContextMenuScope> {
     let index = usize::try_from(ctrl_id - ID_SCOPE_CHECK_FIRST).ok()?;
     ContextMenuScope::ALL.get(index).copied()
 }
 
-/// 凡例の項目（1 項目 1 行）。[`CommandMacro::ALL`] の宣言順に並べ、最後に環境変数
-/// （`%NAME%`, #1537）の行を足す。
+/// The entries of the legend (one line per entry). They are lined up in the declaration order of
+/// [`CommandMacro::ALL`], and a line for environment variables (`%NAME%`, #1537) is added at the
+/// end.
 fn legend_entries() -> Vec<String> {
     CommandMacro::ALL
         .iter()
@@ -254,7 +269,8 @@ fn legend_entries() -> Vec<String> {
         .collect()
 }
 
-/// 凡例の左列・右列の本文。左列へ [`LEGEND_ROWS`] 件を先に詰め、残りを右列へ置く。
+/// The body of the left and right columns of the legend. [`LEGEND_ROWS`] entries are packed into
+/// the left column first, and the rest go to the right column.
 fn legend_columns() -> (String, String) {
     let entries = legend_entries();
     let split = (LEGEND_ROWS as usize).min(entries.len());
@@ -265,13 +281,14 @@ fn legend_columns() -> (String, String) {
 struct DialogState {
     result: Option<UserCommandConfig>,
     initial: UserCommandConfig,
-    /// 編集前の**全**登録（#1344）。エイリアスの検証で「保存したらこうなる」を組むのに使う。
+    /// **All** registrations before the edit (#1344). Used to build "this is what it will be once
+    /// saved" in the alias validation.
     ///
-    /// 他の行のエイリアスだけを集めた形では足りない——実行できない行を数えてしまうし、
-    /// 重複の先頭を編集したときに自分が負ける（[`user_entries::validate_in_context`] の
-    /// ドキュメント参照）。
+    /// Collecting only the aliases of the other rows is not enough — it would count rows that
+    /// cannot be run, and when the first of a duplicate is edited it loses to itself (see the
+    /// documentation of [`user_entries::validate_in_context`]).
     siblings: Vec<UserCommandConfig>,
-    /// 編集中の行の位置。追加なら `None`。
+    /// The position of the row being edited. `None` when adding.
     editing: Option<usize>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -280,8 +297,8 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
-        // 長いパスと引数を扱うのでどの欄にも要る。
+        // Without ES_AUTOHSCROLL, a single-line EDIT discards key input at the right edge of the
+        // display width (#985). Every field handles long paths and arguments, so all need it.
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
 
         for (ctrl_id, x, y, w, h) in field_layout() {
@@ -315,10 +332,10 @@ impl DialogState {
                     .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
                     .style(edit_style),
                 ID_PROGRAM_BROWSE => builder.class(w!("BUTTON")).style(WS_CHILD | WS_VISIBLE),
-                // スコープのチェックボックス（#1440）。互いに独立なので**ラジオ群にしない**
-                // ——`ControlBuilder` の既定（1 コントロール 1 群）のまま、Tab で 1 つずつ
-                // 止まり、どれでも単独で入り切りできる。
-                // 反復実行（#1345）も同じく互いに独立なチェックボックス。
+                // The scope check boxes (#1440). They are independent of each other, so **they are
+                // not made a radio group** — with `ControlBuilder`'s default (one control per
+                // group), Tab stops on them one at a time and each can be toggled on its own.
+                // The repeated run (#1345) is likewise a check box independent of the others.
                 ID_PER_ITEM_CHECK => builder
                     .class(w!("BUTTON"))
                     .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32)),
@@ -341,7 +358,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second of the button band. Keep the Win32 convention that the arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -361,7 +379,7 @@ impl DialogState {
         }
     }
 
-    /// スコープのチェック状態を設定する（#1440）。
+    /// Sets the check state of a scope (#1440).
     fn set_checked(window: HWND, ctrl_id: i32, checked: bool) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -375,7 +393,7 @@ impl DialogState {
         }
     }
 
-    /// スコープのチェック状態を読む（#1440）。
+    /// Reads the check state of a scope (#1440).
     fn is_checked(window: HWND, ctrl_id: i32) -> bool {
         unsafe {
             GetDlgItem(Some(window), ctrl_id)
@@ -398,16 +416,20 @@ impl DialogState {
         }
     }
 
-    /// 入力を検証して 1 件の登録へまとめる。表示名は必須で、実行ファイルと手順（#1536）はちょうど一方。
+    /// Validates the input and gathers it into one registration. The display name is required, and
+    /// exactly one of the executable and the steps (#1536) is required.
     ///
-    /// 必須欄が空のまま通すと、その登録はランチャーに出てこない（`user_commands()` が落とす）
-    /// ——「保存したのに出ない」を作らないよう、ここで理由を示して止める。
+    /// If it were let through with a required field empty, that registration would not show up in
+    /// the launcher (`user_commands()` drops it) — to avoid creating "I saved it but it does not
+    /// appear", it is stopped here with the reason shown.
     ///
-    /// エイリアス（#1344）は省略可だが、書いたなら**使える形か**をここで確かめる。語形が
-    /// 規約外・内蔵コマンドと衝突・他の登録と重複・帯の上限超えのいずれかなら
-    /// `user_entries::resolve` が黙って落とすので、保存できてしまうと「パレットにもキーにも
-    /// 出てこない」理由が画面から分からない。判定は候補を差し込んだ全体を `resolve` へ通す
-    /// [`user_entries::validate_in_context`] に任せる（自前で組み立て直すと実効列とずれる）。
+    /// The alias (#1344) is optional, but if one is written it is checked here for **whether it is
+    /// in a usable form**. If its word form is outside the convention, collides with a built-in
+    /// command, duplicates another registration or exceeds the band's limit,
+    /// `user_entries::resolve` silently drops it, so if it could be saved, the screen would give
+    /// no way to tell why "it appears in neither the palette nor the keys". The judgment is left to
+    /// [`user_entries::validate_in_context`], which passes the whole with the candidate inserted
+    /// through `resolve` (rebuilding it ourselves would drift from the effective list).
     fn validate_and_collect(&self, window: HWND) -> Option<UserCommandConfig> {
         let name = Self::get_text(window, ID_NAME_EDIT).trim().to_string();
         let program = Self::get_text(window, ID_PROGRAM_EDIT).trim().to_string();
@@ -421,8 +443,9 @@ impl DialogState {
             return None;
         }
 
-        // 実行ファイルと手順（#1536）はちょうど一方。両方空は何も起こさない登録、両方ありは
-        // どちらを実行するか決まらない登録になる（`is_runnable` と同じ規則）。
+        // Exactly one of the executable and the steps (#1536). Both empty is a registration that
+        // does nothing, and both present is a registration where it is not decided which one to run
+        // (the same rule as `is_runnable`).
         let steps = parse_steps_input(&Self::get_text(window, ID_STEPS_EDIT));
         if program.is_empty() == steps.is_none() {
             self.reject(
@@ -447,13 +470,15 @@ impl DialogState {
             }
         }
 
-        // 引数は「間の空白が区切り」なので前後だけ落とす。空欄は `None` にして
-        // config へ書かない（既定と同じ意味なので、無い状態を保つ）。
+        // The arguments are "separated by the whitespace in between", so only the ends are
+        // dropped. An empty field becomes `None` and is not written to the config (it means the
+        // same as the default, so the absent state is kept).
         let alias = Self::get_text(window, ID_ALIAS_EDIT).trim().to_string();
         let args = Self::get_text(window, ID_ARGS_EDIT).trim().to_string();
         let working_dir = Self::get_text(window, ID_WORKDIR_EDIT).trim().to_string();
-        // 手順（#1536）の登録は外部プロセスを起こさないので、引数・作業ディレクトリ・項目ごとの
-        // 実行は使われない。黙って保存すると、利用者は効いていると思い込む。
+        // A steps registration (#1536) does not start an external process, so the arguments, the
+        // working directory and the per-item run are not used. If it were silently saved, the user
+        // would assume they take effect.
         if steps.is_some()
             && (!args.is_empty()
                 || !working_dir.is_empty()
@@ -466,18 +491,22 @@ impl DialogState {
             );
             return None;
         }
-        // 掲載を絞るパターン（#1358）。空欄は `None` にして config へ書かない（未設定＝
-        // 常に掲載、と同じ意味なので無い状態を保つ）。**読めるかどうかはここで拒まない**
-        // ——照合できない綴りでも絞り込みなしとして扱う側に倒してあり（`matches_target`）、
-        // ここで止めると規約の解釈が入力側と実行側の 2 か所に割れる。
+        // The pattern that narrows where it is listed (#1358). An empty field becomes `None` and is
+        // not written to the config (unset = always listed, which means the same, so the absent
+        // state is kept). **Whether it is readable is not refused here** — a spelling that cannot
+        // be matched falls to the side of being treated as no narrowing (`matches_target`), and
+        // stopping it here would split the interpretation of the convention into two places, the
+        // input side and the execution side.
         let patterns = Self::get_text(window, ID_PATTERNS_EDIT).trim().to_string();
 
-        // 掲載を絞る条件（#1736）。空欄は `None` にして config へ書かない（未設定＝
-        // 常に掲載、と同じ意味なので無い状態を保つ）。落とすトークンの確認は末尾で行う。
+        // The condition that narrows where it is listed (#1736). An empty field becomes `None` and
+        // is not written to the config (unset = always listed, which means the same, so the absent
+        // state is kept). The confirmation about dropped tokens is done at the end.
         let when = Self::get_text(window, ID_WHEN_EDIT).trim().to_string();
 
-        // 右クリックメニューのスコープ（#1440）。1 つも選ばれていなければ `None` にして
-        // config へ書かない（未設定＝どこにも出さない、と同じ意味なので無い状態を保つ）。
+        // The right-click menu scopes (#1440). If none is chosen, it becomes `None` and is not
+        // written to the config (unset = shown nowhere, which means the same, so the absent state
+        // is kept).
         let context_menus: Vec<String> = ContextMenuScope::ALL
             .iter()
             .enumerate()
@@ -494,8 +523,9 @@ impl DialogState {
             patterns: (!patterns.is_empty()).then_some(patterns),
             when: (!when.is_empty()).then_some(when),
             context_menus: (!context_menus.is_empty()).then_some(context_menus),
-            // 外していれば `None`（＝未設定）にして config へ書かない。`Some(false)` を
-            // 書くと、既定と同じ意味の行が全登録へ増えるだけになる。
+            // If unchecked, it becomes `None` (= unset) and is not written to the config. Writing
+            // `Some(false)` would only add a row meaning the same as the default to every
+            // registration.
             per_item: Self::is_checked(window, ID_PER_ITEM_CHECK).then_some(true),
             steps,
         };
@@ -511,12 +541,13 @@ impl DialogState {
             return None;
         }
 
-        // `when`（#1736）の検査は**拒否する検証を全部通してから**行う——確認を先に出すと
-        // 「はい」の直後に別の理由で弾かれる。
+        // The `when` (#1736) check is done **after all the validations that refuse have passed** —
+        // if the confirmation were shown first, it would be rejected for another reason right
+        // after "Yes".
         //
-        // 保存する値は利用者が入力した文字列そのもの（落としたトークンを取り除いて
-        // 書き戻さない。掲載時の判定が同じ `parse` を通すので書き戻しは不要で、
-        // 利用者の記述を勝手に書き換えない）。
+        // The value saved is the string the user typed, as it is (the dropped tokens are not
+        // removed and written back. The judgment at listing time goes through the same `parse`, so
+        // writing back is unnecessary, and the user's text is not rewritten without asking).
         match check_when(candidate.when()) {
             WhenCheck::Ok => {}
             WhenCheck::Unreadable(tokens) => {
@@ -541,7 +572,7 @@ impl DialogState {
         Some(candidate)
     }
 
-    /// 当該の欄へフォーカスを戻す。
+    /// Returns focus to the relevant field.
     fn focus(window: HWND, ctrl_id: i32) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
@@ -550,7 +581,7 @@ impl DialogState {
         }
     }
 
-    /// 入力を拒み、理由を出して当該の欄へフォーカスを戻す。
+    /// Refuses the input, shows the reason and returns focus to the relevant field.
     fn reject(&self, window: HWND, ctrl_id: i32, message: &str) {
         DialogHelper::show_error_message(
             window,
@@ -561,34 +592,39 @@ impl DialogState {
     }
 }
 
-/// 手順欄（#1536）の入力を内蔵コマンド名の列へ分ける。空白区切りで、空なら `None`
-/// （＝config へ書かない。未設定と同じ意味なので無い状態を保つ）。
+/// Splits the input of the steps field (#1536) into a list of built-in command names. It is
+/// whitespace-separated, and `None` if empty (= not written to the config; it means the same as
+/// unset, so the absent state is kept).
 fn parse_steps_input(text: &str) -> Option<Vec<String>> {
     let names: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     (!names.is_empty()).then_some(names)
 }
 
-/// 手順欄の初期表示。[`parse_steps_input`] の逆（空白 1 個で連結）。
+/// The initial display of the steps field. The inverse of [`parse_steps_input`] (joined with one
+/// space).
 fn steps_input_text(entry: &UserCommandConfig) -> String {
     entry.steps().join(" ")
 }
 
-/// `when` 欄（#1736）の保存前検査の結果。
+/// The result of the pre-save check of the `when` field (#1736).
 #[derive(Debug, PartialEq, Eq)]
 enum WhenCheck {
-    /// そのまま保存してよい（空欄を含む）。
+    /// May be saved as it is (including an empty field).
     Ok,
-    /// 値を読めないトークン（`size:big` / `after:tomorrow` / 空の `type:` など）。
-    /// 検索トークンのパーサーは読めない値を**黙って捨てる**ので、保存すると利用者の意図より
-    /// 広い条件で掲載される。拒否して直してもらう（条件付き転送 #1451 と同じ網）。
+    /// Tokens whose value cannot be read (`size:big` / `after:tomorrow` / an empty `type:`, etc.).
+    /// The search-token parser **silently discards** a value it cannot read, so saving it would
+    /// list the item under a condition broader than the user intended. It is refused and the user
+    /// is asked to fix it (the same net as the conditional transfer, #1451).
     Unreadable(String),
-    /// 掲載判定では使えないので落とすトークン（`content:` / `empty:` / `tag:` / `in:` /
-    /// `exclude:`）。値は読めているので、確認のうえで保存は許す（タグ自動付与ルールと同じ）。
+    /// Tokens that are dropped because they cannot be used for the listing judgment (`content:` /
+    /// `empty:` / `tag:` / `in:` / `exclude:`). The value is readable, so saving is allowed after
+    /// confirmation (the same as the tag auto-assignment rules).
     Dropped(String),
 }
 
-/// `when` 欄の文字列を検査する。読めない値を先に見る——読めない値は条件として残らないので
-/// `dropped` にも載らず、後段だけでは素通りする（PR#2239 再レビューと同じ理由）。
+/// Checks the string of the `when` field. Unreadable values are looked at first — an unreadable
+/// value does not remain as a condition, so it is not in `dropped` either, and the later stage
+/// alone would let it through (the same reason as the PR#2239 re-review).
 fn check_when(when: Option<&str>) -> WhenCheck {
     let Some(when) = when else {
         return WhenCheck::Ok;
@@ -597,7 +633,8 @@ fn check_when(when: Option<&str>) -> WhenCheck {
     if !unreadable.is_empty() {
         return WhenCheck::Unreadable(unreadable.join(" "));
     }
-    // メタデータ条件（`width:` 等）は一覧が走査済みの値で評価するので落とさない（#2578）。
+    // Metadata conditions (`width:` etc.) are evaluated against values the list has already
+    // scanned, so they are not dropped (#2578).
     let parsed = crate::application::item_condition::ItemCondition::parse_for_listing(when);
     if !parsed.dropped.is_empty() {
         return WhenCheck::Dropped(
@@ -648,9 +685,10 @@ impl DialogHandler for DialogState {
             ID_WORKDIR_EDIT,
             initial.working_dir.as_deref().unwrap_or(""),
         );
-        // 初期表示は**設定を読み替えた結果**（`context_menus()`）から引く。生の文字列列を
-        // 見ると、綴りを間違えた値が入ったままチェックが付かず、保存で消えたことに
-        // 気付けない——読み替えを通しておけば「効いていない値は最初から外れて見える」。
+        // The initial display is taken from **the result of re-reading the settings**
+        // (`context_menus()`). Looking at the raw list of strings, a misspelled value stays in
+        // without a check mark and the user would not notice that it vanished on save — going
+        // through the re-reading makes "a value that has no effect look excluded from the start".
         Self::set_checked(window, ID_PER_ITEM_CHECK, initial.per_item());
         let scopes = initial.context_menus();
         for (index, scope) in ContextMenuScope::ALL.iter().enumerate() {
@@ -679,8 +717,8 @@ impl DialogHandler for DialogState {
             ID_CANCEL_BTN => DialogHelper::restore_parent_and_close(window),
             ID_PROGRAM_BROWSE => {
                 if let Some(path) = browse_executable(window) {
-                    // 引用は起動側（`user_command_launch`）が行うので、選んだパスは
-                    // そのまま入れる（ここで囲むと二重引用になる）。
+                    // The launching side (`user_command_launch`) does the quoting, so the chosen
+                    // path is put in as it is (quoting it here would double-quote it).
                     Self::set_text(window, ID_PROGRAM_EDIT, &path);
                 }
             }
@@ -771,18 +809,19 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 実行ファイルを選ぶファイルオープンダイアログ。キャンセルは `None`。
+/// The file-open dialog that picks an executable. Cancel is `None`.
 ///
-/// フィルターに `.bat` / `.cmd` を載せないのはビューアー（#855）と同じ理由——`CreateProcessW`
-/// が実行を契約として保証するのは実行イメージだけで、バッチが `lpApplicationName = None`
-/// 経由で動くのは文書化されていないフォールバックにすぎない。手で書くこと自体は妨げない。
+/// `.bat` / `.cmd` are not put in the filter for the same reason as the viewer (#855) — what
+/// `CreateProcessW` guarantees to run as a contract is only an executable image, and a batch file
+/// running via `lpApplicationName = None` is merely an undocumented fallback. Writing one by hand
+/// is not prevented.
 fn browse_executable(parent: HWND) -> Option<String> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
 
-    // `SetFileTypes` は文字列を借用するだけなので、`Show` を抜けるまで生存させる。
+    // `SetFileTypes` only borrows the strings, so keep them alive until `Show` returns.
     let exe_label: Vec<u16> = crate::fl!("settings-executable-browse-filter-exe")
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -832,12 +871,13 @@ fn browse_executable(parent: HWND) -> Option<String> {
 pub struct UserCommandEditDialog;
 
 impl UserCommandEditDialog {
-    /// 1 件の登録を追加・編集するモーダルダイアログを表示する。
+    /// Shows a modal dialog that adds or edits one registration.
     ///
-    /// `initial` が `Some` なら編集モード（値を初期表示）。OK なら入力内容、キャンセルなら
-    /// `None` を返す。
-    /// `siblings` には**編集前の全登録**を、`editing` には編集中の行の位置（追加なら `None`）
-    /// を渡す（#1344）。エイリアスの検証で「保存したらこうなる」を組むのに使う。
+    /// If `initial` is `Some`, it is edit mode (the values are shown initially). It returns the
+    /// input on OK and `None` on Cancel.
+    /// Pass **all registrations before the edit** as `siblings`, and the position of the row being
+    /// edited (`None` when adding) as `editing` (#1344). They are used to build "this is what it
+    /// will be once saved" in the alias validation.
     pub fn show(
         parent: HWND,
         h_font: HFONT,
@@ -899,7 +939,8 @@ impl UserCommandEditDialog {
 mod tests {
     use super::*;
 
-    /// 手順欄（#1536）は空白区切りで分け、空要素を作らず、空なら `None`。
+    /// The steps field (#1536) is split on whitespace, makes no empty elements, and is `None` if
+    /// empty.
     #[test]
     fn parse_steps_input_splits_on_whitespace_and_drops_empty() {
         assert_eq!(
@@ -910,7 +951,8 @@ mod tests {
         assert_eq!(parse_steps_input(""), None);
     }
 
-    /// 初期表示の文字列を解釈し直すと元の列に戻る（編集して OK しただけで列が変わらない）。
+    /// Re-interpreting the initial display string gives back the original list (merely editing and
+    /// pressing OK does not change the list).
     #[test]
     fn steps_input_text_round_trips_through_parse() {
         let entry = UserCommandConfig {
@@ -924,11 +966,12 @@ mod tests {
         assert_eq!(steps_input_text(&UserCommandConfig::default()), "");
     }
 
-    /// `when` 欄（#1736）の保存前検査。読めない値は拒否、落とすトークンは確認、それ以外は通す。
+    /// The pre-save check of the `when` field (#1736). An unreadable value is refused, a dropped
+    /// token is confirmed, and anything else passes.
     ///
-    /// `unreadable_condition_tokens` を外すと `size:big type:image` が `Ok` になり、保存した
-    /// 条件が黙って `type:image` だけに広がる。順を逆にすると `size:big content:x` が
-    /// 「確認」止まりになる。
+    /// Removing `unreadable_condition_tokens` makes `size:big type:image` `Ok`, and the saved
+    /// condition silently widens to just `type:image`. Reversing the order makes
+    /// `size:big content:x` stop at "confirm".
     #[test]
     fn check_when_rejects_unreadable_values_and_confirms_dropped_tokens() {
         assert_eq!(check_when(None), WhenCheck::Ok);
@@ -947,9 +990,9 @@ mod tests {
         );
     }
 
-    /// メタデータ条件（`width:` 等）は走査済みの値で評価するので、保存時に「無視される」確認を
-    /// 出さない（#2578）。落ちる条件: `check_when` が `ItemCondition::parse` のまま `width:` を
-    /// `Dropped` へ載せる。
+    /// Metadata conditions (`width:` etc.) are evaluated against values already scanned, so no
+    /// "will be ignored" confirmation is shown at save time (#2578). Fails when: `check_when` goes
+    /// back to `ItemCondition::parse` and puts `width:` into `Dropped`.
     #[test]
     fn check_when_accepts_metadata() {
         assert_eq!(check_when(Some("width:>1000 type:image")), WhenCheck::Ok);
@@ -959,60 +1002,71 @@ mod tests {
         );
     }
 
-    /// 凡例はマクロ表から組み立てる（手書きの写しを置かない）。
+    /// The legend is built from the macro table (no hand-written copy is kept).
     ///
-    /// マクロを足したときにここが追随しないと、「効かないマクロが説明に載っている」あるいは
-    /// 「使えるのに説明に無い」状態になる。行数と綴りの両方を見る。
+    /// If this does not follow when a macro is added, the state becomes "a macro that does not work
+    /// is in the explanation" or "it can be used but is not in the explanation". Both the number of
+    /// rows and the spelling are checked.
     #[test]
     fn the_legend_lists_every_macro() {
         crate::tests::i18n::init_i18n();
 
-        // 左列・右列を宣言順に連結すると、マクロ全部 + 環境変数の行がこの順に並ぶ。
+        // Concatenating the left and right columns in declaration order lines up all the macros +
+        // the environment variable line, in that order.
         let (left, right) = legend_columns();
         let lines: Vec<&str> = left.lines().chain(right.lines()).collect();
         assert_eq!(
             lines.len(),
             LEGEND_ENTRY_COUNT,
-            "マクロ 1 行ずつ + 環境変数の 1 行: {lines:#?}"
+            "one line per macro + one line for environment variables: {lines:#?}"
         );
         assert_eq!(
             left.lines().count(),
             LEGEND_ROWS as usize,
-            "左列は確保した行数ちょうど"
+            "the left column is exactly the reserved number of rows"
         );
         assert!(
             right.lines().count() <= LEGEND_ROWS as usize,
-            "右列が確保した行数を超えている"
+            "the right column exceeds the reserved number of rows"
         );
 
-        // 欠けた i18n キーは ID そのままではなく `No localization for id: "..."` で返る
-        // （`i18n::tr` の doc）。以前はキーとの不一致だけを見ていて、説明の欠落を素通りしていた。
+        // A missing i18n key is returned as `No localization for id: "..."`, not as the ID itself
+        // (the doc of `i18n::tr`). It used to look only for a mismatch with the key and let a
+        // missing description slip through.
         let untranslated = |text: &str| text.contains("No localization");
         for (command_macro, line) in CommandMacro::ALL.iter().zip(&lines) {
-            // `$O` と `$OF` のように綴りが接頭辞で重なるので、`contains` ではなく行頭で見る。
+            // Spellings overlap as prefixes, like `$O` and `$OF`, so look at the start of the line
+            // instead of using `contains`.
             let prefix = format!("{} — ", command_macro.spelling());
             assert!(
                 line.starts_with(&prefix),
-                "{} の行が宣言順の位置に無い: {line}",
+                "the row of {} is not at its declaration-order position: {line}",
                 command_macro.spelling()
             );
             assert!(
                 !untranslated(line),
-                "{} の説明が i18n に無い: {line}",
+                "the description of {} is not in i18n: {line}",
                 command_macro.spelling()
             );
         }
-        let env_line = lines.last().expect("環境変数の行");
-        assert!(env_line.contains('%'), "最後は環境変数の行: {env_line}");
-        assert!(!untranslated(env_line), "環境変数の行が i18n に無い");
+        let env_line = lines.last().expect("the environment variable line");
+        assert!(
+            env_line.contains('%'),
+            "the last is the environment variable line: {env_line}"
+        );
+        assert!(
+            !untranslated(env_line),
+            "the environment variable line is not in i18n"
+        );
         assert!(!untranslated(&crate::fl!("user-command-edit-macro-legend")));
     }
 
-    /// スコープのチェックボックスは [`ContextMenuScope::ALL`] から作る（#1440）。
+    /// The scope check boxes are built from [`ContextMenuScope::ALL`] (#1440).
     ///
-    /// レイアウト・id・ラベルの 3 つが 1 つの表から出ていることを、**id からスコープを
-    /// 引き直す往復**で見る。手で書き写す形に戻すと、スコープを足したときに「設定には
-    /// 書けるのにダイアログで選べない」ものができる。
+    /// That the layout, the ids and the labels all come out of one table is checked by **a round
+    /// trip that looks the scope up again from the id**. If it went back to being copied by hand,
+    /// then when a scope is added there would be one that "can be written in the settings but
+    /// cannot be chosen in the dialog".
     #[test]
     fn every_scope_gets_a_checkbox() {
         crate::tests::i18n::init_i18n();
@@ -1023,50 +1077,56 @@ mod tests {
             assert_eq!(
                 scope_at(ctrl_id),
                 Some(*scope),
-                "id {ctrl_id} が別のスコープを指している"
+                "id {ctrl_id} points to a different scope"
             );
             let row = layout
                 .iter()
                 .find(|(id, ..)| *id == ctrl_id)
-                .unwrap_or_else(|| panic!("{} の行がレイアウトに無い", scope.config_key()));
+                .unwrap_or_else(|| panic!("{} has no row in the layout", scope.config_key()));
             assert!(
                 row.2 >= SCOPE_FIRST_Y && row.2 + row.4 <= LEGEND_Y,
-                "{} の行が見出しと凡例のあいだに収まっていない",
+                "the row of {} does not fit between the heading and the legend",
                 scope.config_key()
             );
             let label = crate::infrastructure::i18n::tr(scope.label_key());
             assert_ne!(
                 label,
                 scope.label_key(),
-                "{} のラベルが i18n に無い（キーがそのまま返っている）",
+                "the label of {} is not in i18n (the key itself was returned)",
                 scope.config_key()
             );
         }
-        // 帯の外の id を拾わない（`scope_at` を無条件の `Some` にしていない）。
+        // Ids outside the band are not picked up (`scope_at` is not an unconditional `Some`).
         assert_eq!(scope_at(ID_SCOPE_CHECK_FIRST - 1), None);
         assert_eq!(
             scope_at(ID_SCOPE_CHECK_FIRST + ContextMenuScope::ALL.len() as i32),
             None
         );
-        // 固定欄の id とぶつからない（ぶつかると片方が作られない）。
+        // They do not collide with the ids of the fixed fields (if they did, one of them would not
+        // be created).
         for &(id, ..) in FIELD_LAYOUT {
-            assert_eq!(scope_at(id), None, "固定欄 {id} がスコープ帯に入っている");
+            assert_eq!(
+                scope_at(id),
+                None,
+                "fixed field {id} is inside the scope band"
+            );
         }
     }
 
-    /// `when` 欄（#1736）と反復実行のチェックボックス（#1345）は、パターン欄と
-    /// スコープ見出しのあいだに、重ならず順番に並ぶ。
+    /// The `when` field (#1736) and the repeated-run check box (#1345) line up in order between the
+    /// patterns field and the scope heading, without overlapping.
     ///
-    /// 欄を 1 つ挟むと**それより下の全部が動く**（`SCOPE_LABEL_Y` 以降は加算で導出している）。
-    /// 位置を定数で書き直したり、挟む場所を間違えたりすると、隣の欄と重なって片方が
-    /// 押せなくなる——96 DPI では 1〜2px の重なりが見えないので目視では気付けない。
+    /// Inserting one field **moves everything below it** (everything from `SCOPE_LABEL_Y` onward
+    /// is derived by addition). If positions are rewritten as constants or the insertion point is
+    /// gotten wrong, it overlaps the neighboring field and one of them can no longer be pressed —
+    /// at 96 DPI an overlap of 1 to 2px is invisible, so it is not noticed by eye.
     #[test]
     fn the_when_field_sits_between_the_patterns_field_and_the_per_item_checkbox() {
         let row = |wanted: i32| {
             *field_layout()
                 .iter()
                 .find(|(id, ..)| *id == wanted)
-                .unwrap_or_else(|| panic!("id {wanted} の行がレイアウトに無い"))
+                .unwrap_or_else(|| panic!("id {wanted} has no row in the layout"))
         };
 
         let (_, _, patterns_y, _, patterns_h) = row(ID_PATTERNS_EDIT);
@@ -1076,52 +1136,56 @@ mod tests {
         let (_, _, scope_label_y, ..) = row(ID_SCOPE_LABEL);
         assert!(
             patterns_y + patterns_h <= when_label_y,
-            "when 見出しがパターン欄と重なっている"
+            "the when heading overlaps the patterns field"
         );
         assert!(
             when_label_y + when_label_h <= when_edit_y,
-            "when 欄が見出しと重なっている"
+            "the when field overlaps its heading"
         );
         assert!(
             when_edit_y + when_edit_h <= per_item_y,
-            "反復実行のチェックが when 欄と重なっている"
+            "the repeated-run check overlaps the when field"
         );
         assert!(
             per_item_y + per_item_h <= scope_label_y,
-            "スコープ見出しと重なっている"
+            "it overlaps the scope heading"
         );
         assert!(
             scope_label_y < SCOPE_FIRST_Y,
-            "スコープのチェックが見出しより上へ来ている"
+            "the scope check boxes come above the heading"
         );
     }
 
-    /// レイアウトの id は重複しない。
+    /// The ids in the layout do not duplicate.
     ///
-    /// 同じ id を 2 行が持つと、`GetDlgItem` が先に作られたほうだけを返し、**後の行は
-    /// 生成されるのに触れないコントロール**になる（フォント適用も片方だけ）。欄を足す
-    /// たびに手で確かめる代わりに、ここで数える。
+    /// If two rows have the same id, `GetDlgItem` returns only the one created first, and **the
+    /// later row becomes a control that is created but cannot be touched** (the font is also
+    /// applied to only one of them). Instead of checking by hand every time a field is added, they
+    /// are counted here.
     #[test]
     fn every_control_id_in_the_layout_is_unique() {
         let ids: Vec<i32> = field_layout().into_iter().map(|(id, ..)| id).collect();
         let unique: std::collections::BTreeSet<i32> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), ids.len(), "レイアウトに重複した id がある");
-        // ボタン帯とも衝突しない。
+        assert_eq!(unique.len(), ids.len(), "the layout has duplicated ids");
+        // They do not collide with the button band either.
         for button in [ID_OK_BTN, ID_CANCEL_BTN] {
             assert!(
                 !unique.contains(&button),
-                "id {button} がボタンと衝突している"
+                "id {button} collides with a button"
             );
         }
     }
 
-    /// 凡例の高さは行数から出す（マクロを足すと自動で伸びる）。
+    /// The height of the legend is derived from the number of rows (it grows automatically when a
+    /// macro is added).
     ///
-    /// 定数で持つと、足したマクロの行が枠の外に落ちて**静かに見えなくなる**。
+    /// Held as a constant, the row of an added macro would drop outside the frame and **silently
+    /// become invisible**.
     ///
-    /// **1 行あたりの高さが足りているかはここでは分からない**（実フォントの行送りに依存する）。
-    /// [`LEGEND_LINE_H`] が 16 だったときこのテストは緑のまま `$O` の行が切れていた——
-    /// そちらは実機の描画でしか確かめられない（#867 の検証で実測して 20 にした）。
+    /// **Whether the height per row is sufficient cannot be known here** (it depends on the real
+    /// font's line pitch). When [`LEGEND_LINE_H`] was 16 this test stayed green while the `$O` row
+    /// was cut off — that can be checked only by drawing on a real machine (measured in the
+    /// verification of #867 and set to 20).
     #[test]
     fn the_legend_area_grows_with_the_macro_count() {
         assert_eq!(LEGEND_ENTRY_COUNT, CommandMacro::ALL.len() + 1);
@@ -1129,24 +1193,30 @@ mod tests {
             LEGEND_H,
             LEGEND_LINE_H * ((CommandMacro::ALL.len() as i32 + 2) / 2 + 1)
         );
-        // 2 列のどちらも確保した行数に収まる（左列へ多い側を詰める）。
+        // Both of the 2 columns fit in the reserved number of rows (the left column takes the
+        // larger share).
         const { assert!(LEGEND_ROWS * 2 >= LEGEND_ENTRY_COUNT as i32) };
-        // 列どうしが重ならず、右列がダイアログの内側に収まる。
+        // The columns do not overlap, and the right column fits inside the dialog.
         const { assert!(LEGEND_COLUMN_W * 2 + LEGEND_COLUMN_GAP <= FIELD_W) };
-        // 主モニター（2560x1440 @150% ＝ 960 DIP、タスクバーを除く作業領域は約 912）に
-        // タイトルバーごと収まる高さ。1 列のまま #1537 のマクロを足すと 876 になり、
-        // タイトルバー込みで作業領域をはみ出していた。
+        // A height that fits, title bar included, in the primary monitor (2560x1440 @150% = 960
+        // DIP; the work area excluding the taskbar is about 912). Adding the macros of #1537 to a
+        // single column would make it 876, which stuck out of the work area with the title bar.
         const {
             assert!(
                 DIALOG_CLIENT_HEIGHT <= 820,
-                "主モニターの作業領域に収まらない"
+                "it does not fit in the work area of the primary monitor"
             )
         };
-        const { assert!(BUTTON_Y > LEGEND_Y + LEGEND_H, "ボタンが凡例に重なっている") };
+        const {
+            assert!(
+                BUTTON_Y > LEGEND_Y + LEGEND_H,
+                "the button overlaps the legend"
+            )
+        };
         const {
             assert!(
                 DIALOG_CLIENT_HEIGHT > BUTTON_Y + 30,
-                "ボタンがダイアログの外に出ている"
+                "the button sticks out of the dialog"
             )
         };
     }

@@ -1,12 +1,14 @@
-//! 「外部アプリ > ユーザーコマンド」パネル（#867）。`Ctrl+U` のランチャーに並べる外部コマンドを
-//! 登録する。
+//! The "External apps > User commands" panel (#867). It registers the external commands listed in
+//! the `Ctrl+U` launcher.
 //!
-//! 1 件の内容（表示名・実行ファイル・引数テンプレート・作業ディレクトリ）は
-//! [`UserCommandEditDialog`] で編集し、このパネルは**並びと件数**だけを扱う。ランチャーは
-//! 登録順に並ぶので、「上へ／下へ」は見た目の整理ではなく実際の並び替えになる。
+//! The contents of one entry (display name, executable, argument template, working directory) are
+//! edited in [`UserCommandEditDialog`], and this panel handles only the **order and the count**.
+//! The launcher lists entries in registration order, so the up / down buttons are an actual
+//! reordering, not tidying the look.
 //!
-//! 値の保持源は編集中の [`RefCell`] で、OK 押下時にまとめて config へ書き出す
-//! （キャンセルで破棄されるべき編集を config へ触れさせない）。
+//! The source of the values is the [`RefCell`] under edit, and everything is written to the config
+//! together when OK is pressed (so an edit that should be discarded on cancel never touches the
+//! config).
 
 use std::cell::RefCell;
 
@@ -31,7 +33,7 @@ use crate::presentation::dialogs::user_command_edit_dialog::UserCommandEditDialo
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はダイアログ全体で一意にする（#855）。1000 番台はビューアーが使用中。
+// Control ids are made unique across the whole dialog (#855). The 1000s are in use by the viewer.
 pub const ID_UC_DESC_LABEL: i32 = 1100;
 pub const ID_UC_LISTBOX: i32 = 1101;
 pub const ID_UC_BTN_ADD: i32 = 1102;
@@ -53,11 +55,12 @@ const BTN_EDIT_X: i32 = BTN_ADD_X + BTN_W + 8; // 120
 const BTN_DELETE_X: i32 = BTN_EDIT_X + BTN_W + 8; // 224
 const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + 8; // 328
 const BTN_DOWN_X: i32 = BTN_UP_X + BTN_ARROW_W + 8; // 376
-/// 件数の確認（#1345）は登録の並びとは別の話なので、ボタン帯より下へ独立して置く。
+/// The count confirmation (#1345) is a separate matter from the order of the registrations, so it
+/// is placed independently below the button band.
 const THRESHOLD_LABEL: (i32, i32, i32, i32) = (16, BTN_Y + BTN_H + 12, 488, 36);
 const THRESHOLD_EDIT: (i32, i32, i32, i32) = (16, THRESHOLD_LABEL.1 + 40, 120, 24);
 
-/// (id, x, 幅)。生成・再配置で共有する。
+/// (id, x, width). Shared by creation and re-layout.
 const BUTTONS: &[(i32, i32, i32)] = &[
     (ID_UC_BTN_ADD, BTN_ADD_X, BTN_W),
     (ID_UC_BTN_EDIT, BTN_EDIT_X, BTN_W),
@@ -78,23 +81,27 @@ const ALL_IDS: [i32; 9] = [
     ID_UC_THRESHOLD_EDIT,
 ];
 
-/// 確認閾値の入力欄に出す初期値。`None`（既定のまま）は空欄。
+/// The initial value shown in the confirmation threshold input field. `None` (left at the default)
+/// is blank.
 fn threshold_text(value: Option<i64>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-/// 入力された閾値を保存値へ丸める。空欄は `None`（＝既定）。
+/// Rounds the typed threshold into the stored value. A blank is `None` (= default).
 ///
-/// `write_to_config` の中へ直接書かずに関数へ出してあるのは `panel_editor` と同じ理由で、
-/// `write_to_config` が HWND を要求してテストから呼べないため。中に置いたままだとテスト側で
-/// 丸め方を書き写すことになり、**実装のクランプを外しても書き写しのほうが緑を出し続ける**。
+/// It is put in a function instead of being written directly inside `write_to_config` for the same
+/// reason as `panel_editor`: `write_to_config` requires an HWND and cannot be called from a test.
+/// If left inside, the test would have to copy the rounding, and **the copy would stay green even
+/// with the implementation's clamp removed**.
 fn clamp_threshold(typed: Option<i64>) -> Option<i64> {
     typed.map(|count| count.clamp(0, MAX_LAUNCH_CONFIRM_THRESHOLD))
 }
 
-/// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` へ倒す。
+/// Reads a numeric input field. A blank field is `None` (left at the default), and input that
+/// cannot be read as a number also falls to `None`.
 ///
-/// `ES_NUMBER` が数字以外を弾くので、ここへ来る非数値は事実上「空欄」と桁あふれだけである。
+/// `ES_NUMBER` rejects anything but digits, so the only non-numeric input that gets here is
+/// effectively "blank" and overflow.
 fn read_number(hwnd: HWND) -> Option<i64> {
     let length = unsafe { GetWindowTextLengthW(hwnd) };
     if length <= 0 {
@@ -108,17 +115,17 @@ fn read_number(hwnd: HWND) -> Option<i64> {
         .ok()
 }
 
-/// ユーザーコマンドカテゴリのパネル。
+/// The panel of the User commands category.
 pub struct UserCommandsPanel {
     container: HWND,
     listbox: HWND,
     threshold: HWND,
     h_font: HFONT,
-    /// 編集中の登録（OK 押下で config へ書き出す）。
+    /// The registrations under edit (written to the config when OK is pressed).
     entries: RefCell<Vec<UserCommandConfig>>,
 }
 
-/// ユーザーコマンドパネルのコントロールを生成する。
+/// Creates the controls of the user commands panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -154,7 +161,8 @@ pub fn create(
             .text(&text)
             .rect(x, BTN_Y, w, BTN_H)
             .id(id);
-        // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+        // The second and later buttons of the band are placed in the same group so that the arrow
+        // keys move to the neighbor (#1697).
         if index == 0 {
             builder.build()?
         } else {
@@ -202,8 +210,9 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    // 編集中は**不完全な登録も保持する**（`user_commands()` の絞り込みは実行時のもので、
-    // ここで落とすと打ちかけの登録が設定を開き直すたびに消える）。
+    // While editing, **incomplete registrations are kept too** (the narrowing in `user_commands()`
+    // is a runtime one, and dropping them here would erase a half-typed registration every time
+    // the settings are reopened).
     let entries = config.user_commands.clone().unwrap_or_default();
     let panel = UserCommandsPanel {
         container: parent,
@@ -217,7 +226,7 @@ pub fn create(
 }
 
 impl UserCommandsPanel {
-    /// リストボックスを現在の登録で組み直す。
+    /// Rebuilds the list box with the current registrations.
     fn populate(&self) {
         unsafe {
             let _ = SendMessageW(self.listbox, LB_RESETCONTENT, None, None);
@@ -269,8 +278,9 @@ impl UserCommandsPanel {
         let Some(current) = siblings.get(index).cloned() else {
             return;
         };
-        // 編集中の行の**位置**も渡す。エイリアスの検証は「その行を差し替えたらこうなる」を
-        // 組んで行うので、位置が要る（#1344 / PR #1534 レビュー P2）。
+        // The **position** of the row under edit is passed too. The alias validation is done by
+        // building "what it becomes if that row is replaced", so the position is needed (#1344 /
+        // PR #1534 review P2).
         let Some(edited) =
             UserCommandEditDialog::show(window, self.h_font, Some(&current), siblings, Some(index))
         else {
@@ -293,7 +303,8 @@ impl UserCommandsPanel {
             entries.remove(index);
         }
         self.populate();
-        // 消した位置に次の行を残す（末尾を消したときだけ 1 つ上へ）。
+        // Leave the next row at the removed position (move up by one only when the last was
+        // removed).
         let count = self.entries.borrow().len();
         if count > 0 {
             self.select(index.min(count - 1));
@@ -317,14 +328,16 @@ impl UserCommandsPanel {
     }
 }
 
-/// リストボックスに出す 1 行。表示名・エイリアス・実行ファイルを並べる。
+/// One row shown in the list box. It lines up the display name, the alias and the executable.
 ///
-/// 実行ファイルも出すのは、同じ表示名で対象だけ違う登録（32bit / 64bit 版など）を
-/// 見分けられるようにするため。表示名が空の（＝ランチャーに出ない）登録は、その旨を
-/// 名前の代わりに出す——一覧から消すと「保存したのに無くなった」に見える。
+/// The executable is shown too so that registrations with the same display name but different
+/// targets (32-bit / 64-bit builds, etc.) can be told apart. A registration whose display name is
+/// empty (= does not appear in the launcher) shows that fact in place of the name — removing it
+/// from the list would look like "saved but gone".
 ///
-/// エイリアス（#1344）は付いている登録だけ角括弧で添える。開かないと分からないと、
-/// 「どれに名前を付けたか」を確かめるのに 1 件ずつ編集ダイアログを開くことになる。
+/// The alias (#1344) is appended in square brackets only for registrations that have one. If it
+/// could not be told without opening, checking "which ones got a name" would mean opening the edit
+/// dialog one entry at a time.
 fn list_label(entry: &UserCommandConfig) -> String {
     let name = entry
         .display_name()
@@ -347,13 +360,14 @@ impl SettingsPanel for UserCommandsPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // 空でも `Some(vec![])` を書き出す。`None` へ畳むと
-        // `skip_serializing_if = "Option::is_none"` でキーごと消え、**旧 config の登録が
-        // 生き残る**（＝設定で消したのにランチャーへまだ出る。#855 と同型）。
+        // Even when empty, write out `Some(vec![])`. Collapsing it to `None` would make
+        // `skip_serializing_if = "Option::is_none"` remove the key altogether, and **the old
+        // config's registrations would survive** (i.e. they still appear in the launcher even
+        // though they were cleared in the settings; the same type as #855).
         config.user_commands = Some(self.entries.borrow().clone());
 
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。登録の配列とは
-        // 別セクションなので、片方だけを書き換える。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). It is a separate
+        // section from the array of registrations, so only one of them is rewritten.
         let mut options = config.user_command.clone().unwrap_or_default();
         options.confirm_threshold = clamp_threshold(read_number(self.threshold));
         config.user_command = Some(options);
@@ -435,7 +449,7 @@ mod tests {
         }
     }
 
-    /// 手順（#1536）だけの登録は、実行ファイルの代わりに手順を並べる。
+    /// A registration with only steps (#1536) lines up the steps in place of the executable.
     #[test]
     fn list_label_shows_steps_for_a_steps_entry() {
         crate::tests::i18n::init_i18n();
@@ -449,9 +463,11 @@ mod tests {
         );
     }
 
-    /// 一覧の行は表示名と実行ファイルを並べ、名前が無い登録も**消さずに**出す。
+    /// A row of the list shows the display name and the executable side by side, and a registration
+    /// without a name is shown **without being removed**.
     ///
-    /// 消すと「保存したのに設定を開き直したら無くなった」に見える（実体は残っている）。
+    /// Removing it would look like "saved, but gone when the settings were reopened" (the real
+    /// entity remains).
     #[test]
     fn the_list_shows_every_entry_including_incomplete_ones() {
         crate::tests::i18n::init_i18n();
@@ -460,82 +476,86 @@ mod tests {
             list_label(&entry(Some("差分"), Some("diff.exe"))),
             "差分  —  diff.exe"
         );
-        // エイリアス（#1344）を付けた登録は、開かなくても一覧でそれと分かる。
+        // A registration with an alias (#1344) can be recognized in the list without opening it.
         assert_eq!(
             list_label(&aliased("差分", "win-merge", "diff.exe")),
             "差分 [win-merge]  —  diff.exe"
         );
-        // 名前が無い登録も行としては出る（実行ファイルだけ書いた打ちかけ）。
+        // A registration without a name also appears as a row (a half-typed one with only the
+        // executable written).
         let unnamed = list_label(&entry(None, Some("diff.exe")));
         assert!(
             unnamed.ends_with("diff.exe"),
-            "実行ファイルは出す: {unnamed}"
+            "the executable is shown: {unnamed}"
         );
         assert_ne!(
             unnamed, "  —  diff.exe",
-            "名前欄が空でも空白ではなくその旨を出す"
+            "even when the name field is empty, that fact is shown instead of blank"
         );
     }
 
-    /// ボタンの帯はリストボックスの下に収まり、互いに重ならない。
+    /// The button band fits under the list box and the buttons do not overlap each other.
     ///
-    /// 重なると押せないボタンができる（DPI を上げたときに顕在化する）。
+    /// Overlapping would make an unpressable button (it shows up when the DPI is raised).
     #[test]
     fn the_buttons_sit_below_the_list_without_overlapping() {
         assert!(
             BTN_Y >= LISTBOX.1 + LISTBOX.3,
-            "ボタンがリストに重なっている"
+            "the buttons overlap the list"
         );
         for pair in BUTTONS.windows(2) {
             let (_, left_x, left_w) = pair[0];
             let (_, right_x, _) = pair[1];
             assert!(
                 left_x + left_w <= right_x,
-                "ボタンが横に重なっている: {left_x}+{left_w} > {right_x}"
+                "the buttons overlap horizontally: {left_x}+{left_w} > {right_x}"
             );
         }
         let (_, last_x, last_w) = *BUTTONS.last().unwrap();
         assert!(
             last_x + last_w <= LISTBOX.0 + LISTBOX.2,
-            "最後のボタンがリストの右端をはみ出している"
+            "the last button sticks out past the right edge of the list"
         );
     }
 
-    /// 確認件数の欄はボタン帯の下に収まり、パネルの下端（ボタン領域）を越えない（#1345）。
+    /// The confirmation-count field fits below the button band and does not go past the bottom
+    /// edge of the panel (the button area) (#1345).
     ///
-    /// 越えると入力欄が OK / キャンセルの帯に隠れて**触れない設定**になる。DPI を上げると
-    /// 顕在化するので、96 DPI の目視だけでは気付けない。
+    /// If it did, the input field would be hidden behind the OK / Cancel band and become a
+    /// **setting that cannot be touched**. It shows up when the DPI is raised, so it goes unnoticed
+    /// by eye at 96 DPI alone.
     #[test]
     fn the_threshold_field_sits_below_the_buttons_and_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         assert!(
             THRESHOLD_LABEL.1 >= BTN_Y + BTN_H,
-            "確認件数の見出しがボタン帯に重なっている"
+            "the confirmation-count heading overlaps the button band"
         );
         assert!(
             THRESHOLD_EDIT.1 >= THRESHOLD_LABEL.1 + THRESHOLD_LABEL.3,
-            "入力欄が見出しに重なっている"
+            "the input field overlaps the heading"
         );
         assert!(
             THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3 <= BUTTON_AREA_TOP,
-            "入力欄がボタン領域へはみ出している: {} > {BUTTON_AREA_TOP}",
+            "the input field sticks out into the button area: {} > {BUTTON_AREA_TOP}",
             THRESHOLD_EDIT.1 + THRESHOLD_EDIT.3
         );
     }
 
-    /// 書き出し側でも閾値をクランプする（#1345。`panel_editor` と同じ表）。
+    /// The threshold is clamped on the write side too (#1345; the same table as `panel_editor`).
     ///
-    /// `0` を下限へ丸めないのは、それが利用者の明示的な「確認を出すな」だから。
+    /// `0` is not rounded up to the lower bound because it is the user's explicit "do not ask for
+    /// confirmation".
     #[test]
     fn the_threshold_is_clamped_on_write() {
-        assert_eq!(clamp_threshold(None), None, "空欄は既定のまま");
-        assert_eq!(clamp_threshold(Some(0)), Some(0), "0 は確認しない");
+        assert_eq!(clamp_threshold(None), None, "a blank stays at the default");
+        assert_eq!(clamp_threshold(Some(0)), Some(0), "0 means no confirmation");
         assert_eq!(clamp_threshold(Some(25)), Some(25));
         assert_eq!(
             clamp_threshold(Some(-5)),
             Some(0),
-            "負値は 0（確認しない）へ寄せる"
+            "a negative value is pulled to 0 (no confirmation)"
         );
         assert_eq!(
             clamp_threshold(Some(MAX_LAUNCH_CONFIRM_THRESHOLD + 1)),
@@ -543,10 +563,12 @@ mod tests {
         );
     }
 
-    /// 入力欄の初期値は保存値をそのまま出し、未設定は空欄（＝既定のまま）。
+    /// The input field's initial value shows the stored value as it is, and unset is blank (= left
+    /// at the default).
     ///
-    /// 未設定のときに既定値（10）を書き込んで見せると、**一度開いて OK を押しただけで
-    /// 明示指定へ変わる**——次に既定を変えてもその環境だけ古い値のまま残る。
+    /// If the default (10) were written in and shown when unset, **merely opening it once and
+    /// pressing OK would turn it into an explicit setting** — even if the default is changed
+    /// next, only that environment would stay at the old value.
     #[test]
     fn an_unset_threshold_shows_as_an_empty_field() {
         assert_eq!(threshold_text(None), "");

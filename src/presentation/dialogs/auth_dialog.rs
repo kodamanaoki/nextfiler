@@ -17,22 +17,22 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 const AUTH_TIMEOUT_TIMER: usize = 10;
-const AUTH_TIMEOUT_MS: u32 = 120_000; // 120秒
+const AUTH_TIMEOUT_MS: u32 = 120_000; // 120 seconds
 pub const WM_APP_AUTHORIZATION_COMPLETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 99;
 
 const ID_MESSAGE: i32 = 101;
 const ID_DESCRIPTION: i32 = 102;
 const ID_CANCEL: i32 = 2;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const TEXT_MARGIN_X: i32 = 30;
 const TEXT_WIDTH: i32 = 340;
 const MESSAGE_Y: i32 = 20;
 const MESSAGE_H: i32 = 25;
 const DESCRIPTION_Y: i32 = 55;
-const DESCRIPTION_H: i32 = 60; // 2行テキスト分 + 余裕
+const DESCRIPTION_H: i32 = 60; // room for two lines of text + margin
 const CANCEL_BUTTON_Y: i32 = 127; // DESCRIPTION_Y(55) + DESCRIPTION_H(60) + BUTTON_AREA_TOP_MARGIN(12)
-const DIALOG_HEIGHT: i32 = 169; // CANCEL_BUTTON_Y(127) + BUTTON_H(30) + 下マージン(12)
+const DIALOG_HEIGHT: i32 = 169; // CANCEL_BUTTON_Y(127) + BUTTON_H(30) + bottom margin(12)
 
 struct AuthDialogState {
     window: HWND,
@@ -41,8 +41,9 @@ struct AuthDialogState {
     owned_font: Option<HFONT>,
     cancelled: bool,
     dpi: u32,
-    /// 認証対象サービスの表示ラベル（"Google Drive" 等）。タイトルは [`AuthWaitDialog::show`]
-    /// 本体で、説明文は [`DialogHandler::on_create`] で解決されるため、状態として持ち回る。
+    /// The display label of the service being authenticated ("Google Drive" and so on). The title
+    /// is resolved in the body of [`AuthWaitDialog::show`] and the description in
+    /// [`DialogHandler::on_create`], so it is carried around as state.
     service_label: String,
 }
 
@@ -55,14 +56,14 @@ impl DialogHandler for AuthDialogState {
         self.window = window;
         let dpi = self.dpi;
 
-        // メッセージテキスト
+        // The message text
         let _ = ControlBuilder::new(window, dpi)
             .text(&crate::fl!("auth-dialog-message"))
             .rect(TEXT_MARGIN_X, MESSAGE_Y, TEXT_WIDTH, MESSAGE_H)
             .id(ID_MESSAGE)
             .build();
 
-        // 説明テキスト
+        // The description text
         let _ = ControlBuilder::new(window, dpi)
             .text(&crate::fl!(
                 "auth-dialog-description",
@@ -72,7 +73,7 @@ impl DialogHandler for AuthDialogState {
             .id(ID_DESCRIPTION)
             .build();
 
-        // キャンセルボタン（右端マージン 12px に揃える）
+        // The Cancel button (aligned to the right margin of 12px)
         let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
         let _ = ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -82,7 +83,7 @@ impl DialogHandler for AuthDialogState {
             .id(ID_CANCEL)
             .build();
 
-        // タイムアウトタイマー設定
+        // Set the timeout timer
         unsafe {
             let _ = SetTimer(Some(window), AUTH_TIMEOUT_TIMER, AUTH_TIMEOUT_MS, None);
         }
@@ -115,7 +116,7 @@ impl DialogHandler for AuthDialogState {
 
         self.dpi = new_dpi;
 
-        // フォントを新しい DPI 用に再生成して適用する
+        // Recreate the font for the new DPI and apply it
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
@@ -129,7 +130,7 @@ impl DialogHandler for AuthDialogState {
             }
         }
 
-        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        // Move the window to the size and position recommended by Windows
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -142,7 +143,7 @@ impl DialogHandler for AuthDialogState {
             );
         }
 
-        // 子コントロールを新しい DPI に合わせて再配置する
+        // Rearrange the child controls to fit the new DPI
         let dpi = new_dpi;
         let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
 
@@ -225,13 +226,14 @@ impl DialogHandler for AuthDialogState {
 pub struct AuthWaitDialog;
 
 impl AuthWaitDialog {
-    /// 認証待機ダイアログを表示（モーダル）
+    /// Shows the authentication wait dialog (modal).
     ///
-    /// - `service`: 認証対象サービス。タイトルと説明文にサービス名を差し込む（#1515。
-    ///   渡さなかった頃は SharePoint 固定文言が全サービスで出ていた）。表示名は統合スキーム
-    ///   レジストリの [`service_display_label`]（表示の単一ソース）から引く。
+    /// - `service`: the service being authenticated. The service name is inserted into the title
+    ///   and the description (#1515. Before it was passed, the fixed SharePoint wording appeared
+    ///   for every service). The display name is looked up from [`service_display_label`] of the
+    ///   unified scheme registry (the single source for display).
     ///
-    /// 戻り値: true=正常クローズ, false=キャンセル/タイムアウト
+    /// Return value: true = closed normally, false = canceled / timed out
     pub fn show<F>(parent: HWND, h_font: HFONT, service: ServiceType, on_created: F) -> bool
     where
         F: FnOnce(HWND),
@@ -241,9 +243,9 @@ impl AuthWaitDialog {
             if d == 0 { BASE_DPI } else { d }
         };
 
-        // `service_display_label` はクラウド以外で `None`。`ServiceType` は全バリアントが
-        // クラウドなので現状ここは常に `Some` だが、ロケール非依存の `brand_name` へ倒して
-        // 空タイトルにはしない。
+        // `service_display_label` gives `None` for anything but a cloud kind. Every variant of
+        // `ServiceType` is a cloud kind, so at present this is always `Some`, but it falls to the
+        // locale-independent `brand_name` so that the title is never empty.
         let service_label =
             service_display_label(service).unwrap_or_else(|| service.brand_name().to_string());
 
@@ -295,8 +297,8 @@ mod tests {
     use super::*;
     use windows::core::PCWSTR;
 
-    /// 検証用のダイアログ相当。`IsDialogMessageW` が見るのはクラスではなく子のスタイルなので、
-    /// 登録クラスでないただの窓で足りる。
+    /// A stand-in for the dialog, for verification. What `IsDialogMessageW` looks at is the style
+    /// of the children, not the class, so a plain window that is not a registered class is enough.
     fn host() -> HWND {
         unsafe {
             CreateWindowExW(
@@ -314,15 +316,15 @@ mod tests {
                 None,
             )
         }
-        .expect("検証用ウィンドウを作れない")
+        .expect("cannot create the window for verification")
     }
 
-    /// このダイアログは操作要素がキャンセル 1 個しかない。`WS_TABSTOP` を落とすと巡回先が
-    /// 1 つも無くなり、**Tab が完全に死ぬ**——ブラウザー認証の待ち受け中に出る窓なので、
-    /// キーボードだけでは取り消せなくなる（#1682）。
+    /// This dialog has only one operable element, Cancel. If `WS_TABSTOP` is dropped, there is no
+    /// tab stop at all and **Tab dies completely** — this window appears while waiting for browser
+    /// authentication, so it could no longer be canceled with the keyboard alone (#1682).
     ///
-    /// 測るのは `GetNextDlgTabItem`（`IsDialogMessageW` が Tab の行き先を決めるのに使う関数）。
-    /// `None` を渡すと巡回の先頭が返る。
+    /// What is measured is `GetNextDlgTabItem` (the function `IsDialogMessageW` uses to decide
+    /// where Tab goes). Passing `None` returns the head of the tab order.
     #[test]
     fn the_only_control_is_reachable_by_tab() {
         let host = host();
@@ -337,12 +339,11 @@ mod tests {
         };
         state.on_create(host);
 
-        let cancel =
-            unsafe { GetDlgItem(Some(host), ID_CANCEL) }.expect("キャンセルが見つからない");
+        let cancel = unsafe { GetDlgItem(Some(host), ID_CANCEL) }.expect("Cancel not found");
         let first = unsafe { GetNextDlgTabItem(host, None, false) }
-            .expect("巡回先が 1 つも無い（Tab が死んでいる）");
+            .expect("no tab stop at all (Tab is dead)");
 
-        assert_eq!(first, cancel, "Tab の行き先がキャンセルでない");
+        assert_eq!(first, cancel, "the destination of Tab is not Cancel");
 
         unsafe {
             let _ = KillTimer(Some(host), AUTH_TIMEOUT_TIMER);

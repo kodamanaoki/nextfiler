@@ -1,18 +1,22 @@
-//! Seafile 接続ダイアログ（#2537）。
+//! The Seafile connection dialog (#2537).
 //!
-//! サーバー（host / port）・ユーザー名（メールアドレス）・パスワード・2 段階認証コード（任意）と、
-//! 「HTTPS を使う」「資格情報を保存する」を収集する。`s3_connect_dialog` と同じ
-//! `ControlBuilder` + `DialogHandler` + `dialog_wnd_proc` 構成。
+//! Collects the server (host / port), the user name (email address), the password, the two-factor
+//! authentication code (optional), and "Use HTTPS (recommended)" and "Save credentials". It has
+//! the same structure as `s3_connect_dialog`: `ControlBuilder` + `DialogHandler` +
+//! `dialog_wnd_proc`.
 //!
-//! S3 版との違い:
+//! Differences from the S3 version:
 //!
-//! - **パスワードは接続フローが API トークンへ引き換えるためだけに使う。** ダイアログの結果には
-//!   載るが、保存されるのは引き換えたトークンだけ（`Credential::ApiToken`）。
-//! - **2 段階認証コード欄がある。** 空なら送らない。サーバーが要求したら接続フローが
-//!   このダイアログを入力値を保ったまま開き直す（`initial_password` を渡した再表示では
-//!   コード欄にフォーカスを置く）。
-//! - **リージョンや開始パスの欄が無い。** 開始位置は常にライブラリ一覧（`/`）。
-//! - **HTTPS 既定オンで、平文は `seafilehttp://`。** 短いスキーム（`seafile://`）が HTTPS 側。
+//! - **The password is used only for the connection flow to exchange it for an API token.** It is
+//!   carried in the result of the dialog, but only the exchanged token is saved
+//!   (`Credential::ApiToken`).
+//! - **There is a two-factor authentication code field.** It is not sent when empty. When the
+//!   server asks for it, the connection flow reopens this dialog keeping the input values (on a
+//!   redisplay with `initial_password`, the focus is put on the code field).
+//! - **There are no region or start path fields.** The start position is always the library list
+//!   (`/`).
+//! - **HTTPS is on by default, and plain text is `seafilehttp://`.** The short scheme
+//!   (`seafile://`) is the HTTPS side.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,11 +42,11 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-/// BST_CHECKED / BST_UNCHECKED。
+/// BST_CHECKED / BST_UNCHECKED.
 const BST_CHECKED: isize = 1;
 const BST_UNCHECKED: isize = 0;
 
-// コントロール ID
+// Control IDs
 const ID_HOST_LABEL: i32 = 101;
 const ID_HOST_EDIT: i32 = 102;
 const ID_PORT_LABEL: i32 = 103;
@@ -59,12 +63,13 @@ const ID_SAVE_CREDS: i32 = 113;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
-/// ラベル列の幅。最長ラベルは日本語の「2 段階認証コード (任意):」で、S3 版の最長
-/// 「シークレットアクセスキー:」（12 文字）より短い。S3 版は 130 でも 150% DPI・日本語で末尾が
-/// 見切れて 165 に直した実績があるため、**S3 と同じ 165 / 195 をそのまま採る**
-/// （英語の「Username (email):」「2FA code (optional):」も同幅に収まる）。
+/// The width of the label column. The longest label is the Japanese `2 段階認証コード (任意):`,
+/// which is shorter than the longest one of the S3 version, `シークレットアクセスキー:` (12
+/// characters). The S3 version had its end cut off even at 130 on 150% DPI in Japanese and was
+/// fixed to 165, so **the same 165 / 195 as S3 is adopted as it is** (the English "Username
+/// (email):" and "2FA code (optional):" also fit in the same width).
 const LABEL_WIDTH: i32 = 165;
 const EDIT_X: i32 = 195;
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
@@ -101,24 +106,26 @@ const ALL_CONTROL_IDS: [i32; 15] = [
     ID_CANCEL_BTN,
 ];
 
-/// Seafile 接続ダイアログの結果。presentation の接続フローがこれを受けてログイン（トークンへの
-/// 引き換え）・永続化・FS 解決を行う。
+/// The result of the Seafile connection dialog. The connection flow in the presentation layer
+/// receives it and performs the sign-in (the exchange for a token), the persistence and the
+/// resolution of the FS.
 pub struct SeafileConnectResult {
     pub host: String,
     pub port: u16,
-    /// ログイン名（メールアドレス。`VirtualPath::Seafile` の `user` になる）。
+    /// The sign-in name (an email address; becomes the `user` of `VirtualPath::Seafile`).
     pub user: String,
-    /// パスワード。**トークンへの引き換えにだけ使い、保存しない。**
+    /// The password. **Used only for the exchange for a token, and not saved.**
     pub password: String,
-    /// 2 段階認証コード。空欄なら `None`。
+    /// The two-factor authentication code. `None` if the field is blank.
     pub otp: Option<String>,
-    /// HTTPS（`seafile://`）を使うか。偽なら平文 HTTP（`seafilehttp://`）。
+    /// Whether to use HTTPS (`seafile://`). If false, plain HTTP (`seafilehttp://`).
     pub secure: bool,
     pub save_credentials: bool,
 }
 
-/// 入力されたサーバー欄からホスト名だけを取り出す。URL を丸ごと貼っても通るよう、スキームと
-/// 末尾のパスを落とす。ポートが付いていれば host 側では捨てる（取り込みは [`extract_port`]）。
+/// Extracts only the host name from the entered server field. So that a whole pasted URL is
+/// accepted, the scheme and the trailing path are dropped. If a port is attached, it is discarded
+/// on the host side (it is picked up by [`extract_port`]).
 fn normalize_host(raw: &str) -> String {
     let authority = authority_of(raw);
     match authority.rsplit_once(':') {
@@ -129,13 +136,14 @@ fn normalize_host(raw: &str) -> String {
     }
 }
 
-/// サーバー欄にポートが含まれていれば取り出す（`host:8000` を貼ったときにポート欄へ移す）。
+/// Extracts the port if the server field contains one (when `host:8000` is pasted, it is moved to
+/// the port field).
 fn extract_port(raw: &str) -> Option<u16> {
     let (_, port) = authority_of(raw).rsplit_once(':')?;
     port.parse::<u16>().ok().filter(|p| *p > 0)
 }
 
-/// `scheme://` と最初の `/` 以降を落とした `host[:port]` 部分。
+/// The `host[:port]` part, with `scheme://` and everything from the first `/` dropped.
 fn authority_of(raw: &str) -> &str {
     let trimmed = raw.trim();
     let without_scheme = match trimmed.find("://") {
@@ -153,17 +161,18 @@ struct DialogState {
     initial_host: String,
     initial_port: u16,
     initial_user: String,
-    /// 再表示（2 段階認証コードの要求後）のときだけ `Some`。
+    /// `Some` only on a redisplay (after a request for a two-factor authentication code).
     initial_password: Option<String>,
     initial_secure: bool,
-    /// 「資格情報を保存する」の初期状態。開き直しでは前回の選択を保つ。
+    /// The initial state of "Save credentials". On reopening, the previous choice is kept.
     initial_save: bool,
 }
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端で入力を捨てる（#985）。
-        // メールアドレスもサーバー URL も表示幅を超えうるため必須。
+        // Without ES_AUTOHSCROLL a single-line EDIT discards input at the right edge of the
+        // visible width (#985). Required because both the email address and the server URL can
+        // exceed the visible width.
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let secret_style = edit_style | WINDOW_STYLE(ES_PASSWORD as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
@@ -224,7 +233,7 @@ impl DialogState {
             edit_style,
         )?;
 
-        // HTTPS チェックボックス
+        // The HTTPS check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("seafile-connect-dialog-use-tls"))
@@ -233,14 +242,14 @@ impl DialogState {
             .id(ID_SECURE)
             .build()?;
 
-        // 平文警告ラベル（HTTPS オフ時のみ表示）
+        // The plain-text warning label (shown only when HTTPS is off)
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("seafile-connect-dialog-plain-warning"))
             .rect(MARGIN_LEFT, WARN_Y, CHECKBOX_WIDTH, 20)
             .id(ID_WARN)
             .build()?;
 
-        // 資格情報を保存するチェックボックス
+        // The "Save credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("seafile-connect-dialog-save-credentials"))
@@ -249,7 +258,7 @@ impl DialogState {
             .id(ID_SAVE_CREDS)
             .build()?;
 
-        // 接続 / キャンセルボタン
+        // The Connect / Cancel buttons
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -261,7 +270,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(btn_xs[1], s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -272,7 +282,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// HTTPS チェックに応じて平文警告ラベルの表示／非表示を切り替える。
+    /// Shows or hides the plain-text warning label depending on the HTTPS check.
     fn update_plain_warning(window: HWND, secure: bool) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_WARN) {
@@ -281,8 +291,8 @@ impl DialogState {
         }
     }
 
-    /// HTTPS チェックの切り替えに追随してポート欄の既定値を入れ替える。
-    /// ユーザーが明示的に別のポートを入れている場合は触らない。
+    /// Swaps the default value of the port field following a toggle of the HTTPS check.
+    /// If the user has explicitly entered a different port, it is left alone.
     fn sync_default_port(window: HWND, secure: bool) {
         let current = Self::get_edit_text(window, ID_PORT_EDIT);
         let previous_default = default_port(!secure).to_string();
@@ -360,8 +370,9 @@ impl DialogState {
 
         let secure = Self::is_checked(window, ID_SECURE);
 
-        // ポートの決め方は S3 版と同じ: 欄が空かスキームの既定値のままなら、サーバー欄に書かれた
-        // ポート（`host:8000`）を優先し、既定と違う値を打っていればそれを尊重する。
+        // The port is decided as in the S3 version: if the field is empty or still at the default
+        // of the scheme, the port written in the server field (`host:8000`) takes priority, and if
+        // a value different from the default was typed, it is respected.
         let port_raw = Self::get_edit_text(window, ID_PORT_EDIT);
         let port_is_untouched =
             port_raw.trim().is_empty() || port_raw.trim() == default_port(secure).to_string();
@@ -390,7 +401,7 @@ impl DialogState {
             );
             return None;
         }
-        // パスワードは前後の空白も有効な文字になりうるので trim しない。
+        // Leading and trailing whitespace can be valid characters of a password, so do not trim.
         let password = Self::get_edit_text(window, ID_PASS_EDIT);
         if password.is_empty() {
             Self::error(
@@ -435,8 +446,8 @@ impl DialogHandler for DialogState {
         Self::set_checked(window, ID_SECURE, self.initial_secure);
         Self::set_checked(window, ID_SAVE_CREDS, self.initial_save);
         Self::update_plain_warning(window, self.initial_secure);
-        // 2 段階認証コードの要求で開き直したときは、入力済みのパスワードを戻してコード欄から
-        // 続けられるようにする。
+        // When reopened because of a request for a two-factor authentication code, restore the
+        // password that was already entered so that the user can continue from the code field.
         if let Some(password) = &self.initial_password {
             Self::set_edit_text(window, ID_PASS_EDIT, password);
             Self::focus(window, ID_OTP_EDIT);
@@ -574,13 +585,14 @@ impl DialogHandler for DialogState {
 pub struct SeafileConnectDialog;
 
 impl SeafileConnectDialog {
-    /// モーダルダイアログを表示する。接続が押されて検証に成功すれば `Some(result)`。
+    /// Shows the modal dialog. `Some(result)` if Connect is pressed and the validation succeeds.
     ///
-    /// `initial_*` を指定するとフィールドの初期値になる（アドレスバー
-    /// `seafile://user@host:port` からフォールバックで開く場合など）。`initial_password` を
-    /// 渡すと入力済みのパスワードを戻してコード欄にフォーカスを置く（2 段階認証コードの要求後の
-    /// 再表示用）。`initial_save` は「資格情報を保存する」の初期状態（初回は `true`、開き直しでは
-    /// 前回の選択を渡す）。
+    /// Specifying `initial_*` makes them the initial values of the fields (for example when it is
+    /// opened as a fallback from the address bar `seafile://user@host:port`). Passing
+    /// `initial_password` restores the password that was already entered and puts the focus on
+    /// the code field (for the redisplay after a request for a two-factor authentication code).
+    /// `initial_save` is the initial state of "Save credentials" (`true` the first time; on
+    /// reopening, the previous choice is passed).
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         parent: HWND,
@@ -595,7 +607,8 @@ impl SeafileConnectDialog {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
-        // 既定は HTTPS（オン）。アドレスバー `seafilehttp://` で開いた場合のみ平文既定。
+        // The default is HTTPS (on). Plain text is the default only when opened from the address
+        // bar with `seafilehttp://`.
         let secure = initial_secure.unwrap_or(true);
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
@@ -656,7 +669,7 @@ mod tests {
             normalize_host("  seafile.example.com  "),
             "seafile.example.com"
         );
-        // ポートは host から落とす（ポート欄が別にあるため）。
+        // The port is dropped from the host (because there is a separate port field).
         assert_eq!(normalize_host("localhost:8000"), "localhost");
         assert_eq!(normalize_host("http://localhost:8000/"), "localhost");
     }

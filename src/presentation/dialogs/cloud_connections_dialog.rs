@@ -45,11 +45,11 @@ const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const LISTVIEW_HEIGHT: i32 = 200;
 const LISTVIEW_COL_WIDTHS: [i32; 3] = [100, 140, 220];
 const BUTTON_H: i32 = 30;
-/// ボタン下マージン
+/// The margin below the buttons
 const BUTTON_BOTTOM: i32 = 12;
-/// ボタン上のセパレータ〜ボタン間マージン
+/// The margin between the separator above the buttons and the buttons
 const BUTTON_TOP_MARGIN: i32 = 12;
-/// 初期ダイアログ高さ
+/// The initial dialog height
 const DIALOG_CLIENT_HEIGHT: i32 =
     LISTVIEW_Y + LISTVIEW_HEIGHT + BUTTON_TOP_MARGIN + BUTTON_TOP_MARGIN + BUTTON_H + BUTTON_BOTTOM;
 
@@ -62,22 +62,24 @@ const ALL_CONTROL_IDS: [i32; 5] = [
 ];
 
 fn is_cloud_path(path: &str) -> bool {
-    // 「クラウドか」は VirtualPath の単一定義（#777）を使う。個別バリアント列挙だと
-    // Dropbox/Box を取りこぼす（かつては 3 バリアント限定で service_name が "other" に落ちた）。
+    // "Is it a cloud" uses the single definition of VirtualPath (#777). Enumerating the variants
+    // individually misses Dropbox/Box (it used to be limited to 3 variants, and service_name fell
+    // to "other").
     VirtualPath::from_string(path).is_cloud()
 }
 
 fn service_name(path: &str) -> String {
-    // サービス表示名は統合スキームレジストリの単一ソース（`display_name`）から引く（#779）。
-    // バリアント個別 match を廃し、サービス追加はレジストリ 1 定義で波及する。非クラウドは
-    // `_other`（`cloud_entries` で事前に is_cloud 濾過されるため実質フォールバック）。
+    // The service display name is looked up from the single source of the unified scheme registry
+    // (`display_name`) (#779). The per-variant match is abolished, and adding a service
+    // propagates through one definition in the registry. A non-cloud one is `_other` (it is
+    // effectively a fallback, because `cloud_entries` has already filtered by is_cloud).
     VirtualPath::from_string(path)
         .service_type()
         .and_then(crate::application::navigator::service_display_label)
         .unwrap_or_else(|| crate::fl!("cloud-connections-service-other"))
 }
 
-/// Google Drive パスを web URL 形式に変換する。その他のパスはそのまま返す。
+/// Converts a Google Drive path to the web URL form. Any other path is returned as it is.
 fn cloud_path_display(folder: &RegisteredFolder) -> String {
     if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path)
         && let Some((id, _)) = segments.last()
@@ -90,7 +92,8 @@ fn cloud_path_display(folder: &RegisteredFolder) -> String {
     folder.path.clone()
 }
 
-/// label が設定されている場合はそれを優先。Google Drive は id:name 形式から name を抽出する。
+/// If a label is set, it takes priority. For Google Drive, the name is extracted from the id:name
+/// form.
 fn cloud_display_name(folder: &RegisteredFolder) -> String {
     if let Some(label) = &folder.label {
         return label.clone();
@@ -104,7 +107,8 @@ fn cloud_display_name(folder: &RegisteredFolder) -> String {
     folder.display_label()
 }
 
-/// cloud エントリのみを working_folders から抽出し (working_index, folder) のペアを返す。
+/// Extracts only the cloud entries from working_folders and returns pairs of (working_index,
+/// folder).
 fn cloud_entries(folders: &[RegisteredFolder]) -> Vec<(usize, RegisteredFolder)> {
     folders
         .iter()
@@ -206,7 +210,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(*x, btn_y, s(96, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // From the second one of the band on, place them in the same group so that arrow keys
+            // move to the neighbor (#1697).
             if index == 0 {
                 builder.build()?
             } else {
@@ -218,7 +223,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// ウィンドウサイズ変更時にコントロールを再配置する。
+    /// Rearranges the controls when the window size changes.
     fn resize_controls(&self, window: HWND) {
         let dpi = self.dpi;
         let client_w = self.client_w;
@@ -522,7 +527,7 @@ impl DialogHandler for DialogState {
                 suggested_rect.bottom - suggested_rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            // WM_SIZE がコントロール再配置を行うので、列幅のみここで更新する
+            // WM_SIZE rearranges the controls, so only the column widths are updated here
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 for (i, &w) in LISTVIEW_COL_WIDTHS.iter().enumerate() {
                     SendMessageW(
@@ -578,8 +583,8 @@ impl DialogHandler for DialogState {
 pub struct CloudConnectionsDialog;
 
 impl CloudConnectionsDialog {
-    /// クラウドストレージ接続先の管理ダイアログをモーダルで表示する。
-    /// 変更があった場合 `manager.load_state()` で反映し `true` を返す。
+    /// Shows the management dialog for cloud storage destinations modally.
+    /// If there was a change, it is reflected with `manager.load_state()` and `true` is returned.
     pub fn show(parent: HWND, h_font: HFONT, manager: &RegisteredFolderManager) -> bool {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -635,8 +640,8 @@ impl CloudConnectionsDialog {
 mod tests {
     use super::{is_cloud_path, service_name};
 
-    // is_cloud_path / service_name が 5 クラウド全てを認識すること（#777 バグ回帰）。
-    // かつては 3 バリアント限定で Dropbox/Box を取りこぼし、service_name が "other" に落ちた。
+    // is_cloud_path / service_name must recognize all 5 clouds (regression of the #777 bug).
+    // It used to be limited to 3 variants, missing Dropbox/Box, and service_name fell to "other".
 
     #[test]
     fn test_is_cloud_path_covers_all_five_services() {
@@ -647,7 +652,7 @@ mod tests {
         assert!(is_cloud_path("gdrive://root"));
         assert!(is_cloud_path("https://www.dropbox.com/home/Work"));
         assert!(is_cloud_path("box://0"));
-        // 非クラウド
+        // Non-cloud
         assert!(!is_cloud_path(r"C:\Users\foo"));
     }
 
@@ -655,17 +660,17 @@ mod tests {
     fn test_service_name_dropbox_and_box_not_other() {
         crate::tests::i18n::init_i18n();
         let other = crate::fl!("cloud-connections-service-other");
-        // 以前 "other" に落ちていた Dropbox/Box が固有名になること。
+        // Dropbox/Box, which used to fall to "other", must get their own names.
         assert_ne!(service_name("https://www.dropbox.com/home/Work"), other);
         assert_ne!(service_name("box://0"), other);
-        // 表示名は統合スキームレジストリの単一ソース（`tree-*` ラベル。旧
-        // `cloud-connections-service-*` と同一テキスト）から引く（#779）。
+        // The display name is looked up from the single source of the unified scheme registry
+        // (the `tree-*` labels; the same text as the old `cloud-connections-service-*`) (#779).
         assert_eq!(
             service_name("https://www.dropbox.com/home/Work"),
             crate::fl!("tree-dropbox")
         );
         assert_eq!(service_name("box://0"), crate::fl!("tree-box"));
-        // 非クラウドは "other"。
+        // A non-cloud one is "other".
         assert_eq!(service_name(r"C:\Users\foo"), other);
     }
 }

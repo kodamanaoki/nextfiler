@@ -1,23 +1,26 @@
-//! 「ファイル操作 > アクセス権」パネル（#1583）。コピー / 移動でのアクセス権（ACL）の
-//! 扱いを選ぶ。
+//! The "File operations > Permissions" panel (#1583). It chooses how copy / move treat the
+//! permissions (ACL).
 //!
-//! 選択肢は並び順ではなく [`CopyAclChoice`] / [`MoveAclChoice`] が単一ソースで、表示名は
-//! 型そのものから `match` で引き、保存値は `as_config_str` が書く——並び順と綴りを別々に
-//! 書き並べると、選択肢を 1 つ挟んだ瞬間にラベルと保存値が入れ違い、しかも
-//! 「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る
-//! （アイコンパネル #1374 で実際に素通りした形）。
+//! The choices have a single source in [`CopyAclChoice`] / [`MoveAclChoice`], not in the display
+//! order; the display name is looked up from the type itself with `match`, and the saved value is
+//! written by `as_config_str` — if the order and the spelling were written side by side
+//! separately, the moment one choice is inserted the labels and the saved values would be swapped,
+//! and yet the "index <-> config string round trip" test would stay green because both come from
+//! the same array (the shape that actually slipped through in the Icons panel, #1374).
 //!
-//! **既定はどちらも現行挙動**。アクセス権はどちらの選択にも事故の方向があるので、利用者が
-//! 選んだときだけ書き換える（[`crate::domain::acl`] のドキュメント参照）。
+//! **Both defaults are the current behavior.** Permissions have a direction of accident in either
+//! choice, so they are rewritten only when the user chooses it (see the documentation of
+//! [`crate::domain::acl`]).
 //!
-//! 更新日時まわり（フォルダーの更新日時の保持 #1486・比較の許容差 #1485）は
-//! [`panel_timestamps`](super::panel_timestamps) が持つ。**同じ `[file_operations]` を
-//! 触る 2 枚のページ**になるので、書き戻しはどちらも clone-modify-write
-//! （[`SettingsPanel::write_to_config`] の規約）——自分が持っていないキーを踏まない。
+//! The timestamp side (preserving folder modification times, #1486, and the comparison tolerance,
+//! #1485) is held by [`panel_timestamps`](super::panel_timestamps). Since this makes **two pages
+//! that touch the same `[file_operations]`**, both write back with clone-modify-write (the
+//! convention of [`SettingsPanel::write_to_config`]) — never stepping on a key they do not own.
 //!
-//! 1 枚に収めなかったのはパネル領域の高さが足りないため。96dpi 換算 446px に対して
-//! ACL の 2 コンボ + 説明で 394px を使っており、許容差の行（ラベル + 数値入力 + 説明）は
-//! 入らない。#1448 が「確認」を 2 枚に割ったのと同じ理由・同じ形にしてある。
+//! It was not fit into a single page because the panel area's height was not enough. Against 446px
+//! at 96dpi, the two ACL combos plus the description already use 394px, and the tolerance row
+//! (label + numeric input + description) does not fit. This is the same reason and the same shape
+//! as #1448 splitting "Confirmations" into two pages.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -32,7 +35,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（1500 番台はアイコン）。
+// Control ids are split into a band of one hundred per panel (the 1500s are icons).
 pub const ID_FILEOPS_DESC_LABEL: i32 = 1600;
 pub const ID_FILEOPS_COPY_LABEL: i32 = 1601;
 pub const ID_FILEOPS_COPY_COMBO: i32 = 1602;
@@ -44,12 +47,13 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// コピー側コンボの並び（**単一ソース**）。
+/// The order of the copy-side combo (the **single source**).
 const COPY_CHOICES: [CopyAclChoice; 2] = [CopyAclChoice::Inherit, CopyAclChoice::Preserve];
-/// 移動側コンボの並び（**単一ソース**）。
+/// The order of the move-side combo (the **single source**).
 const MOVE_CHOICES: [MoveAclChoice; 2] = [MoveAclChoice::Keep, MoveAclChoice::Reinherit];
 
-/// コピー側の選択肢 1 つの表示名。並び順とは独立に、選択肢そのものから引く。
+/// The display name of one copy-side choice. It is looked up from the choice itself, independent
+/// of the order.
 fn copy_label(choice: CopyAclChoice) -> String {
     match choice {
         CopyAclChoice::Inherit => crate::fl!("settings-file-operations-copy-acl-inherit"),
@@ -57,7 +61,7 @@ fn copy_label(choice: CopyAclChoice) -> String {
     }
 }
 
-/// 移動側の選択肢 1 つの表示名。規約は [`copy_label`] と同じ。
+/// The display name of one move-side choice. The convention is the same as [`copy_label`].
 fn move_label(choice: MoveAclChoice) -> String {
     match choice {
         MoveAclChoice::Keep => crate::fl!("settings-file-operations-move-acl-keep"),
@@ -65,12 +69,14 @@ fn move_label(choice: MoveAclChoice) -> String {
     }
 }
 
-// 行送りは 96dpi 換算で 20px（アイコンパネルと同じ見積もり）。説明は 5 行ぶん取る——幅 460 は
-// 全角およそ 30 文字で、ja の文面は実測 4 行。自動更新パネルが 3 行ぶんで日本語 4 行目を切ったのと
-// 同じ見積もり誤りを避けるため 1 行ぶん余らせてある。
+// The line pitch is 20px at 96dpi (the same estimate as the Icons panel). The description gets
+// room for 5 lines — a width of 460 is about 30 full-width characters, and the ja text measured 4
+// lines. One line of slack is left to avoid the same estimation error as when the Auto Update
+// panel reserved 3 lines and cut off the fourth Japanese line.
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 100);
 const COPY_LABEL: (i32, i32, i32, i32) = (16, 120, 460, 20);
-// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+// The combo's height includes the drop-down part (the `CBS_DROPDOWNLIST` convention; the closed
+// height is automatic).
 const COPY_COMBO: (i32, i32, i32, i32) = (16, 142, 460, 200);
 const MOVE_LABEL: (i32, i32, i32, i32) = (16, 174, 460, 20);
 const MOVE_COMBO: (i32, i32, i32, i32) = (16, 196, 460, 200);
@@ -83,15 +89,15 @@ const ALL_IDS: [i32; 5] = [
     ID_FILEOPS_MOVE_COMBO,
 ];
 
-/// アクセス権パネル。
+/// The Permissions panel.
 pub struct FileOperationsPanel {
     container: HWND,
     copy: HWND,
     r#move: HWND,
 }
 
-/// 保存済みの綴りをコンボの選択 index にする。未知の文字列は既定へ倒れる
-/// （[`CopyAclChoice::from_config_str`] と同じ扱い）。
+/// Turns the saved spelling into the combo's selected index. An unknown string falls to the
+/// default (the same handling as [`CopyAclChoice::from_config_str`]).
 fn copy_index(value: Option<&str>) -> usize {
     let resolved = CopyAclChoice::from_config_str(value);
     COPY_CHOICES
@@ -100,7 +106,7 @@ fn copy_index(value: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
-/// 移動側の同じもの。
+/// The same thing for the move side.
 fn move_index(value: Option<&str>) -> usize {
     let resolved = MoveAclChoice::from_config_str(value);
     MOVE_CHOICES
@@ -109,7 +115,7 @@ fn move_index(value: Option<&str>) -> usize {
         .unwrap_or(0)
 }
 
-/// コンボを 1 つ作り、`labels` を並び順に入れて `selected` を選ぶ。
+/// Creates one combo, puts `labels` in in order, and selects `selected`.
 fn make_combo(
     parent: HWND,
     dpi: u32,
@@ -126,7 +132,7 @@ fn make_combo(
         .build()?;
     for label in labels {
         let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は NUL 終端で、`SendMessageW` の呼び出し中は生存している。
+        // SAFETY: `wide` is NUL-terminated and stays alive during the `SendMessageW` call.
         unsafe {
             SendMessageW(
                 combo,
@@ -136,16 +142,17 @@ fn make_combo(
             );
         }
     }
-    // SAFETY: `combo` は直前に作った有効なコンボボックス。
+    // SAFETY: `combo` is the valid combo box created just above.
     unsafe {
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), Some(LPARAM(0)));
     }
     Ok(combo)
 }
 
-/// コンボの選択 index を選択肢へ戻す。範囲外（未選択の -1 を含む）は既定へ倒す。
+/// Turns the combo's selected index back into a choice. Out of range (including -1 for no
+/// selection) falls to the default.
 fn selected<T: Copy + Default>(combo: HWND, choices: &[T]) -> T {
-    // SAFETY: `combo` はこのパネルが保持する有効なコンボボックス。
+    // SAFETY: `combo` is the valid combo box this panel holds.
     let index = unsafe { SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
     usize::try_from(index)
         .ok()
@@ -154,7 +161,7 @@ fn selected<T: Copy + Default>(combo: HWND, choices: &[T]) -> T {
         .unwrap_or_default()
 }
 
-/// アクセス権パネルのコントロールを生成する。
+/// Creates the controls of the Permissions panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -214,8 +221,9 @@ impl SettingsPanel for FileOperationsPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。同じセクションを
-        // `panel_timestamps` も触るので、**自分が持つキーだけ**を書き換える。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`).
+        // `panel_timestamps` also touches the same section, so **only the keys this panel owns**
+        // are rewritten.
         let mut file_operations = config.file_operations.clone().unwrap_or_default();
         file_operations.copy_acl = Some(
             selected::<CopyAclChoice>(self.copy, &COPY_CHOICES)
@@ -270,8 +278,9 @@ mod tests {
     use super::*;
     use crate::domain::config::FileOperationsConfig;
 
-    /// コンボの並びと config 文字列が 1 対 1 で往復する。並び順と保存値を別々に書くと、
-    /// 選択肢を 1 つ挟んだ瞬間に別の設定が保存される。
+    /// The combo's order and the config string round-trip one to one. If the order and the saved
+    /// value were written separately, the moment one choice is inserted a different setting would
+    /// be saved.
     #[test]
     fn choice_index_and_config_string_round_trip() {
         for (index, choice) in COPY_CHOICES.iter().enumerate() {
@@ -290,8 +299,9 @@ mod tests {
         }
     }
 
-    /// 未設定・未知の綴りは先頭（＝現行挙動）を選ぶ。**先頭が現行挙動であること自体**を
-    /// 固定する——並びを入れ替えると、設定を触っていない利用者の転送が権限を書き換え始める。
+    /// An unset or unknown spelling selects the first entry (= the current behavior). This pins
+    /// **the fact that the first entry is the current behavior** — if the order is swapped, the
+    /// transfers of a user who never touched the settings start rewriting permissions.
     #[test]
     fn the_first_choice_is_the_current_behaviour() {
         assert_eq!(copy_index(None), 0);
@@ -304,7 +314,7 @@ mod tests {
         assert!(MOVE_CHOICES[0].action().is_noop());
     }
 
-    /// 設定に既に入っている値がコンボの初期選択になる。
+    /// A value already in the settings becomes the combo's initial selection.
     #[test]
     fn saved_values_select_their_own_entry() {
         let saved = FileOperationsConfig {

@@ -1,12 +1,14 @@
-//! 重複ファイル検索の走査前オプションダイアログ（#1466）。
+//! The options dialog before the scan of a duplicate file search (#1466).
 //!
-//! 走査を始める前に、探し方（すべての重複 / 選んだファイルの複製）と名前・属性での絞り込みを
-//! 尋ねる。起点の表示は呼び出し側が用意した文字列をそのまま出すだけで、走査の組み立ては
-//! 持たない。判定のうち純粋に決まる部分（絞り込み文字列の検証・基準モードが選べるか）は
-//! 関数に切り出してあり、ウィンドウなしでテストできる。
+//! Before the scan starts, it asks how to search (all duplicates / copies of the selected files)
+//! and the filter by name and attributes. The display of the origins just shows the strings the
+//! caller prepared, and the dialog holds no assembly of the scan. The parts of the judgment that
+//! are decided purely (validating the filter string, whether the reference mode can be chosen) are
+//! cut out into functions and can be tested without a window.
 //!
-//! 検証エラーの出し方は [`sftp_connect_dialog`](super::sftp_connect_dialog) の前例どおり
-//! （エラーのメッセージボックスを出してダイアログは閉じず、該当の入力欄へフォーカスを戻す）。
+//! Validation errors are shown as in the precedent of
+//! [`sftp_connect_dialog`](super::sftp_connect_dialog) (an error message box is shown, the dialog
+//! is not closed, and focus returns to the relevant input field).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -31,44 +33,47 @@ use crate::presentation::dialogs::control_builder::{ControlBuilder, GroupMember}
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-/// ダイアログへ渡す要求。
+/// The request handed to the dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateOptionsRequest {
-    /// 全重複モードの起点（表示用）。
+    /// The origins of the all-duplicates mode (for display).
     pub root_labels: Vec<String>,
-    /// 基準候補の名前。空なら基準モードは選べない。
+    /// The names of the reference candidates. If empty, the reference mode cannot be chosen.
     pub reference_names: Vec<String>,
-    /// 基準モードの探す場所（逆ペインの表示用パス）。`None` なら基準モードは選べない。
+    /// Where the reference mode searches (the display path of the opposite pane). If `None`, the
+    /// reference mode cannot be chosen.
     pub reference_search_root: Option<String>,
     pub initial_mode: DuplicateMode,
     pub initial_filter: String,
 }
 
-/// OK で確定した選択。
+/// The selection confirmed with OK.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateOptions {
     pub mode: DuplicateMode,
-    /// 絞り込み文字列（trim 済み。空なら絞らない）。
+    /// The filter string (already trimmed; if empty, nothing is filtered).
     pub filter_text: String,
 }
 
-/// 絞り込み文字列が使えない理由。
+/// The reason a filter string cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilterError {
-    /// 重複検索では評価できないトークン（`content:` / `in:` 等）が含まれる。
+    /// It contains tokens that a duplicate search cannot evaluate (`content:` / `in:` and so on).
     DroppedTokens(Vec<&'static str>),
-    /// 名前パターンが読めない（不正な正規表現など）。中身は利用者に見せる文言。
+    /// The name pattern cannot be read (an invalid regular expression, for example). The content
+    /// is wording shown to the user.
     InvalidName(String),
-    /// 値を読めない条件（`size:big` / `after:tomorrow` / `type:` 等）が含まれる。読めない値は
-    /// 条件として残らず `dropped` にも載らないので、先に見ないと絞り込みが黙って外れて
-    /// 走査が意図より広がる。
+    /// It contains conditions whose value cannot be read (`size:big` / `after:tomorrow` / `type:`
+    /// and so on). A value that cannot be read neither remains as a condition nor appears in
+    /// `dropped`, so unless it is looked at first the filter is silently dropped and the scan
+    /// becomes wider than intended.
     UnreadableTokens(Vec<String>),
 }
 
-/// 絞り込み文字列を検証する。空・空白のみは「絞らない」として Ok。
+/// Validates the filter string. Empty or whitespace-only is Ok, as "do not filter".
 ///
-/// 落とされるトークンや読めない正規表現を黙って受け入れると、走査が意図より広がる
-/// （＝削除候補が増える）ので、確定の前にここで弾く。
+/// Silently accepting dropped tokens or an unreadable regular expression would make the scan wider
+/// than intended (i.e. more deletion candidates), so they are rejected here before confirming.
 pub fn validate_filter(text: &str) -> Result<(), FilterError> {
     if text.trim().is_empty() {
         return Ok(());
@@ -82,7 +87,8 @@ pub fn validate_filter(text: &str) -> Result<(), FilterError> {
         return Err(FilterError::DroppedTokens(parsed.dropped));
     }
     NameMatcher::try_parse(&parsed.query.term).map_err(|e| {
-        // 文言は検索・マークのトーストと同じ（読み方は `NameMatcher` 1 か所で、言い方も揃える）。
+        // The wording is the same as the toasts of search and mark (the reading is done in 1 place,
+        // `NameMatcher`, and the phrasing is aligned too).
         FilterError::InvalidName(match e {
             NamePatternError::UnterminatedRegex => {
                 crate::fl!("toast-name-pattern-unterminated-regex")
@@ -96,7 +102,7 @@ pub fn validate_filter(text: &str) -> Result<(), FilterError> {
     Ok(())
 }
 
-/// [`FilterError`] を利用者向けの文言にする。
+/// Turns a [`FilterError`] into wording for the user.
 pub fn filter_error_text(e: &FilterError) -> String {
     match e {
         FilterError::DroppedTokens(tokens) => crate::fl!(
@@ -115,12 +121,14 @@ pub fn filter_error_text(e: &FilterError) -> String {
     }
 }
 
-/// 基準モードを選べるか（基準候補があり、探す場所が決まっているとき）。
+/// Whether the reference mode can be chosen (when there are reference candidates and the place to
+/// search is decided).
 pub fn reference_mode_available(req: &DuplicateOptionsRequest) -> bool {
     !req.reference_names.is_empty() && req.reference_search_root.is_some()
 }
 
-/// 初期モード。選べないモードが渡されたら全重複に倒す。
+/// The initial mode. If a mode that cannot be chosen is passed, it falls to the all-duplicates
+/// mode.
 pub fn effective_initial_mode(req: &DuplicateOptionsRequest) -> DuplicateMode {
     if req.initial_mode == DuplicateMode::Reference && !reference_mode_available(req) {
         DuplicateMode::All
@@ -129,7 +137,8 @@ pub fn effective_initial_mode(req: &DuplicateOptionsRequest) -> DuplicateMode {
     }
 }
 
-/// モードに応じた上部 2 行の表示文字列（2 行目は全重複モードでは空）。
+/// The display strings of the top 2 lines for the mode (the 2nd line is empty in the
+/// all-duplicates mode).
 fn header_lines(req: &DuplicateOptionsRequest, mode: DuplicateMode) -> (String, String) {
     match mode {
         DuplicateMode::All => (
@@ -153,10 +162,10 @@ fn header_lines(req: &DuplicateOptionsRequest, mode: DuplicateMode) -> (String, 
     }
 }
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (relative to 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 460;
 const MARGIN_LEFT: i32 = 20;
-const MARGIN_RIGHT: i32 = 12; // ボタン右端マージン（dialog_helper と同値）
+const MARGIN_RIGHT: i32 = 12; // Right margin of the buttons (same value as dialog_helper)
 const CONTENT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - MARGIN_RIGHT;
 const LINE_HEIGHT: i32 = 20;
 const LINE1_Y: i32 = 16;
@@ -168,7 +177,7 @@ const FILTER_LABEL_Y: i32 = RADIO_REF_Y + RADIO_HEIGHT + 14;
 const EDIT_Y: i32 = FILTER_LABEL_Y + LINE_HEIGHT + 2;
 const EDIT_HEIGHT: i32 = 24;
 const HINT_Y: i32 = EDIT_Y + EDIT_HEIGHT + 4;
-/// 書式の例は折り返すので 2 行ぶん取る。
+/// The format example wraps, so room for 2 lines is reserved.
 const HINT_HEIGHT: i32 = LINE_HEIGHT * 2;
 const BUTTON_AREA_TOP: i32 = HINT_Y + HINT_HEIGHT + 12;
 const BUTTON_AREA_TOP_MARGIN: i32 = 12;
@@ -185,7 +194,8 @@ const ID_FILTER_LABEL: i32 = 104;
 const ID_FILTER_EDIT: i32 = 105;
 const ID_FILTER_HINT: i32 = 106;
 
-/// (id, y, 高さ)。DPI 変更時の再配置で使う（生成時の座標と同じ定数から作る）。
+/// (id, y, height). Used for the re-layout on a DPI change (built from the same constants as the
+/// coordinates at creation).
 const PLACEMENTS: [(i32, i32, i32); 7] = [
     (ID_LINE1, LINE1_Y, LINE_HEIGHT),
     (ID_LINE2, LINE2_Y, LINE_HEIGHT),
@@ -205,7 +215,8 @@ const FONT_IDS: [i32; 7] = [
     ID_FILTER_HINT,
 ];
 
-/// `SS_PATHELLIPSIS`。長い起点・名前の列を途中で省略する STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates a long list of origins or names in the
+/// middle.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 fn s(v: i32, dpi: u32) -> i32 {
@@ -279,7 +290,7 @@ impl DialogState {
                 .build()?;
         }
 
-        // ラジオ群。Tab で止まるのは群の先頭だけ、中は矢印キーで移る。
+        // Radio group. Tab stops only at the head of the group, and inside it the arrow keys move.
         let radio_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32);
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
@@ -297,14 +308,15 @@ impl DialogState {
             .id(ID_MODE_REFERENCE)
             .build()?;
 
-        // 群の直後の STATIC で閉じる（ControlBuilder の既定）。
+        // Close the group with the STATIC right after it (the default of ControlBuilder).
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("duplicate-options-filter-label"))
             .style(WS_CHILD | WS_VISIBLE)
             .rect(MARGIN_LEFT, FILTER_LABEL_Y, CONTENT_WIDTH, LINE_HEIGHT)
             .id(ID_FILTER_LABEL)
             .build()?;
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる。
+        // Without ES_AUTOHSCROLL a single-line EDIT discards key input at the right edge of the
+        // display width.
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
@@ -312,8 +324,9 @@ impl DialogState {
             .rect(MARGIN_LEFT, EDIT_Y, CONTENT_WIDTH, EDIT_HEIGHT)
             .id(ID_FILTER_EDIT)
             .build()?;
-        // 書式の例は省略させずに折り返す（既定の SS_LEFT）。`SS_PATHELLIPSIS` だと途中が
-        // `…` に置き換わって例そのものが読めなくなる（144 DPI の日本語で `after:` が欠けた）。
+        // Let the format example wrap instead of abbreviating it (the default SS_LEFT). With
+        // `SS_PATHELLIPSIS` the middle is replaced with `…` and the example itself becomes
+        // unreadable (`after:` was cut off in Japanese at 144 DPI).
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("duplicate-options-filter-hint"))
             .style(WS_CHILD | WS_VISIBLE)
@@ -343,7 +356,8 @@ impl DialogState {
         }
     }
 
-    /// OK 押下。検証に通れば結果を積んで閉じる。通らなければ閉じずに入力欄へ戻す。
+    /// OK pressed. If validation passes, it stores the result and closes. If not, it does not close
+    /// and returns to the input field.
     fn confirm(&mut self, window: HWND) {
         let filter = get_text(window, ID_FILTER_EDIT);
         if let Err(e) = validate_filter(&filter) {
@@ -487,7 +501,7 @@ impl DuplicateOptionsDialog {
         Self { parent }
     }
 
-    /// 走査前オプションを尋ねる。OK なら選択、キャンセルなら `None`。
+    /// Asks for the options before the scan. The selection on OK, `None` on cancel.
     pub fn show(
         &self,
         request: DuplicateOptionsRequest,
@@ -561,9 +575,10 @@ mod tests {
         assert!(!filter_error_text(&validate_filter("content:foo").unwrap_err()).is_empty());
     }
 
-    /// 値を読めない条件は、条件として残らず `dropped` にも載らないので、専用に弾く。
-    /// 落ちる条件: `unreadable_condition_tokens` の検査を外す（`size:big` が Ok で素通りし、
-    /// 絞り込みが黙って外れて走査が広がる）。
+    /// A condition whose value cannot be read neither remains as a condition nor appears in
+    /// `dropped`, so it is rejected specifically.
+    /// Fails when: the `unreadable_condition_tokens` check is removed (`size:big` passes through as
+    /// Ok, the filter is silently dropped, and the scan becomes wider).
     #[test]
     fn validate_filter_rejects_unreadable_values() {
         assert!(matches!(

@@ -1,9 +1,10 @@
-//! 「フィルター > 常時非表示」パネル（#1457 M3）。全フォルダー共通で一覧とツリーから外す名前を
-//! 編集する。
+//! The "Filter > Always Hidden" panel (#1457 M3). It edits the names that are left out of the list
+//! and the tree in every folder.
 //!
-//! 一時解除（表示メニューから）はセッション限りの状態で保存しないため、ここには出さない
-//! （[`GlobalHideState`](crate::presentation::windows::window_state::global_hide_state::GlobalHideState)
-//! のドキュメント参照）。ここで扱うのは `[filter] hide_patterns` の 1 行 1 パターンの一覧だけ。
+//! The temporary suspension (from the View menu) is a session-only state that is not saved, so it
+//! is not shown here (see the documentation of
+//! [`GlobalHideState`](crate::presentation::windows::window_state::global_hide_state::GlobalHideState)).
+//! What is handled here is only the list of `[filter] hide_patterns`, one pattern per line.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -20,15 +21,18 @@ use crate::presentation::dialogs::settings_dialog::category::executable_prefix::
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける。2600 番台まで使用済みなので 2700 番台。
+// Control ids are split into a band of one hundred per panel. Up to the 2600s is used, so this is
+// the 2700s.
 pub const ID_GLOBAL_HIDE_DESC_LABEL: i32 = 2700;
 pub const ID_GLOBAL_HIDE_PATTERNS_LABEL: i32 = 2701;
 pub const ID_GLOBAL_HIDE_PATTERNS_EDIT: i32 = 2702;
 
-// 説明は**4 行ぶん**取る（`panel_watch` と同じ判断で、最も嵩む言語で決める）。
+// The description gets room for **4 lines** (the same judgment as `panel_watch`: decided by the
+// language that takes the most space).
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
 const PATTERNS_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 40);
-// 1 行 1 パターンの複数行入力。最下端 436 は OK/キャンセルの領域（446）の手前で止まる。
+// Multi-line input with one pattern per line. The bottom edge 436 stops short of the OK/Cancel
+// area (446).
 const PATTERNS_EDIT: (i32, i32, i32, i32) = (16, 156, 460, 280);
 
 const ALL_IDS: [i32; 3] = [
@@ -37,12 +41,14 @@ const ALL_IDS: [i32; 3] = [
     ID_GLOBAL_HIDE_PATTERNS_EDIT,
 ];
 
-/// 常時非表示パターンを 1 行 1 件のテキストにする。`EDIT` の複数行は CRLF 区切り。
+/// Turns the always-hidden patterns into text with one entry per line. The lines of a multi-line
+/// `EDIT` are separated by CRLF.
 fn patterns_to_text(patterns: &[String]) -> String {
     patterns.join("\r\n")
 }
 
-/// 1 行 1 件のテキストを常時非表示パターンの配列へ戻す。空行と前後の空白は落とす。
+/// Turns text with one entry per line back into the array of always-hidden patterns. Empty lines
+/// and leading and trailing whitespace are dropped.
 fn text_to_patterns(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -51,13 +57,13 @@ fn text_to_patterns(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 常時非表示カテゴリのパネル。
+/// The panel of the Always Hidden category.
 pub struct GlobalHidePanel {
     container: HWND,
     patterns: HWND,
 }
 
-/// 常時非表示カテゴリのパネルを生成する。
+/// Creates the panel of the Always Hidden category.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -84,7 +90,8 @@ pub fn create(
     let patterns = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&patterns_to_text(config.global_hide_patterns()))
-        // ES_WANTRETURN が無いと Enter が既定ボタン（OK）へ行き、改行を入れられない。
+        // Without ES_WANTRETURN, Enter goes to the default button (OK) and a line break cannot be
+        // entered.
         .style(
             WS_CHILD
                 | WS_VISIBLE
@@ -116,13 +123,14 @@ impl SettingsPanel for GlobalHidePanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。「移動 › カーソル」
-        // パネル（`panel_navigation.rs`）も同じ `[filter]` セクションの `clear_on_go_up` を書くため、ここでセクションを丸ごと差し替える
-        // と走査順であちらの値が消える。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). The
+        // "Navigation › Cursor" panel (`panel_navigation.rs`) also writes `clear_on_go_up` of the
+        // same `[filter]` section, so replacing the whole section here would erase that panel's
+        // value depending on the scan order.
         let mut filter = config.filter.clone().unwrap_or_default();
-        // 空でも `Some(vec![])` を書き出す。`None` にすると toml がキーごと省くので、
-        // 「全部消した」のか「一度も書いていない」のかが区別できなくなる（`panel_watch` の
-        // `excludes` と同じ理由）。
+        // Write `Some(vec![])` even when empty. With `None`, toml omits the key altogether, and
+        // "everything was cleared" could no longer be told apart from "never written" (the same
+        // reason as `excludes` in `panel_watch`).
         filter.hide_patterns = Some(text_to_patterns(&read_edit(self.patterns)));
         config.filter = Some(filter);
     }
@@ -164,13 +172,14 @@ impl SettingsPanel for GlobalHidePanel {
 mod tests {
     use super::*;
 
-    /// 空欄は「パターン無し」。
+    /// A blank means "no patterns".
     #[test]
     fn blank_text_means_no_patterns() {
         assert!(text_to_patterns("").is_empty());
     }
 
-    /// 常時非表示パターンは 1 行 1 件で往復する。空行と前後の空白は落とす。
+    /// The always-hidden patterns round-trip with one entry per line. Empty lines and leading and
+    /// trailing whitespace are dropped.
     #[test]
     fn patterns_round_trip_one_per_line() {
         let list = vec!["desktop.ini".to_string(), "*.tmp".to_string()];
@@ -183,22 +192,23 @@ mod tests {
         );
     }
 
-    /// コントロールが縦に重ならず、ボタン領域より上に収まっている（#867 / migemo と同型）。
+    /// The controls do not overlap vertically and fit above the button area (the same shape as
+    /// #867 / migemo).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         let rows = [
-            ("説明", DESC),
-            ("パターンのラベル", PATTERNS_LABEL),
-            ("パターンの入力", PATTERNS_EDIT),
+            ("description", DESC),
+            ("patterns label", PATTERNS_LABEL),
+            ("patterns input", PATTERNS_EDIT),
         ];
         for pair in rows.windows(2) {
             let (upper_name, upper) = pair[0];
             let (lower_name, lower) = pair[1];
             assert!(
                 upper.1 + upper.3 <= lower.1,
-                "{upper_name}（y={}..{}）が {lower_name}（y={}）に食い込んでいる",
+                "{upper_name} (y={}..{}) cuts into {lower_name} (y={})",
                 upper.1,
                 upper.1 + upper.3,
                 lower.1
@@ -208,7 +218,7 @@ mod tests {
         let bottom = PATTERNS_EDIT.1 + PATTERNS_EDIT.3;
         assert!(
             bottom <= BUTTON_AREA_TOP,
-            "最下端 {bottom} が OK/キャンセルの領域（{BUTTON_AREA_TOP}）へはみ出している"
+            "the bottom edge {bottom} sticks into the OK/Cancel area ({BUTTON_AREA_TOP})"
         );
     }
 }

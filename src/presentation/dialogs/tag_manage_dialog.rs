@@ -1,21 +1,25 @@
-//! タグの管理ダイアログ（#641 / #1317）——作成・改名・色変更・削除。
+//! The tag management dialog (#641 / #1317) — create, rename, change the color, delete.
 //!
-//! 付与/解除はコンテキストメニューの「タグ」サブメニューが受け持つ。ここはタグ**定義**だけを
-//! 扱う。保存（`tags.toml`）は呼び出し側（`TagController`）が閉じた後にまとめて行うので、
-//! このダイアログはメモリ上の [`TagManager`] を書き換えて「変更したか」を返す。
+//! Assigning / removing is handled by the "Tags" submenu of the context menu. This dialog deals
+//! only with the tag **definitions**. The caller (`TagController`) saves (`tags.toml`) all at once
+//! after the dialog is closed, so this dialog rewrites the in-memory [`TagManager`] and returns
+//! "whether anything changed".
 //!
-//! 一覧に色を**名前でも**出す（`作業中（赤）`）。色見本だけにすると、色を区別しづらい利用者に
-//! 手掛かりが残らない（バッジの `label_key` を省かないのと同じ理由, #479）。
+//! The list shows the color **by name too** (`In progress (Red)`). With only a color swatch, a
+//! user who has trouble telling colors apart would be left without a clue (the same reason that
+//! the badge's `label_key` is not omitted, #479).
 //!
-//! 削除はそのタグの付与も落とすため、確認を挟む。付いている件数を文面に出すのは、
-//! 「1 個も付いていないタグを消す」のと「50 件から外す」のとで判断が変わるため。
+//! Deleting also drops the assignments of that tag, so a confirmation is inserted. The number of
+//! assignments is put in the text because the decision differs between "deleting a tag that is
+//! not attached to anything" and "removing it from 50 items".
 //!
-//! 「一時タグ（終了時に破棄）」チェックボックス（#1769）——作成時にチェックしておくと
-//! `TagManager::create_with` で一時タグとして作る。既存タグを選び、チェックを外して
-//! 「更新」すると `TagManager::set_temporary` で通常タグへ昇格する（逆に、通常タグの
-//! チェックを入れて一時へ降格することもできる）。保存はここでは行わず、呼び出し側が
-//! ダイアログを閉じた後にまとめて行う。`TagManager::snapshot` は一時タグを除くので、
-//! 昇格しない限りそのタグは `tags.toml` に載らない。
+//! The "Temporary (discarded on exit)" check box (#1769) — if it is checked at creation, the tag
+//! is created as a temporary tag with `TagManager::create_with`. Selecting an existing tag,
+//! clearing the check and pressing "Update" promotes it to an ordinary tag with
+//! `TagManager::set_temporary` (conversely, checking the box of an ordinary tag demotes it to
+//! temporary). Saving is not done here; the caller does it all at once after the dialog is closed.
+//! `TagManager::snapshot` excludes temporary tags, so unless the tag is promoted it does not
+//! appear in `tags.toml`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -43,7 +47,8 @@ use crate::presentation::dialogs::control_builder::{
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-/// `BM_GETCHECK` / `BM_SETCHECK` の値（他のダイアログの前例と同じくローカル定数, #1769）。
+/// The values of `BM_GETCHECK` / `BM_SETCHECK` (local constants, as in the precedent of other
+/// dialogs, #1769).
 const BST_CHECKED: usize = 1;
 
 const ID_LISTBOX: i32 = 101;
@@ -70,7 +75,7 @@ const ALL_CONTROL_IDS: &[i32] = &[
     ID_BTN_CLOSE,
 ];
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN: i32 = 12;
 const LIST_X: i32 = MARGIN;
 const LIST_Y: i32 = MARGIN;
@@ -84,7 +89,8 @@ const NAME_LABEL_Y: i32 = LIST_Y; // 12
 const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2; // 32
 const COLOR_LABEL_Y: i32 = NAME_EDIT_Y + EDIT_H + 8; // 64
 const COLOR_COMBO_Y: i32 = COLOR_LABEL_Y + LABEL_H + 2; // 84
-/// ドロップダウンを開いたときの高さも含めた指定（COMBOBOX の作成規約）。
+/// A specification that includes the height when the drop-down is open (the COMBOBOX creation
+/// convention).
 const COLOR_COMBO_DROPPED_H: i32 = 200;
 const CHECK_Y: i32 = COLOR_COMBO_Y + EDIT_H + 8; // 116
 const CHECK_H: i32 = 20;
@@ -104,7 +110,8 @@ fn s(v: i32, dpi: u32) -> i32 {
     v * dpi as i32 / 96
 }
 
-/// タグ管理ダイアログを開く。戻り値は「定義を変更したか」（呼び出し側が保存の要否に使う）。
+/// Opens the tag management dialog. The return value is "whether the definitions were changed"
+/// (the caller uses it to decide whether to save).
 pub fn show(parent: HWND, store: &Arc<TagManager>, h_font: HFONT) -> bool {
     let dpi = unsafe {
         let d = GetDpiForWindow(parent);
@@ -152,7 +159,8 @@ pub fn show(parent: HWND, store: &Arc<TagManager>, h_font: HFONT) -> bool {
 
     DialogHelper::run_modal_loop(parent, handle);
 
-    // `Rc::from_raw` で所有権を取り戻してから読む（取り戻さないと生成側の 1 個が漏れる）。
+    // Take ownership back with `Rc::from_raw` before reading (otherwise the creator's one
+    // reference leaks).
     let state = unsafe { Rc::from_raw(state_ptr) };
     state.borrow().changed
 }
@@ -250,7 +258,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect(x, SMALL_BTN_Y, SMALL_BTN_W, SMALL_BTN_H)
                 .id(id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // From the second one on, the buttons of the band go in the same group so that the
+            // arrow keys move to the neighbor (#1697).
             if index == 0 {
                 builder.build()?
             } else {
@@ -270,7 +279,7 @@ impl DialogState {
         Ok(())
     }
 
-    /// 一覧を今のタグ定義で組み直し、`select` の位置を選び直す。
+    /// Rebuilds the list from the current tag definitions and selects the position `select` again.
     fn populate(&self, window: HWND, select: Option<usize>) {
         let Ok(listbox) = (unsafe { GetDlgItem(Some(window), ID_LISTBOX) }) else {
             return;
@@ -286,8 +295,9 @@ impl DialogState {
                 &format!("{}  ({})", tag_label(tag), color_label(tag.color)),
             );
         }
-        // 削除で末尾が消えた場合は 1 つ手前へ寄せる。範囲外を渡すと選択なしになり、
-        // 続けて「更新」を押しても何も起きない理由が画面から読めない。
+        // If a deletion removed the last entry, move to the one before it. Passing an out-of-range
+        // index leaves nothing selected, and then even if "Update" is pressed, nothing happens and
+        // the screen gives no way to tell why.
         let index = select.map(|i| i.min(tags.len().saturating_sub(1)));
         if let Some(index) = index
             && !tags.is_empty()
@@ -297,8 +307,9 @@ impl DialogState {
             }
             self.load_fields(window, index);
         } else if tags.is_empty() {
-            // 最後の 1 件を削除した直後。選択が無い状態で「一時タグ」だけ前の選択の値を
-            // 残すと、次に押す「追加」へ意図せず引き継がれる（#1769）。
+            // Right after the last entry was deleted. If, with nothing selected, only the
+            // "Temporary" box kept the previous selection's value, it would be carried over
+            // unintentionally to the next "Add" (#1769).
             if let Ok(check) = unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) } {
                 unsafe {
                     let _ = SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
@@ -307,7 +318,7 @@ impl DialogState {
         }
     }
 
-    /// 選択中のタグを右側の入力欄へ写す。
+    /// Copies the selected tag into the input fields on the right.
     fn load_fields(&self, window: HWND, index: usize) {
         let tags = self.store.tags();
         let Some(tag) = tags.get(index) else {
@@ -346,7 +357,7 @@ impl DialogState {
         self.store.tags().get(index).map(|t| t.id.clone())
     }
 
-    /// 名前欄の入力（前後の空白は落とす）。空なら `None`。
+    /// The input of the name field (leading and trailing whitespace is dropped). `None` if empty.
     fn entered_name(window: HWND) -> Option<String> {
         let edit = unsafe { GetDlgItem(Some(window), ID_EDIT_NAME) }.ok()?;
         let len = unsafe { GetWindowTextLengthW(edit) };
@@ -372,7 +383,7 @@ impl DialogState {
             .unwrap_or(TagColor::Gray)
     }
 
-    /// 「一時タグ」チェックボックスの状態（#1769）。
+    /// The state of the "Temporary" check box (#1769).
     fn temporary_checked(window: HWND) -> bool {
         let Ok(check) = (unsafe { GetDlgItem(Some(window), ID_CHECK_TEMPORARY) }) else {
             return false;
@@ -420,9 +431,10 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, id: i32, code: u32) -> LRESULT {
         match id {
             ID_LISTBOX => {
-                // 拾うのは選択変更だけ。LISTBOX は `LBN_SETFOCUS` / `LBN_KILLFOCUS` /
-                // `LBN_DBLCLK` も同じ id で送ってくるので、絞らないと一覧からフォーカスが
-                // 出入りしただけで編集中の値が選択行の値へ戻る（#1946）。
+                // Pick up only the selection change. The LISTBOX also sends `LBN_SETFOCUS` /
+                // `LBN_KILLFOCUS` / `LBN_DBLCLK` with the same id, so unless this is narrowed,
+                // merely moving focus in and out of the list reverts the value being edited to the
+                // selected row's value (#1946).
                 if code == LBN_SELCHANGE
                     && let Some(index) = Self::selected_index(window)
                 {
@@ -430,7 +442,8 @@ impl DialogHandler for DialogState {
                 }
             }
             ID_BTN_ADD => {
-                // 名前が空のままの「追加」は無視する。名前の無いタグは一覧で見分けが付かない。
+                // Ignore "Add" with the name still empty. A tag without a name cannot be told apart
+                // in the list.
                 if let Some(name) = Self::entered_name(window) {
                     self.store.create_with(
                         &name,
@@ -455,13 +468,15 @@ impl DialogHandler for DialogState {
                         .find(|t| t.id == tag)
                         .map(|t| t.temporary)
                         .unwrap_or(false);
-                    // 降格（通常 → 一時）だけ確認を挟む。一時タグはディスクへ保存されず、
-                    // 終了時に付与ごと消えるため——削除の確認と同じ理由（#1769）。
+                    // Only a demotion (ordinary → temporary) gets a confirmation. A temporary tag
+                    // is not saved to disk and disappears with its assignments on exit — the same
+                    // reason as the confirmation for deletion (#1769).
                     //
-                    // **確認はどの変更よりも先に取り、断られたら「更新」全体を取り消す。**
-                    // 名前・色だけ先に反映すると、キャンセルした操作の一部が `changed` 経由で
-                    // 閉じたときに保存される（PR#2248 レビュー P2）。入力欄は選択中のタグの
-                    // 現在値へ戻し、何が反映されなかったかを画面から読めるようにする。
+                    // **Take the confirmation before any change, and if it is declined, cancel the
+                    // whole "Update".** If only the name and color were applied first, part of the
+                    // canceled operation would be saved via `changed` when the dialog closes
+                    // (PR#2248 review P2). The input fields are reverted to the selected tag's
+                    // current values, so that what was not applied can be read from the screen.
                     if !currently_temporary
                         && make_temporary
                         && !confirm_demote(window, &name, self.store.items_with(&tag).len())
@@ -496,7 +511,7 @@ impl DialogHandler for DialogState {
                     }
                 }
             }
-            // 2 = IDCANCEL（`IsDialogMessageW` が VK_ESCAPE を変換して送ってくる場合）
+            // 2 = IDCANCEL (when `IsDialogMessageW` converts VK_ESCAPE and sends it)
             ID_BTN_CLOSE | 2 => {
                 DialogHelper::restore_parent_and_close(window);
             }
@@ -562,8 +577,9 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 各コントロールの 96dpi 基準の矩形。生成と DPI 変更時の再配置が**同じ表**を読む
-/// （別々に書くと、DPI を変えたときだけレイアウトが崩れる）。
+/// The rectangle of each control based on 96 dpi. Creation and the repositioning at a DPI change
+/// read **the same table** (if they were written separately, the layout would break only when the
+/// DPI changes).
 fn control_rects() -> [(i32, i32, i32, i32, i32); 10] {
     [
         (ID_LISTBOX, LIST_X, LIST_Y, LIST_W, LIST_H),
@@ -597,12 +613,12 @@ fn control_rects() -> [(i32, i32, i32, i32, i32); 10] {
     ]
 }
 
-/// 色の表示名（i18n）。動的キーなので `fl!` ではなく `tr` で解決する。
+/// The display name of a color (i18n). The key is dynamic, so it is resolved with `tr`, not `fl!`.
 fn color_label(color: TagColor) -> String {
     crate::infrastructure::i18n::tr(color.label_key())
 }
 
-/// LISTBOX / COMBOBOX へ 1 行足す。
+/// Adds one row to a LISTBOX / COMBOBOX.
 fn add_string(control: HWND, message: u32, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -615,8 +631,9 @@ fn add_string(control: HWND, message: u32, text: &str) {
     }
 }
 
-/// 通常 → 一時への降格の確認（#1769）。降格すると `tags.toml` から即座に消え、終了時には
-/// 付与ごと破棄される——削除の確認と同じ理由で、付与件数を文面に出す。
+/// The confirmation for demoting ordinary → temporary (#1769). A demoted tag disappears from
+/// `tags.toml` immediately and is discarded with its assignments on exit — for the same reason as
+/// the confirmation for deletion, the number of assignments is put in the text.
 fn confirm_demote(window: HWND, name: &str, assigned: usize) -> bool {
     let text = crate::fl!(
         "dialog-tags-confirm-demote",
@@ -635,7 +652,8 @@ fn confirm_demote(window: HWND, name: &str, assigned: usize) -> bool {
     result == MESSAGEBOX_RESULT(6) // IDYES
 }
 
-/// 削除の確認。付与件数を出すのは、0 件のタグを消すのと 50 件から外すのとで判断が変わるため。
+/// The confirmation for deletion. The number of assignments is shown because the decision differs
+/// between deleting a tag with 0 assignments and removing it from 50 items.
 fn confirm_delete(window: HWND, name: &str, assigned: usize) -> bool {
     let text = crate::fl!(
         "dialog-tags-delete-confirm",
@@ -658,56 +676,63 @@ fn confirm_delete(window: HWND, name: &str, assigned: usize) -> bool {
 mod tests {
     use super::*;
 
-    /// 生成と DPI 再配置が同じ表を読むこと。件数がずれると、追加したコントロールだけ
-    /// DPI 変更で取り残される。
+    /// Creation and the DPI repositioning read the same table. If the counts drift, only the
+    /// control that was added is left behind at a DPI change.
     #[test]
     fn every_control_has_a_rect() {
         let ids: Vec<i32> = control_rects().iter().map(|r| r.0).collect();
         assert_eq!(ids.len(), ALL_CONTROL_IDS.len());
         for id in ALL_CONTROL_IDS {
-            assert!(ids.contains(id), "id={id} の矩形が無い");
+            assert!(ids.contains(id), "id={id} has no rectangle");
         }
     }
 
-    /// 右側の入力欄・ボタンがダイアログの内側に収まること。`COMBOBOX` の高さだけは
-    /// ドロップダウンを含む指定なので対象外。
+    /// The input fields and buttons on the right fit inside the dialog. Only the height of the
+    /// `COMBOBOX` is exempt, because its specification includes the drop-down.
     #[test]
     fn controls_fit_inside_the_dialog() {
         for (id, x, y, w, h) in control_rects() {
-            assert!(x >= 0 && x + w <= DIALOG_CLIENT_W, "id={id} が横にはみ出す");
+            assert!(
+                x >= 0 && x + w <= DIALOG_CLIENT_W,
+                "id={id} sticks out sideways"
+            );
             if id == ID_COMBO_COLOR {
                 continue;
             }
-            assert!(y >= 0 && y + h <= DIALOG_CLIENT_H, "id={id} が縦にはみ出す");
+            assert!(
+                y >= 0 && y + h <= DIALOG_CLIENT_H,
+                "id={id} sticks out vertically"
+            );
         }
     }
 
-    /// 「一時タグ」チェックボックスは色コンボ（閉じた高さ）の下、小ボタン帯の上に収まり、
-    /// どちらとも重ならないこと（#1769。詰め直したときの重なりで落ちる）。
+    /// The "Temporary" check box fits below the color combo (closed height) and above the band of
+    /// small buttons, and overlaps neither (#1769. Fails on the overlap when it is repacked).
     #[test]
     fn temporary_checkbox_sits_between_color_and_buttons() {
         let rects: Vec<(i32, i32, i32, i32, i32)> = control_rects().to_vec();
         let check = rects
             .iter()
             .find(|r| r.0 == ID_CHECK_TEMPORARY)
-            .expect("ID_CHECK_TEMPORARY の矩形が無い");
+            .expect("no rectangle for ID_CHECK_TEMPORARY");
         let (_, check_x, check_y, check_w, check_h) = *check;
 
-        // 色コンボは開いたときの高さで宣言されているので、閉じたときの高さ（EDIT_H）で見る。
+        // The color combo is declared with its open height, so look at it with the closed height
+        // (EDIT_H).
         let color_combo_bottom_closed = COLOR_COMBO_Y + EDIT_H;
         assert!(
             check_y >= color_combo_bottom_closed,
-            "チェックボックスが色コンボと重なる"
+            "the check box overlaps the color combo"
         );
 
         let small_btn_top = rects
             .iter()
             .find(|r| r.0 == ID_BTN_ADD)
             .map(|r| r.2)
-            .expect("ID_BTN_ADD の矩形が無い");
+            .expect("no rectangle for ID_BTN_ADD");
         assert!(
             check_y + check_h <= small_btn_top,
-            "チェックボックスが小ボタン帯と重なる"
+            "the check box overlaps the band of small buttons"
         );
 
         assert!(check_x >= 0 && check_x + check_w <= DIALOG_CLIENT_W);

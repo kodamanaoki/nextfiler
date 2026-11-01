@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const DIALOG_MARGIN_X: i32 = 12;
 const OPERATION_LABEL_Y: i32 = 15;
 const OPERATION_LABEL_H: i32 = 20;
@@ -33,48 +33,52 @@ const LAYOUT_SHIFT: i32 = OPERATION_LABEL_H + LABEL_TO_CONTENT_MARGIN;
 const ITEM_TEXT_Y: i32 = OPERATION_LABEL_Y + LAYOUT_SHIFT; // 43
 const ITEM_TEXT_H: i32 = 20;
 const PROGRESS_BAR_H: i32 = 20;
-/// 転送速度・残り時間を出す行（#904）。値が無い間は空文字で高さだけ確保する。
+/// The row that shows the transfer speed and remaining time (#904). While there is no value, only
+/// the height is reserved with an empty string.
 const RATE_TEXT_H: i32 = 20;
 const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
-/// カスケード表示の 1 段ぶんのずれ（96 DPI 基準、#2021）。
+/// The offset of one step of the cascade display (based on 96 DPI, #2021).
 ///
-/// 進捗ダイアログはジョブごとに 1 枚出る（Concurrent レーンの検証・重複検索などは
-/// Exclusive のコピーと同時に走る）。`DialogHelper::register_and_create_window` は窓を
-/// **必ず親の中央**へ置くので、そのままだと 2 枚目が 1 枚目にぴったり重なって下が見えない。
-/// `slot` 段目の窓は右下へこの値 × `slot` だけずらす。段は呼び出し側（`FileOperationController`）
-/// が「開いている窓が使っていない最小の段」で決めるので、先に開いた窓が閉じた後に開く
-/// 3 枚目は空いた段へ戻る。
+/// One progress dialog appears per job (the verification, duplicate search, etc. of the Concurrent
+/// lane run at the same time as an Exclusive copy). `DialogHelper::register_and_create_window`
+/// **always places the window at the center of the parent**, so left as it is the second one would
+/// lie exactly over the first and hide what is below. The window at step `slot` is shifted down
+/// and to the right by this value × `slot`. The step is decided by the caller
+/// (`FileOperationController`) as "the smallest step not used by an open window", so a third
+/// window opened after the one opened earlier has closed goes back to the vacated step.
 const CASCADE_STEP: i32 = 24;
-/// 速度・残り時間の行のコントロール id（100/101/102/103 は既存のラベル・バー）。
+/// The control id of the row for speed and remaining time (100/101/102/103 are the existing
+/// labels and bars).
 const RATE_TEXT_ID: i32 = 104;
-/// 「完了時:」のラベルとコンボ（#1460）。ボタン帯の外の独立した行に置く（下の
-/// レイアウト定数の注記を参照）。
+/// The "When done:" label and combo box (#1460). They are placed in a separate row outside the
+/// button band (see the note on the layout constants below).
 const FINISH_LABEL_ID: i32 = 105;
 const FINISH_COMBO_ID: i32 = 106;
 const FINISH_LABEL_W: i32 = 72;
 const FINISH_COMBO_W: i32 = 140;
-/// コンボのドロップダウンを含めた高さ（項目は最大 4 つ）。
+/// The height including the dropdown of the combo box (at most 4 items).
 const FINISH_COMBO_DROP_H: i32 = 160;
-/// 「完了時」の行の高さ（コンボの選択欄が収まる高さ）。
+/// The height of the "When done" row (a height that fits the selection field of the combo box).
 const FINISH_ROW_H: i32 = 24;
-/// 行の中でラベルの文字をコンボの文字と揃えるためのずれ。
+/// The offset for aligning the text of the label with the text of the combo box within the row.
 const FINISH_LABEL_DY: i32 = 4;
 
-// 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
-// ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→rate=8px, rate→finish=8px,
+// Layout constants of the single-file dialog (no file-count bar, based on 96 DPI)
+// Gaps: op_label→item_text=8px, item_text→bar=8px, bar→rate=8px, rate→finish=8px,
 // finish→separator=12px, separator→button=12px
 //
-// 「完了時」の行（#1460）は**ボタン帯の外**に置く。帯は `button_area_bg` で塗られるが、STATIC の
-// 地は `WM_CTLCOLORSTATIC` でウィンドウの地（`static_bg_brush`）になり、2 色は別物
-// （`dialog_theme` のテストが `assert_ne!` で表明している）。帯の中に置くとラベルの矩形だけが
-// 違う色の箱として浮く。
+// The "When done" row (#1460) is placed **outside the button band**. The band is painted with
+// `button_area_bg`, but the background of a STATIC becomes the window's background
+// (`static_bg_brush`) via `WM_CTLCOLORSTATIC`, and the two colors are different things (the test
+// of `dialog_theme` states this with `assert_ne!`). Placed inside the band, only the rectangle of
+// the label would float as a box of a different color.
 const SINGLE_FILE_BYTES_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
 const SINGLE_FILE_RATE_Y: i32 = 99; // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
 const SINGLE_FILE_FINISH_Y: i32 = 127; // SINGLE_FILE_RATE_Y(99) + RATE_TEXT_H(20) + 8
 const SINGLE_FILE_CANCEL_Y: i32 = 175; // SINGLE_FILE_FINISH_Y(127) + FINISH_ROW_H(24) + 12 + 12
 const SINGLE_FILE_DIALOG_HEIGHT: i32 = 217; // SINGLE_FILE_CANCEL_Y(175) + CANCEL_BUTTON_H(30) + 12
 
-// 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー、96 DPI 基準）
+// Layout constants of the multi-file dialog (file-count bar + byte bar, based on 96 DPI)
 const MULTI_FILE_COUNT_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
 const MULTI_FILE_BYTES_BAR_Y: i32 = 99; // MULTI_FILE_COUNT_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
 const MULTI_FILE_RATE_Y: i32 = 127; // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 8
@@ -82,7 +86,7 @@ const MULTI_FILE_FINISH_Y: i32 = 155; // MULTI_FILE_RATE_Y(127) + RATE_TEXT_H(20
 const MULTI_FILE_CANCEL_Y: i32 = 203; // MULTI_FILE_FINISH_Y(155) + FINISH_ROW_H(24) + 12 + 12
 const MULTI_FILE_DIALOG_HEIGHT: i32 = 245; // MULTI_FILE_CANCEL_Y(203) + CANCEL_BUTTON_H(30) + 12
 
-// ── 共通ヘルパー ─────────────────────────────────────────────────────────────
+// ── Common helpers ───────────────────────────────────────────────────────────
 
 fn create_operation_label(window: HWND, text: &str, dpi: u32) -> HWND {
     let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
@@ -119,8 +123,9 @@ fn create_item_text(window: HWND, dpi: u32) -> HWND {
         .unwrap_or_default()
 }
 
-/// 転送速度・残り時間の行を作る（#904）。値が出るまでは空文字のまま置いておく
-/// （後から高さを変えるとボタン位置まで動くため、最初から場所を確保する）。
+/// Creates the row for the transfer speed and remaining time (#904). It is left as an empty string
+/// until a value appears (changing the height later would move even the button positions, so the
+/// space is reserved from the start).
 fn create_rate_text(window: HWND, y_base: i32, dpi: u32) -> HWND {
     let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
         - scale_to_dpi(DIALOG_MARGIN_X, dpi)
@@ -172,7 +177,8 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
         .unwrap_or_default()
 }
 
-/// 「完了時」のラベルとコンボの置き場所（`(id, x, y, w, h)`）。作成時も DPI 変更時もここから引く。
+/// Where the "When done" label and combo box go (`(id, x, y, w, h)`). Both creation and a DPI
+/// change take it from here.
 fn finish_action_layout(row_y: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2] {
     let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
     [
@@ -181,7 +187,7 @@ fn finish_action_layout(row_y: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2] 
             mx,
             scale_to_dpi(row_y + FINISH_LABEL_DY, dpi),
             scale_to_dpi(FINISH_LABEL_W, dpi),
-            // 行の下端で止める（帯へはみ出さない）。
+            // Stops at the bottom edge of the row (does not stick out into the band).
             scale_to_dpi(FINISH_ROW_H - FINISH_LABEL_DY, dpi),
         ),
         (
@@ -194,10 +200,11 @@ fn finish_action_layout(row_y: i32, dpi: u32) -> [(i32, i32, i32, i32, i32); 2] 
     ]
 }
 
-/// 「完了時」のラベルとコンボを作り、予約を映すコンボとして台帳へ登録する（#1460）。
+/// Creates the "When done" label and combo box, and registers the combo box in the ledger as one
+/// that reflects the reservation (#1460).
 ///
-/// 予約はダイアログごとではなく**プロセスで 1 つ**——どのダイアログで変えても全部へ映る
-/// （`finish_action::set_reservation`）。
+/// The reservation is **one per process**, not per dialog — changing it in any dialog is reflected
+/// in all of them (`finish_action::set_reservation`).
 fn create_finish_action_controls(window: HWND, row_y: i32, dpi: u32) {
     use crate::presentation::windows::finish_action;
     use windows::Win32::UI::WindowsAndMessaging::{CBS_DROPDOWNLIST, WS_VSCROLL};
@@ -224,11 +231,11 @@ fn create_finish_action_controls(window: HWND, row_y: i32, dpi: u32) {
     finish_action::register_combo(combo);
 }
 
-/// DPI が変わったら「完了時」のラベルとコンボを置き直す。
+/// When the DPI changes, re-places the "When done" label and combo box.
 fn place_finish_action_controls(window: HWND, row_y: i32, dpi: u32) {
     use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
     for (ctrl_id, x, y, w, h) in finish_action_layout(row_y, dpi) {
-        // SAFETY: 自前の子コントロールを置き直すだけ。
+        // SAFETY: Only re-places child controls of our own.
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ctrl_id) {
                 let _ = SetWindowPos(ctrl, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -237,10 +244,12 @@ fn place_finish_action_controls(window: HWND, row_y: i32, dpi: u32) {
     }
 }
 
-/// コンボの選択が変わったら予約を書き換える（`CBN_SELCHANGE`）。
+/// Rewrites the reservation when the selection of the combo box changes (`CBN_SELCHANGE`).
 ///
-/// 処理中のまま閉じた窓がある（孤児が居る）プロセスでは予約が発火しないので、**選ばせて
-/// 黙って何も起こさない**のではなく、選択を「何もしない」へ戻して `parent`（主窓）で知らせる。
+/// In a process where a window was closed while still processing (there are orphans), the
+/// reservation does not fire, so instead of **letting the user choose and then silently doing
+/// nothing**, it returns the selection to "Do nothing" and reports it in `parent` (the main
+/// window).
 fn handle_finish_action_command(window: HWND, parent: HWND, id: i32, code: u32) {
     use crate::presentation::windows::finish_action;
     use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, GetDlgItem};
@@ -248,7 +257,7 @@ fn handle_finish_action_command(window: HWND, parent: HWND, id: i32, code: u32) 
     if id != FINISH_COMBO_ID || code != CBN_SELCHANGE {
         return;
     }
-    // SAFETY: 自前の子コントロール。
+    // SAFETY: A child control of our own.
     let Ok(combo) = (unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) }) else {
         return;
     };
@@ -268,18 +277,20 @@ fn handle_finish_action_command(window: HWND, parent: HWND, id: i32, code: u32) 
     finish_action::set_reservation(action);
 }
 
-/// 窓が壊れる前に、コンボの登録を外す。
+/// Removes the registration of the combo box before the window is destroyed.
 fn unregister_finish_action_combo(window: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
-    // SAFETY: `WM_DESTROY` の時点では子はまだ生きている。
+    // SAFETY: At the time of `WM_DESTROY` the children are still alive.
     if let Ok(combo) = unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) } {
         crate::presentation::windows::finish_action::unregister_combo(combo);
     }
 }
 
-/// 窓を `slot` 段ぶん右下へずらす（[`CASCADE_STEP`]）。`slot == 0` は親の中央のままで触らない。
+/// Shifts the window down and to the right by `slot` steps ([`CASCADE_STEP`]). `slot == 0` stays at
+/// the center of the parent and is not touched.
 ///
-/// `show()` の直後、まだ非表示（`reveal()` 前）のうちに呼ぶので、動かしてもちらつかない。
+/// It is called right after `show()`, while the window is still hidden (before `reveal()`), so
+/// moving it does not flicker.
 fn cascade(window: HWND, slot: usize, dpi: u32) {
     if slot == 0 {
         return;
@@ -302,12 +313,15 @@ fn cascade(window: HWND, slot: usize, dpi: u32) {
     }
 }
 
-/// 転送の中止を親へ投函し、項目テキストを「キャンセル処理中...」に替える。
+/// Posts the cancellation of the transfer to the parent and replaces the item text with
+/// "Cancelling...".
 ///
-/// **利用者が中止へ辿り着く入口は 2 つ**——「キャンセル」ボタン（`on_command`）と、タイトル
-/// バーの X / Alt+F4（`WM_CLOSE` → `on_close`, #2037）——で、どちらもここへ落ちる。窓はここでは
-/// 閉じない。閉じるのは完了通知を受けた `close_progress_dialog` → [`close`] だけで、中止が効いた
-/// かどうかは、その通知が来るまで「キャンセル処理中...」の窓が残ることで見える。
+/// **There are two entry points by which the user reaches the cancel** — the "Cancel" button
+/// (`on_command`) and the X of the title bar / Alt+F4 (`WM_CLOSE` → `on_close`, #2037) — and both
+/// fall here. The window is not closed here. The only thing that closes it is
+/// `close_progress_dialog` → [`close`] on receiving the completion notification, and whether the
+/// cancel took effect can be seen from the "Cancelling..." window remaining until that
+/// notification arrives.
 ///
 /// [`close`]: MultiFileProgressDialog::close
 fn handle_cancel_click(item_text: HWND, parent: HWND, job_id: JobId) {
@@ -363,43 +377,48 @@ fn set_item_text(item_text: HWND, text: &str) {
     }
 }
 
-/// 窓の作成に失敗したとき、窓へ渡した `Rc` の持ち分を**必要なときだけ**戻す（#2036）。
+/// When creating the window fails, returns the share of the `Rc` handed to the window **only when
+/// necessary** (#2036).
 ///
-/// **無条件に回収してはいけない。** 作成の失敗は 2 通りあって、持ち分の行方が逆になる:
+/// **It must not be reclaimed unconditionally.** There are two kinds of creation failure, and
+/// where the share went is opposite:
 ///
-/// - **`WM_CREATE` へ到達する前の失敗**（クラス登録・`CreateWindowExW` 自体の失敗）——
-///   [`dialog_wnd_proc`] は 1 度も走っていないので、ここで戻さないと持ち分が漏れる。
-/// - **`on_create` が `-1` を返した失敗**——Win32 はこのとき窓を破棄してから
-///   `CreateWindowExW` を失敗として返す。その破棄で `WM_DESTROY` が走り、非モーダル経路が
-///   **既に `Rc::from_raw` している**（[`DialogHandler::is_modal`] の doc）。もう一度戻すと
-///   二重解放になる（PR#2035 で `job_list_dialog` が実際に踏んだ形）。
+/// - **A failure before reaching `WM_CREATE`** (a failure of the class registration or of
+///   `CreateWindowExW` itself) — [`dialog_wnd_proc`] has never run, so unless it is returned here
+///   the share leaks.
+/// - **A failure where `on_create` returned `-1`** — Win32 then destroys the window and returns
+///   `CreateWindowExW` as failed. That destruction runs `WM_DESTROY`, and the non-modal route
+///   **has already done `Rc::from_raw`** (the doc of [`DialogHandler::is_modal`]). Returning it
+///   once more would be a double free (the shape `job_list_dialog` actually stepped on in
+///   PR#2035).
 ///
-/// 見分けは `destroyed`——`WM_DESTROY` が走ったかどうか——だけで付ける。`job_list_dialog` の
-/// `Rc::downgrade` 見張りは**ここでは使えない**。こちらはダイアログのオブジェクト側も
-/// 強参照を持つので、`strong_count > 0` が常に真になって判別器として死ぬ。
+/// The two are told apart only by `destroyed` — whether `WM_DESTROY` ran. The `Rc::downgrade`
+/// watcher of `job_list_dialog` **cannot be used here**: here the dialog's object side also holds a
+/// strong reference, so `strong_count > 0` is always true and it is dead as a discriminator.
 ///
-/// 現状この 2 つ目の経路へは到達しない（どちらの `on_create` も `-1` を返さず、コントロール
-/// 生成の失敗を `unwrap_or_default()` で握り潰している）。到達可能になるのはそこへエラー処理を
-/// 足したときで、そのとき壊れないように今の形にしてある。
+/// At present this second route is not reached (neither `on_create` returns `-1`, and a failure to
+/// create a control is swallowed by `unwrap_or_default()`). It becomes reachable when error
+/// handling is added there, and the current shape is so that nothing breaks then.
 fn reclaim_window_share<T>(destroyed: bool, state_ptr: *const RefCell<T>) {
     if destroyed {
         return;
     }
-    // SAFETY: `WM_DESTROY` が走っていない＝窓へ渡した持ち分はまだ誰も回収していない。
+    // SAFETY: `WM_DESTROY` has not run, i.e. nobody has reclaimed the share handed to the window.
     unsafe {
         let _ = Rc::from_raw(state_ptr);
     }
 }
 
-/// 窓が生きている間だけ配られる、コントロールの `HWND` の写し（#2036）。
+/// A copy of the controls' `HWND`s that is handed out only while the window is alive (#2036).
 ///
-/// **借用をここで閉じるためにある。** 状態への `Ref` をそのまま返すと、`SetWindowTextW` や
-/// `SendMessageW`——どちらも子コントロールへ**同期で**届く——を借用したまま跨ぐことになる。
-/// その最中に親へ返ってくるメッセージを [`dialog_wnd_proc`] が処理しようとすると
-/// `try_borrow_mut()` に失敗し、黙って `DefWindowProcW` へ落ちる。
+/// **It exists to close the borrow here.** If a `Ref` to the state were returned as it is,
+/// `SetWindowTextW` and `SendMessageW` — both of which reach the child control **synchronously** —
+/// would be called across the borrow. If [`dialog_wnd_proc`] then tried to process a message coming
+/// back to the parent during that, `try_borrow_mut()` would fail and it would silently fall to
+/// `DefWindowProcW`.
 ///
-/// `count_bar` はファイル数バーで、1 ファイル用ダイアログには存在しない（常に null。
-/// あちらは読まない）。
+/// `count_bar` is the file-count bar, which does not exist in the single-file dialog (always null;
+/// that side does not read it).
 #[derive(Clone, Copy)]
 struct LiveHandles {
     window: HWND,
@@ -410,7 +429,7 @@ struct LiveHandles {
     rate_text: HWND,
 }
 
-// ── 1ファイル用ダイアログ ────────────────────────────────────────────────────
+// ── Single-file dialog ───────────────────────────────────────────────────────
 
 struct SingleFileDialogState {
     window: HWND,
@@ -425,10 +444,12 @@ struct SingleFileDialogState {
     owned_font: Option<HFONT>,
     operation: String,
     dpi: u32,
-    /// 窓が `WM_DESTROY` を受けたか。**「窓はもう無い」を表すのはここ 1 か所だけ**（#2036）。
+    /// Whether the window has received `WM_DESTROY`. **This is the only place that expresses "the
+    /// window is gone"** (#2036).
     ///
-    /// 窓の死を知っているのは窓自身しかいない。生ポインタは破棄されても null にならないので、
-    /// `is_null()` を何度数えても窓の死は分からず、ガードが素通りする。
+    /// Only the window itself knows its death. A raw pointer does not become null when destroyed,
+    /// so no number of `is_null()` checks reveals the death of the window, and the guard is passed
+    /// through.
     destroyed: bool,
 }
 
@@ -473,12 +494,14 @@ impl DialogHandler for SingleFileDialogState {
         LRESULT(0)
     }
 
-    /// タイトルバーの X / Alt+F4 は「キャンセル」ボタンと同じ意味にする（#2037）。
+    /// The X of the title bar / Alt+F4 gets the same meaning as the "Cancel" button (#2037).
     ///
-    /// 既定の `on_close` は窓を壊すだけで転送は走り続け、**同じ形の窓でエクスプローラーと意味が
-    /// 逆**になっていた（23GB のコピーが見えないまま完走した実測が Issue にある）。ここでは
-    /// 中止を投函するだけで**窓は壊さない**——壊すのは完了通知から来る [`close`] で、そちらは
-    /// `WM_CLOSE` を通らない（通すと完了のたびに中止を投函する形になる）。
+    /// The default `on_close` only destroyed the window while the transfer kept running, and
+    /// **for a window of the same shape the meaning was the opposite of Explorer** (the Issue has a
+    /// measurement of a 23GB copy that ran to completion unseen). Here it only posts the cancel and
+    /// **does not destroy the window** — what destroys it is [`close`], which comes from the
+    /// completion notification and does not go through `WM_CLOSE` (going through it would post a
+    /// cancel on every completion).
     ///
     /// [`close`]: SingleFileProgressDialog::close
     fn on_close(&mut self, _window: HWND) -> LRESULT {
@@ -506,7 +529,7 @@ impl DialogHandler for SingleFileDialogState {
 
         self.dpi = new_dpi;
 
-        // フォントを新しい DPI 用に再生成して適用する
+        // Recreate the font for the new DPI and apply it
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
@@ -528,7 +551,7 @@ impl DialogHandler for SingleFileDialogState {
             }
         }
 
-        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        // Move the window to the size and position Windows recommends
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -541,7 +564,7 @@ impl DialogHandler for SingleFileDialogState {
             );
         }
 
-        // 子コントロールを新しい DPI に合わせて再配置する
+        // Re-place the child controls to fit the new DPI
         let dpi = new_dpi;
         let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi)
             - scale_to_dpi(DIALOG_MARGIN_X, dpi)
@@ -616,8 +639,9 @@ impl DialogHandler for SingleFileDialogState {
     fn on_destroy(&mut self, window: HWND) -> LRESULT {
         use windows::Win32::Graphics::Gdi::DeleteObject;
         unregister_finish_action_combo(window);
-        // ここから先、このダイアログのハンドルはどれも無効（#2036）。窓の死をオブジェクト側へ
-        // 伝えられるのはこの 1 点だけで、以降 `live()` が何も配らなくなる。
+        // From here on, every handle of this dialog is invalid (#2036). This is the only point that
+        // can tell the object side that the window died, and from then on `live()` hands out
+        // nothing.
         self.destroyed = true;
         if let Some(font) = self.owned_font.take() {
             unsafe {
@@ -641,18 +665,18 @@ impl DialogHandler for SingleFileDialogState {
 pub struct SingleFileProgressDialog {
     parent: HWND,
     job_id: JobId,
-    /// カスケード表示の段（[`CASCADE_STEP`]）。
+    /// The step of the cascade display ([`CASCADE_STEP`]).
     slot: usize,
-    /// 窓と**共有**する状態（#2036）。
+    /// The state **shared** with the window (#2036).
     ///
-    /// 生ポインタではなく強参照で持つ。非モーダルなので窓は `WM_DESTROY` で自分の持ち分を
-    /// 手放すが、こちらの持ち分が残るので**割り当ては生き続ける**——覗きに行っても解放済みの
-    /// メモリを読むことはない。窓が死んだかどうかは [`SingleFileDialogState::destroyed`] が
-    /// 別に持つ。
+    /// Held by a strong reference, not a raw pointer. It is non-modal, so the window releases its
+    /// own share at `WM_DESTROY`, but this side's share remains, so **the allocation stays alive**
+    /// — looking at it never reads freed memory. Whether the window died is held separately by
+    /// [`SingleFileDialogState::destroyed`].
     ///
-    /// 窓のハンドルもここ（`state.window`）を唯一の出どころにする。別に控えると、窓が壊れた
-    /// 後も生き残る 2 つ目の出どころができ、再利用された `HWND` へ `ShowWindow` や
-    /// `SendMessageW` を投げうる。
+    /// The handle of the window also has this place (`state.window`) as its only source. If it were
+    /// noted separately, there would be a second source that survives after the window is
+    /// destroyed, and `ShowWindow` or `SendMessageW` could be thrown at a reused `HWND`.
     state: Option<Rc<RefCell<SingleFileDialogState>>>,
 }
 
@@ -713,11 +737,11 @@ impl SingleFileProgressDialog {
         Ok(())
     }
 
-    /// 窓が生きている間だけ、コントロールのハンドルを写して返す（#2036）。
+    /// Copies and returns the control handles only while the window is alive (#2036).
     ///
-    /// **窓へ触る 5 つのメソッドは全部ここを通る。** 「窓はもう無い」の判断をこの 1 点へ
-    /// 畳んであるので、破棄後のハンドルが Win32 へ渡る経路が残らない。借用もここで閉じる
-    /// （[`LiveHandles`] の doc）。
+    /// **All 5 methods that touch the window go through here.** The judgment "the window is gone"
+    /// is folded into this one point, so no route remains by which a handle after destruction
+    /// reaches Win32. The borrow is closed here too (the doc of [`LiveHandles`]).
     fn live(&self) -> Option<LiveHandles> {
         let state = self.state.as_ref()?.borrow();
         if state.destroyed {
@@ -725,7 +749,7 @@ impl SingleFileProgressDialog {
         }
         Some(LiveHandles {
             window: state.window,
-            // 1 ファイル用にファイル数バーは無い。
+            // The single-file dialog has no file-count bar.
             count_bar: HWND::default(),
             bytes_bar: state.bytes_progress_bar,
             item_text: state.item_text,
@@ -778,11 +802,12 @@ impl SingleFileProgressDialog {
         let Some(h) = self.live() else {
             return;
         };
-        // 借用は `live()` の中で閉じてある。`DestroyWindow` から `WM_DESTROY` が同期で届き、
-        // 状態を**可変**借用するので、跨いで持っていると詰まる。
+        // The borrow is closed inside `live()`. `WM_DESTROY` reaches us synchronously from
+        // `DestroyWindow` and borrows the state **mutably**, so holding it across would jam.
         //
-        // `WM_CLOSE` は送らない（#2037）。あれは利用者の X / Alt+F4 の入口で、`on_close` が中止を
-        // 投函する。完了で閉じるこちらは、既定の `on_close` がしていた破棄だけを直接行う。
+        // `WM_CLOSE` is not sent (#2037). That is the entry point for the user's X / Alt+F4, and
+        // `on_close` posts the cancel. This one, which closes on completion, directly does only the
+        // destruction that the default `on_close` used to do.
         DialogHelper::restore_parent_and_close(h.window);
     }
 }
@@ -808,7 +833,7 @@ impl ProgressDialog for SingleFileProgressDialog {
     }
 }
 
-// ── 複数ファイル用ダイアログ ─────────────────────────────────────────────────
+// ── Multi-file dialog ────────────────────────────────────────────────────────
 
 struct MultiFileDialogState {
     window: HWND,
@@ -824,7 +849,8 @@ struct MultiFileDialogState {
     owned_font: Option<HFONT>,
     operation: String,
     dpi: u32,
-    /// 窓が `WM_DESTROY` を受けたか。意味は [`SingleFileDialogState::destroyed`] と同じ。
+    /// Whether the window has received `WM_DESTROY`. The meaning is the same as
+    /// [`SingleFileDialogState::destroyed`].
     destroyed: bool,
 }
 
@@ -872,8 +898,8 @@ impl DialogHandler for MultiFileDialogState {
         LRESULT(0)
     }
 
-    /// X / Alt+F4 を「キャンセル」と同じ意味にする（[`SingleFileDialogState::on_close`] と同じ
-    /// 理由, #2037）。窓は壊さない。
+    /// Gives X / Alt+F4 the same meaning as "Cancel" (for the same reason as
+    /// [`SingleFileDialogState::on_close`], #2037). The window is not destroyed.
     fn on_close(&mut self, _window: HWND) -> LRESULT {
         handle_cancel_click(self.item_text, self.parent, self.job_id);
         LRESULT(0)
@@ -899,7 +925,7 @@ impl DialogHandler for MultiFileDialogState {
 
         self.dpi = new_dpi;
 
-        // フォントを新しい DPI 用に再生成して適用する
+        // Recreate the font for the new DPI and apply it
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
@@ -922,7 +948,7 @@ impl DialogHandler for MultiFileDialogState {
             }
         }
 
-        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        // Move the window to the size and position Windows recommends
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -935,7 +961,7 @@ impl DialogHandler for MultiFileDialogState {
             );
         }
 
-        // 子コントロールを新しい DPI に合わせて再配置する
+        // Re-place the child controls to fit the new DPI
         let dpi = new_dpi;
         let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi)
             - scale_to_dpi(DIALOG_MARGIN_X, dpi)
@@ -1021,8 +1047,9 @@ impl DialogHandler for MultiFileDialogState {
     fn on_destroy(&mut self, window: HWND) -> LRESULT {
         use windows::Win32::Graphics::Gdi::DeleteObject;
         unregister_finish_action_combo(window);
-        // ここから先、このダイアログのハンドルはどれも無効（#2036）。窓の死をオブジェクト側へ
-        // 伝えられるのはこの 1 点だけで、以降 `live()` が何も配らなくなる。
+        // From here on, every handle of this dialog is invalid (#2036). This is the only point that
+        // can tell the object side that the window died, and from then on `live()` hands out
+        // nothing.
         self.destroyed = true;
         if let Some(font) = self.owned_font.take() {
             unsafe {
@@ -1046,9 +1073,10 @@ impl DialogHandler for MultiFileDialogState {
 pub struct MultiFileProgressDialog {
     parent: HWND,
     job_id: JobId,
-    /// カスケード表示の段（[`CASCADE_STEP`]）。
+    /// The step of the cascade display ([`CASCADE_STEP`]).
     slot: usize,
-    /// 窓と共有する状態。持ち方の理由は [`SingleFileProgressDialog::state`] と同じ（#2036）。
+    /// The state shared with the window. The reason for how it is held is the same as
+    /// [`SingleFileProgressDialog::state`] (#2036).
     state: Option<Rc<RefCell<MultiFileDialogState>>>,
 }
 
@@ -1110,8 +1138,8 @@ impl MultiFileProgressDialog {
         Ok(())
     }
 
-    /// 窓が生きている間だけ、コントロールのハンドルを写して返す。
-    /// 役割は [`SingleFileProgressDialog::live`] と同じ（#2036）。
+    /// Copies and returns the control handles only while the window is alive.
+    /// The role is the same as [`SingleFileProgressDialog::live`] (#2036).
     fn live(&self) -> Option<LiveHandles> {
         let state = self.state.as_ref()?.borrow();
         if state.destroyed {
@@ -1172,8 +1200,8 @@ impl MultiFileProgressDialog {
         let Some(h) = self.live() else {
             return;
         };
-        // 借用は `live()` の中で閉じてあり、`WM_CLOSE` は送らない
-        // （[`SingleFileProgressDialog::close`] と同じ理由, #2037）。
+        // The borrow is closed inside `live()`, and `WM_CLOSE` is not sent (for the same reason as
+        // [`SingleFileProgressDialog::close`], #2037).
         DialogHelper::restore_parent_and_close(h.window);
     }
 }
@@ -1221,25 +1249,26 @@ mod tests {
 
     fn window_text(control: HWND) -> String {
         let mut buffer = [0u16; 256];
-        // SAFETY: `control` は本モジュールが作った生存中のコントロール。
+        // SAFETY: `control` is a live control that this module created.
         let len = unsafe { GetWindowTextW(control, &mut buffer) };
         String::from_utf16_lossy(&buffer[..len as usize])
     }
 
-    /// このスレッドのキューに溜まった `AppMessage` を全部回収する。
+    /// Collects every `AppMessage` that has piled up in this thread's queue.
     ///
-    /// 検証の親は `HWND(null)` なので、`post_app_message` の `PostMessageW` は**スレッド
-    /// メッセージ**として積まれる（`modal_pump` が捕まえるのは `ShowModalDialog` /
-    /// `NotifyUser` の 2 つだけで、`FileOpCancel` はそのまま流れる）。`hwnd = None` の
-    /// `PeekMessageW` がそれを拾う。回収した `Box` は `from_lparam` で戻し、漏らさない。
+    /// The parent of the verification is `HWND(null)`, so the `PostMessageW` of `post_app_message`
+    /// is queued as a **thread message** (`modal_pump` catches only `ShowModalDialog` /
+    /// `NotifyUser`, and `FileOpCancel` flows through as it is). `PeekMessageW` with `hwnd = None`
+    /// picks it up. The collected `Box` is returned with `from_lparam` so that nothing leaks.
     ///
-    /// **操作の前にも 1 度呼んで空にすること**——`--test-threads=1` では全テストが同じ
-    /// スレッドで走り、キューを共有する。
+    /// **Call it once before the operation too, to empty the queue** — with `--test-threads=1`
+    /// all tests run on the same thread and share the queue.
     fn take_posted_app_messages() -> Vec<AppMessage> {
         let mut taken = Vec::new();
         let mut msg = MSG::default();
-        // SAFETY: 自スレッドのキューから、本モジュールが投函した `WM_APP_DISPATCH` だけを
-        // 取り出す。`lParam` は `post_app_message` が `Box::into_raw` した所有権。
+        // SAFETY: From this thread's own queue, takes out only the `WM_APP_DISPATCH` that this
+        // module posted. `lParam` is the ownership that `post_app_message` made with
+        // `Box::into_raw`.
         while unsafe { PeekMessageW(&mut msg, None, WM_APP_DISPATCH, WM_APP_DISPATCH, PM_REMOVE) }
             .as_bool()
         {
@@ -1256,7 +1285,7 @@ mod tests {
         let mut dialog = MultiFileProgressDialog::new(HWND::default(), JobId::from_raw(1), slot);
         dialog
             .show("検証", "コピー", HFONT::default())
-            .expect("検証用の進捗ダイアログを作れない");
+            .expect("cannot create the progress dialog for verification");
         dialog
     }
 
@@ -1264,21 +1293,22 @@ mod tests {
         let mut dialog = SingleFileProgressDialog::new(HWND::default(), JobId::from_raw(1), 0);
         dialog
             .show("検証", "コピー", HFONT::default())
-            .expect("検証用の進捗ダイアログを作れない");
+            .expect("cannot create the progress dialog for verification");
         dialog
     }
 
-    /// **どちらのダイアログも `Send` になっていないこと（#2036 のレビュー P1）。**
+    /// **Neither dialog is `Send` (review P1 of #2036).**
     ///
-    /// 中身は `Rc<RefCell<…>>` で、参照カウントも借用状態も非アトミック。`Send` になると
-    /// **`Box<dyn ProgressDialog>` を別スレッドへ move して drop するだけの safe なコードで
-    /// 未定義動作へ到達できる**——`Drop` もクローンも `unsafe` ブロックを通らないので、
-    /// 危険が見えるところに現れない。
+    /// Inside is `Rc<RefCell<…>>`, and both the reference count and the borrow state are
+    /// non-atomic. If it became `Send`, **safe code that merely moves a `Box<dyn ProgressDialog>`
+    /// to another thread and drops it could reach undefined behavior** — neither `Drop` nor a clone
+    /// goes through an `unsafe` block, so the danger does not appear where it can be seen.
     ///
-    /// 検査は**コンパイル時**に効く。`A` を推論させたとき、対象が `Send` なら下の 2 つの
-    /// impl がどちらも当てはまって曖昧になり、コンパイルが通らない。`Send` でなければ
-    /// 一意に決まる。**`unsafe impl` を書き戻したときだけでなく、フィールドが全部 `Send` な
-    /// 型へ置き換わった場合にも落ちる**ので、綴りを探す検査より広く効く。
+    /// The check works **at compile time**. When `A` is inferred and the target is `Send`, both of
+    /// the two impls below apply and it becomes ambiguous, so compilation fails. If it is not
+    /// `Send`, it is determined uniquely. **It fails not only when an `unsafe impl` is written
+    /// back, but also when it is replaced by a type whose fields are all `Send`**, so it works more
+    /// broadly than a check that searches for the spelling.
     const _: fn() = || {
         trait ThisTypeMustNotBeSend<A> {
             fn check() {}
@@ -1290,27 +1320,29 @@ mod tests {
         let _ = <MultiFileProgressDialog as ThisTypeMustNotBeSend<_>>::check;
     };
 
-    /// **窓が壊れても状態の割り当ては生き続けること（#2036 の本体）。**
+    /// **The allocation of the state stays alive even when the window is destroyed (the core of
+    /// #2036).**
     ///
-    /// 非モーダルなので `WM_DESTROY` が窓の持ち分を手放す。ダイアログのオブジェクトが自分の
-    /// 持ち分を持っていなければ、そこで割り当てごと消え、以後 `set_progress` が触るのは
-    /// **解放済みメモリ**になる——これが直そうとしている欠陥そのもの。
+    /// It is non-modal, so `WM_DESTROY` releases the window's share. If the dialog object did not
+    /// hold its own share, the whole allocation would disappear there, and what `set_progress`
+    /// touches afterwards would be **freed memory** — this is the very defect being fixed.
     ///
-    /// 観測は `Weak` で行う。強参照が 0 になっても `Weak` は割り当てを生かしたままなので、
-    /// **解放後でも数を読める**（生ポインタを覗いて確かめることはできない）。
+    /// The observation is done with a `Weak`. Even when the strong count reaches 0, a `Weak` keeps
+    /// the allocation alive, so **the count can be read even after the release** (it cannot be
+    /// confirmed by peeking at the raw pointer).
     #[test]
     fn the_dialog_keeps_the_state_alive_after_its_window_dies() {
         let dialog = open_multi();
 
-        let ownership = Rc::downgrade(dialog.state.as_ref().expect("show() が状態を残していない"));
+        let ownership = Rc::downgrade(dialog.state.as_ref().expect("show() did not keep state"));
         assert_eq!(
             ownership.strong_count(),
             2,
-            "持ち分は窓とダイアログの 2 本のはず"
+            "there should be two shares, the window's and the dialog's"
         );
 
-        let window = dialog.live().expect("窓が生きていない").window;
-        // SAFETY: 本モジュールが作った生存中の窓を、このスレッドから壊す。
+        let window = dialog.live().expect("the window is not alive").window;
+        // SAFETY: Destroys, from this thread, a live window that this module created.
         unsafe {
             let _ = DestroyWindow(window);
         }
@@ -1318,42 +1350,45 @@ mod tests {
         assert_eq!(
             ownership.strong_count(),
             1,
-            "窓が壊れたときに割り当てまで消えている。\
-             ダイアログ側が持ち分を持たない設計（生ポインタだけ）へ戻ると、以後の\
-             `set_progress` は解放済みメモリを読む"
+            "the allocation is gone when the window is destroyed. \
+             If the design goes back to one where the dialog side holds no share (a raw pointer \
+             only), the following `set_progress` reads freed memory"
         );
     }
 
-    /// **窓が壊れたら、以後ハンドルは 1 つも配られないこと（複数ファイル用）。**
+    /// **Once the window is destroyed, no handle is handed out any more (for the multi-file
+    /// dialog).**
     ///
-    /// 窓の死を知っているのは窓自身だけなので、`on_destroy` がそれを状態へ書き取り、
-    /// `live()` がそれを見る。この 2 つのどちらが欠けても、破棄済みの `HWND` が Win32 へ
-    /// 渡る（`HWND` は再利用されるので、無害な no-op に落ちる保証は無い）。
+    /// Only the window itself knows its death, so `on_destroy` writes it into the state and
+    /// `live()` looks at it. If either of the two is missing, a destroyed `HWND` reaches Win32
+    /// (an `HWND` is reused, so there is no guarantee that it falls to a harmless no-op).
     #[test]
     fn a_multi_file_dialog_hands_out_no_handles_once_its_window_dies() {
         let mut dialog = open_multi();
 
         let live = dialog
             .live()
-            .expect("窓が生きている間はハンドルが配られるはず");
-        // SAFETY: 本モジュールが作った生存中の窓。
+            .expect("handles should be handed out while the window is alive");
+        // SAFETY: A live window that this module created.
         unsafe {
             let _ = DestroyWindow(live.window);
         }
 
         assert!(
             !unsafe { IsWindow(Some(live.item_text)) }.as_bool(),
-            "コントロールがまだ生きている。この後の検査の前提が崩れる"
+            "the control is still alive. The premise of the following check breaks"
         );
         assert!(
             dialog.live().is_none(),
-            "窓が壊れた後もハンドルを配っている。\
-             `on_destroy` が窓の死を記録していないか、`live()` がそれを見ていない"
+            "handles are still handed out after the window was destroyed. \
+             Either `on_destroy` does not record the death of the window or `live()` does not look \
+             at it"
         );
 
-        // 窓へ触る 5 つの入口が実際に `live()` を通ること。**呼んで落ちないことは根拠に
-        // ならない**（破棄済み `HWND` への Win32 呼び出しはたいてい黙って失敗する）ので、
-        // 守っているのは上の `live().is_none()` と、5 つが `live()` の 1 点しか持たない形。
+        // The 5 entry points that touch the window really go through `live()`. **Calling them and
+        // not crashing is no evidence** (a Win32 call on a destroyed `HWND` usually fails
+        // silently), so what protects it is the `live().is_none()` above and the shape in which the
+        // 5 have only the one point `live()`.
         dialog.set_progress(&progress("破棄後"));
         dialog.set_operation_label("破棄後");
         dialog.set_rate("破棄後");
@@ -1361,23 +1396,23 @@ mod tests {
         dialog.close();
     }
 
-    /// 1 ファイル用も同じであること。2 つのダイアログは別々に同じ形を持っているので、
-    /// 片方だけ直す事故を検査で塞ぐ。
+    /// The same holds for the single-file dialog. The two dialogs have the same shape separately,
+    /// so the accident of fixing only one is closed off with a check.
     #[test]
     fn a_single_file_dialog_hands_out_no_handles_once_its_window_dies() {
         let mut dialog = open_single();
 
         let live = dialog
             .live()
-            .expect("窓が生きている間はハンドルが配られるはず");
-        // SAFETY: 本モジュールが作った生存中の窓。
+            .expect("handles should be handed out while the window is alive");
+        // SAFETY: A live window that this module created.
         unsafe {
             let _ = DestroyWindow(live.window);
         }
 
         assert!(
             dialog.live().is_none(),
-            "窓が壊れた後もハンドルを配っている"
+            "handles are still handed out after the window was destroyed"
         );
 
         dialog.set_progress(&progress("破棄後"));
@@ -1387,11 +1422,11 @@ mod tests {
         dialog.close();
     }
 
-    /// **対照——生きている窓では、配られたハンドルが本物のコントロールを指すこと。**
+    /// **Control — on a live window, the handles handed out point to the real controls.**
     ///
-    /// これが無いと、上の 2 本は「`live()` が常に `None` を返す」実装でも緑になる
-    /// （＝進捗が 1 度も出ないダイアログ）。書いた文字が読み戻せることで、`live()` の
-    /// 通り道が実物であることを裏取りする。
+    /// Without this, the two above would be green even for an implementation where "`live()`
+    /// always returns `None`" (i.e. a dialog that never shows progress). That the written text can
+    /// be read back confirms that the route through `live()` is the real one.
     #[test]
     fn a_live_dialog_actually_writes_through_the_handles_it_hands_out() {
         let mut dialog = open_multi();
@@ -1400,7 +1435,7 @@ mod tests {
         dialog.set_operation_label("測定用の操作");
         dialog.set_rate("測定用の速度");
 
-        let live = dialog.live().expect("窓が生きていない");
+        let live = dialog.live().expect("the window is not alive");
         assert_eq!(window_text(live.item_text), "測定用の項目名");
         assert_eq!(window_text(live.operation_label), "測定用の操作");
         assert_eq!(window_text(live.rate_text), "測定用の速度");
@@ -1408,20 +1443,21 @@ mod tests {
         dialog.close();
     }
 
-    /// **タイトルバーの X（`WM_CLOSE`）が「キャンセル」ボタンと同じ意味であること（#2037）。**
+    /// **The X of the title bar (`WM_CLOSE`) has the same meaning as the "Cancel" button (#2037).**
     ///
-    /// 既定の `on_close` は窓を壊すだけで、転送は見えないまま走り続ける（23GB のコピーが
-    /// 完走した実測が Issue にある）。守るのは 3 点——中止が**投函される**こと、窓が
-    /// **残る**こと（閉じるのは完了通知）、項目テキストが「キャンセル処理中...」になること。
-    /// `on_close` の上書きを外すと 3 つとも落ちる。
+    /// The default `on_close` only destroys the window, and the transfer keeps running unseen (the
+    /// Issue has a measurement of a 23GB copy that ran to completion). Three points are protected —
+    /// the cancel is **posted**, the window **remains** (what closes it is the completion
+    /// notification), and the item text becomes "Cancelling...". Removing the override of
+    /// `on_close` makes all three fail.
     #[test]
     fn closing_from_the_title_bar_requests_cancel_and_keeps_the_window_open() {
         crate::tests::i18n::init_i18n();
         let dialog = open_multi();
         let _ = take_posted_app_messages();
 
-        let live = dialog.live().expect("窓が生きていない");
-        // SAFETY: 本モジュールが作った生存中の窓へ、X を押したのと同じメッセージを送る。
+        let live = dialog.live().expect("the window is not alive");
+        // SAFETY: To a live window that this module created, sends the same message as pressing X.
         unsafe {
             let _ = SendMessageW(live.window, WM_CLOSE, None, None);
         }
@@ -1432,35 +1468,37 @@ mod tests {
                 posted.as_slice(),
                 [AppMessage::FileOpCancel { job_id }] if *job_id == JobId::from_raw(1)
             ),
-            "X で中止が投函されていない（投函 {} 件）。\
-             `on_close` が既定のままなら窓が消えるだけで転送は最後まで走る",
+            "the cancel was not posted on X (posted: {}). \
+             If `on_close` stays at the default, the window just disappears and the transfer runs \
+             to the end",
             posted.len()
         );
         assert!(
             dialog.live().is_some(),
-            "X で窓が壊れている。閉じるのは完了通知（`close()`）の仕事で、\
-             中止が効くまでは「キャンセル処理中...」を見せたまま残す"
+            "the window was destroyed on X. Closing is the job of the completion notification \
+             (`close()`), and until the cancel takes effect it stays, still showing \"Cancelling...\""
         );
         assert_eq!(
             window_text(live.item_text),
             crate::fl!("progress-dialog-cancelling"),
-            "X で項目テキストが「キャンセル処理中...」になっていない"
+            "the item text did not become \"Cancelling...\" on X"
         );
 
-        // 窓は残る仕様なので、検証の後始末として完了の経路で壊す。
+        // The window is specified to remain, so as cleanup of the verification it is destroyed
+        // through the completion route.
         let mut dialog = dialog;
         dialog.close();
     }
 
-    /// 1 ファイル用も同じであること（`on_close` は 2 つの impl に別々にある）。
+    /// The same holds for the single-file dialog (`on_close` exists separately in the two impls).
     #[test]
     fn a_single_file_dialog_treats_the_title_bar_close_as_cancel_too() {
         crate::tests::i18n::init_i18n();
         let dialog = open_single();
         let _ = take_posted_app_messages();
 
-        let live = dialog.live().expect("窓が生きていない");
-        // SAFETY: 本モジュールが作った生存中の窓。
+        let live = dialog.live().expect("the window is not alive");
+        // SAFETY: A live window that this module created.
         unsafe {
             let _ = SendMessageW(live.window, WM_CLOSE, None, None);
         }
@@ -1471,10 +1509,13 @@ mod tests {
                 posted.as_slice(),
                 [AppMessage::FileOpCancel { job_id }] if *job_id == JobId::from_raw(1)
             ),
-            "1 ファイル用の X で中止が投函されていない（投函 {} 件）",
+            "the cancel was not posted on X of the single-file dialog (posted: {})",
             posted.len()
         );
-        assert!(dialog.live().is_some(), "1 ファイル用の X で窓が壊れている");
+        assert!(
+            dialog.live().is_some(),
+            "the window was destroyed on X of the single-file dialog"
+        );
         assert_eq!(
             window_text(live.item_text),
             crate::fl!("progress-dialog-cancelling")
@@ -1484,11 +1525,13 @@ mod tests {
         dialog.close();
     }
 
-    /// **完了で閉じる `close()` は窓を壊すだけで、中止を投函しないこと（#2037 の裏面）。**
+    /// **`close()`, which closes on completion, only destroys the window and does not post a cancel
+    /// (the flip side of #2037).**
     ///
-    /// `close()` が `WM_CLOSE` を送る形のままだと、上で `on_close` を中止に変えた瞬間、
-    /// **完了のたびに中止を投函し、窓は閉じなくなる**。利用者の閉じる操作と完了の閉じる処理は
-    /// 別の入口でなければならない。
+    /// If `close()` kept the shape of sending `WM_CLOSE`, the moment `on_close` is changed to a
+    /// cancel above, **a cancel would be posted on every completion and the window would no longer
+    /// close**. The user's close operation and the close processing on completion must be separate
+    /// entry points.
     #[test]
     fn a_programmatic_close_destroys_the_window_without_requesting_cancel() {
         let mut dialog = open_multi();
@@ -1498,31 +1541,35 @@ mod tests {
 
         assert!(
             dialog.live().is_none(),
-            "`close()` で窓が壊れていない。`WM_CLOSE` 経由のままで `on_close` に吸われている"
+            "`close()` did not destroy the window. It is still going through `WM_CLOSE` and is \
+             absorbed by `on_close`"
         );
         let posted = take_posted_app_messages();
         assert!(
             posted.is_empty(),
-            "完了で閉じるだけなのに中止が {} 件投函されている",
+            "{} cancel(s) were posted although it merely closes on completion",
             posted.len()
         );
     }
 
-    /// **`slot` 段目の窓は右下へ `CASCADE_STEP` × 段ずれること（#2021）。**
+    /// **The window at step `slot` is shifted down and to the right by `CASCADE_STEP` × step
+    /// (#2021).**
     ///
-    /// `cascade()` の本体は `slot > 0` でしか走らない。`slot = 0` だけで作るテストは早期 return
-    /// を通るだけなので、符号や `left` / `top` の取り違え、`SetWindowPos` の引数順の崩れが
-    /// 入っても緑のまま——実際に 2 枚開いて座標差を測る。親は無い（`HWND::default()`）ので
-    /// DPI は `BASE_DPI`、段 0 の位置は `center_in_parent` が親無しで返す値になるが、比べるのは
-    /// **差**だけなので基準がどこでも成立する。
+    /// The body of `cascade()` runs only for `slot > 0`. A test that creates only `slot = 0` merely
+    /// passes through the early return, so it stays green even if a sign, a mix-up of `left` /
+    /// `top`, or a broken argument order of `SetWindowPos` creeps in — so two windows are really
+    /// opened and the difference of coordinates is measured. There is no parent
+    /// (`HWND::default()`), so the DPI is `BASE_DPI`, and the position of step 0 is the value that
+    /// `center_in_parent` returns without a parent, but only the **difference** is compared, so it
+    /// holds wherever the reference is.
     #[test]
     fn a_dialog_in_a_later_slot_is_shifted_down_and_right_by_the_cascade_step() {
         let mut base = open_multi_at(0);
         let mut shifted = open_multi_at(2);
         let rect_of = |dialog: &MultiFileProgressDialog| {
-            let window = dialog.live().expect("窓が生きていない").window;
+            let window = dialog.live().expect("the window is not alive").window;
             let mut rect = windows::Win32::Foundation::RECT::default();
-            // SAFETY: `window` は本モジュールが作った生存中の窓。
+            // SAFETY: `window` is a live window that this module created.
             unsafe { GetWindowRect(window, &mut rect) }.expect("GetWindowRect");
             rect
         };
@@ -1536,7 +1583,7 @@ mod tests {
                 shifted_rect.top - base_rect.top
             ),
             (expected, expected),
-            "段 2 の窓は段 0 から右下へ CASCADE_STEP × 2 ずれる"
+            "the window at step 2 is shifted down and right from step 0 by CASCADE_STEP × 2"
         );
         assert_eq!(
             (
@@ -1547,46 +1594,50 @@ mod tests {
                 base_rect.right - base_rect.left,
                 base_rect.bottom - base_rect.top
             ),
-            "ずらしても大きさは変わらない（SWP_NOSIZE）"
+            "shifting does not change the size (SWP_NOSIZE)"
         );
 
         base.close();
         shifted.close();
     }
 
-    /// **「完了時」のラベルとコンボはボタン帯の外（区切り線より上）にあること（#1460）。**
+    /// **The "When done:" label and combo box are outside the button band (above the separator
+    /// line) (#1460).**
     ///
-    /// 帯は `button_area_bg` で塗られ、STATIC の地はウィンドウの地になる。帯の中へ戻すと
-    /// ラベルの矩形だけが違う色の箱として浮く（どの DPI でも同じ）。コンボの選択欄の高さ
-    /// （[`FINISH_ROW_H`]）までで比べる——ドロップダウンを含めた高さは閉じている間は描かれない。
+    /// The band is painted with `button_area_bg`, and the background of a STATIC becomes the
+    /// window's background. If they went back inside the band, only the rectangle of the label
+    /// would float as a box of a different color (the same at every DPI). The comparison uses the
+    /// height of the selection field of the combo box ([`FINISH_ROW_H`]) — the height including the
+    /// dropdown is not drawn while it is closed.
     #[test]
     fn the_finish_action_row_stays_above_the_button_area() {
         for dpi in [96u32, 144, 192] {
             for (row_y, cancel_y, which) in [
-                (SINGLE_FILE_FINISH_Y, SINGLE_FILE_CANCEL_Y, "1 ファイル用"),
-                (MULTI_FILE_FINISH_Y, MULTI_FILE_CANCEL_Y, "複数ファイル用"),
+                (SINGLE_FILE_FINISH_Y, SINGLE_FILE_CANCEL_Y, "single-file"),
+                (MULTI_FILE_FINISH_Y, MULTI_FILE_CANCEL_Y, "multi-file"),
             ] {
                 let band_top =
                     scale_to_dpi(cancel_y, dpi) - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, dpi);
                 let [label, combo] = finish_action_layout(row_y, dpi);
                 assert!(
                     label.2 + label.4 <= band_top,
-                    "{which} @{dpi}: ラベルが帯に入っている"
+                    "{which} @{dpi}: the label is inside the band"
                 );
                 assert!(
                     combo.2 + scale_to_dpi(FINISH_ROW_H, dpi) <= band_top,
-                    "{which} @{dpi}: コンボが帯に入っている"
+                    "{which} @{dpi}: the combo box is inside the band"
                 );
             }
         }
     }
 
-    /// **「完了時」の予約はプロセスで 1 つで、どの進捗ダイアログで変えても全部へ映ること（#1460）。**
+    /// **The "When done" reservation is one per process, and changing it in any progress dialog is
+    /// reflected in all of them (#1460).**
     ///
-    /// 進捗ダイアログはジョブごとに 1 枚出る（#2021）。片方で選んだ予約がもう片方の表示に
-    /// 映らないと、「何もしない」と出ている窓の裏でシャットダウンが予約されたままになる。
-    /// 閉じた窓のコンボが登録に残らないことも合わせて見る（残ると、破棄済みの `HWND` へ
-    /// 予約の変更を送り続ける）。
+    /// One progress dialog appears per job (#2021). If the reservation chosen in one is not
+    /// reflected in the display of the other, a shutdown stays reserved behind a window that says
+    /// "Do nothing". It also checks that the combo box of a closed window does not remain in the
+    /// registration (if it did, reservation changes would keep being sent to a destroyed `HWND`).
     #[test]
     fn a_finish_action_chosen_in_one_dialog_shows_in_every_dialog() {
         use crate::domain::finish_action::FinishAction;
@@ -1597,22 +1648,23 @@ mod tests {
         let mut multi = open_multi();
         let mut single = open_single();
         let combo_of = |window: HWND| {
-            // SAFETY: 生存中の自前の窓の子。
-            unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) }.expect("「完了時」のコンボが無い")
+            // SAFETY: A child of a live window of our own.
+            unsafe { GetDlgItem(Some(window), FINISH_COMBO_ID) }.expect("no \"When done:\" combo")
         };
-        let multi_window = multi.live().expect("窓が生きていない").window;
-        let single_window = single.live().expect("窓が生きていない").window;
+        let multi_window = multi.live().expect("the window is not alive").window;
+        let single_window = single.live().expect("the window is not alive").window;
         let multi_combo = combo_of(multi_window);
         let single_combo = combo_of(single_window);
         assert_eq!(
             finish_action::combo_selection(single_combo),
             Some(FinishAction::None),
-            "初期値は「何もしない」"
+            "the initial value is \"Do nothing\""
         );
 
-        // 利用者がコンボで選んだのと同じ形: 選択を変え、`CBN_SELCHANGE` を親へ届ける。
+        // The same shape as the user choosing in the combo box: change the selection and deliver
+        // `CBN_SELCHANGE` to the parent.
         finish_action::select_in_combo(multi_combo, FinishAction::Shutdown);
-        // SAFETY: 生存中の自前の窓へ同期で送る。
+        // SAFETY: Sends synchronously to a live window of our own.
         unsafe {
             SendMessageW(
                 multi_window,
@@ -1627,16 +1679,16 @@ mod tests {
         assert_eq!(
             finish_action::combo_selection(single_combo),
             Some(FinishAction::Shutdown),
-            "もう片方のダイアログに予約が映っていない"
+            "the reservation is not reflected in the other dialog"
         );
 
-        // 閉じた窓は登録から外れる。
+        // A closed window is removed from the registration.
         assert_eq!(finish_action::registered_combo_count(), 2);
         multi.close();
         assert_eq!(
             finish_action::registered_combo_count(),
             1,
-            "閉じた窓のコンボが登録に残っている"
+            "the combo box of the closed window remains in the registration"
         );
         single.close();
         assert_eq!(finish_action::registered_combo_count(), 0);

@@ -1,17 +1,18 @@
-//! 転送で運ばれなかった項目の一覧（#1904）。
+//! The list of items a transfer did not carry (#1904).
 //!
-//! コピー / 移動が終わったとき、スキップ・失敗した項目が 1 件でもあれば出す。選んだ行は
-//! そのまま再試行へ渡す（投入は [`TransferReportController`] の仕事で、ここは**選ばれた
-//! 出所を返すだけ**——ダイアログがジョブを投入すると、モーダルループの中から進捗ダイアログ
-//! を開くことになる）。
+//! Shown when a copy / move finishes with at least one skipped or failed item. The selected rows
+//! are handed straight to a retry (submitting the job is the work of [`TransferReportController`];
+//! this only **returns the selected sources** — if the dialog submitted the job, it would open the
+//! progress dialog from inside the modal loop).
 //!
-//! **一覧は「名前 / 出所 / 理由」。** 出所に親フォルダーを出すのは、載るのがトップレベルとは
-//! 限らないから——`box` を運んで `box\a\readme.txt` と `box\b\readme.txt` が失敗したとき、
-//! 名前だけでは同じ行が 2 つ並ぶ。
+//! **The list is "Name / Location / Reason".** The parent folder is shown in the location because
+//! what is listed is not necessarily top-level — when `box` is carried and `box\a\readme.txt` and
+//! `box\b\readme.txt` fail, the name alone would put two identical rows side by side.
 //!
-//! 行の組み立ては [`report_rows`](crate::presentation::windows::window_state::transfer_report_controller::report_rows)
-//! という純粋関数へ落としてある（`sync_preview_dialog` / `file_verify_dialog` と同じ形）。
-//! Win32 のコントロールを作らずに並びと文言をユニットテストで押さえられる。
+//! The rows are built by the pure function
+//! [`report_rows`](crate::presentation::windows::window_state::transfer_report_controller::report_rows)
+//! (the same shape as `sync_preview_dialog` / `file_verify_dialog`), so unit tests can pin the
+//! order and the texts without creating any Win32 control.
 //!
 //! [`TransferReportController`]:
 //!     crate::presentation::windows::window_state::TransferReportController
@@ -46,11 +47,12 @@ use crate::presentation::windows::window_state::transfer_report_controller::{
     ReportLabels, ReportRow, has_verify_rows, report_rows, verify_reason_labels,
 };
 
-/// `SS_PATHELLIPSIS`。長い文言を途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that elides the middle of a long text and keeps its end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
-/// 一覧の見出し・要約の種類（#1387 / #2621）。検証の行があれば「運ばれなかった」が合わない
-/// ので検証用にし、移動では出所を残したことを伝える版を選ぶ。
+/// The kind of the list heading and summary (#1387 / #2621). "Not transferred" does not fit when
+/// there are verification rows, so the verification version is used, and for a move the version
+/// that says the sources were kept is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReportKind {
     Copy,
@@ -68,7 +70,7 @@ fn report_kind(is_move: bool, has_verify: bool) -> ReportKind {
     }
 }
 
-/// `fl!` はキーがリテラルでないと引けないので、種類ごとに腕を分けて解決する。
+/// `fl!` cannot look up a key unless it is a literal, so each kind is resolved in its own arm.
 fn report_title(kind: ReportKind) -> String {
     match kind {
         ReportKind::Copy => crate::fl!("transfer-report-title-copy"),
@@ -88,15 +90,15 @@ fn report_summary(kind: ReportKind, count: usize) -> String {
 
 const ID_LISTVIEW: i32 = 100;
 const ID_SUMMARY: i32 = 101;
-/// 再試行。**`id::ID_OK` を使わない**のは意図的で、`IsDialogMessageW` が VK_RETURN を
-/// IDOK へ落としても誰も受けない＝**Enter で転送が始まらない**。一覧は行にチェックを
-/// 付けてから押すものなので、Enter の一撃でファイル操作が走るほうが事故に近い
-/// （`sync_preview_dialog` が主ボタンに `ID_OK` を割り当てているのとは、押した先の
-/// 取り返しの付きにくさが違う）。閉じるのは Esc（`ID_CANCEL`）で効く。
+/// Retry. **Not using `id::ID_OK`** is intentional: even if `IsDialogMessageW` drops VK_RETURN
+/// to IDOK nobody receives it, i.e. **Enter does not start a transfer**. The list is something
+/// you press after checking rows, so a file operation running on a single press of Enter is closer
+/// to an accident (unlike `sync_preview_dialog`, which assigns `ID_OK` to its main button, what
+/// this leads to is harder to take back). Closing works with Esc (`ID_CANCEL`).
 const ID_RETRY: i32 = 102;
 
-// レイアウト（96 DPI 基準）。幅は `file_verify_dialog` に揃える——**広げて解決しない**
-// （#643 が 880 まで広げて 150% の実機で画面外へはみ出した）。
+// Layout (based on 96 DPI). The width matches `file_verify_dialog` — **do not solve it by
+// widening** (#643 widened it to 880 and it ran off the screen on a real machine at 150%).
 const DIALOG_CLIENT_WIDTH: i32 = 780;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -106,28 +108,32 @@ const LIST_H: i32 = 300;
 const SUMMARY_Y: i32 = LIST_Y + LIST_H + 8;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 10;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 8;
-/// ボタンの幅。**位置を決める [`DialogHelper::calc_right_aligned_buttons`] と同じ値でなければ
-/// ならない**ので、そちらの [`BUTTON_WIDTH`] をそのまま使う。
+/// The button width. It **must be the same value as in
+/// [`DialogHelper::calc_right_aligned_buttons`], which decides the position**, so it uses that
+/// [`BUTTON_WIDTH`] as it is.
 ///
-/// 独自の値（110）を置いていたら、144 DPI の実機で**右のボタンがクライアント領域を 3px はみ出し、
-/// 2 つのボタンが 3px 重なった**（実測。文字は切れないので目視では気付きにくい）。位置は
-/// ヘルパーの 96 を前提に計算され、描画だけが 110 で行われるため——**幅を 2 か所に持った時点で
-/// 破綻が確定する**。兄弟のダイアログ（`file_verify` / `sync_preview` / `connections`）は
-/// いずれも 96 で、外れていたのはここだけだった。
+/// When its own value (110) was put here, on a real machine at 144 DPI **the right button stuck
+/// out of the client area by 3px and the two buttons overlapped by 3px** (a measurement; the text
+/// is not cut off, so it is hard to notice by eye). The positions are computed assuming the
+/// helper's 96 while only the drawing is done at 110 — **the moment the width is kept in two places
+/// the breakage is certain**. The sibling dialogs (`file_verify` / `sync_preview` / `connections`)
+/// all use 96; this was the only one that deviated.
 const BUTTON_W: i32 = crate::presentation::dialogs::dialog_helper::BUTTON_WIDTH;
 const BUTTON_H: i32 = 26;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 14;
 
-/// 「名前 / 出所 / 理由」の初期幅。出所がいちばん長くなるので広く取る。
+/// The initial widths of "Name / Location / Reason". The location gets to be the longest, so it
+/// is given the most room.
 const COL_WIDTHS: [i32; 3] = [200, 340, 200];
 
 struct DialogState {
     rows: Vec<ReportRow>,
-    /// 再試行に選ばれた行の index（`rows` と報告は同順・同数）。モーダルを抜けるときに書き込む。
+    /// The indexes of the rows selected for the retry (`rows` and the report are in the same order
+    /// and have the same count). Written when leaving the modal.
     selected: Rc<RefCell<Vec<usize>>>,
     h_font: HFONT,
     dpi: u32,
-    /// 一覧に検証の行（#1387）があるか。要約の文言を切り替える。
+    /// Whether the list has verification rows (#1387). Switches the summary text.
     has_verify: bool,
     is_move: bool,
 }
@@ -135,7 +141,7 @@ struct DialogState {
 impl DialogState {
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Repeated calls are harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -143,9 +149,10 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // チェックボックスで選ぶ（`LVS_EX_CHECKBOXES`）。**選択（ハイライト）で代用しない**
-        // ——一覧は数十行になりうるので、スクロールして拾い直すたびに前の選択が外れる形だと
-        // 選び切れない。単一選択にもしない（再試行したい項目は普通ひとかたまりで複数ある）。
+        // Select with check boxes (`LVS_EX_CHECKBOXES`). **Do not substitute the selection
+        // (highlight)** — the list can have dozens of rows, and if the earlier selection is lost
+        // every time you scroll and pick again, you cannot finish selecting. It is not single
+        // selection either (the items to retry usually come as several in a group).
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -154,7 +161,7 @@ impl DialogState {
             .rect(MARGIN_H, LIST_Y, CONTENT_W, LIST_H)
             .id(ID_LISTVIEW)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization message to the ListView just created.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 SendMessageW(
@@ -210,7 +217,8 @@ impl DialogState {
                 .style(WS_CHILD | WS_VISIBLE)
                 .rect_raw(btn_xs[index], btn_y, s(BUTTON_W, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く。
+            // From the second button of the band on, they go in the same group so that the arrow
+            // keys move to the neighbor.
             if index == 0 {
                 builder.build()?
             } else {
@@ -227,14 +235,15 @@ impl DialogState {
     }
 
     fn fill_list(&self, window: HWND) {
-        // SAFETY: `window` の子として作った ListView へ行を挿す。
+        // SAFETY: Inserts rows into the ListView created as a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return;
             };
             for (row, item) in self.rows.iter().enumerate() {
-                // 理由は「種別」＋詳細（あれば）。詳細を別の列にしないのは、失敗した行にしか
-                // 入らない列が 1 本増えるとスキップだけの一覧が空欄だらけになるため。
+                // The reason is the "kind" plus the detail (if any). The detail is not a separate
+                // column because one more column that only failed rows fill in would leave a
+                // list of skips alone full of blanks.
                 let reason = if item.detail.is_empty() {
                     item.reason.clone()
                 } else {
@@ -267,16 +276,17 @@ impl DialogState {
         }
     }
 
-    /// チェックの付いた行の index を集める。
+    /// Collects the indexes of the checked rows.
     ///
-    /// **出所のパスを返さない**（#2648）。同じパスで出所 FS の違う行（横断集約一覧）が並ぶと、
-    /// パスで引き戻す側が片方のチェックで両方を選んでしまう。
+    /// **It does not return the source paths** (#2648). If rows with the same path but different
+    /// source file systems (a cross-FS aggregated listing) line up, the side that maps back by
+    /// path would select both with the check of one.
     ///
-    /// **チェック状態は `LVM_GETITEMSTATE` の `LVIS_STATEIMAGEMASK` で読む。** 状態イメージの
-    /// 添字が 2 のときチェック済み（1 が未チェック）——`LVIS_SELECTED` とは別物で、そちらを
-    /// 読むと「ハイライトされている行」を返してしまう。
+    /// **The check state is read with `LVIS_STATEIMAGEMASK` of `LVM_GETITEMSTATE`.** A state image
+    /// index of 2 means checked (1 is unchecked) — it is a different thing from `LVIS_SELECTED`,
+    /// and reading that would return "the highlighted rows".
     fn checked_rows(&self, window: HWND) -> Vec<usize> {
-        // SAFETY: `window` の子の ListView へ状態を問い合わせる。
+        // SAFETY: Queries the state of the ListView that is a child of `window`.
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return Vec::new();
@@ -308,7 +318,7 @@ impl DialogHandler for DialogState {
         self.fill_list(window);
         let summary = report_summary(report_kind(self.is_move, self.has_verify), self.rows.len());
         let mut wide: Vec<u16> = summary.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` は null 終端。呼び出しの間だけ渡す。
+        // SAFETY: `wide` is null-terminated. It is passed only for the duration of the call.
         unsafe {
             if let Ok(label) = GetDlgItem(Some(window), ID_SUMMARY) {
                 let _ = SetWindowTextW(label, windows::core::PCWSTR(wide.as_mut_ptr()));
@@ -323,8 +333,8 @@ impl DialogHandler for DialogState {
                 *self.selected.borrow_mut() = self.checked_rows(window);
                 DialogHelper::restore_parent_and_close(window);
             }
-            // 閉じるときは何も選ばれていない扱い。**ここで `selected` を消さない**——
-            // 既定は空のままなので、書かないことがそのまま「再試行しない」になる。
+            // Closing is treated as nothing selected. **Do not clear `selected` here** — the
+            // default stays empty, so not writing to it means "do not retry".
             id::ID_CANCEL => DialogHelper::restore_parent_and_close(window),
             _ => {}
         }
@@ -336,22 +346,25 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 一覧を出し、**再試行に選ばれた行の index**（`unfinished` の位置）を返す（何も選ばれなければ空）。
+/// Shows the list and returns **the indexes of the rows selected for the retry** (positions in
+/// `unfinished`; empty if nothing is selected).
 ///
-/// 投入はここでは行わない（モジュールの冒頭を参照）。`is_move` は文言の出し分けだけに使う
-/// ——コピーと移動では「運ばれなかった」の意味が違う（移動なら出所に残っている）。
+/// Submitting is not done here (see the head of the module). `is_move` is used only to choose the
+/// texts — "not transferred" means something different for a copy and for a move (for a move the
+/// item remains at the source).
 pub fn show(
     parent: HWND,
     unfinished: &[UnfinishedItem],
     is_move: bool,
     h_font: HFONT,
 ) -> Vec<usize> {
-    // SAFETY: `parent` は有効なウィンドウ。0 は取得失敗（既定の 96 へ倒す）。
+    // SAFETY: `parent` is a valid window. 0 means the query failed (fall to the default 96).
     let dpi = unsafe { GetDpiForWindow(parent) };
     let dpi = if dpi == 0 { 96 } else { dpi };
 
-    // 理由の詳細は**表示のたびに**現在のロケールで解決する（#1652）。`AppError` の
-    // `Display` は英語固定の開発者向け文字列なので、そこを通すと ja でも英語が出る。
+    // The detail of the reason is resolved in the current locale **on every display** (#1652). The
+    // `Display` of `AppError` is a developer-facing string fixed in English, so going through it
+    // would show English even in ja.
     let (mismatch, unreadable, not_verified) = verify_reason_labels(is_move);
     let rows = report_rows(
         unfinished,
@@ -381,7 +394,8 @@ pub fn show(
     }));
     let state_ptr = Rc::into_raw(state.clone());
 
-    // 検証の行（運べたが一致しない等）には「コピーされなかった」が合わない（#1387）。
+    // "Items Not Copied" does not fit a verification row (carried but does not match, etc.)
+    // (#1387).
     let title = report_title(report_kind(is_move, has_verify));
     let handle = DialogHelper::register_and_create_window(WindowCreateParams {
         parent,
@@ -398,8 +412,8 @@ pub fn show(
     let handle = match handle {
         Ok(handle) => handle,
         Err(e) => {
-            log::error!("転送結果の一覧を作成できませんでした: {e}");
-            // SAFETY: `register_and_create_window` が失敗した場合、所有権は移っていない。
+            log::error!("Failed to create the transfer report list: {e}");
+            // SAFETY: If `register_and_create_window` failed, ownership was not transferred.
             unsafe {
                 let _ = Rc::from_raw(state_ptr);
             }
@@ -408,7 +422,8 @@ pub fn show(
     };
 
     DialogHelper::run_modal_loop(parent, handle);
-    // SAFETY: モーダルループを抜けた時点でウィンドウは破棄済み。ここで所有権を回収する。
+    // SAFETY: The window is already destroyed once the modal loop exits. Ownership is reclaimed
+    // here.
     unsafe {
         let _ = Rc::from_raw(state_ptr);
     }
@@ -419,11 +434,13 @@ pub fn show(
 mod tests {
     use super::*;
 
-    /// 見出しと要約の選択の全組み合わせ（#2621）。実文言で比べ、キーのまま返る・
-    /// 組み合わせ間で文言が重なる（選び間違い）のを拾う。
+    /// Every combination of the heading and summary choices (#2621). Compares the real texts, and
+    /// catches a key returned as it is and texts that coincide between combinations (a wrong
+    /// choice).
     ///
-    /// 落ちる条件: 移動の検証の行でコピー用の見出し・要約を選ぶ、検証の行が無いのに検証用を選ぶ、
-    /// 移動版の訳が引けない。
+    /// Fails when: the copy heading / summary is chosen for a move verification row, the
+    /// verification version is chosen with no verification row, or the translation of the move
+    /// version cannot be looked up.
     #[test]
     fn title_and_summary_cover_every_combination() {
         crate::tests::i18n::init_i18n();
@@ -440,23 +457,29 @@ mod tests {
         ];
         let titles: Vec<String> = kinds.iter().map(|k| report_title(*k)).collect();
         for (i, t) in titles.iter().enumerate() {
-            assert!(!t.starts_with("transfer-report-"), "キーのまま: {t}");
-            assert!(!titles[..i].contains(t), "見出しが他の種類と同じ: {t}");
+            assert!(!t.starts_with("transfer-report-"), "left as the key: {t}");
+            assert!(
+                !titles[..i].contains(t),
+                "same heading as another kind: {t}"
+            );
         }
         let summaries: Vec<String> = kinds.iter().map(|k| report_summary(*k, 3)).collect();
         for s in &summaries {
-            assert!(!s.starts_with("transfer-report-"), "キーのまま: {s}");
+            assert!(!s.starts_with("transfer-report-"), "left as the key: {s}");
         }
-        // 検証の行が無いときの要約はコピーと移動で共通、検証ありの 2 つは互いに別。
+        // Without verification rows the summary is shared by copy and move; the two with
+        // verification differ from each other.
         assert_eq!(summaries[0], summaries[2]);
         assert_ne!(summaries[1], summaries[0]);
         assert_ne!(summaries[3], summaries[0]);
         assert_ne!(summaries[3], summaries[1]);
     }
 
-    /// 移動の理由は移動版のキーで解決され、コピー版と文言が違う（#2621）。
+    /// The reasons for a move are resolved with the move version of the keys and differ in wording
+    /// from the copy version (#2621).
     ///
-    /// 落ちる条件: 移動でコピー用の理由が出る、移動版のキーが ftl に無い（キーのまま返る）。
+    /// Fails when: the copy reason appears for a move, or the move key is missing from the ftl
+    /// (the key is returned as it is).
     #[test]
     fn move_reasons_resolve_to_the_move_wording() {
         crate::tests::i18n::init_i18n();
@@ -475,20 +498,22 @@ mod tests {
             ),
             (&mv.2, &copy.2, "transfer-report-reason-not-verified-move"),
         ] {
-            assert_ne!(m, key, "移動版の訳が引けていない");
-            assert_ne!(m, c, "移動がコピーと同じ文言");
+            assert_ne!(m, key, "the translation of the move version was not found");
+            assert_ne!(m, c, "the move has the same wording as the copy");
         }
     }
 
-    /// **ボタンの帯がクライアント領域からはみ出さず、隣と重ならないこと。**
+    /// **The button band does not stick out of the client area and does not overlap its
+    /// neighbor.**
     ///
-    /// 位置は [`DialogHelper::calc_right_aligned_buttons`] が決め、描画の幅は [`BUTTON_W`] が
-    /// 決める——**幅を 2 か所に持つと、値がずれた瞬間に静かに壊れる**。実際 110 を独自に
-    /// 置いていたときは、144 DPI の実機で右のボタンがクライアント右端を 3px 超え、2 つが 3px
-    /// 重なっていた。文字は切れないので、**文言の長さを測るテストでは捕まらない**。
+    /// The position is decided by [`DialogHelper::calc_right_aligned_buttons`] and the drawn width
+    /// by [`BUTTON_W`] — **keeping the width in two places breaks silently the moment the values
+    /// drift**. In fact, when its own 110 was put there, on a real machine at 144 DPI the right
+    /// button went 3px past the client right edge and the two overlapped by 3px. The text is not
+    /// cut off, so **a test that measures the length of the text does not catch it**.
     ///
-    /// DPI を複数見るのは、スケール後の丸めで初めて出る差を拾うため（この不具合は 144 DPI の
-    /// 実機で見つかった）。
+    /// Several DPIs are checked to catch the differences that appear only with the rounding after
+    /// scaling (this defect was found on a real machine at 144 DPI).
     #[test]
     fn the_button_row_fits_inside_the_dialog() {
         for dpi in [96u32, 120, 144, 150, 192] {
@@ -498,19 +523,19 @@ mod tests {
             assert_eq!(xs.len(), 2);
             assert!(
                 xs[0] >= 0,
-                "{dpi} DPI: 左のボタンがクライアント左端より外に出ている（x={}）",
+                "{dpi} DPI: the left button is outside the client left edge (x={})",
                 xs[0]
             );
             assert!(
                 xs[0] + width <= xs[1],
-                "{dpi} DPI: ボタンが重なっている（左 {}..{}、右 {}）",
+                "{dpi} DPI: the buttons overlap (left {}..{}, right {})",
                 xs[0],
                 xs[0] + width,
                 xs[1]
             );
             assert!(
                 xs[1] + width <= client,
-                "{dpi} DPI: 右のボタンがクライアント右端 {client} を {} はみ出している",
+                "{dpi} DPI: the right button sticks out {} past the client right edge {client}",
                 xs[1] + width - client
             );
         }

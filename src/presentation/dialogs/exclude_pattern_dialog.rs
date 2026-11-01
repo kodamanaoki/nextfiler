@@ -1,13 +1,15 @@
-//! 除外してコピー / 移動の除外パターン入力ダイアログ（#1406）。
+//! The exclude-pattern input dialog of copy / move excluding (#1406).
 //!
-//! `copy-excluding` / `move-excluding` の入口から開く。入力は `;` 区切りの複数パターンで、
-//! 解析は [`ExcludePatterns`](crate::domain::exclude_patterns::ExcludePatterns) が行う
-//! ——ここでは生の文字列を受け渡すだけで、解析・履歴の保存は呼び出し側
-//! （`FileOperationController::handle_transfer_excluding`）の役目。
+//! It is opened from the `copy-excluding` / `move-excluding` entry points. The input is several
+//! patterns separated by `;`, and
+//! [`ExcludePatterns`](crate::domain::exclude_patterns::ExcludePatterns) parses it — this module
+//! only hands the raw string over; parsing and saving the history are the caller's job
+//! (`FileOperationController::handle_transfer_excluding`).
 //!
-//! エディット部は**編集可能な COMBOBOX**（`CBS_DROPDOWN`）。ドロップダウンには過去の入力
-//! 履歴を上から並べ、候補から選ぶことも新しく打つこともできる——バッチリネームの名前付き
-//! プリセット欄（`batch_rename_dialog.rs`）と同じ理由で、選ぶ欄と打つ欄を分けない。
+//! The edit part is an **editable COMBOBOX** (`CBS_DROPDOWN`). The drop-down lists the past input
+//! history from the top, and the user can either pick a candidate or type a new one — for the same
+//! reason as the named preset field of batch rename (`batch_rename_dialog.rs`), the field to pick
+//! from and the field to type into are not separated.
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
@@ -34,26 +36,27 @@ const ID_HINT: i32 = 101;
 const ID_LABEL: i32 = 102;
 const ID_COMBO: i32 = 103;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
-// レイアウト定数（96 DPI 基準）。
+// Layout constants (based on 96 DPI).
 const DIALOG_WIDTH: i32 = 460;
 const MARGIN_X: i32 = 16;
 const HINT_Y: i32 = 16;
-/// 例と書式を示す説明文は 3 行ぶん確保する（STATIC は既定で折り返す。#967）。ja は 2 行に
-/// 収まるが行の高さは 1 行 20px 前後あり、34px では 2 行目の下端が切れた（実機 144/96 DPI で
-/// 実測）。en は ja より長く 3 行になる。
+/// Room for three lines is reserved for the description that shows the example and the format
+/// (a STATIC wraps by default; #967). ja fits in 2 lines, but a line is about 20px high, and at
+/// 34px the bottom of the second line was cut off (measured on a real machine at 144/96 DPI). en
+/// is longer than ja and takes 3 lines.
 const HINT_H: i32 = 64;
 const ROW_GAP: i32 = 12;
-/// 「除外するパターン」（ja）が 1 行で収まる幅。88px では末尾の 1 文字が切れた（実測で
-/// 96 DPI 換算 96px 要る）。en（Exclude patterns）も同程度。
+/// A width in which the ja label `除外するパターン` fits on one line. At 88px the last character
+/// was cut off (measured: 96px at 96 DPI is needed). en ("Exclude patterns") is about the same.
 const LABEL_W: i32 = 120;
 const LABEL_GAP: i32 = 8;
-/// 閉じているときの見かけの高さ。フォントが実際の高さを決める（COMBOBOX の慣習）。
+/// The apparent height while closed. The font decides the actual height (the COMBOBOX convention).
 const COMBO_CLOSED_H: i32 = 24;
-/// COMBOBOX の高さは**ドロップダウンを開いたときの高さ**として解釈される
-/// （`batch_rename_dialog` / `file_operation_dialog` と同じ）。履歴は数件見える程度に。
+/// The height of a COMBOBOX is interpreted as **the height when the drop-down is open** (the same
+/// as `batch_rename_dialog` / `file_operation_dialog`). Enough to show a few history entries.
 const COMBO_DROP_H: i32 = COMBO_CLOSED_H + 18 * 6;
 const COMBO_Y: i32 = HINT_Y + HINT_H + ROW_GAP;
 const BUTTON_AREA_TOP: i32 = COMBO_Y + COMBO_CLOSED_H + ROW_GAP;
@@ -61,13 +64,13 @@ const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const DIALOG_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
 struct DialogState {
-    /// 説明文（ヒント）。
+    /// The description (hint).
     hint: String,
-    /// 過去の入力履歴。先頭が最新（呼び出し側で整列済み）。
+    /// The past input history. The newest is first (already ordered by the caller).
     history: Vec<String>,
-    /// エディット部の初期値。
+    /// The initial value of the edit part.
     initial: String,
-    /// OK で確定した入力。キャンセル・閉じるでは `None` のまま。
+    /// The input confirmed with OK. It stays `None` on Cancel or close.
     result: Option<String>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -195,9 +198,10 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
-        // コンボの通知（CBN_*）は `id` が `ID_COMBO` のまま届く。ここで見ているのは
-        // OK / キャンセルの id だけなので、コンボの通知だけでは閉じない
-        // （#2240 で id を見ずに閉じる既存ダイアログが露見した反省）。
+        // The combo's notifications (CBN_*) arrive with `id` still `ID_COMBO`. Only the OK /
+        // Cancel ids are looked at here, so a combo notification alone does not close the dialog
+        // (a lesson from #2240, which exposed an existing dialog that closed without checking the
+        // id).
         match id {
             ID_OK => {
                 self.result = Some(Self::combo_text(window));
@@ -212,8 +216,8 @@ impl DialogHandler for DialogState {
     }
 
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
-        // DPI 変更（`on_dpi_changed`）で作ったフォントの後始末。`show` が消すのは最初の
-        // フォントだけなので、ここで消さないとモニターを跨ぐたびに 1 個ずつ漏れる。
+        // Cleanup of the font created by the DPI change (`on_dpi_changed`). `show` deletes only the
+        // first font, so unless it is deleted here one leaks each time the window crosses monitors.
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
@@ -307,10 +311,11 @@ impl ExcludePatternDialog {
         Self { parent }
     }
 
-    /// 除外パターンを尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the exclude patterns. `None` is an abort (Cancel or close).
     ///
-    /// `is_move` でタイトルを出し分ける。`initial` はエディット部の初期値（履歴の先頭、
-    /// 無ければ空文字。呼び出し側が決める）。`history` はドロップダウンに並べる過去の入力。
+    /// `is_move` selects the title. `initial` is the initial value of the edit part (the head of
+    /// the history, or an empty string if there is none; the caller decides). `history` is the
+    /// past input listed in the drop-down.
     pub fn show(
         &self,
         is_move: bool,

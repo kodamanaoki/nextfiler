@@ -1,32 +1,36 @@
-//! 暗号化書庫のパスワード入力ダイアログ（#1397）。
+//! The password input dialog for an encrypted archive (#1397).
 //!
-//! # どこから出るか
+//! # Where it appears from
 //!
-//! 出るのは**利用者が明示的に始めた 4 経路**だけである（一覧と預け方の違いは
-//! [`ArchivePassword`](crate::application::archive_password::ArchivePassword) の説明）。
+//! It appears from only **the 4 routes that the user explicitly started** (for the difference
+//! between the list and how keys are deposited, see the description of
+//! [`ArchivePassword`](crate::application::archive_password::ArchivePassword)).
 //!
-//! - 展開コマンド（`ExtractJob` → [`JobUiDelegate::ask_archive_password`]）。ワーカースレッド
-//!   から開くので、上書き確認ダイアログ（#801）と同じくメインウィンドウを親にしたモーダルを
-//!   その場で作る。
-//! - 書庫から外へのコピー／移動（`CopyJob` / `MoveJob` → `open_read_with_password`、#2187）。
-//!   展開と同じ `JobUiDelegate` 経由でワーカースレッドから開く。
-//! - `archive://` を開こうとして「鍵が要る」で失敗したナビゲーション（UI スレッドの
-//!   `DirectoryListingController`）。
-//! - 明示コマンド「書庫のパスワードを入力」（`ArchivePasswordController`、#2177。
-//!   [`ArchivePasswordPrompt::Explicit`]）。
+//! - The extract command (`ExtractJob` → [`JobUiDelegate::ask_archive_password`]). It is opened
+//!   from a worker thread, so, as with the overwrite confirmation dialog (#801), a modal dialog
+//!   with the main window as its parent is created on the spot.
+//! - Copy / move from an archive to the outside (`CopyJob` / `MoveJob` →
+//!   `open_read_with_password`, #2187). It is opened from a worker thread through the same
+//!   `JobUiDelegate` as extraction.
+//! - Navigation that tried to open `archive://` and failed with "a key is needed" (the
+//!   `DirectoryListingController` on the UI thread).
+//! - The explicit command "Enter Archive Password" (`ArchivePasswordController`, #2177;
+//!   [`ArchivePasswordPrompt::Explicit`]).
 //!
-//! provider の `read_entry` からは**出さない**。プレビュー・内容検索・ネストした書庫への
-//! 進入がそこを引くため、利用者が始めていない走査からモーダルが飛び出す
-//! （[`ArchivePassword`](crate::application::archive_password::ArchivePassword) の説明）。
+//! It is **not** shown from `read_entry` of the provider. Previews, content search and entering a
+//! nested archive pull on it, so a modal dialog would pop up out of a scan the user did not start
+//! (see the description of
+//! [`ArchivePassword`](crate::application::archive_password::ArchivePassword)).
 //!
 //! [`JobUiDelegate::ask_archive_password`]:
 //!     crate::domain::job_ui::JobUiDelegate::ask_archive_password
 //!
-//! # 入力した値をどこにも残さない
+//! # The entered value is kept nowhere
 //!
-//! 入力欄は `ES_PASSWORD`（伏せ字）で、値はダイアログの状態と戻り値にしか現れない。
-//! ログにも履歴（`HistoryManager`）にも渡さない——アドレス入力欄と違い、ここは**履歴に
-//! 残ってはいけない**種類の入力である。
+//! The input field is `ES_PASSWORD` (masked), and the value appears only in the dialog's state and
+//! its return value. It is passed neither to the log nor to the history (`HistoryManager`) —
+//! unlike the address input field, this is the kind of input that **must not remain in the
+//! history**.
 
 use windows::Win32::Foundation::{HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
@@ -53,29 +57,32 @@ const ID_MESSAGE: i32 = 101;
 const ID_LABEL: i32 = 102;
 const ID_EDIT: i32 = 103;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, which fires on Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 
-// レイアウト定数（96 DPI 基準）。
+// Layout constants (based on 96 DPI).
 const DIALOG_WIDTH: i32 = 420;
 const MARGIN_X: i32 = 16;
 const MESSAGE_Y: i32 = 16;
-/// 説明文は書庫名を含むので 2 行ぶん確保する（STATIC は既定で折り返す。#967）。
+/// The description contains the archive name, so room for 2 lines is reserved (a STATIC wraps by
+/// default; #967).
 const MESSAGE_H: i32 = 36;
 const ROW_GAP: i32 = 12;
 const LABEL_W: i32 = 88;
 const LABEL_GAP: i32 = 8;
 const EDIT_H: i32 = 24;
-/// ラベルは EDIT と同じ高さの枠に置き、文字の縦位置をおおよそ揃える。
+/// The label is placed in a frame of the same height as the EDIT, so that the vertical position of
+/// the text is roughly aligned.
 const EDIT_Y: i32 = MESSAGE_Y + MESSAGE_H + ROW_GAP;
 const BUTTON_AREA_TOP: i32 = EDIT_Y + EDIT_H + ROW_GAP;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const DIALOG_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
 struct DialogState {
-    /// 説明文（書庫名を差し込み済み）。1 回目と再入力で文言が変わる。
+    /// The description (the archive name already inserted). The wording differs between the first
+    /// time and re-entry.
     message: String,
-    /// OK で確定した入力。キャンセル・閉じるでは `None` のまま。
+    /// The input confirmed with OK. It stays `None` on cancel or close.
     result: Option<String>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -120,8 +127,8 @@ impl DialogHandler for DialogState {
             .id(ID_LABEL)
             .build();
 
-        // ES_AUTOHSCROLL が無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
-        // パスワードは表示幅より長くなりうるため必須。
+        // Without ES_AUTOHSCROLL a single-line EDIT discards key input at the right edge of the
+        // visible width (#985). Required because a password can be longer than the visible width.
         let edit_x = MARGIN_X + LABEL_W + LABEL_GAP;
         let _ = ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
@@ -164,7 +171,8 @@ impl DialogHandler for DialogState {
                     s(BUTTON_HEIGHT, dpi),
                 )
                 .id(id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く（#1697）。
+            // From the second one of the band on, place them in the same group so that arrow keys
+            // move to the neighbor (#1697).
             let _ = if index == 0 {
                 builder.build()
             } else {
@@ -178,7 +186,8 @@ impl DialogHandler for DialogState {
             self.h_font,
         );
 
-        // 開いた直後に打ち始められるようにする（このダイアログの用は入力 1 つだけ）。
+        // Let the user start typing right after it opens (the only business of this dialog is one
+        // input).
         if let Ok(edit) = unsafe { GetDlgItem(Some(window), ID_EDIT) } {
             unsafe {
                 let _ = SetFocus(Some(edit));
@@ -194,7 +203,8 @@ impl DialogHandler for DialogState {
                 DialogHelper::restore_parent_and_close(window);
             }
             ID_CANCEL => {
-                // `result` は `None` のまま＝中断。空文字（鍵なし）と区別する。
+                // `result` stays `None` = abort. This is distinguished from an empty string (no
+                // key).
                 DialogHelper::restore_parent_and_close(window);
             }
             _ => {}
@@ -252,7 +262,8 @@ impl DialogHandler for DialogState {
                 let Ok(ctrl) = GetDlgItem(Some(window), id) else {
                     continue;
                 };
-                // ボタンだけは右詰めの実座標を使う（幅から逆算するので 96 DPI 基準を持たない）。
+                // Only the buttons use real coordinates packed to the right (they are worked out
+                // backward from the width, so they do not carry a 96 DPI basis).
                 let x = if id == ID_OK || id == ID_CANCEL {
                     buttons[index - 3]
                 } else {
@@ -274,16 +285,18 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// 書庫の鍵を尋ねる文言の種類（#1397 / #2177）。
+/// The kinds of wording for asking the key of an archive (#1397 / #2177).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ArchivePasswordPrompt {
-    /// 書庫を開こうとして「鍵が要る」で失敗した（「〜はパスワードで保護されています」）。
+    /// Trying to open the archive failed with "a key is needed" (`"{$name}" is password
+    /// protected.`).
     Required,
-    /// 直前に渡した鍵が拒否された（「パスワードが違います」）。同じ文言で出し直すと、届いて
-    /// いないのか間違っていたのかを区別できない。
+    /// The key passed just before was rejected ("Incorrect password."). If it were shown again with
+    /// the same wording, it could not be told whether the input had not arrived or was wrong.
     Retry,
-    /// 利用者が明示コマンドで預けに来た（#2177。「〜のパスワードを入力してください」）。書庫が
-    /// 暗号化されているかは分からないので「保護されています」とは言わない。
+    /// The user came to deposit it with an explicit command (#2177; `Enter the password for
+    /// "{$name}".`). It is not known whether the archive is encrypted, so it does not say
+    /// "is password protected".
     Explicit,
 }
 
@@ -296,10 +309,10 @@ impl ArchivePasswordDialog {
         Self { parent }
     }
 
-    /// パスワードを尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the password. `None` is abort (cancel or close).
     ///
-    /// `prompt` で文言を出し分ける（[`ArchivePasswordPrompt`]）。同じ文言のまま出し直すと、
-    /// 利用者は**入力が届いていないのか間違っていたのか**を区別できない。
+    /// `prompt` selects the wording ([`ArchivePasswordPrompt`]). If it were shown again with the
+    /// same wording, the user could not tell **whether the input had not arrived or was wrong**.
     pub fn show(
         &self,
         archive_name: &str,
@@ -311,7 +324,7 @@ impl ArchivePasswordDialog {
             if d == 0 { 96 } else { d }
         };
 
-        // h_font が null なら既定ダイアログフォント（Body 14px）を生成して他と統一する。
+        // If h_font is null, create the default dialog font (Body 14px) to match the others.
         let initial_font = if h_font.0.is_null() {
             DialogHelper::create_dialog_font(dpi)
         } else {

@@ -1,15 +1,19 @@
-//! ファイル一括作成（#2678）のダイアログ。
+//! The dialog of batch file creation (#2678).
 //!
-//! 種類（空ファイルか ShellNew テンプレート）・連番の書式（前置き・開始値・桁数・後置き）・
-//! 拡張子・作成数を尋ね、入力のたびにプレビュー（名前と状態）を作り直す。作成そのものは
-//! 行わない（`CreateFilesFromTemplateJob` が裏で行う）。
+//! It asks for the type (an empty file or a ShellNew template), the format of the counter (prefix,
+//! start value, digits, suffix), the extension and the count, and rebuilds the preview (names and
+//! statuses) on every input. It does not perform the creation itself (`CreateFilesFromTemplateJob`
+//! does it in the background).
 //!
-//! **プレビューが 1 行でも「作成」以外なら OK を押せない**（[`is_executable`]）。作れる分だけ
-//! 作る形にすると、利用者が見たプレビューと結果が食い違い、番号の抜けた連番が黙って残る。
-//! 既にある名前は呼び出し側が渡す集合（[`BulkCreateRequest::existing`]）で判定し、ここでは
-//! I/O をしない（`application::bulk_create` のモジュール doc）。
+//! **OK cannot be pressed if even one row of the preview is anything other than "Create"**
+//! ([`is_executable`]). If it were made to create only what can be created, the preview the user
+//! saw and the result would diverge, and a counter with gaps in its numbers would silently remain.
+//! Names that already exist are judged by the set the caller passes
+//! ([`BulkCreateRequest::existing`]), and no I/O is done here (the module doc of
+//! `application::bulk_create`).
 //!
-//! 選んだ設定は保存せず、毎回既定から始まる（チェックサム作成 #1391 と同じ判断）。
+//! The chosen settings are not saved, and it starts from the defaults every time (the same
+//! decision as checksum creation, #1391).
 //!
 //! [`is_executable`]: crate::application::bulk_create::is_executable
 
@@ -46,36 +50,38 @@ use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// 種類の選択肢 1 つ。
+/// One option of the type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulkCreateKind {
-    /// コンボに出す名前。
+    /// The name shown in the combo.
     pub label: String,
-    /// 前置きの既定に使う基底名（`新しいテキスト ドキュメント` 等）。
+    /// The base name used for the default prefix (`新しいテキスト ドキュメント` etc.).
     pub stem: String,
-    /// 作る中身。`None` は空ファイル（拡張子は利用者が入力する）。
+    /// The content to create. `None` is an empty file (the user types the extension).
     pub template: Option<ShellNewTemplate>,
 }
 
-/// ダイアログへ渡す材料（押した時点で確定したもの）。
+/// The material handed to the dialog (fixed at the moment of the press).
 #[derive(Clone, Debug)]
 pub struct BulkCreateRequest {
-    /// 種類の選択肢。先頭は空ファイル。
+    /// The options of the type. The first is the empty file.
     pub kinds: Vec<BulkCreateKind>,
-    /// 作成先に既にある名前（ペインが持つフィルター前の全項目）。
+    /// The names that already exist at the destination (all items the pane holds, before the
+    /// filter).
     pub existing: ExistingNames,
 }
 
-/// OK で確定した内容。
+/// What was confirmed with OK.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulkCreateChoice {
-    /// 作る中身（空ファイルは利用者の拡張子を持つ `NullFile` のテンプレート）。
+    /// The content to create (for an empty file, a `NullFile` template with the user's
+    /// extension).
     pub template: ShellNewTemplate,
-    /// 作る名前（番号順）。
+    /// The names to create (in numeric order).
     pub names: Vec<String>,
 }
 
-/// 画面の入力（文字列のまま）。
+/// The input of the screen (still as strings).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BulkCreateInputs {
     pub prefix: String,
@@ -86,20 +92,20 @@ pub struct BulkCreateInputs {
     pub count: String,
 }
 
-/// 入力を書式として受け付けられない理由。
+/// The reason the input cannot be accepted as a format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BulkInputError {
-    /// 開始値が数でない（空を含む）。
+    /// The start value is not a number (including empty).
     Start,
-    /// 桁数が数でないか上限を超える。
+    /// The digits are not a number or exceed the limit.
     Width,
-    /// 作成数が数でないか 1〜上限の外。
+    /// The count is not a number or is outside 1 to the limit.
     Count,
-    /// 開始値から作成数ぶん進めると番号が溢れる。
+    /// Advancing from the start value by the count makes the number overflow.
     StartTooLarge,
 }
 
-/// 入力から書式を組む純関数部分。
+/// The pure-function part that builds the format from the input.
 pub fn parse_spec(inputs: &BulkCreateInputs) -> Result<BulkCreateSpec, BulkInputError> {
     let start = inputs
         .start
@@ -121,8 +127,8 @@ pub fn parse_spec(inputs: &BulkCreateInputs) -> Result<BulkCreateSpec, BulkInput
     if count == 0 || count > MAX_BULK_CREATE_COUNT {
         return Err(BulkInputError::Count);
     }
-    // 最後の番号が溢れる開始値（`BulkCreateSpec::names` の `NumberOverflow`）。理由を名指しする
-    // ため、プレビューを作る前にここで断る。
+    // A start value for which the last number overflows (`NumberOverflow` of
+    // `BulkCreateSpec::names`). To name the reason, it is refused here before the preview is built.
     if start.checked_add(count as u64 - 1).is_none() {
         return Err(BulkInputError::StartTooLarge);
     }
@@ -136,7 +142,8 @@ pub fn parse_spec(inputs: &BulkCreateInputs) -> Result<BulkCreateSpec, BulkInput
     })
 }
 
-/// 選んだ種類で作る中身。空ファイルは入力の拡張子を持つ `NullFile` のテンプレートを合成する。
+/// The content to create for the chosen type. For an empty file, it synthesizes a `NullFile`
+/// template with the extension from the input.
 pub fn template_for(kind: &BulkCreateKind, extension: &str) -> ShellNewTemplate {
     match &kind.template {
         Some(t) => t.clone(),
@@ -149,12 +156,13 @@ pub fn template_for(kind: &BulkCreateKind, extension: &str) -> ShellNewTemplate 
     }
 }
 
-/// 前置きの既定（基底名と番号の間に空白を 1 つ置く。Explorer の `新しいフォルダー (2)` に近い見た目）。
+/// The default prefix (one space between the base name and the number, close to the look of
+/// Explorer's `新しいフォルダー (2)`).
 pub fn default_prefix(stem: &str) -> String {
     format!("{stem} ")
 }
 
-/// プレビューの下に出す 1 行。
+/// The one line shown below the preview.
 pub fn summary_text(result: &Result<Vec<BulkNamePlanEntry>, BulkInputError>) -> String {
     match result {
         Err(BulkInputError::Start) => crate::fl!("bulk-create-error-start"),
@@ -212,7 +220,7 @@ const ID_EXT_EDIT: i32 = 114;
 const ID_PREVIEW: i32 = 115;
 const ID_SUMMARY: i32 = 116;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
@@ -220,23 +228,24 @@ const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 const CBN_SELCHANGE: u32 = 1;
 
-// レイアウト（96 DPI 基準）。
+// Layout (based on 96 DPI).
 const DIALOG_WIDTH: i32 = 520;
 const MARGIN_X: i32 = 16;
 const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
 const ROW_H: i32 = 22;
 const EDIT_H: i32 = 24;
 const ROW_STEP: i32 = 32;
-/// 見出しの幅。左の列（種類・前置き・開始値・拡張子）。
+/// The width of the labels. The left column (type, prefix, start value, extension).
 const LABEL_W: i32 = 80;
-/// 右の列の見出しの幅（後置き・桁数）。
+/// The width of the labels of the right column (suffix, digits).
 const LABEL2_W: i32 = 64;
-/// 2 列に並べる行の、1 列の幅（見出しを含む）。
+/// The width of one column of a row laid out in 2 columns (including the label).
 const HALF_W: i32 = CONTENT_W / 2;
-/// 3 列に並べる行（開始値・桁数・作成数）の 1 列の幅（見出しを含む）。
+/// The width of one column of a row laid out in 3 columns (start value, digits, count), including
+/// the label.
 const THIRD_W: i32 = CONTENT_W / 3;
 const KIND_Y: i32 = 14;
-/// コンボの高さはドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例）。
+/// The height of the combo includes the drop-down (the `CBS_DROPDOWNLIST` convention).
 const KIND_COMBO_H: i32 = 240;
 const NAME_Y: i32 = KIND_Y + ROW_STEP;
 const NUMBER_Y: i32 = NAME_Y + ROW_STEP;
@@ -247,7 +256,8 @@ const SUMMARY_Y: i32 = PREVIEW_Y + PREVIEW_H + 6;
 const BUTTON_AREA_TOP: i32 = SUMMARY_Y + ROW_H + 4;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const DIALOG_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
-/// プレビューの列幅（名前・状態）。合計は内容幅からスクロールバーぶんを引いた値。
+/// The column widths of the preview (name, status). The total is the content width minus the
+/// scroll bar.
 const PREVIEW_COL_WIDTHS: [i32; 2] = [330, 130];
 
 fn all_control_ids() -> [i32; 18] {
@@ -307,10 +317,10 @@ fn set_text(window: HWND, ctrl_id: i32, text: &str) {
 
 struct DialogState {
     request: BulkCreateRequest,
-    /// 直前に選ばれていた種類（前置きの差し替え元）。
+    /// The type that was selected just before (the source of the prefix replacement).
     kind: usize,
-    /// `on_create` で初期値を入れ終えたか。初期値の `SetWindowTextW` が起こす `EN_CHANGE` で
-    /// 作りかけのプレビューを描かないための旗。
+    /// Whether `on_create` has finished putting in the initial values. A flag so that the
+    /// `EN_CHANGE` raised by the initial `SetWindowTextW` does not draw a half-built preview.
     ready: bool,
     result: Option<BulkCreateChoice>,
     h_font: HFONT,
@@ -345,8 +355,9 @@ impl DialogState {
         window: HWND,
     ) -> Result<(BulkCreateSpec, Vec<BulkNamePlanEntry>), BulkInputError> {
         let spec = parse_spec(&Self::inputs(window))?;
-        // 件数・番号の溢れは `parse_spec` が確かめ済みなので `plan` は失敗しないが、規則が
-        // 片方だけ変わっても理由を取り違えないよう対応づけておく。
+        // The count and the number overflow have been checked by `parse_spec`, so `plan` does not
+        // fail, but they are mapped anyway so that the reason is not mixed up even if the rule
+        // changes on only one side.
         let rows = plan(&spec, &self.request.existing).map_err(|e| match e {
             BulkCreateSpecError::CountOutOfRange => BulkInputError::Count,
             BulkCreateSpecError::NumberOverflow => BulkInputError::StartTooLarge,
@@ -354,18 +365,18 @@ impl DialogState {
         Ok((spec, rows))
     }
 
-    /// プレビュー・要約・OK の可否を今の入力で作り直す。
+    /// Rebuilds the preview, the summary and whether OK is available from the current input.
     fn refresh(&self, window: HWND) {
         if !self.ready {
             return;
         }
         let result = self.current_plan(window).map(|(_, rows)| rows);
         let rows: &[BulkNamePlanEntry] = result.as_deref().unwrap_or(&[]);
-        // SAFETY: `window` の子として作った ListView を入れ替える。
+        // SAFETY: Replaces the contents of the ListView created as a child of `window`.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_PREVIEW) {
-                // 打鍵のたびに最大 1000 行を作り直すので、入れ替えの間は描画を止める（ちらつきと
-                // 1 行ごとの再描画による入力の遅れを避ける）。
+                // Up to 1000 rows are rebuilt on every keystroke, so drawing is stopped during the
+                // replacement (to avoid flicker and the input lag of redrawing row by row).
                 SendMessageW(lv, WM_SETREDRAW, Some(WPARAM(0)), None);
                 SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
                 for (row_index, row) in rows.iter().enumerate() {
@@ -404,9 +415,10 @@ impl DialogState {
         set_enabled(window, ID_OK, is_executable(rows));
     }
 
-    /// 種類を切り替えたときの欄の更新。拡張子はテンプレートなら固定（淡色）、空ファイルなら
-    /// 入力できる。前置きは**前の種類の既定のままなら**新しい種類の既定へ差し替える（利用者が
-    /// 自分で打った前置きは壊さない。チェックサム作成の `swap_extension` と同じ判断）。
+    /// Updates the fields when the type is switched. The extension is fixed (dimmed) for a
+    /// template and can be typed for an empty file. The prefix is replaced with the new type's
+    /// default **if it is still the previous type's default** (a prefix the user typed themselves
+    /// is not broken; the same decision as `swap_extension` of checksum creation).
     fn apply_kind(&mut self, window: HWND, kind: usize) {
         let Some(new_kind) = self.request.kinds.get(kind) else {
             return;
@@ -426,8 +438,9 @@ impl DialogState {
                 set_enabled(window, ID_EXT_EDIT, false);
             }
             None => {
-                // 空ファイルへ切り替えたら拡張子は空から（直前のテンプレートの拡張子を残すと、
-                // 中身の無い `.docx` のような壊れたファイルを作りやすい）。
+                // When switching to an empty file, the extension starts empty (leaving the previous
+                // template's extension makes it easy to create a broken file such as a `.docx`
+                // with no content).
                 if self.ready {
                     set_text(window, ID_EXT_EDIT, "");
                 }
@@ -439,7 +452,7 @@ impl DialogState {
 
     fn create_controls(&self, window: HWND) -> anyhow::Result<()> {
         let dpi = self.dpi;
-        // SAFETY: コモンコントロールの初期化。多重呼び出しは無害。
+        // SAFETY: Initializes the common controls. Calling it several times is harmless.
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -454,7 +467,8 @@ impl DialogState {
                 .id(id)
                 .build()
         };
-        // `ES_AUTOHSCROLL`: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
+        // `ES_AUTOHSCROLL`: without it, a single-line EDIT discards key input at the right edge of
+        // the display width (#985).
         let edit = |id: i32, x: i32, y: i32, w: i32, number: bool| {
             let mut style = WS_CHILD.0 | WS_VISIBLE.0 | ES_AUTOHSCROLL as u32;
             if number {
@@ -493,7 +507,8 @@ impl DialogState {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            // SAFETY: 直前に作ったコンボへ、呼び出しの間だけ生きる null 終端の文字列を渡す。
+            // SAFETY: Passes to the combo just created a null-terminated string that lives only
+            // for the duration of the call.
             unsafe {
                 SendMessageW(
                     combo,
@@ -504,7 +519,7 @@ impl DialogState {
             }
         }
 
-        // 前置き | 後置き
+        // Prefix | Suffix
         label(
             ID_PREFIX_LABEL,
             &crate::fl!("bulk-create-prefix-label"),
@@ -534,7 +549,7 @@ impl DialogState {
             false,
         )?;
 
-        // 開始値 | 桁数 | 作成数
+        // Start | Digits | Count
         let number_edit_w = THIRD_W - LABEL2_W - 8;
         for (column, (label_id, edit_id, text)) in [
             (
@@ -583,7 +598,7 @@ impl DialogState {
             .rect(MARGIN_X, PREVIEW_Y, CONTENT_W, PREVIEW_H)
             .id(ID_PREVIEW)
             .build()?;
-        // SAFETY: 直前に作った ListView へ初期化のメッセージを送る。
+        // SAFETY: Sends the initialization messages to the ListView just created.
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_PREVIEW) {
                 SendMessageW(
@@ -671,10 +686,10 @@ impl DialogHandler for DialogState {
             log::error!("{e}");
             return LRESULT(-1);
         }
-        // 先頭（空ファイル）から始める。どの PC にもある選択肢なので、テンプレートの並びが
-        // レジストリで変わっても既定の見た目が揺れない。
+        // Start from the first one (the empty file). It is an option every PC has, so the default
+        // look does not wobble even if the order of the templates changes in the registry.
         let initial = 0;
-        // SAFETY: 作成済みのコンボの選択を置く。
+        // SAFETY: Sets the selection of the combo that has been created.
         unsafe {
             if let Ok(c) = GetDlgItem(Some(window), ID_KIND_COMBO) {
                 SendMessageW(c, CB_SETCURSEL, Some(WPARAM(initial)), None);
@@ -696,8 +711,8 @@ impl DialogHandler for DialogState {
                 let Ok((spec, rows)) = self.current_plan(window) else {
                     return LRESULT(0);
                 };
-                // OK は淡色で止めているが、Enter（既定ボタン）は淡色を通らないことがあるので
-                // ここでも確かめる。
+                // OK is stopped by dimming, but Enter (the default button) may not go through the
+                // dimming, so check here too.
                 if !is_executable(&rows) {
                     return LRESULT(0);
                 }
@@ -741,7 +756,7 @@ impl BulkCreateDialog {
         Self { parent }
     }
 
-    /// 一括作成の内容を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the content of the batch creation. `None` is an abort (Cancel or close).
     pub fn show(&self, request: &BulkCreateRequest, h_font: HFONT) -> Option<BulkCreateChoice> {
         let dpi = unsafe {
             let d = GetDpiForWindow(self.parent);
@@ -831,7 +846,7 @@ mod tests {
             (spec.start, spec.width, spec.count, spec.extension.as_str()),
             (7, 3, 5, ".txt")
         );
-        // 桁数は空なら 0（ゼロ埋めしない）。
+        // Empty digits mean 0 (no zero padding).
         assert_eq!(parse_spec(&inputs("1", "", "1")).unwrap().width, 0);
     }
 
@@ -849,7 +864,8 @@ mod tests {
             parse_spec(&inputs("1", "2", "0")),
             Err(BulkInputError::Count)
         );
-        // 最後の番号が溢れる開始値は、数としては読めても理由を名指しして断る。
+        // A start value for which the last number overflows is refused with the reason named, even
+        // though it can be read as a number.
         assert_eq!(
             parse_spec(&inputs(&(u64::MAX - 1).to_string(), "2", "3")),
             Err(BulkInputError::StartTooLarge)
@@ -861,8 +877,9 @@ mod tests {
         );
     }
 
-    /// 空ファイルは入力の拡張子を持つ `NullFile` を合成し、テンプレートはそのまま使う
-    /// （入力の拡張子は見ない——淡色の欄の値で中身と拡張子を食い違わせない）。
+    /// An empty file synthesizes a `NullFile` with the extension from the input, and a template is
+    /// used as is (the input's extension is not looked at — so that the value of the dimmed field
+    /// does not make the content and the extension disagree).
     #[test]
     fn template_for_synthesizes_only_the_empty_file() {
         let empty = BulkCreateKind {
@@ -888,7 +905,8 @@ mod tests {
         assert_eq!(template_for(&kind, ".txt"), zip);
     }
 
-    /// プレビューの列は内容幅の内側に収まる（はみ出すと横スクロールが出て状態の列が隠れる）。
+    /// The preview's columns fit inside the content width (if they stick out, a horizontal scroll
+    /// bar appears and hides the status column).
     #[test]
     fn preview_columns_fit_inside_the_list() {
         assert!(PREVIEW_COL_WIDTHS.iter().sum::<i32>() < CONTENT_W - 20);

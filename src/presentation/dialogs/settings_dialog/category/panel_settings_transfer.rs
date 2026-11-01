@@ -1,25 +1,27 @@
-//! 「書き出しと読み込み」パネル（#1504）。設定一式をアーカイブへ書き出し / から読み込む。
+//! The "Backup" panel (#1504). It exports the whole set of settings to an archive /
+//! imports it from one.
 //!
-//! 値を編集するパネルではなく**その場で実行する操作**を 2 つ置く。したがって
-//! [`SettingsPanel::write_to_config`] は何もしない——ここでの操作はボタンを押した時点で
-//! ファイルへ効く。
+//! It holds two **operations that run on the spot**, not a panel that edits values. Therefore
+//! [`SettingsPanel::write_to_config`] does nothing — the operations here take effect on the files
+//! at the moment the button is pressed.
 //!
-//! # 読み込んだらダイアログを閉じる
+//! # Close the dialog after importing
 //!
-//! 各パネルはダイアログを開いた時点の値をコントロールに持っており、OK は
-//! 「設定を読み直す → 全パネルの `write_to_config` を走らせる → 保存」の順で動く。
-//! 読み込みの後にそのまま OK を押されると、**読み込む前の値が上から書き戻る**
-//! （テーマもフォントも言語もクラウドも、パネルが持っているのは古い側）。
-//! 読み込みが成功したらその場でダイアログを閉じ、OK を押せる状態を残さない。
+//! Each panel holds in its controls the values from when the dialog was opened, and OK runs in the
+//! order "reload the settings → run `write_to_config` of every panel → save". If OK is pressed as
+//! it is after an import, **the values from before the import are written back over it** (the
+//! theme, the font, the language and the cloud — what the panels hold is the old side). When an
+//! import succeeds, the dialog is closed on the spot so that no state is left in which OK can be
+//! pressed.
 //!
-//! # 書き出すのはディスクにある設定
+//! # What is exported is the settings on disk
 //!
-//! 書き出しは `config.toml` / `tags.toml` をそのまま読む。したがって、このダイアログで
-//! 変更してまだ OK していない内容は入らない。説明文でそう書いてある。
+//! The export reads `config.toml` / `tags.toml` as they are. Therefore changes made in this dialog
+//! and not yet confirmed with OK are not included. The description text says so.
 //!
-//! 操作そのもの（ファイル選択・確認・結果表示）は
-//! [`settings_transfer`](crate::presentation::dialogs::settings_transfer) に置いてある——
-//! メニュー / コマンドパレットからのコマンドと同じ流れを共有するため。
+//! The operations themselves (file selection, confirmation, result display) are placed in
+//! [`settings_transfer`](crate::presentation::dialogs::settings_transfer) — to share the same flow
+//! as the commands from the menu / the command palette.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -36,15 +38,16 @@ use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 use crate::presentation::dialogs::settings_transfer;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（1200 番台は migemo が使用中）。
+// Control ids are split into a band of one hundred per panel (the 1200s are in use by migemo).
 pub const ID_ST_DESC_LABEL: i32 = 1300;
 pub const ID_ST_BTN_EXPORT: i32 = 1301;
 pub const ID_ST_BTN_IMPORT: i32 = 1302;
 pub const ID_ST_LOCATION_LABEL: i32 = 1303;
 pub const ID_ST_LOCATION_EDIT: i32 = 1304;
 
-// 高さは**文言が最も嵩む言語**で決める。行送りは 96dpi 換算で 20px（#867 / #864 と同じ）。
-// 説明は日本語で 5 行になるので 5 行ぶん + 余白を確保する。
+// The height is decided by **the language whose text takes the most space**. The line pitch is
+// 20px at 96dpi (the same as #867 / #864). The description takes 5 lines in Japanese, so room for
+// 5 lines plus a margin is reserved.
 const DESC: (i32, i32, i32, i32) = (16, 12, 476, 108);
 const BTN_EXPORT: (i32, i32, i32, i32) = (16, 128, 140, 30);
 const BTN_IMPORT: (i32, i32, i32, i32) = (164, 128, 140, 30);
@@ -59,12 +62,12 @@ const ALL_IDS: [i32; 5] = [
     ID_ST_LOCATION_EDIT,
 ];
 
-/// 「書き出しと読み込み」カテゴリのパネル。
+/// The panel of the "Backup" category.
 pub struct SettingsTransferPanel {
     container: HWND,
 }
 
-/// パネルのコントロールを生成する。
+/// Creates the controls of the panel.
 pub fn create(parent: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<Box<dyn SettingsPanel>> {
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-transfer-description"))
@@ -82,7 +85,8 @@ pub fn create(parent: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<Box<dyn S
     ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-transfer-import-button"))
-        // 帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+        // The second in the band. This keeps the Win32 convention that lets the arrow keys move to
+        // the neighboring button (#1697).
         .group_member(GroupMember::Button)
         .rect(BTN_IMPORT.0, BTN_IMPORT.1, BTN_IMPORT.2, BTN_IMPORT.3)
         .id(ID_ST_BTN_IMPORT)
@@ -99,8 +103,8 @@ pub fn create(parent: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<Box<dyn S
         .id(ID_ST_LOCATION_LABEL)
         .build()?;
 
-    // 置き場所は読み取り専用の EDIT で出す。STATIC だと選択もコピーもできず、
-    // 「エクスプローラーで開きたい」利用者がパスを手で写すことになる。
+    // The location is shown in a read-only EDIT. With a STATIC it could be neither selected nor
+    // copied, and a user who "wants to open it in Explorer" would have to copy the path by hand.
     ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&app_paths::data_dir().display().to_string())
@@ -170,12 +174,13 @@ impl SettingsPanel for SettingsTransferPanel {
             }
             ID_ST_BTN_IMPORT => {
                 if settings_transfer::run_import(window) {
-                    // 読み込めたらここで閉じる。OK を押せる状態を残すと、パネルが持っている
-                    // 古い値が読み込んだ設定の上へ書き戻る（モジュールドキュメント参照）。
+                    // Once imported, close here. If a state in which OK can be pressed were left,
+                    // the old values the panels hold would be written back over the imported
+                    // settings (see the module documentation).
                     DialogHelper::restore_parent_and_close(window);
-                    // 反映はダイアログを閉じてから。ツリーの組み直しやペイン構成の切り替えを
-                    // 含むので、モーダルが出ている最中には走らせない。
-                    // 全窓へ（#798。`SettingsChanged` と同じ理由）。
+                    // Apply it after the dialog is closed. It includes rebuilding the tree and
+                    // switching the pane configuration, so it is not run while a modal is up.
+                    // To all windows (#798; the same reason as `SettingsChanged`).
                     crate::presentation::windows::window_registry::broadcast(|| {
                         crate::presentation::windows::main_window::app_message::AppMessage::SettingsImported
                     });

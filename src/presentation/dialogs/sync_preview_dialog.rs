@@ -1,24 +1,29 @@
-//! フォルダー同期（#940）の実行前プレビュー。
+//! The preview before running a folder sync (#940).
 //!
-//! 走査済みの [`SyncScan`] を受け取り、モード（ミラー / 更新）ごとに「これから起きること」を
-//! 一覧で見せ、承認されたら [`SyncPlan`] を返す。
+//! It receives the scanned [`SyncScan`], shows "what is about to happen" in a list for each mode
+//! (mirror / update), and returns the [`SyncPlan`] once approved.
 //!
-//! モードの切り替えで再走査はしない。走査結果はモード非依存なので、ラジオを切り替えたら
-//! [`SyncPlan::build`] を引き直すだけでよい。走査が 1 回きりであることが
-//! 「プレビューに出したものがそのまま実行される」の裏付けで、開き直すたびに走査すると
-//! その間のフォルダーの変化でプレビューと実行がずれる。
+//! Switching the mode does not rescan. The scan result does not depend on the mode, so when the
+//! radio button is switched it is enough to call [`SyncPlan::build`] again. That the scan happens
+//! only once is what backs "what is shown in the preview is what gets executed"; scanning each
+//! time the dialog is reopened would make the preview and the execution drift apart through
+//! changes to the folders in between.
 //!
-//! # 判定オプションと行ごとの上書き（#1383）
+//! # Judgment options and per-row overrides (#1383)
 //!
-//! - 一覧には走査で見つかった**差分の全行**を出し、実行されない行は「何もしない」と示す。
-//!   実行される行だけを出すと、更新モードで「右のほうが新しい」「右にしか無い」行が見えず、
-//!   向きを変えて左へ戻す手段が無くなる。行の並びは走査順で固定し、上書きで行が動かない
-//!   （選択したまま次の操作へ進める）。
-//! - 行ごとの上書き（→ / ← / 除外 / 既定）は選択中の全行へ効く。逆向きにできない行
-//!   （左にしか無い・種別違い、[`SyncEntry::can_reverse`]）は ← を受け付けない。
-//! - 「日付を無視」は計画の段で効くのでその場で組み直す。「内容も比較」は読み取りを伴う
-//!   走査の段で効くため、切り替えるとプレビューを閉じて**再走査を求める**
-//!   （[`SyncPreviewOutcome::Rescan`]）。上書きは相対パスで持っているので再走査をまたいで残る。
+//! - The list shows **every row of the differences** found by the scan, and marks the rows that
+//!   will not be executed as "(nothing)". If only the rows that will be executed were shown, then
+//!   in the update mode the rows "Right is newer" and "Right only" would be invisible, and there
+//!   would be no way to turn the direction around and bring them back to the left. The order of
+//!   the rows is fixed to the scan order, so an override does not move a row (the user can go on
+//!   to the next operation with the selection kept).
+//! - A per-row override (→ / ← / Exclude / Default) applies to all the selected rows. A row that
+//!   cannot be reversed (exists only on the left, or differs in kind,
+//!   [`SyncEntry::can_reverse`]) does not accept ←.
+//! - "Ignore dates" works at the stage of the plan, so the plan is rebuilt on the spot. "Compare
+//!   content" works at the stage of the scan, which involves reading, so switching it closes the
+//!   preview and **asks for a rescan** ([`SyncPreviewOutcome::Rescan`]). The overrides are held by
+//!   relative path, so they survive across the rescan.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -52,12 +57,12 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::utils::format_size;
 
-/// `BS_AUTORADIOBUTTON`。`windows` クレートが定数を公開していないため実値で持つ
-/// （`batch_rename_dialog` と同じ）。
+/// `BS_AUTORADIOBUTTON`. The `windows` crate does not expose the constant, so the real value is
+/// held here (the same as `batch_rename_dialog`).
 const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BST_CHECKED: usize = 1;
 
-/// `SS_PATHELLIPSIS`。長いパスを途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates a long path in the middle and keeps the end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_PATHS: i32 = 100;
@@ -74,7 +79,7 @@ const ID_ROW_REVERSE: i32 = 110;
 const ID_ROW_SKIP: i32 = 111;
 const ID_ROW_DEFAULT: i32 = 112;
 
-// レイアウト（96 DPI 基準）
+// Layout (relative to 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 640;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -97,7 +102,8 @@ const BUTTON_W: i32 = 96;
 const BUTTON_H: i32 = 30;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// 操作 / 相対パス / 理由 / サイズ。相対パスが一番読みたい列なので広く取る。
+/// Action / Path / Reason / Size. The relative path is the column most worth reading, so it gets a
+/// wide width.
 const COL_WIDTHS: [i32; 4] = [100, 300, 112, 84];
 
 fn set_checked(window: HWND, ctrl_id: i32, checked: bool) {
@@ -136,19 +142,19 @@ fn mode_ctrl_id(mode: SyncMode) -> i32 {
     }
 }
 
-/// プレビューの閉じ方（#1383）。
+/// How the preview was closed (#1383).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SyncPreviewOutcome {
-    /// 実行が選ばれた。表示していたプランをそのまま実行する。
+    /// Run was chosen. The plan that was being shown is executed as it is.
     Execute(SyncPlan),
-    /// 「内容も比較」が切り替えられた。同じ起点をこのオプションで走査し直し、プレビューを
-    /// 開き直す。モードと行ごとの上書きは引き継ぐ。
+    /// "Compare content (rescans)" was switched. Scan the same origins again with this option and
+    /// reopen the preview. The mode and the per-row overrides are carried over.
     Rescan {
         mode: SyncMode,
         options: SyncOptions,
         overrides: SyncOverrides,
     },
-    /// キャンセル（閉じるボタン・Esc を含む）。
+    /// Cancel (including the close button and Esc).
     #[default]
     Cancel,
 }
@@ -188,7 +194,7 @@ fn reason_label(reason: RowReason) -> String {
     }
 }
 
-/// 1 行分の表示（操作 / 相対パス / 理由 / サイズ）。
+/// The display of 1 row (Action / Path / Reason / Size).
 fn row_texts(
     entry: &SyncEntry,
     mode: SyncMode,
@@ -197,12 +203,14 @@ fn row_texts(
 ) -> [String; 4] {
     let action = row_action(entry, mode, options, overrides);
     let mut op = action_label(action);
-    // 上書きが**既定と違う結果を生んでいる**行だけに印を付ける（印は「手で変えた」の表明）。
+    // Mark only the rows where the override **produces a result different from the default** (the
+    // mark states "changed by hand").
     if action != row_action(entry, mode, options, &SyncOverrides::default()) {
         op.push_str(&crate::fl!("sync-preview-manual-mark"));
     }
-    // 右の版が運ばれる・右にしか無い行は右のサイズ。左の版のサイズを出すと、← で上書きする
-    // ときに運ばれる量を読み違える。
+    // A row where the right version is carried, or that exists only on the right, shows the right
+    // size. Showing the size of the left version would misread the amount carried when
+    // overwriting with ←.
     let shows_target = entry.source.is_none()
         || matches!(
             action,
@@ -211,7 +219,7 @@ fn row_texts(
                 ..
             }
         );
-    // ディレクトリのサイズは常に 0。`0 B` と出すと空フォルダーに見える。
+    // The size of a directory is always 0. Showing `0 B` would look like an empty folder.
     let size = if entry.is_dir {
         crate::fl!("sync-preview-folder")
     } else if shows_target {
@@ -227,11 +235,13 @@ fn row_texts(
     ]
 }
 
-/// プレビュー全行の表示。並びは走査順（＝`scan.entries` の index と一致）。
+/// The display of all the rows of the preview. The order is the scan order (i.e. it matches the
+/// index of `scan.entries`).
 ///
-/// 表示の組み立てを純粋な文字列へ落とす段で切っておくと、行の並びと中身をユニットテストで
-/// 押さえられる（Win32 の ListView を作らずに済む）。実行順（削除 → コピー）は
-/// `SyncApplyJob` が決めるので、一覧の並びとは独立している。
+/// Cutting the assembly of the display at the stage where it is dropped into plain strings lets
+/// unit tests pin the order and the contents of the rows (without creating a Win32 ListView). The
+/// execution order (delete → copy) is decided by `SyncApplyJob`, so it is independent of the order
+/// of the list.
 pub fn preview_rows(
     scan: &SyncScan,
     mode: SyncMode,
@@ -244,11 +254,13 @@ pub fn preview_rows(
         .collect()
 }
 
-/// 行ごとの操作ボタンで選ばれたものを選択行へ当てる。`None` は「既定に戻す」。
+/// Applies what was chosen with the per-row operation buttons to the selected rows. `None` means
+/// "Default".
 ///
-/// `source_writable` が偽（左＝同期元が読み取り専用の FS）なら ← を一切積まない。#1383 より
-/// 前の同期は左を読むだけだったが、← は左を書き込み先にする。書けない左へのコピーは実行時に
-/// 失敗し、後続の → のコピーまで打ち切られる（削除は先に済んでいるので部分同期で終わる）。
+/// If `source_writable` is false (the left = the sync source is a read-only file system), no ← is
+/// queued at all. The sync before #1383 only read the left, but ← makes the left a write
+/// destination. A copy to a left that cannot be written fails at run time, and the following →
+/// copies are cut off as well (the deletions are already done, so it ends as a partial sync).
 fn apply_choice(
     overrides: &mut SyncOverrides,
     scan: &SyncScan,
@@ -259,8 +271,8 @@ fn apply_choice(
     for entry in rows.iter().filter_map(|&i| scan.entries.get(i)) {
         match choice {
             None => overrides.clear(entry),
-            // 逆向きにできない行へは積まない（積んでも既定のまま実行されるだけで、
-            // 再走査をまたいで残るゴミになる）。
+            // Do not queue onto a row that cannot be reversed (even if queued, it would just run
+            // with the default, and would become garbage that survives across the rescan).
             Some(SyncChoice::Reverse) if !source_writable || !entry.can_reverse() => {}
             Some(choice) => overrides.set(entry, choice),
         }
@@ -268,18 +280,20 @@ fn apply_choice(
 }
 
 struct DialogState {
-    /// 走査結果（モード非依存）。モード切り替えではこれを引き直すだけ。
+    /// The scan result (independent of the mode). Switching the mode only rebuilds from this.
     scan: SyncScan,
-    /// 左右の起点（見出し表示用）。
+    /// The left and right origins (for the heading).
     source_path: String,
     target_path: String,
     mode: SyncMode,
-    /// 判定オプション。`compare_content` は常に `scan.compared_content`（走査が実際にしたこと）。
+    /// The judgment options. `compare_content` is always `scan.compared_content` (what the scan
+    /// actually did).
     options: SyncOptions,
     overrides: SyncOverrides,
-    /// 左（同期元）へ書けるか。偽なら ← を塞ぐ（[`apply_choice`]）。
+    /// Whether the left (the sync source) can be written. If false, ← is blocked
+    /// ([`apply_choice`]).
     source_writable: bool,
-    /// 現在のモード・オプション・上書きで組んだプラン。OK 時にそのまま返る。
+    /// The plan built from the current mode, options and overrides. It is returned as it is on OK.
     plan: SyncPlan,
     result: SyncPreviewOutcome,
     h_font: HFONT,
@@ -308,9 +322,11 @@ impl DialogState {
             .id(ID_MODE_LABEL)
             .build()?;
 
-        // ラジオ群は 2 個目以降だけが続きを宣言する（矢印キーで群内移動・Tab は群をまたぐ
-        // Win32 の作法）。群の終端は次のコントロール（オプションの見出し・チェックボックス）が
-        // 既定で入れる（#1697）。終端が無いと自動ラジオの相互排他が後続へ及ぶ（#936）。
+        // In a radio group only the 2nd and later declare the continuation (the Win32 convention:
+        // the arrow keys move within the group and Tab crosses groups). The end of the group is
+        // inserted by default by the next control (the options label, a check box) (#1697).
+        // Without an end, the mutual exclusion of auto radio buttons extends to what follows
+        // (#936).
         for (index, (ctrl_id, text)) in [
             (ID_MODE_UPDATE, crate::fl!("sync-preview-mode-update")),
             (ID_MODE_MIRROR, crate::fl!("sync-preview-mode-mirror")),
@@ -405,7 +421,8 @@ impl DialogState {
                         text.encode_utf16().chain(std::iter::once(0)).collect();
                     let mut col = LVCOLUMNW {
                         mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-                        // サイズは右揃え（桁が揃わないと大小を読み取れない）。
+                        // Size is right-aligned (if the digits do not line up, the magnitudes
+                        // cannot be read).
                         fmt: if index == 3 {
                             LVCFMT_RIGHT
                         } else {
@@ -425,7 +442,8 @@ impl DialogState {
             }
         }
 
-        // 行ごとの操作。2 個目以降はボタン帯の続き（矢印キーで隣へ移れる）。
+        // The per-row operations. The 2nd and later continue the button band (the arrow keys can
+        // move to the neighbor).
         for (index, (ctrl_id, text)) in [
             (ID_ROW_FORWARD, crate::fl!("sync-preview-row-forward")),
             (ID_ROW_REVERSE, crate::fl!("sync-preview-row-reverse")),
@@ -504,17 +522,20 @@ impl DialogState {
         Ok(())
     }
 
-    /// 選択中のモード・オプション・上書きでプランを組み直し、一覧・サマリ・実行ボタンを更新する。
+    /// Rebuilds the plan with the selected mode, options and overrides, and updates the list, the
+    /// summary and the Run button.
     fn refresh(&mut self, window: HWND) {
         self.plan = SyncPlan::build(&self.scan, self.mode, self.options, &self.overrides);
         self.fill_list(window, false);
         self.refresh_summary(window);
     }
 
-    /// 一覧の文字を書く。`insert` は初回（行を作る）だけ真。
+    /// Writes the text of the list. `insert` is true only the first time (the rows are created).
     ///
-    /// 2 回目以降は行を作り直さず文字だけ差し替える。作り直すと選択が消え、複数行へ続けて
-    /// 上書きを当てる操作のたびに選び直しになる。行数は走査結果で決まり、変わらない。
+    /// From the second time on, the rows are not recreated and only the text is swapped.
+    /// Recreating them would lose the selection, and the user would have to choose again for each
+    /// operation that applies overrides to several rows in succession. The number of rows is
+    /// decided by the scan result and does not change.
     fn fill_list(&self, window: HWND, insert: bool) {
         unsafe {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
@@ -577,23 +598,25 @@ impl DialogState {
         set_control_text(window, ID_SUMMARY, &summary_text(&self.plan, &self.scan));
         unsafe {
             if let Ok(btn) = GetDlgItem(Some(window), id::ID_OK) {
-                // 何も起きないプランで実行させない（進捗ダイアログだけが出て終わる）。
+                // Do not let a plan in which nothing happens be run (only the progress dialog would
+                // appear and end).
                 let _ = EnableWindow(btn, !self.plan.is_empty());
             }
         }
     }
 }
 
-/// 件数サマリ。走査で飛ばしたもの（reparse point / 読めなかったフォルダー・ファイル）が
-/// あれば添える。
+/// The count summary. What the scan skipped (reparse points, folders and files that could not be
+/// read) is appended if there is any.
 ///
-/// 黙って飛ばすと「同期したのに中身が違う」に見えるため、0 件でない限り必ず出す。とくに
-/// 読めなかったフォルダーは**プレビューが不完全である**ことの表明で、これが出ている間は
-/// 一覧が同期対象の全体像ではない。内容を読めなかったファイル（#1383）は日付で判定したまま
-/// 並んでいるので、その件数も添える。
+/// Silently skipping would make it look like "synced, yet the contents differ", so it is always
+/// shown unless the count is 0. In particular, a folder that could not be read is a statement that
+/// **the preview is incomplete**, and while it is shown the list is not the whole picture of the
+/// sync target. Files whose contents could not be read (#1383) remain in the list judged by date,
+/// so that count is appended too.
 ///
-/// 右 → 左のコピー（#1383）は別に数える。「コピー N 件」に混ぜると、**左（同期元）の
-/// データが書き換わる**ことを読み取れない。
+/// Right → left copies (#1383) are counted separately. Mixed into "N to copy", it could not be
+/// read that **the data of the left (the sync source) is rewritten**.
 pub fn summary_text(plan: &SyncPlan, scan: &SyncScan) -> String {
     let back = plan
         .copies
@@ -642,8 +665,8 @@ impl DialogHandler for DialogState {
         if !self.source_writable
             && let Ok(btn) = unsafe { GetDlgItem(Some(window), ID_ROW_REVERSE) }
         {
-            // 左へ書けないなら ← は押せても何も積まない（`apply_choice`）。押せる見た目に
-            // しておくと、効かない理由が分からない。
+            // If the left cannot be written, ← queues nothing even when pressed (`apply_choice`).
+            // If it looked pressable, the reason it has no effect would not be clear.
             unsafe {
                 let _ = EnableWindow(btn, false);
             }
@@ -656,8 +679,8 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, ctrl_id: i32, _code: u32) -> LRESULT {
         match ctrl_id {
             ID_MODE_UPDATE | ID_MODE_MIRROR => {
-                // 実際のチェック状態から読み直す（押された ID から決め打つと、キーボードで
-                // 群内を移動したときの選択と食い違う）。
+                // Read again from the actual check state (deciding from the pressed ID would
+                // disagree with the selection when the keyboard moves within the group).
                 self.mode = if is_checked(window, ID_MODE_MIRROR) {
                     SyncMode::Mirror
                 } else {
@@ -670,8 +693,10 @@ impl DialogHandler for DialogState {
                 self.refresh(window);
             }
             ID_OPT_CONTENT => {
-                // 内容比較は走査の段で効く。今の走査結果からは組み直せないので、閉じて
-                // 走査し直してもらう（オフへ戻すときも同じ——一致で外した行は今の結果に無い）。
+                // Content comparison works at the stage of the scan. The plan cannot be rebuilt
+                // from the current scan result, so the dialog is closed and a rescan is requested
+                // (the same when switching it back off — rows dropped as matching are not in the
+                // current result).
                 self.result = SyncPreviewOutcome::Rescan {
                     mode: self.mode,
                     options: SyncOptions {
@@ -717,19 +742,20 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// [`SyncPreviewDialog::show`] へ渡す初期状態（#1383）。
+/// The initial state handed to [`SyncPreviewDialog::show`] (#1383).
 pub struct SyncPreviewRequest<'a> {
     pub scan: SyncScan,
     pub source_path: &'a str,
     pub target_path: &'a str,
-    /// 最初に選ばれているモード（前回の選択を引き継ぐ）。
+    /// The mode selected at first (the previous choice is carried over).
     pub mode: SyncMode,
-    /// 判定オプション。`compare_content` は見ずに `scan.compared_content` を使う
-    /// （チェックの状態は走査が実際にしたことを表す）。
+    /// The judgment options. `compare_content` is not looked at and `scan.compared_content` is
+    /// used (the state of the check represents what the scan actually did).
     pub options: SyncOptions,
-    /// 再走査をまたいで引き継いだ行ごとの上書き。
+    /// The per-row overrides carried over across the rescan.
     pub overrides: SyncOverrides,
-    /// 左（同期元）の FS へ書けるか（`as_writable().is_some()`）。偽なら ← を塞ぐ。
+    /// Whether the file system of the left (the sync source) can be written
+    /// (`as_writable().is_some()`). If false, ← is blocked.
     pub source_writable: bool,
 }
 
@@ -742,7 +768,7 @@ impl SyncPreviewDialog {
         Self { parent }
     }
 
-    /// プレビューを表示し、閉じ方を返す。
+    /// Shows the preview and returns how it was closed.
     pub fn show(
         &self,
         request: SyncPreviewRequest<'_>,
@@ -823,7 +849,7 @@ mod tests {
         }
     }
 
-    /// 左へ書ける前提で上書きを当てる（テストの大半はこちら）。
+    /// Applies overrides on the premise that the left can be written (most of the tests use this).
     fn choose(
         overrides: &mut SyncOverrides,
         scan: &SyncScan,
@@ -833,10 +859,10 @@ mod tests {
         apply_choice(overrides, scan, rows, choice, true);
     }
 
-    /// 左（同期元）が読み取り専用の FS なら ← を積まない（#1383）。
+    /// If the left (the sync source) is a read-only file system, ← is not queued (#1383).
     ///
-    /// 落ちる条件: `apply_choice` が `source_writable` を見ない（書けない左へのコピーが実行時に
-    /// 失敗し、後続の → まで打ち切られる）。
+    /// Fails when: `apply_choice` does not look at `source_writable` (a copy to a left that cannot
+    /// be written fails at run time, and even the following → are cut off).
     #[test]
     fn reverse_is_not_recorded_when_the_source_is_read_only() {
         let scan = scan();
@@ -849,12 +875,13 @@ mod tests {
             false,
         );
         assert!(overrides.is_empty());
-        // ← 以外は左を書き込み先にしないので、読み取り専用でも当てられる。
+        // Anything other than ← does not make the left a write destination, so it can be applied
+        // even to a read-only one.
         apply_choice(&mut overrides, &scan, &[1], Some(SyncChoice::Skip), false);
         assert_eq!(overrides.get(&scan.entries[1]), Some(SyncChoice::Skip));
     }
 
-    /// 左のみ / 左が新しい / 右が新しい / 右のみ の 4 行。
+    /// 4 rows: Left only / Left is newer / Right is newer / Right only.
     fn scan() -> SyncScan {
         SyncScan {
             entries: vec![
@@ -898,8 +925,9 @@ mod tests {
     #[test]
     fn rows_follow_the_scan_order_and_include_rows_that_do_nothing() {
         crate::tests::i18n::init_i18n();
-        // 更新モードでも右が新しい行・右のみの行を出す（出さないと ← で戻せない）。並びは
-        // 走査順で、上書きで行が動かない。
+        // Even in the update mode, the "Right is newer" and "Right only" rows are shown (if not
+        // shown, they cannot be brought back with ←). The order is the scan order, and an
+        // override does not move a row.
         let rows = update_rows(&scan(), &SyncOverrides::default());
         assert_eq!(
             rows.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(),
@@ -942,7 +970,8 @@ mod tests {
     #[test]
     fn reversed_rows_are_marked_and_show_the_size_of_the_target_version() {
         crate::tests::i18n::init_i18n();
-        // ← で運ばれるのは右の版。サイズ列も右の版にしないと運ぶ量を読み違える。
+        // What ← carries is the right version. Unless the size column also shows the right
+        // version, the amount carried is misread.
         let scan = scan();
         let mut overrides = SyncOverrides::default();
         choose(&mut overrides, &scan, &[2, 3], Some(SyncChoice::Reverse));
@@ -960,8 +989,8 @@ mod tests {
     #[test]
     fn an_override_that_cannot_take_effect_is_not_recorded() {
         crate::tests::i18n::init_i18n();
-        // 左にしか無い行の ← は左の削除を意味するので受け付けない。積むと再走査をまたいで
-        // 残るゴミになる。
+        // ← on a row that exists only on the left would mean deleting the left, so it is not
+        // accepted. If queued, it would become garbage that survives across the rescan.
         let scan = scan();
         let mut overrides = SyncOverrides::default();
         choose(&mut overrides, &scan, &[0], Some(SyncChoice::Reverse));
@@ -989,7 +1018,8 @@ mod tests {
     #[test]
     fn an_override_matching_the_default_is_not_marked() {
         crate::tests::i18n::init_i18n();
-        // 既定でも → の行に → を当てても見え方は変わらない（印は「既定と違う」の表明）。
+        // Applying → to a row that is → by default does not change how it looks (the mark states
+        // "different from the default").
         let scan = scan();
         let mut overrides = SyncOverrides::default();
         choose(&mut overrides, &scan, &[1], Some(SyncChoice::Forward));
@@ -1002,7 +1032,7 @@ mod tests {
     #[test]
     fn size_column_shows_folders_as_such() {
         crate::tests::i18n::init_i18n();
-        // ディレクトリのサイズは常に 0。`0 B` と出すと空フォルダーに見える。
+        // The size of a directory is always 0. Showing `0 B` would look like an empty folder.
         let mut scan = scan();
         scan.entries[0].is_dir = true;
         let rows = update_rows(&scan, &SyncOverrides::default());
@@ -1045,7 +1075,8 @@ mod tests {
     #[test]
     fn summary_counts_reverse_copies_separately() {
         crate::tests::i18n::init_i18n();
-        // 右→左は左のデータを書き換える。「コピー N 件」に混ぜると左が変わることを読み取れない。
+        // Right → left rewrites the data of the left. Mixed into "N to copy", it could not be read
+        // that the left changes.
         let text = summary_text(&plan(), &SyncScan::default());
         let forward = crate::fl!("sync-preview-summary", copies = 1usize, deletes = 1usize);
         assert!(text.starts_with(&forward), "{text}");
@@ -1075,8 +1106,9 @@ mod tests {
 
     #[test]
     fn summary_reports_folders_and_files_that_could_not_be_read() {
-        // 読めなかった枝がある間、この一覧は同期対象の全体像ではない。必ず添える。
-        // （文言そのものは i18n が持つため、ここでは「件数の行が増える」ことだけを見る）
+        // While there is a branch that could not be read, this list is not the whole picture of
+        // the sync target. It is always appended. (The wording itself belongs to i18n, so here
+        // only the fact that "the count line is added" is checked.)
         let plain = summary_text(&plan(), &SyncScan::default());
         let with_unreadable = summary_text(
             &plan(),
@@ -1088,7 +1120,8 @@ mod tests {
         assert!(with_unreadable.starts_with(&plain));
         assert!(with_unreadable.len() > plain.len());
 
-        // 内容を読めなかったファイル（#1383）も同じく添え、フォルダー側を隠さない。
+        // Files whose contents could not be read (#1383) are appended in the same way, and do not
+        // hide the folder side.
         let with_files = summary_text(
             &plan(),
             &SyncScan {
@@ -1100,7 +1133,8 @@ mod tests {
         assert!(with_files.starts_with(&with_unreadable));
         assert!(with_files.len() > with_unreadable.len());
 
-        // 読めなかった枝とリンクの除外は同時にも起こる。片方が他方を隠さないこと。
+        // An unreadable branch and the exclusion of links can also happen at the same time. One
+        // must not hide the other.
         let with_both = summary_text(
             &plan(),
             &SyncScan {

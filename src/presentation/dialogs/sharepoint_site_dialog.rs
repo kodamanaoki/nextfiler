@@ -20,7 +20,7 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-// コントロールID
+// Control IDs
 const ID_URL_LABEL: i32 = 101;
 const ID_URL_EDIT: i32 = 102;
 const ID_NAME_LABEL: i32 = 103;
@@ -28,20 +28,25 @@ const ID_NAME_EDIT: i32 = 104;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
-/// ラベル列の幅。#967 の横断確認で、120 では 2 行目のラベルが**両ロケールとも**収まらないと
-/// 分かった（96 DPI 実測: 英語 `Display Name (optional):` 149px / 日本語「表示名（省略可）:」115px。
-/// 日本語は 100% では収まるが、150% では枠 180px に対して 181px とわずかに溢れる）。
-/// ラベルの STATIC は既定 `SS_LEFT` ＝ **ワードラップする**ので、溢れると末尾が切れるのではなく
-/// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消える。
+/// The width of the label column. A cross-check in #967 found that at 120 the label on the second
+/// row does not fit in **either locale** (measured at 96 DPI: English `Display Name (optional):`
+/// 149px / Japanese `表示名（省略可）:` 115px. The Japanese one fits at 100%, but at 150% it
+/// overflows slightly, 181px against a frame of 180px).
+/// The STATIC of the label is by default `SS_LEFT` = **it word-wraps**, so when it overflows, the
+/// end is not cut off but the whole word is sent to the second line and disappears outside the
+/// frame of height 20.
 ///
-/// [`DIALOG_WIDTH`] は 10 個のダイアログで共有する定数なので広げられない。ラベル列を広げたぶんは
-/// そのまま入力欄が縮む。EDIT には `ES_AUTOHSCROLL` を付けた（#985）ので入力可能な文字数自体は
-/// 表示幅に縛られないが、幅を削るほど一度に見渡せる URL は短くなる。そこで拡大は +12 に留め、
-/// 残りは文言側で稼ぐ（英語 `Name (optional):` 101px / 日本語「表示名（任意）:」101px、いずれも
-/// 枠 132px に対して 2 割以上の余裕）。折り返し判定は実測幅より厳しいので、数 % では足りない
-/// （`batch_rename_dialog` の `LABEL_W` と同じ根拠。#967 の実機実測）。
+/// [`DIALOG_WIDTH`] is a constant shared by 10 dialogs, so it cannot be widened. What the label
+/// column gains is taken straight from the input field. `ES_AUTOHSCROLL` is set on the EDIT
+/// (#985), so the number of characters that can be entered is not bound by the visible width, but
+/// the more the width is cut, the shorter the URL that can be seen at a glance. So the widening
+/// is held to +12, and the rest is gained on the wording side (English `Name (optional):` 101px /
+/// Japanese `表示名（任意）:` 101px, both with a margin of 20% or more against the frame of
+/// 132px). The wrap decision is stricter than the measured width, so a few percent are not
+/// enough (the same basis as `LABEL_W` of `batch_rename_dialog`; the real-machine measurement of
+/// #967).
 const LABEL_WIDTH: i32 = 132;
 const EDIT_X: i32 = 160;
 const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
@@ -70,11 +75,12 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
-        // URL 欄は表示幅より長い文字列を受け付ける必要があるため必須（#985）。
+        // ES_AUTOHSCROLL: without it a single-line EDIT discards key input at the right edge of the
+        // visible width (the Win32 default). Required because the URL field must accept a string
+        // longer than the visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
 
-        // URL 行
+        // The URL row
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("sharepoint-site-url-label"))
             .rect(MARGIN_LEFT, URL_Y + 2, LABEL_WIDTH, 20)
@@ -88,7 +94,7 @@ impl DialogState {
             .id(ID_URL_EDIT)
             .build()?;
 
-        // 表示名行
+        // The display name row
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("sharepoint-site-name-label"))
             .rect(MARGIN_LEFT, NAME_Y + 2, LABEL_WIDTH, 20)
@@ -102,7 +108,7 @@ impl DialogState {
             .id(ID_NAME_EDIT)
             .build()?;
 
-        // OK / キャンセルボタン
+        // The OK / Cancel buttons
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         let (x_ok, x_cancel) = (btn_xs[0], btn_xs[1]);
 
@@ -116,7 +122,8 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(x_cancel, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
@@ -298,8 +305,9 @@ impl DialogHandler for DialogState {
 pub struct SharepointSiteDialog;
 
 impl SharepointSiteDialog {
-    /// モーダルダイアログを表示する。
-    /// OK で URL (必須) と表示名を入力して `Some((url, label))` を返す。キャンセルは `None`。
+    /// Shows the modal dialog.
+    /// With OK, the URL (required) and the display name are entered and `Some((url, label))` is
+    /// returned. Cancel gives `None`.
     pub fn show(parent: HWND, h_font: HFONT) -> Option<(String, String)> {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -347,40 +355,44 @@ impl SharepointSiteDialog {
 mod tests {
     use super::*;
 
-    /// ラベル列に置く文言の実測最大幅（96 DPI・Segoe UI Variable Text 14px・
-    /// `GetTextExtentPoint32W`）。英語 `Name (optional):` と日本語「表示名（任意）:」がどちらも
-    /// 101px で最長（`Site URL:` は 54px、「サイト URL:」は 63px）。
+    /// The measured maximum width of the wording placed in the label column (96 DPI, Segoe UI
+    /// Variable Text 14px, `GetTextExtentPoint32W`). English `Name (optional):` and Japanese
+    /// `表示名（任意）:` are both the longest at 101px (`Site URL:` is 54px, `サイト URL:` is
+    /// 63px).
     const WIDEST_LABEL_PX: i32 = 101;
 
-    /// ラベル列が最長文言に対して十分な余裕を持つこと（#967）。
+    /// The label column must have enough margin over the longest wording (#967).
     ///
-    /// ラベルの STATIC は既定 `SS_LEFT` ＝ ワードラップなので、幅を超えると末尾が切れるのではなく
-    /// 単語ごと 2 行目へ送られ、高さ 20 の枠外に消える。折り返し判定は実測幅より厳しく、数 % の
-    /// 余裕では足りない（旧 120px は英語 149px で常に、日本語 115px も 150% で折り返していた）。
+    /// The STATIC of the label is by default `SS_LEFT` = word wrap, so when the width is exceeded,
+    /// the end is not cut off but the whole word is sent to the second line and disappears outside
+    /// the frame of height 20. The wrap decision is stricter than the measured width, so a margin
+    /// of a few percent is not enough (the old 120px always wrapped with English at 149px, and
+    /// Japanese at 115px also wrapped at 150%).
     #[test]
     fn label_column_has_headroom_for_longest_label() {
         let required = WIDEST_LABEL_PX * 12 / 10;
         assert!(
             LABEL_WIDTH >= required,
-            "LABEL_WIDTH {LABEL_WIDTH} が最長ラベル {WIDEST_LABEL_PX}px に対して 2 割の余裕（{required}）を持たない"
+            "LABEL_WIDTH {LABEL_WIDTH} lacks the 20% margin ({required}) over the longest label {WIDEST_LABEL_PX}px"
         );
     }
 
-    /// ラベル列を広げても入力欄に食い込まず、入力欄が右余白を超えないこと（#967）。
+    /// Even when the label column is widened it must not cut into the input field, and the input
+    /// field must not exceed the right margin (#967).
     ///
-    /// [`LABEL_WIDTH`] と [`EDIT_X`] は連動して動かす必要があり、片方だけ変えるとラベルが
-    /// 入力欄の下に潜り込む（重なっても Win32 は何も言わない）。
+    /// [`LABEL_WIDTH`] and [`EDIT_X`] have to be moved together, and if only one is changed the
+    /// label slips under the input field (Win32 says nothing even when they overlap).
     #[test]
     fn label_and_edit_columns_do_not_overlap() {
         let label_right = MARGIN_LEFT + LABEL_WIDTH;
         assert!(
             label_right <= EDIT_X,
-            "ラベル右端 {label_right} が入力欄の左端 {EDIT_X} に食い込む"
+            "the label's right edge {label_right} cuts into the input field's left edge {EDIT_X}"
         );
         let edit_right = EDIT_X + EDIT_WIDTH;
         assert!(
             edit_right <= DIALOG_WIDTH - 12,
-            "入力欄右端 {edit_right} が右余白を超える"
+            "the input field's right edge {edit_right} exceeds the right margin"
         );
     }
 }

@@ -1,22 +1,24 @@
-//! 「ジョブ > 並列実行」パネル（#1475）。無関係な宛先どうしのコピー / 移動 /
-//! 複製 / 圧縮 / 展開を同時に走らせるかを選ぶ。
+//! The "Jobs > Parallel execution" panel (#1475). It chooses whether to run copy / move /
+//! duplicate / compress / extract operations with unrelated destinations at the same time.
 //!
-//! [`panel_file_operations`](super::panel_file_operations) /
-//! [`panel_timestamps`](super::panel_timestamps) と**同じ `[file_operations]` セクション**を
-//! 触る 3 枚目のページなので、書き戻しは clone-modify-write（[`SettingsPanel::write_to_config`]
-//! の規約）で、自分が持つキーだけを書き換える。
+//! It is the third page that touches the **same `[file_operations]` section** as
+//! [`panel_file_operations`](super::panel_file_operations) and
+//! [`panel_timestamps`](super::panel_timestamps), so the write-back is clone-modify-write (the
+//! convention of [`SettingsPanel::write_to_config`]) and rewrites only the keys this panel owns.
 //!
-//! # 既定がオフである理由
+//! # Why the default is off
 //!
-//! 媒体の種類は自動では判別しない。無関係な宛先どうしを並列に走らせると、SSD どうしや
-//! ネットワーク越しでは速くなることがある一方、HDD ではヘッドシークが競合してかえって
-//! 遅くなる——NAS や仮想ドライブでは seek penalty の有無をアプリ側から判別できないため、
-//! **既定を「現行挙動＝直列」にし、利用者が選んだときだけ並列にする**。
+//! The kind of medium is not detected automatically. Running unrelated destinations in parallel
+//! can be faster between SSDs or over a network, but on an HDD the head seeks compete and it
+//! becomes slower instead — on a NAS or a virtual drive the app cannot tell whether there is a
+//! seek penalty, so **the default is "the current behavior = serial", and it runs in parallel only
+//! when the user chooses it**.
 //!
-//! # 別ページにした理由
+//! # Why it is a separate page
 //!
-//! 「タイムスタンプ」ページと合流させなかったのは、既存 2 枚（アクセス権 394px・タイムスタンプ
-//! 438px）にはこの設定 1 行を足す高さがもう無いため（パネル領域は 96dpi 換算で 446px）。
+//! It was not merged with the "Timestamps" page because the two existing pages (Permissions 394px,
+//! Timestamps 438px) no longer have the height to add this one setting row (the panel area is
+//! 446px at 96dpi).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -30,45 +32,45 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（2400 番台までは使用済み）。
+// Control ids are split into a band of one hundred per panel (up to the 2400s is used).
 pub const ID_PARALLEL_CHECK: i32 = 2500;
 pub const ID_PARALLEL_DESC: i32 = 2501;
 
-// `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
-// ここで定義する（値は winuser.h）。
+// The `windows` crate does not expose the button style and message constants, so they are
+// defined here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-// 96dpi 換算。説明は en で 8 行前後を見込む（`panel_timestamps.rs` の較正メモ「en 1 行あたり
-// およそ 63 文字」を参照）。
+// 96dpi-based. The description is expected to take around 8 lines in en (see the calibration note
+// "about 63 en characters per line" in `panel_timestamps.rs`).
 const CHECK: (i32, i32, i32, i32) = (16, 12, 460, 20);
 const DESC: (i32, i32, i32, i32) = (34, 34, 442, 200);
 
 const ALL_IDS: [i32; 2] = [ID_PARALLEL_CHECK, ID_PARALLEL_DESC];
 
-/// 並列実行カテゴリのパネル。
+/// The panel of the Parallel execution category.
 pub struct ParallelPanel {
     container: HWND,
     check: HWND,
 }
 
-/// チェックボックスが入っているか。
+/// Whether the check box is checked.
 fn is_checked(ctrl: HWND) -> bool {
-    // SAFETY: `ctrl` はこのパネルが保持する有効なチェックボックス。
+    // SAFETY: `ctrl` is the valid check box this panel holds.
     let state =
         unsafe { SendMessageW(ctrl, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
     state == BST_CHECKED
 }
 
-/// 読み込み時の初期チェック状態。`None`/`Some(false)` は未チェック（既定＝直列）。
+/// The initial check state on load. `None`/`Some(false)` is unchecked (default = serial).
 fn initial_check(value: Option<bool>) -> bool {
     value.unwrap_or(false)
 }
 
-/// 並列実行パネルのコントロールを生成する。
+/// Creates the controls of the Parallel execution panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -84,7 +86,7 @@ pub fn create(
         .rect(CHECK.0, CHECK.1, CHECK.2, CHECK.3)
         .id(ID_PARALLEL_CHECK)
         .build()?;
-    // SAFETY: `check` は直前に作った有効なチェックボックス。
+    // SAFETY: `check` is the valid check box created just above.
     unsafe {
         let state = if initial_check(file_operations.parallel_transfers) {
             BST_CHECKED
@@ -114,8 +116,8 @@ impl SettingsPanel for ParallelPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。他のキー（アクセス権・
-        // タイムスタンプ）は自分のパネルが持つので、ここでは触らない。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`). The other keys
+        // (permissions, timestamps) belong to their own panels, so they are not touched here.
         let mut file_operations = config.file_operations.clone().unwrap_or_default();
         file_operations.parallel_transfers = Some(is_checked(self.check));
         config.file_operations = Some(file_operations);
@@ -153,8 +155,9 @@ impl SettingsPanel for ParallelPanel {
 mod tests {
     use super::*;
 
-    /// 読み込み時の初期表示は保存値どおり。`None`/`Some(false)` は未チェック、`Some(true)` は
-    /// チェック済み——ここがずれると、開いて閉じるだけで既定と違う値が書き戻される。
+    /// The initial display on load follows the saved value. `None`/`Some(false)` is unchecked and
+    /// `Some(true)` is checked — if this drifts, merely opening and closing writes back a value
+    /// different from the default.
     #[test]
     fn initial_check_follows_the_saved_value() {
         assert!(!initial_check(None));

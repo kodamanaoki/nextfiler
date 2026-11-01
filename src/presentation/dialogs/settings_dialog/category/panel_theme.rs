@@ -25,11 +25,13 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 描画効果（#1421）の設定値。チェックが「自動判定に任せる」で、外すと強制的に切る。
+/// The setting values of the render effects (#1421). Checked means "leave it to auto-detection",
+/// and clearing it forces them off.
 const EFFECT_AUTO: &str = "auto";
 const EFFECT_OFF: &str = "off";
 
-// 行送りは 96dpi 換算。ラジオは従来どおり 44/72/100 に置き、描画効果はその下へ足す。
+// The line pitch is 96dpi-based. The radios stay at 44/72/100 as before, and the render effects
+// are added below them.
 const MODE_LABEL: (i32, i32, i32, i32) = (16, 16, 120, 20);
 const MODE_SYSTEM: (i32, i32, i32, i32) = (16, 44, 160, 24);
 const MODE_LIGHT: (i32, i32, i32, i32) = (16, 72, 160, 24);
@@ -37,8 +39,9 @@ const MODE_DARK: (i32, i32, i32, i32) = (16, 100, 160, 24);
 const EFFECTS_LABEL: (i32, i32, i32, i32) = (16, 140, 460, 20);
 const EFFECTS_BACKDROP: (i32, i32, i32, i32) = (16, 168, 460, 24);
 const EFFECTS_ANIMATIONS: (i32, i32, i32, i32) = (16, 196, 460, 24);
-// 説明は **4 行ぶん**取る。高さは最も嵩む言語で決める（#1375 の watch パネルと同じ見積もり）
-// ——日本語は 2 行で収まるが、英語は 1 行あたりの文字数が多いぶん行数が増える。
+// The description gets room for **4 lines**. The height is decided by the language that takes the
+// most space (the same estimate as the watch panel of #1375) — Japanese fits in 2 lines, but
+// English has more characters per line and so more lines.
 const EFFECTS_DESC: (i32, i32, i32, i32) = (16, 228, 460, 88);
 
 const THEME_IDS: [i32; 7] = [
@@ -51,13 +54,13 @@ const THEME_IDS: [i32; 7] = [
     ID_THEME_EFFECTS_DESC,
 ];
 
-/// テーマカテゴリのパネル。テーマモード（system/light/dark）のラジオボタンと、
-/// 描画効果の手動 OFF（#1421）のチェックボックスを保持する。
+/// The panel of the Theme category. It holds the radio buttons for the theme mode
+/// (system/light/dark) and the check boxes for manually turning the render effects off (#1421).
 ///
-/// テーマモードは `config.theme.mode` に、フォント設定（`font_family`/`font_size`）は
-/// `FontPanel` に分かれるが、いずれも `config.theme` を clone→変更→格納する。
-/// パネルは index 順（テーマ=4 → フォント=5）に `write_to_config` されるため、
-/// 双方の書き込みが互いを破壊しない。
+/// The theme mode goes to `config.theme.mode` and the font settings (`font_family`/`font_size`)
+/// go to `FontPanel`, but both clone `config.theme`, modify it and store it back. The panels run
+/// `write_to_config` in index order (Theme=4 → Font=5), so the two writes do not destroy each
+/// other.
 pub struct ThemePanel {
     container: HWND,
     system: HWND,
@@ -67,16 +70,16 @@ pub struct ThemePanel {
     animations: HWND,
 }
 
-/// チェック状態を保存する文字列へ写す。**チェック＝`"auto"`**（自動判定に任せる）で、
-/// 外したときだけ `"off"`。
+/// Maps the check state to the string to be saved. **Checked = `"auto"`** (leave it to
+/// auto-detection), and only when cleared, `"off"`.
 ///
-/// `"on"` を書かないのは、この設定が「必ず出す」ではなく「自動判定を殺さない」を意味するため
-/// （ハイコントラストや OS のアニメーション設定は `"auto"` でも効く）。
+/// `"on"` is not written because this setting means "do not kill the auto-detection", not "always
+/// show" (High Contrast and the OS animation setting take effect even with `"auto"`).
 fn effect_value(checked: bool) -> &'static str {
     if checked { EFFECT_AUTO } else { EFFECT_OFF }
 }
 
-/// テーマパネルのコントロールを生成する。
+/// Creates the controls of the Theme panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -117,8 +120,9 @@ pub fn create(
         .id(ID_RADIO_THEME_DARK)
         .build()?;
 
-    // 描画効果の手動 OFF（#1421）。ラジオの群はこのラベルで閉じる——`ControlBuilder` が
-    // 既定で `WS_GROUP` を付けるので、閉じるために書くことは無い（#1697）。
+    // Manually turning the render effects off (#1421). The radio group is closed by this label —
+    // `ControlBuilder` attaches `WS_GROUP` by default, so there is nothing to write to close it
+    // (#1697).
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-theme-effects-label"))
         .style(WS_CHILD | WS_VISIBLE)
@@ -179,7 +183,8 @@ pub fn create(
         SendMessageW(light, BM_SETCHECK, Some(WPARAM(light_chk)), Some(LPARAM(0)));
         SendMessageW(dark, BM_SETCHECK, Some(WPARAM(dark_chk)), Some(LPARAM(0)));
 
-        // 初期状態は解決側と同じ述語で決める（"auto" も未知の値も空欄もチェック済み＝自動判定）。
+        // The initial state is decided with the same predicate as the resolving side ("auto", an
+        // unknown value and a blank are all checked = auto-detection).
         let check = |on: bool| if on { BST_CHECKED } else { BST_UNCHECKED };
         SendMessageW(
             backdrop,
@@ -276,13 +281,13 @@ mod tests {
     use crate::domain::config::ThemeConfig;
     use crate::presentation::dialogs::settings_dialog::panel::test_support::PanelHost;
 
-    /// #1681: パネル内のコントロールが Tab 巡回に入り、テーマのラジオは矢印キーで群内に閉じる
-    /// （`panel_tab` と同型）。
+    /// #1681: The controls in the panel take part in the Tab cycle, and the theme radios are
+    /// closed within their group for the arrow keys (the same shape as `panel_tab`).
     #[test]
     fn the_theme_radios_form_a_group_reachable_by_tab() {
         let host = PanelHost::visible();
         create(host.container(), HFONT::default(), 96, &Config::default())
-            .expect("テーマパネルを作れない");
+            .expect("cannot create the theme panel");
 
         let system = host.control(ID_RADIO_THEME_SYSTEM);
         let light = host.control(ID_RADIO_THEME_LIGHT);
@@ -292,49 +297,53 @@ mod tests {
         assert_eq!(
             host.next_tab_item(host.start()),
             system,
-            "先頭のラジオへ Tab が届かない（手前の STATIC は巡回の対象外）"
+            "Tab does not reach the first radio (the STATIC before it is not a Tab target)"
         );
         assert_eq!(
             host.next_tab_item(system),
             backdrop,
-            "Tab はラジオ群をまたいで描画効果のチェックボックスへ進む"
+            "Tab skips across the radio group to the render effects check box"
         );
 
         assert_eq!(
             host.next_group_item(system),
             light,
-            "矢印キーで次のラジオへ移らない"
+            "the arrow key does not move to the next radio"
         );
         assert_eq!(
             host.next_group_item(light),
             dark,
-            "矢印キーで次のラジオへ移らない"
+            "the arrow key does not move to the next radio"
         );
         assert_eq!(
             host.next_group_item(dark),
             system,
-            "群の末尾から先頭へ折り返さない（描画効果のラベルまで伸びている）"
+            "the group does not wrap from its end to its start (it extends to the render effects \
+             label)"
         );
 
-        // ラジオ以外は 1 コントロール 1 群。**STATIC も群の一員になる**（`GetNextDlgGroupItem`
-        // は `WS_TABSTOP` を見ない）ので、閉じていないと矢印キーが説明文へ着地する（#1697）。
+        // Every non-radio is one control per group. **A STATIC also becomes a member of a group**
+        // (`GetNextDlgGroupItem` does not look at `WS_TABSTOP`), so unless it is closed, the arrow
+        // keys land on the description text (#1697).
         let animations = host.control(ID_CHECK_THEME_ANIMATIONS);
         assert_eq!(
             host.next_group_item(animations),
             animations,
-            "描画効果のチェックボックスの群が隣まで伸びている"
+            "the group of a render effects check box extends to the neighbor"
         );
         assert_eq!(
             host.next_group_item(backdrop),
             backdrop,
-            "描画効果のチェックボックスの群が隣まで伸びている"
+            "the group of a render effects check box extends to the neighbor"
         );
     }
 
-    /// チェックの有無が保存値へ写り、**その保存値を解決側がそのまま読む**（#1420 / #1375 と同じ形）。
+    /// The presence of the check maps to the saved value, and **the resolving side reads that saved
+    /// value as it is** (the same shape as #1420 / #1375).
     ///
-    /// パネルが `"on"` のような自分だけの綴りを書くと、解決側（`ThemeConfig::*_allowed`）が
-    /// 「未知＝auto」へ倒すので、外したチェックが次の起動で戻る。往復で縛る。
+    /// If the panel wrote a spelling of its own such as `"on"`, the resolving side
+    /// (`ThemeConfig::*_allowed`) would fall to "unknown = auto", so a cleared check would come
+    /// back on the next start. This is bound by a round trip.
     #[test]
     fn the_written_value_is_the_effective_value() {
         for checked in [true, false] {
@@ -346,37 +355,38 @@ mod tests {
             assert_eq!(
                 config.backdrop_allowed(),
                 checked,
-                "チェック {checked} が backdrop へ往復すること"
+                "the check {checked} must round-trip to backdrop"
             );
             assert_eq!(
                 config.animations_allowed(),
                 checked,
-                "チェック {checked} が animations へ往復すること"
+                "the check {checked} must round-trip to animations"
             );
         }
     }
 
-    /// コントロールが縦に重ならず、ボタン領域より上に収まっている（#867 / #1375 と同型）。
+    /// The controls do not overlap vertically and fit above the button area (the same shape as
+    /// #867 / #1375).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         let rows = [
-            ("テーマのラベル", MODE_LABEL),
-            ("システム", MODE_SYSTEM),
-            ("ライト", MODE_LIGHT),
-            ("ダーク", MODE_DARK),
-            ("描画効果のラベル", EFFECTS_LABEL),
-            ("半透明の背景", EFFECTS_BACKDROP),
-            ("アニメーション", EFFECTS_ANIMATIONS),
-            ("描画効果の説明", EFFECTS_DESC),
+            ("theme label", MODE_LABEL),
+            ("System", MODE_SYSTEM),
+            ("Light", MODE_LIGHT),
+            ("Dark", MODE_DARK),
+            ("effects label", EFFECTS_LABEL),
+            ("translucent backgrounds", EFFECTS_BACKDROP),
+            ("animations", EFFECTS_ANIMATIONS),
+            ("effects description", EFFECTS_DESC),
         ];
         for pair in rows.windows(2) {
             let (upper_name, upper) = pair[0];
             let (lower_name, lower) = pair[1];
             assert!(
                 upper.1 + upper.3 <= lower.1,
-                "{upper_name}（y={}..{}）が {lower_name}（y={}）に食い込んでいる",
+                "{upper_name} (y={}..{}) cuts into {lower_name} (y={})",
                 upper.1,
                 upper.1 + upper.3,
                 lower.1
@@ -386,7 +396,7 @@ mod tests {
         let bottom = EFFECTS_DESC.1 + EFFECTS_DESC.3;
         assert!(
             bottom <= BUTTON_AREA_TOP,
-            "最下端 {bottom} が OK/キャンセルの領域（{BUTTON_AREA_TOP}）へはみ出している"
+            "the bottom edge {bottom} sticks into the OK/Cancel area ({BUTTON_AREA_TOP})"
         );
     }
 }

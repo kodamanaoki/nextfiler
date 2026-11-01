@@ -33,12 +33,12 @@ pub const ID_BM_CASCADE: i32 = 705;
 pub const ID_BM_ALIAS_LABEL: i32 = 706;
 pub const ID_BM_ALIAS_EDIT: i32 = 707;
 
-/// EDIT の通知コード（winuser.h。`windows` crate は出していない）。
+/// Notification codes of EDIT (winuser.h; the `windows` crate does not expose them).
 const EN_CHANGE: u32 = 0x0300;
 const EN_KILLFOCUS: u32 = 0x0200;
 
-// `windows` crate はボタンのスタイル・メッセージ定数を出していないので、他のパネルと同じく
-// ここで定義する（値は winuser.h）。
+// The `windows` crate does not expose the button style and message constants, so they are
+// defined here as in the other panels (the values are from winuser.h).
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -46,7 +46,8 @@ const BN_CLICKED: u32 = 0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 階層メニューで展開するフォルダーを一覧で見分けるための表示ラベル末尾（#1359）。
+/// The tail of the display label that tells, in the list, the folders that are expanded as a
+/// cascading menu (#1359).
 const CASCADE_MARK: &str = " ▸";
 
 const BM_LISTBOX_X: i32 = 16;
@@ -84,29 +85,30 @@ const ALL_IDS: [i32; 8] = [
     ID_BM_ALIAS_EDIT,
 ];
 
-/// 登録フォルダー（ブックマーク）カテゴリのパネル。
+/// The panel of the Bookmarks category.
 ///
-/// 他パネルと異なり値の保持源は `config` ではなく `RegisteredFolderManager`。
-/// 追加/削除/並べ替えは即座に manager を更新し、OK 時に
-/// `config.registered_folders = manager.to_vec()` として書き出す。
+/// Unlike the other panels, the source that holds the values is the `RegisteredFolderManager`,
+/// not `config`. Add / delete / reorder update the manager immediately, and on OK it is written
+/// out as `config.registered_folders = manager.to_vec()`.
 pub struct BookmarkPanel {
     container: HWND,
     listbox: HWND,
     cascade_check: HWND,
     alias_edit: HWND,
-    /// エイリアス欄が今どの行を映しているか（#1461）。反映先は**この行**で、リストの
-    /// 現在選択ではない——別の行をクリックしたとき、エディットのフォーカス喪失と
-    /// リストの選択変更のどちらが先に届くかに依らないようにする。
+    /// Which row the alias field is currently mirroring (#1461). The target of the reflection is
+    /// **this row**, not the list's current selection — so that it does not depend on which
+    /// arrives first when another row is clicked, the edit's focus loss or the list's selection
+    /// change.
     alias_row: Cell<Option<usize>>,
-    /// エイリアス欄をプログラムで書き換えている最中か。その `EN_CHANGE` では検証しない。
-    /// いまは同期の `EN_CHANGE` が `dialogs/handler.rs` の `try_borrow_mut` で捨てられて
-    /// パネルまで届かないが、その経路に依らず「書き戻しを打鍵と見なさない」ことを
-    /// ここで持つ。
+    /// Whether the alias field is being rewritten by the program. Validation is not done on that
+    /// `EN_CHANGE`. At present the synchronous `EN_CHANGE` is dropped by the `try_borrow_mut` in
+    /// `dialogs/handler.rs` and does not reach the panel, but this keeps, regardless of that
+    /// route, the rule that "a write-back is not regarded as a keystroke".
     writing_alias: Cell<bool>,
     manager: Arc<RegisteredFolderManager>,
 }
 
-/// 登録フォルダーパネルのコントロールを生成する。
+/// Creates the controls of the Bookmarks panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -131,7 +133,8 @@ pub fn create(
         .rect(BM_BTN_ADD_X, BM_BTN_Y, BM_BTN_ADD_W, BM_BTN_H)
         .id(ID_BM_BTN_ADD)
         .build()?;
-    // 以降は同じ帯の 2 個目以降。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+    // From here on, the second and later in the same band. This keeps the Win32 convention that
+    // lets the arrow keys move to the neighboring button (#1697).
     ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-delete"))
@@ -189,8 +192,8 @@ pub fn create(
 }
 
 impl BookmarkPanel {
-    /// 選択行に合わせてチェックとエイリアス欄を揃える。選択・追加・削除・上下移動のあとは
-    /// 必ずここへ集約して呼ぶ（#1359 / #1461）。
+    /// Aligns the check box and the alias field with the selected row. After a selection, add,
+    /// delete or move up / down, always funnel the call through here (#1359 / #1461).
     fn sync_selection(&self) {
         sync_cascade_check(self.listbox, self.cascade_check, &self.manager);
         let row = selected_index(self.listbox).filter(|&i| i < self.manager.get().len());
@@ -204,7 +207,7 @@ impl BookmarkPanel {
         }
     }
 
-    /// エイリアス欄へ、映している行に保存されている値を書く（無ければ空）。
+    /// Writes into the alias field the value saved for the row it is mirroring (blank if none).
     fn show_stored_alias(&self) {
         let stored = self
             .alias_row
@@ -220,8 +223,9 @@ impl BookmarkPanel {
         }
     }
 
-    /// 打鍵ごとに（`EN_CHANGE`）、欄の綴りを**検証だけ**する。使えない綴り・重複はバルーンで
-    /// 知らせる。保存はしない——打ちかけの綴り（`my docs` を打つ途中の `my`）が残らないように。
+    /// On every keystroke (`EN_CHANGE`), **only validates** the spelling in the field. An unusable
+    /// spelling or a duplicate is reported with a balloon. It does not save — so that a
+    /// half-typed spelling (the `my` on the way to typing `my docs`) is not left behind.
     fn validate_alias(&self) {
         if self.writing_alias.get() {
             return;
@@ -237,11 +241,13 @@ impl BookmarkPanel {
         }
     }
 
-    /// 欄の綴りを映している行へ保存する（フォーカスを外したとき・OK のとき）。
+    /// Saves the spelling in the field to the row it is mirroring (when focus leaves and on OK).
     ///
-    /// 受け付けない綴りは保存せず、欄を保存値へ戻す（画面に残るのは常に保存された値。理由は
-    /// 打鍵中のバルーンで知らせ済み）。一覧の行（` /alias`）は表示が変わるときだけ書き換え、
-    /// 選択は動かさない——フォーカス喪失は別の行のクリックの途中で届く。
+    /// A spelling that is not accepted is not saved, and the field is returned to the saved value
+    /// (what remains on screen is always the saved value; the reason was already reported by the
+    /// balloon during typing). The list row (` /alias`) is rewritten only when its display
+    /// changes, and the selection is not moved — the focus loss arrives in the middle of a click
+    /// on another row.
     fn commit_alias(&self) {
         let Some(row) = self.alias_row.get() else {
             return;
@@ -266,7 +272,8 @@ impl SettingsPanel for BookmarkPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // Enter で OK した場合は欄からフォーカスが外れないので、ここで打った綴りを保存する。
+        // When OK is pressed with Enter, the focus does not leave the field, so the spelling typed
+        // there is saved here.
         self.commit_alias();
         config.registered_folders = Some(self.manager.to_vec());
     }
@@ -388,7 +395,7 @@ impl SettingsPanel for BookmarkPanel {
     }
 }
 
-/// リストボックスの内容を登録フォルダーで再構築する
+/// Rebuilds the contents of the list box from the bookmarks
 fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
     unsafe {
         let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
@@ -409,8 +416,8 @@ fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
     }
 }
 
-/// 一覧の 1 行の表示。ラベル（無ければパス）に、エイリアス（` /alias`、#1461）と
-/// 展開の印（#1359）を添える。
+/// The display of one row of the list. To the label (or the path if there is none) it appends the
+/// alias (` /alias`, #1461) and the expansion mark (#1359).
 fn list_label(folder: &RegisteredFolder) -> String {
     let mut name = folder.label.clone().unwrap_or_else(|| folder.path.clone());
     if let Some(alias) = &folder.alias {
@@ -423,8 +430,9 @@ fn list_label(folder: &RegisteredFolder) -> String {
     name
 }
 
-/// `row` 行の文字列だけを差し替え、**その時点の**選択を保つ（全体を作り直すとスクロール位置まで
-/// 戻る。別の行をクリックした途中に呼ばれうるので、`row` を選び直してもいけない）。
+/// Replaces only the text of row `row` and keeps the selection **as of that moment** (rebuilding
+/// the whole list would even reset the scroll position. It can be called in the middle of a click
+/// on another row, so selecting `row` again is not allowed either).
 fn replace_row(listbox: HWND, row: usize, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let selected = selected_index(listbox);
@@ -442,8 +450,8 @@ fn replace_row(listbox: HWND, row: usize, text: &str) {
     }
 }
 
-/// エイリアス欄に、受け付けなかった理由をバルーンで出す。フォーカスを動かさない
-/// （打鍵中に出るので、そのまま打ち直せる）。
+/// Shows in a balloon on the alias field the reason it was not accepted. The focus is not moved
+/// (it appears during typing, so the user can retype as it is).
 fn show_alias_balloon(edit: HWND, rejection: AliasRejection) {
     let title = HSTRING::from(crate::fl!("settings-bookmarks-alias-title"));
     let text = HSTRING::from(match rejection {
@@ -456,7 +464,7 @@ fn show_alias_balloon(edit: HWND, rejection: AliasRejection) {
         pszText: windows::core::PCWSTR(text.as_ptr()),
         ttiIcon: TTI_WARNING,
     };
-    // SAFETY: `tip` と文字列は送信が戻るまで生きている（同期送信）。
+    // SAFETY: `tip` and the string stay alive until the send returns (a synchronous send).
     unsafe {
         let _ = SendMessageW(
             edit,
@@ -467,8 +475,9 @@ fn show_alias_balloon(edit: HWND, rejection: AliasRejection) {
     }
 }
 
-/// 「階層メニューで展開」チェックを選択行の `cascade` に合わせる。未選択（または範囲外）なら
-/// 外して無効化する。選択・追加・削除・上下移動のあとは必ずここへ集約して呼ぶ（#1359）。
+/// Aligns the "Expand as cascading menu" check box with the selected row's `cascade`. If nothing
+/// is selected (or it is out of range), it is unchecked and disabled. After a selection, add,
+/// delete or move up / down, always funnel the call through here (#1359).
 fn sync_cascade_check(listbox: HWND, check: HWND, manager: &RegisteredFolderManager) {
     let selected =
         selected_index(listbox).and_then(|idx| manager.get().get(idx).map(|f| f.cascade));
@@ -483,13 +492,14 @@ fn sync_cascade_check(listbox: HWND, check: HWND, manager: &RegisteredFolderMana
     }
 }
 
-/// チェックボックスの操作を選択行の `cascade` へ反映し、ラベルの印を更新する。
+/// Reflects the check box operation in the selected row's `cascade` and updates the label's mark.
 fn handle_cascade_toggle(listbox: HWND, check: HWND, manager: &RegisteredFolderManager) {
     let Some(idx) = selected_index(listbox) else {
         sync_cascade_check(listbox, check, manager);
         return;
     };
-    // `BS_AUTOCHECKBOX` は通知を送る前に自分で反転済みなので、いまの状態がそのまま新しい値。
+    // `BS_AUTOCHECKBOX` has already toggled itself before sending the notification, so the current
+    // state is the new value as it is.
     let checked =
         unsafe { SendMessageW(check, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize }
             == BST_CHECKED;
@@ -502,13 +512,13 @@ fn handle_cascade_toggle(listbox: HWND, check: HWND, manager: &RegisteredFolderM
     sync_cascade_check(listbox, check, manager);
 }
 
-/// リストボックスの現在選択インデックスを返す
+/// Returns the current selection index of the list box
 fn selected_index(listbox: HWND) -> Option<usize> {
     let idx = unsafe { SendMessageW(listbox, LB_GETCURSEL, None, None).0 };
     if idx < 0 { None } else { Some(idx as usize) }
 }
 
-/// 追加ボタン処理
+/// Handles the Add button
 fn handle_add(parent: HWND, listbox: HWND, manager: &RegisteredFolderManager) {
     if let Some(path) = DialogHelper::browse_for_folder(parent) {
         manager.add(path.clone());
@@ -522,7 +532,7 @@ fn handle_add(parent: HWND, listbox: HWND, manager: &RegisteredFolderManager) {
     }
 }
 
-/// 削除ボタン処理
+/// Handles the Delete button
 fn handle_delete(listbox: HWND, manager: &RegisteredFolderManager) {
     if let Some(idx) = selected_index(listbox) {
         let folders = manager.get();
@@ -540,7 +550,7 @@ fn handle_delete(listbox: HWND, manager: &RegisteredFolderManager) {
     }
 }
 
-/// 上移動ボタン処理
+/// Handles the Move up button
 fn handle_move_up(listbox: HWND, manager: &RegisteredFolderManager) {
     if let Some(idx) = selected_index(listbox)
         && idx > 0
@@ -553,7 +563,7 @@ fn handle_move_up(listbox: HWND, manager: &RegisteredFolderManager) {
     }
 }
 
-/// 下移動ボタン処理
+/// Handles the Move down button
 fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
     if let Some(idx) = selected_index(listbox)
         && idx + 1 < manager.get().len()

@@ -1,12 +1,13 @@
-//! 一覧の CSV/TSV エクスポート（#1366）のオプションダイアログと保存先の選択。
+//! The options dialog of the CSV/TSV export of a list (#1366) and the choice of the save location.
 //!
-//! `export-list` の配送先（`ListExportController::open`）が、この順に開く:
+//! The dispatch target of `export-list` (`ListExportController::open`) opens them in this order:
 //!
-//! 1. [`ExportListDialog`] — 形式（CSV / TSV）・BOM・列・サブフォルダーを選ぶ。
-//! 2. [`choose_export_path`] — 書き出し先を `IFileSaveDialog` で選ぶ（上書き確認は OS が出す）。
+//! 1. [`ExportListDialog`] — picks the format (CSV / TSV), the BOM, the columns and the subfolders.
+//! 2. [`choose_export_path`] — picks the destination with `IFileSaveDialog` (the OS shows the
+//!    overwrite confirmation).
 //!
-//! どちらも `DialogService` 越しに呼ばれる（テストではモックが答える）。書き出し自体は
-//! ここでは行わない——ジョブ（`ExportListJob`）が裏で走査して書く。
+//! Both are called through `DialogService` (tests answer with a mock). The export itself is not
+//! done here — the job (`ExportListJob`) scans and writes in the background.
 
 use windows::Win32::Foundation::{HWND, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
@@ -31,29 +32,32 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-/// ダイアログへ渡す、対象の素性（押した時点で確定したもの）。
+/// The description of the target handed to the dialog (fixed at the moment the command was
+/// invoked).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportDialogRequest {
-    /// 書き出す（トップレベルの）行数。
+    /// The number of (top-level) rows to export.
     pub item_count: usize,
-    /// チェックした行か（`false` は表示中の全行）。
+    /// Whether these are the checked rows (`false` means every row being shown).
     pub from_checked: bool,
-    /// 対象にフォルダーが含まれるか。含まれなければ「サブフォルダーも含める」は意味が無いので
-    /// 無効にする。
+    /// Whether the target contains folders. Without any, "Include the contents of subfolders" is
+    /// meaningless, so it is disabled.
     pub has_dirs: bool,
-    /// 「サブフォルダーも含める」を選べるか。選べないなら理由。
+    /// Whether "Include the contents of subfolders" can be chosen. If not, the reason.
     pub recursion: Recursion,
 }
 
-/// 「サブフォルダーも含める」を選べるか（フォルダーがある前提で）。
+/// Whether "Include the contents of subfolders" can be chosen (assuming there are folders).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recursion {
     Available,
-    /// 降りる先の FS を 1 行でも解決できなかった（横断集約一覧・セクション見出しの一覧）。
-    /// 解決できた分だけ降りると、一部のフォルダーだけが黙って中身抜きになる。
+    /// The file system to descend into could not be resolved for even one row (a cross-FS
+    /// aggregated listing, or a list of section headings). Descending only into what could be
+    /// resolved would silently leave the contents out of some of the folders only.
     Unresolvable,
-    /// 検索結果の一覧。行はもともと配下を再帰走査して当たったものの集まりで、フォルダーの
-    /// 配下にも当たった行が並んでいる——降りると同じ項目が 2 回出る（PR レビュー指摘）。
+    /// A list of search results. Its rows are a collection of what was hit by scanning the
+    /// contents recursively to begin with, and rows hit under a folder are lined up as well —
+    /// descending would output the same item twice (a PR review finding).
     SearchResults,
 }
 
@@ -65,14 +69,14 @@ const ID_BOM: i32 = 105;
 const ID_COLUMNS_LABEL: i32 = 106;
 const ID_RECURSIVE: i32 = 107;
 const ID_RECURSIVE_NOTE: i32 = 108;
-/// 列のチェックボックスは [`ExportColumn::ALL`] の順にこの id から振る。
+/// The column check boxes are numbered from this id in the order of [`ExportColumn::ALL`].
 const ID_COLUMN_FIRST: i32 = 120;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 const BST_CHECKED: usize = 1;
 
-// レイアウト定数（96 DPI 基準）。
+// Layout constants (relative to 96 DPI).
 const DIALOG_WIDTH: i32 = 440;
 const MARGIN_X: i32 = 16;
 const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
@@ -85,18 +89,19 @@ const RADIO_W: i32 = 90;
 const BOM_Y: i32 = FORMAT_Y + ROW_STEP;
 const COLUMNS_LABEL_Y: i32 = BOM_Y + ROW_STEP + 8;
 const COLUMNS_Y: i32 = COLUMNS_LABEL_Y + ROW_STEP;
-/// 列のチェックボックスは 2 列に並べる。
+/// The column check boxes are laid out in 2 columns.
 const COLUMN_W: i32 = CONTENT_W / 2;
 const COLUMN_ROWS: i32 = (ExportColumn::ALL.len() as i32 + 1) / 2;
 const RECURSIVE_Y: i32 = COLUMNS_Y + COLUMN_ROWS * ROW_STEP + 8;
 const RECURSIVE_NOTE_Y: i32 = RECURSIVE_Y + ROW_STEP;
-/// 注記は ja で 2 行に折り返しうるので 2 行ぶん確保する（STATIC は既定で折り返す。#967）。
+/// The note can wrap onto 2 lines in ja, so room for 2 lines is reserved (STATIC wraps by default;
+/// #967).
 const RECURSIVE_NOTE_H: i32 = ROW_H * 2;
 const BUTTON_AREA_TOP: i32 = RECURSIVE_NOTE_Y + RECURSIVE_NOTE_H + 4;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN;
 const DIALOG_HEIGHT: i32 = BUTTON_Y + BUTTON_HEIGHT + 12;
 
-/// 列 `index`（[`ExportColumn::ALL`] の位置）のチェックボックスの id。
+/// The id of the check box of column `index` (its position in [`ExportColumn::ALL`]).
 fn column_id(index: usize) -> i32 {
     ID_COLUMN_FIRST + index as i32
 }
@@ -105,7 +110,8 @@ fn column_label(column: ExportColumn) -> String {
     column.header_label()
 }
 
-/// 96 DPI 基準の配置（id と x, y, w, h）。ボタンは右寄せなので別扱い。
+/// The placements relative to 96 DPI (the id and x, y, w, h). The buttons are right-aligned, so
+/// they are handled separately.
 fn placements() -> Vec<(i32, (i32, i32, i32, i32))> {
     let mut places = vec![
         (ID_TARGET, (MARGIN_X, TARGET_Y, CONTENT_W, ROW_H)),
@@ -164,7 +170,8 @@ fn all_control_ids() -> Vec<i32> {
     ids
 }
 
-/// チェックボックス / ラジオの実状態を読む（オートチェックは通知の時点で反転済み）。
+/// Reads the real state of a check box / radio button (an auto-check has already toggled by the
+/// time of the notification).
 fn is_checked(window: HWND, ctrl_id: i32) -> bool {
     unsafe {
         GetDlgItem(Some(window), ctrl_id)
@@ -194,9 +201,10 @@ fn set_enabled(window: HWND, ctrl_id: i32, enabled: bool) {
     }
 }
 
-/// 「サブフォルダーも含める」を無効にする理由。有効なら `None`。
+/// The reason "Include the contents of subfolders" is disabled. `None` if it is enabled.
 ///
-/// フォルダーが無いときは理由を出さない（選べないのは自明で、注記が雑音になる）。
+/// No reason is shown when there are no folders (that it cannot be chosen is self-evident, and the
+/// note would be noise).
 fn recursion_note(request: &ExportDialogRequest) -> Option<String> {
     if !request.has_dirs {
         return None;
@@ -208,7 +216,7 @@ fn recursion_note(request: &ExportDialogRequest) -> Option<String> {
     }
 }
 
-/// 「サブフォルダーも含める」を選べるか。
+/// Whether "Include the contents of subfolders" can be chosen.
 fn can_recurse(request: &ExportDialogRequest) -> bool {
     request.has_dirs && request.recursion == Recursion::Available
 }
@@ -216,7 +224,7 @@ fn can_recurse(request: &ExportDialogRequest) -> bool {
 struct DialogState {
     request: ExportDialogRequest,
     initial: ExportOptions,
-    /// OK で確定した設定。キャンセル・閉じるでは `None` のまま。
+    /// The settings confirmed with OK. They stay `None` on cancel or close.
     result: Option<ExportOptions>,
     h_font: HFONT,
     owned_font: Option<HFONT>,
@@ -224,7 +232,8 @@ struct DialogState {
 }
 
 impl DialogState {
-    /// 画面の状態から設定を読み出す。列は [`ExportColumn::ALL`] の順。
+    /// Reads the settings from the state of the screen. The columns are in the order of
+    /// [`ExportColumn::ALL`].
     fn read_options(window: HWND) -> ExportOptions {
         let columns = ExportColumn::ALL
             .iter()
@@ -244,7 +253,7 @@ impl DialogState {
         }
     }
 
-    /// 列が 1 つも選ばれていなければ OK を押せなくする（見出しだけの空のファイルになる）。
+    /// Disables OK when no column is selected (the file would be empty apart from the heading).
     fn update_ok(window: HWND) {
         let any = (0..ExportColumn::ALL.len()).any(|index| is_checked(window, column_id(index)));
         set_enabled(window, ID_OK, any);
@@ -375,7 +384,8 @@ impl DialogHandler for DialogState {
 
         DialogHelper::apply_font_to_controls(window, &all_control_ids(), self.h_font);
 
-        // 初期状態。`BM_SETCHECK` はラジオを排他にしないので、2 つとも明示的に置く。
+        // Initial state. `BM_SETCHECK` does not make radio buttons exclusive, so both are set
+        // explicitly.
         let initial = self.initial.clone();
         set_checked(window, ID_CSV, initial.format == ExportFormat::Csv);
         set_checked(window, ID_TSV, initial.format == ExportFormat::Tsv);
@@ -391,11 +401,13 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
-        // id を見てから閉じる（#2240 で id を見ずに閉じる既存ダイアログが露見した反省）。
+        // Look at the id before closing (a lesson from #2240, which exposed an existing dialog
+        // that closed without looking at the id).
         match id {
             ID_OK => {
                 let mut options = Self::read_options(window);
-                // 無効にしたチェックが残っていても降りない（初期値で立てない作りだが念のため）。
+                // Do not descend even if a disabled check is left set (the initial value is built
+                // not to set it, but just in case).
                 options.recursive &= can_recurse(&self.request);
                 if options.columns.is_empty() {
                     return LRESULT(0);
@@ -415,7 +427,7 @@ impl DialogHandler for DialogState {
     }
 
     fn on_destroy(&mut self, _window: HWND) -> LRESULT {
-        // DPI 変更で作ったフォントの後始末（`show` が消すのは最初のフォントだけ）。
+        // Cleanup of the font created on a DPI change (`show` deletes only the first font).
         if let Some(font) = self.owned_font.take() {
             unsafe {
                 let _ = DeleteObject(font.into());
@@ -494,9 +506,10 @@ impl ExportListDialog {
         Self { parent }
     }
 
-    /// 書き出しの設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the export settings. `None` means abort (cancel or close).
     ///
-    /// `initial` を初期状態にする（呼び出し側は既定値を渡す——設定は保存しない）。
+    /// `initial` is used as the initial state (the caller passes the defaults — the settings are
+    /// not saved).
     pub fn show(
         &self,
         request: &ExportDialogRequest,
@@ -571,7 +584,7 @@ impl ExportListDialog {
     }
 }
 
-/// 形式ごとの拡張子（先頭のドットなし）。
+/// The extension of each format (without the leading dot).
 pub fn extension_for(format: ExportFormat) -> &'static str {
     match format {
         ExportFormat::Csv => "csv",
@@ -579,8 +592,9 @@ pub fn extension_for(format: ExportFormat) -> &'static str {
     }
 }
 
-/// 保存ダイアログの既定のファイル名。日付入りの ASCII 固定（世代を並べたときに順序が見え、
-/// 翻訳して分岐させる価値が無い——設定の書き出し `nextfiler-settings-YYYYMMDD.zip` と同じ判断）。
+/// The default file name of the save dialog. It is fixed ASCII with a date (the order is visible
+/// when generations are lined up, and translating it and branching on the language is not worth
+/// it — the same decision as the settings export `nextfiler-settings-YYYYMMDD.zip`).
 pub fn default_file_name(format: ExportFormat, now: chrono::DateTime<chrono::Local>) -> String {
     format!(
         "filelist-{}.{}",
@@ -589,11 +603,11 @@ pub fn default_file_name(format: ExportFormat, now: chrono::DateTime<chrono::Loc
     )
 }
 
-/// 書き出し先を `IFileSaveDialog` で選ばせる。キャンセルは `None`。
+/// Lets the user pick the export destination with `IFileSaveDialog`. Cancel gives `None`.
 ///
-/// 既存ファイルを選んだときの上書き確認は OS が出す（`FileSaveDialog` の既定
-/// `FOS_OVERWRITEPROMPT`）。ファイルシステム上のパスしか返さない（`SIGDN_FILESYSPATH`）——
-/// 書き出しはローカルの `std::fs` で行うため。
+/// The overwrite confirmation when an existing file is chosen is shown by the OS (the default
+/// `FOS_OVERWRITEPROMPT` of `FileSaveDialog`). Only a path on the file system is returned
+/// (`SIGDN_FILESYSPATH`) — because the export is written with the local `std::fs`.
 pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf> {
     let (label, spec) = match format {
         ExportFormat::Csv => (crate::fl!("export-list-filter-csv"), "*.csv"),
@@ -611,22 +625,23 @@ pub fn choose_export_path(parent: HWND, format: ExportFormat) -> Option<PathBuf>
     )
 }
 
-/// [`choose_save_path`] に渡す保存ダイアログの中身。
+/// The contents of the save dialog handed to [`choose_save_path`].
 pub struct SaveFileSpec<'a> {
     pub title: &'a str,
-    /// ファイルの種類の表示名（「CSV ファイル」など）。
+    /// The display name of the file type (such as "CSV files").
     pub filter_label: &'a str,
-    /// ファイルの種類のパターン（`*.csv`）。
+    /// The pattern of the file type (`*.csv`).
     pub filter_spec: &'a str,
-    /// 拡張子を省いて入力されたときに補う拡張子（ドット無し）。
+    /// The extension to supply when the name is typed without an extension (without the dot).
     pub extension: &'a str,
     pub default_name: &'a str,
 }
 
-/// 保存先を `IFileSaveDialog` で選ばせる。キャンセルは `None`。
+/// Lets the user pick the save location with `IFileSaveDialog`. Cancel gives `None`.
 ///
-/// 一覧エクスポート（#1366）と操作ログのエクスポート（#1449）が共有する。上書き確認と
-/// 実パスへの制限は [`choose_export_path`] の doc のとおり。
+/// Shared by the list export (#1366) and the operation log export (#1449). The overwrite
+/// confirmation and the restriction to real paths are as described in the doc of
+/// [`choose_export_path`].
 pub fn choose_save_path(parent: HWND, spec: &SaveFileSpec<'_>) -> Option<PathBuf> {
     use crate::infrastructure::com_scope::ComScope;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -637,8 +652,8 @@ pub fn choose_save_path(parent: HWND, spec: &SaveFileSpec<'_>) -> Option<PathBuf
     use windows::core::PCWSTR;
 
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    // `SetFileTypes` / `SetTitle` / `SetFileName` は文字列を借用するだけなので、`Show` を
-    // 抜けるまで生存させる。
+    // `SetFileTypes` / `SetTitle` / `SetFileName` only borrow the strings, so keep them alive
+    // until `Show` returns.
     let label = wide(spec.filter_label);
     let pattern = wide(spec.filter_spec);
     let extension = wide(spec.extension);
@@ -654,14 +669,15 @@ pub fn choose_save_path(parent: HWND, spec: &SaveFileSpec<'_>) -> Option<PathBuf
         (|| -> Option<PathBuf> {
             let dialog: IFileSaveDialog =
                 CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            // 実パスの無い場所（ライブラリ・ネットワークの仮想フォルダー等）は選ばせない。
-            // 選べてしまうと `SIGDN_FILESYSPATH` が失敗し、黙ってキャンセル扱いになる。
+            // Do not let the user choose a place without a real path (a library, a virtual
+            // network folder, and so on). If it could be chosen, `SIGDN_FILESYSPATH` would fail
+            // and it would silently be treated as a cancel.
             if let Ok(options) = dialog.GetOptions() {
                 let _ = dialog.SetOptions(options | FOS_FORCEFILESYSTEM);
             }
             let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
             let _ = dialog.SetFileTypes(&filters);
-            // 拡張子を省いて入力されたときに補う。
+            // Supply the extension when the name is typed without one.
             let _ = dialog.SetDefaultExtension(PCWSTR(extension.as_ptr()));
             let _ = dialog.SetFileName(PCWSTR(default_name.as_ptr()));
             dialog.Show(Some(parent)).ok()?;
@@ -687,21 +703,22 @@ mod tests {
         }
     }
 
-    /// 注記は「フォルダーがあるのに降りられない」ときだけ出て、理由ごとに文言が違う。
-    /// フォルダーが無いときに出すと、選べない理由を取り違える（降りる先が無いのであって
-    /// 手段が無いのではない）。
+    /// The note appears only when "there are folders but they cannot be descended into", and its
+    /// wording differs per reason. Showing it when there are no folders would mislead about the
+    /// reason it cannot be chosen (there is nothing to descend into; it is not that the means is
+    /// missing).
     #[test]
     fn recursion_note_only_when_dirs_exist_but_cannot_descend() {
         let unresolvable = recursion_note(&request(true, Recursion::Unresolvable));
         let search = recursion_note(&request(true, Recursion::SearchResults));
         assert!(unresolvable.is_some());
         assert!(search.is_some());
-        assert_ne!(unresolvable, search, "理由ごとに文言を分けるべき");
+        assert_ne!(unresolvable, search, "the wording should differ per reason");
         assert!(recursion_note(&request(true, Recursion::Available)).is_none());
         assert!(recursion_note(&request(false, Recursion::Unresolvable)).is_none());
     }
 
-    /// 再帰を選べるのはフォルダーがあり、かつ降りられるときだけ。
+    /// Recursion can be chosen only when there are folders and they can be descended into.
     #[test]
     fn recursion_is_selectable_only_when_available_with_folders() {
         assert!(can_recurse(&request(true, Recursion::Available)));
@@ -710,24 +727,26 @@ mod tests {
         assert!(!can_recurse(&request(true, Recursion::SearchResults)));
     }
 
-    /// 列のチェックボックスは id が重ならず、他の部品の id とも衝突しない。
+    /// The ids of the column check boxes do not overlap each other or collide with the ids of the
+    /// other parts.
     #[test]
     fn control_ids_are_unique() {
         let ids = all_control_ids();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), ids.len(), "id が重複している: {ids:?}");
+        assert_eq!(sorted.len(), ids.len(), "duplicate ids: {ids:?}");
     }
 
-    /// 既定のファイル名は形式どおりの拡張子で終わる（保存ダイアログのフィルターと揃う）。
+    /// The default file name ends with the extension of the format (it matches the filter of the
+    /// save dialog).
     #[test]
     fn default_file_name_uses_format_extension() {
         use chrono::TimeZone;
         let now = chrono::Local
             .with_ymd_and_hms(2026, 9, 25, 13, 4, 5)
             .single()
-            .expect("曖昧でない時刻");
+            .expect("an unambiguous local time");
         assert_eq!(
             default_file_name(ExportFormat::Csv, now),
             "filelist-20260925-130405.csv"

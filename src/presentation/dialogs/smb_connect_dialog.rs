@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
-/// BST_CHECKED: チェックされた状態
+/// BST_CHECKED: the checked state
 const BST_CHECKED: isize = 1;
 use windows::core::w;
 
@@ -26,7 +26,7 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
-// コントロールID
+// Control IDs
 const ID_SERVER_LABEL: i32 = 101;
 const ID_SERVER_EDIT: i32 = 102;
 const ID_SHARE_LABEL: i32 = 103;
@@ -42,12 +42,12 @@ const ID_SAVE_CREDS: i32 = 112;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const MARGIN_LEFT: i32 = 20;
-const MARGIN_LEFT_CRED: i32 = 40; // 認証情報ラベルのインデント
+const MARGIN_LEFT_CRED: i32 = 40; // The indent of the credentials labels
 const LABEL_WIDTH: i32 = 100;
 const EDIT_X: i32 = 130;
-const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X; // 258: エディット右端 = ボタン右端
+const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X; // 258: edit right edge = button right edge
 const EDIT_HEIGHT: i32 = 22;
 const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT; // 368
 const SERVER_Y: i32 = 20;
@@ -81,21 +81,24 @@ const ALL_CONTROL_IDS: [i32; 14] = [
 pub use crate::application::smb_connection_service::SmbConnectResult;
 use crate::domain::connection_profile::ConnectionProfile;
 
-/// 接続ダイアログへ渡す初期値。パスワードは持たない（再入力させる）。
+/// The initial values passed to the connection dialog. It holds no password (the user is made to
+/// enter it again).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SmbConnectInitial {
     pub server: String,
     pub share: String,
     pub username: Option<String>,
     pub domain: Option<String>,
-    /// 「資格情報を保存する」の初期チェック。利用者が保存を選んでいた接続を、再入力のついでに
-    /// 既定値で「保存しない」へ黙って変えないため（保存しない接続は古い資格情報が消える, #2480）。
+    /// The initial check of "Save credentials". So that a connection for which the user had chosen
+    /// to save is not silently changed to "do not save" by the default while re-entering (the old
+    /// credentials of a connection that is not saved are erased; #2480).
     pub save_credentials: bool,
 }
 
 impl SmbConnectInitial {
-    /// 保存済みプロファイルから初期値を組む（［再接続］が認証で失敗した後の再入力用）。
-    /// `has_saved_credential` はその接続先に資格情報が保存されているか。
+    /// Builds the initial values from a saved profile (for re-entry after [Reconnect] failed with
+    /// authentication). `has_saved_credential` is whether credentials are saved for that
+    /// destination.
     pub fn from_profile(p: &ConnectionProfile, has_saved_credential: bool) -> Self {
         Self {
             server: p.host.clone(),
@@ -106,7 +109,8 @@ impl SmbConnectInitial {
         }
     }
 
-    /// 直前の入力結果から初期値を組む（認証失敗後の再入力用）。
+    /// Builds the initial values from the previous input result (for re-entry after an
+    /// authentication failure).
     pub fn from_result(r: &SmbConnectResult) -> Self {
         let (username, domain) = match &r.credential {
             Some(Credential::UsernamePassword {
@@ -123,12 +127,15 @@ impl SmbConnectInitial {
         }
     }
 
-    /// ダイアログから送った接続が `e` で失敗したとき、ダイアログを開き直すならその初期値
-    /// （書き換えた server / share と username / domain・「保存する」を引き継ぐ）。`None` なら閉じる。
+    /// When a connection sent from the dialog failed with `e`, the initial values if the dialog is
+    /// to be reopened (the edited server / share, username / domain and "Save credentials" are
+    /// carried over). If `None`, the dialog closes.
     ///
-    /// 分類は UNC の自動接続と同じ [`needs_connect_dialog`]（認証系に加え 67 / 1244 / 31, #2503）。
-    /// ダイアログから送った入力は利用者がその場で直せるので、共有名の誤りでも開き直す。
-    /// 保存済みの接続先への［再接続］ボタンそのものの失敗は、ここでなく `is_smb_auth_failure` で分ける。
+    /// The classification is the same [`needs_connect_dialog`] as for the automatic connection of
+    /// a UNC path (in addition to the authentication errors, 67 / 1244 / 31; #2503). The input sent
+    /// from the dialog can be fixed by the user on the spot, so it reopens even for a wrong share
+    /// name. The failure of the [Reconnect] button itself for a saved destination is classified not
+    /// here but by `is_smb_auth_failure`.
     ///
     /// [`needs_connect_dialog`]: crate::application::smb_connection_service::needs_connect_dialog
     pub fn retry_after(e: &AppError, r: &SmbConnectResult) -> Option<Self> {
@@ -147,12 +154,13 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // ES_AUTOHSCROLL: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（Win32 既定）。
-        // サーバー名や共有名、ユーザー名は表示幅より長くなりうるため必須（#985）。
+        // ES_AUTOHSCROLL: without it a single-line EDIT discards key input at the right edge of the
+        // visible width (the Win32 default). Required because a server name, a share name or a
+        // user name can be longer than the visible width (#985).
         let edit_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let checkbox_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
 
-        // サーバー行
+        // The server row
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("smb-connect-dialog-server"))
             .rect(MARGIN_LEFT, SERVER_Y + 2, LABEL_WIDTH, 20)
@@ -166,7 +174,7 @@ impl DialogState {
             .id(ID_SERVER_EDIT)
             .build()?;
 
-        // 共有名行
+        // The share name row
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("smb-connect-dialog-share"))
             .rect(MARGIN_LEFT, SHARE_Y + 2, LABEL_WIDTH, 20)
@@ -180,7 +188,7 @@ impl DialogState {
             .id(ID_SHARE_EDIT)
             .build()?;
 
-        // 「認証情報を指定する」チェックボックス
+        // The "Specify credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("smb-connect-dialog-use-credentials"))
@@ -189,7 +197,7 @@ impl DialogState {
             .id(ID_USE_CREDS)
             .build()?;
 
-        // 認証情報フィールド — 初期状態は無効
+        // The credentials fields — disabled in the initial state
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("smb-connect-dialog-username"))
             .rect(MARGIN_LEFT_CRED, USER_Y + 2, 80, 20)
@@ -229,7 +237,7 @@ impl DialogState {
             .id(ID_DOMAIN_EDIT)
             .build()?;
 
-        // 「認証情報を保存する」チェックボックス
+        // The "Save credentials" check box
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("smb-connect-dialog-save-credentials"))
@@ -238,7 +246,7 @@ impl DialogState {
             .id(ID_SAVE_CREDS)
             .build()?;
 
-        // 接続ボタン / キャンセルボタン（右端マージン 12px に揃える）
+        // The Connect button / Cancel button (aligned to the right margin of 12px)
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
 
@@ -253,17 +261,18 @@ impl DialogState {
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
             .text(&crate::fl!("common-cancel"))
-            // ボタン帯の 2 個目。矢印キーで隣のボタンへ移れる Win32 の作法を残す（#1697）。
+            // The second one of the button band. Keeps the Win32 convention that arrow keys move to
+            // the neighboring button (#1697).
             .group_member(GroupMember::Button)
             .style(WS_CHILD | WS_VISIBLE)
             .rect_raw(x_cancel, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
             .id(ID_CANCEL_BTN)
             .build()?;
 
-        // フォント適用
+        // Apply the font
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
 
-        // 認証フィールドを初期無効化
+        // Initially disable the credentials fields
         Self::set_cred_fields_enabled(window, false);
 
         Ok(())
@@ -368,7 +377,7 @@ impl DialogState {
     }
 }
 
-/// ダイアログの各欄の生の入力。
+/// The raw input of each field of the dialog.
 struct SmbConnectInput {
     server: String,
     share: String,
@@ -379,7 +388,7 @@ struct SmbConnectInput {
     save_creds: bool,
 }
 
-/// 入力が足りない欄（判定の順に並べる）。
+/// A field whose input is missing (listed in the order of the checks).
 #[derive(Debug, PartialEq, Eq)]
 enum SmbConnectField {
     Server,
@@ -388,12 +397,17 @@ enum SmbConnectField {
     Password,
 }
 
-/// 入力を検証して接続結果を組む。空の欄があればその欄を返す。
+/// Validates the input and builds the connection result. If a field is empty, that field is
+/// returned.
 ///
-/// server / share / username / domain は前後の空白（タブ・全角空白を含む）を落とした値を入れる。
-/// 残すと UNC・`connections/smb.json` のプロファイル・資格情報の .dat のキー・接続後の移動先の判定
-/// （`smb_connect_target`）へ空白ごと流れ、同じ共有が別の接続先になる（#2506。アドレスバーで
-/// 場所として解決する値の前後の空白を落とす #1894 と揃える）。password は空白も文字の一部なので落とさない。
+/// server / share / username / domain take the value with leading and trailing whitespace
+/// (including tabs and full-width spaces) removed. If it were kept, the whitespace would flow as
+/// it is into the UNC path, the profile of `connections/smb.json`, the key of the credentials
+/// .dat and the decision of the destination to navigate to after connecting
+/// (`smb_connect_target`), and the same share would become a different destination (#2506;
+/// aligned with #1894, which drops the leading and trailing whitespace of a value resolved as a
+/// location in the address bar). password keeps its whitespace, because whitespace is part of the
+/// characters.
 fn collect_result(input: SmbConnectInput) -> Result<SmbConnectResult, SmbConnectField> {
     let server = input.server.trim();
     if server.is_empty() {
@@ -441,15 +455,16 @@ impl DialogHandler for DialogState {
             DialogHelper::restore_parent_and_close(window);
             return LRESULT(0);
         }
-        // 初期値をエディットコントロールに設定する
+        // Set the initial values in the edit controls
         if !self.initial.server.is_empty() {
             Self::set_edit_text(window, ID_SERVER_EDIT, &self.initial.server);
         }
         if !self.initial.share.is_empty() {
             Self::set_edit_text(window, ID_SHARE_EDIT, &self.initial.share);
         }
-        // username があれば認証情報欄を開いて埋め、パスワードへフォーカスする。
-        // パスワードは常に空で再入力させる。「保存する」は初期値（保存済みだったか）に従う。
+        // If there is a username, open and fill the credentials fields and focus the password.
+        // The password is always empty so that it is entered again. "Save credentials" follows the
+        // initial value (whether it had been saved).
         if let Some(username) = &self.initial.username {
             let mut checks = vec![ID_USE_CREDS];
             if self.initial.save_credentials {
@@ -503,7 +518,7 @@ impl DialogHandler for DialogState {
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
         self.dpi = new_dpi;
 
-        // フォントを新しい DPI 用に再生成して適用する
+        // Recreate the font for the new DPI and apply it
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -513,7 +528,7 @@ impl DialogHandler for DialogState {
             }
         }
 
-        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        // Move the window to the size and position recommended by Windows
         unsafe {
             let _ = SetWindowPos(
                 window,
@@ -526,7 +541,7 @@ impl DialogHandler for DialogState {
             );
         }
 
-        // 全子コントロールを新しい DPI に合わせて再配置する
+        // Rearrange all child controls to fit the new DPI
         let dpi = new_dpi;
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
@@ -572,7 +587,7 @@ impl DialogHandler for DialogState {
                     );
                 }
             }
-            // ボタンは calc_right_aligned_buttons の値を使う
+            // The buttons use the values of calc_right_aligned_buttons
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_CONNECT) {
                 let _ = SetWindowPos(
                     ctrl,
@@ -624,16 +639,17 @@ impl DialogHandler for DialogState {
 pub struct SmbConnectDialog;
 
 impl SmbConnectDialog {
-    /// モーダルダイアログを表示する。
-    /// OKが押されて検証に成功すれば `Some(result)`、それ以外は `None`。
-    /// `initial` の各フィールドが対応する入力欄の初期値になる。`username` が `Some` なら
-    /// 認証情報欄を開いて埋め、パスワード欄へフォーカスする（パスワードは常に空）。
+    /// Shows the modal dialog.
+    /// `Some(result)` if OK is pressed and the validation succeeds, `None` otherwise.
+    /// Each field of `initial` becomes the initial value of the corresponding input field. If
+    /// `username` is `Some`, the credentials fields are opened and filled and the focus goes to
+    /// the password field (the password is always empty).
     pub fn show(
         parent: HWND,
         h_font: HFONT,
         initial: &SmbConnectInitial,
     ) -> Option<SmbConnectResult> {
-        // 親ウィンドウのDPIを取得し、コントロールとウィンドウサイズをスケーリングする
+        // Get the DPI of the parent window and scale the controls and the window size
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
 
@@ -694,7 +710,8 @@ mod tests {
         }
     }
 
-    /// プロファイルの server / share / username / domain をそのまま写す。資格情報なしなら None
+    /// Copies the server / share / username / domain of the profile as they are. None if there are
+    /// no credentials
     #[test]
     fn smb_connect_initial_from_profile_copies_identity() {
         let got = SmbConnectInitial::from_profile(&profile(Some("alice"), Some("CORP")), true);
@@ -717,7 +734,8 @@ mod tests {
         assert_eq!(anon.share, "share");
     }
 
-    /// 入力結果からは認証情報の username / domain と「保存する」を引き継ぐ（パスワードは持たない）
+    /// From the input result, the username / domain of the credentials and "Save credentials" are
+    /// carried over (it holds no password)
     #[test]
     fn smb_connect_initial_from_result_copies_username_and_domain() {
         let r = SmbConnectResult {
@@ -752,7 +770,7 @@ mod tests {
         }
     }
 
-    /// 書き換えた後の入力（最初に渡された値ではない）
+    /// The input after editing (not the value that was passed first)
     fn edited_result() -> SmbConnectResult {
         SmbConnectResult {
             server: "srv2".into(),
@@ -766,8 +784,9 @@ mod tests {
         }
     }
 
-    /// retry_after(): 認証系に加え共有名の誤り（67 / 1244）と直前の失敗の残り（31）でも開き直し、
-    /// 初期値は書き換えた後の入力（#2503）
+    /// retry_after(): reopens also for a wrong share name (67 / 1244) and the remainder of the
+    /// previous failure (31), in addition to the authentication errors, and the initial values
+    /// are the input after editing (#2503)
     #[test]
     fn retry_after_reopens_on_dialog_failures_with_edited_input() {
         let r = edited_result();
@@ -803,7 +822,8 @@ mod tests {
         }
     }
 
-    /// collect_result(): server / share / username / domain の前後の空白（タブ・全角空白を含む）を落とす（#2506）
+    /// collect_result(): drops the leading and trailing whitespace (including tabs and full-width
+    /// spaces) of server / share / username / domain (#2506)
     #[test]
     fn collect_result_trims_server_share_username_domain() {
         let got = collect_result(SmbConnectInput {
@@ -827,7 +847,8 @@ mod tests {
         assert!(got.save_credentials);
     }
 
-    /// collect_result(): password の空白は文字の一部なので落とさない
+    /// collect_result(): the whitespace of password is part of the characters, so it is not
+    /// dropped
     #[test]
     fn collect_result_keeps_password_whitespace() {
         let got = collect_result(SmbConnectInput {
@@ -841,7 +862,7 @@ mod tests {
         assert_eq!(password, " pa ss ");
     }
 
-    /// collect_result(): 空白だけの domain は指定なし
+    /// collect_result(): a whitespace-only domain means none specified
     #[test]
     fn collect_result_blank_domain_is_none() {
         let got = collect_result(SmbConnectInput {
@@ -855,7 +876,8 @@ mod tests {
         assert_eq!(domain, None);
     }
 
-    /// collect_result(): 空白だけの server / share / username と空の password は、その欄を返す（上の欄から順に判定）
+    /// collect_result(): a whitespace-only server / share / username and an empty password return
+    /// that field (checked in order from the top field)
     #[test]
     fn collect_result_rejects_blank_fields_in_order() {
         let all_blank = SmbConnectInput {
@@ -900,7 +922,8 @@ mod tests {
         }
     }
 
-    /// collect_result(): 資格情報を使わないなら認証欄は見ず、資格情報なし・保存しない
+    /// collect_result(): if credentials are not used, the authentication fields are not looked at,
+    /// and there are no credentials and nothing is saved
     #[test]
     fn collect_result_without_creds_ignores_cred_fields() {
         let got = collect_result(SmbConnectInput {
@@ -915,7 +938,8 @@ mod tests {
         assert!(!got.save_credentials);
     }
 
-    /// retry_after(): 到達不能・タイムアウト等、入力を直しても変わらない失敗では閉じる
+    /// retry_after(): for a failure that does not change even if the input is fixed, such as
+    /// unreachable or a timeout, the dialog closes
     #[test]
     fn retry_after_closes_on_other_failures() {
         let r = edited_result();

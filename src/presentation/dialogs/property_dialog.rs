@@ -20,16 +20,17 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
-// 3 状態チェックボックスの状態値（BM_GETCHECK / BM_SETCHECK）。
+// The state values of a three-state check box (BM_GETCHECK / BM_SETCHECK).
 const BST_UNCHECKED: usize = 0;
 const BST_CHECKED: usize = 1;
 const BST_INDETERMINATE: usize = 2;
 
-/// 一括属性変更ダイアログの結果（#939）。
+/// The result of the bulk attribute change dialog (#939).
 ///
-/// 3 状態チェックボックスの各属性ビットを、付与する集合（`set_mask`）と解除する集合
-/// （`clear_mask`）に振り分けたもの。中間状態（変更しない）の属性はどちらのマスクにも含まれない。
-/// 呼び出し側は各対象の現在属性 `a` に対し `(a | set_mask) & !clear_mask` を新属性として適用する。
+/// Each attribute bit of the three-state check boxes, sorted into the set to apply (`set_mask`)
+/// and the set to clear (`clear_mask`). An attribute in the indeterminate state (leave unchanged)
+/// is in neither mask. For the current attributes `a` of each target, the caller applies
+/// `(a | set_mask) & !clear_mask` as the new attributes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AttributeChange {
     pub set_mask: u32,
@@ -37,18 +38,20 @@ pub struct AttributeChange {
 }
 
 impl AttributeChange {
-    /// 変更が 1 つも指定されていない（全属性が「変更しない」）か。
+    /// Whether no change at all is specified (every attribute is "leave unchanged").
     pub fn is_empty(&self) -> bool {
         self.set_mask == 0 && self.clear_mask == 0
     }
 
-    /// 圧縮と暗号化の排他を揃える（#1464）。
+    /// Aligns the mutual exclusion of compression and encryption (#1464).
     ///
-    /// NTFS では両者を同時に付けられないので、片方を付与するならもう片方は**解除**にする。
-    /// 「変更しない」のまま残すと、既に暗号化されている項目へ圧縮を付けた新属性が `C | E` になり、
-    /// FS 側（`ntfs_attributes::plan_steps`）がその項目を拒否する。ダイアログの表示も同じ規則で
-    /// 連動させているが、結果はこの関数を通したものだけを返す（表示の連動に頼らない）。
-    /// 両方を付与する指定は表示上作れないが、来たら暗号化を優先する（圧縮側を解除へ倒す）。
+    /// NTFS cannot apply both at the same time, so when one is set the other is made **clear**.
+    /// If it were left as "leave unchanged", the new attributes for an item that is already
+    /// encrypted and gets compression would be `C | E`, and the FS side
+    /// (`ntfs_attributes::plan_steps`) would refuse that item. The dialog's display is linked by
+    /// the same rule, but only a result that has passed through this function is returned (it does
+    /// not rely on the display link). A specification that sets both cannot be made on the
+    /// display, but if one arrives, encryption wins (the compression side is forced to clear).
     pub fn exclusive(mut self) -> Self {
         let c = FILE_ATTRIBUTE_COMPRESSED.0;
         let e = FILE_ATTRIBUTE_ENCRYPTED.0;
@@ -62,7 +65,7 @@ impl AttributeChange {
     }
 }
 
-// レイアウト定数（96 DPI 基準）
+// Layout constants (based on 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 304;
 const MARGIN_LEFT: i32 = 20;
 const CHECKBOX_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_LEFT - 12;
@@ -82,8 +85,8 @@ const ID_CHK_NOT_INDEXED: i32 = 105;
 const ID_CHK_COMPRESSED: i32 = 106;
 const ID_CHK_ENCRYPTED: i32 = 107;
 
-/// 並び順（上から）。位置は [`checkbox_y`] が添字から決めるので、作成と DPI 変更の配置が
-/// 別々の表を持たない。
+/// The order (from the top). The position is decided from the index by [`checkbox_y`], so the
+/// layout at creation and at a DPI change do not keep separate tables.
 const CHECKBOX_IDS: [i32; 7] = [
     ID_CHK_READONLY,
     ID_CHK_HIDDEN,
@@ -94,12 +97,12 @@ const CHECKBOX_IDS: [i32; 7] = [
     ID_CHK_ENCRYPTED,
 ];
 
-/// `CHECKBOX_IDS[index]` の上端（96 DPI 基準）。
+/// The top edge of `CHECKBOX_IDS[index]` (based on 96 DPI).
 const fn checkbox_y(index: usize) -> i32 {
     CHECKBOX_Y0 + CHECKBOX_SPACING * index as i32
 }
 
-/// 各チェックボックスが担う属性ビット。
+/// The attribute bit each check box is responsible for.
 fn attr_of(id: i32) -> u32 {
     match id {
         ID_CHK_READONLY => FILE_ATTRIBUTE_READONLY.0,
@@ -112,7 +115,7 @@ fn attr_of(id: i32) -> u32 {
     }
 }
 
-/// 圧縮と暗号化の相方（排他の連動用, #1464）。それ以外は `None`。
+/// The partner of compression and encryption (for the exclusion link, #1464). `None` for the rest.
 fn exclusive_partner(id: i32) -> Option<i32> {
     match id {
         ID_CHK_COMPRESSED => Some(ID_CHK_ENCRYPTED),
@@ -121,24 +124,30 @@ fn exclusive_partner(id: i32) -> Option<i32> {
     }
 }
 
-/// 圧縮・暗号化の連動で、相方を「解除」へ倒したときの控え（#1464）。
+/// The held value for when the link of compression and encryption forced the partner to "clear"
+/// (#1464).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForcedPartner {
-    /// 倒した側（相方）の ID。
+    /// The ID of the forced side (the partner).
     id: i32,
-    /// 倒す前の状態（`BST_*`）。
+    /// The state before it was forced (`BST_*`).
     previous: usize,
 }
 
-/// 圧縮・暗号化のどちらか（`id`）がクリックされた直後の連動を決める（純粋関数, #1464）。
+/// Decides the link right after either compression or encryption (`id`) is clicked (a pure
+/// function, #1464).
 ///
-/// - `id` が「付与」になったら、相方を「解除」へ倒し、倒す前の状態を控える。
-/// - `id` が「付与」でなくなったら、自分が倒した相方を控えの状態へ**戻す**。戻さないと、圧縮を
-///   一度付与して取りやめただけで暗号化が「解除」のまま残り、OK で暗号化済みの項目を復号する
-///   ——利用者は暗号化に触っていない。
-/// - 倒された側を利用者が自分で触ったら、控えは捨てる（以後はその選択が優先）。
+/// - When `id` becomes "set", the partner is forced to "clear" and the state before it was forced
+///   is held.
+/// - When `id` stops being "set", the partner this side forced is **restored** to the held state.
+///   If it were not restored, merely setting compression once and then backing out would leave
+///   encryption at "clear", and OK would decrypt an already encrypted item — although the user
+///   never touched encryption.
+/// - If the user touches the forced side themselves, the held value is dropped (that choice wins
+///   from then on).
 ///
-/// 戻り値は `(新しい控え, 相方へ設定する状態)`。相方を変えないなら後者は `None`。
+/// Returns `(the new held value, the state to set on the partner)`. The latter is `None` when the
+/// partner is not changed.
 fn exclusive_transition(
     forced: Option<ForcedPartner>,
     id: i32,
@@ -149,7 +158,8 @@ fn exclusive_transition(
     let forced = forced.filter(|f| f.id != id);
     if id_state == BST_CHECKED {
         let previous = match forced {
-            // 既に倒してある相方の控えは、最初に倒す前の状態のまま引き継ぐ。
+            // The held value of a partner that is already forced is carried over as the state
+            // before it was first forced.
             Some(f) if f.id == partner => f.previous,
             _ => partner_state,
         };
@@ -189,15 +199,17 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
-    /// 圧縮・暗号化の連動で倒した相方の控え（[`exclusive_transition`]）。
+    /// The held value of the partner forced by the compression / encryption link
+    /// ([`exclusive_transition`]).
     forced: Option<ForcedPartner>,
 }
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
         for (index, id) in CHECKBOX_IDS.iter().enumerate() {
-            // 3 状態チェックボックス（付与/解除/変更しない）。複数選択の一括変更では、初期状態を
-            // 中間（変更しない）にして「触った属性だけ変える」挙動にする（#939）。
+            // Three-state check boxes (set / clear / leave unchanged). For a bulk change of several
+            // selected items, the initial state is indeterminate (leave unchanged), so that only
+            // the attributes the user touched are changed (#939).
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(&label_of(*id))
@@ -212,7 +224,7 @@ impl DialogState {
                 .build()?;
         }
 
-        // OK/Cancel ボタン（右揃え）
+        // OK/Cancel buttons (right-aligned)
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         let (x_ok, x_cancel) = (btn_xs[0], btn_xs[1]);
         DialogHelper::create_ok_cancel_buttons(
@@ -240,7 +252,7 @@ impl DialogHandler for DialogState {
             return LRESULT(-1);
         }
 
-        // 全チェックボックスを中間（変更しない）で初期化する。
+        // Initialize every check box to indeterminate (leave unchanged).
         for id in CHECKBOX_IDS {
             if let Ok(chk) = unsafe { GetDlgItem(Some(window), id) } {
                 unsafe {
@@ -259,9 +271,10 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         if let Some(partner) = exclusive_partner(id) {
-            // 圧縮と暗号化は同時に付けられない。片方が「付与」になったら相方を「解除」へ倒し、
-            // 取りやめたら戻す（#1464, [`exclusive_transition`]）。表示を合わせるだけで、結果は
-            // OK 時に `AttributeChange::exclusive` で揃える。
+            // Compression and encryption cannot be applied at the same time. When one becomes
+            // "set", force the partner to "clear", and restore it when that is backed out (#1464,
+            // [`exclusive_transition`]). This only aligns the display; the result is aligned by
+            // `AttributeChange::exclusive` at OK.
             let state_of = |ctrl_id: i32| {
                 unsafe { GetDlgItem(Some(window), ctrl_id) }
                     .map(|chk| unsafe { SendMessageW(chk, BM_GETCHECK, None, None).0 } as usize)
@@ -292,7 +305,7 @@ impl DialogHandler for DialogState {
                 match state {
                     BST_CHECKED => change.set_mask |= attr,
                     BST_UNCHECKED => change.clear_mask |= attr,
-                    _ => {} // BST_INDETERMINATE: 変更しない
+                    _ => {} // BST_INDETERMINATE: leave unchanged
                 }
             }
             self.result = Some(change.exclusive());
@@ -394,11 +407,12 @@ impl PropertyDialog {
         Self { parent }
     }
 
-    /// 一括属性変更ダイアログを表示する（#939）。
+    /// Shows the bulk attribute change dialog (#939).
     ///
-    /// `target_label` はタイトルに出す対象名（単一なら実名、複数なら「N 個の項目」等）。各属性は
-    /// 3 状態（付与/解除/変更しない）で、初期状態は「変更しない」。戻り値は OK 時に付与/解除の
-    /// マスク（[`AttributeChange`]）、キャンセル時は `None`。
+    /// `target_label` is the name of the target shown in the title (the real name for a single
+    /// item, "N items" etc. for several). Each attribute is three-state (set / clear / leave
+    /// unchanged), and the initial state is "leave unchanged". The return value is the set / clear
+    /// masks ([`AttributeChange`]) on OK, and `None` on Cancel.
     pub fn show(
         &self,
         target_label: &str,
@@ -460,8 +474,8 @@ mod tests {
         }
     }
 
-    /// 圧縮の付与は暗号化の解除を伴う。落ちると、暗号化済みの項目へ圧縮を付けた新属性が
-    /// `C | E` になり FS 側で拒否される。
+    /// Setting compression comes with clearing encryption. Fails when the new attributes for an
+    /// already encrypted item that gets compression become `C | E` and the FS side refuses them.
     #[test]
     fn attribute_change_exclusive_compress_clears_encrypt() {
         assert_eq!(change(C, 0).exclusive(), change(C, E));
@@ -470,11 +484,11 @@ mod tests {
     #[test]
     fn attribute_change_exclusive_encrypt_clears_compress() {
         assert_eq!(change(E, 0).exclusive(), change(E, C));
-        // 両方の付与が来たら暗号化を優先する。
+        // If setting both arrives, encryption wins.
         assert_eq!(change(C | E, 0).exclusive(), change(E, C));
     }
 
-    /// C / E を付与しない変更は手を加えない（解除だけ・他属性だけ）。
+    /// A change that does not set C / E is left alone (clearing only, other attributes only).
     #[test]
     fn attribute_change_exclusive_leaves_others_untouched() {
         for c in [
@@ -488,7 +502,7 @@ mod tests {
         }
     }
 
-    /// 表示の連動は C と E の間だけ。
+    /// The display link exists only between C and E.
     #[test]
     fn exclusive_partner_pairs_only_compress_and_encrypt() {
         assert_eq!(exclusive_partner(ID_CHK_COMPRESSED), Some(ID_CHK_ENCRYPTED));
@@ -506,8 +520,9 @@ mod tests {
     const CMP: i32 = ID_CHK_COMPRESSED;
     const ENC: i32 = ID_CHK_ENCRYPTED;
 
-    /// 圧縮を付与→相方を解除へ倒して控える→取りやめ（中間）で相方を元へ戻す。戻さないと、
-    /// 圧縮を試しただけで暗号化が「解除」のまま残り、OK で暗号化済みの項目を復号する。
+    /// Set compression → force the partner to clear and hold its state → back out (indeterminate)
+    /// and the partner returns to what it was. Without the restore, merely trying compression
+    /// would leave encryption at "clear", and OK would decrypt an already encrypted item.
     #[test]
     fn exclusive_transition_restores_partner_when_withdrawn() {
         let (forced, set) = exclusive_transition(None, CMP, ON, ENC, IND);
@@ -520,15 +535,21 @@ mod tests {
             })
         );
         let (forced, set) = exclusive_transition(forced, CMP, IND, ENC, OFF);
-        assert_eq!(set, Some(IND), "倒す前の「変更しない」へ戻る");
+        assert_eq!(
+            set,
+            Some(IND),
+            "returns to the \"leave unchanged\" from before it was forced"
+        );
         assert_eq!(forced, None);
     }
 
-    /// 倒された側を利用者が自分で触ったら、その選択を優先して以後は戻さない。
+    /// If the user touches the forced side themselves, that choice wins and it is not restored
+    /// from then on.
     #[test]
     fn exclusive_transition_forgets_when_partner_touched() {
         let (forced, _) = exclusive_transition(None, CMP, ON, ENC, IND);
-        // 利用者が暗号化（倒された側）を付与へ → 圧縮を解除へ倒し、控えは圧縮側へ移る。
+        // The user sets encryption (the forced side) → compression is forced to clear, and the
+        // held value moves to the compression side.
         let (forced, set) = exclusive_transition(forced, ENC, ON, CMP, ON);
         assert_eq!(set, Some(OFF));
         assert_eq!(
@@ -538,27 +559,28 @@ mod tests {
                 previous: ON
             })
         );
-        // 暗号化を取りやめると、圧縮は直前の「付与」へ戻る。
+        // Backing out of encryption returns compression to the "set" it had just before.
         let (forced, set) = exclusive_transition(forced, ENC, IND, CMP, OFF);
         assert_eq!(set, Some(ON));
         assert_eq!(forced, None);
     }
 
-    /// 付与でない状態へのクリックで、倒していない相方には触れない。
+    /// A click to a state other than "set" does not touch a partner that was not forced.
     #[test]
     fn exclusive_transition_leaves_untouched_partner() {
         assert_eq!(exclusive_transition(None, CMP, OFF, ENC, IND), (None, None));
         assert_eq!(exclusive_transition(None, ENC, IND, CMP, ON), (None, None));
     }
 
-    /// 7 つのチェックボックスが別々の属性ビットを担う（取り違えると別属性を書き換える）。
+    /// The seven check boxes are responsible for separate attribute bits (mixing them up would
+    /// rewrite another attribute).
     #[test]
     fn checkbox_attributes_are_distinct() {
         let mut seen = 0u32;
         for id in CHECKBOX_IDS {
             let a = attr_of(id);
             assert_eq!(a.count_ones(), 1, "id {id}");
-            assert_eq!(seen & a, 0, "id {id} が重複");
+            assert_eq!(seen & a, 0, "id {id} is duplicated");
             seen |= a;
         }
     }

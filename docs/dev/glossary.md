@@ -208,6 +208,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 最後の砦 | last line of defense | | The final check that refuses an operation even when every entry point before it missed the case, such as the writability check at submission. |
 | 任意選択 Undo | selective Undo | `undo_controller::selective` | Undoing an entry picked from the history list instead of the top one; its *blockers* (阻害元, `undo_blockers`) are the later entries whose items overlap with it. |
 | 専用経路 | dedicated route | `CompletionRoute::Dedicated` | A job whose result is carried by a dedicated `AppMessage` variant to the controller that waits for it, so the generic completion handling ignores its completion notification. |
+| 任意行 | optional row | `ExtraRowKind` | A row of the file-operation dialog that only some operations show (conflict policy, verification, link kind, …), laid out below the fixed rows. |
+| 状態の保存 | state storage | `config_catalog::EXCLUDED` | A `config.toml` key that records the window's or the user's last state (history, tree expansion, last chosen format) rather than a setting, so the All Settings list does not show it. |
+| 巡回 | cycle | | The order in which `Tab` or the arrow keys move the focus through a dialog's controls. |
 | 陽性対照 / 対照 | positive control / control | | In a test, the case that must pass (or must be refused) so that the test proves it can tell the difference, next to the case under test. |
 | 越境 | boundary crossing | | Continuing past the end of the current folder into the neighboring folder (preview advance, slideshow). |
 | 送り | advance | | Moving the preview or the slideshow to the next or previous item. |

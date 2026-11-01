@@ -1,12 +1,15 @@
-//! 「表示 > アイコン」パネル（#1374）。アイコン取得の速度と品質のトレードオフを選ぶ。
+//! The "View > Icons" panel (#1374). It chooses the trade-off between speed and quality of icon
+//! retrieval.
 //!
-//! 空欄は「既定」を意味する。数値は読み書きの両方で
-//! [`icon_tuning`](crate::application::icon_tuning) の同じ定数へクランプする——保存値と
-//! 実際に効く値がずれると、設定を見ても挙動が説明できなくなる（#1420 / #1375 と同じ形）。
+//! A blank means "default". Numbers are clamped to the same constants of
+//! [`icon_tuning`](crate::application::icon_tuning) on both read and write — if the stored value
+//! and the value that actually takes effect drift apart, the behavior can no longer be explained
+//! from the settings (the same shape as #1420 / #1375).
 //!
-//! モードの選択肢はコンボの並び順ではなく [`MODES`] が単一ソースで、`write_to_config` は
-//! そこから引いた [`IconMode::as_config_str`] を書く。並び順と config 文字列を別々に書くと、
-//! 選択肢を 1 つ挟んだ瞬間に保存値がずれる（#1344 と同じ形）。
+//! The single source for the mode choices is [`MODES`], not the order of the combo, and
+//! `write_to_config` writes the [`IconMode::as_config_str`] looked up from it. If the order and the
+//! config strings were written separately, the stored value would drift the moment one choice was
+//! inserted (the same shape as #1344).
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -24,7 +27,7 @@ use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（1400 番台は自動更新）。
+// Control ids are split into one band of 100 per panel (the 1400s are Auto Update).
 pub const ID_ICONS_DESC_LABEL: i32 = 1500;
 pub const ID_ICONS_MODE_LABEL: i32 = 1501;
 pub const ID_ICONS_MODE_COMBO: i32 = 1502;
@@ -38,15 +41,17 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// コンボの並び（**単一ソース**）。表示名も保存値もここから導く。
+/// The order of the combo (the **single source**). Both the display names and the stored values
+/// are derived from here.
 const MODES: [IconMode; 3] = [IconMode::Normal, IconMode::NetworkSimple, IconMode::Simple];
 
-/// モード 1 つの表示名。
+/// The display name of one mode.
 ///
-/// **並び順とは独立に、モードそのものから引く。** 表示名を [`MODES`] とは別の配列に
-/// 書き並べると、片方の順序を入れ替えた瞬間にラベルと保存値が入れ違い、しかも
-/// 「index ↔ config 文字列の往復」テストは両方が同じ配列由来なので緑のまま通る
-/// （変異検証で実際に素通りした）。`match` にしておけば取り違えは起こり得ない。
+/// **It is looked up from the mode itself, independently of the order.** If the display names were
+/// written in an array separate from [`MODES`], the moment the order of one was swapped the labels
+/// and the stored values would be crossed, and the "index ↔ config string round trip" test would
+/// still pass green because both come from the same array (it actually slipped through in the
+/// mutation check). With a `match`, a mix-up cannot happen.
 fn mode_label(mode: IconMode) -> String {
     match mode {
         IconMode::Normal => crate::fl!("settings-icons-mode-normal"),
@@ -55,16 +60,18 @@ fn mode_label(mode: IconMode) -> String {
     }
 }
 
-// 行送りは 96dpi 換算で 20px（144dpi 実測 30px、#867）。説明は 4 行ぶん取る
-// （自動更新パネルが 3 行ぶんで日本語 4 行目を切ったのと同じ見積もり誤りを避ける）。
+// The line pitch is 20px in 96dpi units (30px measured at 144dpi, #867). The description takes 4
+// lines (this avoids the same estimate error as the Auto Update panel, which took 3 lines and cut
+// the 4th line of the Japanese).
 const DESC: (i32, i32, i32, i32) = (16, 12, 460, 88);
 const MODE_LABEL: (i32, i32, i32, i32) = (16, 108, 460, 20);
-// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
+// height is automatic).
 const MODE_COMBO: (i32, i32, i32, i32) = (16, 130, 300, 200);
 const TIMEOUT_LABEL: (i32, i32, i32, i32) = (16, 162, 460, 40);
 const TIMEOUT_EDIT: (i32, i32, i32, i32) = (16, 206, 120, 24);
 const EXTENSIONS_LABEL: (i32, i32, i32, i32) = (16, 238, 460, 20);
-// 1 行 1 拡張子の複数行入力。OK/キャンセルの領域（446）の手前で止める。
+// A multi-line input, one extension per line. It stops short of the OK/Cancel area (446).
 const EXTENSIONS_EDIT: (i32, i32, i32, i32) = (16, 260, 460, 180);
 
 const ALL_IDS: [i32; 7] = [
@@ -77,7 +84,7 @@ const ALL_IDS: [i32; 7] = [
     ID_ICONS_EXTENSIONS_EDIT,
 ];
 
-/// アイコンカテゴリのパネル。
+/// The panel of the Icons category.
 pub struct IconsPanel {
     container: HWND,
     mode: HWND,
@@ -85,21 +92,24 @@ pub struct IconsPanel {
     extensions: HWND,
 }
 
-/// 数値入力欄に出す初期値。`None`（既定のまま）は空欄。
+/// The initial value shown in a numeric input field. `None` (left at the default) is blank.
 fn number_text(value: Option<u32>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-/// 拡張子を 1 行 1 件のテキストにする。`EDIT` の複数行は CRLF 区切り。
+/// Turns the extensions into text with one entry per line. The lines of a multi-line `EDIT` are
+/// separated by CRLF.
 fn extensions_to_text(extensions: Option<&Vec<String>>) -> String {
     extensions.map(|v| v.join("\r\n")).unwrap_or_default()
 }
 
-/// 1 行 1 件のテキストを拡張子の配列へ戻す。空行と前後の空白は落とす。
+/// Turns text with one entry per line back into an array of extensions. Empty lines and leading
+/// and trailing whitespace are dropped.
 ///
-/// 空になっても `Some(vec![])` を書き出す。`None` にすると
-/// `skip_serializing_if = "Option::is_none"` でキーごと消え、「全部消した」のか
-/// 「一度も書いていない」のかが区別できなくなる（自動更新パネルの除外と同じ規約）。
+/// Even when nothing is left, it writes out `Some(vec![])`. With `None`,
+/// `skip_serializing_if = "Option::is_none"` removes the key altogether, and "everything was
+/// deleted" can no longer be told from "never written" (the same convention as the exclusions of
+/// the Auto Update panel).
 fn text_to_extensions(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -108,18 +118,20 @@ fn text_to_extensions(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 入力された閾値を保存値へ丸める。
+/// Rounds the typed threshold into the stored value.
 ///
-/// 保存値と実際に効く値を揃えるため、書き出し側でもクランプする（読み出し側の
-/// [`IconTuning::from_config`](crate::application::icon_tuning::IconTuning::from_config) と
-/// 同じ定数を見る）。手で書いた config を守るために読み出し側のクランプも残す。
+/// To make the stored value match the value that actually takes effect, it clamps on the write
+/// side as well (it looks at the same constants as the read side's
+/// [`IconTuning::from_config`](crate::application::icon_tuning::IconTuning::from_config)). The
+/// clamp on the read side stays too, to protect a hand-written config.
 ///
-/// **`0` はクランプせず素通しする。** 「無効」の表明なので、下限へ丸めると 0 と書いた利用者に
-/// 50ms の閾値が効いてしまう。
+/// **`0` is passed through without clamping.** It declares "disabled", so rounding it up to the
+/// lower bound would make a 50ms threshold take effect for a user who wrote 0.
 ///
-/// `write_to_config` の中に直接書かず関数へ出してあるのは、`write_to_config` が HWND を要求して
-/// テストから呼べないため。中に置いたままだとテスト側で丸め方を書き写すことになり、
-/// **実装のクランプを外しても書き写しのほうが緑を出し続ける**（変異検証で実際に素通りした）。
+/// It is put in a function instead of being written directly inside `write_to_config` because
+/// `write_to_config` requires an HWND and cannot be called from a test. If left inside, the test
+/// would have to copy the rounding, and **the copy would stay green even with the implementation's
+/// clamp removed** (it actually slipped through in the mutation check).
 fn clamp_timeout(typed: Option<u32>) -> Option<u32> {
     typed.map(|ms| {
         if ms == 0 {
@@ -130,14 +142,14 @@ fn clamp_timeout(typed: Option<u32>) -> Option<u32> {
     })
 }
 
-/// 保存済みモード文字列をコンボの選択 index にする。未知の文字列は既定（通常）へ倒れる
-/// （[`IconMode::from_config_str`] と同じ扱い）。
+/// Turns the stored mode string into the combo's selection index. An unknown string falls to the
+/// default (normal) (handled the same as [`IconMode::from_config_str`]).
 fn mode_index(mode: Option<&str>) -> usize {
     let resolved = mode.map(IconMode::from_config_str).unwrap_or_default();
     MODES.iter().position(|m| *m == resolved).unwrap_or(0)
 }
 
-/// アイコンパネルのコントロールを生成する。
+/// Creates the controls of the icons panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
@@ -165,7 +177,8 @@ pub fn create(
         .id(ID_ICONS_MODE_COMBO)
         .build()?;
 
-    // 表示名は `MODES` の並び順で入れる（`write_to_config` が index で引き直す）。
+    // The display names are added in the order of `MODES` (`write_to_config` looks them up again by
+    // index).
     for label in MODES.map(mode_label) {
         let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -234,7 +247,8 @@ pub fn create(
     let extensions = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&extensions_to_text(icons.simple_extensions.as_ref()))
-        // ES_WANTRETURN が無いと Enter が既定ボタン（OK）へ行き、改行を入れられない。
+        // Without ES_WANTRETURN, Enter goes to the default button (OK) and a line break cannot be
+        // typed.
         .style(
             WS_CHILD
                 | WS_VISIBLE
@@ -268,7 +282,7 @@ impl SettingsPanel for IconsPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`).
         let mut icons = config.icons.clone().unwrap_or_default();
         let index =
             unsafe { SendMessageW(self.mode, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
@@ -320,11 +334,13 @@ impl SettingsPanel for IconsPanel {
     }
 }
 
-/// 数値入力欄を読む。空欄は `None`（既定のまま）、数値として読めない入力も `None` に倒す。
+/// Reads a numeric input field. A blank field is `None` (left at the default), and input that
+/// cannot be read as a number also falls to `None`.
 ///
-/// `ES_NUMBER` が数字以外の入力を弾くので、ここへ来る非数値は事実上「空欄」と桁あふれだけ。
-/// 桁あふれを既定へ倒すのは、**入力を捨てて既定で動く**ほうが、途中まで読んだ数字で動くより
-/// 説明が付くため（自動更新パネルと同じ判断）。
+/// `ES_NUMBER` rejects anything but digits, so the only non-numeric input that gets here is
+/// effectively "blank" and overflow. Overflow falls to the default because **discarding the input
+/// and running on the default** is easier to explain than running on a half-read number (the same
+/// judgment as the Auto Update panel).
 fn read_number(hwnd: HWND) -> Option<u32> {
     let text = read_edit(hwnd);
     if text.is_empty() {
@@ -333,7 +349,8 @@ fn read_number(hwnd: HWND) -> Option<u32> {
     text.parse::<u32>().ok()
 }
 
-/// エディットのテキストを前後の空白を落として読み取る。空欄は空文字列。
+/// Reads the text of an edit control with leading and trailing whitespace dropped. A blank is an
+/// empty string.
 fn read_edit(hwnd: HWND) -> String {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
@@ -366,7 +383,8 @@ mod tests {
         )
     }
 
-    /// 空欄は「既定のまま」。0 やその他の値を書き込むと、未設定の意味が失われる。
+    /// A blank means "left at the default". Writing 0 or any other value would lose the meaning of
+    /// "not set".
     #[test]
     fn blank_fields_mean_default() {
         assert_eq!(number_text(None), "");
@@ -374,7 +392,8 @@ mod tests {
         assert!(text_to_extensions("").is_empty());
     }
 
-    /// 拡張子は 1 行 1 件で往復する。空行と前後の空白は落とす。
+    /// Extensions round-trip with one entry per line. Empty lines and leading and trailing
+    /// whitespace are dropped.
     #[test]
     fn extensions_round_trip_one_per_line() {
         let list = vec!["exe".to_string(), ".dll".to_string()];
@@ -387,24 +406,26 @@ mod tests {
         );
     }
 
-    /// コンボの並びと config 文字列が 1 対 1 で往復する。並び順と保存値を別々に書くと、
-    /// 選択肢を 1 つ挟んだ瞬間に別のモードが保存される。
+    /// The order of the combo and the config strings round-trip one to one. If the order and the
+    /// stored values were written separately, a different mode would be saved the moment one choice
+    /// was inserted.
     #[test]
     fn mode_index_and_config_string_round_trip() {
         for (index, mode) in MODES.iter().enumerate() {
             assert_eq!(mode_index(Some(mode.as_config_str())), index, "{mode:?}");
         }
-        // 未設定・未知の文字列は先頭（通常）を選ぶ。
+        // Unset and unknown strings select the first (normal).
         assert_eq!(mode_index(None), 0);
         assert_eq!(mode_index(Some("bogus")), 0);
         assert_eq!(MODES[0], IconMode::Normal);
     }
 
-    /// モードごとに別のラベルが出る。
+    /// Each mode shows a different label.
     ///
-    /// i18n ローダーはテストで未初期化なので [`crate::fl!`] はメッセージ ID をそのまま返す
-    /// ——つまりここで比べているのは**実際に使われる i18n キー**で、`match` の腕を書き写した
-    /// ときのコピペ（2 つのモードが同じキーを指す）をそのまま拾える。
+    /// The i18n loader is uninitialized in tests, so [`crate::fl!`] returns the message ID as it is
+    /// — that is, what is compared here is the **i18n key actually used**, and it catches as it is
+    /// a copy-paste slip when the arms of the `match` were copied (two modes pointing at the same
+    /// key).
     #[test]
     fn every_mode_has_its_own_label() {
         let labels: Vec<String> = MODES.iter().map(|m| mode_label(*m)).collect();
@@ -415,11 +436,13 @@ mod tests {
         assert_eq!(unique.len(), MODES.len(), "{labels:?}");
     }
 
-    /// パネルが書き出した値をそのまま解決器へ通すと、**画面で見た値がそのまま効く**。
+    /// When the value the panel wrote out is passed through the resolver as it is, **the value seen
+    /// on screen takes effect as it is**.
     ///
-    /// クランプを片側だけに置くと、保存された 99999 が実際には 60000 で効く、という説明の
-    /// 付かない状態になる（#1420 / #1375 と同じ形）。`0`（無効）が下限へ丸められないことも
-    /// ここで固定する——丸めると「無効にしたはずが 50ms で効く」になる。
+    /// If the clamp were placed on one side only, it would end in the unexplainable state where a
+    /// stored 99999 actually takes effect as 60000 (the same shape as #1420 / #1375). That `0`
+    /// (disabled) is not rounded up to the lower bound is also pinned here — rounding it would
+    /// mean "I disabled it but it takes effect at 50ms".
     #[test]
     fn written_timeout_is_the_effective_timeout() {
         for (typed, expected) in [
@@ -438,24 +461,26 @@ mod tests {
             assert_eq!(
                 effective,
                 expected.map(|ms| Duration::from_millis(ms as u64)),
-                "入力 {typed:?} が保存値 {written:?} を経て {expected:?} で効くこと"
+                "input {typed:?} goes through the stored value {written:?} and takes effect as {expected:?}"
             );
         }
     }
 
-    /// コントロールが縦に重ならず、ボタン領域より上に収まっている（#867 / 自動更新と同型）。
+    /// The controls do not overlap vertically and fit above the button area (the same type as
+    /// #867 / Auto Update).
     ///
-    /// コンボだけは高さにドロップダウンぶんを含むので、重なり判定には閉じた高さ（1 行）を使う。
+    /// Only the combo's height includes the dropdown part, so the overlap check uses the closed
+    /// height (1 row).
     #[test]
     fn controls_do_not_overlap_and_fit_above_the_buttons() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         const COMBO_CLOSED_HEIGHT: i32 = 24;
         let rows = [
-            ("説明", DESC),
-            ("取得方法のラベル", MODE_LABEL),
+            ("description", DESC),
+            ("retrieval-method label", MODE_LABEL),
             (
-                "取得方法のコンボ",
+                "retrieval-method combo",
                 (
                     MODE_COMBO.0,
                     MODE_COMBO.1,
@@ -463,17 +488,17 @@ mod tests {
                     COMBO_CLOSED_HEIGHT,
                 ),
             ),
-            ("タイムアウトのラベル", TIMEOUT_LABEL),
-            ("タイムアウトの入力", TIMEOUT_EDIT),
-            ("拡張子のラベル", EXTENSIONS_LABEL),
-            ("拡張子の入力", EXTENSIONS_EDIT),
+            ("timeout label", TIMEOUT_LABEL),
+            ("timeout input", TIMEOUT_EDIT),
+            ("extensions label", EXTENSIONS_LABEL),
+            ("extensions input", EXTENSIONS_EDIT),
         ];
         for pair in rows.windows(2) {
             let (upper_name, upper) = pair[0];
             let (lower_name, lower) = pair[1];
             assert!(
                 upper.1 + upper.3 <= lower.1,
-                "{upper_name}（y={}..{}）が {lower_name}（y={}）に食い込んでいる",
+                "{upper_name} (y={}..{}) cuts into {lower_name} (y={})",
                 upper.1,
                 upper.1 + upper.3,
                 lower.1
@@ -483,7 +508,7 @@ mod tests {
         let bottom = EXTENSIONS_EDIT.1 + EXTENSIONS_EDIT.3;
         assert!(
             bottom <= BUTTON_AREA_TOP,
-            "最下端 {bottom} が OK/キャンセルの領域（{BUTTON_AREA_TOP}）へはみ出している"
+            "the bottom edge {bottom} sticks out into the OK/Cancel area ({BUTTON_AREA_TOP})"
         );
     }
 }

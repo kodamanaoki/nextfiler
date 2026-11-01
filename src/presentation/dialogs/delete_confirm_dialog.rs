@@ -12,35 +12,35 @@ use windows::core::w;
 const ID_LABEL: i32 = 101;
 const ID_LISTBOX: i32 = 102;
 
-// リストボックス高さ（96 DPI 基準）
+// List box height (at 96 DPI)
 const LISTBOX_HEIGHT: i32 = 148;
 
-// ボタンエリア内の上余白（96 DPI 基準）
+// Top margin inside the button area (at 96 DPI)
 const BUTTON_TOP_MARGIN: i32 = 12;
 
-// アイコン配置定数（96 DPI 基準、create_icon_control の固定位置に合わせる）
+// Icon placement constants (at 96 DPI; they match the fixed position in create_icon_control)
 const ICON_X: i32 = 12;
 const ICON_Y: i32 = 12;
-const ICON_LABEL_GAP: i32 = 16; // アイコン右端〜ラベル左端の間隔
+const ICON_LABEL_GAP: i32 = 16; // Gap from the right edge of the icon to the left edge of the label
 const LABEL_HEIGHT: i32 = 24;
 const LABEL_RIGHT_MARGIN: i32 = 12;
 
-// 余白定数（96 DPI 基準、アイコン下の余白はアイコン上 ICON_Y と同値で統一）
-const ICON_LISTBOX_MARGIN: i32 = ICON_Y; // アイコン下端〜リストボックス上端
-const ICON_BUTTON_MARGIN: i32 = ICON_Y; // アイコン下端〜ボタンエリア上端（1件時）
-const LISTBOX_BUTTON_MARGIN: i32 = 12; // リストボックス下端〜ボタンエリア上端（96 DPI 基準）
+// Margin constants (at 96 DPI; the margin below the icon equals ICON_Y, the margin above it)
+const ICON_LISTBOX_MARGIN: i32 = ICON_Y; // Bottom edge of the icon to top edge of the list box
+const ICON_BUTTON_MARGIN: i32 = ICON_Y; // Icon bottom to button area top (single item)
+const LISTBOX_BUTTON_MARGIN: i32 = 12; // List box bottom to button area top (at 96 DPI)
 
-// ボタン下の余白（96 DPI 基準）
+// Margin below the buttons (at 96 DPI)
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
 fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(ICON_X) + icon_size + scale(ICON_LABEL_GAP)
 }
 
-/// ラベルの高さ（96 DPI 基準）。恒久削除（#862）は「元に戻せません」の警告を足すぶん
-/// 文が長く 1 行に収まらないため 2 行分確保する（STATIC は既定で折り返す）。条件付き削除
-/// （#2240）の見出し（`summary`）は件数・条件・注記を 1 文に収めるのでさらに長く、4 行分
-/// 確保する。
+/// Height of the label (at 96 DPI). Permanent deletion (#862) adds the "This cannot be undone."
+/// warning, so the sentence is too long for one line and two lines are reserved (a STATIC wraps
+/// by default). The heading (`summary`) of a conditional deletion (#2240) packs the count, the
+/// condition and a note into one sentence, so it is longer still and four lines are reserved.
 fn label_height(permanent: bool, has_summary: bool) -> i32 {
     if has_summary {
         LABEL_HEIGHT * 4
@@ -51,11 +51,11 @@ fn label_height(permanent: bool, has_summary: bool) -> i32 {
     }
 }
 
-/// ラベルの上端。既定はアイコンと垂直センター揃え。
+/// Top edge of the label. By default it is vertically centered on the icon.
 ///
-/// 見出し（`summary`, #2240）のときは**アイコンの上端に揃える**。ラベルがアイコンより
-/// 高いので、センター揃えのままだと上端が負になって 1 行目（件数）が切れ、下端はリスト
-/// ボックスへ食い込む。
+/// With a heading (`summary`, #2240) it is **aligned to the top edge of the icon**. The label is
+/// taller than the icon, so with center alignment the top edge would go negative and the first
+/// line (the count) would be cut off, while the bottom edge would run into the list box.
 fn calc_label_y(
     icon_size: i32,
     permanent: bool,
@@ -72,7 +72,8 @@ fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(DIALOG_WIDTH) - calc_label_x(icon_size, scale) - scale(LABEL_RIGHT_MARGIN)
 }
 
-/// リストボックスの上端。アイコンの下端とラベルの下端のうち低い方の下に置く。
+/// Top edge of the list box. It goes below the lower of the icon's bottom edge and the label's
+/// bottom edge.
 fn calc_listbox_y(icon_size: i32, has_summary: bool, scale: &impl Fn(i32) -> i32) -> i32 {
     let icon_bottom = scale(ICON_Y) + icon_size;
     let label_bottom = if has_summary {
@@ -83,9 +84,10 @@ fn calc_listbox_y(icon_size: i32, has_summary: bool, scale: &impl Fn(i32) -> i32
     icon_bottom.max(label_bottom) + scale(ICON_LISTBOX_MARGIN)
 }
 
-/// リストボックスを見せるか。既定は複数件のときだけだが、条件付き削除（#2240）の見出し
-/// （`summary` が `Some`）が付いているときは 1 件でも見せる——見出しの件数と食い違わないよう、
-/// 相対表記（`rel_dir\name`）を並べて示す。
+/// Whether to show the list box. By default it is shown only for multiple items, but when the
+/// heading of a conditional deletion (#2240) is attached (`summary` is `Some`) it is shown even
+/// for one item — it lists the relative notation (`rel_dir\name`) so that it does not disagree
+/// with the count in the heading.
 fn show_listbox(item_count: usize, has_summary: bool) -> bool {
     has_summary || item_count > 1
 }
@@ -133,12 +135,14 @@ pub struct DeleteConfirmDialog {
 struct DialogState {
     result: bool,
     items: Vec<String>,
-    /// ごみ箱を経由しない恒久削除か（#862）。警告文言とラベル高さを切り替える。
+    /// Whether this is a permanent deletion that bypasses the Recycle Bin (#862). It switches the
+    /// warning text and the label height.
     permanent: bool,
-    /// 条件付き削除（#2240）の見出し。`Some` なら既定の見出しの代わりに出す。
+    /// Heading of a conditional deletion (#2240). When `Some`, it is shown instead of the default
+    /// heading.
     summary: Option<String>,
     h_font: HFONT,
-    owned_font: Option<HFONT>, // DPI変更時に自前で生成したフォント（on_destroyで解放）
+    owned_font: Option<HFONT>, // Font created on a DPI change (released in on_destroy)
     icon_size: i32,
     icon_hwnd: HWND,
     dpi: u32,
@@ -156,11 +160,11 @@ impl DialogState {
         let scale = |v: i32| scale_to_dpi(v, dpi);
         let has_summary = summary.is_some();
 
-        // 警告アイコン（アイコンサイズは GetSystemMetricsForDpi(SM_CXICON, dpi) に基づく）
+        // Warning icon (its size is based on GetSystemMetricsForDpi(SM_CXICON, dpi))
         let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
 
-        // ラベル（アイコンと垂直センター揃え）。`summary` があれば既定の見出しより優先する
-        // （条件付き削除, #2240）。
+        // Label (vertically centered on the icon). A `summary` takes precedence over the default
+        // heading (conditional deletion, #2240).
         let label_text = match (summary, permanent, items.len() == 1) {
             (Some(summary), _, _) => summary.to_string(),
             (None, false, true) => {
@@ -178,10 +182,12 @@ impl DialogState {
                 count = items.len()
             ),
         };
-        // 見出し（条件付き削除, #2240）は**読み取り専用の複数行 EDIT**にする。保存したフィルターの
-        // 名前と条件式に長さの上限は無く、固定高の STATIC では後半が静かに切れて条件全体を読め
-        // なくなる（PR#2242 レビュー P2）。EDIT なら溢れた分はスクロールで読め、選んでコピーも
-        // できる。件数は文の頭に置いてあるので、スクロールしなくても必ず見える。
+        // The heading (conditional deletion, #2240) is a **read-only multi-line EDIT**. The name
+        // and the condition expression of a saved filter have no length limit, and in a
+        // fixed-height STATIC the latter part would be silently cut off, so the whole condition
+        // could not be read (PR#2242 review P2). With an EDIT the overflow can be read by scrolling
+        // and can also be selected and copied. The count is at the start of the sentence, so it is
+        // always visible without scrolling.
         let label = ControlBuilder::new(window, dpi).text(&label_text);
         let label = if has_summary {
             label
@@ -206,8 +212,8 @@ impl DialogState {
             .id(ID_LABEL)
             .build()?;
 
-        // リストボックス（[`show_listbox`] のときだけ表示: それ以外は WS_VISIBLE を付けない /
-        // LBS_NOSEL=0x4000）
+        // List box (shown only when [`show_listbox`] is true: otherwise WS_VISIBLE is not set /
+        // LBS_NOSEL=0x4000)
         let listbox_style = if show_listbox(items.len(), has_summary) {
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x4000)
         } else {
@@ -227,9 +233,10 @@ impl DialogState {
             .id(ID_LISTBOX)
             .build()?;
 
-        // リストボックスへ項目を追加。条件付き削除（見出しあり）だけは [`LISTBOX_ITEM_CAP`] を
-        // 超えたら末尾を「ほか N 件」にする——通常の削除は利用者が選んだ件数そのものなので、
-        // 並べ方を変えない。
+        // Add the items to the list box. Only a conditional deletion (with a heading) turns the
+        // tail into "…and N more" once [`LISTBOX_ITEM_CAP`] is exceeded — an ordinary deletion is
+        // exactly the number of items the user selected, so the way they are listed does not
+        // change.
         let rows = if has_summary {
             capped_items(items, LISTBOX_ITEM_CAP)
         } else {
@@ -250,9 +257,10 @@ impl DialogState {
         // Apply font to controls
         DialogHelper::apply_font_to_controls(window, &[ID_LABEL, ID_LISTBOX], h_font);
 
-        // フォント適用後にリストボックスを再配置する。
-        // LBS_NOSEL の LISTBOX はフォント変更後のアイテム高さで整数倍に高さを自動丸めするため、
-        // WM_SETFONT の後で MoveWindow を再呼び出しして正しいアイテム高さが使われるようにする。
+        // Reposition the list box after the font is applied.
+        // A LISTBOX with LBS_NOSEL automatically rounds its height to an integer multiple of the
+        // item height after the font change, so call MoveWindow again after WM_SETFONT to make
+        // sure the correct item height is used.
         unsafe {
             let _ = MoveWindow(
                 listbox,
@@ -264,7 +272,7 @@ impl DialogState {
             );
         }
 
-        // OK / Cancel ボタン（右揃え）
+        // OK / Cancel buttons (right-aligned)
         let button_area_top = calc_button_area_top(
             icon_size,
             show_listbox(items.len(), has_summary),
@@ -325,7 +333,7 @@ impl DialogHandler for DialogState {
         unsafe {
             use crate::presentation::constants::id as const_id;
 
-            // ダイアログ本体を推奨サイズ・位置へ移動
+            // Move the dialog itself to the suggested size and position
             let _ = SetWindowPos(
                 window,
                 None,
@@ -338,11 +346,12 @@ impl DialogHandler for DialogState {
                 ),
             );
 
-            // フォントを新 DPI サイズで再生成して全コントロールへ先に適用する。
-            // LBS_NOSEL の LISTBOX は MoveWindow 時点のアイテム高さを使って整数倍に高さを自動丸めする。
-            // フォント適用を MoveWindow より前に行うことで、正しい new_dpi のアイテム高さが使われる。
+            // Recreate the font at the new DPI size and apply it to all controls first.
+            // A LISTBOX with LBS_NOSEL automatically rounds its height to an integer multiple of
+            // the item height in effect at the time of MoveWindow. Applying the font before
+            // MoveWindow makes the item height for the correct new_dpi be used.
             if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
-                // 前回の DPI 変更で生成したフォントを解放
+                // Release the font created by the previous DPI change
                 if let Some(old) = self.owned_font.take() {
                     let _ = windows::Win32::Graphics::Gdi::DeleteObject(old.into());
                 }
@@ -355,7 +364,7 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // アイコンを新 DPI サイズでロードして差し替え
+            // Load the icon at the new DPI size and swap it in
             if let Ok(shared) = LoadImageW(None, IDI_WARNING, IMAGE_ICON, 0, 0, LR_SHARED)
                 && let Ok(resized) = CopyImage(
                     shared,
@@ -372,7 +381,7 @@ impl DialogHandler for DialogState {
                     None,
                 );
             }
-            // アイコンコントロールを再配置
+            // Reposition the icon control
             let _ = MoveWindow(
                 self.icon_hwnd,
                 scale(ICON_X),
@@ -382,7 +391,7 @@ impl DialogHandler for DialogState {
                 true,
             );
 
-            // ラベルを再配置
+            // Reposition the label
             if let Ok(label) = GetDlgItem(Some(window), ID_LABEL) {
                 let _ = MoveWindow(
                     label,
@@ -399,7 +408,8 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // リストボックスを再配置（フォント適用済みのため正しい new_dpi アイテム高さで自動丸め）
+            // Reposition the list box (the font is already applied, so the automatic rounding uses
+            // the correct item height for new_dpi)
             if let Ok(listbox) = GetDlgItem(Some(window), ID_LISTBOX) {
                 let _ = MoveWindow(
                     listbox,
@@ -411,7 +421,7 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // OK / Cancel ボタンを再配置
+            // Reposition the OK / Cancel buttons
             let multi = show_listbox(self.items.len(), self.summary.is_some());
             let button_area_top =
                 calc_button_area_top(new_icon_size, multi, self.summary.is_some(), &scale);
@@ -441,13 +451,14 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
-    /// 閉じるのは OK / キャンセル（Esc の `IDCANCEL` を含む）だけ。
+    /// Only OK / Cancel (including `IDCANCEL` from Esc) close the dialog.
     ///
-    /// 以前は id を見ずにどの `WM_COMMAND` でも閉じていた。STATIC の見出しと `LBS_NOTIFY` の無い
-    /// 一覧しか無かった頃は通知が飛ばず表に出なかったが、条件付き削除（#2240）の見出しは
-    /// スクロールできる EDIT で、スクロール（`EN_VSCROLL`）やクリック（`EN_SETFOCUS`）の通知が
-    /// 届くたびに**キャンセル扱いで閉じていた**（実機で再現）。長い条件を読もうとすると確認が
-    /// 消える。
+    /// It used to close on any `WM_COMMAND` without looking at the id. While there was only a
+    /// STATIC heading and a list without `LBS_NOTIFY`, no notification was sent and the problem
+    /// stayed hidden, but the heading of a conditional deletion (#2240) is a scrollable EDIT, and
+    /// every notification from scrolling (`EN_VSCROLL`) or clicking (`EN_SETFOCUS`) **closed the
+    /// dialog as if canceled** (reproduced on a real machine). Trying to read a long condition
+    /// made the confirmation disappear.
     fn on_command(&mut self, window: HWND, id: i32, _code: u32) -> LRESULT {
         use crate::presentation::constants::id as const_id;
         if !is_closing_command(id) {
@@ -471,19 +482,21 @@ impl DialogHandler for DialogState {
     }
 }
 
-/// この `WM_COMMAND` の id でダイアログを閉じるか（OK / キャンセルだけ）。
+/// Whether the dialog closes for this `WM_COMMAND` id (only OK / Cancel).
 fn is_closing_command(id: i32) -> bool {
     use crate::presentation::constants::id as const_id;
     id == const_id::ID_OK || id == const_id::ID_CANCEL
 }
 
-/// ダイアログが抱える表示用の名前（#1987）。双方向制御文字は `<U+202E>` の綴りへ開く。
+/// The display names the dialog holds (#1987). Bidirectional control characters are expanded to
+/// the `<U+202E>` spelling.
 ///
-/// [`DialogState::items`] は見出しの `{$name}` と一覧のリストボックスの**両方**の材料なので、
-/// 抱える前に 1 回通す。ここは**消す物を確かめる最後の画面**で、`photo\u{202E}gnp.exe` が
-/// `photoexe.png` に見えたまま「はい」を押させてはいけない。
+/// [`DialogState::items`] is the material for **both** the `{$name}` of the heading and the list
+/// box of the list, so it is passed through once before being held. This is **the last screen
+/// for confirming what will be deleted**, and it must not let the user press "OK" while
+/// `photo\u{202E}gnp.exe` looks like `photoexe.png`.
 ///
-/// 削除そのものが引くのは呼び出し元が持つ実パスで、この文字列ではない。
+/// The deletion itself uses the real path the caller holds, not this string.
 fn display_items(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -491,11 +504,12 @@ fn display_items(items: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// リストボックスに並べる行を `cap` 件までに抑える（条件付き削除, #2240）。
+/// Limits the rows listed in the list box to `cap` (conditional deletion, #2240).
 ///
-/// 条件付き削除は対象がフォルダー配下の全ファイルに及びうるため、件数に上限を置かないと
-/// リストボックスへ数万行を積むことになる。超えた分は最後の行を「…ほか N 件」に差し替えて
-/// 件数だけ伝える——超過分の名前は確認の役に立たない。
+/// A conditional deletion can cover every file under a folder, so without a cap on the count tens
+/// of thousands of rows would be piled into the list box. The excess is replaced by a last row
+/// "…and N more" that conveys only the count — the names of the excess items are no help for the
+/// confirmation.
 fn capped_items(items: &[String], cap: usize) -> Vec<String> {
     if items.len() <= cap {
         return items.to_vec();
@@ -506,7 +520,7 @@ fn capped_items(items: &[String], cap: usize) -> Vec<String> {
     shown
 }
 
-/// リストボックスへ並べる行の上限件数。
+/// Maximum number of rows listed in the list box.
 const LISTBOX_ITEM_CAP: usize = 500;
 
 impl DeleteConfirmDialog {
@@ -543,8 +557,8 @@ impl DeleteConfirmDialog {
             summary: summary.map(str::to_string),
             h_font,
             owned_font: None,
-            icon_size: 0,               // on_create で更新される
-            icon_hwnd: HWND::default(), // on_create で更新される
+            icon_size: 0,               // Updated in on_create
+            icon_hwnd: HWND::default(), // Updated in on_create
             dpi,
         }));
 
@@ -598,10 +612,11 @@ mod tests {
         display_items, is_closing_command, label_height,
     };
 
-    /// #2240: 閉じるのは OK / キャンセルだけ。見出しの EDIT が送る通知（`EN_VSCROLL` /
-    /// `EN_SETFOCUS`、id は見出し自身）で閉じてはいけない。
+    /// #2240: Only OK / Cancel close the dialog. The notifications sent by the heading's EDIT
+    /// (`EN_VSCROLL` / `EN_SETFOCUS`, whose id is the heading itself) must not close it.
     ///
-    /// 落ちる条件: id を見ずにどの `WM_COMMAND` でも閉じる（スクロールで確認が消える）。
+    /// Fails when: any `WM_COMMAND` closes the dialog without looking at the id (scrolling makes
+    /// the confirmation disappear).
     #[test]
     fn only_ok_and_cancel_close_the_dialog() {
         use crate::presentation::constants::id as const_id;
@@ -612,11 +627,14 @@ mod tests {
     }
     use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
 
-    /// #2240: ラベルはクライアント領域の上に出ず、リストボックスへ食い込まない。
+    /// #2240: The label does not stick out above the client area and does not run into the list
+    /// box.
     ///
-    /// 条件付き削除の見出しはアイコンより高いので、センター揃えのままだと上端が負になって
-    /// 1 行目（件数）が切れ、下端がリストボックスに重なる（セルフレビュー high）。
-    /// 96 / 144 / 192 DPI とそれぞれのアイコン寸法で、見出しの有無と恒久削除の組み合わせを縛る。
+    /// The heading of a conditional deletion is taller than the icon, so with center alignment
+    /// the top edge would go negative and the first line (the count) would be cut off, while the
+    /// bottom edge would overlap the list box (self-review high). It pins the combinations of
+    /// heading present or absent and permanent deletion at 96 / 144 / 192 DPI with the icon size
+    /// of each.
     #[test]
     fn the_label_stays_inside_and_above_the_list() {
         for (dpi, icon_size) in [(96, 32), (144, 48), (192, 64)] {
@@ -626,37 +644,38 @@ mod tests {
                 let bottom = top + scale(label_height(permanent, has_summary));
                 assert!(
                     top >= 0,
-                    "dpi={dpi} permanent={permanent} summary={has_summary}: 上端 {top}"
+                    "dpi={dpi} permanent={permanent} summary={has_summary}: top edge {top}"
                 );
                 assert!(
                     bottom <= calc_listbox_y(icon_size, has_summary, &scale),
-                    "dpi={dpi} permanent={permanent} summary={has_summary}: 下端 {bottom} がリストに重なる"
+                    "dpi={dpi} permanent={permanent} summary={has_summary}: bottom {bottom} overlaps the list"
                 );
             }
         }
     }
 
-    /// #1987: 消す物を確かめる画面で双方向制御文字を開く。
+    /// #1987: Expands bidirectional control characters on the screen that confirms what will be
+    /// deleted.
     ///
-    /// [`DialogState::items`] は 1 件のときの見出しの `{$name}` と、複数件のときの
-    /// リストボックスの**両方**の材料。抱える前に 1 回通してあるので、どちらの経路でも
-    /// 同じ綴りが出る。
+    /// [`DialogState::items`] is the material for **both** the `{$name}` of the heading for one
+    /// item and the list box for multiple items. It is passed through once before being held, so
+    /// both routes show the same spelling.
     #[test]
     fn the_names_shown_before_deleting_open_bidi_controls() {
         let shown = display_items(&["photo\u{202E}gnp.exe".to_string(), "notes.txt".to_string()]);
         assert_eq!(shown, vec!["photo<U+202E>gnp.exe", "notes.txt"]);
     }
 
-    /// 上限以下なら 1 件も削らない（#2240）。
+    /// At or below the cap, no item is dropped (#2240).
     #[test]
     fn capped_items_leaves_short_lists_untouched() {
         let items: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
         assert_eq!(capped_items(&items, 500), items);
     }
 
-    /// 上限を超えたら 500 行＋「ほか N 件」の 1 行に収める（#2240）。
+    /// Above the cap, the list is fitted into 500 rows plus one "…and N more" row (#2240).
     ///
-    /// 落ちる条件: 行数が 501 でない、または超過分の名前がそのまま残る。
+    /// Fails when: the row count is not 501, or the names of the excess items remain as they are.
     #[test]
     fn capped_items_caps_long_lists_with_a_summary_row() {
         let items: Vec<String> = (0..(LISTBOX_ITEM_CAP + 37))
@@ -666,12 +685,12 @@ mod tests {
         assert_eq!(
             shown.len(),
             LISTBOX_ITEM_CAP + 1,
-            "500 行＋案内の 1 行のはず"
+            "expected 500 rows plus 1 guide row"
         );
         assert_eq!(&shown[..LISTBOX_ITEM_CAP], &items[..LISTBOX_ITEM_CAP]);
         assert!(
             !shown[LISTBOX_ITEM_CAP].is_empty(),
-            "末尾は「ほか N 件」の案内行のはず"
+            "the last row should be the \"…and N more\" guide row"
         );
     }
 }

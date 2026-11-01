@@ -1,17 +1,19 @@
-//! 「マーク > 未マーク時」パネル（#2589）。
+//! The "Marks > When unmarked" panel (#2589).
 //!
-//! マーク（チェック）を 1 つも付けずに操作キーを押したときの既定動作
-//! （`confirmations.unmarked_action`）を選ぶ。#2589 まで「操作前の確認」パネル
-//! （[`panel_confirm_before`](super::panel_confirm_before)）の下半分にあった。config のキーは
-//! 変えていない。
+//! It chooses the default behavior (`confirmations.unmarked_action`) when an operation key is
+//! pressed with not a single mark (check) set. Until #2589 it was in the lower half of the "Before
+//! acting" panel ([`panel_confirm_before`](super::panel_confirm_before)). The config key is
+//! unchanged.
 //!
-//! 選択肢の並び順ではなく [`UnmarkedAction`] が単一ソースで、表示名は型から `match` で引き、
-//! 保存値は `as_config_str` が書く（無人モードのコンボと同じ規約。並び順と綴りを別々に書き並べると、
-//! 選択肢を 1 つ挟んだ瞬間にラベルと保存値が入れ違い、しかも「index ↔ config 文字列の往復」
-//! テストは両方が同じ配列由来なので緑のまま通る）。
+//! The single source is [`UnmarkedAction`], not the order of the choices; the display name is
+//! looked up from the type with a `match`, and the stored value is written by `as_config_str` (the
+//! same convention as the unattended-mode combo. If the order and the spelling were written
+//! side by side separately, the moment one choice was inserted the labels and the stored values
+//! would be crossed, and the "index ↔ config string round trip" test would still pass green
+//! because both come from the same array).
 //!
-//! 書き戻しは `[confirmations]` を clone-modify-write する。同じセクションを「操作前の確認」
-//! パネルも書くので、どちらが先に走っても相手のキーを巻き添えにしない。
+//! The write-back does a clone-modify-write on `[confirmations]`. The "Before acting" panel also
+//! writes the same section, so whichever runs first, the other's keys are not collateral damage.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -27,7 +29,7 @@ use crate::presentation::dialogs::layout_constants::LABEL_LINE_H;
 use crate::presentation::dialogs::settings_dialog::layout::scale_to_dpi as s;
 use crate::presentation::dialogs::settings_dialog::panel::SettingsPanel;
 
-// コントロール id はパネルごとに 100 番台の帯を分ける（3600 番台はレイアウト）。
+// Control ids are split into one band of 100 per panel (the 3600s are Layout).
 pub const ID_UNMARKED_LABEL: i32 = 3700;
 pub const ID_UNMARKED_COMBO: i32 = 3701;
 pub const ID_UNMARKED_DESC: i32 = 3702;
@@ -37,14 +39,16 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 
-/// 「マークが無いとき」コンボの並び（**単一ソース**）。先頭は現行挙動。
+/// The order of the unmarked-action combo (the **single source**). The first is the current
+/// behavior.
 const UNMARKED_CHOICES: [UnmarkedAction; 3] = [
     UnmarkedAction::Operate,
     UnmarkedAction::Mark,
     UnmarkedAction::Nothing,
 ];
 
-/// 「マークが無いとき」の選択肢 1 つの表示名。並び順とは独立に、動作そのものから引く。
+/// The display name of one choice of the unmarked-action combo. It is looked up from the action
+/// itself, independently of the order.
 fn unmarked_label(action: UnmarkedAction) -> String {
     match action {
         UnmarkedAction::Operate => crate::fl!("settings-confirm-before-unmarked-operate"),
@@ -53,33 +57,39 @@ fn unmarked_label(action: UnmarkedAction) -> String {
     }
 }
 
-// 折り返すラベルの高さは [`LABEL_LINE_H`]（96dpi で 20px）の整数倍で取る。**取り足りないと
-// 溢れた行が枠の下へ静かに切れる**ので、行数は `label_heights_fit_both_languages` が ja / en
-// 両方で縛る。パネル領域の高さは 446px（`layout::BUTTON_AREA_TOP`）で、下端 12px を余白に残す
-// ため**中身は 434px まで**。`every_control_fits_inside_the_panel` が縛る。
+// The height of a label that wraps is taken as an integer multiple of [`LABEL_LINE_H`] (20px at
+// 96dpi). **If too little is taken, the overflowing lines are silently cut off below the frame**,
+// so the number of lines is pinned for both ja and en by `label_heights_fit_both_languages`. The
+// height of the panel area is 446px (`layout::BUTTON_AREA_TOP`), and the bottom 12px is left as
+// margin, so **the content goes up to 434px**. `every_control_fits_inside_the_panel` pins it.
 //
 // [`LABEL_LINE_H`]: crate::presentation::dialogs::layout_constants::LABEL_LINE_H
-/// 見出しは 2 行ぶん（ja / en とも 1 行だが、**余裕 0 行では文言 1 語で切れる**）。
+/// The heading takes 2 lines (1 line in both ja and en, but **with 0 lines of slack it is cut by a
+/// single word of wording**).
 const LABEL: (i32, i32, i32, i32) = (16, 12, 460, LABEL_LINE_H * 2);
-/// コンボは高さにドロップダウンぶんを含める（`CBS_DROPDOWNLIST` の慣例。閉じた高さは自動）。
+/// The combo's height includes the dropdown part (the `CBS_DROPDOWNLIST` convention; the closed
+/// height is automatic).
 const COMBO: (i32, i32, i32, i32) = (16, 56, 460, 200);
-/// 説明はコンボの**閉じた**高さぶんを空けた下。5 行ぶん（ja は 4 行・en は 5 行）。
+/// The description goes below, leaving the **closed** height of the combo. It takes 5 lines (4 in
+/// ja, 5 in en).
 const DESC: (i32, i32, i32, i32) = (16, 84, 460, LABEL_LINE_H * 5);
 
-/// フォント適用・再配置が触る id の全部。
+/// All the ids that font application and re-layout touch.
 const UNMARKED_IDS: [i32; 3] = [ID_UNMARKED_LABEL, ID_UNMARKED_COMBO, ID_UNMARKED_DESC];
 
-/// 未マーク時カテゴリのパネル。
+/// The panel of the "When unmarked" category.
 pub struct UnmarkedPanel {
     container: HWND,
     combo: HWND,
 }
 
-/// 動作をコンボの選択 index にする。並びに無い値は先頭（現行挙動）へ倒れる。
+/// Turns an action into the combo's selection index. A value not in the list falls to the first
+/// (the current behavior).
 ///
-/// 綴り → 動作の解決は [`UnmarkedAction::from_config_str`] が単独で持つので、ここは
-/// 「動作 → 並びの位置」だけを答える。両方をここで書くと、未知の綴りの倒し方が 2 か所に
-/// 散る（#1885 の「読む場所は 1 か所」と同じ規約）。
+/// The resolution spelling → action is held solely by [`UnmarkedAction::from_config_str`], so this
+/// answers only "action → position in the list". If both were written here, the way an unknown
+/// spelling is handled would be scattered over 2 places (the same convention as "one place to
+/// read" in #1885).
 fn unmarked_index(action: UnmarkedAction) -> usize {
     UNMARKED_CHOICES
         .iter()
@@ -87,14 +97,15 @@ fn unmarked_index(action: UnmarkedAction) -> usize {
         .unwrap_or(0)
 }
 
-/// 未マーク時パネルのコントロールを生成する。
+/// Creates the controls of the "When unmarked" panel.
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
     config: &Config,
 ) -> anyhow::Result<Box<dyn SettingsPanel>> {
-    // **既定の解決は config 側と同じ 1 か所**（`ConfirmationPolicy::from_config`）。
+    // **The default is resolved in the same one place as on the config side**
+    // (`ConfirmationPolicy::from_config`).
     let policy = ConfirmationPolicy::from_config(config);
 
     ControlBuilder::new(parent, dpi)
@@ -114,7 +125,7 @@ pub fn create(
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // SAFETY: `wide` は NUL 終端で、`SendMessageW` の呼び出し中は生存している。
+        // SAFETY: `wide` is NUL-terminated and stays alive during the `SendMessageW` call.
         unsafe {
             SendMessageW(
                 combo,
@@ -124,7 +135,7 @@ pub fn create(
             );
         }
     }
-    // SAFETY: `combo` は直前に作った有効なコンボボックス。
+    // SAFETY: `combo` is the valid combo box created just before.
     unsafe {
         SendMessageW(
             combo,
@@ -154,12 +165,12 @@ impl SettingsPanel for UnmarkedPanel {
     }
 
     fn write_to_config(&self, config: &mut Config) {
-        // clone-modify-write（`SettingsPanel::write_to_config` の規約）。
+        // clone-modify-write (the convention of `SettingsPanel::write_to_config`).
         let mut confirmations = config.confirmations.clone().unwrap_or_default();
-        // SAFETY: `self.combo` はこのパネルが保持する有効なコンボボックス。
+        // SAFETY: `self.combo` is the valid combo box this panel holds.
         let index =
             unsafe { SendMessageW(self.combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 };
-        // 範囲外（未選択の -1 を含む）は先頭＝現行挙動へ倒す。
+        // Out of range (including -1 for no selection) falls to the first = the current behavior.
         let action = usize::try_from(index)
             .ok()
             .and_then(|i| UNMARKED_CHOICES.get(i))
@@ -204,12 +215,13 @@ mod tests {
     use super::*;
     use crate::domain::config::ConfirmationsConfig;
 
-    /// 閉じたコンボのドロップダウン矢印ぶん。**文字が入る実効幅はこのぶん狭い**ので、
-    /// 行数の見積もりからは差し引く。
+    /// The part taken by the dropdown arrow of a closed combo. **The effective width the text can
+    /// occupy is narrower by this much**, so it is subtracted from the line-count estimate.
     const COMBO_ARROW_W: i32 = 24;
 
-    /// 保存した綴りを読み戻すと、同じ選択肢の index に戻る。並び順と保存値を別々に書くと、
-    /// 選択肢を 1 つ挟んだ瞬間に別の動作が保存される。
+    /// Reading back a saved spelling returns the index of the same choice. If the order and the
+    /// stored values were written separately, a different action would be saved the moment one
+    /// choice was inserted.
     #[test]
     fn unmarked_index_and_config_string_round_trip() {
         for (index, choice) in UNMARKED_CHOICES.iter().enumerate() {
@@ -218,8 +230,9 @@ mod tests {
         }
     }
 
-    /// 未設定・未知の綴りは先頭（＝現行挙動）を選ぶ。**先頭が現行挙動であること自体**を
-    /// 固定する——並びを入れ替えると、設定を触っていない利用者の操作キーが黙って効かなくなる。
+    /// Unset and unknown spellings select the first (= the current behavior). **That the first is
+    /// the current behavior itself** is pinned — swapping the order would silently make the
+    /// operation keys stop working for users who never touched the settings.
     #[test]
     fn the_first_unmarked_choice_is_the_current_behaviour() {
         assert_eq!(unmarked_index(UnmarkedAction::from_config_str(None)), 0);
@@ -230,9 +243,9 @@ mod tests {
         assert_eq!(UNMARKED_CHOICES[0], UnmarkedAction::Operate);
     }
 
-    /// 設定に既に入っている値がコンボの初期選択になる。**パネルが読むのと同じ
-    /// [`ConfirmationPolicy`] を通す**——ここで `from_config_str` を直に呼ぶと、
-    /// `create` が実際に見ている経路（config → policy → index）を測らない。
+    /// The value already in the settings becomes the combo's initial selection. **It goes through
+    /// the same [`ConfirmationPolicy`] the panel reads** — calling `from_config_str` directly here
+    /// would not measure the route `create` actually looks at (config → policy → index).
     #[test]
     fn a_saved_unmarked_action_selects_its_own_entry() {
         let config = Config {
@@ -246,8 +259,9 @@ mod tests {
         assert_eq!(unmarked_index(policy.unmarked), UNMARKED_CHOICES.len() - 1);
     }
 
-    /// 表示名は選択肢ごとに違う。同じ文言が 2 つ並ぶと、利用者はどちらを選んだか分からない
-    /// まま設定を保存する（i18n キーの写し間違いはこの形で出る）。
+    /// The display name differs per choice. If the same wording appeared twice, the user would save
+    /// the settings without knowing which one was chosen (a miscopied i18n key shows up in this
+    /// form).
     #[test]
     fn every_label_is_distinct() {
         crate::tests::i18n::init_i18n();
@@ -259,29 +273,31 @@ mod tests {
         assert_eq!(unique.len(), choices.len(), "{choices:?}");
     }
 
-    /// 折り返すラベルは、**ja と en の両方**で予約した行数に収まる（#1384 の測定器）。
+    /// A label that wraps fits in the reserved number of lines in **both ja and en** (the gauge of
+    /// #1384).
     ///
-    /// 溢れた行は枠の下へ静かに切れる——エラーも警告も出ないので実機で見るまで気付けない。
-    /// 必要な行数は言語で違うので、片方だけ測っても意味がない。
+    /// Overflowing lines are silently cut off below the frame — no error or warning appears, so it
+    /// goes unnoticed until it is seen on a real machine. The number of lines needed differs by
+    /// language, so measuring only one is meaningless.
     #[test]
     fn label_heights_fit_both_languages() {
         use crate::presentation::dialogs::layout_constants::{
             estimated_label_rows, ftl_message, reserved_label_rows,
         };
 
-        // (i18n キー, 幅, 高さ, 説明)
+        // (i18n key, width, height, description)
         let labels = [
             (
                 "settings-confirm-before-unmarked-label",
                 LABEL.2,
                 LABEL.3,
-                "マーク無しの見出し",
+                "unmarked heading",
             ),
             (
                 "settings-confirm-before-unmarked-description",
                 DESC.2,
                 DESC.3,
-                "マーク無しの説明",
+                "unmarked description",
             ),
         ];
 
@@ -292,15 +308,15 @@ mod tests {
                 let reserved = reserved_label_rows(*height);
                 assert!(
                     needed <= reserved,
-                    "{locale} の{what}（{key}）が {needed} 行必要なのに {reserved} 行しか\
-                     取っていない: {text}"
+                    "the {what} ({key}) in {locale} needs {needed} lines but only {reserved} \
+                     reserved: {text}"
                 );
             }
         }
     }
 
-    /// コンボの選択肢も 1 行に収まる。閉じたコンボは折り返さず、はみ出した分は「…」ではなく
-    /// **単に見えない**（横に切れる）。
+    /// The combo's choices also fit on one line. A closed combo does not wrap, and the part that
+    /// sticks out is **simply invisible** (cut off sideways) rather than shown as "…".
     #[test]
     fn combo_choices_fit_on_one_line() {
         use crate::presentation::dialogs::layout_constants::{estimated_label_rows, ftl_message};
@@ -312,26 +328,28 @@ mod tests {
                 "settings-confirm-before-unmarked-nothing",
             ] {
                 let text = ftl_message(locale, key);
-                // ドロップダウンの矢印ぶんを差し引いた実効幅。
+                // The effective width with the dropdown arrow subtracted.
                 let rows = estimated_label_rows(&text, COMBO.2 - COMBO_ARROW_W);
-                assert_eq!(rows, 1, "{locale} の {key} が 1 行に収まらない: {text}");
+                assert_eq!(rows, 1, "{key} in {locale} does not fit on 1 line: {text}");
             }
         }
     }
 
-    /// 全コントロールがパネル領域（96dpi 換算で高さ 446px）に収まり、上から下へ重ならずに
-    /// 並ぶ。**足りない高さは STATIC が黙って切る**。下端 12px は余白。
+    /// All the controls fit inside the panel area (446px high in 96dpi units) and are lined up
+    /// from top to bottom without overlapping. **A STATIC silently cuts off whatever height is
+    /// lacking.** The bottom 12px is margin.
     #[test]
     fn every_control_fits_inside_the_panel() {
         use crate::presentation::dialogs::settings_dialog::layout::BUTTON_AREA_TOP;
 
         let bottom = BUTTON_AREA_TOP - 12;
-        // コンボは矩形の高さにドロップダウンぶんを含むので、閉じた高さ（≒ 24px）で見る。
+        // The combo's rectangle height includes the dropdown part, so look at the closed height
+        // (≈ 24px).
         let combo_closed = (COMBO.0, COMBO.1, COMBO.2, 24);
-        for (name, r) in [("見出し", LABEL), ("コンボ", combo_closed), ("説明", DESC)] {
+        for (name, r) in [("label", LABEL), ("combo", combo_closed), ("text", DESC)] {
             assert!(
                 r.1 + r.3 <= bottom,
-                "{name} の下端 {} がパネル（{bottom}）を超えている",
+                "the bottom edge {} of the {name} exceeds the panel ({bottom})",
                 r.1 + r.3
             );
         }

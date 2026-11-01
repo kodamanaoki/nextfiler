@@ -1,13 +1,15 @@
-//! チェックサムファイルの作成（#1391）のオプションダイアログ。
+//! The options dialog for creating a checksum file (#1391).
 //!
-//! 形式（SHA-256 / SHA-1 / MD5 / SFV）・作り方（1 つにまとめる / ファイルごと）・まとめるときの
-//! ファイル名を尋ねる。計算と書き出しはここでは行わない（`CreateChecksumJob` が裏で行う）。
-//! 選んだ設定は保存せず、毎回既定（SHA-256・まとめる）から始まる——一覧のエクスポート（#1366）と
-//! 同じ判断で、配布物ごとに形式を選び直す操作だから。
+//! It asks for the format (SHA-256 / SHA-1 / MD5 / SFV), how to create it (one file for all / one
+//! file per file), and the file name when combining. The calculation and writing are not done here
+//! (`CreateChecksumJob` does them in the background). The chosen settings are not saved, and every
+//! time it starts from the defaults (SHA-256, combined) — the same decision as the list export
+//! (#1366), because it is an operation where the format is chosen again for each distributed
+//! product.
 //!
-//! 名前欄の既定は [`default_output_name`]（1 件ならその名前、複数ならフォルダー名）。形式を
-//! 切り替えると、名前が旧形式の拡張子で終わっているときだけ差し替える（[`swap_extension`]。
-//! 利用者が自分で付けた名前は壊さない）。
+//! The default of the name field is [`default_output_name`] (the name itself for 1 item, the
+//! folder name for several). When the format is switched, the name is replaced only if it ends with
+//! the extension of the old format ([`swap_extension`]; a name the user gave is never broken).
 
 use windows::Win32::Foundation::{HWND, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
@@ -34,26 +36,27 @@ use crate::presentation::dialogs::layout_constants::BUTTON_AREA_TOP_MARGIN;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// ダイアログへ渡す、対象の素性（押した時点で確定したもの）。
+/// The description of the target handed to the dialog (fixed at the moment the command was
+/// invoked).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecksumCreateRequest {
-    /// 対象のファイル数。
+    /// The number of target files.
     pub file_count: usize,
-    /// 対象が 1 件のときのその名前（既定のファイル名に使う）。
+    /// The name of the target when there is 1 (used for the default file name).
     pub single_name: Option<String>,
-    /// 出力先フォルダーの表示名（複数件のときの既定のファイル名に使う）。
+    /// The display name of the output folder (used for the default file name for several items).
     pub folder_name: Option<String>,
 }
 
 impl ChecksumCreateRequest {
-    /// `format` のときの既定のファイル名。
+    /// The default file name for `format`.
     pub fn default_name(&self, format: ChecksumFormat) -> String {
         let single: Vec<&str> = self.single_name.as_deref().into_iter().collect();
         default_output_name(format, &single, self.folder_name.as_deref())
     }
 }
 
-/// OK で確定した設定。
+/// The settings confirmed with OK.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecksumCreateChoice {
     pub format: ChecksumFormat,
@@ -62,7 +65,7 @@ pub struct ChecksumCreateChoice {
 
 const ID_TARGET: i32 = 101;
 const ID_FORMAT_LABEL: i32 = 102;
-/// 形式のラジオは [`ChecksumFormat::ALL`] の順にこの id から振る。
+/// The format radio buttons are numbered from this id in the order of [`ChecksumFormat::ALL`].
 const ID_FORMAT_FIRST: i32 = 110;
 const ID_MODE_LABEL: i32 = 120;
 const ID_MODE_COMBINED: i32 = 121;
@@ -70,11 +73,11 @@ const ID_MODE_PER_FILE: i32 = 122;
 const ID_NAME_LABEL: i32 = 123;
 const ID_NAME_EDIT: i32 = 124;
 
-/// BS_DEFPUSHBUTTON: Enter で発火する既定ボタン。
+/// BS_DEFPUSHBUTTON: the default button, fired by Enter.
 const BS_DEFPUSHBUTTON: WINDOW_STYLE = WINDOW_STYLE(1);
 const BST_CHECKED: usize = 1;
 
-// レイアウト（96 DPI 基準）。
+// Layout (relative to 96 DPI).
 const DIALOG_WIDTH: i32 = 460;
 const MARGIN_X: i32 = 16;
 const CONTENT_W: i32 = DIALOG_WIDTH - MARGIN_X * 2;
@@ -83,9 +86,10 @@ const ROW_STEP: i32 = 28;
 const LABEL_W: i32 = 96;
 const TARGET_Y: i32 = 14;
 const FORMAT_Y: i32 = TARGET_Y + ROW_STEP + 4;
-/// 形式のラジオの幅（[`ChecksumFormat::ALL`] の順）。**均等割りにしない**——84 の均等割りでは
-/// 150% の実機で `SFV (CRC32)` が右端で切れた（文字 107px ＋丸と隙間で約 139px 要るのに 126px）。
-/// 合計は [`CONTENT_W`] から見出しの [`LABEL_W`] を引いた 332 ちょうど。
+/// The widths of the format radio buttons (in the order of [`ChecksumFormat::ALL`]). **Do not
+/// divide evenly** — with an even division of 84, `SFV (CRC32)` was cut off at the right edge on a
+/// 150% real machine (the text is 107px, plus the circle and the gap it needs about 139px, but got
+/// 126px). The total is exactly 332, i.e. [`CONTENT_W`] minus the heading's [`LABEL_W`].
 const FORMAT_RADIO_WIDTHS: [i32; 4] = [84, 72, 64, 112];
 const MODE_Y: i32 = FORMAT_Y + ROW_STEP + 4;
 const MODE_ROW2_Y: i32 = MODE_Y + ROW_STEP - 4;
@@ -99,7 +103,8 @@ fn format_id(index: usize) -> i32 {
     ID_FORMAT_FIRST + index as i32
 }
 
-/// ラジオに出す形式名。固有名詞なので翻訳しない（`HashAlgorithm::label` と同じ判断）。
+/// The format name shown on the radio button. It is a proper noun, so it is not translated (the
+/// same decision as `HashAlgorithm::label`).
 fn format_label(format: ChecksumFormat) -> &'static str {
     match format {
         ChecksumFormat::Sha256 => "SHA-256",
@@ -178,12 +183,14 @@ fn set_text(window: HWND, ctrl_id: i32, text: &str) {
     }
 }
 
-/// 画面の入力から確定値を組む純関数部分。まとめるのに名前が空（空白だけ）なら `None`。
+/// The pure-function part that builds the confirmed value from the input on the screen. `None` if
+/// the name is empty (only whitespace) while combining.
 ///
-/// 名前の前後の空白は落とす。名前として正しいか（区切り・`:`・`..` を含まないか）はここでは
-/// 見ない——閉じた後の入口（`ChecksumController::open_create` の `unplaceable_output`）が理由付きの
-/// トーストで断る（ダイアログを閉じずに理由を出す場所がこの画面には無い）。ジョブの
-/// `is_plain_child_name` は最後の砦で、こちらは「無効なファイル名です」としか言えない（#2664）。
+/// Whitespace around the name is dropped. Whether it is valid as a name (does not contain a
+/// separator, `:` or `..`) is not checked here — the entry point after closing
+/// (`unplaceable_output` in `ChecksumController::open_create`) refuses with a toast that gives the
+/// reason (this screen has no place to show a reason without closing the dialog). The job's
+/// `is_plain_child_name` is the last line of defense, and can only say "Invalid file name" (#2664).
 pub fn build_choice(
     format: ChecksumFormat,
     per_file: bool,
@@ -205,7 +212,7 @@ pub fn build_choice(
 
 struct DialogState {
     request: ChecksumCreateRequest,
-    /// 直前に選ばれていた形式（拡張子の差し替え元）。
+    /// The format that was selected just before (the one whose extension is replaced).
     format: ChecksumFormat,
     result: Option<ChecksumCreateChoice>,
     h_font: HFONT,
@@ -222,7 +229,8 @@ impl DialogState {
             .unwrap_or(ChecksumFormat::Sha256)
     }
 
-    /// 「ファイルごと」のときは名前欄を淡色にし、まとめるのに名前が空なら OK を押せなくする。
+    /// For "One file per file", dims the name field; disables OK if the name is empty while
+    /// combining.
     fn update_enabled(window: HWND) {
         let per_file = is_checked(window, ID_MODE_PER_FILE);
         set_enabled(window, ID_NAME_LABEL, !per_file);
@@ -303,7 +311,8 @@ impl DialogState {
             NAME_Y + 4,
             LABEL_W,
         )?;
-        // `ES_AUTOHSCROLL`: これが無いと単一行 EDIT は表示幅の右端でキー入力を捨てる（#985）。
+        // `ES_AUTOHSCROLL`: without it a single-line EDIT discards key input at the right edge of
+        // the display width (#985).
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
@@ -361,7 +370,7 @@ impl DialogHandler for DialogState {
             log::error!("{e}");
             return LRESULT(-1);
         }
-        // `BM_SETCHECK` はラジオを排他にしないので、全部を明示的に置く。
+        // `BM_SETCHECK` does not make radio buttons exclusive, so set all of them explicitly.
         for (index, format) in ChecksumFormat::ALL.iter().enumerate() {
             set_checked(window, format_id(index), *format == self.format);
         }
@@ -422,7 +431,7 @@ impl ChecksumCreateDialog {
         Self { parent }
     }
 
-    /// 作成の設定を尋ねる。`None` は中断（キャンセル・閉じる）。
+    /// Asks for the creation settings. `None` means abort (cancel or close).
     pub fn show(
         &self,
         request: &ChecksumCreateRequest,
@@ -505,7 +514,8 @@ mod tests {
         }
     }
 
-    /// 1 件ならその名前、複数ならフォルダー名、フォルダー名が無ければ `checksums`。
+    /// The name itself for 1 item, the folder name for several, and `checksums` if there is no
+    /// folder name.
     #[test]
     fn default_name_follows_the_selection() {
         assert_eq!(
@@ -522,8 +532,10 @@ mod tests {
         );
     }
 
-    /// まとめるのに名前が空なら確定しない。ファイルごとなら名前欄は見ない。
-    /// 形式のラジオは見出しの右から内容幅ちょうどに収まる（はみ出すと右端の SFV が切れる）。
+    /// Does not confirm if the name is empty while combining. For one file per file, the name
+    /// field is not looked at.
+    /// The format radio buttons fit exactly into the content width from the right of the heading
+    /// (if they stick out, the SFV at the right edge is cut off).
     #[test]
     fn format_radios_fill_the_content_width_exactly() {
         assert_eq!(FORMAT_RADIO_WIDTHS.len(), ChecksumFormat::ALL.len());

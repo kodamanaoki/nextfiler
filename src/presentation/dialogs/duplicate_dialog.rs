@@ -1,17 +1,19 @@
-//! 重複ファイル検索（#879）の結果ダイアログ。
+//! The result dialog of the duplicate file search (#879).
 //!
-//! 走査済みの [`DuplicateScan`] を受け取って重複グループを一覧で見せ、選んだファイルを
-//! 返す。削除はここでは行わない（呼び出し側が既存の削除ジョブへ渡す）ので、ダイアログの
-//! 中でファイルが消えることはない。
+//! It receives the scanned [`DuplicateScan`], shows the duplicate groups in a list, and returns
+//! the files the user chose. Deletion is not done here (the caller hands it to the existing
+//! deletion job), so no file disappears inside the dialog.
 //!
-//! **チェックボックスではなく選択（`LVIS_SELECTED`）で対象を決める。** チェックボックス
-//! （`LVS_EX_CHECKBOXES`）はアプリ内に前例が無く、ダークテーマ・ハイコントラストでの
-//! チェック印の描画を新たに抱えることになる。選択なら `file_verify_dialog` が既に通している
-//! 経路（`LVM_SETITEMSTATE`）で済み、Shift / Ctrl での絞り込みもそのまま効く。
+//! **The target is decided by selection (`LVIS_SELECTED`), not by check boxes.** Check boxes
+//! (`LVS_EX_CHECKBOXES`) have no precedent in the app, and would newly bring the drawing of the
+//! check mark in the dark theme and in high contrast. With selection, the route that
+//! `file_verify_dialog` already takes (`LVM_SETITEMSTATE`) is enough, and narrowing down with
+//! Shift / Ctrl works as it is.
 //!
-//! 行の組み立ては [`duplicate_rows`] / [`summary_text`] / [`selection_text`] という純粋関数へ
-//! 落としてある（`sync_preview_dialog` / `file_verify_dialog` と同じ形）。Win32 のコントロールを
-//! 作らずに並びと文言をユニットテストで押さえられる。
+//! The assembly of the rows is dropped into the pure functions [`duplicate_rows`] /
+//! [`summary_text`] / [`selection_text`] (the same shape as `sync_preview_dialog` /
+//! `file_verify_dialog`). The order and the wording can be pinned by unit tests without creating
+//! Win32 controls.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -44,11 +46,12 @@ use crate::presentation::dialogs::dialog_helper::{
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::utils::format_size;
 
-/// 削除へ渡す 1 件分。表示名を添えるのは、パスから名前を導けない FS があるため（#467）と、
-/// 削除の確認ダイアログが名前で一覧を出すため。
+/// One item handed to the deletion. The display name is attached because some file systems cannot
+/// derive the name from the path (#467), and because the deletion confirmation dialog lists items
+/// by name.
 pub type DeleteTarget = (PathBuf, String);
 
-/// `SS_PATHELLIPSIS`。長いパスを途中で省略して末尾を残す STATIC スタイル。
+/// `SS_PATHELLIPSIS`. A STATIC style that abbreviates a long path in the middle and keeps the end.
 const SS_PATHELLIPSIS: u32 = 0x0000_8000;
 
 const ID_ROOT: i32 = 100;
@@ -59,7 +62,7 @@ const ID_SELECT_EXTRAS: i32 = 104;
 const ID_CLEAR_SELECTION: i32 = 105;
 const ID_DELETE: i32 = 106;
 
-// レイアウト（96 DPI 基準）
+// Layout (relative to 96 DPI)
 const DIALOG_CLIENT_WIDTH: i32 = 720;
 const MARGIN_H: i32 = 16;
 const CONTENT_W: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
@@ -72,17 +75,20 @@ const SELECTION_Y: i32 = SUMMARY_Y + ROW_H + 4;
 const BUTTON_AREA_TOP: i32 = SELECTION_Y + ROW_H + 6;
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + 12;
 const BUTTON_H: i32 = 30;
-/// 左側の 2 ボタン（選択の操作）の初期幅。実際の幅は `BCM_GETIDEALSIZE` の実測へ詰め直すので、
-/// これは「詰め直す前に見えている幅」でしかない（実測が取れなかったときの退避値でもある）。
+/// The initial width of the 2 buttons on the left (the selection operations). The real width is
+/// re-packed to the measurement of `BCM_GETIDEALSIZE`, so this is only "the width visible before
+/// the re-packing" (and also the fallback value when the measurement could not be obtained).
 const WIDE_BUTTON_W: i32 = 170;
-/// 実測した文字幅に足す余白（96 DPI 基準）。`BCM_GETIDEALSIZE` は文字にちょうどの幅を返すため、
-/// そのまま当てるとフォーカス枠と下線付きアクセスキーが縁に接する。
+/// The slack added to the measured text width (relative to 96 DPI). `BCM_GETIDEALSIZE` returns a
+/// width that exactly fits the text, so applying it as it is makes the focus rectangle and the
+/// underlined access key touch the edge.
 const BUTTON_TEXT_SLACK: i32 = 16;
 const BUTTON_GAP: i32 = 8;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
 
-/// グループ / 名前 / 場所 / サイズ。場所（フォルダー）が一番読みたい列——**同じ名前の
-/// ファイルが並ぶのがこの画面の常態**なので、名前だけでは 1 行を識別できない。
+/// Set / Name / Location / Size. The Location (folder) is the column most worth reading —
+/// **lining up files with the same name is the normal state of this screen**, so a row cannot be
+/// identified by its name alone.
 const COL_WIDTHS: [i32; 4] = [60, 200, 316, 112];
 
 fn set_control_text(window: HWND, ctrl_id: i32, text: &str) {
@@ -94,29 +100,32 @@ fn set_control_text(window: HWND, ctrl_id: i32, text: &str) {
     }
 }
 
-/// 一覧 1 行分。
+/// One row of the list.
 ///
-/// 表示用の文字列と削除対象のパスを**同じ 1 つの値から**作る。別々に組み立てると、並べ替えや
-/// 絞り込みを足したときに「画面の N 行目」と「削除する N 番目」がずれ、選んだのと違うファイルを
-/// 消すことになる。
+/// The display strings and the path to delete are built **from one and the same value**. If they
+/// were built separately, adding sorting or filtering would make "the N-th row on the screen" and
+/// "the N-th to delete" drift apart, and a different file from the one chosen would be deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DuplicateRow {
-    /// 何番目の重複グループか（1 起点。表示用）。
+    /// The number of the duplicate group (1-based; for display).
     pub group: usize,
-    /// グループ内での位置（0 起点）。0 が「残す既定の 1 件」。
+    /// The position within the group (0-based). 0 is "the one kept by default".
     pub index_in_group: usize,
     pub name: String,
-    /// 置かれているフォルダー（走査起点からの相対パス。起点直下なら空）。走査が組み立てた値を
-    /// そのまま運ぶ——パスから導き直すと ID ベースのクラウド FS で全行が同じ文字列になる。
+    /// The folder it sits in (a path relative to the scan origin; empty if directly under the
+    /// origin). The value the scan assembled is carried as it is — deriving it again from the path
+    /// would give every row the same string on an ID-based cloud file system.
     pub location: String,
     pub size: u64,
     pub path: PathBuf,
-    /// 基準ファイルの行か（#1466）。基準は削除対象にならない（選択できず、削除対象にも入らない）。
+    /// Whether this is the row of a reference file (#1466). A reference never becomes a deletion
+    /// target (it cannot be selected, and does not enter the deletion targets).
     pub is_reference: bool,
 }
 
 impl DuplicateRow {
-    /// 一覧へ流す 4 列。基準行は場所列の先頭に目印を付ける。
+    /// The 4 columns fed to the list. A reference row gets a marker at the head of the Location
+    /// column.
     pub fn columns(&self) -> [String; 4] {
         let location = if self.is_reference {
             format!(
@@ -136,10 +145,10 @@ impl DuplicateRow {
     }
 }
 
-/// 走査結果を一覧の行へ落とす。
+/// Drops the scan result into rows of the list.
 ///
-/// グループの順序は走査順のまま保つ。**大きい順に並べ替えない**——同じフォルダーを 2 回
-/// 調べたときに同じ画面になることの方が、目視で追ううえでは効く。
+/// The order of the groups is kept as the scan order. **Do not sort them largest first** — getting
+/// the same screen when the same folder is examined twice matters more for following it by eye.
 pub fn duplicate_rows(scan: &DuplicateScan) -> Vec<DuplicateRow> {
     let mut rows = Vec::new();
     for (index, group) in scan.groups.iter().enumerate() {
@@ -158,14 +167,17 @@ pub fn duplicate_rows(scan: &DuplicateScan) -> Vec<DuplicateRow> {
     rows
 }
 
-/// 件数サマリ。読めなかったもの・対象外にしたものがあれば必ず添える。
+/// The count summary. What could not be read and what was excluded are always appended.
 ///
-/// 黙って伏せると、一覧に出ている分だけを見て「配下の重複は全部出ている」と受け取られる
-/// （`sync_preview_dialog` の `unreadable` / `skipped_links` と同じ考え方）。
+/// If they were silently hidden, someone looking only at what is in the list would take it that
+/// "every duplicate below is shown" (the same idea as `unreadable` / `skipped_links` of
+/// `sync_preview_dialog`).
 pub fn summary_text(scan: &DuplicateScan) -> String {
     let files: usize = scan.groups.iter().map(|g| g.files.len()).sum();
-    // 基準を含む走査では「各組 1 個だけ残す」ではなく「基準を残す」が実際にできる操作
-    // （基準の行は選択も削除もできない）。空く量も基準をすべて残した値で数える。
+    // In a scan that includes references, the operation that can really be done is not "keeping
+    // only one in each set" but "keeping the references" (the rows of references can be neither
+    // selected nor deleted). The amount freed is also counted as the value with all the references
+    // kept.
     let size = format_size(scan.total_reclaimable_bytes());
     let mut text = if scan
         .groups
@@ -207,10 +219,12 @@ pub fn summary_text(scan: &DuplicateScan) -> String {
     text
 }
 
-/// 選択状況の 1 行。**空くバイト数まで出す**のが要点で、これが無いと「何件消すか」しか
-/// 分からず、この機能を使う動機（容量を空ける）に対して答えていない。
+/// The 1 line for the selection state. The point is that it **shows even the number of bytes
+/// freed**; without it only "how many items will be deleted" is known, which does not answer the
+/// motive for using this feature (freeing capacity).
 pub fn selection_text(selected: &[&DuplicateRow]) -> String {
-    // 基準行は選べない（`blocks_selection`）が、数え間違いを表示に出さないよう数えない。
+    // A reference row cannot be selected (`blocks_selection`), but it is not counted so that a
+    // miscount is not shown on the display.
     let selected: Vec<&&DuplicateRow> = selected.iter().filter(|r| !r.is_reference).collect();
     if selected.is_empty() {
         return crate::fl!("duplicate-selection-none");
@@ -222,10 +236,12 @@ pub fn selection_text(selected: &[&DuplicateRow]) -> String {
     )
 }
 
-/// 各グループの先頭 1 件を残して他を選ぶときの、選択すべき行の位置。
+/// The positions of the rows to select when keeping the first item of each group and selecting the
+/// rest.
 ///
-/// 「1 件残す」を機械的に決めるので、**全グループが丸ごと消える選び方は作れない**。どれを
-/// 残すかの根拠は無い（走査順の先頭というだけ）ので、押したあとに手で調整できることが前提。
+/// Since "keep 1" is decided mechanically, **a selection in which a whole group disappears cannot
+/// be made**. There is no ground for which one to keep (it is merely the first in scan order), so
+/// the premise is that the user can adjust by hand after pressing it.
 pub fn extra_row_indices(rows: &[DuplicateRow]) -> Vec<usize> {
     rows.iter()
         .enumerate()
@@ -234,15 +250,16 @@ pub fn extra_row_indices(rows: &[DuplicateRow]) -> Vec<usize> {
         .collect()
 }
 
-/// 基準を含む走査か（基準モードの結果か）。
+/// Whether the scan includes references (whether it is a result of the reference mode).
 pub fn has_reference(rows: &[DuplicateRow]) -> bool {
     rows.iter().any(|r| r.is_reference)
 }
 
-/// 「まとめて選択」ボタンで選ぶ行の位置。
+/// The positions of the rows chosen by the select-in-bulk button.
 ///
-/// 基準を含む走査では**基準以外をすべて**（基準は何件あっても残る）。全重複の走査では
-/// 従来どおり各組の 1 個目以外（[`extra_row_indices`]）。
+/// In a scan that includes references, **everything except the references** (the references remain
+/// however many there are). In an all-duplicates scan, as before, everything but the first of each
+/// set ([`extra_row_indices`]).
 pub fn extras_to_select(rows: &[DuplicateRow]) -> Vec<usize> {
     if has_reference(rows) {
         rows.iter()
@@ -255,8 +272,8 @@ pub fn extras_to_select(rows: &[DuplicateRow]) -> Vec<usize> {
     }
 }
 
-/// 選択された行から削除対象を作る。**基準行は入れない**（選択を拒否する門番
-/// [`blocks_selection`] と二重の防御）。
+/// Builds the deletion targets from the selected rows. **Reference rows are not included** (a
+/// double defense together with the gatekeeper [`blocks_selection`], which refuses the selection).
 pub fn delete_targets(selected: &[&DuplicateRow]) -> Vec<DeleteTarget> {
     selected
         .iter()
@@ -265,8 +282,9 @@ pub fn delete_targets(selected: &[&DuplicateRow]) -> Vec<DeleteTarget> {
         .collect()
 }
 
-/// `LVN_ITEMCHANGING` で変更を拒否すべきか。基準行に `LVIS_SELECTED` が**新たに付く**変更だけを
-/// 拒否する（解除や他の状態変更は通す）。`item` が範囲外（全項目を指す -1 を含む）は通す。
+/// Whether to reject the change in `LVN_ITEMCHANGING`. Only a change in which `LVIS_SELECTED` is
+/// **newly set** on a reference row is rejected (deselection and other state changes are let
+/// through). An `item` out of range (including -1, which points at all items) is let through.
 pub fn blocks_selection(
     rows: &[DuplicateRow],
     item: i32,
@@ -284,9 +302,9 @@ pub fn blocks_selection(
 struct DialogState {
     rows: Vec<DuplicateRow>,
     scan: DuplicateScan,
-    /// 走査した起点（表示用）。
+    /// The origin that was scanned (for display).
     root: String,
-    /// 「削除」で確定した対象。閉じただけなら `None`。
+    /// The targets confirmed with "Delete". `None` if the dialog was merely closed.
     result: Option<Vec<DeleteTarget>>,
     h_font: HFONT,
     dpi: u32,
@@ -310,8 +328,8 @@ impl DialogState {
             };
             let _ = InitCommonControlsEx(&icce);
         }
-        // `LVS_SINGLESEL` は付けない。削除対象を複数選ぶのがこの画面の本題で、
-        // Shift / Ctrl での絞り込みがそのまま使える。
+        // `LVS_SINGLESEL` is not set. Choosing several deletion targets is the main point of this
+        // screen, and narrowing down with Shift / Ctrl can be used as it is.
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(WINDOW_STYLE(
@@ -341,7 +359,8 @@ impl DialogState {
                         text.encode_utf16().chain(std::iter::once(0)).collect();
                     let mut col = LVCOLUMNW {
                         mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-                        // サイズは右揃え（桁を揃えないと大小が読み取れない）。
+                        // Size is right-aligned (if the digits do not line up, the magnitudes
+                        // cannot be read).
                         fmt: if index == 3 {
                             LVCFMT_RIGHT
                         } else {
@@ -370,8 +389,9 @@ impl DialogState {
         }
 
         let btn_y = s(BUTTON_Y, dpi);
-        // 選択を操作する 2 つは左に置く。右端の「削除」の隣に並べると、押し間違いが
-        // そのままファイルを消す操作になる。
+        // The 2 buttons that operate on the selection go on the left. If they were lined up next to
+        // "Delete" at the right end, a mistaken press would directly become an operation that
+        // deletes files.
         for (index, (ctrl_id, text)) in [
             (
                 ID_SELECT_EXTRAS,
@@ -397,7 +417,8 @@ impl DialogState {
                     BUTTON_H,
                 )
                 .id(*ctrl_id);
-            // 帯の 2 個目以降は矢印キーで隣へ移れるよう同じ群に置く。
+            // From the 2nd button of the band on, they are put in the same group so that the arrow
+            // keys can move to the neighbor.
             if index == 0 {
                 builder.build()?
             } else {
@@ -413,8 +434,8 @@ impl DialogState {
         .iter()
         .enumerate()
         {
-            // 既定ボタンは「閉じる」。一覧で Enter を押したときに削除が走るのは、
-            // 取り消しの利く操作であっても意図から遠い。
+            // The default button is "Close". Deletion running when Enter is pressed in the list is
+            // far from the user's intent, even for an operation that can be undone.
             let style = WS_CHILD | WS_VISIBLE;
             let builder = ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
@@ -447,24 +468,29 @@ impl DialogState {
             ],
             self.h_font,
         );
-        // フォントを当てた**後**に左の 2 ボタンを実測幅へ詰め直す（当てる前に測ると既定の
-        // システムフォントで測ることになり、実際の描画幅と合わない）。
+        // Re-pack the 2 left buttons to the measured width **after** applying the font (measuring
+        // before applying would measure with the default system font, which does not match the
+        // actual drawn width).
         self.fit_left_buttons(window);
         Ok(())
     }
 
-    /// 左の 2 ボタンを、文字が収まる幅へ詰め直して並べ直す。
+    /// Re-packs the 2 left buttons to a width in which the text fits, and lays them out again.
     ///
-    /// **文字数から幅を決め打つ方法は成立しない**（#643 のハッシュ列と同じ）。UI フォントは
-    /// 比例フォントで、1 文字あたりの幅は言語と DPI で変わる——96 DPI 基準の 170 を与えたところ、
-    /// 150% の実機で「各組の 1 個目以外を選択(&K)」が右端で切れた。`BCM_GETIDEALSIZE` は
-    /// ListView の `LVSCW_AUTOSIZE` に相当し、実際のフォントで測った必要幅を返す。
+    /// **Fixing the width in advance from the number of characters does not work** (the same as
+    /// the hash column of #643). The UI font is proportional, and the width per character changes
+    /// with the language and the DPI — when 170 relative to 96 DPI was given, "Select All But
+    /// First in Each Set" was cut off at the right edge on a 150% real machine.
+    /// `BCM_GETIDEALSIZE` corresponds to `LVSCW_AUTOSIZE` of a ListView, and returns the required
+    /// width measured with the actual font.
     ///
-    /// 右端の「削除」に食い込まないよう上限を設ける。切り詰めた結果また文字が切れるが、
-    /// **ボタンが重なって押し間違えるよりはまし**（この画面の右端はファイルを消すボタンである）。
+    /// An upper limit is set so that it does not run into "Delete" at the right end. The text is
+    /// cut off again as a result of the truncation, but that is **better than the buttons
+    /// overlapping and being pressed by mistake** (the right end of this screen is the button that
+    /// deletes files).
     fn fit_left_buttons(&self, window: HWND) {
         let dpi = self.dpi;
-        // 右端のボタン群の左端。ここより手前で収める。
+        // The left edge of the group of buttons at the right end. Fit in before this.
         let right_limit =
             DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi)[0];
         let mut x = s(MARGIN_H, dpi);
@@ -481,7 +507,8 @@ impl DialogState {
                     Some(LPARAM(&mut ideal as *mut _ as isize)),
                 );
             }
-            // 実測が取れなければ元の幅のまま（取れないのは異常系で、そこで 0 幅にしない）。
+            // If the measurement could not be obtained, keep the original width (failing to obtain
+            // it is an abnormal case, and the width must not become 0 there).
             let wanted = if ideal.cx > 0 {
                 ideal.cx + s(BUTTON_TEXT_SLACK, dpi)
             } else {
@@ -528,7 +555,8 @@ impl DialogState {
         }
     }
 
-    /// 指定した位置の行だけを選択状態にする（他は解除する）。
+    /// Puts only the rows at the given positions into the selected state (the others are
+    /// deselected).
     fn set_selection(&self, window: HWND, selected: &[usize]) {
         let Ok(lv) = (unsafe { GetDlgItem(Some(window), ID_LISTVIEW) }) else {
             return;
@@ -556,7 +584,7 @@ impl DialogState {
         }
     }
 
-    /// 現在選択されている行。
+    /// The rows currently selected.
     fn selected_rows(&self, window: HWND) -> Vec<&DuplicateRow> {
         let Ok(lv) = (unsafe { GetDlgItem(Some(window), ID_LISTVIEW) }) else {
             return Vec::new();
@@ -585,11 +613,13 @@ impl DialogState {
         out
     }
 
-    /// 選択状況の行と「削除」の有効・無効を現在の選択に合わせる。
+    /// Matches the selection-state line and the enabled/disabled state of "Delete" to the current
+    /// selection.
     fn refresh_selection(&self, window: HWND) {
         let selected = self.selected_rows(window);
         set_control_text(window, ID_SELECTION, &selection_text(&selected));
-        // 選択が無いのに押せる「削除」は、押しても何も起きないボタンになる。
+        // A "Delete" that can be pressed with no selection becomes a button that does nothing when
+        // pressed.
         if let Ok(btn) = unsafe { GetDlgItem(Some(window), ID_DELETE) } {
             unsafe {
                 let _ = EnableWindow(btn, !selected.is_empty());
@@ -606,8 +636,9 @@ impl DialogHandler for DialogState {
         }
         self.fill_list(window);
         set_control_text(window, ID_SUMMARY, &summary_text(&self.scan));
-        // 何も選ばずに開く。開いた時点で「1 件目以外」が選ばれていると、確認ダイアログを
-        // 1 回押しただけで大量に消える動線になる。
+        // Open with nothing selected. If "everything but the first" were selected at the moment of
+        // opening, the flow would delete a large amount with a single press through the
+        // confirmation dialog.
         self.refresh_selection(window);
         LRESULT(0)
     }
@@ -627,8 +658,9 @@ impl DialogHandler for DialogState {
                 if targets.is_empty() {
                     return LRESULT(0);
                 }
-                // 確認は呼び出し側の削除経路（`handle_delete_paths_with_fs`）が出す。ここで
-                // 二重に確認すると、同じ操作に確認が 2 回並ぶ。
+                // The confirmation is shown by the caller's deletion route
+                // (`handle_delete_paths_with_fs`). Confirming twice here would line up 2
+                // confirmations for the same operation.
                 self.result = Some(targets);
                 DialogHelper::restore_parent_and_close(window);
             }
@@ -648,17 +680,18 @@ impl DialogHandler for DialogState {
         _wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        // マウス・キーボードどちらの選択変更もここへ来る。`on_command` は WM_COMMAND しか
-        // 見ないので、ListView の選択は WM_NOTIFY で拾うしかない。
+        // A selection change by either mouse or keyboard comes here. `on_command` only looks at
+        // WM_COMMAND, so the only way to pick up the selection of a ListView is WM_NOTIFY.
         if message == WM_NOTIFY {
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.idFrom == ID_LISTVIEW as usize && header.code == LVN_ITEMCHANGED {
                 self.refresh_selection(window);
             }
-            // 基準行を選択状態にする変更を拒否する（TRUE を返すと変更が取り消される）。
-            // 窓プロシージャの戻り値がそのまま ListView へ返る。なお `on_command` の中から
-            // `LVM_SETITEMSTATE` で選ぶ経路は状態を借用中でここへ届かないが、そちらは
-            // `extras_to_select` が基準を含めないので問題ない。
+            // Reject a change that puts a reference row into the selected state (returning TRUE
+            // cancels the change). The return value of the window procedure goes back to the
+            // ListView as it is. Note that the route that selects with `LVM_SETITEMSTATE` from
+            // inside `on_command` does not reach here because the state is borrowed, but that is
+            // no problem because `extras_to_select` does not include references.
             if header.idFrom == ID_LISTVIEW as usize && header.code == LVN_ITEMCHANGING {
                 let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                 let selected = |flags: u32| flags & LVIS_SELECTED.0 != 0;
@@ -689,7 +722,8 @@ impl DuplicateDialog {
         Self { parent }
     }
 
-    /// 走査結果を表示し、削除が選ばれたら対象の `(パス, 表示名)` を返す。閉じただけなら `None`。
+    /// Shows the scan result, and returns the targets as `(path, display name)` if deletion was
+    /// chosen. `None` if the dialog was merely closed.
     pub fn show(
         &self,
         scan: DuplicateScan,
@@ -758,7 +792,7 @@ mod tests {
         }
     }
 
-    /// 基準 2 件 + 非基準 2 件の 1 群（基準は先頭に並ぶ）。
+    /// A group of 2 references + 2 non-references (the references line up at the head).
     fn reference_scan() -> DuplicateScan {
         DuplicateScan {
             groups: vec![DuplicateGroup {
@@ -775,7 +809,8 @@ mod tests {
         }
     }
 
-    /// 基準行は削除対象に入らない（選択を拒否する門番をすり抜けても削除へ渡らない）。
+    /// Reference rows do not enter the deletion targets (even if one slips past the gatekeeper that
+    /// refuses the selection, it is not handed to the deletion).
     #[test]
     fn reference_rows_are_not_delete_targets() {
         crate::tests::i18n::init_i18n();
@@ -789,17 +824,19 @@ mod tests {
                 PathBuf::from(r"C:\work\p\x.bin")
             ]
         );
-        // 選択件数にも数えない。
+        // They are not counted in the number of selected items either.
         assert!(selection_text(&all).contains('2'));
         assert_eq!(selection_text(&all[..2]), selection_text(&[]));
-        // 基準行は選択状態にされない。解除や非基準行は通す。
+        // A reference row is not put into the selected state. Deselection and non-reference rows
+        // are let through.
         assert!(blocks_selection(&rows, 0, false, true));
         assert!(!blocks_selection(&rows, 0, true, false));
         assert!(!blocks_selection(&rows, 2, false, true));
         assert!(!blocks_selection(&rows, -1, false, true));
     }
 
-    /// 基準を含む走査では「基準以外」をすべて選ぶ（2 件目の基準を選ばない）。全重複は従来どおり。
+    /// In a scan that includes references, everything "except the references" is selected (the 2nd
+    /// reference is not selected). An all-duplicates scan is as before.
     #[test]
     fn select_extras_skips_references() {
         let rows = duplicate_rows(&reference_scan());
@@ -810,7 +847,8 @@ mod tests {
         assert_eq!(extras_to_select(&plain), vec![1, 3, 4]);
     }
 
-    /// 基準行は場所列の先頭に目印が付き、非基準行には付かない。
+    /// A reference row gets a marker at the head of the Location column, and a non-reference row
+    /// does not.
     #[test]
     fn reference_marker_prefixes_the_location() {
         crate::tests::i18n::init_i18n();
@@ -842,7 +880,7 @@ mod tests {
         }
     }
 
-    /// 行はグループ番号つきで、走査順のまま並ぶ。
+    /// Rows carry the group number and line up in scan order.
     #[test]
     fn rows_carry_group_numbers_in_scan_order() {
         let rows = duplicate_rows(&scan());
@@ -856,18 +894,23 @@ mod tests {
         );
     }
 
-    /// 場所は**走査が組み立てた値をそのまま**出す。パスから導き直すと、ID ベースのクラウド FS
-    /// （`gdrive://{id}`）で全行が同じ文字列になり、同名ファイルを見分ける列の役目が消える。
+    /// The location shows **the value the scan assembled, as it is**. Deriving it again from the
+    /// path would give every row the same string on an ID-based cloud file system
+    /// (`gdrive://{id}`), and the column would lose its role of telling same-named files apart.
     #[test]
     fn location_column_carries_the_scanned_location() {
         let rows = duplicate_rows(&scan());
         assert_eq!(rows[0].location, "a");
         assert_eq!(rows[1].location, "b");
         assert_eq!(rows[0].name, "photo.jpg");
-        assert_eq!(rows[1].name, "photo.jpg", "名前だけでは区別できない");
+        assert_eq!(
+            rows[1].name, "photo.jpg",
+            "the name alone cannot tell them apart"
+        );
     }
 
-    /// パスの見た目に依らない。実パスが ID でも、走査が持たせた場所がそのまま出る。
+    /// It does not depend on how the path looks. Even if the real path is an ID, the location the
+    /// scan attached is shown as it is.
     #[test]
     fn location_is_not_derived_from_the_path() {
         let scan = DuplicateScan {
@@ -889,7 +932,8 @@ mod tests {
         assert_eq!(duplicate_rows(&scan)[0].location, "写真/2026");
     }
 
-    /// 一覧の 4 列と削除対象のパスは同じ行から出る（画面と操作対象がずれない）。
+    /// The 4 columns of the list and the path of the deletion target come from the same row (the
+    /// screen and the operation target do not drift apart).
     #[test]
     fn columns_and_delete_target_come_from_the_same_row() {
         crate::tests::i18n::init_i18n();
@@ -901,7 +945,8 @@ mod tests {
         assert_eq!(rows[1].path, PathBuf::from(r"C:\work\b\photo.jpg"));
     }
 
-    /// 「1 つ目以外」は各グループの先頭を必ず残す。**全部消える選び方は作れない。**
+    /// "Select All But First in Each Set" always keeps the head of each group. **A selection in
+    /// which everything disappears cannot be made.**
     #[test]
     fn extra_selection_always_keeps_one_per_group() {
         let rows = duplicate_rows(&scan());
@@ -913,26 +958,28 @@ mod tests {
                 .enumerate()
                 .filter(|(i, r)| r.group == group && !extras.contains(i))
                 .count();
-            assert_eq!(kept, 1, "グループ {group} に残るのは 1 件であるべき");
+            assert_eq!(kept, 1, "group {group} should keep exactly 1");
         }
     }
 
-    /// サマリには組数・件数と、1 件ずつ残したときに空く量が出る。
+    /// The summary shows the number of groups and files, and the amount freed when 1 is kept in
+    /// each.
     #[test]
     fn summary_reports_groups_files_and_reclaimable_size() {
         crate::tests::i18n::init_i18n();
         let text = summary_text(&scan());
-        // 2 組 5 ファイル。1 件ずつ残すと 100 × 1 + 100 × 2 = 300 バイト空く。
-        assert!(text.contains('2'), "組数が出ていない: {text}");
-        assert!(text.contains('5'), "ファイル数が出ていない: {text}");
+        // 2 groups, 5 files. Keeping 1 in each frees 100 × 1 + 100 × 2 = 300 bytes.
+        assert!(text.contains('2'), "the set count is not shown: {text}");
+        assert!(text.contains('5'), "the file count is not shown: {text}");
         assert!(
             text.contains(&format_size(300)),
-            "空く量が出ていない: {text}"
+            "the amount freed is not shown: {text}"
         );
     }
 
-    /// 基準を含む走査のサマリは「基準を残す」文言で、空く量は基準をすべて残した値
-    /// （PR#2566 レビュー P3）。基準 2 件＋複製 1 件（各 1000 バイト）なら 1000 バイト。
+    /// The summary of a scan that includes references uses the wording that keeps the references,
+    /// and the amount freed is the value with all the references kept (PR#2566 review P3). With 2
+    /// references + 1 copy (1000 bytes each), it is 1000 bytes.
     #[test]
     fn summary_in_reference_mode_keeps_every_reference() {
         crate::tests::i18n::init_i18n();
@@ -961,8 +1008,8 @@ mod tests {
         );
     }
 
-    /// 読めなかったもの・対象外にしたものは伏せない。伏せると「配下の重複は全部出ている」と
-    /// 受け取られる。
+    /// What could not be read and what was excluded are not hidden. If hidden, it would be taken
+    /// that "every duplicate below is shown".
     #[test]
     fn summary_never_hides_unreadable_or_skipped() {
         crate::tests::i18n::init_i18n();
@@ -974,21 +1021,22 @@ mod tests {
         };
         let text = summary_text(&scan);
         for needle in ["3", "2", "7"] {
-            assert!(text.contains(needle), "{needle} が出ていない: {text}");
+            assert!(text.contains(needle), "{needle} is not shown: {text}");
         }
     }
 
-    /// 選択状況には件数だけでなく**空く量**を出す（この機能を使う動機に答えるため）。
+    /// The selection state shows not only the count but also **the amount freed** (to answer the
+    /// motive for using this feature).
     #[test]
     fn selection_text_reports_count_and_size() {
         crate::tests::i18n::init_i18n();
         let rows = duplicate_rows(&scan());
         let selected: Vec<&DuplicateRow> = vec![&rows[1], &rows[3]];
         let text = selection_text(&selected);
-        assert!(text.contains('2'), "件数が出ていない: {text}");
+        assert!(text.contains('2'), "the count is not shown: {text}");
         assert!(
             text.contains(&format_size(200)),
-            "選択分の合計が出ていない: {text}"
+            "the total of the selection is not shown: {text}"
         );
 
         let empty = selection_text(&[]);
