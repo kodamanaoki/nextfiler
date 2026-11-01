@@ -2221,7 +2221,7 @@ impl ItemListView {
         state.hover.fade.clear();
         stop_hover_fade(self.handle, state);
         cancel_info_tip(self.handle, state);
-        // The list was swapped = the destination of the spring-loaded navigation (#902) has
+        // The list was swapped = the destination of the spring transition (#902) has
         // arrived. Only here is it armed again (the navigation is asynchronous, so this is a guard
         // against firing repeatedly over the old list). It is fine to reset it on a `set_model`
         // that came by a route other than spring — `spring_disarmed` is set only right after the
@@ -2319,7 +2319,7 @@ impl ItemListView {
         inline_edit::take_pending_advance(state)
     }
 
-    /// Takes out the display index of the destination of the spring-loaded navigation (#902)
+    /// Takes out the display index of the destination of the spring transition (#902)
     /// (taking it out clears it). Called on receiving `ILVN_SPRING_NAVIGATE`.
     pub fn take_pending_spring(&self) -> Option<usize> {
         let state = unsafe { state_mut(self.handle) }?;

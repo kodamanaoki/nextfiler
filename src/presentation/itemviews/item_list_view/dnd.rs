@@ -61,13 +61,13 @@ pub(super) struct DndState {
     /// navigation). The timer is re-armed every time the target changes on `ILVM_DRAG_OVER`.
     /// Executed when `SPRING_TIMER_ID` fires.
     pub spring_target: Option<SpringTarget>,
-    /// Whether re-arming is stopped after the list's spring navigation (#902) fired. The navigation
+    /// Whether re-arming is stopped after the list's spring transition (#902) fired. The navigation
     /// is asynchronous (an enumeration job), so without this it would fire repeatedly over **the
     /// stale list from before the navigation** and dive into an unintended level. Released by
     /// [`ItemListView::set_model`](super::ItemListView::set_model) (= the destination's list
     /// arrived) and by `ILVM_DRAG_LEAVE`.
     pub spring_disarmed: bool,
-    /// The display index of the destination of the spring navigation (#902). Set when
+    /// The display index of the destination of the spring transition (#902). Set when
     /// `SPRING_TIMER_ID` fires, and the parent takes it with `take_pending_spring` on receiving
     /// `ILVN_SPRING_NAVIGATE`.
     pub pending_spring: Option<usize>,
@@ -113,7 +113,7 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
     }
 }
 
-/// The drag start point. Discards the frozen drag source left by the spring navigation (#902), and
+/// The drag start point. Discards the frozen drag source left by the spring transition (#902), and
 /// if the grabbed node is a pin of the tree, arms the reordering (#1899).
 ///
 /// **Both are decided anew here each time a drag starts.** If the value of the previous drag
@@ -778,7 +778,7 @@ fn spring_candidate_if_armed(
 /// `armed` is whether a drop is possible (`droppable`) and it is re-armed
 /// ([`DndState::spring_disarmed`] is false). This one argument expresses that no expansion or
 /// navigation happens at a position where a drop is impossible, and that it does not fire
-/// repeatedly over the stale list right after a spring navigation.
+/// repeatedly over the stale list right after a spring transition.
 fn spring_target_for(
     mode: ViewMode,
     armed: bool,
@@ -918,7 +918,7 @@ pub(super) fn on_spring_tick(hwnd: HWND) {
     }
 }
 
-/// Takes out the display index of the destination of the spring navigation (#902) (cleared when
+/// Takes out the display index of the destination of the spring transition (#902) (cleared when
 /// taken out).
 pub(super) fn take_pending_spring(state: &mut ViewState) -> Option<usize> {
     state.dnd.pending_spring.take()
