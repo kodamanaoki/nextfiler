@@ -1,32 +1,38 @@
-//! クリップボード履歴（#1433）。
+//! Clipboard history (#1433).
 //!
-//! NextFiler 自身の「クリップボードへコピー / 切り取り」（`IDM_CLIPBOARD_COPY` / `CUT`）で載せた
-//! 中身を、新しい順に [`AppConfig::clipboard_history_size`] 世代まで覚える。履歴から選ぶと、その
-//! 世代を**クリップボードへ載せ直してから**通常の貼り付けへ流す（選んだ世代がクリップボードの
-//! 中身になるので、Explorer へも貼れる）。載せ直しも同じ投入の合流点
-//! （`FileOperationController::place_on_clipboard`）を通るので、ここへの記録もそこが行う。
+//! Remembers what NextFiler's own "copy / cut to the clipboard" (`IDM_CLIPBOARD_COPY` / `CUT`)
+//! placed there, newest first, up to [`AppConfig::clipboard_history_size`] generations. Choosing
+//! from the history **places that generation on the clipboard again** and then feeds it into the
+//! ordinary paste (the chosen generation becomes the clipboard content, so it can be pasted into
+//! Explorer too). Placing it again also goes through the same merge point for placing
+//! (`FileOperationController::place_on_clipboard`), so the record here is made there as well.
 //!
-//! - **記録するのは自前の投入だけ。** 他アプリのコピーは取り込まない（取り込むには
-//!   `WM_CLIPBOARDUPDATE` のたびに他アプリのデータを読む必要があり、遅延レンダリングを起こす）。
-//! - **同じ集合をもう一度載せたら、行を足さずに先頭へ移す**。種別（コピー / 切り取り）は最新の
-//!   操作が勝つ。
-//! - **切り取りの世代は、NextFiler の貼り付けで移動し終えたら消す。** 貼り付けの move が成功
-//!   したら（`finish_paste_move`）、同じ集合の切り取り世代を [`ClipboardHistory::consume_cut`] で
-//!   消す。移動済みの場所を指す行を残すと、選んだときに「見つからない」で失敗するだけになる。
-//!   **Explorer など他アプリへ貼って移動された場合は分からないので残る**（選ぶと転送が
-//!   「見つからない」で失敗する。選ぶ時点でパスを確かめるのは、UI スレッドで SMB に触れるので
-//!   しない）。
-//! - セッション中だけ保持する。仮想ソースは FS のインスタンス（`Arc<dyn FileSystem>`）を握るので
-//!   永続化できず、ローカルのパスも再起動の後には動いているかもしれない。
-//! - 仮想の世代は、その FS のインスタンスを世代が追い出されるまで握り続ける（タブを閉じても）。
-//!   ネストした書庫なら展開済みの一時ディレクトリもそれまで残る。上限（既定 15・最大 100）で
-//!   打ち切られるので、受け入れている。
-//! - 世代数を減らしたときの切り詰めは、次に載せたとき（[`ClipboardHistory::push`]）と一覧を
-//!   開いたとき（[`ClipboardHistory::truncate`]）に行う。
+//! - **Only NextFiler's own placements are recorded.** Copies made by other apps are not taken in
+//!   (taking them in would mean reading the other app's data on every `WM_CLIPBOARDUPDATE`, which
+//!   triggers delayed rendering).
+//! - **Placing the same set again moves it to the front instead of adding a row.** The kind
+//!   (copy / cut) of the latest operation wins.
+//! - **A cut generation is removed once NextFiler's paste has finished moving.** When the paste's
+//!   move succeeds (`finish_paste_move`), the cut generation of the same set is removed with
+//!   [`ClipboardHistory::consume_cut`]. A row that points at a place already moved from would
+//!   only fail with "not found" when chosen.
+//!   **When another app such as Explorer pasted and moved, it cannot be known, so the row stays**
+//!   (choosing it makes the transfer fail with "not found". Checking the path at the moment of
+//!   choosing is not done, because it would touch SMB on the UI thread).
+//! - It is kept for the session only. A virtual source holds a file system instance
+//!   (`Arc<dyn FileSystem>`), so it cannot be persisted, and a local path may no longer be valid
+//!   after a restart.
+//! - A virtual generation keeps holding its file system instance until the generation is evicted
+//!   (even if the tab is closed). For a nested archive, the temporary directory it was extracted
+//!   into also stays until then. It is cut off by the limit (default 15, at most 100), so this
+//!   is accepted.
+//! - When the number of generations is reduced, truncation happens at the next placement
+//!   ([`ClipboardHistory::push`]) and when the list is opened ([`ClipboardHistory::truncate`]).
 //!
-//! 行の同一性は [`HistoryEntry::id`]（採番は単調増加）で表す。ポップアップのモーダルループの
-//! 間に履歴が動いても（世代の追い出し・切り取りの消費）、閉じた後に id で引き直せば、表示した行と
-//! 別の世代を取り違えない（ナビゲーション履歴の一覧 #1389 と同じ考え方）。
+//! The identity of a row is [`HistoryEntry::id`] (numbering increases monotonically). Even if the
+//! history moves during the popup's modal loop (a generation is evicted, a cut is consumed),
+//! looking it up again by id after the popup closes never mixes up the displayed row with
+//! another generation (the same idea as the navigation history list, #1389).
 //!
 //! [`AppConfig::clipboard_history_size`]: crate::domain::config::AppConfig::clipboard_history_size
 
@@ -38,29 +44,31 @@ use chrono::{DateTime, Local};
 use super::VirtualClipboardSource;
 use crate::presentation::itemviews::virtual_data_object::collect::SourceItem;
 
-/// 履歴 1 世代の中身。
+/// The content of one history generation.
 #[derive(Clone)]
 pub enum HistoryPayload {
-    /// ローカルの実体パス（`CF_HDROP`）。`cut` は切り取りか。
+    /// Local real paths (`CF_HDROP`). `cut` tells whether it is a cut.
     Local { paths: Vec<PathBuf>, cut: bool },
-    /// クラウド / 書庫の項目（遅延レンダリング, #874）。コピーのみ。
+    /// Cloud / archive items (delayed rendering, #874). Copy only.
     Virtual(VirtualHistorySource),
 }
 
-/// 仮想データの世代。載せ直しにはデータオブジェクトの記述子集合（`EntrySet`）が要るが、
-/// それは**持たずに上位項目から作り直す**。載せたときの集合は、クリップボードが別の中身へ
-/// 置き換わった時点で収集を打ち切られている（`VirtualFileDataObject` の `Drop`）。
+/// A generation of virtual data. Placing it again needs the data object's descriptor set
+/// (`EntrySet`), but it is **not kept; it is rebuilt from the top-level items**. The set from the
+/// time of placement has its collection cut off once the clipboard is replaced by other content
+/// (`Drop` of `VirtualFileDataObject`).
 #[derive(Clone)]
 pub struct VirtualHistorySource {
-    /// 自インスタンス内の貼り付けが使う記録（FS・上位項目・出所キー）。
+    /// The record used by a paste inside this instance (FS, top-level items, source key).
     pub source: VirtualClipboardSource,
-    /// 記述子集合を作り直すための上位項目（種別・サイズつき）。
+    /// The top-level items (with kind and size) for rebuilding the descriptor set.
     pub top: Vec<SourceItem>,
 }
 
 impl HistoryPayload {
-    /// 同じ集合か（並び順は問わない）。種別（コピー / 切り取り）は見ない——同じ集合を
-    /// 切り取り直したら、それは同じ世代の種別が変わったと扱う。
+    /// Whether it is the same set (the order does not matter). The kind (copy / cut) is not
+    /// looked at — cutting the same set again is treated as the kind of the same generation
+    /// having changed.
     fn same_set(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local { paths: a, .. }, Self::Local { paths: b, .. }) => same_paths(a, b),
@@ -77,12 +85,12 @@ impl HistoryPayload {
         }
     }
 
-    /// 切り取りの世代か。
+    /// Whether it is a cut generation.
     pub fn is_cut(&self) -> bool {
         matches!(self, Self::Local { cut: true, .. })
     }
 
-    /// 行に出す先頭項目の名前と、残りの件数。
+    /// The name of the first item shown on the row, and the count of the rest.
     pub fn display_names(&self) -> (String, usize) {
         let (first, len) = match self {
             Self::Local { paths, .. } => (
@@ -109,7 +117,7 @@ impl HistoryPayload {
     }
 }
 
-/// 2 つのパス列が集合として等しいか。
+/// Whether two path lists are equal as sets.
 fn same_paths<A, B>(a: A, b: B) -> bool
 where
     A: IntoIterator,
@@ -122,30 +130,32 @@ where
     a == b
 }
 
-/// 履歴の 1 行。
+/// One row of the history.
 #[derive(Clone)]
 pub struct HistoryEntry {
-    /// 世代の同一性。履歴の中で一意で、追い出した後も使い回さない。
+    /// The identity of the generation. Unique within the history, and not reused after eviction.
     pub id: u64,
     pub payload: HistoryPayload,
-    /// 最後に載せた時刻。
+    /// The time it was last placed.
     pub at: DateTime<Local>,
 }
 
-/// 新しい順の履歴。
+/// The history, newest first.
 #[derive(Default)]
 pub struct ClipboardHistory {
-    /// 先頭が最新。
+    /// The front is the newest.
     entries: Vec<HistoryEntry>,
-    /// 次に振る id。
+    /// The id to hand out next.
     next_id: u64,
 }
 
 impl ClipboardHistory {
-    /// 載せた中身を先頭へ記録し、その世代の id を返す。`limit` が 0 なら記録せず `None`
-    /// （残っている世代も捨てる——設定で 0 にしたら履歴は空であるべき）。
+    /// Records the placed content at the front and returns the id of that generation. If `limit`
+    /// is 0, nothing is recorded and `None` is returned (the remaining generations are dropped
+    /// too — once the setting is 0, the history should be empty).
     ///
-    /// 同じ集合の世代が既にあれば、それを外して先頭へ置き直す（id は新しく振る）。
+    /// If a generation of the same set already exists, it is taken out and put at the front again
+    /// (a new id is assigned).
     pub fn push(
         &mut self,
         payload: HistoryPayload,
@@ -164,29 +174,31 @@ impl ClipboardHistory {
         Some(id)
     }
 
-    /// 新しい順で `limit` 世代を超える分を捨てる（設定で世代数を減らした後に一覧を開いたとき）。
+    /// Drops what exceeds `limit` generations in newest-first order (when the list is opened after
+    /// the setting reduced the number of generations).
     pub fn truncate(&mut self, limit: usize) {
         self.entries.truncate(limit);
     }
 
-    /// 新しい順の全行。
+    /// All rows, newest first.
     pub fn entries(&self) -> &[HistoryEntry] {
         &self.entries
     }
 
-    /// 履歴が空か。
+    /// Whether the history is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// `id` の世代。追い出された・消費された世代は `None`。
+    /// The generation of `id`. `None` for a generation that was evicted or consumed.
     pub fn get(&self, id: u64) -> Option<&HistoryEntry> {
         self.entries.iter().find(|e| e.id == id)
     }
 
-    /// `paths` と同じ集合の**切り取り**世代を消す（貼り付けの move が成功した後, #1433）。
-    /// 消したら `true`。同じ集合のコピー世代は消さない（コピーした中身は移動の後も元の場所を
-    /// 指してはいないが、そもそも同じ集合はコピーと切り取りで 1 行にまとまっている）。
+    /// Removes the **cut** generation of the same set as `paths` (after the paste's move
+    /// succeeded, #1433). Returns `true` if it removed one. The copy generation of the same set
+    /// is not removed (copied content does not point at the original place after a move either,
+    /// but in the first place the same set is already merged into one row for copy and cut).
     pub fn consume_cut(&mut self, paths: &[PathBuf]) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| match &e.payload {
@@ -200,7 +212,7 @@ impl ClipboardHistory {
     }
 }
 
-/// 行に出す時刻。今日なら `HH:MM`、それ以外は `MM/DD HH:MM`。
+/// The time shown on a row: `HH:MM` for today, `MM/DD HH:MM` otherwise.
 pub fn time_label(at: &DateTime<Local>, now: &DateTime<Local>) -> String {
     if at.date_naive() == now.date_naive() {
         at.format("%H:%M").to_string()
@@ -274,7 +286,7 @@ mod tests {
         let mut h = ClipboardHistory::default();
         h.push(local(&["C:\\a", "C:\\b"], false), at(9, 0), 15);
         h.push(local(&["C:\\c"], false), at(9, 1), 15);
-        // 並びが違っても同じ集合。切り取り直したので種別は切り取りになる。
+        // The same set even if the order differs. It was cut again, so the kind becomes cut.
         h.push(local(&["C:\\b", "C:\\a"], true), at(9, 2), 15);
         assert_eq!(h.entries().len(), 2);
         assert!(h.entries()[0].payload.is_cut());
@@ -302,7 +314,8 @@ mod tests {
         assert!(h.is_empty());
     }
 
-    /// 世代数を減らした後の切り詰めは、新しい世代を残す。0 なら空になる。
+    /// Truncation after reducing the number of generations keeps the newer generations. With 0 it
+    /// becomes empty.
     #[test]
     fn truncate_keeps_the_newest() {
         let mut h = ClipboardHistory::default();
@@ -333,7 +346,7 @@ mod tests {
                 vec![PathBuf::from("C:\\copy")]
             ]
         );
-        // コピーの世代は同じパスでも消さない。
+        // A copy generation is not removed even for the same paths.
         assert!(!h.consume_cut(&[PathBuf::from("C:\\copy")]));
         assert_eq!(h.entries().len(), 2);
     }
@@ -344,10 +357,11 @@ mod tests {
         let a = h.push(local(&["C:\\a"], false), at(9, 0), 1).unwrap();
         let b = h.push(local(&["C:\\b"], false), at(9, 1), 1).unwrap();
         assert_ne!(a, b);
-        // 追い出された世代の id では引けない（別の世代を取り違えない）。
+        // A generation that was evicted cannot be looked up by its id (it is not mixed up with
+        // another generation).
         assert!(h.get(a).is_none());
         assert!(h.get(b).is_some());
-        // 同じ集合を載せ直すと新しい id になる。
+        // Placing the same set again gives a new id.
         let b2 = h.push(local(&["C:\\b"], false), at(9, 2), 1).unwrap();
         assert_ne!(b, b2);
         assert!(h.get(b).is_none());
@@ -359,13 +373,13 @@ mod tests {
         let fs2 = mock_fs();
         let mut h = ClipboardHistory::default();
         h.push(virtual_of(&fs1, &["/a"]), at(9, 0), 15);
-        // 別の FS インスタンスの同じパスは別の世代。
+        // The same path on a different FS instance is a different generation.
         h.push(virtual_of(&fs2, &["/a"]), at(9, 1), 15);
         assert_eq!(h.entries().len(), 2);
-        // 同じ FS の同じ集合は 1 行にまとまる。
+        // The same set on the same FS is merged into one row.
         h.push(virtual_of(&fs1, &["/a"]), at(9, 2), 15);
         assert_eq!(h.entries().len(), 2);
-        // ローカルの同名パスとは混ざらない。
+        // It is not mixed up with a local path of the same name.
         h.push(local(&["/a"], false), at(9, 3), 15);
         assert_eq!(h.entries().len(), 3);
     }
@@ -380,7 +394,7 @@ mod tests {
             local(&["C:\\x\\a.txt", "C:\\x\\b.txt", "C:\\x\\c"], true).display_names(),
             ("a.txt".to_string(), 2)
         );
-        // ドライブのルートは名前が無いのでパスそのものを出す。
+        // A drive root has no name, so the path itself is shown.
         assert_eq!(
             local(&["C:\\"], false).display_names(),
             ("C:\\".to_string(), 0)
