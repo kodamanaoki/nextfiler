@@ -100,7 +100,7 @@ impl ArchivePasswordController {
     /// Asks for a key with the explicit command and stores it (the delivery target of
     /// `ModalDialogKind::ArchivePasswordEntry`).
     ///
-    /// The borrow has 3 segments (the same shape as
+    /// The borrow has 3 stages (the same shape as
     /// [`DirectoryListingController::open_archive_password`], #1942):
     /// 1. **Before opening** — mark the ledger and take the dialog service **by value**.
     /// 2. **During the modal** — zero borrows.

@@ -251,7 +251,7 @@ impl ArchiveEncodingController {
     /// from keys, so showing it at the mouse cursor position could open it somewhere on another
     /// monitor), and that is decided by [`popup_anchor`](Self::popup_anchor).
     ///
-    /// It does not touch `WindowState`, so it can be called from the "before opening" segment of
+    /// It does not touch `WindowState`, so it can be called from the "before opening" stage of
     /// the popup (#1725).
     fn build_encoding_menu(
         builder: MenuBuilder,

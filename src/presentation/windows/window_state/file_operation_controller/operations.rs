@@ -232,7 +232,7 @@ fn retain_not_excluded(
         .collect()
 }
 
-/// The material gathered before the New Folder dialog is opened (segment 1) (#1942).
+/// The material gathered before the New Folder dialog is opened (stage 1) (#1942).
 ///
 /// Nothing that borrows `WindowState` goes in — only values that can be held across the modal loop
 /// can be put here.
@@ -251,7 +251,7 @@ struct CreateDirRequest {
     entered_last_time: bool,
 }
 
-/// The material fixed before the compress dialog is opened (segment 0) (#1942).
+/// The material fixed before the compress dialog is opened (stage 0) (#1942).
 ///
 /// **The targets, the parent of the destination and the FS are those at the moment of the press.**
 /// Enumeration and watching are still delivered while the dialog is open, so re-reading the
@@ -275,7 +275,7 @@ pub struct CompressRequest {
     default_name: String,
 }
 
-/// The material fixed before the extract dialog is opened (segment 0) (#1942).
+/// The material fixed before the extract dialog is opened (stage 0) (#1942).
 ///
 /// Even with a single verb, the dialog shown and the submission destination change depending on
 /// where the target is located (the comment of
@@ -309,7 +309,7 @@ pub enum ExtractRequest {
     },
 }
 
-/// The material fixed before the split dialog is opened (segment 0) (#868 / #1942).
+/// The material fixed before the split dialog is opened (stage 0) (#868 / #1942).
 pub struct SplitRequest {
     /// The one item to split. Its name and size are used for the default value and the progress.
     item: crate::domain::FileItem,
@@ -339,7 +339,7 @@ enum DuplicateApproval {
     Declined,
 }
 
-/// The material fixed before the transfer confirmation dialog is opened (segment 0) (#1484 /
+/// The material fixed before the transfer confirmation dialog is opened (stage 0) (#1484 /
 /// #1957).
 ///
 /// It carries the arguments of `submit_transfer_with_policy` as they are — they are **values after
@@ -386,7 +386,7 @@ struct ExternalDropTransfer {
     /// is the setting that does not ask.
     ///
     /// **It is carried as an `Arc` so that it can be used after the borrow is closed.** Only while
-    /// this is `Some` does segment 2 run, and during it no borrow of `WindowState` is alive.
+    /// this is `Some` does stage 2 run, and during it no borrow of `WindowState` is alive.
     confirm_with: Option<std::sync::Arc<dyn crate::presentation::dialogs::service::DialogService>>,
 }
 
@@ -1350,7 +1350,7 @@ impl FileOperationController {
     /// Confirms before starting a transfer and, if approved, submits it (#1484; the post goes to
     /// the delivery destination of [`ModalDialogKind::TransferConfirm`], #1957).
     ///
-    /// The borrow is in 3 segments (the same shape as `popup_host`). All gatekeepers are already
+    /// The borrow is in 3 stages (the same shape as `popup_host`). All gatekeepers are already
     /// done in [`Self::submit_transfer_with_policy`], and what remains here is only "ask, and
     /// connect the answer to the submission". **The material is not looked up again** — navigation
     /// and watch events are still delivered while modal, so re-taking the selection or the
@@ -1870,7 +1870,7 @@ impl FileOperationController {
         Self::post_modal(window, ModalDialogKind::CreateDir { prefer_move: true });
     }
 
-    /// The **before-opening** part of creating a new folder (segment 1). Gathers the dialog's
+    /// The **before-opening** part of creating a new folder (stage 1). Gathers the dialog's
     /// material as values.
     ///
     /// Nothing can be created in a read-only place (an archive, etc.) or a synthetic view such as
@@ -1971,7 +1971,7 @@ impl FileOperationController {
     /// The body of creating a new folder (the delivery destination of
     /// [`ModalDialogKind::CreateDir`], #1942).
     ///
-    /// Splits the borrow into 3 segments, "before opening / while modal / after closing" (the same
+    /// Splits the borrow into 3 stages, "before opening / while modal / after closing" (the same
     /// shape as `popup_host`). **Only `prefer_move` is put on the post** — the place to create is
     /// the active pane's current folder and can be taken again from `WindowState`. The material for
     /// the move (the selection) is by design gathered **after the dialog** (the comment of
@@ -3036,7 +3036,7 @@ impl FileOperationController {
     /// Shows the delete confirmation and, if approved, submits it (the delivery destination of
     /// [`ModalDialogKind::DeleteConfirm`], #1942).
     ///
-    /// The borrow is in 3 segments (the same shape as `popup_host`). All gatekeepers are already
+    /// The borrow is in 3 stages (the same shape as `popup_host`). All gatekeepers are already
     /// done in [`Self::delete_paths_inner`], and what remains here is only "ask, and connect the
     /// answer to the execution".
     ///
@@ -3854,7 +3854,7 @@ impl FileOperationController {
     /// Opens the single-rename dialog (the delivery target of [`ModalDialogKind::RenameItem`],
     /// #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper was already
+    /// The borrow has 3 stages (the same shape as `popup_host`). The gatekeeper was already
     /// passed in [`Self::handle_rename_path`]; here it only asks and submits.
     ///
     /// `old_key` is the source key for rename following (#1319). **It carries along as is what was
@@ -4075,7 +4075,7 @@ impl FileOperationController {
     /// Opens the batch rename dialog and submits a job if execution is chosen (the delivery target
     /// of [`ModalDialogKind::BatchRename`], #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`).
+    /// The borrow has 3 stages (the same shape as `popup_host`).
     ///
     /// # Safety
     ///
@@ -4925,7 +4925,7 @@ impl FileOperationController {
     /// The body of copy / move with exclusion (the delivery target of
     /// [`ModalDialogKind::ExcludeTransfer`], #1942).
     ///
-    /// Splits the borrow into 3 segments, "before opening / while modal / after closing" (the same
+    /// Splits the borrow into 3 stages, "before opening / while modal / after closing" (the same
     /// shape as `open_create_dir`).
     ///
     /// # Safety
@@ -4959,7 +4959,7 @@ impl FileOperationController {
         Self::finish_transfer_excluding(state, window, is_move, input);
     }
 
-    /// After the exclusion-pattern dialog is closed (segment 2 of
+    /// After the exclusion-pattern dialog is closed (stage 2 of
     /// [`Self::open_transfer_excluding`]).
     ///
     /// If `input` is `None` (canceled) or blank (only `;` etc.), nothing is transferred — a blank
@@ -5407,14 +5407,14 @@ impl FileOperationController {
     /// the context at the time of the key press is gone, so it does not substitute another pane
     /// and submit.
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper was already
+    /// The borrow has 3 stages (the same shape as `popup_host`). The gatekeeper was already
     /// passed in [`Self::handle_transfer_paths`]; here it only asks for the destination, resolves
     /// it and submits.
     ///
     /// The dialog lists **the same-name conflict policy for that one transfer only** (the
     /// "Conflict" combo, #2017). The initial value is the setting `[file_operations]
     /// unattended`; the [`TransferPolicy`](super::TransferPolicy) resolved before opening
-    /// (segment 1) is carried across the modal, and only `unattended` is overwritten with the
+    /// (stage 1) is carried across the modal, and only `unattended` is overwritten with the
     /// confirmed value when submitting — the setting is read once, the same as on the immediate
     /// submission route, and the initial value and the submitted policy come from the same
     /// generation. The choice is not written back to the settings (one time only).
@@ -6068,7 +6068,7 @@ impl FileOperationController {
     /// Asks for the link-creation destination and submits (the delivery target of
     /// [`ModalDialogKind::CreateLinks`], #1342).
     ///
-    /// The borrow has 3 segments (the same shape as [`Self::open_transfer_destination`]). Most of
+    /// The borrow has 3 stages (the same shape as [`Self::open_transfer_destination`]). Most of
     /// the gatekeeping was done in [`Self::handle_create_links`], and what remains here is only the
     /// judgment of the **destination** — that it is not a synthetic view, that the destination FS
     /// can create links (`supports_link_creation`), and that it is the same FS as the source. If
@@ -6546,7 +6546,7 @@ impl FileOperationController {
     ///
     /// It can wait synchronously because **this function is not inside the `wnd_proc` borrow**.
     /// `Drop` is a COM call, and the caller's `with_state` creates the `&mut WindowState` on the
-    /// spot. So if the borrow is split into 3 segments, it does not overlap a `wnd_proc` that
+    /// spot. So if the borrow is split into 3 stages, it does not overlap a `wnd_proc` that
     /// re-enters during `MessageBoxW` (the same shape as `popup_host`; that is why this function
     /// takes `window` rather than `state`).
     ///
@@ -6633,7 +6633,7 @@ impl FileOperationController {
         submitted
     }
 
-    /// Passes the external drop through the gatekeeper and fixes the material to submit (segment 1
+    /// Passes the external drop through the gatekeeper and fixes the material to submit (stage 1
     /// of [`Self::handle_external_drop`]).
     ///
     /// **Whatever ends before the confirmation is finished here** (reorder, shortcut creation,
@@ -6724,11 +6724,11 @@ impl FileOperationController {
         }
 
         // Take out the `DialogService` only when it has been decided to ask. It is carried in an
-        // `Arc` **so that it can be used after the borrow is closed** (segment 2 has zero borrows).
+        // `Arc` **so that it can be used after the borrow is closed** (stage 2 has zero borrows).
         let confirm_with = Self::transfer_needs_confirm(state, is_move)
             .then(|| state.services.dialog_service.clone());
         // Resolve the policy here, not right before the submission. If the setting were re-read
-        // across segment 2, a change made while the confirmation is being answered would take
+        // across stage 2, a change made while the confirmation is being answered would take
         // effect within the same operation.
         let policy = super::transfer_policy(state);
         let _ = window;
@@ -8775,7 +8775,7 @@ impl FileOperationController {
     /// Opens the list of bookmarks as the transfer destination (the delivery target of
     /// [`ModalDialogKind::TransferToRegisteredFolder`], #1942).
     ///
-    /// The borrow is split into 3 segments "before opening / during the modal / after closing"
+    /// The borrow is split into 3 stages "before opening / during the modal / after closing"
     /// (the same shape as `popup_host`).
     ///
     /// `sources` is the item list that the posting side resolved down to each item's source FS and
@@ -9276,7 +9276,7 @@ impl FileOperationController {
     /// Confirms a duplicate of several items and submits it if approved (the delivery target of
     /// [`ModalDialogKind::DuplicateConfirm`], #1957).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The approval decision remains
+    /// The borrow has 3 stages (the same shape as `popup_host`). The approval decision remains
     /// in the one place [`Self::confirm_duplicate`], and here it only asks and submits.
     ///
     /// # Safety
@@ -9316,7 +9316,7 @@ impl FileOperationController {
     /// Opens the input dialog for the duplicate name (the delivery target of
     /// [`ModalDialogKind::DuplicateName`], #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). **The conditions for not
+    /// The borrow has 3 stages (the same shape as `popup_host`). **The conditions for not
     /// submitting are as in the convention of [`Self::confirm_duplicate`]** — closed, emptied, or
     /// confirmed with the original name.
     ///
@@ -9761,7 +9761,7 @@ impl FileOperationController {
     /// Opens the compress dialog and submits the job once confirmed (the delivery target of
     /// [`ModalDialogKind::Compress`], #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The target, the destination's
+    /// The borrow has 3 stages (the same shape as `popup_host`). The target, the destination's
     /// parent, and the FS were fixed at the moment of the press and carried along, so the
     /// selection is not re-read after closing.
     ///
@@ -10206,9 +10206,9 @@ impl FileOperationController {
     /// Asks for the extract destination and executes (the delivery target of
     /// [`ModalDialogKind::Extract`], #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). Only the dialog shown differs
+    /// The borrow has 3 stages (the same shape as `popup_host`). Only the dialog shown differs
     /// between extracting a whole archive and taking out from inside an archive; the way the
-    /// segments are split is the same.
+    /// stages are split is the same.
     ///
     /// # Safety
     ///
@@ -10707,7 +10707,7 @@ impl FileOperationController {
     /// Asks for the split conditions and submits the job (the delivery target of
     /// [`ModalDialogKind::Split`], #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`).
+    /// The borrow has 3 stages (the same shape as `popup_host`).
     ///
     /// # Safety
     ///

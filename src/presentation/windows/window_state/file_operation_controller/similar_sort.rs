@@ -315,7 +315,7 @@ impl FileOperationController {
 
     /// The preview of the auto-sort (the delivery target of [`ModalDialogKind::SimilarSort`]).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper has already run
+    /// The borrow has 3 stages (the same shape as `popup_host`). The gatekeeper has already run
     /// in [`Self::handle_similar_sort`].
     ///
     /// # Safety
@@ -339,7 +339,7 @@ impl FileOperationController {
         Self::finish_similar_sort(state, window, modal, choice);
     }
 
-    /// After the preview closes (segment 3 of [`Self::open_similar_sort`]). If `choice` is `None`
+    /// After the preview closes (stage 3 of [`Self::open_similar_sort`]). If `choice` is `None`
     /// (canceled), nothing is carried.
     pub(super) fn finish_similar_sort(
         state: &mut WindowState,

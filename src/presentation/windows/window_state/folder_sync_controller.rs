@@ -321,7 +321,7 @@ impl FolderSyncController {
     /// Opens the sync preview and, if approved, submits the execution (the delivery target of
     /// [`ModalDialogKind::SyncPreview`], #1942).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take the initial mode and the font **by value** (with zero
     ///    differences, close it here).
     /// 2. **While modal** — zero borrows.

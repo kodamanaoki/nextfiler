@@ -1072,7 +1072,7 @@ impl FileOperationController {
     /// Confirms the subtree application of the view settings and, if approved, submits the scan
     /// job (the delivery destination of [`ModalDialogKind::ApplyViewPropsConfirm`], #1957).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper (whether the
+    /// The borrow has 3 stages (the same shape as `popup_host`). The gatekeeper (whether the
     /// target is a real directory tree) is already done in [`Self::apply_view_props_to_subtree`].
     ///
     /// # Safety

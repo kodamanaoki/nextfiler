@@ -439,7 +439,7 @@ impl RemoteEditController {
     /// Asks whether to write back and follows the answer (the delivery target of
     /// [`ModalDialogKind::RemoteEditUpload`]).
     ///
-    /// The borrow has 3 segments (the same shape as `confirm_apply_view_props`, #1957).
+    /// The borrow has 3 stages (the same shape as `confirm_apply_view_props`, #1957).
     ///
     /// # Safety
     ///

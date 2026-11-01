@@ -90,7 +90,7 @@ impl ShownListing {
     }
 }
 
-/// The material gathered before the criteria dialog is opened (segment 1) (#1942).
+/// The material gathered before the criteria dialog is opened (stage 1) (#1942).
 ///
 /// Nothing that borrows `WindowState` goes in — [`FolderIndex`] is an independent value once
 /// folded, so it can be held across the modal loop.
@@ -150,7 +150,7 @@ impl FolderCompareController {
         );
     }
 
-    /// Before the criteria dialog is opened (segment 1), gathers the opposite pane's index and the
+    /// Before the criteria dialog is opened (stage 1), gathers the opposite pane's index and the
     /// display material by value.
     ///
     /// If it is not the dual-pane view, it notifies with a toast and returns `None` (there is no
@@ -229,7 +229,7 @@ impl FolderCompareController {
     /// The body of the folder comparison mark (the delivery target of
     /// [`ModalDialogKind::FolderCompare`], #1942).
     ///
-    /// The borrow is split into 3 segments, "before opening / while modal / after closing" (the
+    /// The borrow is split into 3 stages, "before opening / while modal / after closing" (the
     /// same shape as `popup_host`). Canceling the dialog does not change the marks either. The
     /// assignment is additive, and the existing marks of rows that did not match are not removed
     /// (see [`ItemListController::on_mark_by_compare`]).

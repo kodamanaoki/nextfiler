@@ -281,7 +281,7 @@ impl FilePropertiesController {
     /// Opens the attribute-change dialog (the delivery target of
     /// [`ModalDialogKind::AttributeChange`], #1940).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take only the font, **by value** (the target was fixed by the
     ///    poster).
     /// 2. **During the modal** — zero borrows.
@@ -298,7 +298,7 @@ impl FilePropertiesController {
     ) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // Segment 1.
+        // Stage 1.
         let target_label = if items.len() == 1 {
             items[0].name.clone()
         } else {
@@ -310,11 +310,11 @@ impl FilePropertiesController {
             return;
         };
 
-        // Segment 2.
+        // Stage 2.
         let dialog = PropertyDialog::new(window);
         let result = dialog.show(&target_label, h_font);
 
-        // Segment 3.
+        // Stage 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -549,7 +549,7 @@ impl FilePropertiesController {
     /// [`ModalDialogKind::TimestampChange`], #1940).
     ///
     /// The capability check and the fixing of the target were done by the poster
-    /// ([`Self::apply_timestamp_change`]), so this has only the 3 segments "build the initial
+    /// ([`Self::apply_timestamp_change`]), so this has only the 3 stages "build the initial
     /// values → open → submit".
     ///
     /// # Safety
@@ -567,7 +567,7 @@ impl FilePropertiesController {
             .as_writable()
             .map(|w| w.timestamp_change_support())
             .unwrap_or(TimestampSupport::None);
-        // Segment 1.
+        // Stage 1.
         let initial = Self::prefill_timestamps(&active_fs, focused.as_ref(), support);
         let Some(h_font) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
@@ -575,11 +575,11 @@ impl FilePropertiesController {
             return;
         };
 
-        // Segment 2.
+        // Stage 2.
         let dialog = TimestampDialog::new(window);
         let result = dialog.show(initial, support, h_font);
 
-        // Segment 3.
+        // Stage 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -716,7 +716,7 @@ impl FilePropertiesController {
     /// Confirms the unblock and, if approved, submits the job (the delivery target of
     /// [`ModalDialogKind::UnblockConfirm`], #1373).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`). The gatekeeper (capability
+    /// The borrow has 3 stages (the same shape as `popup_host`). The gatekeeper (capability
     /// check, fixing the target) has already run in [`Self::handle_unblock`].
     ///
     /// # Safety

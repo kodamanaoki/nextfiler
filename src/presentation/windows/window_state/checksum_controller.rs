@@ -145,7 +145,7 @@ impl ChecksumController {
     /// Shows the options dialog and, once confirmed, submits the job (the delivery target of
     /// [`ModalDialogKind::ChecksumCreate`]).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take the font and the service **by value**.
     /// 2. **While modal** — zero borrows.
     /// 3. **After closing** — re-acquire and submit.
@@ -320,7 +320,7 @@ impl ChecksumController {
     }
 
     /// Shows the verification result (the delivery target of [`ModalDialogKind::ChecksumVerify`]).
-    /// The 3 borrow segments are the same as [`open_create`](Self::open_create).
+    /// The 3 borrow stages are the same as [`open_create`](Self::open_create).
     ///
     /// # Safety
     ///
@@ -336,7 +336,7 @@ impl ChecksumController {
         if outcome.rows.is_empty() && outcome.sources.is_empty() {
             return;
         }
-        // Segment 1.
+        // Stage 1.
         let Some((h_font, dialog_service)) =
             (unsafe { popup_host::state_of(window) }).map(|state| {
                 (
@@ -347,9 +347,9 @@ impl ChecksumController {
         else {
             return;
         };
-        // Segment 2.
+        // Stage 2.
         dialog_service.show_checksum_verify_dialog(window, outcome, h_font);
-        // Segment 3.
+        // Stage 3.
         if let Some(state) = unsafe { popup_host::state_of(window) } {
             LayoutController::restore_focus(state);
         }

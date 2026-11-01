@@ -447,7 +447,7 @@ impl TransferReportController {
     /// Opens the list of transfer results (the delivery target of
     /// [`ModalDialogKind::TransferReport`], #1940).
     ///
-    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// The borrow has 3 stages (the same shape as `popup_host`):
     /// 1. **Before opening** — take only the font **by value**.
     /// 2. **During the modal** — zero borrows.
     /// 3. **After closing** — re-take it and submit the chosen sources as a retry.
@@ -464,20 +464,20 @@ impl TransferReportController {
     ) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // Segment 1.
+        // Stage 1.
         let Some(h_font) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
         else {
             return;
         };
-        // Segment 2.
+        // Stage 2.
         let selected = crate::presentation::dialogs::transfer_report_dialog::show(
             window,
             &report.unfinished,
             pending.is_move,
             h_font,
         );
-        // Segment 3.
+        // Stage 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
