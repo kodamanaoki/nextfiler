@@ -1,54 +1,67 @@
-//! 内蔵コマンドの列を順に実行する（#1536）。
+//! Runs a sequence of built-in commands in order (#1536).
 //!
-//! `[[user_commands]]` に `steps = ["select-all", "clipboard-copy"]` と書いた登録は、外部
-//! プロセスを起こす代わりに、名前を並べた内蔵コマンドを**前のステップが落ち着いてから**
-//! 1 つずつ実行する。
+//! An entry in `[[user_commands]]` written with `steps = ["select-all", "clipboard-copy"]` does not
+//! start an external process; it runs the listed built-in commands one at a time, **after the
+//! previous step has settled**.
 //!
-//! # 「落ち着いた」をどう測るか
+//! # How "settled" is measured
 //!
-//! 内蔵コマンドは `CommandHandler::handle` で同期に呼べるが、戻り値は常に同じで、戻った時点で
-//! 何が起きたか（同期で済んだ・ジョブを投入した・モーダルを投函した・門番で何もしなかった）は
-//! 分からない。そこでコマンドの中身を分類せず、**起きたことを外から数える**:
+//! A built-in command can be called synchronously through `CommandHandler::handle`, but the return
+//! value is always the same, and at the moment it returns there is no telling what happened (it
+//! finished synchronously, it submitted a job, it posted a modal, the gatekeeper did nothing). So
+//! the contents of the command are not classified; instead **what happened is counted from the
+//! outside**:
 //!
-//! | 待つもの | 数える場所 |
+//! | What is waited for | Where it is counted |
 //! | :--- | :--- |
-//! | ステップの開始後に採番されたジョブ（種別を問わない） | `JobManager::has_pending_since`（開始時の `next_job_id` が目印） |
-//! | 汎用経路のジョブの結末 | 投入: `FileOperationController::record_job_submission`／完了: `handle_file_op_complete` |
-//! | モーダル・ポップアップ | 投函: `try_post_app_message`／配送の出口: `app_messages::handle` の末尾 |
-//! | 一覧の再列挙の反映 | 各ペインの `in_flight_listing`（コピー後の再列挙まで待ち、次のステップを古い一覧へ効かせない） |
+//! | Jobs numbered after the step started (any kind) | `JobManager::has_pending_since` (the `next_job_id` at the start is the marker) |
+//! | The outcome of a generic-route job | Submission: `FileOperationController::record_job_submission` / completion: `handle_file_op_complete` |
+//! | Modals and popups | Posting: `try_post_app_message` / the delivery exit: the end of `app_messages::handle` |
+//! | The list's re-listing taking effect | `in_flight_listing` of each pane (waits through the re-listing after a copy, so the next step does not act on a stale list) |
 //!
-//! ジョブを種別を問わず数えるのは、**ジョブの前に結果を専用メッセージで運ぶ段を挟む**コマンドが
-//! あるため（`duplicate` は複製名の解決 `RESOLVE_DUPLICATE_NAME` を済ませてから複製を投入する）。
-//! その段は UI 側の記帳を通らないので、汎用経路の記帳だけを見ると何も起きていないように見え、
-//! 名前の解決中に次のステップが走る（セルフレビュー high）。registry からの削除は完了通知より
-//! 前なので、空になった時点で結果のメッセージも投函済み＝その配送で起きた続き（モーダル・
-//! 本体のジョブ）は配送の後で数えられている。
+//! Jobs are counted regardless of kind because some commands **insert a stage that carries its
+//! result in a dedicated message before the job** (`duplicate` finishes resolving the duplicate
+//! name with `RESOLVE_DUPLICATE_NAME` and only then submits the duplication). That stage does not
+//! pass through the UI-side bookkeeping, so looking only at the generic route's bookkeeping makes
+//! it look as if nothing is happening, and the next step runs while the name is still being
+//! resolved (self-review, high). The removal from the registry comes before the completion
+//! notification, so by the time it is empty the result message has also been posted, i.e. whatever
+//! continuation that delivery produced (a modal, the main job) has been counted after the delivery.
 //!
-//! 全部が空になったらステップは落ち着いた。見直しは**投函で**行う
-//! （[`AppMessage::AdvanceCommandSequence`]）——落ち着いたと分かる地点はどれも別の処理の途中なので、
-//! そこで次のコマンドを走らせると完了処理の残りより先に動く。
+//! When everything is empty, the step has settled. The re-check is done **by posting**
+//! ([`AppMessage::AdvanceCommandSequence`]) — every point where it is known to have settled is in
+//! the middle of some other processing, so running the next command there would run ahead of the
+//! rest of the completion handling.
 //!
-//! # 止める条件
+//! # Stop conditions
 //!
-//! - ジョブが失敗・キャンセルされた
-//! - 実行する直前に、そのステップが今の文脈で無効（`Command::enabled`）
-//! - **モーダルが、その配送の間にジョブも次のモーダルも起こさずに閉じた**——キャンセルとみなす。
-//!   `["copy", "delete"]` で宛先ダイアログを閉じたのに削除へ進む事故を構造で防ぐための規則で、
-//!   OK で同期に完了するモーダル（パターンマーク等）の後でも止まる。配送先は OK/キャンセルを
-//!   返さない（100 を超える腕を改修しない限り区別できない）ので、迷ったら止まる側へ倒す。
+//! - A job failed or was canceled
+//! - Just before running it, the step is disabled in the current context (`Command::enabled`)
+//! - **A modal closed during its delivery without causing a job or a next modal** — treated as a
+//!   cancel. This rule structurally prevents the accident of closing the destination dialog of
+//!   `["copy", "delete"]` and still proceeding to the delete, and it stops even after a modal that
+//!   completes synchronously on OK (a pattern mark, etc.). The delivery target does not return
+//!   OK/Cancel (it cannot be told apart without reworking more than 100 arms), so when in doubt it
+//!   falls to the side of stopping.
 //!
-//!   判定は**モーダル 1 つの配送ごと**に行う（配送の前後でジョブの投入数と数えた投函数を比べる）。
-//!   ステップ全体で「ジョブが一度でも起きたか」を見ると、走査ジョブの**後で**開く確認
-//!   （条件付き削除 `delete-filtered`: 走査 → 完了 → 削除確認）をキャンセルしても、走査のぶんで
-//!   起きた扱いになり、後続のステップがキャンセルした対象へ進む（PR #2662 レビュー P1）。
-//!   配送の間に次のモーダルを投函したもの（宛先の選択 → 操作前の確認）は続きがあるので止めず、
-//!   その次のモーダルの配送で同じ判定をする。配送の間に**結果を専用メッセージで運ぶ続きの
-//!   ジョブ**を起こしたもの（複製数を指定した複製の名前解決 → 複製, #2677）も続きがあるので
-//!   止めない——そのジョブは汎用経路の記帳を通らないので、投入側が
-//!   [`CommandSequenceController::on_continuation_submitted`] で知らせる。ジョブそのものの待ちは
-//!   `has_pending_since` が持ち、本体のジョブは結果の配送で汎用経路から数えられる。
-//! - 列が走っている間に、もう一度 steps の登録を起動した——**新しい列は始めず、走っている列を
-//!   止める**。待ちが解けない（遅い場所の再列挙など）ときに、利用者が列を外す唯一の手段になる。
+//!   The judgment is made **per delivery of one modal** (the number of job submissions and the
+//!   counted number of posts are compared before and after the delivery). If it looked at "did a
+//!   job ever occur" over the whole step, then canceling a confirmation that opens **after** a scan
+//!   job (conditional delete `delete-filtered`: scan → completion → delete confirmation) would
+//!   still count as something having happened because of the scan, and the following steps would
+//!   proceed on the target that was canceled (PR #2662 review, P1). A delivery during which the
+//!   next modal was posted (choosing a destination → the confirmation before the operation) has a
+//!   continuation, so it does not stop, and the same judgment is made on the delivery of that next
+//!   modal. A delivery during which a **continuation job that carries its result in a dedicated
+//!   message** was started (resolving the name of a duplicate with a specified number of copies →
+//!   duplicate, #2677) also has a continuation and does not stop — that job does not pass through
+//!   the generic route's bookkeeping, so the submitting side tells this module through
+//!   [`CommandSequenceController::on_continuation_submitted`]. Waiting for the job itself belongs
+//!   to `has_pending_since`, and the main job is counted from the generic route when the result is
+//!   delivered.
+//! - While a sequence is running, the same steps entry was started again — **no new sequence is
+//!   started; the running one is stopped**. When the wait cannot be resolved (re-listing of a slow
+//!   location, etc.), this is the user's only means of dropping the sequence.
 //!
 //! [`AppMessage::AdvanceCommandSequence`]: crate::presentation::windows::main_window::app_message::AppMessage::AdvanceCommandSequence
 
@@ -62,16 +75,19 @@ use crate::domain::error::AppError;
 use crate::presentation::command_registry::Command;
 use crate::presentation::windows::window_state::WindowState;
 
-/// 列が待つモーダルの数え方（#1536）。
+/// How the modals a sequence waits for are counted (#1536).
 ///
-/// 投函（`try_post_app_message`）と配送の出口は `WindowState` を持たないので、数は UI スレッドの
-/// スレッドローカルに**窓ごと**に置く。複数の窓（#798）は同じ UI スレッドに乗り、モーダルは
-/// owner の窓しか止めないので、別の窓で開いたダイアログを数えると、その窓の列が止まったり
-/// （ジョブの無いダイアログ＝キャンセル扱い）待ち続けたりする（セルフレビュー medium）。
+/// Posting (`try_post_app_message`) and the delivery exit do not hold a `WindowState`, so the count
+/// is kept in a thread-local of the UI thread, **per window**. Multiple windows (#798) ride on the
+/// same UI thread and a modal blocks only its owner window, so counting a dialog opened in another
+/// window would stop that window's sequence (a dialog without a job = treated as a cancel) or make
+/// it wait forever (self-review, medium).
 ///
-/// **数えるのは、列が走っている窓へ投函したものだけ**——背景スレッドの投函や列の外の投函まで
-/// 数えると、配送で戻す分が列の待っているモーダルの分を打ち消す。数えたかどうかは投函に印
-/// （`WPARAM_COUNTED_MODAL`）として載り、配送の出口は印のあるものだけを戻す。
+/// **Only posts to the window where the sequence is running are counted** — if posts from a
+/// background thread or from outside a sequence were counted too, the decrement on delivery would
+/// cancel out the share of the modal the sequence is waiting for. Whether a post was counted rides
+/// on the post as a mark (`WPARAM_COUNTED_MODAL`), and the delivery exit decrements only the ones
+/// with the mark.
 pub mod modal_track {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -80,15 +96,17 @@ pub mod modal_track {
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
     pub(super) struct Snapshot {
-        /// 投函したがまだ配送が戻っていない数。
+        /// The number posted whose delivery has not yet returned.
         pub pending: usize,
-        /// 列が始まってから数えた投函の総数（減らない）。配送の前後で比べ、その配送の間に
-        /// 次のモーダルが投函されたかを見る。
+        /// The total number of posts counted since the sequence started (never decreases). It is
+        /// compared before and after a delivery to see whether the next modal was posted during
+        /// that delivery.
         pub posted: usize,
     }
 
     thread_local! {
-        /// 列が走っている窓ごとの数。鍵は窓のハンドル値。列が無い窓は載っていない。
+        /// The count per window where a sequence is running. The key is the window handle value.
+        /// A window without a sequence is not in it.
         static TRACK: RefCell<HashMap<isize, Snapshot>> = RefCell::new(HashMap::new());
     }
 
@@ -106,7 +124,8 @@ pub mod modal_track {
         })
     }
 
-    /// 投函の直前に呼ぶ。数える投函なら数を進めて `true`（呼び出し側は印を付ける）。
+    /// Called just before posting. If this post is to be counted, advances the count and returns
+    /// `true` (the caller attaches the mark).
     pub fn note_posting(
         window: HWND,
         msg: &crate::presentation::windows::main_window::app_message::AppMessage,
@@ -118,7 +137,7 @@ pub mod modal_track {
             })
     }
 
-    /// 印の付いた投函の配送が戻った（または投函に失敗した）。
+    /// The delivery of a marked post returned (or the post failed).
     pub fn note_delivered(window: HWND) {
         update(window, |s| s.pending = s.pending.saturating_sub(1));
     }
@@ -127,9 +146,10 @@ pub mod modal_track {
         TRACK.with(|t| t.borrow().get(&key(window)).copied().unwrap_or_default())
     }
 
-    /// 列が走っている間だけ、その窓への投函を数えるための札。列
-    /// （[`CommandSequence`](super::CommandSequence)）が持ち、落とせば数えるのをやめて数も捨てる
-    /// ——列を外す経路（完了・中止・窓の破棄）のどれでも外れる。
+    /// A tag for counting posts to that window only while a sequence is running. The sequence
+    /// ([`CommandSequence`](super::CommandSequence)) holds it; dropping it stops the counting and
+    /// discards the count — it comes off through any of the routes that remove a sequence
+    /// (completion, abort, window destruction).
     #[derive(Debug)]
     pub(super) struct Running(isize);
 
@@ -147,22 +167,22 @@ pub mod modal_track {
     }
 }
 
-/// 実行中の内蔵コマンドの列（#1536）。`WindowState::ui.command_sequence` に置く。
+/// A running sequence of built-in commands (#1536). Kept in `WindowState::ui.command_sequence`.
 pub struct CommandSequence {
-    /// 解決済みのステップ。起動時に全部を解決してから始める（途中で名前が引けずに止まる、
-    /// を作らない）。
+    /// The resolved steps. Everything is resolved at startup before it begins (so there is no
+    /// case of stopping midway because a name cannot be looked up).
     steps: Vec<&'static Command>,
-    /// 次に実行するステップの位置。
+    /// The position of the next step to run.
     next: usize,
-    /// 実行したステップの待ち。最初のステップを実行するまでは `None`。
+    /// The wait for the step that was run. `None` until the first step runs.
     current: Option<StepWatch>,
-    /// 見直しを投函済みで、まだ受け取っていない。続けて何度も投函しないため。
+    /// A re-check has been posted and not yet received. This avoids posting many times in a row.
     check_posted: bool,
     _running: modal_track::Running,
 }
 
 impl std::fmt::Debug for CommandSequence {
-    // `Command` は関数ポインタを抱えていて `Debug` を持たないので、名前だけを出す。
+    // `Command` holds function pointers and has no `Debug`, so only the names are printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommandSequence")
             .field(
@@ -188,62 +208,65 @@ impl CommandSequence {
     }
 }
 
-/// 実行したステップ 1 つぶんの待ち。
+/// The wait for one step that was run.
 #[derive(Debug, Default)]
 struct StepWatch {
-    /// `steps` での位置（トーストに名前を出すため）。
+    /// The position in `steps` (so the toast can show the name).
     index: usize,
-    /// ステップを始める直前の `next_job_id`。これ以降に採番されたジョブが残っている間は待つ。
-    /// ジョブマネージャーが無ければ `None`（数えるものが無い）。
+    /// The `next_job_id` just before the step started. While a job numbered from this onward
+    /// remains, it waits. `None` if there is no job manager (nothing to count).
     first_job: Option<JobId>,
-    /// 汎用経路で投入されてまだ完了していないジョブ（結末を控えるため）。
+    /// Jobs submitted through the generic route and not yet complete (to note their outcomes).
     jobs: HashSet<JobId>,
-    /// 汎用経路で投入したジョブの数と、続きのジョブ（[`CommandSequenceController::on_continuation_submitted`]）
-    /// の数の和（減らない）。モーダルの配送の前後で比べ、その配送がジョブを起こしたかを見る。
+    /// The sum of the number of jobs submitted through the generic route and the number of
+    /// continuation jobs ([`CommandSequenceController::on_continuation_submitted`]) (never
+    /// decreases). It is compared before and after a modal's delivery to see whether that delivery
+    /// caused a job.
     submissions: usize,
-    /// 止める理由が決まっていれば、その理由。
+    /// The reason to stop, if one has been decided.
     halt: Option<Halt>,
 }
 
-/// 列を止める理由。
+/// The reason a sequence is stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Halt {
-    /// ステップのジョブが失敗した。
+    /// The step's job failed.
     Failed,
-    /// ステップのジョブがキャンセルされた。
+    /// The step's job was canceled.
     Cancelled,
-    /// ステップが開いたモーダルが、ジョブも次のモーダルも起こさずに閉じた（キャンセルとみなす）。
+    /// The modal the step opened closed without causing a job or a next modal (treated as a
+    /// cancel).
     DialogClosed,
-    /// 実行する直前のステップが今の文脈で無効だった。
+    /// The step just before running was disabled in the current context.
     Disabled,
 }
 
-/// 今のステップをどうするか。
+/// What to do with the current step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
-    /// まだ落ち着いていない。
+    /// Not settled yet.
     Wait,
-    /// 落ち着いた。次のステップへ（無ければ列を終える）。
+    /// Settled. On to the next step (or finish the sequence if there is none).
     Next,
-    /// 列を止める。
+    /// Stop the sequence.
     Halt(Halt),
 }
 
-/// 見直しの時点で、ステップの外から見えている状態。
+/// The state visible from outside the step at the time of a re-check.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Outside {
     modal: modal_track::Snapshot,
-    /// ステップの開始後に採番されたジョブが残っている。
+    /// A job numbered after the step started remains.
     jobs_pending: bool,
-    /// どれかのペインが一覧の読み込み結果をまだ反映していない。
+    /// Some pane has not yet reflected the result of loading its list.
     listing_in_flight: bool,
 }
 
-/// ステップの待ちと外の状態から、次に何をするかを決める（純関数）。
+/// Decides what to do next from the step's wait and the outside state (a pure function).
 ///
-/// **止める理由は待ちより先に見る。** 失敗したジョブがあれば、残りのジョブやエラー表示の
-/// モーダルを待たずに止めてよい——止めても後続のステップを走らせないだけで、走っている
-/// ものには触らない。
+/// **The reason to stop is looked at before the wait.** If a job failed, it may stop without
+/// waiting for the remaining jobs or for the modal that shows the error — stopping only keeps the
+/// following steps from running; it does not touch what is already running.
 fn judge(watch: &StepWatch, outside: Outside) -> Verdict {
     if let Some(halt) = watch.halt {
         return Verdict::Halt(halt);
@@ -258,37 +281,41 @@ fn judge(watch: &StepWatch, outside: Outside) -> Verdict {
     Verdict::Next
 }
 
-/// モーダル 1 つの配送の前に控える値（[`CommandSequenceController::on_counted_modal_opening`]）。
-/// 配送の後に同じ値なら、その配送はジョブも次のモーダルも起こさなかった。
+/// The value noted before the delivery of one modal
+/// ([`CommandSequenceController::on_counted_modal_opening`]). If it is the same after the delivery,
+/// that delivery caused neither a job nor a next modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryMark {
     submissions: usize,
     posted: usize,
 }
 
-/// 内蔵コマンドの列の起動と進行（#1536）。
+/// Starting and advancing a sequence of built-in commands (#1536).
 pub struct CommandSequenceController;
 
 impl CommandSequenceController {
-    /// 登録の列を始める。名前を全部解決できなければ 1 歩も始めない。
+    /// Starts the sequence of an entry. If not all the names can be resolved, it does not take a
+    /// single step.
     ///
-    /// **列が走っていれば、新しい列は始めずに走っている列を止める**（モジュールコメント）。
+    /// **If a sequence is running, no new sequence is started; the running one is stopped** (see
+    /// the module comment).
     ///
-    /// 最初のステップも**投函してから**実行する。ここは入口（パレット・キー・ランチャー）の
-    /// 処理の途中で、その後始末（パレットを畳む等）より先にステップが動かないようにする。
+    /// The first step is also run **after posting**. This is in the middle of the processing of an
+    /// entry point (palette, key, launcher), and it keeps the step from running ahead of that
+    /// cleanup (collapsing the palette, etc.).
     pub fn start(state: &mut WindowState, entry: &UserCommandConfig, window: HWND) {
         use crate::presentation::command_registry::user_entries;
 
         if state.ui.command_sequence.take().is_some() {
             crate::presentation::windows::finish_action::sync_window(state);
-            log::info!("command sequence: 実行中にもう一度起動されたので止めた");
+            log::info!("command sequence: stopped because it was started again while running");
             Self::toast(state, crate::fl!("toast-command-sequence-stopped"));
             return;
         }
         match user_entries::resolve_steps(&entry.steps()) {
             Ok(steps) => {
                 state.ui.command_sequence = Some(CommandSequence::new(steps, window));
-                // 列が走っている間は完了時アクション（#1460）の「処理中」に数える。
+                // While the sequence runs, it counts as "busy" for the finish action (#1460).
                 crate::presentation::windows::finish_action::sync_window(state);
                 Self::schedule_check(state, window);
             }
@@ -302,7 +329,7 @@ impl CommandSequenceController {
         }
     }
 
-    /// 見直しを投函する（列が走っていなければ、または投函済みなら何もしない）。
+    /// Posts a re-check (does nothing if no sequence is running, or if one is already posted).
     pub fn schedule_check(state: &mut WindowState, window: HWND) {
         use crate::presentation::windows::main_window::app_message::{
             AppMessage, post_app_message,
@@ -317,12 +344,14 @@ impl CommandSequenceController {
         sequence.check_posted = post_app_message(window, AppMessage::AdvanceCommandSequence);
     }
 
-    /// 印の付いたモーダルを配送する直前に呼び、比べる値を控える（[`DeliveryMark`]）。
+    /// Called just before delivering a marked modal, and notes the values to compare
+    /// ([`DeliveryMark`]).
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`state_ptr` は有効な `WindowState` を指すか null であること。
-    /// 呼ぶ時点で `state_ptr` からの借用が他に生きていないこと（配送のアームに入る前）。
+    /// Call from the UI thread. `state_ptr` must point to a valid `WindowState` or be null. No
+    /// other borrow from `state_ptr` may be alive at the time of the call (before entering the
+    /// delivery arm).
     pub unsafe fn on_counted_modal_opening(
         window: HWND,
         state_ptr: *mut WindowState,
@@ -338,15 +367,17 @@ impl CommandSequenceController {
         }
     }
 
-    /// 印の付いたモーダルの配送が戻った（[`modal_track`] のモジュールコメント）。
+    /// The delivery of a marked modal returned (see the module comment of [`modal_track`]).
     ///
-    /// 配送の間にジョブも次のモーダルも起きていなければ、キャンセルとみなして止める理由を
-    /// 立てる（モジュールコメント「止める条件」）。止めるのは見直しの時点。
+    /// If neither a job nor a next modal occurred during the delivery, it is treated as a cancel
+    /// and the reason to stop is raised (the module comment, "Stop conditions"). The actual stop is
+    /// at the time of the re-check.
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`state_ptr` は有効な `WindowState` を指すか null であること。
-    /// 呼ぶ時点で `state_ptr` からの借用が他に生きていないこと（配送のアームが戻った後）。
+    /// Call from the UI thread. `state_ptr` must point to a valid `WindowState` or be null. No
+    /// other borrow from `state_ptr` may be alive at the time of the call (after the delivery arm
+    /// has returned).
     pub unsafe fn on_counted_modal_delivered(
         window: HWND,
         state_ptr: *mut WindowState,
@@ -367,7 +398,7 @@ impl CommandSequenceController {
         Self::schedule_check(state, window);
     }
 
-    /// 汎用経路のジョブが投入された（`record_job_submission`）。
+    /// A generic-route job was submitted (`record_job_submission`).
     pub fn on_job_submitted(state: &mut WindowState, id: JobId) {
         if let Some(watch) = Self::watch_mut(state) {
             watch.jobs.insert(id);
@@ -375,21 +406,23 @@ impl CommandSequenceController {
         }
     }
 
-    /// 汎用経路を通らない**続きのジョブ**を投入した（#2677）。結果を専用メッセージで運び、
-    /// その配送で本体のジョブを投入するもの——複製数を指定した複製の名前解決が該当する。
+    /// A **continuation job** that does not pass through the generic route was submitted (#2677).
+    /// It carries its result in a dedicated message and submits the main job on that delivery —
+    /// resolving the name of a duplicate with a specified number of copies is an example.
     ///
-    /// モーダルの配送の中でこれを起こしたなら、そのモーダルは閉じて終わったのではなく続きが
-    /// ある。知らせないと、確定したのに配送の前後で何も起きていないように見え、キャンセルとして
-    /// 列が止まる（PR #2693 レビュー P2）。ジョブの結末は待たない（`jobs` へ入れない）——
-    /// 完了までの待ちは `has_pending_since` が持ち、失敗は本体のジョブの側で数える。
+    /// If this occurred inside a modal's delivery, that modal did not just close and end; there is
+    /// a continuation. Without this notification, the confirmation would look as if nothing
+    /// happened before and after the delivery, and the sequence would stop as a cancel (PR #2693
+    /// review, P2). The job's outcome is not waited for (it is not put into `jobs`) — waiting for
+    /// completion belongs to `has_pending_since`, and a failure is counted on the main job's side.
     pub fn on_continuation_submitted(state: &mut WindowState) {
         if let Some(watch) = Self::watch_mut(state) {
             watch.submissions += 1;
         }
     }
 
-    /// 汎用経路のジョブが完了した（`handle_file_op_complete`）。今のステップが待っている
-    /// ジョブなら結末を控える。
+    /// A generic-route job completed (`handle_file_op_complete`). If it is a job the current step
+    /// is waiting for, its outcome is noted.
     pub fn on_job_complete(state: &mut WindowState, id: JobId, result: &Result<(), AppError>) {
         let Some(watch) = Self::watch_mut(state) else {
             return;
@@ -408,8 +441,9 @@ impl CommandSequenceController {
         }
     }
 
-    /// 見直し（[`AppMessage::AdvanceCommandSequence`] の配送先）。今のステップが落ち着いて
-    /// いれば次のステップを実行し、止める理由があれば列を外して知らせる。
+    /// The re-check (the delivery target of [`AppMessage::AdvanceCommandSequence`]). If the
+    /// current step has settled, runs the next step; if there is a reason to stop, removes the
+    /// sequence and reports it.
     ///
     /// [`AppMessage::AdvanceCommandSequence`]: crate::presentation::windows::main_window::app_message::AppMessage::AdvanceCommandSequence
     pub fn advance(state: &mut WindowState, window: HWND) {
@@ -448,8 +482,9 @@ impl CommandSequenceController {
             crate::presentation::windows::finish_action::sync_window(state);
             return;
         };
-        // 有効かは**実行する直前の文脈**で見る。前のステップが選択や場所を変えるので、
-        // 始める時点でまとめて見ても意味が無い。
+        // Whether it is enabled is judged in **the context just before running it**. The previous
+        // step changes the selection and the location, so checking everything together at the
+        // start is meaningless.
         let context =
             crate::presentation::windows::window_state::StatusUiController::command_context(state);
         if !(command.enabled)(&context) {
@@ -469,9 +504,9 @@ impl CommandSequenceController {
             });
             sequence.next += 1;
         }
-        log::info!("command sequence: {} を実行", command.name);
-        // パレット・キー入力と同じく直に呼ぶ（`SendMessageW` で自窓へ回すと `&mut WindowState`
-        // が二重になる）。
+        log::info!("command sequence: running {}", command.name);
+        // Called directly, as with the palette and key input (routing it to the own window with
+        // `SendMessageW` would make `&mut WindowState` doubled).
         unsafe {
             crate::presentation::command_handler::CommandHandler::handle(
                 window,
@@ -480,12 +515,13 @@ impl CommandSequenceController {
                 LPARAM(0),
             );
         }
-        // 同期で済んだステップはここで落ち着いている。ジョブやモーダルを起こしたステップは
-        // 見直しの時点でまだ待ちが残っているので、完了・配送の出口がもう一度投函する。
+        // A step that finished synchronously has settled here. A step that caused a job or a modal
+        // still has a wait remaining at the time of the re-check, so the completion / delivery
+        // exit posts again.
         Self::schedule_check(state, window);
     }
 
-    /// 列を外し、止めた理由を知らせる。
+    /// Removes the sequence and reports why it stopped.
     fn halt(state: &mut WindowState, halt: Halt, step: &str) {
         state.ui.command_sequence = None;
         crate::presentation::windows::finish_action::sync_window(state);
@@ -498,7 +534,7 @@ impl CommandSequenceController {
             }
             Halt::Disabled => crate::fl!("toast-command-sequence-disabled", step = step),
         };
-        log::info!("command sequence: 中止 ({halt:?})");
+        log::info!("command sequence: aborted ({halt:?})");
         Self::toast(state, message);
     }
 
@@ -518,7 +554,7 @@ impl CommandSequenceController {
             .and_then(|sequence| sequence.current.as_mut())
     }
 
-    /// どれかのペインの表示中のタブが一覧を読み込み中か。
+    /// Whether the displayed tab of any pane is loading its list.
     fn listing_in_flight(state: &WindowState) -> bool {
         state
             .ui
@@ -531,7 +567,8 @@ impl CommandSequenceController {
 
 #[cfg(test)]
 impl CommandSequenceController {
-    /// 今のステップが待っている汎用経路のジョブ（テストが完了通知を組むのに使う）。
+    /// The generic-route jobs the current step is waiting for (used by tests to build completion
+    /// notifications).
     pub(crate) fn awaited_jobs_for_test(state: &WindowState) -> Vec<JobId> {
         state
             .ui
@@ -568,16 +605,21 @@ mod tests {
         HWND(n as *mut std::ffi::c_void)
     }
 
-    /// 落ち着いたかの判定（純関数）。止める理由は待ちより先に見る、が要点。
+    /// The judgment of whether it has settled (a pure function). The point is that the reason to
+    /// stop is looked at before the wait.
     #[test]
     fn judge_waits_for_jobs_modals_and_listings() {
         let idle = outside(modal(0, 0));
-        assert_eq!(judge(&watch(), idle), Verdict::Next, "何も起きていない");
+        assert_eq!(judge(&watch(), idle), Verdict::Next, "nothing happened");
 
         let mut busy = watch();
         busy.jobs.insert(JobId::from_raw(7));
         busy.submissions = 1;
-        assert_eq!(judge(&busy, idle), Verdict::Wait, "汎用ジョブ待ち");
+        assert_eq!(
+            judge(&busy, idle),
+            Verdict::Wait,
+            "waiting for a generic job"
+        );
         assert_eq!(
             judge(
                 &watch(),
@@ -587,12 +629,12 @@ mod tests {
                 }
             ),
             Verdict::Wait,
-            "記帳を通らないジョブ（Dedicated）待ち"
+            "waiting for a job that does not pass through bookkeeping (Dedicated)"
         );
         assert_eq!(
             judge(&watch(), outside(modal(1, 1))),
             Verdict::Wait,
-            "モーダル待ち"
+            "waiting for a modal"
         );
         assert_eq!(
             judge(
@@ -603,13 +645,13 @@ mod tests {
                 }
             ),
             Verdict::Wait,
-            "列挙待ち"
+            "waiting for a listing"
         );
 
         assert_eq!(
             judge(&watch(), outside(modal(0, 1))),
             Verdict::Next,
-            "閉じたモーダルは、配送の出口が止める理由を立てていなければ進む"
+            "a closed modal proceeds unless the delivery exit raised a reason to stop"
         );
 
         let mut failed = watch();
@@ -625,7 +667,7 @@ mod tests {
                 }
             ),
             Verdict::Halt(Halt::Failed),
-            "止める理由は待ちより先に見る"
+            "the reason to stop is looked at before the wait"
         );
     }
 
@@ -641,8 +683,9 @@ mod tests {
         state.ui.command_sequence.as_ref()?.current.as_ref()?.halt
     }
 
-    /// 完了の結末を待ちへ写す。失敗は `Failed`、キャンセルは `Cancelled`、成功は何も立てない。
-    /// **待っていないジョブ**（列の外で投入されたもの）の結末では止めない。
+    /// Maps the outcome of a completion onto the wait. A failure becomes `Failed`, a cancel
+    /// becomes `Cancelled`, and a success raises nothing. The outcome of a **job it is not waiting
+    /// for** (one submitted outside the sequence) does not stop it.
     #[test]
     fn job_outcomes_map_to_halts_only_for_awaited_jobs() {
         let cases = [
@@ -659,18 +702,24 @@ mod tests {
                 JobId::from_raw(2),
                 &Err(AppError::PathNotFound("other".into())),
             );
-            assert_eq!(halt_of(&state), None, "待っていないジョブの失敗で止めた");
+            assert_eq!(
+                halt_of(&state),
+                None,
+                "stopped on a job it was not waiting for"
+            );
             CommandSequenceController::on_job_complete(&mut state, id, &result);
             assert_eq!(halt_of(&state), expected, "{result:?}");
             assert!(CommandSequenceController::awaited_jobs_for_test(&state).is_empty());
         }
     }
 
-    /// **列が走っている間は完了時アクション（#1460）の「処理中」に数え、外れたら外すこと。**
+    /// **While a sequence is running it must count as "busy" for the finish action (#1460), and be
+    /// removed once it comes off.**
     ///
-    /// 列の 4 つの出入り口（開始・走っている列の止め直し・完走・中止）のどれかで台帳を書き
-    /// 忘れると、片方では次のステップの投入を待たずに電源操作へ進み、もう片方では列が
-    /// 終わっても永久に発火しない。
+    /// If the ledger is forgotten at any of the 4 entrances and exits of a sequence (start,
+    /// stopping a running sequence by starting it again, running to the end, abort), then in one
+    /// case the power operation proceeds without waiting for the next step to be submitted, and in
+    /// the other it never fires even after the sequence ends.
     #[test]
     fn every_way_in_and_out_of_a_sequence_updates_the_finish_action_ledger() {
         use crate::domain::config::UserCommandConfig;
@@ -682,35 +731,50 @@ mod tests {
             ..Default::default()
         };
 
-        // 開始 → 止め直し（走っている列をもう一度起動する）。
+        // Start → stop again (start the running sequence once more).
         finish_action::reset_for_test();
         let mut state = create_test_state();
         state.ui.main_window = Some(main);
         CommandSequenceController::start(&mut state, &entry, main);
-        assert!(state.ui.command_sequence.is_some(), "前提: 列が始まった");
-        assert!(!finish_action::all_idle(), "開始で処理中にならない");
+        assert!(
+            state.ui.command_sequence.is_some(),
+            "precondition: the sequence started"
+        );
+        assert!(!finish_action::all_idle(), "starting did not make it busy");
         CommandSequenceController::start(&mut state, &entry, main);
-        assert!(state.ui.command_sequence.is_none(), "前提: 列が止まった");
-        assert!(finish_action::all_idle(), "止め直しで処理中が外れない");
+        assert!(
+            state.ui.command_sequence.is_none(),
+            "precondition: the sequence stopped"
+        );
+        assert!(
+            finish_action::all_idle(),
+            "stopping again did not clear busy"
+        );
 
-        // 完走（残りのステップが無い）。
+        // Running to the end (no steps remain).
         finish_action::reset_for_test();
         let mut state = running_state();
         state.ui.main_window = Some(main);
         finish_action::sync_window(&state);
         assert!(!finish_action::all_idle());
         CommandSequenceController::advance(&mut state, main);
-        assert!(state.ui.command_sequence.is_none(), "前提: 列が完走した");
-        assert!(finish_action::all_idle(), "完走で処理中が外れない");
+        assert!(
+            state.ui.command_sequence.is_none(),
+            "precondition: the sequence ran to the end"
+        );
+        assert!(
+            finish_action::all_idle(),
+            "running to the end did not clear busy"
+        );
 
-        // 中止（待っていたジョブが失敗した）。止めた理由のトーストがステップ名を引くので、
-        // 実在のステップを 1 つ持つ列にする。
+        // Abort (the job being waited for failed). The toast giving the reason looks up the step
+        // name, so make it a sequence holding one real step.
         finish_action::reset_for_test();
         let mut state = create_test_state();
         state.ui.main_window = Some(main);
         let steps =
             crate::presentation::command_registry::user_entries::resolve_steps(&["select-all"])
-                .expect("select-all が解決できない");
+                .expect("select-all could not be resolved");
         let mut sequence = CommandSequence::new(steps, main);
         sequence.current = Some(StepWatch {
             halt: Some(Halt::Failed),
@@ -721,12 +785,16 @@ mod tests {
         finish_action::sync_window(&state);
         assert!(!finish_action::all_idle());
         CommandSequenceController::advance(&mut state, main);
-        assert!(state.ui.command_sequence.is_none(), "前提: 列が止まった");
-        assert!(finish_action::all_idle(), "中止で処理中が外れない");
+        assert!(
+            state.ui.command_sequence.is_none(),
+            "precondition: the sequence stopped"
+        );
+        assert!(finish_action::all_idle(), "abort did not clear busy");
         finish_action::reset_for_test();
     }
 
-    /// 列が走っていなければ、投入・完了の知らせは何もしない（列の外の操作に影響しない）。
+    /// Without a running sequence, the submission and completion notifications do nothing (they do
+    /// not affect operations outside a sequence).
     #[test]
     fn hooks_are_inert_without_a_sequence() {
         let mut state = create_test_state();
@@ -735,8 +803,9 @@ mod tests {
         assert!(state.ui.command_sequence.is_none());
     }
 
-    /// モーダルを数えるのは**列が走っている窓へ**の、モーダルループを回す投函だけ。
-    /// 別の窓への投函は数えない。列が外れたら数は捨てる。
+    /// Only posts that run a modal loop **to the window where a sequence is running** are counted
+    /// as modals. Posts to another window are not counted. When the sequence comes off, the count
+    /// is discarded.
     #[test]
     fn modal_posts_are_counted_per_window_only_while_a_sequence_runs() {
         let a = window(0x1000);
@@ -744,17 +813,17 @@ mod tests {
         let overflow = AppMessage::ShowCommandOverflow { x: 0, y: 0 };
         assert!(
             !modal_track::note_posting(a, &overflow),
-            "列の外の投函を数えた"
+            "counted a post outside a sequence"
         );
 
         let sequence = CommandSequence::new(Vec::new(), a);
         assert!(
             !modal_track::note_posting(a, &AppMessage::SettingsChanged),
-            "モーダルを開かない投函を数えた"
+            "counted a post that does not open a modal"
         );
         assert!(
             !modal_track::note_posting(b, &overflow),
-            "列の無い別の窓への投函を数えた"
+            "counted a post to another window without a sequence"
         );
         assert_eq!(modal_track::snapshot(a), modal(0, 0));
         assert!(modal_track::note_posting(a, &overflow));
@@ -763,7 +832,7 @@ mod tests {
         assert_eq!(
             modal_track::snapshot(a),
             modal(1, 1),
-            "別の窓の配送で減った"
+            "decreased on a delivery to another window"
         );
         modal_track::note_delivered(a);
         assert_eq!(modal_track::snapshot(a), modal(0, 1));
@@ -773,11 +842,11 @@ mod tests {
         assert_eq!(
             modal_track::snapshot(a),
             modal(0, 0),
-            "列が外れたのに数が残った"
+            "the count remained after the sequence came off"
         );
         assert!(
             !modal_track::note_posting(a, &overflow),
-            "列が外れた後も数えた"
+            "kept counting after the sequence came off"
         );
     }
 }
