@@ -169,7 +169,7 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 取得コピー | fetched copy | `fetched_copy_zone` | The local temporary copy of a remote file made so that an application can open it. |
 | 偽装名 | disguised name | `RISKY_FINAL_EXTENSIONS` | A file name that hides its real type, such as a double extension (`invoice.pdf.exe`) or a bidirectional control character (#1372, #1987). |
 | 帯 | band | | A group of keys or values treated together: the `Ctrl`+letter band of the key bindings, the elapsed-time bands of the list colors. |
-| 段 | tier | | A layer of the key bindings by modifier: the unmodified tier, the `Shift` tier, the `Ctrl` tier, the `Alt` tier. |
+| 段 | tier | | A layer of the key bindings by modifier: the unmodified tier, the `Shift` tier, the `Ctrl` tier, the `Alt` tier. In the operation history, 段 is a *step*: one entry that one Undo or Redo consumes. |
 | レーン | lane | `intercept_ctrl_in_view`, `intercept_exact_in_view` | One of the separate routes by which a key reaches the key bindings, such as the exact-match lane. Jobs have their own *job lane*. |
 | 横取り | intercept | `intercept_ctrl_in_view`, `intercept_exact_in_view` | A view taking a key before the key bindings see it. |
 | 素通し | pass-through | `key_mapping::is_pass_through_key` | A key handed on unchanged to the control's default behavior. |
@@ -203,3 +203,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 後続 | follower | | A request queued behind the one currently prompting for the same archive key. |
 | 武装 | arming / arm | `arm_pinned_drag` | Readying a drag of a pinned item so that a drop inside the section reorders instead of moving the real folder. |
 | 天井 | ceiling | `is_archive_root` | The top of a file system's own jurisdiction, such as an archive root: above it is another file system, so a walk up for an existing ancestor stops there. |
+| 横断集約一覧 | cross-FS aggregated listing | `cross_fs_listing_*` | A list whose rows point at real items on several file systems, such as the Pinned section (`pinned://`) or a tag view; operations resolve the file system per row. |
+| 最後の砦 | last line of defense | | The final check that refuses an operation even when every entry point before it missed the case, such as the writability check at submission. |
+| 任意選択 Undo | selective Undo | `undo_controller::selective` | Undoing an entry picked from the history list instead of the top one; its *blockers* (阻害元, `undo_blockers`) are the later entries whose items overlap with it. |
+| 専用経路 | dedicated route | `CompletionRoute::Dedicated` | A job whose result is carried by a dedicated `AppMessage` variant to the controller that waits for it, so the generic completion handling ignores its completion notification. |
+| 陽性対照 / 対照 | positive control / control | | In a test, the case that must pass (or must be refused) so that the test proves it can tell the difference, next to the case under test. |

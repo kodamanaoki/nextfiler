@@ -6,29 +6,6 @@
 # file, which goes under the same unit. See docs/dev/development/english_policy.md sections 5 and 6.3.
 
 
-## D4-7 #2865 window_state: file-operation and undo controllers
-src/presentation/windows/window_state/archive_encoding_controller.rs
-src/presentation/windows/window_state/archive_password_controller.rs
-src/presentation/windows/window_state/checksum_controller.rs
-src/presentation/windows/window_state/file_operation_controller.rs
-src/presentation/windows/window_state/file_operation_controller/context.rs
-src/presentation/windows/window_state/file_operation_controller/copy_dir_tree.rs
-src/presentation/windows/window_state/file_operation_controller/dedicated_panic.rs
-src/presentation/windows/window_state/file_operation_controller/filtered_delete.rs
-src/presentation/windows/window_state/file_operation_controller/folder_registration.rs
-src/presentation/windows/window_state/file_operation_controller/operations.rs
-src/presentation/windows/window_state/file_operation_controller/pin.rs
-src/presentation/windows/window_state/file_operation_controller/similar_sort.rs
-src/presentation/windows/window_state/file_ops_properties.rs
-src/presentation/windows/window_state/folder_compare_controller.rs
-src/presentation/windows/window_state/folder_size_controller.rs
-src/presentation/windows/window_state/folder_sync_controller.rs
-src/presentation/windows/window_state/remote_edit_controller.rs
-src/presentation/windows/window_state/transfer_report_controller.rs
-src/presentation/windows/window_state/transfer_report_controller_tests.rs
-src/presentation/windows/window_state/undo_controller.rs
-src/presentation/windows/window_state/undo_controller/selective.rs
-
 ## D4-9 #2867 the rest of src/presentation/windows
 src/presentation/windows/attention.rs
 src/presentation/windows/file_operation_notifier.rs
