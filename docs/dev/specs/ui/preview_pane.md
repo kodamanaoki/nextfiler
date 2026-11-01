@@ -115,11 +115,11 @@ job, does not flash "Loading…", and keeps a manual encoding choice.
 - The details strip shows Type / Size / Modified / Attributes (and Encoding for text). It is built
   from the values the list already holds, without I/O.
 - The title of the floating window, the heading of the details strip, and the headings of the
-  file meta display and of the current-folder information pass through `safe_title`
+  file meta display and of the folder information pass through `safe_title`
   (`suspicious_name::display_safe` makes bidirectional control characters visible, #1987; see
-  [configuration.md](../operations/configuration.md)). The body is not passed through it. The
-  heading of a **subfolder** under the cursor (`show_folder_info`) is currently drawn from the raw
-  name and does not pass through it.
+  [configuration.md](../operations/configuration.md)). The folder information applies it once in
+  `folder_info`, for both a subfolder under the cursor and the current folder (#2919). The body is
+  not passed through it.
 
 ## 4. Choosing the kind of content
 

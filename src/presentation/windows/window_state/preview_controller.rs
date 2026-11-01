@@ -764,6 +764,26 @@ impl PreviewController {
     /// Shows the folder information (the target folder or the current folder) as meta. The details
     /// strip is cleared.
     fn show_folder_info(state: &mut WindowState, pane_index: usize, folder: Option<FileItem>) {
+        let (title, icon_path, lines) = Self::folder_info(state, pane_index, folder);
+        Self::set_window_title(state, title.clone());
+        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
+            host.set_details(None);
+            host.set_content(PreviewContent::Meta {
+                icon_path,
+                title,
+                lines,
+            });
+        }
+    }
+
+    /// フォルダー情報の見出し・アイコンの取得元・行。見出しはサブフォルダーと現在フォルダーの
+    /// 両方を末尾の 1 か所で `safe_title` に通す（#1987, #2919）。分岐ごとに掛けると、
+    /// 片方の分岐だけ偽装名がそのまま出る。
+    fn folder_info(
+        state: &WindowState,
+        pane_index: usize,
+        folder: Option<FileItem>,
+    ) -> (String, Option<std::path::PathBuf>, Vec<String>) {
         let pane = &state.ui.pane_manager.panes[pane_index];
         let (title, icon_path, lines) = if let Some(dir) = folder {
             // The focused subfolder: name + type + modified time.
@@ -777,11 +797,9 @@ impl PreviewController {
         } else {
             // No target → the current folder: name + type + item count (excluding `..`).
             let current = pane.get_current_path().clone();
-            let title = safe_title(
-                current
-                    .file_name()
-                    .unwrap_or_else(|| current.to_string_lossy().to_string()),
-            );
+            let title = current
+                .file_name()
+                .unwrap_or_else(|| current.to_string_lossy().to_string());
             let item_count = Self::current_folder_item_count(pane);
             let current_pb = std::path::PathBuf::from(current.to_string_lossy().to_string());
             let icon_path = Self::folder_icon_path(state, &current_pb);
@@ -791,15 +809,7 @@ impl PreviewController {
             ];
             (title, icon_path, lines)
         };
-        Self::set_window_title(state, safe_title(title.clone()));
-        if let Some(host) = state.ui.ui_components.preview_host.as_mut() {
-            host.set_details(None);
-            host.set_content(PreviewContent::Meta {
-                icon_path,
-                title,
-                lines,
-            });
-        }
+        (safe_title(title), icon_path, lines)
     }
 
     /// The source of the system icon drawn in the folder information. A virtual path and a folder
@@ -2309,6 +2319,16 @@ mod tests {
             0,
         ));
         assert_eq!(details.title, "photo<U+202E>gnp.exe");
+    }
+
+    /// #2919: カーソル下のサブフォルダーの見出しでも双方向制御文字を開く。生の名前のまま
+    /// 渡すと、`photo<U+202E>gnp` が偽装された見た目のまま描かれる。
+    #[test]
+    fn the_subfolder_heading_opens_bidi_controls() {
+        let state = create_test_state();
+        let (title, _, _) =
+            PreviewController::folder_info(&state, 0, Some(dir_item("photo\u{202E}gnp")));
+        assert_eq!(title, "photo<U+202E>gnp");
     }
     use crate::presentation::windows::window_state::pane_test_support::{
         attach_mock_list_view, create_test_state, mk_item, push_second_pane,
