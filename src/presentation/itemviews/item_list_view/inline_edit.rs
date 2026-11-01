@@ -1008,8 +1008,8 @@ mod tests {
         // (name, is a directory, expected selection end, description)
         let cases: &[(&str, bool, i32, &str)] = &[
             ("readme.txt", false, 6, "up to just before the extension"),
-            ("archive.tar.gz", false, 11, "up to the last dot"),
-            ("Makefile", false, 8, "all selected without extension"),
+            ("archive.tar.gz", false, 11, "basename: up to last dot"),
+            ("Makefile", false, 8, "no extension: all selected"),
             (".gitignore", false, 10, "a leading dot is not an extension"),
             ("src", true, 3, "a directory is fully selected"),
             (
@@ -1041,7 +1041,7 @@ mod tests {
         /// (name, is a directory, stage, expected selection, description)
         type Case = (&'static str, bool, u8, (i32, i32), &'static str);
         let cases: &[Case] = &[
-            ("readme.txt", false, 0, (0, 6), "stem, same as at start"),
+            ("readme.txt", false, 0, (0, 6), "stage 0: stem, as at start"),
             (
                 "readme.txt",
                 false,
@@ -1050,7 +1050,7 @@ mod tests {
                 "stage 1 is the extension. The dot is not included",
             ),
             ("readme.txt", false, 2, (0, 10), "stage 2 is the whole"),
-            ("readme.txt", false, 3, (0, 6), "stage 3: back to stem"),
+            ("readme.txt", false, 3, (0, 6), "stage 3: back to the stem"),
             (
                 "archive.tar.gz",
                 false,
@@ -1059,7 +1059,7 @@ mod tests {
                 "the extension is only what follows the last dot",
             ),
             ("Makefile", false, 1, (0, 8), "whole if no extension"),
-            ("Makefile", false, 2, (0, 8), "whole as stage advances"),
+            ("Makefile", false, 2, (0, 8), "stays whole as stages go on"),
             (
                 ".gitignore",
                 false,

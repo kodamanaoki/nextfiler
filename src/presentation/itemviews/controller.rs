@@ -2881,7 +2881,7 @@ mod tests {
     #[test]
     fn checks_restore_replaces_rather_than_adds() {
         let (mut sel, m) = real_model(&["a.txt", "b.txt"]);
-        sel.set_checked(2, true); // apply b.txt beforehand
+        sel.set_checked(2, true); // mark b.txt beforehand
         ItemListController::on_set_checks_by_path(&mut sel, &m, &paths_of(&["C:\\dir\\a.txt"]));
         assert_eq!(sel.checked_indices(), vec![1]);
     }

@@ -1477,8 +1477,8 @@ fn draw_group_headers(
 /// The override of the text color used for cells other than the Name column (`0x00BB_GGRR`).
 /// `None` is the default color of the row.
 ///
-/// Overrides exist only for the elapsed-time color of the Date Modified column (#1416) and the
-/// elapsed-time color of the Date Created column (#1438). It is made **the only place that decides
+/// Overrides exist only for the elapsed-time color of the Modified column (#1416) and the
+/// elapsed-time color of the Created column (#1438). It is made **the only place that decides
 /// which column uses which role** because adding `match` arms on the drawing side would let leaks
 /// such as "bleeding into the neighboring column" slip through CI while it stays green.
 ///
@@ -2943,9 +2943,9 @@ mod tests {
 
     #[test]
     fn only_the_modified_column_takes_the_age_color() {
-        // The color of #1416 is applied to the Date Modified column only. The control is taken from
+        // The color of #1416 is applied to the Modified column only. The control is taken from
         // the whole column registry — if it were a hand-written table, a column added later
-        // (including one of a close meaning such as Date Created #1500) would quietly bypass the
+        // (including one of a close meaning such as Created #1500) would quietly bypass the
         // check.
         use crate::application::item_model::ItemRoles;
         use crate::presentation::itemviews::columns;
@@ -2953,7 +2953,7 @@ mod tests {
         const AGE: u32 = 0x0000_00FF;
         let roles = ItemRoles {
             // Put in the color of the Name column (#865 / #1372) too. If the two are crossed, it
-            // shows up as the Date Modified column returning this one, or a column other than the
+            // shows up as the Modified column returning this one, or a column other than the
             // name having a color.
             text_color: Some(0x00FF_0000),
             modified_color: Some(AGE),
@@ -2968,7 +2968,7 @@ mod tests {
                 id.as_str()
             );
         }
-        // A row with no color stays at the default color (`None`) even in the Date Modified column.
+        // A row with no color stays at the default color (`None`) even in the Modified column.
         assert_eq!(
             cell_text_color(columns::MODIFIED, &ItemRoles::default()),
             None
@@ -2977,7 +2977,7 @@ mod tests {
 
     #[test]
     fn the_two_date_columns_do_not_cross_their_age_colors() {
-        // #1438: the Date Created column uses `created_color` and the Date Modified column uses
+        // #1438: the Created column uses `created_color` and the Modified column uses
         // `modified_color`. Since they share the same color table of the bands, even if the roles
         // are mixed up, **the same setting produces the same color and it goes unnoticed** — so we
         // measure with a row where only one is enabled (the other is `None`).
@@ -3000,7 +3000,7 @@ mod tests {
             assert_eq!(
                 cell_text_color(id, &only_created),
                 None,
-                "the {} column also carries the elapsed-time color of Date Created",
+                "the {} column also carries the elapsed-time color of Created",
                 id.as_str()
             );
         }

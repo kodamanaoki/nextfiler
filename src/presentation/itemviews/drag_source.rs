@@ -118,8 +118,8 @@ fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
 ///
 /// **A drag whose `ok_effects` lacks MOVE deletes nothing, whatever arrives** (#2447). If the drag
 /// was started without allowing a move and the source is deleted because of a false MOVE report
-/// from a drop target that does not follow the protocol, the gatekeeper (a synced folder cannot
-/// be moved, etc.) would be broken on the source side.
+/// from a drop target that does not follow the protocol, the gatekeeper (the root of a synced
+/// folder cannot be moved, etc.) would be broken on the source side.
 fn should_delete_source(
     ok_effects: DROPEFFECT,
     returned: DROPEFFECT,
@@ -157,7 +157,7 @@ pub struct FileDragOutcome {
 }
 
 /// The `dwOKEffects` of a file drag (#2447). Shared by the local (`CF_HDROP`) and virtual drags
-/// (#597). If `allow_move` is false (a source that cannot be moved, such as the root of a sync
+/// (#597). If `allow_move` is false (a source that cannot be moved, such as the root of a synced
 /// folder), only copy and link are allowed. The drop target (both Explorer and our own
 /// `ExternalDropTarget`) narrows the effect with this permission, so the default becomes copy and a
 /// Shift move becomes impossible.
@@ -313,7 +313,8 @@ mod tests {
 
     /// A drag started without allowing a move does not delete the source even if the drop target
     /// answers MOVE (in either the returned value or performed) (#2447). **Fails when**: a false
-    /// report from a drop target that does not follow the protocol deletes a sync root.
+    /// report from a drop target that does not follow the protocol deletes the root of a
+    /// synced folder.
     #[test]
     fn source_is_never_deleted_without_move_permission() {
         let copy_link = file_drag_ok_effects(false);

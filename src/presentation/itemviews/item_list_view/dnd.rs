@@ -237,7 +237,7 @@ impl ExternalDragOutcome {
 /// The body of [`try_begin_external_drag`] (the part excluding the management of arming).
 fn run_external_drag(hwnd: HWND, right: bool) -> ExternalDragOutcome {
     // How to carry (and the effects allowed as the drag source) is decided from the selection
-    // (#2447. A sync root allows only copy and link). The judgment is gathered in
+    // (#2447. The root of a synced folder allows only copy and link). The judgment is gathered in
     // `drag_start_plan`, and this only follows it.
     let Some(plan) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_start_plan(state)

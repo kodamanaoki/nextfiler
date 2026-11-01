@@ -22,8 +22,8 @@
 //! automatically following the returned `DROPEFFECT`), so no cursor control of our own is done.
 //! **The same holds while the right drag menu is shown** — OLE restores the effect cursor when
 //! `DoDragDrop` returns (= after closing the menu opened inside `Drop`), but fixing the cursor to
-//! an arrow in between is the menu's job, not this one's (#1741. `components::menu_builder::
-//! show_popup` calls `SetCursor` right before opening). "A menu inherits the cursor shape from just
+//! an arrow in between is the menu's job, not this one's (#1741.
+//! `components::menu_builder::show_popup` calls `SetCursor` right before opening). "A menu inherits the cursor shape from just
 //! before it opens" is not specific to dragging, so it is written neither per surface nor in the
 //! drop route.
 
@@ -62,7 +62,7 @@ pub enum DropSurface {
     /// The tab bar (#1730). The destination is the tab hit-tested by the band, and **only the band
     /// knows the rectangles and the order**.
     TabBar(HWND),
-    /// The folder bar (#1431). The destination is the button of a registered folder hit-tested by
+    /// The folder bar (#1431). The destination is the button of a bookmark hit-tested by
     /// the bar.
     FolderBar(HWND),
 }

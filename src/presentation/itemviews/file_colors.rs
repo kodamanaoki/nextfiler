@@ -535,7 +535,7 @@ fn resolve_suspicious_rgb(config: &AppConfig, dark: bool) -> u32 {
     match config.suspicious_name_color(dark) {
         Some(text) => parse_hex_rgb(text).unwrap_or_else(|| {
             log::warn!(
-                "[file_colors] cannot interpret the warning color {text:?}; using the default"
+                "[file_colors] cannot interpret the disguised-name warning color {text:?}; using the default"
             );
             fallback
         }),
