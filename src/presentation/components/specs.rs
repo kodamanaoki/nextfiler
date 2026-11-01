@@ -11,61 +11,66 @@ use windows::Win32::Foundation::{COLORREF, HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
-/// ListView 操作の抽象インターフェース（プレゼンテーション層のポート）。
+/// Abstract interface for ListView operations (a port of the presentation layer).
 ///
-/// アプリ層（pane_controller / command_handler / keyboard 等）はこのトレイト越しに
-/// リストビューを駆動する。本番実装はオーナードロー統一ビュー
-/// [`ItemListView`](crate::presentation::itemviews::item_list_view::ItemListView)。
-/// データは行単位の `add_item` ではなく [`ItemModel`] を `set_model` で渡す（#480）。
+/// The application layer (pane_controller / command_handler / keyboard, etc.) drives the list
+/// view through this trait. The production implementation is the owner-draw unified view
+/// [`ItemListView`](crate::presentation::itemviews::item_list_view::ItemListView).
+/// Data is passed by `set_model` with an [`ItemModel`], not by a per-row `add_item` (#480).
 ///
-/// 選択の二系統語彙: ハイライト選択／フォーカス（`set_selected_item` /
+/// Two vocabularies of selection: the highlight selection / focus (`set_selected_item` /
 /// `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` /
-/// `clear_all_selection_and_focus`）と、ファイル操作の対象となるチェック集合
-/// （`is_selected` ＝チェック判定 / `toggle_selection` / `select_all` / `has_any_checked`）。
-/// リスト差分更新（#548）の 1 操作。ファイル監視イベントを正規化した [`FileItem`] 単位の変更。
+/// `clear_all_selection_and_focus`), and the checked set that file operations act on
+/// (`is_selected` = the check test / `toggle_selection` / `select_all` / `has_any_checked`).
+/// One operation of the differential list update (#548): a change per [`FileItem`] that
+/// normalizes a file-watch event.
 pub enum ListDiff {
-    /// 追加（ソート順を保って挿入）。
+    /// Insert (keeping the sort order).
     Insert(FileItem),
-    /// 削除（名前で特定）。
+    /// Remove (identified by name).
     Remove(String),
-    /// 内容更新（名前は不変、サイズ/更新日時のみ変化）。
+    /// Content update (the name is unchanged; only the size / modified time change).
     Update { name: String, item: FileItem },
-    /// リネーム（`old_name` を `item`(新名/パス) へ）。
+    /// Rename (`old_name` to `item` (new name / path)).
     Rename { old_name: String, item: FileItem },
-    /// 追加/更新を `item.path` で特定する（#2250）。既に同じ path の行があれば置換して
-    /// 再配置し、無ければソート順を保って挿入する。検索結果一覧は同名の行が複数並び得るため、
-    /// 名前キー（[`Insert`](Self::Insert) / [`Update`](Self::Update)）では指す行が一意に
-    /// 決まらない。
+    /// Insert / update identified by `item.path` (#2250). If a row with the same path already
+    /// exists, it is replaced and repositioned; otherwise the item is inserted keeping the sort
+    /// order. A search result list can hold several rows with the same name, so the name key
+    /// ([`Insert`](Self::Insert) / [`Update`](Self::Update)) does not determine a unique row.
     UpsertPath(FileItem),
-    /// `path` の行を 1 件除く（#2250）。名前キー（[`Remove`](Self::Remove)）の path 版。
+    /// Remove one row with `path` (#2250). The path version of the name key
+    /// ([`Remove`](Self::Remove)).
     RemovePath(std::path::PathBuf),
 }
 
-/// [`ListViewOperation::apply_diff`] の結果。受信側が `roles_updater` を増分更新するための表示
-/// 位置と安定 ID。`old_pos` は除去/移動元、`new_pos` は挿入/移動先の表示インデックス。
+/// The result of [`ListViewOperation::apply_diff`]. The display positions and the stable ID the
+/// receiving side needs to update `roles_updater` incrementally. `old_pos` is the display index
+/// of the removal / move source, `new_pos` that of the insertion / move destination.
 pub struct ListDiffApplied {
     pub old_pos: Option<usize>,
     pub new_pos: Option<usize>,
     pub source_id: usize,
 }
 
-/// 内部 D&D（#587）のドロップで採用する操作種別。ソースビューが修飾キーから決め、
-/// `Default` は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定する。
+/// The operation kind adopted on a drop of the internal D&D (#587). The source view decides it
+/// from the modifier keys; for `Default`, the parent settles it after resolving the destination
+/// into "move on the same volume, copy on another volume".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DropEffectKind {
-    /// `Ctrl` 押下 ＝ コピー。
+    /// `Ctrl` held = copy.
     Copy,
-    /// `Shift` 押下 ＝ 移動。
+    /// `Shift` held = move.
     Move,
-    /// `Ctrl+Shift` 押下 ＝ ショートカット作成（#590）。ローカル宛先限定。
+    /// `Ctrl+Shift` held = create a shortcut (#590). Local destinations only.
     Link,
-    /// 修飾なし ＝ 同一ボリューム移動 / 別ボリュームコピー（親が確定）。
+    /// No modifier = move on the same volume / copy to another volume (settled by the parent).
     Default,
 }
 
-/// 右ドラッグのドロップ時メニュー（#590）で選べる項目（#2447）。ドラッグ元が許す効果
-/// （OLE の `dwOKEffects`）と、宛先・ソースの都合（ショートカットはローカル宛先限定）の両方で絞る。
-/// 選べない項目は無効（淡色）表示にする。
+/// The items selectable in the menu shown on a right-drag drop (#590) (#2447). They are narrowed
+/// by both the effects the drag source allows (OLE's `dwOKEffects`) and the circumstances of the
+/// destination and source (a shortcut is limited to a local destination).
+/// Items that cannot be chosen are shown disabled (dimmed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DropMenuItems {
     pub copy: bool,
@@ -73,61 +78,70 @@ pub struct DropMenuItems {
     pub link: bool,
 }
 
-/// 一覧（ツリーも同じビュー）からドラッグを始めるときの運び方（#2447）。
-/// `FileOperationController::drag_start_plan` が選択から決め、`item_list_view::dnd` が従う。
+/// How a drag from the list (the tree is the same view) is carried out (#2447).
+/// `FileOperationController::drag_start_plan` decides it from the selection, and
+/// `item_list_view::dnd` follows it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DragStartPlan {
-    /// 全項目がローカル物理パス。`CF_HDROP`（シェル製 `IDataObject`）で OLE ドラッグを始め、
-    /// ドラッグ元として `ok_effects` だけを許す（動かせない出所はコピーとリンクだけ）。
+    /// Every item is a local physical path. Starts an OLE drag with `CF_HDROP` (the shell's
+    /// `IDataObject`) and allows only `ok_effects` as the drag source (a source that cannot be
+    /// moved allows only copy and link).
     Local {
         paths: Vec<std::path::PathBuf>,
         ok_effects: windows::Win32::System::Ole::DROPEFFECT,
     },
-    /// 非ローカル（クラウド／アーカイブ）。遅延レンダリングの仮想ドラッグを試みる（#597）。
+    /// Non-local (cloud / archive). Tries a virtual drag with delayed rendering (#597).
     Virtual,
-    /// OLE を始めず手動の内部 D&D へ回す。
+    /// Does not start OLE and turns to the manual internal D&D.
     Manual,
 }
 
-/// ドロップの宛先の指し方（#1730）。
+/// How the destination of a drop is designated (#1730).
 ///
-/// D&D の門番（`FileOperationController` の `resolve_drop_target` とそれを引く 4 か所）は
-/// もともと「ドロップ先ビューの HWND とクライアント座標」しか受け取れなかった。タブは
-/// HWND も座標も持たない（帯の中の矩形にすぎない）ので、**宛先の指し方そのもの**をここで
-/// 広げ、`(target_dir, dest_fs)` を作るところまでの違いに閉じ込める。可否判定
-/// （`evaluate_drop`）と投入（`submit_transfer`）は両者で完全に共有される。
+/// The D&D gatekeeper (`resolve_drop_target` of `FileOperationController` and its 4 callers)
+/// could originally take only "the HWND of the drop target view and client coordinates". A tab
+/// has neither an HWND nor coordinates (it is only a rectangle inside a band), so **the way of
+/// designating the destination itself** is widened here, and the difference is confined to the
+/// step that builds `(target_dir, dest_fs)`. The allowed/denied decision (`evaluate_drop`) and
+/// the submission (`submit_transfer`) are shared completely by both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DropDestination {
-    /// アイテムビュー上の点（リストペイン or ツリー）。座標は `view` のクライアント座標。
+    /// A point on an item view (the list pane or the tree). The coordinates are client
+    /// coordinates of `view`.
     View { view: HWND, x: i32, y: i32 },
-    /// ペイン `pane_index` のタブ `tab_index`（#1730）。**そのタブが開いている場所**が
-    /// 宛先で、アクティブタブとは限らない（背面タブは別 FS を開いていることがある）。
+    /// Tab `tab_index` of pane `pane_index` (#1730). The destination is **the location that tab
+    /// has open**, which is not necessarily the active tab (a background tab may have another FS
+    /// open).
     Tab { pane_index: usize, tab_index: usize },
-    /// フォルダーバー（#1431）のボタン＝登録フォルダー `index`。`generation` は index を数えた
-    /// ときの登録フォルダーの世代で、ドラッグ中に一覧が変わっていれば宛先にしない。
+    /// A button of the folder bar (#1431) = bookmark `index`. `generation` is the generation of
+    /// the bookmarks when the index was counted; if the list changed during the drag, it is not
+    /// made the destination.
     RegisteredFolder { index: usize, generation: u64 },
 }
 
-/// ドラッグ中にカーソル脇へ出すドロップ説明（`CFSTR_DROPDESCRIPTION`, #2745）の宛先ラベル。
+/// The destination label of the drop description shown beside the cursor during a drag
+/// (`CFSTR_DROPDESCRIPTION`, #2745).
 ///
-/// 宛先の**種類**と、文面に埋める**名前**だけを運ぶ。文面そのもの（「〜へ移動」など）は
-/// 表示側が修飾キーの効果と組み合わせて作る。
+/// It carries only the **kind** of destination and the **name** to embed in the text. The text
+/// itself ("Move to …" and the like) is built by the display side by combining it with the
+/// effect of the modifier keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropLabel {
-    /// 転送先フォルダーの表示名。
+    /// The display name of the destination folder.
     Into(String),
-    /// タグノードへのドロップ（#1770）。タグ名。
+    /// A drop onto a tag node (#1770). The tag name.
     AssignTag(String),
-    /// ピン留めセクション内の並べ替え（#1899）。転送ではないので名前を持たない。
+    /// Reordering within the Pinned section (#1899). It is not a transfer, so it carries no name.
     Reorder,
 }
 
-/// 内部 D&D（#587）のドロップ確定情報。ソースビューが `WM_LBUTTONUP` で確定して保持し、
-/// 親は `ILVN_DROP` 受信時に `take_pending_drop()` で引き取って転送を投入する。
+/// The settled information of a drop of the internal D&D (#587). The source view settles it at
+/// `WM_LBUTTONUP` and holds it; on receiving `ILVN_DROP`, the parent takes it with
+/// `take_pending_drop()` and submits the transfer.
 pub struct PendingDrop {
-    /// ドロップ先。
+    /// The drop target.
     pub target: DropDestination,
-    /// 修飾キーによる操作種別。
+    /// The operation kind by the modifier keys.
     pub effect: DropEffectKind,
 }
 
@@ -138,27 +152,32 @@ pub trait ListViewOperation {
     fn set_visible(&self, visible: bool);
     fn set_columns(&self, theme: &Theme);
     fn update_column_headers(&self, theme: &Theme);
-    /// 表示するモデルを差し替える（一覧の反映）。ビューがモデルを所有する。
+    /// Replaces the model to display (reflecting the list). The view owns the model.
     fn set_model(&self, model: Box<dyn ItemModel>);
-    /// ストリーミング列挙のバッチを到着順のまま末尾へ追記する (#533)。スクロール・選択を
-    /// 保持し件数だけ増やす。フラットモデル以外では no-op。既定は no-op。
+    /// Appends a batch of the streaming listing to the end in arrival order (#533). Keeps the
+    /// scroll position and the selection and only increases the count. A no-op for models other
+    /// than the flat model. The default is a no-op.
     ///
-    /// 追記した行は呼び出し側が
+    /// The caller must register the appended rows with the role resolution layer through
     /// [`RolesController::append_role_items_for_pane`](crate::presentation::windows::window_state::RolesController::append_role_items_for_pane)
-    /// でロール解決層へ登録すること（#1121）。登録しないと解決層の items が追記前のままで、
-    /// 可視範囲へ入っても投入されず仮アイコンのまま残る。
+    /// (#1121). Without it, the items of the resolution layer stay as they were before the
+    /// append, and the rows are not submitted even when they enter the visible range, so they
+    /// keep the provisional icon.
     fn append_streaming_batch(&self, _items: Vec<FileItem>) {}
-    /// 非同期に解決された実アイコンを 1 行へ反映する（`AppMessage::RoleResolved` 受信時）。
-    /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。
-    /// `icon` はアイコン索引とシェルのオーバーレイ索引の対（#898）。
+    /// Reflects an asynchronously resolved real icon into one row (on receiving
+    /// `AppMessage::RoleResolved`). `source_id` is the stable ID of the model (so that the right
+    /// row is updated even when the display index shifts through a differential update, #548).
+    /// `icon` is a pair of the icon index and the shell's overlay index (#898).
     fn apply_resolved_icon(&self, source_id: usize, icon: IconRef);
-    /// 非同期に生成されたサムネイル（`HBITMAP` 所有ハンドル）を 1 行へ反映する
-    /// （`AppMessage::RoleResolved` の Thumbnail 受信時, #534）。`source_id` はモデルの安定 ID。
-    /// ビュー側のサムネイル LRU キャッシュへ格納するところまで（実描画は #535）。`_thumb` を
-    /// 受理して格納も破棄もされる場合、`Box` の drop で `HBITMAP` は解放される。
+    /// Reflects an asynchronously generated thumbnail (an owning `HBITMAP` handle) into one row
+    /// (on receiving the Thumbnail of `AppMessage::RoleResolved`, #534). `source_id` is the
+    /// stable ID of the model. It goes only as far as storing it in the view's thumbnail LRU
+    /// cache (the actual drawing is #535). When `_thumb` is accepted and then stored or
+    /// discarded, the `HBITMAP` is released by the drop of the `Box`.
     ///
-    /// 戻り値は容量超過で退避された安定 ID の一覧（呼び出し側が解決層の `resolved` から外す）。
-    /// 既定 no-op（サムネイル非対応ビュー）で空 `Vec` を返す。
+    /// The return value is the list of stable IDs set aside for exceeding the capacity (the
+    /// caller removes them from `resolved` of the resolution layer). The default is a no-op
+    /// (a view without thumbnail support) and returns an empty `Vec`.
     fn apply_resolved_thumbnail(
         &self,
         _source_id: usize,
@@ -166,12 +185,15 @@ pub trait ListViewOperation {
     ) -> Vec<usize> {
         Vec::new()
     }
-    /// 非同期に解決されたセルテキストを 1 行 1 列へ反映する（「状態」列 #1105 / サイズ列 #39）。
-    /// `source_id` はモデルの安定 ID。空文字は「値なし」＝空セルとして扱う。
+    /// Reflects an asynchronously resolved cell text into one cell of one row (the "Status"
+    /// column #1105 / the size column #39). `source_id` is the stable ID of the model. An empty
+    /// string means "no value" and is treated as an empty cell.
     ///
-    /// 値を `ItemRoles` から同期的に導けない列（[`columns::resolved_role`] が `Some`）だけでなく、
-    /// **後から求めた値で上書きしたい列**にも使う（フォルダーサイズ計算はサイズ列の ` <dir>` を
-    /// 差し替える）。載せた値は再列挙（`set_model`）と差分適用で消える。既定は no-op。
+    /// It is used not only for columns whose value cannot be derived synchronously from
+    /// `ItemRoles` ([`columns::resolved_role`] returns `Some`) but also for **columns that should
+    /// be overwritten with a value obtained later** (the folder size calculation replaces the
+    /// ` <dir>` of the size column). The value placed is cleared by re-listing (`set_model`) and
+    /// by the differential application. The default is a no-op.
     ///
     /// [`columns::resolved_role`]: crate::presentation::itemviews::columns::resolved_role
     fn apply_resolved_cell_text(
@@ -181,9 +203,10 @@ pub trait ListViewOperation {
         _text: String,
     ) {
     }
-    /// 永続キャッシュ（フォルダーサイズ, #1415）から復元した値を 1 行 1 列へ反映する。
-    /// `apply_resolved_cell_text` と同じ入り口だが、値は**その場で測っていない**という印
-    /// （`stale`）付きで載せる。描画は薄い色になる（`ItemListView` の実装を参照）。既定は no-op。
+    /// Reflects a value restored from the persistent cache (folder size, #1415) into one cell of
+    /// one row. The entry point is the same as `apply_resolved_cell_text`, but the value is
+    /// placed with a mark (`stale`) saying it was **not measured on the spot**. It is drawn in a
+    /// lighter color (see the `ItemListView` implementation). The default is a no-op.
     fn apply_cached_cell_text(
         &self,
         _source_id: usize,
@@ -191,57 +214,64 @@ pub trait ListViewOperation {
         _text: String,
     ) {
     }
-    /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
-    /// ビュー内でキャッシュされ 1 回だけ登録される。`apply_resolved_icon` でこの iIcon を
-    /// 行へ設定して使う。`tint` は `0xRRGGBB`（`None` は SVG の元色のまま）。既定は未対応（-1）。
+    /// Registers an SVG resource as a custom icon and returns its iIcon (#656). The same
+    /// resource is cached in the view and registered only once. Use it by setting this iIcon on
+    /// a row with `apply_resolved_icon`. `tint` is `0xRRGGBB` (`None` keeps the original color of
+    /// the SVG). The default is unsupported (-1).
     fn custom_icon_from_svg(&self, _res_id: u16, _tint: Option<u32>) -> i32 {
         -1
     }
-    /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決アイコンへ反映する (#548)。
-    /// フラットモデル以外や対象不在なら `None`。既定は no-op。
+    /// Reflects one file system difference into the model, the selection, the scroll position
+    /// and the resolved icons (#548). `None` for models other than the flat model or when the
+    /// target is absent. The default is a no-op.
     fn apply_diff(&self, _diff: ListDiff) -> Option<ListDiffApplied> {
         None
     }
-    /// `prefixes` のどれか自身、またはその配下（区切り境界つき）にあたる行の path 一覧（#2250）。
-    /// フラットモデル以外（ツリー）や未対応ビューでは空。既定は no-op。
+    /// The paths of the rows that are any of `prefixes` themselves or under one (respecting
+    /// separator boundaries) (#2250). Empty for models other than the flat model (the tree) and
+    /// for unsupported views. The default is a no-op.
     fn paths_under_any(
         &self,
         _prefixes: &std::collections::HashSet<std::path::PathBuf>,
     ) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
-    /// 現在の可視範囲（ロール解決の viewport 起動に使う）。
+    /// The current visible range (used to start the viewport of the role resolution).
     fn viewport_range(&self) -> ViewportRange {
         ViewportRange::default()
     }
-    /// 現在の表示モード（#535）。未対応ビュー・未初期化は `None`。
+    /// The current display mode (#535). `None` for unsupported or uninitialized views.
     fn view_mode(&self) -> Option<crate::presentation::itemviews::item_list_view::ViewMode> {
         None
     }
-    /// コンテンツペインの表示モードを List ⇄ Grid で切り替える（#535）。未対応ビューは no-op。
+    /// Switches the display mode of the content pane between List and Grid (#535). A no-op for
+    /// unsupported views.
     fn set_view_mode(&self, _mode: crate::presentation::itemviews::item_list_view::ViewMode) {}
-    /// 現在のグリッドアイコンサイズ段（#883）。未対応ビュー・未初期化は `None`。
+    /// The current grid icon size step (#883). `None` for unsupported or uninitialized views.
     fn icon_size(&self) -> Option<crate::presentation::itemviews::item_list_view::IconSize> {
         None
     }
-    /// グリッドのアイコンサイズ段を設定する（#883）。枠の一辺が変わると旧サムネイルは要求サイズと
-    /// 合わなくなるため破棄し、その安定 ID を返す（呼び出し側が解決層で未解決へ戻す）。
-    /// 未対応ビューは no-op（空）。
+    /// Sets the grid icon size step (#883). When one side of the frame changes, the old thumbnails
+    /// no longer match the requested size, so they are discarded and their stable IDs are
+    /// returned (the caller puts them back to unresolved in the resolution layer). A no-op
+    /// (empty) for unsupported views.
     fn set_icon_size(
         &self,
         _size: crate::presentation::itemviews::item_list_view::IconSize,
     ) -> Vec<usize> {
         Vec::new()
     }
-    /// 現在のグループ表示の基準（#880）。グループ化していない・未対応ビューは `None`。
+    /// The current criterion of the group display (#880). `None` when not grouped or for
+    /// unsupported views.
     fn group_role(&self) -> Option<crate::application::item_model::SortRole> {
         None
     }
-    /// グループ表示の基準を設定する（#880）。`None` で解除。表示順と件数（折りたたみ）が変わるため
-    /// 選択は安定 ID で追従する。未対応ビュー（ツリー）は no-op。
+    /// Sets the criterion of the group display (#880). `None` clears it. The display order and
+    /// the counts (collapsing) change, so the selection follows by stable ID. A no-op for
+    /// unsupported views (the tree).
     fn set_group_role(&self, _role: Option<crate::application::item_model::SortRole>) {}
-    /// Ctrl+ホイールで確定した新しい表示段（#883）を取り出す。一度取ると `None` に戻る。
-    /// 未対応ビューは常に `None`。
+    /// Takes out the new display step settled with Ctrl+wheel (#883). Once taken, it returns to
+    /// `None`. Always `None` for unsupported views.
     fn take_pending_icon_size(
         &self,
     ) -> Option<(
@@ -250,50 +280,57 @@ pub trait ListViewOperation {
     )> {
         None
     }
-    /// このビューがレイアウトに使っている DPI（#883）。論理 px の設定値を実ピクセルへ換算する
-    /// 呼び出し側が使う。未対応ビュー・未初期化は `None`。
+    /// The DPI this view uses for its layout (#883). Used by callers that convert a setting in
+    /// logical px into real pixels. `None` for unsupported or uninitialized views.
     fn dpi(&self) -> Option<u32> {
         None
     }
-    /// ユーザーが選んだ「表示する列（可視カラム）」を適用する（#836）。`None` は既定表示の列
-    /// （「状態」列は既定非表示, #1105）。List モードでのみ列構成へ反映し、他モードは記憶のみ。
-    /// 件数・スクロール・選択は保持する。未対応ビューは no-op。
+    /// Applies the "columns to show (visible columns)" the user chose (#836). `None` means the
+    /// columns of the default display (the "Status" column is hidden by default, #1105). It is
+    /// reflected in the column layout only in List mode; other modes only remember it. The count,
+    /// the scroll position and the selection are kept. A no-op for unsupported views.
     fn set_visible_columns(
         &self,
         _columns: Option<Vec<crate::presentation::itemviews::columns::ColumnId>>,
     ) {
     }
-    /// 現在の実効的な可視カラム（基本列の集合）を正準順で返す（#836）。既定は全基本列。列選択
-    /// メニューのチェック状態やトグルの基準に親（`PaneController`）が使う。未対応ビューは空。
+    /// Returns the current effective visible columns (the set of base columns) in canonical
+    /// order (#836). The default is all base columns. The parent (`PaneController`) uses it as
+    /// the check state of the column selection menu and as the base of toggles. Empty for
+    /// unsupported views.
     fn visible_columns(&self) -> Vec<crate::presentation::itemviews::columns::ColumnId> {
         Vec::new()
     }
-    /// スクリーン座標が List モードの列ヘッダー帯の内側かを返す（#836）。列選択メニュー（ヘッダー
-    /// 右クリック）を出すべきかの判定に使う。未対応ビュー・ヘッダー無しモードは `false`。
+    /// Returns whether the screen coordinates are inside the column header band of List mode
+    /// (#836). Used to decide whether to show the column selection menu (right-click on the
+    /// header). `false` for unsupported views and header-less modes.
     fn point_in_header(&self, _screen_x: i32, _screen_y: i32) -> bool {
         false
     }
-    /// スクリーン座標の下にある行の表示 index（#884）。行の無い余白なら `None`。
+    /// The display index of the row under the screen coordinates (#884). `None` for a blank area
+    /// with no row.
     ///
-    /// コンテキストメニューを「項目向け」と「フォルダー向け（新規作成・貼り付け）」のどちらで
-    /// 出すかの判定に使う。フォーカス行では代用できない——余白を右クリックしてもフォーカスは
-    /// 動かないので、常に項目向けメニューになってしまう。未対応ビューは `None`（＝余白扱い）。
+    /// Used to decide whether to show the context menu as "for an item" or "for the folder (New,
+    /// Paste)". The focused row cannot stand in for it — right-clicking a blank area does not
+    /// move the focus, so it would always be the item menu. `None` for unsupported views (= treated
+    /// as a blank area).
     fn index_at_point(&self, _screen_x: i32, _screen_y: i32) -> Option<usize> {
         None
     }
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;
     fn get_focused_item_index(&self) -> Option<i32>;
-    /// `index` 行全体が見えるようにスクロールする。
+    /// Scrolls so that the whole row `index` is visible.
     ///
-    /// **このプログラム的スクロールは親へ `ILVN_VIEWPORT_CHANGED` を送らない**（#1116）。
-    /// 可視範囲が変わるので、呼び出し側はビューの借用を手放したあとで
+    /// **This programmatic scroll does not send `ILVN_VIEWPORT_CHANGED` to the parent** (#1116).
+    /// The visible range changes, so after releasing its borrow of the view, the caller must call
     /// [`RolesController::update_roles_viewport_for_active_tab`](crate::presentation::windows::window_state::RolesController::update_roles_viewport_for_active_tab)
-    /// を呼び、現れた行のアイコン／サムネイル解決を投入すること。呼ばないと、ユーザーが手で
-    /// スクロールするまで仮アイコンのまま残る。
+    /// and submit the icon / thumbnail resolution of the rows that appeared. If it does not, they
+    /// keep the provisional icon until the user scrolls by hand.
     ///
-    /// 通知を view 側から出せないのは、コントローラーが `&mut WindowState` を保持したまま呼ぶ
-    /// 経路があるため（`SendMessage` で親ハンドラーへ入ると `WindowState` の再借用になる）。
+    /// The view side cannot emit the notification because there is a route where the controller
+    /// calls while holding `&mut WindowState` (entering the parent handler by `SendMessage` would
+    /// re-borrow `WindowState`).
     fn ensure_visible(&self, index: i32);
     fn set_selected_item(&self, index: i32);
     fn get_item_count(&self) -> i32;
@@ -302,39 +339,46 @@ pub trait ListViewOperation {
     fn select_all(&self, select: bool);
     fn remove_selection_and_focus(&self, index: i32);
     fn has_any_checked(&self) -> bool;
-    /// チェックが**ちょうど 1 件**のとき、その表示順インデックス（#1501）。0 件でも 2 件以上でも
-    /// `None`。既定は `None`。
+    /// When **exactly one** item is checked, its display-order index (#1501). `None` for 0 items
+    /// and for 2 or more. The default is `None`.
     ///
-    /// [`has_any_checked`](Self::has_any_checked) と組で「操作対象がちょうど 1 件か」を答える。
-    /// [`get_selected_item_indices`](Self::get_selected_item_indices) では代用**できない**
-    /// ——あちらが返すのはチェック集合ではなくハイライト選択で、`Vec` の確保も伴う。
+    /// Together with [`has_any_checked`](Self::has_any_checked), it answers "is the operation
+    /// target exactly one item?". [`get_selected_item_indices`](Self::get_selected_item_indices)
+    /// **cannot** stand in for it — that returns the highlight selection, not the checked set,
+    /// and also involves allocating a `Vec`.
     fn single_checked_index(&self) -> Option<usize> {
         None
     }
-    /// チェック中の行の実体パス（表示順, #1407）。同一フォルダーの再列挙をまたいでマークを
-    /// 持ち越すための採取口。復元は [`set_checks_by_path`](Self::set_checks_by_path)。
+    /// The real-entity paths of the checked rows (display order, #1407). A collection point for
+    /// carrying marks across a re-listing of the same folder. Restore with
+    /// [`set_checks_by_path`](Self::set_checks_by_path).
     ///
-    /// 照合キーが安定 ID ではないのは、再列挙で作られる新しいモデルが番号を振り直すため。
-    /// **名前ではなくパス**なのは、検索結果（`search://`）が複数フォルダーを平坦化するため
-    /// ——名前で戻すと別の場所の同名ファイルまでマークされ、その後の削除・移動が意図より
-    /// 広い集合へ向く。即時フィルター（#642）で隠れているチェックは含まない。既定は空。
+    /// The check key is not the stable ID because the new model built by a re-listing renumbers
+    /// them. It is **the path, not the name,** because search results (`search://`) flatten
+    /// several folders — restoring by name would also mark files with the same name in other
+    /// places, and the following delete / move would then target a wider set than intended.
+    /// Checks hidden by the instant filter (#642) are not included. The default is empty.
     fn checked_paths(&self) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
-    /// `paths` に載っている行だけをチェックした状態にする（#1407）。載っていない行のチェックは
-    /// 落とす（加算ではなく置き換え）。`..` は常にチェックしない。既定は no-op。
+    /// Puts only the rows listed in `paths` into the checked state (#1407). The checks of rows
+    /// not listed are dropped (replacement, not addition). `..` is never checked. The default is
+    /// a no-op.
     fn set_checks_by_path(&self, _paths: &std::collections::HashSet<std::path::PathBuf>) {}
-    /// チェック中の行の**名前**（表示順, #1459 M3）。逆ペインへのマーク転写用の採取口。
+    /// The **names** of the checked rows (display order, #1459 M3). A collection point for
+    /// transcribing marks to the opposite pane.
     ///
-    /// [`checked_paths`](Self::checked_paths) と違いパスでなく名前を使うのは、渡す先が
-    /// **別のペイン**だから——別ペインのパスは指す実体が違い、クラウド（Google Drive / Box）
-    /// ではパスが ID なので照合キーにできない。`..` は含まない。既定は空。
+    /// Unlike [`checked_paths`](Self::checked_paths), it uses names rather than paths because the
+    /// destination is **another pane** — a path of another pane points to a different real
+    /// entity, and on the cloud (Google Drive / Box) a path is an ID, so it cannot serve as the
+    /// check key. `..` is not included. The default is empty.
     fn checked_names(&self) -> Vec<String> {
         Vec::new()
     }
-    /// `keys` に名前キーが載っている表示中の行を加算でチェックする（#1459 M3、逆ペインへの
-    /// マーク転写）。既存のチェックは保持する。`..` は常にチェックしない。戻り値は該当した
-    /// 行数（既にチェック済みの行を含む）。既定は 0（no-op）。
+    /// Checks additively the displayed rows whose name key is listed in `keys` (#1459 M3, the
+    /// mark transcription to the opposite pane). Existing checks are kept. `..` is never checked.
+    /// The return value is the number of matching rows (including rows already checked). The
+    /// default is 0 (a no-op).
     fn mark_by_names(
         &self,
         _keys: &std::collections::HashSet<String>,
@@ -342,40 +386,44 @@ pub trait ListViewOperation {
     ) -> usize {
         0
     }
-    /// `indices` に載っている**表示順インデックス**の行を加算でチェックする（#2293、検索中の
-    /// 全マーク）。既存のチェックは保持する。`..` は常にチェックしない。範囲外の index は無視
-    /// する。戻り値は該当した（保護行を除いた）行数。既定は 0（no-op）。
+    /// Checks additively the rows at the **display-order indices** listed in `indices` (#2293,
+    /// mark all during a search). Existing checks are kept. `..` is never checked. Out-of-range
+    /// indices are ignored. The return value is the number of matching rows (excluding protected
+    /// rows). The default is 0 (a no-op).
     ///
-    /// [`mark_by_names`](Self::mark_by_names) と役割は同じ「加算マーク」だが、キーが名前で
-    /// なく index なのは、`search://` のように複数フォルダーを平坦化するビューでは同名の
-    /// 非該当行まで拾ってしまうため（呼び出し側が `SearchController::is_hit` で行単位に
-    /// 判定した結果をそのまま渡す）。
+    /// Its role is the same "additive mark" as [`mark_by_names`](Self::mark_by_names), but the
+    /// key is an index rather than a name because a view that flattens several folders, like
+    /// `search://`, would also pick up non-matching rows with the same name (the caller passes
+    /// the result of judging row by row with `SearchController::is_hit` as it is).
     fn mark_indices(&self, _indices: &[usize]) -> usize {
         0
     }
-    /// 現在のスクロール位置（px, #1407）。既定は 0。
+    /// The current scroll position (px, #1407). The default is 0.
     fn scroll_offset(&self) -> i32 {
         0
     }
-    /// スクロール位置を戻す（px, #1407）。範囲外の値はビュー側でクランプされる。
+    /// Restores the scroll position (px, #1407). An out-of-range value is clamped by the view.
     ///
-    /// [`ensure_visible`](Self::ensure_visible) と同じく **`ILVN_VIEWPORT_CHANGED` は送らない**
-    /// （#1116）。可視範囲が変わるので、呼び出し側はビューの借用を手放したあとでロール解決の
-    /// viewport を更新すること。既定は no-op。
+    /// Like [`ensure_visible`](Self::ensure_visible), it **does not send
+    /// `ILVN_VIEWPORT_CHANGED`** (#1116). The visible range changes, so after releasing its
+    /// borrow of the view, the caller must update the viewport of the role resolution. The
+    /// default is a no-op.
     fn set_scroll_offset(&self, _offset: i32) {}
     fn clear_all_selection_and_focus(&self);
     fn apply_theme(&self, theme: &Theme, font: HFONT);
-    /// 非アクティブペインの減光量を設定する（#1429）。`alpha` は中身の上へ被せる地色ベールの
-    /// 不透明度で、**0 は減光しない**（アクティブペイン・設定オフ・ハイコントラスト）。
+    /// Sets the dimming amount of the inactive pane (#1429). `alpha` is the opacity of the
+    /// background-color veil laid over the content, and **0 means no dimming** (the active pane,
+    /// the setting off, high contrast).
     ///
-    /// 「自分がアクティブか」をビューが判断することはできない（フォーカスの有無は代用に
-    /// ならない——アプリの非アクティブ化で両ペインが失い、ツリーも同じビュー実装を使う）ため、
-    /// [`PaneManager`](crate::presentation::windows::window_state::PaneManager) が配る。
-    /// 値が変わったときだけ再描画すること。既定は no-op。
+    /// The view cannot judge "am I active?" (having focus is no substitute — both panes lose it
+    /// when the application is deactivated, and the tree uses the same view implementation), so
+    /// the [`PaneManager`](crate::presentation::windows::window_state::PaneManager) hands it out.
+    /// Redraw only when the value changes. The default is a no-op.
     fn set_inactive_dim(&self, _alpha: u8) {}
-    /// インクリメンタルサーチの一致範囲ハイライトに使う照合器を設定する（#1469）。`None` は
-    /// ハイライトしない。`marked_only` はマークサーチ中（#2293 M2）かどうかで、真のときは
-    /// 未チェック行の一致箇所を塗らない。既定は no-op（未対応ビュー）。
+    /// Sets the matcher used to highlight the matched ranges of the incremental search (#1469).
+    /// `None` means no highlight. `marked_only` says whether a mark search is in progress (#2293
+    /// M2); when true, matches in unchecked rows are not painted. The default is a no-op
+    /// (unsupported views).
     fn set_search_highlight(
         &self,
         _matcher: Option<
@@ -384,110 +432,123 @@ pub trait ListViewOperation {
         _marked_only: bool,
     ) {
     }
-    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダー行なら表示
-    /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
-    /// 既定 `None`。
+    /// Internal D&D (#587). If the row at client coordinates `(x, y)` is a folder row that can be
+    /// dropped onto, returns its display index (`..` is excluded). A file row or a blank area
+    /// gives `None` (= a drop onto the current directory). The default is `None`.
     fn folder_index_at(&self, _x: i32, _y: i32) -> Option<usize> {
         None
     }
-    /// 内部 D&D（#587）。ドロップ確定情報を取り出す（取り出すとクリアする）。既定 `None`。
+    /// Internal D&D (#587). Takes out the settled drop information (clears it when taken). The
+    /// default is `None`.
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         None
     }
-    /// 列ヘッダークリックで確定したソート要求 [`SortSpec`] を取り出す（#540 Phase 2）。
-    /// 取り出すとクリアする。既定 `None`。
+    /// Takes out the sort request [`SortSpec`] settled by a column header click (#540 Phase 2).
+    /// Clears it when taken. The default is `None`.
     fn take_pending_sort(&self) -> Option<SortSpec> {
         None
     }
-    /// 利用者から見た現在のソート [`SortSpec`]（#1480）。最後に要求したソートを
-    /// モデルの値より優先する。既定は名前・昇順の単一キー。
+    /// The current sort [`SortSpec`] as the user sees it (#1480). The last requested sort takes
+    /// precedence over the value of the model. The default is a single key, name ascending.
     fn current_sort(&self) -> SortSpec {
         SortSpec::default()
     }
-    /// ヘッダー以外の経路（ソートコマンド、#1480）で要求したソートを、次のヘッダークリックの
-    /// トグル基準として記録する。既定 no-op。
+    /// Records a sort requested by a route other than the header (a sort command, #1480) as the
+    /// toggle base of the next header click. The default is a no-op.
     fn note_requested_sort(&self, _spec: SortSpec) {}
-    /// 記録した要求を捨て、トグル基準とチェック表示をモデルの実際の並びへ戻す（#1480）。
-    /// 背景ソートの結果が適用されずに捨てられたときに使う。既定 no-op。
+    /// Discards the recorded request and returns the toggle base and the check display to the
+    /// actual order of the model (#1480). Used when the result of a background sort is discarded
+    /// without being applied. The default is a no-op.
     fn forget_requested_sort(&self) {}
-    /// モデルが実際に持っているソート（要求の記録を見ない）。テスト専用。既定 `None`。
+    /// The sort the model actually has (does not look at the record of the request). Test only.
+    /// The default is `None`.
     #[cfg(test)]
     fn model_sort(&self) -> Option<SortSpec> {
         None
     }
-    /// インラインリネーム（#899）を表示順 `index` の行で開始する。名前セルの矩形に `EDIT` を
-    /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
-    /// ツリーモード・範囲外・`..` など開始できない場合は `false` を返し、呼び出し側は従来の
-    /// リネームダイアログへフォールバックする。既定 `false`（インライン編集を持たないビュー）。
+    /// Starts an inline rename (#899) on the row at display-order `index`. Overlays an `EDIT` on
+    /// the rectangle of the name cell and moves focus with the basename excluding the extension
+    /// selected. Returns `true` if it could start. When it cannot start (tree mode, out of range,
+    /// `..`, and so on), it returns `false` and the caller falls back to the conventional rename
+    /// dialog. The default is `false` (a view without inline editing).
     ///
-    /// `initial` があれば、行の表示名の代わりにそれを EDIT の初期テキスト（basename の選択範囲・
-    /// 「変更なし」の比較元もそれ）にする（#2414）。行の表示名が実名でない一覧（Shell 一覧は
-    /// 拡張子が落ちる・`desktop.ini` の別名になる）で、実名から編集を始めるための口。
+    /// If `initial` is given, it is used instead of the display name of the row as the initial
+    /// text of the EDIT (also the selection range of the basename and the base of the "no change"
+    /// comparison) (#2414). It is the entry for starting the edit from the real name in a list
+    /// whose display name is not the real name (in the Shell list the extension is dropped, and
+    /// `desktop.ini` gets another name).
     fn begin_inline_rename(&self, _index: usize, _initial: Option<&str>) -> bool {
         false
     }
-    /// インラインリネームが確定した `(表示 index, 入力された新しい名前)` を取り出す（取り出すと
-    /// クリアする）。`ILVN_RENAME_COMMIT` 受信時に呼ぶ。既定 `None`。
+    /// Takes out `(display index, the new name entered)` of a settled inline rename (clears it
+    /// when taken). Called on receiving `ILVN_RENAME_COMMIT`. The default is `None`.
     fn take_pending_rename(&self) -> Option<(usize, String)> {
         None
     }
-    /// `Tab` / `Shift+Tab` で続けて編集したい**隣の行の表示 index** を取り出す（取り出すと
-    /// クリアする、#1453）。`ILVN_RENAME_COMMIT` 受信時に [`Self::take_pending_rename`] と対で
-    /// 呼ぶ。呼び出し側は**その場で**名前と実体パスへ解決してからタブの保留値へ積み、改名が
-    /// 着地して一覧が落ち着いた時点で編集を開く（表示 index は再列挙をまたぐと別の行を指す）。
-    /// 既定 `None`。
+    /// Takes out the **display index of the neighboring row** to edit next with `Tab` /
+    /// `Shift+Tab` (clears it when taken, #1453). Called on receiving `ILVN_RENAME_COMMIT`,
+    /// paired with [`Self::take_pending_rename`]. The caller resolves it **on the spot** to a name
+    /// and a real-entity path, stacks that on the tab's pending value, and opens the edit once
+    /// the rename has landed and the list has settled (a display index points to another row
+    /// across a re-listing). The default is `None`.
     fn take_pending_advance(&self) -> Option<usize> {
         None
     }
-    /// スプリングローディング（#902）が決めた遷移先の表示インデックスを取り出す（取り出すと
-    /// クリアする）。`ILVN_SPRING_NAVIGATE` 受信時に呼ぶ。既定 `None`。
+    /// Takes out the display index of the destination decided by spring loading (#902) (clears
+    /// it when taken). Called on receiving `ILVN_SPRING_NAVIGATE`. The default is `None`.
     fn take_pending_spring(&self) -> Option<usize> {
         None
     }
-    /// 中クリックされた行の表示インデックスを取り出す（取り出すとクリアする、#1418）。
-    /// `ILVN_MIDDLE_CLICK` 受信時に呼ぶ。未対応ビューは `None`（既定）。
+    /// Takes out the display index of the row that was middle-clicked (clears it when taken,
+    /// #1418). Called on receiving `ILVN_MIDDLE_CLICK`. `None` for unsupported views (the
+    /// default).
     fn take_pending_middle_click(&self) -> Option<usize> {
         None
     }
-    /// インフォチップ用に生成してほしいサムネイルの `(表示 index, 安定 ID)` を取り出す（取り出すと
-    /// クリアする、#1435）。`ILVN_TIP_THUMBNAIL_WANTED` 受信時に呼ぶ。未対応ビューは `None`。
+    /// Takes out the `(display index, stable ID)` of the thumbnail wanted for the info tip
+    /// (clears it when taken, #1435). Called on receiving `ILVN_TIP_THUMBNAIL_WANTED`. `None`
+    /// for unsupported views.
     fn take_pending_tip_thumbnail(&self) -> Option<(usize, usize)> {
         None
     }
-    /// インフォチップ用のサムネイル生成（#1435）の結果を渡す。`None` は「作れなかった」。
-    /// 既定は no-op（`thumb` は drop で解放される）。
+    /// Passes the result of generating the thumbnail for the info tip (#1435). `None` means
+    /// "could not be made". The default is a no-op (`thumb` is released by its drop).
     fn apply_tip_thumbnail(
         &self,
         _source_id: usize,
         _thumb: Option<Box<dyn crate::application::roles_updater::ThumbBitmap>>,
     ) {
     }
-    /// 保存済みの列幅（#834・`ViewProperties.column_widths` 由来）を適用する。`widths` は列
-    /// config キー（"name" 等）→ 96dpi 論理 px。未対応ビューは no-op。既定 no-op。
+    /// Applies the saved column widths (#834, from `ViewProperties.column_widths`). `widths` maps
+    /// the column config key ("name", etc.) to 96dpi logical px. A no-op for unsupported views.
+    /// The default is a no-op.
     fn apply_saved_column_widths(&self, _widths: &std::collections::BTreeMap<String, i32>) {}
-    /// 列リサイズ確定時に親へ渡す列幅マップ（#834）を取り出す（取り出すとクリア）。値は保存対象
-    /// 列の 96dpi 論理 px。`ILVN_COLUMN_RESIZED` 受信時に呼ぶ。既定 `None`。
+    /// Takes out the column width map (#834) to hand to the parent when a column resize is
+    /// settled (clears it when taken). The values are 96dpi logical px of the columns to be
+    /// saved. Called on receiving `ILVN_COLUMN_RESIZED`. The default is `None`.
     fn take_pending_column_widths(&self) -> Option<std::collections::BTreeMap<String, i32>> {
         None
     }
-    /// 列の幅を内容へ合わせる（オートフィット、#1499）。`column` が `None` なら表示中の全列。
-    /// 合わせられたら `true`。確定した幅は列ドラッグと同じ pending に載るので、呼び出し側は
-    /// [`take_pending_column_widths`](Self::take_pending_column_widths) で引き取って保存する。
-    /// 未対応ビュー・ヘッダー無しモードは `false`（既定）。
+    /// Fits the width of a column to its content (auto-fit, #1499). If `column` is `None`, all
+    /// displayed columns. Returns `true` if it could fit. The settled widths go into the same
+    /// pending as a column drag, so the caller takes them with
+    /// [`take_pending_column_widths`](Self::take_pending_column_widths) and saves them. `false`
+    /// for unsupported views and header-less modes (the default).
     fn autofit_columns(
         &self,
         _column: Option<crate::presentation::itemviews::columns::ColumnId>,
     ) -> bool {
         false
     }
-    /// 常時オートフィット（#1829）の合わせ直しを要求する。設定を on にした直後に呼ぶ。
-    /// 未対応ビューは何もしない（既定）。
+    /// Requests a re-fit for the always-on auto-fit (#1829). Called right after the setting is
+    /// turned on. Does nothing for unsupported views (the default).
     fn request_auto_fit(&self) {}
-    /// 列の自動非表示（#1422）を判定し直す。設定を切り替えた直後に呼ぶ。未対応ビューは何も
-    /// しない（既定）。
+    /// Re-judges the automatic hiding of columns (#1422). Called right after the setting is
+    /// switched. Does nothing for unsupported views (the default).
     fn refresh_column_layout(&self) {}
-    /// スクリーン座標の下にある列の安定 ID（#1499）。ヘッダー帯の外・未対応ビューは `None`
-    /// （既定）。ヘッダー右クリックのメニューが「押した列」を掴むために使う。
+    /// The stable ID of the column under the screen coordinates (#1499). `None` outside the
+    /// header band and for unsupported views (the default). Used by the header right-click menu
+    /// to grab "the column that was clicked".
     fn column_at_point(
         &self,
         _screen_x: i32,
@@ -495,26 +556,32 @@ pub trait ListViewOperation {
     ) -> Option<crate::presentation::itemviews::columns::ColumnId> {
         None
     }
-    /// ソート指定（主キー + 副キー）を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
-    /// スクロールを保持する。フラットモデル以外では no-op。既定 no-op。
+    /// Applies the sort specification (primary key + secondary key) **synchronously** and
+    /// rebuilds the display order (#540 Phase 2a). Keeps the selection and the scroll position.
+    /// A no-op for models other than the flat model. The default is a no-op.
     fn set_sort(&self, _spec: SortSpec) {}
-    /// 自然順ソート（#1357）の切り替えを適用し、表示順を再構築する。選択・スクロールを保持する。
-    /// 一覧・ツリーの**両方**に効く。既定 no-op。
+    /// Applies the switch of the natural-order sort (#1357) and rebuilds the display order. Keeps
+    /// the selection and the scroll position. It affects **both** the list and the tree. The
+    /// default is a no-op.
     fn set_natural_sort(&self, _natural: bool) {}
-    /// オンデマンドで計算した配下の合計サイズ（#39）を比較キーへ載せる（#1426）。`sizes` は
-    /// `(安定 ID, バイト数)`。現在のソートがサイズ列なら並べ替えが起きて `true` を返す（選択・
-    /// スクロールは保持する）。既定 `false`（＝並べ替えなし）。
+    /// Puts the on-demand calculated total size of the contents (#39) into the comparison key
+    /// (#1426). `sizes` is `(stable ID, bytes)`. If the current sort is the size column, a
+    /// reorder happens and `true` is returned (the selection and the scroll position are kept).
+    /// The default is `false` (= no reorder).
     fn apply_measured_sizes(&self, _sizes: &[(usize, u64)]) -> bool {
         false
     }
-    /// まだメタデータを走査していない（比較キーが未走査の）行の安定 ID（#1385）。ディレクトリと
-    /// `..` は作成時点で走査済み扱いなので含まない。フラットモデル以外・未対応ビューは空（既定）。
+    /// The stable IDs of rows whose metadata has not been scanned yet (whose comparison key is
+    /// unscanned) (#1385). Directories and `..` are treated as scanned at creation, so they are
+    /// not included. Empty for models other than the flat model and for unsupported views (the
+    /// default).
     fn unscanned_metadata_ids(&self) -> Vec<usize> {
         Vec::new()
     }
-    /// 全件走査（#1385）で読んだメタデータを比較キーへ載せる。`entries` は `(安定 ID, 値)` で、
-    /// 値 `None` は「持たない」（走査済みの空）。現在のソートにメタデータを含むなら並べ替えが起きて
-    /// `true` を返す（選択・スクロールは保持する）。既定 `false`（＝並べ替えなし）。
+    /// Puts the metadata read by the full scan (#1385) into the comparison key. `entries` is
+    /// `(stable ID, value)`, and the value `None` means "has none" (empty after the scan). If the
+    /// current sort involves metadata, a reorder happens and `true` is returned (the selection
+    /// and the scroll position are kept). The default is `false` (= no reorder).
     fn apply_item_metadata(
         &self,
         _entries: &[(
@@ -524,93 +591,109 @@ pub trait ListViewOperation {
     ) -> bool {
         false
     }
-    /// 背景 stat（#2327）で陳腐化が分かった行について、サイズ列の**キャッシュ由来（stale）の
-    /// 上書きだけ**を外し、比較キー（`apply_measured_sizes` が載せた計算値）も一緒に外す。
-    /// その場で測った上書き（stale でない）や、上書きの無い行には触らない。`source_ids` は
-    /// `(安定 ID)`。現在のソートがサイズ列で並べ替えが起きたら `true`（選択・スクロールは
-    /// 保持する）。既定 `false`（＝並べ替えなし）。フラットモデル以外では no-op。
+    /// For rows found stale by the background stat (#2327), removes **only the cache-derived
+    /// (stale) override** of the size column, and also removes the comparison key (the computed
+    /// value that `apply_measured_sizes` placed). It does not touch overrides measured on the
+    /// spot (not stale) or rows without an override. `source_ids` is `(stable ID)`. If the
+    /// current sort is the size column and a reorder happened, `true` (the selection and the
+    /// scroll position are kept). The default is `false` (= no reorder). A no-op for models
+    /// other than the flat model.
     fn discard_cached_sizes(&self, _source_ids: &[usize]) -> bool {
         false
     }
-    /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキー・表示順のスナップショットを取り出す。
-    /// フラットモデルのみ `Some`。既定 `None`（背景ソート非対応＝同期にフォールバック）。
+    /// Takes out a snapshot of the current keys and display order for the background sort (#540
+    /// Phase 2b route B). `Some` only for the flat model. The default is `None` (no background
+    /// sort support = fall back to the synchronous one).
     fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
         None
     }
-    /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。選択・スクロールを
-    /// 保持する。フラットモデル以外では no-op。既定 no-op。
+    /// Applies the new display order `order` computed by the background sort (#540 Phase 2b
+    /// route B). Keeps the selection and the scroll position. A no-op for models other than the
+    /// flat model. The default is a no-op.
     fn apply_sorted_order(&self, _spec: SortSpec, _order: Vec<usize>) {}
-    /// 表示順 `index` の安定 ID（フラットモデルは source index）。ソート後の `roles_updater`
-    /// 再登録で安定キーを揃えるのに使う（#540 Phase 2）。既定 `None`。
+    /// The stable ID of display-order `index` (the source index for the flat model). Used to
+    /// align the stable keys in the re-registration of `roles_updater` after a sort (#540
+    /// Phase 2). The default is `None`.
     fn stable_id(&self, _index: usize) -> Option<usize> {
         None
     }
-    /// 表示順 `index` のアイテムを複製して返す（#625 単一ソース化）。消費側が表示 index から
-    /// ドメインオブジェクトを引く入口。モデルは内部可変性の背後にあるため借用ではなく複製を返す。
-    /// 範囲外・モデル未設定なら `None`。既定 `None`。
+    /// Returns a clone of the item at display-order `index` (#625 single source). The entry by
+    /// which a consumer looks up a domain object from a display index. The model sits behind
+    /// interior mutability, so a clone is returned instead of a borrow. `None` when out of range
+    /// or when no model is set. The default is `None`.
     fn item_at(&self, _index: usize) -> Option<FileItem> {
         None
     }
-    /// 表示順 `index` の行の、メタデータの走査状態つきの値の複製（#2578）。タグ自動付与ルール・
-    /// ユーザーコマンドの `when` が、選択項目の走査済みの値を引く入口。範囲外・モデル未設定・
-    /// 値を持たないモデルは `None`。既定 `None`。
+    /// A clone of the value of the row at display-order `index`, with the scan state of its
+    /// metadata (#2578). The entry by which the tag auto-assignment rules and the `when` of user
+    /// commands look up the scanned value of a selected item. `None` when out of range, when no
+    /// model is set, and for models that hold no value. The default is `None`.
     fn metadata_at(&self, _index: usize) -> Option<crate::application::item_model::MetadataKey> {
         None
     }
-    /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
-    /// （#625 単一ソース化）。全件 `item_at` の複製を避けつつ反復消費（roles 登録・名前解決・
-    /// 件数集計）を行うための入口。`f` 内で再度ビューのメソッド（`state_mut`）を呼ぶと二重可変
-    /// 借用になるため、roles 登録に必要な安定 ID は引数で渡す。object-safe にするため
-    /// `&mut dyn FnMut` を取る。既定 no-op。
+    /// Walks all items in display order and passes each `(display index, stable ID, &FileItem)`
+    /// to `f` (#625 single source). The entry for iterating consumers (roles registration, name
+    /// resolution, count aggregation) while avoiding the clones of `item_at` for every item.
+    /// Calling a view method (`state_mut`) again inside `f` would be a double mutable borrow, so
+    /// the stable ID needed for roles registration is passed as an argument. It takes `&mut dyn
+    /// FnMut` to be object-safe. The default is a no-op.
     fn for_each_item(&self, _f: &mut dyn FnMut(usize, usize, &FileItem)) {}
-    /// 即時フィルター（#642）を無視して全アイテムを走査する（#861 フォルダー比較）。比較の相手側は
-    /// 「表示中の行」ではなく「フォルダーに実在する項目」でなければならないため、`for_each_item`
-    /// とは別の入口にしてある。既定 no-op。
+    /// Walks all items ignoring the instant filter (#642) (#861 folder comparison). The
+    /// counterpart of the comparison must be "the items that actually exist in the folder", not
+    /// "the displayed rows", so this is a separate entry from `for_each_item`. The default is a
+    /// no-op.
     fn for_each_unfiltered_item(&self, _f: &mut dyn FnMut(&FileItem)) {}
-    /// フィルターを無視した全項目を安定 ID つきで回す（#1385）。メタデータの全件走査は、即時
-    /// フィルターで隠れた行にも値を載せる。既定 no-op。
+    /// Walks all items ignoring the filter, with their stable IDs (#1385). The full metadata scan
+    /// also puts values on rows hidden by the instant filter. The default is a no-op.
     fn for_each_unfiltered_item_with_id(&self, _f: &mut dyn FnMut(usize, &FileItem)) {}
-    /// 即時フィルター（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
-    /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
+    /// Applies the matching word of the instant filter (#642). Hides non-matching rows, and the
+    /// selection follows by stable ID. Empty or `None` for `query` clears it. A no-op for models
+    /// other than the flat model. The default is a no-op.
     fn set_filter(&self, _query: Option<&str>) {}
-    /// [`set_filter`](Self::set_filter) と同じだが、フォルダーを照合から免除して常に表示する
-    /// （保持フィルター #1347 用、#2229）。フォルダー選択を辿り・選ぶ導線として残すため。
-    /// 一時的な入力中の即時フィルターは `set_filter` を使い続けフォルダーも絞る。既定 no-op。
+    /// Same as [`set_filter`](Self::set_filter), but exempts folders from matching and always
+    /// shows them (for the held filter #1347, #2229). This keeps them as a route for tracing and
+    /// choosing a folder. The instant filter during temporary input keeps using `set_filter` and
+    /// also narrows folders. The default is a no-op.
     fn set_held_filter(&self, _query: &str) {}
-    /// 即時フィルターがメタデータ条件を含むか（#2572）。真なら全件走査の結果で評価する。既定は false。
+    /// Whether the instant filter contains a metadata condition (#2572). If true, it is evaluated
+    /// with the result of the full scan. The default is false.
     fn filter_reads_metadata(&self) -> bool {
         false
     }
-    /// 表示中の（`..` 以外の）行に、メタデータが未走査のファイルがあるか（#2578）。パターン一括
-    /// マークがメタデータ条件を評価する前に、走査を待つ必要があるかの判定に使う。既定は false。
+    /// Whether the displayed rows (other than `..`) include a file whose metadata is not yet
+    /// scanned (#2578). Used to decide whether the pattern mark-all has to wait for the scan
+    /// before evaluating a metadata condition. The default is false.
     fn mark_awaits_metadata(&self) -> bool {
         false
     }
-    /// パターン一括マーク（#860 / #1487）。`spec` に該当する表示中の行のチェックを、`spec` の
-    /// 動作（付与 / 解除 / 反転）どおりに動かす。既定 no-op。
+    /// Pattern mark-all (#860 / #1487). Moves the checks of the displayed rows matching `spec`
+    /// as the action of `spec` (add / remove / invert) says. The default is a no-op.
     ///
-    /// 入力の解析は呼び出し側（Omnibar）が済ませてある——書式の誤りは利用者へ知らせる必要が
-    /// あり、それができるのは解析した場所だけだから。
+    /// The parsing of the input has been done by the caller (the Omnibar) — a format error has to
+    /// be told to the user, and only the place that parsed can do that.
     fn mark_by_pattern(&self, _spec: &MarkPatternSpec) {}
-    /// パターン一括マークのトグル（#860）。該当行が全てチェック済みなら解除、そうでなければ
-    /// 付与する。`spec` の動作スイッチは見ない（対象の絞り込みだけを使う）。既定 no-op。
+    /// Toggle of the pattern mark-all (#860). If all matching rows are already checked, removes
+    /// the checks; otherwise adds them. Does not look at the action switch of `spec` (uses only
+    /// its filtering of the target). The default is a no-op.
     fn toggle_mark_by_pattern(&self, _spec: &MarkPatternSpec) {}
-    /// チェック反転（#860）。`..` を除く全行のチェックを各々反転する。既定 no-op。
+    /// Invert the checks (#860). Inverts the check of every row except `..`, each on its own. The
+    /// default is a no-op.
     fn invert_checks(&self) {}
-    /// カーソル以降をマーク（#1346）。表示中の行のうちカーソル行から末尾までを加算でマークする
-    /// （`..` を除く）。既存のマークは保持する。既定 no-op。
+    /// Mark from the cursor onward (#1346). Marks additively the displayed rows from the cursor
+    /// row to the end (excluding `..`). Existing marks are kept. The default is a no-op.
     fn mark_to_end(&self) {}
-    /// カーソル以前をマーク（#1346）。[`Self::mark_to_end`] と逆方向。既定 no-op。
+    /// Mark up to the cursor (#1346). The reverse direction of [`Self::mark_to_end`]. The default
+    /// is a no-op.
     fn mark_to_start(&self) {}
-    /// 直前のマーク位置からの範囲マーク（#1346）。起点からカーソル行までを加算でマークし、
-    /// 適用できたら起点をカーソル行へ更新する。起点が無ければ何もせず `false` を返す。
-    /// 既定 no-op（`false`）。
+    /// Range mark from the previous mark position (#1346). Marks additively from the origin to
+    /// the cursor row, and if it could be applied, updates the origin to the cursor row. If there
+    /// is no origin, does nothing and returns `false`. The default is a no-op (`false`).
     fn mark_range_from_anchor(&self) -> bool {
         false
     }
-    /// 同種マーク（#1459 M2）。カーソル行と `kind` の基準で同種の表示中の行をまとめて加算で
-    /// マークする（`..` は除外）。カーソルが無い・カーソルが `..` のときは `None`。既定 no-op
-    /// （`None`）。
+    /// Mark similar (#1459 M2). Marks additively all displayed rows that are of the same kind as
+    /// the cursor row by the criterion `kind` (`..` is excluded). `None` when there is no cursor
+    /// or the cursor is on `..`. The default is a no-op (`None`).
     fn mark_similar(
         &self,
         _kind: crate::presentation::itemviews::controller::SimilarKind,
@@ -618,56 +701,64 @@ pub trait ListViewOperation {
     ) -> Option<usize> {
         None
     }
-    /// フォルダー比較マーク（#861）。逆ペインの索引 `other` と突き合わせ、`criteria` に該当する
-    /// 表示中の行をまとめてチェックする（既存のチェックは保持）。既定 no-op。
+    /// Folder comparison mark (#861). Matches against the index `other` of the opposite pane and
+    /// checks all displayed rows that meet `criteria` (existing checks are kept). The default is
+    /// a no-op.
     fn mark_by_compare(
         &self,
         _other: &crate::application::folder_compare::FolderIndex,
         _criteria: crate::application::folder_compare::CompareCriteria,
     ) {
     }
-    /// ビュー内プレースホルダー（#897）の状態を設定する。行が 1 件も無いときだけ、対応する
-    /// グリフとメッセージがビュー中央へ描かれる（1 件でもあれば描画側が黙るため、呼び出し側は
-    /// 件数を気にせず「状態」だけ伝えてよい）。即時フィルター 0 件はビュー側がモデルから導出する
-    /// ためここでは扱わない。既定 no-op。
+    /// Sets the state of the in-view placeholder (#897). Only when there is not a single row, the
+    /// corresponding glyph and message are drawn in the center of the view (the drawing side
+    /// stays silent if there is even one row, so the caller can pass only the "state" without
+    /// minding the count). The zero-result case of the instant filter is derived from the model
+    /// by the view side, so it is not handled here. The default is a no-op.
     fn set_placeholder(
         &self,
         _placeholder: crate::presentation::itemviews::item_list_view::ViewPlaceholder,
     ) {
     }
-    /// 即時フィルターが有効か（#642）。既定 `false`。
+    /// Whether the instant filter is active (#642). The default is `false`.
     fn filter_active(&self) -> bool {
         false
     }
-    /// フィルターを無視した `..` を除く全件数（状態バー「N / M」の分母 M, #642）。既定 0。
+    /// The total number of items excluding `..`, ignoring the filter (the denominator M of the
+    /// status bar's "N / M", #642). The default is 0.
     fn total_item_count(&self) -> usize {
         0
     }
-    /// 操作対象の要約（件数 / ファイルのみのサイズ合計 / ファイルを含むか, #680 / #2424）。
+    /// A summary of the operation target (the count / the total size of files only / whether it
+    /// includes a file, #680 / #2424).
     ///
-    /// 数えるのは `Pane::get_selected_file_items` と同じ集合——チェック（マーク）があれば
-    /// チェック集合、無ければフォーカス行 1 件（`..` は数えない）。ハイライトではない。
+    /// It counts the same set as `Pane::get_selected_file_items` — the checked set if there are
+    /// checks (marks), otherwise the one focused row (`..` is not counted). It is not the
+    /// highlight.
     ///
-    /// ステータスバーが選択変更のたびに呼ぶため、実装は `FileItem` を複製せずモデル上で
-    /// 集計し、走査量をマーク件数に留めること（一覧の総件数に依存させない）。既定は空。
+    /// The status bar calls it at every selection change, so the implementation should aggregate
+    /// on the model without cloning `FileItem` and keep the amount scanned to the number of
+    /// marks (not depending on the total count of the list). The default is empty.
     fn selection_summary(&self) -> crate::presentation::utils::SelectionSummary {
         crate::presentation::utils::SelectionSummary::default()
     }
-    /// マーク（チェック）集合の世代。チェックが書き換わるたびに変わる（実ビューは
-    /// `SelectionManager::check_epoch`）。O(1) で、一覧を走査しない。詳細タブ（#1507）が
-    /// 「マークの集合が変わったか」を全行走査なしで知るために使う。既定 0。
+    /// The generation of the mark (check) set. It changes every time the checks are rewritten
+    /// (`SelectionManager::check_epoch` in the real view). It is O(1) and does not scan the
+    /// list. The Details tab (#1507) uses it to know "whether the set of marks changed" without
+    /// a full-row scan. The default is 0.
     fn mark_epoch(&self) -> u64 {
         0
     }
-    /// ファイルタイプサマリー（#1467）の集計を、**表示中の一覧**と**チェック集合**の 2 本
-    /// まとめて返す。チェックに数えられるものが無ければ 2 本目は `None`。既定は空。
+    /// Returns the file type summary (#1467) aggregates in two parts: for **the displayed list**
+    /// and for **the checked set**. The second is `None` if nothing counts as checked. The
+    /// default is empty.
     ///
-    /// 2 本目がチェック（ハイライトではない）なのは、他のコマンドが「選択項目」と呼ぶものと
-    /// 揃えるためである（ハイライトは実質カーソル行。`ItemListView::file_type_summaries` の
-    /// doc を参照）。
+    /// The second is the checks (not the highlight) to match what other commands call the
+    /// "selected items" (the highlight is effectively the cursor row; see the doc of
+    /// `ItemListView::file_type_summaries`).
     ///
-    /// 1 呼び出しで両方返すのは、全件の走査中に選択を問い合わせる形にすると、実装側が
-    /// 一覧の内部状態を二重に借りることになるため。
+    /// Both are returned in one call because querying the selection during the walk over all
+    /// items would make the implementation borrow the internal state of the list twice.
     fn file_type_summaries(
         &self,
     ) -> (
@@ -679,212 +770,247 @@ pub trait ListViewOperation {
             None,
         )
     }
-    /// 一覧エクスポート（#1366）の対象。チェック集合（`..` を除く）が空でなければそれ、
-    /// 空なら表示中の全行（`..` を除く）。2 つ目はチェックから取ったか。既定は空。
+    /// The target of the list export (#1366). The checked set (excluding `..`) if it is not
+    /// empty, otherwise all displayed rows (excluding `..`). The second value tells whether it
+    /// was taken from the checks. The default is empty.
     ///
-    /// チェックを見る理由は [`file_type_summaries`](Self::file_type_summaries) と同じ。
+    /// The reason for looking at the checks is the same as for
+    /// [`file_type_summaries`](Self::file_type_summaries).
     fn export_targets(&self) -> (Vec<crate::domain::FileItem>, bool) {
         (Vec::new(), false)
     }
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// Reloads the name for assistive technology (#802) in the current locale (#1667). The
+    /// default is a no-op.
     ///
-    /// 名前は `SetWindowTextW` で**一度置いてくる**ため、言語を変えても書き戻らない。
-    /// 生成時と同じ関数を呼ぶ実装にすること（キーを 2 か所へ書くと片方だけ古くなる）。
+    /// The name is **put once** with `SetWindowTextW`, so it is not written back when the
+    /// language changes. Implement it by calling the same function as at creation (writing the
+    /// key in two places would leave only one of them stale).
     fn apply_accessible_name(&self) {}
-    /// 先頭/末尾へフォーカスを移す（`Ctrl+Home` / `Ctrl+End` 等, #1390）。`extend` は範囲選択
-    /// （チェック連動, #1423）。既定 no-op。
+    /// Moves the focus to the start / end (`Ctrl+Home` / `Ctrl+End`, etc., #1390). `extend` is
+    /// range selection (linked to the checks, #1423). The default is a no-op.
     ///
-    /// **非同期**（自分の窓へ `PostMessage`）で実装すること。呼び出し側（コマンドハンドラー）は
-    /// `WindowState` を借用中に呼ぶことがあり、同期に実行すると親通知（`ILVN_*`）が同じ借用へ
-    /// 再入する。ポストされた側は実キー押下（`WM_KEYDOWN` の Home/End）と**同じ経路**を通って
-    /// 移動を適用するため、ツリー選択通知（ナビゲーション駆動）・`ILVN_VIEWPORT_CHANGED`
-    /// （ロール解決）も同じタイミングで非同期に出る。**呼び出し側は `update_roles_viewport` を
-    /// 呼び直さなくてよい。**
+    /// Implement it **asynchronously** (`PostMessage` to its own window). The caller (the command
+    /// handler) may call while borrowing `WindowState`, and running synchronously would make the
+    /// parent notification (`ILVN_*`) re-enter the same borrow. The posted side applies the move
+    /// through **the same route** as a real key press (Home/End of `WM_KEYDOWN`), so the tree
+    /// selection notification (navigation drive) and `ILVN_VIEWPORT_CHANGED` (role resolution)
+    /// are also emitted asynchronously at the same timing. **The caller does not need to call
+    /// `update_roles_viewport` again.**
     fn navigate_to_edge(&self, _to_end: bool, _extend: bool) {}
 }
 
-/// TabControl操作の抽象インターフェース
+/// Abstract interface for TabControl operations
 pub trait TabControlOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
-    /// タブを挿入する。`icon` が `Some` の場合はアイコンを表示する。
-    /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
+    /// Inserts a tab. If `icon` is `Some`, the icon is displayed.
+    /// Ownership of `icon` moves to this method, and `DestroyIcon` is called internally.
     fn insert_tab(&mut self, index: usize, text: &str, icon: Option<HICON>);
     fn delete_tab(&mut self, index: usize);
-    /// タブを `from` から `to` へ移す（ドラッグ並べ替え, #901）。
+    /// Moves a tab from `from` to `to` (drag reordering, #901).
     ///
-    /// `to` は **`from` を取り除いたあとの列**に対する挿入位置（`Vec::remove` → `Vec::insert`
-    /// と同じ規約）。選択中タブは index ではなく同一性で追随する。
+    /// `to` is the insertion position in **the sequence after `from` is removed** (the same
+    /// convention as `Vec::remove` followed by `Vec::insert`). The selected tab is followed by
+    /// identity, not by index.
     fn move_tab(&mut self, from: usize, to: usize);
     fn set_item_text(&mut self, index: usize, text: &str);
-    /// 表示順 `index` のタブが帯に今表示している見出し。範囲外なら `None`。
-    /// FS に問い合わせない＝ドラッグ中に毎回引いてよい。
+    /// The heading the tab at display-order `index` currently shows in the band. `None` when out
+    /// of range. It does not query the FS = it may be fetched every time during a drag.
     fn caption(&self, index: usize) -> Option<String>;
-    /// タブのアイコンを更新する。将来のフォルダー固有アイコン表示向け拡張ポイント。
-    /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
+    /// Updates the icon of a tab. An extension point for the future display of folder-specific
+    /// icons. Ownership of `icon` moves to this method, and `DestroyIcon` is called internally.
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON);
-    /// タブが読み込み中（ディレクトリ列挙の進行中）かを設定する（#679）。
+    /// Sets whether the tab is loading (a directory listing is in progress) (#679).
     ///
-    /// 立っている間、そのタブのアイコンは回転するスピナーへ差し替わる。値の出どころは
-    /// [`Tab::in_flight_listing`](crate::presentation::windows::window_state::Tab::in_flight_listing)
-    /// で、[`Pane::sync_tab_loading`](crate::presentation::components::pane::Pane::sync_tab_loading)
-    /// がまとめて押し込む。
+    /// While it is set, the icon of that tab is replaced by a rotating spinner. The value comes
+    /// from
+    /// [`Tab::in_flight_listing`](crate::presentation::windows::window_state::Tab::in_flight_listing),
+    /// and
+    /// [`Pane::sync_tab_loading`](crate::presentation::components::pane::Pane::sync_tab_loading)
+    /// pushes them in all at once.
     fn set_tab_loading(&mut self, tab_index: usize, loading: bool);
-    /// タブロック（#1395）の表示状態を設定する。値の出どころは
-    /// [`Tab::attrs`](crate::presentation::windows::window_state::Tab::attrs) の `locked` で、
+    /// Sets the display state of the tab lock (#1395). The value comes from `locked` of
+    /// [`Tab::attrs`](crate::presentation::windows::window_state::Tab::attrs), and
     /// [`Pane::sync_tab_locks`](crate::presentation::components::pane::Pane::sync_tab_locks)
-    /// と [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs) が押し込む。
-    /// 立っているタブは × の代わりに錠を描き、× の当たり判定を立てない。
+    /// and [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs) push it in.
+    /// A locked tab draws a padlock instead of the × and does not set up the hit area of the ×.
     fn set_tab_locked(&mut self, tab_index: usize, locked: bool);
-    /// タブの色分け（#1437）の表示状態を設定する。`None` は無色。値の出どころは
-    /// `TabDecorationManager`（キーはタブが開いているパスの正規 URL）で、
-    /// [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs) と
-    /// [`Pane::add_tab_at`](crate::presentation::components::pane::Pane::add_tab_at)、
-    /// [`Pane::refresh_tab_label`](crate::presentation::components::pane::Pane::refresh_tab_label)、
+    /// Sets the display state of the tab coloring (#1437). `None` means no color. The value
+    /// comes from `TabDecorationManager` (the key is the canonical URL of the path the tab has
+    /// open), and
+    /// [`Pane::sync_tabs`](crate::presentation::components::pane::Pane::sync_tabs),
+    /// [`Pane::add_tab_at`](crate::presentation::components::pane::Pane::add_tab_at),
+    /// [`Pane::refresh_tab_label`](crate::presentation::components::pane::Pane::refresh_tab_label)
+    /// and
     /// [`Pane::apply_decoration`](crate::presentation::components::pane::Pane::apply_decoration)
-    /// が押し込む。
+    /// push it in.
     fn set_tab_color(&mut self, tab_index: usize, color: Option<crate::domain::tag::TagColor>);
-    /// アニメーション設定（`SPI_GETCLIENTAREAANIMATION`）を読み直してスピナーの回転を
-    /// 合わせ直す（#679）。読み込み状態は変えない。
+    /// Re-reads the animation setting (`SPI_GETCLIENTAREAANIMATION`) and re-aligns the rotation
+    /// of the spinner (#679). It does not change the loading state.
     ///
-    /// 子ウィンドウには `WM_SETTINGCHANGE` が届かないため、トップレベル側
-    /// （[`main_window::layout`](crate::presentation::windows::main_window::layout)）が
-    /// `SPI_SETCLIENTAREAANIMATION` を受けて呼ぶ。呼ばないと、列挙中に設定を切り替えても
-    /// 回りっぱなし／止まりっぱなしになる。
+    /// `WM_SETTINGCHANGE` does not reach child windows, so the top-level side
+    /// ([`main_window::layout`](crate::presentation::windows::main_window::layout)) receives
+    /// `SPI_SETCLIENTAREAANIMATION` and calls it. Without it, switching the setting during a
+    /// listing leaves the spinner rotating forever / stopped forever.
     fn refresh_animation_setting(&mut self);
     fn get_current_sel(&self) -> Option<usize>;
     fn set_current_sel(&mut self, index: usize);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);
     fn set_dpi(&mut self, dpi: u32);
     fn hit_test(&self, pt: POINT) -> Option<usize>;
-    /// 右クリックメニューが対象にしているタブを立てる / 倒す（#1734）。
+    /// Raises / lowers the tab that the right-click menu targets (#1734).
     ///
-    /// 立っている間、そのタブは**ポインタが離れていても hover の見た目**で描かれる。
-    /// メニューは押したタブを対象に取るが選択もアクティブ化もしないので、これが唯一の
-    /// 「どれを基準に閉じようとしているか」の目印になる（ポップアップがキャプチャを取ると
-    /// hover は `WM_MOUSELEAVE` で消える）。
+    /// While it is raised, that tab is drawn with the **hover look even if the pointer has left**.
+    /// The menu targets the tab that was pressed but neither selects nor activates it, so this is
+    /// the only mark of "which tab the close is based on" (when a popup takes the capture, the
+    /// hover disappears with `WM_MOUSELEAVE`).
     ///
-    /// 呼ぶのは
+    /// Only
     /// [`MainWindowActions::show_tab_context_menu`](crate::presentation::windows::main_window_actions::MainWindowActions)
-    /// だけで、開く直前に `Some` を、閉じた直後に `None` を渡す**1 往復**。選ばれずに閉じても
-    /// 倒すこと（倒し忘れると目印が居座る）。
+    /// calls it, in **one round trip**: passing `Some` just before opening and `None` just after
+    /// closing. Lower it even when the menu closes without a choice (forgetting to lower it
+    /// leaves the mark stuck).
     fn set_menu_target(&mut self, index: Option<usize>);
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
-    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    /// Reloads the name for assistive technology (#802) in the current locale (#1667). The
+    /// default is a no-op. For details see [`ListViewOperation::apply_accessible_name`].
     fn apply_accessible_name(&self) {}
 }
 
-/// TreeView 操作の抽象インターフェース（プレゼンテーション層のポート）。
+/// Abstract interface for TreeView operations (a port of the presentation layer).
 ///
-/// アプリ層（tree_controller / treeview_notify_handler / keyboard 等）はこのトレイト越しに
-/// ツリーを駆動する。本番実装はオーナードロー統一ビュー
-/// [`ItemListView`](crate::presentation::itemviews::item_list_view::ItemListView) の tree モード。
+/// The application layer (tree_controller / treeview_notify_handler / keyboard, etc.) drives the
+/// tree through this trait. The production implementation is the tree mode of the owner-draw
+/// unified view
+/// [`ItemListView`](crate::presentation::itemviews::item_list_view::ItemListView).
 ///
-/// ネイティブ TreeView の `HTREEITEM` に代わり、**安定なノードハンドル**（`usize` ＝
-/// [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) のアリーナ index）で
-/// ノードを識別する。展開/折り畳み/ソートで表示順が変わってもハンドルは不変のため、
-/// node→VirtualPath 対応と非同期ロール解決の bookkeeping を駆動側（`tree_controller`）が安全に
-/// 保持できる（List 側の roles_updater と同じ責務配置）。
+/// Instead of the native TreeView's `HTREEITEM`, nodes are identified by a **stable node
+/// handle** (`usize` = the arena index of
+/// [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel)). The handle does not
+/// change even when the display order changes through expand / collapse / sort, so the driving
+/// side (`tree_controller`) can safely hold the node→VirtualPath mapping and the bookkeeping of
+/// the asynchronous role resolution (the same placement of responsibility as `roles_updater` on
+/// the List side).
 pub trait TreeViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
     fn set_visible(&self, visible: bool);
-    /// ルート群を含むツリーモデルを差し替える（ビューがモデルを所有する）。
+    /// Replaces the tree model including the roots (the view owns the model).
     fn set_model(&self, model: Box<dyn ItemModel>);
-    /// ルートノードのハンドル列（表示順）。`set_model` 直後に root→VirtualPath を登録する。
+    /// The handles of the root nodes (display order). Register root→VirtualPath right after
+    /// `set_model`.
     fn root_nodes(&self) -> Vec<usize>;
-    /// ノード `node` へ遅延取得した子を取り付け、取り付けた子ハンドル列（表示順）を返す。
+    /// Attaches the lazily fetched children to node `node` and returns the handles of the
+    /// attached children (display order).
     fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize>;
-    /// `set_children` の固定順版（#656）。子を**与えた順序のまま**取り付け、以後もこのノードの
-    /// 子を並べ替えない（セクション見出し直下の固定配置用。ピン留めは config の登録順 #657、
-    /// クラウドはサービスの固定順 #656、WSL は列挙側で確定済みの順 #658）。既定は
-    /// `set_children` に委譲。
+    /// The fixed-order version of `set_children` (#656). Attaches the children **in the order
+    /// given** and never reorders this node's children afterward (for the fixed placement right
+    /// under a section heading. Pinned follows the config's registration order #657, the cloud
+    /// follows the service's fixed order #656, and WSL follows the order already settled on the
+    /// listing side #658). The default delegates to `set_children`.
     fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children(node, children)
     }
-    /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
+    /// Adds one child `item` to the expanded node `parent` and returns its handle (existing
+    /// children are kept).
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize>;
-    /// `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら `true`。
+    /// Removes the child `child` of `parent` (for REMOVED of the tree differential update #549).
+    /// Returns `true` if it could be removed.
     fn remove_child(&self, parent: usize, child: usize) -> bool;
-    /// `parent` の子 `child` を、現在の並びで `slot` 番目の子の**手前**へ移す（ピン留めの
-    /// D&D 並べ替え #1899）。並びが変わったら `true`。
+    /// Moves the child `child` of `parent` to **before** the `slot`-th child in the current order
+    /// (the D&D reordering of Pinned #1899). Returns `true` if the order changed.
     ///
-    /// ノードを作り直さないので、`child` とその子孫の展開状態・ロード状態・アイコンは残る
-    /// （セクションごと作り直すと展開済みのピンの下が全部畳まれる）。`slot` は**取り除く前**
-    /// の並びで数える。`set_children_ordered` で取り付けた固定順のノード向け。既定 `false`。
+    /// The node is not recreated, so the expansion state, the load state and the icon of `child`
+    /// and its descendants remain (recreating the whole section would collapse everything under
+    /// an expanded pin). `slot` is counted in the order **before the removal**. For nodes in the
+    /// fixed order attached with `set_children_ordered`. The default is `false`.
     fn move_child(&self, _parent: usize, _child: usize, _slot: usize) -> bool {
         false
     }
-    /// `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
-    /// （ツリー差分更新の RENAMED 用 #549）。展開状態・子ノードは保持する。
+    /// Replaces the source data of the child `child` of `parent` with `item` and re-sorts its
+    /// display position (for RENAMED of the tree differential update #549). The expansion state
+    /// and the child nodes are kept.
     fn update_child(&self, parent: usize, child: usize, item: FileItem);
-    /// ノード `node` の直下の子ハンドル列（表示順）。
+    /// The handles of the children directly under node `node` (display order).
     fn node_children(&self, node: usize) -> Vec<usize>;
-    /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。
+    /// The display text of node `node` (also keeps display names that differ from the path, such
+    /// as `gdrive://{id}`).
     fn node_text(&self, node: usize) -> Option<String>;
-    /// ノード `node` の表示テキストを差し替える（ロケール切替の載せ直し用 #1675）。
+    /// Replaces the display text of node `node` (for reloading on a locale switch #1675).
     ///
-    /// ノードを作り直さないので**展開状態・選択・スクロール位置は動かない**。並べ替えも
-    /// 起きないため、**並びが名前に依存しないノード**（セクション見出し＝ルート、および
-    /// 固定順で取り付けた子）にだけ使うこと。名前で並ぶ兄弟の改名は `update_child`。
+    /// The node is not recreated, so **the expansion state, the selection and the scroll
+    /// position do not move**. No reordering happens either, so use it only for **nodes whose
+    /// order does not depend on the name** (section headings = roots, and children attached in a
+    /// fixed order). To rename siblings that are ordered by name, use `update_child`.
     fn set_node_text(&self, node: usize, text: String);
-    /// ノード `node` の親ハンドル（ルートは `None`）。ノードの性質にはパスからは判別できず
-    /// **所属セクションで決まる**ものがある（`pinned://` 直下のピン留め項目は実フォルダーの
-    /// パスを持つが改名させない #1050）。その判定に使う。既定 `None`。
+    /// The parent handle of node `node` (`None` for a root). Some properties of a node cannot be
+    /// told from the path and are **decided by the section it belongs to** (a pinned item right
+    /// under `pinned://` has the path of the real folder but is not allowed to be renamed
+    /// #1050). Used for that decision. The default is `None`.
     fn node_parent(&self, _node: usize) -> Option<usize> {
         None
     }
-    /// ノード `node` が子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定）。
+    /// Whether node `node` has fetched its children (the decision of whether lazy loading is
+    /// needed when expanding an unloaded container).
     fn is_node_loaded(&self, node: usize) -> bool;
-    /// ノード `node` が現在展開されているか（ツリー監視の対象収集に使う #537）。
+    /// Whether node `node` is currently expanded (used to collect the targets of the tree
+    /// watching #537).
     fn is_node_expanded(&self, node: usize) -> bool;
-    /// ノード `node` が可視ツリー上に存在するか（＝全祖先が展開済み。ビューポート可視とは別）。
-    /// ツリー監視は「可視ツリー上かつ展開中」のノードだけを対象にする (#537)。
+    /// Whether node `node` exists on the visible tree (= all its ancestors are expanded; distinct
+    /// from being visible in the viewport). The tree watching targets only nodes that are "on the
+    /// visible tree and expanded" (#537).
     fn is_node_visible(&self, node: usize) -> bool;
-    /// ツリーの絞り込み照合語を設定する（`None` / 空で解除 #1447）。一致ノードとその祖先だけを
-    /// 表示し、展開状態は変えない。選択は絞り込み後も表示されているノードに限って保つ。
+    /// Sets the matching word of the tree filter (`None` / empty clears it, #1447). Shows
+    /// only the matching nodes and their ancestors and does not change the expansion state. The
+    /// selection is kept only if it is a node still displayed after the filtering.
     fn set_tree_filter(&self, query: Option<&str>);
-    /// ツリーが絞り込み中か（#1447）。
+    /// Whether the tree is being narrowed (#1447).
     fn tree_filter_active(&self) -> bool;
-    /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用）。
+    /// Returns node `node` to "unexpanded, unloaded, no children" (for refreshing a cloud root).
     fn reset_node_children(&self, node: usize);
-    /// ノード `node` をプログラム的に展開する（子取得は駆動側が別途行う）。
+    /// Expands node `node` programmatically (fetching the children is done separately by the
+    /// driving side).
     fn expand_node(&self, node: usize);
-    /// ノード `node` をプログラム的に折り畳む。
+    /// Collapses node `node` programmatically.
     fn collapse_node(&self, node: usize);
-    /// すべてのノードを折り畳む（#1752）。
+    /// Collapses all nodes (#1752).
     ///
-    /// 既定実装は置かない。no-op の既定を置くと、実装し忘れたビューでは**コンパイルも通り
-    /// テストも緑のまま何も畳まれない**（実際、既定を置いた最初の版ではモックが素通りして
-    /// コントローラーのテストが空振りした）。
+    /// No default implementation is provided. If a no-op default were provided, a view whose
+    /// implementer forgot to implement it would **compile and keep the tests green while nothing
+    /// is collapsed** (in fact, in the first version that had a default, the mock passed through
+    /// and the controller's test became a no-op).
     fn collapse_all_nodes(&self);
-    /// ノード `node` を単独選択・フォーカスし可視へスクロールする（選択変化通知は送らない）。
+    /// Selects node `node` alone, focuses it and scrolls it into view (no selection change
+    /// notification is sent).
     fn select_node(&self, node: usize);
-    /// 現在ユーザー選択されているノードハンドル。ネイティブ TreeView の `get_selected_item` 相当。
+    /// The node handle currently selected by the user. The equivalent of the native TreeView's
+    /// `get_selected_item`.
     fn selected_node(&self) -> Option<usize>;
-    /// ノード `node` の解決済み実アイコンを反映する（ロール解決完了時に呼ぶ）。
-    /// `icon` はアイコン索引とシェルのオーバーレイ索引の対（#898）。
+    /// Reflects the resolved real icon of node `node` (called when the role resolution
+    /// completes). `icon` is a pair of the icon index and the shell's overlay index (#898).
     fn apply_resolved_icon_for_node(&self, node: usize, icon: IconRef);
-    /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し iIcon を返す。
-    /// `apply_resolved_icon_for_node` でこの iIcon をノードへ設定して使う。失敗時は -1。
+    /// Adds a custom icon (the SVG of a cloud root, etc.) to the image list for drawing and
+    /// returns its iIcon. Use it by setting this iIcon on a node with
+    /// `apply_resolved_icon_for_node`. -1 on failure.
     fn add_custom_icon(&self, icon: HICON) -> i32;
-    /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
-    /// ビュー内でキャッシュされ 1 回だけ登録される（ツリー再構築で成長しない）。`tint` は
-    /// `0xRRGGBB`（`None` は SVG の元色のまま）。既定は -1。
+    /// Registers an SVG resource as a custom icon and returns its iIcon (#656). The same resource
+    /// is cached in the view and registered only once (it does not grow with tree rebuilds).
+    /// `tint` is `0xRRGGBB` (`None` keeps the original color of the SVG). The default is -1.
     fn custom_icon_from_svg(&self, _res_id: u16, _tint: Option<u32>) -> i32 {
         -1
     }
-    /// 展開され子取得待ちのノードハンドルを取り出す（`ILVN_EXPAND_NEEDED` 受信時）。
+    /// Takes out the handle of the node that was expanded and awaits fetching its children (on
+    /// receiving `ILVN_EXPAND_NEEDED`).
     fn take_pending_expand(&self) -> Option<usize>;
-    /// 中クリックされたノードハンドルを取り出す（取り出すとクリアする、#1418）。
-    /// `ILVN_MIDDLE_CLICK` 受信時に呼ぶ。未対応ビューは `None`（既定）。
+    /// Takes out the handle of the node that was middle-clicked (clears it when taken, #1418).
+    /// Called on receiving `ILVN_MIDDLE_CLICK`. `None` for unsupported views (the default).
     fn take_pending_middle_click_node(&self) -> Option<usize> {
         None
     }
-    /// 修飾キー付きで左クリックされたノードハンドルと、その意図を取り出す（取り出すとクリア
-    /// する、#1468）。`ILVN_TREE_MODIFIER_CLICK` 受信時に呼ぶ。未対応ビューは `None`（既定）。
+    /// Takes out the handle of the node that was left-clicked with a modifier key, and its
+    /// intent (clears it when taken, #1468). Called on receiving `ILVN_TREE_MODIFIER_CLICK`.
+    /// `None` for unsupported views (the default).
     fn take_pending_modifier_click_node(
         &self,
     ) -> Option<(
@@ -893,126 +1019,141 @@ pub trait TreeViewOperation {
     )> {
         None
     }
-    /// インラインリネーム（#1050）をノード `node` の行で開始する。名前セルの矩形に `EDIT` を
-    /// 重ね、拡張子を除く basename を選択した状態でフォーカスを移す。開始できたら `true`。
-    /// 折り畳まれていて可視でない場合などは `false` を返し、呼び出し側は従来のリネーム
-    /// ダイアログへフォールバックする。**改名してよいノードかの判断は呼び出し側の責務**
-    /// （ビューは FS もセクション構成も知らない）。既定 `false`。
+    /// Starts an inline rename (#1050) on the row of node `node`. Overlays an `EDIT` on the
+    /// rectangle of the name cell and moves focus with the basename excluding the extension
+    /// selected. Returns `true` if it could start. When it cannot, for example because the node
+    /// is collapsed and not visible, it returns `false` and the caller falls back to the
+    /// conventional rename dialog. **Judging whether a node may be renamed is the caller's
+    /// responsibility** (the view knows neither the FS nor the section layout). The default is
+    /// `false`.
     fn begin_inline_rename_node(&self, _node: usize) -> bool {
         false
     }
-    /// インラインリネームが確定した `(ノードハンドル, 入力された新しい名前)` を取り出す
-    /// （取り出すとクリアする）。`ILVN_RENAME_COMMIT` 受信時に呼ぶ。表示 index ではなく
-    /// ノードハンドルで返すのは、編集中の差分適用・遅延ロードで表示順が動くため。既定 `None`。
+    /// Takes out `(node handle, the new name entered)` of a settled inline rename (clears it when
+    /// taken). Called on receiving `ILVN_RENAME_COMMIT`. It is returned by node handle rather
+    /// than by display index because the display order moves through differential application
+    /// and lazy loading during the edit. The default is `None`.
     fn take_pending_rename_node(&self) -> Option<(usize, String)> {
         None
     }
-    /// 現在可視なノードハンドル列（ロール解決の対象収集に使う）。
+    /// The currently visible node handles (used to collect the targets of the role resolution).
     fn visible_nodes(&self) -> Vec<usize>;
-    /// 現在の可視範囲（既定 default。将来の拡張用）。
+    /// The current visible range (default is default. For future extension).
     fn viewport_range(&self) -> ViewportRange {
         ViewportRange::default()
     }
     fn apply_theme(&self, theme: &Theme, font: HFONT);
-    /// 内部 D&D（#587）。クライアント座標 `(x, y)` のツリーノードハンドルを返す。ノードが無ければ
-    /// `None`。既定 `None`。
+    /// Internal D&D (#587). Returns the tree node handle at client coordinates `(x, y)`. `None`
+    /// if there is no node. The default is `None`.
     fn node_at(&self, _x: i32, _y: i32) -> Option<usize> {
         None
     }
-    /// クライアント座標 `(x, y)` の `(表示 index, ノードハンドル, 行の下半分か)`（#1899）。
+    /// `(display index, node handle, whether in the lower half of the row)` at client coordinates
+    /// `(x, y)` (#1899).
     ///
-    /// [`node_at`](Self::node_at) との違いは**行の中のどちら側か**を併せて返すこと。ピン留めの
-    /// D&D 並べ替えは行と行の間へ落とすので、「どの行か」だけでは挿入位置が決まらない。表示
-    /// index も返すのは、挿入線を描くのがその行だから（描く側が引き直すと可否・投入と別の行を
-    /// 指しうる）。既定 `None`。
+    /// The difference from [`node_at`](Self::node_at) is that it also returns **which side within
+    /// the row**. The D&D reordering of Pinned drops between rows, so "which row" alone does not
+    /// decide the insertion position. The display index is returned too because that row is where
+    /// the insertion line is drawn (if the drawing side looked it up again, it could point at a
+    /// different row from the one used for the allowed/denied decision and the submission). The
+    /// default is `None`.
     fn node_half_at(&self, _x: i32, _y: i32) -> Option<(usize, usize, bool)> {
         None
     }
-    /// **スクリーン**座標の下にあるツリーノードハンドル（#1742）。ノードの無い余白なら `None`。
+    /// The tree node handle under the **screen** coordinates (#1742). `None` for a blank area with
+    /// no node.
     ///
-    /// [`node_at`](Self::node_at) の座標系違いで、右クリックメニューの対象決定に使う——
-    /// `WM_CONTEXTMENU` が運ぶのはスクリーン座標なので、変換をここへ寄せて呼び出し側が
-    /// `ScreenToClient` を持たないようにする。一覧側の
-    /// [`ListViewOperation::index_at_point`] と対称。
+    /// It differs from [`node_at`](Self::node_at) in the coordinate system and is used to decide
+    /// the target of the right-click menu — `WM_CONTEXTMENU` carries screen coordinates, so the
+    /// conversion is gathered here so that the caller needs no `ScreenToClient`. It is symmetric
+    /// to [`ListViewOperation::index_at_point`] on the list side.
     ///
-    /// **選択ノードでは代用できない**（#1742）。`WM_RBUTTONDOWN` はヒットテストが当たったときしか
-    /// 選択を動かさないので、余白を右クリックすると離れた場所の選択ノードが対象になる。既定
-    /// `None`（＝余白扱い）。
+    /// **The selected node cannot stand in for it** (#1742). `WM_RBUTTONDOWN` moves the selection
+    /// only when the hit test hits, so right-clicking a blank area would target the selected node
+    /// elsewhere. The default is `None` (= treated as a blank area).
     fn node_at_point(&self, _screen_x: i32, _screen_y: i32) -> Option<usize> {
         None
     }
-    /// 内部 D&D（#587）。ドロップ確定情報を取り出す（取り出すとクリアする）。既定 `None`。
+    /// Internal D&D (#587). Takes out the settled drop information (clears it when taken). The
+    /// default is `None`.
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         None
     }
-    /// 自然順ソート（#1357）の切り替えを全ノードの子へ適用し、可視リストを作り直す。
-    /// ルートは並べ替えない（固定配置を保つ）。既定 no-op。
+    /// Applies the switch of the natural-order sort (#1357) to the children of all nodes and
+    /// rebuilds the visible list. Roots are not reordered (the fixed placement is kept). The
+    /// default is a no-op.
     fn set_natural_sort(&self, _natural: bool) {}
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
-    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    /// Reloads the name for assistive technology (#802) in the current locale (#1667). The
+    /// default is a no-op. For details see [`ListViewOperation::apply_accessible_name`].
     fn apply_accessible_name(&self) {}
-    /// 先頭/末尾へフォーカスを移す（`Ctrl+Home` / `Ctrl+End` 等, #1390）。ツリーは単独選択の
-    /// ため `extend` は無視する。既定 no-op。詳細は
-    /// [`ListViewOperation::navigate_to_edge`]。
+    /// Moves the focus to the start / end (`Ctrl+Home` / `Ctrl+End`, etc., #1390). The tree has
+    /// single selection, so `extend` is ignored. The default is a no-op. For details see
+    /// [`ListViewOperation::navigate_to_edge`].
     fn navigate_to_edge(&self, _to_end: bool, _extend: bool) {}
 }
 
-/// 登録フォルダー常設バー（#1431）に並べる 1 件。
+/// One entry to line up on the permanent bookmark bar (#1431).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderBarItem {
-    /// ボタンのラベル（`RegisteredFolder::display_label()`）。
+    /// The label of the button (`RegisteredFolder::display_label()`).
     pub label: String,
-    /// 登録パス（ツールチップに出す）。
+    /// The registered path (shown in the tooltip).
     pub path: String,
 }
 
-/// 登録フォルダー常設バー操作の抽象インターフェース（#1431）。
+/// Abstract interface for the permanent bookmark bar operations (#1431).
 ///
-/// 本番実装は [`FolderBar`](crate::presentation::components::folder_bar::FolderBar)。
-/// 中身は `FolderBarController::sync` が登録フォルダーの世代と照合して張り替える。
+/// The production implementation is
+/// [`FolderBar`](crate::presentation::components::folder_bar::FolderBar).
+/// `FolderBarController::sync` replaces its content after checking the generation of the
+/// bookmarks.
 pub trait FolderBarOperation {
     fn get_handle(&self) -> HWND;
-    /// 並べる登録フォルダーと、その一覧の世代を渡す。世代も中身も同じなら何もしない。
+    /// Passes the bookmarks to line up and the generation of that list. Does nothing if both the
+    /// generation and the content are the same.
     fn set_folders(&mut self, generation: u64, folders: Vec<FolderBarItem>);
-    /// いま並べている一覧の世代。まだ受け取っていなければ `None`。
+    /// The generation of the list currently lined up. `None` if none has been received yet.
     fn generation(&self) -> Option<u64>;
-    /// 入りきらず「»」へ回った登録の index（登録順）。
+    /// The indices (registration order) of the bookmarks that did not fit and went to "»".
     fn hidden_indices(&self) -> Vec<usize>;
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT, dpi: u32);
-    /// ヘッダー帯の Mica 延長可否（#822）。
+    /// Whether the header band extends Mica (#822).
     fn set_mica_active(&mut self, active: bool);
-    /// 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// Reloads the name for assistive technology in the current locale (#1667). The default is a
+    /// no-op.
     fn apply_accessible_name(&self) {}
     fn invalidate(&self);
 }
 
-/// パンくずバー操作の抽象インターフェース（#676）。
+/// Abstract interface for the breadcrumb bar operations (#676).
 ///
-/// アドレスバー（COMBOBOX）と同じ矩形に重なり、パンくずモードでのみ可視になる。
-/// 本番実装は [`BreadcrumbBar`](crate::presentation::components::breadcrumb_bar::BreadcrumbBar)。
+/// It overlaps the same rectangle as the address bar (COMBOBOX) and is visible only in
+/// breadcrumb mode. The production implementation is
+/// [`BreadcrumbBar`](crate::presentation::components::breadcrumb_bar::BreadcrumbBar).
 pub trait BreadcrumbBarOperation {
     fn get_handle(&self) -> HWND;
-    /// 表示するセグメント列を差し替える（最上位の祖先が先頭・カレントが末尾）。
-    /// 同じ内容なら再レイアウトせず、ホバー状態を保つ。
+    /// Replaces the sequence of segments to show (the topmost ancestor first, the current last).
+    /// If the content is the same, it does not re-layout and keeps the hover state.
     fn set_segments(&mut self, segments: Vec<BreadcrumbSegment>);
-    /// `index` 番目のセグメントの移動先。範囲外なら `None`。
+    /// The navigation destination of the `index`-th segment. `None` when out of range.
     fn segment_target(&self, index: usize) -> Option<VirtualPath>;
-    /// 幅不足で省略した祖先（「…」に畳まれた先頭側）を、並び順のまま返す（#825）。
-    /// 省略が無ければ空。
+    /// Returns, in their original order, the ancestors omitted for lack of width (the leading
+    /// side collapsed into "…") (#825). Empty if nothing is omitted.
     fn hidden_ancestors(&self) -> Vec<BreadcrumbSegment>;
-    /// 子一覧の取得を待っているシェブロンを設定する（#825）。待機中は押下状態で描く。
+    /// Sets the chevron that is waiting for the fetch of the child list (#825). While waiting, it
+    /// is drawn in the pressed state.
     fn set_pending_chevron(&mut self, segment_index: Option<usize>);
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
-    /// 可視/不可視を切り替える（編集モードでは COMBOBOX と入れ替わる）。
+    /// Switches visible / invisible (in edit mode it swaps with the COMBOBOX).
     fn set_visible(&self, visible: bool);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);
     fn set_dpi(&mut self, dpi: u32);
     fn invalidate(&self);
 }
 
-/// AddressBar操作の抽象インターフェース
+/// Abstract interface for AddressBar operations
 pub trait AddressBarOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
@@ -1020,90 +1161,102 @@ pub trait AddressBarOperation {
     fn set_path(&self, path: &str);
     fn get_path(&self) -> String;
     fn get_selected_history(&self) -> Option<String>;
-    /// 可視/不可視を切り替える（#676）。パンくずモードでは隠れ、編集・フィルター・コマンド・
-    /// 検索の各入力モードで可視になる。デフォルトは何もしない（テストモック等の後方互換）。
+    /// Switches visible / invisible (#676). Hidden in breadcrumb mode, visible in the edit,
+    /// filter, command and search input modes. The default does nothing (backward compatibility
+    /// for test mocks, etc.).
     fn set_visible(&self, _visible: bool) {}
     fn add_history(&self, path: &str);
-    /// 表示テキスト（display）とナビゲーション値（nav）を分けて履歴に追加する。
-    /// display はドロップダウンに表示する文字列、nav は from_string() でパース可能な文字列。
-    /// デフォルト実装は nav のみを使う（後方互換）。
+    /// Adds to the history with the display text (display) and the navigation value (nav)
+    /// separated. display is the string shown in the dropdown, and nav is a string that can be
+    /// parsed by from_string(). The default implementation uses only nav (backward
+    /// compatibility).
     fn add_history_display(&self, display: &str, nav: &str) {
         let _ = display;
         self.add_history(nav);
     }
     fn select_all(&self);
-    /// 選択を解いてキャレットを末尾へ置く（#1356）。プリセットのトークンを入力欄へ足した後、
-    /// フォーカスを戻すと COMBOBOX が全選択にするため、続けて打った 1 文字で足した分ごと
-    /// 消えないよう末尾へ寄せる。デフォルトは何もしない（テストモック等の後方互換）。
+    /// Clears the selection and puts the caret at the end (#1356). After a preset token is added
+    /// to the input field, returning the focus makes the COMBOBOX select everything, so the caret
+    /// is moved to the end so that the next typed character does not erase the added part along
+    /// with it. The default does nothing (backward compatibility for test mocks, etc.).
     fn set_caret_to_end(&self) {}
     fn apply_font(&self, font: HFONT);
     fn set_item_height(&self, index: i32, height: i32);
-    /// 直前のパスセグメントを削除する。Omnibar のパス編集モードで押された Ctrl+Backspace を
-    /// `AddressBarKeyHandler` がここへ流す（#1139）。選択があるときは選択部分だけを削除する。
+    /// Deletes the preceding path segment. `AddressBarKeyHandler` routes here the Ctrl+Backspace
+    /// pressed in the path edit mode of the Omnibar (#1139). If there is a selection, only the
+    /// selected part is deleted.
     fn delete_word_backwards(&self);
-    /// プレースホルダ（cue banner）を設定/解除する（#644 Omnibar のモード表示）。
-    /// COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は EDIT 子へ転送する。
-    /// デフォルトは何もしない（テストモック等の後方互換）。
+    /// Sets / clears the placeholder (cue banner) (#644, the mode display of the Omnibar). The
+    /// COMBOBOX itself does not accept `EM_SETCUEBANNER`, so the implementation forwards it to
+    /// the EDIT child. The default does nothing (backward compatibility for test mocks, etc.).
     fn set_cue_banner(&self, _text: Option<&str>) {}
-    /// 履歴ドロップダウンを閉じる（#644 フィルターモード中は履歴表示を抑止する）。
-    /// デフォルトは何もしない。
+    /// Closes the history dropdown (#644, the history display is suppressed during filter mode).
+    /// The default does nothing.
     fn close_dropdown(&self) {}
-    /// リスト項目を全消去する（#42 コマンドモードで候補を差し替える際に使う）。
-    /// itemdata として保持する `Box<String>`（履歴の nav 値）があれば解放する。
-    /// デフォルトは何もしない。
+    /// Clears all list items (#42, used when replacing the candidates in command mode). If there
+    /// is a `Box<String>` (the nav value of the history) held as itemdata, it is released. The
+    /// default does nothing.
     fn clear_items(&self) {}
-    /// itemdata を持たない素のリスト項目を末尾に追加する（#42 コマンド候補）。
-    /// デフォルトは何もしない。
+    /// Appends a plain list item without itemdata to the end (#42, a command candidate). The
+    /// default does nothing.
     fn add_plain_item(&self, _text: &str) {}
-    /// ドロップダウンリストを開く（#42 コマンド候補の表示）。デフォルトは何もしない。
+    /// Opens the dropdown list (#42, showing the command candidates). The default does nothing.
     fn show_dropdown(&self) {}
-    /// 現在のリスト選択インデックス（未選択は `None`）。デフォルトは `None`。
+    /// The current list selection index (`None` when nothing is selected). The default is `None`.
     fn get_cur_sel(&self) -> Option<usize> {
         None
     }
-    /// ドロップダウンを開き、**開いた拍子に書き換わった EDIT の文字列と選択を元へ戻す**
-    /// （#1377 のパス補完）。COMBOBOX は開くときに EDIT の文字列で前方一致する行を選び、その行の
-    /// 文字列で EDIT を置き換える——候補は打ちかけの文字列から始まるので、戻さないと打った
-    /// 途中の語が先頭候補へ化ける。デフォルトは [`show_dropdown`](Self::show_dropdown)。
+    /// Opens the dropdown and **restores the EDIT string and selection that were rewritten the
+    /// moment it opened** (the path completion of #1377). On opening, the COMBOBOX selects the
+    /// row that prefix-matches the string of the EDIT and replaces the EDIT with the string of
+    /// that row — the candidates start from the half-typed string, so without restoring, the
+    /// word typed so far would turn into the first candidate. The default is
+    /// [`show_dropdown`](Self::show_dropdown).
     fn show_dropdown_keeping_text(&self) {
         self.show_dropdown();
     }
-    /// ドロップダウンが開いているか（`CB_GETDROPPEDSTATE`）。デフォルトは `false`。
+    /// Whether the dropdown is open (`CB_GETDROPPEDSTATE`). The default is `false`.
     fn is_dropdown_open(&self) -> bool {
         false
     }
-    /// EDIT の今の文字列が、[`set_path`](Self::set_path) で最後に書き込んだものと違うか（#1377）。
+    /// Whether the current string of the EDIT differs from what [`set_path`](Self::set_path)
+    /// wrote last (#1377).
     ///
-    /// `CBN_EDITCHANGE` が利用者の打鍵によるものか、プログラムの書き換え（履歴・登録フォルダーの
-    /// 循環、`Esc` の復元）によるものかを分けるために使う。通知の有無ではなく**文字列で**比べる
-    /// ので、`SetWindowTextW` が通知を出すかどうかに依らない。デフォルトは `true`。
+    /// Used to tell whether a `CBN_EDITCHANGE` comes from the user's keystroke or from a
+    /// programmatic rewrite (cycling through the history / bookmarks, restoring on `Esc`). It
+    /// compares **by string**, not by the presence of a notification, so it does not depend on
+    /// whether `SetWindowTextW` emits a notification. The default is `true`.
     fn edit_changed_by_user(&self) -> bool {
         true
     }
-    /// システム COMBOBOX をテーマへ追随させる（#833）。テーマ適用時に呼ばれる。
+    /// Makes the system COMBOBOX follow the theme (#833). Called when the theme is applied.
     ///
-    /// `is_dark` は非クライアント（枠・ドロップダウンボタン）のダーク化、`field` は EDIT／リストの
-    /// （文字色, 地の色）。`field` はライトでも渡し、編集時の地をパンくずの島（#2609）と同じ色に
-    /// そろえる。`None`（ハイコントラスト）はシステム既定の描画に任せる。
-    /// デフォルトは何もしない（テストモック等の後方互換）。
+    /// `is_dark` darkens the non-client area (frame, dropdown button), and `field` is the (text
+    /// color, background color) of the EDIT / list. `field` is passed in light themes too, so that
+    /// the background while editing matches the color of the breadcrumb island (#2609). `None`
+    /// (high contrast) leaves it to the system default drawing. The default does nothing
+    /// (backward compatibility for test mocks, etc.).
     fn apply_field_theme(&self, _is_dark: bool, _field: Option<(COLORREF, COLORREF)>) {}
 
-    /// 選択フィールド（可視部）の実高さ（px, #2609）。`CB_SETITEMHEIGHT` 後の COMBOBOX は
-    /// 指定値どおりの高さにならないため、重ねるパンくずの高さをこれに合わせて編集モードへの
-    /// 切り替えで跳ばないようにする。取れないときは `None`（デフォルト）。
+    /// The real height of the selection field (the visible part) (px, #2609). After
+    /// `CB_SETITEMHEIGHT`, the COMBOBOX does not get exactly the specified height, so the height
+    /// of the overlapping breadcrumb is matched to this so that it does not jump when switching to
+    /// edit mode. `None` when it cannot be obtained (the default).
     fn visible_height(&self) -> Option<i32> {
         None
     }
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// Reloads the name for assistive technology (#802) in the current locale (#1667). The
+    /// default is a no-op.
     ///
-    /// **ここだけは `SetWindowTextW` ではなく動的アノテーション**（`IAccPropServices`）で
-    /// 名前を持つ。ウィンドウテキストが「表示中のパス」そのものだからで、載せ方が違っても
-    /// **1 度きり書き込む点は同じ**＝ローダーを差し替えても書き戻らない。
-    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    /// **Only this one holds its name through a dynamic annotation** (`IAccPropServices`) rather
+    /// than `SetWindowTextW`. That is because the window text is the "path being displayed"
+    /// itself; even though the way of putting it differs, **it is the same in that it is written
+    /// only once** = it is not written back even if the loader is replaced.
+    /// For details see [`ListViewOperation::apply_accessible_name`].
     fn apply_accessible_name(&self) {}
 }
 
-/// 日時入力欄（`DateTimeField`）操作の抽象インターフェース
+/// Abstract interface for the date-time input field (`DateTimeField`) operations
 pub trait DateTimeFieldOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
@@ -1115,26 +1268,26 @@ pub trait DateTimeFieldOperation {
     fn apply_font(&self, font: HFONT);
 }
 
-/// DriveBar操作の抽象インターフェース
+/// Abstract interface for DriveBar operations
 pub trait DriveBarOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn add_drive(&self, drive: &str);
-    /// リスト項目を全消去する（デバイスホットプラグ時の再構築用 #661）。デフォルトは no-op。
+    /// Clears all list items (for rebuilding on device hot-plug #661). The default is a no-op.
     fn clear_drives(&self) {}
     fn get_selected_drive(&self) -> Option<String>;
     fn select_drive_from_path(&self, path: &str);
     fn set_cur_sel(&self, index: usize);
     fn set_item_height(&self, index: i32, height: i32);
     fn apply_font(&self, font: HFONT);
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
-    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    /// Reloads the name for assistive technology (#802) in the current locale (#1667). The
+    /// default is a no-op. For details see [`ListViewOperation::apply_accessible_name`].
     fn apply_accessible_name(&self) {}
 }
 
-/// StatusBar操作の抽象インターフェース
+/// Abstract interface for StatusBar operations
 pub trait StatusBarOperation {
     fn get_handle(&self) -> HWND;
     fn set_parts(&self, widths: &[i32]);
@@ -1143,29 +1296,32 @@ pub trait StatusBarOperation {
     fn apply_font(&self, font: HFONT);
 }
 
-/// コマンドバー（Toolbar）操作の抽象インターフェース。
+/// Abstract interface for command bar (Toolbar) operations.
 ///
-/// #677 で帯を自前描画の単一ウィンドウにしたため、ボタンごとの `HWND` は無くなった
-/// （`get_buttons` は廃止）。配色・DPI・フォントは `Theme` から一括で受け取り、
-/// コマンドの実行可否は [`CommandContext`] で受け取る。
+/// In #677 the band became a single self-drawn window, so the per-button `HWND` is gone
+/// (`get_buttons` was removed). The colors, DPI and font are received all at once from `Theme`,
+/// and whether a command can run is received through [`CommandContext`].
 pub trait ToolbarOperation {
     fn get_handle(&self) -> HWND;
-    /// 帯そのものへフォーカスを移す（#827 の `Tab` 巡回の入口）。
+    /// Moves the focus to the band itself (the entry of the `Tab` cycling of #827).
     ///
-    /// バーは自前描画の 1 枚窓で、どのボタンを指しているかは帯自身が持つ（`WM_SETFOCUS` で
-    /// 先頭の有効ボタンから始まる）。したがって移す先はボタンではなく常に帯。
+    /// The bar is a single self-drawn window, and the band itself holds which button is pointed
+    /// at (it starts from the first enabled button on `WM_SETFOCUS`). Hence the target of the
+    /// move is always the band, not a button.
     fn set_focus(&self);
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation>;
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
-    /// 配色・DPI・フォントを反映する。テーマ切替と DPI 変更の双方から呼ばれる。
+    /// Reflects the colors, DPI and font. Called from both a theme switch and a DPI change.
     ///
-    /// `&Theme` ではなく Copy な導出値を受け取る。呼び出し側（`LayoutController`）は
-    /// `state.ui.theme_state` と `state.ui.ui_components.toolbar` を同時に借りるため、
-    /// テーマへの参照を持ったままバーを可変借用できない。
-    /// `drive_colors` は DriveBar（#832）用の別配色。DriveBar は Mica 帯上の不透明な島として
-    /// 描くため、コマンドバー本体とは配色の導出が異なる。
-    /// `menu_style` は DriveBar のドロップダウンを自前ポップアップ（#853）で描くためのテーマ。
-    /// 導出元のトークンを丸ごと要るので、`DriveBarColors`（薄い導出ビュー）とは別に渡す。
+    /// It receives Copy derived values rather than `&Theme`. The caller (`LayoutController`)
+    /// borrows `state.ui.theme_state` and `state.ui.ui_components.toolbar` at the same time, so it
+    /// cannot mutably borrow the bar while holding a reference to the theme.
+    /// `drive_colors` is a separate color set for the DriveBar (#832). The DriveBar is drawn as an
+    /// opaque island on the Mica band, so its colors are derived differently from the command bar
+    /// itself.
+    /// `menu_style` is the theme for drawing the DriveBar dropdown with its own popup (#853). It
+    /// needs the source tokens as a whole, so it is passed separately from `DriveBarColors` (a
+    /// thin derived view).
     fn apply_theme(
         &mut self,
         colors: CommandBarColors,
@@ -1174,26 +1330,31 @@ pub trait ToolbarOperation {
         dpi: u32,
         font: HFONT,
     );
-    /// コマンドの実行可否を更新する。
+    /// Updates whether commands can run.
     fn set_command_context(&mut self, context: CommandContext);
-    /// 「…」オーバーフローに載せる行を、可否と区切り線を含めて順に返す（#2604）。
+    /// Returns, in order, the rows to put in the "…" overflow, including whether each is enabled
+    /// and the separators (#2604).
     fn overflow_items(
         &self,
     ) -> Vec<crate::presentation::components::toolbar::commands::OverflowItem>;
-    /// 実効構成（`[command_bar]`、#2604）を差し替える。設定の変更で
-    /// `binding::reload_from_config` の後に呼ぶ（ユーザー定義コマンドの slot を表と同じ版に揃える）。
+    /// Replaces the effective layout (`[command_bar]`, #2604). Called after
+    /// `binding::reload_from_config` on a settings change (aligns the slots of the user-defined
+    /// commands to the same version as the table).
     fn set_layout(
         &mut self,
         layout: crate::presentation::components::toolbar::commands::CommandBarLayout,
     );
-    /// ヘッダー帯の Mica 延長可否（#822）を反映する。true のとき帯背景をグラスにし、
-    /// アイコン・DriveBar 裏当てをアルファ付きで描く。既定は何もしない（テストモック用）。
+    /// Reflects whether the header band extends Mica (#822). When true, the band background is
+    /// made glass, and the icons and the DriveBar backing are drawn with alpha. The default does
+    /// nothing (for test mocks).
     fn set_mica_active(&mut self, _active: bool) {}
-    /// 支援技術向けの名前（#802）を現在のロケールで載せ直す（#1667）。既定 no-op。
+    /// Reloads the name for assistive technology (#802) in the current locale (#1667). The
+    /// default is a no-op.
     ///
-    /// **帯自身の名前だけを載せる。** 内側の DriveBar（#881）は呼び出し側が
-    /// [`Self::get_drive_bar`] 越しに自分で載せ直す——ここで委譲すると、委譲そのものが
-    /// 実装側（本番とモックの両方）に写り、呼び出し側のテストでは落とせなくなる。
-    /// 詳細は [`ListViewOperation::apply_accessible_name`]。
+    /// **It puts only the name of the band itself.** The caller reloads the inner DriveBar (#881)
+    /// by itself through [`Self::get_drive_bar`] — if it were delegated here, the delegation
+    /// itself would be mirrored in the implementation side (both production and mock), and the
+    /// caller's test could not fail it.
+    /// For details see [`ListViewOperation::apply_accessible_name`].
     fn apply_accessible_name(&self) {}
 }
