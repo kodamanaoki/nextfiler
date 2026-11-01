@@ -44,7 +44,7 @@ impl DialogPathCompletionController {
                 location_aliases,
             } => {
                 Self::cancel_slot(state);
-                // A parent that cannot be resolved (a cloud that is not logged in, a connection
+                // A parent that cannot be resolved (a cloud that is not signed in, a connection
                 // target that is not connected) is silently not completed. The dialog side keeps
                 // that parent as being fetched and does not request again on keystrokes for the
                 // same parent.

@@ -1884,7 +1884,7 @@ pub unsafe fn handle(
             return;
         };
 
-        // The key assignments, gestures and the launch modifiers of the incremental search
+        // The key bindings, gestures and the launch modifiers of the incremental search
         // (#1409). It only swaps the one table per process, so the result is the same even if all
         // windows do the same thing (the last one wins). No differential check is interposed — the
         // merge only rebuilds a table of a few hundred entries, and runs only as many times as

@@ -1034,12 +1034,12 @@ pub enum TabMenuAction {
 pub enum PopupMenuKind {
     /// The character encoding specification of the text being previewed (#1361).
     PreviewEncoding,
-    /// The right-click menu of the preview body (#2002). "Load the whole body" together with the
+    /// The right-click menu of the preview body (#2002). "Load the Whole Text" together with the
     /// existing [`Self::PreviewEncoding`] hung as a submenu.
     ///
     /// **It is a separate entry point rather than a replacement of `PreviewEncoding`.** That one
     /// is also opened from the command (`preview-encoding`) and the menu bar, and it makes no
-    /// sense for "Load the whole body" to sit alongside it when it is opened from there.
+    /// sense for "Load the Whole Text" to sit alongside it when it is opened from there.
     PreviewContext,
     /// The specification of the file name encoding of an archive (#1502).
     ArchiveEncoding,
@@ -1647,7 +1647,7 @@ pub enum ModalDialogKind {
     FolderCompare,
     /// Creating a new folder (#1412 / #1483, post of the dialog since #1942).
     ///
-    /// `prefer_move` is the initial value of "move the selected items into this folder" (true only
+    /// `prefer_move` is the initial value of "Move the selected items into it" (true only
     /// when opened from the dedicated command). The place to create it is the current folder of
     /// the active pane, and the delivery destination takes it again.
     CreateDir { prefer_move: bool },

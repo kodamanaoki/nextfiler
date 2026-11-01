@@ -832,7 +832,7 @@ impl LayoutController {
                 Err(e) => log::error!("Failed to serialize history: {}", e),
             }
 
-            // Save registered folders
+            // Save bookmarks
             let folders = state.services.registered_folder_manager.to_vec();
             config.registered_folders = if folders.is_empty() {
                 None
@@ -879,7 +879,7 @@ impl LayoutController {
     /// **Rebuilds the in-memory holders** from the settings and tags on disk (#1504).
     ///
     /// [`save_config`](Self::save_config) saves by **writing back the in-memory values** of the
-    /// history, registered folders, pins and window state over the config it got from
+    /// history, bookmarks, pins and window state over the config it got from
     /// `repo.load()`. In other words, merely swapping the settings file from outside makes these
     /// revert at the next save — loading settings (import) cannot end at replacing the file.
     ///
@@ -911,7 +911,7 @@ impl LayoutController {
             log::warn!("Failed to reload history after import: {e:?}");
         }
 
-        // Registered folders (bookmarks).
+        // Bookmarks.
         state
             .services
             .registered_folder_manager
@@ -1008,7 +1008,7 @@ fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
 /// (SFTP / FTP / WebDAV), `search://`, the shell namespace (`shell://` / `shell:` / `::{GUID}`;
 /// every one of these spellings resolves to `Shell` via [`VirtualPath::is_shell_parsing_name`]),
 /// `archive://`, and the `\\server\share` form. The criterion is to keep only the locations that
-/// can be opened as they are on the next startup without involving login or connection.
+/// can be opened as they are on the next startup without involving sign-in or connection.
 ///
 /// Pseudo paths that represent section headings and cloud roots (`drives://` / `cloud://` /
 /// `pinned://` / `wsl://` / `tag://` / `onedrive-root://` / `sharepoint-root://`) are synthetic
@@ -1017,7 +1017,7 @@ fn compute_cursor_memory_keys(state: &WindowState) -> Vec<String> {
 /// side can redisplay the pseudo file system list as it is.
 ///
 /// Tag aggregation (`tag://{id}`, #1318) is also kept. It is not `Physical`, but the criterion is
-/// the same — no login or connection is needed, and the assignment table is the local
+/// the same — no sign-in or connection is needed, and the assignment table is the local
 /// `tags.toml`, so it can be opened as it is on the next startup. The situation differs from
 /// dropping `search://`: a tag is **a saved definition, not a one-off condition**. If the tag has
 /// disappeared when it is reopened, the list is merely empty, and there is no real harm.
@@ -1626,7 +1626,7 @@ mod tests {
     /// Even if `save_config` runs after the settings were swapped from outside, the loaded values
     /// survive (#1504).
     ///
-    /// `save_config` **writes back the in-memory values** of the history, registered folders and
+    /// `save_config` **writes back the in-memory values** of the history, bookmarks and
     /// pins, so a load that merely replaces the settings file reverts at the moment the app is
     /// closed. Removing [`LayoutController::reload_from_config`] makes this test fail — a test
     /// that only looks at "was the file swapped" cannot catch that revert.
@@ -1750,7 +1750,7 @@ mod tests {
         assert_eq!(
             saved_folders,
             vec!["D:\\imported".to_string()],
-            "the registered folders have reverted to the values before loading"
+            "the bookmarks have reverted to the values before loading"
         );
         assert_eq!(
             saved.pinned_folders, imported.pinned_folders,
@@ -1802,7 +1802,7 @@ mod tests {
     }
 
     /// Tag aggregation (`tag://{id}`, #1318) remains as a restore target. It is not `Physical`,
-    /// but it needs neither login nor connection and the assignment table is local, so it can be
+    /// but it needs neither sign-in nor connection and the assignment table is local, so it can be
     /// opened as it is on the next startup. This pins down as a pair that **it is treated
     /// differently from `search://`, which is a one-off condition**.
     #[test]
@@ -1817,7 +1817,7 @@ mod tests {
         );
     }
 
-    /// Non-local locations are excluded. Because even if a location that involves login or
+    /// Non-local locations are excluded. Because even if a location that involves sign-in or
     /// connection were saved, it could not be opened as it is on the next startup.
     #[test]
     fn test_filter_excludes_non_local_paths() {

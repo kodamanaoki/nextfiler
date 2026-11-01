@@ -1877,7 +1877,7 @@ mod tests {
     /// which stops navigation on the folder side, and aligns to the same conclusion.
     ///
     /// The pane's FS is made shell-capable — the claim here is that it **does not open even on a
-    /// FS that can open**, not that it does not open because it lacks capability.
+    /// FS that can open**, not **that it does not open because it lacks capability**.
     #[test]
     fn open_file_item_refuses_items_in_the_recycle_bin() {
         let pane_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());

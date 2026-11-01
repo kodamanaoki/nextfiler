@@ -248,7 +248,7 @@ pub struct PathCompletionState {
     /// The source of the candidates and the fetch status.
     pub listing: PathListing,
     /// The candidates currently lined up in the dropdown (in display order). If empty, no
-    /// candidates are shown (the dropdown's content stays the history and registered folders).
+    /// candidates are shown (the dropdown's content stays the history and bookmarks).
     pub shown: Vec<CompletionRow>,
 }
 

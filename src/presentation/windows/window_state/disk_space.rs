@@ -334,7 +334,7 @@ mod tests {
     }
 
     /// If the acquisition failed (`None` was returned), the display is cleared too. If it merely
-    /// did not update, it would keep showing the old number of a disconnected mapped drive.
+    /// did not update, it would keep showing the old number of a disconnected network drive.
     #[test]
     fn a_failed_probe_clears_the_displayed_value() {
         let mut state = DiskSpaceState::default();

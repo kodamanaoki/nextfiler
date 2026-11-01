@@ -88,9 +88,9 @@ impl MainWindowInitializer {
             .map(|repo| repo.load())
             .unwrap_or_default();
 
-        // Adds an SVG as a custom icon (with an in-view cache; it does not grow on rebuild).
-        // Shared by the Pinned header (114) and the cloud header / services (113/107-112).
-        // The shell overlay (#898) is not attached to a custom (SVG) icon.
+        // Adds an SVG as a custom icon (with an in-view cache; it does not grow on rebuild). Shared
+        // by the Pinned section heading (114) and the cloud section heading / services
+        // (113/107-112). The shell overlay (#898) is not attached to a custom (SVG) icon.
         let load_cloud_icon =
             |res_id: u16| -> IconRef { IconRef::plain(tv.custom_icon_from_svg(res_id, None)) };
         // Resolves the icon index of a section header from the single source of

@@ -168,7 +168,7 @@ impl DriveMountController {
     /// Unmounts `letter:`. **The only junction of unmounting.** A `subst` can be removed no matter
     /// who set it.
     ///
-    /// The tabs that had the removed drive open are re-pointed in all windows to **the same place
+    /// The tabs that had the removed drive open are relocated in all windows to **the same place
     /// on the real-folder side** ([`on_unmounted`](Self::on_unmounted)). Removing a `subst` always
     /// succeeds even while in use, and the watching still holds the real folder, so no change
     /// notification comes either — left alone, the listing of the vanished path would remain and
@@ -208,7 +208,7 @@ impl DriveMountController {
         }
     }
 
-    /// Cleanup after `letter:` came off (for this window). Resyncs the drive display and re-points
+    /// Cleanup after `letter:` came off (for this window). Resyncs the drive display and relocates
     /// the tabs that had that drive open to the same place on the `target` side (the receiving side
     /// of [`AppMessage::DriveUnmounted`] is also here).
     pub fn on_unmounted(state: &mut WindowState, hwnd: HWND, letter: char, target: PathBuf) {

@@ -325,10 +325,10 @@ impl CascadeDestController {
             return;
         };
         let Some(job_id) = Self::submit_listing(state, active_index, &path) else {
-            // The FS cannot be resolved (a cloud that is not logged in, a connection target that is
-            // not connected) or the listing cannot be submitted. A login prompt or an error dialog
-            // cannot be shown from inside the menu, so show "Could not read subfolders" in the
-            // item.
+            // The FS cannot be resolved (a cloud that is not signed in, a connection target that is
+            // not connected) or the listing cannot be submitted. A sign-in prompt or an error
+            // dialog cannot be shown from inside the menu, so show "Could not read subfolders" in
+            // the item.
             inbox.deliver(key, Err(()));
             return;
         };

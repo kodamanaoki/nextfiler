@@ -214,7 +214,8 @@ pub struct WindowServices {
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     /// The cloud FS store shared with the routers of all panes/tabs. Filled in/discarded on
-    /// login/logout, and the tree view etc. also refer to it (it merges the former `*_fs` fields).
+    /// sign-in/sign-out, and the tree view etc. also refer to it (it merges the former `*_fs`
+    /// fields).
     pub cloud_fs: Arc<CloudFileSystems>,
     /// The SFTP connection store (sftp://) shared with the routers of all panes/tabs. It has a
     /// dedicated runtime, known_hosts and a connection cache, shared by the connection dialog's
@@ -374,7 +375,7 @@ pub struct UIState {
     pub migemo: super::migemo_state::MigemoState,
 
     /// The free space of the drive that holds the current path of the active pane (#680 / #1192).
-    /// `GetDiskFreeSpaceExW` can be slow (5.8 seconds measured on a cold mapped drive), so it is
+    /// `GetDiskFreeSpaceExW` can be slow (5.8 seconds measured on a cold network drive), so it is
     /// queried **on a background thread** at the milestones that pass through
     /// [`StatusUiController::update_status_bar`], such as navigation and the completion of a file
     /// operation, and the result is received later. For details see [`disk_space`].
@@ -414,8 +415,8 @@ pub struct UIState {
     pub main_window: Option<windows::Win32::Foundation::HWND>,
 
     // File Operation Status
-    /// The material for the status bar's "N processing". `CompletionRoute` counts the jobs that
-    /// are `Generic` / `GenericNoRefresh`, **without distinguishing lane or state** (+1 on
+    /// The material for the status bar's "Processing... (N)". `CompletionRoute` counts the jobs
+    /// that are `Generic` / `GenericNoRefresh`, **without distinguishing lane or state** (+1 on
     /// submission, -1 on completion; the increment happens in one place only,
     /// `record_job_submission`).
     ///

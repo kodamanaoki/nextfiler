@@ -649,7 +649,7 @@ impl StatusUiController {
 
         let folder_size = folder_size_segment(state);
         // The held filter (#1347) is per tab. If the active tab holds one, it is shown right after
-        // the item count. "Also apply to operations" (#2229) is shown according to **whether there
+        // the item count. "(applies to operations)" (#2229) is shown according to **whether there
         // is a mask that actually reaches the operation** — judging by the setting value alone
         // would show the mark even for a held term whose condition does not remain, such as only
         // `content:` (which `held_scope_mask` drops to `None`), and make the scope of an
@@ -752,7 +752,7 @@ impl StatusUiController {
                 FocusedPane::ListView => writable,
                 FocusedPane::TreeView => true,
             },
-            // Cross-source aggregated lists (#1644) and Shell lists (#2408). The items' FS is not
+            // Cross-FS aggregated listings (#1644) and Shell lists (#2408). The items' FS is not
             // the current one (the read-only section pseudo file system / `ShellFileSystem`), so
             // they can be moved and deleted even if `target_writable` is false. This is the
             // material for handling it like the tree, "when a match is not settled, pass through as

@@ -1,6 +1,6 @@
-//! The pure model of go to a location (the GoTo unified navigation, #1425).
+//! The pure model of go to place (the GoTo unified navigation, #1425).
 //!
-//! Merges bookmarks, pins, drives, built-in folders and the visit history into one candidate list
+//! Merges bookmarks, pins, drives, standard folders and the visit history into one candidate list
 //! and narrows it by keystrokes. The container is the same Omnibar dropdown as the tab list
 //! (#1392, [`super::tab_list`]), and only the parts that do not depend on Win32 (assembling rows,
 //! removing duplicates, narrowing) are placed here. The side that gathers the candidate sources
@@ -9,19 +9,19 @@
 //!
 //! Ordering rules:
 //!
-//! 1. In group order: **bookmarks → pins → drives → built-in folders → history**. Within a group,
+//! 1. In group order: **bookmarks → pins → drives → standard folders → history**. Within a group,
 //!    each candidate source's order (bookmarks and pins in the order the user arranged them,
-//!    drives by letter, built-in folders in the order of [`BuiltinFolder::ALL`], history newest
+//!    drives by letter, standard folders in the order of [`BuiltinFolder::ALL`], history newest
 //!    first).
 //! 2. For rows of paths pointing at the same location (the canonical URLs match), **only the row
-//!    that appeared first is kept** — if a registered folder is also in the history, the
+//!    that appeared first is kept** — if a bookmark is also in the history, the
 //!    bookmark's row, which has a name (label, alias), wins. The names and keywords of the dropped
 //!    candidate are handed over to the search words of the kept row (the display and the
 //!    destination stay those of the kept row). A drive's row is a different action, "enter the
 //!    place last visited on that drive" (#1350), so it is not dropped even when overlapped with a
 //!    path row pointing at the same root.
 //! 3. Narrowing is in descending order of the maximum of [`fuzzy_score`] applied to each of the
-//!    name, the display path and the keywords (aliases, the English names of built-in folders),
+//!    name, the display path and the keywords (aliases, the English names of standard folders),
 //!    with a **stable sort** (ties keep the group order).
 
 use super::tab_list::LABEL_SEPARATOR;
@@ -59,10 +59,10 @@ impl GotoGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GotoTarget {
     /// Navigate to a location (a string that can be passed to `VirtualPath::from_string`)
-    /// (bookmarks, built-in folders, history).
+    /// (bookmarks, standard folders, history).
     Path(String),
     /// A pin. It is opened by the same route as opening from the home pinned list
-    /// (`open_pinned_listing_item`: login confirmation for a cloud service root, the entry of
+    /// (`open_pinned_listing_item`: sign-in confirmation for a cloud service root, the entry of
     /// #1350 for a drive root).
     Pinned(String),
     /// Enter a drive. Resolving the remembered last-visited place (#1350) is left to
@@ -84,7 +84,7 @@ pub struct DriveSource {
     pub entry: Option<String>,
 }
 
-/// One built-in folder.
+/// One standard folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltinSource {
     pub folder: BuiltinFolder,
@@ -118,7 +118,7 @@ pub struct GotoRow {
     pub name: String,
     /// The matching target for narrowing (the display path).
     pub path_display: String,
-    /// The matching target for narrowing (aliases, the English names of built-in folders).
+    /// The matching target for narrowing (aliases, the English names of standard folders).
     pub keywords: Vec<String>,
 }
 
@@ -198,8 +198,8 @@ pub fn collect_rows(sources: &GotoSources) -> Vec<GotoRow> {
 /// name.
 ///
 /// **The search words of the candidate not added are handed over to the kept row** — the names
-/// (the localized name of a built-in folder, the bookmark's label) and the keywords (the English
-/// name of a built-in folder, aliases) are added to the kept row's keywords. If they were
+/// (the localized name of a standard folder, the bookmark's label) and the keywords (the English
+/// name of a standard folder, aliases) are added to the kept row's keywords. If they were
 /// discarded, merely pinning Home would make it impossible to find with `home` (the remaining
 /// pin's row has the user name as its name and no keywords). The display and the destination stay
 /// those of the earlier row.
@@ -304,7 +304,7 @@ mod tests {
     }
 
     /// With an empty query, the rows of all candidate sources line up in group order (bookmarks →
-    /// pins → drives → built-in folders → history).
+    /// pins → drives → standard folders → history).
     #[test]
     fn empty_query_lists_every_group_in_order() {
         let rows = filter_rows("", &collect_rows(&sample_sources()));
@@ -368,7 +368,7 @@ mod tests {
         );
     }
 
-    /// A built-in folder can be found by its English name (the same spelling as `/downloads`) even
+    /// A standard folder can be found by its English name (the same spelling as `/downloads`) even
     /// when the display name is Japanese.
     #[test]
     fn builtin_folder_matches_its_english_name() {

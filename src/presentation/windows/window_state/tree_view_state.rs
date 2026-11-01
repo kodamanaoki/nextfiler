@@ -4,7 +4,7 @@ use crate::presentation::components::specs::TreeViewOperation;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-/// The kind of OneDrive to navigate to after login
+/// The kind of OneDrive to navigate to after sign-in
 #[derive(Clone, PartialEq)]
 pub enum OneDrivePending {
     Personal,
@@ -73,13 +73,13 @@ pub struct TreeViewState {
     /// even if a cloud path is written into the config by hand, an OAuth refresh or an SFTP
     /// connection does not run merely by opening the app.
     pub pending_expansions: Vec<VirtualPath>,
-    /// The site (url, label) to register after SharePoint login
+    /// The site (url, label) to register after SharePoint sign-in
     pub pending_sharepoint_site: Option<(String, String)>,
-    /// The kind to navigate to after OneDrive login
+    /// The kind to navigate to after OneDrive sign-in
     pub pending_onedrive_nav: Option<OneDrivePending>,
-    /// The cloud path to navigate to after login, started from the address bar etc.
+    /// The cloud path to navigate to after sign-in, started from the address bar etc.
     pub pending_cloud_nav: Option<VirtualPath>,
-    /// A flag to expand the SP root node after SharePoint login
+    /// A flag to expand the SP root node after SharePoint sign-in
     pub pending_sharepoint_root_expand: bool,
     /// The set of nodes whose icons are resolved (#477). A flag so that they are not resubmitted on
     /// the next scroll. When the node is deleted, it is cleaned up by `gc_role_bookkeeping`.

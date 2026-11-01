@@ -112,7 +112,7 @@ impl<'a> MenuTarget<'a> {
     }
 
     /// The target is an item of the list (the `Ctrl+U` launcher / the right-click in the list). A
-    /// launch named by an alias or a key assignment is not narrowed, so it does not pass through
+    /// launch named by an alias or a key binding is not narrowed, so it does not pass through
     /// here.
     ///
     /// `name` is the display name that `patterns` matches against (the cursor item of the pressed
@@ -3012,7 +3012,7 @@ mod tests {
 
         // (description, threshold, expected number of confirmations)
         for (desc, threshold, expected_calls) in
-            [("below: no ask", 4, 0), ("at or above: ask", 3, 1)]
+            [("< threshold: no ask", 4, 0), (">= threshold: ask", 3, 1)]
         {
             set_user_commands_with_threshold(
                 &mut state,
@@ -3166,8 +3166,8 @@ mod tests {
         // (description, answer to the input, expected number of confirmations). The input is asked
         // only once each time.
         for (desc, answer, expected_confirms) in [
-            ("input, then confirm", Some("x".to_string()), 1),
-            ("canceled input, no confirm", None, 0),
+            ("input: count confirmed", Some("x".to_string()), 1),
+            ("input canceled: no count confirmation", None, 0),
         ] {
             let dialogs = crate::tests::mocks::MockDialogService::new();
             let input_calls = dialogs.input_calls.clone();

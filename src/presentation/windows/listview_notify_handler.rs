@@ -767,7 +767,7 @@ fn handle_onedrive_root_child_activated(
 /// when not signed in, and anything else restores `item.path` to the real entity and navigates.
 ///
 /// The caller calls it when the current location is `pinned://` ([`utils::is_pinned_root`]), or
-/// when a pin row of Go to Location (#1425) is committed (in both cases `item_path` is the pin's
+/// when a pin row of Go to place (#1425) is committed (in both cases `item_path` is the pin's
 /// value itself).
 pub(crate) fn open_pinned_listing_item(
     state: &mut WindowState,

@@ -1,6 +1,6 @@
 //! Assembly of the taskbar tray right-click menu (#1441). A pure model that does not touch Win32.
 //!
-//! The order is "Open / New Window / (Pinned ▸) / (Recent locations ▸) / Exit". The middle two
+//! The order is "Open / New Window / (Pinned ▸) / (Recent ▸) / Exit". The middle two
 //! are built from the **same material** as the taskbar Jump List (#799) (the result of
 //! [`build_categories`](crate::application::jump_list::build_categories)), and the launch argument
 //! of the chosen item uses the Jump List's `argument` as is — the receiving side is

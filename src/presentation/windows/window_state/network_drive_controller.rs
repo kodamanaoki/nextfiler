@@ -27,7 +27,7 @@
 //!    not wait for it to end; the same reason as `EjectController`). Disconnecting can be made to
 //!    wait by files in use, so it is not called on the UI thread.
 //! 4. Return the result with `NetworkDriveDisconnectFinished`. On success, the tabs that had that
-//!    letter open are re-pointed to the same place on the UNC side in all windows (the mark comes
+//!    letter open are relocated to the same place on the UNC side in all windows (the mark comes
 //!    off in the resync after the letter disappears). On failure, remove the mark and restore the
 //!    watching. A refusal due to open files proceeds to the force-disconnect confirmation, and if
 //!    accepted, the request is made again with `force = true`.
@@ -241,10 +241,10 @@ impl NetworkDriveController {
         log::info!("disconnect of {label} ({remote}) requested (force: {force})");
 
         // Re-establish all windows' watching, and release NextFiler's own handles from this letter.
-        // It does not wait for the tabs to be re-pointed — the tree's watching is not
-        // re-established unless drives increase or decrease, and the file list's watching remains
-        // until the listing of the re-point destination finishes, so re-pointing gives no guarantee
-        // that the handles are closed at the time of disconnecting.
+        // It does not wait for the tabs to be relocated — the tree's watching is not re-established
+        // unless drives increase or decrease, and the file list's watching remains until the
+        // listing of the relocation destination finishes, so relocating gives no guarantee that the
+        // handles are closed at the time of disconnecting.
         EjectController::reapply_everywhere(state, hwnd, false);
 
         // HWND is not `Send`, so it is carried as an integer (the same as
@@ -291,7 +291,7 @@ impl NetworkDriveController {
     /// Receives the result of disconnecting and tells the user
     /// (`AppMessage::NetworkDriveDisconnectFinished`).
     ///
-    /// On success, the tabs that had that letter open are re-pointed to the same place on the UNC
+    /// On success, the tabs that had that letter open are relocated to the same place on the UNC
     /// side in all windows (this doubles as the resync of the drive display; the "ejecting" mark
     /// comes off in the resync after the letter disappears). On failure, the mark is removed, all
     /// windows' watching is restored, and the drive display is resynced. A refusal due to open
@@ -308,7 +308,7 @@ impl NetworkDriveController {
         match &result {
             Ok(()) => {
                 log::info!("disconnected {label} ({remote})");
-                // Re-point after the disconnect (so the tabs are not moved on failure).
+                // Relocate after the disconnect (so the tabs are not moved on failure).
                 let target = PathBuf::from(&remote);
                 for other in window_registry::all() {
                     if other != hwnd {

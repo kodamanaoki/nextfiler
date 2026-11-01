@@ -343,7 +343,7 @@ impl PaneLifecycleController {
                                 crate::presentation::constants::id::TAB_CONTROL_1 as isize,
                             );
                         }
-                        // Renumber the ListView of **all tabs** of the promoted pane to LIST_VIEW.
+                        // Renumber the ListView of "all tabs" of the promoted pane to LIST_VIEW.
                         // ItemListView reads GetDlgCtrlID at notification time, so if only the
                         // active_tab were renumbered, the hidden tabs would stay at LIST_VIEW_2,
                         // and an ILVN_* notification after switching would be interpreted as the
@@ -858,7 +858,7 @@ mod tests {
         }
 
         /// Closing the last tab in a 2-pane layout and collapsing the whole pane also turns off
-        /// the continuous path sync (#1432). If it were left on, it would stay "syncing" in a
+        /// the continuous path sync (#1432). If it were left on, it would stay "Synced" in a
         /// single pane, and when the left one is closed the right one moves up to index 0 and the
         /// left and right of the reference point are swapped.
         #[test]
