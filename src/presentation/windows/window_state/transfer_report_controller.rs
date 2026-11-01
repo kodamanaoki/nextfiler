@@ -1,27 +1,32 @@
-//! 転送で運ばれなかった項目を完了時にまとめて見せ、選んだぶんを再投入する（#1904）。
+//! Shows the items that a transfer did not carry together when it completes, and resubmits the
+//! ones the user picked (#1904).
 //!
-//! 無人モード（#1448）は確認で止まらない代わりに、**何が運ばれなかったかを後から確認する
-//! 手段**と対で初めて実用になる。ジョブが集めた [`TransferReport`] を、投入時に控えておいた
-//! 転送の素性（[`PendingTransferReport`]）と突き合わせて一覧に出し、再試行を組む。
+//! Unattended mode (#1448) does not stop for confirmation, and it becomes practical only when
+//! paired with **a means of checking afterward what was not carried**. The [`TransferReport`]
+//! gathered by the job is matched against the identity of the transfer noted at submission time
+//! ([`PendingTransferReport`]), shown in a list, and the retry is built from it.
 //!
-//! # 素性を投入時に控えるのはなぜか
+//! # Why the identity is noted at submission time
 //!
-//! 完了通知の報告が運ぶのは**起きたこと**——運ばれなかった行と、その行の出所 FS（#2648。
-//! 出所 FS も「どこから運べなかったか」という起きたことの一部）だけで、どこへ向かう転送
-//! だったのかは載っていない。再投入には宛先・宛先 FS・動詞が要るので、
-//! `pending_folder_sync` / `pending_file_verify` と同じ形で UI 側に控える。
+//! What the completion notification's report carries is **what happened** — the rows that were
+//! not carried and the source FS of each row (#2648. The source FS is also part of what
+//! happened: "where it could not be carried from"), and it does not say where the transfer was
+//! heading. Resubmission needs the destination, the destination FS and the verb, so they are
+//! noted on the UI side in the same form as `pending_folder_sync` / `pending_file_verify`.
 //!
-//! # 再試行は確認モードで投入する
+//! # A retry is submitted in confirmation mode
 //!
-//! 一覧から選んだ項目は、**無人モードの方針を外して**投入する。方針どおりスキップされた
-//! 項目を同じ方針でもう一度投入しても、同じ理由でまたスキップされるだけ——利用者が再試行を
-//! 選ぶ意味は「今度は個別に決めたい」だからで、そこを設定の方針で黙って処理すると
-//! 一覧が「押しても何も起きないボタン」になる。
+//! The items chosen from the list are submitted **without the unattended-mode policy**. Even if
+//! an item that was skipped according to the policy is submitted again under the same policy, it
+//! is only skipped again for the same reason — the point of the user choosing to retry is "this
+//! time I want to decide individually", and handling that silently by the settings' policy would
+//! turn the list into "a button that does nothing when pressed".
 //!
-//! **外すのは無人モードだけ。** 操作前の確認（#1484。`[confirmations] before_copy` /
-//! `before_move`）は通常の転送と同じように通る——一覧で行を選ぶのは「何を再試行するか」の
-//! 指定であって、「確認しなくてよい」の指定ではない。設定を有効にした利用者は、まさに
-//! 「転送を始める前に訊いてほしい」と言っている（PR#1915 レビューの 2 つめの P2）。
+//! **Only unattended mode is removed.** The pre-operation confirmation (#1484.
+//! `[confirmations] before_copy` / `before_move`) goes through as in an ordinary transfer —
+//! choosing rows in the list specifies "what to retry", not "no need to confirm". A user who
+//! enabled the setting is saying exactly "I want to be asked before a transfer starts" (the
+//! second P2 of the PR#1915 review).
 
 use crate::application::job_manager::TransferReport;
 use crate::domain::file_system::{
@@ -33,43 +38,48 @@ use std::path::Path;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
-/// 転送の投入時に控える素性（#1904）。完了通知が運ばない「どこへ向かう転送だったか」を持つ。
+/// The identity of a transfer, noted at submission time (#1904). It holds "where the transfer was
+/// heading", which the completion notification does not carry.
 pub struct PendingTransferReport {
-    /// 移動か（偽ならコピー）。再投入で同じ動詞を使う。
+    /// Whether it is a move (copy if false). The same verb is used for the resubmission.
     pub is_move: bool,
-    /// 投入した項目列。**トップレベルだけ**——一覧に載るのは配下の葉でもありうるので、
-    /// 再試行の材料はここから [`retry_sources`] が導く。
+    /// The submitted items. **Top level only** — what appears in the list can also be a leaf
+    /// below them, so the material for a retry is derived from this by [`retry_sources`].
     pub sources: Vec<TransferSource>,
-    /// 宛先。再投入は同じ場所へ向かう。
+    /// The destination. The resubmission heads to the same place.
     pub dest: VirtualPath,
     pub dest_fs: Arc<dyn FileSystem>,
-    /// 元の転送がコピー後の検証（#1387）を伴ったか。再試行へ引き継ぐ——宛先入力ダイアログで
-    /// その 1 回だけ付けた検証は設定から解き直しても出てこないので、「検証で不一致」を直す
-    /// つもりの再試行が検証されないまま成功で終わる。
+    /// Whether the original transfer came with post-copy verification (#1387). It is carried over
+    /// to the retry — a verification attached just that once in the destination input dialog does
+    /// not come back when resolved again from the settings, so a retry meant to fix a "verification
+    /// mismatch" would end in success without being verified.
     pub verify: bool,
 }
 
-/// 一覧に出す 1 行（#1904）。
+/// One row shown in the list (#1904).
 ///
-/// Win32 のコントロールを組まずに並びと文言を測れるよう、[`report_rows`] が純粋関数として
-/// 組む（`sync_preview_dialog` / `file_verify_dialog` と同じ形）。
+/// So that the order and the wording can be measured without building Win32 controls,
+/// [`report_rows`] builds it as a pure function (the same shape as `sync_preview_dialog` /
+/// `file_verify_dialog`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportRow {
-    /// 項目の名前（パスの末尾）。
+    /// The name of the item (the end of the path).
     pub name: String,
-    /// 出所。**親フォルダーを出す**——一覧は同名の葉が複数並びうるので、名前だけでは
-    /// どれのことか決まらない。
+    /// The source. **Shows the parent folder** — the list can hold several leaves with the same
+    /// name, so the name alone does not settle which one is meant.
     pub location: String,
-    /// 理由の見出し（種別）。
+    /// The reason's heading (the kind).
     pub reason: String,
-    /// 理由の詳細（失敗した項目だけ。無ければ空）。
+    /// The reason's detail (only for failed items; empty if there is none).
     pub detail: String,
-    // 出所のパスは持たない（#2648）。同じパスで出所 FS の違う行が並びうるので、選ばれた行は
-    // ダイアログが返す index で報告の行へ戻す（`chosen_rows`）。
+    // The source path is not held (#2648). Rows with the same path but different source FSs can
+    // sit side by side, so the chosen rows are mapped back to the report's rows by the index the
+    // dialog returns (`chosen_rows`).
 }
 
-/// 一覧にコピー後の検証（#1387）の行が 1 件でもあるか。あれば見出しと要約を「コピーされなかった」
-/// から「コピー・検証で問題のあった項目」へ切り替える（運べたが一致しない行に前者は合わない）。
+/// Whether the list has even one post-copy verification (#1387) row. If it does, the heading and
+/// the summary switch from "Items Not Copied" to "Items with copy or verification problems" (the
+/// former does not fit a row that was carried but does not match).
 pub fn has_verify_rows(unfinished: &[UnfinishedItem]) -> bool {
     unfinished.iter().any(|item| {
         matches!(
@@ -81,25 +91,28 @@ pub fn has_verify_rows(unfinished: &[UnfinishedItem]) -> bool {
     })
 }
 
-/// 一覧の理由の見出し（#1904）。文言の解決は呼び出し側が済ませて渡す。
+/// The headings of the reasons in the list (#1904). The caller resolves the wording and passes it.
 pub struct ReportLabels<'a> {
     pub skipped: &'a str,
     pub failed: &'a str,
     pub unknown: &'a str,
-    /// 前の項目の失敗で転送が止まり、試していない（#2632）。
+    /// The transfer stopped because of the failure of a previous item, and this one was not tried
+    /// (#2632).
     pub not_attempted: &'a str,
-    /// コピー後の検証（#1387）で中身が一致しなかった。
+    /// The content did not match in the post-copy verification (#1387).
     pub mismatch: &'a str,
-    /// コピー後の検証で読めず、比べられなかった。
+    /// It could not be read in the post-copy verification, so it could not be compared.
     pub unreadable: &'a str,
-    /// 着地を名指せない転送（サーバー内コピー）で、検証していない。
+    /// A transfer whose landing cannot be named (a server-side copy), which was not verified.
     pub not_verified: &'a str,
 }
 
-/// 検証の 3 種の理由の見出し（#1387 / #2621）。`(不一致, 検証できず, 未検証)` の順。
+/// The headings of the 3 kinds of verification reasons (#1387 / #2621). In the order
+/// `(mismatch, could not verify, not verified)`.
 ///
-/// 移動では出所が残っている（消す前に止めた）ことまで添えた移動版の文言を使う。
-/// `fl!` はキーがリテラルでなければ引けないので、選択はここに 1 か所だけ持つ。
+/// For a move, it uses the move version of the wording, which also says that the source remains
+/// (it stopped before deleting). `fl!` can look up only a literal key, so the selection is held in
+/// this one place.
 pub fn verify_reason_labels(is_move: bool) -> (String, String, String) {
     if is_move {
         (
@@ -116,13 +129,15 @@ pub fn verify_reason_labels(is_move: bool) -> (String, String, String) {
     }
 }
 
-/// [`UnfinishedItem`] の列を一覧の行へ落とす（#1904）。
+/// Lowers a sequence of [`UnfinishedItem`] into rows of the list (#1904).
 ///
-/// 並びは受け取った順のまま——転送の順に見えていないと、どこで何が起きたのかを追えない。
+/// The order stays as received — unless the rows are seen in the order of the transfer, it is
+/// impossible to follow what happened where.
 ///
-/// **文言の解決は引数で受ける**（`i18n` を純粋関数の中で引くと、テストが `i18n::init` の
-/// 順序に依存する。#1663）。`detail_of` を閉包で受けるのも同じ理由——失敗の理由は
-/// [`FailureDetail::Localized`] だとロケール解決が要るので、解決そのものは呼び出し側に置く。
+/// **The wording is resolved by the arguments** (looking up `i18n` inside a pure function would
+/// make the tests depend on the order of `i18n::init`. #1663). `detail_of` is received as a
+/// closure for the same reason — a failure's reason needs locale resolution when it is
+/// [`FailureDetail::Localized`], so the resolution itself is left to the caller.
 pub fn report_rows(
     unfinished: &[UnfinishedItem],
     labels: &ReportLabels<'_>,
@@ -143,8 +158,9 @@ pub fn report_rows(
                 UnfinishedKind::NotVerified => (labels.not_verified.to_string(), String::new()),
             };
             ReportRow {
-                // **名前はパスから導かない**（`UnfinishedItem::name` の規約）。フラット id 系
-                // では `file_name()` が id を返し、一覧に `1A2b3C…` が並ぶ。
+                // **The name is not derived from the path** (the convention of
+                // `UnfinishedItem::name`). With flat-id kinds `file_name()` returns the id, and
+                // `1A2b3C…` would line up in the list.
                 name: item.name.clone(),
                 location: location_of(&item.src),
                 reason,
@@ -154,70 +170,78 @@ pub fn report_rows(
         .collect()
 }
 
-/// 「出所」の列に出す文字列。
+/// The string shown in the "Location" column.
 ///
-/// 実パス系（ローカル・UNC）は親フォルダーのパス。**フラット id 系（`gdrive://{id}`）は
-/// 空にする**——親も id なので、出しても `gdrive:/` という読めない断片になるだけで、
-/// 同名の項目を見分ける役に立たない。名前の列だけが頼りになる場面として素直に空ける。
+/// For real-path kinds (local, UNC) it is the path of the parent folder. **For flat-id kinds
+/// (`gdrive://{id}`) it is left empty** — the parent is also an id, so showing it would only give
+/// an unreadable fragment like `gdrive:/`, which does not help tell items with the same name
+/// apart. It is simply left blank, as a situation where only the name column can be relied on.
 fn location_of(src: &Path) -> String {
     let Some(parent) = src.parent() else {
         return String::new();
     };
     let text = parent.to_string_lossy().into_owned();
-    // フラット id 系の親はスキームの残骸にしかならない。`Path` は `gdrive://{id}` の `//` を
-    // 区切りとして畳むので、親は `gdrive:/` ではなく **`gdrive:`** になる（実測）。
+    // The parent of a flat-id kind is nothing but the remnant of the scheme. `Path` folds the `//`
+    // of `gdrive://{id}` as a separator, so the parent is not `gdrive:/` but **`gdrive:`**
+    // (measured).
     //
-    // **ドライブ直下（`C:\`）は残す**——末尾が `\` なのでここには当たらず、「どこに在ったか」
-    // をちゃんと語る。
+    // **A drive root (`C:\`) is kept** — it ends in `\`, so it does not hit this branch, and it
+    // properly says "where it was".
     if text.ends_with(':') || text.ends_with(":/") {
         return String::new();
     }
     text
 }
 
-/// 選ばれた行を再投入用の [`TransferSource`] へ組み直す（#1904）。
+/// Rebuilds the chosen rows into [`TransferSource`]s for resubmission (#1904).
 ///
-/// # パスの算術をしない
+/// # No path arithmetic
 ///
-/// 一覧に載るのはトップレベルとは限らないので、配下の葉は元の階層へ戻す必要がある
-/// （`box` を運んで `box/inner/b.txt` が残ったなら、着地点は `宛先/box/inner/b.txt`）。
-/// その関係は**行が持って来る**（[`UnfinishedItem::top_src`] と
-/// [`UnfinishedItem::rel_dir`]）ので、ここではパスの包含から導かない。
+/// What appears in the list is not necessarily top level, so a leaf below it must be put back
+/// into its original hierarchy (if `box` was carried and `box/inner/b.txt` remains, the landing
+/// is `destination/box/inner/b.txt`). That relation is **brought by the row**
+/// ([`UnfinishedItem::top_src`] and [`UnfinishedItem::rel_dir`]), so it is not derived here from
+/// path containment.
 ///
-/// **導けない FS があるから**である。フラット id 系（Google Drive / Box）ではフォルダー
-/// `gdrive://PARENT` の子が `gdrive://CHILD` で、`starts_with` では親を見つけられない
-/// ——包含で探すと owner が 1 件も見つからず、**「再試行」が何も起きないボタンになる**
-/// （PR#1915 レビューの P2）。
+/// **Because there are file systems for which it cannot be derived.** With flat-id kinds (Google
+/// Drive / Box) the child of the folder `gdrive://PARENT` is `gdrive://CHILD`, and `starts_with`
+/// cannot find the parent — searching by containment would find no owner at all, and **"Retry"
+/// would become a button that does nothing** (P2 of the PR#1915 review).
 ///
-/// # 見つからない出所は落とす
+/// # A source that is not found is dropped
 ///
-/// 投入時のどのトップレベル項目にも結び付かない行は、宛先での置き場所が決まらない。
-/// **推測して宛先直下へ置かない**——利用者が選んでいない場所へ物を作ることになる。
+/// A row that is not tied to any top-level item of the submission has no settled place at the
+/// destination. **It is not guessed and placed directly under the destination** — that would
+/// create something in a place the user did not choose.
 ///
-/// # 降下集約の行は「サブフォルダー」ではなく「名前の頭」へ戻す（#1984）
+/// # A descent aggregation row goes back to "the head of the name", not to "a subfolder" (#1984)
 ///
-/// 集中複写 / 集中移動でフォルダーをマークした転送では、[`UnfinishedItem::rel_dir`] は
-/// **畳み済み接頭辞の列**として記録されている（`flatten_descend::folded_prefix`）。同じ列を
-/// サブフォルダーとして読むと、宛先に `img/broken/` という階層を作ることになり、この機能が
-/// まさに避けている形になる。読み替えの分岐は `owner.descend` が持つ——**行ではなく
-/// 投入した項目が配置を決める**という #1645 / #1479 からの規約をそのまま延ばしたもの。
+/// In a transfer where folders were marked for a flatten copy / flatten move,
+/// [`UnfinishedItem::rel_dir`] is recorded as **a sequence of the folded prefix**
+/// (`flatten_descend::folded_prefix`). Reading the same sequence as subfolders would create a
+/// hierarchy like `img/broken/` at the destination, which is exactly the shape this feature
+/// avoids. The branch for that reinterpretation is held by `owner.descend` — it extends as it is
+/// the convention from #1645 / #1479 that **the submitted item, not the row, decides the
+/// placement**.
 ///
-/// あわせて **`descend` を引き継ぐ**。落とすと、再試行したフォルダーが降下せずに
-/// 階層付きで運ばれる——利用者が頼んだのは平坦化なのに、再試行でだけ逆のことが起きる
-/// （PR#2027 の再レビュー）。
+/// Along with that, **`descend` is carried over**. If it were dropped, a retried folder would be
+/// carried with its hierarchy without descending — the user asked for flattening, but only the
+/// retry would do the opposite (the re-review of PR#2027).
 ///
-/// # 引き上げ（#1439）の器そのものが読めなかった行
+/// # A row whose lift (#1439) container itself could not be read
 ///
-/// 器（`item.src == item.top_src`）が読めなかった行は、器を再び [`Descend::Lift`] として
-/// 投入し直す——器はまだフォルダーのはずなので、もう一度直下の子を展開させる。器の下の子が
-/// 個別に読めなかった行（`item.src != item.top_src`）はそのファイル / フォルダー自身を
-/// そのまま運べばよいだけなので、従来（`None`）と同じ経路へ落とす。
+/// For a row whose container (`item.src == item.top_src`) could not be read, the container is
+/// resubmitted as [`Descend::Lift`] again — the container should still be a folder, so its
+/// direct children are expanded once more. For a row whose child under the container could not
+/// be read individually (`item.src != item.top_src`), that file / folder itself should simply be
+/// carried as it is, so it falls to the same route as before (`None`).
 ///
-/// # owner は出所 FS ごと引き当てる（#2648）
+/// # The owner is looked up per source FS (#2648)
 ///
-/// 行は [`ChosenRow::src_fs`] に自分の出所 FS を持って来る。横断集約一覧（`tag://{id}` /
-/// `pinned://`）では別の SFTP 接続の同じサーバー内パス（`/home/u/a.txt`）が 1 転送に混ざる
-/// ので、パスだけで引くと**別の接続のファイルを運び直す**。
+/// A row brings its own source FS in [`ChosenRow::src_fs`]. In a cross-FS aggregated listing
+/// (`tag://{id}` / `pinned://`) the same in-server path (`/home/u/a.txt`) of different SFTP
+/// connections is mixed into one transfer, so looking up by the path alone would **carry again a
+/// file of a different connection**.
 pub fn retry_sources(
     submitted: &[TransferSource],
     selected: &[ChosenRow<'_>],
@@ -227,9 +251,10 @@ pub fn retry_sources(
         .filter_map(|row| {
             let item = row.item;
             let mut source = retry_source(submitted, item, row.src_fs)?;
-            // 検証で問題になった行（#1387）は、宛先で実際に名乗っている名前へ書き直す。
-            // 元の名前で再投入すると「両方残す」で残した既存のほうを上書きしうる。
-            // どの分岐で組んだ項目にも効くよう、分岐ごとでなくここ 1 か所で行う。
+            // A row that had a verification problem (#1387) is rewritten to the name it actually
+            // goes by at the destination. Resubmitting under the original name could overwrite the
+            // existing one that was kept by "Keep both". It is done here in one place, not per
+            // branch, so that it applies to an item built by any branch.
             if let Some(landed) = &item.landed_name {
                 source.dest_name = Some(landed.clone());
             }
@@ -238,27 +263,30 @@ pub fn retry_sources(
         .collect()
 }
 
-/// 一覧で選ばれた 1 行と、その出所 FS（#2648）。
+/// One row chosen in the list, with its source FS (#2648).
 #[derive(Clone, Copy)]
 pub struct ChosenRow<'a> {
     pub item: &'a UnfinishedItem,
-    /// 行の出所 FS。報告の行と FS の列が食い違っていた（積み込みの不具合）ときだけ `None`。
+    /// The row's source FS. `None` only when the report's rows and its FS column disagreed (a bug
+    /// in how the report was loaded).
     pub src_fs: Option<&'a dyn FileSystem>,
 }
 
-/// ダイアログが返した行の index（[`report_rows`] は報告と同順・同数）を、報告の行と出所 FS の
-/// 対へ戻す（#2648）。
+/// Maps the row indices returned by the dialog ([`report_rows`] has the same order and count as
+/// the report) back to pairs of the report's row and its source FS (#2648).
 ///
-/// **パスで引き戻さない**——同じパスで出所 FS の違う行（横断集約一覧）が並ぶと、片方を
-/// チェックしただけで両方が選ばれる。範囲外の index は捨てる。
+/// **It does not map back by path** — if rows with the same path but different source FSs
+/// (a cross-FS aggregated listing) sit side by side, checking just one would select both. An
+/// out-of-range index is discarded.
 ///
-/// 行と FS の列の長さが合わない報告は積み込みの不具合で、どの FS が行のものか決まらない。
-/// そのときは全行を `None`（FS 不明）で返し、引き当ては [`retry_sources`] が曖昧さを断る側へ倒す。
+/// A report whose rows and FS column differ in length is a bug in how it was loaded, and which FS
+/// belongs to a row cannot be settled. In that case all rows are returned as `None` (FS unknown),
+/// and the lookup in [`retry_sources`] falls to the side that refuses ambiguity.
 pub fn chosen_rows<'a>(report: &'a TransferReport, indices: &[usize]) -> Vec<ChosenRow<'a>> {
     let fs_known = report.unfinished_src_fs.len() == report.unfinished.len();
     if !fs_known {
         log::error!(
-            "転送報告の行と出所 FS の数が合わない（行 {} / FS {}）",
+            "the rows and the source FSs of the transfer report differ in count (rows {} / FS {})",
             report.unfinished.len(),
             report.unfinished_src_fs.len()
         );
@@ -273,13 +301,15 @@ pub fn chosen_rows<'a>(report: &'a TransferReport, indices: &[usize]) -> Vec<Cho
         .collect()
 }
 
-/// 行の owner（投入時 / 展開後のトップレベル項目）を引き当てる（#2648）。
+/// Looks up the owner of a row (the top-level item at submission time / after expansion) (#2648).
 ///
-/// 突き合わせは**トップレベルのパスの一致**（実パス系でもフラット id 系でも同じ 1 本で成立
-/// する）**と出所 FS の同一性**（[`is_same_filesystem`]。ジョブのグループ分けと同じ規約）。
+/// The matching is by **the top-level path being equal** (one rule that holds for both real-path
+/// kinds and flat-id kinds) **and the identity of the source FS** ([`is_same_filesystem`]; the
+/// same convention as the job's grouping).
 ///
-/// 出所 FS が分からない行（`None`）はパスだけで引くが、同じパスで FS の違う owner が 2 つ以上
-/// あれば**決めずに落とす**——先頭を採ると別の接続のファイルを運び直しうる。
+/// A row whose source FS is unknown (`None`) is looked up by the path alone, but if there are two
+/// or more owners with the same path and different FSs, it is **dropped without deciding** —
+/// taking the first could carry again a file of a different connection.
 fn find_owner<'a>(
     submitted: &'a [TransferSource],
     item: &UnfinishedItem,
@@ -297,7 +327,7 @@ fn find_owner<'a>(
     }
 }
 
-/// 行 1 件を再投入用の項目へ組む（`retry_sources` の分岐本体）。
+/// Builds one row into an item for resubmission (the body of the branches of `retry_sources`).
 fn retry_source(
     submitted: &[TransferSource],
     item: &UnfinishedItem,
@@ -316,7 +346,7 @@ fn retry_source(
                 rel_dir: Vec::new(),
                 dest_name: None,
                 descend: Some(Descend::Lift),
-                // 引き上げは配下の絞り込みを無視する（#2229）。
+                // A lift ignores the narrowing of what is below (#2229).
                 subtree: None,
             });
         }
@@ -324,11 +354,11 @@ fn retry_source(
     }
     let mut rel_dir = owner.rel_dir.clone();
     rel_dir.extend(item.rel_dir.iter().cloned());
-    // 集中複写 / 集中移動（#1479）で畳んだ名前を引き継ぐのは**トップレベル項目
-    // 自身の再試行だけ**。配下の項目は自分の名前のままで、畳んだ器の名前は既に
-    // `item.rel_dir` の先頭に入っている（`copy_one_item` もローカルのネイティブ転送の
-    // `attribute_to_top_level` も、積むのは器が宛先で名乗っている名前。#2246）
-    // ——ここでも名前を畳むと二重に付く。
+    // The name folded by a flatten copy / flatten move (#1479) is carried over **only for the
+    // retry of the top-level item itself**. An item below it keeps its own name, and the folded
+    // container's name is already at the head of `item.rel_dir` (both `copy_one_item` and the
+    // local native transfer's `attribute_to_top_level` queue the name the container goes by at the
+    // destination. #2246) — folding the name here too would attach it twice.
     let dest_name = (item.src == item.top_src)
         .then(|| owner.dest_name.clone())
         .flatten();
@@ -339,17 +369,21 @@ fn retry_source(
         rel_dir,
         dest_name,
         descend: None,
-        // 配下の絞り込み（#2229 / #1406）。行の器を再投入する経路なので、器に付いていた
-        // 条件をそのまま引き継ぐ——落とすと再試行だけが絞り込みの無い展開になる。
+        // The narrowing of what is below (#2229 / #1406). This is the route that resubmits the
+        // row's container, so the condition attached to the container is carried over as it is —
+        // dropping it would make only the retry an expansion with no narrowing.
         subtree: owner.subtree.clone(),
     })
 }
 
-/// 降下集約（#1984）の起点から出た行を再投入用の項目へ組み直す。
+/// Rebuilds a row that came out of the origin of a descent aggregation (#1984) into an item for
+/// resubmission.
 ///
-/// `item.rel_dir` は畳み済み接頭辞の列で、先頭が器の宛先名。空なら行は**起点そのもの**
-/// （降りる前に引けなかったフォルダー）で、そのときは器の宛先名を投入時のものから採る
-/// ——接頭辞を作れなかったのは実体を読めなかったからで、配置の指定が変わったわけではない。
+/// `item.rel_dir` is a sequence of the folded prefix, and its head is the container's destination
+/// name. If it is empty, the row is **the origin itself** (a folder that could not be looked up
+/// before descending), and in that case the container's destination name is taken from the one at
+/// submission time — the prefix could not be made because the real entity could not be read, not
+/// because the placement specification changed.
 fn descended_retry(
     item: &UnfinishedItem,
     owner: &TransferSource,
@@ -365,13 +399,15 @@ fn descended_retry(
         path: item.src.clone(),
         name: item.name.clone(),
         fs: owner.fs.clone(),
-        // 集中複写はサブフォルダーを切らない。接頭辞は `dest_name` へ畳み込んだ。
+        // A flatten copy does not cut subfolders. The prefix was folded into `dest_name`.
         rel_dir: Vec::new(),
         dest_name,
-        // フォルダーなら再び降りる。**利用者が名指しで再試行した起点**なので、それ自体が
-        // reparse point でも 1 回は降りる（`copy_one_item` の `top_src` と同じ規約）。
+        // A folder is descended into again. This is **an origin the user retried by naming it**,
+        // so it is descended into once even if it is itself a reparse point (the same convention
+        // as `top_src` in `copy_one_item`).
         descend: Some(Descend::Flatten { separator }),
-        // 配下の絞り込み（#2229 / #1406）。器の条件を引き継ぐ。
+        // The narrowing of what is below (#2229 / #1406). The container's condition is carried
+        // over.
         subtree: owner.subtree.clone(),
     }
 }
@@ -379,16 +415,17 @@ fn descended_retry(
 pub struct TransferReportController;
 
 impl TransferReportController {
-    /// 転送の完了で一覧を出す（#1904）。
+    /// Shows the list when the transfer completes (#1904).
     ///
-    /// 進捗ダイアログを閉じた**後**に呼ぶ（`sync_preview` / `file_verify` と同じ理由——
-    /// 先に出すと転送の進捗ダイアログの上に重なる）。
+    /// Called **after** the progress dialog is closed (for the same reason as `sync_preview` /
+    /// `file_verify` — showing it first would overlap the transfer's progress dialog).
     ///
-    /// **ここでは開かず投函する**（#1940）。呼び出し元（`FileOperationController` の完了処理）は
-    /// `&mut WindowState` を握っており、ダイアログのモーダルループはその借用と重なる
-    /// ——`&mut WindowState` を引数から外しただけでは閉じないので、開く場所ごと
-    /// [`Self::open_report`] へ移してある。一覧の中身（`report`）は完了時点で確定しているので、
-    /// そのまま連れていく。
+    /// **It does not open here but posts** (#1940). The caller (the completion handling of
+    /// `FileOperationController`) holds `&mut WindowState`, and the dialog's modal loop would
+    /// overlap that borrow — merely removing `&mut WindowState` from the arguments does not close
+    /// it, so the place that opens it has been moved as a whole to [`Self::open_report`]. The
+    /// content of the list (`report`) is settled at completion time, so it is taken along as it
+    /// is.
     pub fn on_transfer_complete(
         window: HWND,
         pending: PendingTransferReport,
@@ -407,18 +444,19 @@ impl TransferReportController {
         );
     }
 
-    /// 転送結果の一覧を開く（[`ModalDialogKind::TransferReport`] の配送先, #1940）。
+    /// Opens the list of transfer results (the delivery target of
+    /// [`ModalDialogKind::TransferReport`], #1940).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）:
-    /// 1. **開く前**——フォントだけを**値で**取る。
-    /// 2. **モーダル中**——借用ゼロ。
-    /// 3. **閉じた後**——取り直して、選ばれた出所を再試行として投入する。
+    /// The borrow has 3 segments (the same shape as `popup_host`):
+    /// 1. **Before opening** — take only the font **by value**.
+    /// 2. **During the modal** — zero borrows.
+    /// 3. **After closing** — re-take it and submit the chosen sources as a retry.
     ///
     /// [`ModalDialogKind::TransferReport`]: crate::presentation::windows::main_window::app_message::ModalDialogKind::TransferReport
     ///
     /// # Safety
     ///
-    /// `window` はメインウィンドウで、UI スレッドから呼ぶこと。
+    /// `window` is the main window, and this must be called from the UI thread.
     pub unsafe fn open_report(
         window: HWND,
         pending: PendingTransferReport,
@@ -426,37 +464,41 @@ impl TransferReportController {
     ) {
         use crate::presentation::windows::window_state::popup_host;
 
-        // 区間 1。
+        // Segment 1.
         let Some(h_font) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.ui.theme_state.ui_font.unwrap_or_default())
         else {
             return;
         };
-        // 区間 2。
+        // Segment 2.
         let selected = crate::presentation::dialogs::transfer_report_dialog::show(
             window,
             &report.unfinished,
             pending.is_move,
             h_font,
         );
-        // 区間 3。
+        // Segment 3.
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         if selected.is_empty() {
             return;
         }
-        // ダイアログが返すのは行の index。名前と出所 FS は報告の行が持っているので引き当てる
-        // （`retry_sources` の規約。パスで引き戻すと同じパスの別 FS の行まで選ばれる, #2648）。
+        // What the dialog returns is the row index. The name and the source FS are held by the
+        // report's rows, so look them up (the convention of `retry_sources`. Mapping back by path
+        // would even select the row of another FS with the same path, #2648).
         let chosen = chosen_rows(&report, &selected);
-        // **突き合わせ先は 2 本ある**（#1984）。降下集約はジョブの入口でフォルダーを配下の
-        // ファイルへ展開するので、展開後のトップレベル（`report.sources`）と投入時の項目
-        // （`pending.sources`）のどちらにしか居ない行がある——衝突でスキップされた配下の
-        // ファイルは前者だけ、降りられなかったフォルダーや降りなかった reparse point は
-        // 後者だけに居る。片方だけを渡すと、その行の再試行が黙って落ちる。
+        // **There are 2 sources to match against** (#1984). A descent aggregation expands a folder
+        // into the files below it at the job's entry, so some rows exist in only one of the
+        // top-level after expansion (`report.sources`) and the items at submission time
+        // (`pending.sources`) — a file below a folder that was skipped because of a conflict is
+        // only in the former, and a folder that could not be descended into or a reparse point
+        // that was not descended into is only in the latter. Passing only one would silently drop
+        // the retry of that row.
         //
-        // 並べる順は**展開後が先**。両方に居るのは展開されなかった項目（ファイルを
-        // マークした場合）だけで、そのときは同じものが入っているので順序は結果を変えない。
+        // The order is **the after-expansion one first**. Only an item that was not expanded (when
+        // a file was marked) is in both, and in that case the same thing is in both, so the order
+        // does not change the result.
         let submitted: Vec<TransferSource> = report
             .sources
             .iter()
@@ -467,28 +509,32 @@ impl TransferReportController {
         if sources.is_empty() {
             return;
         }
-        // **無人モードを外して**投入する（このモジュールの冒頭を参照）。
+        // Submit **without unattended mode** (see the top of this module).
         let mut policy =
             crate::presentation::windows::window_state::file_operation_controller::transfer_policy(
                 state,
             );
         policy.unattended = None;
-        // 元の転送の検証を引き継ぐ（[`PendingTransferReport::verify`]）。設定でオンなら元から真。
-        // 移動の再試行は移動側の旗へ効かせる（#2621）。
+        // Carry over the verification of the original transfer ([`PendingTransferReport::verify`]).
+        // If it is on in the settings, it was already true. A move's retry applies to the move
+        // side's flag (#2621).
         if pending.is_move {
             policy.verify_move = pending.verify || policy.verify_move;
         } else {
             policy.verify = pending.verify || policy.verify;
         }
-        // `undo_src_dir` は渡さない。一覧の行は配下の葉でもありうるので、move の戻し先は
-        // **元の転送のそれとは限らない**——引き継ぐと、取り消しが選んでいない場所へ物を戻す。
-        // 渡さなければその move は非可逆（`Opaque`）として記録される（#1644 で複数の親を含む
-        // 外部ドロップに `None` を渡すのと同じ扱い）。
+        // `undo_src_dir` is not passed. A row of the list can also be a leaf below, so the
+        // move's restore destination is **not necessarily that of the original transfer** —
+        // carrying it over would make the Undo put things back in a place that was not chosen. If
+        // it is not passed, that move is recorded as irreversible (`Opaque`) (the same treatment as
+        // passing `None` for an external drop that includes multiple parents in #1644).
         //
-        // タグの出所キー（#1319）も同じ理由で元の転送の表（#2069）を引き継がず、再試行する
-        // 行のパス自身から組む——降下展開後の葉は元の表に無く、ローカルならパス自身が正規形
-        // になる。接続型 FS / フラット ID の出所では境界パスから戻せないので、再試行の追従は
-        // 効かない（#2069 の残件として認識済み・未起票）。
+        // For the same reason the tag source keys (#1319) do not carry over the table of the
+        // original transfer (#2069) either, and are built from the paths of the retried rows
+        // themselves — a leaf after descent expansion is not in the original table, and for a
+        // local path the path itself is the canonical form. For connection file system / flat-ID
+        // sources they cannot be restored from the boundary path, so tag following does not work
+        // on a retry (recognized as a leftover of #2069, not yet filed as an Issue).
         let tag_keys = crate::application::tag_follow::source_keys_of(
             None,
             sources
